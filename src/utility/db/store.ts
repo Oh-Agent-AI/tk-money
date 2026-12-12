@@ -6,6 +6,9 @@ import type {
   AccountTrack,
   AgentRole,
   AgentRun,
+  AgentSession,
+  AgentSessionEvent,
+  AgentSessionEventType,
   Approval,
   ApprovalStatus,
   Asset,
@@ -17,6 +20,7 @@ import type {
   CloseSprintInput,
   CostEntry,
   CreateAccountTrackInput,
+  CreateAgentSessionInput,
   CreateProjectInput,
   CreateSkuInput,
   CreateSprintInput,
@@ -43,6 +47,7 @@ import type {
   TaskStatus,
   TransitionTaskInput,
   UpdateBotProfileInput,
+  UpdateAgentSessionInput,
   UpdateTaskInput,
   WorkbenchSummary
 } from '../../shared/contracts'
@@ -141,6 +146,14 @@ import {
   setRuntimeBinding,
   updateAgentRun
 } from './agent-runs'
+import {
+  appendAgentSessionEvent,
+  createAgentSession,
+  getAgentSession,
+  listAgentSessionEvents,
+  listAgentSessions,
+  updateAgentSession
+} from './agent-sessions'
 import { getBotProfile, updateBotProfile } from './bot-profiles'
 import {
   closeSprint,
@@ -370,6 +383,37 @@ export class AdeStore {
 
   getAgentRun(runId: string): AgentRun | null {
     return getAgentRun(this, runId)
+  }
+
+  // ==================== Agent Sessions ====================
+  // 常驻会话：native_session_id 用于 session/resume；事件按 seq 重放。
+
+  createAgentSession(input: CreateAgentSessionInput): AgentSession {
+    return createAgentSession(this, input)
+  }
+
+  getAgentSession(sessionId: string): AgentSession | null {
+    return getAgentSession(this, sessionId)
+  }
+
+  listAgentSessions(projectId: string): AgentSession[] {
+    return listAgentSessions(this, projectId)
+  }
+
+  updateAgentSession(sessionId: string, patch: UpdateAgentSessionInput): AgentSession {
+    return updateAgentSession(this, sessionId, patch)
+  }
+
+  appendAgentSessionEvent(
+    sessionId: string,
+    type: AgentSessionEventType,
+    payload: unknown
+  ): AgentSessionEvent {
+    return appendAgentSessionEvent(this, sessionId, type, payload)
+  }
+
+  listAgentSessionEvents(sessionId: string, afterSeq = 0): AgentSessionEvent[] {
+    return listAgentSessionEvents(this, sessionId, afterSeq)
   }
 
   // ==================== Runtime Bindings ====================

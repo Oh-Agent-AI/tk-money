@@ -4,6 +4,7 @@ import { basename, extname, join } from 'node:path'
 import type {
   AccountStage,
   AgentRole,
+  AgentSessionEventRecord,
   AnalyzeBenchmarkInput,
   CloseSprintInput,
   ConfirmPlanInput,
@@ -15,6 +16,7 @@ import type {
   GuardrailCheckInput,
   ImportAssetInput,
   OkrDraft,
+  OpenAgentSessionInput,
   PlanScope,
   RecordMetricInput,
   RegisterPublishInput,
@@ -38,6 +40,7 @@ import {
   previewPlanWithRuntime
 } from './coordinator/planner'
 import { isBrainCliRuntime } from './bot/conversation'
+import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
 import { appendBotMessage } from './bot/messages'
 import { createOkrRuntime } from './okr/service'
@@ -123,6 +126,7 @@ export function createUtilityRuntime(options?: {
   dataDir?: string
   dbPath?: string
   skillsDir?: string
+  onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
 }) {
   const dataDir = options?.dataDir ?? process.env.ADE_DATA_DIR ?? join(process.cwd(), '.ade-data')
   const dbPath = options?.dbPath ?? process.env.ADE_DB_PATH ?? join(dataDir, 'ade.sqlite')
@@ -178,6 +182,11 @@ export function createUtilityRuntime(options?: {
         retrospectiveId: input.retrospectiveId ?? null
       })
   })
+
+  const agentSessions = new AgentSessionService(store, { dataDir })
+  if (options?.onAgentSessionEvent) {
+    agentSessions.onEvent(options.onAgentSessionEvent)
+  }
 
   async function handleRequest(req: UtilityRpcRequest): Promise<UtilityRpcResponse> {
     try {
@@ -468,6 +477,42 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.RUNTIMES_TEST:
         return await testRuntimeConnectivity(resolveRuntimeIdParam(params))
 
+      case IPC_CHANNELS.AGENT_SESSION_OPEN:
+        return await agentSessions.open(unwrapSingle<OpenAgentSessionInput>(params))
+
+      case IPC_CHANNELS.AGENT_SESSION_SEND: {
+        const rec = asRecord(params)
+        return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
+          ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {})
+        })
+      }
+
+      case IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION: {
+        const rec = asRecord(params)
+        return {
+          answered: agentSessions.answerPermission(
+            String(rec.sessionId ?? ''),
+            rec.requestId as number | string,
+            rec.optionId == null ? null : String(rec.optionId)
+          )
+        }
+      }
+
+      case IPC_CHANNELS.AGENT_SESSION_CLOSE:
+        agentSessions.close(String(asRecord(params).sessionId ?? ''))
+        return { closed: true }
+
+      case IPC_CHANNELS.AGENT_SESSION_LIST:
+        return agentSessions.listSessions(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.AGENT_SESSION_EVENTS: {
+        const rec = asRecord(params)
+        return agentSessions.listEvents(
+          String(rec.sessionId ?? ''),
+          typeof rec.afterSeq === 'number' ? rec.afterSeq : 0
+        )
+      }
+
       case IPC_CHANNELS.SPRINTS_LIST:
         return store.listSprints(resolveProjectIdParam(params))
 
@@ -704,7 +749,10 @@ export function createUtilityRuntime(options?: {
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
 
 if (parentPort) {
-  const runtime = createUtilityRuntime()
+  const runtime = createUtilityRuntime({
+    onAgentSessionEvent: (record) =>
+      parentPort.postMessage({ type: 'agent-session-event', record })
+  })
 
   parentPort.on('message', (event) => {
     const payload =

@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(9)
+      expect(SCHEMA_VERSION).toBe(10)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
       const botTables = (
         rawDb
           .prepare(
@@ -340,6 +340,32 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         >
       ).map((c) => String(c.name))
       expect(globalBindingColumns).toContain('effort')
+      // v10：常驻会话与事件流
+      const v10Tables = (
+        rawDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('agent_sessions', 'agent_session_events') ORDER BY name ASC"
+          )
+          .all() as Array<Record<string, unknown>>
+      ).map((r) => String(r.name))
+      expect(v10Tables).toEqual(['agent_session_events', 'agent_sessions'])
+      const sessionColumns = (
+        rawDb.prepare('PRAGMA table_info(agent_sessions)').all() as Array<
+          Record<string, unknown>
+        >
+      ).map((c) => String(c.name))
+      expect(sessionColumns).toEqual(
+        expect.arrayContaining([
+          'project_id',
+          'agent_role',
+          'runtime_id',
+          'native_session_id',
+          'model_override',
+          'effort',
+          'status',
+          'last_active_at'
+        ])
+      )
       rawDb.close()
 
       const store = new AdeStore(v3DbPath, tempRoot)
@@ -1149,6 +1175,28 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
       })
       expect(previewRes.ok).toBe(true)
       expect((previewRes.result as PlanPreview).previewToken).toMatch(/^plan_/)
+
+      // Agent 会话 IPC：列表/事件/关闭在 utility 运行时里已装配
+      const sessionsRes = await runtime.handleRequest({
+        id: 'r9',
+        method: IPC_CHANNELS.AGENT_SESSION_LIST,
+        params: { projectId: project.id }
+      })
+      expect(sessionsRes).toMatchObject({ ok: true, result: [] })
+
+      const sessionEventsRes = await runtime.handleRequest({
+        id: 'r10',
+        method: IPC_CHANNELS.AGENT_SESSION_EVENTS,
+        params: { sessionId: 'sess_missing' }
+      })
+      expect(sessionEventsRes).toMatchObject({ ok: true, result: [] })
+
+      const sessionCloseRes = await runtime.handleRequest({
+        id: 'r11',
+        method: IPC_CHANNELS.AGENT_SESSION_CLOSE,
+        params: { sessionId: 'sess_missing' }
+      })
+      expect(sessionCloseRes).toMatchObject({ ok: true, result: { closed: true } })
     } finally {
       runtime.store.close()
     }

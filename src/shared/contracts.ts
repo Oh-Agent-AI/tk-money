@@ -533,6 +533,81 @@ export interface AgentRun {
   finishedAt: string | null
 }
 
+// ==================== Agent Sessions（常驻会话） ====================
+
+export type AgentSessionStatus = 'active' | 'closed' | 'failed'
+
+export type AgentSessionEventType =
+  | 'text'
+  | 'thought'
+  | 'tool'
+  | 'plan'
+  | 'usage'
+  | 'permission'
+  | 'permission-answer'
+  | 'turn-end'
+  | 'error'
+
+export interface AgentSession {
+  id: string
+  projectId: string
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  /** Agent 自己的 session id（DSH 的 sessionId），用于 session/resume */
+  nativeSessionId: string | null
+  modelOverride: string | null
+  effort: string | null
+  status: AgentSessionStatus
+  createdAt: string
+  updatedAt: string
+  lastActiveAt: string
+}
+
+export interface CreateAgentSessionInput {
+  projectId: string
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  nativeSessionId?: string | null
+  modelOverride?: string | null
+  effort?: string | null
+  status?: AgentSessionStatus
+}
+
+export interface UpdateAgentSessionInput {
+  nativeSessionId?: string | null
+  modelOverride?: string | null
+  effort?: string | null
+  status?: AgentSessionStatus
+  lastActiveAt?: string
+}
+
+export interface AgentSessionEvent {
+  id: string
+  sessionId: string
+  seq: number
+  type: AgentSessionEventType
+  payload: unknown
+  createdAt: string
+}
+
+export interface OpenAgentSessionInput {
+  projectId: string
+  agentRole: AgentRole
+  runtimeId?: RuntimeProviderId
+  modelOverride?: string | null
+  effort?: string | null
+}
+
+export interface AgentSessionSendResult {
+  stopReason: string
+  text: string
+}
+
+export interface AgentSessionEventRecord {
+  sessionId: string
+  event: AgentSessionEvent
+}
+
 export interface PublishRecord {
   id: string
   projectId: string

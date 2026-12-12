@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -399,6 +399,39 @@ CREATE TABLE IF NOT EXISTS project_runtime_bindings (
 );
 `
 
+// v10：常驻 Agent 会话（一个项目/角色一个会话）与会话事件流。
+const AGENT_SESSION_V10_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  agent_role TEXT NOT NULL,
+  runtime_id TEXT NOT NULL,
+  native_session_id TEXT,
+  model_override TEXT,
+  effort TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_active_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_project
+  ON agent_sessions(project_id, last_active_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_session_events (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_session_events_session
+  ON agent_session_events(session_id, seq ASC);
+`
+
 interface MigrationSpec {
   version: number
   name: string
@@ -561,6 +594,14 @@ const MIGRATIONS: MigrationSpec[] = [
       // 全局默认和项目覆盖各存一份；NULL = 交给 CLI 自己的默认。
       addColumnIfMissing(db, 'runtime_bindings', 'effort', 'TEXT')
       addColumnIfMissing(db, 'project_runtime_bindings', 'effort', 'TEXT')
+    }
+  },
+  {
+    version: 10,
+    name: 'agent_sessions_and_events_v10',
+    up: (db) => {
+      // 常驻会话与事件流：native_session_id 用于 session/resume，事件按 seq 重放。
+      db.exec(AGENT_SESSION_V10_TABLES_SQL)
     }
   }
 ]

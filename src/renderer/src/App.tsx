@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { AlertCircle, CheckCircle2, FolderKanban, Inbox, MessageSquare, Settings, X } from 'lucide-react'
+import { AlertCircle, Bot, CheckCircle2, FolderKanban, Inbox, MessageSquare, Settings, X } from 'lucide-react'
 import { useAdeStore, type CenterView } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
@@ -7,6 +7,7 @@ import { useNeedsYouItems } from '@renderer/lib/useNeedsYouItems'
 import { LeftSidebar } from './components/LeftSidebar'
 import { BoardView } from './components/board/BoardView'
 import { ChatStream } from './components/chat/ChatStream'
+import { AgentSessionPanel } from './components/agent-session/AgentSessionPanel'
 import { NeedsYouPanel } from './components/NeedsYouPanel'
 import { RightPanel } from './components/right-panel/RightPanel'
 import { TaskDetailDrawer } from './components/TaskDetailDrawer'
@@ -18,6 +19,7 @@ const CENTER_TABS: {
   icon: typeof Inbox
 }[] = [
   { id: 'chat', label: '对话', icon: MessageSquare },
+  { id: 'agent-session', label: 'Agent 会话', icon: Bot },
   { id: 'board', label: '看板', icon: FolderKanban },
   { id: 'needs-you', label: '待你处理', icon: Inbox }
 ]
@@ -247,6 +249,8 @@ export function App() {
         <main className="flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-slate-950">
           {centerView === 'chat' ? (
             <ChatStream />
+          ) : centerView === 'agent-session' ? (
+            <AgentSessionPanel />
           ) : centerView === 'board' ? (
             <BoardView />
           ) : (

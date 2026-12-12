@@ -2,7 +2,12 @@ import type {
   AccountStage,
   AccountTrack,
   AgentRun,
+  AgentSession,
+  AgentSessionEvent,
+  AgentSessionEventRecord,
+  AgentSessionSendResult,
   AnalyzeBenchmarkInput,
+  OpenAgentSessionInput,
   Approval,
   Asset,
   AuditLog,
@@ -116,6 +121,12 @@ export const IPC_CHANNELS = {
   BOT_PROFILE_GET: 'ade:bot:profile:get',
   BOT_PROFILE_UPDATE: 'ade:bot:profile:update',
   RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
+  AGENT_SESSION_OPEN: 'ade:agentSession:open',
+  AGENT_SESSION_SEND: 'ade:agentSession:send',
+  AGENT_SESSION_ANSWER_PERMISSION: 'ade:agentSession:answerPermission',
+  AGENT_SESSION_CLOSE: 'ade:agentSession:close',
+  AGENT_SESSION_LIST: 'ade:agentSession:list',
+  AGENT_SESSION_EVENTS: 'ade:agentSession:events',
   OKR_OVERVIEW: 'ade:okr:overview',
   OKR_SET_OBJECTIVE: 'ade:okr:setObjective',
   OKR_RECORD_METRIC: 'ade:okr:recordMetric',
@@ -146,6 +157,7 @@ export const IPC_CHANNELS = {
 
   // Events pushed from Main -> Renderer
   EVENT_BROWSER_STATE: 'ade:event:browserState',
+  EVENT_AGENT_SESSION: 'ade:event:agentSession',
   EVENT_UTILITY_STATUS: 'ade:event:utilityStatus'
 } as const
 
@@ -268,6 +280,24 @@ export interface AdeRendererApi {
     /** 项目 Bot 的介绍；第一次读取时写入默认值 */
     getProfile(projectId: string): Promise<BotProfile>
     updateProfile(input: UpdateBotProfileInput): Promise<BotProfile>
+  }
+  agentSession: {
+    open(input: OpenAgentSessionInput): Promise<AgentSession>
+    send(
+      sessionId: string,
+      text: string,
+      options?: { timeoutMs?: number }
+    ): Promise<AgentSessionSendResult>
+    answerPermission(
+      sessionId: string,
+      requestId: number | string,
+      optionId: string | null
+    ): Promise<{ answered: boolean }>
+    close(sessionId: string): Promise<void>
+    list(projectId: string): Promise<AgentSession[]>
+    events(sessionId: string, afterSeq?: number): Promise<AgentSessionEvent[]>
+    /** 订阅会话事件；返回取消订阅函数 */
+    onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
   }
   okr: {
     overview(projectId: string): Promise<OkrOverview>

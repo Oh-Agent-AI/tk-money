@@ -35,6 +35,13 @@ function sendUtilityStatus(status: UtilityStatusEvent): void {
   mainWindow.webContents.send(IPC_CHANNELS.EVENT_UTILITY_STATUS, status)
 }
 
+function sendAgentSessionEvent(record: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(IPC_CHANNELS.EVENT_AGENT_SESSION, record)
+}
+
 // Only the app's own origin may navigate the main window. The preload re-runs
 // on every navigation, so a stray navigation to remote content would hand the
 // full `window.ade` privileged IPC surface to that page.
@@ -228,6 +235,12 @@ function registerIpcHandlers(
     IPC_CHANNELS.BOT_PROFILE_GET,
     IPC_CHANNELS.BOT_PROFILE_UPDATE,
     IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING,
+    IPC_CHANNELS.AGENT_SESSION_OPEN,
+    IPC_CHANNELS.AGENT_SESSION_SEND,
+    IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION,
+    IPC_CHANNELS.AGENT_SESSION_CLOSE,
+    IPC_CHANNELS.AGENT_SESSION_LIST,
+    IPC_CHANNELS.AGENT_SESSION_EVENTS,
     IPC_CHANNELS.OKR_OVERVIEW,
     IPC_CHANNELS.OKR_SET_OBJECTIVE,
     IPC_CHANNELS.OKR_RECORD_METRIC,
@@ -437,6 +450,9 @@ void app.whenReady().then(() => {
     skillsDir,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
+    },
+    onAgentSessionEvent: (record) => {
+      sendAgentSessionEvent(record)
     }
   })
 

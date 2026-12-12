@@ -37,7 +37,7 @@ import type {
 } from '@shared/contracts'
 
 // 中栏视图：对话（默认）、看板 或 待你处理
-export type CenterView = 'chat' | 'board' | 'needs-you'
+export type CenterView = 'chat' | 'agent-session' | 'board' | 'needs-you'
 
 // 右栏面板内容：素材工坊、账号浏览器、目标与考核（OKR）或 Bot 设置；null 表示右栏收起
 export type RightPanelView = 'studio' | 'browser' | 'okr' | 'bot'

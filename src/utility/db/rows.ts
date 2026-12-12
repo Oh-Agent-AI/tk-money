@@ -6,6 +6,10 @@ import {
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
+  type AgentSession,
+  type AgentSessionEvent,
+  type AgentSessionEventType,
+  type AgentSessionStatus,
   type Approval,
   type ApprovalKind,
   type ApprovalStatus,
@@ -333,6 +337,42 @@ export function rowToPublishRecord(row: SqlRow): PublishRecord {
     source: String(row.source) as PublishRecord['source'],
     registeredBy: String(row.registered_by),
     publishedAt: String(row.published_at),
+    createdAt: String(row.created_at)
+  }
+}
+
+function parseJsonValue(raw: unknown): unknown {
+  if (raw == null) return null
+  try {
+    return JSON.parse(String(raw)) as unknown
+  } catch {
+    return null
+  }
+}
+
+export function rowToAgentSession(row: SqlRow): AgentSession {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    agentRole: String(row.agent_role) as AgentRole,
+    runtimeId: String(row.runtime_id) as RuntimeProviderId,
+    nativeSessionId: row.native_session_id == null ? null : String(row.native_session_id),
+    modelOverride: row.model_override == null ? null : String(row.model_override),
+    effort: row.effort == null ? null : String(row.effort),
+    status: String(row.status) as AgentSessionStatus,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    lastActiveAt: String(row.last_active_at)
+  }
+}
+
+export function rowToAgentSessionEvent(row: SqlRow): AgentSessionEvent {
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    seq: Number(row.seq),
+    type: String(row.type) as AgentSessionEventType,
+    payload: parseJsonValue(row.payload_json),
     createdAt: String(row.created_at)
   }
 }

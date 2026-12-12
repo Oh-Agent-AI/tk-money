@@ -18,6 +18,8 @@ export interface UtilityBridgeOptions {
   requestTimeoutMs?: number
   maxRestarts?: number
   onStatusChange?: (status: UtilityStatusEvent) => void
+  /** Utility 主动推送的 Agent 会话事件（不经过 request/response） */
+  onAgentSessionEvent?: (record: unknown) => void
 }
 
 interface PendingRpc {
@@ -38,6 +40,7 @@ export class UtilityBridge {
   private readonly requestTimeoutMs: number
   private readonly maxRestarts: number
   private readonly onStatusChange?: (status: UtilityStatusEvent) => void
+  private readonly onAgentSessionEvent?: (record: unknown) => void
 
   private child: UtilityProcess | null = null
   private pending = new Map<string, PendingRpc>()
@@ -53,6 +56,7 @@ export class UtilityBridge {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS
     this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS
     this.onStatusChange = options.onStatusChange
+    this.onAgentSessionEvent = options.onAgentSessionEvent
   }
 
   start(): void {
@@ -213,6 +217,11 @@ export class UtilityBridge {
 
   private handleMessage(raw: unknown): void {
     if (!raw || typeof raw !== 'object') {
+      return
+    }
+    // Utility 主动推送：会话事件
+    if ('type' in raw && (raw as { type?: unknown }).type === 'agent-session-event') {
+      this.onAgentSessionEvent?.((raw as { record?: unknown }).record)
       return
     }
     const response = raw as Partial<UtilityRpcResponse>

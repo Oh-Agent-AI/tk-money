@@ -1,0 +1,372 @@
+import { spawn } from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+import type { ResolvedCommand } from '../runtime/cli-detector'
+import { resolveCliCommand } from '../runtime/cli-detector'
+import type { DshSessionEvent } from '../runtime/dsh-acp-client'
+import { killProcessTree } from '../runtime/run-controller'
+import type { AgentSessionHandle } from './session-handle'
+
+/**
+ * resume 型会话适配器：没有常驻进程，每条消息 spawn 一次 CLI，
+ * 用 CLI 自己的会话机制延续上下文：
+ * - zcode：`zcode -p <text> --json --resume <sess_...>`（实测 0.18.4 支持 --resume）
+ * - mcode：`mcode exec <text> --output-format json --session <mvs_...>`（实测支持）
+ *
+ * 与架构调研文档 §13.3 P3.2 的定位一致：「多轮但每轮一个进程」，
+ * 能力上没有流式增量、工具卡与权限审批——事件只有 text / turn-end。
+ */
+export type CliResumeRuntimeId = 'cli_zcode' | 'cli_mcode'
+
+export const CLI_RESUME_RUNTIMES: readonly CliResumeRuntimeId[] = ['cli_zcode', 'cli_mcode']
+
+const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
+const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+
+export interface CliResumeSessionOptions {
+  runtimeId: CliResumeRuntimeId
+  workDir: string
+  /** 已落库的原生会话 id（zcode sess_... / mcode mvs_...）；有则按消息续接 */
+  resumeSessionId?: string | null
+  /** 仅 mcode exec 支持 --model / --effort；zcode headless 不接受模型参数 */
+  modelOverride?: string | null
+  effort?: string | null
+  logPath: string
+  onEvent?: (event: DshSessionEvent) => void
+  /** 测试注入：跳过 resolveCliCommand */
+  commandOverride?: ResolvedCommand
+}
+
+export interface CliResumePromptResult {
+  stopReason: string
+  text: string
+}
+
+function safeAppendLog(logPath: string, chunk: string): void {
+  try {
+    appendFileSync(logPath, chunk, 'utf-8')
+  } catch {
+    // 日志失败不能影响会话
+  }
+}
+
+function buildPromptArgs(
+  opts: CliResumeSessionOptions,
+  text: string,
+  sessionId: string | null
+): string[] {
+  if (opts.runtimeId === 'cli_zcode') {
+    return [
+      '-p',
+      text,
+      '--json',
+      // headless 默认权限是 yolo，聊天会话必须只读
+      '--mode',
+      'plan',
+      '--no-color',
+      '--cwd',
+      opts.workDir,
+      // zcode 不接受模型/effort 参数（模型在 ZCode 内选择）
+      ...(sessionId ? ['--resume', sessionId] : [])
+    ]
+  }
+  return [
+    'exec',
+    text,
+    '--output-format',
+    'json',
+    '--cwd',
+    opts.workDir,
+    ...(opts.modelOverride ? ['--model', opts.modelOverride] : []),
+    ...(opts.effort ? ['--effort', opts.effort] : []),
+    ...(sessionId ? ['--session', sessionId] : [])
+  ]
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/** 整体解析失败时从末尾往前找最后一行可解析的 JSON 对象 */
+function extractLastJsonObject(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    const direct = asRecord(JSON.parse(trimmed))
+    if (direct) return direct
+  } catch {
+    // fall through to per-line scan
+  }
+  const lines = trimmed.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]?.trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const rec = asRecord(JSON.parse(line))
+      if (rec) return rec
+    } catch {
+      // keep scanning upwards
+    }
+  }
+  return null
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return null
+}
+
+interface CliRunOutcome {
+  sessionId: string | null
+  text: string
+  stopReason: string
+  modelUsed: string | null
+}
+
+const FAILURE_STATUSES = new Set(['failed', 'error', 'timeout', 'cancelled', 'aborted'])
+
+/** 把 CLI 的 JSON 输出映射为统一结果；失败状态直接抛错 */
+function outcomeFromPayload(
+  runtimeId: CliResumeRuntimeId,
+  rec: Record<string, unknown>
+): CliRunOutcome {
+  const status = typeof rec.status === 'string' ? rec.status.toLowerCase() : null
+  const isError =
+    rec.is_error === true ||
+    rec.type === 'error' ||
+    (status !== null && FAILURE_STATUSES.has(status))
+
+  const text = firstString(rec.output, rec.result, rec.text, rec.message) ?? ''
+  if (isError) {
+    const detail = firstString(rec.error, rec.message) ?? text
+    throw new Error(
+      detail
+        ? `${runtimeId} 返回错误：${detail}`
+        : `${runtimeId} 运行失败（status=${status ?? 'unknown'}）`
+    )
+  }
+
+  let modelUsed: string | null = null
+  if (typeof rec.model === 'string' && rec.model.trim()) {
+    modelUsed = rec.model.trim()
+  } else {
+    const modelRec = asRecord(rec.model)
+    if (modelRec) {
+      const provider = typeof modelRec.providerId === 'string' ? modelRec.providerId : null
+      const modelId = typeof modelRec.modelId === 'string' ? modelRec.modelId : null
+      if (provider && modelId) modelUsed = `${provider}/${modelId}`
+      else modelUsed = modelId
+    }
+  }
+
+  const stopReason = status
+    ? status === 'succeeded' || status === 'completed' || status === 'ok'
+      ? 'end_turn'
+      : status
+    : 'end_turn'
+
+  return {
+    sessionId: firstString(rec.sessionId, rec.session_id),
+    text,
+    stopReason,
+    modelUsed
+  }
+}
+
+interface RunProcessResult {
+  stdout: string
+  stderr: string
+  exitCode: number | null
+}
+
+function runProcess(
+  runtimeId: CliResumeRuntimeId,
+  resolved: ResolvedCommand,
+  args: string[],
+  workDir: string,
+  timeoutMs: number
+): Promise<RunProcessResult> {
+  return new Promise((resolve, reject) => {
+    let stdoutBuf = ''
+    let stderrBuf = ''
+    let settled = false
+    let timedOut = false
+
+    const child = spawn(resolved.executable, [...resolved.prefixArgs, ...args], {
+      cwd: workDir,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+
+    const cleanup = () => clearTimeout(timeoutTimer)
+    const settleResolve = (value: RunProcessResult) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    const settleReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return
+      timedOut = true
+      if (child.pid) {
+        killProcessTree(child.pid)
+      } else {
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+      }
+      // 给进程树一点退出时间；仍未退出也按超时返回
+      const grace = setTimeout(() => {
+        settleReject(
+          new Error(`${runtimeId} 在 ${timeoutMs}ms 内未完成，已终止进程树`)
+        )
+      }, 1_500)
+      grace.unref()
+    }, timeoutMs)
+    timeoutTimer.unref()
+
+    child.stdin.on('error', () => {
+      // 子进程可能不读 stdin
+    })
+    child.stdin.end()
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      if (stdoutBuf.length < MAX_CAPTURE_BYTES) stdoutBuf += text
+    })
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      if (stderrBuf.length < MAX_CAPTURE_BYTES) stderrBuf += text
+    })
+
+    child.on('error', (err) => {
+      settleReject(err)
+    })
+
+    child.on('close', (code) => {
+      if (timedOut) return // 超时路径已经/将要 reject
+      if (code !== 0) {
+        const detail = (stderrBuf.trim() || stdoutBuf.trim() || `exit=${code ?? 'null'}`).slice(
+          -600
+        )
+        settleReject(new Error(`${runtimeId} 退出码 ${code ?? 'null'}：${detail}`))
+        return
+      }
+      settleResolve({ stdout: stdoutBuf, stderr: stderrBuf, exitCode: code })
+    })
+  })
+}
+
+export class CliResumeSession implements AgentSessionHandle {
+  private currentSessionId: string | null
+  private closed = false
+  private warnedMissingSessionId = false
+
+  constructor(private readonly opts: CliResumeSessionOptions) {
+    this.currentSessionId = opts.resumeSessionId ?? null
+  }
+
+  get sessionId(): string {
+    return this.currentSessionId ?? ''
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  /** resume 型没有常驻进程可启动；只确认初始会话 id（可能为空串） */
+  async start(): Promise<{ sessionId: string }> {
+    if (this.closed) {
+      throw new Error('CLI resume session already closed')
+    }
+    return { sessionId: this.currentSessionId ?? '' }
+  }
+
+  async prompt(
+    text: string,
+    options: { timeoutMs?: number } = {}
+  ): Promise<CliResumePromptResult> {
+    if (this.closed) {
+      throw new Error('CLI resume session already closed')
+    }
+    const trimmed = text.trim()
+    if (!trimmed) {
+      throw new Error('消息内容不能为空')
+    }
+
+    const resolved = this.opts.commandOverride ?? resolveCliCommand(this.opts.runtimeId)
+    if (!resolved) {
+      throw new Error(
+        `CLI runtime "${this.opts.runtimeId}" 未安装或无法解析，无法发送会话消息`
+      )
+    }
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    const args = buildPromptArgs(this.opts, trimmed, this.currentSessionId)
+    safeAppendLog(
+      this.opts.logPath,
+      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} timeoutMs=${timeoutMs}\n`
+    )
+
+    const { stdout, stderr } = await runProcess(
+      this.opts.runtimeId,
+      resolved,
+      args,
+      this.opts.workDir,
+      timeoutMs
+    )
+    safeAppendLog(
+      this.opts.logPath,
+      `\n${stdout}${stderr ? `\n[stderr]\n${stderr}` : ''}\n`
+    )
+
+    const rec = extractLastJsonObject(stdout)
+    if (!rec) {
+      throw new Error(
+        `无法解析 ${this.opts.runtimeId} 的 JSON 输出：${stdout.trim().slice(-300) || '(空)'}`
+      )
+    }
+
+    const outcome = outcomeFromPayload(this.opts.runtimeId, rec)
+
+    if (outcome.sessionId && outcome.sessionId !== this.currentSessionId) {
+      this.currentSessionId = outcome.sessionId
+    } else if (!outcome.sessionId && !this.warnedMissingSessionId) {
+      // 首条消息拿不到会话 id 意味着后续无法续接，必须让用户看见
+      this.warnedMissingSessionId = true
+      const message = `未能从 ${this.opts.runtimeId} 的输出中提取会话 id，后续消息将无法延续上下文（CLI 版本可能需要更新）`
+      safeAppendLog(this.opts.logPath, `[warn] ${message}\n`)
+      this.opts.onEvent?.({ type: 'closed', error: message })
+    }
+
+    safeAppendLog(
+      this.opts.logPath,
+      `[${new Date().toISOString()}] [done] stopReason=${outcome.stopReason} session=${this.currentSessionId ?? 'none'} model=${outcome.modelUsed ?? 'default'}\n`
+    )
+    this.opts.onEvent?.({ type: 'text', text: outcome.text })
+    this.opts.onEvent?.({ type: 'turn-end', stopReason: outcome.stopReason })
+    return { stopReason: outcome.stopReason, text: outcome.text }
+  }
+
+  /** 没有常驻进程；只标记关闭，空闲回收与手动关闭都走这里 */
+  close(): void {
+    this.closed = true
+  }
+
+  async waitForExit(_timeoutMs = 3_000): Promise<void> {
+    // 无进程，无需等待
+  }
+}

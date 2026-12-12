@@ -2,7 +2,12 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AccountStage,
   AgentRole,
+  AgentSession,
+  AgentSessionEvent,
+  AgentSessionEventRecord,
+  AgentSessionSendResult,
   AnalyzeBenchmarkInput,
+  OpenAgentSessionInput,
   BotProfile,
   BrowserBounds,
   BrowserViewState,
@@ -174,6 +179,34 @@ const api: AdeRendererApi = {
     getProfile: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_GET, { projectId }),
     updateProfile: (input: UpdateBotProfileInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_UPDATE, input)
+  },
+
+  agentSession: {
+    open: (input: OpenAgentSessionInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),
+    send: (sessionId: string, text: string, options?: { timeoutMs?: number }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
+    answerPermission: (sessionId: string, requestId: number | string, optionId: string | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION, {
+        sessionId,
+        requestId,
+        optionId
+      }),
+    close: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_CLOSE, { sessionId }),
+    list: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId }),
+    events: (sessionId: string, afterSeq?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_EVENTS, { sessionId, afterSeq }),
+    onEvent: (listener: (record: AgentSessionEventRecord) => void) => {
+      const handler = (_event: IpcRendererEvent, record: AgentSessionEventRecord): void => {
+        listener(record)
+      }
+      ipcRenderer.on(IPC_CHANNELS.EVENT_AGENT_SESSION, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.EVENT_AGENT_SESSION, handler)
+      }
+    }
   },
 
   okr: {
