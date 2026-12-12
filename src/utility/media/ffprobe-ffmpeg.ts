@@ -1,0 +1,522 @@
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createReadStream, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
+import { dirname, extname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import type { VideoProbeMeta } from '../../shared/contracts'
+
+const execFileAsync = promisify(execFile)
+
+const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
+
+interface FfprobeStream {
+  codec_type?: string
+  width?: number
+  height?: number
+  avg_frame_rate?: string
+  r_frame_rate?: string
+  duration?: string
+}
+
+interface FfprobeJson {
+  streams?: FfprobeStream[]
+  format?: {
+    duration?: string
+  }
+}
+
+export interface RenderSlotClipOptions {
+  sourcePath?: string | null
+  durationSec: number
+  outPath: string
+  label: string
+  isImage?: boolean
+}
+
+function parseFrameRate(raw?: string): number {
+  if (!raw) return 0
+  if (raw.includes('/')) {
+    const [numStr, denStr] = raw.split('/')
+    const num = Number(numStr)
+    const den = Number(denStr)
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return num / den
+    }
+    return 0
+  }
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : 0
+}
+
+function isImagePath(filePath: string): boolean {
+  return IMAGE_EXTENSIONS.has(extname(filePath).toLowerCase())
+}
+
+function normalizeDurationSec(durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    return 1.0
+  }
+  return Math.max(0.3, Math.round(durationSec * 10) / 10)
+}
+
+function formatSec(sec: number): string {
+  return sec.toFixed(3)
+}
+
+function toConcatFileLine(filePath: string): string {
+  const normalized = resolve(filePath).replace(/\\/g, '/')
+  const escaped = normalized.replace(/'/g, "'\\''")
+  return `file '${escaped}'`
+}
+
+async function runFfmpeg(args: string[], timeoutMs = 120_000): Promise<void> {
+  try {
+    await execFileAsync('ffmpeg', args, {
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+      windowsHide: true
+    })
+  } catch (err) {
+    const detail =
+      err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+        ? err.stderr.trim().slice(-600)
+        : err instanceof Error
+          ? err.message
+          : String(err)
+    throw new Error(`ffmpeg failed: ${detail}`)
+  }
+}
+
+export async function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise<string>((resolveHash, rejectHash) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', (err) => rejectHash(err))
+    stream.on('end', () => resolveHash(hash.digest('hex')))
+  })
+}
+
+export async function probeVideo(filePath: string): Promise<VideoProbeMeta> {
+  if (!existsSync(filePath)) {
+    throw new Error(`Video file not found: ${filePath}`)
+  }
+
+  let stdout: string
+  try {
+    const res = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true
+      }
+    )
+    stdout = res.stdout
+  } catch (err) {
+    const detail =
+      err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+        ? err.stderr.trim()
+        : err instanceof Error
+          ? err.message
+          : String(err)
+    throw new Error(`ffprobe failed for ${filePath}: ${detail}`)
+  }
+
+  let parsed: FfprobeJson
+  try {
+    parsed = JSON.parse(stdout) as FfprobeJson
+  } catch {
+    throw new Error(`ffprobe returned invalid JSON for ${filePath}`)
+  }
+
+  const streams = parsed.streams ?? []
+  const videoStream = streams.find((s) => s.codec_type === 'video')
+  const audioStream = streams.find((s) => s.codec_type === 'audio')
+
+  const rawDuration = Number(parsed.format?.duration ?? videoStream?.duration ?? 0)
+  const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration * 1000) / 1000 : 0
+
+  const rawFps =
+    parseFrameRate(videoStream?.avg_frame_rate) || parseFrameRate(videoStream?.r_frame_rate) || 30
+  const fps = Math.round(rawFps * 100) / 100
+
+  return {
+    durationSec,
+    width: Number(videoStream?.width ?? 0),
+    height: Number(videoStream?.height ?? 0),
+    fps,
+    hasAudio: Boolean(audioStream)
+  }
+}
+
+export async function extractKeyframes1fps(
+  videoPath: string,
+  outDir: string,
+  maxFrames = 12
+): Promise<string[]> {
+  if (!existsSync(videoPath)) {
+    throw new Error(`Video file not found: ${videoPath}`)
+  }
+
+  mkdirSync(outDir, { recursive: true })
+
+  // Remove any stale extracted frames from earlier runs
+  for (const name of readdirSync(outDir)) {
+    if (/^frame_\d+\.jpg$/i.test(name)) {
+      try {
+        unlinkSync(join(outDir, name))
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
+  const safeMaxFrames = Math.max(1, Math.min(60, Math.floor(maxFrames)))
+  const outPattern = join(outDir, 'frame_%03d.jpg')
+
+  await runFfmpeg([
+    '-y',
+    '-i',
+    videoPath,
+    '-vf',
+    'fps=1,scale=480:-2',
+    '-vframes',
+    String(safeMaxFrames),
+    outPattern
+  ])
+
+  const frames = readdirSync(outDir)
+    .filter((name) => /^frame_\d+\.jpg$/i.test(name))
+    .sort((a, b) => a.localeCompare(b))
+    .map((name) => join(outDir, name))
+
+  // Fallback for very short (<1s) clips where fps=1 might emit 0 frames
+  if (frames.length === 0) {
+    const firstFrame = join(outDir, 'frame_001.jpg')
+    await runFfmpeg([
+      '-y',
+      '-i',
+      videoPath,
+      '-vf',
+      'scale=480:-2',
+      '-vframes',
+      '1',
+      firstFrame
+    ])
+    if (existsSync(firstFrame)) {
+      frames.push(firstFrame)
+    }
+  }
+
+  return frames
+}
+
+export async function renderSlotClip(options: RenderSlotClipOptions): Promise<void> {
+  const dur = normalizeDurationSec(options.durationSec)
+  const durStr = formatSec(dur)
+  const outPath = options.outPath
+  const label = options.label || 'slot'
+
+  mkdirSync(dirname(outPath), { recursive: true })
+
+  const hasValidSource = Boolean(options.sourcePath && existsSync(options.sourcePath))
+  if (!hasValidSource) {
+    // AI placeholder slate: crisp 1080x1920 30fps dark slate + silent stereo AAC
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=#0f172a:s=1080x1920:r=30:d=${durStr}`,
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-t',
+      durStr,
+      '-r',
+      '30',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-b:a',
+      '128k',
+      '-metadata',
+      `comment=${label}`,
+      '-movflags',
+      '+faststart',
+      outPath
+    ])
+    return
+  }
+
+  const sourcePath = options.sourcePath!
+  const treatAsImage = options.isImage ?? isImagePath(sourcePath)
+
+  if (treatAsImage) {
+    const totalFrames = Math.max(9, Math.round(dur * 30))
+    const kenBurnsFilter = [
+      'scale=1200:2134:force_original_aspect_ratio=increase',
+      'crop=1200:2134',
+      `zoompan=z='min(zoom+0.0012,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${totalFrames}:s=1080x1920:fps=30`,
+      'setsar=1',
+      'format=yuv420p'
+    ].join(',')
+
+    try {
+      await runFfmpeg([
+        '-y',
+        '-i',
+        sourcePath,
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=48000',
+        '-vf',
+        kenBurnsFilter,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-t',
+        durStr,
+        '-r',
+        '30',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-b:a',
+        '128k',
+        '-metadata',
+        `comment=${label}`,
+        '-movflags',
+        '+faststart',
+        outPath
+      ])
+    } catch {
+      // Fallback to static image loop if zoompan fails on unusual image formats
+      await runFfmpeg([
+        '-y',
+        '-loop',
+        '1',
+        '-i',
+        sourcePath,
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=48000',
+        '-vf',
+        'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p',
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-t',
+        durStr,
+        '-r',
+        '30',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-b:a',
+        '128k',
+        '-metadata',
+        `comment=${label}`,
+        '-movflags',
+        '+faststart',
+        outPath
+      ])
+    }
+    return
+  }
+
+  // Video source (e.g. bound factory_footage_slot): trim or loop to durationSec, normalize to 1080x1920 30fps
+  const sourceMeta = await probeVideo(sourcePath)
+  const needsLoop = sourceMeta.durationSec > 0 && sourceMeta.durationSec + 0.05 < dur
+
+  const args: string[] = ['-y']
+  if (needsLoop) {
+    args.push('-stream_loop', '-1')
+  }
+  args.push('-i', sourcePath)
+
+  const videoFilter =
+    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p'
+
+  if (sourceMeta.hasAudio) {
+    args.push(
+      '-vf',
+      videoFilter,
+      '-af',
+      'apad',
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a:0',
+      '-t',
+      durStr,
+      '-r',
+      '30',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-b:a',
+      '128k',
+      '-metadata',
+      `comment=${label}`,
+      '-movflags',
+      '+faststart',
+      outPath
+    )
+  } else {
+    args.push(
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=48000',
+      '-vf',
+      videoFilter,
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-t',
+      durStr,
+      '-r',
+      '30',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-b:a',
+      '128k',
+      '-metadata',
+      `comment=${label}`,
+      '-movflags',
+      '+faststart',
+      outPath
+    )
+  }
+
+  await runFfmpeg(args)
+}
+
+export async function concatNormalizedClips(clipPaths: string[], outMp4Path: string): Promise<void> {
+  if (clipPaths.length === 0) {
+    throw new Error('concatNormalizedClips requires at least one clip path')
+  }
+
+  const outDir = dirname(outMp4Path)
+  mkdirSync(outDir, { recursive: true })
+
+  const listPath = join(outDir, `_concat_${Date.now()}_${process.pid}.txt`)
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(listPath, `${clipPaths.map(toConcatFileLine).join('\n')}\n`, 'utf-8')
+
+  try {
+    try {
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listPath,
+        '-c',
+        'copy',
+        '-movflags',
+        '+faststart',
+        outMp4Path
+      ])
+    } catch {
+      // Fallback to re-encoding if stream copy encounters parameter mismatch
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listPath,
+        '-vf',
+        'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,format=yuv420p',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        outMp4Path
+      ])
+    }
+  } finally {
+    if (existsSync(listPath)) {
+      try {
+        unlinkSync(listPath)
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}

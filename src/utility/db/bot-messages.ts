@@ -1,0 +1,136 @@
+import type {
+  BotAction,
+  BotMessage,
+  BotMessageKind,
+  BotMessageRole,
+  BotPreFlightIssue,
+  PlanPreview
+} from '../../shared/contracts'
+import { newId, nowIso, parseJsonArray, type SqlRow } from './store-shared'
+import type { AdeStore } from './store'
+
+export function rowToBotMessage(row: SqlRow): BotMessage {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    role: String(row.role) as BotMessageRole,
+    kind: String(row.kind) as BotMessageKind,
+    text: String(row.text),
+    plan: parsePlanJson(row.plan_json),
+    preFlight: parseJsonArray<BotPreFlightIssue>(row.pre_flight_json),
+    actions: parseJsonArray<BotAction>(row.actions_json),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    runId: row.run_id == null ? null : String(row.run_id),
+    createdAt: String(row.created_at),
+    actedAt: row.acted_at == null ? null : String(row.acted_at),
+    retrospectiveId: row.retro_id == null ? null : String(row.retro_id),
+    // 由外部 Agent 生成时记下“Agent · 模型”；内置规则生成的消息为 null
+    generatedBy: row.generated_by == null ? null : String(row.generated_by)
+  }
+}
+
+function parsePlanJson(raw: unknown): PlanPreview | null {
+  if (typeof raw !== 'string' || !raw) return null
+  try {
+    return JSON.parse(raw) as PlanPreview
+  } catch {
+    return null
+  }
+}
+
+export interface CreateBotMessageInput {
+  projectId: string
+  role: BotMessageRole
+  kind: BotMessageKind
+  text?: string
+  plan?: PlanPreview | null
+  preFlight?: BotPreFlightIssue[]
+  actions?: BotAction[]
+  taskId?: string | null
+  runId?: string | null
+  /** kind === 'retro' 时指向对应的复盘报告 */
+  retrospectiveId?: string | null
+  /** 由外部 Agent 生成时写“Agent · 模型”；内置规则生成的消息不传（null） */
+  generatedBy?: string | null
+  createdAt?: string
+}
+
+export function createBotMessage(store: AdeStore, input: CreateBotMessageInput): BotMessage {
+  const id = newId('msg')
+  const createdAt = input.createdAt ?? nowIso()
+
+  store.db
+    .prepare(
+      `INSERT INTO bot_messages (
+        id, project_id, role, kind, text, plan_json, pre_flight_json,
+        actions_json, task_id, run_id, retro_id, generated_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      input.projectId,
+      input.role,
+      input.kind,
+      input.text ?? '',
+      input.plan ? JSON.stringify(input.plan) : null,
+      input.preFlight && input.preFlight.length > 0 ? JSON.stringify(input.preFlight) : null,
+      input.actions && input.actions.length > 0 ? JSON.stringify(input.actions) : null,
+      input.taskId ?? null,
+      input.runId ?? null,
+      input.retrospectiveId ?? null,
+      input.generatedBy ?? null,
+      createdAt
+    )
+
+  return getBotMessage(store, id)!
+}
+
+export function getBotMessage(store: AdeStore, messageId: string): BotMessage | null {
+  const row = store.db
+    .prepare('SELECT * FROM bot_messages WHERE id = ?')
+    .get(messageId) as SqlRow | undefined
+  return row ? rowToBotMessage(row) : null
+}
+
+export function listBotMessages(store: AdeStore, projectId: string, limit?: number): BotMessage[] {
+  if (limit != null) {
+    const safeLimit = Math.max(1, Math.floor(limit))
+    const rows = store.db
+      .prepare(
+        `SELECT * FROM bot_messages
+         WHERE project_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(projectId, safeLimit) as SqlRow[]
+    return rows.map(rowToBotMessage).reverse()
+  }
+
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM bot_messages
+       WHERE project_id = ?
+       ORDER BY created_at ASC, rowid ASC`
+    )
+    .all(projectId) as SqlRow[]
+  return rows.map(rowToBotMessage)
+}
+
+// 只在未处理过时写入，重复调用不会改写第一次处理的时间
+export function markBotMessageActed(store: AdeStore, messageId: string): void {
+  store.db
+    .prepare('UPDATE bot_messages SET acted_at = ? WHERE id = ? AND acted_at IS NULL')
+    .run(nowIso(), messageId)
+}
+
+export function getLatestBotMessage(store: AdeStore, projectId: string): BotMessage | null {
+  const row = store.db
+    .prepare(
+      `SELECT * FROM bot_messages
+       WHERE project_id = ?
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`
+    )
+    .get(projectId) as SqlRow | undefined
+  return row ? rowToBotMessage(row) : null
+}

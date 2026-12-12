@@ -1,0 +1,283 @@
+import { randomUUID } from 'node:crypto'
+import { utilityProcess, type UtilityProcess } from 'electron'
+import type { UtilityRpcRequest, UtilityRpcResponse } from '@shared/ipc'
+
+export interface UtilityStatusEvent {
+  state: 'starting' | 'running' | 'restarting' | 'stopped' | 'failed'
+  pid?: number
+  restartCount: number
+  maxRestarts: number
+  lastExitCode?: number
+  error?: string
+}
+
+export interface UtilityBridgeOptions {
+  utilityPath: string
+  dataDir: string
+  skillsDir: string
+  requestTimeoutMs?: number
+  maxRestarts?: number
+  onStatusChange?: (status: UtilityStatusEvent) => void
+}
+
+interface PendingRpc {
+  method: string
+  resolve: (value: unknown) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+}
+
+const DEFAULT_TIMEOUT_MS = 120_000
+const DEFAULT_MAX_RESTARTS = 5
+const HEALTHY_RESET_MS = 15_000
+
+export class UtilityBridge {
+  private readonly utilityPath: string
+  private readonly dataDir: string
+  private readonly skillsDir: string
+  private readonly requestTimeoutMs: number
+  private readonly maxRestarts: number
+  private readonly onStatusChange?: (status: UtilityStatusEvent) => void
+
+  private child: UtilityProcess | null = null
+  private pending = new Map<string, PendingRpc>()
+  private disposed = false
+  private restartCount = 0
+  private restartTimer: NodeJS.Timeout | null = null
+  private healthyResetTimer: NodeJS.Timeout | null = null
+
+  constructor(options: UtilityBridgeOptions) {
+    this.utilityPath = options.utilityPath
+    this.dataDir = options.dataDir
+    this.skillsDir = options.skillsDir
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS
+    this.onStatusChange = options.onStatusChange
+  }
+
+  start(): void {
+    if (this.disposed || this.child) {
+      return
+    }
+
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+
+    this.emitStatus({
+      state: 'starting',
+      restartCount: this.restartCount,
+      maxRestarts: this.maxRestarts
+    })
+
+    const proc = utilityProcess.fork(this.utilityPath, [], {
+      env: {
+        ...process.env,
+        ADE_DATA_DIR: this.dataDir,
+        ADE_SKILLS_DIR: this.skillsDir
+      },
+      serviceName: 'tk-money-utility'
+    })
+
+    this.child = proc
+
+    proc.on('spawn', () => {
+      if (this.child !== proc) {
+        return
+      }
+      this.emitStatus({
+        state: 'running',
+        pid: proc.pid,
+        restartCount: this.restartCount,
+        maxRestarts: this.maxRestarts
+      })
+
+      if (this.healthyResetTimer) {
+        clearTimeout(this.healthyResetTimer)
+      }
+      this.healthyResetTimer = setTimeout(() => {
+        if (this.child === proc && !this.disposed) {
+          this.restartCount = 0
+        }
+      }, HEALTHY_RESET_MS)
+    })
+
+    proc.on('message', (raw: unknown) => {
+      this.handleMessage(raw)
+    })
+
+    proc.on('exit', (code: number) => {
+      if (this.child === proc) {
+        this.child = null
+      }
+      if (this.healthyResetTimer) {
+        clearTimeout(this.healthyResetTimer)
+        this.healthyResetTimer = null
+      }
+
+      this.rejectAllPending(new Error(`Utility process exited unexpectedly (code ${code})`))
+
+      if (this.disposed) {
+        this.emitStatus({
+          state: 'stopped',
+          restartCount: this.restartCount,
+          maxRestarts: this.maxRestarts,
+          lastExitCode: code
+        })
+        return
+      }
+
+      this.scheduleRestart(code)
+    })
+  }
+
+  call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new Error(`UtilityBridge is disposed (method: ${method})`))
+    }
+
+    if (!this.child) {
+      if (this.restartCount > this.maxRestarts) {
+        return Promise.reject(
+          new Error(`Utility process failed after ${this.maxRestarts} restarts (method: ${method})`)
+        )
+      }
+      this.start()
+    }
+
+    const proc = this.child
+    if (!proc) {
+      return Promise.reject(new Error(`Utility process unavailable (method: ${method})`))
+    }
+
+    const id = randomUUID()
+    const request: UtilityRpcRequest = { id, method, params }
+    const effectiveTimeoutMs = timeoutMs ?? this.requestTimeoutMs
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Utility RPC timed out after ${effectiveTimeoutMs}ms: ${method}`))
+      }, effectiveTimeoutMs)
+
+      this.pending.set(id, {
+        method,
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer
+      })
+
+      try {
+        proc.postMessage(request)
+      } catch (err) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return
+    }
+    this.disposed = true
+
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    if (this.healthyResetTimer) {
+      clearTimeout(this.healthyResetTimer)
+      this.healthyResetTimer = null
+    }
+
+    this.rejectAllPending(new Error('UtilityBridge disposed'))
+
+    if (this.child) {
+      try {
+        this.child.kill()
+      } catch {
+        // Ignore kill errors during shutdown
+      }
+      this.child = null
+    }
+
+    this.emitStatus({
+      state: 'stopped',
+      restartCount: this.restartCount,
+      maxRestarts: this.maxRestarts
+    })
+  }
+
+  private handleMessage(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') {
+      return
+    }
+    const response = raw as Partial<UtilityRpcResponse>
+    if (typeof response.id !== 'string') {
+      return
+    }
+
+    const entry = this.pending.get(response.id)
+    if (!entry) {
+      return
+    }
+
+    clearTimeout(entry.timer)
+    this.pending.delete(response.id)
+
+    if (response.ok) {
+      entry.resolve(response.result)
+    } else {
+      entry.reject(new Error(response.error ?? `Utility RPC error (${entry.method})`))
+    }
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+      this.pending.delete(id)
+    }
+  }
+
+  private scheduleRestart(exitCode: number): void {
+    this.restartCount += 1
+
+    if (this.restartCount > this.maxRestarts) {
+      this.emitStatus({
+        state: 'failed',
+        restartCount: this.restartCount,
+        maxRestarts: this.maxRestarts,
+        lastExitCode: exitCode,
+        error: `Utility process crashed ${this.maxRestarts} times and will not be restarted automatically.`
+      })
+      return
+    }
+
+    const backoffMs = Math.min(1000 * 2 ** (this.restartCount - 1), 16_000)
+    this.emitStatus({
+      state: 'restarting',
+      restartCount: this.restartCount,
+      maxRestarts: this.maxRestarts,
+      lastExitCode: exitCode
+    })
+
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      if (!this.disposed) {
+        this.start()
+      }
+    }, backoffMs)
+  }
+
+  private emitStatus(status: UtilityStatusEvent): void {
+    try {
+      this.onStatusChange?.(status)
+    } catch (err) {
+      console.error('[utility-bridge] Status listener error:', err)
+    }
+  }
+}

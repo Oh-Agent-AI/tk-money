@@ -1,0 +1,241 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import type {
+  AccountStage,
+  AgentRole,
+  AnalyzeBenchmarkInput,
+  BotProfile,
+  BrowserBounds,
+  BrowserViewState,
+  CloseSprintInput,
+  ConfirmPlanInput,
+  CreateAccountTrackInput,
+  CreateProjectInput,
+  CreateSkuInput,
+  CreateSprintInput,
+  CreateTaskInput,
+  GuardrailCheckInput,
+  ImportAssetInput,
+  OkrDraft,
+  PlanScope,
+  RecordMetricInput,
+  RegisterPublishInput,
+  ReviewTaskInput,
+  RunReplicationInput,
+  RuntimeProviderId,
+  SetRuntimeBindingInput,
+  StoryboardBlueprint,
+  TaskStatus,
+  TransitionTaskInput,
+  UpdateBotProfileInput,
+  UpdateKeyResultInput,
+  UpdateTaskInput
+} from '@shared/contracts'
+import { IPC_CHANNELS, type AdeRendererApi, type FilePickerOptions } from '@shared/ipc'
+
+const api: AdeRendererApi = {
+  projects: {
+    list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
+    create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input)
+  },
+
+  skus: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.SKUS_LIST, { projectId }),
+    create: (input: CreateSkuInput) => ipcRenderer.invoke(IPC_CHANNELS.SKUS_CREATE, input)
+  },
+
+  assets: {
+    list: (projectId: string, skuId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.ASSETS_LIST, { projectId, skuId }),
+    import: (input: ImportAssetInput) => ipcRenderer.invoke(IPC_CHANNELS.ASSETS_IMPORT, input)
+  },
+
+  benchmarks: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BENCHMARKS_LIST, { projectId }),
+    analyze: (input: AnalyzeBenchmarkInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BENCHMARKS_ANALYZE, input),
+    updateBlueprint: (benchmarkId: string, blueprint: StoryboardBlueprint) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BENCHMARKS_UPDATE_BLUEPRINT, { benchmarkId, blueprint })
+  },
+
+  replication: {
+    run: (input: RunReplicationInput) => ipcRenderer.invoke(IPC_CHANNELS.REPLICATION_RUN, input)
+  },
+
+  accounts: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_LIST, { projectId }),
+    create: (input: CreateAccountTrackInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_CREATE, input),
+    updateStage: (accountId: string, stage: AccountStage, note?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_UPDATE_STAGE, { accountId, stage, note }),
+    updateProxy: (accountId: string, proxyUrl: string | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY, { accountId, proxyUrl })
+  },
+
+  tasks: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST, { projectId }),
+    create: (input: CreateTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_CREATE, input),
+    update: (input: UpdateTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_UPDATE, input),
+    updateStatus: (taskId: string, status: TaskStatus, summary?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_UPDATE_STATUS, { taskId, status, summary }),
+    transition: (input: TransitionTaskInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_TRANSITION, input),
+    review: (input: ReviewTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_REVIEW, input),
+    runExecutor: (taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_RUN_EXECUTOR, {
+        taskId,
+        retryOfRunId: options?.retryOfRunId,
+        triggeredBy: options?.triggeredBy
+      }),
+    cancelRun: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_CANCEL_RUN, { runId }),
+    getRunLog: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_GET_RUN_LOG, { runId }),
+    listRuns: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST_RUNS, { taskId })
+  },
+
+  executor: {
+    capabilities: () => ipcRenderer.invoke(IPC_CHANNELS.EXECUTOR_CAPABILITIES)
+  },
+
+  runtimes: {
+    detect: () => ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_DETECT),
+    getBindings: (projectId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_GET_BINDINGS, projectId ? { projectId } : undefined),
+    setBinding: (input: SetRuntimeBindingInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SET_BINDING, input),
+    clearProjectBinding: (projectId: string, agentRole: AgentRole) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
+    test: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_TEST, { runtimeId })
+  },
+
+  sprints: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.SPRINTS_LIST, { projectId }),
+    create: (input: CreateSprintInput) => ipcRenderer.invoke(IPC_CHANNELS.SPRINTS_CREATE, input),
+    close: (input: CloseSprintInput) => ipcRenderer.invoke(IPC_CHANNELS.SPRINTS_CLOSE, input),
+    snapshots: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SPRINTS_SNAPSHOTS, { projectId })
+  },
+
+  publish: {
+    list: (projectId: string, taskId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_LIST, { projectId, taskId }),
+    requestApproval: (taskId: string, actor?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_REQUEST_APPROVAL, { taskId, actor }),
+    register: (input: RegisterPublishInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PUBLISH_REGISTER, input)
+  },
+
+  workbench: {
+    summary: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORKBENCH_SUMMARY, { projectId })
+  },
+
+  approvals: {
+    list: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_LIST, { projectId }),
+    resolve: (approvalId: string, status: 'approved' | 'rejected', note?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_RESOLVE, { approvalId, status, note })
+  },
+
+  guardrails: {
+    check: (input: GuardrailCheckInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.GUARDRAILS_CHECK, input)
+  },
+
+  audit: {
+    list: (projectId?: string, limit?: number, taskId?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AUDIT_LIST, { projectId, limit, taskId })
+  },
+
+  skills: {
+    list: () => ipcRenderer.invoke(IPC_CHANNELS.SKILLS_LIST)
+  },
+
+  tools: {
+    list: () => ipcRenderer.invoke(IPC_CHANNELS.TOOLS_LIST)
+  },
+
+  coordinator: {
+    plan: (projectId: string, prompt: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_PLAN, { projectId, prompt }),
+    preview: (projectId: string, prompt: string, scope?: PlanScope) =>
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_PREVIEW, { projectId, prompt, scope }),
+    confirm: (input: ConfirmPlanInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_CONFIRM, input)
+  },
+
+  bot: {
+    send: (projectId: string, text: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text }),
+    act: (projectId: string, messageId: string, actionId: string, note?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_ACT, { projectId, messageId, actionId, note }),
+    listMessages: (projectId: string, limit?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_MESSAGES_LIST, { projectId, limit }),
+    status: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_STATUS, { projectId }),
+    pause: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_PAUSE, { projectId }),
+    getProfile: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_GET, { projectId }),
+    updateProfile: (input: UpdateBotProfileInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_UPDATE, input)
+  },
+
+  okr: {
+    overview: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.OKR_OVERVIEW, { projectId }),
+    setObjective: (projectId: string, draft: OkrDraft) =>
+      ipcRenderer.invoke(IPC_CHANNELS.OKR_SET_OBJECTIVE, { projectId, draft }),
+    recordMetric: (input: RecordMetricInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.OKR_RECORD_METRIC, input),
+    evaluate: (objectiveId: string) => ipcRenderer.invoke(IPC_CHANNELS.OKR_EVALUATE, { objectiveId }),
+    updateKeyResult: (input: UpdateKeyResultInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.OKR_UPDATE_KR, input),
+    closeCycle: (objectiveId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.OKR_CLOSE_CYCLE, { objectiveId })
+  },
+
+  utility: {
+    health: () => ipcRenderer.invoke(IPC_CHANNELS.UTILITY_HEALTH)
+  },
+
+  browser: {
+    attach: (accountTrackId: string, bounds: BrowserBounds, initialUrl?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_ATTACH, { accountTrackId, bounds, initialUrl }),
+    hide: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_HIDE),
+    resize: (bounds: BrowserBounds) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_RESIZE, bounds),
+    navigate: (accountTrackId: string, url: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_NAVIGATE, { accountTrackId, url }),
+    goBack: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_GO_BACK, { accountTrackId }),
+    reload: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_RELOAD, { accountTrackId }),
+    getState: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_GET_STATE, { accountTrackId }),
+    captureScreenshot: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CAPTURE_SCREENSHOT, { accountTrackId }),
+    onStateChange: (listener: (state: BrowserViewState) => void) => {
+      const handler = (_event: IpcRendererEvent, state: BrowserViewState): void => {
+        listener(state)
+      }
+      ipcRenderer.on(IPC_CHANNELS.EVENT_BROWSER_STATE, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.EVENT_BROWSER_STATE, handler)
+      }
+    }
+  },
+
+  dialog: {
+    pickFiles: (options?: FilePickerOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.DIALOG_PICK_FILES, options)
+  },
+
+  shell: {
+    openPath: (targetPath: string, revealInFolder?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHELL_OPEN_PATH, { targetPath, revealInFolder })
+  },
+
+  secrets: {
+    set: (key: string, plaintext: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SECRETS_SET, { key, plaintext }),
+    has: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_HAS, { key }),
+    delete: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_DELETE, { key }),
+    listKeys: () => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_LIST_KEYS)
+  }
+}
+
+contextBridge.exposeInMainWorld('ade', api)

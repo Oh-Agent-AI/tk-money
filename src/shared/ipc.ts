@@ -1,0 +1,309 @@
+import type {
+  AccountStage,
+  AccountTrack,
+  AgentRun,
+  AnalyzeBenchmarkInput,
+  Approval,
+  Asset,
+  AuditLog,
+  Benchmark,
+  AgentRole,
+  BotMessage,
+  BotProfile,
+  BotStatus,
+  BrowserBounds,
+  BrowserViewState,
+  CloneRunResult,
+  KeyResult,
+  KrEvaluation,
+  MetricSnapshot,
+  CloseSprintInput,
+  ConfirmPlanInput,
+  CreateAccountTrackInput,
+  CreateProjectInput,
+  CreateSkuInput,
+  CreateSprintInput,
+  CreateTaskInput,
+  ExecutorCapability,
+  GuardrailCheckInput,
+  GuardrailDecision,
+  ImportAssetInput,
+  Objective,
+  OkrDraft,
+  OkrOverview,
+  PlanPreview,
+  PlanScope,
+  Project,
+  PublishRecord,
+  RecordMetricInput,
+  RegisterPublishInput,
+  Retrospective,
+  ReviewTaskInput,
+  RunReplicationInput,
+  RuntimeBinding,
+  RuntimeInfo,
+  RuntimeProviderId,
+  RuntimeTestResult,
+  SetRuntimeBindingInput,
+  SkillMeta,
+  Sku,
+  Sprint,
+  SprintSnapshot,
+  StoryboardBlueprint,
+  Task,
+  TaskStatus,
+  ToolSpec,
+  TransitionTaskInput,
+  UpdateBotProfileInput,
+  UpdateKeyResultInput,
+  UpdateTaskInput,
+  WorkbenchSummary
+} from './contracts'
+
+export const IPC_CHANNELS = {
+  // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
+  PROJECTS_LIST: 'ade:projects:list',
+  PROJECTS_CREATE: 'ade:projects:create',
+  SKUS_LIST: 'ade:skus:list',
+  SKUS_CREATE: 'ade:skus:create',
+  ASSETS_LIST: 'ade:assets:list',
+  ASSETS_IMPORT: 'ade:assets:import',
+  BENCHMARKS_LIST: 'ade:benchmarks:list',
+  BENCHMARKS_ANALYZE: 'ade:benchmarks:analyze',
+  BENCHMARKS_UPDATE_BLUEPRINT: 'ade:benchmarks:updateBlueprint',
+  REPLICATION_RUN: 'ade:replication:run',
+  ACCOUNTS_LIST: 'ade:accounts:list',
+  ACCOUNTS_CREATE: 'ade:accounts:create',
+  ACCOUNTS_UPDATE_STAGE: 'ade:accounts:updateStage',
+  ACCOUNTS_UPDATE_PROXY: 'ade:accounts:updateProxy',
+  TASKS_LIST: 'ade:tasks:list',
+  TASKS_CREATE: 'ade:tasks:create',
+  TASKS_UPDATE: 'ade:tasks:update',
+  TASKS_UPDATE_STATUS: 'ade:tasks:updateStatus',
+  TASKS_TRANSITION: 'ade:tasks:transition',
+  TASKS_REVIEW: 'ade:tasks:review',
+  TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
+  TASKS_CANCEL_RUN: 'ade:tasks:cancelRun',
+  TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
+  TASKS_LIST_RUNS: 'ade:tasks:listRuns',
+  EXECUTOR_CAPABILITIES: 'ade:executor:capabilities',
+  RUNTIMES_DETECT: 'ade:runtimes:detect',
+  RUNTIMES_GET_BINDINGS: 'ade:runtimes:getBindings',
+  RUNTIMES_SET_BINDING: 'ade:runtimes:setBinding',
+  RUNTIMES_TEST: 'ade:runtimes:test',
+  SPRINTS_LIST: 'ade:sprints:list',
+  SPRINTS_CREATE: 'ade:sprints:create',
+  SPRINTS_CLOSE: 'ade:sprints:close',
+  SPRINTS_SNAPSHOTS: 'ade:sprints:snapshots',
+  PUBLISH_LIST: 'ade:publish:list',
+  PUBLISH_REQUEST_APPROVAL: 'ade:publish:requestApproval',
+  PUBLISH_REGISTER: 'ade:publish:register',
+  WORKBENCH_SUMMARY: 'ade:workbench:summary',
+  APPROVALS_LIST: 'ade:approvals:list',
+  APPROVALS_RESOLVE: 'ade:approvals:resolve',
+  GUARDRAILS_CHECK: 'ade:guardrails:check',
+  AUDIT_LIST: 'ade:audit:list',
+  SKILLS_LIST: 'ade:skills:list',
+  TOOLS_LIST: 'ade:tools:list',
+  COORDINATOR_PLAN: 'ade:coordinator:plan',
+  COORDINATOR_PREVIEW: 'ade:coordinator:preview',
+  COORDINATOR_CONFIRM: 'ade:coordinator:confirm',
+  BOT_SEND: 'ade:bot:send',
+  BOT_ACT: 'ade:bot:act',
+  BOT_MESSAGES_LIST: 'ade:bot:messages:list',
+  BOT_STATUS: 'ade:bot:status',
+  BOT_PAUSE: 'ade:bot:pause',
+  BOT_PROFILE_GET: 'ade:bot:profile:get',
+  BOT_PROFILE_UPDATE: 'ade:bot:profile:update',
+  RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
+  OKR_OVERVIEW: 'ade:okr:overview',
+  OKR_SET_OBJECTIVE: 'ade:okr:setObjective',
+  OKR_RECORD_METRIC: 'ade:okr:recordMetric',
+  OKR_EVALUATE: 'ade:okr:evaluate',
+  OKR_UPDATE_KR: 'ade:okr:updateKeyResult',
+  OKR_CLOSE_CYCLE: 'ade:okr:closeCycle',
+  UTILITY_HEALTH: 'ade:utility:health',
+
+  // Main-owned browser sandbox controls
+  BROWSER_ATTACH: 'ade:browser:attach',
+  BROWSER_HIDE: 'ade:browser:hide',
+  BROWSER_RESIZE: 'ade:browser:resize',
+  BROWSER_NAVIGATE: 'ade:browser:navigate',
+  BROWSER_GO_BACK: 'ade:browser:goBack',
+  BROWSER_RELOAD: 'ade:browser:reload',
+  BROWSER_GET_STATE: 'ade:browser:getState',
+  BROWSER_CAPTURE_SCREENSHOT: 'ade:browser:captureScreenshot',
+
+  // Main-owned native dialogs & shell helpers
+  DIALOG_PICK_FILES: 'ade:dialog:pickFiles',
+  SHELL_OPEN_PATH: 'ade:shell:openPath',
+
+  // Main-owned secrets (safeStorage - renderer never receives plaintext values)
+  SECRETS_SET: 'ade:secrets:set',
+  SECRETS_HAS: 'ade:secrets:has',
+  SECRETS_DELETE: 'ade:secrets:delete',
+  SECRETS_LIST_KEYS: 'ade:secrets:listKeys',
+
+  // Events pushed from Main -> Renderer
+  EVENT_BROWSER_STATE: 'ade:event:browserState',
+  EVENT_UTILITY_STATUS: 'ade:event:utilityStatus'
+} as const
+
+export interface UtilityRpcRequest {
+  id: string
+  method: string
+  params?: unknown
+}
+
+export interface UtilityRpcResponse {
+  id: string
+  ok: boolean
+  result?: unknown
+  error?: string
+}
+
+export interface FilePickerOptions {
+  title?: string
+  filters?: { name: string; extensions: string[] }[]
+  multiSelections?: boolean
+}
+
+export interface AdeRendererApi {
+  projects: {
+    list(): Promise<Project[]>
+    create(input: CreateProjectInput): Promise<Project>
+  }
+  skus: {
+    list(projectId: string): Promise<Sku[]>
+    create(input: CreateSkuInput): Promise<Sku>
+  }
+  assets: {
+    list(projectId: string, skuId?: string): Promise<Asset[]>
+    import(input: ImportAssetInput): Promise<Asset>
+  }
+  benchmarks: {
+    list(projectId: string): Promise<Benchmark[]>
+    analyze(input: AnalyzeBenchmarkInput): Promise<{ benchmark: Benchmark; blueprint: StoryboardBlueprint }>
+    updateBlueprint(benchmarkId: string, blueprint: StoryboardBlueprint): Promise<Benchmark>
+  }
+  replication: {
+    run(input: RunReplicationInput): Promise<CloneRunResult>
+  }
+  accounts: {
+    list(projectId: string): Promise<AccountTrack[]>
+    create(input: CreateAccountTrackInput): Promise<AccountTrack>
+    updateStage(accountId: string, stage: AccountStage, note?: string): Promise<AccountTrack>
+    updateProxy(accountId: string, proxyUrl: string | null): Promise<AccountTrack>
+  }
+  tasks: {
+    list(projectId: string): Promise<Task[]>
+    create(input: CreateTaskInput): Promise<Task>
+    update(input: UpdateTaskInput): Promise<Task>
+    updateStatus(taskId: string, status: TaskStatus, summary?: string): Promise<Task>
+    transition(input: TransitionTaskInput): Promise<Task>
+    review(input: ReviewTaskInput): Promise<Task>
+    runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<{ task: Task; run: AgentRun }>
+    cancelRun(runId: string): Promise<{ cancelled: boolean; run: AgentRun | null }>
+    getRunLog(runId: string): Promise<{ runId: string; log: string; logPath: string | null }>
+    listRuns(taskId: string): Promise<AgentRun[]>
+  }
+  executor: {
+    capabilities(): Promise<ExecutorCapability[]>
+  }
+  runtimes: {
+    detect(): Promise<RuntimeInfo[]>
+    /** 不带项目：全局默认。带项目：该项目实际生效的绑定，每份带来源标记 */
+    getBindings(projectId?: string): Promise<RuntimeBinding[]>
+    /** 入参带 projectId 时写入该项目的覆盖，否则改全局默认 */
+    setBinding(input: SetRuntimeBindingInput): Promise<RuntimeBinding>
+    /** 删除某项目的覆盖，回到沿用全局默认，返回删除后生效的绑定 */
+    clearProjectBinding(projectId: string, agentRole: AgentRole): Promise<RuntimeBinding>
+    test(runtimeId: RuntimeProviderId): Promise<RuntimeTestResult>
+  }
+  sprints: {
+    list(projectId: string): Promise<Sprint[]>
+    create(input: CreateSprintInput): Promise<Sprint>
+    close(input: CloseSprintInput): Promise<{ snapshot: SprintSnapshot; nextSprint: Sprint | null }>
+    snapshots(projectId: string): Promise<SprintSnapshot[]>
+  }
+  publish: {
+    list(projectId: string, taskId?: string): Promise<PublishRecord[]>
+    requestApproval(taskId: string, actor?: string): Promise<Approval>
+    register(input: RegisterPublishInput): Promise<{ record: PublishRecord; deduplicated: boolean }>
+  }
+  workbench: {
+    summary(projectId: string): Promise<WorkbenchSummary>
+  }
+  approvals: {
+    list(projectId?: string): Promise<Approval[]>
+    resolve(
+      approvalId: string,
+      status: 'approved' | 'rejected',
+      note?: string
+    ): Promise<Approval>
+  }
+  guardrails: {
+    check(input: GuardrailCheckInput): Promise<GuardrailDecision>
+  }
+  audit: {
+    list(projectId?: string, limit?: number, taskId?: string): Promise<AuditLog[]>
+  }
+  skills: {
+    list(): Promise<SkillMeta[]>
+  }
+  tools: {
+    list(): Promise<ToolSpec[]>
+  }
+  coordinator: {
+    plan(projectId: string, prompt: string): Promise<{ reply: string; createdTasks: Task[] }>
+    preview(projectId: string, prompt: string, scope?: PlanScope): Promise<PlanPreview>
+    confirm(input: ConfirmPlanInput): Promise<{ createdTasks: Task[]; deduplicated: boolean; warnings: string[] }>
+  }
+  bot: {
+    send(projectId: string, text: string): Promise<BotMessage[]>
+    act(projectId: string, messageId: string, actionId: string, note?: string): Promise<BotMessage[]>
+    listMessages(projectId: string, limit?: number): Promise<BotMessage[]>
+    status(projectId: string): Promise<BotStatus>
+    pause(projectId: string): Promise<BotStatus>
+    /** 项目 Bot 的介绍；第一次读取时写入默认值 */
+    getProfile(projectId: string): Promise<BotProfile>
+    updateProfile(input: UpdateBotProfileInput): Promise<BotProfile>
+  }
+  okr: {
+    overview(projectId: string): Promise<OkrOverview>
+    /** 用一份草案直接开启新周期（CEO 自己写 OKR，或采用复盘里的下一周期草案） */
+    setObjective(projectId: string, draft: OkrDraft): Promise<Objective>
+    recordMetric(input: RecordMetricInput): Promise<MetricSnapshot>
+    /** 立即按当前数据重新评分，返回本次每条 KR 的评分 */
+    evaluate(objectiveId: string): Promise<KrEvaluation[]>
+    updateKeyResult(input: UpdateKeyResultInput): Promise<KeyResult>
+    /** 结束周期：出期末评分和复盘，Bot 会在对话里发出复盘卡片 */
+    closeCycle(objectiveId: string): Promise<Retrospective>
+  }
+  utility: {
+    health(): Promise<{ ok: boolean; pid: number; dbPath: string; skillsCount: number }>
+  }
+  browser: {
+    attach(accountTrackId: string, bounds: BrowserBounds, initialUrl?: string): Promise<BrowserViewState>
+    hide(): Promise<void>
+    resize(bounds: BrowserBounds): Promise<void>
+    navigate(accountTrackId: string, url: string): Promise<BrowserViewState>
+    goBack(accountTrackId: string): Promise<void>
+    reload(accountTrackId: string): Promise<void>
+    getState(accountTrackId: string): Promise<BrowserViewState | null>
+    captureScreenshot(accountTrackId: string): Promise<string | null>
+    onStateChange(listener: (state: BrowserViewState) => void): () => void
+  }
+  dialog: {
+    pickFiles(options?: FilePickerOptions): Promise<string[]>
+  }
+  shell: {
+    openPath(targetPath: string, revealInFolder?: boolean): Promise<void>
+  }
+  secrets: {
+    set(key: string, plaintext: string): Promise<void>
+    has(key: string): Promise<boolean>
+    delete(key: string): Promise<void>
+    listKeys(): Promise<string[]>
+  }
+}

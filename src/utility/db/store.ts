@@ -1,0 +1,649 @@
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import type {
+  AccountStage,
+  AccountTrack,
+  AgentRole,
+  AgentRun,
+  Approval,
+  ApprovalStatus,
+  Asset,
+  AssetVerificationStatus,
+  AuditLog,
+  Benchmark,
+  BotMessage,
+  BotProfile,
+  CloseSprintInput,
+  CostEntry,
+  CreateAccountTrackInput,
+  CreateProjectInput,
+  CreateSkuInput,
+  CreateSprintInput,
+  CreateTaskInput,
+  KeyResult,
+  KrEvaluation,
+  KrEvaluationKind,
+  MetricSnapshot,
+  Objective,
+  Project,
+  ProjectMemoryEntry,
+  PublishRecord,
+  RegisterPublishInput,
+  RetroReviewStatus,
+  Retrospective,
+  ReviewTaskInput,
+  RuntimeBinding,
+  SetRuntimeBindingInput,
+  Sku,
+  Sprint,
+  SprintSnapshot,
+  StoryboardBlueprint,
+  Task,
+  TaskStatus,
+  TransitionTaskInput,
+  UpdateBotProfileInput,
+  UpdateTaskInput,
+  WorkbenchSummary
+} from '../../shared/contracts'
+import { openDatabase } from './schema'
+import {
+  closeObjective,
+  createKeyResult,
+  createObjective,
+  createProjectMemory,
+  getActiveObjective,
+  getKeyResult,
+  getLatestClosedObjective,
+  getObjective,
+  listKeyResults,
+  listProjectMemory,
+  updateKeyResultRow,
+  type CreateKeyResultInput,
+  type CreateObjectiveInput,
+  type CreateProjectMemoryInput,
+  type UpdateKeyResultPatch
+} from './okr'
+import {
+  createKrEvaluation,
+  createRetrospective,
+  getLatestKrEvaluations,
+  getRetrospective,
+  listKrEvaluations,
+  listRetrospectives,
+  setRetrospectiveReview,
+  type CreateKrEvaluationInput,
+  type CreateRetrospectiveInput
+} from './okr-reviews'
+import {
+  insertMetricSnapshot,
+  listMetricSnapshots,
+  type InsertMetricSnapshotInput,
+  type MetricSnapshotFilter
+} from './metrics'
+import {
+  createBotMessage,
+  getBotMessage,
+  getLatestBotMessage,
+  listBotMessages,
+  markBotMessageActed,
+  type CreateBotMessageInput
+} from './bot-messages'
+import {
+  ensureBotState,
+  getBotState,
+  setBotPaused,
+  setBotPendingPlanToken,
+  type BotStateRecord
+} from './bot-state'
+import {
+  nowIso,
+  type CreateAgentRunInput,
+  type CreateApprovalInput,
+  type CreateAssetRecordInput,
+  type CreateBenchmarkRecordInput,
+  type DailySpendScope,
+  type PlanConfirmationRecord,
+  type RecordActivityInput,
+  type RecordAuditInput,
+  type RecordCostInput,
+  type UpdateAgentRunInput
+} from './store-shared'
+import { createProject, getProject, listProjects, createSku, getSku, listSkus } from './projects'
+import {
+  createAsset,
+  createBenchmark,
+  getAsset,
+  getBenchmark,
+  getNextAssetVersion,
+  listAssets,
+  listBenchmarks,
+  listTaskArtifacts,
+  updateAssetVerificationStatus,
+  updateBenchmarkBlueprint
+} from './assets'
+import {
+  createAccountTrack,
+  getAccountTrack,
+  listAccountTracks,
+  updateAccountProxy,
+  updateAccountStage
+} from './account-tracks'
+import { createTask, getTask, listTasks, updateTask, updateTaskStatus } from './tasks'
+import { reviewTask, transitionTask } from './task-lifecycle'
+import {
+  clearProjectRuntimeBinding,
+  createAgentRun,
+  getAgentRun,
+  getRuntimeBinding,
+  listAgentRuns,
+  listRuntimeBindings,
+  setRuntimeBinding,
+  updateAgentRun
+} from './agent-runs'
+import { getBotProfile, updateBotProfile } from './bot-profiles'
+import {
+  closeSprint,
+  createSprint,
+  getActiveSprint,
+  getSprint,
+  listSprintSnapshots,
+  listSprints
+} from './sprints'
+import { createApproval, getApproval, listApprovals, resolveApproval } from './approvals'
+import { listPublishRecords, registerPublish, requestPublishApproval } from './publish'
+import {
+  getDailyPublishCount,
+  getDailySpend,
+  getLastPublishTimestamp,
+  getMonthlySpend,
+  getPlanConfirmation,
+  getWorkbenchSummary,
+  listAuditLogs,
+  recordActivity,
+  recordAudit,
+  recordCost,
+  savePlanConfirmation
+} from './analytics'
+import { seedDemoProjectIfEmpty } from './demo-seed'
+
+export { computeCopyHash } from './store-shared'
+export type {
+  CreateAgentRunInput,
+  CreateApprovalInput,
+  CreateAssetRecordInput,
+  CreateBenchmarkRecordInput,
+  DailySpendScope,
+  PlanConfirmationRecord,
+  RecordActivityInput,
+  RecordAuditInput,
+  RecordCostInput,
+  UpdateAgentRunInput
+} from './store-shared'
+export type { CreateBotMessageInput } from './bot-messages'
+export type { BotStateRecord } from './bot-state'
+export type {
+  CreateKeyResultInput,
+  CreateObjectiveInput,
+  CreateProjectMemoryInput,
+  UpdateKeyResultPatch
+} from './okr'
+export type { CreateKrEvaluationInput, CreateRetrospectiveInput } from './okr-reviews'
+export type { InsertMetricSnapshotInput, MetricSnapshotFilter } from './metrics'
+
+export class AdeStore {
+  readonly db: DatabaseSync
+  readonly dbPath: string
+  readonly dataDir: string | null
+
+  constructor(dbPath: string, dataDir?: string) {
+    this.dbPath = dbPath
+    this.dataDir = dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : null)
+
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true })
+    }
+    this.db = openDatabase(dbPath)
+    this.recoverInterruptedAgentRuns()
+  }
+
+  /**
+   * Runs left 'running' by a previous process crash would never converge to a
+   * terminal state and would block new executions forever. Safe to call at
+   * construction time only — no in-flight runs can exist yet.
+   */
+  private recoverInterruptedAgentRuns(): void {
+    this.db
+      .prepare(
+        `UPDATE agent_runs
+         SET status = 'failed',
+             error_message = COALESCE(error_message, 'utility 进程中断，执行记录已标记为失败'),
+             finished_at = COALESCE(finished_at, ?)
+         WHERE status IN ('running', 'queued')`
+      )
+      .run(nowIso())
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  // ==================== Projects ====================
+
+  listProjects(): Project[] {
+    return listProjects(this)
+  }
+
+  getProject(projectId: string): Project | null {
+    return getProject(this, projectId)
+  }
+
+  createProject(input: CreateProjectInput & { isDemo?: boolean }): Project {
+    return createProject(this, input)
+  }
+
+  // ==================== SKUs ====================
+
+  listSkus(projectId: string): Sku[] {
+    return listSkus(this, projectId)
+  }
+
+  getSku(skuId: string): Sku | null {
+    return getSku(this, skuId)
+  }
+
+  createSku(input: CreateSkuInput): Sku {
+    return createSku(this, input)
+  }
+
+  // ==================== Assets ====================
+
+  listAssets(projectId: string, skuId?: string): Asset[] {
+    return listAssets(this, projectId, skuId)
+  }
+
+  getAsset(assetId: string): Asset | null {
+    return getAsset(this, assetId)
+  }
+
+  createAsset(input: CreateAssetRecordInput): Asset {
+    return createAsset(this, input)
+  }
+
+  updateAssetVerificationStatus(assetId: string, status: AssetVerificationStatus): Asset {
+    return updateAssetVerificationStatus(this, assetId, status)
+  }
+
+  listTaskArtifacts(taskId: string): Asset[] {
+    return listTaskArtifacts(this, taskId)
+  }
+
+  getNextAssetVersion(taskId: string | null, benchmarkId?: string | null): number {
+    return getNextAssetVersion(this, taskId, benchmarkId)
+  }
+
+  // ==================== Benchmarks ====================
+
+  listBenchmarks(projectId: string): Benchmark[] {
+    return listBenchmarks(this, projectId)
+  }
+
+  getBenchmark(benchmarkId: string): Benchmark | null {
+    return getBenchmark(this, benchmarkId)
+  }
+
+  createBenchmark(input: CreateBenchmarkRecordInput): Benchmark {
+    return createBenchmark(this, input)
+  }
+
+  updateBenchmarkBlueprint(benchmarkId: string, blueprint: StoryboardBlueprint): Benchmark {
+    return updateBenchmarkBlueprint(this, benchmarkId, blueprint)
+  }
+
+  // ==================== Account Tracks ====================
+
+  listAccountTracks(projectId: string): AccountTrack[] {
+    return listAccountTracks(this, projectId)
+  }
+
+  getAccountTrack(accountId: string): AccountTrack | null {
+    return getAccountTrack(this, accountId)
+  }
+
+  createAccountTrack(input: CreateAccountTrackInput): AccountTrack {
+    return createAccountTrack(this, input)
+  }
+
+  updateAccountStage(accountId: string, stage: AccountStage, note?: string): AccountTrack {
+    return updateAccountStage(this, accountId, stage, note)
+  }
+
+  updateAccountProxy(accountId: string, proxyUrl: string | null): AccountTrack {
+    return updateAccountProxy(this, accountId, proxyUrl)
+  }
+
+  // ==================== Tasks ====================
+
+  listTasks(projectId: string): Task[] {
+    return listTasks(this, projectId)
+  }
+
+  getTask(taskId: string): Task | null {
+    return getTask(this, taskId)
+  }
+
+  createTask(input: CreateTaskInput): Task {
+    return createTask(this, input)
+  }
+
+  updateTask(input: UpdateTaskInput): Task {
+    return updateTask(this, input)
+  }
+
+  updateTaskStatus(taskId: string, status: TaskStatus, summary?: string): Task {
+    return updateTaskStatus(this, taskId, status, summary)
+  }
+
+  // ==================== Task State Machine ====================
+
+  transitionTask(input: TransitionTaskInput): Task {
+    return transitionTask(this, input)
+  }
+
+  reviewTask(input: ReviewTaskInput): Task {
+    return reviewTask(this, input)
+  }
+
+  // ==================== Agent Runs ====================
+
+  createAgentRun(input: CreateAgentRunInput): AgentRun {
+    return createAgentRun(this, input)
+  }
+
+  updateAgentRun(runId: string, patch: UpdateAgentRunInput): AgentRun {
+    return updateAgentRun(this, runId, patch)
+  }
+
+  listAgentRuns(taskId: string): AgentRun[] {
+    return listAgentRuns(this, taskId)
+  }
+
+  getAgentRun(runId: string): AgentRun | null {
+    return getAgentRun(this, runId)
+  }
+
+  // ==================== Runtime Bindings ====================
+  // 解析顺序：项目自设 > 全局默认 > 内置兜底；scope 标记来源
+
+  getRuntimeBinding(agentRole: AgentRole, projectId?: string): RuntimeBinding {
+    return getRuntimeBinding(this, agentRole, projectId)
+  }
+
+  listRuntimeBindings(projectId?: string): RuntimeBinding[] {
+    return listRuntimeBindings(this, projectId)
+  }
+
+  setRuntimeBinding(input: SetRuntimeBindingInput): RuntimeBinding {
+    return setRuntimeBinding(this, input)
+  }
+
+  clearProjectRuntimeBinding(projectId: string, agentRole: AgentRole): RuntimeBinding {
+    return clearProjectRuntimeBinding(this, projectId, agentRole)
+  }
+
+  // ==================== 项目 Bot 的介绍 ====================
+
+  getBotProfile(projectId: string): BotProfile {
+    return getBotProfile(this, projectId)
+  }
+
+  updateBotProfile(input: UpdateBotProfileInput): BotProfile {
+    return updateBotProfile(this, input)
+  }
+
+  // ==================== Sprints & Snapshots ====================
+
+  listSprints(projectId: string): Sprint[] {
+    return listSprints(this, projectId)
+  }
+
+  getSprint(sprintId: string): Sprint | null {
+    return getSprint(this, sprintId)
+  }
+
+  getActiveSprint(projectId: string): Sprint | null {
+    return getActiveSprint(this, projectId)
+  }
+
+  createSprint(input: CreateSprintInput): Sprint {
+    return createSprint(this, input)
+  }
+
+  closeSprint(input: CloseSprintInput): { snapshot: SprintSnapshot; nextSprint: Sprint | null } {
+    return closeSprint(this, input)
+  }
+
+  listSprintSnapshots(projectId: string): SprintSnapshot[] {
+    return listSprintSnapshots(this, projectId)
+  }
+
+  // ==================== Approvals & Publish Records ====================
+
+  listApprovals(projectId?: string): Approval[] {
+    return listApprovals(this, projectId)
+  }
+
+  getApproval(approvalId: string): Approval | null {
+    return getApproval(this, approvalId)
+  }
+
+  createApproval(input: CreateApprovalInput): Approval {
+    return createApproval(this, input)
+  }
+
+  resolveApproval(approvalId: string, status: Exclude<ApprovalStatus, 'pending'>, note?: string): Approval {
+    return resolveApproval(this, approvalId, status, note)
+  }
+
+  requestPublishApproval(taskId: string, actor = 'user'): Approval {
+    return requestPublishApproval(this, taskId, actor)
+  }
+
+  registerPublish(input: RegisterPublishInput): { record: PublishRecord; deduplicated: boolean } {
+    return registerPublish(this, input)
+  }
+
+  listPublishRecords(projectId: string, taskId?: string): PublishRecord[] {
+    return listPublishRecords(this, projectId, taskId)
+  }
+
+  // ==================== Plan Confirmations ====================
+
+  savePlanConfirmation(previewToken: string, projectId: string, taskIds: string[]): void {
+    return savePlanConfirmation(this, previewToken, projectId, taskIds)
+  }
+
+  getPlanConfirmation(previewToken: string): PlanConfirmationRecord | null {
+    return getPlanConfirmation(this, previewToken)
+  }
+
+  // ==================== Workbench Summary ====================
+
+  getWorkbenchSummary(projectId: string): WorkbenchSummary {
+    return getWorkbenchSummary(this, projectId)
+  }
+
+  // ==================== Costs & Daily Quotas ====================
+
+  recordCost(input: RecordCostInput): CostEntry {
+    return recordCost(this, input)
+  }
+
+  getDailySpend(scope: DailySpendScope): number {
+    return getDailySpend(this, scope)
+  }
+
+  getMonthlySpend(scope: {
+    projectId: string
+    skuId?: string | null
+    accountTrackId?: string | null
+  }): number {
+    return getMonthlySpend(this, scope)
+  }
+
+  getDailyPublishCount(accountTrackId: string): number {
+    return getDailyPublishCount(this, accountTrackId)
+  }
+
+  getLastPublishTimestamp(accountTrackId: string): string | null {
+    return getLastPublishTimestamp(this, accountTrackId)
+  }
+
+  // ==================== Audit Logs & Activity ====================
+
+  listAuditLogs(projectId?: string, limit = 100, taskId?: string): AuditLog[] {
+    return listAuditLogs(this, projectId, limit, taskId)
+  }
+
+  recordAudit(input: RecordAuditInput): AuditLog {
+    return recordAudit(this, input)
+  }
+
+  recordActivity(input: RecordActivityInput): AuditLog {
+    return recordActivity(this, input)
+  }
+
+  // ==================== Bot Messages & State ====================
+
+  createBotMessage(input: CreateBotMessageInput): BotMessage {
+    return createBotMessage(this, input)
+  }
+
+  getBotMessage(messageId: string): BotMessage | null {
+    return getBotMessage(this, messageId)
+  }
+
+  listBotMessages(projectId: string, limit?: number): BotMessage[] {
+    return listBotMessages(this, projectId, limit)
+  }
+
+  getLatestBotMessage(projectId: string): BotMessage | null {
+    return getLatestBotMessage(this, projectId)
+  }
+
+  markBotMessageActed(messageId: string): void {
+    markBotMessageActed(this, messageId)
+  }
+
+  getBotState(projectId: string): BotStateRecord | null {
+    return getBotState(this, projectId)
+  }
+
+  ensureBotState(projectId: string): BotStateRecord {
+    return ensureBotState(this, projectId)
+  }
+
+  setBotPaused(projectId: string, paused: boolean): BotStateRecord {
+    return setBotPaused(this, projectId, paused)
+  }
+
+  setBotPendingPlanToken(projectId: string, token: string | null): BotStateRecord {
+    return setBotPendingPlanToken(this, projectId, token)
+  }
+
+  // ==================== Demo Seed ====================
+
+  seedDemoProjectIfEmpty(): Project | null {
+    return seedDemoProjectIfEmpty(this)
+  }
+
+  // ==================== OKR：目标与关键结果 ====================
+
+  createObjective(input: CreateObjectiveInput): Objective {
+    return createObjective(this, input)
+  }
+
+  getObjective(objectiveId: string): Objective | null {
+    return getObjective(this, objectiveId)
+  }
+
+  getActiveObjective(projectId: string): Objective | null {
+    return getActiveObjective(this, projectId)
+  }
+
+  getLatestClosedObjective(projectId: string): Objective | null {
+    return getLatestClosedObjective(this, projectId)
+  }
+
+  closeObjective(objectiveId: string, closedAt: string): void {
+    return closeObjective(this, objectiveId, closedAt)
+  }
+
+  createKeyResult(input: CreateKeyResultInput): KeyResult {
+    return createKeyResult(this, input)
+  }
+
+  getKeyResult(keyResultId: string): KeyResult | null {
+    return getKeyResult(this, keyResultId)
+  }
+
+  listKeyResults(objectiveId: string): KeyResult[] {
+    return listKeyResults(this, objectiveId)
+  }
+
+  updateKeyResultRow(keyResultId: string, patch: UpdateKeyResultPatch): KeyResult {
+    return updateKeyResultRow(this, keyResultId, patch)
+  }
+
+  // ==================== OKR：评分与复盘 ====================
+
+  createKrEvaluation(input: CreateKrEvaluationInput): KrEvaluation {
+    return createKrEvaluation(this, input)
+  }
+
+  listKrEvaluations(objectiveId: string, kind?: KrEvaluationKind): KrEvaluation[] {
+    return listKrEvaluations(this, objectiveId, kind)
+  }
+
+  getLatestKrEvaluations(objectiveId: string): KrEvaluation[] {
+    return getLatestKrEvaluations(this, objectiveId)
+  }
+
+  createRetrospective(input: CreateRetrospectiveInput): Retrospective {
+    return createRetrospective(this, input)
+  }
+
+  getRetrospective(retroId: string): Retrospective | null {
+    return getRetrospective(this, retroId)
+  }
+
+  listRetrospectives(objectiveId: string): Retrospective[] {
+    return listRetrospectives(this, objectiveId)
+  }
+
+  setRetrospectiveReview(
+    retroId: string,
+    status: Exclude<RetroReviewStatus, 'pending'>,
+    note?: string | null
+  ): Retrospective {
+    return setRetrospectiveReview(this, retroId, status, note)
+  }
+
+  createProjectMemory(input: CreateProjectMemoryInput): ProjectMemoryEntry {
+    return createProjectMemory(this, input)
+  }
+
+  listProjectMemory(projectId: string): ProjectMemoryEntry[] {
+    return listProjectMemory(this, projectId)
+  }
+
+  // ==================== 指标快照 ====================
+
+  insertMetricSnapshot(input: InsertMetricSnapshotInput): MetricSnapshot {
+    return insertMetricSnapshot(this, input)
+  }
+
+  listMetricSnapshots(filter: MetricSnapshotFilter): MetricSnapshot[] {
+    return listMetricSnapshots(this, filter)
+  }
+}

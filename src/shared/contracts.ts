@@ -1,0 +1,1077 @@
+export type MarketRegion = 'SEA' | 'US' | 'OTHER'
+
+export type Platform = 'tiktok' | 'youtube_shorts'
+
+export type AccountKind =
+  | 'tiktok_official'
+  | 'tiktok_marketing'
+  | 'tiktok_affiliate'
+  | 'youtube_channel'
+
+export type AccountStage =
+  | 'setup'
+  | 'warmup'
+  | 'limited'
+  | 'selling'
+  | 'scaling'
+  | 'paused'
+
+export type SkuTier = 'S' | 'A' | 'B'
+
+export type TaskStatus =
+  | 'todo'
+  | 'running'
+  | 'needs_you'
+  | 'review'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+
+export type AgentRole =
+  | 'coordinator'
+  | 'research'
+  | 'creative'
+  | 'compliance'
+  | 'channel_tiktok'
+  | 'channel_youtube'
+  | 'growth_analyst'
+
+export type ToolRiskLevel = 'read' | 'write' | 'publish' | 'spend'
+
+export type ApprovalKind =
+  | 'publish_confirm'
+  | 'stage_transition'
+  | 'budget_override'
+  | 'captcha_or_2fa'
+  | 'first_spend'
+
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated'
+
+export type TaskType = 'content' | 'publish' | 'research' | 'compliance' | 'general'
+
+export type TaskPriority = 'P0' | 'P1' | 'P2'
+
+export type SprintStatus = 'active' | 'closed'
+
+export type SprintDisposition = 'move_to_backlog' | 'carry_over' | 'cancel'
+
+export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export type AssetVerificationStatus =
+  | 'verified'
+  | 'pending_verification'
+  | 'missing_source'
+  | 'unplayable'
+
+export type RuntimeProviderId =
+  | 'cli_agy'
+  | 'cli_codex'
+  | 'cli_claude'
+  | 'cli_gemini'
+  | 'cli_mmx'
+  | 'local_builtin'
+
+export interface RuntimeInfo {
+  id: RuntimeProviderId
+  label: string
+  category: 'brain' | 'media' | 'builtin'
+  available: boolean
+  version: string | null
+  resolvedPath: string | null
+  supportsNativeVideo: boolean
+  supportsStructuredSchema: boolean
+  supportsMediaGen: boolean
+  supportsCancel: boolean
+  authStatus: 'ready' | 'missing_auth' | 'unknown'
+  note: string
+}
+
+export interface RuntimeBinding {
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  modelOverride: string | null
+  mediaRuntimeId: RuntimeProviderId | null
+  enableAiMediaGen: boolean
+  /** 这份绑定从哪来：项目自己的覆盖，还是全局默认 */
+  scope: 'project' | 'global'
+  updatedAt: string
+}
+
+export interface SetRuntimeBindingInput {
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  modelOverride?: string | null
+  mediaRuntimeId?: RuntimeProviderId | null
+  enableAiMediaGen?: boolean
+  /** 传入则写入该项目的覆盖；不传则改全局默认 */
+  projectId?: string
+}
+
+export interface RuntimeTestResult {
+  runtimeId: RuntimeProviderId
+  ok: boolean
+  durationMs: number
+  version: string | null
+  output: string
+  error: string | null
+}
+
+export interface ExecutorCapability {
+  agentRole: AgentRole
+  supported: boolean
+  supportsPause: boolean
+  supportsCancel: boolean
+  supportsRetry: boolean
+  summary: string
+}
+
+export type CloneMode = 'fast' | 'pro'
+
+export type ShotNarrativeRole = 'hook' | 'pain_point' | 'product_demo' | 'social_proof' | 'cta'
+
+export type ShotSlotType = 'ai_generated' | 'factory_footage_slot' | 'image_to_video'
+
+export interface StoryboardShot {
+  shotId: string
+  index: number
+  startSec: number
+  endSec: number
+  durationSec: number
+  role: ShotNarrativeRole
+  slotType: ShotSlotType
+  visualDesc: string
+  scriptLine: string
+  camera: string
+  transition: string
+  keyframePath: string | null
+  boundAssetId: string | null
+  boundAssetPath: string | null
+  annotationNote: string | null
+}
+
+export interface VisualLock {
+  mustKeep: string[]
+  mustNot: string[]
+  postOnly: string[]
+}
+
+export interface VideoProbeMeta {
+  durationSec: number
+  width: number
+  height: number
+  fps: number
+  hasAudio: boolean
+}
+
+export interface StoryboardBlueprint {
+  benchmarkId: string
+  mode: CloneMode
+  videoMeta: VideoProbeMeta
+  shots: StoryboardShot[]
+  visualLock: VisualLock
+  hookSummary: string
+  pacingNotes: string
+}
+
+export interface ImportAssetInput {
+  projectId: string
+  skuId?: string | null
+  kind: Asset['kind']
+  filePath: string
+}
+
+export interface AnalyzeBenchmarkInput {
+  projectId: string
+  platform: Platform
+  sourceVideoPath: string
+  title?: string
+  accountHandle?: string | null
+  cloneMode?: CloneMode
+}
+
+export interface RunReplicationInput {
+  projectId: string
+  benchmarkId: string
+  taskId?: string | null
+  runId?: string | null
+  skuId?: string | null
+  accountTrackId?: string | null
+  targetShotId?: string | null
+  exportTarget?: 'both' | 'ffmpeg' | 'jianying'
+  enableAiMediaGen?: boolean
+  mediaRuntimeId?: RuntimeProviderId | null
+}
+
+export interface CloneRunResult {
+  benchmarkId: string
+  versionNo: number
+  outputDir: string
+  mp4Path: string | null
+  jianyingDraftDir: string | null
+  jianyingVerified: boolean
+  outputLabel: string
+  storyboardPath: string
+  shotsRendered: number
+  engine: '4a_capcut_script' | 'builtin_ffmpeg'
+  warnings: string[]
+  assetIds: string[]
+}
+
+export interface AccountCapabilities {
+  canBrowse: boolean
+  canPublish: boolean
+  canAttachProduct: boolean
+  canAutoPublish: boolean
+  canSpendAds: boolean
+}
+
+export interface Project {
+  id: string
+  name: string
+  market: MarketRegion
+  category: string
+  budgetDailyUsd: number
+  budgetMonthlyUsd: number
+  assetRootDir: string
+  memoryPath: string
+  status: 'active' | 'archived'
+  isDemo: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateProjectInput {
+  name: string
+  market?: MarketRegion
+  category: string
+  budgetDailyUsd?: number
+  budgetMonthlyUsd?: number
+  assetRootDir?: string
+}
+
+export interface Sku {
+  id: string
+  projectId: string
+  code: string
+  name: string
+  category: string
+  tier: SkuTier
+  grossMarginRate: number // 0.0 ~ 1.0 (after COGS, logistics, platform fee, return rate)
+  sellingPoints: string[]
+  budgetDailyUsd: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateSkuInput {
+  projectId: string
+  code: string
+  name: string
+  category?: string
+  tier?: SkuTier
+  grossMarginRate?: number
+  sellingPoints?: string[]
+  budgetDailyUsd?: number
+}
+
+export interface Asset {
+  id: string
+  projectId: string
+  skuId: string | null
+  taskId: string | null
+  runId: string | null
+  versionNo: number
+  inputHash: string | null
+  outputLabel: string | null
+  verificationStatus: AssetVerificationStatus
+  kind: 'raw_footage' | 'product_image' | 'generated_video' | 'jianying_draft' | 'audio'
+  filePath: string
+  sha256: string
+  durationMs: number | null
+  metadataJson: string
+  createdAt: string
+}
+
+export interface Benchmark {
+  id: string
+  projectId: string
+  platform: Platform
+  sourceUrl: string
+  accountHandle: string | null
+  title: string
+  cloneMode: CloneMode
+  blueprintJson: string | null
+  visualLockJson: string | null
+  createdAt: string
+}
+
+export interface AccountTrack {
+  id: string
+  projectId: string
+  name: string
+  platform: Platform
+  accountKind: AccountKind
+  partitionId: string
+  proxyUrl: string | null
+  stage: AccountStage
+  objectiveTitle: string
+  objectiveTarget: number
+  objectiveCurrent: number
+  objectiveUnit: string
+  dailyPublishLimit: number
+  minPublishIntervalMin: number
+  dailyBudgetUsd: number
+  capabilities: AccountCapabilities
+  statusLight: 'idle' | 'running' | 'needs_you' | 'error' | 'done'
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateAccountTrackInput {
+  projectId: string
+  name: string
+  platform: Platform
+  accountKind: AccountKind
+  proxyUrl?: string | null
+  stage?: AccountStage
+  objectiveTitle?: string
+  objectiveTarget?: number
+  objectiveUnit?: string
+  dailyPublishLimit?: number
+  minPublishIntervalMin?: number
+  dailyBudgetUsd?: number
+}
+
+export interface Task {
+  id: string
+  projectId: string
+  accountTrackId: string | null
+  skuId: string | null
+  benchmarkId: string | null
+  parentTaskId: string | null
+  sprintId: string | null
+  addedInSprint: boolean
+  taskType: TaskType
+  title: string
+  deliverable: string
+  description: string
+  assignee: string
+  priority: TaskPriority
+  blockedReason: string | null
+  acceptanceCriteria: string[]
+  reviewFeedback: string | null
+  publishCopy: string | null
+  targetArtifactId: string | null
+  agentRole: AgentRole
+  skills: string[]
+  status: TaskStatus
+  stepCursor: string | null
+  estimatedCostUsd: number
+  actualCostUsd: number
+  retryCount: number
+  outputSummary: string | null
+  errorMessage: string | null
+  isDemo: boolean
+  startedAt: string | null
+  completedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateTaskInput {
+  projectId: string
+  accountTrackId?: string | null
+  skuId?: string | null
+  benchmarkId?: string | null
+  parentTaskId?: string | null
+  sprintId?: string | null
+  taskType?: TaskType
+  title: string
+  deliverable?: string
+  description?: string
+  assignee?: string
+  priority?: TaskPriority
+  blockedReason?: string | null
+  acceptanceCriteria?: string[]
+  publishCopy?: string | null
+  targetArtifactId?: string | null
+  agentRole: AgentRole
+  skills?: string[]
+  estimatedCostUsd?: number
+  isDemo?: boolean
+}
+
+export interface UpdateTaskInput {
+  taskId: string
+  title?: string
+  deliverable?: string
+  description?: string
+  assignee?: string
+  priority?: TaskPriority
+  accountTrackId?: string | null
+  skuId?: string | null
+  benchmarkId?: string | null
+  sprintId?: string | null
+  blockedReason?: string | null
+  acceptanceCriteria?: string[]
+  publishCopy?: string | null
+  targetArtifactId?: string | null
+  actor?: string
+}
+
+export interface TransitionTaskInput {
+  taskId: string
+  toStatus: TaskStatus
+  actor?: string
+  reason?: string
+  summary?: string
+  bypassReason?: string
+}
+
+export interface ReviewTaskInput {
+  taskId: string
+  decision: 'approve' | 'reject'
+  feedback?: string
+  actor?: string
+}
+
+export interface Sprint {
+  id: string
+  projectId: string
+  name: string
+  goal: string
+  startDate: string
+  endDate: string
+  status: SprintStatus
+  createdAt: string
+  closedAt: string | null
+}
+
+export interface CreateSprintInput {
+  projectId: string
+  name: string
+  goal: string
+  startDate: string
+  endDate: string
+  taskIds?: string[]
+}
+
+export interface CloseSprintInput {
+  sprintId: string
+  dispositions: Record<string, SprintDisposition>
+  nextSprint?: {
+    name: string
+    goal: string
+    startDate: string
+    endDate: string
+  } | null
+  actor?: string
+}
+
+export interface SprintSnapshot {
+  id: string
+  sprintId: string
+  projectId: string
+  name: string
+  goal: string
+  startDate: string
+  endDate: string
+  deliveredArtifactCount: number
+  registeredPublishCount: number
+  completedTaskCount: number
+  carriedOverCount: number
+  returnedToBacklogCount: number
+  cancelledCount: number
+  snapshotJson: string
+  createdAt: string
+}
+
+export interface AgentRun {
+  id: string
+  taskId: string
+  projectId: string
+  agentRole: AgentRole
+  runtimeId: RuntimeProviderId
+  modelUsed: string | null
+  logPath: string | null
+  triggeredBy: string
+  status: AgentRunStatus
+  inputVersion: string | null
+  summary: string | null
+  artifactIds: string[]
+  errorMessage: string | null
+  costUsd: number
+  retryOfRunId: string | null
+  startedAt: string
+  finishedAt: string | null
+}
+
+export interface PublishRecord {
+  id: string
+  projectId: string
+  taskId: string
+  accountTrackId: string
+  artifactId: string | null
+  platform: Platform
+  platformContentId: string
+  publishedUrl: string | null
+  source: 'manual_registration' | 'platform_api'
+  registeredBy: string
+  publishedAt: string
+  createdAt: string
+}
+
+export interface RegisterPublishInput {
+  taskId: string
+  accountTrackId: string
+  artifactId?: string | null
+  platformContentId: string
+  publishedUrl?: string | null
+  registeredBy?: string
+  publishedAt?: string
+}
+
+export interface PlanScope {
+  accountTrackIds?: string[]
+  skuIds?: string[]
+  sprintId?: string | null
+}
+
+export interface PlanPreviewItem {
+  key: string
+  title: string
+  deliverable: string
+  description: string
+  taskType: TaskType
+  agentRole: AgentRole
+  accountTrackId: string | null
+  accountName: string | null
+  accountStage: AccountStage | null
+  skuId: string | null
+  skuCode: string | null
+  skills: string[]
+  estimatedCostUsd: number
+  requiresHumanConfirm: boolean
+  humanConfirmNote: string | null
+  dependsOnKey: string | null
+  executorSupported: boolean
+}
+
+export interface PlanPreview {
+  previewToken: string
+  projectId: string
+  prompt: string
+  scope: PlanScope
+  summary: string
+  items: PlanPreviewItem[]
+  totalEstimatedCostUsd: number
+  accountStageSnapshot: Record<string, AccountStage>
+  warnings: string[]
+  createdAt: string
+  // 项目还没有进行中的目标时，Bot 随计划一起提出的本周期 OKR 草案；确认计划即生效
+  okrDraft: OkrDraft | null
+}
+
+export interface ConfirmPlanInput {
+  previewToken: string
+  projectId: string
+  sprintId?: string | null
+  selectedKeys?: string[]
+  actor?: string
+}
+
+export interface WorkbenchSummary {
+  projectId: string
+  pendingApprovals: Approval[]
+  blockedTasks: Task[]
+  failedTasks: Task[]
+  reviewTasks: Task[]
+  totalActionCount: number
+}
+
+export interface Approval {
+  id: string
+  projectId: string
+  accountTrackId: string | null
+  taskId: string | null
+  artifactId: string | null
+  copyHash: string | null
+  kind: ApprovalKind
+  title: string
+  detail: string
+  screenshotPath: string | null
+  payloadJson: string
+  status: ApprovalStatus
+  decisionNote: string | null
+  invalidatedReason: string | null
+  createdAt: string
+  resolvedAt: string | null
+}
+
+export interface CostEntry {
+  id: string
+  projectId: string
+  skuId: string | null
+  accountTrackId: string | null
+  taskId: string | null
+  provider: string
+  model: string
+  amountUsd: number
+  createdAt: string
+}
+
+export interface MetricSnapshot {
+  id: string
+  accountTrackId: string
+  skuId: string | null
+  platformVideoId: string | null
+  followers: number
+  views: number
+  completionRate: number
+  clicks: number
+  organicGmvUsd: number
+  paidGmvUsd: number
+  adSpendUsd: number
+  capturedAt: string
+}
+
+export interface AuditLog {
+  id: string
+  projectId: string | null
+  accountTrackId: string | null
+  taskId: string | null
+  actor: string
+  action: string
+  eventType: string
+  decision: 'allowed' | 'blocked' | 'needs_you'
+  reason: string | null
+  beforeJson: string | null
+  afterJson: string | null
+  metadataJson: string
+  createdAt: string
+}
+
+export interface SkillMeta {
+  id: string
+  name: string
+  description: string
+  scope: 'platform' | 'category' | 'research' | 'replication' | 'stage' | 'export' | 'custom'
+  filePath: string
+  platforms: Platform[]
+  stages: AccountStage[]
+  content: string
+}
+
+export interface ToolSpec {
+  name: string
+  description: string
+  riskLevel: ToolRiskLevel
+  allowedRoles: AgentRole[]
+  requiredCapability?: keyof AccountCapabilities
+  estimatedCostUsd?: number
+  source: 'builtin' | '4a_bridge' | 'browser_cdp' | 'platform_api'
+}
+
+export interface GuardrailCheckInput {
+  projectId: string
+  accountTrackId?: string | null
+  skuId?: string | null
+  taskId?: string | null
+  agentRole: AgentRole
+  toolName: string
+  estimatedCostUsd?: number
+  isPublishAction?: boolean
+}
+
+export interface GuardrailDecision {
+  allowed: boolean
+  requiresApproval: boolean
+  approvalKind?: ApprovalKind
+  reason: string
+  budgetUtilizationPct?: number
+}
+
+export interface BrowserBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface BrowserViewState {
+  accountTrackId: string
+  partitionId: string
+  url: string
+  title: string
+  isLoading: boolean
+  canGoBack: boolean
+  canGoForward: boolean
+  proxyApplied: string | null
+  webrtcPolicy: 'disable_non_proxied_udp' | 'default'
+  cdpAttached: boolean
+}
+
+export const DEFAULT_STAGE_CAPABILITIES: Record<AccountStage, AccountCapabilities> = {
+  setup: {
+    canBrowse: true,
+    canPublish: false,
+    canAttachProduct: false,
+    canAutoPublish: false,
+    canSpendAds: false
+  },
+  warmup: {
+    canBrowse: true,
+    canPublish: true,
+    canAttachProduct: false,
+    canAutoPublish: false,
+    canSpendAds: false
+  },
+  limited: {
+    canBrowse: true,
+    canPublish: true,
+    canAttachProduct: true,
+    canAutoPublish: false,
+    canSpendAds: false
+  },
+  selling: {
+    canBrowse: true,
+    canPublish: true,
+    canAttachProduct: true,
+    canAutoPublish: false,
+    canSpendAds: false
+  },
+  scaling: {
+    canBrowse: true,
+    canPublish: true,
+    canAttachProduct: true,
+    canAutoPublish: false,
+    canSpendAds: false // MVP: suggestions only, no auto spend
+  },
+  paused: {
+    canBrowse: true,
+    canPublish: false,
+    canAttachProduct: false,
+    canAutoPublish: false,
+    canSpendAds: false
+  }
+}
+
+export type BotMessageRole = 'user' | 'bot'
+
+export type BotMessageKind = 'text' | 'plan' | 'progress' | 'needs_you' | 'report' | 'retro'
+
+export type BotWorkflowState = 'idle' | 'planning' | 'running' | 'waiting' | 'paused'
+
+export type BotPreFlightKind = 'material' | 'account' | 'runtime' | 'budget'
+
+export interface BotPreFlightIssue {
+  kind: BotPreFlightKind
+  message: string
+  blocking: boolean
+}
+
+export type BotActionType =
+  | 'confirm_plan'
+  | 'rerun_task'
+  | 'cancel_task'
+  | 'approve_publish'
+  | 'reject_publish'
+  | 'resume'
+  | 'open_task'
+  | 'approve_retro'
+  | 'reject_retro'
+
+export interface BotAction {
+  id: string
+  label: string
+  recommended: boolean
+  type: BotActionType
+  taskId: string | null
+  approvalId: string | null
+}
+
+export interface BotMessage {
+  id: string
+  projectId: string
+  role: BotMessageRole
+  kind: BotMessageKind
+  text: string
+  plan: PlanPreview | null
+  preFlight: BotPreFlightIssue[]
+  actions: BotAction[]
+  taskId: string | null
+  runId: string | null
+  createdAt: string
+  // 卡片上的操作只允许执行一次；非空表示已经处理
+  actedAt: string | null
+  // kind === 'retro' 时指向对应的复盘报告
+  retrospectiveId: string | null
+  // 由外部 Agent 生成时记下“Agent · 模型”；内置规则生成的消息为 null
+  generatedBy: string | null
+}
+
+export interface BotStatus {
+  projectId: string
+  state: BotWorkflowState
+  activeTaskId: string | null
+  pendingPlanPreviewToken: string | null
+  lastMessageId: string | null
+}
+
+// ==================== OKR：目标、关键结果、评分与复盘 ====================
+//
+// 分工：Bot 提 OKR 草案、读评分、写复盘；CEO 确认草案、审阅复盘、可改 KR（必须写原因）。
+// 分数只由系统按公式计算并保存证据，Bot 和人都不能直接填分数。
+
+export type ObjectiveStatus = 'active' | 'closed'
+
+export interface Objective {
+  id: string
+  projectId: string
+  title: string
+  /** ISO 日期 YYYY-MM-DD，含当天 */
+  cycleStart: string
+  cycleEnd: string
+  status: ObjectiveStatus
+  source: 'bot_draft' | 'ceo'
+  createdAt: string
+  closedAt: string | null
+}
+
+/** KR 的数值从哪里来。除 manual 外都由系统按固定口径计算。 */
+export type KrMetricKind =
+  /** 周期内 metric_snapshots 的聚合值（平台后台数据，人工录入） */
+  | 'platform_metric'
+  /** 周期内 cost_entries 合计 ÷ 周期内完成的任务数 */
+  | 'cost_per_output'
+  /** 周期内 publish_records 条数 */
+  | 'publish_count'
+  /** 周期内创建且未取消的任务中，done 的占比 */
+  | 'task_completion_rate'
+  /** 周期内护栏拦截次数（audit_logs 中 decision 为 blocked） */
+  | 'guardrail_blocks'
+
+export type KrPlatformField =
+  | 'followers'
+  | 'views'
+  | 'completion_rate'
+  | 'clicks'
+  | 'organic_gmv_usd'
+  | 'paid_gmv_usd'
+  | 'ad_spend_usd'
+
+/** 快照是平台后台的累计值。组 =（账号, SKU, 平台视频 ID）。 */
+export type KrPlatformAggregate =
+  /** 各组窗口内最新值之和（粉丝、播放、GMV、花费） */
+  | 'latest'
+  /** 各组窗口内最新值的平均（完播率等比率） */
+  | 'avg'
+  /** latest ÷ 周期已过天数（含首日，至少 1） */
+  | 'daily_avg'
+  /** Σ 组最新 paid_gmv_usd ÷ Σ 组最新 ad_spend_usd；花费为 0 视为无数据 */
+  | 'roas'
+
+export interface KrMetricSpec {
+  kind: KrMetricKind
+  field?: KrPlatformField
+  aggregate?: KrPlatformAggregate
+  /** platform_metric 可按账号 / SKU 过滤 */
+  accountTrackId?: string | null
+  skuId?: string | null
+  /** cost_per_output 按任务角色过滤成本；task_completion_rate 限定任务类型 */
+  agentRole?: AgentRole
+  taskType?: TaskType
+  /** 比率类指标按此倍数换算后再评分和展示；完播率、完成率用 100，单位写 % */
+  scale?: number
+}
+
+/** higher：实际值越高越好；lower：越低越好 */
+export type KrDirection = 'higher' | 'lower'
+
+export interface KeyResult {
+  id: string
+  objectiveId: string
+  projectId: string
+  title: string
+  metric: KrMetricSpec
+  direction: KrDirection
+  /** 周期开始时的值；周期开始后修改必须由 CEO 操作并留痕 */
+  baseline: number
+  target: number
+  unit: string
+  /** 给人看的数据来源和口径，例如「平台创作者后台 → 人工录入 → 最新值求和」 */
+  dataSource: string
+  weight: number
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
+export type KrEvaluationKind = 'weekly' | 'cycle_end' | 'manual'
+
+export interface KrEvidence {
+  /** 证据齐全，可按 inputs 重新算出 actual */
+  recomputable: boolean
+  /** 计算用到的中间量，例如 { groups: 4, sum: 1250, days: 12 } */
+  inputs: Record<string, number>
+  note: string
+}
+
+export interface KrEvaluation {
+  id: string
+  keyResultId: string
+  objectiveId: string
+  projectId: string
+  kind: KrEvaluationKind
+  /** null 表示周期内没有数据 */
+  actual: number | null
+  /** 0–1；无数据时为 null */
+  score: number | null
+  evidence: KrEvidence
+  evaluatedAt: string
+}
+
+/** achieved ≥ 0.7；partial ≥ 0.4；其余 missed；一条 KR 都没有数据时为 no_data */
+export type ObjectiveVerdict = 'achieved' | 'partial' | 'missed' | 'no_data'
+
+export interface ObjectiveScore {
+  /** 有数据的 KR 按权重平均；全部无数据时为 null */
+  score: number | null
+  verdict: ObjectiveVerdict
+  evaluatedCount: number
+  missingDataCount: number
+}
+
+export interface OkrDraftKr {
+  title: string
+  metric: KrMetricSpec
+  direction: KrDirection
+  baseline: number
+  target: number
+  unit: string
+  dataSource: string
+  weight: number
+}
+
+export interface OkrDraft {
+  objectiveTitle: string
+  cycleDays: number
+  keyResults: OkrDraftKr[]
+}
+
+export interface RetroSection {
+  heading: string
+  lines: string[]
+}
+
+export type RetroReviewStatus = 'pending' | 'approved' | 'rejected'
+
+export interface RetroKeyResultLine {
+  keyResultId: string
+  title: string
+  actual: number | null
+  target: number
+  unit: string
+  score: number | null
+}
+
+export interface RetroReport {
+  score: ObjectiveScore
+  keyResults: RetroKeyResultLine[]
+  /** 结果归因：哪个账号 / SKU 带来了结果 */
+  attribution: RetroSection
+  /** 工作流设计：哪个阶段返工多、耗时长、成本高 */
+  workflow: RetroSection
+  /** 目标设定：KR 是否定得过易、过难或口径有问题 */
+  goalSetting: RetroSection
+  /** 经验沉淀：CEO 确认复盘后写入项目记忆 */
+  lessons: string[]
+  /** Skill 修订建议：只是建议，需 CEO 批准后由人合入技能文件 */
+  skillRevisionProposals: string[]
+  nextCycleDraft: OkrDraft | null
+}
+
+export interface Retrospective {
+  id: string
+  objectiveId: string
+  projectId: string
+  report: RetroReport
+  reviewStatus: RetroReviewStatus
+  createdAt: string
+  reviewedAt: string | null
+  reviewNote: string | null
+}
+
+export interface ProjectMemoryEntry {
+  id: string
+  projectId: string
+  content: string
+  sourceRetrospectiveId: string | null
+  createdAt: string
+}
+
+/** 「目标」面板一次取齐的数据 */
+export interface OkrOverview {
+  /** 进行中的周期；没有则取最近一个已结束的周期；都没有为 null */
+  objective: Objective | null
+  keyResults: KeyResult[]
+  /** 每条 KR 最近的一次评分 */
+  latestEvaluations: KrEvaluation[]
+  /** 按每条 KR 最近一次评分算出的目标当前得分；还没有任何评分时为 null */
+  score: ObjectiveScore | null
+  /** 按创建时间倒序 */
+  retrospectives: Retrospective[]
+  memory: ProjectMemoryEntry[]
+}
+
+export interface RecordMetricInput {
+  projectId: string
+  accountTrackId: string
+  skuId?: string | null
+  platformVideoId?: string | null
+  followers?: number | null
+  views?: number | null
+  /** 0–1 */
+  completionRate?: number | null
+  clicks?: number | null
+  organicGmvUsd?: number | null
+  paidGmvUsd?: number | null
+  adSpendUsd?: number | null
+  /**
+   * 采集时间（ISO）。缺省为现在。按日历日录入时传该日的 UTC 零点：
+   * 评分用时间戳里的 UTC 日期判断是否落在周期窗口内，传本地零点在东八区会算到前一天。
+   */
+  capturedAt?: string
+}
+
+export interface UpdateKeyResultInput {
+  keyResultId: string
+  target?: number
+  baseline?: number
+  weight?: number
+  /** CEO 修改已锁定的 KR 必须写原因，写入审计日志 */
+  note: string
+}
+
+// ==================== 项目 Bot：身份与配置 ====================
+//
+// 一个项目一个 Bot。介绍决定它“怎么想、怎么说”，不决定它“能做什么”：
+// 发布、花钱、改目标仍由审批和护栏把关。默认值与模板见 bot-profile.ts。
+
+export interface BotProfile {
+  projectId: string
+  /** 名字，长度上限 BOT_NAME_MAX_LENGTH */
+  name: string
+  /** 一句话定位，长度上限 BOT_TAGLINE_MAX_LENGTH */
+  tagline: string
+  /** 工作方式说明，长度上限 BOT_INSTRUCTIONS_MAX_LENGTH；绑定外部 Agent 时进入提示词 */
+  instructions: string
+  updatedAt: string
+}
+
+export interface UpdateBotProfileInput {
+  projectId: string
+  name?: string
+  tagline?: string
+  instructions?: string
+}

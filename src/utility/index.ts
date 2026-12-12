@@ -1,0 +1,713 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
+import { basename, extname, join } from 'node:path'
+import type {
+  AccountStage,
+  AgentRole,
+  AnalyzeBenchmarkInput,
+  CloseSprintInput,
+  ConfirmPlanInput,
+  CreateAccountTrackInput,
+  CreateProjectInput,
+  CreateSkuInput,
+  CreateSprintInput,
+  CreateTaskInput,
+  GuardrailCheckInput,
+  ImportAssetInput,
+  OkrDraft,
+  PlanScope,
+  RecordMetricInput,
+  RegisterPublishInput,
+  ReviewTaskInput,
+  RunReplicationInput,
+  RuntimeProviderId,
+  SetRuntimeBindingInput,
+  SkillMeta,
+  StoryboardBlueprint,
+  TaskStatus,
+  TransitionTaskInput,
+  UpdateBotProfileInput,
+  UpdateKeyResultInput,
+  UpdateTaskInput
+} from '../shared/contracts'
+import { IPC_CHANNELS, type UtilityRpcRequest, type UtilityRpcResponse } from '../shared/ipc'
+import {
+  confirmPlan,
+  planTasksFromPrompt,
+  previewPlanWithRuntime
+} from './coordinator/planner'
+import { createBotRuntime } from './bot/runtime'
+import { appendBotMessage } from './bot/messages'
+import { createOkrRuntime } from './okr/service'
+import { AdeStore } from './db/store'
+import {
+  cancelTaskRun,
+  getExecutorCapabilities,
+  runTaskExecutor
+} from './executor/task-executor'
+import { GuardrailEngine } from './guardrails/guardrail-engine'
+import { computeFileSha256, probeVideo } from './media/ffprobe-ffmpeg'
+import { analyzeCompetitorVideo } from './replication/fast-clone-analyzer'
+import { runFastCloneReplication } from './replication/four-a-bridge'
+import { detectInstalledRuntimes, testRuntimeConnectivity } from './runtime/cli-detector'
+import { readRunLogTail } from './runtime/cli-runner'
+import { loadSkillsFromDir } from './skills/skill-loader'
+import { getToolSpec, listBuiltinTools } from './tools/tool-registry'
+
+interface ParentPortLike {
+  on(event: 'message', listener: (event: { data?: unknown } | unknown) => void): void
+  postMessage(message: unknown): void
+}
+
+function asRecord(params: unknown): Record<string, unknown> {
+  return params && typeof params === 'object' && !Array.isArray(params)
+    ? (params as Record<string, unknown>)
+    : {}
+}
+
+function unwrapSingle<T>(params: unknown): T {
+  return (Array.isArray(params) ? params[0] : params) as T
+}
+
+function resolveProjectIdParam(params: unknown): string {
+  if (typeof params === 'string') return params
+  if (Array.isArray(params)) return String(params[0] ?? '')
+  const rec = asRecord(params)
+  return String(rec.projectId ?? '')
+}
+
+function resolveTaskIdParam(params: unknown): string {
+  if (typeof params === 'string') return params
+  if (Array.isArray(params)) return String(params[0] ?? '')
+  const rec = asRecord(params)
+  return String(rec.taskId ?? '')
+}
+
+function resolveRunIdParam(params: unknown): string {
+  if (typeof params === 'string') return params
+  if (Array.isArray(params)) return String(params[0] ?? '')
+  const rec = asRecord(params)
+  return String(rec.runId ?? '')
+}
+
+function resolveObjectiveIdParam(params: unknown): string {
+  if (typeof params === 'string') return params
+  if (Array.isArray(params)) return String(params[0] ?? '')
+  const rec = asRecord(params)
+  return String(rec.objectiveId ?? '')
+}
+
+function resolveRuntimeIdParam(params: unknown): RuntimeProviderId {
+  if (typeof params === 'string') return params as RuntimeProviderId
+  if (Array.isArray(params)) return String(params[0] ?? '') as RuntimeProviderId
+  const rec = asRecord(params)
+  return String(rec.runtimeId ?? '') as RuntimeProviderId
+}
+
+function safeLoadSkills(skillsDir: string): SkillMeta[] {
+  try {
+    return loadSkillsFromDir(skillsDir)
+  } catch (err) {
+    // loadSkillsFromDir only throws for directory-level problems now; keep the
+    // runtime alive but leave an actionable trace instead of failing silently.
+    console.error(
+      `[skills] Failed to load skill library from ${skillsDir}: ${err instanceof Error ? err.message : String(err)}`
+    )
+    return []
+  }
+}
+
+export function createUtilityRuntime(options?: {
+  dataDir?: string
+  dbPath?: string
+  skillsDir?: string
+}) {
+  const dataDir = options?.dataDir ?? process.env.ADE_DATA_DIR ?? join(process.cwd(), '.ade-data')
+  const dbPath = options?.dbPath ?? process.env.ADE_DB_PATH ?? join(dataDir, 'ade.sqlite')
+  const skillsDir = options?.skillsDir ?? process.env.ADE_SKILLS_DIR ?? join(process.cwd(), 'skills')
+
+  const store = new AdeStore(dbPath, dataDir)
+  store.seedDemoProjectIfEmpty()
+
+  let skills = safeLoadSkills(skillsDir)
+  const guardrails = new GuardrailEngine(store, getToolSpec)
+  const bot = createBotRuntime({
+    store,
+    guardrails,
+    dataDir,
+    getSkills: () => {
+      skills = safeLoadSkills(skillsDir)
+      return skills
+    }
+  })
+
+  // 定时唤醒（调整文档 §4.1 的缺口）：每 10 分钟做一次周报 / 周期结束检查，
+  // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
+  const OKR_CHECK_INTERVAL_MS = 10 * 60 * 1000
+  const OKR_CHECK_STARTUP_DELAY_MS = 30_000
+  let okrCheckInFlight = false
+  function runOkrDueChecksSafely(): void {
+    if (okrCheckInFlight) return
+    okrCheckInFlight = true
+    void Promise.resolve()
+      .then(() => bot.runDueChecksForAllProjects())
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.error(`[okr] 定时周期检查失败: ${msg}`)
+      })
+      .finally(() => {
+        okrCheckInFlight = false
+      })
+  }
+  const okrStartupTimer = setTimeout(runOkrDueChecksSafely, OKR_CHECK_STARTUP_DELAY_MS)
+  okrStartupTimer.unref?.()
+  const okrIntervalTimer = setInterval(runOkrDueChecksSafely, OKR_CHECK_INTERVAL_MS)
+  okrIntervalTimer.unref?.()
+
+  // OKR 面板的 RPC 入口：复盘卡片等消息走同一条 Bot 对话流
+  const okr = createOkrRuntime({
+    store,
+    postMessage: (input) =>
+      appendBotMessage(store, {
+        projectId: input.projectId,
+        kind: input.kind,
+        text: input.text,
+        actions: input.actions ?? [],
+        retrospectiveId: input.retrospectiveId ?? null
+      })
+  })
+
+  async function handleRequest(req: UtilityRpcRequest): Promise<UtilityRpcResponse> {
+    try {
+      const result = await dispatch(req.method, req.params)
+      return { id: req.id, ok: true, result }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return { id: req.id, ok: false, error: message }
+    }
+  }
+
+  async function dispatch(method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case IPC_CHANNELS.PROJECTS_LIST:
+        return store.listProjects()
+
+      case IPC_CHANNELS.PROJECTS_CREATE:
+        return store.createProject(unwrapSingle<CreateProjectInput>(params))
+
+      case IPC_CHANNELS.SKUS_LIST:
+        return store.listSkus(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.SKUS_CREATE:
+        return store.createSku(unwrapSingle<CreateSkuInput>(params))
+
+      case IPC_CHANNELS.ASSETS_LIST: {
+        if (typeof params === 'string') return store.listAssets(params)
+        if (Array.isArray(params)) {
+          return store.listAssets(
+            String(params[0] ?? ''),
+            params[1] ? String(params[1]) : undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.listAssets(
+          String(rec.projectId ?? ''),
+          rec.skuId ? String(rec.skuId) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.ASSETS_IMPORT: {
+        const input = unwrapSingle<ImportAssetInput>(params)
+        if (!input?.filePath || !existsSync(input.filePath)) {
+          throw new Error(`Asset file not found: ${input?.filePath ?? '(empty)'}`)
+        }
+        const sha256 = await computeFileSha256(input.filePath)
+        const stat = statSync(input.filePath)
+        let durationMs: number | null = null
+        const metadata: Record<string, unknown> = {
+          fileName: basename(input.filePath),
+          sizeBytes: stat.size,
+          ext: extname(input.filePath).toLowerCase()
+        }
+
+        if (
+          input.kind === 'raw_footage' ||
+          input.kind === 'generated_video' ||
+          input.kind === 'audio'
+        ) {
+          try {
+            const videoMeta = await probeVideo(input.filePath)
+            durationMs = videoMeta.durationSec > 0 ? Math.round(videoMeta.durationSec * 1000) : null
+            metadata.videoMeta = videoMeta
+          } catch {
+            // Keep basic file metadata if ffprobe fails on non-video asset
+          }
+        }
+
+        return store.createAsset({
+          projectId: input.projectId,
+          skuId: input.skuId ?? null,
+          kind: input.kind,
+          filePath: input.filePath,
+          sha256,
+          durationMs,
+          metadataJson: JSON.stringify(metadata)
+        })
+      }
+
+      case IPC_CHANNELS.BENCHMARKS_LIST:
+        return store.listBenchmarks(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.BENCHMARKS_ANALYZE: {
+        const input = unwrapSingle<AnalyzeBenchmarkInput>(params)
+        if (!input?.sourceVideoPath || !existsSync(input.sourceVideoPath)) {
+          throw new Error(`Source video not found: ${input?.sourceVideoPath ?? '(empty)'}`)
+        }
+        const benchmarkId = `bm_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+        const cloneMode = input.cloneMode ?? 'fast'
+        const workDir = join(dataDir, 'benchmarks', benchmarkId)
+        const blueprint = await analyzeCompetitorVideo({
+          benchmarkId,
+          videoPath: input.sourceVideoPath,
+          cloneMode,
+          workDir
+        })
+        const title =
+          input.title?.trim() ||
+          basename(input.sourceVideoPath, extname(input.sourceVideoPath)) ||
+          '未命名竞品视频拆解'
+
+        const benchmark = store.createBenchmark({
+          id: benchmarkId,
+          projectId: input.projectId,
+          platform: input.platform,
+          sourceUrl: input.sourceVideoPath,
+          accountHandle: input.accountHandle ?? null,
+          title,
+          cloneMode,
+          blueprintJson: JSON.stringify(blueprint),
+          visualLockJson: JSON.stringify(blueprint.visualLock)
+        })
+
+        return { benchmark, blueprint }
+      }
+
+      case IPC_CHANNELS.BENCHMARKS_UPDATE_BLUEPRINT: {
+        if (Array.isArray(params)) {
+          return store.updateBenchmarkBlueprint(
+            String(params[0]),
+            params[1] as StoryboardBlueprint
+          )
+        }
+        const rec = asRecord(params)
+        return store.updateBenchmarkBlueprint(
+          String(rec.benchmarkId),
+          rec.blueprint as StoryboardBlueprint
+        )
+      }
+
+      case IPC_CHANNELS.REPLICATION_RUN: {
+        const input = unwrapSingle<RunReplicationInput>(params)
+        return await runFastCloneReplication({
+          store,
+          guardrails,
+          dataDir,
+          input
+        })
+      }
+
+      case IPC_CHANNELS.ACCOUNTS_LIST:
+        return store.listAccountTracks(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.ACCOUNTS_CREATE:
+        return store.createAccountTrack(unwrapSingle<CreateAccountTrackInput>(params))
+
+      case IPC_CHANNELS.ACCOUNTS_UPDATE_STAGE: {
+        if (Array.isArray(params)) {
+          return store.updateAccountStage(
+            String(params[0]),
+            params[1] as AccountStage,
+            params[2] as string | undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.updateAccountStage(
+          String(rec.accountId),
+          rec.stage as AccountStage,
+          rec.note as string | undefined
+        )
+      }
+
+      case IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY: {
+        if (Array.isArray(params)) {
+          return store.updateAccountProxy(String(params[0]), (params[1] ?? null) as string | null)
+        }
+        const rec = asRecord(params)
+        return store.updateAccountProxy(
+          String(rec.accountId),
+          (rec.proxyUrl ?? null) as string | null
+        )
+      }
+
+      case IPC_CHANNELS.TASKS_LIST:
+        return store.listTasks(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.TASKS_CREATE:
+        return store.createTask(unwrapSingle<CreateTaskInput>(params))
+
+      case IPC_CHANNELS.TASKS_UPDATE:
+        return store.updateTask(unwrapSingle<UpdateTaskInput>(params))
+
+      case IPC_CHANNELS.TASKS_UPDATE_STATUS: {
+        if (Array.isArray(params)) {
+          return store.updateTaskStatus(
+            String(params[0]),
+            params[1] as TaskStatus,
+            params[2] as string | undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.updateTaskStatus(
+          String(rec.taskId),
+          rec.status as TaskStatus,
+          rec.summary as string | undefined
+        )
+      }
+
+      case IPC_CHANNELS.TASKS_TRANSITION:
+        return store.transitionTask(unwrapSingle<TransitionTaskInput>(params))
+
+      case IPC_CHANNELS.TASKS_REVIEW:
+        return store.reviewTask(unwrapSingle<ReviewTaskInput>(params))
+
+      case IPC_CHANNELS.TASKS_RUN_EXECUTOR: {
+        if (typeof params === 'string') {
+          return await runTaskExecutor({ store, guardrails, dataDir, taskId: params })
+        }
+        if (Array.isArray(params)) {
+          const opts = asRecord(params[1])
+          return await runTaskExecutor({
+            store,
+            guardrails,
+            dataDir,
+            taskId: String(params[0] ?? ''),
+            retryOfRunId: opts.retryOfRunId ? String(opts.retryOfRunId) : undefined,
+            triggeredBy: opts.triggeredBy ? String(opts.triggeredBy) : undefined
+          })
+        }
+        const rec = asRecord(params)
+        const nestedOpts = asRecord(rec.options)
+        const retryOfRunId = rec.retryOfRunId ?? nestedOpts.retryOfRunId
+        const triggeredBy = rec.triggeredBy ?? nestedOpts.triggeredBy
+        return await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: String(rec.taskId ?? ''),
+          retryOfRunId: retryOfRunId ? String(retryOfRunId) : undefined,
+          triggeredBy: triggeredBy ? String(triggeredBy) : undefined
+        })
+      }
+
+      case IPC_CHANNELS.TASKS_CANCEL_RUN:
+        return cancelTaskRun(store, resolveRunIdParam(params))
+
+      case IPC_CHANNELS.TASKS_GET_RUN_LOG: {
+        const runId = resolveRunIdParam(params)
+        const run = store.getAgentRun(runId)
+        const logPath = run?.logPath ?? null
+        return {
+          runId,
+          log: readRunLogTail(logPath),
+          logPath
+        }
+      }
+
+      case IPC_CHANNELS.TASKS_LIST_RUNS:
+        return store.listAgentRuns(resolveTaskIdParam(params))
+
+      case IPC_CHANNELS.EXECUTOR_CAPABILITIES:
+        return getExecutorCapabilities()
+
+      case IPC_CHANNELS.RUNTIMES_DETECT:
+        return await detectInstalledRuntimes()
+
+      case IPC_CHANNELS.RUNTIMES_GET_BINDINGS: {
+        // preload 无项目时传 undefined（取全局默认），有项目时传 { projectId }（取实际生效）
+        if (params == null) {
+          return store.listRuntimeBindings()
+        }
+        const rec = asRecord(params)
+        const projectId = rec.projectId != null && String(rec.projectId) ? String(rec.projectId) : undefined
+        return store.listRuntimeBindings(projectId)
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SET_BINDING:
+        return store.setRuntimeBinding(unwrapSingle<SetRuntimeBindingInput>(params))
+
+      case IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING: {
+        const rec = asRecord(params)
+        return store.clearProjectRuntimeBinding(
+          String(rec.projectId ?? ''),
+          String(rec.agentRole ?? '') as AgentRole
+        )
+      }
+
+      case IPC_CHANNELS.RUNTIMES_TEST:
+        return await testRuntimeConnectivity(resolveRuntimeIdParam(params))
+
+      case IPC_CHANNELS.SPRINTS_LIST:
+        return store.listSprints(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.SPRINTS_CREATE:
+        return store.createSprint(unwrapSingle<CreateSprintInput>(params))
+
+      case IPC_CHANNELS.SPRINTS_CLOSE:
+        return store.closeSprint(unwrapSingle<CloseSprintInput>(params))
+
+      case IPC_CHANNELS.SPRINTS_SNAPSHOTS:
+        return store.listSprintSnapshots(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.PUBLISH_LIST: {
+        if (typeof params === 'string') return store.listPublishRecords(params)
+        if (Array.isArray(params)) {
+          return store.listPublishRecords(
+            String(params[0] ?? ''),
+            params[1] ? String(params[1]) : undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.listPublishRecords(
+          String(rec.projectId ?? ''),
+          rec.taskId ? String(rec.taskId) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.PUBLISH_REQUEST_APPROVAL: {
+        if (typeof params === 'string') return store.requestPublishApproval(params)
+        if (Array.isArray(params)) {
+          return store.requestPublishApproval(
+            String(params[0] ?? ''),
+            params[1] ? String(params[1]) : undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.requestPublishApproval(
+          String(rec.taskId ?? ''),
+          rec.actor ? String(rec.actor) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.PUBLISH_REGISTER:
+        return store.registerPublish(unwrapSingle<RegisterPublishInput>(params))
+
+      case IPC_CHANNELS.WORKBENCH_SUMMARY:
+        return store.getWorkbenchSummary(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.APPROVALS_LIST: {
+        if (params == null) return store.listApprovals()
+        if (typeof params === 'string') return store.listApprovals(params)
+        if (Array.isArray(params)) {
+          return store.listApprovals(params[0] ? String(params[0]) : undefined)
+        }
+        const rec = asRecord(params)
+        return store.listApprovals(rec.projectId ? String(rec.projectId) : undefined)
+      }
+
+      case IPC_CHANNELS.APPROVALS_RESOLVE: {
+        // Runtime-validate the decision value; a bare cast would let any
+        // string (e.g. 'pending') corrupt the approval timeline.
+        const resolveStatus = Array.isArray(params) ? params[1] : asRecord(params)?.status
+        if (resolveStatus !== 'approved' && resolveStatus !== 'rejected') {
+          throw new Error(`非法审批裁决: ${String(resolveStatus)}，仅允许 approved/rejected`)
+        }
+        if (Array.isArray(params)) {
+          return store.resolveApproval(
+            String(params[0]),
+            params[1] as 'approved' | 'rejected',
+            params[2] as string | undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.resolveApproval(
+          String(rec.approvalId),
+          rec.status as 'approved' | 'rejected',
+          rec.note as string | undefined
+        )
+      }
+
+      case IPC_CHANNELS.GUARDRAILS_CHECK:
+        return guardrails.check(unwrapSingle<GuardrailCheckInput>(params))
+
+      case IPC_CHANNELS.AUDIT_LIST: {
+        if (params == null) return store.listAuditLogs()
+        if (typeof params === 'string') return store.listAuditLogs(params)
+        if (Array.isArray(params)) {
+          return store.listAuditLogs(
+            params[0] ? String(params[0]) : undefined,
+            params[1] != null ? Number(params[1]) : undefined,
+            params[2] ? String(params[2]) : undefined
+          )
+        }
+        const rec = asRecord(params)
+        return store.listAuditLogs(
+          rec.projectId ? String(rec.projectId) : undefined,
+          rec.limit != null ? Number(rec.limit) : undefined,
+          rec.taskId ? String(rec.taskId) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.SKILLS_LIST: {
+        skills = safeLoadSkills(skillsDir)
+        return skills
+      }
+
+      case IPC_CHANNELS.TOOLS_LIST:
+        return listBuiltinTools()
+
+      case IPC_CHANNELS.COORDINATOR_PLAN: {
+        skills = safeLoadSkills(skillsDir)
+        if (Array.isArray(params)) {
+          return planTasksFromPrompt(store, skills, String(params[0]), String(params[1]))
+        }
+        const rec = asRecord(params)
+        return planTasksFromPrompt(store, skills, String(rec.projectId), String(rec.prompt))
+      }
+
+      case IPC_CHANNELS.COORDINATOR_PREVIEW: {
+        skills = safeLoadSkills(skillsDir)
+        if (Array.isArray(params)) {
+          return await previewPlanWithRuntime(
+            store,
+            skills,
+            String(params[0] ?? ''),
+            String(params[1] ?? ''),
+            params[2] as PlanScope | undefined,
+            dataDir
+          )
+        }
+        const rec = asRecord(params)
+        return await previewPlanWithRuntime(
+          store,
+          skills,
+          String(rec.projectId ?? ''),
+          String(rec.prompt ?? ''),
+          rec.scope as PlanScope | undefined,
+          dataDir
+        )
+      }
+
+      case IPC_CHANNELS.COORDINATOR_CONFIRM:
+        return confirmPlan(store, unwrapSingle<ConfirmPlanInput>(params))
+
+      case IPC_CHANNELS.BOT_SEND: {
+        const rec = asRecord(params)
+        return await bot.send(String(rec.projectId ?? ''), String(rec.text ?? ''))
+      }
+
+      case IPC_CHANNELS.BOT_ACT: {
+        const rec = asRecord(params)
+        return await bot.act(
+          String(rec.projectId ?? ''),
+          String(rec.messageId ?? ''),
+          String(rec.actionId ?? ''),
+          rec.note != null ? String(rec.note) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.BOT_MESSAGES_LIST: {
+        if (Array.isArray(params)) {
+          const limit = params[1] != null ? Number(params[1]) : undefined
+          return bot.listMessages(String(params[0] ?? ''), limit)
+        }
+        const rec = asRecord(params)
+        return bot.listMessages(
+          String(rec.projectId ?? ''),
+          rec.limit != null ? Number(rec.limit) : undefined
+        )
+      }
+
+      case IPC_CHANNELS.BOT_STATUS:
+        return bot.status(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.BOT_PAUSE:
+        return await bot.pause(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.BOT_PROFILE_GET:
+        return store.getBotProfile(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.BOT_PROFILE_UPDATE:
+        return store.updateBotProfile(unwrapSingle<UpdateBotProfileInput>(params))
+
+      case IPC_CHANNELS.OKR_OVERVIEW:
+        return okr.getOverview(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.OKR_SET_OBJECTIVE: {
+        const rec = asRecord(params)
+        // preload 按 { projectId, draft } 传参；CEO 直接采用面板里的草案（含复盘的下一周期草案）
+        return okr.setObjective(
+          String(rec.projectId ?? ''),
+          rec.draft as OkrDraft,
+          'ceo'
+        )
+      }
+
+      case IPC_CHANNELS.OKR_RECORD_METRIC:
+        return okr.recordMetric(unwrapSingle<RecordMetricInput>(params))
+
+      case IPC_CHANNELS.OKR_EVALUATE: {
+        const kind = asRecord(params)?.kind
+        return okr.evaluate(
+          resolveObjectiveIdParam(params),
+          kind === 'weekly' || kind === 'cycle_end' || kind === 'manual' ? kind : undefined
+        )
+      }
+
+      case IPC_CHANNELS.OKR_UPDATE_KR:
+        return okr.updateKeyResult(unwrapSingle<UpdateKeyResultInput>(params))
+
+      case IPC_CHANNELS.OKR_CLOSE_CYCLE:
+        return okr.closeCycle(resolveObjectiveIdParam(params))
+
+      case IPC_CHANNELS.UTILITY_HEALTH: {
+        skills = safeLoadSkills(skillsDir)
+        return {
+          ok: true,
+          pid: process.pid,
+          dbPath,
+          skillsCount: skills.length
+        }
+      }
+
+      default:
+        throw new Error(`Unknown utility RPC method: ${method}`)
+    }
+  }
+
+  return { store, guardrails, handleRequest }
+}
+
+const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
+
+if (parentPort) {
+  const runtime = createUtilityRuntime()
+
+  parentPort.on('message', (event) => {
+    const payload =
+      event && typeof event === 'object' && 'data' in event
+        ? (event as { data: unknown }).data
+        : event
+
+    if (!payload || typeof payload !== 'object' || !('id' in payload) || !('method' in payload)) {
+      return
+    }
+
+    const req = payload as UtilityRpcRequest
+    void runtime.handleRequest(req).then((res) => {
+      parentPort.postMessage(res)
+    })
+  })
+
+  // Notify main process that utility worker is ready
+  parentPort.postMessage({ type: 'ready', pid: process.pid })
+}

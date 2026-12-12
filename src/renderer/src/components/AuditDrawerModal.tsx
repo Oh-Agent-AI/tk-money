@@ -1,0 +1,983 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertCircle,
+  ArrowRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Loader2,
+  Play,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+  Wrench
+} from 'lucide-react'
+import type {
+  AgentRole,
+  AuditLog,
+  RuntimeInfo,
+  RuntimeProviderId,
+  ToolRiskLevel
+} from '@shared/contracts'
+import { useAdeStore } from '@renderer/store/useAdeStore'
+import { BrowserDiagnostics } from './settings/BrowserDiagnostics'
+
+const BINDABLE_ROLES: { role: AgentRole; hint: string }[] = [
+  { role: 'coordinator', hint: '总控规划、目标拆解与任务计划预览' },
+  { role: 'research', hint: '爆款视频拆解、钩子分析与分镜蓝图' },
+  { role: 'creative', hint: '分镜编导、槽位替换与双导出编排' },
+  { role: 'compliance', hint: '平台规则、防同质与 AI 披露预检' }
+]
+
+const RUNTIME_CATEGORY_LABEL: Record<RuntimeInfo['category'], string> = {
+  brain: '推理 CLI',
+  media: '媒体 CLI',
+  builtin: '内置兜底'
+}
+
+const AUTH_STATUS_BADGE: Record<
+  RuntimeInfo['authStatus'],
+  { label: string; className: string }
+> = {
+  ready: {
+    label: '鉴权就绪',
+    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+  },
+  missing_auth: {
+    label: '缺少鉴权',
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+  },
+  unknown: {
+    label: '鉴权未知',
+    className: 'bg-slate-800 text-slate-400 border-slate-700'
+  }
+}
+
+const RUNTIME_FALLBACK_LABEL: Record<RuntimeProviderId, string> = {
+  cli_agy: 'Antigravity agy',
+  cli_codex: 'Codex CLI',
+  cli_claude: 'Claude Code',
+  cli_gemini: 'Gemini CLI',
+  cli_mmx: 'MiniMax mmx',
+  local_builtin: '内置本地引擎'
+}
+
+interface RoleBindingDraft {
+  runtimeId: RuntimeProviderId
+  modelOverride: string
+  enableAiMediaGen: boolean
+}
+
+const RISK_BADGE: Record<ToolRiskLevel, { label: string; className: string }> = {
+  read: { label: '只读', className: 'bg-slate-800 text-slate-300 border-slate-700' },
+  write: { label: '写入', className: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
+  publish: { label: '发布', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
+  spend: { label: '花费', className: 'bg-rose-500/15 text-rose-300 border-rose-500/30' }
+}
+
+const AUDIT_BADGE: Record<AuditLog['decision'], { label: string; className: string }> = {
+  allowed: {
+    label: '放行',
+    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+  },
+  blocked: {
+    label: '拦截',
+    className: 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+  },
+  needs_you: {
+    label: '需审批',
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+  }
+}
+
+const ROLE_DISPLAY: Record<AgentRole, string> = {
+  coordinator: '总控 Coordinator',
+  research: '爆款拆解 Research',
+  creative: '创意编导 Creative',
+  compliance: '合规风控 Compliance',
+  channel_tiktok: 'TikTok 渠道',
+  channel_youtube: 'YouTube 渠道',
+  growth_analyst: '增长复盘 Analyst'
+}
+
+function formatCompactJson(raw: string | null | undefined): string {
+  if (!raw) return ''
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (typeof parsed === 'string') return parsed
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.entries(parsed as Record<string, unknown>)
+        .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+        .join(', ')
+    }
+    return JSON.stringify(parsed)
+  } catch {
+    return raw
+  }
+}
+
+export function EngineSettingsContent() {
+  const {
+    runtimes,
+    globalRuntimeBindings,
+    detectingRuntimes,
+    testingRuntimeId,
+    runtimeTestResults,
+    detectRuntimes,
+    loadGlobalRuntimeBindings,
+    setRuntimeBinding,
+    testRuntime
+  } = useAdeStore()
+
+  const [bindingDrafts, setBindingDrafts] = useState<Record<string, RoleBindingDraft>>({})
+  const [savingRole, setSavingRole] = useState<AgentRole | null>(null)
+  const [savedRole, setSavedRole] = useState<AgentRole | null>(null)
+
+  // Auto-load at most once per mount. A failed detection keeps
+  // runtimes empty and flips detectingRuntimes back to false, which would
+  // re-satisfy the guards below on every rerender — an unbounded IPC retry
+  // loop. Users can still retry explicitly via the redetect button.
+  const autoLoadAttemptedRef = useRef(false)
+
+  useEffect(() => {
+    if (autoLoadAttemptedRef.current) return
+    autoLoadAttemptedRef.current = true
+    if (runtimes.length === 0 && !detectingRuntimes) {
+      void detectRuntimes()
+    }
+    if (globalRuntimeBindings.length === 0) {
+      void loadGlobalRuntimeBindings()
+    }
+  }, [
+    runtimes.length,
+    globalRuntimeBindings.length,
+    detectingRuntimes,
+    detectRuntimes,
+    loadGlobalRuntimeBindings
+  ])
+
+  // Sync per-role drafts from the global default bindings（本页读写的是全局默认）
+  useEffect(() => {
+    const next: Record<string, RoleBindingDraft> = {}
+    for (const { role } of BINDABLE_ROLES) {
+      const existing = globalRuntimeBindings.find((b) => b.agentRole === role)
+      next[role] = {
+        runtimeId: existing?.runtimeId ?? 'local_builtin',
+        modelOverride: existing?.modelOverride ?? '',
+        enableAiMediaGen: Boolean(existing?.enableAiMediaGen)
+      }
+    }
+    setBindingDrafts(next)
+  }, [globalRuntimeBindings])
+
+  const availableExternalCliCount = useMemo(
+    () => runtimes.filter((r) => r.id !== 'local_builtin' && r.available).length,
+    [runtimes]
+  )
+
+  const selectableBrainOptions = useMemo(() => {
+    const opts: { id: RuntimeProviderId; label: string }[] = []
+    for (const rt of runtimes) {
+      if ((rt.category === 'brain' && rt.available) || rt.id === 'local_builtin') {
+        opts.push({ id: rt.id, label: rt.label })
+      }
+    }
+    if (!opts.some((o) => o.id === 'local_builtin')) {
+      opts.push({ id: 'local_builtin', label: RUNTIME_FALLBACK_LABEL.local_builtin })
+    }
+    return opts
+  }, [runtimes])
+
+  const mmxRuntime = useMemo(
+    () => runtimes.find((r) => r.id === 'cli_mmx') ?? null,
+    [runtimes]
+  )
+  const mmxAvailable = Boolean(mmxRuntime?.available)
+
+  const handleRedetectRuntimes = async () => {
+    await detectRuntimes()
+    await loadGlobalRuntimeBindings()
+  }
+
+  const updateDraft = (role: AgentRole, patch: Partial<RoleBindingDraft>) => {
+    setBindingDrafts((prev) => {
+      const base = prev[role] ?? {
+        runtimeId: 'local_builtin',
+        modelOverride: '',
+        enableAiMediaGen: false
+      }
+      return {
+        ...prev,
+        [role]: { ...base, ...patch }
+      }
+    })
+  }
+
+  const handleSaveRoleBinding = async (role: AgentRole) => {
+    const draft = bindingDrafts[role]
+    if (!draft || savingRole) return
+    setSavingRole(role)
+    try {
+      const isCreative = role === 'creative'
+      const saved = await setRuntimeBinding({
+        agentRole: role,
+        runtimeId: draft.runtimeId,
+        modelOverride: draft.modelOverride.trim() || null,
+        mediaRuntimeId: isCreative && draft.enableAiMediaGen ? 'cli_mmx' : null,
+        enableAiMediaGen: isCreative ? draft.enableAiMediaGen : false
+      })
+      if (saved) {
+        setSavedRole(role)
+        window.setTimeout(() => {
+          setSavedRole((curr) => (curr === role ? null : curr))
+        }, 1600)
+      }
+    } finally {
+      setSavingRole(null)
+    }
+  }
+
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-6">
+      {/* Section 1: 本机 CLI 探测矩阵 */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h3 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+              本机 CLI 探测矩阵
+              <span className="text-[11px] font-normal text-slate-400">
+                （外部可用 {availableExternalCliCount} /{' '}
+                {runtimes.filter((r) => r.id !== 'local_builtin').length}）
+              </span>
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              自动探测本机已安装的命令行 Agent 与媒体 CLI；未安装时自动回落至内置本地零费用引擎。
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={detectingRuntimes}
+            onClick={() => void handleRedetectRuntimes()}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-sky-400 ${
+                detectingRuntimes ? 'animate-spin' : ''
+              }`}
+            />
+            {detectingRuntimes ? '探测中...' : '重新探测本机 CLI'}
+          </button>
+        </div>
+
+        {runtimes.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center space-y-2">
+            <div className="text-xs text-slate-400">
+              {detectingRuntimes ? '正在探测本机 CLI 执行引擎...' : '尚未获取本机 CLI 探测结果'}
+            </div>
+            {!detectingRuntimes && (
+              <button
+                type="button"
+                onClick={() => void handleRedetectRuntimes()}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                立即探测本机 CLI
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {runtimes.map((rt) => {
+              const authBadge = AUTH_STATUS_BADGE[rt.authStatus]
+              const testRes = runtimeTestResults[rt.id]
+              const isTestingThis = testingRuntimeId === rt.id
+
+              return (
+                <div
+                  key={rt.id}
+                  className={`rounded-xl p-3.5 border space-y-2.5 transition-colors ${
+                    rt.available
+                      ? 'bg-slate-950/80 border-slate-800'
+                      : 'bg-slate-950/45 border-slate-800/70 opacity-85'
+                  }`}
+                >
+                  {/* Top row: Label + Availability pill + Auth badge */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-100">
+                          {rt.label}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                          {RUNTIME_CATEGORY_LABEL[rt.category]}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500">
+                          {rt.id}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 flex-wrap">
+                        <span>{rt.version ?? '未检出版本'}</span>
+                        {rt.resolvedPath && (
+                          <span
+                            className="text-[10px] text-slate-500 truncate max-w-[210px] underline decoration-dotted decoration-slate-700 cursor-help"
+                            title={`解析路径：${rt.resolvedPath}`}
+                          >
+                            {rt.resolvedPath}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                      <span
+                        className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
+                          rt.available
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {rt.available ? '可用' : '未安装'}
+                      </span>
+                      <span
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${authBadge.className}`}
+                      >
+                        {authBadge.label}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Capability Chips */}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {rt.supportsNativeVideo && (
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                        原生看片
+                      </span>
+                    )}
+                    {rt.supportsStructuredSchema && (
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                        JSON Schema
+                      </span>
+                    )}
+                    {rt.supportsMediaGen && (
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30">
+                        视频与口播
+                      </span>
+                    )}
+                    {!rt.supportsNativeVideo &&
+                      !rt.supportsStructuredSchema &&
+                      !rt.supportsMediaGen && (
+                        <span className="text-[10px] px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                          基础命令行模式
+                        </span>
+                      )}
+                  </div>
+
+                  {/* Note */}
+                  {rt.note && (
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {rt.note}
+                    </p>
+                  )}
+
+                  {/* Connectivity Test Button + Inline Result */}
+                  <div className="pt-1 border-t border-slate-800/80 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[10px] text-slate-500 truncate"
+                        title={rt.resolvedPath ?? '未在 PATH 中解析到路径'}
+                      >
+                        {rt.resolvedPath ? '已解析路径（悬停查看完整路径）' : '未解析路径'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={testingRuntimeId !== null}
+                        onClick={() => void testRuntime(rt.id)}
+                        className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-600 disabled:opacity-45 text-slate-200 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                      >
+                        {isTestingThis ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Play className="w-3 h-3" />
+                        )}
+                        {isTestingThis ? '测试中...' : '连通性测试'}
+                      </button>
+                    </div>
+
+                    {testRes && (
+                      <div
+                        className={`rounded-lg px-2.5 py-2 border text-[11px] space-y-1 ${
+                          testRes.ok
+                            ? 'bg-emerald-950/45 border-emerald-500/35 text-emerald-200'
+                            : 'bg-rose-950/55 border-rose-500/35 text-rose-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium flex items-center gap-1">
+                            {testRes.ok ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                            )}
+                            {testRes.ok ? '连通正常' : '连通失败'}
+                          </span>
+                          <span className="text-[10px] font-mono opacity-80">
+                            {testRes.durationMs}ms
+                          </span>
+                        </div>
+                        {testRes.error ? (
+                          <p className="text-[11px] text-rose-200/90 break-words">
+                            {testRes.error}
+                          </p>
+                        ) : testRes.output ? (
+                          <p className="text-[11px] text-emerald-200/90 break-words font-mono">
+                            {testRes.output}
+                          </p>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Agent 角色执行引擎绑定表（全局默认） */}
+      <section className="space-y-3">
+        <div>
+          <h3 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
+            <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+            Agent 角色执行引擎绑定表（所有项目的默认值）
+          </h3>
+          <p className="text-[11px] text-slate-400 mt-0.5">
+            为每个核心 Agent 角色指定默认调用的 CLI 引擎与可选模型覆写；如所选 CLI 不可用，可随时切回内置本地引擎。
+            这里改的是<b className="text-slate-300 font-semibold">所有项目的默认值</b>
+            ：单个项目可以在对话页的 Bot 设置里为本项目覆盖主 Agent，没有覆盖的项目沿用这里的默认。
+          </p>
+        </div>
+
+        <div className="space-y-2.5">
+          {BINDABLE_ROLES.map(({ role, hint }) => {
+            const existing = globalRuntimeBindings.find((b) => b.agentRole === role)
+            const draft: RoleBindingDraft = bindingDrafts[role] ?? {
+              runtimeId: existing?.runtimeId ?? 'local_builtin',
+              modelOverride: existing?.modelOverride ?? '',
+              enableAiMediaGen: Boolean(existing?.enableAiMediaGen)
+            }
+
+            const isCreative = role === 'creative'
+            const isDirty =
+              draft.runtimeId !== (existing?.runtimeId ?? 'local_builtin') ||
+              (draft.modelOverride.trim() || null) !== (existing?.modelOverride ?? null) ||
+              (isCreative &&
+                draft.enableAiMediaGen !== Boolean(existing?.enableAiMediaGen))
+
+            const isSavingThis = savingRole === role
+            const isSavedThis = savedRole === role
+
+            const roleOptions = selectableBrainOptions.some(
+              (o) => o.id === draft.runtimeId
+            )
+              ? selectableBrainOptions
+              : [
+                  ...selectableBrainOptions,
+                  {
+                    id: draft.runtimeId,
+                    label: `${
+                      RUNTIME_FALLBACK_LABEL[draft.runtimeId] ?? draft.runtimeId
+                    }（当前不可用）`
+                  }
+                ]
+
+            return (
+              <div
+                key={role}
+                className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2.5"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                  {/* Role info */}
+                  <div className="md:col-span-4 space-y-0.5">
+                    <div className="text-xs font-semibold text-slate-100">
+                      {ROLE_DISPLAY[role] ?? role}
+                    </div>
+                    <div className="text-[11px] text-slate-400">{hint}</div>
+                  </div>
+
+                  {/* Runtime selector */}
+                  <div className="md:col-span-3 space-y-1">
+                    <label
+                      htmlFor={`binding-runtime-${role}`}
+                      className="text-[10px] text-slate-500 block"
+                    >
+                      执行引擎
+                    </label>
+                    <select
+                      id={`binding-runtime-${role}`}
+                      value={draft.runtimeId}
+                      onChange={(e) =>
+                        updateDraft(role, {
+                          runtimeId: e.target.value as RuntimeProviderId
+                        })
+                      }
+                      className="w-full rounded-lg bg-slate-900 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+                    >
+                      {roleOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Model Override */}
+                  <div className="md:col-span-3 space-y-1">
+                    <label
+                      htmlFor={`binding-model-${role}`}
+                      className="text-[10px] text-slate-500 block"
+                    >
+                      模型覆写（可选）
+                    </label>
+                    <input
+                      id={`binding-model-${role}`}
+                      type="text"
+                      value={draft.modelOverride}
+                      onChange={(e) =>
+                        updateDraft(role, { modelOverride: e.target.value })
+                      }
+                      placeholder="留空使用 CLI 默认模型"
+                      className="w-full rounded-lg bg-slate-900 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Save Button */}
+                  <div className="md:col-span-2 flex md:justify-end pt-3 md:pt-4">
+                    <button
+                      type="button"
+                      disabled={isSavingThis || (!isDirty && !isSavedThis)}
+                      onClick={() => void handleSaveRoleBinding(role)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-default ${
+                        isSavedThis
+                          ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/40'
+                          : isDirty
+                            ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                            : 'bg-slate-900 border border-slate-800 text-slate-500'
+                      }`}
+                    >
+                      {isSavingThis ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : isSavedThis ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      {isSavedThis ? '已保存' : '保存'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Creative explicit MiniMax mmx opt-in */}
+                {isCreative && (
+                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 flex-wrap">
+                    <label
+                      className={`inline-flex items-center gap-2 text-xs select-none ${
+                        mmxAvailable || draft.enableAiMediaGen
+                          ? 'text-slate-200 cursor-pointer'
+                          : 'text-slate-500 cursor-not-allowed'
+                      }`}
+                      title={
+                        mmxAvailable
+                          ? '默认关闭以控制成本（本地 FFmpeg + 工厂实拍零成本兜底）；勾选后允许 Creative 调用 MiniMax mmx CLI 生成非实拍 AI 视频槽位'
+                          : '本机未探测到可用的 MiniMax mmx CLI，无法开启 AI 视频槽位生成'
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        checked={draft.enableAiMediaGen}
+                        disabled={!mmxAvailable && !draft.enableAiMediaGen}
+                        onChange={(e) =>
+                          updateDraft(role, { enableAiMediaGen: e.target.checked })
+                        }
+                        className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-0 cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span>
+                        允许调用 MiniMax{' '}
+                        <code className="px-1 py-0.5 rounded bg-slate-900 border border-slate-800 text-fuchsia-300 font-mono text-[11px]">
+                          mmx
+                        </code>{' '}
+                        生成非实拍 AI 视频槽位（默认关闭控成本）
+                      </span>
+                    </label>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                        mmxAvailable
+                          ? 'bg-fuchsia-500/10 text-fuchsia-300 border-fuchsia-500/30'
+                          : 'bg-slate-900 text-slate-500 border-slate-800'
+                      }`}
+                    >
+                      {mmxAvailable ? 'mmx 已就绪' : '未检测到 mmx'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
+  const { auditLogs, refreshAudit } = useAdeStore()
+  const [decisionFilter, setDecisionFilter] = useState<'all' | AuditLog['decision']>('all')
+  const [refreshing, setRefreshing] = useState(false)
+
+  const filteredLogs = useMemo(() => {
+    if (decisionFilter === 'all') return auditLogs
+    return auditLogs.filter((l) => l.decision === decisionFilter)
+  }, [auditLogs, decisionFilter])
+
+  const handleRefresh = async () => {
+    setRefreshing(true)
+    try {
+      await refreshAudit()
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  return (
+    <section className={standalone ? 'flex-1 min-h-0 flex flex-col' : 'flex flex-col'}>
+      <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/50 flex items-center justify-between gap-2 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5 text-xs">
+          <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            审计与活动日志
+          </span>
+          {(
+            [
+              { value: 'all', label: `全部 (${auditLogs.length})` },
+              { value: 'allowed', label: '放行' },
+              { value: 'needs_you', label: '需审批' },
+              { value: 'blocked', label: '拦截' }
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => setDecisionFilter(opt.value)}
+              className={`px-2.5 py-1 rounded-md text-[11px] border transition-colors cursor-pointer ${
+                decisionFilter === opt.value
+                  ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200 font-medium'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={() => void handleRefresh()}
+          className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          刷新
+        </button>
+      </div>
+
+      <div
+        className={
+          standalone ? 'flex-1 min-h-0 overflow-y-auto p-5 space-y-2.5' : 'p-5 space-y-2.5'
+        }
+      >
+        {filteredLogs.length === 0 ? (
+          <div className="text-xs text-slate-500 p-8 rounded-xl border border-dashed border-slate-800 text-center">
+            暂无匹配的审计与活动日志记录
+          </div>
+        ) : (
+          filteredLogs.map((log) => {
+            const badge = AUDIT_BADGE[log.decision]
+            const beforeStr = formatCompactJson(log.beforeJson)
+            const afterStr = formatCompactJson(log.afterJson)
+            return (
+              <div
+                key={log.id}
+                className="rounded-xl p-3 bg-slate-950/70 border border-slate-800 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    {log.decision === 'blocked' ? (
+                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    )}
+                    <span className="text-xs font-medium text-slate-100">
+                      {log.action}
+                    </span>
+                    {log.eventType && log.eventType !== log.action && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                        {log.eventType}
+                      </span>
+                    )}
+                    {log.taskId && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
+                        task:{log.taskId.slice(0, 10)}
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0 ${badge.className}`}
+                  >
+                    {badge.label}
+                  </span>
+                </div>
+
+                {log.reason && (
+                  <p className="text-xs text-slate-300 leading-relaxed break-words">
+                    {log.reason}
+                  </p>
+                )}
+
+                {(beforeStr || afterStr) && (
+                  <div className="rounded bg-slate-900/90 border border-slate-800 px-2.5 py-1 text-[10px] font-mono text-slate-400 flex items-center gap-1.5 flex-wrap break-all">
+                    <span className="text-slate-500">{beforeStr || '∅'}</span>
+                    <ArrowRight className="w-3 h-3 text-indigo-400 shrink-0" />
+                    <span className="text-slate-200">{afterStr || '∅'}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono pt-0.5">
+                  <span>actor: {log.actor}</span>
+                  <span>{new Date(log.createdAt).toLocaleString()}</span>
+                </div>
+              </div>
+            )
+          })
+        )}
+      </div>
+    </section>
+  )
+}
+
+function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
+  const { skills, tools, executorCapabilities } = useAdeStore()
+  const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null)
+
+  return (
+    <section
+      className={standalone ? 'flex-1 min-h-0 overflow-y-auto p-5 space-y-6' : 'p-5 space-y-6'}
+    >
+      {/* Section A: ExecutorCapability Status */}
+      <div className="space-y-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+          <Cpu className="w-3.5 h-3.5 text-sky-400" />
+          Agent 执行器接入状态 ({executorCapabilities.length})
+        </h3>
+        {executorCapabilities.length === 0 ? (
+          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+            尚未加载执行器能力列表
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {executorCapabilities.map((cap) => (
+              <div
+                key={cap.agentRole}
+                className="rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    {ROLE_DISPLAY[cap.agentRole] ?? cap.agentRole}
+                  </span>
+                  <span
+                    className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${
+                      cap.supported
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {cap.supported ? '已接入真实执行器' : '仅规划能力'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {cap.summary}
+                </p>
+                <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                      cap.supportsRetry
+                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                    }`}
+                  >
+                    重试: {cap.supportsRetry ? '支持' : '不支持'}
+                  </span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                      cap.supportsPause
+                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                    }`}
+                  >
+                    暂停: {cap.supportsPause ? '支持' : '不支持'}
+                  </span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                      cap.supportsCancel
+                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                    }`}
+                  >
+                    取消: {cap.supportsCancel ? '支持' : '不支持'}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Section B: Loaded Markdown Skills */}
+      <div className="space-y-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+          <BookOpen className="w-3.5 h-3.5 text-indigo-400" />
+          已加载 Markdown Skills ({skills.length})
+        </h3>
+        {skills.length === 0 ? (
+          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+            暂无已加载的 Skill
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {skills.map((skill) => {
+              const expanded = expandedSkillId === skill.id
+              return (
+                <div
+                  key={skill.id}
+                  className="rounded-xl bg-slate-950/70 border border-slate-800 overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSkillId(expanded ? null : skill.id)}
+                    className="w-full p-3 text-left flex items-start justify-between gap-2 hover:bg-slate-900/80 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-100">
+                          {skill.name}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                          {skill.scope}
+                        </span>
+                        {skill.platforms.map((p) => (
+                          <span
+                            key={p}
+                            className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300"
+                          >
+                            {p === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+                          </span>
+                        ))}
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1">
+                        {skill.description}
+                      </p>
+                    </div>
+                    {expanded ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    )}
+                  </button>
+                  {expanded && (
+                    <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 bg-slate-950 space-y-1.5">
+                      <div className="text-[10px] font-mono text-slate-500">
+                        {skill.filePath}
+                      </div>
+                      <pre className="text-[11px] text-slate-300 whitespace-pre-wrap font-mono max-h-60 overflow-y-auto leading-relaxed">
+                        {skill.content}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section C: Registered Tools */}
+      <div className="space-y-2.5">
+        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+          <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+          已注册工具 ({tools.length})
+        </h3>
+        {tools.length === 0 ? (
+          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+            暂无已注册工具
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {tools.map((tool) => {
+              const risk = RISK_BADGE[tool.riskLevel]
+              return (
+                <div
+                  key={tool.name}
+                  className="rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-mono font-semibold text-slate-100 truncate">
+                      {tool.name}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                        {tool.source}
+                      </span>
+                      <span
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${risk.className}`}
+                      >
+                        {risk.label}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-400">{tool.description}</p>
+                  <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                    {tool.allowedRoles.map((role) => (
+                      <span
+                        key={role}
+                        className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 font-mono"
+                      >
+                        {role}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+export function DiagnosticsSettingsContent() {
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto">
+      <BrowserDiagnostics />
+      <AuditLogSection />
+      <SkillsToolsSection />
+    </div>
+  )
+}
+

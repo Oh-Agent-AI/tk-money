@@ -1,0 +1,368 @@
+import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
+import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { rowToTask } from './rows'
+import type { AdeStore } from './store'
+
+function defaultTaskTypeForRole(role: AgentRole): TaskType {
+  switch (role) {
+    case 'research':
+      return 'research'
+    case 'compliance':
+      return 'compliance'
+    case 'channel_tiktok':
+    case 'channel_youtube':
+      return 'publish'
+    case 'creative':
+      return 'content'
+    case 'coordinator':
+    case 'growth_analyst':
+      return 'general'
+  }
+}
+
+// ==================== Tasks ====================
+
+export function listTasks(store: AdeStore, projectId: string): Task[] {
+  const rows = store.db
+    .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at DESC, rowid DESC')
+    .all(projectId) as SqlRow[]
+  return rows.map(rowToTask)
+}
+
+export function getTask(store: AdeStore, taskId: string): Task | null {
+  const row = store.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as SqlRow | undefined
+  return row ? rowToTask(row) : null
+}
+
+export function createTask(store: AdeStore, input: CreateTaskInput): Task {
+  const id = newId('task')
+  const now = nowIso()
+  const project = store.getProject(input.projectId)
+  const taskType: TaskType = input.taskType ?? defaultTaskTypeForRole(input.agentRole)
+  const isDemo = input.isDemo ?? Boolean(project?.isDemo)
+
+  let addedInSprint = 0
+  if (input.sprintId) {
+    const sprint = store.getSprint(input.sprintId)
+    if (!sprint || sprint.projectId !== input.projectId) {
+      throw new Error(`Sprint not found in project: ${input.sprintId}`)
+    }
+    if (sprint.status !== 'active') {
+      throw new Error(`无法将任务添加到已结束周期: ${sprint.name}`)
+    }
+    addedInSprint = 1
+  }
+
+  return withTransaction(store, () => {
+    store.db
+      .prepare(
+        `INSERT INTO tasks (
+          id, project_id, account_track_id, sku_id, benchmark_id, parent_task_id,
+          sprint_id, added_in_sprint, task_type, title, deliverable, description,
+          assignee, priority, blocked_reason, acceptance_criteria_json,
+          review_feedback, publish_copy, target_artifact_id,
+          agent_role, skills_json, status, step_cursor,
+          estimated_cost_usd, actual_cost_usd, retry_count,
+          output_summary, error_message, is_demo, started_at, completed_at,
+          created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          NULL, ?, ?,
+          ?, ?, 'todo', NULL,
+          ?, 0, 0,
+          NULL, NULL, ?, NULL, NULL,
+          ?, ?
+        )`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.accountTrackId ?? null,
+        input.skuId ?? null,
+        input.benchmarkId ?? null,
+        input.parentTaskId ?? null,
+        input.sprintId ?? null,
+        addedInSprint,
+        taskType,
+        input.title,
+        input.deliverable ?? '',
+        input.description ?? '',
+        input.assignee ?? '未指派',
+        input.priority ?? 'P1',
+        input.blockedReason ?? null,
+        JSON.stringify(input.acceptanceCriteria ?? []),
+        input.publishCopy ?? null,
+        input.targetArtifactId ?? null,
+        input.agentRole,
+        JSON.stringify(input.skills ?? []),
+        input.estimatedCostUsd ?? 0,
+        isDemo ? 1 : 0,
+        now,
+        now
+      )
+
+    const created = getTask(store, id)!
+    store.recordActivity({
+      projectId: created.projectId,
+      accountTrackId: created.accountTrackId,
+      taskId: created.id,
+      actor: 'user',
+      action: 'task.created',
+      eventType: 'task_created',
+      decision: 'allowed',
+      reason: `创建任务：${created.title}`,
+      after: {
+        status: created.status,
+        taskType: created.taskType,
+        sprintId: created.sprintId,
+        addedInSprint: created.addedInSprint
+      }
+    })
+
+    return created
+  })
+}
+
+export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
+  const existing = getTask(store, input.taskId)
+  if (!existing) {
+    throw new Error(`Task not found: ${input.taskId}`)
+  }
+
+  const nextTitle = input.title !== undefined ? input.title : existing.title
+  const nextDeliverable = input.deliverable !== undefined ? input.deliverable : existing.deliverable
+  const nextDescription = input.description !== undefined ? input.description : existing.description
+  const nextAssignee = input.assignee !== undefined ? input.assignee : existing.assignee
+  const nextPriority = input.priority !== undefined ? input.priority : existing.priority
+  const nextAccountTrackId =
+    input.accountTrackId !== undefined ? input.accountTrackId : existing.accountTrackId
+  const nextSkuId = input.skuId !== undefined ? input.skuId : existing.skuId
+  const nextBenchmarkId =
+    input.benchmarkId !== undefined ? input.benchmarkId : existing.benchmarkId
+  const nextBlockedReason =
+    input.blockedReason !== undefined ? input.blockedReason : existing.blockedReason
+  const nextAcceptanceCriteria =
+    input.acceptanceCriteria !== undefined ? input.acceptanceCriteria : existing.acceptanceCriteria
+  const nextPublishCopy =
+    input.publishCopy !== undefined ? input.publishCopy : existing.publishCopy
+  const nextTargetArtifactId =
+    input.targetArtifactId !== undefined ? input.targetArtifactId : existing.targetArtifactId
+
+  let nextSprintId = existing.sprintId
+  let nextAddedInSprint = existing.addedInSprint
+  if (input.sprintId !== undefined && input.sprintId !== existing.sprintId) {
+    if (input.sprintId === null) {
+      nextSprintId = null
+      nextAddedInSprint = false
+    } else {
+      const targetSprint = store.getSprint(input.sprintId)
+      if (!targetSprint || targetSprint.projectId !== existing.projectId) {
+        throw new Error(`Sprint not found in project: ${input.sprintId}`)
+      }
+      if (targetSprint.status !== 'active') {
+        throw new Error(`无法将任务移入已结束周期: ${targetSprint.name}`)
+      }
+      nextSprintId = input.sprintId
+      nextAddedInSprint = true
+    }
+  }
+
+  const changedPublishBindings: string[] = []
+  if (nextPublishCopy !== existing.publishCopy) changedPublishBindings.push('发布文案')
+  if (nextAccountTrackId !== existing.accountTrackId) changedPublishBindings.push('目标账号')
+  if (nextTargetArtifactId !== existing.targetArtifactId) changedPublishBindings.push('关联产物')
+
+  const actor = input.actor ?? 'user'
+  const now = nowIso()
+
+  return withTransaction(store, () => {
+    store.db
+      .prepare(
+        `UPDATE tasks
+         SET title = ?,
+             deliverable = ?,
+             description = ?,
+             assignee = ?,
+             priority = ?,
+             account_track_id = ?,
+             sku_id = ?,
+             benchmark_id = ?,
+             sprint_id = ?,
+             added_in_sprint = ?,
+             blocked_reason = ?,
+             acceptance_criteria_json = ?,
+             publish_copy = ?,
+             target_artifact_id = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextTitle,
+        nextDeliverable,
+        nextDescription,
+        nextAssignee,
+        nextPriority,
+        nextAccountTrackId,
+        nextSkuId,
+        nextBenchmarkId,
+        nextSprintId,
+        nextAddedInSprint ? 1 : 0,
+        nextBlockedReason,
+        JSON.stringify(nextAcceptanceCriteria),
+        nextPublishCopy,
+        nextTargetArtifactId,
+        now,
+        existing.id
+      )
+
+    if (changedPublishBindings.length > 0) {
+      const activePublishApprovals = store.db
+        .prepare(
+          `SELECT * FROM approvals
+           WHERE task_id = ?
+             AND kind = 'publish_confirm'
+             AND status IN ('approved', 'pending')`
+        )
+        .all(existing.id) as SqlRow[]
+
+      if (activePublishApprovals.length > 0) {
+        const invalidatedReason = `发布文案、目标账号或关联产物已变更（变更项：${changedPublishBindings.join('、')}），原审批自动失效`
+        store.db
+          .prepare(
+            `UPDATE approvals
+             SET status = 'invalidated',
+                 invalidated_reason = ?,
+                 resolved_at = COALESCE(resolved_at, ?)
+             WHERE task_id = ?
+               AND kind = 'publish_confirm'
+               AND status IN ('approved', 'pending')`
+          )
+          .run(invalidatedReason, now, existing.id)
+
+        store.recordActivity({
+          projectId: existing.projectId,
+          accountTrackId: nextAccountTrackId,
+          taskId: existing.id,
+          actor,
+          action: 'approval.invalidated',
+          eventType: 'approval_invalidated',
+          decision: 'blocked',
+          reason: invalidatedReason,
+          before: {
+            approvalIds: activePublishApprovals.map((a) => String(a.id)),
+            accountTrackId: existing.accountTrackId,
+            targetArtifactId: existing.targetArtifactId,
+            copyHash: computeCopyHash(existing.publishCopy)
+          },
+          after: {
+            status: 'invalidated',
+            accountTrackId: nextAccountTrackId,
+            targetArtifactId: nextTargetArtifactId,
+            copyHash: computeCopyHash(nextPublishCopy)
+          },
+          metadata: {
+            invalidatedApprovalIds: activePublishApprovals.map((a) => String(a.id)),
+            changedFields: changedPublishBindings
+          }
+        })
+      }
+    }
+
+    const updated = getTask(store, existing.id)!
+    store.recordActivity({
+      projectId: updated.projectId,
+      accountTrackId: updated.accountTrackId,
+      taskId: updated.id,
+      actor,
+      action: 'task.updated',
+      eventType: 'task_updated',
+      decision: 'allowed',
+      reason: `更新任务信息：${updated.title}`,
+      before: {
+        title: existing.title,
+        assignee: existing.assignee,
+        priority: existing.priority,
+        sprintId: existing.sprintId,
+        blockedReason: existing.blockedReason,
+        accountTrackId: existing.accountTrackId,
+        targetArtifactId: existing.targetArtifactId
+      },
+      after: {
+        title: updated.title,
+        assignee: updated.assignee,
+        priority: updated.priority,
+        sprintId: updated.sprintId,
+        addedInSprint: updated.addedInSprint,
+        blockedReason: updated.blockedReason,
+        accountTrackId: updated.accountTrackId,
+        targetArtifactId: updated.targetArtifactId
+      }
+    })
+
+    return updated
+  })
+}
+
+export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskStatus, summary?: string): Task {
+  const existing = getTask(store, taskId)
+  if (!existing) {
+    throw new Error(`Task not found: ${taskId}`)
+  }
+
+  // This method is exposed over IPC untyped — validate the value explicitly.
+  const VALID_STATUSES: readonly TaskStatus[] = [
+    'todo',
+    'running',
+    'needs_you',
+    'review',
+    'done',
+    'failed',
+    'cancelled'
+  ]
+  if (!VALID_STATUSES.includes(status)) {
+    throw new Error(`非法任务状态: ${String(status)}`)
+  }
+
+  // Terminal states are immutable through this raw path; reopening must go
+  // through transitionTask so its guards apply.
+  if ((existing.status === 'done' || existing.status === 'cancelled') && status !== existing.status) {
+    throw new Error(
+      `任务已处于终态 ${existing.status}，不允许经 updateTaskStatus 改写；如需重开请使用状态流转`
+    )
+  }
+
+  // Content/research completion is gated by reviewTask — a raw todo→done
+  // here would bypass the artifact readability checks entirely.
+  if (
+    status === 'done' &&
+    (existing.taskType === 'content' || existing.taskType === 'research') &&
+    existing.status !== 'review'
+  ) {
+    throw new Error(
+      'content/research 任务必须先进入「待验收 (review)」并通过验收才能完成，禁止经 updateTaskStatus 直接置为 done'
+    )
+  }
+
+  const now = nowIso()
+  const outputSummary =
+    status !== 'failed' && summary !== undefined ? summary : existing.outputSummary
+  const errorMessage =
+    status === 'failed' && summary !== undefined ? summary : existing.errorMessage
+  const startedAt =
+    status === 'running' && !existing.startedAt ? now : existing.startedAt
+  const completedAt =
+    status === 'done' ? existing.completedAt ?? now : status !== existing.status ? null : existing.completedAt
+
+  store.db
+    .prepare(
+      `UPDATE tasks
+       SET status = ?, output_summary = ?, error_message = ?,
+           started_at = ?, completed_at = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(status, outputSummary, errorMessage, startedAt, completedAt, now, taskId)
+
+  return getTask(store, taskId)!
+}

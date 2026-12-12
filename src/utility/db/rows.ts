@@ -1,0 +1,336 @@
+import {
+  DEFAULT_STAGE_CAPABILITIES,
+  type AccountCapabilities,
+  type AccountStage,
+  type AccountTrack,
+  type AgentRole,
+  type AgentRun,
+  type AgentRunStatus,
+  type Approval,
+  type ApprovalKind,
+  type ApprovalStatus,
+  type Asset,
+  type AssetVerificationStatus,
+  type AuditLog,
+  type Benchmark,
+  type CloneMode,
+  type CostEntry,
+  type Platform,
+  type Project,
+  type PublishRecord,
+  type RuntimeBinding,
+  type RuntimeProviderId,
+  type Sku,
+  type Sprint,
+  type SprintSnapshot,
+  type SprintStatus,
+  type Task,
+  type TaskPriority,
+  type TaskStatus,
+  type TaskType
+} from '../../shared/contracts'
+import { parseJsonArray, type SqlRow } from './store-shared'
+
+function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabilities {
+  if (typeof raw === 'string' && raw) {
+    try {
+      return JSON.parse(raw) as AccountCapabilities
+    } catch {
+      // fall through to default
+    }
+  }
+  return { ...DEFAULT_STAGE_CAPABILITIES[stage] }
+}
+
+export function rowToProject(row: SqlRow): Project {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    market: String(row.market) as Project['market'],
+    category: String(row.category),
+    budgetDailyUsd: Number(row.budget_daily_usd),
+    budgetMonthlyUsd: Number(row.budget_monthly_usd),
+    assetRootDir: String(row.asset_root_dir),
+    memoryPath: String(row.memory_path),
+    status: String(row.status) as Project['status'],
+    isDemo: Boolean(row.is_demo),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToSku(row: SqlRow): Sku {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    code: String(row.code),
+    name: String(row.name),
+    category: String(row.category),
+    tier: String(row.tier) as Sku['tier'],
+    grossMarginRate: Number(row.gross_margin_rate),
+    sellingPoints: parseJsonArray<string>(row.selling_points_json),
+    budgetDailyUsd: Number(row.budget_daily_usd),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToAsset(row: SqlRow): Asset {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    skuId: row.sku_id == null ? null : String(row.sku_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    runId: row.run_id == null ? null : String(row.run_id),
+    versionNo: row.version_no == null ? 1 : Number(row.version_no),
+    inputHash: row.input_hash == null ? null : String(row.input_hash),
+    outputLabel: row.output_label == null ? null : String(row.output_label),
+    verificationStatus: (
+      row.verification_status ? String(row.verification_status) : 'pending_verification'
+    ) as AssetVerificationStatus,
+    kind: String(row.kind) as Asset['kind'],
+    filePath: String(row.file_path),
+    sha256: String(row.sha256),
+    durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
+    metadataJson: String(row.metadata_json),
+    createdAt: String(row.created_at)
+  }
+}
+
+export function rowToBenchmark(row: SqlRow): Benchmark {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    platform: String(row.platform) as Platform,
+    sourceUrl: String(row.source_url),
+    accountHandle: row.account_handle == null ? null : String(row.account_handle),
+    title: String(row.title),
+    cloneMode: String(row.clone_mode) as CloneMode,
+    blueprintJson: row.blueprint_json == null ? null : String(row.blueprint_json),
+    visualLockJson: row.visual_lock_json == null ? null : String(row.visual_lock_json),
+    createdAt: String(row.created_at)
+  }
+}
+
+export function rowToAccountTrack(row: SqlRow): AccountTrack {
+  const stage = String(row.stage) as AccountStage
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    name: String(row.name),
+    platform: String(row.platform) as Platform,
+    accountKind: String(row.account_kind) as AccountTrack['accountKind'],
+    partitionId: String(row.partition_id),
+    proxyUrl: row.proxy_url == null ? null : String(row.proxy_url),
+    stage,
+    objectiveTitle: String(row.objective_title),
+    objectiveTarget: Number(row.objective_target),
+    objectiveCurrent: Number(row.objective_current),
+    objectiveUnit: String(row.objective_unit),
+    dailyPublishLimit: Number(row.daily_publish_limit),
+    minPublishIntervalMin: Number(row.min_publish_interval_min),
+    dailyBudgetUsd: Number(row.daily_budget_usd),
+    capabilities: parseCapabilities(row.capabilities_json, stage),
+    statusLight: String(row.status_light) as AccountTrack['statusLight'],
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToTask(row: SqlRow): Task {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    accountTrackId: row.account_track_id == null ? null : String(row.account_track_id),
+    skuId: row.sku_id == null ? null : String(row.sku_id),
+    benchmarkId: row.benchmark_id == null ? null : String(row.benchmark_id),
+    parentTaskId: row.parent_task_id == null ? null : String(row.parent_task_id),
+    sprintId: row.sprint_id == null ? null : String(row.sprint_id),
+    addedInSprint: Boolean(row.added_in_sprint),
+    taskType: (row.task_type ? String(row.task_type) : 'content') as TaskType,
+    title: String(row.title),
+    deliverable: row.deliverable == null ? '' : String(row.deliverable),
+    description: String(row.description),
+    assignee: row.assignee == null ? '未指派' : String(row.assignee),
+    priority: (row.priority ? String(row.priority) : 'P1') as TaskPriority,
+    blockedReason: row.blocked_reason == null ? null : String(row.blocked_reason),
+    acceptanceCriteria: parseJsonArray<string>(row.acceptance_criteria_json),
+    reviewFeedback: row.review_feedback == null ? null : String(row.review_feedback),
+    publishCopy: row.publish_copy == null ? null : String(row.publish_copy),
+    targetArtifactId: row.target_artifact_id == null ? null : String(row.target_artifact_id),
+    agentRole: String(row.agent_role) as Task['agentRole'],
+    skills: parseJsonArray<string>(row.skills_json),
+    status: String(row.status) as TaskStatus,
+    stepCursor: row.step_cursor == null ? null : String(row.step_cursor),
+    estimatedCostUsd: Number(row.estimated_cost_usd),
+    actualCostUsd: Number(row.actual_cost_usd),
+    retryCount: Number(row.retry_count),
+    outputSummary: row.output_summary == null ? null : String(row.output_summary),
+    errorMessage: row.error_message == null ? null : String(row.error_message),
+    isDemo: Boolean(row.is_demo),
+    startedAt: row.started_at == null ? null : String(row.started_at),
+    completedAt: row.completed_at == null ? null : String(row.completed_at),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToApproval(row: SqlRow): Approval {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    accountTrackId: row.account_track_id == null ? null : String(row.account_track_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    artifactId: row.artifact_id == null ? null : String(row.artifact_id),
+    copyHash: row.copy_hash == null ? null : String(row.copy_hash),
+    kind: String(row.kind) as ApprovalKind,
+    title: String(row.title),
+    detail: String(row.detail),
+    screenshotPath: row.screenshot_path == null ? null : String(row.screenshot_path),
+    payloadJson: String(row.payload_json),
+    status: String(row.status) as ApprovalStatus,
+    decisionNote: row.decision_note == null ? null : String(row.decision_note),
+    invalidatedReason: row.invalidated_reason == null ? null : String(row.invalidated_reason),
+    createdAt: String(row.created_at),
+    resolvedAt: row.resolved_at == null ? null : String(row.resolved_at)
+  }
+}
+
+export function rowToCostEntry(row: SqlRow): CostEntry {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    skuId: row.sku_id == null ? null : String(row.sku_id),
+    accountTrackId: row.account_track_id == null ? null : String(row.account_track_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    provider: String(row.provider),
+    model: String(row.model),
+    amountUsd: Number(row.amount_usd),
+    createdAt: String(row.created_at)
+  }
+}
+
+export function rowToAuditLog(row: SqlRow): AuditLog {
+  return {
+    id: String(row.id),
+    projectId: row.project_id == null ? null : String(row.project_id),
+    accountTrackId: row.account_track_id == null ? null : String(row.account_track_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    actor: String(row.actor),
+    action: String(row.action),
+    eventType: row.event_type == null ? 'audit' : String(row.event_type),
+    decision: String(row.decision) as AuditLog['decision'],
+    reason: row.reason == null ? null : String(row.reason),
+    beforeJson: row.before_json == null ? null : String(row.before_json),
+    afterJson: row.after_json == null ? null : String(row.after_json),
+    metadataJson: String(row.metadata_json),
+    createdAt: String(row.created_at)
+  }
+}
+
+export function rowToSprint(row: SqlRow): Sprint {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    name: String(row.name),
+    goal: String(row.goal),
+    startDate: String(row.start_date),
+    endDate: String(row.end_date),
+    status: String(row.status) as SprintStatus,
+    createdAt: String(row.created_at),
+    closedAt: row.closed_at == null ? null : String(row.closed_at)
+  }
+}
+
+export function rowToSprintSnapshot(row: SqlRow): SprintSnapshot {
+  return {
+    id: String(row.id),
+    sprintId: String(row.sprint_id),
+    projectId: String(row.project_id),
+    name: String(row.name),
+    goal: String(row.goal),
+    startDate: String(row.start_date),
+    endDate: String(row.end_date),
+    deliveredArtifactCount: Number(row.delivered_artifact_count),
+    registeredPublishCount: Number(row.registered_publish_count),
+    completedTaskCount: Number(row.completed_task_count),
+    carriedOverCount: Number(row.carried_over_count),
+    returnedToBacklogCount: Number(row.returned_to_backlog_count),
+    cancelledCount: Number(row.cancelled_count),
+    snapshotJson: String(row.snapshot_json),
+    createdAt: String(row.created_at)
+  }
+}
+
+export const CONFIGURABLE_RUNTIME_ROLES: readonly AgentRole[] = [
+  'coordinator',
+  'research',
+  'creative',
+  'compliance'
+]
+
+export function defaultRuntimeBinding(agentRole: AgentRole): RuntimeBinding {
+  return {
+    agentRole,
+    runtimeId: 'local_builtin',
+    modelOverride: null,
+    mediaRuntimeId: null,
+    enableAiMediaGen: false,
+    scope: 'global',
+    updatedAt: new Date(0).toISOString()
+  }
+}
+
+export function rowToRuntimeBinding(row: SqlRow): RuntimeBinding {
+  return {
+    agentRole: String(row.agent_role) as AgentRole,
+    runtimeId: (row.runtime_id ? String(row.runtime_id) : 'local_builtin') as RuntimeProviderId,
+    modelOverride: row.model_override == null ? null : String(row.model_override),
+    mediaRuntimeId:
+      row.media_runtime_id == null ? null : (String(row.media_runtime_id) as RuntimeProviderId),
+    enableAiMediaGen: Boolean(row.enable_ai_media_gen),
+    // 全局表没有这一列，项目覆盖表也没有：scope 由查询方按来源表标记，
+    // 这里只在行里真的带 scope 时才用行值（测试或手工构造的行）
+    scope: row.scope === 'project' ? 'project' : 'global',
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToAgentRun(row: SqlRow): AgentRun {
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    projectId: String(row.project_id),
+    agentRole: String(row.agent_role) as AgentRole,
+    runtimeId: (row.runtime_id ? String(row.runtime_id) : 'local_builtin') as RuntimeProviderId,
+    modelUsed: row.model_used == null ? null : String(row.model_used),
+    logPath: row.log_path == null ? null : String(row.log_path),
+    triggeredBy: String(row.triggered_by),
+    status: String(row.status) as AgentRunStatus,
+    inputVersion: row.input_version == null ? null : String(row.input_version),
+    summary: row.summary == null ? null : String(row.summary),
+    artifactIds: parseJsonArray<string>(row.artifact_ids_json),
+    errorMessage: row.error_message == null ? null : String(row.error_message),
+    costUsd: Number(row.cost_usd),
+    retryOfRunId: row.retry_of_run_id == null ? null : String(row.retry_of_run_id),
+    startedAt: String(row.started_at),
+    finishedAt: row.finished_at == null ? null : String(row.finished_at)
+  }
+}
+
+export function rowToPublishRecord(row: SqlRow): PublishRecord {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    taskId: String(row.task_id),
+    accountTrackId: String(row.account_track_id),
+    artifactId: row.artifact_id == null ? null : String(row.artifact_id),
+    platform: String(row.platform) as Platform,
+    platformContentId: String(row.platform_content_id),
+    publishedUrl: row.published_url == null ? null : String(row.published_url),
+    source: String(row.source) as PublishRecord['source'],
+    registeredBy: String(row.registered_by),
+    publishedAt: String(row.published_at),
+    createdAt: String(row.created_at)
+  }
+}

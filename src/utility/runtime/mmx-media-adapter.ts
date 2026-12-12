@@ -1,0 +1,418 @@
+import { spawn } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { createAbortError, killProcessTree } from './run-controller'
+
+export interface MmxVideoArgsOptions {
+  prompt: string
+  outPath: string
+  firstFramePath?: string | null
+  lastFramePath?: string | null
+  subjectImagePath?: string | null
+  model?: string | null
+  pollIntervalSec?: number
+  region?: 'cn' | 'global' | null
+}
+
+export interface MmxVideoGenerateRequest extends MmxVideoArgsOptions {
+  workDir?: string
+  logPath: string
+  timeoutMs?: number
+  signal?: AbortSignal
+  commandOverride?: ResolvedCommand
+}
+
+export interface MmxSpeechArgsOptions {
+  outPath: string
+  language?: string | null
+  voice?: string | null
+  model?: string | null
+  format?: 'mp3' | 'wav' | 'flac' | 'pcm' | null
+  speed?: number
+  subtitles?: boolean
+  region?: 'cn' | 'global' | null
+}
+
+export interface MmxSpeechSynthesizeRequest extends MmxSpeechArgsOptions {
+  text: string
+  workDir?: string
+  logPath: string
+  timeoutMs?: number
+  signal?: AbortSignal
+  commandOverride?: ResolvedCommand
+}
+
+export interface MmxMediaResult {
+  outPath: string
+  rawOutput: string
+  metadata: Record<string, unknown> | null
+  durationMs: number
+}
+
+const DEFAULT_VIDEO_TIMEOUT_MS = 600_000
+const DEFAULT_SPEECH_TIMEOUT_MS = 120_000
+
+function safeAppendLog(logPath: string, chunk: string): void {
+  try {
+    appendFileSync(logPath, chunk, 'utf-8')
+  } catch {
+    // Ignore transient log append errors
+  }
+}
+
+export function buildMmxVideoArgs(opts: MmxVideoArgsOptions): string[] {
+  const args: string[] = ['video', 'generate', '--prompt', opts.prompt]
+
+  const model = opts.model?.trim()
+  if (model) {
+    args.push('--model', model)
+  }
+
+  const firstFrame = opts.firstFramePath?.trim()
+  if (firstFrame) {
+    args.push('--first-frame', firstFrame)
+  }
+
+  const lastFrame = opts.lastFramePath?.trim()
+  if (lastFrame) {
+    args.push('--last-frame', lastFrame)
+  }
+
+  const subjectImage = opts.subjectImagePath?.trim()
+  if (subjectImage) {
+    args.push('--subject-image', subjectImage)
+  }
+
+  if (
+    typeof opts.pollIntervalSec === 'number' &&
+    Number.isFinite(opts.pollIntervalSec) &&
+    opts.pollIntervalSec > 0
+  ) {
+    args.push('--poll-interval', String(Math.floor(opts.pollIntervalSec)))
+  }
+
+  args.push('--download', opts.outPath, '--non-interactive', '--output', 'json')
+
+  const region = opts.region?.trim()
+  if (region) {
+    args.push('--region', region)
+  }
+
+  return args
+}
+
+export function buildMmxSpeechArgs(opts: MmxSpeechArgsOptions): string[] {
+  const args: string[] = ['speech', 'synthesize', '--text-file', '-', '--out', opts.outPath]
+
+  const model = opts.model?.trim()
+  if (model) {
+    args.push('--model', model)
+  }
+
+  const language = opts.language?.trim()
+  if (language) {
+    args.push('--language', language)
+  }
+
+  const voice = opts.voice?.trim()
+  if (voice) {
+    args.push('--voice', voice)
+  }
+
+  const format = opts.format?.trim()
+  if (format) {
+    args.push('--format', format)
+  }
+
+  if (typeof opts.speed === 'number' && Number.isFinite(opts.speed) && opts.speed > 0) {
+    args.push('--speed', String(opts.speed))
+  }
+
+  if (opts.subtitles) {
+    args.push('--subtitles')
+  }
+
+  args.push('--non-interactive', '--output', 'json')
+
+  const region = opts.region?.trim()
+  if (region) {
+    args.push('--region', region)
+  }
+
+  return args
+}
+
+function tryParseJsonRecord(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+async function runMmxCommand(opts: {
+  label: string
+  mmxArgs: string[]
+  outPath: string
+  logPath: string
+  workDir?: string
+  stdinText?: string | null
+  timeoutMs: number
+  signal?: AbortSignal
+  commandOverride?: ResolvedCommand
+}): Promise<MmxMediaResult> {
+  const startedAt = Date.now()
+
+  if (opts.signal?.aborted) {
+    throw createAbortError(`MiniMax ${opts.label} run aborted before start`)
+  }
+
+  const resolved = opts.commandOverride ?? resolveCliCommand('cli_mmx')
+  if (!resolved) {
+    throw new Error('MiniMax CLI (cli_mmx) is not installed or could not be resolved')
+  }
+
+  mkdirSync(dirname(opts.outPath), { recursive: true })
+  mkdirSync(dirname(opts.logPath), { recursive: true })
+  const cwd = opts.workDir ?? dirname(opts.outPath)
+  mkdirSync(cwd, { recursive: true })
+
+  const fullArgs = [...resolved.prefixArgs, ...opts.mmxArgs]
+  safeAppendLog(
+    opts.logPath,
+    `[${new Date().toISOString()}] [start] runtime=cli_mmx op=${opts.label} exec=${resolved.executable} timeoutMs=${opts.timeoutMs}\n`
+  )
+
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (process.versions.electron && resolved.executable === process.execPath) {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+
+  const useStdin = typeof opts.stdinText === 'string'
+
+  const { stdout, stderr, exitCode, exitSignal } = await new Promise<{
+    stdout: string
+    stderr: string
+    exitCode: number | null
+    exitSignal: NodeJS.Signals | null
+  }>((resolveRun, rejectRun) => {
+    let stdoutBuf = ''
+    let stderrBuf = ''
+    let aborted = false
+    let timedOut = false
+    let settled = false
+    let killFallbackTimer: NodeJS.Timeout | null = null
+
+    const child = spawn(resolved.executable, fullArgs, {
+      cwd,
+      shell: false,
+      windowsHide: true,
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      env
+    })
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer)
+      if (killFallbackTimer) clearTimeout(killFallbackTimer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+
+    const settleReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectRun(err)
+    }
+
+    const settleResolve = (val: {
+      stdout: string
+      stderr: string
+      exitCode: number | null
+      exitSignal: NodeJS.Signals | null
+    }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveRun(val)
+    }
+
+    const triggerKillWithFallback = (reasonErr: Error) => {
+      if (child.pid) {
+        killProcessTree(child.pid)
+      } else {
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+      }
+      if (!killFallbackTimer) {
+        killFallbackTimer = setTimeout(() => {
+          settleReject(reasonErr)
+        }, 1_500)
+        killFallbackTimer.unref()
+      }
+    }
+
+    const onAbort = () => {
+      if (aborted || settled) return
+      aborted = true
+      safeAppendLog(
+        opts.logPath,
+        `\n[${new Date().toISOString()}] [cancelled] Abort signal received; terminating mmx process tree\n`
+      )
+      triggerKillWithFallback(createAbortError(`MiniMax ${opts.label} cancelled`))
+    }
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort()
+      } else {
+        opts.signal.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      if (timedOut || aborted || settled) return
+      timedOut = true
+      safeAppendLog(
+        opts.logPath,
+        `\n[${new Date().toISOString()}] [timeout] Exceeded ${opts.timeoutMs}ms; terminating mmx process tree\n`
+      )
+      triggerKillWithFallback(
+        new Error(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`)
+      )
+    }, opts.timeoutMs)
+    timeoutTimer.unref()
+
+    if (useStdin && child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if child exits early
+      })
+      child.stdin.write(opts.stdinText!, 'utf-8')
+      child.stdin.end()
+    }
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      stdoutBuf += text
+      safeAppendLog(opts.logPath, text)
+    })
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      stderrBuf += text
+      safeAppendLog(opts.logPath, text)
+    })
+
+    child.on('error', (err) => {
+      safeAppendLog(opts.logPath, `\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
+      settleReject(aborted ? createAbortError(`MiniMax ${opts.label} cancelled`) : err)
+    })
+
+    child.on('close', (code, sig) => {
+      if (aborted) {
+        settleReject(createAbortError(`MiniMax ${opts.label} cancelled`))
+        return
+      }
+      if (timedOut) {
+        settleReject(new Error(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`))
+        return
+      }
+      settleResolve({
+        stdout: stdoutBuf,
+        stderr: stderrBuf,
+        exitCode: code,
+        exitSignal: sig
+      })
+    })
+  })
+
+  if (exitCode !== 0) {
+    const detail = (stderr.trim() || stdout.trim() || `signal=${exitSignal ?? 'none'}`).slice(-800)
+    safeAppendLog(
+      opts.logPath,
+      `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
+    )
+    throw new Error(`MiniMax ${opts.label} exited with code ${exitCode ?? 'null'}: ${detail}`)
+  }
+
+  if (!existsSync(opts.outPath)) {
+    safeAppendLog(
+      opts.logPath,
+      `\n[${new Date().toISOString()}] [missing-output] Expected output not found at ${opts.outPath}\n`
+    )
+    throw new Error(`MiniMax ${opts.label} completed but output file was not created: ${opts.outPath}`)
+  }
+
+  const durationMs = Date.now() - startedAt
+  safeAppendLog(
+    opts.logPath,
+    `\n[${new Date().toISOString()}] [done] op=${opts.label} out=${opts.outPath} durationMs=${durationMs}\n`
+  )
+
+  return {
+    outPath: opts.outPath,
+    rawOutput: stdout,
+    metadata: tryParseJsonRecord(stdout),
+    durationMs
+  }
+}
+
+export async function generateVideoWithMmx(req: MmxVideoGenerateRequest): Promise<MmxMediaResult> {
+  const mmxArgs = buildMmxVideoArgs({
+    prompt: req.prompt,
+    outPath: req.outPath,
+    firstFramePath: req.firstFramePath,
+    lastFramePath: req.lastFramePath,
+    subjectImagePath: req.subjectImagePath,
+    model: req.model,
+    pollIntervalSec: req.pollIntervalSec,
+    region: req.region
+  })
+
+  return await runMmxCommand({
+    label: 'video.generate',
+    mmxArgs,
+    outPath: req.outPath,
+    logPath: req.logPath,
+    workDir: req.workDir,
+    stdinText: null,
+    timeoutMs: req.timeoutMs ?? DEFAULT_VIDEO_TIMEOUT_MS,
+    signal: req.signal,
+    commandOverride: req.commandOverride
+  })
+}
+
+export async function synthesizeSpeechWithMmx(
+  req: MmxSpeechSynthesizeRequest
+): Promise<MmxMediaResult> {
+  const mmxArgs = buildMmxSpeechArgs({
+    outPath: req.outPath,
+    language: req.language,
+    voice: req.voice,
+    model: req.model,
+    format: req.format,
+    speed: req.speed,
+    subtitles: req.subtitles,
+    region: req.region
+  })
+
+  return await runMmxCommand({
+    label: 'speech.synthesize',
+    mmxArgs,
+    outPath: req.outPath,
+    logPath: req.logPath,
+    workDir: req.workDir,
+    stdinText: req.text,
+    timeoutMs: req.timeoutMs ?? DEFAULT_SPEECH_TIMEOUT_MS,
+    signal: req.signal,
+    commandOverride: req.commandOverride
+  })
+}

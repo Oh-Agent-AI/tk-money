@@ -1,0 +1,87 @@
+import type { Task, TaskPriority } from '../../shared/contracts'
+import type { AdeStore } from '../db/store'
+import { isExecutorSupported } from '../executor/task-executor'
+
+const PRIORITY_ORDER: Record<TaskPriority, number> = { P0: 0, P1: 1, P2: 2 }
+
+export function sortByExecutionOrder(tasks: Task[]): Task[] {
+  return [...tasks].sort((a, b) => {
+    const priorityDelta =
+      (PRIORITY_ORDER[a.priority] ?? PRIORITY_ORDER.P1) -
+      (PRIORITY_ORDER[b.priority] ?? PRIORITY_ORDER.P1)
+    if (priorityDelta !== 0) return priorityDelta
+    return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
+  })
+}
+
+// Mirrors runTaskExecutor: a parent in done/review unblocks the child.
+export function dependencySatisfied(parent: Task | null): boolean {
+  return !parent || parent.status === 'done' || parent.status === 'review'
+}
+
+export function skipCancelledBranches(store: AdeStore, projectId: string): Task[] {
+  const skipped: Task[] = []
+  let changed = true
+  while (changed) {
+    changed = false
+    const tasks = store.listTasks(projectId)
+    const byId = new Map(tasks.map((t) => [t.id, t]))
+    for (const task of tasks) {
+      if (task.status !== 'todo' || !task.parentTaskId) continue
+      const parent = byId.get(task.parentTaskId)
+      if (parent && parent.status === 'cancelled') {
+        store.transitionTask({
+          taskId: task.id,
+          toStatus: 'cancelled',
+          actor: 'bot',
+          reason: `上游任务「${parent.title}」已取消，跳过该任务`
+        })
+        const cancelled = store.getTask(task.id)
+        if (cancelled) skipped.push(cancelled)
+        changed = true
+        break
+      }
+    }
+  }
+  return skipped
+}
+
+export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
+  const tasks = store.listTasks(projectId)
+  const byId = new Map(tasks.map((t) => [t.id, t]))
+  const candidates = sortByExecutionOrder(
+    tasks.filter((t) => t.status === 'todo' && isExecutorSupported(t.agentRole))
+  )
+  for (const task of candidates) {
+    const parent = task.parentTaskId ? (byId.get(task.parentTaskId) ?? null) : null
+    if (dependencySatisfied(parent)) return task
+  }
+  return null
+}
+
+export function hasOpenHumanItems(store: AdeStore, projectId: string): boolean {
+  return store
+    .listTasks(projectId)
+    .some((t) => t.status === 'needs_you' || t.status === 'failed' || t.status === 'review')
+}
+
+export function hasActiveDependents(store: AdeStore, projectId: string, taskId: string): boolean {
+  return store
+    .listTasks(projectId)
+    .some((t) => t.parentTaskId === taskId && t.status !== 'cancelled' && t.status !== 'done')
+}
+
+// A publish task needs a bound, readable artifact before the approval can be
+// requested; fall back to the upstream verified artifact like the UI does.
+export function bindUpstreamArtifact(store: AdeStore, gate: Task): void {
+  if (gate.targetArtifactId) return
+  const parent = gate.parentTaskId ? store.getTask(gate.parentTaskId) : null
+  if (!parent) return
+  const parentArtifactId =
+    parent.targetArtifactId ??
+    store.listTaskArtifacts(parent.id).find((a) => a.kind === 'generated_video')?.id ??
+    null
+  if (parentArtifactId) {
+    store.updateTask({ taskId: gate.id, targetArtifactId: parentArtifactId, actor: 'bot' })
+  }
+}

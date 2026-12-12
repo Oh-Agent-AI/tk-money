@@ -1,0 +1,1192 @@
+import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { z } from 'zod'
+import type {
+  AccountStage,
+  AccountTrack,
+  AgentRole,
+  ConfirmPlanInput,
+  PlanPreview,
+  PlanPreviewItem,
+  PlanScope,
+  Platform,
+  RuntimeProviderId,
+  SkillMeta,
+  Sku,
+  Task,
+  TaskType
+} from '../../shared/contracts'
+import type { AdeStore } from '../db/store'
+import { isExecutorSupported } from '../executor/task-executor'
+import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+
+export interface CoordinatorPlanResult {
+  reply: string
+  createdTasks: Task[]
+}
+
+export interface ConfirmPlanResult {
+  createdTasks: Task[]
+  deduplicated: boolean
+  warnings: string[]
+}
+
+const RESEARCH_KEYWORD_RE = /竞品|爆款|拆解|对标|选品|teardown|benchmark/i
+const MAX_CACHED_PREVIEWS = 200
+const previewCache = new Map<string, PlanPreview>()
+
+function cachePreview(preview: PlanPreview): void {
+  if (previewCache.size >= MAX_CACHED_PREVIEWS) {
+    const oldestKey = previewCache.keys().next().value
+    if (oldestKey) {
+      previewCache.delete(oldestKey)
+    }
+  }
+  previewCache.set(preview.previewToken, preview)
+}
+
+function pickCategorySkill(category: string, availableIds: Set<string>): string | null {
+  const lower = category.toLowerCase()
+  if (/玩具|解压|潮玩|toy|fidget/.test(lower)) {
+    return availableIds.size === 0 || availableIds.has('category-toy') ? 'category-toy' : null
+  }
+  if (/鞋|服|穿搭|apparel|footwear|shoe|fashion/.test(lower)) {
+    return availableIds.size === 0 || availableIds.has('category-apparel-footwear')
+      ? 'category-apparel-footwear'
+      : null
+  }
+  return null
+}
+
+function platformSkillFor(platform: Platform): string {
+  return platform === 'youtube_shorts' ? 'platform-youtube-shorts' : 'platform-tiktok'
+}
+
+function channelRoleFor(platform: Platform): AgentRole {
+  return platform === 'youtube_shorts' ? 'channel_youtube' : 'channel_tiktok'
+}
+
+function filterSkills(candidates: Array<string | null>, availableIds: Set<string>): string[] {
+  const deduped = Array.from(new Set(candidates.filter((id): id is string => Boolean(id))))
+  if (availableIds.size === 0) return deduped
+  const matched = deduped.filter((id) => availableIds.has(id))
+  return matched.length > 0 ? matched : deduped
+}
+
+function defaultAcceptanceCriteriaFor(taskType: TaskType, isWarmup: boolean): string[] {
+  switch (taskType) {
+    case 'research':
+      return ['已完成本地竞品视频抽帧与结构化分镜蓝图', '已输出 visual_lock 约束与工厂实拍槽位标注']
+    case 'content':
+      return isWarmup
+        ? ['已生成可播放的养号成片 MP4', '确认画面无挂车元素与竞品水印']
+        : ['已生成可播放成片 MP4 与剪映草稿包', '核心商品实拍槽位外观一致无畸变']
+    case 'compliance':
+      return ['已完成产物磁盘存在性与可读性校验', '已完成跨账号 SHA-256 防同质查重与平台规则初审']
+    case 'publish':
+      return isWarmup
+        ? ['已完成人工发布审批（不挂车）', '已在平台完成人工发布并登记平台内容 ID']
+        : ['已完成绑定成片、文案与账号的发布审批', '已在平台完成人工发布并登记平台内容 ID']
+    default:
+      return ['交付物已核验并满足任务目标']
+  }
+}
+
+export function previewPlan(
+  store: AdeStore,
+  skills: SkillMeta[],
+  projectId: string,
+  prompt: string,
+  scope?: PlanScope
+): PlanPreview {
+  const project = store.getProject(projectId)
+  if (!project) {
+    throw new Error(`Project not found: ${projectId}`)
+  }
+
+  const allSkus = store.listSkus(projectId)
+  const allAccounts = store.listAccountTracks(projectId)
+  const availableSkillIds = new Set(skills.map((s) => s.id))
+  const categorySkill = pickCategorySkill(project.category, availableSkillIds)
+  const warnings: string[] = []
+
+  // Strictly apply account scope when non-empty
+  const requestedAccountIds = (scope?.accountTrackIds ?? []).filter(Boolean)
+  let scopedAccounts: AccountTrack[]
+  if (requestedAccountIds.length > 0) {
+    const accountById = new Map(allAccounts.map((a) => [a.id, a]))
+    scopedAccounts = []
+    for (const id of requestedAccountIds) {
+      const found = accountById.get(id)
+      if (found) {
+        if (!scopedAccounts.some((a) => a.id === found.id)) {
+          scopedAccounts.push(found)
+        }
+      } else {
+        warnings.push(`所选账号轨道 ${id} 不存在或不属于当前项目，已忽略。`)
+      }
+    }
+  } else {
+    scopedAccounts = allAccounts
+  }
+
+  // Strictly apply SKU scope when non-empty
+  const requestedSkuIds = (scope?.skuIds ?? []).filter(Boolean)
+  let scopedSkus: Sku[]
+  if (requestedSkuIds.length > 0) {
+    const skuById = new Map(allSkus.map((s) => [s.id, s]))
+    scopedSkus = []
+    for (const id of requestedSkuIds) {
+      const found = skuById.get(id)
+      if (found) {
+        if (!scopedSkus.some((s) => s.id === found.id)) {
+          scopedSkus.push(found)
+        }
+      } else {
+        warnings.push(`所选 SKU ${id} 不存在或不属于当前项目，已忽略。`)
+      }
+    }
+  } else {
+    scopedSkus = allSkus
+  }
+
+  const primarySku =
+    scopedSkus.find((s) => s.tier === 'S') ??
+    scopedSkus.find((s) => s.tier === 'A') ??
+    scopedSkus[0] ??
+    null
+
+  const targetSkus: Array<Sku | null> =
+    requestedSkuIds.length > 0 ? (scopedSkus.length > 0 ? scopedSkus : [null]) : [primarySku]
+
+  // Capture stage snapshot at preview time for re-validation on confirm
+  const accountStageSnapshot: Record<string, AccountStage> = {}
+  for (const acct of scopedAccounts) {
+    accountStageSnapshot[acct.id] = acct.stage
+  }
+
+  const items: PlanPreviewItem[] = []
+  const singleScopedAccount =
+    requestedAccountIds.length > 0 && scopedAccounts.length === 1 ? scopedAccounts[0] : null
+
+  // 1. Optional Research task when prompt asks for competitor/viral teardown
+  let researchKey: string | null = null
+  if (RESEARCH_KEYWORD_RE.test(prompt)) {
+    const researchSkills = filterSkills(
+      ['research-competitor-teardown', categorySkill],
+      availableSkillIds
+    )
+    researchKey = 'research_teardown'
+    items.push({
+      key: researchKey,
+      title: `竞品爆款拆解与分镜蓝图提取（${primarySku ? primarySku.code : project.category}）`,
+      deliverable: '结构化分镜蓝图、visual_lock.json 与工厂实拍槽位标注',
+      description: `响应指令「${prompt}」：执行 Fast Clone 爆款拆解，输出结构化分镜蓝图、visual_lock.json 与 factory_footage_slot 槽位标注。`,
+      taskType: 'research',
+      agentRole: 'research',
+      accountTrackId: singleScopedAccount?.id ?? null,
+      accountName: singleScopedAccount?.name ?? null,
+      accountStage: singleScopedAccount?.stage ?? null,
+      skuId: primarySku?.id ?? null,
+      skuCode: primarySku?.code ?? null,
+      skills: researchSkills,
+      estimatedCostUsd: 0.4,
+      requiresHumanConfirm: false,
+      humanConfirmNote: null,
+      dependsOnKey: null,
+      executorSupported: isExecutorSupported('research')
+    })
+  }
+
+  // 2. Stage-aware preview items per scoped AccountTrack
+  for (const account of scopedAccounts) {
+    if (account.stage === 'setup' || account.stage === 'paused') {
+      warnings.push(
+        `账号「${account.name}」当前处于 ${account.stage} 阶段，已跳过生产与发布任务（${
+          account.stage === 'setup' ? '尚未完成登录与代理就绪' : '账号处于暂停/风控排查状态'
+        }）。`
+      )
+      continue
+    }
+
+    const platSkill = platformSkillFor(account.platform)
+    const chRole = channelRoleFor(account.platform)
+
+    if (account.stage === 'warmup') {
+      const creativeSkills = filterSkills(
+        [platSkill, categorySkill, 'stage-warmup'],
+        availableSkillIds
+      )
+      const creativeKey = `creative_${account.id}`
+      const complianceKey = `compliance_${account.id}`
+      const publishKey = `publish_${account.id}`
+
+      items.push(
+        {
+          key: creativeKey,
+          title: `[${account.name}] 养号涨粉短视频创作（不挂车）`,
+          deliverable: '养号涨粉成片 MP4（不挂车）',
+          description: `账号处于 warmup 阶段，严格禁止挂车。围绕「${prompt}」制作泛兴趣/高完播涨粉短片，不附带商品链接。`,
+          taskType: 'content',
+          agentRole: 'creative',
+          accountTrackId: account.id,
+          accountName: account.name,
+          accountStage: account.stage,
+          skuId: null,
+          skuCode: null,
+          skills: creativeSkills,
+          estimatedCostUsd: 0.6,
+          requiresHumanConfirm: false,
+          humanConfirmNote: null,
+          dependsOnKey: researchKey,
+          executorSupported: isExecutorSupported('creative')
+        },
+        {
+          key: complianceKey,
+          title: `[${account.name}] 发布前合规与防同质复核（养号）`,
+          deliverable: '合规初审报告（可读性 + SHA-256 查重 + 平台规则）',
+          description: `双层门控审片：检查 AI 披露、非重复画面${
+            account.platform === 'youtube_shorts' ? '及 YouTube 非儿童向标记' : ''
+          }，确认无违规导流或挂车元素。`,
+          taskType: 'compliance',
+          agentRole: 'compliance',
+          accountTrackId: account.id,
+          accountName: account.name,
+          accountStage: account.stage,
+          skuId: null,
+          skuCode: null,
+          skills: filterSkills([platSkill, 'stage-warmup'], availableSkillIds),
+          estimatedCostUsd: 0.15,
+          requiresHumanConfirm: false,
+          humanConfirmNote: null,
+          dependsOnKey: creativeKey,
+          executorSupported: isExecutorSupported('compliance')
+        },
+        {
+          key: publishKey,
+          title: `[${account.name}] 发布审批与人工发布登记（养号不挂车）`,
+          deliverable: '发布审批记录与人工发布登记凭证（不挂车）',
+          description: `针对隔离分区 ${account.partitionId} 整理养号标题与标签（严禁挂车），提交发布审批单并在平台人工发布后登记内容 ID。`,
+          taskType: 'publish',
+          agentRole: chRole,
+          accountTrackId: account.id,
+          accountName: account.name,
+          accountStage: account.stage,
+          skuId: null,
+          skuCode: null,
+          skills: filterSkills([platSkill], availableSkillIds),
+          estimatedCostUsd: 0,
+          requiresHumanConfirm: true,
+          humanConfirmNote:
+            '首版不自动操作平台发布：需在工作台通过发布审批后，由运营人工在平台发布并登记平台内容 ID。',
+          dependsOnKey: complianceKey,
+          executorSupported: isExecutorSupported(chRole)
+        }
+      )
+    } else {
+      // limited / selling / scaling -> conversion + fast clone + jianying draft
+      for (const targetSku of targetSkus) {
+        const suffix = targetSkus.length > 1 && targetSku ? `${account.id}_${targetSku.id}` : account.id
+        const skuLabel = targetSku ? `${targetSku.code} ${targetSku.name}` : project.category
+        const creativeSkills = filterSkills(
+          [
+            platSkill,
+            categorySkill,
+            'stage-conversion',
+            'replication-fast-clone',
+            'export-jianying-draft'
+          ],
+          availableSkillIds
+        )
+        const creativeKey = `creative_${suffix}`
+        const complianceKey = `compliance_${suffix}`
+        const publishKey = `publish_${suffix}`
+
+        items.push(
+          {
+            key: creativeKey,
+            title: `[${account.name}] ${skuLabel} 带货快复刻 + 剪映草稿`,
+            deliverable: `${skuLabel} 复刻成片 MP4 + 剪映草稿包`,
+            description: `账号处于 ${account.stage} 阶段。响应「${prompt}」，锁骨架换血肉、优先绑定工厂实拍商品槽位，输出差异化变体成片与剪映可编辑草稿。`,
+            taskType: 'content',
+            agentRole: 'creative',
+            accountTrackId: account.id,
+            accountName: account.name,
+            accountStage: account.stage,
+            skuId: targetSku?.id ?? null,
+            skuCode: targetSku?.code ?? null,
+            skills: creativeSkills,
+            estimatedCostUsd: 1.5,
+            requiresHumanConfirm: false,
+            humanConfirmNote: null,
+            dependsOnKey: researchKey,
+            executorSupported: isExecutorSupported('creative')
+          },
+          {
+            key: complianceKey,
+            title: `[${account.name}] 挂车片发布前双层门控审片`,
+            deliverable: '挂车片合规复核报告（完整性 + SHA-256 防同质 + 平台规则）',
+            description: `核验商品实物外观一致性、AI 内容标注、前 3 秒钩子与跨账号防同质${
+              account.platform === 'youtube_shorts' ? '、YouTube 非儿童向' : ''
+            }。`,
+            taskType: 'compliance',
+            agentRole: 'compliance',
+            accountTrackId: account.id,
+            accountName: account.name,
+            accountStage: account.stage,
+            skuId: targetSku?.id ?? null,
+            skuCode: targetSku?.code ?? null,
+            skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+            estimatedCostUsd: 0.2,
+            requiresHumanConfirm: false,
+            humanConfirmNote: null,
+            dependsOnKey: creativeKey,
+            executorSupported: isExecutorSupported('compliance')
+          },
+          {
+            key: publishKey,
+            title: `[${account.name}] 挂车发布审批与人工发布登记（${account.stage}）`,
+            deliverable: `${skuLabel} 挂车发布审批单与平台内容 ID 登记记录`,
+            description: `围绕 ${skuLabel} 在隔离分区 ${account.partitionId} 核对带货文案与挂车信息，提交发布审批并在人工完成平台发布后登记结果。`,
+            taskType: 'publish',
+            agentRole: chRole,
+            accountTrackId: account.id,
+            accountName: account.name,
+            accountStage: account.stage,
+            skuId: targetSku?.id ?? null,
+            skuCode: targetSku?.code ?? null,
+            skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+            estimatedCostUsd: 0,
+            requiresHumanConfirm: true,
+            humanConfirmNote:
+              '挂车发布须人工审批（publish_confirm）并绑定具体成片与文案；人工完成平台发布后登记内容 ID。',
+            dependsOnKey: complianceKey,
+            executorSupported: isExecutorSupported(chRole)
+          }
+        )
+      }
+    }
+  }
+
+  // Fallback only when no active accounts were planned at all
+  if (items.length === 0) {
+    items.push({
+      key: 'cold_start_prep',
+      title: '项目冷启动准备：梳理 SKU 分级与账号就绪清单',
+      deliverable: 'SKU 优先级清单与账号阶段推进计划',
+      description: `当前所选范围内暂无处于活跃执行阶段的账号轨道。响应「${prompt}」，先完成 SKU 优先级确认并推动目标账号进入 warmup/selling 阶段。`,
+      taskType: 'research',
+      agentRole: 'research',
+      accountTrackId: singleScopedAccount?.id ?? null,
+      accountName: singleScopedAccount?.name ?? null,
+      accountStage: singleScopedAccount?.stage ?? null,
+      skuId: primarySku?.id ?? null,
+      skuCode: primarySku?.code ?? null,
+      skills: filterSkills([categorySkill], availableSkillIds),
+      estimatedCostUsd: 0.1,
+      requiresHumanConfirm: false,
+      humanConfirmNote: null,
+      dependsOnKey: null,
+      executorSupported: isExecutorSupported('research')
+    })
+  }
+
+  const totalEstimatedCostUsd =
+    Math.round(items.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
+  const humanSteps = items.filter((item) => item.requiresHumanConfirm).length
+  const executableSteps = items.filter((item) => item.executorSupported).length
+
+  const scopeDesc =
+    requestedAccountIds.length > 0
+      ? `限定账号 ${scopedAccounts.map((a) => a.name).join('、') || '（无匹配活跃账号）'}`
+      : `全部账号（${scopedAccounts.length} 个）`
+
+  const summary = [
+    `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】`,
+    `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项任务，预估总费用 $${totalEstimatedCostUsd.toFixed(2)}。`,
+    `其中 ${executableSteps} 项已接入真实执行器（Research / Creative / Compliance），${humanSteps} 项需要人工确认审批与人工发布登记。确认后才会创建任务，由 Bot 开始派发执行。`
+  ].join('\n')
+
+  const preview: PlanPreview = {
+    previewToken: `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+    projectId,
+    prompt,
+    scope: {
+      accountTrackIds: requestedAccountIds.length > 0 ? [...requestedAccountIds] : undefined,
+      skuIds: requestedSkuIds.length > 0 ? [...requestedSkuIds] : undefined,
+      sprintId: scope?.sprintId ?? null
+    },
+    summary,
+    items,
+    totalEstimatedCostUsd,
+    accountStageSnapshot,
+    warnings,
+    // 计划器不懂 OKR：草案由 Bot 层在发计划消息时按项目当前状态附加
+    okrDraft: null,
+    createdAt: new Date().toISOString()
+  }
+
+  cachePreview(preview)
+  return preview
+}
+
+export const CoordinatorPlanCliSchema = z.object({
+  summary: z.string().min(1),
+  items: z
+    .array(
+      z.object({
+        key: z.string().min(1),
+        title: z.string().min(1),
+        deliverable: z.string().min(1),
+        description: z.string().min(1),
+        taskType: z.enum(['content', 'publish', 'research', 'compliance', 'general']),
+        agentRole: z.enum([
+          'coordinator',
+          'research',
+          'creative',
+          'compliance',
+          'channel_tiktok',
+          'channel_youtube',
+          'growth_analyst'
+        ]),
+        accountTrackId: z.string().nullable(),
+        skuId: z.string().nullable(),
+        skills: z.array(z.string()),
+        estimatedCostUsd: z.number().min(0),
+        requiresHumanConfirm: z.boolean(),
+        humanConfirmNote: z.string().nullable(),
+        dependsOnKey: z.string().nullable()
+      })
+    )
+    .min(1)
+})
+
+const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'items'],
+  properties: {
+    summary: { type: 'string' },
+    items: {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'key',
+          'title',
+          'deliverable',
+          'description',
+          'taskType',
+          'agentRole',
+          'accountTrackId',
+          'skuId',
+          'skills',
+          'estimatedCostUsd',
+          'requiresHumanConfirm',
+          'humanConfirmNote',
+          'dependsOnKey'
+        ],
+        properties: {
+          key: { type: 'string' },
+          title: { type: 'string' },
+          deliverable: { type: 'string' },
+          description: { type: 'string' },
+          taskType: {
+            type: 'string',
+            enum: ['content', 'publish', 'research', 'compliance', 'general']
+          },
+          agentRole: {
+            type: 'string',
+            enum: [
+              'coordinator',
+              'research',
+              'creative',
+              'compliance',
+              'channel_tiktok',
+              'channel_youtube',
+              'growth_analyst'
+            ]
+          },
+          accountTrackId: { type: ['string', 'null'] },
+          skuId: { type: ['string', 'null'] },
+          skills: { type: 'array', items: { type: 'string' } },
+          estimatedCostUsd: { type: 'number', minimum: 0 },
+          requiresHumanConfirm: { type: 'boolean' },
+          humanConfirmNote: { type: ['string', 'null'] },
+          dependsOnKey: { type: ['string', 'null'] }
+        }
+      }
+    }
+  }
+}
+
+function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliRuntimeId {
+  return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
+}
+
+/**
+ * 项目 Bot 的工作方式说明段：放在【硬约束】之后。
+ * 与硬约束冲突时以硬约束为准；说明为空或读取失败时不加这一段，
+ * 规则计划器（内置）完全不受介绍影响。
+ */
+function buildPlannerWorkingStyleSection(store: AdeStore, projectId: string): string[] {
+  try {
+    const instructions = store.getBotProfile(projectId).instructions.trim()
+    if (!instructions) {
+      return []
+    }
+    return [
+      '【项目经理的工作方式】（与上述硬约束冲突时以硬约束为准）',
+      instructions
+    ]
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error(`[planner] 读取 Bot 介绍失败（计划不受影响）: ${msg}`)
+    return []
+  }
+}
+
+export async function previewPlanWithRuntime(
+  store: AdeStore,
+  skills: SkillMeta[],
+  projectId: string,
+  prompt: string,
+  scope?: PlanScope,
+  dataDir?: string,
+  cliRunnerOverride?: typeof runStructuredCli
+): Promise<PlanPreview> {
+  const binding = store.getRuntimeBinding('coordinator', projectId)
+  if (!isBrainCliRuntime(binding.runtimeId)) {
+    return previewPlan(store, skills, projectId, prompt, scope)
+  }
+
+  // Build deterministic baseline first (validates project & scope, creates ZERO DB tasks)
+  const baseline = previewPlan(store, skills, projectId, prompt, scope)
+  const project = store.getProject(projectId)!
+  const allAccounts = store.listAccountTracks(projectId)
+  const allSkus = store.listSkus(projectId)
+  const availableSkillIds = new Set(skills.map((s) => s.id))
+
+  const requestedAccountIds = (scope?.accountTrackIds ?? []).filter(Boolean)
+  const scopedAccounts =
+    requestedAccountIds.length > 0
+      ? allAccounts.filter((a) => requestedAccountIds.includes(a.id))
+      : allAccounts
+  const activeScopedAccounts = scopedAccounts.filter(
+    (a) => a.stage !== 'setup' && a.stage !== 'paused'
+  )
+  const activeAccountMap = new Map(activeScopedAccounts.map((a) => [a.id, a]))
+
+  const requestedSkuIds = (scope?.skuIds ?? []).filter(Boolean)
+  const scopedSkus =
+    requestedSkuIds.length > 0 ? allSkus.filter((s) => requestedSkuIds.includes(s.id)) : allSkus
+  const allowedSkuMap = new Map(scopedSkus.map((s) => [s.id, s]))
+
+  const effectiveDataDir = dataDir ?? store.dataDir ?? join(tmpdir(), 'tk-money-coordinator')
+  const cliPreviewToken = `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+  const runWorkDir = join(effectiveDataDir, 'runs', `coord_${cliPreviewToken}`)
+  const logPath = join(runWorkDir, 'run.log')
+  const cliRunner = cliRunnerOverride ?? runStructuredCli
+
+  const plannerPrompt = [
+    '你是跨境短视频矩阵项目的 Coordinator Agent。请根据以下项目上下文与用户需求，输出结构化的任务计划预览 JSON（仅预览，绝不执行）。',
+    `项目：${project.name}（市场：${project.market}，类目：${project.category}，日预算：$${project.budgetDailyUsd}，月预算：$${project.budgetMonthlyUsd}）`,
+    `用户需求：${prompt}`,
+    '【硬约束】',
+    '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
+    '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；',
+    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为 channel_tiktok 或 channel_youtube；',
+    '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
+    // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
+    ...buildPlannerWorkingStyleSection(store, projectId),
+    `允许的活跃账号列表：${JSON.stringify(
+      activeScopedAccounts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        platform: a.platform,
+        stage: a.stage,
+        canAttachProduct: a.capabilities.canAttachProduct
+      }))
+    )}`,
+    `允许的 SKU 列表：${JSON.stringify(
+      scopedSkus.map((s) => ({
+        id: s.id,
+        code: s.code,
+        name: s.name,
+        tier: s.tier,
+        sellingPoints: s.sellingPoints
+      }))
+    )}`,
+    `可用技能 ID：${JSON.stringify(Array.from(availableSkillIds))}`,
+    `本地规则参考基线：${JSON.stringify(
+      baseline.items.map((item) => ({
+        key: item.key,
+        title: item.title,
+        taskType: item.taskType,
+        agentRole: item.agentRole,
+        accountTrackId: item.accountTrackId,
+        skuId: item.skuId,
+        dependsOnKey: item.dependsOnKey
+      }))
+    )}`
+  ].join('\n')
+
+  try {
+    const cliRes = await cliRunner({
+      runtimeId: binding.runtimeId,
+      prompt: plannerPrompt,
+      jsonSchema: COORDINATOR_PLAN_JSON_SCHEMA,
+      zodSchema: CoordinatorPlanCliSchema,
+      workDir: runWorkDir,
+      modelOverride: binding.modelOverride,
+      logPath
+    })
+
+    const sanitizeWarnings: string[] = []
+    const usedKeys = new Set<string>()
+    const sanitizedItems: PlanPreviewItem[] = []
+
+    for (const rawItem of cliRes.data.items) {
+      let account: AccountTrack | null = null
+      if (rawItem.accountTrackId) {
+        account = activeAccountMap.get(rawItem.accountTrackId) ?? null
+        if (!account) {
+          sanitizeWarnings.push(
+            `已忽略超出所选范围或非活跃账号的任务「${rawItem.title}」（accountTrackId=${rawItem.accountTrackId}）。`
+          )
+          continue
+        }
+      }
+
+      let sku: Sku | null = null
+      if (rawItem.skuId) {
+        sku = allowedSkuMap.get(rawItem.skuId) ?? null
+        if (!sku) {
+          sanitizeWarnings.push(
+            `任务「${rawItem.title}」引用了范围外 SKU（${rawItem.skuId}），已自动清除 SKU 绑定。`
+          )
+        }
+      }
+
+      let resolvedSkills = filterSkills(rawItem.skills, availableSkillIds)
+      if (account?.stage === 'warmup' && sku) {
+        sku = null
+        resolvedSkills = Array.from(
+          new Set(resolvedSkills.filter((s) => s !== 'stage-conversion').concat(['stage-warmup']))
+        )
+        sanitizeWarnings.push(
+          `账号「${account.name}」处于 warmup 阶段，已自动剥离任务「${rawItem.title}」的挂车 SKU 绑定。`
+        )
+      }
+
+      let key = rawItem.key.trim()
+      if (!key || usedKeys.has(key)) {
+        key = `${rawItem.agentRole}_${sanitizedItems.length + 1}`
+      }
+      usedKeys.add(key)
+
+      const isPublishTask =
+        rawItem.taskType === 'publish' ||
+        rawItem.agentRole === 'channel_tiktok' ||
+        rawItem.agentRole === 'channel_youtube'
+      const requiresHumanConfirm = isPublishTask ? true : rawItem.requiresHumanConfirm
+      const humanConfirmNote =
+        rawItem.humanConfirmNote ??
+        (isPublishTask
+          ? '首版不自动操作平台发布：需通过发布审批后由运营人工发布并登记平台内容 ID。'
+          : null)
+
+      sanitizedItems.push({
+        key,
+        title: rawItem.title.trim(),
+        deliverable: rawItem.deliverable.trim(),
+        description: rawItem.description.trim(),
+        taskType: rawItem.taskType,
+        agentRole: rawItem.agentRole,
+        accountTrackId: account?.id ?? null,
+        accountName: account?.name ?? null,
+        accountStage: account?.stage ?? null,
+        skuId: sku?.id ?? null,
+        skuCode: sku?.code ?? null,
+        skills: resolvedSkills,
+        estimatedCostUsd: Math.round(Math.max(0, rawItem.estimatedCostUsd) * 100) / 100,
+        requiresHumanConfirm,
+        humanConfirmNote,
+        dependsOnKey: rawItem.dependsOnKey?.trim() || null,
+        executorSupported: isExecutorSupported(rawItem.agentRole)
+      })
+    }
+
+    if (sanitizedItems.length === 0) {
+      throw new Error('CLI 返回的任务列表在范围与阶段护栏校验后为空')
+    }
+
+    const validKeySet = new Set(sanitizedItems.map((item) => item.key))
+    for (const item of sanitizedItems) {
+      if (item.dependsOnKey && (!validKeySet.has(item.dependsOnKey) || item.dependsOnKey === item.key)) {
+        item.dependsOnKey = null
+      }
+    }
+
+    const totalEstimatedCostUsd =
+      Math.round(sanitizedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
+    const engineLabel = `${binding.runtimeId}${cliRes.modelUsed ? ` / ${cliRes.modelUsed}` : ''}`
+    const summary = [
+      `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】（智能规划引擎：${engineLabel}）`,
+      cliRes.data.summary.trim()
+    ].join('\n')
+
+    const cliPreview: PlanPreview = {
+      previewToken: cliPreviewToken,
+      projectId,
+      prompt,
+      scope: baseline.scope,
+      summary,
+      items: sanitizedItems,
+      totalEstimatedCostUsd,
+      accountStageSnapshot: baseline.accountStageSnapshot,
+      warnings: [...baseline.warnings, ...sanitizeWarnings],
+      // 计划器不懂 OKR：草案由 Bot 层在发计划消息时按项目当前状态附加
+      okrDraft: null,
+      createdAt: new Date().toISOString()
+    }
+
+    cachePreview(cliPreview)
+    return cliPreview
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err)
+    const fallbackPreview: PlanPreview = {
+      ...baseline,
+      warnings: [
+        ...baseline.warnings,
+        `Coordinator CLI (${binding.runtimeId}) 调用失败，已自动降级为本地规则计划预览：${errMsg}`
+      ]
+    }
+    cachePreview(fallbackPreview)
+    return fallbackPreview
+  }
+}
+
+// 养号阶段的任务标题本身就写着“不挂车”，那是在声明不带车，不能算挂车任务。
+function isProductAttachItem(item: PlanPreviewItem): boolean {
+  if (item.skuId !== null || item.skills.includes('stage-conversion')) return true
+  return /挂车|带货/.test(item.title.replace(/不挂车/g, ''))
+}
+
+function toWarmupTitle(title: string): string {
+  return title
+    .replace(/不挂车/g, '')
+    .replace(/[（(]\s*[）)]/g, '')
+    .replace(/(?:挂车|带货)+/g, '养号不挂车')
+}
+
+export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPlanResult {
+  // 1. Idempotency check via SQLite plan_confirmations
+  const existingConfirmation = store.getPlanConfirmation(input.previewToken)
+  if (existingConfirmation) {
+    const existingTasks = existingConfirmation.taskIds
+      .map((id) => store.getTask(id))
+      .filter((t): t is Task => Boolean(t))
+    return {
+      createdTasks: existingTasks,
+      deduplicated: true,
+      warnings: []
+    }
+  }
+
+  // 2. Load cached preview
+  const preview = previewCache.get(input.previewToken)
+  if (!preview) {
+    throw new Error(`计划预览不存在或已过期（previewToken=${input.previewToken}），请重新生成计划预览。`)
+  }
+  if (preview.projectId !== input.projectId) {
+    throw new Error('计划预览与目标项目不匹配，请重新生成计划预览。')
+  }
+
+  const selectedSet =
+    input.selectedKeys && input.selectedKeys.length > 0 ? new Set(input.selectedKeys) : null
+  const candidateItems = selectedSet
+    ? preview.items.filter((item) => selectedSet.has(item.key))
+    : preview.items
+
+  const warnings: string[] = []
+  const currentAccounts = new Map<string, AccountTrack | null>()
+
+  // 3. Re-validate account stages against accountStageSnapshot
+  const allAccountIds = new Set<string>(Object.keys(preview.accountStageSnapshot))
+  for (const item of candidateItems) {
+    if (item.accountTrackId) {
+      allAccountIds.add(item.accountTrackId)
+    }
+  }
+
+  for (const accountId of allAccountIds) {
+    const current = store.getAccountTrack(accountId)
+    currentAccounts.set(accountId, current)
+    const snapshotStage = preview.accountStageSnapshot[accountId]
+    if (!current) {
+      warnings.push(`账号 ${accountId} 在预览后已被删除，相关任务已跳过。`)
+    } else if (snapshotStage && current.stage !== snapshotStage) {
+      warnings.push(
+        `账号「${current.name}」阶段已从 ${snapshotStage} 变更为 ${current.stage}，确认前已按最新阶段规则重新校验。`
+      )
+    }
+  }
+
+  const targetSprintId =
+    input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
+  const createdByKey = new Map<string, Task>()
+  const createdTasks: Task[] = []
+
+  // 4. Create tasks honoring latest stage rules and dependencies
+  for (const item of candidateItems) {
+    let resolvedSkuId = item.skuId
+    let resolvedSkills = [...item.skills]
+    let resolvedDescription = item.description
+    let resolvedTitle = item.title
+    let isWarmupMode = item.accountStage === 'warmup'
+
+    if (item.accountTrackId) {
+      const current = currentAccounts.get(item.accountTrackId) ?? null
+      if (!current) {
+        warnings.push(`已跳过任务「${item.title}」：目标账号已不存在。`)
+        continue
+      }
+
+      if (current.stage === 'setup' || current.stage === 'paused') {
+        warnings.push(
+          `账号「${current.name}」当前处于 ${current.stage} 阶段，已拦截任务「${item.title}」。`
+        )
+        continue
+      }
+
+      if (current.stage === 'warmup') {
+        isWarmupMode = true
+        const isProductAttachTask = isProductAttachItem(item)
+
+        if (item.taskType === 'publish' && isProductAttachTask) {
+          warnings.push(
+            `账号「${current.name}」已变更为 warmup 阶段（禁止挂车），已拦截挂车发布任务「${item.title}」。`
+          )
+          continue
+        }
+
+        if (isProductAttachTask) {
+          resolvedSkuId = null
+          resolvedSkills = Array.from(
+            new Set(
+              resolvedSkills
+                .filter((s) => s !== 'stage-conversion')
+                .concat(['stage-warmup'])
+            )
+          )
+          resolvedTitle = toWarmupTitle(item.title)
+          resolvedDescription = `${item.description}\n（确认时账号已转为 warmup 阶段，已自动切换为不挂车模式）`
+          warnings.push(
+            `账号「${current.name}」已变更为 warmup 阶段，任务「${item.title}」已自动剥离挂车 SKU 并降级为养号模式。`
+          )
+        }
+      }
+    }
+
+    const parentTaskId = item.dependsOnKey
+      ? (createdByKey.get(item.dependsOnKey)?.id ?? null)
+      : null
+
+    const created = store.createTask({
+      projectId: input.projectId,
+      accountTrackId: item.accountTrackId,
+      skuId: resolvedSkuId,
+      parentTaskId,
+      sprintId: targetSprintId,
+      taskType: item.taskType,
+      title: resolvedTitle,
+      deliverable: item.deliverable,
+      description: resolvedDescription,
+      assignee: item.agentRole,
+      acceptanceCriteria: defaultAcceptanceCriteriaFor(item.taskType, isWarmupMode),
+      agentRole: item.agentRole,
+      skills: resolvedSkills,
+      estimatedCostUsd: item.estimatedCostUsd
+    })
+
+    createdByKey.set(item.key, created)
+    createdTasks.push(created)
+  }
+
+  // 5. Persist idempotency confirmation record & audit activity
+  store.savePlanConfirmation(
+    input.previewToken,
+    input.projectId,
+    createdTasks.map((t) => t.id)
+  )
+
+  const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)
+  store.recordActivity({
+    projectId: input.projectId,
+    actor: input.actor ?? 'user',
+    action: 'coordinator.plan_confirm',
+    eventType: 'plan_confirmed',
+    decision: 'allowed',
+    reason: `确认计划预览（${input.previewToken}），创建 ${createdTasks.length} 个任务（预估成本 $${totalEstCost.toFixed(2)}）`,
+    after: {
+      previewToken: input.previewToken,
+      taskIds: createdTasks.map((t) => t.id),
+      sprintId: targetSprintId
+    },
+    metadata: {
+      previewToken: input.previewToken,
+      prompt: preview.prompt,
+      scope: preview.scope,
+      sprintId: targetSprintId,
+      taskIds: createdTasks.map((t) => t.id),
+      warnings,
+      estimatedCostUsd: totalEstCost
+    }
+  })
+
+  return {
+    createdTasks,
+    deduplicated: false,
+    warnings
+  }
+}
+
+export function planTasksFromPrompt(
+  store: AdeStore,
+  skills: SkillMeta[],
+  projectId: string,
+  prompt: string
+): CoordinatorPlanResult {
+  const project = store.getProject(projectId)
+  if (!project) {
+    throw new Error(`Project not found: ${projectId}`)
+  }
+
+  const skus = store.listSkus(projectId)
+  const accounts = store.listAccountTracks(projectId)
+  const availableSkillIds = new Set(skills.map((s) => s.id))
+  const categorySkill = pickCategorySkill(project.category, availableSkillIds)
+
+  const primarySku =
+    skus.find((s) => s.tier === 'S') ?? skus.find((s) => s.tier === 'A') ?? skus[0] ?? null
+
+  const createdTasks: Task[] = []
+  const summaryLines: string[] = []
+  const skippedNotes: string[] = []
+
+  // 1. Optional Research task when prompt asks for competitor / viral teardown
+  let researchTaskId: string | null = null
+  if (RESEARCH_KEYWORD_RE.test(prompt)) {
+    const researchSkills = filterSkills(
+      ['research-competitor-teardown', categorySkill],
+      availableSkillIds
+    )
+    const researchTask = store.createTask({
+      projectId,
+      skuId: primarySku?.id ?? null,
+      taskType: 'research',
+      title: `竞品爆款拆解与分镜蓝图提取（${primarySku ? primarySku.code : project.category}）`,
+      deliverable: '结构化分镜蓝图与 visual_lock.json',
+      description: `响应指令「${prompt}」：执行 Fast Clone 爆款拆解，输出结构化分镜蓝图、visual_lock.json 与 factory_footage_slot 槽位标注。`,
+      agentRole: 'research',
+      skills: researchSkills,
+      estimatedCostUsd: 0.4
+    })
+    createdTasks.push(researchTask)
+    researchTaskId = researchTask.id
+    summaryLines.push(
+      `- **Research**：创建「${researchTask.title}」（挂载 \`${researchSkills.join('`, `')}\`），产出分镜蓝图与视觉锁定契约。`
+    )
+  }
+
+  // 2. Stage-aware planning per AccountTrack
+  for (const account of accounts) {
+    if (account.stage === 'setup' || account.stage === 'paused') {
+      skippedNotes.push(
+        `- **${account.name}**（${account.stage} 阶段）：已跳过生产与发布任务（${
+          account.stage === 'setup' ? '尚未完成登录与代理就绪' : '账号处于暂停/风控排查状态'
+        }）。`
+      )
+      continue
+    }
+
+    const platSkill = platformSkillFor(account.platform)
+    const chRole = channelRoleFor(account.platform)
+
+    if (account.stage === 'warmup') {
+      const creativeSkills = filterSkills(
+        [platSkill, categorySkill, 'stage-warmup'],
+        availableSkillIds
+      )
+      const creativeTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: null,
+        parentTaskId: researchTaskId,
+        taskType: 'content',
+        title: `[${account.name}] 养号涨粉短视频创作（不挂车）`,
+        deliverable: '养号涨粉成片 MP4（不挂车）',
+        description: `账号处于 warmup 阶段，严格禁止挂车。围绕「${prompt}」制作泛兴趣/高完播涨粉短片，不附带商品链接。`,
+        agentRole: 'creative',
+        skills: creativeSkills,
+        estimatedCostUsd: 0.6
+      })
+
+      const complianceTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: null,
+        parentTaskId: creativeTask.id,
+        taskType: 'compliance',
+        title: `[${account.name}] 发布前合规与防同质复核（养号）`,
+        deliverable: '合规初审报告（不挂车）',
+        description: `双层门控审片：检查 AI 披露、非重复画面${
+          account.platform === 'youtube_shorts' ? '及 YouTube 非儿童向标记' : ''
+        }，确认无违规导流或挂车元素。`,
+        agentRole: 'compliance',
+        skills: filterSkills([platSkill, 'stage-warmup'], availableSkillIds),
+        estimatedCostUsd: 0.15
+      })
+
+      const channelTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: null,
+        parentTaskId: complianceTask.id,
+        taskType: 'publish',
+        title: `[${account.name}] 预填发布草稿（养号不挂车，待人工确认）`,
+        deliverable: '发布审批单与人工发布登记记录',
+        description: `在隔离分区 ${account.partitionId} 预填标题与标签，不挂载商品，推送 Needs you 卡片待人工确认发布。`,
+        agentRole: chRole,
+        skills: filterSkills([platSkill], availableSkillIds),
+        estimatedCostUsd: 0
+      })
+
+      createdTasks.push(creativeTask, complianceTask, channelTask)
+      summaryLines.push(
+        `- **${account.name}（${account.stage} 养号阶段）**：派发 Creative → Compliance → ${chRole} 共 3 项任务，挂载 \`${creativeSkills.join('`, `')}\`，严格不挂车。`
+      )
+    } else {
+      // limited / selling / scaling -> conversion + fast clone + jianying draft
+      const targetSku: typeof primarySku = primarySku
+      const skuLabel = targetSku ? `${targetSku.code} ${targetSku.name}` : project.category
+      const creativeSkills = filterSkills(
+        [
+          platSkill,
+          categorySkill,
+          'stage-conversion',
+          'replication-fast-clone',
+          'export-jianying-draft'
+        ],
+        availableSkillIds
+      )
+
+      const creativeTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: targetSku?.id ?? null,
+        parentTaskId: researchTaskId,
+        taskType: 'content',
+        title: `[${account.name}] ${skuLabel} 带货快复刻 + 剪映草稿`,
+        deliverable: `${skuLabel} 复刻成片 MP4 + 剪映草稿`,
+        description: `账号处于 ${account.stage} 阶段。响应「${prompt}」，锁骨架换血肉、优先绑定工厂实拍商品槽位，输出差异化变体成片与剪映可编辑草稿。`,
+        agentRole: 'creative',
+        skills: creativeSkills,
+        estimatedCostUsd: 1.5
+      })
+
+      const complianceTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: targetSku?.id ?? null,
+        parentTaskId: creativeTask.id,
+        taskType: 'compliance',
+        title: `[${account.name}] 挂车片发布前双层门控审片`,
+        deliverable: '挂车片合规复核报告',
+        description: `核验商品实物外观一致性、AI 内容标注、前 3 秒钩子与跨账号防同质${
+          account.platform === 'youtube_shorts' ? '、YouTube 非儿童向' : ''
+        }。`,
+        agentRole: 'compliance',
+        skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+        estimatedCostUsd: 0.2
+      })
+
+      const channelTask = store.createTask({
+        projectId,
+        accountTrackId: account.id,
+        skuId: targetSku?.id ?? null,
+        parentTaskId: complianceTask.id,
+        taskType: 'publish',
+        title: `[${account.name}] 挂车预填与发布审批（${account.stage}）`,
+        deliverable: `${skuLabel} 发布审批与人工发布登记`,
+        description: `在隔离分区 ${account.partitionId} 预填带货文案与 ${skuLabel} 商品挂载信息，生成 Needs you 发布确认卡片。`,
+        agentRole: chRole,
+        skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+        estimatedCostUsd: 0
+      })
+
+      createdTasks.push(creativeTask, complianceTask, channelTask)
+      summaryLines.push(
+        `- **${account.name}（${account.stage} 带货阶段）**：围绕主推款 ${skuLabel} 派发 Creative → Compliance → ${chRole} 共 3 项任务，挂载 \`${creativeSkills.join('`, `')}\`。`
+      )
+    }
+  }
+
+  // Fallback when no tasks were created at all
+  if (createdTasks.length === 0) {
+    const fallbackTask = store.createTask({
+      projectId,
+      skuId: primarySku?.id ?? null,
+      taskType: 'research',
+      title: `项目冷启动准备：梳理 SKU 分级与账号就绪清单`,
+      deliverable: 'SKU 分级与账号冷启动就绪清单',
+      description: `当前项目暂无处于活跃执行阶段的账号轨道。响应「${prompt}」，先完成 SKU 优先级确认并推动至少一个账号进入 warmup/selling 阶段。`,
+      agentRole: 'research',
+      skills: filterSkills([categorySkill], availableSkillIds),
+      estimatedCostUsd: 0.1
+    })
+    createdTasks.push(fallbackTask)
+    summaryLines.push(
+      `- **Research**：当前无活跃账号轨道，已创建冷启动准备任务「${fallbackTask.title}」。`
+    )
+  }
+
+  const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)
+
+  store.recordAudit({
+    projectId,
+    actor: 'coordinator',
+    action: 'coordinator.plan',
+    decision: 'allowed',
+    reason: `按账号阶段拆解并派发 ${createdTasks.length} 个任务（预估成本 $${totalEstCost.toFixed(2)}）`,
+    metadataJson: JSON.stringify({
+      prompt,
+      taskIds: createdTasks.map((t) => t.id),
+      estimatedCostUsd: totalEstCost
+    })
+  })
+
+  const replyParts: string[] = [
+    `已为项目「${project.name}」按各账号当前阶段拆解并创建 **${createdTasks.length}** 个待执行任务（预估总成本 **$${totalEstCost.toFixed(2)}**，尚未启动 Agent 执行）：`,
+    ...summaryLines
+  ]
+
+  if (skippedNotes.length > 0) {
+    replyParts.push('', '未派发账号说明：', ...skippedNotes)
+  }
+
+  replyParts.push('', '所有对外发布动作均需通过 Compliance 审片并由你在「Needs you」确认后才会执行。')
+
+  return {
+    reply: replyParts.join('\n'),
+    createdTasks
+  }
+}
+
+export function describeAccountTrackStage(account: AccountTrack): string {
+  return `${account.name} (${account.platform} / ${account.stage})`
+}

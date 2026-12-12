@@ -1,0 +1,137 @@
+import type { BotMessage, Task } from '../../shared/contracts'
+import { rowToAgentRun } from '../db/rows'
+import type { AdeStore } from '../db/store'
+import { appendBotMessage } from './messages'
+
+function formatUsd(amount: number): string {
+  return `$${amount.toFixed(2)}`
+}
+
+function describeTask(task: Task): string {
+  const reason = task.blockedReason ?? task.errorMessage
+  return `「${task.title}」${reason ? `：${reason}` : ''}`
+}
+
+export function buildStatusReport(store: AdeStore, projectId: string): BotMessage {
+  const tasks = store.listTasks(projectId)
+  const byStatus = new Map<string, number>()
+  for (const task of tasks) {
+    byStatus.set(task.status, (byStatus.get(task.status) ?? 0) + 1)
+  }
+  const count = (status: string): number => byStatus.get(status) ?? 0
+
+  const lines: string[] = [`【项目进度报告】当前共 ${tasks.length} 项任务`]
+  lines.push(
+    `- 状态分布：待开始 ${count('todo')} · 进行中 ${count('running')} · 待验收 ${count(
+      'review'
+    )} · 待你处理 ${count('needs_you')} · 失败 ${count('failed')} · 已完成 ${count(
+      'done'
+    )} · 已取消 ${count('cancelled')}`
+  )
+
+  const humanTasks = tasks.filter((t) => t.status === 'needs_you' || t.status === 'failed')
+  if (humanTasks.length > 0) {
+    lines.push('- 需要你处理：')
+    for (const task of humanTasks) {
+      lines.push(`  - ${describeTask(task)}`)
+    }
+  } else {
+    lines.push('- 需要你处理：无')
+  }
+
+  const reviewTasks = tasks.filter((t) => t.status === 'review')
+  if (reviewTasks.length > 0) {
+    lines.push('- 待验收：')
+    for (const task of reviewTasks) {
+      lines.push(`  - ${describeTask(task)}`)
+    }
+  }
+
+  const pendingApprovals = store.listApprovals(projectId).filter((a) => a.status === 'pending')
+  lines.push(
+    `- 待审批：${pendingApprovals.length} 项${
+      pendingApprovals.length > 0 ? `（${pendingApprovals.map((a) => a.title).join('、')}）` : ''
+    }`
+  )
+
+  const recentRuns = (
+    store.db
+      .prepare(
+        `SELECT * FROM agent_runs
+         WHERE project_id = ?
+         ORDER BY started_at DESC, rowid DESC
+         LIMIT 3`
+      )
+      .all(projectId) as Array<Record<string, unknown>>
+  ).map(rowToAgentRun)
+  if (recentRuns.length > 0) {
+    lines.push('- 最近执行：')
+    for (const run of recentRuns) {
+      const label = run.summary ?? run.errorMessage ?? run.status
+      lines.push(`  - [${run.status}] ${run.agentRole}：${label}（${formatUsd(run.costUsd)}）`)
+    }
+  } else {
+    lines.push('- 最近执行：暂无执行记录')
+  }
+
+  const dailySpend = store.getDailySpend({ projectId })
+  const monthlySpend = store.getMonthlySpend({ projectId })
+  lines.push(`- 花费：今日 ${formatUsd(dailySpend)} / 本月 ${formatUsd(monthlySpend)}`)
+
+  return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })
+}
+
+export interface WorkflowReportSummary {
+  completedCount: number
+  humanItems: string[]
+  waitingOnTasks: string[]
+  stoppedEarlyReason?: string
+}
+
+export function buildWorkflowReport(
+  store: AdeStore,
+  projectId: string,
+  summary: WorkflowReportSummary
+): BotMessage {
+  const tasks = store.listTasks(projectId)
+  const count = (status: string): number => tasks.filter((t) => t.status === status).length
+  const cancelledCount = count('cancelled')
+  const openCount = count('todo') + count('running')
+  // 标题只说本轮；计划整体状态（含往轮已取消的任务）放到收尾那一行
+  const lines: string[] = [`【执行报告】本轮完成 ${summary.completedCount} 项任务`]
+  if (summary.completedCount === 0) {
+    lines[0] =
+      summary.humanItems.length > 0
+        ? `【执行报告】本轮有 ${summary.humanItems.length} 项任务需要你处理`
+        : '【执行报告】本轮没有可执行的任务'
+  }
+  if (summary.stoppedEarlyReason) {
+    lines.push(`- 提前停止：${summary.stoppedEarlyReason}`)
+  }
+  if (summary.humanItems.length > 0) {
+    lines.push('- 等你处理：')
+    for (const item of summary.humanItems) {
+      lines.push(`  - ${item}`)
+    }
+  }
+  if (summary.waitingOnTasks.length > 0) {
+    lines.push('- 等待前置条件：')
+    for (const item of summary.waitingOnTasks) {
+      lines.push(`  - ${item}`)
+    }
+  }
+  if (summary.humanItems.length === 0 && summary.waitingOnTasks.length === 0) {
+    // 按任务的真实状态收尾：被跳过的不能说成已完成
+    if (openCount > 0) {
+      lines.push(`- 还有 ${openCount} 项任务未执行，可在看板查看。`)
+    } else if (cancelledCount > 0) {
+      lines.push(
+        `- 计划已结束：${count('done')} 项完成，${cancelledCount} 项已取消。已取消的部分不会继续推进，需要时重新下达目标。`
+      )
+    } else {
+      lines.push('- 本轮计划已全部完成，没有需要你处理的事项。')
+    }
+  }
+
+  return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })
+}

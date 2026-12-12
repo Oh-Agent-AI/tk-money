@@ -1,0 +1,291 @@
+import type {
+  KeyResult,
+  KrDirection,
+  KrEvaluation,
+  KrEvidence,
+  KrEvaluationKind,
+  KrMetricSpec,
+  Objective,
+  ProjectMemoryEntry,
+  RetroReport,
+  RetroReviewStatus,
+  Retrospective
+} from '../../shared/contracts'
+import { newId, nowIso, type SqlRow } from './store-shared'
+import type { AdeStore } from './store'
+
+// ==================== 行映射 ====================
+
+export function rowToObjective(row: SqlRow): Objective {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    title: String(row.title),
+    cycleStart: String(row.cycle_start),
+    cycleEnd: String(row.cycle_end),
+    status: String(row.status) as Objective['status'],
+    source: String(row.source) as Objective['source'],
+    createdAt: String(row.created_at),
+    closedAt: row.closed_at == null ? null : String(row.closed_at)
+  }
+}
+
+export function rowToKeyResult(row: SqlRow): KeyResult {
+  return {
+    id: String(row.id),
+    objectiveId: String(row.objective_id),
+    projectId: String(row.project_id),
+    title: String(row.title),
+    metric: parseJsonObject<KrMetricSpec>(row.metric_json),
+    direction: String(row.direction) as KrDirection,
+    baseline: Number(row.baseline),
+    target: Number(row.target),
+    unit: String(row.unit),
+    dataSource: String(row.data_source),
+    weight: Number(row.weight),
+    sortOrder: Number(row.sort_order),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToKrEvaluation(row: SqlRow): KrEvaluation {
+  return {
+    id: String(row.id),
+    keyResultId: String(row.key_result_id),
+    objectiveId: String(row.objective_id),
+    projectId: String(row.project_id),
+    kind: String(row.kind) as KrEvaluationKind,
+    actual: row.actual == null ? null : Number(row.actual),
+    score: row.score == null ? null : Number(row.score),
+    evidence: parseJsonObject<KrEvidence>(row.evidence_json),
+    evaluatedAt: String(row.evaluated_at)
+  }
+}
+
+export function rowToRetrospective(row: SqlRow): Retrospective {
+  return {
+    id: String(row.id),
+    objectiveId: String(row.objective_id),
+    projectId: String(row.project_id),
+    report: parseJsonObject<RetroReport>(row.report_json),
+    reviewStatus: String(row.review_status) as RetroReviewStatus,
+    createdAt: String(row.created_at),
+    reviewedAt: row.reviewed_at == null ? null : String(row.reviewed_at),
+    reviewNote: row.review_note == null ? null : String(row.review_note)
+  }
+}
+
+export function rowToProjectMemoryEntry(row: SqlRow): ProjectMemoryEntry {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    content: String(row.content),
+    sourceRetrospectiveId: row.source_retrospective_id == null
+      ? null
+      : String(row.source_retrospective_id),
+    createdAt: String(row.created_at)
+  }
+}
+
+function parseJsonObject<T>(raw: unknown): T {
+  const fallback = {} as T
+  if (typeof raw !== 'string' || !raw) return fallback
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as T)
+      : fallback
+  } catch {
+    return fallback
+  }
+}
+
+// ==================== Objectives ====================
+
+export interface CreateObjectiveInput {
+  projectId: string
+  title: string
+  cycleStart: string
+  cycleEnd: string
+  source: Objective['source']
+  createdAt?: string
+}
+
+export function createObjective(store: AdeStore, input: CreateObjectiveInput): Objective {
+  const id = newId('obj')
+  const createdAt = input.createdAt ?? nowIso()
+  store.db
+    .prepare(
+      `INSERT INTO objectives (
+        id, project_id, title, cycle_start, cycle_end, status, source, created_at, closed_at
+      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL)`
+    )
+    .run(id, input.projectId, input.title, input.cycleStart, input.cycleEnd, input.source, createdAt)
+  return getObjective(store, id)!
+}
+
+export function getObjective(store: AdeStore, objectiveId: string): Objective | null {
+  const row = store.db.prepare('SELECT * FROM objectives WHERE id = ?').get(objectiveId) as
+    | SqlRow
+    | undefined
+  return row ? rowToObjective(row) : null
+}
+
+export function getActiveObjective(store: AdeStore, projectId: string): Objective | null {
+  const row = store.db
+    .prepare(
+      `SELECT * FROM objectives
+       WHERE project_id = ? AND status = 'active'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`
+    )
+    .get(projectId) as SqlRow | undefined
+  return row ? rowToObjective(row) : null
+}
+
+// getOverview 用：没有进行中的周期时取最近一个已结束的
+export function getLatestClosedObjective(store: AdeStore, projectId: string): Objective | null {
+  const row = store.db
+    .prepare(
+      `SELECT * FROM objectives
+       WHERE project_id = ? AND status = 'closed'
+       ORDER BY cycle_end DESC, created_at DESC, rowid DESC
+       LIMIT 1`
+    )
+    .get(projectId) as SqlRow | undefined
+  return row ? rowToObjective(row) : null
+}
+
+export function closeObjective(store: AdeStore, objectiveId: string, closedAt: string): void {
+  store.db
+    .prepare(`UPDATE objectives SET status = 'closed', closed_at = ? WHERE id = ?`)
+    .run(closedAt, objectiveId)
+}
+
+// ==================== Key Results ====================
+
+export interface CreateKeyResultInput {
+  objectiveId: string
+  projectId: string
+  title: string
+  metric: KrMetricSpec
+  direction: KrDirection
+  baseline: number
+  target: number
+  unit: string
+  dataSource: string
+  weight: number
+  sortOrder: number
+  createdAt?: string
+}
+
+export function createKeyResult(store: AdeStore, input: CreateKeyResultInput): KeyResult {
+  const id = newId('kr')
+  const now = input.createdAt ?? nowIso()
+  store.db
+    .prepare(
+      `INSERT INTO key_results (
+        id, objective_id, project_id, title, metric_json, direction,
+        baseline, target, unit, data_source, weight, sort_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      input.objectiveId,
+      input.projectId,
+      input.title,
+      JSON.stringify(input.metric),
+      input.direction,
+      input.baseline,
+      input.target,
+      input.unit,
+      input.dataSource,
+      input.weight,
+      input.sortOrder,
+      now,
+      now
+    )
+  return getKeyResult(store, id)!
+}
+
+export function getKeyResult(store: AdeStore, keyResultId: string): KeyResult | null {
+  const row = store.db.prepare('SELECT * FROM key_results WHERE id = ?').get(keyResultId) as
+    | SqlRow
+    | undefined
+  return row ? rowToKeyResult(row) : null
+}
+
+export function listKeyResults(store: AdeStore, objectiveId: string): KeyResult[] {
+  const rows = store.db
+    .prepare('SELECT * FROM key_results WHERE objective_id = ? ORDER BY sort_order ASC, rowid ASC')
+    .all(objectiveId) as SqlRow[]
+  return rows.map(rowToKeyResult)
+}
+
+export interface UpdateKeyResultPatch {
+  target?: number
+  baseline?: number
+  weight?: number
+}
+
+export function updateKeyResultRow(
+  store: AdeStore,
+  keyResultId: string,
+  patch: UpdateKeyResultPatch
+): KeyResult {
+  const existing = getKeyResult(store, keyResultId)
+  if (!existing) {
+    throw new Error(`关键结果不存在: ${keyResultId}`)
+  }
+  store.db
+    .prepare(
+      `UPDATE key_results
+       SET target = ?, baseline = ?, weight = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(
+      patch.target ?? existing.target,
+      patch.baseline ?? existing.baseline,
+      patch.weight ?? existing.weight,
+      nowIso(),
+      keyResultId
+    )
+  return getKeyResult(store, keyResultId)!
+}
+
+// ==================== Project Memory ====================
+
+export interface CreateProjectMemoryInput {
+  projectId: string
+  content: string
+  sourceRetrospectiveId?: string | null
+  createdAt?: string
+}
+
+export function createProjectMemory(
+  store: AdeStore,
+  input: CreateProjectMemoryInput
+): ProjectMemoryEntry {
+  const id = newId('mem')
+  const createdAt = input.createdAt ?? nowIso()
+  store.db
+    .prepare(
+      `INSERT INTO project_memory (id, project_id, content, source_retrospective_id, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(id, input.projectId, input.content, input.sourceRetrospectiveId ?? null, createdAt)
+  const row = store.db.prepare('SELECT * FROM project_memory WHERE id = ?').get(id) as SqlRow
+  return rowToProjectMemoryEntry(row)
+}
+
+export function listProjectMemory(store: AdeStore, projectId: string): ProjectMemoryEntry[] {
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM project_memory
+       WHERE project_id = ?
+       ORDER BY created_at DESC, rowid DESC`
+    )
+    .all(projectId) as SqlRow[]
+  return rows.map(rowToProjectMemoryEntry)
+}

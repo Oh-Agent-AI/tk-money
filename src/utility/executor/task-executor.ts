@@ -1,0 +1,1460 @@
+import { createHash } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { z } from 'zod'
+import type {
+  AgentRole,
+  AgentRun,
+  Asset,
+  ExecutorCapability,
+  GuardrailDecision,
+  RuntimeBinding,
+  RuntimeProviderId,
+  StoryboardBlueprint,
+  Task,
+  TaskStatus
+} from '../../shared/contracts'
+import type { AdeStore } from '../db/store'
+import type { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { computeFileSha256, extractKeyframes1fps } from '../media/ffprobe-ffmpeg'
+import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
+import { runFastCloneReplication } from '../replication/four-a-bridge'
+import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import type { generateVideoWithMmx } from '../runtime/mmx-media-adapter'
+import {
+  cancelActiveRun,
+  createAbortError,
+  registerActiveRun,
+  unregisterActiveRun
+} from '../runtime/run-controller'
+import { getToolSpec } from '../tools/tool-registry'
+
+export interface RunTaskExecutorOptions {
+  store: AdeStore
+  guardrails: GuardrailEngine
+  dataDir: string
+  taskId: string
+  retryOfRunId?: string
+  triggeredBy?: string
+  cliRunnerOverride?: typeof runStructuredCli
+  mmxGeneratorOverride?: typeof generateVideoWithMmx
+}
+
+const ShotRoleSchema = z.enum(['hook', 'pain_point', 'product_demo', 'social_proof', 'cta'])
+const ShotSlotTypeSchema = z.enum(['ai_generated', 'factory_footage_slot', 'image_to_video'])
+
+export const StoryboardEnrichmentSchema = z.object({
+  hookSummary: z.string().min(1),
+  pacingNotes: z.string().min(1),
+  visualLock: z.object({
+    mustKeep: z.array(z.string()),
+    mustNot: z.array(z.string()),
+    postOnly: z.array(z.string())
+  }),
+  shots: z.array(
+    z.object({
+      shotId: z.string().min(1),
+      visualDesc: z.string().min(1),
+      scriptLine: z.string().min(1),
+      role: ShotRoleSchema,
+      slotType: ShotSlotTypeSchema
+    })
+  )
+})
+
+const STORYBOARD_ENRICHMENT_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['hookSummary', 'pacingNotes', 'visualLock', 'shots'],
+  properties: {
+    hookSummary: { type: 'string' },
+    pacingNotes: { type: 'string' },
+    visualLock: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['mustKeep', 'mustNot', 'postOnly'],
+      properties: {
+        mustKeep: { type: 'array', items: { type: 'string' } },
+        mustNot: { type: 'array', items: { type: 'string' } },
+        postOnly: { type: 'array', items: { type: 'string' } }
+      }
+    },
+    shots: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['shotId', 'visualDesc', 'scriptLine', 'role', 'slotType'],
+        properties: {
+          shotId: { type: 'string' },
+          visualDesc: { type: 'string' },
+          scriptLine: { type: 'string' },
+          role: {
+            type: 'string',
+            enum: ['hook', 'pain_point', 'product_demo', 'social_proof', 'cta']
+          },
+          slotType: {
+            type: 'string',
+            enum: ['ai_generated', 'factory_footage_slot', 'image_to_video']
+          }
+        }
+      }
+    }
+  }
+}
+
+export const CreativeScriptPolishSchema = z.object({
+  hookSummary: z.string(),
+  shots: z.array(
+    z.object({
+      shotId: z.string().min(1),
+      visualDesc: z.string().min(1),
+      scriptLine: z.string().min(1)
+    })
+  )
+})
+
+const CREATIVE_SCRIPT_POLISH_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['hookSummary', 'shots'],
+  properties: {
+    hookSummary: { type: 'string' },
+    shots: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['shotId', 'visualDesc', 'scriptLine'],
+        properties: {
+          shotId: { type: 'string' },
+          visualDesc: { type: 'string' },
+          scriptLine: { type: 'string' }
+        }
+      }
+    }
+  }
+}
+
+export const ComplianceAuditSchema = z.object({
+  passed: z.boolean(),
+  issues: z.array(z.string()),
+  hookScore: z.number().min(0).max(100),
+  summary: z.string().min(1)
+})
+
+const COMPLIANCE_AUDIT_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['passed', 'issues', 'hookScore', 'summary'],
+  properties: {
+    passed: { type: 'boolean' },
+    issues: { type: 'array', items: { type: 'string' } },
+    hookScore: { type: 'number', minimum: 0, maximum: 100 },
+    summary: { type: 'string' }
+  }
+}
+
+const EXECUTOR_CAPABILITIES: readonly ExecutorCapability[] = [
+  {
+    agentRole: 'research',
+    supported: true,
+    supportsPause: false,
+    supportsCancel: true,
+    supportsRetry: true,
+    summary: '支持本地竞品视频 1fps 抽帧、Fast Clone 分镜拆解与可插拔 CLI 智能增强（支持取消）'
+  },
+  {
+    agentRole: 'creative',
+    supported: true,
+    supportsPause: false,
+    supportsCancel: true,
+    supportsRetry: true,
+    summary: '支持本地/CLI 脚本润色、可选 MiniMax 海螺生片与版本化 FFmpeg + 剪映双导出（支持取消）'
+  },
+  {
+    agentRole: 'compliance',
+    supported: true,
+    supportsPause: false,
+    supportsCancel: true,
+    supportsRetry: true,
+    summary: '支持产物可读性校验、SHA-256 跨号查重、平台规则初审与可插拔 CLI 审片（支持取消）'
+  },
+  {
+    agentRole: 'channel_tiktok',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: '首版仅支持计划生成、发布审批与人工发布登记，暂不自动操作平台发布'
+  },
+  {
+    agentRole: 'channel_youtube',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: '首版仅支持计划生成、发布审批与人工发布登记，暂不自动操作平台发布'
+  },
+  {
+    agentRole: 'growth_analyst',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: '首版暂未接入自动数据回流执行器，请在周期快照中查看复盘结果'
+  },
+  {
+    agentRole: 'coordinator',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: 'Coordinator 仅负责生成计划预览与任务编排确认，不直接执行交付任务'
+  }
+]
+
+const CAPABILITY_BY_ROLE = new Map<AgentRole, ExecutorCapability>(
+  EXECUTOR_CAPABILITIES.map((cap) => [cap.agentRole, cap])
+)
+
+function nowIso(): string {
+  return new Date().toISOString()
+}
+
+function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliRuntimeId {
+  return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
+
+function appendExecutorLog(logPath: string, line: string): void {
+  try {
+    mkdirSync(dirname(logPath), { recursive: true })
+    appendFileSync(logPath, `[${nowIso()}] ${line}\n`, 'utf-8')
+  } catch {
+    // Ignore transient log write failure
+  }
+}
+
+function dedupeExistingPaths(paths: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const candidate of paths) {
+    if (!candidate) continue
+    const trimmed = candidate.trim()
+    if (!trimmed || !existsSync(trimmed)) continue
+    const key = process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function collectKeyframesFromDir(keyframesDir: string, fallbackPaths: Array<string | null>): string[] {
+  const fromDir: string[] = []
+  if (existsSync(keyframesDir)) {
+    try {
+      const files = readdirSync(keyframesDir)
+        .filter((name) => /\.(jpe?g|png|webp)$/i.test(name))
+        .sort((a, b) => a.localeCompare(b))
+        .map((name) => join(keyframesDir, name))
+      fromDir.push(...files)
+    } catch {
+      // ignore directory listing failure
+    }
+  }
+  return dedupeExistingPaths([...fromDir, ...fallbackPaths]).slice(0, 6)
+}
+
+export function cancelTaskRun(
+  store: AdeStore,
+  runId: string
+): { cancelled: boolean; run: AgentRun | null } {
+  const existing = store.getAgentRun(runId)
+  const wasActive = cancelActiveRun(runId)
+  if (!existing) {
+    return { cancelled: wasActive, run: null }
+  }
+
+  if (wasActive || existing.status === 'running' || existing.status === 'queued') {
+    if (existing.logPath) {
+      appendExecutorLog(existing.logPath, `[cancel] Cancellation requested for run ${runId}`)
+    }
+    if (existing.status !== 'cancelled') {
+      const updated = store.updateAgentRun(runId, {
+        status: 'cancelled',
+        summary: existing.summary ?? '执行已被用户取消',
+        finishedAt: nowIso()
+      })
+      return { cancelled: true, run: updated }
+    }
+    return { cancelled: true, run: existing }
+  }
+
+  return { cancelled: false, run: existing }
+}
+
+function resolveTaskExecutionCost(task: Task, toolName: string): number {
+  if (task.estimatedCostUsd > 0) {
+    return task.estimatedCostUsd
+  }
+  const tool = getToolSpec(toolName)
+  return tool?.estimatedCostUsd ?? 0
+}
+
+function pauseTaskForGuardrail(ctx: {
+  store: AdeStore
+  task: Task
+  run: AgentRun
+  decision: GuardrailDecision
+}): { task: Task; run: AgentRun } {
+  const { store, task, run, decision } = ctx
+  const blockedReason = decision.reason
+  const failedRun = store.updateAgentRun(run.id, {
+    status: 'failed',
+    errorMessage: blockedReason,
+    finishedAt: nowIso()
+  })
+  store.updateTask({
+    taskId: task.id,
+    blockedReason,
+    actor: task.agentRole
+  })
+  const blockedTask = store.transitionTask({
+    taskId: task.id,
+    toStatus: 'needs_you',
+    actor: task.agentRole,
+    reason: blockedReason,
+    summary: blockedReason
+  })
+  return { task: blockedTask, run: failedRun }
+}
+
+export function getExecutorCapabilities(): ExecutorCapability[] {
+  return EXECUTOR_CAPABILITIES.map((cap) => ({ ...cap }))
+}
+
+export function getExecutorCapability(role: AgentRole): ExecutorCapability {
+  const cap = CAPABILITY_BY_ROLE.get(role)
+  if (cap) return { ...cap }
+  return {
+    agentRole: role,
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: '该 Agent 角色暂未接入真实执行器'
+  }
+}
+
+export function isExecutorSupported(role: AgentRole): boolean {
+  return getExecutorCapability(role).supported
+}
+
+function gatherComplianceArtifacts(store: AdeStore, task: Task): Asset[] {
+  const seen = new Map<string, Asset>()
+
+  const add = (asset: Asset | null | undefined): void => {
+    if (asset && !seen.has(asset.id)) {
+      seen.set(asset.id, asset)
+    }
+  }
+
+  if (task.targetArtifactId) {
+    add(store.getAsset(task.targetArtifactId))
+  }
+  for (const a of store.listTaskArtifacts(task.id)) {
+    add(a)
+  }
+
+  if (seen.size === 0 && task.parentTaskId) {
+    const parent = store.getTask(task.parentTaskId)
+    if (parent?.targetArtifactId) {
+      add(store.getAsset(parent.targetArtifactId))
+    }
+    for (const a of store.listTaskArtifacts(task.parentTaskId)) {
+      add(a)
+    }
+  }
+
+  return Array.from(seen.values())
+}
+
+function findCrossScopeDuplicateVideos(
+  store: AdeStore,
+  task: Task,
+  videoArtifacts: Asset[]
+): Array<{ asset: Asset; duplicate: Asset; scopeLabel: string }> {
+  if (videoArtifacts.length === 0) return []
+
+  const hashes = new Set(videoArtifacts.map((a) => a.sha256).filter(Boolean))
+  const ownIds = new Set(videoArtifacts.map((a) => a.id))
+  const findings: Array<{ asset: Asset; duplicate: Asset; scopeLabel: string }> = []
+
+  const allProjects = store.listProjects()
+  for (const proj of allProjects) {
+    const projAssets = store.listAssets(proj.id)
+    for (const candidate of projAssets) {
+      if (candidate.kind !== 'generated_video') continue
+      if (ownIds.has(candidate.id)) continue
+      if (!hashes.has(candidate.sha256)) continue
+
+      // Ignore earlier/other versions belonging to the exact same task or parent task
+      if (
+        candidate.taskId &&
+        (candidate.taskId === task.id || candidate.taskId === task.parentTaskId)
+      ) {
+        continue
+      }
+
+      if (candidate.projectId !== task.projectId) {
+        const matched = videoArtifacts.find((a) => a.sha256 === candidate.sha256)!
+        findings.push({
+          asset: matched,
+          duplicate: candidate,
+          scopeLabel: `项目「${proj.name}」`
+        })
+        continue
+      }
+
+      if (candidate.taskId && task.accountTrackId) {
+        const otherTask = store.getTask(candidate.taskId)
+        if (otherTask?.accountTrackId && otherTask.accountTrackId !== task.accountTrackId) {
+          const otherAcct = store.getAccountTrack(otherTask.accountTrackId)
+          const matched = videoArtifacts.find((a) => a.sha256 === candidate.sha256)!
+          findings.push({
+            asset: matched,
+            duplicate: candidate,
+            scopeLabel: `同项目其他账号「${otherAcct?.name ?? otherTask.accountTrackId}」`
+          })
+        }
+      }
+    }
+  }
+
+  return findings
+}
+
+export async function runTaskExecutor(
+  options: RunTaskExecutorOptions
+): Promise<{ task: Task; run: AgentRun }> {
+  const {
+    store,
+    guardrails,
+    dataDir,
+    taskId,
+    retryOfRunId,
+    triggeredBy = 'user',
+    cliRunnerOverride,
+    mmxGeneratorOverride
+  } = options
+
+  const task = store.getTask(taskId)
+  if (!task) {
+    throw new Error(`任务不存在: ${taskId}`)
+  }
+
+  // 1. Honest capability check: NEVER fabricate progress for unsupported roles
+  const cap = getExecutorCapability(task.agentRole)
+  if (!cap.supported) {
+    throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器：${cap.summary}`)
+  }
+
+  if (task.status === 'cancelled') {
+    throw new Error('已取消的任务不能启动执行器')
+  }
+
+  // One active run per task: concurrent triggers (double-click / duplicated
+  // message) would otherwise run the whole generation flow twice and double-bill.
+  const runningRun = store.listAgentRuns(taskId).find((r) => r.status === 'running')
+  if (runningRun) {
+    throw new Error(`该任务已有执行中的 Run（${runningRun.id}），请等待其完成或先取消后再执行`)
+  }
+
+  // 执行 Agent 的绑定同样按项目解析：项目自设 > 全局默认（界面第 1 波暂不做项目级入口）
+  const binding = store.getRuntimeBinding(task.agentRole, task.projectId)
+  const cliRunner = cliRunnerOverride ?? runStructuredCli
+
+  // 2. Check upstream dependency before running
+  if (task.parentTaskId) {
+    const parent = store.getTask(task.parentTaskId)
+    if (parent && parent.status !== 'done' && parent.status !== 'review') {
+      const blockedReason = '等待上游任务完成'
+      const detail = `等待上游任务完成：「${parent.title}」（当前状态：${parent.status}）`
+
+      const run = store.createAgentRun({
+        taskId: task.id,
+        projectId: task.projectId,
+        agentRole: task.agentRole,
+        runtimeId: binding.runtimeId,
+        modelUsed: binding.modelOverride,
+        triggeredBy,
+        status: 'failed',
+        retryOfRunId: retryOfRunId ?? null
+      })
+      const finishedRun = store.updateAgentRun(run.id, {
+        status: 'failed',
+        errorMessage: detail,
+        finishedAt: nowIso()
+      })
+
+      store.updateTask({
+        taskId: task.id,
+        blockedReason,
+        actor: task.agentRole
+      })
+      const blockedTask = store.transitionTask({
+        taskId: task.id,
+        toStatus: 'needs_you',
+        actor: task.agentRole,
+        reason: blockedReason,
+        summary: detail
+      })
+
+      return { task: blockedTask, run: finishedRun }
+    }
+  }
+
+  const priorStatus = task.status
+  const hasPriorProgress = Boolean(
+    task.targetArtifactId ||
+      store.listTaskArtifacts(task.id).length > 0 ||
+      task.outputSummary ||
+      priorStatus === 'running' ||
+      priorStatus === 'review'
+  )
+
+  // 3. Create real AgentRun, allocate run workspace/log & register active AbortController
+  const initialRun = store.createAgentRun({
+    taskId: task.id,
+    projectId: task.projectId,
+    agentRole: task.agentRole,
+    runtimeId: binding.runtimeId,
+    modelUsed: binding.modelOverride,
+    triggeredBy,
+    status: 'running',
+    retryOfRunId: retryOfRunId ?? null
+  })
+
+  const runWorkDir = join(dataDir, 'runs', initialRun.id)
+  const logPath = join(runWorkDir, 'run.log')
+  mkdirSync(runWorkDir, { recursive: true })
+  appendExecutorLog(
+    logPath,
+    `[executor] start run=${initialRun.id} task=${task.id} role=${task.agentRole} runtime=${binding.runtimeId}${
+      binding.modelOverride ? ` model=${binding.modelOverride}` : ''
+    }`
+  )
+
+  const run = store.updateAgentRun(initialRun.id, { logPath })
+  const controller = registerActiveRun(run.id)
+
+  try {
+    if (task.blockedReason !== null) {
+      store.updateTask({
+        taskId: task.id,
+        blockedReason: null,
+        actor: task.agentRole
+      })
+    }
+    store.db
+      .prepare('UPDATE tasks SET error_message = NULL, updated_at = ? WHERE id = ?')
+      .run(nowIso(), task.id)
+
+    // Inside try: if this transition races a concurrent cancel it must still
+    // converge the run record instead of leaking the active-run entry.
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'running',
+      actor: task.agentRole,
+      reason: retryOfRunId ? `重试执行（原记录 ${retryOfRunId}）` : '启动真实执行器'
+    })
+
+    if (controller.signal.aborted) {
+      throw createAbortError('Run cancelled before execution started')
+    }
+
+    let result: { task: Task; run: AgentRun }
+    if (task.agentRole === 'research') {
+      result = await executeResearchTask({
+        store,
+        guardrails,
+        dataDir,
+        task,
+        run,
+        binding,
+        runWorkDir,
+        logPath,
+        signal: controller.signal,
+        cliRunner
+      })
+    } else if (task.agentRole === 'creative') {
+      result = await executeCreativeTask({
+        store,
+        guardrails,
+        dataDir,
+        task,
+        run,
+        binding,
+        runWorkDir,
+        logPath,
+        signal: controller.signal,
+        cliRunner,
+        mmxGeneratorOverride
+      })
+    } else if (task.agentRole === 'compliance') {
+      result = await executeComplianceTask({
+        store,
+        guardrails,
+        task,
+        run,
+        binding,
+        runWorkDir,
+        logPath,
+        signal: controller.signal,
+        cliRunner
+      })
+    } else {
+      throw new Error(`未实现的执行器角色: ${task.agentRole}`)
+    }
+
+    appendExecutorLog(
+      logPath,
+      `[executor] finished run=${run.id} status=${result.run.status} taskStatus=${result.task.status}`
+    )
+    return result
+  } catch (err) {
+    if (controller.signal.aborted || isAbortError(err)) {
+      appendExecutorLog(logPath, `[executor] cancelled run=${run.id}; reverting task without failure`)
+      const latestRun = store.getAgentRun(run.id)
+      const cancelledRun =
+        latestRun && latestRun.status === 'cancelled'
+          ? latestRun
+          : store.updateAgentRun(run.id, {
+              status: 'cancelled',
+              summary: '执行已被用户取消',
+              finishedAt: nowIso()
+            })
+
+      const revertStatus: TaskStatus = hasPriorProgress ? 'running' : 'todo'
+      const revertedTask = store.transitionTask({
+        taskId: task.id,
+        toStatus: revertStatus,
+        actor: task.agentRole,
+        reason: `执行记录 ${run.id} 已取消，已回退状态并保留历史产物`
+      })
+
+      store.recordActivity({
+        projectId: task.projectId,
+        accountTrackId: task.accountTrackId,
+        taskId: task.id,
+        actor: task.agentRole,
+        action: 'agent_run.cancelled',
+        eventType: 'run_cancelled',
+        decision: 'allowed',
+        reason: `执行记录 ${run.id} 已取消，任务已恢复为 ${revertStatus}`,
+        metadata: {
+          runId: run.id,
+          runtimeId: binding.runtimeId,
+          revertedStatus: revertStatus
+        }
+      })
+
+      return { task: revertedTask, run: cancelledRun }
+    }
+
+    const errMsg = err instanceof Error ? err.message : String(err)
+    appendExecutorLog(logPath, `[executor] failed run=${run.id} error=${errMsg}`)
+    const failedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      errorMessage: errMsg,
+      finishedAt: nowIso()
+    })
+    try {
+      store.transitionTask({
+        taskId: task.id,
+        toStatus: 'failed',
+        actor: task.agentRole,
+        reason: errMsg,
+        summary: errMsg
+      })
+    } catch {
+      // The task may refuse 'failed' (e.g. concurrently cancelled mid-run);
+      // the failed run record above already captures the outcome.
+    }
+    if (!retryOfRunId) {
+      store.db
+        .prepare('UPDATE tasks SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?')
+        .run(nowIso(), task.id)
+    }
+    const failedTask = store.getTask(task.id)!
+    return { task: failedTask, run: failedRun }
+  } finally {
+    unregisterActiveRun(run.id)
+  }
+}
+
+async function executeResearchTask(ctx: {
+  store: AdeStore
+  guardrails: GuardrailEngine
+  dataDir: string
+  task: Task
+  run: AgentRun
+  binding: RuntimeBinding
+  runWorkDir: string
+  logPath: string
+  signal: AbortSignal
+  cliRunner: typeof runStructuredCli
+}): Promise<{ task: Task; run: AgentRun }> {
+  const { store, guardrails, dataDir, task, run, binding, runWorkDir, logPath, signal, cliRunner } =
+    ctx
+
+  const actualRunCost = resolveTaskExecutionCost(task, 'fast_clone_blueprint')
+  const decision = guardrails.check({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    skuId: task.skuId,
+    taskId: task.id,
+    agentRole: 'research',
+    toolName: 'fast_clone_blueprint',
+    estimatedCostUsd: actualRunCost
+  })
+  if (!decision.allowed) {
+    if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
+      return pauseTaskForGuardrail({ store, task, run, decision })
+    }
+    throw new Error(`护栏拦截竞品拆解：${decision.reason}`)
+  }
+
+  let benchmark = task.benchmarkId ? store.getBenchmark(task.benchmarkId) : null
+  if (!benchmark || !benchmark.sourceUrl || !existsSync(benchmark.sourceUrl)) {
+    benchmark =
+      store
+        .listBenchmarks(task.projectId)
+        .find((b) => Boolean(b.sourceUrl && existsSync(b.sourceUrl))) ?? null
+  }
+
+  if (!benchmark) {
+    const blockedReason = '缺少本地竞品视频，请先在素材工坊导入竞品视频'
+    const failedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      errorMessage: blockedReason,
+      finishedAt: nowIso()
+    })
+    store.updateTask({
+      taskId: task.id,
+      blockedReason,
+      actor: 'research'
+    })
+    const blockedTask = store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: 'research',
+      reason: blockedReason,
+      summary: blockedReason
+    })
+    return { task: blockedTask, run: failedRun }
+  }
+
+  const workDir = join(dataDir, 'benchmarks', benchmark.id)
+  const blueprint = await analyzeCompetitorVideo({
+    benchmarkId: benchmark.id,
+    videoPath: benchmark.sourceUrl,
+    cloneMode: benchmark.cloneMode,
+    workDir
+  })
+
+  if (signal.aborted) {
+    throw createAbortError('Research run cancelled after local keyframe extraction')
+  }
+
+  let modelUsed: string | null = binding.modelOverride
+  if (isBrainCliRuntime(binding.runtimeId)) {
+    const keyframesDir = join(workDir, 'keyframes')
+    const keyframePaths = collectKeyframesFromDir(
+      keyframesDir,
+      blueprint.shots.map((s) => s.keyframePath)
+    )
+    const addDirs = dedupeExistingPaths([dirname(benchmark.sourceUrl), keyframesDir])
+    const project = store.getProject(task.projectId)
+    const sku = task.skuId ? store.getSku(task.skuId) : null
+
+    const researchPrompt = [
+      '你是跨境短视频带货 Research Agent（Fast Clone 爆款分镜拆解专家）。',
+      '请结合提供的竞品视频原片（如支持原生看片）与 1fps 关键帧图片，输出结构化分镜增强 JSON。',
+      `项目市场：${project?.market ?? 'SEA'}；类目：${project?.category ?? '未知'}`,
+      sku
+        ? `主推 SKU：${sku.code} ${sku.name}；卖点：${sku.sellingPoints.join('、') || '无'}`
+        : '主推 SKU：未绑定',
+      `竞品视频路径：${benchmark.sourceUrl}`,
+      `视频规格：${blueprint.videoMeta.durationSec}s, ${blueprint.videoMeta.width}x${blueprint.videoMeta.height} @ ${blueprint.videoMeta.fps}fps`,
+      keyframePaths.length > 0 ? `关键帧路径：${keyframePaths.join(', ')}` : '关键帧路径：无',
+      '请保持原有 shotId 列表并丰富每个镜头的 visualDesc、scriptLine、role、slotType（产品特写优先标为 factory_footage_slot）以及 visualLock（mustKeep/mustNot/postOnly）、hookSummary、pacingNotes。',
+      `当前基础分镜草稿：${JSON.stringify(
+        blueprint.shots.map((s) => ({
+          shotId: s.shotId,
+          startSec: s.startSec,
+          endSec: s.endSec,
+          role: s.role,
+          slotType: s.slotType,
+          visualDesc: s.visualDesc,
+          scriptLine: s.scriptLine
+        }))
+      )}`
+    ].join('\n')
+
+    appendExecutorLog(
+      logPath,
+      `[research] invoking CLI runtime=${binding.runtimeId} keyframes=${keyframePaths.length} addDirs=${addDirs.length}`
+    )
+
+    const cliRes = await cliRunner({
+      runtimeId: binding.runtimeId,
+      prompt: researchPrompt,
+      jsonSchema: STORYBOARD_ENRICHMENT_JSON_SCHEMA,
+      zodSchema: StoryboardEnrichmentSchema,
+      workDir: runWorkDir,
+      addDirs,
+      imagePaths: keyframePaths,
+      modelOverride: binding.modelOverride,
+      logPath,
+      signal
+    })
+
+    if (signal.aborted) {
+      throw createAbortError('Research run cancelled after CLI enrichment')
+    }
+
+    const enriched = cliRes.data
+    modelUsed = cliRes.modelUsed ?? binding.modelOverride
+    appendExecutorLog(
+      logPath,
+      `[research] CLI enriched ${enriched.shots.length} shots (model=${modelUsed ?? 'default'})`
+    )
+
+    blueprint.hookSummary = enriched.hookSummary
+    blueprint.pacingNotes = enriched.pacingNotes
+    blueprint.visualLock = {
+      mustKeep:
+        enriched.visualLock.mustKeep.length > 0
+          ? enriched.visualLock.mustKeep
+          : blueprint.visualLock.mustKeep,
+      mustNot:
+        enriched.visualLock.mustNot.length > 0
+          ? enriched.visualLock.mustNot
+          : blueprint.visualLock.mustNot,
+      postOnly:
+        enriched.visualLock.postOnly.length > 0
+          ? enriched.visualLock.postOnly
+          : blueprint.visualLock.postOnly
+    }
+
+    const enrichedById = new Map(enriched.shots.map((s) => [s.shotId.toUpperCase(), s]))
+    blueprint.shots = blueprint.shots.map((shot, idx) => {
+      const matched =
+        enrichedById.get(shot.shotId.toUpperCase()) ??
+        (enriched.shots.length === blueprint.shots.length ? enriched.shots[idx] : undefined)
+      if (!matched) return shot
+      return {
+        ...shot,
+        visualDesc: matched.visualDesc,
+        scriptLine: matched.scriptLine,
+        role: matched.role,
+        slotType: matched.slotType
+      }
+    })
+  }
+
+  if (signal.aborted) {
+    throw createAbortError('Research run cancelled before persisting blueprint')
+  }
+
+  store.updateBenchmarkBlueprint(benchmark.id, blueprint)
+
+  // Register a readable evidence artifact for the research task so research completion & traceability are verifiable
+  const keyframePath =
+    blueprint.shots.find((s) => s.keyframePath && existsSync(s.keyframePath))?.keyframePath ?? null
+  const evidencePath = keyframePath ?? benchmark.sourceUrl
+  const evidenceKind: Asset['kind'] = keyframePath ? 'product_image' : 'raw_footage'
+  const evidenceSha = await computeFileSha256(evidencePath)
+  const blueprintHash = createHash('sha256')
+    .update(JSON.stringify(blueprint))
+    .digest('hex')
+  const evidenceAsset = store.createAsset({
+    projectId: task.projectId,
+    skuId: task.skuId,
+    taskId: task.id,
+    runId: run.id,
+    versionNo: store.getNextAssetVersion(task.id, benchmark.id),
+    inputHash: blueprintHash,
+    outputLabel: '竞品拆解分镜蓝图与抽帧证据',
+    verificationStatus: 'verified',
+    kind: evidenceKind,
+    filePath: evidencePath,
+    sha256: evidenceSha,
+    durationMs: Math.round((blueprint.videoMeta.durationSec || 0) * 1000) || null,
+    metadataJson: JSON.stringify({
+      benchmarkId: benchmark.id,
+      shotsCount: blueprint.shots.length,
+      cloneMode: blueprint.mode,
+      runtimeId: binding.runtimeId,
+      modelUsed
+    })
+  })
+
+  store.updateTask({
+    taskId: task.id,
+    benchmarkId: benchmark.id,
+    targetArtifactId: evidenceAsset.id,
+    blockedReason: null,
+    actor: 'research'
+  })
+
+  const factorySlots = blueprint.shots.filter((s) => s.slotType === 'factory_footage_slot').length
+  const engineTag = isBrainCliRuntime(binding.runtimeId)
+    ? `（引擎：${binding.runtimeId}${modelUsed ? ` / ${modelUsed}` : ''}）`
+    : ''
+  const summary = `已完成竞品视频「${benchmark.title}」拆解${engineTag}：共 ${blueprint.shots.length} 镜（含 ${factorySlots} 个工厂实拍槽位）`
+
+  if (actualRunCost > 0) {
+    store.recordCost({
+      projectId: task.projectId,
+      skuId: task.skuId,
+      accountTrackId: task.accountTrackId,
+      taskId: task.id,
+      provider: 'ade_executor',
+      model: task.agentRole,
+      amountUsd: actualRunCost
+    })
+  }
+
+  const finalRun = store.updateAgentRun(run.id, {
+    status: 'succeeded',
+    modelUsed,
+    inputVersion: benchmark.id,
+    summary,
+    artifactIds: [evidenceAsset.id],
+    costUsd: actualRunCost,
+    finishedAt: nowIso()
+  })
+  const finalTask = store.transitionTask({
+    taskId: task.id,
+    toStatus: 'done',
+    actor: 'research',
+    reason: summary,
+    summary
+  })
+
+  return { task: finalTask, run: finalRun }
+}
+
+async function executeCreativeTask(ctx: {
+  store: AdeStore
+  guardrails: GuardrailEngine
+  dataDir: string
+  task: Task
+  run: AgentRun
+  binding: RuntimeBinding
+  runWorkDir: string
+  logPath: string
+  signal: AbortSignal
+  cliRunner: typeof runStructuredCli
+  mmxGeneratorOverride?: typeof generateVideoWithMmx
+}): Promise<{ task: Task; run: AgentRun }> {
+  const {
+    store,
+    guardrails,
+    dataDir,
+    task,
+    run,
+    binding,
+    runWorkDir,
+    logPath,
+    signal,
+    cliRunner,
+    mmxGeneratorOverride
+  } = ctx
+
+  const actualRunCost = resolveTaskExecutionCost(task, 'export_jianying_and_ffmpeg')
+  const decision = guardrails.check({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    skuId: task.skuId,
+    taskId: task.id,
+    agentRole: 'creative',
+    toolName: 'export_jianying_and_ffmpeg',
+    estimatedCostUsd: actualRunCost
+  })
+  if (!decision.allowed) {
+    if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
+      return pauseTaskForGuardrail({ store, task, run, decision })
+    }
+    throw new Error(`护栏拦截复刻导出：${decision.reason}`)
+  }
+
+  let benchmark = task.benchmarkId ? store.getBenchmark(task.benchmarkId) : null
+  if (!benchmark || !benchmark.blueprintJson) {
+    benchmark =
+      store.listBenchmarks(task.projectId).find((b) => Boolean(b.blueprintJson)) ?? null
+  }
+
+  if (!benchmark || !benchmark.blueprintJson) {
+    const blockedReason = '缺少竞品分镜蓝图，请先在素材工坊完成拆解或关联蓝图'
+    const failedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      errorMessage: blockedReason,
+      finishedAt: nowIso()
+    })
+    store.updateTask({
+      taskId: task.id,
+      blockedReason,
+      actor: 'creative'
+    })
+    const blockedTask = store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: 'creative',
+      reason: blockedReason,
+      summary: blockedReason
+    })
+    return { task: blockedTask, run: failedRun }
+  }
+
+  let modelUsed: string | null = binding.modelOverride
+  if (isBrainCliRuntime(binding.runtimeId)) {
+    // Stored blueprint JSON is external input (IPC casts, no shape validation
+    // on write) — fail with a clear error instead of a TypeError deep in the run.
+    let blueprint: StoryboardBlueprint
+    try {
+      blueprint = JSON.parse(benchmark.blueprintJson) as StoryboardBlueprint
+      if (!blueprint || !Array.isArray(blueprint.shots)) {
+        throw new Error('blueprint.shots 缺失或不是数组')
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      throw new Error(`任务关联的竞品蓝图数据损坏（benchmark ${benchmark.id}）：${reason}`)
+    }
+    const project = store.getProject(task.projectId)
+    const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+    const sku = task.skuId ? store.getSku(task.skuId) : null
+    const keyframePaths = dedupeExistingPaths(blueprint.shots.map((s) => s.keyframePath)).slice(0, 6)
+    const addDirs = dedupeExistingPaths(keyframePaths.map((p) => dirname(p)))
+
+    const creativePrompt = [
+      '你是跨境短视频带货 Creative Agent，负责针对目标市场与账号阶段润色分镜口播文案 (scriptLine) 与画面描述 (visualDesc)。',
+      `项目市场：${project?.market ?? 'SEA'}；类目：${project?.category ?? '未知'}`,
+      account
+        ? `目标账号：${account.name}（平台：${account.platform}，阶段：${account.stage}）`
+        : '目标账号：通用带货账号',
+      account?.stage === 'warmup'
+        ? '重要合规约束：账号处于 warmup 养号阶段，严禁出现任何小黄车/挂车/购买链接引导！'
+        : sku
+          ? `主推 SKU：${sku.code} ${sku.name}；核心卖点：${sku.sellingPoints.join('、') || '突出实物体验与性价比'}`
+          : '请保持高完播带货节奏与自然口语风格。',
+      `任务要求：${task.title} — ${task.description}`,
+      `当前分镜：${JSON.stringify(
+        blueprint.shots.map((s) => ({
+          shotId: s.shotId,
+          role: s.role,
+          slotType: s.slotType,
+          durationSec: s.durationSec,
+          visualDesc: s.visualDesc,
+          scriptLine: s.scriptLine
+        }))
+      )}`
+    ].join('\n')
+
+    appendExecutorLog(
+      logPath,
+      `[creative] invoking CLI runtime=${binding.runtimeId} to polish ${blueprint.shots.length} shots`
+    )
+
+    const cliRes = await cliRunner({
+      runtimeId: binding.runtimeId,
+      prompt: creativePrompt,
+      jsonSchema: CREATIVE_SCRIPT_POLISH_JSON_SCHEMA,
+      zodSchema: CreativeScriptPolishSchema,
+      workDir: runWorkDir,
+      addDirs,
+      imagePaths: keyframePaths,
+      modelOverride: binding.modelOverride,
+      logPath,
+      signal
+    })
+
+    if (signal.aborted) {
+      throw createAbortError('Creative run cancelled after script polishing')
+    }
+
+    modelUsed = cliRes.modelUsed ?? binding.modelOverride
+    const polishedById = new Map(cliRes.data.shots.map((s) => [s.shotId.toUpperCase(), s]))
+    const updatedBlueprint: StoryboardBlueprint = {
+      ...blueprint,
+      hookSummary: cliRes.data.hookSummary.trim() || blueprint.hookSummary,
+      shots: blueprint.shots.map((shot, idx) => {
+        const matched =
+          polishedById.get(shot.shotId.toUpperCase()) ??
+          (cliRes.data.shots.length === blueprint.shots.length ? cliRes.data.shots[idx] : undefined)
+        if (!matched) return shot
+        return {
+          ...shot,
+          visualDesc: matched.visualDesc,
+          scriptLine: matched.scriptLine
+        }
+      })
+    }
+
+    benchmark = store.updateBenchmarkBlueprint(benchmark.id, updatedBlueprint)
+    appendExecutorLog(
+      logPath,
+      `[creative] updated benchmark ${benchmark.id} blueprint with polished script (model=${modelUsed ?? 'default'})`
+    )
+  }
+
+  if (signal.aborted) {
+    throw createAbortError('Creative run cancelled before replication export')
+  }
+
+  const blueprintHash = createHash('sha256')
+    .update(benchmark.blueprintJson ?? '')
+    .digest('hex')
+    .slice(0, 12)
+  const inputVersion = `${benchmark.id}:${blueprintHash}`
+
+  const result = await runFastCloneReplication({
+    store,
+    guardrails,
+    dataDir,
+    input: {
+      projectId: task.projectId,
+      benchmarkId: benchmark.id,
+      taskId: task.id,
+      runId: run.id,
+      skuId: task.skuId,
+      accountTrackId: task.accountTrackId,
+      exportTarget: 'both',
+      enableAiMediaGen: binding.enableAiMediaGen,
+      mediaRuntimeId: binding.mediaRuntimeId
+    },
+    skipGuardrailCheck: true,
+    recordCost: false,
+    signal,
+    logPath,
+    mmxGeneratorOverride
+  })
+
+  if (signal.aborted) {
+    throw createAbortError('Creative run cancelled before finalizing task')
+  }
+
+  let primaryArtifactId: string | null = null
+  for (const assetId of result.assetIds) {
+    const asset = store.getAsset(assetId)
+    if (asset?.kind === 'generated_video') {
+      primaryArtifactId = asset.id
+      break
+    }
+  }
+  if (!primaryArtifactId && result.assetIds.length > 0) {
+    primaryArtifactId = result.assetIds[0]
+  }
+
+  store.updateTask({
+    taskId: task.id,
+    benchmarkId: benchmark.id,
+    targetArtifactId: primaryArtifactId,
+    blockedReason: null,
+    actor: 'creative'
+  })
+
+  if (actualRunCost > 0) {
+    store.recordCost({
+      projectId: task.projectId,
+      skuId: task.skuId,
+      accountTrackId: task.accountTrackId,
+      taskId: task.id,
+      provider: 'ade_executor',
+      model: task.agentRole,
+      amountUsd: actualRunCost
+    })
+  }
+
+  const summary = `已生成 v${result.versionNo} 成片与草稿（${result.outputLabel}，渲染 ${result.shotsRendered} 镜，产物 ${result.assetIds.length} 项），待人工验收`
+
+  const finalRun = store.updateAgentRun(run.id, {
+    status: 'succeeded',
+    modelUsed,
+    inputVersion,
+    summary,
+    artifactIds: result.assetIds,
+    costUsd: actualRunCost,
+    finishedAt: nowIso()
+  })
+
+  const finalTask = store.transitionTask({
+    taskId: task.id,
+    toStatus: 'review',
+    actor: 'creative',
+    reason: summary,
+    summary
+  })
+
+  return { task: finalTask, run: finalRun }
+}
+
+async function executeComplianceTask(ctx: {
+  store: AdeStore
+  guardrails: GuardrailEngine
+  task: Task
+  run: AgentRun
+  binding: RuntimeBinding
+  runWorkDir: string
+  logPath: string
+  signal: AbortSignal
+  cliRunner: typeof runStructuredCli
+}): Promise<{ task: Task; run: AgentRun }> {
+  const { store, guardrails, task, run, binding, runWorkDir, logPath, signal, cliRunner } = ctx
+
+  const actualRunCost = resolveTaskExecutionCost(task, 'compliance_dedup_hash')
+  const decision = guardrails.check({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    skuId: task.skuId,
+    taskId: task.id,
+    agentRole: 'compliance',
+    toolName: 'compliance_dedup_hash',
+    estimatedCostUsd: actualRunCost
+  })
+  if (!decision.allowed) {
+    if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
+      return pauseTaskForGuardrail({ store, task, run, decision })
+    }
+    throw new Error(`护栏拦截合规复核：${decision.reason}`)
+  }
+
+  const artifacts = gatherComplianceArtifacts(store, task)
+  const issues: string[] = []
+  const notes: string[] = []
+
+  if (artifacts.length === 0) {
+    issues.push('未找到待复核的关联产物，请先生成成片或为任务关联产物')
+  }
+
+  for (const artifact of artifacts) {
+    if (!existsSync(artifact.filePath)) {
+      issues.push(`产物路径不存在（${artifact.kind}）：${artifact.filePath}`)
+      continue
+    }
+    const stat = statSync(artifact.filePath)
+    if (stat.isFile() && stat.size <= 0) {
+      issues.push(`产物文件为空（0 字节）：${artifact.filePath}`)
+    } else if (stat.isDirectory()) {
+      const entries = readdirSync(artifact.filePath)
+      if (entries.length === 0) {
+        issues.push(`产物目录为空：${artifact.filePath}`)
+      }
+    }
+  }
+
+  const videoArtifacts = artifacts.filter((a) => a.kind === 'generated_video')
+  const duplicates = findCrossScopeDuplicateVideos(store, task, videoArtifacts)
+  for (const dup of duplicates) {
+    issues.push(
+      `SHA-256 跨号/跨项目查重冲突（${dup.asset.sha256.slice(0, 12)}... 与 ${dup.scopeLabel} 重复），请重新生成差异化变体`
+    )
+  }
+
+  const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+  const project = store.getProject(task.projectId)
+
+  if (account?.stage === 'warmup') {
+    if (task.skuId !== null) {
+      issues.push(`账号「${account.name}」处于 warmup 养号阶段，禁止关联挂车 SKU`)
+    }
+    if (task.publishCopy && /小黄车|挂车|购物车|shop\s*link/i.test(task.publishCopy)) {
+      issues.push(`账号「${account.name}」处于 warmup 养号阶段，发布文案不得包含挂车导购引导`)
+    }
+  }
+
+  const isToyCategory = Boolean(
+    project && /玩具|潮玩|解压|toy|fidget/i.test(`${project.category} ${task.title}`)
+  )
+  if (account?.platform === 'youtube_shorts' && isToyCategory) {
+    notes.push('YouTube 玩具类目须声明非儿童向（selfDeclaredMadeForKids=false）并保留成人解压定位')
+    if (task.publishCopy && /made for kids|儿童专属|宝宝玩具/i.test(task.publishCopy)) {
+      issues.push('YouTube 玩具类目文案触发儿童向风险，请移除儿童向表述并确认非儿童向声明')
+    }
+  }
+
+  if (signal.aborted) {
+    throw createAbortError('Compliance run cancelled after deterministic checks')
+  }
+
+  let modelUsed: string | null = binding.modelOverride
+  const readableArtifacts = artifacts.filter((a) => existsSync(a.filePath))
+  if (isBrainCliRuntime(binding.runtimeId) && readableArtifacts.length > 0) {
+    const auditFramesDir = join(runWorkDir, 'audit_frames')
+    const extractedFrames: string[] = []
+    const primaryVideo = videoArtifacts.find((v) => existsSync(v.filePath))
+    if (primaryVideo) {
+      try {
+        const frames = await extractKeyframes1fps(primaryVideo.filePath, auditFramesDir, 4)
+        extractedFrames.push(...frames)
+      } catch {
+        // Non-decodable/mock fixture files safely skip frame extraction
+      }
+    }
+
+    const imageArtifacts = readableArtifacts
+      .filter((a) => a.kind === 'product_image')
+      .map((a) => a.filePath)
+    const imagePaths = dedupeExistingPaths([...extractedFrames, ...imageArtifacts]).slice(0, 6)
+    const addDirs = dedupeExistingPaths([
+      ...readableArtifacts.map((a) => (statSync(a.filePath).isDirectory() ? a.filePath : dirname(a.filePath))),
+      extractedFrames.length > 0 ? auditFramesDir : null
+    ])
+
+    const compliancePrompt = [
+      '你是跨境电商短视频 Compliance 终审 Agent。请审查以下待发布产物、文案与账号阶段约束，返回结构化 JSON 审片结论。',
+      `项目：${project?.name ?? task.projectId}（市场：${project?.market ?? 'SEA'}，类目：${project?.category ?? '未知'}）`,
+      account
+        ? `目标账号：${account.name}（平台：${account.platform}，阶段：${account.stage}）`
+        : '目标账号：未绑定',
+      `任务标题：${task.title}`,
+      `发布文案：${task.publishCopy ?? '（空）'}`,
+      `关联产物路径：${readableArtifacts.map((a) => `${a.kind}:${a.filePath}`).join(' ; ')}`,
+      `前置规则校验已发现问题：${issues.length > 0 ? issues.join('；') : '无'}`,
+      '请检查：1) 是否存在竞品水印/黑边/违禁夸大表达；2) 实物一致性与前3秒钩子质量（hookScore 0-100）；3) 是否符合账号阶段与平台合规要求。'
+    ].join('\n')
+
+    appendExecutorLog(
+      logPath,
+      `[compliance] invoking CLI runtime=${binding.runtimeId} artifacts=${readableArtifacts.length} frames=${imagePaths.length}`
+    )
+
+    const cliRes = await cliRunner({
+      runtimeId: binding.runtimeId,
+      prompt: compliancePrompt,
+      jsonSchema: COMPLIANCE_AUDIT_JSON_SCHEMA,
+      zodSchema: ComplianceAuditSchema,
+      workDir: runWorkDir,
+      addDirs,
+      imagePaths,
+      modelOverride: binding.modelOverride,
+      logPath,
+      signal
+    })
+
+    if (signal.aborted) {
+      throw createAbortError('Compliance run cancelled after CLI audit')
+    }
+
+    const audit = cliRes.data
+    modelUsed = cliRes.modelUsed ?? binding.modelOverride
+    appendExecutorLog(
+      logPath,
+      `[compliance] CLI audit passed=${audit.passed} hookScore=${audit.hookScore} issues=${audit.issues.length} (model=${modelUsed ?? 'default'})`
+    )
+
+    if (!audit.passed) {
+      if (audit.issues.length > 0) {
+        issues.push(...audit.issues)
+      } else {
+        issues.push(`AI 审片未通过（${binding.runtimeId}）：${audit.summary}`)
+      }
+    } else {
+      notes.push(
+        `AI 审片通过（${binding.runtimeId}${modelUsed ? `/${modelUsed}` : ''}，钩子评分 ${audit.hookScore}/100）：${audit.summary}`
+      )
+      if (audit.issues.length > 0) {
+        notes.push(`AI 建议关注：${audit.issues.join('、')}`)
+      }
+    }
+  }
+
+  const artifactIds = artifacts.map((a) => a.id)
+
+  if (issues.length > 0) {
+    const errMsg = issues.join('；')
+    const failedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      modelUsed,
+      errorMessage: errMsg,
+      artifactIds,
+      finishedAt: nowIso()
+    })
+    store.updateTask({
+      taskId: task.id,
+      blockedReason: errMsg,
+      actor: 'compliance'
+    })
+    store.db
+      .prepare('UPDATE tasks SET error_message = ?, updated_at = ? WHERE id = ?')
+      .run(errMsg, nowIso(), task.id)
+    const blockedTask = store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: 'compliance',
+      reason: errMsg,
+      summary: errMsg
+    })
+    return { task: blockedTask, run: failedRun }
+  }
+
+  // Link primary artifact if compliance task didn't already reference one directly
+  if (!task.targetArtifactId && videoArtifacts.length > 0) {
+    store.updateTask({
+      taskId: task.id,
+      targetArtifactId: videoArtifacts[0].id,
+      blockedReason: null,
+      actor: 'compliance'
+    })
+  } else if (task.blockedReason !== null) {
+    store.updateTask({
+      taskId: task.id,
+      blockedReason: null,
+      actor: 'compliance'
+    })
+  }
+
+  if (actualRunCost > 0) {
+    store.recordCost({
+      projectId: task.projectId,
+      skuId: task.skuId,
+      accountTrackId: task.accountTrackId,
+      taskId: task.id,
+      provider: 'ade_executor',
+      model: task.agentRole,
+      amountUsd: actualRunCost
+    })
+  }
+
+  const summary = [
+    `合规初审通过：已核验 ${artifacts.length} 项产物可读性、SHA-256 跨号防同质及平台基础规则`,
+    ...notes.map((n) => `注：${n}`)
+  ].join('；')
+
+  const finalRun = store.updateAgentRun(run.id, {
+    status: 'succeeded',
+    modelUsed,
+    summary,
+    artifactIds,
+    costUsd: actualRunCost,
+    finishedAt: nowIso()
+  })
+
+  const finalTask = store.transitionTask({
+    taskId: task.id,
+    toStatus: 'review',
+    actor: 'compliance',
+    reason: summary,
+    summary
+  })
+
+  return { task: finalTask, run: finalRun }
+}

@@ -1,0 +1,1027 @@
+import { create } from 'zustand'
+import type {
+  AccountStage,
+  AccountTrack,
+  AgentRole,
+  AgentRun,
+  AnalyzeBenchmarkInput,
+  Approval,
+  Asset,
+  AuditLog,
+  Benchmark,
+  BrowserViewState,
+  CloneRunResult,
+  CreateAccountTrackInput,
+  CreateProjectInput,
+  CreateSkuInput,
+  ExecutorCapability,
+  ImportAssetInput,
+  Project,
+  PublishRecord,
+  RegisterPublishInput,
+  ReviewTaskInput,
+  RunReplicationInput,
+  RuntimeBinding,
+  RuntimeInfo,
+  RuntimeProviderId,
+  RuntimeTestResult,
+  SetRuntimeBindingInput,
+  SkillMeta,
+  Sku,
+  StoryboardBlueprint,
+  Task,
+  ToolSpec,
+  TransitionTaskInput,
+  UpdateTaskInput,
+  WorkbenchSummary
+} from '@shared/contracts'
+
+// 中栏视图：对话（默认）、看板 或 待你处理
+export type CenterView = 'chat' | 'board' | 'needs-you'
+
+// 右栏面板内容：素材工坊、账号浏览器、目标与考核（OKR）或 Bot 设置；null 表示右栏收起
+export type RightPanelView = 'studio' | 'browser' | 'okr' | 'bot'
+
+// 设置弹窗的页签（与 components/SettingsModal.tsx 保持一致，由它 re-export）
+export type SettingsTab = 'engine' | 'secrets' | 'diagnostics'
+
+export interface UtilityHealth {
+  ok: boolean
+  pid: number
+  dbPath: string
+  skillsCount: number
+}
+
+interface AdeState {
+  // Shell navigation & overlays
+  centerView: CenterView
+  rightPanel: RightPanelView | null
+  settingsOpen: boolean
+  settingsTab: SettingsTab
+  selectedTaskId: string | null
+
+  // Domain entities
+  projects: Project[]
+  selectedProjectId: string | null
+  skus: Sku[]
+  assets: Asset[]
+  benchmarks: Benchmark[]
+  selectedBenchmarkId: string | null
+  lastCloneResult: CloneRunResult | null
+  replicationBusy: boolean
+  analyzingBusy: boolean
+  accounts: AccountTrack[]
+  selectedAccountId: string | null
+  tasks: Task[]
+  publishRecords: PublishRecord[]
+  approvals: Approval[]
+  workbench: WorkbenchSummary | null
+  executorCapabilities: ExecutorCapability[]
+  runtimes: RuntimeInfo[]
+  /** 所选项目实际生效的绑定（项目自设 > 全局默认）；未选项目时等于全局默认 */
+  runtimeBindings: RuntimeBinding[]
+  /** 设置 → 执行引擎 读写与展示的全局默认绑定（不随项目变化） */
+  globalRuntimeBindings: RuntimeBinding[]
+  detectingRuntimes: boolean
+  testingRuntimeId: RuntimeProviderId | null
+  runtimeTestResults: Record<string, RuntimeTestResult>
+  skills: SkillMeta[]
+  tools: ToolSpec[]
+  auditLogs: AuditLog[]
+  browserState: BrowserViewState | null
+  utilityHealth: UtilityHealth | null
+
+  // Task execution
+  taskRunsByTaskId: Record<string, AgentRun[]>
+  runningTaskIds: Record<string, boolean>
+
+  // UI feedback
+  loading: boolean
+  error: string | null
+  notice: string | null
+
+  // Core lifecycle actions
+  bootstrap: () => Promise<void>
+  loadProjectData: (projectId: string) => Promise<void>
+  selectProject: (id: string) => Promise<void>
+  createProject: (input: CreateProjectInput) => Promise<Project | null>
+  createSku: (input: CreateSkuInput) => Promise<Sku | null>
+  importAsset: (input: ImportAssetInput) => Promise<Asset | null>
+  analyzeBenchmark: (
+    input: AnalyzeBenchmarkInput
+  ) => Promise<{ benchmark: Benchmark; blueprint: StoryboardBlueprint } | null>
+  selectBenchmark: (id: string | null) => void
+  updateBlueprint: (
+    benchmarkId: string,
+    blueprint: StoryboardBlueprint
+  ) => Promise<Benchmark | null>
+  runReplication: (input: RunReplicationInput) => Promise<CloneRunResult | null>
+  createAccount: (input: CreateAccountTrackInput) => Promise<AccountTrack | null>
+  selectAccount: (id: string) => Promise<void>
+  updateAccountStage: (id: string, stage: AccountStage, note?: string) => Promise<void>
+  updateAccountProxy: (id: string, proxyUrl: string | null) => Promise<void>
+
+  // Navigation & overlay actions
+  setCenterView: (view: CenterView) => void
+  setPrimaryView: (view: RightPanelView) => void
+  closeRightPanel: () => void
+  setSettingsOpen: (open: boolean) => void
+  /** 打开设置弹窗；传页签时直接停在那一页（如「执行引擎」） */
+  openSettings: (tab?: SettingsTab) => void
+  setSettingsTab: (tab: SettingsTab) => void
+  selectTask: (taskId: string | null) => void
+
+  // Task, execution & review actions
+  updateTask: (input: UpdateTaskInput) => Promise<Task | null>
+  transitionTask: (input: TransitionTaskInput) => Promise<Task | null>
+  reviewTask: (input: ReviewTaskInput) => Promise<Task | null>
+  runTaskExecutor: (
+    taskId: string,
+    options?: { retryOfRunId?: string; triggeredBy?: string }
+  ) => Promise<{ task: Task; run: AgentRun } | null>
+  cancelTaskRun: (
+    runId: string,
+    taskId: string
+  ) => Promise<{ cancelled: boolean; run: AgentRun | null } | null>
+  getRunLog: (
+    runId: string
+  ) => Promise<{ runId: string; log: string; logPath: string | null }>
+  loadTaskRuns: (taskId: string) => Promise<AgentRun[]>
+
+  // Runtime detection & binding actions
+  detectRuntimes: () => Promise<RuntimeInfo[]>
+  /** 加载「实际生效」的绑定：带项目取该项目生效值，不带取全局默认 */
+  loadRuntimeBindings: (projectId?: string) => Promise<RuntimeBinding[]>
+  /** 加载设置页用的全局默认绑定（等价于不带参数的 getBindings） */
+  loadGlobalRuntimeBindings: () => Promise<RuntimeBinding[]>
+  /**
+   * 保存绑定：input.projectId 传入时写该项目自设，不传改全局默认。
+   * options.quiet 为 true 时不弹全局提示条（对话内的切换器用它，面板自己给反馈）。
+   */
+  setRuntimeBinding: (
+    input: SetRuntimeBindingInput,
+    options?: { quiet?: boolean }
+  ) => Promise<RuntimeBinding | null>
+  /** 删除某项目的自设绑定，回到沿用全局默认；成功后重新加载生效绑定 */
+  clearProjectRuntimeBinding: (
+    projectId: string,
+    agentRole: AgentRole
+  ) => Promise<RuntimeBinding | null>
+  testRuntime: (runtimeId: RuntimeProviderId) => Promise<RuntimeTestResult | null>
+
+  // Publish & approval actions
+  requestPublishApproval: (taskId: string, actor?: string) => Promise<Approval | null>
+  registerPublish: (
+    input: RegisterPublishInput
+  ) => Promise<{ record: PublishRecord; deduplicated: boolean } | null>
+  resolveApproval: (
+    id: string,
+    status: 'approved' | 'rejected',
+    note?: string
+  ) => Promise<void>
+
+  // Refresh & feedback actions
+  refreshWorkbench: () => Promise<void>
+  refreshAudit: (taskId?: string) => Promise<void>
+  clearError: () => void
+  clearNotice: () => void
+}
+
+let browserStateUnsubscribe: (() => void) | null = null
+let projectLoadSeq = 0
+// 绑定加载的序号：项目快速切换时只让最后一次加载落地，避免旧项目的生效绑定回写
+let bindingLoadSeq = 0
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message
+  if (typeof err === 'string') return err
+  return '发生未知错误'
+}
+
+export const useAdeStore = create<AdeState>((set, get) => {
+  // Monotonic sequence for full project refreshes: only the most recently
+  // invoked sync may land. Without this, an out-of-order response from a
+  // superseded call permanently overwrites fresher tasks/approvals state.
+  let projectSyncSeq = 0
+
+  const syncProjectOperationalData = async (projectId: string) => {
+    const seq = ++projectSyncSeq
+    const [tasks, publishRecords, approvals, workbench, accounts, assets, auditLogs] =
+      await Promise.all([
+        window.ade.tasks.list(projectId),
+        window.ade.publish.list(projectId),
+        window.ade.approvals.list(projectId),
+        window.ade.workbench.summary(projectId),
+        window.ade.accounts.list(projectId),
+        window.ade.assets.list(projectId),
+        window.ade.audit.list(projectId, 80)
+      ])
+
+    // Race-safe guards: never overwrite state if user switched to another
+    // project, and never let a stale response from a superseded sync land.
+    if (get().selectedProjectId !== projectId) return
+    if (seq !== projectSyncSeq) return
+
+    set({
+      tasks,
+      publishRecords,
+      approvals,
+      workbench,
+      accounts,
+      assets,
+      auditLogs
+    })
+  }
+
+  return {
+    centerView: 'chat',
+    rightPanel: null,
+    settingsOpen: false,
+    settingsTab: 'engine',
+    selectedTaskId: null,
+
+    projects: [],
+    selectedProjectId: null,
+    skus: [],
+    assets: [],
+    benchmarks: [],
+    selectedBenchmarkId: null,
+    lastCloneResult: null,
+    replicationBusy: false,
+    analyzingBusy: false,
+    accounts: [],
+    selectedAccountId: null,
+    tasks: [],
+    publishRecords: [],
+    approvals: [],
+    workbench: null,
+    executorCapabilities: [],
+    runtimes: [],
+    runtimeBindings: [],
+    globalRuntimeBindings: [],
+    detectingRuntimes: false,
+    testingRuntimeId: null,
+    runtimeTestResults: {},
+    skills: [],
+    tools: [],
+    auditLogs: [],
+    browserState: null,
+    utilityHealth: null,
+
+    taskRunsByTaskId: {},
+    runningTaskIds: {},
+
+    loading: false,
+    error: null,
+    notice: null,
+
+    bootstrap: async () => {
+      set({ loading: true, error: null })
+      try {
+        if (!browserStateUnsubscribe) {
+          browserStateUnsubscribe = window.ade.browser.onStateChange((nextState) => {
+            const currentAccountId = get().selectedAccountId
+            if (currentAccountId && nextState.accountTrackId === currentAccountId) {
+              set({ browserState: nextState })
+            }
+          })
+        }
+
+        const [
+          health,
+          projects,
+          skills,
+          tools,
+          executorCapabilities,
+          runtimes,
+          globalRuntimeBindings
+        ] = await Promise.all([
+          window.ade.utility.health().catch(() => null),
+          window.ade.projects.list(),
+          window.ade.skills.list(),
+          window.ade.tools.list(),
+          window.ade.executor.capabilities().catch(() => []),
+          window.ade.runtimes?.detect().catch(() => [] as RuntimeInfo[]) ??
+            Promise.resolve([] as RuntimeInfo[]),
+          window.ade.runtimes?.getBindings().catch(() => [] as RuntimeBinding[]) ??
+            Promise.resolve([] as RuntimeBinding[])
+        ])
+
+        const activeProjectId = get().selectedProjectId ?? projects[0]?.id ?? null
+
+        set({
+          utilityHealth: health,
+          projects,
+          skills,
+          tools,
+          executorCapabilities,
+          runtimes,
+          globalRuntimeBindings,
+          // 还没选中项目时，生效绑定就是全局默认；选中项目后由 loadProjectData 重新加载
+          runtimeBindings: globalRuntimeBindings,
+          selectedProjectId: activeProjectId
+        })
+
+        if (activeProjectId) {
+          await get().loadProjectData(activeProjectId)
+        } else {
+          const auditLogs = await window.ade.audit.list(undefined, 80)
+          set({ auditLogs, loading: false })
+        }
+      } catch (err) {
+        set({ error: extractErrorMessage(err), loading: false })
+      }
+    },
+
+    loadProjectData: async (projectId: string) => {
+      const seq = ++projectLoadSeq
+      const isProjectSwitch = get().selectedProjectId !== projectId
+
+      set({
+        selectedProjectId: projectId,
+        loading: true,
+        error: null,
+        ...(isProjectSwitch
+          ? {
+              selectedTaskId: null,
+              skus: [],
+              assets: [],
+              benchmarks: [],
+              selectedBenchmarkId: null,
+              lastCloneResult: null,
+              accounts: [],
+              selectedAccountId: null,
+              tasks: [],
+              publishRecords: [],
+              approvals: [],
+              workbench: null,
+              auditLogs: [],
+              browserState: null,
+              taskRunsByTaskId: {}
+            }
+          : {})
+      })
+
+      try {
+        // 执行引擎绑定跟随所选项目重新加载：应用启动与项目切换都会走到这里。
+        // 内部有序号防乱序，失败只报错不阻塞项目数据加载，所以先行发出。
+        void get().loadRuntimeBindings(projectId)
+
+        const [
+          skus,
+          assets,
+          benchmarks,
+          accounts,
+          tasks,
+          publishRecords,
+          approvals,
+          workbench,
+          auditLogs
+        ] = await Promise.all([
+          window.ade.skus.list(projectId),
+          window.ade.assets.list(projectId),
+          window.ade.benchmarks.list(projectId),
+          window.ade.accounts.list(projectId),
+          window.ade.tasks.list(projectId),
+          window.ade.publish.list(projectId),
+          window.ade.approvals.list(projectId),
+          window.ade.workbench.summary(projectId),
+          window.ade.audit.list(projectId, 80)
+        ])
+
+        // Discard stale responses if another project switch occurred
+        if (seq !== projectLoadSeq || get().selectedProjectId !== projectId) {
+          return
+        }
+
+        const prevSelectedAccount = get().selectedAccountId
+        const nextAccountId =
+          accounts.find((a) => a.id === prevSelectedAccount)?.id ?? accounts[0]?.id ?? null
+
+        const prevSelectedBenchmark = get().selectedBenchmarkId
+        const nextBenchmarkId =
+          benchmarks.find((b) => b.id === prevSelectedBenchmark)?.id ??
+          benchmarks[0]?.id ??
+          null
+
+        const prevCloneResult = get().lastCloneResult
+        const nextCloneResult =
+          prevCloneResult && benchmarks.some((b) => b.id === prevCloneResult.benchmarkId)
+            ? prevCloneResult
+            : null
+
+        const prevSelectedTaskId = get().selectedTaskId
+        const nextSelectedTaskId =
+          prevSelectedTaskId && tasks.some((t) => t.id === prevSelectedTaskId)
+            ? prevSelectedTaskId
+            : null
+
+        let browserState: BrowserViewState | null = null
+        if (nextAccountId) {
+          browserState = await window.ade.browser.getState(nextAccountId).catch(() => null)
+        } else {
+          await window.ade.browser.hide().catch(() => undefined)
+        }
+
+        if (seq !== projectLoadSeq || get().selectedProjectId !== projectId) {
+          return
+        }
+
+        set({
+          skus,
+          assets,
+          benchmarks,
+          selectedBenchmarkId: nextBenchmarkId,
+          lastCloneResult: nextCloneResult,
+          accounts,
+          selectedAccountId: nextAccountId,
+          tasks,
+          publishRecords,
+          approvals,
+          workbench,
+          auditLogs,
+          selectedTaskId: nextSelectedTaskId,
+          browserState
+        })
+      } catch (err) {
+        if (seq === projectLoadSeq) {
+          set({ error: extractErrorMessage(err) })
+        }
+      } finally {
+        if (seq === projectLoadSeq) {
+          set({ loading: false })
+        }
+      }
+    },
+
+    selectProject: async (id: string) => {
+      await get().loadProjectData(id)
+    },
+
+    createProject: async (input: CreateProjectInput) => {
+      set({ error: null })
+      try {
+        const created = await window.ade.projects.create(input)
+        const projects = await window.ade.projects.list()
+        set({ projects })
+        await get().selectProject(created.id)
+        return created
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    createSku: async (input: CreateSkuInput) => {
+      set({ error: null })
+      try {
+        const created = await window.ade.skus.create(input)
+        const skus = await window.ade.skus.list(input.projectId)
+        if (get().selectedProjectId === input.projectId) {
+          set({ skus })
+        }
+        return created
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    importAsset: async (input: ImportAssetInput) => {
+      set({ error: null })
+      try {
+        const created = await window.ade.assets.import(input)
+        const assets = await window.ade.assets.list(input.projectId)
+        if (get().selectedProjectId === input.projectId) {
+          set({ assets })
+        }
+        return created
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    analyzeBenchmark: async (input: AnalyzeBenchmarkInput) => {
+      set({ analyzingBusy: true, error: null })
+      try {
+        const result = await window.ade.benchmarks.analyze(input)
+        const benchmarks = await window.ade.benchmarks.list(input.projectId)
+        if (get().selectedProjectId === input.projectId) {
+          const nextBenchmarks = benchmarks.some((b) => b.id === result.benchmark.id)
+            ? benchmarks
+            : [result.benchmark, ...benchmarks]
+          set({
+            benchmarks: nextBenchmarks,
+            selectedBenchmarkId: result.benchmark.id,
+            rightPanel: 'studio'
+          })
+          await get().refreshAudit()
+        }
+        return result
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      } finally {
+        set({ analyzingBusy: false })
+      }
+    },
+
+    selectBenchmark: (id: string | null) => set({ selectedBenchmarkId: id }),
+
+    updateBlueprint: async (benchmarkId: string, blueprint: StoryboardBlueprint) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.benchmarks.updateBlueprint(benchmarkId, blueprint)
+        set((s) => ({
+          benchmarks: s.benchmarks.map((b) => (b.id === benchmarkId ? updated : b))
+        }))
+        return updated
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    runReplication: async (input: RunReplicationInput) => {
+      set({ replicationBusy: true, error: null })
+      try {
+        const result = await window.ade.replication.run(input)
+        if (get().selectedProjectId === input.projectId) {
+          set({ lastCloneResult: result })
+          await syncProjectOperationalData(input.projectId)
+          if (input.taskId) {
+            await get().loadTaskRuns(input.taskId)
+          }
+        }
+        return result
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      } finally {
+        set({ replicationBusy: false })
+      }
+    },
+
+    createAccount: async (input: CreateAccountTrackInput) => {
+      set({ error: null })
+      try {
+        const created = await window.ade.accounts.create(input)
+        const accounts = await window.ade.accounts.list(input.projectId)
+        if (get().selectedProjectId === input.projectId) {
+          set({
+            accounts,
+            selectedAccountId: created.id
+          })
+          const state = await window.ade.browser.getState(created.id).catch(() => null)
+          if (get().selectedAccountId === created.id) {
+            set({ browserState: state })
+          }
+          await get().refreshAudit()
+        }
+        return created
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    selectAccount: async (id: string) => {
+      set({ selectedAccountId: id, browserState: null, error: null })
+      try {
+        const state = await window.ade.browser.getState(id).catch(() => null)
+        if (get().selectedAccountId === id) {
+          set({ browserState: state })
+        }
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    updateAccountStage: async (id: string, stage: AccountStage, note?: string) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.accounts.updateStage(id, stage, note)
+        set((s) => ({
+          accounts: s.accounts.map((a) => (a.id === id ? updated : a))
+        }))
+        const projectId = get().selectedProjectId
+        if (projectId) {
+          await syncProjectOperationalData(projectId)
+        }
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    updateAccountProxy: async (id: string, proxyUrl: string | null) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.accounts.updateProxy(id, proxyUrl)
+        set((s) => ({
+          accounts: s.accounts.map((a) => (a.id === id ? updated : a))
+        }))
+        const state = await window.ade.browser.getState(id).catch(() => null)
+        if (get().selectedAccountId === id && state) {
+          set({ browserState: state })
+        }
+        await get().refreshAudit()
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    setCenterView: (view: CenterView) => set({ centerView: view }),
+
+    setPrimaryView: (view: RightPanelView) => set({ rightPanel: view }),
+
+    closeRightPanel: () => set({ rightPanel: null }),
+
+    setSettingsOpen: (open: boolean) => set({ settingsOpen: open }),
+
+    openSettings: (tab?: SettingsTab) =>
+      set(tab ? { settingsOpen: true, settingsTab: tab } : { settingsOpen: true }),
+
+    setSettingsTab: (tab: SettingsTab) => set({ settingsTab: tab }),
+
+    selectTask: (taskId: string | null) => {
+      set({ selectedTaskId: taskId })
+      if (taskId) {
+        void get().loadTaskRuns(taskId)
+      }
+    },
+
+    updateTask: async (input: UpdateTaskInput) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.tasks.update(input)
+        await syncProjectOperationalData(updated.projectId)
+        return updated
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    transitionTask: async (input: TransitionTaskInput) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.tasks.transition(input)
+        await syncProjectOperationalData(updated.projectId)
+        return updated
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    reviewTask: async (input: ReviewTaskInput) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.tasks.review(input)
+        await syncProjectOperationalData(updated.projectId)
+        return updated
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    runTaskExecutor: async (
+      taskId: string,
+      options?: { retryOfRunId?: string; triggeredBy?: string }
+    ) => {
+      const originTask = get().tasks.find((t) => t.id === taskId)
+      const originProjectId = originTask?.projectId ?? get().selectedProjectId
+      const originProjectName =
+        get().projects.find((p) => p.id === originProjectId)?.name ?? '当前项目'
+
+      set((s) => ({
+        error: null,
+        runningTaskIds: { ...s.runningTaskIds, [taskId]: true }
+      }))
+
+      try {
+        const result = await window.ade.tasks.runExecutor(taskId, options)
+        const runs = await window.ade.tasks.listRuns(taskId).catch(() => [result.run])
+        const targetProjectId = result.task.projectId
+
+        if (get().selectedProjectId === targetProjectId) {
+          set((s) => ({
+            taskRunsByTaskId: { ...s.taskRunsByTaskId, [taskId]: runs }
+          }))
+          await syncProjectOperationalData(targetProjectId)
+        }
+
+        const statusLabel =
+          result.run.status === 'succeeded'
+            ? '执行完成'
+            : result.run.status === 'failed'
+              ? '执行失败'
+              : '运行已结束'
+
+        set({
+          notice: `「${originProjectName}」任务「${result.task.title}」${statusLabel}，产物与记录已归属原任务。`
+        })
+        return result
+      } catch (err) {
+        const message = extractErrorMessage(err)
+        if (originProjectId && get().selectedProjectId === originProjectId) {
+          const runs = await window.ade.tasks.listRuns(taskId).catch(() => null)
+          if (runs) {
+            set((s) => ({
+              taskRunsByTaskId: { ...s.taskRunsByTaskId, [taskId]: runs }
+            }))
+          }
+          await syncProjectOperationalData(originProjectId).catch(() => undefined)
+        }
+        set({ error: message })
+        return null
+      } finally {
+        set((s) => {
+          const next = { ...s.runningTaskIds }
+          delete next[taskId]
+          return { runningTaskIds: next }
+        })
+      }
+    },
+
+    cancelTaskRun: async (runId: string, taskId: string) => {
+      set({ error: null })
+      try {
+        const result = await window.ade.tasks.cancelRun(runId)
+        await get().loadTaskRuns(taskId)
+        const projectId = get().selectedProjectId
+        if (projectId) {
+          await syncProjectOperationalData(projectId)
+        }
+        if (result.cancelled) {
+          set((s) => {
+            const next = { ...s.runningTaskIds }
+            delete next[taskId]
+            return {
+              runningTaskIds: next,
+              notice: '已取消 Agent 运行任务'
+            }
+          })
+        } else {
+          set({ notice: '该运行已结束或不支持取消' })
+        }
+        return result
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    getRunLog: async (runId: string) => {
+      try {
+        return await window.ade.tasks.getRunLog(runId)
+      } catch (err) {
+        const message = extractErrorMessage(err)
+        set({ error: message })
+        return { runId, log: '', logPath: null }
+      }
+    },
+
+    loadTaskRuns: async (taskId: string) => {
+      try {
+        const runs = await window.ade.tasks.listRuns(taskId)
+        set((s) => ({
+          taskRunsByTaskId: { ...s.taskRunsByTaskId, [taskId]: runs }
+        }))
+        return runs
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return []
+      }
+    },
+
+    detectRuntimes: async () => {
+      set({ detectingRuntimes: true, error: null })
+      try {
+        const runtimes = await window.ade.runtimes.detect()
+        const executorCapabilities = await window.ade.executor
+          .capabilities()
+          .catch(() => null)
+        set((s) => ({
+          runtimes,
+          ...(executorCapabilities ? { executorCapabilities } : {}),
+          notice: `本机 CLI 探测完成（共检测 ${runtimes.length} 项）`
+        }))
+        return runtimes
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return []
+      } finally {
+        set({ detectingRuntimes: false })
+      }
+    },
+
+    loadRuntimeBindings: async (projectId?: string) => {
+      const seq = ++bindingLoadSeq
+      set({ error: null })
+      try {
+        const runtimeBindings = await window.ade.runtimes.getBindings(projectId)
+        // 项目快速切换时只让最后一次加载落地
+        if (seq !== bindingLoadSeq) return get().runtimeBindings
+        set({ runtimeBindings })
+        return runtimeBindings
+      } catch (err) {
+        if (seq === bindingLoadSeq) {
+          set({ error: extractErrorMessage(err) })
+        }
+        return []
+      }
+    },
+
+    loadGlobalRuntimeBindings: async () => {
+      set({ error: null })
+      try {
+        const globalRuntimeBindings = await window.ade.runtimes.getBindings()
+        set({ globalRuntimeBindings })
+        return globalRuntimeBindings
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return []
+      }
+    },
+
+    setRuntimeBinding: async (input: SetRuntimeBindingInput, options?: { quiet?: boolean }) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.runtimes.setBinding(input)
+        const executorCapabilities = await window.ade.executor
+          .capabilities()
+          .catch(() => null)
+
+        if (input.projectId) {
+          // 项目自设：切换器 / Bot 面板只会保存当前所选项目
+          if (input.projectId === get().selectedProjectId) {
+            set((s) => {
+              const exists = s.runtimeBindings.some((b) => b.agentRole === updated.agentRole)
+              const runtimeBindings = exists
+                ? s.runtimeBindings.map((b) =>
+                    b.agentRole === updated.agentRole ? updated : b
+                  )
+                : [...s.runtimeBindings, updated]
+              return { runtimeBindings }
+            })
+          }
+        } else {
+          // 全局默认：更新设置页的全局列表；若选中了项目，生效值可能随之变化，重新加载
+          set((s) => {
+            const exists = s.globalRuntimeBindings.some(
+              (b) => b.agentRole === updated.agentRole
+            )
+            const globalRuntimeBindings = exists
+              ? s.globalRuntimeBindings.map((b) =>
+                  b.agentRole === updated.agentRole ? updated : b
+                )
+              : [...s.globalRuntimeBindings, updated]
+            return { globalRuntimeBindings }
+          })
+          await get().loadRuntimeBindings(get().selectedProjectId ?? undefined)
+        }
+
+        set((s) => ({
+          ...(executorCapabilities ? { executorCapabilities } : {}),
+          ...(options?.quiet ? {} : { notice: '已更新执行引擎绑定' })
+        }))
+        return updated
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    clearProjectRuntimeBinding: async (projectId: string, agentRole: AgentRole) => {
+      set({ error: null })
+      try {
+        const binding = await window.ade.runtimes.clearProjectBinding(projectId, agentRole)
+        // 回到沿用全局后重新加载生效绑定；项目已切换时有序号保护
+        if (projectId === get().selectedProjectId) {
+          await get().loadRuntimeBindings(projectId)
+        }
+        return binding
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    testRuntime: async (runtimeId: RuntimeProviderId) => {
+      set({ testingRuntimeId: runtimeId, error: null })
+      try {
+        const result = await window.ade.runtimes.test(runtimeId)
+        set((s) => ({
+          runtimeTestResults: {
+            ...s.runtimeTestResults,
+            [runtimeId]: result
+          }
+        }))
+        return result
+      } catch (err) {
+        const message = extractErrorMessage(err)
+        const failedResult: RuntimeTestResult = {
+          runtimeId,
+          ok: false,
+          durationMs: 0,
+          version: null,
+          output: '',
+          error: message
+        }
+        set((s) => ({
+          error: message,
+          runtimeTestResults: {
+            ...s.runtimeTestResults,
+            [runtimeId]: failedResult
+          }
+        }))
+        return failedResult
+      } finally {
+        if (get().testingRuntimeId === runtimeId) {
+          set({ testingRuntimeId: null })
+        }
+      }
+    },
+
+    requestPublishApproval: async (taskId: string, actor?: string) => {
+      set({ error: null })
+      try {
+        const approval = await window.ade.publish.requestApproval(taskId, actor)
+        await syncProjectOperationalData(approval.projectId)
+        set({ notice: `已提交发布审批：${approval.title}` })
+        return approval
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    registerPublish: async (input: RegisterPublishInput) => {
+      set({ error: null })
+      try {
+        const result = await window.ade.publish.register(input)
+        await syncProjectOperationalData(result.record.projectId)
+        set({
+          notice: result.deduplicated
+            ? `平台内容 ID「${result.record.platformContentId}」已登记过，已自动去重，不重复计入发布数。`
+            : `已登记真实平台发布记录（${result.record.platformContentId}），任务已更新。`
+        })
+        return result
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    resolveApproval: async (
+      id: string,
+      status: 'approved' | 'rejected',
+      note?: string
+    ) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.approvals.resolve(id, status, note)
+        await syncProjectOperationalData(updated.projectId)
+        set({
+          notice:
+            status === 'approved'
+              ? `审批「${updated.title}」已批准放行`
+              : `审批「${updated.title}」已驳回`
+        })
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    refreshWorkbench: async () => {
+      const projectId = get().selectedProjectId
+      if (!projectId) return
+      try {
+        const workbench = await window.ade.workbench.summary(projectId)
+        if (get().selectedProjectId === projectId) {
+          set({ workbench })
+        }
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    refreshAudit: async (taskId?: string) => {
+      try {
+        const projectId = get().selectedProjectId ?? undefined
+        const auditLogs = await window.ade.audit.list(projectId, 80, taskId)
+        if (!projectId || get().selectedProjectId === projectId) {
+          set({ auditLogs })
+        }
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    clearError: () => set({ error: null }),
+    clearNotice: () => set({ notice: null })
+  }
+})

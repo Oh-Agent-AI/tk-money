@@ -1,0 +1,598 @@
+import { DatabaseSync } from 'node:sqlite'
+
+export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
+
+export const SCHEMA_VERSION = 8
+
+export const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  market TEXT NOT NULL DEFAULT 'SEA',
+  category TEXT NOT NULL,
+  budget_daily_usd REAL NOT NULL DEFAULT 50,
+  budget_monthly_usd REAL NOT NULL DEFAULT 1500,
+  asset_root_dir TEXT NOT NULL DEFAULT '',
+  memory_path TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skus (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  tier TEXT NOT NULL DEFAULT 'A',
+  gross_margin_rate REAL NOT NULL DEFAULT 0.35,
+  selling_points_json TEXT NOT NULL DEFAULT '[]',
+  budget_daily_usd REAL NOT NULL DEFAULT 20,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  duration_ms INTEGER,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS benchmarks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  account_handle TEXT,
+  title TEXT NOT NULL,
+  clone_mode TEXT NOT NULL DEFAULT 'fast',
+  blueprint_json TEXT,
+  visual_lock_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_tracks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  account_kind TEXT NOT NULL,
+  partition_id TEXT NOT NULL UNIQUE,
+  proxy_url TEXT,
+  stage TEXT NOT NULL DEFAULT 'setup',
+  objective_title TEXT NOT NULL,
+  objective_target REAL NOT NULL DEFAULT 0,
+  objective_current REAL NOT NULL DEFAULT 0,
+  objective_unit TEXT NOT NULL DEFAULT '',
+  daily_publish_limit INTEGER NOT NULL DEFAULT 2,
+  min_publish_interval_min INTEGER NOT NULL DEFAULT 180,
+  daily_budget_usd REAL NOT NULL DEFAULT 20,
+  capabilities_json TEXT NOT NULL,
+  status_light TEXT NOT NULL DEFAULT 'idle',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage_runs (
+  id TEXT PRIMARY KEY,
+  account_track_id TEXT NOT NULL REFERENCES account_tracks(id) ON DELETE CASCADE,
+  from_stage TEXT,
+  to_stage TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+  sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+  parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  agent_role TEXT NOT NULL,
+  skills_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'todo',
+  step_cursor TEXT,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  actual_cost_usd REAL NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  output_summary TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  screenshot_path TEXT,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  decision_note TEXT,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cost_entries (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+  account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  amount_usd REAL NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS metric_snapshots (
+  id TEXT PRIMARY KEY,
+  account_track_id TEXT NOT NULL REFERENCES account_tracks(id) ON DELETE CASCADE,
+  sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+  platform_video_id TEXT,
+  followers INTEGER NOT NULL DEFAULT 0,
+  views INTEGER NOT NULL DEFAULT 0,
+  completion_rate REAL NOT NULL DEFAULT 0,
+  clicks INTEGER NOT NULL DEFAULT 0,
+  organic_gmv_usd REAL NOT NULL DEFAULT 0,
+  paid_gmv_usd REAL NOT NULL DEFAULT 0,
+  ad_spend_usd REAL NOT NULL DEFAULT 0,
+  captured_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  reason TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_skus_project ON skus(project_id);
+CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
+CREATE INDEX IF NOT EXISTS idx_benchmarks_project ON benchmarks(project_id);
+CREATE INDEX IF NOT EXISTS idx_account_tracks_project ON account_tracks(project_id);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_account ON stage_runs(account_track_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_account ON tasks(account_track_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_project_status ON approvals(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_cost_entries_project_date ON cost_entries(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cost_entries_sku_date ON cost_entries(sku_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cost_entries_account_date ON cost_entries(account_track_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_metric_snapshots_account ON metric_snapshots(account_track_id, captured_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_project_date ON audit_logs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_account_date ON audit_logs(account_track_id, created_at);
+`
+
+const P0_NEW_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS sprints (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sprint_snapshots (
+  id TEXT PRIMARY KEY,
+  sprint_id TEXT NOT NULL REFERENCES sprints(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  delivered_artifact_count INTEGER NOT NULL DEFAULT 0,
+  registered_publish_count INTEGER NOT NULL DEFAULT 0,
+  completed_task_count INTEGER NOT NULL DEFAULT 0,
+  carried_over_count INTEGER NOT NULL DEFAULT 0,
+  returned_to_backlog_count INTEGER NOT NULL DEFAULT 0,
+  cancelled_count INTEGER NOT NULL DEFAULT 0,
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  agent_role TEXT NOT NULL,
+  triggered_by TEXT NOT NULL DEFAULT 'user',
+  status TEXT NOT NULL DEFAULT 'queued',
+  input_version TEXT,
+  summary TEXT,
+  artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  error_message TEXT,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  retry_of_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS publish_records (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  account_track_id TEXT NOT NULL REFERENCES account_tracks(id) ON DELETE CASCADE,
+  artifact_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+  platform TEXT NOT NULL,
+  platform_content_id TEXT NOT NULL,
+  published_url TEXT,
+  source TEXT NOT NULL DEFAULT 'manual_registration',
+  registered_by TEXT NOT NULL DEFAULT 'user',
+  published_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(account_track_id, platform_content_id)
+);
+
+CREATE TABLE IF NOT EXISTS plan_confirmations (
+  preview_token TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  task_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+`
+
+const P0_NEW_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_sprints_project_status ON sprints(project_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sprints_single_active ON sprints(project_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_sprint_snapshots_project ON sprint_snapshots(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_task ON agent_runs(task_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_project ON agent_runs(project_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_publish_records_project ON publish_records(project_id, published_at);
+CREATE INDEX IF NOT EXISTS idx_publish_records_task ON publish_records(task_id);
+CREATE INDEX IF NOT EXISTS idx_publish_records_account_date ON publish_records(account_track_id, published_at);
+CREATE INDEX IF NOT EXISTS idx_assets_task ON assets(task_id);
+CREATE INDEX IF NOT EXISTS idx_assets_run ON assets(run_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_sprint ON tasks(sprint_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_task ON audit_logs(task_id, created_at);
+`
+
+const RUNTIME_V4_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS runtime_bindings (
+  agent_role TEXT PRIMARY KEY,
+  runtime_id TEXT NOT NULL,
+  model_override TEXT,
+  media_runtime_id TEXT,
+  enable_ai_media_gen INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+`
+
+const BOT_V5_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS bot_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  plan_json TEXT,
+  pre_flight_json TEXT,
+  actions_json TEXT,
+  task_id TEXT,
+  run_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_state (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  paused INTEGER NOT NULL DEFAULT 0,
+  pending_plan_token TEXT,
+  updated_at TEXT NOT NULL
+);
+`
+
+const BOT_V5_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_bot_messages_project_date ON bot_messages(project_id, created_at);
+`
+
+const OKR_V7_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS objectives (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  cycle_start TEXT NOT NULL,
+  cycle_end TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  source TEXT NOT NULL DEFAULT 'bot_draft',
+  created_at TEXT NOT NULL,
+  closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS key_results (
+  id TEXT PRIMARY KEY,
+  objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  metric_json TEXT NOT NULL DEFAULT '{}',
+  direction TEXT NOT NULL DEFAULT 'higher',
+  baseline REAL NOT NULL DEFAULT 0,
+  target REAL NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT '',
+  data_source TEXT NOT NULL DEFAULT '',
+  weight REAL NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kr_evaluations (
+  id TEXT PRIMARY KEY,
+  key_result_id TEXT NOT NULL REFERENCES key_results(id) ON DELETE CASCADE,
+  objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  actual REAL,
+  score REAL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  evaluated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retrospectives (
+  id TEXT PRIMARY KEY,
+  objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  report_json TEXT NOT NULL DEFAULT '{}',
+  review_status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  reviewed_at TEXT,
+  review_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS project_memory (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  source_retrospective_id TEXT,
+  created_at TEXT NOT NULL
+);
+`
+
+const OKR_V7_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_objectives_project_status ON objectives(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_key_results_objective ON key_results(objective_id);
+CREATE INDEX IF NOT EXISTS idx_kr_evaluations_objective ON kr_evaluations(objective_id, evaluated_at);
+CREATE INDEX IF NOT EXISTS idx_kr_evaluations_kr ON kr_evaluations(key_result_id, evaluated_at);
+CREATE INDEX IF NOT EXISTS idx_retrospectives_project ON retrospectives(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_project_memory_project ON project_memory(project_id, created_at);
+`
+
+// v8：项目 Bot 的介绍与按项目的执行引擎覆盖。runtime_bindings（全局默认）保持不变。
+const BOT_V8_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS bot_profiles (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  tagline TEXT NOT NULL DEFAULT '',
+  instructions TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_runtime_bindings (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  agent_role TEXT NOT NULL,
+  runtime_id TEXT NOT NULL,
+  model_override TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, agent_role)
+);
+`
+
+interface MigrationSpec {
+  version: number
+  name: string
+  up: (db: DatabaseSync) => void
+}
+
+function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<Record<string, unknown>>
+  return new Set(rows.map((row) => String(row.name)))
+}
+
+function addColumnIfMissing(
+  db: DatabaseSync,
+  tableName: string,
+  columnName: string,
+  columnDefinition: string
+): void {
+  const columns = getTableColumns(db, tableName)
+  if (!columns.has(columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition};`)
+  }
+}
+
+const MIGRATIONS: MigrationSpec[] = [
+  {
+    version: 1,
+    name: 'base_schema_v1',
+    up: (db) => {
+      db.exec(SCHEMA_SQL)
+    }
+  },
+  {
+    version: 2,
+    name: 'board_sprints_runs_publish_p0_v2',
+    up: (db) => {
+      db.exec(P0_NEW_TABLES_SQL)
+
+      // projects
+      addColumnIfMissing(db, 'projects', 'is_demo', 'INTEGER NOT NULL DEFAULT 0')
+
+      // assets
+      addColumnIfMissing(db, 'assets', 'task_id', 'TEXT')
+      addColumnIfMissing(db, 'assets', 'run_id', 'TEXT')
+      addColumnIfMissing(db, 'assets', 'version_no', 'INTEGER NOT NULL DEFAULT 1')
+      addColumnIfMissing(db, 'assets', 'input_hash', 'TEXT')
+      addColumnIfMissing(db, 'assets', 'output_label', 'TEXT')
+      addColumnIfMissing(
+        db,
+        'assets',
+        'verification_status',
+        "TEXT NOT NULL DEFAULT 'pending_verification'"
+      )
+
+      // tasks
+      addColumnIfMissing(db, 'tasks', 'benchmark_id', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'sprint_id', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'added_in_sprint', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'tasks', 'task_type', "TEXT NOT NULL DEFAULT 'content'")
+      addColumnIfMissing(db, 'tasks', 'deliverable', "TEXT NOT NULL DEFAULT ''")
+      addColumnIfMissing(db, 'tasks', 'assignee', "TEXT NOT NULL DEFAULT '未指派'")
+      addColumnIfMissing(db, 'tasks', 'priority', "TEXT NOT NULL DEFAULT 'P1'")
+      addColumnIfMissing(db, 'tasks', 'blocked_reason', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'acceptance_criteria_json', "TEXT NOT NULL DEFAULT '[]'")
+      addColumnIfMissing(db, 'tasks', 'review_feedback', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'publish_copy', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'target_artifact_id', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'is_demo', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'tasks', 'started_at', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'completed_at', 'TEXT')
+
+      // approvals
+      addColumnIfMissing(db, 'approvals', 'artifact_id', 'TEXT')
+      addColumnIfMissing(db, 'approvals', 'copy_hash', 'TEXT')
+      addColumnIfMissing(db, 'approvals', 'invalidated_reason', 'TEXT')
+
+      // audit_logs
+      addColumnIfMissing(db, 'audit_logs', 'event_type', "TEXT NOT NULL DEFAULT 'audit'")
+      addColumnIfMissing(db, 'audit_logs', 'before_json', 'TEXT')
+      addColumnIfMissing(db, 'audit_logs', 'after_json', 'TEXT')
+
+      db.exec(P0_NEW_INDEXES_SQL)
+    }
+  },
+  {
+    version: 3,
+    name: 'legacy_demo_and_assets_backfill_v3',
+    up: (db) => {
+      // Only mark known seeded demo project as is_demo = 1; never touch real user projects
+      db.prepare('UPDATE projects SET is_demo = 1 WHERE name = ?').run(KNOWN_DEMO_PROJECT_NAME)
+
+      // Cascade is_demo = 1 to tasks belonging to demo projects
+      db.exec(`
+        UPDATE tasks
+        SET is_demo = 1
+        WHERE project_id IN (SELECT id FROM projects WHERE is_demo = 1);
+      `)
+
+      // Ensure legacy assets remain readable with pending_verification status
+      db.exec(`
+        UPDATE assets
+        SET verification_status = 'pending_verification'
+        WHERE verification_status IS NULL OR TRIM(verification_status) = '';
+      `)
+    }
+  },
+  {
+    version: 4,
+    name: 'agent_runtime_bindings_and_run_metadata_v4',
+    up: (db) => {
+      db.exec(RUNTIME_V4_TABLES_SQL)
+
+      // Extend agent_runs with runtime metadata (existing rows default to 'local_builtin')
+      addColumnIfMissing(db, 'agent_runs', 'runtime_id', "TEXT NOT NULL DEFAULT 'local_builtin'")
+      addColumnIfMissing(db, 'agent_runs', 'model_used', 'TEXT')
+      addColumnIfMissing(db, 'agent_runs', 'log_path', 'TEXT')
+    }
+  },
+  {
+    version: 5,
+    name: 'bot_messages_and_bot_state_v5',
+    up: (db) => {
+      db.exec(BOT_V5_TABLES_SQL)
+      db.exec(BOT_V5_INDEXES_SQL)
+    }
+  },
+  {
+    version: 6,
+    name: 'bot_messages_acted_at_v6',
+    up: (db) => {
+      // 卡片上的操作只能执行一次：处理结果落库，重启后旧卡片不会重新变成可点
+      addColumnIfMissing(db, 'bot_messages', 'acted_at', 'TEXT')
+    }
+  },
+  {
+    version: 7,
+    name: 'okr_tables_v7',
+    up: (db) => {
+      db.exec(OKR_V7_TABLES_SQL)
+      db.exec(OKR_V7_INDEXES_SQL)
+      // kind = 'retro' 的复盘卡片通过这一列指向对应的复盘报告
+      addColumnIfMissing(db, 'bot_messages', 'retro_id', 'TEXT')
+    }
+  },
+  {
+    version: 8,
+    name: 'bot_profile_and_project_bindings_v8',
+    up: (db) => {
+      db.exec(BOT_V8_TABLES_SQL)
+      // 外部 Agent 生成的消息记下“Agent · 模型”；内置规则生成的消息为 NULL
+      addColumnIfMissing(db, 'bot_messages', 'generated_by', 'TEXT')
+      // 项目记忆的来源：'ceo'（CEO 交代）或 'retro'（复盘经验，默认）
+      addColumnIfMissing(db, 'project_memory', 'source', "TEXT NOT NULL DEFAULT 'retro'")
+    }
+  }
+]
+
+export function applyMigrations(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `)
+
+  const appliedRows = db
+    .prepare('SELECT version FROM schema_migrations')
+    .all() as Array<Record<string, unknown>>
+  const appliedVersions = new Set(appliedRows.map((row) => Number(row.version)))
+
+  for (const migration of MIGRATIONS) {
+    if (appliedVersions.has(migration.version)) {
+      continue
+    }
+
+    db.exec('BEGIN')
+    try {
+      migration.up(db)
+      db.prepare(
+        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)'
+      ).run(migration.version, migration.name, new Date().toISOString())
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+  }
+}
+
+export function openDatabase(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode = WAL;')
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec(SCHEMA_SQL)
+  applyMigrations(db)
+  return db
+}

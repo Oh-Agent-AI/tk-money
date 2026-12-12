@@ -1,0 +1,831 @@
+import { spawn } from 'node:child_process'
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { z } from 'zod'
+import type { RuntimeProviderId } from '../../shared/contracts'
+import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { createAbortError, killProcessTree } from './run-controller'
+
+export type BrainCliRuntimeId = Exclude<RuntimeProviderId, 'local_builtin' | 'cli_mmx'>
+
+export interface StructuredCliRequest<T> {
+  runtimeId: BrainCliRuntimeId
+  prompt: string
+  jsonSchema: Record<string, unknown>
+  zodSchema: z.ZodType<T>
+  workDir: string
+  addDirs?: string[]
+  imagePaths?: string[]
+  modelOverride?: string | null
+  timeoutMs?: number
+  logPath: string
+  signal?: AbortSignal
+  commandOverride?: ResolvedCommand
+}
+
+export interface StructuredCliResult<T> {
+  data: T
+  rawOutput: string
+  modelUsed: string | null
+  durationMs: number
+}
+
+export interface BuildCliInvocationOptions {
+  runtimeId: BrainCliRuntimeId
+  resolved: ResolvedCommand
+  schemaFilePath: string
+  schemaJsonCompact: string
+  outputFilePath: string
+  workDir: string
+  addDirs?: string[]
+  imagePaths?: string[]
+  modelOverride?: string | null
+  timeoutSec: number
+}
+
+export interface BuiltCliInvocation {
+  executable: string
+  args: string[]
+  outputFilePath: string | null
+}
+
+const DEFAULT_TIMEOUT_MS = 180_000
+const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+
+export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInvocation {
+  const addDirs = (opts.addDirs ?? []).map((d) => d.trim()).filter(Boolean)
+  const imagePaths = (opts.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
+  const modelOverride = opts.modelOverride?.trim() || null
+  const timeoutSec = Math.max(1, Math.ceil(opts.timeoutSec))
+
+  let cliArgs: string[]
+  let outputFilePath: string | null = null
+
+  switch (opts.runtimeId) {
+    case 'cli_agy':
+      cliArgs = [
+        '--print',
+        '--output-format',
+        'stream-json',
+        '--json-schema',
+        opts.schemaFilePath,
+        '--mode',
+        'plan',
+        '--sandbox',
+        '--print-timeout',
+        `${timeoutSec}s`,
+        ...addDirs.flatMap((d) => ['--add-dir', d]),
+        ...(modelOverride ? ['--model', modelOverride] : [])
+      ]
+      break
+
+    case 'cli_codex':
+      cliArgs = [
+        'exec',
+        '--skip-git-repo-check',
+        '--sandbox',
+        'read-only',
+        '-C',
+        opts.workDir,
+        '--output-schema',
+        opts.schemaFilePath,
+        '-o',
+        opts.outputFilePath,
+        '--json',
+        ...imagePaths.flatMap((p) => ['-i', p]),
+        ...(modelOverride ? ['--model', modelOverride] : []),
+        '-'
+      ]
+      outputFilePath = opts.outputFilePath
+      break
+
+    case 'cli_claude': {
+      // Spec (spec-sprint4-agent-runtime.md): disable external tools for pure
+      // inference, but when local images/dirs must be read, enable a controlled
+      // Read tool plus --add-dir so keyframe paths in the prompt are readable.
+      const claudeDirs = new Set(addDirs)
+      for (const img of imagePaths) {
+        claudeDirs.add(dirname(img))
+      }
+      const needsFileAccess = claudeDirs.size > 0
+      cliArgs = [
+        '-p',
+        '--output-format',
+        'json',
+        '--json-schema',
+        opts.schemaJsonCompact,
+        '--no-session-persistence',
+        '--permission-mode',
+        'plan',
+        '--tools',
+        needsFileAccess ? 'Read' : '',
+        ...[...claudeDirs].flatMap((d) => ['--add-dir', d]),
+        ...(modelOverride ? ['--model', modelOverride] : [])
+      ]
+      break
+    }
+
+    case 'cli_gemini':
+      cliArgs = [
+        '-o',
+        'json',
+        '--approval-mode',
+        'default',
+        ...(modelOverride ? ['-m', modelOverride] : [])
+      ]
+      break
+  }
+
+  return {
+    executable: opts.resolved.executable,
+    args: [...opts.resolved.prefixArgs, ...cliArgs],
+    outputFilePath
+  }
+}
+
+function safeAppendLog(logPath: string, chunk: string): void {
+  try {
+    appendFileSync(logPath, chunk, 'utf-8')
+  } catch {
+    // Ignore transient log append errors
+  }
+}
+
+// cli_codex is the only runtime with native image flags (-i). For every other
+// runtime the image files must be consumed via the model's file-reading
+// capability, so we make the input explicit instead of letting the caller's
+// bare path list go unnoticed.
+function augmentPromptWithImages(
+  runtimeId: BrainCliRuntimeId,
+  prompt: string,
+  imagePaths: string[]
+): string {
+  if (runtimeId === 'cli_codex' || imagePaths.length === 0) {
+    return prompt
+  }
+  const listing = imagePaths.map((p, idx) => `${idx + 1}. ${p}`).join('\n')
+  return `${prompt}\n\n[IMAGE INPUTS]\nYou must visually analyze the following local image files before answering. Read each of them with your file/image reading capability:\n${listing}\n`
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function extractBalancedJsonSlices(text: string): string[] {
+  const slices: string[] = []
+  const stack: string[] = []
+  let startIdx = -1
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+
+    if (ch === '{' || ch === '[') {
+      if (stack.length === 0) {
+        startIdx = i
+      }
+      stack.push(ch === '{' ? '}' : ']')
+      continue
+    }
+
+    if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop()
+        if (stack.length === 0 && startIdx >= 0) {
+          slices.push(text.slice(startIdx, i + 1))
+          startIdx = -1
+        }
+      } else {
+        stack.length = 0
+        startIdx = -1
+      }
+    }
+  }
+
+  return slices
+}
+
+function extractJsonValue(rawText: string): unknown {
+  const trimmed = rawText.trim()
+  if (!trimmed) {
+    throw new Error('CLI returned empty output; expected JSON payload')
+  }
+
+  // 1. Direct JSON parse
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    // try fenced blocks and balanced slices below
+  }
+
+  // 2. Markdown ```json ... ``` fenced blocks (prefer last valid block)
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi
+  const fencedCandidates: string[] = []
+  for (const match of trimmed.matchAll(fenceRegex)) {
+    const body = match[1]?.trim()
+    if (body) fencedCandidates.push(body)
+  }
+  for (let i = fencedCandidates.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(fencedCandidates[i])
+    } catch {
+      // keep trying
+    }
+  }
+
+  // 3. Balanced JSON object/array slices (prefer last valid slice)
+  const slices = extractBalancedJsonSlices(trimmed)
+  for (let i = slices.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(slices[i])
+    } catch {
+      // keep trying
+    }
+  }
+
+  throw new Error(`Failed to extract valid JSON from CLI output: ${trimmed.slice(0, 240)}`)
+}
+
+function parseNdjsonObjects(text: string): Record<string, unknown>[] {
+  const events: Record<string, unknown>[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || !line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line)
+      const rec = asRecord(parsed)
+      if (rec) events.push(rec)
+    } catch {
+      // Ignore non-JSON log lines
+    }
+  }
+  return events
+}
+
+function unwrapMaybeJson(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return extractJsonValue(value)
+  }
+  return value
+}
+
+function extractTextFromContentArray(content: unknown): string | null {
+  if (!Array.isArray(content)) return null
+  const parts: string[] = []
+  for (const item of content) {
+    const rec = asRecord(item)
+    if (!rec) continue
+    if (typeof rec.text === 'string' && rec.text.trim()) {
+      parts.push(rec.text)
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : null
+}
+
+function findModelInEvents(events: Record<string, unknown>[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (typeof ev.model === 'string' && ev.model.trim()) return ev.model.trim()
+    if (typeof ev.modelUsed === 'string' && ev.modelUsed.trim()) return ev.modelUsed.trim()
+    const msg = asRecord(ev.message)
+    if (msg && typeof msg.model === 'string' && msg.model.trim()) return msg.model.trim()
+    const usage = asRecord(ev.usage)
+    if (usage && typeof usage.model === 'string' && usage.model.trim()) return usage.model.trim()
+    const response = asRecord(ev.response)
+    if (response && typeof response.model === 'string' && response.model.trim()) {
+      return response.model.trim()
+    }
+    const modelUsage = asRecord(ev.modelUsage)
+    if (modelUsage) {
+      const firstKey = Object.keys(modelUsage)[0]
+      if (firstKey) return firstKey
+    }
+  }
+  return null
+}
+
+function extractRuntimePayload(opts: {
+  runtimeId: BrainCliRuntimeId
+  stdout: string
+  outputFilePath: string | null
+  modelOverride: string | null
+}): { payload: unknown; rawOutput: string; modelUsed: string | null } {
+  const { runtimeId, stdout, outputFilePath, modelOverride } = opts
+
+  if (runtimeId === 'cli_codex') {
+    const events = parseNdjsonObjects(stdout)
+    const modelUsed = findModelInEvents(events) ?? modelOverride
+
+    if (outputFilePath && existsSync(outputFilePath)) {
+      const fileContent = readFileSync(outputFilePath, 'utf-8').trim()
+      if (fileContent) {
+        return {
+          payload: extractJsonValue(fileContent),
+          rawOutput: fileContent,
+          modelUsed
+        }
+      }
+    }
+
+    // Fallback: inspect codex JSONL events for final agent message or raw JSON
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev.structured_output !== undefined && ev.structured_output !== null) {
+        return { payload: ev.structured_output, rawOutput: stdout, modelUsed }
+      }
+      const item = asRecord(ev.item)
+      if (item && typeof item.text === 'string' && item.text.trim()) {
+        try {
+          return { payload: extractJsonValue(item.text), rawOutput: stdout, modelUsed }
+        } catch {
+          // continue scanning
+        }
+      }
+      if (typeof ev.result === 'string' || asRecord(ev.result)) {
+        try {
+          return { payload: unwrapMaybeJson(ev.result), rawOutput: stdout, modelUsed }
+        } catch {
+          // continue scanning
+        }
+      }
+    }
+
+    return {
+      payload: extractJsonValue(stdout),
+      rawOutput: stdout,
+      modelUsed
+    }
+  }
+
+  if (runtimeId === 'cli_agy') {
+    const events = parseNdjsonObjects(stdout)
+    const modelUsed = findModelInEvents(events) ?? modelOverride
+
+    const nonFinalEventTypes = new Set([
+      'init',
+      'system',
+      'status',
+      'progress',
+      'thinking',
+      'tool_use',
+      'tool_result',
+      'delta'
+    ])
+
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev.is_error === true || ev.type === 'error') {
+        const errMsg =
+          typeof ev.error === 'string'
+            ? ev.error
+            : typeof ev.message === 'string'
+              ? ev.message
+              : typeof ev.result === 'string'
+                ? ev.result
+                : 'Antigravity CLI returned an error event'
+        throw new Error(errMsg)
+      }
+
+      if (ev.structured_output !== undefined && ev.structured_output !== null) {
+        return { payload: ev.structured_output, rawOutput: stdout, modelUsed }
+      }
+
+      if (ev.type === 'result' || ev.type === 'final' || ev.type === 'done') {
+        if (ev.result !== undefined && ev.result !== null) {
+          return { payload: unwrapMaybeJson(ev.result), rawOutput: stdout, modelUsed }
+        }
+        if (ev.output !== undefined && ev.output !== null) {
+          return { payload: unwrapMaybeJson(ev.output), rawOutput: stdout, modelUsed }
+        }
+        if (ev.response !== undefined && ev.response !== null) {
+          return { payload: unwrapMaybeJson(ev.response), rawOutput: stdout, modelUsed }
+        }
+        if (ev.data !== undefined && ev.data !== null) {
+          return { payload: unwrapMaybeJson(ev.data), rawOutput: stdout, modelUsed }
+        }
+        const contentText = extractTextFromContentArray(ev.content)
+        if (contentText) {
+          return { payload: extractJsonValue(contentText), rawOutput: stdout, modelUsed }
+        }
+      }
+
+      const msg = asRecord(ev.message)
+      if (msg) {
+        const msgText =
+          typeof msg.text === 'string' ? msg.text : extractTextFromContentArray(msg.content)
+        if (msgText) {
+          try {
+            return { payload: extractJsonValue(msgText), rawOutput: stdout, modelUsed }
+          } catch {
+            // continue scanning
+          }
+        }
+      }
+
+      const evType = typeof ev.type === 'string' ? ev.type : null
+      if (!evType || !nonFinalEventTypes.has(evType)) {
+        if (ev.result !== undefined && ev.result !== null) {
+          try {
+            return { payload: unwrapMaybeJson(ev.result), rawOutput: stdout, modelUsed }
+          } catch {
+            // continue
+          }
+        }
+        if (!evType) {
+          return { payload: ev, rawOutput: stdout, modelUsed }
+        }
+      }
+    }
+
+    return {
+      payload: extractJsonValue(stdout),
+      rawOutput: stdout,
+      modelUsed
+    }
+  }
+
+  if (runtimeId === 'cli_claude') {
+    const parsed = extractJsonValue(stdout)
+    const rec = asRecord(parsed)
+    if (!rec) {
+      return { payload: parsed, rawOutput: stdout, modelUsed: modelOverride }
+    }
+
+    if (rec.is_error === true) {
+      const errMsg =
+        typeof rec.result === 'string'
+          ? rec.result
+          : typeof rec.error === 'string'
+            ? rec.error
+            : 'Claude CLI returned an error result'
+      throw new Error(errMsg)
+    }
+
+    const modelUsage = asRecord(rec.modelUsage)
+    const modelFromUsage = modelUsage ? Object.keys(modelUsage)[0] ?? null : null
+    const modelUsed =
+      (typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null) ??
+      modelFromUsage ??
+      modelOverride
+
+    if (rec.structured_output !== undefined && rec.structured_output !== null) {
+      return { payload: rec.structured_output, rawOutput: stdout, modelUsed }
+    }
+
+    if (rec.result !== undefined && rec.result !== null) {
+      return { payload: unwrapMaybeJson(rec.result), rawOutput: stdout, modelUsed }
+    }
+
+    return { payload: rec, rawOutput: stdout, modelUsed }
+  }
+
+  // cli_gemini
+  const parsed = extractJsonValue(stdout)
+  const rec = asRecord(parsed)
+  if (!rec) {
+    return { payload: parsed, rawOutput: stdout, modelUsed: modelOverride }
+  }
+
+  if (rec.error !== undefined && rec.error !== null) {
+    const errRec = asRecord(rec.error)
+    const errMsg =
+      typeof rec.error === 'string'
+        ? rec.error
+        : errRec && typeof errRec.message === 'string'
+          ? errRec.message
+          : JSON.stringify(rec.error)
+    throw new Error(`Gemini CLI error: ${errMsg}`)
+  }
+
+  const stats = asRecord(rec.stats)
+  const statsModels = stats ? asRecord(stats.models) : null
+  const modelFromStats = statsModels ? Object.keys(statsModels)[0] ?? null : null
+  const modelUsed =
+    (typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null) ??
+    modelFromStats ??
+    modelOverride
+
+  if (rec.response !== undefined && rec.response !== null) {
+    return { payload: unwrapMaybeJson(rec.response), rawOutput: stdout, modelUsed }
+  }
+
+  return { payload: rec, rawOutput: stdout, modelUsed }
+}
+
+export async function runStructuredCli<T>(
+  req: StructuredCliRequest<T>
+): Promise<StructuredCliResult<T>> {
+  const startedAt = Date.now()
+
+  if (req.signal?.aborted) {
+    throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
+  }
+
+  const resolved = req.commandOverride ?? resolveCliCommand(req.runtimeId)
+  if (!resolved) {
+    throw new Error(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`)
+  }
+
+  mkdirSync(req.workDir, { recursive: true })
+  mkdirSync(dirname(req.logPath), { recursive: true })
+
+  const schemaFilePath = join(req.workDir, 'schema.json')
+  const outputFilePath = join(req.workDir, 'output.json')
+  const schemaJsonCompact = JSON.stringify(req.jsonSchema)
+
+  writeFileSync(schemaFilePath, JSON.stringify(req.jsonSchema, null, 2), 'utf-8')
+  if (existsSync(outputFilePath)) {
+    try {
+      unlinkSync(outputFilePath)
+    } catch {
+      // ignore stale output cleanup failure
+    }
+  }
+
+  const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000))
+  const imagePaths = (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
+  const effectivePrompt = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
+  if (imagePaths.length > 0 && req.runtimeId !== 'cli_codex') {
+    safeAppendLog(
+      req.logPath,
+      `[${new Date().toISOString()}] [image-input] runtime=${req.runtimeId} images=${imagePaths.length} passed via prompt + file tools (no native image flags)\n`
+    )
+  }
+  const invocation = buildCliInvocation({
+    runtimeId: req.runtimeId,
+    resolved,
+    schemaFilePath,
+    schemaJsonCompact,
+    outputFilePath,
+    workDir: req.workDir,
+    addDirs: req.addDirs,
+    imagePaths: req.imagePaths,
+    modelOverride: req.modelOverride ?? null,
+    timeoutSec
+  })
+
+  safeAppendLog(
+    req.logPath,
+    `[${new Date().toISOString()}] [start] runtime=${req.runtimeId} exec=${invocation.executable} timeoutMs=${timeoutMs}\n`
+  )
+
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (process.versions.electron && invocation.executable === process.execPath) {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+
+  const { stdout, stderr, exitCode, exitSignal } = await new Promise<{
+    stdout: string
+    stderr: string
+    exitCode: number | null
+    exitSignal: NodeJS.Signals | null
+  }>((resolveRun, rejectRun) => {
+    let stdoutBuf = ''
+    let stderrBuf = ''
+    let aborted = false
+    let timedOut = false
+    let settled = false
+    let killFallbackTimer: NodeJS.Timeout | null = null
+
+    const child = spawn(invocation.executable, invocation.args, {
+      cwd: req.workDir,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env
+    })
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer)
+      if (killFallbackTimer) clearTimeout(killFallbackTimer)
+      req.signal?.removeEventListener('abort', onAbort)
+    }
+
+    const settleReject = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectRun(err)
+    }
+
+    const settleResolve = (val: {
+      stdout: string
+      stderr: string
+      exitCode: number | null
+      exitSignal: NodeJS.Signals | null
+    }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveRun(val)
+    }
+
+    const triggerKillWithFallback = (reasonErr: Error) => {
+      if (child.pid) {
+        killProcessTree(child.pid)
+      } else {
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+      }
+      if (!killFallbackTimer) {
+        killFallbackTimer = setTimeout(() => {
+          settleReject(reasonErr)
+        }, 1_500)
+        killFallbackTimer.unref()
+      }
+    }
+
+    const onAbort = () => {
+      if (aborted || settled) return
+      aborted = true
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [cancelled] Abort signal received; terminating process tree\n`
+      )
+      triggerKillWithFallback(createAbortError(`CLI run for ${req.runtimeId} cancelled`))
+    }
+
+    if (req.signal) {
+      if (req.signal.aborted) {
+        onAbort()
+      } else {
+        req.signal.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      if (timedOut || aborted || settled) return
+      timedOut = true
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [timeout] Exceeded ${timeoutMs}ms; terminating process tree\n`
+      )
+      triggerKillWithFallback(
+        new Error(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`)
+      )
+    }, timeoutMs)
+    timeoutTimer.unref()
+
+    child.stdin.on('error', () => {
+      // Child may exit before consuming full stdin
+    })
+    child.stdin.write(effectivePrompt, 'utf-8')
+    child.stdin.end()
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      if (stdoutBuf.length < MAX_CAPTURE_BYTES) {
+        stdoutBuf += text
+      }
+      safeAppendLog(req.logPath, text)
+    })
+
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      if (stderrBuf.length < MAX_CAPTURE_BYTES) {
+        stderrBuf += text
+      }
+      safeAppendLog(req.logPath, text)
+    })
+
+    child.on('error', (err) => {
+      safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
+      settleReject(
+        aborted ? createAbortError(`CLI run for ${req.runtimeId} cancelled`) : err
+      )
+    })
+
+    child.on('close', (code, sig) => {
+      if (aborted) {
+        settleReject(createAbortError(`CLI run for ${req.runtimeId} cancelled`))
+        return
+      }
+      if (timedOut) {
+        settleReject(new Error(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`))
+        return
+      }
+      settleResolve({
+        stdout: stdoutBuf,
+        stderr: stderrBuf,
+        exitCode: code,
+        exitSignal: sig
+      })
+    })
+  })
+
+  if (exitCode !== 0) {
+    const detail = (stderr.trim() || stdout.trim() || `signal=${exitSignal ?? 'none'}`).slice(-800)
+    safeAppendLog(
+      req.logPath,
+      `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
+    )
+    throw new Error(
+      `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
+    )
+  }
+
+  let extracted: { payload: unknown; rawOutput: string; modelUsed: string | null }
+  try {
+    extracted = extractRuntimePayload({
+      runtimeId: req.runtimeId,
+      stdout,
+      outputFilePath: invocation.outputFilePath,
+      modelOverride: req.modelOverride?.trim() || null
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [parse-error] ${msg}\n`)
+    throw err
+  }
+
+  let validated: T
+  try {
+    validated = req.zodSchema.parse(extracted.payload)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [schema-error] ${msg}\n`)
+    throw err
+  }
+
+  const durationMs = Date.now() - startedAt
+  safeAppendLog(
+    req.logPath,
+    `\n[${new Date().toISOString()}] [done] runtime=${req.runtimeId} durationMs=${durationMs}\n`
+  )
+
+  return {
+    data: validated,
+    rawOutput: extracted.rawOutput,
+    modelUsed: extracted.modelUsed,
+    durationMs
+  }
+}
+
+export function readRunLogTail(logPath: string | null, maxBytes = 12_000): string {
+  if (!logPath || !existsSync(logPath)) {
+    return ''
+  }
+
+  try {
+    const stat = statSync(logPath)
+    if (!stat.isFile() || stat.size === 0) {
+      return ''
+    }
+
+    const safeMaxBytes = Math.max(1, Math.floor(maxBytes))
+    if (stat.size <= safeMaxBytes) {
+      return readFileSync(logPath, 'utf-8')
+    }
+
+    const fd = openSync(logPath, 'r')
+    try {
+      const buffer = Buffer.alloc(safeMaxBytes)
+      const bytesRead = readSync(fd, buffer, 0, safeMaxBytes, stat.size - safeMaxBytes)
+      const slice = buffer.subarray(0, bytesRead)
+
+      // Skip up to 3 leading UTF-8 continuation bytes so we don't emit a broken code point
+      let start = 0
+      while (start < slice.length && start < 3 && (slice[start] & 0xc0) === 0x80) {
+        start++
+      }
+      return slice.subarray(start).toString('utf-8')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
+}

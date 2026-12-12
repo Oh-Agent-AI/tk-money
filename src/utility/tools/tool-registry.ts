@@ -1,0 +1,199 @@
+import type { ToolSpec } from '../../shared/contracts'
+
+const BUILTIN_TOOLS: readonly ToolSpec[] = [
+  // 4A Bridge Tools (reused from 4A-creative-team)
+  {
+    name: 'video_evidence_extract',
+    description:
+      'Extract frame sequences, Whisper transcript, and optional audio fingerprint evidence from a local reference video (4A visual-evidence-analysis bridge).',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0.02,
+    source: '4a_bridge'
+  },
+  {
+    name: 'fast_clone_blueprint',
+    description:
+      'Generate a lightweight Storyboard Blueprint and visual_lock.json for Fast Clone product testing from extracted video evidence.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0.05,
+    source: '4a_bridge'
+  },
+  {
+    name: 'pro_clone_director_analysis',
+    description:
+      'Run full D1-D8 director multi-dimensional analysis (1fps beats, 10fps transitions, 5-frame motion grids, audio fingerprint) for Pro Clone S-tier winners.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0.25,
+    source: '4a_bridge'
+  },
+  {
+    name: 'i2v_slot_generate',
+    description:
+      'Generate AI image-to-video clip for non-factory slots (MiniMax <=5-6s / LTX / Seedance) after G1-G6 prompt gates and visual_lock validation.',
+    riskLevel: 'write',
+    allowedRoles: ['creative'],
+    estimatedCostUsd: 0.35,
+    source: '4a_bridge'
+  },
+  {
+    name: 'export_jianying_and_ffmpeg',
+    description:
+      'Dual-export editable JianYing/CapCut multi-track draft and publish-ready FFmpeg MP4 (--target both) via 4A-creative-team/scripts/generate_capcut_draft.py.',
+    riskLevel: 'write',
+    allowedRoles: ['creative'],
+    estimatedCostUsd: 0.01,
+    source: '4a_bridge'
+  },
+
+  // Browser CDP Tools (isolated per-account WebContentsView sandbox)
+  {
+    name: 'competitor_public_inspect',
+    description:
+      'Read-only browser inspection of user-submitted public competitor profiles, video pages, and public comment pain points.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    requiredCapability: 'canBrowse',
+    estimatedCostUsd: 0,
+    source: 'browser_cdp'
+  },
+  {
+    name: 'tiktok_studio_prefill',
+    description:
+      'Upload video, fill localized caption/hashtags, set AI-generated disclosure, attach Shop product if allowed, and capture pre-publish screenshot in TikTok Studio.',
+    riskLevel: 'write',
+    allowedRoles: ['channel_tiktok'],
+    requiredCapability: 'canPublish',
+    estimatedCostUsd: 0,
+    source: 'browser_cdp'
+  },
+  {
+    name: 'tiktok_studio_publish',
+    description:
+      'Click final Publish in TikTok Studio after explicit human publish_confirm approval.',
+    riskLevel: 'publish',
+    allowedRoles: ['channel_tiktok'],
+    requiredCapability: 'canPublish',
+    estimatedCostUsd: 0,
+    source: 'browser_cdp'
+  },
+  {
+    name: 'tiktok_metrics_fetch',
+    description:
+      'Read account followers, video views, completion rate, clicks, and TikTok Shop GMV snapshots from TikTok Studio analytics.',
+    riskLevel: 'read',
+    allowedRoles: ['channel_tiktok', 'growth_analyst'],
+    requiredCapability: 'canBrowse',
+    estimatedCostUsd: 0,
+    source: 'browser_cdp'
+  },
+  {
+    name: 'youtube_studio_tag_product',
+    description:
+      'Semi-automated YouTube Studio workflow to attach Shopee/Lazada Shopping product tags or Related Video links and publish after human confirmation.',
+    riskLevel: 'publish',
+    allowedRoles: ['channel_youtube'],
+    requiredCapability: 'canAttachProduct',
+    estimatedCostUsd: 0,
+    source: 'browser_cdp'
+  },
+
+  // Platform API Tools
+  {
+    name: 'youtube_api_upload',
+    description:
+      'Upload Shorts video via YouTube Data API v3 (videos.insert, ~1,600 quota units, selfDeclaredMadeForKids=false, default unlisted pending approval).',
+    riskLevel: 'publish',
+    allowedRoles: ['channel_youtube'],
+    requiredCapability: 'canPublish',
+    estimatedCostUsd: 0,
+    source: 'platform_api'
+  },
+  {
+    name: 'youtube_api_metrics',
+    description:
+      'Fetch YouTube Shorts views, watch time, subscriber delta, and engagement metrics via YouTube Data/Analytics API.',
+    riskLevel: 'read',
+    allowedRoles: ['channel_youtube', 'growth_analyst'],
+    requiredCapability: 'canBrowse',
+    estimatedCostUsd: 0,
+    source: 'platform_api'
+  },
+
+  // Built-in ADE Tools
+  {
+    name: 'sku_tier_analyze',
+    description:
+      'Classify project SKUs into S/A/B tiers based on gross margin rate, return risk, visual demo strength, and market demand.',
+    riskLevel: 'read',
+    allowedRoles: ['coordinator', 'research', 'growth_analyst'],
+    estimatedCostUsd: 0.02,
+    source: 'builtin'
+  },
+  {
+    name: 'compliance_dedup_hash',
+    description:
+      'Compute SHA-256 and perceptual frame hashes to block duplicate uploads and prevent TikTok/YouTube Inauthentic Content flags.',
+    riskLevel: 'read',
+    allowedRoles: ['compliance', 'creative'],
+    estimatedCostUsd: 0,
+    source: 'builtin'
+  },
+  {
+    name: 'compliance_vlm_audit',
+    description:
+      'Run VLM pre-publish review checking platform policy, Made-for-Kids safety, IP/trademark risk, distortion, and first-3-second hook quality.',
+    riskLevel: 'read',
+    allowedRoles: ['compliance'],
+    estimatedCostUsd: 0.05,
+    source: 'builtin'
+  },
+  {
+    name: 'roi_attribution_report',
+    description:
+      'Aggregate organic/paid GMV, ad spend, completion rate, and SKU-level ROI into structured attribution reports and project memory updates.',
+    riskLevel: 'read',
+    allowedRoles: ['growth_analyst', 'coordinator'],
+    estimatedCostUsd: 0.02,
+    source: 'builtin'
+  },
+  {
+    name: 'ads_budget_suggest',
+    description:
+      'Generate read-only paid boost / ad budget recommendations for validated high-potential creatives (no spend executed).',
+    riskLevel: 'read',
+    allowedRoles: ['growth_analyst', 'coordinator'],
+    estimatedCostUsd: 0.02,
+    source: 'builtin'
+  },
+  {
+    name: 'ads_spend_execute',
+    description:
+      'Execute paid ad spend action on platform ad manager (disabled by default in MVP; strictly gated by canSpendAds capability and first_spend human approval).',
+    riskLevel: 'spend',
+    allowedRoles: ['coordinator'],
+    requiredCapability: 'canSpendAds',
+    estimatedCostUsd: 0,
+    source: 'builtin'
+  }
+]
+
+const TOOL_MAP = new Map<string, ToolSpec>(BUILTIN_TOOLS.map((tool) => [tool.name, tool]))
+
+export function listBuiltinTools(): ToolSpec[] {
+  return BUILTIN_TOOLS.map((tool) => ({
+    ...tool,
+    allowedRoles: [...tool.allowedRoles]
+  }))
+}
+
+export function getToolSpec(name: string): ToolSpec | undefined {
+  const tool = TOOL_MAP.get(name)
+  if (!tool) return undefined
+  return {
+    ...tool,
+    allowedRoles: [...tool.allowedRoles]
+  }
+}
