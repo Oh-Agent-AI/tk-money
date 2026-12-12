@@ -32,9 +32,23 @@ import { getToolSpec } from '../tools/tool-registry'
 
 const execFileAsync = promisify(execFile)
 
-const DEFAULT_FOUR_A_ROOT = 'C:\\Users\\gold3\\Code\\4A-creative-team'
-
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
+
+/**
+ * 有镜头没有真实画面（未绑定实拍素材、也未由模型生成，只渲染了深色占位片）时，
+ * 执行链路（placeholderPolicy: 'reject'）用它中断本次导出，绝不把占位成片登记成真实产出。
+ */
+export class PlaceholderShotsError extends Error {
+  readonly placeholderShotIds: string[]
+
+  constructor(shotIds: string[]) {
+    super(
+      `有 ${shotIds.length} 个镜头没有真实画面（${shotIds.join('、')}）：未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试`
+    )
+    this.name = 'PlaceholderShotsError'
+    this.placeholderShotIds = shotIds
+  }
+}
 
 function isImageFilePath(filePath: string): boolean {
   return IMAGE_EXTENSIONS.has(extname(filePath).toLowerCase())
@@ -65,12 +79,18 @@ export interface RunFastCloneReplicationOptions {
   guardrails: GuardrailEngine
   dataDir: string
   input: RunReplicationInput
+  /** 仅用于护栏预检的估价，不写入成本台账 */
   estimatedCostUsd?: number
-  recordCost?: boolean
   skipGuardrailCheck?: boolean
   signal?: AbortSignal
   logPath?: string
   mmxGeneratorOverride?: typeof generateVideoWithMmx
+  /**
+   * 占位镜头（没有真实画面、只渲染了深色占位片）的处理策略：
+   * - 'warn'（默认）：照常导出，但把占位镜头 id 放进 placeholderShotIds 并写告警（素材工坊人工调用走这条）；
+   * - 'reject'：只要出现占位镜头就抛 PlaceholderShotsError，且不登记任何产物资产。
+   */
+  placeholderPolicy?: 'warn' | 'reject'
 }
 
 function sanitizeDraftName(raw: string): string {
@@ -256,6 +276,19 @@ export async function runFastCloneReplication(
 
   const inputHash = createHash('sha256').update(benchmark.blueprintJson).digest('hex')
 
+  const useMmxMediaGen = Boolean(input.enableAiMediaGen && input.mediaRuntimeId === 'cli_mmx')
+  const placeholderPolicy = options.placeholderPolicy ?? 'warn'
+
+  /**
+   * 渲染前就能判定的“必然没有真实画面”：没绑定可用素材，也不会走 MiniMax 生成
+   * （模型生成只服务于 ai_generated / image_to_video 槽位）。这种镜头只会被渲染成
+   * 深色占位片，必须在登记任何产物前如实暴露。
+   */
+  const shotLacksRealFootage = (shot: StoryboardShot): boolean => {
+    const boundPathUsable = Boolean(shot.boundAssetPath && existsSync(shot.boundAssetPath))
+    return !boundPathUsable && !(useMmxMediaGen && shot.slotType !== 'factory_footage_slot')
+  }
+
   // 3. Allocate immutable versioned output directory (never overwrites prior versions)
   const versionNo = store.getNextAssetVersion(input.taskId ?? null, benchmark.id)
   const runTag = `${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 6)}`
@@ -267,12 +300,23 @@ export async function runFastCloneReplication(
   const draftDir = join(outDir, 'capcut_draft')
   const draftResourcesDir = join(draftDir, 'Resources')
 
+  // 尽早拒绝： reject 策略下凡是注定只能渲染占位片的镜头，开渲染前就中断，
+  // 不浪费时间也不产生任何产物文件。
+  if (placeholderPolicy === 'reject') {
+    const earlyPlaceholders = blueprint.shots
+      .filter((shot) => shotLacksRealFootage(shot))
+      .map((shot) => shot.shotId)
+    if (earlyPlaceholders.length > 0) {
+      throw new PlaceholderShotsError(earlyPlaceholders)
+    }
+  }
+
   mkdirSync(shotsDir, { recursive: true })
 
   let shotsRendered = 0
   const allClipPaths: string[] = []
   const warnings: string[] = []
-  const useMmxMediaGen = Boolean(input.enableAiMediaGen && input.mediaRuntimeId === 'cli_mmx')
+  const placeholderShotIds: string[] = []
   const mmxGenerator = options.mmxGeneratorOverride ?? generateVideoWithMmx
   const mmxDir = join(outDir, 'mmx_raw')
   const mmxLogPath = options.logPath ?? join(outDir, 'mmx.log')
@@ -294,6 +338,11 @@ export async function runFastCloneReplication(
       if (existsSync(priorClipPath) && statSync(priorClipPath).size > 0) {
         copyFileSync(priorClipPath, clipPath)
         reusedPriorClip = true
+        // 复用的旧片段与本次输入（同一蓝图、同一生成开关）行为一致：
+        // 上一版若没有真实画面，这里同样按占位镜头上报。
+        if (shotLacksRealFootage(shot)) {
+          placeholderShotIds.push(shot.shotId)
+        }
       }
     }
 
@@ -356,6 +405,14 @@ export async function runFastCloneReplication(
         throw createAbortError('Replication run cancelled by user')
       }
 
+      // MMX 尝试之后仍没有画面来源：这一镜只会渲染成深色占位片，必须如实记账并告警
+      if (!sourcePath) {
+        placeholderShotIds.push(shot.shotId)
+        warnings.push(
+          `${shot.shotId} 没有真实画面（未绑定实拍素材，模型也未生成），已渲染为深色占位片。`
+        )
+      }
+
       await renderSlotClip({
         sourcePath,
         durationSec: shot.durationSec,
@@ -365,6 +422,12 @@ export async function runFastCloneReplication(
       })
       shotsRendered += 1
     }
+  }
+
+  // reject 策略下，MiniMax 尝试失败导致的占位镜头也必须在登记产物前中断：
+  // 版本目录里已写出的文件允许保留，但绝不产生 asset 记录。
+  if (placeholderPolicy === 'reject' && placeholderShotIds.length > 0) {
+    throw new PlaceholderShotsError(placeholderShotIds)
   }
 
   // 4. Write 4A-creative-team compatible storyboard.json
@@ -402,15 +465,21 @@ export async function runFastCloneReplication(
   const wantMp4 = exportTarget === 'both' || exportTarget === 'ffmpeg'
   const wantDraft = exportTarget === 'both' || exportTarget === 'jianying'
 
-  const fourARoot = process.env.FOUR_A_ROOT ?? DEFAULT_FOUR_A_ROOT
-  const scriptPath = join(fourARoot, 'scripts', 'generate_capcut_draft.py')
+  // 4A-creative-team 目录只从环境变量读取：不再写死任何本机路径，
+  // 未配置时明确告知后果（没有剪映草稿），而不是静默降级。
+  const fourARoot = process.env.FOUR_A_ROOT
+  const scriptPath = fourARoot ? join(fourARoot, 'scripts', 'generate_capcut_draft.py') : null
   const safeName = sanitizeDraftName(`${benchmark.id}_v${versionNo}_${benchmark.title}`)
 
   let engine: CloneRunResult['engine'] = 'builtin_ffmpeg'
   let mp4Path: string | null = null
   let jianyingDraftDir: string | null = null
 
-  if (existsSync(scriptPath)) {
+  if (!fourARoot || !scriptPath) {
+    warnings.push(
+      '未配置环境变量 FOUR_A_ROOT（4A-creative-team 目录），未生成剪映草稿，只导出 FFmpeg 成片与素材包。'
+    )
+  } else if (existsSync(scriptPath)) {
     try {
       await runPythonCapcutScript(scriptPath, [
         '--storyboard',
@@ -451,6 +520,7 @@ export async function runFastCloneReplication(
       `未检测到 4A-creative-team 脚本（${scriptPath}），已使用内置 FFmpeg 引擎导出成片与降级素材包。`
     )
   }
+
 
   // Fallback MP4 concat when needed
   if (wantMp4 && !mp4Path) {
@@ -525,7 +595,8 @@ export async function runFastCloneReplication(
       runId: input.runId ?? null,
       versionNo,
       inputHash,
-      outputLabel: 'FFmpeg 成片',
+      // 如实标注拼接引擎：builtin_ffmpeg 只是片段拼接，不是 4A 脚本的完整成片产出
+      outputLabel: engine === 'builtin_ffmpeg' ? 'FFmpeg 拼接成片' : 'FFmpeg 成片',
       verificationStatus: 'verified',
       kind: 'generated_video',
       filePath: mp4Path,
@@ -584,17 +655,8 @@ export async function runFastCloneReplication(
     assetIds.push(draftAsset.id)
   }
 
-  if (options.recordCost !== false && exportCostUsd > 0) {
-    store.recordCost({
-      projectId: input.projectId,
-      skuId: input.skuId ?? null,
-      accountTrackId: input.accountTrackId ?? null,
-      taskId: input.taskId ?? null,
-      provider: engine === '4a_capcut_script' ? '4a_bridge' : 'builtin_ffmpeg',
-      model: 'export_jianying_and_ffmpeg',
-      amountUsd: exportCostUsd
-    })
-  }
+  // 这里不写成本台账：导出是本机 FFmpeg / 4A 脚本，没有付费调用，exportCostUsd 只是工具表里的估价。
+  // MiniMax 生成的真实费用目前也没有计量（adapter 未读取用量），同样不入账。
 
   store.recordAudit({
     projectId: input.projectId,
@@ -631,6 +693,7 @@ export async function runFastCloneReplication(
     shotsRendered,
     engine,
     warnings,
-    assetIds
+    assetIds,
+    placeholderShotIds
   }
 }

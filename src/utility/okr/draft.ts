@@ -6,11 +6,10 @@ import type {
   PlanPreview
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
-import { costPerOutputBaseline, hasAdSpendSnapshot, platformBaseline } from './baseline'
+import { hasAdSpendSnapshot, platformBaseline } from './baseline'
 import { toDayStr } from './dates'
 import {
   completionRateKr,
-  costPerOutputKr,
   RATE_SCALE,
   followersKr,
   guardrailKr,
@@ -24,13 +23,22 @@ import {
 // ==================== OKR 草案（Bot 随计划提出） ====================
 //
 // 按计划涉及的账号阶段决定口径：
-// - 养号（warmup）账号：粉丝、累计播放、完播率、单条成本、任务完成率。
+// - 养号（warmup）账号：粉丝、累计播放、完播率、任务完成率。
 // - 可挂车（limited / selling / scaling）账号：自然流 GMV 日均、发布条数、护栏拦截，
 //   付费 ROAS 只在已有广告花费快照时才提。
 // - 混合阶段各取代表指标，KR 总数封顶 5 条；没有任何账号轨道时按养号口径兜底。
+//
+// 不再提出「单条成本」KR：系统不把计划估价记成花费，cost_entries 没有真实数据来源，
+// 提出来必然无数据（既有周期里已存在的成本 KR 仍按原口径评估，模板见 kr-templates.ts）。
+//
+// 权重规则（相对权重，评分时会归一化，但各模式仍配成合计 1）：
+// 把成本 KR 原有的 0.15 分还给同模式剩下的 KR，保持「主指标 > 执行计数 > 护栏」的次序：
+// - warmup：粉丝 0.3、播放 0.25、完播率 0.25、任务完成率 0.2。
+// - selling：有付费 ROAS 时 GMV 0.4 / 发布 0.25 / 护栏 0.15 / ROAS 0.2；
+//   没有 ROAS 时 GMV 0.5 / 发布 0.3 / 护栏 0.2。
+// - mixed：本来就没有成本 KR，权重不变。
 
 export const CYCLE_DAYS_DEFAULT = 30
-export const COST_PER_OUTPUT_FALLBACK_TARGET = 0.6
 export const PUBLISH_COUNT_FALLBACK_TARGET = 12
 
 const WARMUP_STAGES: AccountStage[] = ['warmup']
@@ -52,25 +60,10 @@ function planItems(preview: PlanPreview | null | undefined): PlanPreview['items'
   return preview?.items ?? []
 }
 
-/** 单条成本目标 = 计划里创意任务的平均估价；没有计划信息时用兜底值 */
-function creativeCostTarget(preview: PlanPreview | null | undefined): number {
-  const estimates = planItems(preview)
-    .filter((item) => item.taskType === 'content' && item.agentRole === 'creative')
-    .map((item) => item.estimatedCostUsd)
-    .filter((c) => c > 0)
-  if (estimates.length === 0) return COST_PER_OUTPUT_FALLBACK_TARGET
-  return round(estimates.reduce((sum, c) => sum + c, 0) / estimates.length)
-}
-
 /** 发布条数目标 = 计划里的发布任务数；没有计划信息时用兜底值 */
 function publishTarget(preview: PlanPreview | null | undefined): number {
   const count = planItems(preview).filter((item) => item.taskType === 'publish').length
   return count > 0 ? count : PUBLISH_COUNT_FALLBACK_TARGET
-}
-
-function round(value: number, digits = 2): number {
-  const factor = 10 ** digits
-  return Math.round(value * factor) / factor
 }
 
 export function buildOkrDraft(
@@ -98,7 +91,6 @@ export function buildOkrDraft(
         : 'selling'
 
   const today = todayParam ?? toDayStr(new Date())
-  const costTarget = creativeCostTarget(preview)
   const keyResults: OkrDraftKr[] = []
 
   if (mode === 'mixed') {
@@ -139,20 +131,17 @@ export function buildOkrDraft(
       aggregate: 'avg',
       scale: RATE_SCALE
     }, today)
-    const costBaseline = costPerOutputBaseline(store, projectId, 'creative', 'content', today)
     keyResults.push(
       followersKr(groups.warmup, followersBaseline ?? 0),
-      viewsKr(viewsBaseline ?? 0, 0.2),
-      completionRateKr(completionBaseline ?? 0, 0.2),
-      costPerOutputKr(costBaseline, costTarget, 0.15),
-      taskCompletionRateKr(0.15)
+      viewsKr(viewsBaseline ?? 0, 0.25),
+      completionRateKr(completionBaseline ?? 0, 0.25),
+      taskCompletionRateKr(0.2)
     )
   } else {
     const gmvBaseline = platformBaseline(store, projectId, groups.selling, {
       field: 'organic_gmv_usd',
       aggregate: 'daily_avg'
     }, today)
-    const costBaseline = costPerOutputBaseline(store, projectId, 'creative', 'content', today)
     // 付费 ROAS 只在已有广告花费快照时才提，避免提出一条必然无数据的 KR
     const hasAdSpend = hasAdSpendSnapshot(store, projectId, groups.selling, today)
     const roasBaseline = hasAdSpend
@@ -161,14 +150,14 @@ export function buildOkrDraft(
           aggregate: 'roas'
         }, today)
       : null
+    // 有没有 ROAS，各条权重都配成合计 1（见文件头权重规则）
     keyResults.push(
-      organicGmvKr(groups.selling, gmvBaseline ?? 0, 0.35),
-      publishCountKr(publishTarget(preview), 0.2),
-      guardrailKr(0.15),
-      costPerOutputKr(costBaseline, costTarget, 0.15)
+      organicGmvKr(groups.selling, gmvBaseline ?? 0, hasAdSpend ? 0.4 : 0.5),
+      publishCountKr(publishTarget(preview), hasAdSpend ? 0.25 : 0.3),
+      guardrailKr(hasAdSpend ? 0.15 : 0.2)
     )
     if (hasAdSpend) {
-      keyResults.push(roasKr(roasBaseline ?? 0, 0.15))
+      keyResults.push(roasKr(roasBaseline ?? 0, 0.2))
     }
   }
 

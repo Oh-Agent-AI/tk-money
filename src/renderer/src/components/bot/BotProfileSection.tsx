@@ -184,7 +184,7 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
 
       {/* 权限边界说明（spec §10）：介绍属于「只是告诉模型」这一层 */}
       <p className="text-[10px] text-slate-500 leading-relaxed">
-        介绍决定 Bot 怎么想、怎么说，不能放宽权限：发布、花钱、改目标仍然要 CEO 确认；使用内置规则时，介绍只用于显示。
+        介绍决定 Bot 怎么想、怎么说，不能放宽权限：发布、花钱、改目标仍然要 CEO 确认。
       </p>
 
       {/* 反馈：失败红色错误行；成功简短提示 */}

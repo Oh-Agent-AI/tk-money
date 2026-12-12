@@ -68,6 +68,9 @@ export type RuntimeProviderId =
   | 'cli_codex'
   | 'cli_claude'
   | 'cli_gemini'
+  | 'cli_dsh'
+  | 'cli_mcode'
+  | 'cli_zcode'
   | 'cli_mmx'
   | 'local_builtin'
 
@@ -84,12 +87,22 @@ export interface RuntimeInfo {
   supportsCancel: boolean
   authStatus: 'ready' | 'missing_auth' | 'unknown'
   note: string
+  /**
+   * 最近一次真实调用（完整跑了一次推理或生成）的结果；从没跑过为 null 或缺省。
+   * 探测到已安装只说明命令存在，不等于能用，所以和 available 分开记录。
+   */
+  lastRealRun?: { ok: boolean; at: string; error: string | null } | null
 }
 
 export interface RuntimeBinding {
   agentRole: AgentRole
   runtimeId: RuntimeProviderId
   modelOverride: string | null
+  /**
+   * 推理强度（该 Agent 支持的 effort 档位，如 codex 的 medium / claude 的 high）。
+   * null = 交给 Agent 自己的默认；不支持 effort 的运行时始终为 null。
+   */
+  effort?: string | null
   mediaRuntimeId: RuntimeProviderId | null
   enableAiMediaGen: boolean
   /** 这份绑定从哪来：项目自己的覆盖，还是全局默认 */
@@ -101,6 +114,8 @@ export interface SetRuntimeBindingInput {
   agentRole: AgentRole
   runtimeId: RuntimeProviderId
   modelOverride?: string | null
+  /** 不传 = 保留现有值（切换运行时时会清空）；传 null/'' = 显式用默认 */
+  effort?: string | null
   mediaRuntimeId?: RuntimeProviderId | null
   enableAiMediaGen?: boolean
   /** 传入则写入该项目的覆盖；不传则改全局默认 */
@@ -171,6 +186,13 @@ export interface StoryboardBlueprint {
   visualLock: VisualLock
   hookSummary: string
   pacingNotes: string
+  /**
+   * 分镜骨架的来源，必须如实：
+   * - template：只按片长套了骨架模板，没有分析视频内容，口播词也是模板自带的；
+   * - model_enriched：骨架仍是模板，镜头描述与口播由模型根据关键帧改写。
+   * 旧数据没有这个字段，一律当作 template。
+   */
+  analysisSource?: 'template' | 'model_enriched'
 }
 
 export interface ImportAssetInput {
@@ -215,6 +237,11 @@ export interface CloneRunResult {
   engine: '4a_capcut_script' | 'builtin_ffmpeg'
   warnings: string[]
   assetIds: string[]
+  /**
+   * 没有真实画面、被渲染成占位片的镜头（没绑定实拍素材，也没由模型生成）。
+   * 非空时这份成片不是真实产出，调用方不能把它记成已生成的成片。
+   */
+  placeholderShotIds: string[]
 }
 
 export interface AccountCapabilities {
@@ -670,6 +697,12 @@ export interface ToolSpec {
   requiredCapability?: keyof AccountCapabilities
   estimatedCostUsd?: number
   source: 'builtin' | '4a_bridge' | 'browser_cdp' | 'platform_api'
+  /**
+   * 这条工具有没有实现。登记表里每一条都必须写明：
+   * implemented = 执行器真的会调用；planned = 只有名字和描述，没有任何代码执行它。
+   * 没写的（例如测试里临时定义的工具）在界面上按 planned 显示。
+   */
+  status?: 'implemented' | 'planned'
 }
 
 export interface GuardrailCheckInput {

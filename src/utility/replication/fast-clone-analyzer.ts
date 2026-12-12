@@ -313,10 +313,11 @@ export async function analyzeCompetitorVideo(
 
   const visualLock = buildVisualLock(cloneMode)
   const factorySlotsCount = shots.filter((s) => s.slotType === 'factory_footage_slot').length
-  const firstShot = shots[0]
 
-  const hookSummary = `首屏钩子 S01（0–${firstShot.endSec}s）采用强视觉切入，整片拆解为 ${shots.length} 镜（含 ${factorySlotsCount} 个工厂实拍强制锁定槽位），锁骨架换血肉即可快速生成多变体测款片。`
-  const pacingNotes = `原片时长 ${videoMeta.durationSec.toFixed(2)}s（${videoMeta.width}x${videoMeta.height} @ ${videoMeta.fps}fps，${videoMeta.hasAudio ? '含音轨' : '无音轨'}），平均单镜 ${(cursor / shots.length).toFixed(2)}s，输出统一规范为 1080x1920 30fps 9:16 竖屏。`
+  // 如实标注：这里只有真实抽帧 + 按片长套模板的骨架，没有分析视频内容。
+  // 钩子/口播等描述都是模板示例，绝不能写成对原片的观察结论。
+  const hookSummary = `骨架草稿：按片长 ${totalDuration}s 套用 ${shots.length} 镜模板（含 ${factorySlotsCount} 个实拍槽位）。没有分析视频内容，口播词是模板示例，需要模型或人工改写。`
+  const pacingNotes = `原片时长 ${videoMeta.durationSec.toFixed(2)}s（${videoMeta.width}x${videoMeta.height} @ ${videoMeta.fps}fps，${videoMeta.hasAudio ? '含音轨' : '无音轨'}）；各镜头时长为按片长套用模板的切分值，不代表对原片剪辑节奏的观测。输出统一规范为 1080x1920 30fps 9:16 竖屏。`
 
   return {
     benchmarkId,
@@ -325,6 +326,7 @@ export async function analyzeCompetitorVideo(
     shots,
     visualLock,
     hookSummary,
-    pacingNotes
+    pacingNotes,
+    analysisSource: 'template'
   }
 }

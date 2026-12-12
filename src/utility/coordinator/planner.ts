@@ -33,6 +33,9 @@ export interface ConfirmPlanResult {
 }
 
 const RESEARCH_KEYWORD_RE = /竞品|爆款|拆解|对标|选品|teardown|benchmark/i
+/** Bot 没有可用的主 Agent 时，制定计划抛出的说明 */
+const NO_AGENT_PLAN_MESSAGE =
+  'Bot 没有接入可用的 Agent，无法制定计划。请先在对话上方的 Agent 选择器里选一个已安装的 Agent。'
 const MAX_CACHED_PREVIEWS = 200
 const previewCache = new Map<string, PlanPreview>()
 
@@ -77,7 +80,7 @@ function filterSkills(candidates: Array<string | null>, availableIds: Set<string
 function defaultAcceptanceCriteriaFor(taskType: TaskType, isWarmup: boolean): string[] {
   switch (taskType) {
     case 'research':
-      return ['已完成本地竞品视频抽帧与结构化分镜蓝图', '已输出 visual_lock 约束与工厂实拍槽位标注']
+      return ['已完成本地竞品视频抽帧', '分镜骨架已保存，且已由模型改写或标记为模板待人工完成']
     case 'content':
       return isWarmup
         ? ['已生成可播放的养号成片 MP4', '确认画面无挂车元素与竞品水印']
@@ -181,8 +184,8 @@ export function previewPlan(
     items.push({
       key: researchKey,
       title: `竞品爆款拆解与分镜蓝图提取（${primarySku ? primarySku.code : project.category}）`,
-      deliverable: '结构化分镜蓝图、visual_lock.json 与工厂实拍槽位标注',
-      description: `响应指令「${prompt}」：执行 Fast Clone 爆款拆解，输出结构化分镜蓝图、visual_lock.json 与 factory_footage_slot 槽位标注。`,
+      deliverable: '分镜蓝图（存入项目的竞品记录）与抽帧证据',
+      description: `响应指令「${prompt}」：对竞品视频做真实抽帧，按片长套用分镜骨架模板；绑定模型时由模型根据关键帧改写镜头描述与口播，否则保存模板草稿并转人工在素材工坊完成。`,
       taskType: 'research',
       agentRole: 'research',
       accountTrackId: singleScopedAccount?.id ?? null,
@@ -244,11 +247,11 @@ export function previewPlan(
         },
         {
           key: complianceKey,
-          title: `[${account.name}] 发布前合规与防同质复核（养号）`,
+          title: `[${account.name}] 发布前合规复核（养号，绑定模型时加 AI 审片）`,
           deliverable: '合规初审报告（可读性 + SHA-256 查重 + 平台规则）',
-          description: `双层门控审片：检查 AI 披露、非重复画面${
-            account.platform === 'youtube_shorts' ? '及 YouTube 非儿童向标记' : ''
-          }，确认无违规导流或挂车元素。`,
+          description: `复核产物文件可读性、SHA-256 跨账号防同质与平台基础规则，检查养号文案不得包含挂车导购引导${
+            account.platform === 'youtube_shorts' ? '，并核验 YouTube 非儿童向标记' : ''
+          }；绑定模型时附加 AI 审片。`,
           taskType: 'compliance',
           agentRole: 'compliance',
           accountTrackId: account.id,
@@ -267,7 +270,7 @@ export function previewPlan(
           key: publishKey,
           title: `[${account.name}] 发布审批与人工发布登记（养号不挂车）`,
           deliverable: '发布审批记录与人工发布登记凭证（不挂车）',
-          description: `针对隔离分区 ${account.partitionId} 整理养号标题与标签（严禁挂车），提交发布审批单并在平台人工发布后登记内容 ID。`,
+          description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布，再回来登记平台内容 ID；不挂载商品。`,
           taskType: 'publish',
           agentRole: chRole,
           accountTrackId: account.id,
@@ -325,11 +328,11 @@ export function previewPlan(
           },
           {
             key: complianceKey,
-            title: `[${account.name}] 挂车片发布前双层门控审片`,
+            title: `[${account.name}] 发布前合规复核（文件与查重校验，绑定模型时加 AI 审片）`,
             deliverable: '挂车片合规复核报告（完整性 + SHA-256 防同质 + 平台规则）',
-            description: `核验商品实物外观一致性、AI 内容标注、前 3 秒钩子与跨账号防同质${
-              account.platform === 'youtube_shorts' ? '、YouTube 非儿童向' : ''
-            }。`,
+            description: `复核产物文件可读性、SHA-256 跨账号防同质与平台基础规则${
+              account.platform === 'youtube_shorts' ? '，并核验 YouTube 非儿童向标记' : ''
+            }；绑定模型时附加 AI 审片（竞品水印、实物一致性与前 3 秒钩子质量）。`,
             taskType: 'compliance',
             agentRole: 'compliance',
             accountTrackId: account.id,
@@ -346,9 +349,9 @@ export function previewPlan(
           },
           {
             key: publishKey,
-            title: `[${account.name}] 挂车发布审批与人工发布登记（${account.stage}）`,
+            title: `[${account.name}] 挂车发布审批与人工发布登记`,
             deliverable: `${skuLabel} 挂车发布审批单与平台内容 ID 登记记录`,
-            description: `围绕 ${skuLabel} 在隔离分区 ${account.partitionId} 核对带货文案与挂车信息，提交发布审批并在人工完成平台发布后登记结果。`,
+            description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布并挂载 ${skuLabel}，再回来登记平台内容 ID。`,
             taskType: 'publish',
             agentRole: chRole,
             accountTrackId: account.id,
@@ -559,8 +562,9 @@ export async function previewPlanWithRuntime(
   cliRunnerOverride?: typeof runStructuredCli
 ): Promise<PlanPreview> {
   const binding = store.getRuntimeBinding('coordinator', projectId)
+  // 计划只由主 Agent 制定（spec-项目Bot §6.1）：规则计划器不单独给 CEO，只作为参考基线交给 Agent
   if (!isBrainCliRuntime(binding.runtimeId)) {
-    return previewPlan(store, skills, projectId, prompt, scope)
+    throw new Error(NO_AGENT_PLAN_MESSAGE)
   }
 
   // Build deterministic baseline first (validates project & scope, creates ZERO DB tasks)
@@ -620,7 +624,16 @@ export async function previewPlanWithRuntime(
         sellingPoints: s.sellingPoints
       }))
     )}`,
-    `可用技能 ID：${JSON.stringify(Array.from(availableSkillIds))}`,
+    `可用技能列表：${JSON.stringify(
+      skills
+        .filter((s) => availableSkillIds.has(s.id))
+        .map((s) => ({
+          id: s.id,
+          description: s.description,
+          platforms: s.platforms,
+          stages: s.stages
+        }))
+    )}`,
     `本地规则参考基线：${JSON.stringify(
       baseline.items.map((item) => ({
         key: item.key,
@@ -642,6 +655,7 @@ export async function previewPlanWithRuntime(
       zodSchema: CoordinatorPlanCliSchema,
       workDir: runWorkDir,
       modelOverride: binding.modelOverride,
+      effort: binding.effort ?? null,
       logPath
     })
 
@@ -757,16 +771,12 @@ export async function previewPlanWithRuntime(
     cachePreview(cliPreview)
     return cliPreview
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err)
-    const fallbackPreview: PlanPreview = {
-      ...baseline,
-      warnings: [
-        ...baseline.warnings,
-        `Coordinator CLI (${binding.runtimeId}) 调用失败，已自动降级为本地规则计划预览：${errMsg}`
-      ]
+    // 制定失败不降级成模板计划：模板不是对目标的理解，原样抛给调用方如实告诉 CEO。
+    // zod 的报错是一大段 JSON，换成人话
+    if (err instanceof z.ZodError) {
+      throw new Error('Agent 返回的计划格式不合法')
     }
-    cachePreview(fallbackPreview)
-    return fallbackPreview
+    throw err
   }
 }
 
@@ -990,8 +1000,8 @@ export function planTasksFromPrompt(
       skuId: primarySku?.id ?? null,
       taskType: 'research',
       title: `竞品爆款拆解与分镜蓝图提取（${primarySku ? primarySku.code : project.category}）`,
-      deliverable: '结构化分镜蓝图与 visual_lock.json',
-      description: `响应指令「${prompt}」：执行 Fast Clone 爆款拆解，输出结构化分镜蓝图、visual_lock.json 与 factory_footage_slot 槽位标注。`,
+      deliverable: '分镜蓝图（存入项目的竞品记录）与抽帧证据',
+      description: `响应指令「${prompt}」：对竞品视频做真实抽帧，按片长套用分镜骨架模板；绑定模型时由模型根据关键帧改写镜头描述与口播，否则保存模板草稿并转人工在素材工坊完成。`,
       agentRole: 'research',
       skills: researchSkills,
       estimatedCostUsd: 0.4
@@ -1042,11 +1052,11 @@ export function planTasksFromPrompt(
         skuId: null,
         parentTaskId: creativeTask.id,
         taskType: 'compliance',
-        title: `[${account.name}] 发布前合规与防同质复核（养号）`,
+        title: `[${account.name}] 发布前合规复核（养号，绑定模型时加 AI 审片）`,
         deliverable: '合规初审报告（不挂车）',
-        description: `双层门控审片：检查 AI 披露、非重复画面${
-          account.platform === 'youtube_shorts' ? '及 YouTube 非儿童向标记' : ''
-        }，确认无违规导流或挂车元素。`,
+        description: `复核产物文件可读性、SHA-256 跨账号防同质与平台基础规则，检查养号文案不得包含挂车导购引导${
+          account.platform === 'youtube_shorts' ? '，并核验 YouTube 非儿童向标记' : ''
+        }；绑定模型时附加 AI 审片。`,
         agentRole: 'compliance',
         skills: filterSkills([platSkill, 'stage-warmup'], availableSkillIds),
         estimatedCostUsd: 0.15
@@ -1058,9 +1068,9 @@ export function planTasksFromPrompt(
         skuId: null,
         parentTaskId: complianceTask.id,
         taskType: 'publish',
-        title: `[${account.name}] 预填发布草稿（养号不挂车，待人工确认）`,
+        title: `[${account.name}] 发布审批与人工发布登记（养号不挂车）`,
         deliverable: '发布审批单与人工发布登记记录',
-        description: `在隔离分区 ${account.partitionId} 预填标题与标签，不挂载商品，推送 Needs you 卡片待人工确认发布。`,
+        description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布，再回来登记平台内容 ID；不挂载商品。`,
         agentRole: chRole,
         skills: filterSkills([platSkill], availableSkillIds),
         estimatedCostUsd: 0
@@ -1105,11 +1115,11 @@ export function planTasksFromPrompt(
         skuId: targetSku?.id ?? null,
         parentTaskId: creativeTask.id,
         taskType: 'compliance',
-        title: `[${account.name}] 挂车片发布前双层门控审片`,
+        title: `[${account.name}] 发布前合规复核（文件与查重校验，绑定模型时加 AI 审片）`,
         deliverable: '挂车片合规复核报告',
-        description: `核验商品实物外观一致性、AI 内容标注、前 3 秒钩子与跨账号防同质${
-          account.platform === 'youtube_shorts' ? '、YouTube 非儿童向' : ''
-        }。`,
+        description: `复核产物文件可读性、SHA-256 跨账号防同质与平台基础规则${
+          account.platform === 'youtube_shorts' ? '，并核验 YouTube 非儿童向标记' : ''
+        }；绑定模型时附加 AI 审片（竞品水印、实物一致性与前 3 秒钩子质量）。`,
         agentRole: 'compliance',
         skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
         estimatedCostUsd: 0.2
@@ -1121,9 +1131,9 @@ export function planTasksFromPrompt(
         skuId: targetSku?.id ?? null,
         parentTaskId: complianceTask.id,
         taskType: 'publish',
-        title: `[${account.name}] 挂车预填与发布审批（${account.stage}）`,
+        title: `[${account.name}] 挂车发布审批与人工发布登记`,
         deliverable: `${skuLabel} 发布审批与人工发布登记`,
-        description: `在隔离分区 ${account.partitionId} 预填带货文案与 ${skuLabel} 商品挂载信息，生成 Needs you 发布确认卡片。`,
+        description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布并挂载 ${skuLabel}，再回来登记平台内容 ID。`,
         agentRole: chRole,
         skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
         estimatedCostUsd: 0

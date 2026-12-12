@@ -187,6 +187,17 @@ export function buildWorkflow(store: AdeStore, input: RetroInput): RetroSection 
     costByRole.set(run.role, (costByRole.get(run.role) ?? 0) + run.costUsd)
   }
 
+  // 成本只认真实台账（cost_entries）：系统不把计划估价记成花费，
+  // 没有台账时不能按角色显示成本 $0.00，必须如实说没有数据
+  const hasCostEntries =
+    Number(
+      (
+        store.db
+          .prepare('SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ?')
+          .get(input.objective.projectId) as Record<string, unknown>
+      ).cnt ?? 0
+    ) > 0
+
   const stageStats: Array<{ role: string; trouble: number; text: string }> = []
   for (const [role, list] of byRole) {
     const failed = list.filter((t) => t.status === 'failed').length
@@ -196,11 +207,13 @@ export function buildWorkflow(store: AdeStore, input: RetroInput): RetroSection 
       durations.length > 0
         ? round(durations.reduce((s, m) => s + m, 0) / durations.length, 1)
         : null
-    const cost = costByRole.get(role) ?? list.reduce((s, t) => s + t.actualCostUsd, 0)
+    const costText = hasCostEntries
+      ? `，成本 ${formatUsd(costByRole.get(role) ?? list.reduce((s, t) => s + t.actualCostUsd, 0))}`
+      : '，成本：暂无真实用量数据'
     lines.push(
       `${ROLE_LABELS[role] ?? role}：任务 ${list.length}，失败 ${failed}，待处理 ${pending}，平均耗时 ${
         avgMinutes != null ? `${avgMinutes} 分钟` : '无运行记录'
-      }，成本 ${formatUsd(cost)}`
+      }${costText}`
     )
     stageStats.push({
       role,

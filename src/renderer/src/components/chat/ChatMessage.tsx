@@ -3,11 +3,10 @@ import type { BotAction, BotMessage, Task } from '@shared/contracts'
 import { ROLE_META, TASK_STATUS_META } from '@renderer/components/task-card/meta'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
-import { isFallbackNoticeMessage, parseBotText, type ChatInlineSegment } from './chat-helpers'
+import { parseBotText, type ChatInlineSegment } from './chat-helpers'
 import { PlanMessageCard } from './PlanMessageCard'
 import {
   BotAvatar,
-  FallbackNoticeLine,
   KindChip,
   ReportChip,
   RetroChip,
@@ -190,11 +189,6 @@ export function ChatMessageItem({
         </div>
       </div>
     )
-  }
-
-  // 外部 Agent 没响应、已按内置规则处理的说明（spec §6.6）：一行灰色小字，不要头像、不要大气泡
-  if (isFallbackNoticeMessage(message)) {
-    return <FallbackNoticeLine message={message} />
   }
 
   if (message.kind === 'plan') {

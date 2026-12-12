@@ -450,6 +450,13 @@ describe('computeMetric 五种口径', () => {
       const none = computeMetric(store, kr, { start: D5, end: D5 })
       expect(none.actual).toBeNull()
       expect(none.note).toContain('没有符合条件的已完成任务')
+
+      // 有完成任务但窗口内没有真实成本记录 → 无数据，绝不能算成"成本为 0"
+      const t5 = creativeContent(5)
+      markTaskDone(store, t5.id, D3)
+      const noCost = computeMetric(store, kr, { start: D3, end: D3 })
+      expect(noCost.actual).toBeNull()
+      expect(noCost.note).toContain('没有真实成本记录')
     } finally {
       store.close()
     }
@@ -541,9 +548,10 @@ describe('OKR 草案', () => {
       expect(followers.metric).toMatchObject({ kind: 'platform_metric', field: 'followers', aggregate: 'latest' })
       expect(followers.target).toBe(1000) // 账号阶段目标默认 1000 粉
       expect(draft.keyResults.some((k) => k.metric.kind === 'task_completion_rate')).toBe(true)
-      expect(
-        draft.keyResults.some((k) => k.metric.kind === 'cost_per_output' && k.direction === 'lower')
-      ).toBe(true)
+      // 不再提出「单条成本」KR：cost_entries 没有真实数据来源（权重规则见 draft.ts 头注释）
+      expect(draft.keyResults.some((k) => k.metric.kind === 'cost_per_output')).toBe(false)
+      expect(draft.keyResults.map((k) => k.weight)).toEqual([0.3, 0.25, 0.25, 0.2])
+      expect(draft.keyResults.reduce((sum, k) => sum + k.weight, 0)).toBeCloseTo(1, 5)
     } finally {
       store.close()
     }
@@ -587,21 +595,27 @@ describe('OKR 草案', () => {
       }
 
       const withoutAd = buildOkrDraft(store, projectId, '挂车放量', preview)
-      expect(withoutAd.keyResults.length).toBe(4)
+      expect(withoutAd.keyResults.length).toBe(3)
       const gmv = withoutAd.keyResults[0]
       expect(gmv.metric).toMatchObject({ kind: 'platform_metric', field: 'organic_gmv_usd', aggregate: 'daily_avg' })
       expect(gmv.target).toBe(500)
       const publish = withoutAd.keyResults.find((k) => k.metric.kind === 'publish_count')!
       expect(publish.target).toBe(2) // 计划里的发布任务数（p1、p2）
       expect(withoutAd.keyResults.some((k) => k.metric.kind === 'platform_metric' && k.metric.aggregate === 'roas')).toBe(false)
+      // 成本 KR 不再提出；没有 ROAS 时权重 GMV 0.5 / 发布 0.3 / 护栏 0.2（合计 1）
+      expect(withoutAd.keyResults.some((k) => k.metric.kind === 'cost_per_output')).toBe(false)
+      expect(withoutAd.keyResults.map((k) => k.weight)).toEqual([0.5, 0.3, 0.2])
 
       // 有了广告花费快照之后才提付费 ROAS（基线计算的"今天"注入为快照之后）
       snap(store, accountId, null, 'v1', D1, { paidGmvUsd: 300, adSpendUsd: 100 })
       const withAd = buildOkrDraft(store, projectId, '挂车放量', preview, D2)
-      expect(withAd.keyResults.length).toBe(5)
+      expect(withAd.keyResults.length).toBe(4)
       const roas = withAd.keyResults.find((k) => k.metric.aggregate === 'roas')!
       expect(roas.direction).toBe('higher')
       expect(roas.target).toBe(2.5)
+      expect(withAd.keyResults.some((k) => k.metric.kind === 'cost_per_output')).toBe(false)
+      // 有 ROAS 时权重 GMV 0.4 / 发布 0.25 / 护栏 0.15 / ROAS 0.2（合计 1）
+      expect(withAd.keyResults.map((k) => k.weight)).toEqual([0.4, 0.25, 0.15, 0.2])
     } finally {
       store.close()
     }
@@ -875,6 +889,106 @@ describe('OKR 运行时', () => {
       expect(lowReport.skillRevisionProposals.join('\n')).toContain(
         '本周期平均完播率 20.0%，低于目标 30%'
       )
+    } finally {
+      store.close()
+    }
+  })
+
+  it('既有周期里的单条成本 KR：没有真实成本时评分为无数据，记了花费才有数字，复盘照常生成', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId, accountId, skuId } = setupProject(store)
+      const svc = makeService(store)
+      const draft = simpleDraft()
+      draft.keyResults.push({
+        title: '单条成片制作成本',
+        metric: { kind: 'cost_per_output', agentRole: 'creative', taskType: 'content' },
+        direction: 'lower',
+        baseline: 0.8,
+        target: 0.6,
+        unit: 'USD/条',
+        dataSource: '成本台账（cost_entries）合计 ÷ 窗口内完成的创意任务数',
+        weight: 0.2
+      })
+      const objective = svc.okr.setObjective(projectId, draft, 'ceo')
+      snap(store, accountId, skuId, 'v1', D0, { followers: 500 })
+      const costKrId = store.listKeyResults(objective.id)[2].id
+
+      // 没有真实成本记录：actual / score 都是 null（不能按 0 成本给满分），其余 KR 照常评分
+      const evaluations = svc.okr.evaluate(objective.id)
+      expect(evaluations).toHaveLength(3)
+      const noCost = evaluations.find((e) => e.keyResultId === costKrId)!
+      expect(noCost.actual).toBeNull()
+      expect(noCost.score).toBeNull()
+
+      // 记一笔真实花费（台账与任务完成时间都落在窗口内）后再评：这条 KR 才有数字
+      const task = store.createTask({ projectId, taskType: 'content', agentRole: 'creative', title: '创意 1' })
+      markTaskDone(store, task.id, D2)
+      store.recordCost({ projectId, taskId: task.id, provider: 'x', model: 'y', amountUsd: 0.3 })
+      store.db.prepare('UPDATE cost_entries SET created_at = ?').run(iso(D2))
+      svc.setNow(Date.parse('2026-12-14T10:00:00.000Z'))
+      const withCost = svc.okr.evaluate(objective.id).find((e) => e.keyResultId === costKrId)!
+      expect(withCost.actual).toBe(0.3)
+      expect(withCost.score).not.toBeNull()
+
+      // 带成本 KR 的旧周期照常出期末评分与复盘，不崩
+      svc.setNow(Date.parse('2027-01-13T10:00:00.000Z'))
+      const retro = svc.okr.closeCycle(objective.id)
+      expect(retro.report.keyResults).toHaveLength(3)
+      expect(retro.report.nextCycleDraft!.keyResults).toHaveLength(3)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('周报花费行：没有真实成本台账时如实说暂无数据，记了花费才显示金额并核对月预算', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId, accountId, skuId } = setupProject(store)
+      const svc = makeService(store)
+      svc.okr.setObjective(projectId, simpleDraft(), 'ceo')
+      snap(store, accountId, skuId, 'v1', D0, { followers: 400 })
+
+      svc.setNow(Date.parse('2026-12-19T10:00:00.000Z'))
+      const first = svc.okr.runDueChecks(projectId)
+      expect(first.kind).toBe('weekly')
+      expect(first.message?.text).toContain('- 本期花费：暂无真实用量数据，未与月预算 $500.00 核对')
+      expect(first.message?.text).not.toContain('本期花费 $0.00')
+
+      // 记一笔真实花费（台账时间落在周期内）后，周报按台账金额与月预算核对
+      const task = store.createTask({ projectId, taskType: 'content', agentRole: 'creative', title: '创意 1' })
+      store.recordCost({ projectId, taskId: task.id, provider: 'x', model: 'y', amountUsd: 1.5 })
+      store.db.prepare('UPDATE cost_entries SET created_at = ?').run(iso(D3))
+
+      svc.setNow(Date.parse('2026-12-26T10:00:01.000Z'))
+      const second = svc.okr.runDueChecks(projectId)
+      expect(second.kind).toBe('weekly')
+      expect(second.message?.text).toContain('- 本期花费 $1.50，对比项目月预算 $500.00（已用 0.3%）')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('复盘的工作流成本行：没有真实成本台账时如实说暂无数据，记了花费才显示金额', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const svc = makeService(store)
+      const objective = svc.okr.setObjective(projectId, simpleDraft(), 'ceo')
+      const task = store.createTask({ projectId, taskType: 'content', agentRole: 'creative', title: '创意 1' })
+      markTaskDone(store, task.id, D1)
+      svc.okr.evaluate(objective.id)
+
+      const retro = svc.okr.closeCycle(objective.id)
+      const workflow = retro.report.workflow.lines.join('\n')
+      expect(workflow).toContain('成本：暂无真实用量数据')
+      expect(workflow).not.toContain('成本 $0.00')
+
+      // 记一笔真实花费（台账时间落在周期内）后，工作流按台账显示该角色的成本
+      store.recordCost({ projectId, taskId: task.id, provider: 'x', model: 'y', amountUsd: 2 })
+      store.db.prepare('UPDATE cost_entries SET created_at = ?').run(iso(D2))
+      const regenerated = svc.okr.closeCycle(objective.id)
+      expect(regenerated.report.workflow.lines.join('\n')).toContain('成本 $2.00')
     } finally {
       store.close()
     }

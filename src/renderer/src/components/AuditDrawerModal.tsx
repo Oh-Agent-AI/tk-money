@@ -22,9 +22,11 @@ import type {
   AuditLog,
   RuntimeInfo,
   RuntimeProviderId,
-  ToolRiskLevel
+  ToolRiskLevel,
+  ToolSpec
 } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { runtimeRealRunBadge } from './chat/agent-switcher-helpers'
 import { BrowserDiagnostics } from './settings/BrowserDiagnostics'
 
 const BINDABLE_ROLES: { role: AgentRole; hint: string }[] = [
@@ -63,6 +65,9 @@ const RUNTIME_FALLBACK_LABEL: Record<RuntimeProviderId, string> = {
   cli_codex: 'Codex CLI',
   cli_claude: 'Claude Code',
   cli_gemini: 'Gemini CLI',
+  cli_dsh: 'DeepSeek Harness',
+  cli_mcode: 'MiniMax Code',
+  cli_zcode: 'ZCode CLI',
   cli_mmx: 'MiniMax mmx',
   local_builtin: '内置本地引擎'
 }
@@ -78,6 +83,31 @@ const RISK_BADGE: Record<ToolRiskLevel, { label: string; className: string }> = 
   write: { label: '写入', className: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
   publish: { label: '发布', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
   spend: { label: '花费', className: 'bg-rose-500/15 text-rose-300 border-rose-500/30' }
+}
+
+/** 工具登记表的实现状态徽标：没有标 status 的（如测试里临时定义的）按「未实现（仅规划）」处理 */
+function toolStatusBadge(tool: ToolSpec): { label: string; className: string; title: string } {
+  if (tool.status === 'implemented') {
+    return {
+      label: '已实现',
+      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      title: '执行器代码真的会调用这个工具。'
+    }
+  }
+  return {
+    label: '未实现（仅规划）',
+    className: 'bg-slate-800 text-slate-400 border-slate-700',
+    title: '这条工具目前只有名字和描述，没有任何执行器代码会调用它，不要当作可用能力。'
+  }
+}
+
+/** 已实现工具排在前面，组内保持登记顺序（稳定排序） */
+function sortToolsImplementedFirst(tools: ToolSpec[]): ToolSpec[] {
+  return [...tools].sort((a, b) => {
+    const aImplemented = a.status === 'implemented' ? 0 : 1
+    const bImplemented = b.status === 'implemented' ? 0 : 1
+    return aImplemented - bImplemented
+  })
 }
 
 const AUDIT_BADGE: Record<AuditLog['decision'], { label: string; className: string }> = {
@@ -252,12 +282,14 @@ export function EngineSettingsContent() {
               <Terminal className="w-3.5 h-3.5 text-emerald-400" />
               本机 CLI 探测矩阵
               <span className="text-[11px] font-normal text-slate-400">
-                （外部可用 {availableExternalCliCount} /{' '}
+                （外部已安装 {availableExternalCliCount} /{' '}
                 {runtimes.filter((r) => r.id !== 'local_builtin').length}）
               </span>
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              自动探测本机已安装的命令行 Agent 与媒体 CLI；未安装时自动回落至内置本地零费用引擎。
+              自动探测本机已安装的命令行 Agent 与媒体
+              CLI；未安装时自动回落至内置本地零费用引擎（主 Agent 除外：Bot 必须使用已安装的
+              Agent）。「已安装」只代表命令存在，不代表能跑通——用每张卡片右下的「实测一次」真实跑一次推理验证。
             </p>
           </div>
 
@@ -343,9 +375,25 @@ export function EngineSettingsContent() {
                             ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                             : 'bg-slate-800 text-slate-400 border-slate-700'
                         }`}
+                        title={
+                          rt.available
+                            ? '本机检测到该 CLI。只代表命令存在，不代表推理能跑通。'
+                            : '本机没有检测到该 CLI。'
+                        }
                       >
-                        {rt.available ? '可用' : '未安装'}
+                        {rt.available ? '已安装' : '未安装'}
                       </span>
+                      {(() => {
+                        const realRunBadge = runtimeRealRunBadge(rt)
+                        return realRunBadge ? (
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${realRunBadge.className}`}
+                            title={realRunBadge.title}
+                          >
+                            {realRunBadge.label}
+                          </span>
+                        ) : null
+                      })()}
                       <span
                         className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${authBadge.className}`}
                       >
@@ -387,7 +435,7 @@ export function EngineSettingsContent() {
                     </p>
                   )}
 
-                  {/* Connectivity Test Button + Inline Result */}
+                  {/* 实测按钮 + 结果行：真实调用一次（推理 CLI 跑最小推理；媒体 CLI 只查安装与鉴权，不计费） */}
                   <div className="pt-1 border-t border-slate-800/80 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span
@@ -407,9 +455,16 @@ export function EngineSettingsContent() {
                         ) : (
                           <Play className="w-3 h-3" />
                         )}
-                        {isTestingThis ? '测试中...' : '连通性测试'}
+                        {isTestingThis ? '实测中...' : '实测一次'}
                       </button>
                     </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      {rt.id === 'cli_mmx'
+                        ? '媒体引擎只做不计费的安装与鉴权探测，绝不触发视频/语音生成。'
+                        : rt.id === 'local_builtin'
+                          ? '内置引擎是本地规则流水线，无模型，不需要也无法实测推理。'
+                          : '会真实调用一次最小推理（最多等 75 秒），跑通才算可用。'}
+                    </p>
 
                     {testRes && (
                       <div
@@ -426,21 +481,26 @@ export function EngineSettingsContent() {
                             ) : (
                               <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                             )}
-                            {testRes.ok ? '连通正常' : '连通失败'}
+                            {testRes.ok ? '实测通过' : '实测失败'}
                           </span>
                           <span className="text-[10px] font-mono opacity-80">
                             {testRes.durationMs}ms
                           </span>
                         </div>
-                        {testRes.error ? (
+                        {testRes.output && (
+                          <p
+                            className={`text-[11px] break-words ${
+                              testRes.ok ? 'text-emerald-200/90' : 'text-rose-200/90'
+                            }`}
+                          >
+                            {testRes.output}
+                          </p>
+                        )}
+                        {testRes.error && (
                           <p className="text-[11px] text-rose-200/90 break-words">
                             {testRes.error}
                           </p>
-                        ) : testRes.output ? (
-                          <p className="text-[11px] text-emerald-200/90 break-words font-mono">
-                            {testRes.output}
-                          </p>
-                        ) : null}
+                        )}
                       </div>
                     )}
                   </div>
@@ -459,7 +519,8 @@ export function EngineSettingsContent() {
             Agent 角色执行引擎绑定表（所有项目的默认值）
           </h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            为每个核心 Agent 角色指定默认调用的 CLI 引擎与可选模型覆写；如所选 CLI 不可用，可随时切回内置本地引擎。
+            为每个核心 Agent 角色指定默认调用的 CLI 引擎与可选模型覆写；如所选 CLI
+            不可用，可随时切回内置本地引擎（总控 / 主 Agent 除外）。
             这里改的是<b className="text-slate-300 font-semibold">所有项目的默认值</b>
             ：单个项目可以在对话页的 Bot 设置里为本项目覆盖主 Agent，没有覆盖的项目沿用这里的默认。
           </p>
@@ -484,17 +545,25 @@ export function EngineSettingsContent() {
             const isSavingThis = savingRole === role
             const isSavedThis = savedRole === role
 
-            const roleOptions = selectableBrainOptions.some(
-              (o) => o.id === draft.runtimeId
-            )
-              ? selectableBrainOptions
+            // 总控是项目 Bot 的主 Agent：内置规则不再是候选；当前停在 local_builtin 时
+            // 要如实显示「未选择 Agent」，让用户看见真实状态并改选已安装的 Agent
+            const isCoordinator = role === 'coordinator'
+            const baseOptions = isCoordinator
+              ? selectableBrainOptions.filter((o) => o.id !== 'local_builtin')
+              : selectableBrainOptions
+
+            const roleOptions = baseOptions.some((o) => o.id === draft.runtimeId)
+              ? baseOptions
               : [
-                  ...selectableBrainOptions,
+                  ...baseOptions,
                   {
                     id: draft.runtimeId,
-                    label: `${
-                      RUNTIME_FALLBACK_LABEL[draft.runtimeId] ?? draft.runtimeId
-                    }（当前不可用）`
+                    label:
+                      isCoordinator && draft.runtimeId === 'local_builtin'
+                        ? '未选择 Agent（Bot 无法回复）'
+                        : `${
+                            RUNTIME_FALLBACK_LABEL[draft.runtimeId] ?? draft.runtimeId
+                          }（当前不可用）`
                   }
                 ]
 
@@ -775,6 +844,10 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
   const { skills, tools, executorCapabilities } = useAdeStore()
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null)
 
+  // 已实现工具排前，未实现（仅规划）排后；组内保持登记顺序
+  const sortedTools = useMemo(() => sortToolsImplementedFirst(tools), [tools])
+  const implementedToolCount = sortedTools.filter((t) => t.status === 'implemented').length
+
   return (
     <section
       className={standalone ? 'flex-1 min-h-0 overflow-y-auto p-5 space-y-6' : 'p-5 space-y-6'}
@@ -918,28 +991,44 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
 
       {/* Section C: Registered Tools */}
       <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-          <Wrench className="w-3.5 h-3.5 text-emerald-400" />
-          已注册工具 ({tools.length})
-        </h3>
+        <div>
+          <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+            <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+            已注册工具 ({tools.length} · 已实现 {implementedToolCount} · 仅规划{' '}
+            {tools.length - implementedToolCount})
+          </h3>
+          <p className="text-[11px] text-slate-400 mt-0.5">
+            只有标「已实现」的工具会被执行器真的调用；「未实现（仅规划）」目前只有名字和描述，不能当作可用能力。
+          </p>
+        </div>
         {tools.length === 0 ? (
           <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
             暂无已注册工具
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {tools.map((tool) => {
+            {sortedTools.map((tool) => {
               const risk = RISK_BADGE[tool.riskLevel]
+              const statusBadge = toolStatusBadge(tool)
+              const implemented = tool.status === 'implemented'
               return (
                 <div
                   key={tool.name}
-                  className="rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5"
+                  className={`rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5 ${
+                    implemented ? '' : 'opacity-75'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-mono font-semibold text-slate-100 truncate">
                       {tool.name}
                     </span>
                     <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${statusBadge.className}`}
+                        title={statusBadge.title}
+                      >
+                        {statusBadge.label}
+                      </span>
                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
                         {tool.source}
                       </span>

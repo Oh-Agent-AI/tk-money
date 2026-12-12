@@ -19,7 +19,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createUtilityRuntime } from '../index'
 import { computeFileSha256, probeVideo } from '../media/ffprobe-ffmpeg'
 import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
-import { runFastCloneReplication } from '../replication/four-a-bridge'
+import { PlaceholderShotsError, runFastCloneReplication } from '../replication/four-a-bridge'
 import { getToolSpec } from '../tools/tool-registry'
 
 const execFileAsync = promisify(execFile)
@@ -84,6 +84,7 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
   let store: AdeStore
   let guardrails: GuardrailEngine
   let dataDir: string
+  let prevFourARoot: string | undefined
 
   beforeAll(async () => {
     tempRoot = mkdtempSync(join(tmpdir(), 'tk-money-repl-'))
@@ -96,10 +97,24 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
 
     store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
     guardrails = new GuardrailEngine(store, getToolSpec)
+
+    // 本机如果装有 4A-creative-team，把它通过环境变量暴露给断言用例
+    // （桥接实现只认 FOUR_A_ROOT，不再写死任何本机路径）
+    const realFourARoot = 'C:\\Users\\gold3\\Code\\4A-creative-team'
+    if (
+      !process.env.FOUR_A_ROOT &&
+      existsSync(join(realFourARoot, 'scripts', 'generate_capcut_draft.py'))
+    ) {
+      prevFourARoot = undefined
+      process.env.FOUR_A_ROOT = realFourARoot
+    }
   }, 60_000)
 
   afterAll(() => {
     store?.close()
+    if (prevFourARoot === undefined && process.env.FOUR_A_ROOT === 'C:\\Users\\gold3\\Code\\4A-creative-team') {
+      delete process.env.FOUR_A_ROOT
+    }
     if (tempRoot && existsSync(tempRoot)) {
       rmSync(tempRoot, { recursive: true, force: true })
     }
@@ -136,6 +151,15 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
       expect(blueprint.videoMeta.height).toBe(1280)
       expect(blueprint.videoMeta.durationSec).toBeGreaterThanOrEqual(2.5)
       expect(blueprint.videoMeta.hasAudio).toBe(true)
+
+      // 蓝图必须如实标注：骨架是模板，没有分析视频内容
+      expect(blueprint.analysisSource).toBe('template')
+      expect(blueprint.hookSummary).toContain('骨架草稿')
+      expect(blueprint.hookSummary).toContain(`按片长 ${Math.round(blueprint.videoMeta.durationSec * 10) / 10}s`)
+      expect(blueprint.hookSummary).toContain('没有分析视频内容')
+      expect(blueprint.hookSummary).not.toContain('强视觉切入')
+      expect(blueprint.pacingNotes).toContain('不代表对原片剪辑节奏的观测')
+      expect(blueprint.pacingNotes).not.toContain('平均单镜')
 
       expect(blueprint.shots.length).toBeGreaterThanOrEqual(3)
       expect(blueprint.shots.length).toBeLessThanOrEqual(6)
@@ -221,8 +245,12 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
       expect(firstRun.mp4Path).not.toBeNull()
       expect(existsSync(firstRun.mp4Path!)).toBe(true)
       expect(statSync(firstRun.mp4Path!).size).toBeGreaterThan(0)
-      if (existsSync('C:\\Users\\gold3\\Code\\4A-creative-team\\scripts\\generate_capcut_draft.py')) {
-        expect(firstRun.warnings).toEqual([])
+      // 未绑定素材的钩子镜头被如实上报为占位镜头（warn 策略下仍导出，但绝不能被记成真实产出）
+      expect(firstRun.placeholderShotIds).toEqual(['S01'])
+      expect(firstRun.warnings.some((w) => w.includes('S01'))).toBe(true)
+      const fourARootNow = process.env.FOUR_A_ROOT
+      if (fourARootNow && existsSync(join(fourARootNow, 'scripts', 'generate_capcut_draft.py'))) {
+        expect(firstRun.warnings.filter((w) => !w.includes('S01'))).toEqual([])
         expect(firstRun.engine).toBe('4a_capcut_script')
         expect(existsSync(join(firstRun.jianyingDraftDir!, 'draft_content.json'))).toBe(true)
       }
@@ -284,6 +312,8 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
       expect(singleShotRun.shotsRendered).toBe(1)
       expect(singleShotRun.versionNo).toBe(2)
       expect(singleShotRun.outputDir).not.toBe(firstRun.outputDir)
+      // 复用的旧片段若来自占位镜头，同样必须如实上报
+      expect(singleShotRun.placeholderShotIds).toEqual(['S01'])
 
       // Prior v1 version files must remain completely immutable
       expect(statSync(v1UntouchedClipPath).mtimeMs).toBe(v1UntouchedMtime)
@@ -393,6 +423,8 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
         expect(runResult.versionNo).toBe(1)
         expect(runResult.jianyingVerified).toBe(false)
         expect(runResult.outputLabel).toBe('降级素材包（仅 FFmpeg 成片）')
+        // warn 策略（素材工坊手动路径）：占位镜头照常导出但必须逐镜上报
+        expect(runResult.placeholderShotIds).toEqual(['S01', 'S02', 'S03'])
         expect(runResult.warnings.length).toBeGreaterThan(0)
         expect(runResult.mp4Path).not.toBeNull()
         expect(existsSync(runResult.mp4Path!)).toBe(true)
@@ -505,12 +537,131 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
         expect(meta.jianyingVerified).toBe(false)
         expect(meta.degraded).toBe(true)
 
-        // Direct replication run records export cost entry
-        expect(store.getDailySpend({ projectId: project.id })).toBeGreaterThan(0)
+        // 素材工坊直接导出同样不把估价记成花费：本机 FFmpeg / 4A 脚本没有付费调用
+        expect(store.getDailySpend({ projectId: project.id })).toBe(0)
+        expect(store.getMonthlySpend({ projectId: project.id })).toBe(0)
       } finally {
         if (prevFourARoot === undefined) {
           delete process.env.FOUR_A_ROOT
         } else {
+          process.env.FOUR_A_ROOT = prevFourARoot
+        }
+      }
+    },
+    90_000
+  )
+
+  it(
+    'says so explicitly when FOUR_A_ROOT is unset: no JianYing draft, only FFmpeg concat output, and placeholder shots are reported under warn',
+    async () => {
+      const project = store.createProject({
+        name: 'No 4A Root Project',
+        market: 'SEA',
+        category: '解压玩具'
+      })
+      const bmId = 'bm_no_four_a_root'
+      const bp = await analyzeCompetitorVideo({
+        benchmarkId: bmId,
+        videoPath: competitorVideoPath,
+        cloneMode: 'fast',
+        workDir: join(dataDir, 'benchmarks', bmId)
+      })
+      store.createBenchmark({
+        id: bmId,
+        projectId: project.id,
+        platform: 'tiktok',
+        sourceUrl: competitorVideoPath,
+        title: '未配置 4A 根目录',
+        cloneMode: 'fast',
+        blueprintJson: JSON.stringify(bp),
+        visualLockJson: JSON.stringify(bp.visualLock)
+      })
+
+      const prevFourARoot = process.env.FOUR_A_ROOT
+      delete process.env.FOUR_A_ROOT
+      try {
+        const res = await runFastCloneReplication({
+          store,
+          guardrails,
+          dataDir,
+          input: {
+            projectId: project.id,
+            benchmarkId: bmId,
+            exportTarget: 'both'
+          }
+        })
+
+        expect(res.engine).toBe('builtin_ffmpeg')
+        expect(res.jianyingVerified).toBe(false)
+        expect(res.warnings).toContain(
+          '未配置环境变量 FOUR_A_ROOT（4A-creative-team 目录），未生成剪映草稿，只导出 FFmpeg 成片与素材包。'
+        )
+        // 未绑定素材的镜头在 warn 策略下照常导出，但必须逐镜如实上报
+        expect(res.placeholderShotIds).toEqual(['S01', 'S02', 'S03'])
+        const mp4Asset = store.listAssets(project.id).find((a) => a.kind === 'generated_video')!
+        expect(mp4Asset.outputLabel).toBe('FFmpeg 拼接成片')
+      } finally {
+        if (prevFourARoot !== undefined) {
+          process.env.FOUR_A_ROOT = prevFourARoot
+        }
+      }
+    },
+    90_000
+  )
+
+  it(
+    'throws PlaceholderShotsError and registers no assets under placeholderPolicy: reject (detected before rendering)',
+    async () => {
+      const project = store.createProject({
+        name: 'Reject Placeholder Project',
+        market: 'SEA',
+        category: '解压玩具'
+      })
+      const bmId = 'bm_reject_placeholder'
+      const bp = await analyzeCompetitorVideo({
+        benchmarkId: bmId,
+        videoPath: competitorVideoPath,
+        cloneMode: 'fast',
+        workDir: join(dataDir, 'benchmarks', bmId)
+      })
+      store.createBenchmark({
+        id: bmId,
+        projectId: project.id,
+        platform: 'tiktok',
+        sourceUrl: competitorVideoPath,
+        title: '占位镜头拒绝导出',
+        cloneMode: 'fast',
+        blueprintJson: JSON.stringify(bp),
+        visualLockJson: JSON.stringify(bp.visualLock)
+      })
+
+      const prevFourARoot = process.env.FOUR_A_ROOT
+      delete process.env.FOUR_A_ROOT
+      try {
+        const runPromise = runFastCloneReplication({
+          store,
+          guardrails,
+          dataDir,
+          input: {
+            projectId: project.id,
+            benchmarkId: bmId,
+            exportTarget: 'both'
+          },
+          placeholderPolicy: 'reject'
+        })
+
+        await expect(runPromise).rejects.toBeInstanceOf(PlaceholderShotsError)
+        const caught = (await runPromise.catch((e) => e)) as PlaceholderShotsError
+        expect(caught.placeholderShotIds).toEqual(['S01', 'S02', 'S03'])
+        expect(caught.message).toContain(
+          '未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试'
+        )
+
+        // 拒绝路径绝不登记任何产物资产，也根本不该开始写版本目录
+        expect(store.listAssets(project.id)).toHaveLength(0)
+        expect(existsSync(join(dataDir, 'replications', bmId))).toBe(false)
+      } finally {
+        if (prevFourARoot !== undefined) {
           process.env.FOUR_A_ROOT = prevFourARoot
         }
       }

@@ -1,9 +1,15 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
+import { Check, ChevronDown, Cpu } from 'lucide-react'
 import type { RuntimeProviderId } from '@shared/contracts'
-import { getSeedModelSuggestions } from './agent-switcher-helpers'
+import { filterAgentModelChoices, getAgentModelChoices } from '@shared/agent-model-catalog'
 
 /**
- * 「模型」一栏：输入框 + 示例模型点选。对话页切换面板与 Bot 设置面板的主 Agent
- * 共用这一块（交互与文案保持一致）：留空用默认模型，示例仅供点选、不校验。
+ * 「模型」一栏：可搜索的模型选择器 + 自由输入。
+ * 对话页切换面板与 Bot 设置面板的主 Agent 共用这一块：
+ * - 留空 = 交给 CLI 自己的默认模型；
+ * - 列表来自 @shared/agent-model-catalog 的静态目录，点选即明确指定；
+ * - 目录里没有的模型仍可直接输入（原样传给 CLI --model）。
  */
 export function AgentModelField({
   inputId,
@@ -22,61 +28,238 @@ export function AgentModelField({
   onModelCommit: () => void
   onPickSeedModel: (model: string) => void
 }) {
-  const seedModels = getSeedModelSuggestions(currentRuntimeId)
+  const choices = getAgentModelChoices(currentRuntimeId)
+  const [open, setOpen] = useState(false)
+  const [highlighted, setHighlighted] = useState(-1)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+
+  const query = modelDraft.trim()
+  const filtered = useMemo(() => filterAgentModelChoices(choices, query), [choices, query])
+  const exactMatch = choices.some((choice) => choice.id === query)
+
+  // 搜索词变化后旧的高亮行可能不存在了，重置到「无高亮」
+  useEffect(() => {
+    setHighlighted(-1)
+  }, [query])
+
+  // 点击外部关闭列表；输入框失焦本身仍走 onModelCommit 保存
+  useEffect(() => {
+    if (!open) return
+    const handleMouseDown = (e: MouseEvent): void => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    return () => document.removeEventListener('mousedown', handleMouseDown)
+  }, [open])
+
+  const commitDraft = (): void => {
+    setOpen(false)
+    onModelCommit()
+  }
+
+  const pickModel = (model: string): void => {
+    setOpen(false)
+    // 已经保存成同一个值就不重复落盘
+    if (model === (modelDraft.trim() || '')) return
+    onPickSeedModel(model)
+  }
+
+  // 键盘在「默认模型 + 目录项 + 自定义项」之间移动
+  const optionCount = filtered.length
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setOpen(true)
+      setHighlighted((curr) => (optionCount === 0 ? -1 : (curr + 1) % optionCount))
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setOpen(true)
+      setHighlighted((curr) =>
+        optionCount === 0 ? -1 : (curr - 1 + optionCount) % optionCount
+      )
+      return
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      if (open && highlighted >= 0 && filtered[highlighted]) {
+        pickModel(filtered[highlighted].id)
+      } else {
+        commitDraft()
+      }
+      return
+    }
+    if (e.key === 'Escape') {
+      setOpen(false)
+    }
+  }
+
+  const showCustomRow = query.length > 0 && !exactMatch
+
+  /** 一行模型：label 为主，id 与描述为辅 */
+  const renderChoice = (
+    modelId: string,
+    label: string,
+    description: string | undefined,
+    selected: boolean,
+    active: boolean
+  ): ReactNode => (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      disabled={saving}
+      // 阻止输入框失焦抢先保存，点选统一走 onPickSeedModel
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => pickModel(modelId)}
+      className={`w-full text-left px-2 py-1.5 rounded-md flex items-start gap-1.5 transition-colors cursor-pointer disabled:cursor-default ${
+        selected
+          ? 'bg-indigo-500/15 text-indigo-200'
+          : active
+            ? 'bg-slate-800/80 text-slate-200'
+            : 'text-slate-300 hover:bg-slate-800/70'
+      }`}
+    >
+      <span className={`w-3.5 h-3.5 shrink-0 mt-0.5 flex items-center justify-center ${selected ? 'text-indigo-300' : 'text-transparent'}`}>
+        <Check className="w-3.5 h-3.5" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="text-xs font-medium truncate">{label}</span>
+          <span className="text-[10px] font-mono text-slate-500 truncate">{modelId}</span>
+        </span>
+        {description && (
+          <span className="block text-[10px] text-slate-500 leading-relaxed">{description}</span>
+        )}
+      </span>
+    </button>
+  )
+
   return (
-    <div className="space-y-1.5">
+    <div ref={rootRef} className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <label htmlFor={inputId} className="text-[10px] text-slate-400">
           模型
         </label>
-        <span className="text-[10px] text-slate-500">留空用默认模型</span>
+        <span className="text-[10px] text-slate-500">
+          {choices.length > 0 ? `${choices.length} 个可选 · 留空用默认` : '留空用默认模型'}
+        </span>
       </div>
-      <input
-        id={inputId}
-        type="text"
-        value={modelDraft}
-        disabled={saving}
-        onChange={(e) => onModelDraftChange(e.target.value)}
-        onBlur={onModelCommit}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            onModelCommit()
-          }
-        }}
-        placeholder="留空使用 CLI 默认模型"
-        className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-60"
-      />
-      {seedModels.length > 0 ? (
-        <div className="space-y-1">
-          <div className="flex flex-wrap gap-1">
-            {seedModels.map((model) => (
-              <button
-                key={model}
-                type="button"
-                disabled={saving}
-                // 阻止输入框失焦抢先触发模型保存，示例点选统一走点击保存
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onPickSeedModel(model)}
-                className={`px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors cursor-pointer ${
-                  modelDraft.trim() === model
-                    ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
-                } disabled:cursor-default`}
-              >
-                {model}
-              </button>
-            ))}
-          </div>
-          <p className="text-[10px] text-slate-500 leading-relaxed">
-            以上为常用示例，仅供点选；模型是否有效由 CLI 决定。
-          </p>
+
+      <div className="relative">
+        <Cpu className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          id={inputId}
+          type="text"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={`${inputId}-listbox`}
+          aria-autocomplete="list"
+          autoComplete="off"
+          value={modelDraft}
+          disabled={saving}
+          onChange={(e) => {
+            onModelDraftChange(e.target.value)
+            setOpen(true)
+          }}
+          onFocus={() => setOpen(true)}
+          onBlur={commitDraft}
+          onKeyDown={handleKeyDown}
+          placeholder={choices.length > 0 ? '搜索或输入模型，留空用默认' : '输入模型名，留空用默认'}
+          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 pl-7 pr-7 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-60"
+        />
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={saving}
+          aria-label={open ? '收起模型列表' : '展开模型列表'}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setOpen((v) => !v)}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-500 hover:text-slate-300 cursor-pointer disabled:cursor-default"
+        >
+          <ChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+        </button>
+      </div>
+
+      {open && (
+        <div
+          id={`${inputId}-listbox`}
+          role="listbox"
+          aria-label="可选模型"
+          className="max-h-56 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-1 space-y-0.5"
+        >
+          {!query && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={!modelDraft.trim()}
+              disabled={saving}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pickModel('')}
+              className={`w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 text-xs transition-colors cursor-pointer ${
+                !modelDraft.trim()
+                  ? 'bg-indigo-500/15 text-indigo-200'
+                  : 'text-slate-300 hover:bg-slate-800/70'
+              }`}
+            >
+              <span className={`w-3.5 h-3.5 flex items-center justify-center ${!modelDraft.trim() ? 'text-indigo-300' : 'text-transparent'}`}>
+                <Check className="w-3.5 h-3.5" />
+              </span>
+              默认模型（留空）
+            </button>
+          )}
+
+          {filtered.map((choice, index) =>
+            renderChoice(
+              choice.id,
+              choice.label,
+              choice.description,
+              choice.id === query,
+              index === highlighted
+            )
+          )}
+
+          {showCustomRow && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={false}
+              disabled={saving}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={commitDraft}
+              className="w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 text-xs text-amber-200/90 hover:bg-slate-800/70 transition-colors cursor-pointer"
+            >
+              <span className="w-3.5 h-3.5 shrink-0" />
+              <span className="min-w-0">
+                按原样使用 <span className="font-mono">{query}</span>
+              </span>
+            </button>
+          )}
+
+          {filtered.length === 0 && !showCustomRow && (
+            <div className="px-2 py-2 text-[11px] text-slate-500">
+              {choices.length === 0
+                ? '该 Agent 没有内置模型列表，直接输入模型名即可。'
+                : '没有匹配的模型，可直接按原样输入。'}
+            </div>
+          )}
         </div>
-      ) : (
-        <p className="text-[10px] text-slate-500 leading-relaxed">
-          该 Agent 没有内置示例模型，留空即用它的默认模型。
-        </p>
       )}
+
+      <p className="text-[10px] text-slate-500 leading-relaxed">
+        {currentRuntimeId === 'cli_dsh'
+          ? 'DSH 的默认路由（deepseek-official）需要 DEEPSEEK_API_KEY；用账号登录时选 deepseek-account/…，也可手填 provider/model。'
+          : currentRuntimeId === 'cli_mcode'
+            ? 'MiniMax Code 用 provider/model 写模型（如 minimax/M2）；留空使用它的默认模型。'
+            : currentRuntimeId === 'cli_zcode'
+              ? 'ZCode 的 headless 模式不接受模型参数；此处留空即可，模型请在 ZCode 内切换。'
+              : choices.length > 0
+                ? '列表来自 Orca 的静态模型目录；点选后会把模型 id 原样传给该 CLI，是否有效由 CLI 决定。'
+                : '该 Agent 的模型由账号或 CLI 决定，可留空使用它的默认模型。'}
+      </p>
     </div>
   )
 }

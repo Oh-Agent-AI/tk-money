@@ -1,16 +1,19 @@
 import { Check, CircleAlert, Cpu, Loader2 } from 'lucide-react'
 import type { RuntimeProviderId } from '@shared/contracts'
+import type { AgentEffortChoice } from '@shared/agent-model-catalog'
 import type { AgentRuntimeOption, RuntimeBadge } from './agent-switcher-helpers'
 import { AgentModelField } from './AgentModelField'
 
 export interface AgentSwitcherMenuProps {
   options: AgentRuntimeOption[]
-  /** 当前生效（面板内选中）的运行时；内置规则没有模型一栏 */
-  currentRuntimeId: RuntimeProviderId
+  /** 当前生效（面板内选中）的运行时；没有绑定可用 Agent 时为 null，不显示模型一栏 */
+  currentRuntimeId: RuntimeProviderId | null
   /** 当前生效绑定的来源：本项目自设 / 沿用全局；没有绑定时视作沿用全局 */
   scopeBadge: RuntimeBadge
   /** 当前生效绑定是不是本项目自设（决定是否显示「恢复沿用全局默认」） */
   isProjectScoped: boolean
+  /** 面板展开方向：默认向下；嵌在输入框底部时向上 */
+  menuPlacement?: 'up' | 'down'
   /** 仅当来源是本项目自设时出现，点击恢复沿用全局默认 */
   onRestoreGlobal: () => void
   modelDraft: string
@@ -19,6 +22,11 @@ export interface AgentSwitcherMenuProps {
   onModelCommit: () => void
   onSelectRuntime: (option: AgentRuntimeOption) => void
   onPickSeedModel: (model: string) => void
+  /** 当前强度档位（'' = Agent 默认） */
+  effortDraft: string
+  /** 当前运行时/模型可选的强度档位；为空时不显示这一栏 */
+  effortChoices: readonly AgentEffortChoice[]
+  onEffortChange: (effort: string) => void
   /** 打开右栏的 Bot 设置面板（介绍 + 主 Agent 配置） */
   onOpenBotSettings: () => void
   /** 打开设置并停在「执行引擎」页签：改的是所有项目的全局默认 */
@@ -36,12 +44,16 @@ export function AgentSwitcherMenu({
   currentRuntimeId,
   scopeBadge,
   isProjectScoped,
+  menuPlacement = 'down',
   onRestoreGlobal,
   modelDraft,
   onModelDraftChange,
   onModelCommit,
   onSelectRuntime,
   onPickSeedModel,
+  effortDraft,
+  effortChoices,
+  onEffortChange,
   onOpenBotSettings,
   onOpenGlobalEngines,
   saving,
@@ -49,15 +61,13 @@ export function AgentSwitcherMenu({
   error,
   savedNote
 }: AgentSwitcherMenuProps) {
-  const isBuiltinSelected = currentRuntimeId === 'local_builtin'
-
   return (
     <div
       role="listbox"
       aria-label="总控 Agent 切换"
-      className={`absolute right-0 top-full mt-1.5 z-30 w-[320px] rounded-xl border border-slate-700 bg-slate-900 shadow-xl p-3 space-y-2.5 ${
-        saving ? 'pointer-events-none opacity-60' : ''
-      }`}
+      className={`absolute z-30 w-[340px] rounded-xl border border-slate-700 bg-slate-900 shadow-xl p-3 space-y-2.5 ${
+        menuPlacement === 'up' ? 'left-0 bottom-full mb-1.5' : 'right-0 top-full mt-1.5'
+      } ${saving ? 'pointer-events-none opacity-60' : ''}`}
     >
       {/* 标题与说明 */}
       <div className="space-y-0.5">
@@ -80,7 +90,7 @@ export function AgentSwitcherMenu({
         </p>
       </div>
 
-      {/* 运行时列表：内置规则 + 本机探测到的推理类 CLI */}
+      {/* 运行时列表：本机探测到的推理类 CLI */}
       <div className="space-y-1">
         {options.map((option) => {
           const isSelected = option.id === currentRuntimeId
@@ -117,22 +127,16 @@ export function AgentSwitcherMenu({
                   <span className={isSelected ? 'text-indigo-200' : undefined}>
                     {option.name}
                   </span>
-                  {!option.isBuiltin && (
-                    <span className="text-[10px] font-mono text-slate-500">
-                      {option.version ?? '未检出版本'}
-                    </span>
-                  )}
-                </span>
-                {option.isBuiltin && (
-                  <span className="block text-[10px] text-slate-500 pl-5">
-                    {option.subtitle}
+                  <span className="text-[10px] font-mono text-slate-500">
+                    {option.version ?? '未检出版本'}
                   </span>
-                )}
+                </span>
               </span>
               <span className="flex items-center gap-1 shrink-0 pt-0.5">
                 {option.badges.map((badge) => (
                   <span
                     key={badge.label}
+                    title={badge.title}
                     className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${badge.className}`}
                   >
                     {badge.label}
@@ -150,6 +154,13 @@ export function AgentSwitcherMenu({
         )}
       </div>
 
+      {/* 没选 Agent 时如实提示：Bot 无法回复，先装一个 Agent */}
+      {currentRuntimeId === null && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300 leading-relaxed">
+          还没有选择 Agent，Bot 暂时无法回复。请选一个已安装的 Agent。
+        </div>
+      )}
+
       {/* 来源与恢复入口：本项目自设时可以一键回到沿用全局默认 */}
       {isProjectScoped && (
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
@@ -166,9 +177,9 @@ export function AgentSwitcherMenu({
         </div>
       )}
 
-      {/* 模型一栏：内置规则没有；外部 CLI 可留空用默认模型 */}
-      {!isBuiltinSelected && (
-        <div className="pt-2 border-t border-slate-800/80">
+      {/* 模型 + 推理强度：选中 Agent 后才有；都留空=交给该 Agent 自己的默认 */}
+      {currentRuntimeId !== null && (
+        <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
           <AgentModelField
             inputId="agent-switcher-model"
             currentRuntimeId={currentRuntimeId}
@@ -178,6 +189,46 @@ export function AgentSwitcherMenu({
             onModelCommit={onModelCommit}
             onPickSeedModel={onPickSeedModel}
           />
+
+          {effortChoices.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">推理强度</span>
+                <span className="text-[10px] text-slate-500">留空用 Agent 默认</span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onEffortChange('')}
+                  className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                    effortDraft === ''
+                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                  }`}
+                >
+                  默认
+                </button>
+                {effortChoices.map((choice) => (
+                  <button
+                    key={choice.id}
+                    type="button"
+                    disabled={saving}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => onEffortChange(choice.id)}
+                    className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                      effortDraft === choice.id
+                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                    }`}
+                  >
+                    {choice.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

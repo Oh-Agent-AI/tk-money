@@ -7,9 +7,6 @@ export const BOT_NAME_MAX_LENGTH = 24
 export const BOT_TAGLINE_MAX_LENGTH = 80
 export const BOT_INSTRUCTIONS_MAX_LENGTH = 2000
 
-/** 外部 Agent 没响应、这一条改用内置规则处理时，Bot 发出的说明以此开头；界面把它显示成一行小字 */
-export const BOT_FALLBACK_NOTICE_PREFIX = '外部 Agent 未响应：'
-
 export const DEFAULT_BOT_NAME = '项目 Bot'
 export const DEFAULT_BOT_TAGLINE =
   '这个项目的 AI 项目经理：把目标拆成任务，派给执行 Agent，盯住进度和结果。'

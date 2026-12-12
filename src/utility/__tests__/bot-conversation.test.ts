@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import type { BotMessage, PlanPreview, RuntimeBinding, SkillMeta } from '../../shared/contracts'
-import { BOT_FALLBACK_NOTICE_PREFIX } from '../../shared/bot-profile'
 import {
   BOT_INSTRUCTIONS_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
@@ -13,9 +13,11 @@ import {
   DEFAULT_BOT_TAGLINE
 } from '../../shared/bot-profile'
 import {
-  buildBuiltinChatReply,
+  buildAgentFailureMessage,
   buildConversationPrompt,
-  buildFallbackNotice,
+  buildNoAgentMessage,
+  buildPlanFailureMessage,
+  describeCliFailure,
   interpretWithRuntime,
   runtimeDisplayName,
   summarizeCliFailure,
@@ -231,7 +233,7 @@ describe('external agent drives conversation (injected interpreter)', () => {
     }
   })
 
-  it('falls back to built-in rules and posts a notice when the interpreter fails', async () => {
+  it('leaves the message unhandled and names the Agent and the reason when the interpreter fails', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -243,41 +245,49 @@ describe('external agent drives conversation (injected interpreter)', () => {
       })
 
       const created = await bot.send(projectId, '你好')
-      expect(created).toHaveLength(3)
+      expect(created).toHaveLength(2)
       expect(created[1].kind).toBe('text')
-      expect(created[1].text).toContain('项目 Bot')
+      expect(created[1].text).toBe(
+        '「Codex」这次没有回应（超时 45 秒），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
+      )
       expect(created[1].generatedBy).toBeNull()
-      expect(created[2].text.startsWith(BOT_FALLBACK_NOTICE_PREFIX)).toBe(true)
-      expect(created[2].text).toContain('Codex')
-      expect(created[2].text).toContain('超时 45 秒')
-      expect(created[2].text).toContain('这一条已按内置规则处理')
+      expect(created[1].actions).toEqual([])
+      expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
     } finally {
       store.close()
     }
   })
 
-  it('goal falls back to the rule planner with a notice when the interpreter fails', async () => {
+  it('never turns a failed Agent call into a plan', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store, { withAccount: false })
       bindCoordinator(store, projectId)
+      let planCalls = 0
       const bot = makeBot(store, {
         interpretConversation: async () => {
           throw new Error('CLI 未安装')
+        },
+        planAsync: async (pid, prompt) => {
+          planCalls += 1
+          return fakePreview(pid, prompt)
         }
       })
 
       const created = await bot.send(projectId, '把解压玩具做成爆款')
-      // 内置规则接管：直接用规则计划器出计划卡片，随后补一条说明
-      expect(created[1].kind).toBe('plan')
-      expect(created[1].plan?.previewToken).toBeTruthy()
-      expect(created[2].text.startsWith(BOT_FALLBACK_NOTICE_PREFIX)).toBe(true)
+      expect(created).toHaveLength(2)
+      expect(created[1].kind).toBe('text')
+      expect(created[1].text).toContain('这次没有回应（出错：CLI 未安装）')
+      expect(planCalls).toBe(0)
+      expect(store.listBotMessages(projectId).some((m) => m.kind === 'plan')).toBe(false)
+      expect(store.listTasks(projectId)).toHaveLength(0)
+      expect(bot.status(projectId).state).toBe('idle')
     } finally {
       store.close()
     }
   })
 
-  it('treats an empty model reply on chat as a signal to use the built-in chat copy', async () => {
+  it('does not answer with canned copy when the model returns nothing for chat', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -293,9 +303,13 @@ describe('external agent drives conversation (injected interpreter)', () => {
       })
 
       const created = await bot.send(projectId, '你好')
+      expect(created).toHaveLength(2)
       expect(created[1].kind).toBe('text')
-      expect(created[1].text).toContain('项目 Bot')
-      expect(created[1].generatedBy).toBe('Codex · gpt-5.5')
+      expect(created[1].text).toBe(
+        '「Codex」这次没有回应（出错：没有返回回复内容），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
+      )
+      // 这是系统的说明，不是模型生成的内容
+      expect(created[1].generatedBy).toBeNull()
     } finally {
       store.close()
     }
@@ -347,7 +361,7 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
     }
   })
 
-  it('keeps goalText for goal, drops reply for status_question, and only accepts pause/resume', async () => {
+  it('keeps goalText for goal, drops reply for status_question, and rejects a control without a command', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -404,22 +418,22 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
       expect(control.intent).toBe('control')
       expect(control.control).toBe('pause')
 
-      // control 没带有效指令时降级为闲聊，不会误停项目
-      const brokenControl = await interpretWithRuntime(
-        store,
-        projectId,
-        bindingFor(),
-        '停一下吧',
-        {
-          dataDir: tempDir,
-          cliRunnerOverride: makeFakeCli(
-            { intent: 'control', reply: '好的', goalText: null, control: null },
-            null
-          ).fake
-        }
-      )
-      expect(brokenControl.intent).toBe('chat')
-      expect(brokenControl.control).toBeNull()
+      // control 没说是暂停还是继续：等于没有给出结果，调用方会如实告诉 CEO
+      await expect(
+        interpretWithRuntime(
+          store,
+          projectId,
+          bindingFor(),
+          '停一下吧',
+          {
+            dataDir: tempDir,
+            cliRunnerOverride: makeFakeCli(
+              { intent: 'control', reply: '好的', goalText: null, control: null },
+              null
+            ).fake
+          }
+        )
+      ).rejects.toThrow('没有说明是暂停还是继续')
 
       // goalText 缺失时用 CEO 原话
       const goalNoText = await interpretWithRuntime(
@@ -465,21 +479,26 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
     }
   })
 
-  it('leaves fallback notices out of the recent dialog so the model does not copy them', () => {
+  it('keeps system failure notices in the recent dialog so the model knows what was not handled', () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
-      store.createBotMessage({ projectId, role: 'user', kind: 'text', text: '你好' })
+      store.createBotMessage({
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text: '把解压玩具做成爆款'
+      })
       store.createBotMessage({
         projectId,
         role: 'bot',
         kind: 'text',
-        text: `${BOT_FALLBACK_NOTICE_PREFIX}Codex（超时 45 秒）。这一条已按内置规则处理。`
+        text: buildAgentFailureMessage('cli_codex', new Error('CLI 未安装'))
       })
-      store.createBotMessage({ projectId, role: 'bot', kind: 'text', text: '你好，我是项目 Bot' })
 
       const ctx = buildConversationContext(store, projectId)
-      expect(ctx.recentMessages.map((m) => m.text)).toEqual(['你好', '你好，我是项目 Bot'])
+      expect(ctx.recentMessages.map((m) => m.role)).toEqual(['user', 'bot'])
+      expect(ctx.recentMessages[1].text).toContain('这次没有回应')
     } finally {
       store.close()
     }
@@ -520,6 +539,47 @@ describe('runtime binding resolution (project override > global > builtin)', () 
       const fallback = store.getRuntimeBinding('compliance', projectA)
       expect(fallback.runtimeId).toBe('local_builtin')
       expect(fallback.scope).toBe('global')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('persists effort, keeps it across model changes, and drops it when the runtime changes', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+
+      store.setRuntimeBinding({
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex',
+        modelOverride: 'gpt-5.5',
+        effort: 'high',
+        projectId
+      })
+      const scoped = store.getRuntimeBinding('coordinator', projectId)
+      expect(scoped.effort).toBe('high')
+      expect(scoped.scope).toBe('project')
+
+      // 同运行时就改模型：不传 effort 视为保留
+      store.setRuntimeBinding({
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex',
+        modelOverride: 'gpt-5.6-sol',
+        projectId
+      })
+      expect(store.getRuntimeBinding('coordinator', projectId).effort).toBe('high')
+
+      // 换运行时且不传 effort：不同 CLI 档位不通用，必须清空
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_claude', projectId })
+      expect(store.getRuntimeBinding('coordinator', projectId).effort).toBeNull()
+
+      // 全局默认同样支持 effort
+      store.setRuntimeBinding({
+        agentRole: 'creative',
+        runtimeId: 'cli_claude',
+        effort: 'max'
+      })
+      expect(store.getRuntimeBinding('creative').effort).toBe('max')
     } finally {
       store.close()
     }
@@ -770,17 +830,74 @@ describe('working style enters the CLI planner prompt after the hard constraints
       // 工作方式说明在上下文列表之前
       expect(styleIdx).toBeLessThan(prompt.indexOf('允许的活跃账号列表'))
 
-      // 规则计划器不受介绍影响：不用 CLI 也能出计划
-      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'local_builtin' })
+      // 规则计划器只作为参考基线交给 Agent，本身不受介绍影响
       const rulePreview = previewPlan(store, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
       expect(rulePreview.items.length).toBeGreaterThan(0)
     } finally {
       store.close()
     }
   })
+
+  it('refuses to plan without a usable Agent and does not downgrade when the Agent fails', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store, { withAccount: false })
+      const failing: typeof runStructuredCli = async () => {
+        throw new Error('CLI runtime "cli_codex" exited with code 1: login required')
+      }
+      const plan = () =>
+        previewPlanWithRuntime(
+          store,
+          MOCK_SKILLS,
+          projectId,
+          '把解压玩具做成爆款',
+          undefined,
+          tempDir,
+          failing
+        )
+
+      // 没有可用的主 Agent：不出计划，也不会落到规则计划器
+      await expect(plan()).rejects.toThrow('Bot 没有接入可用的 Agent')
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_mmx' })
+      await expect(plan()).rejects.toThrow('Bot 没有接入可用的 Agent')
+
+      // 主 Agent 制定失败：原样抛出，不降级成模板计划
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      await expect(plan()).rejects.toThrow('exited with code 1')
+      expect(buildPlanFailureMessage(new Error('CLI runtime "cli_codex" exited with code 1: login required'))).toBe(
+        '计划制定失败：出错：login required。可以再发一次目标，或在上方换一个 Agent。'
+      )
+      expect(
+        buildPlanFailureMessage(new Error('CLI runtime "cli_codex" timed out after 180000ms'))
+      ).toBe('计划制定失败：超时 180 秒。可以再发一次目标，或在上方换一个 Agent。')
+
+      // Agent 返回的计划不合法：给 CEO 看一句人话，而不是 zod 的报错
+      const malformed: typeof runStructuredCli = async (req) => {
+        return {
+          data: req.zodSchema.parse({ summary: '只有摘要，没有任务' }),
+          rawOutput: '',
+          modelUsed: null,
+          durationMs: 1
+        }
+      }
+      await expect(
+        previewPlanWithRuntime(
+          store,
+          MOCK_SKILLS,
+          projectId,
+          '把解压玩具做成爆款',
+          undefined,
+          tempDir,
+          malformed
+        )
+      ).rejects.toThrow('Agent 返回的计划格式不合法')
+    } finally {
+      store.close()
+    }
+  })
 })
 
-describe('attribution labels and fallback notices', () => {
+describe('attribution labels and system messages', () => {
   it('formats the generatedBy label with the runtime name map', () => {
     expect(runtimeDisplayName('cli_codex', 'gpt-5.5')).toBe('Codex · gpt-5.5')
     expect(runtimeDisplayName('cli_codex', null)).toBe('Codex · 默认模型')
@@ -788,23 +905,27 @@ describe('attribution labels and fallback notices', () => {
     expect(runtimeDisplayName('cli_gemini', 'gemini-3')).toBe('Gemini · gemini-3')
     expect(runtimeDisplayName('cli_agy', null)).toBe('Antigravity · 默认模型')
     expect(runtimeDisplayName('cli_mmx', null)).toBe('MiniMax · 默认模型')
-    expect(runtimeDisplayName('local_builtin', null)).toBe('内置规则 · 默认模型')
   })
 
-  it('builds the fallback notice with a clear reason', () => {
-    const timeoutNotice = buildFallbackNotice(
+  it('builds the no-Agent and failure messages with the bot or agent name and a clear reason', () => {
+    expect(buildNoAgentMessage('闭环验收管家')).toBe(
+      '「闭环验收管家」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。'
+    )
+
+    const timeoutMessage = buildAgentFailureMessage(
       'cli_codex',
       new Error('CLI runtime "cli_codex" timed out after 45000ms')
     )
-    expect(timeoutNotice.startsWith(BOT_FALLBACK_NOTICE_PREFIX)).toBe(true)
-    expect(timeoutNotice).toContain('Codex')
-    expect(timeoutNotice).toContain('超时 45 秒')
-    expect(timeoutNotice).toContain('这一条已按内置规则处理')
-
-    const errorNotice = buildFallbackNotice('cli_claude', new Error('登录失效'))
-    expect(errorNotice.startsWith(BOT_FALLBACK_NOTICE_PREFIX)).toBe(true)
-    expect(errorNotice).toContain('Claude')
-    expect(errorNotice).toContain('登录失效')
+    expect(timeoutMessage).toBe(
+      '「Codex」这次没有回应（超时 45 秒），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
+    )
+    expect(
+      buildAgentFailureMessage('cli_claude', new Error('CLI runtime "cli_claude" is not installed or could not be resolved'))
+    ).toContain('（本机找不到这个 Agent，可能没有安装）')
+    // zod 的报错是一大段 JSON，不直接给 CEO 看
+    expect(buildAgentFailureMessage('cli_codex', new z.ZodError([]))).toContain(
+      '（返回的内容不符合约定格式）'
+    )
   })
 
   it('names the real cause from the CLI output instead of its routine warning header', () => {
@@ -820,12 +941,13 @@ describe('attribution labels and fallback notices', () => {
       '{"type":"turn.failed","error":{"message":"The \'no-such-model-xyz\' model is not supported when using Codex with a ChatGPT account."}}'
     ].join('\n')
 
-    const notice = buildFallbackNotice('cli_codex', new Error(liveOutput))
-    expect(notice).toContain(
-      "出错：The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account）"
+    const message = buildAgentFailureMessage('cli_codex', new Error(liveOutput))
+    expect(message).toContain(
+      "这次没有回应（出错：The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account）"
     )
-    expect(notice).not.toContain('WARNING')
-    expect(notice).not.toContain('ask a human for approval')
+    expect(message).not.toContain('WARNING')
+    expect(message).not.toContain('ask a human for approval')
+    expect(describeCliFailure('登录失效')).toBe('出错：登录失效')
   })
 
   it('falls back to the most cause-like line when the CLI output has no error events', () => {
@@ -834,14 +956,5 @@ describe('attribution labels and fallback notices', () => {
     )
     expect(summarizeCliFailure('something broke')).toBe('something broke')
     expect(summarizeCliFailure('CLI runtime "cli_agy" exited with code 1: ')).toBe('')
-  })
-
-  it('keeps the built-in chat copy pointing at goals and progress questions', () => {
-    const reply = buildBuiltinChatReply('玩具经理', '你好')
-    expect(reply).toContain('玩具经理')
-    expect(reply).toContain('目标')
-    const shortReply = buildBuiltinChatReply('玩具经理', '嗯')
-    expect(shortReply).toContain('玩具经理')
-    expect(shortReply).toContain('你想达成什么结果')
   })
 })

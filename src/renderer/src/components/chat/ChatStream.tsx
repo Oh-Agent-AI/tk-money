@@ -4,7 +4,7 @@ import { CircleAlert, Loader2, Pause, Send } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { buildExamplePrompts } from './chat-helpers'
-import { coordinatorUsesBuiltin } from './agent-switcher-helpers'
+import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
 import { ChatMessageItem } from './ChatMessage'
 import { AgentSwitcher } from './AgentSwitcher'
@@ -82,8 +82,11 @@ export function ChatStream() {
     skuName: skus.find((sku) => sku.tier === 'S')?.name ?? null
   })
   const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId)
-  // 等待模型回复的提示只在主 Agent 是外部 Agent 时出现：内置规则即时返回，不用等
-  const waitingForModelReply = sending && !coordinatorUsesBuiltin(runtimeBindings)
+  // 每条消息都交给绑定的 Agent 理解：没绑 Agent 时发送只会得到一条系统提示，不算等待回复
+  const hasAgent = coordinatorHasAgent(runtimeBindings)
+  const waitingForModelReply = sending && hasAgent
+  // 没选中项目时谈不上「有没有接入 Agent」：空状态保持原样，不出接入提示
+  const emptyStateHasAgent = !selectedProjectId || hasAgent
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-slate-950 text-slate-200">
@@ -102,9 +105,6 @@ export function ChatStream() {
         </div>
       )}
 
-      {/* 总控 Agent 切换器：很细的一条，右对齐，不挤占输入框 */}
-      <AgentSwitcher />
-
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -118,6 +118,7 @@ export function ChatStream() {
         ) : messages.length === 0 ? (
           <ChatEmptyState
             profile={profile}
+            hasAgent={emptyStateHasAgent}
             examples={examples}
             onPick={(text) => {
               setDraft(text)
@@ -190,6 +191,14 @@ export function ChatStream() {
             {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
             发送
           </button>
+        </div>
+
+        {/* 输入框底部工具栏：Agent + 模型选择（对齐 Orca 的位置，面板向上展开） */}
+        <div className="max-w-[760px] mx-auto mt-1.5 flex items-center justify-between gap-2">
+          <AgentSwitcher placement="composer" />
+          <span className="text-[10px] text-slate-600 hidden sm:inline">
+            Enter 发送 · Shift+Enter 换行
+          </span>
         </div>
       </div>
     </div>

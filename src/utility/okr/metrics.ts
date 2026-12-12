@@ -193,6 +193,16 @@ function computeCostPerOutput(
     }
   }
 
+  // 系统不把计划估价记成花费：窗口内没有真实成本台账时宁可无数据，
+  // 也绝不能把 0 当成"每条成本为 0"——那会让越低越好的这条 KR 白拿满分。
+  if (costEntries === 0) {
+    return {
+      actual: null,
+      inputs,
+      note: '窗口内没有真实成本记录：系统不把计划估价记成花费，无法计算单条成本'
+    }
+  }
+
   return {
     actual: round(costTotal / doneTasks),
     inputs,

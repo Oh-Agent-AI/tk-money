@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { BotMessage, BotPreFlightIssue } from '@shared/contracts'
-import { BOT_FALLBACK_NOTICE_PREFIX } from '@shared/bot-profile'
+import type { BotPreFlightIssue } from '@shared/contracts'
 import {
   METRIC_AGGREGATE_LABEL,
   METRIC_FIELD_LABEL,
@@ -8,8 +7,6 @@ import {
   buildExamplePrompts,
   formatUsd,
   getPlanConfirmBlockReason,
-  isFallbackNoticeMessage,
-  isFallbackNoticeText,
   metricScopeLabel,
   parseBotText,
   parseInlineSegments,
@@ -157,53 +154,5 @@ describe('metricScopeLabel', () => {
     expect(metricScopeLabel({ kind: 'platform_metric', aggregate: 'roas' })).toBe('付费 ROAS')
     expect(metricScopeLabel({ kind: 'platform_metric', field: 'views' })).toBe('播放量')
     expect(metricScopeLabel({ kind: 'platform_metric' })).toBe('平台指标')
-  })
-})
-
-describe('fallback notice messages', () => {
-  function botMessage(text: string, overrides: Partial<BotMessage> = {}): BotMessage {
-    return {
-      id: 'm1',
-      projectId: 'p1',
-      role: 'bot',
-      kind: 'text',
-      text,
-      plan: null,
-      preFlight: [],
-      actions: [],
-      taskId: null,
-      runId: null,
-      createdAt: '2026-12-12T00:00:00.000Z',
-      actedAt: null,
-      retrospectiveId: null,
-      generatedBy: null,
-      ...overrides
-    }
-  }
-
-  it('recognizes messages that start with the fallback notice prefix', () => {
-    const notice = `${BOT_FALLBACK_NOTICE_PREFIX}Codex 调用超时（45s），这一条已按内置规则处理。`
-    expect(isFallbackNoticeText(notice)).toBe(true)
-    expect(isFallbackNoticeMessage(botMessage(notice))).toBe(true)
-  })
-
-  it('tolerates leading whitespace before the prefix', () => {
-    expect(isFallbackNoticeText(`  ${BOT_FALLBACK_NOTICE_PREFIX}原因`)).toBe(true)
-  })
-
-  it('does not treat normal bot text or user messages as fallback notices', () => {
-    expect(isFallbackNoticeMessage(botMessage('本周计划如下：…'))).toBe(false)
-    expect(isFallbackNoticeText('外部 Agent 未响应：')).toBe(true)
-    expect(isFallbackNoticeText('外部 Agent 一般很可靠')).toBe(false)
-    expect(
-      isFallbackNoticeMessage(
-        botMessage(`${BOT_FALLBACK_NOTICE_PREFIX}…`, { role: 'user' })
-      )
-    ).toBe(false)
-    expect(
-      isFallbackNoticeMessage(
-        botMessage(`${BOT_FALLBACK_NOTICE_PREFIX}…`, { kind: 'plan' })
-      )
-    ).toBe(false)
   })
 })

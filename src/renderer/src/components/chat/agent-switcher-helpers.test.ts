@@ -1,12 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import type { RuntimeInfo, RuntimeProviderId } from '@shared/contracts'
+import type { RuntimeBinding, RuntimeInfo, RuntimeProviderId } from '@shared/contracts'
 import {
-  BUILTIN_SUBTITLE,
   SEED_MODEL_SUGGESTIONS,
   bindingScopeBadge,
   buildCoordinatorBindingInput,
   buildRuntimeOptions,
-  coordinatorUsesBuiltin,
+  coordinatorHasAgent,
   findCoordinatorBinding,
   formatSwitcherLabel,
   getSeedModelSuggestions,
@@ -68,21 +67,59 @@ describe('SEED_MODEL_SUGGESTIONS', () => {
 })
 
 describe('runtimeStatusBadges', () => {
-  it('marks an auth-ready runtime as available', () => {
+  it('marks an auth-ready runtime as installed, not 可用', () => {
     const badges = runtimeStatusBadges({ available: true, authStatus: 'ready' })
-    expect(badges.map((b) => b.label)).toEqual(['可用', '鉴权就绪'])
+    expect(badges.map((b) => b.label)).toEqual(['已安装', '未实测', '鉴权就绪'])
+    expect(badges[0].title).toContain('只代表命令存在')
   })
 
   it('marks a runtime without auth as missing auth', () => {
-    const badges = runtimeStatusBadges({ available: true, authStatus: 'missing_auth' })
-    expect(badges.map((b) => b.label)).toEqual(['可用', '缺少鉴权'])
-    expect(badges[1].className).toContain('amber')
+    const badges = runtimeStatusBadges({
+      available: true,
+      authStatus: 'missing_auth',
+      lastRealRun: { ok: true, at: '2026-12-12T10:00:00.000Z', error: null }
+    })
+    expect(badges.map((b) => b.label)).toEqual(['已安装', '实测通过', '缺少鉴权'])
+    expect(badges[2].className).toContain('amber')
+    expect(badges[1].className).toContain('emerald')
   })
 
   it('marks an uninstalled runtime and omits the badge for unknown auth', () => {
     const badges = runtimeStatusBadges({ available: false, authStatus: 'unknown' })
     expect(badges.map((b) => b.label)).toEqual(['未安装'])
     expect(badges[0].className).toContain('slate')
+  })
+
+  it('reflects the last real run: 实测通过 / 实测失败（error as title）/ 未实测', () => {
+    const passed = runtimeStatusBadges({
+      available: true,
+      authStatus: 'unknown',
+      lastRealRun: { ok: true, at: '2026-12-12T10:00:00.000Z', error: null }
+    })
+    expect(passed.map((b) => b.label)).toEqual(['已安装', '实测通过'])
+    expect(passed[1].title).toContain('真实推理成功')
+
+    const failed = runtimeStatusBadges({
+      available: true,
+      authStatus: 'unknown',
+      lastRealRun: { ok: false, at: '2026-12-12T10:05:00.000Z', error: 'exited with code 1: boom' }
+    })
+    expect(failed.map((b) => b.label)).toEqual(['已安装', '实测失败'])
+    expect(failed[1].className).toContain('rose')
+    expect(failed[1].title).toContain('boom')
+
+    const never = runtimeStatusBadges({ available: true, authStatus: 'unknown' })
+    expect(never.map((b) => b.label)).toEqual(['已安装', '未实测'])
+    expect(never[1].className).toContain('slate')
+    expect(never[1].title).toContain('安装不等于可用')
+
+    // 未安装时不额外给实测徽标（保持「未安装」一个事实即可）
+    const notInstalled = runtimeStatusBadges({
+      available: false,
+      authStatus: 'unknown',
+      lastRealRun: { ok: false, at: '2026-12-12T10:05:00.000Z', error: 'old failure' }
+    })
+    expect(notInstalled.map((b) => b.label)).toEqual(['未安装'])
   })
 })
 
@@ -103,21 +140,15 @@ describe('runtimeUnavailableReason', () => {
 })
 
 describe('buildRuntimeOptions', () => {
-  it('puts builtin first and keeps detected brain runtimes in order', () => {
+  it('keeps detected brain runtimes in detection order and injects no builtin', () => {
     const options = buildRuntimeOptions([
       makeRuntimeInfo({ id: 'cli_codex' }),
       makeRuntimeInfo({ id: 'cli_agy', available: false }),
       makeRuntimeInfo({ id: 'local_builtin', category: 'builtin' }),
       makeRuntimeInfo({ id: 'cli_gemini' })
     ])
-    expect(options.map((o) => o.id)).toEqual([
-      'local_builtin',
-      'cli_codex',
-      'cli_agy',
-      'cli_gemini'
-    ])
-    expect(options[0].isBuiltin).toBe(true)
-    expect(options[0].subtitle).toBe(BUILTIN_SUBTITLE)
+    expect(options.map((o) => o.id)).toEqual(['cli_codex', 'cli_agy', 'cli_gemini'])
+    expect(options[0].subtitle).toBe('1.0.0')
     expect(options[0].available).toBe(true)
   })
 
@@ -127,15 +158,11 @@ describe('buildRuntimeOptions', () => {
       makeRuntimeInfo({ id: 'cli_mmx', category: 'media', supportsMediaGen: true })
     ])
     expect(options.some((o) => o.id === 'cli_mmx')).toBe(false)
-    expect(options.map((o) => o.id)).toEqual(['local_builtin', 'cli_codex'])
+    expect(options.map((o) => o.id)).toEqual(['cli_codex'])
   })
 
-  it('keeps the builtin fallback even when detection returned nothing', () => {
-    const options = buildRuntimeOptions([])
-    expect(options).toHaveLength(1)
-    expect(options[0].id).toBe('local_builtin')
-    expect(options[0].available).toBe(true)
-    expect(options[0].badges.map((b) => b.label)).toEqual(['可用'])
+  it('returns an empty list when detection returned nothing (no builtin injected)', () => {
+    expect(buildRuntimeOptions([])).toEqual([])
   })
 
   it('maps unavailability and the disabled reason onto the option', () => {
@@ -155,17 +182,23 @@ describe('buildRuntimeOptions', () => {
 })
 
 describe('formatSwitcherLabel', () => {
-  it('shows 内置规则 without a binding', () => {
-    expect(formatSwitcherLabel({ binding: null, runtimeInfo: null })).toBe('总控：内置规则')
+  it('reports 未选择 Agent without a binding', () => {
+    expect(formatSwitcherLabel({ binding: null, runtimeInfo: null })).toBe('总控：未选择 Agent')
   })
 
-  it('shows 内置规则 for the builtin runtime regardless of model override', () => {
+  it('reports 未选择 Agent for local_builtin and cli_mmx regardless of model override', () => {
     expect(
       formatSwitcherLabel({
         binding: { runtimeId: 'local_builtin', modelOverride: 'weird' },
         runtimeInfo: null
       })
-    ).toBe('总控：内置规则')
+    ).toBe('总控：未选择 Agent')
+    expect(
+      formatSwitcherLabel({
+        binding: { runtimeId: 'cli_mmx', modelOverride: 'speech-1' },
+        runtimeInfo: null
+      })
+    ).toBe('总控：未选择 Agent')
   })
 
   it('appends the model when one is set and 默认模型 otherwise', () => {
@@ -243,6 +276,27 @@ describe('buildCoordinatorBindingInput', () => {
         .modelOverride
     ).toBe('opus')
   })
+
+  it('passes effort through only when the caller sets it', () => {
+    // undefined = 保留现有档位，不能凭空写一个 null 覆盖掉
+    expect(
+      buildCoordinatorBindingInput({ runtimeId: 'cli_codex', modelOverride: null })
+    ).not.toHaveProperty('effort')
+    expect(
+      buildCoordinatorBindingInput({
+        runtimeId: 'cli_codex',
+        modelOverride: null,
+        effort: ' high '
+      }).effort
+    ).toBe('high')
+    expect(
+      buildCoordinatorBindingInput({
+        runtimeId: 'cli_codex',
+        modelOverride: null,
+        effort: ''
+      }).effort
+    ).toBeNull()
+  })
 })
 
 describe('findCoordinatorBinding', () => {
@@ -291,38 +345,30 @@ describe('bindingScopeBadge', () => {
   })
 })
 
-describe('coordinatorUsesBuiltin', () => {
-  it('is true without any binding or with the builtin runtime', () => {
-    expect(coordinatorUsesBuiltin([])).toBe(true)
-    expect(
-      coordinatorUsesBuiltin([
-        {
-          agentRole: 'coordinator',
-          runtimeId: 'local_builtin',
-          modelOverride: null,
-          mediaRuntimeId: null,
-          enableAiMediaGen: false,
-          scope: 'global',
-          updatedAt: '2026-01-01T00:00:00Z'
-        }
-      ])
-    ).toBe(true)
+describe('coordinatorHasAgent', () => {
+  function coordinatorBindings(runtimeId: RuntimeProviderId): RuntimeBinding[] {
+    return [
+      {
+        agentRole: 'coordinator',
+        runtimeId,
+        modelOverride: null,
+        mediaRuntimeId: null,
+        enableAiMediaGen: false,
+        scope: 'global',
+        updatedAt: '2026-01-01T00:00:00Z'
+      }
+    ]
+  }
+
+  it('is false without a binding or with local_builtin / cli_mmx', () => {
+    expect(coordinatorHasAgent([])).toBe(false)
+    expect(coordinatorHasAgent(coordinatorBindings('local_builtin'))).toBe(false)
+    expect(coordinatorHasAgent(coordinatorBindings('cli_mmx'))).toBe(false)
   })
 
-  it('is false when an external CLI drives the coordinator', () => {
-    expect(
-      coordinatorUsesBuiltin([
-        {
-          agentRole: 'coordinator',
-          runtimeId: 'cli_codex',
-          modelOverride: 'gpt-5.5',
-          mediaRuntimeId: null,
-          enableAiMediaGen: false,
-          scope: 'project',
-          updatedAt: '2026-01-01T00:00:00Z'
-        }
-      ])
-    ).toBe(false)
+  it('is true when an external reasoning CLI drives the coordinator', () => {
+    expect(coordinatorHasAgent(coordinatorBindings('cli_codex'))).toBe(true)
+    expect(coordinatorHasAgent(coordinatorBindings('cli_agy'))).toBe(true)
   })
 })
 

@@ -15,7 +15,7 @@ import type {
   TaskStatus
 } from '../../shared/contracts'
 import { applyBotAction } from '../bot/actions'
-import { classifyControl, classifyIntent } from '../bot/intent'
+import type { ConversationInterpreter, InterpretResult } from '../bot/conversation'
 import { buildAction } from '../bot/messages'
 import { computePreFlightIssues } from '../bot/preflight'
 import { createBotRuntime } from '../bot/runtime'
@@ -149,17 +149,89 @@ function createFakeRunner(behaviors: FakeBehavior[] = []): {
   return { runner, taskIds }
 }
 
-function makeRuntime(store: AdeStore, behaviors: FakeBehavior[] = []) {
-  const { runner, taskIds } = createFakeRunner(behaviors)
+/**
+ * 测试用的主 Agent：把固定句子映射到意图，其余一律当下目标。
+ * 这只是给用例排脚本，不是关键词判断；真的去调 CLI 的用例在 bot-conversation.test.ts。
+ */
+const AGENT_SCRIPT: Record<string, Pick<InterpretResult, 'intent'> & Partial<InterpretResult>> = {
+  '现在的进度怎么样？': { intent: 'status_question' },
+  现在进展如何: { intent: 'status_question' },
+  你好: { intent: 'chat', reply: '你好，我是项目 Bot。' },
+  谢谢: { intent: 'chat', reply: '不客气。' },
+  先暂停: { intent: 'control', control: 'pause' },
+  继续执行: { intent: 'control', control: 'resume' },
+  恢复执行: { intent: 'control', control: 'resume' }
+}
+
+function scriptedResult(text: string): InterpretResult {
+  const empty: InterpretResult = {
+    intent: 'goal',
+    goalText: text,
+    reply: null,
+    control: null,
+    modelUsed: null
+  }
+  return { ...empty, goalText: null, ...AGENT_SCRIPT[text] }
+}
+
+function fakeInterpreter(): ConversationInterpreter {
+  return async ({ text }) => scriptedResult(text)
+}
+
+/** 给项目绑一个主 Agent：Bot 只经 Agent 理解消息，没绑就只会回复「还没有接入 Agent」 */
+function bindTestAgent(store: AdeStore, projectId?: string): void {
+  store.setRuntimeBinding({
+    agentRole: 'coordinator',
+    runtimeId: 'cli_agy',
+    ...(projectId ? { projectId } : {})
+  })
+}
+
+interface MakeRuntimeOptions {
+  /** 默认绑定测试用的主 Agent */
+  bindAgent?: boolean
+  interpret?: ConversationInterpreter
+  runTask?: BotTaskRunner
+}
+
+function makeRuntime(
+  store: AdeStore,
+  behaviors: FakeBehavior[] = [],
+  options: MakeRuntimeOptions = {}
+) {
+  const fake = createFakeRunner(behaviors)
   const guardrails = new GuardrailEngine(store, getToolSpec)
+  if (options.bindAgent !== false) {
+    bindTestAgent(store)
+  }
   const bot = createBotRuntime({
     store,
     guardrails,
     dataDir: tempDir,
     getSkills: () => MOCK_SKILLS,
-    runTask: runner
+    runTask: options.runTask ?? fake.runner,
+    interpretConversation: options.interpret ?? fakeInterpreter(),
+    // 用规则计划器的结果冒充主 Agent 制定出的计划，测试不去调 CLI
+    planAsync: async (pid, text) => previewPlan(store, MOCK_SKILLS, pid, text)
   })
-  return { bot, taskIds }
+  return { bot, taskIds: fake.taskIds }
+}
+
+/** 发一个目标并等计划卡片出来（主 Agent 制定计划是异步的） */
+async function sendGoal(
+  bot: ReturnType<typeof makeRuntime>['bot'],
+  store: AdeStore,
+  projectId: string,
+  text: string
+): Promise<BotMessage> {
+  const created = await bot.send(projectId, text)
+  expect(created).toHaveLength(2)
+  expect(created[1].kind).toBe('text')
+  expect(created[1].text).toContain('正在制定计划')
+  await waitUntil(() => bot.status(projectId).state === 'idle')
+  const plan = lastMessage(store, projectId)
+  expect(plan.kind).toBe('plan')
+  return plan
 }
 
 function lastMessage(store: AdeStore, projectId: string): BotMessage {
@@ -194,69 +266,104 @@ async function waitUntil(fn: () => boolean, timeoutMs = 2000): Promise<void> {
   }
 }
 
-describe('bot intent classification', () => {
-  it('classifies status questions deterministically and leaves a seam for LLM', () => {
-    expect(classifyIntent('现在的进度怎么样了')).toBe('status_question')
-    expect(classifyIntent('项目状态如何')).toBe('status_question')
-    expect(classifyIntent('为什么任务一直失败')).toBe('status_question')
-    expect(classifyIntent('这周有什么进展?')).toBe('status_question')
-    expect(classifyIntent('报告一下情况')).toBe('status_question')
-    // Bot 自我介绍里举的问法，不带问号也要认
-    expect(classifyIntent('现在进展如何')).toBe('status_question')
-    expect(classifyIntent('汇报一下')).toBe('status_question')
-    expect(classifyIntent('项目到什么情况了')).toBe('status_question')
-    expect(classifyIntent('把解压玩具做成 TikTok 爆款')).toBe('goal')
-    expect(classifyIntent('生成 3 条带货视频，预算 50 美元')).toBe('goal')
-  })
-
-  it('classifies greetings, thanks, ability questions and too-short input as chat', () => {
-    expect(classifyIntent('你好')).toBe('chat')
-    expect(classifyIntent('您好！')).toBe('chat')
-    expect(classifyIntent('hi')).toBe('chat')
-    expect(classifyIntent('在吗')).toBe('chat')
-    expect(classifyIntent('谢谢')).toBe('chat')
-    expect(classifyIntent('好的')).toBe('chat')
-    expect(classifyIntent('你是谁')).toBe('chat')
-    expect(classifyIntent('你能做什么')).toBe('chat')
-    expect(classifyIntent('怎么用')).toBe('chat')
-    expect(classifyIntent('帮助')).toBe('chat')
-    expect(classifyIntent('嗯')).toBe('chat')
-    expect(classifyIntent('哦？')).toBe('chat')
-    // 打招呼带一句话不算闲聊，仍然走向目标
-    expect(classifyIntent('你好，帮我做竞品拆解')).toBe('goal')
-    // 过短但像目标的话不反问
-    expect(classifyIntent('做')).toBe('goal')
-    expect(classifyIntent('3条')).toBe('goal')
-  })
-
-  it('classifies explicit pause/resume as control and vague wording as not control', () => {
-    expect(classifyIntent('先暂停')).toBe('control')
-    expect(classifyIntent('停一下')).toBe('control')
-    expect(classifyControl('先暂停')).toBe('pause')
-    expect(classifyControl('暂停执行')).toBe('pause')
-    expect(classifyIntent('继续执行')).toBe('control')
-    expect(classifyControl('继续执行')).toBe('resume')
-    expect(classifyControl('恢复执行')).toBe('resume')
-    // 含糊的不算控制：「算了」按闲聊反问处理，不出计划
-    expect(classifyControl('算了')).toBeNull()
-    expect(classifyIntent('算了')).toBe('chat')
-    // 带其他内容的句子不会被误判成控制
-    expect(classifyControl('继续做竞品拆解')).toBeNull()
-    expect(classifyIntent('继续做竞品拆解')).toBe('goal')
-  })
-
-  it('replies to chat with the bot name and never creates a plan or pending token', async () => {
+describe('bot conversation goes through the main agent only', () => {
+  it('tells the CEO to pick an Agent when none is bound, and calls nothing', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
-      const bot = makeRuntime(store).bot
-      for (const text of ['你好', '谢谢', '你能做什么', '嗯']) {
+      let interpretCalls = 0
+      let planCalls = 0
+      const bot = createBotRuntime({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => MOCK_SKILLS,
+        interpretConversation: async () => {
+          interpretCalls += 1
+          return scriptedResult('把解压玩具做成爆款')
+        },
+        planAsync: async () => {
+          planCalls += 1
+          return fakePreview(projectId, 'plan_should_not_exist')
+        }
+      })
+
+      const created = await bot.send(projectId, '把解压玩具做成爆款')
+      expect(created).toHaveLength(2)
+      expect(created[1].kind).toBe('text')
+      expect(created[1].text).toBe(
+        '「项目 Bot」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。'
+      )
+      expect(created[1].actions).toEqual([])
+      expect(created[1].plan).toBeNull()
+      expect(created[1].generatedBy).toBeNull()
+      expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
+      expect(store.listTasks(projectId)).toHaveLength(0)
+      expect(interpretCalls).toBe(0)
+      expect(planCalls).toBe(0)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('treats the built-in engine and the MiniMax media runtime as having no Agent', async () => {
+    for (const runtimeId of ['local_builtin', 'cli_mmx'] as const) {
+      const store = new AdeStore(':memory:')
+      try {
+        const { projectId } = setupProject(store)
+        store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId })
+        const { bot } = makeRuntime(store, [], { bindAgent: false })
+
+        const created = await bot.send(projectId, '你好')
+        expect(created[1].text).toContain('还没有接入 Agent')
+        expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
+      } finally {
+        store.close()
+      }
+    }
+  })
+
+  it('leaves the message unhandled when the Agent gives no usable result, and says why', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const { bot } = makeRuntime(store, [], {
+        interpret: async () => {
+          throw new Error('CLI runtime "cli_agy" timed out after 45000ms')
+        }
+      })
+
+      const created = await bot.send(projectId, '把解压玩具做成爆款')
+      expect(created).toHaveLength(2)
+      expect(created[1].kind).toBe('text')
+      expect(created[1].text).toBe(
+        '「Antigravity」这次没有回应（超时 45 秒），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。'
+      )
+      expect(created[1].plan).toBeNull()
+      expect(created[1].actions).toEqual([])
+      expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
+      expect(store.listTasks(projectId)).toHaveLength(0)
+      expect(store.getBotState(projectId)?.paused).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('replies to chat with the model reply, attributed, and never creates a plan', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const { bot } = makeRuntime(store)
+      for (const [text, reply] of [
+        ['你好', '你好，我是项目 Bot。'],
+        ['谢谢', '不客气。']
+      ] as const) {
         const created = await bot.send(projectId, text)
         expect(created).toHaveLength(2)
         expect(created[1].kind).toBe('text')
-        expect(created[1].text).toContain('项目 Bot')
+        expect(created[1].text).toBe(reply)
+        expect(created[1].generatedBy).toBe('Antigravity · 默认模型')
         expect(created[1].plan).toBeNull()
-        expect(created[1].generatedBy).toBeNull()
         expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
         expect(store.listTasks(projectId)).toHaveLength(0)
       }
@@ -269,7 +376,7 @@ describe('bot intent classification', () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
-      const bot = makeRuntime(store).bot
+      const { bot } = makeRuntime(store)
 
       const paused = await bot.send(projectId, '先暂停')
       expect(paused[1].kind).toBe('text')
@@ -284,7 +391,17 @@ describe('bot intent classification', () => {
       expect(store.getBotState(projectId)?.paused).toBe(true)
       expect(store.listTasks(projectId)).toHaveLength(0)
 
-      // 暂停中说一句明确的「继续执行」直接恢复，不必去点卡片
+      // 暂停中问进展仍然出报告
+      const report = await bot.send(projectId, '现在进展如何')
+      expect(report[1].kind).toBe('report')
+
+      // 暂停中再要求暂停：不重复暂停，仍然给出恢复入口
+      const pausedAgain = await bot.send(projectId, '先暂停')
+      expect(pausedAgain[1].text).toContain('已经是暂停状态')
+      expect(pausedAgain[1].actions.map((a) => a.type)).toEqual(['resume'])
+      expect(store.getBotState(projectId)?.paused).toBe(true)
+
+      // 暂停中说一句「继续执行」直接恢复，不必去点卡片
       const resumed = await bot.send(projectId, '继续执行')
       expect(resumed[1].text).toContain('已恢复执行')
       expect(store.getBotState(projectId)?.paused).toBe(false)
@@ -294,12 +411,13 @@ describe('bot intent classification', () => {
     }
   })
 
-  it('执行中只拒新目标：问进展、打招呼、暂停仍然照常处理，且不再调用外部 Agent', async () => {
+  it('执行中只拒新目标：每条消息都经主 Agent 理解，问进展、打招呼、暂停照常处理', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store, { withAccount: false })
-      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy', projectId })
       let interpretCalls = 0
+      let releaseRun: () => void = () => undefined
+      bindTestAgent(store)
       const busyBot = createBotRuntime({
         store,
         guardrails: new GuardrailEngine(store, getToolSpec),
@@ -308,7 +426,7 @@ describe('bot intent classification', () => {
         planAsync: async (pid, text) => previewPlan(store, MOCK_SKILLS, pid, text),
         interpretConversation: async ({ text }) => {
           interpretCalls += 1
-          return { intent: 'goal', goalText: text, reply: null, control: null, modelUsed: null }
+          return scriptedResult(text)
         },
         // 执行器一直挂着，直到测试放行，保证这一段里项目处于执行中
         runTask: async ({ store: runStore, taskId }) => {
@@ -320,7 +438,6 @@ describe('bot intent classification', () => {
           return { task, run: fakeRun(runStore, task, 'succeeded') }
         }
       })
-      let releaseRun: () => void = () => undefined
 
       await busyBot.send(projectId, '做一轮竞品拆解并规划冷启动')
       await waitUntil(() => busyBot.status(projectId).state === 'idle')
@@ -330,7 +447,7 @@ describe('bot intent classification', () => {
       await waitUntil(() => busyBot.status(projectId).state === 'running')
 
       const greeting = await busyBot.send(projectId, '你好')
-      expect(greeting[1].text).toContain('项目 Bot')
+      expect(greeting[1].text).toBe('你好，我是项目 Bot。')
       const statusReply = await busyBot.send(projectId, '现在进展如何')
       expect(statusReply[1].kind).toBe('report')
       // 没暂停时说「继续」不会谎称已恢复
@@ -338,18 +455,58 @@ describe('bot intent classification', () => {
       expect(notPaused[1].text).toContain('没有暂停')
       const rejected = await busyBot.send(projectId, '再做一个目标')
       expect(rejected[1].text).toContain('当前已有执行中的计划')
-      expect(interpretCalls).toBe(1)
+      expect(rejected[1].plan).toBeNull()
+      // 连同最初那个目标，每条消息都调了一次主 Agent
+      expect(interpretCalls).toBe(5)
 
       // 挡回的话术叫人「先暂停」，所以执行中必须真的能在对话里暂停
       const paused = await busyBot.send(projectId, '先暂停')
       expect(paused[1].text).toContain('已暂停')
       expect(store.getBotState(projectId)?.paused).toBe(true)
-      expect(interpretCalls).toBe(1)
+      expect(interpretCalls).toBe(6)
 
       releaseRun()
       // 等执行循环收尾后再关库，否则循环会在已关闭的数据库上写进度
       store.setBotPaused(projectId, false)
       await waitUntil(() => busyBot.status(projectId).state !== 'running')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('reads the project state after the Agent returns, not before it is asked', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store, { withAccount: false })
+      let releaseInterpret: () => void = () => undefined
+      let interpretStarted: () => void = () => undefined
+      const started = new Promise<void>((resolve) => {
+        interpretStarted = resolve
+      })
+      const { bot } = makeRuntime(store, [], {
+        interpret: async ({ text }) => {
+          // 这次调用挂起：等测试把项目暂停之后，主 Agent 才返回「下目标」
+          if (text === '再做一轮') {
+            interpretStarted()
+            await new Promise<void>((resolve) => {
+              releaseInterpret = resolve
+            })
+          }
+          return scriptedResult(text)
+        }
+      })
+
+      const pending = bot.send(projectId, '再做一轮')
+      await started
+      await bot.pause(projectId)
+      releaseInterpret()
+      const created = await pending
+
+      expect(created[1].kind).toBe('text')
+      expect(created[1].text).toContain('已暂停')
+      expect(created[1].actions.map((a) => a.type)).toEqual(['resume'])
+      expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
+      expect(store.listBotMessages(projectId).some((m) => m.kind === 'plan')).toBe(false)
     } finally {
       store.close()
     }
@@ -401,6 +558,99 @@ describe('bot pre-flight checks', () => {
       expect(budget?.blocking).toBe(true)
     } finally {
       store.close()
+    }
+  })
+
+  it('flags a research task with no reasoning Agent bound as a blocking runtime issue', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const preview = previewPlan(store, MOCK_SKILLS, projectId, '做一轮竞品拆解并规划冷启动')
+      expect(preview.items.some((item) => item.taskType === 'research')).toBe(true)
+
+      // 默认绑定是 local_builtin：拆解会停下来等人，必须在确认计划前说清楚
+      const blockingRuntime = computePreFlightIssues(store, preview).find(
+        (i) => i.kind === 'runtime' && i.blocking
+      )
+      expect(blockingRuntime?.message).toBe(
+        '计划里的竞品拆解需要模型：请先在设置里为「调研」角色绑定可用的 Agent，否则拆解任务会停下来等你。'
+      )
+
+      // 媒体运行时 cli_mmx 同样不算「绑了模型」
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_mmx' })
+      expect(
+        computePreFlightIssues(store, preview).some((i) => i.kind === 'runtime' && i.blocking)
+      ).toBe(true)
+
+      // 绑上外部推理 CLI 后不再阻塞
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_agy' })
+      expect(
+        computePreFlightIssues(store, preview).some((i) => i.kind === 'runtime' && i.blocking)
+      ).toBe(false)
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_codex' })
+      expect(
+        computePreFlightIssues(store, preview).some((i) => i.kind === 'runtime' && i.blocking)
+      ).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('budget messages state the plan estimate honestly, with and without recorded spend', () => {
+    // 没有真实成本台账：只对比估价与预算，不再声称"本月已花 $0.00"
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store, { budgetMonthlyUsd: 1 })
+      const preview = previewPlan(store, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
+      const blocking = computePreFlightIssues(store, preview).find(
+        (i) => i.kind === 'budget' && i.blocking
+      )!
+      expect(blocking.message).toBe(
+        `计划预估费用 $${preview.totalEstimatedCostUsd.toFixed(2)} 超过项目月预算 $1.00。这是计划里的估价，不是实际费用；请先确认预算。`
+      )
+    } finally {
+      store.close()
+    }
+
+    // 单日预算压到估价以下：非阻塞提醒同样只说估价
+    const dailyStore = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(dailyStore)
+      dailyStore.db
+        .prepare('UPDATE projects SET budget_daily_usd = 0.1 WHERE id = ?')
+        .run(projectId)
+      const preview = previewPlan(dailyStore, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
+      const daily = computePreFlightIssues(dailyStore, preview).find(
+        (i) => i.kind === 'budget' && !i.blocking
+      )!
+      expect(daily.message).toBe(
+        `计划预估费用 $${preview.totalEstimatedCostUsd.toFixed(2)} 高于单日预算 $0.10。这是计划里的估价，不是实际费用。`
+      )
+    } finally {
+      dailyStore.close()
+    }
+
+    // 有真实成本台账：对比估价与扣除已记花费后的剩余预算，并写明估价不是实际费用
+    const storeWithCost = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(storeWithCost, { budgetMonthlyUsd: 1 })
+      const task = createTask(storeWithCost, projectId, { agentRole: 'creative', title: '已记花费' })
+      storeWithCost.recordCost({
+        projectId,
+        taskId: task.id,
+        provider: 'x',
+        model: 'y',
+        amountUsd: 0.5
+      })
+      const preview = previewPlan(storeWithCost, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
+      const blocking = computePreFlightIssues(storeWithCost, preview).find(
+        (i) => i.kind === 'budget' && i.blocking
+      )!
+      expect(blocking.message).toBe(
+        `计划预估费用 $${preview.totalEstimatedCostUsd.toFixed(2)} 超出本月剩余预算 $0.50（月预算 $1.00，本月已记花费 $0.50）。这是计划里的估价，不是实际费用；确认前请先调整预算。`
+      )
+    } finally {
+      storeWithCost.close()
     }
   })
 })
@@ -738,16 +988,38 @@ describe('bot runtime send / act / status / pause', () => {
     expect(created[0].role).toBe('user')
     expect(created[1].kind).toBe('report')
     expect(created[1].text).toContain('项目进度报告')
+    // 没有真实成本台账：花费行如实说没有数据，不能显示成今日 $0.00 / 本月 $0.00
+    expect(created[1].text).toContain('- 花费：暂无真实用量数据（系统不把计划估价记成花费）')
+    expect(created[1].text).not.toContain('今日 $')
 
     const messages = bot.listMessages(projectId)
     expect(messages.map((m) => m.id)).toEqual(created.map((m) => m.id))
   })
 
+  it('shows real spend once cost entries exist, and omits $0.00 for runs without cost', async () => {
+    const { projectId } = setupProject(store)
+    const paidTask = createTask(store, projectId, { agentRole: 'creative', title: '花过钱的任务' })
+    store.recordCost({ projectId, taskId: paidTask.id, provider: 'x', model: 'y', amountUsd: 1.25 })
+    const paidRun = fakeRun(store, paidTask, 'succeeded')
+    store.updateAgentRun(paidRun.id, { costUsd: 1.25, summary: '拆解完成' })
+
+    const created = await bot.send(projectId, '现在的进度怎么样？')
+    expect(created[1].text).toContain('- 花费：今日 $1.25 / 本月 $1.25')
+    expect(created[1].text).not.toContain('暂无真实用量数据')
+    // 有花费记录的运行才显示金额
+    expect(created[1].text).toContain('（$1.25）')
+
+    // 没记下花费的运行不再显示 $0.00
+    const freeTask = createTask(store, projectId, { agentRole: 'research', title: '没花钱的任务' })
+    fakeRun(store, freeTask, 'succeeded')
+    const again = await bot.send(projectId, '现在的进度怎么样？')
+    expect(again[1].text).not.toContain('（$0.00）')
+    expect(again[1].text).toContain('（$1.25）')
+  })
+
   it('returns a plan message for a goal and stores the pending token', async () => {
     const { projectId } = setupProject(store)
-    const created = await bot.send(projectId, '把解压玩具做成爆款')
-    expect(created).toHaveLength(2)
-    const planMessage = created[1]
+    const planMessage = await sendGoal(bot, store, projectId, '把解压玩具做成爆款')
     expect(planMessage.kind).toBe('plan')
     expect(planMessage.plan?.previewToken).toBeTruthy()
     expect(planMessage.preFlight.some((i) => i.kind === 'material' && i.blocking)).toBe(true)
@@ -807,9 +1079,8 @@ describe('bot runtime send / act / status / pause', () => {
     expect(cliBot.status(projectId).pendingPlanPreviewToken).toBe(plan.plan?.previewToken)
   })
 
-  it('returns to idle with a failure notice when CLI-backed planning fails', async () => {
+  it('returns to idle with a failure notice and no plan card when Agent planning fails', async () => {
     const { projectId } = setupProject(store, { withAccount: false })
-    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy' })
     const cliBot = makeCliPlannedBot(async () => {
       throw new Error('CLI 启动失败')
     })
@@ -818,13 +1089,17 @@ describe('bot runtime send / act / status / pause', () => {
     expect(cliBot.status(projectId).state).toBe('planning')
 
     await waitUntil(() => cliBot.status(projectId).state === 'idle')
-    expect(lastMessage(store, projectId).text).toContain('计划制定失败：CLI 启动失败')
+    // 不降级成模板计划：回复里说明原因，对话里没有计划卡片
+    expect(lastMessage(store, projectId).text).toBe(
+      '计划制定失败：出错：CLI 启动失败。可以再发一次目标，或在上方换一个 Agent。'
+    )
+    expect(store.listBotMessages(projectId).some((m) => m.kind === 'plan')).toBe(false)
+    expect(cliBot.status(projectId).pendingPlanPreviewToken).toBeNull()
   })
 
   it('confirms a plan, creates tasks and runs the workflow in the background', async () => {
     const { projectId } = setupProject(store, { withAccount: false })
-    const created = await bot.send(projectId, '做一轮竞品拆解并规划冷启动')
-    const planMessage = created[1]
+    const planMessage = await sendGoal(bot, store, projectId, '做一轮竞品拆解并规划冷启动')
     const actionId = planMessage.actions[0].id
 
     const acted = await bot.act(projectId, planMessage.id, actionId)
@@ -864,8 +1139,7 @@ describe('bot runtime send / act / status / pause', () => {
 
   it('refuses to act twice on the same message', async () => {
     const { projectId } = setupProject(store, { withAccount: false })
-    const created = await bot.send(projectId, '规划冷启动')
-    const planMessage = created[1]
+    const planMessage = await sendGoal(bot, store, projectId, '规划冷启动')
     await bot.act(projectId, planMessage.id, planMessage.actions[0].id)
     await expect(
       bot.act(projectId, planMessage.id, planMessage.actions[0].id)
@@ -971,8 +1245,7 @@ describe('bot runtime send / act / status / pause', () => {
 
   it('tells the human what confirm adjusted for the latest account stage', async () => {
     const { projectId, accountId } = setupProject(store)
-    const created = await bot.send(projectId, '给解压玩具做挂车带货短视频')
-    const planMessage = created[1]
+    const planMessage = await sendGoal(bot, store, projectId, '给解压玩具做挂车带货短视频')
     store.updateAccountStage(accountId, 'warmup', '风控降级回养号')
 
     const acted = await bot.act(projectId, planMessage.id, planMessage.actions[0].id)
@@ -1102,22 +1375,14 @@ describe('bot runtime send / act / status / pause', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    const guardrails = new GuardrailEngine(store, getToolSpec)
     const blockedRunner: BotTaskRunner = async ({ store: s, taskId }) => {
       await gate
       const task = setTaskStatus(s, taskId, 'done', { outputSummary: 'slow 完成' })
       return { task, run: fakeRun(s, task, 'succeeded') }
     }
-    const botLocal = createBotRuntime({
-      store,
-      guardrails,
-      dataDir: tempDir,
-      getSkills: () => MOCK_SKILLS,
-      runTask: blockedRunner
-    })
+    const botLocal = makeRuntime(store, [], { runTask: blockedRunner }).bot
 
-    const created = await botLocal.send(projectId, '规划冷启动')
-    const planMessage = created[1]
+    const planMessage = await sendGoal(botLocal, store, projectId, '规划冷启动')
     await botLocal.act(projectId, planMessage.id, planMessage.actions[0].id)
     await waitUntil(() => botLocal.status(projectId).state === 'running')
 
@@ -1156,11 +1421,12 @@ describe('bot runtime send / act / status / pause', () => {
   it('keeps messages ordered by createdAt ascending and supports limits', async () => {
     const { projectId } = setupProject(store, { withAccount: false })
     await bot.send(projectId, '现在的进度怎么样？')
-    await bot.send(projectId, '规划冷启动')
+    await sendGoal(bot, store, projectId, '规划冷启动')
 
+    // 下目标多一条「正在制定计划」的即时回复，计划卡片随后才到
     const all = bot.listMessages(projectId)
-    expect(all.map((m) => m.kind)).toEqual(['text', 'report', 'text', 'plan'])
-    expect(all.map((m) => m.role)).toEqual(['user', 'bot', 'user', 'bot'])
+    expect(all.map((m) => m.kind)).toEqual(['text', 'report', 'text', 'text', 'plan'])
+    expect(all.map((m) => m.role)).toEqual(['user', 'bot', 'user', 'bot', 'bot'])
     const times = all.map((m) => m.createdAt)
     expect([...times].sort()).toEqual(times)
 
@@ -1232,9 +1498,7 @@ describe('bot runtime OKR wiring', () => {
   it('计划附带 OKR 草案，确认计划创建一次目标；已有目标时不再附带', async () => {
     const { projectId } = setupProject(store, { withAccount: false })
 
-    const created = await bot.send(projectId, '规划新一轮目标')
-    const planMessage = created[1]
-    expect(planMessage.kind).toBe('plan')
+    const planMessage = await sendGoal(bot, store, projectId, '规划新一轮目标')
     const draft = planMessage.plan?.okrDraft ?? null
     expect(draft).not.toBeNull()
     expect(draft!.keyResults.length).toBeGreaterThanOrEqual(3)
@@ -1250,10 +1514,9 @@ describe('bot runtime OKR wiring', () => {
 
     // 已有进行中的目标：计划不再附草案，确认后也不会重复创建
     await waitUntil(() => bot.status(projectId).state === 'idle')
-    const second = await bot.send(projectId, '再来一个新目标')
-    expect(second[1].kind).toBe('plan')
-    expect(second[1].plan?.okrDraft ?? null).toBeNull()
-    await bot.act(projectId, second[1].id, second[1].actions[0].id)
+    const second = await sendGoal(bot, store, projectId, '再来一个新目标')
+    expect(second.plan?.okrDraft ?? null).toBeNull()
+    await bot.act(projectId, second.id, second.actions[0].id)
     const objectiveCount = Number(
       (store.db.prepare('SELECT COUNT(*) AS c FROM objectives').get() as Record<string, unknown>).c
     )

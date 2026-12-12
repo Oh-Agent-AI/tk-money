@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(8)
+      expect(SCHEMA_VERSION).toBe(9)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
       const botTables = (
         rawDb
           .prepare(
@@ -324,8 +324,22 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         >
       ).map((c) => String(c.name))
       expect(bindingColumns).toEqual(
-        expect.arrayContaining(['project_id', 'agent_role', 'runtime_id', 'model_override', 'updated_at'])
+        expect.arrayContaining([
+          'project_id',
+          'agent_role',
+          'runtime_id',
+          'model_override',
+          'effort',
+          'updated_at'
+        ])
       )
+      // v9：全局默认绑定表也要有 effort 列
+      const globalBindingColumns = (
+        rawDb.prepare('PRAGMA table_info(runtime_bindings)').all() as Array<
+          Record<string, unknown>
+        >
+      ).map((c) => String(c.name))
+      expect(globalBindingColumns).toContain('effort')
       rawDb.close()
 
       const store = new AdeStore(v3DbPath, tempRoot)
@@ -545,8 +559,21 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(enrichedBp.hookSummary).toContain('AI增强钩子')
         expect(enrichedBp.shots[0].scriptLine).toContain('3秒回弹小猫')
         expect(enrichedBp.shots[1].slotType).toBe('factory_footage_slot')
+        // 如实标注：骨架仍是模板，镜头描述与口播由模型改写
+        expect(enrichedBp.analysisSource).toBe('model_enriched')
+        expect(researchRes.run.costUsd).toBe(0)
+        expect(researchRes.run.summary).toMatch(
+          /^已为竞品视频「爆款解压猫竞品」抽取 \d+ 帧；分镜骨架按片长套用模板，3 镜的画面描述与口播由 cli_agy \/ agy-video-pro-2026 根据关键帧改写$/
+        )
+        const researchEvidence = store.listTaskArtifacts(researchTask.id)
+        expect(researchEvidence).toHaveLength(1)
+        expect(researchEvidence[0].outputLabel).toBe(
+          '抽帧证据与分镜蓝图（骨架为模板，镜头描述由 cli_agy 改写）'
+        )
 
-        // 2. Creative task: polishes script via CLI + attempts mmx (gracefully falls back on mmx error)
+        // 2. Creative task: polishes script via CLI + attempts mmx.
+        //    先只给工厂实拍槽位 S02 绑定真实素材：前置扫描放行，S01/S03 走 MMX 且必然失败，
+        //    占位成片必须被拒绝并转 needs_you，绝不登记成资产。
         const creativeCliMock = async <T,>(
           req: StructuredCliRequest<T>
         ): Promise<StructuredCliResult<T>> => {
@@ -572,6 +599,14 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           throw new Error('Simulated MiniMax quota limit')
         }
 
+        const partialBoundBp: StoryboardBlueprint = {
+          ...enrichedBp,
+          shots: enrichedBp.shots.map((s) =>
+            s.slotType === 'factory_footage_slot' ? { ...s, boundAssetPath: sampleVideoPath } : s
+          )
+        }
+        store.updateBenchmarkBlueprint(benchmark.id, partialBoundBp)
+
         const creativeTask = store.createTask({
           projectId: project.id,
           accountTrackId: account.id,
@@ -582,7 +617,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           agentRole: 'creative'
         })
 
-        const creativeRes = await runTaskExecutor({
+        const creativeFail = await runTaskExecutor({
           store,
           guardrails,
           dataDir,
@@ -591,18 +626,19 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           mmxGeneratorOverride: failingMmxMock
         })
 
-        expect(creativeRes.run.status).toBe('succeeded')
-        expect(creativeRes.run.runtimeId).toBe('cli_agy')
-        expect(creativeRes.run.modelUsed).toBe('agy-copy-v1-live')
-        expect(creativeRes.task.status).toBe('review')
-        expect(mmxAttempts).toBeGreaterThanOrEqual(1)
+        expect(creativeFail.run.status).toBe('failed')
+        expect(creativeFail.task.status).toBe('needs_you')
+        expect(creativeFail.task.blockedReason).toBe(
+          '有 2 个镜头没有真实画面（S01、S03）：未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试'
+        )
+        expect(creativeFail.run.errorMessage).toBe(creativeFail.task.blockedReason)
+        expect(creativeFail.run.costUsd).toBe(0)
+        expect(creativeFail.task.targetArtifactId).toBeNull()
+        expect(store.listTaskArtifacts(creativeTask.id)).toHaveLength(0)
+        // MMX 确实为 S01/S03 尝试过并失败
+        expect(mmxAttempts).toBeGreaterThanOrEqual(2)
 
-        const polishedBp = JSON.parse(
-          store.getBenchmark(benchmark.id)!.blueprintJson!
-        ) as StoryboardBlueprint
-        expect(polishedBp.shots[0].scriptLine).toContain('[SEA爆款口播]')
-
-        // Also test direct runFastCloneReplication with failing mmx produces clear warning instead of crashing
+        // Direct runFastCloneReplication（默认 warn 策略）照常导出，但必须逐镜上报占位
         const directRepl = await runFastCloneReplication({
           store,
           guardrails,
@@ -618,6 +654,36 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         })
         expect(directRepl.mp4Path).toBeTruthy()
         expect(directRepl.warnings.some((w) => w.includes('MiniMax Hailuo'))).toBe(true)
+        expect(directRepl.placeholderShotIds).toEqual(['S01', 'S03'])
+
+        // 3. 全部镜头绑定真实素材后重试：执行器放行并给出如实的成功摘要
+        store.updateBenchmarkBlueprint(benchmark.id, {
+          ...partialBoundBp,
+          shots: partialBoundBp.shots.map((s) => ({ ...s, boundAssetPath: sampleVideoPath }))
+        })
+        const creativeRes = await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: creativeTask.id,
+          retryOfRunId: creativeFail.run.id,
+          cliRunnerOverride: creativeCliMock
+        })
+
+        expect(creativeRes.run.status).toBe('succeeded')
+        expect(creativeRes.run.runtimeId).toBe('cli_agy')
+        expect(creativeRes.run.modelUsed).toBe('agy-copy-v1-live')
+        expect(creativeRes.task.status).toBe('review')
+        expect(creativeRes.run.costUsd).toBe(0)
+        // 成功摘要必须说清楚画面都是真实镜头，不能把没验证的草稿说成"成片与草稿"
+        expect(creativeRes.run.summary).toContain('均为真实画面')
+        expect(creativeRes.run.summary).toContain('待人工验收')
+        expect(creativeRes.task.targetArtifactId).not.toBeNull()
+
+        const polishedBp = JSON.parse(
+          store.getBenchmark(benchmark.id)!.blueprintJson!
+        ) as StoryboardBlueprint
+        expect(polishedBp.shots[0].scriptLine).toContain('[SEA爆款口播]')
 
         // 3. Compliance task: first passes with cli_agy audit, then fails when AI detects watermark
         const complianceTask = store.createTask({
@@ -821,7 +887,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
     60_000
   )
 
-  it('uses mocked CLI in previewPlanWithRuntime when coordinator is bound to cli_codex and falls back cleanly with warning when CLI throws', async () => {
+  it('uses mocked CLI in previewPlanWithRuntime when coordinator is bound to cli_codex and rejects instead of downgrading when CLI throws', async () => {
     const dataDir = join(tempRoot, 'coord-runtime-case')
     const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
 
@@ -960,35 +1026,23 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         firstConfirm.createdTasks.map((t) => t.id)
       )
 
-      // 2. When CLI throws, previewPlanWithRuntime falls back cleanly to sync previewPlan with honest warning
+      // 2. When the CLI throws, previewPlanWithRuntime rejects: the rule plan is only a
+      //    reference baseline for the agent and is never handed to the CEO on its own
       const failingCliMock = async <T,>(): Promise<StructuredCliResult<T>> => {
         throw new Error('Codex CLI authentication expired')
       }
 
-      const fallbackPreview = await previewPlanWithRuntime(
-        store,
-        MOCK_SKILLS,
-        project.id,
-        '生成降级计划预览测试',
-        { accountTrackIds: [sellingAcct.id], skuIds: [sku.id] },
-        dataDir,
-        failingCliMock
-      )
-
-      expect(fallbackPreview.items.length).toBeGreaterThan(0)
-      expect(fallbackPreview.warnings.some((w) => w.includes('Coordinator CLI (cli_codex)'))).toBe(
-        true
-      )
-      expect(
-        fallbackPreview.warnings.some((w) => w.includes('Codex CLI authentication expired'))
-      ).toBe(true)
-      // Fallback preview must also be confirmable
-      const fbConfirm = confirmPlan(store, {
-        previewToken: fallbackPreview.previewToken,
-        projectId: project.id
-      })
-      expect(fbConfirm.deduplicated).toBe(false)
-      expect(fbConfirm.createdTasks.length).toBe(fallbackPreview.items.length)
+      await expect(
+        previewPlanWithRuntime(
+          store,
+          MOCK_SKILLS,
+          project.id,
+          '生成计划预览测试',
+          { accountTrackIds: [sellingAcct.id], skuIds: [sku.id] },
+          dataDir,
+          failingCliMock
+        )
+      ).rejects.toThrow('Codex CLI authentication expired')
     } finally {
       store.close()
     }

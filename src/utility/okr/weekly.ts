@@ -73,11 +73,12 @@ function riskLines(store: AdeStore, input: WeeklyReportInput): string[] {
     `- 等待前置：${waiting.length} 项${waiting.length > 0 ? `（${waiting.map((t) => `「${t.title}」`).join('、')}）` : ''}`
   )
 
-  // 本期花费：周期开始到今天的成本台账合计，对比项目月预算
+  // 本期花费：周期开始到今天的真实成本台账合计，对比项目月预算；
+  // 没有台账时如实说没有数据，不能显示成本期花费 $0.00
   const project = store.getProject(input.objective.projectId)
   const spendRow = store.db
     .prepare(
-      `SELECT COALESCE(SUM(amount_usd), 0) AS total FROM cost_entries
+      `SELECT COALESCE(SUM(amount_usd), 0) AS total, COUNT(*) AS entries FROM cost_entries
        WHERE project_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?`
     )
     .get(
@@ -86,13 +87,18 @@ function riskLines(store: AdeStore, input: WeeklyReportInput): string[] {
       minDay(input.objective.cycleEnd, input.today)
     ) as Record<string, unknown>
   const cycleSpend = Number(spendRow.total ?? 0)
+  const hasCostEntries = Number(spendRow.entries ?? 0) > 0
   const monthlyBudget = project?.budgetMonthlyUsd ?? 0
-  const pct = monthlyBudget > 0 ? Math.round((cycleSpend / monthlyBudget) * 1000) / 10 : null
-  lines.push(
-    `- 本期花费 $${cycleSpend.toFixed(2)}，对比项目月预算 $${monthlyBudget.toFixed(2)}${
-      pct != null ? `（已用 ${pct}%）` : ''
-    }`
-  )
+  if (!hasCostEntries) {
+    lines.push(`- 本期花费：暂无真实用量数据，未与月预算 $${monthlyBudget.toFixed(2)} 核对`)
+  } else {
+    const pct = monthlyBudget > 0 ? Math.round((cycleSpend / monthlyBudget) * 1000) / 10 : null
+    lines.push(
+      `- 本期花费 $${cycleSpend.toFixed(2)}，对比项目月预算 $${monthlyBudget.toFixed(2)}${
+        pct != null ? `（已用 ${pct}%）` : ''
+      }`
+    )
+  }
   return lines
 }
 

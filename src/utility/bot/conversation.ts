@@ -3,18 +3,26 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { RuntimeBinding, RuntimeProviderId } from '../../shared/contracts'
-import { BOT_FALLBACK_NOTICE_PREFIX } from '../../shared/bot-profile'
 import type { AdeStore } from '../db/store'
-import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import {
+  DEFAULT_TIMEOUT_MS,
+  runStructuredCli,
+  type BrainCliRuntimeId
+} from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText } from './context'
-import type { BotControlCommand, BotIntent } from './intent'
 
-// ==================== 外部 Agent 驱动的对话理解（spec §6.5 / §6.6） ====================
+// ==================== 主 Agent 驱动的对话理解（spec §6.1 / §6.5 / §6.6） ====================
 //
-// 每回合把上下文、平台规则和 Bot 的工作方式说明拼成提示词，做一次结构化调用。
-// 调用失败（超时、报错、非合法 JSON）不重试，由调用方退回内置规则并说明原因。
+// Bot 的消息只由主 Agent 理解：每回合把上下文、平台规则和 Bot 的工作方式说明拼成提示词，
+// 做一次结构化调用。调用失败（超时、报错、非合法输出）由调用方如实告诉 CEO，
+// 不改用别的方式处理这一条，也不重试。
 
-/** 判断该运行时是否为外部推理 CLI（非内置规则、非 MiniMax 媒体运行时） */
+/** 模型能表达的全部意图 */
+export type BotIntent = 'goal' | 'status_question' | 'chat' | 'control'
+
+export type BotControlCommand = 'pause' | 'resume'
+
+/** 判断该运行时能否当主 Agent：外部推理 CLI。内置本地引擎和 MiniMax 媒体运行时都不算 */
 export function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliRuntimeId {
   return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
 }
@@ -24,6 +32,9 @@ const RUNTIME_DISPLAY_NAMES: Record<RuntimeProviderId, string> = {
   cli_claude: 'Claude',
   cli_gemini: 'Gemini',
   cli_agy: 'Antigravity',
+  cli_dsh: 'DSH',
+  cli_mcode: 'MiniMax Code',
+  cli_zcode: 'ZCode',
   cli_mmx: 'MiniMax',
   local_builtin: '内置规则'
 }
@@ -87,24 +98,41 @@ export function summarizeCliFailure(raw: string): string {
   return text.length > 120 ? `${text.slice(0, 120)}…` : text
 }
 
-/** 回退说明里的原因短语：超时写成固定文案，其余挑出最像原因的一句 */
+/** 失败原因短语：超时、未安装、格式不对写成固定文案，其余挑出最像原因的一句 */
 export function describeCliFailure(err: unknown, timeoutMs = CONVERSATION_TIMEOUT_MS): string {
+  // zod 的报错是一大段 JSON，给 CEO 看不如一句人话
+  if (err instanceof z.ZodError) {
+    return '返回的内容不符合约定格式'
+  }
   const raw = err instanceof Error ? err.message : String(err)
   if (/timed out|aborted/i.test(raw)) {
     return `超时 ${Math.round(timeoutMs / 1000)} 秒`
+  }
+  if (/is not installed or could not be resolved/i.test(raw)) {
+    return '本机找不到这个 Agent，可能没有安装'
   }
   const reason = summarizeCliFailure(raw).replace(/[.。!！]+$/, '')
   return reason ? `出错：${reason}` : '出错'
 }
 
-/** 回退说明消息的完整文本，以 BOT_FALLBACK_NOTICE_PREFIX 开头 */
-export function buildFallbackNotice(
+/** 没有可用的主 Agent 时 Bot 的唯一回复：说清缺什么、去哪里选 */
+export function buildNoAgentMessage(botName: string): string {
+  return `「${botName}」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。`
+}
+
+/** 主 Agent 这次没有给出可用结果：说清是哪个 Agent、什么原因，以及这条消息没有被动过 */
+export function buildAgentFailureMessage(
   runtimeId: RuntimeProviderId,
   err: unknown,
   timeoutMs?: number
 ): string {
   const agentName = RUNTIME_DISPLAY_NAMES[runtimeId] ?? runtimeId
-  return `${BOT_FALLBACK_NOTICE_PREFIX}${agentName}（${describeCliFailure(err, timeoutMs)}）。这一条已按内置规则处理。`
+  return `「${agentName}」这次没有回应（${describeCliFailure(err, timeoutMs)}），这条消息我没有处理。可以再发一次，或在上方换一个 Agent。`
+}
+
+/** 制定计划失败：不降级成模板计划，如实说明原因 */
+export function buildPlanFailureMessage(err: unknown): string {
+  return `计划制定失败：${describeCliFailure(err, DEFAULT_TIMEOUT_MS)}。可以再发一次目标，或在上方换一个 Agent。`
 }
 
 /** 模型生成的回复长度上限（spec §6.5） */
@@ -192,7 +220,7 @@ export interface InterpretConversationOptions {
   timeoutMs?: number
 }
 
-/** 用项目生效的外部 Agent 做一次结构化对话理解；失败时抛出，由调用方回退内置规则 */
+/** 用主 Agent 做一次结构化对话理解；没有给出可用结果时抛出，由调用方如实告诉 CEO */
 export async function interpretWithRuntime(
   store: AdeStore,
   projectId: string,
@@ -232,12 +260,7 @@ export async function interpretWithRuntime(
   const modelUsed = cliRes.modelUsed ?? binding.modelOverride ?? null
   const parsed = cliRes.data
 
-  // control 只接受 pause / resume；模型没给有效指令时降级为闲聊
-  if (parsed.intent === 'control' && !parsed.control) {
-    return { intent: 'chat', reply: clampReply(parsed.reply), goalText: null, control: null, modelUsed }
-  }
-
-  return {
+  const result: InterpretResult = {
     intent: parsed.intent,
     // 只有 chat 使用模型写的 reply；status_question 仍出确定性报告
     reply: parsed.intent === 'chat' ? clampReply(parsed.reply) : null,
@@ -246,6 +269,21 @@ export async function interpretWithRuntime(
       parsed.intent === 'goal' ? (parsed.goalText?.trim() || text.trim()) : null,
     control: parsed.intent === 'control' ? parsed.control : null,
     modelUsed
+  }
+  assertUsableInterpretation(result)
+  return result
+}
+
+/**
+ * 意图和内容对不上（要暂停或继续却没说是哪个、要闲聊却没有回复）等于这次没给出结果。
+ * 默认实现和运行时入口都会调用：换成别的理解函数时，也不会把空回复发给 CEO。
+ */
+export function assertUsableInterpretation(interpreted: InterpretResult): void {
+  if (interpreted.intent === 'control' && !interpreted.control) {
+    throw new Error('没有说明是暂停还是继续')
+  }
+  if (interpreted.intent === 'chat' && !interpreted.reply?.trim()) {
+    throw new Error('没有返回回复内容')
   }
 }
 
@@ -266,23 +304,4 @@ export function createDefaultConversationInterpreter(
 ): ConversationInterpreter {
   return async ({ store, projectId, text, binding }) =>
     interpretWithRuntime(store, projectId, binding, text, options)
-}
-
-// ==================== 内置闲聊回复 ====================
-
-// 致谢整句：回一句不客气，再提示下一步（对「谢谢」反问「你想达成什么结果」太生硬）
-const THANKS_RE =
-  /^(感谢|感谢感谢|多谢|谢了|谢谢|谢谢啦|辛苦了|thanks|thank you|thx)[!！?？.。,，~\s]*$/i
-
-/** 内置规则的闲聊回复：用 Bot 的名字自我介绍，并提示怎么下目标、怎么问进展 */
-export function buildBuiltinChatReply(botName: string, text: string): string {
-  const normalized = text.trim()
-  if (THANKS_RE.test(normalized)) {
-    return `不客气。我是「${botName}」，需要推进什么直接告诉我目标（比如「为账号 A 做 3 条养号短视频」）；想了解情况可以问我「现在进展如何」。`
-  }
-  // 过短又不像目标的输入先反问（spec §6.3）
-  if ([...normalized].length > 0 && [...normalized].length < 4) {
-    return `我是「${botName}」，这个项目的 AI 项目经理。你想达成什么结果？告诉我目标（比如「为账号 A 做 3 条养号短视频」），我会先做前置检查再出计划；也可以问我「现在进展如何」。`
-  }
-  return `你好，我是「${botName}」，这个项目的 AI 项目经理。你可以直接下达目标（比如「为账号 A 做 3 条养号短视频」），我会做前置检查并给出计划；也可以问我进展（比如「现在进展如何」）。需要暂停时说「暂停」，继续时说「继续执行」。`
 }

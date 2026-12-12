@@ -11,7 +11,6 @@ import type {
   Sku,
   Task
 } from '../../shared/contracts'
-import { BOT_FALLBACK_NOTICE_PREFIX } from '../../shared/bot-profile'
 import type { AdeStore } from '../db/store'
 import { scoreKeyResults } from '../okr/scoring'
 
@@ -76,14 +75,10 @@ export function buildConversationContext(store: AdeStore, projectId: string): Co
   )
   const runningTasks = tasks.filter((t) => t.status === 'running')
 
-  // 回退说明（「外部 Agent 未响应…」）是系统提示，不是对话内容：不带给模型，免得它照着学舌
-  const recentMessages = store
-    .listBotMessages(projectId, RECENT_MESSAGE_COUNT)
-    .filter((message) => !message.text.startsWith(BOT_FALLBACK_NOTICE_PREFIX))
-    .map((message) => ({
-      role: message.role,
-      text: truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
-    }))
+  const recentMessages = store.listBotMessages(projectId, RECENT_MESSAGE_COUNT).map((message) => ({
+    role: message.role,
+    text: truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
+  }))
 
   return {
     project: {

@@ -18,7 +18,11 @@ export function useCoordinatorBindingActions(
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const save = async (runtimeId: RuntimeProviderId, modelOverride: string): Promise<boolean> => {
+  const save = async (
+    runtimeId: RuntimeProviderId,
+    modelOverride: string,
+    effort?: string | null
+  ): Promise<boolean> => {
     if (!projectId) {
       setError('请先选择项目，再为本项目配置主 Agent')
       return false
@@ -29,7 +33,7 @@ export function useCoordinatorBindingActions(
       const saved = await useAdeStore
         .getState()
         .setRuntimeBinding(
-          buildCoordinatorBindingInput({ runtimeId, modelOverride, projectId }),
+          buildCoordinatorBindingInput({ runtimeId, modelOverride, effort, projectId }),
           { quiet: true }
         )
       if (saved) {

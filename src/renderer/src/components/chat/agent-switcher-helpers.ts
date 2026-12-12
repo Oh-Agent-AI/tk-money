@@ -5,6 +5,7 @@ import type {
   RuntimeProviderId,
   SetRuntimeBindingInput
 } from '@shared/contracts'
+import { getAgentModelChoices } from '@shared/agent-model-catalog'
 
 // ==================== 总控 Agent 切换器（对话页） ====================
 //
@@ -21,36 +22,41 @@ export const RUNTIME_SHORT_NAME: Record<RuntimeProviderId, string> = {
   cli_codex: 'Codex',
   cli_claude: 'Claude Code',
   cli_gemini: 'Gemini',
+  cli_dsh: 'DSH',
+  cli_mcode: 'MiniMax Code',
+  cli_zcode: 'ZCode',
   cli_mmx: 'MiniMax',
   local_builtin: '内置规则'
 }
 
-/** 内置规则在面板里的副标题 */
-export const BUILTIN_SUBTITLE = '不联网、秒回、按固定规则出计划'
+/**
+ * 这个运行时算不算可用的 Agent：外部推理 CLI 才是 Agent。
+ * 内置规则已退役（没有 Agent 的 Bot 不是 Bot），MiniMax（cli_mmx）是媒体运行时，
+ * 都不能驱动项目 Bot——切换器、空状态与「正在回复」提示共用这一处判断。
+ */
+export function isUsableAgentRuntime(runtimeId: RuntimeProviderId): boolean {
+  return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
+}
 
 /**
- * 示例模型种子：逐条取自 Orca 仓库的内置目录（只读参考）：
- * - src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-claude-codex.ts
- *   （CODEX_SESSION_OPTION_CATALOG.models 与 CLAUDE_SESSION_OPTION_CATALOG.models）
- * - src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-gemini-cursor.ts
- *   （GEMINI_SESSION_OPTION_CATALOG.models）
- * - Antigravity 在 agent-session-option-catalog-antigravity.ts 中 models 为空（模型由账号决定），
- *   因此不提供示例。
- * 这些只是「常用示例」，不是校验过的清单——模型名是否有效由对应 CLI 决定。
+ * 示例模型种子：统一从 @shared/agent-model-catalog 的目录派生（数据源见那边的注释）。
+ * 保留这个 id 列表是为了兼容既有调用方；界面请优先用 getAgentModelChoices()，
+ * 因为那里带 label / 描述，能显示成「明确的模型」而不是一串原始 id。
  */
+function seedIds(runtimeId: RuntimeProviderId): readonly string[] {
+  return getAgentModelChoices(runtimeId).map((choice) => choice.id)
+}
+
 export const SEED_MODEL_SUGGESTIONS: Record<RuntimeProviderId, readonly string[]> = {
-  cli_codex: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.2-codex'],
-  cli_claude: ['fable', 'opus', 'sonnet', 'haiku'],
-  cli_gemini: [
-    'gemini-3.1-pro-preview',
-    'gemini-3.8-flash',
-    'gemini-3-flash-preview',
-    'gemini-2.5-pro',
-    'gemini-3.5-flash-lite'
-  ],
-  cli_agy: [],
-  cli_mmx: [],
-  local_builtin: []
+  cli_codex: seedIds('cli_codex'),
+  cli_claude: seedIds('cli_claude'),
+  cli_gemini: seedIds('cli_gemini'),
+  cli_dsh: seedIds('cli_dsh'),
+  cli_mcode: seedIds('cli_mcode'),
+  cli_zcode: seedIds('cli_zcode'),
+  cli_agy: seedIds('cli_agy'),
+  cli_mmx: seedIds('cli_mmx'),
+  local_builtin: seedIds('local_builtin')
 }
 
 /** 某个运行时的示例模型；没有种子的返回空数组（界面显示「留空用默认模型」） */
@@ -61,23 +67,71 @@ export function getSeedModelSuggestions(runtimeId: RuntimeProviderId): readonly 
 export interface RuntimeBadge {
   label: string
   className: string
+  /** 悬停说明：实测失败时放错误详情，其它徽标解释「这个标记到底代表什么」 */
+  title?: string
 }
 
-/** 可用性 + 鉴权状态映射成徽标；鉴权未知时不额外出徽标，避免噪音 */
+function formatRealRunTime(at: string): string {
+  const ts = Date.parse(at)
+  return Number.isNaN(ts) ? at : new Date(ts).toLocaleString()
+}
+
+function truncateTitle(text: string, max = 200): string {
+  const oneLine = text.replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine
+}
+
+/**
+ * 真实调用徽标：lastRealRun 来自运行时最近一次完整真实推理的结果。
+ * 检测（--version）只证明「已安装」，绝不等于「实测通过」——两者分开呈现。
+ */
+export function runtimeRealRunBadge(
+  info: Pick<RuntimeInfo, 'available' | 'lastRealRun'>
+): RuntimeBadge | null {
+  if (!info.available) return null
+  const realRun = info.lastRealRun ?? null
+  if (realRun?.ok) {
+    return {
+      label: '实测通过',
+      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      title: `最近一次真实推理成功（${formatRealRunTime(realRun.at)}）`
+    }
+  }
+  if (realRun) {
+    return {
+      label: '实测失败',
+      className: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+      title: truncateTitle(`最近一次真实推理失败：${realRun.error ?? '原因未知'}`)
+    }
+  }
+  return {
+    label: '未实测',
+    className: 'bg-slate-800 text-slate-400 border-slate-700',
+    title: '还没有真实调用记录。安装不等于可用，可在设置 → 执行引擎里「实测一次」验证。'
+  }
+}
+
+/** 可用性 + 真实调用 + 鉴权状态映射成徽标；鉴权未知时不额外出徽标，避免噪音 */
 export function runtimeStatusBadges(
-  info: Pick<RuntimeInfo, 'available' | 'authStatus'>
+  info: Pick<RuntimeInfo, 'available' | 'authStatus' | 'lastRealRun'>
 ): RuntimeBadge[] {
   const badges: RuntimeBadge[] = [
     info.available
       ? {
-          label: '可用',
-          className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+          label: '已安装',
+          className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+          title: '本机检测到该 CLI。只代表命令存在，不代表推理能跑通。'
         }
       : {
           label: '未安装',
-          className: 'bg-slate-800 text-slate-400 border-slate-700'
+          className: 'bg-slate-800 text-slate-400 border-slate-700',
+          title: '本机没有检测到该 CLI。'
         }
   ]
+  const realRunBadge = runtimeRealRunBadge(info)
+  if (realRunBadge) {
+    badges.push(realRunBadge)
+  }
   if (info.authStatus === 'ready') {
     badges.push({
       label: '鉴权就绪',
@@ -103,44 +157,24 @@ export function runtimeUnavailableReason(
 export interface AgentRuntimeOption {
   id: RuntimeProviderId
   name: string
-  /** 内置规则：固定说明；外部 CLI：探测到的版本（可能为 null） */
+  /** 探测到的版本（可能为 null），展示为副标题 */
   subtitle: string
   version: string | null
   available: boolean
   badges: RuntimeBadge[]
   /** 不可用时悬停说明：note 或「未安装」 */
   disabledReason: string
-  isBuiltin: boolean
 }
 
 /**
- * 候选运行时列表：内置规则固定排第一（兜底永远可得，探测失败也保留），
- * 之后按探测顺序列出推理类运行时（category === 'brain'）；
- * 媒体类（如 MiniMax mmx）不是推理 Agent，不进列表。
+ * 候选运行时列表：按探测顺序列出推理类运行时（category === 'brain'）；
+ * 媒体类（如 MiniMax mmx）不是推理 Agent，不进列表，内置规则也不再是候选。
+ * 一个都没探测到时返回空数组，由界面提示先选一个 Agent。
  */
 export function buildRuntimeOptions(runtimes: readonly RuntimeInfo[]): AgentRuntimeOption[] {
-  const builtinInfo = runtimes.find((rt) => rt.id === 'local_builtin') ?? null
-  const options: AgentRuntimeOption[] = [
-    {
-      id: 'local_builtin',
-      name: RUNTIME_SHORT_NAME.local_builtin,
-      subtitle: BUILTIN_SUBTITLE,
-      version: builtinInfo?.version ?? null,
-      available: builtinInfo?.available ?? true,
-      badges: builtinInfo
-        ? runtimeStatusBadges(builtinInfo)
-        : [
-            {
-              label: '可用',
-              className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-            }
-          ],
-      disabledReason: '',
-      isBuiltin: true
-    }
-  ]
+  const options: AgentRuntimeOption[] = []
   for (const rt of runtimes) {
-    if (rt.id === 'local_builtin' || rt.category !== 'brain') continue
+    if (rt.category !== 'brain') continue
     options.push({
       id: rt.id,
       name: RUNTIME_SHORT_NAME[rt.id] ?? rt.label,
@@ -148,8 +182,7 @@ export function buildRuntimeOptions(runtimes: readonly RuntimeInfo[]): AgentRunt
       version: rt.version,
       available: rt.available,
       badges: runtimeStatusBadges(rt),
-      disabledReason: runtimeUnavailableReason(rt),
-      isBuiltin: false
+      disabledReason: runtimeUnavailableReason(rt)
     })
   }
   return options
@@ -160,11 +193,11 @@ export interface SwitcherLabelInput {
   runtimeInfo: Pick<RuntimeInfo, 'id' | 'available'> | null
 }
 
-/** 触发按钮文案：如「总控：内置规则」「总控：Codex · gpt-5.5」「总控：Codex · 默认模型（未安装）」 */
+/** 触发按钮文案：没有可用 Agent 时「总控：未选择 Agent」；否则如「总控：Codex · gpt-5.5」「总控：Codex · 默认模型（未安装）」 */
 export function formatSwitcherLabel(input: SwitcherLabelInput): string {
-  const runtimeId = input.binding?.runtimeId ?? 'local_builtin'
-  if (runtimeId === 'local_builtin') {
-    return `总控：${RUNTIME_SHORT_NAME.local_builtin}`
+  const runtimeId = input.binding?.runtimeId ?? null
+  if (runtimeId === null || !isUsableAgentRuntime(runtimeId)) {
+    return '总控：未选择 Agent'
   }
   const name = RUNTIME_SHORT_NAME[runtimeId] ?? runtimeId
   const model = input.binding?.modelOverride?.trim()
@@ -185,20 +218,24 @@ export function formatSwitcherLabel(input: SwitcherLabelInput): string {
 export function buildCoordinatorBindingInput(input: {
   runtimeId: RuntimeProviderId
   modelOverride: string | null
+  /** undefined = 保留现有档位；'' / null = 用 Agent 默认 */
+  effort?: string | null
   projectId?: string
 }): SetRuntimeBindingInput {
   const trimmed = input.modelOverride?.trim() ?? ''
+  const effort = input.effort?.trim() ?? ''
   return {
     agentRole: COORDINATOR_ROLE,
     runtimeId: input.runtimeId,
     modelOverride: trimmed ? trimmed : null,
+    ...(input.effort === undefined ? {} : { effort: effort ? effort : null }),
     mediaRuntimeId: null,
     enableAiMediaGen: false,
     ...(input.projectId ? { projectId: input.projectId } : {})
   }
 }
 
-/** 从绑定列表里找总控的绑定；还没保存过时返回 null（视作内置规则） */
+/** 从绑定列表里找总控的绑定；还没保存过时返回 null（视作未选择 Agent） */
 export function findCoordinatorBinding(
   bindings: readonly RuntimeBinding[]
 ): RuntimeBinding | null {
@@ -207,7 +244,7 @@ export function findCoordinatorBinding(
 
 /**
  * 绑定来源标记：项目自设 > 全局默认。界面上始终显示其一，
- * 没有绑定（还没保存过、视作内置规则）也按「沿用全局」理解。
+ * 没有绑定（还没保存过）也按「沿用全局」理解。
  */
 export function bindingScopeBadge(scope: RuntimeBinding['scope'] | null): RuntimeBadge {
   if (scope === 'project') {
@@ -222,8 +259,8 @@ export function bindingScopeBadge(scope: RuntimeBinding['scope'] | null): Runtim
   }
 }
 
-/** 当前生效的总控绑定是不是内置规则：内置即时返回，发消息时不用显示「正在回复」 */
-export function coordinatorUsesBuiltin(bindings: readonly RuntimeBinding[]): boolean {
+/** 当前生效的总控绑定是不是可用 Agent：不是的话 Bot 无法回复，界面要用琥珀色提示选 Agent */
+export function coordinatorHasAgent(bindings: readonly RuntimeBinding[]): boolean {
   const binding = findCoordinatorBinding(bindings)
-  return (binding?.runtimeId ?? 'local_builtin') === 'local_builtin'
+  return binding !== null && isUsableAgentRuntime(binding.runtimeId)
 }

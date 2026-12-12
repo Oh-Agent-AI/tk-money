@@ -83,6 +83,8 @@ interface AdeState {
   /** 设置 → 执行引擎 读写与展示的全局默认绑定（不随项目变化） */
   globalRuntimeBindings: RuntimeBinding[]
   detectingRuntimes: boolean
+  /** 最近一次成功探测本机 CLI 的时间戳；切换器用它判断列表是否过期（探测只跑 --version，不触发模型调用） */
+  runtimesDetectedAt: number | null
   testingRuntimeId: RuntimeProviderId | null
   runtimeTestResults: Record<string, RuntimeTestResult>
   skills: SkillMeta[]
@@ -260,6 +262,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
     runtimeBindings: [],
     globalRuntimeBindings: [],
     detectingRuntimes: false,
+    runtimesDetectedAt: null,
     testingRuntimeId: null,
     runtimeTestResults: {},
     skills: [],
@@ -316,6 +319,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
           tools,
           executorCapabilities,
           runtimes,
+          runtimesDetectedAt: runtimes.length > 0 ? Date.now() : null,
           globalRuntimeBindings,
           // 还没选中项目时，生效绑定就是全局默认；选中项目后由 loadProjectData 重新加载
           runtimeBindings: globalRuntimeBindings,
@@ -806,6 +810,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
           .catch(() => null)
         set((s) => ({
           runtimes,
+          runtimesDetectedAt: runtimes.length > 0 ? Date.now() : s.runtimesDetectedAt,
           ...(executorCapabilities ? { executorCapabilities } : {}),
           notice: `本机 CLI 探测完成（共检测 ${runtimes.length} 项）`
         }))

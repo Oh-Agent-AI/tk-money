@@ -10,6 +10,7 @@ import type {
   GuardrailDecision,
   RuntimeBinding,
   RuntimeProviderId,
+  SkillMeta,
   StoryboardBlueprint,
   Task,
   TaskStatus
@@ -18,7 +19,7 @@ import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256, extractKeyframes1fps } from '../media/ffprobe-ffmpeg'
 import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
-import { runFastCloneReplication } from '../replication/four-a-bridge'
+import { PlaceholderShotsError, runFastCloneReplication } from '../replication/four-a-bridge'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import type { generateVideoWithMmx } from '../runtime/mmx-media-adapter'
 import {
@@ -28,6 +29,7 @@ import {
   unregisterActiveRun
 } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
+import { buildSkillSection } from './skill-prompt'
 
 export interface RunTaskExecutorOptions {
   store: AdeStore
@@ -38,6 +40,8 @@ export interface RunTaskExecutorOptions {
   triggeredBy?: string
   cliRunnerOverride?: typeof runStructuredCli
   mmxGeneratorOverride?: typeof generateVideoWithMmx
+  /** 任务可用的技能库（按 id 匹配 task.skills 后注入三个模型提示词） */
+  skills?: SkillMeta[]
 }
 
 const ShotRoleSchema = z.enum(['hook', 'pain_point', 'product_demo', 'social_proof', 'cta'])
@@ -299,12 +303,25 @@ export function cancelTaskRun(
   return { cancelled: false, run: existing }
 }
 
-function resolveTaskExecutionCost(task: Task, toolName: string): number {
+/**
+ * 只用于护栏的预算预检：这是计划阶段的估价（estimated），不是任何真实花费。
+ * 执行器不再把估价记成 actual cost——没有真实引擎产出就没有花费可记。
+ */
+function resolveTaskEstimatedCost(task: Task, toolName: string): number {
   if (task.estimatedCostUsd > 0) {
     return task.estimatedCostUsd
   }
   const tool = getToolSpec(toolName)
   return tool?.estimatedCostUsd ?? 0
+}
+
+function countKeyframesInDir(keyframesDir: string): number {
+  if (!existsSync(keyframesDir)) return 0
+  try {
+    return readdirSync(keyframesDir).filter((name) => /\.(jpe?g|png|webp)$/i.test(name)).length
+  } catch {
+    return 0
+  }
 }
 
 function pauseTaskForGuardrail(ctx: {
@@ -451,7 +468,8 @@ export async function runTaskExecutor(
     retryOfRunId,
     triggeredBy = 'user',
     cliRunnerOverride,
-    mmxGeneratorOverride
+    mmxGeneratorOverride,
+    skills
   } = options
 
   const task = store.getTask(taskId)
@@ -591,7 +609,8 @@ export async function runTaskExecutor(
         runWorkDir,
         logPath,
         signal: controller.signal,
-        cliRunner
+        cliRunner,
+        skills
       })
     } else if (task.agentRole === 'creative') {
       result = await executeCreativeTask({
@@ -605,7 +624,8 @@ export async function runTaskExecutor(
         logPath,
         signal: controller.signal,
         cliRunner,
-        mmxGeneratorOverride
+        mmxGeneratorOverride,
+        skills
       })
     } else if (task.agentRole === 'compliance') {
       result = await executeComplianceTask({
@@ -617,7 +637,8 @@ export async function runTaskExecutor(
         runWorkDir,
         logPath,
         signal: controller.signal,
-        cliRunner
+        cliRunner,
+        skills
       })
     } else {
       throw new Error(`未实现的执行器角色: ${task.agentRole}`)
@@ -710,11 +731,24 @@ async function executeResearchTask(ctx: {
   logPath: string
   signal: AbortSignal
   cliRunner: typeof runStructuredCli
+  skills?: SkillMeta[]
 }): Promise<{ task: Task; run: AgentRun }> {
-  const { store, guardrails, dataDir, task, run, binding, runWorkDir, logPath, signal, cliRunner } =
-    ctx
+  const {
+    store,
+    guardrails,
+    dataDir,
+    task,
+    run,
+    binding,
+    runWorkDir,
+    logPath,
+    signal,
+    cliRunner,
+    skills
+  } = ctx
 
-  const actualRunCost = resolveTaskExecutionCost(task, 'fast_clone_blueprint')
+  // 仅作为预算预检的估价；执行器不再把估价记成实际花费
+  const estimatedCostUsd = resolveTaskEstimatedCost(task, 'fast_clone_blueprint')
   const decision = guardrails.check({
     projectId: task.projectId,
     accountTrackId: task.accountTrackId,
@@ -722,7 +756,7 @@ async function executeResearchTask(ctx: {
     taskId: task.id,
     agentRole: 'research',
     toolName: 'fast_clone_blueprint',
-    estimatedCostUsd: actualRunCost
+    estimatedCostUsd
   })
   if (!decision.allowed) {
     if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
@@ -774,17 +808,21 @@ async function executeResearchTask(ctx: {
   }
 
   let modelUsed: string | null = binding.modelOverride
+  let keyframeCount = 0
+  let enrichedShotCount = 0
+
   if (isBrainCliRuntime(binding.runtimeId)) {
     const keyframesDir = join(workDir, 'keyframes')
     const keyframePaths = collectKeyframesFromDir(
       keyframesDir,
       blueprint.shots.map((s) => s.keyframePath)
     )
+    keyframeCount = countKeyframesInDir(keyframesDir) || keyframePaths.length
     const addDirs = dedupeExistingPaths([dirname(benchmark.sourceUrl), keyframesDir])
     const project = store.getProject(task.projectId)
     const sku = task.skuId ? store.getSku(task.skuId) : null
 
-    const researchPrompt = [
+    const researchPromptLines = [
       '你是跨境短视频带货 Research Agent（Fast Clone 爆款分镜拆解专家）。',
       '请结合提供的竞品视频原片（如支持原生看片）与 1fps 关键帧图片，输出结构化分镜增强 JSON。',
       `项目市场：${project?.market ?? 'SEA'}；类目：${project?.category ?? '未知'}`,
@@ -806,7 +844,11 @@ async function executeResearchTask(ctx: {
           scriptLine: s.scriptLine
         }))
       )}`
-    ].join('\n')
+    ]
+    const skillSection = buildSkillSection(task, skills)
+    if (skillSection) {
+      researchPromptLines.push(skillSection)
+    }
 
     appendExecutorLog(
       logPath,
@@ -815,13 +857,14 @@ async function executeResearchTask(ctx: {
 
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
-      prompt: researchPrompt,
+      prompt: researchPromptLines.join('\n'),
       jsonSchema: STORYBOARD_ENRICHMENT_JSON_SCHEMA,
       zodSchema: StoryboardEnrichmentSchema,
       workDir: runWorkDir,
       addDirs,
       imagePaths: keyframePaths,
       modelOverride: binding.modelOverride,
+      effort: binding.effort ?? null,
       logPath,
       signal
     })
@@ -860,6 +903,7 @@ async function executeResearchTask(ctx: {
         enrichedById.get(shot.shotId.toUpperCase()) ??
         (enriched.shots.length === blueprint.shots.length ? enriched.shots[idx] : undefined)
       if (!matched) return shot
+      enrichedShotCount += 1
       return {
         ...shot,
         visualDesc: matched.visualDesc,
@@ -868,13 +912,43 @@ async function executeResearchTask(ctx: {
         slotType: matched.slotType
       }
     })
+
+    // 骨架仍来自模板，但镜头描述与口播已由模型根据关键帧改写：如实标注来源
+    blueprint.analysisSource = 'model_enriched'
   }
 
   if (signal.aborted) {
     throw createAbortError('Research run cancelled before persisting blueprint')
   }
 
+  // 无论有没有模型，模板骨架草稿都先存进竞品记录：人工可以在素材工坊接着改
   store.updateBenchmarkBlueprint(benchmark.id, blueprint)
+
+  if (!isBrainCliRuntime(binding.runtimeId)) {
+    // 没有模型就不能假装"已完成拆解"：抽帧与骨架草稿已保存供人工接手，
+    // 但不登记任何"已验证"产物资产，也不把任务记成完成。
+    const blockedReason =
+      '竞品拆解需要模型：请为「调研」角色绑定可用的 Agent 后重试，或在素材工坊人工完成分镜'
+    const failedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      errorMessage: blockedReason,
+      finishedAt: nowIso()
+    })
+    store.updateTask({
+      taskId: task.id,
+      benchmarkId: benchmark.id,
+      blockedReason,
+      actor: 'research'
+    })
+    const blockedTask = store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: 'research',
+      reason: blockedReason,
+      summary: blockedReason
+    })
+    return { task: blockedTask, run: failedRun }
+  }
 
   // Register a readable evidence artifact for the research task so research completion & traceability are verifiable
   const keyframePath =
@@ -892,7 +966,7 @@ async function executeResearchTask(ctx: {
     runId: run.id,
     versionNo: store.getNextAssetVersion(task.id, benchmark.id),
     inputHash: blueprintHash,
-    outputLabel: '竞品拆解分镜蓝图与抽帧证据',
+    outputLabel: `抽帧证据与分镜蓝图（骨架为模板，镜头描述由 ${binding.runtimeId} 改写）`,
     verificationStatus: 'verified',
     kind: evidenceKind,
     filePath: evidencePath,
@@ -902,6 +976,7 @@ async function executeResearchTask(ctx: {
       benchmarkId: benchmark.id,
       shotsCount: blueprint.shots.length,
       cloneMode: blueprint.mode,
+      analysisSource: blueprint.analysisSource,
       runtimeId: binding.runtimeId,
       modelUsed
     })
@@ -915,23 +990,7 @@ async function executeResearchTask(ctx: {
     actor: 'research'
   })
 
-  const factorySlots = blueprint.shots.filter((s) => s.slotType === 'factory_footage_slot').length
-  const engineTag = isBrainCliRuntime(binding.runtimeId)
-    ? `（引擎：${binding.runtimeId}${modelUsed ? ` / ${modelUsed}` : ''}）`
-    : ''
-  const summary = `已完成竞品视频「${benchmark.title}」拆解${engineTag}：共 ${blueprint.shots.length} 镜（含 ${factorySlots} 个工厂实拍槽位）`
-
-  if (actualRunCost > 0) {
-    store.recordCost({
-      projectId: task.projectId,
-      skuId: task.skuId,
-      accountTrackId: task.accountTrackId,
-      taskId: task.id,
-      provider: 'ade_executor',
-      model: task.agentRole,
-      amountUsd: actualRunCost
-    })
-  }
+  const summary = `已为竞品视频「${benchmark.title}」抽取 ${keyframeCount} 帧；分镜骨架按片长套用模板，${enrichedShotCount} 镜的画面描述与口播由 ${binding.runtimeId}${modelUsed ? ` / ${modelUsed}` : ''} 根据关键帧改写`
 
   const finalRun = store.updateAgentRun(run.id, {
     status: 'succeeded',
@@ -939,7 +998,7 @@ async function executeResearchTask(ctx: {
     inputVersion: benchmark.id,
     summary,
     artifactIds: [evidenceAsset.id],
-    costUsd: actualRunCost,
+    costUsd: 0,
     finishedAt: nowIso()
   })
   const finalTask = store.transitionTask({
@@ -965,6 +1024,7 @@ async function executeCreativeTask(ctx: {
   signal: AbortSignal
   cliRunner: typeof runStructuredCli
   mmxGeneratorOverride?: typeof generateVideoWithMmx
+  skills?: SkillMeta[]
 }): Promise<{ task: Task; run: AgentRun }> {
   const {
     store,
@@ -977,10 +1037,12 @@ async function executeCreativeTask(ctx: {
     logPath,
     signal,
     cliRunner,
-    mmxGeneratorOverride
+    mmxGeneratorOverride,
+    skills
   } = ctx
 
-  const actualRunCost = resolveTaskExecutionCost(task, 'export_jianying_and_ffmpeg')
+  // 仅作为预算预检的估价；执行器不再把估价记成实际花费
+  const estimatedCostUsd = resolveTaskEstimatedCost(task, 'export_jianying_and_ffmpeg')
   const decision = guardrails.check({
     projectId: task.projectId,
     accountTrackId: task.accountTrackId,
@@ -988,7 +1050,7 @@ async function executeCreativeTask(ctx: {
     taskId: task.id,
     agentRole: 'creative',
     toolName: 'export_jianying_and_ffmpeg',
-    estimatedCostUsd: actualRunCost
+    estimatedCostUsd
   })
   if (!decision.allowed) {
     if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
@@ -1045,7 +1107,7 @@ async function executeCreativeTask(ctx: {
     const keyframePaths = dedupeExistingPaths(blueprint.shots.map((s) => s.keyframePath)).slice(0, 6)
     const addDirs = dedupeExistingPaths(keyframePaths.map((p) => dirname(p)))
 
-    const creativePrompt = [
+    const creativePromptLines = [
       '你是跨境短视频带货 Creative Agent，负责针对目标市场与账号阶段润色分镜口播文案 (scriptLine) 与画面描述 (visualDesc)。',
       `项目市场：${project?.market ?? 'SEA'}；类目：${project?.category ?? '未知'}`,
       account
@@ -1067,7 +1129,13 @@ async function executeCreativeTask(ctx: {
           scriptLine: s.scriptLine
         }))
       )}`
-    ].join('\n')
+    ]
+    const creativeSkillSection = buildSkillSection(task, skills)
+    if (creativeSkillSection) {
+      creativePromptLines.push(creativeSkillSection)
+    }
+
+    const creativePrompt = creativePromptLines.join('\n')
 
     appendExecutorLog(
       logPath,
@@ -1083,6 +1151,7 @@ async function executeCreativeTask(ctx: {
       addDirs,
       imagePaths: keyframePaths,
       modelOverride: binding.modelOverride,
+      effort: binding.effort ?? null,
       logPath,
       signal
     })
@@ -1126,27 +1195,57 @@ async function executeCreativeTask(ctx: {
     .slice(0, 12)
   const inputVersion = `${benchmark.id}:${blueprintHash}`
 
-  const result = await runFastCloneReplication({
-    store,
-    guardrails,
-    dataDir,
-    input: {
-      projectId: task.projectId,
-      benchmarkId: benchmark.id,
-      taskId: task.id,
-      runId: run.id,
-      skuId: task.skuId,
-      accountTrackId: task.accountTrackId,
-      exportTarget: 'both',
-      enableAiMediaGen: binding.enableAiMediaGen,
-      mediaRuntimeId: binding.mediaRuntimeId
-    },
-    skipGuardrailCheck: true,
-    recordCost: false,
-    signal,
-    logPath,
-    mmxGeneratorOverride
-  })
+  let result: Awaited<ReturnType<typeof runFastCloneReplication>>
+  try {
+    result = await runFastCloneReplication({
+      store,
+      guardrails,
+      dataDir,
+      input: {
+        projectId: task.projectId,
+        benchmarkId: benchmark.id,
+        taskId: task.id,
+        runId: run.id,
+        skuId: task.skuId,
+        accountTrackId: task.accountTrackId,
+        exportTarget: 'both',
+        enableAiMediaGen: binding.enableAiMediaGen,
+        mediaRuntimeId: binding.mediaRuntimeId
+      },
+      skipGuardrailCheck: true,
+      signal,
+      logPath,
+      mmxGeneratorOverride,
+      // 执行器绝不允许把深色占位片拼接成的"成片"登记成真实产出：
+      // 有占位镜头就直接中断，转人工补素材或开启模型生成。
+      placeholderPolicy: 'reject'
+    })
+  } catch (err) {
+    if (err instanceof PlaceholderShotsError) {
+      const ids = err.placeholderShotIds
+      const blockedReason = `有 ${ids.length} 个镜头没有真实画面（${ids.join('、')}）：未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试`
+      const failedRun = store.updateAgentRun(run.id, {
+        status: 'failed',
+        errorMessage: blockedReason,
+        finishedAt: nowIso()
+      })
+      store.updateTask({
+        taskId: task.id,
+        benchmarkId: benchmark.id,
+        blockedReason,
+        actor: 'creative'
+      })
+      const blockedTask = store.transitionTask({
+        taskId: task.id,
+        toStatus: 'needs_you',
+        actor: 'creative',
+        reason: blockedReason,
+        summary: blockedReason
+      })
+      return { task: blockedTask, run: failedRun }
+    }
+    throw err
+  }
 
   if (signal.aborted) {
     throw createAbortError('Creative run cancelled before finalizing task')
@@ -1172,19 +1271,18 @@ async function executeCreativeTask(ctx: {
     actor: 'creative'
   })
 
-  if (actualRunCost > 0) {
-    store.recordCost({
-      projectId: task.projectId,
-      skuId: task.skuId,
-      accountTrackId: task.accountTrackId,
-      taskId: task.id,
-      provider: 'ade_executor',
-      model: task.agentRole,
-      amountUsd: actualRunCost
-    })
+  // 成片引擎标注：4A 脚本产出完整草稿，内置 FFmpeg 只是片段拼接
+  const engineLabel = result.engine === '4a_capcut_script' ? '4A 剪映脚本' : '内置 FFmpeg 拼接'
+  let summary: string
+  if (result.jianyingVerified) {
+    summary = `已生成 v${result.versionNo} 成片与可编辑剪映草稿（${engineLabel}，渲染 ${result.shotsRendered} 镜均为真实画面，产物 ${result.assetIds.length} 项），待人工验收`
+  } else {
+    // 草稿没验证通过时，"草稿"只是一目录片段 + draft_meta.json，不是可编辑剪映工程：如实说明
+    const draftUnavailableReason =
+      result.warnings.find((w) => w.includes('FOUR_A_ROOT') || w.includes('4A-creative-team')) ??
+      '4A 剪映脚本不可用'
+    summary = `已生成 v${result.versionNo} 成片（${engineLabel}，${result.shotsRendered} 镜均为真实画面）；剪映草稿未生成（${draftUnavailableReason}），只导出了素材包。待人工验收`
   }
-
-  const summary = `已生成 v${result.versionNo} 成片与草稿（${result.outputLabel}，渲染 ${result.shotsRendered} 镜，产物 ${result.assetIds.length} 项），待人工验收`
 
   const finalRun = store.updateAgentRun(run.id, {
     status: 'succeeded',
@@ -1192,7 +1290,7 @@ async function executeCreativeTask(ctx: {
     inputVersion,
     summary,
     artifactIds: result.assetIds,
-    costUsd: actualRunCost,
+    costUsd: 0,
     finishedAt: nowIso()
   })
 
@@ -1217,10 +1315,23 @@ async function executeComplianceTask(ctx: {
   logPath: string
   signal: AbortSignal
   cliRunner: typeof runStructuredCli
+  skills?: SkillMeta[]
 }): Promise<{ task: Task; run: AgentRun }> {
-  const { store, guardrails, task, run, binding, runWorkDir, logPath, signal, cliRunner } = ctx
+  const {
+    store,
+    guardrails,
+    task,
+    run,
+    binding,
+    runWorkDir,
+    logPath,
+    signal,
+    cliRunner,
+    skills
+  } = ctx
 
-  const actualRunCost = resolveTaskExecutionCost(task, 'compliance_dedup_hash')
+  // 仅作为预算预检的估价；执行器不再把估价记成实际花费
+  const estimatedCostUsd = resolveTaskEstimatedCost(task, 'compliance_dedup_hash')
   const decision = guardrails.check({
     projectId: task.projectId,
     accountTrackId: task.accountTrackId,
@@ -1228,7 +1339,7 @@ async function executeComplianceTask(ctx: {
     taskId: task.id,
     agentRole: 'compliance',
     toolName: 'compliance_dedup_hash',
-    estimatedCostUsd: actualRunCost
+    estimatedCostUsd
   })
   if (!decision.allowed) {
     if (decision.requiresApproval || decision.approvalKind === 'budget_override') {
@@ -1297,6 +1408,8 @@ async function executeComplianceTask(ctx: {
 
   let modelUsed: string | null = binding.modelOverride
   const readableArtifacts = artifacts.filter((a) => existsSync(a.filePath))
+  // 记录 AI 审片是否真的发生：合规角色没绑定模型时，总结必须如实说明"未做 AI 审片"
+  const aiAuditRan = isBrainCliRuntime(binding.runtimeId) && readableArtifacts.length > 0
   if (isBrainCliRuntime(binding.runtimeId) && readableArtifacts.length > 0) {
     const auditFramesDir = join(runWorkDir, 'audit_frames')
     const extractedFrames: string[] = []
@@ -1319,7 +1432,7 @@ async function executeComplianceTask(ctx: {
       extractedFrames.length > 0 ? auditFramesDir : null
     ])
 
-    const compliancePrompt = [
+    const compliancePromptLines = [
       '你是跨境电商短视频 Compliance 终审 Agent。请审查以下待发布产物、文案与账号阶段约束，返回结构化 JSON 审片结论。',
       `项目：${project?.name ?? task.projectId}（市场：${project?.market ?? 'SEA'}，类目：${project?.category ?? '未知'}）`,
       account
@@ -1330,7 +1443,13 @@ async function executeComplianceTask(ctx: {
       `关联产物路径：${readableArtifacts.map((a) => `${a.kind}:${a.filePath}`).join(' ; ')}`,
       `前置规则校验已发现问题：${issues.length > 0 ? issues.join('；') : '无'}`,
       '请检查：1) 是否存在竞品水印/黑边/违禁夸大表达；2) 实物一致性与前3秒钩子质量（hookScore 0-100）；3) 是否符合账号阶段与平台合规要求。'
-    ].join('\n')
+    ]
+    const complianceSkillSection = buildSkillSection(task, skills)
+    if (complianceSkillSection) {
+      compliancePromptLines.push(complianceSkillSection)
+    }
+
+    const compliancePrompt = compliancePromptLines.join('\n')
 
     appendExecutorLog(
       logPath,
@@ -1346,6 +1465,7 @@ async function executeComplianceTask(ctx: {
       addDirs,
       imagePaths,
       modelOverride: binding.modelOverride,
+      effort: binding.effort ?? null,
       logPath,
       signal
     })
@@ -1422,20 +1542,10 @@ async function executeComplianceTask(ctx: {
     })
   }
 
-  if (actualRunCost > 0) {
-    store.recordCost({
-      projectId: task.projectId,
-      skuId: task.skuId,
-      accountTrackId: task.accountTrackId,
-      taskId: task.id,
-      provider: 'ade_executor',
-      model: task.agentRole,
-      amountUsd: actualRunCost
-    })
-  }
-
   const summary = [
-    `合规初审通过：已核验 ${artifacts.length} 项产物可读性、SHA-256 跨号防同质及平台基础规则`,
+    aiAuditRan
+      ? `合规初审通过：已核验 ${artifacts.length} 项产物可读性、SHA-256 跨号防同质及平台基础规则`
+      : `合规初审通过（未做 AI 审片：合规角色未绑定模型）：已核验 ${artifacts.length} 项产物可读性、SHA-256 跨号防同质及平台基础规则`,
     ...notes.map((n) => `注：${n}`)
   ].join('；')
 
@@ -1444,7 +1554,7 @@ async function executeComplianceTask(ctx: {
     modelUsed,
     summary,
     artifactIds,
-    costUsd: actualRunCost,
+    costUsd: 0,
     finishedAt: nowIso()
   })
 

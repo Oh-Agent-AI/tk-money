@@ -1,12 +1,10 @@
 import type {
-  BotMessage,
   BotPreFlightIssue,
   KrMetricKind,
   KrMetricSpec,
   KrPlatformAggregate,
   KrPlatformField
 } from '@shared/contracts'
-import { BOT_FALLBACK_NOTICE_PREFIX } from '@shared/bot-profile'
 
 export interface ChatInlineSegment {
   kind: 'text' | 'bold' | 'code'
@@ -51,19 +49,6 @@ export function parseBotText(text: string): ChatTextBlock[] {
 
 export function sortPreFlightIssues(issues: BotPreFlightIssue[]): BotPreFlightIssue[] {
   return [...issues].sort((a, b) => Number(b.blocking) - Number(a.blocking))
-}
-
-// ---- 外部 Agent 失败回退的说明消息 ----
-//
-// 以 BOT_FALLBACK_NOTICE_PREFIX 开头的消息是「外部 Agent 没响应、这一条已按内置规则
-// 处理」的说明（见 spec §6.6）：渲染成一行的灰色小字，不要头像、不要大气泡。
-
-export function isFallbackNoticeText(text: string): boolean {
-  return text.trimStart().startsWith(BOT_FALLBACK_NOTICE_PREFIX)
-}
-
-export function isFallbackNoticeMessage(message: BotMessage): boolean {
-  return message.role === 'bot' && message.kind === 'text' && isFallbackNoticeText(message.text)
 }
 
 export function getPlanConfirmBlockReason(input: {

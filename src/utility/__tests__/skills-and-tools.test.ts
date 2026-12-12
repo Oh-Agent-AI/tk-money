@@ -215,4 +215,32 @@ describe('tool-registry', () => {
     // Unknown tool returns undefined
     expect(getToolSpec('non_existent_tool')).toBeUndefined()
   })
+
+  it('marks every registered tool with an honest implementation status (C5)', () => {
+    const tools = listBuiltinTools()
+    for (const tool of tools) {
+      expect(['implemented', 'planned']).toContain(tool.status)
+    }
+  })
+
+  it('marks exactly the executor-invoked set as implemented (grep-verified: task-executor + four-a-bridge)', () => {
+    const implemented = listBuiltinTools()
+      .filter((t) => t.status === 'implemented')
+      .map((t) => t.name)
+      .sort()
+    expect(implemented).toEqual([
+      'compliance_dedup_hash',
+      'export_jianying_and_ffmpeg',
+      'fast_clone_blueprint'
+    ])
+  })
+
+  it('keeps guardrail lookups intact and exposes status through getToolSpec', () => {
+    expect(getToolSpec('fast_clone_blueprint')?.status).toBe('implemented')
+    expect(getToolSpec('export_jianying_and_ffmpeg')?.status).toBe('implemented')
+    expect(getToolSpec('compliance_dedup_hash')?.status).toBe('implemented')
+    // 未实现工具也必须能查到（登记还在，只是如实标为规划）
+    expect(getToolSpec('ads_spend_execute')?.status).toBe('planned')
+    expect(getToolSpec('compliance_vlm_audit')?.status).toBe('planned')
+  })
 })

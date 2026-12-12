@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -9,6 +9,7 @@ import type {
   ExecutorCapability,
   PlanPreview,
   SkillMeta,
+  StoryboardBlueprint,
   Task,
   WorkbenchSummary
 } from '../../shared/contracts'
@@ -19,9 +20,23 @@ import { getExecutorCapabilities, runTaskExecutor } from '../executor/task-execu
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createUtilityRuntime } from '../index'
 import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
+import type { StructuredCliRequest, StructuredCliResult } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 
 const execFileAsync = promisify(execFile)
+
+async function detectPythonAvailable(): Promise<boolean> {
+  const binaries = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python']
+  for (const bin of binaries) {
+    try {
+      await execFileAsync(bin, ['--version'], { timeout: 15_000, windowsHide: true })
+      return true
+    } catch {
+      // try next candidate
+    }
+  }
+  return false
+}
 
 const MOCK_SKILLS: SkillMeta[] = [
   'platform-tiktok',
@@ -79,11 +94,13 @@ async function synthesizeTestVideo(outPath: string, durationSec = 2.5): Promise<
 describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versioning', () => {
   let tempRoot: string
   let sampleVideoPath: string
+  let hasPython = false
 
   beforeAll(async () => {
     tempRoot = mkdtempSync(join(tmpdir(), 'tk-money-exec-'))
     sampleVideoPath = join(tempRoot, 'sample_competitor_2s.mp4')
     await synthesizeTestVideo(sampleVideoPath, 2.5)
+    hasPython = await detectPythonAvailable()
   }, 60_000)
 
   afterAll(() => {
@@ -139,6 +156,25 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
       expect(preview.accountStageSnapshot[acctTk.id]).toBe('selling')
       expect(preview.accountStageSnapshot[acctYt.id]).toBeUndefined()
       expect(preview.summary).toContain('尚未创建任务')
+
+      // 计划文案必须如实：发布 = 提交审批 + 人工在隔离浏览器发布 + 回来登记，系统不操作平台、不预填
+      const publishItem = preview.items.find(
+        (i) => i.taskType === 'publish' && i.accountName === 'TK-Selling-01'
+      )!
+      expect(publishItem.title).toBe('[TK-Selling-01] 挂车发布审批与人工发布登记')
+      expect(publishItem.description).toContain('系统不操作平台')
+      expect(publishItem.description).toContain('挂载 TOY-A1 慢回弹小猫')
+      expect(publishItem.description).toContain('登记平台内容 ID')
+      expect(publishItem.requiresHumanConfirm).toBe(true)
+      expect(publishItem.estimatedCostUsd).toBe(0)
+
+      // 内置模式只做文件/查重校验，标题不得夸成"双层门控审片"
+      const complianceSelling = preview.items.find(
+        (i) => i.agentRole === 'compliance' && i.accountName === 'TK-Selling-01'
+      )!
+      expect(complianceSelling.title).toBe(
+        '[TK-Selling-01] 发布前合规复核（文件与查重校验，绑定模型时加 AI 审片）'
+      )
 
       // Preview MUST create zero tasks in DB
       expect(store.listTasks(project.id)).toHaveLength(0)
@@ -271,6 +307,76 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
     }
   })
 
+  it('keeps plan copy honest: warmup publish/compliance titles, research deliverable and acceptance criteria name what really exists, and nothing promises 预填', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: 'Copy Honesty Project',
+        market: 'SEA',
+        category: '解压玩具'
+      })
+      const acct = store.createAccountTrack({
+        projectId: project.id,
+        name: 'TK-Copy-01',
+        platform: 'tiktok',
+        accountKind: 'tiktok_marketing',
+        stage: 'selling'
+      })
+
+      const preview = previewPlan(
+        store,
+        MOCK_SKILLS,
+        project.id,
+        '拆解这个竞品爆款视频并出本周带货计划',
+        { accountTrackIds: [acct.id] }
+      )
+
+      // 拆解交付物只承诺真实存在的东西：没有任何代码会写 visual_lock.json 文件
+      const researchItem = preview.items.find((i) => i.taskType === 'research')!
+      expect(researchItem.deliverable).toBe('分镜蓝图（存入项目的竞品记录）与抽帧证据')
+      expect(researchItem.description).not.toContain('visual_lock.json')
+
+      for (const item of preview.items) {
+        const text = `${item.title}\n${item.deliverable}\n${item.description}`
+        expect(text).not.toContain('预填')
+        expect(text).not.toContain('visual_lock.json')
+      }
+
+      const confirmed = confirmPlan(store, {
+        previewToken: preview.previewToken,
+        projectId: project.id
+      })
+      const researchTask = confirmed.createdTasks.find((t) => t.taskType === 'research')!
+      expect(researchTask.acceptanceCriteria).toEqual([
+        '已完成本地竞品视频抽帧',
+        '分镜骨架已保存，且已由模型改写或标记为模板待人工完成'
+      ])
+
+      // 养号分支同样如实：审批 + 人工发布登记（不挂车），合规只承诺内置真正做的校验
+      const warmupAcct = store.createAccountTrack({
+        projectId: project.id,
+        name: 'TK-Warm-Copy',
+        platform: 'tiktok',
+        accountKind: 'tiktok_marketing',
+        stage: 'warmup'
+      })
+      const warmupPreview = previewPlan(store, MOCK_SKILLS, project.id, '做养号涨粉短视频', {
+        accountTrackIds: [warmupAcct.id]
+      })
+      expect(warmupPreview.items.find((i) => i.taskType === 'publish')!.title).toBe(
+        '[TK-Warm-Copy] 发布审批与人工发布登记（养号不挂车）'
+      )
+      expect(warmupPreview.items.find((i) => i.agentRole === 'compliance')!.title).toBe(
+        '[TK-Warm-Copy] 发布前合规复核（养号，绑定模型时加 AI 审片）'
+      )
+      const warmupPublish = warmupPreview.items.find((i) => i.taskType === 'publish')!
+      expect(warmupPublish.description).toContain('系统不操作平台')
+      expect(warmupPublish.description).toContain('不挂载商品')
+    } finally {
+      store.close()
+    }
+  })
+
   it(
     'rejects unsupported channel_tiktok honestly, blocks creative with missing benchmark into needs_you, and produces immutable v1/v2 versions + independent AgentRuns on real creative execution',
     async () => {
@@ -366,7 +472,8 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(upstreamBlocked.task.status).toBe('needs_you')
         expect(upstreamBlocked.task.blockedReason).toBe('等待上游任务完成')
 
-        // 4. Create real synthesized benchmark via research executor
+        // 4. Research without a bound model stays honest: saves the template skeleton draft
+        //    for a human to finish in 素材工坊, but never books the teardown as done/verified
         const benchmark = store.createBenchmark({
           projectId: project.id,
           platform: 'tiktok',
@@ -389,11 +496,35 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           dataDir,
           taskId: researchTask.id
         })
-        expect(researchRes.run.status).toBe('succeeded')
-        expect(researchRes.task.status).toBe('done')
-        expect(store.getBenchmark(benchmark.id)?.blueprintJson).not.toBeNull()
+        expect(researchRes.run.status).toBe('failed')
+        expect(researchRes.task.status).toBe('needs_you')
+        const researchBlockedReason =
+          '竞品拆解需要模型：请为「调研」角色绑定可用的 Agent 后重试，或在素材工坊人工完成分镜'
+        expect(researchRes.task.blockedReason).toBe(researchBlockedReason)
+        expect(researchRes.run.errorMessage).toBe(researchBlockedReason)
+        expect(researchRes.run.costUsd).toBe(0)
+        // 不登记任何"已验证"的拆解产物资产
+        expect(store.listTaskArtifacts(researchTask.id)).toHaveLength(0)
+        // 骨架草稿仍然落库，且如实标注为模板
+        const templateBp = JSON.parse(
+          store.getBenchmark(benchmark.id)!.blueprintJson!
+        ) as StoryboardBlueprint
+        expect(templateBp.analysisSource).toBe('template')
+        expect(templateBp.hookSummary).toContain('骨架草稿')
+        expect(templateBp.hookSummary).toContain('没有分析视频内容')
+        expect(templateBp.pacingNotes).toContain('不代表对原片剪辑节奏的观测')
 
-        // 5. Run creative executor TWICE and verify TWO distinct immutable version dirs (v1_..., v2_...) + independent AgentRuns
+        // 5. Bind every shot to real footage so the creative run has no placeholder shots
+        store.updateBenchmarkBlueprint(benchmark.id, {
+          ...templateBp,
+          shots: templateBp.shots.map((s) => ({
+            ...s,
+            boundAssetId: null,
+            boundAssetPath: sampleVideoPath
+          }))
+        })
+
+        // 5b. Run creative executor TWICE and verify TWO distinct immutable version dirs (v1_..., v2_...) + independent AgentRuns
         const run1 = await runTaskExecutor({
           store,
           guardrails,
@@ -452,7 +583,10 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         })
         expect(compPass.run.status).toBe('succeeded')
         expect(compPass.task.status).toBe('review')
-        expect(compPass.task.outputSummary).toContain('合规初审通过')
+        // 没绑模型时必须如实说明没做 AI 审片
+        expect(compPass.task.outputSummary).toContain(
+          '合规初审通过（未做 AI 审片：合规角色未绑定模型）：已核验'
+        )
 
         // 7. Duplicate SHA-256 across another project triggers compliance failure -> needs_you
         const otherProject = store.createProject({
@@ -542,6 +676,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(confirmed.createdTasks.length).toBeGreaterThan(0)
 
         // Prepare a benchmark so creative task runs end-to-end via RPC
+        // （每个镜头都绑定真实素材，避免执行器按占位镜头策略拒绝导出）
         const bmId = 'bm_rpc_exec'
         const bp = await analyzeCompetitorVideo({
           benchmarkId: bmId,
@@ -556,7 +691,10 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           sourceUrl: sampleVideoPath,
           title: 'RPC 测试蓝图',
           cloneMode: 'fast',
-          blueprintJson: JSON.stringify(bp),
+          blueprintJson: JSON.stringify({
+            ...bp,
+            shots: bp.shots.map((s) => ({ ...s, boundAssetPath: sampleVideoPath }))
+          }),
           visualLockJson: JSON.stringify(bp.visualLock)
         })
 
@@ -605,7 +743,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
   )
 
   it(
-    'records real cost_entries & tasks.actualCostUsd on research/creative execution and blocks in needs_you once daily or monthly budget hits 100%',
+    'never books executor estimates as real spend (no cost_entries, costUsd stays 0 on success) while the budget guard still blocks on actually-recorded spend',
     async () => {
       const dataDir = join(tempRoot, 'exec-cost-loop')
       const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
@@ -643,38 +781,20 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           cloneMode: 'fast'
         })
 
-        // 1. Research task ($2.0) succeeds and writes cost_entries + tasks.actualCostUsd + AgentRun.costUsd
-        const researchTask = store.createTask({
-          projectId: dailyProject.id,
-          skuId: dailySku.id,
-          accountTrackId: dailyAcct.id,
+        // 每个镜头都绑定真实素材，避免创意执行器按占位镜头策略拒绝导出
+        const dailyBp = await analyzeCompetitorVideo({
           benchmarkId: dailyBenchmark.id,
-          taskType: 'research',
-          title: '竞品拆解（日预算 $2）',
-          agentRole: 'research',
-          estimatedCostUsd: 2.0
+          videoPath: sampleVideoPath,
+          cloneMode: 'fast',
+          workDir: join(dataDir, 'benchmarks', dailyBenchmark.id)
         })
-        const researchRes = await runTaskExecutor({
-          store,
-          guardrails,
-          dataDir,
-          taskId: researchTask.id
+        store.updateBenchmarkBlueprint(dailyBenchmark.id, {
+          ...dailyBp,
+          shots: dailyBp.shots.map((s) => ({ ...s, boundAssetPath: sampleVideoPath }))
         })
-        expect(researchRes.run.status).toBe('succeeded')
-        expect(researchRes.run.costUsd).toBeCloseTo(2.0, 5)
-        expect(researchRes.task.status).toBe('done')
-        expect(researchRes.task.actualCostUsd).toBeCloseTo(2.0, 5)
-        expect(store.getDailySpend({ projectId: dailyProject.id })).toBeCloseTo(2.0, 5)
 
-        const researchCosts = store.db
-          .prepare('SELECT * FROM cost_entries WHERE task_id = ?')
-          .all(researchTask.id) as Array<Record<string, unknown>>
-        expect(researchCosts).toHaveLength(1)
-        expect(Number(researchCosts[0].amount_usd)).toBeCloseTo(2.0, 5)
-        expect(String(researchCosts[0].provider)).toBe('ade_executor')
-        expect(String(researchCosts[0].model)).toBe('research')
-
-        // 2. Creative task #1 ($2.0) succeeds => total daily spend = $4.0 (80% of $5)
+        // 1. Creative task ($2.0 estimate) succeeds but records ZERO cost:
+        //    估价不是账单，没有任何真实引擎计费发生
         const creativeTask1 = store.createTask({
           projectId: dailyProject.id,
           skuId: dailySku.id,
@@ -692,12 +812,28 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           taskId: creativeTask1.id
         })
         expect(creativeRes1.run.status).toBe('succeeded')
-        expect(creativeRes1.run.costUsd).toBeCloseTo(2.0, 5)
         expect(creativeRes1.task.status).toBe('review')
-        expect(creativeRes1.task.actualCostUsd).toBeCloseTo(2.0, 5)
+        expect(creativeRes1.run.costUsd).toBe(0)
+        expect(creativeRes1.task.actualCostUsd).toBe(0)
+        expect(store.getDailySpend({ projectId: dailyProject.id })).toBe(0)
+        const executorCostRows = store.db
+          .prepare('SELECT * FROM cost_entries WHERE task_id = ?')
+          .all(creativeTask1.id) as Array<Record<string, unknown>>
+        expect(executorCostRows).toHaveLength(0)
+
+        // 2. Simulate REAL spend booked directly（例如真实 CLI 用量）——预算熔断必须看真实花费
+        store.recordCost({
+          projectId: dailyProject.id,
+          skuId: dailySku.id,
+          accountTrackId: dailyAcct.id,
+          taskId: creativeTask1.id,
+          provider: 'cli_codex',
+          model: 'gpt-5-codex',
+          amountUsd: 4.0
+        })
         expect(store.getDailySpend({ projectId: dailyProject.id })).toBeCloseTo(4.0, 5)
 
-        // 3. Creative task #2 ($1.5) => $4.0 + $1.5 = $5.5 >= $5.0 (110%) => blocked cleanly in needs_you!
+        // 3. Next estimate $1.5 => $4.0 + $1.5 = $5.5 >= $5.0 (110%) => blocked cleanly in needs_you!
         const creativeTask2 = store.createTask({
           projectId: dailyProject.id,
           skuId: dailySku.id,
@@ -745,26 +881,16 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           cloneMode: 'fast'
         })
 
-        const mResearch = store.createTask({
+        // 直接插入 $2.0 真实花费，然后下一个 $1.5 估价 => $3.5 >= $3.0 月度上限 => needs_you
+        store.recordCost({
           projectId: monthlyProject.id,
           accountTrackId: monthlyAcct.id,
-          benchmarkId: monthlyBenchmark.id,
-          taskType: 'research',
-          title: '竞品拆解（月预算 $2）',
-          agentRole: 'research',
-          estimatedCostUsd: 2.0
+          provider: 'cli_codex',
+          model: 'gpt-5-codex',
+          amountUsd: 2.0
         })
-        const mResearchRes = await runTaskExecutor({
-          store,
-          guardrails,
-          dataDir,
-          taskId: mResearch.id
-        })
-        expect(mResearchRes.run.status).toBe('succeeded')
-        expect(mResearchRes.task.actualCostUsd).toBeCloseTo(2.0, 5)
         expect(store.getMonthlySpend({ projectId: monthlyProject.id })).toBeCloseTo(2.0, 5)
 
-        // Next creative task ($1.5) => $2.0 + $1.5 = $3.5 >= $3.0 monthly cap => paused cleanly in needs_you!
         const mCreative = store.createTask({
           projectId: monthlyProject.id,
           accountTrackId: monthlyAcct.id,
@@ -788,6 +914,323 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(mCreativeBlocked.task.actualCostUsd).toBe(0)
         expect(store.getMonthlySpend({ projectId: monthlyProject.id })).toBeCloseTo(2.0, 5)
       } finally {
+        store.close()
+      }
+    },
+    90_000
+  )
+
+  it(
+    'research with a bound model stores a model_enriched blueprint, reports the honest summary/label, and injects the skill manual into the prompt',
+    async () => {
+      const dataDir = join(tempRoot, 'exec-research-model')
+      const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
+      const guardrails = new GuardrailEngine(store, getToolSpec)
+
+      try {
+        const project = store.createProject({
+          name: 'Research Model Project',
+          market: 'SEA',
+          category: '解压玩具'
+        })
+        const sku = store.createSku({
+          projectId: project.id,
+          code: 'TOY-RM-01',
+          name: '慢回弹小猫',
+          tier: 'S'
+        })
+        const benchmark = store.createBenchmark({
+          projectId: project.id,
+          platform: 'tiktok',
+          sourceUrl: sampleVideoPath,
+          title: '模型增强竞品',
+          cloneMode: 'fast'
+        })
+        store.setRuntimeBinding({
+          agentRole: 'research',
+          runtimeId: 'cli_codex',
+          modelOverride: 'gpt-5-codex'
+        })
+
+        const researchTask = store.createTask({
+          projectId: project.id,
+          skuId: sku.id,
+          benchmarkId: benchmark.id,
+          taskType: 'research',
+          title: '模型拆解竞品',
+          agentRole: 'research',
+          // 重复挂载同一技能 id：手册只允许注入一次
+          skills: ['platform-tiktok', 'category-toy', 'platform-tiktok']
+        })
+
+        const capturedPrompts: string[] = []
+        const enrichCliMock = async <T,>(
+          req: StructuredCliRequest<T>
+        ): Promise<StructuredCliResult<T>> => {
+          capturedPrompts.push(req.prompt)
+          const payload = {
+            hookSummary: 'AI增强钩子：0-1s 超近景捏压反差拉停留',
+            pacingNotes: 'AI节奏建议：前2秒切三个微距角度，中段绑定工厂实拍',
+            visualLock: {
+              mustKeep: ['保留首屏特写挤压节奏'],
+              mustNot: ['禁止保留竞品水印与文字贴片'],
+              postOnly: ['多语种字幕与小黄车角标']
+            },
+            shots: [
+              {
+                shotId: 'S01',
+                visualDesc: 'AI增强画面：工位特写单手捏压慢回弹小猫',
+                scriptLine: '压力大到崩溃？捏一下这只3秒回弹小猫试试！',
+                role: 'hook' as const,
+                slotType: 'ai_generated' as const
+              },
+              {
+                shotId: 'S02',
+                visualDesc: 'AI增强画面：工厂微距展示硅胶纹理',
+                scriptLine: '源头工厂直拍，食品级硅胶随便揉不变形！',
+                role: 'product_demo' as const,
+                slotType: 'factory_footage_slot' as const
+              },
+              {
+                shotId: 'S03',
+                visualDesc: 'AI增强画面：礼盒多色展示收尾',
+                scriptLine: '东南亚限时特惠就在左下角小黄车！',
+                role: 'cta' as const,
+                slotType: 'ai_generated' as const
+              }
+            ]
+          }
+          return {
+            data: req.zodSchema.parse(payload),
+            rawOutput: JSON.stringify(payload),
+            modelUsed: 'gpt-5-codex-live',
+            durationMs: 30
+          }
+        }
+
+        const res = await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: researchTask.id,
+          cliRunnerOverride: enrichCliMock,
+          skills: MOCK_SKILLS
+        })
+
+        expect(res.run.status).toBe('succeeded')
+        expect(res.task.status).toBe('done')
+        // 成功也不记账：估价不是花费
+        expect(res.run.costUsd).toBe(0)
+        const costRowCount = (
+          store.db.prepare('SELECT COUNT(*) AS n FROM cost_entries').all() as Array<{ n: number }>
+        )[0].n
+        expect(costRowCount).toBe(0)
+
+        // 摘要必须说明骨架是模板、哪些内容被模型改写，而不是"已完成拆解"
+        expect(res.task.outputSummary).not.toContain('已完成')
+        expect(res.run.summary).toMatch(
+          /^已为竞品视频「模型增强竞品」抽取 \d+ 帧；分镜骨架按片长套用模板，3 镜的画面描述与口播由 cli_codex \/ gpt-5-codex-live 根据关键帧改写$/
+        )
+
+        // 证据资产标签如实：骨架是模板，镜头描述由绑定的运行时改写
+        const evidenceAssets = store.listTaskArtifacts(researchTask.id)
+        expect(evidenceAssets).toHaveLength(1)
+        expect(evidenceAssets[0].outputLabel).toBe(
+          '抽帧证据与分镜蓝图（骨架为模板，镜头描述由 cli_codex 改写）'
+        )
+
+        const enrichedBp = JSON.parse(
+          store.getBenchmark(benchmark.id)!.blueprintJson!
+        ) as StoryboardBlueprint
+        expect(enrichedBp.analysisSource).toBe('model_enriched')
+        expect(enrichedBp.hookSummary).toContain('AI增强钩子')
+
+        // 技能手册必须真的进入提示词；重复 id 只注入一次
+        expect(capturedPrompts).toHaveLength(1)
+        expect(capturedPrompts[0]).toContain('【技能手册（必须遵守）】')
+        expect(capturedPrompts[0]).toContain('### platform-tiktok（platform-tiktok）')
+        expect(capturedPrompts[0]).toContain('### category-toy（category-toy）')
+        expect(capturedPrompts[0].split('【技能手册（必须遵守）】')).toHaveLength(2)
+      } finally {
+        store.close()
+      }
+    },
+    90_000
+  )
+
+  it(
+    'creative success summary stays honest when the JianYing draft was not generated: names the concat engine and says only the asset pack was exported',
+    async () => {
+      const dataDir = join(tempRoot, 'exec-creative-nodraft')
+      const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
+      const guardrails = new GuardrailEngine(store, getToolSpec)
+
+      const prevFourARoot = process.env.FOUR_A_ROOT
+      delete process.env.FOUR_A_ROOT
+      try {
+        const project = store.createProject({
+          name: 'Creative Honest Summary Project',
+          market: 'SEA',
+          category: '解压玩具'
+        })
+        const sku = store.createSku({
+          projectId: project.id,
+          code: 'TOY-CH-01',
+          name: '慢回弹小猫',
+          tier: 'S'
+        })
+        const benchmark = store.createBenchmark({
+          projectId: project.id,
+          platform: 'tiktok',
+          sourceUrl: sampleVideoPath,
+          title: '真实素材竞品',
+          cloneMode: 'fast'
+        })
+        const bp = await analyzeCompetitorVideo({
+          benchmarkId: benchmark.id,
+          videoPath: sampleVideoPath,
+          cloneMode: 'fast',
+          workDir: join(dataDir, 'benchmarks', benchmark.id)
+        })
+        store.updateBenchmarkBlueprint(benchmark.id, {
+          ...bp,
+          shots: bp.shots.map((s) => ({ ...s, boundAssetPath: sampleVideoPath }))
+        })
+
+        const creativeTask = store.createTask({
+          projectId: project.id,
+          skuId: sku.id,
+          benchmarkId: benchmark.id,
+          taskType: 'content',
+          title: '真实素材成片（无剪映草稿）',
+          agentRole: 'creative'
+        })
+        const res = await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: creativeTask.id
+        })
+
+        expect(res.run.status).toBe('succeeded')
+        expect(res.task.status).toBe('review')
+        const mp4Asset = store.getAsset(res.task.targetArtifactId!)!
+        expect(mp4Asset.kind).toBe('generated_video')
+        // 内置 FFmpeg 引擎的成片标签必须写明是拼接
+        expect(mp4Asset.outputLabel).toBe('FFmpeg 拼接成片')
+        expect(res.run.summary).toContain(
+          `已生成 v${mp4Asset.versionNo} 成片（内置 FFmpeg 拼接，${bp.shots.length} 镜均为真实画面）`
+        )
+        expect(res.run.summary).toContain('剪映草稿未生成（未配置环境变量 FOUR_A_ROOT')
+        expect(res.run.summary).toContain('只导出了素材包。待人工验收')
+        expect(res.run.costUsd).toBe(0)
+      } finally {
+        if (prevFourARoot !== undefined) {
+          process.env.FOUR_A_ROOT = prevFourARoot
+        }
+        store.close()
+      }
+    },
+    90_000
+  )
+
+  it.runIf(hasPython)(
+    'creative success names the editable JianYing draft when the 4A script produces a verifiable one',
+    async () => {
+      const dataDir = join(tempRoot, 'exec-creative-verified-draft')
+      const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
+      const guardrails = new GuardrailEngine(store, getToolSpec)
+
+      // 一个最小可用的 4A 脚本：写出带 tracks 的 draft_content.json + 非空 Resources
+      const mockFourARoot = join(tempRoot, 'mock-ok-4a')
+      const mockScriptsDir = join(mockFourARoot, 'scripts')
+      mkdirSync(mockScriptsDir, { recursive: true })
+      writeFileSync(
+        join(mockScriptsDir, 'generate_capcut_draft.py'),
+        [
+          'import argparse, json, pathlib, shutil',
+          'p = argparse.ArgumentParser()',
+          'p.add_argument("--storyboard")',
+          'p.add_argument("--shots-dir")',
+          'p.add_argument("--out", required=True)',
+          'p.add_argument("--target")',
+          'p.add_argument("--draft-name")',
+          'args = p.parse_args()',
+          'draft = pathlib.Path(args.out) / "capcut_draft"',
+          'draft.mkdir(parents=True, exist_ok=True)',
+          '(draft / "draft_content.json").write_text(json.dumps({"tracks": []}), encoding="utf-8")',
+          'resources = draft / "Resources"',
+          'resources.mkdir(parents=True, exist_ok=True)',
+          'for clip in pathlib.Path(args.shots_dir).glob("*.mp4"):',
+          '    shutil.copy(clip, resources / clip.name)'
+        ].join('\n'),
+        'utf-8'
+      )
+
+      const prevFourARoot = process.env.FOUR_A_ROOT
+      process.env.FOUR_A_ROOT = mockFourARoot
+      try {
+        const project = store.createProject({
+          name: 'Creative Verified Draft Project',
+          market: 'SEA',
+          category: '解压玩具'
+        })
+        const sku = store.createSku({
+          projectId: project.id,
+          code: 'TOY-CH-02',
+          name: '慢回弹小猫',
+          tier: 'S'
+        })
+        const benchmark = store.createBenchmark({
+          projectId: project.id,
+          platform: 'tiktok',
+          sourceUrl: sampleVideoPath,
+          title: '真实素材竞品（有草稿）',
+          cloneMode: 'fast'
+        })
+        const bp = await analyzeCompetitorVideo({
+          benchmarkId: benchmark.id,
+          videoPath: sampleVideoPath,
+          cloneMode: 'fast',
+          workDir: join(dataDir, 'benchmarks', benchmark.id)
+        })
+        store.updateBenchmarkBlueprint(benchmark.id, {
+          ...bp,
+          shots: bp.shots.map((s) => ({ ...s, boundAssetPath: sampleVideoPath }))
+        })
+
+        const creativeTask = store.createTask({
+          projectId: project.id,
+          skuId: sku.id,
+          benchmarkId: benchmark.id,
+          taskType: 'content',
+          title: '真实素材成片（有剪映草稿）',
+          agentRole: 'creative'
+        })
+        const res = await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: creativeTask.id
+        })
+
+        expect(res.run.status).toBe('succeeded')
+        expect(res.task.status).toBe('review')
+        // 草稿验证通过时，摘要必须明确说出"可编辑剪映草稿"
+        expect(res.run.summary).toContain('成片与可编辑剪映草稿')
+        expect(res.run.summary).toContain('均为真实画面')
+        expect(res.run.summary).toContain('待人工验收')
+
+        const draftAsset = store
+          .listAssets(project.id)
+          .find((a) => a.kind === 'jianying_draft')!
+        expect(draftAsset.outputLabel).toBe('可编辑剪映草稿')
+        expect(draftAsset.verificationStatus).toBe('verified')
+        expect(res.run.costUsd).toBe(0)
+      } finally {
+        if (prevFourARoot !== undefined) {
+          process.env.FOUR_A_ROOT = prevFourARoot
+        }
         store.close()
       }
     },

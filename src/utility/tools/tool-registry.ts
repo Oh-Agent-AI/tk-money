@@ -9,7 +9,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['research'],
     estimatedCostUsd: 0.02,
-    source: '4a_bridge'
+    source: '4a_bridge',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'fast_clone_blueprint',
@@ -18,7 +20,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['research'],
     estimatedCostUsd: 0.05,
-    source: '4a_bridge'
+    source: '4a_bridge',
+    // 执行器真的会调用（task-executor / four-a-bridge）
+    status: 'implemented'
   },
   {
     name: 'pro_clone_director_analysis',
@@ -27,7 +31,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['research'],
     estimatedCostUsd: 0.25,
-    source: '4a_bridge'
+    source: '4a_bridge',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'i2v_slot_generate',
@@ -36,7 +42,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'write',
     allowedRoles: ['creative'],
     estimatedCostUsd: 0.35,
-    source: '4a_bridge'
+    source: '4a_bridge',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'export_jianying_and_ffmpeg',
@@ -45,7 +53,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'write',
     allowedRoles: ['creative'],
     estimatedCostUsd: 0.01,
-    source: '4a_bridge'
+    source: '4a_bridge',
+    // 执行器真的会调用（task-executor / four-a-bridge）
+    status: 'implemented'
   },
 
   // Browser CDP Tools (isolated per-account WebContentsView sandbox)
@@ -57,7 +67,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['research'],
     requiredCapability: 'canBrowse',
     estimatedCostUsd: 0,
-    source: 'browser_cdp'
+    source: 'browser_cdp',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'tiktok_studio_prefill',
@@ -67,7 +79,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_tiktok'],
     requiredCapability: 'canPublish',
     estimatedCostUsd: 0,
-    source: 'browser_cdp'
+    source: 'browser_cdp',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'tiktok_studio_publish',
@@ -77,7 +91,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_tiktok'],
     requiredCapability: 'canPublish',
     estimatedCostUsd: 0,
-    source: 'browser_cdp'
+    source: 'browser_cdp',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'tiktok_metrics_fetch',
@@ -87,7 +103,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_tiktok', 'growth_analyst'],
     requiredCapability: 'canBrowse',
     estimatedCostUsd: 0,
-    source: 'browser_cdp'
+    source: 'browser_cdp',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'youtube_studio_tag_product',
@@ -97,7 +115,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_youtube'],
     requiredCapability: 'canAttachProduct',
     estimatedCostUsd: 0,
-    source: 'browser_cdp'
+    source: 'browser_cdp',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
 
   // Platform API Tools
@@ -109,7 +129,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_youtube'],
     requiredCapability: 'canPublish',
     estimatedCostUsd: 0,
-    source: 'platform_api'
+    source: 'platform_api',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'youtube_api_metrics',
@@ -119,7 +141,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['channel_youtube', 'growth_analyst'],
     requiredCapability: 'canBrowse',
     estimatedCostUsd: 0,
-    source: 'platform_api'
+    source: 'platform_api',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
 
   // Built-in ADE Tools
@@ -130,7 +154,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['coordinator', 'research', 'growth_analyst'],
     estimatedCostUsd: 0.02,
-    source: 'builtin'
+    source: 'builtin',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'compliance_dedup_hash',
@@ -139,7 +165,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['compliance', 'creative'],
     estimatedCostUsd: 0,
-    source: 'builtin'
+    source: 'builtin',
+    // 执行器真的会调用（task-executor / four-a-bridge）
+    status: 'implemented'
   },
   {
     name: 'compliance_vlm_audit',
@@ -148,7 +176,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['compliance'],
     estimatedCostUsd: 0.05,
-    source: 'builtin'
+    source: 'builtin',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'roi_attribution_report',
@@ -157,7 +187,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['growth_analyst', 'coordinator'],
     estimatedCostUsd: 0.02,
-    source: 'builtin'
+    source: 'builtin',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'ads_budget_suggest',
@@ -166,7 +198,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     riskLevel: 'read',
     allowedRoles: ['growth_analyst', 'coordinator'],
     estimatedCostUsd: 0.02,
-    source: 'builtin'
+    source: 'builtin',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   },
   {
     name: 'ads_spend_execute',
@@ -176,7 +210,9 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     allowedRoles: ['coordinator'],
     requiredCapability: 'canSpendAds',
     estimatedCostUsd: 0,
-    source: 'builtin'
+    source: 'builtin',
+    // 只是登记了名字和描述，没有任何执行器代码调用它
+    status: 'planned'
   }
 ]
 

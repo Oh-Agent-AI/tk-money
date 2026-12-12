@@ -1,16 +1,25 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   detectInstalledRuntimes,
   resolveCliCommand,
   resolveWindowsNpmShim,
   testRuntimeConnectivity,
-  type ResolvedCommand
+  type ResolvedCommand,
+  type TestRuntimeConnectivityOptions
 } from '../runtime/cli-detector'
-import { buildCliInvocation, readRunLogTail, runStructuredCli } from '../runtime/cli-runner'
+import {
+  buildCliInvocation,
+  getRuntimeRealRuns,
+  readRunLogTail,
+  resetRuntimeRealRunsForTests,
+  runStructuredCli,
+  type StructuredCliRequest,
+  type StructuredCliResult
+} from '../runtime/cli-runner'
 import {
   buildMmxSpeechArgs,
   buildMmxVideoArgs,
@@ -37,13 +46,19 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
     }
   })
 
-  describe('buildCliInvocation (security & verified flags for all 4 brain CLIs)', () => {
+  // 真实验证记录（2026-12-12，本机实测）：
+  // - agy 1.5.29：真实推理跑通（--input-format/--output-format stream-json，stdin 传 NDJSON 用户事件）。
+  //   旧形态（--print + 后续 flags）被真实 CLI 拒绝：--print 是必带值开关，会把下一个参数当提示词。
+  // - codex 0.175.0 / claude 2.1.234：真实推理跑通，沿用既有形态，断言保持不变。
+  // - gemini 0.9.0：本机已安装但未登录（真实输出「Code Assist login required」），形态未实测，
+  //   断言只覆盖既有构造形态，不代表已验证。
+  describe('buildCliInvocation (args matched to real-verified CLI forms where noted)', () => {
     const baseSchemaPath = 'C:\\runs\\run_1\\schema.json'
     const baseSchemaCompact = '{"type":"object","properties":{"summary":{"type":"string"}}}'
     const baseOutputPath = 'C:\\runs\\run_1\\output.json'
     const baseWorkDir = 'C:\\runs\\run_1'
 
-    it('builds cli_agy invocation with --mode plan --sandbox, stream-json, --json-schema, --add-dir, and --model', () => {
+    it('builds cli_agy invocation with stream-json stdin protocol, --mode plan --sandbox, --json-schema, --add-dir, and --model (real-verified on agy 1.5.29)', () => {
       const resolved: ResolvedCommand = {
         executable: 'C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe',
         prefixArgs: [],
@@ -65,7 +80,8 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
       expect(inv.executable).toBe(resolved.executable)
       expect(inv.outputFilePath).toBeNull()
       expect(inv.args).toEqual([
-        '--print',
+        '--input-format',
+        'stream-json',
         '--output-format',
         'stream-json',
         '--json-schema',
@@ -82,6 +98,8 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
         '--model',
         'gemini-3-pro'
       ])
+      // 旧形态已废弃：--print 会吞掉下一个参数当提示词（真实报错见上）
+      expect(inv.args).not.toContain('--print')
       expect(inv.args).not.toContain('--yolo')
       expect(inv.args).not.toContain('--dangerously-skip-permissions')
     })
@@ -130,6 +148,103 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
       ])
       expect(inv.args[inv.args.length - 1]).toBe('-')
       expect(inv.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
+    })
+
+    it('maps effort to codex config key and claude --effort, and omits it when unset', () => {
+      const codexResolved: ResolvedCommand = {
+        executable: 'codex',
+        prefixArgs: [],
+        resolvedPath: 'codex'
+      }
+      const base = {
+        resolved: codexResolved,
+        schemaFilePath: baseSchemaPath,
+        schemaJsonCompact: baseSchemaCompact,
+        outputFilePath: baseOutputPath,
+        workDir: baseWorkDir,
+        timeoutSec: 120
+      } as const
+
+      const codex = buildCliInvocation({ ...base, runtimeId: 'cli_codex', effort: 'high' })
+      expect(codex.args.join(' ')).toContain('-c model_reasoning_effort=high')
+
+      const codexDefault = buildCliInvocation({ ...base, runtimeId: 'cli_codex' })
+      expect(codexDefault.args.join(' ')).not.toContain('model_reasoning_effort')
+
+      const claude = buildCliInvocation({
+        ...base,
+        resolved: { executable: 'claude', prefixArgs: [], resolvedPath: 'claude' },
+        runtimeId: 'cli_claude',
+        effort: 'max'
+      })
+      expect(claude.args.join(' ')).toContain('--effort max')
+    })
+
+    it('builds mcode headless exec and zcode -p invocations', () => {
+      const resolved: ResolvedCommand = {
+        executable: 'stub',
+        prefixArgs: [],
+        resolvedPath: 'stub'
+      }
+      const base = {
+        resolved,
+        schemaFilePath: baseSchemaPath,
+        schemaJsonCompact: baseSchemaCompact,
+        outputFilePath: baseOutputPath,
+        workDir: baseWorkDir,
+        timeoutSec: 120
+      } as const
+
+      const mcode = buildCliInvocation({
+        ...base,
+        runtimeId: 'cli_mcode',
+        prompt: 'do the task',
+        modelOverride: 'minimax/M2',
+        effort: 'high',
+        imagePaths: ['C:\\frames\\f1.jpg']
+      })
+      expect(mcode.args).toEqual(
+        expect.arrayContaining([
+          'exec',
+          '--input',
+          '-',
+          '--output-format',
+          'json',
+          '--output-schema',
+          baseSchemaPath,
+          '-o',
+          baseOutputPath,
+          '--permission',
+          'smart',
+          '--file',
+          'C:\\frames\\f1.jpg',
+          '--model',
+          'minimax/M2',
+          '--effort',
+          'high'
+        ])
+      )
+      expect(mcode.outputFilePath).toBe(baseOutputPath)
+
+      const zcode = buildCliInvocation({
+        ...base,
+        runtimeId: 'cli_zcode',
+        prompt: 'hello world'
+      })
+      expect(zcode.args).toEqual(
+        expect.arrayContaining([
+          '-p',
+          'hello world',
+          '--json',
+          '--mode',
+          'plan',
+          '--no-color',
+          '--cwd',
+          baseWorkDir
+        ])
+      )
+      // zcode 默认权限是 yolo，必须显式降到 plan
+      expect(zcode.args.join(' ')).not.toContain('yolo')
     })
 
     it('builds cli_claude invocation with --permission-mode plan, --tools "", --no-session-persistence, and compact --json-schema', () => {
@@ -487,20 +602,25 @@ process.stdin.on('end', () => {
       expect(logTail).toContain('[done] runtime=cli_codex')
     })
 
-    it('parses stream-json for cli_agy, structured_output for cli_claude, and fenced response for cli_gemini', async () => {
-      // 1. cli_agy stream-json
+    it('parses real agy stream-json events (agy 1.5.29), claude structured_output, and fenced gemini response', async () => {
+      // 1. cli_agy 真实事件协议（agy 1.5.29 实测）：stdin 是 NDJSON 用户事件
+      //    （{"event":"user","message":{"content":…}}），stdout 事件流以 event 字段区分
+      //    （init / step_update / result），结构化结果在 result.structured_output；
+      //    response 是多轮拼接文本（如 "{"ok": true}\n{"ok":true}"），不能直接当 payload。
       const agyScript = join(tempRoot, 'mock-agy.cjs')
       writeFileSync(
         agyScript,
         `
-process.stdin.resume();
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => (raw += c));
 process.stdin.on('end', () => {
-  console.log(JSON.stringify({ type: 'init', model: 'gemini-3-pro' }));
-  console.log(JSON.stringify({ type: 'progress', status: 'watching mp4' }));
-  console.log(JSON.stringify({
-    type: 'result',
-    structured_output: { hook: 'agy native mp4 hook', score: 97, echoPromptSnippet: 'ok' }
-  }));
+  const userEvent = JSON.parse(raw.trim().split(/\\r?\\n/)[0]);
+  const content = userEvent.message.content;
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'c1', init: { cwd: '.', tools: [], permission_mode: 'request-review', model: 'gemini-3-pro' } }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' } }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '{"ok": true}' } }));
+  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '{"ok": true}\\n{"ok":true}', structured_output: { hook: 'agy native mp4 hook', score: 97, echoPromptSnippet: content.slice(0, 80) } } }));
 });
 `,
         'utf-8'
@@ -623,6 +743,39 @@ process.stdin.on('end', () => {
       expect(logTail).toContain('[schema-error]')
     })
 
+    it('throws with the event error message when real agy result status is ERROR despite exit code 0', async () => {
+      // 实测：agy 的 stream-json 输入解码失败/推理失败时进程仍以 exit 0 结束，
+      // 失败信息在 result 事件 status:"ERROR" + error 字段里，解析层必须判失败。
+      const agyErrScript = join(tempRoot, 'mock-agy-error.cjs')
+      writeFileSync(
+        agyErrScript,
+        `
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'c2', init: {} }));
+  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '', error: 'failed to decode stream input: invalid character' } }));
+});
+`,
+        'utf-8'
+      )
+
+      await expect(
+        runStructuredCli({
+          runtimeId: 'cli_agy',
+          prompt: 'bad input',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir: join(tempRoot, 'e2e-agy-error'),
+          logPath: join(tempRoot, 'e2e-agy-error', 'run.log'),
+          commandOverride: {
+            executable: process.execPath,
+            prefixArgs: [agyErrScript],
+            resolvedPath: agyErrScript
+          }
+        })
+      ).rejects.toThrow('failed to decode stream input')
+    })
+
     it('aborts a long-running child process cleanly with AbortError when cancelled via AbortController', async () => {
       const workDir = join(tempRoot, 'e2e-cancel')
       const logPath = join(workDir, 'run.log')
@@ -682,6 +835,272 @@ process.on('exit', () => clearInterval(timer));
       const tail = readRunLogTail(bigLog, 64)
       expect(tail.length).toBeLessThanOrEqual(64)
       expect(tail).toContain('TAIL_MARKER_END')
+    })
+  })
+
+  describe('real-run registry (C2: getRuntimeRealRuns)', () => {
+    // 独立一套 schema 常量（e2e describe 内的常量这里拿不到）
+    const MapOutputSchema = z.object({
+      hook: z.string().min(1),
+      score: z.number().int().min(0).max(100),
+      echoPromptSnippet: z.string()
+    })
+    const MapOutputJsonSchema = {
+      type: 'object',
+      properties: {
+        hook: { type: 'string' },
+        score: { type: 'integer' },
+        echoPromptSnippet: { type: 'string' }
+      },
+      required: ['hook', 'score', 'echoPromptSnippet']
+    }
+
+    beforeEach(() => {
+      resetRuntimeRealRunsForTests()
+    })
+
+    it('records ok:true after a successful structured call', async () => {
+      const okScript = join(tempRoot, 'real-run-ok.cjs')
+      writeFileSync(
+        okScript,
+        `
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'result', structured_output: { hook: 'h', score: 1, echoPromptSnippet: 'x' } }));
+});
+`,
+        'utf-8'
+      )
+
+      expect(getRuntimeRealRuns().get('cli_agy')).toBeUndefined()
+      await runStructuredCli({
+        runtimeId: 'cli_agy',
+        prompt: 'p',
+        jsonSchema: MapOutputJsonSchema,
+        zodSchema: MapOutputSchema,
+        workDir: join(tempRoot, 'real-run-ok'),
+        logPath: join(tempRoot, 'real-run-ok', 'run.log'),
+        commandOverride: { executable: process.execPath, prefixArgs: [okScript], resolvedPath: okScript }
+      })
+
+      const record = getRuntimeRealRuns().get('cli_agy')
+      expect(record?.ok).toBe(true)
+      expect(record?.error).toBeNull()
+      expect(record?.at).toBeTruthy()
+    })
+
+    it('records ok:false with a one-line error for non-zero exit and schema violations', async () => {
+      const exitScript = join(tempRoot, 'real-run-exit.cjs')
+      writeFileSync(exitScript, `console.error('boom reason'); process.exit(2);`, 'utf-8')
+
+      await expect(
+        runStructuredCli({
+          runtimeId: 'cli_codex',
+          prompt: 'p',
+          jsonSchema: MapOutputJsonSchema,
+          zodSchema: MapOutputSchema,
+          workDir: join(tempRoot, 'real-run-exit'),
+          logPath: join(tempRoot, 'real-run-exit', 'run.log'),
+          commandOverride: { executable: process.execPath, prefixArgs: [exitScript], resolvedPath: exitScript }
+        })
+      ).rejects.toThrow()
+      const exitRecord = getRuntimeRealRuns().get('cli_codex')
+      expect(exitRecord?.ok).toBe(false)
+      expect(exitRecord?.error).toContain('boom reason')
+      expect(exitRecord?.error).not.toContain('\n')
+
+      const badScript = join(tempRoot, 'real-run-bad-schema.cjs')
+      writeFileSync(
+        badScript,
+        `
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'result', structured_output: { hook: '', score: 'nan' } }));
+});
+`,
+        'utf-8'
+      )
+      await expect(
+        runStructuredCli({
+          runtimeId: 'cli_claude',
+          prompt: 'p',
+          jsonSchema: MapOutputJsonSchema,
+          zodSchema: MapOutputSchema,
+          workDir: join(tempRoot, 'real-run-bad-schema'),
+          logPath: join(tempRoot, 'real-run-bad-schema', 'run.log'),
+          commandOverride: { executable: process.execPath, prefixArgs: [badScript], resolvedPath: badScript }
+        })
+      ).rejects.toThrow()
+      const schemaRecord = getRuntimeRealRuns().get('cli_claude')
+      expect(schemaRecord?.ok).toBe(false)
+      expect(schemaRecord?.error).toBeTruthy()
+    })
+
+    it('does not record cancellations/aborts', async () => {
+      const slowScript = join(tempRoot, 'real-run-slow.cjs')
+      writeFileSync(slowScript, `setInterval(() => {}, 5000);`, 'utf-8')
+      const controller = new AbortController()
+
+      const promise = runStructuredCli({
+        runtimeId: 'cli_gemini',
+        prompt: 'long',
+        jsonSchema: MapOutputJsonSchema,
+        zodSchema: MapOutputSchema,
+        workDir: join(tempRoot, 'real-run-slow'),
+        logPath: join(tempRoot, 'real-run-slow', 'run.log'),
+        signal: controller.signal,
+        timeoutMs: 30_000,
+        commandOverride: { executable: process.execPath, prefixArgs: [slowScript], resolvedPath: slowScript }
+      })
+      setTimeout(() => controller.abort(), 150)
+      await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+
+      expect(getRuntimeRealRuns().get('cli_gemini')).toBeUndefined()
+    })
+
+    it('resetRuntimeRealRunsForTests clears the registry', async () => {
+      const okScript = join(tempRoot, 'real-run-reset.cjs')
+      writeFileSync(
+        okScript,
+        `
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'result', structured_output: { hook: 'h', score: 1, echoPromptSnippet: 'x' } }));
+});
+`,
+        'utf-8'
+      )
+      await runStructuredCli({
+        runtimeId: 'cli_agy',
+        prompt: 'p',
+        jsonSchema: MapOutputJsonSchema,
+        zodSchema: MapOutputSchema,
+        workDir: join(tempRoot, 'real-run-reset'),
+        logPath: join(tempRoot, 'real-run-reset', 'run.log'),
+        commandOverride: { executable: process.execPath, prefixArgs: [okScript], resolvedPath: okScript }
+      })
+      expect(getRuntimeRealRuns().size).toBeGreaterThan(0)
+      resetRuntimeRealRunsForTests()
+      expect(getRuntimeRealRuns().size).toBe(0)
+    })
+  })
+
+  describe('testRuntimeConnectivity (C3: real minimal inference with injectable runner)', () => {
+    function makeFakeRunner(
+      impl: <T>(req: StructuredCliRequest<T>) => Promise<StructuredCliResult<T>>
+    ): typeof runStructuredCli {
+      return vi.fn(impl) as unknown as typeof runStructuredCli
+    }
+
+    beforeEach(() => {
+      resetRuntimeRealRunsForTests()
+    })
+
+    it('performs a real minimal inference for brain CLIs and reports 实测通过 honestly', async () => {
+      const captured: StructuredCliRequest<unknown>[] = []
+      const fakeRunner = makeFakeRunner(async <T>(
+        req: StructuredCliRequest<T>
+      ): Promise<StructuredCliResult<T>> => {
+        captured.push(req)
+        return {
+          data: { ok: true } as unknown as T,
+          rawOutput: '{"ok":true}',
+          modelUsed: 'fake-model',
+          durationMs: 42
+        }
+      })
+
+      const res = await testRuntimeConnectivity('cli_agy', {
+        // node 本体即可通过 --version 探测（辅助信息），真实推理走注入的替身
+        resolveOverride: () => ({
+          executable: process.execPath,
+          prefixArgs: [],
+          resolvedPath: process.execPath
+        }),
+        cliRunnerOverride: fakeRunner
+      })
+
+      expect(res.ok).toBe(true)
+      expect(res.error).toBeNull()
+      expect(res.output).toBe('实测通过：完成了一次真实推理（42 ms，模型 fake-model）')
+      expect(res.version).toBeTruthy()
+
+      expect(captured).toHaveLength(1)
+      const req = captured[0]!
+      expect(req.runtimeId).toBe('cli_agy')
+      expect(req.prompt).toBe('这是连通性测试，请只返回 {"ok": true}')
+      expect(req.timeoutMs).toBe(75_000)
+      expect(req.jsonSchema).toEqual({
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
+        additionalProperties: false
+      })
+      // 一次性临时工作目录，跑完即清理
+      expect(req.workDir).toContain(join(tmpdir(), 'tk-money-connectivity-'))
+      expect(existsSync(req.workDir)).toBe(false)
+
+      // 注入的替身不是真实调用，不应写入真实调用登记
+      expect(getRuntimeRealRuns().size).toBe(0)
+      expect(fakeRunner).toHaveBeenCalledOnce()
+    })
+
+    it('reports 实测失败 with the reason when the real inference throws', async () => {
+      const fakeRunner = makeFakeRunner(async () => {
+        throw new Error('模型连接失败')
+      })
+
+      const res = await testRuntimeConnectivity('cli_codex', {
+        resolveOverride: () => ({
+          executable: process.execPath,
+          prefixArgs: [],
+          resolvedPath: process.execPath
+        }),
+        cliRunnerOverride: fakeRunner
+      })
+
+      expect(res.ok).toBe(false)
+      expect(res.output).toBe('实测失败：模型连接失败')
+      expect(res.error).toBe('模型连接失败')
+    })
+
+    it('reports 未安装 without attempting any inference when the CLI cannot be resolved', async () => {
+      const fakeRunner = makeFakeRunner(async () => {
+        throw new Error('should not run')
+      })
+
+      const res = await testRuntimeConnectivity('cli_claude', {
+        resolveOverride: () => null,
+        cliRunnerOverride: fakeRunner
+      })
+
+      expect(res.ok).toBe(false)
+      expect(res.output).toBe('实测失败：本机没有找到该 CLI（未安装），无法实测。')
+      expect(res.error).toContain('not found')
+      expect(fakeRunner).not.toHaveBeenCalled()
+    })
+
+    it('keeps local_builtin honest: rule-based engine with no model, no real-run claim', async () => {
+      const res = await testRuntimeConnectivity('local_builtin')
+      expect(res.ok).toBe(true)
+      expect(res.runtimeId).toBe('local_builtin')
+      expect(res.output).toContain('内置规则')
+      expect(res.output).toContain('不经过任何模型')
+      expect(res.output).not.toContain('连通')
+    })
+
+    it('keeps the mmx probe non-billing and says generation was not tested', async () => {
+      // node 本体充当假 mmx：--version 正常退出；auth 子命令报错（被当作鉴权未知）
+      const res = await testRuntimeConnectivity('cli_mmx', {
+        resolveOverride: () => ({
+          executable: process.execPath,
+          prefixArgs: [],
+          resolvedPath: process.execPath
+        })
+      })
+
+      expect(res.ok).toBe(true)
+      expect(res.output).toContain('未实测生成')
     })
   })
 
@@ -824,12 +1243,12 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
 
   describe('detectInstalledRuntimes & testRuntimeConnectivity', () => {
     it(
-      'returns all 6 runtime entries with accurate capability flags and local_builtin available',
+      'returns all 9 runtime entries with accurate capability flags and local_builtin available',
       async () => {
         expect(resolveCliCommand('local_builtin')).toBeNull()
 
         const runtimes = await detectInstalledRuntimes()
-        expect(runtimes).toHaveLength(6)
+        expect(runtimes).toHaveLength(9)
 
         const byId = new Map(runtimes.map((r) => [r.id, r]))
         expect(Array.from(byId.keys())).toEqual([
@@ -837,6 +1256,9 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
           'cli_codex',
           'cli_claude',
           'cli_gemini',
+          'cli_mcode',
+          'cli_zcode',
+          'cli_dsh',
           'cli_mmx',
           'local_builtin'
         ])
@@ -868,17 +1290,47 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
           expect(['ready', 'missing_auth', 'unknown']).toContain(mmx.authStatus)
         }
 
+        const dsh = byId.get('cli_dsh')!
+        expect(dsh.category).toBe('brain')
+        expect(dsh.supportsStructuredSchema).toBe(false)
+        if (dsh.available) {
+          expect(dsh.resolvedPath).toBeTruthy()
+        }
+
+        const mcode = byId.get('cli_mcode')!
+        expect(mcode.category).toBe('brain')
+        expect(mcode.supportsStructuredSchema).toBe(true)
+
+        const zcode = byId.get('cli_zcode')!
+        expect(zcode.category).toBe('brain')
+        expect(zcode.supportsStructuredSchema).toBe(false)
+
         const builtin = byId.get('local_builtin')!
         expect(builtin.category).toBe('builtin')
         expect(builtin.available).toBe(true)
         expect(builtin.authStatus).toBe('ready')
 
+        // 每条 RuntimeInfo 都带 lastRealRun：内置引擎固定 null，CLI 运行时为 null 或真实调用记录
+        for (const rt of runtimes) {
+          if (rt.id === 'local_builtin') {
+            expect(rt.lastRealRun ?? null).toBeNull()
+          } else {
+            expect(rt.lastRealRun === null || typeof rt.lastRealRun === 'object').toBe(true)
+            if (rt.lastRealRun) {
+              expect(typeof rt.lastRealRun.ok).toBe('boolean')
+              expect(typeof rt.lastRealRun.at).toBe('string')
+            }
+          }
+        }
+
         const builtinTest = await testRuntimeConnectivity('local_builtin')
         expect(builtinTest.ok).toBe(true)
         expect(builtinTest.runtimeId).toBe('local_builtin')
         expect(builtinTest.error).toBeNull()
+        expect(builtinTest.output).toContain('不经过任何模型')
       },
-      20_000
+      // DSH 桌面版 CLI 是 Electron 冷启动，探测比纯 node 的 CLI 慢；给它留足时间
+      60_000
     )
   })
 })

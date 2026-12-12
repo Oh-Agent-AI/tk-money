@@ -1,0 +1,177 @@
+import type { RuntimeProviderId } from './contracts'
+
+/**
+ * 常用模型目录（静态种子）。
+ *
+ * 逐条对齐 Orca 仓库的静态目录（只读参考）：
+ * - src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-claude-codex.ts
+ * - src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-gemini-cursor.ts
+ *
+ * 与 Orca 的差别：Orca 会用 `claude models` / ACP 探测把真实模型合并进来，
+ * 这里只提供“可点选的明确列表”，模型是否有效仍由对应 CLI 决定。
+ * id 是传给 CLI --model 的原始值；label 只用于界面显示。
+ */
+export interface AgentModelChoice {
+  id: string
+  label: string
+  description?: string
+  /** 该 Agent 的默认模型（仅用于界面标注，留空=交给 CLI 自己的默认） */
+  isDefault?: boolean
+  /**
+   * 该模型支持的最高 effort 档位（对齐 Orca 逐模型的上限，如 codex sol=ultra、5.5=xhigh）。
+   * 缺省 = 不支持 effort；模型不在目录里时按运行时的完整档位处理。
+   */
+  effortCeiling?: string
+}
+
+export interface AgentEffortChoice {
+  id: string
+  label: string
+}
+
+export const AGENT_MODEL_CATALOG: Partial<
+  Record<RuntimeProviderId, readonly AgentModelChoice[]>
+> = {
+  cli_codex: [
+    { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', effortCeiling: 'ultra' },
+    { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', effortCeiling: 'ultra' },
+    { id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', effortCeiling: 'max' },
+    { id: 'gpt-5.5', label: 'GPT-5.5', effortCeiling: 'xhigh' },
+    { id: 'gpt-5.2-codex', label: 'GPT-5.2 Codex', effortCeiling: 'xhigh' }
+  ],
+  cli_claude: [
+    {
+      id: 'fable',
+      label: 'Fable',
+      description: '最强，适合最难、耗时最长的任务',
+      effortCeiling: 'max'
+    },
+    {
+      id: 'opus',
+      label: 'Opus',
+      description: '适合日常的复杂任务',
+      effortCeiling: 'max'
+    },
+    {
+      id: 'sonnet',
+      label: 'Sonnet',
+      description: '常规任务够用，速度更稳',
+      isDefault: true,
+      effortCeiling: 'max'
+    },
+    {
+      id: 'haiku',
+      label: 'Haiku',
+      description: '最快，适合简单问答'
+    }
+  ],
+  cli_gemini: [
+    { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+    { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' }
+  ],
+  // 实测（DSH ACP session/new）列出的账号路由；deepseek-official 需要另配 DEEPSEEK_API_KEY，
+  // 账号登录默认走 deepseek-account。其它机器可能不同，模型栏仍可手填 provider/model。
+  cli_dsh: [
+    {
+      id: 'deepseek-account/deepseek-flash',
+      label: 'DeepSeek V4.1 Flash',
+      description: '账号内置路由，无需额外 API Key；日常任务够用',
+      isDefault: true,
+      effortCeiling: 'max'
+    },
+    {
+      id: 'deepseek-account/deepseek-v4-pro',
+      label: 'DeepSeek V4 Pro',
+      description: '更强的复杂推理与编码，成本更高',
+      effortCeiling: 'max'
+    }
+  ]
+  // cli_agy / cli_mmx / local_builtin：模型由账号或媒体任务决定，不提供种子
+}
+
+/** 某个运行时的可选模型；没有目录的返回空数组（界面只显示自由输入） */
+export function getAgentModelChoices(runtimeId: RuntimeProviderId): readonly AgentModelChoice[] {
+  return AGENT_MODEL_CATALOG[runtimeId] ?? []
+}
+
+/**
+ * 下拉列表的过滤：匹配 id / label / 描述，忽略大小写与连字符。
+ * 空查询返回全部（用于打开时直接浏览）。
+ */
+export function filterAgentModelChoices(
+  choices: readonly AgentModelChoice[],
+  query: string
+): AgentModelChoice[] {
+  const normalized = query.trim().toLowerCase()
+  if (!normalized) return [...choices]
+  const squash = (text: string): string => text.toLowerCase().replace(/[\s\-_./]+/g, '')
+  const needle = squash(normalized)
+  return choices.filter((choice) => {
+    const haystack = squash(`${choice.id} ${choice.label} ${choice.description ?? ''}`)
+    return haystack.includes(needle)
+  })
+}
+
+// ==================== 推理强度（effort） ====================
+//
+// 档位与顺序对齐 Orca：
+// - CODEX_SESSION_OPTION_CATALOG：minimal → ultra，逐模型上限（sol/terra=ultra、luna=max、5.5= xhigh）
+// - CLAUDE_SESSION_OPTION_CATALOG：low → max（haiku 没有 effort）
+// 传输映射见 cli-runner：codex 用 `-c model_reasoning_effort=...`，claude 用 `--effort`。
+
+const CODEX_EFFORT_LEVELS: readonly AgentEffortChoice[] = [
+  { id: 'minimal', label: '极少' },
+  { id: 'low', label: '低' },
+  { id: 'medium', label: '中' },
+  { id: 'high', label: '高' },
+  { id: 'xhigh', label: '极高' },
+  { id: 'max', label: '最大' },
+  { id: 'ultra', label: 'Ultra' }
+]
+
+const CLAUDE_EFFORT_LEVELS: readonly AgentEffortChoice[] = [
+  { id: 'low', label: '低' },
+  { id: 'medium', label: '中' },
+  { id: 'high', label: '高' },
+  { id: 'xhigh', label: '极高' },
+  { id: 'max', label: '最大' }
+]
+
+// DSH 的档位来自实测 ACP 会话（账号路由提供 off/low/high/max）；'' = provider default，界面用「默认」表示
+const DSH_EFFORT_LEVELS: readonly AgentEffortChoice[] = [
+  { id: 'off', label: '关闭' },
+  { id: 'low', label: '低' },
+  { id: 'high', label: '高' },
+  { id: 'max', label: '最大' }
+]
+
+const AGENT_EFFORT_CATALOG: Partial<Record<RuntimeProviderId, readonly AgentEffortChoice[]>> = {
+  cli_codex: CODEX_EFFORT_LEVELS,
+  cli_claude: CLAUDE_EFFORT_LEVELS,
+  cli_dsh: DSH_EFFORT_LEVELS
+}
+
+/**
+ * 某个运行时（可指定模型）可选的 effort 档位。
+ * - 运行时本身不支持 effort：返回 []，界面不显示这一栏；
+ * - 模型不在目录里：按运行时完整档位（沿用 CLI 默认上限）；
+ * - 模型在目录里但没写上限：返回 []（该模型不支持）。
+ */
+export function getAgentEffortChoices(
+  runtimeId: RuntimeProviderId,
+  modelId?: string | null
+): readonly AgentEffortChoice[] {
+  const levels = AGENT_EFFORT_CATALOG[runtimeId]
+  if (!levels) return []
+  const model = modelId?.trim()
+  if (!model) return levels
+  const choice = (AGENT_MODEL_CATALOG[runtimeId] ?? []).find((item) => item.id === model)
+  if (!choice) return levels
+  if (!choice.effortCeiling) return []
+  const ceilingIndex = levels.findIndex((level) => level.id === choice.effortCeiling)
+  return ceilingIndex >= 0 ? levels.slice(0, ceilingIndex + 1) : levels
+}
+

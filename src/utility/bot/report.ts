@@ -68,15 +68,30 @@ export function buildStatusReport(store: AdeStore, projectId: string): BotMessag
     lines.push('- 最近执行：')
     for (const run of recentRuns) {
       const label = run.summary ?? run.errorMessage ?? run.status
-      lines.push(`  - [${run.status}] ${run.agentRole}：${label}（${formatUsd(run.costUsd)}）`)
+      // 没有记下花费的运行不显示 $0.00：0 元和"没有数据"不是一回事
+      const costText = run.costUsd > 0 ? `（${formatUsd(run.costUsd)}）` : ''
+      lines.push(`  - [${run.status}] ${run.agentRole}：${label}${costText}`)
     }
   } else {
     lines.push('- 最近执行：暂无执行记录')
   }
 
-  const dailySpend = store.getDailySpend({ projectId })
-  const monthlySpend = store.getMonthlySpend({ projectId })
-  lines.push(`- 花费：今日 ${formatUsd(dailySpend)} / 本月 ${formatUsd(monthlySpend)}`)
+  // 花费只认真实台账（cost_entries）：系统不把计划估价记成花费，
+  // 没有台账时必须如实说没有数据，不能显示成今日 $0.00 / 本月 $0.00
+  const costRowCount = Number(
+    (
+      store.db
+        .prepare('SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ?')
+        .get(projectId) as Record<string, unknown>
+    ).cnt ?? 0
+  )
+  if (costRowCount === 0) {
+    lines.push('- 花费：暂无真实用量数据（系统不把计划估价记成花费）')
+  } else {
+    const dailySpend = store.getDailySpend({ projectId })
+    const monthlySpend = store.getMonthlySpend({ projectId })
+    lines.push(`- 花费：今日 ${formatUsd(dailySpend)} / 本月 ${formatUsd(monthlySpend)}`)
+  }
 
   return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })
 }

@@ -6,7 +6,7 @@ import type {
   RuntimeBinding,
   SkillMeta
 } from '../../shared/contracts'
-import { previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { previewPlanWithRuntime } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -14,14 +14,16 @@ import { createOkrRuntime, type OkrDueCheckResult, type OkrPostMessage } from '.
 import { buildOkrDraft } from '../okr/draft'
 import { applyBotAction, type BotActionContext } from './actions'
 import {
-  buildFallbackNotice,
+  assertUsableInterpretation,
+  buildAgentFailureMessage,
+  buildNoAgentMessage,
+  buildPlanFailureMessage,
   createDefaultConversationInterpreter,
   isBrainCliRuntime,
   runtimeDisplayName,
   type ConversationInterpreter,
   type InterpretResult
 } from './conversation'
-import { classifyControl, classifyIntent, type BotIntentClassifier } from './intent'
 import {
   appendBotMessage,
   appendBotText,
@@ -31,11 +33,16 @@ import {
 } from './messages'
 import { computePreFlightIssues } from './preflight'
 import { hasOpenHumanItems } from './task-selection'
-import { handleInterpreted, handleWithBuiltinRules, type TurnHandlerDeps } from './turns'
+import { handleInterpreted, type TurnHandlerDeps } from './turns'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
 
-export const DEFAULT_BOT_TASK_RUNNER: BotTaskRunner = (options) =>
-  runTaskExecutor({ ...options })
+/**
+ * 默认任务执行器：把 Bot 运行时的技能库（getSkills()）一并传给执行器，
+ * 这样任务挂载的技能手册才会真正进入三个模型提示词，而不是只给模型看裸 id。
+ */
+export function createDefaultBotTaskRunner(getSkills: () => SkillMeta[]): BotTaskRunner {
+  return (options) => runTaskExecutor({ ...options, skills: getSkills() })
+}
 
 interface ProjectWorkflowState {
   running: boolean
@@ -53,16 +60,15 @@ export interface BotRuntimeOptions {
   dataDir: string
   getSkills: () => SkillMeta[]
   runTask?: BotTaskRunner
-  classifyIntent?: BotIntentClassifier
+  /** 主 Agent 制定计划；默认实现走真实 CLI（可注入以便测试） */
   planAsync?: (projectId: string, text: string) => Promise<PlanPreview>
-  /** 绑定外部 Agent 时的对话理解函数；默认实现走真实 CLI（可注入以便测试） */
+  /** 主 Agent 的对话理解函数；默认实现走真实 CLI（可注入以便测试） */
   interpretConversation?: ConversationInterpreter
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
   const { store, guardrails, dataDir, getSkills } = options
-  const runTask = options.runTask ?? DEFAULT_BOT_TASK_RUNNER
-  const classify = options.classifyIntent ?? classifyIntent
+  const runTask = options.runTask ?? createDefaultBotTaskRunner(getSkills)
   const interpret = options.interpretConversation ?? createDefaultConversationInterpreter({ dataDir })
   const planAsync =
     options.planAsync ??
@@ -148,7 +154,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   function postPlanMessage(
     projectId: string,
-    preview: ReturnType<typeof previewPlan>,
+    preview: PlanPreview,
     generatedBy?: string | null
   ): BotMessage {
     const issues = computePreFlightIssues(store, preview)
@@ -197,16 +203,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   }
 
   /**
-   * 下目标：出计划。绑定外部 Agent 时先回「正在制定计划」，异步出计划；
-   * 否则（内置规则 / 回退路径）用规则计划器同步出计划。
+   * 下目标：由主 Agent 制定计划。制定要几十秒到几分钟，所以先回「正在制定计划」，
+   * 计划出来后再发计划卡片。调用方已确认绑定的是可用的 Agent。
+   * 制定失败不降级成模板计划：模板不是对目标的理解，如实告诉 CEO。
    */
   function startGoalPlan(projectId: string, goalText: string, binding: RuntimeBinding): BotMessage[] {
     const wf = ensureWorkflow(projectId)
-    if (!isBrainCliRuntime(binding.runtimeId)) {
-      return [postPlanMessage(projectId, previewPlan(store, getSkills(), projectId, goalText))]
-    }
-
-    // CLI-backed planning may take minutes: reply at once, post the plan later.
     const thinking = appendBotText(store, projectId, '收到目标，正在制定计划，请稍候…')
     const planGeneratedBy = runtimeDisplayName(binding.runtimeId, binding.modelOverride)
     wf.planning = true
@@ -215,8 +217,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         postPlanMessage(projectId, preview, planGeneratedBy)
       })
       .catch((err) => {
-        const errMsg = err instanceof Error ? err.message : String(err)
-        appendBotText(store, projectId, `计划制定失败：${errMsg}`)
+        appendBotText(store, projectId, buildPlanFailureMessage(err))
       })
       .finally(() => {
         wf.planning = false
@@ -224,12 +225,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return [thinking]
   }
 
-  // 意图处理的依赖注入：具体分派逻辑在 bot/turns.ts（内置规则与模型意图共用一套出口）
+  // 意图处理的依赖注入：具体分派逻辑在 bot/turns.ts
   const turnDeps: TurnHandlerDeps = {
     store,
-    classify: (text) => classify(text),
-    buildRulePlan: (pid, goalText) => previewPlan(store, getSkills(), pid, goalText),
-    postPlanCard: (pid, preview, generatedBy) => postPlanMessage(pid, preview, generatedBy),
+    isPaused: (pid) => Boolean(store.getBotState(pid)?.paused),
+    busyReason: (pid) => {
+      const wf = ensureWorkflow(pid)
+      if (wf.planning) return '上一个目标的计划还在制定中，请等计划出来后再下达新目标。'
+      if (wf.running) return '当前已有执行中的计划，请等本轮任务完成或先暂停后再下达新目标。'
+      return null
+    },
+    postPlanCard: postPlanMessage,
     pauseProject,
     resumeProject,
     startGoalPlan
@@ -237,69 +243,30 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   async function send(projectId: string, text: string): Promise<BotMessage[]> {
     const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
-    const state = store.ensureBotState(projectId)
-    const wf = ensureWorkflow(projectId)
+    store.ensureBotState(projectId)
 
-    // 暂停中只认明确的一句「继续」；其余消息仍然回带「恢复执行」按钮的卡片。
-    // 这里只走内置分类，不调用外部 Agent。
-    if (state.paused) {
-      if (classifyControl(text) === 'resume') {
-        created.push(resumeProject(projectId))
-        return created
-      }
-      created.push(
-        appendBotText(store, projectId, '项目已暂停，暂不执行新目标。需要继续时点击「恢复执行」。', [
-          resumeAction()
-        ])
-      )
-      return created
-    }
-
-    // 执行中 / 制定计划中不再接受新目标，但问进展、打招呼、暂停仍然照常处理
-    // （否则「先暂停后再下达新目标」这句话本身就做不到）。
-    // 这期间同样只走内置分类，不再发起一次可能很慢的外部调用。
-    if (wf.running || wf.planning) {
-      if (classify(text) === 'goal') {
-        created.push(
-          appendBotText(
-            store,
-            projectId,
-            wf.planning
-              ? '上一个目标的计划还在制定中，请等计划出来后再下达新目标。'
-              : '当前已有执行中的计划，请等本轮任务完成或先暂停后再下达新目标。'
-          )
-        )
-        return created
-      }
-      if (classifyControl(text) === 'resume') {
-        created.push(appendBotText(store, projectId, '项目没有暂停，不需要恢复。'))
-        return created
-      }
-      created.push(
-        ...handleWithBuiltinRules(turnDeps, projectId, text, store.getBotProfile(projectId))
-      )
-      return created
-    }
-
+    // Bot 只经主 Agent 理解消息（spec §6.1）：没有可用的 Agent 就直说，不猜意图、不出计划
     const binding = store.getRuntimeBinding('coordinator', projectId)
-    const profile = store.getBotProfile(projectId)
-
     if (!isBrainCliRuntime(binding.runtimeId)) {
-      created.push(...handleWithBuiltinRules(turnDeps, projectId, text, profile))
+      created.push(
+        appendBotText(store, projectId, buildNoAgentMessage(store.getBotProfile(projectId).name))
+      )
       return created
     }
 
-    // 外部推理 CLI 驱动对话；失败（超时/报错/非合法 JSON）不重试，本条退回内置规则并说明
+    // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
     let interpreted: InterpretResult
     try {
       interpreted = await interpret({ store, projectId, text, binding })
+      assertUsableInterpretation(interpreted)
     } catch (err) {
-      created.push(...handleWithBuiltinRules(turnDeps, projectId, text, profile))
-      created.push(appendBotText(store, projectId, buildFallbackNotice(binding.runtimeId, err)))
+      created.push(
+        appendBotText(store, projectId, buildAgentFailureMessage(binding.runtimeId, err))
+      )
       return created
     }
 
-    created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding, profile))
+    created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding))
     return created
   }
 

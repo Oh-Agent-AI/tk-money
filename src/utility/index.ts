@@ -34,8 +34,10 @@ import { IPC_CHANNELS, type UtilityRpcRequest, type UtilityRpcResponse } from '.
 import {
   confirmPlan,
   planTasksFromPrompt,
+  previewPlan,
   previewPlanWithRuntime
 } from './coordinator/planner'
+import { isBrainCliRuntime } from './bot/conversation'
 import { createBotRuntime } from './bot/runtime'
 import { appendBotMessage } from './bot/messages'
 import { createOkrRuntime } from './okr/service'
@@ -381,8 +383,16 @@ export function createUtilityRuntime(options?: {
         return store.reviewTask(unwrapSingle<ReviewTaskInput>(params))
 
       case IPC_CHANNELS.TASKS_RUN_EXECUTOR: {
+        // 技能库随执行器调用一起传入：任务挂载的技能手册才能进模型提示词
+        const executorSkills = safeLoadSkills(skillsDir)
         if (typeof params === 'string') {
-          return await runTaskExecutor({ store, guardrails, dataDir, taskId: params })
+          return await runTaskExecutor({
+            store,
+            guardrails,
+            dataDir,
+            taskId: params,
+            skills: executorSkills
+          })
         }
         if (Array.isArray(params)) {
           const opts = asRecord(params[1])
@@ -392,7 +402,8 @@ export function createUtilityRuntime(options?: {
             dataDir,
             taskId: String(params[0] ?? ''),
             retryOfRunId: opts.retryOfRunId ? String(opts.retryOfRunId) : undefined,
-            triggeredBy: opts.triggeredBy ? String(opts.triggeredBy) : undefined
+            triggeredBy: opts.triggeredBy ? String(opts.triggeredBy) : undefined,
+            skills: executorSkills
           })
         }
         const rec = asRecord(params)
@@ -405,7 +416,8 @@ export function createUtilityRuntime(options?: {
           dataDir,
           taskId: String(rec.taskId ?? ''),
           retryOfRunId: retryOfRunId ? String(retryOfRunId) : undefined,
-          triggeredBy: triggeredBy ? String(triggeredBy) : undefined
+          triggeredBy: triggeredBy ? String(triggeredBy) : undefined,
+          skills: executorSkills
         })
       }
 
@@ -576,24 +588,26 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.COORDINATOR_PREVIEW: {
         skills = safeLoadSkills(skillsDir)
+        // 旧的计划预览接口（界面已不调用）：主 Agent 没绑外部 CLI 时仍用规则计划器。
+        // 项目 Bot 不走这里：它没有可用的 Agent 时不会出计划。
+        const previewForIpc = (projectId: string, prompt: string, scope?: PlanScope) => {
+          const binding = store.getRuntimeBinding('coordinator', projectId)
+          return isBrainCliRuntime(binding.runtimeId)
+            ? previewPlanWithRuntime(store, skills, projectId, prompt, scope, dataDir)
+            : previewPlan(store, skills, projectId, prompt, scope)
+        }
         if (Array.isArray(params)) {
-          return await previewPlanWithRuntime(
-            store,
-            skills,
+          return await previewForIpc(
             String(params[0] ?? ''),
             String(params[1] ?? ''),
-            params[2] as PlanScope | undefined,
-            dataDir
+            params[2] as PlanScope | undefined
           )
         }
         const rec = asRecord(params)
-        return await previewPlanWithRuntime(
-          store,
-          skills,
+        return await previewForIpc(
           String(rec.projectId ?? ''),
           String(rec.prompt ?? ''),
-          rec.scope as PlanScope | undefined,
-          dataDir
+          rec.scope as PlanScope | undefined
         )
       }
 

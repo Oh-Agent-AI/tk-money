@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -551,6 +551,16 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'bot_messages', 'generated_by', 'TEXT')
       // 项目记忆的来源：'ceo'（CEO 交代）或 'retro'（复盘经验，默认）
       addColumnIfMissing(db, 'project_memory', 'source', "TEXT NOT NULL DEFAULT 'retro'")
+    }
+  },
+  {
+    version: 9,
+    name: 'runtime_binding_effort_v9',
+    up: (db) => {
+      // 推理强度：与 model 一样属于「这个角色跑这个 Agent 时」的会话参数。
+      // 全局默认和项目覆盖各存一份；NULL = 交给 CLI 自己的默认。
+      addColumnIfMissing(db, 'runtime_bindings', 'effort', 'TEXT')
+      addColumnIfMissing(db, 'project_runtime_bindings', 'effort', 'TEXT')
     }
   }
 ]

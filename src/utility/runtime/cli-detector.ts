@@ -1,13 +1,18 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { z } from 'zod'
 import type { RuntimeInfo, RuntimeProviderId, RuntimeTestResult } from '../../shared/contracts'
+import { getRuntimeRealRuns, runStructuredCli } from './cli-runner'
 import { killProcessTree } from './run-controller'
 
 export interface ResolvedCommand {
   executable: string
   prefixArgs: string[]
   resolvedPath: string
+  /** 启动该命令必须附带的环境变量（如 DSH 桌面版要 ELECTRON_RUN_AS_NODE=1） */
+  env?: Record<string, string>
 }
 
 interface ProbeOutput {
@@ -22,11 +27,23 @@ interface ProbeOutput {
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000
 const CONNECTIVITY_TEST_TIMEOUT_MS = 15_000
 
+// agy.exe 近 300MB，冷启动加载明显慢于 npm 系 CLI：5 秒默认探测曾在冷启动时超时，
+// 探测超时又读不到 fallback package.json（agy 是独立二进制），导致 version 记成 null。
+// 给 agy 更宽的超时并在超时后重试一次；其余 CLI 维持 5 秒。
+const AGY_PROBE_TIMEOUT_MS = 12_000
+
+function probeTimeoutMsFor(id: Exclude<RuntimeProviderId, 'local_builtin'>): number {
+  return id === 'cli_agy' ? AGY_PROBE_TIMEOUT_MS : DEFAULT_PROBE_TIMEOUT_MS
+}
+
 const CLI_BINARY_NAMES: Record<Exclude<RuntimeProviderId, 'local_builtin'>, string> = {
   cli_agy: 'agy',
   cli_codex: 'codex',
   cli_claude: 'claude',
   cli_gemini: 'gemini',
+  cli_dsh: 'dsh',
+  cli_mcode: 'mcode',
+  cli_zcode: 'zcode',
   cli_mmx: 'mmx'
 }
 
@@ -251,9 +268,52 @@ function resolveBinaryInDir(dir: string, binaryName: string): ResolvedCommand | 
   return null
 }
 
+function resolveBundledDsh(): ResolvedCommand | null {
+  if (process.platform !== 'win32') return null
+  const localAppData = process.env.LOCALAPPDATA ?? ''
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
+  const installs = [
+    localAppData ? join(localAppData, 'Programs', 'DeepSeek Harness') : '',
+    join(programFiles, 'DeepSeek Harness')
+  ].filter(Boolean)
+
+  for (const install of installs) {
+    const exe = join(install, 'DeepSeek Harness.exe')
+    if (!isExistingFile(exe)) continue
+    // asar 里的脚本无法用 existsSync 校验，交给 Electron 的 asar 加载器解析；
+    // 参数顺序与桌面版 bin\dsh.cmd 一致：--expose-internals <cli.js>
+    const cliScript = join(
+      install,
+      'resources',
+      'app.asar',
+      'dsh',
+      'node_modules',
+      '@deepseek-ai',
+      'dsh-desktop-host',
+      'lib',
+      'cli.js'
+    )
+    const shim = join(install, 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd')
+    return {
+      executable: exe,
+      prefixArgs: ['--expose-internals', cliScript],
+      resolvedPath: isExistingFile(shim) ? shim : exe,
+      env: { ELECTRON_RUN_AS_NODE: '1' }
+    }
+  }
+  return null
+}
+
 export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null {
   if (id === 'local_builtin') {
     return null
+  }
+
+  // DSH 桌面版自带 CLI，但它不在 PATH 上；bin\dsh.cmd 又是「先启动 Electron 再进 cli.js」的 shim，
+  // 普通 shim 解析会只拿到 exe、丢掉 --expose-internals 和脚本参数，所以这里单独解析。
+  if (id === 'cli_dsh') {
+    const bundled = resolveBundledDsh()
+    if (bundled) return bundled
   }
 
   const binaryName = CLI_BINARY_NAMES[id]
@@ -284,9 +344,9 @@ export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null
   return null
 }
 
-function buildSpawnEnv(executable: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  if (process.versions.electron && executable === process.execPath) {
+function buildSpawnEnv(cmd: ResolvedCommand): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(cmd.env ?? {}) }
+  if (process.versions.electron && cmd.executable === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
   return env
@@ -311,7 +371,7 @@ function runProbeCommand(
         shell: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: buildSpawnEnv(cmd.executable)
+        env: buildSpawnEnv(cmd)
       })
     } catch (err) {
       resolvePromise({
@@ -490,6 +550,39 @@ const CLI_RUNTIME_META: readonly RuntimeStaticMeta[] = [
     missingNote: '未检测到 gemini CLI（可通过 npm i -g @google/gemini-cli 安装）'
   },
   {
+    id: 'cli_mcode',
+    label: 'MiniMax Code (mcode)',
+    category: 'brain',
+    supportsNativeVideo: false,
+    supportsStructuredSchema: true,
+    supportsMediaGen: false,
+    supportsCancel: true,
+    readyNote: 'headless exec：--output-schema 结构化输出，-o 写最后一条消息，prompt 走 stdin',
+    missingNote: '未检测到 mcode CLI（可通过 npm i -g @minimax-ai/code 安装）'
+  },
+  {
+    id: 'cli_zcode',
+    label: 'ZCode CLI (zcode)',
+    category: 'brain',
+    supportsNativeVideo: false,
+    supportsStructuredSchema: false,
+    supportsMediaGen: false,
+    supportsCancel: true,
+    readyNote: 'headless -p/--json，--mode plan 只读；结构化结果由底座 Zod 校验',
+    missingNote: '未检测到 zcode CLI（安装 ZCode 桌面版，或 npm i -g @zcode/cli）'
+  },
+  {
+    id: 'cli_dsh',
+    label: 'DeepSeek Harness (dsh)',
+    category: 'brain',
+    supportsNativeVideo: false,
+    supportsStructuredSchema: false,
+    supportsMediaGen: false,
+    supportsCancel: true,
+    readyNote: '通过 ACP（dsh --profile acp）对话；模型与推理强度按会话下发，结构化结果由底座 Zod 校验',
+    missingNote: '未检测到 dsh CLI（安装 DeepSeek Harness 桌面版，或 npm i -g @deepseek-ai/dsh）'
+  },
+  {
     id: 'cli_mmx',
     label: 'MiniMax CLI (mmx)',
     category: 'media',
@@ -501,6 +594,11 @@ const CLI_RUNTIME_META: readonly RuntimeStaticMeta[] = [
     missingNote: '未检测到 mmx CLI（可通过 npm i -g mmx-cli 安装）'
   }
 ]
+
+function lastRealRunFor(id: RuntimeProviderId): RuntimeInfo['lastRealRun'] {
+  if (id === 'local_builtin') return null
+  return getRuntimeRealRuns().get(id) ?? null
+}
 
 async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
   const resolved = resolveCliCommand(meta.id)
@@ -517,7 +615,8 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
       supportsMediaGen: meta.supportsMediaGen,
       supportsCancel: meta.supportsCancel,
       authStatus: 'unknown',
-      note: meta.missingNote
+      note: meta.missingNote,
+      lastRealRun: lastRealRunFor(meta.id)
     }
   }
 
@@ -552,11 +651,17 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
       supportsMediaGen: meta.supportsMediaGen,
       supportsCancel: meta.supportsCancel,
       authStatus,
-      note: noteParts.join(' · ')
+      note: noteParts.join(' · '),
+      lastRealRun: lastRealRunFor(meta.id)
     }
   }
 
-  const versionProbe = await runProbeCommand(resolved, ['--version'], DEFAULT_PROBE_TIMEOUT_MS)
+  const probeTimeoutMs = probeTimeoutMsFor(meta.id)
+  let versionProbe = await runProbeCommand(resolved, ['--version'], probeTimeoutMs)
+  if (versionProbe.timedOut) {
+    // 冷启动超时时再给一次机会（agy 实测冷启动可超过 5s，首次探测拿不到版本）
+    versionProbe = await runProbeCommand(resolved, ['--version'], probeTimeoutMs)
+  }
   const fallbackVersion = readFallbackPackageVersion(resolved)
   const version =
     extractVersionLine(versionProbe.stdout, versionProbe.stderr) ??
@@ -584,7 +689,8 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
     supportsMediaGen: meta.supportsMediaGen,
     supportsCancel: meta.supportsCancel,
     authStatus: 'unknown',
-    note
+    note,
+    lastRealRun: lastRealRunFor(meta.id)
   }
 }
 
@@ -601,7 +707,8 @@ function buildLocalBuiltinRuntimeInfo(): RuntimeInfo {
     supportsMediaGen: false,
     supportsCancel: false,
     authStatus: 'ready',
-    note: '零依赖离线兜底引擎（本地规则、ffprobe/ffmpeg 与剪映草稿流水线）'
+    note: '零依赖离线兜底引擎（本地规则、ffprobe/ffmpeg 与剪映草稿流水线）',
+    lastRealRun: null
   }
 }
 
@@ -610,33 +717,59 @@ export async function detectInstalledRuntimes(): Promise<RuntimeInfo[]> {
   return [...cliResults, buildLocalBuiltinRuntimeInfo()]
 }
 
-export async function testRuntimeConnectivity(id: RuntimeProviderId): Promise<RuntimeTestResult> {
+export interface TestRuntimeConnectivityOptions {
+  /** 测试注入：替身结构化调用（与 executor 的 cliRunnerOverride 同型），替身不会写真实调用登记 */
+  cliRunnerOverride?: typeof runStructuredCli
+  /** 测试注入：替身命令解析（模拟未安装，或指向假可执行文件） */
+  resolveOverride?: (id: RuntimeProviderId) => ResolvedCommand | null
+}
+
+// 连通性测试的真实推理：一次最小结构化调用（见 C3），提示词与 schema 都是定死的，
+// 成败只看这次调用有没有跑通并通过 Zod 校验；--version 只是辅助信息。
+const CONNECTIVITY_INFERENCE_TIMEOUT_MS = 75_000
+const CONNECTIVITY_INFERENCE_PROMPT = '这是连通性测试，请只返回 {"ok": true}'
+const CONNECTIVITY_INFERENCE_JSON_SCHEMA = {
+  type: 'object',
+  properties: { ok: { type: 'boolean' } },
+  required: ['ok'],
+  additionalProperties: false
+}
+const CONNECTIVITY_INFERENCE_ZOD = z
+  .object({ ok: z.boolean() })
+  .strict()
+
+export async function testRuntimeConnectivity(
+  id: RuntimeProviderId,
+  options: TestRuntimeConnectivityOptions = {}
+): Promise<RuntimeTestResult> {
   const startedAt = Date.now()
 
   if (id === 'local_builtin') {
     return {
-      runtimeId: 'local_builtin',
+      runtimeId: id,
       ok: true,
       durationMs: Date.now() - startedAt,
       version: 'builtin',
-      output: 'Built-in local engine is ready (offline, zero external dependencies).',
+      output: '内置规则引擎：本地规则与流水线，不经过任何模型，无需也无法做真实推理实测。',
       error: null
     }
   }
 
-  const resolved = resolveCliCommand(id)
+  const resolved = (options.resolveOverride ?? resolveCliCommand)(id)
   if (!resolved) {
+    const notInstalled = '本机没有找到该 CLI（未安装），无法实测。'
     return {
       runtimeId: id,
       ok: false,
       durationMs: Date.now() - startedAt,
       version: null,
-      output: '',
+      output: `实测失败：${notInstalled}`,
       error: `Runtime "${id}" executable not found in PATH or default install directories.`
     }
   }
 
   if (id === 'cli_mmx') {
+    // mmx 保持不产生计费的探测：只看安装与鉴权，绝不触发视频/语音生成
     const [versionProbe, authProbe] = await Promise.all([
       runProbeCommand(resolved, ['--version'], CONNECTIVITY_TEST_TIMEOUT_MS),
       runProbeCommand(
@@ -648,10 +781,6 @@ export async function testRuntimeConnectivity(id: RuntimeProviderId): Promise<Ru
 
     const version = extractVersionLine(versionProbe.stdout, versionProbe.stderr)
     const { authStatus, detail } = parseMmxAuthStatus(authProbe)
-    const outputChunks = [
-      versionProbe.stdout.trim(),
-      authProbe.stdout.trim() ? `auth: ${authProbe.stdout.trim()}` : ''
-    ].filter(Boolean)
 
     const ok = versionProbe.ok && authStatus !== 'missing_auth'
     const error = !versionProbe.ok
@@ -660,26 +789,58 @@ export async function testRuntimeConnectivity(id: RuntimeProviderId): Promise<Ru
         ? detail ?? 'MiniMax CLI is not authenticated'
         : null
 
+    const output = ok
+      ? `已验证安装${version ? `（版本 ${version}）` : ''}与鉴权${detail ? `：${detail}` : ''}。未实测生成：视频/口播生成会产生真实费用，本次只做了不计费的安装与鉴权探测。`
+      : `实测失败：${error ?? '安装或鉴权探测未通过'}（未触发生成，不会产生费用）`
+
     return {
       runtimeId: id,
       ok,
       durationMs: Date.now() - startedAt,
       version,
-      output: outputChunks.join('\n'),
+      output,
       error
     }
   }
 
-  const probe = await runProbeCommand(resolved, ['--version'], CONNECTIVITY_TEST_TIMEOUT_MS)
-  const version = extractVersionLine(probe.stdout, probe.stderr)
-  const output = (probe.stdout.trim() || probe.stderr.trim()).slice(0, 1000)
+  // 大脑类 CLI：真跑一次最小推理（会同时写入 cli-runner 的真实调用登记）
+  const runner = options.cliRunnerOverride ?? runStructuredCli
+  const workDir = mkdtempSync(join(tmpdir(), 'tk-money-connectivity-'))
+  try {
+    const [versionProbe, runResult] = await Promise.all([
+      runProbeCommand(resolved, ['--version'], probeTimeoutMsFor(id)),
+      runner({
+        runtimeId: id,
+        prompt: CONNECTIVITY_INFERENCE_PROMPT,
+        jsonSchema: CONNECTIVITY_INFERENCE_JSON_SCHEMA,
+        zodSchema: CONNECTIVITY_INFERENCE_ZOD,
+        workDir,
+        logPath: join(workDir, 'run.log'),
+        timeoutMs: CONNECTIVITY_INFERENCE_TIMEOUT_MS
+      })
+    ])
 
-  return {
-    runtimeId: id,
-    ok: probe.ok,
-    durationMs: Date.now() - startedAt,
-    version,
-    output,
-    error: probe.ok ? null : probe.error ?? 'CLI probe failed'
+    const version = extractVersionLine(versionProbe.stdout, versionProbe.stderr)
+    const modelPart = runResult.modelUsed ? `，模型 ${runResult.modelUsed}` : ''
+    return {
+      runtimeId: id,
+      ok: true,
+      durationMs: Date.now() - startedAt,
+      version,
+      output: `实测通过：完成了一次真实推理（${runResult.durationMs} ms${modelPart}）`,
+      error: null
+    }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    return {
+      runtimeId: id,
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      version: null,
+      output: `实测失败：${reason}`,
+      error: reason
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
   }
 }

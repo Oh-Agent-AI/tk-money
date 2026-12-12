@@ -269,6 +269,20 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
   const mediaRuntimeId = input.mediaRuntimeId ?? null
   const enableAiMediaGen = Boolean(input.enableAiMediaGen)
 
+  /**
+   * effort 的三种写法：
+   * - undefined：保留现有档位；但换了运行时就不该继承（不同 CLI 档位不通用），清空；
+   * - '' / null：显式使用该 Agent 的默认档位；
+   * - 其他：写入选中的档位。
+   */
+  const resolveEffort = (before: RuntimeBinding): string | null => {
+    if (input.effort === undefined) {
+      return before.runtimeId === input.runtimeId ? (before.effort ?? null) : null
+    }
+    const trimmed = typeof input.effort === 'string' ? input.effort.trim() : ''
+    return trimmed.length > 0 ? trimmed : null
+  }
+
   if (input.projectId) {
     // 项目自设：必须指向已存在的项目，写入或更新覆盖行
     return withTransaction(store, () => {
@@ -277,17 +291,19 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
         throw new Error(`Project not found: ${input.projectId}`)
       }
       const before = store.getRuntimeBinding(input.agentRole, project.id)
+      const effort = resolveEffort(before)
       store.db
         .prepare(
           `INSERT INTO project_runtime_bindings (
-            project_id, agent_role, runtime_id, model_override, updated_at
-          ) VALUES (?, ?, ?, ?, ?)
+            project_id, agent_role, runtime_id, model_override, effort, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(project_id, agent_role) DO UPDATE SET
             runtime_id = excluded.runtime_id,
             model_override = excluded.model_override,
+            effort = excluded.effort,
             updated_at = excluded.updated_at`
         )
-        .run(project.id, input.agentRole, input.runtimeId, modelOverride, now)
+        .run(project.id, input.agentRole, input.runtimeId, modelOverride, effort, now)
 
       const updated = store.getRuntimeBinding(input.agentRole, project.id)
       store.recordActivity({
@@ -298,7 +314,9 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
         decision: 'allowed',
         reason: `项目「${project.name}」自设角色 ${updated.agentRole} 执行引擎：${updated.runtimeId}${
           updated.modelOverride ? ` (${updated.modelOverride})` : ''
-        }（此前：${before.runtimeId}${before.scope === 'project' ? '，项目自设' : '，全局默认'}）`,
+        }${updated.effort ? ` · effort=${updated.effort}` : ''}（此前：${before.runtimeId}${
+          before.scope === 'project' ? '，项目自设' : '，全局默认'
+        }）`,
         before,
         after: updated,
         metadata: {
@@ -306,6 +324,7 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
           agentRole: updated.agentRole,
           runtimeId: updated.runtimeId,
           modelOverride: updated.modelOverride,
+          effort: updated.effort,
           scope: updated.scope
         }
       })
@@ -314,16 +333,18 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
   }
 
   const before = store.getRuntimeBinding(input.agentRole)
+  const effort = resolveEffort(before)
 
   return withTransaction(store, () => {
     store.db
       .prepare(
         `INSERT INTO runtime_bindings (
-          agent_role, runtime_id, model_override, media_runtime_id, enable_ai_media_gen, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          agent_role, runtime_id, model_override, effort, media_runtime_id, enable_ai_media_gen, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(agent_role) DO UPDATE SET
           runtime_id = excluded.runtime_id,
           model_override = excluded.model_override,
+          effort = excluded.effort,
           media_runtime_id = excluded.media_runtime_id,
           enable_ai_media_gen = excluded.enable_ai_media_gen,
           updated_at = excluded.updated_at`
@@ -332,6 +353,7 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
         input.agentRole,
         input.runtimeId,
         modelOverride,
+        effort,
         mediaRuntimeId,
         enableAiMediaGen ? 1 : 0,
         now
@@ -345,7 +367,7 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
       decision: 'allowed',
       reason: `更新角色 ${updated.agentRole} 执行引擎绑定：${updated.runtimeId}${
         updated.modelOverride ? ` (${updated.modelOverride})` : ''
-      }${
+      }${updated.effort ? ` · effort=${updated.effort}` : ''}${
         updated.enableAiMediaGen && updated.mediaRuntimeId
           ? ` + AI媒体(${updated.mediaRuntimeId})`
           : ''
@@ -356,6 +378,7 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
         agentRole: updated.agentRole,
         runtimeId: updated.runtimeId,
         modelOverride: updated.modelOverride,
+        effort: updated.effort,
         mediaRuntimeId: updated.mediaRuntimeId,
         enableAiMediaGen: updated.enableAiMediaGen
       }

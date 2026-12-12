@@ -129,7 +129,7 @@ export function seedDemoProjectIfEmpty(store: AdeStore): Project | null {
   store.updateTaskStatus(
     task1.id,
     'needs_you',
-    '已生成 3 条变体成片与剪映草稿，Compliance 双层门控通过，等待人工确认挂车发布。'
+    '【示例数据】已生成 3 条变体成片与剪映草稿，合规复核通过，等待人工确认挂车发布。'
   )
 
   const task2 = store.createTask({

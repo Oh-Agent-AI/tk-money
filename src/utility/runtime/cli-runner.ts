@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { runDshAcp } from './dsh-acp-client'
 import { createAbortError, killProcessTree } from './run-controller'
 
 export type BrainCliRuntimeId = Exclude<RuntimeProviderId, 'local_builtin' | 'cli_mmx'>
@@ -28,6 +29,8 @@ export interface StructuredCliRequest<T> {
   addDirs?: string[]
   imagePaths?: string[]
   modelOverride?: string | null
+  /** 推理强度（仅支持的 CLI 使用；null/空 = 交给 CLI 默认） */
+  effort?: string | null
   timeoutMs?: number
   logPath: string
   signal?: AbortSignal
@@ -51,6 +54,9 @@ export interface BuildCliInvocationOptions {
   addDirs?: string[]
   imagePaths?: string[]
   modelOverride?: string | null
+  effort?: string | null
+  /** 只能通过 argv 传 prompt 的 CLI（如 zcode -p）需要它 */
+  prompt?: string
   timeoutSec: number
 }
 
@@ -60,13 +66,49 @@ export interface BuiltCliInvocation {
   outputFilePath: string | null
 }
 
-const DEFAULT_TIMEOUT_MS = 180_000
+export const DEFAULT_TIMEOUT_MS = 180_000
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+
+// ==================== 最近一次真实调用登记（C2） ====================
+//
+// 「可用」只代表命令存在；这里记录每个运行时最近一次完整真实调用
+// （结构化推理）的成败，探测（--version）与取消不算。渲染层通过
+// RuntimeInfo.lastRealRun 把「已安装」和「实测通过/失败」分开呈现。
+
+export interface RuntimeRealRunRecord {
+  ok: boolean
+  at: string
+  error: string | null
+}
+
+const realRunRecords = new Map<RuntimeProviderId, RuntimeRealRunRecord>()
+
+/** 只读快照：runtimeId → 最近一次真实调用结果；从没跑过的不在 Map 里 */
+export function getRuntimeRealRuns(): ReadonlyMap<RuntimeProviderId, RuntimeRealRunRecord> {
+  return new Map(realRunRecords)
+}
+
+/** 测试用：清空真实调用登记，避免用例之间互相污染 */
+export function resetRuntimeRealRunsForTests(): void {
+  realRunRecords.clear()
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
+
+/** 一行式的失败摘要：挤掉换行、截断，别把整段 zod JSON 塞进徽标提示 */
+function summarizeRealRunError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const oneLine = raw.replace(/\s+/g, ' ').trim()
+  return oneLine.length > 300 ? `${oneLine.slice(0, 300)}…` : oneLine
+}
 
 export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInvocation {
   const addDirs = (opts.addDirs ?? []).map((d) => d.trim()).filter(Boolean)
   const imagePaths = (opts.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
   const modelOverride = opts.modelOverride?.trim() || null
+  const effort = opts.effort?.trim() || null
   const timeoutSec = Math.max(1, Math.ceil(opts.timeoutSec))
 
   let cliArgs: string[]
@@ -74,8 +116,15 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
 
   switch (opts.runtimeId) {
     case 'cli_agy':
+      // 实测（2026-12-12，agy 1.5.29）：--print 是必带值的开关，会把下一个参数当成提示词，
+      // 真实报错为「Error: --print took "--output-format" as its prompt, so the intended
+      // prompt was left as an argument and ignored」。长提示词必须走 stdin，而 text 模式
+      // 不读 stdin，所以用 --input-format stream-json：stdin 每行一个 NDJSON 用户事件
+      // （{"event":"user","message":{"content":…}}，见 frameStdinPayload），输出仍是
+      // stream-json 事件流，--json-schema 的结构化结果挂在 result 事件的 structured_output 上。
       cliArgs = [
-        '--print',
+        '--input-format',
+        'stream-json',
         '--output-format',
         'stream-json',
         '--json-schema',
@@ -105,6 +154,8 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--json',
         ...imagePaths.flatMap((p) => ['-i', p]),
         ...(modelOverride ? ['--model', modelOverride] : []),
+        // codex 的推理强度是 config 键，不是独立 flag（对齐 Orca：-c model_reasoning_effort=...）
+        ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
         '-'
       ]
       outputFilePath = opts.outputFilePath
@@ -131,7 +182,9 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--tools',
         needsFileAccess ? 'Read' : '',
         ...[...claudeDirs].flatMap((d) => ['--add-dir', d]),
-        ...(modelOverride ? ['--model', modelOverride] : [])
+        ...(modelOverride ? ['--model', modelOverride] : []),
+        // Claude Code 的推理强度是独立 flag（对齐 Orca：--effort high）
+        ...(effort ? ['--effort', effort] : [])
       ]
       break
     }
@@ -143,6 +196,49 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--approval-mode',
         'default',
         ...(modelOverride ? ['-m', modelOverride] : [])
+      ]
+      break
+
+    case 'cli_dsh':
+      // DSH 不走 CLI 参数：它由 runStructuredCli 分支交给 ACP 客户端处理
+      throw new Error('cli_dsh runs over ACP, not CLI arguments')
+
+    case 'cli_mcode':
+      // MiniMax Code 的 headless 入口：prompt 走 stdin（--input -），结构化结果写 -o 文件
+      cliArgs = [
+        'exec',
+        '--input',
+        '-',
+        '--output-format',
+        'json',
+        '--output-schema',
+        opts.schemaFilePath,
+        '-o',
+        opts.outputFilePath,
+        '--cwd',
+        opts.workDir,
+        // smart = 常规自动批准 + 危险操作仍询问；不要用 off（无护栏）
+        '--permission',
+        'smart',
+        ...imagePaths.flatMap((p) => ['--file', p]),
+        ...(modelOverride ? ['--model', modelOverride] : []),
+        ...(effort ? ['--effort', effort] : [])
+      ]
+      outputFilePath = opts.outputFilePath
+      break
+
+    case 'cli_zcode':
+      // ZCode 只有 -p 一种 headless 传 prompt 的方式；默认权限是 yolo，必须显式 plan
+      cliArgs = [
+        '-p',
+        opts.prompt ?? '',
+        '--json',
+        '--mode',
+        'plan',
+        '--no-color',
+        '--cwd',
+        opts.workDir,
+        ...imagePaths.flatMap((p) => ['--attach', p])
       ]
       break
   }
@@ -162,20 +258,32 @@ function safeAppendLog(logPath: string, chunk: string): void {
   }
 }
 
-// cli_codex is the only runtime with native image flags (-i). For every other
-// runtime the image files must be consumed via the model's file-reading
-// capability, so we make the input explicit instead of letting the caller's
-// bare path list go unnoticed.
+// cli_codex 有原生图片参数（-i）；mcode/zcode 也有（--file / --attach）。
+// 其它运行时只能靠模型的读文件能力，所以把路径写进 prompt 明确要求读取。
+function runtimeHandlesImagesNatively(runtimeId: BrainCliRuntimeId): boolean {
+  return runtimeId === 'cli_codex' || runtimeId === 'cli_mcode' || runtimeId === 'cli_zcode'
+}
+
 function augmentPromptWithImages(
   runtimeId: BrainCliRuntimeId,
   prompt: string,
   imagePaths: string[]
 ): string {
-  if (runtimeId === 'cli_codex' || imagePaths.length === 0) {
+  if (runtimeHandlesImagesNatively(runtimeId) || imagePaths.length === 0) {
     return prompt
   }
   const listing = imagePaths.map((p, idx) => `${idx + 1}. ${p}`).join('\n')
   return `${prompt}\n\n[IMAGE INPUTS]\nYou must visually analyze the following local image files before answering. Read each of them with your file/image reading capability:\n${listing}\n`
+}
+
+// cli_agy 的 stream-json 输入模式要求 stdin 是 NDJSON 事件流，每行一个用户事件；
+// 其余 CLI 的 stdin 就是裸提示词文本。实测格式来自 agy 1.5.29 官方 headless 文档
+// （antigravity.google/docs/cli/headless）与真实运行验证。
+function frameStdinPayload(runtimeId: BrainCliRuntimeId, prompt: string): string {
+  if (runtimeId === 'cli_agy') {
+    return `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`
+  }
+  return prompt
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -314,6 +422,11 @@ function extractTextFromContentArray(content: unknown): string | null {
 function findModelInEvents(events: Record<string, unknown>[]): string | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]
+    // agy 的 stream-json 只在 --model 覆写时于 init 事件里带模型名
+    const initRec = asRecord(ev.init)
+    if (initRec && typeof initRec.model === 'string' && initRec.model.trim()) {
+      return initRec.model.trim()
+    }
     if (typeof ev.model === 'string' && ev.model.trim()) return ev.model.trim()
     if (typeof ev.modelUsed === 'string' && ev.modelUsed.trim()) return ev.modelUsed.trim()
     const msg = asRecord(ev.message)
@@ -390,69 +503,96 @@ function extractRuntimePayload(opts: {
     const events = parseNdjsonObjects(stdout)
     const modelUsed = findModelInEvents(events) ?? modelOverride
 
+    // 实测（agy 1.5.29，--output-format stream-json）事件类型：init / step_update / result，
+    // 每个事件带 event 字段（旧 fixture 用 type 字段，两者都认）。
+    // 注意：输入解码或推理失败时进程仍以 exit code 0 结束，
+    // 失败信息在 result 事件的 status:"ERROR" + error 字段里，必须在这里判失败。
     const nonFinalEventTypes = new Set([
       'init',
+      'step_update',
       'system',
       'status',
       'progress',
       'thinking',
       'tool_use',
       'tool_result',
-      'delta'
+      'delta',
+      'user'
     ])
 
     for (let i = events.length - 1; i >= 0; i--) {
       const ev = events[i]
-      if (ev.is_error === true || ev.type === 'error') {
+      const evType =
+        typeof ev.event === 'string' ? ev.event : typeof ev.type === 'string' ? ev.type : null
+
+      if (ev.is_error === true || evType === 'error') {
         const errMsg =
-          typeof ev.error === 'string'
+          typeof ev.error === 'string' && ev.error.trim()
             ? ev.error
-            : typeof ev.message === 'string'
+            : typeof ev.message === 'string' && ev.message.trim()
               ? ev.message
-              : typeof ev.result === 'string'
-                ? ev.result
-                : 'Antigravity CLI returned an error event'
+              : 'Antigravity CLI returned an error event'
         throw new Error(errMsg)
+      }
+
+      if (evType === 'result' || evType === 'final' || evType === 'done') {
+        const resultRec = asRecord(ev.result)
+        if (resultRec && typeof resultRec.status === 'string' && resultRec.status !== 'SUCCESS') {
+          throw new Error(
+            typeof resultRec.error === 'string' && resultRec.error.trim()
+              ? resultRec.error
+              : `Antigravity CLI result status=${resultRec.status}`
+          )
+        }
+
+        // 实测：--json-schema 强制的结构化输出在 result.structured_output；
+        // response 文本可能包含多轮拼接（如 "{"ok": true}\n{"ok":true}"），不能直接当 payload。
+        const structured = ev.structured_output ?? resultRec?.structured_output
+        if (structured !== undefined && structured !== null) {
+          return { payload: structured, rawOutput: stdout, modelUsed }
+        }
+
+        const source: Record<string, unknown> = resultRec ?? ev
+        for (const key of ['result', 'output', 'response', 'data'] as const) {
+          const value = source[key]
+          if (value !== undefined && value !== null) {
+            try {
+              return { payload: unwrapMaybeJson(value), rawOutput: stdout, modelUsed }
+            } catch {
+              // response 可能是带前后缀的文本，解不出 JSON 就试下一个字段
+            }
+          }
+        }
+        const contentText = extractTextFromContentArray(source.content)
+        if (contentText) {
+          try {
+            return { payload: extractJsonValue(contentText), rawOutput: stdout, modelUsed }
+          } catch {
+            // continue scanning
+          }
+        }
+        // result 事件解析不出负载（例如只有 usage）：继续向前扫其它事件
+        continue
       }
 
       if (ev.structured_output !== undefined && ev.structured_output !== null) {
         return { payload: ev.structured_output, rawOutput: stdout, modelUsed }
       }
 
-      if (ev.type === 'result' || ev.type === 'final' || ev.type === 'done') {
-        if (ev.result !== undefined && ev.result !== null) {
-          return { payload: unwrapMaybeJson(ev.result), rawOutput: stdout, modelUsed }
-        }
-        if (ev.output !== undefined && ev.output !== null) {
-          return { payload: unwrapMaybeJson(ev.output), rawOutput: stdout, modelUsed }
-        }
-        if (ev.response !== undefined && ev.response !== null) {
-          return { payload: unwrapMaybeJson(ev.response), rawOutput: stdout, modelUsed }
-        }
-        if (ev.data !== undefined && ev.data !== null) {
-          return { payload: unwrapMaybeJson(ev.data), rawOutput: stdout, modelUsed }
-        }
-        const contentText = extractTextFromContentArray(ev.content)
-        if (contentText) {
-          return { payload: extractJsonValue(contentText), rawOutput: stdout, modelUsed }
-        }
-      }
-
-      const msg = asRecord(ev.message)
-      if (msg) {
-        const msgText =
-          typeof msg.text === 'string' ? msg.text : extractTextFromContentArray(msg.content)
-        if (msgText) {
-          try {
-            return { payload: extractJsonValue(msgText), rawOutput: stdout, modelUsed }
-          } catch {
-            // continue scanning
+      // 兼容旧 fixture：type 不在已知非终态清单里的事件才按结果处理
+      if (!evType || !nonFinalEventTypes.has(evType)) {
+        const msg = asRecord(ev.message)
+        if (msg) {
+          const msgText =
+            typeof msg.text === 'string' ? msg.text : extractTextFromContentArray(msg.content)
+          if (msgText) {
+            try {
+              return { payload: extractJsonValue(msgText), rawOutput: stdout, modelUsed }
+            } catch {
+              // continue scanning
+            }
           }
         }
-      }
-
-      const evType = typeof ev.type === 'string' ? ev.type : null
-      if (!evType || !nonFinalEventTypes.has(evType)) {
         if (ev.result !== undefined && ev.result !== null) {
           try {
             return { payload: unwrapMaybeJson(ev.result), rawOutput: stdout, modelUsed }
@@ -508,6 +648,62 @@ function extractRuntimePayload(opts: {
     return { payload: rec, rawOutput: stdout, modelUsed }
   }
 
+  if (runtimeId === 'cli_mcode') {
+    const modelUsed = modelOverride
+    if (outputFilePath && existsSync(outputFilePath)) {
+      const fileContent = readFileSync(outputFilePath, 'utf-8').trim()
+      if (fileContent) {
+        return { payload: extractJsonValue(fileContent), rawOutput: fileContent, modelUsed }
+      }
+    }
+    const parsed = extractJsonValue(stdout)
+    const rec = asRecord(parsed)
+    if (!rec) {
+      return { payload: parsed, rawOutput: stdout, modelUsed }
+    }
+    if (rec.is_error === true) {
+      const errMsg = typeof rec.error === 'string' ? rec.error : 'MiniMax Code returned an error'
+      throw new Error(errMsg)
+    }
+    if (rec.result !== undefined && rec.result !== null) {
+      return { payload: unwrapMaybeJson(rec.result), rawOutput: stdout, modelUsed }
+    }
+    if (typeof rec.text === 'string' && rec.text.trim()) {
+      return { payload: extractJsonValue(rec.text), rawOutput: stdout, modelUsed }
+    }
+    return { payload: rec, rawOutput: stdout, modelUsed }
+  }
+
+  if (runtimeId === 'cli_zcode') {
+    const parsed = extractJsonValue(stdout)
+    const rec = asRecord(parsed)
+    if (!rec) {
+      return { payload: parsed, rawOutput: stdout, modelUsed: null }
+    }
+    const modelUsed =
+      typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null
+    if (rec.is_error === true || rec.type === 'error') {
+      const errMsg =
+        typeof rec.error === 'string'
+          ? rec.error
+          : typeof rec.message === 'string'
+            ? rec.message
+            : 'ZCode CLI returned an error'
+      throw new Error(errMsg)
+    }
+    for (const key of ['result', 'response', 'text', 'message'] as const) {
+      const value = rec[key]
+      if (value !== undefined && value !== null) {
+        return {
+          payload: typeof value === 'string' ? unwrapMaybeJson(value) : value,
+          rawOutput: stdout,
+          modelUsed
+        }
+      }
+    }
+    return { payload: rec, rawOutput: stdout, modelUsed }
+  }
+
   // cli_gemini
   const parsed = extractJsonValue(stdout)
   const rec = asRecord(parsed)
@@ -541,7 +737,35 @@ function extractRuntimePayload(opts: {
   return { payload: rec, rawOutput: stdout, modelUsed }
 }
 
+/**
+ * 真实结构化调用入口：执行一次并在结束时把结果登记进 realRunRecords（C2）。
+ * 成功 → ok: true；失败（非零退出、超时、spawn 错误、解析失败、schema 校验不过）→ ok: false。
+ * 取消/中止不算调用结果，不覆盖上一次的记录。
+ */
 export async function runStructuredCli<T>(
+  req: StructuredCliRequest<T>
+): Promise<StructuredCliResult<T>> {
+  try {
+    const result = await executeStructuredCli(req)
+    realRunRecords.set(req.runtimeId, {
+      ok: true,
+      at: new Date().toISOString(),
+      error: null
+    })
+    return result
+  } catch (err) {
+    if (!isAbortError(err)) {
+      realRunRecords.set(req.runtimeId, {
+        ok: false,
+        at: new Date().toISOString(),
+        error: summarizeRealRunError(err)
+      })
+    }
+    throw err
+  }
+}
+
+async function executeStructuredCli<T>(
   req: StructuredCliRequest<T>
 ): Promise<StructuredCliResult<T>> {
   const startedAt = Date.now()
@@ -573,9 +797,51 @@ export async function runStructuredCli<T>(
 
   const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000))
+
+  // DSH 没有「一次 prompt 出结构化结果」的 CLI 入口：交给 ACP 会话，答案仍按同一套 Zod 校验。
+  if (req.runtimeId === 'cli_dsh') {
+    const dshPrompt = [
+      req.prompt,
+      '',
+      '[OUTPUT CONTRACT]',
+      '只输出一个 JSON 对象（不要 Markdown 代码块、不要解释），必须符合以下 JSON Schema：',
+      schemaJsonCompact
+    ].join('\n')
+    try {
+      const dsh = await runDshAcp({
+        prompt: dshPrompt,
+        workDir: req.workDir,
+        modelOverride: req.modelOverride ?? null,
+        effort: req.effort ?? null,
+        timeoutMs,
+        logPath: req.logPath,
+        signal: req.signal
+      })
+      const payload = extractJsonValue(dsh.text)
+      const validated = req.zodSchema.parse(payload)
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [done] runtime=cli_dsh transport=acp durationMs=${dsh.durationMs} chars=${dsh.text.length}\n`
+      )
+      return {
+        data: validated,
+        rawOutput: dsh.rawOutput,
+        modelUsed: dsh.modelUsed,
+        durationMs: dsh.durationMs
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [failed] runtime=cli_dsh transport=acp ${msg}\n`
+      )
+      throw err
+    }
+  }
+
   const imagePaths = (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)
   const effectivePrompt = augmentPromptWithImages(req.runtimeId, req.prompt, imagePaths)
-  if (imagePaths.length > 0 && req.runtimeId !== 'cli_codex') {
+  if (imagePaths.length > 0 && !runtimeHandlesImagesNatively(req.runtimeId)) {
     safeAppendLog(
       req.logPath,
       `[${new Date().toISOString()}] [image-input] runtime=${req.runtimeId} images=${imagePaths.length} passed via prompt + file tools (no native image flags)\n`
@@ -591,6 +857,8 @@ export async function runStructuredCli<T>(
     addDirs: req.addDirs,
     imagePaths: req.imagePaths,
     modelOverride: req.modelOverride ?? null,
+    effort: req.effort ?? null,
+    prompt: effectivePrompt,
     timeoutSec
   })
 
@@ -599,7 +867,7 @@ export async function runStructuredCli<T>(
     `[${new Date().toISOString()}] [start] runtime=${req.runtimeId} exec=${invocation.executable} timeoutMs=${timeoutMs}\n`
   )
 
-  const env: NodeJS.ProcessEnv = { ...process.env }
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(resolved.env ?? {}) }
   if (process.versions.electron && invocation.executable === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
@@ -702,7 +970,7 @@ export async function runStructuredCli<T>(
     child.stdin.on('error', () => {
       // Child may exit before consuming full stdin
     })
-    child.stdin.write(effectivePrompt, 'utf-8')
+    child.stdin.write(frameStdinPayload(req.runtimeId, effectivePrompt), 'utf-8')
     child.stdin.end()
 
     child.stdout.on('data', (chunk: Buffer | string) => {

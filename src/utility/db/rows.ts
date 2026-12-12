@@ -274,6 +274,7 @@ export function defaultRuntimeBinding(agentRole: AgentRole): RuntimeBinding {
     agentRole,
     runtimeId: 'local_builtin',
     modelOverride: null,
+    effort: null,
     mediaRuntimeId: null,
     enableAiMediaGen: false,
     scope: 'global',
@@ -286,6 +287,7 @@ export function rowToRuntimeBinding(row: SqlRow): RuntimeBinding {
     agentRole: String(row.agent_role) as AgentRole,
     runtimeId: (row.runtime_id ? String(row.runtime_id) : 'local_builtin') as RuntimeProviderId,
     modelOverride: row.model_override == null ? null : String(row.model_override),
+    effort: row.effort == null || String(row.effort).trim() === '' ? null : String(row.effort),
     mediaRuntimeId:
       row.media_runtime_id == null ? null : (String(row.media_runtime_id) as RuntimeProviderId),
     enableAiMediaGen: Boolean(row.enable_ai_media_gen),
