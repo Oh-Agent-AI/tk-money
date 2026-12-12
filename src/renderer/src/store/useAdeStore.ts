@@ -1,4 +1,6 @@
 import { create } from 'zustand'
+import { useUiShellStore } from './useUiShellStore'
+import { useGlobalPortfolioStore } from './useGlobalPortfolioStore'
 import type {
   AccountStage,
   AccountTrack,
@@ -224,16 +226,20 @@ export const useAdeStore = create<AdeState>((set, get) => {
     if (get().selectedProjectId !== projectId) return
     if (seq !== projectSyncSeq) return
 
-    set({
-      tasks,
-      publishRecords,
-      approvals,
-      workbench,
-      accounts,
-      assets,
-      auditLogs
-    })
-  }
+      set({
+        tasks,
+        publishRecords,
+        approvals,
+        workbench,
+        accounts,
+        assets,
+        auditLogs
+      })
+      const currentProj = get().projects.find((p) => p.id === projectId)
+      if (currentProj) {
+        void useGlobalPortfolioStore.getState().refreshProject(currentProj)
+      }
+    }
 
   return {
     centerView: 'chat',
@@ -332,6 +338,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
           const auditLogs = await window.ade.audit.list(undefined, 80)
           set({ auditLogs, loading: false })
         }
+        void useGlobalPortfolioStore.getState().refreshAll(projects)
       } catch (err) {
         set({ error: extractErrorMessage(err), loading: false })
       }
@@ -469,6 +476,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
         const projects = await window.ade.projects.list()
         set({ projects })
         await get().selectProject(created.id)
+        void useGlobalPortfolioStore.getState().refreshAll(projects)
         return created
       } catch (err) {
         set({ error: extractErrorMessage(err) })
@@ -520,7 +528,12 @@ export const useAdeStore = create<AdeState>((set, get) => {
             selectedBenchmarkId: result.benchmark.id,
             rightPanel: 'studio'
           })
+          useUiShellStore.getState().openRightPanel('blueprint')
           await get().refreshAudit()
+          const proj = get().projects.find((p) => p.id === input.projectId)
+          if (proj) {
+            void useGlobalPortfolioStore.getState().refreshProject(proj)
+          }
         }
         return result
       } catch (err) {
@@ -635,11 +648,43 @@ export const useAdeStore = create<AdeState>((set, get) => {
       }
     },
 
-    setCenterView: (view: CenterView) => set({ centerView: view }),
+    setCenterView: (view: CenterView) => {
+      set({ centerView: view })
+      const shell = useUiShellStore.getState()
+      if (view === 'chat') {
+        shell.setMainView('chat')
+      } else if (view === 'board') {
+        shell.setMainView(get().selectedProjectId ? 'project-board' : 'global-board')
+      } else if (view === 'needs-you') {
+        shell.setNeedsYouOpen(true)
+      }
+    },
 
-    setPrimaryView: (view: RightPanelView) => set({ rightPanel: view }),
+    setPrimaryView: (view: RightPanelView) => {
+      set({ rightPanel: view })
+      const shell = useUiShellStore.getState()
+      if (view === 'studio') {
+        const pid = get().selectedProjectId
+        if (pid) {
+          shell.setAssetLibraryProjectFilter(pid)
+        }
+        shell.setMainView('asset-library')
+        if (get().selectedBenchmarkId) {
+          shell.openRightPanel('blueprint')
+        }
+      } else if (view === 'okr') {
+        shell.setMainView('okr')
+      } else if (view === 'browser') {
+        shell.openRightPanel('browser')
+      } else if (view === 'bot') {
+        shell.openRightPanel('bot')
+      }
+    },
 
-    closeRightPanel: () => set({ rightPanel: null }),
+    closeRightPanel: () => {
+      set({ rightPanel: null })
+      useUiShellStore.getState().closeRightPanel()
+    },
 
     setSettingsOpen: (open: boolean) => set({ settingsOpen: open }),
 

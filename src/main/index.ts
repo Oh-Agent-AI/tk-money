@@ -9,7 +9,7 @@ import type {
   Project,
   StoryboardBlueprint
 } from '@shared/contracts'
-import { IPC_CHANNELS, type FilePickerOptions } from '@shared/ipc'
+import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
 import { AccountBrowserManager, parseAndValidateProxy } from './browser/account-browser-manager'
 import {
   allowMediaPath,
@@ -49,7 +49,22 @@ function isAllowedMainWindowUrl(url: string): boolean {
   return url.startsWith('file://')
 }
 
+function getWindowChromeState(win: BrowserWindow | null): WindowChromeState {
+  return {
+    isMaximized: Boolean(win && !win.isDestroyed() && (win.isMaximized() || win.isFullScreen())),
+    platform: process.platform
+  }
+}
+
+function sendWindowChromeState(win: BrowserWindow): void {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) {
+    return
+  }
+  win.webContents.send(IPC_CHANNELS.EVENT_WINDOW_STATE, getWindowChromeState(win))
+}
+
 function createMainWindow(): BrowserWindow {
+  const isMac = process.platform === 'darwin'
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -57,6 +72,9 @@ function createMainWindow(): BrowserWindow {
     minHeight: 700,
     show: false,
     autoHideMenuBar: true,
+    ...(isMac
+      ? { titleBarStyle: 'hiddenInset' as const }
+      : { frame: false, thickFrame: true }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -64,6 +82,14 @@ function createMainWindow(): BrowserWindow {
       sandbox: true
     }
   })
+
+  // Explicit subscriptions: the per-event-name overloads of `win.on` do not
+  // accept a union of event names.
+  const onWindowStateChange = (): void => sendWindowChromeState(win)
+  win.on('maximize', onWindowStateChange)
+  win.on('unmaximize', onWindowStateChange)
+  win.on('enter-full-screen', onWindowStateChange)
+  win.on('leave-full-screen', onWindowStateChange)
 
   win.once('ready-to-show', () => {
     win.show()
@@ -418,6 +444,34 @@ function registerIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.SECRETS_LIST_KEYS, () => {
     return secrets.listKeys()
+  })
+
+  // 5. Main-owned frameless window controls
+  ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize()
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE, () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize()
+      } else {
+        mainWindow.maximize()
+      }
+    }
+    return getWindowChromeState(mainWindow)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close()
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.WINDOW_GET_STATE, () => {
+    return getWindowChromeState(mainWindow)
   })
 }
 
