@@ -92,17 +92,31 @@ export function getBotMessage(store: AdeStore, messageId: string): BotMessage | 
   return row ? rowToBotMessage(row) : null
 }
 
-export function listBotMessages(store: AdeStore, projectId: string, limit?: number): BotMessage[] {
+/**
+ * 项目的对话记录。
+ * - limit 缺省：全部，按时间正序。
+ * - limit 给定：最新的 limit 条，按时间正序（rows 按 created_at DESC 取出后反转）。
+ * - offset 给定：从最新往前跳过 offset 条再取 limit 条——按页从新往旧翻历史用
+ *   （第 0 页是最新一页，第 1 页是再往前一页）。翻页必须用 offset，不能扩大 limit
+ *   再切片：那样新增的旧消息在数组前端，切片会重复读到最新的消息（2026-12-14 审查发现的分页错误）。
+ */
+export function listBotMessages(
+  store: AdeStore,
+  projectId: string,
+  limit?: number,
+  offset = 0
+): BotMessage[] {
   if (limit != null) {
     const safeLimit = Math.max(1, Math.floor(limit))
+    const safeOffset = Math.max(0, Math.floor(offset))
     const rows = store.db
       .prepare(
         `SELECT * FROM bot_messages
          WHERE project_id = ?
          ORDER BY created_at DESC, rowid DESC
-         LIMIT ?`
+         LIMIT ? OFFSET ?`
       )
-      .all(projectId, safeLimit) as SqlRow[]
+      .all(projectId, safeLimit, safeOffset) as SqlRow[]
     return rows.map(rowToBotMessage).reverse()
   }
 

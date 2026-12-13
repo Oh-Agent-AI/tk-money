@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
+import { dirname } from 'node:path'
 import type { CreateProjectInput, CreateSkuInput, Project, Sku } from '../../shared/contracts'
 import { writeMemoryFileSync } from '../memory/memory-file'
 import { newId, nowIso, type SqlRow } from './store-shared'
@@ -63,6 +64,29 @@ export function validateProjectDirectory(rawDir: string): string {
   return resolvedDir
 }
 
+/**
+ * 一个目录只能归一个项目管（2026-12-14 审查 P0）：两个项目共用同一目录时，
+ * 各自的 MEMORY.md 和 assets/ 会互相覆盖。Windows 路径不分大小写，比较前统一解析并转小写。
+ */
+function assertDirectoryNotShared(
+  store: AdeStore,
+  resolvedDir: string,
+  selfId: string | null
+): void {
+  const key = resolvedDir.toLowerCase()
+  for (const other of store.listProjects()) {
+    if (other.id === selfId) continue
+    const others: string[] = []
+    if (other.memoryPath) others.push(dirname(other.memoryPath))
+    if (other.assetRootDir) others.push(dirname(other.assetRootDir))
+    if (others.some((dir) => dir && resolve(dir).toLowerCase() === key)) {
+      throw new Error(
+        `项目目录已被项目「${other.name}」使用，每个项目的目录不能相同：${resolvedDir}`
+      )
+    }
+  }
+}
+
 function ensureAssetsDirectory(assetRootDir: string): void {
   if (existsSync(assetRootDir)) {
     let dirStat
@@ -116,6 +140,7 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
 
   if (requestedDir) {
     const projectDir = validateProjectDirectory(requestedDir)
+    assertDirectoryNotShared(store, projectDir, null)
     memoryPath = join(projectDir, 'MEMORY.md')
     assetRootDir = join(projectDir, 'assets')
     ensureAssetsDirectory(assetRootDir)
@@ -171,6 +196,7 @@ export function setProjectDirectory(
   }
 
   const resolvedDir = validateProjectDirectory(directory)
+  assertDirectoryNotShared(store, resolvedDir, projectId)
   const memoryPath = join(resolvedDir, 'MEMORY.md')
   const assetRootDir = join(resolvedDir, 'assets')
   ensureAssetsDirectory(assetRootDir)

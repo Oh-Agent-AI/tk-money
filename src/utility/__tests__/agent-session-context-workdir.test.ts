@@ -34,6 +34,8 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
 class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
@@ -294,4 +296,93 @@ describe('AgentSessionService guide line, resume-fallback excerpt & workDir', ()
     expect(existsSync(orphanLogDir)).toBe(false)
     expect(existsSync(userFile)).toBe(true)
   })
+
+  it('删除进行中不接受新消息，也不会重建出孤儿进程（2026-12-14 审查 P1 的启动/删除竞态）', async () => {
+    const dir = makeTempDir('agent-remove-race-')
+    const store = new AdeStore(join(dir, 'ade.sqlite'), dir)
+    store.updateAppSettings({ agentAutoName: false })
+    const drivers: DeferredExitDriver[] = []
+    const service = new AgentSessionService(store, {
+      dataDir: dir,
+      createSession: (options) => {
+        const driver = new DeferredExitDriver(options, 'native-1')
+        drivers.push(driver)
+        return driver
+      }
+    })
+    cleanups.push(() => {
+      service.closeAll()
+      store.close()
+    })
+
+    const project = store.createProject({ name: '删除竞态项目', category: '童鞋' })
+    const session = await service.open({ projectId: project.id, agentRole: 'coordinator' })
+    await service.send(session.id, '{"prompt":"t1"}')
+    expect(drivers).toHaveLength(1)
+
+    // remove 先收进程再删记录：进程退出被卡住时就是竞态窗口（管理器里还挂着这条会话）
+    const removePromise = service.remove(session.id)
+    await sleep(30)
+    // 删除进行中：send 直接拒绝，不会重建进程、不会新建驱动
+    await expect(service.send(session.id, '{"prompt":"t2"}')).rejects.toThrow('会话正在被删除')
+    expect(drivers).toHaveLength(1)
+
+    // 进程退干净，remove 完成：记录删掉，之后 send 是「会话不存在」
+    drivers[0].releaseExit()
+    await removePromise
+    expect(store.getAgentSession(session.id)).toBeNull()
+    await expect(service.send(session.id, '{"prompt":"t3"}')).rejects.toThrow('Agent session not found')
+    expect(drivers).toHaveLength(1)
+  })
 })
+
+/** start/prompt 立即完成、退出可人为卡住的驱动：用来复现删除与发送的竞态窗口 */
+class DeferredExitDriver implements AgentSessionHandle {
+  readonly capabilities = { streams: true, structuredOutput: false } as const
+  private closed = false
+  private readonly exitBarrier: Promise<void>
+  private readonly release: () => void
+
+  constructor(
+    private readonly driverOptions: SessionDriverOptions,
+    private readonly nativeId: string
+  ) {
+    let release: () => void = () => undefined
+    this.exitBarrier = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.release = release
+  }
+
+  releaseExit(): void {
+    this.release()
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  get sessionId(): string {
+    return this.nativeId
+  }
+
+  async start(): Promise<{ sessionId: string; modelUsed?: string | null }> {
+    return { sessionId: this.nativeId, modelUsed: null }
+  }
+
+  async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+    void text
+    this.driverOptions.onEvent?.({ type: 'text', text: 'ok' })
+    this.driverOptions.onEvent?.({ type: 'turn-end', stopReason: 'end_turn' })
+    void options
+    return { stopReason: 'end_turn', text: 'ok' }
+  }
+
+  close(): void {
+    this.closed = true
+  }
+
+  async waitForExit(): Promise<void> {
+    return this.exitBarrier
+  }
+}

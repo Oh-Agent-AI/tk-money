@@ -19,6 +19,9 @@ export type MemoryMarkdownProject = Pick<
 export const MEMORY_FILE_HEADER_COMMENT =
   '<!-- 由 tk-money 根据「记忆」列表生成。手动修改不会同步回应用，请在应用的 Bot 设置里增删。 -->'
 
+/** 目录里已有一份不是 tk-money 生成的 MEMORY.md 时（2026-12-14 审查 P0）：不覆盖，报这个原因 */
+export const MEMORY_FILE_OWNERSHIP_NOTE = '目录里已有一份不是 tk-money 生成的 MEMORY.md，没有覆盖'
+
 /** 进程内记录：projectId -> 上一次写入 MEMORY.md 失败的原因（成功时清掉） */
 const lastMemoryFileErrors = new Map<string, string>()
 
@@ -34,6 +37,23 @@ function formatWriteError(err: unknown): string {
 
 function makeTempMemoryPath(dir: string): string {
   return join(dir, `.MEMORY.md.${process.pid}.${randomUUID()}.tmp`)
+}
+
+/** 旧版 tk-money 在创建项目时写入的模板标题（没有生成头注释，但确实是 tk-money 生成的） */
+const LEGACY_MEMORY_TITLE_RE = /^# .+ — 项目记忆 \(MEMORY\.md\)/
+
+/**
+ * 目录里已有的 MEMORY.md 必须是 tk-money 自己生成的才允许覆盖：
+ * 现版本认开头的生成头注释；升级前的旧模板（首行是「# … — 项目记忆 (MEMORY.md)」）也算自家文件。
+ * 手改过内容但保留头注释的照旧覆盖（手改本来就不保留，spec §6.2）；
+ * 用户自己的同名文件（代码仓库、别的工具的记忆文件）一律不碰。
+ */
+function assertOwnedByTkMoney(existing: string, memoryPath: string): void {
+  const firstLine = existing.split(/\r?\n/, 1)[0] ?? ''
+  if (existing.startsWith(MEMORY_FILE_HEADER_COMMENT) || LEGACY_MEMORY_TITLE_RE.test(firstLine)) {
+    return
+  }
+  throw new Error(`${MEMORY_FILE_OWNERSHIP_NOTE}：${memoryPath}。请更换项目目录，或手动处理后重试`)
 }
 
 /**
@@ -98,6 +118,8 @@ export function writeMemoryFileSync(store: AdeStore, projectId: string): MemoryF
         lastMemoryFileErrors.delete(projectId)
         return { changed: false, error: null }
       }
+      // 只覆盖自己生成的文件；CEO 选的目录里可能有他自己的 MEMORY.md（2026-12-14 审查 P0）
+      assertOwnedByTkMoney(existing, memoryPath)
     }
 
     tempPath = makeTempMemoryPath(dir)
@@ -124,13 +146,36 @@ export function writeMemoryFileSync(store: AdeStore, projectId: string): MemoryF
 }
 
 /**
- * 异步导出项目的 MEMORY.md：
+ * 异步导出项目的 MEMORY.md（按项目串行执行，见 exportQueues）：
  * - memoryPath 为空时直接返回 `{ changed: false, error: null }`；
  * - 内容与现有文件一致时不落盘（`changed: false`）；
+ * - 现有文件不是 tk-money 生成的（没有生成头注释）时不覆盖，报原因；
  * - 变化时先写临时文件再改名，不重建已丢失的项目目录；
  * - 写失败不抛错，记录原因供 memoryFileError 读取；成功后清除之前记录的原因。
  */
 export async function writeMemoryFile(
+  store: AdeStore,
+  projectId: string
+): Promise<MemoryFileWriteResult> {
+  // 同一个项目的导出按调用顺序串行（2026-12-14 审查 P1）：异步写入先读库再落盘，
+  // 连续两次写入若并发，旧快照可能最后完成，把新内容盖掉。串行后最后一次写一定基于最新的库。
+  const previous = exportQueues.get(projectId) ?? Promise.resolve()
+  const result = previous.then(() => writeMemoryFileInner(store, projectId))
+  const tail = result.then(
+    () => undefined,
+    () => undefined
+  )
+  exportQueues.set(projectId, tail)
+  void tail.then(() => {
+    if (exportQueues.get(projectId) === tail) exportQueues.delete(projectId)
+  })
+  return result
+}
+
+/** projectId → 该项目上一次排队的导出；导出按调用顺序串行执行 */
+const exportQueues = new Map<string, Promise<void>>()
+
+async function writeMemoryFileInner(
   store: AdeStore,
   projectId: string
 ): Promise<MemoryFileWriteResult> {
@@ -163,6 +208,8 @@ export async function writeMemoryFile(
         lastMemoryFileErrors.delete(projectId)
         return { changed: false, error: null }
       }
+      // 只覆盖自己生成的文件；CEO 选的目录里可能有他自己的 MEMORY.md（2026-12-14 审查 P0）
+      assertOwnedByTkMoney(existing, memoryPath)
     } catch (readErr) {
       const code = (readErr as NodeJS.ErrnoException)?.code
       if (code !== 'ENOENT') {

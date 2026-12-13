@@ -200,7 +200,10 @@ export class AgentSessionService {
     private readonly store: AdeStore,
     private readonly options: AgentSessionServiceOptions
   ) {
-    this.manager = new DshSessionManager(options.idleTimeoutMs ?? 10 * 60_000)
+    this.manager = new DshSessionManager(options.idleTimeoutMs ?? 10 * 60_000, Date.now, (sessionId) =>
+      // 回合进行中、起名旁路中、有权限请求没答的会话都不闲收（2026-12-14 审查 P1）
+      this.hasActiveUserTurn(sessionId) || this.bypassTurns.has(sessionId) || this.hasPendingPermission(sessionId)
+    )
     this.now = options.now ?? Date.now
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
     // 进程不会跨应用重启存活：上次留下的 active 记录没有进程对应，启动时统一关掉
@@ -274,6 +277,9 @@ export class AgentSessionService {
    * 删除一条会话：进程收掉，会话和它的对话记录一起从库里移除，日志目录也清掉（绝不动项目目录）。
    * 回合进行中不删（缓冲里还有没落库的内容）：先结束会话再删。
    */
+  /** 正在删除的会话：删除要收进程、删目录，中途不能再往里发消息或重建进程 */
+  private readonly removing = new Set<string>()
+
   async remove(sessionId: string): Promise<void> {
     const record = this.store.getAgentSession(sessionId)
     if (!record) {
@@ -283,18 +289,23 @@ export class AgentSessionService {
       throw new Error('这条会话还在回合中：先结束会话，再删除')
     }
     // 先等进程退出再删日志目录：没退干净时 Windows 上删不掉
-    await this.closeAndWait(sessionId)
-    this.namedInRun.delete(sessionId)
-    this.store.deleteAgentSession(sessionId)
+    this.removing.add(sessionId)
     try {
-      rmSync(join(this.options.dataDir, 'agent-sessions', sessionId), {
-        recursive: true,
-        force: true,
-        maxRetries: 5,
-        retryDelay: 200
-      })
-    } catch {
-      // 仍被占用就留着：下次启动时按「记录已不在」补删
+      await this.closeAndWait(sessionId)
+      this.namedInRun.delete(sessionId)
+      this.store.deleteAgentSession(sessionId)
+      try {
+        rmSync(join(this.options.dataDir, 'agent-sessions', sessionId), {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 200
+        })
+      } catch {
+        // 目录删不掉（Windows 上进程还没退干净）留给启动时补删；记录已经删了，不影响列表
+      }
+    } finally {
+      this.removing.delete(sessionId)
     }
   }
 
@@ -381,6 +392,14 @@ export class AgentSessionService {
     return (this.pendingUserTurns.get(sessionId) ?? 0) > 0
   }
 
+  /** 这条会话还有权限请求没答（面板会话的工具审批卡挂着） */
+  private hasPendingPermission(sessionId: string): boolean {
+    for (const key of this.permissionResolvers.keys()) {
+      if (key.startsWith(`${sessionId}:`)) return true
+    }
+    return false
+  }
+
   private incrementPendingUserTurns(sessionId: string): void {
     this.pendingUserTurns.set(sessionId, (this.pendingUserTurns.get(sessionId) ?? 0) + 1)
   }
@@ -406,6 +425,10 @@ export class AgentSessionService {
     const record = this.store.getAgentSession(sessionId)
     if (!record) {
       throw new Error(`Agent session not found: ${sessionId}`)
+    }
+    // 删除进行中（收进程、删目录）不能往里发：进程可能被重建出来变成没人管的孤儿
+    if (this.removing.has(sessionId)) {
+      throw new Error('会话正在被删除，不能继续发送')
     }
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
@@ -557,12 +580,12 @@ export class AgentSessionService {
     this.bypassTurns.add(sessionId)
     const controller = new AbortController()
     let timer: NodeJS.Timeout | null = null
+    const promptPromise = session.prompt(promptText, {
+      timeoutMs: this.autoNameTimeoutMs,
+      signal: controller.signal
+    })
+    promptPromise.catch(() => undefined)
     try {
-      const promptPromise = session.prompt(promptText, {
-        timeoutMs: this.autoNameTimeoutMs,
-        signal: controller.signal
-      })
-      promptPromise.catch(() => undefined)
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort(new Error('Auto-naming timed out'))
@@ -573,6 +596,14 @@ export class AgentSessionService {
       const result = await Promise.race([promptPromise, timeoutPromise])
       return result.text
     } catch {
+      // 旁路请求超时或失败：signal 已触发驱动的取消（interrupt / session/cancel），
+      // 但要等底层回合真的收尾才返回，下一条真实发送不能撞上驱动的 busy。
+      // 宽限就用同一个超时值：超时不放宽的原则不变（spec §14 的风险表）
+      const grace = new Promise((resolve) => {
+        const graceTimer = setTimeout(resolve, this.autoNameTimeoutMs)
+        graceTimer.unref()
+      })
+      await Promise.race([promptPromise.catch(() => undefined), grace])
       return null
     } finally {
       if (timer) clearTimeout(timer)
@@ -676,6 +707,10 @@ export class AgentSessionService {
     effort: string | null = record.effort
   ): Promise<AgentSessionHandle> {
     return this.manager.acquire(record.id, async () => {
+      // 删除进行中不再重建进程：进程会变成没人管的孤儿（2026-12-14 审查 P1 的启动/删除竞态）
+      if (this.removing.has(record.id)) {
+        throw new Error('会话正在被删除，不能继续发送')
+      }
       const current = this.store.getAgentSession(record.id) ?? record
       const logDir = join(this.options.dataDir, 'agent-sessions', current.id)
       mkdirSync(logDir, { recursive: true })

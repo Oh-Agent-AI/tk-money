@@ -6,12 +6,15 @@ import type { ProjectMemoryEntry } from '../../shared/contracts'
 import { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
 import {
+  MEMORY_FILE_HEADER_COMMENT,
   memoryFileError,
   regenerateMemoryFiles,
   renderMemoryMarkdown,
-  writeMemoryFile
+  writeMemoryFile,
+  writeMemoryFileSync
 } from '../memory/memory-file'
 import { memoryEntryDate } from '../memory/prompt-memory'
+import { memoryOverview } from '../memory/memory-overview'
 
 const tempDirs: string[] = []
 
@@ -132,13 +135,19 @@ describe('MEMORY.md 生成与导出（spec §6.2）', () => {
       expect(second).toEqual({ changed: false, error: null })
       expect(statSync(project.memoryPath).mtimeMs).toBe(mtimeBefore)
 
-      // 模拟用户手动改写 MEMORY.md，再次导出时按列表重写覆盖
-      writeFileSync(project.memoryPath, '# 手动乱改的内容\n', 'utf-8')
+      // 模拟用户手动改写 MEMORY.md（头注释还在），再次导出时按列表重写覆盖
+      writeFileSync(project.memoryPath, `${MEMORY_FILE_HEADER_COMMENT}\n# 手动乱改的内容\n`, 'utf-8')
       const third = await writeMemoryFile(store, project.id)
       expect(third).toEqual({ changed: true, error: null })
       const content = readFileSync(project.memoryPath, 'utf-8')
       expect(content).toContain('- （2026-12-10）首图避免纯白底')
       expect(content).not.toContain('手动乱改的内容')
+
+      // 手改时连头注释一起删掉就无法和外来文件区分：按外来文件处理，拒绝覆盖（审查 P0 的边界）
+      writeFileSync(project.memoryPath, '# 手动乱改且没有头注释\n', 'utf-8')
+      const refusedHandEdit = await writeMemoryFile(store, project.id)
+      expect(refusedHandEdit.changed).toBe(false)
+      expect(refusedHandEdit.error).toContain('不是 tk-money 生成的 MEMORY.md')
     } finally {
       store.close()
     }
@@ -177,6 +186,43 @@ describe('MEMORY.md 生成与导出（spec §6.2）', () => {
       expect(recovered).toEqual({ changed: true, error: null })
       expect(memoryFileError(project.id)).toBeNull()
       expect(readFileSync(project.memoryPath, 'utf-8')).toContain('只在晚间黄金档发布')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('目录里已有不是 tk-money 生成的 MEMORY.md 时不覆盖并报原因（2026-12-14 审查 P0）', async () => {
+    const dataDir = makeTempDir()
+    const customDir = makeTempDir()
+    const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
+    try {
+      const foreign = '我自己的笔记，别的工具写的，别动'
+      writeFileSync(join(customDir, 'MEMORY.md'), foreign, 'utf-8')
+      const project = store.createProject({ name: '外来文件项目', category: '童鞋', projectDir: customDir })
+      // 创建项目时不覆盖外来文件
+      expect(readFileSync(project.memoryPath, 'utf-8')).toBe(foreign)
+
+      // 有记忆要导出：拒绝覆盖，原因记录并经 overview 露出
+      store.createProjectMemory({ projectId: project.id, content: '一条 CEO 记忆', source: 'ceo' })
+      const refused = await writeMemoryFile(store, project.id)
+      expect(refused.changed).toBe(false)
+      expect(refused.error).toContain('不是 tk-money 生成的 MEMORY.md')
+      expect(refused.error).toContain(project.memoryPath)
+      expect(readFileSync(project.memoryPath, 'utf-8')).toBe(foreign)
+      expect(memoryFileError(project.id)).toBe(refused.error)
+      expect(memoryOverview(store, project.id).memoryFileError).toBe(refused.error)
+
+      // 同步写法同样拒绝
+      writeMemoryFileSync(store, project.id)
+      expect(readFileSync(project.memoryPath, 'utf-8')).toBe(foreign)
+
+      // 文件换成 tk-money 自己生成的（有头注释）后照常重写；手改内容不保留
+      writeFileSync(project.memoryPath, `${MEMORY_FILE_HEADER_COMMENT}\n手改的旧内容`, 'utf-8')
+      const rewritten = await writeMemoryFile(store, project.id)
+      expect(rewritten.changed).toBe(true)
+      expect(readFileSync(project.memoryPath, 'utf-8')).toContain('一条 CEO 记忆')
+      expect(readFileSync(project.memoryPath, 'utf-8')).not.toContain('手改的旧内容')
+      expect(memoryFileError(project.id)).toBeNull()
     } finally {
       store.close()
     }

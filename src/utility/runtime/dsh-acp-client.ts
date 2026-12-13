@@ -835,7 +835,11 @@ export class DshAcpSession {
 
     const controller = new AbortController()
     this.cancelPrompt = () => controller.abort(createAbortError('DSH ACP prompt cancelled'))
-    const onAbort = (): void => this.cancelPrompt?.()
+    // 外部 signal 取消要连 session/cancel 一起发（2026-12-14 审查 P1）：只本地中止的话，
+    // Agent 那边的回合还在跑，下一条真实消息会撞上驱动的 busy
+    const onAbort = (): void => {
+      void this.cancel()
+    }
     options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       void this.cancel()

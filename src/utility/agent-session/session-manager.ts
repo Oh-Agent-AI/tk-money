@@ -24,7 +24,9 @@ export class DshSessionManager {
 
   constructor(
     private readonly idleTimeoutMs = 10 * 60_000,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    /** 返回 true 的 key 不闲收（2026-12-14 审查 P1）：回合进行中、等审批、起名旁路中的会话不能被收走 */
+    private readonly isBusy: (key: string) => boolean = () => false
   ) {}
 
   /**
@@ -108,6 +110,11 @@ export class DshSessionManager {
     const timer = setTimeout(() => {
       const entry = this.entries.get(key)
       if (!entry) return
+      // 忙的会话（回合进行中、等审批、旁路中）不收：刷新计时器，等下一个周期再看
+      if (this.isBusy(key)) {
+        entry.timer.refresh()
+        return
+      }
       this.entries.delete(key)
       entry.session.close()
     }, this.idleTimeoutMs)

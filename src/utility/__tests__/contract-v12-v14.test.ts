@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -411,6 +411,26 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
       })
       expect(renameRes.ok).toBe(false)
       expect(renameRes.error).toContain('not found')
+
+      // 并发两次新增（2026-12-14 审查 P1）：导出按项目串行，MEMORY.md 必须两条都有，
+      // 不能让旧快照最后落盘把新内容盖掉
+      const [conc1, conc2] = await Promise.all([
+        runtime.handleRequest({
+          id: '9',
+          method: IPC_CHANNELS.MEMORY_ADD,
+          params: { projectId: created.id, content: '并发记忆甲' }
+        }),
+        runtime.handleRequest({
+          id: '10',
+          method: IPC_CHANNELS.MEMORY_ADD,
+          params: { projectId: created.id, content: '并发记忆乙' }
+        })
+      ])
+      expect(conc1.ok).toBe(true)
+      expect(conc2.ok).toBe(true)
+      const concFile = readFileSync((setDir.project.memoryPath), 'utf-8')
+      expect(concFile).toContain('并发记忆甲')
+      expect(concFile).toContain('并发记忆乙')
     } finally {
       runtime.store.close()
     }

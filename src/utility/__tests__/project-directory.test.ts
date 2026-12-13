@@ -143,6 +143,46 @@ describe('项目目录创建与更换（spec §9.1、§9.3）', () => {
     }
   })
 
+  it('一个目录只能归一个项目管：创建与更换都拒绝（大小写不敏感，2026-12-14 审查 P0）', () => {
+    const dataDir = makeTempDir()
+    const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
+    try {
+      const shared = makeTempDir()
+      const first = store.createProject({ name: '先来的项目', category: '童鞋', projectDir: shared })
+      expect(first.projectDir).toBe(resolve(shared))
+
+      // 同一路径再建一个：拒绝
+      expect(() =>
+        store.createProject({ name: '后来的项目', category: '童鞋', projectDir: shared })
+      ).toThrow(/已被项目「先来的项目」使用/)
+
+      // Windows 路径不分大小写：换成另一种写法也要拒（本机盘符已是大写时跳过这个变体）
+      const resolved = resolve(shared)
+      const altCase =
+        resolved.charAt(0) === resolved.charAt(0).toLowerCase()
+          ? resolved.charAt(0).toUpperCase() + resolved.slice(1)
+          : resolved
+      if (altCase !== resolved) {
+        expect(() =>
+          store.createProject({ name: '换个写法的项目', category: '童鞋', projectDir: altCase })
+        ).toThrow(/已被项目「先来的项目」使用/)
+      }
+
+      // 已有项目更换到别人的目录：拒绝
+      const second = store.createProject({ name: '另一个项目', category: '童鞋' })
+      expect(() => store.setProjectDirectory(second.id, shared)).toThrow(
+        /已被项目「先来的项目」使用/
+      )
+
+      // 自己重新指回自己的目录（路径写法不变）允许
+      expect(store.setProjectDirectory(first.id, shared).projectDir).toBe(resolved)
+      // 数据库没有留下被拒绝的项目
+      expect(store.listProjects()).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
   it('setProjectDirectory 更新字段、建目录并重写 MEMORY.md，但不搬动旧目录文件', () => {
     const dataDir = makeTempDir()
     const newDir = join(makeTempDir(), 'switched-dir')

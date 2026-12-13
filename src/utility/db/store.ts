@@ -623,8 +623,8 @@ export class AdeStore {
     return getBotMessage(this, messageId)
   }
 
-  listBotMessages(projectId: string, limit?: number): BotMessage[] {
-    return listBotMessages(this, projectId, limit)
+  listBotMessages(projectId: string, limit?: number, offset = 0): BotMessage[] {
+    return listBotMessages(this, projectId, limit, offset)
   }
 
   getLatestBotMessage(projectId: string): BotMessage | null {

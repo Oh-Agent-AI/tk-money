@@ -95,6 +95,54 @@ describe('第一回合的原文摘录（spec 5.3）', () => {
     ).toBe(true)
   })
 
+  it('跨页翻历史：超过一页（50 条）时摘录无重复、无遗漏、顺序正确（2026-12-14 审查 P0）', () => {
+    // 每条 5 + 85 = 90 字：预算 8000 能带 88 条（88×90=7920，第 89 条超），跨两页
+    for (let i = 1; i <= 120; i++) {
+      seedMessage(`M${String(i).padStart(3, '0')}：${'内'.repeat(85)}`)
+    }
+    const ctx = buildConversationContext(store, projectId, { recent: 'excerpt' })
+    const texts = ctx.recentMessages.map((m) => m.text)
+    // 无重复：旧的切片式分页会把最新一页反复读进来
+    expect(new Set(texts).size).toBe(texts.length)
+    expect(texts).toHaveLength(88)
+    expect(ctx.recentOmittedEarlier).toBe(true)
+    // 时间正序：最早带上的是 M033，最新的是 M120
+    expect(texts[0]).toContain('M033：')
+    expect(texts[texts.length - 1]).toContain('M120：')
+    // 中间断点正好落在页边界两侧，两页的内容都在
+    expect(texts.some((t) => t.startsWith('M081：'))).toBe(true)
+    expect(texts.some((t) => t.startsWith('M050：'))).toBe(true)
+  })
+
+  it('window 模式跨页：固定最近 20 条对话，无重复（2026-12-14 审查 P0）', () => {
+    for (let i = 1; i <= 70; i++) seedMessage(`第${i}条消息`)
+    seedSummary('上一段摘要', 'Codex · gpt-5.5')
+    const ctx = buildConversationContext(store, projectId)
+    expect(ctx.recentMessages).toHaveLength(20)
+    const texts = ctx.recentMessages.map((m) => m.text)
+    expect(new Set(texts).size).toBe(20)
+    // 最新的摘要在 20 条之外要补足：跳过摘要行后是 51–70
+    expect(texts[0]).toBe('第51条消息')
+    expect(texts[19]).toBe('第70条消息')
+  })
+
+  it('摘要查找跨页：失败摘要不算，更深处的成功摘要才算（2026-12-14 审查 P0）', () => {
+    for (let i = 1; i <= 40; i++) seedMessage(`早期对话${i}`)
+    seedSummary('旧的摘要：定了预算与投放地区', 'DSH · deepseek')
+    for (let i = 41; i <= 95; i++) seedMessage(`中期对话${i}`)
+    seedSummary('这一段没有生成摘要（超时 30 秒）', null)
+    for (let i = 96; i <= 110; i++) seedMessage(`近期对话${i}`)
+    const ctx = buildConversationContext(store, projectId, { recent: 'excerpt' })
+    // 成功摘要在从最新数的第 72 位，超出第一页（50 条）
+    expect(ctx.previousSummary).toBe('旧的摘要：定了预算与投放地区')
+    // 摘要行不进摘录：两条 summary 之外的全部对话都装得下预算，一条不少
+    expect(ctx.recentMessages).toHaveLength(110)
+    expect(new Set(ctx.recentMessages.map((m) => m.text)).size).toBe(110)
+    expect(ctx.recentOmittedEarlier).toBe(false)
+    expect(ctx.recentMessages[0].text).toBe('早期对话1')
+    expect(ctx.recentMessages.some((m) => m.text.includes('摘要'))).toBe(false)
+  })
+
   it('summary 行不算在摘录里；最近一条成功的摘要单独带，前缀写明仅供参考', () => {
     seedMessage('更早的一条')
     seedSummary('这一段没有生成摘要（超时 30 秒）', null)

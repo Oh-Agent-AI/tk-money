@@ -14,7 +14,7 @@ import type {
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { scoreKeyResults } from '../okr/scoring'
-import { memoryEntryDate, selectMemoryForPrompt } from '../memory/prompt-memory'
+import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 
 // ==================== 对话上下文装配（spec §6.4 / §5.1 / §5.3 / §6.2） ====================
 //
@@ -91,84 +91,79 @@ interface RecentExcerpt {
 /**
  * 第一回合的原文摘录（spec 5.3 / 5.4）：取最近的对话，至少 20 条，合计不超过 8000 字；
  * 20 条没用完预算就继续往前取。系统发出的卡片和报告照旧算在内，summary 行除外。
- * 摘要行同时用来找出「最近一条成功的摘要」，新会话的第一回合在摘录之外单独带上。
+ * 按固定页宽从新往旧翻页（listBotMessages 的 offset），不用扩大 limit 再切片：
+ * 那样新增的旧消息在数组前端，切片会一直重复读到最新的消息。
  */
 function collectRecentExcerpt(store: AdeStore, projectId: string): RecentExcerpt {
   const messages: Array<{ role: BotMessage['role']; text: string }> = []
   let totalChars = 0
   let scanned = 0
   let omittedEarlier = false
-  let previousSummary: string | null = null
 
-  // listBotMessages 带 limit 返回按时间正序的最近 limit 行；从新到旧扫，每次多看一页
   while (true) {
-    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
-    const fresh = page.slice(scanned)
-    if (fresh.length === 0) break
-    let budgetExhausted = false
-    for (let i = fresh.length - 1; i >= 0; i--) {
-      const message = fresh[i]
-      // 摘要行（成功与失败都在内）不进摘录；从新到旧第一个 generatedBy 非空的就是最新一条成功摘要
-      if (message.kind === 'summary') {
-        if (previousSummary === null && message.generatedBy) {
-          previousSummary = message.text.trim() || null
-        }
-        continue
-      }
+    const page = store.listBotMessages(projectId, EXCERPT_PAGE_SIZE, scanned)
+    if (page.length === 0) break
+    for (let i = page.length - 1; i >= 0; i--) {
+      const message = page[i]
+      // 摘要行不是对话，不进摘录
+      if (message.kind === 'summary') continue
       const text = truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
       // 前 20 条必带（每条已截到 300 字，最多 6000 字）；之后只在预算装得下时再往前取
       if (messages.length >= EXCERPT_MIN_COUNT && totalChars + text.length > EXCERPT_TOTAL_CHARS) {
         // 这一条都没带上，更早的更不会带：写明有省略
         omittedEarlier = true
-        budgetExhausted = true
         break
       }
       messages.push({ role: message.role, text })
       totalChars += text.length
     }
-    if (budgetExhausted) break
-    scanned += fresh.length
+    scanned += page.length
+    if (omittedEarlier || page.length < EXCERPT_PAGE_SIZE) break
   }
 
-  // 摘要在摘录预算之外也要找到：最近的对话装不下预算时继续往前只找摘要行
-  while (previousSummary === null) {
-    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
-    const fresh = page.slice(scanned)
-    if (fresh.length === 0) break
-    for (let i = fresh.length - 1; i >= 0; i--) {
-      const message = fresh[i]
-      if (message.kind === 'summary' && message.generatedBy) {
-        previousSummary = message.text.trim() || null
-        break
-      }
-    }
-    scanned += fresh.length
-  }
+  // 摘要在摘录预算之外也要找到：从最新往旧找第一条成功生成的摘要（spec 5.4）
+  const previousSummary = findLatestSuccessfulSummary(store, projectId)
 
   messages.reverse()
   return { messages, omittedEarlier, previousSummary }
 }
 
+/** 从最新的往前找第一条由 Agent 成功生成的摘要；找不到返回 null */
+function findLatestSuccessfulSummary(store: AdeStore, projectId: string): string | null {
+  let scanned = 0
+  while (true) {
+    const page = store.listBotMessages(projectId, EXCERPT_PAGE_SIZE, scanned)
+    if (page.length === 0) return null
+    for (let i = page.length - 1; i >= 0; i--) {
+      const message = page[i]
+      if (message.kind === 'summary' && message.generatedBy) {
+        return message.text.trim() || null
+      }
+    }
+    scanned += page.length
+  }
+}
+
 /**
  * 一次性调用的最近对话（不变）：最近 20 条对话，每条截到 300 字。
- * 摘要行（spec 5.4）不是对话，跳过后往前补足 20 条。
+ * 摘要行（spec 5.4）不是对话，跳过后往前补足。
+ * 同样按固定页宽从新往旧翻页，不扩大 limit 再切片（见 collectRecentExcerpt）。
  */
 function collectRecentWindow(store: AdeStore, projectId: string) {
   const messages: ConversationContext['recentMessages'] = []
   let scanned = 0
   while (messages.length < RECENT_MESSAGE_COUNT) {
-    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
-    const fresh = page.slice(scanned)
-    if (fresh.length === 0) break
-    for (let i = fresh.length - 1; i >= 0 && messages.length < RECENT_MESSAGE_COUNT; i--) {
-      const message = fresh[i]
+    const page = store.listBotMessages(projectId, EXCERPT_PAGE_SIZE, scanned)
+    if (page.length === 0) break
+    for (let i = page.length - 1; i >= 0 && messages.length < RECENT_MESSAGE_COUNT; i--) {
+      const message = page[i]
       if (message.kind === 'summary') continue
       messages.push({
         role: message.role,
         text: truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
       })
     }
-    scanned += fresh.length
+    scanned += page.length
   }
   return messages.reverse()
 }
@@ -338,17 +333,8 @@ export function renderContextAsText(ctx: ConversationContext): string {
     }`
   )
 
-  // 项目记忆每回合都带（spec 6.2）：一条一行，标来源和日期，标题写明是 CEO 交代和复盘确认的事
-  const memoryInPrompt = ctx.memory.filter((entry) => entry.inPrompt)
-  lines.push('【CEO 交代和复盘确认的事】')
-  if (memoryInPrompt.length > 0) {
-    for (const entry of memoryInPrompt) {
-      const sourceLabel = entry.source === 'ceo' ? 'CEO 交代' : '复盘经验'
-      lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
-    }
-  } else {
-    lines.push('（暂无）')
-  }
+  // 项目记忆每回合都带（spec 6.2）：渲染与制定计划共用同一段（renderMemoryPromptSection）
+  lines.push(renderMemoryPromptSection(ctx.memory))
 
   // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
   if (ctx.previousSummary) {

@@ -21,6 +21,7 @@ import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { isExecutorSupported } from '../executor/task-executor'
+import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 
 export interface CoordinatorPlanResult {
@@ -610,6 +611,10 @@ export async function previewPlanWithRuntime(
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
+    // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
+    // 计划是另一次模型调用，常驻会话的上下文在换会话、切 Agent、一次性 CLI 之后都保证不了，
+    // CEO 交代的事必须每次明确带上。
+    renderMemoryPromptSection(selectMemoryForPrompt(store.listProjectMemory(projectId))),
     `允许的活跃账号列表：${JSON.stringify(
       activeScopedAccounts.map((a) => ({
         id: a.id,

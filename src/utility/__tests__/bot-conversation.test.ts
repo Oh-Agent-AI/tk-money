@@ -28,6 +28,7 @@ import {
   renderContextAsText
 } from '../bot/context'
 import { createBotRuntime } from '../bot/runtime'
+import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
@@ -891,6 +892,88 @@ describe('working style enters the CLI planner prompt after the hard constraints
           malformed
         )
       ).rejects.toThrow('Agent 返回的计划格式不合法')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('injects project memory into the planner prompt with the same section as the chat prompt (2026-12-14 review P1)', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store, { withAccount: false })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      store.createProjectMemory({
+        projectId,
+        content: '口播一律用真人声，不用 AI 声音',
+        source: 'ceo',
+        createdAt: '2026-12-14T10:00:00.000Z'
+      })
+      store.createProjectMemory({
+        projectId,
+        content: '完播率优先于点赞数',
+        source: 'retro',
+        createdAt: '2026-12-14T09:00:00.000Z'
+      })
+      // 超出提示词上限的旧条目不进计划
+      for (let i = 1; i <= 40; i++) {
+        store.createProjectMemory({
+          projectId,
+          content: `旧经验${i}`,
+          source: 'retro',
+          createdAt: `2026-12-01T00:00:${String(i % 60).padStart(2, '0')}.000Z`
+        })
+      }
+
+      const prompts: string[] = []
+      const fake: typeof runStructuredCli = async (req) => {
+        prompts.push(req.prompt)
+        return {
+          data: req.zodSchema.parse({
+            summary: 'fake 计划',
+            items: [
+              {
+                key: 'research_1',
+                title: '竞品拆解',
+                deliverable: '拆解报告',
+                description: '拆一条竞品',
+                taskType: 'research',
+                agentRole: 'research',
+                accountTrackId: null,
+                skuId: null,
+                skills: [],
+                estimatedCostUsd: 0,
+                requiresHumanConfirm: false,
+                humanConfirmNote: null,
+                dependsOnKey: null
+              }
+            ]
+          }),
+          rawOutput: '',
+          modelUsed: 'gpt-5.5',
+          durationMs: 1
+        }
+      }
+      await previewPlanWithRuntime(store, MOCK_SKILLS, projectId, '安排下周内容', undefined, tempDir, fake)
+      expect(prompts).toHaveLength(1)
+      const prompt = prompts[0]
+      // 与对话提示词同一段记忆渲染
+      expect(prompt).toContain('【CEO 交代和复盘确认的事】')
+      expect(prompt).toContain('- （CEO 交代，')
+      expect(prompt).toContain('口播一律用真人声，不用 AI 声音')
+      expect(prompt).toContain('- （复盘经验，')
+      // 位置：硬约束与工作方式之后，允许账号列表之前
+      const memoryIdx = prompt.indexOf('【CEO 交代和复盘确认的事】')
+      expect(memoryIdx).toBeGreaterThan(prompt.indexOf('【硬约束】'))
+      expect(memoryIdx).toBeLessThan(prompt.indexOf('允许的活跃账号列表'))
+      // 记忆这一段在对话与计划里逐字相同：都用 renderMemoryPromptSection 独立渲染比对
+      const chatText = renderContextAsText(
+        buildConversationContext(store, projectId, { recent: 'none' })
+      )
+      const memoryBlock = renderMemoryPromptSection(
+        selectMemoryForPrompt(store.listProjectMemory(projectId))
+      )
+      expect(prompt).toContain(memoryBlock)
+      expect(chatText).toContain(memoryBlock)
     } finally {
       store.close()
     }

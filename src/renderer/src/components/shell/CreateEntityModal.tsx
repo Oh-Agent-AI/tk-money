@@ -141,8 +141,9 @@ export function CreateEntityModal() {
         setProjDir('')
         openCreateModal(null)
       } else {
-        // createProject 失败时把原因记进了全局 error，取来显示在本表单里
-        setProjDirError(useAdeStore.getState().error ?? '创建项目失败')
+        // createProject 失败时把原因记进了全局 error，取来显示在本表单里（剥掉 IPC 的包装层，同其他面板）
+        const raw = useAdeStore.getState().error ?? '创建项目失败'
+        setProjDirError(raw.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, ''))
       }
     } finally {
       setSubmitting(false)
