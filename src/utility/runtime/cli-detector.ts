@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -206,12 +206,16 @@ export function resolveWindowsNpmShim(shimPath: string): ResolvedCommand | null 
   return null
 }
 
-function getSearchDirs(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[] {
+function pathEnvDirs(): string[] {
   const pathEnv = process.env.PATH ?? process.env.Path ?? ''
-  const rawDirs = pathEnv
+  return pathEnv
     .split(delimiter)
     .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1'))
     .filter(Boolean)
+}
+
+function getSearchDirs(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[] {
+  const rawDirs = pathEnvDirs()
 
   if (process.platform === 'win32') {
     if (id !== 'cli_agy' && process.env.APPDATA) {
@@ -228,7 +232,106 @@ function getSearchDirs(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[
       unique.push(dir)
     }
   }
-  return unique
+    return unique
+}
+
+// ==================== 脚本型 CLI 用哪个 Node 启动 ====================
+//
+// npm 的 .cmd shim 解析后是「Node + 脚本」。在 Electron 里 process.execPath 是 electron.exe：
+// 它没有控制台，脚本再拉起的原生子进程（codex.js → codex.exe）拿不到可继承的控制台，
+// 只能自己新开一个——系统默认终端是 Windows Terminal 时，那就是一个弹出来的窗口。
+// 和 shim 在终端里的行为一致：先找 shim 同目录的 node.exe，再按 PATH 找。
+// 版本比 Electron 自带的 Node 旧的不用；一个都找不到就保持原样。
+
+export interface ScriptHostProbe {
+  platform: NodeJS.Platform
+  /** Electron 的进程里为 true；普通 Node 下 process.execPath 本身就是带控制台的 node */
+  electron: boolean
+  execPath: string
+  /** Electron 自带 Node 的主版本号 */
+  nodeMajor: number
+  pathDirs: string[]
+  isFile: (filePath: string) => boolean
+  /** 跑一次 node --version，拿不到返回 null */
+  nodeVersion: (nodePath: string) => Promise<string | null>
+}
+
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => resolve(p).toLowerCase()
+  return norm(a) === norm(b)
+}
+
+function majorOf(version: string): number | null {
+  const match = /^v(\d+)\./.exec(version.trim())
+  return match ? Number(match[1]) : null
+}
+
+export async function pickScriptHost(
+  scriptDir: string,
+  probe: ScriptHostProbe
+): Promise<string | null> {
+  const seen = new Set<string>()
+  const candidates = [
+    join(scriptDir, 'node.exe'),
+    ...probe.pathDirs.map((dir) => join(dir, 'node.exe'))
+  ]
+  for (const candidate of candidates) {
+    const key = resolve(candidate).toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    if (samePath(candidate, probe.execPath) || !probe.isFile(candidate)) continue
+    const version = await probe.nodeVersion(candidate)
+    if (version && (majorOf(version) ?? 0) >= probe.nodeMajor) return candidate
+  }
+  return null
+}
+
+const nodeVersionChecks = new Map<string, Promise<string | null>>()
+
+function defaultScriptHostProbe(): ScriptHostProbe {
+  return {
+    platform: process.platform,
+    electron: Boolean(process.versions.electron),
+    execPath: process.execPath,
+    nodeMajor: majorOf(process.versions.node) ?? 0,
+    pathDirs: pathEnvDirs(),
+    isFile: isExistingFile,
+    nodeVersion: (nodePath) => {
+      const key = resolve(nodePath).toLowerCase()
+      let check = nodeVersionChecks.get(key)
+      if (!check) {
+        check = new Promise<string | null>((done) => {
+          execFile(
+            nodePath,
+            ['--version'],
+            { timeout: 5_000, windowsHide: true, encoding: 'utf-8' },
+            (err, out) => {
+              const text = String(out).trim()
+              done(err || majorOf(text) === null ? null : text)
+            }
+          )
+        })
+        nodeVersionChecks.set(key, check)
+      }
+      return check
+    }
+  }
+}
+
+/**
+ * 解析结果变成可直接 spawn 的命令：脚本型 CLI 在 Electron 里换成用户自己装的 Node。
+ * 原生 exe（claude.exe、agy.exe）和带专属运行时的（DSH 桌面版）原样返回。
+ */
+export async function toSpawnableCommand(
+  cmd: ResolvedCommand | null,
+  probe: ScriptHostProbe = defaultScriptHostProbe()
+): Promise<ResolvedCommand | null> {
+  if (!cmd || !cmd.prefixArgs.length) return cmd
+  if (!probe.electron || probe.platform !== 'win32' || !samePath(cmd.executable, probe.execPath)) {
+    return cmd
+  }
+  const node = await pickScriptHost(dirname(cmd.resolvedPath), probe)
+  return node ? { ...cmd, executable: node } : cmd
 }
 
 function resolveBinaryInDir(dir: string, binaryName: string): ResolvedCommand | null {
@@ -601,7 +704,7 @@ function lastRealRunFor(id: RuntimeProviderId): RuntimeInfo['lastRealRun'] {
 }
 
 async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
-  const resolved = resolveCliCommand(meta.id)
+  const resolved = await toSpawnableCommand(resolveCliCommand(meta.id))
   if (!resolved) {
     return {
       id: meta.id,

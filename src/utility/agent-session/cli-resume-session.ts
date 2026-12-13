@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import type { ResolvedCommand } from '../runtime/cli-detector'
-import { resolveCliCommand } from '../runtime/cli-detector'
+import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
 import { killProcessTree } from '../runtime/run-controller'
 import type { AgentSessionHandle } from './session-handle'
@@ -307,7 +307,9 @@ export class CliResumeSession implements AgentSessionHandle {
       throw new Error('消息内容不能为空')
     }
 
-    const resolved = this.opts.commandOverride ?? resolveCliCommand(this.opts.runtimeId)
+    const resolved =
+      this.opts.commandOverride ??
+      (await toSpawnableCommand(resolveCliCommand(this.opts.runtimeId)))
     if (!resolved) {
       throw new Error(
         `CLI runtime "${this.opts.runtimeId}" 未安装或无法解析，无法发送会话消息`

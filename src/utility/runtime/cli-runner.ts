@@ -14,7 +14,7 @@ import {
 import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
-import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runDshAcp } from './dsh-acp-client'
 import { createAbortError, killProcessTree } from './run-controller'
 
@@ -774,7 +774,8 @@ async function executeStructuredCli<T>(
     throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
   }
 
-  const resolved = req.commandOverride ?? resolveCliCommand(req.runtimeId)
+  const resolved =
+    req.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(req.runtimeId)))
   if (!resolved) {
     throw new Error(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`)
   }

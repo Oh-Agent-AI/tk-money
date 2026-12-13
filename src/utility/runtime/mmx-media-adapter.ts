@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { createAbortError, killProcessTree } from './run-controller'
 
 export interface MmxVideoArgsOptions {
@@ -173,7 +173,8 @@ async function runMmxCommand(opts: {
     throw createAbortError(`MiniMax ${opts.label} run aborted before start`)
   }
 
-  const resolved = opts.commandOverride ?? resolveCliCommand('cli_mmx')
+  const resolved =
+    opts.commandOverride ?? (await toSpawnableCommand(resolveCliCommand('cli_mmx')))
   if (!resolved) {
     throw new Error('MiniMax CLI (cli_mmx) is not installed or could not be resolved')
   }
