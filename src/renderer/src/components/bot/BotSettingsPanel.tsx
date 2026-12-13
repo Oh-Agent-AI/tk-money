@@ -25,7 +25,7 @@ export function BotSettingsPanel() {
     return (
       <PanelHint
         text="Bot 介绍加载中…"
-        icon={<Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+        icon={<Loader2 className="w-4 h-4 animate-spin text-fg-muted" />}
       />
     )
   }
@@ -34,12 +34,12 @@ export function BotSettingsPanel() {
     return (
       <PanelHint
         text={profileError ?? 'Bot 介绍加载失败'}
-        icon={<AlertCircle className="w-4 h-4 text-rose-400" />}
+        icon={<AlertCircle className="w-4 h-4 text-danger-fg" />}
         action={
           <button
             type="button"
             onClick={() => void useBotStore.getState().loadProfile(selectedProjectId)}
-            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-indigo-300 transition-colors cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-border text-xs text-foreground transition-colors cursor-pointer"
           >
             重试
           </button>
@@ -49,7 +49,7 @@ export function BotSettingsPanel() {
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+    <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 bg-background text-foreground">
       <BotProfileSection profile={profile} />
       <BotCoordinatorSection projectId={selectedProjectId} />
       <BotExecutorsSection />
@@ -67,9 +67,9 @@ function PanelHint({
   action?: ReactNode
 }) {
   return (
-    <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
+    <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-background text-foreground">
       {icon}
-      <p className="text-xs text-slate-400 leading-relaxed">{text}</p>
+      <p className="text-xs text-fg-subtle leading-relaxed">{text}</p>
       {action}
     </div>
   )

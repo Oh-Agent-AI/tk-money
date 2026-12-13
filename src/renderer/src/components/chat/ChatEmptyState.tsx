@@ -5,9 +5,8 @@ import { DEFAULT_BOT_INSTRUCTIONS, DEFAULT_BOT_NAME, DEFAULT_BOT_TAGLINE } from 
 import type { ChatExamplePrompt } from './chat-helpers'
 
 /**
- * 对话页空状态：用 Bot 的介绍（名字、一句话定位）替代写死文案，
- * 「怎么开始」一句话 + 示例目标；工作方式说明折叠在「它的工作方式」里，点开才显示。
- * 没绑 Agent 时不展示示例（发了也只会得到「无法回复」的提示），改为如实说明原因。
+ * 对话页空状态：ZCode 风格的居中沉静问候、Bot 定位与可点示例卡；
+ * 工作方式说明折叠在「它的工作方式」里，点开才显示。
  */
 export function ChatEmptyState({
   profile,
@@ -16,7 +15,7 @@ export function ChatEmptyState({
   onPick
 }: {
   profile: BotProfile | null
-  /** 是否绑定了可用的 Agent：没有时示例提示只会白点一次，换成一接入说明 */
+  /** 是否绑定了可用的 Agent：没有时示例提示只会白点一次，换成接入说明 */
   hasAgent: boolean
   examples: ChatExamplePrompt[]
   onPick: (text: string) => void
@@ -27,47 +26,52 @@ export function ChatEmptyState({
   const instructions = profile?.instructions?.trim() || DEFAULT_BOT_INSTRUCTIONS
 
   return (
-    <div className="h-full flex flex-col items-center justify-center gap-4 text-center px-4">
-      <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center">
-        <Bot className="w-6 h-6 text-indigo-300" />
+    <div className="h-full flex flex-col items-center justify-center gap-5 text-center px-4 max-w-[520px] mx-auto">
+      <div className="w-11 h-11 rounded-2xl bg-surface border border-border flex items-center justify-center">
+        <Bot className="w-5 h-5 text-fg-subtle" />
       </div>
+
       <div className="space-y-1.5">
-        <div className="text-sm font-semibold text-slate-100">{name}</div>
+        <h2 className="text-base font-semibold text-foreground">{name}</h2>
         {hasAgent ? (
           <>
-            <p className="text-xs text-slate-400 max-w-[380px] leading-relaxed">{tagline}</p>
-            <p className="text-xs text-slate-500 max-w-[380px] leading-relaxed">
-              直接用一句话下达目标或提问；Bot 会完成前置检查并给出执行计划，批准后自主推进，只在需要决策时打扰你。
+            <p className="text-xs text-fg-subtle max-w-[400px] mx-auto leading-relaxed">
+              {tagline}
+            </p>
+            <p className="text-xs text-fg-muted max-w-[400px] mx-auto leading-relaxed">
+              用一句话下达目标或提问；管家会先做前置检查并给出计划，批准后自主推进，只在需要决策时打扰你。
             </p>
           </>
         ) : (
-          <p className="text-xs text-amber-300 max-w-[380px] leading-relaxed">
-            「{name}」还没有接入 Agent。在对话上方的 Agent
+          <p className="text-xs text-warning-fg bg-warning-surface border border-amber-500/35 rounded-xl px-3.5 py-2.5 max-w-[420px] mx-auto leading-relaxed">
+            「{name}」还没有接入 Agent。请在下方输入栏左下角的 Agent
             选择器里选一个已安装的 Agent，它才能理解你的目标并制定计划。
           </p>
         )}
       </div>
+
       {hasAgent && (
-        <div className="flex flex-col gap-1.5 w-full max-w-[440px]">
+        <div className="flex flex-col gap-2 w-full max-w-[460px]">
           {examples.map((example) => (
             <button
               key={example.text}
               type="button"
               onClick={() => onPick(example.text)}
-              className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 hover:border-indigo-500/50 hover:bg-slate-900 px-3 py-2 text-left transition-colors cursor-pointer"
+              className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card hover:bg-hover hover:border-border-hover px-3.5 py-2.5 text-left transition-colors cursor-pointer"
             >
-              <span className="text-xs text-slate-300 min-w-0">{example.text}</span>
-              <span className="text-[10px] text-slate-500 shrink-0">{example.hint}</span>
+              <span className="text-xs text-foreground min-w-0">{example.text}</span>
+              <span className="text-[11px] text-fg-muted shrink-0">{example.hint}</span>
             </button>
           ))}
         </div>
       )}
-      <div className="w-full max-w-[440px] text-left">
+
+      <div className="w-full max-w-[460px] text-left">
         <button
           type="button"
           aria-expanded={instructionsOpen}
           onClick={() => setInstructionsOpen((v) => !v)}
-          className="flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-300 transition-colors cursor-pointer"
+          className="flex items-center gap-1 text-[11px] text-fg-muted hover:text-foreground transition-colors cursor-pointer"
         >
           <ChevronDown
             className={`w-3 h-3 shrink-0 transition-transform ${instructionsOpen ? 'rotate-180' : ''}`}
@@ -75,7 +79,7 @@ export function ChatEmptyState({
           它的工作方式
         </button>
         {instructionsOpen && (
-          <p className="mt-1.5 rounded-xl border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-[11px] text-slate-400 leading-relaxed whitespace-pre-wrap">
+          <p className="mt-1.5 rounded-xl border border-border bg-surface px-3.5 py-2.5 text-[11px] text-fg-subtle leading-relaxed whitespace-pre-wrap">
             {instructions}
           </p>
         )}

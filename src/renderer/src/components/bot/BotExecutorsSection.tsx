@@ -16,20 +16,20 @@ export function BotExecutorsSection() {
   const openSettings = useAdeStore((s) => s.openSettings)
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-3 space-y-2">
-      <div className="text-xs font-semibold text-slate-200">执行 Agent（全局共用）</div>
-      <p className="text-[10px] text-slate-500 leading-relaxed">
+    <section className="rounded-xl border border-border bg-card p-3.5 space-y-2">
+      <div className="text-xs font-semibold text-foreground">执行 Agent（全局共用）</div>
+      <p className="text-[10px] text-fg-muted leading-relaxed">
         干活的调研、创意、合规 Agent 第 1 波所有项目共用一份；下面是当前生效的引擎与模型。
       </p>
-      <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 px-2.5 py-2 space-y-1">
+      <div className="rounded-lg bg-surface border border-border px-2.5 py-2 space-y-1">
         {EXECUTOR_ROLES.map(({ role, label }) => {
           const binding = runtimeBindings.find((b) => b.agentRole === role) ?? null
           const runtimeId = binding?.runtimeId ?? 'local_builtin'
           const model = binding?.modelOverride?.trim()
           return (
             <div key={role} className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-slate-300 shrink-0">{label}</span>
-              <span className="text-slate-400 font-mono truncate min-w-0">
+              <span className="text-foreground shrink-0">{label}</span>
+              <span className="text-fg-subtle font-mono truncate min-w-0">
                 {RUNTIME_SHORT_NAME[runtimeId] ?? runtimeId}
                 {' · '}
                 {runtimeId === 'local_builtin' || !model ? '默认模型' : model}
@@ -41,7 +41,7 @@ export function BotExecutorsSection() {
       <button
         type="button"
         onClick={() => openSettings('engine')}
-        className="text-[11px] text-slate-400 hover:text-indigo-300 underline decoration-dotted underline-offset-2 transition-colors cursor-pointer flex items-center gap-1"
+        className="text-[11px] text-fg-subtle hover:text-foreground underline decoration-dotted underline-offset-2 transition-colors cursor-pointer flex items-center gap-1"
       >
         <Settings className="w-3 h-3" />
         在设置里修改全局默认

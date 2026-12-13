@@ -23,12 +23,12 @@ export function RetroList({ retrospectives, projectId, onFeedback }: RetroListPr
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-xs font-semibold text-slate-200">复盘</h3>
-        <span className="text-[11px] text-slate-500 font-mono">{retrospectives.length}</span>
+        <h3 className="text-xs font-semibold text-foreground">复盘</h3>
+        <span className="text-[11px] text-fg-muted font-mono">{retrospectives.length}</span>
       </div>
 
       {retrospectives.length === 0 ? (
-        <p className="text-[11px] text-slate-500">
+        <p className="text-[11px] text-fg-muted">
           还没有复盘。结束周期后会自动生成本周期的复盘报告。
         </p>
       ) : (
@@ -162,22 +162,22 @@ function RetroItem({
   const disabled = busy || acting
 
   return (
-    <div className="rounded-xl border border-slate-800/90 bg-slate-900/45 p-3 space-y-2">
+    <div className="rounded-xl border border-border bg-card p-4 space-y-2.5">
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-1.5 flex-wrap">
-          <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${statusBadge.className}`}>
+          <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${statusBadge.className}`}>
             {statusBadge.label}
           </span>
           {score.score !== null && (
-            <span className="text-[11px] font-mono text-slate-300">
+            <span className="text-[11px] font-mono text-fg-subtle">
               O {formatScore(score.score)}
             </span>
           )}
-          <span className={`text-[10px] px-1.5 py-0.5 rounded border ${verdictBadge(score.verdict).className}`}>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-md border ${verdictBadge(score.verdict).className}`}>
             {verdictBadge(score.verdict).label}
           </span>
         </div>
-        <span className="text-[10px] text-slate-500 font-mono shrink-0">
+        <span className="text-[10px] text-fg-muted font-mono shrink-0">
           {formatDateTime(retro.createdAt)}
         </span>
       </div>
@@ -194,15 +194,15 @@ function RetroItem({
       <ReportList title="Skill 修订建议" lines={retro.report.skillRevisionProposals} />
 
       {retro.reviewNote && (
-        <p className="text-[11px] text-slate-400 leading-relaxed">
+        <p className="text-[11px] text-fg-subtle leading-relaxed">
           审阅备注：{retro.reviewNote}
         </p>
       )}
 
       {pending && (
-        <div className="space-y-1.5 pt-0.5 border-t border-slate-800/80">
+        <div className="space-y-1.5 pt-1.5 border-t border-border">
           {showChatHint ? (
-            <p className="text-[11px] text-amber-300/90 flex items-center gap-1.5 pt-1.5">
+            <p className="text-[11px] text-warning-fg flex items-center gap-1.5 pt-1">
               <MessageSquare className="w-3.5 h-3.5 shrink-0" />
               请到对话里审阅复盘卡片
             </p>
@@ -213,15 +213,15 @@ function RetroItem({
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder="修改备注（需要修改时必填，Bot 会按备注调整）"
-                className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-amber-500/60 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
               />
-              {noteError && <p className="text-[11px] text-rose-300">{noteError}</p>}
+              {noteError && <p className="text-[11px] text-danger-fg">{noteError}</p>}
               <div className="flex items-center justify-end gap-1.5">
                 <button
                   type="button"
                   disabled={disabled}
                   onClick={() => void handleApprove()}
-                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  className="px-3 py-1 rounded-lg bg-primary hover:opacity-90 disabled:bg-surface disabled:text-fg-muted text-primary-fg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed"
                 >
                   {(busy || acting) && <Loader2 className="w-3 h-3 animate-spin" />}
                   确认复盘
@@ -230,7 +230,7 @@ function RetroItem({
                   type="button"
                   disabled={disabled}
                   onClick={() => void handleReject()}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                  className="px-3 py-1 rounded-lg bg-surface hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed border border-border text-foreground text-xs font-medium transition-colors cursor-pointer"
                 >
                   需要修改
                 </button>
@@ -245,7 +245,7 @@ function RetroItem({
           type="button"
           disabled={saving}
           onClick={() => void handleStartNext()}
-          className="w-full py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-50 disabled:cursor-not-allowed border border-emerald-500/40 text-emerald-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          className="w-full py-2 rounded-lg bg-success-surface hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed border border-success-fg/30 text-success-fg text-xs font-medium flex items-center justify-center gap-1.5 transition-opacity cursor-pointer"
         >
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
           按草案开启下一周期

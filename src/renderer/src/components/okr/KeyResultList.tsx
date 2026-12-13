@@ -12,7 +12,7 @@ import {
 } from './okr-helpers'
 
 const INPUT_CLASS =
-  'w-full bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500'
+  'w-full bg-input border border-border rounded-lg px-2 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none focus:border-border-hover'
 
 interface KeyResultListProps {
   keyResults: KeyResult[]
@@ -35,12 +35,12 @@ export function KeyResultList({
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-xs font-semibold text-slate-200">关键结果</h3>
-        <span className="text-[11px] text-slate-500 font-mono">{keyResults.length}</span>
+        <h3 className="text-xs font-semibold text-foreground">关键结果</h3>
+        <span className="text-[11px] text-fg-muted font-mono">{keyResults.length}</span>
       </div>
 
       {keyResults.length === 0 ? (
-        <p className="text-[11px] text-slate-500">本周期还没有关键结果。</p>
+        <p className="text-[11px] text-fg-muted">本周期还没有关键结果。</p>
       ) : (
         <div className="space-y-2">
           {keyResults.map((kr) => (
@@ -80,31 +80,31 @@ function KeyResultRow({
     progress === null ? 0 : Math.round(Math.min(Math.max(progress, 0), 1) * 100)
 
   return (
-    <div className="rounded-xl border border-slate-800/90 bg-slate-900/45 p-2.5 space-y-1.5">
+    <div className="rounded-xl border border-border bg-card p-3 space-y-2">
       <div className="flex items-start justify-between gap-2">
-        <span className="text-xs font-medium text-slate-100 min-w-0 leading-snug">
+        <span className="text-xs font-medium text-foreground min-w-0 leading-snug">
           {kr.title}
         </span>
-        <span className="text-[11px] text-slate-400 font-mono shrink-0">
+        <span className="text-[11px] text-fg-subtle font-mono shrink-0">
           {formatKrActual(evaluation?.actual ?? null, kr.unit)}
-          <span className="text-slate-500"> / </span>
+          <span className="text-fg-muted"> / </span>
           {formatKrActual(kr.target, kr.unit)}
         </span>
       </div>
 
-      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+      <div className="h-1.5 w-full rounded-full bg-surface overflow-hidden">
         <div
           className={`h-full rounded-full transition-all ${scoreBarClass(progress)}`}
           style={{ width: `${progressPct}%` }}
         />
       </div>
 
-      <div className="flex items-center gap-x-2 gap-y-1 flex-wrap text-[10px] text-slate-500">
+      <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap text-[10px] text-fg-muted">
         <span>
-          得分 <span className="font-mono text-slate-300">{formatScore(progress)}</span>
+          得分 <span className="font-mono text-foreground">{formatScore(progress)}</span>
         </span>
         <span>
-          权重 <span className="font-mono text-slate-300">{kr.weight}</span>
+          权重 <span className="font-mono text-foreground">{kr.weight}</span>
         </span>
         <span>{krDirectionLabel(kr.direction)}</span>
         <span className="truncate max-w-full" title={kr.dataSource}>
@@ -113,7 +113,7 @@ function KeyResultRow({
         {evaluation && (
           <span className="shrink-0">
             评分于 {formatDateTime(evaluation.evaluatedAt)}
-            <span className="text-slate-600"> · {krEvaluationKindLabel(evaluation.kind)}</span>
+            <span className="text-fg-muted"> · {krEvaluationKindLabel(evaluation.kind)}</span>
           </span>
         )}
       </div>
@@ -123,7 +123,7 @@ function KeyResultRow({
           <button
             type="button"
             onClick={() => setEditing((v) => !v)}
-            className="text-[11px] text-indigo-400 hover:text-indigo-300 flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className="text-[11px] text-fg-subtle hover:text-foreground flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             disabled={saving && !editing}
           >
             <Pencil className="w-3 h-3" />
@@ -205,11 +205,11 @@ function KrEditForm({
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-2"
+      className="rounded-lg border border-border bg-surface p-3 space-y-2"
     >
-      <div className="grid grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-3 gap-2">
         <label className="space-y-1">
-          <span className="text-[10px] text-slate-400">目标值</span>
+          <span className="text-[10px] text-fg-subtle">目标值</span>
           <input
             type="number"
             step="any"
@@ -219,7 +219,7 @@ function KrEditForm({
           />
         </label>
         <label className="space-y-1">
-          <span className="text-[10px] text-slate-400">基线</span>
+          <span className="text-[10px] text-fg-subtle">基线</span>
           <input
             type="number"
             step="any"
@@ -229,7 +229,7 @@ function KrEditForm({
           />
         </label>
         <label className="space-y-1">
-          <span className="text-[10px] text-slate-400">权重</span>
+          <span className="text-[10px] text-fg-subtle">权重</span>
           <input
             type="number"
             step="any"
@@ -247,19 +247,19 @@ function KrEditForm({
         placeholder="修改原因（必填，写入审计日志）"
         className={INPUT_CLASS}
       />
-      {error && <p className="text-[11px] text-rose-300">{error}</p>}
+      {error && <p className="text-[11px] text-danger-fg">{error}</p>}
       <div className="flex items-center justify-end gap-1.5">
         <button
           type="button"
           onClick={onClose}
-          className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors cursor-pointer"
+          className="px-2.5 py-1 rounded-md bg-card hover:bg-hover border border-border text-fg-subtle hover:text-foreground text-[11px] transition-colors cursor-pointer"
         >
           取消
         </button>
         <button
           type="submit"
           disabled={saving}
-          className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+          className="px-2.5 py-1 rounded-md bg-primary hover:opacity-90 disabled:bg-surface disabled:text-fg-muted text-primary-fg text-[11px] font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed"
         >
           {saving && <Loader2 className="w-3 h-3 animate-spin" />}
           保存

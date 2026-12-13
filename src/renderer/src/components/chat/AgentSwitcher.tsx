@@ -3,6 +3,7 @@ import { Bot, ChevronDown } from 'lucide-react'
 import type { RuntimeProviderId } from '@shared/contracts'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import {
   bindingScopeBadge,
   buildRuntimeOptions,
@@ -22,7 +23,7 @@ const RUNTIME_LIST_STALE_MS = 60_000
  * 弹出面板切换的是**当前项目**实际生效的运行时与模型（不动全局默认），对下一条消息生效。
  *
  * placement='bar'：窄条，贴在消息区上方（旧位置）；
- * placement='composer'：嵌进输入框底部工具栏（对齐 Orca 的模型选择器位置），面板向上展开。
+ * placement='composer'：嵌进悬浮输入框底栏，面板向上展开。
  */
 export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'composer' }) {
   const runtimes = useAdeStore((s) => s.runtimes)
@@ -42,6 +43,14 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
   const rootRef = useRef<HTMLDivElement | null>(null)
   // 每次打开面板最多自动探测一次，避免探测失败后无限重试（同设置页的做法）
   const detectAttemptedRef = useRef(false)
+
+  // 同步菜单开关状态到 UI Shell Store，保证打开期间自动隐藏原生浏览器视图
+  useEffect(() => {
+    useUiShellStore.getState().setAgentMenuOpen(open)
+    return () => {
+      useUiShellStore.getState().setAgentMenuOpen(false)
+    }
+  }, [open])
 
   const binding = useMemo(() => findCoordinatorBinding(runtimeBindings), [runtimeBindings])
   const options = useMemo(() => buildRuntimeOptions(runtimes), [runtimes])
@@ -179,8 +188,8 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
       ref={rootRef}
       className={
         placement === 'composer'
-          ? 'relative flex items-center justify-start'
-          : 'relative shrink-0 flex items-center justify-end px-4 py-1 border-b border-slate-800/60 bg-slate-950/60'
+          ? 'relative flex items-center justify-start min-w-0'
+          : 'relative shrink-0 flex items-center justify-end px-4 py-1 border-b border-border bg-background'
       }
     >
       <button
@@ -189,20 +198,24 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
         aria-expanded={open}
         title="驱动本项目 Bot 的 Agent 和模型，只对本项目生效，切换对下一条消息生效"
         onClick={() => setOpen((v) => !v)}
-        className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-600 text-[11px] text-slate-300 flex items-center gap-1.5 transition-colors cursor-pointer"
+        className={
+          placement === 'composer'
+            ? 'px-2 py-1 rounded-lg bg-transparent hover:bg-hover border border-transparent hover:border-border text-[11px] text-fg-subtle hover:text-foreground flex items-center gap-1.5 transition-colors cursor-pointer min-w-0'
+            : 'px-2.5 py-1 rounded-lg bg-surface hover:bg-hover border border-border hover:border-border-hover text-[11px] text-foreground flex items-center gap-1.5 transition-colors cursor-pointer'
+        }
       >
-        <Bot className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <Bot className="w-3.5 h-3.5 text-fg-muted shrink-0" />
         {/* 没选 Agent 时用琥珀色提醒：这个状态下 Bot 无法回复 */}
-        <span className={`max-w-[280px] truncate ${hasAgent ? '' : 'text-amber-300'}`}>
+        <span className={`max-w-[260px] truncate ${hasAgent ? '' : 'text-warning-fg'}`}>
           {label}
         </span>
         <span
-          className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border shrink-0 ${scopeBadge.className}`}
+          className={`text-[10px] font-medium px-1.5 py-0.2 rounded-full border shrink-0 ${scopeBadge.className}`}
         >
           {scopeBadge.label}
         </span>
         <ChevronDown
-          className={`w-3 h-3 text-slate-500 shrink-0 transition-transform ${
+          className={`w-3 h-3 text-fg-muted shrink-0 transition-transform ${
             open ? 'rotate-180' : ''
           }`}
         />

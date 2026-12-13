@@ -49,27 +49,27 @@ export function verdictBadge(verdict: ObjectiveVerdict | null | undefined): OkrB
     case 'achieved':
       return {
         label: '达成',
-        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+        className: 'bg-success-surface text-success-fg border-success-fg/30'
       }
     case 'partial':
       return {
         label: '部分达成',
-        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+        className: 'bg-warning-surface text-warning-fg border-warning-fg/30'
       }
     case 'missed':
       return {
         label: '未达成',
-        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+        className: 'bg-danger-surface text-danger-fg border-danger-fg/30'
       }
     case 'no_data':
       return {
         label: '数据不足',
-        className: 'bg-slate-800 text-slate-300 border-slate-700'
+        className: 'bg-surface text-fg-subtle border-border'
       }
     default:
       return {
         label: '尚未评分',
-        className: 'bg-slate-800 text-slate-400 border-slate-700'
+        className: 'bg-surface text-fg-muted border-border'
       }
   }
 }
@@ -87,17 +87,17 @@ export function retroStatusBadge(status: RetroReviewStatus): OkrBadge {
     case 'pending':
       return {
         label: '待审阅',
-        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+        className: 'bg-warning-surface text-warning-fg border-warning-fg/30'
       }
     case 'approved':
       return {
         label: '已确认',
-        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+        className: 'bg-success-surface text-success-fg border-success-fg/30'
       }
     case 'rejected':
       return {
         label: '已退回',
-        className: 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+        className: 'bg-danger-surface text-danger-fg border-danger-fg/30'
       }
   }
 }

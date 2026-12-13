@@ -93,20 +93,20 @@ export function runtimeRealRunBadge(
   if (realRun?.ok) {
     return {
       label: '实测通过',
-      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      className: 'bg-success-surface text-success-fg border-emerald-500/30',
       title: `最近一次真实推理成功（${formatRealRunTime(realRun.at)}）`
     }
   }
   if (realRun) {
     return {
       label: '实测失败',
-      className: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+      className: 'bg-danger-surface text-danger-fg border-rose-500/35',
       title: truncateTitle(`最近一次真实推理失败：${realRun.error ?? '原因未知'}`)
     }
   }
   return {
     label: '未实测',
-    className: 'bg-slate-800 text-slate-400 border-slate-700',
+    className: 'bg-surface text-fg-subtle border-slate-500/25',
     title: '还没有真实调用记录。安装不等于可用，可在设置 → 执行引擎里「实测一次」验证。'
   }
 }
@@ -119,12 +119,12 @@ export function runtimeStatusBadges(
     info.available
       ? {
           label: '已安装',
-          className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+          className: 'bg-success-surface text-success-fg border-emerald-500/30',
           title: '本机检测到该 CLI。只代表命令存在，不代表推理能跑通。'
         }
       : {
           label: '未安装',
-          className: 'bg-slate-800 text-slate-400 border-slate-700',
+          className: 'bg-surface text-fg-subtle border-slate-500/25',
           title: '本机没有检测到该 CLI。'
         }
   ]
@@ -135,12 +135,12 @@ export function runtimeStatusBadges(
   if (info.authStatus === 'ready') {
     badges.push({
       label: '鉴权就绪',
-      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+      className: 'bg-success-surface text-success-fg border-emerald-500/30'
     })
   } else if (info.authStatus === 'missing_auth') {
     badges.push({
       label: '缺少鉴权',
-      className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+      className: 'bg-warning-surface text-warning-fg border-amber-500/35'
     })
   }
   return badges
@@ -250,12 +250,12 @@ export function bindingScopeBadge(scope: RuntimeBinding['scope'] | null): Runtim
   if (scope === 'project') {
     return {
       label: '本项目自设',
-      className: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+      className: 'bg-info-surface text-info-fg border-indigo-500/30'
     }
   }
   return {
     label: '沿用全局',
-    className: 'bg-slate-800 text-slate-400 border-slate-700'
+    className: 'bg-surface text-fg-subtle border-slate-500/25'
   }
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, Globe, RefreshCw, Save } from 'lucide-react'
 import type { AccountStage, BrowserBounds } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 
 const STAGE_OPTIONS: { value: AccountStage; label: string }[] = [
   { value: 'setup', label: '建号 (setup)' },
@@ -22,23 +23,27 @@ function measureBounds(el: HTMLElement): BrowserBounds {
   }
 }
 
-interface BrowserWorkspaceViewProps {
+export interface BrowserWorkspaceViewProps {
   nativeViewSuppressed?: boolean
 }
 
 export function BrowserWorkspaceView({
   nativeViewSuppressed = false
 }: BrowserWorkspaceViewProps) {
-  const {
-    accounts,
-    selectedAccountId,
-    selectAccount,
-    browserState,
-    rightPanel,
-    selectedTaskId,
-    updateAccountStage,
-    updateAccountProxy
-  } = useAdeStore()
+  const accounts = useAdeStore((s) => s.accounts)
+  const selectedAccountId = useAdeStore((s) => s.selectedAccountId)
+  const selectAccount = useAdeStore((s) => s.selectAccount)
+  const browserState = useAdeStore((s) => s.browserState)
+  const selectedTaskId = useAdeStore((s) => s.selectedTaskId)
+  const updateAccountStage = useAdeStore((s) => s.updateAccountStage)
+  const updateAccountProxy = useAdeStore((s) => s.updateAccountProxy)
+
+  const rightPanelOpen = useUiShellStore((s) => s.rightPanelOpen)
+  const rightPanelTab = useUiShellStore((s) => s.rightPanelTab)
+  const needsYouOpen = useUiShellStore((s) => s.needsYouOpen)
+  const activeCreateModal = useUiShellStore((s) => s.activeCreateModal)
+  const isResizingSplit = useUiShellStore((s) => s.isResizingSplit)
+  const agentMenuOpen = useUiShellStore((s) => s.agentMenuOpen)
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? null
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -70,13 +75,18 @@ export function BrowserWorkspaceView({
   }, [browserState?.url, selectedAccount?.id, selectedAccount?.platform])
 
   // CRITICAL native Electron WebContentsView safety:
-  // Hide whenever the right panel is not on 'browser', no account selected,
-  // or any modal/drawer is open.
+  // Hide whenever the right panel is closed or not on 'browser', no account selected,
+  // or any modal/drawer/menu/split-drag overlay is active.
   const shouldShowBrowser =
-    rightPanel === 'browser' &&
+    rightPanelOpen &&
+    rightPanelTab === 'browser' &&
     Boolean(selectedAccountId) &&
     !nativeViewSuppressed &&
-    !selectedTaskId
+    !selectedTaskId &&
+    !needsYouOpen &&
+    activeCreateModal === null &&
+    !isResizingSplit &&
+    !agentMenuOpen
 
   useEffect(() => {
     if (!shouldShowBrowser || !selectedAccountId) {
@@ -158,22 +168,30 @@ export function BrowserWorkspaceView({
   const overlayReason = nativeViewSuppressed
     ? '设置窗口打开期间，原生浏览器视图已自动隐藏'
     : selectedTaskId
-      ? '任务卡片打开期间，原生浏览器视图已自动隐藏'
-      : null
+      ? '任务详情抽屉打开期间，原生浏览器视图已自动隐藏'
+      : needsYouOpen
+        ? '待你处理抽屉打开期间，原生浏览器视图已自动隐藏'
+        : activeCreateModal !== null
+          ? '新建弹窗打开期间，原生浏览器视图已自动隐藏'
+          : isResizingSplit
+            ? '拖拽调整面板宽度期间，原生浏览器视图已暂避'
+            : agentMenuOpen
+              ? 'Agent 切换菜单打开期间，原生浏览器视图已暂避'
+              : null
 
   return (
-    <section className="h-full w-full min-w-0 flex flex-col bg-slate-950">
+    <section className="h-full w-full min-w-0 flex flex-col bg-background text-foreground">
       {selectedAccount ? (
         <>
           {/* Top Toolbar */}
-          <div className="p-3 border-b border-slate-800/80 bg-slate-900/55 space-y-2.5 shrink-0">
+          <div className="p-3 border-b border-border bg-panel space-y-2.5 shrink-0">
             {/* Row 1: Account Switcher + Stage Selector + Proxy Input */}
             <div className="flex items-center gap-2 flex-wrap">
               <select
                 aria-label="切换账号轨道"
                 value={selectedAccount.id}
                 onChange={(e) => void selectAccount(e.target.value)}
-                className="bg-slate-950 border border-slate-700 hover:border-indigo-500 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-100 focus:outline-none focus:border-indigo-500 cursor-pointer max-w-[240px]"
+                className="bg-input border border-border hover:border-border-hover rounded-lg px-2.5 py-1 text-xs font-semibold text-foreground focus:outline-none focus:border-border-hover cursor-pointer max-w-[240px]"
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
@@ -191,7 +209,7 @@ export function BrowserWorkspaceView({
                     e.target.value as AccountStage
                   )
                 }
-                className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                className="bg-input border border-border hover:border-border-hover rounded-lg px-2 py-1 text-xs text-foreground focus:outline-none focus:border-border-hover cursor-pointer"
               >
                 {STAGE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -200,19 +218,19 @@ export function BrowserWorkspaceView({
                 ))}
               </select>
 
-              <div className="flex-1 flex items-center gap-1.5 min-w-[220px]">
+              <div className="flex-1 flex items-center gap-1.5 min-w-[200px]">
                 <input
                   type="text"
                   value={proxyInput}
                   onChange={(e) => setProxyInput(e.target.value)}
                   placeholder="独立代理 socks5://...（留空直连）"
-                  className="flex-1 min-w-0 bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 font-mono focus:outline-none focus:border-indigo-500"
+                  className="flex-1 min-w-0 bg-input border border-border focus:border-border-hover rounded-lg px-2.5 py-1 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
                 />
                 <button
                   type="button"
                   disabled={savingProxy}
                   onClick={() => void handleSaveProxy()}
-                  className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs flex items-center gap-1 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                  className="px-2.5 py-1 rounded-lg bg-surface hover:bg-hover border border-border text-foreground text-xs flex items-center gap-1 transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                   title="保存代理设置"
                 >
                   <Save className="w-3 h-3" />
@@ -231,7 +249,7 @@ export function BrowserWorkspaceView({
                     .catch(() => undefined)
                 }
                 disabled={!browserState?.canGoBack}
-                className="p-1.5 rounded-md bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 disabled:opacity-35 cursor-pointer"
+                className="p-1.5 rounded-lg bg-surface border border-border hover:bg-hover text-foreground disabled:opacity-35 cursor-pointer"
                 title="后退"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
@@ -243,12 +261,12 @@ export function BrowserWorkspaceView({
                     .reload(selectedAccount.id)
                     .catch(() => undefined)
                 }
-                className="p-1.5 rounded-md bg-slate-950 border border-slate-800 hover:border-slate-700 text-slate-300 cursor-pointer"
+                className="p-1.5 rounded-lg bg-surface border border-border hover:bg-hover text-foreground cursor-pointer"
                 title="刷新"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${
-                    browserState?.isLoading ? 'animate-spin text-indigo-400' : ''
+                    browserState?.isLoading ? 'animate-spin text-info-fg' : ''
                   }`}
                 />
               </button>
@@ -257,11 +275,11 @@ export function BrowserWorkspaceView({
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder="输入目标网址..."
-                className="flex-1 bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-md px-2.5 py-1 text-xs text-slate-200 font-mono focus:outline-none"
+                className="flex-1 min-w-0 bg-input border border-border focus:border-border-hover rounded-lg px-2.5 py-1 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
               />
               <button
                 type="submit"
-                className="px-3 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
+                className="px-3 py-1 rounded-lg bg-primary text-primary-fg hover:opacity-90 text-xs font-medium transition-opacity cursor-pointer shrink-0"
               >
                 前往
               </button>
@@ -271,13 +289,13 @@ export function BrowserWorkspaceView({
           {browserError && (
             <div
               role="alert"
-              className="shrink-0 flex items-center justify-between gap-3 px-3.5 py-2 text-xs text-rose-200 bg-rose-950/80 border-b border-rose-500/35"
+              className="shrink-0 flex items-center justify-between gap-3 px-3.5 py-2 text-xs text-danger-fg bg-danger-surface border-b border-rose-500/35"
             >
               <span>{browserError}</span>
               <button
                 type="button"
                 onClick={() => setAttachAttempt((attempt) => attempt + 1)}
-                className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium cursor-pointer shrink-0"
+                className="px-2.5 py-1 rounded-lg bg-primary text-primary-fg hover:opacity-90 text-xs font-medium cursor-pointer shrink-0"
               >
                 重试
               </button>
@@ -287,23 +305,23 @@ export function BrowserWorkspaceView({
           {/* Native WebContentsView Host Container */}
           <div
             ref={hostRef}
-            className="flex-1 relative bg-slate-900/30 flex items-center justify-center"
+            className="flex-1 min-h-0 relative bg-surface flex items-center justify-center"
           >
             {overlayReason ? (
-              <div className="text-xs text-slate-400 bg-slate-900/80 border border-slate-800 rounded-lg px-4 py-2.5">
+              <div className="text-xs text-fg-subtle bg-card border border-border rounded-lg px-4 py-2.5 shadow-sm">
                 {overlayReason}
               </div>
             ) : (
-              <div className="text-xs text-slate-500">
+              <div className="text-xs text-fg-muted">
                 {browserError ? '浏览器暂不可用' : '正在打开账号隔离浏览器…'}
               </div>
             )}
           </div>
         </>
       ) : (
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-slate-500">
-          <Globe className="w-10 h-10 mb-3 text-slate-700" />
-          <div className="text-sm font-medium text-slate-300 mb-1">
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-fg-muted">
+          <Globe className="w-10 h-10 mb-3 text-fg-muted opacity-50" />
+          <div className="text-sm font-medium text-foreground mb-1">
             未选择账号轨道
           </div>
           <p className="text-xs max-w-xs leading-relaxed">

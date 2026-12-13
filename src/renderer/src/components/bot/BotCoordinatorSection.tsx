@@ -12,6 +12,19 @@ import {
 import { useCoordinatorBindingActions } from '@renderer/components/chat/useCoordinatorBinding'
 import { AgentModelField } from '@renderer/components/chat/AgentModelField'
 
+function runtimeOptionBadgeClass(label: string): string {
+  if (label === '已安装' || label === '实测通过' || label === '鉴权就绪') {
+    return 'bg-success-surface text-success-fg border-success-fg/30'
+  }
+  if (label === '缺少鉴权') {
+    return 'bg-warning-surface text-warning-fg border-warning-fg/30'
+  }
+  if (label === '实测失败') {
+    return 'bg-danger-surface text-danger-fg border-danger-fg/30'
+  }
+  return 'bg-surface text-fg-muted border-border'
+}
+
 /**
  * Bot 设置面板的「主 Agent」一节：运行时列表 + 模型 + 示例模型。
  * 交互与对话页切换器一致（复用同一套 helpers 与保存逻辑）：
@@ -105,17 +118,21 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
   }
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-3 space-y-2.5">
-      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-        <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+    <section className="rounded-xl border border-border bg-card p-3.5 space-y-2.5">
+      <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+        <Cpu className="w-3.5 h-3.5 text-info-fg" />
         主 Agent
         <span
-          className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${scopeBadge.className}`}
+          className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${
+            isProjectScoped
+              ? 'bg-info-surface text-info-fg border-info-fg/30'
+              : 'bg-surface text-fg-muted border-border'
+          }`}
         >
           {scopeBadge.label}
         </span>
       </div>
-      <p className="text-[10px] text-slate-500 leading-relaxed">
+      <p className="text-[10px] text-fg-muted leading-relaxed">
         驱动这个 Bot 的 Agent 与模型，只对本项目生效，对下一条消息生效；其它项目不受影响。
       </p>
 
@@ -133,24 +150,24 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
               onClick={() => handleSelectRuntime(option)}
               className={`w-full rounded-lg border px-2.5 py-1.5 text-left flex items-center justify-between gap-2 transition-colors ${
                 isSelected
-                  ? 'border-indigo-500/50 bg-indigo-500/10'
-                  : 'border-transparent hover:bg-slate-800/70'
+                  ? 'border-border-hover bg-selected text-foreground'
+                  : 'border-transparent hover:bg-hover'
               } ${
                 option.available
-                  ? 'cursor-pointer text-slate-300'
-                  : 'cursor-not-allowed text-slate-500 opacity-70'
+                  ? 'cursor-pointer text-fg-subtle hover:text-foreground'
+                  : 'cursor-not-allowed text-fg-muted opacity-70'
               }`}
             >
               <span className="flex items-center gap-1.5 text-xs font-medium min-w-0">
                 <span
                   className={`w-3.5 h-3.5 shrink-0 flex items-center justify-center ${
-                    isSelected ? 'text-indigo-300' : 'text-transparent'
+                    isSelected ? 'text-foreground' : 'text-transparent'
                   }`}
                 >
                   <Check className="w-3.5 h-3.5" />
                 </span>
-                <span className={isSelected ? 'text-indigo-200' : undefined}>{option.name}</span>
-                <span className="text-[10px] font-mono text-slate-500">
+                <span className={isSelected ? 'text-foreground' : undefined}>{option.name}</span>
+                <span className="text-[10px] font-mono text-fg-muted">
                   {option.version ?? '未检出版本'}
                 </span>
               </span>
@@ -159,7 +176,7 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
                   <span
                     key={badge.label}
                     title={badge.title}
-                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${badge.className}`}
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${runtimeOptionBadgeClass(badge.label)}`}
                   >
                     {badge.label}
                   </span>
@@ -169,7 +186,7 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
           )
         })}
         {detectingRuntimes && (
-          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 px-1">
+          <div className="text-[11px] text-fg-subtle flex items-center gap-1.5 px-1">
             <Loader2 className="w-3 h-3 animate-spin" />
             正在探测本机 CLI…
           </div>
@@ -178,14 +195,14 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
 
       {/* 没选 Agent 时如实提示：Bot 无法回复，先装一个 Agent */}
       {currentRuntimeId === null && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300 leading-relaxed">
+        <div className="rounded-lg border border-warning-fg/30 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg leading-relaxed">
           还没有选择 Agent，Bot 暂时无法回复。请选一个已安装的 Agent。
         </div>
       )}
 
       {/* 来源与恢复全局 */}
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] text-slate-500">
+        <span className="text-[10px] text-fg-muted">
           来源：{isProjectScoped ? '本项目自设' : '沿用全局默认'}
         </span>
         {isProjectScoped && (
@@ -193,7 +210,7 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
             type="button"
             disabled={saving}
             onClick={handleRestoreGlobal}
-            className="text-[11px] text-amber-300 hover:text-amber-200 underline decoration-dotted underline-offset-2 transition-colors cursor-pointer disabled:opacity-60"
+            className="text-[11px] text-warning-fg hover:opacity-80 underline decoration-dotted underline-offset-2 transition-opacity cursor-pointer disabled:opacity-60"
           >
             恢复沿用全局默认
           </button>
@@ -202,7 +219,7 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
 
       {/* 模型 + 推理强度：选中 Agent 后才有；都留空=交给该 Agent 自己的默认 */}
       {currentRuntimeId !== null && (
-        <div className="pt-1.5 border-t border-slate-800/80 space-y-2.5">
+        <div className="pt-2 border-t border-border space-y-2.5">
           <AgentModelField
             inputId="bot-coordinator-model"
             currentRuntimeId={currentRuntimeId}
@@ -216,18 +233,18 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
           {effortChoices.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-slate-400">推理强度</span>
-                <span className="text-[10px] text-slate-500">留空用 Agent 默认</span>
+                <span className="text-[10px] text-fg-subtle">推理强度</span>
+                <span className="text-[10px] text-fg-muted">留空用 Agent 默认</span>
               </div>
               <div className="flex flex-wrap gap-1">
                 <button
                   type="button"
                   disabled={saving}
                   onClick={() => handleEffortChange('')}
-                  className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                  className={`px-2 py-0.5 rounded-md border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
                     effortDraft === ''
-                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                      ? 'bg-primary border-transparent text-primary-fg font-medium'
+                      : 'bg-surface border-border text-fg-subtle hover:text-foreground hover:border-border-hover'
                   }`}
                 >
                   默认
@@ -238,10 +255,10 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
                     type="button"
                     disabled={saving}
                     onClick={() => handleEffortChange(choice.id)}
-                    className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                    className={`px-2 py-0.5 rounded-md border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
                       effortDraft === choice.id
-                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                        ? 'bg-primary border-transparent text-primary-fg font-medium'
+                        : 'bg-surface border-border text-fg-subtle hover:text-foreground hover:border-border-hover'
                     }`}
                   >
                     {choice.label}
@@ -255,13 +272,13 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
 
       {/* 面板内反馈 */}
       {savedNote && (
-        <div className="text-[11px] text-emerald-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-success-fg flex items-start gap-1.5">
           <Check className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span className="min-w-0 break-words">{savedNote}</span>
         </div>
       )}
       {error && (
-        <div className="text-[11px] text-rose-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-danger-fg flex items-start gap-1.5">
           <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span className="min-w-0 break-words">{error}</span>
         </div>

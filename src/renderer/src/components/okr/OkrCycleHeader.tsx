@@ -20,27 +20,27 @@ export function CycleHeader({
   const badge = objectiveScoreBadge(score)
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3 space-y-2">
+    <div className="rounded-xl border border-border bg-card p-4 space-y-2.5">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-            <Target className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          <div className="flex items-center gap-1.5 text-[11px] text-fg-subtle">
+            <Target className="w-3.5 h-3.5 text-info-fg shrink-0" />
             本周期目标
           </div>
-          <div className="text-sm font-semibold text-slate-100 mt-1 leading-snug">
+          <div className="text-sm font-semibold text-foreground mt-1 leading-snug">
             {objective.title}
           </div>
         </div>
         {badge && (
           <span
-            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${badge.className}`}
+            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border shrink-0 ${badge.className}`}
           >
             {badge.label}
           </span>
         )}
       </div>
 
-      <div className="flex items-center gap-x-2 gap-y-1 flex-wrap text-[11px] text-slate-400">
+      <div className="flex items-center gap-x-2 gap-y-1 flex-wrap text-[11px] text-fg-subtle">
         <span className="inline-flex items-center gap-1">
           <CalendarDays className="w-3 h-3" />
           {objective.cycleStart} ~ {objective.cycleEnd}
@@ -51,10 +51,10 @@ export function CycleHeader({
           </span>
         )}
         <span
-          className={`text-[10px] px-1.5 py-0.5 rounded border ${
+          className={`text-[10px] px-1.5 py-0.5 rounded-md border ${
             objective.status === 'active'
-              ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
-              : 'bg-slate-800 text-slate-400 border-slate-700'
+              ? 'bg-success-surface text-success-fg border-success-fg/30'
+              : 'bg-surface text-fg-muted border-border'
           }`}
         >
           {objective.status === 'active' ? '进行中' : '已结束'}
@@ -126,7 +126,7 @@ export function CycleActions({
         type="button"
         disabled={saving}
         onClick={() => void runEvaluate()}
-        className="px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-sky-500/35 text-sky-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+        className="px-3 py-1.5 rounded-lg bg-info-surface hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed border border-info-fg/30 text-info-fg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer"
       >
         <RotateCcw className="w-3.5 h-3.5" />
         立即评分
@@ -136,10 +136,10 @@ export function CycleActions({
         disabled={saving}
         onClick={handleCloseClick}
         title="结束周期会生成本周期期末评分与复盘报告"
-        className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed border ${
+        className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed border ${
           confirmingClose
             ? 'bg-rose-600 hover:bg-rose-500 text-white border-transparent'
-            : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            : 'bg-card hover:bg-hover text-foreground border-border'
         }`}
       >
         {confirmingClose ? '再点一次确认结束' : '结束周期并复盘'}

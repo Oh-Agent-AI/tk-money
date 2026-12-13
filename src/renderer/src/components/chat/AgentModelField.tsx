@@ -108,6 +108,7 @@ export function AgentModelField({
     active: boolean
   ): ReactNode => (
     <button
+      key={modelId}
       type="button"
       role="option"
       aria-selected={selected}
@@ -117,22 +118,26 @@ export function AgentModelField({
       onClick={() => pickModel(modelId)}
       className={`w-full text-left px-2 py-1.5 rounded-md flex items-start gap-1.5 transition-colors cursor-pointer disabled:cursor-default ${
         selected
-          ? 'bg-indigo-500/15 text-indigo-200'
+          ? 'bg-selected text-foreground font-medium'
           : active
-            ? 'bg-slate-800/80 text-slate-200'
-            : 'text-slate-300 hover:bg-slate-800/70'
+            ? 'bg-hover text-foreground'
+            : 'text-fg-subtle hover:bg-hover hover:text-foreground'
       }`}
     >
-      <span className={`w-3.5 h-3.5 shrink-0 mt-0.5 flex items-center justify-center ${selected ? 'text-indigo-300' : 'text-transparent'}`}>
+      <span
+        className={`w-3.5 h-3.5 shrink-0 mt-0.5 flex items-center justify-center ${
+          selected ? 'text-foreground' : 'text-transparent'
+        }`}
+      >
         <Check className="w-3.5 h-3.5" />
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5">
           <span className="text-xs font-medium truncate">{label}</span>
-          <span className="text-[10px] font-mono text-slate-500 truncate">{modelId}</span>
+          <span className="text-[10px] font-mono text-fg-muted truncate">{modelId}</span>
         </span>
         {description && (
-          <span className="block text-[10px] text-slate-500 leading-relaxed">{description}</span>
+          <span className="block text-[10px] text-fg-muted leading-relaxed">{description}</span>
         )}
       </span>
     </button>
@@ -141,16 +146,16 @@ export function AgentModelField({
   return (
     <div ref={rootRef} className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <label htmlFor={inputId} className="text-[10px] text-slate-400">
+        <label htmlFor={inputId} className="text-[10px] text-fg-subtle">
           模型
         </label>
-        <span className="text-[10px] text-slate-500">
+        <span className="text-[10px] text-fg-muted">
           {choices.length > 0 ? `${choices.length} 个可选 · 留空用默认` : '留空用默认模型'}
         </span>
       </div>
 
       <div className="relative">
-        <Cpu className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <Cpu className="w-3.5 h-3.5 text-fg-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           id={inputId}
           type="text"
@@ -169,7 +174,7 @@ export function AgentModelField({
           onBlur={commitDraft}
           onKeyDown={handleKeyDown}
           placeholder={choices.length > 0 ? '搜索或输入模型，留空用默认' : '输入模型名，留空用默认'}
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 pl-7 pr-7 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-60"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover pl-7 pr-7 py-1.5 text-xs font-mono text-foreground placeholder:text-fg-muted focus:outline-none disabled:opacity-60"
         />
         <button
           type="button"
@@ -178,7 +183,7 @@ export function AgentModelField({
           aria-label={open ? '收起模型列表' : '展开模型列表'}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => setOpen((v) => !v)}
-          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-500 hover:text-slate-300 cursor-pointer disabled:cursor-default"
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-fg-muted hover:text-foreground cursor-pointer disabled:cursor-default"
         >
           <ChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
@@ -189,7 +194,7 @@ export function AgentModelField({
           id={`${inputId}-listbox`}
           role="listbox"
           aria-label="可选模型"
-          className="max-h-56 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-1 space-y-0.5"
+          className="max-h-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 space-y-0.5 shadow-lg"
         >
           {!query && (
             <button
@@ -201,11 +206,15 @@ export function AgentModelField({
               onClick={() => pickModel('')}
               className={`w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 text-xs transition-colors cursor-pointer ${
                 !modelDraft.trim()
-                  ? 'bg-indigo-500/15 text-indigo-200'
-                  : 'text-slate-300 hover:bg-slate-800/70'
+                  ? 'bg-selected text-foreground font-medium'
+                  : 'text-fg-subtle hover:bg-hover hover:text-foreground'
               }`}
             >
-              <span className={`w-3.5 h-3.5 flex items-center justify-center ${!modelDraft.trim() ? 'text-indigo-300' : 'text-transparent'}`}>
+              <span
+                className={`w-3.5 h-3.5 flex items-center justify-center ${
+                  !modelDraft.trim() ? 'text-foreground' : 'text-transparent'
+                }`}
+              >
                 <Check className="w-3.5 h-3.5" />
               </span>
               默认模型（留空）
@@ -230,7 +239,7 @@ export function AgentModelField({
               disabled={saving}
               onMouseDown={(e) => e.preventDefault()}
               onClick={commitDraft}
-              className="w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 text-xs text-amber-200/90 hover:bg-slate-800/70 transition-colors cursor-pointer"
+              className="w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 text-xs text-warning-fg hover:bg-hover transition-colors cursor-pointer"
             >
               <span className="w-3.5 h-3.5 shrink-0" />
               <span className="min-w-0">
@@ -240,7 +249,7 @@ export function AgentModelField({
           )}
 
           {filtered.length === 0 && !showCustomRow && (
-            <div className="px-2 py-2 text-[11px] text-slate-500">
+            <div className="px-2 py-2 text-[11px] text-fg-muted">
               {choices.length === 0
                 ? '该 Agent 没有内置模型列表，直接输入模型名即可。'
                 : '没有匹配的模型，可直接按原样输入。'}
@@ -249,7 +258,7 @@ export function AgentModelField({
         </div>
       )}
 
-      <p className="text-[10px] text-slate-500 leading-relaxed">
+      <p className="text-[10px] text-fg-muted leading-relaxed">
         {currentRuntimeId === 'cli_dsh'
           ? 'DSH 的默认路由（deepseek-official）需要 DEEPSEEK_API_KEY；用账号登录时选 deepseek-account/…，也可手填 provider/model。'
           : currentRuntimeId === 'cli_mcode'

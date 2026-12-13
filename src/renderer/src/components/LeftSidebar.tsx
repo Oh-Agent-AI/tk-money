@@ -1,101 +1,89 @@
-import { useState, type FormEvent } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Bot,
   ChevronDown,
-  Clapperboard,
-  FolderPlus,
+  ChevronRight,
+  Folder,
+  FolderArchive,
+  FolderOpen,
   Globe,
-  Layers,
+  Kanban,
+  LayoutGrid,
   Loader2,
-  Package,
+  Moon,
   Plus,
-  Radio,
+  Search,
   Settings,
+  Sun,
+  Tag,
   Target,
   X
 } from 'lucide-react'
-import type {
-  AccountKind,
-  AccountStage,
-  AccountTrack,
-  BotStatus,
-  MarketRegion,
-  Platform,
-  SkuTier
-} from '@shared/contracts'
+import type { AccountStage, AccountTrack, BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
-import { useNeedsYouItems } from '@renderer/lib/useNeedsYouItems'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
   verdictBadge
 } from '@renderer/components/okr/okr-helpers'
 
-const STAGE_META: Record<
-  AccountStage,
-  { label: string; badgeClass: string }
-> = {
+const COLLAPSED_ACCOUNTS_LIMIT = 4
+
+const STAGE_META: Record<AccountStage, { label: string; badgeClass: string }> = {
   setup: {
     label: '建号',
-    badgeClass: 'bg-slate-800 text-slate-300 border-slate-700'
+    badgeClass: 'bg-surface text-fg-subtle border-border'
   },
   warmup: {
     label: '养号',
-    badgeClass: 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+    badgeClass: 'bg-info-surface text-info-fg border-sky-500/30'
   },
   limited: {
-    label: '受限/试点带货',
-    badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+    label: '试点',
+    badgeClass: 'bg-warning-surface text-warning-fg border-amber-500/30'
   },
   selling: {
-    label: '带货期',
-    badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+    label: '带货',
+    badgeClass: 'bg-success-surface text-success-fg border-emerald-500/30'
   },
   scaling: {
-    label: '放量期',
-    badgeClass: 'bg-violet-500/15 text-violet-300 border-violet-500/30'
+    label: '放量',
+    badgeClass: 'bg-info-surface text-info-fg border-indigo-500/30'
   },
   paused: {
-    label: '已暂停',
-    badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+    label: '暂停',
+    badgeClass: 'bg-danger-surface text-danger-fg border-rose-500/30'
   }
 }
 
-const STATUS_DOT: Record<AccountTrack['statusLight'], string> = {
-  idle: 'bg-slate-500',
-  running: 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] animate-pulse',
-  needs_you: 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)] animate-pulse',
-  error: 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)]',
+const ACCOUNT_STATUS_DOT: Record<AccountTrack['statusLight'], string> = {
+  idle: 'bg-fg-muted',
+  running: 'bg-sky-400 animate-pulse',
+  needs_you: 'bg-amber-400 animate-pulse',
+  error: 'bg-rose-500',
   done: 'bg-emerald-400'
 }
 
-const TIER_BADGE: Record<SkuTier, string> = {
-  S: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
-  A: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
-  B: 'bg-slate-800 text-slate-300 border-slate-700'
-}
-
-const BOT_STATE_META: Record<
-  BotStatus['state'],
-  { label: string; dotClass: string }
-> = {
+const BOT_STATE_META: Record<BotStatus['state'], { label: string; dotClass: string }> = {
   idle: {
     label: '空闲',
-    dotClass: 'bg-slate-500'
+    dotClass: 'bg-fg-muted'
   },
   planning: {
-    label: '制定计划中',
-    dotClass: 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] animate-pulse'
+    label: '规划中',
+    dotClass: 'bg-sky-400 animate-pulse'
   },
   running: {
     label: '执行中',
-    dotClass: 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] animate-pulse'
+    dotClass: 'bg-sky-400 animate-pulse'
   },
   waiting: {
-    label: '等你处理',
-    dotClass: 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)] animate-pulse'
+    label: '待处理',
+    dotClass: 'bg-amber-400 animate-pulse'
   },
   paused: {
     label: '已暂停',
@@ -103,780 +91,623 @@ const BOT_STATE_META: Record<
   }
 }
 
-export function LeftSidebar() {
-  const {
-    projects,
-    selectedProjectId,
-    skus,
-    assets,
-    accounts,
-    selectedAccountId,
-    loading,
-    selectProject,
-    createProject,
-    createAccount,
-    createSku,
-    selectAccount,
-    setCenterView,
-    setPrimaryView
-  } = useAdeStore()
+function isTaskActive(task: Task): boolean {
+  return task.status !== 'done' && task.status !== 'cancelled'
+}
+
+function okrPillClass(verdict: string | undefined): string {
+  switch (verdict) {
+    case 'achieved':
+      return 'bg-success-surface text-success-fg border-emerald-500/30'
+    case 'partial':
+      return 'bg-warning-surface text-warning-fg border-amber-500/30'
+    case 'missed':
+      return 'bg-danger-surface text-danger-fg border-rose-500/30'
+    default:
+      return 'bg-surface text-fg-subtle border-border'
+  }
+}
+
+export interface LeftSidebarProps {
+  width?: number
+}
+
+export function LeftSidebar({ width }: LeftSidebarProps) {
+  const projects = useAdeStore((s) => s.projects)
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const skus = useAdeStore((s) => s.skus)
+  const assets = useAdeStore((s) => s.assets)
+  const benchmarks = useAdeStore((s) => s.benchmarks)
+  const accounts = useAdeStore((s) => s.accounts)
+  const selectedAccountId = useAdeStore((s) => s.selectedAccountId)
+  const tasks = useAdeStore((s) => s.tasks)
+  const runtimes = useAdeStore((s) => s.runtimes)
+  const loading = useAdeStore((s) => s.loading)
+  const selectProject = useAdeStore((s) => s.selectProject)
+  const selectAccount = useAdeStore((s) => s.selectAccount)
+  const setSettingsOpen = useAdeStore((s) => s.setSettingsOpen)
 
   const botStatus = useBotStore((s) => s.status)
   const botProfile = useBotStore((s) => s.profile)
   const okrOverview = useOkrStore((s) => s.overview)
-  const needsYouItems = useNeedsYouItems()
-  const needsYouCount = needsYouItems.length
+
+  const byProjectId = useGlobalPortfolioStore((s) => s.byProjectId)
+
+  const theme = useUiShellStore((s) => s.theme)
+  const toggleTheme = useUiShellStore((s) => s.toggleTheme)
+  const mainView = useUiShellStore((s) => s.mainView)
+  const setMainView = useUiShellStore((s) => s.setMainView)
+  const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
+  const rightPanelOpen = useUiShellStore((s) => s.rightPanelOpen)
+  const rightPanelTab = useUiShellStore((s) => s.rightPanelTab)
+  const openRightPanel = useUiShellStore((s) => s.openRightPanel)
+  const openCreateModal = useUiShellStore((s) => s.openCreateModal)
+  const setAssetLibraryProjectFilter = useUiShellStore((s) => s.setAssetLibraryProjectFilter)
+
+  const [searchQuery, setSearchQuery] = useState('')
+  const [accountsExpanded, setAccountsExpanded] = useState(false)
+
+  const resolvedWidth = width ?? leftSidebarWidth
+
+  const portfolioSummaries = useMemo(() => Object.values(byProjectId), [byProjectId])
+
+  const globalActiveTasksCount = useMemo(() => {
+    if (portfolioSummaries.length === 0) {
+      return tasks.filter(isTaskActive).length
+    }
+    return portfolioSummaries.reduce(
+      (sum, item) => sum + item.tasks.filter(isTaskActive).length,
+      0
+    )
+  }, [portfolioSummaries, tasks])
+
+  const globalMaterialsCount = useMemo(() => {
+    if (portfolioSummaries.length === 0) {
+      return assets.length + benchmarks.length
+    }
+    return portfolioSummaries.reduce(
+      (sum, item) => sum + item.assets.length + item.benchmarks.length,
+      0
+    )
+  }, [portfolioSummaries, assets.length, benchmarks.length])
+
+  const normalizedQuery = searchQuery.trim().toLowerCase()
+
+  const filteredProjects = useMemo(() => {
+    if (!normalizedQuery) return projects
+    return projects.filter((p) => {
+      const projectMatch =
+        p.name.toLowerCase().includes(normalizedQuery) ||
+        p.market.toLowerCase().includes(normalizedQuery) ||
+        p.category.toLowerCase().includes(normalizedQuery)
+      if (projectMatch) return true
+
+      const projectAccounts =
+        p.id === selectedProjectId ? accounts : (byProjectId[p.id]?.accounts ?? [])
+      return projectAccounts.some((acc) =>
+        acc.name.toLowerCase().includes(normalizedQuery)
+      )
+    })
+  }, [projects, normalizedQuery, selectedProjectId, accounts, byProjectId])
 
   const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null
-
-  // 侧栏入口行的目标与评分：评分结论取自后端复盘报告，不在前端另算
-  const okrObjective = okrOverview?.objective ?? null
-  const okrBadge = okrObjective
-    ? (objectiveScoreBadge(objectiveScoreFromOverview(okrOverview)) ?? verdictBadge(null))
-    : null
-
-  // New project form state
-  const [showNewProject, setShowNewProject] = useState(false)
-  const [projName, setProjName] = useState('')
-  const [projMarket, setProjMarket] = useState<MarketRegion>('US')
-  const [projCategory, setProjCategory] = useState('')
-  const [projDailyBudget, setProjDailyBudget] = useState('100')
-
-  // New account form state
-  const [showNewAccount, setShowNewAccount] = useState(false)
-  const [accName, setAccName] = useState('')
-  const [accPlatform, setAccPlatform] = useState<Platform>('tiktok')
-  const [accKind, setAccKind] = useState<AccountKind>('tiktok_affiliate')
-  const [accProxy, setAccProxy] = useState('')
-  const [accStage, setAccStage] = useState<AccountStage>('warmup')
-
-  // SKU 与素材 collapsible group state
-  const [materialGroupOpen, setMaterialGroupOpen] = useState(false)
-  const [showNewSku, setShowNewSku] = useState(false)
-  const [skuCode, setSkuCode] = useState('')
-  const [skuName, setSkuName] = useState('')
-  const [skuTier, setSkuTier] = useState<SkuTier>('S')
-  const [skuMarginPct, setSkuMarginPct] = useState('45')
-  const [skuBudget, setSkuBudget] = useState('30')
-
-  const handleCreateProject = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!projName.trim() || !projCategory.trim()) return
-    const daily = Number(projDailyBudget) || 50
-    const created = await createProject({
-      name: projName.trim(),
-      market: projMarket,
-      category: projCategory.trim(),
-      budgetDailyUsd: daily,
-      budgetMonthlyUsd: daily * 30
-    })
-    if (created) {
-      setProjName('')
-      setProjCategory('')
-      setShowNewProject(false)
-    }
-  }
-
-  const handlePlatformChange = (platform: Platform) => {
-    setAccPlatform(platform)
-    if (platform === 'youtube_shorts') {
-      setAccKind('youtube_channel')
-    } else if (accKind === 'youtube_channel') {
-      setAccKind('tiktok_affiliate')
-    }
-  }
-
-  const handleCreateAccount = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!selectedProjectId || !accName.trim()) return
-    const created = await createAccount({
-      projectId: selectedProjectId,
-      name: accName.trim(),
-      platform: accPlatform,
-      accountKind: accKind,
-      proxyUrl: accProxy.trim() ? accProxy.trim() : null,
-      stage: accStage
-    })
-    if (created) {
-      setAccName('')
-      setAccProxy('')
-      setShowNewAccount(false)
-    }
-  }
-
-  const handleCreateSku = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!selectedProjectId || !skuCode.trim() || !skuName.trim()) return
-    const marginVal = Math.max(0, Math.min(100, Number(skuMarginPct) || 40)) / 100
-    const created = await createSku({
-      projectId: selectedProjectId,
-      code: skuCode.trim(),
-      name: skuName.trim(),
-      tier: skuTier,
-      grossMarginRate: marginVal,
-      budgetDailyUsd: Number(skuBudget) || 20
-    })
-    if (created) {
-      setSkuCode('')
-      setSkuName('')
-      setShowNewSku(false)
-    }
-  }
-
-  const openAccountInBrowser = (accountId: string) => {
-    void selectAccount(accountId)
-    setPrimaryView('browser')
-  }
-
-  const openSkuForm = () => {
-    setMaterialGroupOpen(true)
-    setShowNewSku(true)
-  }
-
   const isEmptyProject =
     Boolean(selectedProject) && !loading && accounts.length === 0 && skus.length === 0
 
+  const activeProjectActiveTasksCount = useMemo(
+    () => tasks.filter(isTaskActive).length,
+    [tasks]
+  )
+
+  const okrObjective = okrOverview?.objective ?? null
+  const okrScore = objectiveScoreFromOverview(okrOverview)
+  const okrBadge = okrObjective ? (objectiveScoreBadge(okrScore) ?? verdictBadge(null)) : null
+
   const botMeta = botStatus ? BOT_STATE_META[botStatus.state] : null
-  // 侧栏显示 Bot 的名字；介绍还没加载出来时回退到「项目 Bot」；悬停说明用一句话定位
-  const botName = botProfile?.name?.trim() || '项目 Bot'
+  const botName = botProfile?.name?.trim() || '项目管家'
   const botTagline = botProfile?.tagline?.trim() || ''
 
-  const openBotSettings = () => setPrimaryView('bot')
+  const externalCliCount = runtimes.filter(
+    (r) => r.id !== 'local_builtin' && r.available
+  ).length
+
+  const matchingAccounts = useMemo(() => {
+    if (!normalizedQuery) return accounts
+    const projectMatched =
+      selectedProject &&
+      (selectedProject.name.toLowerCase().includes(normalizedQuery) ||
+        selectedProject.market.toLowerCase().includes(normalizedQuery) ||
+        selectedProject.category.toLowerCase().includes(normalizedQuery))
+    if (projectMatched) return accounts
+    const accountMatches = accounts.filter((acc) =>
+      acc.name.toLowerCase().includes(normalizedQuery)
+    )
+    return accountMatches.length > 0 ? accountMatches : accounts
+  }, [accounts, normalizedQuery, selectedProject])
+
+  const visibleAccounts =
+    accountsExpanded || normalizedQuery
+      ? matchingAccounts
+      : matchingAccounts.slice(0, COLLAPSED_ACCOUNTS_LIMIT)
+  const hiddenAccountsCount = Math.max(0, matchingAccounts.length - visibleAccounts.length)
+
+  const handleOpenAccountBrowser = (accountId: string) => {
+    void selectAccount(accountId)
+    openRightPanel('browser')
+  }
+
+  const handleSelectProject = (projectId: string) => {
+    void selectProject(projectId)
+    if (mainView === 'global-board' || mainView === 'asset-library') {
+      setMainView('chat')
+    }
+  }
 
   return (
-    <aside className="w-[280px] shrink-0 h-full flex flex-col bg-slate-950 border-r border-slate-800/80 select-none">
-      {/* Project Selector */}
-      <div className="p-3 border-b border-slate-800/80">
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-              当前项目
-            </span>
-            {selectedProject?.isDemo && (
-              <span
-                className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                title="该项目及其初始任务、审批为内置示例数据，非真实线上运营结果"
-              >
-                示例
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowNewProject((v) => !v)}
-            className="text-xs text-indigo-400 hover:text-indigo-300 flex items-center gap-1 transition-colors cursor-pointer"
-          >
-            {showNewProject ? (
-              <>
-                <X className="w-3.5 h-3.5" />
-                收起
-              </>
-            ) : (
-              <>
-                <FolderPlus className="w-3.5 h-3.5" />
-                新建项目
-              </>
-            )}
-          </button>
-        </div>
+    <aside
+      style={{ width: `${resolvedWidth}px` }}
+      className="bg-sidebar border-r border-border text-foreground h-full shrink-0 flex flex-col select-none min-w-0"
+    >
+      {/* Top Global Section */}
+      <div className="px-2 pt-2.5 pb-2 border-b border-border space-y-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => setMainView('global-board')}
+          className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+            mainView === 'global-board'
+              ? 'bg-selected text-foreground'
+              : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+          }`}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">全局看板</span>
+          </span>
+          <span className="text-[11px] font-mono text-fg-muted shrink-0">
+            {globalActiveTasksCount}
+          </span>
+        </button>
 
-        <div className="relative">
-          <select
-            aria-label="选择当前项目"
-            value={selectedProjectId ?? ''}
-            onChange={(e) => {
-              if (e.target.value) void selectProject(e.target.value)
-            }}
-            className="w-full appearance-none bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-lg px-3 py-2 pr-8 text-sm font-medium text-slate-100 focus:outline-none focus:border-indigo-500 transition-colors cursor-pointer"
-          >
-            {projects.length === 0 ? (
-              <option value="">{loading ? '正在加载项目…' : '暂无项目，请先新建'}</option>
-            ) : (
-              projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.isDemo ? '[示例] ' : ''}
-                  {p.name} ({p.market})
-                </option>
-              ))
-            )}
-          </select>
-          <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setAssetLibraryProjectFilter('all')
+            setMainView('asset-library')
+          }}
+          className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+            mainView === 'asset-library'
+              ? 'bg-selected text-foreground'
+              : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+          }`}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <FolderArchive className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">素材与资料库</span>
+          </span>
+          <span className="text-[11px] font-mono text-fg-muted shrink-0">
+            {globalMaterialsCount}
+          </span>
+        </button>
+      </div>
 
-        {selectedProject && (
-          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-400 px-0.5">
-            <span className="truncate">
-              {selectedProject.category} · 日预算 ${selectedProject.budgetDailyUsd}
+      {/* Middle Scrollable Projects Tree */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2.5 space-y-2">
+        {/* Projects Section Header & Search */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-1 px-1">
+            <span className="text-[11px] font-medium text-fg-muted tracking-wide">
+              项目空间
             </span>
-            <span className="font-mono text-slate-500 shrink-0">
-              素材 {assets.length}
-            </span>
-          </div>
-        )}
-
-        {showNewProject && (
-          <form
-            onSubmit={handleCreateProject}
-            className="mt-2.5 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2"
-          >
-            <input
-              type="text"
-              placeholder="项目名称，如 美区家居带货"
-              value={projName}
-              onChange={(e) => setProjName(e.target.value)}
-              required
-              className="w-full bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                value={projMarket}
-                onChange={(e) => setProjMarket(e.target.value as MarketRegion)}
-                className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-              >
-                <option value="US">美区 (US)</option>
-                <option value="SEA">东南亚 (SEA)</option>
-                <option value="OTHER">其他市场</option>
-              </select>
-              <input
-                type="number"
-                min={1}
-                placeholder="日预算 $"
-                value={projDailyBudget}
-                onChange={(e) => setProjDailyBudget(e.target.value)}
-                className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-            <input
-              type="text"
-              placeholder="核心类目，如 3C数码 / 美妆个护"
-              value={projCategory}
-              onChange={(e) => setProjCategory(e.target.value)}
-              required
-              className="w-full bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-            />
             <button
-              type="submit"
-              className="w-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium py-1.5 rounded-md transition-colors cursor-pointer"
+              type="button"
+              onClick={() => openCreateModal('project')}
+              title="新建项目"
+              aria-label="新建项目"
+              className="p-1 rounded-md text-fg-subtle hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
             >
-              创建并切换
+              <Plus className="w-3.5 h-3.5" />
             </button>
-          </form>
+          </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-fg-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索项目或账号"
+              aria-label="搜索项目或账号"
+              className="w-full rounded-lg bg-input border border-border focus:border-border-hover pl-7 pr-7 py-1 text-xs text-foreground placeholder:text-fg-muted focus:outline-none transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="清除搜索"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-fg-muted hover:text-foreground cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Project Accordion List */}
+        {loading && projects.length === 0 ? (
+          <div className="py-6 flex items-center justify-center gap-1.5 text-xs text-fg-muted">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            正在加载项目…
+          </div>
+        ) : filteredProjects.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border p-3 text-center space-y-2">
+            <p className="text-xs text-fg-muted">
+              {normalizedQuery ? '未匹配到项目或账号' : '暂无项目'}
+            </p>
+            {!normalizedQuery && (
+              <button
+                type="button"
+                onClick={() => openCreateModal('project')}
+                className="px-2.5 py-1 rounded-lg bg-surface hover:bg-hover border border-border text-xs text-foreground cursor-pointer"
+              >
+                + 新建项目
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {filteredProjects.map((project) => {
+              const isActive = project.id === selectedProjectId
+              const summary = byProjectId[project.id]
+
+              if (!isActive) {
+                const summaryBotMeta = summary?.botStatus
+                  ? BOT_STATE_META[summary.botStatus.state]
+                  : BOT_STATE_META.idle
+                const pendingCount = summary
+                  ? summary.approvals.filter((a) => a.status === 'pending').length +
+                    summary.tasks.filter(
+                      (t) =>
+                        t.status === 'needs_you' ||
+                        t.status === 'failed' ||
+                        t.status === 'review'
+                    ).length
+                  : 0
+
+                return (
+                  <button
+                    key={project.id}
+                    type="button"
+                    onClick={() => handleSelectProject(project.id)}
+                    className="w-full h-[34px] px-2 rounded-lg text-left flex items-center justify-between gap-1.5 text-xs text-fg-subtle hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+                    title={`${project.name} (${project.market}) · ${project.category}`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                      <Folder className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                      <span className="truncate font-medium">
+                        {project.name} ({project.market})
+                      </span>
+                      {project.isDemo && (
+                        <span className="px-1 py-0.2 rounded text-[10px] bg-warning-surface text-warning-fg shrink-0">
+                          示例
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {pendingCount > 0 && (
+                        <span
+                          className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-warning-surface text-warning-fg"
+                          title={`${pendingCount} 项待处理`}
+                        >
+                          {pendingCount}
+                        </span>
+                      )}
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${summaryBotMeta.dotClass}`}
+                        title={`管家状态: ${summaryBotMeta.label}`}
+                      />
+                    </span>
+                  </button>
+                )
+              }
+
+              return (
+                <div key={project.id} className="space-y-1 pb-1">
+                  {/* Expanded Active Project Header */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (mainView === 'global-board' || mainView === 'asset-library') {
+                        setMainView('chat')
+                      }
+                    }}
+                    className="w-full h-[34px] px-2 rounded-lg text-left flex items-center justify-between gap-1.5 text-xs font-semibold text-foreground bg-surface hover:bg-hover transition-colors cursor-pointer"
+                    title={`${project.name} (${project.market}) · ${project.category}`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <ChevronDown className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                      <FolderOpen className="w-3.5 h-3.5 text-foreground shrink-0" />
+                      <span className="truncate">
+                        {project.name} ({project.market})
+                      </span>
+                    </span>
+                    {project.isDemo && (
+                      <span
+                        className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-warning-surface text-warning-fg border border-amber-500/30 shrink-0"
+                        title="该项目及其初始任务、审批为内置示例数据"
+                      >
+                        示例
+                      </span>
+                    )}
+                  </button>
+
+                  {/* Empty Project Onboarding Card */}
+                  {isEmptyProject && (
+                    <div className="ml-3 rounded-xl border border-border bg-card p-2.5 space-y-1.5">
+                      <div className="text-[11px] font-semibold text-foreground">
+                        新项目准备清单
+                      </div>
+                      <p className="text-[11px] text-fg-muted leading-relaxed">
+                        先配置账号、核心 SKU 与实拍素材，即可开始推进。
+                      </p>
+                      <div className="space-y-1 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => openCreateModal('account')}
+                          className="w-full px-2 py-1.5 rounded-lg bg-surface hover:bg-hover border border-border text-[11px] text-foreground flex items-center gap-1.5 transition-colors cursor-pointer text-left"
+                        >
+                          <Plus className="w-3 h-3 text-success-fg shrink-0" />
+                          <span className="truncate">1. 添加账号轨道</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openCreateModal('sku')}
+                          className="w-full px-2 py-1.5 rounded-lg bg-surface hover:bg-hover border border-border text-[11px] text-foreground flex items-center gap-1.5 transition-colors cursor-pointer text-left"
+                        >
+                          <Plus className="w-3 h-3 text-warning-fg shrink-0" />
+                          <span className="truncate">2. 添加核心 SKU</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAssetLibraryProjectFilter(project.id)
+                            setMainView('asset-library')
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg bg-surface hover:bg-hover border border-border text-[11px] text-foreground flex items-center gap-1.5 transition-colors cursor-pointer text-left"
+                        >
+                          <FolderArchive className="w-3 h-3 text-info-fg shrink-0" />
+                          <span className="truncate">3. 打开资料库导入素材</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Management Triad */}
+                  <div className="pl-3 space-y-0.5">
+                    {/* 1. Bot Chat */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setMainView('chat')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          setMainView('chat')
+                        }
+                      }}
+                      title={botTagline ? `${botName}：${botTagline}` : '与项目管家对话'}
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer focus:outline-none ${
+                        mainView === 'chat'
+                          ? 'bg-selected text-foreground font-medium'
+                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Bot className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{botName}</span>
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0">
+                        {botMeta && (
+                          <span className="flex items-center gap-1 text-[10px] text-fg-muted">
+                            <span className={`w-1.5 h-1.5 rounded-full ${botMeta.dotClass}`} />
+                            <span>{botMeta.label}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          title="管家配置"
+                          aria-label="打开管家配置"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openRightPanel('bot')
+                          }}
+                          className="p-0.5 rounded-md text-fg-muted hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+                        >
+                          <Settings className="w-3 h-3" />
+                        </button>
+                      </span>
+                    </div>
+
+                    {/* 2. OKR */}
+                    <button
+                      type="button"
+                      onClick={() => setMainView('okr')}
+                      title="查看本周期目标、关键结果评分与复盘"
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                        mainView === 'okr'
+                          ? 'bg-selected text-foreground font-medium'
+                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Target className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">目标与考核</span>
+                      </span>
+                      {okrBadge && (
+                        <span
+                          className={`text-[10px] font-medium px-1.5 py-0.2 rounded-md border shrink-0 ${okrPillClass(
+                            okrScore?.verdict
+                          )}`}
+                        >
+                          {okrBadge.label}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* 3. Project Board */}
+                    <button
+                      type="button"
+                      onClick={() => setMainView('project-board')}
+                      title="查看本项目冲刺与任务看板"
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                        mainView === 'project-board'
+                          ? 'bg-selected text-foreground font-medium'
+                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Kanban className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">项目看板</span>
+                      </span>
+                      <span className="text-[11px] font-mono text-fg-muted shrink-0">
+                        {activeProjectActiveTasksCount}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Channel & SKU Subgroup */}
+                  <div className="pl-3 pt-1.5 space-y-0.5">
+                    <div className="flex items-center justify-between gap-1 px-2 py-0.5">
+                      <span className="text-[11px] font-medium text-fg-muted">
+                        渠道与选品
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openCreateModal('account')}
+                        title="添加账号轨道"
+                        aria-label="添加账号轨道"
+                        className="p-0.5 rounded-md text-fg-muted hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    {visibleAccounts.map((acc) => {
+                      const stageMeta = STAGE_META[acc.stage]
+                      const isAccountFocused =
+                        acc.id === selectedAccountId &&
+                        rightPanelOpen &&
+                        rightPanelTab === 'browser'
+
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => handleOpenAccountBrowser(acc.id)}
+                          title={`${acc.name} · 在沙盒浏览器中打开`}
+                          className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                            isAccountFocused
+                              ? 'bg-selected text-foreground font-medium'
+                              : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                ACCOUNT_STATUS_DOT[acc.statusLight]
+                              }`}
+                            />
+                            <span className="truncate">{acc.name}</span>
+                          </span>
+                          <span className="flex items-center gap-1 shrink-0">
+                            <span
+                              className={`text-[10px] px-1.5 py-0.2 rounded-md border ${stageMeta.badgeClass}`}
+                            >
+                              {stageMeta.label}
+                            </span>
+                            <Globe className="w-3 h-3 text-fg-muted" />
+                          </span>
+                        </button>
+                      )
+                    })}
+
+                    {!normalizedQuery && matchingAccounts.length > COLLAPSED_ACCOUNTS_LIMIT && (
+                      <button
+                        type="button"
+                        onClick={() => setAccountsExpanded((v) => !v)}
+                        className="w-full px-2 py-1 rounded-md text-[11px] text-fg-muted hover:text-foreground hover:bg-hover text-left transition-colors cursor-pointer"
+                      >
+                        {accountsExpanded
+                          ? '收起部分账号'
+                          : `展开其余 ${hiddenAccountsCount} 个账号`}
+                      </button>
+                    )}
+
+                    {/* Main SKU & Assets Row */}
+                    <button
+                      type="button"
+                      onClick={() => openRightPanel('assets')}
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                        rightPanelOpen && rightPanelTab === 'assets'
+                          ? 'bg-selected text-foreground font-medium'
+                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Tag className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">主推 SKU 与资产</span>
+                      </span>
+                      <span className="text-[11px] font-mono text-fg-muted shrink-0">
+                        {skus.length} · {assets.length}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
 
-      {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-5">
-        {/* Empty Project Quick Onboarding Card */}
-        {isEmptyProject && (
-          <div className="rounded-xl bg-indigo-950/30 border border-indigo-500/30 p-3 space-y-2">
-            <div className="text-xs font-semibold text-indigo-200">
-              新项目准备清单
-            </div>
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              先完善账号轨道、主推 SKU 并导入实拍素材，项目 Bot 即可开始拆解与执行。
-            </p>
-            <div className="grid grid-cols-1 gap-1.5 pt-0.5">
-              <button
-                type="button"
-                onClick={() => setShowNewAccount(true)}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 text-emerald-400" />
-                1. 添加账号轨道
-              </button>
-              <button
-                type="button"
-                onClick={openSkuForm}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5 text-amber-400" />
-                2. 添加核心 SKU
-              </button>
-              <button
-                type="button"
-                onClick={() => setPrimaryView('studio')}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-              >
-                <Clapperboard className="w-3.5 h-3.5 text-indigo-400" />
-                3. 打开素材工坊导入实拍
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* 项目 Bot Row */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => setCenterView('chat')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault()
-              setCenterView('chat')
-            }
-          }}
-          className="w-full rounded-xl p-2.5 border bg-slate-900/45 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700 transition-all cursor-pointer text-left focus:outline-none focus:ring-1 focus:ring-indigo-500"
-          title={botTagline ? `${botName}：${botTagline}` : '与项目 Bot 对话'}
-        >
-          <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  botMeta ? botMeta.dotClass : 'bg-slate-700'
-                }`}
-                title={botMeta ? `Bot 状态: ${botMeta.label}` : 'Bot 状态暂未连接'}
-              />
-              <span className="text-xs font-semibold text-slate-100 flex items-center gap-1.5 min-w-0">
-                <Bot className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                <span className="truncate">{botName}</span>
-              </span>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              {botMeta && (
-                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded border bg-slate-800 text-slate-300 border-slate-700">
-                  {botMeta.label}
-                </span>
-              )}
-              {needsYouCount > 0 && (
-                <span
-                  className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold font-mono leading-4 bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                  title={`${needsYouCount} 项待你处理`}
-                >
-                  {needsYouCount}
-                </span>
-              )}
-              <button
-                type="button"
-                title="Bot 介绍与 Agent 配置"
-                aria-label="打开 Bot 设置"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  openBotSettings()
-                }}
-                className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15 transition-colors cursor-pointer shrink-0"
-              >
-                <Settings className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* 目标与考核 Row：目标标题（截断）+ 得分结论徽标 */}
+      {/* Bottom Fixed Footer */}
+      <div className="h-[38px] px-2.5 border-t border-border flex items-center justify-between gap-2 shrink-0">
         <button
           type="button"
-          onClick={() => setPrimaryView('okr')}
-          className="w-full rounded-xl p-2.5 border bg-slate-900/45 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700 transition-all cursor-pointer text-left focus:outline-none focus:ring-1 focus:ring-indigo-500"
-          title="查看本周期目标、关键结果评分与复盘"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+          className="px-2 py-1 rounded-md text-xs text-fg-subtle hover:text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <Target className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span className="text-xs font-semibold text-slate-100 shrink-0">
-                目标与考核
-              </span>
-              <span className="text-[11px] text-slate-400 truncate min-w-0 flex-1">
-                {okrObjective ? okrObjective.title : '未设定目标'}
-              </span>
-            </div>
-            {okrBadge && (
-              <span
-                className={`text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0 ${okrBadge.className}`}
-                title="O 评分结论（来自最近一次复盘）"
-              >
-                {okrBadge.label}
-              </span>
-            )}
-          </div>
+          {theme === 'dark' ? (
+            <>
+              <Moon className="w-3.5 h-3.5" />
+              <span>深色</span>
+            </>
+          ) : (
+            <>
+              <Sun className="w-3.5 h-3.5" />
+              <span>浅色</span>
+            </>
+          )}
         </button>
 
-        {/* Account Tracks Section */}
-        <section>
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-1.5">
-              <Radio className="w-3.5 h-3.5 text-emerald-400" />
-              <h2 className="text-xs font-semibold text-slate-200 tracking-wide">
-                账号轨道
-              </h2>
-              <span className="text-[11px] text-slate-500 font-mono">
-                {accounts.length}
-              </span>
-            </div>
-            {selectedProjectId && (
-              <button
-                type="button"
-                onClick={() => setShowNewAccount((v) => !v)}
-                className="text-xs text-slate-400 hover:text-indigo-300 flex items-center gap-0.5 transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                添加账号
-              </button>
-            )}
-          </div>
-
-          {showNewAccount && selectedProjectId && (
-            <form
-              onSubmit={handleCreateAccount}
-              className="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2"
-            >
-              <input
-                type="text"
-                placeholder="账号昵称，如 @us_home_01"
-                value={accName}
-                onChange={(e) => setAccName(e.target.value)}
-                required
-                className="w-full bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  value={accPlatform}
-                  onChange={(e) => handlePlatformChange(e.target.value as Platform)}
-                  className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="tiktok">TikTok</option>
-                  <option value="youtube_shorts">YT Shorts</option>
-                </select>
-                <select
-                  value={accStage}
-                  onChange={(e) => setAccStage(e.target.value as AccountStage)}
-                  className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="setup">建号 (setup)</option>
-                  <option value="warmup">养号 (warmup)</option>
-                  <option value="limited">受限/试点带货 (limited)</option>
-                  <option value="selling">带货期 (selling)</option>
-                  <option value="scaling">放量期 (scaling)</option>
-                  <option value="paused">已暂停 (paused)</option>
-                </select>
-              </div>
-              <select
-                value={accKind}
-                onChange={(e) => setAccKind(e.target.value as AccountKind)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-              >
-                {accPlatform === 'tiktok' ? (
-                  <>
-                    <option value="tiktok_affiliate">TikTok 达人带货号</option>
-                    <option value="tiktok_official">TikTok 官方店号</option>
-                    <option value="tiktok_marketing">TikTok 营销矩阵号</option>
-                  </>
-                ) : (
-                  <option value="youtube_channel">YouTube Shorts 频道</option>
-                )}
-              </select>
-              <input
-                type="text"
-                placeholder="独立代理（可选）如 socks5://127.0.0.1:7890"
-                value={accProxy}
-                onChange={(e) => setAccProxy(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-              />
-              <div className="flex gap-1.5">
-                <button
-                  type="submit"
-                  className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium py-1.5 rounded-md transition-colors cursor-pointer"
-                >
-                  保存账号
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowNewAccount(false)}
-                  className="px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-md transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-              </div>
-            </form>
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          title={
+            externalCliCount > 0
+              ? `已探测到 ${externalCliCount} 个可用本机外部 CLI 执行引擎 · 打开设置`
+              : '打开全局设置'
+          }
+          className="px-2 py-1 rounded-md text-xs text-fg-subtle hover:text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer"
+        >
+          <Settings className="w-3.5 h-3.5" />
+          <span>设置</span>
+          {externalCliCount > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-semibold bg-success-surface text-success-fg">
+              {externalCliCount}
+            </span>
           )}
-
-          {loading && accounts.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center">
-              <p className="text-xs text-slate-500 flex items-center justify-center gap-1.5">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                正在加载项目…
-              </p>
-            </div>
-          ) : accounts.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center space-y-2">
-              <p className="text-xs text-slate-500">
-                暂无账号轨道，创建独立隔离沙盒后即可开始执行
-              </p>
-              {selectedProjectId && (
-                <button
-                  type="button"
-                  onClick={() => setShowNewAccount(true)}
-                  className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-indigo-300 cursor-pointer"
-                >
-                  + 添加第一个账号
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {accounts.map((acc) => {
-                const selected = acc.id === selectedAccountId
-                const stageMeta = STAGE_META[acc.stage]
-                const progressPct =
-                  acc.objectiveTarget > 0
-                    ? Math.min(
-                        100,
-                        Math.round((acc.objectiveCurrent / acc.objectiveTarget) * 100)
-                      )
-                    : 0
-
-                return (
-                  <div
-                    key={acc.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => openAccountInBrowser(acc.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        openAccountInBrowser(acc.id)
-                      }
-                    }}
-                    className={`w-full text-left rounded-xl p-2.5 border transition-all cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500 ${
-                      selected
-                        ? 'bg-slate-900 border-indigo-500/70 shadow-[0_0_0_1px_rgba(99,102,241,0.25)]'
-                        : 'bg-slate-900/45 border-slate-800/80 hover:bg-slate-900/80 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1.5 mb-1.5">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${STATUS_DOT[acc.statusLight]}`}
-                          title={`状态: ${acc.statusLight}`}
-                        />
-                        <span className="text-xs font-semibold text-slate-100 truncate">
-                          {acc.name}
-                        </span>
-                        <span
-                          className={`text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0 ${stageMeta.badgeClass}`}
-                        >
-                          {stageMeta.label}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        title="在账号浏览器中打开此账号"
-                        aria-label={`在账号浏览器中打开 ${acc.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          openAccountInBrowser(acc.id)
-                        }}
-                        className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15 transition-colors cursor-pointer shrink-0"
-                      >
-                        <Globe className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {/* One-line objective with progress */}
-                    <div>
-                      <div className="flex items-center justify-between text-[11px] mb-1">
-                        <span className="text-slate-400 truncate pr-2">
-                          {acc.objectiveTitle}
-                        </span>
-                        <span className="text-slate-300 font-mono shrink-0">
-                          {acc.objectiveCurrent}/{acc.objectiveTarget} {acc.objectiveUnit}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            selected ? 'bg-indigo-400' : 'bg-emerald-500/80'
-                          }`}
-                          style={{ width: `${progressPct}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* SKU 与素材 Collapsible Group */}
-        <section className="rounded-xl border border-slate-800/80 bg-slate-900/30">
-          <button
-            type="button"
-            onClick={() => setMaterialGroupOpen((v) => !v)}
-            aria-expanded={materialGroupOpen}
-            className="w-full flex items-center justify-between gap-1.5 px-2.5 py-2 text-left cursor-pointer hover:bg-slate-900/60 rounded-xl transition-colors"
-          >
-            <div className="flex items-center gap-1.5">
-              <Package className="w-3.5 h-3.5 text-amber-400" />
-              <h2 className="text-xs font-semibold text-slate-200 tracking-wide">
-                SKU 与素材
-              </h2>
-              <span className="text-[11px] text-slate-500 font-mono">
-                {skus.length} · {assets.length}
-              </span>
-            </div>
-            <ChevronDown
-              className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
-                materialGroupOpen ? 'rotate-180' : ''
-              }`}
-            />
-          </button>
-
-          {materialGroupOpen && (
-            <div className="px-2.5 pb-2.5 space-y-3 border-t border-slate-800/80 pt-2.5">
-              {/* SKU Pool */}
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-medium text-slate-400">
-                    SKU 选品池
-                  </span>
-                  {selectedProjectId && (
-                    <button
-                      type="button"
-                      onClick={() => setShowNewSku((v) => !v)}
-                      className="text-xs text-slate-400 hover:text-indigo-300 flex items-center gap-0.5 transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      添加 SKU
-                    </button>
-                  )}
-                </div>
-
-                {showNewSku && selectedProjectId && (
-                  <form
-                    onSubmit={handleCreateSku}
-                    className="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2"
-                  >
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <input
-                        type="text"
-                        placeholder="编码 如 SKU-01"
-                        value={skuCode}
-                        onChange={(e) => setSkuCode(e.target.value)}
-                        required
-                        className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-                      />
-                      <select
-                        value={skuTier}
-                        onChange={(e) => setSkuTier(e.target.value as SkuTier)}
-                        className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-                      >
-                        <option value="S">S 级主推</option>
-                        <option value="A">A 级潜力</option>
-                        <option value="B">B 级测款</option>
-                      </select>
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="商品名称，如 磁吸感应夜灯"
-                      value={skuName}
-                      onChange={(e) => setSkuName(e.target.value)}
-                      required
-                      className="w-full bg-slate-950 border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-                    />
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <input
-                        type="number"
-                        min={1}
-                        max={99}
-                        placeholder="毛利率 %"
-                        value={skuMarginPct}
-                        onChange={(e) => setSkuMarginPct(e.target.value)}
-                        className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        placeholder="日预算 $"
-                        value={skuBudget}
-                        onChange={(e) => setSkuBudget(e.target.value)}
-                        className="bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-                      />
-                    </div>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="submit"
-                        className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium py-1.5 rounded-md transition-colors cursor-pointer"
-                      >
-                        加入选品池
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowNewSku(false)}
-                        className="px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-md transition-colors cursor-pointer"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </form>
-                )}
-
-                {skus.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-800 p-3 text-center space-y-2">
-                    <p className="text-[11px] text-slate-500">
-                      暂无 SKU，添加核心爆款以便 Bot 匹配卖点
-                    </p>
-                    {selectedProjectId && (
-                      <button
-                        type="button"
-                        onClick={() => setShowNewSku(true)}
-                        className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-amber-300 cursor-pointer"
-                      >
-                        + 添加 SKU
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {skus.map((sku) => (
-                      <div
-                        key={sku.id}
-                        className="rounded-lg px-2.5 py-2 bg-slate-900/45 border border-slate-800/70 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`text-[10px] font-bold px-1.5 py-0.2 rounded border ${TIER_BADGE[sku.tier]}`}
-                            >
-                              {sku.tier}
-                            </span>
-                            <span className="text-xs font-medium text-slate-200 truncate">
-                              {sku.name}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                            {sku.code} · 日预算 ${sku.budgetDailyUsd}
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-xs font-semibold text-emerald-400 flex items-center gap-0.5 justify-end">
-                            {Math.round(sku.grossMarginRate * 100)}%
-                          </div>
-                          <div className="text-[10px] text-slate-500">毛利率</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Materials Entry */}
-              <div className="rounded-lg border border-dashed border-slate-800 p-2.5 flex items-center justify-between gap-2 bg-slate-900/30">
-                <div className="text-[11px] text-slate-400">
-                  {assets.length > 0
-                    ? `已导入 ${assets.length} 个素材，可在素材工坊管理`
-                    : '尚未导入工厂实拍素材'}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPrimaryView('studio')}
-                  className="px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] text-indigo-300 shrink-0 cursor-pointer"
-                >
-                  导入素材
-                </button>
-              </div>
-            </div>
-          )}
-        </section>
+        </button>
       </div>
     </aside>
   )

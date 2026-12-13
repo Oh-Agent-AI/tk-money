@@ -3,7 +3,7 @@ import type { BotAction, BotMessage, Task } from '@shared/contracts'
 import { ROLE_META, TASK_STATUS_META } from '@renderer/components/task-card/meta'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
-import { parseBotText, type ChatInlineSegment } from './chat-helpers'
+import { parseBotRichBlocks, type ChatInlineSegment } from './chat-helpers'
 import { PlanMessageCard } from './PlanMessageCard'
 import {
   BotAvatar,
@@ -19,7 +19,7 @@ function InlineSegments({ segments }: { segments: ChatInlineSegment[] }) {
       {segments.map((segment, idx) => {
         if (segment.kind === 'bold') {
           return (
-            <strong key={idx} className="font-semibold text-slate-100">
+            <strong key={idx} className="font-semibold text-foreground">
               {segment.text}
             </strong>
           )
@@ -28,7 +28,7 @@ function InlineSegments({ segments }: { segments: ChatInlineSegment[] }) {
           return (
             <code
               key={idx}
-              className="font-mono text-[11px] bg-slate-800/80 text-amber-200 px-1 py-0.5 rounded"
+              className="font-mono text-[11px] bg-surface border border-border text-foreground px-1 py-0.5 rounded"
             >
               {segment.text}
             </code>
@@ -41,24 +41,69 @@ function InlineSegments({ segments }: { segments: ChatInlineSegment[] }) {
 }
 
 export function BotTextBody({ text }: { text: string }) {
-  const blocks = parseBotText(text)
+  const blocks = parseBotRichBlocks(text)
   if (blocks.length === 0) return null
   return (
-    <div className="space-y-1">
-      {blocks.map((block, idx) =>
-        block.kind === 'bullet' ? (
-          <div key={idx} className="flex gap-1.5">
-            <span className="text-indigo-400 shrink-0">•</span>
-            <span className="flex-1 min-w-0">
-              <InlineSegments segments={block.segments} />
-            </span>
-          </div>
-        ) : (
+    <div className="space-y-1.5">
+      {blocks.map((block, idx) => {
+        if (block.kind === 'table') {
+          return (
+            <div
+              key={idx}
+              className="my-1.5 overflow-x-auto rounded-lg border border-border bg-card"
+            >
+              <table className="w-full text-xs border-collapse">
+                <thead className="bg-surface border-b border-border">
+                  <tr>
+                    {block.headers.map((headerCells, colIdx) => (
+                      <th
+                        key={colIdx}
+                        className="px-2.5 py-1.5 text-left font-semibold text-foreground border-r border-border last:border-r-0"
+                      >
+                        <InlineSegments segments={headerCells} />
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, rowIdx) => (
+                    <tr
+                      key={rowIdx}
+                      className="border-b border-border last:border-b-0"
+                    >
+                      {row.map((cellSegments, colIdx) => (
+                        <td
+                          key={colIdx}
+                          className="px-2.5 py-1.5 text-fg-subtle border-r border-border last:border-r-0 align-top"
+                        >
+                          <InlineSegments segments={cellSegments} />
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        }
+
+        if (block.kind === 'bullet') {
+          return (
+            <div key={idx} className="flex gap-2">
+              <span className="text-fg-muted shrink-0">•</span>
+              <span className="flex-1 min-w-0">
+                <InlineSegments segments={block.segments} />
+              </span>
+            </div>
+          )
+        }
+
+        return (
           <p key={idx} className="whitespace-pre-wrap">
             <InlineSegments segments={block.segments} />
           </p>
         )
-      )}
+      })}
     </div>
   )
 }
@@ -100,7 +145,7 @@ function MessageActions({
   }
 
   return (
-    <div className="space-y-1.5 pt-1">
+    <div className="space-y-1.5 pt-1.5">
       {hasRejectAction && (
         <input
           type="text"
@@ -111,10 +156,10 @@ function MessageActions({
               ? '修改备注（必填，说明需要修改什么）...'
               : '驳回备注（选填，建议写明原因）...'
           }
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-amber-500/60 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
         />
       )}
-      {noteError && <p className="text-[11px] text-rose-300">{noteError}</p>}
+      {noteError && <p className="text-[11px] text-danger-fg">{noteError}</p>}
       <div className="flex items-center justify-end gap-1.5 flex-wrap">
         {message.actions.map((action) => (
           <button
@@ -122,10 +167,10 @@ function MessageActions({
             type="button"
             disabled={acted || acting}
             onClick={() => runAction(action)}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               action.recommended
-                ? 'bg-indigo-600 hover:bg-indigo-500 text-white border border-transparent'
-                : 'bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200'
+                ? 'bg-primary text-primary-fg hover:opacity-90 border border-transparent'
+                : 'bg-surface hover:bg-hover border border-border text-foreground'
             }`}
           >
             {action.label}
@@ -140,28 +185,28 @@ function ProgressCard({ message, tasks }: { message: BotMessage; tasks: Task[] }
   const task = message.taskId ? tasks.find((item) => item.id === message.taskId) ?? null : null
   const statusMeta = task ? TASK_STATUS_META[task.status] : null
   return (
-    <div className="max-w-[86%] rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 space-y-1">
+    <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 space-y-1">
       <div className="flex items-center gap-2 flex-wrap">
         <button
           type="button"
           onClick={() => message.taskId && useAdeStore.getState().selectTask(message.taskId)}
-          className="text-xs font-medium text-sky-300 hover:text-sky-200 hover:underline text-left min-w-0 truncate cursor-pointer"
+          className="text-xs font-medium text-info-fg hover:underline text-left min-w-0 truncate cursor-pointer"
           title={task?.title ?? message.taskId ?? undefined}
         >
           {task?.title ?? '任务进展'}
         </button>
         {statusMeta && (
-          <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${statusMeta.badgeClass}`}>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-md border shrink-0 ${statusMeta.badgeClass}`}>
             {statusMeta.label}
           </span>
         )}
         {task && (
-          <span className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${ROLE_META[task.agentRole].className}`}>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded-md border shrink-0 ${ROLE_META[task.agentRole].className}`}>
             {ROLE_META[task.agentRole].label}
           </span>
         )}
       </div>
-      <p className="text-[11px] text-slate-300 leading-relaxed whitespace-pre-wrap">{message.text}</p>
+      <p className="text-xs text-fg-subtle leading-relaxed whitespace-pre-wrap">{message.text}</p>
     </div>
   )
 }
@@ -172,7 +217,8 @@ export function ChatMessageItem({
   tasks,
   acted,
   acting,
-  pendingToken
+  pendingToken,
+  botName = '项目管家'
 }: {
   message: BotMessage
   projectId: string
@@ -180,11 +226,12 @@ export function ChatMessageItem({
   acted: boolean
   acting: boolean
   pendingToken: string | null
+  botName?: string
 }) {
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[78%] rounded-2xl rounded-br-sm bg-indigo-600/90 text-white px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap">
+        <div className="max-w-[78%] rounded-2xl bg-user-bubble text-foreground px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap">
           {message.text}
         </div>
       </div>
@@ -194,8 +241,11 @@ export function ChatMessageItem({
   if (message.kind === 'plan') {
     return (
       <WithAttribution note={message.generatedBy}>
-        <div className="flex gap-2">
-          <BotAvatar />
+        <article className="space-y-2 py-1">
+          <div className="flex items-center gap-2">
+            <BotAvatar />
+            <span className="text-xs font-medium text-fg-subtle">{botName}</span>
+          </div>
           <PlanMessageCard
             message={message}
             projectId={projectId}
@@ -203,7 +253,7 @@ export function ChatMessageItem({
             acting={acting}
             pendingToken={pendingToken}
           />
-        </div>
+        </article>
       </WithAttribution>
     )
   }
@@ -211,10 +261,13 @@ export function ChatMessageItem({
   if (message.kind === 'progress') {
     return (
       <WithAttribution note={message.generatedBy}>
-        <div className="flex gap-2">
-          <BotAvatar />
+        <article className="space-y-2 py-1">
+          <div className="flex items-center gap-2">
+            <BotAvatar />
+            <span className="text-xs font-medium text-fg-subtle">{botName}</span>
+          </div>
           <ProgressCard message={message} tasks={tasks} />
-        </div>
+        </article>
       </WithAttribution>
     )
   }
@@ -222,28 +275,39 @@ export function ChatMessageItem({
   const isNeedsYou = message.kind === 'needs_you'
   const isReport = message.kind === 'report'
   const isRetro = message.kind === 'retro'
-  return (
-    <WithAttribution note={message.generatedBy}>
-      <div className="flex gap-2">
-        <BotAvatar />
-        <div
-          className={`max-w-[86%] rounded-2xl rounded-bl-sm border px-3.5 py-2 space-y-1.5 ${
-            isNeedsYou
-              ? 'border-amber-500/30 bg-amber-950/15'
-              : 'border-slate-800 bg-slate-900 text-slate-200'
-          }`}
-        >
-          {(isNeedsYou || isReport || isRetro) && (
-            <div className="flex items-center gap-1.5">
-              {isNeedsYou ? <KindChip label="需要你决策" /> : isReport ? <ReportChip /> : <RetroChip />}
-            </div>
-          )}
-          <div className="text-sm leading-relaxed">
+
+  if (isNeedsYou) {
+    return (
+      <WithAttribution note={message.generatedBy}>
+        <article className="rounded-xl border border-amber-500/35 bg-warning-surface px-3.5 py-2.5 space-y-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <BotAvatar />
+            <span className="text-xs font-medium text-foreground">{botName}</span>
+            <KindChip label="需要你决策" />
+          </div>
+          <div className="text-sm text-foreground leading-relaxed">
             <BotTextBody text={message.text} />
           </div>
           <MessageActions message={message} projectId={projectId} acted={acted} acting={acting} />
+        </article>
+      </WithAttribution>
+    )
+  }
+
+  return (
+    <WithAttribution note={message.generatedBy}>
+      <article className="space-y-2 py-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <BotAvatar />
+          <span className="text-xs font-medium text-fg-subtle">{botName}</span>
+          {isReport && <ReportChip />}
+          {isRetro && <RetroChip />}
         </div>
-      </div>
+        <div className="text-sm text-foreground leading-relaxed space-y-1.5">
+          <BotTextBody text={message.text} />
+          <MessageActions message={message} projectId={projectId} acted={acted} acting={acting} />
+        </div>
+      </article>
     </WithAttribution>
   )
 }

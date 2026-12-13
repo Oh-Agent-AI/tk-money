@@ -10,11 +10,11 @@ import {
 } from './okr-helpers'
 
 const INPUT_CLASS =
-  'w-full bg-slate-950 border border-slate-800 rounded-md px-2 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500'
+  'w-full bg-input border border-border rounded-lg px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none focus:border-border-hover'
 
 const SELECT_CLASS = `${INPUT_CLASS} cursor-pointer`
 
-const FIELD_LABEL_CLASS = 'text-[10px] text-slate-400'
+const FIELD_LABEL_CLASS = 'text-[10px] text-fg-subtle'
 
 type NumericField = number | null | 'invalid'
 
@@ -111,19 +111,19 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      className="rounded-xl border border-slate-800/90 bg-slate-900/45 p-3 space-y-2.5"
+      className="rounded-xl border border-border bg-card p-4 space-y-3"
     >
       <div className="space-y-0.5">
         <div className="flex items-center gap-1.5">
-          <Upload className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-          <h3 className="text-xs font-semibold text-slate-200">录入平台数据</h3>
+          <Upload className="w-3.5 h-3.5 text-info-fg shrink-0" />
+          <h3 className="text-xs font-semibold text-foreground">录入平台数据</h3>
         </div>
-        <p className="text-[11px] text-slate-500 leading-relaxed">
+        <p className="text-[11px] text-fg-muted leading-relaxed">
           填平台后台的累计值，不是增量；评分口径由各 KR 的指标设定决定。
         </p>
       </div>
 
-      <div className="grid grid-cols-2 gap-1.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <label className="space-y-1">
           <span className={FIELD_LABEL_CLASS}>账号（必选）</span>
           <select
@@ -167,7 +167,7 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
         />
       </label>
 
-      <div className="grid grid-cols-2 gap-1.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <label className="space-y-1">
           <span className={FIELD_LABEL_CLASS}>粉丝数</span>
           <input
@@ -262,16 +262,16 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
       </div>
 
       {accounts.length === 0 && (
-        <p className="text-[11px] text-amber-300/90">
+        <p className="text-[11px] text-warning-fg">
           还没有账号轨道，先在侧栏添加账号才能录入数据。
         </p>
       )}
-      {error && <p className="text-[11px] text-rose-300">{error}</p>}
+      {error && <p className="text-[11px] text-danger-fg">{error}</p>}
 
       <button
         type="submit"
         disabled={saving || accounts.length === 0 || !accountId}
-        className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+        className="w-full py-2 rounded-lg bg-primary hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:border disabled:border-border text-primary-fg text-xs font-medium flex items-center justify-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed"
       >
         {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
         记录数据

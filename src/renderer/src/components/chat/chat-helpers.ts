@@ -16,6 +16,87 @@ export interface ChatTextBlock {
   segments: ChatInlineSegment[]
 }
 
+export interface ChatTableBlock {
+  kind: 'table'
+  headers: ChatInlineSegment[][]
+  rows: ChatInlineSegment[][][]
+}
+
+export type ChatRichBlock = ChatTextBlock | ChatTableBlock
+
+function isTableRowLine(line: string): boolean {
+  if (!line.includes('|')) return false
+  const pipeCount = (line.match(/\|/g) ?? []).length
+  return pipeCount >= 2 || (line.startsWith('|') && line.endsWith('|'))
+}
+
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim()
+  const unwrapped = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+  return unwrapped.split('|').map((cell) => cell.trim())
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  if (!isTableRowLine(line)) return false
+  const cells = splitTableCells(line)
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell))
+}
+
+export function parseBotRichBlocks(text: string): ChatRichBlock[] {
+  const blocks: ChatRichBlock[] = []
+  const lines = text.split(/\r?\n/)
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i].trim()
+    if (!line) {
+      i += 1
+      continue
+    }
+
+    if (
+      isTableRowLine(line) &&
+      i + 1 < lines.length &&
+      isTableRowLine(lines[i + 1].trim())
+    ) {
+      const tableLines: string[] = [line]
+      let j = i + 1
+      while (j < lines.length && isTableRowLine(lines[j].trim())) {
+        tableLines.push(lines[j].trim())
+        j += 1
+      }
+
+      const rawHeaders = splitTableCells(tableLines[0])
+      const hasSeparator = tableLines.length >= 2 && isTableSeparatorLine(tableLines[1])
+      const bodyStart = hasSeparator ? 2 : 1
+      const colCount = rawHeaders.length
+      const headers = rawHeaders.map((cell) => parseInlineSegments(cell))
+      const rows = tableLines.slice(bodyStart).map((rowLine) => {
+        const rawCells = splitTableCells(rowLine)
+        const normalized: ChatInlineSegment[][] = []
+        for (let c = 0; c < colCount; c += 1) {
+          normalized.push(parseInlineSegments(rawCells[c] ?? ''))
+        }
+        return normalized
+      })
+
+      blocks.push({ kind: 'table', headers, rows })
+      i = j
+      continue
+    }
+
+    const bulletMatch = /^[-•]\s+(.*)$/.exec(line)
+    if (bulletMatch) {
+      blocks.push({ kind: 'bullet', segments: parseInlineSegments(bulletMatch[1]) })
+    } else {
+      blocks.push({ kind: 'line', segments: parseInlineSegments(line) })
+    }
+    i += 1
+  }
+
+  return blocks
+}
+
 const INLINE_PATTERN = /\*\*([^*]+)\*\*|`([^`]+)`/g
 
 export function parseInlineSegments(line: string): ChatInlineSegment[] {

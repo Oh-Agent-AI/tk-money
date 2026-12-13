@@ -87,12 +87,12 @@ export function BoardView() {
     .join(' · ')
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-slate-950 text-slate-200">
-      <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/95 shrink-0">
-        <p className="text-xs text-slate-400 truncate">
+    <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
+      <div className="px-5 py-2.5 border-b border-border bg-panel/80 shrink-0">
+        <p className="text-xs text-fg-subtle truncate">
           {summary}
           {hiddenCount > 0 && (
-            <span className="text-amber-300/90">
+            <span className="text-warning-fg">
               {' '}
               · 已隐藏 {hiddenCount} 项失败/已取消（勾选下方选项查看）
             </span>
@@ -100,12 +100,12 @@ export function BoardView() {
         </p>
       </div>
 
-      <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/70 flex items-center gap-3 flex-wrap shrink-0">
+      <div className="px-5 py-2.5 border-b border-border bg-surface flex items-center gap-3 flex-wrap shrink-0">
         <select
           aria-label="按账号筛选"
           value={filterAccountId}
           onChange={(e) => setFilterAccountId(e.target.value)}
-          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+          className="bg-input border border-border rounded-lg px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:border-border-hover cursor-pointer"
         >
           <option value="all">全部账号</option>
           {accounts.map((acc) => (
@@ -120,7 +120,7 @@ export function BoardView() {
           aria-label="按负责人筛选"
           value={filterAssignee}
           onChange={(e) => setFilterAssignee(e.target.value)}
-          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+          className="bg-input border border-border rounded-lg px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:border-border-hover cursor-pointer"
         >
           <option value="all">全部负责人</option>
           {assignees.map((name) => (
@@ -130,12 +130,12 @@ export function BoardView() {
           ))}
         </select>
 
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-slate-900">
+        <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover transition-colors">
           <input
             type="checkbox"
             checked={showFailedCancelled}
             onChange={(e) => setShowFailedCancelled(e.target.checked)}
-            className="accent-indigo-500 cursor-pointer"
+            className="accent-primary cursor-pointer"
           />
           <span>显示失败与已取消</span>
         </label>
@@ -144,15 +144,15 @@ export function BoardView() {
       <div className="flex-1 min-h-0 overflow-auto p-5">
         {tasks.length === 0 ? (
           <div className="h-full flex items-center justify-center">
-            <div className="max-w-md w-full rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-6 text-center space-y-3">
-              <FolderKanban className="w-8 h-8 text-indigo-400 mx-auto" />
-              <p className="text-xs text-slate-400 leading-relaxed">
+            <div className="max-w-md w-full rounded-2xl border border-dashed border-border bg-panel p-6 text-center space-y-3">
+              <FolderKanban className="w-8 h-8 text-fg-muted mx-auto" />
+              <p className="text-xs text-fg-subtle leading-relaxed">
                 {EMPTY_PROJECT_TEXT}
               </p>
               <button
                 type="button"
                 onClick={() => setCenterView('chat')}
-                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3.5 py-2 rounded-lg bg-primary hover:opacity-90 text-primary-fg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-opacity"
               >
                 <MessageSquare className="w-3.5 h-3.5" />
                 去对话
@@ -182,7 +182,7 @@ export function BoardView() {
                 <BoardColumnShell
                   title={TASK_STATUS_META.failed.label}
                   dotClass={TASK_STATUS_META.failed.dotClass}
-                  headerAccent="border-rose-500/40"
+                  headerAccent="border-danger-fg/40"
                   emptyText="当前筛选条件下无失败任务"
                   tasks={failedTasks}
                 >
@@ -191,7 +191,7 @@ export function BoardView() {
                 <BoardColumnShell
                   title={TASK_STATUS_META.cancelled.label}
                   dotClass={TASK_STATUS_META.cancelled.dotClass}
-                  headerAccent="border-slate-700/80"
+                  headerAccent="border-border"
                   emptyText="当前筛选条件下无已取消任务"
                   tasks={cancelledTasks}
                 >

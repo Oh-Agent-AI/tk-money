@@ -93,8 +93,8 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
   const errorLine = validationError ?? profileError
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-3 space-y-3">
-      <div className="text-xs font-semibold text-slate-200">介绍</div>
+    <section className="rounded-xl border border-border bg-card p-3.5 space-y-3">
+      <div className="text-xs font-semibold text-foreground">介绍</div>
 
       {/* 名字：点一下就地编辑，提交到草稿，落库由「保存」统一完成 */}
       <BotNameField
@@ -106,12 +106,12 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
       {/* 一句话定位 */}
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
-          <label htmlFor="bot-tagline" className="text-[10px] text-slate-500">
+          <label htmlFor="bot-tagline" className="text-[10px] text-fg-subtle">
             一句话定位
           </label>
           <span
             className={`text-[10px] font-mono ${
-              validation.tagline ? 'text-rose-300' : 'text-slate-500'
+              validation.tagline ? 'text-danger-fg' : 'text-fg-muted'
             }`}
           >
             {draft.tagline.length} / {BOT_TAGLINE_MAX_LENGTH}
@@ -123,20 +123,20 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
           value={draft.tagline}
           onChange={(e) => setDraft((d) => ({ ...d, tagline: e.target.value }))}
           placeholder="这个项目的 AI 项目经理：把目标拆成任务，派给执行 Agent，盯住进度和结果。"
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
         />
-        {validation.tagline && <p className="text-[11px] text-rose-300">{validation.tagline}</p>}
+        {validation.tagline && <p className="text-[11px] text-danger-fg">{validation.tagline}</p>}
       </div>
 
       {/* 工作方式说明 */}
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
-          <label htmlFor="bot-instructions" className="text-[10px] text-slate-500">
+          <label htmlFor="bot-instructions" className="text-[10px] text-fg-subtle">
             工作方式说明（绑定外部 Agent 时进入提示词）
           </label>
           <span
             className={`text-[10px] font-mono ${
-              validation.instructions ? 'text-rose-300' : 'text-slate-500'
+              validation.instructions ? 'text-danger-fg' : 'text-fg-muted'
             }`}
           >
             {draft.instructions.length} / {BOT_INSTRUCTIONS_MAX_LENGTH}
@@ -148,16 +148,16 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
           value={draft.instructions}
           onChange={(e) => setDraft((d) => ({ ...d, instructions: e.target.value }))}
           placeholder="告诉 Bot 它是谁、按什么流程工作、怎么向你汇报…"
-          className="w-full resize-y rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none leading-relaxed"
+          className="w-full resize-y rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none leading-relaxed"
         />
         {validation.instructions && (
-          <p className="text-[11px] text-rose-300">{validation.instructions}</p>
+          <p className="text-[11px] text-danger-fg">{validation.instructions}</p>
         )}
       </div>
 
       {/* 用模板填充：只预填定位和工作方式，覆盖前先二次确认 */}
       <div className="flex items-center gap-1.5 flex-wrap">
-        <span className="text-[10px] text-slate-500 flex items-center gap-1">
+        <span className="text-[10px] text-fg-muted flex items-center gap-1">
           <Sparkles className="w-3 h-3" />
           用模板填充：
         </span>
@@ -170,10 +170,10 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
               disabled={saving}
               title={armed ? '再点一次将覆盖定位与工作方式' : template.tagline}
               onClick={() => handleTemplateClick(template)}
-              className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:opacity-60 ${
+              className={`px-1.5 py-0.5 rounded-md border text-[10px] transition-colors cursor-pointer disabled:opacity-60 ${
                 armed
-                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                  ? 'bg-warning-surface border-warning-fg/40 text-warning-fg'
+                  : 'bg-surface border-border text-fg-subtle hover:text-foreground hover:border-border-hover'
               }`}
             >
               {armed ? '再点一次覆盖' : template.label}
@@ -183,19 +183,19 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
       </div>
 
       {/* 权限边界说明（spec §10）：介绍属于「只是告诉模型」这一层 */}
-      <p className="text-[10px] text-slate-500 leading-relaxed">
+      <p className="text-[10px] text-fg-muted leading-relaxed">
         介绍决定 Bot 怎么想、怎么说，不能放宽权限：发布、花钱、改目标仍然要 CEO 确认。
       </p>
 
       {/* 反馈：失败红色错误行；成功简短提示 */}
       {errorLine && (
-        <div className="text-[11px] text-rose-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-danger-fg flex items-start gap-1.5">
           <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span className="min-w-0 break-words">{errorLine}</span>
         </div>
       )}
       {flash && (
-        <div className="text-[11px] text-emerald-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-success-fg flex items-start gap-1.5">
           <Check className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span>{flash}</span>
         </div>
@@ -206,10 +206,10 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
           type="button"
           disabled={saving || !dirty || Boolean(validationError)}
           onClick={() => void handleSave()}
-          className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
             dirty && !validationError
-              ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
-              : 'bg-slate-900 border border-slate-800 text-slate-500'
+              ? 'bg-primary hover:opacity-90 text-primary-fg'
+              : 'bg-surface border border-border text-fg-muted'
           }`}
         >
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}

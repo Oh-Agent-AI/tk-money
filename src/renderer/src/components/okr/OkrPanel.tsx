@@ -37,7 +37,7 @@ export function OkrPanel() {
     return (
       <PanelHint
         text="目标数据加载中…"
-        icon={<Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+        icon={<Loader2 className="w-4 h-4 animate-spin text-fg-muted" />}
       />
     )
   }
@@ -46,12 +46,12 @@ export function OkrPanel() {
     return (
       <PanelHint
         text={error ?? '暂无目标数据，引擎就绪后会自动加载'}
-        icon={<AlertCircle className="w-4 h-4 text-rose-400" />}
+        icon={<AlertCircle className="w-4 h-4 text-danger-fg" />}
         action={
           <button
             type="button"
             onClick={() => void useOkrStore.getState().load(selectedProjectId)}
-            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-indigo-300 transition-colors cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-border text-xs text-foreground transition-colors cursor-pointer"
           >
             重试
           </button>
@@ -64,17 +64,17 @@ export function OkrPanel() {
 
   if (!objective) {
     return (
-      <div className="flex-1 min-h-0 flex items-center justify-center p-6">
-        <div className="max-w-sm w-full rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-5 text-center space-y-3">
-          <Target className="w-7 h-7 text-indigo-400 mx-auto" />
-          <p className="text-xs text-slate-400 leading-relaxed">
+      <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-background text-foreground">
+        <div className="max-w-sm w-full rounded-2xl border border-dashed border-border bg-panel p-5 text-center space-y-3">
+          <Target className="w-7 h-7 text-fg-muted mx-auto" />
+          <p className="text-xs text-fg-subtle leading-relaxed">
             这个项目还没有目标。在对话里下达目标后，Bot
             会随计划提出本周期 OKR 草案，确认计划即生效；之后可以在这里录入平台数据、看评分和复盘。
           </p>
           <button
             type="button"
             onClick={() => setCenterView('chat')}
-            className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-2 rounded-lg bg-primary hover:opacity-90 text-primary-fg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-opacity"
           >
             <MessageSquare className="w-3.5 h-3.5" />
             去对话下目标
@@ -88,52 +88,54 @@ export function OkrPanel() {
   const score = objectiveScoreFromOverview(overview)
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
-      {error && (
-        <div className="rounded-lg border border-rose-500/35 bg-rose-950/30 px-2.5 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">
-          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span className="min-w-0 break-words">{error}</span>
-        </div>
-      )}
-      {flash && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-2 text-[11px] text-emerald-200 flex items-start gap-1.5">
-          <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span className="min-w-0">{flash}</span>
-        </div>
-      )}
+    <div className="flex-1 min-h-0 overflow-y-auto bg-background text-foreground">
+      <div className="max-w-4xl mx-auto w-full p-6 space-y-5">
+        {error && (
+          <div className="rounded-lg border border-danger-fg/30 bg-danger-surface px-3 py-2 text-xs text-danger-fg flex items-start gap-1.5">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="min-w-0 break-words">{error}</span>
+          </div>
+        )}
+        {flash && (
+          <div className="rounded-lg border border-success-fg/30 bg-success-surface px-3 py-2 text-xs text-success-fg flex items-start gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="min-w-0">{flash}</span>
+          </div>
+        )}
 
-      <CycleHeader objective={objective} score={score} />
+        <CycleHeader objective={objective} score={score} />
 
-      <KeyResultList
-        keyResults={overview.keyResults}
-        latestEvaluations={overview.latestEvaluations}
-        editable={objective.status === 'active'}
-        saving={saving}
-        onFeedback={setFlash}
-      />
-
-      {objective.status === 'active' && (
-        <CycleActions objectiveId={objective.id} saving={saving} onFeedback={setFlash} />
-      )}
-
-      {objective.status === 'active' && (
-        <OkrMetricForm
-          key={selectedProjectId}
-          projectId={selectedProjectId}
-          accounts={accounts}
-          skus={skus}
+        <KeyResultList
+          keyResults={overview.keyResults}
+          latestEvaluations={overview.latestEvaluations}
+          editable={objective.status === 'active'}
           saving={saving}
           onFeedback={setFlash}
         />
-      )}
 
-      <RetroList
-        retrospectives={overview.retrospectives}
-        projectId={selectedProjectId}
-        onFeedback={setFlash}
-      />
+        {objective.status === 'active' && (
+          <CycleActions objectiveId={objective.id} saving={saving} onFeedback={setFlash} />
+        )}
 
-      <MemorySection memory={overview.memory} />
+        {objective.status === 'active' && (
+          <OkrMetricForm
+            key={selectedProjectId}
+            projectId={selectedProjectId}
+            accounts={accounts}
+            skus={skus}
+            saving={saving}
+            onFeedback={setFlash}
+          />
+        )}
+
+        <RetroList
+          retrospectives={overview.retrospectives}
+          projectId={selectedProjectId}
+          onFeedback={setFlash}
+        />
+
+        <MemorySection memory={overview.memory} />
+      </div>
     </div>
   )
 }
@@ -143,11 +145,11 @@ function MemorySection({ memory }: { memory: ProjectMemoryEntry[] }) {
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-xs font-semibold text-slate-200">项目记忆</h3>
-        <span className="text-[11px] text-slate-500 font-mono">{memory.length}</span>
+        <h3 className="text-xs font-semibold text-foreground">项目记忆</h3>
+        <span className="text-[11px] text-fg-muted font-mono">{memory.length}</span>
       </div>
       {memory.length === 0 ? (
-        <p className="text-[11px] text-slate-500">
+        <p className="text-[11px] text-fg-muted">
           暂无项目记忆。确认复盘后，报告里的经验沉淀会写入这里。
         </p>
       ) : (
@@ -155,12 +157,12 @@ function MemorySection({ memory }: { memory: ProjectMemoryEntry[] }) {
           {memory.map((entry) => (
             <div
               key={entry.id}
-              className="rounded-lg border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 space-y-1"
+              className="rounded-xl border border-border bg-card px-3 py-2.5 space-y-1"
             >
-              <p className="text-[11px] text-slate-300 leading-relaxed whitespace-pre-wrap">
+              <p className="text-[11px] text-fg-subtle leading-relaxed whitespace-pre-wrap">
                 {entry.content}
               </p>
-              <p className="text-[10px] text-slate-500 font-mono">
+              <p className="text-[10px] text-fg-muted font-mono">
                 {formatDateTime(entry.createdAt)}
               </p>
             </div>
@@ -181,10 +183,10 @@ function PanelHint({
   action?: ReactNode
 }) {
   return (
-    <div className="flex-1 min-h-0 flex items-center justify-center p-6">
+    <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-background text-foreground">
       <div className="flex flex-col items-center gap-2.5 text-center">
-        {icon ?? <Target className="w-6 h-6 text-slate-600" />}
-        <p className="text-xs text-slate-400 max-w-[320px] leading-relaxed">{text}</p>
+        {icon ?? <Target className="w-6 h-6 text-fg-muted" />}
+        <p className="text-xs text-fg-subtle max-w-[320px] leading-relaxed">{text}</p>
         {action}
       </div>
     </div>

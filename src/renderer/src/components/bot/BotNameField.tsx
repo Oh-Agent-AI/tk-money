@@ -31,7 +31,7 @@ export function BotNameField({
 
   return (
     <div className="space-y-1">
-      <div className="text-[10px] text-slate-500">名字（点一下就能改，最多 24 个字符）</div>
+      <div className="text-[10px] text-fg-muted">名字（点一下就能改，最多 24 个字符）</div>
       {editing ? (
         <input
           ref={inputRef}
@@ -49,7 +49,7 @@ export function BotNameField({
               setEditing(false)
             }
           }}
-          className="w-full rounded-lg bg-slate-950 border border-indigo-500/60 focus:border-indigo-500 px-2.5 py-1.5 text-sm font-semibold text-slate-100 focus:outline-none"
+          className="w-full rounded-lg bg-input border border-border-hover focus:border-border-hover px-2.5 py-1.5 text-sm font-semibold text-foreground focus:outline-none"
         />
       ) : (
         <button
@@ -59,13 +59,13 @@ export function BotNameField({
             setDraft(value)
             setEditing(true)
           }}
-          className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 -ml-1.5 hover:bg-slate-800/70 transition-colors cursor-pointer"
+          className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 -ml-1.5 hover:bg-hover transition-colors cursor-pointer"
         >
-          <span className="text-sm font-semibold text-slate-100">{value.trim() || '未命名'}</span>
-          <Pencil className="w-3 h-3 text-slate-500 group-hover:text-indigo-300 shrink-0" />
+          <span className="text-sm font-semibold text-foreground">{value.trim() || '未命名'}</span>
+          <Pencil className="w-3 h-3 text-fg-muted group-hover:text-foreground shrink-0" />
         </button>
       )}
-      {error && <p className="text-[11px] text-rose-300">{error}</p>}
+      {error && <p className="text-[11px] text-danger-fg">{error}</p>}
     </div>
   )
 }

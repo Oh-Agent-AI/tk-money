@@ -65,14 +65,14 @@ export function AgentSwitcherMenu({
     <div
       role="listbox"
       aria-label="总控 Agent 切换"
-      className={`absolute z-30 w-[340px] rounded-xl border border-slate-700 bg-slate-900 shadow-xl p-3 space-y-2.5 ${
-        menuPlacement === 'up' ? 'left-0 bottom-full mb-1.5' : 'right-0 top-full mt-1.5'
+      className={`absolute z-30 w-[340px] rounded-xl border border-border bg-popover text-foreground shadow-xl p-3 space-y-2.5 ${
+        menuPlacement === 'up' ? 'left-0 bottom-full mb-2' : 'right-0 top-full mt-1.5'
       } ${saving ? 'pointer-events-none opacity-60' : ''}`}
     >
       {/* 标题与说明 */}
       <div className="space-y-0.5">
-        <div className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-          <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+        <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <Cpu className="w-3.5 h-3.5 text-fg-subtle" />
           总控 Agent
           <span
             className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${scopeBadge.className}`}
@@ -85,7 +85,7 @@ export function AgentSwitcherMenu({
             {scopeBadge.label}
           </span>
         </div>
-        <p className="text-[11px] text-slate-400 leading-relaxed">
+        <p className="text-[11px] text-fg-muted leading-relaxed">
           决定由谁来理解你的话、制定计划。只对本项目生效，对下一条消息生效。
         </p>
       </div>
@@ -107,27 +107,27 @@ export function AgentSwitcherMenu({
               onClick={() => onSelectRuntime(option)}
               className={`w-full rounded-lg border px-2.5 py-1.5 text-left flex items-start justify-between gap-2 transition-colors ${
                 isSelected
-                  ? 'border-indigo-500/50 bg-indigo-500/10'
-                  : 'border-transparent hover:bg-slate-800/70'
+                  ? 'border-border-hover bg-selected text-foreground'
+                  : 'border-transparent hover:bg-hover text-fg-subtle hover:text-foreground'
               } ${
                 option.available
-                  ? 'cursor-pointer text-slate-300'
-                  : 'cursor-not-allowed text-slate-500 opacity-70'
+                  ? 'cursor-pointer'
+                  : 'cursor-not-allowed text-fg-muted opacity-65'
               }`}
             >
               <span className="min-w-0 space-y-0.5">
                 <span className="flex items-center gap-1.5 text-xs font-medium">
                   <span
                     className={`w-3.5 h-3.5 shrink-0 flex items-center justify-center ${
-                      isSelected ? 'text-indigo-300' : 'text-transparent'
+                      isSelected ? 'text-foreground' : 'text-transparent'
                     }`}
                   >
                     <Check className="w-3.5 h-3.5" />
                   </span>
-                  <span className={isSelected ? 'text-indigo-200' : undefined}>
+                  <span className={isSelected ? 'text-foreground' : undefined}>
                     {option.name}
                   </span>
-                  <span className="text-[10px] font-mono text-slate-500">
+                  <span className="text-[10px] font-mono text-fg-muted">
                     {option.version ?? '未检出版本'}
                   </span>
                 </span>
@@ -147,7 +147,7 @@ export function AgentSwitcherMenu({
           )
         })}
         {detecting && (
-          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 px-1 pt-0.5">
+          <div className="text-[11px] text-fg-muted flex items-center gap-1.5 px-1 pt-0.5">
             <Loader2 className="w-3 h-3 animate-spin" />
             正在探测本机 CLI…
           </div>
@@ -156,21 +156,21 @@ export function AgentSwitcherMenu({
 
       {/* 没选 Agent 时如实提示：Bot 无法回复，先装一个 Agent */}
       {currentRuntimeId === null && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300 leading-relaxed">
+        <div className="rounded-lg border border-amber-500/35 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg leading-relaxed">
           还没有选择 Agent，Bot 暂时无法回复。请选一个已安装的 Agent。
         </div>
       )}
 
       {/* 来源与恢复入口：本项目自设时可以一键回到沿用全局默认 */}
       {isProjectScoped && (
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
-          <span className="text-[10px] text-slate-500">来源：本项目自设</span>
+        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border">
+          <span className="text-[10px] text-fg-muted">来源：本项目自设</span>
           <button
             type="button"
             disabled={saving}
             onMouseDown={(e) => e.preventDefault()}
             onClick={onRestoreGlobal}
-            className="text-[11px] text-amber-300 hover:text-amber-200 underline decoration-dotted underline-offset-2 transition-colors cursor-pointer disabled:opacity-60"
+            className="text-[11px] text-warning-fg hover:underline decoration-dotted underline-offset-2 transition-colors cursor-pointer disabled:opacity-60"
           >
             恢复沿用全局默认
           </button>
@@ -179,7 +179,7 @@ export function AgentSwitcherMenu({
 
       {/* 模型 + 推理强度：选中 Agent 后才有；都留空=交给该 Agent 自己的默认 */}
       {currentRuntimeId !== null && (
-        <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
+        <div className="pt-2 border-t border-border space-y-2.5">
           <AgentModelField
             inputId="agent-switcher-model"
             currentRuntimeId={currentRuntimeId}
@@ -193,8 +193,8 @@ export function AgentSwitcherMenu({
           {effortChoices.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-slate-400">推理强度</span>
-                <span className="text-[10px] text-slate-500">留空用 Agent 默认</span>
+                <span className="text-[10px] text-fg-subtle">推理强度</span>
+                <span className="text-[10px] text-fg-muted">留空用 Agent 默认</span>
               </div>
               <div className="flex flex-wrap gap-1">
                 <button
@@ -202,10 +202,10 @@ export function AgentSwitcherMenu({
                   disabled={saving}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onEffortChange('')}
-                  className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                  className={`px-1.5 py-0.5 rounded-md border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
                     effortDraft === ''
-                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                      ? 'bg-selected border-border-hover text-foreground font-medium'
+                      : 'bg-surface border-border text-fg-subtle hover:text-foreground hover:border-border-hover'
                   }`}
                 >
                   默认
@@ -217,10 +217,10 @@ export function AgentSwitcherMenu({
                     disabled={saving}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => onEffortChange(choice.id)}
-                    className={`px-1.5 py-0.5 rounded border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
+                    className={`px-1.5 py-0.5 rounded-md border text-[10px] transition-colors cursor-pointer disabled:cursor-default ${
                       effortDraft === choice.id
-                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                        ? 'bg-selected border-border-hover text-foreground font-medium'
+                        : 'bg-surface border-border text-fg-subtle hover:text-foreground hover:border-border-hover'
                     }`}
                   >
                     {choice.label}
@@ -234,31 +234,31 @@ export function AgentSwitcherMenu({
 
       {/* 面板内反馈：成功提示 / 失败红色错误行，不静默 */}
       {savedNote && (
-        <div className="text-[11px] text-emerald-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-success-fg flex items-start gap-1.5">
           <Check className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span className="min-w-0 break-words">{savedNote}</span>
         </div>
       )}
       {error && (
-        <div className="text-[11px] text-rose-300 flex items-start gap-1.5">
+        <div className="text-[11px] text-danger-fg flex items-start gap-1.5">
           <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-px" />
           <span className="min-w-0 break-words">{error}</span>
         </div>
       )}
 
       {/* 底部入口：Bot 设置面板 + 全局默认执行引擎 */}
-      <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between gap-2 flex-wrap">
+      <div className="pt-1.5 border-t border-border flex items-center justify-between gap-2 flex-wrap">
         <button
           type="button"
           onClick={onOpenBotSettings}
-          className="text-[11px] text-slate-400 hover:text-indigo-300 underline decoration-dotted underline-offset-2 transition-colors cursor-pointer"
+          className="text-[11px] text-fg-subtle hover:text-foreground underline decoration-dotted underline-offset-2 transition-colors cursor-pointer"
         >
           Bot 介绍与 Agent 配置…
         </button>
         <button
           type="button"
           onClick={onOpenGlobalEngines}
-          className="text-[11px] text-slate-400 hover:text-indigo-300 underline decoration-dotted underline-offset-2 transition-colors cursor-pointer"
+          className="text-[11px] text-fg-subtle hover:text-foreground underline decoration-dotted underline-offset-2 transition-colors cursor-pointer"
         >
           全局默认执行引擎…
         </button>

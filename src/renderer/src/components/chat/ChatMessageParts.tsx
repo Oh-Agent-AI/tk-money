@@ -5,7 +5,7 @@ import { Bot, ClipboardCheck, Hourglass, MessageSquare } from 'lucide-react'
 
 export function KindChip({ label }: { label: string }) {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/35">
+    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-warning-surface text-warning-fg border-amber-500/35">
       <Hourglass className="w-3 h-3" />
       {label}
     </span>
@@ -14,7 +14,7 @@ export function KindChip({ label }: { label: string }) {
 
 export function ReportChip() {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-sky-500/15 text-sky-300 border-sky-500/30">
+    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-info-surface text-info-fg border-sky-500/30">
       <MessageSquare className="w-3 h-3" />
       进展汇报
     </span>
@@ -23,7 +23,7 @@ export function ReportChip() {
 
 export function RetroChip() {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-success-surface text-success-fg border-emerald-500/30">
       <ClipboardCheck className="w-3 h-3" />
       周期复盘
     </span>
@@ -32,8 +32,8 @@ export function RetroChip() {
 
 export function BotAvatar() {
   return (
-    <div className="w-6 h-6 rounded-lg bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center shrink-0 mt-0.5">
-      <Bot className="w-3.5 h-3.5 text-indigo-300" />
+    <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center shrink-0">
+      <Bot className="w-3.5 h-3.5 text-fg-subtle" />
     </div>
   )
 }
@@ -42,9 +42,9 @@ export function BotAvatar() {
 export function WithAttribution({ note, children }: { note: string | null; children: ReactNode }) {
   if (!note) return <>{children}</>
   return (
-    <div className="space-y-0.5">
+    <div className="space-y-1">
       {children}
-      <div className="pl-8 text-[10px] text-slate-500 truncate" title={note}>
+      <div className="text-[10px] text-fg-muted truncate" title={note}>
         {note}
       </div>
     </div>

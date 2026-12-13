@@ -1,59 +1,132 @@
-import { Bot, Clapperboard, Globe, PanelRightClose, Target } from 'lucide-react'
-import { useAdeStore, type RightPanelView } from '@renderer/store/useAdeStore'
+import type { ReactNode } from 'react'
+import {
+  Bot,
+  Clapperboard,
+  Globe,
+  Maximize2,
+  Minimize2,
+  Package,
+  PanelRightClose
+} from 'lucide-react'
+import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore, type InspectorTab } from '@renderer/store/useUiShellStore'
 import { BrowserWorkspaceView } from '@renderer/components/BrowserWorkspaceView'
-import { OkrPanel } from '@renderer/components/okr/OkrPanel'
 import { ReplicationStudio } from '@renderer/components/ReplicationStudio'
 import { BotSettingsPanel } from '@renderer/components/bot/BotSettingsPanel'
+import { ProjectAssetsPanel } from './ProjectAssetsPanel'
 
-const PANEL_META: Record<
-  RightPanelView,
-  { label: string; icon: typeof Globe }
-> = {
-  studio: { label: '素材工坊', icon: Clapperboard },
-  browser: { label: '账号浏览器', icon: Globe },
-  okr: { label: '目标与考核', icon: Target },
-  bot: { label: 'Bot 设置', icon: Bot }
+export interface RightPanelProps {
+  nativeViewSuppressed?: boolean
+  windowControls?: ReactNode
 }
 
-// Collapsible right side panel hosting the 素材工坊 and the account browser.
-// The native WebContentsView of the browser mounts/unmounts with the panel,
-// so it attaches, resizes and hides through BrowserWorkspaceView's own effects.
-export function RightPanel() {
-  const { rightPanel, closeRightPanel, settingsOpen } = useAdeStore()
+const BASE_TABS: { id: InspectorTab; label: string; icon: typeof Globe }[] = [
+  { id: 'browser', label: '浏览器', icon: Globe },
+  { id: 'assets', label: '选品与资产', icon: Package },
+  { id: 'bot', label: '管家配置', icon: Bot }
+]
 
-  if (!rightPanel) return null
+const BLUEPRINT_TAB: { id: InspectorTab; label: string; icon: typeof Globe } = {
+  id: 'blueprint',
+  label: '蓝图微调',
+  icon: Clapperboard
+}
 
-  const meta = PANEL_META[rightPanel]
+export function RightPanel({
+  nativeViewSuppressed = false,
+  windowControls
+}: RightPanelProps) {
+  const rightPanelOpen = useUiShellStore((s) => s.rightPanelOpen)
+  const rightPanelTab = useUiShellStore((s) => s.rightPanelTab)
+  const rightPanelWidth = useUiShellStore((s) => s.rightPanelWidth)
+  const rightPanelExpanded = useUiShellStore((s) => s.rightPanelExpanded)
+  const openRightPanel = useUiShellStore((s) => s.openRightPanel)
+  const toggleRightPanelExpanded = useUiShellStore((s) => s.toggleRightPanelExpanded)
+
+  const benchmarks = useAdeStore((s) => s.benchmarks)
+  const settingsOpen = useAdeStore((s) => s.settingsOpen)
+  const closeRightPanel = useAdeStore((s) => s.closeRightPanel)
+
+  if (!rightPanelOpen) return null
+
+  const tabs =
+    rightPanelTab === 'blueprint' || benchmarks.length > 0
+      ? [...BASE_TABS, BLUEPRINT_TAB]
+      : BASE_TABS
 
   return (
-    <aside className="w-[540px] max-w-[55vw] shrink-0 h-full flex flex-col bg-slate-950 border-l border-slate-800/80 select-none">
-      <div className="h-10 px-3 border-b border-slate-800/80 bg-slate-950/95 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <meta.icon className="w-3.5 h-3.5 text-indigo-400 shrink-0" aria-hidden="true" />
-          <span className="text-xs font-semibold text-slate-200 truncate">
-            {meta.label}
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={closeRightPanel}
-          title="收起右侧面板"
-          aria-label={`收起${meta.label}面板`}
-          className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+    <aside
+      style={rightPanelExpanded ? undefined : { width: `${rightPanelWidth}px` }}
+      className={`${
+        rightPanelExpanded ? 'flex-1 w-full min-w-0' : 'max-w-[65vw] shrink-0'
+      } h-full flex flex-col bg-background border-l border-border text-foreground select-none`}
+    >
+      {/* Top 38px Tab Bar */}
+      <div className="h-[38px] border-b border-border bg-background px-2 flex items-center justify-between gap-1 shrink-0 app-drag">
+        <nav
+          aria-label="右栏工具切换"
+          className="flex items-center gap-0.5 min-w-0 overflow-x-auto app-no-drag"
         >
-          <PanelRightClose className="w-4 h-4" aria-hidden="true" />
-        </button>
+          {tabs.map(({ id, label, icon: Icon }) => {
+            const active = rightPanelTab === id
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => openRightPanel(id)}
+                className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                  active
+                    ? 'bg-selected text-foreground'
+                    : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            )
+          })}
+        </nav>
+
+        <div className="flex items-center gap-1 shrink-0 app-no-drag">
+          <button
+            type="button"
+            onClick={toggleRightPanelExpanded}
+            title={rightPanelExpanded ? '还原副屏宽度' : '铺满主工作区'}
+            aria-label={rightPanelExpanded ? '还原副屏宽度' : '铺满主工作区'}
+            className="p-1.5 rounded-md text-fg-subtle hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+          >
+            {rightPanelExpanded ? (
+              <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={closeRightPanel}
+            title="收起右侧面板"
+            aria-label="收起右侧面板"
+            className="p-1.5 rounded-md text-fg-subtle hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
+          >
+            <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          {windowControls}
+        </div>
       </div>
 
+      {/* Body */}
       <div className="flex-1 min-h-0 flex flex-col">
-        {rightPanel === 'studio' ? (
-          <ReplicationStudio />
-        ) : rightPanel === 'okr' ? (
-          <OkrPanel />
-        ) : rightPanel === 'bot' ? (
+        {rightPanelTab === 'assets' ? (
+          <ProjectAssetsPanel />
+        ) : rightPanelTab === 'bot' ? (
           <BotSettingsPanel />
+        ) : rightPanelTab === 'blueprint' ? (
+          <ReplicationStudio />
         ) : (
-          <BrowserWorkspaceView nativeViewSuppressed={settingsOpen} />
+          <BrowserWorkspaceView nativeViewSuppressed={nativeViewSuppressed || settingsOpen} />
         )}
       </div>
     </aside>
