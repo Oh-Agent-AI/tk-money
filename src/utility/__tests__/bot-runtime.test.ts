@@ -936,6 +936,61 @@ describe('workflow loop outcome mapping', () => {
     }
   })
 
+  it('points out a manual-only task instead of pushing it through a publish approval', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId, accountId } = setupProject(store)
+      // 模型写的计划里可能有一条角色没有执行器、又不是发布的任务（例如总控自己的前置检查）
+      const manual = createTask(store, projectId, {
+        agentRole: 'coordinator',
+        title: '前置检查：素材、执行引擎与预算'
+      })
+      const creative = createTask(store, projectId, {
+        agentRole: 'creative',
+        title: '创作',
+        parentTaskId: manual.id
+      })
+      createTask(store, projectId, {
+        agentRole: 'channel_tiktok',
+        taskType: 'publish',
+        title: '发布',
+        parentTaskId: creative.id,
+        accountTrackId: accountId
+      })
+      const { runner } = createFakeRunner()
+      const run = (): ReturnType<typeof runWorkflowLoop> =>
+        runWorkflowLoop({
+          store,
+          guardrails: new GuardrailEngine(store, getToolSpec),
+          dataDir: tempDir,
+          projectId,
+          runTask: runner,
+          isCancelled: () => false,
+          failureCounts: new Map()
+        })
+
+      const result = await run()
+
+      expect(result.waitingOnHuman).toBe(true)
+      expect(store.listApprovals(projectId)).toHaveLength(0)
+      expect(store.getTask(manual.id)!.status).toBe('todo')
+      expect(store.getTask(creative.id)!.status).toBe('todo')
+      const cards = store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')
+      expect(cards).toHaveLength(1)
+      expect(cards[0].taskId).toBe(manual.id)
+      expect(cards[0].text).toContain('角色 coordinator 尚未接入自动执行器')
+      expect(cards[0].text).not.toContain('发布审批')
+      expect(cards[0].actions.map((x) => x.type)).toEqual(['open_task', 'cancel_task'])
+
+      // 人工步骤没处理时再推进一轮：不重复发同一张卡，也不去发起发布审批
+      await run()
+      expect(store.listApprovals(projectId)).toHaveLength(0)
+      expect(store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+
   it('stops after more than three tasks need the human in one run', async () => {
     const store = new AdeStore(':memory:')
     try {
