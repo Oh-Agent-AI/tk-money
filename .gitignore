@@ -1,5 +1,6 @@
 node_modules/
 out/
+out-verify/
 dist/
 *.db
 *.db-wal

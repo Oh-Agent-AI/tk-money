@@ -1,0 +1,268 @@
+import { create } from 'zustand'
+
+export type ThemeMode = 'dark' | 'light'
+
+export type MainWorkspaceView =
+  | 'global-board'
+  | 'asset-library'
+  | 'chat'
+  | 'okr'
+  | 'project-board'
+
+export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
+
+export type CreateModalKind = 'project' | 'account' | 'sku' | null
+
+export const UI_SHELL_STORAGE_KEY = 'tk-money:ui-shell:v1'
+
+export const LEFT_SIDEBAR_MIN_WIDTH = 210
+export const LEFT_SIDEBAR_MAX_WIDTH = 380
+export const LEFT_SIDEBAR_DEFAULT_WIDTH = 244
+
+export const RIGHT_PANEL_MIN_WIDTH = 320
+export const RIGHT_PANEL_MAX_WIDTH = 760
+export const RIGHT_PANEL_DEFAULT_WIDTH = 380
+export const RIGHT_PANEL_WIDE_MIN_WIDTH = 480
+export const RIGHT_PANEL_WIDE_DEFAULT_WIDTH = 520
+
+interface PersistedShellPrefs {
+  theme: ThemeMode
+  leftSidebarOpen: boolean
+  leftSidebarWidth: number
+  rightPanelWidth: number
+}
+
+export function clampLeftSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return LEFT_SIDEBAR_DEFAULT_WIDTH
+  return Math.round(Math.max(LEFT_SIDEBAR_MIN_WIDTH, Math.min(LEFT_SIDEBAR_MAX_WIDTH, width)))
+}
+
+export function clampRightPanelWidth(width: number): number {
+  if (!Number.isFinite(width)) return RIGHT_PANEL_DEFAULT_WIDTH
+  return Math.round(Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(RIGHT_PANEL_MAX_WIDTH, width)))
+}
+
+export function applyDocumentTheme(theme: ThemeMode): void {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  root.classList.remove('theme-dark', 'theme-light')
+  root.classList.add(theme === 'light' ? 'theme-light' : 'theme-dark')
+}
+
+function readPersistedPrefs(): PersistedShellPrefs {
+  const defaults: PersistedShellPrefs = {
+    theme: 'dark',
+    leftSidebarOpen: true,
+    leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
+    rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH
+  }
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return defaults
+  }
+  try {
+    const raw = window.localStorage.getItem(UI_SHELL_STORAGE_KEY)
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw) as Partial<PersistedShellPrefs>
+    return {
+      theme: parsed.theme === 'light' ? 'light' : 'dark',
+      leftSidebarOpen:
+        typeof parsed.leftSidebarOpen === 'boolean' ? parsed.leftSidebarOpen : true,
+      leftSidebarWidth:
+        typeof parsed.leftSidebarWidth === 'number'
+          ? clampLeftSidebarWidth(parsed.leftSidebarWidth)
+          : LEFT_SIDEBAR_DEFAULT_WIDTH,
+      rightPanelWidth:
+        typeof parsed.rightPanelWidth === 'number'
+          ? clampRightPanelWidth(parsed.rightPanelWidth)
+          : RIGHT_PANEL_DEFAULT_WIDTH
+    }
+  } catch {
+    return defaults
+  }
+}
+
+function writePersistedPrefs(prefs: PersistedShellPrefs): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    window.localStorage.setItem(UI_SHELL_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota / sandbox errors
+  }
+}
+
+export interface UiShellState {
+  theme: ThemeMode
+  mainView: MainWorkspaceView
+  leftSidebarOpen: boolean
+  leftSidebarWidth: number
+  rightPanelOpen: boolean
+  rightPanelTab: InspectorTab
+  rightPanelWidth: number
+  rightPanelExpanded: boolean
+  needsYouOpen: boolean
+  activeCreateModal: CreateModalKind
+  isResizingSplit: boolean
+  agentMenuOpen: boolean
+  assetLibraryProjectFilter: string
+
+  setTheme: (theme: ThemeMode) => void
+  toggleTheme: () => void
+  setMainView: (view: MainWorkspaceView) => void
+  setLeftSidebarOpen: (open: boolean) => void
+  toggleLeftSidebar: () => void
+  setLeftSidebarWidth: (width: number) => void
+  openRightPanel: (tab: InspectorTab) => void
+  closeRightPanel: () => void
+  toggleRightPanel: () => void
+  setRightPanelWidth: (width: number) => void
+  setRightPanelExpanded: (expanded: boolean) => void
+  toggleRightPanelExpanded: () => void
+  setNeedsYouOpen: (open: boolean) => void
+  toggleNeedsYouOpen: () => void
+  openCreateModal: (kind: CreateModalKind) => void
+  setResizingSplit: (resizing: boolean) => void
+  setAgentMenuOpen: (open: boolean) => void
+  setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
+  resetForTests: () => void
+}
+
+const initialPrefs = readPersistedPrefs()
+applyDocumentTheme(initialPrefs.theme)
+
+export const useUiShellStore = create<UiShellState>((set, get) => {
+  const persistCurrent = (overrides?: Partial<PersistedShellPrefs>) => {
+    const s = get()
+    writePersistedPrefs({
+      theme: overrides?.theme ?? s.theme,
+      leftSidebarOpen: overrides?.leftSidebarOpen ?? s.leftSidebarOpen,
+      leftSidebarWidth: overrides?.leftSidebarWidth ?? s.leftSidebarWidth,
+      rightPanelWidth: overrides?.rightPanelWidth ?? s.rightPanelWidth
+    })
+  }
+
+  return {
+    theme: initialPrefs.theme,
+    mainView: 'chat',
+    leftSidebarOpen: initialPrefs.leftSidebarOpen,
+    leftSidebarWidth: initialPrefs.leftSidebarWidth,
+    rightPanelOpen: false,
+    rightPanelTab: 'assets',
+    rightPanelWidth: initialPrefs.rightPanelWidth,
+    rightPanelExpanded: false,
+    needsYouOpen: false,
+    activeCreateModal: null,
+    isResizingSplit: false,
+    agentMenuOpen: false,
+    assetLibraryProjectFilter: 'all',
+
+    setTheme: (theme) => {
+      applyDocumentTheme(theme)
+      set({ theme })
+      persistCurrent({ theme })
+    },
+
+    toggleTheme: () => {
+      const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark'
+      get().setTheme(next)
+    },
+
+    setMainView: (view) =>
+      set({
+        mainView: view,
+        needsYouOpen: false,
+        // Exit full-view side pane if user explicitly switches main canvas view
+        rightPanelExpanded: false
+      }),
+
+    setLeftSidebarOpen: (open) => {
+      set({ leftSidebarOpen: open })
+      persistCurrent({ leftSidebarOpen: open })
+    },
+
+    toggleLeftSidebar: () => {
+      const next = !get().leftSidebarOpen
+      get().setLeftSidebarOpen(next)
+    },
+
+    setLeftSidebarWidth: (width) => {
+      const clamped = clampLeftSidebarWidth(width)
+      set({ leftSidebarWidth: clamped })
+      persistCurrent({ leftSidebarWidth: clamped })
+    },
+
+    openRightPanel: (tab) => {
+      const currentWidth = get().rightPanelWidth
+      const needsWider =
+        (tab === 'browser' || tab === 'blueprint') && currentWidth < RIGHT_PANEL_WIDE_MIN_WIDTH
+      const nextWidth = needsWider ? RIGHT_PANEL_WIDE_DEFAULT_WIDTH : currentWidth
+      set({
+        rightPanelOpen: true,
+        rightPanelTab: tab,
+        rightPanelWidth: nextWidth
+      })
+      if (needsWider) {
+        persistCurrent({ rightPanelWidth: nextWidth })
+      }
+    },
+
+    closeRightPanel: () =>
+      set({
+        rightPanelOpen: false,
+        rightPanelExpanded: false
+      }),
+
+    toggleRightPanel: () => {
+      if (get().rightPanelOpen) {
+        get().closeRightPanel()
+      } else {
+        get().openRightPanel(get().rightPanelTab)
+      }
+    },
+
+    setRightPanelWidth: (width) => {
+      const clamped = clampRightPanelWidth(width)
+      set({ rightPanelWidth: clamped })
+      persistCurrent({ rightPanelWidth: clamped })
+    },
+
+    setRightPanelExpanded: (expanded) => set({ rightPanelExpanded: expanded }),
+
+    toggleRightPanelExpanded: () =>
+      set((s) => ({
+        rightPanelOpen: true,
+        rightPanelExpanded: !s.rightPanelExpanded
+      })),
+
+    setNeedsYouOpen: (open) => set({ needsYouOpen: open }),
+
+    toggleNeedsYouOpen: () => set((s) => ({ needsYouOpen: !s.needsYouOpen })),
+
+    openCreateModal: (kind) => set({ activeCreateModal: kind }),
+
+    setResizingSplit: (resizing) => set({ isResizingSplit: resizing }),
+
+    setAgentMenuOpen: (open) => set({ agentMenuOpen: open }),
+
+    setAssetLibraryProjectFilter: (projectIdOrAll) =>
+      set({ assetLibraryProjectFilter: projectIdOrAll }),
+
+    resetForTests: () => {
+      applyDocumentTheme('dark')
+      set({
+        theme: 'dark',
+        mainView: 'chat',
+        leftSidebarOpen: true,
+        leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
+        rightPanelOpen: false,
+        rightPanelTab: 'assets',
+        rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH,
+        rightPanelExpanded: false,
+        needsYouOpen: false,
+        activeCreateModal: null,
+        isResizingSplit: false,
+        agentMenuOpen: false,
+        assetLibraryProjectFilter: 'all'
+      })
+    }
+  }
+})

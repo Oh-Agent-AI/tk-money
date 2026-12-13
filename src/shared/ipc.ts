@@ -155,11 +155,23 @@ export const IPC_CHANNELS = {
   SECRETS_DELETE: 'ade:secrets:delete',
   SECRETS_LIST_KEYS: 'ade:secrets:listKeys',
 
+  // Main-owned window chrome controls
+  WINDOW_MINIMIZE: 'ade:window:minimize',
+  WINDOW_TOGGLE_MAXIMIZE: 'ade:window:toggleMaximize',
+  WINDOW_CLOSE: 'ade:window:close',
+  WINDOW_GET_STATE: 'ade:window:getState',
+
   // Events pushed from Main -> Renderer
   EVENT_BROWSER_STATE: 'ade:event:browserState',
   EVENT_AGENT_SESSION: 'ade:event:agentSession',
-  EVENT_UTILITY_STATUS: 'ade:event:utilityStatus'
+  EVENT_UTILITY_STATUS: 'ade:event:utilityStatus',
+  EVENT_WINDOW_STATE: 'ade:event:windowState'
 } as const
+
+export interface WindowChromeState {
+  isMaximized: boolean
+  platform: string
+}
 
 export interface UtilityRpcRequest {
   id: string
@@ -335,5 +347,12 @@ export interface AdeRendererApi {
     has(key: string): Promise<boolean>
     delete(key: string): Promise<void>
     listKeys(): Promise<string[]>
+  }
+  window?: {
+    minimize(): Promise<void>
+    toggleMaximize(): Promise<WindowChromeState>
+    close(): Promise<void>
+    getState(): Promise<WindowChromeState>
+    onStateChange(listener: (state: WindowChromeState) => void): () => void
   }
 }

@@ -35,7 +35,12 @@ import type {
   UpdateKeyResultInput,
   UpdateTaskInput
 } from '@shared/contracts'
-import { IPC_CHANNELS, type AdeRendererApi, type FilePickerOptions } from '@shared/ipc'
+import {
+  IPC_CHANNELS,
+  type AdeRendererApi,
+  type FilePickerOptions,
+  type WindowChromeState
+} from '@shared/ipc'
 
 const api: AdeRendererApi = {
   projects: {
@@ -268,6 +273,22 @@ const api: AdeRendererApi = {
     has: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_HAS, { key }),
     delete: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_DELETE, { key }),
     listKeys: () => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_LIST_KEYS)
+  },
+
+  window: {
+    minimize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_MINIMIZE),
+    toggleMaximize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE),
+    close: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_CLOSE),
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_GET_STATE),
+    onStateChange: (listener: (state: WindowChromeState) => void) => {
+      const handler = (_event: IpcRendererEvent, state: WindowChromeState): void => {
+        listener(state)
+      }
+      ipcRenderer.on(IPC_CHANNELS.EVENT_WINDOW_STATE, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.EVENT_WINDOW_STATE, handler)
+      }
+    }
   }
 }
 
