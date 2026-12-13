@@ -1,4 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,6 +17,7 @@ import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
+import { deriveAgentSessionTitle } from '../db/agent-sessions'
 import { AdeStore } from '../db/store'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
 
@@ -114,6 +122,7 @@ interface Fixture {
   store: AdeStore
   service: AgentSessionService
   projectId: string
+  dataDir: string
   drivers: FakeDriverSession[]
   /** 推给订阅者的完整事件记录（含 projectId / surface / phase） */
   events: AgentSessionEventRecord[]
@@ -144,7 +153,7 @@ function setup(behavior: FakeDriverBehavior = {}, options: { now?: () => number 
     service.closeAll()
     store.close()
   })
-  return { store, service, projectId: setupProject(store), drivers, events, statuses }
+  return { store, service, projectId: setupProject(store), dataDir: dir, drivers, events, statuses }
 }
 
 const PREAMBLE = `import readline from 'node:readline'
@@ -611,5 +620,198 @@ rl.on('line', (line) => {
     })
     expect(mcode.runtimeId).toBe('cli_mcode')
     expect(fx.drivers).toHaveLength(1)
+  })
+})
+
+describe('AgentSessionService session list', () => {
+  const openPanel = (
+    fx: Fixture,
+    input: { fresh?: boolean; runtimeId?: 'cli_codex' | 'cli_dsh' } = {}
+  ) =>
+    fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: input.runtimeId ?? 'cli_codex',
+      surface: 'panel',
+      fresh: input.fresh
+    })
+
+  it('fresh open ends the online session of the same engine and starts a new one', async () => {
+    const fx = setup({ nativeSessionId: 'native-1' })
+    const first = await openPanel(fx)
+    // 不带 fresh：照旧复用在线会话
+    expect((await openPanel(fx)).id).toBe(first.id)
+    await fx.service.send(first.id, '第一条会话')
+
+    const second = await openPanel(fx, { fresh: true })
+    expect(second.id).not.toBe(first.id)
+    await fx.service.send(second.id, '第二条会话')
+    // 旧会话被结束但记录还在，之后可以续接
+    expect(fx.store.getAgentSession(first.id)?.status).toBe('closed')
+    expect(fx.store.getAgentSession(second.id)?.status).toBe('active')
+    expect(fx.service.listSessionSummaries(fx.projectId).map((s) => s.id)).toEqual([second.id, first.id])
+  })
+
+  it('refuses a fresh open while the same engine is mid-turn instead of reusing that session', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fx = setup({
+      nativeSessionId: 'native-1',
+      prompt: async () => {
+        await gate
+        return { stopReason: 'end_turn', text: '好' }
+      }
+    })
+    const first = await openPanel(fx)
+    const turn = fx.service.send(first.id, '第一句话')
+    await waitFor(() => fx.drivers[0].promptCalls.length === 1)
+
+    // 「新建会话」不能悄悄把话送进正在回合中的那段对话
+    await expect(openPanel(fx, { fresh: true })).rejects.toThrow(/还在回合中/)
+    expect(fx.store.getAgentSession(first.id)?.status).toBe('active')
+
+    // 别的引擎不受牵连
+    const other = await openPanel(fx, { fresh: true, runtimeId: 'cli_dsh' })
+    expect(other.id).not.toBe(first.id)
+
+    release()
+    await turn
+  })
+
+  it('lists only panel sessions, newest first, titled by the first user message', async () => {
+    const fx = setup({ nativeSessionId: 'native-1' })
+    const older = await openPanel(fx, { fresh: true })
+    await fx.service.send(older.id, '  帮我把童鞋的竞品分镜拆出来，\n再列一个拍摄清单  ')
+    fx.service.close(older.id)
+
+    const newer = await openPanel(fx, { fresh: true })
+    await fx.service.send(newer.id, '第二条会话的第一句话')
+
+    // 另一个引擎：新建它不会结束上面那条 codex 会话
+    const empty = await openPanel(fx, { fresh: true, runtimeId: 'cli_dsh' })
+
+    // Bot 的对话回合记在同一张表里（surface = bot），面板的列表不看它
+    const bot = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex',
+      surface: 'bot'
+    })
+    await fx.service.send(bot.id, 'bot 的回合')
+
+    const summaries = fx.service.listSessionSummaries(fx.projectId)
+    // 还没有一条用户消息的会话不列（发出第一条消息后才出现在列表里）
+    expect(summaries.map((s) => s.id)).toEqual([newer.id, older.id])
+    expect(summaries.map((s) => s.surface)).toEqual(['panel', 'panel'])
+    // 标题取第一条用户消息的第一行，压掉首尾空白
+    expect(summaries[1].title).toBe('帮我把童鞋的竞品分镜拆出来，')
+    expect(summaries[1].messageCount).toBe(1)
+    expect(summaries[1].status).toBe('closed')
+    // 进程不在这个应用里（已结束）时为 false；刚用过的会话为 true
+    expect(summaries[1].resident).toBe(false)
+    expect(summaries[0].resident).toBe(true)
+    expect(summaries[0].title).toBe('第二条会话的第一句话')
+    expect(summaries[0].messageCount).toBe(1)
+    expect(fx.store.getAgentSession(empty.id)).not.toBeNull()
+  })
+
+  it('resume brings a closed session back and continues its native session', async () => {
+    const fx = setup({ nativeSessionId: 'native-1' })
+    const session = await openPanel(fx)
+    await fx.service.send(session.id, '这段对话的第一句话')
+    const nativeId = fx.store.getAgentSession(session.id)?.nativeSessionId
+    expect(nativeId).toBe('native-1')
+    fx.service.close(session.id)
+    expect(fx.service.listSessionSummaries(fx.projectId)[0]).toMatchObject({
+      status: 'closed',
+      resident: false
+    })
+
+    const resumed = await fx.service.resume(session.id)
+    expect(resumed.id).toBe(session.id)
+    expect(resumed.status).toBe('active')
+    expect(fx.service.listSessionSummaries(fx.projectId)[0]).toMatchObject({
+      status: 'active',
+      resident: true
+    })
+    // 续接用的是 Agent 自己的会话 id，而不是另起一个原生会话
+    expect(fx.drivers[fx.drivers.length - 1].driverOptions.resumeSessionId).toBe('native-1')
+    await expect(fx.service.resume('sess_missing')).rejects.toThrow(/not found/)
+  })
+
+  it('remove deletes the session with its transcript and refuses while a turn is running', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fx = setup({
+      nativeSessionId: 'native-1',
+      prompt: async (text, emit) => {
+        emit({ type: 'text', text: `回复：${text}` })
+        await gate
+        return { stopReason: 'end_turn', text: `回复：${text}` }
+      }
+    })
+    const session = await openPanel(fx)
+    const turn = fx.service.send(session.id, '这条会话会被删除')
+    await waitFor(() => fx.drivers[0].promptCalls.length === 1)
+
+    // 回合进行中：不删
+    await expect(fx.service.remove(session.id)).rejects.toThrow(/回合中/)
+    expect(fx.store.getAgentSession(session.id)).not.toBeNull()
+
+    release()
+    await turn
+    const workDir = join(fx.dataDir, 'agent-sessions', session.id)
+    expect(existsSync(workDir)).toBe(true)
+    await fx.service.remove(session.id)
+    // 记录、对话记录、在线进程、工作目录都没有了
+    expect(fx.store.getAgentSession(session.id)).toBeNull()
+    expect(fx.store.listAgentSessionEvents(session.id)).toEqual([])
+    expect(fx.service.listSessionSummaries(fx.projectId)).toEqual([])
+    expect(fx.service.listEvents(session.id)).toEqual([])
+    expect(fx.drivers[0].isClosed).toBe(true)
+    expect(existsSync(workDir)).toBe(false)
+    // 再删一次：如实报告找不到
+    await expect(fx.service.remove(session.id)).rejects.toThrow(/not found/)
+  })
+
+  it('sweeps work folders of sessions whose records are gone when the service starts', () => {
+    const fx = setup({ nativeSessionId: 'native-1' })
+    const root = join(fx.dataDir, 'agent-sessions')
+    mkdirSync(join(root, 'sess_orphan'), { recursive: true })
+    writeFileSync(join(root, 'sess_orphan', 'session.log'), 'left behind')
+    // 记录还在的会话（哪怕已结束）目录要留着：之后续接还要用
+    mkdirSync(join(root, 'sess_kept'), { recursive: true })
+    fx.store.createAgentSession({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_dsh',
+      modelOverride: null,
+      effort: null,
+      surface: 'panel'
+    })
+    const keptId = fx.store.listAgentSessions(fx.projectId)[0].id
+    renameSync(join(root, 'sess_kept'), join(root, keptId))
+
+    new AgentSessionService(fx.store, { dataDir: fx.dataDir })
+
+    expect(existsSync(join(root, 'sess_orphan'))).toBe(false)
+    expect(existsSync(join(root, keptId))).toBe(true)
+  })
+})
+
+describe('deriveAgentSessionTitle', () => {
+  it('takes the first non-empty line and truncates long messages', () => {
+    expect(deriveAgentSessionTitle('')).toBe('')
+    expect(deriveAgentSessionTitle(null)).toBe('')
+    expect(deriveAgentSessionTitle('   \n  ')).toBe('')
+    expect(deriveAgentSessionTitle('\n\n  第二行才是正文  \n第三行')).toBe('第二行才是正文')
+    const long = '一'.repeat(60)
+    const title = deriveAgentSessionTitle(long)
+    expect(title).toBe(`${'一'.repeat(40)}…`)
+    expect(Array.from(title)).toHaveLength(41)
   })
 })

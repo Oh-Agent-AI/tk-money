@@ -3,10 +3,10 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  FlaskConical,
   Folder,
   FolderArchive,
   FolderOpen,
-  Globe,
   Kanban,
   LayoutGrid,
   Loader2,
@@ -15,13 +15,12 @@ import {
   Search,
   Settings,
   Sun,
-  Tag,
-  Target,
   X
 } from 'lucide-react'
-import type { AccountStage, AccountTrack, BotStatus, Task } from '@shared/contracts'
+import type { BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { PROJECT_SPACE_LABEL, getViewLabel } from '@renderer/lib/workspace-views'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -30,43 +29,6 @@ import {
   objectiveScoreFromOverview,
   verdictBadge
 } from '@renderer/components/okr/okr-helpers'
-
-const COLLAPSED_ACCOUNTS_LIMIT = 4
-
-const STAGE_META: Record<AccountStage, { label: string; badgeClass: string }> = {
-  setup: {
-    label: '建号',
-    badgeClass: 'bg-surface text-fg-subtle border-border'
-  },
-  warmup: {
-    label: '养号',
-    badgeClass: 'bg-info-surface text-info-fg border-sky-500/30'
-  },
-  limited: {
-    label: '试点',
-    badgeClass: 'bg-warning-surface text-warning-fg border-amber-500/30'
-  },
-  selling: {
-    label: '带货',
-    badgeClass: 'bg-success-surface text-success-fg border-emerald-500/30'
-  },
-  scaling: {
-    label: '放量',
-    badgeClass: 'bg-info-surface text-info-fg border-indigo-500/30'
-  },
-  paused: {
-    label: '暂停',
-    badgeClass: 'bg-danger-surface text-danger-fg border-rose-500/30'
-  }
-}
-
-const ACCOUNT_STATUS_DOT: Record<AccountTrack['statusLight'], string> = {
-  idle: 'bg-fg-muted',
-  running: 'bg-sky-400 animate-pulse',
-  needs_you: 'bg-amber-400 animate-pulse',
-  error: 'bg-rose-500',
-  done: 'bg-emerald-400'
-}
 
 const BOT_STATE_META: Record<BotStatus['state'], { label: string; dotClass: string }> = {
   idle: {
@@ -119,12 +81,10 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const assets = useAdeStore((s) => s.assets)
   const benchmarks = useAdeStore((s) => s.benchmarks)
   const accounts = useAdeStore((s) => s.accounts)
-  const selectedAccountId = useAdeStore((s) => s.selectedAccountId)
   const tasks = useAdeStore((s) => s.tasks)
   const runtimes = useAdeStore((s) => s.runtimes)
   const loading = useAdeStore((s) => s.loading)
   const selectProject = useAdeStore((s) => s.selectProject)
-  const selectAccount = useAdeStore((s) => s.selectAccount)
   const setSettingsOpen = useAdeStore((s) => s.setSettingsOpen)
 
   const botStatus = useBotStore((s) => s.status)
@@ -138,14 +98,11 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const mainView = useUiShellStore((s) => s.mainView)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
-  const rightPanelOpen = useUiShellStore((s) => s.rightPanelOpen)
-  const rightPanelTab = useUiShellStore((s) => s.rightPanelTab)
   const openRightPanel = useUiShellStore((s) => s.openRightPanel)
   const openCreateModal = useUiShellStore((s) => s.openCreateModal)
   const setAssetLibraryProjectFilter = useUiShellStore((s) => s.setAssetLibraryProjectFilter)
 
   const [searchQuery, setSearchQuery] = useState('')
-  const [accountsExpanded, setAccountsExpanded] = useState(false)
 
   const resolvedWidth = width ?? leftSidebarWidth
 
@@ -204,37 +161,12 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const okrBadge = okrObjective ? (objectiveScoreBadge(okrScore) ?? verdictBadge(null)) : null
 
   const botMeta = botStatus ? BOT_STATE_META[botStatus.state] : null
-  const botName = botProfile?.name?.trim() || '项目管家'
+  const botName = getViewLabel('chat', botProfile?.name)
   const botTagline = botProfile?.tagline?.trim() || ''
 
   const externalCliCount = runtimes.filter(
     (r) => r.id !== 'local_builtin' && r.available
   ).length
-
-  const matchingAccounts = useMemo(() => {
-    if (!normalizedQuery) return accounts
-    const projectMatched =
-      selectedProject &&
-      (selectedProject.name.toLowerCase().includes(normalizedQuery) ||
-        selectedProject.market.toLowerCase().includes(normalizedQuery) ||
-        selectedProject.category.toLowerCase().includes(normalizedQuery))
-    if (projectMatched) return accounts
-    const accountMatches = accounts.filter((acc) =>
-      acc.name.toLowerCase().includes(normalizedQuery)
-    )
-    return accountMatches.length > 0 ? accountMatches : accounts
-  }, [accounts, normalizedQuery, selectedProject])
-
-  const visibleAccounts =
-    accountsExpanded || normalizedQuery
-      ? matchingAccounts
-      : matchingAccounts.slice(0, COLLAPSED_ACCOUNTS_LIMIT)
-  const hiddenAccountsCount = Math.max(0, matchingAccounts.length - visibleAccounts.length)
-
-  const handleOpenAccountBrowser = (accountId: string) => {
-    void selectAccount(accountId)
-    openRightPanel('browser')
-  }
 
   const handleSelectProject = (projectId: string) => {
     void selectProject(projectId)
@@ -261,7 +193,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
         >
           <span className="flex items-center gap-2 min-w-0">
             <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">全局看板</span>
+            <span className="truncate">{getViewLabel('global-board')}</span>
           </span>
           <span className="text-[11px] font-mono text-fg-muted shrink-0">
             {globalActiveTasksCount}
@@ -282,7 +214,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
         >
           <span className="flex items-center gap-2 min-w-0">
             <FolderArchive className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">素材与资料库</span>
+            <span className="truncate">{getViewLabel('asset-library')}</span>
           </span>
           <span className="text-[11px] font-mono text-fg-muted shrink-0">
             {globalMaterialsCount}
@@ -296,7 +228,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-1 px-1">
             <span className="text-[11px] font-medium text-fg-muted tracking-wide">
-              项目空间
+              {PROJECT_SPACE_LABEL}
             </span>
             <button
               type="button"
@@ -315,8 +247,8 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索项目或账号"
-              aria-label="搜索项目或账号"
+              placeholder="搜索项目"
+              aria-label="搜索项目"
               className="w-full rounded-lg bg-input border border-border focus:border-border-hover pl-7 pr-7 py-1 text-xs text-foreground placeholder:text-fg-muted focus:outline-none transition-colors"
             />
             {searchQuery && (
@@ -528,37 +460,12 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       </span>
                     </div>
 
-                    {/* 2. OKR */}
-                    <button
-                      type="button"
-                      onClick={() => setMainView('okr')}
-                      title="查看本周期目标、关键结果评分与复盘"
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'okr'
-                          ? 'bg-selected text-foreground font-medium'
-                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <Target className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">目标与考核</span>
-                      </span>
-                      {okrBadge && (
-                        <span
-                          className={`text-[10px] font-medium px-1.5 py-0.2 rounded-md border shrink-0 ${okrPillClass(
-                            okrScore?.verdict
-                          )}`}
-                        >
-                          {okrBadge.label}
-                        </span>
-                      )}
-                    </button>
-
-                    {/* 3. Project Board */}
+                    {/* 2. 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
                     <button
                       type="button"
                       onClick={() => setMainView('project-board')}
-                      title="查看本项目冲刺与任务看板"
+                      title="查看本项目任务看板、本周期目标与考核"
+                      data-testid="nav-project-board"
                       className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
                         mainView === 'project-board'
                           ? 'bg-selected text-foreground font-medium'
@@ -567,101 +474,44 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
                         <Kanban className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">项目看板</span>
+                        <span className="truncate">{getViewLabel('project-board')}</span>
                       </span>
-                      <span className="text-[11px] font-mono text-fg-muted shrink-0">
-                        {activeProjectActiveTasksCount}
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {okrBadge && (
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.2 rounded-md border shrink-0 ${okrPillClass(
+                              okrScore?.verdict
+                            )}`}
+                          >
+                            {okrBadge.label}
+                          </span>
+                        )}
+                        <span className="text-[11px] font-mono text-fg-muted shrink-0">
+                          {activeProjectActiveTasksCount}
+                        </span>
                       </span>
                     </button>
-                  </div>
 
-                  {/* Channel & SKU Subgroup */}
-                  <div className="pl-3 pt-1.5 space-y-0.5">
-                    <div className="flex items-center justify-between gap-1 px-2 py-0.5">
-                      <span className="text-[11px] font-medium text-fg-muted">
-                        渠道与选品
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => openCreateModal('account')}
-                        title="添加账号轨道"
-                        aria-label="添加账号轨道"
-                        className="p-0.5 rounded-md text-fg-muted hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-
-                    {visibleAccounts.map((acc) => {
-                      const stageMeta = STAGE_META[acc.stage]
-                      const isAccountFocused =
-                        acc.id === selectedAccountId &&
-                        rightPanelOpen &&
-                        rightPanelTab === 'browser'
-
-                      return (
-                        <button
-                          key={acc.id}
-                          type="button"
-                          onClick={() => handleOpenAccountBrowser(acc.id)}
-                          title={`${acc.name} · 在沙盒浏览器中打开`}
-                          className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                            isAccountFocused
-                              ? 'bg-selected text-foreground font-medium'
-                              : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                          }`}
-                        >
-                          <span className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                ACCOUNT_STATUS_DOT[acc.statusLight]
-                              }`}
-                            />
-                            <span className="truncate">{acc.name}</span>
-                          </span>
-                          <span className="flex items-center gap-1 shrink-0">
-                            <span
-                              className={`text-[10px] px-1.5 py-0.2 rounded-md border ${stageMeta.badgeClass}`}
-                            >
-                              {stageMeta.label}
-                            </span>
-                            <Globe className="w-3 h-3 text-fg-muted" />
-                          </span>
-                        </button>
-                      )
-                    })}
-
-                    {!normalizedQuery && matchingAccounts.length > COLLAPSED_ACCOUNTS_LIMIT && (
-                      <button
-                        type="button"
-                        onClick={() => setAccountsExpanded((v) => !v)}
-                        className="w-full px-2 py-1 rounded-md text-[11px] text-fg-muted hover:text-foreground hover:bg-hover text-left transition-colors cursor-pointer"
-                      >
-                        {accountsExpanded
-                          ? '收起部分账号'
-                          : `展开其余 ${hiddenAccountsCount} 个账号`}
-                      </button>
-                    )}
-
-                    {/* Main SKU & Assets Row */}
+                    {/* 3. Agent Session（与顶栏视图菜单是同一个入口） */}
                     <button
                       type="button"
-                      onClick={() => openRightPanel('assets')}
+                      onClick={() => setMainView('agent-session')}
+                      title="打开常驻 Agent 会话"
                       className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        rightPanelOpen && rightPanelTab === 'assets'
+                        mainView === 'agent-session'
                           ? 'bg-selected text-foreground font-medium'
                           : 'text-fg-subtle hover:text-foreground hover:bg-hover'
                       }`}
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
-                        <Tag className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">主推 SKU 与资产</span>
-                      </span>
-                      <span className="text-[11px] font-mono text-fg-muted shrink-0">
-                        {skus.length} · {assets.length}
+                        <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{getViewLabel('agent-session')}</span>
                       </span>
                     </button>
                   </div>
+
+                  {/* 账号与 SKU 不在这里列：它们是右栏的内容（账号隔离浏览器、本项目选品与资产），
+                      入口和切换都在右栏自己的页签里，左栏只负责导航中栏的视图 */}
                 </div>
               )
             })}

@@ -40,10 +40,10 @@ export function ActivityHistory({ task, projectId }: { task: Task; projectId: st
   }, [taskAuditLogs, auditLogs, task.id])
 
   return (
-    <div className="rounded-xl bg-slate-900/55 border border-slate-800 p-3 space-y-3">
+    <div className="rounded-xl bg-card border border-border p-3 space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <h4 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-          <History className="w-3.5 h-3.5 text-slate-400" />
+        <h4 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <History className="w-3.5 h-3.5 text-fg-subtle" />
           活动历史 ({mergedActivity.length})
         </h4>
         <button
@@ -53,7 +53,7 @@ export function ActivityHistory({ task, projectId }: { task: Task; projectId: st
             void refreshAudit()
             void fetchTaskActivity()
           }}
-          className="text-[11px] text-slate-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+          className="text-[11px] text-fg-subtle hover:text-foreground flex items-center gap-1 cursor-pointer disabled:opacity-50"
         >
           <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
           刷新
@@ -61,7 +61,7 @@ export function ActivityHistory({ task, projectId }: { task: Task; projectId: st
       </div>
 
       {mergedActivity.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-800 px-3 py-4 text-center text-xs text-slate-500">
+        <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-fg-muted">
           {loading ? '正在加载任务活动历史...' : '暂无任务级活动记录'}
         </div>
       ) : (
@@ -73,14 +73,14 @@ export function ActivityHistory({ task, projectId }: { task: Task; projectId: st
             const hasDiff = Boolean(beforeStr || afterStr)
 
             return (
-              <div key={log.id} className="rounded-lg bg-slate-950/75 border border-slate-800 p-2.5 space-y-1.5">
+              <div key={log.id} className="rounded-lg bg-surface border border-border p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                       {log.eventType || log.action}
                     </span>
                     {log.action && log.action !== log.eventType && (
-                      <span className="text-xs font-medium text-slate-200 truncate">{log.action}</span>
+                      <span className="text-xs font-medium text-foreground truncate">{log.action}</span>
                     )}
                   </div>
                   <span
@@ -91,18 +91,18 @@ export function ActivityHistory({ task, projectId }: { task: Task; projectId: st
                 </div>
 
                 {log.reason && (
-                  <p className="text-[11px] text-slate-300 leading-relaxed break-words">{log.reason}</p>
+                  <p className="text-[11px] text-fg-subtle leading-relaxed break-words">{log.reason}</p>
                 )}
 
                 {hasDiff && (
-                  <div className="rounded bg-slate-900/80 border border-slate-800/90 px-2 py-1 text-[10px] font-mono text-slate-400 flex items-center gap-1.5 flex-wrap break-all">
-                    <span className="text-slate-500">{beforeStr || '∅'}</span>
-                    <ArrowRight className="w-3 h-3 text-indigo-400 shrink-0" />
-                    <span className="text-slate-200">{afterStr || '∅'}</span>
+                  <div className="rounded bg-surface border border-border px-2 py-1 text-[10px] font-mono text-fg-muted flex items-center gap-1.5 flex-wrap break-all">
+                    <span className="text-fg-muted">{beforeStr || '∅'}</span>
+                    <ArrowRight className="w-3 h-3 text-fg-subtle shrink-0" />
+                    <span className="text-foreground">{afterStr || '∅'}</span>
                   </div>
                 )}
 
-                <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono">
+                <div className="flex items-center justify-between text-[10px] text-fg-muted font-mono">
                   <span>actor: {log.actor}</span>
                   <span className="flex items-center gap-1">
                     <Clock className="w-2.5 h-2.5" />

@@ -8,6 +8,8 @@ import type {
   AgentSessionPhase,
   AgentSessionSendResult,
   AgentSessionStatusRecord,
+  AgentSessionSummary,
+  AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   BotProfile,
@@ -213,6 +215,12 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_LIST, { projectId }),
     events: (sessionId: string, afterSeq?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_EVENTS, { sessionId, afterSeq }),
+    summaries: (projectId: string, surface?: AgentSessionSurface) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SUMMARIES, { projectId, surface }),
+    resume: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RESUME, { sessionId }),
+    remove: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_REMOVE, { sessionId }),
     onEvent: (listener: (record: AgentSessionEventRecord) => void) => {
       const handler = (_event: IpcRendererEvent, record: AgentSessionEventRecord): void => {
         listener(record)

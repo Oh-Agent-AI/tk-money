@@ -6,8 +6,11 @@ export type MainWorkspaceView =
   | 'global-board'
   | 'asset-library'
   | 'chat'
-  | 'okr'
   | 'project-board'
+  | 'agent-session'
+
+/** 项目看板里的两个页签：任务看板，以及并进来的本周期目标与考核 */
+export type ProjectBoardTab = 'board' | 'okr'
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
 
@@ -103,11 +106,17 @@ export interface UiShellState {
   activeCreateModal: CreateModalKind
   isResizingSplit: boolean
   agentMenuOpen: boolean
+  /** 顶栏面包屑下拉菜单是否展开：右栏浏览器铺满主区时，菜单会被原生视图盖住，需借它屏蔽原生视图 */
+  shellMenuOpen: boolean
   assetLibraryProjectFilter: string
+  projectBoardTab: ProjectBoardTab
 
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
   setMainView: (view: MainWorkspaceView) => void
+  setProjectBoardTab: (tab: ProjectBoardTab) => void
+  /** 打开项目看板并停在指定页签；不传则沿用上次的页签 */
+  openProjectBoard: (tab?: ProjectBoardTab) => void
   setLeftSidebarOpen: (open: boolean) => void
   toggleLeftSidebar: () => void
   setLeftSidebarWidth: (width: number) => void
@@ -122,6 +131,7 @@ export interface UiShellState {
   openCreateModal: (kind: CreateModalKind) => void
   setResizingSplit: (resizing: boolean) => void
   setAgentMenuOpen: (open: boolean) => void
+  setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
   resetForTests: () => void
 }
@@ -153,7 +163,9 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     activeCreateModal: null,
     isResizingSplit: false,
     agentMenuOpen: false,
+    shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
+    projectBoardTab: 'board',
 
     setTheme: (theme) => {
       applyDocumentTheme(theme)
@@ -173,6 +185,13 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         // Exit full-view side pane if user explicitly switches main canvas view
         rightPanelExpanded: false
       }),
+
+    setProjectBoardTab: (tab) => set({ projectBoardTab: tab }),
+
+    openProjectBoard: (tab) => {
+      get().setMainView('project-board')
+      if (tab) set({ projectBoardTab: tab })
+    },
 
     setLeftSidebarOpen: (open) => {
       set({ leftSidebarOpen: open })
@@ -243,6 +262,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
 
     setAgentMenuOpen: (open) => set({ agentMenuOpen: open }),
 
+    setShellMenuOpen: (open) => set({ shellMenuOpen: open }),
+
     setAssetLibraryProjectFilter: (projectIdOrAll) =>
       set({ assetLibraryProjectFilter: projectIdOrAll }),
 
@@ -261,7 +282,9 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         activeCreateModal: null,
         isResizingSplit: false,
         agentMenuOpen: false,
-        assetLibraryProjectFilter: 'all'
+        shellMenuOpen: false,
+        assetLibraryProjectFilter: 'all',
+        projectBoardTab: 'board'
       })
     }
   }

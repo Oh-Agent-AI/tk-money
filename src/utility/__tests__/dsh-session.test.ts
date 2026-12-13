@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -95,6 +95,57 @@ rl.on('line', (line) => {
   it('resumes an existing DSH session instead of opening a new one', async () => {
     const dir = makeTempDir('dsh-session-resume-')
     const script = join(dir, 'agent.mjs')
+    const callsLog = join(dir, 'calls.log')
+    // 实测 DSH（2026-12-13）：session/resume 的应答里只有 configOptions，不回 sessionId
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+import { appendFileSync } from 'node:fs'
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  appendFileSync(${JSON.stringify(callsLog)}, msg.method + '\\n')
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-brand-new', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('接着说', msg.params.sessionId)
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      resumeSessionId: 'sess-stored-1',
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      const started = await session.start()
+      // 续接成功：沿用库里存的会话 id，之后的消息也发到同一个原生会话
+      expect(started.sessionId).toBe('sess-stored-1')
+      const reply = await session.prompt('continue', { timeoutMs: 15_000 })
+      expect(reply.stopReason).toBe('end_turn')
+      expect(readFileSync(callsLog, 'utf-8').trim().split('\n')).toEqual([
+        'initialize',
+        'session/resume',
+        'session/prompt'
+      ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('falls back to a new session when the stored one cannot be resumed', async () => {
+    const dir = makeTempDir('dsh-session-resume-fallback-')
+    const script = join(dir, 'agent.mjs')
     writeFileSync(
       script,
       `${PREAMBLE}
@@ -103,7 +154,7 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
   } else if (msg.method === 'session/resume') {
-    send({ id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [] } })
+    send({ id: msg.id, error: { code: -32000, message: 'session not found' } })
   } else if (msg.method === 'session/new') {
     send({ id: msg.id, result: { sessionId: 'sess-brand-new', configOptions: [] } })
   }
@@ -120,8 +171,8 @@ rl.on('line', (line) => {
     })
 
     try {
-      const started = await session.start()
-      expect(started.sessionId).toBe('sess-stored-1')
+      // 续接失败就另开一个：如实报告新会话的 id，不冒充旧的
+      expect((await session.start()).sessionId).toBe('sess-brand-new')
     } finally {
       session.close()
       await session.waitForExit()

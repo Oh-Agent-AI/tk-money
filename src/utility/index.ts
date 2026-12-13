@@ -529,6 +529,18 @@ export function createUtilityRuntime(options?: {
         )
       }
 
+      case IPC_CHANNELS.AGENT_SESSION_SUMMARIES:
+        return agentSessions.listSessionSummaries(
+          resolveProjectIdParam(params),
+          asRecord(params).surface === 'bot' ? 'bot' : 'panel'
+        )
+
+      case IPC_CHANNELS.AGENT_SESSION_RESUME:
+        return agentSessions.resume(String(asRecord(params).sessionId ?? ''))
+
+      case IPC_CHANNELS.AGENT_SESSION_REMOVE:
+        return agentSessions.remove(String(asRecord(params).sessionId ?? '')).then(() => ({ ok: true }))
+
       case IPC_CHANNELS.SPRINTS_LIST:
         return store.listSprints(resolveProjectIdParam(params))
 

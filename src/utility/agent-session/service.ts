@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 import type {
   AgentSession,
@@ -7,6 +8,8 @@ import type {
   AgentSessionPhase,
   AgentSessionSendResult,
   AgentSessionStatusRecord,
+  AgentSessionSummary,
+  AgentSessionSurface,
   AgentTurnUsage,
   OpenAgentSessionInput,
   AgentSessionEventRecord
@@ -169,6 +172,29 @@ export class AgentSessionService {
     this.now = options.now ?? Date.now
     // 进程不会跨应用重启存活：上次留下的 active 记录没有进程对应，启动时统一关掉
     this.store.closeActiveAgentSessions()
+    this.sweepOrphanSessionDirs()
+  }
+
+  /**
+   * 工作目录还在、会话记录已经删掉的目录，启动时补删。
+   * 删除会话时进程未必已经退干净（Windows 上它的 cwd 还占着目录），当时删不掉的留到这里。
+   */
+  private sweepOrphanSessionDirs(): void {
+    const root = join(this.options.dataDir, 'agent-sessions')
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || this.store.getAgentSession(entry.name)) continue
+      try {
+        rmSync(join(root, entry.name), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // 还被占用的下次启动再试
+      }
+    }
   }
 
   onEvent(listener: AgentSessionEventListener): () => void {
@@ -183,6 +209,59 @@ export class AgentSessionService {
 
   listSessions(projectId: string): AgentSession[] {
     return this.store.listAgentSessions(projectId)
+  }
+
+  /** 会话列表：只列给某个界面用的会话（面板不看 Bot 的对话回合），标题取第一条用户消息 */
+  listSessionSummaries(projectId: string, surface: AgentSessionSurface = 'panel'): AgentSessionSummary[] {
+    return this.store.listAgentSessionSummaries(projectId, surface).map((summary) => ({
+      ...summary,
+      resident: this.manager.get(summary.id) !== null
+    }))
+  }
+
+  /**
+   * 续接一个已结束的会话：记录改回 active，并按原生会话 id 把进程拉起来。
+   * 应用重启后所有会话记录都是 closed，「点开旧会话继续聊」走的就是这里。
+   */
+  async resume(sessionId: string): Promise<AgentSession> {
+    const record = this.store.getAgentSession(sessionId)
+    if (!record) {
+      throw new Error(`Agent session not found: ${sessionId}`)
+    }
+    if (record.status !== 'active') {
+      this.store.updateAgentSession(sessionId, { status: 'active' })
+    }
+    await this.ensureSession(record)
+    const fresh = this.store.getAgentSession(sessionId)!
+    this.sessionsById.set(fresh.id, fresh)
+    return fresh
+  }
+
+  /**
+   * 删除一条会话：进程收掉，会话和它的对话记录一起从库里移除，工作目录也清掉。
+   * 回合进行中不删（缓冲里还有没落库的内容）：先结束会话再删。
+   */
+  async remove(sessionId: string): Promise<void> {
+    const record = this.store.getAgentSession(sessionId)
+    if (!record) {
+      throw new Error(`Agent session not found: ${sessionId}`)
+    }
+    if (this.sendQueues.has(sessionId)) {
+      throw new Error('这条会话还在回合中：先结束会话，再删除')
+    }
+    // 先等进程退出再删目录：它是进程的 cwd，没退干净时 Windows 上删不掉
+    await this.closeAndWait(sessionId)
+    this.store.deleteAgentSession(sessionId)
+    try {
+      rmSync(join(this.options.dataDir, 'agent-sessions', sessionId), {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200
+      })
+    } catch {
+      // 仍被占用就留着：下次启动时按「记录已不在」补删
+    }
   }
 
   listEvents(sessionId: string, afterSeq = 0): AgentSessionEvent[] {
@@ -209,6 +288,15 @@ export class AgentSessionService {
           session.surface === surface &&
           session.status === 'active'
       )
+    // 新建：同引擎已经在线的会话先结束（它仍留在列表里，之后可以续接），否则下面会直接复用它。
+    // 那个会话还在回合中时拒绝新建：明说要新会话，就不能悄悄把话送进另一段对话。
+    if (existing && input.fresh) {
+      if (this.sendQueues.has(existing.id)) {
+        throw new Error(`${runtimeId} 的会话「${existing.id}」还在回合中：等它结束再新建，或换一个引擎`)
+      }
+      this.close(existing.id)
+      existing = undefined
+    }
     // 绑定的模型或强度变了：常驻驱动在启动时就定下了这两项，继续复用会一直用旧值。
     // 关掉旧会话、下面新开一个（回合的上下文每次都重建，不丢事实）；回合进行中不动它。
     if (existing && !this.sendQueues.has(existing.id) && this.hasBindingChanged(existing, input)) {

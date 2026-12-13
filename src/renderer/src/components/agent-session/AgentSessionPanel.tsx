@@ -1,49 +1,36 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Bot,
   Brain,
   Check,
-  ChevronRight,
   CircleAlert,
   Loader2,
-  Send,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
   ShieldAlert,
-  Terminal
+  Terminal,
+  Trash2
 } from 'lucide-react'
 import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionStage,
+  AgentSessionSummary,
   RuntimeProviderId
 } from '@shared/contracts'
-import { getAgentModelChoices } from '@shared/agent-model-catalog'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { stageText } from '@renderer/store/live-turn'
-
-/** 与 utility 侧 AGENT_SESSION_RUNTIMES 对应的 UI 目录 */
-const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
-  id: RuntimeProviderId
-  label: string
-  hint: string
-}> = [
-  { id: 'cli_dsh', label: 'DSH', hint: 'DSH 账号模型；留空会走需要 API Key 的默认路由' },
-  {
-    id: 'cli_codex',
-    label: 'Codex',
-    hint: 'Codex 常驻线程；不出思考文字，回合里显示阶段进度'
-  },
-  {
-    id: 'cli_zcode',
-    label: 'ZCode',
-    hint: 'ZCode headless 不接受模型参数；模型请在 ZCode 内切换，会话经 --resume 续接'
-  },
-  {
-    id: 'cli_mcode',
-    label: 'mcode',
-    hint: 'MiniMax Code 常驻进程（mcode acp）；模型留空走账号默认'
-  }
-]
+import { getViewLabel } from '@renderer/lib/workspace-views'
+import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
+import { SessionRuntimePicker } from './SessionRuntimePicker'
+import {
+  AGENT_SESSION_RUNTIME_OPTIONS,
+  resolveSessionModel,
+  sessionModelLabel,
+  sessionRuntimeLabel
+} from './runtime-options'
 
 interface PermissionOption {
   optionId: string
@@ -180,127 +167,275 @@ function PanelTurnStage({
     <div
       data-testid="panel-turn-stage"
       data-stage={stage ?? ''}
-      className="flex items-center gap-1.5 text-[11px] text-slate-500"
+      className="flex items-center gap-1.5 text-[11px] text-fg-muted"
     >
       <Loader2 className="w-3 h-3 animate-spin" />
       <span>{stage ? stageText(stage, null) : 'Agent 正在处理…'}</span>
-      <span className="font-mono text-[10px] text-slate-600">{elapsedSeconds}s</span>
+      <span className="font-mono text-[10px] text-fg-muted">{elapsedSeconds}s</span>
     </div>
   )
 }
 
+const RUNTIME_PREFERENCE_KEY = 'tk-money:agent-session:runtime'
+
+/**
+ * 这块区域的总宽度不到这个数时，会话列表默认收成一条窄栏，把宽度留给对话
+ * （右栏开着时主区只有 670 左右，再放 268 的列表，输入舱就只剩一半）。手动展开/收起后以手动为准。
+ */
+const LIST_EXPANDED_MIN_WIDTH_PX = 828
+
+/** 上次新建会话时选的引擎；读到不认识的值就用默认的 */
+function readPreferredRuntime(): RuntimeProviderId {
+  try {
+    const saved = window.localStorage.getItem(RUNTIME_PREFERENCE_KEY)
+    if (saved && AGENT_SESSION_RUNTIME_OPTIONS.some((option) => option.id === saved)) {
+      return saved as RuntimeProviderId
+    }
+  } catch {
+    // 读不到偏好就用默认引擎
+  }
+  return 'cli_dsh'
+}
+
+/** 列表里的时间：近期的说「多久以前」，更早的给日期 */
+function formatSessionTime(iso: string): string {
+  const time = new Date(iso).getTime()
+  if (!Number.isFinite(time)) return ''
+  const minutes = Math.round((Date.now() - time) / 60_000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.round(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  const days = Math.round(hours / 24)
+  if (days < 7) return `${days} 天前`
+  const date = new Date(time)
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+/** 进程此刻在不在应用里；所有会话都在列表里、都能点开续接，标签只是说明状态 */
+function sessionStateLabel(status: AgentSessionSummary['status'], resident: boolean): {
+  label: string
+  dotClass: string
+} {
+  if (status === 'failed') return { label: '出错', dotClass: 'bg-danger-fg' }
+  if (status === 'active') {
+    return resident
+      ? { label: '在线', dotClass: 'bg-success-fg' }
+      : { label: '可继续', dotClass: 'bg-fg-muted' }
+  }
+  return { label: '已结束', dotClass: 'bg-fg-muted' }
+}
+
+/** 给人看的错误文案：去掉 Electron 给 IPC 错误外面套的那层「Error invoking remote method …」 */
+function errorMessage(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err)
+  return text.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '') || '操作失败'
+}
+
 export function AgentSessionPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
-  const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>('cli_dsh')
-  const modelChoices = useMemo(() => getAgentModelChoices(runtimeId), [runtimeId])
-  const [model, setModel] = useState(modelChoices[0]?.id ?? '')
+  const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
+  /** null = 新会话：还没创建，发出第一条消息时才创建 */
+  const [selectedId, setSelectedId] = useState<string | null>(null)
   const [session, setSession] = useState<AgentSession | null>(null)
   const [items, setItems] = useState<TimelineItem[]>([])
   const [draft, setDraft] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [sending, setSending] = useState(false)
+  /** 在途的那一次发送是从哪一屏发出的（null = 当时的「新建会话」）；换到别的会话不受它牵制 */
+  const [pending, setPending] = useState<{ originId: string | null } | null>(null)
+  /** 正在跑回合的会话；只有打开着它的那一屏，输入舱才显示发送中 */
+  const [turnSessionId, setTurnSessionId] = useState<string | null>(null)
+  /** 列表里正在等确认删除的那一条 */
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  /** 最近一条记进会话事件流的错误：同一个失败不在横幅里再报一遍 */
+  const lastErrorEventRef = useRef<{ id: string | null; at: number }>({ id: null, at: 0 })
   const [error, setError] = useState<string | null>(null)
   /** 发送在途时驱动报告的阶段；回合结束清空 */
   const [turnStage, setTurnStage] = useState<AgentSessionStage | null>(null)
+  const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(readPreferredRuntime)
+  const [model, setModel] = useState('')
   const turnStartedAtRef = useRef(0)
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const sessionRef = useRef<AgentSession | null>(null)
-  sessionRef.current = session
+  /** 用户手动展开/收起过列表之后，不再按宽度自动判断 */
+  const [listOverride, setListOverride] = useState<boolean | null>(null)
+  /** 会话视图占到的总宽度：决定列表默认展开还是收起 */
+  const [viewWidth, setViewWidth] = useState(0)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  /** 事件订阅和异步回调里读的「当前打开的会话」，不随渲染节流 */
+  const liveRef = useRef<{ id: string | null; session: AgentSession | null }>({
+    id: null,
+    session: null
+  })
+  liveRef.current = { id: selectedId, session }
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
   }, [])
 
-  const loadSession = useCallback(
-    async (target: AgentSession) => {
-      setSession(target)
-      const events = await window.ade.agentSession.events(target.id)
-      let next: TimelineItem[] = []
-      for (const event of events) next = applyEvent(next, event)
-      setItems(next)
-      requestAnimationFrame(scrollToBottom)
-    },
-    [scrollToBottom]
-  )
+  const refreshList = useCallback(async () => {
+    if (!selectedProjectId) {
+      setSessions([])
+      return
+    }
+    try {
+      setSessions(await window.ade.agentSession.summaries(selectedProjectId))
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }, [selectedProjectId])
 
-  // 首次进入：恢复项目里 active 的会话，没有就停在空状态由用户手动开始
+  // 进入项目：列出这个项目的会话；不自动打开任何一条，停在「新建会话」等用户点
   useEffect(() => {
     let cancelled = false
+    setSessions([])
+    setSelectedId(null)
     setSession(null)
     setItems([])
     setError(null)
+    setTurnStage(null)
     if (!selectedProjectId) return
     void (async () => {
       try {
-        const sessions = await window.ade.agentSession.list(selectedProjectId)
-        // 项目 Bot 的对话回合也记在这张表里（surface = bot），面板只恢复自己的会话
-        const active = sessions.find(
-          (candidate) => candidate.status === 'active' && candidate.surface === 'panel'
-        )
-        if (!cancelled && active) await loadSession(active)
+        const list = await window.ade.agentSession.summaries(selectedProjectId)
+        if (!cancelled) setSessions(list)
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err))
+        if (!cancelled) setError(errorMessage(err))
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [selectedProjectId, loadSession])
+  }, [selectedProjectId])
 
   // 订阅流式事件
   useEffect(() => {
     return window.ade.agentSession.onEvent((record: AgentSessionEventRecord) => {
-      if (record.sessionId !== sessionRef.current?.id) return
+      // 第一句话落库后列表里的标题才有内容：不用等整回合结束再刷新
+      if (record.event.type === 'user') void refreshList()
+      if (record.event.type === 'error') {
+        lastErrorEventRef.current = { id: record.sessionId, at: Date.now() }
+      }
+      if (record.sessionId !== liveRef.current.id) return
       setItems((prev) => applyEvent(prev, record.event))
       requestAnimationFrame(scrollToBottom)
     })
-  }, [scrollToBottom])
+  }, [scrollToBottom, refreshList])
 
   // 订阅阶段变化（已提交 / 思考中 / 输出中）；只认当前面板会话的
   useEffect(() => {
     return window.ade.agentSession.onStatus((record) => {
-      if (record.sessionId !== sessionRef.current?.id || record.surface !== 'panel') return
+      if (record.sessionId !== liveRef.current.id || record.surface !== 'panel') return
       setTurnStage(record.stage)
     })
   }, [])
 
-  const handleOpen = async (): Promise<void> => {
-    if (!selectedProjectId || loading) return
-    setLoading(true)
+  /** 点列表里的一条：立刻显示历史；进程不在这时就等用户发消息再续接，读历史不花启动时间 */
+  const openSession = useCallback(
+    async (summary: AgentSessionSummary) => {
+      setSelectedId(summary.id)
+      setSession(summary)
+      liveRef.current = { id: summary.id, session: summary }
+      setError(null)
+      setTurnStage(null)
+      // 先清掉上一条会话的内容，历史读回来之前不留别人的对话
+      setItems([])
+      try {
+        const events = await window.ade.agentSession.events(summary.id)
+        // 期间用户又点了别的会话：这份历史不再属于当前打开的
+        if (liveRef.current.id !== summary.id) return
+        let next: TimelineItem[] = []
+        for (const event of events) next = applyEvent(next, event)
+        setItems(next)
+        requestAnimationFrame(scrollToBottom)
+      } catch (err) {
+        if (liveRef.current.id === summary.id) setError(errorMessage(err))
+      }
+    },
+    [scrollToBottom]
+  )
+
+  const handleNew = () => {
+    setSelectedId(null)
+    setSession(null)
+    liveRef.current = { id: null, session: null }
+    setItems([])
     setError(null)
+    setTurnStage(null)
+  }
+
+  const handleRuntimeChange = (next: RuntimeProviderId) => {
+    setRuntimeId(next)
+    setModel('')
     try {
-      const opened = await window.ade.agentSession.open({
-        projectId: selectedProjectId,
-        agentRole: 'coordinator',
-        runtimeId,
-        surface: 'panel',
-        // zcode headless 不接受模型参数；传空由 CLI 自己的会话配置决定
-        modelOverride: runtimeId === 'cli_zcode' ? null : model || null
-      })
-      await loadSession(opened)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setLoading(false)
+      window.localStorage.setItem(RUNTIME_PREFERENCE_KEY, next)
+    } catch {
+      // 偏好存不下也不影响这次选择
     }
   }
 
   const handleSend = async (): Promise<void> => {
     const text = draft.trim()
-    if (!text || !session || sending) return
+    if (!text || !selectedProjectId || pending || (turnSessionId !== null && turnSessionId === selectedId)) {
+      return
+    }
     setDraft('')
-    setSending(true)
     setError(null)
     setTurnStage(null)
     turnStartedAtRef.current = Date.now()
+    // 启动期间用户可能点了别的会话：话照样送到目标会话，但不把界面拽回来
+    const originId = selectedId
+    setPending({ originId })
+
+    let target: AgentSession
     try {
-      await window.ade.agentSession.send(session.id, text)
+      if (session) {
+        // 应用重启或「结束会话」之后记录是 closed：先按原生会话 id 把进程续接起来。
+        // 状态以列表为准：续接失败、闲置被收走进程，都是服务端先知道
+        const status = sessions.find((item) => item.id === session.id)?.status ?? session.status
+        target = status === 'active' ? session : await window.ade.agentSession.resume(session.id)
+      } else {
+        // 新会话：发出第一条消息才创建；同引擎已在线的旧会话先结束，它仍留在列表里可以续接
+        target = await window.ade.agentSession.open({
+          projectId: selectedProjectId,
+          agentRole: 'coordinator',
+          runtimeId,
+          surface: 'panel',
+          fresh: true,
+          // 留空用目录里的默认模型；zcode headless 不接受模型参数，由它自己的会话配置决定
+          modelOverride: resolveSessionModel(runtimeId, model)
+        })
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      // 会话没建立起来：把话还给输入框，不用重打（用户已换到别的会话时，错误只记在日志里不打扰）
+      if (liveRef.current.id === originId) {
+        setDraft(text)
+        // 已有会话续接失败时，服务端把原因记进了这条会话的事件流（时间线里会有一条）：不再叠一条横幅
+        const recorded = lastErrorEventRef.current
+        const shownInTimeline =
+          recorded.id === originId && originId !== null && Date.now() - recorded.at < 5_000
+        if (!shownInTimeline) setError(errorMessage(err))
+      }
+      setPending(null)
+      void refreshList()
+      return
+    }
+    setPending(null)
+    setTurnSessionId(target.id)
+    if (liveRef.current.id === originId) {
+      setSelectedId(target.id)
+      setSession(target)
+      liveRef.current = { id: target.id, session: target }
+    }
+    void refreshList()
+
+    try {
+      await window.ade.agentSession.send(target.id, text)
+    } catch (err) {
+      if (liveRef.current.id === target.id) setError(errorMessage(err))
     } finally {
-      setSending(false)
+      setTurnSessionId(null)
       setTurnStage(null)
+      void refreshList()
     }
   }
 
@@ -312,264 +447,426 @@ export function AgentSessionPanel() {
     try {
       await window.ade.agentSession.answerPermission(session.id, request.requestId, optionId)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(errorMessage(err))
     }
   }
 
+  /** 删除一条会话（列表里确认过）：记录和对话一起删；删的是打开着的这条就回到「新建会话」 */
+  const handleDelete = async (id: string): Promise<void> => {
+    setConfirmDeleteId(null)
+    try {
+      await window.ade.agentSession.remove(id)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+    if (liveRef.current.id === id) handleNew()
+    await refreshList()
+  }
+
+  /** 结束会话只收掉进程：会话还在列表里，点开再发消息就续接 */
   const handleClose = async (): Promise<void> => {
     if (!session) return
     const target = session
-    setSession(null)
-    setItems([])
+    setSession({ ...target, status: 'closed' })
+    liveRef.current = { id: target.id, session: { ...target, status: 'closed' } }
     try {
       await window.ade.agentSession.close(target.id)
     } catch {
-      // 关闭失败不影响界面回到空状态
+      // 界面状态已先改好；关闭失败不影响继续操作
     }
+    await refreshList()
   }
+
+  // 量这一屏有多宽（开合右栏、拖窗口都会变）：先量再画，列表不会先展开再收起地闪一下
+  useLayoutEffect(() => {
+    const el = rootRef.current
+    if (!el) return
+    const measure = () => setViewWidth(el.getBoundingClientRect().width)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [selectedProjectId])
 
   if (!selectedProjectId) {
     return (
-      <div className="h-full flex items-center justify-center text-sm text-slate-500">
+      <div className="h-full flex items-center justify-center text-sm text-fg-muted">
         请先在左侧选择一个项目
       </div>
     )
   }
 
-  return (
-    <div className="h-full min-h-0 flex flex-col bg-slate-950 text-slate-200">
-      <header className="px-4 py-2 border-b border-slate-800/70 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <Bot className="w-4 h-4 text-indigo-400 shrink-0" />
-          <span className="text-sm font-semibold text-slate-100">Agent 会话</span>
-          <span className="text-[11px] text-slate-500">常驻会话 · DSH/Codex/mcode/zcode</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <select
-            value={runtimeId}
-            onChange={(event) => setRuntimeId(event.target.value as RuntimeProviderId)}
-            disabled={Boolean(session) || loading}
-            className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
-            title="会话引擎：DSH、Codex、mcode 是常驻进程；zcode 每条消息一个进程，用会话 id 续接"
-          >
-            {AGENT_SESSION_RUNTIME_OPTIONS.map((option) => (
-              <option key={option.id} value={option.id}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-          <select
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
-            disabled={Boolean(session) || loading || runtimeId === 'cli_zcode'}
-            className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
-            title={
-              AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === runtimeId)?.hint ?? ''
-            }
-          >
-            {modelChoices.length === 0 && (
-              <option value="">{runtimeId === 'cli_zcode' ? 'ZCode 内选模型' : '默认模型'}</option>
-            )}
-            {modelChoices.map((choice) => (
-              <option key={choice.id} value={choice.id}>
-                {choice.label}
-              </option>
-            ))}
-          </select>
-          {session && (
-            <button
-              type="button"
-              onClick={() => void handleClose()}
-              className="px-2 py-1 rounded-lg border border-slate-800 text-[11px] text-slate-400 hover:text-rose-300 hover:border-rose-500/40 cursor-pointer"
-            >
-              结束会话
-            </button>
-          )}
-        </div>
-      </header>
+  const selected = selectedId ? sessions.find((item) => item.id === selectedId) ?? null : null
+  // 打开着的会话此刻的状态：列表里的最新（续接失败、闲置被收走进程都先反映在那里），没有就用手上的记录
+  const sessionStatus = selected?.status ?? session?.status
+  const state = sessionStatus ? sessionStateLabel(sessionStatus, selected?.resident ?? false) : null
+  // 启动中 / 回合中只作用于对应的那一屏：别的会话照常能发消息
+  const starting = pending !== null && pending.originId === selectedId
+  const sending = turnSessionId !== null && turnSessionId === selectedId
+  const listOpen = listOverride ?? viewWidth >= LIST_EXPANDED_MIN_WIDTH_PX
+  const iconButtonClass =
+    'w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0'
 
-      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 py-4">
-        <div className="max-w-[760px] mx-auto space-y-3">
-          {!session && (
-            <div className="mt-10 rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-3">
-              <div className="text-sm font-medium text-slate-200">开始一个常驻 Agent 会话</div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                顶部可选择会话引擎：DSH、Codex、mcode 都是常驻进程（同一条会话里连续对话，不重复启动），
-                DSH 和 mcode 流式给出文本、思考与工具事件，Codex 只给出阶段进度；DSH 另有权限审批卡。
-                ZCode 每条消息一个进程，用会话 id 续接上下文，无流式与权限卡。
-                结束应用后再次打开会尝试恢复同一个会话。
-              </p>
+  return (
+    <div ref={rootRef} className="h-full min-h-0 flex bg-background text-foreground">
+      {!listOpen ? (
+        // 收起的会话列表：只留展开和新建两个按钮
+        <aside
+          aria-label="Agent 会话列表（已收起）"
+          className="w-12 shrink-0 border-r border-border flex flex-col items-center gap-1 pt-3 min-h-0"
+        >
+          <button
+            type="button"
+            onClick={() => setListOverride(true)}
+            title="展开会话列表"
+            aria-label="展开会话列表"
+            className={iconButtonClass}
+          >
+            <PanelLeftOpen className="w-4 h-4" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleNew}
+            title="新建会话"
+            aria-label="新建会话"
+            aria-pressed={selectedId === null}
+            className={`${iconButtonClass} ${selectedId === null ? 'bg-selected text-foreground' : ''}`}
+          >
+            <Plus className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </aside>
+      ) : (
+        <aside
+          aria-label="Agent 会话列表"
+          className="w-[268px] shrink-0 border-r border-border flex flex-col min-h-0"
+        >
+          <div className="px-2 pt-2.5 pb-2 shrink-0 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Bot className="w-4 h-4 text-fg-subtle shrink-0" aria-hidden="true" />
+              <span className="truncate flex-1">{getViewLabel('agent-session')}</span>
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => void handleOpen()}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                onClick={() => setListOverride(false)}
+                title="收起会话列表"
+                aria-label="收起会话列表"
+                className="w-6 h-6 rounded-md text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
               >
-                {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5" />}
-                开始会话
+                <PanelLeftClose className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
-          )}
-
-          {items.map((item) => {
-            if (item.kind === 'user') {
+            <div className="mt-0.5 pl-[26px] text-[11px] text-fg-muted truncate">
+              常驻会话 · DSH/Codex/mcode/zcode
+            </div>
+          </div>
+          <div className="px-2 pb-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleNew}
+              aria-pressed={selectedId === null}
+              className={`w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition-colors cursor-pointer ${
+                selectedId === null
+                  ? 'bg-selected text-foreground font-medium'
+                  : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>新建会话</span>
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-0.5">
+            {sessions.length === 0 && (
+              <p className="px-2 py-3 text-[11px] text-fg-muted leading-relaxed">
+                这个项目还没有会话。在右边发一条消息，就开始第一条。
+              </p>
+            )}
+            {sessions.map((item) => {
+              const active = item.id === selectedId
+              const itemState = sessionStateLabel(item.status, item.resident)
+              const rowTitle = item.title || '新会话（还没有消息）'
               return (
-                <div key={item.key} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-sm leading-relaxed whitespace-pre-wrap text-slate-100">
-                    {item.text}
-                  </div>
-                </div>
-              )
-            }
-            if (item.kind === 'text') {
-              return (
-                <div
-                  key={item.key}
-                  className="rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2 text-sm leading-relaxed whitespace-pre-wrap"
-                >
-                  {item.text}
-                </div>
-              )
-            }
-            if (item.kind === 'thought') {
-              return (
-                <details
-                  key={item.key}
-                  className="rounded-lg border border-slate-800/80 bg-slate-900/30 px-3 py-1.5 text-[11px] text-slate-400"
-                >
-                  <summary className="cursor-pointer flex items-center gap-1.5 select-none">
-                    <Brain className="w-3 h-3" />
-                    思考
-                  </summary>
-                  <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{item.text}</div>
-                </details>
-              )
-            }
-            if (item.kind === 'tool') {
-              return (
-                <div
-                  key={item.key}
-                  className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2 text-xs flex items-start gap-2"
-                >
-                  <Terminal className="w-3.5 h-3.5 text-sky-400 mt-0.5 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-slate-200 truncate">{item.title}</span>
-                      {item.status && (
-                        <span className="text-[10px] font-mono text-slate-500">{item.status}</span>
-                      )}
-                    </div>
-                    {item.detail && (
-                      <div className="mt-1 text-[10px] text-slate-500 break-all">{item.detail}</div>
-                    )}
-                  </div>
-                </div>
-              )
-            }
-            if (item.kind === 'permission') {
-              const answered = item.answeredWith !== null
-              return (
-                <div
-                  key={item.key}
-                  className={`rounded-xl border px-3 py-2.5 text-xs space-y-2 ${
-                    answered
-                      ? 'border-slate-800 bg-slate-900/30 text-slate-500'
-                      : 'border-amber-500/40 bg-amber-500/10 text-amber-100'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <ShieldAlert className="w-3.5 h-3.5" />
-                    权限请求：{item.request.title}
-                  </div>
-                  {answered ? (
-                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                      <Check className="w-3 h-3" />
-                      已选择 {item.answeredWith}
+                <div key={item.id} className="relative group">
+                  {confirmDeleteId === item.id ? (
+                    // 删除要确认一次：对话记录会一并删掉，没有撤销
+                    <div className="px-2.5 py-2 rounded-lg bg-hover text-[11px] text-fg-subtle">
+                      <div>删除这条会话？对话记录会一并删掉。</div>
+                      <div className="mt-1.5 flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(item.id)}
+                          className="px-2 py-0.5 rounded-md bg-danger-surface border border-danger-fg/40 text-danger-fg cursor-pointer"
+                        >
+                          删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-0.5 rounded-md border border-border text-fg-subtle hover:bg-hover cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </div>
                     </div>
                   ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {item.request.options.map((option) => (
-                        <button
-                          key={option.optionId}
-                          type="button"
-                          onClick={() => void handleAnswer(item.request, option.optionId)}
-                          className="px-2 py-1 rounded-md border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] text-amber-100 cursor-pointer"
-                        >
-                          {option.name}
-                        </button>
-                      ))}
+                    <>
                       <button
                         type="button"
-                        onClick={() => void handleAnswer(item.request, null)}
-                        className="px-2 py-1 rounded-md border border-slate-600 text-[11px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                        data-testid="session-row"
+                        onClick={() => void openSession(item)}
+                        aria-current={active ? 'true' : undefined}
+                        className={`w-full text-left px-2.5 py-2 pr-8 rounded-lg transition-colors cursor-pointer ${
+                          active ? 'bg-selected' : 'hover:bg-hover'
+                        }`}
                       >
-                        拒绝
+                        <span
+                          className={`block text-xs truncate ${active ? 'text-foreground font-medium' : 'text-foreground'}`}
+                        >
+                          {rowTitle}
+                        </span>
+                        <span className="mt-1 flex items-center gap-1.5 text-[10px] text-fg-muted">
+                          <span
+                            aria-hidden="true"
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${itemState.dotClass}`}
+                          />
+                          <span className="truncate">
+                            {sessionRuntimeLabel(item.runtimeId)} · {formatSessionTime(item.lastActiveAt)}
+                          </span>
+                        </span>
                       </button>
-                    </div>
+                      <button
+                        type="button"
+                        data-testid="session-delete"
+                        aria-label={`删除会话：${rowTitle}`}
+                        title={
+                          turnSessionId === item.id ? '这条会话还在回合中，先结束会话再删除' : '删除会话'
+                        }
+                        disabled={turnSessionId === item.id}
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        className="absolute right-1.5 top-1.5 w-5 h-5 rounded-md text-fg-subtle hover:text-danger-fg hover:bg-hover flex items-center justify-center cursor-pointer disabled:cursor-not-allowed opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                      >
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </>
                   )}
                 </div>
               )
-            }
-            return (
-              <div
-                key={item.key}
-                className={`rounded-lg border px-3 py-2 text-[11px] flex items-start gap-1.5 ${
-                  item.tone === 'error'
-                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                    : 'border-slate-800 bg-slate-900/40 text-slate-400'
-                }`}
-              >
-                <CircleAlert className="w-3 h-3 mt-0.5 shrink-0" />
-                <span className="break-words">{item.text}</span>
-              </div>
-            )
-          })}
-
-          {sending && session && (
-            <PanelTurnStage stage={turnStage} startedAt={turnStartedAtRef.current} />
-          )}
-          {error && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">
-              <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span className="break-words">{error}</span>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {session && (
-        <div className="border-t border-slate-800/80 bg-slate-950/95 px-4 py-3 shrink-0">
-          <div className="max-w-[760px] mx-auto flex items-end gap-2">
-            <textarea
-              rows={1}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  void handleSend()
-                }
-              }}
-              placeholder="给 Agent 发消息（Enter 发送，Shift+Enter 换行）"
-              className="flex-1 resize-none rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500/70 focus:outline-none max-h-[132px]"
-            />
-            <button
-              type="button"
-              onClick={() => void handleSend()}
-              disabled={!draft.trim() || sending}
-              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed shrink-0"
-            >
-              {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              发送
-            </button>
+            })}
           </div>
-          <div className="max-w-[760px] mx-auto mt-1 flex items-center gap-1 text-[10px] text-slate-600">
-            <ChevronRight className="w-3 h-3" />
-            会话 {session.id} · {session.status}
-            {session.nativeSessionId ? ` · ${session.nativeSessionId}` : ''}
-          </div>
-        </div>
+        </aside>
       )}
+
+      {/* 会话内容：与管家对话同一种文档流，底部是同一个悬浮输入舱 */}
+      <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
+        {session && (
+          <header className="px-6 pt-3 pb-1 shrink-0 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div data-testid="session-title" className="text-sm font-semibold text-foreground truncate">
+                {selected?.title || '新会话'}
+              </div>
+              <div className="mt-0.5 text-[11px] text-fg-muted truncate">
+                {sessionRuntimeLabel(session.runtimeId)} ·{' '}
+                {sessionModelLabel(session.runtimeId, session.modelOverride)}
+                {state && (
+                  <>
+                    <span className="mx-1.5" aria-hidden="true">
+                      ·
+                    </span>
+                    {state.label}
+                    {sessionStatus === 'closed' && '（发消息会续接）'}
+                    {sessionStatus === 'failed' && '（发消息会重试）'}
+                  </>
+                )}
+              </div>
+            </div>
+            {sessionStatus === 'active' && (
+              <button
+                type="button"
+                onClick={() => void handleClose()}
+                className="px-2 py-1 rounded-lg border border-border text-[11px] text-fg-subtle hover:text-danger-fg hover:border-danger-fg/40 cursor-pointer shrink-0"
+              >
+                结束会话
+              </button>
+            )}
+          </header>
+        )}
+
+        <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+          <div className="max-w-[780px] mx-auto px-6 py-5 space-y-4">
+            {!session && (
+              <div className="pt-10 pb-2 max-w-[520px]">
+                <div className="w-9 h-9 rounded-xl bg-surface border border-border flex items-center justify-center">
+                  <Bot className="w-4 h-4 text-fg-subtle" aria-hidden="true" />
+                </div>
+                <h2 className="mt-4 text-base font-semibold text-foreground">开始一个 Agent 会话</h2>
+                <p className="mt-2 text-[13px] text-fg-subtle leading-relaxed">
+                  在下面的输入舱里选好 Agent 和模型，直接发第一条消息——发出即创建会话。
+                  DSH、Codex、mcode 是常驻进程，同一条会话里连续对话；ZCode 按会话 id 续接。
+                </p>
+                <p className="mt-2 text-[13px] text-fg-subtle leading-relaxed">
+                  左边的会话列表里有这个项目的全部会话，点开任意一条就能接着聊，重启应用后也一样。
+                </p>
+              </div>
+            )}
+
+            {/* 刚建好、第一条消息还在路上的那一瞬不提示「没有消息」 */}
+            {session && items.length === 0 && !sending && !starting && (
+              <p className="text-xs text-fg-muted">这个会话还没有消息，在下面发第一条就会续接它。</p>
+            )}
+
+            {items.map((item) => {
+              if (item.kind === 'user') {
+                return (
+                  <div key={item.key} className="flex justify-end">
+                    <div className="max-w-[78%] rounded-2xl bg-user-bubble text-foreground px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap">
+                      {item.text}
+                    </div>
+                  </div>
+                )
+              }
+              if (item.kind === 'text') {
+                // 与管家对话一致：Agent 的回复是无边框的文档流
+                return (
+                  <div key={item.key} className="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+                    {item.text}
+                  </div>
+                )
+              }
+              if (item.kind === 'thought') {
+                return (
+                  <details
+                    key={item.key}
+                    className="rounded-lg border border-border bg-surface px-3 py-1.5 text-[11px] text-fg-subtle"
+                  >
+                    <summary className="cursor-pointer flex items-center gap-1.5 select-none">
+                      <Brain className="w-3 h-3" aria-hidden="true" />
+                      思考
+                    </summary>
+                    <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{item.text}</div>
+                  </details>
+                )
+              }
+              if (item.kind === 'tool') {
+                return (
+                  <div
+                    key={item.key}
+                    className="rounded-lg border border-border bg-surface px-3 py-2 text-xs flex items-start gap-2"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-info-fg mt-0.5 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-foreground truncate">{item.title}</span>
+                        {item.status && (
+                          <span className="text-[10px] font-mono text-fg-muted">{item.status}</span>
+                        )}
+                      </div>
+                      {item.detail && (
+                        <div className="mt-1 text-[10px] text-fg-muted break-all">{item.detail}</div>
+                      )}
+                    </div>
+                  </div>
+                )
+              }
+              if (item.kind === 'permission') {
+                const answered = item.answeredWith !== null
+                return (
+                  <div
+                    key={item.key}
+                    className={`rounded-xl border px-3 py-2.5 text-xs space-y-2 ${
+                      answered
+                        ? 'border-border bg-surface text-fg-muted'
+                        : 'border-warning-fg/40 bg-warning-surface text-warning-fg'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                      权限请求：{item.request.title}
+                    </div>
+                    {answered ? (
+                      <div className="flex items-center gap-1.5 text-[11px] text-fg-subtle">
+                        <Check className="w-3 h-3" aria-hidden="true" />
+                        已选择 {item.answeredWith}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {item.request.options.map((option) => (
+                          <button
+                            key={option.optionId}
+                            type="button"
+                            onClick={() => void handleAnswer(item.request, option.optionId)}
+                            className="px-2 py-1 rounded-md border border-warning-fg/40 bg-warning-surface hover:opacity-90 text-[11px] text-warning-fg cursor-pointer"
+                          >
+                            {option.name}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => void handleAnswer(item.request, null)}
+                          className="px-2 py-1 rounded-md border border-border text-[11px] text-fg-subtle hover:bg-hover cursor-pointer"
+                        >
+                          拒绝
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+              return (
+                <div
+                  key={item.key}
+                  className={`rounded-lg border px-3 py-2 text-[11px] flex items-start gap-1.5 ${
+                    item.tone === 'error'
+                      ? 'border-danger-fg/40 bg-danger-surface text-danger-fg'
+                      : 'border-border bg-surface text-fg-subtle'
+                  }`}
+                >
+                  <CircleAlert className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
+                  <span className="break-words">{item.text}</span>
+                </div>
+              )
+            })}
+
+            {starting && (
+              <div
+                data-testid="panel-turn-stage"
+                data-stage="starting"
+                className="flex items-center gap-1.5 text-[11px] text-fg-muted"
+              >
+                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                <span>{session ? '正在续接会话…' : '正在启动会话…'}</span>
+              </div>
+            )}
+            {sending && <PanelTurnStage stage={turnStage} startedAt={turnStartedAtRef.current} />}
+            {error && (
+              <div className="rounded-lg border border-danger-fg/40 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">
+                <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="break-words">{error}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="px-4 pb-3.5 pt-1.5 shrink-0">
+          <ConversationComposer
+            draft={draft}
+            onDraftChange={setDraft}
+            onSend={() => void handleSend()}
+            canSend={draft.trim().length > 0 && !sending && !starting && pending === null}
+            sending={sending || starting}
+            isRunning={false}
+            showAssetButton={false}
+            agentSwitcher={
+              <SessionRuntimePicker
+                locked={Boolean(session)}
+                runtimeId={session ? session.runtimeId : runtimeId}
+                model={session ? session.modelOverride ?? '' : model}
+                onRuntimeChange={handleRuntimeChange}
+                onModelChange={setModel}
+              />
+            }
+            placeholder="给 Agent 发消息（Enter 发送，Shift+Enter 换行）"
+          />
+        </div>
+      </section>
     </div>
   )
 }

@@ -56,4 +56,22 @@ describe('useUiShellStore', () => {
     expect(useUiShellStore.getState().needsYouOpen).toBe(false)
     expect(useUiShellStore.getState().rightPanelExpanded).toBe(false)
   })
+
+  it('opens the project board on the requested tab and otherwise keeps the last tab', () => {
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
+
+    // 目标与考核并进了看板：旧入口落到它的页签上
+    useUiShellStore.getState().openProjectBoard('okr')
+    expect(useUiShellStore.getState().mainView).toBe('project-board')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('okr')
+
+    // 再从左栏进看板：沿用上次停留的页签
+    useUiShellStore.getState().setMainView('chat')
+    useUiShellStore.getState().openProjectBoard()
+    expect(useUiShellStore.getState().mainView).toBe('project-board')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('okr')
+
+    useUiShellStore.getState().setProjectBoardTab('board')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
+  })
 })

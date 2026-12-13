@@ -47,6 +47,8 @@ import type {
   TaskStatus,
   TransitionTaskInput,
   UpdateBotProfileInput,
+  AgentSessionSummary,
+  AgentSessionSurface,
   UpdateAgentSessionInput,
   UpdateTaskInput,
   WorkbenchSummary
@@ -150,9 +152,11 @@ import {
   appendAgentSessionEvent,
   closeActiveAgentSessions,
   createAgentSession,
+  deleteAgentSession,
   getAgentSession,
   listAgentSessionEvents,
   listAgentSessions,
+  listAgentSessionSummaries,
   updateAgentSession
 } from './agent-sessions'
 import { getBotProfile, updateBotProfile } from './bot-profiles'
@@ -399,6 +403,19 @@ export class AdeStore {
 
   listAgentSessions(projectId: string): AgentSession[] {
     return listAgentSessions(this, projectId)
+  }
+
+  /** 会话列表用的摘要（标题 + 消息条数），只列给某个界面用的会话 */
+  listAgentSessionSummaries(
+    projectId: string,
+    surface: AgentSessionSurface
+  ): Array<Omit<AgentSessionSummary, 'resident'>> {
+    return listAgentSessionSummaries(this, projectId, surface)
+  }
+
+  /** 删除一条会话；它的对话记录随外键级联一起删 */
+  deleteAgentSession(sessionId: string): boolean {
+    return deleteAgentSession(this, sessionId)
   }
 
   updateAgentSession(sessionId: string, patch: UpdateAgentSessionInput): AgentSession {

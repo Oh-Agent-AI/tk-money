@@ -86,7 +86,7 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
       }
     >
       {feedback && (
-        <div className="px-3 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-1.5">
+        <div className="px-3 py-2 rounded-lg bg-success-surface border border-success-fg/30 text-success-fg text-xs flex items-center gap-1.5">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           {feedback}
         </div>
@@ -100,27 +100,27 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
         return (
           <div
             key={def.key}
-            className="rounded-xl p-3.5 bg-slate-950/70 border border-slate-800 space-y-2"
+            className="rounded-xl p-3.5 bg-surface border border-border space-y-2"
           >
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-semibold text-slate-100 flex items-center gap-2">
+                <div className="text-xs font-semibold text-foreground flex items-center gap-2">
                   {def.label}
-                  <span className="text-[10px] font-mono text-slate-500">
+                  <span className="text-[10px] font-mono text-fg-muted">
                     {def.key}
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-400 mt-0.5">
+                <div className="text-[11px] text-fg-muted mt-0.5">
                   {def.hint}
                 </div>
               </div>
               {isStored ? (
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1 shrink-0">
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-success-surface text-success-fg border border-success-fg/30 flex items-center gap-1 shrink-0">
                   <Lock className="w-3 h-3" />
                   已加密存储
                 </span>
               ) : (
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 shrink-0">
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface text-fg-subtle shrink-0">
                   未配置
                 </span>
               )}
@@ -138,13 +138,13 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
                   }))
                 }
                 placeholder={isStored ? '输入新密钥以覆盖保存...' : '粘贴 API 密钥...'}
-                className="flex-1 bg-slate-900 border border-slate-800 focus:border-indigo-500 rounded-lg px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 font-mono focus:outline-none"
+                className="flex-1 bg-input border border-border focus:border-border-hover rounded-lg px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
               />
               <button
                 type="button"
                 disabled={busy || !draft.trim()}
                 onClick={() => void handleSave(def.key)}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium transition-colors cursor-pointer shrink-0"
+                className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium transition-opacity cursor-pointer shrink-0"
               >
                 保存
               </button>
@@ -153,7 +153,7 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
                   type="button"
                   disabled={busy}
                   onClick={() => void handleDelete(def.key)}
-                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition-colors cursor-pointer shrink-0"
+                  className="p-1.5 rounded-lg bg-card border border-border hover:bg-danger-surface text-fg-subtle hover:text-danger-fg transition-colors cursor-pointer shrink-0"
                   title="删除密钥"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

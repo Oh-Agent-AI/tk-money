@@ -12,6 +12,7 @@ import {
   RetroChip,
   WithAttribution
 } from './ChatMessageParts'
+import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
 
 function InlineSegments({ segments }: { segments: ChatInlineSegment[] }) {
   return (
@@ -218,7 +219,7 @@ export function ChatMessageItem({
   acted,
   acting,
   pendingToken,
-  botName = '项目管家'
+  botName = DEFAULT_BOT_NAME
 }: {
   message: BotMessage
   projectId: string

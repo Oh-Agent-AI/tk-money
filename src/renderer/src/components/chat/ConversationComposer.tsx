@@ -1,4 +1,10 @@
-import { useEffect, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
+import {
+  useEffect,
+  type ChangeEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject
+} from 'react'
 import { ArrowUp, Loader2, Pause, Plus } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -17,6 +23,13 @@ export interface ConversationComposerProps {
   isRunning: boolean
   placeholder?: string
   textareaRef?: RefObject<HTMLTextAreaElement | null>
+  /** 左下角的素材入口；不涉及素材的对话（Agent 会话）关掉它 */
+  showAssetButton?: boolean
+  /**
+   * 右下角的 Agent 选择器。不传时是项目 Bot 的选择器；别的对话可以换成自己的，
+   * 传 null 则不放——输入舱因此是全应用唯一的那一个（Orca 也是这么做的）
+   */
+  agentSwitcher?: ReactNode
 }
 
 export function ConversationComposer({
@@ -29,7 +42,9 @@ export function ConversationComposer({
   sending,
   isRunning,
   placeholder = '向项目管家下达目标或提问（Enter 发送，Shift+Enter 换行）',
-  textareaRef
+  textareaRef,
+  showAssetButton = true,
+  agentSwitcher
 }: ConversationComposerProps) {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const setMainView = useUiShellStore((s) => s.setMainView)
@@ -79,21 +94,25 @@ export function ConversationComposer({
       />
 
       <div className="flex items-center justify-between gap-2 pt-1.5">
-        <div className="flex items-center gap-1 min-w-0">
-          <button
-            type="button"
-            onClick={handleOpenAssetLibrary}
-            title="打开素材与资料库 / 导入实拍"
-            aria-label="打开素材与资料库 / 导入实拍"
-            className="w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+        {showAssetButton && (
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              onClick={handleOpenAssetLibrary}
+              title="打开素材与资料库 / 导入实拍"
+              aria-label="打开素材与资料库 / 导入实拍"
+              className="w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
-          <AgentSwitcher placement="composer" />
-        </div>
+        {/* Agent 选择器与发送钮同属一组，贴在输入舱右下（ZCode 的提交控件组）；窄栏时先截断选择器文字。
+            ml-auto：左下角没有素材入口的对话里，这一组仍然靠右 */}
+        <div className="flex items-center gap-1.5 min-w-0 ml-auto">
+          {agentSwitcher === undefined ? <AgentSwitcher placement="composer" /> : agentSwitcher}
 
-        <div className="flex items-center gap-1.5 shrink-0">
           {isRunning && onPause && (
             <button
               type="button"

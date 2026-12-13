@@ -623,6 +623,8 @@ export interface OpenAgentSessionInput {
   effort?: string | null
   /** 默认 panel */
   surface?: AgentSessionSurface
+  /** 新建：同一个引擎已经有在线会话也先把它结束、另开一个（旧会话仍在列表里，可以续接） */
+  fresh?: boolean
 }
 
 export interface AgentSessionSendResult {
@@ -631,6 +633,16 @@ export interface AgentSessionSendResult {
   /** 驱动能给到时的本回合用量 */
   usage?: AgentTurnUsage | null
   modelUsed?: string | null
+}
+
+/** Agent 会话列表里的一行：会话记录，加上给人看的标题 */
+export interface AgentSessionSummary extends AgentSession {
+  /** 第一条用户消息的摘要；还没有消息时为空字符串 */
+  title: string
+  /** 用户在这个会话里发过的消息条数 */
+  messageCount: number
+  /** 常驻进程此刻在本应用里；为 false 时（例如重启之后）发消息会按原生会话 id 续接 */
+  resident: boolean
 }
 
 export interface AgentSessionEventRecord {

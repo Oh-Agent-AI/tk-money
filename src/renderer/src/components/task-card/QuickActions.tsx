@@ -176,10 +176,10 @@ export function QuickActions({
   const showPendingApproval = pendingApproval !== null
 
   return (
-    <div className="rounded-xl bg-slate-900/55 border border-slate-800 p-3 space-y-3">
+    <div className="rounded-xl bg-card border border-border p-3 space-y-3">
       {showReviewActions && (
         <div className="space-y-2">
-          <div className="text-[11px] font-medium text-slate-200">人工验收</div>
+          <div className="text-[11px] font-medium text-foreground">人工验收</div>
           <textarea
             ref={reviewTextareaRef}
             rows={2}
@@ -189,12 +189,12 @@ export function QuickActions({
               if (reviewValidationError) setReviewValidationError(null)
             }}
             placeholder="验收反馈（退回时必填理由）：填写质检结论或退回修改要求..."
-            className={`w-full rounded-lg bg-slate-950 border px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none resize-none leading-relaxed ${
-              reviewValidationError ? 'border-rose-500/70 focus:border-rose-400' : 'border-slate-800 focus:border-indigo-500'
+            className={`w-full rounded-lg bg-input border px-3 py-2 text-xs text-foreground placeholder:text-fg-muted focus:outline-none resize-none leading-relaxed ${
+              reviewValidationError ? 'border-danger-fg/50 focus:border-danger-fg' : 'border-border focus:border-border-hover'
             }`}
           />
           {reviewValidationError && (
-            <div role="alert" className="text-[11px] text-rose-300 flex items-center gap-1">
+            <div role="alert" className="text-[11px] text-danger-fg flex items-center gap-1">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               {reviewValidationError}
             </div>
@@ -204,7 +204,7 @@ export function QuickActions({
               type="button"
               disabled={reviewing}
               onClick={() => void handleReviewDecision('approve')}
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer"
             >
               {reviewing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
               验收通过
@@ -213,7 +213,7 @@ export function QuickActions({
               type="button"
               disabled={reviewing}
               onClick={() => void handleReviewDecision('reject')}
-              className="px-3.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/45 disabled:opacity-45 text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-danger-surface hover:opacity-90 border border-danger-fg/30 disabled:opacity-45 text-danger-fg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <XCircle className="w-3.5 h-3.5" />
               退回进行中
@@ -225,9 +225,9 @@ export function QuickActions({
       {showPendingApproval && pendingApproval && (
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-[11px] font-medium text-slate-200">发布审批 · {pendingApproval.title}</span>
+            <span className="text-[11px] font-medium text-foreground">发布审批 · {pendingApproval.title}</span>
             {pendingApproval.detail && (
-              <span className="text-[10px] text-slate-500 truncate max-w-[220px]" title={pendingApproval.detail}>
+              <span className="text-[10px] text-fg-muted truncate max-w-[220px]" title={pendingApproval.detail}>
                 {pendingApproval.detail}
               </span>
             )}
@@ -237,14 +237,14 @@ export function QuickActions({
             value={approvalNote}
             onChange={(e) => setApprovalNote(e.target.value)}
             placeholder="审批备注（选填）..."
-            className="w-full rounded-md bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+            className="w-full rounded-md bg-input border border-border focus:border-border-hover px-2.5 py-1 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
           />
           <div className="flex items-center gap-2">
             <button
               type="button"
               disabled={resolvingApproval}
               onClick={() => void handleResolveApproval('approved')}
-              className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              className="px-3 py-1.5 rounded-md bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium flex items-center gap-1 transition-opacity cursor-pointer"
             >
               {resolvingApproval ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
               批准
@@ -253,7 +253,7 @@ export function QuickActions({
               type="button"
               disabled={resolvingApproval}
               onClick={() => void handleResolveApproval('rejected')}
-              className="px-3 py-1.5 rounded-md bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 disabled:opacity-45 text-rose-200 text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+              className="px-3 py-1.5 rounded-md bg-danger-surface hover:opacity-90 border border-danger-fg/30 disabled:opacity-45 text-danger-fg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
               驳回
@@ -264,7 +264,7 @@ export function QuickActions({
 
       {(showStart || showCancel) && (
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="min-w-0 text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+          <div className="min-w-0 text-[11px] text-fg-subtle flex items-center gap-1.5 flex-wrap">
             <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${roleMeta.className}`}>
               {roleMeta.label}
             </span>
@@ -280,7 +280,7 @@ export function QuickActions({
               disabled={startingRun}
               onClick={() => void handleStartExecutor()}
               title="启动真实执行器并记录一次新的 AgentRun"
-              className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
+              className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed shrink-0"
             >
               {startingRun ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
               {startingRun ? '启动中...' : '启动执行'}
@@ -291,7 +291,7 @@ export function QuickActions({
               type="button"
               disabled={cancellingRun}
               onClick={() => void handleCancelRun()}
-              className="px-3.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 disabled:opacity-45 text-amber-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+              className="px-3.5 py-1.5 rounded-lg bg-warning-surface hover:opacity-90 border border-warning-fg/30 disabled:opacity-45 text-warning-fg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
             >
               {cancellingRun ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3.5 h-3.5" />}
               取消执行
@@ -306,7 +306,7 @@ export function QuickActions({
             type="button"
             disabled={requestingApproval}
             onClick={() => void handleRequestApproval()}
-            className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-45 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer"
           >
             {requestingApproval ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
             发起发布审批

@@ -44,6 +44,7 @@ export function BrowserWorkspaceView({
   const activeCreateModal = useUiShellStore((s) => s.activeCreateModal)
   const isResizingSplit = useUiShellStore((s) => s.isResizingSplit)
   const agentMenuOpen = useUiShellStore((s) => s.agentMenuOpen)
+  const shellMenuOpen = useUiShellStore((s) => s.shellMenuOpen)
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? null
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -86,7 +87,8 @@ export function BrowserWorkspaceView({
     !needsYouOpen &&
     activeCreateModal === null &&
     !isResizingSplit &&
-    !agentMenuOpen
+    !agentMenuOpen &&
+    !shellMenuOpen
 
   useEffect(() => {
     if (!shouldShowBrowser || !selectedAccountId) {

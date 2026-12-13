@@ -13,20 +13,19 @@ import {
 } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
+import { useBotStore } from '@renderer/store/useBotStore'
+import {
+  DEFAULT_BOT_NAME,
+  GLOBAL_SCOPE_LABEL,
+  GLOBAL_VIEWS,
+  PROJECT_SPACE_LABEL,
+  PROJECT_VIEWS,
+  VIEW_EMOJI,
+  getViewLabel
+} from '@renderer/lib/workspace-views'
 import { useUiShellStore, type InspectorTab, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { DesktopWindowControls } from './DesktopWindowControls'
 import { countWorkbenchNeedsYou, toPortfolioWorkbenchSummary } from './NeedsYouDrawer'
-
-const GLOBAL_VIEW_OPTIONS: { id: Extract<MainWorkspaceView, 'global-board' | 'asset-library'>; label: string }[] = [
-  { id: 'global-board', label: '📊 全局看板' },
-  { id: 'asset-library', label: '🗂️ 素材与资料库' }
-]
-
-const PROJECT_VIEW_OPTIONS: { id: Extract<MainWorkspaceView, 'chat' | 'okr' | 'project-board'>; label: string }[] = [
-  { id: 'chat', label: '💬 项目管家' },
-  { id: 'okr', label: '🎯 目标与考核' },
-  { id: 'project-board', label: '📋 项目看板' }
-]
 
 const INSPECTOR_QUICK_TABS: {
   tab: Extract<InspectorTab, 'browser' | 'assets' | 'bot'>
@@ -38,25 +37,10 @@ const INSPECTOR_QUICK_TABS: {
   { tab: 'bot', label: '管家配置', icon: Bot }
 ]
 
-function getViewLabel(view: MainWorkspaceView): string {
-  switch (view) {
-    case 'global-board':
-      return '📊 全局看板'
-    case 'asset-library':
-      return '🗂️ 素材与资料库'
-    case 'chat':
-      return '💬 项目管家'
-    case 'okr':
-      return '🎯 目标与考核'
-    case 'project-board':
-      return '📋 项目看板'
-  }
-}
-
 /**
  * 38px Orca/ZCode-inspired top workspace bar featuring smart dual-dropdown
  * scope/view breadcrumbs, cross-project triage bell, inspector quick tabs,
- * and frameless window controls when the right panel is closed.
+ * and frameless window controls pinned to the top-right corner.
  */
 export function WorkspaceTopBar() {
   const mainView = useUiShellStore((s) => s.mainView)
@@ -70,10 +54,12 @@ export function WorkspaceTopBar() {
   const closeRightPanel = useUiShellStore((s) => s.closeRightPanel)
   const toggleRightPanel = useUiShellStore((s) => s.toggleRightPanel)
   const toggleNeedsYouOpen = useUiShellStore((s) => s.toggleNeedsYouOpen)
+  const setShellMenuOpen = useUiShellStore((s) => s.setShellMenuOpen)
 
   const projects = useAdeStore((s) => s.projects)
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const workbench = useAdeStore((s) => s.workbench)
+  const botProfile = useBotStore((s) => s.profile)
   const selectProject = useAdeStore((s) => s.selectProject)
 
   const byProjectId = useGlobalPortfolioStore((s) => s.byProjectId)
@@ -86,6 +72,15 @@ export function WorkspaceTopBar() {
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
     [projects, selectedProjectId]
   )
+
+  // 面包屑与下拉菜单的文案取自 lib/workspace-views，和左栏导航是同一份
+  const botName = botProfile?.name?.trim() || DEFAULT_BOT_NAME
+  const viewOption = (id: MainWorkspaceView) => ({
+    id,
+    label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName)}`
+  })
+  const projectViewOptions = PROJECT_VIEWS.map(viewOption)
+  const globalViewOptions = GLOBAL_VIEWS.map(viewOption)
 
   const totalNeedsYouCount = useMemo(() => {
     let total = 0
@@ -121,6 +116,12 @@ export function WorkspaceTopBar() {
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [openMenu])
+
+  // 菜单展开期间屏蔽右栏的原生浏览器视图，否则浏览器铺满主区时会盖住下拉菜单
+  useEffect(() => {
+    setShellMenuOpen(openMenu !== null)
+    return () => setShellMenuOpen(false)
+  }, [openMenu, setShellMenuOpen])
 
   const handleSelectGlobal = () => {
     setMainView('global-board')
@@ -190,7 +191,7 @@ export function WorkspaceTopBar() {
               className="h-7 px-2 rounded-md text-xs font-medium text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer max-w-[220px]"
             >
               {isGlobalScope ? (
-                <span className="truncate">🌐 全局总控</span>
+                <span className="truncate">🌐 {GLOBAL_SCOPE_LABEL}</span>
               ) : selectedProject ? (
                 <span className="flex items-center gap-1.5 min-w-0">
                   <span className="truncate">
@@ -227,7 +228,7 @@ export function WorkspaceTopBar() {
                       : 'text-fg-subtle hover:bg-hover hover:text-foreground'
                   }`}
                 >
-                  <span className="truncate">🌐 全局总控</span>
+                  <span className="truncate">🌐 {GLOBAL_SCOPE_LABEL}</span>
                   {isGlobalScope && <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
                 </button>
 
@@ -235,7 +236,7 @@ export function WorkspaceTopBar() {
                   <>
                     <div className="my-1 border-t border-border" />
                     <div className="px-2 py-1 text-[10px] font-medium text-fg-muted">
-                      项目工作空间
+                      {PROJECT_SPACE_LABEL}
                     </div>
                     {projects.map((p) => {
                       const active = !isGlobalScope && p.id === selectedProjectId
@@ -286,9 +287,11 @@ export function WorkspaceTopBar() {
               onClick={() =>
                 setOpenMenu((prev) => (prev === 'view' ? null : 'view'))
               }
-              className="h-7 px-2 rounded-md text-xs font-medium text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="h-7 px-2 rounded-md text-xs font-medium text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer max-w-[220px]"
             >
-              <span className="truncate">{getViewLabel(mainView)}</span>
+              <span className="truncate">
+                {VIEW_EMOJI[mainView]} {getViewLabel(mainView, botName)}
+              </span>
               <ChevronDown
                 className="w-3.5 h-3.5 text-fg-muted shrink-0"
                 aria-hidden="true"
@@ -302,7 +305,7 @@ export function WorkspaceTopBar() {
                 className="absolute left-0 top-full mt-1.5 min-w-[200px] rounded-xl bg-popover border border-border shadow-xl p-1 z-50"
               >
                 {isGlobalScope ? (
-                  GLOBAL_VIEW_OPTIONS.map((opt) => {
+                  globalViewOptions.map((opt) => {
                     const active = mainView === opt.id
                     return (
                       <button
@@ -325,7 +328,7 @@ export function WorkspaceTopBar() {
                   })
                 ) : (
                   <>
-                    {PROJECT_VIEW_OPTIONS.map((opt) => {
+                    {projectViewOptions.map((opt) => {
                       const active = mainView === opt.id
                       return (
                         <button
@@ -350,7 +353,7 @@ export function WorkspaceTopBar() {
                     <div className="px-2 py-1 text-[10px] font-medium text-fg-muted">
                       快捷跳转到全局
                     </div>
-                    {GLOBAL_VIEW_OPTIONS.map((opt) => (
+                    {globalViewOptions.map((opt) => (
                       <button
                         key={opt.id}
                         type="button"
@@ -449,12 +452,8 @@ export function WorkspaceTopBar() {
           )}
         </button>
 
-        {!rightPanelOpen && (
-          <>
-            <span className="h-3.5 w-px bg-border mx-0.5" aria-hidden="true" />
-            <DesktopWindowControls />
-          </>
-        )}
+        <span className="h-3.5 w-px bg-border mx-0.5" aria-hidden="true" />
+        <DesktopWindowControls />
       </div>
     </header>
   )

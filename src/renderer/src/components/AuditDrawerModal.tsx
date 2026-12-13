@@ -48,15 +48,15 @@ const AUTH_STATUS_BADGE: Record<
 > = {
   ready: {
     label: '鉴权就绪',
-    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+    className: 'bg-success-surface text-success-fg border-success-fg/30'
   },
   missing_auth: {
     label: '缺少鉴权',
-    className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+    className: 'bg-warning-surface text-warning-fg border-warning-fg/30'
   },
   unknown: {
     label: '鉴权未知',
-    className: 'bg-slate-800 text-slate-400 border-slate-700'
+    className: 'bg-surface text-fg-subtle border-border'
   }
 }
 
@@ -79,10 +79,10 @@ interface RoleBindingDraft {
 }
 
 const RISK_BADGE: Record<ToolRiskLevel, { label: string; className: string }> = {
-  read: { label: '只读', className: 'bg-slate-800 text-slate-300 border-slate-700' },
-  write: { label: '写入', className: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
-  publish: { label: '发布', className: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
-  spend: { label: '花费', className: 'bg-rose-500/15 text-rose-300 border-rose-500/30' }
+  read: { label: '只读', className: 'bg-surface text-fg-subtle border-border' },
+  write: { label: '写入', className: 'bg-info-surface text-info-fg border-info-fg/30' },
+  publish: { label: '发布', className: 'bg-warning-surface text-warning-fg border-warning-fg/30' },
+  spend: { label: '花费', className: 'bg-danger-surface text-danger-fg border-danger-fg/30' }
 }
 
 /** 工具登记表的实现状态徽标：没有标 status 的（如测试里临时定义的）按「未实现（仅规划）」处理 */
@@ -90,13 +90,13 @@ function toolStatusBadge(tool: ToolSpec): { label: string; className: string; ti
   if (tool.status === 'implemented') {
     return {
       label: '已实现',
-      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      className: 'bg-success-surface text-success-fg border-success-fg/30',
       title: '执行器代码真的会调用这个工具。'
     }
   }
   return {
     label: '未实现（仅规划）',
-    className: 'bg-slate-800 text-slate-400 border-slate-700',
+    className: 'bg-surface text-fg-subtle border-border',
     title: '这条工具目前只有名字和描述，没有任何执行器代码会调用它，不要当作可用能力。'
   }
 }
@@ -113,15 +113,15 @@ function sortToolsImplementedFirst(tools: ToolSpec[]): ToolSpec[] {
 const AUDIT_BADGE: Record<AuditLog['decision'], { label: string; className: string }> = {
   allowed: {
     label: '放行',
-    className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+    className: 'bg-success-surface text-success-fg border-success-fg/30'
   },
   blocked: {
     label: '拦截',
-    className: 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+    className: 'bg-danger-surface text-danger-fg border-danger-fg/30'
   },
   needs_you: {
     label: '需审批',
-    className: 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+    className: 'bg-warning-surface text-warning-fg border-warning-fg/30'
   }
 }
 
@@ -279,15 +279,15 @@ export function EngineSettingsContent() {
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
-            <h3 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+            <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5 text-success-fg" />
               本机 CLI 探测矩阵
-              <span className="text-[11px] font-normal text-slate-400">
+              <span className="text-[11px] font-normal text-fg-muted">
                 （外部已安装 {availableExternalCliCount} /{' '}
                 {runtimes.filter((r) => r.id !== 'local_builtin').length}）
               </span>
             </h3>
-            <p className="text-[11px] text-slate-400 mt-0.5">
+            <p className="text-[11px] text-fg-muted mt-0.5">
               自动探测本机已安装的命令行 Agent 与媒体
               CLI；未安装时自动回落至内置本地零费用引擎（主 Agent 除外：Bot 必须使用已安装的
               Agent）。「已安装」只代表命令存在，不代表能跑通——用每张卡片右下的「实测一次」真实跑一次推理验证。
@@ -298,10 +298,10 @@ export function EngineSettingsContent() {
             type="button"
             disabled={detectingRuntimes}
             onClick={() => void handleRedetectRuntimes()}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            className="px-3 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-xs font-medium text-fg-subtle hover:text-foreground flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 text-sky-400 ${
+              className={`w-3.5 h-3.5 text-info-fg ${
                 detectingRuntimes ? 'animate-spin' : ''
               }`}
             />
@@ -310,15 +310,15 @@ export function EngineSettingsContent() {
         </div>
 
         {runtimes.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center space-y-2">
-            <div className="text-xs text-slate-400">
+          <div className="rounded-xl border border-dashed border-border p-6 text-center space-y-2">
+            <div className="text-xs text-fg-muted">
               {detectingRuntimes ? '正在探测本机 CLI 执行引擎...' : '尚未获取本机 CLI 探测结果'}
             </div>
             {!detectingRuntimes && (
               <button
                 type="button"
                 onClick={() => void handleRedetectRuntimes()}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 立即探测本机 CLI
@@ -337,30 +337,30 @@ export function EngineSettingsContent() {
                   key={rt.id}
                   className={`rounded-xl p-3.5 border space-y-2.5 transition-colors ${
                     rt.available
-                      ? 'bg-slate-950/80 border-slate-800'
-                      : 'bg-slate-950/45 border-slate-800/70 opacity-85'
+                      ? 'bg-surface border-border'
+                      : 'bg-surface border-border opacity-85'
                   }`}
                 >
                   {/* Top row: Label + Availability pill + Auth badge */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-xs font-semibold text-slate-100">
+                        <span className="text-xs font-semibold text-foreground">
                           {rt.label}
                         </span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">
                           {RUNTIME_CATEGORY_LABEL[rt.category]}
                         </span>
-                        <span className="text-[10px] font-mono text-slate-500">
+                        <span className="text-[10px] font-mono text-fg-muted">
                           {rt.id}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 flex-wrap">
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-fg-subtle flex-wrap">
                         <span>{rt.version ?? '未检出版本'}</span>
                         {rt.resolvedPath && (
                           <span
-                            className="text-[10px] text-slate-500 truncate max-w-[210px] underline decoration-dotted decoration-slate-700 cursor-help"
+                            className="text-[10px] text-fg-muted truncate max-w-[210px] underline decoration-dotted decoration-border cursor-help"
                             title={`解析路径：${rt.resolvedPath}`}
                           >
                             {rt.resolvedPath}
@@ -373,8 +373,8 @@ export function EngineSettingsContent() {
                       <span
                         className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
                           rt.available
-                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                            ? 'bg-success-surface text-success-fg border-success-fg/30'
+                            : 'bg-surface text-fg-subtle border-border'
                         }`}
                         title={
                           rt.available
@@ -406,24 +406,24 @@ export function EngineSettingsContent() {
                   {/* Capability Chips */}
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {rt.supportsNativeVideo && (
-                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                         原生看片
                       </span>
                     )}
                     {rt.supportsStructuredSchema && (
-                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                         JSON Schema
                       </span>
                     )}
                     {rt.supportsMediaGen && (
-                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30">
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-md bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30 [.theme-light_&]:bg-fuchsia-50 [.theme-light_&]:text-fuchsia-700 [.theme-light_&]:border-fuchsia-200">
                         视频与口播
                       </span>
                     )}
                     {!rt.supportsNativeVideo &&
                       !rt.supportsStructuredSchema &&
                       !rt.supportsMediaGen && (
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800">
+                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-surface text-fg-muted border border-border">
                           基础命令行模式
                         </span>
                       )}
@@ -431,16 +431,16 @@ export function EngineSettingsContent() {
 
                   {/* Note */}
                   {rt.note && (
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                    <p className="text-[11px] text-fg-muted leading-relaxed">
                       {rt.note}
                     </p>
                   )}
 
                   {/* 实测按钮 + 结果行：真实调用一次（推理 CLI 跑最小推理；媒体 CLI 只查安装与鉴权，不计费） */}
-                  <div className="pt-1 border-t border-slate-800/80 space-y-2">
+                  <div className="pt-1 border-t border-border space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span
-                        className="text-[10px] text-slate-500 truncate"
+                        className="text-[10px] text-fg-muted truncate"
                         title={rt.resolvedPath ?? '未在 PATH 中解析到路径'}
                       >
                         {rt.resolvedPath ? '已解析路径（悬停查看完整路径）' : '未解析路径'}
@@ -449,7 +449,7 @@ export function EngineSettingsContent() {
                         type="button"
                         disabled={testingRuntimeId !== null}
                         onClick={() => void testRuntime(rt.id)}
-                        className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-600 disabled:opacity-45 text-slate-200 hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                        className="px-2.5 py-1 rounded-md bg-card border border-border hover:bg-hover disabled:opacity-45 text-fg-subtle hover:text-foreground text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
                       >
                         {isTestingThis ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -459,7 +459,7 @@ export function EngineSettingsContent() {
                         {isTestingThis ? '实测中...' : '实测一次'}
                       </button>
                     </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                    <p className="text-[10px] text-fg-muted leading-relaxed">
                       {rt.id === 'cli_mmx'
                         ? '媒体引擎只做不计费的安装与鉴权探测，绝不触发视频/语音生成。'
                         : rt.id === 'local_builtin'
@@ -471,16 +471,16 @@ export function EngineSettingsContent() {
                       <div
                         className={`rounded-lg px-2.5 py-2 border text-[11px] space-y-1 ${
                           testRes.ok
-                            ? 'bg-emerald-950/45 border-emerald-500/35 text-emerald-200'
-                            : 'bg-rose-950/55 border-rose-500/35 text-rose-200'
+                            ? 'bg-success-surface border-success-fg/30 text-success-fg'
+                            : 'bg-danger-surface border-danger-fg/30 text-danger-fg'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium flex items-center gap-1">
                             {testRes.ok ? (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              <CheckCircle2 className="w-3.5 h-3.5 text-success-fg shrink-0" />
                             ) : (
-                              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                              <AlertCircle className="w-3.5 h-3.5 text-danger-fg shrink-0" />
                             )}
                             {testRes.ok ? '实测通过' : '实测失败'}
                           </span>
@@ -491,14 +491,14 @@ export function EngineSettingsContent() {
                         {testRes.output && (
                           <p
                             className={`text-[11px] break-words ${
-                              testRes.ok ? 'text-emerald-200/90' : 'text-rose-200/90'
+                              testRes.ok ? 'text-success-fg' : 'text-danger-fg'
                             }`}
                           >
                             {testRes.output}
                           </p>
                         )}
                         {testRes.error && (
-                          <p className="text-[11px] text-rose-200/90 break-words">
+                          <p className="text-[11px] text-danger-fg break-words">
                             {testRes.error}
                           </p>
                         )}
@@ -515,14 +515,14 @@ export function EngineSettingsContent() {
       {/* Section 2: Agent 角色执行引擎绑定表（全局默认） */}
       <section className="space-y-3">
         <div>
-          <h3 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-            <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+          <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Cpu className="w-3.5 h-3.5 text-fg-subtle" />
             Agent 角色执行引擎绑定表（所有项目的默认值）
           </h3>
-          <p className="text-[11px] text-slate-400 mt-0.5">
+          <p className="text-[11px] text-fg-muted mt-0.5">
             为每个核心 Agent 角色指定默认调用的 CLI 引擎与可选模型覆写；如所选 CLI
             不可用，可随时切回内置本地引擎（总控 / 主 Agent 除外）。
-            这里改的是<b className="text-slate-300 font-semibold">所有项目的默认值</b>
+            这里改的是<b className="text-fg-subtle font-semibold">所有项目的默认值</b>
             ：单个项目可以在对话页的 Bot 设置里为本项目覆盖主 Agent，没有覆盖的项目沿用这里的默认。
           </p>
         </div>
@@ -571,22 +571,22 @@ export function EngineSettingsContent() {
             return (
               <div
                 key={role}
-                className="rounded-xl bg-slate-950/75 border border-slate-800 p-3.5 space-y-2.5"
+                className="rounded-xl bg-surface border border-border p-3.5 space-y-2.5"
               >
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
                   {/* Role info */}
                   <div className="md:col-span-4 space-y-0.5">
-                    <div className="text-xs font-semibold text-slate-100">
+                    <div className="text-xs font-semibold text-foreground">
                       {ROLE_DISPLAY[role] ?? role}
                     </div>
-                    <div className="text-[11px] text-slate-400">{hint}</div>
+                    <div className="text-[11px] text-fg-muted">{hint}</div>
                   </div>
 
                   {/* Runtime selector */}
                   <div className="md:col-span-3 space-y-1">
                     <label
                       htmlFor={`binding-runtime-${role}`}
-                      className="text-[10px] text-slate-500 block"
+                      className="text-[10px] text-fg-muted block"
                     >
                       执行引擎
                     </label>
@@ -598,10 +598,10 @@ export function EngineSettingsContent() {
                           runtimeId: e.target.value as RuntimeProviderId
                         })
                       }
-                      className="w-full rounded-lg bg-slate-900 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+                      className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground focus:outline-none cursor-pointer"
                     >
                       {roleOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
+                        <option key={opt.id} value={opt.id} className="bg-popover text-foreground">
                           {opt.label}
                         </option>
                       ))}
@@ -612,7 +612,7 @@ export function EngineSettingsContent() {
                   <div className="md:col-span-3 space-y-1">
                     <label
                       htmlFor={`binding-model-${role}`}
-                      className="text-[10px] text-slate-500 block"
+                      className="text-[10px] text-fg-muted block"
                     >
                       模型覆写（可选）
                     </label>
@@ -624,7 +624,7 @@ export function EngineSettingsContent() {
                         updateDraft(role, { modelOverride: e.target.value })
                       }
                       placeholder="留空使用 CLI 默认模型"
-                      className="w-full rounded-lg bg-slate-900 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                      className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs font-mono text-foreground placeholder:text-fg-muted focus:outline-none"
                     />
                   </div>
 
@@ -634,12 +634,12 @@ export function EngineSettingsContent() {
                       type="button"
                       disabled={isSavingThis || (!isDirty && !isSavedThis)}
                       onClick={() => void handleSaveRoleBinding(role)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-default ${
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-default ${
                         isSavedThis
-                          ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/40'
+                          ? 'bg-success-surface text-success-fg border border-success-fg/30'
                           : isDirty
-                            ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                            : 'bg-slate-900 border border-slate-800 text-slate-500'
+                            ? 'bg-primary text-primary-fg hover:opacity-90'
+                            : 'bg-surface border border-border text-fg-muted'
                       }`}
                     >
                       {isSavingThis ? (
@@ -656,12 +656,12 @@ export function EngineSettingsContent() {
 
                 {/* Creative explicit MiniMax mmx opt-in */}
                 {isCreative && (
-                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="pt-2 border-t border-border flex items-center justify-between gap-2 flex-wrap">
                     <label
                       className={`inline-flex items-center gap-2 text-xs select-none ${
                         mmxAvailable || draft.enableAiMediaGen
-                          ? 'text-slate-200 cursor-pointer'
-                          : 'text-slate-500 cursor-not-allowed'
+                          ? 'text-foreground cursor-pointer'
+                          : 'text-fg-muted cursor-not-allowed'
                       }`}
                       title={
                         mmxAvailable
@@ -676,21 +676,21 @@ export function EngineSettingsContent() {
                         onChange={(e) =>
                           updateDraft(role, { enableAiMediaGen: e.target.checked })
                         }
-                        className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500 focus:ring-offset-0 cursor-pointer disabled:cursor-not-allowed"
+                        className="w-3.5 h-3.5 rounded border-border bg-input accent-foreground focus:ring-border-hover focus:ring-offset-0 cursor-pointer disabled:cursor-not-allowed"
                       />
                       <span>
                         允许调用 MiniMax{' '}
-                        <code className="px-1 py-0.5 rounded bg-slate-900 border border-slate-800 text-fuchsia-300 font-mono text-[11px]">
+                        <code className="px-1 py-0.5 rounded-md bg-surface border border-border text-fuchsia-300 [.theme-light_&]:text-fuchsia-700 font-mono text-[11px]">
                           mmx
                         </code>{' '}
                         生成非实拍 AI 视频槽位（默认关闭控成本）
                       </span>
                     </label>
                     <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                      className={`text-[10px] px-1.5 py-0.5 rounded-md border ${
                         mmxAvailable
-                          ? 'bg-fuchsia-500/10 text-fuchsia-300 border-fuchsia-500/30'
-                          : 'bg-slate-900 text-slate-500 border-slate-800'
+                          ? 'bg-fuchsia-500/10 text-fuchsia-300 border-fuchsia-500/30 [.theme-light_&]:bg-fuchsia-50 [.theme-light_&]:text-fuchsia-700 [.theme-light_&]:border-fuchsia-200'
+                          : 'bg-surface text-fg-muted border-border'
                       }`}
                     >
                       {mmxAvailable ? 'mmx 已就绪' : '未检测到 mmx'}
@@ -727,10 +727,10 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
 
   return (
     <section className={standalone ? 'flex-1 min-h-0 flex flex-col' : 'flex flex-col'}>
-      <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/50 flex items-center justify-between gap-2 shrink-0 flex-wrap">
+      <div className="px-5 py-2.5 border-b border-border bg-surface flex items-center justify-between gap-2 shrink-0 flex-wrap">
         <div className="flex items-center gap-1.5 text-xs">
-          <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+          <span className="text-[11px] text-fg-subtle flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-success-fg" />
             审计与活动日志
           </span>
           {(
@@ -747,8 +747,8 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
               onClick={() => setDecisionFilter(opt.value)}
               className={`px-2.5 py-1 rounded-md text-[11px] border transition-colors cursor-pointer ${
                 decisionFilter === opt.value
-                  ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200 font-medium'
-                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  ? 'bg-selected border-border-hover text-foreground font-medium'
+                  : 'bg-surface border-border text-fg-subtle hover:text-foreground'
               }`}
             >
               {opt.label}
@@ -760,7 +760,7 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
           type="button"
           disabled={refreshing}
           onClick={() => void handleRefresh()}
-          className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          className="px-2.5 py-1 rounded-md bg-card border border-border hover:bg-hover text-xs text-fg-subtle hover:text-foreground flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           刷新
@@ -773,7 +773,7 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
         }
       >
         {filteredLogs.length === 0 ? (
-          <div className="text-xs text-slate-500 p-8 rounded-xl border border-dashed border-slate-800 text-center">
+          <div className="text-xs text-fg-muted p-8 rounded-xl border border-dashed border-border text-center">
             暂无匹配的审计与活动日志记录
           </div>
         ) : (
@@ -784,51 +784,51 @@ function AuditLogSection({ standalone = false }: { standalone?: boolean }) {
             return (
               <div
                 key={log.id}
-                className="rounded-xl p-3 bg-slate-950/70 border border-slate-800 space-y-1.5"
+                className="rounded-xl p-3 bg-surface border border-border space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                     {log.decision === 'blocked' ? (
-                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <ShieldAlert className="w-3.5 h-3.5 text-danger-fg shrink-0" />
                     ) : (
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <ShieldCheck className="w-3.5 h-3.5 text-success-fg shrink-0" />
                     )}
-                    <span className="text-xs font-medium text-slate-100">
+                    <span className="text-xs font-medium text-foreground">
                       {log.action}
                     </span>
                     {log.eventType && log.eventType !== log.action && (
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                         {log.eventType}
                       </span>
                     )}
                     {log.taskId && (
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-surface text-fg-subtle border border-border">
                         task:{log.taskId.slice(0, 10)}
                       </span>
                     )}
                   </div>
                   <span
-                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0 ${badge.className}`}
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border shrink-0 ${badge.className}`}
                   >
                     {badge.label}
                   </span>
                 </div>
 
                 {log.reason && (
-                  <p className="text-xs text-slate-300 leading-relaxed break-words">
+                  <p className="text-xs text-fg-subtle leading-relaxed break-words">
                     {log.reason}
                   </p>
                 )}
 
                 {(beforeStr || afterStr) && (
-                  <div className="rounded bg-slate-900/90 border border-slate-800 px-2.5 py-1 text-[10px] font-mono text-slate-400 flex items-center gap-1.5 flex-wrap break-all">
-                    <span className="text-slate-500">{beforeStr || '∅'}</span>
-                    <ArrowRight className="w-3 h-3 text-indigo-400 shrink-0" />
-                    <span className="text-slate-200">{afterStr || '∅'}</span>
+                  <div className="rounded bg-surface border border-border px-2.5 py-1 text-[10px] font-mono text-fg-subtle flex items-center gap-1.5 flex-wrap break-all">
+                    <span className="text-fg-muted">{beforeStr || '∅'}</span>
+                    <ArrowRight className="w-3 h-3 text-fg-subtle shrink-0" />
+                    <span className="text-foreground">{afterStr || '∅'}</span>
                   </div>
                 )}
 
-                <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono pt-0.5">
+                <div className="flex items-center justify-between text-[10px] text-fg-muted font-mono pt-0.5">
                   <span>actor: {log.actor}</span>
                   <span>{new Date(log.createdAt).toLocaleString()}</span>
                 </div>
@@ -855,12 +855,12 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
     >
       {/* Section A: ExecutorCapability Status */}
       <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-          <Cpu className="w-3.5 h-3.5 text-sky-400" />
+        <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <Cpu className="w-3.5 h-3.5 text-info-fg" />
           Agent 执行器接入状态 ({executorCapabilities.length})
         </h3>
         {executorCapabilities.length === 0 ? (
-          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+          <div className="text-xs text-fg-muted p-4 rounded-xl border border-dashed border-border text-center">
             尚未加载执行器能力列表
           </div>
         ) : (
@@ -868,49 +868,49 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
             {executorCapabilities.map((cap) => (
               <div
                 key={cap.agentRole}
-                className="rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5"
+                className="rounded-xl p-3 bg-surface border border-border space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-100">
+                  <span className="text-xs font-semibold text-foreground">
                     {ROLE_DISPLAY[cap.agentRole] ?? cap.agentRole}
                   </span>
                   <span
                     className={`text-[10px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${
                       cap.supported
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                        ? 'bg-success-surface text-success-fg border-success-fg/30'
+                        : 'bg-surface text-fg-subtle border-border'
                     }`}
                   >
                     {cap.supported ? '已接入真实执行器' : '仅规划能力'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
+                <p className="text-[11px] text-fg-muted leading-relaxed">
                   {cap.summary}
                 </p>
                 <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
                   <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                    className={`text-[10px] px-1.5 py-0.5 rounded-md border ${
                       cap.supportsRetry
-                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                        ? 'bg-info-surface text-info-fg border-info-fg/30'
+                        : 'bg-surface text-fg-muted border-border'
                     }`}
                   >
                     重试: {cap.supportsRetry ? '支持' : '不支持'}
                   </span>
                   <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                    className={`text-[10px] px-1.5 py-0.5 rounded-md border ${
                       cap.supportsPause
-                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                        ? 'bg-info-surface text-info-fg border-info-fg/30'
+                        : 'bg-surface text-fg-muted border-border'
                     }`}
                   >
                     暂停: {cap.supportsPause ? '支持' : '不支持'}
                   </span>
                   <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                    className={`text-[10px] px-1.5 py-0.5 rounded-md border ${
                       cap.supportsCancel
-                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                        : 'bg-slate-900 text-slate-500 border-slate-800'
+                        ? 'bg-info-surface text-info-fg border-info-fg/30'
+                        : 'bg-surface text-fg-muted border-border'
                     }`}
                   >
                     取消: {cap.supportsCancel ? '支持' : '不支持'}
@@ -924,12 +924,12 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
 
       {/* Section B: Loaded Markdown Skills */}
       <div className="space-y-2.5">
-        <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-          <BookOpen className="w-3.5 h-3.5 text-indigo-400" />
+        <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <BookOpen className="w-3.5 h-3.5 text-fg-subtle" />
           已加载 Markdown Skills ({skills.length})
         </h3>
         {skills.length === 0 ? (
-          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+          <div className="text-xs text-fg-muted p-4 rounded-xl border border-dashed border-border text-center">
             暂无已加载的 Skill
           </div>
         ) : (
@@ -939,46 +939,46 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
               return (
                 <div
                   key={skill.id}
-                  className="rounded-xl bg-slate-950/70 border border-slate-800 overflow-hidden"
+                  className="rounded-xl bg-surface border border-border overflow-hidden"
                 >
                   <button
                     type="button"
                     onClick={() => setExpandedSkillId(expanded ? null : skill.id)}
-                    className="w-full p-3 text-left flex items-start justify-between gap-2 hover:bg-slate-900/80 transition-colors cursor-pointer"
+                    className="w-full p-3 text-left flex items-start justify-between gap-2 hover:bg-surface-hover transition-colors cursor-pointer"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-xs font-semibold text-slate-100">
+                        <span className="text-xs font-semibold text-foreground">
                           {skill.name}
                         </span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                           {skill.scope}
                         </span>
                         {skill.platforms.map((p) => (
                           <span
                             key={p}
-                            className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300"
+                            className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface text-fg-subtle"
                           >
                             {p === 'tiktok' ? 'TikTok' : 'YT Shorts'}
                           </span>
                         ))}
                       </div>
-                      <p className="text-xs text-slate-400 mt-1">
+                      <p className="text-xs text-fg-muted mt-1">
                         {skill.description}
                       </p>
                     </div>
                     {expanded ? (
-                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                      <ChevronDown className="w-4 h-4 text-fg-subtle shrink-0 mt-0.5" />
                     ) : (
-                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                      <ChevronRight className="w-4 h-4 text-fg-subtle shrink-0 mt-0.5" />
                     )}
                   </button>
                   {expanded && (
-                    <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 bg-slate-950 space-y-1.5">
-                      <div className="text-[10px] font-mono text-slate-500">
+                    <div className="px-3 pb-3 pt-2 border-t border-border bg-background space-y-1.5">
+                      <div className="text-[10px] font-mono text-fg-muted">
                         {skill.filePath}
                       </div>
-                      <pre className="text-[11px] text-slate-300 whitespace-pre-wrap font-mono max-h-60 overflow-y-auto leading-relaxed">
+                      <pre className="text-[11px] text-fg-subtle whitespace-pre-wrap font-mono max-h-60 overflow-y-auto leading-relaxed">
                         {skill.content}
                       </pre>
                     </div>
@@ -993,17 +993,17 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
       {/* Section C: Registered Tools */}
       <div className="space-y-2.5">
         <div>
-          <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-            <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+          <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Wrench className="w-3.5 h-3.5 text-success-fg" />
             已注册工具 ({tools.length} · 已实现 {implementedToolCount} · 仅规划{' '}
             {tools.length - implementedToolCount})
           </h3>
-          <p className="text-[11px] text-slate-400 mt-0.5">
+          <p className="text-[11px] text-fg-muted mt-0.5">
             只有标「已实现」的工具会被执行器真的调用；「未实现（仅规划）」目前只有名字和描述，不能当作可用能力。
           </p>
         </div>
         {tools.length === 0 ? (
-          <div className="text-xs text-slate-500 p-4 rounded-xl border border-dashed border-slate-800 text-center">
+          <div className="text-xs text-fg-muted p-4 rounded-xl border border-dashed border-border text-center">
             暂无已注册工具
           </div>
         ) : (
@@ -1015,37 +1015,37 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
               return (
                 <div
                   key={tool.name}
-                  className={`rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5 ${
+                  className={`rounded-xl p-3 bg-surface border border-border space-y-1.5 ${
                     implemented ? '' : 'opacity-75'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-mono font-semibold text-slate-100 truncate">
+                    <span className="text-xs font-mono font-semibold text-foreground truncate">
                       {tool.name}
                     </span>
                     <div className="flex items-center gap-1 shrink-0">
                       <span
-                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${statusBadge.className}`}
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${statusBadge.className}`}
                         title={statusBadge.title}
                       >
                         {statusBadge.label}
                       </span>
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">
                         {tool.source}
                       </span>
                       <span
-                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${risk.className}`}
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${risk.className}`}
                       >
                         {risk.label}
                       </span>
                     </div>
                   </div>
-                  <p className="text-xs text-slate-400">{tool.description}</p>
+                  <p className="text-xs text-fg-muted">{tool.description}</p>
                   <div className="flex items-center gap-1 flex-wrap pt-0.5">
                     {tool.allowedRoles.map((role) => (
                       <span
                         key={role}
-                        className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 font-mono"
+                        className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle font-mono"
                       >
                         {role}
                       </span>

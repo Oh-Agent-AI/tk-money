@@ -1,0 +1,55 @@
+import type { MainWorkspaceView, ProjectBoardTab } from '@renderer/store/useUiShellStore'
+
+/**
+ * 工作面名称的唯一定义：顶栏面包屑、顶栏下拉菜单、左栏导航都从这里取文案。
+ * 同一个功能模块不管从哪个入口进，都叫同一个名字。
+ */
+
+/** 管家对话这一面的回落名称：项目没有给 Bot 起名字时使用 */
+export const DEFAULT_BOT_NAME = '项目管家'
+
+/** 顶栏面包屑与下拉菜单沿用的表情前缀；左栏用线性图标，两边文字部分完全相同 */
+export const VIEW_EMOJI: Record<MainWorkspaceView, string> = {
+  chat: '💬',
+  'project-board': '📋',
+  'agent-session': '🧪',
+  'global-board': '📊',
+  'asset-library': '🗂️'
+}
+
+/** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列 */
+export const PROJECT_VIEWS: MainWorkspaceView[] = ['chat', 'project-board', 'agent-session']
+
+/** 项目外的全局工作面 */
+export const GLOBAL_VIEWS: MainWorkspaceView[] = ['global-board', 'asset-library']
+
+export const GLOBAL_SCOPE_LABEL = '全局总控'
+
+/** 顶栏作用域下拉里的分组标题，与左栏的小节标题是同一句 */
+export const PROJECT_SPACE_LABEL = '项目空间'
+
+/** 项目看板里的页签：本周期目标与考核并进了看板，不再是左栏的独立入口 */
+export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
+  { id: 'board', label: '任务看板' },
+  { id: 'okr', label: '目标与考核' }
+]
+
+export function getProjectBoardTabLabel(tab: ProjectBoardTab): string {
+  return PROJECT_BOARD_TABS.find((item) => item.id === tab)?.label ?? tab
+}
+
+/** 管家对话显示 Bot 自己的名字（与左栏那一行相同），其余工作面为固定名称 */
+export function getViewLabel(view: MainWorkspaceView, botName?: string | null): string {
+  switch (view) {
+    case 'chat':
+      return botName?.trim() || DEFAULT_BOT_NAME
+    case 'project-board':
+      return '项目看板'
+    case 'agent-session':
+      return 'Agent 会话'
+    case 'global-board':
+      return '全局看板'
+    case 'asset-library':
+      return '素材与资料库'
+  }
+}

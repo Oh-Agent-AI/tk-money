@@ -172,11 +172,11 @@ export function BasicInfoEditor({
   }
 
   return (
-    <div className="rounded-xl bg-slate-900/55 border border-slate-800 p-3 space-y-3">
+    <div className="rounded-xl bg-surface border border-border p-3 space-y-3">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h4 className="text-xs font-semibold text-slate-100">交付目标与基础属性</h4>
+        <h4 className="text-xs font-semibold text-foreground">交付目标与基础属性</h4>
         <div className="flex items-center gap-1.5">
-          <label htmlFor="task-card-move-status" className="text-[11px] text-slate-400 shrink-0">
+          <label htmlFor="task-card-move-status" className="text-[11px] text-fg-subtle shrink-0">
             移动到
           </label>
           <select
@@ -184,10 +184,10 @@ export function BasicInfoEditor({
             value={task.status}
             disabled={transitioning}
             onChange={(e) => void handleTransitionStatus(e.target.value as TaskStatus)}
-            className="bg-slate-950 border border-slate-700 hover:border-indigo-500 rounded-md px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 cursor-pointer disabled:opacity-50"
+            className="bg-input border border-border hover:border-border-hover rounded-md px-2 py-1 text-xs text-foreground focus:outline-none focus:border-border-hover cursor-pointer disabled:opacity-50"
           >
             {STATUS_TRANSITION_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
+              <option key={opt.value} value={opt.value} className="bg-popover text-foreground">
                 {opt.label}
               </option>
             ))}
@@ -196,40 +196,40 @@ export function BasicInfoEditor({
       </div>
 
       <div className="space-y-1">
-        <label className="text-[11px] text-slate-400">任务标题</label>
+        <label className="text-[11px] text-fg-subtle">任务标题</label>
         <input
           type="text"
           value={titleDraft}
           onChange={(e) => setTitleDraft(e.target.value)}
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-3 py-1.5 text-xs text-slate-100 focus:outline-none"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-3 py-1.5 text-xs text-foreground focus:outline-none"
         />
       </div>
 
       <div className="space-y-1">
-        <label className="text-[11px] text-slate-400">预期交付物 (Deliverable)</label>
+        <label className="text-[11px] text-fg-subtle">预期交付物 (Deliverable)</label>
         <textarea
           rows={2}
           value={deliverableDraft}
           onChange={(e) => setDeliverableDraft(e.target.value)}
           placeholder="例如：3 条 9:16 挂车短片 MP4 + 可编辑剪映草稿..."
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none resize-none leading-relaxed"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none resize-none leading-relaxed"
         />
       </div>
 
       <div className="space-y-1">
-        <label className="text-[11px] text-slate-400">任务说明</label>
+        <label className="text-[11px] text-fg-subtle">任务说明</label>
         <textarea
           rows={2}
           value={descriptionDraft}
           onChange={(e) => setDescriptionDraft(e.target.value)}
           placeholder="补充上下文、执行要求或交付注意事项..."
-          className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none resize-none leading-relaxed"
+          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none resize-none leading-relaxed"
         />
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label htmlFor="task-card-assignee" className="text-[11px] text-slate-400">
+          <label htmlFor="task-card-assignee" className="text-[11px] text-fg-subtle">
             负责人 (Assignee)
           </label>
           <input
@@ -239,7 +239,7 @@ export function BasicInfoEditor({
             value={assigneeDraft}
             onChange={(e) => setAssigneeDraft(e.target.value)}
             placeholder="我 / 内容运营 / 投手 / 运营负责人"
-            className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+            className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
           />
           <datalist id="ade-assignee-presets">
             {ASSIGNEE_PRESETS.map((preset) => (
@@ -249,17 +249,17 @@ export function BasicInfoEditor({
         </div>
 
         <div className="space-y-1">
-          <label htmlFor="task-card-priority" className="text-[11px] text-slate-400">
+          <label htmlFor="task-card-priority" className="text-[11px] text-fg-subtle">
             优先级
           </label>
           <select
             id="task-card-priority"
             value={priorityDraft}
             onChange={(e) => setPriorityDraft(e.target.value as TaskPriority)}
-            className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+            className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground focus:outline-none cursor-pointer"
           >
             {PRIORITY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
+              <option key={opt.value} value={opt.value} className="bg-popover text-foreground">
                 {opt.label}
               </option>
             ))}
@@ -267,18 +267,18 @@ export function BasicInfoEditor({
         </div>
 
         <div className="space-y-1">
-          <label htmlFor="task-card-account" className="text-[11px] text-slate-400">
+          <label htmlFor="task-card-account" className="text-[11px] text-fg-subtle">
             关联账号轨道
           </label>
           <select
             id="task-card-account"
             value={accountTrackIdDraft}
             onChange={(e) => setAccountTrackIdDraft(e.target.value)}
-            className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+            className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground focus:outline-none cursor-pointer"
           >
-            <option value="">— 未绑定账号 —</option>
+            <option value="" className="bg-popover text-foreground">— 未绑定账号 —</option>
             {accounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
+              <option key={acc.id} value={acc.id} className="bg-popover text-foreground">
                 {acc.name} ({acc.platform === 'tiktok' ? 'TK' : 'YT'} · {acc.stage})
               </option>
             ))}
@@ -286,18 +286,18 @@ export function BasicInfoEditor({
         </div>
 
         <div className="space-y-1">
-          <label htmlFor="task-card-sku" className="text-[11px] text-slate-400">
+          <label htmlFor="task-card-sku" className="text-[11px] text-fg-subtle">
             关联 SKU
           </label>
           <select
             id="task-card-sku"
             value={skuIdDraft}
             onChange={(e) => setSkuIdDraft(e.target.value)}
-            className="w-full rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none cursor-pointer"
+            className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground focus:outline-none cursor-pointer"
           >
-            <option value="">— 未绑定 SKU —</option>
+            <option value="" className="bg-popover text-foreground">— 未绑定 SKU —</option>
             {skus.map((sku) => (
-              <option key={sku.id} value={sku.id}>
+              <option key={sku.id} value={sku.id} className="bg-popover text-foreground">
                 [{sku.tier}] {sku.code} · {sku.name}
               </option>
             ))}
@@ -307,7 +307,7 @@ export function BasicInfoEditor({
 
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
-          <label htmlFor="task-card-blocked" className="text-[11px] text-slate-400">
+          <label htmlFor="task-card-blocked" className="text-[11px] text-fg-subtle">
             阻塞原因 (Blocked Reason · 附加标记，不改变原列)
           </label>
           {(task.blockedReason || blockedReasonDraft.trim()) && (
@@ -315,7 +315,7 @@ export function BasicInfoEditor({
               type="button"
               disabled={savingBasics}
               onClick={() => void handleClearBlockedReason()}
-              className="text-[11px] text-amber-300 hover:text-amber-200 underline cursor-pointer disabled:opacity-50"
+              className="text-[11px] text-warning-fg underline cursor-pointer disabled:opacity-50"
             >
               清除阻塞
             </button>
@@ -329,31 +329,31 @@ export function BasicInfoEditor({
           placeholder="无阻塞（如需补实拍素材、待上游审批等可在此填写）"
           className={`w-full rounded-lg px-3 py-1.5 text-xs focus:outline-none border ${
             blockedReasonDraft.trim()
-              ? 'bg-amber-950/30 border-amber-500/45 text-amber-100 placeholder:text-amber-400/50 focus:border-amber-400'
-              : 'bg-slate-950 border-slate-800 text-slate-200 placeholder:text-slate-600 focus:border-indigo-500'
+              ? 'bg-warning-surface border-warning-fg/30 text-warning-fg placeholder:text-warning-fg/60 focus:border-warning-fg'
+              : 'bg-input border-border text-foreground placeholder:text-fg-muted focus:border-border-hover'
           }`}
         />
       </div>
 
       <div className="flex items-center justify-between gap-2 pt-1">
-        <span className="text-[11px] text-slate-500">
+        <span className="text-[11px] text-fg-muted">
           预计费用 ${task.estimatedCostUsd.toFixed(2)} · 实际 ${task.actualCostUsd.toFixed(2)}
         </span>
         <button
           type="button"
           disabled={!basicsDirty || savingBasics}
           onClick={() => void handleSaveBasics()}
-          className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-default"
+          className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed"
         >
           {savingBasics ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
           保存基础属性
         </button>
       </div>
 
-      <div className="pt-1 border-t border-slate-800/80 space-y-3">
-        <h4 className="text-xs font-semibold text-slate-100">验收条件 ({task.acceptanceCriteria.length})</h4>
+      <div className="pt-1 border-t border-border space-y-3">
+        <h4 className="text-xs font-semibold text-foreground">验收条件 ({task.acceptanceCriteria.length})</h4>
         {task.acceptanceCriteria.length === 0 ? (
-          <div className="text-xs text-slate-500 rounded-lg border border-dashed border-slate-800 px-3 py-3 text-center">
+          <div className="text-xs text-fg-muted rounded-lg border border-dashed border-border px-3 py-3 text-center">
             尚未配置验收条件，建议补充画质、实拍替换、AI 披露等必检项
           </div>
         ) : (
@@ -361,17 +361,17 @@ export function BasicInfoEditor({
             {task.acceptanceCriteria.map((item, idx) => (
               <li
                 key={`${idx}-${item}`}
-                className="flex items-start justify-between gap-2 rounded-lg bg-slate-950/70 border border-slate-800/90 px-3 py-2 text-xs text-slate-200"
+                className="flex items-start justify-between gap-2 rounded-lg bg-surface border border-border px-3 py-2 text-xs text-foreground"
               >
                 <div className="flex items-start gap-2 min-w-0">
-                  <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                  <Check className="w-3.5 h-3.5 text-success-fg shrink-0 mt-0.5" />
                   <span className="break-words leading-relaxed">{item}</span>
                 </div>
                 <button
                   type="button"
                   disabled={savingCriteria}
                   onClick={() => void handleRemoveCriterion(idx)}
-                  className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer shrink-0 disabled:opacity-40"
+                  className="p-1 rounded text-fg-muted hover:text-danger-fg hover:bg-danger-surface transition-colors cursor-pointer shrink-0 disabled:opacity-40"
                   title="删除验收条件"
                   aria-label={`删除验收条件：${item}`}
                 >
@@ -388,12 +388,12 @@ export function BasicInfoEditor({
             value={newCriterion}
             onChange={(e) => setNewCriterion(e.target.value)}
             placeholder="新增验收条件（如：前 3 秒清晰展示猫爪慢回弹特写）..."
-            className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-800 focus:border-indigo-500 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:outline-none"
+            className="flex-1 min-w-0 rounded-lg bg-input border border-border focus:border-border-hover px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
           />
           <button
             type="submit"
             disabled={!newCriterion.trim() || savingCriteria}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600 disabled:opacity-40 text-slate-200 hover:text-white text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            className="px-3 py-1.5 rounded-lg bg-card border border-border hover:bg-hover disabled:opacity-40 text-fg-subtle hover:text-foreground text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer shrink-0"
           >
             {savingCriteria ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
             添加

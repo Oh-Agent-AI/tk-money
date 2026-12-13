@@ -66,7 +66,7 @@ export function AgentSwitcherMenu({
       role="listbox"
       aria-label="总控 Agent 切换"
       className={`absolute z-30 w-[340px] rounded-xl border border-border bg-popover text-foreground shadow-xl p-3 space-y-2.5 ${
-        menuPlacement === 'up' ? 'left-0 bottom-full mb-2' : 'right-0 top-full mt-1.5'
+        menuPlacement === 'up' ? 'right-0 bottom-full mb-2' : 'right-0 top-full mt-1.5'
       } ${saving ? 'pointer-events-none opacity-60' : ''}`}
     >
       {/* 标题与说明 */}
@@ -124,10 +124,14 @@ export function AgentSwitcherMenu({
                   >
                     <Check className="w-3.5 h-3.5" />
                   </span>
-                  <span className={isSelected ? 'text-foreground' : undefined}>
+                  {/* 名字不折行；空间不够时截断的是版本号 */}
+                  <span className={`shrink-0 ${isSelected ? 'text-foreground' : ''}`}>
                     {option.name}
                   </span>
-                  <span className="text-[10px] font-mono text-fg-muted">
+                  <span
+                    className="min-w-0 truncate text-[10px] font-mono text-fg-muted"
+                    title={option.version ?? undefined}
+                  >
                     {option.version ?? '未检出版本'}
                   </span>
                 </span>

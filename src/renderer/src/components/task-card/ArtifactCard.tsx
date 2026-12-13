@@ -27,42 +27,42 @@ export function ArtifactCard({
   return (
     <div
       className={`rounded-xl p-3 border space-y-2.5 ${
-        isMissingOrUnreadable ? 'bg-rose-950/20 border-rose-500/35' : 'bg-slate-950/75 border-slate-800'
+        isMissingOrUnreadable ? 'bg-danger-surface border-danger-fg/30' : 'bg-surface border-border'
       }`}
     >
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-          <span className="text-xs font-mono font-semibold text-indigo-300 px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30">
+          <span className="text-xs font-mono font-semibold text-info-fg px-1.5 py-0.5 rounded-md bg-info-surface border border-info-fg/30">
             v{asset.versionNo}
           </span>
           <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${badge.className}`}>
             {badge.label}
           </span>
           {isTarget && (
-            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-success-surface text-success-fg border border-success-fg/30">
               待发布绑定版本
             </span>
           )}
         </div>
-        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+        <span className="text-[10px] font-mono text-fg-muted shrink-0">
           {formatDateTime(asset.createdAt)}
         </span>
       </div>
 
-      <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono flex-wrap">
+      <div className="flex items-center gap-2 text-[11px] text-fg-muted font-mono flex-wrap">
         <span className="truncate max-w-[320px]" title={asset.filePath}>
           {getFileBasename(asset.filePath)}
         </span>
-        {shortHash && <span className="text-slate-500">hash:{shortHash}</span>}
+        {shortHash && <span className="text-fg-muted">hash:{shortHash}</span>}
         {asset.durationMs != null && asset.durationMs > 0 && (
-          <span className="text-slate-500">{(asset.durationMs / 1000).toFixed(1)}s</span>
+          <span className="text-fg-muted">{(asset.durationMs / 1000).toFixed(1)}s</span>
         )}
       </div>
 
       {isMissingOrUnreadable ? (
-        <div className="rounded-lg bg-rose-950/60 border border-rose-500/35 p-3 space-y-2">
-          <div className="flex items-start gap-2 text-xs text-rose-200">
-            <FileWarning className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+        <div className="rounded-lg bg-danger-surface border border-danger-fg/30 p-3 space-y-2">
+          <div className="flex items-start gap-2 text-xs text-danger-fg">
+            <FileWarning className="w-4 h-4 text-danger-fg shrink-0 mt-0.5" />
             <div className="space-y-0.5 min-w-0">
               <div className="font-medium">
                 {broken
@@ -71,7 +71,7 @@ export function ArtifactCard({
                     ? '源文件缺失，无法读取该产物'
                     : '视频文件不可播放或读取失败'}
               </div>
-              <div className="text-[11px] font-mono text-rose-300/80 break-all">{asset.filePath}</div>
+              <div className="text-[11px] font-mono text-danger-fg break-all">{asset.filePath}</div>
             </div>
           </div>
           <button
@@ -84,7 +84,7 @@ export function ArtifactCard({
           </button>
         </div>
       ) : asset.kind === 'generated_video' ? (
-        <div className="rounded-lg overflow-hidden bg-black border border-slate-800">
+        <div className="rounded-lg overflow-hidden bg-black border border-border">
           <video
             controls
             playsInline
@@ -100,7 +100,7 @@ export function ArtifactCard({
         <button
           type="button"
           onClick={() => onOpenStudio(asset)}
-          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          className="px-2.5 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-fg-subtle hover:text-foreground text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
         >
           <Clapperboard className="w-3.5 h-3.5" />
           在素材工坊中打开
@@ -117,9 +117,9 @@ export function ArtifactCard({
                 })
               })
           }
-          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          className="px-2.5 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-fg-subtle hover:text-foreground text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
+          <FolderOpen className="w-3.5 h-3.5 text-warning-fg" />
           在文件夹中显示
         </button>
       </div>
@@ -129,15 +129,15 @@ export function ArtifactCard({
 
 export function ArtifactEmptyState({ onOpenStudio }: { onOpenStudio: () => void }) {
   return (
-    <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center space-y-2">
-      <div className="text-xs text-slate-400">该任务尚未关联产物版本</div>
-      <p className="text-[11px] text-slate-500">
+    <div className="rounded-lg border border-dashed border-border p-4 text-center space-y-2">
+      <div className="text-xs text-fg-subtle">该任务尚未关联产物版本</div>
+      <p className="text-[11px] text-fg-muted">
         可在素材工坊中选择本任务作为「关联交付任务」并导出，系统会自动生成独立版本并关联至此。
       </p>
       <button
         type="button"
         onClick={onOpenStudio}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs font-medium transition-colors cursor-pointer"
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-fg-subtle hover:text-foreground text-xs font-medium transition-colors cursor-pointer"
       >
         <Clapperboard className="w-3.5 h-3.5" />
         在素材工坊中生产产物

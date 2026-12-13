@@ -661,24 +661,38 @@ export class DshAcpSession {
         clientInfo: { name: 'tk-money', version: '1' }
       })
 
+      const resumeSessionId = this.opts.resumeSessionId?.trim() ?? ''
+      // 续接成功过：应答里没有 sessionId 时（实测 DSH 的 session/resume 只回 configOptions）沿用请求里的 id
+      let resumed = false
+      const openNewSession = () => this.request('session/new', { cwd: this.opts.workDir, mcpServers: [] })
       const session = asRecord(
-        await (this.opts.resumeSessionId
+        await (resumeSessionId
           ? this.request('session/resume', {
-              sessionId: this.opts.resumeSessionId,
+              sessionId: resumeSessionId,
               cwd: this.opts.workDir,
               mcpServers: []
-            }).catch((error: unknown) => {
-              // 会话已失效/cwd 变了：退回新会话，不阻塞聊天
-              this.log(
-                `[${new Date().toISOString()}] [resume] failed: ${
-                  error instanceof Error ? error.message : String(error)
-                }; opening a new session\n`
-              )
-              return this.request('session/new', { cwd: this.opts.workDir, mcpServers: [] })
             })
-          : this.request('session/new', { cwd: this.opts.workDir, mcpServers: [] }))
+              .then((result) => {
+                resumed = true
+                return result
+              })
+              .catch((error: unknown) => {
+                // 会话已失效/cwd 变了：退回新会话，不阻塞聊天
+                this.log(
+                  `[${new Date().toISOString()}] [resume] failed: ${
+                    error instanceof Error ? error.message : String(error)
+                  }; opening a new session\n`
+                )
+                return openNewSession()
+              })
+          : openNewSession())
       )
-      const sessionId = typeof session?.sessionId === 'string' ? session.sessionId : ''
+      const sessionId =
+        typeof session?.sessionId === 'string' && session.sessionId
+          ? session.sessionId
+          : resumed
+            ? resumeSessionId
+            : ''
       if (!sessionId) {
         throw new Error('DSH ACP session/new did not return a sessionId')
       }

@@ -18,7 +18,8 @@ export function AgentModelField({
   saving,
   onModelDraftChange,
   onModelCommit,
-  onPickSeedModel
+  onPickSeedModel,
+  hint
 }: {
   inputId: string
   currentRuntimeId: RuntimeProviderId
@@ -27,6 +28,8 @@ export function AgentModelField({
   onModelDraftChange: (value: string) => void
   onModelCommit: () => void
   onPickSeedModel: (model: string) => void
+  /** 底部说明的自定义版本：调用方对「留空」的解释和内置文案不同时传（如会话选择器把留空当目录默认模型） */
+  hint?: ReactNode
 }) {
   const choices = getAgentModelChoices(currentRuntimeId)
   const [open, setOpen] = useState(false)
@@ -259,15 +262,16 @@ export function AgentModelField({
       )}
 
       <p className="text-[10px] text-fg-muted leading-relaxed">
-        {currentRuntimeId === 'cli_dsh'
-          ? 'DSH 的默认路由（deepseek-official）需要 DEEPSEEK_API_KEY；用账号登录时选 deepseek-account/…，也可手填 provider/model。'
-          : currentRuntimeId === 'cli_mcode'
-            ? 'MiniMax Code 用 provider/model 写模型（如 minimax/M2）；留空使用它的默认模型。'
-            : currentRuntimeId === 'cli_zcode'
-              ? 'ZCode 的 headless 模式不接受模型参数；此处留空即可，模型请在 ZCode 内切换。'
-              : choices.length > 0
-                ? '列表来自 Orca 的静态模型目录；点选后会把模型 id 原样传给该 CLI，是否有效由 CLI 决定。'
-                : '该 Agent 的模型由账号或 CLI 决定，可留空使用它的默认模型。'}
+        {hint ??
+          (currentRuntimeId === 'cli_dsh'
+            ? 'DSH 的默认路由（deepseek-official）需要 DEEPSEEK_API_KEY；用账号登录时选 deepseek-account/…，也可手填 provider/model。'
+            : currentRuntimeId === 'cli_mcode'
+              ? 'MiniMax Code 用 provider/model 写模型（如 minimax/M2）；留空使用它的默认模型。'
+              : currentRuntimeId === 'cli_zcode'
+                ? 'ZCode 的 headless 模式不接受模型参数；此处留空即可，模型请在 ZCode 内切换。'
+                : choices.length > 0
+                  ? '列表来自 Orca 的静态模型目录；点选后会把模型 id 原样传给该 CLI，是否有效由 CLI 决定。'
+                  : '该 Agent 的模型由账号或 CLI 决定，可留空使用它的默认模型。')}
       </p>
     </div>
   )

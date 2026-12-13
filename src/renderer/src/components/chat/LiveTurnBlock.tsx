@@ -26,13 +26,13 @@ export function LiveTurnBlock({ turn }: { turn: LiveTurnState }) {
       data-phase={turn.phase ?? ''}
       className="space-y-1.5 pl-1 pt-0.5"
     >
-      <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+      <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
         <Loader2 className="w-3 h-3 animate-spin shrink-0" />
         <span>{stageLabel(turn)}</span>
-        <span className="font-mono text-[10px] text-slate-600">{elapsedSeconds}s</span>
+        <span className="font-mono text-[10px] text-fg-muted">{elapsedSeconds}s</span>
       </div>
       {thought.length > 0 && (
-        <details className="rounded-lg border border-slate-800/80 bg-slate-900/30 px-3 py-1.5 text-[11px] text-slate-400">
+        <details className="rounded-lg border border-border bg-surface px-3 py-1.5 text-[11px] text-fg-subtle">
           <summary className="cursor-pointer flex items-center gap-1.5 select-none">
             <Brain className="w-3 h-3" />
             思考
@@ -45,13 +45,13 @@ export function LiveTurnBlock({ turn }: { turn: LiveTurnState }) {
           {turn.tools.map((tool) => (
             <div
               key={tool.id}
-              className="rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2 text-xs flex items-start gap-2"
+              className="rounded-lg border border-border bg-surface px-3 py-2 text-xs flex items-start gap-2"
             >
-              <Terminal className="w-3.5 h-3.5 text-sky-400 mt-0.5 shrink-0" />
+              <Terminal className="w-3.5 h-3.5 text-info-fg mt-0.5 shrink-0" />
               <div className="min-w-0 flex items-center gap-2">
-                <span className="text-slate-200 truncate">{tool.title}</span>
+                <span className="text-foreground truncate">{tool.title}</span>
                 {tool.status && (
-                  <span className="text-[10px] font-mono text-slate-500">{tool.status}</span>
+                  <span className="text-[10px] font-mono text-fg-muted">{tool.status}</span>
                 )}
               </div>
             </div>

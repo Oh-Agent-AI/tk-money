@@ -2,6 +2,8 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
+  AgentSessionSurface,
+  AgentSessionSummary,
   CreateAgentSessionInput,
   UpdateAgentSessionInput
 } from '../../shared/contracts'
@@ -64,6 +66,62 @@ export function listAgentSessions(store: AdeStore, projectId: string): AgentSess
     )
     .all(projectId) as SqlRow[]
   return rows.map(rowToAgentSession)
+}
+
+const SESSION_TITLE_MAX_CHARS = 40
+
+/** 会话列表的标题：第一条用户消息的第一行；太长时截断 */
+export function deriveAgentSessionTitle(firstMessage: string | null | undefined): string {
+  const line = (firstMessage ?? '')
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0)
+  if (!line) return ''
+  const chars = Array.from(line)
+  return chars.length > SESSION_TITLE_MAX_CHARS
+    ? `${chars.slice(0, SESSION_TITLE_MAX_CHARS).join('')}…`
+    : line
+}
+
+function firstUserMessageText(payloadJson: unknown): string | null {
+  if (typeof payloadJson !== 'string') return null
+  try {
+    const payload = JSON.parse(payloadJson) as { text?: unknown } | null
+    return payload && typeof payload.text === 'string' ? payload.text : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 会话列表用的摘要：每条会话带上第一条用户消息（做标题）和消息条数，
+ * 界面不必为每个会话把全量事件拉一遍。只列给指定界面用的会话。
+ * 一条用户消息都没有的记录（启动失败、或旧版面板留下的空会话）不列：没有可续接的内容。
+ */
+export function listAgentSessionSummaries(
+  store: AdeStore,
+  projectId: string,
+  surface: AgentSessionSurface
+): Array<Omit<AgentSessionSummary, 'resident'>> {
+  const rows = store.db
+    .prepare(
+      `SELECT s.*,
+        (SELECT e.payload_json FROM agent_session_events e
+          WHERE e.session_id = s.id AND e.type = 'user' ORDER BY e.seq ASC LIMIT 1) AS first_user_payload,
+        (SELECT COUNT(*) FROM agent_session_events e
+          WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count
+       FROM agent_sessions s
+       WHERE s.project_id = ? AND s.surface = ?
+         AND EXISTS (SELECT 1 FROM agent_session_events e
+          WHERE e.session_id = s.id AND e.type = 'user')
+       ORDER BY s.last_active_at DESC, s.created_at DESC`
+    )
+    .all(projectId, surface) as SqlRow[]
+  return rows.map((row) => ({
+    ...rowToAgentSession(row),
+    title: deriveAgentSessionTitle(firstUserMessageText(row.first_user_payload)),
+    messageCount: Number(row.user_message_count ?? 0)
+  }))
 }
 
 /** 进程不会跨应用重启存活：启动时把上次留下的 active 会话记录统一关掉 */
@@ -147,6 +205,12 @@ export function appendAgentSessionEvent(
       createdAt: now
     }
   })
+}
+
+/** 删除一条会话；对话记录（agent_session_events）由外键 ON DELETE CASCADE 一并删掉 */
+export function deleteAgentSession(store: AdeStore, sessionId: string): boolean {
+  const result = store.db.prepare('DELETE FROM agent_sessions WHERE id = ?').run(sessionId)
+  return Number(result.changes) > 0
 }
 
 export function listAgentSessionEvents(

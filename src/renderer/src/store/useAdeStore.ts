@@ -672,6 +672,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
       const shell = useUiShellStore.getState()
       if (view === 'chat') {
         shell.setMainView('chat')
+      } else if (view === 'agent-session') {
+        shell.setMainView('agent-session')
       } else if (view === 'board') {
         shell.setMainView(get().selectedProjectId ? 'project-board' : 'global-board')
       } else if (view === 'needs-you') {
@@ -692,7 +694,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
           shell.openRightPanel('blueprint')
         }
       } else if (view === 'okr') {
-        shell.setMainView('okr')
+        // 目标与考核并进了项目看板：旧入口落到看板的「目标与考核」页签
+        shell.openProjectBoard('okr')
       } else if (view === 'browser') {
         shell.openRightPanel('browser')
       } else if (view === 'bot') {

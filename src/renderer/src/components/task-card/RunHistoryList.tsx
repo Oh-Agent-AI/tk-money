@@ -161,29 +161,29 @@ export function RunHistoryList({
   }, [activeExpandedKey, getRunLog])
 
   return (
-    <div className="rounded-xl bg-slate-900/55 border border-slate-800 p-3 space-y-3">
+    <div className="rounded-xl bg-card border border-border p-3 space-y-3">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h4 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-          <Cpu className="w-3.5 h-3.5 text-sky-400" />
+        <h4 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <Cpu className="w-3.5 h-3.5 text-info-fg" />
           Agent 运行历史 ({taskRuns.length})
         </h4>
         <span
           className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${
             canExecute
-              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-              : 'bg-slate-800 text-slate-400 border-slate-700'
+              ? 'bg-success-surface text-success-fg border-success-fg/30'
+              : 'bg-surface text-fg-subtle border-border'
           }`}
         >
           {canExecute ? '已接入真实执行器' : '仅规划能力（未接入自动执行）'}
         </span>
       </div>
 
-      <div className="rounded-lg bg-slate-950/75 border border-slate-800/90 p-3 space-y-1">
-        <div className="text-xs text-slate-200 flex items-center gap-1.5">
-          <Bot className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+      <div className="rounded-lg bg-surface border border-border p-3 space-y-1">
+        <div className="text-xs text-foreground flex items-center gap-1.5">
+          <Bot className="w-3.5 h-3.5 text-fg-subtle shrink-0" />
           <span className="font-medium">{roleMeta.label}</span>
         </div>
-        <p className="text-[11px] text-slate-400 leading-relaxed">
+        <p className="text-[11px] text-fg-subtle leading-relaxed">
           {capability?.summary ||
             (canExecute
               ? '该角色已接入本地真实执行器，运行将产生独立 AgentRun 记录。'
@@ -192,11 +192,11 @@ export function RunHistoryList({
       </div>
 
       {taskRuns.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center space-y-1">
-          <div className="text-xs text-slate-400">
+        <div className="rounded-lg border border-dashed border-border p-4 text-center space-y-1">
+          <div className="text-xs text-fg-subtle">
             {isRunning ? '正在等待真实执行器写入首条运行记录...' : '暂无真实 Agent 执行记录'}
           </div>
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-fg-muted">
             创建任务或生成 Coordinator 计划本身不代表 Agent 已执行；仅在真实执行器启动后记录运行历史。
           </p>
         </div>
@@ -213,10 +213,10 @@ export function RunHistoryList({
             const runtimeBadgeClass = getRuntimeBadgeClass(run.runtimeId)
 
             return (
-              <div key={run.id} className="rounded-lg bg-slate-950/80 border border-slate-800 p-3 space-y-2">
+              <div key={run.id} className="rounded-lg bg-surface border border-border p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[11px] font-mono font-semibold text-slate-200">
+                    <span className="text-[11px] font-mono font-semibold text-foreground">
                       #{run.id.slice(0, 12)}
                     </span>
                     <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${runMeta.className}`}>
@@ -230,27 +230,27 @@ export function RunHistoryList({
                     </span>
                     {run.modelUsed && (
                       <span
-                        className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30"
+                        className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/30 [.theme-light_&]:bg-violet-50 [.theme-light_&]:text-violet-700 [.theme-light_&]:border-violet-200"
                         title={`使用模型：${run.modelUsed}`}
                       >
                         {run.modelUsed}
                       </span>
                     )}
                     {run.inputVersion && (
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-muted">
                         in:{run.inputVersion.slice(0, 12)}
                       </span>
                     )}
                     {run.retryOfRunId && (
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30">
                         重试自 #{run.retryOfRunId.slice(0, 10)}
                       </span>
                     )}
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[11px] font-mono text-slate-400 flex items-center gap-0.5 mr-0.5">
-                      <DollarSign className="w-3 h-3 text-slate-500" />
+                    <span className="text-[11px] font-mono text-fg-muted flex items-center gap-0.5 mr-0.5">
+                      <DollarSign className="w-3 h-3 text-fg-muted" />
                       {run.costUsd.toFixed(2)}
                     </span>
                     <button
@@ -258,8 +258,8 @@ export function RunHistoryList({
                       onClick={() => void handleToggleRunLog(run.id)}
                       className={`px-2 py-0.5 rounded-md border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
                         isLogExpanded
-                          ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
-                          : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                          ? 'bg-selected border-border-hover text-foreground'
+                          : 'bg-card hover:bg-hover border-border text-fg-subtle hover:text-foreground'
                       }`}
                     >
                       <Terminal className="w-3 h-3" />
@@ -270,7 +270,7 @@ export function RunHistoryList({
                         type="button"
                         disabled={isCancellingThis}
                         onClick={() => void handleCancelRun(run.id)}
-                        className="px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-amber-200 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45"
+                        className="px-2 py-0.5 rounded-md bg-warning-surface hover:opacity-90 border border-warning-fg/30 text-warning-fg text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45"
                       >
                         {isCancellingThis ? <Loader2 className="w-3 h-3 animate-spin" /> : <Square className="w-3 h-3" />}
                         取消执行
@@ -281,7 +281,7 @@ export function RunHistoryList({
                         type="button"
                         disabled={isRunning}
                         onClick={() => void handleRetryRun(run.id)}
-                        className="px-2 py-0.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45"
+                        className="px-2 py-0.5 rounded-md bg-danger-surface hover:opacity-90 border border-danger-fg/30 text-danger-fg text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45"
                       >
                         {isRetryingThis ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
                         重试
@@ -290,30 +290,30 @@ export function RunHistoryList({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3 text-[10px] font-mono text-slate-500 flex-wrap">
+                <div className="flex items-center gap-3 text-[10px] font-mono text-fg-muted flex-wrap">
                   <span>触发: {run.triggeredBy}</span>
                   <span>开始: {formatDateTime(run.startedAt)}</span>
                   {run.finishedAt && <span>结束: {formatDateTime(run.finishedAt)}</span>}
                   {duration && <span>耗时: {duration}</span>}
                   {run.artifactIds.length > 0 && (
-                    <span className="text-emerald-400">产出 {run.artifactIds.length} 项</span>
+                    <span className="text-success-fg">产出 {run.artifactIds.length} 项</span>
                   )}
                 </div>
 
-                {run.summary && <p className="text-xs text-slate-300 leading-relaxed">{run.summary}</p>}
+                {run.summary && <p className="text-xs text-fg-subtle leading-relaxed">{run.summary}</p>}
 
                 {run.errorMessage && (
-                  <div className="rounded-md bg-rose-950/60 border border-rose-500/35 px-2.5 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">
-                    <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="rounded-md bg-danger-surface border border-danger-fg/30 px-2.5 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 text-danger-fg shrink-0 mt-0.5" />
                     <span className="break-words">{run.errorMessage}</span>
                   </div>
                 )}
 
                 {isLogExpanded && (
-                  <div className="rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
-                    <div className="px-2.5 py-1.5 border-b border-slate-800/80 bg-slate-900/60 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0 text-[10px] font-mono text-slate-400">
-                        <Terminal className="w-3 h-3 text-sky-400 shrink-0" />
+                  <div className="rounded-lg bg-surface border border-border overflow-hidden">
+                    <div className="px-2.5 py-1.5 border-b border-border bg-surface-hover flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0 text-[10px] font-mono text-fg-muted">
+                        <Terminal className="w-3 h-3 text-info-fg shrink-0" />
                         <span className="truncate" title={logEntry?.logPath ?? run.logPath ?? undefined}>
                           {logEntry?.logPath ?? run.logPath ?? `run:${run.id}`}
                         </span>
@@ -322,19 +322,19 @@ export function RunHistoryList({
                         type="button"
                         disabled={isLoadingLog}
                         onClick={() => void handleFetchRunLog(run.id)}
-                        className="text-[10px] text-slate-400 hover:text-indigo-300 flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-45"
+                        className="text-[10px] text-fg-subtle hover:text-foreground flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-45"
                       >
                         <RefreshCw className={`w-2.5 h-2.5 ${isLoadingLog ? 'animate-spin' : ''}`} />
                         刷新
                       </button>
                     </div>
                     {isLoadingLog && !logEntry ? (
-                      <div className="p-3 text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
+                      <div className="p-3 text-[11px] font-mono text-fg-muted flex items-center gap-1.5">
                         <Loader2 className="w-3 h-3 animate-spin" />
                         正在读取运行日志...
                       </div>
                     ) : (
-                      <pre className="p-2.5 text-[11px] font-mono text-slate-300 leading-relaxed whitespace-pre-wrap break-all max-h-60 overflow-y-auto">
+                      <pre className="p-2.5 text-[11px] font-mono text-fg-subtle leading-relaxed whitespace-pre-wrap break-all max-h-60 overflow-y-auto">
                         {logEntry?.log?.trim() ? logEntry.log : '（暂无日志输出）'}
                       </pre>
                     )}

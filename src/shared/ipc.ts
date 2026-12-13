@@ -8,6 +8,8 @@ import type {
   AgentSessionPhase,
   AgentSessionSendResult,
   AgentSessionStatusRecord,
+  AgentSessionSummary,
+  AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   Approval,
@@ -129,6 +131,9 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_CLOSE: 'ade:agentSession:close',
   AGENT_SESSION_LIST: 'ade:agentSession:list',
   AGENT_SESSION_EVENTS: 'ade:agentSession:events',
+  AGENT_SESSION_SUMMARIES: 'ade:agentSession:summaries',
+  AGENT_SESSION_RESUME: 'ade:agentSession:resume',
+  AGENT_SESSION_REMOVE: 'ade:agentSession:remove',
   OKR_OVERVIEW: 'ade:okr:overview',
   OKR_SET_OBJECTIVE: 'ade:okr:setObjective',
   OKR_RECORD_METRIC: 'ade:okr:recordMetric',
@@ -316,6 +321,12 @@ export interface AdeRendererApi {
     close(sessionId: string): Promise<void>
     list(projectId: string): Promise<AgentSession[]>
     events(sessionId: string, afterSeq?: number): Promise<AgentSessionEvent[]>
+    /** 会话列表（带标题、消息条数）；surface 默认 panel，面板不看 Bot 的对话回合 */
+    summaries(projectId: string, surface?: AgentSessionSurface): Promise<AgentSessionSummary[]>
+    /** 续接一个已结束的会话：记录改回 active，并按原生会话 id 把进程拉起来 */
+    resume(sessionId: string): Promise<AgentSession>
+    /** 删除一条会话和它的对话记录；回合进行中的会话拒绝删除 */
+    remove(sessionId: string): Promise<void>
     /** 订阅会话事件；返回取消订阅函数 */
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
     /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */

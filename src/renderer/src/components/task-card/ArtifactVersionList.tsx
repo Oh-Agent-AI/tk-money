@@ -15,16 +15,16 @@ export function ArtifactVersionList({
   onFeedback: (feedback: InlineFeedback) => void
 }) {
   return (
-    <div className="rounded-xl bg-slate-900/55 border border-slate-800 p-3 space-y-3">
+    <div className="rounded-xl bg-card border border-border p-3 space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <h4 className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
-          <Film className="w-3.5 h-3.5 text-fuchsia-400" />
+        <h4 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <Film className="w-3.5 h-3.5 text-fuchsia-400 [.theme-light_&]:text-fuchsia-700" />
           产物版本 ({linkedArtifacts.length})
         </h4>
         <button
           type="button"
           onClick={() => onOpenStudio()}
-          className="text-[11px] text-indigo-300 hover:text-indigo-200 flex items-center gap-1 cursor-pointer"
+          className="text-[11px] text-fg-subtle hover:text-foreground flex items-center gap-1 cursor-pointer"
         >
           <Clapperboard className="w-3.5 h-3.5" />
           前往素材工坊

@@ -1,0 +1,55 @@
+import { describe, expect, it } from 'vitest'
+import type { MainWorkspaceView } from '../../store/useUiShellStore'
+import {
+  DEFAULT_BOT_NAME,
+  GLOBAL_VIEWS,
+  PROJECT_BOARD_TABS,
+  PROJECT_VIEWS,
+  VIEW_EMOJI,
+  getProjectBoardTabLabel,
+  getViewLabel
+} from '../workspace-views'
+
+describe('workspace view labels', () => {
+  it('covers every workspace view exactly once', () => {
+    const all = [...PROJECT_VIEWS, ...GLOBAL_VIEWS]
+    const everyView: MainWorkspaceView[] = [
+      'global-board',
+      'asset-library',
+      'chat',
+      'project-board',
+      'agent-session'
+    ]
+    expect(new Set(all)).toEqual(new Set(everyView))
+    expect(all).toHaveLength(everyView.length)
+  })
+
+  it('gives every view an emoji prefix and a non-empty name', () => {
+    for (const view of [...PROJECT_VIEWS, ...GLOBAL_VIEWS]) {
+      expect(VIEW_EMOJI[view]).toBeTruthy()
+      expect(getViewLabel(view).trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('names the chat view after the bot, falling back to the default', () => {
+    expect(getViewLabel('chat', '闭环验收管家')).toBe('闭环验收管家')
+    expect(getViewLabel('chat', '  项目 Bot  ')).toBe('项目 Bot')
+    expect(getViewLabel('chat', '   ')).toBe(DEFAULT_BOT_NAME)
+    expect(getViewLabel('chat', null)).toBe(DEFAULT_BOT_NAME)
+    expect(getViewLabel('chat')).toBe(DEFAULT_BOT_NAME)
+  })
+
+  it('keeps the fixed names shared by the top bar menu and the sidebar', () => {
+    expect(getViewLabel('project-board')).toBe('项目看板')
+    expect(getViewLabel('agent-session')).toBe('Agent 会话')
+    expect(getViewLabel('global-board')).toBe('全局看板')
+    expect(getViewLabel('asset-library')).toBe('素材与资料库')
+  })
+
+  it('names the two tabs of the project board, which replaced the standalone OKR entry', () => {
+    expect(PROJECT_BOARD_TABS.map((tab) => tab.id)).toEqual(['board', 'okr'])
+    expect(PROJECT_BOARD_TABS.map((tab) => tab.label)).toEqual(['任务看板', '目标与考核'])
+    expect(getProjectBoardTabLabel('board')).toBe('任务看板')
+    expect(getProjectBoardTabLabel('okr')).toBe('目标与考核')
+  })
+})
