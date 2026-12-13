@@ -33,6 +33,7 @@ import {
 } from './messages'
 import { computePreFlightIssues } from './preflight'
 import { hasOpenHumanItems } from './task-selection'
+import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
 
@@ -64,6 +65,8 @@ export interface BotRuntimeOptions {
   planAsync?: (projectId: string, text: string) => Promise<PlanPreview>
   /** 主 Agent 的对话理解函数；默认实现走真实 CLI（可注入以便测试） */
   interpretConversation?: ConversationInterpreter
+  /** 常驻会话服务；有会话驱动的运行时把两次模型调用改走会话回合（bot/turn.ts），不传则照旧 */
+  sessions?: BotTurnSessionPort
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
@@ -73,7 +76,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   const planAsync =
     options.planAsync ??
     ((projectId: string, text: string) =>
-      previewPlanWithRuntime(store, getSkills(), projectId, text, undefined, dataDir))
+      previewPlanWithRuntime(
+        store,
+        getSkills(),
+        projectId,
+        text,
+        undefined,
+        dataDir,
+        undefined,
+        options.sessions
+      ))
 
   const workflows = new Map<string, ProjectWorkflowState>()
 
@@ -257,7 +269,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
     let interpreted: InterpretResult
     try {
-      interpreted = await interpret({ store, projectId, text, binding })
+      interpreted = await interpret({ store, projectId, text, binding, sessions: options.sessions })
       assertUsableInterpretation(interpreted)
     } catch (err) {
       created.push(

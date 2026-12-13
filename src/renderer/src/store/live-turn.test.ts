@@ -1,0 +1,238 @@
+import { describe, expect, it } from 'vitest'
+import type {
+  AgentSessionEvent,
+  AgentSessionEventRecord,
+  AgentSessionStatusRecord
+} from '@shared/contracts'
+import { reduceLiveTurn, stageLabel, type LiveTurnState } from './live-turn'
+
+function statusRecord(overrides: Partial<AgentSessionStatusRecord> = {}): AgentSessionStatusRecord {
+  return {
+    sessionId: 's1',
+    projectId: 'p1',
+    surface: 'bot',
+    phase: 'interpret',
+    stage: 'submitted',
+    at: 1000,
+    ...overrides
+  }
+}
+
+function eventRecord(
+  type: AgentSessionEvent['type'],
+  payload: unknown,
+  overrides: Partial<Omit<AgentSessionEventRecord, 'event'>> = {}
+): AgentSessionEventRecord {
+  return {
+    sessionId: 's1',
+    projectId: 'p1',
+    surface: 'bot',
+    phase: 'interpret',
+    event: { id: 'e1', sessionId: 's1', seq: 1, type, payload, createdAt: '2026-12-12T00:00:00.000Z' },
+    ...overrides
+  }
+}
+
+/** 先用一条 submitted 状态记录开一个回合，作为后续用例的起点 */
+function startedTurn(): LiveTurnState {
+  const state = reduceLiveTurn(null, statusRecord())
+  expect(state).not.toBeNull()
+  return state as LiveTurnState
+}
+
+describe('reduceLiveTurn 新建回合', () => {
+  it('status 记录开启一个新回合，startedAt 取提交时间', () => {
+    const state = reduceLiveTurn(null, statusRecord({ at: 5000 }))
+    expect(state).toEqual({
+      sessionId: 's1',
+      projectId: 'p1',
+      phase: 'interpret',
+      stage: 'submitted',
+      startedAt: 5000,
+      promptStartedAt: 5000,
+      thought: '',
+      tools: []
+    })
+  })
+
+  it('换会话的 status 记录开启新回合并换 projectId', () => {
+    const previous = startedTurn()
+    const next = reduceLiveTurn(previous, statusRecord({ sessionId: 's2', projectId: 'p9', at: 7000 }))
+    expect(next?.sessionId).toBe('s2')
+    expect(next?.projectId).toBe('p9')
+    expect(next?.startedAt).toBe(7000)
+    expect(next?.thought).toBe('')
+    expect(next?.tools).toEqual([])
+  })
+
+  it('事件记录先于 status 到达时被忽略', () => {
+    expect(reduceLiveTurn(null, eventRecord('thought', { text: '先到的思考' }))).toBeNull()
+  })
+})
+
+describe('reduceLiveTurn 同会话新 prompt', () => {
+  it('保留 startedAt 与项目，更新相位阶段，清空思考与工具行', () => {
+    let state = startedTurn()
+    state = reduceLiveTurn(state, eventRecord('thought', { text: 'interpret 的思考' })) as LiveTurnState
+    state = reduceLiveTurn(
+      state,
+      eventRecord('tool', { id: 't1', title: '读文件', status: 'running' })
+    ) as LiveTurnState
+    const next = reduceLiveTurn(
+      state,
+      statusRecord({ phase: 'plan', stage: 'submitted', at: 9000 })
+    )
+    expect(next).toEqual({
+      sessionId: 's1',
+      projectId: 'p1',
+      phase: 'plan',
+      stage: 'submitted',
+      startedAt: 1000,
+      promptStartedAt: 9000,
+      thought: '',
+      tools: []
+    })
+  })
+
+  it('thinking / writing 只推进阶段与相位，不清空内容', () => {
+    let state = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: 'plan', stage: 'thinking', at: 2000 })
+    )
+    expect(state?.stage).toBe('thinking')
+    expect(state?.phase).toBe('plan')
+    state = reduceLiveTurn(state, eventRecord('thought', { text: '计划思考' }))
+    state = reduceLiveTurn(state, statusRecord({ phase: 'plan', stage: 'writing', at: 3000 }))
+    expect(state?.stage).toBe('writing')
+    expect(state?.thought).toBe('计划思考')
+    // 只有 submitted（新 prompt）才更新 promptStartedAt；thinking / writing 不动时间戳
+    expect(state?.startedAt).toBe(1000)
+    expect(state?.promptStartedAt).toBe(1000)
+  })
+})
+
+describe('stageLabel', () => {
+  it('submitted 与 thinking 的文案不区分相位', () => {
+    expect(stageLabel(startedTurn())).toBe('已提交')
+    expect(
+      stageLabel(
+        reduceLiveTurn(startedTurn(), statusRecord({ phase: 'plan', stage: 'thinking' })) as LiveTurnState
+      )
+    ).toBe('思考中')
+  })
+
+  it('writing + plan 是「正在制定计划」', () => {
+    const state = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: 'plan', stage: 'writing' })
+    ) as LiveTurnState
+    expect(stageLabel(state)).toBe('正在制定计划')
+  })
+
+  it('writing + interpret 与 phase 为 null 都是「正在回复」', () => {
+    const interpret = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: 'interpret', stage: 'writing' })
+    ) as LiveTurnState
+    expect(stageLabel(interpret)).toBe('正在回复')
+    const nullPhase = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: null, stage: 'writing' })
+    ) as LiveTurnState
+    expect(stageLabel(nullPhase)).toBe('正在回复')
+  })
+})
+
+describe('reduceLiveTurn 思考文字', () => {
+  it('追加每个增量片段', () => {
+    let state = reduceLiveTurn(startedTurn(), eventRecord('thought', { text: '第一段' }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: '第二段' }))
+    expect(state?.thought).toBe('第一段第二段')
+  })
+
+  it('非字符串 payload 不改状态', () => {
+    const state = startedTurn()
+    expect(reduceLiveTurn(state, eventRecord('thought', { text: 42 }))).toBe(state)
+  })
+
+  it('超过上限时保留末尾', () => {
+    let state: LiveTurnState | null = startedTurn()
+    // 每段 4KB 用不同字母标记，方便判断保留了哪几段
+    const chunk = (mark: string): string => mark.repeat(4 * 1024)
+    state = reduceLiveTurn(state, eventRecord('thought', { text: chunk('a') }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: chunk('b') }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: chunk('c') }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: chunk('d') }))
+    // 恰好 16KB：不截断
+    expect(state?.thought.length).toBe(16 * 1024)
+    state = reduceLiveTurn(state, eventRecord('thought', { text: chunk('e') }))
+    // 超限后仍保留末尾 16KB：第一段被丢掉，第二段顶到开头
+    expect(state?.thought.length).toBe(16 * 1024)
+    expect(state?.thought.startsWith(chunk('a'))).toBe(false)
+    expect(state?.thought.startsWith(chunk('b'))).toBe(true)
+  })
+})
+
+describe('reduceLiveTurn 工具行', () => {
+  it('同一 id 的后续事件更新标题与状态，不追加新行', () => {
+    let state = reduceLiveTurn(
+      startedTurn(),
+      eventRecord('tool', { id: 't1', title: '读文件', status: 'running' })
+    )
+    state = reduceLiveTurn(
+      state,
+      eventRecord('tool', { id: 't1', title: '读文件', status: 'done' })
+    )
+    expect(state?.tools).toEqual([{ id: 't1', title: '读文件', status: 'done' }])
+  })
+
+  it('title 缺省为「工具调用」，status 缺省为空串', () => {
+    const state = reduceLiveTurn(startedTurn(), eventRecord('tool', { id: 't2' }))
+    expect(state?.tools).toEqual([{ id: 't2', title: '工具调用', status: '' }])
+  })
+
+  it('缺 id 的事件不改状态', () => {
+    const state = startedTurn()
+    expect(reduceLiveTurn(state, eventRecord('tool', { title: '无 id' }))).toBe(state)
+  })
+
+  it('最多保留最后 12 条，丢最旧的', () => {
+    let state: LiveTurnState | null = startedTurn()
+    for (let i = 1; i <= 14; i += 1) {
+      state = reduceLiveTurn(state, eventRecord('tool', { id: `t${i}`, title: `工具${i}` }))
+    }
+    expect(state?.tools).toHaveLength(12)
+    expect(state?.tools[0]?.id).toBe('t3')
+    expect(state?.tools[11]?.id).toBe('t14')
+    // 被截掉的旧行再更新时按「追加」处理，排到最新，总数仍受上限约束
+    state = reduceLiveTurn(
+      state,
+      eventRecord('tool', { id: 't1', title: '工具1', status: 'done' })
+    )
+    expect(state?.tools).toHaveLength(12)
+    expect(state?.tools[11]).toEqual({ id: 't1', title: '工具1', status: 'done' })
+    expect(state?.tools[0]?.id).toBe('t4')
+  })
+})
+
+describe('reduceLiveTurn 面板记录忽略', () => {
+  it('surface 为 panel 的 status 记录原样返回', () => {
+    const state = startedTurn()
+    const record = statusRecord({ surface: 'panel', stage: 'submitted', at: 8000 })
+    expect(reduceLiveTurn(state, record)).toBe(state)
+    expect(reduceLiveTurn(null, record)).toBeNull()
+  })
+
+  it('surface 为 panel 的事件记录原样返回', () => {
+    const state = startedTurn()
+    const record = eventRecord('thought', { text: '面板思考' }, { surface: 'panel' })
+    expect(reduceLiveTurn(state, record)).toBe(state)
+  })
+
+  it('其他事件类型（text / usage / turn-end 等）不改状态', () => {
+    const state = startedTurn()
+    expect(reduceLiveTurn(state, eventRecord('text', { text: '正文' }))).toBe(state)
+    expect(reduceLiveTurn(state, eventRecord('turn-end', {}))).toBe(state)
+    expect(reduceLiveTurn(state, eventRecord('usage', { totalTokens: 10 }))).toBe(state)
+  })
+})

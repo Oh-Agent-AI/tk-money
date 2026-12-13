@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DshAcpSession, type DshSessionEvent } from '../runtime/dsh-acp-client'
+import { cleanupAgentDirs, commandFor, PREAMBLE } from './acp-agent-mock'
 
 const tempDirs: string[] = []
 
 afterEach(() => {
+  cleanupAgentDirs()
   for (const dir of tempDirs.splice(0)) {
     // Windows 上子进程退出可能滞后于 close()（尤其测试超时被中断时），给目录删除足够的重试窗口
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 })
@@ -18,21 +20,6 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir)
   return dir
 }
-
-function commandFor(script: string): {
-  executable: string
-  prefixArgs: string[]
-  resolvedPath: string
-} {
-  return { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-}
-
-const PREAMBLE = `import readline from 'node:readline'
-const rl = readline.createInterface({ input: process.stdin })
-const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
-const chunk = (text) => send({ method: 'session/update', params: { sessionId: SESSION_ID, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
-let SESSION_ID = 'sess-1'
-`
 
 describe('DshAcpSession', () => {
   it('keeps one process and one session across two prompts, and streams a tool call', async () => {

@@ -42,6 +42,13 @@ function sendAgentSessionEvent(record: unknown): void {
   mainWindow.webContents.send(IPC_CHANNELS.EVENT_AGENT_SESSION, record)
 }
 
+function sendAgentSessionStatus(record: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(IPC_CHANNELS.EVENT_AGENT_SESSION_STATUS, record)
+}
+
 // Only the app's own origin may navigate the main window. The preload re-runs
 // on every navigation, so a stray navigation to remote content would hand the
 // full `window.ade` privileged IPC surface to that page.
@@ -278,7 +285,12 @@ function registerIpcHandlers(
 
   const longRunningTimeouts: Partial<Record<string, number>> = {
     [IPC_CHANNELS.TASKS_RUN_EXECUTOR]: 660_000,
-    [IPC_CHANNELS.COORDINATOR_PREVIEW]: 210_000
+    [IPC_CHANNELS.COORDINATOR_PREVIEW]: 210_000,
+    // 会话驱动的回合超时是 180 秒，桥多给 10 秒：界面不再先于会话报超时
+    [IPC_CHANNELS.AGENT_SESSION_SEND]: 190_000,
+    // Bot 一条消息最多两个回合（理解 45 秒 + 计划 180 秒），再加常驻会话的首次启动
+    // （MiniMax Code 冷启动最慢，上限 90 秒）
+    [IPC_CHANNELS.BOT_SEND]: 330_000
   }
 
   for (const channel of forwardedChannels) {
@@ -507,6 +519,9 @@ void app.whenReady().then(() => {
     },
     onAgentSessionEvent: (record) => {
       sendAgentSessionEvent(record)
+    },
+    onAgentSessionStatus: (record) => {
+      sendAgentSessionStatus(record)
     }
   })
 

@@ -7,6 +7,7 @@ import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
 import { ChatMessageItem } from './ChatMessage'
+import { LiveTurnBlock } from './LiveTurnBlock'
 import { AgentSwitcher } from './AgentSwitcher'
 
 const NEAR_BOTTOM_THRESHOLD_PX = 80
@@ -27,6 +28,7 @@ export function ChatStream() {
   const acting = useBotStore((s) => s.acting)
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
+  const liveTurn = useBotStore((s) => s.liveTurn)
 
   const [draft, setDraft] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -34,10 +36,11 @@ export function ChatStream() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : ''
+  // 实时块每次更新（阶段变化、思考增长、工具行增减）都是新对象，跟着触发跟随滚动
   useEffect(() => {
     const el = scrollRef.current
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
-  }, [lastMessageId, loading])
+  }, [lastMessageId, loading, liveTurn])
 
   const handleScroll = (): void => {
     const el = scrollRef.current
@@ -138,11 +141,16 @@ export function ChatStream() {
                 pendingToken={status?.pendingPlanPreviewToken ?? null}
               />
             ))}
-            {waitingForModelReply && (
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pl-1 pt-0.5">
-                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                Bot 正在回复…
-              </div>
+            {/* 有会话驱动的实时回合就展示阶段 / 思考 / 工具行；还没有事件时保留原来的等待行 */}
+            {liveTurn ? (
+              <LiveTurnBlock turn={liveTurn} />
+            ) : (
+              waitingForModelReply && (
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pl-1 pt-0.5">
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  Bot 正在回复…
+                </div>
+              )
             )}
           </div>
         )}

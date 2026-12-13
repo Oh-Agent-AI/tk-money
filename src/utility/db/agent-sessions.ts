@@ -13,6 +13,8 @@ import type { AdeStore } from './store'
 //
 // 一个项目/角色可以有多个历史会话；status='active' 的那条是当前可复用的。
 // native_session_id 是 Agent 自己的会话 id（DSH 的 sessionId），用于 session/resume。
+// surface 区分会话给哪个界面用（bot / panel）：同一个项目、角色、运行时，
+// Bot 的 JSON 回合和面板的自由对话必须是两个原生会话。
 
 export function createAgentSession(
   store: AdeStore,
@@ -28,8 +30,8 @@ export function createAgentSession(
     .prepare(
       `INSERT INTO agent_sessions (
         id, project_id, agent_role, runtime_id, native_session_id,
-        model_override, effort, status, created_at, updated_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        model_override, effort, surface, status, created_at, updated_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -39,6 +41,7 @@ export function createAgentSession(
       input.nativeSessionId ?? null,
       input.modelOverride ?? null,
       input.effort ?? null,
+      input.surface ?? 'panel',
       input.status ?? 'active',
       now,
       now,
@@ -61,6 +64,14 @@ export function listAgentSessions(store: AdeStore, projectId: string): AgentSess
     )
     .all(projectId) as SqlRow[]
   return rows.map(rowToAgentSession)
+}
+
+/** 进程不会跨应用重启存活：启动时把上次留下的 active 会话记录统一关掉 */
+export function closeActiveAgentSessions(store: AdeStore): number {
+  const result = store.db
+    .prepare("UPDATE agent_sessions SET status = 'closed', updated_at = ? WHERE status = 'active'")
+    .run(nowIso())
+  return Number(result.changes)
 }
 
 export function updateAgentSession(

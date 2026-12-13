@@ -19,6 +19,8 @@ interface Entry extends ManagedDshSession {
  */
 export class DshSessionManager {
   private readonly entries = new Map<string, Entry>()
+  /** 正在创建中的会话：同一个 key 并发 acquire 共用这一次创建，不会建出两个进程 */
+  private readonly creating = new Map<string, Promise<AgentSessionHandle>>()
 
   constructor(
     private readonly idleTimeoutMs = 10 * 60_000,
@@ -38,6 +40,19 @@ export class DshSessionManager {
     if (existing) {
       this.drop(key)
     }
+    const inFlight = this.creating.get(key)
+    if (inFlight) return inFlight
+    const pending = this.createEntry(key, create).finally(() => {
+      this.creating.delete(key)
+    })
+    this.creating.set(key, pending)
+    return pending
+  }
+
+  private async createEntry(
+    key: string,
+    create: () => Promise<AgentSessionHandle>
+  ): Promise<AgentSessionHandle> {
     const session = await create()
     const entry: Entry = {
       key,

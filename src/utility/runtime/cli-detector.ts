@@ -595,7 +595,7 @@ function parseMmxAuthStatus(probe: ProbeOutput): {
   return { authStatus: 'unknown', detail: null }
 }
 
-interface RuntimeStaticMeta {
+export interface RuntimeStaticMeta {
   id: Exclude<RuntimeProviderId, 'local_builtin'>
   label: string
   category: 'brain' | 'media'
@@ -815,9 +815,135 @@ function buildLocalBuiltinRuntimeInfo(): RuntimeInfo {
   }
 }
 
-export async function detectInstalledRuntimes(): Promise<RuntimeInfo[]> {
-  const cliResults = await Promise.all(CLI_RUNTIME_META.map((meta) => probeSingleRuntime(meta)))
-  return [...cliResults, buildLocalBuiltinRuntimeInfo()]
+// ==================== 探测结果缓存与在途去重 ====================
+//
+// 每轮探测会对全部 CLI 并发跑 --version（agy / DSH 桌面版冷启动要数秒），之前
+// 每次调用都全量冷启动一遍。现在：
+// - 结果缓存 10 分钟，有效期内直接返回缓存，不再拉起任何 CLI；
+// - 探测进行中又有调用进来时，共用同一个在途 Promise（force: true 也共用，
+//   因为它刚起步不久），不重复探测；
+// - force: true 跳过未过期的缓存重新探测；
+// - 一轮内同时在跑的探测不超过 concurrency 个（默认 2），避免 8 个 CLI 同时冷启动；
+// - lastRealRun 来自 cli-runner 的真实调用登记，探测之后随时可能有新的真实调用，
+//   所以缓存里不存这个字段，每次返回（含缓存命中）都按当前登记表重新填。
+
+export interface DetectRuntimesOptions {
+  /** 跳过未过期的缓存，强制重新探测 */
+  force?: boolean
+}
+
+export interface RuntimeDetectorDeps {
+  /** 单个运行时的探测（真实实现是 probeSingleRuntime，测试注入替身） */
+  probe: (meta: RuntimeStaticMeta) => Promise<RuntimeInfo>
+  /** 待探测的运行时静态元信息（真实实现是 CLI_RUNTIME_META） */
+  metas: readonly RuntimeStaticMeta[]
+  /** 时钟，默认 Date.now（测试注入以控制缓存过期） */
+  now?: () => number
+  /** 缓存有效期，默认 10 分钟 */
+  ttlMs?: number
+  /** 一轮探测的并发上限，默认 2 */
+  concurrency?: number
+  /** lastRealRun 的现填来源，默认读 cli-runner 的真实调用登记 */
+  lastRealRun?: (id: RuntimeProviderId) => RuntimeInfo['lastRealRun']
+}
+
+const DEFAULT_DETECT_TTL_MS = 10 * 60_000
+const DEFAULT_DETECT_CONCURRENCY = 2
+
+export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
+  detect(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]>
+} {
+  const now = deps.now ?? Date.now
+  const ttlMs = deps.ttlMs ?? DEFAULT_DETECT_TTL_MS
+  const concurrency = Math.max(1, deps.concurrency ?? DEFAULT_DETECT_CONCURRENCY)
+  const fillLastRealRun = deps.lastRealRun ?? lastRealRunFor
+
+  let cache: { at: number; runtimes: RuntimeInfo[] } | null = null
+  let inFlight: Promise<RuntimeInfo[]> | null = null
+
+  // 返回值永远是新建的副本（含 lastRealRun 现填），调用方改动不会污染缓存
+  const decorate = (runtimes: readonly RuntimeInfo[]): RuntimeInfo[] =>
+    runtimes.map((info) => ({ ...info, lastRealRun: fillLastRealRun(info.id) }))
+
+  function startRound(): Promise<RuntimeInfo[]> {
+    let hadProbeError = false
+    const results = new Array<RuntimeInfo>(deps.metas.length)
+    let nextIndex = 0
+
+    // 单项探测抛错不让整轮失败：降级成 available: false 的条目（旧实现会让
+    // Promise.all 整体 reject）；这轮结果不写缓存，下一次调用重新探测，
+    // 避免把瞬时故障冻住一个 TTL。
+    const runOne = async (meta: RuntimeStaticMeta, index: number): Promise<void> => {
+      try {
+        results[index] = await deps.probe(meta)
+      } catch (err) {
+        hadProbeError = true
+        const reason = err instanceof Error ? err.message : String(err)
+        results[index] = {
+          id: meta.id,
+          label: meta.label,
+          category: meta.category,
+          available: false,
+          version: null,
+          resolvedPath: null,
+          supportsNativeVideo: meta.supportsNativeVideo,
+          supportsStructuredSchema: meta.supportsStructuredSchema,
+          supportsMediaGen: meta.supportsMediaGen,
+          supportsCancel: meta.supportsCancel,
+          authStatus: 'unknown',
+          note: `探测失败：${reason}`,
+          lastRealRun: null
+        }
+      }
+    }
+
+    // 动态认领下一个下标的 worker：既限并发，又保证结果顺序与 metas 一致
+    const worker = async (): Promise<void> => {
+      while (nextIndex < deps.metas.length) {
+        const index = nextIndex++
+        await runOne(deps.metas[index]!, index)
+      }
+    }
+
+    return Promise.all(
+      Array.from({ length: Math.min(concurrency, deps.metas.length) }, () => worker())
+    )
+      .then(() => {
+        const runtimes = [...results]
+        if (!hadProbeError) {
+          cache = { at: now(), runtimes }
+        }
+        return runtimes
+      })
+      // 整轮失败（理论上不会发生，runOne 已兜底）也不写缓存，并清掉在途标记
+      .finally(() => {
+        inFlight = null
+      })
+  }
+
+  function detect(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]> {
+    const cached = cache
+    if (options?.force !== true && cached && now() - cached.at < ttlMs) {
+      return Promise.resolve(decorate(cached.runtimes))
+    }
+    // 在途去重：探测进行中的后续调用（含 force: true）共用同一轮结果
+    if (!inFlight) {
+      inFlight = startRound()
+    }
+    return inFlight.then(decorate)
+  }
+
+  return { detect }
+}
+
+const runtimeDetector = createRuntimeDetector({
+  probe: probeSingleRuntime,
+  metas: CLI_RUNTIME_META
+})
+
+export async function detectInstalledRuntimes(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]> {
+  const cliRuntimes = await runtimeDetector.detect(options)
+  return [...cliRuntimes, buildLocalBuiltinRuntimeInfo()]
 }
 
 export interface TestRuntimeConnectivityOptions {

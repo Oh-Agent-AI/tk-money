@@ -2,15 +2,26 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
-import { resolveCliCommand, type ResolvedCommand } from './cli-detector'
+import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
+import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
+import type {
+  AgentDriverEvent,
+  AgentDriverStage,
+  DshPermissionDecision,
+  DshPermissionOption,
+  DshPermissionRequest
+} from '../agent-session/driver-events'
+import type { AgentPromptOptions, AgentPromptResult } from '../agent-session/session-handle'
 import { createAbortError, killProcessTree } from './run-controller'
 
 /**
- * DSH 的 ACP（Agent Client Protocol）会话。
+ * ACP（Agent Client Protocol）会话驱动，按 runtimeId 覆盖多个运行时：
+ * DSH（`--profile acp`）和 MiniMax Code（`mcode acp`），启动方式见 ACP_LAUNCH_PROFILES。
  *
  * 为什么要常驻：DSH 没有「一次 prompt 出结构化结果」的 headless 入口，
  * 而聊天的语义是多轮。Orca 的做法是 `dsh --profile acp` + JSON-RPC over stdio，
  * 一个 session 反复 `session/prompt`，事件通过 `session/update` 流式返回。
+ * 握手和事件形状是通用 ACP，MiniMax Code 实测一致（2026-12-13）。
  *
  * 本文件同时提供：
  * - `DshAcpSession`：长连接、多轮、事件回调、权限回调；
@@ -18,11 +29,58 @@ import { createAbortError, killProcessTree } from './run-controller'
  *
  * 客户端能力按 Orca 的聊天主路径设置：fs=false、terminal=false，
  * 只桥接权限请求，不代理文件系统/终端。未知请求回 -32601。
+ * 运行时差异收敛在三处：启动参数、模型取值（DSH 的 provider/model vs 原样下发）、强度选项 id。
  */
 
 const ACP_PROTOCOL_VERSION = 1
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const DEFAULT_START_TIMEOUT_MS = 30_000
+
+/** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
+export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode'
+
+interface AcpLaunchProfile {
+  /** 启动解析用哪个运行时 id（resolveCliCommand 的入参） */
+  resolveId: RuntimeProviderId
+  /** spawn 时附加在解析结果后面的 Agent 入口参数 */
+  extraArgs: string[]
+  /** 报错文案里的显示名 */
+  label: string
+  /** 解析不到命令时的报错文案，按运行时写 */
+  missingMessage: string
+  /** 从拉起进程到拿到 sessionId 的总时限（握手 + 开会话 + 下发配置） */
+  startTimeoutMs: number
+}
+
+/**
+ * ACP 启动描述表：每种运行时给出「解析哪个 CLI、附加什么参数」。
+ * 两条路径都必须经过 toSpawnableCommand（G9），npm 安装的脚本型 CLI 才不会弹命令行窗口。
+ */
+export const ACP_LAUNCH_PROFILES: Record<DshAcpRuntimeId, AcpLaunchProfile> = {
+  cli_dsh: {
+    resolveId: 'cli_dsh',
+    extraArgs: ['--profile', 'acp'],
+    label: 'DSH',
+    missingMessage: 'DeepSeek Harness CLI (dsh) is not installed or could not be resolved',
+    startTimeoutMs: DEFAULT_START_TIMEOUT_MS
+  },
+  cli_mcode: {
+    resolveId: 'cli_mcode',
+    extraArgs: ['acp'],
+    label: 'MiniMax Code',
+    missingMessage: 'MiniMax Code CLI (mcode) is not installed or could not be resolved',
+    // 冷启动慢：2026-12-13 实测握手 10.3 秒 + 开会话 18.1 秒（机器满载），默认的 30 秒贴着边
+    startTimeoutMs: 90_000
+  }
+}
+
+/** 通用（非 DSH）运行时的强度选项 id，按顺序取第一个被会话宣告的 */
+const GENERIC_EFFORT_OPTION_IDS = [
+  'reasoning_effort',
+  'reasoningEffort',
+  'effort',
+  'thinkingEffort'
+] as const
 
 interface JsonRpcMessage {
   jsonrpc?: string
@@ -53,44 +111,19 @@ interface FlatAcpOption {
   group: string | null
 }
 
-export interface DshPermissionOption {
-  optionId: string
-  name: string
-  kind?: string
-}
+// 事件与权限请求的类型已移到 agent-session/driver-events.ts，供 app-server 驱动共用；
+// 这里的旧名字保留为别名，现有调用方不用改。
+export type {
+  DshPermissionDecision,
+  DshPermissionOption,
+  DshPermissionRequest
+} from '../agent-session/driver-events'
 
-export interface DshPermissionRequest {
-  requestId: number | string
-  sessionId: string
-  title: string
-  toolCallId?: string
-  options: DshPermissionOption[]
-}
-
-export type DshPermissionDecision =
-  | { decision: 'allow'; optionId: string }
-  | { decision: 'deny' }
-  | null
-
-export type DshSessionEvent =
-  | { type: 'text'; text: string }
-  | { type: 'thought'; text: string }
-  | {
-      type: 'tool'
-      id: string
-      title?: string
-      status?: string
-      kind?: string
-      input?: unknown
-      output?: unknown
-    }
-  | { type: 'plan'; text: string }
-  | { type: 'usage'; usage: Record<string, unknown> }
-  | { type: 'permission'; request: DshPermissionRequest }
-  | { type: 'turn-end'; stopReason: string }
-  | { type: 'closed'; error?: string }
+export type DshSessionEvent = AgentDriverEvent
 
 export interface DshAcpSessionOptions {
+  /** 哪个 ACP 运行时（决定启动参数与模型/强度下发方式）；默认 cli_dsh */
+  runtimeId?: DshAcpRuntimeId
   workDir: string
   modelOverride?: string | null
   effort?: string | null
@@ -111,15 +144,10 @@ export interface DshAcpSessionStart {
   modelUsed: string | null
 }
 
-export interface DshAcpPromptOptions {
-  timeoutMs?: number
-  signal?: AbortSignal
-}
+/** 一回合的选项；outputSchema 对 ACP 不支持，原样忽略 */
+export type DshAcpPromptOptions = AgentPromptOptions
 
-export interface DshAcpPromptResult {
-  stopReason: string
-  text: string
-}
+export type DshAcpPromptResult = AgentPromptResult
 
 export interface DshAcpRunOptions {
   prompt: string
@@ -255,6 +283,38 @@ function effortOptionOf(configOptions: AcpConfigOption[]): AcpConfigOption | nul
   )
 }
 
+/** 通用运行时的模型选项：configOptions 里 id 为 'model' 的那个（mcode 的宣告方式） */
+function genericModelOptionOf(configOptions: AcpConfigOption[]): AcpConfigOption | null {
+  return configOptions.find((option) => option.id === 'model') ?? null
+}
+
+/** 通用运行时的强度选项：按 GENERIC_EFFORT_OPTION_IDS 的顺序取第一个被宣告的 */
+function genericEffortOptionOf(configOptions: AcpConfigOption[]): AcpConfigOption | null {
+  for (const id of GENERIC_EFFORT_OPTION_IDS) {
+    const found = configOptions.find((option) => option.id === id)
+    if (found) return found
+  }
+  return null
+}
+
+/** session/prompt 结果里的 usage → AgentTurnUsage；mcode 用 cachedReadTokens 表示缓存命中 */
+function turnUsageOf(raw: unknown): AgentTurnUsage | null {
+  const rec = asRecord(raw)
+  if (!rec) return null
+  const pick = (key: string): number | undefined =>
+    typeof rec[key] === 'number' ? (rec[key] as number) : undefined
+  const inputTokens = pick('inputTokens')
+  const cachedInputTokens = pick('cachedReadTokens')
+  const outputTokens = pick('outputTokens')
+  const totalTokens = pick('totalTokens')
+  const usage: AgentTurnUsage = {}
+  if (inputTokens !== undefined) usage.inputTokens = inputTokens
+  if (cachedInputTokens !== undefined) usage.cachedInputTokens = cachedInputTokens
+  if (outputTokens !== undefined) usage.outputTokens = outputTokens
+  if (totalTokens !== undefined) usage.totalTokens = totalTokens
+  return Object.keys(usage).length > 0 ? usage : null
+}
+
 function readPermissionRequest(
   params: unknown,
   requestId: number | string
@@ -293,6 +353,7 @@ function readPermissionRequest(
 
 export class DshAcpSession {
   private readonly log: (line: string) => void
+  private readonly runtimeId: DshAcpRuntimeId
   private child: ChildProcessWithoutNullStreams | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
@@ -308,8 +369,15 @@ export class DshAcpSession {
   private modelUsedValue: string | null = null
   private runningPrompt: Promise<DshAcpPromptResult> | null = null
   private cancelPrompt: (() => void) | null = null
+  /** 本回合传入的 onEvent；回合结束恢复为 null */
+  private turnListener: ((event: DshSessionEvent) => void) | null = null
+  /** 阶段提示每回合各只发一次，回合开始时复位 */
+  private emittedThinking = false
+  private emittedWriting = false
+  readonly capabilities = { streams: true, structuredOutput: false } as const
 
   constructor(private readonly opts: DshAcpSessionOptions) {
+    this.runtimeId = opts.runtimeId ?? 'cli_dsh'
     mkdirSync(dirname(opts.logPath), { recursive: true })
     this.log = (line: string): void => {
       try {
@@ -333,11 +401,26 @@ export class DshAcpSession {
   }
 
   private emit(event: DshSessionEvent): void {
-    try {
-      this.opts.onEvent?.(event)
-    } catch {
-      // 事件消费者失败不能打断会话
+    // 构造时的 onEvent 与本回合传入的 onEvent 并存；消费者抛错不能打断会话
+    for (const listener of [this.opts.onEvent, this.turnListener]) {
+      try {
+        listener?.(event)
+      } catch {
+        // 事件消费者失败不能打断会话
+      }
     }
+  }
+
+  /** 回合阶段提示：首个思考 → thinking，首个正文/工具 → writing；每回合各自重新判断 */
+  private markStage(stage: AgentDriverStage): void {
+    if (stage === 'thinking') {
+      if (this.emittedThinking) return
+      this.emittedThinking = true
+    } else {
+      if (this.emittedWriting) return
+      this.emittedWriting = true
+    }
+    this.emit({ type: 'status', stage })
   }
 
   private fail(error: Error): void {
@@ -428,6 +511,7 @@ export class DshAcpSession {
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
       const content = asRecord(update.content)
       if (content?.type === 'text' && typeof content.text === 'string') {
+        this.markStage(kind === 'agent_thought_chunk' ? 'thinking' : 'writing')
         this.emit({
           type: kind === 'agent_thought_chunk' ? 'thought' : 'text',
           text: content.text
@@ -438,6 +522,8 @@ export class DshAcpSession {
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const id = typeof update.toolCallId === 'string' ? update.toolCallId : ''
       if (!id) return
+      // tool_call_update 是同一调用的状态刷新，不推进阶段
+      if (kind === 'tool_call') this.markStage('writing')
       this.emit({
         type: 'tool',
         id,
@@ -515,16 +601,19 @@ export class DshAcpSession {
     if (this.started) {
       return { sessionId: this.sessionIdValue, modelUsed: this.modelUsedValue }
     }
-    const resolved = this.opts.commandOverride ?? resolveCliCommand('cli_dsh')
+    const profile = ACP_LAUNCH_PROFILES[this.runtimeId]
+    // G9：启动解析统一经过防弹窗包装；测试注入的 commandOverride 直接使用
+    const resolved =
+      this.opts.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(profile.resolveId)))
     if (!resolved) {
-      throw new Error('DeepSeek Harness CLI (dsh) is not installed or could not be resolved')
+      throw new Error(profile.missingMessage)
     }
 
     this.log(
-      `[${new Date().toISOString()}] [start] runtime=cli_dsh transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.runtimeId} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
     )
 
-    this.child = spawn(resolved.executable, [...resolved.prefixArgs, '--profile', 'acp'], {
+    this.child = spawn(resolved.executable, [...resolved.prefixArgs, ...profile.extraArgs], {
       cwd: this.opts.workDir,
       shell: false,
       windowsHide: true,
@@ -551,15 +640,15 @@ export class DshAcpSession {
       const detail = this.stderrTail.trim().split(/\r?\n/).slice(-3).join(' / ')
       this.fail(
         new Error(
-          `DSH ACP closed early (code=${code ?? 'null'} signal=${signal ?? 'null'})${detail ? `: ${detail}` : ''}`
+          `${profile.label} ACP closed early (code=${code ?? 'null'} signal=${signal ?? 'null'})${detail ? `: ${detail}` : ''}`
         )
       )
     })
 
     const timer = setTimeout(() => {
-      this.fail(new Error(`DSH ACP start timed out after ${DEFAULT_START_TIMEOUT_MS}ms`))
+      this.fail(new Error(`${profile.label} ACP start timed out after ${profile.startTimeoutMs}ms`))
       this.killChild()
-    }, DEFAULT_START_TIMEOUT_MS)
+    }, profile.startTimeoutMs)
     timer.unref()
 
     try {
@@ -600,42 +689,88 @@ export class DshAcpSession {
         : []
 
       const requestedModel = this.opts.modelOverride?.trim()
-      const modelOption = modelOptionOf(configOptions)
       if (requestedModel) {
-        const resolvedModel = resolveDshModelValue(requestedModel, modelOption)
-        if (modelOption) {
-          await this.request('session/set_config_option', {
-            sessionId,
-            configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
-            value: resolvedModel.value
-          })
-        } else {
-          const models = asRecord(session?.models)
-          if (Array.isArray(models?.availableModels)) {
-            await this.request('session/set_model', { sessionId, modelId: resolvedModel.value })
+        if (this.runtimeId === 'cli_dsh') {
+          // DSH 专属：把用户填的模型解析成 provider/model tuple
+          const modelOption = modelOptionOf(configOptions)
+          const resolvedModel = resolveDshModelValue(requestedModel, modelOption)
+          if (modelOption) {
+            await this.request('session/set_config_option', {
+              sessionId,
+              configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
+              value: resolvedModel.value
+            })
           } else {
+            const models = asRecord(session?.models)
+            if (Array.isArray(models?.availableModels)) {
+              await this.request('session/set_model', { sessionId, modelId: resolvedModel.value })
+            } else {
+              this.log(
+                `[${new Date().toISOString()}] [model] session did not advertise models; keeping CLI default (requested ${requestedModel})\n`
+              )
+            }
+          }
+          this.modelUsedValue = resolvedModel.label
+        } else {
+          // 通用规则：模型值原样下发，不走 DSH 的 provider/model 解析
+          const modelOption = genericModelOptionOf(configOptions)
+          if (modelOption) {
+            await this.request('session/set_config_option', {
+              sessionId,
+              configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
+              value: requestedModel
+            })
+          } else {
+            // Agent 常常在会话打开或跑过一次之后才宣告选项：没宣告就跳过，不失败
             this.log(
-              `[${new Date().toISOString()}] [model] session did not advertise models; keeping CLI default (requested ${requestedModel})\n`
+              `[${new Date().toISOString()}] [model] session did not advertise a model option; keeping CLI default (requested ${requestedModel})\n`
             )
           }
+          this.modelUsedValue = requestedModel
         }
-        this.modelUsedValue = resolvedModel.label
       }
 
       const requestedEffort = this.opts.effort?.trim()
       if (requestedEffort) {
-        const effortOption = effortOptionOf(configOptions)
-        const offered = effortOption ? flattenOptions(effortOption.options) : []
-        if (effortOption && offered.some((option) => option.value === requestedEffort)) {
-          await this.request('session/set_config_option', {
-            sessionId,
-            configId: typeof effortOption.id === 'string' ? effortOption.id : 'reasoning_effort',
-            value: requestedEffort
-          })
+        if (this.runtimeId === 'cli_dsh') {
+          const effortOption = effortOptionOf(configOptions)
+          const offered = effortOption ? flattenOptions(effortOption.options) : []
+          if (effortOption && offered.some((option) => option.value === requestedEffort)) {
+            await this.request('session/set_config_option', {
+              sessionId,
+              configId: typeof effortOption.id === 'string' ? effortOption.id : 'reasoning_effort',
+              value: requestedEffort
+            })
+          } else {
+            this.log(
+              `[${new Date().toISOString()}] [effort] ${requestedEffort} not offered${offered.length > 0 ? ` (offered: ${offered.map((option) => option.value).join(', ')})` : ''}; using default\n`
+            )
+          }
         } else {
-          this.log(
-            `[${new Date().toISOString()}] [effort] ${requestedEffort} not offered${offered.length > 0 ? ` (offered: ${offered.map((option) => option.value).join(', ')})` : ''}; using default\n`
-          )
+          // 通用规则：按顺序找第一个被宣告的强度选项；列出了取值就只在取值里下发
+          const effortOption = genericEffortOptionOf(configOptions)
+          if (!effortOption) {
+            this.log(
+              `[${new Date().toISOString()}] [effort] session did not advertise an effort option; keeping CLI default (requested ${requestedEffort})\n`
+            )
+          } else {
+            const offered = flattenOptions(effortOption.options)
+            if (
+              offered.length === 0 ||
+              offered.some((option) => option.value === requestedEffort)
+            ) {
+              await this.request('session/set_config_option', {
+                sessionId,
+                configId:
+                  typeof effortOption.id === 'string' ? effortOption.id : 'reasoning_effort',
+                value: requestedEffort
+              })
+            } else {
+              this.log(
+                `[${new Date().toISOString()}] [effort] ${requestedEffort} not offered (offered: ${offered.map((option) => option.value).join(', ')}); using default\n`
+              )
+            }
+          }
         }
       }
 
@@ -646,6 +781,7 @@ export class DshAcpSession {
     }
   }
 
+  /** 一回合；options.onEvent 与构造时的 onEvent 并存，outputSchema 忽略 */
   async prompt(text: string, options: DshAcpPromptOptions = {}): Promise<DshAcpPromptResult> {
     if (!this.started) {
       throw new Error('DSH ACP session has not started')
@@ -669,13 +805,14 @@ export class DshAcpSession {
   ): Promise<DshAcpPromptResult> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
     const chunks: string[] = []
-    const previousOnEvent = this.opts.onEvent
-    // prompt 的返回文本：复用事件回调，同时供一次性包装使用
-    const capture = (event: DshSessionEvent): void => {
+    // 阶段提示每个回合各自重新判断
+    this.emittedThinking = false
+    this.emittedWriting = false
+    // prompt 的返回文本：本回合监听器一边攒正文，一边转发给按回合传入的 onEvent
+    this.turnListener = (event: DshSessionEvent): void => {
       if (event.type === 'text') chunks.push(event.text)
-      previousOnEvent?.(event)
+      options.onEvent?.(event)
     }
-    this.opts.onEvent = capture
 
     const controller = new AbortController()
     this.cancelPrompt = () => controller.abort(createAbortError('DSH ACP prompt cancelled'))
@@ -688,12 +825,15 @@ export class DshAcpSession {
     timer.unref()
 
     try {
+      const promptRequest = this.request('session/prompt', {
+        sessionId: this.sessionIdValue,
+        prompt: [{ type: 'text', text }]
+      })
+      // 请求已发出：先报「已提交」，首个思考/正文块再推进阶段
+      this.emit({ type: 'status', stage: 'submitted' })
       const promptResult = asRecord(
         await Promise.race([
-          this.request('session/prompt', {
-            sessionId: this.sessionIdValue,
-            prompt: [{ type: 'text', text }]
-          }),
+          promptRequest,
           new Promise<never>((_, reject) => {
             controller.signal.addEventListener(
               'abort',
@@ -708,7 +848,11 @@ export class DshAcpSession {
       if (stopReason === 'cancelled') {
         throw createAbortError('DSH ACP turn cancelled')
       }
-      const result: DshAcpPromptResult = { stopReason, text: chunks.join('') }
+      const result: DshAcpPromptResult = {
+        stopReason,
+        text: chunks.join(''),
+        usage: turnUsageOf(promptResult?.usage)
+      }
       this.log(
         `\n[${new Date().toISOString()}] [turn-end] stop=${stopReason || 'unknown'} chars=${result.text.length}\n`
       )
@@ -717,7 +861,7 @@ export class DshAcpSession {
     } finally {
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', onAbort)
-      this.opts.onEvent = previousOnEvent
+      this.turnListener = null
     }
   }
 
@@ -775,7 +919,7 @@ export class DshAcpSession {
       entry.reject(new Error('DSH ACP session closed'))
     }
     this.pending.clear()
-    this.log(`\n[${new Date().toISOString()}] [closed] runtime=cli_dsh\n`)
+    this.log(`\n[${new Date().toISOString()}] [closed] runtime=${this.runtimeId}\n`)
   }
 }
 

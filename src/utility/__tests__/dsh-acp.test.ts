@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolveDshModelValue, runDshAcp } from '../runtime/dsh-acp-client'
+import { cleanupAgentDirs, commandFor, makeAgentScript, PREAMBLE } from './acp-agent-mock'
 
 const MODEL_OPTION = {
   id: 'model',
@@ -39,6 +40,7 @@ const EFFORT_OPTION = {
 const tempDirs: string[] = []
 
 afterEach(() => {
+  cleanupAgentDirs()
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -49,26 +51,6 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir)
   return dir
 }
-
-function makeAgentScript(body: string): string {
-  const script = join(makeTempDir('dsh-acp-'), 'agent.mjs')
-  writeFileSync(script, body, 'utf-8')
-  return script
-}
-
-function commandFor(script: string): {
-  executable: string
-  prefixArgs: string[]
-  resolvedPath: string
-} {
-  return { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
-}
-
-const PREAMBLE = `import readline from 'node:readline'
-const rl = readline.createInterface({ input: process.stdin })
-const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
-const chunk = (text, sessionId = 'sess-1') => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
-`
 
 describe('resolveDshModelValue', () => {
   it('accepts a tuple as-is and converts provider/model', () => {

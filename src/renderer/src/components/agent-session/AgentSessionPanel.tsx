@@ -14,10 +14,12 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
+  AgentSessionStage,
   RuntimeProviderId
 } from '@shared/contracts'
 import { getAgentModelChoices } from '@shared/agent-model-catalog'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { stageText } from '@renderer/store/live-turn'
 
 /** 与 utility 侧 AGENT_SESSION_RUNTIMES 对应的 UI 目录 */
 const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
@@ -27,6 +29,11 @@ const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
 }> = [
   { id: 'cli_dsh', label: 'DSH', hint: 'DSH 账号模型；留空会走需要 API Key 的默认路由' },
   {
+    id: 'cli_codex',
+    label: 'Codex',
+    hint: 'Codex 常驻线程；不出思考文字，回合里显示阶段进度'
+  },
+  {
     id: 'cli_zcode',
     label: 'ZCode',
     hint: 'ZCode headless 不接受模型参数；模型请在 ZCode 内切换，会话经 --resume 续接'
@@ -34,7 +41,7 @@ const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
   {
     id: 'cli_mcode',
     label: 'mcode',
-    hint: 'MiniMax Code（mcode exec --session）；模型留空走账号默认'
+    hint: 'MiniMax Code 常驻进程（mcode acp）；模型留空走账号默认'
   }
 ]
 
@@ -51,6 +58,7 @@ interface PermissionPayload {
 }
 
 type TimelineItem =
+  | { key: string; kind: 'user'; text: string }
   | { key: string; kind: 'text'; text: string }
   | { key: string; kind: 'thought'; text: string }
   | {
@@ -85,6 +93,16 @@ function appendItem(items: TimelineItem[], next: TimelineItem): TimelineItem[] {
 function applyEvent(items: TimelineItem[], event: AgentSessionEvent): TimelineItem[] {
   const payload = event.payload as Record<string, unknown>
   switch (event.type) {
+    // 用户自己发的话：会话服务在每回合开始前落一条，面板重开后还能看到问过什么
+    case 'user':
+      return [
+        ...items,
+        {
+          key: `e${event.seq}`,
+          kind: 'user',
+          text: typeof payload.text === 'string' ? payload.text : ''
+        }
+      ]
     case 'text':
       return appendItem(items, {
         key: `e${event.seq}`,
@@ -142,6 +160,35 @@ function applyEvent(items: TimelineItem[], event: AgentSessionEvent): TimelineIt
   }
 }
 
+/** 面板回合的阶段行：阶段文案 + 已用秒数。Codex 不出思考文字，阶段是它唯一的进度提示 */
+function PanelTurnStage({
+  stage,
+  startedAt
+}: {
+  stage: AgentSessionStage | null
+  startedAt: number
+}) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const elapsedSeconds = Math.max(0, Math.floor((now - startedAt) / 1000))
+  return (
+    <div
+      data-testid="panel-turn-stage"
+      data-stage={stage ?? ''}
+      className="flex items-center gap-1.5 text-[11px] text-slate-500"
+    >
+      <Loader2 className="w-3 h-3 animate-spin" />
+      <span>{stage ? stageText(stage, null) : 'Agent 正在处理…'}</span>
+      <span className="font-mono text-[10px] text-slate-600">{elapsedSeconds}s</span>
+    </div>
+  )
+}
+
 export function AgentSessionPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>('cli_dsh')
@@ -153,6 +200,9 @@ export function AgentSessionPanel() {
   const [loading, setLoading] = useState(false)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** 发送在途时驱动报告的阶段；回合结束清空 */
+  const [turnStage, setTurnStage] = useState<AgentSessionStage | null>(null)
+  const turnStartedAtRef = useRef(0)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const sessionRef = useRef<AgentSession | null>(null)
   sessionRef.current = session
@@ -184,7 +234,10 @@ export function AgentSessionPanel() {
     void (async () => {
       try {
         const sessions = await window.ade.agentSession.list(selectedProjectId)
-        const active = sessions.find((candidate) => candidate.status === 'active')
+        // 项目 Bot 的对话回合也记在这张表里（surface = bot），面板只恢复自己的会话
+        const active = sessions.find(
+          (candidate) => candidate.status === 'active' && candidate.surface === 'panel'
+        )
         if (!cancelled && active) await loadSession(active)
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
@@ -204,6 +257,14 @@ export function AgentSessionPanel() {
     })
   }, [scrollToBottom])
 
+  // 订阅阶段变化（已提交 / 思考中 / 输出中）；只认当前面板会话的
+  useEffect(() => {
+    return window.ade.agentSession.onStatus((record) => {
+      if (record.sessionId !== sessionRef.current?.id || record.surface !== 'panel') return
+      setTurnStage(record.stage)
+    })
+  }, [])
+
   const handleOpen = async (): Promise<void> => {
     if (!selectedProjectId || loading) return
     setLoading(true)
@@ -213,6 +274,7 @@ export function AgentSessionPanel() {
         projectId: selectedProjectId,
         agentRole: 'coordinator',
         runtimeId,
+        surface: 'panel',
         // zcode headless 不接受模型参数；传空由 CLI 自己的会话配置决定
         modelOverride: runtimeId === 'cli_zcode' ? null : model || null
       })
@@ -230,12 +292,15 @@ export function AgentSessionPanel() {
     setDraft('')
     setSending(true)
     setError(null)
+    setTurnStage(null)
+    turnStartedAtRef.current = Date.now()
     try {
       await window.ade.agentSession.send(session.id, text)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setSending(false)
+      setTurnStage(null)
     }
   }
 
@@ -277,7 +342,7 @@ export function AgentSessionPanel() {
         <div className="flex items-center gap-2 min-w-0">
           <Bot className="w-4 h-4 text-indigo-400 shrink-0" />
           <span className="text-sm font-semibold text-slate-100">Agent 会话</span>
-          <span className="text-[11px] text-slate-500">常驻会话 · DSH/zcode/mcode</span>
+          <span className="text-[11px] text-slate-500">常驻会话 · DSH/Codex/mcode/zcode</span>
         </div>
         <div className="flex items-center gap-2">
           <select
@@ -285,7 +350,7 @@ export function AgentSessionPanel() {
             onChange={(event) => setRuntimeId(event.target.value as RuntimeProviderId)}
             disabled={Boolean(session) || loading}
             className="rounded-lg bg-slate-900 border border-slate-800 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
-            title="会话引擎：DSH 走 ACP 常驻进程；zcode/mcode 每条消息一个进程，用各自会话 id 续接"
+            title="会话引擎：DSH、Codex、mcode 是常驻进程；zcode 每条消息一个进程，用会话 id 续接"
           >
             {AGENT_SESSION_RUNTIME_OPTIONS.map((option) => (
               <option key={option.id} value={option.id}>
@@ -329,8 +394,9 @@ export function AgentSessionPanel() {
             <div className="mt-10 rounded-xl border border-slate-800 bg-slate-900/40 p-5 space-y-3">
               <div className="text-sm font-medium text-slate-200">开始一个常驻 Agent 会话</div>
               <p className="text-xs text-slate-400 leading-relaxed">
-                顶部可选择会话引擎：DSH（ACP 常驻进程，流式文本/思考/工具事件 + 权限审批卡），
-                或 ZCode / mcode（每条消息一个进程，用各自会话 id 续接上下文，无流式与权限卡）。
+                顶部可选择会话引擎：DSH、Codex、mcode 都是常驻进程（同一条会话里连续对话，不重复启动），
+                DSH 和 mcode 流式给出文本、思考与工具事件，Codex 只给出阶段进度；DSH 另有权限审批卡。
+                ZCode 每条消息一个进程，用会话 id 续接上下文，无流式与权限卡。
                 结束应用后再次打开会尝试恢复同一个会话。
               </p>
               <button
@@ -346,6 +412,15 @@ export function AgentSessionPanel() {
           )}
 
           {items.map((item) => {
+            if (item.kind === 'user') {
+              return (
+                <div key={item.key} className="flex justify-end">
+                  <div className="max-w-[85%] rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-sm leading-relaxed whitespace-pre-wrap text-slate-100">
+                    {item.text}
+                  </div>
+                </div>
+              )
+            }
             if (item.kind === 'text') {
               return (
                 <div
@@ -451,10 +526,7 @@ export function AgentSessionPanel() {
           })}
 
           {sending && session && (
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-              <Loader2 className="w-3 h-3 animate-spin" />
-              Agent 正在处理…
-            </div>
+            <PanelTurnStage stage={turnStage} startedAt={turnStartedAtRef.current} />
           )}
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200 flex items-start gap-1.5">

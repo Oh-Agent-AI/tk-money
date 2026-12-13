@@ -17,9 +17,11 @@ import type {
   Task,
   TaskType
 } from '../../shared/contracts'
+import { isSessionDriverRuntime } from '../agent-session/driver-factory'
+import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { isExecutorSupported } from '../executor/task-executor'
-import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 
 export interface CoordinatorPlanResult {
   reply: string
@@ -559,7 +561,9 @@ export async function previewPlanWithRuntime(
   prompt: string,
   scope?: PlanScope,
   dataDir?: string,
-  cliRunnerOverride?: typeof runStructuredCli
+  cliRunnerOverride?: typeof runStructuredCli,
+  /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
+  sessions?: BotTurnSessionPort
 ): Promise<PlanPreview> {
   const binding = store.getRuntimeBinding('coordinator', projectId)
   // 计划只由主 Agent 制定（spec-项目Bot §6.1）：规则计划器不单独给 CEO，只作为参考基线交给 Agent
@@ -648,16 +652,31 @@ export async function previewPlanWithRuntime(
   ].join('\n')
 
   try {
-    const cliRes = await cliRunner({
-      runtimeId: binding.runtimeId,
-      prompt: plannerPrompt,
-      jsonSchema: COORDINATOR_PLAN_JSON_SCHEMA,
-      zodSchema: CoordinatorPlanCliSchema,
-      workDir: runWorkDir,
-      modelOverride: binding.modelOverride,
-      effort: binding.effort ?? null,
-      logPath
-    })
+    // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
+    // 超时沿用一次性调用的默认 180 秒，其余情况照旧 runStructuredCli
+    const cliRes =
+      sessions && !cliRunnerOverride && isSessionDriverRuntime(binding.runtimeId)
+        ? await runBotTurn({
+            store,
+            sessions,
+            projectId,
+            binding,
+            prompt: plannerPrompt,
+            jsonSchema: COORDINATOR_PLAN_JSON_SCHEMA,
+            zodSchema: CoordinatorPlanCliSchema,
+            timeoutMs: DEFAULT_TIMEOUT_MS,
+            phase: 'plan'
+          })
+        : await cliRunner({
+            runtimeId: binding.runtimeId,
+            prompt: plannerPrompt,
+            jsonSchema: COORDINATOR_PLAN_JSON_SCHEMA,
+            zodSchema: CoordinatorPlanCliSchema,
+            workDir: runWorkDir,
+            modelOverride: binding.modelOverride,
+            effort: binding.effort ?? null,
+            logPath
+          })
 
     const sanitizeWarnings: string[] = []
     const usedKeys = new Set<string>()

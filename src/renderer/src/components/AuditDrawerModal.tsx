@@ -230,7 +230,8 @@ export function EngineSettingsContent() {
   const mmxAvailable = Boolean(mmxRuntime?.available)
 
   const handleRedetectRuntimes = async () => {
-    await detectRuntimes()
+    // 手动「重新探测」：绕过后端缓存，真的再探测一遍
+    await detectRuntimes({ force: true })
     await loadGlobalRuntimeBindings()
   }
 

@@ -3,6 +3,8 @@
 > 目标：把 tk-money 的 Agent 接入从「一次性 prompt → JSON」升级为「常驻会话 + 多轮 + 流式事件 + 权限审批 + 可恢复」。
 > 参考：[Orca Agent 会话架构调研](./orca-agent-session-architecture.md)
 > 范围：DSH（ACP 常驻进程）为样板；mcode/zcode 已按 P3.2 的「每消息一进程 + 会话 id 续接」适配器接入（2026-12-13）；Claude/Codex 后续按同样路径适配。
+>
+> **2026-12-13 更新（第一期落地后）**：下面写的接入方式有一部分已经变了，以 [Agent 会话层设计](./agent-session-rollout-design.md) §4.11 为准。mcode 不再走每消息一进程的适配器，改走 ACP 常驻驱动（和 DSH 同一个驱动，启动参数不同）；Codex 有自己的常驻驱动（`codex app-server`），不再计划按每轮一个进程适配；只有 zcode 还用 resume 型适配器。驱动统一经 `agent-session/driver-factory.ts` 分派，公共接口是 `AgentSessionHandle`。会话多了 `surface`（Bot 对话 / 面板）、按会话排队、增量合并落库和阶段通道，项目 Bot 的两次模型调用也走这套会话。
 
 ## 交付物
 

@@ -153,7 +153,11 @@ interface AdeState {
   loadTaskRuns: (taskId: string) => Promise<AgentRun[]>
 
   // Runtime detection & binding actions
-  detectRuntimes: () => Promise<RuntimeInfo[]>
+  /**
+   * 刷新本机 CLI 探测结果。默认可以用后端缓存（有效期 10 分钟），切换器打开时的自动刷新走这条；
+   * 手动点「重新探测」传 force，真的再跑一遍。
+   */
+  detectRuntimes: (options?: { force?: boolean }) => Promise<RuntimeInfo[]>
   /** 加载「实际生效」的绑定：带项目取该项目生效值，不带取全局默认 */
   loadRuntimeBindings: (projectId?: string) => Promise<RuntimeBinding[]>
   /** 加载设置页用的全局默认绑定（等价于不带参数的 getBindings） */
@@ -195,6 +199,9 @@ let browserStateUnsubscribe: (() => void) | null = null
 let projectLoadSeq = 0
 // 绑定加载的序号：项目快速切换时只让最后一次加载落地，避免旧项目的生效绑定回写
 let bindingLoadSeq = 0
+// 在途的本机 CLI 探测计数：启动时的后台预热与手动「重新探测」共用，
+// 任一方在途都保持 detectingRuntimes 为 true，避免先完成的一方把标记提前翻回 false
+let runtimeDetectInFlight = 0
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -302,7 +309,6 @@ export const useAdeStore = create<AdeState>((set, get) => {
           skills,
           tools,
           executorCapabilities,
-          runtimes,
           globalRuntimeBindings
         ] = await Promise.all([
           window.ade.utility.health().catch(() => null),
@@ -310,8 +316,6 @@ export const useAdeStore = create<AdeState>((set, get) => {
           window.ade.skills.list(),
           window.ade.tools.list(),
           window.ade.executor.capabilities().catch(() => []),
-          window.ade.runtimes?.detect().catch(() => [] as RuntimeInfo[]) ??
-            Promise.resolve([] as RuntimeInfo[]),
           window.ade.runtimes?.getBindings().catch(() => [] as RuntimeBinding[]) ??
             Promise.resolve([] as RuntimeBinding[])
         ])
@@ -324,13 +328,28 @@ export const useAdeStore = create<AdeState>((set, get) => {
           skills,
           tools,
           executorCapabilities,
-          runtimes,
-          runtimesDetectedAt: runtimes.length > 0 ? Date.now() : null,
           globalRuntimeBindings,
           // 还没选中项目时，生效绑定就是全局默认；选中项目后由 loadProjectData 重新加载
           runtimeBindings: globalRuntimeBindings,
           selectedProjectId: activeProjectId
         })
+
+        // 启动不再等本机 CLI 探测：主状态落地后放到后台预热（可用缓存），
+        // 不阻塞 loading，失败也不写 error —— 启动探测失败不该在界面上弹成错误。
+        // 探测结果稍后补进 runtimes / runtimesDetectedAt，探测期间 detectingRuntimes 为 true。
+        runtimeDetectInFlight += 1
+        if (runtimeDetectInFlight === 1) set({ detectingRuntimes: true })
+        const backgroundDetect =
+          window.ade.runtimes?.detect().catch(() => [] as RuntimeInfo[]) ??
+          Promise.resolve([] as RuntimeInfo[])
+        void backgroundDetect
+          .then((runtimes) => {
+            if (runtimes.length > 0) set({ runtimes, runtimesDetectedAt: Date.now() })
+          })
+          .finally(() => {
+            runtimeDetectInFlight = Math.max(0, runtimeDetectInFlight - 1)
+            if (runtimeDetectInFlight === 0) set({ detectingRuntimes: false })
+          })
 
         if (activeProjectId) {
           await get().loadProjectData(activeProjectId)
@@ -846,10 +865,12 @@ export const useAdeStore = create<AdeState>((set, get) => {
       }
     },
 
-    detectRuntimes: async () => {
+    detectRuntimes: async (options) => {
+      // 与启动时的后台预热共用在途计数，两者同时在途时 detectingRuntimes 不会提前翻回 false
+      runtimeDetectInFlight += 1
       set({ detectingRuntimes: true, error: null })
       try {
-        const runtimes = await window.ade.runtimes.detect()
+        const runtimes = await window.ade.runtimes.detect({ force: options?.force === true })
         const executorCapabilities = await window.ade.executor
           .capabilities()
           .catch(() => null)
@@ -864,7 +885,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
         set({ error: extractErrorMessage(err) })
         return []
       } finally {
-        set({ detectingRuntimes: false })
+        runtimeDetectInFlight = Math.max(0, runtimeDetectInFlight - 1)
+        if (runtimeDetectInFlight === 0) set({ detectingRuntimes: false })
       }
     },
 

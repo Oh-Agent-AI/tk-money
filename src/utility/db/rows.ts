@@ -10,6 +10,7 @@ import {
   type AgentSessionEvent,
   type AgentSessionEventType,
   type AgentSessionStatus,
+  type AgentSessionSurface,
   type Approval,
   type ApprovalKind,
   type ApprovalStatus,
@@ -360,6 +361,8 @@ export function rowToAgentSession(row: SqlRow): AgentSession {
     modelOverride: row.model_override == null ? null : String(row.model_override),
     effort: row.effort == null ? null : String(row.effort),
     status: String(row.status) as AgentSessionStatus,
+    // v11 之前的行没有这一列的值，迁移时统一补成 panel
+    surface: (row.surface == null ? 'panel' : String(row.surface)) as AgentSessionSurface,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     lastActiveAt: String(row.last_active_at)

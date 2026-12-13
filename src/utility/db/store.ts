@@ -148,6 +148,7 @@ import {
 } from './agent-runs'
 import {
   appendAgentSessionEvent,
+  closeActiveAgentSessions,
   createAgentSession,
   getAgentSession,
   listAgentSessionEvents,
@@ -402,6 +403,11 @@ export class AdeStore {
 
   updateAgentSession(sessionId: string, patch: UpdateAgentSessionInput): AgentSession {
     return updateAgentSession(this, sessionId, patch)
+  }
+
+  /** 服务启动时把上次留下的 active 会话记录关掉；返回受影响的行数 */
+  closeActiveAgentSessions(): number {
+    return closeActiveAgentSessions(this)
   }
 
   appendAgentSessionEvent(

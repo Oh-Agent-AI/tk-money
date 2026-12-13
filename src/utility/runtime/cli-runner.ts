@@ -342,7 +342,8 @@ function extractBalancedJsonSlices(text: string): string[] {
   return slices
 }
 
-function extractJsonValue(rawText: string): unknown {
+/** 从模型输出里提取 JSON 值；bot/turn.ts 的会话回合复用同一套约定（导出共用，行为不变） */
+export function extractJsonValue(rawText: string): unknown {
   const trimmed = rawText.trim()
   if (!trimmed) {
     throw new Error('CLI returned empty output; expected JSON payload')
@@ -383,7 +384,8 @@ function extractJsonValue(rawText: string): unknown {
   throw new Error(`Failed to extract valid JSON from CLI output: ${trimmed.slice(0, 240)}`)
 }
 
-function parseNdjsonObjects(text: string): Record<string, unknown>[] {
+/** 逐行解析 NDJSON 事件；导出供会话侧共用（行为不变） */
+export function parseNdjsonObjects(text: string): Record<string, unknown>[] {
   const events: Record<string, unknown>[] = []
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()

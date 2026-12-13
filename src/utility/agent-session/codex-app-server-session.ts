@@ -1,0 +1,906 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { createInterface } from 'node:readline'
+import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
+import { createAbortError, killProcessTree } from '../runtime/run-controller'
+import type { AgentTurnUsage } from '../../shared/contracts'
+import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
+import {
+  asRecord,
+  asString,
+  toolEventOfItem,
+  type CodexApprovalMethod,
+  type CodexThreadItem,
+  type CodexTokenUsage,
+  type CodexTurnPlanStep,
+  type JsonRpcMessage
+} from './codex-app-server-protocol'
+
+/**
+ * Codex 的常驻会话驱动：一个 `codex app-server` 进程对应一个线程（thread），
+ * 每条消息一次 `turn/start`，事件走 JSON-RPC 通知（stdio，一行一条）。
+ *
+ * 权限固定为 `approvalPolicy: 'never'` + 只读沙箱：这个驱动只服务「不需要工具」的回合
+ * （项目 Bot 判断意图、出计划草案），服务器发来的审批请求一律拒绝。
+ *
+ * 协议事实（2026-12-13 本机 Codex CLI 0.175.0 实测，字段名可用
+ * `codex app-server generate-json-schema` 导出核对）：
+ * - 握手 `initialize`（带 clientInfo）→ 解析 userAgent 里的 CLI 版本做门槛 → 发 `initialized` 通知；
+ * - `thread/start`（ephemeral 不落盘）或 `thread/resume`（带 excludeTurns: true，失败退回新开）；
+ * - 每条消息 `turn/start`，以 `turn/completed` 结束；取消用 `turn/interrupt`（带 id 的请求）。
+ */
+
+const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
+const DEFAULT_START_TIMEOUT_MS = 30_000
+
+/** v2 的 thread/turn 协议从 0.175.0 起稳定；更老的版本握手字段对不上 */
+const MIN_CODEX_CLI_VERSION = { major: 0, minor: 175, patch: 0 }
+
+interface CodexVersion {
+  major: number
+  minor: number
+  patch: number
+}
+
+/** 一个进行中的回合；通知都按 threadId / turnId 对到这里 */
+interface CodexActiveTurn {
+  turnId: string | null
+  /** agentMessage 增量的拼接（服务端没给完整文字时的兜底） */
+  chunks: string[]
+  /** 收到过 agentMessage 的 item/completed 时，以它的 item.text 为准 */
+  agentMessageText: string | null
+  usage: AgentTurnUsage | null
+  onEvent?: (event: AgentDriverEvent) => void
+  settle: (result: AgentPromptResult) => void
+  fail: (error: Error) => void
+  settled: boolean
+}
+
+/** userAgent 形如 `tk-money/0.175.0 (Windows …)`：clientInfo.name 后面跟的是 CLI 版本 */
+export function parseCodexVersionFromUserAgent(userAgent: unknown): CodexVersion | null {
+  if (typeof userAgent !== 'string') return null
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(userAgent)
+  if (!match) return null
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) }
+}
+
+function formatCodexVersion(version: CodexVersion): string {
+  return `${version.major}.${version.minor}.${version.patch}`
+}
+
+function isCodexVersionAtLeast(version: CodexVersion, min: CodexVersion): boolean {
+  if (version.major !== min.major) return version.major > min.major
+  if (version.minor !== min.minor) return version.minor > min.minor
+  return version.patch >= min.patch
+}
+
+/** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接 */
+export type CodexThreadPersistence = 'ephemeral' | 'persistent'
+
+export interface CodexAppServerSessionOptions {
+  workDir: string
+  modelOverride?: string | null
+  effort?: string | null
+  /** 已落库的 thread id；有则先 thread/resume，失败再新开 */
+  resumeSessionId?: string | null
+  logPath: string
+  onEvent?: (event: AgentDriverEvent) => void
+  onPermission?: (
+    request: DshPermissionRequest
+  ) => Promise<DshPermissionDecision> | DshPermissionDecision
+  /** 测试注入：跳过 resolveCliCommand */
+  commandOverride?: ResolvedCommand
+  /** 默认 ephemeral */
+  threadPersistence?: CodexThreadPersistence
+}
+
+export class CodexAppServerSession implements AgentSessionHandle {
+  readonly capabilities = { streams: true, structuredOutput: true } as const
+
+  private readonly log: (line: string) => void
+  private child: ChildProcessWithoutNullStreams | null = null
+  private rl: ReturnType<typeof createInterface> | null = null
+  private pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+  >()
+  private nextId = 1
+  private started = false
+  private closed = false
+  private failure: Error | null = null
+  private stderrTail = ''
+  private sessionIdValue = ''
+  private modelUsedValue: string | null = null
+  private activeTurn: CodexActiveTurn | null = null
+  private cancelPrompt: (() => void) | null = null
+  /** 已经结束（完成/失败/被打断）的 turnId；用来识别迟到的新回合消息 */
+  private endedTurnIds = new Set<string>()
+
+  constructor(private readonly opts: CodexAppServerSessionOptions) {
+    mkdirSync(dirname(opts.logPath), { recursive: true })
+    this.log = (line: string): void => {
+      try {
+        appendFileSync(opts.logPath, line, 'utf-8')
+      } catch {
+        // 日志失败不影响主流程
+      }
+    }
+  }
+
+  get sessionId(): string {
+    return this.sessionIdValue
+  }
+
+  get modelUsed(): string | null {
+    return this.modelUsedValue
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  /** 事件两个通道都发：会话级的 opts.onEvent 和本回合的 options.onEvent */
+  private emit(event: AgentDriverEvent): void {
+    try {
+      this.opts.onEvent?.(event)
+    } catch {
+      // 事件消费者失败不能打断会话
+    }
+    const active = this.activeTurn
+    if (active?.onEvent) {
+      try {
+        active.onEvent(event)
+      } catch {
+        // 同上
+      }
+    }
+  }
+
+  private fail(error: Error): void {
+    if (this.failure) return
+    this.failure = error
+    this.closed = true
+    for (const entry of this.pending.values()) {
+      entry.reject(error)
+    }
+    this.pending.clear()
+    const active = this.activeTurn
+    this.activeTurn = null
+    // 没结束的回合要失败掉，不能悬着
+    active?.fail(error)
+    this.emit({ type: 'closed', error: error.message })
+  }
+
+  private write(message: JsonRpcMessage): void {
+    if (this.closed || !this.child) return
+    if (message.method) {
+      this.log(`[${new Date().toISOString()}] [sent] ${message.method}\n`)
+    }
+    try {
+      this.child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`, 'utf-8')
+    } catch (err) {
+      this.fail(err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  private request(method: string, params: unknown): Promise<unknown> {
+    if (this.closed) {
+      return Promise.reject(this.failure ?? new Error('Codex app-server session closed'))
+    }
+    const id = this.nextId++
+    return new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.write({ id, method, params })
+    })
+  }
+
+  private reply(id: number | string, result: unknown): void {
+    this.write({ id, result })
+  }
+
+  private replyError(id: number | string, code: number, message: string): void {
+    this.write({ id, error: { code, message } })
+  }
+
+  async start(): Promise<{ sessionId: string; modelUsed: string | null }> {
+    if (this.started) {
+      return { sessionId: this.sessionIdValue, modelUsed: this.modelUsedValue }
+    }
+    // Codex 在本机是 npm 安装的脚本型 CLI：必须经过 toSpawnableCommand，
+    // 否则在 Electron 里会弹出命令行窗口
+    const resolved =
+      this.opts.commandOverride ?? (await toSpawnableCommand(resolveCliCommand('cli_codex')))
+    if (!resolved) {
+      throw new Error('Codex CLI (codex) is not installed or could not be resolved')
+    }
+
+    this.log(
+      `[${new Date().toISOString()}] [start] runtime=cli_codex transport=app-server exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
+    )
+
+    this.child = spawn(resolved.executable, [...resolved.prefixArgs, 'app-server'], {
+      cwd: this.opts.workDir,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...(resolved.env ?? {}) }
+    })
+
+    this.child.on('error', (err) => {
+      this.log(`\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
+      this.fail(err)
+    })
+
+    this.child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      this.stderrTail = (this.stderrTail + text).slice(-4000)
+      this.log(text)
+    })
+
+    this.rl = createInterface({ input: this.child.stdout })
+    this.rl.on('line', (line) => this.handleLine(line))
+
+    this.child.on('close', (code, signal) => {
+      if (this.closed) return
+      const detail = this.stderrTail.trim().split(/\r?\n/).slice(-3).join(' / ')
+      this.fail(
+        new Error(
+          `Codex app-server closed early (code=${code ?? 'null'} signal=${signal ?? 'null'})${detail ? `: ${detail}` : ''}`
+        )
+      )
+    })
+
+    const timer = setTimeout(() => {
+      this.fail(new Error(`Codex app-server start timed out after ${DEFAULT_START_TIMEOUT_MS}ms`))
+      this.killChild()
+    }, DEFAULT_START_TIMEOUT_MS)
+    timer.unref()
+
+    try {
+      const initResult = asRecord(
+        await this.request('initialize', { clientInfo: { name: 'tk-money', version: '1' } })
+      )
+      const version = parseCodexVersionFromUserAgent(initResult?.userAgent)
+      if (!version || !isCodexVersionAtLeast(version, MIN_CODEX_CLI_VERSION)) {
+        const required = `需要 >= ${formatCodexVersion(MIN_CODEX_CLI_VERSION)}（thread/turn v2 协议自 0.175.0 起稳定）`
+        const found = version
+          ? `读到 ${formatCodexVersion(version)}`
+          : `userAgent「${asString(initResult?.userAgent) ?? '缺失'}」里没有版本号`
+        throw new Error(`Codex CLI 版本不符合要求：${found}，${required}`)
+      }
+      this.write({ method: 'initialized' })
+
+      const ephemeral = this.opts.threadPersistence !== 'persistent'
+      const threadResult = asRecord(
+        await (this.opts.resumeSessionId
+          ? this.request('thread/resume', {
+              threadId: this.opts.resumeSessionId,
+              cwd: this.opts.workDir,
+              approvalPolicy: 'never',
+              sandbox: 'read-only',
+              excludeTurns: true
+            }).catch((error: unknown) => {
+              // 会话已失效/ephemeral 线程不能续接：退回新开，不阻塞聊天
+              this.log(
+                `[${new Date().toISOString()}] [resume] failed: ${
+                  error instanceof Error ? error.message : String(error)
+                }; starting a new thread\n`
+              )
+              return this.request('thread/start', this.threadStartParams(ephemeral))
+            })
+          : this.request('thread/start', this.threadStartParams(ephemeral)))
+      )
+      const threadId = asString(asRecord(threadResult?.thread)?.id) ?? ''
+      if (!threadId) {
+        throw new Error('Codex thread/start did not return a thread id')
+      }
+      this.sessionIdValue = threadId
+      this.modelUsedValue = asString(threadResult?.model)
+      this.log(
+        `[${new Date().toISOString()}] [thread] id=${threadId} model=${this.modelUsedValue ?? 'default'} ephemeral=${ephemeral}\n`
+      )
+
+      this.started = true
+      return { sessionId: threadId, modelUsed: this.modelUsedValue }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err))
+      this.fail(error)
+      this.killChild()
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** thread/start 的参数：审批永不询问、只读沙箱、ephemeral 按设置、有覆盖才带 model */
+  private threadStartParams(ephemeral: boolean): Record<string, unknown> {
+    const params: Record<string, unknown> = {
+      cwd: this.opts.workDir,
+      approvalPolicy: 'never',
+      sandbox: 'read-only',
+      ephemeral
+    }
+    const model = this.opts.modelOverride?.trim()
+    if (model) params.model = model
+    return params
+  }
+
+  /** turn/start 的参数：稳定字段只有这些；可选字段有值才带 */
+  private turnStartParams(text: string, options: AgentPromptOptions): Record<string, unknown> {
+    const params: Record<string, unknown> = {
+      threadId: this.sessionIdValue,
+      input: [{ type: 'text', text, text_elements: [] }],
+      cwd: this.opts.workDir,
+      summary: 'auto'
+    }
+    const model = this.opts.modelOverride?.trim()
+    if (model) params.model = model
+    const effort = this.opts.effort?.trim()
+    if (effort) params.effort = effort
+    if (options.outputSchema) params.outputSchema = options.outputSchema
+    return params
+  }
+
+  async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+    if (!this.started) {
+      throw new Error('Codex app-server session has not started')
+    }
+    if (this.closed) {
+      throw new Error('Codex app-server session closed')
+    }
+    if (this.activeTurn) {
+      throw new Error('Codex app-server session is busy with another prompt')
+    }
+    const run = this.runPrompt(text, options)
+    try {
+      return await run
+    } finally {
+      this.activeTurn = null
+      this.cancelPrompt = null
+    }
+  }
+
+  private async runPrompt(text: string, options: AgentPromptOptions): Promise<AgentPromptResult> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    let settle: ((result: AgentPromptResult) => void) | null = null
+    let fail: ((error: Error) => void) | null = null
+    const active: CodexActiveTurn = {
+      turnId: null,
+      chunks: [],
+      agentMessageText: null,
+      usage: null,
+      onEvent: options.onEvent,
+      settled: false,
+      settle: (result) => {
+        if (active.settled) return
+        active.settled = true
+        settle?.(result)
+      },
+      fail: (error) => {
+        if (active.settled) return
+        active.settled = true
+        fail?.(error)
+      }
+    }
+    const done = new Promise<AgentPromptResult>((resolve, reject) => {
+      settle = resolve
+      fail = reject
+    })
+    this.activeTurn = active
+
+    // 发出前先报「已提交」，两个事件通道都收得到
+    this.emit({ type: 'status', stage: 'submitted' })
+    this.log(
+      `[${new Date().toISOString()}] [turn] chars=${text.length}${options.outputSchema ? ' schema=yes' : ''}\n`
+    )
+
+    const controller = new AbortController()
+    this.cancelPrompt = () => {
+      // 先发 turn/interrupt（带 id 的请求），本回合以 abort 错误收尾
+      this.interruptActiveTurn(active)
+      controller.abort(createAbortError('Codex app-server prompt cancelled'))
+    }
+    const onAbort = (): void => this.cancelPrompt?.()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      // 超时和 signal 取消的报错要区分开：超时直接发打断，不走 cancelPrompt 的 abort
+      this.interruptActiveTurn(active)
+      controller.abort(new Error(`Codex app-server prompt timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref()
+
+    // done / abort 的 handler 要立刻挂上：turn/start 还没回的时候回合就可能失败
+    const settled = Promise.race([
+      done,
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
+          once: true
+        })
+      })
+    ])
+
+    try {
+      const startedTurn = asRecord(
+        await Promise.race([
+          this.request('turn/start', this.turnStartParams(text, options)),
+          settled
+        ])
+      )
+      // turn/start 的响应里就有 turn.id；turn/started 通知一般更早到
+      const turnId = asString(asRecord(startedTurn?.turn)?.id)
+      if (turnId && !active.turnId) active.turnId = turnId
+      return await settled
+    } finally {
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
+      if (this.activeTurn === active) this.activeTurn = null
+      this.cancelPrompt = null
+    }
+  }
+
+  private interruptActiveTurn(active: CodexActiveTurn): void {
+    if (this.closed || !this.child) return
+    const turnId = active.turnId
+    if (!turnId) {
+      // turn/start 还没回、拿不到 turnId：打断请求发不出去，只能由 abort 在本地收尾
+      return
+    }
+    this.log(`[${new Date().toISOString()}] [cancel] turn/interrupt\n`)
+    this.endedTurnIds.add(turnId)
+    // turn/interrupt 是带 id 的请求，结果无所谓，别让它悬着
+    this.request('turn/interrupt', { threadId: this.sessionIdValue, turnId }).catch(() => {
+      // ignore
+    })
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.started || this.closed) return
+    this.cancelPrompt?.()
+  }
+
+  /**
+   * 通知只处理 threadId 等于本线程、turnId 等于本回合的。
+   *
+   * 有个时序坑：服务器把 turn/start 的响应和回合通知一起写出来时，客户端的 readline
+   * 会在同一个宏任务里按顺序处理完，runPrompt 里「响应里拿 turnId」的延续要等微任务，
+   * 所以处理通知时 active.turnId 可能还没立上。这时不能靠「turnId 不同就丢」——
+   * 只丢明确属于已结束回合（打断/完成过）的通知，其余的当作本回合的收下。
+   */
+  private turnFor(params: Record<string, unknown> | null): CodexActiveTurn | null {
+    const active = this.activeTurn
+    if (!active) return null
+    const threadId = asString(params?.threadId)
+    if (threadId && threadId !== this.sessionIdValue) return null
+    const turnId = asString(params?.turnId)
+    if (turnId && turnId !== active.turnId && this.endedTurnIds.has(turnId)) return null
+    return active
+  }
+
+  private handleNotification(message: JsonRpcMessage): void {
+    const method = message.method ?? ''
+    const params = asRecord(message.params)
+    switch (method) {
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta': {
+        if (!this.turnFor(params)) return
+        const delta = asString(params?.delta)
+        if (delta) this.emit({ type: 'thought', text: delta })
+        return
+      }
+      case 'item/agentMessage/delta': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const delta = asString(params?.delta)
+        if (delta) {
+          active.chunks.push(delta)
+          this.emit({ type: 'text', text: delta })
+        }
+        return
+      }
+      case 'item/plan/delta': {
+        if (!this.turnFor(params)) return
+        const delta = asString(params?.delta)
+        if (delta) this.emit({ type: 'plan', text: delta })
+        return
+      }
+      case 'turn/plan/updated': {
+        if (!this.turnFor(params)) return
+        const plan = asRecord(params?.plan)
+        const items = Array.isArray(plan?.items) ? (plan.items as CodexTurnPlanStep[]) : []
+        const text = items
+          .map((entry) => {
+            const item = asRecord(entry)
+            if (!item) return ''
+            const mark =
+              item.status === 'completed' ? '[x]' : item.status === 'inProgress' ? '[~]' : '[ ]'
+            return `${mark} ${asString(item.step) ?? ''}`
+          })
+          .filter(Boolean)
+          .join('\n')
+        if (text) this.emit({ type: 'plan', text })
+        return
+      }
+      case 'item/started': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const item = asRecord(params?.item) as CodexThreadItem | null
+        if (!item) return
+        if (item.type === 'reasoning') {
+          this.emit({ type: 'status', stage: 'thinking' })
+          return
+        }
+        if (item.type === 'agentMessage') {
+          this.emit({ type: 'status', stage: 'writing' })
+          return
+        }
+        const tool = toolEventOfItem(item)
+        if (tool) this.emit(tool)
+        return
+      }
+      case 'item/completed': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const item = asRecord(params?.item) as CodexThreadItem | null
+        if (!item) return
+        if (item.type === 'agentMessage' && typeof item.text === 'string') {
+          // 最终文字以服务端给完整的为准，增量拼接只是兜底
+          active.agentMessageText = item.text
+          return
+        }
+        const tool = toolEventOfItem(item)
+        if (tool) this.emit(tool)
+        return
+      }
+      case 'thread/tokenUsage/updated': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const tokenUsage = asRecord(params?.tokenUsage) as CodexTokenUsage | null
+        if (!tokenUsage) return
+        active.usage = codexUsageOf(tokenUsage)
+        this.emit({ type: 'usage', usage: tokenUsage as Record<string, unknown> })
+        return
+      }
+      case 'turn/started': {
+        // turn/started 是回合通知里最早到的，负责把 turnId 立到本回合上
+        const active = this.activeTurn
+        if (!active) return
+        const threadId = asString(params?.threadId)
+        if (threadId && threadId !== this.sessionIdValue) return
+        const turnId = asString(asRecord(params?.turn)?.id)
+        if (turnId && (!active.turnId || active.turnId === turnId)) active.turnId = turnId
+        return
+      }
+      case 'turn/completed': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const turn = asRecord(params?.turn)
+        // turn/completed 的 turnId 在 params.turn.id 里（没有顶层 turnId 字段）
+        const turnId = asString(turn?.id)
+        if (!turnId) return
+        // turnId 已立好时对不上、还没立好但属于已结束回合的，都是迟到的旧消息
+        if (active.turnId ? turnId !== active.turnId : this.endedTurnIds.has(turnId)) return
+        this.endedTurnIds.add(turnId)
+        this.settleTurnFromCompleted(active, turn)
+        return
+      }
+      case 'error': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const detail = asString(asRecord(params?.error)?.message) ?? 'Codex app-server error'
+        if (params?.willRetry === true) {
+          // 服务器会重试：只记日志，不打断回合
+          this.log(`[${new Date().toISOString()}] [error] retrying: ${detail}\n`)
+          return
+        }
+        const turnId = asString(params?.turnId)
+        if (turnId) this.endedTurnIds.add(turnId)
+        active.fail(new Error(detail))
+        return
+      }
+      default:
+        // thread/started、thread/status/changed、hook/*、mcpServer/* 等与本回合无关
+        return
+    }
+  }
+
+  private settleTurnFromCompleted(active: CodexActiveTurn, turn: Record<string, unknown> | null): void {
+    const status = asString(turn?.status) ?? ''
+    if (status === 'failed') {
+      const detail = asString(asRecord(turn?.error)?.message) ?? 'Codex turn failed'
+      active.fail(new Error(detail))
+      return
+    }
+    const stopReason = status === 'interrupted' ? 'cancelled' : 'end_turn'
+    const result: AgentPromptResult = {
+      stopReason,
+      text: active.agentMessageText ?? active.chunks.join(''),
+      usage: active.usage
+    }
+    this.log(
+      `\n[${new Date().toISOString()}] [turn-end] stop=${stopReason} chars=${result.text.length}\n`
+    )
+    this.emit({ type: 'turn-end', stopReason })
+    active.settle(result)
+  }
+
+  private async handleServerRequest(message: JsonRpcMessage): Promise<void> {
+    const method = message.method ?? ''
+    const id = message.id as number | string
+    const params = asRecord(message.params)
+    switch (method) {
+      case 'item/commandExecution/requestApproval':
+      case 'item/fileChange/requestApproval':
+      case 'item/permissions/requestApproval':
+      case 'item/tool/requestUserInput':
+      case 'mcpServer/elicitation/request':
+        await this.handleApprovalRequest(method as CodexApprovalMethod, id, params)
+        return
+      default:
+        // item/tool/call 等客户端能力本驱动一律不提供
+        this.replyError(id, -32601, `Method not supported by tk-money client: ${method}`)
+    }
+  }
+
+  private async handleApprovalRequest(
+    method: CodexApprovalMethod,
+    id: number | string,
+    params: Record<string, unknown> | null
+  ): Promise<void> {
+    const request = approvalRequestOf(method, id, params, this.sessionIdValue)
+    this.emit({ type: 'permission', request })
+    let decision: DshPermissionDecision = null
+    if (this.opts.onPermission) {
+      try {
+        decision = await this.opts.onPermission(request)
+      } catch {
+        decision = null
+      }
+    }
+    // 只接受 Agent 真的提供过的 optionId（没有选项列表的审批按「接受即 accept」处理）
+    const allowed =
+      decision?.decision === 'allow' &&
+      (request.options.length === 0 ||
+        request.options.some((option) => option.optionId === decision.optionId))
+    if (allowed && decision?.decision === 'allow') {
+      this.log(
+        `[${new Date().toISOString()}] [permission] accept ${decision.optionId || method} for ${request.title}\n`
+      )
+      this.reply(id, approvalAcceptResponseOf(method, params, decision.optionId))
+      return
+    }
+    this.log(`[${new Date().toISOString()}] [permission] decline for ${request.title}\n`)
+    this.reply(id, approvalDeclineResponseOf(method))
+  }
+
+  private handleLine(line: string): void {
+    if (!line.trim()) return
+    this.log(`${line}\n`)
+    let message: JsonRpcMessage
+    try {
+      message = JSON.parse(line) as JsonRpcMessage
+    } catch {
+      return
+    }
+
+    // 服务器发来的反向请求（审批/询问等，必须回应）
+    if (message.method && message.id !== undefined && message.id !== null) {
+      void this.handleServerRequest(message)
+      return
+    }
+
+    if (message.id !== undefined && message.id !== null) {
+      const entry = this.pending.get(Number(message.id))
+      if (!entry) return
+      this.pending.delete(Number(message.id))
+      if (message.error) {
+        const detail = typeof message.error.message === 'string' ? message.error.message : 'Codex app-server error'
+        const data =
+          message.error.data === undefined ? '' : ` (${JSON.stringify(message.error.data)})`
+        entry.reject(new Error(`${detail}${data}`))
+      } else {
+        entry.resolve(message.result)
+      }
+      return
+    }
+
+    this.handleNotification(message)
+  }
+
+  private killChild(): void {
+    if (this.child?.pid) killProcessTree(this.child.pid)
+  }
+
+  /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
+  async waitForExit(timeoutMs = 3_000): Promise<void> {
+    const child = this.child
+    if (!child || child.exitCode !== null || child.signalCode !== null) return
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs)
+      timer.unref()
+      child.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    try {
+      this.child?.stdin?.end()
+    } catch {
+      // ignore
+    }
+    this.rl?.close()
+    try {
+      // 先直接结束直属子进程，taskkill 作为兜底；Windows 上能让 cwd 更快释放
+      this.child?.kill()
+    } catch {
+      // ignore
+    }
+    this.killChild()
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error('Codex app-server session closed'))
+    }
+    this.pending.clear()
+    const active = this.activeTurn
+    this.activeTurn = null
+    // 没结束的回合要失败掉，不能悬着
+    active?.fail(new Error('Codex app-server session closed'))
+    this.emit({ type: 'closed' })
+    this.log(`\n[${new Date().toISOString()}] [closed] runtime=cli_codex\n`)
+  }
+}
+
+// ==================== 审批请求的映射 ====================
+//
+// 响应格式以导出的协议定义为准（0.175.0）：
+// - commandExecution / fileChange：{ decision: 'accept' | 'decline' }（decline 打断回合的是 cancel）；
+// - permissions：{ permissions: <授予的 profile>, scope? }，拒绝就是什么都不授予；
+// - tool/requestUserInput：{ answers: { [questionId]: { answers: string[] } } }；
+// - mcpServer/elicitation/request：{ action: 'accept' | 'decline' | 'cancel', content? }。
+
+function approvalRequestOf(
+  method: CodexApprovalMethod,
+  id: number | string,
+  params: Record<string, unknown> | null,
+  fallbackThreadId: string
+): DshPermissionRequest {
+  const threadId = asString(params?.threadId) ?? fallbackThreadId
+  const itemId = asString(params?.itemId) ?? undefined
+  const options = approvalOptionsOf(method, params)
+  return {
+    requestId: id,
+    sessionId: threadId,
+    title: approvalTitleOf(method, params),
+    ...(itemId ? { toolCallId: itemId } : {}),
+    options
+  }
+}
+
+function approvalTitleOf(method: CodexApprovalMethod, params: Record<string, unknown> | null): string {
+  const reason = asString(params?.reason)?.trim()
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+      return asString(params?.command)?.trim() || reason || '命令执行'
+    case 'item/fileChange/requestApproval':
+      return reason || '文件修改'
+    case 'item/permissions/requestApproval':
+      return reason || '权限请求'
+    case 'item/tool/requestUserInput': {
+      const questions = Array.isArray(params?.questions) ? params.questions : []
+      const first = asRecord(questions[0])
+      return asString(first?.question) ?? asString(first?.header) ?? '用户输入'
+    }
+    case 'mcpServer/elicitation/request':
+      return asString(params?.serverName)?.trim() || 'MCP 询问'
+    default:
+      return '权限请求'
+  }
+}
+
+/** requestUserInput 的问题选项映射成权限选项（label 当 optionId），其余审批没有选项列表 */
+function approvalOptionsOf(
+  method: CodexApprovalMethod,
+  params: Record<string, unknown> | null
+): DshPermissionOption[] {
+  if (method !== 'item/tool/requestUserInput') return []
+  const questions = Array.isArray(params?.questions) ? params.questions : []
+  const options: DshPermissionOption[] = []
+  for (const raw of questions) {
+    const question = asRecord(raw)
+    const choices = Array.isArray(question?.options) ? question.options : []
+    for (const choiceRaw of choices) {
+      const choice = asRecord(choiceRaw)
+      const label = asString(choice?.label)
+      if (!label) continue
+      const description = asString(choice?.description)
+      options.push({
+        optionId: label,
+        name: label,
+        ...(description ? { kind: description } : {})
+      })
+    }
+  }
+  return options
+}
+
+function approvalAcceptResponseOf(
+  method: CodexApprovalMethod,
+  params: Record<string, unknown> | null,
+  optionId: string
+): Record<string, unknown> {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval':
+      return { decision: 'accept' }
+    case 'item/permissions/requestApproval':
+      // 接受 = 原样授予它请求的权限（只在本回合生效）
+      return { permissions: asRecord(params?.permissions) ?? {}, scope: 'turn' }
+    case 'item/tool/requestUserInput': {
+      // answers 按 questionId 归组，值是选中的 label 数组
+      const questions = Array.isArray(params?.questions) ? params.questions : []
+      const answers: Record<string, unknown> = {}
+      for (const raw of questions) {
+        const question = asRecord(raw)
+        const questionId = asString(question?.id)
+        const choices = Array.isArray(question?.options) ? question.options : []
+        if (!questionId) continue
+        if (choices.some((choiceRaw) => asRecord(choiceRaw)?.label === optionId)) {
+          answers[questionId] = { answers: [optionId] }
+        }
+      }
+      return { answers }
+    }
+    case 'mcpServer/elicitation/request':
+      return { action: 'accept' }
+    default:
+      return {}
+  }
+}
+
+function approvalDeclineResponseOf(method: CodexApprovalMethod): Record<string, unknown> {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval':
+      return { decision: 'decline' }
+    case 'item/permissions/requestApproval':
+      return { permissions: {} }
+    case 'item/tool/requestUserInput':
+      return { answers: {} }
+    case 'mcpServer/elicitation/request':
+      return { action: 'decline' }
+    default:
+      return {}
+  }
+}
+
+// ==================== 用量映射 ====================
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/** tokenUsage.last 映射成 AgentTurnUsage，contextWindow 取 modelContextWindow */
+function codexUsageOf(tokenUsage: CodexTokenUsage): AgentTurnUsage | null {
+  const last = asRecord(tokenUsage.last)
+  if (!last) return null
+  const usage: AgentTurnUsage = {}
+  const fields: Array<[keyof AgentTurnUsage, unknown]> = [
+    ['inputTokens', last.inputTokens],
+    ['cachedInputTokens', last.cachedInputTokens],
+    ['outputTokens', last.outputTokens],
+    ['reasoningOutputTokens', last.reasoningOutputTokens],
+    ['totalTokens', last.totalTokens]
+  ]
+  for (const [key, value] of fields) {
+    const num = finiteNumber(value)
+    if (num !== undefined) usage[key] = num
+  }
+  const contextWindow = finiteNumber(tokenUsage.modelContextWindow)
+  if (contextWindow !== undefined) usage.contextWindow = contextWindow
+  return usage
+}

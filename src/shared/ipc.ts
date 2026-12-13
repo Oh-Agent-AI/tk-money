@@ -5,7 +5,9 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
+  AgentSessionPhase,
   AgentSessionSendResult,
+  AgentSessionStatusRecord,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   Approval,
@@ -164,6 +166,7 @@ export const IPC_CHANNELS = {
   // Events pushed from Main -> Renderer
   EVENT_BROWSER_STATE: 'ade:event:browserState',
   EVENT_AGENT_SESSION: 'ade:event:agentSession',
+  EVENT_AGENT_SESSION_STATUS: 'ade:event:agentSessionStatus',
   EVENT_UTILITY_STATUS: 'ade:event:utilityStatus',
   EVENT_WINDOW_STATE: 'ade:event:windowState'
 } as const
@@ -235,7 +238,8 @@ export interface AdeRendererApi {
     capabilities(): Promise<ExecutorCapability[]>
   }
   runtimes: {
-    detect(): Promise<RuntimeInfo[]>
+    /** 不传或 force 为 false 时可用缓存；force: true 重新探测 */
+    detect(options?: { force?: boolean }): Promise<RuntimeInfo[]>
     /** 不带项目：全局默认。带项目：该项目实际生效的绑定，每份带来源标记 */
     getBindings(projectId?: string): Promise<RuntimeBinding[]>
     /** 入参带 projectId 时写入该项目的覆盖，否则改全局默认 */
@@ -298,7 +302,11 @@ export interface AdeRendererApi {
     send(
       sessionId: string,
       text: string,
-      options?: { timeoutMs?: number }
+      options?: {
+        timeoutMs?: number
+        outputSchema?: Record<string, unknown>
+        phase?: AgentSessionPhase
+      }
     ): Promise<AgentSessionSendResult>
     answerPermission(
       sessionId: string,
@@ -310,6 +318,8 @@ export interface AdeRendererApi {
     events(sessionId: string, afterSeq?: number): Promise<AgentSessionEvent[]>
     /** 订阅会话事件；返回取消订阅函数 */
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
+    /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */
+    onStatus(listener: (record: AgentSessionStatusRecord) => void): () => void
   }
   okr: {
     overview(projectId: string): Promise<OkrOverview>

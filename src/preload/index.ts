@@ -5,7 +5,9 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
+  AgentSessionPhase,
   AgentSessionSendResult,
+  AgentSessionStatusRecord,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   BotProfile,
@@ -106,7 +108,8 @@ const api: AdeRendererApi = {
   },
 
   runtimes: {
-    detect: () => ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_DETECT),
+    detect: (options?: { force?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_DETECT, options),
     getBindings: (projectId?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_GET_BINDINGS, projectId ? { projectId } : undefined),
     setBinding: (input: SetRuntimeBindingInput) =>
@@ -189,8 +192,15 @@ const api: AdeRendererApi = {
   agentSession: {
     open: (input: OpenAgentSessionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),
-    send: (sessionId: string, text: string, options?: { timeoutMs?: number }) =>
-      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
+    send: (
+      sessionId: string,
+      text: string,
+      options?: {
+        timeoutMs?: number
+        outputSchema?: Record<string, unknown>
+        phase?: AgentSessionPhase
+      }
+    ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
     answerPermission: (sessionId: string, requestId: number | string, optionId: string | null) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION, {
         sessionId,
@@ -210,6 +220,15 @@ const api: AdeRendererApi = {
       ipcRenderer.on(IPC_CHANNELS.EVENT_AGENT_SESSION, handler)
       return () => {
         ipcRenderer.removeListener(IPC_CHANNELS.EVENT_AGENT_SESSION, handler)
+      }
+    },
+    onStatus: (listener: (record: AgentSessionStatusRecord) => void) => {
+      const handler = (_event: IpcRendererEvent, record: AgentSessionStatusRecord): void => {
+        listener(record)
+      }
+      ipcRenderer.on(IPC_CHANNELS.EVENT_AGENT_SESSION_STATUS, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.EVENT_AGENT_SESSION_STATUS, handler)
       }
     }
   },

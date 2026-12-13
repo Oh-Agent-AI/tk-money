@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -602,6 +602,15 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       // 常驻会话与事件流：native_session_id 用于 session/resume，事件按 seq 重放。
       db.exec(AGENT_SESSION_V10_TABLES_SQL)
+    }
+  },
+  {
+    version: 11,
+    name: 'agent_session_surface_v11',
+    up: (db) => {
+      // 会话按界面分开：bot = 项目 Bot 的 JSON 回合，panel = 会话面板的自由对话。
+      // 旧记录都是面板会话，统一补成 panel。
+      addColumnIfMissing(db, 'agent_sessions', 'surface', "TEXT NOT NULL DEFAULT 'panel'")
     }
   }
 ]

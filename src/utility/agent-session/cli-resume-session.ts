@@ -274,6 +274,7 @@ export class CliResumeSession implements AgentSessionHandle {
   private currentSessionId: string | null
   private closed = false
   private warnedMissingSessionId = false
+  readonly capabilities = { streams: false, structuredOutput: false } as const
 
   constructor(private readonly opts: CliResumeSessionOptions) {
     this.currentSessionId = opts.resumeSessionId ?? null

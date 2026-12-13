@@ -72,4 +72,39 @@ describe('DshSessionManager', () => {
     expect(b.closed).toBe(true)
     expect(manager.list()).toHaveLength(0)
   })
+
+  it('creates once when the same key is acquired while creation is still running', async () => {
+    const manager = new DshSessionManager(10_000)
+    const session = stubSession()
+    let finishCreate: (() => void) | null = null
+    const create = vi.fn<() => Promise<DshAcpSession>>().mockImplementation(
+      () =>
+        new Promise<DshAcpSession>((resolve) => {
+          finishCreate = () => resolve(asSession(session))
+        })
+    )
+
+    const first = manager.acquire('key', create)
+    const second = manager.acquire('key', create)
+    await sleep(20)
+    // 第二次 acquire 落在第一次的创建期间：共用同一次创建，不会再起一个进程
+    expect(create).toHaveBeenCalledTimes(1)
+    finishCreate!()
+    expect(await first).toBe(session)
+    expect(await second).toBe(session)
+    expect(manager.list()).toHaveLength(1)
+  })
+
+  it('retries creation on the next acquire after a failed start', async () => {
+    const manager = new DshSessionManager(10_000)
+    const session = stubSession()
+    const create = vi
+      .fn<() => Promise<DshAcpSession>>()
+      .mockRejectedValueOnce(new Error('start failed'))
+      .mockResolvedValueOnce(asSession(session))
+
+    await expect(manager.acquire('key', create)).rejects.toThrow('start failed')
+    expect(manager.list()).toHaveLength(0)
+    expect(await manager.acquire('key', create)).toBe(session)
+  })
 })

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { RuntimeBinding, RuntimeProviderId } from '../../shared/contracts'
+import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import type { AdeStore } from '../db/store'
 import {
   DEFAULT_TIMEOUT_MS,
@@ -10,6 +11,7 @@ import {
   type BrainCliRuntimeId
 } from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText } from './context'
+import { runBotTurn, type BotTurnSessionPort } from './turn'
 
 // ==================== 主 Agent 驱动的对话理解（spec §6.1 / §6.5 / §6.6） ====================
 //
@@ -218,6 +220,8 @@ export interface InterpretConversationOptions {
   dataDir?: string
   cliRunnerOverride?: typeof runStructuredCli
   timeoutMs?: number
+  /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
+  sessions?: BotTurnSessionPort
 }
 
 /** 用主 Agent 做一次结构化对话理解；没有给出可用结果时抛出，由调用方如实告诉 CEO */
@@ -246,16 +250,31 @@ export async function interpretWithRuntime(
   const cliRunner = options?.cliRunnerOverride ?? runStructuredCli
   const timeoutMs = options?.timeoutMs ?? CONVERSATION_TIMEOUT_MS
 
-  const cliRes = await cliRunner({
-    runtimeId: binding.runtimeId,
-    prompt,
-    jsonSchema: CONVERSATION_JSON_SCHEMA,
-    zodSchema: ConversationCliSchema,
-    workDir,
-    modelOverride: binding.modelOverride,
-    logPath,
-    timeoutMs
-  })
+  // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
+  // 其余情况照旧 runStructuredCli，现有测试和没有会话驱动的运行时行为不变
+  const cliRes =
+    options?.sessions && !options.cliRunnerOverride && isSessionDriverRuntime(binding.runtimeId)
+      ? await runBotTurn({
+          store,
+          sessions: options.sessions,
+          projectId,
+          binding,
+          prompt,
+          jsonSchema: CONVERSATION_JSON_SCHEMA,
+          zodSchema: ConversationCliSchema,
+          timeoutMs,
+          phase: 'interpret'
+        })
+      : await cliRunner({
+          runtimeId: binding.runtimeId,
+          prompt,
+          jsonSchema: CONVERSATION_JSON_SCHEMA,
+          zodSchema: ConversationCliSchema,
+          workDir,
+          modelOverride: binding.modelOverride,
+          logPath,
+          timeoutMs
+        })
 
   const modelUsed = cliRes.modelUsed ?? binding.modelOverride ?? null
   const parsed = cliRes.data
@@ -292,6 +311,8 @@ export interface ConversationInterpreterInput {
   projectId: string
   text: string
   binding: RuntimeBinding
+  /** 常驻会话服务；默认实现原样交给 interpretWithRuntime（见 InterpretConversationOptions） */
+  sessions?: BotTurnSessionPort
 }
 
 /** createBotRuntime 可注入的理解函数类型；默认实现走真实 CLI */
@@ -302,6 +323,6 @@ export type ConversationInterpreter = (
 export function createDefaultConversationInterpreter(
   options?: InterpretConversationOptions
 ): ConversationInterpreter {
-  return async ({ store, projectId, text, binding }) =>
-    interpretWithRuntime(store, projectId, binding, text, options)
+  return async ({ store, projectId, text, binding, sessions }) =>
+    interpretWithRuntime(store, projectId, binding, text, { ...options, sessions })
 }

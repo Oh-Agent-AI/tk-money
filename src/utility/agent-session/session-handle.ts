@@ -1,17 +1,40 @@
+import type { AgentTurnUsage } from '../../shared/contracts'
+import type { AgentDriverEvent } from './driver-events'
+
 /**
  * service / session-manager 依赖的最小会话面。
  *
- * 两种实现都在结构上满足它：
- * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件；
- * - `CliResumeSession`：按消息一个进程的 resume 型适配器（zcode / mcode）。
+ * 三种实现都在结构上满足它：
+ * - `DshAcpSession`：常驻 ACP 进程，多轮流式事件（DSH、MiniMax Code）；
+ * - `CodexAppServerSession`：常驻 `codex app-server` 进程；
+ * - `CliResumeSession`：按消息一个进程的 resume 型适配器（zcode）。
  */
+
+/** 一回合里交给驱动的选项；驱动不支持的部分（如输出结构）原样忽略 */
+export interface AgentPromptOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+  onEvent?: (event: AgentDriverEvent) => void
+  /** 驱动支持时下发给 Agent 的输出结构；不支持时忽略 */
+  outputSchema?: Record<string, unknown>
+}
+
+export interface AgentPromptResult {
+  stopReason: string
+  text: string
+  /** 驱动能给到时的本回合用量 */
+  usage?: AgentTurnUsage | null
+}
+
 export interface AgentSessionHandle {
   /** 常驻型在此 spawn+握手；resume 型只确认初始会话 id（可能为空串） */
-  start(): Promise<{ sessionId: string }>
-  prompt(text: string, options?: { timeoutMs?: number }): Promise<{ stopReason: string; text: string }>
+  start(): Promise<{ sessionId: string; modelUsed?: string | null }>
+  prompt(text: string, options?: AgentPromptOptions): Promise<AgentPromptResult>
   close(): void
   waitForExit(timeoutMs?: number): Promise<void>
   readonly isClosed: boolean
   /** 当前已知的原生会话 id；resume 型在每条消息后可能更新 */
   readonly sessionId: string
+  /** streams：回合里会不会流式发事件；structuredOutput：能不能按输出结构返回 */
+  readonly capabilities: { streams: boolean; structuredOutput: boolean }
 }

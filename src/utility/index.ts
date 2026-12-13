@@ -5,6 +5,7 @@ import type {
   AccountStage,
   AgentRole,
   AgentSessionEventRecord,
+  AgentSessionStatusRecord,
   AnalyzeBenchmarkInput,
   CloseSprintInput,
   ConfirmPlanInput,
@@ -70,6 +71,10 @@ function asRecord(params: unknown): Record<string, unknown> {
     : {}
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
 function unwrapSingle<T>(params: unknown): T {
   return (Array.isArray(params) ? params[0] : params) as T
 }
@@ -127,6 +132,7 @@ export function createUtilityRuntime(options?: {
   dbPath?: string
   skillsDir?: string
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
+  onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
 }) {
   const dataDir = options?.dataDir ?? process.env.ADE_DATA_DIR ?? join(process.cwd(), '.ade-data')
   const dbPath = options?.dbPath ?? process.env.ADE_DB_PATH ?? join(dataDir, 'ade.sqlite')
@@ -137,10 +143,19 @@ export function createUtilityRuntime(options?: {
 
   let skills = safeLoadSkills(skillsDir)
   const guardrails = new GuardrailEngine(store, getToolSpec)
+  // 会话服务要先于 Bot 建立：主 Agent 的运行时有常驻驱动时，Bot 的两次模型调用走它（设计 §4.5）
+  const agentSessions = new AgentSessionService(store, { dataDir })
+  if (options?.onAgentSessionEvent) {
+    agentSessions.onEvent(options.onAgentSessionEvent)
+  }
+  if (options?.onAgentSessionStatus) {
+    agentSessions.onStatus(options.onAgentSessionStatus)
+  }
   const bot = createBotRuntime({
     store,
     guardrails,
     dataDir,
+    sessions: agentSessions,
     getSkills: () => {
       skills = safeLoadSkills(skillsDir)
       return skills
@@ -182,11 +197,6 @@ export function createUtilityRuntime(options?: {
         retrospectiveId: input.retrospectiveId ?? null
       })
   })
-
-  const agentSessions = new AgentSessionService(store, { dataDir })
-  if (options?.onAgentSessionEvent) {
-    agentSessions.onEvent(options.onAgentSessionEvent)
-  }
 
   async function handleRequest(req: UtilityRpcRequest): Promise<UtilityRpcResponse> {
     try {
@@ -450,8 +460,11 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.EXECUTOR_CAPABILITIES:
         return getExecutorCapabilities()
 
-      case IPC_CHANNELS.RUNTIMES_DETECT:
-        return await detectInstalledRuntimes()
+      case IPC_CHANNELS.RUNTIMES_DETECT: {
+        // 不带参数时 params 是 undefined：可以用缓存；手动「重新探测」带 { force: true }
+        const force = params != null && asRecord(params).force === true
+        return await detectInstalledRuntimes({ force })
+      }
 
       case IPC_CHANNELS.RUNTIMES_GET_BINDINGS: {
         // preload 无项目时传 undefined（取全局默认），有项目时传 { projectId }（取实际生效）
@@ -483,7 +496,10 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.AGENT_SESSION_SEND: {
         const rec = asRecord(params)
         return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
-          ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {})
+          ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {}),
+          // 结构化输出约定（JSON Schema 对象）；只有支持它的驱动会真正下发
+          ...(isPlainObject(rec.outputSchema) ? { outputSchema: rec.outputSchema } : {}),
+          ...(rec.phase === 'interpret' || rec.phase === 'plan' ? { phase: rec.phase } : {})
         })
       }
 
@@ -638,7 +654,16 @@ export function createUtilityRuntime(options?: {
         const previewForIpc = (projectId: string, prompt: string, scope?: PlanScope) => {
           const binding = store.getRuntimeBinding('coordinator', projectId)
           return isBrainCliRuntime(binding.runtimeId)
-            ? previewPlanWithRuntime(store, skills, projectId, prompt, scope, dataDir)
+            ? previewPlanWithRuntime(
+                store,
+                skills,
+                projectId,
+                prompt,
+                scope,
+                dataDir,
+                undefined,
+                agentSessions
+              )
             : previewPlan(store, skills, projectId, prompt, scope)
         }
         if (Array.isArray(params)) {
@@ -751,7 +776,9 @@ const parentPort = (process as unknown as { parentPort?: ParentPortLike }).paren
 if (parentPort) {
   const runtime = createUtilityRuntime({
     onAgentSessionEvent: (record) =>
-      parentPort.postMessage({ type: 'agent-session-event', record })
+      parentPort.postMessage({ type: 'agent-session-event', record }),
+    onAgentSessionStatus: (record) =>
+      parentPort.postMessage({ type: 'agent-session-status', record })
   })
 
   parentPort.on('message', (event) => {

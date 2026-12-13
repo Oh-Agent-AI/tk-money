@@ -2,13 +2,24 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type {
+  AgentSessionEventRecord,
+  AgentSessionStatusRecord
+} from '../../shared/contracts'
+import type { SessionDriverOptions } from '../agent-session/driver-factory'
+import type { AgentDriverEvent } from '../agent-session/driver-events'
 import { AgentSessionService } from '../agent-session/service'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AdeStore } from '../db/store'
 import { DshAcpSession } from '../runtime/dsh-acp-client'
 
 const tempDirs: string[] = []
+const cleanups: Array<() => void> = []
 
 afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) {
+    cleanup()
+  }
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
   }
@@ -29,6 +40,113 @@ function setupProject(store: AdeStore): string {
   }).id
 }
 
+/** 轮询等待条件成立；不依赖时序的断言辅助 */
+async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now()
+  while (!condition()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('waitFor：条件在超时前未满足')
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+interface FakeDriverBehavior {
+  nativeSessionId?: string
+  modelUsed?: string | null
+  /** prompt 时执行；index 是驱动创建序号；emit 同时通知服务记录与调用方回调 */
+  prompt?: (
+    text: string,
+    emit: (event: AgentDriverEvent) => void,
+    index: number
+  ) => Promise<AgentPromptResult>
+}
+
+/** 常驻驱动的假会话：不 spawn 任何进程，事件由用例在 prompt 里触发 */
+class FakeDriverSession implements AgentSessionHandle {
+  readonly capabilities = { streams: true, structuredOutput: true } as const
+  startedCount = 0
+  promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
+  readonly driverOptions: SessionDriverOptions
+  private closed = false
+
+  constructor(
+    driverOptions: SessionDriverOptions,
+    private readonly behavior: FakeDriverBehavior,
+    private readonly index: number
+  ) {
+    this.driverOptions = driverOptions
+  }
+
+  get sessionId(): string {
+    return this.behavior.nativeSessionId ?? ''
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  async start(): Promise<{ sessionId: string; modelUsed?: string | null }> {
+    this.startedCount += 1
+    return { sessionId: this.sessionId, modelUsed: this.behavior.modelUsed ?? null }
+  }
+
+  async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
+    this.promptCalls.push({ text, options })
+    if (!this.behavior.prompt) {
+      return { stopReason: 'end_turn', text }
+    }
+    const emit = (event: AgentDriverEvent): void => {
+      this.driverOptions.onEvent?.(event) // 服务记录/合并落库用
+      options.onEvent?.(event) // 调用方回调透传
+    }
+    return this.behavior.prompt(text, emit, this.index)
+  }
+
+  close(): void {
+    this.closed = true
+  }
+
+  async waitForExit(): Promise<void> {}
+}
+
+interface Fixture {
+  store: AdeStore
+  service: AgentSessionService
+  projectId: string
+  drivers: FakeDriverSession[]
+  /** 推给订阅者的完整事件记录（含 projectId / surface / phase） */
+  events: AgentSessionEventRecord[]
+  statuses: AgentSessionStatusRecord[]
+}
+
+function setup(behavior: FakeDriverBehavior = {}, options: { now?: () => number } = {}): Fixture {
+  const dir = makeTempDir('agent-session-service-')
+  const store = new AdeStore(':memory:')
+  const drivers: FakeDriverSession[] = []
+  const events: AgentSessionEventRecord[] = []
+  const statuses: AgentSessionStatusRecord[] = []
+  const service = new AgentSessionService(store, {
+    dataDir: dir,
+    ...(options.now ? { now: options.now } : {}),
+    createSession: (driverOptions) => {
+      const driver = new FakeDriverSession(driverOptions, behavior, drivers.length)
+      drivers.push(driver)
+      return driver
+    }
+  })
+  service.onEvent((record) => events.push(record))
+  service.onStatus((record) => statuses.push(record))
+  let disposed = false
+  cleanups.push(() => {
+    if (disposed) return
+    disposed = true
+    service.closeAll()
+    store.close()
+  })
+  return { store, service, projectId: setupProject(store), drivers, events, statuses }
+}
+
 const PREAMBLE = `import readline from 'node:readline'
 const rl = readline.createInterface({ input: process.stdin })
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
@@ -36,6 +154,72 @@ const chunk = (text) => send({ method: 'session/update', params: { sessionId: 's
 `
 
 describe('AgentSessionService', () => {
+  it('reuses the active session unless the bound model or effort changed', async () => {
+    const fx = setup({ nativeSessionId: 'native-1', modelUsed: 'model-a' })
+    const open = (input: { modelOverride?: string | null; effort?: string | null } = {}) =>
+      fx.service.open({
+        projectId: fx.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex',
+        surface: 'bot',
+        ...input
+      })
+
+    const first = await open({ modelOverride: 'model-a' })
+    // 模型和强度都没变：复用同一个会话与驱动
+    expect((await open({ modelOverride: 'model-a' })).id).toBe(first.id)
+    // 不指定模型（只打开）：同样复用，不算改动
+    expect((await open()).id).toBe(first.id)
+    expect(fx.drivers).toHaveLength(1)
+
+    // 换模型：旧会话关掉，新开一个带新模型的会话
+    const switched = await open({ modelOverride: 'model-b' })
+    expect(switched.id).not.toBe(first.id)
+    expect(fx.store.getAgentSession(first.id)!.status).toBe('closed')
+    expect(fx.drivers).toHaveLength(2)
+    expect(fx.drivers[0].isClosed).toBe(true)
+    expect(fx.drivers[1].driverOptions.modelOverride).toBe('model-b')
+
+    // 换强度同理
+    const withEffort = await open({ modelOverride: 'model-b', effort: 'high' })
+    expect(withEffort.id).not.toBe(switched.id)
+    expect(fx.drivers).toHaveLength(3)
+    expect(fx.drivers[2].driverOptions.effort).toBe('high')
+  })
+
+  it('keeps the session while a turn is running even if the bound model changed', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fx = setup({
+      nativeSessionId: 'native-1',
+      prompt: async () => {
+        await gate
+        return { stopReason: 'end_turn', text: 'ok' }
+      }
+    })
+    const open = (modelOverride: string) =>
+      fx.service.open({
+        projectId: fx.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex',
+        modelOverride,
+        surface: 'bot'
+      })
+
+    const first = await open('model-a')
+    const sending = fx.service.send(first.id, 'hi')
+    // 回合进行中：换了模型也不关这个会话，否则在途的回合会被打断
+    expect((await open('model-b')).id).toBe(first.id)
+    expect(fx.drivers).toHaveLength(1)
+
+    release()
+    await sending
+    // 回合结束后再打开：这才换成新模型
+    expect((await open('model-b')).id).not.toBe(first.id)
+    expect(fx.drivers).toHaveLength(2)
+  })
   it('opens a session, streams events, answers a permission and persists the transcript', async () => {
     const dir = makeTempDir('agent-session-service-')
     const script = join(dir, 'agent.mjs')
@@ -73,6 +257,7 @@ rl.on('line', (line) => {
         })
     })
 
+    // 这个用例自带 try/finally 清理；其余用例走 setup() 注册的清理
     try {
       const projectId = setupProject(store)
       service.onEvent(({ sessionId, event }) => {
@@ -86,12 +271,14 @@ rl.on('line', (line) => {
       const session = await service.open({ projectId, agentRole: 'coordinator' })
       expect(session.nativeSessionId).toBe('sess-1')
       expect(session.status).toBe('active')
+      expect(session.surface).toBe('panel')
 
       const result = await service.send(session.id, 'hi')
       expect(result.stopReason).toBe('end_turn')
       expect(result.text).toBe('hello allowed')
 
       const types = service.listEvents(session.id).map((event) => event.type)
+      expect(types).toContain('user')
       expect(types).toContain('text')
       expect(types).toContain('tool')
       expect(types).toContain('permission')
@@ -105,4 +292,324 @@ rl.on('line', (line) => {
       store.close()
     }
   }, 30_000)
+
+  it('queues sends on the same session and runs different sessions in parallel', async () => {
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const order: string[] = []
+    let callCount = 0
+    const fx = setup({
+      prompt: async (text) => {
+        callCount += 1
+        order.push(`start:${text}`)
+        if (callCount === 1) await firstGate
+        order.push(`end:${text}`)
+        return { stopReason: 'end_turn', text }
+      }
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+
+    const first = fx.service.send(session.id, 'first')
+    const second = fx.service.send(session.id, 'second')
+    await waitFor(() => fx.drivers[0].promptCalls.length >= 1)
+    // 第一回合没结束，第二次 send 不能进入驱动
+    expect(fx.drivers[0].promptCalls.map((call) => call.text)).toEqual(['first'])
+    releaseFirst()
+    await first
+    await second
+    // 严格先后：第一回合结束之后第二回合才开始
+    expect(order).toEqual(['start:first', 'end:first', 'start:second', 'end:second'])
+  })
+
+  it('sends on different sessions concurrently', async () => {
+    const release: Array<() => void> = []
+    const fx = setup({
+      prompt: async (text, emit, index) => {
+        await new Promise<void>((resolve) => {
+          release[index] = resolve
+        })
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text }
+      }
+    })
+    const a = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    const b = await fx.service.open({ projectId: fx.projectId, agentRole: 'research' })
+
+    const first = fx.service.send(a.id, 'a')
+    const second = fx.service.send(b.id, 'b')
+    // 两个会话的 prompt 都已发出、且都还没结束：互不阻塞
+    await waitFor(() => release.length === 2)
+    release[0]()
+    release[1]()
+    const results = await Promise.all([first, second])
+    expect(results.map((result) => result.stopReason)).toEqual(['end_turn', 'end_turn'])
+  })
+
+  it('records and pushes the user message before the prompt starts', async () => {
+    const order: string[] = []
+    const fx = setup({
+      prompt: async (text) => {
+        order.push('prompt')
+        return { stopReason: 'end_turn', text }
+      }
+    })
+    fx.service.onEvent((record) => {
+      if (record.event.type === 'user') order.push('user')
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+
+    const result = await fx.service.send(session.id, '你好')
+    expect(result.stopReason).toBe('end_turn')
+    // user 事件先于 prompt
+    expect(order).toEqual(['user', 'prompt'])
+
+    // 已落库，带 { text } payload
+    const first = fx.service.listEvents(session.id)[0]
+    expect(first.type).toBe('user')
+    expect(first.payload).toEqual({ text: '你好' })
+    // 推给订阅者的记录带 projectId / surface / phase（面板会话 phase 为 null）
+    const pushed = fx.events.find((record) => record.event.type === 'user')
+    expect(pushed).toMatchObject({
+      sessionId: session.id,
+      projectId: fx.projectId,
+      surface: 'panel',
+      phase: null
+    })
+  })
+
+  it('merges thought/text increments per 300ms/2KB but still pushes every chunk', async () => {
+    let clock = 1_000
+    let sessionId = ''
+    let serviceRef: AgentSessionService | null = null
+    const typesBeforeInterval: string[] = []
+    const fx = setup({
+      prompt: async (_text, emit) => {
+        emit({ type: 'thought', text: 'a' })
+        emit({ type: 'thought', text: 'b' })
+        // 未满 300 毫秒：订阅者已收到 2 片，落库还没有 thought 行
+        typesBeforeInterval.push(
+          ...serviceRef!.listEvents(sessionId).map((event) => event.type)
+        )
+        // 两片各 1500 字节、都不到 2 KB：累计超过 2 KB 就另起一行
+        emit({ type: 'text', text: 'Y'.repeat(1_500) })
+        emit({ type: 'text', text: 'Z'.repeat(1_500) })
+        clock = 1_400
+        emit({ type: 'thought', text: 'c' }) // 超过间隔：先落一行，再缓冲新的
+        emit({ type: 'thought', text: 'd' }) // 不满间隔：先缓冲，回合结束时冲掉
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text: '' }
+      }
+    }, { now: () => clock })
+    serviceRef = fx.service
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    sessionId = session.id
+    await fx.service.send(session.id, 'q')
+
+    // 回合中途：增量还压在缓冲里，没有落库
+    expect(typesBeforeInterval).toEqual(['user'])
+
+    const rows = fx.service.listEvents(session.id)
+    // 合并后的行序：user → text(2KB 触发) → thought(间隔触发) → thought(回合结束冲掉) → turn-end
+    expect(rows.map((event) => event.type)).toEqual(['user', 'text', 'thought', 'thought', 'turn-end'])
+    expect(rows.slice(0, 4).map((event) => (event.payload as { text: string }).text)).toEqual([
+      'q',
+      'Y'.repeat(1_500) + 'Z'.repeat(1_500),
+      'abc',
+      'd'
+    ])
+    expect((rows[4].payload as { stopReason: string }).stopReason).toBe('end_turn')
+
+    // 订阅者仍然逐片即时收到（4 片 thought + 2 片 text，payload 是单片内容）
+    const pushedThoughts = fx.events
+      .filter((record) => record.event.type === 'thought')
+      .map((record) => (record.event.payload as { text: string }).text)
+    const pushedTexts = fx.events
+      .filter((record) => record.event.type === 'text')
+      .map((record) => (record.event.payload as { text: string }).text)
+    expect(pushedThoughts).toEqual(['a', 'b', 'c', 'd'])
+    expect(pushedTexts).toEqual(['Y'.repeat(1_500), 'Z'.repeat(1_500)])
+  })
+
+  it('flushes merged buffers when the prompt fails', async () => {
+    const fx = setup({
+      prompt: async (_text, emit) => {
+        emit({ type: 'thought', text: 'partial' })
+        throw new Error('驱动炸了')
+      }
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+
+    await expect(fx.service.send(session.id, 'q')).rejects.toThrow('驱动炸了')
+    // 发送失败也要把缓冲冲掉，已收到的增量不丢
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.map((event) => event.type)).toEqual(['user', 'thought'])
+    expect((rows[1].payload as { text: string }).text).toBe('partial')
+  })
+
+  it('forwards status updates to onStatus subscribers without persisting them', async () => {
+    let clock = 5_000
+    const fx = setup(
+      {
+        prompt: async (_text, emit) => {
+          emit({ type: 'status', stage: 'thinking' })
+          emit({ type: 'text', text: 'hi' })
+          emit({ type: 'status', stage: 'writing' })
+          emit({ type: 'turn-end', stopReason: 'end_turn' })
+          return { stopReason: 'end_turn', text: 'hi' }
+        }
+      },
+      { now: () => clock }
+    )
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      surface: 'bot'
+    })
+    await fx.service.send(session.id, 'q', { phase: 'interpret' })
+
+    // 不落库、不进 onEvent
+    expect(fx.service.listEvents(session.id).map((event) => event.type)).not.toContain('status')
+    expect(fx.events.map((record) => record.event.type)).not.toContain('status')
+    // onStatus 的订阅者收到带 projectId / surface / phase 的记录
+    expect(fx.statuses).toEqual([
+      {
+        sessionId: session.id,
+        projectId: fx.projectId,
+        surface: 'bot',
+        phase: 'interpret',
+        stage: 'thinking',
+        at: 5_000
+      },
+      {
+        sessionId: session.id,
+        projectId: fx.projectId,
+        surface: 'bot',
+        phase: 'interpret',
+        stage: 'writing',
+        at: 5_000
+      }
+    ])
+  })
+
+  it('keeps bot and panel sessions apart and reads pre-v11 records as panel', async () => {
+    const fx = setup()
+    const bot = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      surface: 'bot'
+    })
+    const panel = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    expect(bot.id).not.toBe(panel.id)
+    expect(bot.surface).toBe('bot')
+    expect(panel.surface).toBe('panel')
+
+    // bot 会话不传 onPermission（权限请求一律 cancelled）；面板会话保留人工审批
+    expect(fx.drivers[0].driverOptions.onPermission).toBeUndefined()
+    expect(fx.drivers[1].driverOptions.onPermission).toBeTypeOf('function')
+
+    // 复用判定按 surface 分开：各自复用自己的会话
+    const botAgain = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      surface: 'bot'
+    })
+    expect(botAgain.id).toBe(bot.id)
+
+    // v10 的旧记录（没有 surface 的行）读出来是 panel，并被 panel 复用
+    fx.store.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+          id, project_id, agent_role, runtime_id, native_session_id,
+          model_override, effort, status, created_at, updated_at, last_active_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'sess_legacy',
+        fx.projectId,
+        'research',
+        'cli_dsh',
+        null,
+        null,
+        null,
+        'active',
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z'
+      )
+    const legacy = await fx.service.open({ projectId: fx.projectId, agentRole: 'research' })
+    expect(legacy.id).toBe('sess_legacy')
+    expect(legacy.surface).toBe('panel')
+  })
+
+  it('returns usage from the prompt result or the usage events, plus the model from start()', async () => {
+    const fx = setup({
+      modelUsed: 'glm-5.3',
+      prompt: async (_text, emit, index) => {
+        emit({ type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } })
+        // 第二个会话的驱动返回值自带用量，应优先于事件里记住的那份
+        return index === 0
+          ? { stopReason: 'end_turn', text: '' }
+          : { stopReason: 'end_turn', text: '', usage: { outputTokens: 99 } }
+      }
+    })
+    const a = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    const b = await fx.service.open({ projectId: fx.projectId, agentRole: 'research' })
+
+    const first = await fx.service.send(a.id, 'q1')
+    expect(first.usage).toEqual({ inputTokens: 10, outputTokens: 5 })
+    expect(first.modelUsed).toBe('glm-5.3')
+
+    const second = await fx.service.send(b.id, 'q2')
+    expect(second.usage).toEqual({ outputTokens: 99 })
+    expect(second.modelUsed).toBe('glm-5.3')
+
+    // usage 事件照旧落库
+    expect(fx.service.listEvents(a.id).map((event) => event.type)).toContain('usage')
+    expect(fx.service.listEvents(b.id).map((event) => event.type)).toContain('usage')
+  })
+
+  it('closes sessions left active by a previous run on startup', () => {
+    const dir = makeTempDir('agent-session-service-')
+    const dbPath = join(dir, 'ade.db')
+    const first = new AdeStore(dbPath)
+    const projectId = setupProject(first)
+    const session = first.createAgentSession({
+      projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_dsh'
+    })
+    expect(first.getAgentSession(session.id)!.status).toBe('active')
+    first.close()
+
+    // 重启：仅重开库不动记录；服务构造时把 active 记录关掉
+    const reopened = new AdeStore(dbPath)
+    try {
+      expect(reopened.getAgentSession(session.id)!.status).toBe('active')
+      const service = new AgentSessionService(reopened, { dataDir: join(dir, 'work') })
+      expect(reopened.getAgentSession(session.id)!.status).toBe('closed')
+      service.closeAll()
+    } finally {
+      reopened.close()
+    }
+  })
+
+  it('rejects runtimes without a session driver and keeps mcode on the resident driver', async () => {
+    const fx = setup()
+    await expect(
+      fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_agy' })
+    ).rejects.toThrow('cli_dsh, cli_mcode, cli_codex, cli_zcode')
+    // 一个驱动都没建
+    expect(fx.drivers).toHaveLength(0)
+
+    // mcode 归 ACP 常驻驱动，不再走 resume 适配器，但仍然受支持
+    const mcode = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_mcode'
+    })
+    expect(mcode.runtimeId).toBe('cli_mcode')
+    expect(fx.drivers).toHaveLength(1)
+  })
 })

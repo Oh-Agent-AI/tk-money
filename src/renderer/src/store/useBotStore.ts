@@ -10,6 +10,7 @@ import {
   removePendingUserMessages,
   settlePendingUserMessages
 } from './pending-message'
+import { reduceLiveTurn, type LiveTurnState } from './live-turn'
 
 const MESSAGE_LIMIT = 200
 
@@ -25,6 +26,9 @@ let actToken = 0
 let profileSeq = 0
 // 轮询常驻后，一次抖动产生的错误不能一直挂在对话底部：之后的轮询成功就清掉它
 let pollError: string | null = null
+// Agent 会话的实时记录订阅只建立一次（首次 load 时）；监听器按当前项目 id 过滤
+let agentSessionBound = false
+let agentSessionProjectId: string | null = null
 
 interface BotStoreState {
   messages: BotMessage[]
@@ -38,6 +42,8 @@ interface BotStoreState {
   acting: boolean
   error: string | null
   actedMessageIds: string[]
+  /** 发送在途时驱动推来的实时回合（阶段 / 思考 / 工具行）；send 收尾即清空 */
+  liveTurn: LiveTurnState | null
   load: (projectId: string) => Promise<void>
   loadProfile: (projectId: string) => Promise<void>
   /** 保存介绍（名字 / 定位 / 工作方式）；成功后更新 profile，失败置 profileError */
@@ -91,8 +97,16 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     const pending =
       get().messages.find((m) => isPendingMessage(m) && m.projectId === projectId) ?? null
     set({ messages: reconcilePendingAfterFetch(messages, pending), status, loading: false })
+    closeLiveTurnIfNotPlanning(status)
     return status
   }
+
+  // 实时块跟着两种回合走：用户消息发送在途时的理解回合，以及目标消息之后 Bot 在后台
+  // 制定计划的回合（那时 send 已经返回，只剩状态是 planning）。
+  // 回合已经开着（liveTurn 非空）时继续收记录：理解回合结束到状态变成 planning 之间有个空档，
+  // 计划回合的「已提交」正好落在这里，不能丢。
+  const isLiveTurnOpen = (): boolean =>
+    get().sending || get().liveTurn !== null || get().status?.state === 'planning'
 
   const clearPollError = (): void => {
     // 只清轮询自己留下的那条；用户操作产生的错误仍由下一次操作清除
@@ -112,6 +126,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         const previous = get().status
         const messages = get().messages
         set({ status })
+        closeLiveTurnIfNotPlanning(status)
         if (shouldRefresh({ messages, previous, next: status })) {
           await fetchMessages(activeProjectId, seq)
           await syncOperationalData(activeProjectId)
@@ -150,6 +165,36 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     ensurePolling(projectId)
   }
 
+  /** Bot 状态离开 planning 后收起实时块；发送在途时由 send 收尾负责，这里不动 */
+  const closeLiveTurnIfNotPlanning = (status: BotStatus | null): void => {
+    const current = get()
+    if (!current.sending && current.liveTurn && status && status.state !== 'planning') {
+      set({ liveTurn: null })
+    }
+  }
+
+  // 首次 load 时订阅 Agent 会话的实时记录，之后常驻（监听器按当前项目过滤）。
+  // 测试环境没有 window.ade / agentSession 时安静跳过。
+  const bindAgentSession = (): void => {
+    if (agentSessionBound) return
+    const session = window.ade?.agentSession
+    if (!session || typeof session.onStatus !== 'function' || typeof session.onEvent !== 'function') {
+      return
+    }
+    agentSessionBound = true
+    session.onStatus((record) => {
+      if (!isLiveTurnOpen()) return
+      if (record.surface !== 'bot' || record.projectId !== agentSessionProjectId) return
+      set({ liveTurn: reduceLiveTurn(get().liveTurn, record) })
+    })
+    session.onEvent((record) => {
+      if (!isLiveTurnOpen()) return
+      if (record.surface !== 'bot' || record.projectId !== agentSessionProjectId) return
+      const next = reduceLiveTurn(get().liveTurn, record)
+      if (next !== get().liveTurn) set({ liveTurn: next })
+    })
+  }
+
   return {
     messages: [],
     status: null,
@@ -160,9 +205,12 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     acting: false,
     error: null,
     actedMessageIds: [],
+    liveTurn: null,
 
     load: async (projectId) => {
       const seq = ++requestSeq
+      bindAgentSession()
+      agentSessionProjectId = projectId
       // 上一个项目还在途的发送 / 操作不再属于这里：作废它们的在途标记并清掉临时气泡，
       // 否则新项目最长 45 秒内发不了消息，还会显示别的项目的临时气泡。
       ++sendToken
@@ -173,6 +221,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         error: null,
         sending: false,
         acting: false,
+        liveTurn: null,
         messages: removePendingUserMessages(s.messages)
       }))
       try {
@@ -235,16 +284,23 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         const created = await window.ade.bot.send(projectId, trimmed)
         if (seq !== requestSeq) {
           // 期间切换了项目：结果丢弃，只复位属于自己的在途标记
-          if (token === sendToken) set({ sending: false })
+          if (token === sendToken) set({ sending: false, liveTurn: null })
           return
         }
-        // 成功：移除临时消息，合并后端返回的真实消息（含本轮用户消息与回复）
-        set((s) => ({ messages: settlePendingUserMessages(s.messages, created), sending: false }))
+        // 成功：移除临时消息，合并后端返回的真实消息（含本轮用户消息与回复）。
+        // 实时块先留着：目标消息的计划回合紧接着开始，等 settle 拿到最新状态后
+        // 再由 closeLiveTurnIfNotPlanning 决定收不收（不在制定计划就收）
+        set((s) => ({
+          messages: settlePendingUserMessages(s.messages, created),
+          sending: false
+        }))
         await settle(projectId, seq)
+        // settle 没能刷新状态时兜底：不在制定计划就把实时块收掉
+        if (seq === requestSeq && get().status?.state !== 'planning') set({ liveTurn: null })
       } catch (err) {
         // 失败：移除临时消息并显示错误
         set((s) => ({ messages: removePendingUserMessages(s.messages) }))
-        if (token === sendToken) set({ sending: false })
+        if (token === sendToken) set({ sending: false, liveTurn: null })
         if (seq === requestSeq) set({ error: extractErrorMessage(err) })
       }
     },
@@ -293,6 +349,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
       ++requestSeq
       ++profileSeq
       stopPolling()
+      // 没有选中项目，实时记录的监听也随之下线（agentSessionProjectId 置空后全部被过滤）
+      agentSessionProjectId = null
       set({
         messages: [],
         status: null,
@@ -302,7 +360,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         sending: false,
         acting: false,
         error: null,
-        actedMessageIds: []
+        actedMessageIds: [],
+        liveTurn: null
       })
     }
   }

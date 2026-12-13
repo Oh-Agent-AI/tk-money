@@ -547,6 +547,28 @@ export type AgentSessionEventType =
   | 'permission-answer'
   | 'turn-end'
   | 'error'
+  /** 用户自己发的消息；由会话服务在每回合开始前落库 */
+  | 'user'
+
+/** 会话给哪个界面用：bot = 项目 Bot 的对话回合，panel = Agent 会话面板 */
+export type AgentSessionSurface = 'bot' | 'panel'
+
+/** Bot 回合所处的阶段；面板会话为 null */
+export type AgentSessionPhase = 'interpret' | 'plan'
+
+/** 驱动在回合里报告的阶段：已提交、思考中、输出中。只推给界面，不落库 */
+export type AgentSessionStage = 'submitted' | 'thinking' | 'writing'
+
+/** 驱动在回合结束时带回的用量；字段都是可选的，不同驱动能给到的不同 */
+export interface AgentTurnUsage {
+  inputTokens?: number
+  cachedInputTokens?: number
+  outputTokens?: number
+  reasoningOutputTokens?: number
+  totalTokens?: number
+  /** 模型的上下文窗口大小（token） */
+  contextWindow?: number
+}
 
 export interface AgentSession {
   id: string
@@ -561,6 +583,8 @@ export interface AgentSession {
   createdAt: string
   updatedAt: string
   lastActiveAt: string
+  /** 这个会话给哪个界面用（v11 起必填；v10 的旧记录在迁移里补成 panel） */
+  surface: AgentSessionSurface
 }
 
 export interface CreateAgentSessionInput {
@@ -571,6 +595,7 @@ export interface CreateAgentSessionInput {
   modelOverride?: string | null
   effort?: string | null
   status?: AgentSessionStatus
+  surface?: AgentSessionSurface
 }
 
 export interface UpdateAgentSessionInput {
@@ -596,16 +621,35 @@ export interface OpenAgentSessionInput {
   runtimeId?: RuntimeProviderId
   modelOverride?: string | null
   effort?: string | null
+  /** 默认 panel */
+  surface?: AgentSessionSurface
 }
 
 export interface AgentSessionSendResult {
   stopReason: string
   text: string
+  /** 驱动能给到时的本回合用量 */
+  usage?: AgentTurnUsage | null
+  modelUsed?: string | null
 }
 
 export interface AgentSessionEventRecord {
   sessionId: string
   event: AgentSessionEvent
+  /** 以下三项由会话服务填，给界面按项目和用途过滤用 */
+  projectId: string
+  surface: AgentSessionSurface
+  phase: AgentSessionPhase | null
+}
+
+/** 驱动报告的阶段变化；只推给界面，不落库 */
+export interface AgentSessionStatusRecord {
+  sessionId: string
+  projectId: string
+  surface: AgentSessionSurface
+  phase: AgentSessionPhase | null
+  stage: AgentSessionStage
+  at: number
 }
 
 export interface PublishRecord {

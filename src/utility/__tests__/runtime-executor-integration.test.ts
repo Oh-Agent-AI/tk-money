@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(10)
+      expect(SCHEMA_VERSION).toBe(11)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
       const botTables = (
         rawDb
           .prepare(
@@ -366,6 +366,14 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           'last_active_at'
         ])
       )
+      // v11：会话按界面分开（bot / panel）；v10 的旧记录在迁移里统一补成 panel
+      expect(sessionColumns).toContain('surface')
+      const surfaceColumn = (
+        rawDb.prepare('PRAGMA table_info(agent_sessions)').all() as Array<Record<string, unknown>>
+      ).find((c) => String(c.name) === 'surface')
+      expect(surfaceColumn).toBeDefined()
+      expect(Number(surfaceColumn!.notnull)).toBe(1)
+      expect(String(surfaceColumn!.dflt_value).replace(/'/g, '')).toBe('panel')
       rawDb.close()
 
       const store = new AdeStore(v3DbPath, tempRoot)
