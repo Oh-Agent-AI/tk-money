@@ -5,13 +5,16 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import { BotProfileSection } from './BotProfileSection'
 import { BotCoordinatorSection } from './BotCoordinatorSection'
 import { BotExecutorsSection } from './BotExecutorsSection'
+import { BotMemorySection } from './BotMemorySection'
+import { ProjectDirectorySection } from './ProjectDirectorySection'
 
 /**
  * 右栏「Bot 设置」面板（spec §9.3）：介绍（名字 / 一句话定位 / 工作方式说明 + 模板）、
- * 主 Agent（本项目自设）、执行 Agent（全局共用，只读）。
+ * 主 Agent（本项目自设）、执行 Agent（全局共用，只读）、项目目录、记忆。
  */
 export function BotSettingsPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const projects = useAdeStore((s) => s.projects)
   const profile = useBotStore((s) => s.profile)
   const profileError = useBotStore((s) => s.profileError)
 
@@ -19,40 +22,48 @@ export function BotSettingsPanel() {
     return <PanelHint text="请先选择项目" />
   }
 
-  // getProfile 首次读取会写入默认值，所以正常情况下不会一直是 null；
-  // null 且没有错误，说明介绍还在加载
-  if (!profile && !profileError) {
-    return (
-      <PanelHint
-        text="Bot 介绍加载中…"
-        icon={<Loader2 className="w-4 h-4 animate-spin text-fg-muted" />}
-      />
-    )
-  }
-
-  if (!profile) {
-    return (
-      <PanelHint
-        text={profileError ?? 'Bot 介绍加载失败'}
-        icon={<AlertCircle className="w-4 h-4 text-danger-fg" />}
-        action={
-          <button
-            type="button"
-            onClick={() => void useBotStore.getState().loadProfile(selectedProjectId)}
-            className="px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-border text-xs text-foreground transition-colors cursor-pointer"
-          >
-            重试
-          </button>
-        }
-      />
-    )
-  }
+  const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 bg-background text-foreground">
-      <BotProfileSection profile={profile} />
+      {/* 介绍：首次读取会写入默认值；加载或失败时占位提示，不挡下面的设置项 */}
+      {profile ? (
+        <BotProfileSection profile={profile} />
+      ) : (
+        <ProfilePlaceholder projectId={selectedProjectId} error={profileError} />
+      )}
       <BotCoordinatorSection projectId={selectedProjectId} />
       <BotExecutorsSection />
+      <ProjectDirectorySection project={selectedProject} />
+      <BotMemorySection projectId={selectedProjectId} />
+    </div>
+  )
+}
+
+/** 介绍加载中 / 加载失败时的占位卡片（失败时给重试按钮） */
+function ProfilePlaceholder({ projectId, error }: { projectId: string; error: string | null }) {
+  if (error) {
+    return (
+      <div className="rounded-xl border border-border bg-card p-3.5 space-y-2">
+        <div className="text-xs font-semibold text-foreground">介绍</div>
+        <div className="text-[11px] text-danger-fg flex items-start gap-1.5">
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-px" />
+          <span className="min-w-0 break-words">{error}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => void useBotStore.getState().loadProfile(projectId)}
+          className="px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-border text-xs text-foreground transition-colors cursor-pointer"
+        >
+          重试
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="rounded-xl border border-border bg-card p-3.5 flex items-center gap-2 text-xs text-fg-subtle">
+      <Loader2 className="w-3.5 h-3.5 animate-spin text-fg-muted" />
+      Bot 介绍加载中…
     </div>
   )
 }

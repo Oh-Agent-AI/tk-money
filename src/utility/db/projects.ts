@@ -1,9 +1,90 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { CreateProjectInput, CreateSkuInput, Project, Sku } from '../../shared/contracts'
+import { writeMemoryFileSync } from '../memory/memory-file'
 import { newId, nowIso, type SqlRow } from './store-shared'
 import { rowToProject, rowToSku } from './rows'
 import type { AdeStore } from './store'
+
+// ==================== 项目目录校验 ====================
+
+/**
+ * 校验用户指定的项目目录（spec §9.1、§9.3）：
+ * 必须是绝对路径，且通过「写临时文件再删除」确认可写。
+ * 失败时抛出说清楚原因的中文错误。
+ */
+export function validateProjectDirectory(rawDir: string): string {
+  const trimmed = typeof rawDir === 'string' ? rawDir.trim() : ''
+  if (!trimmed) {
+    throw new Error('项目目录不能为空')
+  }
+  if (!isAbsolute(trimmed)) {
+    throw new Error(`项目目录必须是绝对路径：${trimmed}`)
+  }
+
+  const resolvedDir = resolve(trimmed)
+  if (existsSync(resolvedDir)) {
+    let dirStat
+    try {
+      dirStat = statSync(resolvedDir)
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      throw new Error(`无法访问项目目录（${resolvedDir}）：${detail}`)
+    }
+    if (!dirStat.isDirectory()) {
+      throw new Error(`项目目录不可用，该路径已存在且不是目录：${resolvedDir}`)
+    }
+  } else {
+    try {
+      mkdirSync(resolvedDir, { recursive: true })
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      throw new Error(`无法创建项目目录（${resolvedDir}）：${detail}`)
+    }
+  }
+
+  const probePath = join(resolvedDir, `.tk-money-write-probe-${process.pid}-${randomUUID()}.tmp`)
+  try {
+    writeFileSync(probePath, '', 'utf-8')
+    unlinkSync(probePath)
+  } catch (err) {
+    try {
+      if (existsSync(probePath)) {
+        unlinkSync(probePath)
+      }
+    } catch {
+      // 清理探针文件失败不掩盖原始写失败原因
+    }
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`项目目录不可写（${resolvedDir}）：${detail}`)
+  }
+
+  return resolvedDir
+}
+
+function ensureAssetsDirectory(assetRootDir: string): void {
+  if (existsSync(assetRootDir)) {
+    let dirStat
+    try {
+      dirStat = statSync(assetRootDir)
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      throw new Error(`无法访问项目素材目录（${assetRootDir}）：${detail}`)
+    }
+    if (!dirStat.isDirectory()) {
+      throw new Error(`项目目录下的 assets 路径已存在且不是目录：${assetRootDir}`)
+    }
+    return
+  }
+
+  try {
+    mkdirSync(assetRootDir, { recursive: true })
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`无法创建项目素材目录（${assetRootDir}）：${detail}`)
+  }
+}
 
 // ==================== Projects ====================
 
@@ -29,41 +110,21 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
   const budgetMonthlyUsd = input.budgetMonthlyUsd ?? 1500
   const isDemo = input.isDemo ? 1 : 0
 
-  let assetRootDir = input.assetRootDir?.trim() ?? ''
+  const requestedDir = input.projectDir?.trim() || input.assetRootDir?.trim() || ''
+  let assetRootDir = ''
   let memoryPath = ''
 
-  if (assetRootDir) {
-    memoryPath = join(assetRootDir, 'MEMORY.md')
-  } else if (store.dataDir) {
-    const projectDir = join(store.dataDir, 'projects', id)
-    assetRootDir = join(projectDir, 'assets')
+  if (requestedDir) {
+    const projectDir = validateProjectDirectory(requestedDir)
     memoryPath = join(projectDir, 'MEMORY.md')
-  }
-
-  if (memoryPath) {
-    const memDir = dirname(memoryPath)
-    mkdirSync(memDir, { recursive: true })
-    if (assetRootDir) {
-      mkdirSync(assetRootDir, { recursive: true })
-    }
-    if (!existsSync(memoryPath)) {
-      const defaultMemory = [
-        `# ${input.name} — 项目记忆 (MEMORY.md)`,
-        '',
-        `- 市场：${market}`,
-        `- 品类：${input.category}`,
-        `- 日预算上限：$${budgetDailyUsd} / 月预算上限：$${budgetMonthlyUsd}`,
-        `- 创建时间：${now}`,
-        '',
-        '## 核心结论与已验证打法',
-        '- （待 Growth Analyst 与 Research Agent 持续沉淀）',
-        '',
-        '## 禁用表达与合规红线',
-        '- 严禁夸大功效、虚构剧情或直接复用竞品原片画面。',
-        ''
-      ].join('\n')
-      writeFileSync(memoryPath, defaultMemory, 'utf-8')
-    }
+    assetRootDir = join(projectDir, 'assets')
+    ensureAssetsDirectory(assetRootDir)
+  } else if (store.dataDir) {
+    const projectDir = resolve(join(store.dataDir, 'projects', id))
+    memoryPath = join(projectDir, 'MEMORY.md')
+    assetRootDir = join(projectDir, 'assets')
+    mkdirSync(projectDir, { recursive: true })
+    mkdirSync(assetRootDir, { recursive: true })
   }
 
   store.db
@@ -87,7 +148,44 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
       now
     )
 
+  if (memoryPath) {
+    writeMemoryFileSync(store, id)
+  }
+
   return getProject(store, id)!
+}
+
+/**
+ * 更换项目目录（spec §9.3）：
+ * 校验目录为绝对路径且可写 → 创建目录与 assets/ → 更新 memory_path、asset_root_dir、updated_at → 重写 MEMORY.md。
+ * 不搬移旧目录里的任何文件。
+ */
+export function setProjectDirectory(
+  store: AdeStore,
+  projectId: string,
+  directory: string
+): Project {
+  const existing = getProject(store, projectId)
+  if (!existing) {
+    throw new Error(`项目不存在：${projectId}`)
+  }
+
+  const resolvedDir = validateProjectDirectory(directory)
+  const memoryPath = join(resolvedDir, 'MEMORY.md')
+  const assetRootDir = join(resolvedDir, 'assets')
+  ensureAssetsDirectory(assetRootDir)
+
+  store.db
+    .prepare(
+      `UPDATE projects
+       SET memory_path = ?, asset_root_dir = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(memoryPath, assetRootDir, nowIso(), projectId)
+
+  writeMemoryFileSync(store, projectId)
+
+  return getProject(store, projectId)!
 }
 
 // ==================== SKUs ====================

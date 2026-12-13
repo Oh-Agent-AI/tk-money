@@ -8,20 +8,39 @@ import type {
   Objective,
   ObjectiveScore,
   Project,
+  PromptMemoryEntry,
   Sku,
   Task
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { scoreKeyResults } from '../okr/scoring'
+import { memoryEntryDate, selectMemoryForPrompt } from '../memory/prompt-memory'
 
-// ==================== 对话上下文装配（spec §6.4） ====================
+// ==================== 对话上下文装配（spec §6.4 / §5.1 / §5.3 / §6.2） ====================
 //
 // 每回合一次性、只读地装配结构化上下文，交给模型。
-// 没有差量机制：每次都是一次独立调用。第 1 波不含项目记忆。
+// 项目记忆每回合都带；最近的对话只有第一回合带摘录，之后的回合不带
+// （常驻会话的原生上下文里已经有了），一次性调用照旧每回合带最近 20 条。
 
 /** 单条对话文本进入上下文前的截断长度 */
 const RECENT_MESSAGE_TEXT_LIMIT = 300
+/** 一次性调用照旧带最近 20 条（不变） */
 const RECENT_MESSAGE_COUNT = 20
+/**
+ * 第一回合摘录的预算（spec 5.3）：至少 20 条，合计不超过 8000 字。
+ * 20 条没用完预算就继续往前取；每条已截到 300 字，20 条最多 6000 字，下限总是带得满。
+ */
+const EXCERPT_MIN_COUNT = 20
+const EXCERPT_TOTAL_CHARS = 8000
+/** 摘录从最近的往前分页取，每次多看这么多条，直到预算用完或历史见底 */
+const EXCERPT_PAGE_SIZE = 50
+
+/** 最近对话的取法：window = 固定最近 20 条（一次性调用照旧）；excerpt = 第一回合的原文摘录；none = 不带（常驻会话的后续回合） */
+export type RecentMessagesMode = 'window' | 'excerpt' | 'none'
+
+export interface BuildConversationContextOptions {
+  recent?: RecentMessagesMode
+}
 
 export interface ConversationContext {
   project: Pick<Project, 'name' | 'market' | 'category' | 'budgetDailyUsd' | 'budgetMonthlyUsd'>
@@ -40,6 +59,16 @@ export interface ConversationContext {
   needsYouTasks: Task[]
   runningTasks: Task[]
   pendingApprovals: Approval[]
+  /** 项目记忆（spec 6.2）：已按 30 条 / 2000 字选过，渲染时只取 inPrompt 的条目；每回合都带 */
+  memory: PromptMemoryEntry[]
+  /** 常驻会话的后续回合不带最近对话（原生会话里已有）；一次性调用和第一回合为 true */
+  recentIncluded: boolean
+  /** 摘录没带全（spec 5.3）：更早的对话没有带，渲染时在最近对话一节开头写明 */
+  recentOmittedEarlier: boolean
+  /** 这次带的是第一回合的摘录（不是一次性调用的固定窗口）：渲染时写明这是新会话、之前的内容以它为准 */
+  recentIsExcerpt: boolean
+  /** 上一段对话的摘要（spec 5.4）：最近一条由 Agent 生成的摘要；只在第一回合且做过摘要时才有 */
+  previousSummary: string | null
   recentMessages: Array<{ role: BotMessage['role']; text: string }>
 }
 
@@ -51,7 +80,105 @@ function truncateText(text: string, limit: number): string {
   return `${normalized.slice(0, limit)}…`
 }
 
-export function buildConversationContext(store: AdeStore, projectId: string): ConversationContext {
+interface RecentExcerpt {
+  messages: Array<{ role: BotMessage['role']; text: string }>
+  /** 预算用完时更早的对话没带到 */
+  omittedEarlier: boolean
+  /** 最近一条由 Agent 生成的摘要（kind = 'summary' 且 generatedBy 非空） */
+  previousSummary: string | null
+}
+
+/**
+ * 第一回合的原文摘录（spec 5.3 / 5.4）：取最近的对话，至少 20 条，合计不超过 8000 字；
+ * 20 条没用完预算就继续往前取。系统发出的卡片和报告照旧算在内，summary 行除外。
+ * 摘要行同时用来找出「最近一条成功的摘要」，新会话的第一回合在摘录之外单独带上。
+ */
+function collectRecentExcerpt(store: AdeStore, projectId: string): RecentExcerpt {
+  const messages: Array<{ role: BotMessage['role']; text: string }> = []
+  let totalChars = 0
+  let scanned = 0
+  let omittedEarlier = false
+  let previousSummary: string | null = null
+
+  // listBotMessages 带 limit 返回按时间正序的最近 limit 行；从新到旧扫，每次多看一页
+  while (true) {
+    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
+    const fresh = page.slice(scanned)
+    if (fresh.length === 0) break
+    let budgetExhausted = false
+    for (let i = fresh.length - 1; i >= 0; i--) {
+      const message = fresh[i]
+      // 摘要行（成功与失败都在内）不进摘录；从新到旧第一个 generatedBy 非空的就是最新一条成功摘要
+      if (message.kind === 'summary') {
+        if (previousSummary === null && message.generatedBy) {
+          previousSummary = message.text.trim() || null
+        }
+        continue
+      }
+      const text = truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
+      // 前 20 条必带（每条已截到 300 字，最多 6000 字）；之后只在预算装得下时再往前取
+      if (messages.length >= EXCERPT_MIN_COUNT && totalChars + text.length > EXCERPT_TOTAL_CHARS) {
+        // 这一条都没带上，更早的更不会带：写明有省略
+        omittedEarlier = true
+        budgetExhausted = true
+        break
+      }
+      messages.push({ role: message.role, text })
+      totalChars += text.length
+    }
+    if (budgetExhausted) break
+    scanned += fresh.length
+  }
+
+  // 摘要在摘录预算之外也要找到：最近的对话装不下预算时继续往前只找摘要行
+  while (previousSummary === null) {
+    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
+    const fresh = page.slice(scanned)
+    if (fresh.length === 0) break
+    for (let i = fresh.length - 1; i >= 0; i--) {
+      const message = fresh[i]
+      if (message.kind === 'summary' && message.generatedBy) {
+        previousSummary = message.text.trim() || null
+        break
+      }
+    }
+    scanned += fresh.length
+  }
+
+  messages.reverse()
+  return { messages, omittedEarlier, previousSummary }
+}
+
+/**
+ * 一次性调用的最近对话（不变）：最近 20 条对话，每条截到 300 字。
+ * 摘要行（spec 5.4）不是对话，跳过后往前补足 20 条。
+ */
+function collectRecentWindow(store: AdeStore, projectId: string) {
+  const messages: ConversationContext['recentMessages'] = []
+  let scanned = 0
+  while (messages.length < RECENT_MESSAGE_COUNT) {
+    const page = store.listBotMessages(projectId, scanned + EXCERPT_PAGE_SIZE)
+    const fresh = page.slice(scanned)
+    if (fresh.length === 0) break
+    for (let i = fresh.length - 1; i >= 0 && messages.length < RECENT_MESSAGE_COUNT; i--) {
+      const message = fresh[i]
+      if (message.kind === 'summary') continue
+      messages.push({
+        role: message.role,
+        text: truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
+      })
+    }
+    scanned += fresh.length
+  }
+  return messages.reverse()
+}
+
+export function buildConversationContext(
+  store: AdeStore,
+  projectId: string,
+  options?: BuildConversationContextOptions
+): ConversationContext {
+  const recentMode = options?.recent ?? 'window'
   const project = store.getProject(projectId)
   if (!project) {
     throw new Error(`Project not found: ${projectId}`)
@@ -75,10 +202,12 @@ export function buildConversationContext(store: AdeStore, projectId: string): Co
   )
   const runningTasks = tasks.filter((t) => t.status === 'running')
 
-  const recentMessages = store.listBotMessages(projectId, RECENT_MESSAGE_COUNT).map((message) => ({
-    role: message.role,
-    text: truncateText(message.text, RECENT_MESSAGE_TEXT_LIMIT)
-  }))
+  // 项目记忆每回合都带（spec 6.2）：按 30 条 / 2000 字选好，渲染时只取 inPrompt 的条目
+  const memory = selectMemoryForPrompt(store.listProjectMemory(projectId))
+
+  const excerpt =
+    recentMode === 'excerpt' ? collectRecentExcerpt(store, projectId) : null
+  const recentMessages = recentMode === 'window' ? collectRecentWindow(store, projectId) : (excerpt?.messages ?? [])
 
   return {
     project: {
@@ -115,6 +244,11 @@ export function buildConversationContext(store: AdeStore, projectId: string): Co
     needsYouTasks,
     runningTasks,
     pendingApprovals: store.listApprovals(projectId).filter((a) => a.status === 'pending'),
+    memory,
+    recentIncluded: recentMode !== 'none',
+    recentOmittedEarlier: excerpt?.omittedEarlier ?? false,
+    recentIsExcerpt: recentMode === 'excerpt',
+    previousSummary: excerpt?.previousSummary ?? null,
     recentMessages
   }
 }
@@ -204,13 +338,46 @@ export function renderContextAsText(ctx: ConversationContext): string {
     }`
   )
 
-  lines.push('【最近对话】')
-  if (ctx.recentMessages.length > 0) {
-    for (const message of ctx.recentMessages) {
-      lines.push(`- ${message.role === 'user' ? 'CEO' : 'Bot'}：${message.text}`)
+  // 项目记忆每回合都带（spec 6.2）：一条一行，标来源和日期，标题写明是 CEO 交代和复盘确认的事
+  const memoryInPrompt = ctx.memory.filter((entry) => entry.inPrompt)
+  lines.push('【CEO 交代和复盘确认的事】')
+  if (memoryInPrompt.length > 0) {
+    for (const entry of memoryInPrompt) {
+      const sourceLabel = entry.source === 'ceo' ? 'CEO 交代' : '复盘经验'
+      lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
     }
   } else {
-    lines.push('- （还没有对话）')
+    lines.push('（暂无）')
+  }
+
+  // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
+  if (ctx.previousSummary) {
+    lines.push('【上一段对话的摘要】')
+    lines.push('以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准')
+    lines.push(ctx.previousSummary)
+  }
+
+  // 常驻会话的后续回合不带最近对话（原生会话里已有，spec 5.1）
+  if (ctx.recentIncluded) {
+    lines.push('【最近对话】')
+    // 第一回合的摘录（spec 5.1、5.3）：新会话里没有别的历史，写明之前的内容以这里为准。
+    // 不写这句时实测模型会答「拿不到更早的历史」：它不把这一节当成这个对话里发生过的事
+    if (ctx.recentIsExcerpt) {
+      lines.push(
+        '以下是你和 CEO 在这个项目里之前的对话。你现在在一个新的会话里，之前的内容只有这里带的这些'
+      )
+    }
+    // 摘录没带全时写明（spec 5.3）
+    if (ctx.recentOmittedEarlier) {
+      lines.push('[更早的对话没有带]')
+    }
+    if (ctx.recentMessages.length > 0) {
+      for (const message of ctx.recentMessages) {
+        lines.push(`- ${message.role === 'user' ? 'CEO' : 'Bot'}：${message.text}`)
+      }
+    } else {
+      lines.push('- （还没有对话）')
+    }
   }
 
   return lines.join('\n')

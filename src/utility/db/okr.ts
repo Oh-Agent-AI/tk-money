@@ -1,15 +1,17 @@
-import type {
-  KeyResult,
-  KrDirection,
-  KrEvaluation,
-  KrEvidence,
-  KrEvaluationKind,
-  KrMetricSpec,
-  Objective,
-  ProjectMemoryEntry,
-  RetroReport,
-  RetroReviewStatus,
-  Retrospective
+import {
+  PROJECT_MEMORY_LIMITS,
+  type KeyResult,
+  type KrDirection,
+  type KrEvaluation,
+  type KrEvidence,
+  type KrEvaluationKind,
+  type KrMetricSpec,
+  type Objective,
+  type ProjectMemoryEntry,
+  type ProjectMemorySource,
+  type RetroReport,
+  type RetroReviewStatus,
+  type Retrospective
 } from '../../shared/contracts'
 import { newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
@@ -81,6 +83,7 @@ export function rowToProjectMemoryEntry(row: SqlRow): ProjectMemoryEntry {
     id: String(row.id),
     projectId: String(row.project_id),
     content: String(row.content),
+    source: row.source === 'ceo' ? 'ceo' : 'retro',
     sourceRetrospectiveId: row.source_retrospective_id == null
       ? null
       : String(row.source_retrospective_id),
@@ -259,8 +262,27 @@ export function updateKeyResultRow(
 export interface CreateProjectMemoryInput {
   projectId: string
   content: string
+  source?: ProjectMemorySource
   sourceRetrospectiveId?: string | null
   createdAt?: string
+}
+
+function normalizeMemoryContent(content: string, enforceMaxChars: boolean): string {
+  const trimmed = content.trim()
+  if (trimmed.length === 0) {
+    throw new Error('要记住的内容不能为空')
+  }
+  if (enforceMaxChars && Array.from(trimmed).length > PROJECT_MEMORY_LIMITS.entryChars) {
+    throw new Error(`记忆内容过长，一条记忆最多 ${PROJECT_MEMORY_LIMITS.entryChars} 字`)
+  }
+  return trimmed
+}
+
+export function getProjectMemory(store: AdeStore, id: string): ProjectMemoryEntry | null {
+  const row = store.db.prepare('SELECT * FROM project_memory WHERE id = ?').get(id) as
+    | SqlRow
+    | undefined
+  return row ? rowToProjectMemoryEntry(row) : null
 }
 
 export function createProjectMemory(
@@ -269,14 +291,43 @@ export function createProjectMemory(
 ): ProjectMemoryEntry {
   const id = newId('mem')
   const createdAt = input.createdAt ?? nowIso()
+  const source: ProjectMemorySource = input.source ?? 'retro'
+  // CEO 手动添加或「记住：」命令写入时强制校验 200 字上限
+  const content = normalizeMemoryContent(input.content, source === 'ceo')
   store.db
     .prepare(
-      `INSERT INTO project_memory (id, project_id, content, source_retrospective_id, created_at)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO project_memory (id, project_id, content, source, source_retrospective_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(id, input.projectId, input.content, input.sourceRetrospectiveId ?? null, createdAt)
-  const row = store.db.prepare('SELECT * FROM project_memory WHERE id = ?').get(id) as SqlRow
-  return rowToProjectMemoryEntry(row)
+    .run(id, input.projectId, content, source, input.sourceRetrospectiveId ?? null, createdAt)
+  return getProjectMemory(store, id)!
+}
+
+/** 修改一条记忆的内容；不改动来源与创建时间，编辑不改变排序 */
+export function updateProjectMemoryContent(
+  store: AdeStore,
+  id: string,
+  content: string
+): ProjectMemoryEntry {
+  const existing = getProjectMemory(store, id)
+  if (!existing) {
+    throw new Error(`项目记忆不存在: ${id}`)
+  }
+  const normalized = normalizeMemoryContent(content, true)
+  store.db
+    .prepare('UPDATE project_memory SET content = ? WHERE id = ?')
+    .run(normalized, id)
+  return getProjectMemory(store, id)!
+}
+
+/** 删除一条记忆；返回被删条目以便调用方获知所属项目，不存在时返回 null */
+export function deleteProjectMemory(store: AdeStore, id: string): ProjectMemoryEntry | null {
+  const existing = getProjectMemory(store, id)
+  if (!existing) {
+    return null
+  }
+  store.db.prepare('DELETE FROM project_memory WHERE id = ?').run(id)
+  return existing
 }
 
 export function listProjectMemory(store: AdeStore, projectId: string): ProjectMemoryEntry[] {

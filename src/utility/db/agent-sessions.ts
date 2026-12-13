@@ -4,6 +4,7 @@ import type {
   AgentSessionEventType,
   AgentSessionSurface,
   AgentSessionSummary,
+  AgentSessionTitleSource,
   CreateAgentSessionInput,
   UpdateAgentSessionInput
 } from '../../shared/contracts'
@@ -117,11 +118,63 @@ export function listAgentSessionSummaries(
        ORDER BY s.last_active_at DESC, s.created_at DESC`
     )
     .all(projectId, surface) as SqlRow[]
-  return rows.map((row) => ({
-    ...rowToAgentSession(row),
-    title: deriveAgentSessionTitle(firstUserMessageText(row.first_user_payload)),
-    messageCount: Number(row.user_message_count ?? 0)
-  }))
+  return rows.map((row) => {
+    const session = rowToAgentSession(row)
+    const storedTitle = session.title?.trim() ?? ''
+    return {
+      ...session,
+      title: storedTitle || deriveAgentSessionTitle(firstUserMessageText(row.first_user_payload)),
+      titleSource: storedTitle ? session.titleSource : null,
+      messageCount: Number(row.user_message_count ?? 0)
+    }
+  })
+}
+
+/**
+ * 更新会话标题与来源：
+ * - CEO 改过的名（user）不会被后续 model 起名覆盖；
+ * - 传空串或 null 清空已保存标题，恢复由第一条用户消息推导；
+ * - 不修改 last_active_at，避免改名打乱列表排序。
+ */
+export function updateAgentSessionTitle(
+  store: AdeStore,
+  sessionId: string,
+  title: string | null,
+  source: AgentSessionTitleSource | null
+): AgentSession {
+  const current = getAgentSession(store, sessionId)
+  if (!current) {
+    throw new Error(`Agent session not found: ${sessionId}`)
+  }
+  if (source === 'model' && current.titleSource === 'user') {
+    return current
+  }
+  const normalized = title == null ? '' : title.trim()
+  const nextTitle = normalized.length > 0 ? normalized : null
+  const nextSource = nextTitle ? source : null
+  store.db
+    .prepare(
+      'UPDATE agent_sessions SET title = ?, title_source = ?, updated_at = ? WHERE id = ?'
+    )
+    .run(nextTitle, nextSource, nowIso(), sessionId)
+  return getAgentSession(store, sessionId)!
+}
+
+/** 记录会话启动 Agent 时使用的工作目录；不修改 last_active_at */
+export function setAgentSessionWorkDir(
+  store: AdeStore,
+  sessionId: string,
+  workDir: string | null
+): AgentSession {
+  const current = getAgentSession(store, sessionId)
+  if (!current) {
+    throw new Error(`Agent session not found: ${sessionId}`)
+  }
+  const normalized = workDir == null ? null : workDir.trim() || null
+  store.db
+    .prepare('UPDATE agent_sessions SET work_dir = ?, updated_at = ? WHERE id = ?')
+    .run(normalized, nowIso(), sessionId)
+  return getAgentSession(store, sessionId)!
 }
 
 /** 进程不会跨应用重启存活：启动时把上次留下的 active 会话记录统一关掉 */

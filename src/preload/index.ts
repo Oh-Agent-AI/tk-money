@@ -12,6 +12,7 @@ import type {
   AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
+  AppSettings,
   BotProfile,
   BrowserBounds,
   BrowserViewState,
@@ -26,6 +27,8 @@ import type {
   ImportAssetInput,
   OkrDraft,
   PlanScope,
+  ProjectMemoryAddInput,
+  ProjectMemoryUpdateInput,
   RecordMetricInput,
   RegisterPublishInput,
   ReviewTaskInput,
@@ -49,7 +52,23 @@ import {
 const api: AdeRendererApi = {
   projects: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
-    create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input)
+    create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
+    setDirectory: (projectId: string, directory: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory })
+  },
+
+  memory: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LIST, { projectId }),
+    add: (input: ProjectMemoryAddInput) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_ADD, input),
+    update: (input: ProjectMemoryUpdateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPDATE, input),
+    remove: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_REMOVE, { id })
+  },
+
+  settings: {
+    get: () => ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_GET),
+    update: (patch: Partial<AppSettings>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_UPDATE, patch)
   },
 
   skus: {
@@ -221,6 +240,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RESUME, { sessionId }),
     remove: (sessionId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_REMOVE, { sessionId }),
+    rename: (sessionId: string, title: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RENAME, { sessionId, title }),
     onEvent: (listener: (record: AgentSessionEventRecord) => void) => {
       const handler = (_event: IpcRendererEvent, record: AgentSessionEventRecord): void => {
         listener(record)

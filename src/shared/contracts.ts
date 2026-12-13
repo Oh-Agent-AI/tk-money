@@ -200,6 +200,8 @@ export interface ImportAssetInput {
   skuId?: string | null
   kind: Asset['kind']
   filePath: string
+  /** 是否同时拷贝一份到项目目录的 assets/ 下 */
+  copyToProject?: boolean
 }
 
 export interface AnalyzeBenchmarkInput {
@@ -261,6 +263,10 @@ export interface Project {
   budgetMonthlyUsd: number
   assetRootDir: string
   memoryPath: string
+  /** 项目目录（memoryPath 所在目录，由 rowToProject 算出，不单独建列） */
+  projectDir: string
+  /** 项目目录是否已不存在（只在 projects.list 返回时由工具进程填充） */
+  directoryMissing?: boolean
   status: 'active' | 'archived'
   isDemo: boolean
   createdAt: string
@@ -274,6 +280,13 @@ export interface CreateProjectInput {
   budgetDailyUsd?: number
   budgetMonthlyUsd?: number
   assetRootDir?: string
+  /** 可选项目目录；不传时使用应用数据目录下的默认位置 */
+  projectDir?: string
+}
+
+export interface SetProjectDirectoryResult {
+  project: Project
+  memoryFileError: string | null
 }
 
 export interface Sku {
@@ -549,12 +562,22 @@ export type AgentSessionEventType =
   | 'error'
   /** 用户自己发的消息；由会话服务在每回合开始前落库 */
   | 'user'
+  /** 会话级系统提示（例如原生会话续接失败后在新会话中继续） */
+  | 'notice'
+
+/** notice 事件的载荷类型 */
+export type AgentSessionNotice = {
+  kind: 'native_session_replaced'
+}
+
+/** 会话标题来源：model = Agent 起名，user = CEO 手动改名 */
+export type AgentSessionTitleSource = 'model' | 'user'
 
 /** 会话给哪个界面用：bot = 项目 Bot 的对话回合，panel = Agent 会话面板 */
 export type AgentSessionSurface = 'bot' | 'panel'
 
-/** Bot 回合所处的阶段；面板会话为 null */
-export type AgentSessionPhase = 'interpret' | 'plan'
+/** Bot 回合所处的阶段（含换会话前整理摘要）；面板会话为 null */
+export type AgentSessionPhase = 'interpret' | 'plan' | 'summarize'
 
 /** 驱动在回合里报告的阶段：已提交、思考中、输出中。只推给界面，不落库 */
 export type AgentSessionStage = 'submitted' | 'thinking' | 'writing'
@@ -580,6 +603,12 @@ export interface AgentSession {
   modelOverride: string | null
   effort: string | null
   status: AgentSessionStatus
+  /** 会话保存的标题（为空时在列表里按首条用户消息现算） */
+  title: string | null
+  /** 标题来源：model 或 user；未保存标题时为 null */
+  titleSource: AgentSessionTitleSource | null
+  /** 启动 Agent 时的工作目录；为空表示沿用升级前默认目录 */
+  workDir: string | null
   createdAt: string
   updatedAt: string
   lastActiveAt: string
@@ -637,8 +666,10 @@ export interface AgentSessionSendResult {
 
 /** Agent 会话列表里的一行：会话记录，加上给人看的标题 */
 export interface AgentSessionSummary extends AgentSession {
-  /** 第一条用户消息的摘要；还没有消息时为空字符串 */
+  /** 显示用的标题：优先使用保存的标题，没有则由第一条用户消息推出来 */
   title: string
+  /** 保存标题的来源（使用首条消息推导时为 null） */
+  titleSource: AgentSessionTitleSource | null
   /** 用户在这个会话里发过的消息条数 */
   messageCount: number
   /** 常驻进程此刻在本应用里；为 false 时（例如重启之后）发消息会按原生会话 id 续接 */
@@ -922,7 +953,14 @@ export const DEFAULT_STAGE_CAPABILITIES: Record<AccountStage, AccountCapabilitie
 
 export type BotMessageRole = 'user' | 'bot'
 
-export type BotMessageKind = 'text' | 'plan' | 'progress' | 'needs_you' | 'report' | 'retro'
+export type BotMessageKind =
+  | 'text'
+  | 'plan'
+  | 'progress'
+  | 'needs_you'
+  | 'report'
+  | 'retro'
+  | 'summary'
 
 export type BotWorkflowState = 'idle' | 'planning' | 'running' | 'waiting' | 'paused'
 
@@ -1166,12 +1204,51 @@ export interface Retrospective {
   reviewNote: string | null
 }
 
+/** 项目记忆来源：ceo = CEO 交代，retro = 复盘确认写入 */
+export type ProjectMemorySource = 'ceo' | 'retro'
+
+/** 项目记忆的条数与字数上限（spec §6.1 / §6.2） */
+export const PROJECT_MEMORY_LIMITS = {
+  entryChars: 200,
+  count: 30,
+  totalChars: 2000
+} as const
+
 export interface ProjectMemoryEntry {
   id: string
   projectId: string
   content: string
+  source: ProjectMemorySource
   sourceRetrospectiveId: string | null
   createdAt: string
+  /** 是否被带进管家提示词（由 selectMemoryForPrompt 计算；列表接口填充） */
+  inPrompt?: boolean
+}
+
+/** 带进提示词计算结果的一条项目记忆 */
+export interface PromptMemoryEntry extends ProjectMemoryEntry {
+  inPrompt: boolean
+}
+
+/** Bot 设置面板「记忆」一节的汇总返回 */
+export interface ProjectMemoryOverview {
+  entries: PromptMemoryEntry[]
+  carriedCount: number
+  carriedChars: number
+  omittedCount: number
+  limitCount: number
+  limitChars: number
+  memoryFileError: string | null
+}
+
+export interface ProjectMemoryAddInput {
+  projectId: string
+  content: string
+}
+
+export interface ProjectMemoryUpdateInput {
+  id: string
+  content: string
 }
 
 /** 「目标」面板一次取齐的数据 */
@@ -1238,4 +1315,18 @@ export interface UpdateBotProfileInput {
   name?: string
   tagline?: string
   instructions?: string
+}
+
+// ==================== 应用设置 ====================
+
+export interface AppSettings {
+  /** 是否让 Agent 自动为新会话起标题 */
+  agentAutoName: boolean
+  /** 是否在换会话前让 Agent 整理这段对话的摘要 */
+  botSummarize: boolean
+}
+
+export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = {
+  agentAutoName: true,
+  botSummarize: true
 }

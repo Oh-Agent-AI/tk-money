@@ -4,6 +4,7 @@ import {
   Brain,
   Check,
   CircleAlert,
+  Info,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -62,7 +63,14 @@ type TimelineItem =
       request: PermissionPayload
       answeredWith: string | null
     }
-  | { key: string; kind: 'notice'; text: string; tone: 'error' | 'info' }
+  | {
+      key: string
+      kind: 'notice'
+      text: string
+      tone: 'error' | 'info'
+      /** 原生会话续接失败、退回新开（spec §8.4）：按一行状态显示，不走提示卡片 */
+      replaced?: boolean
+    }
 
 function appendItem(items: TimelineItem[], next: TimelineItem): TimelineItem[] {
   // 连续文本/思考合并成同一段，避免每个 chunk 一行
@@ -140,6 +148,20 @@ function applyEvent(items: TimelineItem[], event: AgentSessionEvent): TimelineIt
           kind: 'notice',
           tone: 'error',
           text: typeof payload.message === 'string' ? payload.message : '会话出错'
+        }
+      ]
+    case 'notice':
+      // 原生会话悄悄换了（闲置回收后续接失败，驱动退回新开，spec §8.4）：
+      // 落库的 notice 事件渲染成一行状态，重开面板读历史时也能看到
+      if (payload.kind !== 'native_session_replaced') return items
+      return [
+        ...items,
+        {
+          key: `e${event.seq}`,
+          kind: 'notice',
+          tone: 'info',
+          text: '已在新会话中继续',
+          replaced: true
         }
       ]
     default:
@@ -246,6 +268,15 @@ export function AgentSessionPanel() {
   const [turnSessionId, setTurnSessionId] = useState<string | null>(null)
   /** 列表里正在等确认删除的那一条 */
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  /** 会话标题就地改名（spec §8.2）：编辑状态与草稿 */
+  const [editingTitle, setEditingTitle] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const titleInputRef = useRef<HTMLInputElement | null>(null)
+
+  // 进入标题编辑时聚焦并全选（同 BotNameField 的就地编辑样式）
+  useEffect(() => {
+    if (editingTitle) titleInputRef.current?.select()
+  }, [editingTitle])
   /** 最近一条记进会话事件流的错误：同一个失败不在横幅里再报一遍 */
   const lastErrorEventRef = useRef<{ id: string | null; at: number }>({ id: null, at: 0 })
   const [error, setError] = useState<string | null>(null)
@@ -339,6 +370,8 @@ export function AgentSessionPanel() {
       setTurnStage(null)
       // 先清掉上一条会话的内容，历史读回来之前不留别人的对话
       setItems([])
+      // 换会话时退出标题编辑，避免把上一个会话的草稿存到新会话上
+      setEditingTitle(false)
       try {
         const events = await window.ade.agentSession.events(summary.id)
         // 期间用户又点了别的会话：这份历史不再属于当前打开的
@@ -361,6 +394,7 @@ export function AgentSessionPanel() {
     setItems([])
     setError(null)
     setTurnStage(null)
+    setEditingTitle(false)
   }
 
   const handleRuntimeChange = (next: RuntimeProviderId) => {
@@ -475,6 +509,29 @@ export function AgentSessionPanel() {
       // 界面状态已先改好；关闭失败不影响继续操作
     }
     await refreshList()
+  }
+
+  /**
+   * 会话标题就地改名（spec §8.2）：Enter 保存、Esc 取消，title_source 记为 user。
+   * 内容没变就不发请求；改完当前标题与列表那一行一起刷新（都读 summaries 的 title）。
+   */
+  const commitTitle = async (): Promise<void> => {
+    const target = session
+    setEditingTitle(false)
+    if (!target) return
+    const trimmed = titleDraft.trim()
+    const currentTitle = sessions.find((item) => item.id === target.id)?.title ?? target.title
+    if (!trimmed || trimmed === currentTitle) return
+    try {
+      const renamed = await window.ade.agentSession.rename(target.id, trimmed)
+      setSession(renamed)
+      if (liveRef.current.id === renamed.id) {
+        liveRef.current = { id: renamed.id, session: renamed }
+      }
+      await refreshList()
+    } catch (err) {
+      setError(errorMessage(err))
+    }
   }
 
   // 量这一屏有多宽（开合右栏、拖窗口都会变）：先量再画，列表不会先展开再收起地闪一下
@@ -660,9 +717,41 @@ export function AgentSessionPanel() {
         {session && (
           <header className="px-6 pt-3 pb-1 shrink-0 flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <div data-testid="session-title" className="text-sm font-semibold text-foreground truncate">
-                {selected?.title || '新会话'}
-              </div>
+              {editingTitle ? (
+                // 就地改名（spec §8.2）：Enter 保存、Esc 取消，失焦也按保存处理
+                <input
+                  ref={titleInputRef}
+                  data-testid="session-title-edit"
+                  type="text"
+                  value={titleDraft}
+                  maxLength={40}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void commitTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      void commitTitle()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setEditingTitle(false)
+                    }
+                  }}
+                  className="w-full rounded-lg bg-input border border-border-hover focus:border-border-hover px-2 py-1 text-sm font-semibold text-foreground focus:outline-none"
+                />
+              ) : (
+                <button
+                  type="button"
+                  data-testid="session-title"
+                  title="点击修改标题"
+                  onClick={() => {
+                    setTitleDraft(selected?.title || session.title || '')
+                    setEditingTitle(true)
+                  }}
+                  className="block max-w-full truncate text-sm font-semibold text-foreground text-left rounded-md px-1 -ml-1 hover:bg-hover transition-colors cursor-pointer"
+                >
+                  {selected?.title || '新会话'}
+                </button>
+              )}
               <div className="mt-0.5 text-[11px] text-fg-muted truncate">
                 {sessionRuntimeLabel(session.runtimeId)} ·{' '}
                 {sessionModelLabel(session.runtimeId, session.modelOverride)}
@@ -807,6 +896,19 @@ export function AgentSessionPanel() {
                         </button>
                       </div>
                     )}
+                  </div>
+                )
+              }
+              if (item.kind === 'notice' && item.replaced) {
+                // 「已在新会话中继续」：一行状态，不是出错卡片（spec §8.4）
+                return (
+                  <div
+                    key={item.key}
+                    data-testid="session-notice-replaced"
+                    className="flex items-center gap-1.5 text-[11px] text-fg-muted py-0.5"
+                  >
+                    <Info className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>{item.text}</span>
                   </div>
                 )
               }

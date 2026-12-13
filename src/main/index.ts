@@ -223,6 +223,7 @@ function registerIpcHandlers(
   const forwardedChannels = [
     IPC_CHANNELS.PROJECTS_LIST,
     IPC_CHANNELS.PROJECTS_CREATE,
+    IPC_CHANNELS.PROJECTS_SET_DIRECTORY,
     IPC_CHANNELS.SKUS_LIST,
     IPC_CHANNELS.SKUS_CREATE,
     IPC_CHANNELS.ACCOUNTS_LIST,
@@ -277,6 +278,13 @@ function registerIpcHandlers(
     IPC_CHANNELS.AGENT_SESSION_SUMMARIES,
     IPC_CHANNELS.AGENT_SESSION_RESUME,
     IPC_CHANNELS.AGENT_SESSION_REMOVE,
+    IPC_CHANNELS.AGENT_SESSION_RENAME,
+    IPC_CHANNELS.MEMORY_LIST,
+    IPC_CHANNELS.MEMORY_ADD,
+    IPC_CHANNELS.MEMORY_UPDATE,
+    IPC_CHANNELS.MEMORY_REMOVE,
+    IPC_CHANNELS.SETTINGS_GET,
+    IPC_CHANNELS.SETTINGS_UPDATE,
     IPC_CHANNELS.OKR_OVERVIEW,
     IPC_CHANNELS.OKR_SET_OBJECTIVE,
     IPC_CHANNELS.OKR_RECORD_METRIC,
@@ -419,13 +427,16 @@ function registerIpcHandlers(
   ipcMain.handle(
     IPC_CHANNELS.DIALOG_PICK_FILES,
     async (_event, options?: FilePickerOptions): Promise<string[]> => {
-      const properties: OpenDialogOptions['properties'] = ['openFile']
+      const isDirectory = Boolean(options?.directory)
+      const properties: OpenDialogOptions['properties'] = isDirectory
+        ? ['openDirectory', 'createDirectory']
+        : ['openFile']
       if (options?.multiSelections) {
         properties.push('multiSelections')
       }
       const dialogOptions: OpenDialogOptions = {
         title: options?.title,
-        filters: options?.filters,
+        filters: isDirectory ? undefined : options?.filters,
         properties
       }
       const result =
@@ -433,8 +444,11 @@ function registerIpcHandlers(
           ? await dialog.showOpenDialog(mainWindow, dialogOptions)
           : await dialog.showOpenDialog(dialogOptions)
       const filePaths = result.canceled ? [] : result.filePaths
-      for (const p of filePaths) {
-        allowMediaPath(p)
+      // 选目录时不加入媒体允许列表，避免把整棵任意目录暴露给 ade-media://
+      if (!isDirectory) {
+        for (const p of filePaths) {
+          allowMediaPath(p)
+        }
       }
       return filePaths
     }

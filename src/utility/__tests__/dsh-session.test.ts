@@ -220,4 +220,45 @@ rl.on('line', (line) => {
       await session.waitForExit()
     }
   }, 30_000)
+
+  it('does not call session/list for cli_dsh when readNativeTitle is invoked', async () => {
+    const dir = makeTempDir('dsh-session-no-list-')
+    const script = join(dir, 'agent.mjs')
+    const callsLog = join(dir, 'calls.log')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+import { appendFileSync } from 'node:fs'
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  appendFileSync(${JSON.stringify(callsLog)}, msg.method + '\\n')
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-dsh-1', configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const session = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      await session.start()
+      expect(await session.readNativeTitle(5_000)).toBeNull()
+      expect(readFileSync(callsLog, 'utf-8').trim().split('\n')).toEqual([
+        'initialize',
+        'session/new'
+      ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
 })

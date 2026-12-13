@@ -318,6 +318,8 @@ rl.on('line', (line) => {
         return { stopReason: 'end_turn', text }
       }
     })
+    // 关闭自动起名，专注验证同一会话发送队列的串行顺序
+    fx.store.updateAppSettings({ agentAutoName: false })
     const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
 
     const first = fx.service.send(session.id, 'first')
@@ -364,6 +366,8 @@ rl.on('line', (line) => {
         return { stopReason: 'end_turn', text }
       }
     })
+    // 关闭自动起名，专注验证 user 事件与首轮 prompt 的先后顺序
+    fx.store.updateAppSettings({ agentAutoName: false })
     fx.service.onEvent((record) => {
       if (record.event.type === 'user') order.push('user')
     })
@@ -682,6 +686,8 @@ describe('AgentSessionService session list', () => {
 
   it('lists only panel sessions, newest first, titled by the first user message', async () => {
     const fx = setup({ nativeSessionId: 'native-1' })
+    // 关闭自动起名，验证未存标题时回退取第一条用户消息的第一行
+    fx.store.updateAppSettings({ agentAutoName: false })
     const older = await openPanel(fx, { fresh: true })
     await fx.service.send(older.id, '  帮我把童鞋的竞品分镜拆出来，\n再列一个拍摄清单  ')
     fx.service.close(older.id)

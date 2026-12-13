@@ -344,6 +344,55 @@ rl.on('line', (line) => {
       await session.waitForExit()
     }
   }, 30_000)
+
+  it('reads native session title via session/list and returns null when missing or failed', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+let listCount = 0
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: ${MCODE_INIT_RESULT} })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'mvs-title-1', configOptions: [] } })
+  } else if (msg.method === 'session/list') {
+    listCount++
+    if (listCount === 1) {
+      send({
+        id: msg.id,
+        result: {
+          sessions: [
+            { sessionId: 'mvs-other', cwd: '/tmp', title: '别的话题' },
+            { sessionId: 'mvs-title-1', cwd: '/tmp', title: '  东南亚童鞋选品思路  ' }
+          ]
+        }
+      })
+    } else if (listCount === 2) {
+      send({ id: msg.id, result: { sessions: [{ sessionId: 'mvs-other', title: '无匹配' }] } })
+    } else {
+      send({ id: msg.id, error: { code: -32601, message: 'Method not found' } })
+    }
+  }
+})
+`)
+
+    const dir = makeTempDir('mcode-acp-title-')
+    const session = new DshAcpSession({
+      runtimeId: 'cli_mcode',
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      await session.start()
+      expect(await session.readNativeTitle(5_000)).toBe('东南亚童鞋选品思路')
+      expect(await session.readNativeTitle(5_000)).toBeNull()
+      expect(await session.readNativeTitle(5_000)).toBeNull()
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
 })
 
 describe('ACP launch profiles', () => {

@@ -37,4 +37,6 @@ export interface AgentSessionHandle {
   readonly sessionId: string
   /** streams：回合里会不会流式发事件；structuredOutput：能不能按输出结构返回 */
   readonly capabilities: { streams: boolean; structuredOutput: boolean }
+  /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
+  readNativeTitle?(timeoutMs?: number): Promise<string | null>
 }

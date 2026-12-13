@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 14
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -432,6 +432,15 @@ CREATE INDEX IF NOT EXISTS idx_agent_session_events_session
   ON agent_session_events(session_id, seq ASC);
 `
 
+// v14：应用级开关设置表（key/value）
+const APP_SETTINGS_V14_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`
+
 interface MigrationSpec {
   version: number
   name: string
@@ -611,6 +620,31 @@ const MIGRATIONS: MigrationSpec[] = [
       // 会话按界面分开：bot = 项目 Bot 的 JSON 回合，panel = 会话面板的自由对话。
       // 旧记录都是面板会话，统一补成 panel。
       addColumnIfMissing(db, 'agent_sessions', 'surface', "TEXT NOT NULL DEFAULT 'panel'")
+    }
+  },
+  {
+    version: 12,
+    name: 'agent_session_titles_v12',
+    up: (db) => {
+      // 会话标题与来源（model / user）；为空时读列表按首条用户消息现算，不回填旧行。
+      addColumnIfMissing(db, 'agent_sessions', 'title', 'TEXT')
+      addColumnIfMissing(db, 'agent_sessions', 'title_source', 'TEXT')
+    }
+  },
+  {
+    version: 13,
+    name: 'agent_session_work_dir_v13',
+    up: (db) => {
+      // 会话启动 Agent 时的工作目录；为空表示沿用升级前默认目录，不回填旧行。
+      addColumnIfMissing(db, 'agent_sessions', 'work_dir', 'TEXT')
+    }
+  },
+  {
+    version: 14,
+    name: 'app_settings_v14',
+    up: (db) => {
+      // 应用级设置键值表（例如 Agent 自动起名、换会话前整理摘要等开关）。
+      db.exec(APP_SETTINGS_V14_TABLES_SQL)
     }
   }
 ]

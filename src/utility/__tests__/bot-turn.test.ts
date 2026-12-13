@@ -145,8 +145,14 @@ function bindingFor(overrides?: Partial<RuntimeBinding>): RuntimeBinding {
 function makeFakePort(config?: {
   /** 每回合 send 依次返回的文本；不传按空串处理 */
   text?: string
+  /** 按 send 次序给出返回文本；没给的回合回落到 text */
+  textByCall?: Array<string>
   /** 每回合 send 依次返回的用量；没给的回合不带用量 */
   usageByCall?: Array<AgentTurnUsage | null>
+  /** open 第 n 次返回的原生会话 id；没给的按 null（模拟拿不到原生 id 的驱动） */
+  nativeSessionIds?: Array<string | null>
+  /** 这些阶段的 send 原样抛出（例如 summarize 阶段超时），验证失败语义 */
+  errorPhases?: Array<NonNullable<BotTurnSendOptions['phase']>>
   /** send 返回的模型名；不传则结果里不带 modelUsed（回落到绑定） */
   modelUsed?: string | null
   /** 注入后 send 原样抛出，验证失败语义不变 */
@@ -178,10 +184,13 @@ function makeFakePort(config?: {
         projectId: input.projectId,
         agentRole: input.agentRole,
         runtimeId: input.runtimeId ?? 'cli_dsh',
-        nativeSessionId: null,
+        nativeSessionId: config?.nativeSessionIds?.[opens.length - 1] ?? null,
         modelOverride: input.modelOverride ?? null,
         effort: input.effort ?? null,
         status: 'active',
+        title: null,
+        titleSource: null,
+        workDir: null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         lastActiveAt: new Date().toISOString(),
@@ -192,9 +201,12 @@ function makeFakePort(config?: {
     send: async (sessionId, text, options) => {
       sends.push({ sessionId, text, options })
       if (config?.sendError) throw config.sendError
+      if (options?.phase && config?.errorPhases?.includes(options.phase)) {
+        throw new Error('CLI runtime "fake" timed out after 30000ms')
+      }
       const result: AgentSessionSendResult = {
         stopReason: 'end_turn',
-        text: config?.text ?? '',
+        text: config?.textByCall?.[sends.length - 1] ?? config?.text ?? '',
         usage: config?.usageByCall?.[sends.length - 1] ?? null
       }
       if (config?.modelUsed !== undefined) {
@@ -242,6 +254,23 @@ function makeFakeCli(data: unknown, modelUsed: string | null) {
     }
   }
   return { fake, callCount: () => calls }
+}
+
+/** buildPrompt 记下每次拿到的「是否第一回合」，提示词里带上可断言的标记 */
+function recordingInput(
+  store: AdeStore,
+  port: BotTurnSessionPort,
+  overrides?: Partial<BotTurnInput<TurnParsed>>
+): { input: BotTurnInput<TurnParsed>; flags: boolean[] } {
+  const flags: boolean[] = []
+  const input = makeTurnInput(store, port, {
+    buildPrompt: (isFirstTurn) => {
+      flags.push(isFirstTurn)
+      return isFirstTurn ? '【第一回合提示词】【最近对话】' : '【后续回合提示词】'
+    },
+    ...overrides
+  })
+  return { input, flags }
 }
 
 describe('runBotTurn（假会话端口）', () => {
@@ -381,6 +410,8 @@ describe('runBotTurn（假会话端口）', () => {
   it('closes and reopens before sending when the last turn used over half of the context window', async () => {
     const store = newStore()
     try {
+      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
+      store.updateAppSettings({ botSummarize: false })
       // 第一回合记录用量（60000 / 100000 > 一半），第二回合先 close 再 open 新会话
       const { port, opens, sends, closes } = makeFakePort({
         text: CHAT_TEXT,
@@ -443,6 +474,8 @@ describe('runBotTurn（假会话端口）', () => {
   it('rotates by accumulated prompt size when the agent never reports usage', async () => {
     const store = newStore()
     try {
+      // 只验证换会话机制：摘要关掉，send 次序里不出现 summarize 请求
+      store.updateAppSettings({ botSummarize: false })
       // 不报用量（usage 一直是 null）：按累计发进去的提示词字符估，超过 15 万才换
       const longPrompt = '字'.repeat(80_000)
       const { port, opens, sends, closes } = makeFakePort({ text: CHAT_TEXT })
@@ -461,6 +494,176 @@ describe('runBotTurn（假会话端口）', () => {
       // 换出来的新会话从零开始计：下一回合不换
       await runBotTurn(input)
       expect(closes).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('第一回合按原生会话 id 判（spec 5.1）', () => {
+  it('原生会话 id 变了按第一回合处理，且占用估算清零', async () => {
+    const store = newStore()
+    try {
+      // 三次 open 都复用同一条会话记录，但第 2 次起原生会话 id 变了
+      //（闲置回收后续接失败，驱动退回新开的场景）
+      const { port, opens, sends, closes } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['native_1', 'native_2', 'native_2'],
+        usageByCall: [{ contextWindow: 100_000, inputTokens: 60_000 }]
+      })
+      const { input, flags } = recordingInput(store, port)
+      await runBotTurn(input) // 第 1 回合：缓存里没有这条 → 第一回合
+      await runBotTurn(input) // 原生会话 id 变了 → 仍是第一回合；占用清零所以不换会话
+      await runBotTurn(input) // 同一条原生会话 → 不是第一回合
+
+      expect(flags).toEqual([true, true, false])
+      expect(sends[1].text).toContain('【最近对话】')
+      expect(sends[2].text).not.toContain('【最近对话】')
+      // 第 1 回合报过「超过窗口一半」的用量：若没清零，这里就会换会话
+      expect(closes).toHaveLength(0)
+      expect(opens).toHaveLength(3)
+      expect(sends.map((s) => s.sessionId)).toEqual(['sess_1', 'sess_1', 'sess_1'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('同一条原生会话的第二回合不带最近对话，第一回合带', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
+      const { port, sends } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['native_a', 'native_a']
+      })
+      const { input } = recordingInput(store, port, { projectId })
+      await runBotTurn(input)
+      await runBotTurn(input)
+      expect(sends[0].sessionId).toBe(sends[1].sessionId)
+      expect(sends[0].text).toContain('【最近对话】')
+      expect(sends[1].text).not.toContain('【最近对话】')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('计划回合走现成 prompt，不破坏缓存：原生会话 id 和占用照常更新', async () => {
+    const store = newStore()
+    try {
+      // 只验证缓存机制：摘要关掉，send 次序里不出现 summarize 请求
+      store.updateAppSettings({ botSummarize: false })
+      const { port, sends, closes } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['native_p', 'native_p', 'native_p'],
+        usageByCall: [null, { contextWindow: 100_000, inputTokens: 60_000 }]
+      })
+      const { input: interpretInput, flags } = recordingInput(store, port)
+      await runBotTurn(interpretInput) // 第 1 回合（第一回合），不报用量
+      // 计划回合：现成提示词原样发出去，不带最近对话
+      await runBotTurn(
+        makeTurnInput(store, port, { prompt: '【计划提示词】【硬约束】', phase: 'plan' })
+      )
+      expect(sends[1].text).toBe('【计划提示词】【硬约束】')
+      expect(sends[1].options?.phase).toBe('plan')
+      expect(sends[1].text).not.toContain('【最近对话】')
+      // 计划回合把用量记进同一条缓存：下一回合超窗口一半 → 先换会话，新会话按第一回合装配
+      await runBotTurn(interpretInput)
+      expect(flags).toEqual([true, true])
+      expect(closes).toHaveLength(1)
+      expect(sends[2].sessionId).not.toBe(sends[1].sessionId)
+      expect(sends[2].text).toContain('【最近对话】')
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('换会话前让 Agent 写摘要（spec 5.4）', () => {
+  const SUMMARY_TEXT = JSON.stringify({ summary: '上一段的摘要：定了预算，还在等素材。' })
+
+  it('成功：换会话前先发一次只做总结的请求，摘要存库，新会话按第一回合装配', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
+      const { port, sends, closes } = makeFakePort({
+        textByCall: [CHAT_TEXT, SUMMARY_TEXT, CHAT_TEXT],
+        nativeSessionIds: ['n1', 'n1', 'n2'],
+        usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }],
+        modelUsed: 'gpt-5.5'
+      })
+      const { input, flags } = recordingInput(store, port, { projectId })
+      await runBotTurn(input) // 第 1 回合，报告超窗口一半的用量
+      await runBotTurn(input) // 触发换会话：先 summarize，再 close、open
+
+      // 摘要请求在换会话之前发给旧会话：超时 30 秒、要 JSON
+      expect(sends).toHaveLength(3)
+      expect(sends[1].options?.phase).toBe('summarize')
+      expect(sends[1].options?.timeoutMs).toBe(30_000)
+      expect(sends[1].options?.outputSchema).toBeDefined()
+      expect(sends[1].sessionId).toBe(sends[0].sessionId)
+      expect(closes[0]).toBe(sends[0].sessionId)
+      expect(sends[2].sessionId).not.toBe(sends[0].sessionId)
+      // 新会话从第一回合的上下文规则重新开始
+      expect(flags).toEqual([true, true])
+
+      // 摘要存库：kind = 'summary'，generatedBy 记「Agent · 模型」
+      const summaries = store.listBotMessages(projectId).filter((m) => m.kind === 'summary')
+      expect(summaries).toHaveLength(1)
+      expect(summaries[0].text).toContain('上一段的摘要')
+      expect(summaries[0].generatedBy).toBe('Codex · gpt-5.5')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('失败：不重试、不换方式，照常换会话并写一行如实的记录', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
+      const { port, sends, closes } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['n1', 'n1', 'n2'],
+        usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }],
+        errorPhases: ['summarize']
+      })
+      const { input } = recordingInput(store, port, { projectId })
+      await runBotTurn(input)
+      // summarize 阶段超时也不会让回合失败：照常换会话
+      await expect(runBotTurn(input)).resolves.toMatchObject({ data: { intent: 'chat' } })
+
+      expect(closes).toHaveLength(1)
+      expect(sends).toHaveLength(3)
+      expect(sends[1].options?.phase).toBe('summarize')
+      expect(sends[2].sessionId).not.toBe(sends[0].sessionId)
+
+      const summaries = store.listBotMessages(projectId).filter((m) => m.kind === 'summary')
+      expect(summaries).toHaveLength(1)
+      expect(summaries[0].generatedBy).toBeNull()
+      expect(summaries[0].text).toBe('这一段没有生成摘要（超时 30 秒）')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('设置关闭：跳过摘要，直接换会话', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
+      store.updateAppSettings({ botSummarize: false })
+      const { port, sends, closes } = makeFakePort({
+        text: CHAT_TEXT,
+        nativeSessionIds: ['n1', 'n1', 'n2'],
+        usageByCall: [{ contextWindow: 100_000, inputTokens: 90_000 }]
+      })
+      const { input } = recordingInput(store, port, { projectId })
+      await runBotTurn(input)
+      await runBotTurn(input)
+
+      // 没有 summarize 请求，换会话照常
+      expect(sends).toHaveLength(2)
+      expect(closes).toHaveLength(1)
+      expect(sends[1].sessionId).not.toBe(sends[0].sessionId)
+      expect(store.listBotMessages(projectId).filter((m) => m.kind === 'summary')).toHaveLength(0)
     } finally {
       store.close()
     }

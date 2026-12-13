@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import type { BotWorkflowState } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
@@ -93,6 +93,19 @@ export function StatusBar() {
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
     [projects, selectedProjectId]
   )
+
+  // 项目目录被删掉或移走时出一条提示（spec §9.3），照现有提示条的样式与消失方式：
+  // 挂在全局 notice 上，用户点 X 关掉后不反复弹，只有缺失的项目变了才再出一条
+  const missingDirectoryProject = useMemo(
+    () => projects.find((p) => p.directoryMissing) ?? null,
+    [projects]
+  )
+  useEffect(() => {
+    if (!missingDirectoryProject) return
+    useAdeStore.setState({
+      notice: `项目「${missingDirectoryProject.name}」的目录不存在，请在 Bot 设置里更换`
+    })
+  }, [missingDirectoryProject?.id, missingDirectoryProject?.name])
 
   const currentBotState: BotWorkflowState | null =
     botStatus && botStatus.projectId === selectedProjectId
