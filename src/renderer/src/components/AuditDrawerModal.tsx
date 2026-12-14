@@ -25,6 +25,7 @@ import type {
   ToolRiskLevel,
   ToolSpec
 } from '@shared/contracts'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { runtimeRealRunBadge } from './chat/agent-switcher-helpers'
 import { AgentSessionSettingsSection } from './settings/AgentSessionSettingsSection'
@@ -133,6 +134,8 @@ const ROLE_DISPLAY: Record<AgentRole, string> = {
   compliance: '合规风控 Compliance',
   channel_tiktok: 'TikTok 渠道',
   channel_youtube: 'YouTube 渠道',
+  channel_x: 'X 渠道',
+  channel_xiaohongshu: '小红书渠道',
   growth_analyst: '增长复盘 Analyst'
 }
 
@@ -963,7 +966,7 @@ function SkillsToolsSection({ standalone = false }: { standalone?: boolean }) {
                             key={p}
                             className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface text-fg-subtle"
                           >
-                            {p === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+                            {platformDisplayLabel(p, 'YT Shorts')}
                           </span>
                         ))}
                       </div>

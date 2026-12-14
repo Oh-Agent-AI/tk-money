@@ -203,6 +203,22 @@ const EXECUTOR_CAPABILITIES: readonly ExecutorCapability[] = [
     summary: '首版仅支持计划生成、发布审批与人工发布登记，暂不自动操作平台发布'
   },
   {
+    agentRole: 'channel_x',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: 'X 只支持人工发布登记，不自动发帖，也不花费广告预算'
+  },
+  {
+    agentRole: 'channel_xiaohongshu',
+    supported: false,
+    supportsPause: false,
+    supportsCancel: false,
+    supportsRetry: false,
+    summary: '小红书只支持人工发布登记，不自动发笔记，也不花费广告预算'
+  },
+  {
     agentRole: 'growth_analyst',
     supported: false,
     supportsPause: false,

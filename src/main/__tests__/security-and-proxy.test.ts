@@ -104,6 +104,7 @@ const mockState = vi.hoisted(() => {
   const netFetch = vi.fn(async () => new Response('ok', { status: 200 }))
 
   let nextLoadUrlImpl: ((url: string) => Promise<void>) | null = null
+  const loadedUrls: string[] = []
 
   class MockWebContents extends SimpleEmitter {
     readonly session: MockSession
@@ -130,6 +131,7 @@ const mockState = vi.hoisted(() => {
     reload = vi.fn()
     capturePage = vi.fn(async () => ({ toDataURL: () => 'data:image/png;base64,' }))
     loadURL = vi.fn(async (url: string) => {
+      loadedUrls.push(url)
       this.currentUrl = url
       if (nextLoadUrlImpl) {
         const impl = nextLoadUrlImpl
@@ -201,6 +203,7 @@ const mockState = vi.hoisted(() => {
     },
     safeStorage,
     netFetch,
+    loadedUrls,
     MockWebContentsView,
     reset() {
       appEmitter.removeAllListeners()
@@ -209,6 +212,7 @@ const mockState = vi.hoisted(() => {
       sessions.clear()
       nextSetProxyImpl = null
       nextLoadUrlImpl = null
+      loadedUrls.length = 0
       safeStorage.isEncryptionAvailable.mockReset().mockReturnValue(true)
       safeStorage.encryptString
         .mockReset()
@@ -296,6 +300,7 @@ function makeAccount(overrides: Partial<AccountTrack> = {}): AccountTrack {
       canSpendAds: false
     },
     statusLight: 'idle',
+    landingUrlOverride: overrides.landingUrlOverride ?? null,
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z'
   }
@@ -634,6 +639,86 @@ describe('Main Security & Browser Regression Suite', () => {
         // Slow attach must not have added its view or replaced the fast account view
         expect(addChildView).toHaveBeenCalledTimes(1)
         expect([...attachedViews]).toEqual([activeViewAfterFast])
+      } finally {
+        manager.destroyAll()
+      }
+    })
+  })
+
+  describe('Landing URL scheme', () => {
+    it('rejects javascript: and file: overrides before loadURL, and still loads http(s) and the empty default', async () => {
+      const manager = new AccountBrowserManager()
+      const { win } = makeMockWindow()
+      try {
+        await expect(
+          manager.attach(
+            win,
+            makeAccount({
+              id: 'acc_js',
+              partitionId: 'persist:acc_js',
+              platform: 'x',
+              accountKind: 'x_profile',
+              landingUrlOverride: 'javascript:alert(1)'
+            }),
+            DEFAULT_BOUNDS
+          )
+        ).rejects.toThrow(/仅允许 http\/https/)
+        await expect(
+          manager.attach(
+            win,
+            makeAccount({
+              id: 'acc_file',
+              partitionId: 'persist:acc_file',
+              platform: 'xiaohongshu',
+              accountKind: 'xiaohongshu_profile',
+              landingUrlOverride: 'file:///etc/passwd'
+            }),
+            DEFAULT_BOUNDS
+          )
+        ).rejects.toThrow(/仅允许 http\/https/)
+        expect(mockState.loadedUrls.some((url) => /^(javascript|file):/i.test(url))).toBe(false)
+
+        mockState.loadedUrls.length = 0
+        const httpsState = await manager.attach(
+          win,
+          makeAccount({
+            id: 'acc_https',
+            partitionId: 'persist:acc_https',
+            platform: 'x',
+            accountKind: 'x_profile',
+            landingUrlOverride: 'https://example.com/owner-page'
+          }),
+          DEFAULT_BOUNDS
+        )
+        expect(mockState.loadedUrls).toEqual(['https://example.com/owner-page'])
+        expect(httpsState.url).toBe('https://example.com/owner-page')
+
+        mockState.loadedUrls.length = 0
+        await manager.attach(
+          win,
+          makeAccount({
+            id: 'acc_blank',
+            partitionId: 'persist:acc_blank',
+            platform: 'x',
+            accountKind: 'x_profile',
+            landingUrlOverride: null
+          }),
+          DEFAULT_BOUNDS
+        )
+        expect(mockState.loadedUrls).toEqual(['about:blank'])
+
+        mockState.loadedUrls.length = 0
+        await manager.attach(
+          win,
+          makeAccount({
+            id: 'acc_tiktok_default',
+            partitionId: 'persist:acc_tiktok_default',
+            platform: 'tiktok',
+            landingUrlOverride: '   '
+          }),
+          DEFAULT_BOUNDS
+        )
+        expect(mockState.loadedUrls).toEqual(['https://seller-id.tiktok.com'])
       } finally {
         manager.destroyAll()
       }

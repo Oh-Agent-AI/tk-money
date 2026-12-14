@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, Globe, RefreshCw, Save } from 'lucide-react'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import type { AccountStage, BrowserBounds } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -65,10 +66,14 @@ export function BrowserWorkspaceView({
     if (browserState?.url) {
       setUrlInput(browserState.url)
     } else if (selectedAccount) {
+      const override = selectedAccount.landingUrlOverride?.trim()
       setUrlInput(
-        selectedAccount.platform === 'tiktok'
-          ? 'https://www.tiktok.com'
-          : 'https://studio.youtube.com'
+        override ||
+          (selectedAccount.platform === 'tiktok'
+            ? 'https://www.tiktok.com'
+            : selectedAccount.platform === 'youtube_shorts'
+              ? 'https://studio.youtube.com'
+              : '')
       )
     } else {
       setUrlInput('')
@@ -197,7 +202,7 @@ export function BrowserWorkspaceView({
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
-                    {acc.name} · {acc.platform === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+                    {acc.name} · {platformDisplayLabel(acc.platform, 'YT Shorts')}
                   </option>
                 ))}
               </select>

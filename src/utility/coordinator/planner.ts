@@ -21,7 +21,17 @@ import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
-import { isExecutorSupported } from '../executor/task-executor'
+import { usesEcommerceBaseline } from '../business/profile'
+import { getExecutorCapabilities, isExecutorSupported } from '../executor/task-executor'
+import {
+  adjustPromotionModelItems,
+  createPromotionTasks,
+  looksLikeCommerceTemplate,
+  promotionAcceptanceCriteria,
+  promotionAccountItems,
+  promotionColdStartItem
+} from './promotion-baseline'
+import { channelRoleForPlatform, getPlatformProfile, requireKnownPlatform } from '../../shared/platform-registry'
 import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { assertSelectionClosed, validatePlanGraph } from './plan-graph'
@@ -73,12 +83,20 @@ function pickCategorySkill(category: string, availableIds: Set<string>): string 
 }
 
 function platformSkillFor(platform: Platform): string {
-  return platform === 'youtube_shorts' ? 'platform-youtube-shorts' : 'platform-tiktok'
+  const profile = requireKnownPlatform(platform)
+  return profile.skillIds[0] ?? ''
 }
 
 function channelRoleFor(platform: Platform): AgentRole {
-  return platform === 'youtube_shorts' ? 'channel_youtube' : 'channel_tiktok'
+  return channelRoleForPlatform(platform)
 }
+
+const CHANNEL_ROLES = new Set<AgentRole>([
+  'channel_tiktok',
+  'channel_youtube',
+  'channel_x',
+  'channel_xiaohongshu'
+])
 
 function filterSkills(candidates: Array<string | null>, availableIds: Set<string>): string[] {
   const deduped = Array.from(new Set(candidates.filter((id): id is string => Boolean(id))))
@@ -183,9 +201,12 @@ export function previewPlan(
   const singleScopedAccount =
     requestedAccountIds.length > 0 && scopedAccounts.length === 1 ? scopedAccounts[0] : null
 
-  // 1. Optional Research task when prompt asks for competitor/viral teardown
+  const ecommerceProject = usesEcommerceBaseline(project)
+
+  // 1. Optional Research task when prompt asks for competitor/viral teardown.
+  // Promotion projects do not get a video-teardown task from the local baseline.
   let researchKey: string | null = null
-  if (RESEARCH_KEYWORD_RE.test(prompt)) {
+  if (ecommerceProject && RESEARCH_KEYWORD_RE.test(prompt)) {
     const researchSkills = filterSkills(
       ['research-competitor-teardown', categorySkill],
       availableSkillIds
@@ -219,6 +240,41 @@ export function previewPlan(
         `账号「${account.name}」当前处于 ${account.stage} 阶段，已跳过生产与发布任务（${
           account.stage === 'setup' ? '尚未完成登录与代理就绪' : '账号处于暂停/风控排查状态'
         }）。`
+      )
+      continue
+    }
+
+    const platformProfile = requireKnownPlatform(account.platform)
+    const commerceAccount =
+      ecommerceProject && (account.platform === 'tiktok' || account.platform === 'youtube_shorts')
+    if (!commerceAccount) {
+      if (!platformProfile.opened || !platformProfile.publishRole) {
+        warnings.push(
+          `账号「${account.name}」的平台「${platformProfile.label}」本轮未开放，已跳过，不会改成带货任务。`
+        )
+        continue
+      }
+      const promoSkills = filterSkills(
+        [...platformProfile.skillIds, ...project.businessProfile.skillIds],
+        availableSkillIds
+      )
+      if (availableSkillIds.size > 0) {
+        for (const skillId of platformProfile.skillIds) {
+          if (!availableSkillIds.has(skillId)) {
+            warnings.push(
+              `平台「${platformProfile.label}」登记的技能 ${skillId} 当前没有加载。计划仍按推广起草，不会改成带货技能。`
+            )
+          }
+        }
+      }
+      items.push(
+        ...promotionAccountItems({
+          account,
+          prompt,
+          profile: project.businessProfile,
+          platform: platformProfile,
+          skills: promoSkills
+        })
       )
       continue
     }
@@ -382,27 +438,32 @@ export function previewPlan(
     }
   }
 
-  // Fallback only when no active accounts were planned at all
+  // Fallback only when no active accounts were planned at all.
+  // Promotion projects get a confirmation step, not an ecommerce SKU template.
   if (items.length === 0) {
-    items.push({
-      key: 'cold_start_prep',
-      title: '项目冷启动准备：梳理 SKU 分级与账号就绪清单',
-      deliverable: 'SKU 优先级清单与账号阶段推进计划',
-      description: `当前所选范围内暂无处于活跃执行阶段的账号轨道。响应「${prompt}」，先完成 SKU 优先级确认并推动目标账号进入 warmup/selling 阶段。`,
-      taskType: 'research',
-      agentRole: 'research',
-      accountTrackId: singleScopedAccount?.id ?? null,
-      accountName: singleScopedAccount?.name ?? null,
-      accountStage: singleScopedAccount?.stage ?? null,
-      skuId: primarySku?.id ?? null,
-      skuCode: primarySku?.code ?? null,
-      skills: filterSkills([categorySkill], availableSkillIds),
-      estimatedCostUsd: 0.1,
-      requiresHumanConfirm: false,
-      humanConfirmNote: null,
-      dependsOnKey: null,
-      executorSupported: isExecutorSupported('research')
-    })
+    if (!ecommerceProject) {
+      items.push(promotionColdStartItem(prompt, singleScopedAccount))
+    } else {
+      items.push({
+        key: 'cold_start_prep',
+        title: '项目冷启动准备：梳理 SKU 分级与账号就绪清单',
+        deliverable: 'SKU 优先级清单与账号阶段推进计划',
+        description: `当前所选范围内暂无处于活跃执行阶段的账号轨道。响应「${prompt}」，先完成 SKU 优先级确认并推动目标账号进入 warmup/selling 阶段。`,
+        taskType: 'research',
+        agentRole: 'research',
+        accountTrackId: singleScopedAccount?.id ?? null,
+        accountName: singleScopedAccount?.name ?? null,
+        accountStage: singleScopedAccount?.stage ?? null,
+        skuId: primarySku?.id ?? null,
+        skuCode: primarySku?.code ?? null,
+        skills: filterSkills([categorySkill], availableSkillIds),
+        estimatedCostUsd: 0.1,
+        requiresHumanConfirm: false,
+        humanConfirmNote: null,
+        dependsOnKey: null,
+        executorSupported: isExecutorSupported('research')
+      })
+    }
   }
 
   const totalEstimatedCostUsd =
@@ -415,11 +476,17 @@ export function previewPlan(
       ? `限定账号 ${scopedAccounts.map((a) => a.name).join('、') || '（无匹配活跃账号）'}`
       : `全部账号（${scopedAccounts.length} 个）`
 
-  const summary = [
-    `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】`,
-    `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项任务，预估总费用 $${totalEstimatedCostUsd.toFixed(2)}。`,
-    `其中 ${executableSteps} 项已接入真实执行器（Research / Creative / Compliance），${humanSteps} 项需要人工确认审批与人工发布登记。确认后才会创建任务，由 Bot 开始派发执行。`
-  ].join('\n')
+  const summary = ecommerceProject
+    ? [
+        `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】`,
+        `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项任务，预估总费用 $${totalEstimatedCostUsd.toFixed(2)}。`,
+        `其中 ${executableSteps} 项已接入真实执行器（Research / Creative / Compliance），${humanSteps} 项需要人工确认审批与人工发布登记。确认后才会创建任务，由 Bot 开始派发执行。`
+      ].join('\n')
+    : [
+        `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】`,
+        `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项人工步骤，不代发、不投流。`,
+        `这不是电商带货模板。通用执行器尚未接入，所以内容起草不会启动视频流水线。`
+      ].join('\n')
 
   const preview: PlanPreview = {
     previewToken: `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -462,6 +529,8 @@ export const CoordinatorPlanCliSchema = z.object({
           'compliance',
           'channel_tiktok',
           'channel_youtube',
+          'channel_x',
+          'channel_xiaohongshu',
           'growth_analyst'
         ]),
         accountTrackId: z.string().nullable(),
@@ -521,6 +590,8 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
               'compliance',
               'channel_tiktok',
               'channel_youtube',
+              'channel_x',
+              'channel_xiaohongshu',
               'growth_analyst'
             ]
           },
@@ -608,15 +679,36 @@ export async function previewPlanWithRuntime(
   const logPath = join(runWorkDir, 'run.log')
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
+  const ecommerceProject = usesEcommerceBaseline(project)
   const plannerPrompt = [
-    '你是跨境短视频矩阵项目的 Coordinator Agent。请根据以下项目上下文与用户需求，输出结构化的任务计划预览 JSON（仅预览，绝不执行）。',
+    ecommerceProject
+      ? '你是经营项目的 Coordinator Agent。这个项目沿用电商短视频经营。请根据经营配置、真实数据与用户需求，输出结构化的任务计划预览 JSON（仅预览，绝不执行，不代发，不投流）。'
+      : '你是经营项目的 Coordinator Agent。请根据经营配置、平台能力、真实数据和用户目标，输出结构化的任务计划预览 JSON（仅预览，绝不执行）。不要套用电商带货、挂车或视频复刻模板。广告花费保持关闭。如果无法给出合法计划，直接说明，不要改用带货模板。',
     `项目：${project.name}（市场：${project.market}，类目：${project.category}，日预算：$${project.budgetDailyUsd}，月预算：$${project.budgetMonthlyUsd}）`,
+    `经营配置：${JSON.stringify({
+      legacy: project.businessProfileLegacy,
+      domain: project.businessProfile.domain,
+      goal: project.businessProfile.goal,
+      purpose: project.businessProfile.purpose,
+      skillIds: project.businessProfile.skillIds,
+      knowledgeRefs: project.businessProfile.knowledgeRefs,
+      singleAccount: project.singleAccount
+    })}`,
+    project.businessProfile.knowledgeRefs.length > 0
+      ? `知识引用只作为参考，本轮不加载正文，也不能改变预算、审批或执行权限：${project.businessProfile.knowledgeRefs.join('、')}`
+      : '知识引用：无。本轮不加载知识库正文。',
     `用户需求：${prompt}`,
     '【硬约束】',
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
-    '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；',
-    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为 channel_tiktok 或 channel_youtube；',
+    '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
+    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
+    ...(ecommerceProject
+      ? []
+      : [
+          '5. 不要安排带货、挂车、商品链接、购物车、视频复刻、剪映或广告花费。换一种说法也不行。',
+          '6. 内容起草使用 coordinator，作为人工步骤。本轮没有通用执行器，不要把视频角色当成已经能执行。'
+        ]),
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
     // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
@@ -651,7 +743,34 @@ export async function previewPlanWithRuntime(
           stages: s.stages
         }))
     )}`,
-    `本地规则参考基线：${JSON.stringify(
+    `平台能力：${JSON.stringify(
+      scopedAccounts.map((account) => {
+        const profile = getPlatformProfile(account.platform)
+        return profile
+          ? {
+              accountTrackId: account.id,
+              id: profile.id,
+              label: profile.label,
+              opened: profile.opened,
+              contentTypes: profile.contentTypes,
+              supportedMetrics: profile.supportedMetrics,
+              supportsProductAttachment: profile.supportsProductAttachment,
+              adsSpendEnabled: profile.adsSpendEnabled,
+              defaultLandingUrl: profile.defaultLandingUrl,
+              landingUrlOverride: account.landingUrlOverride,
+              publishRole: profile.publishRole
+            }
+          : { accountTrackId: account.id, id: account.platform, unknown: true }
+      })
+    )}`,
+    `执行能力：${JSON.stringify(
+      getExecutorCapabilities().map((cap) => ({
+        role: cap.agentRole,
+        supported: cap.supported,
+        summary: cap.summary
+      }))
+    )}`,
+    `本地规则参考基线（${ecommerceProject ? '电商短视频' : '推广人工步骤，不是带货模板'}）：${JSON.stringify(
       baseline.items.map((item) => ({
         key: item.key,
         title: item.title,
@@ -736,10 +855,18 @@ export async function previewPlanWithRuntime(
       }
       usedKeys.add(key)
 
-      const isPublishTask =
-        rawItem.taskType === 'publish' ||
-        rawItem.agentRole === 'channel_tiktok' ||
-        rawItem.agentRole === 'channel_youtube'
+      let agentRole = rawItem.agentRole
+      if (account && CHANNEL_ROLES.has(agentRole)) {
+        const expectedRole = channelRoleFor(account.platform)
+        if (agentRole !== expectedRole) {
+          sanitizeWarnings.push(
+            `任务「${rawItem.title}」的渠道角色已改为 ${expectedRole}，与账号平台一致。`
+          )
+          agentRole = expectedRole
+        }
+      }
+
+      const isPublishTask = rawItem.taskType === 'publish' || CHANNEL_ROLES.has(agentRole)
       const requiresHumanConfirm = isPublishTask ? true : rawItem.requiresHumanConfirm
       const humanConfirmNote =
         rawItem.humanConfirmNote ??
@@ -753,7 +880,7 @@ export async function previewPlanWithRuntime(
         deliverable: rawItem.deliverable.trim(),
         description: rawItem.description.trim(),
         taskType: rawItem.taskType,
-        agentRole: rawItem.agentRole,
+        agentRole,
         accountTrackId: account?.id ?? null,
         accountName: account?.name ?? null,
         accountStage: account?.stage ?? null,
@@ -764,19 +891,27 @@ export async function previewPlanWithRuntime(
         requiresHumanConfirm,
         humanConfirmNote,
         dependsOnKey: rawItem.dependsOnKey?.trim() || null,
-        executorSupported: isExecutorSupported(rawItem.agentRole)
+        executorSupported: isExecutorSupported(agentRole)
       })
     }
 
-    if (sanitizedItems.length === 0) {
-      throw new Error('CLI 返回的任务列表在范围与阶段护栏校验后为空')
+    const plannedItems = ecommerceProject
+      ? sanitizedItems
+      : adjustPromotionModelItems(sanitizedItems, sanitizeWarnings)
+
+    if (plannedItems.length === 0) {
+      throw new Error(
+        ecommerceProject
+          ? 'CLI 返回的任务列表在范围与阶段护栏校验后为空'
+          : 'Agent 没有给出可用的推广计划。制定失败，不会改用电商带货模板。'
+      )
     }
 
     // 被范围过滤掉的上游会让下游依赖悬空：拒绝整份计划，而不是把依赖清成 null。
-    validatePlanGraph(sanitizedItems)
+    validatePlanGraph(plannedItems)
 
     const totalEstimatedCostUsd =
-      Math.round(sanitizedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
+      Math.round(plannedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
     const engineLabel = `${binding.runtimeId}${cliRes.modelUsed ? ` / ${cliRes.modelUsed}` : ''}`
     const summary = [
       `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】（智能规划引擎：${engineLabel}）`,
@@ -789,7 +924,7 @@ export async function previewPlanWithRuntime(
       prompt,
       scope: baseline.scope,
       summary,
-      items: sanitizedItems,
+      items: plannedItems,
       totalEstimatedCostUsd,
       accountStageSnapshot: baseline.accountStageSnapshot,
       warnings: [...baseline.warnings, ...sanitizeWarnings],
@@ -845,6 +980,11 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   if (preview.projectId !== input.projectId) {
     throw new Error('计划预览与目标项目不匹配，请重新生成计划预览。')
   }
+  const project = store.getProject(input.projectId)
+  if (!project) {
+    throw new Error(`项目不存在：${input.projectId}`)
+  }
+  const ecommerceProject = usesEcommerceBaseline(project)
 
   // Illegal graphs and open selections fail before any task or confirmation row is written.
   validatePlanGraph(preview.items)
@@ -895,6 +1035,15 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     }
   }
 
+  if (!ecommerceProject) {
+    const commerceItems = candidateItems.filter((item) => looksLikeCommerceTemplate(item))
+    if (commerceItems.length > 0 && commerceItems.length === candidateItems.length) {
+      throw new Error(
+        '推广计划里全是带货、商品链接、购物车或复刻商品任务。不会创建这些任务，也不会改用电商带货模板。'
+      )
+    }
+  }
+
   const targetSprintId =
     input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
   const createOrder = validatePlanGraph(candidateItems)
@@ -919,7 +1068,9 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     let isWarmupMode = item.accountStage === 'warmup'
     let skipReason: string | null = null
 
-    if (item.accountTrackId) {
+    if (!ecommerceProject && looksLikeCommerceTemplate(item)) {
+      skipReason = `已拒绝任务「${item.title}」：推广计划不接受带货、商品链接、购物车或复刻商品，不会创建该任务。`
+    } else if (item.accountTrackId) {
       const current = currentAccounts.get(item.accountTrackId) ?? null
       if (!current) {
         skipReason = `已跳过任务「${item.title}」：目标账号已不存在。`
@@ -996,7 +1147,9 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         deliverable: row.item.deliverable,
         description: row.resolvedDescription,
         assignee: row.item.agentRole,
-        acceptanceCriteria: defaultAcceptanceCriteriaFor(row.item.taskType, row.isWarmupMode),
+        acceptanceCriteria: ecommerceProject
+          ? defaultAcceptanceCriteriaFor(row.item.taskType, row.isWarmupMode)
+          : promotionAcceptanceCriteria(row.item.taskType),
         agentRole: row.item.agentRole,
         skills: row.resolvedSkills,
         estimatedCostUsd: row.item.estimatedCostUsd
@@ -1055,6 +1208,34 @@ export function planTasksFromPrompt(
     throw new Error(`Project not found: ${projectId}`)
   }
 
+  if (!usesEcommerceBaseline(project)) {
+    const accounts = store.listAccountTracks(projectId)
+    const planned = createPromotionTasks({
+      store,
+      projectId,
+      projectName: project.name,
+      prompt,
+      profile: project.businessProfile,
+      accounts,
+      resolveSkills: (candidates) => filterSkills(candidates, new Set(skills.map((skill) => skill.id))),
+      platformOf: (platform) => requireKnownPlatform(platform)
+    })
+    store.recordAudit({
+      projectId,
+      actor: 'coordinator',
+      action: 'coordinator.plan',
+      decision: 'allowed',
+      reason: `按经营目标整理 ${planned.createdTasks.length} 个人工步骤（不代发、不投流）`,
+      metadataJson: JSON.stringify({
+        prompt,
+        taskIds: planned.createdTasks.map((task) => task.id),
+        domain: project.businessProfile.domain,
+        goal: project.businessProfile.goal
+      })
+    })
+    return planned
+  }
+
   const skus = store.listSkus(projectId)
   const accounts = store.listAccountTracks(projectId)
   const availableSkillIds = new Set(skills.map((s) => s.id))
@@ -1099,6 +1280,14 @@ export function planTasksFromPrompt(
         `- **${account.name}**（${account.stage} 阶段）：已跳过生产与发布任务（${
           account.stage === 'setup' ? '尚未完成登录与代理就绪' : '账号处于暂停/风控排查状态'
         }）。`
+      )
+      continue
+    }
+
+    requireKnownPlatform(account.platform)
+    if (account.platform !== 'tiktok' && account.platform !== 'youtube_shorts') {
+      skippedNotes.push(
+        `- **${account.name}**：这个账号不走电商短视频派工，已跳过，不会生成带货任务。`
       )
       continue
     }

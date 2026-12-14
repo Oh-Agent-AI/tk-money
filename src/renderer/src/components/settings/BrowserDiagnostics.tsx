@@ -1,4 +1,5 @@
 import { Globe, Shield } from 'lucide-react'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 
 export function BrowserDiagnostics() {
@@ -36,7 +37,7 @@ export function BrowserDiagnostics() {
         <span className="text-[11px] text-fg-subtle flex items-center gap-1.5 min-w-0">
           <Globe className="w-3.5 h-3.5 text-info-fg shrink-0" />
           <span className="truncate">
-            {selectedAccount.name} · {selectedAccount.platform === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+            {selectedAccount.name} · {platformDisplayLabel(selectedAccount.platform, 'YT Shorts')}
           </span>
         </span>
       </div>

@@ -11,6 +11,7 @@ import {
   X
 } from 'lucide-react'
 import type { Approval, Task } from '@shared/contracts'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { APPROVAL_STATUS_META, ASSIGNEE_PRESETS, formatDateTime, getFileBasename, type InlineFeedback } from './meta'
 import { InlineFeedbackBox } from './FeedbackBanner'
@@ -308,7 +309,7 @@ export function PublishPanel({
               <option value="" className="bg-popover text-foreground">— 选择目标账号 —</option>
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id} className="bg-popover text-foreground">
-                  {acc.name} ({acc.platform === 'tiktok' ? 'TikTok' : 'YT'} · {acc.stage})
+                  {acc.name} ({platformDisplayLabel(acc.platform, 'YT')} · {acc.stage})
                 </option>
               ))}
             </select>
@@ -540,7 +541,7 @@ export function PublishPanel({
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-success-surface text-success-fg border border-success-fg/30">
-                        {rec.platform === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+                        {platformDisplayLabel(rec.platform, 'YT Shorts')}
                       </span>
                       <span className="text-xs font-mono font-semibold text-foreground truncate">
                         {rec.platformContentId}

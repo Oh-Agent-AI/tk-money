@@ -23,7 +23,7 @@ const VALID_SCOPES = new Set<SkillMeta['scope']>([
   'export',
   'custom'
 ])
-const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts'])
+const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts', 'x', 'xiaohongshu'])
 const VALID_STAGES = new Set<AccountStage>([
   'setup',
   'warmup',
@@ -39,6 +39,8 @@ const VALID_ROLES = new Set<AgentRole>([
   'compliance',
   'channel_tiktok',
   'channel_youtube',
+  'channel_x',
+  'channel_xiaohongshu',
   'growth_analyst'
 ])
 const VALID_RISK_LEVELS = new Set<ToolRiskLevel>(['read', 'write', 'publish', 'spend'])

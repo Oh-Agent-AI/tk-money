@@ -1,5 +1,6 @@
 import { FolderArchive, Globe, Package, Plus, Radio, Tag } from 'lucide-react'
 import type { AccountStage, AccountTrack, SkuTier } from '@shared/contracts'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 
@@ -119,7 +120,7 @@ export function ProjectAssetsPanel() {
                         {acc.name}
                       </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle shrink-0">
-                        {acc.platform === 'tiktok' ? 'TikTok' : 'YT Shorts'}
+                        {platformDisplayLabel(acc.platform, 'YT Shorts')}
                       </span>
                     </div>
 

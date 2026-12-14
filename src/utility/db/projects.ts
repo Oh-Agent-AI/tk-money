@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node
 import { isAbsolute, join, resolve } from 'node:path'
 import { dirname } from 'node:path'
 import type { CreateProjectInput, CreateSkuInput, Project, Sku } from '../../shared/contracts'
+import { businessProfileFromInput, serializeBusinessProfile } from '../business/profile'
 import { writeMemoryFileSync } from '../memory/memory-file'
-import { newId, nowIso, type SqlRow } from './store-shared'
+import { createAccountTrack } from './account-tracks'
+import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { rowToProject, rowToSku } from './rows'
 import type { AdeStore } from './store'
 
@@ -152,32 +154,48 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
     mkdirSync(assetRootDir, { recursive: true })
   }
 
-  store.db
-    .prepare(
-      `INSERT INTO projects (
-        id, name, market, category, budget_daily_usd, budget_monthly_usd,
-        asset_root_dir, memory_path, status, is_demo, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-    )
-    .run(
-      id,
-      input.name,
-      market,
-      input.category,
-      budgetDailyUsd,
-      budgetMonthlyUsd,
-      assetRootDir,
-      memoryPath,
-      isDemo,
-      now,
-      now
-    )
+  const storedProfile = input.businessProfile
+    ? serializeBusinessProfile(businessProfileFromInput(input.businessProfile))
+    : null
+  const singleAccount = input.singleAccount ? 1 : 0
+
+  const created = withTransaction(store, () => {
+    store.db
+      .prepare(
+        `INSERT INTO projects (
+          id, name, market, category, budget_daily_usd, budget_monthly_usd,
+          asset_root_dir, memory_path, status, is_demo, business_profile_json,
+          single_account, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        market,
+        input.category,
+        budgetDailyUsd,
+        budgetMonthlyUsd,
+        assetRootDir,
+        memoryPath,
+        isDemo,
+        storedProfile,
+        singleAccount,
+        now,
+        now
+      )
+
+    if (input.initialAccount) {
+      createAccountTrack(store, { ...input.initialAccount, projectId: id })
+    }
+
+    return getProject(store, id)!
+  })
 
   if (memoryPath) {
     writeMemoryFileSync(store, id)
   }
 
-  return getProject(store, id)!
+  return getProject(store, created.id)!
 }
 
 /**
