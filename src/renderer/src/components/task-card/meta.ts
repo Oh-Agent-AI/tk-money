@@ -59,6 +59,11 @@ export const ROLE_META: Record<AgentRole, { label: string; className: string }> 
     className:
       'bg-slate-500/15 text-slate-200 border-slate-500/30 [.theme-light_&]:bg-slate-100 [.theme-light_&]:text-slate-700 [.theme-light_&]:border-slate-200'
   },
+  channel_xiaohongshu: {
+    label: '小红书渠道',
+    className:
+      'bg-rose-500/15 text-rose-200 border-rose-500/30 [.theme-light_&]:bg-rose-50 [.theme-light_&]:text-rose-700 [.theme-light_&]:border-rose-200'
+  },
   growth_analyst: {
     label: '增长复盘 Analyst',
     className:

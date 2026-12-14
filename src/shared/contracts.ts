@@ -47,7 +47,7 @@ export interface PlatformProfile {
   supportsProductAttachment: boolean
   /** This round does not spend on ads. */
   adsSpendEnabled: false
-  /** false: registered so it can be opened later, but not a first-round pilot. */
+  /** false: registered, but account creation and planning stay closed. */
   opened: boolean
 }
 
@@ -78,6 +78,7 @@ export type AgentRole =
   | 'channel_tiktok'
   | 'channel_youtube'
   | 'channel_x'
+  | 'channel_xiaohongshu'
   | 'growth_analyst'
 
 export type ToolRiskLevel = 'read' | 'write' | 'publish' | 'spend'

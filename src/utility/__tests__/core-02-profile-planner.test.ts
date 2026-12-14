@@ -6,7 +6,7 @@ import type { Platform, SkillMeta } from '../../shared/contracts'
 import { unknownPlatformMessage } from '../../shared/platform-registry'
 import { applyBotAction } from '../bot/actions'
 import { buildAction } from '../bot/messages'
-import { previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
 import { SCHEMA_VERSION } from '../db/schema'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -139,15 +139,35 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
         })
       ).toThrow(unknownPlatformMessage('douyin'))
 
-      const closedProject = store.createProject({ name: '未开放平台', category: '测试' })
-      expect(() =>
-        store.createAccountTrack({
-          projectId: closedProject.id,
-          name: '小红书号',
+      const xhsProject = store.createProject({
+        name: '小红书栏目',
+        category: '自有栏目',
+        singleAccount: true,
+        businessProfile: {
+          domain: 'creator',
+          goal: 'awareness',
+          purpose: 'promotion',
+          skillIds: [],
+          knowledgeRefs: []
+        },
+        initialAccount: {
+          name: '小红书主号',
           platform: 'xiaohongshu',
-          accountKind: 'xiaohongshu_profile'
-        })
-      ).toThrow(/本轮未作为试点开放/)
+          accountKind: 'xiaohongshu_profile',
+          stage: 'warmup'
+        }
+      })
+      const xhs = store.listAccountTracks(xhsProject.id)[0]
+      expect(xhs.platform).toBe('xiaohongshu')
+      expect(xhs.accountKind).toBe('xiaohongshu_profile')
+      expect(xhs.landingUrlOverride).toBeNull()
+      expect(xhs.capabilities.canSpendAds).toBe(false)
+      expect(xhs.capabilities.canAttachProduct).toBe(false)
+      expect(xhs.objectiveTitle).not.toContain('GMV')
+      const xhsPreview = previewPlan(store, SKILLS, xhsProject.id, '写一条笔记，看播放和关注')
+      expect(xhsPreview.items.some((item) => item.agentRole === 'channel_xiaohongshu')).toBe(true)
+      expect(xhsPreview.items.every((item) => item.skuId == null)).toBe(true)
+      expect(xhsPreview.items.every((item) => !/带货|挂车|GMV/.test(item.title))).toBe(true)
 
       const preview = previewPlan(store, SKILLS, project.id, '做一轮竞品拆解并写介绍')
       expect(preview.summary).not.toContain('Oh Agent')
@@ -318,6 +338,178 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       expect(replied.some((entry) => entry.text.includes('不会填入 GMV'))).toBe(true)
       expect(store.listTasks(project.id).every((task) => task.agentRole !== 'creative')).toBe(true)
       expect(store.listTasks(project.id).every((task) => !task.title.includes('带货'))).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('rejects paraphrased commerce plans and non-http landing overrides', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'ade-core02-guard-'))
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: '推广栏目',
+        category: '自有栏目',
+        businessProfile: {
+          domain: 'creator',
+          goal: 'awareness',
+          purpose: 'promotion',
+          skillIds: [],
+          knowledgeRefs: []
+        }
+      })
+      const account = store.createAccountTrack({
+        projectId: project.id,
+        name: '主号',
+        platform: 'x',
+        accountKind: 'x_profile',
+        stage: 'warmup',
+        landingUrlOverride: 'https://example.com/owner-page'
+      })
+      expect(account.landingUrlOverride).toBe('https://example.com/owner-page')
+      const stored = store.db
+        .prepare('SELECT landing_url_override FROM account_tracks WHERE id = ?')
+        .get(account.id) as { landing_url_override: string }
+      expect(stored.landing_url_override).toBe('https://example.com/owner-page')
+
+      for (const hostile of ['javascript:alert(1)', 'JavaScript:alert(1)', 'file:///etc/passwd', 'FILE:///etc/passwd']) {
+        expect(() =>
+          store.createAccountTrack({
+            projectId: project.id,
+            name: `坏链接 ${hostile}`,
+            platform: 'x',
+            accountKind: 'x_profile',
+            landingUrlOverride: hostile
+          })
+        ).toThrow(/仅允许 http\/https/)
+      }
+      expect(store.listAccountTracks(project.id)).toHaveLength(1)
+      const overrides = store.db
+        .prepare('SELECT landing_url_override FROM account_tracks')
+        .all() as Array<{ landing_url_override: string | null }>
+      expect(
+        overrides.some((row) => /^(javascript|file):/i.test(String(row.landing_url_override ?? '')))
+      ).toBe(false)
+
+      const blank = store.createAccountTrack({
+        projectId: project.id,
+        name: '空链接',
+        platform: 'x',
+        accountKind: 'x_profile',
+        landingUrlOverride: '   '
+      })
+      expect(blank.landingUrlOverride).toBeNull()
+
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const plan = (
+        items: Array<{ key: string; title: string; description: string }>
+      ): typeof runStructuredCli => {
+        return async (req) => ({
+          data: req.zodSchema.parse({
+            summary: '一轮内容',
+            items: items.map((item) => ({
+              key: item.key,
+              title: item.title,
+              deliverable: '文案',
+              description: item.description,
+              taskType: 'general',
+              agentRole: 'coordinator',
+              accountTrackId: account.id,
+              skuId: null,
+              skills: [],
+              estimatedCostUsd: 0,
+              requiresHumanConfirm: false,
+              humanConfirmNote: null,
+              dependsOnKey: null
+            }))
+          }),
+          rawOutput: '',
+          modelUsed: 'fake',
+          durationMs: 1
+        })
+      }
+
+      const rejected = [
+        {
+          key: 'shop',
+          title: '为商品制作 TikTok Shop 短视频并添加商品链接',
+          description: '起草一条短视频'
+        },
+        {
+          key: 'clone',
+          title: 'Clone viral product video with shopping cart',
+          description: 'Draft a post'
+        },
+        {
+          key: 'desc_only',
+          title: '写一条内容帖',
+          description: '请添加商品链接并放进购物车'
+        }
+      ]
+      for (const item of rejected) {
+        await expect(
+          previewPlanWithRuntime(store, SKILLS, project.id, '写介绍', undefined, tempDir, plan([item]))
+        ).rejects.toThrow(/不会改用电商带货模板/)
+      }
+      expect(store.listTasks(project.id)).toHaveLength(0)
+
+      const accepted = await previewPlanWithRuntime(
+        store,
+        SKILLS,
+        project.id,
+        '写介绍',
+        undefined,
+        tempDir,
+        plan([
+          {
+            key: 'post',
+            title: '写一条内容帖',
+            description: '目标是播放、互动、关注和点击'
+          },
+          {
+            key: 'style',
+            title: 'Clone the caption style',
+            description: 'Aim for views, engagement, follows, and clicks'
+          }
+        ])
+      )
+      expect(accepted.items.map((item) => item.title)).toEqual(['写一条内容帖', 'Clone the caption style'])
+      const confirmed = confirmPlan(store, { previewToken: accepted.previewToken, projectId: project.id })
+      expect(confirmed.createdTasks.map((task) => task.title).sort()).toEqual([
+        'Clone the caption style',
+        '写一条内容帖'
+      ])
+      expect(confirmed.createdTasks.every((task) => !/带货|商品链接|购物车|TikTok Shop|GMV/.test(task.title))).toBe(
+        true
+      )
+
+      const mixed = await previewPlanWithRuntime(
+        store,
+        SKILLS,
+        project.id,
+        '写介绍',
+        undefined,
+        tempDir,
+        plan([
+          {
+            key: 'keep',
+            title: '再写一条内容帖',
+            description: '继续看播放、互动、关注和点击'
+          },
+          {
+            key: 'drop',
+            title: '为商品制作 TikTok Shop 短视频并添加商品链接',
+            description: '加上购物车'
+          }
+        ])
+      )
+      expect(mixed.items.map((item) => item.title)).toEqual(['再写一条内容帖'])
+      const mixedConfirmed = confirmPlan(store, {
+        previewToken: mixed.previewToken,
+        projectId: project.id
+      })
+      expect(mixedConfirmed.createdTasks.map((task) => task.title)).toEqual(['再写一条内容帖'])
+      expect(store.listTasks(project.id).some((task) => task.title.includes('TikTok Shop'))).toBe(false)
     } finally {
       store.close()
     }

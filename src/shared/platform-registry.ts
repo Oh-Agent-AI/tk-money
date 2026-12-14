@@ -8,8 +8,8 @@ import type {
 /**
  * One registry for every platform the product can name.
  * Opened platforms can be selected when creating an account.
- * Closed platforms stay in the same list so opening one later is a registry change.
- * Douyin is intentionally absent.
+ * A closed platform stays in the same list so opening it later is a registry change.
+ * Douyin is intentionally absent. Xiaohongshu is opened for this round.
  *
  * defaultLandingUrl stays null: no landing page has been verified in this change.
  * Existing TikTok and YouTube browser URLs are left at their call sites.
@@ -63,10 +63,10 @@ export const PLATFORM_REGISTRY: readonly PlatformProfile[] = [
     supportedMetrics: ['followers', 'views', 'clicks'],
     skillIds: ['platform-xiaohongshu'],
     accountKinds: ['xiaohongshu_profile'],
-    publishRole: null,
+    publishRole: 'channel_xiaohongshu',
     supportsProductAttachment: false,
     adsSpendEnabled: false,
-    opened: false
+    opened: true
   }
 ]
 

@@ -12,6 +12,7 @@ function defaultTaskTypeForRole(role: AgentRole): TaskType {
     case 'channel_tiktok':
     case 'channel_youtube':
     case 'channel_x':
+    case 'channel_xiaohongshu':
       return 'publish'
     case 'creative':
       return 'content'

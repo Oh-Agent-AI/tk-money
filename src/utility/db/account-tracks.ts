@@ -7,6 +7,7 @@ import {
   type CreateAccountTrackInput,
   type Platform
 } from '../../shared/contracts'
+import { normalizeHttpUrl } from '../../shared/landing-url'
 import { assertCreatableAccount } from '../../shared/platform-registry'
 import { newId, nowIso, type SqlRow } from './store-shared'
 import { rowToAccountTrack } from './rows'
@@ -93,7 +94,9 @@ export function createAccountTrack(store: AdeStore, input: CreateAccountTrackInp
   capabilities.canAutoPublish = false
   const defaultObj = defaultObjectiveFor(input.platform, stage)
   const now = nowIso()
-  const landingUrlOverride = input.landingUrlOverride?.trim() || null
+  const landingUrlOverride = input.landingUrlOverride?.trim()
+    ? normalizeHttpUrl(input.landingUrlOverride)
+    : null
 
   store.db
     .prepare(

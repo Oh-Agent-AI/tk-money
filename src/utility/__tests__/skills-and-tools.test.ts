@@ -40,6 +40,7 @@ const VALID_ROLES = new Set<AgentRole>([
   'channel_tiktok',
   'channel_youtube',
   'channel_x',
+  'channel_xiaohongshu',
   'growth_analyst'
 ])
 const VALID_RISK_LEVELS = new Set<ToolRiskLevel>(['read', 'write', 'publish', 'spend'])

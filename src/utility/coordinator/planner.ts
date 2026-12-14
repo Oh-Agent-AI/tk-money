@@ -26,6 +26,7 @@ import { getExecutorCapabilities, isExecutorSupported } from '../executor/task-e
 import {
   adjustPromotionModelItems,
   createPromotionTasks,
+  looksLikeCommerceTemplate,
   promotionAcceptanceCriteria,
   promotionAccountItems,
   promotionColdStartItem
@@ -90,7 +91,12 @@ function channelRoleFor(platform: Platform): AgentRole {
   return channelRoleForPlatform(platform)
 }
 
-const CHANNEL_ROLES = new Set<AgentRole>(['channel_tiktok', 'channel_youtube', 'channel_x'])
+const CHANNEL_ROLES = new Set<AgentRole>([
+  'channel_tiktok',
+  'channel_youtube',
+  'channel_x',
+  'channel_xiaohongshu'
+])
 
 function filterSkills(candidates: Array<string | null>, availableIds: Set<string>): string[] {
   const deduped = Array.from(new Set(candidates.filter((id): id is string => Boolean(id))))
@@ -524,6 +530,7 @@ export const CoordinatorPlanCliSchema = z.object({
           'channel_tiktok',
           'channel_youtube',
           'channel_x',
+          'channel_xiaohongshu',
           'growth_analyst'
         ]),
         accountTrackId: z.string().nullable(),
@@ -584,6 +591,7 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
               'channel_tiktok',
               'channel_youtube',
               'channel_x',
+              'channel_xiaohongshu',
               'growth_analyst'
             ]
           },
@@ -693,12 +701,12 @@ export async function previewPlanWithRuntime(
     '【硬约束】',
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
     '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
-    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube 或 channel_x）；',
+    '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     ...(ecommerceProject
       ? []
       : [
-          '5. 不要安排带货、挂车、视频复刻、剪映或广告花费。',
+          '5. 不要安排带货、挂车、商品链接、购物车、视频复刻、剪映或广告花费。换一种说法也不行。',
           '6. 内容起草使用 coordinator，作为人工步骤。本轮没有通用执行器，不要把视频角色当成已经能执行。'
         ]),
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
@@ -1027,6 +1035,15 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     }
   }
 
+  if (!ecommerceProject) {
+    const commerceItems = candidateItems.filter((item) => looksLikeCommerceTemplate(item))
+    if (commerceItems.length > 0 && commerceItems.length === candidateItems.length) {
+      throw new Error(
+        '推广计划里全是带货、商品链接、购物车或复刻商品任务。不会创建这些任务，也不会改用电商带货模板。'
+      )
+    }
+  }
+
   const targetSprintId =
     input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
   const createOrder = validatePlanGraph(candidateItems)
@@ -1051,7 +1068,9 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     let isWarmupMode = item.accountStage === 'warmup'
     let skipReason: string | null = null
 
-    if (item.accountTrackId) {
+    if (!ecommerceProject && looksLikeCommerceTemplate(item)) {
+      skipReason = `已拒绝任务「${item.title}」：推广计划不接受带货、商品链接、购物车或复刻商品，不会创建该任务。`
+    } else if (item.accountTrackId) {
       const current = currentAccounts.get(item.accountTrackId) ?? null
       if (!current) {
         skipReason = `已跳过任务「${item.title}」：目标账号已不存在。`

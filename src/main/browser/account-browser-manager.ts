@@ -1,5 +1,6 @@
 import { app, session, WebContentsView, type BrowserWindow } from 'electron'
 import type { AccountTrack, BrowserBounds, BrowserViewState, Platform } from '@shared/contracts'
+import { normalizeHttpUrl } from '@shared/landing-url'
 import { IPC_CHANNELS } from '@shared/ipc'
 import { isElectronDebuggerAttached } from './cdp-lease'
 import {
@@ -77,7 +78,7 @@ export function parseAndValidateProxy(rawProxyUrl: string | null): ParsedProxyCo
 
 function getDefaultLandingUrl(account: { platform: Platform; landingUrlOverride?: string | null }): string {
   const override = account.landingUrlOverride?.trim()
-  if (override) return override
+  if (override) return normalizeHttpUrl(override)
   // These two URLs are the previous behavior. They are not newly verified,
   // and TikTok's default page is still an open product choice.
   if (account.platform === 'youtube_shorts') return 'https://studio.youtube.com'

@@ -34,14 +34,71 @@ export function promotionAcceptanceCriteria(taskType: TaskType): string[] {
   return ['交付物已人工核验，并与经营目标一致', '未要求视频复刻、商品挂车或广告花费']
 }
 
-export function looksLikeCommerceTemplate(item: { title: string; skills: string[] }): boolean {
-  const title = item.title
-    .replace(/不带货/g, '')
-    .replace(/不挂车/g, '')
-    .replace(/不复刻/g, '')
-    .replace(/不投流/g, '')
-  if (/带货|挂车|复刻|剪映|投流|广告花费/.test(title)) return true
-  return item.skills.some((skill) => COMMERCE_SKILLS.has(skill))
+const COMMERCE_CN = [
+  '带货',
+  '挂车',
+  '复刻',
+  '剪映',
+  '投流',
+  '广告花费',
+  '商品链接',
+  '购买链接',
+  '下单链接',
+  '购物车',
+  '小黄车',
+  '商品卡',
+  '为商品',
+  '添加商品',
+  '挂商品',
+  '带商品',
+  'TikTok Shop'
+]
+
+const COMMERCE_EN =
+  /tiktok\s*shop|shopping[\s-]*cart|add[\s-]*to[\s-]*cart|product[\s-]*link|shoppable|product\s+attachment/
+
+function commerceWording(item: {
+  title?: string | null
+  description?: string | null
+  deliverable?: string | null
+}): string {
+  return [item.title, item.description, item.deliverable]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join('\n')
+}
+
+/** A nearby 不/无/没有/不会/未 means the phrase is a refusal, not a request. */
+function hasUnnegatedKeyword(text: string, keyword: string): boolean {
+  let from = 0
+  while (from < text.length) {
+    const at = text.indexOf(keyword, from)
+    if (at < 0) return false
+    const prefix = text.slice(Math.max(0, at - 12), at)
+    if (!/不|无|没有|不会|未/.test(prefix)) return true
+    from = at + keyword.length
+  }
+  return false
+}
+
+/**
+ * Promotion plans must not accept a commerce, product-link, shopping-cart, or
+ * clone-product task. The wording can be paraphrased and can sit only in the
+ * description. Ordinary promotion copy (views, engagement, follows, clicks,
+ * content posts) does not match.
+ */
+export function looksLikeCommerceTemplate(item: {
+  title: string
+  description?: string | null
+  deliverable?: string | null
+  skills?: string[] | null
+}): boolean {
+  const text = commerceWording(item)
+  if (COMMERCE_CN.some((keyword) => hasUnnegatedKeyword(text, keyword))) return true
+  const english = text.toLowerCase()
+  if (COMMERCE_EN.test(english)) return true
+  if (/\bclone\b/.test(english) && /\bproduct\b/.test(english)) return true
+  if (/\bproduct\b/.test(english) && /\b(?:cart|checkout)\b/.test(english)) return true
+  return (item.skills ?? []).some((skill) => COMMERCE_SKILLS.has(skill))
 }
 
 function goalPhrase(profile: BusinessProfile): string {
@@ -142,7 +199,7 @@ export function adjustPromotionModelItems(
   for (const item of items) {
     if (looksLikeCommerceTemplate(item)) {
       warnings.push(
-        `已去掉任务「${item.title}」：推广计划不接受带货、挂车、视频复刻或广告花费，也不会改用电商模板。`
+        `已去掉任务「${item.title}」：推广计划不接受带货、商品链接、购物车、视频复刻或广告花费，也不会改用电商模板。`
       )
       continue
     }
