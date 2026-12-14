@@ -101,10 +101,6 @@ function buildLessons(store: AdeStore, input: RetroInput): string[] {
     )
   }
 
-  const attribution = buildAttribution(store, input)
-  const gmvLine = attribution.lines.find((l) => l.startsWith('GMV 主要来自'))
-  if (gmvLine) candidates.push(gmvLine)
-
   const scored = input.keyResults
     .map((kr) => ({ kr, evaluation: evaluationFor(input, kr.id) }))
     .filter((e) => e.evaluation?.score != null)
@@ -126,7 +122,7 @@ function buildLessons(store: AdeStore, input: RetroInput): string[] {
     // 只评了一条且越线时，它既是最低也是最高，照常表扬
     if (bestScore >= 0.7 && !(best.kr.id === lowest.kr.id && lowestScore < 0.7)) {
       candidates.push(
-        `「${best.kr.title}」达成最好（得分 ${bestScore.toFixed(2)}），下一周期可以把它的做法固化为默认路径。`
+        `「${best.kr.title}」达成最好（得分 ${bestScore.toFixed(2)}），下一周期可复测相关做法，当前结果不能证明因果。`
       )
     }
   }
@@ -134,7 +130,7 @@ function buildLessons(store: AdeStore, input: RetroInput): string[] {
   const guardrailKr = input.keyResults.find((kr) => kr.metric.kind === 'guardrail_blocks')
   const guardrailEval = guardrailKr ? evaluationFor(input, guardrailKr.id) : null
   if (guardrailEval?.actual != null && guardrailEval.actual > 0) {
-    candidates.push(`护栏本周期拦截 ${guardrailEval.actual} 次，相关操作都停下来等了人工确认，未造成损失。`)
+    candidates.push(`护栏本周期拦截 ${guardrailEval.actual} 次，相关操作已记录拦截，请核对原因和后续处理。`)
   }
 
   if (candidates.length < 2) {

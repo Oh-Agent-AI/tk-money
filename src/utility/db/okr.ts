@@ -293,6 +293,12 @@ export function createProjectMemory(
   const id = newId('mem')
   const createdAt = input.createdAt ?? nowIso()
   const source: ProjectMemorySource = input.source ?? 'retro'
+  if (input.sourceRetrospectiveId) {
+    const report = store.getRetrospective(input.sourceRetrospectiveId)
+    if (source !== 'retro' || !report || report.projectId !== input.projectId || report.reviewStatus !== 'approved') {
+      throw new Error('项目记忆只能关联同项目已确认的复盘')
+    }
+  }
   // CEO 手动添加或「记住：」命令写入时强制校验 200 字上限
   const content = normalizeMemoryContent(input.content, source === 'ceo')
   store.db

@@ -39,6 +39,7 @@ import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prom
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
 import { promptContentHash } from '../executor/skill-prompt'
 import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import { assertPlanLearningCurrent, confirmedLessons, parsePlanLearning } from './plan-learning'
 import { assertSelectionClosed, validatePlanGraph } from './plan-graph'
 
 export interface CoordinatorPlanResult {
@@ -689,6 +690,10 @@ export async function previewPlanWithRuntime(
   const ecommerceProject = usesEcommerceBaseline(project)
   const catalog = selectDomainKnowledge(project)
   const planMemories = selectMemoryForPrompt(store.listProjectMemory(projectId))
+  const lessons = confirmedLessons(store, projectId, planMemories.filter((entry) => entry.inPrompt))
+  const isNextRound = /第二轮|下一轮|下一周期|根据复盘|next (?:round|cycle)/i.test(prompt)
+  const useLearning = isNextRound && lessons.length > 0
+
   const scopedSkills = skills.filter((skill) =>
     (ecommerceProject || (skill.scope !== 'replication' && skill.scope !== 'export' && skill.id !== 'stage-conversion')) &&
     (skill.platforms.length === 0 && skill.stages.length === 0 || activeScopedAccounts.some((account) =>
@@ -748,6 +753,12 @@ export async function previewPlanWithRuntime(
     // 计划是另一次模型调用，常驻会话的上下文在换会话、切 Agent、一次性 CLI 之后都保证不了，
     // CEO 交代的事必须每次明确带上。
     renderMemoryPromptSection(planMemories),
+    useLearning
+      ? `下一轮假设须以已确认经验为依据。summary 单独列三行，格式为「经验引用：mem_...」「待验证假设：具体假设」「验证方式：指标、比较条件和观察窗口」。只能引用这些已确认条目：${JSON.stringify(
+          lessons.map(({ memory, retrospectiveId }) => ({ id: memory.id, retrospectiveId, content: memory.content }))
+        )}`
+      : '',
+
     `允许的活跃账号列表：${JSON.stringify(
       activeScopedAccounts.map((a) => ({
         id: a.id,
@@ -848,6 +859,9 @@ export async function previewPlanWithRuntime(
     const sanitizeWarnings: string[] = catalog.unavailable.map((id) =>
       `知识引用 ${id} 未在当前领域的内置目录中找到，本轮未加载。`
     )
+    if (isNextRound && !useLearning) {
+      sanitizeWarnings.push('本轮未加载可引用的已确认复盘经验，不能作为已验证经验驱动的第二轮计划。')
+    }
     const usedKeys = new Set<string>()
     const sanitizedItems: PlanPreviewItem[] = []
 
@@ -965,6 +979,7 @@ export async function previewPlanWithRuntime(
       cliRes.data.summary.trim()
     ].join('\n')
 
+    const learning = useLearning ? parsePlanLearning(cliRes.data.summary, lessons) : undefined
     const cliPreview: PlanPreview = {
       previewToken: cliPreviewToken,
       projectId,
@@ -975,6 +990,7 @@ export async function previewPlanWithRuntime(
       totalEstimatedCostUsd,
       accountStageSnapshot: baseline.accountStageSnapshot,
       warnings: [...baseline.warnings, ...sanitizeWarnings],
+      learning,
       // 计划器不懂 OKR：草案由 Bot 层在发计划消息时按项目当前状态附加
       okrDraft: null,
       createdAt: new Date().toISOString()
@@ -1026,6 +1042,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     throw new Error(`项目不存在：${input.projectId}`)
   }
   const ecommerceProject = usesEcommerceBaseline(project)
+
+  if (preview.learning) assertPlanLearningCurrent(store, input.projectId, preview.learning)
 
   // Illegal graphs and open selections fail before any task or confirmation row is written.
   validatePlanGraph(preview.items)
@@ -1225,6 +1243,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         previewToken: input.previewToken,
         prompt: preview.prompt,
         scope: preview.scope,
+        learning: preview.learning,
         sprintId: targetSprintId,
         taskIds: createdTasks.map((t) => t.id),
         warnings,

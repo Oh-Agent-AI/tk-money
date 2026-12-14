@@ -1,5 +1,6 @@
 import type { Objective, Retrospective } from '../../shared/contracts'
 import { writeMemoryFileSync } from '../memory/memory-file'
+import { withTransaction } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 
 // ==================== 复盘审阅与卡片摘要（Bot 卡片与 CEO 面板共用） ====================
@@ -17,28 +18,29 @@ export function approveRetroById(
     // 幂等：经验只写一次，重复确认不重复入记忆
     return retro
   }
-  const updated = store.setRetrospectiveReview(retroId, 'approved', note ?? null)
-  const lessons = updated.report.lessons ?? []
-  for (const lesson of lessons) {
-    store.createProjectMemory({
-      projectId: updated.projectId,
+  if (retro.reviewStatus !== 'pending' || store.listRetrospectives(retro.objectiveId)[0]?.id !== retroId) {
+    throw new Error('只能确认最新且仍待审阅的复盘')
+  }
+  const lessons = [...new Set((retro.report.lessons ?? []).map((lesson) => lesson.trim()).filter(Boolean))]
+  const updated = withTransaction(store, () => {
+    const accepted = store.setRetrospectiveReview(retroId, 'approved', note ?? null)
+    const memories = lessons.map((lesson) => store.createProjectMemory({
+      projectId: accepted.projectId,
       content: lesson,
-      sourceRetrospectiveId: updated.id
+      sourceRetrospectiveId: accepted.id
+    }))
+    store.recordAudit({
+      projectId: accepted.projectId,
+      actor: 'ceo',
+      action: 'okr.retro_approved',
+      eventType: 'okr',
+      decision: 'allowed',
+      reason: note ?? '确认复盘，经验写入项目记忆',
+      metadataJson: JSON.stringify({ retrospectiveId: accepted.id, lessonCount: memories.length, memoryIds: memories.map((memory) => memory.id) })
     })
-  }
-  if (lessons.length > 0) {
-    // 经验进了记忆列表：同步重写 MEMORY.md（spec §6.2）。写失败不抛，原因记在 memoryFileError 里
-    writeMemoryFileSync(store, updated.projectId)
-  }
-  store.recordAudit({
-    projectId: updated.projectId,
-    actor: 'ceo',
-    action: 'okr.retro_approved',
-    eventType: 'okr',
-    decision: 'allowed',
-    reason: note ?? '确认复盘，经验写入项目记忆',
-    metadataJson: JSON.stringify({ retrospectiveId: updated.id, lessonCount: lessons.length })
+    return accepted
   })
+  if (lessons.length > 0) writeMemoryFileSync(store, updated.projectId)
   return updated
 }
 
@@ -54,6 +56,7 @@ export function rejectRetroById(
   if (retro.reviewStatus === 'rejected') {
     return retro
   }
+  if (retro.reviewStatus !== 'pending') throw new Error('已确认的复盘不能直接退回，请创建新复盘')
   const updated = store.setRetrospectiveReview(retroId, 'rejected', note ?? null)
   store.recordAudit({
     projectId: updated.projectId,

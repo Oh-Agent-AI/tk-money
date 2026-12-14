@@ -257,6 +257,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       metadataJson: JSON.stringify({
         objectiveId: closed.id,
         retrospectiveId: retro.id,
+        evaluationIds: evaluations.map((evaluation) => evaluation.id),
         score: score.score,
         verdict: score.verdict
       })

@@ -926,6 +926,12 @@ export interface PlanPreviewItem {
   execution?: TaskExecution
 }
 
+export interface PlanLearning {
+  evidence: Array<{ memoryId: string; retrospectiveId: string; contentHash: string }>
+  hypothesis: string
+  verification: string
+}
+
 export interface PlanPreview {
   previewToken: string
   projectId: string
@@ -938,6 +944,7 @@ export interface PlanPreview {
   warnings: string[]
   createdAt: string
   // 项目还没有进行中的目标时，Bot 随计划一起提出的本周期 OKR 草案；确认计划即生效
+  learning?: PlanLearning
   okrDraft: OkrDraft | null
 }
 
