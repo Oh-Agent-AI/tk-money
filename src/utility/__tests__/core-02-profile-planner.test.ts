@@ -7,6 +7,7 @@ import { unknownPlatformMessage } from '../../shared/platform-registry'
 import { applyBotAction } from '../bot/actions'
 import { buildAction } from '../bot/messages'
 import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { looksLikeCommerceTemplate } from '../coordinator/promotion-baseline'
 import { SCHEMA_VERSION } from '../db/schema'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -453,6 +454,41 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       }
       expect(store.listTasks(project.id)).toHaveLength(0)
 
+      const kept = [
+        {
+          key: 'post',
+          title: '写一条内容帖',
+          description: '目标是播放、互动、关注和点击'
+        },
+        {
+          key: 'style',
+          title: 'Clone the caption style',
+          description: 'Aim for views, engagement, follows, and clicks'
+        },
+        {
+          key: 'en_refusal',
+          title: 'Do not add product links or shopping carts',
+          description: 'Keep the post about views, engagement, follows, and clicks'
+        },
+        {
+          key: 'zh_refusal',
+          title: '不要在内容里出现任何形式的购物车',
+          description: '只看播放、互动、关注和点击'
+        },
+        { key: 'no_daihuo', title: '不带货', description: '看播放和关注' },
+        { key: 'no_do_daihuo', title: '不做带货', description: '看播放和关注' },
+        { key: 'no_link', title: '没有商品链接', description: '看播放和关注' },
+        { key: 'no_cart_attach', title: '未挂车', description: '看播放和关注' },
+        { key: 'no_clone', title: '不复刻', description: '看播放和关注' },
+        { key: 'no_cart', title: '无购物车', description: '看播放和关注' }
+      ]
+      for (const item of kept) {
+        expect(looksLikeCommerceTemplate(item)).toBe(false)
+      }
+      for (const item of rejected) {
+        expect(looksLikeCommerceTemplate(item)).toBe(true)
+      }
+
       const accepted = await previewPlanWithRuntime(
         store,
         SKILLS,
@@ -460,28 +496,24 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
         '写介绍',
         undefined,
         tempDir,
-        plan([
-          {
-            key: 'post',
-            title: '写一条内容帖',
-            description: '目标是播放、互动、关注和点击'
-          },
-          {
-            key: 'style',
-            title: 'Clone the caption style',
-            description: 'Aim for views, engagement, follows, and clicks'
-          }
+        plan(kept)
+      )
+      expect(accepted.items.map((item) => item.title)).toEqual(kept.map((item) => item.title))
+      const confirmed = confirmPlan(store, { previewToken: accepted.previewToken, projectId: project.id })
+      const confirmedTitles = confirmed.createdTasks.map((task) => task.title)
+      expect(confirmedTitles).toEqual(
+        expect.arrayContaining([
+          '写一条内容帖',
+          'Clone the caption style',
+          'Do not add product links or shopping carts',
+          '不要在内容里出现任何形式的购物车',
+          '不复刻',
+          '没有商品链接',
+          '无购物车'
         ])
       )
-      expect(accepted.items.map((item) => item.title)).toEqual(['写一条内容帖', 'Clone the caption style'])
-      const confirmed = confirmPlan(store, { previewToken: accepted.previewToken, projectId: project.id })
-      expect(confirmed.createdTasks.map((task) => task.title).sort()).toEqual([
-        'Clone the caption style',
-        '写一条内容帖'
-      ])
-      expect(confirmed.createdTasks.every((task) => !/带货|商品链接|购物车|TikTok Shop|GMV/.test(task.title))).toBe(
-        true
-      )
+      expect(confirmed.createdTasks).toHaveLength(kept.length)
+      expect(confirmedTitles.some((title) => title.includes('TikTok Shop'))).toBe(false)
 
       const mixed = await previewPlanWithRuntime(
         store,

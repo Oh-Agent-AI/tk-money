@@ -54,8 +54,8 @@ const COMMERCE_CN = [
   'TikTok Shop'
 ]
 
-const COMMERCE_EN =
-  /tiktok\s*shop|shopping[\s-]*cart|add[\s-]*to[\s-]*cart|product[\s-]*link|shoppable|product\s+attachment/
+const COMMERCE_EN_SOURCE =
+  'tiktok\\s*shop|shopping[\\s-]*carts?|add[\\s-]*to[\\s-]*cart|product[\\s-]*links?|shoppable|product\\s+attachment'
 
 function commerceWording(item: {
   title?: string | null
@@ -67,15 +67,62 @@ function commerceWording(item: {
     .join('\n')
 }
 
-/** A nearby 不/无/没有/不会/未 means the phrase is a refusal, not a request. */
+function sentencesOf(text: string): string[] {
+  const parts = text
+    .split(/[\n\r。！？!?；;]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+  return parts.length > 0 ? parts : [text]
+}
+
+/** A refusal earlier in the same sentence. 而是/但是 turns the rest back into a request. */
+function chineseHitIsNegated(sentence: string, at: number): boolean {
+  const prefix = sentence.slice(0, at)
+  const negAt = Math.max(
+    prefix.lastIndexOf('不'),
+    prefix.lastIndexOf('无'),
+    prefix.lastIndexOf('没'),
+    prefix.lastIndexOf('未')
+  )
+  if (negAt < 0) return false
+  return !/而是|但是|但要|却要/.test(prefix.slice(negAt))
+}
+
 function hasUnnegatedKeyword(text: string, keyword: string): boolean {
-  let from = 0
-  while (from < text.length) {
-    const at = text.indexOf(keyword, from)
-    if (at < 0) return false
-    const prefix = text.slice(Math.max(0, at - 12), at)
-    if (!/不|无|没有|不会|未/.test(prefix)) return true
-    from = at + keyword.length
+  for (const sentence of sentencesOf(text)) {
+    let from = 0
+    while (from < sentence.length) {
+      const at = sentence.indexOf(keyword, from)
+      if (at < 0) break
+      if (!chineseHitIsNegated(sentence, at)) return true
+      from = at + keyword.length
+    }
+  }
+  return false
+}
+
+function englishHitIsNegated(sentence: string, at: number): boolean {
+  const prefix = sentence.slice(0, at)
+  const neg = /\b(?:do not|don't|dont|never|without|no|not)\b/i.exec(prefix)
+  if (!neg || neg.index == null) return false
+  return !/\b(?:but|instead|however)\b/i.test(prefix.slice(neg.index))
+}
+
+function hasUnnegatedEnglishCommerce(text: string): boolean {
+  for (const sentence of sentencesOf(text)) {
+    for (const match of sentence.matchAll(new RegExp(COMMERCE_EN_SOURCE, 'gi'))) {
+      if (!englishHitIsNegated(sentence, match.index ?? 0)) return true
+    }
+    const lower = sentence.toLowerCase()
+    const cloneAt = lower.search(/\bclone\b/)
+    const productAt = lower.search(/\bproduct\b/)
+    const cartAt = lower.search(/\b(?:cart|checkout)\b/)
+    if (cloneAt >= 0 && productAt >= 0 && !englishHitIsNegated(sentence, Math.min(cloneAt, productAt))) {
+      return true
+    }
+    if (productAt >= 0 && cartAt >= 0 && !englishHitIsNegated(sentence, Math.min(productAt, cartAt))) {
+      return true
+    }
   }
   return false
 }
@@ -94,10 +141,7 @@ export function looksLikeCommerceTemplate(item: {
 }): boolean {
   const text = commerceWording(item)
   if (COMMERCE_CN.some((keyword) => hasUnnegatedKeyword(text, keyword))) return true
-  const english = text.toLowerCase()
-  if (COMMERCE_EN.test(english)) return true
-  if (/\bclone\b/.test(english) && /\bproduct\b/.test(english)) return true
-  if (/\bproduct\b/.test(english) && /\b(?:cart|checkout)\b/.test(english)) return true
+  if (hasUnnegatedEnglishCommerce(text)) return true
   return (item.skills ?? []).some((skill) => COMMERCE_SKILLS.has(skill))
 }
 
