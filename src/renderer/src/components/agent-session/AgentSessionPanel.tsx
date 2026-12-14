@@ -26,6 +26,17 @@ import { stageText } from '@renderer/store/live-turn'
 import { getViewLabel } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
 import { pushLiveBuffer, replayWithLive, takeLiveBuffer } from './replay'
+import {
+  beginPending,
+  beginTurn,
+  endPending,
+  endTurn,
+  hasTurn,
+  pendingCount,
+  setTurnStage as setTrackedTurnStage,
+  type PendingStarts,
+  type TurnTracks
+} from './turn-tracks'
 import { SessionRuntimePicker } from './SessionRuntimePicker'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
@@ -263,10 +274,10 @@ export function AgentSessionPanel() {
   const [session, setSession] = useState<AgentSession | null>(null)
   const [items, setItems] = useState<TimelineItem[]>([])
   const [draft, setDraft] = useState('')
-  /** 在途的那一次发送是从哪一屏发出的（null = 当时的「新建会话」）；换到别的会话不受它牵制 */
-  const [pending, setPending] = useState<{ originId: string | null } | null>(null)
-  /** 正在跑回合的会话；只有打开着它的那一屏，输入舱才显示发送中 */
-  const [turnSessionId, setTurnSessionId] = useState<string | null>(null)
+  /** 在途的那一次建立按发起的那一屏记：别的屏在续接，不影响这一屏发消息 */
+  const [pendings, setPendings] = useState<PendingStarts>({})
+  /** 正在跑回合的会话按 id 记：两条会话的回合可以并行，谁结束只清谁（replay 之外的另一半串扰） */
+  const [turnStages, setTurnStages] = useState<TurnTracks>({})
   /** 列表里正在等确认删除的那一条 */
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   /** 会话标题就地改名（spec §8.2）：编辑状态与草稿 */
@@ -286,11 +297,10 @@ export function AgentSessionPanel() {
   const openSeqRef = useRef(0)
   const refreshSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
-  /** 发送在途时驱动报告的阶段；回合结束清空 */
-  const [turnStage, setTurnStage] = useState<AgentSessionStage | null>(null)
+  /** 每条在途回合的最新阶段：按会话记，切到别的会话再看回来还在 */
   const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(readPreferredRuntime)
   const [model, setModel] = useState('')
-  const turnStartedAtRef = useRef(0)
+  const turnStartedAtRef = useRef<Record<string, number>>({})
   const scrollRef = useRef<HTMLDivElement | null>(null)
   /** 用户手动展开/收起过列表之后，不再按宽度自动判断 */
   const [listOverride, setListOverride] = useState<boolean | null>(null)
@@ -334,7 +344,8 @@ export function AgentSessionPanel() {
     setSession(null)
     setItems([])
     setError(null)
-    setTurnStage(null)
+    setTurnStages({})
+    setPendings({})
     if (!selectedProjectId) return
     void (async () => {
       try {
@@ -352,8 +363,15 @@ export function AgentSessionPanel() {
   // 订阅流式事件
   useEffect(() => {
     return window.ade.agentSession.onEvent((record: AgentSessionEventRecord) => {
-      // 第一句话落库后列表里的标题才有内容：不用等整回合结束再刷新
-      if (record.event.type === 'user') void refreshList()
+      // 第一句话落库后列表里的标题才有内容：不用等整回合结束再刷新。
+      // 只认本项目的面板会话——别的项目、管家会话的事件不该牵动这份列表
+      if (
+        record.event.type === 'user' &&
+        record.surface === 'panel' &&
+        record.projectId === selectedProjectId
+      ) {
+        void refreshList()
+      }
       if (record.event.type === 'error') {
         lastErrorEventRef.current = { id: record.sessionId, at: Date.now() }
       }
@@ -365,11 +383,12 @@ export function AgentSessionPanel() {
     })
   }, [scrollToBottom, refreshList])
 
-  // 订阅阶段变化（已提交 / 思考中 / 输出中）；只认当前面板会话的
+  // 订阅阶段变化（已提交 / 思考中 / 输出中）：按会话记进表里，不限定当前打开的那条——
+  // 切到别的会话再切回来，这条会话的舞台行还在；两条并行时谁结束都不动别人的
   useEffect(() => {
     return window.ade.agentSession.onStatus((record) => {
-      if (record.sessionId !== liveRef.current.id || record.surface !== 'panel') return
-      setTurnStage(record.stage)
+      if (record.surface !== 'panel') return
+      setTurnStages((prev) => setTrackedTurnStage(prev, record.sessionId, record.stage))
     })
   }, [])
 
@@ -380,7 +399,6 @@ export function AgentSessionPanel() {
       setSession(summary)
       liveRef.current = { id: summary.id, session: summary }
       setError(null)
-      setTurnStage(null)
       // 先清掉上一条会话的内容，历史读回来之前不留别人的对话
       setItems([])
       // 换会话时退出标题编辑，避免把上一个会话的草稿存到新会话上
@@ -410,7 +428,7 @@ export function AgentSessionPanel() {
     liveRef.current = { id: null, session: null }
     setItems([])
     setError(null)
-    setTurnStage(null)
+    // 不清在途回合表：切到「新建会话」不等于别的会话停了
     setEditingTitle(false)
   }
 
@@ -426,16 +444,17 @@ export function AgentSessionPanel() {
 
   const handleSend = async (): Promise<void> => {
     const text = draft.trim()
-    if (!text || !selectedProjectId || pending || (turnSessionId !== null && turnSessionId === selectedId)) {
+    // 在途判定只看这一屏自己：别的会话在启动或跑回合，这里照常能发
+    const viewKey = selectedId ?? 'new'
+    const busyHere = pendingCount(pendings, viewKey) > 0 || (selectedId !== null && hasTurn(turnStages, selectedId))
+    if (!text || !selectedProjectId || busyHere) {
       return
     }
     setDraft('')
     setError(null)
-    setTurnStage(null)
-    turnStartedAtRef.current = Date.now()
     // 启动期间用户可能点了别的会话：话照样送到目标会话，但不把界面拽回来
     const originId = selectedId
-    setPending({ originId })
+    setPendings((prev) => beginPending(prev, viewKey))
 
     let target: AgentSession
     try {
@@ -458,6 +477,7 @@ export function AgentSessionPanel() {
       }
     } catch (err) {
       // 会话没建立起来：把话还给输入框，不用重打（用户已换到别的会话时，错误只记在日志里不打扰）
+      setPendings((prev) => endPending(prev, viewKey))
       if (liveRef.current.id === originId) {
         setDraft(text)
         // 已有会话续接失败时，服务端把原因记进了这条会话的事件流（时间线里会有一条）：不再叠一条横幅
@@ -466,12 +486,12 @@ export function AgentSessionPanel() {
           recorded.id === originId && originId !== null && Date.now() - recorded.at < 5_000
         if (!shownInTimeline) setError(errorMessage(err))
       }
-      setPending(null)
       void refreshList()
       return
     }
-    setPending(null)
-    setTurnSessionId(target.id)
+    setPendings((prev) => endPending(prev, viewKey))
+    setTurnStages((prev) => beginTurn(prev, target.id))
+    turnStartedAtRef.current[target.id] = Date.now()
     if (liveRef.current.id === originId) {
       setSelectedId(target.id)
       setSession(target)
@@ -484,8 +504,9 @@ export function AgentSessionPanel() {
     } catch (err) {
       if (liveRef.current.id === target.id) setError(errorMessage(err))
     } finally {
-      setTurnSessionId(null)
-      setTurnStage(null)
+      // 这条会话的回合结束了：只清它自己的条目，别的会话的舞台行不动
+      setTurnStages((prev) => endTurn(prev, target.id))
+      delete turnStartedAtRef.current[target.id]
       void refreshList()
     }
   }
@@ -508,7 +529,8 @@ export function AgentSessionPanel() {
     try {
       await window.ade.agentSession.remove(id)
     } catch (err) {
-      setError(errorMessage(err))
+      // 删的是别的会话时失败不进当前横幅（这条会话的时间线里会有）
+      if (liveRef.current.id === id) setError(errorMessage(err))
     }
     if (liveRef.current.id === id) handleNew()
     await refreshList()
@@ -575,9 +597,12 @@ export function AgentSessionPanel() {
   // 打开着的会话此刻的状态：列表里的最新（续接失败、闲置被收走进程都先反映在那里），没有就用手上的记录
   const sessionStatus = selected?.status ?? session?.status
   const state = sessionStatus ? sessionStateLabel(sessionStatus, selected?.resident ?? false) : null
-  // 启动中 / 回合中只作用于对应的那一屏：别的会话照常能发消息
-  const starting = pending !== null && pending.originId === selectedId
-  const sending = turnSessionId !== null && turnSessionId === selectedId
+  // 启动中 / 回合中只作用于对应的那一屏：别的会话照常能发消息。
+  // 切走的会话回合没停：点回来舞台行还在（阶段表按会话记）
+  const viewKey = selectedId ?? 'new'
+  const starting = pendingCount(pendings, viewKey) > 0
+  const sending = selectedId !== null && hasTurn(turnStages, selectedId)
+  const viewedStage = selectedId !== null ? turnStages[selectedId] ?? null : null
   const listOpen = listOverride ?? viewWidth >= LIST_EXPANDED_MIN_WIDTH_PX
   const iconButtonClass =
     'w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0'
@@ -712,9 +737,9 @@ export function AgentSessionPanel() {
                         data-testid="session-delete"
                         aria-label={`删除会话：${rowTitle}`}
                         title={
-                          turnSessionId === item.id ? '这条会话还在回合中，先结束会话再删除' : '删除会话'
+                          hasTurn(turnStages, item.id) ? '这条会话还在回合中，先结束会话再删除' : '删除会话'
                         }
-                        disabled={turnSessionId === item.id}
+                        disabled={hasTurn(turnStages, item.id)}
                         onClick={() => setConfirmDeleteId(item.id)}
                         className="absolute right-1.5 top-1.5 w-5 h-5 rounded-md text-fg-subtle hover:text-danger-fg hover:bg-hover flex items-center justify-center cursor-pointer disabled:cursor-not-allowed opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                       >
@@ -954,7 +979,9 @@ export function AgentSessionPanel() {
                 <span>{session ? '正在续接会话…' : '正在启动会话…'}</span>
               </div>
             )}
-            {sending && <PanelTurnStage stage={turnStage} startedAt={turnStartedAtRef.current} />}
+            {sending && (
+              <PanelTurnStage stage={viewedStage} startedAt={turnStartedAtRef.current[selectedId ?? ''] ?? 0} />
+            )}
             {error && (
               <div className="rounded-lg border border-danger-fg/40 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">
                 <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
@@ -969,7 +996,7 @@ export function AgentSessionPanel() {
             draft={draft}
             onDraftChange={setDraft}
             onSend={() => void handleSend()}
-            canSend={draft.trim().length > 0 && !sending && !starting && pending === null}
+            canSend={draft.trim().length > 0 && !sending && !starting}
             sending={sending || starting}
             isRunning={false}
             showAssetButton={false}
