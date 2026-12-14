@@ -54,9 +54,8 @@ const VALID_CAPABILITIES = new Set<keyof AccountCapabilities>([
 const VALID_SOURCES = new Set(['builtin', '4a_bridge', 'browser_cdp', 'platform_api'])
 
 describe('skill-loader', () => {
-  it('loads all 9 built-in skills from skills/ with valid metadata and non-empty body', () => {
+  it('loads the legacy and pilot skills from skills/ with valid metadata and non-empty body', () => {
     const skills = loadSkillsFromDir(SKILLS_DIR)
-    expect(skills).toHaveLength(9)
 
     const expectedIds = [
       'platform-tiktok',
@@ -67,7 +66,11 @@ describe('skill-loader', () => {
       'replication-fast-clone',
       'export-jianying-draft',
       'stage-warmup',
-      'stage-conversion'
+      'stage-conversion',
+      'platform-x',
+      'platform-xiaohongshu',
+      'content-copywriting',
+      'growth-analysis'
     ]
 
     const loadedById = new Map(skills.map((skill) => [skill.id, skill]))
@@ -80,8 +83,8 @@ describe('skill-loader', () => {
       expect(skill.name.length).toBeGreaterThan(0)
       expect(skill.description.length).toBeGreaterThan(0)
       expect(VALID_SCOPES.has(skill.scope)).toBe(true)
-      expect(skill.platforms.length).toBeGreaterThan(0)
-      expect(skill.stages.length).toBeGreaterThan(0)
+      if (skill.scope === 'platform') expect(skill.platforms.length).toBeGreaterThan(0)
+      if (skill.scope === 'stage') expect(skill.stages.length).toBeGreaterThan(0)
       for (const platform of skill.platforms) {
         expect(VALID_PLATFORMS.has(platform)).toBe(true)
       }

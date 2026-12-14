@@ -682,6 +682,17 @@ export interface SprintSnapshot {
   createdAt: string
 }
 
+export interface PromptReferenceTrace {
+  kind: 'skill' | 'knowledge' | 'memory'
+  id: string
+  status: 'included' | 'truncated' | 'missing' | 'omitted' | 'indexed'
+  version?: string
+  source?: string
+  contentHash?: string
+  sentHash?: string
+  sentChars?: number
+}
+
 export interface AgentRun {
   id: string
   taskId: string
@@ -693,6 +704,7 @@ export interface AgentRun {
   triggeredBy: string
   status: AgentRunStatus
   inputVersion: string | null
+  promptReferences?: PromptReferenceTrace[]
   summary: string | null
   artifactIds: string[]
   errorMessage: string | null
@@ -1079,6 +1091,7 @@ export interface SkillMeta {
   name: string
   description: string
   scope: 'platform' | 'category' | 'research' | 'replication' | 'stage' | 'export' | 'custom'
+  version?: string
   filePath: string
   platforms: Platform[]
   stages: AccountStage[]

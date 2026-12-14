@@ -248,6 +248,21 @@ export function RunHistoryList({
                     )}
                   </div>
 
+                  {Boolean(run.promptReferences?.length) && (
+                    <details className="text-[11px] text-fg-subtle">
+                      <summary className="cursor-pointer">本次提示使用的技能与领域知识</summary>
+                      <ul className="mt-1 space-y-1">
+                        {run.promptReferences?.map((ref) => (
+                          <li key={`${ref.kind}:${ref.id}`} title={ref.source} className="break-all">
+                            {ref.id}{ref.version ? ` · v${ref.version}` : ''} · {
+                              { included: '已注入', indexed: '仅索引', truncated: '已截断',
+                                missing: '缺失', omitted: '未注入' }[ref.status]
+                            }{ref.sentHash ? ` · ${ref.sentHash.slice(0, 10)}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-[11px] font-mono text-fg-muted flex items-center gap-0.5 mr-0.5">
                       <DollarSign className="w-3 h-3 text-fg-muted" />

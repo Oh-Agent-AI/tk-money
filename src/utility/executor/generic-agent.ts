@@ -18,7 +18,7 @@ import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
 import { parseStructuredDelivery } from '../acceptance/structured-data'
 import { buildTextContentPackage } from '../acceptance/content-package'
-import { buildSkillSection } from './skill-prompt'
+import { composeWorkerReferences } from './skill-prompt'
 
 const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 
@@ -153,19 +153,24 @@ export async function executeGenericAgentTask(ctx: {
     throw createAbortError('Generic run cancelled before the agent call')
   }
 
-  const skillSection = buildSkillSection(
-    { skills: execution.skillIds.length > 0 ? execution.skillIds : task.skills },
-    skills
+  const project = store.getProject(task.projectId)
+  const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+  const references = composeWorkerReferences(
+    { skills: execution.skillIds.length > 0 ? execution.skillIds : task.skills, agentRole: task.agentRole },
+    skills,
+    project,
+    account
   )
-  const loadedSkillIds = (execution.skillIds.length > 0 ? execution.skillIds : task.skills).filter((id) =>
-    (skills ?? []).some((skill) => skill.id === id)
-  )
+  const loadedSkillIds = references.references
+    .filter((reference) => reference.kind === 'skill' && reference.status === 'included')
+    .map((reference) => reference.id)
   const inputVersion = createHash('sha256')
     .update(
       JSON.stringify({
         title: task.title,
         description: task.description,
         acceptanceCriteria: task.acceptanceCriteria,
+        promptReferences: references.references,
         execution
       })
     )
@@ -176,7 +181,6 @@ export async function executeGenericAgentTask(ctx: {
     `[generic] runtime=${binding.runtimeId} model=${binding.modelOverride ?? 'unknown'} inputVersion=${inputVersion} skills=${loadedSkillIds.join(',') || 'none'} cost=unknown`
   )
 
-  const project = store.getProject(task.projectId)
   const { kind, key } = outputFor(execution)
   const prompt = [
     '你是内容与推广任务的执行代理。只交付文本或 Markdown 正文。',
@@ -192,7 +196,7 @@ export async function executeGenericAgentTask(ctx: {
     project
       ? `项目：${project.name}；领域：${project.businessProfile.domain}；目标：${project.businessProfile.goal ?? '待确认'}`
       : '',
-    skillSection,
+    references.text,
     '请输出 JSON：summary 是一句结果说明，body 是完整正文。body 不能为空。',
     kind === 'structured_data'
       ? 'body 必须是 JSON 字符串，包含 schemaVersion:1、source（真实来源）、scope（统计口径）、rows（至少一行，所有行列名相同，值只用字符串、数字、布尔值或 null）。未知值用 null。'
@@ -202,6 +206,7 @@ export async function executeGenericAgentTask(ctx: {
     .filter(Boolean)
     .join('\n')
 
+  store.updateAgentRun(run.id, { promptReferences: references.references, inputVersion })
   const cliRes = await cliRunner({
     runtimeId: binding.runtimeId,
     prompt,

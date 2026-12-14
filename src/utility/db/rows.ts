@@ -341,6 +341,7 @@ export function rowToAgentRun(row: SqlRow): AgentRun {
     triggeredBy: String(row.triggered_by),
     status: String(row.status) as AgentRunStatus,
     inputVersion: row.input_version == null ? null : String(row.input_version),
+    promptReferences: parseJsonArray<NonNullable<AgentRun['promptReferences']>[number]>(row.prompt_references_json),
     summary: row.summary == null ? null : String(row.summary),
     artifactIds: parseJsonArray<string>(row.artifact_ids_json),
     errorMessage: row.error_message == null ? null : String(row.error_message),

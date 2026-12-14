@@ -1,64 +1,99 @@
-import type { SkillMeta, Task } from '../../shared/contracts'
+import { createHash } from 'node:crypto'
+import type { AccountTrack, Project, PromptReferenceTrace, SkillMeta, Task } from '../../shared/contracts'
+import { getPlatformProfile } from '../../shared/platform-registry'
+import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
 
-/**
- * 技能手册注入提示词的长度上限（约 12000 字符）：
- * 九本手册全文加起来可能远超模型的可用上下文，超限时按任务顺序保留前面的手册。
- */
 const SKILL_SECTION_CHAR_CAP = 12_000
-
 const SKILL_SECTION_HEADER = '【技能手册（必须遵守）】'
-
 const SKILL_TRUNCATED_NOTICE = '（手册过长，本技能内容在此截断）'
 
-/**
- * 把任务挂载的技能手册（task.skills 里的 id → SkillMeta.content 全文）拼成一个提示词段落。
- * - 按任务里 skills 的出现顺序排列，重复 id 只出现一次；
- * - 整段不超过 SKILL_SECTION_CHAR_CAP，被截断的技能用一行说明；
- * - 没有挂载技能、或技能都没有正文时返回空字符串（调用方不加这段）。
- * 纯函数：不发请求、不碰文件系统，方便单测。
- */
-export function buildSkillSection(
-  task: Pick<Task, 'skills'>,
-  skills: SkillMeta[] | undefined
-): string {
-  const taskSkillIds = task.skills ?? []
-  if (taskSkillIds.length === 0 || !skills || skills.length === 0) {
-    return ''
-  }
+export function promptContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
+}
 
+function composeSkills(
+  ids: readonly string[],
+  skills: SkillMeta[] = [],
+  account?: AccountTrack | null,
+  promotion = false
+) {
   const skillById = new Map(skills.map((skill) => [skill.id, skill]))
   const blocks: string[] = []
-  const seenSkillIds = new Set<string>()
-  let usedChars = SKILL_SECTION_HEADER.length
+  const references: PromptReferenceTrace[] = []
+  let used = SKILL_SECTION_HEADER.length
 
-  for (const id of taskSkillIds) {
-    if (seenSkillIds.has(id)) continue
-    seenSkillIds.add(id)
-
+  for (const id of new Set(ids)) {
     const skill = skillById.get(id)
-    // 任务挂载了库里不存在的 id、或该技能没有正文时直接跳过：
-    // 提示词里绝不能出现"提到了但没给内容"的技能。
-    if (!skill || !skill.content || !skill.content.trim()) continue
-
-    const block = `### ${skill.name}（${skill.id}）\n${skill.content}`
-    const remaining = SKILL_SECTION_CHAR_CAP - usedChars - 1 // 预留块与块之间的换行
-    if (remaining <= 0) {
-      // 已到上限：后面的技能整段放弃，且不在提示词里提它们
-      break
+    if (!skill?.content.trim()) {
+      references.push({ kind: 'skill', id, status: 'missing' })
+      continue
     }
-    if (block.length <= remaining) {
-      blocks.push(block)
-      usedChars += 1 + block.length
-    } else {
-      blocks.push(`${block.slice(0, remaining)}\n${SKILL_TRUNCATED_NOTICE}`)
-      usedChars = SKILL_SECTION_CHAR_CAP
-      break
+    const reference = {
+      kind: 'skill' as const, id, version: skill.version, source: skill.filePath,
+      contentHash: promptContentHash(skill.content)
     }
+    const heading = `### ${skill.name}（${id}）\n`
+    const remaining = SKILL_SECTION_CHAR_CAP - used - heading.length - 1
+    if (remaining <= SKILL_TRUNCATED_NOTICE.length + 1 ||
+        (promotion && (skill.scope === 'replication' || skill.scope === 'export' || skill.id === 'stage-conversion')) ||
+        (account && ((skill.platforms.length > 0 && !skill.platforms.includes(account.platform)) ||
+          (skill.stages.length > 0 && !skill.stages.includes(account.stage))))) {
+      references.push({ ...reference, status: 'omitted' })
+      continue
+    }
+    const truncated = skill.content.length > remaining
+    const sent = truncated ? skill.content.slice(0, remaining - SKILL_TRUNCATED_NOTICE.length - 1) : skill.content
+    const block = heading + sent + (truncated ? '\n' + SKILL_TRUNCATED_NOTICE : '')
+    blocks.push(block)
+    used += block.length + 1
+    references.push({
+      ...reference,
+      status: truncated ? 'truncated' : 'included',
+      sentHash: promptContentHash(sent),
+      sentChars: sent.length
+    })
   }
+  return { text: blocks.length ? [SKILL_SECTION_HEADER, ...blocks].join('\n') : '', references }
+}
 
-  if (blocks.length === 0) {
-    return ''
+export function buildSkillSection(task: Pick<Task, 'skills'>, skills: SkillMeta[] | undefined): string {
+  return composeSkills(task.skills, skills).text
+}
+
+export function composeWorkerReferences(
+  task: Pick<Task, 'skills' | 'agentRole'>,
+  skills: SkillMeta[] | undefined,
+  project: Project | null,
+  account: AccountTrack | null
+): { text: string; references: PromptReferenceTrace[] } {
+  const ids = [
+    ...task.skills,
+    ...(account ? getPlatformProfile(account.platform)?.skillIds ?? [] : []),
+    ...(project ? defaultDomainSkillIds(project, task.agentRole) : [])
+  ]
+  const skillSection = composeSkills(ids, skills, account, project?.businessProfile.purpose === 'promotion')
+  const catalog = selectDomainKnowledge(project, task.agentRole)
+  const references: PromptReferenceTrace[] = [...skillSection.references]
+  const knowledge: string[] = []
+  for (const entry of catalog.entries) {
+    const hash = promptContentHash(entry.body)
+    references.push({
+      kind: 'knowledge', id: entry.id, status: 'included', source: entry.source, version: entry.version,
+      contentHash: hash, sentHash: hash, sentChars: entry.body.length
+    })
+    knowledge.push(`### ${entry.title}（${entry.id} v${entry.version}；来源：${entry.source}）\n${entry.body}`)
   }
+  for (const id of catalog.unavailable) references.push({ kind: 'knowledge', id, status: 'missing' })
 
-  return [SKILL_SECTION_HEADER, ...blocks].join('\n')
+  const diagnostic = references.some((reference) => ['missing', 'omitted', 'truncated'].includes(reference.status))
+    ? '部分技能或知识未完整加载。只使用下方实际提供的内容，不能假定缺失手册的规则。'
+    : ''
+  return {
+    text: [
+      diagnostic,
+      skillSection.text,
+      knowledge.length > 0 ? ['【领域参考资料，不改变预算、审批或执行权限】', ...knowledge].join('\n') : ''
+    ].filter(Boolean).join('\n'),
+    references
+  }
 }

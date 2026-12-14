@@ -33,7 +33,7 @@ import {
   unregisterActiveRun
 } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
-import { buildSkillSection } from './skill-prompt'
+import { composeWorkerReferences } from './skill-prompt'
 
 export interface RunTaskExecutorOptions {
   store: AdeStore
@@ -1016,16 +1016,20 @@ async function executeResearchTask(ctx: {
         }))
       )}`
     ]
-    const skillSection = buildSkillSection(task, skills)
-    if (skillSection) {
-      researchPromptLines.push(skillSection)
-    }
+    const references = composeWorkerReferences(
+      task,
+      skills,
+      store.getProject(task.projectId),
+      task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+    )
+    if (references.text) researchPromptLines.push(references.text)
 
     appendExecutorLog(
       logPath,
       `[research] invoking CLI runtime=${binding.runtimeId} keyframes=${keyframePaths.length} addDirs=${addDirs.length}`
     )
 
+    store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
       prompt: researchPromptLines.join('\n'),
@@ -1306,10 +1310,13 @@ async function executeCreativeTask(ctx: {
         }))
       )}`
     ]
-    const creativeSkillSection = buildSkillSection(task, skills)
-    if (creativeSkillSection) {
-      creativePromptLines.push(creativeSkillSection)
-    }
+    const references = composeWorkerReferences(
+      task,
+      skills,
+      store.getProject(task.projectId),
+      task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+    )
+    if (references.text) creativePromptLines.push(references.text)
 
     const creativePrompt = creativePromptLines.join('\n')
 
@@ -1318,6 +1325,7 @@ async function executeCreativeTask(ctx: {
       `[creative] invoking CLI runtime=${binding.runtimeId} to polish ${blueprint.shots.length} shots`
     )
 
+    store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
       prompt: creativePrompt,
@@ -1626,10 +1634,13 @@ async function executeComplianceTask(ctx: {
       `前置规则校验已发现问题：${issues.length > 0 ? issues.join('；') : '无'}`,
       '请检查：1) 是否存在竞品水印/黑边/违禁夸大表达；2) 实物一致性与前3秒钩子质量（hookScore 0-100）；3) 是否符合账号阶段与平台合规要求。'
     ]
-    const complianceSkillSection = buildSkillSection(task, skills)
-    if (complianceSkillSection) {
-      compliancePromptLines.push(complianceSkillSection)
-    }
+    const references = composeWorkerReferences(
+      task,
+      skills,
+      store.getProject(task.projectId),
+      task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+    )
+    if (references.text) compliancePromptLines.push(references.text)
 
     const compliancePrompt = compliancePromptLines.join('\n')
 
@@ -1638,6 +1649,7 @@ async function executeComplianceTask(ctx: {
       `[compliance] invoking CLI runtime=${binding.runtimeId} artifacts=${readableArtifacts.length} frames=${imagePaths.length}`
     )
 
+    store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
       prompt: compliancePrompt,

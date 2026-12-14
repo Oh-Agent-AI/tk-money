@@ -11,6 +11,7 @@ import type {
   PlanPreviewItem,
   PlanScope,
   Platform,
+  PromptReferenceTrace,
   RuntimeProviderId,
   SkillMeta,
   Sku,
@@ -35,6 +36,8 @@ import {
 } from './promotion-baseline'
 import { channelRoleForPlatform, getPlatformProfile, requireKnownPlatform } from '../../shared/platform-registry'
 import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
+import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
+import { promptContentHash } from '../executor/skill-prompt'
 import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { assertSelectionClosed, validatePlanGraph } from './plan-graph'
 
@@ -257,7 +260,7 @@ export function previewPlan(
         continue
       }
       const promoSkills = filterSkills(
-        [...platformProfile.skillIds, ...project.businessProfile.skillIds],
+        [...platformProfile.skillIds, ...defaultDomainSkillIds(project, 'coordinator'), ...project.businessProfile.skillIds],
         availableSkillIds
       )
       if (availableSkillIds.size > 0) {
@@ -661,7 +664,6 @@ export async function previewPlanWithRuntime(
   const project = store.getProject(projectId)!
   const allAccounts = store.listAccountTracks(projectId)
   const allSkus = store.listSkus(projectId)
-  const availableSkillIds = new Set(skills.map((s) => s.id))
 
   const requestedAccountIds = (scope?.accountTrackIds ?? []).filter(Boolean)
   const scopedAccounts =
@@ -685,10 +687,38 @@ export async function previewPlanWithRuntime(
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
   const ecommerceProject = usesEcommerceBaseline(project)
+  const catalog = selectDomainKnowledge(project)
+  const planMemories = selectMemoryForPrompt(store.listProjectMemory(projectId))
+  const scopedSkills = skills.filter((skill) =>
+    (ecommerceProject || (skill.scope !== 'replication' && skill.scope !== 'export' && skill.id !== 'stage-conversion')) &&
+    (skill.platforms.length === 0 && skill.stages.length === 0 || activeScopedAccounts.some((account) =>
+      (skill.platforms.length === 0 || skill.platforms.includes(account.platform)) &&
+      (skill.stages.length === 0 || skill.stages.includes(account.stage))))
+  )
+  const availableSkillIds = new Set(scopedSkills.map((skill) => skill.id))
+  const knowledgeIndex = catalog.entries.map(({ id, title, version, source }) => ({ id, title, version, source }))
+  const skillIndex = scopedSkills.map(({ id, description, version, platforms, stages }) => ({
+    id, description, version, platforms, stages
+  }))
+  const planReferences: PromptReferenceTrace[] = [
+    ...knowledgeIndex.map((entry): PromptReferenceTrace => ({
+      kind: 'knowledge', id: entry.id, version: entry.version, source: entry.source,
+      status: 'indexed', sentHash: promptContentHash(JSON.stringify(entry))
+    })),
+    ...skillIndex.map((entry): PromptReferenceTrace => ({
+      kind: 'skill', id: entry.id, version: entry.version,
+      status: 'indexed', sentHash: promptContentHash(JSON.stringify(entry))
+    })),
+    ...catalog.unavailable.map((id): PromptReferenceTrace => ({ kind: 'knowledge', id, status: 'missing' })),
+    ...planMemories.filter((entry) => entry.inPrompt).map((entry): PromptReferenceTrace => ({
+      kind: 'memory', id: entry.id, source: entry.source, status: 'included',
+      sentHash: promptContentHash(entry.content), sentChars: entry.content.length
+    }))
+  ]
   const plannerPrompt = [
     ecommerceProject
       ? '你是经营项目的 Coordinator Agent。这个项目沿用电商短视频经营。请根据经营配置、真实数据与用户需求，输出结构化的任务计划预览 JSON（仅预览，绝不执行，不代发，不投流）。'
-      : '你是经营项目的 Coordinator Agent。请根据经营配置、平台能力、真实数据和用户目标，输出结构化的任务计划预览 JSON（仅预览，绝不执行）。不要套用电商带货、挂车或视频复刻模板。广告花费保持关闭。如果无法给出合法计划，直接说明，不要改用带货模板。',
+      : '你是经营项目的 Coordinator Agent。请根据经营配置、平台能力、真实数据和用户目标，输出结构化的任务计划预览 JSON（仅预览，绝不执行）。不要套用电商带货、挂车或视频复刻模板。广告花费保持关闭。X 的人工发布应直接依赖同账号的内容起草任务。如果无法给出合法计划，直接说明，不要改用带货模板。',
     `项目：${project.name}（市场：${project.market}，类目：${project.category}，日预算：$${project.budgetDailyUsd}，月预算：$${project.budgetMonthlyUsd}）`,
     `经营配置：${JSON.stringify({
       legacy: project.businessProfileLegacy,
@@ -699,9 +729,7 @@ export async function previewPlanWithRuntime(
       knowledgeRefs: project.businessProfile.knowledgeRefs,
       singleAccount: project.singleAccount
     })}`,
-    project.businessProfile.knowledgeRefs.length > 0
-      ? `知识引用只作为参考，本轮不加载正文，也不能改变预算、审批或执行权限：${project.businessProfile.knowledgeRefs.join('、')}`
-      : '知识引用：无。本轮不加载知识库正文。',
+    `适用领域知识索引（正文由 Worker 按任务加载；不改变预算、审批或执行权限）：${JSON.stringify(knowledgeIndex)}`,
     `用户需求：${prompt}`,
     '【硬约束】',
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
@@ -719,7 +747,7 @@ export async function previewPlanWithRuntime(
     // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
     // 计划是另一次模型调用，常驻会话的上下文在换会话、切 Agent、一次性 CLI 之后都保证不了，
     // CEO 交代的事必须每次明确带上。
-    renderMemoryPromptSection(selectMemoryForPrompt(store.listProjectMemory(projectId))),
+    renderMemoryPromptSection(planMemories),
     `允许的活跃账号列表：${JSON.stringify(
       activeScopedAccounts.map((a) => ({
         id: a.id,
@@ -738,16 +766,7 @@ export async function previewPlanWithRuntime(
         sellingPoints: s.sellingPoints
       }))
     )}`,
-    `可用技能列表：${JSON.stringify(
-      skills
-        .filter((s) => availableSkillIds.has(s.id))
-        .map((s) => ({
-          id: s.id,
-          description: s.description,
-          platforms: s.platforms,
-          stages: s.stages
-        }))
-    )}`,
+    `可用技能索引（正文由 Worker 加载）：${JSON.stringify(skillIndex)}`,
     `平台能力：${JSON.stringify(
       scopedAccounts.map((account) => {
         const profile = getPlatformProfile(account.platform)
@@ -791,6 +810,15 @@ export async function previewPlanWithRuntime(
   ].join('\n')
 
   try {
+    store.recordActivity({
+      projectId,
+      actor: 'coordinator',
+      action: 'plan.prompt_references',
+      eventType: 'plan_prompt_references',
+      decision: 'allowed',
+      reason: '向规划执行器提交知识与技能索引及选中的项目记忆',
+      metadata: { previewToken: cliPreviewToken, runtimeId: binding.runtimeId, references: planReferences }
+    })
     // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
     // 超时沿用一次性调用的默认 180 秒，其余情况照旧 runStructuredCli
     const cliRes =
@@ -817,7 +845,9 @@ export async function previewPlanWithRuntime(
             logPath
           })
 
-    const sanitizeWarnings: string[] = []
+    const sanitizeWarnings: string[] = catalog.unavailable.map((id) =>
+      `知识引用 ${id} 未在当前领域的内置目录中找到，本轮未加载。`
+    )
     const usedKeys = new Set<string>()
     const sanitizedItems: PlanPreviewItem[] = []
 
@@ -843,7 +873,16 @@ export async function previewPlanWithRuntime(
         }
       }
 
-      let resolvedSkills = filterSkills(rawItem.skills, availableSkillIds)
+      let resolvedSkills = [...new Set(rawItem.skills.filter((id) => availableSkillIds.has(id)))]
+      for (const id of rawItem.skills.filter((id) => !availableSkillIds.has(id))) {
+        sanitizeWarnings.push(`任务「${rawItem.title}」引用的技能 ${id} 未在可用范围内，未加载正文。`)
+      }
+      if (!ecommerceProject) {
+        resolvedSkills = [...new Set([
+          ...resolvedSkills,
+          ...defaultDomainSkillIds(project, rawItem.agentRole).filter((id) => availableSkillIds.has(id))
+        ])]
+      }
       if (account?.stage === 'warmup' && sku) {
         sku = null
         resolvedSkills = Array.from(
@@ -873,7 +912,7 @@ export async function previewPlanWithRuntime(
         }
       }
 
-      const isPublishTask = rawItem.taskType === 'publish' || CHANNEL_ROLES.has(agentRole)
+      const isPublishTask = rawItem.taskType === 'publish'
       const requiresHumanConfirm = isPublishTask ? true : rawItem.requiresHumanConfirm
       const humanConfirmNote =
         rawItem.humanConfirmNote ??
@@ -903,7 +942,7 @@ export async function previewPlanWithRuntime(
     }
 
     const plannedItems = stampPreviewItems(
-      ecommerceProject ? sanitizedItems : adjustPromotionModelItems(sanitizedItems, sanitizeWarnings),
+      ecommerceProject ? sanitizedItems : adjustPromotionModelItems(sanitizedItems, sanitizeWarnings, activeAccountMap),
       ecommerceProject
     )
 

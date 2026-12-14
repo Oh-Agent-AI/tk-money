@@ -152,6 +152,7 @@ export function parseSkillMarkdown(filePath: string, raw: string): SkillMeta {
     filePath: path.resolve(filePath),
     platforms,
     stages,
+    version: scalars.version?.trim() || undefined,
     content: body
   }
 }

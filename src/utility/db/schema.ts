@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 19
+export const SCHEMA_VERSION = 20
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -769,6 +769,11 @@ const MIGRATIONS: MigrationSpec[] = [
         UPDATE agent_runs SET actual_cost_recorded = 1 WHERE cost_usd > 0;
       `)
     }
+  },
+  {
+    version: 20,
+    name: 'prompt_reference_trace_v20',
+    up: (db) => addColumnIfMissing(db, 'agent_runs', 'prompt_references_json', 'TEXT')
   }
 ]
 

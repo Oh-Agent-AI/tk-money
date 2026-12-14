@@ -8,6 +8,7 @@ import type {
   AssetVerificationStatus,
   CloneMode,
   Platform,
+  PromptReferenceTrace,
   RuntimeProviderId
 } from '../../shared/contracts'
 import type { AdeStore } from './store'
@@ -109,6 +110,7 @@ export interface CreateAgentRunInput {
   triggeredBy?: string
   status?: AgentRunStatus
   inputVersion?: string | null
+  promptReferences?: PromptReferenceTrace[]
   summary?: string | null
   artifactIds?: string[]
   errorMessage?: string | null
@@ -124,6 +126,7 @@ export interface UpdateAgentRunInput {
   logPath?: string | null
   status?: AgentRunStatus
   inputVersion?: string | null
+  promptReferences?: PromptReferenceTrace[]
   summary?: string | null
   artifactIds?: string[]
   errorMessage?: string | null

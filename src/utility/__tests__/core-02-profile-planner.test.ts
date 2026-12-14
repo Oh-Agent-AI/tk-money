@@ -41,7 +41,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
   it('keeps historical projects on the ecommerce baseline and allows more than one account', () => {
     const store = new AdeStore(':memory:')
     try {
-      expect(SCHEMA_VERSION).toBe(19)
+      expect(SCHEMA_VERSION).toBe(20)
       const columns = store.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>
       expect(columns.map((column) => column.name)).toEqual(
         expect.arrayContaining(['business_profile_json', 'single_account'])

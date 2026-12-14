@@ -366,8 +366,12 @@ export function promotionColdStartItem(prompt: string, account: AccountTrack | n
 
 export function adjustPromotionModelItems(
   items: PlanPreviewItem[],
-  warnings: string[]
+  warnings: string[],
+  accounts: ReadonlyMap<string, AccountTrack>
 ): PlanPreviewItem[] {
+  const xDrafts = new Set(items.filter((item) => item.taskType === 'publish' && item.accountTrackId &&
+    accounts.get(item.accountTrackId)?.platform === 'x' && item.dependsOnKey)
+    .map((item) => JSON.stringify([item.dependsOnKey, item.accountTrackId])))
   const kept: PlanPreviewItem[] = []
   for (const item of items) {
     if (looksLikeCommerceTemplate(item)) {
@@ -381,7 +385,10 @@ export function adjustPromotionModelItems(
       warnings.push(`任务「${item.title}」去掉了 SKU。推广计划不默认挂商品。`)
       next = { ...next, skuId: null, skuCode: null }
     }
-    const execution = executionForPlanItem(next, false)
+    const defaultExecution = executionForPlanItem(next, false)
+    const execution = defaultExecution.executorId === 'generic_agent' && xDrafts.has(JSON.stringify([next.key, next.accountTrackId]))
+      ? genericTextPackageExecution(next.skills, promotionAcceptanceCriteria(next.taskType))
+      : defaultExecution
     if (VIDEO_EXECUTOR_ROLES.has(next.agentRole) && execution.executorId === 'generic_agent') {
       warnings.push(
         `任务「${item.title}」保留角色 ${next.agentRole}，执行方式改为通用文本。不会启动视频复刻或带货。`
