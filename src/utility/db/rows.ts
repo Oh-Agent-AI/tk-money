@@ -36,6 +36,7 @@ import {
   type TaskStatus,
   type TaskType
 } from '../../shared/contracts'
+import { readBusinessProfile } from '../business/profile'
 import { parseJsonArray, type SqlRow } from './store-shared'
 
 function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabilities {
@@ -51,6 +52,7 @@ function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabiliti
 
 export function rowToProject(row: SqlRow): Project {
   const memoryPath = String(row.memory_path)
+  const stored = readBusinessProfile(row.business_profile_json)
   return {
     id: String(row.id),
     name: String(row.name),
@@ -63,6 +65,9 @@ export function rowToProject(row: SqlRow): Project {
     projectDir: memoryPath ? dirname(memoryPath) : '',
     status: String(row.status) as Project['status'],
     isDemo: Boolean(row.is_demo),
+    businessProfile: stored.profile,
+    businessProfileLegacy: stored.legacy,
+    singleAccount: Number(row.single_account ?? 0) === 1,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at)
   }
@@ -141,6 +146,10 @@ export function rowToAccountTrack(row: SqlRow): AccountTrack {
     dailyBudgetUsd: Number(row.daily_budget_usd),
     capabilities: parseCapabilities(row.capabilities_json, stage),
     statusLight: String(row.status_light) as AccountTrack['statusLight'],
+    landingUrlOverride:
+      row.landing_url_override == null || String(row.landing_url_override).trim() === ''
+        ? null
+        : String(row.landing_url_override),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at)
   }

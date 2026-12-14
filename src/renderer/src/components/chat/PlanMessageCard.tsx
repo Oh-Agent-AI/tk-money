@@ -184,14 +184,20 @@ function PlanOkrDraft({ draft }: { draft: OkrDraft }) {
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-foreground">
           <Target className="w-3 h-3 text-info-fg" />
-          本周期目标（确认计划后锁定）
+          {draft.needsConfirmation ? '本周期目标（数字待确认，不会随计划锁定）' : '本周期目标（确认计划后锁定）'}
         </span>
         <span className="text-[10px] text-fg-muted">周期 {draft.cycleDays} 天</span>
       </div>
       <div className="text-xs font-semibold text-foreground leading-snug">
         {draft.objectiveTitle}
       </div>
+      {draft.confirmationPrompt && (
+        <div className="text-[11px] leading-relaxed text-warning-fg">{draft.confirmationPrompt}</div>
+      )}
       <div className="space-y-1">
+        {draft.keyResults.length === 0 && draft.needsConfirmation ? (
+          <div className="text-[11px] text-fg-subtle">还没有可锁定的关键结果。</div>
+        ) : null}
         {draft.keyResults.map((kr, idx) => (
           <div key={idx} className="text-[11px] leading-relaxed">
             <span className="font-medium text-foreground">{kr.title}</span>
@@ -209,7 +215,9 @@ function PlanOkrDraft({ draft }: { draft: OkrDraft }) {
         ))}
       </div>
       <div className="text-[10px] text-fg-muted">
-        周期开始后目标值与基线锁定，调整需要你批准并留痕。
+        {draft.needsConfirmation
+          ? '确认计划只会创建任务，不会把未确认的数字锁成周期目标。'
+          : '周期开始后目标值与基线锁定，调整需要你批准并留痕。'}
       </div>
     </div>
   )

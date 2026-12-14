@@ -65,6 +65,7 @@ const AGENT_ROLE_LABEL: Record<AgentRole, string> = {
   compliance: '合规风控',
   channel_tiktok: 'TikTok 渠道',
   channel_youtube: 'YT Shorts',
+  channel_x: 'X',
   growth_analyst: '增长复盘'
 }
 

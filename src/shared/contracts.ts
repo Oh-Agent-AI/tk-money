@@ -1,12 +1,55 @@
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
-export type Platform = 'tiktok' | 'youtube_shorts'
+export type Platform = 'tiktok' | 'youtube_shorts' | 'x' | 'xiaohongshu'
 
 export type AccountKind =
   | 'tiktok_official'
   | 'tiktok_marketing'
   | 'tiktok_affiliate'
   | 'youtube_channel'
+  | 'x_profile'
+  | 'xiaohongshu_profile'
+
+/** Content forms a platform can carry. Not an agent role. */
+export type ContentType = 'text' | 'image_post' | 'short_video'
+
+export type BusinessDomain = 'ecommerce' | 'saas_growth' | 'website_monetization' | 'creator'
+
+export type BusinessGoal = 'awareness' | 'traffic' | 'conversion' | 'revenue'
+
+/** Usage label only. Planner and KR decisions use domain and goal, not this field alone. */
+export type ProjectPurpose = 'commerce' | 'promotion'
+
+export interface BusinessProfile {
+  domain: BusinessDomain
+  /** null: the commercial goal is not confirmed. KR drafts must ask, not invent numbers. */
+  goal: BusinessGoal | null
+  skillIds: string[]
+  knowledgeRefs: string[]
+  purpose: ProjectPurpose
+}
+
+export interface PlatformProfile {
+  id: Platform
+  label: string
+  /**
+   * null until a landing URL is actually checked.
+   * Account-level landingUrlOverride wins. TikTok and YouTube browser defaults stay
+   * at their existing call sites and are not copied here as verified URLs.
+   */
+  defaultLandingUrl: string | null
+  contentTypes: ContentType[]
+  supportedMetrics: string[]
+  skillIds: string[]
+  accountKinds: AccountKind[]
+  /** Channel role for human publish. null while the platform is not opened. */
+  publishRole: AgentRole | null
+  supportsProductAttachment: boolean
+  /** This round does not spend on ads. */
+  adsSpendEnabled: false
+  /** false: registered so it can be opened later, but not a first-round pilot. */
+  opened: boolean
+}
 
 export type AccountStage =
   | 'setup'
@@ -34,6 +77,7 @@ export type AgentRole =
   | 'compliance'
   | 'channel_tiktok'
   | 'channel_youtube'
+  | 'channel_x'
   | 'growth_analyst'
 
 export type ToolRiskLevel = 'read' | 'write' | 'publish' | 'spend'
@@ -271,6 +315,18 @@ export interface Project {
   directoryMissing?: boolean
   status: 'active' | 'archived'
   isDemo: boolean
+  /**
+   * Stored profile. When businessProfileLegacy is true, this is the historical
+   * ecommerce reading of a row that has no saved profile.
+   */
+  businessProfile: BusinessProfile
+  /** True when the database row has no business_profile_json. */
+  businessProfileLegacy: boolean
+  /**
+   * Creation policy: one account on this project. Historical rows are false,
+   * so existing multi-account projects keep working.
+   */
+  singleAccount: boolean
   createdAt: string
   updatedAt: string
 }
@@ -284,6 +340,21 @@ export interface CreateProjectInput {
   assetRootDir?: string
   /** 可选项目目录；不传时使用应用数据目录下的默认位置 */
   projectDir?: string
+  /**
+   * Omit to keep the historical ecommerce reading (no stored profile).
+   * Passing this object stores a profile, including an explicit null goal.
+   */
+  businessProfile?: {
+    domain: BusinessDomain
+    goal?: BusinessGoal | null
+    skillIds?: string[]
+    knowledgeRefs?: string[]
+    purpose?: ProjectPurpose
+  }
+  /** Default false so existing callers can still add more than one account. */
+  singleAccount?: boolean
+  /** Optional first account. A promotion project does not need a SKU. */
+  initialAccount?: Omit<CreateAccountTrackInput, 'projectId'>
 }
 
 export interface SetProjectDirectoryResult {
@@ -365,6 +436,8 @@ export interface AccountTrack {
   dailyBudgetUsd: number
   capabilities: AccountCapabilities
   statusLight: 'idle' | 'running' | 'needs_you' | 'error' | 'done'
+  /** Account-level landing page. Null means no override; unverified defaults are not invented. */
+  landingUrlOverride: string | null
   createdAt: string
   updatedAt: string
 }
@@ -382,6 +455,7 @@ export interface CreateAccountTrackInput {
   dailyPublishLimit?: number
   minPublishIntervalMin?: number
   dailyBudgetUsd?: number
+  landingUrlOverride?: string | null
 }
 
 export interface Task {
@@ -1161,6 +1235,12 @@ export interface OkrDraft {
   objectiveTitle: string
   cycleDays: number
   keyResults: OkrDraftKr[]
+  /**
+   * True when the goal or the numeric targets are not confirmed.
+   * Confirming a plan must not lock these KR rows.
+   */
+  needsConfirmation?: boolean
+  confirmationPrompt?: string | null
 }
 
 export interface RetroSection {

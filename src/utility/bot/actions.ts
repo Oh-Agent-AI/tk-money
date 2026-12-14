@@ -91,7 +91,12 @@ export async function applyBotAction(
             return { result, objectiveTitle: null as string | null, objectiveKrCount: 0 }
           }
           // 需要新 OKR 时，目标和任务在同一事务里提交。任一步失败都不会留下任务或派工。
-          if (draft && draft.keyResults.length > 0 && !store.getActiveObjective(projectId)) {
+          if (
+            draft &&
+            draft.keyResults.length > 0 &&
+            !draft.needsConfirmation &&
+            !store.getActiveObjective(projectId)
+          ) {
             const objective = createObjectiveFromDraft(store, projectId, draft, 'bot_draft')
             return {
               result,
@@ -139,6 +144,15 @@ export async function applyBotAction(
             store,
             projectId,
             `本周期目标已锁定：「${objectiveTitle}」，共 ${objectiveKrCount} 条关键结果。我会按周对照关键结果汇报进展，周期结束时给出评分和复盘。`
+          )
+        )
+      } else if (draft?.needsConfirmation) {
+        created.push(
+          appendBotText(
+            store,
+            projectId,
+            draft.confirmationPrompt?.trim() ||
+              '经营目标或数字还没确认，这次没有锁定 KR，也没有填入默认 GMV 或涨粉目标。'
           )
         )
       }

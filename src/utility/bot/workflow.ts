@@ -86,7 +86,8 @@ function isPublishGateTask(task: Task): boolean {
   return (
     task.taskType === 'publish' ||
     task.agentRole === 'channel_tiktok' ||
-    task.agentRole === 'channel_youtube'
+    task.agentRole === 'channel_youtube' ||
+    task.agentRole === 'channel_x'
   )
 }
 

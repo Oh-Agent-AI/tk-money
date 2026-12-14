@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -645,6 +645,16 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       // 应用级设置键值表（例如 Agent 自动起名、换会话前整理摘要等开关）。
       db.exec(APP_SETTINGS_V14_TABLES_SQL)
+    }
+  },
+  {
+    version: 15,
+    name: 'business_profile_and_platform_account_v15',
+    up: (db) => {
+      // NULL business_profile_json = historical ecommerce project. Do not backfill a goal.
+      addColumnIfMissing(db, 'projects', 'business_profile_json', 'TEXT')
+      addColumnIfMissing(db, 'projects', 'single_account', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'account_tracks', 'landing_url_override', 'TEXT')
     }
   }
 ]

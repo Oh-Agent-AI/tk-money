@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Check, Loader2, Plus, Save, Trash2 } from 'lucide-react'
 import type { Task, TaskPriority, TaskStatus } from '@shared/contracts'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { ASSIGNEE_PRESETS, PRIORITY_OPTIONS, STATUS_TRANSITION_OPTIONS, TASK_STATUS_META, type InlineFeedback } from './meta'
 
@@ -279,7 +280,7 @@ export function BasicInfoEditor({
             <option value="" className="bg-popover text-foreground">— 未绑定账号 —</option>
             {accounts.map((acc) => (
               <option key={acc.id} value={acc.id} className="bg-popover text-foreground">
-                {acc.name} ({acc.platform === 'tiktok' ? 'TK' : 'YT'} · {acc.stage})
+                {acc.name} ({platformDisplayLabel(acc.platform, 'YT', 'TK')} · {acc.stage})
               </option>
             ))}
           </select>

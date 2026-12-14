@@ -13,6 +13,7 @@ export const ROLE_LABELS: Record<string, string> = {
   compliance: '合规',
   channel_tiktok: 'TikTok 渠道',
   channel_youtube: 'YouTube 渠道',
+  channel_x: 'X 渠道',
   growth_analyst: '增长分析'
 }
 

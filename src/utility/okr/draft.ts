@@ -8,6 +8,7 @@ import type {
 import type { AdeStore } from '../db/store'
 import { hasAdSpendSnapshot, platformBaseline } from './baseline'
 import { toDayStr } from './dates'
+import { buildGoalOkrDraft } from './goal-draft'
 import {
   completionRateKr,
   RATE_SCALE,
@@ -74,6 +75,17 @@ export function buildOkrDraft(
   /** 基线计算的"今天"，可注入以便测试；缺省用真实时钟 */
   todayParam?: string
 ): OkrDraft {
+  const project = store.getProject(projectId)
+  if (!project) {
+    throw new Error(`项目不存在：${projectId}`)
+  }
+  const todayForGoal = todayParam ?? toDayStr(new Date())
+  // Historical rows keep the stage-based ecommerce draft. An explicit profile
+  // follows the goal, and an unset goal asks for confirmation instead of inventing numbers.
+  if (!project.businessProfileLegacy) {
+    return buildGoalOkrDraft(store, project, prompt, preview, todayForGoal)
+  }
+
   const allAccounts = store.listAccountTracks(projectId)
   const involved = preview?.accountStageSnapshot
   const accounts = involved

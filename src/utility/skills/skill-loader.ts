@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AccountStage, Platform, SkillMeta } from '../../shared/contracts'
+import { isRegisteredPlatform, unknownPlatformMessage } from '../../shared/platform-registry'
 
 const VALID_SCOPES = new Set<SkillMeta['scope']>([
   'platform',
@@ -12,7 +13,7 @@ const VALID_SCOPES = new Set<SkillMeta['scope']>([
   'custom'
 ])
 
-const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts'])
+const VALID_PLATFORMS = new Set<Platform>(['tiktok', 'youtube_shorts', 'x', 'xiaohongshu'])
 
 const VALID_STAGES = new Set<AccountStage>([
   'setup',
@@ -129,8 +130,8 @@ export function parseSkillMarkdown(filePath: string, raw: string): SkillMeta {
 
   const rawPlatforms = arrays.platforms ?? []
   const platforms: Platform[] = rawPlatforms.map((item) => {
-    if (!VALID_PLATFORMS.has(item as Platform)) {
-      throw new Error(`Invalid platform "${item}" in ${filePath}`)
+    if (!isRegisteredPlatform(item) || !VALID_PLATFORMS.has(item)) {
+      throw new Error(`${unknownPlatformMessage(item)}（技能文件 ${filePath}）`)
     }
     return item as Platform
   })

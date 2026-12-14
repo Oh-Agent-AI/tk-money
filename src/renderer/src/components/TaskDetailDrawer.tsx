@@ -12,6 +12,7 @@ import {
   X
 } from 'lucide-react'
 import type { Approval, Asset, ExecutorCapability } from '@shared/contracts'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { QuickActions } from '@renderer/components/task-card/QuickActions'
 import { ArtifactCard, ArtifactEmptyState } from '@renderer/components/task-card/ArtifactCard'
@@ -247,7 +248,7 @@ export function TaskDetailDrawer() {
               </span>
               {account && (
                 <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-surface text-fg-subtle border border-border">
-                  {account.name} · {account.platform === 'tiktok' ? 'TK' : 'YT'}
+                  {account.name} · {platformDisplayLabel(account.platform, 'YT', 'TK')}
                 </span>
               )}
               {sku && (

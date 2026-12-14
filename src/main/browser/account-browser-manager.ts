@@ -75,10 +75,14 @@ export function parseAndValidateProxy(rawProxyUrl: string | null): ParsedProxyCo
   return { proxyRules: trimmed, auth: null }
 }
 
-function getDefaultLandingUrl(platform: Platform): string {
-  return platform === 'youtube_shorts'
-    ? 'https://studio.youtube.com'
-    : 'https://seller-id.tiktok.com'
+function getDefaultLandingUrl(account: { platform: Platform; landingUrlOverride?: string | null }): string {
+  const override = account.landingUrlOverride?.trim()
+  if (override) return override
+  // These two URLs are the previous behavior. They are not newly verified,
+  // and TikTok's default page is still an open product choice.
+  if (account.platform === 'youtube_shorts') return 'https://studio.youtube.com'
+  if (account.platform === 'tiktok') return 'https://seller-id.tiktok.com'
+  return 'about:blank'
 }
 
 // The embedded account view must never load privileged schemes: file:// would
@@ -244,7 +248,7 @@ export class AccountBrowserManager {
         return this.buildState(entry)
       }
     } else if (!entry.hasLoadedInitialUrl) {
-      await this.loadUrlSafe(entry, getDefaultLandingUrl(account.platform))
+      await this.loadUrlSafe(entry, getDefaultLandingUrl(account))
       entry.hasLoadedInitialUrl = true
       if (gen !== this.attachGeneration || win.isDestroyed()) {
         this.detachIfSuperseded(win, entry, account.id)

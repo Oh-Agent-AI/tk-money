@@ -16,6 +16,7 @@ import {
   Video,
   X
 } from 'lucide-react'
+import { platformDisplayLabel } from '@shared/platform-registry'
 import type {
   Asset,
   AssetVerificationStatus,
@@ -724,7 +725,7 @@ export function GlobalAssetLibrary() {
                       )}
 
                       <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-popover/90 text-foreground border border-border uppercase">
-                        {benchmark.platform === 'tiktok' ? 'TikTok' : 'YT Shorts'} ·{' '}
+                        {platformDisplayLabel(benchmark.platform, 'YT Shorts')} ·{' '}
                         {benchmark.cloneMode}
                       </span>
                     </div>

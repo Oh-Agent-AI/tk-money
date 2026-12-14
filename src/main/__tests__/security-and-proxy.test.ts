@@ -296,6 +296,7 @@ function makeAccount(overrides: Partial<AccountTrack> = {}): AccountTrack {
       canSpendAds: false
     },
     statusLight: 'idle',
+    landingUrlOverride: overrides.landingUrlOverride ?? null,
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z'
   }
