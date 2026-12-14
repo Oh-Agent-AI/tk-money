@@ -3,8 +3,9 @@ import type {
   GuardrailDecision,
   ToolSpec
 } from '../../shared/contracts'
-import { hasUnreconciledProductionCost } from '../db/actual-costs'
+import { hasUnreconciledProductionCost, pendingProductionUsd } from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
+import { newId, nowIso, withTransaction } from '../db/store-shared'
 
 export type ToolSpecLookup = (toolName: string) => ToolSpec | undefined
 
@@ -21,6 +22,59 @@ export class GuardrailEngine {
     private readonly store: AdeStore,
     private readonly getToolSpec: ToolSpecLookup
   ) {}
+
+  reserveProduction(
+    input: GuardrailCheckInput & { productionCharge: NonNullable<GuardrailCheckInput['productionCharge']> },
+    charge: { provider: string; operationKey: string; capEvidenceRef?: string; runId?: string | null }
+  ): GuardrailDecision & { reservationId?: string } {
+    return withTransaction(this.store, () => {
+      const decision = this.check(input)
+      const maxUsd = input.productionCharge.maxUsd
+      if (!decision.allowed || maxUsd == null) return decision
+      const provider = charge.provider.trim()
+      const operationKey = charge.operationKey.trim()
+      const capEvidenceRef = charge.capEvidenceRef?.trim()
+      if (!provider || !operationKey || !capEvidenceRef) {
+        return this.finalize(input, {
+          allowed: false, requiresApproval: false, reason: '费用预占需要供应商、操作标识及可信上限凭证'
+        })
+      }
+      const task = input.taskId ? this.store.getTask(input.taskId) : null
+      const run = charge.runId ? this.store.getAgentRun(charge.runId) : null
+      if ((input.taskId && (task?.projectId !== input.projectId || task.agentRole !== input.agentRole ||
+          task.accountTrackId !== (input.accountTrackId ?? null) || task.skuId !== (input.skuId ?? null))) ||
+          (charge.runId && (!task || run?.taskId !== task.id || run.status !== 'running'))) {
+        return this.finalize(input, {
+          allowed: false, requiresApproval: false, reason: '费用预占与当前任务或运行的授权范围不一致'
+        })
+      }
+      const existing = this.store.db.prepare(`
+        SELECT id FROM production_cost_reservations WHERE project_id = ? AND provider = ? AND operation_key = ?
+      `).get(input.projectId, provider, operationKey)
+      if (existing) {
+        return this.finalize(input, {
+          allowed: false, requiresApproval: false, reason: '该供应商操作已预占，禁止重复提交'
+        }, { reservationId: existing.id })
+      }
+      const reservationId = newId('reserve')
+      this.store.db.prepare(`
+        INSERT INTO production_cost_reservations (
+          id, project_id, task_id, run_id, account_track_id, sku_id, tool_name,
+          provider, operation_key, max_usd, estimate_usd, cap_evidence_ref, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        reservationId, input.projectId, input.taskId ?? null, charge.runId ?? null,
+        input.accountTrackId ?? null, input.skuId ?? null, input.toolName, provider, operationKey,
+        maxUsd, input.estimatedCostUsd ?? null, capEvidenceRef, nowIso()
+      )
+      this.store.recordActivity({
+        projectId: input.projectId, taskId: input.taskId ?? null, accountTrackId: input.accountTrackId ?? null,
+        actor: input.agentRole, action: 'cost.reserve', eventType: 'production_cost_reserved', decision: 'allowed',
+        metadata: { reservationId, provider, operationKey, maxUsd, estimatedCostUsd: input.estimatedCostUsd, capEvidenceRef }
+      })
+      return { ...decision, reservationId }
+    })
+  }
 
   check(input: GuardrailCheckInput): GuardrailDecision {
     const tool = this.getToolSpec(input.toolName)
@@ -69,7 +123,7 @@ export class GuardrailEngine {
     }
     const charge = input.productionCharge
     const planned = input.estimatedCostUsd ?? tool.estimatedCostUsd ?? 0
-    const estimatedCost = charge?.maxUsd ?? planned
+    const estimatedCost = charge?.maxUsd ?? (input.forecastOnly ? 0 : planned)
     if (charge || estimatedCost > 0) {
       let blocked: string | undefined
       if (project.productionBudgetConfirmed && (project.budgetDailyUsd === 0 || project.budgetMonthlyUsd === 0)) {
@@ -90,9 +144,12 @@ export class GuardrailEngine {
 
     // Estimates still provide planning warnings for historical projects.
     const scopes: BudgetScopeResult[] = []
+    const reserved = (dimensions: { accountTrackId?: string; skuId?: string } = {}): number =>
+      charge ? pendingProductionUsd(this.store, { projectId: input.projectId, ...dimensions }) : 0
+    const projectReservations = reserved()
 
     if (project.budgetDailyUsd > 0) {
-      const spent = this.store.getDailySpend({ projectId: project.id })
+      const spent = this.store.getDailySpend({ projectId: project.id }) + projectReservations
       scopes.push({
         label: `项目(${project.name})`,
         period: 'daily',
@@ -103,7 +160,7 @@ export class GuardrailEngine {
     }
 
     if (project.budgetMonthlyUsd > 0) {
-      const spent = this.store.getMonthlySpend({ projectId: project.id })
+      const spent = this.store.getMonthlySpend({ projectId: project.id }) + projectReservations
       scopes.push({
         label: `项目月度(${project.name})`,
         period: 'monthly',
@@ -145,7 +202,14 @@ export class GuardrailEngine {
     const budgetUtilizationPct = maxScope ? Math.round(maxScope.utilizationPct * 10) / 10 : undefined
 
     const isPaidCall = estimatedCost > 0 || tool.riskLevel === 'spend'
-    if (isPaidCall && maxScope && maxScope.utilizationPct >= 100) {
+    if (charge && maxScope && maxScope.spentUsd + estimatedCost > maxScope.limitUsd) {
+      return this.finalize(input, {
+        allowed: false, requiresApproval: false,
+        reason: `生产预算余额不足（${maxScope.label}，已发生和预占合计 $${maxScope.spentUsd.toFixed(2)}，本次上限 $${estimatedCost.toFixed(2)}）`,
+        budgetUtilizationPct
+      }, { reservedUsd: projectReservations })
+    }
+    if (!charge && isPaidCall && maxScope && maxScope.utilizationPct >= 100) {
       const periodLabel = maxScope.period === 'monthly' ? '月' : '日'
       return this.finalize(
         input,
@@ -299,7 +363,11 @@ export class GuardrailEngine {
         toolName: input.toolName,
         approvalKind: decision.approvalKind ?? null,
         budgetUtilizationPct: decision.budgetUtilizationPct ?? null,
-        ...extraMeta
+        ...extraMeta,
+        ...(input.productionCharge || input.forecastOnly ? {
+          estimatedCostUsd: input.estimatedCostUsd ?? null,
+          maxCostUsd: input.productionCharge?.maxUsd ?? null
+        } : {})
       })
     })
 

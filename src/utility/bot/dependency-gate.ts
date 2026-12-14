@@ -54,7 +54,8 @@ export function evaluateDependency(store: AdeStore, task: Task): DependencyDecis
   if (
     parent.targetArtifactId &&
     task.targetArtifactId &&
-    task.targetArtifactId !== parent.targetArtifactId
+    task.targetArtifactId !== parent.targetArtifactId &&
+    store.getAsset(task.targetArtifactId)?.taskId !== task.id
   ) {
     return {
       satisfied: false,

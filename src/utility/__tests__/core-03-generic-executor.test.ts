@@ -108,6 +108,211 @@ describe('CORE-03 explicit execution and generic agent', () => {
     }
   })
 
+  it('hands off verified upstream content and refuses to register a result if that input changes', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '独立交接演练', category: '软件' })
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_codex' })
+      store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
+      const parent = store.createTask({
+        projectId: project.id, title: '找数据', taskType: 'research', agentRole: 'research',
+        execution: genericDocumentExecution()
+      })
+      const verifiedFact = 'Unique upstream fact: 37 weekend trial registrations'
+      const research = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: parent.id, cliRunnerOverride: textRunner(verifiedFact)
+      })
+      store.reviewTask({ taskId: parent.id, decision: 'approve' })
+      const input = store.getAsset(research.run.artifactIds[0])!
+      const child = store.createTask({
+        projectId: project.id, parentTaskId: parent.id, title: '写文案', taskType: 'content', agentRole: 'creative',
+        execution: genericDocumentExecution()
+      })
+      const success = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: child.id,
+        cliRunnerOverride: async (req) => {
+          const line = req.prompt.split('\n').find((segment) => segment.startsWith('[{"id":'))
+          const [supplied] = JSON.parse(line ?? '[]')
+          expect(supplied).toMatchObject({ id: input.id, version: input.versionNo, sha256: input.sha256 })
+          expect(supplied.content.trim()).toBe(verifiedFact)
+          return textRunner(`Evidence from ${supplied.id}: ${supplied.content.trim()}`)(req)
+        }
+      })
+      expect(success.run.promptReferences).toContainEqual(expect.objectContaining({
+        kind: 'artifact', id: input.id, contentHash: input.sha256,
+        source: 'accepted_parent', status: 'included'
+      }))
+      expect(readFileSync(store.getAsset(success.run.artifactIds[0])!.filePath, 'utf8')).toContain(verifiedFact)
+
+      const retry = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: child.id,
+        cliRunnerOverride: async (req) => {
+          writeFileSync(input.filePath, 'Edited after the Runtime received the input.')
+          return textRunner('This result must not be registered.')(req)
+        }
+      })
+      expect(retry.run.status).toBe('failed')
+      expect(retry.run.errorMessage).toContain('在运行期间发生变化')
+      expect(store.listTaskArtifacts(child.id)).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('requires each declared output and verifies the complete run bundle during approval', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '多产物验收', category: '软件' })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const task = store.createTask({
+        projectId: project.id, title: '交付文案、数据和内容包', taskType: 'general', agentRole: 'coordinator',
+        execution: {
+          ...genericDocumentExecution(),
+          expectedOutputs: [
+            { key: 'copy', kind: 'document', required: true, acceptanceCriteria: ['包含建议'] },
+            { key: 'metrics', kind: 'structured_data', required: true, acceptanceCriteria: [] },
+            { key: 'post', kind: 'content_package', required: true, acceptanceCriteria: [] }
+          ]
+        }
+      })
+      const copy = { key: 'copy', body: '试用引导文案' }
+      const metrics = { key: 'metrics', body: JSON.stringify({
+        schemaVersion: 1, source: '试点记录', scope: '首日', rows: [{ visits: 14 }]
+      }) }
+      const post = { key: 'post', body: '独立的正文，用于发布审批。' }
+      const run = (deliveries: Array<{ key: string; body: string }>) => runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async (req) => {
+          expect(req.prompt).toContain('"key":"metrics"')
+          return {
+            data: req.zodSchema.parse({ summary: '交付', deliveries }),
+            rawOutput: '', modelUsed: 'stub', durationMs: 1
+          }
+        }
+      })
+
+      const partial = await run([copy, post])
+      expect(partial.run.status).toBe('failed')
+      expect(partial.run.errorMessage).toContain('缺少必需产物 metrics')
+      expect(store.listTaskArtifacts(task.id)).toEqual([])
+
+      const complete = await run([post, metrics, copy])
+      expect(complete.task.status).toBe('review')
+      expect(complete.run.artifactIds).toHaveLength(3)
+      const assets = store.listTaskArtifacts(task.id)
+      expect(assets.map(({ kind }) => kind).sort()).toEqual(['content_package', 'document', 'structured_data'])
+      expect(store.getAsset(complete.task.targetArtifactId!)?.kind).toBe('content_package')
+      const doc = assets.find(({ kind }) => kind === 'document')!
+      const original = readFileSync(doc.filePath, 'utf8')
+      writeFileSync(doc.filePath, 'Tampered secondary output')
+      expect(() => store.reviewTask({ taskId: task.id, decision: 'approve' })).toThrow(/哈希/)
+      expect(store.getTask(task.id)?.status).toBe('review')
+      writeFileSync(doc.filePath, original)
+      expect(store.reviewTask({ taskId: task.id, decision: 'approve' }).status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('brokers workspace reads and writes, records receipts, and denies out-of-scope tool actions', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '受控工具演练', category: '软件' })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const inputPath = join(dataDir, 'reference.md')
+      const fact = 'Controlled input fact: 37 trial registrations'
+      writeFileSync(inputPath, fact)
+      const input = store.createAsset({
+        projectId: project.id, kind: 'document', filePath: inputPath, sha256: sha256Of(inputPath)
+      })
+      const task = store.createTask({
+        projectId: project.id, title: '交付有证据的文案', taskType: 'general', agentRole: 'coordinator',
+        execution: {
+          ...genericDocumentExecution(),
+          runtimeMode: 'workspace',
+          inputArtifactIds: [input.id]
+        }
+      })
+      const turns: string[] = []
+      const steps = [
+        { action: 'tool', toolId: 'agent_read_input', key: input.id, body: null, summary: null },
+        { action: 'tool', toolId: 'agent_write_delivery', key: 'delivery', body: fact, summary: null },
+        { action: 'finish', toolId: null, key: null, body: null, summary: '已完成文案' }
+      ]
+      const complete = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async (req) => {
+          expect(req.hostToolsOnly).toBe(true)
+          expect(req.workDir).toMatch(/turn-\d+$/)
+          turns.push(req.prompt)
+          const step = steps[turns.length - 1]
+          return { data: req.zodSchema.parse(step), rawOutput: '', modelUsed: 'stub', durationMs: 1 }
+        }
+      })
+      expect(turns).toHaveLength(3)
+      expect(turns[0]).not.toContain(fact)
+      expect(turns[1]).toContain(fact)
+      expect(turns[2]).toContain('宿主工具回执')
+      expect(complete.task.status).toBe('review')
+      expect(complete.run.promptReferences).toContainEqual(expect.objectContaining({
+        kind: 'artifact', id: input.id, status: 'included', sentHash: input.sha256
+      }))
+      expect(readFileSync(store.getAsset(complete.run.artifactIds[0])!.filePath, 'utf8')).toContain(fact)
+      const receipts = store.listAuditLogs(project.id).filter(({ action }) => action === 'runtime.workspace_tool')
+      expect(receipts.filter(({ decision }) => decision === 'allowed')).toHaveLength(2)
+
+      for (const bad of [
+        { toolId: 'ads_spend_execute', key: 'account', body: '1' },
+        { toolId: 'tiktok_studio_publish', key: 'account', body: 'draft' },
+        { toolId: 'agent_read_input', key: '../outside.md', body: null },
+        { toolId: 'agent_write_delivery', key: '../outside.md', body: 'outside' }
+      ]) {
+        const failed = await runTaskExecutor({
+          store, guardrails, dataDir, taskId: task.id,
+          cliRunnerOverride: async (req) => ({
+            data: req.zodSchema.parse({ ...bad, action: 'tool', summary: null }),
+            rawOutput: '', modelUsed: 'stub', durationMs: 1
+          })
+        })
+        expect(failed.run.status).toBe('failed')
+        expect(failed.run.artifactIds).toEqual([])
+      }
+      const blocked = store.listAuditLogs(project.id).filter(({ action, decision }) =>
+        action === 'runtime.workspace_tool' && decision === 'blocked'
+      )
+      expect(blocked).toHaveLength(4)
+      expect(store.listTaskArtifacts(task.id)).toHaveLength(1)
+
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_claude' })
+      await expect(runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async () => { throw new Error('unexpected model invocation') }
+      })).rejects.toThrow(/没有接入受控工作区模式/)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('checks the actual task role before dispatching an explicitly selected media executor', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '工具授权演练', category: '软件' })
+      const task = store.createTask({
+        projectId: project.id, title: '请求视频能力', taskType: 'content', agentRole: 'research',
+        execution: videoExecution('video_replication')
+      })
+      const result = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async () => { throw new Error('unauthorized model invocation') }
+      })
+      expect(result.run.status).toBe('failed')
+      expect(result.run.errorMessage).toContain('research 无权调用工具 export_jianying_and_ffmpeg')
+      expect(store.listTaskArtifacts(task.id)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps a historical video task on the video path', async () => {
     const { store, guardrails, dataDir } = setup()
     try {

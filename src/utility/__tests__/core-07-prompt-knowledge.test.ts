@@ -43,8 +43,16 @@ describe('CORE-07 prompt reference evidence', () => {
       f.store.createProjectMemory({ projectId: f.project.id, content: '本项目审阅后才发布', source: 'ceo' })
       f.store.createProjectMemory({ projectId: foreign.id, content: '跨项目私有资料', source: 'ceo' })
       f.store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      f.store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
+      const execution = {
+        mode: 'agent', executorId: 'generic_agent', runtimeId: 'cli_codex', inputArtifactIds: [],
+        expectedOutputs: [{ key: 'post', kind: 'content_package', required: true, acceptanceCriteria: [] }]
+      }
+      let attempts = 0
       const result = await previewPlanWithRuntime(f.store, [f.skill], f.project.id, '做 X 推广', undefined, f.dataDir,
         async (req) => {
+          attempts++
+          if (attempts === 2) expect(req.prompt).toContain('"code":"APPROVAL_REQUIRED"')
           expect(req.prompt).toContain('saas-promotion')
           expect(req.prompt).toContain(f.skill.description)
           expect(req.prompt).not.toContain(f.skill.content)
@@ -59,13 +67,15 @@ describe('CORE-07 prompt reference evidence', () => {
             data: req.zodSchema.parse({
               summary: 'X 文案与人工发布',
               items: [
-                { ...shared, key: 'draft', title: '写介绍', deliverable: 'X 内容包', taskType: 'general', agentRole: 'creative', dependsOnKey: null },
-                { ...shared, key: 'publish', title: '人工发布', deliverable: '回执', taskType: 'publish', agentRole: 'channel_x', dependsOnKey: 'draft' }
+                { ...shared, key: 'draft', title: '写介绍', deliverable: 'X 内容包', taskType: 'general', agentRole: 'creative', dependsOnKey: null, execution },
+                { ...shared, key: 'publish', title: '人工发布', deliverable: '回执', taskType: 'publish', agentRole: 'channel_x', dependsOnKey: 'draft', requiresHumanConfirm: attempts === 2, execution: { mode: 'human', executorId: null, runtimeId: null, inputArtifactIds: [], expectedOutputs: [] } }
               ]
             }), rawOutput: '', modelUsed: 'stub', durationMs: 1
           }
         })
+      expect(attempts).toBe(2)
       expect(result.items[0].execution?.expectedOutputs[0].kind).toBe('content_package')
+      expect(result.items[1].requiresHumanConfirm).toBe(true)
       expect(result.warnings.some((warning) => warning.includes('未在当前领域'))).toBe(true)
       const audit = f.store.listAuditLogs(f.project.id).find((row) => row.action === 'plan.prompt_references')
       expect(JSON.parse(audit!.metadataJson)).toMatchObject({
@@ -82,10 +92,11 @@ describe('CORE-07 prompt reference evidence', () => {
     }
   })
 
-  it('forces an X content draft to a content package even when the plan has no publish dependency', async () => {
+  it('keeps an explicit document for X when the task does not request a content package', async () => {
     const f = setup()
     try {
       f.store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      f.store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
       const result = await previewPlanWithRuntime(
         f.store, [], f.project.id, '写一条 X 推广', undefined, f.dataDir,
         async (req) => ({
@@ -95,13 +106,14 @@ describe('CORE-07 prompt reference evidence', () => {
               key: 'draft', title: '写介绍', description: '介绍真实功能', deliverable: 'X 内容包',
               taskType: 'general', agentRole: 'creative', accountTrackId: f.account.id, skuId: null,
               skills: [], estimatedCostUsd: 0, requiresHumanConfirm: false,
-              humanConfirmNote: null, dependsOnKey: null
+              humanConfirmNote: null, dependsOnKey: null,
+              execution: { mode: 'agent', executorId: 'generic_agent', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'brief', kind: 'document', required: true, acceptanceCriteria: [] }] }
             }]
           }),
           rawOutput: '', modelUsed: 'stub', durationMs: 1
         })
       )
-      expect(result.items[0].execution?.expectedOutputs[0].kind).toBe('content_package')
+      expect(result.items[0].execution?.expectedOutputs[0].kind).toBe('document')
     } finally {
       f.close()
     }

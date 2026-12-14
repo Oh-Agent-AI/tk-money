@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(20)
+      expect(SCHEMA_VERSION).toBe(22)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
       const taskColumns = (
         rawDb.prepare('PRAGMA table_info(tasks)').all() as Array<Record<string, unknown>>
       ).map((column) => String(column.name))
@@ -987,12 +987,14 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         modelOverride: 'gpt-5-codex'
       })
 
-      // 1. Mocked CLI succeeds: scoped only to sellingAcct; includes an out-of-scope warmupAcct item that MUST be stripped!
+      // 1. The initial proposal is out of scope. The model must repair it before preview.
       let capturedRuntimeId = ''
+      const repairPrompts: string[] = []
       const codexPlanMock = async <T,>(
         req: StructuredCliRequest<T>
       ): Promise<StructuredCliResult<T>> => {
         capturedRuntimeId = req.runtimeId
+        repairPrompts.push(req.prompt)
         const payload = {
           summary: 'Codex 智能规划：优先为 TK-Selling-Codex 产出高完播快复刻与合规终审。',
           items: [
@@ -1009,7 +1011,8 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
               estimatedCostUsd: 1.25,
               requiresHumanConfirm: false,
               humanConfirmNote: null,
-              dependsOnKey: null
+              dependsOnKey: null,
+              execution: { mode: 'agent', executorId: 'video_replication', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
             },
             {
               key: 'codex_compliance_1',
@@ -1024,7 +1027,8 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
               estimatedCostUsd: 0.2,
               requiresHumanConfirm: false,
               humanConfirmNote: null,
-              dependsOnKey: 'codex_creative_1'
+              dependsOnKey: 'codex_creative_1',
+              execution: { mode: 'agent', executorId: 'video_compliance', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'audit', kind: 'document', required: true, acceptanceCriteria: [] }] }
             },
             {
               key: 'out_of_scope_sneak',
@@ -1039,10 +1043,12 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
               estimatedCostUsd: 0.5,
               requiresHumanConfirm: false,
               humanConfirmNote: null,
-              dependsOnKey: null
+              dependsOnKey: null,
+              execution: { mode: 'agent', executorId: 'video_replication', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
             }
           ]
         }
+        if (repairPrompts.length === 2) payload.items.pop()
         return {
           data: req.zodSchema.parse(payload),
           rawOutput: JSON.stringify(payload),
@@ -1064,10 +1070,12 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
       expect(capturedRuntimeId).toBe('cli_codex')
       expect(cliPreview.summary).toContain('cli_codex')
       expect(cliPreview.summary).toContain('Codex 智能规划')
-      // Out-of-scope account item MUST have been stripped with a clear warning
+      expect(repairPrompts).toHaveLength(2)
+      expect(repairPrompts[1]).toContain('ACCOUNT_OUT_OF_SCOPE')
+      expect(repairPrompts[1]).toContain('out_of_scope_sneak')
       expect(cliPreview.items).toHaveLength(2)
       expect(cliPreview.items.every((i) => i.accountTrackId === sellingAcct.id)).toBe(true)
-      expect(cliPreview.warnings.some((w) => w.includes('超出所选范围'))).toBe(true)
+      expect(cliPreview.warnings.some((w) => w.includes('Agent 修复后已通过'))).toBe(true)
       // Zero tasks created prior to confirmPlan
       expect(store.listTasks(project.id)).toHaveLength(0)
 

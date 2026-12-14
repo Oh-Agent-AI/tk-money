@@ -1,4 +1,12 @@
-import type { ToolSpec } from '../../shared/contracts'
+import type { ExecutorId, ToolSpec } from '../../shared/contracts'
+import { WORKSPACE_WRITER_ROLES } from '../../shared/execution'
+
+export const EXECUTOR_ENTRY_TOOLS: Readonly<Record<ExecutorId, string>> = {
+  generic_agent: 'generic_text_delivery',
+  video_research: 'fast_clone_blueprint',
+  video_replication: 'export_jianying_and_ffmpeg',
+  video_compliance: 'compliance_dedup_hash'
+}
 
 const BUILTIN_TOOLS: readonly ToolSpec[] = [
   // 4A Bridge Tools (reused from 4A-creative-team)
@@ -208,6 +216,24 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
       'Write a text or Markdown delivery for a promotion or research task into the run directory. Does not publish, spend, or start video replication.',
     riskLevel: 'read',
     allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  },
+  {
+    name: 'agent_read_input',
+    description: 'Read a verified input explicitly available to the current task.',
+    riskLevel: 'read',
+    allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  },
+  {
+    name: 'agent_write_delivery',
+    description: 'Stage a text delivery using a key declared by the current task.',
+    riskLevel: 'write',
+    allowedRoles: [...WORKSPACE_WRITER_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'

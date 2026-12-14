@@ -378,16 +378,21 @@ export async function runFastCloneReplication(
 
       if (shouldGenerateWithMmx) {
         if (!options.mmxGeneratorOverride) {
-          const decision = guardrails.check({
+          const task = input.taskId ? store.getTask(input.taskId) : null
+          const decision = guardrails.reserveProduction({
             projectId: input.projectId,
             accountTrackId: input.accountTrackId,
             skuId: input.skuId,
             taskId: input.taskId,
-            agentRole: 'creative',
+            agentRole: task?.agentRole ?? 'creative',
             toolName: 'i2v_slot_generate',
             productionCharge: { maxUsd: null }
+          }, {
+            provider: 'MiniMax',
+            operationKey: `${input.runId ?? runTag}:${shot.shotId}`,
+            runId: input.runId
           })
-          if (!decision.allowed) throw new PaidMediaBlockedError(decision.reason)
+          if (!decision.allowed || !decision.reservationId) throw new PaidMediaBlockedError(decision.reason)
         }
         const mmxRawOutPath = join(mmxDir, `${shot.shotId}_mmx.mp4`)
         const boundImagePath = sourcePath && isImageFilePath(sourcePath) ? sourcePath : null

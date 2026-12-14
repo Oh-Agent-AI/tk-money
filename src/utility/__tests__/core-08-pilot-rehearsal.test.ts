@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { genericTextPackageExecution } from '../../shared/execution'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
 import { confirmPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { applyMigrations } from '../db/schema'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -126,18 +127,33 @@ describe('CORE-08 isolated rehearsal (synthetic observations and release receipt
       })).toThrow(/同项目/)
 
       const cited = saasMemories[0]
-      const draftNext = (memoryId: string) => previewPlanWithRuntime(
-        store, [], saas.project.id, '按确认的复盘规划第二轮', undefined, dataDir, async (request) => {
-          expect(request.prompt).toContain(cited.id)
-          expect(request.prompt).not.toContain(retailMemory.id)
+      expect(cited.approvedContentHash).toMatch(/^[a-f0-9]{64}$/)
+      // Reconstruct the pre-migration column state and verify a matching approved report backs the old entry.
+      store.db.prepare('UPDATE project_memory SET approved_content_hash = NULL WHERE id = ?').run(cited.id)
+      store.db.prepare('DELETE FROM schema_migrations WHERE version = 21').run()
+      applyMigrations(store.db)
+      expect(store.getProjectMemory(cited.id)?.approvedContentHash).toBe(cited.approvedContentHash)
+
+      const draftNext = (memoryId: string, requireLearning = false) => previewPlanWithRuntime(
+        store, [], saas.project.id, '上次效果一般，这次试试产品演示内容。',
+        requireLearning ? { learningRequired: true } : undefined, dataDir, async (request) => {
+          const approvedIndex = request.prompt.split('\n').find((line) => line.startsWith('可引用的已批准经验：'))
+          expect(approvedIndex).not.toContain(retailMemory.id)
+          if (store.getProjectMemory(cited.id)?.approvedContentHash) expect(request.prompt).toContain(cited.id)
           return {
             data: request.zodSchema.parse({
-              summary: `经验引用：${memoryId}\n待验证假设：加入实际使用步骤可以改善点击量。\n验证方式：保持观测窗一致，比较两轮已登记内容的点击量。`,
+              summary: '增加实际使用流程演示',
+              learning: {
+                evidenceRefs: [memoryId],
+                hypotheses: ['加入实际使用步骤可以改善点击量。'],
+                verificationPlan: '保持观测窗一致，比较两轮已登记内容的点击量。'
+              },
               items: [{
                 key: 'followup', title: '导览步骤对照', description: '按首轮口径比较链接点击',
                 deliverable: '两轮点击量记录', taskType: 'general', agentRole: 'creative',
                 accountTrackId: saas.account.id, skuId: null, skills: [], estimatedCostUsd: 0,
-                requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null
+                requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+                execution: { mode: 'agent', executorId: 'generic_agent', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'brief', kind: 'document', required: true, acceptanceCriteria: [] }] }
               }]
             }),
             rawOutput: '', durationMs: 1, modelUsed: 'fixture-planner'
@@ -146,18 +162,24 @@ describe('CORE-08 isolated rehearsal (synthetic observations and release receipt
       )
       await expect(draftNext(retailMemory.id)).rejects.toThrow(/本次未提供/)
       const stale = await draftNext(cited.id)
-      store.updateProjectMemoryContent(cited.id, '修订后的同项目观察：按相同窗口比较链接点击。')
-      expect(() => confirmPlan(store, { projectId: saas.project.id, previewToken: stale.previewToken })).toThrow(/经验已修改/)
-      const current = await draftNext(cited.id)
+      const current = await draftNext(cited.id, true)
       expect(current.learning).toMatchObject({
-        evidence: [expect.objectContaining({ memoryId: cited.id, retrospectiveId: saasRetro.id })],
-        hypothesis: expect.stringContaining('改善点击量'),
-        verification: expect.stringContaining('两轮')
+        evidence: [{ memoryId: cited.id, retrospectiveId: saasRetro.id, contentHash: cited.approvedContentHash }],
+        hypotheses: [expect.stringContaining('改善点击量')],
+        verificationPlan: expect.stringContaining('两轮')
       })
       const confirmed = confirmPlan(store, { projectId: saas.project.id, previewToken: current.previewToken })
       expect(confirmed.createdTasks).toHaveLength(1)
       const audit = store.listAuditLogs(saas.project.id).find((log) => log.action === 'coordinator.plan_confirm')
       expect(JSON.parse(audit!.metadataJson).learning).toEqual(current.learning)
+
+      store.updateProjectMemoryContent(cited.id, '修订后的同项目观察：按相同窗口比较链接点击。')
+      expect(() => confirmPlan(store, { projectId: saas.project.id, previewToken: stale.previewToken })).toThrow(/经验已修改/)
+      expect(store.getProjectMemory(cited.id)?.approvedContentHash).toBeNull()
+      await expect(draftNext(cited.id)).rejects.toThrow(/本次未提供/)
+      store.updateProjectMemoryContent(cited.id, cited.content)
+      expect(store.getProjectMemory(cited.id)?.approvedContentHash).toBeNull()
+      await expect(draftNext(cited.id)).rejects.toThrow(/本次未提供/)
       expect(() => okr.rejectRetro(saasRetro.id)).toThrow(/已确认/)
     } finally {
       store.close()

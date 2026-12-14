@@ -36,7 +36,12 @@ export function approveRetroById(
       eventType: 'okr',
       decision: 'allowed',
       reason: note ?? '确认复盘，经验写入项目记忆',
-      metadataJson: JSON.stringify({ retrospectiveId: accepted.id, lessonCount: memories.length, memoryIds: memories.map((memory) => memory.id) })
+      metadataJson: JSON.stringify({
+        retrospectiveId: accepted.id,
+        lessonCount: memories.length,
+        memoryIds: memories.map(({ id }) => id),
+        evidence: memories.map(({ id, approvedContentHash }) => ({ memoryId: id, contentHash: approvedContentHash }))
+      })
     })
     return accepted
   })

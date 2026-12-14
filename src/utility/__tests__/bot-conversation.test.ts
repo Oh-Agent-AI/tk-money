@@ -800,7 +800,8 @@ describe('working style enters the CLI planner prompt after the hard constraints
                 estimatedCostUsd: 0,
                 requiresHumanConfirm: false,
                 humanConfirmNote: null,
-                dependsOnKey: null
+                dependsOnKey: null,
+                execution: { mode: 'agent', executorId: 'video_research', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'blueprint', kind: 'structured_data', required: true, acceptanceCriteria: [] }] }
               }
             ]
           }),
@@ -944,7 +945,8 @@ describe('working style enters the CLI planner prompt after the hard constraints
                 estimatedCostUsd: 0,
                 requiresHumanConfirm: false,
                 humanConfirmNote: null,
-                dependsOnKey: null
+                dependsOnKey: null,
+                execution: { mode: 'agent', executorId: 'video_research', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'blueprint', kind: 'structured_data', required: true, acceptanceCriteria: [] }] }
               }
             ]
           }),

@@ -4,16 +4,21 @@ import type {
   OutputKind,
   OutputSpec,
   PlanPreviewItem,
+  RuntimeProviderId,
   Task,
   TaskExecution,
   TaskType
 } from './contracts'
 
-const EXECUTOR_IDS = new Set<ExecutorId>([
+export const EXECUTOR_IDS: ReadonlySet<ExecutorId> = new Set([
   'generic_agent',
   'video_research',
   'video_replication',
   'video_compliance'
+])
+
+const RUNTIME_IDS = new Set<RuntimeProviderId>([
+  'cli_agy', 'cli_codex', 'cli_claude', 'cli_gemini', 'cli_dsh', 'cli_mcode', 'cli_zcode', 'cli_mmx', 'local_builtin'
 ])
 
 const OUTPUT_KINDS = new Set<OutputKind>([
@@ -25,7 +30,13 @@ const OUTPUT_KINDS = new Set<OutputKind>([
   'content_package'
 ])
 
-const GENERIC_OUTPUT_KINDS = new Set<OutputKind>(['document', 'text', 'content_package', 'structured_data'])
+export type GenericOutputKind = Extract<OutputKind, 'document' | 'text' | 'content_package' | 'structured_data'>
+
+const GENERIC_OUTPUT_KINDS: ReadonlySet<OutputKind> = new Set(['document', 'text', 'content_package', 'structured_data'])
+
+export function isGenericOutputKind(kind: OutputKind): kind is GenericOutputKind {
+  return GENERIC_OUTPUT_KINDS.has(kind)
+}
 
 const CHANNEL_ROLES = new Set<AgentRole>([
   'channel_tiktok',
@@ -33,6 +44,8 @@ const CHANNEL_ROLES = new Set<AgentRole>([
   'channel_x',
   'channel_xiaohongshu'
 ])
+
+export const WORKSPACE_WRITER_ROLES: readonly AgentRole[] = ['coordinator', 'research', 'creative']
 
 export const MANUAL_STEP_MARK = '尚未接入自动执行器'
 
@@ -225,11 +238,21 @@ export function parseTaskExecution(
   if (record.runtimeBindingId != null && record.runtimeBindingId !== '' && runtimeBindingId == null) {
     return { error: '执行契约的运行时绑定不是字符串，不会按角色改走其他业务' }
   }
+  const runtimeId = record.runtimeId as RuntimeProviderId | undefined
+  if (runtimeId !== undefined && !RUNTIME_IDS.has(runtimeId)) {
+    return { error: '执行契约指定了未知的 Runtime' }
+  }
+  const runtimeMode = record.runtimeMode
+  if (runtimeMode !== undefined && runtimeMode !== 'inference' && runtimeMode !== 'workspace') {
+    return { error: '执行契约指定了未知的 Runtime 模式' }
+  }
   return {
     execution: {
       mode: record.mode,
       executorId,
       runtimeBindingId,
+      ...(runtimeId ? { runtimeId } : {}),
+      ...(runtimeMode ? { runtimeMode } : {}),
       skillIds,
       inputArtifactIds,
       expectedOutputs
@@ -279,6 +302,13 @@ export function classifyExecution(input: {
     return { kind: 'legacy_unsupported' }
   }
   const execution = input.execution
+  if (execution.runtimeMode === 'workspace' &&
+      (execution.mode !== 'agent' || execution.executorId !== 'generic_agent')) {
+    return { kind: 'blocked', execution, reason: '受控工作区模式仅由通用 Agent 执行器使用。' }
+  }
+  if (execution.runtimeMode === 'workspace' && !WORKSPACE_WRITER_ROLES.includes(input.agentRole)) {
+    return { kind: 'blocked', execution, reason: '该角色没有工作区写入权限。' }
+  }
   if (execution.mode === 'human') {
     return { kind: 'human', reason: humanReason(input.agentRole), execution }
   }
@@ -304,17 +334,17 @@ export function classifyExecution(input: {
     }
   }
   if (execution.executorId === 'generic_agent') {
-    const required = execution.expectedOutputs.filter((output) => output.required)
-    if (required.length > 1 && required.some((output) => output.kind === 'content_package' || output.kind === 'structured_data')) {
+    const outputs = execution.expectedOutputs
+    if (outputs.length > 1 && (!outputs.some(({ required }) => required) ||
+      outputs.some(({ key }) => !/^[a-zA-Z0-9_-]+$/.test(key)) ||
+      new Set(outputs.map(({ key }) => key.toLowerCase())).size !== outputs.length)) {
       return {
         kind: 'blocked',
-        reason: '当前通用执行器一次只能生成一个必需的内容包或结构化交付。',
+        reason: '多产物契约必须包含必需交付，输出键须使用唯一的 ASCII 字母、数字、下划线或短横线',
         execution
       }
     }
-    const missing = execution.expectedOutputs.filter(
-      (output) => output.required && !GENERIC_OUTPUT_KINDS.has(output.kind)
-    )
+    const missing = outputs.filter((output) => (outputs.length > 1 || output.required) && !isGenericOutputKind(output.kind))
     if (missing.length > 0) {
       const kinds = missing.map((output) => output.kind).join('、')
       return {
@@ -340,16 +370,23 @@ export function isUsableAgentRuntime(runtimeId: string): boolean {
 }
 
 /**
- * Generic text uses the task role's own runtime binding.
- * A missing agent is a block, not a started run and not a video fallback.
+ * Explicit runtime constraints are checked against the task role's current binding.
+ * Generic execution also requires an Agent runtime when no provider is pinned.
  */
-export function genericRuntimeGapReason(
+export function executionRuntimeGapReason(
   task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>,
   runtimeId: string
 ): string | null {
   const dispatch = classifyExecution(task)
-  if (dispatch.kind !== 'run' || dispatch.executorId !== 'generic_agent') return null
-  if (isUsableAgentRuntime(runtimeId)) return null
+  if (dispatch.kind !== 'run') return null
+  const requiredRuntimeId = dispatch.execution.runtimeId
+  if (requiredRuntimeId && runtimeId !== requiredRuntimeId) {
+    return `执行契约要求 Runtime ${requiredRuntimeId}，角色 ${task.agentRole} 当前绑定 ${runtimeId}。请更新绑定或重新规划。`
+  }
+  if (dispatch.execution.runtimeMode === 'workspace' && runtimeId !== 'cli_codex') {
+    return '当前 Runtime 没有接入受控工作区模式，需使用已绑定的 Codex，或重新规划为推理模式。'
+  }
+  if (dispatch.executorId !== 'generic_agent' || isUsableAgentRuntime(runtimeId)) return null
   return `角色 ${task.agentRole} 当前绑定 ${runtimeId}，没有可用的 Agent。通用文本执行不会开始，也不会改走视频复刻或带货。`
 }
 

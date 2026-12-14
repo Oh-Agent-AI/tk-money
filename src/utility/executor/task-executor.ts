@@ -15,7 +15,7 @@ import type {
   Task,
   TaskStatus
 } from '../../shared/contracts'
-import { classifyExecution, genericRuntimeGapReason } from '../../shared/execution'
+import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeGenericAgentTask } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
@@ -568,7 +568,7 @@ export async function runTaskExecutor(
 
   // The role binding is the runtime. local_builtin is the default and is not an
   // agent, so generic text stops here: no run, no failed task, no video path.
-  const runtimeGap = genericRuntimeGapReason(task, binding.runtimeId)
+  const runtimeGap = executionRuntimeGapReason(task, binding.runtimeId)
   if (runtimeGap) {
     store.transitionTask({
       taskId: task.id,
@@ -926,7 +926,7 @@ async function executeResearchTask(ctx: {
     accountTrackId: task.accountTrackId,
     skuId: task.skuId,
     taskId: task.id,
-    agentRole: 'research',
+    agentRole: task.agentRole,
     toolName: 'fast_clone_blueprint',
     estimatedCostUsd
   })
@@ -1223,7 +1223,7 @@ async function executeCreativeTask(ctx: {
     accountTrackId: task.accountTrackId,
     skuId: task.skuId,
     taskId: task.id,
-    agentRole: 'creative',
+    agentRole: task.agentRole,
     toolName: 'export_jianying_and_ffmpeg',
     estimatedCostUsd
   })
@@ -1523,7 +1523,7 @@ async function executeComplianceTask(ctx: {
     accountTrackId: task.accountTrackId,
     skuId: task.skuId,
     taskId: task.id,
-    agentRole: 'compliance',
+    agentRole: task.agentRole,
     toolName: 'compliance_dedup_hash',
     estimatedCostUsd
   })

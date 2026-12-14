@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 20
+export const SCHEMA_VERSION = 22
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -789,6 +790,62 @@ const MIGRATIONS: MigrationSpec[] = [
     version: 20,
     name: 'prompt_reference_trace_v20',
     up: (db) => addColumnIfMissing(db, 'agent_runs', 'prompt_references_json', 'TEXT')
+  },
+  {
+    version: 21,
+    name: 'approved_memory_snapshot_v21',
+    up: (db) => {
+      addColumnIfMissing(db, 'project_memory', 'approved_content_hash', 'TEXT')
+      const rows = db.prepare(`
+        SELECT memory.id, memory.content, retro.report_json
+          FROM project_memory memory JOIN retrospectives retro
+            ON retro.id = memory.source_retrospective_id AND retro.project_id = memory.project_id
+         WHERE memory.source = 'retro' AND retro.review_status = 'approved'
+           AND NOT EXISTS (
+             SELECT 1 FROM audit_logs audit
+              WHERE audit.project_id = memory.project_id AND audit.action = 'memory.update'
+                AND CASE WHEN json_valid(audit.before_json) THEN json_extract(audit.before_json, '$.id') END = memory.id
+           )
+      `).all()
+      const pin = db.prepare('UPDATE project_memory SET approved_content_hash = ? WHERE id = ?')
+      for (const row of rows) {
+        const content = String(row.content)
+        const value = String(row.report_json)
+        let lessons: unknown
+        try {
+          lessons = JSON.parse(value)?.lessons
+        } catch {
+          continue
+        }
+        if (Array.isArray(lessons) && lessons.some((lesson) => typeof lesson === 'string' && lesson.trim() === content)) {
+          pin.run(createHash('sha256').update(content).digest('hex'), String(row.id))
+        }
+      }
+    }
+  },
+  {
+    version: 22,
+    name: 'production_cost_reservations_v22',
+    up: (db) => db.exec(`
+      CREATE TABLE IF NOT EXISTS production_cost_reservations (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+        account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+        sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+        tool_name TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        operation_key TEXT NOT NULL,
+        max_usd REAL NOT NULL CHECK (max_usd > 0),
+        estimate_usd REAL,
+        cap_evidence_ref TEXT NOT NULL,
+        receipt_id TEXT UNIQUE REFERENCES cost_entries(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (project_id, provider, operation_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cost_reservation_project ON production_cost_reservations(project_id);
+    `)
   }
 ]
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   PROJECT_MEMORY_LIMITS,
   type KeyResult,
@@ -87,6 +88,7 @@ export function rowToProjectMemoryEntry(row: SqlRow): ProjectMemoryEntry {
     sourceRetrospectiveId: row.source_retrospective_id == null
       ? null
       : String(row.source_retrospective_id),
+    approvedContentHash: row.approved_content_hash == null ? null : String(row.approved_content_hash),
     createdAt: String(row.created_at)
   }
 }
@@ -293,20 +295,25 @@ export function createProjectMemory(
   const id = newId('mem')
   const createdAt = input.createdAt ?? nowIso()
   const source: ProjectMemorySource = input.source ?? 'retro'
+  // CEO 手动添加或「记住：」命令写入时强制校验 200 字上限。
+  const content = normalizeMemoryContent(input.content, source === 'ceo')
+  let approvedContentHash: string | null = null
   if (input.sourceRetrospectiveId) {
     const report = store.getRetrospective(input.sourceRetrospectiveId)
     if (source !== 'retro' || !report || report.projectId !== input.projectId || report.reviewStatus !== 'approved') {
       throw new Error('项目记忆只能关联同项目已确认的复盘')
     }
+    if (!report.report.lessons?.some((lesson) => lesson.trim() === content)) {
+      throw new Error('项目记忆的内容必须与复盘已批准的经验原文一致')
+    }
+    approvedContentHash = createHash('sha256').update(content).digest('hex')
   }
-  // CEO 手动添加或「记住：」命令写入时强制校验 200 字上限
-  const content = normalizeMemoryContent(input.content, source === 'ceo')
   store.db
     .prepare(
-      `INSERT INTO project_memory (id, project_id, content, source, source_retrospective_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO project_memory (id, project_id, content, source, source_retrospective_id, created_at, approved_content_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(id, input.projectId, content, source, input.sourceRetrospectiveId ?? null, createdAt)
+    .run(id, input.projectId, content, source, input.sourceRetrospectiveId ?? null, createdAt, approvedContentHash)
   return getProjectMemory(store, id)!
 }
 
@@ -321,8 +328,9 @@ export function updateProjectMemoryContent(
     throw new Error(`项目记忆不存在: ${id}`)
   }
   const normalized = normalizeMemoryContent(content, true)
+  if (normalized === existing.content) return existing
   store.db
-    .prepare('UPDATE project_memory SET content = ? WHERE id = ?')
+    .prepare('UPDATE project_memory SET content = ?, approved_content_hash = NULL WHERE id = ?')
     .run(normalized, id)
   store.recordActivity({
     projectId: existing.projectId,
@@ -331,8 +339,8 @@ export function updateProjectMemoryContent(
     eventType: 'project_memory_updated',
     decision: 'allowed',
     reason: '人工修改项目记忆',
-    before: { id: existing.id, content: existing.content, source: existing.source },
-    after: { id: existing.id, content: normalized, source: existing.source }
+    before: { id: existing.id, content: existing.content, source: existing.source, approvedContentHash: existing.approvedContentHash },
+    after: { id: existing.id, content: normalized, source: existing.source, approvedContentHash: null }
   })
   return getProjectMemory(store, id)!
 }

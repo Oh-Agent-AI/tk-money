@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ActualCostInput, ToolSpec } from '../../shared/contracts'
-import { hasUnreconciledProductionCost, listActualCosts, recordActualCost, setProductionBudget } from '../db/actual-costs'
+import { hasUnreconciledProductionCost, listActualCosts, pendingProductionUsd, recordActualCost, setProductionBudget } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
@@ -66,6 +66,46 @@ describe('CORE-06 实际成本与预算', () => {
       expect(f.store.getMonthlySpend({ projectId: f.projectId })).toBe(0)
       setProductionBudget(f.store, { projectId: f.projectId, dailyUsd: null, monthlyUsd: null })
       expect(check(1)).toMatchObject({ allowed: false, reason: expect.stringContaining('未授权') })
+    } finally {
+      f.store.close()
+    }
+  })
+
+  it('预占可核验上限并防止重复提交，凭证对账后以实际花费替代预占', () => {
+    const f = setup()
+    try {
+      const tool: ToolSpec = { ...getToolSpec('generic_text_delivery')!, name: 'charged_fixture' }
+      const guard = new GuardrailEngine(f.store, (name) => name === tool.name ? tool : getToolSpec(name))
+      setProductionBudget(f.store, { projectId: f.projectId, dailyUsd: 10, monthlyUsd: 20 })
+      const reserve = (operationKey: string, maxUsd: number | null, capEvidenceRef = 'provider-limit:fixture') =>
+        guard.reserveProduction({
+          projectId: f.projectId, taskId: f.taskId, agentRole: 'coordinator', toolName: tool.name,
+          estimatedCostUsd: 0.2, productionCharge: { maxUsd }
+        }, { provider: f.base.provider, operationKey, capEvidenceRef })
+
+      expect(reserve('no-limit', null).allowed).toBe(false)
+      expect(reserve('no-proof', 1, '').allowed).toBe(false)
+      const first = reserve('first', 7)
+      expect(first).toMatchObject({ allowed: true, reservationId: expect.any(String) })
+      expect(reserve('first', 1)).toMatchObject({ allowed: false, reason: expect.stringContaining('重复提交') })
+      expect(reserve('would-overbook', 5)).toMatchObject({ allowed: false, reason: expect.stringContaining('预算余额不足') })
+      expect(reserve('second', 2).allowed).toBe(true)
+      expect(pendingProductionUsd(f.store, { projectId: f.projectId })).toBe(9)
+      expect(f.store.getMonthlySpend({ projectId: f.projectId })).toBe(0)
+
+      const receipt = { ...f.base, reservationId: first.reservationId, evidenceRef: 'first-receipt' }
+      const placeholder = recordActualCost(f.store, { ...receipt, amount: null, currency: undefined, reason: '账单未出' })
+      expect(placeholder).toMatchObject({ reservationId: first.reservationId, reservedCostUsd: 7, reconciliationStatus: 'pending' })
+      expect(pendingProductionUsd(f.store, { projectId: f.projectId })).toBe(9)
+      expect(hasUnreconciledProductionCost(f.store, f.projectId)).toBe(false)
+      expect(() => recordActualCost(f.store, { ...receipt, provider: '其他供应商' })).toThrow(/预占/)
+      expect(() => recordActualCost(f.store, { ...receipt, evidenceRef: 'second-copy' })).toThrow(/另一笔凭证/)
+      expect(recordActualCost(f.store, receipt)).toMatchObject({ id: placeholder.id, reconciliationStatus: 'reconciled' })
+      expect(recordActualCost(f.store, receipt).id).toBe(placeholder.id)
+      expect(pendingProductionUsd(f.store, { projectId: f.projectId })).toBe(2)
+      expect(f.store.getMonthlySpend({ projectId: f.projectId })).toBe(4)
+      expect(reserve('remaining', 4).allowed).toBe(true)
+      expect(reserve('over-budget', 0.01).allowed).toBe(false)
     } finally {
       f.store.close()
     }

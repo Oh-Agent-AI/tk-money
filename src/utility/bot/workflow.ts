@@ -1,7 +1,7 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { classifyExecution, genericRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
+import { classifyExecution, executionRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
 import {
   appendBotMessage,
   appendNeedsYou,
@@ -233,7 +233,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
   for (const task of readyWithoutExecutor()) {
     const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
-    const runtimeGap = genericRuntimeGapReason(task, runtimeId)
+    const runtimeGap = executionRuntimeGapReason(task, runtimeId)
     if (classifyExecution(task).kind !== 'blocked' && !runtimeGap) continue
     if (!humanCardAllowed(humanItems.length)) {
       stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`

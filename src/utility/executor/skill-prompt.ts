@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { AccountTrack, Project, PromptReferenceTrace, SkillMeta, Task } from '../../shared/contracts'
 import { getPlatformProfile } from '../../shared/platform-registry'
-import { usesEcommerceBaseline } from '../business/profile'
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
 
 const SKILL_SECTION_CHAR_CAP = 12_000
@@ -15,8 +14,7 @@ export function promptContentHash(content: string): string {
 function composeSkills(
   ids: readonly string[],
   skills: SkillMeta[] = [],
-  account?: AccountTrack | null,
-  promotion = false
+  account?: AccountTrack | null
 ) {
   const skillById = new Map(skills.map((skill) => [skill.id, skill]))
   const blocks: string[] = []
@@ -36,7 +34,6 @@ function composeSkills(
     const heading = `### ${skill.name}（${id}）\n`
     const remaining = SKILL_SECTION_CHAR_CAP - used - heading.length - 1
     if (remaining <= SKILL_TRUNCATED_NOTICE.length + 1 ||
-        (promotion && (skill.scope === 'replication' || skill.scope === 'export' || skill.id === 'stage-conversion')) ||
         (account && ((skill.platforms.length > 0 && !skill.platforms.includes(account.platform)) ||
           (skill.stages.length > 0 && !skill.stages.includes(account.stage))))) {
       references.push({ ...reference, status: 'omitted' })
@@ -72,7 +69,7 @@ export function composeWorkerReferences(
     ...(account ? getPlatformProfile(account.platform)?.skillIds ?? [] : []),
     ...(project ? defaultDomainSkillIds(project, task.agentRole) : [])
   ]
-  const skillSection = composeSkills(ids, skills, account, project ? !usesEcommerceBaseline(project) : false)
+  const skillSection = composeSkills(ids, skills, account)
   const catalog = selectDomainKnowledge(project, task.agentRole)
   const references: PromptReferenceTrace[] = [...skillSection.references]
   const knowledge: string[] = []

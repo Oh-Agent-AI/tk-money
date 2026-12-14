@@ -1,4 +1,5 @@
 import type { AccountTrack, Approval, Asset, Task } from '../../shared/contracts'
+import { getPlatformProfile } from '../../shared/platform-registry'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
 import type { AdeStore } from './store'
@@ -9,19 +10,14 @@ export function assertPublishAccount(task: Task, account: AccountTrack): void {
   if (account.projectId !== task.projectId || task.accountTrackId !== account.id) {
     throw new Error('发布账号与当前任务绑定不一致或不属于此项目')
   }
-  if (!account.capabilities.canPublish) {
+  const platform = getPlatformProfile(account.platform)
+  if (!platform?.opened || !account.capabilities.canPublish) {
     throw new Error(`账号「${account.name}」处于 ${account.stage} 阶段，canPublish 能力未解锁`)
   }
-  const expectedPlatform = {
-    channel_tiktok: 'tiktok',
-    channel_youtube: 'youtube_shorts',
-    channel_x: 'x',
-    channel_xiaohongshu: 'xiaohongshu'
-  }[task.agentRole as string]
-  if (expectedPlatform && expectedPlatform !== account.platform) {
+  if (platform.publishRole !== task.agentRole) {
     throw new Error('发布任务的渠道与目标账号平台不一致')
   }
-  if (task.skuId && !account.capabilities.canAttachProduct) {
+  if (task.skuId && (!platform.supportsProductAttachment || !account.capabilities.canAttachProduct)) {
     throw new Error(`账号「${account.name}」处于 ${account.stage} 阶段（canAttachProduct 未解锁），严禁挂车发布`)
   }
 }

@@ -150,6 +150,26 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
       expect(inv.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
     })
 
+    it('disables native tools and connectors for a Codex host-tool turn', () => {
+      const inv = buildCliInvocation({
+        runtimeId: 'cli_codex',
+        resolved: { executable: 'codex', prefixArgs: [], resolvedPath: '/bin/codex' },
+        schemaFilePath: baseSchemaPath,
+        schemaJsonCompact: baseSchemaCompact,
+        outputFilePath: baseOutputPath,
+        workDir: baseWorkDir,
+        hostToolsOnly: true,
+        timeoutSec: 20
+      })
+      expect(inv.args).toEqual(expect.arrayContaining([
+        '--ignore-user-config', '--ignore-rules', '--ephemeral', 'read-only',
+        'shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'image_generation',
+        'web_search="disabled"', 'approval_policy="never"', 'mcp_servers={}'
+      ]))
+      expect(inv.args).not.toContain('--add-dir')
+      expect(inv.args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
+    })
+
     it('maps effort to codex config key and claude --effort, and omits it when unset', () => {
       const codexResolved: ResolvedCommand = {
         executable: 'codex',

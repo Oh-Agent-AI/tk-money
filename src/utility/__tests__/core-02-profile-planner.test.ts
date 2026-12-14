@@ -7,9 +7,9 @@ import { unknownPlatformMessage } from '../../shared/platform-registry'
 import { applyBotAction } from '../bot/actions'
 import { buildAction } from '../bot/messages'
 import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
-import { looksLikeCommerceTemplate } from '../coordinator/promotion-baseline'
 import { SCHEMA_VERSION } from '../db/schema'
 import { AdeStore } from '../db/store'
+import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { buildOkrDraft } from '../okr/draft'
 import { runStructuredCli } from '../runtime/cli-runner'
@@ -41,7 +41,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
   it('keeps historical projects on the ecommerce baseline and allows more than one account', () => {
     const store = new AdeStore(':memory:')
     try {
-      expect(SCHEMA_VERSION).toBe(20)
+      expect(SCHEMA_VERSION).toBe(22)
       const columns = store.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>
       expect(columns.map((column) => column.name)).toEqual(
         expect.arrayContaining(['business_profile_json', 'single_account'])
@@ -229,6 +229,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       ).rejects.toThrow(/login required/)
       expect(store.listTasks(project.id)).toHaveLength(0)
 
+      store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
       const commerceFallback: typeof runStructuredCli = async (req) => ({
         data: req.zodSchema.parse({
           summary: '带货计划',
@@ -246,7 +247,8 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
               estimatedCostUsd: 1,
               requiresHumanConfirm: false,
               humanConfirmNote: null,
-              dependsOnKey: null
+              dependsOnKey: null,
+              execution: { mode: 'agent', executorId: 'video_replication', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
             }
           ]
         }),
@@ -256,7 +258,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       })
       await expect(
         previewPlanWithRuntime(store, SKILLS, project.id, '写介绍', undefined, tempDir, commerceFallback)
-      ).rejects.toThrow(/不会改用电商带货模板/)
+      ).rejects.toThrow(/技能「replication-fast-clone」未在可用范围内/)
 
       const humanPlan: typeof runStructuredCli = async (req) => ({
         data: req.zodSchema.parse({
@@ -275,7 +277,8 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
               estimatedCostUsd: 0,
               requiresHumanConfirm: false,
               humanConfirmNote: null,
-              dependsOnKey: null
+              dependsOnKey: null,
+              execution: { mode: 'agent', executorId: 'generic_agent', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'brief', kind: 'document', required: true, acceptanceCriteria: [] }] }
             }
           ]
         }),
@@ -298,6 +301,23 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       expect(accepted.items[0].execution?.executorId).toBe('generic_agent')
       expect(accepted.items[0].executorSupported).toBe(true)
       expect(accepted.summary).not.toContain('带货')
+
+      const explicitVideo: typeof runStructuredCli = async (req) => ({
+        data: req.zodSchema.parse({
+          summary: '制作 SaaS 产品演示',
+          items: [{
+            key: 'demo', title: '制作产品演示视频', description: '展示产品界面', deliverable: '演示 MP4',
+            taskType: 'content', agentRole: 'creative', accountTrackId: account.id, skuId: null,
+            skills: [], estimatedCostUsd: 0, requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+            execution: { mode: 'agent', executorId: 'video_replication', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
+          }]
+        }),
+        rawOutput: '', modelUsed: 'stub', durationMs: 1
+      })
+      const video = await previewPlanWithRuntime(store, SKILLS, project.id, '制作产品演示', undefined, tempDir, explicitVideo)
+      expect(video.items[0].execution?.executorId).toBe('video_replication')
+      expect(video.items[0].execution?.expectedOutputs[0].kind).toBe('video')
+
 
       const goalBack = store.getProject(project.id)
       expect(goalBack?.businessProfile.goal).toBe('revenue')
@@ -346,7 +366,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
     }
   })
 
-  it('rejects paraphrased commerce plans and non-http landing overrides', async () => {
+  it('accepts analytical wording while enforcing publication capability and safe landing overrides', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'ade-core02-guard-'))
     const store = new AdeStore(':memory:')
     try {
@@ -404,146 +424,123 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       expect(blank.landingUrlOverride).toBeNull()
 
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
-      const plan = (
-        items: Array<{ key: string; title: string; description: string }>
-      ): typeof runStructuredCli => {
-        return async (req) => ({
-          data: req.zodSchema.parse({
-            summary: '一轮内容',
-            items: items.map((item) => ({
-              key: item.key,
-              title: item.title,
-              deliverable: '文案',
-              description: item.description,
-              taskType: 'general',
-              agentRole: 'coordinator',
-              accountTrackId: account.id,
-              skuId: null,
-              skills: [],
-              estimatedCostUsd: 0,
-              requiresHumanConfirm: false,
-              humanConfirmNote: null,
-              dependsOnKey: null
-            }))
-          }),
-          rawOutput: '',
-          modelUsed: 'fake',
-          durationMs: 1
-        })
-      }
-
-      const rejected = [
-        {
-          key: 'shop',
-          title: '为商品制作 TikTok Shop 短视频并添加商品链接',
-          description: '起草一条短视频'
-        },
-        {
-          key: 'clone',
-          title: 'Clone viral product video with shopping cart',
-          description: 'Draft a post'
-        },
-        {
-          key: 'desc_only',
-          title: '写一条内容帖',
-          description: '请添加商品链接并放进购物车'
-        }
+      const sku = store.createSku({ projectId: project.id, code: 'DEMO-SKU', name: '示例商品', tier: 'S' })
+      store.updateAccountStage(account.id, 'selling', '验证发布能力')
+      const phrases = [
+        ['purchase', '比较网站购买流程', '记录商品链接和购物车步骤'],
+        ['ads', '研究广告投流策略', '比较三种广告花费模型'],
+        ['replica', '分析竞品爆款视频复刻趋势', '只交付文字报告'],
+        ['price', '为商品比较三个标价', '记录 TikTok Shop 展示价']
       ]
-      for (const item of rejected) {
-        await expect(
-          previewPlanWithRuntime(store, SKILLS, project.id, '写介绍', undefined, tempDir, plan([item]))
-        ).rejects.toThrow(/不会改用电商带货模板/)
+      const readOnly = {
+        mode: 'agent', executorId: 'generic_agent', runtimeId: 'cli_codex',
+        inputArtifactIds: [], expectedOutputs: [{ key: 'report', kind: 'document', required: true, acceptanceCriteria: [] }]
       }
-      expect(store.listTasks(project.id)).toHaveLength(0)
-
-      const kept = [
-        {
-          key: 'post',
-          title: '写一条内容帖',
-          description: '目标是播放、互动、关注和点击'
-        },
-        {
-          key: 'style',
-          title: 'Clone the caption style',
-          description: 'Aim for views, engagement, follows, and clicks'
-        },
-        {
-          key: 'en_refusal',
-          title: 'Do not add product links or shopping carts',
-          description: 'Keep the post about views, engagement, follows, and clicks'
-        },
-        {
-          key: 'zh_refusal',
-          title: '不要在内容里出现任何形式的购物车',
-          description: '只看播放、互动、关注和点击'
-        },
-        { key: 'no_daihuo', title: '不带货', description: '看播放和关注' },
-        { key: 'no_do_daihuo', title: '不做带货', description: '看播放和关注' },
-        { key: 'no_link', title: '没有商品链接', description: '看播放和关注' },
-        { key: 'no_cart_attach', title: '未挂车', description: '看播放和关注' },
-        { key: 'no_clone', title: '不复刻', description: '看播放和关注' },
-        { key: 'no_cart', title: '无购物车', description: '看播放和关注' }
-      ]
-      for (const item of kept) {
-        expect(looksLikeCommerceTemplate(item)).toBe(false)
-      }
-      for (const item of rejected) {
-        expect(looksLikeCommerceTemplate(item)).toBe(true)
-      }
-
-      const accepted = await previewPlanWithRuntime(
-        store,
-        SKILLS,
-        project.id,
-        '写介绍',
-        undefined,
-        tempDir,
-        plan(kept)
-      )
-      expect(accepted.items.map((item) => item.title)).toEqual(kept.map((item) => item.title))
-      const confirmed = confirmPlan(store, { previewToken: accepted.previewToken, projectId: project.id })
-      const confirmedTitles = confirmed.createdTasks.map((task) => task.title)
-      expect(confirmedTitles).toEqual(
-        expect.arrayContaining([
-          '写一条内容帖',
-          'Clone the caption style',
-          'Do not add product links or shopping carts',
-          '不要在内容里出现任何形式的购物车',
-          '不复刻',
-          '没有商品链接',
-          '无购物车'
-        ])
-      )
-      expect(confirmed.createdTasks).toHaveLength(kept.length)
-      expect(confirmedTitles.some((title) => title.includes('TikTok Shop'))).toBe(false)
-
-      const mixed = await previewPlanWithRuntime(
-        store,
-        SKILLS,
-        project.id,
-        '写介绍',
-        undefined,
-        tempDir,
-        plan([
-          {
-            key: 'keep',
-            title: '再写一条内容帖',
-            description: '继续看播放、互动、关注和点击'
-          },
-          {
-            key: 'drop',
-            title: '为商品制作 TikTok Shop 短视频并添加商品链接',
-            description: '加上购物车'
-          }
-        ])
-      )
-      expect(mixed.items.map((item) => item.title)).toEqual(['再写一条内容帖'])
-      const mixedConfirmed = confirmPlan(store, {
-        previewToken: mixed.previewToken,
-        projectId: project.id
+      const plan = (attachProduct: boolean): typeof runStructuredCli => async (req) => ({
+        data: req.zodSchema.parse({
+          summary: '一轮经营分析',
+          items: [
+            ...phrases.map(([key, title, description]) => ({
+              key, title, description, deliverable: '报告', taskType: 'research', agentRole: 'coordinator',
+              accountTrackId: account.id, skuId: null, skills: [], estimatedCostUsd: 0,
+              requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null, execution: readOnly
+            })),
+            {
+              key: 'publish', title: '人工发布', description: '走审批', deliverable: '人工平台回执',
+              taskType: 'publish', agentRole: 'channel_x', accountTrackId: account.id,
+              skuId: attachProduct ? sku.id : null, skills: [], estimatedCostUsd: 0,
+              requiresHumanConfirm: true, humanConfirmNote: null, dependsOnKey: 'purchase',
+              execution: { mode: 'human', executorId: null, runtimeId: null, inputArtifactIds: [], expectedOutputs: [] }
+            }
+          ]
+        }), rawOutput: '', modelUsed: 'stub', durationMs: 1
       })
-      expect(mixedConfirmed.createdTasks.map((task) => task.title)).toEqual(['再写一条内容帖'])
-      expect(store.listTasks(project.id).some((task) => task.title.includes('TikTok Shop'))).toBe(false)
+      let rejectedAttempts = 0
+      const unchanged: typeof runStructuredCli = async (req) => {
+        rejectedAttempts++
+        return plan(true)(req)
+      }
+      await expect(previewPlanWithRuntime(store, SKILLS, project.id, '比较购买流程', undefined, tempDir, unchanged))
+        .rejects.toThrow(/未开放商品绑定/)
+      expect(rejectedAttempts).toBe(2)
+      expect(store.listTasks(project.id)).toEqual([])
+
+      const prompts: string[] = []
+      const repair: typeof runStructuredCli = async (req) => {
+        prompts.push(req.prompt)
+        return plan(prompts.length === 1)(req)
+      }
+      const accepted = await previewPlanWithRuntime(store, SKILLS, project.id, '比较购买流程', undefined, tempDir, repair)
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain('"code":"PRODUCT_ATTACHMENT_UNAVAILABLE"')
+      const confirmation = confirmPlan(store, { previewToken: accepted.previewToken, projectId: project.id })
+      expect(confirmation.createdTasks.map(({ title }) => title)).toEqual([...phrases.map(([, title]) => title), '人工发布'])
+      expect(confirmation.createdTasks.slice(0, -1).every(({ execution }) => execution?.executorId === 'generic_agent')).toBe(true)
+      expect(confirmation.createdTasks.at(-1)?.execution?.mode).toBe('human')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('validates and persists explicit execution, refusing unknown executors and stale Runtime bindings', async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'ade-planner-contract-'))
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: '童鞋', category: '童鞋', businessProfile: { domain: 'ecommerce', purpose: 'commerce' }
+      })
+      const asset = store.createAsset({
+        projectId: project.id, kind: 'document', filePath: join(tempDir, 'brief.md'), sha256: 'fixture'
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_claude' })
+
+      const promptChecks: string[] = []
+      const plan: typeof runStructuredCli = async (req) => {
+        promptChecks.push(req.prompt)
+        return {
+          data: req.zodSchema.parse({
+            summary: '准备营销文案',
+            items: [{
+              key: 'copy', title: '写童鞋文案', description: '按商品简报写', deliverable: '文本',
+              taskType: 'content', agentRole: 'creative', accountTrackId: null, skuId: null, skills: [],
+              estimatedCostUsd: 0, requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+              execution: {
+                mode: 'agent',
+                executorId: promptChecks.length === 1 ? 'invented_tool' : 'generic_agent',
+                runtimeId: 'cli_claude',
+                inputArtifactIds: [asset.id],
+                expectedOutputs: [{ key: 'copy', kind: 'text', required: true, acceptanceCriteria: ['简报中有依据'] }]
+              }
+            }]
+          }),
+          rawOutput: '', modelUsed: 'stub', durationMs: 1
+        }
+      }
+      const preview = await previewPlanWithRuntime(store, [], project.id, '写营销文案', undefined, tempDir, plan)
+      expect(promptChecks).toHaveLength(2)
+      expect(promptChecks[1]).toContain('EXECUTION_CONTRACT_INVALID')
+      expect(promptChecks[1]).toContain('invented_tool')
+      expect(preview.items[0].execution).toMatchObject({
+        executorId: 'generic_agent', runtimeId: 'cli_claude', inputArtifactIds: [asset.id],
+        expectedOutputs: [{ key: 'copy', kind: 'text', required: true, acceptanceCriteria: ['简报中有依据'] }]
+      })
+      const confirmation = { previewToken: preview.previewToken, projectId: project.id }
+      store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_codex' })
+      expect(() => confirmPlan(store, confirmation)).toThrow(/要求 Runtime cli_claude/)
+      expect(store.listTasks(project.id)).toEqual([])
+      store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_claude' })
+      const [task] = confirmPlan(store, confirmation).createdTasks
+      expect(task.execution).toEqual(preview.items[0].execution)
+      store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_codex' })
+      await expect(runTaskExecutor({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        taskId: task.id,
+        cliRunnerOverride: async () => { throw new Error('Unexpected model call') }
+      })).rejects.toThrow(/要求 Runtime cli_claude/)
+      expect(store.listAgentRuns(task.id)).toEqual([])
     } finally {
       store.close()
     }

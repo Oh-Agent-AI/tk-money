@@ -73,7 +73,7 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         currency: value('currency') || undefined, minutes: value('minutes') ? Number(value('minutes')) : undefined,
         amountUsd: value('amountUsd') ? Number(value('amountUsd')) : undefined,
         occurredAt: new Date(value('occurred')).toISOString(),
-        evidenceRef: value('evidence'), reason: value('reason') || undefined
+        evidenceRef: value('evidence'), reservationId: value('reservation') || undefined, reason: value('reason') || undefined
       })
       setRows(await window.ade.projects.listCosts(id))
       form.reset()
@@ -116,6 +116,9 @@ export function ProjectCostPanel({ project }: { project: Project }) {
             <label>发生时间<input className={field} type="datetime-local" name="occurred" required /></label>
             <label>供应商或人工步骤<input className={field} name="provider" required maxLength={120} /></label>
             <label>凭证编号或链接<input className={field} name="evidence" required maxLength={500} /></label>
+            {category === 'production' && (
+              <label>费用预占 ID（可选）<input className={field} name="reservation" /></label>
+            )}
             {category === 'human_time' ? (
               <label>实际分钟<input className={field} type="number" name="minutes" required min="0.01" step="any" /></label>
             ) : (
@@ -155,6 +158,11 @@ export function ProjectCostPanel({ project }: { project: Project }) {
                         ? entry.amountUsd == null ? '（未折算 USD）' : `（折合 ${entry.amountUsd} USD）`
                         : ''}`
                 }</p>
+                {entry.reservationId && (
+                  <p className="break-all text-fg-subtle">
+                    {entry.reservationId} · 预占 {entry.reservedCostUsd} USD · {entry.reconciliationStatus === 'pending' ? '待对账' : '已对账'}
+                  </p>
+                )}
                 <p className="break-all text-fg-subtle">{new Date(entry.occurredAt).toLocaleString()} · {entry.evidenceRef ?? '历史来源未知'}</p>
               </li>
             ))}

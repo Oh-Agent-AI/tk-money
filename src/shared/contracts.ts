@@ -126,6 +126,9 @@ export interface TaskExecution {
   mode: ExecutionMode
   executorId: ExecutorId | null
   runtimeBindingId: string | null
+  /** When specified, execution requires this provider in the current role binding. */
+  runtimeId?: RuntimeProviderId
+  runtimeMode?: 'inference' | 'workspace'
   skillIds: string[]
   inputArtifactIds: string[]
   expectedOutputs: OutputSpec[]
@@ -683,7 +686,7 @@ export interface SprintSnapshot {
 }
 
 export interface PromptReferenceTrace {
-  kind: 'skill' | 'knowledge' | 'memory'
+  kind: 'skill' | 'knowledge' | 'memory' | 'artifact'
   id: string
   status: 'included' | 'truncated' | 'missing' | 'omitted' | 'indexed'
   version?: string
@@ -902,6 +905,7 @@ export interface PlanScope {
   accountTrackIds?: string[]
   skuIds?: string[]
   sprintId?: string | null
+  learningRequired?: boolean
 }
 
 export interface PlanPreviewItem {
@@ -922,14 +926,14 @@ export interface PlanPreviewItem {
   humanConfirmNote: string | null
   dependsOnKey: string | null
   executorSupported: boolean
-  /** Host-assigned. The model does not invent a second execution shape. */
+  /** Verified by the host, optionally proposed by the planner. */
   execution?: TaskExecution
 }
 
 export interface PlanLearning {
   evidence: Array<{ memoryId: string; retrospectiveId: string; contentHash: string }>
-  hypothesis: string
-  verification: string
+  hypotheses: string[]
+  verificationPlan: string
 }
 
 export interface PlanPreview {
@@ -996,6 +1000,7 @@ export interface ActualCostInput {
   occurredAt: string
   source: 'manual' | 'csv'
   evidenceRef: string
+  reservationId?: string
   amount: number | null
   currency?: string
   /** 非 USD 凭证的美元折算；只在补录已知币种凭证的预算口径时填写 */
@@ -1025,6 +1030,9 @@ export interface CostEntry {
   source: ActualCostInput['source'] | 'legacy_unknown'
   evidenceRef: string | null
   taskRunId: string | null
+  reservationId?: string
+  reservedCostUsd?: number
+  reconciliationStatus?: 'pending' | 'reconciled'
   occurredAt: string
   minutes: number | null
   reason: string | null
@@ -1131,6 +1139,8 @@ export interface GuardrailCheckInput {
   agentRole: AgentRole
   toolName: string
   estimatedCostUsd?: number
+  /** Estimate used for planning only, with no production charge authorization. */
+  forecastOnly?: boolean
   /** Explicitly marks a provider operation that can charge money. */
   productionCharge?: { maxUsd: number | null }
   isPublishAction?: boolean
@@ -1486,6 +1496,7 @@ export interface ProjectMemoryEntry {
   content: string
   source: ProjectMemorySource
   sourceRetrospectiveId: string | null
+  approvedContentHash?: string | null
   createdAt: string
   /** 是否被带进管家提示词（由 selectMemoryForPrompt 计算；列表接口填充） */
   inPrompt?: boolean

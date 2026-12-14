@@ -32,12 +32,44 @@ function requiresStructuredDelivery(task: Task): boolean {
     execution.expectedOutputs.some((output) => output.required && output.kind === 'structured_data')
 }
 
+function hasMultipleGenericOutputs(task: Task): boolean {
+  return task.execution?.executorId === 'generic_agent' && task.execution.expectedOutputs.length > 1
+}
+
 export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
-  return requiresContentPackage(store, task) || requiresStructuredDelivery(task)
+  return hasMultipleGenericOutputs(task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  if (hasMultipleGenericOutputs(task)) {
+    const target = linked.find((asset) => asset.id === task.targetArtifactId && asset.taskId === task.id)
+    const run = target?.runId ? store.getAgentRun(target.runId) : null
+    if (!target || !run || run.taskId !== task.id || run.status !== 'succeeded' || !run.artifactIds.includes(target.id)) {
+      throw new Error('无法验收：任务未绑定同一次成功执行的产物清单')
+    }
+    const outputSpecs = new Map(task.execution!.expectedOutputs.map((output) => [output.key, output]))
+    const delivery = new Map<string, Asset>()
+    for (const artifactId of run.artifactIds) {
+      const asset = linked.find((candidate) => candidate.id === artifactId)
+      const metadata = asset ? JSON.parse(asset.metadataJson) as { outputKey?: string } : null
+      const key = metadata?.outputKey
+      const expected = key ? outputSpecs.get(key) : null
+      if (!asset || asset.runId !== run.id || asset.taskId !== task.id ||
+          !key || !expected || expected.kind !== asset.kind || delivery.has(key)) {
+        throw new Error('无法验收：产物清单中的文件缺失、重复或不符合交付类型')
+      }
+      delivery.set(key, asset)
+    }
+    for (const [key, spec] of outputSpecs) {
+      if (spec.required && !delivery.has(key)) throw new Error(`无法验收：缺少必需产物 ${key}`)
+    }
+    const maxVersion = Math.max(...Array.from(delivery.values(), (asset) => asset.versionNo))
+    if (linked.some((asset) => asset.taskId === task.id && asset.runId !== run.id && asset.versionNo > maxVersion)) {
+      throw new Error('无法验收旧版交付清单')
+    }
+    return [...delivery.values()]
+  }
   // A required structured delivery is a hard contract: a manually assembled
   // content package must not silently replace it.
   if (requiresStructuredDelivery(task)) {

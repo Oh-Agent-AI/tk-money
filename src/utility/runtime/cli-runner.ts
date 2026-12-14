@@ -34,6 +34,7 @@ export interface StructuredCliRequest<T> {
   timeoutMs?: number
   logPath: string
   signal?: AbortSignal
+  hostToolsOnly?: boolean
   commandOverride?: ResolvedCommand
 }
 
@@ -57,6 +58,7 @@ export interface BuildCliInvocationOptions {
   effort?: string | null
   /** 只能通过 argv 传 prompt 的 CLI（如 zcode -p）需要它 */
   prompt?: string
+  hostToolsOnly?: boolean
   timeoutSec: number
 }
 
@@ -145,6 +147,15 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--skip-git-repo-check',
         '--sandbox',
         'read-only',
+        ...(opts.hostToolsOnly ? [
+          '--ignore-user-config', '--ignore-rules', '--ephemeral',
+          '--disable', 'shell_tool', '--disable', 'unified_exec',
+          '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks',
+          '--disable', 'multi_agent', '--disable', 'multi_agent_v2',
+          '--disable', 'browser_use', '--disable', 'in_app_browser',
+          '--disable', 'image_generation', '--disable', 'view_image',
+          '-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'mcp_servers={}'
+        ] : []),
         '-C',
         opts.workDir,
         '--output-schema',
@@ -343,10 +354,12 @@ function extractBalancedJsonSlices(text: string): string[] {
 }
 
 /** 从模型输出里提取 JSON 值；bot/turn.ts 的会话回合复用同一套约定（导出共用，行为不变） */
+export class StructuredCliJsonError extends Error {}
+
 export function extractJsonValue(rawText: string): unknown {
   const trimmed = rawText.trim()
   if (!trimmed) {
-    throw new Error('CLI returned empty output; expected JSON payload')
+    throw new StructuredCliJsonError('CLI returned empty output; expected JSON payload')
   }
 
   // 1. Direct JSON parse
@@ -381,7 +394,7 @@ export function extractJsonValue(rawText: string): unknown {
     }
   }
 
-  throw new Error(`Failed to extract valid JSON from CLI output: ${trimmed.slice(0, 240)}`)
+  throw new StructuredCliJsonError(`Failed to extract valid JSON from CLI output: ${trimmed.slice(0, 240)}`)
 }
 
 /** 逐行解析 NDJSON 事件；导出供会话侧共用（行为不变） */
@@ -776,6 +789,11 @@ async function executeStructuredCli<T>(
     throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
   }
 
+  if (req.hostToolsOnly && (req.runtimeId !== 'cli_codex' ||
+      (req.addDirs?.length ?? 0) > 0 || (req.imagePaths?.length ?? 0) > 0)) {
+    throw new Error('此 Runtime 或调用参数不支持宿主工具专用模式')
+  }
+
   const resolved =
     req.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(req.runtimeId)))
   if (!resolved) {
@@ -862,6 +880,7 @@ async function executeStructuredCli<T>(
     modelOverride: req.modelOverride ?? null,
     effort: req.effort ?? null,
     prompt: effectivePrompt,
+    hostToolsOnly: req.hostToolsOnly,
     timeoutSec
   })
 

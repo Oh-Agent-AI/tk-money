@@ -234,6 +234,11 @@ export function rowToCostEntry(row: SqlRow): CostEntry {
     source: String(row.source) as CostEntry['source'],
     evidenceRef: row.evidence_ref == null ? null : String(row.evidence_ref),
     taskRunId: row.run_id == null ? null : String(row.run_id),
+    ...(row.reservation_id == null ? {} : {
+      reservationId: String(row.reservation_id),
+      reservedCostUsd: Number(row.reserved_cost_usd),
+      reconciliationStatus: row.amount_usd == null ? 'pending' as const : 'reconciled' as const
+    }),
     occurredAt: String(row.occurred_at ?? row.created_at),
     minutes: row.minutes == null ? null : Number(row.minutes),
     reason: row.reason == null ? null : String(row.reason),

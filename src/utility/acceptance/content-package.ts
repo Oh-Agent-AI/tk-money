@@ -72,9 +72,12 @@ function validateContentPackageShape(payload: Omit<ContentPackageManifest, 'cont
 export function readContentPackage(asset: Asset): ContentPackageManifest {
   if (asset.kind !== 'content_package') throw new Error('产物不是内容包')
   if (statSync(asset.filePath).size > 1024 * 1024) throw new Error('内容包超过 1 MiB')
-  const manifest = payloadSchema.extend({ contentHash: z.string() }).parse(
-    JSON.parse(readFileSync(asset.filePath, 'utf8'))
-  )
+  return parseContentPackage(readFileSync(asset.filePath, 'utf8'))
+}
+
+export function parseContentPackage(content: string): ContentPackageManifest {
+  if (Buffer.byteLength(content, 'utf8') > 1024 * 1024) throw new Error('内容包超过 1 MiB')
+  const manifest = payloadSchema.extend({ contentHash: z.string() }).parse(JSON.parse(content))
   const { contentHash: recordedHash, ...payload } = manifest
   if (recordedHash !== contentHash(payload)) throw new Error('内容包正文或媒体清单哈希不一致')
   validateContentPackageShape(payload)

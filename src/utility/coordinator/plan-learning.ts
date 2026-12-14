@@ -1,38 +1,44 @@
+import { z } from 'zod'
 import type { PlanLearning, ProjectMemoryEntry } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { promptContentHash } from '../executor/skill-prompt'
 
-export type ConfirmedLesson = { memory: ProjectMemoryEntry; retrospectiveId: string }
+export const PlanLearningProposalSchema = z.object({
+  evidenceRefs: z.array(z.string().trim().min(1)).min(1).max(30),
+  hypotheses: z.array(z.string().trim().min(1).max(1000)).min(1).max(10),
+  verificationPlan: z.string().trim().min(1).max(2000)
+}).strict()
+
+export type LearningProposal = z.infer<typeof PlanLearningProposalSchema>
+export type ConfirmedLesson = { memory: ProjectMemoryEntry; retrospectiveId: string; contentHash: string }
+
+export class LearningProposalError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'LearningProposalError'
+  }
+}
 
 export function confirmedLessons(store: AdeStore, projectId: string, entries: ProjectMemoryEntry[]): ConfirmedLesson[] {
   return entries.flatMap((memory) => {
-    if (memory.projectId !== projectId || memory.source !== 'retro' || !memory.sourceRetrospectiveId) return []
+    if (memory.projectId !== projectId || memory.source !== 'retro' || !memory.sourceRetrospectiveId ||
+        !memory.approvedContentHash || promptContentHash(memory.content) !== memory.approvedContentHash) return []
     const retro = store.getRetrospective(memory.sourceRetrospectiveId)
     if (retro?.projectId !== projectId || retro.reviewStatus !== 'approved') return []
-    return [{ memory, retrospectiveId: retro.id }]
+    return [{ memory, retrospectiveId: retro.id, contentHash: memory.approvedContentHash }]
   })
 }
 
-export function parsePlanLearning(summary: string, lessons: ConfirmedLesson[]): PlanLearning {
-  const line = (label: string) => summary.split('\n')
-    .map((value) => value.trim().replace(/^[-*•]\s+/, '').replace(/\*\*/g, ''))
-    .find((value) => value.startsWith(label + '：') || value.startsWith(label + ':'))
-    ?.slice(label.length + 1).trim()
-  const references = [...new Set(line('经验引用')?.match(/\bmem_[a-f0-9]+\b/g) ?? [])]
-  const hypothesis = line('待验证假设')
-  const verification = line('验证方式')
-  if (!references.length || !hypothesis || !verification) {
-    throw new Error('下一轮计划须列出已确认经验的记忆 ID、待验证假设和验证方式')
-  }
+export function validatePlanLearning(proposal: LearningProposal, lessons: ConfirmedLesson[]): PlanLearning {
   const byId = new Map(lessons.map((lesson) => [lesson.memory.id, lesson]))
   return {
-    evidence: references.map((memoryId) => {
+    evidence: [...new Set(proposal.evidenceRefs)].map((memoryId) => {
       const lesson = byId.get(memoryId)
-      if (!lesson) throw new Error('下一轮计划引用了本次未提供的已确认经验，请重新规划')
-      return { memoryId, retrospectiveId: lesson.retrospectiveId, contentHash: promptContentHash(lesson.memory.content) }
+      if (!lesson) throw new LearningProposalError('下一轮计划引用了本次未提供的已确认经验，请重新规划')
+      return { memoryId, retrospectiveId: lesson.retrospectiveId, contentHash: lesson.contentHash }
     }),
-    hypothesis,
-    verification
+    hypotheses: [...new Set(proposal.hypotheses)],
+    verificationPlan: proposal.verificationPlan
   }
 }
 
@@ -42,7 +48,7 @@ export function assertPlanLearningCurrent(store: AdeStore, projectId: string, le
   for (const evidence of learning.evidence) {
     const lesson = available.get(evidence.memoryId)
     if (!lesson || lesson.retrospectiveId !== evidence.retrospectiveId ||
-        promptContentHash(lesson.memory.content) !== evidence.contentHash) {
+        lesson.contentHash !== evidence.contentHash) {
       throw new Error('计划引用的复盘经验已修改或删除，请重新制定计划')
     }
   }

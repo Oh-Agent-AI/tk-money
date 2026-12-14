@@ -2,7 +2,7 @@ import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency } from './dependency-gate'
 import type { AdeStore } from '../db/store'
-import { canAutoExecute, genericRuntimeGapReason } from '../../shared/execution'
+import { canAutoExecute, executionRuntimeGapReason } from '../../shared/execution'
 
 const PRIORITY_ORDER: Record<TaskPriority, number> = { P0: 0, P1: 1, P2: 2 }
 
@@ -54,7 +54,7 @@ export function skipCancelledBranches(store: AdeStore, projectId: string): Task[
 export function automaticRunAllowed(store: AdeStore, task: Task): boolean {
   if (!canAutoExecute(task)) return false
   const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
-  return genericRuntimeGapReason(task, runtimeId) == null
+  return executionRuntimeGapReason(task, runtimeId) == null
 }
 
 export function pickReadyTask(store: AdeStore, projectId: string): Task | null {

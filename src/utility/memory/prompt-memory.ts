@@ -24,7 +24,9 @@ export function renderMemoryPromptSection(entries: readonly PromptMemoryEntry[])
     return lines.join('\n')
   }
   for (const entry of inPrompt) {
-    const sourceLabel = entry.source === 'ceo' ? 'CEO 交代' : '复盘经验'
+    const sourceLabel = entry.source === 'ceo'
+      ? 'CEO 交代'
+      : entry.sourceRetrospectiveId && !entry.approvedContentHash ? '复盘记忆（待确认）' : '复盘经验'
     lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
   }
   return lines.join('\n')
