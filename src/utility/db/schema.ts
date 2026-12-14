@@ -711,13 +711,28 @@ const MIGRATIONS: MigrationSpec[] = [
           organic_gmv_usd, paid_gmv_usd, ad_spend_usd, captured_at, scope, value_type,
           observed_date, timezone, source, currency
         )
-        SELECT id, account_track_id, sku_id, platform_video_id, NULLIF(followers, 0), NULLIF(views, 0),
+        SELECT id, account_track_id, sku_id, platform_video_id,
+          CASE WHEN (platform_video_id IS NOT NULL AND TRIM(platform_video_id) != '') OR sku_id IS NOT NULL
+               THEN NULL ELSE NULLIF(followers, 0) END,
+          NULLIF(views, 0),
           NULLIF(completion_rate, 0), NULLIF(clicks, 0), NULLIF(organic_gmv_usd, 0),
           NULLIF(paid_gmv_usd, 0), NULLIF(ad_spend_usd, 0), captured_at,
           CASE WHEN platform_video_id IS NOT NULL AND TRIM(platform_video_id) != '' THEN 'content'
                WHEN sku_id IS NOT NULL THEN 'sku' ELSE 'account' END,
-          'point_in_time', substr(captured_at, 1, 10), 'UTC', 'legacy_unknown', 'USD'
+          'point_in_time', substr(captured_at, 1, 10), 'UTC', 'legacy_unknown',
+          CASE WHEN organic_gmv_usd != 0 OR paid_gmv_usd != 0 OR ad_spend_usd != 0 THEN 'USD' ELSE NULL END
         FROM metric_snapshots;
+
+        INSERT INTO metric_snapshots_v18 (
+          id, account_track_id, sku_id, platform_video_id, followers, captured_at, scope, value_type,
+          observed_date, timezone, source, currency
+        )
+        SELECT 'legacy-followers-' || id, account_track_id, NULL, NULL, followers, captured_at,
+          'account', 'point_in_time', substr(captured_at, 1, 10), 'UTC', 'legacy_unknown', NULL
+        FROM metric_snapshots
+        WHERE followers > 0
+          AND (sku_id IS NOT NULL OR (platform_video_id IS NOT NULL AND TRIM(platform_video_id) != ''));
+
         DROP TABLE metric_snapshots;
         ALTER TABLE metric_snapshots_v18 RENAME TO metric_snapshots;
         CREATE INDEX idx_metric_snapshots_account ON metric_snapshots(account_track_id, observed_date);

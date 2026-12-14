@@ -82,6 +82,31 @@ describe('CORE-07 prompt reference evidence', () => {
     }
   })
 
+  it('forces an X content draft to a content package even when the plan has no publish dependency', async () => {
+    const f = setup()
+    try {
+      f.store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const result = await previewPlanWithRuntime(
+        f.store, [], f.project.id, '写一条 X 推广', undefined, f.dataDir,
+        async (req) => ({
+          data: req.zodSchema.parse({
+            summary: 'X 文案',
+            items: [{
+              key: 'draft', title: '写介绍', description: '介绍真实功能', deliverable: 'X 内容包',
+              taskType: 'general', agentRole: 'creative', accountTrackId: f.account.id, skuId: null,
+              skills: [], estimatedCostUsd: 0, requiresHumanConfirm: false,
+              humanConfirmNote: null, dependsOnKey: null
+            }]
+          }),
+          rawOutput: '', modelUsed: 'stub', durationMs: 1
+        })
+      )
+      expect(result.items[0].execution?.expectedOutputs[0].kind).toBe('content_package')
+    } finally {
+      f.close()
+    }
+  })
+
   it('records included, missing, truncated and omitted versions from the submitted worker prompt, including retries', async () => {
     const f = setup()
     try {

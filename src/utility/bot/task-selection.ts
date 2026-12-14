@@ -85,17 +85,28 @@ export function hasActiveDependents(store: AdeStore, projectId: string, taskId: 
 export function bindUpstreamArtifact(store: AdeStore, gate: Task): void {
   if (gate.targetArtifactId) return
   if (!gate.parentTaskId) return
-  const parent = store.getTask(gate.parentTaskId)
-  if (!parent || parent.status !== 'done' || parent.projectId !== gate.projectId) return
-  if (!parent.targetArtifactId) return
-  const asset = store.getAsset(parent.targetArtifactId)
-  if (!asset || asset.projectId !== gate.projectId) return
-  if (deliveryRejectionReason(gate, asset, (id) => store.getAsset(id))) return
-  const newer = asset.taskId
-    ? store
-        .listTaskArtifacts(asset.taskId)
-        .find((item) => item.kind === 'generated_video' && item.versionNo > asset.versionNo)
-    : undefined
-  if (newer) return
-  store.updateTask({ taskId: gate.id, targetArtifactId: asset.id, actor: 'bot' })
+  const seen = new Set<string>()
+  let parentId: string | null = gate.parentTaskId
+  let direct = true
+  while (parentId && !seen.has(parentId)) {
+    seen.add(parentId)
+    const parent = store.getTask(parentId)
+    if (!parent || parent.projectId !== gate.projectId) return
+    if (parent.status !== 'done') return
+    const asset = parent.targetArtifactId ? store.getAsset(parent.targetArtifactId) : null
+    const publishable = direct || asset?.kind === 'generated_video' || asset?.kind === 'content_package'
+    if (asset && publishable && asset.projectId === gate.projectId &&
+        !deliveryRejectionReason(gate, asset, (id) => store.getAsset(id))) {
+      const newer = asset.taskId
+        ? store
+            .listTaskArtifacts(asset.taskId)
+            .find((item) => item.kind === 'generated_video' && item.versionNo > asset.versionNo)
+        : undefined
+      if (newer) return
+      store.updateTask({ taskId: gate.id, targetArtifactId: asset.id, actor: 'bot' })
+      return
+    }
+    direct = false
+    parentId = parent.parentTaskId
+  }
 }

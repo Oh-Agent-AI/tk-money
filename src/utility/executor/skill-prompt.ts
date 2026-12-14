@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { AccountTrack, Project, PromptReferenceTrace, SkillMeta, Task } from '../../shared/contracts'
 import { getPlatformProfile } from '../../shared/platform-registry'
+import { usesEcommerceBaseline } from '../business/profile'
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
 
 const SKILL_SECTION_CHAR_CAP = 12_000
@@ -71,7 +72,7 @@ export function composeWorkerReferences(
     ...(account ? getPlatformProfile(account.platform)?.skillIds ?? [] : []),
     ...(project ? defaultDomainSkillIds(project, task.agentRole) : [])
   ]
-  const skillSection = composeSkills(ids, skills, account, project?.businessProfile.purpose === 'promotion')
+  const skillSection = composeSkills(ids, skills, account, project ? !usesEcommerceBaseline(project) : false)
   const catalog = selectDomainKnowledge(project, task.agentRole)
   const references: PromptReferenceTrace[] = [...skillSection.references]
   const knowledge: string[] = []

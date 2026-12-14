@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
-import { readContentPackage } from '../acceptance/content-package'
+import { buildTextContentPackage, readContentPackage } from '../acceptance/content-package'
 import { AdeStore } from '../db/store'
+import { genericDocumentExecution } from '../../shared/execution'
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'ade-content-package-'))
@@ -97,6 +98,56 @@ describe('CORE-04 managed content packages', () => {
       })).rejects.toThrow(/分辨率/)
       await expect(assembleContentPackage(f.store, f.dir, input)).resolves.toMatchObject({ kind: 'content_package' })
       expect(f.store.reviewTask({ taskId: f.taskId, decision: 'approve' }).status).toBe('done')
+    } finally {
+      f.close()
+    }
+  })
+
+  it('rejects a manual content package that would replace a required structured delivery', async () => {
+    const f = fixture()
+    try {
+      const execution = {
+        ...genericDocumentExecution([]),
+        expectedOutputs: [{
+          key: 'metrics', kind: 'structured_data' as const, required: true, acceptanceCriteria: []
+        }]
+      }
+      const task = f.store.createTask({
+        projectId: f.projectId, title: '结构化交付', taskType: 'general',
+        agentRole: 'coordinator', execution
+      })
+      await expect(assembleContentPackage(f.store, f.dir, {
+        taskId: task.id, type: 'text', body: '不能替代结构化数据', assetIds: []
+      })).rejects.toThrow(/结构化/)
+      expect(f.store.listTaskArtifacts(task.id)).toEqual([])
+    } finally {
+      f.close()
+    }
+  })
+
+  it('rejects an oversized text content package before it is written', () => {
+    expect(() => buildTextContentPackage('超长', 'x'.repeat(1024 * 1024))).toThrow(/1 MiB/)
+  })
+
+  it('rejects black video even when a longer audio track stretches the container duration', async () => {
+    const f = fixture()
+    try {
+      const videoPath = join(f.dir, 'black.mp4')
+      const audioPath = join(f.dir, 'silence.m4a')
+      const muxedPath = join(f.dir, 'black-with-audio.mp4')
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x48:d=1',
+        '-threads', '1', '-c:v', 'mpeg4', videoPath])
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+        '-t', '5', '-c:a', 'aac', audioPath])
+      execFileSync('ffmpeg', ['-v', 'error', '-i', videoPath, '-i', audioPath, '-c', 'copy', muxedPath])
+      const video = f.store.createAsset({
+        projectId: f.projectId, filePath: muxedPath, sha256: sha(muxedPath),
+        kind: 'generated_video', durationMs: 5000, verificationStatus: 'verified'
+      })
+      await expect(assembleContentPackage(f.store, f.dir, {
+        taskId: f.taskId, type: 'short_video', body: '', assetIds: [video.id],
+        videoRequirements: { width: 64, height: 48, minDurationMs: 900, maxDurationMs: 1100 }
+      })).rejects.toThrow(/全黑/)
     } finally {
       f.close()
     }

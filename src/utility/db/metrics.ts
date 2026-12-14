@@ -103,6 +103,19 @@ export function insertMetricSnapshot(store: AdeStore, input: InsertMetricSnapsho
       throw new Error(`计数指标 ${field} 必须为整数`)
     }
   }
+  const hasCompletionCounts = input.completedViews != null || input.completionViews != null
+  if ((input.completedViews != null) !== (input.completionViews != null)) {
+    throw new Error('完播次数与播放次数须同时填写')
+  }
+  if (input.completionRate != null && !hasCompletionCounts && valueType !== 'point_in_time') {
+    throw new Error('直接填写的完播率是时点值：请把统计口径设为时点值，或同时填写完播次数与播放次数')
+  }
+  if (input.followers != null && valueType !== 'point_in_time') {
+    throw new Error('粉丝是账号级时点存量，统计口径须为时点值')
+  }
+  if (input.followers != null && (input.skuId || input.platformVideoId)) {
+    throw new Error('粉丝是账号级存量，不能绑定 SKU 或平台内容 ID')
+  }
 
   const iso = capturedAt.toISOString()
   const slot = valueType === 'period_total' ? [periodStart, periodEnd] : [input.observedDate ?? iso]
@@ -140,6 +153,20 @@ export function insertMetricSnapshot(store: AdeStore, input: InsertMetricSnapsho
         before: Object.fromEntries([...clear].map((field) => [field, prior?.[SNAPSHOT_METRICS[field]]])),
         after: Object.fromEntries([...clear].map((field) => [field, null])), metadata: { observationId: id }
       })
+    }
+    if (prior && !clear.size) {
+      const changed = fields.filter((field) =>
+        String(prior[SNAPSHOT_METRICS[field]] ?? '') !== String(known(field) ?? ''))
+      if (changed.length > 0) {
+        store.recordActivity({
+          projectId: account.projectId, accountTrackId: account.id,
+          actor: 'user', action: 'metric.update', eventType: 'metric_fields_updated', decision: 'allowed',
+          reason: '补录或更新同一观测的指标字段',
+          before: Object.fromEntries(changed.map((field) => [field, prior[SNAPSHOT_METRICS[field]] ?? null])),
+          after: Object.fromEntries(changed.map((field) => [field, known(field)])),
+          metadata: { observationId: id }
+        })
+      }
     }
     return rowToSnapshot(store.db.prepare('SELECT * FROM metric_snapshots WHERE id = ?').get(id) as SqlRow)
   })

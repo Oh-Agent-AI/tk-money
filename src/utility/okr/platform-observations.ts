@@ -38,11 +38,14 @@ function inWindow(row: MetricSnapshot, window?: Window): boolean {
 }
 
 function pickGrain(rows: MetricSnapshot[], window: Window | undefined, skuScoped: boolean): MetricSnapshot[] {
-  return groupBy(rows, (row) => row.accountTrackId).flatMap((group) => {
-    const preferred = skuScoped ? 'sku' : 'account'
-    const hasPreferred = group.some((row) => row.scope === preferred && inWindow(row, window))
-    return group.filter((row) => row.scope === (hasPreferred ? preferred : 'content'))
-  })
+  // One grain for the whole selection: account totals must never be added to
+  // per-content rows just because one account has no account-level snapshot.
+  const scopes: MetricSnapshot['scope'][] = skuScoped ? ['sku', 'content'] : ['account', 'content', 'sku']
+  for (const scope of scopes) {
+    const picked = rows.filter((row) => row.scope === scope)
+    if (picked.some((row) => inWindow(row, window))) return picked
+  }
+  return []
 }
 
 function seriesWindow(
@@ -111,13 +114,27 @@ export function platformObservation(
     if (measured == null || (isRate && row.valueType !== 'point_in_time')) return null
     return [measured]
   }
+  const relevantToField = (row: MetricSnapshot): boolean => {
+    if (isRoas) return row.paidGmvUsd != null || row.adSpendUsd != null
+    if (isRate) return row.completionRate != null || row.completedViews != null || row.completionViews != null
+    return key ? row[key] != null : false
+  }
 
-  const known = rows.filter((row) => values(row) != null)
-  const chosen = pickGrain(known, options.window, Boolean(filters.skuId))
+  const relevant = rows.filter((row) => relevantToField(row))
+  const chosen = pickGrain(relevant, options.window, Boolean(filters.skuId))
     .filter((row) => filters.field !== 'followers' || row.scope === 'account')
   const active = groupBy(chosen, entityKey).filter((rows) => rows.some((row) => inWindow(row, options.window)))
   const unavailable = (note: string) => ({ actual: null, groups: active.length, note })
   if (!active.length) return unavailable('没有平台指标快照或该口径的已知观测')
+  const chosenAccounts = new Set(chosen.filter((row) => inWindow(row, options.window)).map((row) => row.accountTrackId))
+  const mixedAccounts = [...new Set(relevant.filter((row) => inWindow(row, options.window)).map((row) => row.accountTrackId))]
+    .filter((accountId) => !chosenAccounts.has(accountId))
+  if (mixedAccounts.length > 0) return unavailable('不同账号的指标粒度不一致，不能合计')
+  if (active.some((series) => series.some((row) => inWindow(row, options.window) && values(row) === null))) {
+    return unavailable(isRate || isRoas
+      ? '部分观测缺少分子或分母（或统计口径不一致），不能按同口径合计'
+      : '部分观测缺少可用数值或币种不符，不能合计')
+  }
   if (new Set(active.map(([row]) => accounts.find((account) => account.id === row.accountTrackId)?.platform)).size > 1) {
     return unavailable('不同平台的指标口径未对齐，无法合计')
   }

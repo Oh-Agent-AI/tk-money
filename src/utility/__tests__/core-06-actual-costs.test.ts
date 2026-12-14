@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ActualCostInput, ToolSpec } from '../../shared/contracts'
-import { listActualCosts, recordActualCost, setProductionBudget } from '../db/actual-costs'
+import { hasUnreconciledProductionCost, listActualCosts, recordActualCost, setProductionBudget } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
@@ -66,6 +66,30 @@ describe('CORE-06 实际成本与预算', () => {
       expect(f.store.getMonthlySpend({ projectId: f.projectId })).toBe(0)
       setProductionBudget(f.store, { projectId: f.projectId, dailyUsd: null, monthlyUsd: null })
       expect(check(1)).toMatchObject({ allowed: false, reason: expect.stringContaining('未授权') })
+    } finally {
+      f.store.close()
+    }
+  })
+
+  it('已知非 USD 生产成本补录美元折算后解除对账锁，不重复计数', () => {
+    const f = setup()
+    try {
+      const cny = recordActualCost(f.store, {
+        ...f.base, currency: 'CNY', amount: 70, evidenceRef: 'cn-reconcile'
+      })
+      expect(cny.amountUsd).toBeNull()
+      expect(hasUnreconciledProductionCost(f.store, f.projectId)).toBe(true)
+      expect(() => recordActualCost(f.store, {
+        ...f.base, currency: 'USD', amount: 70, amountUsd: 10, evidenceRef: 'usd-extra'
+      })).toThrow(/不需要/)
+      const converted = recordActualCost(f.store, {
+        ...f.base, currency: 'CNY', amount: 70, evidenceRef: 'cn-reconcile', amountUsd: 10
+      })
+      expect(converted).toMatchObject({ id: cny.id, amount: 70, currency: 'CNY', amountUsd: 10 })
+      expect(hasUnreconciledProductionCost(f.store, f.projectId)).toBe(false)
+      expect(listActualCosts(f.store, f.projectId)).toHaveLength(1)
+      expect(f.store.getMonthlySpend({ projectId: f.projectId })).toBe(10)
+      expect(f.store.getTask(f.taskId)?.actualCostUsd).toBe(10)
     } finally {
       f.store.close()
     }

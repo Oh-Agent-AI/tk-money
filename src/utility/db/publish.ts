@@ -240,6 +240,13 @@ export function registerPublish(
        ORDER BY resolved_at DESC, created_at DESC, rowid DESC`
     )
     .all(task.id) as SqlRow[]
+  const priorPublish = store.db
+    .prepare(
+      `SELECT created_at FROM publish_records WHERE task_id = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`
+    )
+    .get(task.id) as SqlRow | undefined
+  const priorPublishedMs = priorPublish?.created_at ? Date.parse(String(priorPublish.created_at)) : null
 
   const validApproval = approvedRows
     .map(rowToApproval)
@@ -248,7 +255,9 @@ export function registerPublish(
         appr.accountTrackId === input.accountTrackId &&
         effectiveArtifactId !== null &&
         appr.artifactId === effectiveArtifactId &&
-        appr.copyHash === currentCopyHash
+        appr.copyHash === currentCopyHash &&
+        (priorPublishedMs == null ||
+          (appr.resolvedAt != null && Date.parse(appr.resolvedAt) > priorPublishedMs))
     )
 
   if (!validApproval) {

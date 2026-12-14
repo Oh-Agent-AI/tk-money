@@ -84,6 +84,27 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
     }
     // 走到这里不可能是 'invalid'，把类型收窄成 number | null
     const numOf = (v: NumericField): number | null => (v === 'invalid' ? null : v)
+    const followerValue = numOf(followersVal)
+    const completionRateValue = numOf(completionVal)
+    const completedValue = numOf(completedVal)
+    const completionViewsValue = numOf(completionViewsVal)
+    const hasCompletionCounts = completedValue != null || completionViewsValue != null
+    if (followerValue != null && valueType !== 'point_in_time') {
+      setError('粉丝是账号级时点存量：请把统计口径切换为「时点值」')
+      return
+    }
+    if (followerValue != null && (skuId || videoId.trim())) {
+      setError('粉丝是账号级存量，不能绑定 SKU 或平台内容')
+      return
+    }
+    if (completionRateValue != null && !hasCompletionCounts && valueType !== 'point_in_time') {
+      setError('直接填写的完播率须选择「时点值」口径；或同时填写完播次数和播放次数')
+      return
+    }
+    if ((completedValue == null) !== (completionViewsValue == null)) {
+      setError('完播次数与播放次数须同时填写')
+      return
+    }
     const input: RecordMetricInput = {
       projectId,
       accountTrackId: accountId,

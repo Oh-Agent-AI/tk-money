@@ -136,7 +136,12 @@ export async function probeVideo(filePath: string, formats?: string): Promise<Vi
   const videoStream = streams.find((s) => s.codec_type === 'video')
   const audioStream = streams.find((s) => s.codec_type === 'audio')
 
-  const rawDuration = Number(parsed.format?.duration ?? videoStream?.duration ?? 0)
+  // Prefer the video stream duration: container duration is stretched by a
+  // longer audio track and must not make a short clip look long enough.
+  const streamDuration = Number(videoStream?.duration ?? NaN)
+  const rawDuration = Number.isFinite(streamDuration) && streamDuration > 0
+    ? streamDuration
+    : Number(parsed.format?.duration ?? 0)
   const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration * 1000) / 1000 : 0
 
   const rawFps =
@@ -526,20 +531,23 @@ export async function concatNormalizedClips(clipPaths: string[], outMp4Path: str
 export async function verifyPackageMedia(filePath: string, image: boolean): Promise<VideoProbeMeta | null> {
   const path = resolve(filePath)
   const formats = image ? 'png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,gif' : 'mov,matroska,webm'
-  const opts = { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true }
+  const opts = { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
   const input = ['-protocol_whitelist', 'file', '-format_whitelist', formats, '-threads', '1', '-i', path]
   const result = await execFileAsync('ffmpeg', [
     '-nostdin', '-v', image ? 'error' : 'info', '-xerror', ...input, '-map', '0:v:0', '-an',
-    ...(image ? ['-frames:v', '1'] : ['-vf', 'blackdetect=d=0']),
+    ...(image ? ['-frames:v', '1'] : ['-vf', 'blackframe']),
     '-progress', 'pipe:1', '-nostats', '-f', 'null', '-'
   ], opts)
   if (!/^frame=[1-9]\d*\r?$/m.test(result.stdout)) throw new Error('媒体没有可解码画面')
   if (image) return null
 
   const video = await probeVideo(path, formats)
-  const black = [...result.stderr.matchAll(/black_duration:([0-9.]+)/g)]
-    .reduce((seconds, match) => seconds + Number(match[1]), 0)
-  if (black >= video.durationSec - Math.min(0.1, video.durationSec / 10)) {
+  const frames = [...result.stdout.matchAll(/^frame=(\d+)\r?$/gm)]
+  const totalFrames = Number(frames.at(-1)?.[1] ?? 0)
+  const blackFrames = (result.stderr.match(/\[Parsed_blackframe_\d+[^\]]*\] frame:\d+/g) ?? []).length
+  const tolerance = Math.min(0.1, video.durationSec / 10)
+  if (video.durationSec <= 0 || totalFrames <= 0 ||
+      blackFrames / totalFrames >= 1 - tolerance / video.durationSec) {
     throw new Error('成片无有效画面或接近全黑')
   }
   return video

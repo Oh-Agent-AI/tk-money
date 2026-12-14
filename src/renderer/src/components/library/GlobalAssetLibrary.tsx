@@ -815,7 +815,7 @@ export function GlobalAssetLibrary() {
                           {isMediaBroken ? '媒体预览不可用' : verMeta.label}
                         </span>
                       </div>
-                    ) : asset.kind === 'product_image' ? (
+                    ) : asset.kind === 'product_image' || asset.kind === 'image' ? (
                       <img
                         src={toMediaUrl(asset.filePath)}
                         alt={fileName}
@@ -846,6 +846,14 @@ export function GlobalAssetLibrary() {
                       <div className="flex flex-col items-center gap-1.5 text-fg-muted px-3 text-center">
                         <span className="text-[11px]">文本交付，待人工验收</span>
                       </div>
+                    ) : asset.kind === 'structured_data' ? (
+                      <div className="flex flex-col items-center gap-1.5 text-fg-muted px-3 text-center">
+                        <span className="text-[11px]">结构化数据交付</span>
+                      </div>
+                    ) : asset.kind === 'content_package' ? (
+                      <div className="flex flex-col items-center gap-1.5 text-fg-muted px-3 text-center">
+                        <span className="text-[11px]">内容包，待人工验收</span>
+                      </div>
                     ) : (
                       <div className="flex flex-col items-center gap-1.5 text-fg-muted">
                         <FolderOpen className="w-7 h-7" aria-hidden="true" />
@@ -854,7 +862,7 @@ export function GlobalAssetLibrary() {
                     )}
 
                     <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-popover/90 text-foreground border border-border inline-flex items-center gap-1">
-                      {asset.kind === 'product_image' ? (
+                      {asset.kind === 'product_image' || asset.kind === 'image' ? (
                         <ImageIcon className="w-3 h-3" aria-hidden="true" />
                       ) : asset.kind === 'raw_footage' ||
                         asset.kind === 'generated_video' ? (

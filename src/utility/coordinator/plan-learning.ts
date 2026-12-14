@@ -15,8 +15,9 @@ export function confirmedLessons(store: AdeStore, projectId: string, entries: Pr
 
 export function parsePlanLearning(summary: string, lessons: ConfirmedLesson[]): PlanLearning {
   const line = (label: string) => summary.split('\n')
-    .map((value) => value.trim())
-    .find((value) => value.startsWith(label + '：'))?.slice(label.length + 1).trim()
+    .map((value) => value.trim().replace(/^[-*•]\s+/, '').replace(/\*\*/g, ''))
+    .find((value) => value.startsWith(label + '：') || value.startsWith(label + ':'))
+    ?.slice(label.length + 1).trim()
   const references = [...new Set(line('经验引用')?.match(/\bmem_[a-f0-9]+\b/g) ?? [])]
   const hypothesis = line('待验证假设')
   const verification = line('验证方式')

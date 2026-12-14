@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
+import { bindUpstreamArtifact } from '../bot/task-selection'
 import { AdeStore } from '../db/store'
 
 function setup() {
@@ -111,6 +112,80 @@ describe('CORE-05 manual publishing', () => {
       expect(() => f.store.requestPublishApproval(f.publish.id)).toThrow(/不一致/)
     } finally {
       f.close()
+    }
+  })
+
+  it('requires a fresh approval before registering again after a completed publish task is reopened', async () => {
+    const f = setup()
+    try {
+      const asset = await f.version('可再次发布的版本')
+      f.store.reviewTask({ taskId: f.content.id, decision: 'approve' })
+      const firstApproval = f.store.requestPublishApproval(f.publish.id)
+      const approvedFirst = f.store.resolveApproval(firstApproval.id, 'approved')
+      const base = {
+        taskId: f.publish.id, accountTrackId: f.account.id, artifactId: asset.id,
+        publishedAt: approvedFirst.resolvedAt!
+      }
+      const first = f.store.registerPublish({
+        ...base, platformContentId: '111111', publishedUrl: 'https://x.com/account/status/111111',
+        evidenceRef: 'first-publish'
+      })
+      f.store.transitionTask({ taskId: f.publish.id, toStatus: 'todo' })
+      f.store.transitionTask({
+        taskId: f.publish.id, toStatus: 'needs_you', reason: '重新打开任务，等待新的发布审批'
+      })
+      expect(() => f.store.registerPublish({
+        ...base, platformContentId: '222222', publishedUrl: 'https://x.com/account/status/222222',
+        evidenceRef: 'second-publish'
+      })).toThrow(/审批/)
+      const secondApproval = f.store.requestPublishApproval(f.publish.id)
+      const approvedSecond = f.store.resolveApproval(secondApproval.id, 'approved')
+      const second = f.store.registerPublish({
+        taskId: f.publish.id, accountTrackId: f.account.id, artifactId: asset.id,
+        platformContentId: '222222', publishedUrl: 'https://x.com/account/status/222222',
+        publishedAt: approvedSecond.resolvedAt!, evidenceRef: 'second-publish'
+      })
+      expect(second.record.id).not.toBe(first.record.id)
+      expect(f.store.listPublishRecords(f.projectId)).toHaveLength(2)
+    } finally {
+      f.close()
+    }
+  })
+
+  it('accepts an accepted content package behind an intermediate compliance task', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ade-core-05-chain-'))
+    const store = new AdeStore(':memory:')
+    try {
+      const projectId = store.createProject({ name: '标准计划链', category: '推广' }).id
+      const account = store.createAccountTrack({
+        projectId, name: '运营号', platform: 'x', accountKind: 'x_profile', stage: 'warmup'
+      })
+      const content = store.createTask({
+        projectId, title: '内容', taskType: 'general', agentRole: 'creative', accountTrackId: account.id
+      })
+      const compliance = store.createTask({
+        projectId, title: '合规复核', taskType: 'compliance', agentRole: 'compliance',
+        parentTaskId: content.id, accountTrackId: account.id
+      })
+      const publish = store.createTask({
+        projectId, title: '发布', taskType: 'publish', agentRole: 'channel_x',
+        parentTaskId: compliance.id, accountTrackId: account.id
+      })
+      const asset = await assembleContentPackage(store, dir, {
+        taskId: content.id, type: 'text', body: '标准链内容', assetIds: []
+      })
+      store.reviewTask({ taskId: content.id, decision: 'approve' })
+      store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(compliance.id)
+      bindUpstreamArtifact(store, store.getTask(publish.id)!)
+      expect(store.getTask(publish.id)?.targetArtifactId).toBe(asset.id)
+      const approval = store.requestPublishApproval(publish.id)
+      expect(approval.artifactId).toBe(asset.id)
+      expect(JSON.parse(approval.payloadJson!)).toMatchObject({
+        packageBinding: { body: '标准链内容', version: asset.versionNo }
+      })
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

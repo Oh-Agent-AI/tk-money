@@ -369,9 +369,6 @@ export function adjustPromotionModelItems(
   warnings: string[],
   accounts: ReadonlyMap<string, AccountTrack>
 ): PlanPreviewItem[] {
-  const xDrafts = new Set(items.filter((item) => item.taskType === 'publish' && item.accountTrackId &&
-    accounts.get(item.accountTrackId)?.platform === 'x' && item.dependsOnKey)
-    .map((item) => JSON.stringify([item.dependsOnKey, item.accountTrackId])))
   const kept: PlanPreviewItem[] = []
   for (const item of items) {
     if (looksLikeCommerceTemplate(item)) {
@@ -386,7 +383,11 @@ export function adjustPromotionModelItems(
       next = { ...next, skuId: null, skuCode: null }
     }
     const defaultExecution = executionForPlanItem(next, false)
-    const execution = defaultExecution.executorId === 'generic_agent' && xDrafts.has(JSON.stringify([next.key, next.accountTrackId]))
+    const xContentDraft = Boolean(next.accountTrackId) &&
+      (next.taskType === 'general' || next.taskType === 'content') &&
+      (next.agentRole === 'coordinator' || next.agentRole === 'creative') &&
+      accounts.get(next.accountTrackId!)?.platform === 'x'
+    const execution = defaultExecution.executorId === 'generic_agent' && xContentDraft
       ? genericTextPackageExecution(next.skills, promotionAcceptanceCriteria(next.taskType))
       : defaultExecution
     if (VIDEO_EXECUTOR_ROLES.has(next.agentRole) && execution.executorId === 'generic_agent') {

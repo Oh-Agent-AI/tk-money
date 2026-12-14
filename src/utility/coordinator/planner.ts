@@ -979,7 +979,10 @@ export async function previewPlanWithRuntime(
       cliRes.data.summary.trim()
     ].join('\n')
 
-    const learning = useLearning ? parsePlanLearning(cliRes.data.summary, lessons) : undefined
+    const claimsLearning = /(?:经验引用|待验证假设|验证方式)\s*[：:]/.test(cliRes.data.summary)
+    const learning = useLearning || (claimsLearning && lessons.length > 0)
+      ? parsePlanLearning(cliRes.data.summary, lessons)
+      : undefined
     const cliPreview: PlanPreview = {
       previewToken: cliPreviewToken,
       projectId,

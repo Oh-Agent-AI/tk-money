@@ -28,8 +28,10 @@ export function assertPublishAccount(task: Task, account: AccountTrack): void {
 
 export function getPackagePublishBinding(store: AdeStore, task: Task, asset: Asset, account: AccountTrack) {
   const producer = asset.taskId ? store.getTask(asset.taskId) : null
+  // The publish task may sit behind compliance/review tasks; the accepted package
+  // just has to come from a done task in this project bound to this artifact.
   if (!producer || producer.projectId !== task.projectId || producer.status !== 'done' ||
-      producer.targetArtifactId !== asset.id || (task.parentTaskId && task.parentTaskId !== producer.id)) {
+      producer.targetArtifactId !== asset.id) {
     throw new Error('发布必须绑定当前已人工验收的内容包版本')
   }
   if (producer.accountTrackId && producer.accountTrackId !== account.id) {
@@ -59,9 +61,13 @@ export function getPackagePublishBinding(store: AdeStore, task: Task, asset: Ass
     version: asset.versionNo,
     fileHash: asset.sha256,
     contentHash: manifest.contentHash,
+    type: manifest.type,
+    title: manifest.title,
     body: manifest.body,
     destinationUrl: manifest.destinationUrl ?? null,
-    hashtags: manifest.hashtags
+    hashtags: manifest.hashtags,
+    media: manifest.media,
+    videoRequirements: manifest.videoRequirements ?? null
   }
 }
 

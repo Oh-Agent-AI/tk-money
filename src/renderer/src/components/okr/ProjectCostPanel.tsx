@@ -71,6 +71,7 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         category, source: 'manual', provider: value('provider'), model: value('model') || undefined,
         amount: value('amount') ? Number(value('amount')) : null,
         currency: value('currency') || undefined, minutes: value('minutes') ? Number(value('minutes')) : undefined,
+        amountUsd: value('amountUsd') ? Number(value('amountUsd')) : undefined,
         occurredAt: new Date(value('occurred')).toISOString(),
         evidenceRef: value('evidence'), reason: value('reason') || undefined
       })
@@ -121,6 +122,7 @@ export function ProjectCostPanel({ project }: { project: Project }) {
               <>
                 <label>金额<input className={field} name="amount" type="number" min={0} step="any" placeholder="未知时留空" /></label>
                 <label>币种代码<input className={field} name="currency" maxLength={3} placeholder="USD、CNY" /></label>
+                <label>美元折算（补录非 USD 凭证时填）<input className={field} name="amountUsd" type="number" min={0} step="any" placeholder="CNY 等凭证用于预算时填写" /></label>
                 <label>模型（可选）<input className={field} name="model" maxLength={120} /></label>
               </>
             )}
@@ -148,7 +150,10 @@ export function ProjectCostPanel({ project }: { project: Project }) {
               <li key={entry.id} className="border-t border-border pt-2">
                 <p>{categoryLabels[entry.category]} · {entry.provider} · {
                   entry.minutes != null ? `${entry.minutes} 分钟` :
-                    entry.amount == null ? '金额待对账' : `${entry.amount} ${entry.currency}`
+                    entry.amount == null ? '金额待对账' : `${entry.amount} ${entry.currency}${
+                      entry.currency && entry.currency !== 'USD'
+                        ? entry.amountUsd == null ? '（未折算 USD）' : `（折合 ${entry.amountUsd} USD）`
+                        : ''}`
                 }</p>
                 <p className="break-all text-fg-subtle">{new Date(entry.occurredAt).toLocaleString()} · {entry.evidenceRef ?? '历史来源未知'}</p>
               </li>

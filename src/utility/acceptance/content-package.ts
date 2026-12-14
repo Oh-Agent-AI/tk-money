@@ -40,7 +40,11 @@ function contentHash(payload: Omit<ContentPackageManifest, 'contentHash'>): stri
 export function buildContentPackage(input: Omit<ContentPackageManifest, 'schemaVersion' | 'contentHash'>): ContentPackageManifest {
   const payload = payloadSchema.parse({ schemaVersion: 1, ...input })
   validateContentPackageShape(payload)
-  return { ...payload, contentHash: contentHash(payload) }
+  const manifest = { ...payload, contentHash: contentHash(payload) }
+  if (Buffer.byteLength(JSON.stringify(manifest) + '\n', 'utf8') > 1024 * 1024) {
+    throw new Error('内容包超过 1 MiB')
+  }
+  return manifest
 }
 
 export function buildTextContentPackage(title: string, body: string): ContentPackageManifest {

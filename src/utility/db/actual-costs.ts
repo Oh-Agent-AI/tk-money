@@ -16,6 +16,7 @@ const receiptSchema = z.object({
   evidenceRef: z.string().trim().min(1).max(500),
   amount: z.number().finite().nonnegative().nullable(),
   currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
+  amountUsd: z.number().finite().nonnegative().optional(),
   minutes: z.number().finite().positive().optional(),
   reason: z.string().trim().max(500).optional()
 }).strict()
@@ -41,19 +42,26 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
   const occurredAt = new Date(input.occurredAt).toISOString()
   if (Date.parse(occurredAt) > Date.now()) throw new Error('凭证时间不能晚于当前时间')
   if (input.category === 'human_time') {
-    if (!input.minutes || !input.reason || input.amount != null || input.currency) {
+    if (!input.minutes || !input.reason || input.amount != null || input.currency || input.amountUsd != null) {
       throw new Error('人工耗时须记录分钟与原因，不填写金额')
     }
   } else {
     if (input.minutes || (input.amount != null && !input.currency) || (input.amount == null && !input.reason)) {
       throw new Error('已知金额须填写币种；金额未知须说明原因')
     }
+    if (input.amountUsd != null) {
+      if (input.amount == null) throw new Error('金额未知时不能填写美元折算')
+      if (!input.currency) throw new Error('填写美元折算须同时填写币种')
+      if (input.currency === 'USD') throw new Error('USD 凭证不需要另填美元折算')
+    }
     if (input.currency) {
       // Intl validates format; supportedValuesOf prevents accidentally treating an invented label as a currency.
       if (!Intl.supportedValuesOf('currency').includes(input.currency)) throw new Error('币种代码不受支持')
     }
   }
-  const amountUsd = input.currency === 'USD' ? input.amount : null
+  const amountUsd = input.currency === 'USD'
+    ? input.amount
+    : input.amount == null ? null : (input.amountUsd ?? null)
 
   return withTransaction(store, () => {
     const existing = store.db.prepare(
@@ -63,11 +71,15 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
     const sameReceipt = prior && prior.taskId === (input.taskId ?? null) &&
       prior.taskRunId === (input.runId ?? null) && prior.occurredAt === occurredAt &&
       prior.model === (input.model ?? '')
-    const reconcile = sameReceipt && prior.amount == null && input.amount != null &&
-      (prior.currency == null || prior.currency === input.currency) && input.category !== 'human_time'
+    const fillUnknown = Boolean(sameReceipt) && prior?.amount == null && input.amount != null &&
+      (prior?.currency == null || prior?.currency === input.currency) && input.category !== 'human_time'
+    const convertKnown = Boolean(sameReceipt) && prior?.amount != null && prior.amount === input.amount &&
+      prior.currency === input.currency && prior.currency !== 'USD' && prior.amountUsd == null &&
+      input.amountUsd != null && input.category !== 'human_time'
+    const reconcile = fillUnknown || convertKnown
     if (prior && !reconcile) {
       if (sameReceipt && prior.amount === input.amount && prior.currency === (input.currency ?? null) &&
-          prior.minutes === (input.minutes ?? null)) return prior
+          prior.minutes === (input.minutes ?? null) && (prior.amountUsd ?? null) === (amountUsd ?? null)) return prior
       throw new Error('该供应商凭证已存在且内容不一致，请核对原记录')
     }
     const id = prior?.id ?? newId('cost')

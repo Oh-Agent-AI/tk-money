@@ -38,6 +38,16 @@ export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolea
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  // A required structured delivery is a hard contract: a manually assembled
+  // content package must not silently replace it.
+  if (requiresStructuredDelivery(task)) {
+    const target = linked.find((asset) => asset.id === task.targetArtifactId)
+    if (target?.kind !== 'structured_data' || target.taskId !== task.id ||
+        linked.some((asset) => asset.kind === 'structured_data' && asset.versionNo > target.versionNo)) {
+      throw new Error('无法验收：任务必须绑定自己生成的最新结构化交付')
+    }
+    return [target]
+  }
   if (requiresContentPackage(store, task)) {
     const target = linked.find((asset) => asset.id === task.targetArtifactId)
     if (target?.kind !== 'content_package' || target.taskId !== task.id) {
@@ -46,14 +56,6 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
     if (linked.some((asset) => asset.kind === 'content_package' && asset.taskId === task.id &&
       asset.versionNo > target.versionNo)) {
       throw new Error('无法验收旧版内容包')
-    }
-    return [target]
-  }
-  if (requiresStructuredDelivery(task)) {
-    const target = linked.find((asset) => asset.id === task.targetArtifactId)
-    if (target?.kind !== 'structured_data' || target.taskId !== task.id ||
-        linked.some((asset) => asset.kind === 'structured_data' && asset.versionNo > target.versionNo)) {
-      throw new Error('无法验收：任务必须绑定自己生成的最新结构化交付')
     }
     return [target]
   }

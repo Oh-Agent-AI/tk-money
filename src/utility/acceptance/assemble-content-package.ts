@@ -36,6 +36,9 @@ function editableTask(store: AdeStore, taskId: string): Task {
 export async function assembleContentPackage(store: AdeStore, dataDir: string, raw: unknown): Promise<Asset> {
   const input = inputSchema.parse(raw)
   const task = editableTask(store, input.taskId)
+  if (task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'structured_data')) {
+    throw new Error('该任务要求结构化数据交付，不能用手工内容包替代')
+  }
   const media = input.assetIds.map((id) => {
     const asset = store.getAsset(id)
     const matches = input.type === 'image_post'

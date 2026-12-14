@@ -998,6 +998,8 @@ export interface ActualCostInput {
   evidenceRef: string
   amount: number | null
   currency?: string
+  /** 非 USD 凭证的美元折算；只在补录已知币种凭证的预算口径时填写 */
+  amountUsd?: number
   minutes?: number
   reason?: string
 }

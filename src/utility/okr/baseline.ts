@@ -1,4 +1,4 @@
-import type { AccountTrack, KrMetricSpec } from '../../shared/contracts'
+import type { AccountTrack, KrMetricSpec, MetricSnapshot } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { platformObservation } from './platform-observations'
 
@@ -25,6 +25,27 @@ interface PlatformBaselineSpec {
   scale?: number
 }
 
+function dayBefore(date: string): string | null {
+  const parse = new Date(`${date}T00:00:00.000Z`)
+  if (!Number.isFinite(parse.valueOf())) return null
+  parse.setUTCDate(parse.getUTCDate() - 1)
+  return parse.toISOString().slice(0, 10)
+}
+
+function hasField(row: MetricSnapshot, field: PlatformBaselineSpec['field']): boolean {
+  switch (field) {
+    case 'followers': return row.followers != null
+    case 'views': return row.views != null
+    case 'completion_rate':
+      return row.completionRate != null || row.completedViews != null || row.completionViews != null
+    case 'clicks': return row.clicks != null
+    case 'organic_gmv_usd': return row.organicGmvUsd != null
+    case 'paid_gmv_usd': return row.paidGmvUsd != null
+    case 'ad_spend_usd': return row.adSpendUsd != null
+    default: return false
+  }
+}
+
 /** 周期开始前的同口径聚合值；带 scale 的比率指标换算成与 KR 目标相同的单位 */
 export function platformBaseline(
   store: AdeStore,
@@ -33,9 +54,30 @@ export function platformBaseline(
   spec: PlatformBaselineSpec,
   beforeDate: string
 ): number | null {
+  const accountIds = accountIdsOf(store, projectId, accounts)
+  if (spec.aggregate === 'daily_avg') {
+    // 基线要按与 KR 打分相同的窗口天数折算；历史点只看有该指标的观测。
+    const rows = store.listMetricSnapshots({
+      accountTrackId: spec.accountTrackId ?? null,
+      accountTrackIds: spec.accountTrackId ? null : accountIds,
+      skuId: spec.skuId ?? null,
+      beforeDate
+    }).filter((row) => hasField(row, spec.field))
+    const earliest = rows.reduce<string | null>((min, row) => {
+      const start = row.periodStart ?? row.observedDate
+      return min == null || start < min ? start : min
+    }, null)
+    const end = dayBefore(beforeDate)
+    if (!earliest || !end || end < earliest) return null
+    const { actual } = platformObservation(store, projectId, spec, {
+      accountIds,
+      window: { start: earliest, end }
+    })
+    return actual == null ? null : round(actual * (spec.scale ?? 1), 4)
+  }
   const { actual } = platformObservation(store, projectId, spec, {
     beforeDate,
-    accountIds: accountIdsOf(store, projectId, accounts)
+    accountIds
   })
   return actual == null ? null : round(actual * (spec.scale ?? 1), 4)
 }

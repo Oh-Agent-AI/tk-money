@@ -9,6 +9,7 @@ import type {
 import { newId } from '../db/store-shared'
 import { AdeStore } from '../db/store'
 import { buildOkrDraft } from '../okr/draft'
+import { platformBaseline } from '../okr/baseline'
 import { computeMetric } from '../okr/metrics'
 import { createObjectiveFromDraft, createOkrRuntime } from '../okr/service'
 import { scoreKeyResult, scoreObjective } from '../okr/scoring'
@@ -355,6 +356,27 @@ describe('computeMetric 五种口径', () => {
     }
   })
 
+  it('daily_avg baseline uses the same observed window divisor as scoring', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId, accountId } = setupProject(store)
+      snap(store, accountId, null, null, D0, { organicGmvUsd: 100 })
+      snap(store, accountId, null, null, D2, { organicGmvUsd: 300 })
+      const account = store.getAccountTrack(accountId)!
+      const baseline = platformBaseline(
+        store,
+        projectId,
+        [account],
+        { field: 'organic_gmv_usd', aggregate: 'daily_avg' },
+        D3
+      )
+      // D0..D2 = 3 days (D3 is the cycle start, excluded as beforeDate)
+      expect(baseline).toBe(100)
+    } finally {
+      store.close()
+    }
+  })
+
   it('platform_metric roas：Σ 最新付费 GMV ÷ Σ 最新花费，花费 0 视为无数据', () => {
     const store = new AdeStore(':memory:')
     try {
@@ -436,6 +458,8 @@ describe('computeMetric 五种口径', () => {
       store.recordCost({ projectId, taskId: t1.id, provider: 'x', model: 'y', amountUsd: 0.5 })
       store.recordCost({ projectId, taskId: t3.id, provider: 'x', model: 'y', amountUsd: 3.0 })
       store.recordCost({ projectId, taskId: t4.id, provider: 'x', model: 'y', amountUsd: 9.0 })
+      const unfinished = creativeContent(6)
+      store.recordCost({ projectId, taskId: unfinished.id, provider: 'x', model: 'y', amountUsd: 5.0 })
       // 成本时间落到窗口内的指定日期
       store.db.prepare('UPDATE cost_entries SET created_at = ?').run(iso(D2))
 

@@ -74,6 +74,67 @@ describe('CORE-06 经营指标', () => {
     }
   })
 
+  it('rejects scope/口径 combinations that would be silently ignored, and exposes SKU grains when no account total exists', () => {
+    const { store, projectId, accountTrackId } = fixture()
+    try {
+      const sku = store.createSku({ projectId, code: 'SKU-1', name: '组合' })
+      expect(() => store.insertMetricSnapshot({
+        accountTrackId, followers: 100, valueType: 'cumulative'
+      })).toThrow(/时点值/)
+      expect(() => store.insertMetricSnapshot({
+        accountTrackId, skuId: sku.id, followers: 100
+      })).toThrow(/账号级/)
+      expect(() => store.insertMetricSnapshot({
+        accountTrackId, completionRate: 0.3, valueType: 'cumulative'
+      })).toThrow(/完播率/)
+      expect(() => store.insertMetricSnapshot({
+        accountTrackId, completedViews: 10, valueType: 'period_total',
+        periodStart: day(2), periodEnd: day(2)
+      })).toThrow(/同时填写/)
+
+      store.insertMetricSnapshot({
+        accountTrackId, skuId: sku.id, capturedAt: at(2), observedDate: day(2), views: 120
+      })
+      expect(platformObservation(store, projectId, { field: 'views' }, { window }).actual).toBe(120)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps ROAS unknown when a row has paid GMV but no ad spend instead of silently dropping it', () => {
+    const { store, projectId, accountTrackId } = fixture()
+    try {
+      store.insertMetricSnapshot({
+        accountTrackId, capturedAt: at(2), observedDate: day(2), paidGmvUsd: 100
+      })
+      const result = platformObservation(store, projectId, { field: 'paid_gmv_usd', aggregate: 'roas' }, { window })
+      expect(result.actual).toBeNull()
+      expect(result.note).toContain('缺少分子或分母')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('does not mix account totals and content rows across accounts', () => {
+    const { store, projectId, accountTrackId } = fixture()
+    try {
+      const second = store.createAccountTrack({
+        projectId, name: '第二账号', platform: 'x', accountKind: 'x_profile', stage: 'warmup'
+      })
+      store.insertMetricSnapshot({
+        accountTrackId, capturedAt: at(2), observedDate: day(2), views: 100
+      })
+      store.insertMetricSnapshot({
+        accountTrackId: second.id, capturedAt: at(2), observedDate: day(2), platformVideoId: 'v-1', views: 50
+      })
+      const result = platformObservation(store, projectId, { field: 'views' }, { window })
+      expect(result.actual).toBeNull()
+      expect(result.note).toContain('粒度不一致')
+    } finally {
+      store.close()
+    }
+  })
+
   it('升级历史库时保留非零观测、将历史默认零标为未知并保存备份', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ade-metric-v18-'))
     const dbPath = join(dir, 'ade.sqlite')
@@ -97,12 +158,19 @@ describe('CORE-06 经营指标', () => {
       `)
       store.db.prepare('INSERT INTO metric_snapshots (id, account_track_id, views, captured_at) VALUES (?, ?, ?, ?)')
         .run('legacy', account.id, 20, at(2))
+      store.db.prepare(
+        'INSERT INTO metric_snapshots (id, account_track_id, platform_video_id, followers, views, captured_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run('legacy-video', account.id, 'vid-1', 30, 5, at(2))
       store.close()
       const reopened = new AdeStore(dbPath)
       try {
         expect(existsSync(dbPath + '.before-metrics-v18.sqlite')).toBe(true)
-        expect(reopened.listMetricSnapshots({ accountTrackId: account.id })[0]).toMatchObject({
+        const rows = reopened.listMetricSnapshots({ accountTrackId: account.id })
+        expect(rows.find((row) => row.id === 'legacy')).toMatchObject({
           id: 'legacy', source: 'legacy_unknown', views: 20, clicks: null, completionRate: null
+        })
+        expect(rows.find((row) => row.id === 'legacy-followers-legacy-video')).toMatchObject({
+          scope: 'account', followers: 30, views: null, platformVideoId: null, currency: null
         })
       } finally {
         reopened.close()

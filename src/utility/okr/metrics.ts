@@ -63,8 +63,16 @@ function computeCostPerOutput(
   )
 
   // 成本：窗口内的 cost_entries，按关联任务的口径过滤（成本记录挂在任务上）
-  const costConds = ['ce.project_id = ?', "ce.category = 'production'", 'substr(COALESCE(ce.occurred_at, ce.created_at), 1, 10) BETWEEN ? AND ?']
-  const costParams: Array<string | number> = [kr.projectId, window.start, window.end]
+  const costConds = [
+    'ce.project_id = ?',
+    "ce.category = 'production'",
+    'substr(COALESCE(ce.occurred_at, ce.created_at), 1, 10) BETWEEN ? AND ?',
+    "t.status = 'done'",
+    'substr(COALESCE(t.completed_at, t.updated_at), 1, 10) BETWEEN ? AND ?'
+  ]
+  const costParams: Array<string | number> = [
+    kr.projectId, window.start, window.end, window.start, window.end
+  ]
   if (spec.agentRole) {
     costConds.push('t.agent_role = ?')
     costParams.push(spec.agentRole)

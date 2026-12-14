@@ -324,6 +324,16 @@ export function updateProjectMemoryContent(
   store.db
     .prepare('UPDATE project_memory SET content = ? WHERE id = ?')
     .run(normalized, id)
+  store.recordActivity({
+    projectId: existing.projectId,
+    actor: 'user',
+    action: 'memory.update',
+    eventType: 'project_memory_updated',
+    decision: 'allowed',
+    reason: '人工修改项目记忆',
+    before: { id: existing.id, content: existing.content, source: existing.source },
+    after: { id: existing.id, content: normalized, source: existing.source }
+  })
   return getProjectMemory(store, id)!
 }
 
