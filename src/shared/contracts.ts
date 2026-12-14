@@ -427,6 +427,16 @@ export interface CreateSkuInput {
 
 export type ContentPackageType = 'text' | 'image_post' | 'short_video'
 
+export interface ContentPackageInput {
+  taskId: string
+  type: ContentPackageType
+  body: string
+  assetIds: string[]
+  destinationUrl?: string
+  hashtags?: string[]
+  videoRequirements?: { width: number; height: number; minDurationMs: number; maxDurationMs: number }
+}
+
 export interface ContentPackageManifest {
   schemaVersion: 1
   type: ContentPackageType
@@ -434,6 +444,7 @@ export interface ContentPackageManifest {
   body: string
   destinationUrl?: string
   hashtags: string[]
+  videoRequirements?: ContentPackageInput['videoRequirements']
   media: Array<{ assetId: string; version: number; sha256: string }>
   contentHash: string
 }

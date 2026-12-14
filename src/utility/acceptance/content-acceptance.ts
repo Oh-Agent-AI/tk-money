@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readStructuredDelivery } from './structured-data'
 import { readContentPackage } from './content-package'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
@@ -44,7 +45,7 @@ function technicalProbeFailed(asset: Asset): boolean {
  * Acceptance is synchronous (SQLite transitions call it), so hash the file in
  * chunks here instead of loading a whole video into memory.
  */
-function fileSha256Sync(filePath: string): string {
+export function fileSha256Sync(filePath: string): string {
   const hash = createHash('sha256')
   const fd = openSync(filePath, 'r')
   try {
@@ -65,7 +66,11 @@ function fileSha256Sync(filePath: string): string {
  * Null means the technical evidence is sufficient for a human accept / publish bind.
  * Video requires a successful probe (positive duration, verified). File existence is not enough.
  */
-export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: Asset): string | null {
+export function deliveryRejectionReason(
+  task: Pick<Task, 'projectId'>,
+  asset: Asset,
+  resolveAsset?: (id: string) => Asset | null
+): string | null {
   if (asset.projectId !== task.projectId) {
     return `产物 ${asset.id} 属于其他项目，不能验收或发布`
   }
@@ -102,10 +107,34 @@ export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: As
   if (!recordedSha256 || recordedSha256 !== actualSha256) {
     return `产物 ${asset.id} 源文件哈希与登记不一致（文件可能已被改动或替换），不能作为合格交付`
   }
+  if (asset.kind === 'structured_data') {
+    try {
+      readStructuredDelivery(asset.filePath)
+    } catch (error) {
+      return `结构化交付无法验收：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
   if (asset.kind === 'content_package') {
     try {
       const manifest = readContentPackage(asset)
-      if (manifest.type !== 'text') return '图文或短视频内容包尚未接入媒体核验'
+      if (manifest.media.length > 0) {
+        const proof = JSON.parse(asset.metadataJson) as { decodedContentHash?: string }
+        if (proof.decodedContentHash !== manifest.contentHash || !resolveAsset) {
+          return '内容包缺少宿主媒体解码证据'
+        }
+        for (const ref of manifest.media) {
+          const media = resolveAsset(ref.assetId)
+          const allowedKind = manifest.type === 'image_post'
+            ? media?.kind === 'image' || media?.kind === 'product_image'
+            : media?.kind === 'generated_video'
+          if (!media || !allowedKind || media.versionNo !== ref.version ||
+              media.sha256.trim().toLowerCase() !== ref.sha256) {
+            return '内容包媒体归属、类型或版本已变化'
+          }
+          const issue = deliveryRejectionReason(task, media)
+          if (issue) return issue
+        }
+      }
     } catch (error) {
       return `内容包无法验收：${error instanceof Error ? error.message : String(error)}`
     }

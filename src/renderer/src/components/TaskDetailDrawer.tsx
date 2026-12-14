@@ -20,6 +20,7 @@ import { ArtifactCard, ArtifactEmptyState } from '@renderer/components/task-card
 import { FeedbackBanner } from '@renderer/components/task-card/FeedbackBanner'
 import { BasicInfoEditor } from '@renderer/components/task-card/BasicInfoEditor'
 import { RunHistoryList } from '@renderer/components/task-card/RunHistoryList'
+import { ContentPackageEditor } from '@renderer/components/task-card/ContentPackageEditor'
 import { ArtifactVersionList } from '@renderer/components/task-card/ArtifactVersionList'
 import { PublishPanel } from '@renderer/components/task-card/PublishPanel'
 import { ActivityHistory } from '@renderer/components/task-card/ActivityHistory'
@@ -73,7 +74,8 @@ export function TaskDetailDrawer() {
     settingsOpen,
     setPrimaryView,
     selectBenchmark,
-    loadTaskRuns
+    loadTaskRuns,
+    loadProjectData
   } = useAdeStore()
 
   const task = useMemo(
@@ -330,6 +332,11 @@ export function TaskDetailDrawer() {
               />
             ) : (
               <ArtifactEmptyState onOpenStudio={() => handleOpenInStudio()} />
+            )}
+            {!hasActiveRun && ['general', 'content'].includes(task.taskType) &&
+              ['todo', 'needs_you', 'review'].includes(task.status) && (
+              <ContentPackageEditor key={task.id} task={task} assets={assets}
+                onSaved={() => loadProjectData(task.projectId)} />
             )}
           </section>
 

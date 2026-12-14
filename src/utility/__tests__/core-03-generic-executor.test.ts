@@ -478,6 +478,39 @@ describe('CORE-03 explicit execution and generic agent', () => {
     }
   })
 
+  it('validates structured delivery rows and preserves unknown values until human review', async () => {
+    const { store, dataDir, guardrails } = setup()
+    try {
+      const projectId = store.createProject({ name: '结构化证据', category: '栏目' }).id
+      const execution = {
+        ...genericDocumentExecution([]),
+        expectedOutputs: [{ key: 'metrics', kind: 'structured_data' as const, required: true, acceptanceCriteria: [] }]
+      }
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const task = store.createTask({
+        title: '已记录的表现', projectId, taskType: 'general', agentRole: 'coordinator', execution
+      })
+      const base = { store, dataDir, guardrails, taskId: task.id }
+      const failed = await runTaskExecutor({ ...base, cliRunnerOverride: textRunner('{"rows":[{}]}') })
+      expect(failed.run.status).toBe('failed')
+      expect(store.listTaskArtifacts(task.id)).toEqual([])
+      store.transitionTask({ taskId: task.id, toStatus: 'todo' })
+      const delivered = await runTaskExecutor({
+        ...base,
+        cliRunnerOverride: textRunner(JSON.stringify({
+          schemaVersion: 1, source: '人工导出', scope: '测试期日级汇总', rows: [{ views: 0, clicks: null }]
+        }))
+      })
+      expect(delivered.task.status).toBe('review')
+      const asset = store.listTaskArtifacts(task.id)[0]
+      expect(asset.kind).toBe('structured_data')
+      expect(JSON.parse(readFileSync(asset.filePath, 'utf8')).rows).toEqual([{ views: 0, clicks: null }])
+      expect(store.reviewTask({ taskId: task.id, decision: 'approve' }).status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+
   it('accepts a content generic document and still requires a verified video for video content', async () => {
     const { store, guardrails, dataDir } = setup()
     try {

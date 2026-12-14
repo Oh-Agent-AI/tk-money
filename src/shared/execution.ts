@@ -25,7 +25,7 @@ const OUTPUT_KINDS = new Set<OutputKind>([
   'content_package'
 ])
 
-const GENERIC_OUTPUT_KINDS = new Set<OutputKind>(['document', 'text', 'content_package'])
+const GENERIC_OUTPUT_KINDS = new Set<OutputKind>(['document', 'text', 'content_package', 'structured_data'])
 
 const CHANNEL_ROLES = new Set<AgentRole>([
   'channel_tiktok',
@@ -305,10 +305,10 @@ export function classifyExecution(input: {
   }
   if (execution.executorId === 'generic_agent') {
     const required = execution.expectedOutputs.filter((output) => output.required)
-    if (required.length > 1 && required.some((output) => output.kind === 'content_package')) {
+    if (required.length > 1 && required.some((output) => output.kind === 'content_package' || output.kind === 'structured_data')) {
       return {
         kind: 'blocked',
-        reason: '当前通用执行器一次只能生成一个必需的内容包，不能同时满足多个必需输出。',
+        reason: '当前通用执行器一次只能生成一个必需的内容包或结构化交付。',
         execution
       }
     }
@@ -319,7 +319,7 @@ export function classifyExecution(input: {
       const kinds = missing.map((output) => output.kind).join('、')
       return {
         kind: 'blocked',
-        reason: `没有匹配的执行能力：必需输出 ${kinds}。通用执行器只能交付文本、文档或纯文本内容包，不会改走视频复刻或商品挂车。`,
+        reason: `没有匹配的执行能力：必需输出 ${kinds}。通用执行器只能交付文本、文档、结构化数据或纯文本内容包，不会改走视频复刻或商品挂车。`,
         execution
       }
     }

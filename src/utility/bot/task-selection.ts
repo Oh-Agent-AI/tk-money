@@ -90,7 +90,7 @@ export function bindUpstreamArtifact(store: AdeStore, gate: Task): void {
   if (!parent.targetArtifactId) return
   const asset = store.getAsset(parent.targetArtifactId)
   if (!asset || asset.projectId !== gate.projectId) return
-  if (deliveryRejectionReason(gate, asset)) return
+  if (deliveryRejectionReason(gate, asset, (id) => store.getAsset(id))) return
   const newer = asset.taskId
     ? store
         .listTaskArtifacts(asset.taskId)

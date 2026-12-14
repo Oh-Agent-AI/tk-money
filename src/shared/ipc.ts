@@ -52,6 +52,8 @@ import type {
   RegisterPublishInput,
   Retrospective,
   ReviewTaskInput,
+  ContentPackageInput,
+  ContentPackageManifest,
   RunReplicationInput,
   RuntimeBinding,
   RuntimeInfo,
@@ -97,6 +99,8 @@ export const IPC_CHANNELS = {
   TASKS_UPDATE_STATUS: 'ade:tasks:updateStatus',
   TASKS_TRANSITION: 'ade:tasks:transition',
   TASKS_REVIEW: 'ade:tasks:review',
+  TASKS_ASSEMBLE_CONTENT_PACKAGE: 'ade:tasks:assembleContentPackage',
+  TASKS_READ_CONTENT_PACKAGE: 'ade:tasks:readContentPackage',
   TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
   TASKS_CANCEL_RUN: 'ade:tasks:cancelRun',
   TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
@@ -260,6 +264,8 @@ export interface AdeRendererApi {
     updateStatus(taskId: string, status: TaskStatus, summary?: string): Promise<Task>
     transition(input: TransitionTaskInput): Promise<Task>
     review(input: ReviewTaskInput): Promise<Task>
+    assembleContentPackage(input: ContentPackageInput): Promise<Asset>
+    readContentPackage(assetId: string): Promise<ContentPackageManifest>
     runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<{ task: Task; run: AgentRun }>
     cancelRun(runId: string): Promise<{ cancelled: boolean; run: AgentRun | null }>
     getRunLog(runId: string): Promise<{ runId: string; log: string; logPath: string | null }>

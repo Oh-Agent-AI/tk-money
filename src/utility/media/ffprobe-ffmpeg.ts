@@ -97,7 +97,7 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   })
 }
 
-export async function probeVideo(filePath: string): Promise<VideoProbeMeta> {
+export async function probeVideo(filePath: string, formats?: string): Promise<VideoProbeMeta> {
   if (!existsSync(filePath)) {
     throw new Error(`Video file not found: ${filePath}`)
   }
@@ -106,7 +106,8 @@ export async function probeVideo(filePath: string): Promise<VideoProbeMeta> {
   try {
     const res = await execFileAsync(
       'ffprobe',
-      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      ['-v', 'error', ...(formats ? ['-protocol_whitelist', 'file', '-format_whitelist', formats] : []),
+        '-print_format', 'json', '-show_format', '-show_streams', filePath],
       {
         timeout: 30_000,
         maxBuffer: 4 * 1024 * 1024,
@@ -519,4 +520,27 @@ export async function concatNormalizedClips(clipPaths: string[], outMp4Path: str
       }
     }
   }
+}
+
+/** Bounded decode for local content packages. Never open playlists or network sources. */
+export async function verifyPackageMedia(filePath: string, image: boolean): Promise<VideoProbeMeta | null> {
+  const path = resolve(filePath)
+  const formats = image ? 'png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,gif' : 'mov,matroska,webm'
+  const opts = { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true }
+  const input = ['-protocol_whitelist', 'file', '-format_whitelist', formats, '-threads', '1', '-i', path]
+  const result = await execFileAsync('ffmpeg', [
+    '-nostdin', '-v', image ? 'error' : 'info', '-xerror', ...input, '-map', '0:v:0', '-an',
+    ...(image ? ['-frames:v', '1'] : ['-vf', 'blackdetect=d=0']),
+    '-progress', 'pipe:1', '-nostats', '-f', 'null', '-'
+  ], opts)
+  if (!/^frame=[1-9]\d*\r?$/m.test(result.stdout)) throw new Error('媒体没有可解码画面')
+  if (image) return null
+
+  const video = await probeVideo(path, formats)
+  const black = [...result.stderr.matchAll(/black_duration:([0-9.]+)/g)]
+    .reduce((seconds, match) => seconds + Number(match[1]), 0)
+  if (black >= video.durationSec - Math.min(0.1, video.durationSec / 10)) {
+    throw new Error('成片无有效画面或接近全黑')
+  }
+  return video
 }

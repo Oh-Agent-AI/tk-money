@@ -1,3 +1,6 @@
+import { readContentPackage } from './acceptance/content-package'
+import { deliveryRejectionReason } from './acceptance/content-acceptance'
+import { assembleContentPackage } from './acceptance/assemble-content-package'
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
@@ -404,6 +407,17 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TASKS_TRANSITION:
         return store.transitionTask(unwrapSingle<TransitionTaskInput>(params))
+
+      case IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE:
+        return await assembleContentPackage(store, dataDir, unwrapSingle<unknown>(params))
+
+      case IPC_CHANNELS.TASKS_READ_CONTENT_PACKAGE: {
+        const asset = store.getAsset(unwrapSingle<string>(params))
+        if (!asset || asset.kind !== 'content_package') throw new Error('找不到内容包')
+        const issue = deliveryRejectionReason(asset, asset, (id) => store.getAsset(id))
+        if (issue) throw new Error(issue)
+        return readContentPackage(asset)
+      }
 
       case IPC_CHANNELS.TASKS_REVIEW:
         return await applyReviewDecision(

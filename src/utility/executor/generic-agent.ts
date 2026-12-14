@@ -16,6 +16,7 @@ import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
+import { parseStructuredDelivery } from '../acceptance/structured-data'
 import { buildTextContentPackage } from '../acceptance/content-package'
 import { buildSkillSection } from './skill-prompt'
 
@@ -92,12 +93,12 @@ function pathInsideRoot(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-function outputFor(execution: TaskExecution): { kind: 'text' | 'document' | 'content_package'; key: string } {
+function outputFor(execution: TaskExecution): { kind: 'text' | 'document' | 'content_package' | 'structured_data'; key: string } {
   const supported = execution.expectedOutputs.filter(
-    (output) => output.kind === 'document' || output.kind === 'text' || output.kind === 'content_package'
+    (output) => output.kind === 'document' || output.kind === 'text' || output.kind === 'content_package' || output.kind === 'structured_data'
   )
   const output = supported.find((item) => item.required) ?? supported[0]
-  const kind = output?.kind === 'text' || output?.kind === 'content_package' ? output.kind : 'document'
+  const kind = output?.kind === 'text' || output?.kind === 'content_package' || output?.kind === 'structured_data' ? output.kind : 'document'
   const key = output?.key.trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'delivery'
   return { kind, key }
 }
@@ -176,6 +177,7 @@ export async function executeGenericAgentTask(ctx: {
   )
 
   const project = store.getProject(task.projectId)
+  const { kind, key } = outputFor(execution)
   const prompt = [
     '你是内容与推广任务的执行代理。只交付文本或 Markdown 正文。',
     '不要发布到任何平台，不要花费广告预算，不要操作购物车或商品挂车，不要制作视频。',
@@ -192,6 +194,9 @@ export async function executeGenericAgentTask(ctx: {
       : '',
     skillSection,
     '请输出 JSON：summary 是一句结果说明，body 是完整正文。body 不能为空。',
+    kind === 'structured_data'
+      ? 'body 必须是 JSON 字符串，包含 schemaVersion:1、source（真实来源）、scope（统计口径）、rows（至少一行，所有行列名相同，值只用字符串、数字、布尔值或 null）。未知值用 null。'
+      : '',
     '如果无法完成，body 留空，宿主会记为失败，不会改用其他业务。'
   ]
     .filter(Boolean)
@@ -231,11 +236,12 @@ export async function executeGenericAgentTask(ctx: {
     }
   }
 
-  const { kind, key } = outputFor(execution)
   const manifest = kind === 'content_package' ? buildTextContentPackage(task.title, body) : null
-  const extension = manifest ? 'json' : kind === 'text' ? 'txt' : 'md'
+  const structured = kind === 'structured_data' ? parseStructuredDelivery(body) : null
+  const json = manifest ?? structured
+  const extension = json ? 'json' : kind === 'text' ? 'txt' : 'md'
   const filePath = join(runWorkDir, `${key}.${extension}`)
-  writeFileSync(filePath, manifest ? `${JSON.stringify(manifest)}\n` : `${body}\n`, { encoding: 'utf8', flag: 'wx' })
+  writeFileSync(filePath, json ? `${JSON.stringify(json)}\n` : `${body}\n`, { encoding: 'utf8', flag: 'wx' })
   if (!pathInsideRoot(runWorkDir, filePath)) {
     throw new Error('交付文件没有留在本次 Run 目录内，不登记可信结果')
   }
@@ -252,7 +258,7 @@ export async function executeGenericAgentTask(ctx: {
     runId: run.id,
     versionNo: store.getNextAssetVersion(task.id),
     inputHash: inputVersion,
-    outputLabel: manifest ? '文本内容包' : kind === 'text' ? '文本交付' : '文档交付',
+    outputLabel: manifest ? '文本内容包' : structured ? '结构化数据' : kind === 'text' ? '文本交付' : '文档交付',
     verificationStatus: 'pending_verification',
     kind,
     filePath,

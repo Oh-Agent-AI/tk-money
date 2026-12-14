@@ -1,6 +1,7 @@
 import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { requiresHumanArtifactReview } from './task-lifecycle'
 import { rowToTask } from './rows'
 import type { AdeStore } from './store'
 
@@ -343,6 +344,10 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
     throw new Error(
       `任务已处于终态 ${existing.status}，不允许经 updateTaskStatus 改写；如需重开请使用状态流转`
     )
+  }
+
+  if (status === 'done' && existing.status !== 'done' && requiresHumanArtifactReview(store, existing)) {
+    throw new Error('交付产物须通过人工验收才能完成任务')
   }
 
   // Content/research completion is gated by reviewTask — a raw todo→done

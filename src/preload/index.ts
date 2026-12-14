@@ -32,6 +32,7 @@ import type {
   RecordMetricInput,
   RegisterPublishInput,
   ReviewTaskInput,
+  ContentPackageInput,
   RunReplicationInput,
   RuntimeProviderId,
   SetRuntimeBindingInput,
@@ -112,6 +113,9 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_UPDATE_STATUS, { taskId, status, summary }),
     transition: (input: TransitionTaskInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_TRANSITION, input),
+    readContentPackage: (assetId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_READ_CONTENT_PACKAGE, assetId),
+    assembleContentPackage: (input: ContentPackageInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE, input),
     review: (input: ReviewTaskInput) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_REVIEW, input),
     runExecutor: (taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_RUN_EXECUTOR, {

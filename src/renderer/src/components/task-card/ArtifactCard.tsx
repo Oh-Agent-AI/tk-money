@@ -1,8 +1,42 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Clapperboard, FileWarning, FolderOpen, RefreshCw } from 'lucide-react'
-import type { Asset, Task } from '@shared/contracts'
+import type { Asset, ContentPackageManifest, Task } from '@shared/contracts'
 import { toMediaUrl } from '@renderer/components/ReplicationStudio'
+import { useAdeStore } from '@renderer/store/useAdeStore'
 import { formatDateTime, getArtifactOutputBadge, getFileBasename, type InlineFeedback } from './meta'
+
+function ContentPackagePreview({ assetId }: { assetId: string }) {
+  const assets = useAdeStore((state) => state.assets)
+  const [manifest, setManifest] = useState<ContentPackageManifest | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let current = true
+    window.ade.tasks.readContentPackage(assetId).then(
+      (value) => { if (current) setManifest(value) },
+      (reason: unknown) => { if (current) setError(reason instanceof Error ? reason.message : String(reason)) }
+    )
+    return () => { current = false }
+  }, [assetId])
+
+  if (error) return <p role="alert" className="text-xs text-danger-fg">{error}</p>
+  if (!manifest) return <p className="text-xs text-fg-muted">正在读取内容包…</p>
+  return (
+    <div className="space-y-2 text-xs text-foreground">
+      <p className="whitespace-pre-wrap break-words">{manifest.body}</p>
+      {manifest.destinationUrl && <p className="break-all">{manifest.destinationUrl}</p>}
+      {manifest.hashtags.length > 0 && <p>{manifest.hashtags.join(' ')}</p>}
+      {manifest.media.map((ref, index) => {
+        const media = assets.find((item) => item.id === ref.assetId)
+        if (!media) return <p key={ref.assetId}>素材 {index + 1} · v{ref.version}</p>
+        return manifest.type === 'short_video'
+          ? <video key={ref.assetId} controls playsInline preload="metadata" className="max-h-60 w-full"
+              src={toMediaUrl(media.filePath)} />
+          : <img key={ref.assetId} loading="lazy" className="max-h-60 object-contain"
+              src={toMediaUrl(media.filePath)} alt={media.outputLabel || `图文素材 ${index + 1}`} />
+      })}
+    </div>
+  )
+}
 
 export function ArtifactCard({
   task,
@@ -84,9 +118,7 @@ export function ArtifactCard({
           </button>
         </div>
       ) : asset.kind === 'content_package' ? (
-        <p className="text-xs text-fg-subtle leading-relaxed">
-          内容包 v{asset.versionNo}。可从文件夹打开清单，核对正文和媒体。
-        </p>
+        <ContentPackagePreview key={asset.id} assetId={asset.id} />
       ) : asset.kind === 'document' || asset.kind === 'text' ? (
         <p className="text-xs text-fg-subtle leading-relaxed">
           文本交付已写入受管文件，待人工验收。这不是视频成片。

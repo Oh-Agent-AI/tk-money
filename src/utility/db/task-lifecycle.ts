@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
+import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { getLinkedAssetsRaw } from './assets'
@@ -19,13 +20,24 @@ function isGenericTextContent(task: Task): boolean {
   )
 }
 
-function requiresContentPackage(task: Task): boolean {
-  return task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'content_package') ?? false
+export function requiresContentPackage(store: AdeStore, task: Task): boolean {
+  return Boolean(task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'content_package') ||
+    (task.targetArtifactId && store.getAsset(task.targetArtifactId)?.kind === 'content_package'))
+}
+
+function requiresStructuredDelivery(task: Task): boolean {
+  const execution = task.execution
+  return execution?.executorId === 'generic_agent' &&
+    execution.expectedOutputs.some((output) => output.required && output.kind === 'structured_data')
+}
+
+export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
+  return requiresContentPackage(store, task) || requiresStructuredDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
-  if (requiresContentPackage(task)) {
+  if (requiresContentPackage(store, task)) {
     const target = linked.find((asset) => asset.id === task.targetArtifactId)
     if (target?.kind !== 'content_package' || target.taskId !== task.id) {
       throw new Error('无法验收：任务必须绑定自己生成的内容包版本')
@@ -33,6 +45,14 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
     if (linked.some((asset) => asset.kind === 'content_package' && asset.taskId === task.id &&
       asset.versionNo > target.versionNo)) {
       throw new Error('无法验收旧版内容包')
+    }
+    return [target]
+  }
+  if (requiresStructuredDelivery(task)) {
+    const target = linked.find((asset) => asset.id === task.targetArtifactId)
+    if (target?.kind !== 'structured_data' || target.taskId !== task.id ||
+        linked.some((asset) => asset.kind === 'structured_data' && asset.versionNo > target.versionNo)) {
+      throw new Error('无法验收：任务必须绑定自己生成的最新结构化交付')
     }
     return [target]
   }
@@ -66,8 +86,13 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
         .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
         .run(asset.id)
     }
-    const reason = deliveryRejectionReason(task, asset)
+    const reason = deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
     if (reason) throw new Error(reason)
+    if (asset.kind === 'content_package' && task.accountTrackId) {
+      const account = store.getAccountTrack(task.accountTrackId)
+      if (!account || account.projectId !== task.projectId) throw new Error('内容任务的目标账号无效')
+      assertPackagePlatform(readContentPackage(asset), account.platform)
+    }
   }
   return assets
 }
@@ -181,8 +206,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
-    if (requiresContentPackage(existing)) {
-      rejectTransition(store, existing, toStatus, actor, '内容包须通过人工验收才能完成任务')
+    if (requiresHumanArtifactReview(store, existing)) {
+      rejectTransition(store, existing, toStatus, actor, '交付产物须通过人工验收才能完成任务')
     }
 
     if (existing.taskType === 'publish') {
@@ -279,7 +304,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         if (
           asset.kind !== 'generated_video' &&
           asset.verificationStatus !== 'verified' &&
-          !deliveryRejectionReason(existing, asset)
+          !deliveryRejectionReason(existing, asset, (id) => store.getAsset(id))
         ) {
           store.db
             .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
@@ -383,10 +408,10 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   }
 
   let acceptedAssets: Asset[] = []
-  if (requiresContentPackage(existing) && actor !== 'user') {
-    throw new Error('内容包只允许用户确认验收')
+  if (requiresHumanArtifactReview(store, existing) && actor !== 'user') {
+    throw new Error('交付产物只允许用户确认验收')
   }
-  if (existing.taskType === 'content' || existing.taskType === 'research' || requiresContentPackage(existing)) {
+  if (existing.taskType === 'content' || existing.taskType === 'research' || requiresHumanArtifactReview(store, existing)) {
     try {
       acceptedAssets = assertDeliveryAcceptable(store, existing)
     } catch (err) {
@@ -411,9 +436,9 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   const technicalAssets = linkedForVerification.filter(
     (asset) =>
       asset.kind !== 'generated_video' &&
-      (!requiresContentPackage(existing) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
+      (!requiresHumanArtifactReview(store, existing) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
       asset.verificationStatus !== 'verified' &&
-      deliveryRejectionReason(existing, asset) === null
+      deliveryRejectionReason(existing, asset, (id) => store.getAsset(id)) === null
   )
 
   return withTransaction(store, () => {
