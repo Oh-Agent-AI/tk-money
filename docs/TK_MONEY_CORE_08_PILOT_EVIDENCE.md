@@ -40,3 +40,15 @@ Oh Agent 和童鞋项目是 RFC 示例。使用者确认本轮的实际项目与
 ## 隔离演练
 
 `pnpm exec vitest run src/utility/__tests__/core-08-pilot-rehearsal.test.ts` 可在本地重跑共用链路。该测试使用模拟 Agent、生成的视频夹具、合成的发布回执与指标。视频由本地 FFmpeg 解码核验。测试覆盖不同产物进入同一审批和登记流程，以及拒绝未确认、跨项目或预览后被修改的经验引用。
+
+
+## Linux 桌面启动检查
+
+依赖安装好后，在 Linux 上运行：
+
+```sh
+pnpm run build
+node scripts/core-08-desktop-smoke.mjs
+```
+
+脚本使用临时 Electron 配置目录和 SQLite 数据库。它确认窗口渲染、预加载桥、项目与任务创建、内容包人工验收，以及零预算和零额凭证的 IPC 读写。脚本结束后清理临时配置。它只验证应用启动及本地业务操作，不联系平台或生成供应商。
