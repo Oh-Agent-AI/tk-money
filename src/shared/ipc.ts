@@ -303,7 +303,7 @@ export interface AdeRendererApi {
     list(projectId?: string): Promise<Approval[]>
     resolve(
       approvalId: string,
-      status: 'approved' | 'rejected',
+      status: 'approved' | 'rejected' | 'invalidated',
       note?: string
     ): Promise<Approval>
   }

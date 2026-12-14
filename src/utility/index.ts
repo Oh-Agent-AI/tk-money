@@ -697,20 +697,20 @@ export function createUtilityRuntime(options?: {
         // Runtime-validate the decision value; a bare cast would let any
         // string (e.g. 'pending') corrupt the approval timeline.
         const resolveStatus = Array.isArray(params) ? params[1] : asRecord(params)?.status
-        if (resolveStatus !== 'approved' && resolveStatus !== 'rejected') {
-          throw new Error(`非法审批裁决: ${String(resolveStatus)}，仅允许 approved/rejected`)
+        if (resolveStatus !== 'approved' && resolveStatus !== 'rejected' && resolveStatus !== 'invalidated') {
+          throw new Error(`非法审批裁决: ${String(resolveStatus)}，仅允许 approved/rejected/invalidated`)
         }
         if (Array.isArray(params)) {
           return store.resolveApproval(
             String(params[0]),
-            params[1] as 'approved' | 'rejected',
+            resolveStatus,
             params[2] as string | undefined
           )
         }
         const rec = asRecord(params)
         return store.resolveApproval(
           String(rec.approvalId),
-          rec.status as 'approved' | 'rejected',
+          resolveStatus,
           rec.note as string | undefined
         )
       }

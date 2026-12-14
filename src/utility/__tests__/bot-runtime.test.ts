@@ -930,6 +930,7 @@ describe('workflow loop outcome mapping', () => {
       setTaskStatus(store, a.id, 'done', { targetArtifactId: asset.id })
       const b = createTask(store, projectId, {
         agentRole: 'channel_tiktok',
+        taskType: 'publish',
         title: '发布审批',
         parentTaskId: a.id,
         accountTrackId: accountId

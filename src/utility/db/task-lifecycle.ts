@@ -3,6 +3,7 @@ import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } fr
 import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
 
@@ -283,6 +284,11 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         now,
         existing.id
       )
+
+    if (existing.taskType !== 'publish' && existing.status === 'done' && toStatus !== 'done' &&
+        existing.targetArtifactId && store.getAsset(existing.targetArtifactId)?.kind === 'content_package') {
+      invalidatePackageApprovals(store, existing.targetArtifactId, '上游内容任务已重新打开，须重新验收')
+    }
 
     if (toStatus === 'cancelled' && existing.status !== 'cancelled') {
       // Cancelling a task kills its unfinished publish approvals so a stale

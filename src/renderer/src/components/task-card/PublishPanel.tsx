@@ -14,6 +14,7 @@ import type { Approval, Task } from '@shared/contracts'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { APPROVAL_STATUS_META, ASSIGNEE_PRESETS, formatDateTime, getFileBasename, type InlineFeedback } from './meta'
+import { PackageApprovalDetails } from './PackageApprovalDetails'
 import { InlineFeedbackBox } from './FeedbackBanner'
 
 export function PublishPanel({
@@ -41,15 +42,16 @@ export function PublishPanel({
     const seen = new Set<string>()
     const ordered: typeof linkedArtifacts = []
     for (const a of linkedArtifacts) {
-      if (!seen.has(a.id)) {
+      if ((a.kind === 'generated_video' || a.kind === 'content_package') && !seen.has(a.id)) {
         seen.add(a.id)
         ordered.push(a)
       }
     }
-    const otherVideos = assets
-      .filter((a) => a.kind === 'generated_video' && !seen.has(a.id))
+    const otherPublishableAssets = assets
+      .filter((a) => (a.kind === 'generated_video' ||
+        (a.kind === 'content_package' && a.verificationStatus === 'verified')) && !seen.has(a.id))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    for (const a of otherVideos) {
+    for (const a of otherPublishableAssets) {
       seen.add(a.id)
       ordered.push(a)
     }
@@ -69,7 +71,8 @@ export function PublishPanel({
   )
 
   const [publishCopyDraft, setPublishCopyDraft] = useState(task.publishCopy ?? '')
-  const [targetArtifactIdDraft, setTargetArtifactIdDraft] = useState(task.targetArtifactId ?? '')
+  const [targetArtifactIdOverride, setTargetArtifactIdOverride] = useState<string | null>(null)
+  const targetArtifactIdDraft = targetArtifactIdOverride ?? task.targetArtifactId ?? ''
   const [accountTrackIdDraft, setAccountTrackIdDraft] = useState(task.accountTrackId ?? '')
   const [savingPublishConfig, setSavingPublishConfig] = useState(false)
   const [requestingApproval, setRequestingApproval] = useState(false)
@@ -77,6 +80,8 @@ export function PublishPanel({
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null)
   const [platformContentId, setPlatformContentId] = useState('')
   const [publishedUrl, setPublishedUrl] = useState('')
+  const [publishedAt, setPublishedAt] = useState('')
+  const [evidenceRef, setEvidenceRef] = useState('')
   const [registeredBy, setRegisteredBy] = useState('我')
   const [registeringPublish, setRegisteringPublish] = useState(false)
   const [publishFeedback, setPublishFeedback] = useState<InlineFeedback | null>(null)
@@ -86,14 +91,19 @@ export function PublishPanel({
   // refresh lands a new task object while the drawer is open.
   useEffect(() => {
     setPublishCopyDraft(task.publishCopy ?? '')
-    setTargetArtifactIdDraft(task.targetArtifactId ?? '')
+    setTargetArtifactIdOverride(null)
     setAccountTrackIdDraft(task.accountTrackId ?? '')
     setRegisteredBy((prev) => prev || task.assignee || '我')
     setPlatformContentId('')
     setPublishedUrl('')
+    setPublishedAt('')
+    setEvidenceRef('')
     setPublishFeedback(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task?.id])
+
+  const selectedArtifact = assets.find((asset) => asset.id === (targetArtifactIdDraft || task.targetArtifactId))
+  const isPackage = selectedArtifact?.kind === 'content_package'
 
   const publishConfigDirty =
     (publishCopyDraft || null) !== (task.publishCopy ?? null) ||
@@ -108,7 +118,7 @@ export function PublishPanel({
     try {
       const res: unknown = await updateTask({
         taskId: task.id,
-        publishCopy: publishCopyDraft.trim() || null,
+        publishCopy: isPackage ? null : publishCopyDraft.trim() || null,
         targetArtifactId: targetArtifactIdDraft || null,
         accountTrackId: accountTrackIdDraft || null,
         actor: 'user'
@@ -141,7 +151,7 @@ export function PublishPanel({
       if (publishConfigDirty) {
         const saved: unknown = await updateTask({
           taskId: task.id,
-          publishCopy: publishCopyDraft.trim() || null,
+          publishCopy: isPackage ? null : publishCopyDraft.trim() || null,
           targetArtifactId: targetArtifactIdDraft || null,
           accountTrackId: accountTrackIdDraft || null,
           actor: 'user'
@@ -169,7 +179,7 @@ export function PublishPanel({
     }
   }
 
-  const handleResolveInlineApproval = async (approvalId: string, status: 'approved' | 'rejected') => {
+  const handleResolveInlineApproval = async (approvalId: string, status: 'approved' | 'rejected' | 'invalidated') => {
     setResolvingApprovalId(approvalId)
     setPublishFeedback(null)
     try {
@@ -184,7 +194,7 @@ export function PublishPanel({
           text:
             status === 'approved'
               ? '已批准，待人工发布（批准不增加发布计数，请在平台发布后手工登记）'
-              : '已驳回该发布审批'
+              : status === 'invalidated' ? '已撤销该发布审批' : '已驳回该发布审批'
         })
         setApprovalNoteById((prev) => ({ ...prev, [approvalId]: '' }))
         onChanged()
@@ -223,6 +233,8 @@ export function PublishPanel({
         artifactId: targetArtifactIdDraft || task.targetArtifactId || null,
         platformContentId: contentId,
         publishedUrl: publishedUrl.trim() || null,
+        publishedAt: publishedAt ? new Date(publishedAt).toISOString() : undefined,
+        evidenceRef: evidenceRef.trim() || undefined,
         registeredBy: registeredBy.trim() || '我'
       })
 
@@ -254,6 +266,8 @@ export function PublishPanel({
         })
         setPlatformContentId('')
         setPublishedUrl('')
+        setPublishedAt('')
+        setEvidenceRef('')
       }
       onChanged()
     } finally {
@@ -284,7 +298,7 @@ export function PublishPanel({
             <select
               id="pub-artifact"
               value={targetArtifactIdDraft}
-              onChange={(e) => setTargetArtifactIdDraft(e.target.value)}
+              onChange={(e) => setTargetArtifactIdOverride(e.target.value)}
               className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground focus:outline-none cursor-pointer"
             >
               <option value="" className="bg-popover text-foreground">— 选择待发视频/产物 —</option>
@@ -318,14 +332,15 @@ export function PublishPanel({
 
         <div className="space-y-1">
           <label htmlFor="pub-copy" className="text-[11px] text-fg-subtle">
-            发布文案与话题标签 (Publish Copy)
+            {isPackage ? '文案与链接来自已验收内容包' : '发布文案与话题标签'}
           </label>
           <textarea
             id="pub-copy"
             rows={3}
-            value={publishCopyDraft}
+            disabled={isPackage}
+            value={isPackage ? '' : publishCopyDraft}
             onChange={(e) => setPublishCopyDraft(e.target.value)}
-            placeholder="输入拟发布标题、卖点文案、#hashtags 及 AI 披露声明..."
+            placeholder={isPackage ? '请在内容任务中编辑并重新验收' : '输入拟发布文案和标签'}
             className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none resize-none leading-relaxed"
           />
         </div>
@@ -333,7 +348,7 @@ export function PublishPanel({
         <div className="rounded-md bg-warning-surface border border-warning-fg/30 px-2.5 py-1.5 text-[11px] text-warning-fg flex items-start gap-1.5">
           <AlertTriangle className="w-3.5 h-3.5 text-warning-fg shrink-0 mt-0.5" />
           <span>
-            注意：修改待发视频产物、发布文案或目标账号并保存后，先前审批将自动失效，需重新发起发布审批。
+            注意：修改待发产物、发布文案或目标账号并保存后，先前审批将自动失效，需重新发起发布审批。
           </span>
         </div>
 
@@ -403,6 +418,13 @@ export function PublishPanel({
                     <span>发起: {formatDateTime(appr.createdAt)}</span>
                     {appr.resolvedAt && <span>处理: {formatDateTime(appr.resolvedAt)}</span>}
                   </div>
+
+                  <PackageApprovalDetails approval={appr} />
+                  {appr.status === 'approved' && taskPublishRecords.length === 0 && (
+                    <button type="button" disabled={isResolving}
+                      onClick={() => void handleResolveInlineApproval(appr.id, 'invalidated')}
+                      className="text-xs text-danger-fg underline">撤销发布批准</button>
+                  )}
 
                   {appr.decisionNote && (
                     <div className="text-[11px] text-fg-subtle bg-surface rounded px-2 py-1 border border-border">
@@ -505,17 +527,34 @@ export function PublishPanel({
 
           <div className="space-y-1">
             <label htmlFor="reg-published-url" className="text-[11px] text-fg-subtle">
-              发布链接（选填）
+              发布链接{isPackage ? ' *' : '（选填）'}
             </label>
             <input
               id="reg-published-url"
-              type="text"
+              type="url"
+              required={isPackage}
               value={publishedUrl}
               onChange={(e) => setPublishedUrl(e.target.value)}
               placeholder="https://www.tiktok.com/@account/video/..."
               className="w-full rounded-md bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
             />
           </div>
+
+          {isPackage && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+              <label>实际发布时间 *
+                <input type="datetime-local" step="1" value={publishedAt} required
+                  onChange={(event) => setPublishedAt(event.target.value)}
+                  className="block w-full rounded border border-border bg-input px-2 py-1" />
+              </label>
+              <label>发布证据引用 *
+                <input value={evidenceRef} required maxLength={2000}
+                  placeholder="截图文件名、导出记录编号或链接"
+                  onChange={(event) => setEvidenceRef(event.target.value)}
+                  className="block w-full rounded border border-border bg-input px-2 py-1" />
+              </label>
+            </div>
+          )}
 
           <div className="flex justify-end">
             <button
@@ -551,6 +590,9 @@ export function PublishPanel({
                       {rec.source === 'manual_registration' ? '人工登记' : '平台接口'}
                     </span>
                   </div>
+                  {rec.manualReceipt && <p className="text-[11px] break-words">
+                    人工凭证：{rec.manualReceipt.evidenceRef} · 内容包 v{rec.manualReceipt.artifactVersion}
+                  </p>}
                   {rec.publishedUrl && (
                     <div className="text-[11px] font-mono text-info-fg truncate flex items-center gap-1">
                       <ExternalLink className="w-3 h-3 shrink-0" />

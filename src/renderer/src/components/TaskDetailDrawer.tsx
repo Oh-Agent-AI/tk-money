@@ -388,7 +388,9 @@ export function TaskDetailDrawer() {
                   onOpenStudio={handleOpenInStudio}
                   onFeedback={setBannerFeedback}
                 />
-                <PublishPanel task={task} onFeedback={setBannerFeedback} onChanged={handleActionChanged} />
+                {task.taskType === 'publish' && (
+                  <PublishPanel task={task} onFeedback={setBannerFeedback} onChanged={handleActionChanged} />
+                )}
                 <ActivityHistory task={task} projectId={selectedProjectId} key={activityRefreshKey} />
               </div>
             )}

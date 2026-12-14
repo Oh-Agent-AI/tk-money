@@ -849,6 +849,13 @@ export interface AgentSessionStatusRecord {
   at: number
 }
 
+export interface ManualPublishReceipt {
+  approvalId: string
+  evidenceRef: string
+  artifactVersion: number
+  contentHash: string
+}
+
 export interface PublishRecord {
   id: string
   projectId: string
@@ -861,6 +868,7 @@ export interface PublishRecord {
   source: 'manual_registration' | 'platform_api'
   registeredBy: string
   publishedAt: string
+  manualReceipt?: ManualPublishReceipt | null
   createdAt: string
 }
 
@@ -871,6 +879,7 @@ export interface RegisterPublishInput {
   platformContentId: string
   publishedUrl?: string | null
   registeredBy?: string
+  evidenceRef?: string
   publishedAt?: string
 }
 

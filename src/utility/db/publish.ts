@@ -1,4 +1,4 @@
-import type { Approval, Asset, PublishRecord, RegisterPublishInput } from '../../shared/contracts'
+import type { Approval, Asset, ManualPublishReceipt, PublishRecord, RegisterPublishInput } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import {
   computeCopyHash,
@@ -7,6 +7,7 @@ import {
   withTransaction,
   type SqlRow
 } from './store-shared'
+import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBinding } from './publish-binding'
 import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
 
@@ -39,25 +40,13 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
   if (!account) {
     throw new Error(`AccountTrack not found: ${task.accountTrackId}`)
   }
-  if (!account.capabilities.canPublish) {
-    throw new Error(
-      `账号「${account.name}」当前处于 ${account.stage} 阶段，canPublish 能力未解锁，禁止发起发布审批`
-    )
-  }
+  assertPublishAccount(task, account)
 
   // Guard: terminal states must never re-enter the publish flow — otherwise a
   // done/cancelled task gets flipped back to needs_you with stale completed_at.
   if (task.status === 'done' || task.status === 'cancelled' || task.status === 'failed') {
     throw new Error(
       `发起发布审批失败：任务当前状态为 ${task.status}（终态），不允许再次进入发布审批流程；如需重新发布请先重新打开任务`
-    )
-  }
-
-  // Warmup guardrail: accounts without canAttachProduct must never publish
-  // product-attached content, regardless of which creation path bound the sku.
-  if (task.skuId && !account.capabilities.canAttachProduct) {
-    throw new Error(
-      `发起发布审批失败：账号「${account.name}」处于 ${account.stage} 阶段（canAttachProduct 未解锁），严禁挂车发布（skuId: ${task.skuId}）`
     )
   }
 
@@ -68,14 +57,14 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
   if (!targetAsset) {
     throw new Error(`任务绑定的目标产物不存在: ${task.targetArtifactId}`)
   }
-  if (targetAsset.kind === 'content_package') {
-    throw new Error('内容包发布需要版本绑定审批，当前发布流程尚未支持')
+  const packageBinding = targetAsset.kind === 'content_package'
+    ? getPackagePublishBinding(store, task, targetAsset, account)
+    : undefined
+  if (!packageBinding) {
+    const rejection = deliveryRejectionReason(task, targetAsset)
+    if (rejection) throw new Error(`无法发起发布审批：${rejection}`)
+    assertCurrentVideoVersion(store, targetAsset)
   }
-  const rejection = deliveryRejectionReason(task, targetAsset)
-  if (rejection) {
-    throw new Error(`无法发起发布审批：${rejection}`)
-  }
-  assertCurrentVideoVersion(store, targetAsset)
 
   const copyHash = computeCopyHash(task.publishCopy)
   const now = nowIso()
@@ -88,9 +77,9 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
          SET status = 'invalidated',
              invalidated_reason = '已发起新的发布审批请求，旧待审批自动失效',
              resolved_at = COALESCE(resolved_at, ?)
-         WHERE task_id = ? AND kind = 'publish_confirm' AND status = 'pending'`
+         WHERE task_id = ? AND kind = 'publish_confirm' AND (status = 'pending' OR (? = 1 AND status = 'approved'))`
       )
-      .run(now, task.id)
+      .run(now, task.id, Number(Boolean(packageBinding)))
 
     const approval = store.createApproval({
       projectId: task.projectId,
@@ -100,7 +89,7 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
       copyHash,
       kind: 'publish_confirm',
       title: `待确认发布：${task.title}`,
-      detail: `目标账号：${account.name} (${account.platform})；产物：${targetAsset!.outputLabel ?? targetAsset!.id} v${targetAsset!.versionNo}；文案摘要：${(task.publishCopy ?? '').slice(0, 80) || '（空）'}`,
+      detail: `目标账号：${account.name} (${account.platform})；产物：${targetAsset!.outputLabel ?? targetAsset!.id} v${targetAsset!.versionNo}；文案摘要：${(packageBinding?.body ?? task.publishCopy ?? '').slice(0, 80) || '（空）'}`,
       payloadJson: JSON.stringify({
         accountTrackId: account.id,
         accountName: account.name,
@@ -108,7 +97,8 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
         artifactId: targetAsset!.id,
         artifactVersion: targetAsset!.versionNo,
         copyHash,
-        publishCopy: task.publishCopy ?? ''
+        publishCopy: packageBinding?.body ?? task.publishCopy ?? '',
+        packageBinding
       })
     })
 
@@ -146,6 +136,30 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
   })
 }
 
+const PUBLISH_HOSTS: Record<string, string[]> = {
+  tiktok: ['tiktok.com'],
+  youtube_shorts: ['youtube.com', 'youtu.be'],
+  x: ['x.com', 'twitter.com'],
+  xiaohongshu: ['xiaohongshu.com', 'xhslink.com']
+}
+
+function validatePublishedUrl(raw: string, platform: string, contentId: string): string {
+  try {
+    const url = new URL(raw)
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+        PUBLISH_HOSTS[platform]?.some((host) => url.hostname === host || url.hostname.endsWith('.' + host))) {
+      if (platform === 'x' && !url.pathname.split('/').some((part, index, parts) =>
+        part === 'status' && parts[index + 1] === contentId)) {
+        throw new Error('X 发布链接与平台内容 ID 不一致')
+      }
+      return url.href
+    }
+  } catch {
+    // 把非法地址统一作为平台不匹配处理。
+  }
+  throw new Error('发布链接须是目标平台的有效 HTTP(S) 地址')
+}
+
 export function registerPublish(
   store: AdeStore,
   input: RegisterPublishInput
@@ -168,16 +182,17 @@ export function registerPublish(
     throw new Error('登记发布失败：目标账号不属于当前任务所在项目')
   }
 
-  // 1. Deduplicate by (account_track_id, platform_content_id) without incrementing counts or failing
-  const existingRow = store.db
-    .prepare(
-      `SELECT * FROM publish_records
-       WHERE account_track_id = ? AND platform_content_id = ?`
-    )
-    .get(input.accountTrackId, platformContentId) as SqlRow | undefined
-
-  if (existingRow) {
-    const existingRecord = rowToPublishRecord(existingRow)
+  // Retries for the same delivery stay idempotent. A content ID cannot complete another task.
+  const matches = store.db.prepare(
+    `SELECT * FROM publish_records WHERE platform = ? AND platform_content_id = ?`
+  ).all(account.platform, platformContentId) as SqlRow[]
+  if (matches.length > 0) {
+    if (matches.some((row) =>
+      row.task_id !== task.id || row.account_track_id !== account.id ||
+      (input.artifactId && row.artifact_id !== input.artifactId))) {
+      throw new Error('平台内容 ID 已登记到其他任务、账号或产物，无法重复登记')
+    }
+    const existingRecord = rowToPublishRecord(matches[0])
     store.recordActivity({
       projectId: task.projectId,
       accountTrackId: account.id,
@@ -201,13 +216,7 @@ export function registerPublish(
     )
   }
 
-  // 3. Warmup guardrail (mirror of requestPublishApproval): no product
-  //    attachment on accounts without canAttachProduct.
-  if (task.skuId && !account.capabilities.canAttachProduct) {
-    throw new Error(
-      `登记发布失败：账号「${account.name}」处于 ${account.stage} 阶段（canAttachProduct 未解锁），严禁挂车发布（skuId: ${task.skuId}）`
-    )
-  }
+  assertPublishAccount(task, account)
 
   // 4. Verify task has a valid (non-invalidated) approved publish_confirm approval matching
   //    current accountTrackId + the task's bound artifact version + copyHash.
@@ -221,12 +230,6 @@ export function registerPublish(
   }
   const effectiveArtifactId = task.targetArtifactId
   const currentCopyHash = computeCopyHash(task.publishCopy)
-
-  if (task.accountTrackId !== input.accountTrackId) {
-    throw new Error(
-      `登记发布失败：登记账号 (${input.accountTrackId}) 与任务绑定账号 (${task.accountTrackId ?? '未绑定'}) 不一致，请先更新并重新审批`
-    )
-  }
 
   const approvedRows = store.db
     .prepare(
@@ -276,17 +279,38 @@ export function registerPublish(
   if (!boundAsset) {
     throw new Error(`登记发布失败：关联产物 ${effectiveArtifactId} 不存在`)
   }
-  if (boundAsset.kind === 'content_package') {
-    throw new Error('内容包发布登记需要版本绑定审批，当前发布流程尚未支持')
-  }
-  const registerRejection = deliveryRejectionReason(task, boundAsset)
-  if (registerRejection) {
-    throw new Error(`登记发布失败：${registerRejection}`)
-  }
-  assertCurrentVideoVersion(store, boundAsset)
-
   const now = nowIso()
-  const publishedAt = input.publishedAt ?? now
+  let publishedAt = input.publishedAt ?? now
+  let publishedUrl = input.publishedUrl?.trim() || null
+  let manualReceipt: ManualPublishReceipt | null = null
+  if (boundAsset.kind === 'content_package') {
+    assertPackageApprovalCurrent(store, validApproval, task)
+    const payload = JSON.parse(validApproval.payloadJson!) as {
+      packageBinding: { version: number; contentHash: string }
+    }
+    const evidenceRef = input.evidenceRef?.trim()
+    if (!evidenceRef || evidenceRef.length > 2000 || !publishedUrl || !input.publishedAt) {
+      throw new Error('登记内容包发布须填写平台链接、实际发布时间和证据引用')
+    }
+    publishedUrl = validatePublishedUrl(publishedUrl, account.platform, platformContentId)
+    const actual = Date.parse(input.publishedAt)
+    const approvedAt = Date.parse(validApproval.resolvedAt ?? '')
+    if (!Number.isFinite(actual) || !Number.isFinite(approvedAt) ||
+        Math.floor(actual / 1000) < Math.floor(approvedAt / 1000) || actual > Date.parse(now)) {
+      throw new Error('实际发布时间须在审批通过后且不能晚于当前时间')
+    }
+    publishedAt = new Date(actual).toISOString()
+    manualReceipt = {
+      approvalId: validApproval.id,
+      artifactVersion: payload.packageBinding.version,
+      contentHash: payload.packageBinding.contentHash,
+      evidenceRef
+    }
+  } else {
+    const registerRejection = deliveryRejectionReason(task, boundAsset)
+    if (registerRejection) throw new Error(`登记发布失败：${registerRejection}`)
+    assertCurrentVideoVersion(store, boundAsset)
+  }
   const registeredBy = input.registeredBy ?? 'user'
   const recordId = newId('pub')
 
@@ -296,8 +320,8 @@ export function registerPublish(
         `INSERT INTO publish_records (
           id, project_id, task_id, account_track_id, artifact_id,
           platform, platform_content_id, published_url, source,
-          registered_by, published_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual_registration', ?, ?, ?)`
+          registered_by, published_at, created_at, manual_receipt_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual_registration', ?, ?, ?, ?)`
       )
       .run(
         recordId,
@@ -307,10 +331,11 @@ export function registerPublish(
         effectiveArtifactId,
         account.platform,
         platformContentId,
-        input.publishedUrl ?? null,
+        publishedUrl,
         registeredBy,
         publishedAt,
-        now
+        now,
+        manualReceipt ? JSON.stringify(manualReceipt) : null
       )
 
     store.db
@@ -325,7 +350,7 @@ export function registerPublish(
       )
       .run(
         now,
-        `已人工登记发布：${platformContentId}${input.publishedUrl ? ` (${input.publishedUrl})` : ''}`,
+        `已人工登记发布：${platformContentId}${publishedUrl ? ` (${publishedUrl})` : ''}`,
         now,
         task.id
       )

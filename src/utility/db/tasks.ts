@@ -1,6 +1,7 @@
 import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview } from './task-lifecycle'
 import { rowToTask } from './rows'
 import type { AdeStore } from './store'
@@ -229,6 +230,12 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
         now,
         existing.id
       )
+
+    if (existing.taskType !== 'publish' && existing.targetArtifactId &&
+        (nextTargetArtifactId !== existing.targetArtifactId || nextAccountTrackId !== existing.accountTrackId) &&
+        store.getAsset(existing.targetArtifactId)?.kind === 'content_package') {
+      invalidatePackageApprovals(store, existing.targetArtifactId, '上游内容包版本或账号已变更')
+    }
 
     if (changedPublishBindings.length > 0) {
       const activePublishApprovals = store.db

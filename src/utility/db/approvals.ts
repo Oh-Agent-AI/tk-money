@@ -1,5 +1,6 @@
 import type { Approval, ApprovalStatus } from '../../shared/contracts'
 import { type CreateApprovalInput, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { assertPackageApprovalCurrent } from './publish-binding'
 import { rowToApproval } from './rows'
 import type { AdeStore } from './store'
 
@@ -79,13 +80,22 @@ export function resolveApproval(
   }
   // A decision is final: same-status repeats stay idempotent (no new
   // resolved_at), flip-flopping approved <-> rejected is refused.
-  if (existing.status !== 'pending') {
+  const withdrawing = existing.kind === 'publish_confirm' &&
+    existing.status === 'approved' && status === 'invalidated' && Boolean(existing.taskId) &&
+    !store.db.prepare('SELECT 1 FROM publish_records WHERE task_id = ?').get(existing.taskId)
+  if (existing.status !== 'pending' && !withdrawing) {
     if (existing.status === status) {
       return existing
     }
     throw new Error(
       `该审批已裁决为 ${existing.status}，不能改判为 ${status}；如需变更请重新发起审批`
     )
+  }
+
+  if (status === 'approved' && existing.kind === 'publish_confirm' && existing.taskId) {
+    const task = store.getTask(existing.taskId)
+    if (!task) throw new Error('发布审批关联任务不存在')
+    assertPackageApprovalCurrent(store, existing, task)
   }
 
   const now = nowIso()
@@ -99,7 +109,7 @@ export function resolveApproval(
              resolved_at = ?
          WHERE id = ?`
       )
-      .run(status, note ?? null, status, note ?? null, now, approvalId)
+      .run(status, note ?? null, status, status === 'invalidated' ? note ?? '人工撤销发布审批' : null, now, approvalId)
 
     // For publish_confirm approval, approving does NOT complete publish or increase publish count:
     // task stays in needs_you awaiting manual platform publish + registerPublish.
@@ -110,6 +120,9 @@ export function resolveApproval(
           store.db
             .prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE id = ?')
             .run('已批准，待人工发布并登记', now, linkedTask.id)
+        } else if (status === 'invalidated') {
+          store.db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE id = ?')
+            .run('发布审批已撤销，须重新发起审批', now, linkedTask.id)
         } else if (status === 'rejected') {
           store.db
             .prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE id = ?')

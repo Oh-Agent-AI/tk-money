@@ -162,6 +162,15 @@ export function updateAccountStage(store: AdeStore, accountId: string, stage: Ac
     )
     .run(stage, JSON.stringify(capabilities), statusLight, now, accountId)
 
+  if (!capabilities.canPublish) {
+    store.db.prepare(
+      `UPDATE approvals SET status = 'invalidated', invalidated_reason = '账号发布权限已关闭',
+         resolved_at = COALESCE(resolved_at, ?)
+       WHERE account_track_id = ? AND kind = 'publish_confirm' AND status IN ('pending', 'approved')
+         AND task_id NOT IN (SELECT task_id FROM publish_records)`
+    ).run(now, accountId)
+  }
+
   store.db
     .prepare(
       `INSERT INTO stage_runs (id, account_track_id, from_stage, to_stage, note, created_at)

@@ -81,16 +81,10 @@ function taskNeedsHumanCard(
 
 const MANUAL_STEP_MARK = '尚未接入自动执行器'
 
-// 发布关卡只认发布任务（规则计划器和模型都用任务类型或渠道角色来标）。
+// 发布关卡只认发布任务。
 // 计划由模型写之后，可能出现角色没有执行器、却不是发布的任务——那是人工步骤，不能送去发布审批。
 function isPublishGateTask(task: Task): boolean {
-  return (
-    task.taskType === 'publish' ||
-    task.agentRole === 'channel_tiktok' ||
-    task.agentRole === 'channel_youtube' ||
-    task.agentRole === 'channel_x' ||
-    task.agentRole === 'channel_xiaohongshu'
-  )
+  return task.taskType === 'publish'
 }
 
 export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<WorkflowLoopResult> {
@@ -308,13 +302,15 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     try {
       bindUpstreamArtifact(store, gate)
       const approval = store.requestPublishApproval(gate.id, 'bot')
+      const isPackage = approval.artifactId != null &&
+        store.getAsset(approval.artifactId)?.kind === 'content_package'
       appendNeedsYou(store, projectId, {
-        text: `任务「${gate.title}」已绑定产物并提交发布审批，等你批准后人工发布。`,
-        actions: [
-          approvePublishAction(approval.id),
-          rejectPublishAction(approval.id),
-          openTaskAction(gate.id)
-        ],
+        text: isPackage
+          ? `任务「${gate.title}」已提交发布审批，请在任务详情核对正文、链接和内容版本。`
+          : `任务「${gate.title}」已绑定产物并提交发布审批，等你批准后人工发布。`,
+        actions: isPackage
+          ? [openTaskAction(gate.id)]
+          : [approvePublishAction(approval.id), rejectPublishAction(approval.id), openTaskAction(gate.id)],
         taskId: gate.id
       })
       humanItems.push(`「${gate.title}」待发布审批`)

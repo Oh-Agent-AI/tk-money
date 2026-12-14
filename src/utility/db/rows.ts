@@ -353,6 +353,7 @@ export function rowToPublishRecord(row: SqlRow): PublishRecord {
     source: String(row.source) as PublishRecord['source'],
     registeredBy: String(row.registered_by),
     publishedAt: String(row.published_at),
+    manualReceipt: parseJsonValue(row.manual_receipt_json) as PublishRecord['manualReceipt'],
     createdAt: String(row.created_at)
   }
 }

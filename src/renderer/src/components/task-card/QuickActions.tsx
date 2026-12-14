@@ -1,3 +1,4 @@
+import { PackageApprovalDetails } from './PackageApprovalDetails'
 import { useRef, useState } from 'react'
 import { AlertCircle, Check, CheckCircle2, Loader2, Play, ShieldCheck, Square, X, XCircle } from 'lucide-react'
 import type { Approval, ExecutorCapability, Task, AgentRun } from '@shared/contracts'
@@ -232,6 +233,7 @@ export function QuickActions({
               </span>
             )}
           </div>
+          <PackageApprovalDetails approval={pendingApproval} />
           <input
             type="text"
             value={approvalNote}

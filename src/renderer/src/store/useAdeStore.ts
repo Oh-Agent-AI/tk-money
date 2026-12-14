@@ -184,7 +184,7 @@ interface AdeState {
   ) => Promise<{ record: PublishRecord; deduplicated: boolean } | null>
   resolveApproval: (
     id: string,
-    status: 'approved' | 'rejected',
+    status: 'approved' | 'rejected' | 'invalidated',
     note?: string
   ) => Promise<void>
 
@@ -1053,7 +1053,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
 
     resolveApproval: async (
       id: string,
-      status: 'approved' | 'rejected',
+      status: 'approved' | 'rejected' | 'invalidated',
       note?: string
     ) => {
       set({ error: null })
@@ -1064,7 +1064,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
           notice:
             status === 'approved'
               ? `审批「${updated.title}」已批准放行`
-              : `审批「${updated.title}」已驳回`
+              : status === 'invalidated' ? `审批「${updated.title}」已撤销` : `审批「${updated.title}」已驳回`
         })
       } catch (err) {
         set({ error: extractErrorMessage(err) })

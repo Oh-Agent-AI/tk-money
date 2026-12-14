@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 16
+export const SCHEMA_VERSION = 17
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -663,6 +663,14 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       // NULL means a historical task. Do not backfill a role-derived contract.
       addColumnIfMissing(db, 'tasks', 'execution_json', 'TEXT')
+    }
+  },
+  {
+    version: 17,
+    name: 'manual_publish_receipt_v17',
+    up: (db) => {
+      addColumnIfMissing(db, 'publish_records', 'manual_receipt_json', 'TEXT')
+      db.exec('CREATE INDEX IF NOT EXISTS idx_publish_platform_content ON publish_records(platform, platform_content_id)')
     }
   }
 ]
