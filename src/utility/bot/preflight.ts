@@ -1,4 +1,5 @@
 import type { BotPreFlightIssue, PlanPreview } from '../../shared/contracts'
+import { usesVideoResearch } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 
 function formatUsd(amount: number): string {
@@ -53,9 +54,9 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
     }
   }
 
-  // runtime: 竞品拆解（research）要靠外部推理 Agent 才能自动跑，内建引擎 / 媒体运行时都不算数。
+  // runtime: 视频竞品拆解要靠外部推理 Agent 才能自动跑。通用文本任务另说，不把拆解提示套到文本上。
   // 这件事在确认计划前就该让 CEO 知道，所以按阻塞提醒；它只是拦"自动跑"，CEO 仍可以照常确认计划。
-  const hasResearchTask = preview.items.some((item) => item.taskType === 'research')
+  const hasResearchTask = preview.items.some((item) => usesVideoResearch(item))
   const researchRuntimeId = store.getRuntimeBinding('research', preview.projectId).runtimeId
   if (hasResearchTask && (researchRuntimeId === 'local_builtin' || researchRuntimeId === 'cli_mmx')) {
     issues.push({
@@ -63,6 +64,18 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
       message: '计划里的竞品拆解需要模型：请先在设置里为「调研」角色绑定可用的 Agent，否则拆解任务会停下来等你。',
       blocking: true
     })
+  }
+
+  for (const item of preview.items) {
+    if (item.execution?.mode !== 'agent' || item.execution.executorId !== 'generic_agent') continue
+    const runtimeId = store.getRuntimeBinding(item.agentRole, preview.projectId).runtimeId
+    if (runtimeId === 'local_builtin' || runtimeId === 'cli_mmx') {
+      issues.push({
+        kind: 'runtime',
+        message: `任务「${item.title}」的通用执行需要为角色 ${item.agentRole} 绑定可用的 Agent。当前运行时不可用，执行会记为失败，不会改走视频。`,
+        blocking: true
+      })
+    }
   }
 
   // budget: 计划估价对比预算。花费没有真实台账时不能拿"本月已花 $0"当事实，

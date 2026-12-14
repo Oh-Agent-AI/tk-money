@@ -41,7 +41,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
   it('keeps historical projects on the ecommerce baseline and allows more than one account', () => {
     const store = new AdeStore(':memory:')
     try {
-      expect(SCHEMA_VERSION).toBe(15)
+      expect(SCHEMA_VERSION).toBe(16)
       const columns = store.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>
       expect(columns.map((column) => column.name)).toEqual(
         expect.arrayContaining(['business_profile_json', 'single_account'])
@@ -293,8 +293,10 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
         humanPlan
       )
       expect(accepted.items).toHaveLength(1)
-      expect(accepted.items[0].agentRole).toBe('coordinator')
-      expect(accepted.items[0].executorSupported).toBe(false)
+      expect(accepted.items[0].agentRole).toBe('creative')
+      expect(accepted.items[0].execution?.mode).toBe('agent')
+      expect(accepted.items[0].execution?.executorId).toBe('generic_agent')
+      expect(accepted.items[0].executorSupported).toBe(true)
       expect(accepted.summary).not.toContain('带货')
 
       const goalBack = store.getProject(project.id)

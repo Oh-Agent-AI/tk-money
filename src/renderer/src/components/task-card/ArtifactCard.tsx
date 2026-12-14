@@ -83,6 +83,10 @@ export function ArtifactCard({
             前往素材工坊重新导出
           </button>
         </div>
+      ) : asset.kind === 'document' || asset.kind === 'text' ? (
+        <p className="text-xs text-fg-subtle leading-relaxed">
+          文本交付已写入受管文件，待人工验收。这不是视频成片。
+        </p>
       ) : asset.kind === 'generated_video' ? (
         <div className="rounded-lg overflow-hidden bg-black border border-border">
           <video

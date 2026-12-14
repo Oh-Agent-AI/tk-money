@@ -2,7 +2,7 @@ import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency } from './dependency-gate'
 import type { AdeStore } from '../db/store'
-import { isExecutorSupported } from '../executor/task-executor'
+import { canAutoExecute } from '../../shared/execution'
 
 const PRIORITY_ORDER: Record<TaskPriority, number> = { P0: 0, P1: 1, P2: 2 }
 
@@ -53,7 +53,7 @@ export function skipCancelledBranches(store: AdeStore, projectId: string): Task[
 export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
   const tasks = store.listTasks(projectId)
   const candidates = sortByExecutionOrder(
-    tasks.filter((t) => t.status === 'todo' && isExecutorSupported(t.agentRole))
+    tasks.filter((t) => t.status === 'todo' && canAutoExecute(t))
   )
   for (const task of candidates) {
     if (dependencySatisfied(store, task)) return task

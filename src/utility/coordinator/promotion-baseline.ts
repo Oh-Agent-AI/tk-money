@@ -7,6 +7,7 @@ import type {
   Task,
   TaskType
 } from '../../shared/contracts'
+import { executionForPlanItem, genericDocumentExecution, humanExecution } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 
 const COMMERCE_SKILLS = new Set([
@@ -189,7 +190,8 @@ export function promotionAccountItems(input: {
       requiresHumanConfirm: false,
       humanConfirmNote: null,
       dependsOnKey: null,
-      executorSupported: false
+      executorSupported: true,
+      execution: genericDocumentExecution(skills, promotionAcceptanceCriteria('general'))
     },
     {
       key: publishKey,
@@ -208,7 +210,8 @@ export function promotionAccountItems(input: {
       requiresHumanConfirm: true,
       humanConfirmNote: '系统不代发，也不投流。批准后由人在平台发布并登记内容 ID。',
       dependsOnKey: draftKey,
-      executorSupported: false
+      executorSupported: false,
+      execution: humanExecution(skills)
     }
   ]
 }
@@ -231,7 +234,8 @@ export function promotionColdStartItem(prompt: string, account: AccountTrack | n
     requiresHumanConfirm: false,
     humanConfirmNote: null,
     dependsOnKey: null,
-    executorSupported: false
+    executorSupported: false,
+    execution: humanExecution([])
   }
 }
 
@@ -252,12 +256,13 @@ export function adjustPromotionModelItems(
       warnings.push(`任务「${item.title}」去掉了 SKU。推广计划不默认挂商品。`)
       next = { ...next, skuId: null, skuCode: null }
     }
-    if (VIDEO_EXECUTOR_ROLES.has(next.agentRole)) {
+    const execution = executionForPlanItem(next, false)
+    if (VIDEO_EXECUTOR_ROLES.has(next.agentRole) && execution.executorId === 'generic_agent') {
       warnings.push(
-        `任务「${item.title}」改为人工步骤。本轮没有通用执行器，不会启动视频流水线。`
+        `任务「${item.title}」保留角色 ${next.agentRole}，执行方式改为通用文本。不会启动视频复刻或带货。`
       )
-      next = { ...next, agentRole: 'coordinator', executorSupported: false }
     }
+    next = { ...next, execution, executorSupported: execution.mode === 'agent' }
     kept.push(next)
   }
   if (kept.length === 0) {
@@ -313,6 +318,7 @@ export function createPromotionTasks(input: {
       description: draft.description,
       agentRole: draft.agentRole,
       skills: draft.skills,
+      execution: draft.execution ?? genericDocumentExecution(draft.skills),
       acceptanceCriteria: promotionAcceptanceCriteria(draft.taskType),
       estimatedCostUsd: 0
     })
@@ -327,12 +333,13 @@ export function createPromotionTasks(input: {
       description: publish.description,
       agentRole: publish.agentRole,
       skills: publish.skills,
+      execution: publish.execution ?? humanExecution(publish.skills),
       acceptanceCriteria: promotionAcceptanceCriteria(publish.taskType),
       estimatedCostUsd: 0
     })
     createdTasks.push(draftTask, publishTask)
     summaryLines.push(
-      `- **${account.name}（${platform.label}）**：人工起草 → 人工发布登记。不挂车，不复刻，不投流。`
+      `- **${account.name}（${platform.label}）**：通用执行器起草文本 → 人工发布登记。不挂车，不复刻，不投流。`
     )
   }
 
@@ -345,6 +352,7 @@ export function createPromotionTasks(input: {
       deliverable: cold.deliverable,
       description: cold.description,
       agentRole: cold.agentRole,
+      execution: cold.execution ?? humanExecution([]),
       acceptanceCriteria: promotionAcceptanceCriteria(cold.taskType),
       estimatedCostUsd: 0
     })
@@ -353,7 +361,7 @@ export function createPromotionTasks(input: {
   }
 
   const replyParts = [
-    `已为项目「${projectName}」按经营目标整理 **${createdTasks.length}** 个人工步骤（不代发、不投流、不启动视频复刻）：`,
+    `已为项目「${projectName}」按经营目标创建 **${createdTasks.length}** 个任务（文本由通用执行器起草，发布仍人工；不代发、不投流、不启动视频复刻）：`,
     ...summaryLines
   ]
   if (skippedNotes.length > 0) {

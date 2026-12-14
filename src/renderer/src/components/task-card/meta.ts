@@ -308,6 +308,16 @@ export function getArtifactOutputBadge(asset: Asset): { label: string; className
         label: '音频素材',
         className: 'bg-surface text-fg-subtle border-border'
       }
+    case 'document':
+      return {
+        label: '文档交付',
+        className: 'bg-surface text-foreground border-border'
+      }
+    case 'text':
+      return {
+        label: '文本交付',
+        className: 'bg-surface text-foreground border-border'
+      }
   }
 }
 

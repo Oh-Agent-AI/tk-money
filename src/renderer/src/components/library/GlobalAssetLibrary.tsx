@@ -50,7 +50,9 @@ const ASSET_KIND_LABEL: Record<Asset['kind'], string> = {
   product_image: '商品图',
   generated_video: '生成成片',
   jianying_draft: '剪映草稿',
-  audio: '音频素材'
+  audio: '音频素材',
+  document: '文档交付',
+  text: '文本交付'
 }
 
 const VERIFICATION_META: Record<
@@ -836,6 +838,10 @@ export function GlobalAssetLibrary() {
                       <div className="flex flex-col items-center gap-1.5 text-fg-muted">
                         <FileAudio className="w-7 h-7" aria-hidden="true" />
                         <span className="text-[11px]">音频素材</span>
+                      </div>
+                    ) : asset.kind === 'document' || asset.kind === 'text' ? (
+                      <div className="flex flex-col items-center gap-1.5 text-fg-muted px-3 text-center">
+                        <span className="text-[11px]">文本交付，待人工验收</span>
                       </div>
                     ) : (
                       <div className="flex flex-col items-center gap-1.5 text-fg-muted">

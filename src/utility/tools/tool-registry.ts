@@ -203,6 +203,16 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     status: 'planned'
   },
   {
+    name: 'generic_text_delivery',
+    description:
+      'Write a text or Markdown delivery for a promotion or research task into the run directory. Does not publish, spend, or start video replication.',
+    riskLevel: 'read',
+    allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  },
+  {
     name: 'ads_spend_execute',
     description:
       'Execute paid ad spend action on platform ad manager (disabled by default in MVP; strictly gated by canSpendAds capability and first_spend human approval).',
