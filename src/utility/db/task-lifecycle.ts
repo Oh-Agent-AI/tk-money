@@ -1,7 +1,40 @@
-import type { ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
+import { existsSync } from 'node:fs'
+import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
+import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
+
+function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
+  const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  if (task.taskType === 'content') {
+    const video = task.targetArtifactId
+      ? (linked.find((asset) => asset.id === task.targetArtifactId) ?? null)
+      : (linked.find((asset) => asset.kind === 'generated_video') ?? null)
+    if (!video || video.kind !== 'generated_video') {
+      throw new Error('无法验收内容任务：缺少已通过技术核验的成片')
+    }
+    return [video]
+  }
+  return linked
+}
+
+function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
+  const assets = deliveryAssetsForAcceptance(store, task)
+  if ((task.taskType === 'content' || task.taskType === 'research') && assets.length === 0) {
+    throw new Error('无法通过验收：任务未关联任何必需产物')
+  }
+  for (const asset of assets) {
+    if (asset.verificationStatus !== 'unplayable' && asset.filePath && !existsSync(asset.filePath)) {
+      store.db
+        .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
+        .run(asset.id)
+    }
+    const reason = deliveryRejectionReason(task, asset)
+    if (reason) throw new Error(reason)
+  }
+  return assets
+}
 
 function rejectTransition(
   store: AdeStore,
@@ -125,8 +158,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
           '无法完成发布任务：尚未登记平台发布记录（PublishRecord），禁止通过拖拽直接完成发布或绕过发布审批'
         )
       }
-    } else if (existing.taskType === 'content') {
-      if (existing.status !== 'review') {
+    } else if (existing.taskType === 'content' || existing.taskType === 'research') {
+      if (existing.taskType === 'content' && existing.status !== 'review') {
         rejectTransition(
           store,
           existing,
@@ -135,62 +168,11 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
           `无法直接完成内容任务：必须先提交至「待验收 (review)」并通过验收，不能从 ${existing.status} 直接移入已完成`
         )
       }
-
-      const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
-      if (linked.length === 0) {
-        rejectTransition(
-          store,
-          existing,
-          toStatus,
-          actor,
-          '无法验收完成内容任务：缺少关联产物文件'
-        )
-      }
-
-      for (const asset of linked) {
-        const check = checkAssetReadability(asset)
-        if (!check.readable) {
-          if (asset.verificationStatus !== 'unplayable') {
-            store.db
-              .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
-              .run(asset.id)
-          }
-          rejectTransition(
-            store,
-            existing,
-            toStatus,
-            actor,
-            `无法完成内容任务：关联产物 ${asset.id} (${asset.filePath}) ${check.reason}`
-          )
-        }
-      }
-    } else if (existing.taskType === 'research') {
-      const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
-      if (linked.length === 0) {
-        rejectTransition(
-          store,
-          existing,
-          toStatus,
-          actor,
-          '无法完成研究任务：必须至少关联一个可读研究产物后方可完成'
-        )
-      }
-      for (const asset of linked) {
-        const check = checkAssetReadability(asset)
-        if (!check.readable) {
-          if (asset.verificationStatus !== 'unplayable') {
-            store.db
-              .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
-              .run(asset.id)
-          }
-          rejectTransition(
-            store,
-            existing,
-            toStatus,
-            actor,
-            `无法完成研究任务：关联产物 ${asset.id} ${check.reason}`
-          )
-        }
+      try {
+        assertDeliveryAcceptable(store, existing)
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        rejectTransition(store, existing, toStatus, actor, reason)
       }
     }
   }
@@ -251,10 +233,14 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         .run(now, existing.id)
     }
 
-    if (toStatus === 'done' && (existing.taskType === 'content' || existing.taskType === 'research')) {
+    if (toStatus === 'done' && (existing.taskType === 'research' || existing.taskType === 'content')) {
       const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
       for (const asset of linked) {
-        if (asset.verificationStatus !== 'verified' && checkAssetReadability(asset).readable) {
+        if (
+          asset.kind !== 'generated_video' &&
+          asset.verificationStatus !== 'verified' &&
+          !deliveryRejectionReason(existing, asset)
+        ) {
           store.db
             .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
             .run(asset.id)
@@ -315,17 +301,18 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
     }
 
     return withTransaction(store, () => {
+      // Back to todo, not a phantom `running` state. The caller starts a real retry.
       store.db
         .prepare(
           `UPDATE tasks
-           SET status = 'running',
+           SET status = 'todo',
                review_feedback = ?,
-               started_at = COALESCE(started_at, ?),
+               blocked_reason = NULL,
                completed_at = NULL,
                updated_at = ?
            WHERE id = ?`
         )
-        .run(feedback, now, now, existing.id)
+        .run(feedback, now, existing.id)
 
       const updated = store.getTask(existing.id)!
       store.recordActivity({
@@ -336,7 +323,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         action: 'task.review_rejected',
         eventType: 'review_rejected',
         decision: 'blocked',
-        reason: `验收退回：${feedback}`,
+        reason: `验收退回，任务回到待开始以便重新执行：${feedback}`,
         before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
         after: { status: updated.status, reviewFeedback: updated.reviewFeedback }
       })
@@ -355,30 +342,12 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
     }
   }
 
-  const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
-  if ((existing.taskType === 'content' || existing.taskType === 'research') && linked.length === 0) {
-    store.recordActivity({
-      projectId: existing.projectId,
-      accountTrackId: existing.accountTrackId,
-      taskId: existing.id,
-      actor,
-      action: 'task.review_blocked',
-      eventType: 'review_blocked',
-      decision: 'blocked',
-      reason: '无法通过验收：任务未关联任何必需产物'
-    })
-    throw new Error('无法通过验收：任务未关联任何必需产物')
-  }
-
-  for (const asset of linked) {
-    const check = checkAssetReadability(asset)
-    if (!check.readable) {
-      if (asset.verificationStatus !== 'unplayable') {
-        store.db
-          .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
-          .run(asset.id)
-      }
-      const reason = `无法通过验收：产物 ${asset.id} (${asset.filePath}) ${check.reason}`
+  let acceptedAssets: Asset[] = []
+  if (existing.taskType === 'content' || existing.taskType === 'research') {
+    try {
+      acceptedAssets = assertDeliveryAcceptable(store, existing)
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
       store.recordActivity({
         projectId: existing.projectId,
         accountTrackId: existing.accountTrackId,
@@ -387,8 +356,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         action: 'task.review_blocked',
         eventType: 'review_blocked',
         decision: 'blocked',
-        reason,
-        metadata: { assetId: asset.id, filePath: asset.filePath }
+        reason
       })
       throw new Error(reason)
     }
@@ -396,8 +364,18 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
   const feedback = input.feedback?.trim() || null
 
+  const linkedForVerification = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
+  const technicalAssets = linkedForVerification.filter(
+    (asset) =>
+      asset.kind !== 'generated_video' &&
+      asset.verificationStatus !== 'verified' &&
+      deliveryRejectionReason(existing, asset) === null
+  )
+
   return withTransaction(store, () => {
-    for (const asset of linked) {
+    // Videos keep the status their technical probe already assigned.
+    // Readable non-video intermediates (drafts, reports, images) are accepted here.
+    for (const asset of technicalAssets) {
       store.db
         .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
         .run(asset.id)
@@ -429,7 +407,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
       after: {
         status: updated.status,
         reviewFeedback: updated.reviewFeedback,
-        verifiedArtifactIds: linked.map((a) => a.id)
+        verifiedArtifactIds: acceptedAssets.map((a) => a.id)
       }
     })
 

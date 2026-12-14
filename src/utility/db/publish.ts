@@ -1,14 +1,28 @@
 import type { Approval, Asset, PublishRecord, RegisterPublishInput } from '../../shared/contracts'
+import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import {
-  checkAssetReadability,
   computeCopyHash,
   newId,
   nowIso,
   withTransaction,
   type SqlRow
 } from './store-shared'
-import { rowToAsset, rowToApproval, rowToPublishRecord } from './rows'
+import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
+
+function assertCurrentVideoVersion(store: AdeStore, asset: Asset): void {
+  if (asset.kind !== 'generated_video' || !asset.taskId) return
+  const newer = store
+    .listTaskArtifacts(asset.taskId)
+    .find(
+      (item) => item.kind === 'generated_video' && item.id !== asset.id && item.versionNo > asset.versionNo
+    )
+  if (newer) {
+    throw new Error(
+      `不能使用旧版本 ${asset.id}（v${asset.versionNo}），已有更新的成片 ${newer.id}（v${newer.versionNo}）`
+    )
+  }
+}
 
 // ==================== Publish Approval & Registration ====================
 
@@ -47,39 +61,18 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
     )
   }
 
-  let targetAsset: Asset | null = null
-  if (task.targetArtifactId) {
-    targetAsset = store.getAsset(task.targetArtifactId)
-    if (!targetAsset) {
-      throw new Error(`任务绑定的目标产物不存在: ${task.targetArtifactId}`)
-    }
-  } else {
-    const latestVideoRow = store.db
-      .prepare(
-        `SELECT * FROM assets
-         WHERE task_id = ? AND kind = 'generated_video'
-         ORDER BY version_no DESC, created_at DESC, rowid DESC
-         LIMIT 1`
-      )
-      .get(task.id) as SqlRow | undefined
-    targetAsset = latestVideoRow ? rowToAsset(latestVideoRow) : null
+  if (!task.targetArtifactId) {
+    throw new Error('发起发布审批前必须明确绑定目标产物 targetArtifactId，不能自动挑选最新或第一条视频')
   }
-
+  const targetAsset = store.getAsset(task.targetArtifactId)
   if (!targetAsset) {
-    throw new Error(
-      '发起发布审批前必须先关联可读的目标产物 (targetArtifactId 或任务的 generated_video 产物)'
-    )
+    throw new Error(`任务绑定的目标产物不存在: ${task.targetArtifactId}`)
   }
-
-  const readCheck = checkAssetReadability(targetAsset)
-  if (!readCheck.readable) {
-    if (targetAsset.verificationStatus !== 'unplayable') {
-      store.db
-        .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
-        .run(targetAsset.id)
-    }
-    throw new Error(`无法发起发布审批：目标产物 ${targetAsset.id} ${readCheck.reason}`)
+  const rejection = deliveryRejectionReason(task, targetAsset)
+  if (rejection) {
+    throw new Error(`无法发起发布审批：${rejection}`)
   }
+  assertCurrentVideoVersion(store, targetAsset)
 
   const copyHash = computeCopyHash(task.publishCopy)
   const now = nowIso()
@@ -214,8 +207,16 @@ export function registerPublish(
   }
 
   // 4. Verify task has a valid (non-invalidated) approved publish_confirm approval matching
-  //    current accountTrackId + artifactId + copyHash
-  const effectiveArtifactId = input.artifactId ?? task.targetArtifactId ?? null
+  //    current accountTrackId + the task's bound artifact version + copyHash.
+  if (!task.targetArtifactId) {
+    throw new Error('登记发布失败：任务没有明确绑定的目标产物，不能用旧版本或模糊产物完成')
+  }
+  if (input.artifactId && input.artifactId !== task.targetArtifactId) {
+    throw new Error(
+      `登记发布失败：提交的产物 ${input.artifactId} 不是任务当前绑定的版本 ${task.targetArtifactId}`
+    )
+  }
+  const effectiveArtifactId = task.targetArtifactId
   const currentCopyHash = computeCopyHash(task.publishCopy)
 
   if (task.accountTrackId !== input.accountTrackId) {
@@ -268,13 +269,15 @@ export function registerPublish(
     )
   }
 
-  // Also verify bound artifact still readable
-  if (effectiveArtifactId) {
-    const boundAsset = store.getAsset(effectiveArtifactId)
-    if (!boundAsset || !checkAssetReadability(boundAsset).readable) {
-      throw new Error(`登记发布失败：关联产物 ${effectiveArtifactId} 源文件缺失或不可读`)
-    }
+  const boundAsset = store.getAsset(effectiveArtifactId)
+  if (!boundAsset) {
+    throw new Error(`登记发布失败：关联产物 ${effectiveArtifactId} 不存在`)
   }
+  const registerRejection = deliveryRejectionReason(task, boundAsset)
+  if (registerRejection) {
+    throw new Error(`登记发布失败：${registerRejection}`)
+  }
+  assertCurrentVideoVersion(store, boundAsset)
 
   const now = nowIso()
   const publishedAt = input.publishedAt ?? now

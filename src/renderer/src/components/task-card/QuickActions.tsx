@@ -141,7 +141,7 @@ export function QuickActions({
   const handleReviewDecision = async (decision: 'approve' | 'reject') => {
     const trimmed = reviewFeedback.trim()
     if (decision === 'reject' && !trimmed) {
-      setReviewValidationError('退回进行中时必须填写退回理由，以便执行方定位修改点。')
+      setReviewValidationError('退回重做时必须填写退回理由，以便执行方定位修改点。')
       reviewTextareaRef.current?.focus()
       return
     }
@@ -160,7 +160,7 @@ export function QuickActions({
       } else {
         onFeedback({
           tone: 'success',
-          text: decision === 'approve' ? '验收通过，任务状态已更新' : '已退回进行中并记录退回理由'
+          text: decision === 'approve' ? '验收通过，任务状态已更新' : '已退回并重新执行，退回理由已记录'
         })
         setReviewFeedback('')
         onChanged()
@@ -216,7 +216,7 @@ export function QuickActions({
               className="px-3.5 py-1.5 rounded-lg bg-danger-surface hover:opacity-90 border border-danger-fg/30 disabled:opacity-45 text-danger-fg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <XCircle className="w-3.5 h-3.5" />
-              退回进行中
+              退回并重新执行
             </button>
           </div>
         </div>

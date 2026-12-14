@@ -1,6 +1,7 @@
 import type { BotAction, BotMessage, Task } from '../../shared/contracts'
 import { confirmPlan } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
+import { withTransaction } from '../db/store-shared'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../okr/service'
 import { appendBotText, appendNeedsYou, openTaskAction } from './messages'
@@ -79,16 +80,49 @@ export async function applyBotAction(
       if (!token) {
         throw new Error('该消息不包含计划预览，无法确认执行')
       }
-      const warnings: string[] = []
+      const draft = message.plan?.okrDraft ?? null
+      let confirmed: ReturnType<typeof confirmPlan>
+      let objectiveTitle: string | null = null
+      let objectiveKrCount = 0
       try {
-        warnings.push(...confirmPlan(store, { previewToken: token, projectId, actor: 'ceo' }).warnings)
+        const outcome = withTransaction(store, () => {
+          const result = confirmPlan(store, { previewToken: token, projectId, actor: 'ceo' })
+          if (result.deduplicated) {
+            return { result, objectiveTitle: null as string | null, objectiveKrCount: 0 }
+          }
+          // 需要新 OKR 时，目标和任务在同一事务里提交。任一步失败都不会留下任务或派工。
+          if (draft && draft.keyResults.length > 0 && !store.getActiveObjective(projectId)) {
+            const objective = createObjectiveFromDraft(store, projectId, draft, 'bot_draft')
+            return {
+              result,
+              objectiveTitle: objective.title,
+              objectiveKrCount: draft.keyResults.length
+            }
+          }
+          return { result, objectiveTitle: null as string | null, objectiveKrCount: 0 }
+        })
+        confirmed = outcome.result
+        objectiveTitle = outcome.objectiveTitle
+        objectiveKrCount = outcome.objectiveKrCount
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err)
         store.setBotPendingPlanToken(projectId, null)
+        const expired = errMsg.includes('计划预览不存在') || errMsg.includes('不匹配')
         return [
           appendNeedsYou(store, projectId, {
-            text: `计划已过期或无法确认（${errMsg}）。请重新发一次目标，我会重新制定计划。`
+            text: expired
+              ? `计划已过期或无法确认（${errMsg}）。请重新发一次目标，我会重新制定计划。`
+              : `计划未能确认（${errMsg}）。没有创建任务，也没有派工。可以重新确认。`
           })
+        ]
+      }
+      if (confirmed.deduplicated) {
+        return [
+          appendBotText(
+            store,
+            projectId,
+            '该计划已经确认过，不会重复创建任务或再次派工。'
+          )
         ]
       }
       store.setBotPendingPlanToken(projectId, null)
@@ -99,31 +133,22 @@ export async function applyBotAction(
           '计划已确认，开始派发任务。执行过程中需要你决策时我会提醒你。'
         )
       ]
-      // 计划附带了 OKR 草案且当前没有进行中的周期：确认计划即锁定本周期目标
-      const draft = message.plan?.okrDraft ?? null
-      if (draft && draft.keyResults.length > 0 && !store.getActiveObjective(projectId)) {
-        try {
-          const objective = createObjectiveFromDraft(store, projectId, draft, 'bot_draft')
-          created.push(
-            appendBotText(
-              store,
-              projectId,
-              `本周期目标已锁定：「${objective.title}」，共 ${draft.keyResults.length} 条关键结果。我会按周对照关键结果汇报进展，周期结束时给出评分和复盘。`
-            )
-          )
-        } catch (err) {
-          // 草案落库失败不能挡住已确认的执行，只如实说明
-          const errMsg = err instanceof Error ? err.message : String(err)
-          created.push(appendBotText(store, projectId, `本周期目标未能创建：${errMsg}`))
-        }
-      }
-      // 确认时会按账号最新阶段复核，被拦截或被改写的任务必须说出来，不能让计划悄悄少做
-      if (warnings.length > 0) {
+      if (objectiveTitle) {
         created.push(
           appendBotText(
             store,
             projectId,
-            `确认时按账号当前阶段做了调整：\n${warnings.map((w) => `- ${w}`).join('\n')}`
+            `本周期目标已锁定：「${objectiveTitle}」，共 ${objectiveKrCount} 条关键结果。我会按周对照关键结果汇报进展，周期结束时给出评分和复盘。`
+          )
+        )
+      }
+      // 确认时会按账号最新阶段复核，被拦截或被改写的任务必须说出来，不能让计划悄悄少做
+      if (confirmed.warnings.length > 0) {
+        created.push(
+          appendBotText(
+            store,
+            projectId,
+            `确认时按账号当前阶段做了调整：\n${confirmed.warnings.map((w) => `- ${w}`).join('\n')}`
           )
         )
       }

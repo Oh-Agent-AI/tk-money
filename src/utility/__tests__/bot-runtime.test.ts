@@ -673,7 +673,7 @@ describe('ready-task selection & skipped dependencies', () => {
       expect(pickReadyTask(store, projectId)?.id).toBe(a.id)
 
       setTaskStatus(store, a.id, 'review')
-      expect(pickReadyTask(store, projectId)?.id).toBe(b.id)
+      expect(pickReadyTask(store, projectId)).toBeNull()
 
       // Blocked upstream: nothing ready
       setTaskStatus(store, a.id, 'needs_you')
@@ -819,7 +819,7 @@ describe('workflow loop outcome mapping', () => {
     }
   })
 
-  it('auto-accepts review tasks that have dependents, with actor bot', async () => {
+  it('does not auto-accept review tasks, and advances the downstream task once after a human accepts', async () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId } = setupProject(store)
@@ -830,7 +830,7 @@ describe('workflow loop outcome mapping', () => {
         parentTaskId: a.id
       })
       setTaskStatus(store, a.id, 'review', { outputSummary: '成片已生成' })
-      const { runner } = createFakeRunner()
+      const { runner, taskIds } = createFakeRunner()
 
       const result = await runWorkflowLoop({
         store,
@@ -842,13 +842,40 @@ describe('workflow loop outcome mapping', () => {
         failureCounts: new Map()
       })
 
-      expect(result.completedCount).toBe(2)
-      expect(store.getTask(a.id)?.status).toBe('done')
-      expect(store.getTask(b.id)?.status).toBe('done')
+      expect(result.waitingOnHuman).toBe(true)
+      expect(store.getTask(a.id)?.status).toBe('review')
+      expect(store.getTask(b.id)?.status).toBe('todo')
+      expect(taskIds).toEqual([])
       const audit = store.listAuditLogs(projectId, 50)
-      expect(
-        audit.some((l) => l.action === 'task.review_approved' && l.actor === 'bot')
-      ).toBe(true)
+      expect(audit.some((l) => l.action === 'task.review_approved' && l.actor === 'bot')).toBe(false)
+      const card = store.listBotMessages(projectId).find((m) => m.kind === 'needs_you')
+      expect(card?.text).toContain('下游任务会等到你验收通过后才继续')
+
+      store.reviewTask({ taskId: a.id, decision: 'approve', actor: 'user', feedback: '通过' })
+      const advanced = await runWorkflowLoop({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        projectId,
+        runTask: runner,
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      expect(advanced.completedCount).toBe(1)
+      expect(taskIds).toEqual([b.id])
+      expect(store.getTask(b.id)?.status).toBe('done')
+
+      const again = await runWorkflowLoop({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        projectId,
+        runTask: runner,
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      expect(again.completedCount).toBe(0)
+      expect(taskIds).toEqual([b.id])
     } finally {
       store.close()
     }
@@ -892,7 +919,8 @@ describe('workflow loop outcome mapping', () => {
         kind: 'generated_video',
         filePath: join(tempDir, 'clip.mp4'),
         sha256: 'abc123',
-        verificationStatus: 'verified'
+        verificationStatus: 'verified',
+        durationMs: 15000
       })
       setTaskStatus(store, a.id, 'done', { targetArtifactId: asset.id })
       const b = createTask(store, projectId, {
@@ -1329,7 +1357,8 @@ describe('bot runtime send / act / status / pause', () => {
       kind: 'generated_video',
       filePath: join(tempDir, 'clip.mp4'),
       sha256: 'abc123',
-      verificationStatus: 'verified'
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
     store.updateTask({ taskId: task.id, targetArtifactId: asset.id })
     const approval = store.requestPublishApproval(task.id, 'bot')
@@ -1375,7 +1404,8 @@ describe('bot runtime send / act / status / pause', () => {
       kind: 'generated_video',
       filePath: join(tempDir, 'clip.mp4'),
       sha256: 'abc123',
-      verificationStatus: 'verified'
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
     store.updateTask({ taskId: task.id, targetArtifactId: asset.id })
     const approval = store.requestPublishApproval(task.id, 'bot')

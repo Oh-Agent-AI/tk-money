@@ -1,0 +1,84 @@
+import { existsSync, statSync } from 'node:fs'
+import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
+
+export interface VideoClassificationInput {
+  fileBytes: number
+  probeOk: boolean
+  durationMs: number | null
+  hasVideoStream: boolean
+  placeholderShotIds: string[]
+}
+
+/** Technical registration status. Business acceptance stays a separate human step. */
+export function classifyGeneratedVideo(input: VideoClassificationInput): AssetVerificationStatus {
+  if (input.fileBytes <= 0) return 'unplayable'
+  if (!input.probeOk || !input.hasVideoStream || !input.durationMs || input.durationMs <= 0) {
+    return 'unplayable'
+  }
+  if (input.placeholderShotIds.length > 0) return 'pending_verification'
+  return 'verified'
+}
+
+export function placeholderShotIdsOf(asset: Asset): string[] {
+  try {
+    const meta = JSON.parse(asset.metadataJson) as { placeholderShotIds?: unknown }
+    if (!Array.isArray(meta.placeholderShotIds)) return []
+    return meta.placeholderShotIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+  } catch {
+    return []
+  }
+}
+
+function technicalProbeFailed(asset: Asset): boolean {
+  try {
+    const meta = JSON.parse(asset.metadataJson) as { technicalProbe?: { ok?: boolean } }
+    return Boolean(meta.technicalProbe && meta.technicalProbe.ok === false)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns a reason the asset cannot be treated as an acceptable delivery.
+ * Null means the technical evidence is sufficient for a human accept / publish bind.
+ * Video requires a successful probe (positive duration, verified). File existence is not enough.
+ */
+export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: Asset): string | null {
+  if (asset.projectId !== task.projectId) {
+    return `产物 ${asset.id} 属于其他项目，不能验收或发布`
+  }
+  if (asset.verificationStatus === 'unplayable') {
+    return `产物 ${asset.id} 不可播放，不能作为合格交付`
+  }
+  if (!asset.filePath || !existsSync(asset.filePath)) {
+    return `产物 ${asset.id} 源文件缺失或不可读`
+  }
+  let stat: ReturnType<typeof statSync>
+  try {
+    stat = statSync(asset.filePath)
+  } catch {
+    return `产物 ${asset.id} 源文件缺失或不可读`
+  }
+  if (stat.isFile() && stat.size <= 0) {
+    return `产物 ${asset.id} 文件为空，不能作为合格交付`
+  }
+  if (stat.isDirectory()) {
+    return null
+  }
+  const placeholders = placeholderShotIdsOf(asset)
+  if (placeholders.length > 0) {
+    return `产物 ${asset.id} 含占位镜头（${placeholders.join('、')}），不能作为合格内容`
+  }
+  if (technicalProbeFailed(asset)) {
+    return `产物 ${asset.id} 的技术探测失败，不能作为合格交付`
+  }
+  if (asset.kind === 'generated_video') {
+    if (asset.verificationStatus !== 'verified') {
+      return `视频 ${asset.id} 缺少通过的技术核验（当前 ${asset.verificationStatus}），不能仅凭文件存在验收`
+    }
+    if (!asset.durationMs || asset.durationMs <= 0) {
+      return `视频 ${asset.id} 没有有效时长，不能当作可解码成片`
+    }
+  }
+  return null
+}

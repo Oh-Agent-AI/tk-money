@@ -15,6 +15,8 @@ import type {
   Task,
   TaskStatus
 } from '../../shared/contracts'
+import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256, extractKeyframes1fps } from '../media/ffprobe-ffmpeg'
@@ -391,11 +393,9 @@ function gatherComplianceArtifacts(store: AdeStore, task: Task): Asset[] {
 
   if (seen.size === 0 && task.parentTaskId) {
     const parent = store.getTask(task.parentTaskId)
-    if (parent?.targetArtifactId) {
-      add(store.getAsset(parent.targetArtifactId))
-    }
-    for (const a of store.listTaskArtifacts(task.parentTaskId)) {
-      add(a)
+    if (parent?.status === 'done' && parent.targetArtifactId && parent.projectId === task.projectId) {
+      const accepted = store.getAsset(parent.targetArtifactId)
+      if (accepted && accepted.projectId === task.projectId) add(accepted)
     }
   }
 
@@ -498,44 +498,40 @@ export async function runTaskExecutor(
   const binding = store.getRuntimeBinding(task.agentRole, task.projectId)
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
-  // 2. Check upstream dependency before running
-  if (task.parentTaskId) {
-    const parent = store.getTask(task.parentTaskId)
-    if (parent && parent.status !== 'done' && parent.status !== 'review') {
-      const blockedReason = '等待上游任务完成'
-      const detail = `等待上游任务完成：「${parent.title}」（当前状态：${parent.status}）`
+  // 2. Same dependency gate as the scheduler: missing, review, rejected and
+  //    version-mismatched parents do not start a run that is left active.
+  const dependency = evaluateDependency(store, task)
+  if (!dependency.satisfied) {
+    const blockedReason = dependency.blockedReason ?? '等待上游任务完成'
+    const detail = dependency.detail ?? blockedReason
 
-      const run = store.createAgentRun({
-        taskId: task.id,
-        projectId: task.projectId,
-        agentRole: task.agentRole,
-        runtimeId: binding.runtimeId,
-        modelUsed: binding.modelOverride,
-        triggeredBy,
-        status: 'failed',
-        retryOfRunId: retryOfRunId ?? null
-      })
-      const finishedRun = store.updateAgentRun(run.id, {
-        status: 'failed',
-        errorMessage: detail,
-        finishedAt: nowIso()
-      })
+    const run = store.createAgentRun({
+      taskId: task.id,
+      projectId: task.projectId,
+      agentRole: task.agentRole,
+      runtimeId: binding.runtimeId,
+      modelUsed: binding.modelOverride,
+      triggeredBy,
+      status: 'failed',
+      retryOfRunId: retryOfRunId ?? null
+    })
+    const finishedRun = store.updateAgentRun(run.id, {
+      status: 'failed',
+      errorMessage: detail,
+      finishedAt: nowIso()
+    })
 
-      store.updateTask({
-        taskId: task.id,
-        blockedReason,
-        actor: task.agentRole
-      })
-      const blockedTask = store.transitionTask({
-        taskId: task.id,
-        toStatus: 'needs_you',
-        actor: task.agentRole,
-        reason: blockedReason,
-        summary: detail
-      })
+    // Set the block through the status transition. A full task update would
+    // rewrite parent_task_id and fail when that parent row is already gone.
+    const blockedTask = store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: task.agentRole,
+      reason: blockedReason,
+      summary: detail
+    })
 
-      return { task: blockedTask, run: finishedRun }
-    }
+    return { task: blockedTask, run: finishedRun }
   }
 
   const priorStatus = task.status
@@ -662,7 +658,8 @@ export async function runTaskExecutor(
               finishedAt: nowIso()
             })
 
-      const revertStatus: TaskStatus = hasPriorProgress ? 'running' : 'todo'
+      // A cancelled run must not leave the task looking in-progress with no active run.
+      const revertStatus: TaskStatus = 'todo'
       const revertedTask = store.transitionTask({
         taskId: task.id,
         toStatus: revertStatus,
@@ -720,6 +717,78 @@ export async function runTaskExecutor(
   }
 }
 
+export function resolveResearchBenchmark(
+  store: AdeStore,
+  task: Task
+): { benchmarkId: string | null; reason: string | null } {
+  if (task.benchmarkId) {
+    const bound = store.getBenchmark(task.benchmarkId)
+    if (!bound) return { benchmarkId: null, reason: `指定的竞品记录不存在：${task.benchmarkId}` }
+    if (bound.projectId !== task.projectId) {
+      return { benchmarkId: null, reason: `竞品记录 ${bound.id} 不属于当前项目` }
+    }
+    if (!bound.sourceUrl || !existsSync(bound.sourceUrl)) {
+      return {
+        benchmarkId: null,
+        reason: `竞品记录 ${bound.id} 的本地视频不存在，请重新绑定，不能改用其他竞品`
+      }
+    }
+    return { benchmarkId: bound.id, reason: null }
+  }
+  const local = store
+    .listBenchmarks(task.projectId)
+    .filter((item) => Boolean(item.sourceUrl && existsSync(item.sourceUrl)))
+  if (local.length === 1) return { benchmarkId: local[0].id, reason: null }
+  if (local.length === 0) {
+    return { benchmarkId: null, reason: '缺少本地竞品视频，请先在素材工坊导入竞品视频' }
+  }
+  return {
+    benchmarkId: null,
+    reason: `项目里有 ${local.length} 条本地竞品视频（${local.map((item) => item.id).join('、')}），必须明确指定 benchmarkId，不能默认取第一条`
+  }
+}
+
+export function resolveCreativeBenchmark(
+  store: AdeStore,
+  task: Task
+): { benchmarkId: string | null; reason: string | null } {
+  const accept = (id: string | null | undefined): { benchmarkId: string | null; reason: string | null } | null => {
+    if (!id) return null
+    const bound = store.getBenchmark(id)
+    if (!bound) return { benchmarkId: null, reason: `指定的分镜蓝图不存在：${id}` }
+    if (bound.projectId !== task.projectId) {
+      return { benchmarkId: null, reason: `分镜蓝图 ${bound.id} 不属于当前项目` }
+    }
+    if (!bound.blueprintJson) {
+      return { benchmarkId: null, reason: `分镜蓝图 ${bound.id} 还没有 blueprint，不能改用其他蓝图` }
+    }
+    return { benchmarkId: bound.id, reason: null }
+  }
+
+  if (task.benchmarkId) {
+    return (
+      accept(task.benchmarkId) ?? {
+        benchmarkId: null,
+        reason: '缺少竞品分镜蓝图，请先在素材工坊完成拆解或关联蓝图'
+      }
+    )
+  }
+  if (task.parentTaskId) {
+    const parent = store.getTask(task.parentTaskId)
+    const fromParent = accept(parent?.benchmarkId)
+    if (fromParent) return fromParent
+  }
+  const withBlueprint = store.listBenchmarks(task.projectId).filter((item) => Boolean(item.blueprintJson))
+  if (withBlueprint.length === 1) return { benchmarkId: withBlueprint[0].id, reason: null }
+  if (withBlueprint.length === 0) {
+    return { benchmarkId: null, reason: '缺少竞品分镜蓝图，请先在素材工坊完成拆解或关联蓝图' }
+  }
+  return {
+    benchmarkId: null,
+    reason: `项目里有 ${withBlueprint.length} 条分镜蓝图（${withBlueprint.map((item) => item.id).join('、')}），必须明确指定 benchmarkId，不能默认取第一条`
+  }
+}
+
 async function executeResearchTask(ctx: {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -765,16 +834,10 @@ async function executeResearchTask(ctx: {
     throw new Error(`护栏拦截竞品拆解：${decision.reason}`)
   }
 
-  let benchmark = task.benchmarkId ? store.getBenchmark(task.benchmarkId) : null
-  if (!benchmark || !benchmark.sourceUrl || !existsSync(benchmark.sourceUrl)) {
-    benchmark =
-      store
-        .listBenchmarks(task.projectId)
-        .find((b) => Boolean(b.sourceUrl && existsSync(b.sourceUrl))) ?? null
-  }
-
+  const researchBinding = resolveResearchBenchmark(store, task)
+  let benchmark = researchBinding.benchmarkId ? store.getBenchmark(researchBinding.benchmarkId) : null
   if (!benchmark) {
-    const blockedReason = '缺少本地竞品视频，请先在素材工坊导入竞品视频'
+    const blockedReason = researchBinding.reason ?? '缺少本地竞品视频，请先在素材工坊导入竞品视频'
     const failedRun = store.updateAgentRun(run.id, {
       status: 'failed',
       errorMessage: blockedReason,
@@ -793,6 +856,10 @@ async function executeResearchTask(ctx: {
       summary: blockedReason
     })
     return { task: blockedTask, run: failedRun }
+  }
+
+  if (task.benchmarkId !== benchmark.id) {
+    store.updateTask({ taskId: task.id, benchmarkId: benchmark.id, actor: 'research' })
   }
 
   const workDir = join(dataDir, 'benchmarks', benchmark.id)
@@ -830,6 +897,7 @@ async function executeResearchTask(ctx: {
         ? `主推 SKU：${sku.code} ${sku.name}；卖点：${sku.sellingPoints.join('、') || '无'}`
         : '主推 SKU：未绑定',
       `竞品视频路径：${benchmark.sourceUrl}`,
+      task.reviewFeedback ? `验收退回意见（针对这些意见重做）：${task.reviewFeedback}` : '',
       `视频规格：${blueprint.videoMeta.durationSec}s, ${blueprint.videoMeta.width}x${blueprint.videoMeta.height} @ ${blueprint.videoMeta.fps}fps`,
       keyframePaths.length > 0 ? `关键帧路径：${keyframePaths.join(', ')}` : '关键帧路径：无',
       '请保持原有 shotId 列表并丰富每个镜头的 visualDesc、scriptLine、role、slotType（产品特写优先标为 factory_footage_slot）以及 visualLock（mustKeep/mustNot/postOnly）、hookSummary、pacingNotes。',
@@ -1059,14 +1127,13 @@ async function executeCreativeTask(ctx: {
     throw new Error(`护栏拦截复刻导出：${decision.reason}`)
   }
 
-  let benchmark = task.benchmarkId ? store.getBenchmark(task.benchmarkId) : null
-  if (!benchmark || !benchmark.blueprintJson) {
-    benchmark =
-      store.listBenchmarks(task.projectId).find((b) => Boolean(b.blueprintJson)) ?? null
-  }
+  const creativeBinding = resolveCreativeBenchmark(store, task)
+  let benchmark = creativeBinding.benchmarkId ? store.getBenchmark(creativeBinding.benchmarkId) : null
+  if (benchmark && benchmark.projectId !== task.projectId) benchmark = null
 
   if (!benchmark || !benchmark.blueprintJson) {
-    const blockedReason = '缺少竞品分镜蓝图，请先在素材工坊完成拆解或关联蓝图'
+    const blockedReason =
+      creativeBinding.reason ?? '缺少竞品分镜蓝图，请先在素材工坊完成拆解或关联蓝图'
     const failedRun = store.updateAgentRun(run.id, {
       status: 'failed',
       errorMessage: blockedReason,
@@ -1087,7 +1154,12 @@ async function executeCreativeTask(ctx: {
     return { task: blockedTask, run: failedRun }
   }
 
+  if (task.benchmarkId !== benchmark.id) {
+    store.updateTask({ taskId: task.id, benchmarkId: benchmark.id, actor: 'creative' })
+  }
+
   let modelUsed: string | null = binding.modelOverride
+  let blueprintForExport = benchmark.blueprintJson ?? ''
   if (isBrainCliRuntime(binding.runtimeId)) {
     // Stored blueprint JSON is external input (IPC casts, no shape validation
     // on write) — fail with a clear error instead of a TypeError deep in the run.
@@ -1119,6 +1191,7 @@ async function executeCreativeTask(ctx: {
           ? `主推 SKU：${sku.code} ${sku.name}；核心卖点：${sku.sellingPoints.join('、') || '突出实物体验与性价比'}`
           : '请保持高完播带货节奏与自然口语风格。',
       `任务要求：${task.title} — ${task.description}`,
+      task.reviewFeedback ? `验收退回意见（针对这些意见重做，不要重复被退回的问题）：${task.reviewFeedback}` : '',
       `当前分镜：${JSON.stringify(
         blueprint.shots.map((s) => ({
           shotId: s.shotId,
@@ -1179,6 +1252,7 @@ async function executeCreativeTask(ctx: {
     }
 
     benchmark = store.updateBenchmarkBlueprint(benchmark.id, updatedBlueprint)
+    blueprintForExport = benchmark.blueprintJson ?? JSON.stringify(updatedBlueprint)
     appendExecutorLog(
       logPath,
       `[creative] updated benchmark ${benchmark.id} blueprint with polished script (model=${modelUsed ?? 'default'})`
@@ -1210,7 +1284,8 @@ async function executeCreativeTask(ctx: {
         accountTrackId: task.accountTrackId,
         exportTarget: 'both',
         enableAiMediaGen: binding.enableAiMediaGen,
-        mediaRuntimeId: binding.mediaRuntimeId
+        mediaRuntimeId: binding.mediaRuntimeId,
+        blueprintJson: blueprintForExport
       },
       skipGuardrailCheck: true,
       signal,
@@ -1373,6 +1448,10 @@ async function executeComplianceTask(ctx: {
   }
 
   const videoArtifacts = artifacts.filter((a) => a.kind === 'generated_video')
+  for (const video of videoArtifacts) {
+    const rejection = deliveryRejectionReason(task, video)
+    if (rejection) issues.push(rejection)
+  }
   const duplicates = findCrossScopeDuplicateVideos(store, task, videoArtifacts)
   for (const dup of duplicates) {
     issues.push(

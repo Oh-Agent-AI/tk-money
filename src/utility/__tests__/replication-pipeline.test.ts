@@ -527,7 +527,8 @@ describe('Fast Clone Video Teardown & 4A Dual Export Pipeline', () => {
         const projectAssets = store.listAssets(project.id)
         const draftAsset = projectAssets.find((a) => a.kind === 'jianying_draft')
         const mp4Asset = projectAssets.find((a) => a.kind === 'generated_video')
-        expect(mp4Asset?.verificationStatus).toBe('verified')
+        expect(mp4Asset?.verificationStatus).toBe('pending_verification')
+        expect(mp4Asset?.durationMs ?? 0).toBeGreaterThan(0)
         expect(draftAsset).toBeDefined()
         expect(draftAsset!.verificationStatus).toBe('pending_verification')
         const meta = JSON.parse(draftAsset!.metadataJson) as {

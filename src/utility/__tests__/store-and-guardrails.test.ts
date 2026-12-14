@@ -300,7 +300,8 @@ describe('AdeStore, GuardrailEngine & Coordinator Planner', () => {
         kind: 'generated_video',
         filePath: videoPath,
         sha256: 'abc123',
-        verificationStatus: 'verified'
+        verificationStatus: 'verified',
+        durationMs: 15000
       })
       store.updateTask({ taskId: pubTask.id, targetArtifactId: asset.id })
 

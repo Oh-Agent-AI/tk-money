@@ -108,52 +108,27 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     }
 
     const tasksNow = store.listTasks(projectId)
-    const reviewTask =
-      tasksNow.find((t) => t.status === 'review' && hasActiveDependents(store, projectId, t.id)) ??
-      tasksNow.find((t) => t.status === 'review' && !pointedReviews.has(t.id)) ??
-      null
+    const reviewTask = tasksNow.find((t) => t.status === 'review' && !pointedReviews.has(t.id)) ?? null
     if (reviewTask) {
       const reviewItem = `「${reviewTask.title}」待验收`
-      if (hasActiveDependents(store, projectId, reviewTask.id)) {
-        try {
-          store.reviewTask({
-            taskId: reviewTask.id,
-            decision: 'approve',
-            actor: 'bot',
-            feedback: 'Bot 验收：产物已核验，后续依赖任务继续推进'
-          })
-          ctx.failureCounts.delete(reviewTask.id)
-          completedCount += 1
-          continue
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err)
-          if (humanCardAllowed(humanItems.length)) {
-            taskNeedsHumanCard(ctx, reviewTask, errMsg)
-            humanItems.push(`「${reviewTask.title}」验收失败：${errMsg}`)
-          } else {
-            stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
-          }
-          waitingOnHuman = true
-          break
-        }
-      }
-      // Review without dependents blocks nothing: point the human at it once
-      // and keep working on the remaining branches.
-      if (!pointedReviews.has(reviewTask.id)) {
-        if (!humanCardAllowed(humanItems.length)) {
-          stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
-          waitingOnHuman = true
-          break
-        }
-        pointedReviews.add(reviewTask.id)
-        appendNeedsYou(store, projectId, {
-          text: `任务「${reviewTask.title}」已生成产物并进入待验收，没有后续依赖任务，等你验收。`,
-          actions: [openTaskAction(reviewTask.id)],
-          taskId: reviewTask.id
-        })
-        humanItems.push(reviewItem)
+      // Review is a candidate, not an accepted delivery. Downstream stays blocked
+      // until a person accepts this task; having dependents does not auto-approve it.
+      if (!humanCardAllowed(humanItems.length)) {
+        stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
         waitingOnHuman = true
+        break
       }
+      pointedReviews.add(reviewTask.id)
+      const blocksDownstream = hasActiveDependents(store, projectId, reviewTask.id)
+      appendNeedsYou(store, projectId, {
+        text: blocksDownstream
+          ? `任务「${reviewTask.title}」已生成产物并进入待验收。下游任务会等到你验收通过后才继续，不会提前启动。`
+          : `任务「${reviewTask.title}」已生成产物并进入待验收，没有后续依赖任务，等你验收。`,
+        actions: [openTaskAction(reviewTask.id)],
+        taskId: reviewTask.id
+      })
+      humanItems.push(reviewItem)
+      waitingOnHuman = true
     }
 
     const ready = pickReadyTask(store, projectId)
@@ -213,8 +188,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     }
 
     if (task.status === 'review') {
-      // Handled at the top of the next iteration: the task is accepted when it
-      // still has dependents, otherwise the human gets a single pointer card.
+      // The next iteration points a person at it. It is not auto-accepted.
       continue
     }
 
@@ -257,7 +231,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     ).filter(
       (t) =>
         !attemptedGates.has(t.id) &&
-        dependencySatisfied(t.parentTaskId ? store.getTask(t.parentTaskId) : null)
+        dependencySatisfied(store, t)
     )
 
   for (const task of readyWithoutExecutor().filter((t) => !isPublishGateTask(t))) {
@@ -327,9 +301,13 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
   for (const t of store.listTasks(projectId)) {
     if (t.status !== 'todo') continue
-    const parent = t.parentTaskId ? store.getTask(t.parentTaskId) : null
-    if (parent && !dependencySatisfied(parent)) {
-      waitingOnTasks.push(`「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`)
+    if (t.parentTaskId && !dependencySatisfied(store, t)) {
+      const parent = store.getTask(t.parentTaskId)
+      waitingOnTasks.push(
+        parent
+          ? `「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`
+          : `「${t.title}」的上游任务不存在，已阻塞`
+      )
     }
   }
 
