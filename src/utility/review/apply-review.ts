@@ -1,6 +1,7 @@
 import type { ReviewTaskInput, SkillMeta, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
-import { isExecutorSupported, runTaskExecutor } from '../executor/task-executor'
+import { canAutoExecute, genericRuntimeGapReason } from '../../shared/execution'
+import { runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 
 export interface ApplyReviewDeps {
@@ -18,7 +19,9 @@ export interface ApplyReviewDeps {
 export async function applyReviewDecision(deps: ApplyReviewDeps, input: ReviewTaskInput): Promise<Task> {
   const reviewed = deps.store.reviewTask(input)
   if (input.decision !== 'reject') return reviewed
-  if (!isExecutorSupported(reviewed.agentRole)) return reviewed
+  if (!canAutoExecute(reviewed)) return reviewed
+  const runtimeId = deps.store.getRuntimeBinding(reviewed.agentRole, reviewed.projectId).runtimeId
+  if (genericRuntimeGapReason(reviewed, runtimeId)) return reviewed
 
   const result = await runTaskExecutor({
     store: deps.store,

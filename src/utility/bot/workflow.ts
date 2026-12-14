@@ -1,7 +1,7 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { isExecutorSupported } from '../executor/task-executor'
+import { classifyExecution, genericRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
 import {
   appendBotMessage,
   appendNeedsYou,
@@ -16,6 +16,7 @@ import {
   bindUpstreamArtifact,
   dependencySatisfied,
   hasActiveDependents,
+  automaticRunAllowed,
   pickReadyTask,
   skipCancelledBranches,
   sortByExecutionOrder
@@ -223,18 +224,45 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     return { waitingOnHuman: true, completedCount }
   }
 
-  // No supported executor work left. Among todo tasks whose role has no executor and whose
-  // dependencies are satisfied, publish tasks are approval gates; the rest are manual steps.
+  // No automatic executor work left. Explicit contracts that name a missing
+  // capability are blocked here. They are not handed to video replication.
   const readyWithoutExecutor = () =>
     sortByExecutionOrder(
       store
         .listTasks(projectId)
-        .filter((t) => t.status === 'todo' && !isExecutorSupported(t.agentRole))
+        .filter((t) => t.status === 'todo' && !automaticRunAllowed(store, t))
     ).filter(
       (t) =>
         !attemptedGates.has(t.id) &&
         dependencySatisfied(store, t)
     )
+
+  for (const task of readyWithoutExecutor()) {
+    const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
+    const runtimeGap = genericRuntimeGapReason(task, runtimeId)
+    if (classifyExecution(task).kind !== 'blocked' && !runtimeGap) continue
+    if (!humanCardAllowed(humanItems.length)) {
+      stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
+      waitingOnHuman = true
+      break
+    }
+    attemptedGates.add(task.id)
+    const reason = runtimeGap ?? nonAutomaticReason(task)
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: 'bot',
+      reason,
+      summary: reason
+    })
+    appendNeedsYou(store, projectId, {
+      text: `任务「${task.title}」${reason}`,
+      actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
+      taskId: task.id
+    })
+    humanItems.push(`「${task.title}」没有匹配的执行能力：${reason}`)
+    waitingOnHuman = true
+  }
 
   for (const task of readyWithoutExecutor().filter((t) => !isPublishGateTask(t))) {
     if (!humanCardAllowed(humanItems.length)) {
@@ -254,8 +282,9 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           m.text.includes(MANUAL_STEP_MARK)
       )
     if (!alreadyPointed) {
+      const reason = nonAutomaticReason(task)
       appendNeedsYou(store, projectId, {
-        text: `任务「${task.title}」的角色 ${task.agentRole} ${MANUAL_STEP_MARK}，需要人工完成。`,
+        text: `任务「${task.title}」${reason}`,
         actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
         taskId: task.id
       })

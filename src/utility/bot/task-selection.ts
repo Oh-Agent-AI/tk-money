@@ -2,7 +2,7 @@ import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency } from './dependency-gate'
 import type { AdeStore } from '../db/store'
-import { isExecutorSupported } from '../executor/task-executor'
+import { canAutoExecute, genericRuntimeGapReason } from '../../shared/execution'
 
 const PRIORITY_ORDER: Record<TaskPriority, number> = { P0: 0, P1: 1, P2: 2 }
 
@@ -50,10 +50,17 @@ export function skipCancelledBranches(store: AdeStore, projectId: string): Task[
   return skipped
 }
 
+/** Role dispatch can run, and a generic text task has a usable agent binding. */
+export function automaticRunAllowed(store: AdeStore, task: Task): boolean {
+  if (!canAutoExecute(task)) return false
+  const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
+  return genericRuntimeGapReason(task, runtimeId) == null
+}
+
 export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
   const tasks = store.listTasks(projectId)
   const candidates = sortByExecutionOrder(
-    tasks.filter((t) => t.status === 'todo' && isExecutorSupported(t.agentRole))
+    tasks.filter((t) => t.status === 'todo' && automaticRunAllowed(store, t))
   )
   for (const task of candidates) {
     if (dependencySatisfied(store, task)) return task

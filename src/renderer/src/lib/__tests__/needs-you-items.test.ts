@@ -101,7 +101,9 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     completedAt: null,
     createdAt: '2026-12-12T07:00:00.000Z',
     updatedAt: '2026-12-12T09:00:00.000Z',
-    ...overrides
+    ...overrides,
+    execution: overrides.execution ?? null,
+    executionContractError: overrides.executionContractError ?? null
   }
 }
 

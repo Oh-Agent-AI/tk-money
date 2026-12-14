@@ -37,6 +37,7 @@ import {
   type TaskType
 } from '../../shared/contracts'
 import { readBusinessProfile } from '../business/profile'
+import { readStoredExecution } from '../../shared/execution'
 import { parseJsonArray, type SqlRow } from './store-shared'
 
 function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabilities {
@@ -178,6 +179,7 @@ export function rowToTask(row: SqlRow): Task {
     targetArtifactId: row.target_artifact_id == null ? null : String(row.target_artifact_id),
     agentRole: String(row.agent_role) as Task['agentRole'],
     skills: parseJsonArray<string>(row.skills_json),
+    ...readStoredExecution(row.execution_json),
     status: String(row.status) as TaskStatus,
     stepCursor: row.step_cursor == null ? null : String(row.step_cursor),
     estimatedCostUsd: Number(row.estimated_cost_usd),

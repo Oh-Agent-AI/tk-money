@@ -1,5 +1,6 @@
 import { Check, CircleAlert, ClipboardList, Loader2, Target, TriangleAlert } from 'lucide-react'
 import type { BotMessage, OkrDraft, PlanPreviewItem } from '@shared/contracts'
+import { executionBadge } from '@shared/execution'
 import { ROLE_META } from '@renderer/components/task-card/meta'
 import { formatMetricValue } from '@renderer/components/okr/okr-helpers'
 import { useBotStore } from '@renderer/store/useBotStore'
@@ -17,6 +18,11 @@ function ItemBadges({ item }: { item: PlanPreviewItem }) {
       <span className={`px-1.5 py-0.5 rounded-md border ${ROLE_META[item.agentRole].className}`}>
         {ROLE_META[item.agentRole].label}
       </span>
+      {executionBadge(item.execution) && (
+        <span className="px-1.5 py-0.5 rounded-md border border-border bg-surface text-fg-subtle">
+          {executionBadge(item.execution)}
+        </span>
+      )}
       {item.accountName && <span className="text-fg-subtle">{item.accountName}</span>}
       {item.skuCode && (
         <span className="font-mono px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">

@@ -23,6 +23,7 @@ import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { usesEcommerceBaseline } from '../business/profile'
 import { getExecutorCapabilities, isExecutorSupported } from '../executor/task-executor'
+import { executionForPlanItem, stampPreviewItems } from '../../shared/execution'
 import {
   adjustPromotionModelItems,
   createPromotionTasks,
@@ -466,6 +467,9 @@ export function previewPlan(
     }
   }
 
+  const stamped = stampPreviewItems(items, ecommerceProject)
+  items.splice(0, items.length, ...stamped)
+
   const totalEstimatedCostUsd =
     Math.round(items.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
   const humanSteps = items.filter((item) => item.requiresHumanConfirm).length
@@ -484,8 +488,8 @@ export function previewPlan(
       ].join('\n')
     : [
         `【计划预览 · 尚未创建任务，未启动任何 Agent 执行】`,
-        `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项人工步骤，不代发、不投流。`,
-        `这不是电商带货模板。通用执行器尚未接入，所以内容起草不会启动视频流水线。`
+        `项目「${project.name}」（作用范围：${scopeDesc}）预计生成 ${items.length} 项任务，其中 ${executableSteps} 项由通用执行器起草文本或文档，其余需要人工发布或人工确认。`,
+        `不代发、不投流、不启动视频复刻或商品挂车。`
       ].join('\n')
 
   const preview: PlanPreview = {
@@ -707,7 +711,7 @@ export async function previewPlanWithRuntime(
       ? []
       : [
           '5. 不要安排带货、挂车、商品链接、购物车、视频复刻、剪映或广告花费。换一种说法也不行。',
-          '6. 内容起草使用 coordinator，作为人工步骤。本轮没有通用执行器，不要把视频角色当成已经能执行。'
+          '6. 内容起草由宿主指定执行方式 agent、执行器 generic_agent，只交付文本或文档。可以保留 research、creative、compliance 作为责任角色，但不要安排视频复刻、视频拆解或带货。发布保持人工。'
         ]),
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
@@ -770,7 +774,7 @@ export async function previewPlanWithRuntime(
         summary: cap.summary
       }))
     )}`,
-    `本地规则参考基线（${ecommerceProject ? '电商短视频' : '推广人工步骤，不是带货模板'}）：${JSON.stringify(
+    `本地规则参考基线（${ecommerceProject ? '电商短视频' : '推广文本与人工发布，不是带货模板'}）：${JSON.stringify(
       baseline.items.map((item) => ({
         key: item.key,
         title: item.title,
@@ -778,7 +782,9 @@ export async function previewPlanWithRuntime(
         agentRole: item.agentRole,
         accountTrackId: item.accountTrackId,
         skuId: item.skuId,
-        dependsOnKey: item.dependsOnKey
+        dependsOnKey: item.dependsOnKey,
+        executionMode: item.execution?.mode ?? null,
+        executorId: item.execution?.executorId ?? null
       }))
     )}`
   ].join('\n')
@@ -895,9 +901,10 @@ export async function previewPlanWithRuntime(
       })
     }
 
-    const plannedItems = ecommerceProject
-      ? sanitizedItems
-      : adjustPromotionModelItems(sanitizedItems, sanitizeWarnings)
+    const plannedItems = stampPreviewItems(
+      ecommerceProject ? sanitizedItems : adjustPromotionModelItems(sanitizedItems, sanitizeWarnings),
+      ecommerceProject
+    )
 
     if (plannedItems.length === 0) {
       throw new Error(
@@ -1152,6 +1159,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
           : promotionAcceptanceCriteria(row.item.taskType),
         agentRole: row.item.agentRole,
         skills: row.resolvedSkills,
+        execution:
+          row.item.execution ?? executionForPlanItem(row.item, ecommerceProject),
         estimatedCostUsd: row.item.estimatedCostUsd
       })
 
@@ -1225,7 +1234,7 @@ export function planTasksFromPrompt(
       actor: 'coordinator',
       action: 'coordinator.plan',
       decision: 'allowed',
-      reason: `按经营目标整理 ${planned.createdTasks.length} 个人工步骤（不代发、不投流）`,
+      reason: `按经营目标整理 ${planned.createdTasks.length} 个任务（文本起草与人工发布分开，不代发、不投流）`,
       metadataJson: JSON.stringify({
         prompt,
         taskIds: planned.createdTasks.map((task) => task.id),
@@ -1264,6 +1273,10 @@ export function planTasksFromPrompt(
       description: `响应指令「${prompt}」：对竞品视频做真实抽帧，按片长套用分镜骨架模板；绑定模型时由模型根据关键帧改写镜头描述与口播，否则保存模板草稿并转人工在素材工坊完成。`,
       agentRole: 'research',
       skills: researchSkills,
+      execution: executionForPlanItem(
+        { agentRole: 'research', taskType: 'research', skills: researchSkills },
+        true
+      ),
       estimatedCostUsd: 0.4
     })
     createdTasks.push(researchTask)
@@ -1311,6 +1324,10 @@ export function planTasksFromPrompt(
         description: `账号处于 warmup 阶段，严格禁止挂车。围绕「${prompt}」制作泛兴趣/高完播涨粉短片，不附带商品链接。`,
         agentRole: 'creative',
         skills: creativeSkills,
+        execution: executionForPlanItem(
+          { agentRole: 'creative', taskType: 'content', skills: creativeSkills },
+          true
+        ),
         estimatedCostUsd: 0.6
       })
 
@@ -1327,6 +1344,14 @@ export function planTasksFromPrompt(
         }；绑定模型时附加 AI 审片。`,
         agentRole: 'compliance',
         skills: filterSkills([platSkill, 'stage-warmup'], availableSkillIds),
+        execution: executionForPlanItem(
+          {
+            agentRole: 'compliance',
+            taskType: 'compliance',
+            skills: filterSkills([platSkill, 'stage-warmup'], availableSkillIds)
+          },
+          true
+        ),
         estimatedCostUsd: 0.15
       })
 
@@ -1341,6 +1366,10 @@ export function planTasksFromPrompt(
         description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布，再回来登记平台内容 ID；不挂载商品。`,
         agentRole: chRole,
         skills: filterSkills([platSkill], availableSkillIds),
+        execution: executionForPlanItem(
+          { agentRole: chRole, taskType: 'publish', skills: filterSkills([platSkill], availableSkillIds) },
+          true
+        ),
         estimatedCostUsd: 0
       })
 
@@ -1374,6 +1403,10 @@ export function planTasksFromPrompt(
         description: `账号处于 ${account.stage} 阶段。响应「${prompt}」，锁骨架换血肉、优先绑定工厂实拍商品槽位，输出差异化变体成片与剪映可编辑草稿。`,
         agentRole: 'creative',
         skills: creativeSkills,
+        execution: executionForPlanItem(
+          { agentRole: 'creative', taskType: 'content', skills: creativeSkills },
+          true
+        ),
         estimatedCostUsd: 1.5
       })
 
@@ -1390,6 +1423,14 @@ export function planTasksFromPrompt(
         }；绑定模型时附加 AI 审片（竞品水印、实物一致性与前 3 秒钩子质量）。`,
         agentRole: 'compliance',
         skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+        execution: executionForPlanItem(
+          {
+            agentRole: 'compliance',
+            taskType: 'compliance',
+            skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds)
+          },
+          true
+        ),
         estimatedCostUsd: 0.2
       })
 
@@ -1404,6 +1445,14 @@ export function planTasksFromPrompt(
         description: `系统不操作平台。合规通过后提交发布审批，由你批准后在账号「${account.name}」的隔离浏览器里手动发布并挂载 ${skuLabel}，再回来登记平台内容 ID。`,
         agentRole: chRole,
         skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds),
+        execution: executionForPlanItem(
+          {
+            agentRole: chRole,
+            taskType: 'publish',
+            skills: filterSkills([platSkill, 'stage-conversion'], availableSkillIds)
+          },
+          true
+        ),
         estimatedCostUsd: 0
       })
 
@@ -1425,6 +1474,14 @@ export function planTasksFromPrompt(
       description: `当前项目暂无处于活跃执行阶段的账号轨道。响应「${prompt}」，先完成 SKU 优先级确认并推动至少一个账号进入 warmup/selling 阶段。`,
       agentRole: 'research',
       skills: filterSkills([categorySkill], availableSkillIds),
+      execution: executionForPlanItem(
+        {
+          agentRole: 'research',
+          taskType: 'research',
+          skills: filterSkills([categorySkill], availableSkillIds)
+        },
+        true
+      ),
       estimatedCostUsd: 0.1
     })
     createdTasks.push(fallbackTask)

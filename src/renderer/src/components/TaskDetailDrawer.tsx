@@ -12,6 +12,7 @@ import {
   X
 } from 'lucide-react'
 import type { Approval, Asset, ExecutorCapability } from '@shared/contracts'
+import { executionBadge } from '@shared/execution'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { QuickActions } from '@renderer/components/task-card/QuickActions'
@@ -267,6 +268,11 @@ export function TaskDetailDrawer() {
               <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${roleMeta.className}`}>
                 {TASK_TYPE_LABEL[task.taskType]} · {roleMeta.label}
               </span>
+              {executionBadge(task.execution) && (
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded border border-border bg-surface text-fg-subtle">
+                  {executionBadge(task.execution)}
+                </span>
+              )}
               {task.blockedReason && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-warning-surface text-warning-fg border border-warning-fg/30 text-[11px]">
                   <AlertTriangle className="w-3 h-3" />

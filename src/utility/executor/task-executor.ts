@@ -15,7 +15,9 @@ import type {
   Task,
   TaskStatus
 } from '../../shared/contracts'
+import { classifyExecution, genericRuntimeGapReason } from '../../shared/execution'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import { executeGenericAgentTask } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -342,6 +344,40 @@ function countKeyframesInDir(keyframesDir: string): number {
   }
 }
 
+function refuseUnmatchedExecution(ctx: {
+  store: AdeStore
+  task: Task
+  binding: RuntimeBinding
+  triggeredBy: string
+  retryOfRunId?: string
+  reason: string
+}): { task: Task; run: AgentRun } {
+  const run = ctx.store.createAgentRun({
+    taskId: ctx.task.id,
+    projectId: ctx.task.projectId,
+    agentRole: ctx.task.agentRole,
+    runtimeId: ctx.binding.runtimeId,
+    modelUsed: ctx.binding.modelOverride,
+    triggeredBy: ctx.triggeredBy,
+    status: 'failed',
+    retryOfRunId: ctx.retryOfRunId ?? null
+  })
+  const finished = ctx.store.updateAgentRun(run.id, {
+    status: 'failed',
+    errorMessage: ctx.reason,
+    summary: ctx.reason,
+    finishedAt: nowIso()
+  })
+  const blocked = ctx.store.transitionTask({
+    taskId: ctx.task.id,
+    toStatus: 'needs_you',
+    actor: ctx.task.agentRole,
+    reason: ctx.reason,
+    summary: ctx.reason
+  })
+  return { task: blocked, run: finished }
+}
+
 function pauseTaskForGuardrail(ctx: {
   store: AdeStore
   task: Task
@@ -493,9 +529,11 @@ export async function runTaskExecutor(
     throw new Error(`任务不存在: ${taskId}`)
   }
 
-  // 1. Honest capability check: NEVER fabricate progress for unsupported roles
-  const cap = getExecutorCapability(task.agentRole)
-  if (!cap.supported) {
+  // Historical rows still dispatch by role. An explicit contract never falls
+  // through to a different business when its capability is missing.
+  const dispatch = classifyExecution(task)
+  if (dispatch.kind === 'legacy_unsupported') {
+    const cap = getExecutorCapability(task.agentRole)
     throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器：${cap.summary}`)
   }
 
@@ -513,6 +551,36 @@ export async function runTaskExecutor(
   // 执行 Agent 的绑定同样按项目解析：项目自设 > 全局默认（界面第 1 波暂不做项目级入口）
   const binding = store.getRuntimeBinding(task.agentRole, task.projectId)
   const cliRunner = cliRunnerOverride ?? runStructuredCli
+
+  if (dispatch.kind === 'human') {
+    throw new Error(dispatch.reason)
+  }
+  if (dispatch.kind === 'blocked') {
+    return refuseUnmatchedExecution({
+      store,
+      task,
+      binding,
+      triggeredBy,
+      retryOfRunId,
+      reason: dispatch.reason
+    })
+  }
+
+  // The role binding is the runtime. local_builtin is the default and is not an
+  // agent, so generic text stops here: no run, no failed task, no video path.
+  const runtimeGap = genericRuntimeGapReason(task, binding.runtimeId)
+  if (runtimeGap) {
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: task.agentRole,
+      reason: runtimeGap,
+      summary: runtimeGap
+    })
+    throw new Error(runtimeGap)
+  }
+
+  const executorId = dispatch.executorId
 
   // 2. Same dependency gate as the scheduler: missing, review, rejected and
   //    version-mismatched parents do not start a run that is left active.
@@ -576,9 +644,9 @@ export async function runTaskExecutor(
   mkdirSync(runWorkDir, { recursive: true })
   appendExecutorLog(
     logPath,
-    `[executor] start run=${initialRun.id} task=${task.id} role=${task.agentRole} runtime=${binding.runtimeId}${
+    `[executor] start run=${initialRun.id} task=${task.id} role=${task.agentRole} executor=${executorId} runtime=${binding.runtimeId}${
       binding.modelOverride ? ` model=${binding.modelOverride}` : ''
-    }`
+    } cost=unknown`
   )
 
   const run = store.updateAgentRun(initialRun.id, { logPath })
@@ -610,7 +678,26 @@ export async function runTaskExecutor(
     }
 
     let result: { task: Task; run: AgentRun }
-    if (task.agentRole === 'research') {
+    if (executorId === 'generic_agent') {
+      const execution = dispatch.kind === 'run' ? dispatch.execution : null
+      if (!execution) {
+        throw new Error('通用执行缺少执行契约，不会改走视频复刻')
+      }
+      result = await executeGenericAgentTask({
+        store,
+        guardrails,
+        task,
+        execution,
+        run,
+        binding,
+        runWorkDir,
+        logPath,
+        signal: controller.signal,
+        cliRunner,
+        skills,
+        pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision })
+      })
+    } else if (executorId === 'video_research') {
       result = await executeResearchTask({
         store,
         guardrails,
@@ -624,7 +711,7 @@ export async function runTaskExecutor(
         cliRunner,
         skills
       })
-    } else if (task.agentRole === 'creative') {
+    } else if (executorId === 'video_replication') {
       result = await executeCreativeTask({
         store,
         guardrails,
@@ -639,7 +726,7 @@ export async function runTaskExecutor(
         mmxGeneratorOverride,
         skills
       })
-    } else if (task.agentRole === 'compliance') {
+    } else if (executorId === 'video_compliance') {
       result = await executeComplianceTask({
         store,
         guardrails,
@@ -653,7 +740,7 @@ export async function runTaskExecutor(
         skills
       })
     } else {
-      throw new Error(`未实现的执行器角色: ${task.agentRole}`)
+      throw new Error(`没有匹配的执行能力：${executorId}。不会改走视频复刻或带货。`)
     }
 
     appendExecutorLog(

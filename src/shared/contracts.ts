@@ -94,6 +94,49 @@ export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated'
 
 export type TaskType = 'content' | 'publish' | 'research' | 'compliance' | 'general'
 
+/**
+ * How a task is carried out. Role stays a responsibility and a runtime binding.
+ * New tasks store this explicitly. Null on a task means a historical row that
+ * still follows the old role path.
+ */
+export type ExecutionMode = 'agent' | 'builtin' | 'human'
+
+export type ExecutorId =
+  | 'generic_agent'
+  | 'video_research'
+  | 'video_replication'
+  | 'video_compliance'
+
+/**
+ * Output kinds named so later content-package work uses the same words.
+ * This round only registers text and document files. image, video,
+ * structured_data and content_package are not a second artifact system:
+ * video files stay generated_video until that later package.
+ */
+export type OutputKind =
+  | 'document'
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'structured_data'
+  | 'content_package'
+
+export interface OutputSpec {
+  key: string
+  kind: OutputKind
+  required: boolean
+  acceptanceCriteria: string[]
+}
+
+export interface TaskExecution {
+  mode: ExecutionMode
+  executorId: ExecutorId | null
+  runtimeBindingId: string | null
+  skillIds: string[]
+  inputArtifactIds: string[]
+  expectedOutputs: OutputSpec[]
+}
+
 export type TaskPriority = 'P0' | 'P1' | 'P2'
 
 export type SprintStatus = 'active' | 'closed'
@@ -398,7 +441,14 @@ export interface Asset {
   inputHash: string | null
   outputLabel: string | null
   verificationStatus: AssetVerificationStatus
-  kind: 'raw_footage' | 'product_image' | 'generated_video' | 'jianying_draft' | 'audio'
+  kind:
+    | 'raw_footage'
+    | 'product_image'
+    | 'generated_video'
+    | 'jianying_draft'
+    | 'audio'
+    | 'document'
+    | 'text'
   filePath: string
   sha256: string
   durationMs: number | null
@@ -481,6 +531,10 @@ export interface Task {
   targetArtifactId: string | null
   agentRole: AgentRole
   skills: string[]
+  /** Null on historical tasks: dispatch still follows the role. */
+  execution: TaskExecution | null
+  /** Set when execution JSON is present but illegal. Never treated as a historical task. */
+  executionContractError: string | null
   status: TaskStatus
   stepCursor: string | null
   estimatedCostUsd: number
@@ -514,6 +568,8 @@ export interface CreateTaskInput {
   targetArtifactId?: string | null
   agentRole: AgentRole
   skills?: string[]
+  /** Omit for historical-style rows. New plans pass an explicit contract. */
+  execution?: TaskExecution | null
   estimatedCostUsd?: number
   isDemo?: boolean
 }
@@ -821,6 +877,8 @@ export interface PlanPreviewItem {
   humanConfirmNote: string | null
   dependsOnKey: string | null
   executorSupported: boolean
+  /** Host-assigned. The model does not invent a second execution shape. */
+  execution?: TaskExecution
 }
 
 export interface PlanPreview {

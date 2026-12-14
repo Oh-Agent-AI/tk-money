@@ -5,8 +5,29 @@ import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './s
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
 
+const TEXT_DELIVERY_KINDS = new Set<Asset['kind']>(['document', 'text'])
+
+/** Creative + generic_agent text is still taskType content. It is not a video. */
+function isGenericTextContent(task: Task): boolean {
+  if (task.executionContractError) return false
+  const execution = task.execution
+  if (!execution || execution.mode !== 'agent' || execution.executorId !== 'generic_agent') {
+    return false
+  }
+  return !execution.expectedOutputs.some(
+    (output) => output.required && output.kind !== 'document' && output.kind !== 'text'
+  )
+}
+
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  if (task.taskType === 'content' && isGenericTextContent(task)) {
+    const texts = linked.filter((asset) => TEXT_DELIVERY_KINDS.has(asset.kind))
+    if (texts.length === 0) {
+      throw new Error('无法验收内容任务：通用文本交付缺少可读的文档或文本，不能用视频成片代替')
+    }
+    return texts
+  }
   if (task.taskType === 'content') {
     const video = task.targetArtifactId
       ? (linked.find((asset) => asset.id === task.targetArtifactId) ?? null)

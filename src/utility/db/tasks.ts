@@ -1,4 +1,5 @@
 import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
+import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { rowToTask } from './rows'
 import type { AdeStore } from './store'
@@ -42,6 +43,14 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
   const project = store.getProject(input.projectId)
   const taskType: TaskType = input.taskType ?? defaultTaskTypeForRole(input.agentRole)
   const isDemo = input.isDemo ?? Boolean(project?.isDemo)
+  let executionJson: string | null = null
+  if (input.execution) {
+    const parsed = parseTaskExecution(input.execution)
+    if ('error' in parsed) {
+      throw new Error(parsed.error)
+    }
+    executionJson = JSON.stringify(parsed.execution)
+  }
 
   let addedInSprint = 0
   if (input.sprintId) {
@@ -63,7 +72,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           sprint_id, added_in_sprint, task_type, title, deliverable, description,
           assignee, priority, blocked_reason, acceptance_criteria_json,
           review_feedback, publish_copy, target_artifact_id,
-          agent_role, skills_json, status, step_cursor,
+          agent_role, skills_json, execution_json, status, step_cursor,
           estimated_cost_usd, actual_cost_usd, retry_count,
           output_summary, error_message, is_demo, started_at, completed_at,
           created_at, updated_at
@@ -72,7 +81,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           NULL, ?, ?,
-          ?, ?, 'todo', NULL,
+          ?, ?, ?, 'todo', NULL,
           ?, 0, 0,
           NULL, NULL, ?, NULL, NULL,
           ?, ?
@@ -99,6 +108,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         input.targetArtifactId ?? null,
         input.agentRole,
         JSON.stringify(input.skills ?? []),
+        executionJson,
         input.estimatedCostUsd ?? 0,
         isDemo ? 1 : 0,
         now,
