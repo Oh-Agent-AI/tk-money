@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
 
 export interface VideoClassificationInput {
@@ -39,6 +40,26 @@ function technicalProbeFailed(asset: Asset): boolean {
 }
 
 /**
+ * Acceptance is synchronous (SQLite transitions call it), so hash the file in
+ * chunks here instead of loading a whole video into memory.
+ */
+function fileSha256Sync(filePath: string): string {
+  const hash = createHash('sha256')
+  const fd = openSync(filePath, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024)
+    let bytesRead = 0
+    do {
+      bytesRead = readSync(fd, buffer, 0, buffer.length, null)
+      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead))
+    } while (bytesRead > 0)
+  } finally {
+    closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+/**
  * Returns a reason the asset cannot be treated as an acceptable delivery.
  * Null means the technical evidence is sufficient for a human accept / publish bind.
  * Video requires a successful probe (positive duration, verified). File existence is not enough.
@@ -64,6 +85,19 @@ export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: As
   }
   if (stat.isDirectory()) {
     return null
+  }
+  // The hash recorded at registration is the identity of the approved artifact.
+  // Recompute it from disk so a swapped or edited file cannot pass acceptance or
+  // publish binding under the old hash.
+  let actualSha256: string
+  try {
+    actualSha256 = fileSha256Sync(asset.filePath)
+  } catch {
+    return `产物 ${asset.id} 源文件缺失或不可读`
+  }
+  const recordedSha256 = (asset.sha256 ?? '').trim().toLowerCase()
+  if (!recordedSha256 || recordedSha256 !== actualSha256) {
+    return `产物 ${asset.id} 源文件哈希与登记不一致（文件可能已被改动或替换），不能作为合格交付`
   }
   const placeholders = placeholderShotIdsOf(asset)
   if (placeholders.length > 0) {

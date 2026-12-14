@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -21,6 +22,10 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
     const filePath = join(tempDir, fileName)
     writeFileSync(filePath, content, 'utf-8')
     return filePath
+  }
+
+  function sha256Of(filePath: string): string {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex')
   }
 
   beforeEach(() => {
@@ -234,7 +239,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       versionNo: store.getNextAssetVersion(contentTask.id),
       kind: 'generated_video',
       filePath: videoFile,
-      sha256: 'sha256_v1',
+      sha256: sha256Of(videoFile),
       outputLabel: 'MP4 成片 v1'
     })
     expect(artifact.versionNo).toBe(1)
@@ -276,6 +281,9 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
 
     // Restore file on disk, move back to review. A readable file without probe evidence is not acceptable.
     writeFileSync(videoFile, 'repaired-mp4-data', 'utf-8')
+    store.db
+      .prepare('UPDATE assets SET sha256 = ? WHERE id = ?')
+      .run(sha256Of(videoFile), artifact.id)
     store.transitionTask({ taskId: contentTask.id, toStatus: 'review' })
     expect(() =>
       store.reviewTask({ taskId: contentTask.id, decision: 'approve', feedback: '还没有技术核验' })
@@ -345,7 +353,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       projectId: project.id,
       kind: 'generated_video',
       filePath: video1Path,
-      sha256: 'hash_v1',
+      sha256: sha256Of(video1Path),
       verificationStatus: 'verified',
       durationMs: 15000
     })
@@ -353,7 +361,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       projectId: project.id,
       kind: 'generated_video',
       filePath: video2Path,
-      sha256: 'hash_v2',
+      sha256: sha256Of(video2Path),
       verificationStatus: 'verified',
       durationMs: 15000
     })
@@ -455,7 +463,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       projectId: project.id,
       kind: 'generated_video',
       filePath: videoPath,
-      sha256: 'hash_dedup',
+      sha256: sha256Of(videoPath),
       verificationStatus: 'verified',
       durationMs: 15000
     })
@@ -619,7 +627,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       versionNo: 1,
       kind: 'generated_video',
       filePath: mp4Path,
-      sha256: 'sha_mp4',
+      sha256: sha256Of(mp4Path),
       verificationStatus: 'verified',
       durationMs: 15000
     })
@@ -629,7 +637,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       versionNo: 1,
       kind: 'jianying_draft',
       filePath: draftPath,
-      sha256: 'sha_draft'
+      sha256: sha256Of(draftPath)
     })
     store.transitionTask({ taskId: contentDoneTask.id, toStatus: 'running' })
     store.transitionTask({ taskId: contentDoneTask.id, toStatus: 'review' })
@@ -760,7 +768,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       versionNo: 1,
       kind: 'generated_video',
       filePath: f1,
-      sha256: 's1',
+      sha256: sha256Of(f1),
       metadataJson: JSON.stringify({ benchmarkId: 'bm_100' })
     })
     expect(store.getNextAssetVersion(tContent.id)).toBe(2)
@@ -910,7 +918,7 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
         projectId: project.id,
         kind: 'generated_video',
         filePath: videoPath,
-        sha256: `sha_${platformContentId}`,
+        sha256: sha256Of(videoPath),
         verificationStatus: 'verified',
         durationMs: 15000
       })
