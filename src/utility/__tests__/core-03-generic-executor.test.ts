@@ -234,18 +234,23 @@ describe('CORE-03 explicit execution and generic agent', () => {
         agentRole: 'coordinator',
         execution: genericDocumentExecution([])
       })
-      const unavailableResult = await runTaskExecutor({
-        store,
-        guardrails,
-        dataDir,
-        taskId: unavailable.id,
-        cliRunnerOverride: async () => {
-          throw new Error('不应调用不可用运行时')
-        }
-      })
-      expect(unavailableResult.task.status).toBe('failed')
-      expect(unavailableResult.run.status).toBe('failed')
-      expect(unavailableResult.run.errorMessage).toMatch(/Runtime 不可用/)
+      await expect(
+        runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: unavailable.id,
+          cliRunnerOverride: async () => {
+            throw new Error('不应调用不可用运行时')
+          }
+        })
+      ).rejects.toThrow(/没有可用的 Agent/)
+      const blocked = store.getTask(unavailable.id)
+      expect(blocked?.status).toBe('needs_you')
+      expect(blocked?.status).not.toBe('failed')
+      expect(blocked?.blockedReason).toMatch(/local_builtin/)
+      expect(blocked?.blockedReason).toMatch(/不会改走视频复刻或带货/)
+      expect(store.listAgentRuns(unavailable.id)).toHaveLength(0)
       expect(store.listTaskArtifacts(unavailable.id)).toHaveLength(0)
 
       const empty = store.createTask({
@@ -446,6 +451,212 @@ describe('CORE-03 explicit execution and generic agent', () => {
         taskId: creativeTask!.id
       })
       expect(videoResult.task.blockedReason).toMatch(/分镜蓝图/)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('accepts a content generic document and still requires a verified video for video content', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '文案', category: '栏目' })
+      const textTask = store.createTask({
+        projectId: project.id,
+        taskType: 'content',
+        title: 'X 文案',
+        agentRole: 'creative',
+        execution: genericDocumentExecution([])
+      })
+      store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
+      const drafted = await runTaskExecutor({
+        store,
+        guardrails,
+        dataDir,
+        taskId: textTask.id,
+        cliRunnerOverride: textRunner('一条可以发出去的介绍。')
+      })
+      expect(drafted.task.status).toBe('review')
+      const accepted = store.reviewTask({
+        taskId: textTask.id,
+        decision: 'approve',
+        feedback: '文案可以用'
+      })
+      expect(accepted.status).toBe('done')
+      const document = store.listTaskArtifacts(textTask.id)[0]
+      expect(document.kind).toBe('document')
+      expect(document.verificationStatus).toBe('verified')
+
+      const historical = store.createTask({
+        projectId: project.id,
+        taskType: 'content',
+        title: '旧的视频任务',
+        agentRole: 'creative'
+      })
+      const notePath = join(dataDir, 'not-a-video.md')
+      writeFileSync(notePath, '只有文字，不是成片', 'utf-8')
+      store.createAsset({
+        projectId: project.id,
+        taskId: historical.id,
+        kind: 'document',
+        filePath: notePath,
+        sha256: 'doc-only',
+        outputLabel: '文档'
+      })
+      store.transitionTask({ taskId: historical.id, toStatus: 'review', actor: 'user' })
+      expect(() =>
+        store.reviewTask({ taskId: historical.id, decision: 'approve', feedback: '当成片收下' })
+      ).toThrow(/缺少已通过技术核验的成片/)
+      expect(store.getTask(historical.id)?.status).toBe('review')
+
+      const explicitVideo = store.createTask({
+        projectId: project.id,
+        taskType: 'content',
+        title: '显式复刻',
+        agentRole: 'creative',
+        execution: videoExecution('video_replication')
+      })
+      store.createAsset({
+        projectId: project.id,
+        taskId: explicitVideo.id,
+        kind: 'document',
+        filePath: notePath,
+        sha256: 'doc-only-2',
+        outputLabel: '文档'
+      })
+      store.transitionTask({ taskId: explicitVideo.id, toStatus: 'review', actor: 'user' })
+      expect(() =>
+        store.reviewTask({ taskId: explicitVideo.id, decision: 'approve', feedback: '当成片收下' })
+      ).toThrow(/缺少已通过技术核验的成片/)
+
+      const clipPath = join(dataDir, 'clip.mp4')
+      writeFileSync(clipPath, 'fake-mp4-bytes', 'utf-8')
+      const clip = store.createAsset({
+        projectId: project.id,
+        taskId: explicitVideo.id,
+        kind: 'generated_video',
+        filePath: clipPath,
+        sha256: 'clip',
+        outputLabel: '成片',
+        verificationStatus: 'pending_verification',
+        durationMs: 1000
+      })
+      store.updateTask({ taskId: explicitVideo.id, targetArtifactId: clip.id, actor: 'user' })
+      expect(() =>
+        store.reviewTask({ taskId: explicitVideo.id, decision: 'approve', feedback: '还没核验' })
+      ).toThrow(/技术核验/)
+
+      store.db
+        .prepare("UPDATE assets SET verification_status = 'verified', duration_ms = 15000 WHERE id = ?")
+        .run(clip.id)
+      const videoAccepted = store.reviewTask({
+        taskId: explicitVideo.id,
+        decision: 'approve',
+        feedback: '成片可以'
+      })
+      expect(videoAccepted.status).toBe('done')
+      expect(store.getAsset(clip.id)?.verificationStatus).toBe('verified')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('does not start the default promotion draft when coordinator is local_builtin', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({
+        name: '默认推广',
+        category: '栏目',
+        businessProfile: {
+          domain: 'creator',
+          goal: 'traffic',
+          purpose: 'promotion',
+          skillIds: [],
+          knowledgeRefs: []
+        }
+      })
+      store.createAccountTrack({
+        projectId: project.id,
+        name: '主号',
+        platform: 'x',
+        accountKind: 'x_profile',
+        stage: 'warmup'
+      })
+      expect(store.getRuntimeBinding('coordinator', project.id).runtimeId).toBe('local_builtin')
+      const preview = previewPlan(store, SKILLS, project.id, '写一条介绍')
+      const confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId: project.id })
+      const draft = confirmed.createdTasks.find((task) => task.execution?.executorId === 'generic_agent')
+      expect(draft?.agentRole).toBe('coordinator')
+      let runCalls = 0
+      await runWorkflowLoop({
+        store,
+        guardrails,
+        dataDir,
+        projectId: project.id,
+        runTask: async () => {
+          runCalls += 1
+          throw new Error('不应在没有可用 Agent 时启动执行')
+        },
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      expect(runCalls).toBe(0)
+      const blocked = store.getTask(draft!.id)
+      expect(blocked?.status).toBe('needs_you')
+      expect(blocked?.blockedReason).toMatch(/local_builtin/)
+      expect(blocked?.blockedReason).toMatch(/通用文本执行不会开始/)
+      expect(blocked?.blockedReason).toMatch(/不会改走视频复刻或带货/)
+      expect(store.listAgentRuns(draft!.id)).toHaveLength(0)
+      const publish = confirmed.createdTasks.find((task) => task.taskType === 'publish')
+      expect(store.getTask(publish!.id)?.status).toBe('todo')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('reaches review for a promotion draft once coordinator is bound to a brain CLI', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({
+        name: '已绑定推广',
+        category: '栏目',
+        businessProfile: {
+          domain: 'creator',
+          goal: 'traffic',
+          purpose: 'promotion',
+          skillIds: [],
+          knowledgeRefs: []
+        }
+      })
+      store.createAccountTrack({
+        projectId: project.id,
+        name: '主号',
+        platform: 'x',
+        accountKind: 'x_profile',
+        stage: 'warmup'
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const preview = previewPlan(store, SKILLS, project.id, '写一条介绍')
+      const confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId: project.id })
+      const draft = confirmed.createdTasks.find((task) => task.execution?.executorId === 'generic_agent')
+      await runWorkflowLoop({
+        store,
+        guardrails,
+        dataDir,
+        projectId: project.id,
+        runTask: (options) =>
+          runTaskExecutor({
+            ...options,
+            cliRunnerOverride: textRunner('注入的正文，不是一次真实 CLI 调用。')
+          }),
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      const reviewed = store.getTask(draft!.id)
+      expect(reviewed?.status).toBe('review')
+      expect(store.listAgentRuns(draft!.id)[0]?.status).toBe('succeeded')
+      expect(readFileSync(store.listTaskArtifacts(draft!.id)[0].filePath, 'utf-8')).toContain(
+        '注入的正文'
+      )
     } finally {
       store.close()
     }

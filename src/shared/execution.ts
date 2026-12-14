@@ -315,6 +315,25 @@ export function canAutoExecute(
   return dispatch.kind === 'run' || dispatch.kind === 'legacy'
 }
 
+/** A bound brain CLI. local_builtin and the media runtime are not agents. */
+export function isUsableAgentRuntime(runtimeId: string): boolean {
+  return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
+}
+
+/**
+ * Generic text uses the task role's own runtime binding.
+ * A missing agent is a block, not a started run and not a video fallback.
+ */
+export function genericRuntimeGapReason(
+  task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>,
+  runtimeId: string
+): string | null {
+  const dispatch = classifyExecution(task)
+  if (dispatch.kind !== 'run' || dispatch.executorId !== 'generic_agent') return null
+  if (isUsableAgentRuntime(runtimeId)) return null
+  return `角色 ${task.agentRole} 当前绑定 ${runtimeId}，没有可用的 Agent。通用文本执行不会开始，也不会改走视频复刻或带货。`
+}
+
 export function nonAutomaticReason(
   task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>
 ): string {

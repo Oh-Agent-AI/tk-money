@@ -72,7 +72,7 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
     if (runtimeId === 'local_builtin' || runtimeId === 'cli_mmx') {
       issues.push({
         kind: 'runtime',
-        message: `任务「${item.title}」的通用执行需要为角色 ${item.agentRole} 绑定可用的 Agent。当前运行时不可用，执行会记为失败，不会改走视频。`,
+        message: `任务「${item.title}」的通用执行需要为角色 ${item.agentRole} 绑定可用的 Agent。当前没有可用的 Agent，执行不会开始，也不会改走视频复刻或带货。`,
         blocking: true
       })
     }

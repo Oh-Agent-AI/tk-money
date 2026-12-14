@@ -1,7 +1,7 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { canAutoExecute, classifyExecution, nonAutomaticReason } from '../../shared/execution'
+import { classifyExecution, genericRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
 import {
   appendBotMessage,
   appendNeedsYou,
@@ -16,6 +16,7 @@ import {
   bindUpstreamArtifact,
   dependencySatisfied,
   hasActiveDependents,
+  automaticRunAllowed,
   pickReadyTask,
   skipCancelledBranches,
   sortByExecutionOrder
@@ -229,7 +230,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     sortByExecutionOrder(
       store
         .listTasks(projectId)
-        .filter((t) => t.status === 'todo' && !canAutoExecute(t))
+        .filter((t) => t.status === 'todo' && !automaticRunAllowed(store, t))
     ).filter(
       (t) =>
         !attemptedGates.has(t.id) &&
@@ -237,14 +238,16 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     )
 
   for (const task of readyWithoutExecutor()) {
-    if (classifyExecution(task).kind !== 'blocked') continue
+    const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
+    const runtimeGap = genericRuntimeGapReason(task, runtimeId)
+    if (classifyExecution(task).kind !== 'blocked' && !runtimeGap) continue
     if (!humanCardAllowed(humanItems.length)) {
       stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
       waitingOnHuman = true
       break
     }
     attemptedGates.add(task.id)
-    const reason = nonAutomaticReason(task)
+    const reason = runtimeGap ?? nonAutomaticReason(task)
     store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',

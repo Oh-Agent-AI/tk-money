@@ -15,7 +15,7 @@ import type {
   Task,
   TaskStatus
 } from '../../shared/contracts'
-import { classifyExecution } from '../../shared/execution'
+import { classifyExecution, genericRuntimeGapReason } from '../../shared/execution'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeGenericAgentTask } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
@@ -564,6 +564,20 @@ export async function runTaskExecutor(
       retryOfRunId,
       reason: dispatch.reason
     })
+  }
+
+  // The role binding is the runtime. local_builtin is the default and is not an
+  // agent, so generic text stops here: no run, no failed task, no video path.
+  const runtimeGap = genericRuntimeGapReason(task, binding.runtimeId)
+  if (runtimeGap) {
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: task.agentRole,
+      reason: runtimeGap,
+      summary: runtimeGap
+    })
+    throw new Error(runtimeGap)
   }
 
   const executorId = dispatch.executorId
