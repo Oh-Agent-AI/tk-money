@@ -20,9 +20,11 @@ import type {
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
+import { withTransaction } from '../db/store-shared'
 import { isExecutorSupported } from '../executor/task-executor'
 import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { DEFAULT_TIMEOUT_MS, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import { assertSelectionClosed, validatePlanGraph } from './plan-graph'
 
 export interface CoordinatorPlanResult {
   reply: string
@@ -41,6 +43,11 @@ const NO_AGENT_PLAN_MESSAGE =
   'Bot 没有接入可用的 Agent，无法制定计划。请先在对话上方的 Agent 选择器里选一个已安装的 Agent。'
 const MAX_CACHED_PREVIEWS = 200
 const previewCache = new Map<string, PlanPreview>()
+
+/** Test and confirm entry: store a preview without re-running the planner. */
+export function rememberPlanPreview(preview: PlanPreview): void {
+  cachePreview(preview)
+}
 
 function cachePreview(preview: PlanPreview): void {
   if (previewCache.size >= MAX_CACHED_PREVIEWS) {
@@ -433,6 +440,7 @@ export function previewPlan(
     createdAt: new Date().toISOString()
   }
 
+  validatePlanGraph(preview.items)
   cachePreview(preview)
   return preview
 }
@@ -720,9 +728,11 @@ export async function previewPlanWithRuntime(
         )
       }
 
-      let key = rawItem.key.trim()
+      const key = rawItem.key.trim()
       if (!key || usedKeys.has(key)) {
-        key = `${rawItem.agentRole}_${sanitizedItems.length + 1}`
+        throw new Error(
+          `任务「${rawItem.title}」的 key「${rawItem.key}」为空或重复，计划已拒绝，不会改写成另一个任务`
+        )
       }
       usedKeys.add(key)
 
@@ -762,12 +772,8 @@ export async function previewPlanWithRuntime(
       throw new Error('CLI 返回的任务列表在范围与阶段护栏校验后为空')
     }
 
-    const validKeySet = new Set(sanitizedItems.map((item) => item.key))
-    for (const item of sanitizedItems) {
-      if (item.dependsOnKey && (!validKeySet.has(item.dependsOnKey) || item.dependsOnKey === item.key)) {
-        item.dependsOnKey = null
-      }
-    }
+    // 被范围过滤掉的上游会让下游依赖悬空：拒绝整份计划，而不是把依赖清成 null。
+    validatePlanGraph(sanitizedItems)
 
     const totalEstimatedCostUsd =
       Math.round(sanitizedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
@@ -840,6 +846,10 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     throw new Error('计划预览与目标项目不匹配，请重新生成计划预览。')
   }
 
+  // Illegal graphs and open selections fail before any task or confirmation row is written.
+  validatePlanGraph(preview.items)
+  assertSelectionClosed(preview.items, input.selectedKeys)
+
   const selectedSet =
     input.selectedKeys && input.selectedKeys.length > 0 ? new Set(input.selectedKeys) : null
   const candidateItems = selectedSet
@@ -870,52 +880,60 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     }
   }
 
+  for (const item of candidateItems) {
+    if (item.accountTrackId) {
+      const account = store.getAccountTrack(item.accountTrackId)
+      if (account && account.projectId !== input.projectId) {
+        throw new Error(`任务「${item.title}」的账号不属于当前项目，计划已拒绝`)
+      }
+    }
+    if (item.skuId) {
+      const sku = store.getSku(item.skuId)
+      if (sku && sku.projectId !== input.projectId) {
+        throw new Error(`任务「${item.title}」的 SKU 不属于当前项目，计划已拒绝`)
+      }
+    }
+  }
+
   const targetSprintId =
     input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
-  const createdByKey = new Map<string, Task>()
-  const createdTasks: Task[] = []
+  const createOrder = validatePlanGraph(candidateItems)
+  const itemByKey = new Map(candidateItems.map((item) => [item.key, item]))
 
-  // 4. Create tasks honoring latest stage rules and dependencies
+  interface PreparedTask {
+    item: PlanPreviewItem
+    skipReason: string | null
+    resolvedSkuId: string | null
+    resolvedSkills: string[]
+    resolvedDescription: string
+    resolvedTitle: string
+    isWarmupMode: boolean
+  }
+
+  const prepared = new Map<string, PreparedTask>()
   for (const item of candidateItems) {
     let resolvedSkuId = item.skuId
     let resolvedSkills = [...item.skills]
     let resolvedDescription = item.description
     let resolvedTitle = item.title
     let isWarmupMode = item.accountStage === 'warmup'
+    let skipReason: string | null = null
 
     if (item.accountTrackId) {
       const current = currentAccounts.get(item.accountTrackId) ?? null
       if (!current) {
-        warnings.push(`已跳过任务「${item.title}」：目标账号已不存在。`)
-        continue
-      }
-
-      if (current.stage === 'setup' || current.stage === 'paused') {
-        warnings.push(
-          `账号「${current.name}」当前处于 ${current.stage} 阶段，已拦截任务「${item.title}」。`
-        )
-        continue
-      }
-
-      if (current.stage === 'warmup') {
+        skipReason = `已跳过任务「${item.title}」：目标账号已不存在。`
+      } else if (current.stage === 'setup' || current.stage === 'paused') {
+        skipReason = `账号「${current.name}」当前处于 ${current.stage} 阶段，已拦截任务「${item.title}」。`
+      } else if (current.stage === 'warmup') {
         isWarmupMode = true
         const isProductAttachTask = isProductAttachItem(item)
-
         if (item.taskType === 'publish' && isProductAttachTask) {
-          warnings.push(
-            `账号「${current.name}」已变更为 warmup 阶段（禁止挂车），已拦截挂车发布任务「${item.title}」。`
-          )
-          continue
-        }
-
-        if (isProductAttachTask) {
+          skipReason = `账号「${current.name}」已变更为 warmup 阶段（禁止挂车），已拦截挂车发布任务「${item.title}」。`
+        } else if (isProductAttachTask) {
           resolvedSkuId = null
           resolvedSkills = Array.from(
-            new Set(
-              resolvedSkills
-                .filter((s) => s !== 'stage-conversion')
-                .concat(['stage-warmup'])
-            )
+            new Set(resolvedSkills.filter((s) => s !== 'stage-conversion').concat(['stage-warmup']))
           )
           resolvedTitle = toWarmupTitle(item.title)
           resolvedDescription = `${item.description}\n（确认时账号已转为 warmup 阶段，已自动切换为不挂车模式）`
@@ -926,67 +944,104 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       }
     }
 
-    const parentTaskId = item.dependsOnKey
-      ? (createdByKey.get(item.dependsOnKey)?.id ?? null)
-      : null
+    prepared.set(item.key, {
+      item,
+      skipReason,
+      resolvedSkuId,
+      resolvedSkills,
+      resolvedDescription,
+      resolvedTitle,
+      isWarmupMode
+    })
+  }
 
-    const created = store.createTask({
+  // A skipped upstream must not leave its downstream as an orphan with a null parent.
+  for (const key of createOrder) {
+    const row = prepared.get(key)
+    if (!row || row.skipReason) continue
+    const parentKey = row.item.dependsOnKey
+    if (!parentKey) continue
+    const parent = prepared.get(parentKey)
+    if (!parent || parent.skipReason) {
+      const parentTitle = itemByKey.get(parentKey)?.title ?? parentKey
+      row.skipReason = `已跳过任务「${row.item.title}」：上游「${parentTitle}」未创建，不能脱离依赖单独开工。`
+    }
+  }
+  for (const row of prepared.values()) {
+    if (row.skipReason) warnings.push(row.skipReason)
+  }
+
+  return withTransaction(store, () => {
+    const createdByKey = new Map<string, Task>()
+    const createdTasks: Task[] = []
+
+    for (const key of createOrder) {
+      const row = prepared.get(key)
+      if (!row || row.skipReason) continue
+      const parentTaskId = row.item.dependsOnKey
+        ? (createdByKey.get(row.item.dependsOnKey)?.id ?? null)
+        : null
+      if (row.item.dependsOnKey && !parentTaskId) {
+        throw new Error(`任务「${row.item.title}」的上游未创建，已中止确认以避免孤儿任务`)
+      }
+
+      const created = store.createTask({
+        projectId: input.projectId,
+        accountTrackId: row.item.accountTrackId,
+        skuId: row.resolvedSkuId,
+        parentTaskId,
+        sprintId: targetSprintId,
+        taskType: row.item.taskType,
+        title: row.resolvedTitle,
+        deliverable: row.item.deliverable,
+        description: row.resolvedDescription,
+        assignee: row.item.agentRole,
+        acceptanceCriteria: defaultAcceptanceCriteriaFor(row.item.taskType, row.isWarmupMode),
+        agentRole: row.item.agentRole,
+        skills: row.resolvedSkills,
+        estimatedCostUsd: row.item.estimatedCostUsd
+      })
+
+      createdByKey.set(row.item.key, created)
+      createdTasks.push(created)
+    }
+
+    store.savePlanConfirmation(
+      input.previewToken,
+      input.projectId,
+      createdTasks.map((t) => t.id)
+    )
+
+    const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)
+    store.recordActivity({
       projectId: input.projectId,
-      accountTrackId: item.accountTrackId,
-      skuId: resolvedSkuId,
-      parentTaskId,
-      sprintId: targetSprintId,
-      taskType: item.taskType,
-      title: resolvedTitle,
-      deliverable: item.deliverable,
-      description: resolvedDescription,
-      assignee: item.agentRole,
-      acceptanceCriteria: defaultAcceptanceCriteriaFor(item.taskType, isWarmupMode),
-      agentRole: item.agentRole,
-      skills: resolvedSkills,
-      estimatedCostUsd: item.estimatedCostUsd
+      actor: input.actor ?? 'user',
+      action: 'coordinator.plan_confirm',
+      eventType: 'plan_confirmed',
+      decision: 'allowed',
+      reason: `确认计划预览（${input.previewToken}），创建 ${createdTasks.length} 个任务（预估成本 $${totalEstCost.toFixed(2)}）`,
+      after: {
+        previewToken: input.previewToken,
+        taskIds: createdTasks.map((t) => t.id),
+        sprintId: targetSprintId
+      },
+      metadata: {
+        previewToken: input.previewToken,
+        prompt: preview.prompt,
+        scope: preview.scope,
+        sprintId: targetSprintId,
+        taskIds: createdTasks.map((t) => t.id),
+        warnings,
+        estimatedCostUsd: totalEstCost
+      }
     })
 
-    createdByKey.set(item.key, created)
-    createdTasks.push(created)
-  }
-
-  // 5. Persist idempotency confirmation record & audit activity
-  store.savePlanConfirmation(
-    input.previewToken,
-    input.projectId,
-    createdTasks.map((t) => t.id)
-  )
-
-  const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)
-  store.recordActivity({
-    projectId: input.projectId,
-    actor: input.actor ?? 'user',
-    action: 'coordinator.plan_confirm',
-    eventType: 'plan_confirmed',
-    decision: 'allowed',
-    reason: `确认计划预览（${input.previewToken}），创建 ${createdTasks.length} 个任务（预估成本 $${totalEstCost.toFixed(2)}）`,
-    after: {
-      previewToken: input.previewToken,
-      taskIds: createdTasks.map((t) => t.id),
-      sprintId: targetSprintId
-    },
-    metadata: {
-      previewToken: input.previewToken,
-      prompt: preview.prompt,
-      scope: preview.scope,
-      sprintId: targetSprintId,
-      taskIds: createdTasks.map((t) => t.id),
-      warnings,
-      estimatedCostUsd: totalEstCost
+    return {
+      createdTasks,
+      deduplicated: false,
+      warnings
     }
   })
-
-  return {
-    createdTasks,
-    deduplicated: false,
-    warnings
-  }
 }
 
 export function planTasksFromPrompt(

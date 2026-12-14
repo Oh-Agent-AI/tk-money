@@ -55,6 +55,7 @@ import {
   runTaskExecutor
 } from './executor/task-executor'
 import { GuardrailEngine } from './guardrails/guardrail-engine'
+import { applyReviewDecision } from './review/apply-review'
 import { importAssetWithOptionalCopy } from './assets/import-copy'
 import { regenerateMemoryFiles, writeMemoryFile } from './memory/memory-file'
 import { memoryOverview } from './memory/memory-overview'
@@ -405,7 +406,15 @@ export function createUtilityRuntime(options?: {
         return store.transitionTask(unwrapSingle<TransitionTaskInput>(params))
 
       case IPC_CHANNELS.TASKS_REVIEW:
-        return store.reviewTask(unwrapSingle<ReviewTaskInput>(params))
+        return await applyReviewDecision(
+          {
+            store,
+            guardrails,
+            dataDir,
+            skills: safeLoadSkills(skillsDir)
+          },
+          unwrapSingle<ReviewTaskInput>(params)
+        )
 
       case IPC_CHANNELS.TASKS_RUN_EXECUTOR: {
         // 技能库随执行器调用一起传入：任务挂载的技能手册才能进模型提示词

@@ -19,6 +19,7 @@ import type {
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { classifyGeneratedVideo } from '../acceptance/content-acceptance'
 import {
   computeFileSha256,
   concatNormalizedClips,
@@ -254,13 +255,17 @@ export async function runFastCloneReplication(
   if (!benchmark) {
     throw new Error(`Benchmark not found: ${input.benchmarkId}`)
   }
-  if (!benchmark.blueprintJson) {
+  if (benchmark.projectId !== input.projectId) {
+    throw new Error(`蓝图 ${benchmark.id} 不属于项目 ${input.projectId}`)
+  }
+  const blueprintSource = input.blueprintJson?.trim() || benchmark.blueprintJson
+  if (!blueprintSource) {
     throw new Error(`Benchmark ${benchmark.id} has no StoryboardBlueprint yet`)
   }
 
   let blueprint: StoryboardBlueprint
   try {
-    blueprint = JSON.parse(benchmark.blueprintJson) as StoryboardBlueprint
+    blueprint = JSON.parse(blueprintSource) as StoryboardBlueprint
   } catch {
     throw new Error(`Benchmark ${benchmark.id} contains invalid blueprint JSON`)
   }
@@ -274,7 +279,7 @@ export async function runFastCloneReplication(
     throw new Error(`Target shot not found in blueprint: ${targetShotId}`)
   }
 
-  const inputHash = createHash('sha256').update(benchmark.blueprintJson).digest('hex')
+  const inputHash = createHash('sha256').update(blueprintSource).digest('hex')
 
   const useMmxMediaGen = Boolean(input.enableAiMediaGen && input.mediaRuntimeId === 'cli_mmx')
   const placeholderPolicy = options.placeholderPolicy ?? 'warn'
@@ -578,15 +583,28 @@ export async function runFastCloneReplication(
 
   if (mp4Path && existsSync(mp4Path)) {
     const sha256 = await computeFileSha256(mp4Path)
-    let durationMs: number | null = Math.round(totalDurationSec * 1000)
+    const fileBytes = statSync(mp4Path).size
+    let durationMs: number | null = null
+    let probeOk = false
+    let hasVideoStream = false
+    let probeError: string | null = null
     try {
       const probed = await probeVideo(mp4Path)
+      probeOk = true
+      hasVideoStream = probed.width > 0 && probed.height > 0
       if (probed.durationSec > 0) {
         durationMs = Math.round(probed.durationSec * 1000)
       }
-    } catch {
-      // keep estimated totalDurationSec
+    } catch (err) {
+      probeError = err instanceof Error ? err.message : String(err)
     }
+    const verificationStatus = classifyGeneratedVideo({
+      fileBytes,
+      probeOk,
+      durationMs,
+      hasVideoStream,
+      placeholderShotIds
+    })
 
     const mp4Asset = store.createAsset({
       projectId: input.projectId,
@@ -597,7 +615,7 @@ export async function runFastCloneReplication(
       inputHash,
       // 如实标注拼接引擎：builtin_ffmpeg 只是片段拼接，不是 4A 脚本的完整成片产出
       outputLabel: engine === 'builtin_ffmpeg' ? 'FFmpeg 拼接成片' : 'FFmpeg 成片',
-      verificationStatus: 'verified',
+      verificationStatus,
       kind: 'generated_video',
       filePath: mp4Path,
       sha256,
@@ -610,7 +628,14 @@ export async function runFastCloneReplication(
         engine,
         exportTarget,
         targetShotId,
-        shotsRendered
+        shotsRendered,
+        placeholderShotIds,
+        technicalProbe: {
+          ok: verificationStatus !== 'unplayable',
+          hasVideoStream,
+          durationMs,
+          error: probeError
+        }
       })
     })
     assetIds.push(mp4Asset.id)

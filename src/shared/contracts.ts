@@ -224,6 +224,8 @@ export interface RunReplicationInput {
   exportTarget?: 'both' | 'ffmpeg' | 'jianying'
   enableAiMediaGen?: boolean
   mediaRuntimeId?: RuntimeProviderId | null
+  /** Frozen blueprint JSON for this run. When set, export does not re-read a later edit. */
+  blueprintJson?: string | null
 }
 
 export interface CloneRunResult {

@@ -713,6 +713,12 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(creativeRes.run.summary).toContain('均为真实画面')
         expect(creativeRes.run.summary).toContain('待人工验收')
         expect(creativeRes.task.targetArtifactId).not.toBeNull()
+        const acceptedCreative = store.reviewTask({
+          taskId: creativeTask.id,
+          decision: 'approve',
+          feedback: '成片可接受'
+        })
+        expect(acceptedCreative.status).toBe('done')
 
         const polishedBp = JSON.parse(
           store.getBenchmark(benchmark.id)!.blueprintJson!
@@ -903,9 +909,9 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(settled.run.status).toBe('cancelled')
         expect(settled.run.runtimeId).toBe('cli_codex')
 
-        // Prior progress existed (priorAsset), so task reverts to 'running' (NOT 'failed'),
-        // retryCount stays 0, errorMessage stays null, and prior targetArtifactId is intact!
-        expect(settled.task.status).toBe('running')
+        // The cancelled run is finished. The task returns to todo instead of a phantom running
+        // state; retryCount stays 0, errorMessage stays null, and the prior artifact is intact.
+        expect(settled.task.status).toBe('todo')
         expect(settled.task.retryCount).toBe(0)
         expect(settled.task.errorMessage).toBeNull()
         expect(settled.task.targetArtifactId).toBe(priorAsset.id)

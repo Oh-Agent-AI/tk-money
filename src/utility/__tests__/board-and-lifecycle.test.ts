@@ -262,20 +262,27 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       store.reviewTask({ taskId: contentTask.id, decision: 'reject', feedback: '   ' })
     ).toThrow(/退回理由/)
 
-    // Reject with feedback returns task to running and records review_rejected activity
+    // Reject returns the task to todo. It must not sit in running with no live run.
     const rejectedTask = store.reviewTask({
       taskId: contentTask.id,
       decision: 'reject',
       feedback: '前 3 秒钩子画面节奏偏慢，需重新剪辑'
     })
-    expect(rejectedTask.status).toBe('running')
+    expect(rejectedTask.status).toBe('todo')
+    expect(store.listAgentRuns(contentTask.id).filter((run) => run.status === 'running')).toHaveLength(0)
     expect(rejectedTask.reviewFeedback).toBe('前 3 秒钩子画面节奏偏慢，需重新剪辑')
     const rejectLogs = store.listAuditLogs(project.id, 20, contentTask.id)
     expect(rejectLogs.some((l) => l.eventType === 'review_rejected')).toBe(true)
 
-    // Restore file on disk, move back to review, then approve -> done + verified artifact
+    // Restore file on disk, move back to review. A readable file without probe evidence is not acceptable.
     writeFileSync(videoFile, 'repaired-mp4-data', 'utf-8')
     store.transitionTask({ taskId: contentTask.id, toStatus: 'review' })
+    expect(() =>
+      store.reviewTask({ taskId: contentTask.id, decision: 'approve', feedback: '还没有技术核验' })
+    ).toThrow(/技术核验|时长|不可播放|缺失/)
+    store.db
+      .prepare("UPDATE assets SET verification_status = 'verified', duration_ms = 15000 WHERE id = ?")
+      .run(artifact.id)
     const approvedTask = store.reviewTask({
       taskId: contentTask.id,
       decision: 'approve',
@@ -339,14 +346,16 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       kind: 'generated_video',
       filePath: video1Path,
       sha256: 'hash_v1',
-      verificationStatus: 'verified'
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
     const asset2 = store.createAsset({
       projectId: project.id,
       kind: 'generated_video',
       filePath: video2Path,
       sha256: 'hash_v2',
-      verificationStatus: 'verified'
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
 
     const pubTask = store.createTask({
@@ -447,7 +456,8 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       kind: 'generated_video',
       filePath: videoPath,
       sha256: 'hash_dedup',
-      verificationStatus: 'verified'
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
 
     const task = store.createTask({
@@ -609,7 +619,9 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
       versionNo: 1,
       kind: 'generated_video',
       filePath: mp4Path,
-      sha256: 'sha_mp4'
+      sha256: 'sha_mp4',
+      verificationStatus: 'verified',
+      durationMs: 15000
     })
     store.createAsset({
       projectId: project.id,
@@ -899,7 +911,8 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
         kind: 'generated_video',
         filePath: videoPath,
         sha256: `sha_${platformContentId}`,
-        verificationStatus: 'verified'
+        verificationStatus: 'verified',
+        durationMs: 15000
       })
       const pubTask = store.createTask({
         projectId: project.id,

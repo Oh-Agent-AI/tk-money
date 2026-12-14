@@ -1,4 +1,6 @@
 import type { Task, TaskPriority } from '../../shared/contracts'
+import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import { evaluateDependency } from './dependency-gate'
 import type { AdeStore } from '../db/store'
 import { isExecutorSupported } from '../executor/task-executor'
 
@@ -14,9 +16,11 @@ export function sortByExecutionOrder(tasks: Task[]): Task[] {
   })
 }
 
-// Mirrors runTaskExecutor: a parent in done/review unblocks the child.
-export function dependencySatisfied(parent: Task | null): boolean {
-  return !parent || parent.status === 'done' || parent.status === 'review'
+export { evaluateDependency } from './dependency-gate'
+
+// A task with no parent may start. An explicit parent must already be accepted.
+export function dependencySatisfied(store: AdeStore, task: Task): boolean {
+  return evaluateDependency(store, task).satisfied
 }
 
 export function skipCancelledBranches(store: AdeStore, projectId: string): Task[] {
@@ -48,13 +52,11 @@ export function skipCancelledBranches(store: AdeStore, projectId: string): Task[
 
 export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
   const tasks = store.listTasks(projectId)
-  const byId = new Map(tasks.map((t) => [t.id, t]))
   const candidates = sortByExecutionOrder(
     tasks.filter((t) => t.status === 'todo' && isExecutorSupported(t.agentRole))
   )
   for (const task of candidates) {
-    const parent = task.parentTaskId ? (byId.get(task.parentTaskId) ?? null) : null
-    if (dependencySatisfied(parent)) return task
+    if (dependencySatisfied(store, task)) return task
   }
   return null
 }
@@ -71,17 +73,22 @@ export function hasActiveDependents(store: AdeStore, projectId: string, taskId: 
     .some((t) => t.parentTaskId === taskId && t.status !== 'cancelled' && t.status !== 'done')
 }
 
-// A publish task needs a bound, readable artifact before the approval can be
-// requested; fall back to the upstream verified artifact like the UI does.
+// Bind the publish gate to the upstream task's accepted artifact only.
+// Do not scan the project or pick an older generated_video.
 export function bindUpstreamArtifact(store: AdeStore, gate: Task): void {
   if (gate.targetArtifactId) return
-  const parent = gate.parentTaskId ? store.getTask(gate.parentTaskId) : null
-  if (!parent) return
-  const parentArtifactId =
-    parent.targetArtifactId ??
-    store.listTaskArtifacts(parent.id).find((a) => a.kind === 'generated_video')?.id ??
-    null
-  if (parentArtifactId) {
-    store.updateTask({ taskId: gate.id, targetArtifactId: parentArtifactId, actor: 'bot' })
-  }
+  if (!gate.parentTaskId) return
+  const parent = store.getTask(gate.parentTaskId)
+  if (!parent || parent.status !== 'done' || parent.projectId !== gate.projectId) return
+  if (!parent.targetArtifactId) return
+  const asset = store.getAsset(parent.targetArtifactId)
+  if (!asset || asset.projectId !== gate.projectId) return
+  if (deliveryRejectionReason(gate, asset)) return
+  const newer = asset.taskId
+    ? store
+        .listTaskArtifacts(asset.taskId)
+        .find((item) => item.kind === 'generated_video' && item.versionNo > asset.versionNo)
+    : undefined
+  if (newer) return
+  store.updateTask({ taskId: gate.id, targetArtifactId: asset.id, actor: 'bot' })
 }

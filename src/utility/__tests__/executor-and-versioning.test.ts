@@ -574,7 +574,25 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(allCreativeRuns.filter((r) => r.status === 'succeeded')).toHaveLength(2)
         expect(allCreativeRuns.filter((r) => r.status === 'failed')).toHaveLength(1)
 
-        // 6. Now parent creative task is in 'review' -> compliance executor passes cleanly
+        // 6. Parent creative task is only a candidate while it stays in review.
+        const blockedWhileReview = await runTaskExecutor({
+          store,
+          guardrails,
+          dataDir,
+          taskId: complianceTask.id
+        })
+        expect(blockedWhileReview.task.status).toBe('needs_you')
+        expect(blockedWhileReview.task.blockedReason).toBe('等待上游任务完成')
+        expect(blockedWhileReview.run.status).toBe('failed')
+
+        store.reviewTask({
+          taskId: creativeTask.id,
+          decision: 'approve',
+          actor: 'user',
+          feedback: '成片技术核验通过，接受这一版'
+        })
+        expect(store.getTask(creativeTask.id)?.status).toBe('done')
+
         const compPass = await runTaskExecutor({
           store,
           guardrails,
