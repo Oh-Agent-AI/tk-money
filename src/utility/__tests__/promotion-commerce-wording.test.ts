@@ -15,7 +15,17 @@ describe('promotion commerce wording', () => {
       '别担心，把商品链接带上',
       '别忘了加购物车',
       '不要忘记添加商品链接',
-      '没关系，直接带货'
+      '没关系，直接带货',
+      'Do not write long text, add product links',
+      'Not only write a post, also add product links',
+      'No problem, add product links',
+      'Do not worry, clone the product video',
+      'Replicate a viral product video',
+      '把商品橱窗挂上',
+      '引导下单购买',
+      '不能不带货',
+      '不要写长文，直接加商品链接',
+      'Remake the viral video'
     ]
     for (const title of requests) {
       expect(looksLikeCommerceTemplate({ title }), title).toBe(true)
@@ -34,7 +44,9 @@ describe('promotion commerce wording', () => {
       '未挂车',
       '不复刻',
       '无需带货',
-      '无购物车'
+      '无购物车',
+      'Do not add product links, shopping carts',
+      'Write a post about product launches'
     ]
     for (const title of refusals) {
       expect(looksLikeCommerceTemplate({ title }), title).toBe(false)
@@ -44,6 +56,29 @@ describe('promotion commerce wording', () => {
   it('does not mistake ordinary words containing 别 for a negation', () => {
     expect(looksLikeCommerceTemplate({ title: '特别适合加购物车' })).toBe(true)
     expect(looksLikeCommerceTemplate({ title: '区别在文案风格' })).toBe(false)
+  })
+
+  it('lets style copying pass and catches clone wording split across fields', () => {
+    expect(looksLikeCommerceTemplate({ title: '复刻文案风格' })).toBe(false)
+    expect(looksLikeCommerceTemplate({ title: '不复刻爆款视频' })).toBe(false)
+    expect(looksLikeCommerceTemplate({ title: '复刻竞品爆款视频' })).toBe(true)
+    expect(looksLikeCommerceTemplate({ title: '写一条内容帖', description: '复刻文案风格' })).toBe(false)
+    expect(
+      looksLikeCommerceTemplate({ title: 'Clone the caption style', description: 'Aim for views, engagement, follows, and clicks' })
+    ).toBe(false)
+
+    expect(
+      looksLikeCommerceTemplate({
+        title: 'Duplicate the product video',
+        description: 'add the cart'
+      })
+    ).toBe(true)
+    expect(
+      looksLikeCommerceTemplate({
+        title: 'Clone the viral video.',
+        description: 'Show the product'
+      })
+    ).toBe(true)
   })
 
   it('exposes one product-attach judgement for warm-up and promotion plans', () => {
