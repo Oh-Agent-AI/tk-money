@@ -21,10 +21,12 @@ function round(value: number, digits = 4): number {
  * - 目标等于基线（分母为 0）→ 按是否达标计 1 / 0。
  * - 基线比目标还"好"（方向不一致，分母为负）→ 同样按是否达标计 1 / 0。
  */
-export function scoreKeyResult(kr: Pick<KeyResult, 'direction' | 'baseline' | 'target'>, actual: number | null): KrScoreResult {
+export function scoreKeyResult(kr: Pick<KeyResult, 'direction' | 'baseline' | 'target'> & Partial<Pick<KeyResult, 'metric'>>, actual: number | null): KrScoreResult {
   if (actual == null || Number.isNaN(actual)) {
     return { score: null, note: '窗口内没有可用数据，无法计算达成率' }
   }
+
+  if (kr.metric?.baselineUnknown) return { score: null, note: '基线未知，须先录入或确认基线' }
 
   const higher = kr.direction !== 'lower'
   // 分子：距基线走了多远；分母：基线到目标的全部路程

@@ -1,7 +1,6 @@
-import type { MetricSnapshot, RetroSection } from '../../shared/contracts'
-import { listMetricSnapshots } from '../db/metrics'
+import type { KrPlatformField, RetroSection } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
-import { latestPerGroup } from './metrics'
+import { platformObservation } from './platform-observations'
 import type { RetroInput } from './retro'
 
 // ==================== 复盘的归因与工作流两节 ====================
@@ -27,114 +26,36 @@ function formatUsd(value: number): string {
   return `$${value.toFixed(2)}`
 }
 
-interface PlatformTotals {
-  followers: number
-  views: number
-  clicks: number
-  organicGmvUsd: number
-  paidGmvUsd: number
-  adSpendUsd: number
-}
-
-const EMPTY_TOTALS: PlatformTotals = {
-  followers: 0,
-  views: 0,
-  clicks: 0,
-  organicGmvUsd: 0,
-  paidGmvUsd: 0,
-  adSpendUsd: 0
-}
-
-function sumTotals(
-  snaps: Array<Pick<MetricSnapshot, 'followers' | 'views' | 'clicks' | 'organicGmvUsd' | 'paidGmvUsd' | 'adSpendUsd'>>
-): PlatformTotals {
-  return snaps.reduce<PlatformTotals>(
-    (acc, s) => ({
-      followers: acc.followers + s.followers,
-      views: acc.views + s.views,
-      clicks: acc.clicks + s.clicks,
-      organicGmvUsd: acc.organicGmvUsd + s.organicGmvUsd,
-      paidGmvUsd: acc.paidGmvUsd + s.paidGmvUsd,
-      adSpendUsd: acc.adSpendUsd + s.adSpendUsd
-    }),
-    { ...EMPTY_TOTALS }
-  )
-}
-
-/** 结果归因：按账号 / SKU 汇总平台指标，指出谁贡献了结果 */
+/** 复盘采用与 KR 相同的粒度和统计窗口，缺数据按未知展示。 */
 export function buildAttribution(store: AdeStore, input: RetroInput): RetroSection {
+  const projectId = input.objective.projectId
+  const window = { start: input.objective.cycleStart, end: input.objective.cycleEnd }
   const lines: string[] = []
-  const accountTracks = store.listAccountTracks(input.objective.projectId)
-  const snapshots = store.listMetricSnapshots({
-    accountTrackIds: accountTracks.map((a) => a.id),
-    start: input.objective.cycleStart,
-    end: input.objective.cycleEnd
-  })
-
-  if (snapshots.length === 0) {
-    return {
-      heading: '结果归因',
-      lines: ['周期内没有平台指标快照，无法归因；请按各 KR 的数据来源人工录入平台后台数据。']
+  const observed = (field: KrPlatformField, filters: { accountTrackId?: string; skuId?: string }) =>
+    platformObservation(store, projectId, { ...filters, field, aggregate: 'latest' }, { window }).actual
+  const shown = (amount: number | null) => amount == null ? '未知' : String(round(amount))
+  const usd = (amount: number | null) => amount == null ? '未知' : formatUsd(amount)
+  for (const account of store.listAccountTracks(projectId)) {
+    const scope = { accountTrackId: account.id }
+    const followers = observed('followers', scope)
+    const views = observed('views', scope)
+    const organic = observed('organic_gmv_usd', scope)
+    const paid = observed('paid_gmv_usd', scope)
+    const spend = observed('ad_spend_usd', scope)
+    if ([followers, views, organic, paid, spend].some((value) => value != null)) {
+      lines.push(`账号「${account.name}」：粉丝 ${shown(followers)}、播放 ${shown(views)}、自然流 GMV ${usd(organic)}、付费 GMV ${usd(paid)}（花费 ${usd(spend)}）`)
     }
   }
-
-  const latest = latestPerGroup(snapshots)
-
-  // 按账号汇总
-  const byAccount = new Map<string, MetricSnapshot[]>()
-  const accountNameById = new Map(accountTracks.map((a) => [a.id, a.name]))
-  for (const snap of latest) {
-    const list = byAccount.get(snap.accountTrackId) ?? []
-    list.push(snap)
-    byAccount.set(snap.accountTrackId, list)
-  }
-  for (const [accountId, snaps] of byAccount) {
-    const t = sumTotals(snaps)
-    lines.push(
-      `账号「${accountNameById.get(accountId) ?? accountId}」：粉丝 ${round(t.followers)}、播放 ${round(t.views)}、自然流 GMV ${formatUsd(t.organicGmvUsd)}、付费 GMV ${formatUsd(t.paidGmvUsd)}（花费 ${formatUsd(t.adSpendUsd)}）`
-    )
-  }
-
-  // 按 SKU 汇总（快照可能不关联 SKU）
-  const bySku = new Map<string, MetricSnapshot[]>()
-  const skuCodeById = new Map(store.listSkus(input.objective.projectId).map((s) => [s.id, s.code]))
-  for (const snap of latest) {
-    if (snap.skuId == null) continue
-    const list = bySku.get(snap.skuId) ?? []
-    list.push(snap)
-    bySku.set(snap.skuId, list)
-  }
-  for (const [skuId, snaps] of bySku) {
-    const t = sumTotals(snaps)
-    lines.push(
-      `SKU「${skuCodeById.get(skuId) ?? skuId}」：自然流 GMV ${formatUsd(t.organicGmvUsd)}、付费 GMV ${formatUsd(t.paidGmvUsd)}（花费 ${formatUsd(t.adSpendUsd)}）`
-    )
-  }
-
-  // 结论：按 GMV 找主要贡献者，没有 GMV 数据就按播放找
-  let topLine: string | null = null
-  const gmvEntries = [...byAccount.entries()].map(
-    ([id, snaps]) => ({ id, gmv: sumTotals(snaps).organicGmvUsd + sumTotals(snaps).paidGmvUsd })
-  )
-  const totalGmv = gmvEntries.reduce((sum, e) => sum + e.gmv, 0)
-  if (totalGmv > 0) {
-    const top = gmvEntries.reduce((max, e) => (e.gmv > max.gmv ? e : max), gmvEntries[0])
-    const pct = Math.round((top.gmv / totalGmv) * 100)
-    topLine = `GMV 主要来自账号「${accountNameById.get(top.id) ?? top.id}」（占 ${pct}%）。`
-  } else {
-    const viewEntries = [...byAccount.entries()].map(([id, snaps]) => ({
-      id,
-      views: sumTotals(snaps).views
-    }))
-    const totalViews = viewEntries.reduce((sum, e) => sum + e.views, 0)
-    if (totalViews > 0) {
-      const top = viewEntries.reduce((max, e) => (e.views > max.views ? e : max), viewEntries[0])
-      const pct = Math.round((top.views / totalViews) * 100)
-      topLine = `周期内没有 GMV 数据；播放主要来自账号「${accountNameById.get(top.id) ?? top.id}」（占 ${pct}%）。`
+  for (const sku of store.listSkus(projectId)) {
+    const scope = { skuId: sku.id }
+    const organic = observed('organic_gmv_usd', scope)
+    const paid = observed('paid_gmv_usd', scope)
+    const spend = observed('ad_spend_usd', scope)
+    if ([organic, paid, spend].some((value) => value != null)) {
+      lines.push(`SKU「${sku.code}」：自然流 GMV ${usd(organic)}、付费 GMV ${usd(paid)}（花费 ${usd(spend)}）`)
     }
   }
-  if (topLine) lines.push(topLine)
-
+  if (!lines.length) lines.push('周期内没有可按同口径汇总的平台数据，请补录平台数据或周期基线。')
   return { heading: '结果归因', lines }
 }
 

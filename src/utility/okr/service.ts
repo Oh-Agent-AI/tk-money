@@ -125,18 +125,17 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
     if (!account) {
       throw new Error(`账号轨道不存在: ${input.accountTrackId}`)
     }
-    const numericFields: Array<[string, number | null | undefined]> = [
-      ['followers', input.followers],
-      ['views', input.views],
-      ['clicks', input.clicks],
-      ['organicGmvUsd', input.organicGmvUsd],
-      ['paidGmvUsd', input.paidGmvUsd],
-      ['adSpendUsd', input.adSpendUsd]
-    ]
-    for (const [name, value] of numericFields) {
-      if (value != null && (!Number.isFinite(value) || value < 0)) {
-        throw new Error(`指标 ${name} 不能为负数或非数字`)
-      }
+    if (account.projectId !== input.projectId) throw new Error('指标账号不属于当前项目')
+    const platformVideoId = input.platformVideoId?.trim() || null
+    if (platformVideoId) {
+      const published = store.listPublishRecords(input.projectId).find(
+        (record) => record.accountTrackId === account.id &&
+          record.platform === account.platform && record.platformContentId === platformVideoId
+      )
+      if (!published) throw new Error('内容指标必须关联当前账号已登记的发布内容')
+      const sourceTask = store.getTask(published.taskId)
+      if (input.skuId && sourceTask?.skuId !== input.skuId) throw new Error('指标的 SKU 与发布记录不符')
+      input = { ...input, skuId: sourceTask?.skuId ?? null }
     }
     let completionRate = input.completionRate ?? null
     if (completionRate != null) {
@@ -152,16 +151,10 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       }
     }
     return store.insertMetricSnapshot({
-      accountTrackId: input.accountTrackId,
-      skuId: input.skuId ?? null,
-      platformVideoId: input.platformVideoId ?? null,
-      followers: input.followers ?? null,
-      views: input.views ?? null,
+      ...input,
+      platformVideoId,
       completionRate,
-      clicks: input.clicks ?? null,
-      organicGmvUsd: input.organicGmvUsd ?? null,
-      paidGmvUsd: input.paidGmvUsd ?? null,
-      adSpendUsd: input.adSpendUsd ?? null,
+      source: 'manual',
       capturedAt: input.capturedAt ?? now().toISOString()
     })
   }

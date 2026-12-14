@@ -974,19 +974,52 @@ export interface CostEntry {
   createdAt: string
 }
 
+export type MetricScope = 'account' | 'content' | 'sku'
+export type MetricValueType = 'period_total' | 'cumulative' | 'point_in_time'
+export type MetricSource = 'manual' | 'csv' | 'api' | 'legacy_unknown'
+export type SnapshotMetricKey =
+  | 'followers' | 'views' | 'completionRate' | 'completedViews' | 'completionViews'
+  | 'clicks' | 'organicGmvUsd' | 'paidGmvUsd' | 'adSpendUsd'
+
+export interface MetricObservationOptions {
+  valueType?: MetricValueType
+  periodStart?: string
+  periodEnd?: string
+  observedDate?: string
+  timezone?: string
+  source?: Exclude<MetricSource, 'legacy_unknown'>
+  evidenceRef?: string
+  currency?: 'USD'
+  completedViews?: number | null
+  completionViews?: number | null
+  clearFields?: SnapshotMetricKey[]
+  clearReason?: string
+}
+
 export interface MetricSnapshot {
   id: string
   accountTrackId: string
   skuId: string | null
   platformVideoId: string | null
-  followers: number
-  views: number
-  completionRate: number
-  clicks: number
-  organicGmvUsd: number
-  paidGmvUsd: number
-  adSpendUsd: number
+  followers: number | null
+  views: number | null
+  completionRate: number | null
+  clicks: number | null
+  organicGmvUsd: number | null
+  paidGmvUsd: number | null
+  adSpendUsd: number | null
   capturedAt: string
+  completedViews: number | null
+  completionViews: number | null
+  scope: MetricScope
+  valueType: MetricValueType
+  periodStart: string | null
+  periodEnd: string | null
+  observedDate: string
+  timezone: string
+  source: MetricSource
+  currency: 'USD' | null
+  evidenceRef: string | null
 }
 
 export interface AuditLog {
@@ -1240,6 +1273,8 @@ export type KrPlatformAggregate =
 
 export interface KrMetricSpec {
   kind: KrMetricKind
+  /** 基线尚无可用观测，历史数据库中的数值占位不可用于评分。 */
+  baselineUnknown?: boolean
   field?: KrPlatformField
   aggregate?: KrPlatformAggregate
   /** platform_metric 可按账号 / SKU 过滤 */
@@ -1436,7 +1471,7 @@ export interface OkrOverview {
   memory: ProjectMemoryEntry[]
 }
 
-export interface RecordMetricInput {
+export interface RecordMetricInput extends MetricObservationOptions {
   projectId: string
   accountTrackId: string
   skuId?: string | null

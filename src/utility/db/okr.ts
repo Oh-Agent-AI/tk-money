@@ -244,13 +244,14 @@ export function updateKeyResultRow(
   store.db
     .prepare(
       `UPDATE key_results
-       SET target = ?, baseline = ?, weight = ?, updated_at = ?
+       SET target = ?, baseline = ?, weight = ?, metric_json = ?, updated_at = ?
        WHERE id = ?`
     )
     .run(
       patch.target ?? existing.target,
       patch.baseline ?? existing.baseline,
       patch.weight ?? existing.weight,
+      JSON.stringify(patch.baseline == null ? existing.metric : { ...existing.metric, baselineUnknown: false }),
       nowIso(),
       keyResultId
     )

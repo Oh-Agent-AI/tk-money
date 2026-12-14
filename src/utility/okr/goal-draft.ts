@@ -125,6 +125,7 @@ export function buildGoalOkrDraft(
         aggregate: meta.aggregate,
         accountTrackId: accounts.length === 1 ? accounts[0].id : null,
         skuId: null,
+        baselineUnknown: baseline == null,
         ...(scale ? { scale } : {})
       },
       direction: 'higher' as const,
@@ -133,7 +134,7 @@ export function buildGoalOkrDraft(
       unit: meta.unit,
       dataSource:
         baseline == null
-          ? '平台后台人工录入。还没有快照，所以基线和目标都先记为 0，这不是经营目标。请改成你要的数字后再锁定。没有使用涨粉 1000 或 GMV 500。'
+          ? '平台后台人工录入。基线未知，等待补录或确认；目标值也需要确认。'
           : '平台后台人工录入的当前基线。目标先等于基线，等你确认数字后再锁定。没有使用涨粉 1000 或 GMV 500。',
       weight: 0
     }

@@ -122,9 +122,9 @@ export function buildOkrDraft(
       aggregate: 'daily_avg'
     }, today)
     keyResults.push(
-      followersKr(groups.warmup, followersBaseline ?? 0, 0.2),
-      completionRateKr(completionBaseline ?? 0, 0.15),
-      organicGmvKr(groups.selling, gmvBaseline ?? 0, 0.3),
+      followersKr(groups.warmup, followersBaseline, 0.2),
+      completionRateKr(completionBaseline, 0.15),
+      organicGmvKr(groups.selling, gmvBaseline, 0.3),
       publishCountKr(publishTarget(preview), 0.2),
       guardrailKr(0.15)
     )
@@ -144,9 +144,9 @@ export function buildOkrDraft(
       scale: RATE_SCALE
     }, today)
     keyResults.push(
-      followersKr(groups.warmup, followersBaseline ?? 0),
-      viewsKr(viewsBaseline ?? 0, 0.25),
-      completionRateKr(completionBaseline ?? 0, 0.25),
+      followersKr(groups.warmup, followersBaseline),
+      viewsKr(viewsBaseline, 0.25),
+      completionRateKr(completionBaseline, 0.25),
       taskCompletionRateKr(0.2)
     )
   } else {
@@ -164,12 +164,12 @@ export function buildOkrDraft(
       : null
     // 有没有 ROAS，各条权重都配成合计 1（见文件头权重规则）
     keyResults.push(
-      organicGmvKr(groups.selling, gmvBaseline ?? 0, hasAdSpend ? 0.4 : 0.5),
+      organicGmvKr(groups.selling, gmvBaseline, hasAdSpend ? 0.4 : 0.5),
       publishCountKr(publishTarget(preview), hasAdSpend ? 0.25 : 0.3),
       guardrailKr(hasAdSpend ? 0.15 : 0.2)
     )
     if (hasAdSpend) {
-      keyResults.push(roasKr(roasBaseline ?? 0, 0.2))
+      keyResults.push(roasKr(roasBaseline, 0.2))
     }
   }
 

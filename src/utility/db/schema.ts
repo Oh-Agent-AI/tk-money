@@ -1,8 +1,9 @@
+import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 17
+export const SCHEMA_VERSION = 18
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -672,6 +673,56 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'publish_records', 'manual_receipt_json', 'TEXT')
       db.exec('CREATE INDEX IF NOT EXISTS idx_publish_platform_content ON publish_records(platform, platform_content_id)')
     }
+  },
+  {
+    version: 18,
+    name: 'metric_observations_v18',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE metric_snapshots_v18 (
+          id TEXT PRIMARY KEY,
+          account_track_id TEXT NOT NULL REFERENCES account_tracks(id) ON DELETE CASCADE,
+          sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+          platform_video_id TEXT,
+          followers INTEGER,
+          views INTEGER,
+          completion_rate REAL,
+          clicks INTEGER,
+          organic_gmv_usd REAL,
+          paid_gmv_usd REAL,
+          ad_spend_usd REAL,
+          captured_at TEXT NOT NULL,
+          completed_views INTEGER,
+          completion_views INTEGER,
+          scope TEXT NOT NULL,
+          value_type TEXT NOT NULL,
+          period_start TEXT,
+          period_end TEXT,
+          observed_date TEXT NOT NULL,
+          timezone TEXT NOT NULL,
+          source TEXT NOT NULL,
+          currency TEXT,
+          evidence_ref TEXT,
+          observation_key TEXT UNIQUE
+        );
+
+        INSERT INTO metric_snapshots_v18 (
+          id, account_track_id, sku_id, platform_video_id, followers, views, completion_rate, clicks,
+          organic_gmv_usd, paid_gmv_usd, ad_spend_usd, captured_at, scope, value_type,
+          observed_date, timezone, source, currency
+        )
+        SELECT id, account_track_id, sku_id, platform_video_id, NULLIF(followers, 0), NULLIF(views, 0),
+          NULLIF(completion_rate, 0), NULLIF(clicks, 0), NULLIF(organic_gmv_usd, 0),
+          NULLIF(paid_gmv_usd, 0), NULLIF(ad_spend_usd, 0), captured_at,
+          CASE WHEN platform_video_id IS NOT NULL AND TRIM(platform_video_id) != '' THEN 'content'
+               WHEN sku_id IS NOT NULL THEN 'sku' ELSE 'account' END,
+          'point_in_time', substr(captured_at, 1, 10), 'UTC', 'legacy_unknown', 'USD'
+        FROM metric_snapshots;
+        DROP TABLE metric_snapshots;
+        ALTER TABLE metric_snapshots_v18 RENAME TO metric_snapshots;
+        CREATE INDEX idx_metric_snapshots_account ON metric_snapshots(account_track_id, observed_date);
+      `)
+    }
   }
 ]
 
@@ -709,7 +760,16 @@ export function applyMigrations(db: DatabaseSync): void {
 }
 
 export function openDatabase(dbPath: string): DatabaseSync {
+  const existing = dbPath !== ':memory:' && existsSync(dbPath)
   const db = new DatabaseSync(dbPath)
+  if (existing) {
+    const hasSchema = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
+    const hasMetrics = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_snapshots'").get()
+    if (hasMetrics && (!hasSchema || !db.prepare('SELECT 1 FROM schema_migrations WHERE version = 18').get())) {
+      const backup = `${dbPath}.before-metrics-v18.sqlite`
+      if (!existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
+    }
+  }
   db.exec('PRAGMA journal_mode = WAL;')
   db.exec('PRAGMA foreign_keys = ON;')
   db.exec(SCHEMA_SQL)

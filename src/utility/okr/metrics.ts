@@ -1,7 +1,6 @@
-import type { KeyResult, KrMetricSpec, MetricSnapshot } from '../../shared/contracts'
-import { listMetricSnapshots } from '../db/metrics'
+import type { KeyResult, KrMetricSpec } from '../../shared/contracts'
+import { platformObservation } from './platform-observations'
 import type { AdeStore } from '../db/store'
-import { daysBetweenInclusive } from './dates'
 
 // ==================== KR 指标口径（computeMetric） ====================
 //
@@ -29,109 +28,9 @@ function round(value: number, digits = 4): number {
   return Math.round(value * factor) / factor
 }
 
-function platformFieldValue(snap: MetricSnapshot, field: KrMetricSpec['field']): number {
-  switch (field) {
-    case 'followers':
-      return snap.followers
-    case 'views':
-      return snap.views
-    case 'completion_rate':
-      return snap.completionRate
-    case 'clicks':
-      return snap.clicks
-    case 'organic_gmv_usd':
-      return snap.organicGmvUsd
-    case 'paid_gmv_usd':
-      return snap.paidGmvUsd
-    case 'ad_spend_usd':
-      return snap.adSpendUsd
-    default:
-      return 0
-  }
-}
-
-/**
- * 快照按（账号, SKU, 平台视频 ID）分组，每组取窗口内最新一条。
- * 快照语义是平台后台的累计值，"最新一条"即当前累计水平。
- */
-export function latestPerGroup(snapshots: MetricSnapshot[]): MetricSnapshot[] {
-  // 输入已按 captured_at 升序排列，直接用后面的覆盖前面的即可
-  const groups = new Map<string, MetricSnapshot>()
-  for (const snap of snapshots) {
-    const key = `${snap.accountTrackId}|${snap.skuId ?? ''}|${snap.platformVideoId ?? ''}`
-    groups.set(key, snap)
-  }
-  return [...groups.values()]
-}
-
-function computePlatformMetric(
-  store: AdeStore,
-  kr: KeyResult,
-  window: MetricWindow
-): ComputedMetric {
-  const spec = kr.metric
-  // metric_snapshots 没有 project_id；未按账号过滤时限定到本项目的账号，避免读到别的项目的数据
-  const accountTrackIds = store.listAccountTracks(kr.projectId).map((a) => a.id)
-  const snapshots = store.listMetricSnapshots({
-    accountTrackId: spec.accountTrackId ?? null,
-    accountTrackIds: spec.accountTrackId ? null : accountTrackIds,
-    skuId: spec.skuId ?? null,
-    start: window.start,
-    end: window.end
-  })
-
-  if (snapshots.length === 0) {
-    return { actual: null, inputs: {}, note: '窗口内没有平台指标快照，无法计算' }
-  }
-
-  const latest = latestPerGroup(snapshots)
-  const days = daysBetweenInclusive(window.start, window.end)
-
-  if (spec.aggregate === 'roas') {
-    const totalPaidGmv = latest.reduce((sum, s) => sum + s.paidGmvUsd, 0)
-    const totalAdSpend = latest.reduce((sum, s) => sum + s.adSpendUsd, 0)
-    const inputs = { groups: latest.length, totalPaidGmvUsd: round(totalPaidGmv, 2), totalAdSpendUsd: round(totalAdSpend, 2) }
-    if (totalAdSpend <= 0) {
-      return {
-        actual: null,
-        inputs,
-        note: `窗口内广告花费为 0（${latest.length} 组快照），ROAS 视为无数据`
-      }
-    }
-    return {
-      actual: round(totalPaidGmv / totalAdSpend),
-      inputs,
-      note: `ROAS = 各组最新付费 GMV 合计 ${round(totalPaidGmv, 2)} ÷ 广告花费合计 ${round(totalAdSpend, 2)}`
-    }
-  }
-
-  const total = latest.reduce((sum, s) => sum + platformFieldValue(s, spec.field), 0)
-
-  if (spec.aggregate === 'avg') {
-    const inputs = { groups: latest.length, sum: round(total), days }
-    return {
-      actual: round(total / latest.length),
-      inputs,
-      note: `各组最新值平均 = 合计 ${round(total)} ÷ ${latest.length} 组`
-    }
-  }
-
-  if (spec.aggregate === 'daily_avg') {
-    const inputs = { groups: latest.length, sum: round(total), days }
-    return {
-      actual: round(total / days),
-      inputs,
-      note: `日均 = 各组最新值合计 ${round(total)} ÷ 周期已过 ${days} 天（含首日）`
-    }
-  }
-
-  // 默认 latest：各组最新值之和
-  const inputs = { groups: latest.length, sum: round(total) }
-  return {
-    actual: round(total),
-    inputs,
-    note: `各组最新值求和（${latest.length} 组），快照为平台后台累计值`
-  }
+function computePlatformMetric(store: AdeStore, kr: KeyResult, window: MetricWindow): ComputedMetric {
+  const result = platformObservation(store, kr.projectId, kr.metric, { window })
+  return { actual: result.actual == null ? null : round(result.actual), inputs: { groups: result.groups, ...result.inputs }, note: result.note }
 }
 
 function computeCostPerOutput(

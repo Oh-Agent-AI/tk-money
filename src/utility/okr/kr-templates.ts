@@ -26,7 +26,7 @@ function round(value: number, digits = 2): number {
 
 export function followersKr(
   accounts: AccountTrack[],
-  baseline: number,
+  baseline: number | null,
   weight = 0.3
 ): OkrDraftKr {
   const first = accounts[0]
@@ -42,48 +42,48 @@ export function followersKr(
   return {
     title: platform === 'youtube_shorts' ? '账号粉丝 / 订阅总数' : '账号粉丝总数',
     metric: {
-      kind: 'platform_metric',
+      kind: 'platform_metric', baselineUnknown: baseline == null,
       field: 'followers',
       aggregate: 'latest',
       accountTrackId: accounts.length === 1 ? accounts[0].id : null,
       skuId: null
     },
     direction: 'higher',
-    baseline: round(baseline),
+    baseline: round(baseline ?? 0),
     target: Math.max(1, Math.round(target)),
     unit: platform === 'youtube_shorts' ? '订阅' : '粉',
-    dataSource: '平台创作者后台 → 人工录入指标快照 → 各组最新值求和；目标复用账号阶段目标',
+    dataSource: '平台创作者后台 → 人工录入指标快照 → 按统一粒度和统计周期汇总；目标复用账号阶段目标',
     weight
   }
 }
 
-export function viewsKr(baseline: number, weight: number): OkrDraftKr {
+export function viewsKr(baseline: number | null, weight: number): OkrDraftKr {
   return {
     title: '账号累计播放量',
-    metric: { kind: 'platform_metric', field: 'views', aggregate: 'latest', skuId: null },
+    metric: { kind: 'platform_metric', baselineUnknown: baseline == null, field: 'views', aggregate: 'latest', skuId: null },
     direction: 'higher',
-    baseline: round(baseline),
+    baseline: round(baseline ?? 0),
     target: VIEWS_FALLBACK_TARGET,
     unit: '次',
-    dataSource: '平台创作者后台 → 人工录入指标快照 → 各组最新值求和',
+    dataSource: '平台创作者后台 → 人工录入指标快照 → 按统一粒度和统计周期汇总',
     weight
   }
 }
 
-export function completionRateKr(baseline: number, weight: number): OkrDraftKr {
+export function completionRateKr(baseline: number | null, weight: number): OkrDraftKr {
   return {
     title: '平均完播率',
-    metric: { kind: 'platform_metric', field: 'completion_rate', aggregate: 'avg', skuId: null, scale: RATE_SCALE },
+    metric: { kind: 'platform_metric', baselineUnknown: baseline == null, field: 'completion_rate', aggregate: 'avg', skuId: null, scale: RATE_SCALE },
     direction: 'higher',
-    baseline: round(baseline, 2),
+    baseline: round(baseline ?? 0, 2),
     target: COMPLETION_RATE_TARGET * RATE_SCALE,
     unit: '%',
-    dataSource: '平台创作者后台 → 人工录入完播率快照 → 各组最新值平均；目标 30% 出自调整文档 §3.2',
+    dataSource: '平台创作者后台 → 人工录入完播率快照 → 按完播次数与播放次数加权汇总；目标 30% 出自调整文档 §3.2',
     weight
   }
 }
 
-export function organicGmvKr(accounts: AccountTrack[], baseline: number, weight: number): OkrDraftKr {
+export function organicGmvKr(accounts: AccountTrack[], baseline: number | null, weight: number): OkrDraftKr {
   const selling = accounts.filter((a) => a.stage === 'selling')
   const targets = (selling.length > 0 ? selling : accounts).map((a) =>
     a.objectiveTarget > 0 ? a.objectiveTarget : ORGANIC_GMV_DAILY_FALLBACK_TARGET
@@ -91,12 +91,12 @@ export function organicGmvKr(accounts: AccountTrack[], baseline: number, weight:
   const target = targets.reduce((sum, t) => sum + t, 0)
   return {
     title: '自然流 GMV 日均',
-    metric: { kind: 'platform_metric', field: 'organic_gmv_usd', aggregate: 'daily_avg', skuId: null },
+    metric: { kind: 'platform_metric', baselineUnknown: baseline == null, field: 'organic_gmv_usd', aggregate: 'daily_avg', skuId: null },
     direction: 'higher',
-    baseline: round(baseline, 2),
+    baseline: round(baseline ?? 0, 2),
     target: Math.max(1, round(target)),
     unit: 'USD/天',
-    dataSource: '平台后台 GMV 快照 → 各组最新值求和 ÷ 周期已过天数；目标对齐 selling 阶段日均 500 USD',
+    dataSource: '平台后台 GMV 快照 → 按统一粒度和统计周期汇总 ÷ 周期已过天数；目标对齐 selling 阶段日均 500 USD',
     weight
   }
 }
@@ -156,12 +156,12 @@ export function taskCompletionRateKr(weight: number): OkrDraftKr {
 export function roasKr(baseline: number | null, weight: number): OkrDraftKr {
   return {
     title: '付费 ROAS',
-    metric: { kind: 'platform_metric', field: 'paid_gmv_usd', aggregate: 'roas', skuId: null },
+    metric: { kind: 'platform_metric', baselineUnknown: baseline == null, field: 'paid_gmv_usd', aggregate: 'roas', skuId: null },
     direction: 'higher',
     baseline: round(baseline ?? 0, 2),
     target: ROAS_TARGET,
     unit: 'ROAS',
-    dataSource: '广告花费与付费 GMV 快照 → 各组最新值求和相除；只有已有花费快照才会提出',
+    dataSource: '广告花费与付费 GMV 快照 → 按统一粒度和统计周期汇总相除；只有已有花费快照才会提出',
     weight
   }
 }

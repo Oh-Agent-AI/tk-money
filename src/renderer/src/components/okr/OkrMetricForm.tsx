@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { Loader2, Upload } from 'lucide-react'
-import type { AccountTrack, RecordMetricInput, Sku } from '@shared/contracts'
+import type { AccountTrack, MetricValueType, RecordMetricInput, Sku } from '@shared/contracts'
+import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
 import {
-  isoDateToStartIso,
   parseOptionalNumber,
   percentInputToRatio,
   todayIsoDate
@@ -26,14 +26,18 @@ interface OkrMetricFormProps {
   onFeedback: (message: string | null) => void
 }
 
-/**
- * 平台指标的唯一录入入口：填平台后台的累计值（不是增量），
- * 系统按 KR 口径（最新值求和 / 平均 / 日均 / ROAS）取数评分。
- */
 export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }: OkrMetricFormProps) {
   const [accountId, setAccountId] = useState('')
   const [skuId, setSkuId] = useState('')
   const [videoId, setVideoId] = useState('')
+  const records = useAdeStore((store) => store.publishRecords)
+  const [valueType, setValueType] = useState<MetricValueType>('cumulative')
+  const [periodStart, setPeriodStart] = useState('')
+  const [periodEnd, setPeriodEnd] = useState('')
+  const [completedViews, setCompletedViews] = useState('')
+  const [completionViews, setCompletionViews] = useState('')
+  const [evidenceRef, setEvidenceRef] = useState('')
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const [followers, setFollowers] = useState('')
   const [views, setViews] = useState('')
   const [completionRate, setCompletionRate] = useState('')
@@ -53,6 +57,8 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
     const followersVal = parseOptionalNumber(followers)
     const viewsVal = parseOptionalNumber(views)
     const completionVal = percentInputToRatio(completionRate)
+    const completedVal = parseOptionalNumber(completedViews)
+    const completionViewsVal = parseOptionalNumber(completionViews)
     const clicksVal = parseOptionalNumber(clicks)
     const organicVal = parseOptionalNumber(organicGmv)
     const paidVal = parseOptionalNumber(paidGmv)
@@ -61,6 +67,8 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
       followersVal,
       viewsVal,
       completionVal,
+      completedVal,
+      completionViewsVal,
       clicksVal,
       organicVal,
       paidVal,
@@ -71,25 +79,30 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
       return
     }
     if (all.every((v) => v === null)) {
-      setError('至少填写一项数值（填平台后台的累计值）')
+      setError('至少填写一项数值，未知字段留空')
       return
     }
     // 走到这里不可能是 'invalid'，把类型收窄成 number | null
     const numOf = (v: NumericField): number | null => (v === 'invalid' ? null : v)
-    const capturedAt = isoDateToStartIso(capturedDate)
     const input: RecordMetricInput = {
       projectId,
       accountTrackId: accountId,
-      skuId: skuId || null,
+      skuId: videoId ? null : skuId || null,
       platformVideoId: videoId.trim() || null,
       followers: numOf(followersVal),
       views: numOf(viewsVal),
       completionRate: numOf(completionVal),
+      completedViews: numOf(completedVal),
+      completionViews: numOf(completionViewsVal),
       clicks: numOf(clicksVal),
       organicGmvUsd: numOf(organicVal),
       paidGmvUsd: numOf(paidVal),
       adSpendUsd: numOf(adSpendVal),
-      ...(capturedAt ? { capturedAt } : {})
+      observedDate: capturedDate,
+      timezone,
+      valueType,
+      evidenceRef: evidenceRef.trim() || undefined,
+      ...(valueType === 'period_total' ? { periodStart, periodEnd } : {})
     }
     const snapshot = await useOkrStore.getState().recordMetric(input)
     if (snapshot) {
@@ -97,6 +110,8 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
       setFollowers('')
       setViews('')
       setCompletionRate('')
+      setCompletedViews('')
+      setCompletionViews('')
       setClicks('')
       setOrganicGmv('')
       setPaidGmv('')
@@ -119,7 +134,7 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
           <h3 className="text-xs font-semibold text-foreground">录入平台数据</h3>
         </div>
         <p className="text-[11px] text-fg-muted leading-relaxed">
-          填平台后台的累计值，不是增量；评分口径由各 KR 的指标设定决定。
+          只填已观测的数值。留空表示未采集，同一观测补录时只更新已填写的指标。
         </p>
       </div>
 
@@ -128,7 +143,7 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
           <span className={FIELD_LABEL_CLASS}>账号（必选）</span>
           <select
             value={accountId}
-            onChange={(e) => setAccountId(e.target.value)}
+            onChange={(e) => { setAccountId(e.target.value); setVideoId('') }}
             className={SELECT_CLASS}
           >
             <option value="">请选择账号</option>
@@ -142,7 +157,8 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
         <label className="space-y-1">
           <span className={FIELD_LABEL_CLASS}>SKU（可选）</span>
           <select
-            value={skuId}
+            value={videoId ? '' : skuId}
+            disabled={Boolean(videoId)}
             onChange={(e) => setSkuId(e.target.value)}
             className={SELECT_CLASS}
           >
@@ -156,16 +172,32 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
         </label>
       </div>
 
-      <label className="block space-y-1">
-        <span className={FIELD_LABEL_CLASS}>平台视频 ID（可选）</span>
-        <input
-          type="text"
-          value={videoId}
-          onChange={(e) => setVideoId(e.target.value)}
-          placeholder="平台后台的内容 ID，用于按视频分组"
-          className={INPUT_CLASS}
-        />
-      </label>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <label className="space-y-1">
+          <span className={FIELD_LABEL_CLASS}>已登记的平台内容（可选）</span>
+          <select value={videoId} onChange={(event) => setVideoId(event.target.value)} className={SELECT_CLASS}>
+            <option value="">账号或 SKU 汇总</option>
+            {records.filter((record) => record.accountTrackId === accountId).map((record) => (
+              <option key={record.id} value={record.platformContentId}>{record.platformContentId}</option>
+            ))}
+          </select>
+        </label>
+        <label className="space-y-1">
+          <span className={FIELD_LABEL_CLASS}>统计口径</span>
+          <select value={valueType} onChange={(event) => setValueType(event.target.value as MetricValueType)} className={SELECT_CLASS}>
+            <option value="cumulative">累计计数</option>
+            <option value="point_in_time">时点值（如粉丝总数）</option>
+            <option value="period_total">周期总量</option>
+          </select>
+        </label>
+        {valueType === 'period_total' && (
+          <>
+            <label className={FIELD_LABEL_CLASS}>周期起始日<input className={INPUT_CLASS} required type="date" value={periodStart} onChange={(event) => setPeriodStart(event.target.value)} /></label>
+            <label className={FIELD_LABEL_CLASS}>周期结束日<input className={INPUT_CLASS} required type="date" value={periodEnd} onChange={(event) => setPeriodEnd(event.target.value)} /></label>
+          </>
+        )}
+        <label className={FIELD_LABEL_CLASS}>来源凭证（可选）<input className={INPUT_CLASS} value={evidenceRef} onChange={(event) => setEvidenceRef(event.target.value)} placeholder="平台导出或截图编号" /></label>
+      </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <label className="space-y-1">
@@ -203,6 +235,8 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
             className={INPUT_CLASS}
           />
         </label>
+        <label className={FIELD_LABEL_CLASS}>完播次数<input className={INPUT_CLASS} type="number" min={0} value={completedViews} onChange={(event) => setCompletedViews(event.target.value)} /></label>
+        <label className={FIELD_LABEL_CLASS}>完播率分母（播放次数）<input className={INPUT_CLASS} type="number" min={0} value={completionViews} onChange={(event) => setCompletionViews(event.target.value)} /></label>
         <label className="space-y-1">
           <span className={FIELD_LABEL_CLASS}>点击</span>
           <input
@@ -251,9 +285,10 @@ export function OkrMetricForm({ projectId, accounts, skus, saving, onFeedback }:
           />
         </label>
         <label className="space-y-1">
-          <span className={FIELD_LABEL_CLASS}>采集日期</span>
+          <span className={FIELD_LABEL_CLASS}>统计日期（{timezone}）</span>
           <input
             type="date"
+            required
             value={capturedDate}
             onChange={(e) => setCapturedDate(e.target.value)}
             className={SELECT_CLASS}

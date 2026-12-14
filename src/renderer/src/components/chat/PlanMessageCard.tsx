@@ -212,7 +212,7 @@ function PlanOkrDraft({ draft }: { draft: OkrDraft }) {
               {' '}
               ·{' '}
               <span className="font-mono text-foreground">
-                {formatMetricValue(kr.baseline)} → {formatMetricValue(kr.target)}
+                {kr.metric.baselineUnknown ? '基线未知' : formatMetricValue(kr.baseline)} → {formatMetricValue(kr.target)}
               </span>{' '}
               {kr.unit}
             </span>

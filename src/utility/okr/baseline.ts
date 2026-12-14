@@ -1,6 +1,6 @@
-import type { AccountTrack, KrMetricSpec, MetricSnapshot } from '../../shared/contracts'
+import type { AccountTrack, KrMetricSpec } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
-import { daysBetweenInclusive, toDayStr } from './dates'
+import { platformObservation } from './platform-observations'
 
 // ==================== KR 草案的基线计算 ====================
 //
@@ -33,69 +33,11 @@ export function platformBaseline(
   spec: PlatformBaselineSpec,
   beforeDate: string
 ): number | null {
-  const raw = platformBaselineRaw(store, projectId, accounts, spec, beforeDate)
-  if (raw == null || spec.scale == null || spec.scale === 1) return raw
-  return round(raw * spec.scale, 4)
-}
-
-function platformBaselineRaw(
-  store: AdeStore,
-  projectId: string,
-  accounts: AccountTrack[],
-  spec: PlatformBaselineSpec,
-  beforeDate: string
-): number | null {
-  const snapshots = store.listMetricSnapshots({
-    accountTrackId: spec.accountTrackId ?? null,
-    accountTrackIds: spec.accountTrackId ? null : accountIdsOf(store, projectId, accounts),
-    skuId: spec.skuId ?? null,
-    beforeDate
+  const { actual } = platformObservation(store, projectId, spec, {
+    beforeDate,
+    accountIds: accountIdsOf(store, projectId, accounts)
   })
-  if (snapshots.length === 0) return null
-
-  const groups = new Map<string, MetricSnapshot>()
-  for (const snap of snapshots) {
-    groups.set(`${snap.accountTrackId}|${snap.skuId ?? ''}|${snap.platformVideoId ?? ''}`, snap)
-  }
-  const latest = [...groups.values()]
-  const valueOf = (snap: MetricSnapshot): number => {
-    // 契约里的指标字段名与快照列名的映射
-    switch (spec.field) {
-      case 'followers':
-        return snap.followers
-      case 'views':
-        return snap.views
-      case 'completion_rate':
-        return snap.completionRate
-      case 'clicks':
-        return snap.clicks
-      case 'organic_gmv_usd':
-        return snap.organicGmvUsd
-      case 'paid_gmv_usd':
-        return snap.paidGmvUsd
-      case 'ad_spend_usd':
-        return snap.adSpendUsd
-      default:
-        return 0
-    }
-  }
-
-  if (spec.aggregate === 'roas') {
-    const spend = latest.reduce((sum, s) => sum + s.adSpendUsd, 0)
-    if (spend <= 0) return null
-    return round(latest.reduce((sum, s) => sum + s.paidGmvUsd, 0) / spend, 4)
-  }
-
-  const total = latest.reduce((sum, s) => sum + valueOf(s), 0)
-  if (spec.aggregate === 'avg') return round(total / latest.length, 4)
-  if (spec.aggregate === 'daily_avg') {
-    // 历史日均按快照实际覆盖的天数折算：最早一条快照到基线日前一天
-    const dayBefore = toDayStr(new Date(`${beforeDate}T00:00:00.000Z`))
-    const earliest = snapshots[0].capturedAt.slice(0, 10)
-    const days = daysBetweenInclusive(earliest, dayBefore) - 1
-    return round(total / Math.max(1, days), 4)
-  }
-  return round(total, 4)
+  return actual == null ? null : round(actual * (spec.scale ?? 1), 4)
 }
 
 export function hasAdSpendSnapshot(
@@ -108,7 +50,7 @@ export function hasAdSpendSnapshot(
     accountTrackIds: accountIdsOf(store, projectId, accounts),
     beforeDate
   })
-  return snapshots.some((s) => s.adSpendUsd > 0)
+  return snapshots.some((s) => s.adSpendUsd != null && s.adSpendUsd > 0)
 }
 
 export function costPerOutputBaseline(

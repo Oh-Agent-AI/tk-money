@@ -241,7 +241,7 @@ function buildNextCycleDraft(input: RetroInput): OkrDraft {
 
     return {
       title: kr.title,
-      metric: kr.metric,
+      metric: continuous && actual != null ? { ...kr.metric, baselineUnknown: false } : kr.metric,
       direction: kr.direction,
       baseline,
       target,

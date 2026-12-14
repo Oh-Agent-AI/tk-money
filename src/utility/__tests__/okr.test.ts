@@ -74,12 +74,14 @@ function snap(
   store: AdeStore,
   accountId: string,
   skuId: string | null,
-  videoId: string,
+  videoId: string | null,
   day: string,
   values: {
     followers?: number
     views?: number
     completionRate?: number
+    completedViews?: number
+    completionViews?: number
     clicks?: number
     organicGmvUsd?: number
     paidGmvUsd?: number
@@ -209,16 +211,16 @@ describe('computeMetric 五种口径', () => {
     try {
       const { projectId, accountId, skuId } = setupProject(store)
       const objective = store.createObjective({ projectId, title: 'O', cycleStart: D0, cycleEnd: D0, source: 'ceo' })
-      snap(store, accountId, skuId, 'v1', D0, { followers: 90 })
-      snap(store, accountId, skuId, 'v1', D1, { followers: 100 })
-      snap(store, accountId, skuId, 'v1', D2, { followers: 150 })
-      snap(store, accountId, skuId, 'v2', D1, { followers: 200 })
-      snap(store, accountId, skuId, 'v2', D2, { followers: 250 })
-      snap(store, accountId, skuId, 'v1', D5, { followers: 500 })
+      snap(store, accountId, skuId, 'v1', D0, { views: 90 })
+      snap(store, accountId, skuId, 'v1', D1, { views: 100 })
+      snap(store, accountId, skuId, 'v1', D2, { views: 150 })
+      snap(store, accountId, skuId, 'v2', D1, { views: 200 })
+      snap(store, accountId, skuId, 'v2', D2, { views: 250 })
+      snap(store, accountId, skuId, 'v1', D5, { views: 500 })
 
       const kr = addKr(store, objective.id, projectId, {
         kind: 'platform_metric',
-        field: 'followers',
+        field: 'views',
         aggregate: 'latest'
       })
       const result = computeMetric(store, kr, { start: D1, end: D3 })
@@ -235,15 +237,15 @@ describe('computeMetric 五种口径', () => {
     }
   })
 
-  it('platform_metric avg：各组窗口内最新值的平均', () => {
+  it('platform_metric avg：以完播次数和播放次数加权', () => {
     const store = new AdeStore(':memory:')
     try {
       const { projectId, accountId, skuId } = setupProject(store)
       const objective = store.createObjective({ projectId, title: 'O', cycleStart: D0, cycleEnd: D0, source: 'ceo' })
-      snap(store, accountId, skuId, 'v1', D1, { completionRate: 0.2 })
-      snap(store, accountId, skuId, 'v1', D2, { completionRate: 0.4 })
-      snap(store, accountId, skuId, 'v2', D1, { completionRate: 0.5 })
-      snap(store, accountId, skuId, 'v2', D2, { completionRate: 0.6 })
+      snap(store, accountId, skuId, 'v1', D1, { completedViews: 20, completionViews: 100 })
+      snap(store, accountId, skuId, 'v1', D2, { completedViews: 40, completionViews: 100 })
+      snap(store, accountId, skuId, 'v2', D1, { completedViews: 50, completionViews: 100 })
+      snap(store, accountId, skuId, 'v2', D2, { completedViews: 60, completionViews: 100 })
 
       const avgKr = addKr(store, objective.id, projectId, {
         kind: 'platform_metric',
@@ -263,8 +265,8 @@ describe('computeMetric 五种口径', () => {
     try {
       const { projectId, accountId, skuId } = setupProject(store)
       const objective = store.createObjective({ projectId, title: 'O', cycleStart: D0, cycleEnd: D0, source: 'ceo' })
-      snap(store, accountId, skuId, 'v1', D1, { completionRate: 0.2 })
-      snap(store, accountId, skuId, 'v2', D1, { completionRate: 0.4 })
+      snap(store, accountId, skuId, 'v1', D1, { completedViews: 20, completionViews: 100 })
+      snap(store, accountId, skuId, 'v2', D1, { completedViews: 40, completionViews: 100 })
       const percentKr = addKr(
         store,
         objective.id,
@@ -390,23 +392,23 @@ describe('computeMetric 五种口径', () => {
       })
       const otherSku = store.createSku({ projectId, code: 'SKU-B', name: '其他', tier: 'A' })
       const objective = store.createObjective({ projectId, title: 'O', cycleStart: D0, cycleEnd: D0, source: 'ceo' })
-      snap(store, accountId, skuId, 'v1', D1, { followers: 100 })
-      snap(store, accountId, skuId, 'v1', D2, { followers: 150 })
-      snap(store, accountId, skuId, 'v2', D2, { followers: 250 })
-      snap(store, other.id, skuId, 'v1', D2, { followers: 1000 })
-      snap(store, accountId, otherSku.id, 'v1', D2, { followers: 777 })
+      snap(store, accountId, skuId, 'v1', D1, { views: 100 })
+      snap(store, accountId, skuId, 'v1', D2, { views: 150 })
+      snap(store, accountId, skuId, 'v2', D2, { views: 250 })
+      snap(store, other.id, skuId, 'v1', D2, { views: 1000 })
+      snap(store, accountId, otherSku.id, 'v3', D2, { views: 777 })
 
-      const all = addKr(store, objective.id, projectId, { kind: 'platform_metric', field: 'followers', aggregate: 'latest' })
+      const all = addKr(store, objective.id, projectId, { kind: 'platform_metric', field: 'views', aggregate: 'latest' })
       expect(computeMetric(store, all, { start: D1, end: D3 }).actual).toBe(2177)
 
       const byAccount = addKr(store, objective.id, projectId, {
-        kind: 'platform_metric', field: 'followers', aggregate: 'latest', accountTrackId: accountId
+        kind: 'platform_metric', field: 'views', aggregate: 'latest', accountTrackId: accountId
       })
       // A 账号下的两组 + A 账号上未关联 SKU-B 的一组
       expect(computeMetric(store, byAccount, { start: D1, end: D3 }).actual).toBe(1177)
 
       const bySku = addKr(store, objective.id, projectId, {
-        kind: 'platform_metric', field: 'followers', aggregate: 'latest', skuId
+        kind: 'platform_metric', field: 'views', aggregate: 'latest', skuId
       })
       expect(computeMetric(store, bySku, { start: D1, end: D3 }).actual).toBe(1400)
     } finally {
@@ -747,7 +749,7 @@ describe('OKR 运行时', () => {
       const { projectId, accountId, skuId } = setupProject(store)
       const { okr } = makeService(store)
       const objective = okr.setObjective(projectId, simpleDraft(), 'ceo')
-      snap(store, accountId, skuId, 'v1', D0, { followers: 500 })
+      snap(store, accountId, null, null, D0, { followers: 500 })
 
       const evaluations = okr.evaluate(objective.id)
       expect(evaluations).toHaveLength(2)
@@ -779,7 +781,7 @@ describe('OKR 运行时', () => {
 
       // 基线 0 → 目标 1000，实际 320：得分 0.32（过难）→ 目标下调到 700，基线换成本期实际值
       const first = okr.setObjective(projectId, followersOnly(), 'ceo')
-      snap(store, accountId, null, "v1", D0, { followers: 320 })
+      snap(store, accountId, null, null, D0, { followers: 320 })
       okr.evaluate(first.id)
       const lowered = okr.closeCycle(first.id).report.nextCycleDraft!.keyResults[0]
       expect(lowered).toMatchObject({ baseline: 320, target: 700 })
@@ -789,7 +791,7 @@ describe('OKR 运行时', () => {
       const raised = followersOnly()
       raised.keyResults[0] = { ...raised.keyResults[0], baseline: 600, target: 1000 }
       const second = okr.setObjective(projectId, raised, 'ceo')
-      snap(store, accountId, null, "v1", D1, { followers: 759 })
+      snap(store, accountId, null, null, D1, { followers: 759 })
       okr.evaluate(second.id)
       const kept = okr.closeCycle(second.id).report.nextCycleDraft!.keyResults[0]
       expect(kept).toMatchObject({ baseline: 759, target: 1000 })
@@ -835,7 +837,7 @@ describe('OKR 运行时', () => {
       }
 
       // 越高越好、过易（2000 ≥ 1.5 × 1000）：目标要比实际值再高 30%，不能只是 1300（开局即达成）
-      snap(store, accountId, null, 'v1', D0, { followers: 2000 })
+      snap(store, accountId, null, null, D0, { followers: 2000 })
       expect(nextTargetOf(followers)).toEqual({ baseline: 2000, target: 2600 })
 
       // 越低越好、没达标（花了 50）：下一周期要放宽到 13，不是收紧到 7
@@ -911,7 +913,7 @@ describe('OKR 运行时', () => {
         weight: 0.2
       })
       const objective = svc.okr.setObjective(projectId, draft, 'ceo')
-      snap(store, accountId, skuId, 'v1', D0, { followers: 500 })
+      snap(store, accountId, null, null, D0, { followers: 500 })
       const costKrId = store.listKeyResults(objective.id)[2].id
 
       // 没有真实成本记录：actual / score 都是 null（不能按 0 成本给满分），其余 KR 照常评分
@@ -947,7 +949,7 @@ describe('OKR 运行时', () => {
       const { projectId, accountId, skuId } = setupProject(store)
       const svc = makeService(store)
       svc.okr.setObjective(projectId, simpleDraft(), 'ceo')
-      snap(store, accountId, skuId, 'v1', D0, { followers: 400 })
+      snap(store, accountId, null, null, D0, { followers: 400 })
 
       svc.setNow(Date.parse('2026-12-19T10:00:00.000Z'))
       const first = svc.okr.runDueChecks(projectId)
@@ -1022,7 +1024,7 @@ describe('OKR 运行时', () => {
       const { projectId, accountId, skuId } = setupProject(store)
       const svc = makeService(store)
       svc.okr.setObjective(projectId, simpleDraft(), 'ceo')
-      snap(store, accountId, skuId, 'v1', D0, { followers: 400 })
+      snap(store, accountId, null, null, D0, { followers: 400 })
 
       // 第 4 天：不到期
       svc.setNow(Date.parse('2026-12-16T10:00:00.000Z'))
@@ -1042,7 +1044,7 @@ describe('OKR 运行时', () => {
       expect(svc.posted.length).toBe(reportCount)
 
       // 满 7 天后再次到期（中间粉丝涨到 800，周报里应体现进步）
-      snap(store, accountId, skuId, 'v1', '2026-12-20', { followers: 800 })
+      snap(store, accountId, null, null, '2026-12-20', { followers: 800 })
       svc.setNow(Date.parse('2026-12-26T10:00:01.000Z'))
       const second = svc.okr.runDueChecks(projectId)
       expect(second.kind).toBe('weekly')
@@ -1059,7 +1061,7 @@ describe('OKR 运行时', () => {
       const { projectId, accountId, skuId } = setupProject(store)
       const svc = makeService(store)
       const objective = svc.okr.setObjective(projectId, simpleDraft(), 'ceo')
-      snap(store, accountId, skuId, 'v1', D0, { followers: 800 })
+      snap(store, accountId, null, null, D0, { followers: 800 })
 
       // 今天已超过 cycle_end（2027-01-10）
       svc.setNow(Date.parse('2027-01-13T10:00:00.000Z'))

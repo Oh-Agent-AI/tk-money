@@ -156,7 +156,7 @@ function KrEditForm({
   onFeedback: (message: string | null) => void
 }) {
   const [target, setTarget] = useState(String(kr.target))
-  const [baseline, setBaseline] = useState(String(kr.baseline))
+  const [baseline, setBaseline] = useState(kr.metric.baselineUnknown ? '' : String(kr.baseline))
   const [weight, setWeight] = useState(String(kr.weight))
   const [note, setNote] = useState('')
   const [error, setError] = useState<string | null>(null)
