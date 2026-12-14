@@ -207,6 +207,7 @@ export function buildConversationPrompt(
   "goalText": string | null,
   "control": "pause" | "resume" | null
 }
+- 项目事实以本回合的上下文为准，之前回合里出现过的数字可能已经变了。
 - 打招呼、闲聊、问你怎么用 → intent 填 "chat"，reply 用「${botName}」的身份简短回应（不超过 500 字）。
 - CEO 在下达新目标 → intent 填 "goal"，把目标整理成一句可执行的描述放进 goalText，reply 留空。
 - CEO 在问进展、问数据 → intent 填 "status_question"，系统会出确定性报告，reply 留空。
@@ -235,13 +236,6 @@ export async function interpretWithRuntime(
   if (!isBrainCliRuntime(binding.runtimeId)) {
     throw new Error(`运行时 ${binding.runtimeId} 不是外部推理 CLI，无需模型理解`)
   }
-  const ctx = buildConversationContext(store, projectId)
-  const prompt = buildConversationPrompt(
-    renderContextAsText(ctx),
-    ctx.profile.name,
-    ctx.profile.instructions,
-    text
-  )
 
   const effectiveDataDir = options?.dataDir ?? store.dataDir ?? join(tmpdir(), 'tk-money-bot')
   const callId = `bot_conv_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
@@ -250,16 +244,41 @@ export async function interpretWithRuntime(
   const cliRunner = options?.cliRunnerOverride ?? runStructuredCli
   const timeoutMs = options?.timeoutMs ?? CONVERSATION_TIMEOUT_MS
 
+  // 一次性调用照旧每回合带最近 20 条（spec 5.1：只有常驻会话改成第一回合带摘录）
+  const buildOneShotPrompt = (): string => {
+    const ctx = buildConversationContext(store, projectId)
+    return buildConversationPrompt(
+      renderContextAsText(ctx),
+      ctx.profile.name,
+      ctx.profile.instructions,
+      text
+    )
+  }
+
   // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
   // 其余情况照旧 runStructuredCli，现有测试和没有会话驱动的运行时行为不变
   const cliRes =
-    options?.sessions && !options.cliRunnerOverride && isSessionDriverRuntime(binding.runtimeId)
+    options?.sessions != null &&
+    !options.cliRunnerOverride &&
+    isSessionDriverRuntime(binding.runtimeId)
       ? await runBotTurn({
           store,
           sessions: options.sessions,
           projectId,
           binding,
-          prompt,
+          // 先开会话、判出是不是第一回合，再按 5.1 装配：第一回合带摘录和项目记忆，
+          // 之后的回合不带最近对话（原生会话里已有）
+          buildPrompt: (isFirstTurn) => {
+            const ctx = buildConversationContext(store, projectId, {
+              recent: isFirstTurn ? 'excerpt' : 'none'
+            })
+            return buildConversationPrompt(
+              renderContextAsText(ctx),
+              ctx.profile.name,
+              ctx.profile.instructions,
+              text
+            )
+          },
           jsonSchema: CONVERSATION_JSON_SCHEMA,
           zodSchema: ConversationCliSchema,
           timeoutMs,
@@ -267,7 +286,7 @@ export async function interpretWithRuntime(
         })
       : await cliRunner({
           runtimeId: binding.runtimeId,
-          prompt,
+          prompt: buildOneShotPrompt(),
           jsonSchema: CONVERSATION_JSON_SCHEMA,
           zodSchema: ConversationCliSchema,
           workDir,

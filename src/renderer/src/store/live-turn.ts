@@ -124,10 +124,11 @@ export function reduceLiveTurn(
   }
 }
 
-/** 阶段的界面文案；phase 为 null 按「回复」处理 */
+/** 阶段的界面文案；phase 为 null 按「回复」处理，summarize 是换会话前的整理（spec §5.4） */
 export function stageText(stage: AgentSessionStage, phase: AgentSessionPhase | null): string {
   if (stage === 'submitted') return '已提交'
   if (stage === 'thinking') return '思考中'
+  if (phase === 'summarize') return '正在整理这段对话'
   return phase === 'plan' ? '正在制定计划' : '正在回复'
 }
 

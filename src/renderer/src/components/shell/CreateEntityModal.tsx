@@ -61,6 +61,9 @@ export function CreateEntityModal() {
   const [projMarket, setProjMarket] = useState<MarketRegion>('US')
   const [projCategory, setProjCategory] = useState('')
   const [projDailyBudget, setProjDailyBudget] = useState('100')
+  // 可选的项目目录（spec §9.1）：不填用应用数据目录下的默认位置
+  const [projDir, setProjDir] = useState('')
+  const [projDirError, setProjDirError] = useState<string | null>(null)
 
   // Account form state
   const [accName, setAccName] = useState('')
@@ -87,6 +90,14 @@ export function CreateEntityModal() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [activeCreateModal, openCreateModal])
 
+  // 每次打开项目表单都重置目录草稿与上次的失败原因
+  useEffect(() => {
+    if (activeCreateModal === 'project') {
+      setProjDir('')
+      setProjDirError(null)
+    }
+  }, [activeCreateModal])
+
   if (!activeCreateModal) return null
 
   const meta = MODAL_META[activeCreateModal]
@@ -98,25 +109,41 @@ export function CreateEntityModal() {
     }
   }
 
+  /** 「选择」打开系统的目录选择框，取返回的第一个路径 */
+  const handlePickProjectDir = async () => {
+    const picked = await window.ade.dialog.pickFiles({ directory: true, title: '选择项目目录' })
+    if (picked && picked.length > 0) {
+      setProjDir(picked[0])
+    }
+  }
+
   const handleCreateProject = async (e: FormEvent) => {
     e.preventDefault()
     if (!projName.trim() || !projCategory.trim() || submitting) return
     const daily = Number(projDailyBudget) || 50
     setSubmitting(true)
+    setProjDirError(null)
     try {
       const created = await createProject({
         name: projName.trim(),
         market: projMarket,
         category: projCategory.trim(),
         budgetDailyUsd: daily,
-        budgetMonthlyUsd: daily * 30
+        budgetMonthlyUsd: daily * 30,
+        // 不填就用默认位置（spec §9.1）；目录不可写等原因在这里显示，对话框不关
+        projectDir: projDir.trim() ? projDir.trim() : undefined
       })
       if (created) {
         setProjName('')
         setProjCategory('')
         setProjMarket('US')
         setProjDailyBudget('100')
+        setProjDir('')
         openCreateModal(null)
+      } else {
+        // createProject 失败时把原因记进了全局 error，取来显示在本表单里（剥掉 IPC 的包装层，同其他面板）
+        const raw = useAdeStore.getState().error ?? '创建项目失败'
+        setProjDirError(raw.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, ''))
       }
     } finally {
       setSubmitting(false)
@@ -280,6 +307,39 @@ export function CreateEntityModal() {
                   required
                   className={INPUT_CLASS}
                 />
+              </div>
+
+              {/* 项目目录（可选，spec §9.1）：填路径或点「选择」，不填用默认位置 */}
+              <div>
+                <label className={LABEL_CLASS}>项目目录（可选）</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="create-project-directory-input"
+                    placeholder="项目目录的完整路径"
+                    value={projDir}
+                    onChange={(e) => setProjDir(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="create-project-directory-pick"
+                    onClick={() => void handlePickProjectDir()}
+                    className="px-3 py-2 rounded-lg bg-surface hover:bg-surface-hover border border-border text-xs font-medium text-foreground transition-colors cursor-pointer shrink-0"
+                  >
+                    选择
+                  </button>
+                </div>
+                <p className="text-[10px] text-fg-muted mt-1.5 leading-relaxed">
+                  不填就用应用数据目录下的默认位置
+                </p>
+                <p className="text-[10px] text-fg-muted leading-relaxed">
+                  Agent 会话会在这个目录里工作。如果目录里已经有其他文件，tk-money
+                  只会在里面新增 MEMORY.md 和 assets/
+                </p>
+                {projDirError && (
+                  <p className="text-[11px] text-danger-fg mt-1.5 break-words">{projDirError}</p>
+                )}
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2">

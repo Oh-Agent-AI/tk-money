@@ -139,6 +139,8 @@ export function ReplicationStudio() {
   const [selectedSkuId, setSelectedSkuId] = useState<string>('')
   const [linkedTaskId, setLinkedTaskId] = useState<string>('')
   const [importingAssets, setImportingAssets] = useState(false)
+  // 导入工厂实拍时同时拷贝一份到项目目录的 assets/（spec §9.2），默认勾上
+  const [copyToProject, setCopyToProject] = useState(true)
   const [savingBlueprint, setSavingBlueprint] = useState(false)
   const [rerenderingShotId, setRerenderingShotId] = useState<string | null>(null)
   const [blueprintDraft, setBlueprintDraft] = useState<StoryboardBlueprint | null>(null)
@@ -330,7 +332,8 @@ export function ReplicationStudio() {
           projectId: selectedProjectId,
           skuId: selectedSkuId || null,
           kind: detectAssetKind(filePath),
-          filePath
+          filePath,
+          copyToProject
         })
       }
     } finally {
@@ -568,6 +571,21 @@ export function ReplicationStudio() {
             )}
             {analyzingBusy ? '正在 1fps 抽帧拆解...' : '导入竞品爆款视频'}
           </button>
+
+          {/* 导入到项目时的拷贝选项（spec §9.2）：默认勾上，可取消 */}
+          <label
+            className="inline-flex items-center gap-1.5 px-1 text-[11px] text-fg-subtle select-none cursor-pointer"
+            title="勾选后会把文件拷贝一份到项目目录的 assets/ 下，登记副本路径；不勾只登记原路径"
+          >
+            <input
+              type="checkbox"
+              data-testid="asset-copy-to-project"
+              checked={copyToProject}
+              onChange={(e) => setCopyToProject(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-border bg-input accent-foreground focus:ring-border-hover focus:ring-offset-0 cursor-pointer"
+            />
+            同时拷贝一份到项目目录
+          </label>
 
           <button
             type="button"

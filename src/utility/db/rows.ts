@@ -1,3 +1,4 @@
+import { dirname } from 'node:path'
 import {
   DEFAULT_STAGE_CAPABILITIES,
   type AccountCapabilities,
@@ -11,6 +12,7 @@ import {
   type AgentSessionEventType,
   type AgentSessionStatus,
   type AgentSessionSurface,
+  type AgentSessionTitleSource,
   type Approval,
   type ApprovalKind,
   type ApprovalStatus,
@@ -48,6 +50,7 @@ function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabiliti
 }
 
 export function rowToProject(row: SqlRow): Project {
+  const memoryPath = String(row.memory_path)
   return {
     id: String(row.id),
     name: String(row.name),
@@ -56,7 +59,8 @@ export function rowToProject(row: SqlRow): Project {
     budgetDailyUsd: Number(row.budget_daily_usd),
     budgetMonthlyUsd: Number(row.budget_monthly_usd),
     assetRootDir: String(row.asset_root_dir),
-    memoryPath: String(row.memory_path),
+    memoryPath,
+    projectDir: memoryPath ? dirname(memoryPath) : '',
     status: String(row.status) as Project['status'],
     isDemo: Boolean(row.is_demo),
     createdAt: String(row.created_at),
@@ -351,6 +355,10 @@ function parseJsonValue(raw: unknown): unknown {
   }
 }
 
+function parseTitleSource(raw: unknown): AgentSessionTitleSource | null {
+  return raw === 'model' || raw === 'user' ? raw : null
+}
+
 export function rowToAgentSession(row: SqlRow): AgentSession {
   return {
     id: String(row.id),
@@ -361,6 +369,9 @@ export function rowToAgentSession(row: SqlRow): AgentSession {
     modelOverride: row.model_override == null ? null : String(row.model_override),
     effort: row.effort == null ? null : String(row.effort),
     status: String(row.status) as AgentSessionStatus,
+    title: row.title == null ? null : String(row.title),
+    titleSource: parseTitleSource(row.title_source),
+    workDir: row.work_dir == null ? null : String(row.work_dir),
     // v11 之前的行没有这一列的值，迁移时统一补成 panel
     surface: (row.surface == null ? 'panel' : String(row.surface)) as AgentSessionSurface,
     createdAt: String(row.created_at),

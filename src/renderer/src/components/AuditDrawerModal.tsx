@@ -27,6 +27,7 @@ import type {
 } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { runtimeRealRunBadge } from './chat/agent-switcher-helpers'
+import { AgentSessionSettingsSection } from './settings/AgentSessionSettingsSection'
 import { BrowserDiagnostics } from './settings/BrowserDiagnostics'
 
 const BINDABLE_ROLES: { role: AgentRole; hint: string }[] = [
@@ -702,6 +703,9 @@ export function EngineSettingsContent() {
           })}
         </div>
       </section>
+
+      {/* Section 3: Agent 会话（spec §8.2 / §5.4）：起标题与换会话前整理的两个开关 */}
+      <AgentSessionSettingsSection />
     </div>
   )
 }

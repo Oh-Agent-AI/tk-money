@@ -7,6 +7,7 @@ import type {
   AgentSessionEventRecord,
   AgentSessionStatusRecord,
   AnalyzeBenchmarkInput,
+  AppSettings,
   CloseSprintInput,
   ConfirmPlanInput,
   CreateAccountTrackInput,
@@ -19,6 +20,8 @@ import type {
   OkrDraft,
   OpenAgentSessionInput,
   PlanScope,
+  ProjectMemoryAddInput,
+  ProjectMemoryUpdateInput,
   RecordMetricInput,
   RegisterPublishInput,
   ReviewTaskInput,
@@ -52,7 +55,9 @@ import {
   runTaskExecutor
 } from './executor/task-executor'
 import { GuardrailEngine } from './guardrails/guardrail-engine'
-import { computeFileSha256, probeVideo } from './media/ffprobe-ffmpeg'
+import { importAssetWithOptionalCopy } from './assets/import-copy'
+import { regenerateMemoryFiles, writeMemoryFile } from './memory/memory-file'
+import { memoryOverview } from './memory/memory-overview'
 import { analyzeCompetitorVideo } from './replication/fast-clone-analyzer'
 import { runFastCloneReplication } from './replication/four-a-bridge'
 import { detectInstalledRuntimes, testRuntimeConnectivity } from './runtime/cli-detector'
@@ -114,6 +119,16 @@ function resolveRuntimeIdParam(params: unknown): RuntimeProviderId {
   return String(rec.runtimeId ?? '') as RuntimeProviderId
 }
 
+/** 检查项目目录是否已不存在或不再是目录；未配置目录（如内存库）返回 false */
+function isProjectDirectoryMissing(projectDir: string): boolean {
+  if (!projectDir) return false
+  try {
+    return !statSync(projectDir).isDirectory()
+  } catch {
+    return true
+  }
+}
+
 function safeLoadSkills(skillsDir: string): SkillMeta[] {
   try {
     return loadSkillsFromDir(skillsDir)
@@ -140,6 +155,12 @@ export function createUtilityRuntime(options?: {
 
   const store = new AdeStore(dbPath, dataDir)
   store.seedDemoProjectIfEmpty()
+
+  // 启动时按记忆列表重写所有活跃的非演示项目 MEMORY.md（内容未变时不写盘；升级后首次启动会替换旧模板）
+  void regenerateMemoryFiles(store).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error(`[memory] 启动时更新项目记忆文件失败: ${msg}`)
+  })
 
   let skills = safeLoadSkills(skillsDir)
   const guardrails = new GuardrailEngine(store, getToolSpec)
@@ -211,10 +232,29 @@ export function createUtilityRuntime(options?: {
   async function dispatch(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case IPC_CHANNELS.PROJECTS_LIST:
-        return store.listProjects()
+        return store.listProjects().map((project) => ({
+          ...project,
+          directoryMissing: isProjectDirectoryMissing(project.projectDir)
+        }))
 
       case IPC_CHANNELS.PROJECTS_CREATE:
         return store.createProject(unwrapSingle<CreateProjectInput>(params))
+
+      case IPC_CHANNELS.PROJECTS_SET_DIRECTORY: {
+        const rec = asRecord(params)
+        const projectId = Array.isArray(params)
+          ? String(params[0] ?? '')
+          : String(rec.projectId ?? '')
+        const directory = Array.isArray(params)
+          ? String(params[1] ?? '')
+          : String(rec.directory ?? '')
+        const project = store.setProjectDirectory(projectId, directory)
+        const writeResult = await writeMemoryFile(store, project.id)
+        return {
+          project,
+          memoryFileError: writeResult.error
+        }
+      }
 
       case IPC_CHANNELS.SKUS_LIST:
         return store.listSkus(resolveProjectIdParam(params))
@@ -239,41 +279,7 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.ASSETS_IMPORT: {
         const input = unwrapSingle<ImportAssetInput>(params)
-        if (!input?.filePath || !existsSync(input.filePath)) {
-          throw new Error(`Asset file not found: ${input?.filePath ?? '(empty)'}`)
-        }
-        const sha256 = await computeFileSha256(input.filePath)
-        const stat = statSync(input.filePath)
-        let durationMs: number | null = null
-        const metadata: Record<string, unknown> = {
-          fileName: basename(input.filePath),
-          sizeBytes: stat.size,
-          ext: extname(input.filePath).toLowerCase()
-        }
-
-        if (
-          input.kind === 'raw_footage' ||
-          input.kind === 'generated_video' ||
-          input.kind === 'audio'
-        ) {
-          try {
-            const videoMeta = await probeVideo(input.filePath)
-            durationMs = videoMeta.durationSec > 0 ? Math.round(videoMeta.durationSec * 1000) : null
-            metadata.videoMeta = videoMeta
-          } catch {
-            // Keep basic file metadata if ffprobe fails on non-video asset
-          }
-        }
-
-        return store.createAsset({
-          projectId: input.projectId,
-          skuId: input.skuId ?? null,
-          kind: input.kind,
-          filePath: input.filePath,
-          sha256,
-          durationMs,
-          metadataJson: JSON.stringify(metadata)
-        })
+        return await importAssetWithOptionalCopy(store, input)
       }
 
       case IPC_CHANNELS.BENCHMARKS_LIST:
@@ -499,7 +505,9 @@ export function createUtilityRuntime(options?: {
           ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {}),
           // 结构化输出约定（JSON Schema 对象）；只有支持它的驱动会真正下发
           ...(isPlainObject(rec.outputSchema) ? { outputSchema: rec.outputSchema } : {}),
-          ...(rec.phase === 'interpret' || rec.phase === 'plan' ? { phase: rec.phase } : {})
+          ...(rec.phase === 'interpret' || rec.phase === 'plan' || rec.phase === 'summarize'
+            ? { phase: rec.phase }
+            : {})
         })
       }
 
@@ -540,6 +548,69 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.AGENT_SESSION_REMOVE:
         return agentSessions.remove(String(asRecord(params).sessionId ?? '')).then(() => ({ ok: true }))
+
+      case IPC_CHANNELS.AGENT_SESSION_RENAME: {
+        if (Array.isArray(params)) {
+          return await agentSessions.rename(String(params[0] ?? ''), String(params[1] ?? ''))
+        }
+        const rec = asRecord(params)
+        return await agentSessions.rename(String(rec.sessionId ?? ''), String(rec.title ?? ''))
+      }
+
+      case IPC_CHANNELS.MEMORY_LIST:
+        return memoryOverview(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.MEMORY_ADD: {
+        const input = unwrapSingle<ProjectMemoryAddInput>(params)
+        const projectId = String(input?.projectId ?? '')
+        const content = String(input?.content ?? '')
+        store.createProjectMemory({
+          projectId,
+          content,
+          source: 'ceo'
+        })
+        await writeMemoryFile(store, projectId)
+        return memoryOverview(store, projectId)
+      }
+
+      case IPC_CHANNELS.MEMORY_UPDATE: {
+        const input = unwrapSingle<ProjectMemoryUpdateInput>(params)
+        const id = String(input?.id ?? '')
+        const content = String(input?.content ?? '')
+        const updated = store.updateProjectMemoryContent(id, content)
+        await writeMemoryFile(store, updated.projectId)
+        return memoryOverview(store, updated.projectId)
+      }
+
+      case IPC_CHANNELS.MEMORY_REMOVE: {
+        const id =
+          typeof params === 'string'
+            ? params
+            : Array.isArray(params)
+              ? String(params[0] ?? '')
+              : String(asRecord(params).id ?? '')
+        const removed = store.deleteProjectMemory(id)
+        if (!removed) {
+          throw new Error(`项目记忆不存在: ${id}`)
+        }
+        await writeMemoryFile(store, removed.projectId)
+        return memoryOverview(store, removed.projectId)
+      }
+
+      case IPC_CHANNELS.SETTINGS_GET:
+        return store.getAppSettings()
+
+      case IPC_CHANNELS.SETTINGS_UPDATE: {
+        const rec = asRecord(params)
+        const patch: Partial<AppSettings> = {}
+        if (typeof rec.agentAutoName === 'boolean') {
+          patch.agentAutoName = rec.agentAutoName
+        }
+        if (typeof rec.botSummarize === 'boolean') {
+          patch.botSummarize = rec.botSummarize
+        }
+        return store.updateAppSettings(patch)
+      }
 
       case IPC_CHANNELS.SPRINTS_LIST:
         return store.listSprints(resolveProjectIdParam(params))

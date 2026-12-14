@@ -141,6 +141,20 @@ describe('stageLabel', () => {
     ) as LiveTurnState
     expect(stageLabel(nullPhase)).toBe('正在回复')
   })
+
+  it('writing + summarize 是「正在整理这段对话」（换会话前的整理，spec §5.4）', () => {
+    const state = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: 'summarize', stage: 'writing' })
+    ) as LiveTurnState
+    expect(stageLabel(state)).toBe('正在整理这段对话')
+    // 已提交阶段不区分相位，与 interpret / plan 一致
+    const submitted = reduceLiveTurn(
+      startedTurn(),
+      statusRecord({ phase: 'summarize', stage: 'submitted' })
+    ) as LiveTurnState
+    expect(stageLabel(submitted)).toBe('已提交')
+  })
 })
 
 describe('reduceLiveTurn 思考文字', () => {

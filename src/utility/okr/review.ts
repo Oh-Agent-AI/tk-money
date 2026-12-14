@@ -1,4 +1,5 @@
 import type { Objective, Retrospective } from '../../shared/contracts'
+import { writeMemoryFileSync } from '../memory/memory-file'
 import type { AdeStore } from '../db/store'
 
 // ==================== 复盘审阅与卡片摘要（Bot 卡片与 CEO 面板共用） ====================
@@ -24,6 +25,10 @@ export function approveRetroById(
       content: lesson,
       sourceRetrospectiveId: updated.id
     })
+  }
+  if (lessons.length > 0) {
+    // 经验进了记忆列表：同步重写 MEMORY.md（spec §6.2）。写失败不抛，原因记在 memoryFileError 里
+    writeMemoryFileSync(store, updated.projectId)
   }
   store.recordAudit({
     projectId: updated.projectId,

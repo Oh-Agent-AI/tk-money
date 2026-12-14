@@ -107,4 +107,25 @@ describe('DshSessionManager', () => {
     expect(manager.list()).toHaveLength(0)
     expect(await manager.acquire('key', create)).toBe(session)
   })
+
+  it('does not reclaim a busy session and reclaims it once it goes idle (2026-12-14 review P1)', async () => {
+    // isBusy 由外部控制：true 模拟回合进行中 / 等审批 / 起名旁路中
+    let busy = true
+    const manager = new DshSessionManager(60, Date.now, (key) => busy && key === 'busy')
+    const busySession = stubSession()
+    const idleSession = stubSession()
+    await manager.acquire('busy', async () => asSession(busySession))
+    await manager.acquire('idle', async () => asSession(idleSession))
+
+    await sleep(150)
+    // 忙的会话不收，空闲的照收
+    expect(busySession.closed).toBe(false)
+    expect(idleSession.closed).toBe(true)
+
+    // 忙完之后，下一个空闲周期正常回收
+    busy = false
+    await sleep(200)
+    expect(busySession.closed).toBe(true)
+    expect(manager.list()).toHaveLength(0)
+  })
 })

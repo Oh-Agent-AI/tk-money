@@ -6,10 +6,13 @@ import type {
   RuntimeBinding,
   SkillMeta
 } from '../../shared/contracts'
+import { PROJECT_MEMORY_LIMITS } from '../../shared/contracts'
 import { previewPlanWithRuntime } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { writeMemoryFile } from '../memory/memory-file'
+import { countMemoryChars } from '../memory/prompt-memory'
 import { createOkrRuntime, type OkrDueCheckResult, type OkrPostMessage } from '../okr/service'
 import { buildOkrDraft } from '../okr/draft'
 import { applyBotAction, type BotActionContext } from './actions'
@@ -253,6 +256,41 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     startGoalPlan
   }
 
+  /** 「记住：」开头的消息只认这几个前缀（全角/半角冒号），后面的内容原样存为一条 CEO 记忆 */
+  const REMEMBER_PREFIXES = ['记住：', '记住:'] as const
+
+  /**
+   * 「记住：」是界面上的一条前缀命令（spec 6.4）：不调模型、不做语义判断，
+   * 只存一条 ceo 记忆并回一条系统消息；不当作目标、提问或指令处理。
+   * 其余任何状态（空闲、制定计划中、执行中、暂停中）都接受，不用等正在进行的回合。
+   */
+  async function handleRememberCommand(
+    projectId: string,
+    text: string
+  ): Promise<BotMessage | null> {
+    const trimmedStart = text.trimStart()
+    const prefix = REMEMBER_PREFIXES.find((p) => trimmedStart.startsWith(p))
+    if (!prefix) return null
+
+    const content = trimmedStart.slice(prefix.length).trim()
+    // 冒号后面是空的：不保存
+    if (!content) {
+      return appendBotText(store, projectId, '要记住的内容是空的')
+    }
+    // 超过 200 字（按字符数）：不保存、不截断，免得记下的是半句话
+    if (countMemoryChars(content) > PROJECT_MEMORY_LIMITS.entryChars) {
+      return appendBotText(store, projectId, '太长了，没有保存（一条记忆最多 200 字）')
+    }
+    store.createProjectMemory({ projectId, content, source: 'ceo' })
+    // 存完导出 MEMORY.md；写不出来不挡保存（spec 6.2），结果先不用处理
+    try {
+      await writeMemoryFile(store, projectId)
+    } catch {
+      // 导出失败不影响记忆保存
+    }
+    return appendBotText(store, projectId, '已记住')
+  }
+
   async function send(projectId: string, text: string): Promise<BotMessage[]> {
     const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
     store.ensureBotState(projectId)
@@ -263,6 +301,13 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       created.push(
         appendBotText(store, projectId, buildNoAgentMessage(store.getBotProfile(projectId).name))
       )
+      return created
+    }
+
+    // 「记住：」放在绑定检查之后、调用 Agent 之前（spec 6.4）：没有可用的 Agent 时不生效
+    const remembered = await handleRememberCommand(projectId, text)
+    if (remembered) {
+      created.push(remembered)
       return created
     }
 

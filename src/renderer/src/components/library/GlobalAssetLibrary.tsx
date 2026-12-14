@@ -163,6 +163,8 @@ export function GlobalAssetLibrary() {
   const [category, setCategory] = useState<LibraryCategory>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [importingAssets, setImportingAssets] = useState(false)
+  // 导入时同时拷贝一份到项目目录的 assets/（spec §9.2），默认勾上
+  const [copyToProject, setCopyToProject] = useState(true)
   const [brokenMedia, setBrokenMedia] = useState<Record<string, boolean>>({})
 
   // Inline collapsible benchmark analyzer form
@@ -346,7 +348,8 @@ export function GlobalAssetLibrary() {
         await importAsset({
           projectId: defaultTargetProjectId,
           kind: detectAssetKind(filePath),
-          filePath
+          filePath,
+          copyToProject
         })
       }
       await useGlobalPortfolioStore.getState().refreshAll(projects)
@@ -444,6 +447,23 @@ export function GlobalAssetLibrary() {
             />
             刷新
           </button>
+
+          {/* 导入到项目时的拷贝选项（spec §9.2）：默认勾上，可取消 */}
+          {defaultTargetProjectId && (
+            <label
+              className="inline-flex items-center gap-1.5 px-1 text-[11px] text-fg-subtle select-none cursor-pointer"
+              title="勾选后会把文件拷贝一份到项目目录的 assets/ 下，登记副本路径；不勾只登记原路径"
+            >
+              <input
+                type="checkbox"
+                data-testid="asset-copy-to-project"
+                checked={copyToProject}
+                onChange={(e) => setCopyToProject(e.target.checked)}
+                className="w-3.5 h-3.5 rounded border-border bg-input accent-foreground focus:ring-border-hover focus:ring-offset-0 cursor-pointer"
+              />
+              同时拷贝一份到项目目录
+            </label>
+          )}
 
           <button
             type="button"

@@ -12,6 +12,7 @@ import type {
   AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
+  AppSettings,
   Approval,
   Asset,
   AuditLog,
@@ -43,6 +44,9 @@ import type {
   PlanPreview,
   PlanScope,
   Project,
+  ProjectMemoryAddInput,
+  ProjectMemoryOverview,
+  ProjectMemoryUpdateInput,
   PublishRecord,
   RecordMetricInput,
   RegisterPublishInput,
@@ -53,6 +57,7 @@ import type {
   RuntimeInfo,
   RuntimeProviderId,
   RuntimeTestResult,
+  SetProjectDirectoryResult,
   SetRuntimeBindingInput,
   SkillMeta,
   Sku,
@@ -73,6 +78,7 @@ export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
   PROJECTS_LIST: 'ade:projects:list',
   PROJECTS_CREATE: 'ade:projects:create',
+  PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
   SKUS_LIST: 'ade:skus:list',
   SKUS_CREATE: 'ade:skus:create',
   ASSETS_LIST: 'ade:assets:list',
@@ -134,6 +140,13 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_SUMMARIES: 'ade:agentSession:summaries',
   AGENT_SESSION_RESUME: 'ade:agentSession:resume',
   AGENT_SESSION_REMOVE: 'ade:agentSession:remove',
+  AGENT_SESSION_RENAME: 'ade:agentSession:rename',
+  MEMORY_LIST: 'ade:memory:list',
+  MEMORY_ADD: 'ade:memory:add',
+  MEMORY_UPDATE: 'ade:memory:update',
+  MEMORY_REMOVE: 'ade:memory:remove',
+  SETTINGS_GET: 'ade:settings:get',
+  SETTINGS_UPDATE: 'ade:settings:update',
   OKR_OVERVIEW: 'ade:okr:overview',
   OKR_SET_OBJECTIVE: 'ade:okr:setObjective',
   OKR_RECORD_METRIC: 'ade:okr:recordMetric',
@@ -198,12 +211,25 @@ export interface FilePickerOptions {
   title?: string
   filters?: { name: string; extensions: string[] }[]
   multiSelections?: boolean
+  /** 为 true 时改为系统目录选择框（不把所选路径加进媒体允许列表） */
+  directory?: boolean
 }
 
 export interface AdeRendererApi {
   projects: {
     list(): Promise<Project[]>
     create(input: CreateProjectInput): Promise<Project>
+    setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
+  }
+  memory: {
+    list(projectId: string): Promise<ProjectMemoryOverview>
+    add(input: ProjectMemoryAddInput): Promise<ProjectMemoryOverview>
+    update(input: ProjectMemoryUpdateInput): Promise<ProjectMemoryOverview>
+    remove(id: string): Promise<ProjectMemoryOverview>
+  }
+  settings: {
+    get(): Promise<AppSettings>
+    update(patch: Partial<AppSettings>): Promise<AppSettings>
   }
   skus: {
     list(projectId: string): Promise<Sku[]>
@@ -327,6 +353,8 @@ export interface AdeRendererApi {
     resume(sessionId: string): Promise<AgentSession>
     /** 删除一条会话和它的对话记录；回合进行中的会话拒绝删除 */
     remove(sessionId: string): Promise<void>
+    /** CEO 修改会话标题，titleSource 记为 user */
+    rename(sessionId: string, title: string): Promise<AgentSession>
     /** 订阅会话事件；返回取消订阅函数 */
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
     /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */

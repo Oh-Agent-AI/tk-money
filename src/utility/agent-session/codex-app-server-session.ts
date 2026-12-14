@@ -233,6 +233,11 @@ export class CodexAppServerSession implements AgentSessionHandle {
       this.fail(err)
     })
 
+    // 子进程退出中途若仍有写入（如关闭时刚发出起名请求），吞掉管道 EPIPE 避免未捕获异常
+    this.child.stdin?.on('error', () => {
+      // close 事件会接管状态收尾
+    })
+
     this.child.stderr?.on('data', (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
       this.stderrTail = (this.stderrTail + text).slice(-4000)

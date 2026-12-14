@@ -9,6 +9,8 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
+  AgentSessionTitleSource,
+  AppSettings,
   Approval,
   ApprovalStatus,
   Asset,
@@ -59,13 +61,16 @@ import {
   createKeyResult,
   createObjective,
   createProjectMemory,
+  deleteProjectMemory,
   getActiveObjective,
   getKeyResult,
   getLatestClosedObjective,
   getObjective,
+  getProjectMemory,
   listKeyResults,
   listProjectMemory,
   updateKeyResultRow,
+  updateProjectMemoryContent,
   type CreateKeyResultInput,
   type CreateObjectiveInput,
   type CreateProjectMemoryInput,
@@ -116,7 +121,15 @@ import {
   type RecordCostInput,
   type UpdateAgentRunInput
 } from './store-shared'
-import { createProject, getProject, listProjects, createSku, getSku, listSkus } from './projects'
+import {
+  createProject,
+  getProject,
+  listProjects,
+  setProjectDirectory,
+  createSku,
+  getSku,
+  listSkus
+} from './projects'
 import {
   createAsset,
   createBenchmark,
@@ -157,8 +170,11 @@ import {
   listAgentSessionEvents,
   listAgentSessions,
   listAgentSessionSummaries,
-  updateAgentSession
+  setAgentSessionWorkDir,
+  updateAgentSession,
+  updateAgentSessionTitle
 } from './agent-sessions'
+import { getAppSettings, updateAppSettings } from './settings'
 import { getBotProfile, updateBotProfile } from './bot-profiles'
 import {
   closeSprint,
@@ -258,6 +274,11 @@ export class AdeStore {
 
   createProject(input: CreateProjectInput & { isDemo?: boolean }): Project {
     return createProject(this, input)
+  }
+
+  /** 占位包装：见 projects.ts 中的 setProjectDirectory */
+  setProjectDirectory(projectId: string, directory: string): Project {
+    return setProjectDirectory(this, projectId, directory)
   }
 
   // ==================== SKUs ====================
@@ -420,6 +441,18 @@ export class AdeStore {
 
   updateAgentSession(sessionId: string, patch: UpdateAgentSessionInput): AgentSession {
     return updateAgentSession(this, sessionId, patch)
+  }
+
+  updateAgentSessionTitle(
+    sessionId: string,
+    title: string | null,
+    source: AgentSessionTitleSource | null
+  ): AgentSession {
+    return updateAgentSessionTitle(this, sessionId, title, source)
+  }
+
+  setAgentSessionWorkDir(sessionId: string, workDir: string | null): AgentSession {
+    return setAgentSessionWorkDir(this, sessionId, workDir)
   }
 
   /** 服务启动时把上次留下的 active 会话记录关掉；返回受影响的行数 */
@@ -590,8 +623,8 @@ export class AdeStore {
     return getBotMessage(this, messageId)
   }
 
-  listBotMessages(projectId: string, limit?: number): BotMessage[] {
-    return listBotMessages(this, projectId, limit)
+  listBotMessages(projectId: string, limit?: number, offset = 0): BotMessage[] {
+    return listBotMessages(this, projectId, limit, offset)
   }
 
   getLatestBotMessage(projectId: string): BotMessage | null {
@@ -700,8 +733,30 @@ export class AdeStore {
     return createProjectMemory(this, input)
   }
 
+  getProjectMemory(id: string): ProjectMemoryEntry | null {
+    return getProjectMemory(this, id)
+  }
+
+  updateProjectMemoryContent(id: string, content: string): ProjectMemoryEntry {
+    return updateProjectMemoryContent(this, id, content)
+  }
+
+  deleteProjectMemory(id: string): ProjectMemoryEntry | null {
+    return deleteProjectMemory(this, id)
+  }
+
   listProjectMemory(projectId: string): ProjectMemoryEntry[] {
     return listProjectMemory(this, projectId)
+  }
+
+  // ==================== 应用设置 ====================
+
+  getAppSettings(): AppSettings {
+    return getAppSettings(this)
+  }
+
+  updateAppSettings(patch: Partial<AppSettings>): AppSettings {
+    return updateAppSettings(this, patch)
   }
 
   // ==================== 指标快照 ====================

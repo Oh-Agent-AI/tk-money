@@ -626,6 +626,11 @@ export class DshAcpSession {
       this.fail(err)
     })
 
+    // 子进程退出中途若仍有旁路写入（如关闭时刚发出起名请求），吞掉管道 EPIPE 避免未捕获异常
+    this.child.stdin?.on('error', () => {
+      // close 事件会接管状态收尾
+    })
+
     this.child.stderr?.on('data', (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
       this.stderrTail = (this.stderrTail + text).slice(-4000)
@@ -830,7 +835,11 @@ export class DshAcpSession {
 
     const controller = new AbortController()
     this.cancelPrompt = () => controller.abort(createAbortError('DSH ACP prompt cancelled'))
-    const onAbort = (): void => this.cancelPrompt?.()
+    // 外部 signal 取消要连 session/cancel 一起发（2026-12-14 审查 P1）：只本地中止的话，
+    // Agent 那边的回合还在跑，下一条真实消息会撞上驱动的 busy
+    const onAbort = (): void => {
+      void this.cancel()
+    }
     options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       void this.cancel()
@@ -888,6 +897,46 @@ export class DshAcpSession {
       // ignore
     }
     this.cancelPrompt?.()
+  }
+
+  /**
+   * 只读读取引擎自带的原生会话标题：仅 MiniMax Code 的 session/list 返回 title，
+   * DSH 的接口不提供标题，直接返回 null 且不发请求。失败或超时一律返回 null。
+   */
+  async readNativeTitle(timeoutMs = 10_000): Promise<string | null> {
+    if (this.runtimeId !== 'cli_mcode' || !this.started || this.closed || !this.sessionIdValue) {
+      return null
+    }
+    let timer: NodeJS.Timeout | null = null
+    try {
+      const listRequest = this.request('session/list', {})
+      listRequest.catch(() => undefined)
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('ACP session/list timed out')), timeoutMs)
+        timer.unref()
+      })
+      const raw = await Promise.race([listRequest, timeoutPromise])
+      const rec = asRecord(raw)
+      const sessions = Array.isArray(rec?.sessions)
+        ? rec.sessions
+        : Array.isArray(raw)
+          ? raw
+          : []
+      for (const item of sessions) {
+        const entry = asRecord(item)
+        if (!entry || entry.sessionId !== this.sessionIdValue) continue
+        if (typeof entry.title === 'string') {
+          const title = entry.title.trim()
+          return title || null
+        }
+        return null
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   private killChild(): void {
