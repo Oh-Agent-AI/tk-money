@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -741,6 +741,26 @@ describe('CORE-01 content acceptance (E09)', () => {
       })
       store.updateTask({ taskId: publishTask.id, targetArtifactId: clip.id })
       expect(() => store.requestPublishApproval(publishTask.id, 'user')).toThrow(/哈希/)
+
+      // Obtain approval for the registered bytes before checking publish registration.
+      writeFileSync(clipPath, 'original-bytes')
+      const approval = store.requestPublishApproval(publishTask.id, 'user')
+      store.resolveApproval(approval.id, 'approved')
+      rmSync(clipPath)
+      mkdirSync(clipPath)
+      expect(deliveryRejectionReason(task, store.getAsset(clip.id)!)).toMatch(/不是普通文件/)
+      expect(() =>
+        store.reviewTask({ taskId: task.id, decision: 'approve', feedback: '收下' })
+      ).toThrow(/不是普通文件/)
+      expect(() => store.requestPublishApproval(publishTask.id, 'user')).toThrow(/不是普通文件/)
+      expect(() =>
+        store.registerPublish({
+          taskId: publishTask.id,
+          accountTrackId: account.id,
+          artifactId: clip.id,
+          platformContentId: 'directory-replacement'
+        })
+      ).toThrow(/不是普通文件/)
     } finally {
       store.close()
     }

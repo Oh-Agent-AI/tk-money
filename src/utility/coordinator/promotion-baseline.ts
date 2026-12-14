@@ -212,30 +212,27 @@ function hasUnnegatedEnglishMatch(sentence: string, source: string): boolean {
   return false
 }
 
-interface EnglishCommerceSignals {
-  direct: boolean
-  clone: boolean
-  product: boolean
-  video: boolean
-}
+const EN_CHECKOUT_SIGNAL_SOURCE = '\\bcheckout\\b'
+const EN_CLONE_AT_END_SOURCE = EN_CLONE_SIGNAL_SOURCE + '\\s*:?$'
+const EN_CLONE_OBJECT_AT_START = /^(?:(?:a|an|the|viral|original|reference|competitor)\s+)*(?:products?|videos?|clips?|reels?)\b/i
 
-function englishCommerceSignals(text: string): EnglishCommerceSignals {
-  const signals: EnglishCommerceSignals = { direct: false, clone: false, product: false, video: false }
+function hasUnnegatedEnglishCommerce(text: string): boolean {
+  let awaitingCloneObject = false
   for (const sentence of sentencesOf(text)) {
-    if (!signals.direct && hasUnnegatedEnglishMatch(sentence, COMMERCE_EN_SOURCE)) {
-      signals.direct = true
+    if (hasUnnegatedEnglishMatch(sentence, COMMERCE_EN_SOURCE)) return true
+
+    const product = hasUnnegatedEnglishMatch(sentence, EN_PRODUCT_SIGNAL_SOURCE)
+    const video = hasUnnegatedEnglishMatch(sentence, EN_VIDEO_SIGNAL_SOURCE)
+    if (product && hasUnnegatedEnglishMatch(sentence, EN_CHECKOUT_SIGNAL_SOURCE)) return true
+
+    if (product || video) {
+      if (hasUnnegatedEnglishMatch(sentence, EN_CLONE_SIGNAL_SOURCE)) return true
+      // A title like "Clone" may leave its object in the next field.
+      if (awaitingCloneObject && EN_CLONE_OBJECT_AT_START.test(sentence)) return true
     }
-    if (!signals.clone && hasUnnegatedEnglishMatch(sentence, EN_CLONE_SIGNAL_SOURCE)) {
-      signals.clone = true
-    }
-    if (!signals.product && hasUnnegatedEnglishMatch(sentence, EN_PRODUCT_SIGNAL_SOURCE)) {
-      signals.product = true
-    }
-    if (!signals.video && hasUnnegatedEnglishMatch(sentence, EN_VIDEO_SIGNAL_SOURCE)) {
-      signals.video = true
-    }
+    awaitingCloneObject = hasUnnegatedEnglishMatch(sentence, EN_CLONE_AT_END_SOURCE)
   }
-  return signals
+  return false
 }
 
 /**
@@ -253,9 +250,7 @@ export function looksLikeCommerceTemplate(item: {
   const text = commerceWording(item)
   if (COMMERCE_CN.some((keyword) => hasUnnegatedKeyword(text, keyword))) return true
   if (hasUnnegatedChineseClone(text)) return true
-  const english = englishCommerceSignals(text)
-  if (english.direct) return true
-  if (english.clone && (english.product || english.video)) return true
+  if (hasUnnegatedEnglishCommerce(text)) return true
   return (item.skills ?? []).some((skill) => COMMERCE_SKILLS.has(skill))
 }
 
