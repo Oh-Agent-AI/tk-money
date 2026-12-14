@@ -7,7 +7,7 @@ import type {
   Task,
   TaskType
 } from '../../shared/contracts'
-import { executionForPlanItem, genericDocumentExecution, humanExecution } from '../../shared/execution'
+import { executionForPlanItem, genericDocumentExecution, genericTextPackageExecution, humanExecution } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 
 const COMMERCE_SKILLS = new Set([
@@ -314,7 +314,9 @@ export function promotionAccountItems(input: {
       humanConfirmNote: null,
       dependsOnKey: null,
       executorSupported: true,
-      execution: genericDocumentExecution(skills, promotionAcceptanceCriteria('general'))
+      execution: account.platform === 'x'
+        ? genericTextPackageExecution(skills, promotionAcceptanceCriteria('general'))
+        : genericDocumentExecution(skills, promotionAcceptanceCriteria('general'))
     },
     {
       key: publishKey,

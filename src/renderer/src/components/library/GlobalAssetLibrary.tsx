@@ -52,7 +52,10 @@ const ASSET_KIND_LABEL: Record<Asset['kind'], string> = {
   jianying_draft: '剪映草稿',
   audio: '音频素材',
   document: '文档交付',
-  text: '文本交付'
+  text: '文本交付',
+  image: '图片交付',
+  structured_data: '结构化数据',
+  content_package: '内容包'
 }
 
 const VERIFICATION_META: Record<

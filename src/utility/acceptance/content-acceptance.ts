@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readContentPackage } from './content-package'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
 
@@ -100,6 +101,14 @@ export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: As
   const recordedSha256 = (asset.sha256 ?? '').trim().toLowerCase()
   if (!recordedSha256 || recordedSha256 !== actualSha256) {
     return `产物 ${asset.id} 源文件哈希与登记不一致（文件可能已被改动或替换），不能作为合格交付`
+  }
+  if (asset.kind === 'content_package') {
+    try {
+      const manifest = readContentPackage(asset)
+      if (manifest.type !== 'text') return '图文或短视频内容包尚未接入媒体核验'
+    } catch (error) {
+      return `内容包无法验收：${error instanceof Error ? error.message : String(error)}`
+    }
   }
   const placeholders = placeholderShotIdsOf(asset)
   if (placeholders.length > 0) {

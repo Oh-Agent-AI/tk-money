@@ -313,6 +313,12 @@ export function getArtifactOutputBadge(asset: Asset): { label: string; className
         label: '文档交付',
         className: 'bg-surface text-foreground border-border'
       }
+    case 'image':
+      return { label: '图片交付', className: 'bg-surface text-foreground border-border' }
+    case 'structured_data':
+      return { label: '结构化数据', className: 'bg-surface text-foreground border-border' }
+    case 'content_package':
+      return { label: '内容包', className: 'bg-surface text-foreground border-border' }
     case 'text':
       return {
         label: '文本交付',

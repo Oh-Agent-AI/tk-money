@@ -19,8 +19,23 @@ function isGenericTextContent(task: Task): boolean {
   )
 }
 
+function requiresContentPackage(task: Task): boolean {
+  return task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'content_package') ?? false
+}
+
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  if (requiresContentPackage(task)) {
+    const target = linked.find((asset) => asset.id === task.targetArtifactId)
+    if (target?.kind !== 'content_package' || target.taskId !== task.id) {
+      throw new Error('无法验收：任务必须绑定自己生成的内容包版本')
+    }
+    if (linked.some((asset) => asset.kind === 'content_package' && asset.taskId === task.id &&
+      asset.versionNo > target.versionNo)) {
+      throw new Error('无法验收旧版内容包')
+    }
+    return [target]
+  }
   if (task.taskType === 'content' && isGenericTextContent(task)) {
     const texts = linked.filter((asset) => TEXT_DELIVERY_KINDS.has(asset.kind))
     if (texts.length === 0) {
@@ -166,6 +181,10 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
+    if (requiresContentPackage(existing)) {
+      rejectTransition(store, existing, toStatus, actor, '内容包须通过人工验收才能完成任务')
+    }
+
     if (existing.taskType === 'publish') {
       const pubCountRow = store.db
         .prepare('SELECT COUNT(*) AS cnt FROM publish_records WHERE task_id = ?')
@@ -364,7 +383,10 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   }
 
   let acceptedAssets: Asset[] = []
-  if (existing.taskType === 'content' || existing.taskType === 'research') {
+  if (requiresContentPackage(existing) && actor !== 'user') {
+    throw new Error('内容包只允许用户确认验收')
+  }
+  if (existing.taskType === 'content' || existing.taskType === 'research' || requiresContentPackage(existing)) {
     try {
       acceptedAssets = assertDeliveryAcceptable(store, existing)
     } catch (err) {
@@ -389,6 +411,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   const technicalAssets = linkedForVerification.filter(
     (asset) =>
       asset.kind !== 'generated_video' &&
+      (!requiresContentPackage(existing) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
       asset.verificationStatus !== 'verified' &&
       deliveryRejectionReason(existing, asset) === null
   )

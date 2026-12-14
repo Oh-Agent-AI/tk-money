@@ -83,6 +83,10 @@ export function ArtifactCard({
             前往素材工坊重新导出
           </button>
         </div>
+      ) : asset.kind === 'content_package' ? (
+        <p className="text-xs text-fg-subtle leading-relaxed">
+          内容包 v{asset.versionNo}。可从文件夹打开清单，核对正文和媒体。
+        </p>
       ) : asset.kind === 'document' || asset.kind === 'text' ? (
         <p className="text-xs text-fg-subtle leading-relaxed">
           文本交付已写入受管文件，待人工验收。这不是视频成片。

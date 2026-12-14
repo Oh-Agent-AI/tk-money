@@ -25,7 +25,7 @@ const OUTPUT_KINDS = new Set<OutputKind>([
   'content_package'
 ])
 
-const TEXT_KINDS = new Set<OutputKind>(['document', 'text'])
+const GENERIC_OUTPUT_KINDS = new Set<OutputKind>(['document', 'text', 'content_package'])
 
 const CHANNEL_ROLES = new Set<AgentRole>([
   'channel_tiktok',
@@ -75,6 +75,17 @@ export function genericDocumentExecution(
             : ['正文非空，并与任务目标一致']
       }
     ]
+  }
+}
+
+export function genericTextPackageExecution(
+  skillIds: string[],
+  acceptanceCriteria: string[]
+): TaskExecution {
+  const execution = genericDocumentExecution(skillIds, acceptanceCriteria)
+  return {
+    ...execution,
+    expectedOutputs: execution.expectedOutputs.map((output) => ({ ...output, kind: 'content_package' }))
   }
 }
 
@@ -293,14 +304,22 @@ export function classifyExecution(input: {
     }
   }
   if (execution.executorId === 'generic_agent') {
+    const required = execution.expectedOutputs.filter((output) => output.required)
+    if (required.length > 1 && required.some((output) => output.kind === 'content_package')) {
+      return {
+        kind: 'blocked',
+        reason: '当前通用执行器一次只能生成一个必需的内容包，不能同时满足多个必需输出。',
+        execution
+      }
+    }
     const missing = execution.expectedOutputs.filter(
-      (output) => output.required && !TEXT_KINDS.has(output.kind)
+      (output) => output.required && !GENERIC_OUTPUT_KINDS.has(output.kind)
     )
     if (missing.length > 0) {
       const kinds = missing.map((output) => output.kind).join('、')
       return {
         kind: 'blocked',
-        reason: `没有匹配的执行能力：必需输出 ${kinds}。通用执行器只能交付文本或文档，不会改走视频复刻或商品挂车。`,
+        reason: `没有匹配的执行能力：必需输出 ${kinds}。通用执行器只能交付文本、文档或纯文本内容包，不会改走视频复刻或商品挂车。`,
         execution
       }
     }

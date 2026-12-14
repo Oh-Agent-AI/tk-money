@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SkillMeta } from '../../shared/contracts'
 import { genericDocumentExecution, videoExecution } from '../../shared/execution'
+import { readContentPackage } from '../acceptance/content-package'
 import { runWorkflowLoop } from '../bot/workflow'
 import { confirmPlan, previewPlan } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
@@ -433,7 +434,23 @@ describe('CORE-03 explicit execution and generic agent', () => {
         cliRunnerOverride: textRunner('栏目介绍，只看播放和点击。')
       })
       expect(executed.task.status).toBe('review')
-      expect(store.listTaskArtifacts(draftTask!.id)[0]?.kind).toBe('document')
+      const artifact = store.listTaskArtifacts(draftTask!.id)[0]
+      expect(artifact.kind).toBe('content_package')
+      expect(artifact.runId).toBe(executed.run.id)
+      expect(readContentPackage(artifact)).toMatchObject({
+        type: 'text',
+        body: '栏目介绍，只看播放和点击。',
+        media: [],
+        contentHash: expect.stringMatching(/^[a-f0-9]{64}$/)
+      })
+      expect(() => store.transitionTask({ taskId: draftTask!.id, toStatus: 'done' })).toThrow(/人工验收/)
+      expect(() => store.reviewTask({ taskId: draftTask!.id, decision: 'approve', actor: 'bot' })).toThrow(/用户/)
+      const manifestBytes = readFileSync(artifact.filePath)
+      writeFileSync(artifact.filePath, manifestBytes.toString('utf8').replace('栏目介绍', '修改后的介绍'))
+      expect(() => store.reviewTask({ taskId: draftTask!.id, decision: 'approve' })).toThrow(/哈希/)
+      expect(store.getTask(draftTask!.id)?.status).toBe('review')
+      writeFileSync(artifact.filePath, manifestBytes)
+      expect(store.reviewTask({ taskId: draftTask!.id, decision: 'approve' }).status).toBe('done')
 
       const shop = store.createProject({ name: '童鞋', category: '童鞋' })
       store.createAccountTrack({

@@ -107,12 +107,6 @@ export type ExecutorId =
   | 'video_replication'
   | 'video_compliance'
 
-/**
- * Output kinds named so later content-package work uses the same words.
- * This round only registers text and document files. image, video,
- * structured_data and content_package are not a second artifact system:
- * video files stay generated_video until that later package.
- */
 export type OutputKind =
   | 'document'
   | 'text'
@@ -431,6 +425,19 @@ export interface CreateSkuInput {
   budgetDailyUsd?: number
 }
 
+export type ContentPackageType = 'text' | 'image_post' | 'short_video'
+
+export interface ContentPackageManifest {
+  schemaVersion: 1
+  type: ContentPackageType
+  title: string
+  body: string
+  destinationUrl?: string
+  hashtags: string[]
+  media: Array<{ assetId: string; version: number; sha256: string }>
+  contentHash: string
+}
+
 export interface Asset {
   id: string
   projectId: string
@@ -449,6 +456,9 @@ export interface Asset {
     | 'audio'
     | 'document'
     | 'text'
+    | 'image'
+    | 'structured_data'
+    | 'content_package'
   filePath: string
   sha256: string
   durationMs: number | null

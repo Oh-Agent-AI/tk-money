@@ -16,6 +16,7 @@ import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
+import { buildTextContentPackage } from '../acceptance/content-package'
 import { buildSkillSection } from './skill-prompt'
 
 const GENERIC_TEXT_TOOL = 'generic_text_delivery'
@@ -91,23 +92,14 @@ function pathInsideRoot(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-function outputKindFor(execution: TaskExecution): 'document' | 'text' {
-  const preferred = execution.expectedOutputs.find(
-    (output) => output.required && (output.kind === 'document' || output.kind === 'text')
+function outputFor(execution: TaskExecution): { kind: 'text' | 'document' | 'content_package'; key: string } {
+  const supported = execution.expectedOutputs.filter(
+    (output) => output.kind === 'document' || output.kind === 'text' || output.kind === 'content_package'
   )
-  const anyText = execution.expectedOutputs.find(
-    (output) => output.kind === 'document' || output.kind === 'text'
-  )
-  return (preferred ?? anyText)?.kind === 'text' ? 'text' : 'document'
-}
-
-function outputKeyFor(execution: TaskExecution): string {
-  const match = execution.expectedOutputs.find(
-    (output) => output.kind === 'document' || output.kind === 'text'
-  )
-  const raw = match?.key?.trim() || 'delivery'
-  const safe = raw.replace(/[^a-zA-Z0-9_-]/g, '')
-  return safe || 'delivery'
+  const output = supported.find((item) => item.required) ?? supported[0]
+  const kind = output?.kind === 'text' || output?.kind === 'content_package' ? output.kind : 'document'
+  const key = output?.key.trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'delivery'
+  return { kind, key }
 }
 
 export async function executeGenericAgentTask(ctx: {
@@ -239,10 +231,11 @@ export async function executeGenericAgentTask(ctx: {
     }
   }
 
-  const kind = outputKindFor(execution)
-  const key = outputKeyFor(execution)
-  const filePath = join(runWorkDir, `${key}.${kind === 'text' ? 'txt' : 'md'}`)
-  writeFileSync(filePath, `${body}\n`, 'utf-8')
+  const { kind, key } = outputFor(execution)
+  const manifest = kind === 'content_package' ? buildTextContentPackage(task.title, body) : null
+  const extension = manifest ? 'json' : kind === 'text' ? 'txt' : 'md'
+  const filePath = join(runWorkDir, `${key}.${extension}`)
+  writeFileSync(filePath, manifest ? `${JSON.stringify(manifest)}\n` : `${body}\n`, { encoding: 'utf8', flag: 'wx' })
   if (!pathInsideRoot(runWorkDir, filePath)) {
     throw new Error('交付文件没有留在本次 Run 目录内，不登记可信结果')
   }
@@ -259,7 +252,7 @@ export async function executeGenericAgentTask(ctx: {
     runId: run.id,
     versionNo: store.getNextAssetVersion(task.id),
     inputHash: inputVersion,
-    outputLabel: kind === 'text' ? '文本交付' : '文档交付',
+    outputLabel: manifest ? '文本内容包' : kind === 'text' ? '文本交付' : '文档交付',
     verificationStatus: 'pending_verification',
     kind,
     filePath,

@@ -68,6 +68,9 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
   if (!targetAsset) {
     throw new Error(`任务绑定的目标产物不存在: ${task.targetArtifactId}`)
   }
+  if (targetAsset.kind === 'content_package') {
+    throw new Error('内容包发布需要版本绑定审批，当前发布流程尚未支持')
+  }
   const rejection = deliveryRejectionReason(task, targetAsset)
   if (rejection) {
     throw new Error(`无法发起发布审批：${rejection}`)
@@ -272,6 +275,9 @@ export function registerPublish(
   const boundAsset = store.getAsset(effectiveArtifactId)
   if (!boundAsset) {
     throw new Error(`登记发布失败：关联产物 ${effectiveArtifactId} 不存在`)
+  }
+  if (boundAsset.kind === 'content_package') {
+    throw new Error('内容包发布登记需要版本绑定审批，当前发布流程尚未支持')
   }
   const registerRejection = deliveryRejectionReason(task, boundAsset)
   if (registerRejection) {
