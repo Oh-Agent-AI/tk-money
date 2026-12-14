@@ -81,6 +81,20 @@ describe('promotion commerce wording', () => {
     ).toBe(true)
   })
 
+  it('keeps product checkout gated without treating unrelated video text as a clone target', () => {
+    expect(looksLikeCommerceTemplate({ title: 'Drive readers to product checkout' })).toBe(true)
+    expect(looksLikeCommerceTemplate({ title: 'Do not send readers to product checkout' })).toBe(false)
+    expect(looksLikeCommerceTemplate({ title: 'Update the checkout documentation' })).toBe(false)
+    expect(
+      looksLikeCommerceTemplate({
+        title: 'Clone the caption style',
+        description: 'Make a short video about our community event'
+      })
+    ).toBe(false)
+    expect(looksLikeCommerceTemplate({ title: 'Clone', description: 'The product video' })).toBe(true)
+    expect(looksLikeCommerceTemplate({ title: 'Do not clone', description: 'The product video' })).toBe(false)
+  })
+
   it('exposes one product-attach judgement for warm-up and promotion plans', () => {
     expect(isProductAttachItem({ title: '写一条内容帖', skuId: 'sku_1' })).toBe(true)
     expect(

@@ -80,11 +80,13 @@ export function deliveryRejectionReason(task: Pick<Task, 'projectId'>, asset: As
   } catch {
     return `产物 ${asset.id} 源文件缺失或不可读`
   }
-  if (stat.isFile() && stat.size <= 0) {
-    return `产物 ${asset.id} 文件为空，不能作为合格交付`
+  // 剪映草稿有目录形式，其余交付物须为普通文件。
+  if (stat.isDirectory() && asset.kind === 'jianying_draft') return null
+  if (!stat.isFile()) {
+    return `产物 ${asset.id} 不是普通文件，不能作为合格交付`
   }
-  if (stat.isDirectory()) {
-    return null
+  if (stat.size <= 0) {
+    return `产物 ${asset.id} 文件为空，不能作为合格交付`
   }
   // The hash recorded at registration is the identity of the approved artifact.
   // Recompute it from disk so a swapped or edited file cannot pass acceptance or
