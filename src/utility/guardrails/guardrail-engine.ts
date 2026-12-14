@@ -3,6 +3,7 @@ import type {
   GuardrailDecision,
   ToolSpec
 } from '../../shared/contracts'
+import { hasUnreconciledProductionCost } from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
 
 export type ToolSpecLookup = (toolName: string) => ToolSpec | undefined
@@ -58,12 +59,39 @@ export class GuardrailEngine {
       })
     }
 
-    // 3. 3-level daily + project monthly budget circuit breaker (Project daily/monthly, SKU, Account)
-    const estimatedCost = input.estimatedCostUsd ?? tool.estimatedCostUsd ?? 0
+    const project = this.store.getProject(input.projectId)
+    if (!project || (account && account.projectId !== project.id)) {
+      return this.finalize(input, { allowed: false, requiresApproval: false, reason: '项目或账号归属无效' })
+    }
+    const sku = input.skuId ? this.store.getSku(input.skuId) : null
+    if (input.skuId && (!sku || sku.projectId !== project.id)) {
+      return this.finalize(input, { allowed: false, requiresApproval: false, reason: 'SKU 不属于当前项目' })
+    }
+    const charge = input.productionCharge
+    const planned = input.estimatedCostUsd ?? tool.estimatedCostUsd ?? 0
+    const estimatedCost = charge?.maxUsd ?? planned
+    if (charge || estimatedCost > 0) {
+      let blocked: string | undefined
+      if (project.productionBudgetConfirmed && (project.budgetDailyUsd === 0 || project.budgetMonthlyUsd === 0)) {
+        blocked = '生产预算为 0，禁止新付费操作'
+      } else if (charge && !project.productionBudgetConfirmed) {
+        blocked = '生产预算未授权，历史预算仅保留估价口径，请先明确设置日/月额度'
+      } else if (charge && (charge.maxUsd == null || !Number.isFinite(charge.maxUsd) || charge.maxUsd <= 0)) {
+        blocked = '供应商未提供可核验的费用上限，暂停付费执行'
+      } else if (charge && tool.status !== 'implemented') {
+        blocked = '工具尚未接入可核验的付费执行'
+      } else if (charge && (sku?.budgetDailyUsd === 0 || account?.dailyBudgetUsd === 0)) {
+        blocked = 'SKU 或账号的生产预算为 0，禁止新付费操作'
+      } else if (charge && hasUnreconciledProductionCost(this.store, project.id)) {
+        blocked = '有未知费用或未折算的生产成本，须先对账'
+      }
+      if (blocked) return this.finalize(input, { allowed: false, requiresApproval: false, reason: blocked })
+    }
+
+    // Estimates still provide planning warnings for historical projects.
     const scopes: BudgetScopeResult[] = []
 
-    const project = this.store.getProject(input.projectId)
-    if (project && project.budgetDailyUsd > 0) {
+    if (project.budgetDailyUsd > 0) {
       const spent = this.store.getDailySpend({ projectId: project.id })
       scopes.push({
         label: `项目(${project.name})`,
@@ -74,7 +102,7 @@ export class GuardrailEngine {
       })
     }
 
-    if (project && project.budgetMonthlyUsd > 0) {
+    if (project.budgetMonthlyUsd > 0) {
       const spent = this.store.getMonthlySpend({ projectId: project.id })
       scopes.push({
         label: `项目月度(${project.name})`,
@@ -85,18 +113,15 @@ export class GuardrailEngine {
       })
     }
 
-    if (input.skuId) {
-      const sku = this.store.getSku(input.skuId)
-      if (sku && sku.budgetDailyUsd > 0) {
-        const spent = this.store.getDailySpend({ projectId: input.projectId, skuId: sku.id })
-        scopes.push({
-          label: `SKU(${sku.code})`,
-          period: 'daily',
-          spentUsd: spent,
-          limitUsd: sku.budgetDailyUsd,
-          utilizationPct: ((spent + estimatedCost) / sku.budgetDailyUsd) * 100
-        })
-      }
+    if (sku && sku.budgetDailyUsd > 0) {
+      const spent = this.store.getDailySpend({ projectId: input.projectId, skuId: sku.id })
+      scopes.push({
+        label: `SKU(${sku.code})`,
+        period: 'daily',
+        spentUsd: spent,
+        limitUsd: sku.budgetDailyUsd,
+        utilizationPct: ((spent + estimatedCost) / sku.budgetDailyUsd) * 100
+      })
     }
 
     if (account && account.dailyBudgetUsd > 0) {
@@ -214,6 +239,9 @@ export class GuardrailEngine {
     }
 
     // 6. Spend confirmation gate
+    if (tool.name === 'ads_spend_execute') {
+      return this.finalize(input, { allowed: false, requiresApproval: false, reason: '自动广告投放关闭；只支持登记已发生花费' })
+    }
     if (tool.riskLevel === 'spend') {
       const warningSuffix = warnings.length > 0 ? `；预算预警：${warnings.join('，')}` : ''
       return this.finalize(

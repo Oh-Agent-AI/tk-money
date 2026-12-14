@@ -70,7 +70,8 @@ export function costPerOutputBaseline(
        FROM cost_entries ce
        JOIN tasks t ON t.id = ce.task_id
        WHERE ce.project_id = ?
-         AND substr(ce.created_at, 1, 10) < ?
+         AND ce.category = 'production' AND ce.amount_usd IS NOT NULL
+         AND substr(COALESCE(ce.occurred_at, ce.created_at), 1, 10) < ?
          AND t.status = 'done'
          ${roleCond}
          AND t.task_type = ?`

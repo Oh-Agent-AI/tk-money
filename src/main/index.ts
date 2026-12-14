@@ -222,6 +222,9 @@ function registerIpcHandlers(
   // 1. Utility-backed domain RPCs (forwarded directly to UtilityBridge)
   const forwardedChannels = [
     IPC_CHANNELS.PROJECTS_LIST,
+    IPC_CHANNELS.PROJECT_COSTS_LIST,
+    IPC_CHANNELS.PROJECT_COSTS_RECORD,
+    IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET,
     IPC_CHANNELS.PROJECTS_CREATE,
     IPC_CHANNELS.PROJECTS_SET_DIRECTORY,
     IPC_CHANNELS.SKUS_LIST,

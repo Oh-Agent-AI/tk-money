@@ -78,8 +78,10 @@ function riskLines(store: AdeStore, input: WeeklyReportInput): string[] {
   const project = store.getProject(input.objective.projectId)
   const spendRow = store.db
     .prepare(
-      `SELECT COALESCE(SUM(amount_usd), 0) AS total, COUNT(*) AS entries FROM cost_entries
-       WHERE project_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?`
+      `SELECT COALESCE(SUM(amount_usd), 0) AS total, COUNT(amount_usd) AS entries,
+         COUNT(*) - COUNT(amount_usd) AS pending FROM cost_entries
+       WHERE project_id = ? AND category = 'production'
+         AND substr(COALESCE(occurred_at, created_at), 1, 10) BETWEEN ? AND ?`
     )
     .get(
       input.objective.projectId,
@@ -99,6 +101,10 @@ function riskLines(store: AdeStore, input: WeeklyReportInput): string[] {
       }`
     )
   }
+  if (Number(spendRow.pending) > 0) {
+    lines.push(`- 另有 ${spendRow.pending} 条生产凭证待核对金额或币种。`)
+  }
+
   return lines
 }
 

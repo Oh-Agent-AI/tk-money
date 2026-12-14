@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 18
+export const SCHEMA_VERSION = 19
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -723,6 +723,52 @@ const MIGRATIONS: MigrationSpec[] = [
         CREATE INDEX idx_metric_snapshots_account ON metric_snapshots(account_track_id, observed_date);
       `)
     }
+  },
+  {
+    version: 19,
+    name: 'verified_costs_and_budget_v19',
+    up: (db) => {
+      addColumnIfMissing(db, 'projects', 'production_budget_confirmed', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'tasks', 'actual_cost_recorded', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'agent_runs', 'actual_cost_recorded', 'INTEGER NOT NULL DEFAULT 0')
+      db.exec(`
+        CREATE TABLE cost_entries_v19 (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+          account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+          task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          amount_usd REAL,
+          amount REAL,
+          currency TEXT,
+          category TEXT NOT NULL DEFAULT 'production',
+          source TEXT NOT NULL DEFAULT 'legacy_unknown',
+          evidence_ref TEXT,
+          occurred_at TEXT,
+          minutes REAL,
+          reason TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO cost_entries_v19 (
+          id, project_id, sku_id, account_track_id, task_id, provider, model, amount_usd, amount, currency, created_at
+        ) SELECT id, project_id, sku_id, account_track_id, task_id, provider, model,
+                 amount_usd, amount_usd, 'USD', created_at FROM cost_entries;
+        DROP TABLE cost_entries;
+        ALTER TABLE cost_entries_v19 RENAME TO cost_entries;
+        CREATE INDEX idx_cost_entries_project_date ON cost_entries(project_id, created_at);
+        CREATE INDEX idx_cost_entries_sku_date ON cost_entries(sku_id, created_at);
+        CREATE INDEX idx_cost_entries_account_date ON cost_entries(account_track_id, created_at);
+        CREATE INDEX idx_cost_entries_occurred ON cost_entries(project_id, category, occurred_at);
+        CREATE UNIQUE INDEX idx_cost_bill_ref ON cost_entries(project_id, category, provider, evidence_ref)
+          WHERE evidence_ref IS NOT NULL;
+        UPDATE tasks SET actual_cost_recorded = 1
+          WHERE EXISTS (SELECT 1 FROM cost_entries WHERE task_id = tasks.id AND amount_usd IS NOT NULL);
+        UPDATE agent_runs SET actual_cost_recorded = 1 WHERE cost_usd > 0;
+      `)
+    }
   }
 ]
 
@@ -765,9 +811,16 @@ export function openDatabase(dbPath: string): DatabaseSync {
   if (existing) {
     const hasSchema = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
     const hasMetrics = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_snapshots'").get()
-    if (hasMetrics && (!hasSchema || !db.prepare('SELECT 1 FROM schema_migrations WHERE version = 18').get())) {
-      const backup = `${dbPath}.before-metrics-v18.sqlite`
-      if (!existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
+    const backups = [
+      { exists: hasMetrics, version: 18, suffix: 'metrics-v18' },
+      { exists: db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cost_entries'").get(), version: 19, suffix: 'costs-v19' }
+    ]
+    for (const migration of backups) {
+      if (migration.exists && (!hasSchema ||
+        !db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration.version))) {
+        const backup = `${dbPath}.before-${migration.suffix}.sqlite`
+        if (!existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
+      }
     }
   }
   db.exec('PRAGMA journal_mode = WAL;')

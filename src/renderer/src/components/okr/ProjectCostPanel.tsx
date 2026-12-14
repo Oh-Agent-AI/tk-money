@@ -1,0 +1,161 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import type { ActualCostCategory, CostEntry, Project } from '@shared/contracts'
+import { useAdeStore } from '@renderer/store/useAdeStore'
+
+const categoryLabels: Record<ActualCostCategory, string> = {
+  production: '生产成本',
+  advertising: '广告花费',
+  human_time: '人工耗时',
+  income: '收入'
+}
+
+const field = 'block w-full rounded border border-border bg-input px-2 py-1.5 text-xs text-foreground'
+const button = 'rounded border border-border px-3 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50'
+
+export function ProjectCostPanel({ project }: { project: Project }) {
+  const [rows, setRows] = useState<CostEntry[]>([])
+  const [category, setCategory] = useState<ActualCostCategory>('production')
+  const [taskId, setTaskId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const tasks = useAdeStore((store) => store.tasks)
+  const runs = useAdeStore((store) => store.taskRunsByTaskId[taskId])
+  const loadTaskRuns = useAdeStore((store) => store.loadTaskRuns)
+  const { id } = project
+
+  useEffect(() => {
+    let current = true
+    window.ade.projects.listCosts(id).then(
+      (entries) => { if (current) setRows(entries) },
+      (error: unknown) => { if (current) setMessage(error instanceof Error ? error.message : String(error)) }
+    )
+    return () => { current = false }
+  }, [id])
+
+  useEffect(() => {
+    if (taskId) void loadTaskRuns(taskId)
+  }, [taskId, loadTaskRuns])
+
+  async function saveBudget(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const daily = String(data.get('daily') ?? '').trim()
+    const monthly = String(data.get('monthly') ?? '').trim()
+    setBusy(true)
+    setMessage('')
+    try {
+      const updated = await window.ade.projects.setProductionBudget({
+        projectId: id, dailyUsd: daily ? Number(daily) : null, monthlyUsd: monthly ? Number(monthly) : null
+      })
+      useAdeStore.setState((state) => ({
+        projects: state.projects.map((item) => item.id === updated.id ? updated : item)
+      }))
+      setMessage(updated.productionBudgetConfirmed ? '已保存生产预算' : '已撤销生产预算授权')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveReceipt(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const data = new FormData(form)
+    const value = (name: string) => String(data.get(name) ?? '').trim()
+    setBusy(true)
+    setMessage('')
+    try {
+      await window.ade.projects.recordCost({
+        projectId: id, taskId: taskId || undefined, runId: value('run') || undefined,
+        category, source: 'manual', provider: value('provider'), model: value('model') || undefined,
+        amount: value('amount') ? Number(value('amount')) : null,
+        currency: value('currency') || undefined, minutes: value('minutes') ? Number(value('minutes')) : undefined,
+        occurredAt: new Date(value('occurred')).toISOString(),
+        evidenceRef: value('evidence'), reason: value('reason') || undefined
+      })
+      setRows(await window.ade.projects.listCosts(id))
+      form.reset()
+      setMessage('已保存凭证')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="rounded-xl border border-border bg-card p-4 space-y-3 text-xs">
+      <h3 className="font-semibold text-foreground">真实成本与预算</h3>
+      <details>
+        <summary className="cursor-pointer">
+          生产预算{project.productionBudgetConfirmed
+            ? project.budgetDailyUsd === 0 || project.budgetMonthlyUsd === 0 ? '：禁止付费' : '：已确认'
+            : '：未授权'}
+        </summary>
+        <form onSubmit={(event) => void saveBudget(event)} className="mt-2 space-y-2">
+          <p className="text-fg-subtle">USD。两项留空撤销授权，任一填 0 禁止新付费。广告自动投放关闭。</p>
+          <div className="grid grid-cols-2 gap-2">
+            <label>每日上限<input className={field} name="daily" type="number" min={0} step="0.01"
+              defaultValue={project.productionBudgetConfirmed ? project.budgetDailyUsd : undefined} /></label>
+            <label>每月上限<input className={field} name="monthly" type="number" min={0} step="0.01"
+              defaultValue={project.productionBudgetConfirmed ? project.budgetMonthlyUsd : undefined} /></label>
+          </div>
+          <button className={button} disabled={busy}>保存预算授权</button>
+        </form>
+      </details>
+      <details>
+        <summary className="cursor-pointer">登记已发生的凭证</summary>
+        <form onSubmit={(event) => void saveReceipt(event)} className="mt-2 space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label>分类<select className={field} value={category}
+              onChange={(event) => setCategory(event.target.value as ActualCostCategory)}>
+              {Object.entries(categoryLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select></label>
+            <label>发生时间<input className={field} type="datetime-local" name="occurred" required /></label>
+            <label>供应商或人工步骤<input className={field} name="provider" required maxLength={120} /></label>
+            <label>凭证编号或链接<input className={field} name="evidence" required maxLength={500} /></label>
+            {category === 'human_time' ? (
+              <label>实际分钟<input className={field} type="number" name="minutes" required min="0.01" step="any" /></label>
+            ) : (
+              <>
+                <label>金额<input className={field} name="amount" type="number" min={0} step="any" placeholder="未知时留空" /></label>
+                <label>币种代码<input className={field} name="currency" maxLength={3} placeholder="USD、CNY" /></label>
+                <label>模型（可选）<input className={field} name="model" maxLength={120} /></label>
+              </>
+            )}
+            <label>{category === 'human_time' ? '耗时原因' : '说明（金额未知时必填）'}
+              <input className={field} name="reason" maxLength={500} required={category === 'human_time'} />
+            </label>
+            <label>关联任务（可选）<select className={field} value={taskId} onChange={(event) => setTaskId(event.target.value)}>
+              <option value="">不关联任务</option>
+              {tasks.filter((task) => task.projectId === id).map((task) => <option key={task.id} value={task.id}>{task.title}</option>)}
+            </select></label>
+            {taskId && <label>关联运行（可选）<select className={field} name="run" key={taskId}>
+              <option value="">不关联运行</option>
+              {runs?.filter((run) => run.status !== 'running' && run.status !== 'queued').map((run) => <option key={run.id} value={run.id}>{run.startedAt} · {run.status}</option>)}
+            </select></label>}
+          </div>
+          <button className={button} disabled={busy}>保存凭证</button>
+        </form>
+      </details>
+      {message && <p role="status" className="break-words">{message}</p>}
+      {rows.length === 0 ? <p className="text-fg-subtle">暂无实际凭证</p> : (
+        <details>
+          <summary className="cursor-pointer">凭证记录（{rows.length} 条）</summary>
+          <ul className="mt-2 space-y-2">
+            {rows.map((entry) => (
+              <li key={entry.id} className="border-t border-border pt-2">
+                <p>{categoryLabels[entry.category]} · {entry.provider} · {
+                  entry.minutes != null ? `${entry.minutes} 分钟` :
+                    entry.amount == null ? '金额待对账' : `${entry.amount} ${entry.currency}`
+                }</p>
+                <p className="break-all text-fg-subtle">{new Date(entry.occurredAt).toLocaleString()} · {entry.evidenceRef ?? '历史来源未知'}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  )
+}

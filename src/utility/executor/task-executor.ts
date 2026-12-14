@@ -23,7 +23,7 @@ import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256, extractKeyframes1fps } from '../media/ffprobe-ffmpeg'
 import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
-import { PlaceholderShotsError, runFastCloneReplication } from '../replication/four-a-bridge'
+import { PaidMediaBlockedError, PlaceholderShotsError, runFastCloneReplication } from '../replication/four-a-bridge'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import type { generateVideoWithMmx } from '../runtime/mmx-media-adapter'
 import {
@@ -1399,9 +1399,9 @@ async function executeCreativeTask(ctx: {
       placeholderPolicy: 'reject'
     })
   } catch (err) {
-    if (err instanceof PlaceholderShotsError) {
-      const ids = err.placeholderShotIds
-      const blockedReason = `有 ${ids.length} 个镜头没有真实画面（${ids.join('、')}）：未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试`
+    if (err instanceof PlaceholderShotsError || err instanceof PaidMediaBlockedError) {
+      const blockedReason = err instanceof PaidMediaBlockedError ? err.message :
+        `有 ${err.placeholderShotIds.length} 个镜头没有真实画面（${err.placeholderShotIds.join('、')}）：请为这些镜头绑定真实素材后重试`
       const failedRun = store.updateAgentRun(run.id, {
         status: 'failed',
         errorMessage: blockedReason,

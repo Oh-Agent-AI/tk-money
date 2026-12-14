@@ -63,7 +63,7 @@ function computeCostPerOutput(
   )
 
   // 成本：窗口内的 cost_entries，按关联任务的口径过滤（成本记录挂在任务上）
-  const costConds = ['ce.project_id = ?', 'substr(ce.created_at, 1, 10) BETWEEN ? AND ?']
+  const costConds = ['ce.project_id = ?', "ce.category = 'production'", 'substr(COALESCE(ce.occurred_at, ce.created_at), 1, 10) BETWEEN ? AND ?']
   const costParams: Array<string | number> = [kr.projectId, window.start, window.end]
   if (spec.agentRole) {
     costConds.push('t.agent_role = ?')
@@ -73,16 +73,20 @@ function computeCostPerOutput(
   costParams.push(taskType)
   const costRow = store.db
     .prepare(
-      `SELECT COALESCE(SUM(ce.amount_usd), 0) AS total, COUNT(*) AS entries
+      `SELECT COALESCE(SUM(ce.amount_usd), 0) AS total, COUNT(ce.amount_usd) AS entries,
+         COUNT(*) - COUNT(ce.amount_usd) AS unconverted,
+         COUNT(DISTINCT CASE WHEN ce.amount_usd IS NOT NULL AND t.status = 'done' AND substr(COALESCE(t.completed_at, t.updated_at), 1, 10) BETWEEN ? AND ? THEN t.id END) AS covered
        FROM cost_entries ce
        JOIN tasks t ON t.id = ce.task_id
        WHERE ${costConds.join(' AND ')}`
     )
-    .get(...costParams) as Record<string, unknown>
+    .get(window.start, window.end, ...costParams) as Record<string, unknown>
   const costTotal = round(Number(costRow.total ?? 0), 2)
   const costEntries = Number(costRow.entries ?? 0)
 
-  const inputs: Record<string, number> = { costTotal, costEntries, doneTasks }
+  const covered = Number(costRow.covered ?? 0)
+  const unconverted = Number(costRow.unconverted ?? 0)
+  const inputs: Record<string, number> = { costTotal, costEntries, doneTasks, covered, unconverted }
 
   if (doneTasks === 0) {
     return {
@@ -100,6 +104,10 @@ function computeCostPerOutput(
       inputs,
       note: '窗口内没有真实成本记录：系统不把计划估价记成花费，无法计算单条成本'
     }
+  }
+
+  if (covered !== doneTasks || unconverted > 0) {
+    return { actual: null, inputs, note: `已知 USD 成本覆盖 ${covered}/${doneTasks} 个产出，有 ${unconverted} 条待对账，无法计算完整单位成本` }
   }
 
   return {

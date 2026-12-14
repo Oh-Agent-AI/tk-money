@@ -345,6 +345,7 @@ export interface Project {
   category: string
   budgetDailyUsd: number
   budgetMonthlyUsd: number
+  productionBudgetConfirmed?: boolean
   assetRootDir: string
   memoryPath: string
   /** 项目目录（memoryPath 所在目录，由 rowToProject 算出，不单独建列） */
@@ -560,6 +561,7 @@ export interface Task {
   stepCursor: string | null
   estimatedCostUsd: number
   actualCostUsd: number
+  actualCostRecorded?: boolean
   retryCount: number
   outputSummary: string | null
   errorMessage: string | null
@@ -695,6 +697,7 @@ export interface AgentRun {
   artifactIds: string[]
   errorMessage: string | null
   costUsd: number
+  actualCostRecorded?: boolean
   retryOfRunId: string | null
   startedAt: string
   finishedAt: string | null
@@ -962,6 +965,30 @@ export interface Approval {
   resolvedAt: string | null
 }
 
+export type ActualCostCategory = 'production' | 'advertising' | 'human_time' | 'income'
+
+export interface ActualCostInput {
+  projectId: string
+  taskId?: string
+  runId?: string
+  provider: string
+  model?: string
+  category: ActualCostCategory
+  occurredAt: string
+  source: 'manual' | 'csv'
+  evidenceRef: string
+  amount: number | null
+  currency?: string
+  minutes?: number
+  reason?: string
+}
+
+export interface ProductionBudgetInput {
+  projectId: string
+  dailyUsd: number | null
+  monthlyUsd: number | null
+}
+
 export interface CostEntry {
   id: string
   projectId: string
@@ -970,7 +997,16 @@ export interface CostEntry {
   taskId: string | null
   provider: string
   model: string
-  amountUsd: number
+  amountUsd: number | null
+  amount: number | null
+  currency: string | null
+  category: ActualCostCategory
+  source: ActualCostInput['source'] | 'legacy_unknown'
+  evidenceRef: string | null
+  taskRunId: string | null
+  occurredAt: string
+  minutes: number | null
+  reason: string | null
   createdAt: string
 }
 
@@ -1073,6 +1109,8 @@ export interface GuardrailCheckInput {
   agentRole: AgentRole
   toolName: string
   estimatedCostUsd?: number
+  /** Explicitly marks a provider operation that can charge money. */
+  productionCharge?: { maxUsd: number | null }
   isPublishAction?: boolean
 }
 

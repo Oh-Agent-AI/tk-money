@@ -39,6 +39,13 @@ const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
  * 有镜头没有真实画面（未绑定实拍素材、也未由模型生成，只渲染了深色占位片）时，
  * 执行链路（placeholderPolicy: 'reject'）用它中断本次导出，绝不把占位成片登记成真实产出。
  */
+export class PaidMediaBlockedError extends Error {
+  constructor(reason: string) {
+    super(`MiniMax 付费生成已暂停：${reason}`)
+    this.name = 'PaidMediaBlockedError'
+  }
+}
+
 export class PlaceholderShotsError extends Error {
   readonly placeholderShotIds: string[]
 
@@ -370,6 +377,18 @@ export async function runFastCloneReplication(
           (shot.slotType === 'image_to_video' && (!sourcePath || isImageFilePath(sourcePath))))
 
       if (shouldGenerateWithMmx) {
+        if (!options.mmxGeneratorOverride) {
+          const decision = guardrails.check({
+            projectId: input.projectId,
+            accountTrackId: input.accountTrackId,
+            skuId: input.skuId,
+            taskId: input.taskId,
+            agentRole: 'creative',
+            toolName: 'i2v_slot_generate',
+            productionCharge: { maxUsd: null }
+          })
+          if (!decision.allowed) throw new PaidMediaBlockedError(decision.reason)
+        }
         const mmxRawOutPath = join(mmxDir, `${shot.shotId}_mmx.mp4`)
         const boundImagePath = sourcePath && isImageFilePath(sourcePath) ? sourcePath : null
         const useSubjectMode = Boolean(

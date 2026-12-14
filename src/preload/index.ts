@@ -53,6 +53,9 @@ import {
 const api: AdeRendererApi = {
   projects: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
+    listCosts: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_LIST, { projectId }),
+    recordCost: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RECORD, input),
+    setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory })

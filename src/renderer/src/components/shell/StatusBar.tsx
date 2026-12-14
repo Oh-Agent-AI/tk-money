@@ -158,7 +158,7 @@ export function StatusBar() {
           <div className="flex items-center gap-2 min-w-0">
             <span className="truncate">
               {selectedProject.name} ({selectedProject.market}) ·{' '}
-              {selectedProject.category} · 日预算 ${selectedProject.budgetDailyUsd} ·
+              {selectedProject.category} · {selectedProject.productionBudgetConfirmed ? `生产日预算 $${selectedProject.budgetDailyUsd}` : '生产预算未授权'} ·
               账号 {accounts.length} · SKU {skus.length}
             </span>
             {currentBotState && (

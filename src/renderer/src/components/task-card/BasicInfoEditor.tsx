@@ -338,7 +338,7 @@ export function BasicInfoEditor({
 
       <div className="flex items-center justify-between gap-2 pt-1">
         <span className="text-[11px] text-fg-muted">
-          预计费用 ${task.estimatedCostUsd.toFixed(2)} · 实际 ${task.actualCostUsd.toFixed(2)}
+          预计费用 ${task.estimatedCostUsd.toFixed(2)} · 已登记 USD {task.actualCostRecorded ? task.actualCostUsd.toFixed(2) : '未知'}
         </span>
         <button
           type="button"

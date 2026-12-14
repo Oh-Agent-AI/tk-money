@@ -1,5 +1,8 @@
 import type {
   AccountStage,
+  ActualCostInput,
+  CostEntry,
+  ProductionBudgetInput,
   AccountTrack,
   AgentRun,
   AgentSession,
@@ -79,6 +82,9 @@ import type {
 export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
   PROJECTS_LIST: 'ade:projects:list',
+  PROJECT_COSTS_LIST: 'ade:projects:costs:list',
+  PROJECT_COSTS_RECORD: 'ade:projects:costs:record',
+  PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
   SKUS_LIST: 'ade:skus:list',
@@ -222,6 +228,9 @@ export interface FilePickerOptions {
 export interface AdeRendererApi {
   projects: {
     list(): Promise<Project[]>
+    listCosts(projectId: string): Promise<CostEntry[]>
+    recordCost(input: ActualCostInput): Promise<CostEntry>
+    setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
   }

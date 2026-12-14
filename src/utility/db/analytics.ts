@@ -140,7 +140,7 @@ export function recordCost(store: AdeStore, input: RecordCostInput): CostEntry {
 
     if (input.taskId) {
       store.db
-        .prepare('UPDATE tasks SET actual_cost_usd = actual_cost_usd + ?, updated_at = ? WHERE id = ?')
+        .prepare('UPDATE tasks SET actual_cost_usd = actual_cost_usd + ?, actual_cost_recorded = 1, updated_at = ? WHERE id = ?')
         .run(input.amountUsd, now, input.taskId)
     }
 
@@ -151,7 +151,7 @@ export function recordCost(store: AdeStore, input: RecordCostInput): CostEntry {
 
 export function getDailySpend(store: AdeStore, scope: DailySpendScope): number {
   const today = todayUtcPrefix()
-  const conditions: string[] = ['project_id = ?', 'substr(created_at, 1, 10) = ?']
+  const conditions: string[] = ['project_id = ?', "category = 'production'", 'substr(COALESCE(occurred_at, created_at), 1, 10) = ?']
   const params: Array<string> = [scope.projectId, today]
 
   if (scope.skuId) {
@@ -179,7 +179,7 @@ export function getMonthlySpend(
   }
 ): number {
   const monthPrefix = `${new Date().toISOString().slice(0, 7)}%`
-  const conditions: string[] = ['project_id = ?', 'created_at LIKE ?']
+  const conditions: string[] = ['project_id = ?', "category = 'production'", 'COALESCE(occurred_at, created_at) LIKE ?']
   const params: Array<string> = [scope.projectId, monthPrefix]
 
   if (scope.skuId) {

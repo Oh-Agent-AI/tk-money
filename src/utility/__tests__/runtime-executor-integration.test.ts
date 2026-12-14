@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(18)
+      expect(SCHEMA_VERSION).toBe(19)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
       const taskColumns = (
         rawDb.prepare('PRAGMA table_info(tasks)').all() as Array<Record<string, unknown>>
       ).map((column) => String(column.name))
@@ -671,7 +671,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(creativeFail.run.status).toBe('failed')
         expect(creativeFail.task.status).toBe('needs_you')
         expect(creativeFail.task.blockedReason).toBe(
-          '有 2 个镜头没有真实画面（S01、S03）：未绑定实拍素材，也未由模型生成。请为这些镜头绑定素材，或为「创意」角色开启 MiniMax 生成后重试'
+          '有 2 个镜头没有真实画面（S01、S03）：请为这些镜头绑定真实素材后重试'
         )
         expect(creativeFail.run.errorMessage).toBe(creativeFail.task.blockedReason)
         expect(creativeFail.run.costUsd).toBe(0)
@@ -679,6 +679,21 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(store.listTaskArtifacts(creativeTask.id)).toHaveLength(0)
         // MMX 确实为 S01/S03 尝试过并失败
         expect(mmxAttempts).toBeGreaterThanOrEqual(2)
+
+        // Uninjected paid media must stop before the provider, even in the manual studio path.
+        await expect(runFastCloneReplication({
+          store,
+          guardrails,
+          dataDir,
+          input: {
+            projectId: project.id,
+            benchmarkId: benchmark.id,
+            enableAiMediaGen: true,
+            mediaRuntimeId: 'cli_mmx',
+            exportTarget: 'ffmpeg'
+          }
+        })).rejects.toThrow(/付费生成已暂停/)
+        expect(store.listTaskArtifacts(creativeTask.id)).toHaveLength(0)
 
         // Direct runFastCloneReplication（默认 warn 策略）照常导出，但必须逐镜上报占位
         const directRepl = await runFastCloneReplication({

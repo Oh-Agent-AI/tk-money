@@ -1,3 +1,4 @@
+import { listActualCosts, recordActualCost, setProductionBudget } from './db/actual-costs'
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
@@ -240,6 +241,15 @@ export function createUtilityRuntime(options?: {
           ...project,
           directoryMissing: isProjectDirectoryMissing(project.projectDir)
         }))
+
+      case IPC_CHANNELS.PROJECT_COSTS_LIST:
+        return listActualCosts(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.PROJECT_COSTS_RECORD:
+        return recordActualCost(store, unwrapSingle<unknown>(params))
+
+      case IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET:
+        return setProductionBudget(store, unwrapSingle<unknown>(params))
 
       case IPC_CHANNELS.PROJECTS_CREATE:
         return store.createProject(unwrapSingle<CreateProjectInput>(params))

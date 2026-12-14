@@ -431,6 +431,7 @@ describe('computeMetric 五种口径', () => {
       markTaskDone(store, t2.id, D2)
       markTaskDone(store, t3.id, D2)
       markTaskDone(store, t4.id, D2)
+      store.recordCost({ projectId, taskId: t2.id, provider: 'x', model: 'y', amountUsd: 0 })
       store.recordCost({ projectId, taskId: t1.id, provider: 'x', model: 'y', amountUsd: 1.0 })
       store.recordCost({ projectId, taskId: t1.id, provider: 'x', model: 'y', amountUsd: 0.5 })
       store.recordCost({ projectId, taskId: t3.id, provider: 'x', model: 'y', amountUsd: 3.0 })

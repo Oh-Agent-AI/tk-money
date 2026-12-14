@@ -83,7 +83,7 @@ export function buildWorkflow(store: AdeStore, input: RetroInput): RetroSection 
   const runs = (
     store.db
       .prepare(
-        `SELECT agent_role, started_at, finished_at, cost_usd FROM agent_runs
+        `SELECT agent_role, started_at, finished_at FROM agent_runs
          WHERE project_id = ?
            AND substr(started_at, 1, 10) >= ? AND substr(started_at, 1, 10) <= ?
            AND finished_at IS NOT NULL`
@@ -96,31 +96,26 @@ export function buildWorkflow(store: AdeStore, input: RetroInput): RetroSection 
   ).map((r) => ({
     role: String(r.agent_role),
     startedAt: new Date(String(r.started_at)).getTime(),
-    finishedAt: new Date(String(r.finished_at)).getTime(),
-    costUsd: Number(r.cost_usd ?? 0)
+    finishedAt: new Date(String(r.finished_at)).getTime()
   }))
   const durationByRole = new Map<string, number[]>()
-  const costByRole = new Map<string, number>()
   for (const run of runs) {
     if (Number.isNaN(run.startedAt) || Number.isNaN(run.finishedAt)) continue
     const minutes = Math.max(0, (run.finishedAt - run.startedAt) / 60000)
     const list = durationByRole.get(run.role) ?? []
     list.push(minutes)
     durationByRole.set(run.role, list)
-    costByRole.set(run.role, (costByRole.get(run.role) ?? 0) + run.costUsd)
   }
 
-  // 成本只认真实台账（cost_entries）：系统不把计划估价记成花费，
-  // 没有台账时不能按角色显示成本 $0.00，必须如实说没有数据
-  const hasCostEntries =
-    Number(
-      (
-        store.db
-          .prepare('SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ?')
-          .get(input.objective.projectId) as Record<string, unknown>
-      ).cnt ?? 0
-    ) > 0
-
+  const costRows = store.db.prepare(
+    `SELECT t.agent_role AS role, COUNT(ce.amount_usd) AS known, SUM(ce.amount_usd) AS paid_usd,
+       COUNT(*) - COUNT(ce.amount_usd) AS pending
+     FROM cost_entries ce JOIN tasks t ON t.id = ce.task_id
+     WHERE ce.project_id = ? AND ce.category = 'production'
+       AND substr(COALESCE(ce.occurred_at, ce.created_at), 1, 10) BETWEEN ? AND ?
+     GROUP BY t.agent_role`
+  ).all(input.objective.projectId, input.objective.cycleStart, input.objective.cycleEnd)
+  const costByRole = new Map(costRows.map((row) => [String(row.role), row]))
   const stageStats: Array<{ role: string; trouble: number; text: string }> = []
   for (const [role, list] of byRole) {
     const failed = list.filter((t) => t.status === 'failed').length
@@ -130,9 +125,11 @@ export function buildWorkflow(store: AdeStore, input: RetroInput): RetroSection 
       durations.length > 0
         ? round(durations.reduce((s, m) => s + m, 0) / durations.length, 1)
         : null
-    const costText = hasCostEntries
-      ? `，成本 ${formatUsd(costByRole.get(role) ?? list.reduce((s, t) => s + t.actualCostUsd, 0))}`
-      : '，成本：暂无真实用量数据'
+    const cost = costByRole.get(role)
+    const known = Number(cost?.known ?? 0)
+    const pendingCosts = Number(cost?.pending ?? 0)
+    const costText = (known > 0 ? `，已登记成本 ${formatUsd(Number(cost?.paid_usd))}` : '，成本：暂无真实用量数据') +
+      (pendingCosts > 0 ? `，另有 ${pendingCosts} 条待对账` : '')
     lines.push(
       `${ROLE_LABELS[role] ?? role}：任务 ${list.length}，失败 ${failed}，待处理 ${pending}，平均耗时 ${
         avgMinutes != null ? `${avgMinutes} 分钟` : '无运行记录'

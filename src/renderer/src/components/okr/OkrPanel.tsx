@@ -7,6 +7,7 @@ import { formatDateTime, objectiveScoreFromOverview } from './okr-helpers'
 import { memorySourceLabel } from '@renderer/components/bot/bot-memory-helpers'
 import { CycleActions, CycleHeader } from './OkrCycleHeader'
 import { KeyResultList } from './KeyResultList'
+import { ProjectCostPanel } from './ProjectCostPanel'
 import { OkrMetricForm } from './OkrMetricForm'
 import { RetroList } from './RetroList'
 
@@ -14,6 +15,7 @@ const FLASH_AUTO_DISMISS_MS = 4000
 
 export function OkrPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const project = useAdeStore((s) => s.projects.find((item) => item.id === s.selectedProjectId))
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)
   const setCenterView = useAdeStore((s) => s.setCenterView)
@@ -62,11 +64,12 @@ export function OkrPanel() {
   }
 
   const objective = overview.objective
+  const costPanel = project ? <ProjectCostPanel key={project.id} project={project} /> : null
 
   if (!objective) {
     return (
-      <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-background text-foreground">
-        <div className="max-w-sm w-full rounded-2xl border border-dashed border-border bg-panel p-5 text-center space-y-3">
+      <div className="flex-1 min-h-0 overflow-y-auto p-6 bg-background text-foreground">
+        <div className="mx-auto mb-5 max-w-sm w-full rounded-2xl border border-dashed border-border bg-panel p-5 text-center space-y-3">
           <Target className="w-7 h-7 text-fg-muted mx-auto" />
           <p className="text-xs text-fg-subtle leading-relaxed">
             这个项目还没有目标。在对话里下达目标后，Bot
@@ -81,6 +84,7 @@ export function OkrPanel() {
             去对话下目标
           </button>
         </div>
+        {costPanel}
       </div>
     )
   }
@@ -128,6 +132,8 @@ export function OkrPanel() {
             onFeedback={setFlash}
           />
         )}
+
+        {costPanel}
 
         <RetroList
           retrospectives={overview.retrospectives}
@@ -184,7 +190,7 @@ function PanelHint({
   action?: ReactNode
 }) {
   return (
-    <div className="flex-1 min-h-0 flex items-center justify-center p-6 bg-background text-foreground">
+    <div className="flex-1 min-h-0 overflow-y-auto p-6 bg-background text-foreground">
       <div className="flex flex-col items-center gap-2.5 text-center">
         {icon ?? <Target className="w-6 h-6 text-fg-muted" />}
         <p className="text-xs text-fg-subtle max-w-[320px] leading-relaxed">{text}</p>

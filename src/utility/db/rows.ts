@@ -61,6 +61,7 @@ export function rowToProject(row: SqlRow): Project {
     category: String(row.category),
     budgetDailyUsd: Number(row.budget_daily_usd),
     budgetMonthlyUsd: Number(row.budget_monthly_usd),
+    productionBudgetConfirmed: Number(row.production_budget_confirmed) === 1,
     assetRootDir: String(row.asset_root_dir),
     memoryPath,
     projectDir: memoryPath ? dirname(memoryPath) : '',
@@ -184,6 +185,7 @@ export function rowToTask(row: SqlRow): Task {
     stepCursor: row.step_cursor == null ? null : String(row.step_cursor),
     estimatedCostUsd: Number(row.estimated_cost_usd),
     actualCostUsd: Number(row.actual_cost_usd),
+    actualCostRecorded: Number(row.actual_cost_recorded) === 1,
     retryCount: Number(row.retry_count),
     outputSummary: row.output_summary == null ? null : String(row.output_summary),
     errorMessage: row.error_message == null ? null : String(row.error_message),
@@ -225,7 +227,16 @@ export function rowToCostEntry(row: SqlRow): CostEntry {
     taskId: row.task_id == null ? null : String(row.task_id),
     provider: String(row.provider),
     model: String(row.model),
-    amountUsd: Number(row.amount_usd),
+    amountUsd: row.amount_usd == null ? null : Number(row.amount_usd),
+    amount: row.amount == null ? (row.amount_usd == null ? null : Number(row.amount_usd)) : Number(row.amount),
+    currency: row.currency == null ? (row.amount_usd == null ? null : 'USD') : String(row.currency),
+    category: String(row.category) as CostEntry['category'],
+    source: String(row.source) as CostEntry['source'],
+    evidenceRef: row.evidence_ref == null ? null : String(row.evidence_ref),
+    taskRunId: row.run_id == null ? null : String(row.run_id),
+    occurredAt: String(row.occurred_at ?? row.created_at),
+    minutes: row.minutes == null ? null : Number(row.minutes),
+    reason: row.reason == null ? null : String(row.reason),
     createdAt: String(row.created_at)
   }
 }
@@ -334,6 +345,7 @@ export function rowToAgentRun(row: SqlRow): AgentRun {
     artifactIds: parseJsonArray<string>(row.artifact_ids_json),
     errorMessage: row.error_message == null ? null : String(row.error_message),
     costUsd: Number(row.cost_usd),
+    actualCostRecorded: Number(row.actual_cost_recorded) === 1,
     retryOfRunId: row.retry_of_run_id == null ? null : String(row.retry_of_run_id),
     startedAt: String(row.started_at),
     finishedAt: row.finished_at == null ? null : String(row.finished_at)

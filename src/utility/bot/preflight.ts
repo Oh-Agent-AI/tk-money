@@ -85,7 +85,7 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
     const costRowCount = Number(
       (
         store.db
-          .prepare('SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ?')
+          .prepare("SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ? AND category = 'production' AND amount_usd IS NOT NULL")
           .get(project.id) as Record<string, unknown>
       ).cnt ?? 0
     )

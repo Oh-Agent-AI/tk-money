@@ -78,20 +78,22 @@ export function buildStatusReport(store: AdeStore, projectId: string): BotMessag
 
   // 花费只认真实台账（cost_entries）：系统不把计划估价记成花费，
   // 没有台账时必须如实说没有数据，不能显示成今日 $0.00 / 本月 $0.00
-  const costRowCount = Number(
-    (
-      store.db
-        .prepare('SELECT COUNT(*) AS cnt FROM cost_entries WHERE project_id = ?')
-        .get(projectId) as Record<string, unknown>
-    ).cnt ?? 0
-  )
-  if (costRowCount === 0) {
+  const today = new Date().toISOString().slice(0, 10)
+  const month = today.slice(0, 7) + '%'
+  const booked = store.db.prepare(
+    `SELECT COUNT(amount_usd) AS known,
+       COUNT(CASE WHEN amount_usd IS NOT NULL AND substr(COALESCE(occurred_at, created_at), 1, 10) = ? THEN 1 END) AS daily,
+       COUNT(*) - COUNT(amount_usd) AS pending
+     FROM cost_entries WHERE project_id = ? AND category = 'production'
+       AND COALESCE(occurred_at, created_at) LIKE ?`
+  ).get(today, projectId, month) as Record<string, unknown>
+  if (Number(booked.known) === 0) {
     lines.push('- 花费：暂无真实用量数据（系统不把计划估价记成花费）')
   } else {
-    const dailySpend = store.getDailySpend({ projectId })
-    const monthlySpend = store.getMonthlySpend({ projectId })
-    lines.push(`- 花费：今日 ${formatUsd(dailySpend)} / 本月 ${formatUsd(monthlySpend)}`)
+    const daily = Number(booked.daily) ? formatUsd(store.getDailySpend({ projectId })) : '未知'
+    lines.push(`- 花费：今日 ${daily} / 本月 ${formatUsd(store.getMonthlySpend({ projectId }))}`)
   }
+  if (Number(booked.pending) > 0) lines.push(`- 本月另有 ${booked.pending} 条生产凭证金额未知或币种待折算。`)
 
   return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })
 }
