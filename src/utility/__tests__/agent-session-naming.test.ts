@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentSessionEventRecord, AgentSessionStatusRecord } from '../../shared/contracts'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent, DshPermissionDecision } from '../agent-session/driver-events'
-import { AUTO_NAME_INSTRUCTION } from '../agent-session/prompt-context'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AdeStore } from '../db/store'
@@ -75,7 +74,7 @@ class FakeDriver implements AgentSessionHandle {
         : null
     return this.behavior.prompt(text, { emit, requestPermission, callIndex })
   }
-  async readNativeTitle(): Promise<string | null> {
+  async readNativeTitle(_timeoutMs?: number): Promise<string | null> {
     this.nativeTitleCalls += 1
     return this.behavior.nativeTitle ? this.behavior.nativeTitle() : null
   }
@@ -105,7 +104,7 @@ function setup(behavior: FakeBehavior = {}, autoNameTimeoutMs?: number) {
   return { store, service, projectId, dir, drivers, events, statuses }
 }
 
-describe('AgentSessionService rename & auto-naming', () => {
+describe('AgentSessionService rename & native title adoption', () => {
   it('rename trims whitespace, rejects blank titles, and truncates to 40 chars', async () => {
     const fx = setup()
     fx.store.updateAppSettings({ agentAutoName: false })
@@ -121,176 +120,124 @@ describe('AgentSessionService rename & auto-naming', () => {
     expect(long).toMatchObject({ title: '鞋'.repeat(40), titleSource: 'user' })
   })
 
-  it('auto-names once after first reply with text, cleans output, and suppresses bypass events & permissions', async () => {
-    let permissionDecision: DshPermissionDecision = { decision: 'allow', optionId: 'unset' }
+  it('never sends a naming request anymore: title stays the first message (2026-12-14 decision ①)', async () => {
     const fx = setup({
-      prompt: async (text, { emit, requestPermission, callIndex }) => {
-        if (callIndex === 0) return { stopReason: 'end_turn', text: '   ' }
-        if (callIndex === 1) {
+      prompt: async (text, { emit, callIndex }) => {
+        if (callIndex === 0) {
           emit({ type: 'text', text: '收到你的需求' })
           emit({ type: 'turn-end', stopReason: 'end_turn' })
-          return { stopReason: 'end_turn', text: '收到你的需求' }
         }
-        if (text.startsWith(AUTO_NAME_INSTRUCTION)) {
-          emit({ type: 'status', stage: 'thinking' })
-          emit({ type: 'thought', text: '思考起名' })
-          permissionDecision = await requestPermission()
-          const raw = '  「东南亚童鞋爆款分镜拆解」  \n附注：忽略第二行'
-          emit({ type: 'text', text: raw })
-          emit({ type: 'turn-end', stopReason: 'end_turn' })
-          return { stopReason: 'end_turn', text: raw }
-        }
-        return { stopReason: 'end_turn', text: '第三轮回复' }
+        return { stopReason: 'end_turn', text: '收到你的需求' }
       }
     })
-
     const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    // 首条消息超过 2000 字：以前会截断后拿去起名，现在根本没有起名请求
     await fx.service.send(session.id, '童'.repeat(2500))
+    await new Promise((resolve) => setTimeout(resolve, 60))
     expect(fx.drivers[0].promptCalls).toHaveLength(1)
+    expect(fx.drivers[0].promptCalls[0].text.startsWith('童')).toBe(true)
+    // 标题保持空：列表按第一条消息显示（截到 40 字）
     expect(fx.store.getAgentSession(session.id)?.title).toBeNull()
+    expect(fx.service.listSessionSummaries(fx.projectId)[0].title).toBe('童'.repeat(40) + '…')
+    // 原生标题读了一次（DSH 的实现是本地直接返回 null，不发请求）：没有就保持首条消息
+    expect(fx.drivers[0].nativeTitleCalls).toBe(1)
 
     await fx.service.send(session.id, '补充说明')
-    await waitFor(() => fx.store.getAgentSession(session.id)?.title === '东南亚童鞋爆款分镜拆解')
-
-    expect(fx.store.getAgentSession(session.id)?.titleSource).toBe('model')
-    expect(fx.drivers[0].promptCalls[2].text).toBe(`${AUTO_NAME_INSTRUCTION}\n\n${'童'.repeat(2000)}`)
-    expect(permissionDecision).toBeNull()
-    expect(fx.service.listEvents(session.id).map((e) => e.type)).toEqual(['user', 'user', 'text', 'turn-end'])
-    expect(fx.events.filter((e) => e.event.type === 'permission')).toHaveLength(0)
-    expect(fx.statuses).toHaveLength(0)
-
-    await fx.service.send(session.id, '再来一轮')
-    expect(fx.drivers[0].promptCalls).toHaveLength(4)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(fx.drivers[0].promptCalls).toHaveLength(2)
+    // 同一运行里最多读一次
+    expect(fx.drivers[0].nativeTitleCalls).toBe(1)
   })
 
-  it('defers auto-naming while another message is queued, then runs when queue drains', async () => {
-    let releaseFirst!: () => void
-    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
-    const promptsSeen: string[] = []
+  it('adopts the engine native title once, cleans it, and never overwrites the CEO rename', async () => {
     const fx = setup({
-      prompt: async (text) => {
-        promptsSeen.push(text)
-        if (promptsSeen.length === 1) await firstGate
-        return { stopReason: 'end_turn', text: text.startsWith(AUTO_NAME_INSTRUCTION) ? '排队后生成的标题' : `回:${text}` }
-      }
+      nativeTitle: async () => '  「MiniMax 原生会话名」  ',
+      prompt: async () => ({ stopReason: 'end_turn', text: '收到' })
     })
-    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
-    const p1 = fx.service.send(session.id, '第一句需求')
-    const p2 = fx.service.send(session.id, '第二句补充')
-    await waitFor(() => promptsSeen.length === 1)
-    releaseFirst()
-    await Promise.all([p1, p2])
-    await waitFor(() => fx.store.getAgentSession(session.id)?.title === '排队后生成的标题')
-    expect(promptsSeen).toEqual(['第一句需求', '第二句补充', `${AUTO_NAME_INSTRUCTION}\n\n第一句需求`])
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_mcode' })
+    await fx.service.send(session.id, '你好 MiniMax')
+    await waitFor(() => fx.store.getAgentSession(session.id)?.title === 'MiniMax 原生会话名')
+    expect(fx.store.getAgentSession(session.id)?.titleSource).toBe('model')
+    // 标题只读一次：不发旁路请求、同一运行不重复读
+    expect(fx.drivers[0].promptCalls).toHaveLength(1)
+    expect(fx.drivers[0].nativeTitleCalls).toBe(1)
+
+    await fx.service.send(session.id, '第二轮')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(fx.drivers[0].nativeTitleCalls).toBe(1)
+    expect(fx.store.getAgentSession(session.id)?.title).toBe('MiniMax 原生会话名')
+
+    await fx.service.rename(session.id, 'CEO 定的名')
+    expect(fx.store.getAgentSession(session.id)).toMatchObject({ title: 'CEO 定的名', titleSource: 'user' })
+    await fx.service.send(session.id, '改名后再发')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(fx.store.getAgentSession(session.id)?.title).toBe('CEO 定的名')
   })
 
-  it('skips auto-naming when disabled or for bot sessions, and never overwrites user titles', async () => {
+  it('skips native-title adoption when disabled or for bot sessions, and the read stays cheap', async () => {
     const fx = setup({
-      prompt: async (text) => ({
-        stopReason: 'end_turn',
-        text: text.startsWith(AUTO_NAME_INSTRUCTION) ? '模型起的名' : '正常回复'
-      })
+      nativeTitle: async () => '不该被读走的名字',
+      prompt: async () => ({ stopReason: 'end_turn', text: '正常回复' })
     })
     const bot = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', surface: 'bot' })
     await fx.service.send(bot.id, '管家消息')
     expect(fx.drivers[0].promptCalls).toHaveLength(1)
+    expect(fx.drivers[0].nativeTitleCalls).toBe(0)
 
     fx.store.updateAppSettings({ agentAutoName: false })
     const panelOff = await fx.service.open({ projectId: fx.projectId, agentRole: 'research' })
     await fx.service.send(panelOff.id, '开关关闭时的首条消息')
     expect(fx.drivers[1].promptCalls).toHaveLength(1)
+    expect(fx.drivers[1].nativeTitleCalls).toBe(0)
     expect(fx.service.listSessionSummaries(fx.projectId)[0].title).toBe('开关关闭时的首条消息')
-
-    let releaseNaming!: () => void
-    const namingGate = new Promise<void>((resolve) => { releaseNaming = resolve })
-    const fxRace = setup({
-      prompt: async (text) => {
-        if (text.startsWith(AUTO_NAME_INSTRUCTION)) {
-          await namingGate
-          return { stopReason: 'end_turn', text: '迟到的模型标题' }
-        }
-        return { stopReason: 'end_turn', text: '收到' }
-      }
-    })
-    const s = await fxRace.service.open({ projectId: fxRace.projectId, agentRole: 'coordinator' })
-    await fxRace.service.send(s.id, '第一句话')
-    await waitFor(() => fxRace.drivers[0].promptCalls.length === 2)
-    await fxRace.service.rename(s.id, 'CEO 定的名')
-    releaseNaming()
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(fxRace.store.getAgentSession(s.id)).toMatchObject({ title: 'CEO 定的名', titleSource: 'user' })
   })
 
-  it('keeps original title on timeout without retrying in the same run, and retries once after restart', async () => {
+  it('keeps the first message when reading the native title times out, and retries once after restart', async () => {
     const dir = makeTempDir('agent-naming-restart-')
     const dbPath = join(dir, 'ade.db')
-    let namingAttempts = 0
-    const makeService = (store: AdeStore, timeoutMs: number | undefined, hangNaming: boolean) =>
+    let readAttempts = 0
+    let hang = true
+    const makeService = (store: AdeStore, timeoutMs: number | undefined) =>
       new AgentSessionService(store, {
         dataDir: dir,
         autoNameTimeoutMs: timeoutMs,
         createSession: (opts) =>
           new FakeDriver(opts, {
-            prompt: async (text) => {
-              if (!text.startsWith(AUTO_NAME_INSTRUCTION)) return { stopReason: 'end_turn', text: '好' }
-              namingAttempts += 1
-              return hangNaming
-                ? new Promise<AgentPromptResult>(() => {})
-                : { stopReason: 'end_turn', text: '重启后起好的标题' }
+            nativeTitle: async () => {
+              readAttempts += 1
+              return hang
+                ? new Promise<string | null>(() => {})
+                : '重启后读到的原生标题'
             }
           })
       })
 
     const store1 = new AdeStore(dbPath)
     const projectId = store1.createProject({ name: '重启测试', category: '家居' }).id
-    const service1 = makeService(store1, 40, true)
+    const service1 = makeService(store1, 40)
     const s = await service1.open({ projectId, agentRole: 'coordinator' })
     await service1.send(s.id, '超时测试首条消息')
-    await waitFor(() => namingAttempts === 1)
+    await waitFor(() => readAttempts === 1)
     await new Promise((resolve) => setTimeout(resolve, 80))
-    await service1.send(s.id, '第二条消息')
-    expect(namingAttempts).toBe(1)
+    // 读标题超时：标题保持首条消息；同一运行里不再重试
     expect(service1.listSessionSummaries(projectId)[0].title).toBe('超时测试首条消息')
+    await service1.send(s.id, '第二条消息')
+    expect(readAttempts).toBe(1)
     service1.closeAll()
     store1.close()
 
     const store2 = new AdeStore(dbPath)
-    const service2 = makeService(store2, undefined, false)
+    const service2 = makeService(store2, undefined)
     try {
+      hang = false
       await service2.resume(s.id)
       await service2.send(s.id, '重启后继续')
-      await waitFor(() => store2.getAgentSession(s.id)?.title === '重启后起好的标题')
-      expect(namingAttempts).toBe(2)
+      await waitFor(() => store2.getAgentSession(s.id)?.title === '重启后读到的原生标题')
+      expect(readAttempts).toBe(2)
       expect(store2.getAgentSession(s.id)?.titleSource).toBe('model')
     } finally {
       service2.closeAll()
       store2.close()
     }
-  })
-
-  it('uses MiniMax Code native title when available and falls back to bypass prompt when unavailable', async () => {
-    const fxHit = setup({
-      nativeTitle: async () => '  MiniMax 原生会话名  ',
-      prompt: async () => ({ stopReason: 'end_turn', text: '收到' })
-    })
-    const s1 = await fxHit.service.open({ projectId: fxHit.projectId, agentRole: 'coordinator', runtimeId: 'cli_mcode' })
-    await fxHit.service.send(s1.id, '你好 MiniMax')
-    await waitFor(() => fxHit.store.getAgentSession(s1.id)?.title === 'MiniMax 原生会话名')
-    expect(fxHit.drivers[0].nativeTitleCalls).toBe(1)
-    expect(fxHit.drivers[0].promptCalls).toHaveLength(1)
-    expect(fxHit.store.getAgentSession(s1.id)?.titleSource).toBe('model')
-
-    const fxMiss = setup({
-      nativeTitle: async () => null,
-      prompt: async (text) => ({
-        stopReason: 'end_turn',
-        text: text.startsWith(AUTO_NAME_INSTRUCTION) ? '兜底旁路标题' : '收到'
-      })
-    })
-    const s2 = await fxMiss.service.open({ projectId: fxMiss.projectId, agentRole: 'coordinator', runtimeId: 'cli_mcode' })
-    await fxMiss.service.send(s2.id, '没有原生标题')
-    await waitFor(() => fxMiss.store.getAgentSession(s2.id)?.title === '兜底旁路标题')
-    expect(fxMiss.drivers[0].nativeTitleCalls).toBe(1)
-    expect(fxMiss.drivers[0].promptCalls).toHaveLength(2)
   })
 })

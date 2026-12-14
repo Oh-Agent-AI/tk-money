@@ -73,8 +73,8 @@ export function AgentSessionSettingsSection() {
           Agent 会话
         </h3>
         <p className="text-[11px] text-fg-muted mt-0.5">
-          会话标题优先用 Agent 起的名，取不到时用第一条消息；换会话前的整理只在真的走到换会话线时做，
-          只对常驻会话生效。两个开关默认都开。
+          引擎自带标题就用引擎的（如 MiniMax Code，只读一次接口），其余会话用第一条消息当标题，
+          不再单独问一次模型。换会话前的整理只在真的走到换会话线时做，只对常驻会话生效。两个开关默认都开。
         </p>
       </div>
       <div className="rounded-xl bg-surface border border-border p-3.5 space-y-2.5">

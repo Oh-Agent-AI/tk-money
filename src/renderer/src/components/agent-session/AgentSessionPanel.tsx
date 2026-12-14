@@ -25,6 +25,7 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { stageText } from '@renderer/store/live-turn'
 import { getViewLabel } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
+import { pushLiveBuffer, replayWithLive, takeLiveBuffer } from './replay'
 import { SessionRuntimePicker } from './SessionRuntimePicker'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
@@ -279,6 +280,11 @@ export function AgentSessionPanel() {
   }, [editingTitle])
   /** 最近一条记进会话事件流的错误：同一个失败不在横幅里再报一遍 */
   const lastErrorEventRef = useRef<{ id: string | null; at: number }>({ id: null, at: 0 })
+  /** 每个会话最近的实时事件：打开会话时补回取历史期间到达的部分（replay.ts） */
+  const liveBufferRef = useRef(new Map<string, AgentSessionEventRecord[]>())
+  /** 打开会话的序号：连续点开两条时，先返回的那份历史不许覆盖后点开的 */
+  const openSeqRef = useRef(0)
+  const refreshSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
   /** 发送在途时驱动报告的阶段；回合结束清空 */
   const [turnStage, setTurnStage] = useState<AgentSessionStage | null>(null)
@@ -304,14 +310,19 @@ export function AgentSessionPanel() {
   }, [])
 
   const refreshList = useCallback(async () => {
-    if (!selectedProjectId) {
+    const projectId = selectedProjectId
+    if (!projectId) {
       setSessions([])
       return
     }
+    // 只认最新一次刷新（2026-12-14 审查的「多会话并发 UI 状态」）：
+    // 事件、发送、删除都会触发刷新，旧请求后返回不能把新数据盖掉
+    const mySeq = ++refreshSeqRef.current
     try {
-      setSessions(await window.ade.agentSession.summaries(selectedProjectId))
+      const list = await window.ade.agentSession.summaries(projectId)
+      if (mySeq === refreshSeqRef.current) setSessions(list)
     } catch (err) {
-      setError(errorMessage(err))
+      if (mySeq === refreshSeqRef.current) setError(errorMessage(err))
     }
   }, [selectedProjectId])
 
@@ -346,6 +357,8 @@ export function AgentSessionPanel() {
       if (record.event.type === 'error') {
         lastErrorEventRef.current = { id: record.sessionId, at: Date.now() }
       }
+      // 每条事件先进缓冲：正在打开的会话取回历史后，靠它把取历史期间到达的事件补回
+      pushLiveBuffer(liveBufferRef.current, record)
       if (record.sessionId !== liveRef.current.id) return
       setItems((prev) => applyEvent(prev, record.event))
       requestAnimationFrame(scrollToBottom)
@@ -372,16 +385,20 @@ export function AgentSessionPanel() {
       setItems([])
       // 换会话时退出标题编辑，避免把上一个会话的草稿存到新会话上
       setEditingTitle(false)
+      // 连续点开两条：先返回的那份历史不许覆盖后点开的（openSeq 谁新谁算）
+      const mySeq = ++openSeqRef.current
       try {
         const events = await window.ade.agentSession.events(summary.id)
         // 期间用户又点了别的会话：这份历史不再属于当前打开的
-        if (liveRef.current.id !== summary.id) return
+        if (liveRef.current.id !== summary.id || openSeqRef.current !== mySeq) return
+        // 取历史期间订阅里推到的事件补回（未落库的流式增量也在里面），否则会被这份历史整体覆盖掉
+        const merged = replayWithLive(events, takeLiveBuffer(liveBufferRef.current, summary.id))
         let next: TimelineItem[] = []
-        for (const event of events) next = applyEvent(next, event)
+        for (const event of merged) next = applyEvent(next, event)
         setItems(next)
         requestAnimationFrame(scrollToBottom)
       } catch (err) {
-        if (liveRef.current.id === summary.id) setError(errorMessage(err))
+        if (liveRef.current.id === summary.id && openSeqRef.current === mySeq) setError(errorMessage(err))
       }
     },
     [scrollToBottom]
