@@ -76,15 +76,33 @@ function sentencesOf(text: string): string[] {
   return parts.length > 0 ? parts : [text]
 }
 
+const CN_NEGATION_TOKENS = ['不', '无', '没', '未', '别', '勿', '禁', '避', '拒', '忌']
+
+/**
+ * Negations that do not refuse the request itself: "不用担心，加购物车" asks for
+ * the cart, only "没关系" holds a negation token in a softener. "不用带货" stays a
+ * real refusal because the commerce wording follows it directly.
+ */
+const CN_NEGATION_SOFTENER =
+  /^(?:用|必|要)?(?:担心|在意|犹豫|着急|怕|客气|关系|问题|要紧|错|过|妨|忘|所谓|然)/
+
+function cnNegationNegates(sentence: string, at: number): boolean {
+  const token = sentence[at]
+  // 特别 / 区别 / 告别 / 分类 … are not negations.
+  if (token === '别' && /[特区告分性级类个识]/.test(sentence[at - 1] ?? '')) return false
+  return !CN_NEGATION_SOFTENER.test(sentence.slice(at + 1))
+}
+
 /** A refusal earlier in the same sentence. 而是/但是 turns the rest back into a request. */
 function chineseHitIsNegated(sentence: string, at: number): boolean {
   const prefix = sentence.slice(0, at)
-  const negAt = Math.max(
-    prefix.lastIndexOf('不'),
-    prefix.lastIndexOf('无'),
-    prefix.lastIndexOf('没'),
-    prefix.lastIndexOf('未')
-  )
+  let negAt = -1
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    if (!CN_NEGATION_TOKENS.includes(prefix[i])) continue
+    if (!cnNegationNegates(sentence, i)) continue
+    negAt = i
+    break
+  }
   if (negAt < 0) return false
   return !/而是|但是|但要|却要/.test(prefix.slice(negAt))
 }
@@ -102,9 +120,24 @@ function hasUnnegatedKeyword(text: string, keyword: string): boolean {
   return false
 }
 
+const EN_NEGATION = /\b(?:do\s+not|don't|dont|never|without|no|not)\b/gi
+
+/** "don't forget to add product links" / "no worries, add the cart" ask for it. */
+const EN_NEGATION_SOFTENER =
+  /^\s*(?:to\s+)?(?:forget|worry|worries|worried|mind|fret|hesitate|wait|only|problem)\b/i
+
 function englishHitIsNegated(sentence: string, at: number): boolean {
   const prefix = sentence.slice(0, at)
-  const neg = /\b(?:do not|don't|dont|never|without|no|not)\b/i.exec(prefix)
+  const matches = [...prefix.matchAll(EN_NEGATION)]
+  let neg: RegExpExecArray | null = null
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const candidate = matches[i]
+    if (EN_NEGATION_SOFTENER.test(prefix.slice((candidate.index ?? 0) + candidate[0].length))) {
+      continue
+    }
+    neg = candidate
+    break
+  }
   if (!neg || neg.index == null) return false
   return !/\b(?:but|instead|however)\b/i.test(prefix.slice(neg.index))
 }
@@ -144,6 +177,21 @@ export function looksLikeCommerceTemplate(item: {
   if (COMMERCE_CN.some((keyword) => hasUnnegatedKeyword(text, keyword))) return true
   if (hasUnnegatedEnglishCommerce(text)) return true
   return (item.skills ?? []).some((skill) => COMMERCE_SKILLS.has(skill))
+}
+
+/**
+ * One entry for "this task attaches a product or runs a commerce template".
+ * Warm-up downgrades and promotion-plan gating must use the same judgement.
+ */
+export function isProductAttachItem(item: {
+  title: string
+  description?: string | null
+  deliverable?: string | null
+  skills?: string[] | null
+  skuId?: string | null
+}): boolean {
+  if (item.skuId !== null && item.skuId !== undefined) return true
+  return looksLikeCommerceTemplate(item)
 }
 
 function goalPhrase(profile: BusinessProfile): string {

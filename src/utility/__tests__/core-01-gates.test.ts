@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -28,6 +29,10 @@ const SKILLS: SkillMeta[] = ['platform-tiktok', 'category-toy'].map((id) => ({
   stages: ['selling'],
   content: `# ${id}`
 }))
+
+function sha256Of(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
 
 let tempDir = ''
 
@@ -534,7 +539,7 @@ describe('CORE-01 blueprint binding (E05)', () => {
         taskId: publishTask.id,
         kind: 'generated_video',
         filePath: videoA,
-        sha256: 'sha-v1',
+        sha256: sha256Of(videoA),
         versionNo: 1,
         verificationStatus: 'verified',
         durationMs: 1000
@@ -544,7 +549,7 @@ describe('CORE-01 blueprint binding (E05)', () => {
         taskId: publishTask.id,
         kind: 'generated_video',
         filePath: videoB,
-        sha256: 'sha-v2',
+        sha256: sha256Of(videoB),
         versionNo: 2,
         verificationStatus: 'verified',
         durationMs: 1000
@@ -622,7 +627,7 @@ describe('CORE-01 content acceptance (E09)', () => {
         taskId: task.id,
         kind: 'generated_video',
         filePath: emptyPath,
-        sha256: 'empty',
+        sha256: sha256Of(emptyPath),
         verificationStatus: 'verified',
         durationMs: 1000
       })
@@ -633,7 +638,7 @@ describe('CORE-01 content acceptance (E09)', () => {
         taskId: task.id,
         kind: 'generated_video',
         filePath: bodyPath,
-        sha256: 'ph',
+        sha256: sha256Of(bodyPath),
         verificationStatus: 'verified',
         durationMs: 1000,
         metadataJson: JSON.stringify({ placeholderShotIds: ['S02'] })
@@ -644,7 +649,7 @@ describe('CORE-01 content acceptance (E09)', () => {
         projectId: other.id,
         kind: 'generated_video',
         filePath: bodyPath,
-        sha256: 'foreign',
+        sha256: sha256Of(bodyPath),
         verificationStatus: 'verified',
         durationMs: 1000
       })
@@ -655,7 +660,7 @@ describe('CORE-01 content acceptance (E09)', () => {
         taskId: task.id,
         kind: 'generated_video',
         filePath: bodyPath,
-        sha256: 'pending',
+        sha256: sha256Of(bodyPath),
         verificationStatus: 'pending_verification',
         durationMs: 1000
       })
@@ -666,7 +671,7 @@ describe('CORE-01 content acceptance (E09)', () => {
         taskId: task.id,
         kind: 'generated_video',
         filePath: bodyPath,
-        sha256: 'good',
+        sha256: sha256Of(bodyPath),
         verificationStatus: 'verified',
         durationMs: 15000
       })
@@ -681,6 +686,61 @@ describe('CORE-01 content acceptance (E09)', () => {
       store.updateTask({ taskId: task.id, targetArtifactId: good.id })
       const approved = store.reviewTask({ taskId: task.id, decision: 'approve', feedback: '成片可接受' })
       expect(approved.status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('recomputes the file hash when accepting or binding a publish artifact and rejects a swapped file', () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'ade-core01-hash-'))
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({ name: '哈希', category: '玩具' })
+      const task = store.createTask({
+        projectId: project.id,
+        taskType: 'content',
+        title: '待验收成片',
+        agentRole: 'creative'
+      })
+      const clipPath = join(tempDir, 'clip.mp4')
+      writeFileSync(clipPath, 'original-bytes')
+      const clip = store.createAsset({
+        projectId: project.id,
+        taskId: task.id,
+        kind: 'generated_video',
+        filePath: clipPath,
+        sha256: sha256Of(clipPath),
+        verificationStatus: 'verified',
+        durationMs: 15000
+      })
+      expect(deliveryRejectionReason(task, store.getAsset(clip.id)!)).toBeNull()
+
+      store.db.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(task.id)
+      store.updateTask({ taskId: task.id, targetArtifactId: clip.id })
+      writeFileSync(clipPath, 'swapped-bytes')
+      expect(deliveryRejectionReason(task, store.getAsset(clip.id)!)).toMatch(/哈希/)
+      expect(() =>
+        store.reviewTask({ taskId: task.id, decision: 'approve', feedback: '收下' })
+      ).toThrow(/哈希/)
+      expect(store.getTask(task.id)?.status).toBe('review')
+
+      const account = store.createAccountTrack({
+        projectId: project.id,
+        name: '发布号',
+        platform: 'tiktok',
+        accountKind: 'tiktok_marketing',
+        stage: 'selling'
+      })
+      const publishTask = store.createTask({
+        projectId: project.id,
+        accountTrackId: account.id,
+        taskType: 'publish',
+        title: '发布',
+        agentRole: 'channel_tiktok',
+        publishCopy: '文案'
+      })
+      store.updateTask({ taskId: publishTask.id, targetArtifactId: clip.id })
+      expect(() => store.requestPublishApproval(publishTask.id, 'user')).toThrow(/哈希/)
     } finally {
       store.close()
     }

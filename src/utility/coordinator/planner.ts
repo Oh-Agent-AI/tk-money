@@ -27,6 +27,7 @@ import { executionForPlanItem, stampPreviewItems } from '../../shared/execution'
 import {
   adjustPromotionModelItems,
   createPromotionTasks,
+  isProductAttachItem,
   looksLikeCommerceTemplate,
   promotionAcceptanceCriteria,
   promotionAccountItems,
@@ -950,12 +951,6 @@ export async function previewPlanWithRuntime(
     }
     throw err
   }
-}
-
-// 养号阶段的任务标题本身就写着“不挂车”，那是在声明不带车，不能算挂车任务。
-function isProductAttachItem(item: PlanPreviewItem): boolean {
-  if (item.skuId !== null || item.skills.includes('stage-conversion')) return true
-  return /挂车|带货/.test(item.title.replace(/不挂车/g, ''))
 }
 
 function toWarmupTitle(title: string): string {

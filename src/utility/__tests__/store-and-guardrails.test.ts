@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
@@ -6,6 +7,10 @@ import type { SkillMeta, ToolSpec } from '../../shared/contracts'
 import { planTasksFromPrompt } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
+
+function sha256Of(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
 
 const MOCK_TOOLS: Record<string, ToolSpec> = {
   read_metrics: {
@@ -299,7 +304,7 @@ describe('AdeStore, GuardrailEngine & Coordinator Planner', () => {
         taskId: pubTask.id,
         kind: 'generated_video',
         filePath: videoPath,
-        sha256: 'abc123',
+        sha256: sha256Of(videoPath),
         verificationStatus: 'verified',
         durationMs: 15000
       })

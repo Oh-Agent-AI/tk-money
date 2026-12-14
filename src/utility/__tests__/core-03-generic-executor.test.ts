@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,10 @@ import { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 
 const SKILLS: SkillMeta[] = []
+
+function sha256Of(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
 
 let tempDir = ''
 
@@ -499,7 +504,7 @@ describe('CORE-03 explicit execution and generic agent', () => {
         taskId: historical.id,
         kind: 'document',
         filePath: notePath,
-        sha256: 'doc-only',
+        sha256: sha256Of(notePath),
         outputLabel: '文档'
       })
       store.transitionTask({ taskId: historical.id, toStatus: 'review', actor: 'user' })
@@ -520,7 +525,7 @@ describe('CORE-03 explicit execution and generic agent', () => {
         taskId: explicitVideo.id,
         kind: 'document',
         filePath: notePath,
-        sha256: 'doc-only-2',
+        sha256: sha256Of(notePath),
         outputLabel: '文档'
       })
       store.transitionTask({ taskId: explicitVideo.id, toStatus: 'review', actor: 'user' })
@@ -535,7 +540,7 @@ describe('CORE-03 explicit execution and generic agent', () => {
         taskId: explicitVideo.id,
         kind: 'generated_video',
         filePath: clipPath,
-        sha256: 'clip',
+        sha256: sha256Of(clipPath),
         outputLabel: '成片',
         verificationStatus: 'pending_verification',
         durationMs: 1000

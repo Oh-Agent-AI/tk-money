@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -28,6 +29,10 @@ import { createOkrRuntime } from '../okr/service'
 import { getToolSpec } from '../tools/tool-registry'
 
 let tempDir: string
+
+function sha256Of(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+}
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'ade-bot-'))
@@ -918,7 +923,7 @@ describe('workflow loop outcome mapping', () => {
         taskId: a.id,
         kind: 'generated_video',
         filePath: join(tempDir, 'clip.mp4'),
-        sha256: 'abc123',
+        sha256: sha256Of(join(tempDir, 'clip.mp4')),
         verificationStatus: 'verified',
         durationMs: 15000
       })
@@ -1356,7 +1361,7 @@ describe('bot runtime send / act / status / pause', () => {
       taskId: task.id,
       kind: 'generated_video',
       filePath: join(tempDir, 'clip.mp4'),
-      sha256: 'abc123',
+      sha256: sha256Of(join(tempDir, 'clip.mp4')),
       verificationStatus: 'verified',
       durationMs: 15000
     })
@@ -1403,7 +1408,7 @@ describe('bot runtime send / act / status / pause', () => {
       taskId: task.id,
       kind: 'generated_video',
       filePath: join(tempDir, 'clip.mp4'),
-      sha256: 'abc123',
+      sha256: sha256Of(join(tempDir, 'clip.mp4')),
       verificationStatus: 'verified',
       durationMs: 15000
     })
