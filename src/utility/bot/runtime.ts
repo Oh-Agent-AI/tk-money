@@ -39,6 +39,8 @@ import { hasOpenHumanItems } from './task-selection'
 import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
+import { getManagerSettings } from '../db/manager-policy'
+import { createManagerTurnRunner } from './manager-runtime'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
 /**
@@ -64,6 +66,8 @@ export interface BotRuntimeOptions {
   guardrails: GuardrailEngine
   dataDir: string
   getSkills: () => SkillMeta[]
+  /** 技能根目录（默认 ADE_SKILLS_DIR 或 <cwd>/skills）；仅 Manager 回合使用 */
+  skillsDir?: string
   runTask?: BotTaskRunner
   /** 主 Agent 制定计划；默认实现走真实 CLI（可注入以便测试） */
   planAsync?: (projectId: string, text: string, options?: GoalPlanOptions) => Promise<PlanPreview>
@@ -320,6 +324,20 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const remembered = await handleRememberCommand(projectId, text)
     if (remembered) {
       created.push(remembered)
+      return created
+    }
+
+    // 项目显式开启 Manager 后，这条消息改走有界管理回合（SPEC V1.1 §3.3）；
+    // 默认关闭，既有四意图分类路径完全不变。
+    if (getManagerSettings(store, projectId).enabled) {
+      const runner = createManagerTurnRunner({
+        store,
+        dataDir,
+        skillsDir: options.skillsDir,
+        cliRunnerOverride: options.cliRunnerOverride
+      })
+      const { message } = await runner.run({ projectId, text, binding })
+      created.push(message)
       return created
     }
 

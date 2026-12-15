@@ -1,0 +1,253 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { RuntimeBinding } from '../../shared/contracts'
+import { DEFAULT_MANAGER_POLICY, type ManagerTurn } from '../../shared/manager-contracts'
+import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
+import { createBotRuntime } from '../bot/runtime'
+import {
+  getManagerSettings,
+  managerSettingsKey,
+  updateManagerSettings
+} from '../db/manager-policy'
+import { AdeStore } from '../db/store'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { runStructuredCli } from '../runtime/cli-runner'
+import { getToolSpec } from '../tools/tool-registry'
+
+let tempDir: string
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'ade-manager-'))
+})
+
+afterEach(() => {
+  rmSync(tempDir, { recursive: true, force: true })
+})
+
+function setup(): { store: AdeStore; projectId: string } {
+  const store = new AdeStore(':memory:')
+  const project = store.createProject({
+    name: 'Manager 测试项目',
+    category: '解压玩具',
+    budgetDailyUsd: 50,
+    budgetMonthlyUsd: 500
+  })
+  return { store, projectId: project.id }
+}
+
+const BINDING: RuntimeBinding = {
+  agentRole: 'coordinator',
+  runtimeId: 'cli_codex',
+  modelOverride: null,
+  mediaRuntimeId: null,
+  enableAiMediaGen: false,
+  scope: 'project',
+  updatedAt: new Date().toISOString()
+}
+
+/** 按顺序返回模型回合；用完后退回最后一条 */
+function cliSequence(turns: ManagerTurn[]): typeof runStructuredCli {
+  let index = 0
+  return (async () => {
+    const turn = turns[Math.min(index, turns.length - 1)]
+    index += 1
+    return { data: turn, modelUsed: 'test-model' }
+  }) as unknown as typeof runStructuredCli
+}
+
+function dispatchTurn(taskId: string, reply: string): ManagerTurn {
+  return {
+    reply,
+    actions: [
+      {
+        actionId: 'a1',
+        targetRef: taskId,
+        expectedVersion: 0,
+        reason: '推进调研',
+        action: { kind: 'dispatch_task', payload: { taskId } }
+      }
+    ]
+  }
+}
+
+describe('Manager 项目级设置', () => {
+  it('未配置时默认关闭且策略全关（最小权限）', () => {
+    const { store, projectId } = setup()
+    const settings = getManagerSettings(store, projectId)
+    expect(settings.enabled).toBe(false)
+    expect(settings.policy).toEqual(DEFAULT_MANAGER_POLICY)
+  })
+
+  it('更新后持久化并把非法上限归一化为最严格取值', () => {
+    const { store, projectId } = setup()
+    const next = updateManagerSettings(store, projectId, {
+      enabled: true,
+      policy: {
+        autoDispatchApprovedTasks: true,
+        maxRecoveryAttempts: -3,
+        maxAdditionalTasks: 2.7
+      }
+    })
+    expect(next.enabled).toBe(true)
+    expect(next.policy.autoDispatchApprovedTasks).toBe(true)
+    expect(next.policy.maxRecoveryAttempts).toBe(0)
+    expect(next.policy.maxAdditionalTasks).toBe(2)
+    expect(getManagerSettings(store, projectId)).toEqual(next)
+  })
+
+  it('存储内容损坏时退回最小权限，绝不放宽', () => {
+    const { store, projectId } = setup()
+    store.db
+      .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .run(managerSettingsKey(projectId), '{这不是合法 JSON', new Date().toISOString())
+    const settings = getManagerSettings(store, projectId)
+    expect(settings.enabled).toBe(false)
+    expect(settings.policy.autoDispatchApprovedTasks).toBe(false)
+    expect(settings.policy.maxAdditionalTasks).toBe(0)
+  })
+
+  it('项目不存在时拒绝写入设置', () => {
+    const { store } = setup()
+    expect(() => updateManagerSettings(store, 'no-such-project', { enabled: true })).toThrow()
+  })
+})
+
+describe('Manager 提示词装配', () => {
+  it('包含平台规则、经营上下文、管理技能与工具预取回执', () => {
+    const { store, projectId } = setup()
+    const bundle = buildManagerPrompt({
+      store,
+      projectId,
+      text: '最近推广效果不好，帮我分析一下原因'
+    })
+    expect(bundle.prompt).toContain('【平台规则')
+    expect(bundle.prompt).toContain('【经营上下文与工具结果')
+    expect(bundle.prompt).toContain('【管理技能')
+    expect(bundle.skillTraces.length).toBe(4)
+    expect(bundle.toolReceipts.length).toBe(3)
+  })
+})
+
+describe('Manager 回合运行器', () => {
+  it('默认策略下预授权动作被拒绝，任务状态不变', async () => {
+    const { store, projectId } = setup()
+    const task = store.createTask({
+      projectId,
+      taskType: 'general',
+      agentRole: 'research',
+      title: '调研任务'
+    })
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: cliSequence([
+        {
+          ...dispatchTurn(task.id, '我先看了数据，建议先停掉低效渠道。'),
+          questions: ['是否确认停止该渠道？']
+        },
+        { reply: '我先等你确认。' }
+      ])
+    })
+    const { result, message } = await runner.run({ projectId, text: '分析一下', binding: BINDING })
+
+    // reply 取最近一次非空模型回复；第一步的结论仍在 steps 里可追溯
+    expect(result.reply).toContain('我先等你确认')
+    expect(result.steps[0].turn.reply).toContain('建议先停掉低效渠道')
+    expect(result.receipts).toHaveLength(1)
+    expect(result.receipts[0].status).toBe('rejected')
+    expect(result.receipts[0].reason).toContain('autoDispatchApprovedTasks')
+    expect(store.getTask(task.id)?.status).toBe('todo')
+    expect(message.text).toContain('需要你确认')
+    expect(message.text).toContain('是否确认停止该渠道？')
+  })
+
+  it('授权通过后动作只登记提案并返回待确认回执，不改任务状态', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, {
+      enabled: true,
+      policy: { autoDispatchApprovedTasks: true }
+    })
+    const task = store.createTask({
+      projectId,
+      taskType: 'general',
+      agentRole: 'research',
+      title: '调研任务'
+    })
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: cliSequence([
+        dispatchTurn(task.id, '已按授权派发。'),
+        { reply: '提案已登记，等你确认。' }
+      ])
+    })
+    const { result } = await runner.run({ projectId, text: '继续推进', binding: BINDING })
+
+    expect(result.receipts).toHaveLength(1)
+    expect(result.receipts[0].status).toBe('approval_required')
+    expect(result.receipts[0].reason).toContain('执行器尚未接入')
+    expect(store.getTask(task.id)?.status).toBe('todo')
+  })
+
+  it('同一回合内重复提交的 actionId 只生效一次，其余按重复拒绝', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, {
+      enabled: true,
+      policy: { autoDispatchApprovedTasks: true }
+    })
+    const task = store.createTask({
+      projectId,
+      taskType: 'general',
+      agentRole: 'research',
+      title: '调研任务'
+    })
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: cliSequence([dispatchTurn(task.id, '派发')])
+    })
+    const { result } = await runner.run({ projectId, text: '继续推进', binding: BINDING })
+
+    expect(result.receipts.length).toBeGreaterThan(1)
+    expect(result.receipts[0].status).toBe('approval_required')
+    for (const receipt of result.receipts.slice(1)) {
+      expect(receipt.status).toBe('rejected')
+      expect(receipt.reason).toContain('duplicate:')
+    }
+    expect(store.getTask(task.id)?.status).toBe('todo')
+  })
+})
+
+describe('对话入口接线', () => {
+  it('关闭时保持既有四意图路径，开启后改走 Manager 回合', async () => {
+    const { store, projectId } = setup()
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+
+    const interpret = vi.fn(async () => ({
+      intent: 'chat' as const,
+      reply: '旧路径回复',
+      goalText: null,
+      control: null,
+      modelUsed: null
+    }))
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: tempDir,
+      getSkills: () => [],
+      interpretConversation: interpret,
+      cliRunnerOverride: cliSequence([{ reply: 'Manager 回复' }])
+    })
+
+    const legacy = await bot.send(projectId, '你好')
+    expect(interpret).toHaveBeenCalledTimes(1)
+    expect(legacy[legacy.length - 1].text).toBe('旧路径回复')
+
+    updateManagerSettings(store, projectId, { enabled: true })
+    const managed = await bot.send(projectId, '分析一下推广效果')
+    expect(interpret).toHaveBeenCalledTimes(1)
+    expect(managed[managed.length - 1].text).toContain('Manager 回复')
+  })
+})
