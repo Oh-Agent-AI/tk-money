@@ -15,6 +15,9 @@ import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
+import { managerTaskStateVersion } from '../bot/manager-versions'
+import { isManagerActionRecorded, readManagerActionUsage } from '../db/manager-state'
+import { getManagerEvent } from '../db/manager-events'
 
 let tempDir: string
 
@@ -57,14 +60,14 @@ function cliSequence(turns: ManagerTurn[]): typeof runStructuredCli {
   }) as unknown as typeof runStructuredCli
 }
 
-function dispatchTurn(taskId: string, reply: string): ManagerTurn {
+function dispatchTurn(taskId: string, reply: string, expectedVersion: number): ManagerTurn {
   return {
     reply,
     actions: [
       {
         actionId: 'a1',
         targetRef: taskId,
-        expectedVersion: 0,
+        expectedVersion,
         reason: '推进调研',
         action: { kind: 'dispatch_task', payload: { taskId } }
       }
@@ -144,7 +147,7 @@ describe('Manager 回合运行器', () => {
       dataDir: tempDir,
       cliRunnerOverride: cliSequence([
         {
-          ...dispatchTurn(task.id, '我先看了数据，建议先停掉低效渠道。'),
+          ...dispatchTurn(task.id, '我先看了数据，建议先停掉低效渠道。', managerTaskStateVersion(task)),
           questions: ['是否确认停止该渠道？']
         },
         { reply: '我先等你确认。' }
@@ -163,7 +166,7 @@ describe('Manager 回合运行器', () => {
     expect(message.text).toContain('是否确认停止该渠道？')
   })
 
-  it('授权通过后动作只登记提案并返回待确认回执，不改任务状态', async () => {
+  it('授权通过后执行器真实派发，跨回合相同 actionId 不会重复派发', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, {
       enabled: true,
@@ -175,20 +178,36 @@ describe('Manager 回合运行器', () => {
       agentRole: 'research',
       title: '调研任务'
     })
+    store.savePlanConfirmation('plan_dispatch_test', projectId, [task.id])
+    let starts = 0
     const runner = createManagerTurnRunner({
       store,
       dataDir: tempDir,
+      startWorkflow: () => {
+        starts += 1
+      },
       cliRunnerOverride: cliSequence([
-        dispatchTurn(task.id, '已按授权派发。'),
-        { reply: '提案已登记，等你确认。' }
+        dispatchTurn(task.id, '已按授权派发。', managerTaskStateVersion(task)),
+        { reply: '派发完成。' },
+        dispatchTurn(task.id, '再次派发。', managerTaskStateVersion(task)),
+        { reply: '派发完成。' }
       ])
     })
     const { result } = await runner.run({ projectId, text: '继续推进', binding: BINDING })
 
     expect(result.receipts).toHaveLength(1)
-    expect(result.receipts[0].status).toBe('approval_required')
-    expect(result.receipts[0].reason).toContain('执行器尚未接入')
+    expect(result.receipts[0].status).toBe('applied')
+    expect(result.receipts[0].reason).toContain('已提交给执行循环')
+    expect(starts).toBe(1)
+    expect(isManagerActionRecorded(store, projectId, 'a1')).toBe(true)
     expect(store.getTask(task.id)?.status).toBe('todo')
+
+    // 新回合重复提交同一个 actionId：命中跨回合幂等账本，不再调用执行循环
+    const second = await runner.run({ projectId, text: '继续推进', binding: BINDING })
+    expect(second.result.receipts).toHaveLength(1)
+    expect(second.result.receipts[0].status).toBe('rejected')
+    expect(second.result.receipts[0].reason).toContain('duplicate:')
+    expect(starts).toBe(1)
   })
 
   it('同一回合内重复提交的 actionId 只生效一次，其余按重复拒绝', async () => {
@@ -203,19 +222,32 @@ describe('Manager 回合运行器', () => {
       agentRole: 'research',
       title: '调研任务'
     })
+    store.savePlanConfirmation('plan_dispatch_duplicate', projectId, [task.id])
+    const version = managerTaskStateVersion(task)
+    const action = dispatchTurn(task.id, '派发', version).actions![0]
+    let starts = 0
     const runner = createManagerTurnRunner({
       store,
       dataDir: tempDir,
-      cliRunnerOverride: cliSequence([dispatchTurn(task.id, '派发')])
+      startWorkflow: () => {
+        starts += 1
+      },
+      cliRunnerOverride: cliSequence([
+        { reply: '派发', actions: [action, action] },
+        { reply: '完成' }
+      ])
     })
     const { result } = await runner.run({ projectId, text: '继续推进', binding: BINDING })
 
-    expect(result.receipts.length).toBeGreaterThan(1)
-    expect(result.receipts[0].status).toBe('approval_required')
-    for (const receipt of result.receipts.slice(1)) {
-      expect(receipt.status).toBe('rejected')
-      expect(receipt.reason).toContain('duplicate:')
-    }
+    expect(result.receipts).toHaveLength(2)
+    expect(result.receipts[0].status).toBe('applied')
+    expect(result.receipts[1].status).toBe('rejected')
+    expect(result.receipts[1].reason).toContain('duplicate:')
+    expect(starts).toBe(1)
+    expect(readManagerActionUsage(store, projectId)).toEqual({
+      recoveryAttemptsUsed: 0,
+      additionalTasksUsed: 0
+    })
     expect(store.getTask(task.id)?.status).toBe('todo')
   })
 })
@@ -249,5 +281,9 @@ describe('对话入口接线', () => {
     const managed = await bot.send(projectId, '分析一下推广效果')
     expect(interpret).toHaveBeenCalledTimes(1)
     expect(managed[managed.length - 1].text).toContain('Manager 回复')
+    expect(getManagerEvent(store, `ceo_request:${managed[0].id}`)).toMatchObject({
+      type: 'ceo_request',
+      status: 'processed'
+    })
   })
 })

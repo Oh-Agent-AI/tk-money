@@ -148,7 +148,9 @@ const ManagerKeyResultProposalSchema = z
 const ObjectiveProposalSchema = z
   .object({
     title: z.string().min(1),
-    cycleDays: z.number()
+    cycleDays: z.number(),
+    needsConfirmation: z.boolean().optional(),
+    confirmationPrompt: z.string().nullable().optional()
   })
   .strict()
 
@@ -323,6 +325,27 @@ export const ManagerActionProposalSchema: z.ZodType<ManagerActionProposal> = z.o
   action: ManagerActionSchema
 })
 
+/**
+ * 模型原始回合输出：claims 先按 unknown[] 接收，再逐条校验成 ManagerNumberClaim。
+ *
+ * 真实 Runtime 会把数字写成 "1200 元" 之类的描述字符串；这类单条数字声明应被逐条拒绝并
+ * 标注，不能因为 claims[0].value 不是 number 就把整条回复（包括合法的 reply/actions）丢掉。
+ * 动作与回复结构仍然严格校验。
+ */
+export interface ManagerTurnWire {
+  reply: string | null
+  actions?: ManagerActionProposal[]
+  questions?: string[]
+  claims?: unknown[]
+}
+
+export const ManagerTurnWireSchema: z.ZodType<ManagerTurnWire> = z.object({
+  reply: z.string().nullable(),
+  actions: z.array(ManagerActionProposalSchema).optional(),
+  questions: z.array(z.string()).optional(),
+  claims: z.array(z.unknown()).optional()
+})
+
 /** 一次管理回合的模型输出 Schema；reply 必须显式给（可为 null） */
 export const ManagerTurnSchema: z.ZodType<ManagerTurn> = z.object({
   reply: z.string().nullable(),
@@ -330,6 +353,32 @@ export const ManagerTurnSchema: z.ZodType<ManagerTurn> = z.object({
   questions: z.array(z.string()).optional(),
   claims: z.array(ManagerNumberClaimSchema).optional()
 })
+
+/** 把模型给的单条 claim 归一成可交给 validateNumberClaim 的形式；形状不对的也会转成一条待拒绝声明。 */
+function normalizeRawNumberClaim(raw: unknown): ManagerNumberClaim {
+  const strict = ManagerNumberClaimSchema.safeParse(raw)
+  if (strict.success) return strict.data
+  const record = isRecord(raw) ? raw : {}
+  const rawValue = record.value
+  const value =
+    typeof rawValue === 'number'
+      ? rawValue
+      : typeof rawValue === 'string' && rawValue.trim() !== ''
+        ? Number(rawValue)
+        : Number.NaN
+  return {
+    kind: (typeof record.kind === 'string' ? record.kind : 'observed') as ManagerNumberClaim['kind'],
+    label: typeof record.label === 'string' ? record.label : '',
+    value,
+    ...(typeof record.unit === 'string' ? { unit: record.unit } : {}),
+    ...(typeof record.sourceRef === 'string' ? { sourceRef: record.sourceRef } : {}),
+    ...(typeof record.formula === 'string' ? { formula: record.formula } : {}),
+    ...(typeof record.basis === 'string' ? { basis: record.basis } : {}),
+    ...(typeof record.pendingConfirmation === 'boolean'
+      ? { pendingConfirmation: record.pendingConfirmation }
+      : {})
+  }
+}
 
 // ==================== 解析结果与错误映射 ====================
 
@@ -420,7 +469,7 @@ export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn
       }
     }
   }
-  const parsed = ManagerTurnSchema.safeParse(input)
+  const parsed = ManagerTurnWireSchema.safeParse(input)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
     const path = issue?.path ?? []
@@ -435,7 +484,17 @@ export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn
       reason: '管理回合输出不符合契约：' + formatZodIssue(parsed.error)
     }
   }
-  return { ok: true, value: parsed.data }
+  const wire = parsed.data
+  const claims = wire.claims === undefined ? undefined : wire.claims.map(normalizeRawNumberClaim)
+  return {
+    ok: true,
+    value: {
+      reply: wire.reply,
+      ...(wire.actions !== undefined ? { actions: wire.actions } : {}),
+      ...(wire.questions !== undefined ? { questions: wire.questions } : {}),
+      ...(claims !== undefined ? { claims } : {})
+    }
+  }
 }
 
 // ==================== 宿主绑定 ====================
@@ -473,15 +532,15 @@ export interface ManagerActionHost {
   authorize(envelope: ManagerActionEnvelope): ManagerAuthorizationDecision
   /** 读取 targetRef 所属项目 id；不存在返回 null */
   resolveTargetProjectId(targetRef: string, action: ManagerAction): string | null
-  /** 读取宿主注入的当前状态版本；不存在/无法读取返回 null（本轮不实现版本存储） */
+  /** 读取宿主注入的当前状态版本；不存在/无法读取返回 null（任务用状态摘要，计划用持久版本计数） */
   resolveCurrentVersion(targetRef: string, action: ManagerAction): number | null
-  /** actionId 是否已受理过（幂等账本由调用方维护，本轮不落库） */
+  /** actionId 是否已成功应用过（跨回合幂等账本由宿主落库，见 db/manager-state.ts） */
   isActionRecorded(actionId: string): boolean
   /** 依赖是否已完成；缺省按 isActionRecorded 判断 */
   isDependencySatisfied?(actionId: string): boolean
   /** 业务执行器；未注入时返回 CAPABILITY_UNAVAILABLE */
   executor?: ManagerActionExecutor
-  /** 动作成功应用后的幂等记账回调（由调用方写入持久化账本） */
+  /** 动作成功应用后的幂等记账回调（生产宿主写入 manager_action_ledger，并与业务副作用同事务） */
   recordAction?(actionId: string, envelope: ManagerActionEnvelope, receipt: ManagerActionReceipt): void
 }
 
@@ -565,7 +624,7 @@ export function validateManagerActionForHost(
     }
   }
 
-  // 版本比对：版本来源由调用方注入，本包不实现版本存储
+  // 版本比对：版本来源由调用方注入（生产宿主见 manager-executor.ts）
   const currentVersion = host.resolveCurrentVersion(envelope.targetRef, envelope.action)
   if (currentVersion === null) {
     return {

@@ -465,6 +465,35 @@ describe('数字声明五类校验', () => {
       expect(warning).toContain('已拒绝不合规数字声明')
     }
   })
+
+  it('真实 Runtime 把 claim.value 写成描述字符串时，只拒绝该条声明，不丢掉整条回复', async () => {
+    const callModel: ManagerCallModel = () => ({
+      output: {
+        reply: '项目目前没有数据，无法确认经营状态。',
+        claims: [
+          { kind: 'observed', label: '描述型数字', value: '0 个账号，无指标', sourceRef: 'ctx' },
+          { kind: 'observed', label: '数字字符串', value: '1200', sourceRef: 'ctx' }
+        ]
+      },
+      costUsd: null
+    })
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '汇报进展',
+      callModel,
+      tools: createTools([]),
+      budget: makeBudget()
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
+    expect(result.reply).toContain('没有数据')
+    expect(result.claims.map((claim) => claim.label)).toEqual(['数字字符串'])
+    expect(result.claims[0].value).toBe(1200)
+    expect(result.rejectedClaims).toHaveLength(1)
+    expect(result.rejectedClaims[0].claim.label).toBe('描述型数字')
+    expect(result.warnings.some((warning) => warning.includes('已拒绝不合规数字声明'))).toBe(true)
+  })
 })
 
 describe('回合错误与边界', () => {

@@ -24,6 +24,7 @@ import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
+import { savePlanTaskKeys } from '../db/manager-state'
 import { usesEcommerceBaseline } from '../business/profile'
 import { isExecutorSupported } from '../executor/task-executor'
 import {
@@ -267,7 +268,7 @@ function filterSkills(candidates: Array<string | null>, availableIds: Set<string
   return matched.length > 0 ? matched : deduped
 }
 
-function planAcceptanceCriteria(item: PlanPreviewItem, execution: TaskExecution, warmup: boolean): string[] {
+export function planAcceptanceCriteria(item: PlanPreviewItem, execution: TaskExecution, warmup: boolean): string[] {
   if (item.taskType === 'publish') return promotionAcceptanceCriteria('publish')
   if (execution.executorId === 'video_research') return defaultAcceptanceCriteriaFor('research', warmup)
   if (execution.executorId === 'video_replication') return defaultAcceptanceCriteriaFor('content', warmup)
@@ -1878,6 +1879,11 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       input.previewToken,
       input.projectId,
       createdTasks.map((t) => t.id)
+    )
+    savePlanTaskKeys(
+      store,
+      input.previewToken,
+      [...createdByKey.entries()].map(([taskKey, task]) => ({ taskKey, taskId: task.id }))
     )
 
     const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)

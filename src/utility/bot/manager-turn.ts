@@ -7,7 +7,7 @@
  * - 费用未知（costUsd 为 null 或省略）时保持未知，不得按 0 处理，也不参与「预算已用完」判断。
  * - 预算耗尽不得丢弃整个回合：返回已得结论 + 未完成问题 + 继续建议。
  * - 输出中的数字声明逐条用 validateNumberClaim() 校验；不合规的拒绝并明确标注。
- * - 回合内跨动作累计恢复/新增任务次数；跨回合持久化是待办，由调用方在宿主层累计。
+ * - 回合内跨动作累计恢复/新增任务次数；真实接线用 authorizationContext 读宿主持久账本。
  */
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
@@ -27,7 +27,11 @@ import {
 } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
 import { bindManagerActionProposal, parseManagerTurn } from './manager-actions'
-import { authorizeManagerAction, resolveManagerPolicy } from './manager-policy'
+import {
+  authorizeManagerAction,
+  resolveManagerPolicy,
+  type ManagerAuthorizationContext
+} from './manager-policy'
 
 // ==================== 注入接口 ====================
 
@@ -130,6 +134,11 @@ export interface RunManagerTurnInput {
   budget?: ManagerTurnBudget
   /** 时钟注入：毫秒时间戳或返回时间戳的函数；默认 Date.now */
   now?: number | (() => number)
+  /**
+   * 宿主授权上下文（跨回合用量、受保护操作等）。不传时沿用本回合内的累计计数，
+   * 仅适合纯循环单测；真实接线必须传入持久账本上下文。
+   */
+  authorizationContext?: (envelope: ManagerActionEnvelope) => ManagerAuthorizationContext
 }
 
 // ==================== 辅助 ====================
@@ -246,7 +255,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
   }
 
   const policy = input.policy ?? resolveManagerPolicy(input.store, input.projectId)
-  // 本回合内已用掉的自动恢复/新增任务次数（跨回合持久化是待办）
+  // 本回合内已用掉的自动恢复/新增任务次数（未注入 authorizationContext 时的兜底计数）
   let recoveryAttemptsUsed = 0
   let additionalTasksUsed = 0
 
@@ -366,9 +375,11 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       }
 
       const envelope = bindManagerActionProposal(input.projectId, actions[index])
+      const hostContext = input.authorizationContext?.(envelope) ?? {}
       const decision = authorizeManagerAction(policy, envelope, {
-        recoveryAttemptsUsed,
-        additionalTasksUsed
+        ...hostContext,
+        recoveryAttemptsUsed: hostContext.recoveryAttemptsUsed ?? recoveryAttemptsUsed,
+        additionalTasksUsed: hostContext.additionalTasksUsed ?? additionalTasksUsed
       })
       if (!decision.allowed) {
         const receipt: ManagerActionReceipt =

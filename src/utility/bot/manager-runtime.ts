@@ -4,10 +4,10 @@
  * 只做接线，不改 planner：把已完成的管理上下文、只读工具、管理技能与授权策略
  * 接进对话回合，由 runManagerTurn 跑有界 Agent Loop。
  *
- * 当前边界（如实标注，不要当成已实现）：
- * - 管理动作执行器尚未接入：所有动作只登记提案并返回待确认回执，
- *   不会修改任何任务、目标或预算状态（WP-E 的联合提案与确认事务已就绪，但还没有执行器调用它）。
- * - 只读工具由宿主确定性预取（get_project_state / query_metrics / search_resources）；
+ * 当前边界：
+ * - 管理动作由 manager-executor 真实执行：预授权动作按 ManagerPolicy 落库并写幂等账本，
+ *   propose_plan 会生成可确认的计划卡片；受保护操作始终需要 CEO。
+ * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
 import { randomUUID } from 'node:crypto'
@@ -16,8 +16,6 @@ import { join } from 'node:path'
 import type { BotMessage, RuntimeBinding, SkillMeta } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
-  MANAGER_ERROR_CODES,
-  type ManagerActionKind,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
@@ -35,7 +33,11 @@ import {
   type GetProjectStateResult,
   type ManagementToolReceipt
 } from './management-tools'
-import { ManagerTurnSchema } from './manager-actions'
+import { ManagerTurnWireSchema } from './manager-actions'
+import {
+  buildManagerAuthorizationContext,
+  createManagerActionTool
+} from './manager-executor'
 import {
   runManagerTurn,
   type ManagerCallModel,
@@ -60,6 +62,10 @@ export interface ManagerRuntimeOptions {
   cliRunnerOverride?: typeof runStructuredCli
   timeoutMs?: number
   budget?: ManagerTurnBudget
+  /** BotRuntime 的执行循环触发器（post-commit 调起 startWorkflow） */
+  startWorkflow?: (projectId: string) => void
+  /** 恢复类动作成功后清除该任务的连续失败计数 */
+  resetTaskFailures?: (taskId: string) => void
 }
 
 const MANAGER_TIMEOUT_MS = 60_000
@@ -72,7 +78,24 @@ const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
     reply: { type: ['string', 'null'] },
     actions: { type: 'array', items: { type: 'object' } },
     questions: { type: 'array', items: { type: 'string' } },
-    claims: { type: 'array', items: { type: 'object' } }
+    claims: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['kind', 'label', 'value'],
+        properties: {
+          kind: { type: 'string', enum: ['observed', 'derived', 'estimated', 'assumption', 'target'] },
+          label: { type: 'string' },
+          value: { type: 'number' },
+          unit: { type: 'string' },
+          sourceRef: { type: 'string' },
+          formula: { type: 'string' },
+          basis: { type: 'string' },
+          pendingConfirmation: { type: 'boolean' }
+        }
+      }
+    }
   }
 }
 
@@ -88,8 +111,24 @@ const OUTPUT_CONTRACT = [
   '{ "reply": string | null, "actions"?: [...], "questions"?: string[], "claims"?: [...] }',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory',
-  '- claims 每项：{ kind, label, value, unit?, sourceRef?, formula?, basis?, pendingConfirmation? }，kind 只能是 observed | derived | estimated | assumption | target',
+  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
+  '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
+  '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
+  '- claims 每项：{ kind, label, value:number, unit?, sourceRef?, formula?, basis?, pendingConfirmation? }；value 必须是 JSON number（如 1200 或 0.25），不能写成带单位的描述字符串；kind 只能是 observed | derived | estimated | assumption | target',
   '- 不需要动作时不要硬造 actions；需要 CEO 补充信息时写进 questions。'
+].join('\n')
+
+const ACTION_PAYLOAD_GUIDE = [
+  '【动作 payload 字段（宿主按此严格校验）】',
+  '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }',
+  '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName: string|null, accountStage: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, executorSupported: boolean, execution?, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
+  '  metric = { kind: "platform_metric"|"cost_per_output"|"publish_count"|"task_completion_rate"|"guardrail_blocks", field?: "followers"|"views"|"completion_rate"|"clicks"|"organic_gmv_usd"|"paid_gmv_usd"|"ad_spend_usd", aggregate?: "latest"|"avg"|"daily_avg"|"roas", accountTrackId?, skuId?, agentRole?, taskType?, scale?, baselineUnknown? }；contributesTo 每项 = { kind: "existing_kr", id } 或 { kind: "proposed_kr", key }；execution 可省略，宿主会按角色能力生成',
+  '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }',
+  '- dispatch_task: { taskId }',
+  '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
+  '- resolve_blocker: { taskId, strategy: "retry"|"replan"|"escalate" }',
+  '- request_approval: { subject, detail }',
+  '- propose_memory: { content, rationale }'
 ].join('\n')
 
 function renderSkillsSection(skills: SkillMeta[]): string {
@@ -175,7 +214,8 @@ export function buildManagerPrompt(input: {
     `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}`,
     `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
     `【CEO 这条消息】${input.text}`,
-    OUTPUT_CONTRACT
+    OUTPUT_CONTRACT,
+    ACTION_PAYLOAD_GUIDE
   ].join('\n\n')
 
   return { prompt, skillTraces, toolReceipts: receipts }
@@ -206,44 +246,6 @@ function renderTurnMessage(result: ManagerTurnResult): string {
     lines.push('', `【回合中止】${result.error.code}：${result.error.reason}`)
   }
   return lines.join('\n')
-}
-
-const ALL_ACTION_KINDS: readonly ManagerActionKind[] = [
-  'propose_plan',
-  'propose_plan_patch',
-  'dispatch_task',
-  'review_delivery',
-  'resolve_blocker',
-  'request_approval',
-  'propose_memory'
-]
-
-/**
- * 管理动作执行器尚未接入：所有动作只登记提案并返回待确认回执。
- * 这是如实反映当前实现边界，不是策略判定。
- */
-function createProposalOnlyTool(): ManagerTurnTool {
-  const seen = new Set<string>()
-  return {
-    kinds: ALL_ACTION_KINDS,
-    label: '管理动作（当前仅登记提案）',
-    description: '宿主尚未接入动作执行器：所有动作只会登记为提案并返回待确认回执',
-    execute: (envelope) => {
-      if (seen.has(envelope.actionId)) {
-        return {
-          actionId: envelope.actionId,
-          status: 'rejected',
-          reason: `duplicate: 同一回合内重复提交的动作（${MANAGER_ERROR_CODES.ACTION_DUPLICATE}）`
-        }
-      }
-      seen.add(envelope.actionId)
-      return {
-        actionId: envelope.actionId,
-        status: 'approval_required',
-        reason: '管理动作执行器尚未接入：提案已记录，等待 CEO 确认'
-      }
-    }
-  }
 }
 
 export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
@@ -286,7 +288,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           runtimeId,
           prompt,
           jsonSchema: MANAGER_TURN_JSON_SCHEMA,
-          zodSchema: ManagerTurnSchema,
+          zodSchema: ManagerTurnWireSchema,
           workDir,
           modelOverride: input.binding.modelOverride,
           logPath: join(workDir, 'run.log'),
@@ -301,9 +303,20 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         projectId: input.projectId,
         text: input.text,
         callModel,
-        tools: [createProposalOnlyTool()],
+        tools: [
+          createManagerActionTool({
+            store: options.store,
+            projectId: input.projectId,
+            policy: settings.policy,
+            text: input.text,
+            startWorkflow: options.startWorkflow,
+            resetTaskFailures: options.resetTaskFailures
+          })
+        ],
         policy: settings.policy,
-        budget: options.budget
+        budget: options.budget,
+        authorizationContext: (envelope) =>
+          buildManagerAuthorizationContext(options.store, input.projectId, envelope)
       })
 
       const message = appendBotMessage(options.store, {

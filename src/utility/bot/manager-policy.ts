@@ -3,8 +3,8 @@
  *
  * 约定：
  * - 未配置时默认全部关闭（DEFAULT_MANAGER_POLICY），Manager 退回「只提案」模式（最小权限）。
- * - 持久化是待办：本轮不读写数据库，不改任何表；resolveManagerPolicy 只接受可选的
- *   override 参数，项目级策略表的读取/写入留给后续迁移。
+ * - 项目级设置的持久化在 db/manager-policy.ts（app_settings）；本模块只做纯策略判定，
+ *   resolveManagerPolicy 的 override 仅用于显式单测/宿主注入，不是已持久化授权来源。
  * - 对外发布、实际扣费、预算变更、主要经营目标变更永远不得被自动/预授权：
  *   宿主通过 ManagerAuthorizationContext.protectedOperations 标注实际动作效果后，
  *   无论档位与开关如何都拒绝。
@@ -76,7 +76,7 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
 /**
  * 解析项目的 Manager 授权策略。
  *
- * 持久化是待办：当前不读库、不写库。项目不存在或 projectId 为空时忽略任何 override，
+ * 本函数不读写数据库。项目不存在或 projectId 为空时忽略任何 override，
  * 固定返回默认最小权限；项目存在时返回默认值合并显式 override。
  * 调用方不得把 override 当作已持久化的授权来源。
  */

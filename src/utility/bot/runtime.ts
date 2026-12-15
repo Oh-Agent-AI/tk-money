@@ -40,6 +40,17 @@ import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { getManagerSettings } from '../db/manager-policy'
+import {
+  enqueueManagerEvent,
+  markManagerEventsProcessed,
+  markManagerEventsProcessing,
+  resetManagerEventsToPending
+} from '../db/manager-events'
+import {
+  createManagerEventDispatcher,
+  ManagerTurnGate,
+  type ManagerEventDrainResult
+} from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
@@ -98,6 +109,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       ))
 
   const workflows = new Map<string, ProjectWorkflowState>()
+  const managerTurnGate = new ManagerTurnGate()
 
   const okrPostMessage: OkrPostMessage = (input) =>
     appendBotMessage(store, {
@@ -173,6 +185,69 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         const errMsg = err instanceof Error ? err.message : String(err)
         appendBotText(store, projectId, `执行循环异常终止：${errMsg}`)
       })
+      .finally(() => {
+        try {
+          if (!getManagerSettings(store, projectId).enabled) return
+        } catch {
+          // store 可能已随测试/进程退出关闭；静默结束，不让事件唤醒泄漏成未处理拒绝。
+          return
+        }
+        void processManagerEvents(projectId).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.error(`[manager] 事件唤醒失败：${msg}`)
+        })
+      })
+  }
+
+  const managerEventDispatcher = createManagerEventDispatcher({
+    store,
+    gate: managerTurnGate,
+    runTurn: async ({ projectId: targetProjectId, text: eventText }) => {
+      const binding = store.getRuntimeBinding('coordinator', targetProjectId)
+      if (!isBrainCliRuntime(binding.runtimeId)) {
+        throw new Error('Manager 事件唤醒需要可用的主 Agent 绑定')
+      }
+      const runner = createManagerTurnRunner({
+        store,
+        dataDir,
+        skillsDir: options.skillsDir,
+        cliRunnerOverride: options.cliRunnerOverride,
+        startWorkflow,
+        resetTaskFailures: (taskId) => {
+          ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
+        }
+      })
+      return runner.run({ projectId: targetProjectId, text: eventText, binding })
+    }
+  })
+
+  async function processManagerEvents(
+    projectId: string,
+    drainOptions?: { force?: boolean; nowMs?: number }
+  ): Promise<ManagerEventDrainResult> {
+    if (!store.getProject(projectId)) {
+      return { status: 'empty', eventIds: [], remainingPending: 0, error: '项目不存在' }
+    }
+    if (!getManagerSettings(store, projectId).enabled) {
+      return { status: 'empty', eventIds: [], remainingPending: 0, error: 'Manager 未开启' }
+    }
+    return managerEventDispatcher.drain(projectId, drainOptions)
+  }
+
+  async function processManagerEventsForAllProjects(): Promise<
+    Array<{ projectId: string; result: ManagerEventDrainResult }>
+  > {
+    const results: Array<{ projectId: string; result: ManagerEventDrainResult }> = []
+    for (const project of store.listProjects()) {
+      if (!getManagerSettings(store, project.id).enabled) continue
+      try {
+        results.push({ projectId: project.id, result: await processManagerEvents(project.id) })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.error(`[manager] 项目 ${project.id} 事件检查失败：${msg}`)
+      }
+    }
+    return results
   }
 
   function postPlanMessage(
@@ -331,15 +406,39 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     // 项目显式开启 Manager 后，这条消息改走有界管理回合（SPEC V1.1 §3.3）；
     // 默认关闭，既有四意图分类路径完全不变。
     if (getManagerSettings(store, projectId).enabled) {
-      const runner = createManagerTurnRunner({
-        store,
-        dataDir,
-        skillsDir: options.skillsDir,
-        cliRunnerOverride: options.cliRunnerOverride
-      })
-      const { message } = await runner.run({ projectId, text, binding })
-      created.push(message)
-      return created
+      const userMessage = created[0]
+      const eventId = `ceo_request:${userMessage.id}`
+      const turnId = `mgr_ceo_${userMessage.id}`
+      enqueueManagerEvent(store, projectId, {
+        eventId,
+        type: 'ceo_request',
+        ref: userMessage.id,
+        occurredAt: userMessage.createdAt,
+        stateVersion: 0
+      }, { text })
+      markManagerEventsProcessing(store, projectId, [eventId], turnId)
+      try {
+        const runner = createManagerTurnRunner({
+          store,
+          dataDir,
+          skillsDir: options.skillsDir,
+          cliRunnerOverride: options.cliRunnerOverride,
+          startWorkflow,
+          resetTaskFailures: (taskId) => {
+            ensureWorkflow(projectId).failureCounts.delete(taskId)
+          }
+        })
+        // 与事件唤醒共用同项目闸门：同一项目同一时刻只有一个 Manager 回合。
+        const { message } = await managerTurnGate.run(projectId, () =>
+          runner.run({ projectId, text, binding })
+        )
+        markManagerEventsProcessed(store, projectId, [eventId], new Date().toISOString())
+        created.push(message)
+        return created
+      } catch (err) {
+        resetManagerEventsToPending(store, projectId, [eventId])
+        throw err
+      }
     }
 
     // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
@@ -503,6 +602,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     pause,
     runDueChecks,
     runDueChecksForAllProjects,
+    processManagerEvents,
+    processManagerEventsForAllProjects,
     planGoal,
     planFromConfirmedRetrospectives
   }

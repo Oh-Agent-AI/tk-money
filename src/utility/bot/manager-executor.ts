@@ -1,0 +1,498 @@
+/**
+ * Manager 管理动作的真实执行器（SPEC V1.1 §5 / §7.2）。
+ *
+ * 与 manager-turn 的分工：
+ * - manager-turn 负责有界循环与预算；它先按 policy 粗判一次。
+ * - 本模块做宿主校验（项目归属、状态版本、依赖、跨回合幂等）、再判授权、执行真实业务，
+ *   并把 applied 动作与业务副作用放在同一个事务里记账、留审计。
+ * - 发布/扣费/预算/目标变更等受保护操作由 buildManagerAuthorizationContext 标注，
+ *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
+ */
+import type { Task } from '../../shared/contracts'
+import {
+  MANAGER_ERROR_CODES,
+  type ManagerActionEnvelope,
+  type ManagerActionKind,
+  type ManagerActionReceipt,
+  type ManagerPolicy
+} from '../../shared/manager-contracts'
+import { nonAutomaticReason } from '../../shared/execution'
+import type { AdeStore } from '../db/store'
+import { withTransaction } from '../db/store-shared'
+import { getPlanConfirmation } from '../db/analytics'
+import {
+  findConfirmedPlanForTask,
+  isManagerActionRecorded,
+  readManagerActionUsage,
+  recordManagerActionApplied
+} from '../db/manager-state'
+import { requiresHumanArtifactReview } from '../db/task-lifecycle'
+import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
+import { applyPlanPatch, PlanPatchError } from '../coordinator/plan-patch'
+import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { computePreFlightIssues } from './preflight'
+import { managerTaskStateVersion } from './manager-versions'
+import {
+  authorizeManagerAction,
+  type ManagerAuthorizationContext,
+  type ManagerProtectedOperation
+} from './manager-policy'
+import { validateManagerActionForHost, type ManagerActionHost } from './manager-actions'
+import { automaticRunAllowed, dependencySatisfied } from './task-selection'
+
+export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
+  'propose_plan',
+  'propose_plan_patch',
+  'dispatch_task',
+  'review_delivery',
+  'resolve_blocker',
+  'request_approval',
+  'propose_memory'
+]
+
+export interface ManagerActionToolOptions {
+  store: AdeStore
+  projectId: string
+  policy: ManagerPolicy
+  /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
+  text?: string
+  startWorkflow?: (projectId: string) => void
+  resetTaskFailures?: (taskId: string) => void
+}
+
+function actionTaskId(envelope: ManagerActionEnvelope): string | null {
+  const action = envelope.action
+  if (action.kind === 'dispatch_task' || action.kind === 'review_delivery' || action.kind === 'resolve_blocker') {
+    return action.payload.taskId
+  }
+  return null
+}
+
+/**
+ * 当前动作的授权上下文：跨回合已用恢复/新增任务次数从持久账本读，
+ * 受保护操作由宿主按目标任务的真实状态标注，绝不由模型声明。
+ */
+export function buildManagerAuthorizationContext(
+  store: AdeStore,
+  projectId: string,
+  envelope: ManagerActionEnvelope
+): ManagerAuthorizationContext {
+  const usage = readManagerActionUsage(store, projectId)
+  const protectedOperations: ManagerProtectedOperation[] = []
+  const action = envelope.action
+  if (action.kind === 'review_delivery' || action.kind === 'resolve_blocker') {
+    const task = store.getTask(action.payload.taskId)
+    if (task && task.projectId === projectId && task.taskType === 'publish') {
+      // 对外发布永远不在 Manager 的自动/预授权范围内。
+      protectedOperations.push('publish')
+    }
+  }
+  return {
+    ...usage,
+    ...(protectedOperations.length > 0 ? { protectedOperations } : {})
+  }
+}
+
+function withCode(reason: string, code?: string): string {
+  if (!code) return reason
+  return reason.includes(code) ? reason : `${reason}（${code}）`
+}
+
+function taskForAction(
+  store: AdeStore,
+  projectId: string,
+  envelope: ManagerActionEnvelope
+): Task {
+  const taskId = actionTaskId(envelope)
+  if (!taskId) throw new Error('该动作没有任务目标')
+  const task = store.getTask(taskId)
+  if (!task || task.projectId !== projectId) throw new Error(`任务不存在或不属于当前项目：${taskId}`)
+  return task
+}
+
+function assertExpectedVersion(
+  store: AdeStore,
+  projectId: string,
+  envelope: ManagerActionEnvelope,
+  expected: number | null
+): void {
+  if (expected === null) {
+    throw new Error(`无法读取动作目标 ${envelope.targetRef} 的当前状态版本`)
+  }
+  if (expected !== envelope.expectedVersion) {
+    throw new Error(
+      withCode(
+        `状态版本冲突：预期 ${envelope.expectedVersion}，当前 ${expected}`,
+        MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+      )
+    )
+  }
+  void store
+  void projectId
+}
+
+function createActionHost(options: ManagerActionToolOptions): ManagerActionHost {
+  const { store, projectId, policy } = options
+  const resolveTask = (taskId: string): Task | null => {
+    const task = store.getTask(taskId)
+    return task && task.projectId === projectId ? task : null
+  }
+  return {
+    authorize: (envelope) =>
+      authorizeManagerAction(policy, envelope, buildManagerAuthorizationContext(store, projectId, envelope)),
+    resolveTargetProjectId: (targetRef, action) => {
+      switch (action.kind) {
+        case 'dispatch_task':
+        case 'review_delivery':
+        case 'resolve_blocker': {
+          if (targetRef !== action.payload.taskId) return null
+          return resolveTask(action.payload.taskId)?.projectId ?? null
+        }
+        case 'propose_plan_patch': {
+          if (targetRef !== action.payload.planId) return null
+          const plan = getPlanConfirmation(store, action.payload.planId)
+          return plan && plan.projectId === projectId ? plan.projectId : null
+        }
+        case 'propose_plan':
+          return targetRef === projectId ? projectId : null
+        case 'request_approval':
+        case 'propose_memory': {
+          if (targetRef === projectId) return projectId
+          return resolveTask(targetRef)?.projectId ?? null
+        }
+        default:
+          return null
+      }
+    },
+    resolveCurrentVersion: (targetRef, action) => {
+      switch (action.kind) {
+        case 'dispatch_task':
+        case 'review_delivery':
+        case 'resolve_blocker': {
+          const task = resolveTask(action.payload.taskId)
+          return task ? managerTaskStateVersion(task) : null
+        }
+        case 'propose_plan_patch':
+          return getPlanConfirmation(store, action.payload.planId)?.version ?? null
+        case 'propose_plan':
+          return targetRef === projectId ? 0 : null
+        case 'request_approval':
+        case 'propose_memory': {
+          if (targetRef === projectId) return 0
+          const task = resolveTask(targetRef)
+          return task ? managerTaskStateVersion(task) : null
+        }
+        default:
+          return null
+      }
+    },
+    isActionRecorded: (actionId) => isManagerActionRecorded(store, projectId, actionId),
+    isDependencySatisfied: (actionId) => isManagerActionRecorded(store, projectId, actionId)
+  }
+}
+
+function findLastTaskId(store: AdeStore, projectId: string, targetRef: string): string | null {
+  if (targetRef === projectId) return null
+  const task = store.getTask(targetRef)
+  return task && task.projectId === projectId ? task.id : null
+}
+
+/**
+ * 在调用方事务内执行一条已通过宿主校验/授权且版本匹配的管理动作。
+ * 返回动作回执与是否需要在该事务提交后唤醒执行循环。
+ */
+function performManagerAction(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope
+): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+  const { store, projectId } = options
+  const action = envelope.action
+  const applied = (reason: string, wakeWorkflow = false): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } => ({
+    receipt: { actionId: envelope.actionId, status: 'applied', reason },
+    wakeWorkflow
+  })
+
+  switch (action.kind) {
+    case 'propose_plan': {
+      const preview = buildPlanPreviewFromManagerProposal({
+        store,
+        projectId,
+        proposal: action.payload,
+        prompt: options.text
+      })
+      const message = appendBotMessage(store, {
+        projectId,
+        kind: 'plan',
+        text: preview.summary,
+        plan: preview,
+        preFlight: computePreFlightIssues(store, preview),
+        actions: [confirmPlanAction()]
+      })
+      store.setBotPendingPlanToken(projectId, preview.previewToken)
+      return applied(`已生成计划预览 ${preview.previewToken}（消息 ${message.id}），等待 CEO 确认`)
+    }
+
+    case 'propose_plan_patch': {
+      let result
+      try {
+        result = applyPlanPatch(store, projectId, action.payload)
+      } catch (err) {
+        if (err instanceof PlanPatchError && err.code === 'PLAN_PATCH_STALE_VERSION') {
+          const receipt: ManagerActionReceipt = {
+            actionId: envelope.actionId,
+            status: 'conflict',
+            reason: err.message
+          }
+          return { receipt, wakeWorkflow: false }
+        }
+        throw err
+      }
+      return applied(
+        `计划 ${result.planId} 已更新：版本 ${result.previousVersion} → ${result.version}，` +
+          `影响 ${result.changedTaskIds.length} 项任务`,
+        true
+      )
+    }
+
+    case 'dispatch_task': {
+      const task = taskForAction(store, projectId, envelope)
+      assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+      if (task.status !== 'todo') {
+        throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
+      }
+      if (!findConfirmedPlanForTask(store, projectId, task.id)) {
+        throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+      }
+      if (!dependencySatisfied(store, task)) {
+        throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+      }
+      if (!automaticRunAllowed(store, task)) {
+        const reason = nonAutomaticReason(task)
+        throw new Error(`任务「${task.title}」当前不满足自动执行条件：${reason}`)
+      }
+      return applied(`任务「${task.title}」已提交给执行循环`, true)
+    }
+
+    case 'review_delivery': {
+      const task = taskForAction(store, projectId, envelope)
+      assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+      if (task.status !== 'review') {
+        throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 review 任务可以验收`)
+      }
+      if (task.taskType === 'publish') {
+        throw new Error('发布任务必须走发布门禁，Manager 不得自动验收或退回发布审批')
+      }
+      if (requiresHumanArtifactReview(store, task)) {
+        throw new Error('该交付需要 CEO 人工验收，Manager 不得自动验收')
+      }
+      const decision = action.payload.decision === 'accept' ? 'approve' : 'reject'
+      store.reviewTask({
+        taskId: task.id,
+        decision,
+        feedback: action.payload.feedback,
+        actor: 'manager'
+      })
+      return decision === 'approve'
+        ? applied(`已验收任务「${task.title}」`)
+        : applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
+    }
+
+    case 'resolve_blocker': {
+      const task = taskForAction(store, projectId, envelope)
+      assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+      if (task.status !== 'failed' && task.status !== 'needs_you') {
+        throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 failed / needs_you 任务可以恢复`)
+      }
+      if (task.taskType === 'publish') {
+        throw new Error('发布任务必须走发布门禁，Manager 不得自动重试发布步骤')
+      }
+      const strategy = action.payload.strategy
+      if (strategy === 'retry' || strategy === 'replan') {
+        store.transitionTask({
+          taskId: task.id,
+          toStatus: 'todo',
+          actor: 'manager',
+          reason:
+            strategy === 'retry'
+              ? `Manager 自动重试：${envelope.reason}`
+              : `Manager 重新规划后重试：${envelope.reason}`
+        })
+        options.resetTaskFailures?.(task.id)
+        return applied(
+          strategy === 'retry'
+            ? `任务「${task.title}」已按 Manager 决策重新排队执行`
+            : `任务「${task.title}」已按 Manager 重规划后的方案重新排队`,
+          true
+        )
+      }
+      // escalate：把阻塞交还 CEO；不改任务内容，只确保任务处于 needs_you 并落一条待办消息。
+      if (task.status !== 'needs_you') {
+        store.transitionTask({
+          taskId: task.id,
+          toStatus: 'needs_you',
+          actor: 'manager',
+          reason: `Manager 升级给 CEO：${envelope.reason}`
+        })
+      }
+      appendNeedsYou(store, projectId, {
+        text: `Manager 将任务「${task.title}」升级给你处理：${envelope.reason}`,
+        actions: [openTaskAction(task.id)],
+        taskId: task.id
+      })
+      return applied(`任务「${task.title}」已升级给 CEO`)
+    }
+
+    case 'request_approval': {
+      const taskId = findLastTaskId(store, projectId, envelope.targetRef)
+      appendNeedsYou(store, projectId, {
+        text: `Manager 请求 CEO 审批：${action.payload.subject}\n${action.payload.detail}\n理由：${envelope.reason}`,
+        ...(taskId ? { actions: [openTaskAction(taskId)], taskId } : {})
+      })
+      return applied(`已向 CEO 提交审批请求：${action.payload.subject}`)
+    }
+
+    case 'propose_memory': {
+      appendNeedsYou(store, projectId, {
+        text: `Manager 建议写入项目记忆：${action.payload.content}\n理由：${action.payload.rationale}`
+      })
+      return applied('已登记记忆提案，等待 CEO 确认')
+    }
+
+    default: {
+      const exhaustive: never = action
+      throw new Error(`未知的管理动作类型：${JSON.stringify(exhaustive)}`)
+    }
+  }
+}
+
+/**
+ * 管理动作工具：与 runManagerTurn 的 tools 接口一致。
+ * 校验 → 授权 → 事务内业务执行 + 账本 + 审计 → 提交后唤醒执行循环。
+ */
+export function createManagerActionTool(options: ManagerActionToolOptions): {
+  kinds: readonly ManagerActionKind[]
+  label: string
+  description: string
+  execute(envelope: ManagerActionEnvelope): Promise<ManagerActionReceipt> | ManagerActionReceipt
+} {
+  const { store, projectId, policy } = options
+  const host = createActionHost(options)
+  return {
+    kinds: MANAGER_ACTION_KINDS,
+    label: '管理动作（真实执行器）',
+    description:
+      '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账。',
+    execute(envelope) {
+      const validated = validateManagerActionForHost(projectId, envelope, host)
+      if (!validated.ok) {
+        return {
+          actionId: envelope.actionId,
+          status:
+            validated.code === MANAGER_ERROR_CODES.ACTION_STALE_VERSION ? 'conflict' : 'rejected',
+          reason: withCode(validated.reason, validated.code)
+        }
+      }
+      const safeEnvelope = validated.envelope
+      const decision = authorizeManagerAction(
+        policy,
+        safeEnvelope,
+        buildManagerAuthorizationContext(store, projectId, safeEnvelope)
+      )
+      if (!decision.allowed) {
+        if (decision.outcome === 'approval_required') {
+          return {
+            actionId: safeEnvelope.actionId,
+            status: 'approval_required',
+            ...(decision.reason ? { reason: decision.reason } : {})
+          }
+        }
+        return {
+          actionId: safeEnvelope.actionId,
+          status: 'rejected',
+          reason: withCode(
+            decision.reason ?? '动作未获授权',
+            decision.code ?? MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED
+          )
+        }
+      }
+
+      try {
+        let wakeWorkflow = false
+        const receipt = withTransaction(store, (): ManagerActionReceipt => {
+          // 事务内再检查一次幂等：防止同回合并发/重入时漏账。
+          if (isManagerActionRecorded(store, projectId, safeEnvelope.actionId)) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'rejected',
+              reason: withCode(
+                `duplicate: 动作 ${safeEnvelope.actionId} 已应用过，不会重复执行`,
+                MANAGER_ERROR_CODES.ACTION_DUPLICATE
+              )
+            }
+          }
+          // 二次版本校验：从 validate 到事务之间目标可能已经被改变；语义与 manager-actions 一致。
+          const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
+          if (freshVersion === null) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'rejected',
+              reason: withCode(
+                `无法读取目标 ${safeEnvelope.targetRef} 的当前版本`,
+                MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
+              )
+            }
+          }
+          if (freshVersion !== safeEnvelope.expectedVersion) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'conflict',
+              reason: withCode(
+                `版本冲突：预期 ${safeEnvelope.expectedVersion}，当前 ${freshVersion}`,
+                MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+              )
+            }
+          }
+          const outcome = performManagerAction(options, safeEnvelope)
+          wakeWorkflow = outcome.wakeWorkflow
+          if (outcome.receipt.status === 'applied') {
+            recordManagerActionApplied(store, projectId, safeEnvelope, outcome.receipt)
+            const taskId = actionTaskId(safeEnvelope)
+            store.recordAudit({
+              projectId,
+              ...(taskId ? { taskId } : {}),
+              actor: 'manager',
+              action: `manager.action.${safeEnvelope.action.kind}`,
+              eventType: 'manager_action',
+              decision: 'allowed',
+              reason:
+                `Manager 自动动作 ${safeEnvelope.action.kind}：${safeEnvelope.reason}` +
+                (outcome.receipt.reason ? `（${outcome.receipt.reason}）` : ''),
+              metadataJson: JSON.stringify({
+                actionId: safeEnvelope.actionId,
+                targetRef: safeEnvelope.targetRef,
+                expectedVersion: safeEnvelope.expectedVersion,
+                envelope: safeEnvelope,
+                receipt: outcome.receipt
+              })
+            })
+          }
+          return outcome.receipt
+        })
+        if (receipt.status === 'applied' && wakeWorkflow) {
+          options.startWorkflow?.(projectId)
+        }
+        return receipt
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        return {
+          actionId: safeEnvelope.actionId,
+          status: 'rejected',
+          reason: '动作执行失败：' + message
+        }
+      }
+    }
+  }
+}
+
+/** 供其他模块（事件触发等）复用的源数据读取：当前计划/任务版本。 */
+export { managerTaskStateVersion }

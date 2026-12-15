@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 25
+export const SCHEMA_VERSION = 26
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -252,6 +252,7 @@ CREATE TABLE IF NOT EXISTS plan_confirmations (
   preview_token TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   task_ids_json TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 `
@@ -998,6 +999,64 @@ const MIGRATIONS: MigrationSpec[] = [
         ALTER TABLE agent_runs_v25 RENAME TO agent_runs;
         CREATE INDEX IF NOT EXISTS idx_agent_runs_task ON agent_runs(task_id, started_at);
         CREATE INDEX IF NOT EXISTS idx_agent_runs_project ON agent_runs(project_id, started_at);
+      `)
+    }
+  },
+  {
+    version: 26,
+    name: 'manager_runtime_state_v26',
+    up: (db) => {
+      // 计划版本计数（SPEC V1.1 §7.4）：单调递增、持久化在计划维度。
+      addColumnIfMissing(db, 'plan_confirmations', 'version', 'INTEGER NOT NULL DEFAULT 1')
+
+      // 跨回合幂等账本（SPEC V1.1 §7.2）：只记已应用（applied）的管理动作。
+      // 同一项目里一个 actionId 只生效一次；依赖判断与恢复/新增任务上限也从这里累计。
+      // 恢复/新增任务计数与动作写入同一事务，跨回合不会归零。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS manager_action_ledger (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          action_id TEXT NOT NULL,
+          action_kind TEXT NOT NULL,
+          target_ref TEXT NOT NULL,
+          envelope_json TEXT NOT NULL,
+          receipt_json TEXT NOT NULL,
+          recovery_attempts INTEGER NOT NULL DEFAULT 0,
+          added_tasks INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, action_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_manager_action_ledger_project_kind
+          ON manager_action_ledger(project_id, action_kind, created_at);
+
+        CREATE TABLE IF NOT EXISTS manager_plan_tasks (
+          plan_id TEXT NOT NULL,
+          task_key TEXT NOT NULL,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (plan_id, task_key),
+          FOREIGN KEY (plan_id) REFERENCES plan_confirmations(preview_token) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_manager_plan_tasks_task
+          ON manager_plan_tasks(task_id);
+
+        CREATE TABLE IF NOT EXISTS manager_events (
+          event_id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          type TEXT NOT NULL,
+          ref TEXT NOT NULL,
+          occurred_at TEXT NOT NULL,
+          state_version INTEGER NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'processing', 'processed')),
+          turn_id TEXT,
+          received_at TEXT NOT NULL,
+          processed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_manager_events_pending
+          ON manager_events(project_id, status, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_manager_events_processed
+          ON manager_events(project_id, processed_at);
       `)
     }
   }

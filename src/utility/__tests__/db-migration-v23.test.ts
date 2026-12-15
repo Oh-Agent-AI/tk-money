@@ -133,7 +133,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 22, name: 'production_cost_reservations_v22' },
         { version: 23, name: 'cost_reservation_lifecycle_v23' },
         { version: 24, name: 'manager_task_contract_v24' },
-        { version: 25, name: 'agent_run_cost_unknown_v25' }
+        { version: 25, name: 'agent_run_cost_unknown_v25' },
+        { version: 26, name: 'manager_runtime_state_v26' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

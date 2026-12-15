@@ -12,6 +12,8 @@ import type {
 } from '../../shared/contracts'
 import { approveRetroAction, rejectRetroAction } from '../bot/messages'
 import type { AdeStore } from '../db/store'
+import { getManagerSettings } from '../db/manager-policy'
+import { enqueueManagerEvent } from '../db/manager-events'
 import type { UpdateKeyResultPatch } from '../db/okr'
 import { minDay, toDayStr } from './dates'
 import {
@@ -150,13 +152,38 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
         throw new Error(`完播率超出 0–1 范围（换算后为 ${completionRate}）`)
       }
     }
-    return store.insertMetricSnapshot({
+    const snapshot = store.insertMetricSnapshot({
       ...input,
       platformVideoId,
       completionRate,
       source: 'manual',
       capturedAt: input.capturedAt ?? now().toISOString()
     })
+    if (getManagerSettings(store, input.projectId).enabled) {
+      const occurredAt = snapshot.capturedAt
+      const parsed = Date.parse(occurredAt)
+      try {
+        enqueueManagerEvent(
+          store,
+          input.projectId,
+          {
+            eventId: `metric_updated:${snapshot.id}`,
+            type: 'metric_updated',
+            ref: snapshot.id,
+            occurredAt,
+            stateVersion: Number.isFinite(parsed) ? parsed : 0
+          },
+          {
+            accountTrackId: snapshot.accountTrackId,
+            skuId: snapshot.skuId,
+            platformVideoId: snapshot.platformVideoId
+          }
+        )
+      } catch {
+        // 事件投递失败不阻断指标录入。
+      }
+    }
+    return snapshot
   }
 
   function evaluate(objectiveId: string, kind: KrEvaluationKind = 'manual'): KrEvaluation[] {

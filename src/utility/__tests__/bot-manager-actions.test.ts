@@ -420,3 +420,25 @@ describe('applyManagerAction 宿主校验与回执', () => {
     expect(harness.executed).toHaveLength(0)
   })
 })
+
+describe('propose_plan 契约包含目标确认字段', () => {
+  it('objectiveProposal 接受 needsConfirmation 与 confirmationPrompt（WP-E 扩展）', () => {
+    const parsed = parseManagerAction({
+      kind: 'propose_plan',
+      payload: {
+        summary: '先验证需求',
+        objectiveProposal: {
+          title: '14 天验证需求',
+          cycleDays: 14,
+          needsConfirmation: true,
+          confirmationPrompt: '请确认目标和 KR 数字'
+        },
+        items: []
+      }
+    })
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.value.kind).toBe('propose_plan')
+    }
+  })
+})

@@ -28,8 +28,8 @@ export function savePlanConfirmation(store: AdeStore, previewToken: string, proj
   store.db
     .prepare(
       `INSERT OR IGNORE INTO plan_confirmations (
-        preview_token, project_id, task_ids_json, created_at
-      ) VALUES (?, ?, ?, ?)`
+        preview_token, project_id, task_ids_json, version, created_at
+      ) VALUES (?, ?, ?, 1, ?)`
     )
     .run(previewToken, projectId, JSON.stringify(taskIds), now)
 }
@@ -43,8 +43,74 @@ export function getPlanConfirmation(store: AdeStore, previewToken: string): Plan
     previewToken: String(row.preview_token),
     projectId: String(row.project_id),
     taskIds: parseJsonArray<string>(row.task_ids_json),
+    version: row.version == null ? 1 : Number(row.version),
     createdAt: String(row.created_at)
   }
+}
+
+/** 项目下已确认的计划，最新优先。 */
+export function listPlanConfirmations(store: AdeStore, projectId: string): PlanConfirmationRecord[] {
+  const rows = store.db
+    .prepare(
+      'SELECT * FROM plan_confirmations WHERE project_id = ? ORDER BY created_at DESC, rowid DESC'
+    )
+    .all(projectId) as SqlRow[]
+  return rows.map((row) => ({
+    previewToken: String(row.preview_token),
+    projectId: String(row.project_id),
+    taskIds: parseJsonArray<string>(row.task_ids_json),
+    version: row.version == null ? 1 : Number(row.version),
+    createdAt: String(row.created_at)
+  }))
+}
+
+/** 读取项目最近的计划（计划版本计数的宿主真值来源）。 */
+export function getLatestPlanConfirmation(
+  store: AdeStore,
+  projectId: string
+): PlanConfirmationRecord | null {
+  const row = store.db
+    .prepare(
+      'SELECT * FROM plan_confirmations WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
+    )
+    .get(projectId) as SqlRow | undefined
+  if (!row) return null
+  return {
+    previewToken: String(row.preview_token),
+    projectId: String(row.project_id),
+    taskIds: parseJsonArray<string>(row.task_ids_json),
+    version: row.version == null ? 1 : Number(row.version),
+    createdAt: String(row.created_at)
+  }
+}
+
+/**
+ * 成功应用一次 PlanPatch 后递增计划版本，并可同步计划覆盖的任务清单。
+ * 返回递增后的版本号；计划不存在或不属于项目时抛错。
+ */
+export function bumpPlanConfirmation(
+  store: AdeStore,
+  previewToken: string,
+  projectId: string,
+  nextTaskIds?: string[]
+): number {
+  return withTransaction(store, () => {
+    const current = getPlanConfirmation(store, previewToken)
+    if (!current || current.projectId !== projectId) {
+      throw new Error(`计划不存在或不属于当前项目: ${previewToken}`)
+    }
+    const nextVersion = current.version + 1
+    if (nextTaskIds) {
+      store.db
+        .prepare('UPDATE plan_confirmations SET version = ?, task_ids_json = ? WHERE preview_token = ?')
+        .run(nextVersion, JSON.stringify(nextTaskIds), previewToken)
+    } else {
+      store.db
+        .prepare('UPDATE plan_confirmations SET version = ? WHERE preview_token = ?')
+        .run(nextVersion, previewToken)
+    }
+    return nextVersion
+  })
 }
 
 // ==================== Workbench Summary ====================

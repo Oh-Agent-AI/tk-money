@@ -1,0 +1,329 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { BotMessage } from '../../shared/contracts'
+import type { ManagerEvent } from '../../shared/manager-contracts'
+import {
+  createManagerEventDispatcher,
+  ManagerTurnGate,
+  renderManagerEventBatch,
+  type ManagerEventTurnResult
+} from '../bot/manager-events'
+import { runWorkflowLoop } from '../bot/workflow'
+import { createBotRuntime } from '../bot/runtime'
+import { enqueueManagerEvent, getManagerEvent, listPendingManagerEvents } from '../db/manager-events'
+import { updateManagerSettings } from '../db/manager-policy'
+import { AdeStore } from '../db/store'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { createOkrRuntime } from '../okr/service'
+import { getToolSpec } from '../tools/tool-registry'
+import { managerTaskStateVersion } from '../bot/manager-versions'
+import type { runStructuredCli } from '../runtime/cli-runner'
+
+let tempDir: string
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'ade-manager-events-'))
+})
+
+afterEach(() => {
+  rmSync(tempDir, { recursive: true, force: true })
+})
+
+function event(partial: Partial<ManagerEvent> & Pick<ManagerEvent, 'eventId' | 'type' | 'ref'>): ManagerEvent {
+  return {
+    occurredAt: new Date().toISOString(),
+    stateVersion: 1,
+    ...partial
+  }
+}
+
+function turnResult(): ManagerEventTurnResult {
+  return {
+    result: {} as ManagerEventTurnResult['result'],
+    message: {} as BotMessage
+  }
+}
+
+function setup(): { store: AdeStore; projectId: string } {
+  const store = new AdeStore(':memory:')
+  const project = store.createProject({
+    name: 'Manager 事件测试',
+    category: 'SaaS',
+    businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
+  })
+  return { store, projectId: project.id }
+}
+
+describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
+  it('四类事件按 eventId 去重、整批进入同一回合且全部保留', async () => {
+    const { store, projectId } = setup()
+    try {
+      const events = [
+        event({ eventId: 'ceo-1', type: 'ceo_request', ref: 'msg-1' }),
+        event({ eventId: 'fail-1', type: 'task_failed', ref: 'task-1', stateVersion: 2 }),
+        event({ eventId: 'review-1', type: 'task_review_ready', ref: 'task-2', stateVersion: 3 }),
+        event({ eventId: 'metric-1', type: 'metric_updated', ref: 'metric-1', stateVersion: 4 })
+      ]
+      for (const entry of events) {
+        expect(enqueueManagerEvent(store, projectId, entry, { note: entry.eventId }).inserted).toBe(true)
+      }
+      // 重复投递不会覆盖也不会再次唤醒
+      const duplicate = enqueueManagerEvent(store, projectId, { ...events[0], stateVersion: 999 }, { note: 'changed' })
+      expect(duplicate.inserted).toBe(false)
+      expect(duplicate.duplicate).toBe(true)
+      expect(getManagerEvent(store, 'ceo-1')?.stateVersion).toBe(1)
+
+      const calls: Array<{ eventIds: string[]; text: string }> = []
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs: 0,
+        runTurn: async ({ text, events: received }) => {
+          calls.push({ eventIds: received.map((entry) => entry.eventId), text })
+          return turnResult()
+        }
+      })
+      const drained = await dispatcher.drain(projectId)
+      expect(drained.status).toBe('processed')
+      expect(drained.eventIds).toEqual(['ceo-1', 'fail-1', 'review-1', 'metric-1'])
+      expect(calls).toHaveLength(1)
+      expect(calls[0].eventIds).toEqual(['ceo-1', 'fail-1', 'review-1', 'metric-1'])
+      for (const entry of events) {
+        expect(calls[0].text).toContain(entry.eventId)
+        expect(calls[0].text).toContain(entry.type)
+        expect(calls[0].text).toContain(entry.ref)
+        expect(getManagerEvent(store, entry.eventId)?.status).toBe('processed')
+      }
+      expect(dispatcher.pendingCount(projectId)).toBe(0)
+      expect((await dispatcher.drain(projectId)).status).toBe('empty')
+
+      // 已处理事件再次投递仍被去重，不会重新变成 pending
+      expect(enqueueManagerEvent(store, projectId, events[0]).duplicate).toBe(true)
+      expect(listPendingManagerEvents(store, projectId)).toEqual([])
+      expect(renderManagerEventBatch([])).toContain('经营事件唤醒')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('频控只延后事件：窗口内保持 pending，窗口到或 force 后处理，不丢任何事件', async () => {
+    const { store, projectId } = setup()
+    try {
+      const base = Date.parse('2026-12-15T10:00:00.000Z')
+      const windowMs = 10 * 60 * 1000
+      let calls = 0
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs,
+        runTurn: async () => {
+          calls += 1
+          return turnResult()
+        }
+      })
+      enqueueManagerEvent(store, projectId, event({ eventId: 'ev-1', type: 'task_failed', ref: 'task-1' }))
+      const first = await dispatcher.drain(projectId, { nowMs: base })
+      expect(first.status).toBe('processed')
+      expect(calls).toBe(1)
+
+      enqueueManagerEvent(store, projectId, event({ eventId: 'ev-2', type: 'task_review_ready', ref: 'task-2' }))
+      const limited = await dispatcher.drain(projectId, { nowMs: base + 1000 })
+      expect(limited.status).toBe('rate_limited')
+      expect(limited.nextAllowedAt).toBe(new Date(base + windowMs).toISOString())
+      expect(limited.eventIds).toEqual(['ev-2'])
+      expect(getManagerEvent(store, 'ev-2')?.status).toBe('pending')
+      expect(calls).toBe(1)
+
+      const forced = await dispatcher.drain(projectId, { force: true, nowMs: base + 2000 })
+      expect(forced.status).toBe('processed')
+      expect(forced.eventIds).toEqual(['ev-2'])
+      expect(calls).toBe(2)
+
+      enqueueManagerEvent(store, projectId, event({ eventId: 'ev-3', type: 'task_failed', ref: 'task-3' }))
+      const due = await dispatcher.drain(projectId, {
+        nowMs: Date.parse(getManagerEvent(store, 'ev-2')!.processedAt!) + windowMs
+      })
+      expect(due.status).toBe('processed')
+      expect(due.eventIds).toEqual(['ev-3'])
+      expect(calls).toBe(3)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('同项目回合串行排队；处理失败的事件回到 pending 可重试', async () => {
+    const { store, projectId } = setup()
+    try {
+      const dispatcher = createManagerEventDispatcher({
+        store,
+        windowMs: 0,
+        runTurn: async ({ events: received }) => {
+          throw new Error('模型暂时不可用：' + received.map((entry) => entry.eventId).join(','))
+        }
+      })
+      enqueueManagerEvent(store, projectId, event({ eventId: 'retry-me', type: 'task_failed', ref: 'task-x' }))
+      const failed = await dispatcher.drain(projectId)
+      expect(failed.status).toBe('failed')
+      expect(failed.error).toContain('模型暂时不可用')
+      expect(getManagerEvent(store, 'retry-me')?.status).toBe('pending')
+      expect(getManagerEvent(store, 'retry-me')?.processedAt).toBeNull()
+      expect(dispatcher.pendingCount(projectId)).toBe(1)
+      enqueueManagerEvent(store, projectId, event({ eventId: 'retry-me-2', type: 'task_failed', ref: 'task-y' }))
+
+      let active = 0
+      let maxActive = 0
+      const gate = new ManagerTurnGate()
+      const gateDispatcher = createManagerEventDispatcher({
+        store,
+        gate,
+        windowMs: 0,
+        runTurn: async ({ events: received }) => {
+          active += 1
+          maxActive = Math.max(maxActive, active)
+          if (received.length > 1) await new Promise<void>((resolve) => setTimeout(resolve, 20))
+          active -= 1
+          return turnResult()
+        }
+      })
+      const firstDrain = gateDispatcher.drain(projectId, { force: true })
+      const secondDrain = gateDispatcher.drain(projectId, { force: true })
+      const [one, two] = await Promise.all([firstDrain, secondDrain])
+      expect(one.status).toBe('processed')
+      expect(one.eventIds).toEqual(['retry-me', 'retry-me-2'])
+      expect(two.status).toBe('empty')
+      expect(maxActive).toBe(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('recordMetric 与工作流失败/待验收会产生真实事件记录（按开关）', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: '事件来源测试',
+        category: 'SaaS',
+        businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
+      })
+      const account = store.createAccountTrack({
+        projectId: project.id,
+        name: '主账号',
+        platform: 'tiktok',
+        accountKind: 'tiktok_official',
+        stage: 'warmup'
+      })
+      const okr = createOkrRuntime({ store })
+      // 关闭 Manager 时不产生事件
+      const before = okr.recordMetric({ projectId: project.id, accountTrackId: account.id, views: 1 })
+      expect(getManagerEvent(store, `metric_updated:${before.id}`)).toBeNull()
+
+      updateManagerSettings(store, project.id, { enabled: true })
+      const snapshot = okr.recordMetric({ projectId: project.id, accountTrackId: account.id, views: 2 })
+      const metricEvent = getManagerEvent(store, `metric_updated:${snapshot.id}`)
+      expect(metricEvent).toMatchObject({
+        type: 'metric_updated',
+        ref: snapshot.id,
+        status: 'pending'
+      })
+
+      // 工作流失败 → task_failed 事件
+      const failTask = store.createTask({
+        projectId: project.id,
+        taskType: 'general',
+        agentRole: 'creative',
+        title: '会失败的任务'
+      })
+      const failRun = store.createAgentRun({ taskId: failTask.id, status: 'failed' })
+      let failedTask = failTask
+      await runWorkflowLoop({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        projectId: project.id,
+        runTask: async () => {
+          failedTask = store.transitionTask({
+            taskId: failTask.id,
+            toStatus: 'failed',
+            actor: 'bot',
+            reason: 'CLI 不可用'
+          })
+          return { task: failedTask, run: failRun }
+        },
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      expect(getManagerEvent(store, `task_failed:${failTask.id}:${failRun.id}`)).toMatchObject({
+        type: 'task_failed',
+        status: 'pending',
+        stateVersion: managerTaskStateVersion(failedTask)
+      })
+
+      // 任务进入 review → task_review_ready 事件
+      const reviewTask = store.createTask({
+        projectId: project.id,
+        taskType: 'general',
+        agentRole: 'creative',
+        title: '待验收任务'
+      })
+      const reviewRun = store.createAgentRun({ taskId: reviewTask.id, status: 'succeeded' })
+      let inReview = reviewTask
+      await runWorkflowLoop({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        projectId: project.id,
+        runTask: async () => {
+          inReview = store.transitionTask({ taskId: reviewTask.id, toStatus: 'review', actor: 'bot' })
+          return { task: inReview, run: reviewRun }
+        },
+        isCancelled: () => false,
+        failureCounts: new Map()
+      })
+      expect(
+        getManagerEvent(store, `task_review_ready:${reviewTask.id}:${inReview.updatedAt}`)
+      ).toMatchObject({ type: 'task_review_ready', status: 'pending' })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('BotRuntime.processManagerEvents 用事件批次真正驱动 Manager 回合', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const project = store.createProject({
+        name: '事件回合接线',
+        category: 'SaaS',
+        businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: project.id })
+      updateManagerSettings(store, project.id, { enabled: true })
+      let prompts: string[] = []
+      const cliRunner = (async (request: { prompt: string }) => {
+        prompts.push(request.prompt)
+        return { data: { reply: '已逐条评估事件，暂无需要执行的动作。' }, modelUsed: 'stub' }
+      }) as unknown as typeof runStructuredCli
+      const bot = createBotRuntime({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliRunner
+      })
+      enqueueManagerEvent(store, project.id, event({
+        eventId: 'wake-1',
+        type: 'task_failed',
+        ref: 'task-42'
+      }))
+      const drained = await bot.processManagerEvents(project.id, { force: true })
+      expect(drained.status).toBe('processed')
+      expect(drained.result?.reply).toContain('已逐条评估事件')
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toContain('"eventId":"wake-1"')
+      expect(prompts[0]).toContain('task_failed')
+      expect(getManagerEvent(store, 'wake-1')?.status).toBe('processed')
+      expect(store.listBotMessages(project.id).some((message) => message.text.includes('已逐条评估事件'))).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+})

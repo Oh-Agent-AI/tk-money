@@ -1,5 +1,8 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
+import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
+import { getManagerSettings } from '../db/manager-policy'
+import { enqueueManagerEvent } from '../db/manager-events'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { classifyExecution, executionRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
 import {
@@ -12,6 +15,7 @@ import {
   rerunTaskAction
 } from './messages'
 import { buildWorkflowReport } from './report'
+import { managerTaskStateVersion } from './manager-versions'
 import {
   bindUpstreamArtifact,
   dependencySatisfied,
@@ -81,6 +85,21 @@ function taskNeedsHumanCard(
 
 const MANUAL_STEP_MARK = '尚未接入自动执行器'
 
+/** 管理事件采集失败不能影响确定性执行循环。 */
+function emitManagerEvent(
+  store: AdeStore,
+  projectId: string,
+  event: ManagerEvent,
+  payload?: Record<string, unknown>
+): void {
+  if (!getManagerSettings(store, projectId).enabled) return
+  try {
+    enqueueManagerEvent(store, projectId, event, payload)
+  } catch {
+    // 事件投递是管理增强，不允许让主执行循环失败。
+  }
+}
+
 // 发布关卡只认发布任务。
 // 计划由模型写之后，可能出现角色没有执行器、却不是发布的任务——那是人工步骤，不能送去发布审批。
 function isPublishGateTask(task: Task): boolean {
@@ -116,6 +135,18 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         break
       }
       pointedReviews.add(reviewTask.id)
+      emitManagerEvent(
+        store,
+        projectId,
+        {
+          eventId: `task_review_ready:${reviewTask.id}:${reviewTask.updatedAt}`,
+          type: 'task_review_ready',
+          ref: reviewTask.id,
+          occurredAt: new Date().toISOString(),
+          stateVersion: managerTaskStateVersion(reviewTask)
+        },
+        { title: reviewTask.title, status: reviewTask.status }
+      )
       const blocksDownstream = hasActiveDependents(store, projectId, reviewTask.id)
       appendNeedsYou(store, projectId, {
         text: blocksDownstream
@@ -154,6 +185,18 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     } catch (err) {
       ctx.onTaskStarted?.(null)
       const errMsg = err instanceof Error ? err.message : String(err)
+      emitManagerEvent(
+        store,
+        projectId,
+        {
+          eventId: `task_failed:${ready.id}:exception:${ready.updatedAt}`,
+          type: 'task_failed',
+          ref: ready.id,
+          occurredAt: new Date().toISOString(),
+          stateVersion: managerTaskStateVersion(ready)
+        },
+        { title: ready.title, status: ready.status, reason: errMsg }
+      )
       if (humanCardAllowed(humanItems.length)) {
         ctx.failureCounts.set(ready.id, (ctx.failureCounts.get(ready.id) ?? 0) + 1)
         taskNeedsHumanCard(ctx, ready, errMsg)
@@ -192,6 +235,18 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     if (task.status === 'needs_you' || task.status === 'failed') {
       const reason =
         task.blockedReason ?? task.errorMessage ?? run.errorMessage ?? '执行器请求人工处理'
+      emitManagerEvent(
+        store,
+        projectId,
+        {
+          eventId: `task_failed:${task.id}:${run.id}`,
+          type: 'task_failed',
+          ref: task.id,
+          occurredAt: new Date().toISOString(),
+          stateVersion: managerTaskStateVersion(task)
+        },
+        { title: task.title, status: task.status, reason, runId: run.id }
+      )
       if (humanCardAllowed(humanItems.length)) {
         const failures = (ctx.failureCounts.get(task.id) ?? 0) + 1
         ctx.failureCounts.set(task.id, failures)
@@ -242,13 +297,25 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     }
     attemptedGates.add(task.id)
     const reason = runtimeGap ?? nonAutomaticReason(task)
-    store.transitionTask({
+    const blockedTask = store.transitionTask({
       taskId: task.id,
       toStatus: 'needs_you',
       actor: 'bot',
       reason,
       summary: reason
     })
+    emitManagerEvent(
+      store,
+      projectId,
+      {
+        eventId: `task_failed:${blockedTask.id}:${blockedTask.updatedAt}`,
+        type: 'task_failed',
+        ref: blockedTask.id,
+        occurredAt: new Date().toISOString(),
+        stateVersion: managerTaskStateVersion(blockedTask)
+      },
+      { title: blockedTask.title, status: blockedTask.status, reason }
+    )
     appendNeedsYou(store, projectId, {
       text: `任务「${task.title}」${reason}`,
       actions: [openTaskAction(task.id), cancelTaskAction(task.id)],

@@ -28,6 +28,9 @@ import type {
 } from '../../shared/contracts'
 import { getPlatformProfile, listOpenedPlatforms } from '../../shared/platform-registry'
 import type { AdeStore } from '../db/store'
+import { getLatestPlanConfirmation } from '../db/analytics'
+import type { PlanConfirmationRecord } from '../db/store-shared'
+import { managerTaskStateVersion } from './manager-versions'
 import { listActualCosts } from '../db/actual-costs'
 import {
   acceptedArtifactRejectionReason,
@@ -192,6 +195,8 @@ export interface ObjectiveLayer extends ManagementLayerBase {
 
 export interface ManagementTaskSummary {
   id: string
+  /** 当前状态版本；管理动作的 expectedVersion 从上下文原样回传。 */
+  stateVersion: number
   title: string
   status: TaskStatus
   priority: TaskPriority
@@ -214,6 +219,7 @@ export interface ManagementTaskSummary {
 
 export interface ManagementBlockerSummary {
   taskId: string
+  stateVersion: number
   title: string
   status: TaskStatus
   priority: TaskPriority
@@ -229,6 +235,13 @@ export interface ManagementSprintSummary {
   endDate: string
   status: Sprint['status']
   closedAt: string | null
+}
+
+export interface ManagementPlanSummary {
+  planId: string
+  version: number
+  taskCount: number
+  createdAt: string
 }
 
 export interface ManagementArtifactSummary {
@@ -253,6 +266,8 @@ export interface ManagementArtifactSummary {
 
 export interface DeliveryLayer extends ManagementLayerBase {
   activeSprint: ManagementSprintSummary | null
+  /** 最近确认的计划（PlanPatch 的 planId / expectedVersion 真值来源） */
+  activePlan: ManagementPlanSummary | null
   sprints: ManagementIndex<ManagementSprintSummary>
   taskStatusCounts: Record<TaskStatus, number>
   tasks: ManagementIndex<ManagementTaskSummary>
@@ -473,6 +488,7 @@ function summarizeSprint(sprint: Sprint): ManagementSprintSummary {
 function summarizeTask(task: Task): ManagementTaskSummary {
   return {
     id: task.id,
+    stateVersion: managerTaskStateVersion(task),
     title: task.title,
     status: task.status,
     priority: task.priority,
@@ -672,10 +688,21 @@ export function buildManagementContext(
   const sprintsIndex = buildIndex('Sprint', sprints.map(summarizeSprint), limits.sprints)
   const tasksIndex = buildIndex('任务', tasks.map(summarizeTask), limits.tasks)
   const blockers = tasks.filter(isBlockedTask)
+  const summarizePlan = (plan: PlanConfirmationRecord | null): ManagementPlanSummary | null =>
+    plan
+      ? {
+          planId: plan.previewToken,
+          version: plan.version,
+          taskCount: plan.taskIds.length,
+          createdAt: plan.createdAt
+        }
+      : null
+  const latestPlan = getLatestPlanConfirmation(store, projectId)
   const blockersIndex = buildIndex(
     '阻塞任务',
     blockers.map((task): ManagementBlockerSummary => ({
       taskId: task.id,
+      stateVersion: managerTaskStateVersion(task),
       title: task.title,
       status: task.status,
       priority: task.priority,
@@ -693,6 +720,7 @@ export function buildManagementContext(
   const delivery: DeliveryLayer = {
     ...layerMeta([sprintsIndex, tasksIndex, blockersIndex, artifactsIndex]),
     activeSprint: activeSprint ? summarizeSprint(activeSprint) : null,
+    activePlan: summarizePlan(latestPlan),
     sprints: sprintsIndex,
     taskStatusCounts,
     tasks: tasksIndex,
@@ -932,7 +960,7 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   pushTruncation(lines, ctx.business)
   const project = ctx.business.project
   lines.push(
-    `项目：${project.name}（市场：${project.market}，品类：${project.category}，业务领域：${project.domain}，经营目标：${project.goal ?? '未确认'}，用途：${project.purpose}）`
+    `项目：${project.name}（id=${project.id}，市场：${project.market}，品类：${project.category}，业务领域：${project.domain}，经营目标：${project.goal ?? '未确认'}，用途：${project.purpose}）`
   )
   lines.push(`管家介绍：${ctx.business.botProfile.name}（${ctx.business.botProfile.tagline}）`)
   lines.push(`账号（共 ${ctx.business.accounts.total} 个）：`)
@@ -1001,6 +1029,14 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   } else {
     lines.push('当前 Sprint：无')
   }
+  if (ctx.delivery.activePlan) {
+    const plan = ctx.delivery.activePlan
+    lines.push(
+      `最近确认的计划：planId=${plan.planId}，version=${plan.version}，覆盖任务 ${plan.taskCount} 项，确认于 ${plan.createdAt}`
+    )
+  } else {
+    lines.push('最近确认的计划：无')
+  }
   lines.push(`历史 Sprint（共 ${ctx.delivery.sprints.total} 个）：${ctx.delivery.sprints.items.length > 0 ? ctx.delivery.sprints.items.map((sprint) => `${sprint.name}（${sprint.status}）`).join('；') : '暂无'}`)
   lines.push(
     `任务状态统计：todo ${ctx.delivery.taskStatusCounts.todo}，running ${ctx.delivery.taskStatusCounts.running}，needs_you ${ctx.delivery.taskStatusCounts.needs_you}，review ${ctx.delivery.taskStatusCounts.review}，done ${ctx.delivery.taskStatusCounts.done}，failed ${ctx.delivery.taskStatusCounts.failed}，cancelled ${ctx.delivery.taskStatusCounts.cancelled}`
@@ -1016,7 +1052,7 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
         `实际费用 ${fmtMoney(task.actualCostUsd)}`
       ].filter(Boolean)
       lines.push(
-        `- [${task.status}] ${task.title}（${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`
+        `- [${task.status}] ${task.title}（id=${task.id}，stateVersion=${task.stateVersion}，${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`
       )
     }
   } else {
@@ -1027,7 +1063,7 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     for (const blocker of ctx.delivery.blockers.items) {
       const reason = blocker.blockedReason ?? blocker.errorMessage ?? ''
       lines.push(
-        `- [${blocker.status}] ${blocker.title}（${blocker.priority}）${reason ? `：${reason}` : ''}`
+        `- [${blocker.status}] ${blocker.title}（id=${blocker.taskId}，stateVersion=${blocker.stateVersion}，${blocker.priority}）${reason ? `：${reason}` : ''}`
       )
     }
   } else {

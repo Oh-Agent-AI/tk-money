@@ -140,6 +140,8 @@ export interface PlanConfirmationRecord {
   previewToken: string
   projectId: string
   taskIds: string[]
+  /** 计划版本计数（SPEC V1.1 §7.4）；每次成功应用 PlanPatch 后单调 +1 */
+  version: number
   createdAt: string
 }
 

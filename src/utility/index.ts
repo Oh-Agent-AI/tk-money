@@ -206,7 +206,10 @@ export function createUtilityRuntime(options?: {
     if (okrCheckInFlight) return
     okrCheckInFlight = true
     void Promise.resolve()
-      .then(() => bot.runDueChecksForAllProjects())
+      .then(async () => {
+        bot.runDueChecksForAllProjects()
+        await bot.processManagerEventsForAllProjects()
+      })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err)
         console.error(`[okr] 定时周期检查失败: ${msg}`)
