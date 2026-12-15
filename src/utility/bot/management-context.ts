@@ -1,0 +1,1187 @@
+import type {
+  AccountCapabilities,
+  AccountStage,
+  AccountTrack,
+  Approval,
+  Asset,
+  AssetVerificationStatus,
+  CostEntry,
+  KeyResult,
+  KrDirection,
+  KrEvaluation,
+  KrMetricSpec,
+  MetricSnapshot,
+  Objective,
+  ObjectiveScore,
+  Platform,
+  PlatformProfile,
+  ProductionReservation,
+  PublishRecord,
+  RuntimeBinding,
+  Sku,
+  Sprint,
+  Task,
+  TaskPriority,
+  TaskStatus,
+  TaskType,
+  AgentRole
+} from '../../shared/contracts'
+import { getPlatformProfile, listOpenedPlatforms } from '../../shared/platform-registry'
+import type { AdeStore } from '../db/store'
+import { listActualCosts } from '../db/actual-costs'
+import {
+  acceptedArtifactRejectionReason,
+  isAcceptedArtifact,
+  isImportedArtifact
+} from '../acceptance/accepted-artifact'
+import { plannerExecutionCapabilities, type PlannerExecutionCapability } from '../coordinator/planner'
+import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
+import { selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
+import { scoreKeyResults } from '../okr/scoring'
+import { listBuiltinTools } from '../tools/tool-registry'
+
+// ==================== 经营型 Manager 管理上下文（SPEC V1.1 §8） ====================
+//
+// 每回合一次性、只读地装配八层经营上下文：
+// business / objective / delivery / resource / finance / growth / learning / constraint。
+// 索引类（账号、SKU、任务、阻塞、Sprint、产物、指标、发布、费用、经验、待审批）
+// 全部有上限；超限时标记 truncated，并写明「更早的没有带」。
+// 数据一律来自既有 store / 领域模块，不在这里计算新事实。
+
+/** 每个索引在上下文里的默认条数上限（最近优先） */
+export const MANAGEMENT_CONTEXT_LIMITS = {
+  accounts: 20,
+  skus: 30,
+  tasks: 30,
+  artifacts: 20,
+  metrics: 20,
+  publishes: 20,
+  costs: 20,
+  memories: 20,
+  approvals: 20,
+  sprints: 20
+} as const
+
+export interface BuildManagementContextOptions {
+  accountLimit?: number
+  skuLimit?: number
+  taskLimit?: number
+  artifactLimit?: number
+  metricLimit?: number
+  publishLimit?: number
+  costLimit?: number
+  memoryLimit?: number
+  approvalLimit?: number
+  sprintLimit?: number
+}
+
+export interface ManagementLayerBase {
+  truncated: boolean
+  truncationNote: string | null
+}
+
+export interface ManagementIndex<T> {
+  items: T[]
+  total: number
+  limit: number
+  truncated: boolean
+  truncationNote: string | null
+}
+
+function resolveLimit(value: number | undefined, fallback: number): number {
+  if (value == null) return fallback
+  if (!Number.isFinite(value) || value < 1) {
+    throw new Error(`上下文索引上限必须是正整数：${String(value)}`)
+  }
+  return Math.max(1, Math.floor(value))
+}
+
+function buildIndex<T>(label: string, all: readonly T[], limit: number): ManagementIndex<T> {
+  const truncated = all.length > limit
+  return {
+    items: all.slice(0, limit),
+    total: all.length,
+    limit,
+    truncated,
+    truncationNote: truncated
+      ? `${label}共 ${all.length} 条，这里只带最近 ${limit} 条，更早的没有带`
+      : null
+  }
+}
+
+function layerMeta(indices: readonly ManagementIndex<unknown>[]): ManagementLayerBase {
+  const notes = indices
+    .map((index) => index.truncationNote)
+    .filter((note): note is string => Boolean(note))
+  return {
+    truncated: notes.length > 0,
+    truncationNote: notes.length > 0 ? notes.join('；') : null
+  }
+}
+
+// ==================== 八层结构 ====================
+
+export interface ManagementAccountSummary {
+  id: string
+  name: string
+  platform: Platform
+  accountKind: AccountTrack['accountKind']
+  stage: AccountStage
+  objectiveTitle: string
+  objectiveTarget: number
+  objectiveCurrent: number
+  objectiveUnit: string
+  dailyPublishLimit: number
+  minPublishIntervalMin: number
+  dailyBudgetUsd: number
+  statusLight: AccountTrack['statusLight']
+}
+
+export interface ManagementSkuSummary {
+  id: string
+  code: string
+  name: string
+  category: string
+  tier: Sku['tier']
+  grossMarginRate: number
+  sellingPoints: string[]
+  budgetDailyUsd: number
+}
+
+export interface BusinessLayer extends ManagementLayerBase {
+  project: {
+    id: string
+    name: string
+    market: Project['market']
+    category: string
+    domain: Project['businessProfile']['domain']
+    goal: Project['businessProfile']['goal']
+    purpose: Project['businessProfile']['purpose']
+  }
+  botProfile: {
+    name: string
+    tagline: string
+  }
+  accounts: ManagementIndex<ManagementAccountSummary>
+  skus: ManagementIndex<ManagementSkuSummary>
+}
+
+type Project = NonNullable<ReturnType<AdeStore['getProject']>>
+
+export interface ManagementKeyResultSummary {
+  id: string
+  title: string
+  metric: KrMetricSpec
+  direction: KrDirection
+  baseline: number
+  target: number
+  unit: string
+  weight: number
+  dataSource: string
+  latestEvaluation: Pick<KrEvaluation, 'actual' | 'score' | 'evaluatedAt' | 'kind'> | null
+}
+
+export interface ObjectiveLayer extends ManagementLayerBase {
+  objective: Pick<
+    Objective,
+    'id' | 'title' | 'cycleStart' | 'cycleEnd' | 'status' | 'source'
+  > | null
+  keyResults: ManagementKeyResultSummary[]
+  score: ObjectiveScore | null
+}
+
+export interface ManagementTaskSummary {
+  id: string
+  title: string
+  status: TaskStatus
+  priority: TaskPriority
+  taskType: TaskType
+  agentRole: AgentRole
+  accountTrackId: string | null
+  skuId: string | null
+  sprintId: string | null
+  deliverable: string
+  blockedReason: string | null
+  errorMessage: string | null
+  retryCount: number
+  estimatedCostUsd: number
+  actualCostUsd: number
+  targetArtifactId: string | null
+  createdAt: string
+  updatedAt: string
+  completedAt: string | null
+}
+
+export interface ManagementBlockerSummary {
+  taskId: string
+  title: string
+  status: TaskStatus
+  priority: TaskPriority
+  blockedReason: string | null
+  errorMessage: string | null
+}
+
+export interface ManagementSprintSummary {
+  id: string
+  name: string
+  goal: string
+  startDate: string
+  endDate: string
+  status: Sprint['status']
+  closedAt: string | null
+}
+
+export interface ManagementArtifactSummary {
+  id: string
+  kind: Asset['kind']
+  versionNo: number
+  outputLabel: string | null
+  verificationStatus: AssetVerificationStatus
+  taskId: string | null
+  runId: string | null
+  skuId: string | null
+  sha256: string
+  durationMs: number | null
+  createdAt: string
+  /** 是否为已验收产物（复用 acceptance/accepted-artifact.ts 的单一判定） */
+  isAccepted: boolean
+  rejectionReason: string | null
+  origin: 'task_output' | 'imported_asset'
+  /** 媒体类产物只能给出宿主证据引用，不返回可伪造的正文 */
+  media: boolean
+}
+
+export interface DeliveryLayer extends ManagementLayerBase {
+  activeSprint: ManagementSprintSummary | null
+  sprints: ManagementIndex<ManagementSprintSummary>
+  taskStatusCounts: Record<TaskStatus, number>
+  tasks: ManagementIndex<ManagementTaskSummary>
+  blockers: ManagementIndex<ManagementBlockerSummary>
+  artifacts: ManagementIndex<ManagementArtifactSummary>
+}
+
+export interface ManagementToolSummary {
+  name: string
+  description: string
+  riskLevel: string
+  allowedRoles: AgentRole[]
+  requiredCapability?: string
+  estimatedCostUsd?: number
+  source?: string
+  status?: string
+}
+
+export interface ResourceLayer extends ManagementLayerBase {
+  capabilities: PlannerExecutionCapability[]
+  tools: ManagementToolSummary[]
+  runtimeBindings: Array<Pick<
+    RuntimeBinding,
+    'agentRole' | 'runtimeId' | 'modelOverride' | 'mediaRuntimeId' | 'enableAiMediaGen' | 'scope'
+  >>
+}
+
+export interface ManagementCostSummary {
+  id: string
+  category: CostEntry['category']
+  provider: string
+  model: string
+  amountUsd: number | null
+  amount: number | null
+  currency: string | null
+  source: CostEntry['source']
+  evidenceRef: string | null
+  occurredAt: string
+  taskId: string | null
+  runId: string | null
+  accountTrackId: string | null
+  skuId: string | null
+  reservationId: string | null
+  reconciliationStatus: CostEntry['reconciliationStatus'] | null
+}
+
+export interface ManagementReservationSummary {
+  id: string
+  taskId: string | null
+  runId: string | null
+  accountTrackId: string | null
+  skuId: string | null
+  toolName: string
+  provider: string
+  operationKey: string
+  maxUsd: number
+  estimateUsd: number | null
+  capEvidenceRef: string
+  status: ProductionReservation['status']
+  expiresAt: string
+  resolvedAt: string | null
+  releaseReason: string | null
+  createdAt: string
+  receiptAmountUsd: number | null
+}
+
+export interface FinanceLayer extends ManagementLayerBase {
+  budget: {
+    dailyLimitUsd: number
+    monthlyLimitUsd: number
+    productionBudgetConfirmed: boolean
+    dailySpentUsd: number
+    monthlySpentUsd: number
+    dailyPendingUsd: number
+    monthlyPendingUsd: number
+  }
+  actualCosts: ManagementIndex<ManagementCostSummary>
+  reservations: ManagementIndex<ManagementReservationSummary>
+}
+
+export interface ManagementMetricSummary extends MetricSnapshot {
+  accountName: string | null
+}
+
+export interface ManagementPublishSummary {
+  id: string
+  taskId: string
+  accountTrackId: string
+  artifactId: string | null
+  platform: Platform
+  platformContentId: string
+  publishedUrl: string | null
+  source: PublishRecord['source']
+  publishedAt: string
+}
+
+export interface GrowthLayer extends ManagementLayerBase {
+  metrics: ManagementIndex<ManagementMetricSummary>
+  publishes: ManagementIndex<ManagementPublishSummary>
+}
+
+export interface ManagementMemorySummary {
+  id: string
+  kind: 'ceo_instruction' | 'approved_retro'
+  source: 'ceo' | 'retro'
+  content: string
+  createdAt: string
+  sourceRetrospectiveId: string | null
+  approvedContentHash: string | null
+}
+
+export interface LearningLayer extends ManagementLayerBase {
+  memories: ManagementIndex<ManagementMemorySummary>
+}
+
+export interface ConstraintAccountCapability {
+  accountId: string
+  accountName: string
+  platform: Platform
+  capabilities: AccountCapabilities
+  dailyPublishLimit: number
+  minPublishIntervalMin: number
+  dailyBudgetUsd: number
+  landingUrl: string | null
+}
+
+export interface ConstraintApprovalSummary {
+  id: string
+  kind: Approval['kind']
+  title: string
+  detail: string
+  status: Approval['status']
+  taskId: string | null
+  accountTrackId: string | null
+  artifactId: string | null
+  createdAt: string
+}
+
+export interface ConstraintLayer extends ManagementLayerBase {
+  accountCapabilities: ConstraintAccountCapability[]
+  platformProfiles: PlatformProfile[]
+  budgetLimits: FinanceLayer['budget']
+  pendingApprovals: ManagementIndex<ConstraintApprovalSummary>
+}
+
+export interface ManagementContext {
+  projectId: string
+  generatedAt: string
+  business: BusinessLayer
+  objective: ObjectiveLayer
+  delivery: DeliveryLayer
+  resource: ResourceLayer
+  finance: FinanceLayer
+  growth: GrowthLayer
+  learning: LearningLayer
+  constraint: ConstraintLayer
+}
+
+// ==================== 装配 ====================
+
+const TASK_STATUSES: TaskStatus[] = [
+  'todo',
+  'running',
+  'needs_you',
+  'review',
+  'done',
+  'failed',
+  'cancelled'
+]
+
+function emptyTaskStatusCounts(): Record<TaskStatus, number> {
+  return Object.fromEntries(TASK_STATUSES.map((status) => [status, 0])) as Record<TaskStatus, number>
+}
+
+function summarizeAccount(account: AccountTrack): ManagementAccountSummary {
+  return {
+    id: account.id,
+    name: account.name,
+    platform: account.platform,
+    accountKind: account.accountKind,
+    stage: account.stage,
+    objectiveTitle: account.objectiveTitle,
+    objectiveTarget: account.objectiveTarget,
+    objectiveCurrent: account.objectiveCurrent,
+    objectiveUnit: account.objectiveUnit,
+    dailyPublishLimit: account.dailyPublishLimit,
+    minPublishIntervalMin: account.minPublishIntervalMin,
+    dailyBudgetUsd: account.dailyBudgetUsd,
+    statusLight: account.statusLight
+  }
+}
+
+function summarizeSku(sku: Sku): ManagementSkuSummary {
+  return {
+    id: sku.id,
+    code: sku.code,
+    name: sku.name,
+    category: sku.category,
+    tier: sku.tier,
+    grossMarginRate: sku.grossMarginRate,
+    sellingPoints: [...sku.sellingPoints],
+    budgetDailyUsd: sku.budgetDailyUsd
+  }
+}
+
+function summarizeSprint(sprint: Sprint): ManagementSprintSummary {
+  return {
+    id: sprint.id,
+    name: sprint.name,
+    goal: sprint.goal,
+    startDate: sprint.startDate,
+    endDate: sprint.endDate,
+    status: sprint.status,
+    closedAt: sprint.closedAt
+  }
+}
+
+function summarizeTask(task: Task): ManagementTaskSummary {
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    priority: task.priority,
+    taskType: task.taskType,
+    agentRole: task.agentRole,
+    accountTrackId: task.accountTrackId,
+    skuId: task.skuId,
+    sprintId: task.sprintId,
+    deliverable: task.deliverable,
+    blockedReason: task.blockedReason,
+    errorMessage: task.errorMessage,
+    retryCount: task.retryCount,
+    estimatedCostUsd: task.estimatedCostUsd,
+    actualCostUsd: task.actualCostUsd,
+    targetArtifactId: task.targetArtifactId,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+    completedAt: task.completedAt
+  }
+}
+
+function isBlockedTask(task: Task): boolean {
+  return (
+    task.status === 'needs_you' ||
+    task.status === 'failed' ||
+    task.status === 'review' ||
+    Boolean(task.blockedReason)
+  )
+}
+
+function summarizeArtifact(store: AdeStore, projectId: string, asset: Asset): ManagementArtifactSummary {
+  const accepted = isAcceptedArtifact(store, projectId, asset)
+  return {
+    id: asset.id,
+    kind: asset.kind,
+    versionNo: asset.versionNo,
+    outputLabel: asset.outputLabel,
+    verificationStatus: asset.verificationStatus,
+    taskId: asset.taskId,
+    runId: asset.runId,
+    skuId: asset.skuId,
+    sha256: asset.sha256,
+    durationMs: asset.durationMs,
+    createdAt: asset.createdAt,
+    isAccepted: accepted,
+    rejectionReason: accepted ? null : acceptedArtifactRejectionReason(store, projectId, asset),
+    origin: isImportedArtifact(asset) ? 'imported_asset' : 'task_output',
+    media: !TEXT_INPUT_KINDS.has(asset.kind)
+  }
+}
+
+function summarizeReservation(reservation: ProductionReservation): ManagementReservationSummary {
+  return {
+    id: reservation.id,
+    taskId: reservation.taskId,
+    runId: reservation.runId,
+    accountTrackId: reservation.accountTrackId,
+    skuId: reservation.skuId,
+    toolName: reservation.toolName,
+    provider: reservation.provider,
+    operationKey: reservation.operationKey,
+    maxUsd: reservation.maxUsd,
+    estimateUsd: reservation.estimateUsd,
+    capEvidenceRef: reservation.capEvidenceRef,
+    status: reservation.status,
+    expiresAt: reservation.expiresAt,
+    resolvedAt: reservation.resolvedAt,
+    releaseReason: reservation.releaseReason,
+    createdAt: reservation.createdAt,
+    receiptAmountUsd: reservation.receipt?.amountUsd ?? null
+  }
+}
+
+function compareIsoDesc(a: string | null, b: string | null): number {
+  if (a === b) return 0
+  if (!a) return 1
+  if (!b) return -1
+  return a < b ? 1 : -1
+}
+
+export function buildManagementContext(
+  store: AdeStore,
+  projectId: string,
+  options?: BuildManagementContextOptions
+): ManagementContext {
+  const project = store.getProject(projectId)
+  if (!project) {
+    throw new Error(`Project not found: ${projectId}`)
+  }
+
+  const limits = {
+    accounts: resolveLimit(options?.accountLimit, MANAGEMENT_CONTEXT_LIMITS.accounts),
+    skus: resolveLimit(options?.skuLimit, MANAGEMENT_CONTEXT_LIMITS.skus),
+    tasks: resolveLimit(options?.taskLimit, MANAGEMENT_CONTEXT_LIMITS.tasks),
+    artifacts: resolveLimit(options?.artifactLimit, MANAGEMENT_CONTEXT_LIMITS.artifacts),
+    metrics: resolveLimit(options?.metricLimit, MANAGEMENT_CONTEXT_LIMITS.metrics),
+    publishes: resolveLimit(options?.publishLimit, MANAGEMENT_CONTEXT_LIMITS.publishes),
+    costs: resolveLimit(options?.costLimit, MANAGEMENT_CONTEXT_LIMITS.costs),
+    memories: resolveLimit(options?.memoryLimit, MANAGEMENT_CONTEXT_LIMITS.memories),
+    approvals: resolveLimit(options?.approvalLimit, MANAGEMENT_CONTEXT_LIMITS.approvals),
+    sprints: resolveLimit(options?.sprintLimit, MANAGEMENT_CONTEXT_LIMITS.sprints)
+  }
+
+  // ---------- business ----------
+  const profile = store.getBotProfile(projectId)
+  const accountTracks = store.listAccountTracks(projectId)
+  const skus = store.listSkus(projectId)
+  const accountsIndex = buildIndex(
+    '账号',
+    [...accountTracks]
+      .sort((a, b) => compareIsoDesc(a.createdAt, b.createdAt))
+      .map(summarizeAccount),
+    limits.accounts
+  )
+  const skusIndex = buildIndex(
+    'SKU',
+    [...skus].sort((a, b) => compareIsoDesc(a.createdAt, b.createdAt)).map(summarizeSku),
+    limits.skus
+  )
+  const business: BusinessLayer = {
+    ...layerMeta([accountsIndex, skusIndex]),
+    project: {
+      id: project.id,
+      name: project.name,
+      market: project.market,
+      category: project.category,
+      domain: project.businessProfile.domain,
+      goal: project.businessProfile.goal,
+      purpose: project.businessProfile.purpose
+    },
+    botProfile: {
+      name: profile.name,
+      tagline: profile.tagline
+    },
+    accounts: accountsIndex,
+    skus: skusIndex
+  }
+
+  // ---------- objective ----------
+  const objective = store.getActiveObjective(projectId)
+  const keyResults = objective ? store.listKeyResults(objective.id) : []
+  const latestEvaluations = objective ? store.getLatestKrEvaluations(objective.id) : []
+  const evaluationByKr = new Map(latestEvaluations.map((evaluation) => [evaluation.keyResultId, evaluation]))
+  const score =
+    objective && latestEvaluations.length > 0
+      ? scoreKeyResults(
+          keyResults,
+          new Map(latestEvaluations.map((evaluation) => [evaluation.keyResultId, evaluation.score]))
+        )
+      : null
+  const objectiveLayer: ObjectiveLayer = {
+    truncated: false,
+    truncationNote: null,
+    objective: objective
+      ? {
+          id: objective.id,
+          title: objective.title,
+          cycleStart: objective.cycleStart,
+          cycleEnd: objective.cycleEnd,
+          status: objective.status,
+          source: objective.source
+        }
+      : null,
+    keyResults: keyResults.map((kr): ManagementKeyResultSummary => {
+      const evaluation = evaluationByKr.get(kr.id)
+      return {
+        id: kr.id,
+        title: kr.title,
+        metric: kr.metric,
+        direction: kr.direction,
+        baseline: kr.baseline,
+        target: kr.target,
+        unit: kr.unit,
+        weight: kr.weight,
+        dataSource: kr.dataSource,
+        latestEvaluation: evaluation
+          ? {
+              actual: evaluation.actual,
+              score: evaluation.score,
+              evaluatedAt: evaluation.evaluatedAt,
+              kind: evaluation.kind
+            }
+          : null
+      }
+    }),
+    score
+  }
+
+  // ---------- delivery ----------
+  const tasks = store.listTasks(projectId)
+  const taskStatusCounts = emptyTaskStatusCounts()
+  for (const task of tasks) {
+    taskStatusCounts[task.status] = (taskStatusCounts[task.status] ?? 0) + 1
+  }
+  const sprints = store.listSprints(projectId)
+  const activeSprint = store.getActiveSprint(projectId)
+  const sprintsIndex = buildIndex('Sprint', sprints.map(summarizeSprint), limits.sprints)
+  const tasksIndex = buildIndex('任务', tasks.map(summarizeTask), limits.tasks)
+  const blockers = tasks.filter(isBlockedTask)
+  const blockersIndex = buildIndex(
+    '阻塞任务',
+    blockers.map((task): ManagementBlockerSummary => ({
+      taskId: task.id,
+      title: task.title,
+      status: task.status,
+      priority: task.priority,
+      blockedReason: task.blockedReason,
+      errorMessage: task.errorMessage
+    })),
+    limits.tasks
+  )
+  const assets = store.listAssets(projectId)
+  const artifactsIndex = buildIndex(
+    '产物',
+    assets.map((asset) => summarizeArtifact(store, projectId, asset)),
+    limits.artifacts
+  )
+  const delivery: DeliveryLayer = {
+    ...layerMeta([sprintsIndex, tasksIndex, blockersIndex, artifactsIndex]),
+    activeSprint: activeSprint ? summarizeSprint(activeSprint) : null,
+    sprints: sprintsIndex,
+    taskStatusCounts,
+    tasks: tasksIndex,
+    blockers: blockersIndex,
+    artifacts: artifactsIndex
+  }
+
+  // ---------- resource ----------
+  const runtimeBindings = store.listRuntimeBindings(projectId).map((binding) => ({
+    agentRole: binding.agentRole,
+    runtimeId: binding.runtimeId,
+    modelOverride: binding.modelOverride,
+    mediaRuntimeId: binding.mediaRuntimeId,
+    enableAiMediaGen: binding.enableAiMediaGen,
+    scope: binding.scope
+  }))
+  const resource: ResourceLayer = {
+    truncated: false,
+    truncationNote: null,
+    capabilities: plannerExecutionCapabilities(),
+    tools: listBuiltinTools().map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      riskLevel: tool.riskLevel,
+      allowedRoles: [...tool.allowedRoles],
+      ...(tool.requiredCapability ? { requiredCapability: tool.requiredCapability } : {}),
+      estimatedCostUsd: tool.estimatedCostUsd,
+      source: tool.source,
+      status: tool.status
+    })),
+    runtimeBindings
+  }
+
+  // ---------- finance ----------
+  const budget = {
+    dailyLimitUsd: project.budgetDailyUsd,
+    monthlyLimitUsd: project.budgetMonthlyUsd,
+    productionBudgetConfirmed: project.productionBudgetConfirmed === true,
+    dailySpentUsd: store.getDailySpend({ projectId }),
+    monthlySpentUsd: store.getMonthlySpend({ projectId }),
+    dailyPendingUsd: store.pendingProductionUsd({ projectId }, 'day'),
+    monthlyPendingUsd: store.pendingProductionUsd({ projectId }, 'month')
+  }
+  const actualCosts = listActualCosts(store, projectId).map((entry): ManagementCostSummary => ({
+    id: entry.id,
+    category: entry.category,
+    provider: entry.provider,
+    model: entry.model,
+    amountUsd: entry.amountUsd,
+    amount: entry.amount,
+    currency: entry.currency,
+    source: entry.source,
+    evidenceRef: entry.evidenceRef,
+    occurredAt: entry.occurredAt,
+    taskId: entry.taskId,
+    runId: entry.taskRunId ?? null,
+    accountTrackId: entry.accountTrackId,
+    skuId: entry.skuId,
+    reservationId: entry.reservationId ?? null,
+    reconciliationStatus: entry.reconciliationStatus ?? null
+  }))
+  const costsIndex = buildIndex('实际费用', actualCosts, limits.costs)
+  const reservations = store
+    .listProductionReservations(projectId)
+    .map(summarizeReservation)
+    .sort((a, b) => compareIsoDesc(a.createdAt, b.createdAt))
+  const reservationsIndex = buildIndex('费用预占', reservations, limits.costs)
+  const finance: FinanceLayer = {
+    ...layerMeta([costsIndex, reservationsIndex]),
+    budget,
+    actualCosts: costsIndex,
+    reservations: reservationsIndex
+  }
+
+  // ---------- growth ----------
+  const accountNameById = new Map(accountTracks.map((account) => [account.id, account.name]))
+  const metricSnapshots = store
+    .listMetricSnapshots({ accountTrackIds: accountTracks.map((account) => account.id) })
+    .map((snapshot): ManagementMetricSummary => ({
+      ...snapshot,
+      accountName: accountNameById.get(snapshot.accountTrackId) ?? null
+    }))
+    .sort((a, b) => {
+      const byDate = compareIsoDesc(a.observedDate, b.observedDate)
+      if (byDate !== 0) return byDate
+      return compareIsoDesc(a.capturedAt, b.capturedAt)
+    })
+  const metricsIndex = buildIndex('指标快照', metricSnapshots, limits.metrics)
+  const publishes = store
+    .listPublishRecords(projectId)
+    .map((record): ManagementPublishSummary => ({
+      id: record.id,
+      taskId: record.taskId,
+      accountTrackId: record.accountTrackId,
+      artifactId: record.artifactId,
+      platform: record.platform,
+      platformContentId: record.platformContentId,
+      publishedUrl: record.publishedUrl,
+      source: record.source,
+      publishedAt: record.publishedAt
+    }))
+    .sort((a, b) => compareIsoDesc(a.publishedAt, b.publishedAt))
+  const publishesIndex = buildIndex('已登记发布内容', publishes, limits.publishes)
+  const growth: GrowthLayer = {
+    ...layerMeta([metricsIndex, publishesIndex]),
+    metrics: metricsIndex,
+    publishes: publishesIndex
+  }
+
+  // ---------- learning ----------
+  // 只带已确认的来源：CEO 交代，以及经过批准且内容哈希匹配的复盘经验。
+  const promptMemories = withMemoryApproval(
+    store,
+    selectMemoryForPrompt(store.listProjectMemory(projectId))
+  )
+  const approvedMemories = promptMemories
+    .filter((entry) => entry.source === 'ceo' || entry.approvedRetro)
+    .map((entry): ManagementMemorySummary => ({
+      id: entry.id,
+      kind: entry.source === 'ceo' ? 'ceo_instruction' : 'approved_retro',
+      source: entry.source,
+      content: entry.content,
+      createdAt: entry.createdAt,
+      sourceRetrospectiveId: entry.sourceRetrospectiveId,
+      approvedContentHash: entry.approvedContentHash ?? null
+    }))
+  const memoriesIndex = buildIndex('已批准经验', approvedMemories, limits.memories)
+  const learning: LearningLayer = {
+    ...layerMeta([memoriesIndex]),
+    memories: memoriesIndex
+  }
+
+  // ---------- constraint ----------
+  const usedPlatforms = Array.from(new Set(accountTracks.map((account) => account.platform)))
+  const platformProfiles =
+    usedPlatforms.length > 0
+      ? usedPlatforms
+          .map((platform) => getPlatformProfile(platform))
+          .filter((profile): profile is PlatformProfile => profile !== null)
+      : listOpenedPlatforms()
+  const pendingApprovals = store
+    .listApprovals(projectId)
+    .filter((approval) => approval.status === 'pending')
+    .map((approval): ConstraintApprovalSummary => ({
+      id: approval.id,
+      kind: approval.kind,
+      title: approval.title,
+      detail: approval.detail,
+      status: approval.status,
+      taskId: approval.taskId,
+      accountTrackId: approval.accountTrackId,
+      artifactId: approval.artifactId,
+      createdAt: approval.createdAt
+    }))
+    .sort((a, b) => compareIsoDesc(a.createdAt, b.createdAt))
+  const approvalsIndex = buildIndex('待审批', pendingApprovals, limits.approvals)
+  const constraint: ConstraintLayer = {
+    ...layerMeta([approvalsIndex]),
+    accountCapabilities: accountTracks.map((account) => ({
+      accountId: account.id,
+      accountName: account.name,
+      platform: account.platform,
+      capabilities: { ...account.capabilities },
+      dailyPublishLimit: account.dailyPublishLimit,
+      minPublishIntervalMin: account.minPublishIntervalMin,
+      dailyBudgetUsd: account.dailyBudgetUsd,
+      landingUrl: account.landingUrlOverride
+    })),
+    platformProfiles: platformProfiles.map((profile) => ({
+      ...profile,
+      contentTypes: [...profile.contentTypes],
+      supportedMetrics: [...profile.supportedMetrics],
+      skillIds: [...profile.skillIds],
+      accountKinds: [...profile.accountKinds]
+    })),
+    budgetLimits: { ...budget },
+    pendingApprovals: approvalsIndex
+  }
+
+  return {
+    projectId,
+    generatedAt: new Date().toISOString(),
+    business,
+    objective: objectiveLayer,
+    delivery,
+    resource,
+    finance,
+    growth,
+    learning,
+    constraint
+  }
+}
+
+// ==================== 中文提示词渲染 ====================
+
+function pushTruncation(lines: string[], layer: ManagementLayerBase): void {
+  if (!layer.truncated) return
+  lines.push(`[已截断] ${layer.truncationNote ?? '部分内容没有带'}`)
+}
+
+function yn(value: boolean): string {
+  return value ? '是' : '否'
+}
+
+function fmtNumber(value: number | null | undefined): string {
+  return value == null ? '无数据' : String(value)
+}
+
+function fmtMoney(value: number | null | undefined): string {
+  return value == null ? '无数据' : `$${value}`
+}
+
+function renderMetricValues(metric: MetricSnapshot): string {
+  const parts: string[] = []
+  if (metric.followers != null) parts.push(`粉丝 ${metric.followers}`)
+  if (metric.views != null) parts.push(`播放 ${metric.views}`)
+  if (metric.completionRate != null) parts.push(`完播率 ${metric.completionRate}`)
+  if (metric.completedViews != null) parts.push(`完播次数 ${metric.completedViews}`)
+  if (metric.completionViews != null) parts.push(`完播统计播放 ${metric.completionViews}`)
+  if (metric.clicks != null) parts.push(`点击 ${metric.clicks}`)
+  if (metric.organicGmvUsd != null) parts.push(`自然 GMV ${fmtMoney(metric.organicGmvUsd)}`)
+  if (metric.paidGmvUsd != null) parts.push(`付费 GMV ${fmtMoney(metric.paidGmvUsd)}`)
+  if (metric.adSpendUsd != null) parts.push(`广告花费 ${fmtMoney(metric.adSpendUsd)}`)
+  return parts.length > 0 ? parts.join('，') : '无指标值'
+}
+
+function renderAccountCapability(capability: AccountCapabilities): string {
+  return `浏览 ${yn(capability.canBrowse)}，发布 ${yn(capability.canPublish)}，挂商品 ${yn(capability.canAttachProduct)}，自动发布 ${yn(capability.canAutoPublish)}，广告花费 ${yn(capability.canSpendAds)}`
+}
+
+/** 把八层管理上下文渲染成放进提示词的中文文本；只使用上下文中已有的数字与结论 */
+export function renderManagementContextAsText(ctx: ManagementContext): string {
+  const lines: string[] = []
+
+  // 1. business
+  lines.push('【业务】')
+  pushTruncation(lines, ctx.business)
+  const project = ctx.business.project
+  lines.push(
+    `项目：${project.name}（市场：${project.market}，品类：${project.category}，业务领域：${project.domain}，经营目标：${project.goal ?? '未确认'}，用途：${project.purpose}）`
+  )
+  lines.push(`管家介绍：${ctx.business.botProfile.name}（${ctx.business.botProfile.tagline}）`)
+  lines.push(`账号（共 ${ctx.business.accounts.total} 个）：`)
+  if (ctx.business.accounts.items.length > 0) {
+    for (const account of ctx.business.accounts.items) {
+      lines.push(
+        `- ${account.name}（${account.platform}，${account.accountKind}，阶段 ${account.stage}，阶段目标：${account.objectiveTitle} ${account.objectiveCurrent}/${account.objectiveTarget}${account.objectiveUnit ? ` ${account.objectiveUnit}` : ''}，日发布上限 ${account.dailyPublishLimit}，最短发布间隔 ${account.minPublishIntervalMin} 分钟，日预算 ${fmtMoney(account.dailyBudgetUsd)}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无账号）')
+  }
+  lines.push(`SKU（共 ${ctx.business.skus.total} 个）：`)
+  if (ctx.business.skus.items.length > 0) {
+    for (const sku of ctx.business.skus.items) {
+      lines.push(
+        `- ${sku.code} ${sku.name}（${sku.tier} 级，品类 ${sku.category}，毛利率 ${sku.grossMarginRate}，日预算 ${fmtMoney(sku.budgetDailyUsd)}，卖点：${sku.sellingPoints.length > 0 ? sku.sellingPoints.join('、') : '暂无'}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无 SKU）')
+  }
+
+  // 2. objective
+  lines.push('【目标】')
+  if (ctx.objective.objective) {
+    const objective = ctx.objective.objective
+    lines.push(
+      `当前周期：${objective.cycleStart} 至 ${objective.cycleEnd}（${objective.status}，来源 ${objective.source}）：${objective.title}`
+    )
+    if (ctx.objective.keyResults.length > 0) {
+      for (const kr of ctx.objective.keyResults) {
+        const evaluation = kr.latestEvaluation
+        const actual =
+          evaluation?.actual != null
+            ? `${evaluation.actual}${kr.unit ? ` ${kr.unit}` : ''}`
+            : '暂无数据'
+        const scoreText =
+          evaluation?.score != null ? `${evaluation.score}` : '未评分'
+        lines.push(
+          `- ${kr.title}：目标 ${kr.target}${kr.unit ? ` ${kr.unit}` : ''}，基线 ${kr.baseline}，方向 ${kr.direction}，权重 ${kr.weight}，当前 ${actual}，评分 ${scoreText}，数据来源：${kr.dataSource}`
+        )
+      }
+    } else {
+      lines.push('- （暂无关键结果）')
+    }
+    if (ctx.objective.score) {
+      lines.push(
+        `目标得分：${ctx.objective.score.score ?? '无数据'}（${ctx.objective.score.verdict}，已评 ${ctx.objective.score.evaluatedCount} 条，缺数据 ${ctx.objective.score.missingDataCount} 条）`
+      )
+    } else {
+      lines.push('目标得分：暂无评分')
+    }
+  } else {
+    lines.push('当前没有进行中的周期目标。')
+  }
+
+  // 3. delivery
+  lines.push('【交付】')
+  pushTruncation(lines, ctx.delivery)
+  if (ctx.delivery.activeSprint) {
+    const sprint = ctx.delivery.activeSprint
+    lines.push(
+      `当前 Sprint：${sprint.name}（${sprint.startDate} 至 ${sprint.endDate}，${sprint.status}）：${sprint.goal}`
+    )
+  } else {
+    lines.push('当前 Sprint：无')
+  }
+  lines.push(`历史 Sprint（共 ${ctx.delivery.sprints.total} 个）：${ctx.delivery.sprints.items.length > 0 ? ctx.delivery.sprints.items.map((sprint) => `${sprint.name}（${sprint.status}）`).join('；') : '暂无'}`)
+  lines.push(
+    `任务状态统计：todo ${ctx.delivery.taskStatusCounts.todo}，running ${ctx.delivery.taskStatusCounts.running}，needs_you ${ctx.delivery.taskStatusCounts.needs_you}，review ${ctx.delivery.taskStatusCounts.review}，done ${ctx.delivery.taskStatusCounts.done}，failed ${ctx.delivery.taskStatusCounts.failed}，cancelled ${ctx.delivery.taskStatusCounts.cancelled}`
+  )
+  lines.push(`任务（共 ${ctx.delivery.tasks.total} 条）：`)
+  if (ctx.delivery.tasks.items.length > 0) {
+    for (const task of ctx.delivery.tasks.items) {
+      const extra = [
+        task.blockedReason ? `阻塞：${task.blockedReason}` : '',
+        task.errorMessage ? `错误：${task.errorMessage}` : '',
+        `重试 ${task.retryCount}`,
+        `预估费用 ${fmtMoney(task.estimatedCostUsd)}`,
+        `实际费用 ${fmtMoney(task.actualCostUsd)}`
+      ].filter(Boolean)
+      lines.push(
+        `- [${task.status}] ${task.title}（${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无任务）')
+  }
+  lines.push(`阻塞与待关注（共 ${ctx.delivery.blockers.total} 条）：`)
+  if (ctx.delivery.blockers.items.length > 0) {
+    for (const blocker of ctx.delivery.blockers.items) {
+      const reason = blocker.blockedReason ?? blocker.errorMessage ?? ''
+      lines.push(
+        `- [${blocker.status}] ${blocker.title}（${blocker.priority}）${reason ? `：${reason}` : ''}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push(`产物（共 ${ctx.delivery.artifacts.total} 条）：`)
+  if (ctx.delivery.artifacts.items.length > 0) {
+    for (const artifact of ctx.delivery.artifacts.items) {
+      const originText = artifact.origin === 'imported_asset' ? '导入素材' : '任务产出'
+      lines.push(
+        `- [${artifact.isAccepted ? '已验收' : '未验收'}] ${artifact.id}（${artifact.kind} v${artifact.versionNo}，${originText}，核验状态 ${artifact.verificationStatus}${artifact.rejectionReason ? `，拒绝原因 ${artifact.rejectionReason}` : ''}${artifact.outputLabel ? `，标签 ${artifact.outputLabel}` : ''}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无产物）')
+  }
+
+  // 4. resource
+  lines.push('【资源】')
+  lines.push('执行能力：')
+  if (ctx.resource.capabilities.length > 0) {
+    for (const capability of ctx.resource.capabilities) {
+      lines.push(
+        `- ${capability.executorId}：入口工具 ${capability.entryTool}（状态 ${capability.entryToolStatus}），可用角色 ${capability.allowedRoles.length > 0 ? capability.allowedRoles.join('、') : '无'}，接受输入产物 ${yn(capability.acceptsInputArtifactIds)}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push('工具注册表：')
+  if (ctx.resource.tools.length > 0) {
+    for (const tool of ctx.resource.tools) {
+      lines.push(
+        `- ${tool.name}（状态 ${tool.status ?? '未知'}，风险 ${tool.riskLevel}，来源 ${tool.source ?? '未知'}，角色 ${tool.allowedRoles.join('、')}，预估费用 ${fmtMoney(tool.estimatedCostUsd)}${tool.requiredCapability ? `，需要能力 ${tool.requiredCapability}` : ''}）：${tool.description}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push('运行时绑定：')
+  if (ctx.resource.runtimeBindings.length > 0) {
+    for (const binding of ctx.resource.runtimeBindings) {
+      lines.push(
+        `- ${binding.agentRole} → ${binding.runtimeId}（模型：${binding.modelOverride ?? '默认'}，媒体运行时：${binding.mediaRuntimeId ?? '无'}，启用 AI 媒体生成 ${yn(binding.enableAiMediaGen)}，来源 ${binding.scope}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+
+  // 5. finance
+  lines.push('【财务】')
+  pushTruncation(lines, ctx.finance)
+  const budget = ctx.finance.budget
+  lines.push(
+    `预算上限：日 ${fmtMoney(budget.dailyLimitUsd)}，月 ${fmtMoney(budget.monthlyLimitUsd)}（生产预算已确认 ${yn(budget.productionBudgetConfirmed)}）`
+  )
+  lines.push(
+    `已花费：日 ${fmtMoney(budget.dailySpentUsd)}，月 ${fmtMoney(budget.monthlySpentUsd)}；预占：日 ${fmtMoney(budget.dailyPendingUsd)}，月 ${fmtMoney(budget.monthlyPendingUsd)}`
+  )
+  lines.push(`实际费用（共 ${ctx.finance.actualCosts.total} 条）：`)
+  if (ctx.finance.actualCosts.items.length > 0) {
+    for (const cost of ctx.finance.actualCosts.items) {
+      lines.push(
+        `- ${cost.occurredAt} ${cost.category} ${cost.provider}${cost.model ? `/${cost.model}` : ''}：${fmtMoney(cost.amountUsd)}（来源 ${cost.source}${cost.evidenceRef ? `，凭证 ${cost.evidenceRef}` : ''}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push(`费用预占（共 ${ctx.finance.reservations.total} 条）：`)
+  if (ctx.finance.reservations.items.length > 0) {
+    for (const reservation of ctx.finance.reservations.items) {
+      lines.push(
+        `- [${reservation.status}] ${reservation.toolName}（${reservation.provider}，上限 ${fmtMoney(reservation.maxUsd)}，预估 ${fmtMoney(reservation.estimateUsd)}，凭证金额 ${fmtMoney(reservation.receiptAmountUsd)}，到期 ${reservation.expiresAt}）`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+
+  // 6. growth
+  lines.push('【增长】')
+  pushTruncation(lines, ctx.growth)
+  lines.push(`指标快照（共 ${ctx.growth.metrics.total} 条）：`)
+  if (ctx.growth.metrics.items.length > 0) {
+    for (const metric of ctx.growth.metrics.items) {
+      const account = metric.accountName ? `${metric.accountName}（${metric.accountTrackId}）` : metric.accountTrackId
+      const video = metric.platformVideoId ? `，内容 ${metric.platformVideoId}` : ''
+      lines.push(
+        `- ${metric.observedDate} ${account} ${metric.scope}（${metric.valueType}，来源 ${metric.source}，采集 ${metric.capturedAt}）${metric.periodStart && metric.periodEnd ? `，周期 ${metric.periodStart} 至 ${metric.periodEnd}` : ''}${video}${metric.evidenceRef ? `，证据 ${metric.evidenceRef}` : ''}：${renderMetricValues(metric)}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push(`已登记发布内容（共 ${ctx.growth.publishes.total} 条）：`)
+  if (ctx.growth.publishes.items.length > 0) {
+    for (const publish of ctx.growth.publishes.items) {
+      lines.push(
+        `- ${publish.platform} ${publish.platformContentId}（账号 ${publish.accountTrackId}，任务 ${publish.taskId}，发布时间 ${publish.publishedAt}，来源 ${publish.source}）${publish.publishedUrl ? `：${publish.publishedUrl}` : ''}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+
+  // 7. learning
+  lines.push('【学习】')
+  pushTruncation(lines, ctx.learning)
+  lines.push(`已批准经验（共 ${ctx.learning.memories.total} 条）：`)
+  if (ctx.learning.memories.items.length > 0) {
+    for (const memory of ctx.learning.memories.items) {
+      const label = memory.kind === 'ceo_instruction' ? 'CEO 交代' : '复盘经验'
+      lines.push(`- （${label}，${memory.createdAt}）${memory.content}`)
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+
+  // 8. constraint
+  lines.push('【约束】')
+  pushTruncation(lines, ctx.constraint)
+  lines.push('账号能力：')
+  if (ctx.constraint.accountCapabilities.length > 0) {
+    for (const item of ctx.constraint.accountCapabilities) {
+      lines.push(
+        `- ${item.accountName}（${item.platform}）：${renderAccountCapability(item.capabilities)}；日发布上限 ${item.dailyPublishLimit}，最短发布间隔 ${item.minPublishIntervalMin} 分钟，日预算 ${fmtMoney(item.dailyBudgetUsd)}，落地页 ${item.landingUrl ?? '未设置'}`
+      )
+    }
+  } else {
+    lines.push('- （暂无账号）')
+  }
+  lines.push('平台画像：')
+  if (ctx.constraint.platformProfiles.length > 0) {
+    for (const profile of ctx.constraint.platformProfiles) {
+      lines.push(
+        `- ${profile.label}（${profile.id}，${profile.opened ? '已开放' : '未开放'}）：内容类型 ${profile.contentTypes.join('、')}，支持指标 ${profile.supportedMetrics.join('、')}，支持账号类型 ${profile.accountKinds.join('、')}，发布角色 ${profile.publishRole ?? '无'}，支持挂商品 ${yn(profile.supportsProductAttachment)}，广告花费开放 ${yn(profile.adsSpendEnabled)}`
+      )
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+  lines.push(
+    `预算上限：日 ${fmtMoney(ctx.constraint.budgetLimits.dailyLimitUsd)}，月 ${fmtMoney(ctx.constraint.budgetLimits.monthlyLimitUsd)}（生产预算已确认 ${yn(ctx.constraint.budgetLimits.productionBudgetConfirmed)}）`
+  )
+  lines.push(`待审批（共 ${ctx.constraint.pendingApprovals.total} 条）：`)
+  if (ctx.constraint.pendingApprovals.items.length > 0) {
+    for (const approval of ctx.constraint.pendingApprovals.items) {
+      lines.push(`- ${approval.title}（${approval.kind}）：${approval.detail}`)
+    }
+  } else {
+    lines.push('- （暂无）')
+  }
+
+  return lines.join('\n')
+}
