@@ -101,7 +101,8 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [20, 'prompt_reference_trace_v20'],
         [21, 'approved_memory_snapshot_v21'],
         [22, 'production_cost_reservations_v22'],
-        [23, 'cost_reservation_lifecycle_v23']
+        [23, 'cost_reservation_lifecycle_v23'],
+        [24, 'manager_task_contract_v24']
       ])
 
       const sessionColumns = (
