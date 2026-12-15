@@ -1,0 +1,509 @@
+/**
+ * 有界 Manager Agent Loop（SPEC V1.1 §3.3）。
+ *
+ * 约定：
+ * - 模型调用次数与工具动作次数分别计数，预算统一用契约的 budgetStopReason() 判定。
+ * - callModel 由调用方注入，测试与本模块都不发起真实 CLI 调用。
+ * - 费用未知（costUsd 为 null 或省略）时保持未知，不得按 0 处理，也不参与「预算已用完」判断。
+ * - 预算耗尽不得丢弃整个回合：返回已得结论 + 未完成问题 + 继续建议。
+ * - 输出中的数字声明逐条用 validateNumberClaim() 校验；不合规的拒绝并明确标注。
+ * - 回合内跨动作累计恢复/新增任务次数；跨回合持久化是待办，由调用方在宿主层累计。
+ */
+import {
+  DEFAULT_MANAGER_TURN_BUDGET,
+  MANAGER_ERROR_CODES,
+  budgetStopReason,
+  validateNumberClaim,
+  type ManagerActionEnvelope,
+  type ManagerActionKind,
+  type ManagerActionReceipt,
+  type ManagerBudgetState,
+  type ManagerBudgetStopReason,
+  type ManagerErrorCode,
+  type ManagerNumberClaim,
+  type ManagerPolicy,
+  type ManagerTurn,
+  type ManagerTurnBudget
+} from '../../shared/manager-contracts'
+import type { AdeStore } from '../db/store'
+import { bindManagerActionProposal, parseManagerTurn } from './manager-actions'
+import { authorizeManagerAction, resolveManagerPolicy } from './manager-policy'
+
+// ==================== 注入接口 ====================
+
+/** 宿主工具：负责一类或多类管理动作的实际执行（内部含宿主校验/事务/幂等） */
+export interface ManagerTurnTool {
+  kinds: readonly ManagerActionKind[]
+  /** 供模型选择能力时参考的名称与说明 */
+  label?: string
+  description?: string
+  execute(envelope: ManagerActionEnvelope): Promise<ManagerActionReceipt> | ManagerActionReceipt
+}
+
+export interface ManagerTurnStep {
+  /** 第几次模型调用（从 1 开始） */
+  iteration: number
+  turn: ManagerTurn
+  receipts: ManagerActionReceipt[]
+  /** 该步结束后的预算快照 */
+  budgetState: ManagerBudgetState
+}
+
+export interface ManagerModelCallInput {
+  projectId: string
+  text: string
+  /** 第几次模型调用（从 1 开始） */
+  iteration: number
+  /** 已完成的步骤，含历史回合与真实工具回执 */
+  history: readonly ManagerTurnStep[]
+  policy: ManagerPolicy
+  tools: ReadonlyArray<{
+    kinds: readonly ManagerActionKind[]
+    label?: string
+    description?: string
+  }>
+  /** 本次调用前的预算状态（costUsd 为 null 表示费用未知） */
+  budgetState: ManagerBudgetState
+}
+
+export interface ManagerModelCallResult {
+  /** 模型原始输出，会被 ManagerTurn Schema 校验 */
+  output: unknown
+  /** 本次模型调用费用（USD）；未知或省略视为 null，禁止当作 0 */
+  costUsd?: number | null
+}
+
+export type ManagerCallModel = (
+  input: ManagerModelCallInput
+) => Promise<ManagerModelCallResult> | ManagerModelCallResult
+
+export interface ManagerRejectedClaim {
+  claim: ManagerNumberClaim
+  code: ManagerErrorCode
+  reason: string
+}
+
+export interface ManagerTurnContinuation {
+  reason: ManagerBudgetStopReason
+  /** 已得结论 */
+  conclusions: string[]
+  /** 未完成问题 */
+  openQuestions: string[]
+  /** 继续建议 */
+  nextSteps: string[]
+}
+
+export interface ManagerTurnResult {
+  projectId: string
+  /** 已得结论：最近一次非空模型回复；没有时为 null */
+  reply: string | null
+  /** 所有动作的真实回执（含被拒绝/待审批/因预算未执行的） */
+  receipts: ManagerActionReceipt[]
+  /** 未完成问题（历次模型提出，去重） */
+  questions: string[]
+  /** 通过校验的数字声明 */
+  claims: ManagerNumberClaim[]
+  /** 被拒绝的不合规数字声明，绝不静默放行 */
+  rejectedClaims: ManagerRejectedClaim[]
+  /** 需要明确告知的告警（例如数字声明被拒绝） */
+  warnings: string[]
+  /** 预算耗尽时给出「已得结论 + 未完成问题 + 继续建议」；正常结束为 null */
+  continuation: ManagerTurnContinuation | null
+  /** 回合是否完整结束（模型不再提交动作即结束） */
+  complete: boolean
+  stopReason: ManagerBudgetStopReason
+  stopDetail?: string
+  budgetState: ManagerBudgetState
+  steps: ManagerTurnStep[]
+  error?: { code: ManagerErrorCode; reason: string }
+}
+
+export interface RunManagerTurnInput {
+  store: AdeStore
+  projectId: string
+  text: string
+  callModel: ManagerCallModel
+  tools: ManagerTurnTool[]
+  /** 不传时按 resolveManagerPolicy 返回默认全关策略（最小权限） */
+  policy?: ManagerPolicy
+  /** 不传时使用 DEFAULT_MANAGER_TURN_BUDGET */
+  budget?: ManagerTurnBudget
+  /** 时钟注入：毫秒时间戳或返回时间戳的函数；默认 Date.now */
+  now?: number | (() => number)
+}
+
+// ==================== 辅助 ====================
+
+function mergeCost(previous: number | null, reported: number | null | undefined): number | null {
+  if (previous === null) return null
+  // 费用未知不得按 0 处理：一旦未知，累计费用保持未知
+  if (reported === null || reported === undefined) return null
+  if (!Number.isFinite(reported) || reported < 0) return null
+  return previous + reported
+}
+
+function describeStop(reason: ManagerBudgetStopReason): string {
+  switch (reason) {
+    case 'model_calls':
+      return '模型调用次数达到上限'
+    case 'tool_actions':
+      return '工具动作次数达到上限'
+    case 'wall_clock':
+      return '回合实际耗时达到上限'
+    case 'cost':
+      return '回合费用达到上限'
+    default:
+      return ''
+  }
+}
+
+function continueSuggestions(
+  reason: ManagerBudgetStopReason,
+  pendingActionIds: string[]
+): string[] {
+  const suggestions: string[] = []
+  switch (reason) {
+    case 'model_calls':
+      suggestions.push('提高 maxModelCalls，或开启新回合基于已有回执继续推理')
+      break
+    case 'tool_actions':
+      suggestions.push('提高 maxToolActions，或在新回合继续执行剩余动作（已应用 actionId 按幂等去重）')
+      break
+    case 'wall_clock':
+      suggestions.push('延长时间预算，或拆分为新回合继续未完成工作')
+      break
+    case 'cost':
+      suggestions.push('请求 CEO 确认追加费用预算，或降低模型/工具调用次数后重试')
+      break
+    default:
+      suggestions.push('开启新回合并注入已有回执，继续未完成工作')
+  }
+  if (pendingActionIds.length > 0) {
+    suggestions.push('处理因预算耗尽未执行的动作：' + pendingActionIds.join('、'))
+    suggestions.push('新回合须注入已有回执，避免重复提交已处理的 actionId')
+  }
+  return suggestions
+}
+
+function withCode(reason: string, code?: ManagerErrorCode): string {
+  if (!code) return reason
+  return reason.includes(code) ? reason : reason + '（' + code + '）'
+}
+
+// ==================== 有界 Agent Loop ====================
+
+export async function runManagerTurn(input: RunManagerTurnInput): Promise<ManagerTurnResult> {
+  const budget: ManagerTurnBudget = input.budget ?? DEFAULT_MANAGER_TURN_BUDGET
+  const clock: () => number =
+    typeof input.now === 'function'
+      ? input.now
+      : typeof input.now === 'number'
+        ? () => input.now as number
+        : () => Date.now()
+
+  const state: ManagerBudgetState = {
+    modelCalls: 0,
+    toolActions: 0,
+    costUsd: 0,
+    startedAtMs: clock()
+  }
+
+  const steps: ManagerTurnStep[] = []
+  const receipts: ManagerActionReceipt[] = []
+  const claims: ManagerNumberClaim[] = []
+  const rejectedClaims: ManagerRejectedClaim[] = []
+  const warnings: string[] = []
+  const questions: string[] = []
+  const pendingActionIds: string[] = []
+  let reply: string | null = null
+  let complete = false
+  let stopReason: ManagerBudgetStopReason = null
+  let stopDetail: string | undefined
+  let error: ManagerTurnResult['error']
+
+  const snapshotState = (): ManagerBudgetState => ({ ...state })
+
+  const project = input.projectId.trim().length > 0 ? input.store.getProject(input.projectId) : null
+  if (!project) {
+    return {
+      projectId: input.projectId,
+      reply: null,
+      receipts: [],
+      questions: [],
+      claims: [],
+      rejectedClaims: [],
+      warnings: [],
+      continuation: null,
+      complete: false,
+      stopReason: null,
+      budgetState: snapshotState(),
+      steps: [],
+      error: {
+        code: MANAGER_ERROR_CODES.ACTION_TARGET_INVALID,
+        reason: '项目不存在或 projectId 为空：' + input.projectId
+      }
+    }
+  }
+
+  const policy = input.policy ?? resolveManagerPolicy(input.store, input.projectId)
+  // 本回合内已用掉的自动恢复/新增任务次数（跨回合持久化是待办）
+  let recoveryAttemptsUsed = 0
+  let additionalTasksUsed = 0
+
+  const toolList = input.tools ?? []
+  const toolDescriptions = toolList.map((tool) => ({
+    kinds: tool.kinds,
+    ...(tool.label ? { label: tool.label } : {}),
+    ...(tool.description ? { description: tool.description } : {})
+  }))
+
+  const addQuestion = (question: string): void => {
+    const trimmed = question.trim()
+    if (!trimmed) return
+    if (!questions.includes(trimmed)) questions.push(trimmed)
+  }
+
+  const stopIfExhausted = (): boolean => {
+    const reason = budgetStopReason(budget, state, clock())
+    if (reason === null) return false
+    if (stopReason === null) {
+      stopReason = reason
+      stopDetail = describeStop(reason)
+    }
+    return true
+  }
+
+  /**
+   * 动作阶段预算检查：正在处理当前模型输出，不应因 maxModelCalls 达标而丢弃刚产出的动作；
+   * 把 modelCalls 视为 0 以隔离「模型调用次数」维度，其余维度仍由契约 budgetStopReason() 判定。
+   */
+  const actionBudgetReason = (): ManagerBudgetStopReason => {
+    const reason = budgetStopReason(budget, { ...state, modelCalls: 0 }, clock())
+    if (reason !== null && stopReason === null) {
+      stopReason = reason
+      stopDetail = describeStop(reason)
+    }
+    return reason
+  }
+
+  while (true) {
+    if (stopIfExhausted()) break
+
+    const iteration = state.modelCalls + 1
+    state.modelCalls += 1
+
+    let modelResult: ManagerModelCallResult
+    try {
+      modelResult = await input.callModel({
+        projectId: input.projectId,
+        text: input.text,
+        iteration,
+        history: steps.map((step) => ({ ...step, budgetState: { ...step.budgetState } })),
+        policy,
+        tools: toolDescriptions,
+        budgetState: snapshotState()
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      error = {
+        code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+        reason: '模型调用失败：' + message
+      }
+      break
+    }
+
+    const reportedCost =
+      modelResult && typeof modelResult === 'object' ? modelResult.costUsd : null
+    state.costUsd = mergeCost(state.costUsd, reportedCost)
+    const rawOutput =
+      modelResult && typeof modelResult === 'object' ? modelResult.output : undefined
+
+    const parsed = parseManagerTurn(rawOutput)
+    if (!parsed.ok) {
+      error = { code: parsed.code, reason: parsed.reason }
+      break
+    }
+    const turn = parsed.value
+
+    // 数字声明逐条校验；不合规的拒绝并明确标注，绝不静默放行
+    for (const claim of turn.claims ?? []) {
+      const check = validateNumberClaim(claim)
+      if (check.ok) {
+        claims.push(claim)
+      } else {
+        rejectedClaims.push({
+          claim,
+          code: check.code as ManagerErrorCode,
+          reason: check.reason
+        })
+        warnings.push('已拒绝不合规数字声明「' + (claim.label || '未命名') + '」：' + check.reason)
+      }
+    }
+
+    for (const question of turn.questions ?? []) addQuestion(question)
+    if (typeof turn.reply === 'string' && turn.reply.trim().length > 0) {
+      reply = turn.reply
+    }
+
+    const actions = turn.actions ?? []
+    const stepReceipts: ManagerActionReceipt[] = []
+
+    for (let index = 0; index < actions.length; index += 1) {
+      // 预算耗尽时剩余动作全部以拒绝回执返回，并记入继续建议，不静默丢弃
+      if (actionBudgetReason() !== null) {
+        for (const pending of actions.slice(index)) {
+          const pendingEnvelope = bindManagerActionProposal(input.projectId, pending)
+          pendingActionIds.push(pendingEnvelope.actionId)
+          const receipt: ManagerActionReceipt = {
+            actionId: pendingEnvelope.actionId,
+            status: 'rejected',
+            reason: withCode('预算耗尽，未执行该动作', MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
+          }
+          stepReceipts.push(receipt)
+          receipts.push(receipt)
+        }
+        break
+      }
+
+      const envelope = bindManagerActionProposal(input.projectId, actions[index])
+      const decision = authorizeManagerAction(policy, envelope, {
+        recoveryAttemptsUsed,
+        additionalTasksUsed
+      })
+      if (!decision.allowed) {
+        const receipt: ManagerActionReceipt =
+          decision.outcome === 'approval_required'
+            ? {
+                actionId: envelope.actionId,
+                status: 'approval_required',
+                ...(decision.reason ? { reason: decision.reason } : {})
+              }
+            : {
+                actionId: envelope.actionId,
+                status: 'rejected',
+                reason: withCode(
+                  decision.reason ?? '动作未获授权',
+                  decision.code ?? MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED
+                )
+              }
+        stepReceipts.push(receipt)
+        receipts.push(receipt)
+        continue
+      }
+
+      const tool = toolList.find((candidate) => candidate.kinds.includes(envelope.action.kind))
+      if (!tool) {
+        const receipt: ManagerActionReceipt = {
+          actionId: envelope.actionId,
+          status: 'rejected',
+          reason: withCode(
+            '没有可用于 ' + envelope.action.kind + ' 的工具',
+            MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE
+          )
+        }
+        stepReceipts.push(receipt)
+        receipts.push(receipt)
+        continue
+      }
+
+      state.toolActions += 1
+      let receipt: ManagerActionReceipt
+      try {
+        const returned = await tool.execute(envelope)
+        if (!returned || typeof returned.status !== 'string') {
+          receipt = {
+            actionId: envelope.actionId,
+            status: 'rejected',
+            reason: '工具未返回有效回执'
+          }
+        } else if (returned.actionId !== envelope.actionId) {
+          receipt = {
+            actionId: envelope.actionId,
+            status: returned.status,
+            ...(returned.reason ? { reason: returned.reason } : {})
+          }
+        } else {
+          receipt = returned
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        receipt = {
+          actionId: envelope.actionId,
+          status: 'rejected',
+          reason: '工具执行失败：' + message
+        }
+      }
+      stepReceipts.push(receipt)
+      receipts.push(receipt)
+
+      if (receipt.status === 'applied') {
+        if (envelope.action.kind === 'resolve_blocker') {
+          recoveryAttemptsUsed += 1
+        } else if (envelope.action.kind === 'propose_plan_patch') {
+          additionalTasksUsed += envelope.action.payload.changes.filter(
+            (change) => change.type === 'add_task'
+          ).length
+        }
+      }
+    }
+
+    steps.push({
+      iteration,
+      turn,
+      receipts: stepReceipts,
+      budgetState: snapshotState()
+    })
+
+    // 没有动作即本轮给出最终结论；有动作则继续下一轮让模型看到真实回执（受预算约束）
+    if (actions.length === 0) {
+      complete = true
+      break
+    }
+  }
+
+  let continuation: ManagerTurnContinuation | null = null
+  if (!complete && stopReason !== null) {
+    const conclusions: string[] = []
+    if (reply && reply.trim().length > 0) conclusions.push(reply)
+    const applied = receipts.filter((receipt) => receipt.status === 'applied')
+    if (applied.length > 0) {
+      conclusions.push(
+        '已应用 ' + applied.length + ' 条管理动作：' + applied.map((r) => r.actionId).join('、')
+      )
+    }
+    const awaiting = receipts.filter((receipt) => receipt.status === 'approval_required')
+    if (awaiting.length > 0) {
+      conclusions.push('待审批动作：' + awaiting.map((r) => r.actionId).join('、'))
+    }
+    if (conclusions.length === 0) {
+      conclusions.push('预算耗尽前尚未形成结论')
+    }
+    const openQuestions =
+      questions.length > 0
+        ? [...questions]
+        : ['模型在预算耗尽前仍在推进，尚未确认是否还有未完成问题']
+    continuation = {
+      reason: stopReason,
+      conclusions,
+      openQuestions,
+      nextSteps: continueSuggestions(stopReason, pendingActionIds)
+    }
+  }
+
+  return {
+    projectId: input.projectId,
+    reply,
+    receipts,
+    questions,
+    claims,
+    rejectedClaims,
+    warnings,
+    continuation,
+    complete,
+    stopReason,
+    ...(stopDetail ? { stopDetail } : {}),
+    budgetState: snapshotState(),
+    steps,
+    ...(error ? { error } : {})
+  }
+}

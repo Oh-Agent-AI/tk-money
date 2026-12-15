@@ -1,0 +1,422 @@
+import { describe, expect, it } from 'vitest'
+import {
+  MANAGER_ERROR_CODES,
+  type ManagerAction,
+  type ManagerActionEnvelope,
+  type ManagerActionProposal
+} from '../../shared/manager-contracts'
+import {
+  applyManagerAction,
+  bindManagerActionProposal,
+  parseManagerAction,
+  parseManagerActionProposal,
+  parseManagerTurn,
+  validateManagerActionForHost,
+  type ManagerActionExecutor,
+  type ManagerActionHost
+} from '../bot/manager-actions'
+import type { ManagerAuthorizationDecision } from '../bot/manager-policy'
+
+// ==================== 管理动作契约、宿主校验与回执（SPEC V1.1 §7.2） ====================
+//
+// 覆盖：Zod 解析与未知 kind 整条拒绝、projectId 宿主绑定、targetRef 归属、
+// expectedVersion 冲突、actionId 幂等（duplicate）、依赖未完成、授权回执与 executor 分发。
+
+const HOST_PROJECT = 'project-host'
+
+function dispatchProposal(actionId = 'act-1'): ManagerActionProposal {
+  return {
+    actionId,
+    targetRef: 'task-1',
+    expectedVersion: 1,
+    reason: '派发已批准任务',
+    action: { kind: 'dispatch_task', payload: { taskId: 'task-1' } }
+  }
+}
+
+interface HarnessOptions {
+  targetProject?: string | null
+  currentVersion?: number | null
+  recorded?: Iterable<string>
+  dependenciesDone?: Iterable<string>
+  decision?: ManagerAuthorizationDecision
+  /** null 表示不注入 executor */
+  executor?: ManagerActionExecutor | null
+}
+
+function createHarness(options: HarnessOptions = {}) {
+  const recorded = new Set<string>(options.recorded ?? [])
+  const dependenciesDone = new Set<string>(options.dependenciesDone ?? [])
+  const executed: ManagerActionEnvelope[] = []
+  const recordedActions: string[] = []
+
+  const defaultExecutor: ManagerActionExecutor = {
+    execute: (envelope) => {
+      executed.push(envelope)
+      return { ok: true }
+    }
+  }
+  const executor =
+    options.executor === null ? undefined : (options.executor ?? defaultExecutor)
+
+  const host: ManagerActionHost = {
+    authorize: () =>
+      options.decision ?? { tier: 'auto', allowed: true, outcome: 'allowed' },
+    resolveTargetProjectId: () =>
+      options.targetProject === undefined ? HOST_PROJECT : options.targetProject,
+    resolveCurrentVersion: () =>
+      options.currentVersion === undefined ? 1 : options.currentVersion,
+    isActionRecorded: (actionId) => recorded.has(actionId),
+    isDependencySatisfied: (actionId) => dependenciesDone.has(actionId),
+    ...(executor ? { executor } : {}),
+    recordAction: (actionId) => {
+      recordedActions.push(actionId)
+      recorded.add(actionId)
+    }
+  }
+
+  return { host, executed, recordedActions, recorded, dependenciesDone }
+}
+
+describe('Zod Schema 解析与结构化错误', () => {
+  it('合法动作与提案解析成功', () => {
+    const parsed = parseManagerActionProposal(dispatchProposal())
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.value.action.kind).toBe('dispatch_task')
+    }
+
+    const action = parseManagerAction({
+      kind: 'request_approval',
+      payload: { subject: '发布审批', detail: '等待 CEO 确认' }
+    })
+    expect(action.ok).toBe(true)
+  })
+
+  it('未知 kind 整条拒绝，错误码为 MANAGER_ACTION_KIND_UNKNOWN', () => {
+    const unknownAction = { kind: 'publish_externally', payload: { taskId: 't1' } }
+
+    const actionResult = parseManagerAction(unknownAction)
+    expect(actionResult.ok).toBe(false)
+    if (!actionResult.ok) {
+      expect(actionResult.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
+      expect(actionResult.reason).toContain('publish_externally')
+    }
+
+    const proposalResult = parseManagerActionProposal({
+      ...dispatchProposal(),
+      action: unknownAction
+    })
+    expect(proposalResult.ok).toBe(false)
+    if (!proposalResult.ok) {
+      expect(proposalResult.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
+    }
+
+    // 回合里只要有一条动作未知 kind，整条回合拒绝
+    const turnResult = parseManagerTurn({
+      reply: '尝试发布',
+      actions: [dispatchProposal('ok-1'), { ...dispatchProposal('bad-1'), action: unknownAction }]
+    })
+    expect(turnResult.ok).toBe(false)
+    if (!turnResult.ok) {
+      expect(turnResult.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
+      expect(turnResult.reason).toContain('整条拒绝')
+    }
+  })
+
+  it('动作 payload 不符合契约时返回 MANAGER_ERROR_CODES 中的结构化错误', () => {
+    const result = parseManagerAction({
+      kind: 'dispatch_task',
+      payload: { taskId: '' }
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(Object.values(MANAGER_ERROR_CODES)).toContain(result.code)
+      expect(result.reason.length).toBeGreaterThan(0)
+    }
+
+    const turnResult = parseManagerTurn({ reply: null, actions: 'not-an-array' })
+    expect(turnResult.ok).toBe(false)
+    if (!turnResult.ok) {
+      expect(Object.values(MANAGER_ERROR_CODES)).toContain(turnResult.code)
+    }
+  })
+
+  it('合法回合（含提问、数字声明、动作）解析成功', () => {
+    const result = parseManagerTurn({
+      reply: '已检查项目状态',
+      actions: [dispatchProposal()],
+      questions: ['是否继续投放？'],
+      claims: [
+        { kind: 'observed', label: 'GMV', value: 1200, sourceRef: 'tool:metrics:1' }
+      ]
+    })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.actions).toHaveLength(1)
+      expect(result.value.questions).toEqual(['是否继续投放？'])
+      expect(result.value.claims).toHaveLength(1)
+    }
+  })
+
+  it('模型提案里伪造的 projectId 在解析时被剥离，宿主绑定后才成为可信动作', () => {
+    const forged = {
+      ...dispatchProposal(),
+      projectId: 'project-forged'
+    }
+    const parsed = parseManagerActionProposal(forged)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect('projectId' in parsed.value).toBe(false)
+
+    const envelope = bindManagerActionProposal(HOST_PROJECT, parsed.value)
+    expect(envelope.projectId).toBe(HOST_PROJECT)
+  })
+})
+
+describe('applyManagerAction 宿主校验与回执', () => {
+  it('校验与授权通过后调用注入的 executor，返回 applied 并记账', async () => {
+    const harness = createHarness()
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt).toEqual({ actionId: 'act-1', status: 'applied' })
+    expect(harness.executed).toHaveLength(1)
+    expect(harness.executed[0].projectId).toBe(HOST_PROJECT)
+    expect(harness.recordedActions).toEqual(['act-1'])
+  })
+
+  it('绕过解析伪造 projectId 也不能把动作切到别的项目', async () => {
+    const harness = createHarness()
+    const forged = {
+      ...dispatchProposal(),
+      projectId: 'project-forged'
+    } as ManagerActionProposal
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: forged,
+      host: harness.host
+    })
+    expect(receipt.status).toBe('applied')
+    expect(harness.executed[0].projectId).toBe(HOST_PROJECT)
+  })
+
+  it('actionId 幂等：重复提交返回 duplicate（rejected + ACTION_DUPLICATE），不重复执行', async () => {
+    const harness = createHarness({ recorded: ['act-1'] })
+    const check = validateManagerActionForHost(HOST_PROJECT, dispatchProposal(), harness.host)
+    expect(check.ok).toBe(false)
+    if (!check.ok) {
+      expect(check.duplicate).toBe(true)
+      expect(check.code).toBe(MANAGER_ERROR_CODES.ACTION_DUPLICATE)
+      expect(check.reason).toContain('duplicate')
+    }
+
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain('duplicate')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_DUPLICATE)
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('targetRef 不属于当前项目（或不存在）时拒绝 ACTION_TARGET_INVALID', async () => {
+    const otherProject = createHarness({ targetProject: 'project-other' })
+    const rejected = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: otherProject.host
+    })
+    expect(rejected.status).toBe('rejected')
+    expect(rejected.reason).toContain(MANAGER_ERROR_CODES.ACTION_TARGET_INVALID)
+    expect(otherProject.executed).toHaveLength(0)
+
+    const missing = createHarness({ targetProject: null })
+    const missingReceipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: missing.host
+    })
+    expect(missingReceipt.status).toBe('rejected')
+    expect(missingReceipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_TARGET_INVALID)
+    expect(missing.executed).toHaveLength(0)
+  })
+
+  it('expectedVersion 与宿主注入的当前版本不一致时返回 conflict', async () => {
+    const harness = createHarness({ currentVersion: 3 })
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('conflict')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_STALE_VERSION)
+    expect(harness.executed).toHaveLength(0)
+    expect(harness.recordedActions).toEqual([])
+  })
+
+  it('无法读取当前版本时拒绝，不冒进执行', async () => {
+    const harness = createHarness({ currentVersion: null })
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_TARGET_INVALID)
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('dependencies 未完成时拒绝 ACTION_DEPENDENCY_UNMET；完成后放行', async () => {
+    const proposal: ManagerActionProposal = {
+      ...dispatchProposal(),
+      dependencies: ['act-0']
+    }
+    const unmet = createHarness()
+    const rejected = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal,
+      host: unmet.host
+    })
+    expect(rejected.status).toBe('rejected')
+    expect(rejected.reason).toContain(MANAGER_ERROR_CODES.ACTION_DEPENDENCY_UNMET)
+    expect(rejected.reason).toContain('act-0')
+    expect(unmet.executed).toHaveLength(0)
+
+    const done = createHarness({ dependenciesDone: ['act-0'] })
+    const applied = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal,
+      host: done.host
+    })
+    expect(applied.status).toBe('applied')
+    expect(done.executed).toHaveLength(1)
+  })
+
+  it('自依赖视为依赖未完成', async () => {
+    const harness = createHarness()
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: { ...dispatchProposal('self'), dependencies: ['self'] },
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_DEPENDENCY_UNMET)
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('授权返回 approval_required（ceo_confirm / host_gate）时回执待审批，不调用 executor', async () => {
+    const harness = createHarness({
+      decision: {
+        tier: 'ceo_confirm',
+        allowed: false,
+        outcome: 'approval_required',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: '需要 CEO 批准'
+      }
+    })
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('approval_required')
+    expect(receipt.reason).toContain('CEO')
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('授权拒绝时回执 rejected 且带 ACTION_NOT_AUTHORIZED', async () => {
+    const harness = createHarness({
+      decision: {
+        tier: 'pre_authorized',
+        allowed: false,
+        outcome: 'denied',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: 'autoDispatchApprovedTasks 关闭'
+      }
+    })
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain('autoDispatchApprovedTasks')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED)
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('未注入 executor 时返回 CAPABILITY_UNAVAILABLE 拒绝', async () => {
+    const harness = createHarness({ executor: null })
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE)
+  })
+
+  it('executor 返回失败或抛错时回执 rejected，不记为 applied', async () => {
+    const failing = createHarness({
+      executor: { execute: () => ({ ok: false, reason: '业务校验失败' }) }
+    })
+    const failed = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: failing.host
+    })
+    expect(failed.status).toBe('rejected')
+    expect(failed.reason).toContain('业务校验失败')
+    expect(failing.recordedActions).toEqual([])
+
+    const throwing = createHarness({
+      executor: {
+        execute: () => {
+          throw new Error('数据库不可用')
+        }
+      }
+    })
+    const thrown = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: dispatchProposal(),
+      host: throwing.host
+    })
+    expect(thrown.status).toBe('rejected')
+    expect(thrown.reason).toContain('数据库不可用')
+    expect(throwing.recordedActions).toEqual([])
+  })
+
+  it('未知 kind 在 apply 时整条拒绝并返回结构化错误，不调用 executor', async () => {
+    const harness = createHarness()
+    const bad = {
+      ...dispatchProposal(),
+      action: { kind: 'publish_externally', payload: { taskId: 't1' } }
+    } as unknown as ManagerActionProposal
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal: bad,
+      host: harness.host
+    })
+    expect(receipt.actionId).toBe('act-1')
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
+    expect(harness.executed).toHaveLength(0)
+  })
+
+  it('宿主 projectId 为空时拒绝，不接受无归属动作', async () => {
+    const harness = createHarness()
+    const receipt = await applyManagerAction({
+      projectId: '   ',
+      proposal: dispatchProposal(),
+      host: harness.host
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_TARGET_INVALID)
+    expect(harness.executed).toHaveLength(0)
+  })
+})
