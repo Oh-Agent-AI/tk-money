@@ -63,7 +63,7 @@ export function createAgentRun(store: AdeStore, input: CreateAgentRunInput): Age
         input.summary ?? null,
         JSON.stringify(input.artifactIds ?? []),
         input.errorMessage ?? null,
-        input.costUsd ?? 0,
+        input.costUsd ?? null,
         input.retryOfRunId ?? null,
         startedAt,
         finishedAt

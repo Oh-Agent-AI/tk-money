@@ -735,7 +735,8 @@ export interface AgentRun {
   summary: string | null
   artifactIds: string[]
   errorMessage: string | null
-  costUsd: number
+  /** 实际成本（USD）；null 表示成本未知，不能按 0 处理（SPEC V1.1 §9.3）。 */
+  costUsd: number | null
   actualCostRecorded?: boolean
   retryOfRunId: string | null
   startedAt: string

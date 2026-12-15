@@ -266,7 +266,7 @@ export function RunHistoryList({
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-[11px] font-mono text-fg-muted flex items-center gap-0.5 mr-0.5">
                       <DollarSign className="w-3 h-3 text-fg-muted" />
-                      {run.actualCostRecorded ? run.costUsd.toFixed(2) : '未知'}
+                      {run.costUsd == null ? '未知' : run.costUsd.toFixed(2)}
                     </span>
                     <button
                       type="button"

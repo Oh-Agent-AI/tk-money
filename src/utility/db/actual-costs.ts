@@ -622,7 +622,7 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
         store.db.prepare('UPDATE tasks SET actual_cost_usd = actual_cost_usd + ?, actual_cost_recorded = 1 WHERE id = ?').run(amountUsd, task.id)
       }
       if (run) {
-        store.db.prepare('UPDATE agent_runs SET cost_usd = cost_usd + ?, actual_cost_recorded = 1 WHERE id = ?').run(amountUsd, run.id)
+        store.db.prepare('UPDATE agent_runs SET cost_usd = COALESCE(cost_usd, 0) + ?, actual_cost_recorded = 1 WHERE id = ?').run(amountUsd, run.id)
       }
     }
     store.recordActivity({

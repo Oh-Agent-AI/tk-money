@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-      expect(SCHEMA_VERSION).toBe(24)
+    expect(SCHEMA_VERSION).toBe(25)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
       const v23Migration = rawDb
         .prepare('SELECT name FROM schema_migrations WHERE version = 23')
         .get() as Record<string, unknown> | undefined
@@ -607,7 +607,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(enrichedBp.shots[1].slotType).toBe('factory_footage_slot')
         // 如实标注：骨架仍是模板，镜头描述与口播由模型改写
         expect(enrichedBp.analysisSource).toBe('model_enriched')
-        expect(researchRes.run.costUsd).toBe(0)
+        expect(researchRes.run.costUsd).toBeNull()
         expect(researchRes.run.summary).toMatch(
           /^已为竞品视频「爆款解压猫竞品」抽取 \d+ 帧；分镜骨架按片长套用模板，3 镜的画面描述与口播由 cli_agy \/ agy-video-pro-2026 根据关键帧改写$/
         )
@@ -678,7 +678,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           '有 2 个镜头没有真实画面（S01、S03）：请为这些镜头绑定真实素材后重试'
         )
         expect(creativeFail.run.errorMessage).toBe(creativeFail.task.blockedReason)
-        expect(creativeFail.run.costUsd).toBe(0)
+        expect(creativeFail.run.costUsd).toBeNull()
         expect(creativeFail.task.targetArtifactId).toBeNull()
         expect(store.listTaskArtifacts(creativeTask.id)).toHaveLength(0)
         // MMX 确实为 S01/S03 尝试过并失败
@@ -735,7 +735,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         expect(creativeRes.run.runtimeId).toBe('cli_agy')
         expect(creativeRes.run.modelUsed).toBe('agy-copy-v1-live')
         expect(creativeRes.task.status).toBe('review')
-        expect(creativeRes.run.costUsd).toBe(0)
+        expect(creativeRes.run.costUsd).toBeNull()
         // 成功摘要必须说清楚画面都是真实镜头，不能把没验证的草稿说成"成片与草稿"
         expect(creativeRes.run.summary).toContain('均为真实画面')
         expect(creativeRes.run.summary).toContain('待人工验收')

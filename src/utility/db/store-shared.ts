@@ -114,7 +114,8 @@ export interface CreateAgentRunInput {
   summary?: string | null
   artifactIds?: string[]
   errorMessage?: string | null
-  costUsd?: number
+  /** 省略或 null 表示成本未知；0 仅表示明确的零成本。 */
+  costUsd?: number | null
   retryOfRunId?: string | null
   startedAt?: string
   finishedAt?: string | null
@@ -130,7 +131,8 @@ export interface UpdateAgentRunInput {
   summary?: string | null
   artifactIds?: string[]
   errorMessage?: string | null
-  costUsd?: number
+  /** undefined = 不改；null = 置为未知；数字 = 明确金额。 */
+  costUsd?: number | null
   finishedAt?: string | null
 }
 

@@ -469,7 +469,7 @@ export function rowToAgentRun(row: SqlRow): AgentRun {
     summary: row.summary == null ? null : String(row.summary),
     artifactIds: parseJsonArray<string>(row.artifact_ids_json),
     errorMessage: row.error_message == null ? null : String(row.error_message),
-    costUsd: Number(row.cost_usd),
+    costUsd: row.cost_usd == null ? null : Number(row.cost_usd),
     actualCostRecorded: Number(row.actual_cost_recorded) === 1,
     retryOfRunId: row.retry_of_run_id == null ? null : String(row.retry_of_run_id),
     startedAt: String(row.started_at),

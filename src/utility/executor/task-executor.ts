@@ -1173,7 +1173,6 @@ async function executeResearchTask(ctx: {
     inputVersion: benchmark.id,
     summary,
     artifactIds: [evidenceAsset.id],
-    costUsd: 0,
     finishedAt: nowIso()
   })
   const finalTask = store.transitionTask({
@@ -1476,7 +1475,6 @@ async function executeCreativeTask(ctx: {
     inputVersion,
     summary,
     artifactIds: result.assetIds,
-    costUsd: 0,
     finishedAt: nowIso()
   })
 
@@ -1748,7 +1746,6 @@ async function executeComplianceTask(ctx: {
     modelUsed,
     summary,
     artifactIds,
-    costUsd: 0,
     finishedAt: nowIso()
   })
 

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 24
+export const SCHEMA_VERSION = 25
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -226,7 +226,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   summary TEXT,
   artifact_ids_json TEXT NOT NULL DEFAULT '[]',
   error_message TEXT,
-  cost_usd REAL NOT NULL DEFAULT 0,
+  cost_usd REAL,
   retry_of_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
   started_at TEXT NOT NULL,
   finished_at TEXT
@@ -447,6 +447,8 @@ interface MigrationSpec {
   version: number
   name: string
   up: (db: DatabaseSync) => void
+  /** 重建被外键引用的表时，在外键关闭的状态下执行（事务外切换）。 */
+  disableForeignKeys?: boolean
 }
 
 function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
@@ -949,6 +951,55 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'tasks', 'contributes_to', 'TEXT')
       addColumnIfMissing(db, 'tasks', 'input_refs', 'TEXT')
     }
+  },
+  {
+    version: 25,
+    name: 'agent_run_cost_unknown_v25',
+    disableForeignKeys: true,
+    up: (db) => {
+      // SPEC V1.1 §9.3：实际成本未知时保持 unknown，不得登记成 0。
+      // 重建 agent_runs 去掉 cost_usd 的 NOT NULL 约束，让「未知」可以写成 NULL；
+      // 旧版本把未知写成 0（实际成本未登记）的行还原为 NULL，已登记的真实成本保持原值。
+      // 该表被 cost_entries 与 production_cost_reservations 的外键引用，重建期间临时关闭外键。
+      db.exec(`
+        CREATE TABLE agent_runs_v25 (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          agent_role TEXT NOT NULL,
+          triggered_by TEXT NOT NULL DEFAULT 'user',
+          status TEXT NOT NULL DEFAULT 'queued',
+          input_version TEXT,
+          summary TEXT,
+          artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+          error_message TEXT,
+          cost_usd REAL,
+          retry_of_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          started_at TEXT NOT NULL,
+          finished_at TEXT,
+          runtime_id TEXT NOT NULL DEFAULT 'local_builtin',
+          model_used TEXT,
+          log_path TEXT,
+          actual_cost_recorded INTEGER NOT NULL DEFAULT 0,
+          prompt_references_json TEXT
+        );
+        INSERT INTO agent_runs_v25 (
+          id, task_id, project_id, agent_role, triggered_by, status, input_version, summary,
+          artifact_ids_json, error_message, cost_usd, retry_of_run_id, started_at, finished_at,
+          runtime_id, model_used, log_path, actual_cost_recorded, prompt_references_json
+        )
+        SELECT id, task_id, project_id, agent_role, triggered_by, status, input_version, summary,
+               artifact_ids_json, error_message,
+               CASE WHEN cost_usd = 0 AND actual_cost_recorded = 0 THEN NULL ELSE cost_usd END,
+               retry_of_run_id, started_at, finished_at,
+               runtime_id, model_used, log_path, actual_cost_recorded, prompt_references_json
+          FROM agent_runs;
+        DROP TABLE agent_runs;
+        ALTER TABLE agent_runs_v25 RENAME TO agent_runs;
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_task ON agent_runs(task_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_project ON agent_runs(project_id, started_at);
+      `)
+    }
   }
 ]
 
@@ -971,9 +1022,25 @@ export function applyMigrations(db: DatabaseSync): void {
       continue
     }
 
+    let foreignKeysTemporarilyOff = false
+    if (migration.disableForeignKeys) {
+      const fkRow = db.prepare('PRAGMA foreign_keys').get() as Record<string, unknown> | undefined
+      const enabled = fkRow ? Number(Object.values(fkRow)[0]) === 1 : false
+      if (enabled) {
+        db.exec('PRAGMA foreign_keys = OFF')
+        foreignKeysTemporarilyOff = true
+      }
+    }
+
     db.exec('BEGIN')
     try {
       migration.up(db)
+      if (migration.disableForeignKeys) {
+        const violations = db.prepare('PRAGMA foreign_key_check').all()
+        if (violations.length > 0) {
+          throw new Error(`外键完整性检查失败: ${JSON.stringify(violations.slice(0, 3))}`)
+        }
+      }
       db.prepare(
         'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)'
       ).run(migration.version, migration.name, new Date().toISOString())
@@ -986,6 +1053,10 @@ export function applyMigrations(db: DatabaseSync): void {
       }
       const detail = err instanceof Error ? err.message : String(err)
       throw new Error(`迁移 v${migration.version} (${migration.name}) 失败，已回滚: ${detail}`)
+    } finally {
+      if (foreignKeysTemporarilyOff) {
+        db.exec('PRAGMA foreign_keys = ON')
+      }
     }
   }
 }
@@ -1010,7 +1081,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasProjectMemory, version: 21, suffix: 'memory-v21' },
       { exists: hasReservationHistory, version: 22, suffix: 'reservations-v22' },
       { exists: hasReservationHistory, version: 23, suffix: 'reservations-v23' },
-      { exists: hasSchema, version: 24, suffix: 'task-contract-v24' }
+      { exists: hasSchema, version: 24, suffix: 'task-contract-v24' },
+      { exists: hasSchema, version: 25, suffix: 'agent-run-cost-v25' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

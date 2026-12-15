@@ -69,7 +69,7 @@ export function buildStatusReport(store: AdeStore, projectId: string): BotMessag
     for (const run of recentRuns) {
       const label = run.summary ?? run.errorMessage ?? run.status
       // 没有记下花费的运行不显示 $0.00：0 元和"没有数据"不是一回事
-      const costText = run.costUsd > 0 ? `（${formatUsd(run.costUsd)}）` : ''
+      const costText = run.costUsd != null && run.costUsd > 0 ? `（${formatUsd(run.costUsd)}）` : ''
       lines.push(`  - [${run.status}] ${run.agentRole}：${label}${costText}`)
     }
   } else {

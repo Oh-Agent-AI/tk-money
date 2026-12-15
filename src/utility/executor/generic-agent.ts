@@ -404,7 +404,6 @@ export async function executeGenericAgentTask(ctx: {
       inputVersion,
       summary: resultSummary,
       artifactIds: assets.map(({ id }) => id),
-      costUsd: 0,
       finishedAt: nowIso()
     })
     const finalTask = store.transitionTask({

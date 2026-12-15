@@ -502,7 +502,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           '竞品拆解需要模型：请为「调研」角色绑定可用的 Agent 后重试，或在素材工坊人工完成分镜'
         expect(researchRes.task.blockedReason).toBe(researchBlockedReason)
         expect(researchRes.run.errorMessage).toBe(researchBlockedReason)
-        expect(researchRes.run.costUsd).toBe(0)
+        expect(researchRes.run.costUsd).toBeNull()
         // 不登记任何"已验证"的拆解产物资产
         expect(store.listTaskArtifacts(researchTask.id)).toHaveLength(0)
         // 骨架草稿仍然落库，且如实标注为模板
@@ -761,7 +761,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
   )
 
   it(
-    'never books executor estimates as real spend (no cost_entries, costUsd stays 0 on success) while the budget guard still blocks on actually-recorded spend',
+    'never books executor estimates as real spend (no cost_entries, costUsd stays null on success) while the budget guard still blocks on actually-recorded spend',
     async () => {
       const dataDir = join(tempRoot, 'exec-cost-loop')
       const store = new AdeStore(join(dataDir, 'ade.sqlite'), dataDir)
@@ -831,7 +831,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         })
         expect(creativeRes1.run.status).toBe('succeeded')
         expect(creativeRes1.task.status).toBe('review')
-        expect(creativeRes1.run.costUsd).toBe(0)
+        expect(creativeRes1.run.costUsd).toBeNull()
         expect(creativeRes1.task.actualCostUsd).toBe(0)
         expect(store.getDailySpend({ projectId: dailyProject.id })).toBe(0)
         const executorCostRows = store.db
@@ -869,7 +869,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           taskId: creativeTask2.id
         })
         expect(creativeBlockedDaily.run.status).toBe('failed')
-        expect(creativeBlockedDaily.run.costUsd).toBe(0)
+        expect(creativeBlockedDaily.run.costUsd).toBeNull()
         expect(creativeBlockedDaily.task.status).toBe('needs_you')
         expect(creativeBlockedDaily.task.blockedReason).toContain('熔断')
         expect(creativeBlockedDaily.task.actualCostUsd).toBe(0)
@@ -925,7 +925,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           taskId: mCreative.id
         })
         expect(mCreativeBlocked.run.status).toBe('failed')
-        expect(mCreativeBlocked.run.costUsd).toBe(0)
+        expect(mCreativeBlocked.run.costUsd).toBeNull()
         expect(mCreativeBlocked.task.status).toBe('needs_you')
         expect(mCreativeBlocked.task.blockedReason).toContain(`项目月度(${monthlyProject.name})`)
         expect(mCreativeBlocked.task.blockedReason).toContain('熔断')
@@ -1038,7 +1038,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(res.run.status).toBe('succeeded')
         expect(res.task.status).toBe('done')
         // 成功也不记账：估价不是花费
-        expect(res.run.costUsd).toBe(0)
+        expect(res.run.costUsd).toBeNull()
         const costRowCount = (
           store.db.prepare('SELECT COUNT(*) AS n FROM cost_entries').all() as Array<{ n: number }>
         )[0].n
@@ -1141,7 +1141,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         )
         expect(res.run.summary).toContain('剪映草稿未生成（未配置环境变量 FOUR_A_ROOT')
         expect(res.run.summary).toContain('只导出了素材包。待人工验收')
-        expect(res.run.costUsd).toBe(0)
+        expect(res.run.costUsd).toBeNull()
       } finally {
         if (prevFourARoot !== undefined) {
           process.env.FOUR_A_ROOT = prevFourARoot
@@ -1244,7 +1244,7 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
           .find((a) => a.kind === 'jianying_draft')!
         expect(draftAsset.outputLabel).toBe('可编辑剪映草稿')
         expect(draftAsset.verificationStatus).toBe('verified')
-        expect(res.run.costUsd).toBe(0)
+        expect(res.run.costUsd).toBeNull()
       } finally {
         if (prevFourARoot !== undefined) {
           process.env.FOUR_A_ROOT = prevFourARoot
