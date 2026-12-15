@@ -6,6 +6,11 @@ import {
   setProductionBudget,
   settleReservation
 } from './db/actual-costs'
+import {
+  confirmCostAuthorization,
+  getCostAuthorization,
+  revokeCostAuthorization
+} from './db/cost-authorization'
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
@@ -56,6 +61,7 @@ import {
   previewPlan,
   previewPlanWithRuntime
 } from './coordinator/planner'
+import { createManualTask } from './coordinator/manual-task'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -198,6 +204,10 @@ export function createUtilityRuntime(options?: {
     }
   })
 
+  // 启动时先恢复上一次运行留下的 Manager 事件租约：处理中退出的回合不会再有人提交（INT-15）。
+  // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。
+  bot.recoverManagerEvents()
+
   // 定时唤醒（调整文档 §4.1 的缺口）：每 10 分钟做一次周报 / 周期结束检查，
   // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
   const OKR_CHECK_INTERVAL_MS = 10 * 60 * 1000
@@ -287,6 +297,21 @@ export function createUtilityRuntime(options?: {
           reason: String(record.reason ?? ''),
           actor: 'user'
         })
+      }
+
+      case IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_GET:
+        return getCostAuthorization(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_CONFIRM:
+        return confirmCostAuthorization(store, unwrapSingle<unknown>(params))
+
+      case IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_REVOKE: {
+        const record = asRecord(params)
+        return revokeCostAuthorization(
+          store,
+          resolveProjectIdParam(params),
+          typeof record.reason === 'string' ? record.reason : ''
+        )
       }
 
       case IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET:
@@ -435,7 +460,10 @@ export function createUtilityRuntime(options?: {
         return store.listTasks(resolveProjectIdParam(params))
 
       case IPC_CHANNELS.TASKS_CREATE:
-        return store.createTask(unwrapSingle<CreateTaskInput>(params))
+        // 手工创建与模型提案走同一份校验（INT-13）：新任务必须显式声明 execution，不通过时不写入
+        return createManualTask(store, unwrapSingle<CreateTaskInput>(params), {
+          skills: safeLoadSkills(skillsDir)
+        })
 
       case IPC_CHANNELS.TASKS_UPDATE:
         return store.updateTask(unwrapSingle<UpdateTaskInput>(params))

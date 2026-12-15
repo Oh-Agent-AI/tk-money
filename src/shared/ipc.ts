@@ -3,8 +3,7 @@ import type {
   ActualCostInput,
   CostEntry,
   ProductionBudgetInput,
-  AccountTrack,
-  AgentRun,
+  AccountTrack,  AgentRun,
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
@@ -81,6 +80,7 @@ import type {
   UpdateTaskInput,
   WorkbenchSummary
 } from './contracts'
+import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
 
 export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
@@ -90,6 +90,9 @@ export const IPC_CHANNELS = {
   PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
   PROJECT_COSTS_RESERVATION_RELEASE: 'ade:projects:costs:reservations:release',
   PROJECT_COSTS_RESERVATION_SETTLE: 'ade:projects:costs:reservations:settle',
+  PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
+  PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
+  PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
@@ -245,6 +248,12 @@ export interface AdeRendererApi {
     releaseReservation(reservationId: string, reason: string): Promise<ProductionReservation>
     /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
+    /** 项目的自动化费用授权（INT-16）；还没有记录时返回「待确认」，不推断付费同意 */
+    getCostAuthorization(projectId: string): Promise<CostAuthorization>
+    /** CEO 确认计费方式与上限；每次确认都是一份新的授权 */
+    confirmCostAuthorization(input: ConfirmCostAuthorizationInput): Promise<CostAuthorization>
+    /** 撤销授权：此后不再发起任何自动化调用，已产生的预占与费用保留待对账 */
+    revokeCostAuthorization(projectId: string, reason?: string): Promise<CostAuthorization>
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>

@@ -143,7 +143,9 @@ describe('CORE-01 plan graph (E01)', () => {
           taskType: 'publish',
           agentRole: 'channel_tiktok',
           accountTrackId: account.id,
-          dependsOnKey: 'creative'
+          dependsOnKey: 'creative',
+          // 真实预览里的发布任务一律带人工确认；确认阶段会用同一套规则复核（INT-13）
+          requiresHumanConfirm: true
         }),
         item({
           key: 'creative',

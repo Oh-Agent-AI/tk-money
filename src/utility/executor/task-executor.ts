@@ -16,6 +16,7 @@ import type {
   TaskStatus
 } from '../../shared/contracts'
 import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
+import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
 import { executeGenericAgentTask } from './generic-agent'
@@ -567,6 +568,19 @@ export async function runTaskExecutor(
       triggeredBy,
       retryOfRunId,
       reason: dispatch.reason
+    })
+  }
+
+  // 执行前复核可变条件（INT-13）：任务创建后账号或 SKU 被删除、挪到别的项目时不得启动
+  const preExecuteIssues = validateTaskBeforeExecution(store, task)
+  if (preExecuteIssues.length > 0) {
+    return refuseUnmatchedExecution({
+      store,
+      task,
+      binding,
+      triggeredBy,
+      retryOfRunId,
+      reason: formatPlanIssues(preExecuteIssues)
     })
   }
 

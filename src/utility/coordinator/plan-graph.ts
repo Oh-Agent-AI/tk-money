@@ -1,7 +1,20 @@
+import type { PlanIssue } from './plan-validation'
+
 export class PlanValidationError extends Error {
-  constructor(message: string) {
+  /** 结构化问题：依赖图错误统一为 INVALID_DEPENDENCY_GRAPH，字段指向 items 或出问题的任务。 */
+  readonly issues: readonly PlanIssue[]
+  constructor(message: string, taskKey?: string) {
     super(message)
     this.name = 'PlanValidationError'
+    this.issues = [{
+      code: 'INVALID_DEPENDENCY_GRAPH',
+      severity: 'block',
+      field: 'items',
+      ...(taskKey ? { taskKey } : {}),
+      reason: message,
+      resolution: '使用唯一的任务 key，并修正缺失、自引用或循环依赖。',
+      retryable: false
+    }]
   }
 }
 
@@ -24,7 +37,7 @@ export function validatePlanGraph(items: PlanGraphNode[]): string[] {
       throw new PlanValidationError(`任务「${item.title || '未命名'}」缺少唯一 key，不能创建计划`)
     }
     if (seen.has(key)) {
-      throw new PlanValidationError(`任务 key「${key}」重复，不能创建计划`)
+      throw new PlanValidationError(`任务 key「${key}」重复，不能创建计划`, key)
     }
     seen.add(key)
   }
@@ -34,12 +47,14 @@ export function validatePlanGraph(items: PlanGraphNode[]): string[] {
     if (!item.dependsOnKey) continue
     if (item.dependsOnKey === item.key) {
       throw new PlanValidationError(
-        `任务「${item.title}」（${item.key}）不能依赖自己`
+        `任务「${item.title}」（${item.key}）不能依赖自己`,
+        item.key
       )
     }
     if (!byKey.has(item.dependsOnKey)) {
       throw new PlanValidationError(
-        `任务「${item.title}」依赖的「${item.dependsOnKey}」不在计划中，不能静默断开依赖`
+        `任务「${item.title}」依赖的「${item.dependsOnKey}」不在计划中，不能静默断开依赖`,
+        item.key
       )
     }
   }
@@ -93,7 +108,7 @@ export function assertSelectionClosed(items: PlanGraphNode[], selectedKeys: stri
   for (const key of selectedKeys) {
     const item = byKey.get(key)
     if (!item) {
-      throw new PlanValidationError(`所选任务 key「${key}」不在计划中`)
+      throw new PlanValidationError(`所选任务 key「${key}」不在计划中`, key)
     }
     const seen = new Set<string>()
     let cursor = item.dependsOnKey
@@ -102,7 +117,8 @@ export function assertSelectionClosed(items: PlanGraphNode[], selectedKeys: stri
       seen.add(cursor)
       if (!selected.has(cursor)) {
         throw new PlanValidationError(
-          `所选任务「${item.title}」缺少上游「${cursor}」，不能脱离依赖单独确认`
+          `所选任务「${item.title}」缺少上游「${cursor}」，不能脱离依赖单独确认`,
+          item.key
         )
       }
       cursor = byKey.get(cursor)?.dependsOnKey ?? null

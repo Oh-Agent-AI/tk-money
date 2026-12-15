@@ -3,10 +3,11 @@
  *
  * 首版只接受四种变更，且只能改尚未启动（todo 且没有任何 AgentRun）的计划内任务。
  * 版本号来自持久化的 plan_confirmations.version；整个补丁在一个事务内应用并递增一次版本，
- * 事务末尾重新校验计划依赖图。
+ * 事务末尾重新校验计划依赖图。新增任务走统一计划校验（INT-13）；补丁没有 CEO 原文，
+ * 不授权任何浏览器来源。
  */
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
-import type { PlanPreviewItem, Task, UpdateTaskInput } from '../../shared/contracts'
+import type { PlanPreviewItem, SkillMeta, Task, UpdateTaskInput } from '../../shared/contracts'
 import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
@@ -17,17 +18,22 @@ import {
   savePlanTaskKeys,
   type PlanTaskKeyEntry
 } from '../db/manager-state'
-import { normalizeManagerPlanItemForHost } from './manager-plan-preview'
-import { validatePlanGraph } from './plan-graph'
-import { assertPlanTaskExecution, planAcceptanceCriteria } from './planner'
+import { normalizeManagerPlanItemForHost, projectPlanScope } from './manager-plan-preview'
+import { PlanValidationError, validatePlanGraph } from './plan-graph'
+import { planAcceptanceCriteria } from './planner'
+import type { PlanIssue } from './plan-validation'
 
 export class PlanPatchError extends Error {
+  /** 字段级问题：错误码、任务键、字段路径、原因、修复建议、是否可重试 */
+  readonly issues: readonly PlanIssue[]
   constructor(
     readonly code: string,
-    message: string
+    message: string,
+    issues: readonly PlanIssue[] = []
   ) {
     super(`${code}: ${message}`)
     this.name = 'PlanPatchError'
+    this.issues = issues
   }
 }
 
@@ -65,13 +71,16 @@ function createTaskFromPatchItem(
   item: ManagerPlanItem,
   options: {
     parentTaskId: string | null
+    skills?: readonly SkillMeta[]
   }
 ): Task {
-  const normalized = normalizeManagerPlanItemForHost(store, projectId, item)
+  // 与提案、预览、手工创建同一份规则（INT-13）；补丁不授权浏览器来源
+  const normalized = normalizeManagerPlanItemForHost(store, projectId, item, projectPlanScope({
+    browserAuthorizationText: '',
+    ...(options.skills ? { skills: options.skills } : {})
+  }))
   const stamped = stampPreviewItem(normalized, false)
   const execution = stamped.execution ?? reject('PLAN_PATCH_TASK_INVALID', `新增任务「${item.title}」缺少执行契约`)
-  // A patch has no original CEO request granting new browser origins.
-  assertPlanTaskExecution(store, projectId, stamped, execution, '')
 
   const activeObjective = store.getActiveObjective(projectId)
   let objectiveId: string | null = null
@@ -133,7 +142,8 @@ const PENDING_PATCH_KEYS = new Set([
 export function applyPlanPatch(
   store: AdeStore,
   projectId: string,
-  patch: PlanPatch
+  patch: PlanPatch,
+  options: { skills?: readonly SkillMeta[] } = {}
 ): ApplyPlanPatchResult {
   return withTransaction(store, () => {
     const plan = getPlanConfirmation(store, patch.planId)
@@ -184,14 +194,16 @@ export function applyPlanPatch(
             parentTaskId = keyMap.get(item.dependsOnKey) ?? null
             if (!parentTaskId && taskIds.includes(item.dependsOnKey)) parentTaskId = item.dependsOnKey
             if (!parentTaskId) {
-              reject(
-                'PLAN_PATCH_TASK_INVALID',
-                `新增任务「${item.title}」依赖的「${item.dependsOnKey}」不在计划中`
+              // 依赖图问题与提案、预览入口用同一个错误码（INT-13），带出任务键与字段
+              throw new PlanValidationError(
+                `新增任务「${item.title}」依赖的「${item.dependsOnKey}」不在计划中，不能静默断开依赖`,
+                item.key
               )
             }
           }
           const created = createTaskFromPatchItem(store, projectId, item, {
-            parentTaskId
+            parentTaskId,
+            skills: options.skills
           })
           taskIds.push(created.id)
           addedTaskIds.push(created.id)

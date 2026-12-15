@@ -1,23 +1,138 @@
 /**
- * Manager 事件收件箱（SPEC V1.1 §10）。
+ * Manager 事件收件箱（SPEC V1.1 §10；TK-Money V1.3 INT-15 加入租约、有界重试与人工阻塞）。
  *
  * - eventId 是主键：重复投递只保留第一条（去重）。
- * - pending 事件只被取走批处理；处理失败放回 pending，频控只延后不删除。
- * - 同项目并发由调用方（Manager 回合闸门）保证，表状态只是跨进程的投递记录。
+ * - 领取按「状态 + 处理者 + 租约版本」做条件更新：只有抢到租约的处理者才能提交结果，
+ *   旧处理者迟到的回执提交不上，调用方只能把它记进审计。
+ * - 处理失败分两类：可重试的回到 pending 并按 1 / 5 / 15 分钟退避，最多 3 次；
+ *   需要人工处理的进入 needs_manual。进程在处理中退出时，启动与定时检查按同样规则恢复过期租约。
+ * - 同项目并发的第一道闸是调用方的回合闸门（bot/manager-events.ts），表上的条件更新是跨进程的最后一道。
  */
 import type { ManagerEvent, ManagerEventType } from '../../shared/manager-contracts'
-import { nowIso, type SqlRow } from './store-shared'
+import { nowIso, type SqlRow, withTransaction } from './store-shared'
 import type { AdeStore } from './store'
 
-export type ManagerEventStatus = 'pending' | 'processing' | 'processed'
+export type ManagerEventStatus = 'pending' | 'processing' | 'processed' | 'needs_manual'
+
+/** 临时错误的退避间隔：第 1 次失败后等 1 分钟，第 2 次 5 分钟，第 3 次 15 分钟。 */
+export const MANAGER_EVENT_BACKOFF_MS: readonly number[] = [60_000, 300_000, 900_000]
+
+/** 一条事件最多自动处理的次数（含第一次）；用完后转为 needs_manual，等人工恢复。 */
+export const DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS = 3
+
+/**
+ * 租约要覆盖一次回合的最长耗时（模型调用超时 × 调用次数上限 + 余量）；
+ * 回合运行期间处理者按租约的三分之一周期续期，见 renewManagerEventLeases。
+ */
+export const DEFAULT_MANAGER_EVENT_LEASE_MS = 5 * 60 * 1000
 
 export interface ManagerEventRecord extends ManagerEvent {
   projectId: string
   payloadJson: string
   status: ManagerEventStatus
+  /** 最近一次领取这条事件的回合；重试时据此核对该回合已经生效的动作回执 */
   turnId: string | null
   receivedAt: string
   processedAt: string | null
+  /** 已经用掉的自动处理次数（领取时 +1） */
+  attemptCount: number
+  /** 每次领取 +1；提交结果时必须带上领取到的版本 */
+  leaseVersion: number
+  leaseExpiresAt: string | null
+  /** 下一次允许自动领取的时间；NULL 表示随时可领取 */
+  nextAttemptAt: string | null
+  lastError: string | null
+}
+
+/** 租约引用：提交结果、续期时必须带上领取到的版本。 */
+export interface ManagerEventLeaseRef {
+  eventId: string
+  leaseVersion: number
+}
+
+/**
+ * 一次成功领取：租约引用 + 事件快照，以及此前处理过这条事件的所有回合
+ * （崩溃或失败后用于核对哪些动作已经生效，重试时只继续未完成的部分）。
+ */
+export interface ManagerEventClaim extends ManagerEventLeaseRef {
+  /** 领取这条事件的回合 */
+  turnId: string
+  event: ManagerEventRecord
+  priorTurnIds: string[]
+}
+
+/** 一次领取怎么结束的。stale = 处理者的租约过期后被恢复，它迟到的提交没有生效。 */
+export type ManagerEventAttemptOutcome = 'processed' | 'rescheduled' | 'needs_manual' | 'stale'
+
+/** 一条事件的一次处理记录：被哪个回合领走、第几次尝试、怎么结束的。 */
+export interface ManagerEventAttempt {
+  eventId: string
+  turnId: string
+  attemptCount: number
+  leaseVersion: number
+  startedAt: string
+  endedAt: string | null
+  outcome: ManagerEventAttemptOutcome | null
+  error: string | null
+}
+
+const ATTEMPT_COLUMNS = `
+  event_id, turn_id, attempt_count, lease_version, started_at, ended_at, outcome, error`
+
+function rowToAttempt(row: SqlRow): ManagerEventAttempt {
+  return {
+    eventId: String(row.event_id),
+    turnId: String(row.turn_id),
+    attemptCount: Number(row.attempt_count),
+    leaseVersion: Number(row.lease_version),
+    startedAt: String(row.started_at),
+    endedAt: row.ended_at == null ? null : String(row.ended_at),
+    outcome: row.outcome == null ? null : (String(row.outcome) as ManagerEventAttemptOutcome),
+    error: row.error == null ? null : String(row.error)
+  }
+}
+
+/** 一条事件的处理记录，按领取时间排序。 */
+export function listManagerEventAttempts(store: AdeStore, eventId: string): ManagerEventAttempt[] {
+  const rows = store.db
+    .prepare(
+      `SELECT ${ATTEMPT_COLUMNS} FROM manager_event_attempts
+        WHERE event_id = ? ORDER BY started_at ASC, rowid ASC`
+    )
+    .all(eventId) as SqlRow[]
+  return rows.map(rowToAttempt)
+}
+
+/** 处理过这条事件的所有回合，按领取时间排序。 */
+export function listManagerEventTurnIds(store: AdeStore, eventId: string): string[] {
+  return listManagerEventAttempts(store, eventId).map((attempt) => attempt.turnId)
+}
+
+/**
+ * 写入一次领取的记录；同一回合重复写时只补结束信息。
+ * fallback 用于没有记录的回合（旧版本处理过的事件）：先按它补一行。
+ */
+function recordManagerEventAttempt(
+  store: AdeStore,
+  attempt: ManagerEventAttempt
+): void {
+  store.db
+    .prepare(
+      `INSERT INTO manager_event_attempts (${ATTEMPT_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (event_id, turn_id) DO UPDATE SET
+         ended_at = excluded.ended_at, outcome = excluded.outcome, error = excluded.error`
+    )
+    .run(
+      attempt.eventId,
+      attempt.turnId,
+      attempt.attemptCount,
+      attempt.leaseVersion,
+      attempt.startedAt,
+      attempt.endedAt,
+      attempt.outcome,
+      attempt.error
+    )
 }
 
 const MANAGER_EVENT_TYPES: ReadonlySet<string> = new Set([
@@ -39,8 +154,19 @@ function rowToManagerEvent(row: SqlRow): ManagerEventRecord {
     status: String(row.status) as ManagerEventStatus,
     turnId: row.turn_id == null ? null : String(row.turn_id),
     receivedAt: String(row.received_at),
-    processedAt: row.processed_at == null ? null : String(row.processed_at)
+    processedAt: row.processed_at == null ? null : String(row.processed_at),
+    attemptCount: Number(row.attempt_count ?? 0),
+    leaseVersion: Number(row.lease_version ?? 0),
+    leaseExpiresAt: row.lease_expires_at == null ? null : String(row.lease_expires_at),
+    nextAttemptAt: row.next_attempt_at == null ? null : String(row.next_attempt_at),
+    lastError: row.last_error == null ? null : String(row.last_error)
   }
+}
+
+/** 第 attemptCount 次失败后的等待时长；超出退避表时取最后一档。 */
+export function managerEventBackoffMs(attemptCount: number): number {
+  const index = Math.min(Math.max(Math.floor(attemptCount), 1), MANAGER_EVENT_BACKOFF_MS.length) - 1
+  return MANAGER_EVENT_BACKOFF_MS[index]
 }
 
 export function getManagerEvent(store: AdeStore, eventId: string): ManagerEventRecord | null {
@@ -83,8 +209,9 @@ export function enqueueManagerEvent(
     .prepare(
       `INSERT INTO manager_events (
          event_id, project_id, type, ref, occurred_at, state_version, payload_json,
-         status, turn_id, received_at, processed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)`
+         status, turn_id, received_at, processed_at,
+         attempt_count, lease_version, lease_expires_at, next_attempt_at, last_error
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, 0, 0, NULL, NULL, NULL)`
     )
     .run(
       event.eventId,
@@ -99,28 +226,48 @@ export function enqueueManagerEvent(
   return { inserted: true, duplicate: false, record: getManagerEvent(store, event.eventId)! }
 }
 
+/**
+ * 到了领取时间的 pending 事件。退避中的事件（nextAttemptAt 在未来）不会被领走；
+ * includeNotDue 用于人工触发的立即处理。
+ */
 export function listPendingManagerEvents(
   store: AdeStore,
   projectId: string,
-  limit: number = 100
+  limit: number = 100,
+  now: string = nowIso(),
+  options: { includeNotDue?: boolean } = {}
 ): ManagerEventRecord[] {
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)))
+  const dueClause = options.includeNotDue === true ? '' : ' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)'
+  const params: Array<string | number> = options.includeNotDue === true ? [projectId] : [projectId, now]
   const rows = store.db
     .prepare(
       `SELECT * FROM manager_events
-        WHERE project_id = ? AND status = 'pending'
+        WHERE project_id = ? AND status = 'pending'${dueClause}
         ORDER BY occurred_at ASC, rowid ASC
         LIMIT ?`
     )
-    .all(projectId, safeLimit) as SqlRow[]
+    .all(...params, safeLimit) as SqlRow[]
   return rows.map(rowToManagerEvent)
 }
 
+/** 全部 pending 事件数，含还在退避中的。 */
 export function countPendingManagerEvents(store: AdeStore, projectId: string): number {
   const row = store.db
     .prepare("SELECT COUNT(*) AS n FROM manager_events WHERE project_id = ? AND status = 'pending'")
     .get(projectId) as SqlRow
   return Number(row.n)
+}
+
+export function listManagerEventsNeedingManual(store: AdeStore, projectId: string): ManagerEventRecord[] {
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM manager_events
+        WHERE project_id = ? AND status = 'needs_manual'
+        ORDER BY received_at ASC, rowid ASC`
+    )
+    .all(projectId) as SqlRow[]
+  return rows.map(rowToManagerEvent)
 }
 
 /** 最近一次成功批处理的完成时间，用于同项目唤醒频控（不是去重）。 */
@@ -136,61 +283,322 @@ export function getLastManagerEventProcessedAt(
   return row?.last_at == null ? null : String(row.last_at)
 }
 
-function updateEventStatuses(
+// ==================== 领取、续期与提交 ====================
+
+/**
+ * 领取一批事件：只有仍为 pending 且到了领取时间的事件才会被领走，每次领取让租约版本 +1。
+ * includeNotDue 用于人工触发的立即处理（退避中的事件也领走；尝试次数照常累加，上限不变）。
+ * 调用方必须保存返回的 leaseVersion——提交结果时版本对不上的回执一律视为迟到。
+ */
+export function claimManagerEvents(
   store: AdeStore,
   projectId: string,
   eventIds: readonly string[],
-  sql: string,
-  values: Array<string | number | null>
-): void {
-  if (eventIds.length === 0) return
-  const statement = store.db.prepare(sql)
+  turnId: string,
+  options: { leaseMs?: number; at?: string; includeNotDue?: boolean } = {}
+): ManagerEventClaim[] {
+  const at = options.at ?? nowIso()
+  const leaseMs = options.leaseMs ?? DEFAULT_MANAGER_EVENT_LEASE_MS
+  const leaseExpiresAt = new Date(Date.parse(at) + leaseMs).toISOString()
+  const dueClause = options.includeNotDue === true ? '' : ' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)'
+  const statement = store.db.prepare(
+    `UPDATE manager_events
+        SET status = 'processing', turn_id = ?, processed_at = NULL,
+            attempt_count = attempt_count + 1, lease_version = lease_version + 1,
+            lease_expires_at = ?, next_attempt_at = NULL
+      WHERE project_id = ? AND event_id = ? AND status = 'pending'${dueClause}`
+  )
+  const claims: ManagerEventClaim[] = []
   for (const eventId of eventIds) {
-    statement.run(...values, projectId, eventId)
+    const claim = withTransaction(store, (): ManagerEventClaim | null => {
+      const current = store.db
+        .prepare('SELECT status, turn_id, received_at FROM manager_events WHERE project_id = ? AND event_id = ?')
+        .get(projectId, eventId) as SqlRow | undefined
+      if (!current || current.status !== 'pending') return null
+      const params: Array<string | number> = [turnId, leaseExpiresAt, projectId, eventId]
+      if (options.includeNotDue !== true) params.push(at)
+      if (Number(statement.run(...params).changes) !== 1) return null
+      // 租约版本以更新后的行为准（条件更新成功即本次持有），不靠更新前的读数推算
+      const claimed = getManagerEvent(store, eventId)!
+      const priorTurnIds = listManagerEventTurnIds(store, eventId)
+      // 旧版本处理这条事件的回合没有记录：按事件行补一行，重试时才能核对它已生效的动作
+      const previousTurnId = current.turn_id == null ? null : String(current.turn_id)
+      if (previousTurnId !== null && !priorTurnIds.includes(previousTurnId)) {
+        recordManagerEventAttempt(store, {
+          eventId,
+          turnId: previousTurnId,
+          attemptCount: 0,
+          leaseVersion: 0,
+          startedAt: String(current.received_at),
+          endedAt: null,
+          outcome: null,
+          error: null
+        })
+        priorTurnIds.push(previousTurnId)
+      }
+      recordManagerEventAttempt(store, {
+        eventId,
+        turnId,
+        attemptCount: claimed.attemptCount,
+        leaseVersion: claimed.leaseVersion,
+        startedAt: at,
+        endedAt: null,
+        outcome: null,
+        error: null
+      })
+      return { eventId, leaseVersion: claimed.leaseVersion, turnId, event: claimed, priorTurnIds }
+    })
+    if (claim) claims.push(claim)
+  }
+  return claims
+}
+
+/** 给一次领取的记录补上结束信息。 */
+function finishManagerEventAttempt(
+  store: AdeStore,
+  eventId: string,
+  turnId: string,
+  outcome: ManagerEventAttemptOutcome,
+  error: string | null,
+  at: string
+): void {
+  const changes = store.db
+    .prepare('UPDATE manager_event_attempts SET ended_at = ?, outcome = ?, error = ? WHERE event_id = ? AND turn_id = ?')
+    .run(at, outcome, error, eventId, turnId).changes
+  // 这个回合还没有记录（旧版本处理过的事件）：补一行，带上结束信息
+  if (Number(changes) !== 1) {
+    const receivedAt = store.db
+      .prepare('SELECT received_at FROM manager_events WHERE event_id = ?')
+      .get(eventId) as SqlRow | undefined
+    if (!receivedAt) return
+    recordManagerEventAttempt(store, {
+      eventId,
+      turnId,
+      attemptCount: 0,
+      leaseVersion: 0,
+      startedAt: String(receivedAt.received_at),
+      endedAt: at,
+      outcome,
+      error
+    })
   }
 }
 
-/** 把一批 pending 事件标记为 processing，并记录本次回合 id。 */
-export function markManagerEventsProcessing(
+/** 处理者还在运行时给租约续期；只续自己持有的（租约版本一致且仍在处理中）。 */
+export function renewManagerEventLeases(
   store: AdeStore,
   projectId: string,
-  eventIds: readonly string[],
-  turnId: string
-): void {
-  updateEventStatuses(
-    store,
-    projectId,
-    eventIds,
-    "UPDATE manager_events SET status = 'processing', turn_id = ?, processed_at = NULL WHERE project_id = ? AND event_id = ? AND status = 'pending'",
-    [turnId]
+  claims: readonly ManagerEventLeaseRef[],
+  options: { leaseMs?: number; at?: string } = {}
+): number {
+  const at = options.at ?? nowIso()
+  const leaseMs = options.leaseMs ?? DEFAULT_MANAGER_EVENT_LEASE_MS
+  const leaseExpiresAt = new Date(Date.parse(at) + leaseMs).toISOString()
+  const statement = store.db.prepare(
+    `UPDATE manager_events SET lease_expires_at = ?
+      WHERE project_id = ? AND event_id = ? AND status = 'processing' AND lease_version = ?`
   )
+  let renewed = 0
+  for (const claim of claims) {
+    renewed += Number(statement.run(leaseExpiresAt, projectId, claim.eventId, claim.leaseVersion).changes)
+  }
+  return renewed
 }
 
-export function markManagerEventsProcessed(
+export interface ManagerEventCommitResult {
+  /** 本次提交生效的事件 */
+  applied: string[]
+  /** 租约版本已变（被别的处理者领走或已恢复）的迟到回执；只能进审计，不得生效 */
+  stale: string[]
+}
+
+/**
+ * 正常完成：按事件 ID 与领取到的租约版本提交结果和处理时间。
+ * turn_id 保留为处理这条事件的回合，供追踪与对账。
+ */
+export function completeManagerEvents(
   store: AdeStore,
   projectId: string,
-  eventIds: readonly string[],
+  claims: readonly ManagerEventClaim[],
   at: string = nowIso()
-): void {
-  updateEventStatuses(
-    store,
-    projectId,
-    eventIds,
-    "UPDATE manager_events SET status = 'processed', processed_at = ? WHERE project_id = ? AND event_id = ? AND status = 'processing'",
-    [at]
+): ManagerEventCommitResult {
+  const statement = store.db.prepare(
+    `UPDATE manager_events
+        SET status = 'processed', processed_at = ?, lease_expires_at = NULL
+      WHERE project_id = ? AND event_id = ? AND status = 'processing' AND lease_version = ?`
   )
+  const result: ManagerEventCommitResult = { applied: [], stale: [] }
+  for (const claim of claims) {
+    const outcome = Number(statement.run(at, projectId, claim.eventId, claim.leaseVersion).changes) === 1
+    ;(outcome ? result.applied : result.stale).push(claim.eventId)
+    finishManagerEventAttempt(
+      store,
+      claim.eventId,
+      claim.turnId,
+      outcome ? 'processed' : 'stale',
+      outcome ? null : '回合持有的租约已过期，事件已被恢复；这次提交不生效',
+      at
+    )
+  }
+  return result
 }
 
-export function resetManagerEventsToPending(
+export interface ManagerEventFailureCommit {
+  /** 回到 pending、等待退避后重试的事件 */
+  rescheduled: Array<{ eventId: string; attemptCount: number; nextAttemptAt: string }>
+  /** 自动重试已用完、转为人工处理的事件 */
+  needsManual: string[]
+  /** 租约版本已变的迟到回执 */
+  stale: string[]
+}
+
+/**
+ * 处理失败：可重试的事件回到 pending 并排定下一次领取时间；已达到尝试上限的转为 needs_manual。
+ * manual 用于必须由人处理的失败（登录失效、额度用完等）：重试没有意义，第一次就直接转为人工。
+ * 两种情况都记下原因，等人工处理时能直接看到卡在哪里。
+ */
+export function failManagerEvents(
   store: AdeStore,
   projectId: string,
-  eventIds: readonly string[]
-): void {
-  updateEventStatuses(
-    store,
+  claims: readonly ManagerEventClaim[],
+  options: { error: string; at?: string; maxAttempts?: number; manual?: boolean }
+): ManagerEventFailureCommit {
+  const at = options.at ?? nowIso()
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS
+  const result: ManagerEventFailureCommit = { rescheduled: [], needsManual: [], stale: [] }
+  for (const claim of claims) {
+    const attemptCount = claim.event.attemptCount
+    const giveUp = options.manual === true || attemptCount >= maxAttempts
+    const nextAttemptAt = new Date(Date.parse(at) + managerEventBackoffMs(attemptCount)).toISOString()
+    const changes = store.db
+      .prepare(
+        `UPDATE manager_events
+            SET status = ?, lease_expires_at = NULL, last_error = ?, next_attempt_at = ?
+          WHERE project_id = ? AND event_id = ? AND status = 'processing' AND lease_version = ?`
+      )
+      .run(
+        giveUp ? 'needs_manual' : 'pending',
+        options.error,
+        giveUp ? null : nextAttemptAt,
+        projectId,
+        claim.event.eventId,
+        claim.leaseVersion
+      ).changes
+    if (Number(changes) !== 1) {
+      result.stale.push(claim.event.eventId)
+      finishManagerEventAttempt(
+        store,
+        claim.event.eventId,
+        claim.turnId,
+        'stale',
+        '回合持有的租约已过期，事件已被恢复；这次提交不生效',
+        at
+      )
+    } else if (giveUp) {
+      result.needsManual.push(claim.event.eventId)
+      finishManagerEventAttempt(store, claim.event.eventId, claim.turnId, 'needs_manual', options.error, at)
+    } else {
+      result.rescheduled.push({ eventId: claim.event.eventId, attemptCount, nextAttemptAt })
+      finishManagerEventAttempt(store, claim.event.eventId, claim.turnId, 'rescheduled', options.error, at)
+    }
+  }
+  return result
+}
+
+export interface ManagerEventRecovery {
+  event: ManagerEventRecord
+  outcome: 'rescheduled' | 'needs_manual'
+  /** 恢复时所在回合；调用方据此核对该回合已经生效的动作回执 */
+  crashedTurnId: string | null
+  nextAttemptAt: string | null
+}
+
+/**
+ * 恢复过期的处理租约：进程在处理中退出后，这些事件不会再有人提交。
+ * 旧版本卡在 processing 的行没有租约时间，同样按过期处理。
+ * 可重试的回到 pending 并排定下一次领取；已达到尝试上限的转为 needs_manual。
+ */
+export function recoverExpiredManagerEventLeases(
+  store: AdeStore,
+  options: { nowMs?: number; maxAttempts?: number; projectId?: string } = {}
+): ManagerEventRecovery[] {
+  const at = new Date(options.nowMs ?? Date.now()).toISOString()
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM manager_events
+        WHERE status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+          ${options.projectId ? 'AND project_id = ?' : ''}
+        ORDER BY received_at ASC, rowid ASC`
+    )
+    .all(...(options.projectId ? [at, options.projectId] : [at])) as SqlRow[]
+  const recovered: ManagerEventRecovery[] = []
+  for (const row of rows) {
+    const event = rowToManagerEvent(row)
+    const giveUp = event.attemptCount >= maxAttempts
+    const nextAttemptAt = new Date(Date.parse(at) + managerEventBackoffMs(event.attemptCount)).toISOString()
+    const changes = store.db
+      .prepare(
+        `UPDATE manager_events
+            SET status = ?, lease_expires_at = NULL, next_attempt_at = ?,
+                last_error = CASE WHEN last_error IS NULL THEN ? ELSE last_error END
+          WHERE event_id = ? AND status = 'processing' AND lease_version = ?`
+      )
+      .run(
+        giveUp ? 'needs_manual' : 'pending',
+        giveUp ? null : nextAttemptAt,
+        '处理者在持有租约期间退出（应用退出或进程崩溃），已按过期租约恢复',
+        event.eventId,
+        event.leaseVersion
+      ).changes
+    if (Number(changes) !== 1) continue
+    if (event.turnId !== null) {
+      finishManagerEventAttempt(
+        store,
+        event.eventId,
+        event.turnId,
+        giveUp ? 'needs_manual' : 'rescheduled',
+        '处理者在持有租约期间退出（应用退出或进程崩溃），已按过期租约恢复',
+        at
+      )
+    }
+    recovered.push({
+      event: getManagerEvent(store, event.eventId)!,
+      outcome: giveUp ? 'needs_manual' : 'rescheduled',
+      crashedTurnId: event.turnId,
+      nextAttemptAt: giveUp ? null : nextAttemptAt
+    })
+  }
+  return recovered
+}
+
+/**
+ * 人工恢复：把一条 needs_manual 的事件放回 pending 并立即允许领取，重新给满自动重试额度。
+ * 这是用户的明确决定；非 needs_manual 的事件不会被改动。
+ */
+export function retryManagerEvent(
+  store: AdeStore,
+  projectId: string,
+  eventId: string,
+  at: string = nowIso()
+): ManagerEventRecord | null {
+  const changes = store.db
+    .prepare(
+      `UPDATE manager_events
+          SET status = 'pending', lease_expires_at = NULL, next_attempt_at = NULL,
+              attempt_count = 0, last_error = NULL
+        WHERE project_id = ? AND event_id = ? AND status = 'needs_manual'`
+    )
+    .run(projectId, eventId).changes
+  if (Number(changes) !== 1) return null
+  store.recordAudit({
     projectId,
-    eventIds,
-    "UPDATE manager_events SET status = 'pending', turn_id = NULL WHERE project_id = ? AND event_id = ? AND status = 'processing'",
-    []
-  )
+    actor: 'ceo',
+    action: 'manager.event_retry',
+    eventType: 'manager_event',
+    decision: 'allowed',
+    reason: '用户要求重新处理被阻塞的 Manager 事件',
+    metadataJson: JSON.stringify({ eventId })
+  })
+  return getManagerEvent(store, eventId)
 }

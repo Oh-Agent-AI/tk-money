@@ -1,12 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { z } from 'zod'
-import type {
-  AccountTrack,
-  Asset,
-  TaskType,
-  AgentRole
-} from '../../shared/contracts'
+import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
+import type { AccountTrack, Asset } from '../../shared/contracts'
 import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
 import { acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptance/accepted-artifact'
 import { plannerExecutionCapabilities } from '../coordinator/planner'
@@ -348,26 +344,7 @@ function summarizeReadableArtifact(asset: Asset): ReadArtifactSummary {
 }
 
 // ==================== propose_plan / review_delivery ====================
-
-const AGENT_ROLES: [AgentRole, ...AgentRole[]] = [
-  'coordinator',
-  'research',
-  'creative',
-  'compliance',
-  'channel_tiktok',
-  'channel_youtube',
-  'channel_x',
-  'channel_xiaohongshu',
-  'growth_analyst'
-]
-
-const TASK_TYPES: [TaskType, ...TaskType[]] = [
-  'content',
-  'publish',
-  'research',
-  'compliance',
-  'general'
-]
+// 角色、任务类型、账号阶段与优先级的取值来自 shared/contracts（INT-12），不再手抄。
 
 const KR_METRIC_SPEC_SCHEMA = z
   .object({
@@ -430,10 +407,7 @@ const MANAGER_PLAN_ITEM_SCHEMA = z
     agentRole: z.enum(AGENT_ROLES),
     accountTrackId: z.string().nullable().default(null),
     accountName: z.string().nullable().default(null),
-    accountStage: z
-      .enum(['setup', 'warmup', 'limited', 'selling', 'scaling', 'paused'])
-      .nullable()
-      .default(null),
+    accountStage: z.enum(ACCOUNT_STAGES).nullable().default(null),
     skuId: z.string().nullable().default(null),
     skuCode: z.string().nullable().default(null),
     skills: z.array(z.string()).default([]),
@@ -445,7 +419,7 @@ const MANAGER_PLAN_ITEM_SCHEMA = z
     execution: z.unknown().optional(),
     objective: z.string().max(1000).optional(),
     contributesTo: z.array(GOAL_REF_SCHEMA).optional(),
-    priority: z.enum(['P0', 'P1', 'P2']).optional(),
+    priority: z.enum(TASK_PRIORITIES).optional(),
     inputRefs: z.array(z.string()).optional(),
     requiredCapabilities: z.array(z.string()).optional()
   })

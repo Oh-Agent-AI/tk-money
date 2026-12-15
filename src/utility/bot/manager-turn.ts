@@ -4,7 +4,9 @@
  * 约定：
  * - 模型调用次数与工具动作次数分别计数，预算统一用契约的 budgetStopReason() 判定。
  * - callModel 由调用方注入，测试与本模块都不发起真实 CLI 调用。
- * - 费用未知（costUsd 为 null 或省略）时保持未知，不得按 0 处理，也不参与「预算已用完」判断。
+ * - 费用未知（costUsd 为 null 或省略）时保持未知，不得按 0 处理，也不参与「预算已用完」判断；
+ *   按量付费调用预占的额度（reservedCostUsd）是确定的，计入费用预算。
+ * - callModel 抛出带宿主 Manager 错误码（managerCode）的异常时沿用该错误码，其余归为能力不可用。
  * - 预算耗尽不得丢弃整个回合：返回已得结论 + 未完成问题 + 继续建议。
  * - 输出中的数字声明逐条用 validateNumberClaim() 校验；不合规的拒绝并明确标注。
  * - 回合内跨动作累计恢复/新增任务次数；真实接线用 authorizationContext 读宿主持久账本。
@@ -28,7 +30,11 @@ import {
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
-import { bindManagerActionProposal, parseManagerTurn } from './manager-actions'
+import {
+  bindManagerActionProposal,
+  duplicateActionReceipt,
+  parseManagerTurn
+} from './manager-actions'
 import {
   authorizeManagerAction,
   resolveManagerPolicy,
@@ -75,10 +81,12 @@ export interface ManagerModelCallInput {
 }
 
 export interface ManagerModelCallResult {
-  /** 模型原始输出，会被 ManagerTurn Schema 校验 */
+  /** 模型原始输出，会被 Manager Turn Schema 校验 */
   output: unknown
   /** 本次模型调用费用（USD）；未知或省略视为 null，禁止当作 0 */
   costUsd?: number | null
+  /** 本次调用按单次上限预占的额度（USD）；按量付费之外的调用省略或为 0 */
+  reservedCostUsd?: number
 }
 
 export type ManagerCallModel = (
@@ -147,9 +155,25 @@ export interface RunManagerTurnInput {
    * 仅适合纯循环单测；真实接线必须传入持久账本上下文。
    */
   authorizationContext?: (envelope: ManagerActionEnvelope) => ManagerAuthorizationContext
+  /**
+   * 幂等账本查询（INT-15）：账本里已经生效的 actionId 直接回 duplicate，不占工具动作预算。
+   * 事件重试时模型常把上一回合已生效的动作再提交一遍，不能让它们挤掉还没做的动作。
+   */
+  isActionApplied?: (actionId: string) => boolean
 }
 
 // ==================== 辅助 ====================
+
+const MANAGER_ERROR_CODE_SET: ReadonlySet<string> = new Set(Object.values(MANAGER_ERROR_CODES))
+
+/**
+ * 异常自带的宿主 Manager 错误码（managerCode，须是 ManagerErrorCode 之一）；没有或不是则返回 null。
+ * 宿主的确定性拒绝用它把自己和「能力暂时不可用」区分开。
+ */
+function hostErrorCode(err: unknown): ManagerErrorCode | null {
+  const code = (err as { managerCode?: unknown } | null)?.managerCode
+  return typeof code === 'string' && MANAGER_ERROR_CODE_SET.has(code) ? (code as ManagerErrorCode) : null
+}
 
 function mergeCost(previous: number | null, reported: number | null | undefined): number | null {
   if (previous === null) return null
@@ -222,6 +246,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     modelCalls: 0,
     toolActions: 0,
     costUsd: 0,
+    reservedCostUsd: 0,
     startedAtMs: clock()
   }
 
@@ -324,9 +349,11 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+      // 宿主的确定性拒绝（例如费用门禁）带着自己的 Manager 错误码：原样使用，不归为「能力不可用」
+      const hostCode = hostErrorCode(err)
       error = {
-        code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
-        reason: '模型调用失败：' + message
+        code: hostCode ?? MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+        reason: (hostCode ? '调用被宿主拒绝：' : '模型调用失败：') + message
       }
       break
     }
@@ -334,6 +361,12 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     const reportedCost =
       modelResult && typeof modelResult === 'object' ? modelResult.costUsd : null
     state.costUsd = mergeCost(state.costUsd, reportedCost)
+    const reportedReserved =
+      modelResult && typeof modelResult === 'object' && modelResult.reservedCostUsd != null &&
+      Number.isFinite(modelResult.reservedCostUsd)
+        ? Math.max(0, modelResult.reservedCostUsd)
+        : 0
+    state.reservedCostUsd = (state.reservedCostUsd ?? 0) + reportedReserved
     const rawOutput =
       modelResult && typeof modelResult === 'object' ? modelResult.output : undefined
 
@@ -431,6 +464,14 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     const stepReceipts: ManagerActionReceipt[] = []
 
     for (let index = 0; index < actions.length; index += 1) {
+      // 已生效的动作原样回执，不算工具动作、不受预算影响（INT-15）
+      const proposed = bindManagerActionProposal(input.projectId, actions[index])
+      if (input.isActionApplied?.(proposed.actionId)) {
+        const duplicate = duplicateActionReceipt(proposed.actionId)
+        stepReceipts.push(duplicate)
+        receipts.push(duplicate)
+        continue
+      }
       // 预算耗尽时剩余动作全部以拒绝回执返回，并记入继续建议，不静默丢弃
       if (actionBudgetReason() !== null) {
         for (const pending of actions.slice(index)) {

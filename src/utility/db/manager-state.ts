@@ -27,6 +27,8 @@ export interface ManagerActionAppliedRecord {
   receipt: ManagerActionReceipt
   recoveryAttempts: number
   addedTasks: number
+  /** 应用这个动作的 Manager 回合；回合崩溃后重试时据此把已生效的回执回喂给模型（INT-15） */
+  turnId: string | null
   createdAt: string
 }
 
@@ -84,6 +86,37 @@ export function listManagerActionLedger(
     receipt: JSON.parse(String(row.receipt_json)) as ManagerActionReceipt,
     recoveryAttempts: Number(row.recovery_attempts),
     addedTasks: Number(row.added_tasks),
+    turnId: row.turn_id == null ? null : String(row.turn_id),
+    createdAt: String(row.created_at)
+  }))
+}
+
+/** 某几个回合已经应用的动作：事件重试前先核对这些回执，只继续未完成的部分。 */
+export function listManagerActionsByTurns(
+  store: AdeStore,
+  projectId: string,
+  turnIds: readonly (string | null)[]
+): ManagerActionAppliedRecord[] {
+  const wanted = [...new Set(turnIds.filter((id): id is string => Boolean(id)))]
+  if (wanted.length === 0) return []
+  const placeholders = wanted.map(() => '?').join(', ')
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM manager_action_ledger
+        WHERE project_id = ? AND turn_id IN (${placeholders})
+        ORDER BY created_at ASC, rowid ASC`
+    )
+    .all(projectId, ...wanted) as SqlRow[]
+  return rows.map((row) => ({
+    projectId: String(row.project_id),
+    actionId: String(row.action_id),
+    actionKind: String(row.action_kind),
+    targetRef: String(row.target_ref),
+    envelope: JSON.parse(String(row.envelope_json)) as ManagerActionEnvelope,
+    receipt: JSON.parse(String(row.receipt_json)) as ManagerActionReceipt,
+    recoveryAttempts: Number(row.recovery_attempts),
+    addedTasks: Number(row.added_tasks),
+    turnId: row.turn_id == null ? null : String(row.turn_id),
     createdAt: String(row.created_at)
   }))
 }
@@ -91,13 +124,15 @@ export function listManagerActionLedger(
 /**
  * 记录一个已经 applied 的管理动作。调用方应把它和业务副作用放在同一个事务里，
  * 由 store 的 savepoint 一起回滚，避免「动作生效了但账本没记」。
+ * turnId 是应用动作的 Manager 回合，供事件恢复时核对回执。
  */
 export function recordManagerActionApplied(
   store: AdeStore,
   projectId: string,
   envelope: ManagerActionEnvelope,
   receipt: ManagerActionReceipt,
-  at: string = nowIso()
+  at: string = nowIso(),
+  turnId: string | null = null
 ): void {
   if (receipt.status !== 'applied') {
     throw new Error('只有 applied 的管理动作才写入幂等账本')
@@ -106,8 +141,8 @@ export function recordManagerActionApplied(
     .prepare(
       `INSERT INTO manager_action_ledger (
          project_id, action_id, action_kind, target_ref, envelope_json, receipt_json,
-         recovery_attempts, added_tasks, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         recovery_attempts, added_tasks, created_at, turn_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       projectId,
@@ -118,7 +153,8 @@ export function recordManagerActionApplied(
       JSON.stringify(receipt),
       recoveryAttemptCount(envelope),
       addedTaskCount(envelope),
-      at
+      at,
+      turnId
     )
 }
 

@@ -2,58 +2,68 @@
  * 把 Manager 的 propose_plan 提案（ManagerPlanProposal）落成可确认的 PlanPreview。
  *
  * 模型输出不可信：账号 / SKU 归属、显示名称、阶段快照、执行契约与图结构都由宿主重算。
- * 生成后进入既有 previewCache，CEO 仍通过原有的计划卡片确认链路走 WP-E 的确认事务。
+ * 校验走统一规则（INT-13，coordinator/plan-validation），与 Coordinator、Plan Patch、手工创建同一份；
+ * 每个问题都带错误码、任务键、字段路径、原因与修复建议，被拒绝时不会留下任何任务。
+ * 生成后进入既有 previewCache，CEO 仍通过原有的计划卡片确认链路确认。
  */
 import { randomUUID } from 'node:crypto'
-import type { AccountStage, PlanPreview, PlanPreviewItem, Project } from '../../shared/contracts'
+import type { AccountStage, PlanPreview, PlanPreviewItem, Project, SkillMeta } from '../../shared/contracts'
 import type { ManagerPlanItem, ManagerPlanProposal } from '../../shared/manager-contracts'
-import { parseTaskExecution, stampPreviewItem } from '../../shared/execution'
+import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { preparePlanObjective } from './objective-proposal'
 import { PlanInputError } from './plan-errors'
 import { validatePlanGraph } from './plan-graph'
-import { assertPlanTaskExecution, rememberPlanPreview } from './planner'
+import { rememberPlanPreview } from './planner'
+import {
+  formatPlanIssues,
+  validatePlanItem,
+  type PlanValidationScope
+} from './plan-validation'
 
-/** 宿主重新核实一个 ManagerPlanItem 的账号 / SKU / 费用字段，不信任模型填写的展示信息。 */
+/** 项目内全部活跃账号与 SKU；技能目录与浏览器来源授权由调用方补充。 */
+export function projectPlanScope(options: {
+  browserAuthorizationText: string
+  skills?: readonly SkillMeta[]
+} = { browserAuthorizationText: '' }): PlanValidationScope {
+  return {
+    accountIds: null,
+    skuIds: null,
+    ...(options.skills ? { skills: options.skills } : {}),
+    browserAuthorizationText: options.browserAuthorizationText
+  }
+}
+
+/**
+ * 宿主重新核实一个 ManagerPlanItem：归属、阶段与平台能力、技能、执行契约、输入与输出都走统一规则；
+ * 展示信息与执行契约由宿主重算，不信任模型填写的值。
+ * 缺省范围不授权任何浏览器来源——Plan Patch 与事件唤醒的回合没有 CEO 原文可以授权。
+ */
 export function normalizeManagerPlanItemForHost(
   store: AdeStore,
   projectId: string,
-  item: ManagerPlanItem
+  item: ManagerPlanItem,
+  scope: PlanValidationScope = projectPlanScope()
 ): PlanPreviewItem {
-  if (!item.title?.trim()) throw new PlanInputError('PLAN_PROPOSAL_INVALID', '任务标题不能为空')
-  const account = item.accountTrackId ? store.getAccountTrack(item.accountTrackId) : null
-  if (item.accountTrackId && (!account || account.projectId !== projectId)) {
+  const validated = validatePlanItem(
+    { store, projectId, stage: 'preview', scope },
+    {
+      ...item,
+      execution: item.execution ?? undefined,
+      requiredCapabilities: item.requiredCapabilities
+    }
+  )
+  if (!validated.item) {
     throw new PlanInputError(
-      'PLAN_PROPOSAL_INVALID',
-      `任务「${item.title}」引用的账号 ${item.accountTrackId} 不存在或不属于当前项目`
+      validated.issues[0].code,
+      formatPlanIssues(validated.issues),
+      validated.issues
     )
-  }
-  const sku = item.skuId ? store.getSku(item.skuId) : null
-  if (item.skuId && (!sku || sku.projectId !== projectId)) {
-    throw new PlanInputError(
-      'PLAN_PROPOSAL_INVALID',
-      `任务「${item.title}」引用的 SKU ${item.skuId} 不存在或不属于当前项目`
-    )
-  }
-  if (!Number.isFinite(item.estimatedCostUsd) || item.estimatedCostUsd < 0) {
-    throw new PlanInputError(
-      'PLAN_PROPOSAL_INVALID',
-      `任务「${item.title}」的预估费用必须是非负有限数字`
-    )
-  }
-  if (!item.execution) {
-    throw new PlanInputError('EXECUTION_REQUIRED', `任务「${item.title}」须明确声明 execution，可选择人工执行或已注册执行器`)
-  }
-  const parsed = parseTaskExecution({ ...item.execution, skillIds: item.skills })
-  if ('error' in parsed) {
-    throw new PlanInputError('EXECUTION_CONTRACT_INVALID', `任务「${item.title}」：${parsed.error}`)
   }
   return {
     ...item,
-    execution: parsed.execution,
-    accountName: account?.name ?? null,
-    accountStage: account?.stage ?? null,
-    skuCode: sku?.code ?? null
+    ...validated.item,
+    humanConfirmNote: item.humanConfirmNote ?? null
   }
 }
 
@@ -64,6 +74,8 @@ export interface BuildManagerPlanPreviewInput {
   /** 触发本次提案的 CEO 原文；用于计划卡片的“目标”一行 */
   prompt?: string
   browserAuthorizationText?: string
+  /** 已加载的技能目录；提供后才校验技能范围 */
+  skills?: readonly SkillMeta[]
   now?: Date
 }
 
@@ -77,11 +89,12 @@ export function buildPlanPreviewFromManagerProposal(
     throw new PlanInputError('PLAN_PROPOSAL_INVALID', '计划提案至少需要一项任务')
   }
 
-  const items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item))
-  const stamped = items.map((item) => {
-    assertPlanTaskExecution(store, projectId, item, item.execution!, input.browserAuthorizationText ?? input.prompt ?? '')
-    return stampPreviewItem(item, false)
+  const scope = projectPlanScope({
+    browserAuthorizationText: input.browserAuthorizationText ?? input.prompt ?? '',
+    ...(input.skills ? { skills: input.skills } : {})
   })
+  const items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item, scope))
+  const stamped = items.map((item) => stampPreviewItem(item, false))
   validatePlanGraph(stamped)
 
   const accountStageSnapshot: Record<string, AccountStage> = {}

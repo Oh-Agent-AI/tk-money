@@ -12,6 +12,7 @@ import {
   updateManagerSettings
 } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
+import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
@@ -37,6 +38,7 @@ function setup(): { store: AdeStore; projectId: string } {
     budgetDailyUsd: 50,
     budgetMonthlyUsd: 500
   })
+  allowFreeManagerRuntime(store, project.id, 'cli_codex')
   return { store, projectId: project.id }
 }
 

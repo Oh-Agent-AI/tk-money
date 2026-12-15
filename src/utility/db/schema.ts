@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 26
+export const SCHEMA_VERSION = 28
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1059,6 +1059,126 @@ const MIGRATIONS: MigrationSpec[] = [
           ON manager_events(project_id, processed_at);
       `)
     }
+  },
+  {
+    version: 27,
+    name: 'manager_event_recovery_v27',
+    up: (db) => {
+      // TK-Money V1.3 INT-15：事件收件箱加上租约、尝试次数、退避与人工阻塞状态。
+      // processing 行带租约版本：提交结果与迟到回执都按「处理者 + 租约版本」做条件更新；
+      // 旧版本卡在 processing 的行没有租约（lease_expires_at 为 NULL），启动时按过期租约恢复。
+      // 旧事件原样保留，已处理 / 待处理的行状态不变。
+      // 已经是新结构（例如迁移记录被删后重跑）时不重建，保留行上的尝试次数与退避时间。
+      if (!getTableColumns(db, 'manager_events').has('lease_version')) {
+        db.exec(`
+          CREATE TABLE manager_events_v27 (
+            event_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            type TEXT NOT NULL,
+            ref TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            state_version INTEGER NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending', 'processing', 'processed', 'needs_manual')),
+            turn_id TEXT,
+            received_at TEXT NOT NULL,
+            processed_at TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            lease_version INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at TEXT,
+            next_attempt_at TEXT,
+            last_error TEXT
+          );
+          INSERT INTO manager_events_v27 (
+            event_id, project_id, type, ref, occurred_at, state_version, payload_json,
+            status, turn_id, received_at, processed_at
+          )
+          SELECT event_id, project_id, type, ref, occurred_at, state_version, payload_json,
+                 status, turn_id, received_at, processed_at
+            FROM manager_events;
+          DROP TABLE manager_events;
+          ALTER TABLE manager_events_v27 RENAME TO manager_events;
+        `)
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_manager_events_pending
+          ON manager_events(project_id, status, occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_manager_events_processed
+          ON manager_events(project_id, processed_at);
+        CREATE INDEX IF NOT EXISTS idx_manager_events_recovery
+          ON manager_events(status, lease_expires_at);
+        -- 每次领取留一行：一条事件被哪些回合处理过、各自怎么结束。事件行只记最近一个回合，
+        -- 重试要把此前所有回合已生效的动作都交代给模型，所以单独记这份历史。
+        CREATE TABLE IF NOT EXISTS manager_event_attempts (
+          event_id TEXT NOT NULL REFERENCES manager_events(event_id) ON DELETE CASCADE,
+          turn_id TEXT NOT NULL,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          lease_version INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          outcome TEXT
+            CHECK (outcome IN ('processed', 'rescheduled', 'needs_manual', 'stale')),
+          error TEXT,
+          PRIMARY KEY (event_id, turn_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_manager_event_attempts_turn
+          ON manager_event_attempts(turn_id);
+      `)
+      // 动作幂等账本记住是哪个回合应用的：崩溃后重试时把已生效的回执回喂给模型，只继续未完成的部分。
+      addColumnIfMissing(db, 'manager_action_ledger', 'turn_id', 'TEXT')
+    }
+  },
+  {
+    version: 28,
+    name: 'cost_authorization_v28',
+    up: (db) => {
+      // TK-Money V1.3 INT-16：自动化费用授权。Manager / Worker 对外部运行时的调用先过这张表：
+      // 计费方式、允许的运行时、额外支出上限、按量付费的单次可信上限或订阅额度来源。
+      // 已有的项目逐个打上「待确认计费方式」：旧版的预算数值零可能只是没启用金额检查，
+      // 不能据此推导出付费同意；要由 CEO 明确确认后才生效。
+      const now = new Date().toISOString()
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS project_cost_authorizations (
+          project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'unconfirmed'
+            CHECK (status IN ('unconfirmed', 'active', 'revoked')),
+          billing_mode TEXT
+            CHECK (billing_mode IN ('free', 'subscription', 'pay_as_you_go')),
+          allowed_runtimes_json TEXT NOT NULL DEFAULT '[]',
+          extra_spend_cap_usd REAL NOT NULL DEFAULT 0 CHECK (extra_spend_cap_usd >= 0),
+          currency TEXT NOT NULL DEFAULT 'USD',
+          per_call_cap_usd REAL,
+          per_call_cap_evidence_ref TEXT,
+          subscription_source TEXT,
+          subscription_daily_call_limit INTEGER,
+          authorization_id TEXT NOT NULL UNIQUE,
+          origin TEXT NOT NULL
+            CHECK (origin IN ('ceo', 'migration', 'none')),
+          decided_at TEXT NOT NULL,
+          revoked_at TEXT,
+          note TEXT,
+          updated_at TEXT NOT NULL
+        );
+      `)
+      // 已有项目逐个打标记；迁移记录被删后重跑时不覆盖已有行
+      db.prepare(
+        `INSERT OR IGNORE INTO project_cost_authorizations (
+           project_id, status, billing_mode, allowed_runtimes_json, extra_spend_cap_usd, currency,
+           per_call_cap_usd, per_call_cap_evidence_ref, subscription_source, subscription_daily_call_limit,
+           authorization_id, origin, decided_at, revoked_at, note, updated_at
+         )
+         SELECT id, 'unconfirmed', NULL, '[]', 0, 'USD', NULL, NULL, NULL, NULL,
+                'unconfirmed:' || id, 'migration', ?, NULL,
+                '旧版项目的预算数值零可能只是未启用金额检查；迁移时标记为待确认，未自动推导付费同意',
+                ?
+           FROM projects`
+      ).run(now, now)
+      // 每笔预占与费用记下是哪份授权下产生的，以及费用的来源（按量付费 / 订阅 / 免费）
+      addColumnIfMissing(db, 'production_cost_reservations', 'authorization_id', 'TEXT')
+      addColumnIfMissing(db, 'cost_entries', 'authorization_id', 'TEXT')
+      addColumnIfMissing(db, 'cost_entries', 'cost_source', 'TEXT')
+    }
   }
 ]
 
@@ -1141,7 +1261,11 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasReservationHistory, version: 22, suffix: 'reservations-v22' },
       { exists: hasReservationHistory, version: 23, suffix: 'reservations-v23' },
       { exists: hasSchema, version: 24, suffix: 'task-contract-v24' },
-      { exists: hasSchema, version: 25, suffix: 'agent-run-cost-v25' }
+      { exists: hasSchema, version: 25, suffix: 'agent-run-cost-v25' },
+      // v27 重建事件收件箱表，升级前留一份可回退备份
+      { exists: hasSchema, version: 27, suffix: 'manager-events-v27' },
+      // v28 给预占与费用加列、给旧项目打待确认标记，升级前留一份可回退备份
+      { exists: hasSchema, version: 28, suffix: 'cost-authorization-v28' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

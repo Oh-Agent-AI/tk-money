@@ -8,7 +8,7 @@
  * - 发布/扣费/预算/目标变更等受保护操作由 buildManagerAuthorizationContext 标注，
  *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
  */
-import type { Task } from '../../shared/contracts'
+import type { SkillMeta, Task } from '../../shared/contracts'
 import {
   MANAGER_ERROR_CODES,
   type ManagerActionEnvelope,
@@ -18,7 +18,7 @@ import {
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
-import { withTransaction } from '../db/store-shared'
+import { nowIso, withTransaction } from '../db/store-shared'
 import { getPlanConfirmation } from '../db/analytics'
 import {
   findConfirmedPlanForTask,
@@ -29,6 +29,9 @@ import {
 import { requiresHumanArtifactReview } from '../db/task-lifecycle'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { applyPlanPatch, PlanPatchError } from '../coordinator/plan-patch'
+import { PlanInputError } from '../coordinator/plan-errors'
+import { PlanValidationError } from '../coordinator/plan-graph'
+import { formatPlanIssues, type PlanIssue } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
@@ -37,7 +40,11 @@ import {
   type ManagerAuthorizationContext,
   type ManagerProtectedOperation
 } from './manager-policy'
-import { validateManagerActionForHost, type ManagerActionHost } from './manager-actions'
+import {
+  duplicateActionReceipt,
+  validateManagerActionForHost,
+  type ManagerActionHost
+} from './manager-actions'
 import { automaticRunAllowed, dependencySatisfied } from './task-selection'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
@@ -57,6 +64,10 @@ export interface ManagerActionToolOptions {
   /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
   text?: string
   browserAuthorizationText?: string
+  /** 已加载的技能目录；提供后计划提案与补丁会按统一规则校验技能范围 */
+  skills?: readonly SkillMeta[]
+  /** 本回合 ID：已生效的动作记进幂等账本时带上它，回合中断后重试可据此只继续未完成的部分（INT-15） */
+  turnId?: string
   startWorkflow?: (projectId: string) => void
   resetTaskFailures?: (taskId: string) => void
 }
@@ -97,6 +108,22 @@ export function buildManagerAuthorizationContext(
 function withCode(reason: string, code?: string): string {
   if (!code) return reason
   return reason.includes(code) ? reason : `${reason}（${code}）`
+}
+
+/** 宿主校验拒绝的回执：错误码 + 逐字段的问题与修复建议；没有字段级问题时退回原始说明。 */
+function rejectedByHost(
+  actionId: string,
+  code: string,
+  detail: string,
+  issues: readonly PlanIssue[]
+): ManagerActionReceipt {
+  const body = issues.length > 0 ? formatPlanIssues(issues) : detail
+  return {
+    actionId,
+    status: 'rejected',
+    reason: withCode(`提案未通过宿主校验：${body}`, code),
+    ...(issues.length > 0 ? { issues: issues.map(({ severity: _severity, ...issue }) => issue) } : {})
+  }
 }
 
 function taskForAction(
@@ -220,7 +247,8 @@ function performManagerAction(
         projectId,
         proposal: action.payload,
         prompt: options.text,
-        browserAuthorizationText: options.browserAuthorizationText
+        browserAuthorizationText: options.browserAuthorizationText,
+        ...(options.skills ? { skills: options.skills } : {})
       })
       const message = appendBotMessage(store, {
         projectId,
@@ -237,7 +265,9 @@ function performManagerAction(
     case 'propose_plan_patch': {
       let result
       try {
-        result = applyPlanPatch(store, projectId, action.payload)
+        result = applyPlanPatch(store, projectId, action.payload, {
+          ...(options.skills ? { skills: options.skills } : {})
+        })
       } catch (err) {
         if (err instanceof PlanPatchError && err.code === 'PLAN_PATCH_STALE_VERSION') {
           const receipt: ManagerActionReceipt = {
@@ -418,14 +448,7 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         const receipt = withTransaction(store, (): ManagerActionReceipt => {
           // 事务内再检查一次幂等：防止同回合并发/重入时漏账。
           if (isManagerActionRecorded(store, projectId, safeEnvelope.actionId)) {
-            return {
-              actionId: safeEnvelope.actionId,
-              status: 'rejected',
-              reason: withCode(
-                `duplicate: 动作 ${safeEnvelope.actionId} 已应用过，不会重复执行`,
-                MANAGER_ERROR_CODES.ACTION_DUPLICATE
-              )
-            }
+            return duplicateActionReceipt(safeEnvelope.actionId)
           }
           // 二次版本校验：从 validate 到事务之间目标可能已经被改变；语义与 manager-actions 一致。
           const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
@@ -452,7 +475,14 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           const outcome = performManagerAction(options, safeEnvelope)
           wakeWorkflow = outcome.wakeWorkflow
           if (outcome.receipt.status === 'applied') {
-            recordManagerActionApplied(store, projectId, safeEnvelope, outcome.receipt)
+            recordManagerActionApplied(
+              store,
+              projectId,
+              safeEnvelope,
+              outcome.receipt,
+              nowIso(),
+              options.turnId ?? null
+            )
             const taskId = actionTaskId(safeEnvelope)
             store.recordAudit({
               projectId,
@@ -480,6 +510,10 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         }
         return receipt
       } catch (err) {
+        // 宿主校验拒绝不是执行故障：回执带错误码与每个字段的问题，模型据此修正后用新的 actionId 重新提交
+        if (err instanceof PlanInputError || err instanceof PlanPatchError || err instanceof PlanValidationError) {
+          return rejectedByHost(safeEnvelope.actionId, err.issues[0]?.code ?? 'PLAN_PROPOSAL_INVALID', err.message, err.issues)
+        }
         const message = err instanceof Error ? err.message : String(err)
         return {
           actionId: safeEnvelope.actionId,

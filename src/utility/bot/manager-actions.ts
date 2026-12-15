@@ -8,11 +8,16 @@
  *   具体计划/任务/验收/记忆变更由其他包实现。
  * - 未知 action.kind 整条拒绝，返回 MANAGER_ERROR_CODES 中的结构化错误。
  * - 模型提案里的 projectId 一律不可信：解析时丢弃，由宿主 bindManagerActionProposal 绑定。
+ * - 取值集合与 execution 形状取自 shared 的权威定义（INT-12），这里不再手抄：
+ *   新增执行器、输出格式、Runtime 或角色时只改 execution-contract.ts / contracts.ts。
  */
 import { z } from 'zod'
+import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
+import { proposedExecutionZod } from '../contract-zod'
 import {
   MANAGER_ACTION_TIER,
   MANAGER_ERROR_CODES,
+  MANAGER_READ_TOOL_IDS,
   type ManagerAction,
   type ManagerActionEnvelope,
   type ManagerActionProposal,
@@ -26,46 +31,10 @@ import type { ManagerAuthorizationDecision } from './manager-policy'
 
 // ==================== Zod Schema（类型来自 shared 契约） ====================
 
-const TaskPrioritySchema = z.enum(['P0', 'P1', 'P2'])
-const AgentRoleSchema = z.enum([
-  'coordinator',
-  'research',
-  'creative',
-  'compliance',
-  'channel_tiktok',
-  'channel_youtube',
-  'channel_x',
-  'channel_xiaohongshu',
-  'growth_analyst'
-])
-const TaskTypeSchema = z.enum(['content', 'publish', 'research', 'compliance', 'general'])
-const AccountStageSchema = z.enum(['setup', 'warmup', 'limited', 'selling', 'scaling', 'paused'])
-const RuntimeProviderIdSchema = z.enum([
-  'cli_agy',
-  'cli_codex',
-  'cli_claude',
-  'cli_gemini',
-  'cli_dsh',
-  'cli_mcode',
-  'cli_zcode',
-  'cli_mmx',
-  'local_builtin'
-])
-const ExecutionModeSchema = z.enum(['agent', 'builtin', 'human'])
-const ExecutorIdSchema = z.enum([
-  'generic_agent',
-  'video_research',
-  'video_replication',
-  'video_compliance'
-])
-const OutputKindSchema = z.enum([
-  'document',
-  'text',
-  'image',
-  'video',
-  'structured_data',
-  'content_package'
-])
+const TaskPrioritySchema = z.enum(TASK_PRIORITIES)
+const AgentRoleSchema = z.enum(AGENT_ROLES)
+const TaskTypeSchema = z.enum(TASK_TYPES)
+const AccountStageSchema = z.enum(ACCOUNT_STAGES)
 const KrMetricKindSchema = z.enum([
   'platform_metric',
   'cost_per_output',
@@ -86,30 +55,8 @@ const KrPlatformAggregateSchema = z.enum(['latest', 'avg', 'daily_avg', 'roas'])
 const KrDirectionSchema = z.enum(['higher', 'lower'])
 const KrGranularitySchema = z.enum(['account', 'content', 'project'])
 
-const OutputSpecSchema = z
-  .object({
-    key: z.string(),
-    kind: OutputKindSchema,
-    required: z.boolean(),
-    acceptanceCriteria: z.array(z.string())
-  })
-  .strict()
-
-const TaskExecutionSchema = z
-  .object({
-    mode: ExecutionModeSchema,
-    executorId: ExecutorIdSchema.nullable(),
-    runtimeBindingId: z.string().nullable(),
-    runtimeId: RuntimeProviderIdSchema.optional(),
-    runtimeMode: z.enum(['inference', 'workspace']).optional(),
-    maxToolTurns: z.number().optional(),
-    maxActionsPerTurn: z.number().optional(),
-    maxActionsPerRun: z.number().optional(),
-    skillIds: z.array(z.string()),
-    inputArtifactIds: z.array(z.string()),
-    expectedOutputs: z.array(OutputSpecSchema)
-  })
-  .strict()
+/** execution 的形状由 execution-contract.ts 生成：执行器、输出格式、浏览器来源、Runtime 都与 Coordinator 同一份。 */
+const TaskExecutionSchema = proposedExecutionZod()
 
 const GoalRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('existing_kr'), id: z.string().min(1) }).strict(),
@@ -344,7 +291,7 @@ export interface ManagerTurnWire {
 export const ManagerReadCallSchema: z.ZodType<ManagerReadCall> = z
   .object({
     callId: z.string().min(1),
-    tool: z.enum(['get_project_state', 'query_metrics', 'search_resources', 'read_artifact']),
+    tool: z.enum(MANAGER_READ_TOOL_IDS),
     input: z.record(z.unknown())
   })
   .strict()
@@ -570,6 +517,19 @@ export interface ApplyManagerActionInput {
 export type ManagerActionHostValidation =
   | { ok: true; envelope: ManagerActionEnvelope }
   | { ok: false; duplicate?: boolean; code: ManagerErrorCode; reason: string }
+
+/**
+ * 账本里已经生效的 actionId 的回执：不会再执行。回合循环与执行器事务内的幂等检查共用这一份文案。
+ */
+export function duplicateActionReceipt(actionId: string): ManagerActionReceipt {
+  return {
+    actionId,
+    status: 'rejected',
+    reason:
+      'duplicate: 动作 ' + actionId + ' 已应用过，不会重复执行' +
+      '（' + MANAGER_ERROR_CODES.ACTION_DUPLICATE + '）'
+  }
+}
 
 /**
  * 宿主侧确定性校验：契约格式、projectId 绑定、目标归属、幂等、依赖、版本。

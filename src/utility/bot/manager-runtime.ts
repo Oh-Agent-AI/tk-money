@@ -19,7 +19,9 @@ import {
   DEFAULT_MANAGER_TURN_BUDGET,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
+import { contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import type { AdeStore } from '../db/store'
+import { isManagerActionRecorded } from '../db/manager-state'
 import { getManagerSettings } from '../db/manager-policy'
 import { runStructuredCli } from '../runtime/cli-runner'
 import {
@@ -36,6 +38,11 @@ import {
 } from './management-tools'
 import { ManagerTurnWireSchema } from './manager-actions'
 import { executeManagerReadCall } from './manager-read-tools'
+import {
+  authorizeManagerModelCall,
+  cliFailureWasNotCharged,
+  recordManagerModelCallResult
+} from './manager-cost-gate'
 import {
   buildManagerAuthorizationContext,
   createManagerActionTool
@@ -67,6 +74,11 @@ export interface ManagerRuntimeOptions {
   startWorkflow?: (projectId: string) => void
   /** 恢复类动作成功后清除该任务的连续失败计数 */
   resetTaskFailures?: (taskId: string) => void
+  /**
+   * 已加载的技能目录；提供后 Manager 的计划提案与补丁会按统一规则校验技能范围。
+   * 生产接线必须提供（BotRuntime 传入）；只有直接构造 runner 的单测可以省略。
+   */
+  getSkills?: () => SkillMeta[]
 }
 
 const MANAGER_TIMEOUT_MS = 60_000
@@ -139,9 +151,15 @@ const OUTPUT_CONTRACT = [
 const ACTION_PAYLOAD_GUIDE = [
   '【动作 payload 字段（宿主按此严格校验）】',
   '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }',
-  '每个新任务必须提供 execution（mode、执行器、输入与预期交付）。可选择 human 明确交由人工处理。',
+  // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Coordinator 提示同源
+  '  每个新任务必须提供 execution（必填），不能省略；可选择 human 明确交由人工处理。',
+  `  execution = ${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
+  '  execution 说明：executorId 填已登记执行器或 null；inputArtifactIds 与 expectedOutputs 必填（可为空列表）；runtimeId、runtimeMode、工作区预算与 browserResearch 可省略。不要写契约里没有的字段。',
+  '  只读浏览器研究：generic_agent + runtimeMode="workspace" + research 角色，并在 browserResearch.allowedOrigins 填写 CEO 本条消息里明确给出的公开来源 origin；CEO 没给出来源时不要启用，也不要编造网址。',
+  '  本地视频拼接：builtin + video_assembly，inputArtifactIds 按播放顺序填项目视频素材，expectedOutputs 只声明一项必需的 video 输出（key 为 video）。',
+  '  结构化数据需要 CSV 时在输出项写 format="csv"；人工任务 executorId 填 null，expectedOutputs 可为空。',
   '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName: string|null, accountStage: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, executorSupported: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
-  '  metric = { kind: "platform_metric"|"cost_per_output"|"publish_count"|"task_completion_rate"|"guardrail_blocks", field?: "followers"|"views"|"completion_rate"|"clicks"|"organic_gmv_usd"|"paid_gmv_usd"|"ad_spend_usd", aggregate?: "latest"|"avg"|"daily_avg"|"roas", accountTrackId?, skuId?, agentRole?, taskType?, scale?, baselineUnknown? }；contributesTo 每项 = { kind: "existing_kr", id } 或 { kind: "proposed_kr", key }；execution 可省略，宿主会按角色能力生成',
+  '  metric = { kind: "platform_metric"|"cost_per_output"|"publish_count"|"task_completion_rate"|"guardrail_blocks", field?: "followers"|"views"|"completion_rate"|"clicks"|"organic_gmv_usd"|"paid_gmv_usd"|"ad_spend_usd", aggregate?: "latest"|"avg"|"daily_avg"|"roas", accountTrackId?, skuId?, agentRole?, taskType?, scale?, baselineUnknown? }；contributesTo 每项 = { kind: "existing_kr", id } 或 { kind: "proposed_kr", key }；账号名称、阶段快照、SKU 编码与 executorSupported 由宿主重算，模型填写的只作参考',
   '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }',
   '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
@@ -297,6 +315,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     text: string
     binding: RuntimeBinding
     trigger?: 'event'
+    /** 本回合 ID，用于把已生效的动作与事件领取对应起来（INT-15） */
+    turnId?: string
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -310,6 +330,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
       }
       const runtimeId = input.binding.runtimeId
       const settings = getManagerSettings(options.store, input.projectId)
+      const skills = options.getSkills?.()
       const bundle = buildManagerPrompt({
         store: options.store,
         projectId: input.projectId,
@@ -328,18 +349,37 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
 
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
-        const cliRes = await cliRunner({
+        // 费用门禁（INT-16）：对外部运行时的调用先核验项目的费用授权并记账，再调用
+        const spend = authorizeManagerModelCall(options.store, {
+          projectId: input.projectId,
           runtimeId,
-          prompt,
-          jsonSchema: MANAGER_TURN_JSON_SCHEMA,
-          zodSchema: ManagerTurnWireSchema,
-          workDir,
-          modelOverride: input.binding.modelOverride,
-          logPath: join(workDir, 'run.log'),
-          timeoutMs
+          turnId: input.turnId ?? `turn_${callId}`,
+          iteration: call.iteration
         })
-        // 费用未知：不得按 0 处理
-        return { output: cliRes.data, costUsd: null }
+        try {
+          const cliRes = await cliRunner({
+            runtimeId,
+            prompt,
+            jsonSchema: MANAGER_TURN_JSON_SCHEMA,
+            zodSchema: ManagerTurnWireSchema,
+            workDir,
+            modelOverride: input.binding.modelOverride,
+            logPath: join(workDir, 'run.log'),
+            timeoutMs
+          })
+          const cost = recordManagerModelCallResult(options.store, spend, {
+            outcome: 'returned',
+            modelUsed: cliRes.modelUsed
+          })
+          // 费用未知：不得按 0 处理
+          return { output: cliRes.data, costUsd: cost.costUsd, reservedCostUsd: cost.reservedCostUsd }
+        } catch (err) {
+          recordManagerModelCallResult(options.store, spend, {
+            outcome: cliFailureWasNotCharged(err) ? 'not_charged' : 'unknown',
+            error: err instanceof Error ? err.message : String(err)
+          })
+          throw err
+        }
       }
 
       const result = await runManagerTurn({
@@ -354,12 +394,16 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             policy: settings.policy,
             text: input.text,
             browserAuthorizationText: input.trigger === 'event' ? '' : input.text,
+            ...(skills ? { skills } : {}),
+            ...(input.turnId ? { turnId: input.turnId } : {}),
             startWorkflow: options.startWorkflow,
             resetTaskFailures: options.resetTaskFailures
           })
         ],
         policy: settings.policy,
         budget: options.budget,
+        // 事件重试时上一回合已生效的动作不再执行，也不占工具预算（INT-15）
+        isActionApplied: (actionId) => isManagerActionRecorded(options.store, input.projectId, actionId),
         executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call),
         authorizationContext: (envelope) =>
           buildManagerAuthorizationContext(options.store, input.projectId, envelope)

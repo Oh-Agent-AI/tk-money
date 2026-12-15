@@ -15,6 +15,7 @@ import { createBotRuntime } from '../bot/runtime'
 import { enqueueManagerEvent, getManagerEvent, listPendingManagerEvents } from '../db/manager-events'
 import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
+import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createOkrRuntime } from '../okr/service'
 import { getToolSpec } from '../tools/tool-registry'
@@ -39,9 +40,24 @@ function event(partial: Partial<ManagerEvent> & Pick<ManagerEvent, 'eventId' | '
   }
 }
 
+/** 一次正常结束的回合结果（如实填满字段：完成判定会读取回执与续接信息）。 */
 function turnResult(): ManagerEventTurnResult {
   return {
-    result: {} as ManagerEventTurnResult['result'],
+    result: {
+      projectId: '',
+      reply: null,
+      receipts: [],
+      readReceipts: [],
+      questions: [],
+      claims: [],
+      rejectedClaims: [],
+      warnings: [],
+      continuation: null,
+      complete: true,
+      stopReason: null,
+      budgetState: { modelCalls: 0, toolActions: 0, costUsd: 0, startedAtMs: 0 },
+      steps: []
+    },
     message: {} as BotMessage
   }
 }
@@ -53,6 +69,7 @@ function setup(): { store: AdeStore; projectId: string } {
     category: 'SaaS',
     businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
   })
+  allowFreeManagerRuntime(store, project.id, 'cli_codex')
   return { store, projectId: project.id }
 }
 
@@ -303,6 +320,7 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
         businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
       })
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: project.id })
+      allowFreeManagerRuntime(store, project.id, 'cli_codex')
       updateManagerSettings(store, project.id, { enabled: true })
       let prompts: string[] = []
       const cliRunner = (async (request: { prompt: string }) => {

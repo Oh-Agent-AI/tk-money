@@ -18,6 +18,7 @@ import { isManagerActionRecorded, listManagerActionLedger, readManagerActionUsag
 import { getPlanConfirmation } from '../db/analytics'
 import { confirmPlan } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
+import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { runStructuredCli } from '../runtime/cli-runner'
 
 let tempDir: string
@@ -47,6 +48,7 @@ function setup(): { store: AdeStore; projectId: string } {
     category: 'SaaS',
     businessProfile: { domain: 'saas_growth', goal: null, purpose: 'promotion' }
   })
+  allowFreeManagerRuntime(store, project.id, 'cli_codex')
   return { store, projectId: project.id }
 }
 

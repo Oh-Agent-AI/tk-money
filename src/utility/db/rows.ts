@@ -324,6 +324,9 @@ export function rowToCostEntry(row: SqlRow): CostEntry {
     occurredAt: String(row.occurred_at ?? row.created_at),
     minutes: row.minutes == null ? null : Number(row.minutes),
     reason: row.reason == null ? null : String(row.reason),
+    // v28 之前登记的凭证没有这两列
+    ...(row.cost_source == null ? {} : { costSource: String(row.cost_source) as CostEntry['costSource'] }),
+    ...(row.authorization_id == null ? {} : { authorizationId: String(row.authorization_id) }),
     createdAt: String(row.created_at)
   }
 }
@@ -361,7 +364,8 @@ export function rowToProductionReservation(row: SqlRow): ProductionReservation {
           occurredAt: String(row.receipt_occurred_at ?? row.receipt_created_at),
           createdAt: String(row.receipt_created_at)
         }
-      : null
+      : null,
+    ...(row.authorization_id == null ? {} : { authorizationId: String(row.authorization_id) })
   }
 }
 

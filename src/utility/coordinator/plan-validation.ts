@@ -1,0 +1,416 @@
+/**
+ * 统一计划校验（TK-Money V1.3 · INT-13）。
+ *
+ * Coordinator、Manager、手工创建和 Plan Patch 共用这一份业务规则；各入口只补充自己的上下文：
+ * - stage：proposal（提案）/ preview（预览成卡）/ patch（计划变更）/ confirm（确认）/ pre_execute（执行前）
+ * - 范围：Coordinator 传本次规划的账号、SKU 范围与可用技能；其余入口默认项目内全部活跃账号，
+ *   技能目录由调用方提供（没有目录就不校验技能，生产接线必须提供）
+ * - browserAuthorizationText：授权浏览器来源的 CEO 原文；Plan Patch 与事件唤醒的回合传空串，等于不授权任何来源
+ *
+ * 每个问题都带：错误码、任务键、字段路径、原因、修复建议，以及「补资源或补授权后原样重试能否通过」。
+ * 所有校验都发生在写入之前——被拒绝时不会留下孤立任务、部分目标或外部调用。
+ */
+import type {
+  AccountStage,
+  AccountTrack,
+  AgentRole,
+  SkillMeta,
+  Task,
+  TaskExecution,
+  TaskType
+} from '../../shared/contracts'
+import {
+  CHANNEL_ROLES,
+  classifyExecution,
+  executionRuntimeGapReason,
+  parseProposedExecution,
+  videoExecution
+} from '../../shared/execution'
+import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
+import { normalizeBrowserOrigin } from '../../shared/browser-harness'
+import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
+import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
+import type { AdeStore } from '../db/store'
+
+export type PlanValidationStage = 'proposal' | 'preview' | 'patch' | 'confirm' | 'pre_execute'
+
+export const PLAN_ISSUE_CODES = {
+  PLAN_PROPOSAL_INVALID: 'PLAN_PROPOSAL_INVALID',
+  EMPTY_PLAN: 'EMPTY_PLAN',
+  INVALID_DEPENDENCY_GRAPH: 'INVALID_DEPENDENCY_GRAPH',
+  ACCOUNT_OUT_OF_SCOPE: 'ACCOUNT_OUT_OF_SCOPE',
+  SKU_OUT_OF_SCOPE: 'SKU_OUT_OF_SCOPE',
+  WARMUP_SKU: 'WARMUP_SKU',
+  PRODUCT_ATTACHMENT_UNAVAILABLE: 'PRODUCT_ATTACHMENT_UNAVAILABLE',
+  SKILL_UNAVAILABLE: 'SKILL_UNAVAILABLE',
+  CHANNEL_ROLE_MISMATCH: 'CHANNEL_ROLE_MISMATCH',
+  PUBLISH_ACCOUNT_REQUIRED: 'PUBLISH_ACCOUNT_REQUIRED',
+  PUBLISH_UNAVAILABLE: 'PUBLISH_UNAVAILABLE',
+  APPROVAL_REQUIRED: 'APPROVAL_REQUIRED',
+  EXECUTION_REQUIRED: 'EXECUTION_REQUIRED',
+  EXECUTION_CONTRACT_INVALID: 'EXECUTION_CONTRACT_INVALID',
+  BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER: 'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
+  HUMAN_CHANNEL_REQUIRED: 'HUMAN_CHANNEL_REQUIRED',
+  EXECUTION_UNSUPPORTED: 'EXECUTION_UNSUPPORTED',
+  PUBLISH_OUTPUT_UNSUPPORTED: 'PUBLISH_OUTPUT_UNSUPPORTED',
+  HUMAN_EXECUTION_INVALID: 'HUMAN_EXECUTION_INVALID',
+  EXECUTOR_ROLE_NOT_AUTHORIZED: 'EXECUTOR_ROLE_NOT_AUTHORIZED',
+  RUNTIME_UNAVAILABLE: 'RUNTIME_UNAVAILABLE',
+  PLATFORM_OUTPUT_UNSUPPORTED: 'PLATFORM_OUTPUT_UNSUPPORTED',
+  OUTPUT_COMBINATION_UNSUPPORTED: 'OUTPUT_COMBINATION_UNSUPPORTED',
+  INPUTS_UNSUPPORTED_BY_EXECUTOR: 'INPUTS_UNSUPPORTED_BY_EXECUTOR',
+  OUTPUT_KEY_DUPLICATE: 'OUTPUT_KEY_DUPLICATE',
+  CAPABILITY_UNREGISTERED: 'CAPABILITY_UNREGISTERED'
+} as const
+
+/**
+ * 补资源或补授权后，同一份提案原样重试就能通过的问题——不需要模型重新提案。
+ * 其余问题都要求修改提案（换执行器、改角色、补 execution 等）。
+ */
+export const USER_FIXABLE_ISSUE_CODES: ReadonlySet<string> = new Set([
+  PLAN_ISSUE_CODES.SKILL_UNAVAILABLE,
+  PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE,
+  PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER,
+  INPUT_ERROR_CODES.notAccepted,
+  INPUT_ERROR_CODES.fileUnreadable,
+  'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE'
+])
+
+/** 不处于活跃阶段、不能承接新任务的账号阶段。 */
+const INACTIVE_ACCOUNT_STAGES: ReadonlySet<AccountStage> = new Set(['setup', 'paused'])
+
+export interface PlanIssue {
+  code: string
+  severity: 'block'
+  /** 字段路径，例如 accountTrackId、execution.browserResearch、expectedOutputs.1.format */
+  field: string
+  taskKey?: string
+  reason: string
+  /** 给模型或用户的修复建议 */
+  resolution: string
+  /** 补资源或补授权后，同一份提案原样重试是否可能通过 */
+  retryable: boolean
+}
+
+export interface PlanValidationScope {
+  /** 允许引用的账号；null 表示项目内全部账号（仍须属于本项目且处于活跃阶段）。 */
+  accountIds: ReadonlySet<string> | null
+  /** 允许引用的 SKU；null 表示项目内全部 SKU。 */
+  skuIds: ReadonlySet<string> | null
+  /** 已加载的技能目录；undefined 表示本次没有目录，不校验技能范围。 */
+  skills?: readonly SkillMeta[]
+  /** 授权浏览器来源的 CEO 原文；空串表示不授权任何来源。 */
+  browserAuthorizationText: string
+}
+
+export interface PlanValidationContext {
+  store: AdeStore
+  projectId: string
+  stage: PlanValidationStage
+  scope: PlanValidationScope
+}
+
+/** 模型或人工提交的一项任务；execution 是尚未经宿主认可的原始值。 */
+export interface PlanItemDraft {
+  key: string
+  title: string
+  taskType: TaskType
+  agentRole: AgentRole
+  accountTrackId: string | null
+  skuId: string | null
+  skills: string[]
+  estimatedCostUsd: number
+  requiresHumanConfirm: boolean
+  execution?: unknown
+  requiredCapabilities?: string[]
+}
+
+/** 通过校验后的任务：账号 / SKU 归属与展示信息、执行契约都由宿主重算。 */
+export interface NormalizedPlanItem {
+  key: string
+  title: string
+  taskType: TaskType
+  agentRole: AgentRole
+  accountTrackId: string | null
+  accountName: string | null
+  accountStage: AccountStage | null
+  skuId: string | null
+  skuCode: string | null
+  skills: string[]
+  estimatedCostUsd: number
+  requiresHumanConfirm: boolean
+  execution: TaskExecution
+}
+
+export interface PlanItemValidation {
+  issues: PlanIssue[]
+  /** 没有任何问题时才有值 */
+  item: NormalizedPlanItem | null
+}
+
+/** 把问题列表拼成一行说明：任务「键」[错误码] · 字段路径：原因 → 修复建议。 */
+export function formatPlanIssues(issues: readonly PlanIssue[], limit = 5): string {
+  return issues
+    .slice(0, limit)
+    .map(({ code, taskKey, field, reason, resolution }) =>
+      `${taskKey ? `任务「${taskKey}」` : '计划'}[${code}] · ${field}：${reason} → ${resolution}`)
+    .join('；')
+}
+
+/** 从 CEO 原文里取出明确给出的公开来源 origin；模型不能自行添加授权来源。 */
+export function browserOriginsInRequest(text: string): Set<string> {
+  const origins = new Set<string>()
+  for (const [candidate] of (text ?? '').matchAll(/https?:\/\/[^\s<>"'\x60，。；！？、）】]+/gi)) {
+    const origin = normalizeBrowserOrigin(candidate.replace(/[),.;!?\]]+$/, ''))
+    if (origin) origins.add(origin)
+  }
+  return origins
+}
+
+function skillAppliesTo(skill: SkillMeta, account: AccountTrack | null): boolean {
+  return (skill.platforms.length === 0 || Boolean(account && skill.platforms.includes(account.platform))) &&
+    (skill.stages.length === 0 || Boolean(account && skill.stages.includes(account.stage)))
+}
+
+function registeredCapabilityIds(): ReadonlySet<string> {
+  const ids = new Set<string>(listBuiltinTools().map((tool) => tool.name))
+  for (const executorId of Object.values(EXECUTOR_ENTRY_TOOLS)) ids.add(executorId)
+  return ids
+}
+
+/** 任务里声明的 requiredCapabilities 必须是已登记的执行器或工具；未登记的按字段拒绝。 */
+export function unregisteredCapabilityReason(capabilityId: string): string | null {
+  if (registeredCapabilityIds().has(capabilityId)) return null
+  return `能力「${capabilityId}」未登记，宿主没有对应的执行器或工具`
+}
+
+/**
+ * 校验一项任务提案：归属与范围、阶段与平台能力、技能、渠道角色、发布审批、执行契约、
+ * 输入与输出。任何一条不满足都拒绝整项，不会替模型改写成别的执行方式。
+ */
+export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraft): PlanItemValidation {
+  const { store, projectId, scope } = ctx
+  const issues: PlanIssue[] = []
+  const key = draft.key?.trim() ?? ''
+  const add = (code: string, field: string, reason: string, resolution: string): void => {
+    issues.push({
+      code,
+      severity: 'block',
+      field,
+      ...(key ? { taskKey: key } : {}),
+      reason,
+      resolution,
+      retryable: USER_FIXABLE_ISSUE_CODES.has(code)
+    })
+  }
+
+  const title = (draft.title ?? '').trim()
+  if (!key) add(PLAN_ISSUE_CODES.PLAN_PROPOSAL_INVALID, 'key', '任务缺少唯一 key', '为每项任务提供计划内唯一的 key。')
+  if (!title) add(PLAN_ISSUE_CODES.PLAN_PROPOSAL_INVALID, 'title', '任务标题不能为空', '写明任务标题。')
+  if (!Number.isFinite(draft.estimatedCostUsd) || draft.estimatedCostUsd < 0) {
+    add(PLAN_ISSUE_CODES.PLAN_PROPOSAL_INVALID, 'estimatedCostUsd', '预估费用必须是非负有限数字', '填写 0 或正数的美金预估费用。')
+  }
+
+  const agentRole = draft.agentRole
+  const isPublishTask = draft.taskType === 'publish'
+  const accountRow = draft.accountTrackId ? store.getAccountTrack(draft.accountTrackId) : null
+  const account =
+    accountRow && accountRow.projectId === projectId && !INACTIVE_ACCOUNT_STAGES.has(accountRow.stage) &&
+      (scope.accountIds === null || scope.accountIds.has(accountRow.id))
+      ? accountRow
+      : null
+  if (draft.accountTrackId !== null && !account) {
+    add(PLAN_ISSUE_CODES.ACCOUNT_OUT_OF_SCOPE, 'accountTrackId', '账号超出所选范围或非活跃',
+      '使用允许的活跃账号；不需要账号的任务可填 null。')
+  }
+  const skuRow = draft.skuId ? store.getSku(draft.skuId) : null
+  const sku = skuRow && skuRow.projectId === projectId && (scope.skuIds === null || scope.skuIds.has(skuRow.id))
+    ? skuRow
+    : null
+  if (draft.skuId !== null && !sku) {
+    add(PLAN_ISSUE_CODES.SKU_OUT_OF_SCOPE, 'skuId', 'SKU 超出所选范围',
+      '选择允许的 SKU，或为无需商品的任务填 null。')
+  }
+  if (sku && account?.stage === 'warmup') {
+    add(PLAN_ISSUE_CODES.WARMUP_SKU, 'skuId', 'warmup 阶段不允许绑定 SKU', '为该账号制定无需 SKU 的任务。')
+  }
+  if (sku && account && isPublishTask &&
+      (!account.capabilities.canAttachProduct || !getPlatformProfile(account.platform)?.supportsProductAttachment)) {
+    add(PLAN_ISSUE_CODES.PRODUCT_ATTACHMENT_UNAVAILABLE, 'skuId', '账号或平台未开放商品绑定',
+      '选择有权限的目标账号，或提交无需商品绑定的发布任务。')
+  }
+  if (scope.skills) {
+    const skillById = new Map(scope.skills.map((skill) => [skill.id, skill]))
+    for (const id of draft.skills ?? []) {
+      const skill = skillById.get(id)
+      // 无账号任务只能使用 platforms/stages 都为空的通用技能；有账号按平台/阶段校验。
+      if (!skill || !skillAppliesTo(skill, account)) {
+        add(PLAN_ISSUE_CODES.SKILL_UNAVAILABLE, 'skills', `技能「${id}」未在可用范围内`,
+          '从当前提供的技能索引中选择技能，或提交不依赖该技能的任务。')
+      }
+    }
+  }
+  for (const capabilityId of draft.requiredCapabilities ?? []) {
+    const reason = unregisteredCapabilityReason(capabilityId)
+    if (reason) {
+      add(PLAN_ISSUE_CODES.CAPABILITY_UNREGISTERED, 'requiredCapabilities', reason,
+        '只声明已登记的执行器或工具；没有对应能力时改用人工任务或调整交付。')
+    }
+  }
+  if (account && (isPublishTask || CHANNEL_ROLES.has(agentRole)) && agentRole !== channelRoleForPlatform(account.platform)) {
+    add(PLAN_ISSUE_CODES.CHANNEL_ROLE_MISMATCH, 'agentRole', '渠道角色与账号平台不一致',
+      `使用账号平台对应的角色 ${channelRoleForPlatform(account.platform)}。`)
+  }
+  if (isPublishTask && draft.accountTrackId === null) {
+    add(PLAN_ISSUE_CODES.PUBLISH_ACCOUNT_REQUIRED, 'accountTrackId', '发布任务缺少目标账号', '选择授权范围内的活跃账号。')
+  }
+  if (isPublishTask && account && (!account.capabilities.canPublish || !getPlatformProfile(account.platform)?.opened)) {
+    add(PLAN_ISSUE_CODES.PUBLISH_UNAVAILABLE, 'accountTrackId', '目标账号或平台当前未开放发布',
+      '选择具备发布能力的目标账号，或将任务调整为仅准备交付。')
+  }
+  if (isPublishTask && !draft.requiresHumanConfirm) {
+    add(PLAN_ISSUE_CODES.APPROVAL_REQUIRED, 'requiresHumanConfirm', '发布任务必须经过人工确认', '将该字段设为 true。')
+  }
+
+  if (draft.execution == null) {
+    add(PLAN_ISSUE_CODES.EXECUTION_REQUIRED, 'execution', '新任务缺少执行契约',
+      '明确选择执行方式和预期交付；交由人工处理的任务选择 human。')
+    return { issues, item: null }
+  }
+  const parsed = parseProposedExecution(draft.execution, { skillIds: draft.skills ?? [] })
+  if ('error' in parsed) {
+    for (const contractIssue of parsed.issues) {
+      add(PLAN_ISSUE_CODES.EXECUTION_CONTRACT_INVALID,
+        contractIssue.path === '' ? 'execution' : `execution.${contractIssue.path}`,
+        contractIssue.reason,
+        '按 execution 的字段说明修正：只使用已登记的执行器、Runtime、输出种类与格式，不写契约外的字段。')
+    }
+    return { issues, item: null }
+  }
+  const execution = parsed.execution
+
+  if (execution.browserResearch) {
+    const userOrigins = browserOriginsInRequest(scope.browserAuthorizationText)
+    for (const origin of execution.browserResearch.allowedOrigins) {
+      if (!userOrigins.has(origin)) {
+        add(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
+          `浏览器研究来源 ${origin} 未在当前用户需求中出现，模型不能自行添加授权来源`,
+          '只填写用户明确给出的公开来源 origin；请用户在需求里写明要访问的来源，或不要启用浏览器研究。')
+      }
+    }
+  }
+  const dispatch = classifyExecution({ execution, executionContractError: null, agentRole })
+  if ((isPublishTask || CHANNEL_ROLES.has(agentRole)) && execution.mode !== 'human') {
+    add(PLAN_ISSUE_CODES.HUMAN_CHANNEL_REQUIRED, 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
+  }
+  if (dispatch.kind === 'blocked') {
+    add(PLAN_ISSUE_CODES.EXECUTION_UNSUPPORTED, 'execution', dispatch.reason,
+      '选择支持该交付的执行器，或把不同交付拆成独立任务。')
+  } else if (dispatch.kind === 'human') {
+    if (isPublishTask && execution.expectedOutputs.length > 0) {
+      add(PLAN_ISSUE_CODES.PUBLISH_OUTPUT_UNSUPPORTED, 'execution.expectedOutputs', '发布回执通过发布登记验收',
+        '提交空输出列表，人工发布后再登记回执。')
+    }
+    if (execution.executorId || execution.runtimeId) {
+      add(PLAN_ISSUE_CODES.HUMAN_EXECUTION_INVALID, 'execution', '人工任务不能同时指定自动执行器或 Runtime',
+        '将 executorId 和 runtimeId 设为 null。')
+    }
+  } else if (dispatch.kind === 'run') {
+    const tool = getToolSpec(EXECUTOR_ENTRY_TOOLS[dispatch.executorId])
+    if (tool?.status !== 'implemented' || !tool.allowedRoles.includes(agentRole)) {
+      add(PLAN_ISSUE_CODES.EXECUTOR_ROLE_NOT_AUTHORIZED, 'execution.executorId', '任务角色没有调用该执行能力的授权',
+        '选择当前角色已获授权的能力，或提交符合工具授权的分工。')
+    }
+    const binding = store.getRuntimeBinding(agentRole, projectId)
+    const runtimeGap = executionRuntimeGapReason({ execution, executionContractError: null, agentRole }, binding.runtimeId)
+    if (runtimeGap) add(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE, 'execution.runtimeId', runtimeGap,
+      '为该角色绑定可用的 Runtime，或提交人工执行方案。')
+    const outputs = execution.expectedOutputs
+    if (account && dispatch.executorId === 'generic_agent' &&
+        outputs.some(({ kind, required }) => required && kind === 'content_package') &&
+        !getPlatformProfile(account.platform)?.contentTypes.includes('text')) {
+      add(PLAN_ISSUE_CODES.PLATFORM_OUTPUT_UNSUPPORTED, 'execution.expectedOutputs', '平台不接受纯文本内容包',
+        '提交符合平台媒体能力的交付，或将任务规划为不发布的文档。')
+    }
+    if (!outputs.some(({ required }) => required) || outputs.some(({ key: outputKey }) => !/^[a-zA-Z0-9_-]+$/.test(outputKey))) {
+      add(PLAN_ISSUE_CODES.OUTPUT_COMBINATION_UNSUPPORTED, 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
+        '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
+    } else if (dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly') {
+      const [supported] = videoExecution(dispatch.executorId).expectedOutputs
+      const [output] = outputs
+      if (outputs.length !== 1 || output.kind !== supported.kind || output.key !== supported.key) {
+        add(PLAN_ISSUE_CODES.OUTPUT_COMBINATION_UNSUPPORTED, 'execution.expectedOutputs', '应用专用执行器的固定交付契约',
+          `仅声明输出 ${supported.key}，类型为 ${supported.kind}。`)
+      }
+    }
+  }
+
+  if (execution.inputArtifactIds.length > 0 &&
+      !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
+    add(PLAN_ISSUE_CODES.INPUTS_UNSUPPORTED_BY_EXECUTOR, 'execution.inputArtifactIds',
+      '只有 generic_agent 和 video_assembly 执行器接受声明输入',
+      '移除 inputArtifactIds，或改用 generic_agent 执行器。')
+  }
+  // 与执行器同一套 preflight：验收状态、类型、可读性、重复与数量 / 大小上限，附可修复的说明。
+  const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
+  for (const inputIssue of inputPreflight.issues) {
+    add(inputIssue.code, 'execution.inputArtifactIds', inputIssue.reason,
+      inputIssue.remediation ?? '仅引用当前项目中已验收的文本类产物，并遵守输入数量与大小上限。')
+  }
+  if (execution.expectedOutputs.length > 1 &&
+      new Set(execution.expectedOutputs.map(({ key: outputKey }) => outputKey)).size !== execution.expectedOutputs.length) {
+    add(PLAN_ISSUE_CODES.OUTPUT_KEY_DUPLICATE, 'execution.expectedOutputs', '输出键重复', '为各输出使用不同的 key。')
+  }
+
+  if (issues.length > 0) return { issues, item: null }
+  return {
+    issues,
+    item: {
+      key,
+      title,
+      taskType: draft.taskType,
+      agentRole,
+      accountTrackId: account?.id ?? null,
+      accountName: account?.name ?? null,
+      accountStage: account?.stage ?? null,
+      skuId: sku?.id ?? null,
+      skuCode: sku?.code ?? null,
+      skills: [...new Set(draft.skills ?? [])],
+      estimatedCostUsd: Math.round(Math.max(0, draft.estimatedCostUsd) * 100) / 100,
+      requiresHumanConfirm: draft.requiresHumanConfirm,
+      execution
+    }
+  }
+}
+
+/**
+ * 确认阶段允许「拦截受影响任务、其余照常创建」的问题：都是账号阶段或平台能力在预览后发生变化，
+ * 计划本身仍然成立，宿主把受影响的任务拦下并如实告知。其余问题（跨项目、失效技能、未授权来源、
+ * 契约或 Runtime 无效）一律整单拒绝，要求重新确认。
+ */
+export const CONFIRM_SKIPPABLE_ISSUE_CODES: ReadonlySet<string> = new Set([
+  PLAN_ISSUE_CODES.ACCOUNT_OUT_OF_SCOPE,
+  PLAN_ISSUE_CODES.WARMUP_SKU,
+  PLAN_ISSUE_CODES.PUBLISH_UNAVAILABLE,
+  PLAN_ISSUE_CODES.PRODUCT_ATTACHMENT_UNAVAILABLE
+])
+
+/**
+ * 执行前复核可变条件：任务创建后账号或 SKU 被删除、挪到别的项目时不得继续启动。
+ * 历史任务（没有显式契约）同样复核归属，其余执行条件仍由执行器自己的门禁负责。
+ */
+export function validateTaskBeforeExecution(store: AdeStore, task: Task): PlanIssue[] {
+  const issues: PlanIssue[] = []
+  const push = (code: string, field: string, reason: string): void => {
+    issues.push({ code, severity: 'block', field, taskKey: task.id, reason, resolution: '请重新规划这项任务。', retryable: false })
+  }
+  const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+  if (task.accountTrackId && (!account || account.projectId !== task.projectId)) {
+    push(PLAN_ISSUE_CODES.ACCOUNT_OUT_OF_SCOPE, 'accountTrackId', `任务引用的账号 ${task.accountTrackId} 已不存在或不属于当前项目`)
+  }
+  const sku = task.skuId ? store.getSku(task.skuId) : null
+  if (task.skuId && (!sku || sku.projectId !== task.projectId)) {
+    push(PLAN_ISSUE_CODES.SKU_OUT_OF_SCOPE, 'skuId', `任务引用的 SKU ${task.skuId} 已不存在或不属于当前项目`)
+  }
+  return issues
+}

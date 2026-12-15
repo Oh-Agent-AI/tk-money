@@ -6,7 +6,7 @@ import { requiresHumanArtifactReview } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import type { AdeStore } from './store'
 
-function defaultTaskTypeForRole(role: AgentRole): TaskType {
+export function defaultTaskTypeForRole(role: AgentRole): TaskType {
   switch (role) {
     case 'research':
       return 'research'

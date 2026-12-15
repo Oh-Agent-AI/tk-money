@@ -1,30 +1,44 @@
 /**
- * Manager 事件唤醒的批处理、去重与频控（SPEC V1.1 §10）。
+ * Manager 事件唤醒的批处理、去重与频控（SPEC V1.1 §10），以及中断恢复与有界重试（TK-Money V1.3 INT-15）。
  *
- * 三层语义严格分开：
+ * 几层语义严格分开：
  * - 去重：eventId 在主键上唯一（db/manager-events.ts）。
- * - 批处理：一次回合取走当前全部 pending 事件，渲染时保留每个事件对象。
+ * - 批处理：一次回合取走当前全部到期的 pending 事件，渲染时保留每个事件对象。
  * - 频控：距上次成功唤醒不足 windowMs 时只延后（事件保持 pending），绝不丢弃。
+ * - 租约：领取按「状态 + 租约版本」做条件更新，回合期间续期；提交结果时租约版本对不上的回执只进审计。
+ * - 重试：失败分「可重试」与「待人工」。可重试的按 1 / 5 / 15 分钟退避、最多 3 次，
+ *   用完转为人工阻塞并给用户一张待办卡片；处理中崩溃的事件由启动与定时检查按同样规则恢复。
  *
- * 同一项目的串行由 ManagerTurnGate 保证，事件状态只是持久化投递记录。
+ * CEO 请求与后台事件共用同一套领取、提交与完成判定（managerTurnOutcome）。
  */
 import { randomUUID } from 'node:crypto'
 import type { BotMessage } from '../../shared/contracts'
+import { MANAGER_ERROR_CODES } from '../../shared/manager-contracts'
 import type { ManagerTurnResult } from './manager-turn'
 import type { AdeStore } from '../db/store'
 import {
+  DEFAULT_MANAGER_EVENT_LEASE_MS,
+  DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS,
+  claimManagerEvents,
+  completeManagerEvents,
   countPendingManagerEvents,
+  failManagerEvents,
+  getManagerEvent,
   getLastManagerEventProcessedAt,
   listPendingManagerEvents,
-  markManagerEventsProcessed,
-  markManagerEventsProcessing,
-  resetManagerEventsToPending,
+  recoverExpiredManagerEventLeases,
+  renewManagerEventLeases,
+  type ManagerEventClaim,
+  type ManagerEventFailureCommit,
+  type ManagerEventRecovery,
   type ManagerEventRecord
 } from '../db/manager-events'
+import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
+import { appendNeedsYou, openTaskAction } from './messages'
 
 export const DEFAULT_MANAGER_EVENT_WINDOW_MS = 10 * 60 * 1000
 
-/** 同项目 Manager 回合串行闸门：短信/事件同时到达时排队，不并发。 */
+/** 同项目 Manager 回合串行闸门：消息/事件同时到达时排队，不并发。 */
 export class ManagerTurnGate {
   private readonly tails = new Map<string, Promise<void>>()
 
@@ -46,39 +60,66 @@ export class ManagerTurnGate {
   }
 }
 
-export interface ManagerEventTurnResult {
-  result: ManagerTurnResult
-  message: BotMessage
+// ==================== 完成判定与失败分类 ====================
+
+export type ManagerTurnOutcome =
+  | { kind: 'completed' }
+  | { kind: 'retryable'; reason: string }
+  | { kind: 'manual'; reason: string }
+
+/** 一次没完成的回合：要么排定重试，要么交给人工。 */
+export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed' }>
+
+/**
+ * 必须由人处理的失败：认证与登录异常、额度或计费问题、运行时未绑定 / 未安装 / 被关闭、权限被撤销。
+ * 其余失败（超时、CLI 暂时不可用、模型输出不符合契约）换一次采样或等一会儿可能恢复，按可重试处理，
+ * 由尝试次数上限兜底。
+ */
+const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
+  /登录|login|log[ -]?in|认证|auth|credential|unauthorized|forbidden|\b401\b|\b403\b/i,
+  /quota|额度|计费|billing|余额不足/i,
+  /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
+  /未安装|不是外部推理|没有可用的主 Agent/i
+]
+
+function failureKind(message: string): ManagerTurnFailure['kind'] {
+  return MANUAL_FAILURE_PATTERNS.some((pattern) => pattern.test(message)) ? 'manual' : 'retryable'
 }
 
-export type ManagerEventTurnRunner = (input: {
-  projectId: string
-  text: string
-  events: ManagerEventRecord[]
-}) => Promise<ManagerEventTurnResult>
-
-export interface ManagerEventDispatcherOptions {
-  store: AdeStore
-  runTurn: ManagerEventTurnRunner
-  gate?: ManagerTurnGate
-  windowMs?: number
-  now?: () => number
-  /** 每批最多取多少条 pending 事件（多的留在 pending 下一批继续，不丢）。 */
-  batchSize?: number
+/**
+ * 一次回合是否把事件处理完了——CEO 请求与后台事件共用这一个判定。
+ * 模型提出、宿主因预算没执行的动作只要还有，就不算完成（哪怕模型随后收尾了）：
+ * 这些动作由下一次重试继续，重试时已生效的回执会回喂给模型，不重复执行。
+ * 回合报错按原因分类。
+ */
+export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcome {
+  if (result.error) {
+    const reason = `${result.error.code}: ${result.error.reason}`
+    // 费用门禁的拒绝只能由人补条件（确认计费方式、提高上限、先对账），不重试
+    if (result.error.code === MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED) return { kind: 'manual', reason }
+    return { kind: failureKind(result.error.reason), reason }
+  }
+  const deferred = result.receipts.filter(
+    (receipt) => receipt.status === 'rejected' && receipt.reason?.includes(MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
+  )
+  if (deferred.length > 0) {
+    return {
+      kind: 'retryable',
+      reason: `回合预算耗尽${result.continuation ? `（${result.continuation.reason}）` : ''}，还有 ${deferred.length} 个动作未执行：${deferred
+        .map((receipt) => receipt.actionId)
+        .join('、')}`
+    }
+  }
+  return { kind: 'completed' }
 }
 
-export type ManagerEventDrainStatus = 'empty' | 'rate_limited' | 'processed' | 'failed'
-
-export interface ManagerEventDrainResult {
-  status: ManagerEventDrainStatus
-  eventIds: string[]
-  events?: ManagerEventRecord[]
-  result?: ManagerTurnResult
-  message?: BotMessage
-  nextAllowedAt?: string
-  error?: string
-  remainingPending: number
+/** 回合本身抛出异常（运行时没绑定、CLI 启动失败等）时的分类。 */
+export function thrownManagerTurnOutcome(error: unknown): ManagerTurnFailure {
+  const message = error instanceof Error ? error.message : String(error)
+  return { kind: failureKind(message), reason: message }
 }
+
+// ==================== 渲染与待办 ====================
 
 function parsePayload(payloadJson: string): unknown {
   try {
@@ -88,8 +129,14 @@ function parsePayload(payloadJson: string): unknown {
   }
 }
 
-/** 把整批事件对象原样渲染进 Manager 回合文本；不丢任何一条。 */
-export function renderManagerEventBatch(events: readonly ManagerEventRecord[]): string {
+/**
+ * 把整批事件对象原样渲染进 Manager 回合文本；不丢任何一条。
+ * 上一次处理（崩溃或预算耗尽）已经生效的动作单独列出：模型只继续未完成的部分，不重复提交同一操作。
+ */
+export function renderManagerEventBatch(
+  events: readonly ManagerEventRecord[],
+  options: { priorActions?: readonly ManagerActionAppliedRecord[] } = {}
+): string {
   const lines: string[] = [
     '【经营事件唤醒】',
     '以下事件在同一批 Manager 回合中合并处理。必须保留每一条事件（eventId 均在其中），并逐条给出处理结论，不得丢弃：'
@@ -107,8 +154,119 @@ export function renderManagerEventBatch(events: readonly ManagerEventRecord[]): 
       })}`
     )
   }
+  const priorActions = options.priorActions ?? []
+  if (priorActions.length > 0) {
+    lines.push(
+      '【本批事件此前已经生效的动作】下面的动作已经生效，不要重复执行同样的操作（同一个 actionId 也不会再次生效）；只继续未完成的部分：'
+    )
+    for (const record of priorActions) {
+      lines.push(
+        `- ${record.actionId}（${record.actionKind} → ${record.targetRef}）：${record.receipt.reason ?? '已生效'}`
+      )
+    }
+  }
+  if (events.some((event) => event.attemptCount > 1)) {
+    lines.push('【重试】这批事件此前处理失败过，原因见各事件的 lastError；请先判断上一次是否已经部分生效，再决定还需要做什么。')
+  }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
+}
+
+/** 自动处理已用完：给用户一张可操作的待办卡片，说明卡在哪一条事件、原因是什么。 */
+export function postManagerEventBlockedCard(store: AdeStore, event: ManagerEventRecord): BotMessage {
+  const task = store.getTask(event.ref)
+  const taskInProject = task && task.projectId === event.projectId ? task : null
+  return appendNeedsYou(store, event.projectId, {
+    text: [
+      'Manager 事件处理已暂停，需要你处理。',
+      `事件：${event.eventId}（${event.type}，关联 ${event.ref}）`,
+      `原因：${event.lastError ?? '自动处理失败'}`,
+      `已自动尝试 ${event.attemptCount} 次。处理完原因后让 Manager 重新处理这条事件即可继续。`
+    ].join('\n'),
+    ...(taskInProject ? { actions: [openTaskAction(taskInProject.id)], taskId: taskInProject.id } : {})
+  })
+}
+
+/**
+ * 启动与定时检查：恢复过期的处理租约。进程在处理中退出的事件不会再有人提交，
+ * 这里按与失败相同的规则排定重试或转为人工阻塞，并留下审计与待办。
+ */
+export function recoverManagerEvents(
+  store: AdeStore,
+  options: { nowMs?: number; maxAttempts?: number; projectId?: string } = {}
+): ManagerEventRecovery[] {
+  const recovered = recoverExpiredManagerEventLeases(store, options)
+  for (const item of recovered) {
+    store.recordAudit({
+      projectId: item.event.projectId,
+      actor: 'manager',
+      action: 'manager.event_recovered',
+      eventType: 'manager_event',
+      decision: item.outcome === 'needs_manual' ? 'needs_you' : 'allowed',
+      reason:
+        item.outcome === 'needs_manual'
+          ? `事件 ${item.event.eventId} 的处理者中途退出，自动重试已用完，转为人工处理`
+          : `事件 ${item.event.eventId} 的处理者中途退出，已排定重试`,
+      metadataJson: JSON.stringify({
+        eventId: item.event.eventId,
+        outcome: item.outcome,
+        attemptCount: item.event.attemptCount,
+        crashedTurnId: item.crashedTurnId,
+        nextAttemptAt: item.nextAttemptAt
+      })
+    })
+    if (item.outcome === 'needs_manual') postManagerEventBlockedCard(store, item.event)
+  }
+  return recovered
+}
+
+// ==================== 分发器 ====================
+
+export interface ManagerEventTurnResult {
+  result: ManagerTurnResult
+  message: BotMessage
+}
+
+export type ManagerEventTurnRunner = (input: {
+  projectId: string
+  text: string
+  events: ManagerEventRecord[]
+  turnId: string
+}) => Promise<ManagerEventTurnResult>
+
+export interface ManagerEventDispatcherOptions {
+  store: AdeStore
+  runTurn: ManagerEventTurnRunner
+  gate?: ManagerTurnGate
+  windowMs?: number
+  now?: () => number
+  /** 每批最多取多少条 pending 事件（多的留在 pending 下一批继续，不丢）。 */
+  batchSize?: number
+  /** 租约时长；默认覆盖一次回合的最长耗时，回合期间自动续期。 */
+  leaseMs?: number
+  /** 一条事件最多自动处理几次（含第一次）；默认 3。 */
+  maxAttempts?: number
+}
+
+export type ManagerEventDrainStatus = 'empty' | 'rate_limited' | 'processed' | 'failed'
+
+export interface ManagerEventDrainResult {
+  status: ManagerEventDrainStatus
+  eventIds: string[]
+  events?: ManagerEventRecord[]
+  result?: ManagerTurnResult
+  message?: BotMessage
+  nextAllowedAt?: string
+  error?: string
+  remainingPending: number
+  /** status 为 failed 时：retryable = 已排定重试，manual = 已转为人工阻塞 */
+  failureKind?: 'retryable' | 'manual'
+  /** 已排定重试的事件与下一次领取时间 */
+  retryScheduled?: Array<{ eventId: string; attemptCount: number; nextAttemptAt: string }>
+  /** 转为人工阻塞的事件 */
+  needsManualEventIds?: string[]
+  /** 租约版本已变（被恢复后重新领取）的迟到回执，只进了审计 */
+  staleEventIds?: string[]
 }
 
 export function createManagerEventDispatcher(options: ManagerEventDispatcherOptions): {
@@ -120,6 +278,8 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
   const clock = options.now ?? (() => Date.now())
   const gate = options.gate ?? new ManagerTurnGate()
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 100))
+  const leaseMs = Math.max(30, Math.floor(options.leaseMs ?? DEFAULT_MANAGER_EVENT_LEASE_MS))
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS))
 
   async function drainNow(
     projectId: string,
@@ -128,15 +288,20 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
     if (!store.getProject(projectId)) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: '项目不存在' }
     }
-    const events = listPendingManagerEvents(store, projectId, batchSize)
+    const nowMs = drainOptions.nowMs ?? clock()
+    const at = new Date(nowMs).toISOString()
+    // 回合结束才记完成时间与下次重试时间：生产环境读结束时的时钟，测试传入的 nowMs 则固定不变
+    const completedAt = new Date(drainOptions.nowMs ?? clock()).toISOString()
+    const force = drainOptions.force === true
+    // 退避中的事件不到时间不会被领走；人工触发的 force 立即处理（尝试次数照常累加）
+    const events = listPendingManagerEvents(store, projectId, batchSize, at, { includeNotDue: force })
     const remainingPending = countPendingManagerEvents(store, projectId)
     if (events.length === 0) {
-      return { status: 'empty', eventIds: [], remainingPending: 0 }
+      return { status: 'empty', eventIds: [], remainingPending }
     }
     const eventIds = events.map((event) => event.eventId)
-    const nowMs = drainOptions.nowMs ?? clock()
     const lastProcessedAt = getLastManagerEventProcessedAt(store, projectId)
-    if (!drainOptions.force && windowMs > 0 && lastProcessedAt) {
+    if (!force && windowMs > 0 && lastProcessedAt) {
       const lastMs = Date.parse(lastProcessedAt)
       if (Number.isFinite(lastMs) && nowMs - lastMs < windowMs) {
         return {
@@ -149,37 +314,70 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
       }
     }
 
+    // 领取：只有仍为 pending 且到了时间的事件才会被领走，每个事件带上新的租约版本
     const turnId = `mgr_event_${randomUUID().replace(/-/g, '').slice(0, 12)}`
-    markManagerEventsProcessing(store, projectId, eventIds, turnId)
-    try {
-      const text = renderManagerEventBatch(events)
-      const turn = await options.runTurn({ projectId, text, events })
-      if (turn.result.error) {
-        resetManagerEventsToPending(store, projectId, eventIds)
-        return {
-          status: 'failed', eventIds, events, result: turn.result, message: turn.message,
-          error: turn.result.error.reason, remainingPending: countPendingManagerEvents(store, projectId)
-        }
-      }
-      markManagerEventsProcessed(store, projectId, eventIds, new Date(nowMs).toISOString())
-      return {
-        status: 'processed',
-        eventIds,
-        events,
-        result: turn.result,
-        message: turn.message,
-        remainingPending: countPendingManagerEvents(store, projectId)
-      }
-    } catch (err) {
-      resetManagerEventsToPending(store, projectId, eventIds)
-      return {
-        status: 'failed',
-        eventIds,
-        events,
-        error: err instanceof Error ? err.message : String(err),
-        remainingPending: countPendingManagerEvents(store, projectId)
-      }
+    const claims = claimManagerEvents(store, projectId, eventIds, turnId, {
+      leaseMs,
+      at,
+      includeNotDue: force
+    })
+    if (claims.length === 0) {
+      // 都被别的处理者领走了（例如旧租约刚被恢复）：这一轮无事可做
+      return { status: 'empty', eventIds: [], remainingPending: countPendingManagerEvents(store, projectId) }
     }
+    const claimedEvents = claims.map((claim) => claim.event)
+    const claimedIds = claimedEvents.map((event) => event.eventId)
+    return holdManagerEventLeases(store, projectId, claims, { leaseMs, now: () => new Date(clock()).toISOString() }, async () => {
+        // 先核对此前每个回合（崩溃、失败或预算耗尽）已经生效的动作回执，让模型只继续未完成的部分
+        const priorActions = listManagerActionsByTurns(
+          store,
+          projectId,
+          claims.flatMap((claim) => claim.priorTurnIds)
+        )
+        const text = renderManagerEventBatch(claimedEvents, { priorActions })
+        let turn: ManagerEventTurnResult | undefined
+        let failure: ManagerTurnFailure | undefined
+        try {
+          turn = await options.runTurn({ projectId, text, events: claimedEvents, turnId })
+          const outcome = managerTurnOutcome(turn.result)
+          if (outcome.kind === 'retryable' || outcome.kind === 'manual') failure = outcome
+        } catch (err) {
+          failure = thrownManagerTurnOutcome(err)
+        }
+
+        if (failure === undefined) {
+          if (!turn) throw new Error('Manager 回合没有返回结果')
+          const commit = completeManagerEvents(store, projectId, claims, completedAt)
+          if (commit.stale.length > 0) auditStaleReceipts(store, projectId, turnId, commit.stale)
+          return {
+            status: 'processed',
+            eventIds: commit.applied,
+            events: claimedEvents,
+            result: turn.result,
+            message: turn.message,
+            remainingPending: countPendingManagerEvents(store, projectId),
+            ...(commit.stale.length > 0 ? { staleEventIds: commit.stale } : {})
+          }
+        }
+
+        const commit = commitFailedManagerTurn(store, projectId, claims, failure, {
+          turnId,
+          at: completedAt,
+          maxAttempts
+        })
+        return {
+          status: 'failed',
+          eventIds: claimedIds,
+          events: claimedEvents,
+          ...(turn ? { result: turn.result, message: turn.message } : {}),
+          error: failure.reason,
+          remainingPending: countPendingManagerEvents(store, projectId),
+          failureKind: failure.kind,
+          retryScheduled: commit.rescheduled,
+          needsManualEventIds: commit.needsManual,
+          ...(commit.stale.length > 0 ? { staleEventIds: commit.stale } : {})
+        }
+    })
   }
 
   return {
@@ -190,4 +388,89 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
       return countPendingManagerEvents(store, projectId)
     }
   }
+}
+
+/**
+ * 把一次没完成的回合记入事件：排定重试，或转为人工阻塞并给待办卡片；留下审计。
+ * 登录失效、额度用完这类原因重试也不会好，第一次失败就直接交给人工。
+ * CEO 请求与后台事件共用这一个提交入口；租约版本对不上的迟到回执只进审计。
+ */
+export function commitFailedManagerTurn(
+  store: AdeStore,
+  projectId: string,
+  claims: readonly ManagerEventClaim[],
+  failure: ManagerTurnFailure,
+  options: { turnId: string; at?: string; maxAttempts?: number }
+): ManagerEventFailureCommit {
+  const commit = failManagerEvents(store, projectId, claims, {
+    error: failure.reason,
+    ...(options.at ? { at: options.at } : {}),
+    ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+    manual: failure.kind === 'manual'
+  })
+  for (const eventId of commit.needsManual) {
+    const blocked = getManagerEvent(store, eventId)
+    if (blocked) postManagerEventBlockedCard(store, blocked)
+  }
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.event_turn_failed',
+    eventType: 'manager_event',
+    decision: commit.needsManual.length > 0 ? 'needs_you' : 'blocked',
+    reason: failure.reason,
+    metadataJson: JSON.stringify({
+      turnId: options.turnId,
+      failureKind: failure.kind,
+      rescheduled: commit.rescheduled,
+      needsManual: commit.needsManual,
+      stale: commit.stale
+    })
+  })
+  auditStaleReceipts(store, projectId, options.turnId, commit.stale)
+  return commit
+}
+
+/**
+ * 回合期间持有事件租约：回合可能跑得比租约久，持有期间按租约的三分之一周期续期；
+ * 回合一结束（正常返回、失败或抛出）就停止续期，结果由调用方按租约版本提交。
+ * CEO 请求与后台事件共用这一个入口。
+ */
+export async function holdManagerEventLeases<T>(
+  store: AdeStore,
+  projectId: string,
+  claims: readonly ManagerEventClaim[],
+  options: { leaseMs: number; now?: () => string },
+  run: () => Promise<T>
+): Promise<T> {
+  const renewTimer = setInterval(() => {
+    try {
+      renewManagerEventLeases(store, projectId, claims, {
+        leaseMs: options.leaseMs,
+        ...(options.now ? { at: options.now() } : {})
+      })
+    } catch {
+      // 续期失败不影响当前回合；提交结果时仍按租约版本校验
+    }
+  }, Math.max(10, Math.floor(options.leaseMs / 3)))
+  renewTimer.unref?.()
+  try {
+    return await run()
+  } finally {
+    clearInterval(renewTimer)
+  }
+}
+
+/** 迟到的回执：租约版本已变，说明这条事件已被恢复并重新领取；只留审计，不生效。 */
+function auditStaleReceipts(store: AdeStore, projectId: string, turnId: string, eventIds: readonly string[]): void {
+  if (eventIds.length === 0) return
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.event_stale_receipt',
+    eventType: 'manager_event',
+    decision: 'blocked',
+    reason: '回合持有的租约已过期，事件已被重新领取；这次提交不生效',
+    metadataJson: JSON.stringify({ turnId, eventIds })
+  })
 }

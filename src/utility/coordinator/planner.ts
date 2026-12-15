@@ -20,6 +20,8 @@ import type {
   TaskExecution,
   TaskType
 } from '../../shared/contracts'
+import { AGENT_ROLES, TASK_TYPES } from '../../shared/contracts'
+import { contractJsonSchema, contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
@@ -28,21 +30,17 @@ import { savePlanTaskKeys } from '../db/manager-state'
 import { usesEcommerceBaseline } from '../business/profile'
 import { isExecutorSupported } from '../executor/task-executor'
 import {
+  CHANNEL_ROLES,
   EXECUTOR_IDS,
-  MAX_ACTIONS_PER_TURN,
-  MAX_MAX_TOOL_TURNS,
-  MAX_TOOL_ACTIONS,
   OUTPUT_KEY_MAX_LENGTH,
   WORKSPACE_WRITER_ROLES,
-  classifyExecution,
   executionForPlanItem,
-  executionRuntimeGapReason,
   isUsableAgentRuntime,
-  parseTaskExecution,
   stampPreviewItems,
   videoExecution,
   workspaceRuntimeCapability
 } from '../../shared/execution'
+import { proposedExecutionZod } from '../contract-zod'
 import {
   createPromotionTasks,
   promotionAcceptanceCriteria,
@@ -52,7 +50,6 @@ import {
 import { channelRoleForPlatform, getPlatformProfile, requireKnownPlatform } from '../../shared/platform-registry'
 import { countMemoryChars, renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
-import { preflightArtifactInputs } from '../executor/artifact-input'
 import { acceptedArtifactRejectionReason, isAcceptedArtifact } from '../acceptance/accepted-artifact'
 import { promptContentHash } from '../executor/skill-prompt'
 import {
@@ -69,9 +66,9 @@ import {
   preparePlanObjective,
   resolveGoalRefsForConfirmedTask
 } from './objective-proposal'
-import { PlanInputError } from './plan-errors'
+import { PlanConfirmError } from './plan-errors'
 export { PlanInputError } from './plan-errors'
-import { BROWSER_TOOL_NAMES, normalizeBrowserOrigin } from '../../shared/browser-harness'
+import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import {
   type ConfirmedLesson,
   LearningProposalError,
@@ -81,6 +78,12 @@ import {
   validatePlanLearning
 } from './plan-learning'
 import { PlanValidationError, assertSelectionClosed, validatePlanGraph } from './plan-graph'
+import {
+  CONFIRM_SKIPPABLE_ISSUE_CODES,
+  type PlanIssue,
+  type PlanValidationScope,
+  validatePlanItem
+} from './plan-validation'
 
 export interface CoordinatorPlanResult {
   reply: string
@@ -292,13 +295,6 @@ function platformSkillFor(platform: Platform): string {
 function channelRoleFor(platform: Platform): AgentRole {
   return channelRoleForPlatform(platform)
 }
-
-const CHANNEL_ROLES = new Set<AgentRole>([
-  'channel_tiktok',
-  'channel_youtube',
-  'channel_x',
-  'channel_xiaohongshu'
-])
 
 function filterSkills(candidates: Array<string | null>, availableIds: Set<string>): string[] {
   const deduped = Array.from(new Set(candidates.filter((id): id is string => Boolean(id))))
@@ -741,18 +737,8 @@ export const CoordinatorPlanCliSchema = z.object({
         title: z.string().min(1),
         deliverable: z.string().min(1),
         description: z.string().min(1),
-        taskType: z.enum(['content', 'publish', 'research', 'compliance', 'general']),
-        agentRole: z.enum([
-          'coordinator',
-          'research',
-          'creative',
-          'compliance',
-          'channel_tiktok',
-          'channel_youtube',
-          'channel_x',
-          'channel_xiaohongshu',
-          'growth_analyst'
-        ]),
+        taskType: z.enum(TASK_TYPES),
+        agentRole: z.enum(AGENT_ROLES),
         accountTrackId: z.string().nullable(),
         skuId: z.string().nullable(),
         skills: z.array(z.string()),
@@ -760,24 +746,8 @@ export const CoordinatorPlanCliSchema = z.object({
         requiresHumanConfirm: z.boolean(),
         humanConfirmNote: z.string().nullable(),
         dependsOnKey: z.string().nullable(),
-        execution: z.object({
-          mode: z.string(),
-          executorId: z.string().nullable(),
-          runtimeId: z.string().nullable(),
-          runtimeMode: z.enum(['inference', 'workspace']).nullish(),
-          maxToolTurns: z.number().int().min(1).max(MAX_MAX_TOOL_TURNS).optional(),
-          maxActionsPerTurn: z.number().int().min(1).max(MAX_ACTIONS_PER_TURN).optional(),
-          maxActionsPerRun: z.number().int().min(1).max(MAX_TOOL_ACTIONS).optional(),
-          inputArtifactIds: z.array(z.string()),
-          expectedOutputs: z.array(z.object({
-            key: z.string(),
-            kind: z.string(),
-            format: z.literal('csv').nullish(),
-            required: z.boolean(),
-            acceptanceCriteria: z.array(z.string())
-          }).strict()),
-          browserResearch: z.object({ allowedOrigins: z.array(z.string()) }).strict().nullish()
-        }).strict().nullish()
+        // 与 Manager 共用同一份 execution 形状（INT-12），不再各自手写
+        execution: proposedExecutionZod().nullish()
       })
     )
     .min(1)
@@ -826,24 +796,8 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
           title: { type: 'string' },
           deliverable: { type: 'string' },
           description: { type: 'string' },
-          taskType: {
-            type: 'string',
-            enum: ['content', 'publish', 'research', 'compliance', 'general']
-          },
-          agentRole: {
-            type: 'string',
-            enum: [
-              'coordinator',
-              'research',
-              'creative',
-              'compliance',
-              'channel_tiktok',
-              'channel_youtube',
-              'channel_x',
-              'channel_xiaohongshu',
-              'growth_analyst'
-            ]
-          },
+          taskType: { type: 'string', enum: [...TASK_TYPES] },
+          agentRole: { type: 'string', enum: [...AGENT_ROLES] },
           accountTrackId: { type: ['string', 'null'] },
           skuId: { type: ['string', 'null'] },
           skills: { type: 'array', items: { type: 'string' } },
@@ -851,42 +805,8 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
           requiresHumanConfirm: { type: 'boolean' },
           humanConfirmNote: { type: ['string', 'null'] },
           dependsOnKey: { type: ['string', 'null'] },
-          execution: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['mode', 'executorId', 'runtimeId', 'runtimeMode', 'inputArtifactIds', 'expectedOutputs'],
-            properties: {
-              mode: { type: 'string', enum: ['agent', 'human', 'builtin'] },
-              executorId: { type: ['string', 'null'] },
-              runtimeId: { type: ['string', 'null'] },
-              runtimeMode: { type: ['string', 'null'], enum: ['inference', 'workspace', null] },
-              maxToolTurns: { type: 'integer', minimum: 1, maximum: MAX_MAX_TOOL_TURNS },
-              maxActionsPerTurn: { type: 'integer', minimum: 1, maximum: MAX_ACTIONS_PER_TURN },
-              maxActionsPerRun: { type: 'integer', minimum: 1, maximum: MAX_TOOL_ACTIONS },
-              inputArtifactIds: { type: 'array', items: { type: 'string' } },
-              browserResearch: {
-                type: ['object', 'null'],
-                additionalProperties: false,
-                required: ['allowedOrigins'],
-                properties: { allowedOrigins: { type: 'array', items: { type: 'string' } } }
-              },
-              expectedOutputs: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  required: ['key', 'kind', 'format', 'required', 'acceptanceCriteria'],
-                  properties: {
-                    key: { type: 'string' },
-                    kind: { type: 'string' },
-                    format: { type: ['string', 'null'], enum: ['csv', null] },
-                    required: { type: 'boolean' },
-                    acceptanceCriteria: { type: 'array', items: { type: 'string' } }
-                  }
-                }
-              }
-            }
-          }
+          // execution 的输出 Schema 由 execution-contract.ts 生成，与 Zod、宿主校验同源（INT-12）
+          execution: contractJsonSchema(PROPOSED_EXECUTION_SHAPE, { nullable: true })
         }
       }
     }
@@ -921,16 +841,8 @@ function buildPlannerWorkingStyleSection(store: AdeStore, projectId: string): st
 
 type PlanProposal = z.infer<typeof CoordinatorPlanCliSchema>
 
-interface PlanIssue {
-  code: string
-  severity: 'block'
-  field: string
-  taskKey?: string
-  reason: string
-  resolution: string
-}
-
-class PlanProposalError extends Error {
+/** Coordinator 提案被宿主校验拒绝；issues 与 Manager、Plan Patch 入口同一种结构（INT-13）。 */
+export class PlanProposalError extends Error {
   constructor(readonly issues: PlanIssue[]) {
     super(issues.map(({ code, taskKey, field, reason }) =>
       `[${code}] ${taskKey ? `任务「${taskKey}」` : ''}${field}：${reason}`).join('；'))
@@ -980,7 +892,7 @@ function issuesFromErrorPayload(raw: unknown): PlanIssue[] | null {
     if (rawCode === 'invalid_json' || rawCode === 'INVALID_JSON') {
       mapped.push({
         code: 'INVALID_JSON',
-        severity: 'block',
+        severity: 'block', retryable: false,
         field: 'plan',
         reason: 'Agent 返回的计划格式不合法',
         resolution: message
@@ -991,7 +903,7 @@ function issuesFromErrorPayload(raw: unknown): PlanIssue[] | null {
     }
     mapped.push({
       code: 'INVALID_SCHEMA',
-      severity: 'block',
+      severity: 'block', retryable: false,
       field: field || 'plan',
       reason: 'Agent 返回的计划格式不合法',
       resolution: `${message || '不符合计划 JSON Schema'}。按计划 JSON Schema 修正此字段。`
@@ -1005,7 +917,7 @@ function proposalIssues(error: unknown): PlanIssue[] | null {
   if (error instanceof z.ZodError) {
     return error.issues.map((issue) => ({
       code: 'INVALID_SCHEMA',
-      severity: 'block',
+      severity: 'block', retryable: false,
       field: issue.path.join('.') || 'plan',
       reason: 'Agent 返回的计划格式不合法',
       resolution: `${issue.message}。按计划 JSON Schema 修正此字段。`
@@ -1013,22 +925,20 @@ function proposalIssues(error: unknown): PlanIssue[] | null {
   }
   if (error instanceof StructuredCliJsonError) {
     return [{
-      code: 'INVALID_JSON', severity: 'block', field: 'plan',
+      code: 'INVALID_JSON', severity: 'block', retryable: false, field: 'plan',
       reason: 'Agent 返回的计划格式不合法',
       resolution: '重新返回一个符合计划 JSON Schema 的完整 JSON 对象。'
     }]
   }
   if (error instanceof LearningProposalError) {
     return [{
-      code: 'LEARNING_EVIDENCE_INVALID', severity: 'block', field: 'learning',
+      code: 'LEARNING_EVIDENCE_INVALID', severity: 'block', retryable: false, field: 'learning',
       reason: error.message, resolution: '使用本次提供的已批准经验 ID，填写待验证假设和验证方案。'
     }]
   }
   if (error instanceof PlanValidationError) {
-    return [{
-      code: 'INVALID_DEPENDENCY_GRAPH', severity: 'block', field: 'items',
-      reason: error.message, resolution: '使用唯一的任务 key，并修正缺失、自引用或循环依赖。'
-    }]
+    // 依赖图问题由 plan-graph 带出结构化字段（任务键、字段路径），与 Manager、Plan Patch 入口同一份
+    return [...error.issues]
   }
   // 结构化解析/校验错误可能只是原始 Error（或 ZOD 错误）挂了 rawOutput/issues，
   // 不依赖具体包装类，按属性安全读取。
@@ -1039,7 +949,7 @@ function proposalIssues(error: unknown): PlanIssue[] | null {
   if (parsedIssues) return parsedIssues
   if (errorRawOutput(error) !== undefined) {
     return [{
-      code: 'INVALID_JSON', severity: 'block', field: 'plan',
+      code: 'INVALID_JSON', severity: 'block', retryable: false, field: 'plan',
       reason: 'Agent 返回的计划格式不合法',
       resolution: '重新返回一个符合计划 JSON Schema 的完整 JSON 对象。'
     }]
@@ -1080,12 +990,10 @@ export async function previewPlanWithRuntime(
   const activeScopedAccounts = scopedAccounts.filter(
     (a) => a.stage !== 'setup' && a.stage !== 'paused'
   )
-  const activeAccountMap = new Map(activeScopedAccounts.map((a) => [a.id, a]))
 
   const requestedSkuIds = (scope?.skuIds ?? []).filter(Boolean)
   const scopedSkus =
     requestedSkuIds.length > 0 ? allSkus.filter((s) => requestedSkuIds.includes(s.id)) : allSkus
-  const allowedSkuMap = new Map(scopedSkus.map((s) => [s.id, s]))
 
   const effectiveDataDir = dataDir ?? store.dataDir ?? join(tmpdir(), 'tk-money-coordinator')
   const cliPreviewToken = `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`
@@ -1132,7 +1040,13 @@ export async function previewPlanWithRuntime(
   const scopedSkills = skills.filter((skill) =>
     skillAppliesTo(skill, null) || activeScopedAccounts.some((account) => skillAppliesTo(skill, account))
   )
-  const skillById = new Map(scopedSkills.map((skill) => [skill.id, skill]))
+  // 统一校验的范围（INT-13）：只认本次规划的活跃账号、SKU 与技能，浏览器来源只认 CEO 原文。
+  const validationScope: PlanValidationScope = {
+    accountIds: new Set(activeScopedAccounts.map((account) => account.id)),
+    skuIds: new Set(scopedSkus.map((sku) => sku.id)),
+    skills: scopedSkills,
+    browserAuthorizationText: prompt
+  }
   const knowledgeIndex = catalog.entries.map(({ id, title, version, source }) => ({ id, title, version, source }))
   const skillIndex = scopedSkills.map(({ id, description, version, platforms, stages }) => ({
     id, description, version, platforms, stages
@@ -1211,7 +1125,9 @@ export async function previewPlanWithRuntime(
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
     '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
     '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
-    '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。本地视频拼接使用 builtin / video_assembly，按顺序填项目视频素材 ID，并声明必需 video 输出。受控工作区可以从声明的视频素材取帧交付图片；结构化数据项可设 format=csv，由宿主导出。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
+    '执行契约：每项新任务必须在 execution 明确声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。本地视频拼接使用 builtin / video_assembly，按顺序填项目视频素材 ID，并声明必需 video 输出。受控工作区可以从声明的视频素材取帧交付图片；结构化数据项可设 format=csv，由宿主导出。未知字段与未知能力会按字段路径拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
+    // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Manager 提示同源
+    `execution 的形状（带 ? 的可省略；不写契约里没有的字段）：${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
     'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
     `只读浏览器研究（可选，首轮仅 research 角色）：仅当用户需求明确给出要访问的公开来源 URL 时，可在 execution.browserResearch.allowedOrigins 填写这些来源的 http(s) origin（不得写内网/环回地址，不得扩大范围）。必须同时满足 generic_agent、runtimeMode=\"workspace\"、agentRole=research，否则会被拒绝。用户未明确给出来源时不要启用浏览器研究，也不要编造网址。可用只读浏览器工具：${JSON.stringify(browserResearchCapabilities())}`,
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
@@ -1308,175 +1224,27 @@ export async function previewPlanWithRuntime(
     const sanitizedItems: PlanPreviewItem[] = []
 
     for (const rawItem of cliRes.data.items) {
-      const key = rawItem.key.trim()
-      const issue = (code: string, field: string, reason: string, resolution: string): void => {
-        issues.push({ code, severity: 'block', field, taskKey: key, reason, resolution })
-      }
-      const account = rawItem.accountTrackId == null ? null : activeAccountMap.get(rawItem.accountTrackId) ?? null
-      const sku = rawItem.skuId == null ? null : allowedSkuMap.get(rawItem.skuId) ?? null
-      const agentRole = rawItem.agentRole
+      // 与 Manager / Plan Patch / 手工创建共用同一份规则（INT-13）；范围是本次规划的活跃账号、
+      // SKU 与技能，浏览器来源只认 CEO 原文里明确给出的。
+      const validated = validatePlanItem(
+        { store, projectId, stage: 'proposal', scope: validationScope },
+        { ...rawItem, execution: rawItem.execution ?? undefined }
+      )
+      issues.push(...validated.issues)
+      if (!validated.item) continue
       const isPublishTask = rawItem.taskType === 'publish'
-      if (rawItem.accountTrackId !== null && !account) {
-        issue('ACCOUNT_OUT_OF_SCOPE', 'accountTrackId', '账号超出所选范围或非活跃',
-          '使用允许的活跃账号；不需要账号的任务可填 null。')
-      }
-      if (rawItem.skuId !== null && !sku) {
-        issue('SKU_OUT_OF_SCOPE', 'skuId', 'SKU 超出所选范围', '选择允许的 SKU，或为无需商品的任务填 null。')
-      }
-      if (sku && account?.stage === 'warmup') {
-        issue('WARMUP_SKU', 'skuId', 'warmup 阶段不允许绑定 SKU', '为该账号制定无需 SKU 的任务。')
-      }
-      if (sku && account && isPublishTask &&
-          (!account.capabilities.canAttachProduct || !getPlatformProfile(account.platform)?.supportsProductAttachment)) {
-        issue('PRODUCT_ATTACHMENT_UNAVAILABLE', 'skuId', '账号或平台未开放商品绑定',
-          '选择有权限的目标账号，或提交无需商品绑定的发布任务。')
-      }
-      for (const id of rawItem.skills.filter((id) => {
-        const skill = skillById.get(id)
-        // 无账号任务只能使用 platforms/stages 都为空的通用技能；有账号按平台/阶段校验。
-        return !skill || !skillAppliesTo(skill, account)
-      })) {
-        issue('SKILL_UNAVAILABLE', 'skills', `技能「${id}」未在可用范围内`,
-          '从当前提供的技能索引中选择技能，或提交不依赖该技能的任务。')
-      }
-      if (account && (isPublishTask || CHANNEL_ROLES.has(agentRole)) && agentRole !== channelRoleFor(account.platform)) {
-        issue('CHANNEL_ROLE_MISMATCH', 'agentRole', '渠道角色与账号平台不一致',
-          `使用账号平台对应的角色 ${channelRoleFor(account.platform)}。`)
-      }
-      if (isPublishTask && !account && rawItem.accountTrackId === null) {
-        issue('PUBLISH_ACCOUNT_REQUIRED', 'accountTrackId', '发布任务缺少目标账号', '选择授权范围内的活跃账号。')
-      }
-      if (isPublishTask && account && (!account.capabilities.canPublish || !getPlatformProfile(account.platform)?.opened)) {
-        issue('PUBLISH_UNAVAILABLE', 'accountTrackId', '目标账号或平台当前未开放发布',
-          '选择具备发布能力的目标账号，或将任务调整为仅准备交付。')
-      }
-      if (isPublishTask && !rawItem.requiresHumanConfirm) {
-        issue('APPROVAL_REQUIRED', 'requiresHumanConfirm', '发布任务必须经过人工确认', '将该字段设为 true。')
-      }
-      const resolvedSkills = [...new Set(rawItem.skills)]
-      let execution: TaskExecution | undefined
-      const proposed = rawItem.execution
-      if (!proposed) {
-        issue('EXECUTION_REQUIRED', 'execution', '新任务缺少执行契约', '明确选择执行方式和预期交付。')
-      }
-      if (proposed) {
-        const parsed = parseTaskExecution({
-          ...proposed,
-          skillIds: resolvedSkills,
-          runtimeId: proposed.runtimeId ?? undefined,
-          runtimeMode: proposed.runtimeMode ?? undefined
-        })
-        if ('error' in parsed) {
-          issue('EXECUTION_CONTRACT_INVALID', 'execution', parsed.error, '选择已登记的执行能力、Runtime 和输出类型。')
-        } else {
-          execution = parsed.execution
-          if (execution.browserResearch) {
-            const userOrigins = browserOriginsInRequest(prompt)
-            for (const origin of execution.browserResearch.allowedOrigins) {
-              if (!userOrigins.has(origin)) {
-                issue(
-                  'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
-                  'execution.browserResearch',
-                  `浏览器研究来源 ${origin} 未在当前用户需求中出现，模型不能自行添加授权来源`,
-                  '只填写用户明确给出的公开来源 origin；没有明确来源时不要启用浏览器研究。'
-                )
-              }
-            }
-          }
-          const dispatch = classifyExecution({ execution, executionContractError: null, agentRole })
-          if ((isPublishTask || CHANNEL_ROLES.has(agentRole)) && execution.mode !== 'human') {
-            issue('HUMAN_CHANNEL_REQUIRED', 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
-          }
-          if (dispatch.kind === 'blocked') {
-            issue('EXECUTION_UNSUPPORTED', 'execution', dispatch.reason, '选择支持该交付的执行器，或把不同交付拆成独立任务。')
-          } else if (dispatch.kind === 'human') {
-            if (isPublishTask && execution.expectedOutputs.length > 0) {
-              issue('PUBLISH_OUTPUT_UNSUPPORTED', 'execution.expectedOutputs', '发布回执通过发布登记验收',
-                '提交空输出列表，人工发布后再登记回执。')
-            }
-            if (execution.executorId || execution.runtimeId) {
-              issue('HUMAN_EXECUTION_INVALID', 'execution', '人工任务不能同时指定自动执行器或 Runtime',
-                '将 executorId 和 runtimeId 设为 null。')
-            }
-          } else if (dispatch.kind === 'run') {
-            const tool = getToolSpec(EXECUTOR_ENTRY_TOOLS[dispatch.executorId])
-            if (tool?.status !== 'implemented' || !tool.allowedRoles.includes(agentRole)) {
-              issue('EXECUTOR_ROLE_NOT_AUTHORIZED', 'execution.executorId', '任务角色没有调用该执行能力的授权',
-                '选择当前角色已获授权的能力，或提交符合工具授权的分工。')
-            }
-            const binding = store.getRuntimeBinding(agentRole, projectId)
-            const runtimeGap = executionRuntimeGapReason({ execution, executionContractError: null, agentRole }, binding.runtimeId)
-            if (runtimeGap) issue('RUNTIME_UNAVAILABLE', 'execution.runtimeId', runtimeGap, '选择用户已绑定的可用 Runtime，或提交人工执行方案。')
-            const outputs = execution.expectedOutputs
-            if (account && dispatch.executorId === 'generic_agent' &&
-                outputs.some(({ kind, required }) => required && kind === 'content_package') &&
-                !getPlatformProfile(account.platform)?.contentTypes.includes('text')) {
-              issue('PLATFORM_OUTPUT_UNSUPPORTED', 'execution.expectedOutputs', '平台不接受纯文本内容包',
-                '提交符合平台媒体能力的交付，或将任务规划为不发布的文档。')
-            }
-            if (!outputs.some(({ required }) => required) ||
-                outputs.some(({ key }) => !/^[a-zA-Z0-9_-]+$/.test(key))) {
-              issue('OUTPUT_COMBINATION_UNSUPPORTED', 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
-                '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
-            } else if (dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly') {
-              const [supported] = videoExecution(dispatch.executorId).expectedOutputs
-              const [output] = outputs
-              if (outputs.length !== 1 || output.kind !== supported.kind || output.key !== supported.key) {
-                issue('OUTPUT_COMBINATION_UNSUPPORTED', 'execution.expectedOutputs', '应用专用执行器的固定交付契约',
-                  `仅声明输出 ${supported.key}，类型为 ${supported.kind}。`)
-              }
-            }
-          }
-
-          if (execution.inputArtifactIds.length > 0 &&
-              !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
-            issue('INPUTS_UNSUPPORTED_BY_EXECUTOR', 'execution.inputArtifactIds',
-              '只有 generic_agent 和 video_assembly 执行器接受声明输入',
-              '移除 inputArtifactIds，或改用 generic_agent 执行器。')
-          }
-          // FIX-01.2/01.4: 规划阶段即用与执行器同一套 preflight 校验验收状态、类型、可读性、
-          // 重复与 12 文件 / 64 KiB（workspace 模式另有预算）上限，附可修复的 remediation。
-          const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
-          for (const inputIssue of inputPreflight.issues) {
-            issue(
-              inputIssue.code,
-              'execution.inputArtifactIds',
-              inputIssue.reason,
-              inputIssue.remediation ?? '仅引用当前项目中已验收的文本类产物，并遵守输入数量与大小上限。'
-            )
-          }
-          if (execution.expectedOutputs.length > 1 &&
-              new Set(execution.expectedOutputs.map(({ key }) => key)).size !== execution.expectedOutputs.length) {
-            issue('OUTPUT_KEY_DUPLICATE', 'execution.expectedOutputs', '输出键重复', '为各输出使用不同的 key。')
-          }
-        }
-      }
-
       const humanConfirmNote =
         rawItem.humanConfirmNote ??
         (isPublishTask
           ? '首版不自动操作平台发布：需通过发布审批后由运营人工发布并登记平台内容 ID。'
           : null)
-
       sanitizedItems.push({
-        key,
-        title: rawItem.title.trim(),
+        ...validated.item,
         deliverable: rawItem.deliverable.trim(),
         description: rawItem.description.trim(),
-        taskType: rawItem.taskType,
-        agentRole,
-        accountTrackId: account?.id ?? null,
-        accountName: account?.name ?? null,
-        accountStage: account?.stage ?? null,
-        skuId: sku?.id ?? null,
-        skuCode: sku?.code ?? null,
-        skills: resolvedSkills,
-        estimatedCostUsd: Math.round(Math.max(0, rawItem.estimatedCostUsd) * 100) / 100,
-        requiresHumanConfirm: rawItem.requiresHumanConfirm,
         humanConfirmNote,
         dependsOnKey: rawItem.dependsOnKey?.trim() || null,
-        executorSupported: isExecutorSupported(agentRole),
-        ...(execution ? { execution } : {})
+        executorSupported: isExecutorSupported(validated.item.agentRole)
       })
     }
 
@@ -1486,7 +1254,7 @@ export async function previewPlanWithRuntime(
 
     if (plannedItems.length === 0) {
       throw new PlanProposalError([{
-        code: 'EMPTY_PLAN', severity: 'block', field: 'items',
+        code: 'EMPTY_PLAN', severity: 'block', retryable: false, field: 'items',
         reason: 'Agent 未提供任何任务', resolution: '提交至少一个可核验的任务。'
       }])
     }
@@ -1598,7 +1366,8 @@ export async function previewPlanWithRuntime(
               `Codex 原生工具隔离探测失败${probeResult.tools.length > 0 ? `：${probeResult.tools.join('、')}` : ''}`
             throw new PlanProposalError([{
               code: 'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
-              severity: 'block',
+              // 用户升级 Codex 或清理自定义工具后，同一份提案原样重试即可通过
+              severity: 'block', retryable: true,
               field: 'execution.runtimeMode',
               taskKey: workspaceItems[0].key,
               reason,
@@ -1679,81 +1448,25 @@ export async function previewPlanWithRuntime(
   throw new Error('Agent 未能提供可用计划')
 }
 
-function browserOriginsInRequest(text: string): Set<string> {
-  const origins = new Set<string>()
-  for (const [candidate] of text.matchAll(/https?:\/\/[^\s<>"'\x60，。；！？、）】]+/gi)) {
-    const origin = normalizeBrowserOrigin(candidate.replace(/[),.;!?\]]+$/, ''))
-    if (origin) origins.add(origin)
+/**
+ * 确认阶段被拦截任务的说明：按账号当前状态如实说明拦截原因，沿用既有的告知口径，
+ * 让用户知道确认时按最新账号阶段做了哪些调整。
+ */
+function confirmSkipReason(item: PlanPreviewItem, current: AccountTrack | null): string {
+  if (!current) return `已跳过任务「${item.title}」：目标账号已不存在。`
+  if (current.stage === 'setup' || current.stage === 'paused') {
+    return `账号「${current.name}」当前处于 ${current.stage} 阶段，已拦截任务「${item.title}」。`
   }
-  return origins
-}
-
-/** Check execution against current host state before preview or task creation. */
-export function assertPlanTaskExecution(
-  store: AdeStore,
-  projectId: string,
-  item: PlanPreviewItem,
-  execution: TaskExecution,
-  prompt: string
-): void {
-  if ((item.taskType === 'publish' || CHANNEL_ROLES.has(item.agentRole)) && execution.mode !== 'human') {
-    throw new PlanInputError('HUMAN_CHANNEL_REQUIRED', `任务「${item.title}」需要人工执行`)
+  if (item.skuId && current.stage === 'warmup') {
+    return item.taskType === 'publish'
+      ? `账号「${current.name}」处于 warmup 阶段（禁止挂车），已拦截挂车发布任务「${item.title}」。`
+      : `账号「${current.name}」处于 warmup 阶段，任务「${item.title}」的商品绑定需要重新规划。`
   }
-  // FIX-03.6: 确认前重新跑执行契约分类，blocked（保留输出键/零输出/预算超额等）
-  // 不能因为 executionRuntimeGapReason 对 blocked 返回 null 而漏过。
-  const dispatch = classifyExecution({ execution, executionContractError: null, agentRole: item.agentRole })
-  if (dispatch.kind === 'blocked') {
-    throw new PlanInputError(
-      'EXECUTION_UNSUPPORTED',
-      `任务「${item.title}」的执行契约无效：${dispatch.reason}`
-    )
+  if (item.taskType === 'publish' &&
+      (!current.capabilities.canPublish || !getPlatformProfile(current.platform)?.opened)) {
+    return `账号「${current.name}」未开放发布，已拦截任务「${item.title}」。`
   }
-  if (execution.browserResearch) {
-    const userOrigins = browserOriginsInRequest(prompt)
-    for (const origin of execution.browserResearch.allowedOrigins) {
-      if (!userOrigins.has(origin)) {
-        throw new PlanInputError(
-          'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
-          `任务「${item.title}」的浏览器研究来源 ${origin} 未在用户需求中出现；确认前不能新增授权来源`
-        )
-      }
-    }
-  }
-  if (execution.inputArtifactIds.length > 0 &&
-      !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
-    throw new PlanInputError(
-      'INPUTS_UNSUPPORTED_BY_EXECUTOR',
-      `任务「${item.title}」的执行器 ${execution.executorId ?? execution.mode} 不支持 inputArtifactIds，请重新规划`
-    )
-  }
-  for (const artifactId of execution.inputArtifactIds) {
-    const asset = store.getAsset(artifactId)
-    if (!asset || !isAcceptedArtifact(store, projectId, asset)) {
-      const rejection = asset
-        ? acceptedArtifactRejectionReason(store, projectId, asset) ?? 'INPUT_NOT_ACCEPTED'
-        : 'missing'
-      throw new PlanInputError(
-        'INPUT_NOT_ACCEPTED',
-        `任务「${item.title}」的输入产物 ${artifactId} 不是已验收输入（${rejection}），请重新规划`
-      )
-    }
-  }
-  const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
-  if (inputPreflight.issues.length > 0) {
-    const first = inputPreflight.issues[0]
-    throw new PlanInputError(
-      first.code,
-      `${first.reason}${first.remediation ? `；${first.remediation}` : ''}`
-    )
-  }
-  // FIX-04.4: 对每个执行契约无条件重新计算 Runtime gap（不再只查 pinned/workspace）；
-  // 预览后角色绑定变成 local_builtin/cli_mmx 时静态确认即拒绝，避免创建必然失败的任务。
-  const binding = store.getRuntimeBinding(item.agentRole, projectId)
-  const gap = executionRuntimeGapReason(
-    { execution, executionContractError: null, agentRole: item.agentRole },
-    binding.runtimeId
-  )
-  if (gap) throw new Error(gap)
+  return `账号「${current.name}」当前未开放这项任务所需的能力，已拦截任务「${item.title}」。`
 }
 
 export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPlanResult {
@@ -1827,26 +1540,40 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     }
   }
 
-  for (const item of candidateItems) {
-    if (item.accountTrackId) {
-      const account = store.getAccountTrack(item.accountTrackId)
-      if (account && account.projectId !== input.projectId) {
-        throw new Error(`任务「${item.title}」的账号不属于当前项目，计划已拒绝`)
-      }
-    }
-    if (item.skuId) {
-      const sku = store.getSku(item.skuId)
-      if (sku && sku.projectId !== input.projectId) {
-        throw new Error(`任务「${item.title}」的 SKU 不属于当前项目，计划已拒绝`)
-      }
-    }
+  // 确认前重读当前状态，用与提案相同的规则逐项复核（INT-13）：账号与 SKU 归属、阶段与平台能力、
+  // 执行契约、浏览器来源授权、输入验收与 Runtime 绑定。历史预览没有显式契约时沿用角色兜底。
+  // 账号阶段或平台能力在预览后变化的任务被拦截并如实告警，其余照常创建；
+  // 别的问题整单拒绝，不留部分目标，也不创建必然失败的任务。
+  const confirmScope: PlanValidationScope = {
+    accountIds: null,
+    skuIds: null,
+    browserAuthorizationText: preview.prompt ?? ''
   }
-
+  const rejected: PlanIssue[] = []
+  const skippedIssues = new Map<string, PlanIssue[]>()
   for (const item of candidateItems) {
-    // Historical and manual previews may still need the original fallback.
-    const execution = item.execution ?? executionForPlanItem(item, ecommerceProject)
-    assertPlanTaskExecution(store, input.projectId, item, execution, preview.prompt ?? '')
+    const validated = validatePlanItem(
+      { store, projectId: input.projectId, stage: 'confirm', scope: confirmScope },
+      {
+        key: item.key,
+        title: item.title,
+        taskType: item.taskType,
+        agentRole: item.agentRole,
+        accountTrackId: item.accountTrackId,
+        skuId: item.skuId,
+        skills: item.skills,
+        estimatedCostUsd: item.estimatedCostUsd,
+        requiresHumanConfirm: item.requiresHumanConfirm,
+        // Historical and manual previews may still need the original fallback.
+        execution: item.execution ?? executionForPlanItem(item, ecommerceProject)
+      }
+    )
+    const blocking = validated.issues.filter((issue) => !CONFIRM_SKIPPABLE_ISSUE_CODES.has(issue.code))
+    const skippable = validated.issues.filter((issue) => CONFIRM_SKIPPABLE_ISSUE_CODES.has(issue.code))
+    rejected.push(...blocking)
+    if (blocking.length === 0 && skippable.length > 0) skippedIssues.set(item.key, skippable)
   }
+  if (rejected.length > 0) throw new PlanConfirmError(rejected)
 
   const targetSprintId =
     input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
@@ -1861,35 +1588,11 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
 
   const prepared = new Map<string, PreparedTask>()
   for (const item of candidateItems) {
-    let isWarmupMode = false
-    let skipReason: string | null = null
-
-    if (item.accountTrackId) {
-      const current = currentAccounts.get(item.accountTrackId) ?? null
-      if (!current) {
-        skipReason = `已跳过任务「${item.title}」：目标账号已不存在。`
-      } else if (current.stage === 'setup' || current.stage === 'paused') {
-        skipReason = `账号「${current.name}」当前处于 ${current.stage} 阶段，已拦截任务「${item.title}」。`
-      } else {
-        isWarmupMode = current.stage === 'warmup'
-        if (item.skuId && isWarmupMode) {
-          skipReason = item.taskType === 'publish'
-            ? `账号「${current.name}」处于 warmup 阶段（禁止挂车），已拦截挂车发布任务「${item.title}」。`
-            : `账号「${current.name}」处于 warmup 阶段，任务「${item.title}」的商品绑定需要重新规划。`
-        } else if (item.taskType === 'publish' &&
-                   (!current.capabilities.canPublish || !getPlatformProfile(current.platform)?.opened)) {
-          skipReason = `账号「${current.name}」未开放发布，已拦截任务「${item.title}」。`
-        } else if (item.skuId && item.taskType === 'publish' &&
-                   (!current.capabilities.canAttachProduct || !getPlatformProfile(current.platform)?.supportsProductAttachment)) {
-          skipReason = `账号「${current.name}」未开放商品绑定，已拦截发布任务「${item.title}」。`
-        }
-      }
-    }
-
+    const current = item.accountTrackId ? currentAccounts.get(item.accountTrackId) ?? null : null
     prepared.set(item.key, {
       item,
-      skipReason,
-      isWarmupMode
+      skipReason: skippedIssues.has(item.key) ? confirmSkipReason(item, current) : null,
+      isWarmupMode: current?.stage === 'warmup'
     })
   }
 

@@ -41,14 +41,21 @@ import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from '.
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { getManagerSettings } from '../db/manager-policy'
 import {
+  claimManagerEvents,
+  completeManagerEvents,
+  DEFAULT_MANAGER_EVENT_LEASE_MS,
   enqueueManagerEvent,
-  markManagerEventsProcessed,
-  markManagerEventsProcessing,
-  resetManagerEventsToPending
+  retryManagerEvent,
+  type ManagerEventRecovery
 } from '../db/manager-events'
 import {
+  commitFailedManagerTurn,
   createManagerEventDispatcher,
+  holdManagerEventLeases,
   ManagerTurnGate,
+  managerTurnOutcome,
+  recoverManagerEvents as recoverExpiredEventLeases,
+  thrownManagerTurnOutcome,
   type ManagerEventDrainResult
 } from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
@@ -202,7 +209,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   const managerEventDispatcher = createManagerEventDispatcher({
     store,
     gate: managerTurnGate,
-    runTurn: async ({ projectId: targetProjectId, text: eventText }) => {
+    runTurn: async ({ projectId: targetProjectId, text: eventText, events, turnId }) => {
       const binding = store.getRuntimeBinding('coordinator', targetProjectId)
       if (!isBrainCliRuntime(binding.runtimeId)) {
         throw new Error('Manager 事件唤醒需要可用的主 Agent 绑定')
@@ -212,14 +219,35 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         dataDir,
         skillsDir: options.skillsDir,
         cliRunnerOverride: options.cliRunnerOverride,
+        // Manager 的计划提案与补丁和 Coordinator 用同一份技能范围校验（INT-13）
+        getSkills: options.getSkills,
         startWorkflow,
         resetTaskFailures: (taskId) => {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
         }
       })
-      return runner.run({ projectId: targetProjectId, text: eventText, binding, trigger: 'event' })
+      return runner.run({ projectId: targetProjectId, text: eventText, binding, trigger: 'event', turnId })
     }
   })
+
+  /**
+   * 启动与定时检查过期租约（INT-15）：进程在处理 Manager 事件时退出，这些事件不会再有人提交。
+   * 按与失败相同的规则排定重试或转为人工阻塞，并留下审计与待办卡片。
+   */
+  function recoverManagerEvents(nowMs?: number): ManagerEventRecovery[] {
+    try {
+      return recoverExpiredEventLeases(store, { nowMs })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error(`[manager] 恢复过期的事件租约失败：${msg}`)
+      return []
+    }
+  }
+
+  /** 人工恢复：把一条被阻塞的 Manager 事件放回待处理并立即允许领取。 */
+  function retryBlockedManagerEvent(projectId: string, eventId: string): boolean {
+    return retryManagerEvent(store, projectId, eventId) !== null
+  }
 
   async function processManagerEvents(
     projectId: string,
@@ -237,6 +265,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   async function processManagerEventsForAllProjects(): Promise<
     Array<{ projectId: string; result: ManagerEventDrainResult }>
   > {
+    // 先恢复过期的处理租约，再按项目处理到期事件（INT-15）
+    recoverManagerEvents()
     const results: Array<{ projectId: string; result: ManagerEventDrainResult }> = []
     for (const project of store.listProjects()) {
       if (!getManagerSettings(store, project.id).enabled) continue
@@ -416,28 +446,42 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         occurredAt: userMessage.createdAt,
         stateVersion: 0
       }, { text })
-      markManagerEventsProcessing(store, projectId, [eventId], turnId)
+      // 与后台事件同一套领取与完成判定（INT-15）：带上租约，处理中退出后由启动检查恢复
+      const [claim] = claimManagerEvents(store, projectId, [eventId], turnId)
+      if (!claim) {
+        created.push(appendBotText(store, projectId, '这条消息已在处理中，请稍候。'))
+        return created
+      }
       try {
         const runner = createManagerTurnRunner({
           store,
           dataDir,
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
+          getSkills: options.getSkills,
           startWorkflow,
           resetTaskFailures: (taskId) => {
             ensureWorkflow(projectId).failureCounts.delete(taskId)
           }
         })
         // 与事件唤醒共用同项目闸门：同一项目同一时刻只有一个 Manager 回合。
+        // 回合期间持有租约并续期，跑得比默认租约久也不会被定时检查当成过期收回。
         const { message, result } = await managerTurnGate.run(projectId, () =>
-          runner.run({ projectId, text, binding })
+          holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () =>
+            runner.run({ projectId, text, binding, turnId })
+          )
         )
-        if (result.error) resetManagerEventsToPending(store, projectId, [eventId])
-        else markManagerEventsProcessed(store, projectId, [eventId], new Date().toISOString())
+        const outcome = managerTurnOutcome(result)
+        if (outcome.kind === 'completed') {
+          completeManagerEvents(store, projectId, [claim])
+        } else {
+          commitFailedManagerTurn(store, projectId, [claim], outcome, { turnId })
+        }
         created.push(message)
         return created
       } catch (err) {
-        resetManagerEventsToPending(store, projectId, [eventId])
+        // 回合抛出（运行时未绑定、CLI 启动失败等）：按原因分类记入事件，之后由事件检查重试或交人工
+        commitFailedManagerTurn(store, projectId, [claim], thrownManagerTurnOutcome(err), { turnId })
         throw err
       }
     }
@@ -605,6 +649,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     runDueChecksForAllProjects,
     processManagerEvents,
     processManagerEventsForAllProjects,
+    /** 启动与定时调用：恢复过期的 Manager 事件租约（INT-15） */
+    recoverManagerEvents,
+    /** 人工恢复一条被阻塞的 Manager 事件；不是 needs_manual 时返回 false */
+    retryBlockedManagerEvent,
     planGoal,
     planFromConfirmedRetrospectives
   }

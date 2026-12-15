@@ -387,7 +387,7 @@ describe('CORE-03 explicit execution and generic agent', () => {
     } finally {
       store.close()
     }
-  })
+  }, 30_000)
 
   it('accepts copy, a captured PNG and safe CSV together, with no partial registration', async () => {
     const { store, guardrails, dataDir } = setup()

@@ -1,40 +1,55 @@
 import type {
   AgentRole,
   Asset,
-  ExecutorId,
-  OutputKind,
-  OutputSpec,
   PlanPreviewItem,
   RuntimeProviderId,
   Task,
-  TaskExecution,
   TaskType
 } from './contracts'
+import {
+  DEFAULT_MAX_ACTIONS_PER_TURN,
+  DEFAULT_MAX_TOOL_ACTIONS,
+  DEFAULT_MAX_TOOL_TURNS,
+  EXECUTOR_IDS,
+  MAX_ACTIONS_PER_TURN,
+  MAX_MAX_TOOL_TURNS,
+  MAX_TOOL_ACTIONS,
+  MAX_VIDEO_ASSEMBLY_INPUTS,
+  MIN_MAX_TOOL_TURNS,
+  OUTPUT_KEY_MAX_LENGTH,
+  OUTPUT_KINDS,
+  RUNTIME_PROVIDER_IDS,
+  PROPOSED_EXECUTION_SHAPE,
+  parseContractObject,
+  type ContractIssue,
+  type ExecutorId,
+  type OutputKind,
+  type OutputSpec,
+  type TaskExecution
+} from './execution-contract'
 import { normalizeResearchOrigins } from './browser-harness'
 
-export const EXECUTOR_IDS: ReadonlySet<ExecutorId> = new Set([
-  'generic_agent',
-  'video_research',
-  'video_replication',
-  'video_assembly',
-  'video_compliance'
-])
+// 取值与上限只在 execution-contract.ts 声明一次；这里转出给既有调用方。
+export {
+  DEFAULT_MAX_ACTIONS_PER_TURN,
+  DEFAULT_MAX_TOOL_ACTIONS,
+  DEFAULT_MAX_TOOL_TURNS,
+  MAX_ACTIONS_PER_TURN,
+  MAX_MAX_TOOL_TURNS,
+  MAX_TOOL_ACTIONS,
+  MAX_VIDEO_ASSEMBLY_INPUTS,
+  MIN_MAX_TOOL_TURNS,
+  OUTPUT_KEY_MAX_LENGTH
+}
+
+/** 已登记执行器 ID，顺序即 plannerExecutionCapabilities 的展示顺序。 */
+export { EXECUTOR_IDS }
+
+const EXECUTOR_ID_SET: ReadonlySet<string> = new Set(EXECUTOR_IDS)
+const RUNTIME_ID_SET: ReadonlySet<string> = new Set(RUNTIME_PROVIDER_IDS)
+const OUTPUT_KIND_SET: ReadonlySet<string> = new Set(OUTPUT_KINDS)
 
 export const VIDEO_ASSEMBLY_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set(['raw_footage', 'generated_video'])
-export const MAX_VIDEO_ASSEMBLY_INPUTS = 8
-
-const RUNTIME_IDS = new Set<RuntimeProviderId>([
-  'cli_agy', 'cli_codex', 'cli_claude', 'cli_gemini', 'cli_dsh', 'cli_mcode', 'cli_zcode', 'cli_mmx', 'local_builtin'
-])
-
-const OUTPUT_KINDS = new Set<OutputKind>([
-  'document',
-  'text',
-  'image',
-  'video',
-  'structured_data',
-  'content_package'
-])
 
 export type GenericOutputKind = Extract<OutputKind, 'document' | 'text' | 'content_package' | 'structured_data' | 'image'>
 
@@ -44,7 +59,6 @@ export function isGenericOutputKind(kind: OutputKind): kind is GenericOutputKind
   return GENERIC_OUTPUT_KINDS.has(kind)
 }
 
-export const OUTPUT_KEY_MAX_LENGTH = 64
 export const OUTPUT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const RESERVED_OUTPUT_KEYS = new Set(['schema', 'output', 'stage', '.host'])
 const WINDOWS_RESERVED_OUTPUT_KEYS = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/
@@ -66,14 +80,6 @@ export function outputKeyRejectionReason(key: string): string | null {
   }
   return null
 }
-
-export const DEFAULT_MAX_TOOL_TURNS = 8
-export const MIN_MAX_TOOL_TURNS = 1
-export const MAX_MAX_TOOL_TURNS = 32
-export const DEFAULT_MAX_ACTIONS_PER_TURN = 8
-export const MAX_ACTIONS_PER_TURN = 32
-export const DEFAULT_MAX_TOOL_ACTIONS = DEFAULT_MAX_TOOL_TURNS * DEFAULT_MAX_ACTIONS_PER_TURN
-export const MAX_TOOL_ACTIONS = MAX_MAX_TOOL_TURNS * MAX_ACTIONS_PER_TURN
 
 /**
  * Local contract extension until contracts.ts owns these fields. Stored
@@ -198,7 +204,8 @@ export function workspaceRuntimeGapReason(runtimeId: RuntimeProviderId | string)
   return null
 }
 
-const CHANNEL_ROLES = new Set<AgentRole>([
+/** 对外发布由人工完成的渠道角色；发布任务与渠道角色任务只能走 human。 */
+export const CHANNEL_ROLES: ReadonlySet<AgentRole> = new Set([
   'channel_tiktok',
   'channel_youtube',
   'channel_x',
@@ -340,7 +347,7 @@ function parseOutput(value: unknown): OutputSpec | null {
   if (!value || typeof value !== 'object') return null
   const raw = value as Record<string, unknown>
   if (typeof raw.key !== 'string' || !raw.key.trim()) return null
-  if (typeof raw.kind !== 'string' || !OUTPUT_KINDS.has(raw.kind as OutputKind)) return null
+  if (typeof raw.kind !== 'string' || !OUTPUT_KIND_SET.has(raw.kind)) return null
   const criteria = raw.acceptanceCriteria == null ? [] : asStringArray(raw.acceptanceCriteria)
   if (!criteria || (raw.format != null && (raw.format !== 'csv' || raw.kind !== 'structured_data'))) return null
   return {
@@ -364,7 +371,7 @@ export function parseTaskExecution(
   }
   let executorId: ExecutorId | null = null
   if (record.executorId != null && record.executorId !== '') {
-    if (typeof record.executorId !== 'string' || !EXECUTOR_IDS.has(record.executorId as ExecutorId)) {
+    if (typeof record.executorId !== 'string' || !EXECUTOR_ID_SET.has(record.executorId)) {
       return {
         error: `没有匹配的执行能力：${String(record.executorId)}。不会改走视频复刻或带货。`
       }
@@ -400,7 +407,7 @@ export function parseTaskExecution(
     return { error: '执行契约的运行时绑定不是字符串，不会按角色改走其他业务' }
   }
   const runtimeId = record.runtimeId as RuntimeProviderId | undefined
-  if (runtimeId !== undefined && !RUNTIME_IDS.has(runtimeId)) {
+  if (runtimeId !== undefined && !RUNTIME_ID_SET.has(runtimeId)) {
     return { error: '执行契约指定了未知的 Runtime' }
   }
   const runtimeMode = record.runtimeMode
@@ -474,6 +481,100 @@ export function readStoredExecution(raw: unknown): {
     return { execution: null, executionContractError: result.error }
   }
   return { execution: result.execution, executionContractError: null }
+}
+
+// ==================== 模型提案的 execution（INT-12） ====================
+
+export interface ProposedExecutionHost {
+  /** 任务级技能；execution.skillIds 以它为准，模型在 execution 里写的会被替换。 */
+  readonly skillIds: readonly string[]
+}
+
+export type ProposedExecutionParseResult =
+  | { execution: TaskExecution; issues: [] }
+  | { error: string; issues: readonly ContractIssue[] }
+
+/** 把字段路径问题拼成一行可回喂给模型的说明；默认最多列 3 条，完整列表在 issues 里。 */
+export function describeContractIssues(issues: readonly ContractIssue[], limit = 3): string {
+  return issues
+    .slice(0, limit)
+    .map(({ path, reason }) => (path === '' ? reason : `${path}：${reason}`))
+    .join('；')
+}
+
+function limitIssueField(message: string): string {
+  for (const field of ['maxToolTurns', 'maxActionsPerTurn', 'maxActionsPerRun'] as const) {
+    if (message.includes(field)) return field
+  }
+  return 'maxActionsPerRun'
+}
+
+/**
+ * 模型提案里的 execution：先按权威形状严格解析（未知字段、缺字段、取值范围都按字段路径报错），
+ * 再由宿主规范化——运行时绑定与技能以宿主为准，浏览器来源只保留合法的公开 origin。
+ * 历史任务行的兼容读取走 parseTaskExecution；新提案一律用这里，否则字段级问题会被吞掉。
+ */
+export function parseProposedExecution(
+  raw: unknown,
+  host: ProposedExecutionHost
+): ProposedExecutionParseResult {
+  const issues = parseContractObject(raw, PROPOSED_EXECUTION_SHAPE)
+  if (issues.length > 0) return { error: describeContractIssues(issues), issues }
+
+  const record = raw as Record<string, unknown>
+  const expectedOutputs = (record.expectedOutputs as Record<string, unknown>[]).map(
+    (output): OutputSpec => ({
+      key: String(output.key).trim(),
+      kind: output.kind as OutputKind,
+      ...(output.format ? { format: output.format as OutputSpec['format'] } : {}),
+      required: output.required === true,
+      acceptanceCriteria: [...(output.acceptanceCriteria as string[])]
+    })
+  )
+
+  let browserResearch: TaskExecution['browserResearch']
+  if (record.browserResearch != null) {
+    const origins = (record.browserResearch as Record<string, unknown>).allowedOrigins as string[]
+    const normalized = normalizeResearchOrigins(origins)
+    if (normalized.rejected.length > 0 || normalized.origins.length === 0) {
+      const originIssues: ContractIssue[] = normalized.rejected.map((item) => ({
+        path: 'browserResearch.allowedOrigins',
+        reason: `${item.raw}（${item.reason}）`
+      }))
+      if (originIssues.length === 0) {
+        originIssues.push({
+          path: 'browserResearch.allowedOrigins',
+          reason: '浏览器研究契约至少需要一项明确允许的公开来源 origin'
+        })
+      }
+      return { error: `执行契约的浏览器研究来源不合法：${describeContractIssues(originIssues)}`, issues: originIssues }
+    }
+    browserResearch = { allowedOrigins: normalized.origins }
+  }
+
+  const execution: ExecutionWithWorkspaceLimits = {
+    mode: record.mode as TaskExecution['mode'],
+    executorId: (record.executorId ?? null) as ExecutorId | null,
+    runtimeBindingId: null,
+    ...(record.runtimeId ? { runtimeId: record.runtimeId as RuntimeProviderId } : {}),
+    ...(record.runtimeMode ? { runtimeMode: record.runtimeMode as TaskExecution['runtimeMode'] } : {}),
+    ...(record.maxToolTurns !== undefined ? { maxToolTurns: record.maxToolTurns as number } : {}),
+    ...(record.maxActionsPerTurn !== undefined
+      ? { maxActionsPerTurn: record.maxActionsPerTurn as number }
+      : {}),
+    ...(record.maxActionsPerRun !== undefined
+      ? { maxActionsPerRun: record.maxActionsPerRun as number }
+      : {}),
+    skillIds: [...host.skillIds],
+    inputArtifactIds: [...(record.inputArtifactIds as string[])],
+    expectedOutputs,
+    ...(browserResearch ? { browserResearch } : {})
+  }
+  const limitError = executionLimitContractError(execution)
+  if (limitError) {
+    return { error: limitError, issues: [{ path: limitIssueField(limitError), reason: limitError }] }
+  }
+  return { execution, issues: [] }
 }
 
 function humanReason(role: AgentRole): string {

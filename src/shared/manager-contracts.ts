@@ -57,7 +57,9 @@ export const MANAGER_ERROR_CODES = {
   GOAL_REF_UNRESOLVED: 'MANAGER_GOAL_REF_UNRESOLVED',
   PLAN_PATCH_REJECTED: 'MANAGER_PLAN_PATCH_REJECTED',
   BUDGET_EXHAUSTED: 'MANAGER_BUDGET_EXHAUSTED',
-  CAPABILITY_UNAVAILABLE: 'MANAGER_CAPABILITY_UNAVAILABLE'
+  CAPABILITY_UNAVAILABLE: 'MANAGER_CAPABILITY_UNAVAILABLE',
+  /** 费用门禁拒绝发起调用：计费方式待确认、授权被撤销、上限为零或不足（INT-16） */
+  COST_NOT_AUTHORIZED: 'MANAGER_COST_NOT_AUTHORIZED'
 } as const
 
 export type ManagerErrorCode = (typeof MANAGER_ERROR_CODES)[keyof typeof MANAGER_ERROR_CODES]
@@ -134,11 +136,29 @@ export interface ManagerActionEnvelope extends ManagerActionProposal {
 
 export type ManagerActionStatus = 'applied' | 'approval_required' | 'rejected' | 'conflict'
 
+/**
+ * 宿主校验拒绝一个提案类动作时的字段级问题（INT-13）：
+ * 错误码、任务键、字段路径、原因、修复建议，以及补资源或补授权后原样重试能否通过。
+ */
+export interface ManagerActionIssue {
+  code: string
+  /** 字段路径，例如 execution.executorId、accountTrackId */
+  field: string
+  taskKey?: string
+  reason: string
+  /** 给模型或用户的修复建议 */
+  resolution: string
+  /** 补资源或补授权后，同一份提案原样重试是否可能通过 */
+  retryable: boolean
+}
+
 /** 宿主回执：Manager 必须据此知道决策是否真正生效 */
 export interface ManagerActionReceipt {
   actionId: string
   status: ManagerActionStatus
   reason?: string
+  /** 因宿主校验被拒绝时的字段级问题；其余情况省略 */
+  issues?: ManagerActionIssue[]
 }
 
 /** 只读查询可调用的工具（宿主执行；与有副作用的 ManagerAction 分开） */
@@ -310,6 +330,10 @@ export interface ManagerTurnBudget {
   maxModelCalls: number
   maxToolActions: number
   maxWallClockMs: number
+  /**
+   * 本回合的费用上限（USD）：已知的实际费用加上已预占的单次上限。0 表示不按费用限制。
+   * 实际费用未知时只按预占金额判断，不把未知当成零。
+   */
   maxCostUsd: number
 }
 
@@ -325,6 +349,8 @@ export interface ManagerBudgetState {
   toolActions: number
   /** null 表示费用未知：禁止按 0 处理，也不得参与「预算已用完」的判断 */
   costUsd: number | null
+  /** 本回合按量付费调用已经预占的额度合计（USD）；旧的状态对象没有这一项，按 0 处理 */
+  reservedCostUsd?: number
   startedAtMs: number
 }
 
@@ -339,9 +365,10 @@ export function budgetStopReason(
   if (state.modelCalls >= budget.maxModelCalls) return 'model_calls'
   if (state.toolActions >= budget.maxToolActions) return 'tool_actions'
   if (nowMs - state.startedAtMs >= budget.maxWallClockMs) return 'wall_clock'
-  // 费用未知时不做「已用完」判断，避免把未知当成零或当成已花完
-  if (state.costUsd !== null && budget.maxCostUsd > 0 && state.costUsd >= budget.maxCostUsd) {
-    return 'cost'
+  if (budget.maxCostUsd > 0) {
+    // 费用未知时不按实际费用判断，避免把未知当成零或当成已花完；预占的额度是确定的，照常计入
+    const known = (state.costUsd ?? 0) + (state.reservedCostUsd ?? 0)
+    if (known >= budget.maxCostUsd) return 'cost'
   }
   return null
 }

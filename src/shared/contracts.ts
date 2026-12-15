@@ -1,4 +1,5 @@
 import type { GoalRef, ManagerKeyResultProposal, ObjectiveProposal } from './manager-contracts'
+import type { CostSource } from './cost-authorization'
 import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
@@ -54,13 +55,8 @@ export interface PlatformProfile {
   opened: boolean
 }
 
-export type AccountStage =
-  | 'setup'
-  | 'warmup'
-  | 'limited'
-  | 'selling'
-  | 'scaling'
-  | 'paused'
+export const ACCOUNT_STAGES = ['setup', 'warmup', 'limited', 'selling', 'scaling', 'paused'] as const
+export type AccountStage = (typeof ACCOUNT_STAGES)[number]
 
 export type SkuTier = 'S' | 'A' | 'B'
 
@@ -73,16 +69,18 @@ export type TaskStatus =
   | 'failed'
   | 'cancelled'
 
-export type AgentRole =
-  | 'coordinator'
-  | 'research'
-  | 'creative'
-  | 'compliance'
-  | 'channel_tiktok'
-  | 'channel_youtube'
-  | 'channel_x'
-  | 'channel_xiaohongshu'
-  | 'growth_analyst'
+export const AGENT_ROLES = [
+  'coordinator',
+  'research',
+  'creative',
+  'compliance',
+  'channel_tiktok',
+  'channel_youtube',
+  'channel_x',
+  'channel_xiaohongshu',
+  'growth_analyst'
+] as const
+export type AgentRole = (typeof AGENT_ROLES)[number]
 
 export type ToolRiskLevel = 'read' | 'write' | 'publish' | 'spend'
 
@@ -95,60 +93,29 @@ export type ApprovalKind =
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated'
 
-export type TaskType = 'content' | 'publish' | 'research' | 'compliance' | 'general'
+export const TASK_TYPES = ['content', 'publish', 'research', 'compliance', 'general'] as const
+export type TaskType = (typeof TASK_TYPES)[number]
 
 /**
  * How a task is carried out. Role stays a responsibility and a runtime binding.
  * New tasks store this explicitly. Null on a task means a historical row that
  * still follows the old role path.
+ * 执行契约的取值与形状统一声明在 execution-contract.ts（INT-12），这里只转出类型。
  */
-export type ExecutionMode = 'agent' | 'builtin' | 'human'
+export type {
+  ExecutionMode,
+  ExecutorId,
+  OutputFormat,
+  OutputKind,
+  OutputSpec,
+  RuntimeMode,
+  RuntimeProviderId,
+  TaskExecution
+} from './execution-contract'
+import type { RuntimeProviderId, TaskExecution } from './execution-contract'
 
-export type ExecutorId =
-  | 'generic_agent'
-  | 'video_research'
-  | 'video_replication'
-  | 'video_assembly'
-  | 'video_compliance'
-
-export type OutputKind =
-  | 'document'
-  | 'text'
-  | 'image'
-  | 'video'
-  | 'structured_data'
-  | 'content_package'
-
-export interface OutputSpec {
-  key: string
-  kind: OutputKind
-  format?: 'csv'
-  required: boolean
-  acceptanceCriteria: string[]
-}
-
-export interface TaskExecution {
-  mode: ExecutionMode
-  executorId: ExecutorId | null
-  runtimeBindingId: string | null
-  /** When specified, execution requires this provider in the current role binding. */
-  runtimeId?: RuntimeProviderId
-  runtimeMode?: 'inference' | 'workspace'
-  /** Optional workspace tool budget, validated by the host contract. */
-  maxToolTurns?: number
-  maxActionsPerTurn?: number
-  maxActionsPerRun?: number
-  skillIds: string[]
-  inputArtifactIds: string[]
-  expectedOutputs: OutputSpec[]
-  /**
-   * Host-validated origins for the read-only anonymous browser research tools.
-   * Only generic_agent + runtimeMode=workspace accepts this field (see classifyExecution).
-   */
-  browserResearch?: { allowedOrigins: string[] }
-}
-
-export type TaskPriority = 'P0' | 'P1' | 'P2'
+export const TASK_PRIORITIES = ['P0', 'P1', 'P2'] as const
+export type TaskPriority = (typeof TASK_PRIORITIES)[number]
 
 export type SprintStatus = 'active' | 'closed'
 
@@ -161,17 +128,6 @@ export type AssetVerificationStatus =
   | 'pending_verification'
   | 'missing_source'
   | 'unplayable'
-
-export type RuntimeProviderId =
-  | 'cli_agy'
-  | 'cli_codex'
-  | 'cli_claude'
-  | 'cli_gemini'
-  | 'cli_dsh'
-  | 'cli_mcode'
-  | 'cli_zcode'
-  | 'cli_mmx'
-  | 'local_builtin'
 
 export interface RuntimeInfo {
   id: RuntimeProviderId
@@ -1074,6 +1030,8 @@ export interface ProductionReservation {
   updatedAt: string
   /** 已绑定 receipt 的金额摘要（待对账时 amountUsd 为空） */
   receipt: ProductionReservationReceipt | null
+  /** 这笔预占对应的自动化授权（INT-16）；Worker 的工具预占为 null */
+  authorizationId?: string | null
 }
 
 export interface ProductionReservationFilter {
@@ -1099,7 +1057,8 @@ export interface ActualCostInput {
   model?: string
   category: ActualCostCategory
   occurredAt: string
-  source: 'manual' | 'csv'
+  /** automation：宿主在自动化调用（Manager 模型调用等）前自动登记 */
+  source: 'manual' | 'csv' | 'automation'
   evidenceRef: string
   reservationId?: string
   amount: number | null
@@ -1108,6 +1067,9 @@ export interface ActualCostInput {
   amountUsd?: number
   minutes?: number
   reason?: string
+  /** 自动化凭证的费用来源与授权 ID（INT-16）；人工与 CSV 登记不带 */
+  costSource?: CostSource
+  authorizationId?: string
 }
 
 export interface ProductionBudgetInput {
@@ -1134,6 +1096,10 @@ export interface CostEntry {
   reservationId?: string
   reservedCostUsd?: number
   reconciliationStatus?: 'pending' | 'reconciled'
+  /** 自动化凭证的费用来源（按量付费 / 订阅 / 免费）；人工登记与旧数据为 null */
+  costSource?: CostSource | null
+  /** 产生这笔费用的自动化授权；人工登记与旧数据为 null */
+  authorizationId?: string | null
   occurredAt: string
   minutes: number | null
   reason: string | null

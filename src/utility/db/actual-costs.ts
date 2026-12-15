@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { COST_SOURCES } from '../../shared/cost-authorization'
 import type {
   CostEntry,
   ProductionBudgetInput,
@@ -31,14 +32,17 @@ const receiptSchema = z.object({
   model: z.string().trim().max(120).optional(),
   category: z.enum(['production', 'advertising', 'human_time', 'income']),
   occurredAt: z.string().datetime({ offset: true }),
-  source: z.enum(['manual', 'csv']),
+  source: z.enum(['manual', 'csv', 'automation']),
   evidenceRef: z.string().trim().min(1).max(500),
   reservationId: z.string().trim().min(1).optional(),
   amount: z.number().finite().nonnegative().nullable(),
   currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
   amountUsd: z.number().finite().nonnegative().optional(),
   minutes: z.number().finite().positive().optional(),
-  reason: z.string().trim().max(500).optional()
+  reason: z.string().trim().max(500).optional(),
+  // 自动化调用的凭证带上费用来源与授权 ID（INT-16）；人工与 CSV 登记不带
+  costSource: z.enum(COST_SOURCES).optional(),
+  authorizationId: z.string().trim().min(1).max(200).optional()
 }).strict()
 
 interface ReservationRow {
@@ -610,11 +614,13 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       store.db.prepare(
         `INSERT INTO cost_entries (
           id, project_id, sku_id, account_track_id, task_id, run_id, provider, model, amount_usd, amount,
-          currency, category, source, evidence_ref, occurred_at, minutes, reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          currency, category, source, evidence_ref, occurred_at, minutes, reason, created_at,
+          cost_source, authorization_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(id, input.projectId, skuId, accountTrackId, taskId ?? null,
         runId ?? null, input.provider, input.model ?? '', amountUsd, input.amount, input.currency ?? null,
-        input.category, input.source, input.evidenceRef, occurredAt, input.minutes ?? null, input.reason ?? null, nowIso())
+        input.category, input.source, input.evidenceRef, occurredAt, input.minutes ?? null, input.reason ?? null, nowIso(),
+        input.costSource ?? null, input.authorizationId ?? null)
     }
     const reservationTransition = linkReservation()
     if (input.category === 'production' && amountUsd != null) {
@@ -673,10 +679,15 @@ export function setProductionBudget(store: AdeStore, raw: unknown): Project {
   })
 }
 
+/**
+ * 有没有须先对账的未知生产费用：本月金额未知的凭证，且没有挂在预占上（挂在预占上的由预占对账流程处理）。
+ * 订阅额度内的自动化调用无法分摊、永远是未知，不算作待对账，否则会一直挡住付费执行。
+ */
 export function hasUnreconciledProductionCost(store: AdeStore, projectId: string): boolean {
   return Boolean(store.db.prepare(
     `SELECT 1 FROM cost_entries entry WHERE project_id = ? AND category = 'production'
      AND amount_usd IS NULL AND COALESCE(occurred_at, created_at) LIKE ?
+     AND COALESCE(cost_source, '') <> 'subscription'
      AND NOT EXISTS (
        SELECT 1 FROM production_cost_reservations reservation WHERE reservation.receipt_id = entry.id
      ) LIMIT 1`

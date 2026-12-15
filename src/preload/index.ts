@@ -62,6 +62,11 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE, { reservationId, reason }),
     settleReservation: (reservationId, amountUsd, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
+    getCostAuthorization: (projectId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_GET, { projectId }),
+    confirmCostAuthorization: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_CONFIRM, input),
+    revokeCostAuthorization: (projectId, reason) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_REVOKE, { projectId, reason }),
     setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>

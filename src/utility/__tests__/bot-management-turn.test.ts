@@ -705,6 +705,7 @@ describe('回合错误与边界', () => {
       modelCalls: 0,
       toolActions: 0,
       costUsd: 0,
+      reservedCostUsd: 0,
       startedAtMs: expect.any(Number)
     })
   })
