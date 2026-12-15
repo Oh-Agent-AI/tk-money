@@ -1,26 +1,39 @@
-import type { Objective, OkrDraft } from '../../shared/contracts'
+import type { Objective, OkrDraft, OkrDraftKr } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { addDays, toDayStr } from './dates'
 
 // ==================== 草案落库（Bot 确认计划与 CEO 面板共用） ====================
 
+/** 带提案局部 key 的 KR 草案；key 仅用于确认时映射到真实 KR ID，不落库 */
+export type KeyedOkrDraftKr = OkrDraftKr & { key?: string }
+
+/** 目标与 KR 落库结果：keyResultIdByKey 保存提案 key → 真实 KR ID 的映射 */
+export interface ObjectiveCreationOutcome {
+  objective: Objective
+  keyResultIdByKey: Map<string, string>
+}
+
 /**
- * 用一份 OKR 草案创建目标与关键结果。
+ * 用一份 OKR 草案创建目标与关键结果，并保留提案内 KR key 到真实 ID 的映射。
  * 校验先行：任何一条 KR 不合格都不会留下半截周期。
+ *
+ * 已知边界（首版）：项目已有进行中的目标时拒绝创建新目标，不支持在活跃周期内新建目标。
+ * 该保护必须保留，避免同一项目同时存在两个 KPI 考核周期。
  */
-export function createObjectiveFromDraft(
+export function createObjectiveFromDraftWithMapping(
   store: AdeStore,
   projectId: string,
-  draft: OkrDraft,
+  draft: Omit<OkrDraft, 'keyResults'> & { keyResults: KeyedOkrDraftKr[] },
   source: Objective['source'],
   at: Date = new Date()
-): Objective {
+): ObjectiveCreationOutcome {
   const project = store.getProject(projectId)
   if (!project) {
     throw new Error(`项目不存在: ${projectId}`)
   }
   const active = store.getActiveObjective(projectId)
   if (active) {
+    // 已知边界：首版不支持在活跃周期内新建目标
     throw new Error(
       `已有进行中的周期「${active.title}」（${active.cycleStart} ~ ${active.cycleEnd}），请先结束当前周期再开启新周期`
     )
@@ -54,8 +67,9 @@ export function createObjectiveFromDraft(
     cycleEnd,
     source
   })
+  const keyResultIdByKey = new Map<string, string>()
   draft.keyResults.forEach((krDraft, index) => {
-    store.createKeyResult({
+    const created = store.createKeyResult({
       objectiveId: objective.id,
       projectId,
       title: krDraft.title.trim(),
@@ -68,6 +82,10 @@ export function createObjectiveFromDraft(
       weight: Number.isFinite(Number(krDraft.weight)) ? Number(krDraft.weight) : 1,
       sortOrder: index
     })
+    const proposalKey = krDraft.key?.trim()
+    if (proposalKey) {
+      keyResultIdByKey.set(proposalKey, created.id)
+    }
   })
 
   store.recordAudit({
@@ -79,5 +97,25 @@ export function createObjectiveFromDraft(
     reason: `创建周期目标「${objective.title}」（${cycleStart} ~ ${cycleEnd}），共 ${draft.keyResults.length} 条关键结果`,
     metadataJson: JSON.stringify({ objectiveId: objective.id, source, cycleDays })
   })
-  return objective
+  return { objective, keyResultIdByKey }
+}
+
+/**
+ * 用一份 OKR 草案创建目标与关键结果。
+ * 校验先行：任何一条 KR 不合格都不会留下半截周期。
+ */
+export function createObjectiveFromDraft(
+  store: AdeStore,
+  projectId: string,
+  draft: OkrDraft,
+  source: Objective['source'],
+  at: Date = new Date()
+): Objective {
+  return createObjectiveFromDraftWithMapping(
+    store,
+    projectId,
+    draft as Omit<OkrDraft, 'keyResults'> & { keyResults: KeyedOkrDraftKr[] },
+    source,
+    at
+  ).objective
 }

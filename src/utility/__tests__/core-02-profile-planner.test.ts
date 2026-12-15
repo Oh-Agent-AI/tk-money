@@ -343,6 +343,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
         plan: { ...fresh, okrDraft: draft },
         actions: [buildAction({ type: 'confirm_plan', label: '确认并开始执行', recommended: true })]
       })
+      let starts = 0
       const replied = await applyBotAction(
         {
           store,
@@ -351,14 +352,21 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
           runTask: async () => {
             throw new Error('不应派工')
           },
-          startWorkflow: () => undefined,
+          startWorkflow: () => {
+            starts += 1
+          },
           resetTaskFailures: () => undefined
         },
         { projectId: project.id, message, action: message.actions[0] }
       )
-      expect(store.listTasks(project.id).length).toBeGreaterThan(0)
+      // SPEC V1.1 §7.3：目标或数字未确认时，确认计划不得创建任务或派工。
+      expect(store.listTasks(project.id)).toHaveLength(0)
       expect(store.getActiveObjective(project.id)).toBeNull()
       expect(replied.some((entry) => entry.text.includes('不会填入 GMV'))).toBe(true)
+      expect(replied.some((entry) => entry.text.includes('没有创建任务'))).toBe(true)
+      expect(replied.some((entry) => entry.text.includes('没有派工'))).toBe(true)
+      expect(starts).toBe(0)
+      expect(store.getPlanConfirmation(fresh.previewToken)).toBeNull()
       expect(store.listTasks(project.id).every((task) => task.agentRole !== 'creative')).toBe(true)
       expect(store.listTasks(project.id).every((task) => !task.title.includes('带货'))).toBe(true)
     } finally {

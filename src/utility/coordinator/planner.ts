@@ -7,6 +7,7 @@ import type {
   AccountTrack,
   AgentRole,
   ConfirmPlanInput,
+  Objective,
   PlanPreview,
   PlanPreviewItem,
   PlanScope,
@@ -62,6 +63,13 @@ import {
   type StructuredCliResult
 } from '../runtime/cli-runner'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec } from '../tools/tool-registry'
+import { createObjectiveFromDraftWithMapping } from '../okr/objective-setup'
+import {
+  preparePlanObjective,
+  resolveGoalRefsForConfirmedTask
+} from './objective-proposal'
+import { PlanInputError } from './plan-errors'
+export { PlanInputError } from './plan-errors'
 import {
   type ConfirmedLesson,
   LearningProposalError,
@@ -81,6 +89,8 @@ export interface ConfirmPlanResult {
   createdTasks: Task[]
   deduplicated: boolean
   warnings: string[]
+  /** 本次确认事务内按联合提案新建的目标；未新建目标时不返回 */
+  createdObjective?: Objective
 }
 
 const RESEARCH_KEYWORD_RE = /竞品|爆款|拆解|对标|选品|teardown|benchmark/i
@@ -109,14 +119,6 @@ export class PlanPreconditionError extends Error {
   ) {
     super(`${code}: ${message}`)
     this.name = 'PlanPreconditionError'
-  }
-}
-
-/** 确认阶段拒绝输入契约时使用，message 与 code 都保留机器可读错误码。 */
-export class PlanInputError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(`${code}: ${message}`)
-    this.name = 'PlanInputError'
   }
 }
 
@@ -1650,6 +1652,13 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   const candidateItems = selectedSet
     ? preview.items.filter((item) => selectedSet.has(item.key))
     : preview.items
+  // 目标 / KR / 任务的联合提案：必须先在写入前完成引用校验；目标未确认直接拒绝确认。
+  const preparedObjective = preparePlanObjective({
+    store,
+    projectId: input.projectId,
+    preview,
+    items: candidateItems
+  })
 
   const warnings: string[] = []
   const currentAccounts = new Map<string, AccountTrack | null>()
@@ -1804,6 +1813,20 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   return withTransaction(store, () => {
     const createdByKey = new Map<string, Task>()
     const createdTasks: Task[] = []
+    let createdObjective: Objective | undefined
+    let keyResultIdByKey = new Map<string, string>()
+
+    // 确认事务顺序（SPEC V1.1 §7.3）：Objective → KR（key → 真实 ID）→ Task。
+    if (preparedObjective.draft) {
+      const outcome = createObjectiveFromDraftWithMapping(
+        store,
+        input.projectId,
+        preparedObjective.draft,
+        'bot_draft'
+      )
+      createdObjective = outcome.objective
+      keyResultIdByKey = outcome.keyResultIdByKey
+    }
 
     for (const key of createOrder) {
       const row = prepared.get(key)
@@ -1816,6 +1839,15 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       }
 
       const execution = row.item.execution ?? executionForPlanItem(row.item, ecommerceProject)
+      const contributesTo = resolveGoalRefsForConfirmedTask(
+        row.item.contributesTo,
+        keyResultIdByKey
+      )
+      const objectiveId = createdObjective
+        ? createdObjective.id
+        : contributesTo && contributesTo.length > 0
+          ? preparedObjective.activeObjectiveId
+          : undefined
       const created = store.createTask({
         projectId: input.projectId,
         accountTrackId: row.item.accountTrackId,
@@ -1827,10 +1859,14 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         deliverable: row.item.deliverable,
         description: row.item.description,
         assignee: row.item.agentRole,
+        priority: row.item.priority,
         acceptanceCriteria: planAcceptanceCriteria(row.item, execution, row.isWarmupMode),
         agentRole: row.item.agentRole,
         skills: row.item.skills,
         execution,
+        objectiveId,
+        contributesTo,
+        inputRefs: row.item.inputRefs,
         estimatedCostUsd: row.item.estimatedCostUsd
       })
 
@@ -1855,7 +1891,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       after: {
         previewToken: input.previewToken,
         taskIds: createdTasks.map((t) => t.id),
-        sprintId: targetSprintId
+        sprintId: targetSprintId,
+        objectiveId: createdObjective?.id ?? null
       },
       metadata: {
         previewToken: input.previewToken,
@@ -1864,6 +1901,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         learning: preview.learning,
         sprintId: targetSprintId,
         taskIds: createdTasks.map((t) => t.id),
+        objectiveId: createdObjective?.id ?? null,
+        objectiveTitle: createdObjective?.title ?? null,
         warnings,
         estimatedCostUsd: totalEstCost
       }
@@ -1872,7 +1911,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     return {
       createdTasks,
       deduplicated: false,
-      warnings
+      warnings,
+      ...(createdObjective ? { createdObjective } : {})
     }
   })
 }

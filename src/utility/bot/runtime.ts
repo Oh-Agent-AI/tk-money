@@ -112,7 +112,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   // 项目还没有进行中的目标时，把本周期 OKR 草案附在计划上；确认计划即生效。
   // 草案生成失败不能挡住计划本身：降级为不带草案的计划。
   function withOkrDraft(projectId: string, preview: PlanPreview): PlanPreview {
-    if (store.getActiveObjective(projectId)) {
+    // 联合提案已经自带目标与 KR；绝不能再叠加一份按模板生成的 OKR 草案。
+    if (preview.objectiveProposal || store.getActiveObjective(projectId)) {
       return preview
     }
     try {

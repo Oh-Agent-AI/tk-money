@@ -81,6 +81,19 @@ export async function applyBotAction(
         throw new Error('该消息不包含计划预览，无法确认执行')
       }
       const draft = message.plan?.okrDraft ?? null
+      // 目标或数字尚未确认：确认计划不得创建任务，更不得启动 Workflow 派工（SPEC V1.1 §7.3）。
+      // 联合提案的同一规则由 confirmPlan 内的 preparePlanObjective 校验，覆盖直接调用方。
+      if (draft?.needsConfirmation && !message.plan?.objectiveProposal) {
+        store.setBotPendingPlanToken(projectId, null)
+        return [
+          appendNeedsYou(store, projectId, {
+            text:
+              '目标或数字尚未确认：本次没有创建任务，也没有派工。' +
+              (draft.confirmationPrompt?.trim() ||
+                '请先确认目标和具体数字，再重新制定可执行计划。')
+          })
+        ]
+      }
       let confirmed: ReturnType<typeof confirmPlan>
       let objectiveTitle: string | null = null
       let objectiveKrCount = 0
@@ -90,11 +103,20 @@ export async function applyBotAction(
           if (result.deduplicated) {
             return { result, objectiveTitle: null as string | null, objectiveKrCount: 0 }
           }
+          // 联合提案的目标与 KR 已在 confirmPlan 的同一事务内创建，这里只读取用于回执。
+          if (result.createdObjective) {
+            return {
+              result,
+              objectiveTitle: result.createdObjective.title,
+              objectiveKrCount: store.listKeyResults(result.createdObjective.id).length
+            }
+          }
           // 需要新 OKR 时，目标和任务在同一事务里提交。任一步失败都不会留下任务或派工。
           if (
             draft &&
             draft.keyResults.length > 0 &&
             !draft.needsConfirmation &&
+            !message.plan?.objectiveProposal &&
             !store.getActiveObjective(projectId)
           ) {
             const objective = createObjectiveFromDraft(store, projectId, draft, 'bot_draft')
@@ -113,6 +135,13 @@ export async function applyBotAction(
         const errMsg = err instanceof Error ? err.message : String(err)
         store.setBotPendingPlanToken(projectId, null)
         const expired = errMsg.includes('计划预览不存在') || errMsg.includes('不匹配')
+        if (errMsg.startsWith('OBJECTIVE_CONFIRMATION_REQUIRED')) {
+          return [
+            appendNeedsYou(store, projectId, {
+              text: `${errMsg.replace(/^OBJECTIVE_CONFIRMATION_REQUIRED:\s*/, '')} 没有创建任务，也没有派工。`
+            })
+          ]
+        }
         return [
           appendNeedsYou(store, projectId, {
             text: expired

@@ -1,5 +1,6 @@
 import { Check, CircleAlert, ClipboardList, Loader2, Target, TriangleAlert } from 'lucide-react'
 import type { BotMessage, OkrDraft, PlanPreviewItem } from '@shared/contracts'
+import type { ManagerKeyResultProposal, ObjectiveProposal } from '@shared/manager-contracts'
 import { executionBadge } from '@shared/execution'
 import { ROLE_META } from '@renderer/components/task-card/meta'
 import { formatMetricValue } from '@renderer/components/okr/okr-helpers'
@@ -108,6 +109,12 @@ export function PlanMessageCard({
       </div>
 
       {plan.okrDraft && <PlanOkrDraft draft={plan.okrDraft} />}
+      {plan.objectiveProposal && (
+        <PlanJointObjective
+          proposal={plan.objectiveProposal}
+          keyResults={plan.keyResultProposals ?? []}
+        />
+      )}
 
       {issues.length > 0 && (
         <div className="space-y-1">
@@ -190,7 +197,7 @@ function PlanOkrDraft({ draft }: { draft: OkrDraft }) {
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-foreground">
           <Target className="w-3 h-3 text-info-fg" />
-          {draft.needsConfirmation ? '本周期目标（数字待确认，不会随计划锁定）' : '本周期目标（确认计划后锁定）'}
+          {draft.needsConfirmation ? '本周期目标（数字待确认，暂不能派工）' : '本周期目标（确认计划后锁定）'}
         </span>
         <span className="text-[10px] text-fg-muted">周期 {draft.cycleDays} 天</span>
       </div>
@@ -222,8 +229,58 @@ function PlanOkrDraft({ draft }: { draft: OkrDraft }) {
       </div>
       <div className="text-[10px] text-fg-muted">
         {draft.needsConfirmation
-          ? '确认计划只会创建任务，不会把未确认的数字锁成周期目标。'
+          ? '目标或数字尚未确认：确认计划不会创建任务，也不会派工。请先确认目标与具体数字。'
           : '周期开始后目标值与基线锁定，调整需要你批准并留痕。'}
+      </div>
+    </div>
+  )
+}
+
+/** 经营型 Manager 的目标 / KR / 任务联合提案：与计划一次确认。 */
+function PlanJointObjective({
+  proposal,
+  keyResults
+}: {
+  proposal: ObjectiveProposal
+  keyResults: ManagerKeyResultProposal[]
+}) {
+  return (
+    <div className="rounded-lg border border-border bg-surface px-3 py-2.5 space-y-1.5">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-foreground">
+          <Target className="w-3 h-3 text-info-fg" />
+          {proposal.needsConfirmation
+            ? '本周期目标提案（数字待确认，暂不能派工）'
+            : '本周期目标提案（确认计划后锁定）'}
+        </span>
+        <span className="text-[10px] text-fg-muted">周期 {proposal.cycleDays} 天</span>
+      </div>
+      <div className="text-xs font-semibold text-foreground leading-snug">{proposal.title}</div>
+      {proposal.confirmationPrompt && (
+        <div className="text-[11px] leading-relaxed text-warning-fg">{proposal.confirmationPrompt}</div>
+      )}
+      <div className="space-y-1">
+        {keyResults.map((kr) => (
+          <div key={kr.key} className="text-[11px] leading-relaxed">
+            <span className="font-medium text-foreground">{kr.title}</span>
+            <span className="text-fg-subtle"> · {metricScopeLabel(kr.metric)}</span>
+            <span className="text-fg-subtle">
+              {' '}
+              ·{' '}
+              <span className="font-mono text-foreground">
+                {kr.metric.baselineUnknown ? '基线未知' : formatMetricValue(kr.baseline)} →{' '}
+                {formatMetricValue(kr.target)}
+              </span>{' '}
+              {kr.unit}
+            </span>
+            <span className="text-fg-muted"> · {kr.dataSource}</span>
+          </div>
+        ))}
+      </div>
+      <div className="text-[10px] text-fg-muted">
+        {proposal.needsConfirmation
+          ? '目标或数字尚未确认：确认计划不会创建任务，也不会派工。'
+          : '确认后在同一事务内创建目标、关键结果与任务，并写入目标 / KR 引用。'}
       </div>
     </div>
   )

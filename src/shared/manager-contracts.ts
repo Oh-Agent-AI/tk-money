@@ -204,6 +204,9 @@ export interface ManagerKeyResultProposal extends OkrDraftKr {
 export interface ObjectiveProposal {
   title: string
   cycleDays: number
+  /** 目标或数字尚未确认时，确认计划不得创建任务或派工 */
+  needsConfirmation?: boolean
+  confirmationPrompt?: string | null
 }
 
 export interface ManagerPlanItem extends PlanPreviewItem {

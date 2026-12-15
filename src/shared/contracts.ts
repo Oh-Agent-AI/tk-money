@@ -1,4 +1,4 @@
-import type { GoalRef } from './manager-contracts'
+import type { GoalRef, ManagerKeyResultProposal, ObjectiveProposal } from './manager-contracts'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
@@ -952,6 +952,15 @@ export interface PlanPreviewItem {
   executorSupported: boolean
   /** Verified by the host, optionally proposed by the planner. */
   execution?: TaskExecution
+  /** 这项任务为什么存在（经营型 Manager 联合规划，可选） */
+  objective?: string
+  /** 贡献的 KR / 目标引用（可为提案内局部 key，确认时映射为真实 ID） */
+  contributesTo?: GoalRef[]
+  priority?: TaskPriority
+  /** 已有资料与上游交付引用 */
+  inputRefs?: string[]
+  /** 规划时声明的执行能力要求（须在 plannerExecutionCapabilities 能力表中） */
+  requiredCapabilities?: string[]
 }
 
 export interface PlanLearning {
@@ -974,6 +983,12 @@ export interface PlanPreview {
   // 项目还没有进行中的目标时，Bot 随计划一起提出的本周期 OKR 草案；确认计划即生效
   learning?: PlanLearning
   okrDraft: OkrDraft | null
+  /** 经营型 Manager 联合提案：目标、KR、策略与假设（均为可选，缺省时保持既有计划行为） */
+  objectiveProposal?: ObjectiveProposal
+  keyResultProposals?: ManagerKeyResultProposal[]
+  strategy?: string
+  hypotheses?: string[]
+  assumptions?: string[]
 }
 
 export interface ConfirmPlanInput {
