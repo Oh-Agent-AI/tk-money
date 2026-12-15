@@ -1,3 +1,5 @@
+import type { GoalRef } from './manager-contracts'
+
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
 export type Platform = 'tiktok' | 'youtube_shorts' | 'x' | 'xiaohongshu'
@@ -564,6 +566,12 @@ export interface Task {
   execution: TaskExecution | null
   /** Set when execution JSON is present but illegal. Never treated as a historical task. */
   executionContractError: string | null
+  /** 任务为什么存在（经营型 Manager，SPEC V1.1 §7.3）；NULL 表示历史任务。 */
+  objectiveId?: string | null
+  /** 贡献的 KR / 目标引用；NULL 表示历史任务或未声明。 */
+  contributesTo?: GoalRef[] | null
+  /** 任务引用的输入（已有资料与上游交付）；NULL 表示未声明。 */
+  inputRefs?: string[] | null
   status: TaskStatus
   stepCursor: string | null
   estimatedCostUsd: number
@@ -600,6 +608,9 @@ export interface CreateTaskInput {
   skills?: string[]
   /** Omit for historical-style rows. New plans pass an explicit contract. */
   execution?: TaskExecution | null
+  objectiveId?: string | null
+  contributesTo?: GoalRef[] | null
+  inputRefs?: string[] | null
   estimatedCostUsd?: number
   isDemo?: boolean
 }
@@ -619,6 +630,9 @@ export interface UpdateTaskInput {
   acceptanceCriteria?: string[]
   publishCopy?: string | null
   targetArtifactId?: string | null
+  objectiveId?: string | null
+  contributesTo?: GoalRef[] | null
+  inputRefs?: string[] | null
   actor?: string
 }
 

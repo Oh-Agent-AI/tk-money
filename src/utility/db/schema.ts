@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 23
+export const SCHEMA_VERSION = 24
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -937,6 +937,18 @@ const MIGRATIONS: MigrationSpec[] = [
           WHERE status IN ('reserved', 'settled');
       `)
     }
+  },
+  {
+    version: 24,
+    name: 'manager_task_contract_v24',
+    up: (db) => {
+      // 经营型 Manager 任务契约（SPEC V1.1 §7.3）：任务为什么存在、贡献哪条 KR、引用了哪些输入。
+      // 三列都可空：NULL 表示历史任务或未声明，不回填旧行。
+      // contributes_to 与 input_refs 存 JSON 文本，非法内容在读取时报错，不静默丢弃。
+      addColumnIfMissing(db, 'tasks', 'objective_id', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'contributes_to', 'TEXT')
+      addColumnIfMissing(db, 'tasks', 'input_refs', 'TEXT')
+    }
   }
 ]
 
@@ -997,7 +1009,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasCostEntries, version: 19, suffix: 'costs-v19' },
       { exists: hasProjectMemory, version: 21, suffix: 'memory-v21' },
       { exists: hasReservationHistory, version: 22, suffix: 'reservations-v22' },
-      { exists: hasReservationHistory, version: 23, suffix: 'reservations-v23' }
+      { exists: hasReservationHistory, version: 23, suffix: 'reservations-v23' },
+      { exists: hasSchema, version: 24, suffix: 'task-contract-v24' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

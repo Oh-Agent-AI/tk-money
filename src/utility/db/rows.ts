@@ -37,9 +37,87 @@ import {
   type TaskStatus,
   type TaskType
 } from '../../shared/contracts'
+import type { GoalRef } from '../../shared/manager-contracts'
 import { readBusinessProfile } from '../business/profile'
 import { readStoredExecution } from '../../shared/execution'
 import { parseJsonArray, type SqlRow } from './store-shared'
+
+// ==================== Manager 任务契约字段（SPEC V1.1 §7.3） ====================
+
+function validateGoalRefEntry(value: unknown, label: string): GoalRef {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} 必须是 GoalRef 对象`)
+  }
+  const record = value as Record<string, unknown>
+  if (record.kind === 'existing_kr') {
+    if (typeof record.id !== 'string' || record.id.trim() === '') {
+      throw new Error(`${label} 是 existing_kr，必须提供非空 id`)
+    }
+    return { kind: 'existing_kr', id: record.id }
+  }
+  if (record.kind === 'proposed_kr') {
+    if (typeof record.key !== 'string' || record.key.trim() === '') {
+      throw new Error(`${label} 是 proposed_kr，必须提供非空 key`)
+    }
+    return { kind: 'proposed_kr', key: record.key }
+  }
+  throw new Error(`${label} 的 kind 必须是 existing_kr 或 proposed_kr`)
+}
+
+/** 校验 GoalRef 数组并归一化为规范结构；非法时抛出明确错误，不静默丢弃。 */
+export function validateGoalRefList(value: unknown, label: string): GoalRef[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} 必须是 GoalRef 数组`)
+  }
+  return value.map((entry, index) => validateGoalRefEntry(entry, `${label}[${index}]`))
+}
+
+/** 校验字符串数组；非法时抛出明确错误，不静默丢弃。 */
+export function validateInputRefList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} 必须是字符串数组`)
+  }
+  return value.map((entry, index) => {
+    if (typeof entry !== 'string') {
+      throw new Error(`${label}[${index}] 必须是字符串`)
+    }
+    return entry
+  })
+}
+
+function parseStoredJsonArray(raw: unknown, column: string, taskId: string): unknown {
+  if (typeof raw !== 'string') {
+    throw new Error(`任务 ${taskId} 的 ${column} 列不是 JSON 文本`)
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new Error(`任务 ${taskId} 的 ${column} 不是合法 JSON: ${detail}`)
+  }
+}
+
+export function parseTaskGoalRefs(raw: unknown, taskId: string): GoalRef[] | null {
+  if (raw == null) return null
+  const parsed = parseStoredJsonArray(raw, 'contributes_to', taskId)
+  return validateGoalRefList(parsed, `任务 ${taskId} 的 contributes_to`)
+}
+
+export function parseTaskInputRefs(raw: unknown, taskId: string): string[] | null {
+  if (raw == null) return null
+  const parsed = parseStoredJsonArray(raw, 'input_refs', taskId)
+  return validateInputRefList(parsed, `任务 ${taskId} 的 input_refs`)
+}
+
+export function serializeTaskGoalRefs(value: GoalRef[] | null | undefined): string | null {
+  if (value == null) return null
+  return JSON.stringify(validateGoalRefList(value, 'contributesTo'))
+}
+
+export function serializeTaskInputRefs(value: string[] | null | undefined): string | null {
+  if (value == null) return null
+  return JSON.stringify(validateInputRefList(value, 'inputRefs'))
+}
 
 function parseCapabilities(raw: unknown, stage: AccountStage): AccountCapabilities {
   if (typeof raw === 'string' && raw) {
@@ -182,6 +260,9 @@ export function rowToTask(row: SqlRow): Task {
     agentRole: String(row.agent_role) as Task['agentRole'],
     skills: parseJsonArray<string>(row.skills_json),
     ...readStoredExecution(row.execution_json),
+    objectiveId: row.objective_id == null ? null : String(row.objective_id),
+    contributesTo: parseTaskGoalRefs(row.contributes_to, String(row.id)),
+    inputRefs: parseTaskInputRefs(row.input_refs, String(row.id)),
     status: String(row.status) as TaskStatus,
     stepCursor: row.step_cursor == null ? null : String(row.step_cursor),
     estimatedCostUsd: Number(row.estimated_cost_usd),

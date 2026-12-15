@@ -3,7 +3,7 @@ import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview } from './task-lifecycle'
-import { rowToTask } from './rows'
+import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import type { AdeStore } from './store'
 
 function defaultTaskTypeForRole(role: AgentRole): TaskType {
@@ -53,6 +53,10 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
     }
     executionJson = JSON.stringify(parsed.execution)
   }
+  // 未提供时写 NULL；提供但非法时直接抛错，不静默丢弃也不写空串。
+  const objectiveId = input.objectiveId ?? null
+  const contributesToJson = serializeTaskGoalRefs(input.contributesTo)
+  const inputRefsJson = serializeTaskInputRefs(input.inputRefs)
 
   let addedInSprint = 0
   if (input.sprintId) {
@@ -74,6 +78,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           sprint_id, added_in_sprint, task_type, title, deliverable, description,
           assignee, priority, blocked_reason, acceptance_criteria_json,
           review_feedback, publish_copy, target_artifact_id,
+          objective_id, contributes_to, input_refs,
           agent_role, skills_json, execution_json, status, step_cursor,
           estimated_cost_usd, actual_cost_usd, retry_count,
           output_summary, error_message, is_demo, started_at, completed_at,
@@ -83,6 +88,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           NULL, ?, ?,
+          ?, ?, ?,
           ?, ?, ?, 'todo', NULL,
           ?, 0, 0,
           NULL, NULL, ?, NULL, NULL,
@@ -108,6 +114,9 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         JSON.stringify(input.acceptanceCriteria ?? []),
         input.publishCopy ?? null,
         input.targetArtifactId ?? null,
+        objectiveId,
+        contributesToJson,
+        inputRefsJson,
         input.agentRole,
         JSON.stringify(input.skills ?? []),
         executionJson,
@@ -163,6 +172,17 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
     input.publishCopy !== undefined ? input.publishCopy : existing.publishCopy
   const nextTargetArtifactId =
     input.targetArtifactId !== undefined ? input.targetArtifactId : existing.targetArtifactId
+  const nextObjectiveId =
+    input.objectiveId !== undefined ? input.objectiveId : (existing.objectiveId ?? null)
+  // undefined = 保持不变；null = 清空为 NULL；提供数组时校验并序列化。
+  const nextContributesToJson =
+    input.contributesTo !== undefined
+      ? serializeTaskGoalRefs(input.contributesTo)
+      : serializeTaskGoalRefs(existing.contributesTo)
+  const nextInputRefsJson =
+    input.inputRefs !== undefined
+      ? serializeTaskInputRefs(input.inputRefs)
+      : serializeTaskInputRefs(existing.inputRefs)
 
   let nextSprintId = existing.sprintId
   let nextAddedInSprint = existing.addedInSprint
@@ -209,6 +229,9 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
              acceptance_criteria_json = ?,
              publish_copy = ?,
              target_artifact_id = ?,
+             objective_id = ?,
+             contributes_to = ?,
+             input_refs = ?,
              updated_at = ?
          WHERE id = ?`
       )
@@ -227,6 +250,9 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
         JSON.stringify(nextAcceptanceCriteria),
         nextPublishCopy,
         nextTargetArtifactId,
+        nextObjectiveId,
+        nextContributesToJson,
+        nextInputRefsJson,
         now,
         existing.id
       )
