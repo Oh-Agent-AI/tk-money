@@ -2,10 +2,10 @@
 
 | 文档属性 | 约定 |
 |---|---|
-| 适用版本 | TK-Money 产品迭代规格 V1.3（`docs/TK_MONEY_PRODUCT_ITERATION_V1.3.md`），代码基线 `main@c18fe0b` |
+| 适用版本 | TK-Money 产品迭代规格 V1.3（`docs/TK_MONEY_PRODUCT_ITERATION_V1.3.md`，目前只在本地工作区、尚未入库），代码基线 `main@c18fe0b` |
 | 模型分配 | **主责（技术负责人）GLM-5.4**：跨模块与高风险工作；**执行模型 GLM-5.3-FLASH**：边界清晰的工作包 |
-| 主责分支 | `feat/v13-contracts`（自 `main@c18fe0b`；INT-12 / 13 / 15 / 16 已实现，尚未提交，等待 Bear 的指示） |
-| 文档状态 | 2026-12-15 工作稿。排期、真实项目、账号、预算与负责人仍以 V1.3 规格第 12 节的待确认项为准 |
+| 主责分支 | `feat/v13-contracts`（自 `main@c18fe0b`；INT-12 / 13 / 15 / 16 已实现，2026-12-16 提交并推送到 `origin/feat/v13-contracts`，**尚未合入 `main`**） |
+| 文档状态 | 2026-12-16 更新。排期、真实项目、账号、预算与负责人仍以 V1.3 规格第 12 节的待确认项为准 |
 
 本文承接会话里给出的模型分配计划：把其中的 Astra 替换为 GLM-5.4、普通模型替换为 GLM-5.3-FLASH 后执行。主责按「单会话工作顺序」做完了第 1–4 步，本文是第 3 步的交付物（可独立执行的任务包），也是第 5 步（评审）的依据。V1.3 规格原文未改动；本文只记录实施层面的决定。
 
@@ -342,7 +342,7 @@ confirmCostAuthorization(store, { projectId, billingMode: 'pay_as_you_go', allow
 
 | # | 事项 | 主责的默认做法 | 影响 |
 |---|---|---|---|
-| 1 | `feat/v13-contracts` 的提交与合入 | 全部改动未提交，等指示 | 四个执行模型任务都以它合入后的 `main` 为起点 |
+| 1 | `feat/v13-contracts` 合入 `main` | 已提交并推送到 `origin/feat/v13-contracts`（2026-12-16，Bear：「git push」）；合入等指示 | 四个执行模型任务都以它合入后的 `main` 为起点 |
 | 2 | INT-16 与 INT-11 的合入顺序 | 一起合入，或先补最小授权面板 | 否则 Manager 在界面上无法启用（§01） |
 | 3 | 确认阶段的语义 | 账号阶段 / 平台能力在预览后变化时，拦截受影响任务并告警，其余照常创建（沿用既有行为，`CONFIRM_SKIPPABLE_ISSUE_CODES`）；其余问题整单拒绝 | V1.3 写的是「版本变化要求重新确认」。如果要严格按规格，改成整单拒绝并要求重新确认，改动集中在一处 |
 | 4 | 「额外支出上限」是否也约束 Worker 的付费工具 | 本轮只覆盖 Manager 模型调用；Worker 仍走 `productionBudgetConfirmed` + 预占 | 接入会改变现有项目的付费工具行为，需要迁移标记与界面一起考虑 |
