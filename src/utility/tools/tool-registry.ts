@@ -264,6 +264,51 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
+  },
+  {
+    name: 'browser_open',
+    description: 'Open the host-issued, anonymous read-only research browser session for this Run. Input: {}. Returns leaseId; no cookie/account session is ever used.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_navigate',
+    description: 'Navigate the research lease to a URL whose origin is in the host-issued Grant. Input: {leaseId, url}. Returns a NavigationReceipt (loaded/failed/cancelled/blocked).',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_snapshot',
+    description: 'Observe the currently loaded page with a bounded host-extracted text snapshot. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text, links and headings.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_screenshot',
+    description: 'Capture the currently loaded page into a host-registered PNG evidence receipt bound to pageRevision. Input: {leaseId, expectedRevision?}.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_close',
+    description: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
+    riskLevel: 'read',
+    allowedRoles: ['research'],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
   }
 ]
 

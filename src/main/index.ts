@@ -2,15 +2,30 @@ import { isAbsolute, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
 import type {
   AccountTrack,
+  AgentRun,
   Asset,
   Benchmark,
   BrowserBounds,
   CloneRunResult,
+  CreateAccountTrackInput,
   Project,
-  StoryboardBlueprint
+  StoryboardBlueprint,
+  Task
 } from '@shared/contracts'
 import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
 import { AccountBrowserManager, parseAndValidateProxy } from './browser/account-browser-manager'
+import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
+import {
+  proxyCredentialKey,
+  readProxyCredential,
+  sanitizeProxyForStorage,
+  saveProxyCredential
+} from './browser/proxy-credentials'
+import {
+  BROWSER_MAIN_RPC_METHODS,
+  type BrowserToolName,
+  type CreateBrowserGrantRequest
+} from '@shared/browser-harness'
 import {
   allowMediaPath,
   installMediaProtocolHandler,
@@ -27,6 +42,7 @@ let mainWindow: BrowserWindow | null = null
 let utilityBridge: UtilityBridge | null = null
 let browserManager: AccountBrowserManager | null = null
 let secretsStore: SecretsStore | null = null
+let browserHarness: BrowserHarness | null = null
 
 function sendUtilityStatus(status: UtilityStatusEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
@@ -63,6 +79,38 @@ function isAllowedMainWindowUrl(url: string): boolean {
   return url.startsWith('file://')
 }
 
+function isTrustedRendererUrl(url: string): boolean {
+  if (!url) return false
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl && url.startsWith(devUrl)) return true
+  return url.startsWith('file://')
+}
+
+/** Every main-owned IPC handler goes through this check (sender + top frame). */
+function assertTrustedIpcSender(event: Electron.IpcMainInvokeEvent): void {
+  const win = mainWindow
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) {
+    throw new Error('IPC blocked: sender is not the app main window')
+  }
+  const frame = event.senderFrame
+  if (!frame || !isTrustedRendererUrl(frame.url)) {
+    throw new Error('IPC blocked: untrusted renderer frame')
+  }
+  const top = (frame as unknown as { top?: unknown }).top
+  if (top && top !== frame) {
+    throw new Error('IPC blocked: IPC from a subframe is not allowed')
+  }
+}
+
+function handleIpc(
+  channel: string,
+  listener: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedIpcSender(event)
+    return listener(event, ...args)
+  })
+}
 function getWindowChromeState(win: BrowserWindow | null): WindowChromeState {
   return {
     isMaximized: Boolean(win && !win.isDestroyed() && (win.isMaximized() || win.isFullScreen())),
@@ -232,8 +280,6 @@ function registerIpcHandlers(
     IPC_CHANNELS.PROJECTS_SET_DIRECTORY,
     IPC_CHANNELS.SKUS_LIST,
     IPC_CHANNELS.SKUS_CREATE,
-    IPC_CHANNELS.ACCOUNTS_LIST,
-    IPC_CHANNELS.ACCOUNTS_CREATE,
     IPC_CHANNELS.ACCOUNTS_UPDATE_STAGE,
     IPC_CHANNELS.TASKS_LIST,
     IPC_CHANNELS.TASKS_CREATE,
@@ -317,11 +363,46 @@ function registerIpcHandlers(
 
   for (const channel of forwardedChannels) {
     const channelTimeout = longRunningTimeouts[channel]
-    ipcMain.handle(channel, (_event, payload) => bridge.call(channel, payload, channelTimeout))
+    handleIpc(channel, (_event, payload) => bridge.call(channel, payload, channelTimeout))
   }
 
+  const augmentAccount = (account: AccountTrack): AccountTrack => {
+    const key = proxyCredentialKey(account.id)
+    return { ...account, proxyCredentialRef: secrets.has(key) ? key : null }
+  }
+
+  // Account reads: encrypted proxy credentials never leave the Secrets Store; only a reference.
+  handleIpc(IPC_CHANNELS.ACCOUNTS_LIST, async (_event, payload) => {
+    const accounts = await bridge.call<AccountTrack[]>(IPC_CHANNELS.ACCOUNTS_LIST, payload)
+    return Array.isArray(accounts) ? accounts.map((account) => augmentAccount(account)) : accounts
+  })
+
+  // Account creation with proxy credentials: split before the SQLite write.
+  handleIpc(IPC_CHANNELS.ACCOUNTS_CREATE, async (_event, payload: CreateAccountTrackInput) => {
+    const input = payload ?? ({} as CreateAccountTrackInput)
+    const sanitized = sanitizeProxyForStorage(input.proxyUrl ?? null)
+    const created = await bridge.call<AccountTrack>(IPC_CHANNELS.ACCOUNTS_CREATE, {
+      ...input,
+      proxyUrl: sanitized.proxyUrl
+    })
+    if (sanitized.auth) {
+      try {
+        saveProxyCredential(secrets, created.id, sanitized.auth)
+      } catch (error) {
+        // Keep the ordinary URL field consistent if the encrypted secret could not be stored.
+        try {
+          await bridge.call(IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY, { accountId: created.id, proxyUrl: null })
+        } catch {
+          // best effort rollback
+        }
+        throw error
+      }
+    }
+    return augmentAccount(created)
+  })
+
   // Media-bearing utility RPCs: register returned/imported local paths in ade-media:// allowlist
-  ipcMain.handle(IPC_CHANNELS.ASSETS_LIST, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.ASSETS_LIST, async (_event, payload) => {
     const assets = await bridge.call<Asset[]>(IPC_CHANNELS.ASSETS_LIST, payload)
     if (Array.isArray(assets)) {
       for (const asset of assets) {
@@ -331,13 +412,13 @@ function registerIpcHandlers(
     return assets
   })
 
-  ipcMain.handle(IPC_CHANNELS.ASSETS_IMPORT, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.ASSETS_IMPORT, async (_event, payload) => {
     const asset = await bridge.call<Asset>(IPC_CHANNELS.ASSETS_IMPORT, payload)
     allowLocalMediaIfAbsolute(asset?.filePath)
     return asset
   })
 
-  ipcMain.handle(IPC_CHANNELS.BENCHMARKS_LIST, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.BENCHMARKS_LIST, async (_event, payload) => {
     const benchmarks = await bridge.call<Benchmark[]>(IPC_CHANNELS.BENCHMARKS_LIST, payload)
     if (Array.isArray(benchmarks)) {
       for (const bm of benchmarks) {
@@ -347,7 +428,7 @@ function registerIpcHandlers(
     return benchmarks
   })
 
-  ipcMain.handle(IPC_CHANNELS.BENCHMARKS_ANALYZE, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.BENCHMARKS_ANALYZE, async (_event, payload) => {
     const result = await bridge.call<{ benchmark: Benchmark; blueprint: StoryboardBlueprint }>(
       IPC_CHANNELS.BENCHMARKS_ANALYZE,
       payload
@@ -356,32 +437,58 @@ function registerIpcHandlers(
     return result
   })
 
-  ipcMain.handle(IPC_CHANNELS.BENCHMARKS_UPDATE_BLUEPRINT, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.BENCHMARKS_UPDATE_BLUEPRINT, async (_event, payload) => {
     const updated = await bridge.call<Benchmark>(IPC_CHANNELS.BENCHMARKS_UPDATE_BLUEPRINT, payload)
     registerBenchmarkMediaPaths(updated)
     return updated
   })
 
-  ipcMain.handle(IPC_CHANNELS.REPLICATION_RUN, async (_event, payload) => {
+  handleIpc(IPC_CHANNELS.REPLICATION_RUN, async (_event, payload) => {
     const result = await bridge.call<CloneRunResult>(IPC_CHANNELS.REPLICATION_RUN, payload, 660_000)
     allowLocalMediaIfAbsolute(result?.mp4Path)
     allowLocalMediaIfAbsolute(result?.jianyingDraftDir)
     return result
   })
 
-  // Proxy update: validate, persist in utility DB, and immediately re-apply to browser partition + WebRTC policy
-  ipcMain.handle(
+  // Proxy update: credentials go to the encrypted Secrets Store, never to the DB/UI.
+  handleIpc(
     IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY,
     async (_event, payload: { accountId: string; proxyUrl: string | null }) => {
-      parseAndValidateProxy(payload?.proxyUrl ?? null)
-      const updated = await bridge.call<AccountTrack>(IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY, payload)
-      await manager.updateProxy(updated.id, updated.partitionId, updated.proxyUrl)
-      return updated
+      const accountId = String(payload?.accountId ?? '')
+      if (!accountId) throw new Error('缺少 accountId')
+      const existing = await findAccountTrackFromUtility(bridge, accountId)
+      const sanitized = sanitizeProxyForStorage(payload?.proxyUrl ?? null)
+      const previousCredential = readProxyCredential(secrets, accountId)
+      let nextCredential = sanitized.auth
+      if (!sanitized.hasCredential) {
+        // Keep the old credential only when the credential-free URL is unchanged.
+        nextCredential =
+          previousCredential && sanitized.proxyUrl === (existing.proxyUrl?.trim() || null)
+            ? previousCredential
+            : null
+      }
+      try {
+        saveProxyCredential(secrets, accountId, nextCredential)
+        const updated = await bridge.call<AccountTrack>(IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY, {
+          accountId,
+          proxyUrl: sanitized.proxyUrl
+        })
+        await manager.updateProxy(updated.id, updated.partitionId, updated.proxyUrl, nextCredential)
+        return augmentAccount(updated)
+      } catch (error) {
+        // Never leave a credential mismatched with a rejected URL change.
+        try {
+          saveProxyCredential(secrets, accountId, previousCredential)
+        } catch {
+          // ignore restoration failure
+        }
+        throw error
+      }
     }
   )
 
   // 2. Main-owned browser sandbox controls
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.BROWSER_ATTACH,
     async (
       _event,
@@ -396,44 +503,51 @@ function registerIpcHandlers(
     }
   )
 
-  ipcMain.handle(IPC_CHANNELS.BROWSER_HIDE, () => {
+  handleIpc(IPC_CHANNELS.BROWSER_HIDE, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       manager.hide(mainWindow)
     }
   })
 
-  ipcMain.handle(IPC_CHANNELS.BROWSER_RESIZE, (_event, bounds: BrowserBounds) => {
+  handleIpc(IPC_CHANNELS.BROWSER_RESIZE, (_event, bounds: BrowserBounds) => {
     manager.resize(bounds)
   })
 
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.BROWSER_NAVIGATE,
     (_event, payload: { accountTrackId: string; url: string }) => {
       return manager.navigate(payload.accountTrackId, payload.url)
     }
   )
 
-  ipcMain.handle(IPC_CHANNELS.BROWSER_GO_BACK, (_event, payload: { accountTrackId: string }) => {
+  handleIpc(IPC_CHANNELS.BROWSER_GO_BACK, (_event, payload: { accountTrackId: string }) => {
     manager.goBack(payload.accountTrackId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.BROWSER_RELOAD, (_event, payload: { accountTrackId: string }) => {
+  handleIpc(IPC_CHANNELS.BROWSER_RELOAD, (_event, payload: { accountTrackId: string }) => {
     manager.reload(payload.accountTrackId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.BROWSER_GET_STATE, (_event, payload: { accountTrackId: string }) => {
+  handleIpc(IPC_CHANNELS.BROWSER_GET_STATE, (_event, payload: { accountTrackId: string }) => {
     return manager.getState(payload.accountTrackId)
   })
 
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.BROWSER_CAPTURE_SCREENSHOT,
     (_event, payload: { accountTrackId: string }) => {
       return manager.captureScreenshot(payload.accountTrackId)
     }
   )
 
+  handleIpc(
+    IPC_CHANNELS.BROWSER_VERIFY_PROXY,
+    (_event, payload: { accountTrackId: string }) => {
+      return manager.verifyProxyConnectivity(String(payload?.accountTrackId ?? ''))
+    }
+  )
+
   // 3. Main-owned native dialogs & shell helpers
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.DIALOG_PICK_FILES,
     async (_event, options?: FilePickerOptions): Promise<string[]> => {
       const isDirectory = Boolean(options?.directory)
@@ -463,7 +577,7 @@ function registerIpcHandlers(
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.SHELL_OPEN_PATH,
     async (_event, payload: { targetPath: string; revealInFolder?: boolean }): Promise<void> => {
       const revealInFolder = Boolean(payload?.revealInFolder)
@@ -480,33 +594,33 @@ function registerIpcHandlers(
   )
 
   // 4. Main-owned secrets (safeStorage - plaintext is NEVER exposed over IPC)
-  ipcMain.handle(
+  handleIpc(
     IPC_CHANNELS.SECRETS_SET,
     (_event, payload: { key: string; plaintext: string }) => {
       secrets.set(payload.key, payload.plaintext)
     }
   )
 
-  ipcMain.handle(IPC_CHANNELS.SECRETS_HAS, (_event, payload: { key: string }) => {
+  handleIpc(IPC_CHANNELS.SECRETS_HAS, (_event, payload: { key: string }) => {
     return secrets.has(payload.key)
   })
 
-  ipcMain.handle(IPC_CHANNELS.SECRETS_DELETE, (_event, payload: { key: string }) => {
+  handleIpc(IPC_CHANNELS.SECRETS_DELETE, (_event, payload: { key: string }) => {
     secrets.delete(payload.key)
   })
 
-  ipcMain.handle(IPC_CHANNELS.SECRETS_LIST_KEYS, () => {
+  handleIpc(IPC_CHANNELS.SECRETS_LIST_KEYS, () => {
     return secrets.listKeys()
   })
 
   // 5. Main-owned frameless window controls
-  ipcMain.handle(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
+  handleIpc(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.minimize()
     }
   })
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE, () => {
+  handleIpc(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMaximized()) {
         mainWindow.unmaximize()
@@ -517,15 +631,147 @@ function registerIpcHandlers(
     return getWindowChromeState(mainWindow)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_CLOSE, () => {
+  handleIpc(IPC_CHANNELS.WINDOW_CLOSE, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.close()
     }
   })
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_GET_STATE, () => {
+  handleIpc(IPC_CHANNELS.WINDOW_GET_STATE, () => {
     return getWindowChromeState(mainWindow)
   })
+}
+
+async function handleBrowserMainRpc(method: string, params: unknown): Promise<unknown> {
+  const harness = browserHarness
+  if (!harness) throw new Error('Browser harness is not ready')
+  const rec = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+  switch (method) {
+    case BROWSER_MAIN_RPC_METHODS.CREATE_GRANT: {
+      const request = rec as unknown as CreateBrowserGrantRequest
+      const bridge = utilityBridge
+      if (!bridge) throw new Error('BROWSER_GRANT_INVALID: utility bridge is not ready')
+      // Verify the grant request against persisted task/run records owned by the Utility DB.
+      const tasks = await bridge.call<Task[]>(IPC_CHANNELS.TASKS_LIST, { projectId: request.projectId })
+      const task = Array.isArray(tasks) ? tasks.find((item) => item.id === request.taskId) : undefined
+      if (!task || task.projectId !== request.projectId) {
+        throw new Error('BROWSER_GRANT_INVALID: task not found in this project')
+      }
+      if (task.agentRole !== 'research') {
+        throw new Error('BROWSER_GRANT_INVALID: only the research role may receive a browser research Grant')
+      }
+      if (task.execution?.runtimeMode !== 'workspace' || task.execution?.executorId !== 'generic_agent') {
+        throw new Error('BROWSER_GRANT_INVALID: browser research requires generic_agent + workspace runtime mode')
+      }
+      const contractOrigins = task.execution?.browserResearch?.allowedOrigins
+      if (!contractOrigins || contractOrigins.length === 0) {
+        throw new Error('BROWSER_GRANT_INVALID: task execution contract has no browserResearch.allowedOrigins')
+      }
+      const runs = await bridge.call<AgentRun[]>(IPC_CHANNELS.TASKS_LIST_RUNS, request.taskId)
+      const run = Array.isArray(runs) ? runs.find((item) => item.id === request.runId) : undefined
+      if (!run || run.taskId !== request.taskId || run.projectId !== request.projectId) {
+        throw new Error('BROWSER_GRANT_INVALID: run does not belong to this task')
+      }
+      if (run.status !== 'running') {
+        throw new Error('BROWSER_GRANT_INVALID: run is not active')
+      }
+      // Host truth: use the persisted contract origins, not caller-supplied values.
+      return harness.createResearchGrant({
+        projectId: task.projectId,
+        taskId: task.id,
+        runId: run.id,
+        allowedOrigins: contractOrigins,
+        ...(request.allowedCapabilities ? { allowedCapabilities: request.allowedCapabilities } : {}),
+        ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {})
+      })
+    }
+    case BROWSER_MAIN_RPC_METHODS.REVOKE_GRANT:
+      return harness.revokeGrant(String(rec.grantId ?? ''), rec.reason ? String(rec.reason) : undefined)
+    case BROWSER_MAIN_RPC_METHODS.LIST_GRANTS:
+      return harness.listGrants()
+    case BROWSER_MAIN_RPC_METHODS.TOOL: {
+      const toolName = String(rec.tool ?? '')
+      const args = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : {}
+      // Re-check task/run liveness on every call (in addition to harness lease/origin checks).
+      let grantId: string | null = null
+      if (toolName === 'browser_open') grantId = String(args.grantId ?? '')
+      else if (typeof args.leaseId === 'string') grantId = harness.getLease(args.leaseId)?.grantId ?? null
+      if (grantId) {
+        try {
+          const grant = harness.requireGrant(grantId)
+          const bridge = utilityBridge
+          if (bridge) {
+            const runs = await bridge.call<AgentRun[]>(IPC_CHANNELS.TASKS_LIST_RUNS, grant.taskId)
+            const run = Array.isArray(runs) ? runs.find((item) => item.id === grant.runId) : undefined
+            if (!run || run.status !== 'running') {
+              harness.revokeGrant(grantId, 'run_not_active')
+              return {
+                ok: false,
+                code: 'BROWSER_GRANT_REVOKED',
+                message: '该浏览器研究 Grant 对应的 Run 已不再运行，已撤销授权',
+                remediation: '重新规划或转人工处理；不能继续使用已撤销的 Grant'
+              }
+            }
+          }
+        } catch (error) {
+          if (error instanceof BrowserHarnessError) {
+            return { ok: false, code: error.code, message: error.message, remediation: error.remediation }
+          }
+          throw error
+        }
+      }
+      return harness.executeTool(toolName as BrowserToolName, args)
+    }
+    default:
+      throw new Error(`Unknown browser harness RPC: ${method}`)
+  }
+}
+
+/**
+ * Old builds persisted proxy URL userinfo directly in account_tracks.proxy_url.
+ * Move it to the Secrets Store once at startup and keep only the sanitized URL.
+ */
+async function migrateLegacyProxyCredentials(
+  bridge: UtilityBridge,
+  secrets: SecretsStore,
+  manager: AccountBrowserManager
+): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const projects = await bridge.call<Project[]>(IPC_CHANNELS.PROJECTS_LIST)
+      if (!Array.isArray(projects)) return
+      for (const project of projects) {
+        const accounts = await bridge.call<AccountTrack[]>(IPC_CHANNELS.ACCOUNTS_LIST, {
+          projectId: project.id
+        })
+        for (const account of accounts ?? []) {
+          if (!account.proxyUrl) continue
+          let sanitized
+          try {
+            sanitized = sanitizeProxyForStorage(account.proxyUrl)
+          } catch {
+            continue
+          }
+          if (!sanitized.hasCredential || !sanitized.auth) continue
+          try {
+            saveProxyCredential(secrets, account.id, sanitized.auth)
+            await bridge.call(IPC_CHANNELS.ACCOUNTS_UPDATE_PROXY, {
+              accountId: account.id,
+              proxyUrl: sanitized.proxyUrl
+            })
+            await manager.updateProxy(account.id, account.partitionId, sanitized.proxyUrl, sanitized.auth)
+            console.warn(`[browser] migrated legacy proxy credentials for account ${account.id}`)
+          } catch (error) {
+            console.error('[browser] legacy proxy credential migration failed for account', account.id, error)
+          }
+        }
+      }
+      return
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
+  }
+  console.error('[browser] legacy proxy credential migration did not complete (utility unavailable)')
 }
 
 void app.whenReady().then(() => {
@@ -537,7 +783,15 @@ void app.whenReady().then(() => {
   installMediaProtocolHandler()
 
   secretsStore = new SecretsStore(join(dataDir, 'secrets.json'))
-  browserManager = new AccountBrowserManager()
+  browserHarness = new BrowserHarness({
+    dataDir,
+    // Explicitly isolated test environments only; never set from planner/model output.
+    allowPrivateOrigins: process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE === '1'
+  })
+  browserManager = new AccountBrowserManager(4, {
+    resolveProxyAuth: (account) =>
+      secretsStore ? readProxyCredential(secretsStore, account.id) : null
+  })
   utilityBridge = new UtilityBridge({
     utilityPath,
     dataDir,
@@ -550,11 +804,13 @@ void app.whenReady().then(() => {
     },
     onAgentSessionStatus: (record) => {
       sendAgentSessionStatus(record)
-    }
+    },
+    onMainRpc: (method, params) => handleBrowserMainRpc(method, params)
   })
 
   registerIpcHandlers(utilityBridge, browserManager, secretsStore)
   utilityBridge.start()
+  void migrateLegacyProxyCredentials(utilityBridge, secretsStore, browserManager)
   mainWindow = createMainWindow()
 
   app.on('activate', () => {
@@ -571,6 +827,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  browserHarness?.dispose()
   browserManager?.destroyAll()
   utilityBridge?.dispose()
 })

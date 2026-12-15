@@ -1,9 +1,29 @@
-import { Globe, Shield } from 'lucide-react'
+import { useState } from 'react'
+import { Globe, RefreshCw, Shield } from 'lucide-react'
 import { platformDisplayLabel } from '@shared/platform-registry'
+import type { BrowserProxyStatus } from '@shared/browser-harness'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+
+function proxyStatusText(status: BrowserProxyStatus | null | undefined, hasConfiguredProxy: boolean): string {
+  if (!status) return hasConfiguredProxy ? '已配置代理，尚未打开浏览器' : '直连（未配置代理）'
+  switch (status.state) {
+    case 'direct':
+      return '直连（未配置代理）'
+    case 'configured':
+      return '已配置，尚未应用到浏览器'
+    case 'applied':
+      return '代理配置已应用，尚未验证连通'
+    case 'verified':
+      return '代理连接已验证'
+    case 'failed':
+      return `代理验证失败：${status.lastError ?? '未知原因'}`
+  }
+}
 
 export function BrowserDiagnostics() {
   const { accounts, selectedAccountId, browserState } = useAdeStore()
+  const [verifying, setVerifying] = useState(false)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? null
 
@@ -26,6 +46,22 @@ export function BrowserDiagnostics() {
     browserState?.webrtcPolicy ??
     (selectedAccount.proxyUrl ? 'disable_non_proxied_udp' : 'default')
   const cdpAttached = browserState?.cdpAttached ?? false
+  const proxyStatus = browserState?.proxyStatus
+  const proxyState = proxyStatus?.state ?? (selectedAccount.proxyUrl ? 'configured' : 'direct')
+  const proxyVerified = proxyState === 'verified'
+  const proxyFailed = proxyState === 'failed'
+
+  const verify = async (): Promise<void> => {
+    setVerifying(true)
+    setVerifyError(null)
+    try {
+      await window.ade.browser.verifyProxy(selectedAccount.id)
+    } catch (error) {
+      setVerifyError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setVerifying(false)
+    }
+  }
 
   return (
     <div className="px-5 py-4 border-b border-border bg-surface space-y-2.5">
@@ -70,6 +106,40 @@ export function BrowserDiagnostics() {
           </div>
         </div>
         <div className="rounded-lg px-3 py-2 bg-surface border border-border space-y-1">
+          <div className="text-[10px] text-fg-muted">代理连接（配置 ≠ 已验证）</div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span
+              className={`px-1.5 py-0.5 rounded-md border text-[10px] ${
+                proxyVerified
+                  ? 'bg-success-surface text-success-fg border-success-fg/30'
+                  : proxyFailed
+                    ? 'bg-danger-surface text-danger-fg border-danger-fg/30'
+                    : 'bg-surface text-fg-subtle border-border'
+              }`}
+            >
+              {proxyState}
+            </span>
+            <span className="text-[11px] text-fg-subtle">
+              {proxyStatusText(proxyStatus, Boolean(selectedAccount.proxyUrl))}
+            </span>
+            {(selectedAccount.proxyUrl || proxyStatus?.configured) && (
+              <button
+                type="button"
+                disabled={verifying}
+                onClick={() => void verify()}
+                className="px-1.5 py-0.5 rounded-md bg-surface hover:bg-hover border border-border text-[10px] text-foreground flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${verifying ? 'animate-spin' : ''}`} />
+                验证代理
+              </button>
+            )}
+          </div>
+          {verifyError && <div className="text-[11px] text-danger-fg">{verifyError}</div>}
+          {proxyStatus?.lastError && !verifyError && (
+            <div className="text-[11px] text-danger-fg">{proxyStatus.lastError}</div>
+          )}
+        </div>
+        <div className="rounded-lg px-3 py-2 bg-surface border border-border space-y-1">
           <div className="text-[10px] text-fg-muted">CDP 租约</div>
           <div className="flex items-center gap-1.5">
             <span
@@ -91,6 +161,12 @@ export function BrowserDiagnostics() {
           >
             {browserState?.url ?? '尚未打开页面'}
           </div>
+          {browserState?.navigation && browserState.navigation.status !== 'loaded' && (
+            <div className="text-[11px] text-danger-fg">
+              {browserState.navigation.status} · {browserState.navigation.errorCode ?? 'NAVIGATION_FAILED'}
+              {browserState.navigation.reason ? ` · ${browserState.navigation.reason}` : ''}
+            </div>
+          )}
         </div>
       </div>
     </div>

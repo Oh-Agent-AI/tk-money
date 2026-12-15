@@ -32,6 +32,13 @@ import {
 } from './artifact-input'
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent } from './workspace-agent'
+import { RESEARCH_BROWSER_CAPABILITIES } from '../../shared/browser-harness'
+import {
+  createBrowserResearchGrant,
+  createBrowserWorkspaceBridge,
+  revokeBrowserGrant,
+  type BrowserWorkspaceBridge
+} from '../browser/browser-client'
 
 const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 
@@ -297,19 +304,76 @@ export async function executeGenericAgentTask(ctx: {
       })
     }
     updateWorkspaceTrace()
-    const result = await runWorkspaceAgent({
-      store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs,
-      recordInputReads: (ranges) => {
-        readRanges.clear()
-        for (const [id, entries] of ranges) {
-          readRanges.set(id, entries.map((entry) => ({ ...entry })))
-        }
-        updateWorkspaceTrace()
+    let browser: BrowserWorkspaceBridge | undefined
+    let browserGrantId: string | null = null
+    try {
+      if (execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0) {
+        // The host (not model output) issues the origin-scoped Grant for this Run.
+        const grant = await createBrowserResearchGrant({
+          projectId: task.projectId,
+          taskId: task.id,
+          runId: run.id,
+          allowedOrigins: execution.browserResearch.allowedOrigins,
+          allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES],
+          ttlMs: 30 * 60_000
+        })
+        browserGrantId = grant.id
+        browser = createBrowserWorkspaceBridge(grant)
+        store.recordActivity({
+          projectId: task.projectId,
+          accountTrackId: task.accountTrackId,
+          taskId: task.id,
+          actor: task.agentRole,
+          action: 'browser.grant_created',
+          eventType: 'browser_grant',
+          decision: 'allowed',
+          reason: `浏览器只读研究 Grant：${grant.allowedOrigins.join('、')}`,
+          metadata: {
+            runId: run.id,
+            grantId: grant.id,
+            sessionId: grant.sessionId,
+            allowedOrigins: grant.allowedOrigins,
+            allowedCapabilities: grant.allowedCapabilities,
+            expiresAt: grant.expiresAt,
+            policyVersion: grant.policyVersion
+          }
+        })
+        appendLog(logPath, `[browser] grant=${grant.id} session=${grant.sessionId} origins=${grant.allowedOrigins.join(',')}`)
       }
-    })
-    summary = result.summary
-    modelUsed = result.modelUsed
-    deliveries = verifyDeliveries(outputs, result.deliveries)
+      const result = await runWorkspaceAgent({
+        store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs,
+        recordInputReads: (ranges) => {
+          readRanges.clear()
+          for (const [id, entries] of ranges) {
+            readRanges.set(id, entries.map((entry) => ({ ...entry })))
+          }
+          updateWorkspaceTrace()
+        },
+        ...(browser ? { browser } : {})
+      })
+      summary = result.summary
+      modelUsed = result.modelUsed
+      deliveries = verifyDeliveries(outputs, result.deliveries)
+    } finally {
+      if (browserGrantId) {
+        try {
+          await revokeBrowserGrant(browserGrantId, 'run_finished')
+          store.recordActivity({
+            projectId: task.projectId,
+            accountTrackId: task.accountTrackId,
+            taskId: task.id,
+            actor: task.agentRole,
+            action: 'browser.grant_revoked',
+            eventType: 'browser_grant',
+            decision: 'allowed',
+            reason: 'Run 结束，撤销本次浏览器研究 Grant',
+            metadata: { runId: run.id, grantId: browserGrantId }
+          })
+        } catch (error) {
+          appendLog(logPath, `[browser] grant revoke failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
   } else {
     store.updateAgentRun(run.id, { promptReferences, inputVersion })
     if (multi) {

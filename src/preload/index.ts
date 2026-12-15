@@ -310,6 +310,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.BROWSER_GET_STATE, { accountTrackId }),
     captureScreenshot: (accountTrackId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CAPTURE_SCREENSHOT, { accountTrackId }),
+    verifyProxy: (accountTrackId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_VERIFY_PROXY, { accountTrackId }),
     onStateChange: (listener: (state: BrowserViewState) => void) => {
       const handler = (_event: IpcRendererEvent, state: BrowserViewState): void => {
         listener(state)

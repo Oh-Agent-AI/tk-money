@@ -9,6 +9,7 @@ import type {
   TaskExecution,
   TaskType
 } from './contracts'
+import { normalizeResearchOrigins } from './browser-harness'
 
 export const EXECUTOR_IDS: ReadonlySet<ExecutorId> = new Set([
   'generic_agent',
@@ -408,6 +409,25 @@ export function parseTaskExecution(
   }
   const limitError = executionLimitContractError(workspaceLimits)
   if (limitError) return { error: limitError }
+  let browserResearch: TaskExecution['browserResearch']
+  if (record.browserResearch != null) {
+    if (typeof record.browserResearch !== 'object' || Array.isArray(record.browserResearch)) {
+      return { error: '执行契约的 browserResearch 必须是对象' }
+    }
+    const rawOrigins = (record.browserResearch as Record<string, unknown>).allowedOrigins
+    if (!Array.isArray(rawOrigins) || rawOrigins.some((origin) => typeof origin !== 'string')) {
+      return { error: '执行契约的 browserResearch.allowedOrigins 必须是字符串列表' }
+    }
+    const normalized = normalizeResearchOrigins(rawOrigins as string[])
+    if (normalized.rejected.length > 0) {
+      const detail = normalized.rejected.map((item) => `${item.raw}（${item.reason}）`).join('；')
+      return { error: `执行契约的浏览器研究来源不合法：${detail}` }
+    }
+    if (normalized.origins.length === 0) {
+      return { error: '浏览器研究契约至少需要一项明确允许的公开来源 origin' }
+    }
+    browserResearch = { allowedOrigins: normalized.origins }
+  }
   return {
     execution: {
       mode: record.mode,
@@ -418,6 +438,7 @@ export function parseTaskExecution(
       skillIds,
       inputArtifactIds,
       expectedOutputs,
+      ...(browserResearch ? { browserResearch } : {}),
       ...workspaceLimits
     }
   }
@@ -471,6 +492,21 @@ export function classifyExecution(input: {
   }
   if (execution.runtimeMode === 'workspace' && !WORKSPACE_WRITER_ROLES.includes(input.agentRole)) {
     return { kind: 'blocked', execution, reason: '该角色没有工作区写入权限。' }
+  }
+  if (execution.browserResearch) {
+    if (execution.executorId !== 'generic_agent') {
+      return { kind: 'blocked', execution, reason: '浏览器只读研究工具只由通用 Agent 执行器提供。' }
+    }
+    if (execution.runtimeMode !== 'workspace') {
+      return { kind: 'blocked', execution, reason: '浏览器只读研究工具仅在受控工作区模式（runtimeMode=workspace）可用。' }
+    }
+    if (input.agentRole !== 'research') {
+      return { kind: 'blocked', execution, reason: '当前角色没有只读浏览器研究授权；首轮仅开放 research 角色。' }
+    }
+    const normalizedOrigins = normalizeResearchOrigins(execution.browserResearch.allowedOrigins)
+    if (normalizedOrigins.rejected.length > 0 || normalizedOrigins.origins.length === 0) {
+      return { kind: 'blocked', execution, reason: '浏览器研究契约的 allowedOrigins 不合法或为空。' }
+    }
   }
   if (execution.mode === 'human') {
     return { kind: 'human', reason: humanReason(input.agentRole), execution }

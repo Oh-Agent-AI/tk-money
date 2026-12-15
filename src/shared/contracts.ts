@@ -1,3 +1,5 @@
+import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
+
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
 export type Platform = 'tiktok' | 'youtube_shorts' | 'x' | 'xiaohongshu'
@@ -136,6 +138,11 @@ export interface TaskExecution {
   skillIds: string[]
   inputArtifactIds: string[]
   expectedOutputs: OutputSpec[]
+  /**
+   * Host-validated origins for the read-only anonymous browser research tools.
+   * Only generic_agent + runtimeMode=workspace accepts this field (see classifyExecution).
+   */
+  browserResearch?: { allowedOrigins: string[] }
 }
 
 export type TaskPriority = 'P0' | 'P1' | 'P2'
@@ -506,6 +513,8 @@ export interface AccountTrack {
   accountKind: AccountKind
   partitionId: string
   proxyUrl: string | null
+  /** Secrets Store key when this account has encrypted proxy credentials; never the plaintext. */
+  proxyCredentialRef?: string | null
   stage: AccountStage
   objectiveTitle: string
   objectiveTarget: number
@@ -1183,7 +1192,7 @@ export interface ToolSpec {
   allowedRoles: AgentRole[]
   requiredCapability?: keyof AccountCapabilities
   estimatedCostUsd?: number
-  source: 'builtin' | '4a_bridge' | 'browser_cdp' | 'platform_api'
+  source: 'builtin' | '4a_bridge' | 'browser_cdp' | 'browser_harness' | 'platform_api'
   /**
    * 这条工具有没有实现。登记表里每一条都必须写明：
    * implemented = 执行器真的会调用；planned = 只有名字和描述，没有任何代码执行它。
@@ -1239,6 +1248,10 @@ export interface BrowserViewState {
   proxyApplied: string | null
   webrtcPolicy: 'disable_non_proxied_udp' | 'default'
   cdpAttached: boolean
+  /** Last main-frame navigation outcome; distinguishes loaded/failed/cancelled/blocked. */
+  navigation?: NavigationReceipt | null
+  /** Configured vs applied vs actually verified proxy state. */
+  proxyStatus?: BrowserProxyStatus
 }
 
 export const DEFAULT_STAGE_CAPABILITIES: Record<AccountStage, AccountCapabilities> = {

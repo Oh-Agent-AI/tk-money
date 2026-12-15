@@ -181,6 +181,9 @@ export const IPC_CHANNELS = {
   BROWSER_RELOAD: 'ade:browser:reload',
   BROWSER_GET_STATE: 'ade:browser:getState',
   BROWSER_CAPTURE_SCREENSHOT: 'ade:browser:captureScreenshot',
+  /** 真正走一遍已配置代理的网络路径并记录 verified/failed（不等于配置已应用） */
+  BROWSER_VERIFY_PROXY: 'ade:browser:verifyProxy',
+
   // Main-owned native dialogs & shell helpers
   DIALOG_PICK_FILES: 'ade:dialog:pickFiles',
   SHELL_OPEN_PATH: 'ade:shell:openPath',
@@ -411,6 +414,7 @@ export interface AdeRendererApi {
     reload(accountTrackId: string): Promise<void>
     getState(accountTrackId: string): Promise<BrowserViewState | null>
     captureScreenshot(accountTrackId: string): Promise<string | null>
+    verifyProxy(accountTrackId: string): Promise<BrowserViewState | null>
     onStateChange(listener: (state: BrowserViewState) => void): () => void
   }
   dialog: {

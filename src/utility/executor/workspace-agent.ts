@@ -32,6 +32,8 @@ import {
   type WorkspaceToolContext
 } from './workspace-tools'
 import { ArtifactInputError } from './artifact-input'
+import type { BrowserWorkspaceBridge } from '../browser/browser-client'
+import { isBrowserToolName } from '../browser/browser-client'
 
 const MAX_RECOVERABLE_REJECTIONS = 2
 const MAX_ACTION_STRING = 256
@@ -69,7 +71,12 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
           key: { type: 'string' },
           body: { type: 'string' },
           offset: { type: 'integer' },
-          maxBytes: { type: 'integer' }
+          maxBytes: { type: 'integer' },
+          leaseId: { type: 'string' },
+          url: { type: 'string' },
+          maxChars: { type: 'integer' },
+          expectedRevision: { type: 'string' },
+          reason: { type: 'string' }
         }
       },
       offset: { type: ['integer', 'null'] },
@@ -167,7 +174,12 @@ function buildToolPrompt(tools: ReturnType<typeof resolveWorkspaceTools>): strin
   const examples: Record<string, string> = {
     agent_read_input: '{"artifactId":"<输入产物 ID>","offset":0,"maxBytes":16384}',
     agent_write_delivery: '{"key":"<已声明交付键>","body":"<完整正文>"}',
-    agent_read_delivery: '{"key":"<已声明交付键>","offset":0,"maxBytes":16384}'
+    agent_read_delivery: '{"key":"<已声明交付键>","offset":0,"maxBytes":16384}',
+    browser_open: '{}',
+    browser_navigate: '{"leaseId":"<browser_open 返回的 leaseId>","url":"<授权 origin 内的 URL>"}',
+    browser_snapshot: '{"leaseId":"<leaseId>","offset":0,"maxChars":8000}',
+    browser_screenshot: '{"leaseId":"<leaseId>"}',
+    browser_close: '{"leaseId":"<leaseId>"}'
   }
   return tools.map((tool) =>
     `- ${tool.id}（${tool.risk}，单次上限 ${tool.maxBytes} 字节）：${tool.description} 输入示例：${examples[tool.id] ?? '{}'}`
@@ -187,10 +199,12 @@ export async function runWorkspaceAgent(input: {
   recordInputReads?: (ranges: ReadonlyMap<string, readonly WorkspaceInputReadRange[]>) => void
   /** @deprecated legacy callback; new callers should use recordInputReads. */
   recordInputsSent?: (ids: ReadonlySet<string>) => void
+  /** Host-issued read-only browser research bridge. Absent => browser tools are not offered. */
+  browser?: BrowserWorkspaceBridge
 }): Promise<{ summary: string; modelUsed: string | null; deliveries: Array<{ key: string; body: string }> }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
-    recordInputReads
+    recordInputReads, browser
   } = input
   const workspaceGap = workspaceRuntimeGapReason(request.runtimeId)
   if (workspaceGap) throw new Error(workspaceGap)
@@ -199,7 +213,8 @@ export async function runWorkspaceAgent(input: {
     runtimeId: request.runtimeId,
     agentRole: task.agentRole,
     outputs,
-    inputs: artifactInputs.inputs
+    inputs: artifactInputs.inputs,
+    browserAvailable: Boolean(browser)
   })
   if (allowedTools.length === 0) {
     throw new Error('WORKSPACE_TOOL_UNAVAILABLE：当前任务契约与角色没有可用的受控工作区工具')
@@ -313,6 +328,9 @@ export async function runWorkspaceAgent(input: {
     '旧版单动作格式仍然兼容，但推荐批量 actions。',
     '可用工具（仅以下宿主工具会执行，任何原生 CLI 工具都未授权）：',
     buildToolPrompt(allowedTools),
+    ...(browser
+      ? [`浏览器研究授权（宿主签发，仅限 origin：${browser.allowedOrigins.join('、')}）。browser_open 无需参数；url 必须属于这些 origin；导航回执 status 必须为 loaded 才能观察。`]
+      : []),
     'agent_read_input 输入 {"artifactId":"...", "offset":0, "maxBytes":16384}；只按返回的字节范围读取，必须结合 eof/nextOffset 判断是否读完。',
     'agent_write_delivery 输入 {"key":"...", "body":"完整正文"}；写入或替换草稿；修改前可用 agent_read_delivery 分块读回当前草稿。',
     '交付键必须已在执行契约中声明；禁止 schema/output/stage/turn-*/.host 和 Windows 保留名。不得伪造哈希或尝试路径逃逸。',
@@ -542,6 +560,59 @@ export async function runWorkspaceAgent(input: {
               'WORKSPACE_TOOL_GUARDRAIL_BLOCKED',
               decision.reason
             )
+          }
+          if (isBrowserToolName(toolId)) {
+            const browserBridge = browser
+            if (!browserBridge) {
+              throw new WorkspaceToolViolationError(
+                'BROWSER_GRANT_REQUIRED',
+                '当前 Run 没有宿主签发的浏览器研究 Grant'
+              )
+            }
+            const browserInput = action.input !== undefined && action.input !== null ? action.input : {}
+            const parsedBrowserInput = definition.inputSchema.safeParse(browserInput)
+            if (!parsedBrowserInput.success) {
+              const issue = parsedBrowserInput.error.issues[0]
+              throw new WorkspaceToolRecoverableError(
+                'INVALID_TOOL_INPUT',
+                `${toolId} 输入格式错误：${issue ? `${issue.path.join('.') || 'input'}: ${issue.message}` : parsedBrowserInput.error.message}`
+              )
+            }
+            const envelope = await browserBridge.call(toolId, parsedBrowserInput.data as Record<string, unknown>)
+            if (!envelope.ok) {
+              if (
+                envelope.code === 'BROWSER_GRANT_REVOKED' ||
+                envelope.code === 'BROWSER_LEASE_RELEASED' ||
+                envelope.code === 'BROWSER_HARNESS_UNAVAILABLE'
+              ) {
+                throw new WorkspaceToolViolationError(envelope.code, envelope.message)
+              }
+              throw new WorkspaceToolRecoverableError(
+                envelope.code,
+                envelope.remediation ? `${envelope.message}；建议：${envelope.remediation}` : envelope.message
+              )
+            }
+            const payload = (envelope.result && typeof envelope.result === 'object'
+              ? envelope.result as Record<string, unknown>
+              : {})
+            const receipt: ActionReceipt = { type: 'browser_receipt', toolId, ...payload }
+            turnReceipts.push(receipt)
+            const meta: Record<string, unknown> = { actionIndex }
+            const receiptValue = payload.receipt as Record<string, unknown> | undefined
+            const snapshotValue = payload.snapshot as Record<string, unknown> | undefined
+            if (receiptValue) {
+              for (const field of ['status', 'errorCode', 'pageRevision', 'finalUrl', 'sha256', 'screenshotId', 'leaseId']) {
+                const value = receiptValue[field]
+                if (typeof value === 'string' || typeof value === 'number') meta[field] = value
+              }
+            }
+            if (snapshotValue) {
+              meta.pageRevision = snapshotValue.pageRevision
+              meta.totalChars = snapshotValue.totalChars
+              meta.truncated = snapshotValue.truncated
+            }
+            record(toolId, null, turn, true, '宿主已执行浏览器只读工具', meta)
+            continue
           }
           const rawInput = workspaceToolInputFromAction(toolId, action)
           if (action.input == null && action.key == null) {

@@ -78,6 +78,7 @@ import { detectInstalledRuntimes, testRuntimeConnectivity } from './runtime/cli-
 import { readRunLogTail } from './runtime/cli-runner'
 import { loadSkillsFromDir } from './skills/skill-loader'
 import { getToolSpec, listBuiltinTools } from './tools/tool-registry'
+import { attachMainRpcClient } from './browser/main-rpc'
 
 interface ParentPortLike {
   on(event: 'message', listener: (event: { data?: unknown } | unknown) => void): void
@@ -935,6 +936,7 @@ export function createUtilityRuntime(options?: {
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
 
 if (parentPort) {
+  attachMainRpcClient(parentPort)
   const runtime = createUtilityRuntime({
     onAgentSessionEvent: (record) =>
       parentPort.postMessage({ type: 'agent-session-event', record }),
