@@ -1,0 +1,328 @@
+/**
+ * 经营型 Manager Agent 契约（SPEC V1.1 §5 / §7 / §9 / §10）。
+ *
+ * 约定：
+ * - 本文件只放类型、常量与纯函数，不依赖 node 内置模块，也不依赖 zod：
+ *   tsconfig.node.json 与 tsconfig.web.json 都会编译 src/shared。
+ * - zod schema 由各实现模块在 src/utility 下按需定义，类型一律以本文件为准。
+ * - 模型提交的动作提案不含 projectId；宿主补齐后才成为可信动作（ManagerActionEnvelope）。
+ */
+import type { OkrDraftKr, PlanLearning, PlanPreviewItem, TaskPriority } from './contracts'
+
+// ==================== §7.1 数字分类 ====================
+
+/**
+ * 数字五分类：禁止编造事实，不等于禁止预测、估算与制定目标。
+ * observed 不得编造；derived 必须可复算；estimated / assumption 必须标注依据；target 必须待确认。
+ */
+export type ManagerNumberKind = 'observed' | 'derived' | 'estimated' | 'assumption' | 'target'
+
+export interface ManagerNumberClaim {
+  kind: ManagerNumberKind
+  /** 这个数字说的是什么 */
+  label: string
+  value: number
+  unit?: string
+  /** observed 必填：数据来源引用（工具调用 id 或上下文字段） */
+  sourceRef?: string
+  /** derived 必填：可复算的口径说明 */
+  formula?: string
+  /** estimated / assumption 必填：依据 */
+  basis?: string
+  /** target 必填且必须为 true：待 CEO 确认 */
+  pendingConfirmation?: boolean
+}
+
+export interface ManagerContractFailure {
+  ok: false
+  code: string
+  reason: string
+}
+
+export interface ManagerContractSuccess {
+  ok: true
+}
+
+export type ManagerContractResult = ManagerContractSuccess | ManagerContractFailure
+
+export const MANAGER_ERROR_CODES = {
+  ACTION_KIND_UNKNOWN: 'MANAGER_ACTION_KIND_UNKNOWN',
+  ACTION_NOT_AUTHORIZED: 'MANAGER_ACTION_NOT_AUTHORIZED',
+  ACTION_STALE_VERSION: 'MANAGER_ACTION_STALE_VERSION',
+  ACTION_DUPLICATE: 'MANAGER_ACTION_DUPLICATE',
+  ACTION_DEPENDENCY_UNMET: 'MANAGER_ACTION_DEPENDENCY_UNMET',
+  ACTION_TARGET_INVALID: 'MANAGER_ACTION_TARGET_INVALID',
+  NUMBER_CLAIM_INVALID: 'MANAGER_NUMBER_CLAIM_INVALID',
+  KR_PROPOSAL_INVALID: 'MANAGER_KR_PROPOSAL_INVALID',
+  GOAL_REF_UNRESOLVED: 'MANAGER_GOAL_REF_UNRESOLVED',
+  PLAN_PATCH_REJECTED: 'MANAGER_PLAN_PATCH_REJECTED',
+  BUDGET_EXHAUSTED: 'MANAGER_BUDGET_EXHAUSTED',
+  CAPABILITY_UNAVAILABLE: 'MANAGER_CAPABILITY_UNAVAILABLE'
+} as const
+
+export type ManagerErrorCode = (typeof MANAGER_ERROR_CODES)[keyof typeof MANAGER_ERROR_CODES]
+
+/** 校验一条数字声明是否满足该类型的硬约束 */
+export function validateNumberClaim(claim: ManagerNumberClaim): ManagerContractResult {
+  const code = MANAGER_ERROR_CODES.NUMBER_CLAIM_INVALID
+  if (!Number.isFinite(claim.value)) {
+    return { ok: false, code, reason: '数值必须是有限数字' }
+  }
+  if (!claim.label?.trim()) {
+    return { ok: false, code, reason: '数字必须说明它指的是什么' }
+  }
+  switch (claim.kind) {
+    case 'observed':
+      return claim.sourceRef?.trim()
+        ? { ok: true }
+        : { ok: false, code, reason: 'observed 数字必须给出来源引用，不得编造' }
+    case 'derived':
+      return claim.formula?.trim()
+        ? { ok: true }
+        : { ok: false, code, reason: 'derived 数字必须给出可复算的口径' }
+    case 'estimated':
+    case 'assumption':
+      return claim.basis?.trim()
+        ? { ok: true }
+        : { ok: false, code, reason: `${claim.kind} 数字必须标注依据` }
+    case 'target':
+      return claim.pendingConfirmation === true
+        ? { ok: true }
+        : { ok: false, code, reason: 'target 数字必须标记为待 CEO 确认' }
+    default:
+      return { ok: false, code, reason: '未知的数字类型' }
+  }
+}
+
+// ==================== §7.2 管理动作与回执 ====================
+
+export type ManagerAction =
+  | { kind: 'propose_plan'; payload: ManagerPlanProposal }
+  | { kind: 'propose_plan_patch'; payload: PlanPatch }
+  | { kind: 'dispatch_task'; payload: { taskId: string } }
+  | {
+      kind: 'review_delivery'
+      payload: { taskId: string; decision: 'accept' | 'rework'; feedback: string }
+    }
+  | {
+      kind: 'resolve_blocker'
+      payload: { taskId: string; strategy: 'retry' | 'replan' | 'escalate' }
+    }
+  | { kind: 'request_approval'; payload: { subject: string; detail: string } }
+  | { kind: 'propose_memory'; payload: { content: string; rationale: string } }
+
+export type ManagerActionKind = ManagerAction['kind']
+
+/** 模型提交的原始动作提案：不含 projectId，宿主不信任模型提供的项目归属 */
+export interface ManagerActionProposal {
+  /** 幂等与去重 */
+  actionId: string
+  /** 实际操作对象（任务 id、计划 id 等） */
+  targetRef: string
+  /** 防过期操作：由宿主当前状态版本校验 */
+  expectedVersion: number
+  reason: string
+  /** 依赖的其他 actionId；依赖未完成时整条拒绝 */
+  dependencies?: string[]
+  action: ManagerAction
+}
+
+/** 宿主补齐 projectId 后的可信动作 */
+export interface ManagerActionEnvelope extends ManagerActionProposal {
+  projectId: string
+}
+
+export type ManagerActionStatus = 'applied' | 'approval_required' | 'rejected' | 'conflict'
+
+/** 宿主回执：Manager 必须据此知道决策是否真正生效 */
+export interface ManagerActionReceipt {
+  actionId: string
+  status: ManagerActionStatus
+  reason?: string
+}
+
+/** 一次管理回合的模型输出 */
+export interface ManagerTurn {
+  reply: string | null
+  actions?: ManagerActionProposal[]
+  questions?: string[]
+  claims?: ManagerNumberClaim[]
+}
+
+// ==================== §5 授权模型 ====================
+
+export interface ManagerPolicy {
+  autoDispatchApprovedTasks: boolean
+  autoReprioritizePendingTasks: boolean
+  autoReviewInternalDeliveries: boolean
+  autoRecoverFailedTasks: boolean
+  maxRecoveryAttempts: number
+  maxAdditionalTasks: number
+}
+
+/** 未配置时默认全关：Manager 退回「只提案」模式（最小权限） */
+export const DEFAULT_MANAGER_POLICY: ManagerPolicy = {
+  autoDispatchApprovedTasks: false,
+  autoReprioritizePendingTasks: false,
+  autoReviewInternalDeliveries: false,
+  autoRecoverFailedTasks: false,
+  maxRecoveryAttempts: 0,
+  maxAdditionalTasks: 0
+}
+
+export type ManagerAuthorizationTier = 'auto' | 'pre_authorized' | 'ceo_confirm' | 'host_gate'
+
+/**
+ * 动作的粗粒度档位。预授权档位仍需按 ManagerPolicy 做细粒度校验
+ * （开关、上限、目标状态）；发布、扣费、预算与目标变更永远不在预授权范围内。
+ */
+export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorizationTier> = {
+  propose_plan: 'auto',
+  propose_plan_patch: 'pre_authorized',
+  dispatch_task: 'pre_authorized',
+  review_delivery: 'pre_authorized',
+  resolve_blocker: 'pre_authorized',
+  request_approval: 'auto',
+  propose_memory: 'auto'
+}
+
+// ==================== §7.3 目标 / KR / 任务联合提案 ====================
+
+/** 提案阶段的局部引用：确认时在事务内映射为真实数据库 ID */
+export type GoalRef = { kind: 'existing_kr'; id: string } | { kind: 'proposed_kr'; key: string }
+
+export type KrGranularity = 'account' | 'content' | 'project'
+
+/** 扩展既有 OkrDraftKr，不新建第二套 KR 契约 */
+export interface ManagerKeyResultProposal extends OkrDraftKr {
+  /** 提案内局部引用键 */
+  key: string
+  measurementWindow?: string
+  granularity?: KrGranularity
+}
+
+export interface ObjectiveProposal {
+  title: string
+  cycleDays: number
+}
+
+export interface ManagerPlanItem extends PlanPreviewItem {
+  /** 这项任务为什么存在 */
+  objective?: string
+  /** 贡献的 KR / 目标引用（可为提案内的局部 key） */
+  contributesTo?: GoalRef[]
+  priority?: TaskPriority
+  /** 已有资料与上游交付 */
+  inputRefs?: string[]
+  requiredCapabilities?: string[]
+}
+
+export interface ManagerPlanProposal {
+  summary: string
+  objectiveProposal?: ObjectiveProposal
+  keyResultProposals?: ManagerKeyResultProposal[]
+  strategy?: string
+  hypotheses?: string[]
+  assumptions?: string[]
+  items: ManagerPlanItem[]
+  learning?: PlanLearning
+}
+
+// ==================== §7.4 Plan Patch ====================
+
+/** 未启动任务允许修改的字段白名单；不在此列表的字段一律拒绝 */
+export interface PendingTaskPatch {
+  title?: string
+  deliverable?: string
+  description?: string
+  acceptanceCriteria?: string[]
+  priority?: TaskPriority
+  inputRefs?: string[]
+}
+
+export type PlanChange =
+  | { type: 'add_task'; item: ManagerPlanItem }
+  | { type: 'update_pending_task'; taskKey: string; patch: PendingTaskPatch }
+  | { type: 'update_priority'; taskKey: string; priority: TaskPriority }
+  | { type: 'cancel_pending_task'; taskKey: string; reason: string }
+
+export interface PlanPatch {
+  planId: string
+  /** 计划版本计数，不是任务摘要 */
+  expectedVersion: number
+  reason: string
+  changes: PlanChange[]
+  expectedImpact?: string
+}
+
+// ==================== §7.5 能力目录 ====================
+
+export interface CapabilitySpec {
+  capabilityId: string
+  label: string
+  tools: string[]
+  inputKinds: string[]
+  outputKinds: string[]
+  runtimeIds: string[]
+  requiresHuman: boolean
+  riskLevel: 'read' | 'write' | 'publish' | 'spend'
+  requiresApproval: boolean
+  /** planned / unavailable 不得作为可执行能力返回给模型 */
+  status: 'available' | 'planned' | 'unavailable'
+  estCostUsd: number
+}
+
+// ==================== §9 回合预算 ====================
+
+export interface ManagerTurnBudget {
+  maxModelCalls: number
+  maxToolActions: number
+  maxWallClockMs: number
+  maxCostUsd: number
+}
+
+export const DEFAULT_MANAGER_TURN_BUDGET: ManagerTurnBudget = {
+  maxModelCalls: 4,
+  maxToolActions: 6,
+  maxWallClockMs: 120_000,
+  maxCostUsd: 0
+}
+
+export interface ManagerBudgetState {
+  modelCalls: number
+  toolActions: number
+  /** null 表示费用未知：禁止按 0 处理，也不得参与「预算已用完」的判断 */
+  costUsd: number | null
+  startedAtMs: number
+}
+
+export type ManagerBudgetStopReason = 'model_calls' | 'tool_actions' | 'wall_clock' | 'cost' | null
+
+/** 预算是否耗尽；返回耗尽原因，未耗尽返回 null */
+export function budgetStopReason(
+  budget: ManagerTurnBudget,
+  state: ManagerBudgetState,
+  nowMs: number
+): ManagerBudgetStopReason {
+  if (state.modelCalls >= budget.maxModelCalls) return 'model_calls'
+  if (state.toolActions >= budget.maxToolActions) return 'tool_actions'
+  if (nowMs - state.startedAtMs >= budget.maxWallClockMs) return 'wall_clock'
+  // 费用未知时不做「已用完」判断，避免把未知当成零或当成已花完
+  if (state.costUsd !== null && budget.maxCostUsd > 0 && state.costUsd >= budget.maxCostUsd) {
+    return 'cost'
+  }
+  return null
+}
+
+// ==================== §10 事件 ====================
+
+export type ManagerEventType = 'ceo_request' | 'task_failed' | 'task_review_ready' | 'metric_updated'
+
+export interface ManagerEvent {
+  eventId: string
+  type: ManagerEventType
+  /** 任务 / 目标 / 指标引用 */
+  ref: string
+  occurredAt: string
+  stateVersion: number
+}
