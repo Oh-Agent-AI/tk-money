@@ -442,3 +442,35 @@ describe('propose_plan 契约包含目标确认字段', () => {
     }
   })
 })
+
+describe('ManagerTurn reads 只读查询契约', () => {
+  it('解析合法的 reads 调用；callId 缺失或未知只读工具整条拒绝', () => {
+    const parsed = parseManagerTurn({
+      reply: null,
+      reads: [
+        { callId: 'r1', tool: 'query_metrics', input: { granularity: 'all' } },
+        { callId: 'r2', tool: 'read_artifact', input: { artifactId: 'asset_1' } }
+      ]
+    })
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.value.reads).toHaveLength(2)
+      expect(parsed.value.reads?.[0].tool).toBe('query_metrics')
+    }
+
+    const missingCallId = parseManagerTurn({
+      reply: null,
+      reads: [{ tool: 'query_metrics', input: {} }]
+    })
+    expect(missingCallId.ok).toBe(false)
+
+    const unknownTool = parseManagerTurn({
+      reply: null,
+      reads: [{ callId: 'r1', tool: 'propose_plan', input: {} }]
+    })
+    expect(unknownTool.ok).toBe(false)
+    if (!unknownTool.ok) {
+      expect(unknownTool.code).toBe(MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE)
+    }
+  })
+})

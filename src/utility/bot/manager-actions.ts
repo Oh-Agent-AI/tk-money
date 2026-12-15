@@ -19,6 +19,7 @@ import {
   type ManagerActionReceipt,
   type ManagerErrorCode,
   type ManagerNumberClaim,
+  type ManagerReadCall,
   type ManagerTurn
 } from '../../shared/manager-contracts'
 import type { ManagerAuthorizationDecision } from './manager-policy'
@@ -335,13 +336,23 @@ export const ManagerActionProposalSchema: z.ZodType<ManagerActionProposal> = z.o
 export interface ManagerTurnWire {
   reply: string | null
   actions?: ManagerActionProposal[]
+  reads?: ManagerReadCall[]
   questions?: string[]
   claims?: unknown[]
 }
 
+export const ManagerReadCallSchema: z.ZodType<ManagerReadCall> = z
+  .object({
+    callId: z.string().min(1),
+    tool: z.enum(['get_project_state', 'query_metrics', 'search_resources', 'read_artifact']),
+    input: z.record(z.unknown())
+  })
+  .strict()
+
 export const ManagerTurnWireSchema: z.ZodType<ManagerTurnWire> = z.object({
   reply: z.string().nullable(),
   actions: z.array(ManagerActionProposalSchema).optional(),
+  reads: z.array(ManagerReadCallSchema).optional(),
   questions: z.array(z.string()).optional(),
   claims: z.array(z.unknown()).optional()
 })
@@ -350,6 +361,7 @@ export const ManagerTurnWireSchema: z.ZodType<ManagerTurnWire> = z.object({
 export const ManagerTurnSchema: z.ZodType<ManagerTurn> = z.object({
   reply: z.string().nullable(),
   actions: z.array(ManagerActionProposalSchema).optional(),
+  reads: z.array(ManagerReadCallSchema).optional(),
   questions: z.array(z.string()).optional(),
   claims: z.array(ManagerNumberClaimSchema).optional()
 })
@@ -475,6 +487,8 @@ export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn
     const path = issue?.path ?? []
     const code = path[0] === 'claims'
       ? MANAGER_ERROR_CODES.NUMBER_CLAIM_INVALID
+      : path[0] === 'reads'
+        ? MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE
       : path.includes('kind')
         ? MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN
         : MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
@@ -491,6 +505,7 @@ export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn
     value: {
       reply: wire.reply,
       ...(wire.actions !== undefined ? { actions: wire.actions } : {}),
+      ...(wire.reads !== undefined ? { reads: wire.reads } : {}),
       ...(wire.questions !== undefined ? { questions: wire.questions } : {}),
       ...(claims !== undefined ? { claims } : {})
     }

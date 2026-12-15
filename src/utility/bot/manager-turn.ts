@@ -22,6 +22,8 @@ import {
   type ManagerErrorCode,
   type ManagerNumberClaim,
   type ManagerPolicy,
+  type ManagerReadCall,
+  type ManagerReadReceipt,
   type ManagerTurn,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
@@ -49,6 +51,8 @@ export interface ManagerTurnStep {
   iteration: number
   turn: ManagerTurn
   receipts: ManagerActionReceipt[]
+  /** 本步只读查询的真实回执（结果会在下一轮历史中回喂给模型） */
+  readReceipts: ManagerReadReceipt[]
   /** 该步结束后的预算快照 */
   budgetState: ManagerBudgetState
 }
@@ -103,6 +107,8 @@ export interface ManagerTurnResult {
   reply: string | null
   /** 所有动作的真实回执（含被拒绝/待审批/因预算未执行的） */
   receipts: ManagerActionReceipt[]
+  /** 所有只读查询的真实回执（结果在 steps 中回喂给下一轮模型） */
+  readReceipts: ManagerReadReceipt[]
   /** 未完成问题（历次模型提出，去重） */
   questions: string[]
   /** 通过校验的数字声明 */
@@ -134,6 +140,8 @@ export interface RunManagerTurnInput {
   budget?: ManagerTurnBudget
   /** 时钟注入：毫秒时间戳或返回时间戳的函数；默认 Date.now */
   now?: number | (() => number)
+  /** 只读查询执行器：由宿主用 management-tools 实现；不传时只读查询会被拒绝 */
+  executeRead?: (call: ManagerReadCall) => Promise<ManagerReadReceipt> | ManagerReadReceipt
   /**
    * 宿主授权上下文（跨回合用量、受保护操作等）。不传时沿用本回合内的累计计数，
    * 仅适合纯循环单测；真实接线必须传入持久账本上下文。
@@ -219,6 +227,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
 
   const steps: ManagerTurnStep[] = []
   const receipts: ManagerActionReceipt[] = []
+  const readReceipts: ManagerReadReceipt[] = []
   const claims: ManagerNumberClaim[] = []
   const rejectedClaims: ManagerRejectedClaim[] = []
   const warnings: string[] = []
@@ -238,6 +247,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       projectId: input.projectId,
       reply: null,
       receipts: [],
+      readReceipts: [],
       questions: [],
       claims: [],
       rejectedClaims: [],
@@ -354,6 +364,66 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       reply = turn.reply
     }
 
+    const reads = turn.reads ?? []
+    const stepReadReceipts: ManagerReadReceipt[] = []
+
+    for (let index = 0; index < reads.length; index += 1) {
+      if (actionBudgetReason() !== null) {
+        for (const pending of reads.slice(index)) {
+          pendingActionIds.push(pending.callId)
+          const receipt: ManagerReadReceipt = {
+            callId: pending.callId,
+            tool: pending.tool,
+            status: 'rejected',
+            code: MANAGER_ERROR_CODES.BUDGET_EXHAUSTED,
+            reason: withCode('预算耗尽，未执行该只读查询', MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
+          }
+          stepReadReceipts.push(receipt)
+          readReceipts.push(receipt)
+        }
+        break
+      }
+
+      const call = reads[index]
+      state.toolActions += 1
+      let receipt: ManagerReadReceipt
+      if (!input.executeRead) {
+        receipt = {
+          callId: call.callId,
+          tool: call.tool,
+          status: 'rejected',
+          code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+          reason: '本回合没有可用的只读查询执行器'
+        }
+      } else {
+        try {
+          const returned = await input.executeRead(call)
+          if (!returned || (returned.status !== 'ok' && returned.status !== 'rejected')) {
+            receipt = {
+              callId: call.callId,
+              tool: call.tool,
+              status: 'rejected',
+              code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+              reason: '只读查询未返回有效回执'
+            }
+          } else {
+            receipt = { ...returned, callId: call.callId, tool: call.tool }
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          receipt = {
+            callId: call.callId,
+            tool: call.tool,
+            status: 'rejected',
+            code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
+            reason: '只读查询执行失败：' + message
+          }
+        }
+      }
+      stepReadReceipts.push(receipt)
+      readReceipts.push(receipt)
+    }
+
     const actions = turn.actions ?? []
     const stepReceipts: ManagerActionReceipt[] = []
 
@@ -462,11 +532,12 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       iteration,
       turn,
       receipts: stepReceipts,
+      readReceipts: stepReadReceipts,
       budgetState: snapshotState()
     })
 
-    // 没有动作即本轮给出最终结论；有动作则继续下一轮让模型看到真实回执（受预算约束）
-    if (actions.length === 0) {
+    // 没有动作也没有只读查询才结束；有任何调用都继续下一轮，让模型看到真实回执（受预算约束）
+    if (actions.length === 0 && reads.length === 0) {
       complete = true
       break
     }
@@ -485,6 +556,12 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     const awaiting = receipts.filter((receipt) => receipt.status === 'approval_required')
     if (awaiting.length > 0) {
       conclusions.push('待审批动作：' + awaiting.map((r) => r.actionId).join('、'))
+    }
+    const successfulReads = readReceipts.filter((receipt) => receipt.status === 'ok')
+    if (successfulReads.length > 0) {
+      conclusions.push(
+        '已完成 ' + successfulReads.length + ' 次只读查询：' + successfulReads.map((r) => r.callId).join('、')
+      )
     }
     if (conclusions.length === 0) {
       conclusions.push('预算耗尽前尚未形成结论')
@@ -505,6 +582,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     projectId: input.projectId,
     reply,
     receipts,
+    readReceipts,
     questions,
     claims,
     rejectedClaims,

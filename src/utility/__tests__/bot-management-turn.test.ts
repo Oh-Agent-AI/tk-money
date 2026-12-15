@@ -6,6 +6,7 @@ import {
   type ManagerActionProposal,
   type ManagerActionReceipt,
   type ManagerBudgetState,
+  type ManagerReadCall,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
 import { AdeStore } from '../db/store'
@@ -493,6 +494,127 @@ describe('数字声明五类校验', () => {
     expect(result.rejectedClaims).toHaveLength(1)
     expect(result.rejectedClaims[0].claim.label).toBe('描述型数字')
     expect(result.warnings.some((warning) => warning.includes('已拒绝不合规数字声明'))).toBe(true)
+  })
+})
+
+describe('只读查询 reads：宿主执行并回喂下一轮模型', () => {
+  it('只有 reads 时继续下一轮；结果进入 history/steps，不写动作回执', async () => {
+    const calls: ToolCall[] = []
+    const seen: ManagerReadCall[] = []
+    const modelInputs: ManagerModelCallInput[] = []
+    const callModel: ManagerCallModel = (input) => {
+      modelInputs.push(input)
+      if (input.iteration === 1) {
+        return {
+          output: {
+            reply: null,
+            reads: [{ callId: 'read-1', tool: 'query_metrics', input: { granularity: 'all' } }]
+          },
+          costUsd: null
+        }
+      }
+      return { output: { reply: '已读取指标并给出结论。' }, costUsd: null }
+    }
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '查一下指标',
+      callModel,
+      tools: createTools(calls),
+      executeRead: (call) => {
+        seen.push(call)
+        return {
+          callId: call.callId,
+          tool: call.tool,
+          status: 'ok',
+          result: { metrics: [{ views: 7 }] }
+        }
+      },
+      budget: makeBudget()
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
+    expect(result.reply).toBe('已读取指标并给出结论。')
+    expect(result.receipts).toHaveLength(0)
+    expect(result.readReceipts).toEqual([
+      { callId: 'read-1', tool: 'query_metrics', status: 'ok', result: { metrics: [{ views: 7 }] } }
+    ])
+    expect(result.steps).toHaveLength(2)
+    expect(result.steps[0].readReceipts).toHaveLength(1)
+    expect(modelInputs).toHaveLength(2)
+    expect(modelInputs[1].history[0].readReceipts[0].result).toEqual({ metrics: [{ views: 7 }] })
+    expect(result.budgetState).toMatchObject({ modelCalls: 2, toolActions: 1 })
+    expect(seen).toEqual([{ callId: 'read-1', tool: 'query_metrics', input: { granularity: 'all' } }])
+    expect(calls).toHaveLength(0)
+  })
+
+  it('只读查询占用 toolActions 预算；超出部分返回结构化拒绝并进入继续建议', async () => {
+    const calls: ToolCall[] = []
+    let modelCalls = 0
+    const callModel: ManagerCallModel = () => {
+      modelCalls += 1
+      return {
+        output: {
+          reply: null,
+          reads: [
+            { callId: 'q1', tool: 'query_metrics', input: { granularity: 'all' } },
+            { callId: 'q2', tool: 'search_resources', input: { query: 'x' } }
+          ]
+        },
+        costUsd: null
+      }
+    }
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '查数据',
+      callModel,
+      tools: createTools(calls),
+      executeRead: (call) => ({ callId: call.callId, tool: call.tool, status: 'ok', result: { any: 1 } }),
+      budget: makeBudget({ maxToolActions: 1, maxModelCalls: 4 })
+    })
+    expect(modelCalls).toBe(1)
+    expect(result.complete).toBe(false)
+    expect(result.continuation?.reason).toBe('tool_actions')
+    expect(result.continuation?.nextSteps.join('\n')).toContain('q2')
+    expect(result.budgetState.toolActions).toBe(1)
+    expect(result.readReceipts.map((receipt) => [receipt.callId, receipt.status])).toEqual([
+      ['q1', 'ok'],
+      ['q2', 'rejected']
+    ])
+    expect(result.readReceipts[1].reason).toContain('BUDGET_EXHAUSTED')
+    expect(result.steps[0].receipts).toHaveLength(0)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('没有注入只读执行器时逐条拒绝，不假装成功也不丢失模型后续回复', async () => {
+    let iteration = 0
+    const callModel: ManagerCallModel = () => {
+      iteration += 1
+      if (iteration === 1) {
+        return {
+          output: { reply: null, reads: [{ callId: 'r1', tool: 'get_project_state', input: {} }] },
+          costUsd: null
+        }
+      }
+      return { output: { reply: '未能读取，向 CEO 说明。' }, costUsd: null }
+    }
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '读取',
+      callModel,
+      tools: createTools([]),
+      budget: makeBudget()
+    })
+    expect(result.readReceipts).toHaveLength(1)
+    expect(result.readReceipts[0]).toMatchObject({
+      callId: 'r1',
+      status: 'rejected',
+      code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE
+    })
+    expect(result.complete).toBe(true)
+    expect(result.reply).toContain('未能读取')
   })
 })
 

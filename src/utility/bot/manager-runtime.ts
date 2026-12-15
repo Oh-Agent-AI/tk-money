@@ -34,6 +34,7 @@ import {
   type ManagementToolReceipt
 } from './management-tools'
 import { ManagerTurnWireSchema } from './manager-actions'
+import { executeManagerReadCall } from './manager-read-tools'
 import {
   buildManagerAuthorizationContext,
   createManagerActionTool
@@ -42,8 +43,7 @@ import {
   runManagerTurn,
   type ManagerCallModel,
   type ManagerTurnResult,
-  type ManagerTurnStep,
-  type ManagerTurnTool
+  type ManagerTurnStep
 } from './manager-turn'
 import { appendBotMessage } from './messages'
 import { isBrainCliRuntime, runtimeDisplayName } from './conversation'
@@ -77,6 +77,22 @@ const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
   properties: {
     reply: { type: ['string', 'null'] },
     actions: { type: 'array', items: { type: 'object' } },
+    reads: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['callId', 'tool', 'input'],
+        properties: {
+          callId: { type: 'string' },
+          tool: {
+            type: 'string',
+            enum: ['get_project_state', 'query_metrics', 'search_resources', 'read_artifact']
+          },
+          input: { type: 'object' }
+        }
+      }
+    },
     questions: { type: 'array', items: { type: 'string' } },
     claims: {
       type: 'array',
@@ -108,8 +124,9 @@ const PLATFORM_RULES = [
 
 const OUTPUT_CONTRACT = [
   '【输出约定】只返回一个 JSON 对象，不要输出任何其他内容：',
-  '{ "reply": string | null, "actions"?: [...], "questions"?: string[], "claims"?: [...] }',
+  '{ "reply": string | null, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
+  '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
@@ -131,6 +148,16 @@ const ACTION_PAYLOAD_GUIDE = [
   '- propose_memory: { content, rationale }'
 ].join('\n')
 
+const READ_TOOL_GUIDE = [
+  '【只读查询 reads 的 input（宿主用既有 management-tools schema 严格校验）】',
+  '- get_project_state: { includeText?: boolean, options?: { accountLimit?, skuLimit?, taskLimit?, artifactLimit?, metricLimit?, publishLimit?, costLimit?, memoryLimit?, approvalLimit?, sprintLimit? } }，可省略为 {}',
+  '- query_metrics: { granularity?: "account"|"content"|"all", accountTrackId?, platformVideoId?, skuId?, start?: "YYYY-MM-DD", end?: "YYYY-MM-DD", limit?: 1..100 }',
+  '- search_resources: { query: string, kinds?: ("task"|"artifact"|"memory"|"sku"|"account"|"capability"|"tool")[], limit?: 1..100 }',
+  '- read_artifact: { artifactId: string, offset?: number, maxBytes?: 1..65536 }；结果标明 eof / truncatedByBytes 时，按 nextOffset 继续读取',
+  '- 只读查询不写幂等账本、不需要 expectedVersion；每次查询占用一次 toolActions 预算。查询结果会在下一步【已完成步骤与真实回执】出现',
+  '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
+].join('\n')
+
 function renderSkillsSection(skills: SkillMeta[]): string {
   if (skills.length === 0) return '【管理技能】本回合没有加载到管理技能。'
   const blocks = skills.map((skill) => `### ${skill.id}\n${skill.content}`)
@@ -142,6 +169,17 @@ function renderHistory(history: readonly ManagerTurnStep[]): string {
   const lines: string[] = ['【已完成步骤与真实回执】']
   for (const step of history) {
     lines.push(`第 ${step.iteration} 步回复：${JSON.stringify(step.turn.reply)}`)
+    for (const read of step.readReceipts ?? []) {
+      if (read.status === 'ok') {
+        const raw = JSON.stringify(read.result) ?? 'null'
+        const body = raw.length > 24_000
+          ? raw.slice(0, 24_000) + '…（结果过长已截断；请缩小范围或用 offset 继续查询）'
+          : raw
+        lines.push(`  - 只读查询 ${read.callId}（${read.tool}）：${body}`)
+      } else {
+        lines.push(`  - 只读查询 ${read.callId}（${read.tool}）：rejected${read.reason ? `（${read.reason}）` : ''}`)
+      }
+    }
     for (const receipt of step.receipts) {
       lines.push(`  - ${receipt.actionId}: ${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}`)
     }
@@ -215,7 +253,8 @@ export function buildManagerPrompt(input: {
     `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
     `【CEO 这条消息】${input.text}`,
     OUTPUT_CONTRACT,
-    ACTION_PAYLOAD_GUIDE
+    ACTION_PAYLOAD_GUIDE,
+    READ_TOOL_GUIDE
   ].join('\n\n')
 
   return { prompt, skillTraces, toolReceipts: receipts }
@@ -315,6 +354,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         ],
         policy: settings.policy,
         budget: options.budget,
+        executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call),
         authorizationContext: (envelope) =>
           buildManagerAuthorizationContext(options.store, input.projectId, envelope)
       })

@@ -141,10 +141,39 @@ export interface ManagerActionReceipt {
   reason?: string
 }
 
+/** 只读查询可调用的工具（宿主执行；与有副作用的 ManagerAction 分开） */
+export const MANAGER_READ_TOOL_IDS = [
+  'get_project_state',
+  'query_metrics',
+  'search_resources',
+  'read_artifact'
+] as const
+
+export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
+
+/** 模型发起的只读查询调用；input 由宿主用既有 management-tools schema 校验 */
+export interface ManagerReadCall {
+  callId: string
+  tool: ManagerReadToolId
+  input: unknown
+}
+
+/** 只读查询回执：结果回喂下一次模型调用，不写状态、不进幂等账本 */
+export interface ManagerReadReceipt {
+  callId: string
+  tool: ManagerReadToolId
+  status: 'ok' | 'rejected'
+  result?: unknown
+  code?: string
+  reason?: string
+}
+
 /** 一次管理回合的模型输出 */
 export interface ManagerTurn {
   reply: string | null
   actions?: ManagerActionProposal[]
+  /** 需要更多数据时的只读查询；宿主执行后把回执带回下一轮 */
+  reads?: ManagerReadCall[]
   questions?: string[]
   claims?: ManagerNumberClaim[]
 }

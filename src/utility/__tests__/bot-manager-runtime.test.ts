@@ -287,3 +287,58 @@ describe('对话入口接线', () => {
     })
   })
 })
+
+describe('Manager 只读查询接线', () => {
+  it('真实执行器的 search_resources 结果会在下一次模型提示词中回喂', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    store.createTask({
+      projectId,
+      taskType: 'general',
+      agentRole: 'coordinator',
+      title: '独特查询目标-42'
+    })
+    const prompts: string[] = []
+    let index = 0
+    const turns: ManagerTurn[] = [
+      {
+        reply: null,
+        reads: [
+          {
+            callId: 'r1',
+            tool: 'search_resources',
+            input: { query: '独特查询目标-42', limit: 5 }
+          }
+        ]
+      },
+      { reply: '已根据查询结果定位到任务。' }
+    ]
+    const runnerOverride = (async (request: { prompt: string }) => {
+      prompts.push(request.prompt)
+      const turn = turns[Math.min(index, turns.length - 1)]
+      index += 1
+      return { data: turn, modelUsed: 'test-model' }
+    }) as unknown as typeof runStructuredCli
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: runnerOverride
+    })
+    const { result } = await runner.run({ projectId, text: '查一下项目里的独特任务', binding: BINDING })
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
+    expect(result.reply).toContain('定位到任务')
+    expect(result.readReceipts).toHaveLength(1)
+    expect(result.readReceipts[0]).toMatchObject({
+      callId: 'r1',
+      tool: 'search_resources',
+      status: 'ok'
+    })
+    expect(result.steps).toHaveLength(2)
+    expect(result.receipts).toHaveLength(0)
+    expect(result.budgetState.toolActions).toBe(1)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain('只读查询 r1（search_resources）')
+    expect(prompts[1]).toContain('独特查询目标-42')
+  })
+})
