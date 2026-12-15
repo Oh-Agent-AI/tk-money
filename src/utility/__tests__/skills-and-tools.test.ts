@@ -144,9 +144,9 @@ describe('skill-loader', () => {
 })
 
 describe('tool-registry', () => {
-  it('registers all 21 core tools with valid roles, risk levels, capabilities, and sources', () => {
+  it('registers all 23 core tools with valid roles, risk levels, capabilities, and sources', () => {
     const tools = listBuiltinTools()
-    expect(tools).toHaveLength(21)
+    expect(tools).toHaveLength(23)
 
     const expectedTools: Record<string, string> = {
       video_evidence_extract: '4a_bridge',
@@ -168,8 +168,10 @@ describe('tool-registry', () => {
       ads_budget_suggest: 'builtin',
       ads_spend_execute: 'builtin',
       generic_text_delivery: 'builtin',
+      agent_capture_frame: 'builtin',
       agent_read_input: 'builtin',
-      agent_write_delivery: 'builtin'
+      agent_write_delivery: 'builtin',
+      assemble_local_video: 'builtin'
     }
 
     for (const [name, expectedSource] of Object.entries(expectedTools)) {
@@ -237,8 +239,10 @@ describe('tool-registry', () => {
       .map((t) => t.name)
       .sort()
     expect(implemented).toEqual([
+      'agent_capture_frame',
       'agent_read_input',
       'agent_write_delivery',
+      'assemble_local_video',
       'compliance_dedup_hash',
       'export_jianying_and_ffmpeg',
       'fast_clone_blueprint',

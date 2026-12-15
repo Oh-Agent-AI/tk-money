@@ -169,7 +169,7 @@ export function selectPlannerLessons(
   }
 }
 
-const GENERIC_DELIVERABLE_KINDS = ['document', 'text', 'structured_data', 'content_package']
+const GENERIC_DELIVERABLE_KINDS = ['document', 'text', 'structured_data', 'content_package', 'image']
 
 export interface PlannerExecutionCapability {
   executorId: string
@@ -195,7 +195,8 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             kinds: [...GENERIC_DELIVERABLE_KINDS],
             note: `可声明多项输出，至少一项为必需；每项 key 为 1-${OUTPUT_KEY_MAX_LENGTH} 个 ASCII 字母、数字、下划线或短横线，大小写不敏感唯一，禁止 schema/output/stage/turn-*/.host 与 Windows 设备名`
           }]
-        : videoExecution(executorId).expectedOutputs.map(({ key, kind, required }) => ({ key, kind, required }))
+        : executorId === 'video_assembly' ? [{ key: 'video', kind: 'video', required: true }]
+          : videoExecution(executorId).expectedOutputs.map(({ key, kind, required }) => ({ key, kind, required }))
     return {
       executorId,
       entryTool,
@@ -206,13 +207,15 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
         ? [
             '角色必须绑定可用的 Agent Runtime（local_builtin、cli_mmx 不是 Agent）',
             `runtimeMode=workspace 仅允许 ${WORKSPACE_WRITER_ROLES.join('/')}，且角色当前 Runtime 必须是 cli_codex`,
-            '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定'
+            '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
+            'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
+        : executorId === 'video_assembly' ? ['使用 builtin 模式和 local_builtin，按播放顺序引用项目视频']
         : [
             '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
             '应用专用执行器只能声明固定交付契约中的唯一输出，且不接受 inputArtifactIds'
           ],
-      acceptsInputArtifactIds: executorId === 'generic_agent'
+      acceptsInputArtifactIds: executorId === 'generic_agent' || executorId === 'video_assembly'
     }
   })
 }
@@ -273,6 +276,9 @@ export function planAcceptanceCriteria(item: PlanPreviewItem, execution: TaskExe
   if (execution.executorId === 'video_research') return defaultAcceptanceCriteriaFor('research', warmup)
   if (execution.executorId === 'video_replication') return defaultAcceptanceCriteriaFor('content', warmup)
   if (execution.executorId === 'video_compliance') return defaultAcceptanceCriteriaFor('compliance', warmup)
+  if (execution.executorId === 'video_assembly') {
+    return ['成片按指定素材顺序拼接', '成片可解码，画面和内容符合任务要求']
+  }
   const declared = execution.expectedOutputs.filter(({ required }) => required)
     .flatMap(({ acceptanceCriteria }) => acceptanceCriteria)
   return [...new Set(['交付物已核验并满足任务目标', ...declared])]
@@ -730,6 +736,7 @@ export const CoordinatorPlanCliSchema = z.object({
           expectedOutputs: z.array(z.object({
             key: z.string(),
             kind: z.string(),
+            format: z.literal('csv').nullish(),
             required: z.boolean(),
             acceptanceCriteria: z.array(z.string())
           }).strict())
@@ -825,10 +832,11 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
                 items: {
                   type: 'object',
                   additionalProperties: false,
-                  required: ['key', 'kind', 'required', 'acceptanceCriteria'],
+                  required: ['key', 'kind', 'format', 'required', 'acceptanceCriteria'],
                   properties: {
                     key: { type: 'string' },
                     kind: { type: 'string' },
+                    format: { type: ['string', 'null'], enum: ['csv', null] },
                     required: { type: 'boolean' },
                     acceptanceCriteria: { type: 'array', items: { type: 'string' } }
                   }
@@ -1160,7 +1168,7 @@ export async function previewPlanWithRuntime(
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
     '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
     '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
-    '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。仅 generic_agent 可声明非空 inputArtifactIds，且只能引用下方“可引用输入产物”中 isAccepted=true 的 ID；专用/视频执行器声明输入会被拒绝。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
+    '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。本地视频拼接使用 builtin / video_assembly，按顺序填项目视频素材 ID，并声明必需 video 输出。受控工作区可以从声明的视频素材取帧交付图片；结构化数据项可设 format=csv，由宿主导出。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
     'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
@@ -1353,7 +1361,7 @@ export async function previewPlanWithRuntime(
                 outputs.some(({ key }) => !/^[a-zA-Z0-9_-]+$/.test(key))) {
               issue('OUTPUT_COMBINATION_UNSUPPORTED', 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
                 '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
-            } else if (dispatch.executorId !== 'generic_agent') {
+            } else if (dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly') {
               const [supported] = videoExecution(dispatch.executorId).expectedOutputs
               const [output] = outputs
               if (outputs.length !== 1 || output.kind !== supported.kind || output.key !== supported.key) {
@@ -1364,9 +1372,9 @@ export async function previewPlanWithRuntime(
           }
 
           if (execution.inputArtifactIds.length > 0 &&
-              !(dispatch.kind === 'run' && dispatch.executorId === 'generic_agent')) {
+              !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
             issue('INPUTS_UNSUPPORTED_BY_EXECUTOR', 'execution.inputArtifactIds',
-              '只有 generic_agent 执行器会读取 inputArtifactIds；视频/专用执行器不接受声明输入',
+              '只有 generic_agent 和 video_assembly 执行器接受声明输入',
               '移除 inputArtifactIds，或改用 generic_agent 执行器。')
           }
           // FIX-01.2/01.4: 规划阶段即用与执行器同一套 preflight 校验验收状态、类型、可读性、
@@ -1714,7 +1722,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       )
     }
     if (execution.inputArtifactIds.length > 0 &&
-        !(execution.mode === 'agent' && execution.executorId === 'generic_agent')) {
+        !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
       throw new PlanInputError(
         'INPUTS_UNSUPPORTED_BY_EXECUTOR',
         `任务「${item.title}」的执行器 ${execution.executorId ?? execution.mode} 不支持 inputArtifactIds，请重新规划`

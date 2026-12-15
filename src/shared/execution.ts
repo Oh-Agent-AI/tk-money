@@ -1,5 +1,6 @@
 import type {
   AgentRole,
+  Asset,
   ExecutorId,
   OutputKind,
   OutputSpec,
@@ -14,8 +15,12 @@ export const EXECUTOR_IDS: ReadonlySet<ExecutorId> = new Set([
   'generic_agent',
   'video_research',
   'video_replication',
+  'video_assembly',
   'video_compliance'
 ])
+
+export const VIDEO_ASSEMBLY_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set(['raw_footage', 'generated_video'])
+export const MAX_VIDEO_ASSEMBLY_INPUTS = 8
 
 const RUNTIME_IDS = new Set<RuntimeProviderId>([
   'cli_agy', 'cli_codex', 'cli_claude', 'cli_gemini', 'cli_dsh', 'cli_mcode', 'cli_zcode', 'cli_mmx', 'local_builtin'
@@ -30,9 +35,9 @@ const OUTPUT_KINDS = new Set<OutputKind>([
   'content_package'
 ])
 
-export type GenericOutputKind = Extract<OutputKind, 'document' | 'text' | 'content_package' | 'structured_data'>
+export type GenericOutputKind = Extract<OutputKind, 'document' | 'text' | 'content_package' | 'structured_data' | 'image'>
 
-const GENERIC_OUTPUT_KINDS: ReadonlySet<OutputKind> = new Set(['document', 'text', 'content_package', 'structured_data'])
+const GENERIC_OUTPUT_KINDS: ReadonlySet<OutputKind> = new Set(['document', 'text', 'content_package', 'structured_data', 'image'])
 
 export function isGenericOutputKind(kind: OutputKind): kind is GenericOutputKind {
   return GENERIC_OUTPUT_KINDS.has(kind)
@@ -128,6 +133,8 @@ function effectiveExecutionLimits(limits: WorkspaceExecutionLimits): EffectiveEx
  */
 export function genericExecutionContractError(execution: WorkspaceExecutionLimits & {
   expectedOutputs: OutputSpec[]
+  inputArtifactIds?: readonly string[]
+  runtimeMode?: TaskExecution['runtimeMode']
 }): string | null {
   const limitError = executionLimitContractError(execution)
   if (limitError) return limitError
@@ -137,10 +144,11 @@ export function genericExecutionContractError(execution: WorkspaceExecutionLimit
   if (!execution.expectedOutputs.some(({ required }) => required)) {
     return '通用执行器契约至少需要一项 required 输出；不能把可选或非文本输出静默改写为必需 document'
   }
-  const unsupported = execution.expectedOutputs.filter((output) => !isGenericOutputKind(output.kind))
+  const unsupported = execution.expectedOutputs.filter((output) => !isGenericOutputKind(output.kind) ||
+    (output.kind === 'image' && (execution.runtimeMode !== 'workspace' || !execution.inputArtifactIds?.length)))
   if (unsupported.length > 0) {
     const kinds = unsupported.map((output) => `${output.key}:${output.kind}`).join('、')
-    return `没有匹配的执行能力：通用执行器不支持声明输出 ${kinds}。只能交付文本、文档、结构化数据或纯文本内容包，不会改走视频复刻或带货。`
+    return `没有匹配的执行能力：通用执行器不支持声明输出 ${kinds}。只能交付文本、文档、结构化数据或纯文本内容包。图片需要受控工作区和声明的视频素材，不会改走视频复刻或带货。`
   }
   for (const output of execution.expectedOutputs) {
     const keyError = outputKeyRejectionReason(output.key)
@@ -333,10 +341,11 @@ function parseOutput(value: unknown): OutputSpec | null {
   if (typeof raw.key !== 'string' || !raw.key.trim()) return null
   if (typeof raw.kind !== 'string' || !OUTPUT_KINDS.has(raw.kind as OutputKind)) return null
   const criteria = raw.acceptanceCriteria == null ? [] : asStringArray(raw.acceptanceCriteria)
-  if (!criteria) return null
+  if (!criteria || (raw.format != null && (raw.format !== 'csv' || raw.kind !== 'structured_data'))) return null
   return {
     key: raw.key.trim(),
     kind: raw.kind as OutputKind,
+    ...(raw.format === 'csv' ? { format: 'csv' } : {}),
     required: raw.required !== false,
     acceptanceCriteria: criteria
   }
@@ -475,6 +484,21 @@ export function classifyExecution(input: {
   if (execution.mode === 'human') {
     return { kind: 'human', reason: humanReason(input.agentRole), execution }
   }
+  if (execution.executorId === 'video_assembly') {
+    const [output] = execution.expectedOutputs
+    if (execution.mode !== 'builtin' || execution.runtimeMode ||
+        (execution.runtimeId && execution.runtimeId !== 'local_builtin') ||
+        execution.expectedOutputs.length !== 1 || output?.kind !== 'video' || output.key !== 'video' || !output.required ||
+        execution.inputArtifactIds.length === 0 || execution.inputArtifactIds.length > MAX_VIDEO_ASSEMBLY_INPUTS ||
+        execution.inputArtifactIds.some((id) => !id.trim()) ||
+        new Set(execution.inputArtifactIds).size !== execution.inputArtifactIds.length) {
+      return {
+        kind: 'blocked', execution,
+        reason: `本地视频拼接需使用 builtin 模式，按播放顺序声明 1–${MAX_VIDEO_ASSEMBLY_INPUTS} 个不同的项目视频，并交付必需输出 video。`
+      }
+    }
+    return { kind: 'run', executorId: 'video_assembly', execution }
+  }
   if (execution.mode === 'builtin') {
     return {
       kind: 'blocked',
@@ -527,6 +551,7 @@ export function executionRuntimeGapReason(
 ): string | null {
   const dispatch = classifyExecution(task)
   if (dispatch.kind !== 'run') return null
+  if (dispatch.executorId === 'video_assembly') return null
   const requiredRuntimeId = dispatch.execution.runtimeId
   if (requiredRuntimeId && runtimeId !== requiredRuntimeId) {
     return `执行契约要求 Runtime ${requiredRuntimeId}，角色 ${task.agentRole} 当前绑定 ${runtimeId}。请更新绑定或重新规划。`
@@ -560,7 +585,7 @@ export function executionBadge(execution: TaskExecution | null | undefined): str
           ? '视频复刻'
           : execution.executorId === 'video_compliance'
             ? '视频审片'
-            : '未指定能力'
+            : execution.executorId === 'video_assembly' ? '视频拼接' : '未指定能力'
   return `${mode} · ${executor}`
 }
 

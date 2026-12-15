@@ -36,8 +36,13 @@ function hasMultipleGenericOutputs(task: Task): boolean {
   return task.execution?.executorId === 'generic_agent' && task.execution.expectedOutputs.length > 1
 }
 
+function requiresImageDelivery(task: Task): boolean {
+  return task.execution?.executorId === 'generic_agent' &&
+    task.execution.expectedOutputs.some((output) => output.required && output.kind === 'image')
+}
+
 export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
-  return hasMultipleGenericOutputs(task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task)
+  return hasMultipleGenericOutputs(task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task) || requiresImageDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
@@ -77,6 +82,14 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
     if (target?.kind !== 'structured_data' || target.taskId !== task.id ||
         linked.some((asset) => asset.kind === 'structured_data' && asset.versionNo > target.versionNo)) {
       throw new Error('无法验收：任务必须绑定自己生成的最新结构化交付')
+    }
+    return [target]
+  }
+  if (requiresImageDelivery(task)) {
+    const target = linked.find((asset) => asset.id === task.targetArtifactId)
+    if (target?.kind !== 'image' || target.taskId !== task.id || target.verificationStatus !== 'verified' ||
+        linked.some((asset) => asset.kind === 'image' && asset.versionNo > target.versionNo)) {
+      throw new Error('无法验收：任务必须绑定自己生成且已核验的最新图片交付')
     }
     return [target]
   }

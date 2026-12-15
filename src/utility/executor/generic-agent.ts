@@ -23,7 +23,7 @@ import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
-import { parseStructuredDelivery } from '../acceptance/structured-data'
+import { parseStructuredDelivery, structuredDeliveryToCsv } from '../acceptance/structured-data'
 import { buildTextContentPackage } from '../acceptance/content-package'
 import {
   loadArtifactInputs,
@@ -31,7 +31,7 @@ import {
   type WorkspaceInputReadRange
 } from './artifact-input'
 import { composeWorkerReferences } from './skill-prompt'
-import { runWorkspaceAgent } from './workspace-agent'
+import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
 
 const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 
@@ -101,18 +101,22 @@ type GenericOutput = OutputSpec & { kind: GenericOutputKind }
 
 function verifyDeliveries(
   specs: GenericOutput[],
-  deliveries: Array<{ key: string; body: string }>
-): Array<GenericOutput & { body: string }> {
+  deliveries: WorkspaceDelivery[]
+): Array<GenericOutput & WorkspaceDelivery> {
   const byKey = new Map(specs.map((spec) => [spec.key, spec]))
-  const bodies = new Map<string, string>()
-  for (const { key, body } of deliveries) {
-    if (!byKey.has(key) || bodies.has(key)) throw new Error(`交付键 ${key} 未声明或重复`)
-    bodies.set(key, body)
+  const provided = new Map<string, WorkspaceDelivery>()
+  for (const delivery of deliveries) {
+    const spec = byKey.get(delivery.key)
+    if (!spec || provided.has(delivery.key)) throw new Error(`交付键 ${delivery.key} 未声明或重复`)
+    if ((spec.kind === 'image') !== ('frame' in delivery)) {
+      throw new Error(`交付键 ${delivery.key} 与声明类型不符`)
+    }
+    provided.set(delivery.key, delivery)
   }
   return specs.flatMap((spec) => {
-    const body = bodies.get(spec.key)
-    if (!body && spec.required) throw new Error(`缺少必需产物 ${spec.key}`)
-    return body ? [{ ...spec, body }] : []
+    const delivery = provided.get(spec.key)
+    if (!delivery && spec.required) throw new Error(`缺少必需产物 ${spec.key}`)
+    return delivery ? [{ ...spec, ...delivery }] : []
   })
 }
 
@@ -205,7 +209,16 @@ export async function executeGenericAgentTask(ctx: {
   }
 
   const workspace = execution.runtimeMode === 'workspace'
+  const outputs = outputsFor(execution)
+  const needsFrame = workspace && outputs.some(({ kind }) => kind === 'image')
   const artifactInputs = loadArtifactInputs(store, task, execution)
+  const { videos } = artifactInputs
+  for (const { id, versionNo, sha256 } of videos) {
+    artifactInputs.references.push({
+      kind: 'artifact', id, status: 'indexed', version: String(versionNo),
+      source: 'workspace_video', contentHash: sha256.trim().toLowerCase()
+    })
+  }
   const project = store.getProject(task.projectId)
   const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
   const references = composeWorkerReferences(
@@ -235,7 +248,6 @@ export async function executeGenericAgentTask(ctx: {
     `[generic] runtime=${binding.runtimeId} model=${binding.modelOverride ?? 'unknown'} inputVersion=${inputVersion} skills=${loadedSkillIds.join(',') || 'none'} cost=unknown`
   )
 
-  const outputs = outputsFor(execution)
   const [firstOutput] = outputs
   const multi = outputs.length > 1
   const acceptanceCriteria = [...new Set([
@@ -244,7 +256,9 @@ export async function executeGenericAgentTask(ctx: {
   ])]
   const omittedInputs = artifactInputs.references.filter(({ status }) => status === 'omitted')
   const prompt = [
-    '你是内容与推广任务的执行代理。只交付文本或 Markdown 正文。',
+    needsFrame
+      ? '你是内容与推广任务的执行代理，可通过宿主工具取帧并交付图片与正文。'
+      : '你是内容与推广任务的执行代理。只交付文本或 Markdown 正文。',
     '不要发布到任何平台，不要花费广告预算，不要操作购物车或商品挂车，不要制作视频。',
     '正文由宿主写入本次运行目录。不要声称已经写好了运行目录以外的文件。',
     `任务：${task.title}`,
@@ -266,7 +280,7 @@ export async function executeGenericAgentTask(ctx: {
       ? `请输出 summary 和 deliveries 数组，每项包含契约中的 key 和非空 body。全部必需项必须交付。契约数据：${JSON.stringify(outputs)}`
       : '请输出 JSON：summary 是一句结果说明，body 是完整正文。body 不能为空。',
     outputs.some(({ kind }) => kind === 'structured_data')
-      ? '结构化数据项的 body 必须是 JSON 字符串，包含 schemaVersion:1、source（真实来源）、scope（统计口径）、rows（至少一行，所有行列名相同，值只用字符串、数字、布尔值或 null）。未知值用 null。'
+      ? '结构化数据项的 body 必须是 JSON 字符串，包含 schemaVersion:1、source（真实来源）、scope（统计口径）、rows（至少一行，所有行列名相同，值只用字符串、数字、布尔值或 null）。未知值用 null。format=csv 时，宿主将同一结构导出为 CSV。'
       : ''
   ]
     .filter(Boolean)
@@ -298,7 +312,7 @@ export async function executeGenericAgentTask(ctx: {
     }
     updateWorkspaceTrace()
     const result = await runWorkspaceAgent({
-      store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs,
+      store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
       recordInputReads: (ranges) => {
         readRanges.clear()
         for (const [id, entries] of ranges) {
@@ -346,25 +360,42 @@ export async function executeGenericAgentTask(ctx: {
   }
   artifactInputs.assertCurrent()
 
-  // Validate every body before producing or registering any output.
-  const files = deliveries.map(({ key, kind, required, body }) => {
+  const files = deliveries.map((delivery) => {
+    const { key, kind, required, format } = delivery
+    if ('frame' in delivery) {
+      return {
+        key, kind, required, filePath: delivery.frame.filePath, text: null,
+        outputLabel: '视频取帧图片', frame: delivery.frame, dataMetadata: null
+      }
+    }
+    const { body } = delivery
     const manifest = kind === 'content_package' ? buildTextContentPackage(task.title, body) : null
     const structured = kind === 'structured_data' ? parseStructuredDelivery(body) : null
+    const csv = structured && format === 'csv' ? structuredDeliveryToCsv(structured) : null
     const json = manifest ?? structured
-    const extension = json ? 'json' : kind === 'text' ? 'txt' : 'md'
+    const extension = csv !== null ? 'csv' : json ? 'json' : kind === 'text' ? 'txt' : 'md'
     return {
       key, kind, required, filePath: join(runWorkDir, `${key}.${extension}`),
-      text: json ? `${JSON.stringify(json)}\n` : `${body}\n`,
-      outputLabel: manifest ? '文本内容包' : structured ? '结构化数据' : kind === 'text' ? '文本交付' : '文档交付'
+      text: csv ?? (json ? `${JSON.stringify(json)}\n` : `${body}\n`),
+      frame: null,
+      dataMetadata: structured ? {
+        structuredOutputFormat: format ?? 'json', source: structured.source, scope: structured.scope
+      } : null,
+      outputLabel: manifest ? '文本内容包' : csv !== null ? 'CSV 数据' :
+        structured ? '结构化数据' : kind === 'text' ? '文本交付' : '文档交付'
     }
   })
   for (const { filePath, text } of files) {
-    writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' })
+    if (text !== null) writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' })
     if (!pathInsideRoot(runWorkDir, filePath)) throw new Error('交付文件没有留在本次 Run 目录内，不登记可信结果')
     const stat = statSync(filePath)
     if (!stat.isFile() || stat.size <= 0) throw new Error('Agent 自报完成但交付文件为空，不登记可信结果')
   }
-  const digests = await Promise.all(files.map(({ filePath }) => computeFileSha256(filePath)))
+  const digests = await Promise.all(files.map(async ({ filePath, frame }) => {
+    const sha256 = await computeFileSha256(filePath)
+    if (frame && sha256 !== frame.sha256) throw new Error('取帧文件哈希已变化，不登记交付')
+    return sha256
+  }))
   if (signal.aborted) throw createAbortError('Generic run cancelled before registering delivery')
   artifactInputs.assertCurrent()
 
@@ -372,7 +403,7 @@ export async function executeGenericAgentTask(ctx: {
   const primaryIndex = primary >= 0 ? primary : files.findIndex(({ required }) => required)
   const resultSummary = `${summary} 费用未知。`
   return withTransaction(store, () => {
-    const assets = files.map(({ key, kind, filePath, outputLabel }, index) => store.createAsset({
+    const assets = files.map(({ key, kind, filePath, outputLabel, frame, dataMetadata }, index) => store.createAsset({
       projectId: task.projectId,
       skuId: task.skuId,
       taskId: task.id,
@@ -380,7 +411,7 @@ export async function executeGenericAgentTask(ctx: {
       versionNo: store.getNextAssetVersion(task.id),
       inputHash: inputVersion,
       outputLabel,
-      verificationStatus: 'pending_verification',
+      verificationStatus: frame ? 'verified' : 'pending_verification',
       kind,
       filePath,
       sha256: digests[index],
@@ -388,7 +419,11 @@ export async function executeGenericAgentTask(ctx: {
       metadataJson: JSON.stringify({
         outputKey: key, outputKind: kind, executorId: 'generic_agent',
         runtimeId: binding.runtimeId, modelUsed, skillIds: loadedSkillIds,
-        cost: 'unknown', summary
+        cost: 'unknown', summary,
+        ...dataMetadata,
+        ...(frame ? { capture: {
+          artifactId: frame.artifactId, version: frame.artifactVersion, sha256: frame.sourceSha256, seconds: frame.seconds
+        } } : {})
       })
     }))
 

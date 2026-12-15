@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
+import { MAX_VIDEO_ASSEMBLY_INPUTS, VIDEO_ASSEMBLY_INPUT_KINDS } from '../../shared/execution'
 import type { Asset, PromptReferenceTrace, Task, TaskExecution } from '../../shared/contracts'
 import { parseContentPackage } from '../acceptance/content-package'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
-import { parseStructuredDelivery } from '../acceptance/structured-data'
+import { assertStructuredCsv, parseStructuredDelivery } from '../acceptance/structured-data'
 import type { AdeStore } from '../db/store'
 
 export const TEXT_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set([
@@ -239,7 +240,11 @@ function decodeText(bytes: Buffer, id: string): string {
 
 function validateTextFormat(asset: Asset, content: string): void {
   try {
-    if (asset.kind === 'structured_data') parseStructuredDelivery(content)
+    if (asset.kind === 'structured_data') {
+      const metadata = JSON.parse(asset.metadataJson) as { structuredOutputFormat?: string } | null
+      if (metadata?.structuredOutputFormat === 'csv') assertStructuredCsv(content)
+      else parseStructuredDelivery(content)
+    }
     if (asset.kind === 'content_package') parseContentPackage(content)
   } catch (error) {
     throw new ArtifactInputError(
@@ -265,10 +270,11 @@ function sourceForAsset(asset: Asset, parentTargetId: string | null): InputArtif
 export function preflightArtifactInputs(
   store: AdeStore,
   scope: { projectId: string; parentTaskId?: string | null },
-  execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'>
+  execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'> & Partial<Pick<TaskExecution, 'executorId' | 'expectedOutputs'>>
 ): {
   issues: InputArtifactPreflightIssue[]
   selected: InputArtifactDescriptor[]
+  videos: Asset[]
   omitted: Array<{
     id: string
     version: number
@@ -279,6 +285,10 @@ export function preflightArtifactInputs(
   totalBytes: number
   mode: 'inference' | 'workspace'
 } {
+  const videos: Asset[] = []
+  const assembly = execution.executorId === 'video_assembly'
+  const capture = execution.executorId === 'generic_agent' && execution.runtimeMode === 'workspace' &&
+    execution.expectedOutputs?.some(({ kind }) => kind === 'image')
   const issues: InputArtifactPreflightIssue[] = []
   const selected: InputArtifactDescriptor[] = []
   const omitted: Array<{
@@ -335,7 +345,11 @@ export function preflightArtifactInputs(
       })
       continue
     }
-    if (!TEXT_INPUT_KINDS.has(asset.kind)) {
+    if ((assembly || capture) && candidate.explicit && VIDEO_ASSEMBLY_INPUT_KINDS.has(asset.kind)) {
+      videos.push(asset)
+      continue
+    }
+    if (assembly || !TEXT_INPUT_KINDS.has(asset.kind)) {
       if (candidate.explicit) {
         issues.push({
           code: INPUT_ERROR_CODES.unsupportedKind,
@@ -404,7 +418,14 @@ export function preflightArtifactInputs(
     })
   }
 
-  return { issues, selected, omitted, totalBytes, mode }
+  if ((capture || assembly) && (videos.length === 0 || videos.length > MAX_VIDEO_ASSEMBLY_INPUTS)) {
+    issues.push({
+      code: INPUT_ERROR_CODES.limitExceeded,
+      reason: `此任务需声明 1–${MAX_VIDEO_ASSEMBLY_INPUTS} 个不同的可用项目视频`,
+      remediation: '引用当前项目的视频素材或已验收的成片。'
+    })
+  }
+  return { issues, selected, videos, omitted, totalBytes, mode }
 }
 
 /**
@@ -449,6 +470,7 @@ export function loadArtifactInputs(
   execution: TaskExecution
 ): {
   artifacts: InputArtifact[]
+  videos: Asset[]
   inputs: InputArtifactDescriptor[]
   references: WorkspacePromptReferenceTrace[]
   readChunk: (artifactId: string, offset?: number, maxBytes?: number) => InputChunk
@@ -469,7 +491,7 @@ export function loadArtifactInputs(
   const workspace = preflight.mode === 'workspace'
   const descriptors = preflight.selected
   const descriptorById = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
-  const assets = new Map<string, Asset>()
+  const assets = new Map(preflight.videos.map((asset) => [asset.id, asset]))
   for (const descriptor of descriptors) {
     const asset = store.getAsset(descriptor.id)
     if (!asset) {
@@ -727,10 +749,12 @@ export function loadArtifactInputs(
 
   return {
     artifacts,
+    videos: preflight.videos,
     inputs: descriptors,
     references,
     readChunk,
     assertCurrent: () => {
+      for (const video of preflight.videos) inspectCurrent(video.id)
       for (const descriptor of descriptors) {
         const current = inspectCurrent(descriptor.id)
         const checked = workspace ? hashInput(current) : null

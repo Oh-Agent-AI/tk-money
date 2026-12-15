@@ -5,6 +5,7 @@ export const EXECUTOR_ENTRY_TOOLS: Readonly<Record<ExecutorId, string>> = {
   generic_agent: 'generic_text_delivery',
   video_research: 'fast_clone_blueprint',
   video_replication: 'export_jianying_and_ffmpeg',
+  video_assembly: 'assemble_local_video',
   video_compliance: 'compliance_dedup_hash'
 }
 
@@ -221,10 +222,28 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     status: 'implemented'
   },
   {
+    name: 'assemble_local_video',
+    description: 'Assemble an MP4 from declared project video clips using local FFmpeg.',
+    riskLevel: 'write',
+    allowedRoles: ['coordinator', 'creative'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  },
+  {
     name: 'agent_read_input',
     description: 'Read a verified input explicitly available to the current task.',
     riskLevel: 'read',
     allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  },
+  {
+    name: 'agent_capture_frame',
+    description: 'Capture a PNG frame from a declared project video using local FFmpeg.',
+    riskLevel: 'write',
+    allowedRoles: [...WORKSPACE_WRITER_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'

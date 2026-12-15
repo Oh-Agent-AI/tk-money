@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { readStructuredDelivery } from './structured-data'
+import { assertStructuredCsv, readStructuredDelivery } from './structured-data'
 import { readContentPackage } from './content-package'
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
 
 export interface VideoClassificationInput {
@@ -109,7 +109,13 @@ export function deliveryRejectionReason(
   }
   if (asset.kind === 'structured_data') {
     try {
-      readStructuredDelivery(asset.filePath)
+      const metadata = JSON.parse(asset.metadataJson) as { structuredOutputFormat?: string }
+      if (metadata.structuredOutputFormat === 'csv') {
+        if (stat.size > 1024 * 1024) return 'CSV 交付超过 1 MiB'
+        assertStructuredCsv(readFileSync(asset.filePath, 'utf8'))
+      } else {
+        readStructuredDelivery(asset.filePath)
+      }
     } catch (error) {
       return `结构化交付无法验收：${error instanceof Error ? error.message : String(error)}`
     }

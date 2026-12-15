@@ -107,6 +107,7 @@ export type ExecutorId =
   | 'generic_agent'
   | 'video_research'
   | 'video_replication'
+  | 'video_assembly'
   | 'video_compliance'
 
 export type OutputKind =
@@ -120,6 +121,7 @@ export type OutputKind =
 export interface OutputSpec {
   key: string
   kind: OutputKind
+  format?: 'csv'
   required: boolean
   acceptanceCriteria: string[]
 }

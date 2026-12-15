@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, extname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { VideoProbeMeta } from '../../shared/contracts'
 
 const execFileAsync = promisify(execFile)
+
+const LOCAL_VIDEO_FORMATS = 'mov,matroska,webm'
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
 
@@ -69,10 +71,11 @@ function toConcatFileLine(filePath: string): string {
   return `file '${escaped}'`
 }
 
-async function runFfmpeg(args: string[], timeoutMs = 120_000): Promise<void> {
+async function runFfmpeg(args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<void> {
   try {
     await execFileAsync('ffmpeg', args, {
       timeout: timeoutMs,
+      signal,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true
     })
@@ -97,7 +100,7 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   })
 }
 
-export async function probeVideo(filePath: string, formats?: string): Promise<VideoProbeMeta> {
+export async function probeVideo(filePath: string, formats?: string, signal?: AbortSignal): Promise<VideoProbeMeta> {
   if (!existsSync(filePath)) {
     throw new Error(`Video file not found: ${filePath}`)
   }
@@ -110,6 +113,7 @@ export async function probeVideo(filePath: string, formats?: string): Promise<Vi
         '-print_format', 'json', '-show_format', '-show_streams', filePath],
       {
         timeout: 30_000,
+        signal,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true
       }
@@ -466,7 +470,6 @@ export async function concatNormalizedClips(clipPaths: string[], outMp4Path: str
   mkdirSync(outDir, { recursive: true })
 
   const listPath = join(outDir, `_concat_${Date.now()}_${process.pid}.txt`)
-  const { writeFileSync } = await import('node:fs')
   writeFileSync(listPath, `${clipPaths.map(toConcatFileLine).join('\n')}\n`, 'utf-8')
 
   try {
@@ -527,11 +530,82 @@ export async function concatNormalizedClips(clipPaths: string[], outMp4Path: str
   }
 }
 
+export async function assembleLocalVideo(
+  sourceFiles: string[],
+  outputFile: string,
+  signal: AbortSignal
+): Promise<VideoProbeMeta> {
+  const outDir = dirname(outputFile)
+  const clips = []
+  let totalDuration = 0
+  for (const source of sourceFiles) {
+    const meta = await probeVideo(source, LOCAL_VIDEO_FORMATS, signal)
+    if (meta.durationSec < 0.3 || meta.width <= 0 || meta.height <= 0 || meta.width * meta.height > 3840 * 2160) {
+      throw new Error('视频素材缺少有效画面、短于 0.3 秒或超过本地拼接分辨率上限')
+    }
+    totalDuration += meta.durationSec
+    if (totalDuration > 180) throw new Error('本地视频拼接合计时长不能超过 180 秒')
+    clips.push({ source, meta })
+  }
+  const [width, height] = clips[0].meta.width >= clips[0].meta.height ? [1280, 720] : [720, 1280]
+  const normalized: string[] = []
+  for (const { source, meta } of clips) {
+    // Decode using the local file protocol and allowlisted containers. The canvas
+    // follows the first clip; padding keeps the full screen recording visible.
+    const clip = `normalized-${normalized.length}.mkv`
+    const canvas = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,fps=30,setsar=1`
+    await runFfmpeg([
+      '-nostdin', '-n', '-v', 'error', '-xerror', '-filter_threads', '1',
+      '-protocol_whitelist', 'file', '-format_whitelist', LOCAL_VIDEO_FORMATS, '-threads', '2', '-i', source,
+      ...(meta.hasAudio ? [] : ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000']),
+      '-map', '0:v:0', '-map', meta.hasAudio ? '0:a:0' : '1:a:0', '-map_metadata', '-1', '-map_chapters', '-1',
+      '-vf', canvas, '-af', 'apad', '-t', formatSec(meta.durationSec),
+      '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', join(outDir, clip)
+    ], 60_000, signal)
+    normalized.push(clip)
+  }
+  const manifest = join(outDir, 'video-segments.txt')
+  writeFileSync(manifest, `${normalized.map((name) => `file '${name}'`).join('\n')}\n`, { flag: 'wx' })
+  await runFfmpeg([
+    '-nostdin', '-n', '-v', 'error', '-xerror', '-protocol_whitelist', 'file',
+    '-f', 'concat', '-safe', '1', '-i', manifest, '-c:v', 'copy', '-c:a', 'aac',
+    '-af', 'aresample=async=1:first_pts=0', '-movflags', '+faststart', outputFile
+  ], 30_000, signal)
+  const verified = await verifyPackageMedia(outputFile, false, signal)
+  if (!verified || verified.width !== width || verified.height !== height ||
+      Math.abs(verified.durationSec - totalDuration) > 0.08 * clips.length + 0.1) {
+    throw new Error('拼接成片的尺寸或时长与已核验素材不符')
+  }
+  return verified
+}
+
+export async function captureLocalVideoFrame(
+  source: string,
+  seconds: number,
+  outputFile: string,
+  signal: AbortSignal
+): Promise<void> {
+  const video = await probeVideo(source, LOCAL_VIDEO_FORMATS, signal)
+  if (seconds < 0 || !Number.isFinite(seconds) || seconds >= video.durationSec ||
+      video.width <= 0 || video.height <= 0 || video.width * video.height > 3840 * 2160) {
+    throw new Error('取帧时间超出素材范围，或视频尺寸不受支持')
+  }
+  await runFfmpeg([
+    '-nostdin', '-n', '-v', 'error', '-xerror', '-protocol_whitelist', 'file',
+    '-format_whitelist', LOCAL_VIDEO_FORMATS, '-threads', '2',
+    '-ss', formatSec(seconds), '-i', source, '-map', '0:v:0', '-map_metadata', '-1',
+    '-frames:v', '1', '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2',
+    '-c:v', 'png', '-threads', '1', '-f', 'image2', '-update', '1', outputFile
+  ], 30_000, signal)
+  await verifyPackageMedia(outputFile, true, signal)
+}
+
 /** Bounded decode for local content packages. Never open playlists or network sources. */
-export async function verifyPackageMedia(filePath: string, image: boolean): Promise<VideoProbeMeta | null> {
+export async function verifyPackageMedia(filePath: string, image: boolean, signal?: AbortSignal): Promise<VideoProbeMeta | null> {
   const path = resolve(filePath)
-  const formats = image ? 'png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,gif' : 'mov,matroska,webm'
-  const opts = { timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
+  const formats = image ? 'png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,gif' : LOCAL_VIDEO_FORMATS
+  const opts = { timeout: 30_000, signal, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
   const input = ['-protocol_whitelist', 'file', '-format_whitelist', formats, '-threads', '1', '-i', path]
   const result = await execFileAsync('ffmpeg', [
     '-nostdin', '-v', image ? 'error' : 'info', '-xerror', ...input, '-map', '0:v:0', '-an',
@@ -541,7 +615,7 @@ export async function verifyPackageMedia(filePath: string, image: boolean): Prom
   if (!/^frame=[1-9]\d*\r?$/m.test(result.stdout)) throw new Error('媒体没有可解码画面')
   if (image) return null
 
-  const video = await probeVideo(path, formats)
+  const video = await probeVideo(path, formats, signal)
   const frames = [...result.stdout.matchAll(/^frame=(\d+)\r?$/gm)]
   const totalFrames = Number(frames.at(-1)?.[1] ?? 0)
   const blackFrames = (result.stderr.match(/\[Parsed_blackframe_\d+[^\]]*\] frame:\d+/g) ?? []).length

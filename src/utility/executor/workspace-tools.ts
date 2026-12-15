@@ -310,6 +310,9 @@ function readDraftChunk(
   maxBytes: number
 ): Extract<WorkspaceToolResult, { type: 'delivery_chunk' }> {
   assertDraftKeySyntax(key)
+  if (ctx.outputs.some((output) => output.key === key && output.kind === 'image')) {
+    throw new WorkspaceToolRecoverableError('BINARY_OUTPUT', '图片草稿不可作为文本读取', { key })
+  }
   const draft = ctx.drafts.get(key)
   if (!draft) {
     throw new WorkspaceToolRecoverableError('DELIVERY_NOT_FOUND', `交付键「${key}」尚未写入草稿`)
@@ -446,7 +449,7 @@ const AGENT_WRITE_DELIVERY: WorkspaceToolDefinition = {
     if (formatError) {
       throw new WorkspaceToolRecoverableError('INVALID_OUTPUT_KEY', formatError, { key: input.key })
     }
-    if (!ctx.outputs.some((output) => output.key === input.key)) {
+    if (!ctx.outputs.some((output) => output.key === input.key && output.kind !== 'image')) {
       throw new WorkspaceToolRecoverableError(
         'UNKNOWN_OUTPUT_KEY',
         `交付键「${input.key}」未在当前任务执行契约中声明`,

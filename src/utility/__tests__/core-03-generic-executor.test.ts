@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,10 +8,11 @@ import type { SkillMeta } from '../../shared/contracts'
 import { genericDocumentExecution, videoExecution } from '../../shared/execution'
 import { readContentPackage } from '../acceptance/content-package'
 import { runWorkflowLoop } from '../bot/workflow'
-import { confirmPlan, previewPlan } from '../coordinator/planner'
+import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import { isRunActive } from '../runtime/run-controller'
+import { verifyPackageMedia } from '../media/ffprobe-ffmpeg'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { StructuredCliResult } from '../runtime/cli-runner'
 import { runStructuredCli } from '../runtime/cli-runner'
@@ -316,6 +318,159 @@ describe('CORE-03 explicit execution and generic agent', () => {
       expect(result.run.status).toBe('failed')
       expect(result.run.errorMessage).toContain('research 无权调用工具 export_jianying_and_ffmpeg')
       expect(store.listTaskArtifacts(task.id)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('plans and assembles an authorized local SaaS demo from ordered clips without a benchmark', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({
+        name: '演示视频', category: '软件', businessProfile: { domain: 'saas_growth', purpose: 'promotion' }
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_claude' })
+      const clipIds = ['red', 'blue'].map((color) => {
+        const filePath = join(dataDir, `${color}.mp4`)
+        execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=96x64:r=30:d=0.5`,
+          '-threads', '1', '-c:v', 'mpeg4', filePath])
+        return store.createAsset({ projectId: project.id, kind: 'raw_footage', filePath, sha256: sha256Of(filePath) }).id
+      })
+      const preview = await previewPlanWithRuntime(
+        store, [], project.id, '将已登记素材剪成产品演示', undefined, dataDir,
+        async (req) => ({
+          data: req.zodSchema.parse({
+            summary: '按两个演示片段制作视频',
+            items: [{
+              key: 'demo', title: '制作产品演示视频', deliverable: '演示 MP4', description: '按指定顺序拼接',
+              taskType: 'content', agentRole: 'creative', accountTrackId: null, skuId: null, skills: [],
+              estimatedCostUsd: 0, requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+              execution: {
+                mode: 'builtin', executorId: 'video_assembly', runtimeId: 'local_builtin', inputArtifactIds: clipIds,
+                expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }]
+              }
+            }]
+          }), rawOutput: '', modelUsed: 'fixture-planner', durationMs: 1
+        })
+      )
+      const [task] = confirmPlan(store, { projectId: project.id, previewToken: preview.previewToken }).createdTasks
+      const completed = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async () => { throw new Error('unexpected model invocation') }
+      })
+      expect(completed.run.runtimeId).toBe('local_builtin')
+      expect(completed.task.status, completed.run.errorMessage ?? undefined).toBe('review')
+      const asset = store.getAsset(completed.run.artifactIds[0])!
+      expect(asset).toMatchObject({ kind: 'generated_video', verificationStatus: 'verified' })
+      expect(JSON.parse(asset.metadataJson).sourceVersions.map(({ assetId }: { assetId: string }) => assetId)).toEqual(clipIds)
+      expect(await verifyPackageMedia(asset.filePath, false)).toMatchObject({ width: 1280, height: 720 })
+      const samplePixel = (seconds: string) => execFileSync('ffmpeg', [
+        '-v', 'error', '-ss', seconds, '-i', asset.filePath, '-frames:v', '1',
+        '-vf', 'scale=1:1', '-threads', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+      ])
+      const red = samplePixel('0.2')
+      const blue = samplePixel('0.7')
+      expect(red[0]).toBeGreaterThan(red[2])
+      expect(blue[2]).toBeGreaterThan(blue[0])
+      expect(store.getMonthlySpend({ projectId: project.id })).toBe(0)
+      expect(store.reviewTask({ taskId: task.id, decision: 'approve' }).status).toBe('done')
+
+      const changedInput = store.getAsset(clipIds[0])!
+      writeFileSync(changedInput.filePath, 'changed video')
+      const revised = store.createTask({
+        projectId: project.id, title: '重跑演示', taskType: 'content', agentRole: 'creative', execution: task.execution
+      })
+      const failure = await runTaskExecutor({ store, guardrails, dataDir, taskId: revised.id })
+      expect(failure.run.errorMessage).toContain('哈希与登记版本不一致')
+      expect(store.listTaskArtifacts(revised.id)).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('accepts copy, a captured PNG and safe CSV together, with no partial registration', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({
+        name: '演示交付', category: '软件', businessProfile: { domain: 'saas_growth', purpose: 'promotion' }
+      })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
+      const clipPath = join(dataDir, 'demo.mp4')
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=96x64:r=30:d=0.6',
+        '-threads', '1', '-c:v', 'mpeg4', clipPath])
+      const clip = store.createAsset({
+        projectId: project.id, kind: 'raw_footage', filePath: clipPath, sha256: sha256Of(clipPath), durationMs: 600
+      })
+      const preview = await previewPlanWithRuntime(store, [], project.id, '交付介绍、视频截图与 CSV', undefined, dataDir,
+        async (req) => ({
+          data: req.zodSchema.parse({
+            summary: '同一任务交付三项',
+            items: [{
+              key: 'bundle', title: '产品图文数据', deliverable: '文案、PNG、CSV', description: '使用已登记素材',
+              taskType: 'content', agentRole: 'creative', accountTrackId: null, skuId: null, skills: [],
+              estimatedCostUsd: 0, requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+              execution: {
+                mode: 'agent', executorId: 'generic_agent', runtimeMode: 'workspace', runtimeId: 'cli_codex',
+                inputArtifactIds: [clip.id],
+                expectedOutputs: [
+                  { key: 'copy', kind: 'document', required: true, acceptanceCriteria: [] },
+                  { key: 'shot', kind: 'image', required: true, acceptanceCriteria: [] },
+                  { key: 'data', kind: 'structured_data', format: 'csv', required: true, acceptanceCriteria: [] }
+                ]
+              }
+            }]
+          }), rawOutput: '', modelUsed: 'fixture', durationMs: 1
+        }))
+      const [task] = confirmPlan(store, { projectId: project.id, previewToken: preview.previewToken }).createdTasks
+      const text = { action: 'tool', toolId: 'agent_write_delivery', key: 'copy', body: '产品使用说明', summary: null }
+      const capture = {
+        action: 'tool', toolId: 'agent_capture_frame', key: 'shot',
+        body: JSON.stringify({ artifactId: clip.id, seconds: 0.2 }), summary: null
+      }
+      const table = {
+        action: 'tool', toolId: 'agent_write_delivery', key: 'data', summary: null,
+        body: JSON.stringify({
+          schemaVersion: 1, source: 'fixture', scope: '首日',
+          rows: [{ visits: 14, note: '=1+1' }, { visits: -4, note: '说明, "原文"' }]
+        })
+      }
+      const finish = { action: 'finish', toolId: null, key: null, body: null, summary: '已交付三项' }
+      const prompts: string[] = []
+      const run = (actions: object[]) => {
+        prompts.length = 0
+        let turn = 0
+        return runTaskExecutor({
+          store, guardrails, dataDir, taskId: task.id,
+          cliRunnerOverride: async (req) => {
+            prompts.push(req.prompt)
+            return { data: req.zodSchema.parse(actions[turn++] ?? finish), rawOutput: '', modelUsed: 'fixture', durationMs: 1 }
+          }
+        })
+      }
+      const fakeImage = await run([{ ...text, key: 'shot' }, finish])
+      expect(fakeImage.run.status).toBe('failed')
+      expect(prompts[1]).toContain('UNKNOWN_OUTPUT_KEY')
+      const incomplete = await run([text, capture, finish])
+      expect(incomplete.run.status).toBe('failed')
+      expect(prompts[3]).toContain('缺少必需输出：data')
+      expect(store.listTaskArtifacts(task.id)).toEqual([])
+
+      const completed = await run([text, capture, table, finish])
+      expect(completed.task.status, completed.run.errorMessage ?? undefined).toBe('review')
+      expect(completed.run.artifactIds).toHaveLength(3)
+      const assets = store.listTaskArtifacts(task.id)
+      const image = assets.find(({ kind }) => kind === 'image')!
+      expect(await verifyPackageMedia(image.filePath, true)).toBeNull()
+      expect(JSON.parse(image.metadataJson).capture).toMatchObject({ artifactId: clip.id, seconds: 0.2, sha256: clip.sha256 })
+      const csv = assets.find(({ kind }) => kind === 'structured_data')!
+      expect(csv.filePath.endsWith('.csv')).toBe(true)
+      const lines = readFileSync(csv.filePath, 'utf8').split('\r\n')
+      expect(lines[0]).toBe('"visits","note"')
+      expect(lines[1]).toContain(String.fromCharCode(39) + '=1+1')
+      expect(lines[2]).toContain('"说明, ""原文')
+      expect(store.reviewTask({ taskId: task.id, decision: 'approve' }).status).toBe('done')
     } finally {
       store.close()
     }

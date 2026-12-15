@@ -618,7 +618,7 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
       expect(prompt).toContain('"entryToolStatus":"implemented"')
       expect(prompt).toContain('"acceptsInputArtifactIds":true')
       expect(prompt).toContain('local_builtin')
-      expect(prompt).toContain('"coordinator":["generic_agent"]')
+      expect(prompt).toContain('"coordinator":["generic_agent","video_assembly"]')
       expect(prompt).toContain('"growth_analyst":["generic_agent"]')
       expect(prompt).not.toContain('Coordinator 仅负责生成计划预览与任务编排确认')
       expect(prompt).not.toContain('首版暂未接入自动数据回流执行器')

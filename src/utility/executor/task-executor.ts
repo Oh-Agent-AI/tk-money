@@ -17,6 +17,7 @@ import type {
 } from '../../shared/contracts'
 import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import { executeVideoAssembly } from './video-assembly'
 import { executeGenericAgentTask } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
@@ -549,7 +550,10 @@ export async function runTaskExecutor(
   }
 
   // 执行 Agent 的绑定同样按项目解析：项目自设 > 全局默认（界面第 1 波暂不做项目级入口）
-  const binding = store.getRuntimeBinding(task.agentRole, task.projectId)
+  const roleBinding = store.getRuntimeBinding(task.agentRole, task.projectId)
+  const binding: RuntimeBinding = dispatch.kind === 'run' && dispatch.executorId === 'video_assembly'
+    ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null }
+    : roleBinding
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
   if (dispatch.kind === 'human') {
@@ -696,6 +700,10 @@ export async function runTaskExecutor(
         cliRunner,
         skills,
         pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision })
+      })
+    } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
+      result = await executeVideoAssembly({
+        store, guardrails, task, run, execution: dispatch.execution, runWorkDir, signal: controller.signal
       })
     } else if (executorId === 'video_research') {
       result = await executeResearchTask({

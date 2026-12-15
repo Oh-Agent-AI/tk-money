@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { constants, copyFileSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { OutputSpec, Task, TaskExecution } from '../../shared/contracts'
+import { randomUUID } from 'node:crypto'
+import type { Asset, OutputSpec, Task, TaskExecution } from '../../shared/contracts'
 import { readExecutionLimits, workspaceRuntimeGapReason } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -31,7 +32,28 @@ import {
   type WorkspaceDraft,
   type WorkspaceToolContext
 } from './workspace-tools'
+import { captureLocalVideoFrame, computeFileSha256 } from '../media/ffprobe-ffmpeg'
+import { MAX_SOURCE_BYTES, stageVideo } from '../media/stage-video'
+import { getToolSpec } from '../tools/tool-registry'
+import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { ArtifactInputError } from './artifact-input'
+
+const CAPTURE_FRAME = 'agent_capture_frame'
+const frameRequestSchema = z.object({
+  key: z.string(),
+  artifactId: z.string(),
+  seconds: z.number().finite().nonnegative()
+}).strict()
+
+interface CapturedFrame {
+  filePath: string
+  sha256: string
+  artifactId: string
+  artifactVersion: number
+  sourceSha256: string
+  seconds: number
+}
+export type WorkspaceDelivery = { key: string; body: string } | { key: string; frame: CapturedFrame }
 
 const MAX_RECOVERABLE_REJECTIONS = 2
 const MAX_ACTION_STRING = 256
@@ -68,6 +90,7 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
           artifactId: { type: 'string' },
           key: { type: 'string' },
           body: { type: 'string' },
+          seconds: { type: 'number', minimum: 0 },
           offset: { type: 'integer' },
           maxBytes: { type: 'integer' }
         }
@@ -184,10 +207,11 @@ export async function runWorkspaceAgent(input: {
   outputs: OutputSpec[]
   execution: TaskExecution
   artifactInputs: ReturnType<typeof loadArtifactInputs>
+  videos?: Asset[]
   recordInputReads?: (ranges: ReadonlyMap<string, readonly WorkspaceInputReadRange[]>) => void
   /** @deprecated legacy callback; new callers should use recordInputReads. */
   recordInputsSent?: (ids: ReadonlySet<string>) => void
-}): Promise<{ summary: string; modelUsed: string | null; deliveries: Array<{ key: string; body: string }> }> {
+}): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
     recordInputReads
@@ -205,10 +229,26 @@ export async function runWorkspaceAgent(input: {
     throw new Error('WORKSPACE_TOOL_UNAVAILABLE：当前任务契约与角色没有可用的受控工作区工具')
   }
   const allowedToolIds = new Set(allowedTools.map((tool) => tool.id))
+  const videoById = new Map(input.videos?.map((asset) => [asset.id, asset]))
+  const captureSpec = getToolSpec(CAPTURE_FRAME)
+  if (videoById.size > 0 && outputs.some(({ kind }) => kind === 'image') &&
+      captureSpec?.status === 'implemented' && captureSpec.allowedRoles.includes(task.agentRole)) {
+    allowedToolIds.add(CAPTURE_FRAME)
+  }
   const requiredOutputs = outputs.filter(({ required }) => required).map(({ key }) => key)
 
   const stagingDir = createWorkspaceStagingDir(request.workDir)
   const drafts = new Map<string, WorkspaceDraft>()
+  const frames = new Map<string, CapturedFrame>()
+  const videoCopies = new Map<string, string>()
+  let videoBytesLeft = MAX_SOURCE_BYTES
+  const assertVideoCurrent = (asset: Asset): void => {
+    const current = store.getAsset(asset.id)
+    if (!current || current.versionNo !== asset.versionNo || current.sha256 !== asset.sha256 ||
+        acceptedArtifactRejectionReason(store, task.projectId, current)) {
+      throw new WorkspaceToolViolationError('WORKSPACE_VIDEO_CHANGED', `视频素材 ${asset.id} 的登记版本或验收状态已变化`)
+    }
+  }
   const readRanges = new Map<string, WorkspaceInputReadRange[]>()
   const budget = {
     inputReadBytes: 0,
@@ -313,6 +353,12 @@ export async function runWorkspaceAgent(input: {
     '旧版单动作格式仍然兼容，但推荐批量 actions。',
     '可用工具（仅以下宿主工具会执行，任何原生 CLI 工具都未授权）：',
     buildToolPrompt(allowedTools),
+    ...(allowedToolIds.has(CAPTURE_FRAME) ? [
+      'agent_capture_frame 输入 {"key":"图片交付键","artifactId":"声明的视频 ID","seconds":0}。',
+      `可取帧视频：${JSON.stringify([...videoById.values()].map(({ id, versionNo, durationMs }) => ({
+        id, version: versionNo, durationMs
+      })))}`
+    ] : []),
     'agent_read_input 输入 {"artifactId":"...", "offset":0, "maxBytes":16384}；只按返回的字节范围读取，必须结合 eof/nextOffset 判断是否读完。',
     'agent_write_delivery 输入 {"key":"...", "body":"完整正文"}；写入或替换草稿；修改前可用 agent_read_delivery 分块读回当前草稿。',
     '交付键必须已在执行契约中声明；禁止 schema/output/stage/turn-*/.host 和 Windows 保留名。不得伪造哈希或尝试路径逃逸。',
@@ -320,7 +366,7 @@ export async function runWorkspaceAgent(input: {
     `交付要求：${JSON.stringify(outputs)}`
   ].join('\n')
 
-  let finalResult: { summary: string; deliveries: Array<{ key: string; body: string }> } | null = null
+  let finalResult: { summary: string; deliveries: WorkspaceDelivery[] } | null = null
   try {
     for (let turn = 1; turn <= limits.maxToolTurns; turn++) {
       if (request.signal?.aborted) throw createAbortError('Workspace run cancelled')
@@ -474,7 +520,7 @@ export async function runWorkspaceAgent(input: {
             recoverable(receipt, turn, null, null, { missingOutputs: missing })
             continue
           }
-          const deliveries: Array<{ key: string; body: string }> = []
+          const deliveries: WorkspaceDelivery[] = []
           for (const [key, draft] of drafts) {
             const bytes = readFileSync(draft.path)
             const hash = createHash('sha256').update(bytes).digest('hex')
@@ -486,7 +532,13 @@ export async function runWorkspaceAgent(input: {
               record('finish', key, turn, false, error.message, { code: error.code })
               throw error
             }
-            deliveries.push({ key, body: bytes.toString('utf8') })
+            const frame = frames.get(key)
+            if (frame) {
+              assertVideoCurrent(videoById.get(frame.artifactId)!)
+              deliveries.push({ key, frame })
+            } else {
+              deliveries.push({ key, body: bytes.toString('utf8') })
+            }
           }
           turnFinished = { summary: action.summary }
           finalResult = { summary: action.summary, deliveries }
@@ -516,7 +568,7 @@ export async function runWorkspaceAgent(input: {
             )
           }
           const definition = getWorkspaceToolDefinition(toolId)
-          if (!definition) {
+          if (!definition && toolId !== CAPTURE_FRAME) {
             throw new WorkspaceToolViolationError(
               'WORKSPACE_TOOL_NOT_REGISTERED',
               `未注册的宿主工具：${toolId}`
@@ -547,7 +599,50 @@ export async function runWorkspaceAgent(input: {
           if (action.input == null && action.key == null) {
             throw new WorkspaceToolRecoverableError('INVALID_TOOL_INPUT', `${toolId} 缺少输入`)
           }
-          const result = executeWorkspaceTool(definition, rawInput, context)
+          if (toolId === CAPTURE_FRAME) {
+            let frameInput: unknown = rawInput
+            if (action.input == null && action.body && Buffer.byteLength(action.body) <= 1024) {
+              try {
+                frameInput = { ...JSON.parse(action.body), key: action.key }
+              } catch {
+                frameInput = null
+              }
+            }
+            const parsed = frameRequestSchema.safeParse(frameInput)
+            if (!parsed.success || !outputs.some(({ key, kind }) => key === parsed.data.key && kind === 'image')) {
+              throw new WorkspaceToolRecoverableError('INVALID_FRAME_INPUT', '取帧需要已声明的图片交付键、视频 ID 和有效时间点')
+            }
+            const { key, artifactId, seconds } = parsed.data
+            const asset = videoById.get(artifactId)
+            if (!asset || !request.signal) {
+              throw new WorkspaceToolViolationError('WORKSPACE_FRAME_SOURCE_DENIED', '只允许从本任务声明的视频素材取帧')
+            }
+            assertVideoCurrent(asset)
+            const captureSignal = AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))])
+            let source = videoCopies.get(asset.id)
+            const sourceSha256 = asset.sha256.trim().toLowerCase()
+            if (!source) {
+              source = join(stagingDir, `source-${randomUUID()}`)
+              videoBytesLeft -= await stageVideo(asset.filePath, source, videoBytesLeft, captureSignal)
+              if (await computeFileSha256(source) !== sourceSha256) {
+                throw new WorkspaceToolViolationError('WORKSPACE_VIDEO_CHANGED', `视频素材 ${asset.id} 的哈希不符`)
+              }
+              videoCopies.set(asset.id, source)
+            }
+            const path = join(stagingDir, `frame-${randomUUID()}.png`)
+            await captureLocalVideoFrame(source, seconds, path, captureSignal)
+            const sha256 = await computeFileSha256(path)
+            const size = statSync(path).size
+            const version = (drafts.get(key)?.version ?? 0) + 1
+            drafts.set(key, { key, path, sha256, size, version })
+            frames.set(key, { filePath: path, sha256, artifactId, artifactVersion: asset.versionNo, sourceSha256, seconds })
+            turnReceipts.push({ type: 'delivery_written', toolId, key, size, sha256, version, status: 'staged' })
+            record(toolId, key, turn, true, '宿主已从登记视频取帧', {
+              actionIndex, artifactId, sourceSha256, seconds, sha256, size, version
+            })
+            continue
+          }
+          const result = executeWorkspaceTool(definition!, rawInput, context)
           if (result.type === 'input_chunk') {
             const receipt: ActionReceipt = {
               type: 'input_chunk',
@@ -657,6 +752,12 @@ export async function runWorkspaceAgent(input: {
           recoverableRejections
         }
       )
+    }
+    for (const delivery of finalResult.deliveries) {
+      if (!('frame' in delivery)) continue
+      const filePath = join(request.workDir, `${delivery.key}.png`)
+      copyFileSync(delivery.frame.filePath, filePath, constants.COPYFILE_EXCL)
+      delivery.frame = { ...delivery.frame, filePath }
     }
     return { ...finalResult, modelUsed }
   } catch (error) {

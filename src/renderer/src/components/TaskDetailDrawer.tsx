@@ -334,7 +334,7 @@ export function TaskDetailDrawer() {
               <ArtifactEmptyState onOpenStudio={() => handleOpenInStudio()} />
             )}
             {!hasActiveRun && ['general', 'content'].includes(task.taskType) &&
-              !task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'structured_data') &&
+              !task.execution?.expectedOutputs.some((output) => output.required && (output.kind === 'structured_data' || output.kind === 'image')) &&
               ['todo', 'needs_you', 'review'].includes(task.status) && (
               <ContentPackageEditor key={task.id} task={task} assets={assets}
                 onSaved={() => loadProjectData(task.projectId)} />

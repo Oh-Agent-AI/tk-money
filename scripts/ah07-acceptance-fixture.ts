@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,7 +24,7 @@ const memoryMarker = 'Fixture evidence: the comparison observed 37 visits'
 const output = (key: string, kind: OutputKind) => ({ key, kind, required: true, acceptanceCriteria: [] })
 const documentOutput = output('brief', 'document')
 const contract = (executorId = 'generic_agent', expectedOutputs = [documentOutput]) => ({
-  mode: 'agent', executorId, runtimeId: null, inputArtifactIds: [], expectedOutputs
+  mode: 'agent', executorId, runtimeId: null as string | null, inputArtifactIds: [] as string[], expectedOutputs
 })
 const payload = <T>(req: StructuredCliRequest<T>, value: unknown): StructuredCliResult<T> => ({
   data: req.zodSchema.parse(value), rawOutput: '', modelUsed: 'fixture', durationMs: 0
@@ -75,6 +76,8 @@ try {
         })
         execution = {
           taskStatus: attempt.task.status, toolCalls, registered: attempt.run.artifactIds.length,
+          runtimeId: attempt.run.runtimeId,
+          kinds: attempt.run.artifactIds.map((id) => store.getAsset(id)?.kind),
           reason: attempt.run.errorMessage ?? attempt.task.blockedReason
         }
       }
@@ -88,8 +91,21 @@ try {
 
   findings.E01 = await plan(retail.id, '分析童鞋竞品价格', () => item('分析童鞋竞品价格'), null, true)
   findings.E02 = await plan(retail.id, '为商品制作营销文案', () => item('为商品制作营销文案', { taskType: 'content', agentRole: 'creative' }), null, true)
+  const demoClips = ['red', 'blue'].map((color) => {
+    const filePath = join(dir, `demo-${color}.mp4`)
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=96x64:r=30:d=0.5`,
+      '-threads', '1', '-c:v', 'mpeg4', filePath])
+    return store.createAsset({
+      projectId: saas.id, kind: 'raw_footage', filePath,
+      sha256: createHash('sha256').update(readFileSync(filePath)).digest('hex')
+    }).id
+  })
   findings.E03 = await plan(saas.id, '为候选产品制作演示视频', () => item('为候选产品制作演示视频', {
-    taskType: 'content', agentRole: 'creative', execution: contract('video_replication', [output('video', 'video')])
+    taskType: 'content', agentRole: 'creative',
+    execution: {
+      mode: 'builtin', executorId: 'video_assembly', runtimeId: 'local_builtin',
+      inputArtifactIds: demoClips, expectedOutputs: [output('video', 'video')]
+    }
   }), null, true)
   findings.E04 = {
     ...(await plan(saas.id, '研究广告投流策略', () => item('研究广告投流策略', { description: '比较广告花费模型，只做研究' }), null, true)),
@@ -122,10 +138,40 @@ try {
       reason: result.run.errorMessage ?? result.task.blockedReason }
   }
   const textAndData = [output('copy', 'document'), output('data', 'structured_data')]
+  const workspaceTask = store.createTask({
+    projectId: saas.id, title: '文案、截图、CSV 对比夹具', taskType: 'general', agentRole: 'coordinator',
+    execution: {
+      ...genericDocumentExecution(), runtimeMode: 'workspace', inputArtifactIds: [demoClips[0]],
+      expectedOutputs: [
+        textAndData[0], output('image', 'image'), { ...textAndData[1], format: 'csv' }
+      ]
+    }
+  })
+  const workspaceActions = [
+    { action: 'tool', toolId: 'agent_write_delivery', key: 'copy', body: 'Fixture copy', summary: null },
+    { action: 'tool', toolId: 'agent_capture_frame', key: 'image',
+      body: JSON.stringify({ artifactId: demoClips[0], seconds: 0.2 }), summary: null },
+    { action: 'tool', toolId: 'agent_write_delivery', key: 'data',
+      body: JSON.stringify({ schemaVersion: 1, source: 'fixture', scope: 'isolated', rows: [{ visits: 37 }] }), summary: null },
+    { action: 'finish', toolId: null, key: null, body: null, summary: 'Fixture bundle' }
+  ]
+  let workspaceTurns = 0
+  const workspaceResult = await runTaskExecutor({
+    store, guardrails, dataDir: dir, taskId: workspaceTask.id,
+    cliRunnerOverride: async (request) => payload(request, workspaceActions[workspaceTurns++])
+  })
+  const workspaceAssets = workspaceResult.run.artifactIds.map((id) => store.getAsset(id)!)
+  const csv = workspaceAssets.find(({ filePath }) => filePath.endsWith('.csv'))
   findings.E06 = {
     requestedImage: await media([textAndData[0], output('image', 'image'), textAndData[1]]),
     textAndData: await media(textAndData),
-    missingRequiredData: await media(textAndData, true)
+    missingRequiredData: await media(textAndData, true),
+    workspaceBundle: {
+      status: workspaceResult.task.status, turns: workspaceTurns,
+      kinds: workspaceAssets.map(({ kind }) => kind), csvPresent: Boolean(csv),
+      csvContainsFixtureRow: csv ? readFileSync(csv.filePath, 'utf8').split('\r\n')[1] === '"37"' : false,
+      reason: workspaceResult.run.errorMessage ?? workspaceResult.task.blockedReason
+    }
   }
 
   const research = store.createTask({

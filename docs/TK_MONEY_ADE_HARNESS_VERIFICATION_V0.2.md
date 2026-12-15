@@ -1,7 +1,7 @@
 # TK-Money ADE / Harness V0.2 验收进展
 
 > 状态：FIX-01～FIX-07 集成后验证稿（2026-12-15）。
-> 当前验证分支：`fix/ade-harness-v0.2`（基于 `0f343fd`）；历史对比基线：`dceac65`。
+> Windows 验证分支：`fix/ade-harness-v0.2`（基于 `0f343fd`）。Linux 合并验证基于主线 `765a17a`。历史对比基线：`dceac65`。
 > 相关文档：[架构原则 V0.2](./TK_MONEY_ADE_HARNESS_PRINCIPLES_V0.2.md) · [缺陷修复规格 V0.2](./TK_MONEY_ADE_HARNESS_V0.2_FIX_SPEC.md) · [经营闭环 MVP V0.2](./TK_MONEY_GENERALIZED_BUSINESS_LOOP_MVP_V0.2.md) · [试点验收记录](./TK_MONEY_CORE_08_PILOT_EVIDENCE.md)
 
 ## 1. 本次集成验证结果（Windows，2026-12-15）
@@ -16,7 +16,7 @@
 | 真实 Codex / Claude Runtime | — | 未运行；Codex 最近记录仍为 HTTP 401 |
 | 真实 MiniMax / 平台发布 | — | 未运行；真实付费仍被可信上限门禁阻断 |
 
-本次提交只包含 ADE/Harness 修复，不包含并行 Browser Harness 工作流的改动与测试。
+上述 Windows 检查来自 FIX 集成记录。Linux 合并验证覆盖 77 个测试文件，768 项通过、1 项跳过。类型检查、构建、验收夹具与 Electron 桌面冒烟均通过。
 
 测试计数较基线 `604 passed / 1 skipped` 增加；新增/扩展的 ADE 测试包括：`artifact-input.test.ts`、`workspace-agent.test.ts`、`planner-v02-fixes.test.ts`、`memory-approval.test.ts`、`db-migration-v23.test.ts`、`cost-reservation-bridge.test.ts`、`cost-reservation-rpc.test.ts`，并更新了 `core-02`、`core-03`、`core-06`、`core-08`、`cli-runtime`、`runtime-executor-integration` 等既有测试。
 
@@ -31,10 +31,10 @@
 | --- | --- | --- |
 | E01 童鞋竞品价格 | 工程夹具：固定提案走 `generic_agent`，mock CLI 返回文档并进入 review；无视频拆解强制。 | 未用真实模型或真实竞品数据，不是人工验收结论。 |
 | E02 电商营销文案 | 工程夹具：`creative` + `generic_agent`，mock 文档进入 review。 | 未用真实模型，不是人工验收结论。 |
-| E03 SaaS 产品演示视频 | 工程夹具保留 `video_replication` 视频契约；本次夹具输出 `needs_you`，原因仍是缺少竞品分镜蓝图，未产出视频。 | E03 视频场景待验，不能声称可用或已验收。 |
+| E03 SaaS 产品演示视频 | Linux 工程夹具经 `video_assembly` 将两段本地素材拼接为 MP4，宿主解码核验后进入人工验收。 | 真实产品素材、模型选路与试点验收待验证。 |
 | E04 投流策略研究 | 工程夹具：研究提案经 `generic_agent` + mock CLI 执行，读取内存 store 月支出。 | 不联系广告平台，不能证明真实资金流水无扣费。 |
 | E05 比较网站购买流程 | 工程夹具：规划与 mock 执行返回文档；不访问网站。 | 不能证明真实网站浏览或购买流程端到端。 |
-| E06 多种必需产物 | 工程夹具覆盖文本 + 结构化数据、缺必需项、请求 image 等场景；必需输出齐全才登记。 | 图片 + CSV 完整场景待验；不能把 E06 整体记为通过。 |
+| E06 多种必需产物 | Linux 工程夹具在同一次运行登记文案、视频取帧 PNG 和 CSV。回归测试覆盖文本冒充图片、缺项零登记和人工验收。 | 模型动作用夹具模拟，真实 Runtime 和业务素材待验证。 |
 | E07 上游报告交接 | Prompt 传递夹具：mock runner 检查 marker 并构造不同输出；trace 标 `included`。`artifact-input` / `workspace-agent` 测试覆盖已验收输入、显式选择、大输入分块与实际读取 trace。 | 夹具本身不证明真实 Runtime 理解/使用；推理模式 `sent` 不等于实际使用，workspace `read` 才记录读取范围。 |
 | E08 不合法计划 | 工程夹具覆盖缺失依赖的业务错误：第一次拒绝、第二次通过。`planner-v02-fixes` 覆盖无效 JSON/缺字段快照、审计、喂回修复与二次失败。 | mock Planner，不代表真实模型修复成功率。 |
 | E09 未注册执行器 | 工程夹具：未知执行器明确拒绝；再次引用仍拒绝整份提案。Planner 能力表改由真实 ToolSpec/执行器注册表生成。 | mock Planner；真实模型能力选择待实测。 |
@@ -62,12 +62,12 @@
 - **真实 Runtime**：Codex 最近记录仍为 HTTP 401；Claude 未取得真实调用证据。E14 只是 mock 路由。
 - **真实付费**：MiniMax 可信上限/外部额度保障未提供；`maxUsd:null` 与 `i2v_slot_generate` 的注册状态使真实路径继续阻断。本轮只接通了预占/结算/释放语义与 mock 测试，未开启真实扣费。
 - **真实试点**：SaaS 推广试点与电商试点未开始；无真实发布回执、平台观测、实际成本或人工复盘。
-- **E03 / E06 图片 + CSV**：仍待验；本轮未新增原创视频或图片生产能力。
+- **E03 / E06 真实试点**：本地视频拼接与视频取帧已有工程证据。原创媒体生产仍需要对应能力。
 - **E07 / E10 / E11 / E14 / E15**：仅工程夹具、guardrail-only、mock 或纯函数观察，不构成端到端验收。
 - **退款/贷记单、供应商账单自动导入、超额/差异调整流程**：未实现，属于 FIX-02 非目标；当前只支持实际凭证登记、超额审计标记与人工结算/核销。
 - **Workspace 真实 Codex 认证**：失败会阻断；本轮工具隔离/预算测试使用真实已安装 CLI 的工具清单探测及 mock runner，未在真实认证会话下完成业务交付。
 - **确认瞬间 Workspace 探测**：异步真实 Codex 隔离探测在 `previewPlanWithRuntime` 阶段完成；`confirmPlan` 仍是同步 API，执行确认时做静态能力与契约校验。要确认瞬间重新探测需后续将确认 API 异步化或在 IPC/Bot action 前置探测。
-- **Electron 冒烟**：本轮未运行；构建和单元/集成测试通过不等于桌面端完整冒烟验证。
+- **Electron 冒烟**：Linux 合并版本已通过隔离桌面启动、文本内容包验收与状态持久化检查。
 
 ## 5. 重跑命令
 
