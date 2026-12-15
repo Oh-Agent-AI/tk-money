@@ -56,6 +56,7 @@ export interface ManagerActionToolOptions {
   policy: ManagerPolicy
   /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
   text?: string
+  browserAuthorizationText?: string
   startWorkflow?: (projectId: string) => void
   resetTaskFailures?: (taskId: string) => void
 }
@@ -218,7 +219,8 @@ function performManagerAction(
         store,
         projectId,
         proposal: action.payload,
-        prompt: options.text
+        prompt: options.text,
+        browserAuthorizationText: options.browserAuthorizationText
       })
       const message = appendBotMessage(store, {
         projectId,
@@ -270,7 +272,7 @@ function performManagerAction(
         const reason = nonAutomaticReason(task)
         throw new Error(`任务「${task.title}」当前不满足自动执行条件：${reason}`)
       }
-      return applied(`任务「${task.title}」已提交给执行循环`, true)
+      return applied(`任务「${task.title}」符合自动执行条件，已请求唤醒项目调度器。启动顺序由调度器决定`, true)
     }
 
     case 'review_delivery': {
@@ -307,23 +309,18 @@ function performManagerAction(
         throw new Error('发布任务必须走发布门禁，Manager 不得自动重试发布步骤')
       }
       const strategy = action.payload.strategy
-      if (strategy === 'retry' || strategy === 'replan') {
+      if (strategy === 'replan') {
+        throw new Error('重规划需要先提交含新执行契约的替代任务，并交由 CEO 确认')
+      }
+      if (strategy === 'retry') {
         store.transitionTask({
           taskId: task.id,
           toStatus: 'todo',
           actor: 'manager',
-          reason:
-            strategy === 'retry'
-              ? `Manager 自动重试：${envelope.reason}`
-              : `Manager 重新规划后重试：${envelope.reason}`
+          reason: `Manager 自动重试：${envelope.reason}`
         })
         options.resetTaskFailures?.(task.id)
-        return applied(
-          strategy === 'retry'
-            ? `任务「${task.title}」已按 Manager 决策重新排队执行`
-            : `任务「${task.title}」已按 Manager 重规划后的方案重新排队`,
-          true
-        )
+        return applied(`任务「${task.title}」已按原执行契约重新排队`, true)
       }
       // escalate：把阻塞交还 CEO；不改任务内容，只确保任务处于 needs_you 并落一条待办消息。
       if (task.status !== 'needs_you') {

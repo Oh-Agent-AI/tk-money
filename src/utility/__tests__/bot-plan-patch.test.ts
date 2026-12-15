@@ -1,3 +1,4 @@
+import { genericDocumentExecution } from '../../shared/execution'
 import { describe, expect, it } from 'vitest'
 import type { PlanPreview, PlanPreviewItem } from '../../shared/contracts'
 import { DEFAULT_MANAGER_POLICY, type PlanPatch } from '../../shared/manager-contracts'
@@ -27,6 +28,7 @@ function item(
     humanConfirmNote: null,
     dependsOnKey: null,
     executorSupported: true,
+    execution: genericDocumentExecution(),
     ...partial
   }
 }

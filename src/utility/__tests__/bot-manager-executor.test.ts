@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { RuntimeBinding } from '../../shared/contracts'
+import { genericDocumentExecution } from '../../shared/execution'
 import {
   DEFAULT_MANAGER_POLICY,
   type ManagerActionEnvelope,
@@ -122,6 +123,7 @@ describe('Manager 管理动作真实执行器', () => {
           humanConfirmNote: null,
           dependsOnKey: null,
           executorSupported: true,
+          execution: genericDocumentExecution(),
           priority: 'P0' as const,
           objective: '验证首轮获客假设',
           contributesTo: [{ kind: 'proposed_kr' as const, key: 'publish' }],

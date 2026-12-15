@@ -18,6 +18,7 @@ import {
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import type { AgentRole, OutputSpec, RuntimeProviderId, ToolSpec } from '../../shared/contracts'
+import { BROWSER_TOOL_NAMES, type BrowserToolName } from '../../shared/browser-harness'
 import {
   WORKSPACE_WRITER_ROLES,
   outputKeyRejectionReason,
@@ -505,10 +506,62 @@ const AGENT_READ_DELIVERY: WorkspaceToolDefinition = {
 }
 
 
+// ---------------------------------------------------------------------------
+// Browser research tools (host-issued Grant; executed asynchronously in Main)
+// ---------------------------------------------------------------------------
+
+const BROWSER_TOOL_INPUT_SCHEMAS: Record<BrowserToolName, z.ZodTypeAny> = {
+  browser_open: z.object({}).strict(),
+  browser_navigate: z.object({
+    leaseId: z.string().min(1).max(128),
+    url: z.string().min(1).max(4096)
+  }).strict(),
+  browser_snapshot: z.object({
+    leaseId: z.string().min(1).max(128),
+    offset: z.number().int().min(0).optional(),
+    maxChars: z.number().int().min(1).max(20_000).optional(),
+    expectedRevision: z.string().min(1).max(128).optional()
+  }).strict(),
+  browser_screenshot: z.object({
+    leaseId: z.string().min(1).max(128),
+    expectedRevision: z.string().min(1).max(128).optional()
+  }).strict(),
+  browser_close: z.object({
+    leaseId: z.string().min(1).max(128),
+    reason: z.string().max(200).optional()
+  }).strict()
+}
+
+const BROWSER_TOOL_DESCRIPTIONS: Record<BrowserToolName, string> = {
+  browser_open: 'Open this Run\'s host-issued anonymous read-only research browser. Input: {}. Returns a leaseId; no account cookie or existing account session is used.',
+  browser_navigate: 'Navigate the research lease to a URL allowed by the host-issued Grant. Input: {leaseId, url}. Returns a NavigationReceipt (loaded/failed/cancelled/blocked).',
+  browser_snapshot: 'Observe the loaded page as bounded host-extracted text with links/headings. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text.',
+  browser_screenshot: 'Capture the loaded page into a host-registered PNG evidence receipt. Input: {leaseId, expectedRevision?}.',
+  browser_close: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.'
+}
+
+const BROWSER_WORKSPACE_TOOLS: WorkspaceToolDefinition[] = BROWSER_TOOL_NAMES.map((id) => ({
+  id,
+  description: BROWSER_TOOL_DESCRIPTIONS[id],
+  risk: 'read' as const,
+  allowedRoles: ['research'] as AgentRole[],
+  inputSchema: BROWSER_TOOL_INPUT_SCHEMAS[id],
+  maxBytes: 20_000,
+  execute: () => {
+    throw new WorkspaceToolViolationError(
+      'BROWSER_TOOL_REQUIRES_HOST',
+      '浏览器研究工具只能由宿主 Main 进程的 BrowserHarness 执行'
+    )
+  }
+}))
+
+export const BROWSER_WORKSPACE_TOOL_IDS: ReadonlySet<string> = new Set(BROWSER_TOOL_NAMES)
+
 export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
   AGENT_READ_INPUT,
   AGENT_WRITE_DELIVERY,
-  AGENT_READ_DELIVERY
+  AGENT_READ_DELIVERY,
+  ...BROWSER_WORKSPACE_TOOLS
 ]
 
 export function getWorkspaceToolDefinition(id: string): WorkspaceToolDefinition | undefined {
@@ -525,6 +578,8 @@ export function resolveWorkspaceTools(input: {
   agentRole: AgentRole
   outputs: readonly OutputSpec[]
   inputs: readonly InputArtifactDescriptor[]
+  /** True only when this Run has a host-issued browser research Grant. */
+  browserAvailable?: boolean
 }): WorkspaceToolDefinition[] {
   const capability = workspaceRuntimeCapability(input.runtimeId)
   if (!capability.supportsWorkspace || capability.nativeToolIsolation !== 'allowlist') return []
@@ -536,6 +591,7 @@ export function resolveWorkspaceTools(input: {
     // authorized roles even when the contract currently selects zero inputs.
     if (tool.id === 'agent_read_input') return true
     if (tool.id === 'agent_write_delivery' || tool.id === 'agent_read_delivery') return input.outputs.length > 0
+    if (BROWSER_WORKSPACE_TOOL_IDS.has(tool.id)) return input.browserAvailable === true
     return false
   })
 }

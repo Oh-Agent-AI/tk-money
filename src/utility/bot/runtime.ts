@@ -217,7 +217,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
         }
       })
-      return runner.run({ projectId: targetProjectId, text: eventText, binding })
+      return runner.run({ projectId: targetProjectId, text: eventText, binding, trigger: 'event' })
     }
   })
 
@@ -429,10 +429,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           }
         })
         // 与事件唤醒共用同项目闸门：同一项目同一时刻只有一个 Manager 回合。
-        const { message } = await managerTurnGate.run(projectId, () =>
+        const { message, result } = await managerTurnGate.run(projectId, () =>
           runner.run({ projectId, text, binding })
         )
-        markManagerEventsProcessed(store, projectId, [eventId], new Date().toISOString())
+        if (result.error) resetManagerEventsToPending(store, projectId, [eventId])
+        else markManagerEventsProcessed(store, projectId, [eventId], new Date().toISOString())
         created.push(message)
         return created
       } catch (err) {

@@ -22,6 +22,8 @@ export interface UtilityBridgeOptions {
   onAgentSessionEvent?: (record: unknown) => void
   /** Utility 主动推送的 Agent 会话阶段变化（不落库） */
   onAgentSessionStatus?: (record: unknown) => void
+  /** Utility -> Main request/response (browser harness grant/tool calls). */
+  onMainRpc?: (method: string, params: unknown) => Promise<unknown> | unknown
 }
 
 interface PendingRpc {
@@ -44,6 +46,7 @@ export class UtilityBridge {
   private readonly onStatusChange?: (status: UtilityStatusEvent) => void
   private readonly onAgentSessionEvent?: (record: unknown) => void
   private readonly onAgentSessionStatus?: (record: unknown) => void
+  private readonly onMainRpc?: (method: string, params: unknown) => Promise<unknown> | unknown
 
   private child: UtilityProcess | null = null
   private pending = new Map<string, PendingRpc>()
@@ -61,6 +64,7 @@ export class UtilityBridge {
     this.onStatusChange = options.onStatusChange
     this.onAgentSessionEvent = options.onAgentSessionEvent
     this.onAgentSessionStatus = options.onAgentSessionStatus
+    this.onMainRpc = options.onMainRpc
   }
 
   start(): void {
@@ -233,6 +237,13 @@ export class UtilityBridge {
       this.onAgentSessionStatus?.((raw as { record?: unknown }).record)
       return
     }
+    if ('type' in raw && (raw as { type?: unknown }).type === 'main-rpc-request') {
+      const request = raw as { id?: unknown; method?: unknown; params?: unknown }
+      if (typeof request.id === 'string' && typeof request.method === 'string') {
+        void this.handleMainRpc(request.id, request.method, request.params)
+      }
+      return
+    }
     const response = raw as Partial<UtilityRpcResponse>
     if (typeof response.id !== 'string') {
       return
@@ -250,6 +261,26 @@ export class UtilityBridge {
       entry.resolve(response.result)
     } else {
       entry.reject(new Error(response.error ?? `Utility RPC error (${entry.method})`))
+    }
+  }
+
+  private async handleMainRpc(id: string, method: string, params: unknown): Promise<void> {
+    const reply = (payload: Record<string, unknown>): void => {
+      try {
+        this.child?.postMessage({ type: 'main-rpc-response', id, ...payload })
+      } catch {
+        // Utility restarted while answering: the utility-side timeout will settle the caller.
+      }
+    }
+    if (!this.onMainRpc) {
+      reply({ ok: false, error: `Main RPC handler unavailable: ${method}` })
+      return
+    }
+    try {
+      const result = await this.onMainRpc(method, params)
+      reply({ ok: true, result })
+    } catch (error) {
+      reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
     }
   }
 

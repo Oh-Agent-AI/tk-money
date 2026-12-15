@@ -115,9 +115,18 @@ export function BrowserWorkspaceView({
 
       if (!attached) {
         attached = true
-        void window.ade.browser.attach(selectedAccountId, bounds).catch(() => {
-          if (!cancelled) setBrowserError('无法打开此账号的浏览器，请重试。')
-        })
+        void window.ade.browser
+          .attach(selectedAccountId, bounds)
+          .then((state) => {
+            if (!cancelled && state.navigation && state.navigation.status !== 'loaded') {
+              setBrowserError(
+                `${state.navigation.errorCode ?? state.navigation.status}：${state.navigation.reason ?? '页面加载失败，未确认成功。'}`
+              )
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setBrowserError('无法打开此账号的浏览器，请重试。')
+          })
       } else {
         void window.ade.browser.resize(bounds).catch(() => undefined)
       }
@@ -154,9 +163,19 @@ export function BrowserWorkspaceView({
     const raw = urlInput.trim()
     const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`
     setBrowserError(null)
-    await window.ade.browser.navigate(selectedAccountId, normalized).catch(() => {
-      setBrowserError('页面打开失败，请检查网址和网络后重试。')
-    })
+    await window.ade.browser
+      .navigate(selectedAccountId, normalized)
+      .then((state) => {
+        const receipt = state.navigation
+        if (receipt && receipt.status !== 'loaded') {
+          setBrowserError(
+            `${receipt.errorCode ?? receipt.status}：${receipt.reason ?? '页面打开失败，请检查网址和网络后重试。'}`
+          )
+        }
+      })
+      .catch(() => {
+        setBrowserError('页面打开失败，请检查网址和网络后重试。')
+      })
   }
 
   const handleSaveProxy = async () => {
@@ -230,7 +249,7 @@ export function BrowserWorkspaceView({
                   type="text"
                   value={proxyInput}
                   onChange={(e) => setProxyInput(e.target.value)}
-                  placeholder="独立代理 socks5://...（留空直连）"
+                  placeholder="独立代理，如 http://user:pass@主机:端口（凭据加密保存，留空直连）"
                   className="flex-1 min-w-0 bg-input border border-border focus:border-border-hover rounded-lg px-2.5 py-1 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
                 />
                 <button
@@ -245,6 +264,17 @@ export function BrowserWorkspaceView({
                 </button>
               </div>
             </div>
+
+            {selectedAccount.proxyCredentialRef && (
+              <div className="text-[11px] text-fg-subtle">
+                代理凭据已加密保存（不会回显）；如需更换代理或凭据，请填写完整地址后保存。
+              </div>
+            )}
+            {browserState?.proxyStatus?.state === 'failed' && (
+              <div className="text-[11px] text-danger-fg">
+                代理验证失败：{browserState.proxyStatus.lastError ?? '未知原因'}（尚未确认网络可用）
+              </div>
+            )}
 
             {/* Row 2: URL Bar + Back / Reload / Go */}
             <form onSubmit={handleNavigate} className="flex items-center gap-1.5">

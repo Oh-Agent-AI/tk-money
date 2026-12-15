@@ -345,6 +345,7 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     const turn = parsed.value
 
     // 数字声明逐条校验；不合规的拒绝并明确标注，绝不静默放行
+    const rejectedBefore = rejectedClaims.length
     for (const claim of turn.claims ?? []) {
       const check = validateNumberClaim(claim)
       if (check.ok) {
@@ -360,7 +361,9 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     }
 
     for (const question of turn.questions ?? []) addQuestion(question)
-    if (typeof turn.reply === 'string' && turn.reply.trim().length > 0) {
+    if (rejectedClaims.length > rejectedBefore) {
+      reply = '本轮回复包含未通过校验的数字声明。请先补齐来源或依据，再确认经营结论。'
+    } else if (typeof turn.reply === 'string' && turn.reply.trim().length > 0) {
       reply = turn.reply
     }
 

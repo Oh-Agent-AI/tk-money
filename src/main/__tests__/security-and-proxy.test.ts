@@ -103,6 +103,26 @@ const mockState = vi.hoisted(() => {
 
   const netFetch = vi.fn(async () => new Response('ok', { status: 200 }))
 
+  let netRequestMode: 'ok' | 'error' = 'error'
+  const netRequest = vi.fn((_options: unknown) => {
+    const listeners: Record<string, (...args: any[]) => void> = {}
+    const request: any = {
+      on(event: string, listener: (...args: any[]) => void) {
+        listeners[event] = listener
+        return request
+      },
+      end() {
+        if (netRequestMode === 'ok') {
+          listeners.response?.({ statusCode: 204, on: () => undefined })
+        } else {
+          listeners.error?.(new Error('proxy connect failed'))
+        }
+      },
+      abort() {}
+    }
+    return request
+  })
+
   let nextLoadUrlImpl: ((url: string) => Promise<void>) | null = null
   const loadedUrls: string[] = []
 
@@ -203,6 +223,8 @@ const mockState = vi.hoisted(() => {
     },
     safeStorage,
     netFetch,
+    netRequest,
+    setNetRequestMode(mode: 'ok' | 'error') { netRequestMode = mode },
     loadedUrls,
     MockWebContentsView,
     reset() {
@@ -225,6 +247,8 @@ const mockState = vi.hoisted(() => {
         return text.slice(4)
       })
       netFetch.mockReset().mockResolvedValue(new Response('ok', { status: 200 }))
+      netRequest.mockClear()
+      netRequestMode = 'error'
     }
   }
 })
@@ -255,7 +279,8 @@ vi.mock('electron', () => ({
     }
   },
   net: {
-    fetch: mockState.netFetch
+    fetch: mockState.netFetch,
+    request: mockState.netRequest
   }
 }))
 
@@ -829,4 +854,118 @@ describe('Main Security & Browser Regression Suite', () => {
       expect(mockState.appEmitter.listenerCount('login')).toBe(0)
     })
   })
+})
+
+describe('BR-01/03 browser reliability, proxy status and account leases', () => {
+  it('returns a failed navigation receipt (not a silent success) when loadURL rejects', async () => {
+    mockState.setNextLoadUrlImpl(async () => {
+      const err = new Error('net::ERR_NAME_NOT_RESOLVED') as Error & { code?: string }
+      err.code = 'ERR_NAME_NOT_RESOLVED'
+      throw err
+    })
+    const manager = new AccountBrowserManager()
+    const { win } = makeMockWindow()
+    try {
+      const state = await manager.attach(
+        win,
+        makeAccount({ id: 'acc_nav_fail', partitionId: 'persist:acc_nav_fail' }),
+        DEFAULT_BOUNDS,
+        'https://missing.example.test/'
+      )
+      expect(state.navigation?.status).toBe('failed')
+      expect(state.navigation?.errorCode).toBe('ERR_NAME_NOT_RESOLVED')
+      expect(state.navigation?.pageRevision).toBeUndefined()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('records a loaded receipt with final URL and page revision on success', async () => {
+    const manager = new AccountBrowserManager()
+    const { win } = makeMockWindow()
+    try {
+      const state = await manager.attach(
+        win,
+        makeAccount({ id: 'acc_nav_ok', partitionId: 'persist:acc_nav_ok' }),
+        DEFAULT_BOUNDS,
+        'https://example.com/home'
+      )
+      expect(state.navigation?.status).toBe('loaded')
+      expect(state.navigation?.finalUrl).toBe('https://example.com/home')
+      expect(state.navigation?.pageRevision).toBeTruthy()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('reports proxy configured/applied state without pretending connectivity is verified', async () => {
+    const manager = new AccountBrowserManager()
+    const { win } = makeMockWindow()
+    try {
+      const account = makeAccount({
+        id: 'acc_proxy_state',
+        partitionId: 'persist:acc_proxy_state',
+        proxyUrl: 'http://1.2.3.4:8080'
+      })
+      const state = await manager.attach(win, account, DEFAULT_BOUNDS)
+      expect(state.proxyApplied).toBe('http://1.2.3.4:8080')
+      expect(state.proxyStatus?.configured).toBe(true)
+      expect(state.proxyStatus?.state).toBe('applied')
+      expect(state.proxyStatus?.verifiedAt).toBeNull()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('never evicts a leased account view and releases the lock only on releaseLease', async () => {
+    const manager = new AccountBrowserManager(2)
+    const { win } = makeMockWindow()
+    try {
+      const first = makeAccount({ id: 'acc_lease_1', partitionId: 'persist:acc_lease_1' })
+      await manager.attach(win, first, DEFAULT_BOUNDS)
+      const lease = manager.acquireLease(first.id, 60_000)
+      expect(manager.hasActiveLease(first.id)).toBe(true)
+
+      const second = makeAccount({ id: 'acc_lease_2', partitionId: 'persist:acc_lease_2' })
+      await manager.attach(win, second, DEFAULT_BOUNDS)
+      const third = makeAccount({ id: 'acc_lease_3', partitionId: 'persist:acc_lease_3' })
+      await manager.attach(win, third, DEFAULT_BOUNDS)
+
+      // The leased first view must survive LRU pressure.
+      expect(manager.getState(first.id)).not.toBeNull()
+      expect(manager.hasActiveLease(first.id)).toBe(true)
+
+      const released = manager.releaseLease(lease.leaseId)
+      expect(released.released).toBe(true)
+      expect(manager.hasActiveLease(first.id)).toBe(false)
+      expect(manager.releaseLease(lease.leaseId).alreadyReleased).toBe(true)
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('does not call an applied proxy verified until the probe succeeds (and reports failures)', async () => {
+    const manager = new AccountBrowserManager()
+    const { win } = makeMockWindow()
+    try {
+      const account = makeAccount({
+        id: 'acc_proxy_verify',
+        partitionId: 'persist:acc_proxy_verify',
+        proxyUrl: 'http://1.2.3.4:8080'
+      })
+      await manager.attach(win, account, DEFAULT_BOUNDS)
+      mockState.setNetRequestMode('error')
+      const failed = await manager.verifyProxyConnectivity(account.id, { probeUrl: 'https://example.com/generate_204' })
+      expect(failed?.proxyStatus?.state).toBe('failed')
+      expect(failed?.proxyStatus?.lastError).toBeTruthy()
+
+      mockState.setNetRequestMode('ok')
+      const verified = await manager.verifyProxyConnectivity(account.id, { probeUrl: 'https://example.com/generate_204' })
+      expect(verified?.proxyStatus?.state).toBe('verified')
+      expect(verified?.proxyStatus?.verifiedAt).toBeTruthy()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
 })

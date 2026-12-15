@@ -149,7 +149,7 @@ function findLatestSuccessfulSummary(store: AdeStore, projectId: string): string
  * 摘要行（spec 5.4）不是对话，跳过后往前补足。
  * 同样按固定页宽从新往旧翻页，不扩大 limit 再切片（见 collectRecentExcerpt）。
  */
-function collectRecentWindow(store: AdeStore, projectId: string) {
+export function collectRecentWindow(store: AdeStore, projectId: string) {
   const messages: ConversationContext['recentMessages'] = []
   let scanned = 0
   while (messages.length < RECENT_MESSAGE_COUNT) {

@@ -1,0 +1,308 @@
+/**
+ * TK-Money Browser Harness — shared contracts for the host-issued research grant,
+ * lease lifecycle, navigation receipts and bounded observations.
+ *
+ * These types are the single source of truth for the Main-process harness and
+ * the Utility-process tool dispatcher. Model output is never trusted to create
+ * a grant: grants are only issued by host code (see src/main/browser/browser-harness.ts).
+ */
+
+export type BrowserCapability = 'open' | 'navigate' | 'observe' | 'screenshot' | 'close'
+
+export const BROWSER_CAPABILITIES: readonly BrowserCapability[] = [
+  'open',
+  'navigate',
+  'observe',
+  'screenshot',
+  'close'
+]
+
+export const RESEARCH_BROWSER_CAPABILITIES: readonly BrowserCapability[] = [...BROWSER_CAPABILITIES]
+
+export type BrowserNavigationStatus = 'loaded' | 'failed' | 'cancelled' | 'blocked'
+
+/** Structured result of one navigation request. Never claims loaded for a failed load. */
+export interface NavigationReceipt {
+  requestId: string
+  sessionId: string
+  leaseId?: string
+  status: BrowserNavigationStatus
+  requestedUrl: string
+  finalUrl?: string
+  pageRevision?: string
+  capturedAt: string
+  errorCode?: string
+  reason?: string
+}
+
+/** Host-issued authorization record. Never created from model output. */
+export interface BrowserGrant {
+  id: string
+  kind: 'research'
+  projectId: string
+  taskId: string
+  runId: string
+  sessionId: string
+  accountTrackId?: string
+  allowedOrigins: string[]
+  allowedCapabilities: BrowserCapability[]
+  expiresAt: string
+  policyVersion: string
+}
+
+export interface BrowserLease {
+  leaseId: string
+  grantId: string
+  sessionId: string
+  projectId: string
+  taskId: string
+  runId: string
+  state: 'active' | 'released' | 'expired'
+  createdAt: string
+  expiresAt: string
+  pageRevision?: string | null
+  url?: string | null
+}
+
+export interface BrowserSnapshotLink {
+  text: string
+  href: string
+}
+
+export interface BrowserSnapshotHeading {
+  level: number
+  text: string
+}
+
+/** Bounded, source-marked observation of the currently loaded page. */
+export interface BrowserSnapshot {
+  leaseId: string
+  sessionId: string
+  pageRevision: string
+  url: string
+  title: string
+  capturedAt: string
+  /** Host-extracted page text, sliced by offset / maxChars. */
+  text: string
+  offset: number
+  totalChars: number
+  nextOffset: number | null
+  truncated: boolean
+  links: BrowserSnapshotLink[]
+  headings: BrowserSnapshotHeading[]
+  source: 'host_dom'
+}
+
+export interface BrowserScreenshotReceipt {
+  screenshotId: string
+  leaseId: string
+  sessionId: string
+  pageRevision: string
+  url: string
+  capturedAt: string
+  path: string
+  sha256: string
+  width: number
+  height: number
+  bytes: number
+  source: 'host_capture'
+}
+
+export interface BrowserCloseReceipt {
+  leaseId: string
+  sessionId: string
+  released: boolean
+  alreadyReleased: boolean
+  releasedAt: string
+  reason?: string
+}
+
+export interface BrowserLeaseState {
+  lease: BrowserLease
+  activeLeases: number
+}
+
+export type BrowserProxyState = 'direct' | 'configured' | 'applied' | 'verified' | 'failed'
+
+/** Distinguishes "configured in DB" from "applied via setProxy" and "actually connected". */
+export interface BrowserProxyStatus {
+  configured: boolean
+  state: BrowserProxyState
+  /** Sanitized proxy rules (never contains credentials). */
+  proxyRules: string | null
+  updatedAt: string
+  verifiedAt?: string | null
+  lastError?: string | null
+}
+
+export type BrowserToolName =
+  | 'browser_open'
+  | 'browser_navigate'
+  | 'browser_snapshot'
+  | 'browser_screenshot'
+  | 'browser_close'
+
+export const BROWSER_TOOL_NAMES: readonly BrowserToolName[] = [
+  'browser_open',
+  'browser_navigate',
+  'browser_snapshot',
+  'browser_screenshot',
+  'browser_close'
+]
+
+export interface BrowserToolError {
+  ok: false
+  code: string
+  message: string
+  remediation?: string
+}
+
+export interface BrowserToolOk<T> {
+  ok: true
+  result: T
+}
+
+export type BrowserToolEnvelope<T = unknown> = BrowserToolOk<T> | BrowserToolError
+
+export const BROWSER_POLICY_VERSION = 'browser-harness-v0.1'
+
+/** Methods used over the Utility -> Main RPC channel. */
+export const BROWSER_MAIN_RPC_METHODS = {
+  CREATE_GRANT: 'browser.harness.createGrant',
+  REVOKE_GRANT: 'browser.harness.revokeGrant',
+  TOOL: 'browser.harness.tool',
+  LIST_GRANTS: 'browser.harness.listGrants'
+} as const
+
+export interface CreateBrowserGrantRequest {
+  projectId: string
+  taskId: string
+  runId: string
+  allowedOrigins: string[]
+  allowedCapabilities?: BrowserCapability[]
+  ttlMs?: number
+  accountTrackId?: string
+}
+
+export interface BrowserHarnessRequest {
+  method: string
+  params?: unknown
+}
+
+// ---------------------------------------------------------------------------
+// URL / origin validation (pure, shared by host request validation and tests)
+// ---------------------------------------------------------------------------
+
+function isPrivateIpv4(hostname: string): boolean {
+  const parts = hostname.split('.')
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part))) return false
+  const octets = parts.map(Number)
+  if (octets.some((n) => n < 0 || n > 255)) return false
+  const [a, b] = octets
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a >= 224) return true
+  return false
+}
+
+/**
+ * Local / loopback / private / link-local hosts must never become research
+ * targets through a grant. (Explicit test environments can opt in separately.)
+ */
+export function isPrivateBrowserHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (!host) return true
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true
+  }
+  if (isPrivateIpv4(host)) return true
+  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') return true
+  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true
+  if (host.startsWith('::ffff:')) return isPrivateIpv4(host.slice('::ffff:'.length))
+  return false
+}
+
+export type BrowserUrlValidation =
+  | { ok: true; url: string; origin: string }
+  | { ok: false; errorCode: string; reason: string }
+
+export function normalizeBrowserUrl(raw: string): BrowserUrlValidation {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) {
+    return { ok: false, errorCode: 'INVALID_URL', reason: '导航 URL 为空' }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, errorCode: 'INVALID_URL', reason: '导航 URL 不是绝对地址，需包含 http(s) 协议' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      errorCode: 'URL_SCHEME_BLOCKED',
+      reason: `只允许 http/https 导航，收到 ${parsed.protocol}`
+    }
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, errorCode: 'URL_CREDENTIALS_BLOCKED', reason: 'URL 中不能携带凭据' }
+  }
+  return { ok: true, url: parsed.toString(), origin: parsed.origin }
+}
+
+export function normalizeBrowserOrigin(raw: string): string | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+export interface NormalizedOrigins {
+  origins: string[]
+  rejected: Array<{ raw: string; reason: string }>
+}
+
+export function normalizeResearchOrigins(
+  rawOrigins: readonly string[],
+  options: { allowPrivateOrigins?: boolean } = {}
+): NormalizedOrigins {
+  const origins: string[] = []
+  const rejected: Array<{ raw: string; reason: string }> = []
+  for (const raw of rawOrigins ?? []) {
+    const origin = normalizeBrowserOrigin(raw)
+    if (!origin) {
+      rejected.push({ raw: String(raw), reason: '不是合法的 http(s) origin' })
+      continue
+    }
+    const parsed = new URL(origin)
+    if (!options.allowPrivateOrigins && isPrivateBrowserHost(parsed.hostname)) {
+      rejected.push({ raw: String(raw), reason: '不得授权环回/内网/本地地址' })
+      continue
+    }
+    if (!origins.includes(origin)) origins.push(origin)
+  }
+  return { origins, rejected }
+}
+
+export function isUrlAllowedByOrigins(url: string, allowedOrigins: readonly string[]): boolean {
+  const normalized = normalizeBrowserUrl(url)
+  if (!normalized.ok) return false
+  return allowedOrigins.includes(normalized.origin)
+}
+
+export function normalizeAllowedCapabilities(
+  raw: readonly BrowserCapability[] | undefined
+): BrowserCapability[] {
+  if (!raw) return [...BROWSER_CAPABILITIES]
+  const allowed = new Set(BROWSER_CAPABILITIES)
+  return [...new Set(raw)].filter((cap) => allowed.has(cap))
+}

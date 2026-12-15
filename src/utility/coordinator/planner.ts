@@ -71,6 +71,7 @@ import {
 } from './objective-proposal'
 import { PlanInputError } from './plan-errors'
 export { PlanInputError } from './plan-errors'
+import { BROWSER_TOOL_NAMES, normalizeBrowserOrigin } from '../../shared/browser-harness'
 import {
   type ConfirmedLesson,
   LearningProposalError,
@@ -218,6 +219,41 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
       acceptsInputArtifactIds: executorId === 'generic_agent' || executorId === 'video_assembly'
     }
   })
+}
+
+export interface PlannerBrowserResearchTool {
+  name: string
+  description: string
+  riskLevel: string
+  allowedRoles: string[]
+  input: string
+  output: string
+}
+
+const BROWSER_TOOL_IO: Record<string, { input: string; output: string }> = {
+  browser_open: { input: '{}', output: '{ lease: BrowserLease }' },
+  browser_navigate: { input: '{ leaseId, url }', output: '{ receipt: NavigationReceipt }' },
+  browser_snapshot: { input: '{ leaseId, offset?, maxChars?, expectedRevision? }', output: '{ snapshot: BrowserSnapshot }' },
+  browser_screenshot: { input: '{ leaseId, expectedRevision? }', output: '{ receipt: BrowserScreenshotReceipt }' },
+  browser_close: { input: '{ leaseId, reason? }', output: '{ receipt: BrowserCloseReceipt }' }
+}
+
+/** Implemented read-only browser research tools, derived from the real ToolSpec registry. */
+export function browserResearchCapabilities(): PlannerBrowserResearchTool[] {
+  const result: PlannerBrowserResearchTool[] = []
+  for (const name of BROWSER_TOOL_NAMES) {
+    const spec = getToolSpec(name)
+    if (!spec || spec.status !== 'implemented') continue
+    result.push({
+      name,
+      description: spec.description,
+      riskLevel: spec.riskLevel,
+      allowedRoles: [...spec.allowedRoles],
+      input: BROWSER_TOOL_IO[name]?.input ?? '{}',
+      output: BROWSER_TOOL_IO[name]?.output ?? '{}'
+    })
+  }
+  return result
 }
 
 /** Test and confirm entry: store a preview without re-running the planner. */
@@ -739,7 +775,8 @@ export const CoordinatorPlanCliSchema = z.object({
             format: z.literal('csv').nullish(),
             required: z.boolean(),
             acceptanceCriteria: z.array(z.string())
-          }).strict())
+          }).strict()),
+          browserResearch: z.object({ allowedOrigins: z.array(z.string()) }).strict().nullish()
         }).strict().nullish()
       })
     )
@@ -827,6 +864,12 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
               maxActionsPerTurn: { type: 'integer', minimum: 1, maximum: MAX_ACTIONS_PER_TURN },
               maxActionsPerRun: { type: 'integer', minimum: 1, maximum: MAX_TOOL_ACTIONS },
               inputArtifactIds: { type: 'array', items: { type: 'string' } },
+              browserResearch: {
+                type: ['object', 'null'],
+                additionalProperties: false,
+                required: ['allowedOrigins'],
+                properties: { allowedOrigins: { type: 'array', items: { type: 'string' } } }
+              },
               expectedOutputs: {
                 type: 'array',
                 items: {
@@ -1170,6 +1213,7 @@ export async function previewPlanWithRuntime(
     '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
     '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。本地视频拼接使用 builtin / video_assembly，按顺序填项目视频素材 ID，并声明必需 video 输出。受控工作区可以从声明的视频素材取帧交付图片；结构化数据项可设 format=csv，由宿主导出。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
     'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
+    `只读浏览器研究（可选，首轮仅 research 角色）：仅当用户需求明确给出要访问的公开来源 URL 时，可在 execution.browserResearch.allowedOrigins 填写这些来源的 http(s) origin（不得写内网/环回地址，不得扩大范围）。必须同时满足 generic_agent、runtimeMode=\"workspace\"、agentRole=research，否则会被拒绝。用户未明确给出来源时不要启用浏览器研究，也不要编造网址。可用只读浏览器工具：${JSON.stringify(browserResearchCapabilities())}`,
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
@@ -1326,6 +1370,19 @@ export async function previewPlanWithRuntime(
           issue('EXECUTION_CONTRACT_INVALID', 'execution', parsed.error, '选择已登记的执行能力、Runtime 和输出类型。')
         } else {
           execution = parsed.execution
+          if (execution.browserResearch) {
+            const userOrigins = browserOriginsInRequest(prompt)
+            for (const origin of execution.browserResearch.allowedOrigins) {
+              if (!userOrigins.has(origin)) {
+                issue(
+                  'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
+                  'execution.browserResearch',
+                  `浏览器研究来源 ${origin} 未在当前用户需求中出现，模型不能自行添加授权来源`,
+                  '只填写用户明确给出的公开来源 origin；没有明确来源时不要启用浏览器研究。'
+                )
+              }
+            }
+          }
           const dispatch = classifyExecution({ execution, executionContractError: null, agentRole })
           if ((isPublishTask || CHANNEL_ROLES.has(agentRole)) && execution.mode !== 'human') {
             issue('HUMAN_CHANNEL_REQUIRED', 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
@@ -1622,6 +1679,83 @@ export async function previewPlanWithRuntime(
   throw new Error('Agent 未能提供可用计划')
 }
 
+function browserOriginsInRequest(text: string): Set<string> {
+  const origins = new Set<string>()
+  for (const [candidate] of text.matchAll(/https?:\/\/[^\s<>"'\x60，。；！？、）】]+/gi)) {
+    const origin = normalizeBrowserOrigin(candidate.replace(/[),.;!?\]]+$/, ''))
+    if (origin) origins.add(origin)
+  }
+  return origins
+}
+
+/** Check execution against current host state before preview or task creation. */
+export function assertPlanTaskExecution(
+  store: AdeStore,
+  projectId: string,
+  item: PlanPreviewItem,
+  execution: TaskExecution,
+  prompt: string
+): void {
+  if ((item.taskType === 'publish' || CHANNEL_ROLES.has(item.agentRole)) && execution.mode !== 'human') {
+    throw new PlanInputError('HUMAN_CHANNEL_REQUIRED', `任务「${item.title}」需要人工执行`)
+  }
+  // FIX-03.6: 确认前重新跑执行契约分类，blocked（保留输出键/零输出/预算超额等）
+  // 不能因为 executionRuntimeGapReason 对 blocked 返回 null 而漏过。
+  const dispatch = classifyExecution({ execution, executionContractError: null, agentRole: item.agentRole })
+  if (dispatch.kind === 'blocked') {
+    throw new PlanInputError(
+      'EXECUTION_UNSUPPORTED',
+      `任务「${item.title}」的执行契约无效：${dispatch.reason}`
+    )
+  }
+  if (execution.browserResearch) {
+    const userOrigins = browserOriginsInRequest(prompt)
+    for (const origin of execution.browserResearch.allowedOrigins) {
+      if (!userOrigins.has(origin)) {
+        throw new PlanInputError(
+          'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
+          `任务「${item.title}」的浏览器研究来源 ${origin} 未在用户需求中出现；确认前不能新增授权来源`
+        )
+      }
+    }
+  }
+  if (execution.inputArtifactIds.length > 0 &&
+      !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
+    throw new PlanInputError(
+      'INPUTS_UNSUPPORTED_BY_EXECUTOR',
+      `任务「${item.title}」的执行器 ${execution.executorId ?? execution.mode} 不支持 inputArtifactIds，请重新规划`
+    )
+  }
+  for (const artifactId of execution.inputArtifactIds) {
+    const asset = store.getAsset(artifactId)
+    if (!asset || !isAcceptedArtifact(store, projectId, asset)) {
+      const rejection = asset
+        ? acceptedArtifactRejectionReason(store, projectId, asset) ?? 'INPUT_NOT_ACCEPTED'
+        : 'missing'
+      throw new PlanInputError(
+        'INPUT_NOT_ACCEPTED',
+        `任务「${item.title}」的输入产物 ${artifactId} 不是已验收输入（${rejection}），请重新规划`
+      )
+    }
+  }
+  const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
+  if (inputPreflight.issues.length > 0) {
+    const first = inputPreflight.issues[0]
+    throw new PlanInputError(
+      first.code,
+      `${first.reason}${first.remediation ? `；${first.remediation}` : ''}`
+    )
+  }
+  // FIX-04.4: 对每个执行契约无条件重新计算 Runtime gap（不再只查 pinned/workspace）；
+  // 预览后角色绑定变成 local_builtin/cli_mmx 时静态确认即拒绝，避免创建必然失败的任务。
+  const binding = store.getRuntimeBinding(item.agentRole, projectId)
+  const gap = executionRuntimeGapReason(
+    { execution, executionContractError: null, agentRole: item.agentRole },
+    binding.runtimeId
+  )
+  if (gap) throw new Error(gap)
+}
+
 export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPlanResult {
   // 1. Idempotency check via SQLite plan_confirmations
   const existingConfirmation = store.getPlanConfirmation(input.previewToken)
@@ -1709,53 +1843,9 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   }
 
   for (const item of candidateItems) {
-    // 历史/手工预览可能尚无 execution；确认创建任务时会按角色回退到 executionForPlanItem，
-    // 因此这里用同一回退契约做 Runtime gap 检查，不能因为没有显式 contract 就跳过。
+    // Historical and manual previews may still need the original fallback.
     const execution = item.execution ?? executionForPlanItem(item, ecommerceProject)
-    // FIX-03.6: 确认前重新跑执行契约分类，blocked（保留输出键/零输出/预算超额等）
-    // 不能因为 executionRuntimeGapReason 对 blocked 返回 null 而漏过。
-    const dispatch = classifyExecution({ execution, executionContractError: null, agentRole: item.agentRole })
-    if (dispatch.kind === 'blocked') {
-      throw new PlanInputError(
-        'EXECUTION_UNSUPPORTED',
-        `任务「${item.title}」的执行契约无效：${dispatch.reason}`
-      )
-    }
-    if (execution.inputArtifactIds.length > 0 &&
-        !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
-      throw new PlanInputError(
-        'INPUTS_UNSUPPORTED_BY_EXECUTOR',
-        `任务「${item.title}」的执行器 ${execution.executorId ?? execution.mode} 不支持 inputArtifactIds，请重新规划`
-      )
-    }
-    for (const artifactId of execution.inputArtifactIds) {
-      const asset = store.getAsset(artifactId)
-      if (!asset || !isAcceptedArtifact(store, input.projectId, asset)) {
-        const rejection = asset
-          ? acceptedArtifactRejectionReason(store, input.projectId, asset) ?? 'INPUT_NOT_ACCEPTED'
-          : 'missing'
-        throw new PlanInputError(
-          'INPUT_NOT_ACCEPTED',
-          `任务「${item.title}」的输入产物 ${artifactId} 不是已验收输入（${rejection}），请重新规划`
-        )
-      }
-    }
-    const inputPreflight = preflightArtifactInputs(store, { projectId: input.projectId }, execution)
-    if (inputPreflight.issues.length > 0) {
-      const first = inputPreflight.issues[0]
-      throw new PlanInputError(
-        first.code,
-        `${first.reason}${first.remediation ? `；${first.remediation}` : ''}`
-      )
-    }
-    // FIX-04.4: 对每个执行契约无条件重新计算 Runtime gap（不再只查 pinned/workspace）；
-    // 预览后角色绑定变成 local_builtin/cli_mmx 时静态确认即拒绝，避免创建必然失败的任务。
-    const binding = store.getRuntimeBinding(item.agentRole, input.projectId)
-    const gap = executionRuntimeGapReason(
-      { execution, executionContractError: null, agentRole: item.agentRole },
-      binding.runtimeId
-    )
-    if (gap) throw new Error(gap)
+    assertPlanTaskExecution(store, input.projectId, item, execution, preview.prompt ?? '')
   }
 
   const targetSprintId =

@@ -154,6 +154,13 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
     try {
       const text = renderManagerEventBatch(events)
       const turn = await options.runTurn({ projectId, text, events })
+      if (turn.result.error) {
+        resetManagerEventsToPending(store, projectId, eventIds)
+        return {
+          status: 'failed', eventIds, events, result: turn.result, message: turn.message,
+          error: turn.result.error.reason, remainingPending: countPendingManagerEvents(store, projectId)
+        }
+      }
       markManagerEventsProcessed(store, projectId, eventIds, new Date(nowMs).toISOString())
       return {
         status: 'processed',

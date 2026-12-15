@@ -400,7 +400,7 @@ describe('数字声明五类校验', () => {
   it('合规五类声明保留；不合规声明被拒绝并明确标注，不静默放行', async () => {
     const callModel: ManagerCallModel = () => ({
       output: {
-        reply: '给出经营数据与预测',
+        reply: '给出经营数据与预测：实际 GMV 999。',
         claims: [
           { kind: 'observed', label: '合规-观测GMV', value: 1200, sourceRef: 'tool:metrics:1' },
           { kind: 'derived', label: '合规-推导ROI', value: 2.5, formula: 'GMV / 花费' },
@@ -449,6 +449,8 @@ describe('数字声明五类校验', () => {
       '合规-假设转化率',
       '合规-目标GMV'
     ])
+    expect(result.reply).toContain('未通过校验')
+    expect(result.reply).not.toContain('999')
     expect(result.rejectedClaims).toHaveLength(5)
     expect(result.rejectedClaims.map((item) => item.claim.label)).toEqual([
       '违规-无来源',
@@ -467,7 +469,7 @@ describe('数字声明五类校验', () => {
     }
   })
 
-  it('真实 Runtime 把 claim.value 写成描述字符串时，只拒绝该条声明，不丢掉整条回复', async () => {
+  it('数字声明包含描述字符串时，保留合规声明并提示核验回复', async () => {
     const callModel: ManagerCallModel = () => ({
       output: {
         reply: '项目目前没有数据，无法确认经营状态。',
@@ -488,7 +490,7 @@ describe('数字声明五类校验', () => {
     })
     expect(result.error).toBeUndefined()
     expect(result.complete).toBe(true)
-    expect(result.reply).toContain('没有数据')
+    expect(result.reply).toContain('未通过校验')
     expect(result.claims.map((claim) => claim.label)).toEqual(['数字字符串'])
     expect(result.claims[0].value).toBe(1200)
     expect(result.rejectedClaims).toHaveLength(1)

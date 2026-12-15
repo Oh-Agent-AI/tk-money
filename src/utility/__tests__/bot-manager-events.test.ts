@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { BotMessage } from '../../shared/contracts'
-import type { ManagerEvent } from '../../shared/manager-contracts'
+import { MANAGER_ERROR_CODES, type ManagerEvent } from '../../shared/manager-contracts'
 import {
   createManagerEventDispatcher,
   ManagerTurnGate,
@@ -158,7 +158,14 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
         store,
         windowMs: 0,
         runTurn: async ({ events: received }) => {
-          throw new Error('模型暂时不可用：' + received.map((entry) => entry.eventId).join(','))
+          const turn = turnResult()
+          return {
+            ...turn,
+            result: {
+              ...turn.result,
+              error: { code: MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE, reason: '模型暂时不可用：' + received.map((entry) => entry.eventId).join(',') }
+            }
+          }
         }
       })
       enqueueManagerEvent(store, projectId, event({ eventId: 'retry-me', type: 'task_failed', ref: 'task-x' }))

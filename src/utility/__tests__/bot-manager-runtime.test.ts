@@ -197,7 +197,7 @@ describe('Manager 回合运行器', () => {
 
     expect(result.receipts).toHaveLength(1)
     expect(result.receipts[0].status).toBe('applied')
-    expect(result.receipts[0].reason).toContain('已提交给执行循环')
+    expect(result.receipts[0].reason).toContain('已请求唤醒项目调度器')
     expect(starts).toBe(1)
     expect(isManagerActionRecorded(store, projectId, 'a1')).toBe(true)
     expect(store.getTask(task.id)?.status).toBe('todo')
@@ -270,7 +270,13 @@ describe('对话入口接线', () => {
       dataDir: tempDir,
       getSkills: () => [],
       interpretConversation: interpret,
-      cliRunnerOverride: cliSequence([{ reply: 'Manager 回复' }])
+      cliRunnerOverride: (async (request) => {
+        if (request.prompt.includes('【CEO 这条消息】先做第二个方案')) {
+          expect(request.prompt).toContain('方案一：完善产品页。方案二：做演示视频。')
+          return { data: { reply: '先做演示视频。' }, modelUsed: 'test-model' }
+        }
+        return { data: { reply: 'Manager 回复。方案一：完善产品页。方案二：做演示视频。' }, modelUsed: 'test-model' }
+      }) as typeof runStructuredCli
     })
 
     const legacy = await bot.send(projectId, '你好')
@@ -285,6 +291,8 @@ describe('对话入口接线', () => {
       type: 'ceo_request',
       status: 'processed'
     })
+    const followUp = await bot.send(projectId, '先做第二个方案')
+    expect(followUp.at(-1)?.text).toContain('先做演示视频')
   })
 })
 

@@ -7,13 +7,12 @@
 import { randomUUID } from 'node:crypto'
 import type { AccountStage, PlanPreview, PlanPreviewItem, Project } from '../../shared/contracts'
 import type { ManagerPlanItem, ManagerPlanProposal } from '../../shared/manager-contracts'
-import { stampPreviewItems } from '../../shared/execution'
-import { usesEcommerceBaseline } from '../business/profile'
+import { parseTaskExecution, stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { preparePlanObjective } from './objective-proposal'
 import { PlanInputError } from './plan-errors'
 import { validatePlanGraph } from './plan-graph'
-import { rememberPlanPreview } from './planner'
+import { assertPlanTaskExecution, rememberPlanPreview } from './planner'
 
 /** 宿主重新核实一个 ManagerPlanItem 的账号 / SKU / 费用字段，不信任模型填写的展示信息。 */
 export function normalizeManagerPlanItemForHost(
@@ -42,8 +41,16 @@ export function normalizeManagerPlanItemForHost(
       `任务「${item.title}」的预估费用必须是非负有限数字`
     )
   }
+  if (!item.execution) {
+    throw new PlanInputError('EXECUTION_REQUIRED', `任务「${item.title}」须明确声明 execution，可选择人工执行或已注册执行器`)
+  }
+  const parsed = parseTaskExecution({ ...item.execution, skillIds: item.skills })
+  if ('error' in parsed) {
+    throw new PlanInputError('EXECUTION_CONTRACT_INVALID', `任务「${item.title}」：${parsed.error}`)
+  }
   return {
     ...item,
+    execution: parsed.execution,
     accountName: account?.name ?? null,
     accountStage: account?.stage ?? null,
     skuCode: sku?.code ?? null
@@ -56,6 +63,7 @@ export interface BuildManagerPlanPreviewInput {
   proposal: ManagerPlanProposal
   /** 触发本次提案的 CEO 原文；用于计划卡片的“目标”一行 */
   prompt?: string
+  browserAuthorizationText?: string
   now?: Date
 }
 
@@ -70,7 +78,10 @@ export function buildPlanPreviewFromManagerProposal(
   }
 
   const items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item))
-  const stamped = stampPreviewItems(items, usesEcommerceBaseline(project))
+  const stamped = items.map((item) => {
+    assertPlanTaskExecution(store, projectId, item, item.execution!, input.browserAuthorizationText ?? input.prompt ?? '')
+    return stampPreviewItem(item, false)
+  })
   validatePlanGraph(stamped)
 
   const accountStageSnapshot: Record<string, AccountStage> = {}

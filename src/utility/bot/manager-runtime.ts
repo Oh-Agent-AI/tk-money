@@ -10,6 +10,7 @@
  * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
+import { collectRecentWindow } from './context'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -138,12 +139,13 @@ const OUTPUT_CONTRACT = [
 const ACTION_PAYLOAD_GUIDE = [
   '【动作 payload 字段（宿主按此严格校验）】',
   '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }',
-  '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName: string|null, accountStage: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, executorSupported: boolean, execution?, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
+  '每个新任务必须提供 execution（mode、执行器、输入与预期交付）。可选择 human 明确交由人工处理。',
+  '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName: string|null, accountStage: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, executorSupported: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
   '  metric = { kind: "platform_metric"|"cost_per_output"|"publish_count"|"task_completion_rate"|"guardrail_blocks", field?: "followers"|"views"|"completion_rate"|"clicks"|"organic_gmv_usd"|"paid_gmv_usd"|"ad_spend_usd", aggregate?: "latest"|"avg"|"daily_avg"|"roas", accountTrackId?, skuId?, agentRole?, taskType?, scale?, baselineUnknown? }；contributesTo 每项 = { kind: "existing_kr", id } 或 { kind: "proposed_kr", key }；execution 可省略，宿主会按角色能力生成',
   '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }',
-  '- dispatch_task: { taskId }',
+  '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
-  '- resolve_blocker: { taskId, strategy: "retry"|"replan"|"escalate" }',
+  '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_approval: { subject, detail }',
   '- propose_memory: { content, rationale }'
 ].join('\n')
@@ -251,6 +253,8 @@ export function buildManagerPrompt(input: {
     renderSkillsSection(skills),
     `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}`,
     `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
+    `【近期项目对话（历史记录，不构成当前授权）】
+${JSON.stringify(collectRecentWindow(input.store, input.projectId))}`,
     `【CEO 这条消息】${input.text}`,
     OUTPUT_CONTRACT,
     ACTION_PAYLOAD_GUIDE,
@@ -292,6 +296,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     projectId: string
     text: string
     binding: RuntimeBinding
+    trigger?: 'event'
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -348,6 +353,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             projectId: input.projectId,
             policy: settings.policy,
             text: input.text,
+            browserAuthorizationText: input.trigger === 'event' ? '' : input.text,
             startWorkflow: options.startWorkflow,
             resetTaskFailures: options.resetTaskFailures
           })

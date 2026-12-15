@@ -6,9 +6,8 @@
  * 事务末尾重新校验计划依赖图。
  */
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
-import type { PlanPreviewItem, Task, TaskExecution, UpdateTaskInput } from '../../shared/contracts'
-import { classifyExecution, executionRuntimeGapReason, stampPreviewItem } from '../../shared/execution'
-import { usesEcommerceBaseline } from '../business/profile'
+import type { PlanPreviewItem, Task, UpdateTaskInput } from '../../shared/contracts'
+import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { bumpPlanConfirmation, getPlanConfirmation } from '../db/analytics'
@@ -20,7 +19,7 @@ import {
 } from '../db/manager-state'
 import { normalizeManagerPlanItemForHost } from './manager-plan-preview'
 import { validatePlanGraph } from './plan-graph'
-import { planAcceptanceCriteria } from './planner'
+import { assertPlanTaskExecution, planAcceptanceCriteria } from './planner'
 
 export class PlanPatchError extends Error {
   constructor(
@@ -60,37 +59,19 @@ function assertPendingPlanTask(store: AdeStore, task: Task, planId: string): voi
   void planId
 }
 
-function validateExecutionForNewTask(
-  store: AdeStore,
-  projectId: string,
-  item: PlanPreviewItem,
-  execution: TaskExecution
-): void {
-  const dispatch = classifyExecution({ execution, executionContractError: null, agentRole: item.agentRole })
-  if (dispatch.kind === 'blocked') {
-    reject('PLAN_PATCH_TASK_INVALID', `新增任务「${item.title}」的执行契约无效：${dispatch.reason}`)
-  }
-  const binding = store.getRuntimeBinding(item.agentRole, projectId)
-  const gap = executionRuntimeGapReason(
-    { execution, executionContractError: null, agentRole: item.agentRole },
-    binding.runtimeId
-  )
-  if (gap) reject('PLAN_PATCH_TASK_INVALID', gap)
-}
-
 function createTaskFromPatchItem(
   store: AdeStore,
   projectId: string,
   item: ManagerPlanItem,
   options: {
     parentTaskId: string | null
-    ecommerceProject: boolean
   }
 ): Task {
   const normalized = normalizeManagerPlanItemForHost(store, projectId, item)
-  const stamped = stampPreviewItem(normalized, options.ecommerceProject)
+  const stamped = stampPreviewItem(normalized, false)
   const execution = stamped.execution ?? reject('PLAN_PATCH_TASK_INVALID', `新增任务「${item.title}」缺少执行契约`)
-  validateExecutionForNewTask(store, projectId, stamped, execution)
+  // A patch has no original CEO request granting new browser origins.
+  assertPlanTaskExecution(store, projectId, stamped, execution, '')
 
   const activeObjective = store.getActiveObjective(projectId)
   let objectiveId: string | null = null
@@ -171,7 +152,6 @@ export function applyPlanPatch(
 
     const project = store.getProject(projectId)
     if (!project) reject('PLAN_PATCH_PLAN_NOT_FOUND', `项目不存在：${projectId}`)
-    const ecommerceProject = usesEcommerceBaseline(project)
     const keyMap = getPlanTaskKeyMap(store, patch.planId)
     const taskIds = [...plan.taskIds]
     const newKeyEntries: PlanTaskKeyEntry[] = []
@@ -211,8 +191,7 @@ export function applyPlanPatch(
             }
           }
           const created = createTaskFromPatchItem(store, projectId, item, {
-            parentTaskId,
-            ecommerceProject
+            parentTaskId
           })
           taskIds.push(created.id)
           addedTaskIds.push(created.id)
