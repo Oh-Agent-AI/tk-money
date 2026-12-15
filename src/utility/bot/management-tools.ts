@@ -1,0 +1,1087 @@
+import { randomUUID } from 'node:crypto'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { z } from 'zod'
+import type {
+  AccountTrack,
+  Asset,
+  TaskType,
+  AgentRole
+} from '../../shared/contracts'
+import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
+import { acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptance/accepted-artifact'
+import { plannerExecutionCapabilities } from '../coordinator/planner'
+import type { AdeStore } from '../db/store'
+import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
+import { listBuiltinTools } from '../tools/tool-registry'
+import {
+  buildManagementContext,
+  renderManagementContextAsText,
+  type ManagementContext,
+  type ManagementMetricSummary
+} from './management-context'
+
+// ==================== 首轮六个管理工具（SPEC V1.1 §7.6） ====================
+//
+// 与 executor/workspace-tools.ts 同构的小型注册表：输入用 zod 校验，执行前扣动作预算，
+// 每次调用都返回执行回执。只读工具由宿主执行并返回结构化结果；
+// propose_plan / review_delivery 只产出「提案记录」，绝不写库、不改任何业务状态。
+
+export const MANAGEMENT_TOOL_IDS = [
+  'get_project_state',
+  'query_metrics',
+  'search_resources',
+  'read_artifact',
+  'propose_plan',
+  'review_delivery'
+] as const
+
+export type ManagementToolId = (typeof MANAGEMENT_TOOL_IDS)[number]
+
+export const MANAGEMENT_TOOL_ERROR_CODES = {
+  UNKNOWN_TOOL: 'MANAGEMENT_TOOL_UNKNOWN',
+  INVALID_INPUT: 'MANAGEMENT_TOOL_INVALID_INPUT',
+  BUDGET_EXHAUSTED: 'MANAGEMENT_TOOL_BUDGET_EXHAUSTED',
+  PROJECT_NOT_FOUND: 'MANAGEMENT_PROJECT_NOT_FOUND',
+  ARTIFACT_NOT_FOUND: 'MANAGEMENT_ARTIFACT_NOT_FOUND',
+  ARTIFACT_PROJECT_MISMATCH: 'MANAGEMENT_ARTIFACT_PROJECT_MISMATCH',
+  ARTIFACT_NOT_ACCEPTED: 'MANAGEMENT_ARTIFACT_NOT_ACCEPTED',
+  ARTIFACT_READ_FAILED: 'MANAGEMENT_ARTIFACT_READ_FAILED',
+  ARTIFACT_READ_OUT_OF_RANGE: 'MANAGEMENT_ARTIFACT_READ_OUT_OF_RANGE',
+  ACCOUNT_NOT_FOUND: 'MANAGEMENT_ACCOUNT_NOT_FOUND',
+  SKU_NOT_FOUND: 'MANAGEMENT_SKU_NOT_FOUND',
+  CONTENT_METRIC_UNPUBLISHED: 'MANAGEMENT_CONTENT_METRIC_UNPUBLISHED',
+  TASK_NOT_FOUND: 'MANAGEMENT_TASK_NOT_FOUND',
+  EXECUTION_FAILED: 'MANAGEMENT_TOOL_EXECUTION_FAILED'
+} as const
+
+export interface ManagementToolBudget {
+  /** 本回合已经执行的动作数（由宿主维护并传入） */
+  toolActions: number
+  maxToolActions: number
+}
+
+export function createManagementToolBudget(
+  maxToolActions: number = DEFAULT_MANAGER_TURN_BUDGET.maxToolActions
+): ManagementToolBudget {
+  return { toolActions: 0, maxToolActions }
+}
+
+export interface ManagementToolContext {
+  store: AdeStore
+  projectId: string
+  /** 传同一个对象即可跨多次调用累计动作预算；不传时按默认上限单次计数 */
+  budget?: ManagementToolBudget
+  now?: () => Date
+}
+
+export interface ManagementToolReceipt {
+  toolId: string
+  risk: 'read' | 'propose' | null
+  status: 'ok' | 'rejected'
+  projectId: string
+  code?: string
+  actionCount: number
+  maxActions: number
+  remainingActions: number
+  executedAt: string
+}
+
+export interface ManagementToolSuccess<T = unknown> {
+  ok: true
+  toolId: string
+  risk: 'read' | 'propose'
+  result: T
+  receipt: ManagementToolReceipt
+}
+
+export interface ManagementToolFailure {
+  ok: false
+  toolId: string
+  code: string
+  error: string
+  details?: Record<string, unknown>
+  receipt: ManagementToolReceipt
+}
+
+export type ManagementToolResult<T = unknown> = ManagementToolSuccess<T> | ManagementToolFailure
+
+type ManagementToolOutcome =
+  | { ok: true; result: unknown }
+  | { ok: false; code: string; error: string; details?: Record<string, unknown> }
+
+export interface ManagementToolDefinition {
+  id: ManagementToolId
+  description: string
+  risk: 'read' | 'propose'
+  inputSchema: z.ZodTypeAny
+  execute: (input: any, ctx: ManagementToolContext) => ManagementToolOutcome
+}
+
+function ok<T>(result: T): ManagementToolOutcome {
+  return { ok: true, result }
+}
+
+function fail(
+  code: string,
+  error: string,
+  details?: Record<string, unknown>
+): ManagementToolOutcome {
+  return { ok: false, code, error, ...(details ? { details } : {}) }
+}
+
+function nowIso(ctx: ManagementToolContext): string {
+  return (ctx.now?.() ?? new Date()).toISOString()
+}
+
+function compareIsoDesc(a: string, b: string): number {
+  if (a === b) return 0
+  return a < b ? 1 : -1
+}
+
+function requireProject(store: AdeStore, projectId: string): ManagementToolOutcome | null {
+  if (!store.getProject(projectId)) {
+    return fail(MANAGEMENT_TOOL_ERROR_CODES.PROJECT_NOT_FOUND, `项目不存在: ${projectId}`)
+  }
+  return null
+}
+
+// ==================== get_project_state ====================
+
+const CONTEXT_OPTIONS_SCHEMA = z
+  .object({
+    accountLimit: z.number().int().min(1).max(500).optional(),
+    skuLimit: z.number().int().min(1).max(500).optional(),
+    taskLimit: z.number().int().min(1).max(500).optional(),
+    artifactLimit: z.number().int().min(1).max(500).optional(),
+    metricLimit: z.number().int().min(1).max(500).optional(),
+    publishLimit: z.number().int().min(1).max(500).optional(),
+    costLimit: z.number().int().min(1).max(500).optional(),
+    memoryLimit: z.number().int().min(1).max(500).optional(),
+    approvalLimit: z.number().int().min(1).max(500).optional(),
+    sprintLimit: z.number().int().min(1).max(500).optional()
+  })
+  .strict()
+
+const GET_PROJECT_STATE_SCHEMA = z
+  .object({
+    includeText: z.boolean().optional(),
+    options: CONTEXT_OPTIONS_SCHEMA.optional()
+  })
+  .strict()
+
+export interface GetProjectStateResult {
+  context: ManagementContext
+  text: string | null
+}
+
+// ==================== query_metrics ====================
+
+const QUERY_METRICS_SCHEMA = z
+  .object({
+    granularity: z.enum(['account', 'content', 'all']).optional(),
+    accountTrackId: z.string().trim().min(1).max(256).optional(),
+    platformVideoId: z.string().trim().min(1).max(256).optional(),
+    skuId: z.string().trim().min(1).max(256).optional(),
+    start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '开始日期须为 YYYY-MM-DD').optional(),
+    end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '结束日期须为 YYYY-MM-DD').optional(),
+    limit: z.number().int().min(1).max(100).optional()
+  })
+  .strict()
+
+export interface QueryMetricsResult {
+  granularity: 'account' | 'content' | 'all'
+  contentPublished: boolean | null
+  metrics: ManagementMetricSummary[]
+  total: number
+  truncated: boolean
+  truncationNote: string | null
+}
+
+// ==================== search_resources ====================
+
+const RESOURCE_KINDS = [
+  'task',
+  'artifact',
+  'memory',
+  'sku',
+  'account',
+  'capability',
+  'tool'
+] as const
+
+const SEARCH_RESOURCES_SCHEMA = z
+  .object({
+    query: z.string().trim().min(1).max(200),
+    kinds: z.array(z.enum(RESOURCE_KINDS)).optional(),
+    limit: z.number().int().min(1).max(100).optional()
+  })
+  .strict()
+
+export type ManagementResourceKind = (typeof RESOURCE_KINDS)[number]
+
+export interface ManagementSearchItem {
+  kind: ManagementResourceKind
+  id: string
+  title: string
+  snippet: string
+}
+
+export interface SearchResourcesResult {
+  query: string
+  kinds: ManagementResourceKind[]
+  items: ManagementSearchItem[]
+  total: number
+  truncated: boolean
+  truncationNote: string | null
+}
+
+// ==================== read_artifact ====================
+
+const READ_ARTIFACT_SCHEMA = z
+  .object({
+    artifactId: z.string().trim().min(1).max(256),
+    offset: z.number().int().min(0).optional(),
+    maxBytes: z.number().int().min(1).max(64 * 1024).optional()
+  })
+  .strict()
+
+const DEFAULT_ARTIFACT_READ_BYTES = 16 * 1024
+
+export interface ReadArtifactSummary {
+  id: string
+  kind: Asset['kind']
+  versionNo: number
+  outputLabel: string | null
+  verificationStatus: Asset['verificationStatus']
+  sha256: string
+  taskId: string | null
+  runId: string | null
+  skuId: string | null
+  createdAt: string
+  /** 来源：任务产出或导入素材（导入素材必须标明来源） */
+  origin: 'task_output' | 'imported_asset'
+  originLabel: string
+  accepted: true
+}
+
+export interface ReadArtifactTextResult {
+  type: 'text'
+  artifact: ReadArtifactSummary
+  content: string
+  offset: number
+  nextOffset: number
+  totalBytes: number
+  eof: boolean
+  truncatedByBytes: boolean
+}
+
+export interface ReadArtifactMediaResult {
+  type: 'media'
+  artifact: ReadArtifactSummary
+  content: null
+  evidence: {
+    hostVerified: boolean
+    verificationStatus: Asset['verificationStatus']
+    evidenceRef: string
+    sha256: string
+    filePath: string
+    durationMs: number | null
+    metadataJson: string
+    note: string
+  }
+}
+
+export type ReadArtifactResult = ReadArtifactTextResult | ReadArtifactMediaResult
+
+function readTextRange(
+  filePath: string,
+  offset: number,
+  maxBytes: number
+): { content: string; nextOffset: number; totalBytes: number; eof: boolean } {
+  const stat = statSync(filePath)
+  if (!stat.isFile()) {
+    throw new Error('产物路径不是普通文件')
+  }
+  const totalBytes = stat.size
+  if (offset > totalBytes) {
+    throw new RangeError(`读取偏移 ${offset} 超出文件大小 ${totalBytes}`)
+  }
+  const toRead = Math.min(maxBytes, totalBytes - offset)
+  if (toRead <= 0) {
+    return { content: '', nextOffset: offset, totalBytes, eof: true }
+  }
+  const buffer = Buffer.alloc(toRead)
+  const fd = openSync(filePath, 'r')
+  try {
+    let read = 0
+    while (read < toRead) {
+      const count = readSync(fd, buffer, read, toRead - read, offset + read)
+      if (!count) break
+      read += count
+    }
+    const content = buffer.subarray(0, read).toString('utf8')
+    const nextOffset = offset + read
+    return { content, nextOffset, totalBytes, eof: nextOffset >= totalBytes }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function summarizeReadableArtifact(asset: Asset): ReadArtifactSummary {
+  const origin = isImportedArtifact(asset) ? 'imported_asset' : 'task_output'
+  return {
+    id: asset.id,
+    kind: asset.kind,
+    versionNo: asset.versionNo,
+    outputLabel: asset.outputLabel,
+    verificationStatus: asset.verificationStatus,
+    sha256: asset.sha256,
+    taskId: asset.taskId,
+    runId: asset.runId,
+    skuId: asset.skuId,
+    createdAt: asset.createdAt,
+    origin,
+    originLabel:
+      origin === 'imported_asset' ? '导入素材（非任务产出，人工导入）' : '任务产出（已验收）',
+    accepted: true
+  }
+}
+
+// ==================== propose_plan / review_delivery ====================
+
+const AGENT_ROLES: [AgentRole, ...AgentRole[]] = [
+  'coordinator',
+  'research',
+  'creative',
+  'compliance',
+  'channel_tiktok',
+  'channel_youtube',
+  'channel_x',
+  'channel_xiaohongshu',
+  'growth_analyst'
+]
+
+const TASK_TYPES: [TaskType, ...TaskType[]] = [
+  'content',
+  'publish',
+  'research',
+  'compliance',
+  'general'
+]
+
+const KR_METRIC_SPEC_SCHEMA = z
+  .object({
+    kind: z.enum([
+      'platform_metric',
+      'cost_per_output',
+      'publish_count',
+      'task_completion_rate',
+      'guardrail_blocks'
+    ]),
+    baselineUnknown: z.boolean().optional(),
+    field: z
+      .enum([
+        'followers',
+        'views',
+        'completion_rate',
+        'clicks',
+        'organic_gmv_usd',
+        'paid_gmv_usd',
+        'ad_spend_usd'
+      ])
+      .optional(),
+    aggregate: z.enum(['latest', 'avg', 'daily_avg', 'roas']).optional(),
+    accountTrackId: z.string().nullable().optional(),
+    skuId: z.string().nullable().optional(),
+    agentRole: z.enum(AGENT_ROLES).optional(),
+    taskType: z.enum(TASK_TYPES).optional(),
+    scale: z.number().finite().optional()
+  })
+  .strict()
+
+const MANAGER_KEY_RESULT_PROPOSAL_SCHEMA = z
+  .object({
+    key: z.string().trim().min(1).max(120),
+    title: z.string().trim().min(1).max(300),
+    metric: KR_METRIC_SPEC_SCHEMA,
+    direction: z.enum(['higher', 'lower']),
+    baseline: z.number().finite(),
+    target: z.number().finite(),
+    unit: z.string().max(60),
+    dataSource: z.string().trim().min(1).max(300),
+    weight: z.number().finite().min(0),
+    measurementWindow: z.string().max(120).optional(),
+    granularity: z.enum(['account', 'content', 'project']).optional()
+  })
+  .strict()
+
+const GOAL_REF_SCHEMA = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('existing_kr'), id: z.string().trim().min(1) }).strict(),
+  z.object({ kind: z.literal('proposed_kr'), key: z.string().trim().min(1) }).strict()
+])
+
+const MANAGER_PLAN_ITEM_SCHEMA = z
+  .object({
+    key: z.string().trim().min(1).max(120),
+    title: z.string().trim().min(1).max(300),
+    deliverable: z.string().trim().min(1).max(500),
+    description: z.string().trim().min(1).max(4000),
+    taskType: z.enum(TASK_TYPES),
+    agentRole: z.enum(AGENT_ROLES),
+    accountTrackId: z.string().nullable().default(null),
+    accountName: z.string().nullable().default(null),
+    accountStage: z
+      .enum(['setup', 'warmup', 'limited', 'selling', 'scaling', 'paused'])
+      .nullable()
+      .default(null),
+    skuId: z.string().nullable().default(null),
+    skuCode: z.string().nullable().default(null),
+    skills: z.array(z.string()).default([]),
+    estimatedCostUsd: z.number().finite().min(0).default(0),
+    requiresHumanConfirm: z.boolean().default(false),
+    humanConfirmNote: z.string().nullable().default(null),
+    dependsOnKey: z.string().nullable().default(null),
+    executorSupported: z.boolean().default(false),
+    execution: z.unknown().optional(),
+    objective: z.string().max(1000).optional(),
+    contributesTo: z.array(GOAL_REF_SCHEMA).optional(),
+    priority: z.enum(['P0', 'P1', 'P2']).optional(),
+    inputRefs: z.array(z.string()).optional(),
+    requiredCapabilities: z.array(z.string()).optional()
+  })
+  .strict()
+
+const PLAN_LEARNING_SCHEMA = z
+  .object({
+    evidence: z.array(
+      z
+        .object({
+          memoryId: z.string().min(1),
+          retrospectiveId: z.string().min(1),
+          contentHash: z.string().min(1)
+        })
+        .strict()
+    ),
+    hypotheses: z.array(z.string()),
+    verificationPlan: z.string()
+  })
+  .strict()
+
+const PROPOSE_PLAN_SCHEMA = z
+  .object({
+    summary: z.string().trim().min(1).max(4000),
+    objectiveProposal: z
+      .object({
+        title: z.string().trim().min(1).max(300),
+        cycleDays: z.number().int().min(1).max(3660)
+      })
+      .strict()
+      .optional(),
+    keyResultProposals: z.array(MANAGER_KEY_RESULT_PROPOSAL_SCHEMA).optional(),
+    strategy: z.string().max(8000).optional(),
+    hypotheses: z.array(z.string()).optional(),
+    assumptions: z.array(z.string()).optional(),
+    items: z.array(MANAGER_PLAN_ITEM_SCHEMA).min(1),
+    learning: PLAN_LEARNING_SCHEMA.optional()
+  })
+  .strict()
+
+const REVIEW_DELIVERY_SCHEMA = z
+  .object({
+    taskId: z.string().trim().min(1).max(256),
+    decision: z.enum(['accept', 'rework']),
+    feedback: z.string().max(4000)
+  })
+  .strict()
+
+export interface ManagementProposalRecord<TPayload = unknown> {
+  proposalId: string
+  kind: 'propose_plan' | 'review_delivery'
+  status: 'proposed'
+  projectId: string
+  targetRef: string
+  reason: string
+  createdAt: string
+  /** 仅提案记录，绝不表示已生效 */
+  applied: false
+  payload: TPayload
+}
+
+export interface ProposePlanResult {
+  proposal: ManagementProposalRecord<ManagerPlanProposal>
+  note: string
+}
+
+export interface ReviewDeliveryResult {
+  proposal: ManagementProposalRecord<{
+    taskId: string
+    decision: 'accept' | 'rework'
+    feedback: string
+  }>
+  note: string
+}
+
+// ==================== 工具实现 ====================
+
+const GET_PROJECT_STATE_TOOL: ManagementToolDefinition = {
+  id: 'get_project_state',
+  description: '读取项目八层经营上下文（业务/目标/交付/资源/财务/增长/学习/约束），只读。',
+  risk: 'read',
+  inputSchema: GET_PROJECT_STATE_SCHEMA,
+  execute: (input: z.infer<typeof GET_PROJECT_STATE_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const context = buildManagementContext(ctx.store, ctx.projectId, input.options)
+    const result: GetProjectStateResult = {
+      context,
+      text: input.includeText ? renderManagementContextAsText(context) : null
+    }
+    return ok(result)
+  }
+}
+
+const QUERY_METRICS_TOOL: ManagementToolDefinition = {
+  id: 'query_metrics',
+  description: '查询账号级与内容级指标快照；带 platformVideoId 时必须关联已登记发布内容。',
+  risk: 'read',
+  inputSchema: QUERY_METRICS_SCHEMA,
+  execute: (input: z.infer<typeof QUERY_METRICS_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+
+    const granularity = input.granularity ?? (input.platformVideoId ? 'content' : 'account')
+    if (input.platformVideoId && granularity === 'account') {
+      return fail(
+        MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT,
+        '账号级指标不能指定 platformVideoId；查询内容级请使用 content 或 all'
+      )
+    }
+    if (input.start && input.end && input.start > input.end) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT, '开始日期不能晚于结束日期')
+    }
+
+    const allAccounts = ctx.store.listAccountTracks(ctx.projectId)
+    const accountById = new Map<string, AccountTrack>(allAccounts.map((account) => [account.id, account]))
+
+    if (input.accountTrackId) {
+      const account = accountById.get(input.accountTrackId)
+      if (!account) {
+        return fail(
+          MANAGEMENT_TOOL_ERROR_CODES.ACCOUNT_NOT_FOUND,
+          `账号不存在或不属于当前项目: ${input.accountTrackId}`,
+          { accountTrackId: input.accountTrackId }
+        )
+      }
+    }
+    if (input.skuId) {
+      const sku = ctx.store.getSku(input.skuId)
+      if (!sku || sku.projectId !== ctx.projectId) {
+        return fail(MANAGEMENT_TOOL_ERROR_CODES.SKU_NOT_FOUND, `SKU 不存在或不属于当前项目: ${input.skuId}`, {
+          skuId: input.skuId
+        })
+      }
+    }
+
+    // 只有带 platformVideoId 的内容级查询才要求关联已登记发布内容（与 okr/service.ts recordMetric 一致）
+    let publishedAccountIds: string[] | null = null
+    if (input.platformVideoId) {
+      const publishes = ctx.store.listPublishRecords(ctx.projectId)
+      const matched = publishes.filter((record) => {
+        if (record.platformContentId !== input.platformVideoId) return false
+        if (input.accountTrackId && record.accountTrackId !== input.accountTrackId) return false
+        const account = accountById.get(record.accountTrackId)
+        return Boolean(account) && record.platform === account!.platform
+      })
+      if (matched.length === 0) {
+        return fail(
+          MANAGEMENT_TOOL_ERROR_CODES.CONTENT_METRIC_UNPUBLISHED,
+          '内容指标必须关联当前账号已登记的发布内容',
+          {
+            platformVideoId: input.platformVideoId,
+            accountTrackId: input.accountTrackId ?? null
+          }
+        )
+      }
+      publishedAccountIds = Array.from(new Set(matched.map((record) => record.accountTrackId)))
+    }
+
+    const accountTrackIds = input.accountTrackId
+      ? [input.accountTrackId]
+      : publishedAccountIds ?? allAccounts.map((account) => account.id)
+
+    const snapshots = ctx.store.listMetricSnapshots({
+      accountTrackIds,
+      skuId: input.skuId ?? null,
+      start: input.start ?? null,
+      end: input.end ?? null
+    })
+
+    const filtered = snapshots
+      .filter((snapshot) => {
+        if (input.platformVideoId && snapshot.platformVideoId !== input.platformVideoId) return false
+        if (granularity === 'account') return snapshot.platformVideoId === null
+        if (granularity === 'content') return snapshot.platformVideoId !== null
+        return true
+      })
+      .map(
+        (snapshot): ManagementMetricSummary => ({
+          ...snapshot,
+          accountName: accountById.get(snapshot.accountTrackId)?.name ?? null
+        })
+      )
+      .sort((a, b) => {
+        const byDate = compareIsoDesc(a.observedDate, b.observedDate)
+        if (byDate !== 0) return byDate
+        return compareIsoDesc(a.capturedAt, b.capturedAt)
+      })
+
+    const limit = input.limit ?? 20
+    const truncated = filtered.length > limit
+    const result: QueryMetricsResult = {
+      granularity,
+      contentPublished: input.platformVideoId ? true : null,
+      metrics: filtered.slice(0, limit),
+      total: filtered.length,
+      truncated,
+      truncationNote: truncated
+        ? `指标快照共 ${filtered.length} 条，这里只带最近 ${limit} 条，更早的没有带`
+        : null
+    }
+    return ok(result)
+  }
+}
+
+function snippetOf(text: string, max = 160): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized
+}
+
+const SEARCH_RESOURCES_TOOL: ManagementToolDefinition = {
+  id: 'search_resources',
+  description: '按关键词检索任务、产物、经验、SKU、账号、执行能力与工具，只读。',
+  risk: 'read',
+  inputSchema: SEARCH_RESOURCES_SCHEMA,
+  execute: (input: z.infer<typeof SEARCH_RESOURCES_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const kinds = input.kinds && input.kinds.length > 0 ? input.kinds : [...RESOURCE_KINDS]
+    const query = input.query.toLowerCase()
+    const matches: ManagementSearchItem[] = []
+    const includes = (haystack: string): boolean => haystack.toLowerCase().includes(query)
+
+    if (kinds.includes('task')) {
+      for (const task of ctx.store.listTasks(ctx.projectId)) {
+        if (includes(`${task.title} ${task.deliverable} ${task.description} ${task.agentRole} ${task.status}`)) {
+          matches.push({
+            kind: 'task',
+            id: task.id,
+            title: task.title,
+            snippet: snippetOf(`[${task.status}] ${task.deliverable} ${task.description}`)
+          })
+        }
+      }
+    }
+    if (kinds.includes('artifact')) {
+      for (const asset of ctx.store.listAssets(ctx.projectId)) {
+        if (includes(`${asset.id} ${asset.kind} ${asset.outputLabel ?? ''} ${asset.verificationStatus}`)) {
+          matches.push({
+            kind: 'artifact',
+            id: asset.id,
+            title: asset.outputLabel ?? `${asset.kind} v${asset.versionNo}`,
+            snippet: snippetOf(`${asset.kind} v${asset.versionNo} ${asset.verificationStatus}`)
+          })
+        }
+      }
+    }
+    if (kinds.includes('memory')) {
+      for (const memory of ctx.store.listProjectMemory(ctx.projectId)) {
+        if (includes(`${memory.content} ${memory.source}`)) {
+          matches.push({
+            kind: 'memory',
+            id: memory.id,
+            title: memory.source === 'ceo' ? 'CEO 交代' : '复盘记忆',
+            snippet: snippetOf(memory.content)
+          })
+        }
+      }
+    }
+    if (kinds.includes('sku')) {
+      for (const sku of ctx.store.listSkus(ctx.projectId)) {
+        if (includes(`${sku.code} ${sku.name} ${sku.category} ${sku.sellingPoints.join(' ')}`)) {
+          matches.push({
+            kind: 'sku',
+            id: sku.id,
+            title: `${sku.code} ${sku.name}`,
+            snippet: snippetOf(`${sku.tier} 级，${sku.category}，卖点：${sku.sellingPoints.join('、')}`)
+          })
+        }
+      }
+    }
+    if (kinds.includes('account')) {
+      for (const account of ctx.store.listAccountTracks(ctx.projectId)) {
+        if (
+          includes(
+            `${account.name} ${account.platform} ${account.accountKind} ${account.stage} ${account.objectiveTitle}`
+          )
+        ) {
+          matches.push({
+            kind: 'account',
+            id: account.id,
+            title: account.name,
+            snippet: snippetOf(`${account.platform}，${account.stage}，目标：${account.objectiveTitle}`)
+          })
+        }
+      }
+    }
+    if (kinds.includes('capability')) {
+      for (const capability of plannerExecutionCapabilities()) {
+        if (
+          includes(
+            `${capability.executorId} ${capability.entryTool} ${capability.entryToolStatus} ${capability.allowedRoles.join(' ')}`
+          )
+        ) {
+          matches.push({
+            kind: 'capability',
+            id: capability.executorId,
+            title: capability.executorId,
+            snippet: snippetOf(`入口工具 ${capability.entryTool}，角色 ${capability.allowedRoles.join('、')}`)
+          })
+        }
+      }
+    }
+    if (kinds.includes('tool')) {
+      for (const tool of listBuiltinTools()) {
+        if (
+          includes(
+            `${tool.name} ${tool.description} ${tool.riskLevel} ${tool.source} ${tool.status} ${tool.allowedRoles.join(' ')}`
+          )
+        ) {
+          matches.push({
+            kind: 'tool',
+            id: tool.name,
+            title: tool.name,
+            snippet: snippetOf(`[${tool.status}] ${tool.description}`)
+          })
+        }
+      }
+    }
+
+    const limit = input.limit ?? 20
+    const truncated = matches.length > limit
+    const result: SearchResourcesResult = {
+      query: input.query,
+      kinds,
+      items: matches.slice(0, limit),
+      total: matches.length,
+      truncated,
+      truncationNote: truncated
+        ? `共匹配 ${matches.length} 条，这里只带前 ${limit} 条，其余没有带`
+        : null
+    }
+    return ok(result)
+  }
+}
+
+const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
+  id: 'read_artifact',
+  description: '读取已验收产物；导入素材标明来源；媒体产物只返回宿主核验的证据引用。',
+  risk: 'read',
+  inputSchema: READ_ARTIFACT_SCHEMA,
+  execute: (input: z.infer<typeof READ_ARTIFACT_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const asset = ctx.store.getAsset(input.artifactId)
+    if (!asset) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_FOUND, `产物不存在: ${input.artifactId}`, {
+        artifactId: input.artifactId
+      })
+    }
+    if (asset.projectId !== ctx.projectId) {
+      return fail(
+        MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_PROJECT_MISMATCH,
+        `产物不属于当前项目: ${input.artifactId}`,
+        { artifactId: input.artifactId }
+      )
+    }
+    const rejection = acceptedArtifactRejectionReason(ctx.store, ctx.projectId, asset)
+    if (rejection) {
+      return fail(
+        MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_NOT_ACCEPTED,
+        `产物 ${input.artifactId} 不是已验收产物（${rejection}）`,
+        { artifactId: input.artifactId, rejectionReason: rejection }
+      )
+    }
+
+    const summary = summarizeReadableArtifact(asset)
+    const isMedia = !TEXT_INPUT_KINDS.has(asset.kind)
+    if (isMedia) {
+      const result: ReadArtifactMediaResult = {
+        type: 'media',
+        artifact: summary,
+        content: null,
+        evidence: {
+          hostVerified: asset.verificationStatus === 'verified',
+          verificationStatus: asset.verificationStatus,
+          evidenceRef: `artifact:${asset.id}@v${asset.versionNo}`,
+          sha256: asset.sha256,
+          filePath: asset.filePath,
+          durationMs: asset.durationMs,
+          metadataJson: asset.metadataJson,
+          note: '媒体产物不返回正文内容，只返回宿主核验的证据引用；需要理解画面请派对应能力任务处理'
+        }
+      }
+      return ok(result)
+    }
+
+    const offset = input.offset ?? 0
+    const maxBytes = input.maxBytes ?? DEFAULT_ARTIFACT_READ_BYTES
+    let range: ReturnType<typeof readTextRange>
+    try {
+      range = readTextRange(asset.filePath, offset, maxBytes)
+    } catch (error) {
+      if (error instanceof RangeError) {
+        return fail(
+          MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_READ_OUT_OF_RANGE,
+          error.message,
+          { artifactId: asset.id, offset }
+        )
+      }
+      return fail(
+        MANAGEMENT_TOOL_ERROR_CODES.ARTIFACT_READ_FAILED,
+        `读取产物失败: ${error instanceof Error ? error.message : String(error)}`,
+        { artifactId: asset.id }
+      )
+    }
+    const result: ReadArtifactTextResult = {
+      type: 'text',
+      artifact: summary,
+      content: range.content,
+      offset,
+      nextOffset: range.nextOffset,
+      totalBytes: range.totalBytes,
+      eof: range.eof,
+      truncatedByBytes: !range.eof
+    }
+    return ok(result)
+  }
+}
+
+const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
+  id: 'propose_plan',
+  description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
+  risk: 'propose',
+  inputSchema: PROPOSE_PLAN_SCHEMA,
+  execute: (input: z.infer<typeof PROPOSE_PLAN_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const payload = input as unknown as ManagerPlanProposal
+    const proposal: ManagementProposalRecord<ManagerPlanProposal> = {
+      proposalId: `plan_prop_${randomUUID()}`,
+      kind: 'propose_plan',
+      status: 'proposed',
+      projectId: ctx.projectId,
+      targetRef: `project:${ctx.projectId}`,
+      reason: input.summary,
+      createdAt: nowIso(ctx),
+      applied: false,
+      payload
+    }
+    const result: ProposePlanResult = {
+      proposal,
+      note: '已生成计划提案记录；仅提案，未修改任何项目状态，等待宿主确认'
+    }
+    return ok(result)
+  }
+}
+
+const REVIEW_DELIVERY_TOOL: ManagementToolDefinition = {
+  id: 'review_delivery',
+  description: '生成交付验收提案记录；只产出提案，不改任务状态、不写验收结果。',
+  risk: 'propose',
+  inputSchema: REVIEW_DELIVERY_SCHEMA,
+  execute: (input: z.infer<typeof REVIEW_DELIVERY_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const task = ctx.store.getTask(input.taskId)
+    if (!task || task.projectId !== ctx.projectId) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.TASK_NOT_FOUND, `任务不存在或不属于当前项目: ${input.taskId}`, {
+        taskId: input.taskId
+      })
+    }
+    const proposal: ManagementProposalRecord<{
+      taskId: string
+      decision: 'accept' | 'rework'
+      feedback: string
+    }> = {
+      proposalId: `review_prop_${randomUUID()}`,
+      kind: 'review_delivery',
+      status: 'proposed',
+      projectId: ctx.projectId,
+      targetRef: task.id,
+      reason:
+        input.decision === 'accept'
+          ? `建议验收任务「${task.title}」`
+          : `建议退回任务「${task.title}」返工`,
+      createdAt: nowIso(ctx),
+      applied: false,
+      payload: {
+        taskId: input.taskId,
+        decision: input.decision,
+        feedback: input.feedback
+      }
+    }
+    const result: ReviewDeliveryResult = {
+      proposal,
+      note: '已生成验收提案记录；仅提案，未修改任务状态或验收结果，等待宿主确认'
+    }
+    return ok(result)
+  }
+}
+
+const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
+  GET_PROJECT_STATE_TOOL,
+  QUERY_METRICS_TOOL,
+  SEARCH_RESOURCES_TOOL,
+  READ_ARTIFACT_TOOL,
+  PROPOSE_PLAN_TOOL,
+  REVIEW_DELIVERY_TOOL
+]
+
+const MANAGEMENT_TOOL_MAP = new Map<string, ManagementToolDefinition>(
+  MANAGEMENT_TOOLS.map((tool) => [tool.id, tool])
+)
+
+export function listManagementTools(): ManagementToolDefinition[] {
+  return [...MANAGEMENT_TOOLS]
+}
+
+export function getManagementTool(toolId: string): ManagementToolDefinition | null {
+  return MANAGEMENT_TOOL_MAP.get(toolId) ?? null
+}
+
+// ==================== 执行入口（参数校验 + 动作预算 + 执行回执） ====================
+
+function makeReceipt(
+  toolId: string,
+  risk: 'read' | 'propose' | null,
+  status: 'ok' | 'rejected',
+  ctx: ManagementToolContext,
+  actionCount: number,
+  maxActions: number,
+  executedAt: string,
+  code?: string
+): ManagementToolReceipt {
+  return {
+    toolId,
+    risk,
+    status,
+    projectId: ctx.projectId,
+    ...(code ? { code } : {}),
+    actionCount,
+    maxActions,
+    remainingActions: Math.max(0, maxActions - actionCount),
+    executedAt
+  }
+}
+
+export function executeManagementTool(
+  toolId: string,
+  rawInput: unknown,
+  ctx: ManagementToolContext
+): ManagementToolResult {
+  const executedAt = nowIso(ctx)
+  const maxActions = ctx.budget?.maxToolActions ?? DEFAULT_MANAGER_TURN_BUDGET.maxToolActions
+  const usedBefore = ctx.budget?.toolActions ?? 0
+  const tool = getManagementTool(toolId)
+
+  if (!tool) {
+    const code = MANAGEMENT_TOOL_ERROR_CODES.UNKNOWN_TOOL
+    return {
+      ok: false,
+      toolId,
+      code,
+      error: `未知管理工具: ${toolId}`,
+      receipt: makeReceipt(toolId, null, 'rejected', ctx, usedBefore, maxActions, executedAt, code)
+    }
+  }
+
+  const parsed = tool.inputSchema.safeParse(rawInput)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const path = issue?.path.length ? issue.path.join('.') : '(root)'
+    const code = MANAGEMENT_TOOL_ERROR_CODES.INVALID_INPUT
+    return {
+      ok: false,
+      toolId: tool.id,
+      code,
+      error: `参数校验失败：${path}: ${issue?.message ?? '非法输入'}`,
+      details: {
+        issues: parsed.error.issues.map((item) => ({
+          path: item.path.join('.'),
+          message: item.message
+        }))
+      },
+      receipt: makeReceipt(tool.id, tool.risk, 'rejected', ctx, usedBefore, maxActions, executedAt, code)
+    }
+  }
+
+  if (usedBefore >= maxActions) {
+    const code = MANAGEMENT_TOOL_ERROR_CODES.BUDGET_EXHAUSTED
+    return {
+      ok: false,
+      toolId: tool.id,
+      code,
+      error: `本回合管理工具动作预算已用完（${maxActions}）`,
+      details: { actionCount: usedBefore, maxActions },
+      receipt: makeReceipt(tool.id, tool.risk, 'rejected', ctx, usedBefore, maxActions, executedAt, code)
+    }
+  }
+
+  // 校验通过且预算未耗尽：计入一次动作
+  let actionCount: number
+  if (ctx.budget) {
+    ctx.budget.toolActions += 1
+    actionCount = ctx.budget.toolActions
+  } else {
+    actionCount = usedBefore + 1
+  }
+
+  let outcome: ManagementToolOutcome
+  try {
+    outcome = tool.execute(parsed.data, ctx)
+  } catch (error) {
+    outcome = {
+      ok: false,
+      code: MANAGEMENT_TOOL_ERROR_CODES.EXECUTION_FAILED,
+      error: `工具执行失败: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      toolId: tool.id,
+      code: outcome.code,
+      error: outcome.error,
+      ...(outcome.details ? { details: outcome.details } : {}),
+      receipt: makeReceipt(
+        tool.id,
+        tool.risk,
+        'rejected',
+        ctx,
+        actionCount,
+        maxActions,
+        executedAt,
+        outcome.code
+      )
+    }
+  }
+
+  return {
+    ok: true,
+    toolId: tool.id,
+    risk: tool.risk,
+    result: outcome.result,
+    receipt: makeReceipt(tool.id, tool.risk, 'ok', ctx, actionCount, maxActions, executedAt)
+  }
+}
