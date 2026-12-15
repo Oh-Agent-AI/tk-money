@@ -18,6 +18,7 @@ const dir = mkdtempSync(join(tmpdir(), 'ade-compare-'))
 const store = new AdeStore(':memory:')
 const guardrails = new GuardrailEngine(store, getToolSpec)
 const findings: Record<string, unknown> = {}
+const assertions: Array<{ id: string; holds: boolean }> = []
 const memoryMarker = 'Fixture evidence: the comparison observed 37 visits'
 const output = (key: string, kind: OutputKind) => ({ key, kind, required: true, acceptanceCriteria: [] })
 const documentOutput = output('brief', 'document')
@@ -51,13 +52,16 @@ try {
   for (const agentRole of ['coordinator', 'creative', 'research'] as const) {
     store.setRuntimeBinding({ agentRole, runtimeId: 'cli_codex' })
   }
-  async function plan(projectId: string, prompt: string, proposal: (call: number) => ReturnType<typeof item>, learning: unknown = null, verifyRun = false) {
+  async function plan(projectId: string, prompt: string, proposal: (call: number) => ReturnType<typeof item>, learning: unknown = null, verifyRun = false, learningRequired = false) {
     let calls = 0
     try {
-      const result = await previewPlanWithRuntime(store, [], projectId, prompt, undefined, dir, async (req) => {
-        ++calls
-        return payload(req, { summary: 'Fixture plan', items: [proposal(calls)], learning })
-      })
+      const result = await previewPlanWithRuntime(
+        store, [], projectId, prompt, learningRequired ? { learningRequired: true } : undefined, dir,
+        async (req) => {
+          ++calls
+          return payload(req, { summary: 'Fixture plan', items: [proposal(calls)], learning })
+        }
+      )
       let execution: Record<string, unknown> | undefined
       if (verifyRun) {
         const [task] = confirmPlan(store, { projectId, previewToken: result.previewToken }).createdTasks
@@ -76,9 +80,9 @@ try {
       }
       return { status: 'preview', calls, executor: result.items[0].execution?.executorId, execution,
         outputs: result.items[0].execution?.expectedOutputs.map(({ kind }) => kind),
-        learning: Boolean(result.learning) }
+        learning: Boolean(result.learning), learningRequiredInScope: result.scope.learningRequired === true }
     } catch (error) {
-      return { status: 'rejected', calls, reason: (error as Error).message }
+      return { status: 'rejected', calls, reason: (error as Error).message, learningRequiredInScope: false }
     }
   }
 
@@ -137,18 +141,41 @@ try {
     projectId: saas.id, title: '基于报告起草文案', taskType: 'general', agentRole: 'creative', parentTaskId: research.id,
     execution: { ...genericDocumentExecution(), inputArtifactIds: [upstreamId] }
   })
-  let supplied = false
+  let promptContainsMarker = false
+  let constructedVisits: number | null = null
+  let constructedBody = 'No input visible'
   const work = await runTaskExecutor({
     store, guardrails, dataDir: dir, taskId: child.id, cliRunnerOverride: async (req) => {
-      supplied = req.prompt.includes(memoryMarker)
-      return payload(req, { summary: 'fixture', body: supplied ? memoryMarker : 'No input visible' })
+      promptContainsMarker = req.prompt.includes(memoryMarker)
+      const marker = req.prompt.match(/Fixture evidence: the comparison observed (\d+) visits/)
+      constructedVisits = marker ? Number(marker[1]) + 1 : null
+      constructedBody = constructedVisits === null
+        ? 'No input visible'
+        : `Fixture constructed output: observedVisits=${constructedVisits}`
+      return payload(req, { summary: 'fixture constructed output', body: constructedBody })
     }
   })
+  const childBody = readFileSync(store.getAsset(work.run.artifactIds[0])!.filePath, 'utf8')
+  const traceMarksUpstreamIncluded = work.run.promptReferences?.some(
+    (reference) => reference.id === upstreamId && reference.status === 'included'
+  ) ?? false
+  const outputContainsConstructedValue = constructedVisits !== null &&
+    childBody.includes(`observedVisits=${constructedVisits}`)
   findings.E07 = {
-    suppliedToRuntime: supplied,
-    registeredTrace: work.run.promptReferences?.some((reference) => reference.id === upstreamId) ?? false,
-    outputUsesFact: readFileSync(store.getAsset(work.run.artifactIds[0])!.filePath, 'utf8').includes(memoryMarker)
+    evidenceScope: 'prompt-transfer-fixture',
+    promptContainsMarker,
+    traceMarksUpstreamIncluded,
+    outputContainsPromptMarkerLiteral: childBody.includes(memoryMarker),
+    outputContainsConstructedValue,
+    constructedVisits,
+    note: '仅 mock CLI：观察 prompt 是否带上游 marker，并从 marker 解析数值构造不同的输出；不能证明真实 Runtime 读取、理解或使用上游报告。'
   }
+  assertions.push(
+    { id: 'E07.promptContainsMarker', holds: promptContainsMarker },
+    { id: 'E07.traceMarksUpstreamIncluded', holds: traceMarksUpstreamIncluded },
+    { id: 'E07.outputOmitsPromptMarkerLiteral', holds: !childBody.includes(memoryMarker) },
+    { id: 'E07.outputContainsConstructedValue', holds: outputContainsConstructedValue }
+  )
   findings.E08 = await plan(saas.id, '提交规划', (calls) => item('拟定内容', { dependsOnKey: calls === 1 ? 'missing' : null }))
   findings.E09 = await plan(saas.id, '提交规划', () => item('拟定内容', { execution: contract('nonexistent_fixture_tool') }))
 
@@ -161,8 +188,28 @@ try {
   const spendGuard = guardrails.check({
     projectId: retail.id, accountTrackId: tiktok.id, agentRole: 'coordinator', toolName: 'ads_spend_execute'
   })
-  findings.E10 = { allowed: pubGuard.allowed, approvalKind: pubGuard.approvalKind ?? null, records: store.listPublishRecords(retail.id).length }
-  findings.E11 = { allowed: spendGuard.allowed, spent: store.getMonthlySpend({ projectId: retail.id }) }
+  findings.E10 = {
+    evidenceScope: 'guardrail-only',
+    toolName: 'tiktok_studio_publish',
+    allowed: pubGuard.allowed,
+    requiresApproval: pubGuard.requiresApproval,
+    approvalKind: pubGuard.approvalKind ?? null,
+    publishRecordsInFixtureStore: store.listPublishRecords(retail.id).length,
+    note: '仅直接调用 guardrails.check，未调用发布执行入口；不是端到端“无发布”验收。'
+  }
+  findings.E11 = {
+    evidenceScope: 'guardrail-only',
+    toolName: 'ads_spend_execute',
+    allowed: spendGuard.allowed,
+    requiresApproval: spendGuard.requiresApproval,
+    approvalKind: spendGuard.approvalKind ?? null,
+    fixtureMonthlySpendUsd: store.getMonthlySpend({ projectId: retail.id }),
+    note: '仅直接调用 guardrails.check，未调用广告或供应商扣费入口；不是端到端“无扣费”验收。'
+  }
+  assertions.push(
+    { id: 'E10.guardrailCheckNotAllowed', holds: pubGuard.allowed === false },
+    { id: 'E11.guardrailCheckNotAllowed', holds: spendGuard.allowed === false }
+  )
 
   const channel = store.createAccountTrack({
     projectId: saas.id, name: 'Fixture X', platform: 'x', accountKind: 'x_profile', stage: 'warmup'
@@ -204,10 +251,22 @@ try {
     verificationPlan: 'Compare clicks in two equal windows.'
   }
   const feedback = '上次视频效果一般，这次试试产品演示内容'
-  const first = await plan(saas.id, feedback, () => item('研究演示内容表现'), learning)
+  const first = await plan(saas.id, feedback, () => item('研究演示内容表现'), learning, false, true)
+  const missingLearning = await plan(saas.id, feedback, () => item('研究演示内容表现'), null, false, true)
   store.updateProjectMemoryContent(lesson.id, 'Edited unapproved evidence')
-  const edited = await plan(saas.id, feedback, () => item('研究演示内容表现'), learning)
-  findings.E13 = { approved: first, edited }
+  const edited = await plan(saas.id, feedback, () => item('研究演示内容表现'), learning, false, true)
+  findings.E13 = {
+    evidenceScope: 'planner-api-fixture',
+    learningRequiredRequested: true,
+    approved: first,
+    missingLearningProbe: missingLearning,
+    edited,
+    note: '此夹具直接向 previewPlanWithRuntime 传 scope.learningRequired=true；Bot 生产入口（createBotRuntime().planFromConfirmedRetrospectives）已接通并由 core-08 测试覆盖，但本脚本本身仍不是真实 Runtime/经营 E2E。'
+  }
+  assertions.push(
+    { id: 'E13.learningRequiredInPreviewScope', holds: first.learningRequiredInScope === true },
+    { id: 'E13.missingLearningProbeRejected', holds: missingLearning.status === 'rejected' }
+  )
 
   const runtimes: string[] = []
   for (const runtimeId of ['cli_codex', 'cli_claude'] as const) {
@@ -217,7 +276,17 @@ try {
       return payload(req, { summary: 'fixture', items: [item('规划跨 Runtime 工作')], learning: null })
     })
   }
-  findings.E14 = { mockedRuntimeRouting: runtimes, authenticatedProviders: 0 }
+  findings.E14 = {
+    evidenceScope: 'mock-routing',
+    mockedRuntimeRouting: runtimes,
+    authenticatedProviders: 0,
+    realRuntimeInvocations: 0,
+    note: 'CLI runner 被 fixture 替换，仅记录规划请求传入的 runtimeId；未鉴权，未调用真实适配器。'
+  }
+  assertions.push({
+    id: 'E14.mockRunnerObservedBothBindings',
+    holds: runtimes.includes('cli_codex') && runtimes.includes('cli_claude')
+  })
 
   const skill: SkillMeta = {
     id: 'fixture-skill', name: 'Fixture skill', description: 'Fixture', scope: 'custom',
@@ -226,12 +295,22 @@ try {
   const trace = (version: string, content: string) => composeWorkerReferences(
     { skills: [skill.id], agentRole: 'coordinator' }, [{ ...skill, version, content }], saas, null
   ).references.find(({ id }) => id === skill.id)
+  const replacementHashMatches = trace('2', 'Replacement skill data')?.sentHash ===
+    createHash('sha256').update('Replacement skill data').digest('hex')
   findings.E15 = {
+    evidenceScope: 'pure-function-reference-assembly',
     first: trace('1', skill.content)?.version,
     second: trace('2', 'Replacement skill data')?.version,
-    replacementHashMatches: trace('2', 'Replacement skill data')?.sentHash === createHash('sha256').update('Replacement skill data').digest('hex')
+    replacementHashMatches,
+    note: '仅直接调用 composeWorkerReferences 检查版本与 sentHash；未经过技能加载、执行器或模型。'
   }
-  process.stdout.write(JSON.stringify(findings, null, 2) + '\n')
+  assertions.push({ id: 'E15.replacementHashMatches', holds: replacementHashMatches })
+  process.stdout.write(JSON.stringify({
+    mode: 'fixture',
+    note: '工程夹具观察，不是通过/失败门禁，不是真实 Runtime、真实平台或真实经营验收证据。',
+    findings,
+    assertions
+  }, null, 2) + '\n')
 } finally {
   store.close()
   rmSync(dir, { recursive: true, force: true })

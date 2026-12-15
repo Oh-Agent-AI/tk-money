@@ -15,7 +15,9 @@ export function approveRetroById(
     throw new Error(`复盘报告不存在: ${retroId}`)
   }
   if (retro.reviewStatus === 'approved') {
-    // 幂等：经验只写一次，重复确认不重复入记忆
+    // 幂等：经验只写一次，重复确认不重复入记忆。
+    // 也绝不回写 approvedContentHash：后来被编辑（或改回原文）的记忆保持待确认，
+    // 只能由用户走 reconfirmProjectMemoryContent 显式确认新版本。
     return retro
   }
   if (retro.reviewStatus !== 'pending' || store.listRetrospectives(retro.objectiveId)[0]?.id !== retroId) {

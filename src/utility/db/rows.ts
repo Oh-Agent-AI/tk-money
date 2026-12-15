@@ -23,6 +23,7 @@ import {
   type CloneMode,
   type CostEntry,
   type Platform,
+  type ProductionReservation,
   type Project,
   type PublishRecord,
   type RuntimeBinding,
@@ -243,6 +244,43 @@ export function rowToCostEntry(row: SqlRow): CostEntry {
     minutes: row.minutes == null ? null : Number(row.minutes),
     reason: row.reason == null ? null : String(row.reason),
     createdAt: String(row.created_at)
+  }
+}
+
+export function rowToProductionReservation(row: SqlRow): ProductionReservation {
+  const receiptId = row.receipt_id == null ? null : String(row.receipt_id)
+  const hadReceiptJoin = row.receipt_entry_id != null
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    runId: row.run_id == null ? null : String(row.run_id),
+    accountTrackId: row.account_track_id == null ? null : String(row.account_track_id),
+    skuId: row.sku_id == null ? null : String(row.sku_id),
+    toolName: String(row.tool_name),
+    provider: String(row.provider),
+    operationKey: String(row.operation_key),
+    maxUsd: Number(row.max_usd),
+    estimateUsd: row.estimate_usd == null ? null : Number(row.estimate_usd),
+    capEvidenceRef: String(row.cap_evidence_ref),
+    receiptId,
+    status: String(row.status) as ProductionReservation['status'],
+    expiresAt: String(row.expires_at),
+    resolvedAt: row.resolved_at == null ? null : String(row.resolved_at),
+    releaseReason: row.release_reason == null ? null : String(row.release_reason),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    receipt: hadReceiptJoin
+      ? {
+          id: String(row.receipt_entry_id),
+          amountUsd: row.receipt_amount_usd == null ? null : Number(row.receipt_amount_usd),
+          amount: row.receipt_amount == null ? null : Number(row.receipt_amount),
+          currency: row.receipt_currency == null ? null : String(row.receipt_currency),
+          evidenceRef: row.receipt_evidence_ref == null ? null : String(row.receipt_evidence_ref),
+          occurredAt: String(row.receipt_occurred_at ?? row.receipt_created_at),
+          createdAt: String(row.receipt_created_at)
+        }
+      : null
   }
 }
 

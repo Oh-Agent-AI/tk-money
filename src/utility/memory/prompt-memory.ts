@@ -3,6 +3,58 @@ import {
   type ProjectMemoryEntry,
   type PromptMemoryEntry
 } from '../../shared/contracts'
+import type { AdeStore } from '../db/store'
+import { promptContentHash } from '../executor/skill-prompt'
+
+/** 严格批准判定只需要读取复盘；真实 AdeStore 满足这个最小接口 */
+export type RetrospectiveReader = Pick<AdeStore, 'getRetrospective'>
+
+export type ApprovedRetroMemory = {
+  source: 'retro'
+  sourceRetrospectiveId: string
+  approvedContentHash: string
+}
+
+/**
+ * 一条 retro 记忆只有在“有效批准”时才算已确认经验（FIX-05.1）：
+ * source === 'retro'、有来源复盘 ID、来源复盘存在且同项目、复盘 reviewStatus === 'approved'、
+ * approvedContentHash 非空且严格等于当前 content 的 sha256。
+ * 编辑记忆会清空 hash；改回原文也保持未批准，必须显式重新确认（reconfirmProjectMemoryContent）。
+ */
+export function isApprovedRetroMemory<T extends ProjectMemoryEntry>(
+  store: RetrospectiveReader,
+  projectId: string,
+  memory: T
+): memory is T & ApprovedRetroMemory {
+  if (memory.projectId !== projectId || memory.source !== 'retro') return false
+  if (!memory.sourceRetrospectiveId || !memory.approvedContentHash) return false
+  const retro = store.getRetrospective(memory.sourceRetrospectiveId)
+  if (!retro || retro.projectId !== projectId || retro.reviewStatus !== 'approved') return false
+  return promptContentHash(memory.content) === memory.approvedContentHash
+}
+
+/**
+ * 给会跨函数传递的记忆条目盖上严格判定结果（例如对话上下文经 renderContextAsText 再渲染）。
+ * 只附加内存标记，不写库、不改动 shared/contracts.ts 的 ProjectMemoryEntry。
+ */
+export function withMemoryApproval<T extends ProjectMemoryEntry>(
+  store: RetrospectiveReader,
+  entries: readonly T[]
+): Array<T & { approvedRetro: boolean }> {
+  return entries.map((entry) => ({
+    ...entry,
+    approvedRetro: isApprovedRetroMemory(store, entry.projectId, entry)
+  }))
+}
+
+export interface RenderMemoryPromptOptions {
+  /**
+   * 提供时按 isApprovedRetroMemory 现算每条 retro 记忆的批准状态。
+   * 不提供时只认 withMemoryApproval 盖出的 approvedRetro:true；
+   * 两者都没有时 retro 一律按“待确认”渲染（fail-closed）。
+   */
+  store?: RetrospectiveReader
+}
 
 /** 按码点计字数，中文与 emoji 均算一个字 */
 export function countMemoryChars(text: string): number {
@@ -16,7 +68,10 @@ export function countMemoryChars(text: string): number {
  */
 export const MEMORY_PROMPT_HEADING = '【CEO 交代和复盘确认的事】'
 
-export function renderMemoryPromptSection(entries: readonly PromptMemoryEntry[]): string {
+export function renderMemoryPromptSection(
+  entries: readonly (PromptMemoryEntry & { approvedRetro?: boolean })[],
+  options?: RenderMemoryPromptOptions
+): string {
   const lines: string[] = [MEMORY_PROMPT_HEADING]
   const inPrompt = entries.filter((entry) => entry.inPrompt)
   if (inPrompt.length === 0) {
@@ -24,9 +79,14 @@ export function renderMemoryPromptSection(entries: readonly PromptMemoryEntry[])
     return lines.join('\n')
   }
   for (const entry of inPrompt) {
+    const approvedRetro = options?.store
+      ? isApprovedRetroMemory(options.store, entry.projectId, entry)
+      : entry.approvedRetro === true
     const sourceLabel = entry.source === 'ceo'
       ? 'CEO 交代'
-      : entry.sourceRetrospectiveId && !entry.approvedContentHash ? '复盘记忆（待确认）' : '复盘经验'
+      : approvedRetro
+        ? '复盘经验'
+        : '复盘记忆（待确认）'
     lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
   }
   return lines.join('\n')

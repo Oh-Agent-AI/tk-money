@@ -252,7 +252,24 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
   }
 ]
 
-const TOOL_MAP = new Map<string, ToolSpec>(BUILTIN_TOOLS.map((tool) => [tool.name, tool]))
+// Workspace-only host tools participate in ToolSpec authorization/guardrail
+// lookups but are not part of the legacy 21-tool BUILDIN list (their
+// availability is resolved by the workspace registry and OutputSpec contract).
+const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
+  {
+    name: 'agent_read_delivery',
+    description: 'Read a staged workspace delivery draft in bounded chunks by declared output key.',
+    riskLevel: 'read',
+    allowedRoles: [...WORKSPACE_WRITER_ROLES],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    status: 'implemented'
+  }
+]
+
+const TOOL_MAP = new Map<string, ToolSpec>(
+  [...BUILTIN_TOOLS, ...WORKSPACE_HOST_TOOLS].map((tool) => [tool.name, tool])
+)
 
 export function listBuiltinTools(): ToolSpec[] {
   return BUILTIN_TOOLS.map((tool) => ({

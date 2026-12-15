@@ -46,9 +46,12 @@ import type {
   OkrOverview,
   PlanPreview,
   PlanScope,
+  ProductionReservation,
+  ProductionReservationFilter,
   Project,
   ProjectMemoryAddInput,
   ProjectMemoryOverview,
+  ProjectMemoryReconfirmInput,
   ProjectMemoryUpdateInput,
   PublishRecord,
   RecordMetricInput,
@@ -84,6 +87,9 @@ export const IPC_CHANNELS = {
   PROJECTS_LIST: 'ade:projects:list',
   PROJECT_COSTS_LIST: 'ade:projects:costs:list',
   PROJECT_COSTS_RECORD: 'ade:projects:costs:record',
+  PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
+  PROJECT_COSTS_RESERVATION_RELEASE: 'ade:projects:costs:reservations:release',
+  PROJECT_COSTS_RESERVATION_SETTLE: 'ade:projects:costs:reservations:settle',
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
@@ -155,6 +161,7 @@ export const IPC_CHANNELS = {
   MEMORY_ADD: 'ade:memory:add',
   MEMORY_UPDATE: 'ade:memory:update',
   MEMORY_REMOVE: 'ade:memory:remove',
+  MEMORY_RECONFIRM: 'ade:memory:reconfirm',
   SETTINGS_GET: 'ade:settings:get',
   SETTINGS_UPDATE: 'ade:settings:update',
   OKR_OVERVIEW: 'ade:okr:overview',
@@ -174,7 +181,6 @@ export const IPC_CHANNELS = {
   BROWSER_RELOAD: 'ade:browser:reload',
   BROWSER_GET_STATE: 'ade:browser:getState',
   BROWSER_CAPTURE_SCREENSHOT: 'ade:browser:captureScreenshot',
-
   // Main-owned native dialogs & shell helpers
   DIALOG_PICK_FILES: 'ade:dialog:pickFiles',
   SHELL_OPEN_PATH: 'ade:shell:openPath',
@@ -230,6 +236,12 @@ export interface AdeRendererApi {
     list(): Promise<Project[]>
     listCosts(projectId: string): Promise<CostEntry[]>
     recordCost(input: ActualCostInput): Promise<CostEntry>
+    /** 成本预占/待对账列表（可按状态、SKU、账号、task/run 过滤） */
+    listReservations(projectId: string, filter?: ProductionReservationFilter): Promise<ProductionReservation[]>
+    /** 人工核销（必须原因，仅用户入口） */
+    releaseReservation(reservationId: string, reason: string): Promise<ProductionReservation>
+    /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
+    settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
@@ -239,6 +251,7 @@ export interface AdeRendererApi {
     add(input: ProjectMemoryAddInput): Promise<ProjectMemoryOverview>
     update(input: ProjectMemoryUpdateInput): Promise<ProjectMemoryOverview>
     remove(id: string): Promise<ProjectMemoryOverview>
+    reconfirm(input: ProjectMemoryReconfirmInput): Promise<ProjectMemoryOverview>
   }
   settings: {
     get(): Promise<AppSettings>

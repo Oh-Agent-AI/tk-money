@@ -29,6 +29,7 @@ import type {
   PlanScope,
   ProjectMemoryAddInput,
   ProjectMemoryUpdateInput,
+  ProjectMemoryReconfirmInput,
   RecordMetricInput,
   RegisterPublishInput,
   ReviewTaskInput,
@@ -55,6 +56,12 @@ const api: AdeRendererApi = {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_LIST),
     listCosts: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_LIST, { projectId }),
     recordCost: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RECORD, input),
+    listReservations: (projectId, filter) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATIONS_LIST, { projectId, filter }),
+    releaseReservation: (reservationId, reason) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE, { reservationId, reason }),
+    settleReservation: (reservationId, amountUsd, reason) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
     setProductionBudget: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET, input),
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>
@@ -66,7 +73,9 @@ const api: AdeRendererApi = {
     add: (input: ProjectMemoryAddInput) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_ADD, input),
     update: (input: ProjectMemoryUpdateInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPDATE, input),
-    remove: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_REMOVE, { id })
+    remove: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMORY_REMOVE, { id }),
+    reconfirm: (input: ProjectMemoryReconfirmInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_RECONFIRM, input)
   },
 
   settings: {

@@ -38,6 +38,157 @@ export function isGenericOutputKind(kind: OutputKind): kind is GenericOutputKind
   return GENERIC_OUTPUT_KINDS.has(kind)
 }
 
+export const OUTPUT_KEY_MAX_LENGTH = 64
+export const OUTPUT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
+const RESERVED_OUTPUT_KEYS = new Set(['schema', 'output', 'stage', '.host'])
+const WINDOWS_RESERVED_OUTPUT_KEYS = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/
+
+/**
+ * Output keys become host file names. They must not collide with the host's
+ * metadata directory, protocol turn names, or Windows device names.
+ */
+export function outputKeyRejectionReason(key: string): string | null {
+  if (!OUTPUT_KEY_PATTERN.test(key)) {
+    return `输出键「${key}」不合法：只允许 1-${OUTPUT_KEY_MAX_LENGTH} 个 ASCII 字母、数字、下划线或短横线，禁止路径分隔符`
+  }
+  const lower = key.toLowerCase()
+  if (RESERVED_OUTPUT_KEYS.has(lower) || lower.startsWith('turn-')) {
+    return `输出键「${key}」是宿主保留名（schema/output/stage/turn-*/.host）`
+  }
+  if (WINDOWS_RESERVED_OUTPUT_KEYS.test(key.toUpperCase())) {
+    return `输出键「${key}」是 Windows 保留设备名`
+  }
+  return null
+}
+
+export const DEFAULT_MAX_TOOL_TURNS = 8
+export const MIN_MAX_TOOL_TURNS = 1
+export const MAX_MAX_TOOL_TURNS = 32
+export const DEFAULT_MAX_ACTIONS_PER_TURN = 8
+export const MAX_ACTIONS_PER_TURN = 32
+export const DEFAULT_MAX_TOOL_ACTIONS = DEFAULT_MAX_TOOL_TURNS * DEFAULT_MAX_ACTIONS_PER_TURN
+export const MAX_TOOL_ACTIONS = MAX_MAX_TOOL_TURNS * MAX_ACTIONS_PER_TURN
+
+/**
+ * Local contract extension until contracts.ts owns these fields. Stored
+ * execution JSON already keeps them; runtime reads them through
+ * readExecutionLimits so existing rows use the defaults.
+ */
+export interface WorkspaceExecutionLimits {
+  maxToolTurns?: number
+  maxActionsPerTurn?: number
+  maxActionsPerRun?: number
+}
+export type ExecutionWithWorkspaceLimits = TaskExecution & WorkspaceExecutionLimits
+
+export interface EffectiveExecutionLimits {
+  maxToolTurns: number
+  maxActionsPerTurn: number
+  maxActionsPerRun: number
+}
+
+export function executionLimitContractError(execution: WorkspaceExecutionLimits): string | null {
+  const check = (name: string, value: number | undefined, min: number, max: number): string | null => {
+    if (value === undefined) return null
+    if (!Number.isInteger(value) || value < min || value > max) {
+      return `执行契约的 ${name} 必须是 ${min}..${max} 的整数`
+    }
+    return null
+  }
+  const turns = check('maxToolTurns', execution.maxToolTurns, MIN_MAX_TOOL_TURNS, MAX_MAX_TOOL_TURNS)
+  if (turns) return turns
+  const perTurn = check('maxActionsPerTurn', execution.maxActionsPerTurn, 1, MAX_ACTIONS_PER_TURN)
+  if (perTurn) return perTurn
+  const perRun = check('maxActionsPerRun', execution.maxActionsPerRun, 1, MAX_TOOL_ACTIONS)
+  if (perRun) return perRun
+  const turnsValue = execution.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS
+  const perTurnValue = execution.maxActionsPerTurn ?? DEFAULT_MAX_ACTIONS_PER_TURN
+  const perRunValue = execution.maxActionsPerRun ?? turnsValue * perTurnValue
+  if (perRunValue > turnsValue * perTurnValue) {
+    return '执行契约的 maxActionsPerRun 不能超过 maxToolTurns × maxActionsPerTurn'
+  }
+  return null
+}
+
+export function readExecutionLimits(execution: TaskExecution): EffectiveExecutionLimits {
+  return effectiveExecutionLimits(execution as WorkspaceExecutionLimits)
+}
+
+function effectiveExecutionLimits(limits: WorkspaceExecutionLimits): EffectiveExecutionLimits {
+  const maxToolTurns = limits.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS
+  const maxActionsPerTurn = limits.maxActionsPerTurn ?? DEFAULT_MAX_ACTIONS_PER_TURN
+  const maxActionsPerRun = limits.maxActionsPerRun ?? maxToolTurns * maxActionsPerTurn
+  return { maxToolTurns, maxActionsPerTurn, maxActionsPerRun }
+}
+
+/**
+ * Generic agent contracts are checked before any model call. Unsupported or
+ * optional-only declarations are rejected, never silently rewritten to a
+ * required document.
+ */
+export function genericExecutionContractError(execution: WorkspaceExecutionLimits & {
+  expectedOutputs: OutputSpec[]
+}): string | null {
+  const limitError = executionLimitContractError(execution)
+  if (limitError) return limitError
+  if (execution.expectedOutputs.length === 0) {
+    return '通用执行器契约必须至少声明一项输出；不能把零输出静默改写为必需 document'
+  }
+  if (!execution.expectedOutputs.some(({ required }) => required)) {
+    return '通用执行器契约至少需要一项 required 输出；不能把可选或非文本输出静默改写为必需 document'
+  }
+  const unsupported = execution.expectedOutputs.filter((output) => !isGenericOutputKind(output.kind))
+  if (unsupported.length > 0) {
+    const kinds = unsupported.map((output) => `${output.key}:${output.kind}`).join('、')
+    return `没有匹配的执行能力：通用执行器不支持声明输出 ${kinds}。只能交付文本、文档、结构化数据或纯文本内容包，不会改走视频复刻或带货。`
+  }
+  for (const output of execution.expectedOutputs) {
+    const keyError = outputKeyRejectionReason(output.key)
+    if (keyError) return keyError
+  }
+  if (new Set(execution.expectedOutputs.map(({ key }) => key.toLowerCase())).size !== execution.expectedOutputs.length) {
+    return '通用执行器输出键重复（Windows 文件名大小写不敏感）'
+  }
+  const limits = effectiveExecutionLimits(execution)
+  const requiredCount = execution.expectedOutputs.filter(({ required }) => required).length
+  if (requiredCount > limits.maxActionsPerRun) {
+    return `必需输出数量 ${requiredCount} 超过允许的动作预算 ${limits.maxActionsPerRun}`
+  }
+  return null
+}
+
+export type NativeToolIsolation = 'allowlist' | 'none' | 'unverified'
+
+export interface WorkspaceRuntimeCapability {
+  supportsWorkspace: boolean
+  nativeToolIsolation: NativeToolIsolation
+}
+
+/**
+ * Runtime capability declaration used by planning/confirmation. cli_codex is
+ * the only adapter that provides the opt-in host-tool isolation mechanism;
+ * cli-runner still probes actual model-visible tool definitions and monitors
+ * runtime tool events before/while executing.
+ */
+export function workspaceRuntimeCapability(runtimeId: RuntimeProviderId | string): WorkspaceRuntimeCapability {
+  if (runtimeId === 'cli_codex') {
+    return { supportsWorkspace: true, nativeToolIsolation: 'allowlist' }
+  }
+  if (runtimeId === 'local_builtin' || runtimeId === 'cli_mmx') {
+    return { supportsWorkspace: false, nativeToolIsolation: 'none' }
+  }
+  return { supportsWorkspace: false, nativeToolIsolation: 'unverified' }
+}
+
+export function workspaceRuntimeGapReason(runtimeId: RuntimeProviderId | string): string | null {
+  const capability = workspaceRuntimeCapability(runtimeId)
+  if (!capability.supportsWorkspace || capability.nativeToolIsolation === 'unverified' ||
+      capability.nativeToolIsolation !== 'allowlist') {
+    return '当前 Runtime 没有接入受控工作区模式，需使用已绑定的 Codex，或重新规划为推理模式。'
+  }
+  return null
+}
+
 const CHANNEL_ROLES = new Set<AgentRole>([
   'channel_tiktok',
   'channel_youtube',
@@ -193,7 +344,7 @@ function parseOutput(value: unknown): OutputSpec | null {
 
 export function parseTaskExecution(
   raw: unknown
-): { execution: TaskExecution } | { error: string } {
+): { execution: ExecutionWithWorkspaceLimits } | { error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: '执行契约不是对象，不会按角色改走其他业务' }
   }
@@ -246,6 +397,17 @@ export function parseTaskExecution(
   if (runtimeMode !== undefined && runtimeMode !== 'inference' && runtimeMode !== 'workspace') {
     return { error: '执行契约指定了未知的 Runtime 模式' }
   }
+  const workspaceLimits: WorkspaceExecutionLimits = {}
+  for (const field of ['maxToolTurns', 'maxActionsPerTurn', 'maxActionsPerRun'] as const) {
+    const value = record[field]
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      return { error: `执行契约的 ${field} 必须是整数` }
+    }
+    workspaceLimits[field] = value
+  }
+  const limitError = executionLimitContractError(workspaceLimits)
+  if (limitError) return { error: limitError }
   return {
     execution: {
       mode: record.mode,
@@ -255,7 +417,8 @@ export function parseTaskExecution(
       ...(runtimeMode ? { runtimeMode } : {}),
       skillIds,
       inputArtifactIds,
-      expectedOutputs
+      expectedOutputs,
+      ...workspaceLimits
     }
   }
 }
@@ -334,24 +497,9 @@ export function classifyExecution(input: {
     }
   }
   if (execution.executorId === 'generic_agent') {
-    const outputs = execution.expectedOutputs
-    if (outputs.length > 1 && (!outputs.some(({ required }) => required) ||
-      outputs.some(({ key }) => !/^[a-zA-Z0-9_-]+$/.test(key)) ||
-      new Set(outputs.map(({ key }) => key.toLowerCase())).size !== outputs.length)) {
-      return {
-        kind: 'blocked',
-        reason: '多产物契约必须包含必需交付，输出键须使用唯一的 ASCII 字母、数字、下划线或短横线',
-        execution
-      }
-    }
-    const missing = outputs.filter((output) => (outputs.length > 1 || output.required) && !isGenericOutputKind(output.kind))
-    if (missing.length > 0) {
-      const kinds = missing.map((output) => output.kind).join('、')
-      return {
-        kind: 'blocked',
-        reason: `没有匹配的执行能力：必需输出 ${kinds}。通用执行器只能交付文本、文档、结构化数据或纯文本内容包，不会改走视频复刻或商品挂车。`,
-        execution
-      }
+    const contractError = genericExecutionContractError(execution as ExecutionWithWorkspaceLimits)
+    if (contractError) {
+      return { kind: 'blocked', reason: contractError, execution }
     }
   }
   return { kind: 'run', executorId: execution.executorId, execution }
@@ -383,8 +531,9 @@ export function executionRuntimeGapReason(
   if (requiredRuntimeId && runtimeId !== requiredRuntimeId) {
     return `执行契约要求 Runtime ${requiredRuntimeId}，角色 ${task.agentRole} 当前绑定 ${runtimeId}。请更新绑定或重新规划。`
   }
-  if (dispatch.execution.runtimeMode === 'workspace' && runtimeId !== 'cli_codex') {
-    return '当前 Runtime 没有接入受控工作区模式，需使用已绑定的 Codex，或重新规划为推理模式。'
+  if (dispatch.execution.runtimeMode === 'workspace') {
+    const workspaceGap = workspaceRuntimeGapReason(runtimeId)
+    if (workspaceGap) return workspaceGap
   }
   if (dispatch.executorId !== 'generic_agent' || isUsableAgentRuntime(runtimeId)) return null
   return `角色 ${task.agentRole} 当前绑定 ${runtimeId}，没有可用的 Agent。通用文本执行不会开始，也不会改走视频复刻或带货。`

@@ -14,7 +14,8 @@ export function promptContentHash(content: string): string {
 function composeSkills(
   ids: readonly string[],
   skills: SkillMeta[] = [],
-  account?: AccountTrack | null
+  account?: AccountTrack | null,
+  explicitSkillIds: ReadonlySet<string> = new Set()
 ) {
   const skillById = new Map(skills.map((skill) => [skill.id, skill]))
   const blocks: string[] = []
@@ -33,9 +34,12 @@ function composeSkills(
     }
     const heading = `### ${skill.name}（${id}）\n`
     const remaining = SKILL_SECTION_CHAR_CAP - used - heading.length - 1
-    if (remaining <= SKILL_TRUNCATED_NOTICE.length + 1 ||
-        (account && ((skill.platforms.length > 0 && !skill.platforms.includes(account.platform)) ||
-          (skill.stages.length > 0 && !skill.stages.includes(account.stage))))) {
+    const scopeRestricted = skill.platforms.length > 0 || skill.stages.length > 0
+    const outOfScope = account
+      ? (skill.platforms.length > 0 && !skill.platforms.includes(account.platform)) ||
+        (skill.stages.length > 0 && !skill.stages.includes(account.stage))
+      : scopeRestricted && !explicitSkillIds.has(id)
+    if (remaining <= SKILL_TRUNCATED_NOTICE.length + 1 || outOfScope) {
       references.push({ ...reference, status: 'omitted' })
       continue
     }
@@ -55,7 +59,7 @@ function composeSkills(
 }
 
 export function buildSkillSection(task: Pick<Task, 'skills'>, skills: SkillMeta[] | undefined): string {
-  return composeSkills(task.skills, skills).text
+  return composeSkills(task.skills, skills, undefined, new Set(task.skills)).text
 }
 
 export function composeWorkerReferences(
@@ -69,7 +73,7 @@ export function composeWorkerReferences(
     ...(account ? getPlatformProfile(account.platform)?.skillIds ?? [] : []),
     ...(project ? defaultDomainSkillIds(project, task.agentRole) : [])
   ]
-  const skillSection = composeSkills(ids, skills, account)
+  const skillSection = composeSkills(ids, skills, account, new Set(task.skills))
   const catalog = selectDomainKnowledge(project, task.agentRole)
   const references: PromptReferenceTrace[] = [...skillSection.references]
   const knowledge: string[] = []

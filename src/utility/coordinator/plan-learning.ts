@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import type { PlanLearning, ProjectMemoryEntry } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
-import { promptContentHash } from '../executor/skill-prompt'
+import { isApprovedRetroMemory } from '../memory/prompt-memory'
+
+export { isApprovedRetroMemory }
 
 export const PlanLearningProposalSchema = z.object({
   evidenceRefs: z.array(z.string().trim().min(1)).min(1).max(30),
@@ -21,11 +23,8 @@ export class LearningProposalError extends Error {
 
 export function confirmedLessons(store: AdeStore, projectId: string, entries: ProjectMemoryEntry[]): ConfirmedLesson[] {
   return entries.flatMap((memory) => {
-    if (memory.projectId !== projectId || memory.source !== 'retro' || !memory.sourceRetrospectiveId ||
-        !memory.approvedContentHash || promptContentHash(memory.content) !== memory.approvedContentHash) return []
-    const retro = store.getRetrospective(memory.sourceRetrospectiveId)
-    if (retro?.projectId !== projectId || retro.reviewStatus !== 'approved') return []
-    return [{ memory, retrospectiveId: retro.id, contentHash: memory.approvedContentHash }]
+    if (!isApprovedRetroMemory(store, projectId, memory)) return []
+    return [{ memory, retrospectiveId: memory.sourceRetrospectiveId, contentHash: memory.approvedContentHash }]
   })
 }
 

@@ -1,148 +1,747 @@
 import { createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import type { Asset, PromptReferenceTrace, Task, TaskExecution } from '../../shared/contracts'
 import { parseContentPackage } from '../acceptance/content-package'
+import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { parseStructuredDelivery } from '../acceptance/structured-data'
 import type { AdeStore } from '../db/store'
 
-export const TEXT_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set(['document', 'text', 'structured_data', 'content_package'])
-const MAX_INPUT_BYTES = 64 * 1024
-const MAX_INPUT_FILES = 12
+export const TEXT_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set([
+  'document',
+  'text',
+  'structured_data',
+  'content_package'
+])
+export const MAX_INPUT_BYTES = 64 * 1024
+export const MAX_INPUT_FILES = 12
+export const DEFAULT_INPUT_CHUNK_BYTES = 16 * 1024
+export const MAX_INPUT_CHUNK_BYTES = 32 * 1024
+export const MAX_WORKSPACE_INPUT_READ_BYTES = 1024 * 1024
+export const INPUT_LIMIT_REMEDIATION =
+  '缩小选择（推理模式最多 12 个文本输入、合计 64 KiB）；先生成摘要产物，或改用受控工作区的分块读取。'
 
-type InputArtifact = {
+export const INPUT_ERROR_CODES = {
+  notAccepted: 'INPUT_NOT_ACCEPTED',
+  duplicate: 'INPUT_ARTIFACT_DUPLICATE',
+  unsupportedKind: 'INPUT_ARTIFACT_UNSUPPORTED',
+  fileUnreadable: 'INPUT_FILE_UNREADABLE',
+  limitExceeded: 'INPUT_LIMIT_EXCEEDED',
+  contentInvalid: 'INPUT_CONTENT_INVALID',
+  changed: 'INPUT_CHANGED_DURING_RUN',
+  readInvalid: 'INPUT_READ_INVALID',
+  readOutOfRange: 'INPUT_READ_OUT_OF_RANGE',
+  readBudgetExceeded: 'INPUT_READ_BUDGET_EXCEEDED'
+} as const
+
+export type InputArtifactSource = 'accepted_parent' | 'accepted_input' | 'imported_asset'
+
+export interface WorkspaceInputReadRange {
+  offset: number
+  size: number
+  /** SHA-256 of the complete input artifact. */
+  sha256: string
+  /** SHA-256 of the exact bytes returned by the read tool. */
+  chunkSha256: string
+}
+
+export type WorkspacePromptReferenceTrace = PromptReferenceTrace & {
+  /** Explicit sent/read/indexed/omitted distinction kept locally until contracts.ts is extended. */
+  delivery?: 'sent' | 'read' | 'indexed' | 'omitted'
+  byteLength?: number
+  readRanges?: WorkspaceInputReadRange[]
+  readBytes?: number
+  readComplete?: boolean
+}
+
+export interface InputArtifact {
   id: string
   kind: Asset['kind']
   version: number
   sha256: string
   content: string
+  byteLength: number
+  source: InputArtifactSource
+}
+
+export interface InputArtifactDescriptor {
+  id: string
+  kind: Asset['kind']
+  version: number
+  sha256: string
+  byteLength: number
+  source: InputArtifactSource
+}
+
+export interface InputArtifactPreflightIssue {
+  code:
+    | typeof INPUT_ERROR_CODES.notAccepted
+    | typeof INPUT_ERROR_CODES.duplicate
+    | typeof INPUT_ERROR_CODES.unsupportedKind
+    | typeof INPUT_ERROR_CODES.fileUnreadable
+    | typeof INPUT_ERROR_CODES.limitExceeded
+    | typeof INPUT_ERROR_CODES.contentInvalid
+  artifactId?: string
+  reason: string
+  remediation?: string
+}
+
+export interface InputChunk {
+  artifactId: string
+  offset: number
+  size: number
+  nextOffset: number
+  totalBytes: number
+  eof: boolean
+  content: string
+  /** SHA-256 of the complete input artifact. */
+  sha256: string
+  /** SHA-256 of the exact bytes returned in this chunk. */
+  chunkSha256: string
+}
+
+export class ArtifactInputError extends Error {
+  readonly code: string
+  readonly artifactId: string | null
+  readonly remediation: string | null
+  readonly recoverable: boolean
+
+  constructor(
+    code: string,
+    message: string,
+    options: { artifactId?: string | null; remediation?: string | null; recoverable?: boolean; cause?: unknown } = {}
+  ) {
+    super(`[${code}] ${message}`, options.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'ArtifactInputError'
+    this.code = code
+    this.artifactId = options.artifactId ?? null
+    this.remediation = options.remediation ?? null
+    this.recoverable = options.recoverable ?? false
+  }
+}
+
+function openRegularInput(asset: Asset): { fd: number; size: number } {
+  let fd: number | undefined
+  try {
+    fd = openSync(
+      asset.filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+    )
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error('not a regular file')
+    return { fd, size: stat.size }
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore close failure while translating the original error
+      }
+    }
+    throw new ArtifactInputError(
+      INPUT_ERROR_CODES.fileUnreadable,
+      `输入产物 ${asset.id} 的文件缺失或不可读`,
+      { artifactId: asset.id, cause: error }
+    )
+  }
 }
 
 function readInput(asset: Asset, remaining: number): Buffer {
-  let fd: number | undefined
+  let opened: { fd: number; size: number } | undefined
   try {
-    fd = openSync(asset.filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.size < 1 || stat.size > remaining) {
-      throw new Error(`输入产物 ${asset.id} 不是可读的非空文件，或超过本次输入大小限制`)
+    opened = openRegularInput(asset)
+    if (opened.size < 1 || opened.size > remaining) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.limitExceeded,
+        `输入产物 ${asset.id} 不是可读的非空文件，或超过本次输入大小限制`,
+        { artifactId: asset.id, remediation: INPUT_LIMIT_REMEDIATION }
+      )
     }
-    const bytes = Buffer.alloc(stat.size + 1)
+    const bytes = Buffer.alloc(opened.size + 1)
     let count = 0
-    while (count < bytes.length) {
-      const read = readSync(fd, bytes, count, bytes.length - count, count)
+    while (count < opened.size) {
+      const read = readSync(opened.fd, bytes, count, opened.size - count, count)
       if (!read) break
       count += read
     }
-    if (count !== stat.size) throw new Error(`输入产物 ${asset.id} 在读取期间发生变化`)
-    return bytes.subarray(0, count)
-  } catch (error) {
-    if (error instanceof Error && 'code' in error) {
-      throw new Error(`输入产物 ${asset.id} 的文件缺失或不可读`)
+    if (count !== opened.size) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.changed,
+        `输入产物 ${asset.id} 在读取期间发生变化`,
+        { artifactId: asset.id }
+      )
     }
-    throw error
+    const after = fstatSync(opened.fd)
+    if (after.size !== opened.size) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.changed,
+        `输入产物 ${asset.id} 在读取期间发生变化`,
+        { artifactId: asset.id }
+      )
+    }
+    return bytes.subarray(0, count)
   } finally {
-    if (fd !== undefined) closeSync(fd)
+    if (opened !== undefined) closeSync(opened.fd)
   }
 }
 
-export function loadArtifactInputs(store: AdeStore, task: Task, execution: TaskExecution): {
-  artifacts: InputArtifact[]
-  references: PromptReferenceTrace[]
-  assertCurrent: () => void
-} {
-  const explicit = new Set(execution.inputArtifactIds)
-  const parentAtStart = task.parentTaskId ? store.getTask(task.parentTaskId) : null
-  const parentAssetId = parentAtStart?.targetArtifactId ?? null
-  const parentAsset = parentAssetId ? store.getAsset(parentAssetId) : null
-  const acceptedIds = new Set<string>()
-  if (parentAsset) {
-    acceptedIds.add(parentAsset.id)
-    if (parentAsset.runId && parentAtStart?.execution?.executorId === 'generic_agent' &&
-        parentAtStart.execution.expectedOutputs.length > 1) {
-      const parentRun = store.getAgentRun(parentAsset.runId)
-      if (parentRun?.taskId !== parentAtStart.id || parentRun.status !== 'succeeded') {
-        throw new Error('上游已验收交付清单不可用')
-      }
-      for (const id of parentRun.artifactIds) acceptedIds.add(id)
+function hashInput(asset: Asset): { sha256: string; size: number } {
+  const opened = openRegularInput(asset)
+  try {
+    if (opened.size < 1) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.contentInvalid,
+        `输入产物 ${asset.id} 是空文件`,
+        { artifactId: asset.id }
+      )
     }
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let position = 0
+    while (position < opened.size) {
+      const read = readSync(opened.fd, buffer, 0, Math.min(buffer.length, opened.size - position), position)
+      if (!read) break
+      hash.update(buffer.subarray(0, read))
+      position += read
+    }
+    if (position !== opened.size) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.changed,
+        `输入产物 ${asset.id} 在读取期间发生变化`,
+        { artifactId: asset.id }
+      )
+    }
+    return { sha256: hash.digest('hex'), size: opened.size }
+  } finally {
+    closeSync(opened.fd)
   }
-  const references: PromptReferenceTrace[] = []
-  for (const id of acceptedIds) {
-    const asset = store.getAsset(id)
-    if (!asset) throw new Error(`上游产物 ${id} 不存在`)
-    if (TEXT_INPUT_KINDS.has(asset.kind)) {
-      explicit.add(id)
-    } else {
-      references.push({
-        kind: 'artifact', id, version: String(asset.versionNo), status: 'omitted',
-        source: 'accepted_parent', contentHash: asset.sha256
-      })
+}
+
+function decodeText(bytes: Buffer, id: string): string {
+  let content: string
+  try {
+    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch (error) {
+    throw new ArtifactInputError(
+      INPUT_ERROR_CODES.contentInvalid,
+      `输入产物 ${id} 不是可读的 UTF-8 文本`,
+      { artifactId: id, cause: error }
+    )
+  }
+  if (!content.trim() || content.includes(String.fromCharCode(0))) {
+    throw new ArtifactInputError(
+      INPUT_ERROR_CODES.contentInvalid,
+      `输入产物 ${id} 不包含可用文本`,
+      { artifactId: id }
+    )
+  }
+  return content
+}
+
+function validateTextFormat(asset: Asset, content: string): void {
+  try {
+    if (asset.kind === 'structured_data') parseStructuredDelivery(content)
+    if (asset.kind === 'content_package') parseContentPackage(content)
+  } catch (error) {
+    throw new ArtifactInputError(
+      INPUT_ERROR_CODES.contentInvalid,
+      `输入产物 ${asset.id} 不符合登记的格式`,
+      { artifactId: asset.id, cause: error }
+    )
+  }
+}
+
+function sourceForAsset(asset: Asset, parentTargetId: string | null): InputArtifactSource {
+  if (asset.taskId === null) return 'imported_asset'
+  if (parentTargetId !== null && asset.id === parentTargetId) return 'accepted_parent'
+  return 'accepted_input'
+}
+
+/**
+ * Selection and limit checks usable by planner/confirmation and by the runtime.
+ * No file contents are returned or put in a prompt. Inference mode preserves
+ * the 12-file/64 KiB total limit; workspace mode keeps the file-count bound
+ * and lets agent_read_input enforce a host-controlled byte budget in chunks.
+ */
+export function preflightArtifactInputs(
+  store: AdeStore,
+  scope: { projectId: string; parentTaskId?: string | null },
+  execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'>
+): {
+  issues: InputArtifactPreflightIssue[]
+  selected: InputArtifactDescriptor[]
+  omitted: Array<{
+    id: string
+    version: number
+    sha256: string
+    source: InputArtifactSource
+    byteLength: number | null
+  }>
+  totalBytes: number
+  mode: 'inference' | 'workspace'
+} {
+  const issues: InputArtifactPreflightIssue[] = []
+  const selected: InputArtifactDescriptor[] = []
+  const omitted: Array<{
+    id: string
+    version: number
+    sha256: string
+    source: InputArtifactSource
+    byteLength: number | null
+  }> = []
+  const mode = execution.runtimeMode === 'workspace' ? 'workspace' : 'inference'
+  const parent = scope.parentTaskId ? store.getTask(scope.parentTaskId) : null
+  const parentTargetId = parent?.projectId === scope.projectId ? (parent.targetArtifactId ?? null) : null
+  const candidates: Array<{ id: string; explicit: boolean }> = []
+  const seen = new Set<string>()
+
+  if (execution.inputArtifactIds.length > 0) {
+    for (const id of execution.inputArtifactIds) {
+      if (seen.has(id)) {
+        issues.push({
+          code: INPUT_ERROR_CODES.duplicate,
+          artifactId: id,
+          reason: `输入产物 ${id} 重复声明`,
+          remediation: '每个输入产物 ID 只声明一次。'
+        })
+        continue
+      }
+      seen.add(id)
+      candidates.push({ id, explicit: true })
     }
+  } else if (parentTargetId) {
+    candidates.push({ id: parentTargetId, explicit: false })
   }
 
-  if (explicit.size > MAX_INPUT_FILES) throw new Error(`一次最多加载 ${MAX_INPUT_FILES} 个输入产物`)
+  let totalBytes = 0
+  for (const candidate of candidates) {
+    const asset = store.getAsset(candidate.id)
+    if (!asset) {
+      issues.push({
+        code: INPUT_ERROR_CODES.notAccepted,
+        artifactId: candidate.id,
+        reason: `输入产物 ${candidate.id} 不存在`,
+        remediation: '仅引用当前项目中仍存在且已验收的产物 ID。'
+      })
+      continue
+    }
+    const rejection = acceptedArtifactRejectionReason(store, scope.projectId, asset)
+    if (rejection) {
+      issues.push({
+        code: INPUT_ERROR_CODES.notAccepted,
+        artifactId: candidate.id,
+        reason: `输入产物 ${candidate.id} 不是可引用的已验收输入（${rejection}）`,
+        remediation:
+          '仅引用当前项目中已验收且仍为产生任务当前 target 的产物；导入素材可显式引用，但会标记为 imported_asset，不是已验收上游。'
+      })
+      continue
+    }
+    if (!TEXT_INPUT_KINDS.has(asset.kind)) {
+      if (candidate.explicit) {
+        issues.push({
+          code: INPUT_ERROR_CODES.unsupportedKind,
+          artifactId: candidate.id,
+          reason: `输入产物 ${candidate.id} 的类型 ${asset.kind} 暂无文本交接能力`,
+          remediation: '引用文档、文本、结构化数据或内容包产物。'
+        })
+      } else {
+        omitted.push({
+          id: asset.id,
+          version: asset.versionNo,
+          sha256: asset.sha256,
+          source: sourceForAsset(asset, parentTargetId),
+          byteLength: null
+        })
+      }
+      continue
+    }
+
+    let size: number
+    try {
+      const stat = statSync(asset.filePath)
+      if (!stat.isFile() || stat.size < 1) {
+        issues.push({
+          code: INPUT_ERROR_CODES.contentInvalid,
+          artifactId: candidate.id,
+          reason: `输入产物 ${candidate.id} 不是可读的非空文件`,
+          remediation: '重新登记可读的非空输入文件。'
+        })
+        continue
+      }
+      size = stat.size
+    } catch {
+      issues.push({
+        code: INPUT_ERROR_CODES.fileUnreadable,
+        artifactId: candidate.id,
+        reason: `输入产物 ${candidate.id} 的文件缺失或不可读`,
+        remediation: '重新登记输入文件或重新规划上游产物。'
+      })
+      continue
+    }
+
+    selected.push({
+      id: asset.id,
+      kind: asset.kind,
+      version: asset.versionNo,
+      sha256: asset.sha256,
+      byteLength: size,
+      source: sourceForAsset(asset, parentTargetId)
+    })
+    totalBytes += size
+  }
+
+  if (selected.length > MAX_INPUT_FILES) {
+    issues.push({
+      code: INPUT_ERROR_CODES.limitExceeded,
+      reason: `一次最多加载 ${MAX_INPUT_FILES} 个文本输入产物（当前 ${selected.length} 个）`,
+      remediation: INPUT_LIMIT_REMEDIATION
+    })
+  }
+  if (mode === 'inference' && totalBytes > MAX_INPUT_BYTES) {
+    issues.push({
+      code: INPUT_ERROR_CODES.limitExceeded,
+      reason: `推理模式文本输入合计 ${totalBytes} 字节，超过 ${MAX_INPUT_BYTES} 字节上限`,
+      remediation: INPUT_LIMIT_REMEDIATION
+    })
+  }
+
+  return { issues, selected, omitted, totalBytes, mode }
+}
+
+/**
+ * Produce the prompt-reference trace for a workspace Run. Merely indexing an
+ * input is `indexed`; only bytes returned by agent_read_input become a `read`
+ * range. Inference references keep their original `included`/`sent` shape.
+ */
+export function withWorkspaceReadRanges(
+  references: readonly WorkspacePromptReferenceTrace[],
+  readRanges: ReadonlyMap<string, readonly WorkspaceInputReadRange[]> | Record<string, readonly WorkspaceInputReadRange[]>
+): WorkspacePromptReferenceTrace[] {
+  const lookup = (id: string): readonly WorkspaceInputReadRange[] | undefined =>
+    readRanges instanceof Map ? readRanges.get(id) : (readRanges as Record<string, readonly WorkspaceInputReadRange[]>)[id]
+  return references.map((entry) => {
+    if (entry.kind !== 'artifact' || entry.status === 'omitted') return entry
+    const ranges = lookup(entry.id)
+    if (!ranges || ranges.length === 0) return entry
+    const copied = ranges.map((range) => ({ ...range }))
+    const readBytes = copied.reduce((total, range) => total + range.size, 0)
+    const normalized = [...copied].sort((a, b) => a.offset - b.offset)
+    let cursor = 0
+    let complete = true
+    for (const range of normalized) {
+      if (range.offset > cursor) complete = false
+      cursor = Math.max(cursor, range.offset + range.size)
+    }
+    if (entry.byteLength !== undefined && cursor < entry.byteLength) complete = false
+    return {
+      ...entry,
+      status: 'included',
+      delivery: 'read',
+      readRanges: copied,
+      readBytes,
+      readComplete: complete
+    }
+  })
+}
+
+export function loadArtifactInputs(
+  store: AdeStore,
+  task: Task,
+  execution: TaskExecution
+): {
+  artifacts: InputArtifact[]
+  inputs: InputArtifactDescriptor[]
+  references: WorkspacePromptReferenceTrace[]
+  readChunk: (artifactId: string, offset?: number, maxBytes?: number) => InputChunk
+  assertCurrent: () => void
+} {
+  const preflight = preflightArtifactInputs(
+    store,
+    { projectId: task.projectId, parentTaskId: task.parentTaskId },
+    execution
+  )
+  const firstIssue = preflight.issues[0]
+  if (firstIssue) {
+    throw new ArtifactInputError(firstIssue.code, firstIssue.reason, {
+      artifactId: firstIssue.artifactId,
+      remediation: firstIssue.remediation
+    })
+  }
+  const workspace = preflight.mode === 'workspace'
+  const descriptors = preflight.selected
+  const descriptorById = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
+  const assets = new Map<string, Asset>()
+  for (const descriptor of descriptors) {
+    const asset = store.getAsset(descriptor.id)
+    if (!asset) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.notAccepted, `输入产物 ${descriptor.id} 不存在`, {
+        artifactId: descriptor.id
+      })
+    }
+    assets.set(asset.id, asset)
+  }
+
+  const references: WorkspacePromptReferenceTrace[] = []
+  for (const omitted of preflight.omitted) {
+    references.push({
+      kind: 'artifact',
+      id: omitted.id,
+      version: String(omitted.version),
+      status: 'omitted',
+      source: omitted.source,
+      contentHash: omitted.sha256,
+      delivery: 'omitted'
+    })
+  }
 
   const artifacts: InputArtifact[] = []
   let remaining = MAX_INPUT_BYTES
-  const inspect = (id: string): Asset => {
-    const asset = store.getAsset(id)
-    if (!asset || asset.projectId !== task.projectId) {
-      throw new Error(`输入产物 ${id} 不在当前项目，不登记可信结果`)
+  for (const descriptor of descriptors) {
+    const asset = assets.get(descriptor.id)!
+    if (workspace) {
+      // Hash the complete file for integrity, but do not load its body into the
+      // prompt or even into the in-memory artifact list.
+      const checked = hashInput(asset)
+      if (checked.sha256 !== asset.sha256) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.contentInvalid,
+          `输入产物 ${asset.id} 的文件哈希已改变，请重新登记或规划`,
+          { artifactId: asset.id }
+        )
+      }
+      references.push({
+        kind: 'artifact',
+        id: asset.id,
+        version: String(asset.versionNo),
+        status: 'indexed',
+        source: descriptor.source,
+        contentHash: asset.sha256,
+        delivery: 'indexed',
+        byteLength: checked.size
+      })
+      continue
     }
-    if (asset.taskId && asset.taskId === parentAtStart?.id && !acceptedIds.has(asset.id)) {
-      throw new Error(`输入产物 ${id} 不是上游已验收的版本`)
-    }
-    if (asset.verificationStatus === 'missing_source' || asset.verificationStatus === 'unplayable') {
-      throw new Error(`输入产物 ${id} 当前不可用`)
-    }
-    return asset
-  }
 
-  for (const id of explicit) {
-    const asset = inspect(id)
-    if (!TEXT_INPUT_KINDS.has(asset.kind)) throw new Error(`输入产物 ${id} 的类型 ${asset.kind} 暂无文本交接能力`)
     const bytes = readInput(asset, remaining)
     remaining -= bytes.length
     const sha256 = createHash('sha256').update(bytes).digest('hex')
-    if (sha256 !== asset.sha256) throw new Error(`输入产物 ${id} 的文件哈希已改变，请重新登记或规划`)
-
-    let content: string
-    try {
-      content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-    } catch {
-      throw new Error(`输入产物 ${id} 不是可读的 UTF-8 文本`)
+    if (sha256 !== asset.sha256) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.contentInvalid,
+        `输入产物 ${asset.id} 的文件哈希已改变，请重新登记或规划`,
+        { artifactId: asset.id }
+      )
     }
-    if (!content.trim() || content.includes(String.fromCharCode(0))) {
-      throw new Error(`输入产物 ${id} 不包含可用文本`)
-    }
-    try {
-      if (asset.kind === 'structured_data') parseStructuredDelivery(content)
-      if (asset.kind === 'content_package') parseContentPackage(content)
-    } catch (error) {
-      throw new Error(`输入产物 ${id} 不符合登记的格式`, { cause: error })
-    }
-    artifacts.push({ id, kind: asset.kind, version: asset.versionNo, sha256, content })
-    references.push({
-      kind: 'artifact', id, version: String(asset.versionNo), status: 'included',
-      source: acceptedIds.has(id) ? 'accepted_parent' : 'task_input',
-      contentHash: sha256, sentHash: sha256, sentChars: content.length
+    const content = decodeText(bytes, asset.id)
+    validateTextFormat(asset, content)
+    artifacts.push({
+      id: asset.id,
+      kind: asset.kind,
+      version: asset.versionNo,
+      sha256,
+      content,
+      byteLength: bytes.length,
+      source: descriptor.source
     })
+    references.push({
+      kind: 'artifact',
+      id: asset.id,
+      version: String(asset.versionNo),
+      status: 'included',
+      source: descriptor.source,
+      contentHash: sha256,
+      sentHash: sha256,
+      sentChars: content.length,
+      delivery: 'sent',
+      byteLength: bytes.length
+    })
+  }
+
+  const inspectCurrent = (id: string): Asset => {
+    const existing = assets.get(id)
+    if (!existing) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.notAccepted, `输入产物 ${id} 不在本任务输入清单中`, {
+        artifactId: id
+      })
+    }
+    const current = store.getAsset(id)
+    if (!current) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.notAccepted, `输入产物 ${id} 已不存在`, {
+        artifactId: id
+      })
+    }
+    const rejection = acceptedArtifactRejectionReason(store, task.projectId, current)
+    if (rejection) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.notAccepted,
+        `输入产物 ${id} 的验收状态已发生变化（${rejection}），请重新规划`,
+        { artifactId: id, remediation: '重新确认上游验收状态与输入版本后再执行。' }
+      )
+    }
+    if (current.versionNo !== existing.versionNo || current.sha256 !== existing.sha256 ||
+        current.filePath !== existing.filePath) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.changed,
+        `输入产物 ${id} 在运行期间发生变化，请重新执行`,
+        { artifactId: id }
+      )
+    }
+    return current
+  }
+
+  const readChunk = (artifactId: string, offset = 0, maxBytes = DEFAULT_INPUT_CHUNK_BYTES): InputChunk => {
+    const descriptor = descriptorById.get(artifactId)
+    if (!descriptor) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.notAccepted,
+        `输入产物 ${artifactId} 不在本任务已验收输入清单中`,
+        { artifactId, recoverable: true }
+      )
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.readInvalid, 'offset 必须是非负安全整数', {
+        artifactId,
+        recoverable: true
+      })
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.readInvalid, 'maxBytes 必须是正整数', {
+        artifactId,
+        recoverable: true
+      })
+    }
+    const appliedMaxBytes = Math.min(maxBytes, MAX_INPUT_CHUNK_BYTES)
+    const asset = inspectCurrent(artifactId)
+    const opened = openRegularInput(asset)
+    try {
+      if (opened.size !== descriptor.byteLength) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在运行期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+      if (offset > opened.size) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.readOutOfRange,
+          `offset ${offset} 超出输入产物 ${artifactId} 的总字节数 ${opened.size}`,
+          { artifactId, recoverable: true }
+        )
+      }
+
+      // Verify the complete file on every read, not just the requested slice.
+      const fullHash = createHash('sha256')
+      const hashBuffer = Buffer.allocUnsafe(64 * 1024)
+      let hashPosition = 0
+      while (hashPosition < opened.size) {
+        const read = readSync(
+          opened.fd,
+          hashBuffer,
+          0,
+          Math.min(hashBuffer.length, opened.size - hashPosition),
+          hashPosition
+        )
+        if (!read) break
+        fullHash.update(hashBuffer.subarray(0, read))
+        hashPosition += read
+      }
+      const actualFullSha = fullHash.digest('hex')
+      if (hashPosition !== opened.size || actualFullSha !== asset.sha256) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在运行期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+
+      const requested = Math.min(appliedMaxBytes, opened.size - offset)
+      const buffer = Buffer.alloc(requested)
+      let readTotal = 0
+      while (readTotal < requested) {
+        const read = readSync(opened.fd, buffer, readTotal, requested - readTotal, offset + readTotal)
+        if (!read) break
+        readTotal += read
+      }
+      if (readTotal !== requested) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在读取期间发生变化`,
+          { artifactId }
+        )
+      }
+      let bytes = buffer.subarray(0, readTotal)
+      let content = ''
+      let decoderError: unknown = null
+      const end = offset + readTotal
+      for (let trim = 0; trim <= Math.min(3, bytes.length); trim++) {
+        const candidate = bytes.subarray(0, bytes.length - trim)
+        try {
+          content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(candidate)
+          bytes = candidate
+          decoderError = null
+          break
+        } catch (error) {
+          decoderError = error
+          // Only trim incomplete UTF-8 code points at a non-EOF chunk boundary.
+          if (end >= opened.size) break
+        }
+      }
+      if (decoderError !== null || (bytes.length === 0 && requested > 0)) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.contentInvalid,
+          bytes.length === 0 && end < opened.size
+            ? `输入产物 ${artifactId} 的 maxBytes 太小，无法包含一个完整 UTF-8 字符`
+            : `输入产物 ${artifactId} 不是可读的 UTF-8 文本`,
+          { artifactId, cause: decoderError, recoverable: bytes.length === 0 && end < opened.size }
+        )
+      }
+      if (content.includes(String.fromCharCode(0))) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.contentInvalid,
+          `输入产物 ${artifactId} 不包含可用文本`,
+          { artifactId }
+        )
+      }
+      const after = fstatSync(opened.fd)
+      if (after.size !== opened.size) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在读取期间发生变化`,
+          { artifactId }
+        )
+      }
+      return {
+        artifactId,
+        offset,
+        size: bytes.length,
+        nextOffset: offset + bytes.length,
+        totalBytes: opened.size,
+        eof: offset + bytes.length >= opened.size,
+        content,
+        sha256: asset.sha256,
+        chunkSha256: createHash('sha256').update(bytes).digest('hex')
+      }
+    } finally {
+      closeSync(opened.fd)
+    }
   }
 
   return {
     artifacts,
+    inputs: descriptors,
     references,
+    readChunk,
     assertCurrent: () => {
-      if (parentAtStart) {
-        const parent = store.getTask(parentAtStart.id)
-        if (parent?.status !== 'done' || parent.targetArtifactId !== parentAssetId) {
-          throw new Error('上游验收状态或交付版本在运行期间发生变化，请重新执行')
-        }
-      }
-      for (const artifact of artifacts) {
-        const asset = inspect(artifact.id)
-        if (asset.versionNo !== artifact.version || asset.sha256 !== artifact.sha256 ||
-            createHash('sha256').update(readInput(asset, MAX_INPUT_BYTES)).digest('hex') !== artifact.sha256) {
-          throw new Error(`输入产物 ${artifact.id} 在运行期间发生变化，请重新执行`)
+      for (const descriptor of descriptors) {
+        const current = inspectCurrent(descriptor.id)
+        const checked = workspace ? hashInput(current) : null
+        if (checked ? checked.sha256 !== descriptor.sha256 : (
+          createHash('sha256').update(readInput(current, MAX_INPUT_BYTES)).digest('hex') !== descriptor.sha256
+        )) {
+          throw new ArtifactInputError(
+            INPUT_ERROR_CODES.changed,
+            `输入产物 ${descriptor.id} 在运行期间发生变化，请重新执行`,
+            { artifactId: descriptor.id }
+          )
         }
       }
     }

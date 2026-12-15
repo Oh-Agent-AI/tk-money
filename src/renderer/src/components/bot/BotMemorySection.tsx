@@ -7,7 +7,7 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import {
   MEMORY_OMITTED_NOTE,
   isEntryCarried,
-  memorySourceLabel,
+  memoryEntrySourceLabel,
   memorySummaryLine,
   sortMemoryEntries
 } from './bot-memory-helpers'
@@ -33,6 +33,9 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [savingId, setSavingId] = useState<string | null>(null)
+  const [reconfirmId, setReconfirmId] = useState<string | null>(null)
+  const [reconfirmNote, setReconfirmNote] = useState('')
+  const [reconfirming, setReconfirming] = useState(false)
   /** 保存请求在途的标记：失焦和点「保存」会在同一帧各触发一次，state 来不及拦（spec §6.5） */
   const savingRef = useRef(false)
   /** 正在等确认删除的条目 id */
@@ -51,6 +54,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
     setLoadError(null)
     setActionError(null)
     setEditingId(null)
+    setReconfirmId(null)
     setConfirmDeleteId(null)
     void window.ade.memory
       .list(projectId)
@@ -140,6 +144,23 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
       setOverview(next)
     } catch (err) {
       setActionError(errorMessage(err))
+    }
+  }
+
+  const handleReconfirm = async (id: string): Promise<void> => {
+    const note = reconfirmNote.trim()
+    if (!note || reconfirming) return
+    setReconfirming(true)
+    setActionError(null)
+    try {
+      const next = await window.ade.memory.reconfirm({ id, note })
+      setOverview(next)
+      setReconfirmId(null)
+      setReconfirmNote('')
+    } catch (err) {
+      setActionError(errorMessage(err))
+    } finally {
+      setReconfirming(false)
     }
   }
 
@@ -319,12 +340,28 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                     </p>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] text-fg-muted min-w-0">
-                        {memorySourceLabel(entry.source)} · {formatDateTime(entry.createdAt)}
+                        {memoryEntrySourceLabel(entry)} · {formatDateTime(entry.createdAt)}
                         {!carried && (
                           <span className="text-warning-fg"> · {MEMORY_OMITTED_NOTE}</span>
                         )}
                       </span>
                       <span className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        {entry.source === 'retro' && !entry.approvedContentHash && (
+                          <button
+                            type="button"
+                            data-testid="bot-memory-entry-reconfirm"
+                            title="确认此修改为新版本"
+                            onClick={() => {
+                              cancelEdit()
+                              setConfirmDeleteId(null)
+                              setReconfirmId(entry.id)
+                              setReconfirmNote('')
+                            }}
+                            className="px-1.5 h-5 rounded-md text-warning-fg hover:bg-hover text-[10px] cursor-pointer"
+                          >
+                            确认新版本
+                          </button>
+                        )}
                         <button
                           type="button"
                           data-testid="bot-memory-entry-edit"
@@ -348,6 +385,27 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         </button>
                       </span>
                     </div>
+                    {reconfirmId === entry.id && (
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <input
+                          data-testid="bot-memory-reconfirm-note"
+                          type="text"
+                          value={reconfirmNote}
+                          onChange={(e) => setReconfirmNote(e.target.value)}
+                          placeholder="填写确认新版本的说明（必填）"
+                          className="flex-1 min-w-0 rounded-md bg-input border border-border px-2 py-1 text-[11px] text-foreground focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          data-testid="bot-memory-reconfirm-submit"
+                          disabled={reconfirming || !reconfirmNote.trim()}
+                          onClick={() => void handleReconfirm(entry.id)}
+                          className="px-2 py-1 rounded-md bg-primary text-primary-fg text-[10px] font-medium disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          确认
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )
               })}

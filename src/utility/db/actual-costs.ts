@@ -1,13 +1,32 @@
 import { z } from 'zod'
-import type { CostEntry, ProductionBudgetInput, Project } from '../../shared/contracts'
-import { rowToCostEntry } from './rows'
+import type {
+  CostEntry,
+  ProductionBudgetInput,
+  ProductionReservation,
+  ProductionReservationFilter,
+  ProductionReservationStatus,
+  Project
+} from '../../shared/contracts'
+import { rowToCostEntry, rowToProductionReservation } from './rows'
 import type { AdeStore } from './store'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+
+type ReservationWindowPeriod = 'day' | 'daily' | 'month' | 'monthly'
+
+export type ProductionReservationWindow =
+  | ReservationWindowPeriod
+  | { period: ReservationWindowPeriod; at?: string }
+
+function normalizeWindowPeriod(period: ReservationWindowPeriod): 'day' | 'month' {
+  return period === 'day' || period === 'daily' ? 'day' : 'month'
+}
 
 const receiptSchema = z.object({
   projectId: z.string().min(1),
   taskId: z.string().min(1).optional(),
   runId: z.string().min(1).optional(),
+  accountTrackId: z.string().min(1).optional(),
+  skuId: z.string().min(1).optional(),
   provider: z.string().trim().min(1).max(120),
   model: z.string().trim().max(120).optional(),
   category: z.enum(['production', 'advertising', 'human_time', 'income']),
@@ -27,17 +46,123 @@ interface ReservationRow {
   project_id: string
   task_id: string | null
   run_id: string | null
+  account_track_id: string | null
+  sku_id: string | null
+  tool_name: string
   provider: string
-  receipt_id: string | null
+  operation_key: string
   max_usd: number
+  estimate_usd: number | null
+  cap_evidence_ref: string
+  receipt_id: string | null
+  created_at: string
+  status: ProductionReservationStatus
+  expires_at: string
+  resolved_at: string | null
+  release_reason: string | null
+  updated_at: string
 }
 
+const RESERVATION_SELECT = `
+  SELECT reservation.*,
+         receipt.id AS receipt_entry_id,
+         receipt.amount_usd AS receipt_amount_usd,
+         receipt.amount AS receipt_amount,
+         receipt.currency AS receipt_currency,
+         receipt.evidence_ref AS receipt_evidence_ref,
+         receipt.occurred_at AS receipt_occurred_at,
+         receipt.created_at AS receipt_created_at
+    FROM production_cost_reservations reservation
+    LEFT JOIN cost_entries receipt ON receipt.id = reservation.receipt_id
+`
+
+function readReservation(store: AdeStore, id: string): ProductionReservation | null {
+  const row = store.db.prepare(`${RESERVATION_SELECT} WHERE reservation.id = ?`).get(id) as SqlRow | undefined
+  return row ? rowToProductionReservation(row) : null
+}
+
+export function getProductionReservation(store: AdeStore, id: string): ProductionReservation | null {
+  expireStaleReservations(store)
+  return readReservation(store, id)
+}
+
+function resolveWindowPrefix(window: ProductionReservationWindow | undefined): string | null {
+  if (!window) return null
+  const period = normalizeWindowPeriod(typeof window === 'string' ? window : window.period)
+  const raw = typeof window === 'object' && window.at ? window.at : new Date().toISOString()
+  const date = new Date(raw)
+  const iso = Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString()
+  return period === 'day' ? iso.slice(0, 10) : iso.slice(0, 7)
+}
+
+/**
+ * TTL 到期仍无结果的 reserved 预占转为 expired（从活跃预算占用中移除，但保留待对账记录）。
+ * 每次状态转换都写审计。
+ */
+export function expireStaleReservations(
+  store: AdeStore,
+  now = nowIso(),
+  actor = 'system'
+): number {
+  const stale = store.db.prepare(`
+    SELECT * FROM production_cost_reservations
+     WHERE status = 'reserved' AND expires_at != '' AND expires_at <= ?
+     ORDER BY created_at ASC
+  `).all(now) as unknown as ReservationRow[]
+  if (stale.length === 0) return 0
+  return withTransaction(store, () => {
+    const update = store.db.prepare(`
+      UPDATE production_cost_reservations
+         SET status = 'expired', resolved_at = ?, updated_at = ?,
+             release_reason = COALESCE(NULLIF(release_reason, ''), 'ttl_expired')
+       WHERE id = ? AND status = 'reserved'
+    `)
+    let changed = 0
+    for (const row of stale) {
+      const result = update.run(now, now, row.id)
+      if (Number(result.changes) !== 1) continue
+      changed += 1
+      store.recordActivity({
+        projectId: row.project_id,
+        accountTrackId: row.account_track_id,
+        taskId: row.task_id,
+        actor,
+        action: 'cost.reservation_expire',
+        eventType: 'production_cost_reservation_expired',
+        decision: 'allowed',
+        reason: '预占超过有效期仍未结算，已转为待对账',
+        before: { status: 'reserved', expiresAt: row.expires_at },
+        after: { status: 'expired', resolvedAt: now, reconciliationStatus: 'pending' },
+        metadata: {
+          reservationId: row.id, provider: row.provider, operationKey: row.operation_key,
+          maxUsd: row.max_usd, receiptId: row.receipt_id,
+          taskId: row.task_id, runId: row.run_id, skuId: row.sku_id, accountTrackId: row.account_track_id
+        }
+      })
+    }
+    return changed
+  })
+}
+
+/**
+ * 活跃 reserved 预占占用（max_usd）。只统计 created_at 落在窗口内的预占；
+ * 已关联 amount_usd 已知凭证的预占不再按 max 计入（实际花费由 getDaily/MonthlySpend 统计）。
+ */
 export function pendingProductionUsd(
   store: AdeStore,
-  scope: { projectId: string; accountTrackId?: string | null; skuId?: string | null }
+  scope: { projectId: string; accountTrackId?: string | null; skuId?: string | null },
+  window?: ProductionReservationWindow
 ): number {
-  const conditions = ['reservation.project_id = ?', 'receipt.amount_usd IS NULL']
-  const bindings = [scope.projectId]
+  expireStaleReservations(store)
+  const conditions = [
+    'reservation.project_id = ?',
+    "reservation.status = 'reserved'",
+    `NOT EXISTS (
+       SELECT 1 FROM cost_entries receipt
+        WHERE receipt.id = reservation.receipt_id AND receipt.amount_usd IS NOT NULL
+     )`
+  ]
+  const bindings: Array<string | number> = [scope.projectId]
   if (scope.accountTrackId) {
     conditions.push('reservation.account_track_id = ?')
     bindings.push(scope.accountTrackId)
@@ -46,13 +171,209 @@ export function pendingProductionUsd(
     conditions.push('reservation.sku_id = ?')
     bindings.push(scope.skuId)
   }
+  const prefix = resolveWindowPrefix(window)
+  if (prefix) {
+    const period = normalizeWindowPeriod(typeof window === 'string' ? window! : window!.period)
+    conditions.push(period === 'day'
+      ? 'substr(reservation.created_at, 1, 10) = ?'
+      : 'substr(reservation.created_at, 1, 7) = ?')
+    bindings.push(prefix)
+  }
   const row = store.db.prepare(`
     SELECT COALESCE(SUM(reservation.max_usd), 0) AS total
       FROM production_cost_reservations reservation
-      LEFT JOIN cost_entries receipt ON receipt.id = reservation.receipt_id
-      WHERE ${conditions.join(' AND ')}
+     WHERE ${conditions.join(' AND ')}
   `).get(...bindings)
   return Number(row?.total ?? 0)
+}
+
+export function listProductionReservations(
+  store: AdeStore,
+  projectId: string,
+  filter: ProductionReservationStatus | ProductionReservationFilter = {}
+): ProductionReservation[] {
+  if (!store.getProject(projectId)) throw new Error('项目不存在')
+  expireStaleReservations(store)
+  const query: ProductionReservationFilter = typeof filter === 'string' ? { status: filter } : filter
+  const conditions = ['reservation.project_id = ?']
+  const bindings: Array<string | number> = [projectId]
+  const statuses = Array.isArray(query.status)
+    ? query.status
+    : query.status ? [query.status] : []
+  if (statuses.length > 0) {
+    conditions.push(`reservation.status IN (${statuses.map(() => '?').join(', ')})`)
+    bindings.push(...statuses)
+  }
+  const accountTrackId = query.accountTrackId ?? query.scope?.accountTrackId
+  if (accountTrackId) {
+    conditions.push('reservation.account_track_id = ?')
+    bindings.push(accountTrackId)
+  }
+  const skuId = query.skuId ?? query.scope?.skuId
+  if (skuId) {
+    conditions.push('reservation.sku_id = ?')
+    bindings.push(skuId)
+  }
+  if (query.taskId) {
+    conditions.push('reservation.task_id = ?')
+    bindings.push(query.taskId)
+  }
+  if (query.runId) {
+    conditions.push('reservation.run_id = ?')
+    bindings.push(query.runId)
+  }
+  return (store.db.prepare(
+    `${RESERVATION_SELECT} WHERE ${conditions.join(' AND ')}
+     ORDER BY reservation.created_at DESC, reservation.rowid DESC`
+  ).all(...bindings) as SqlRow[]).map(rowToProductionReservation)
+}
+
+/** 人工/自动释放预占（必须填写原因）。只允许 reserved → released。 */
+export function releaseReservation(
+  store: AdeStore,
+  reservationId: string,
+  reason: string,
+  actor = 'user'
+): ProductionReservation {
+  const trimmedReason = reason?.trim()
+  if (!trimmedReason) throw new Error('释放生产费用预占必须填写原因')
+  expireStaleReservations(store)
+  return withTransaction(store, () => {
+    const row = store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
+      .get(reservationId) as unknown as ReservationRow | undefined
+    if (!row) throw new Error('生产费用预占不存在')
+    if (row.status === 'released') return readReservation(store, row.id)!
+    if (row.status === 'settled') throw new Error('已结算的生产费用预占不能释放')
+    if (row.status === 'expired') throw new Error('已过期的生产费用预占不能释放，迟到的真实凭证仍可登记结算')
+    const now = nowIso()
+    const result = store.db.prepare(`
+      UPDATE production_cost_reservations
+         SET status = 'released', resolved_at = ?, updated_at = ?, release_reason = ?
+       WHERE id = ? AND status = 'reserved'
+    `).run(now, now, trimmedReason, row.id)
+    if (Number(result.changes) !== 1) throw new Error('生产费用预占状态已变化，请刷新后重试')
+    store.recordActivity({
+      projectId: row.project_id,
+      accountTrackId: row.account_track_id,
+      taskId: row.task_id,
+      actor,
+      action: 'cost.reservation_release',
+      eventType: 'production_cost_reservation_released',
+      decision: 'allowed',
+      reason: trimmedReason,
+      before: { status: 'reserved', expiresAt: row.expires_at },
+      after: { status: 'released', resolvedAt: now, releaseReason: trimmedReason },
+      metadata: {
+        reservationId: row.id, provider: row.provider, operationKey: row.operation_key,
+        maxUsd: row.max_usd, receiptId: row.receipt_id,
+        taskId: row.task_id, runId: row.run_id, skuId: row.sku_id, accountTrackId: row.account_track_id
+      }
+    })
+    return readReservation(store, row.id)!
+  })
+}
+
+/**
+ * 人工确认结算：未绑定凭证时按人工确认金额补一笔 USD 凭证；已绑定未知金额凭证时补录金额；
+ * 已绑定已知金额凭证时直接确认结算。全部走 recordActualCost 的幂等与超额审计。
+ */
+export function settleReservation(
+  store: AdeStore,
+  reservationId: string,
+  input: { amountUsd: number; reason: string; actor?: string } | number,
+  positionalReason?: string,
+  positionalActor?: string
+): ProductionReservation {
+  const options = typeof input === 'number'
+    ? { amountUsd: input, reason: positionalReason ?? '', actor: positionalActor }
+    : input
+  if (!Number.isFinite(options.amountUsd) || options.amountUsd < 0) {
+    throw new Error('人工结算金额必须是非负的美元金额')
+  }
+  const reason = options.reason?.trim()
+  if (!reason) throw new Error('人工结算必须填写原因')
+  const actor = options.actor ?? 'user'
+  expireStaleReservations(store)
+  return withTransaction(store, () => {
+    const row = store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
+      .get(reservationId) as unknown as ReservationRow | undefined
+    if (!row) throw new Error('生产费用预占不存在')
+    if (row.status === 'settled') throw new Error('该生产费用预占已结算，不能重复结算')
+    const receipt = row.receipt_id
+      ? store.db.prepare('SELECT * FROM cost_entries WHERE id = ?').get(row.receipt_id) as SqlRow | undefined
+      : undefined
+    if (receipt && receipt.amount_usd != null) {
+      // 极端情况下 receipt 已存在但状态尚未转到 settled：只补状态转换与审计。
+      const now = nowIso()
+      const result = store.db.prepare(`
+        UPDATE production_cost_reservations
+           SET status = 'settled', resolved_at = ?, updated_at = ?
+         WHERE id = ? AND status IN ('reserved', 'released', 'expired')
+      `).run(now, now, row.id)
+      if (Number(result.changes) !== 1) throw new Error('生产费用预占状态已变化，请刷新后重试')
+      store.recordActivity({
+        projectId: row.project_id, accountTrackId: row.account_track_id, taskId: row.task_id,
+        actor, action: 'cost.reservation_manual_settle', eventType: 'production_cost_reservation_settled',
+        decision: 'allowed', reason,
+        before: { status: row.status, receiptId: row.receipt_id },
+        after: { status: 'settled', resolvedAt: now, amountUsd: Number(receipt.amount_usd), manual: true },
+        metadata: { reservationId: row.id, provider: row.provider, operationKey: row.operation_key,
+          maxUsd: row.max_usd, amountUsd: Number(receipt.amount_usd) }
+      })
+      return readReservation(store, row.id)!
+    }
+    if (receipt) {
+      const evidenceRef = receipt.evidence_ref == null ? '' : String(receipt.evidence_ref)
+      if (!evidenceRef) throw new Error('预占关联凭证缺少凭证编号，无法人工结算')
+      recordActualCost(store, {
+        projectId: row.project_id,
+        taskId: row.task_id ?? undefined,
+        runId: row.run_id ?? undefined,
+        accountTrackId: row.account_track_id ?? undefined,
+        skuId: row.sku_id ?? undefined,
+        provider: row.provider,
+        model: receipt.model == null || String(receipt.model) === '' ? undefined : String(receipt.model),
+        category: 'production',
+        occurredAt: String(receipt.occurred_at ?? receipt.created_at),
+        source: String(receipt.source) === 'csv' ? 'csv' : 'manual',
+        evidenceRef,
+        reservationId: row.id,
+        amount: options.amountUsd,
+        currency: 'USD',
+        reason
+      })
+    } else {
+      recordActualCost(store, {
+        projectId: row.project_id,
+        taskId: row.task_id ?? undefined,
+        runId: row.run_id ?? undefined,
+        accountTrackId: row.account_track_id ?? undefined,
+        skuId: row.sku_id ?? undefined,
+        provider: row.provider,
+        category: 'production',
+        occurredAt: nowIso(),
+        source: 'manual',
+        evidenceRef: `manual-settle:${row.id}`,
+        reservationId: row.id,
+        amount: options.amountUsd,
+        currency: 'USD',
+        reason
+      })
+    }
+    const settled = readReservation(store, row.id)!
+    if (settled.status !== 'settled') throw new Error('人工结算未能完成，请检查预占状态')
+    store.recordActivity({
+      projectId: row.project_id, accountTrackId: row.account_track_id, taskId: row.task_id,
+      actor, action: 'cost.reservation_manual_settle', eventType: 'production_cost_reservation_settled',
+      decision: 'allowed', reason,
+      before: { status: row.status, receiptId: row.receipt_id },
+      after: { status: 'settled', amountUsd: options.amountUsd, manual: true },
+      metadata: { reservationId: row.id, provider: row.provider, operationKey: row.operation_key,
+        maxUsd: row.max_usd, amountUsd: options.amountUsd,
+        exceededApprovedCap: options.amountUsd > row.max_usd }
+    })
+    return settled
+  })
 }
 
 const COST_RECEIPTS = `
@@ -75,22 +396,40 @@ export function listActualCosts(store: AdeStore, projectId: string): CostEntry[]
 export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
   const input = receiptSchema.parse(raw)
   if (!store.getProject(input.projectId)) throw new Error('项目不存在')
+  // 先让到期的预占落到 expired，晚到的凭证仍可继续登记（并记迟到对账审计）。
+  expireStaleReservations(store)
   const reservation = input.reservationId
     ? store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
-      .get(input.reservationId) as ReservationRow | undefined
+      .get(input.reservationId) as unknown as ReservationRow | undefined
     : undefined
-  if (input.reservationId && (!reservation || input.category !== 'production' ||
+  if (input.reservationId && !reservation) {
+    throw new Error('生产费用预占不存在，无法绑定凭证')
+  }
+  if (reservation && (input.category !== 'production' ||
       reservation.project_id !== input.projectId || reservation.provider !== input.provider ||
       (input.taskId && input.taskId !== reservation.task_id) ||
-      (input.runId && input.runId !== reservation.run_id))) {
-    throw new Error('生产费用预占与凭证的项目、供应商或任务不一致')
+      (input.runId && input.runId !== reservation.run_id) ||
+      (input.accountTrackId && input.accountTrackId !== reservation.account_track_id) ||
+      (input.skuId && input.skuId !== reservation.sku_id))) {
+    throw new Error('生产费用预占与凭证的项目、供应商、账号、SKU 或任务不一致')
   }
   const taskId = input.taskId ?? reservation?.task_id ?? undefined
   const runId = input.runId ?? reservation?.run_id ?? undefined
   const task = taskId ? store.getTask(taskId) : null
   const run = runId ? store.getAgentRun(runId) : null
+  // 有预占时只能继承预占维度（不得改用任务当前绑定）；无预占的历史口径仍按任务绑定。
+  const accountTrackId = reservation
+    ? reservation.account_track_id
+    : (input.accountTrackId ?? task?.accountTrackId ?? null)
+  const skuId = reservation ? reservation.sku_id : (input.skuId ?? task?.skuId ?? null)
   if ((taskId && task?.projectId !== input.projectId) || (runId && (!task || run?.taskId !== task.id))) {
     throw new Error('凭证的任务或执行记录不属于当前项目')
+  }
+  if (accountTrackId && store.getAccountTrack(accountTrackId)?.projectId !== input.projectId) {
+    throw new Error('凭证的账号不属于当前项目')
+  }
+  if (skuId && store.getSku(skuId)?.projectId !== input.projectId) {
+    throw new Error('凭证的 SKU 不属于当前项目')
   }
   if (run && (run.status === 'running' || run.status === 'queued')) {
     throw new Error('请在执行结束后登记运行成本')
@@ -120,6 +459,11 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
     : input.amount == null ? null : (input.amountUsd ?? null)
 
   return withTransaction(store, () => {
+    // 以事务内最新状态为准（expire 可能刚刚改变了状态）。
+    const current = reservation
+      ? store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
+        .get(reservation.id) as unknown as ReservationRow
+      : undefined
     const existing = store.db.prepare(
       'SELECT * FROM cost_entries WHERE project_id = ? AND category = ? AND provider = ? AND evidence_ref = ?'
     ).get(input.projectId, input.category, input.provider, input.evidenceRef) as SqlRow | undefined
@@ -133,18 +477,113 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       prior.currency === input.currency && prior.currency !== 'USD' && prior.amountUsd == null &&
       input.amountUsd != null && input.category !== 'human_time'
     const reconcile = fillUnknown || convertKnown
-    if (reservation?.receipt_id && reservation.receipt_id !== prior?.id) {
+    if (current?.status === 'settled') {
+      if (!prior || prior.id !== current.receipt_id) {
+        throw new Error('该生产费用预占已结算，不能重复结算或绑定新凭证')
+      }
+    }
+    if (current?.receipt_id && current.receipt_id !== prior?.id) {
       throw new Error('该预占已经绑定另一笔凭证')
     }
-    const id = prior?.id ?? newId('cost')
-    const linkReservation = (): void => {
-      if (!reservation) return
-      const binding = store.db.prepare(`
-        UPDATE production_cost_reservations SET receipt_id = ?
-          WHERE id = ? AND (receipt_id IS NULL OR receipt_id = ?)
-      `).run(id, reservation.id, id)
-      if (binding.changes !== 1) throw new Error('生产费用预占绑定已变化')
+    if (prior && current) {
+      const otherReservation = store.db.prepare(
+        'SELECT id FROM production_cost_reservations WHERE receipt_id = ? AND id != ?'
+      ).get(prior.id, current.id) as SqlRow | undefined
+      if (otherReservation) throw new Error('该凭证已经绑定其他生产费用预占')
     }
+    const id = prior?.id ?? newId('cost')
+    const linkReservation = (): {
+      from: ProductionReservationStatus
+      to: ProductionReservationStatus
+      late: boolean
+    } | null => {
+      if (!current) return null
+      const fresh = store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
+        .get(current.id) as unknown as ReservationRow
+      if (fresh.receipt_id && fresh.receipt_id !== id) throw new Error('该预占已经绑定另一笔凭证')
+      const nextStatus: ProductionReservationStatus = amountUsd != null ? 'settled' : fresh.status
+      if (fresh.status === 'settled') {
+        if (fresh.receipt_id !== id) throw new Error('该生产费用预占已结算，不能重复结算或绑定新凭证')
+        if (nextStatus !== 'settled') throw new Error('已结算的生产费用预占不能改回未结算状态')
+      }
+      const bindingChanged = fresh.receipt_id !== id
+      const statusChanged = nextStatus !== fresh.status
+      if (!bindingChanged && !statusChanged) return null
+      const now = nowIso()
+      const result = store.db.prepare(`
+        UPDATE production_cost_reservations
+           SET receipt_id = ?,
+               status = ?,
+               resolved_at = CASE WHEN ? = 'settled' THEN ? ELSE resolved_at END,
+               updated_at = ?,
+               release_reason = release_reason
+         WHERE id = ? AND (receipt_id IS NULL OR receipt_id = ?)
+      `).run(id, nextStatus, nextStatus, now, now, fresh.id, id)
+      if (Number(result.changes) !== 1) throw new Error('生产费用预占绑定已变化')
+      const late = fresh.status === 'released' || fresh.status === 'expired'
+      if (nextStatus === 'settled') {
+        store.recordActivity({
+          projectId: fresh.project_id,
+          accountTrackId: fresh.account_track_id,
+          taskId: fresh.task_id,
+          actor: 'user',
+          action: 'cost.reservation_settle',
+          eventType: 'production_cost_reservation_settled',
+          decision: 'allowed',
+          reason: `${late ? '迟到凭证补结算' : '凭证金额已确认'}，凭证 ${input.evidenceRef}`,
+          before: { status: fresh.status, receiptId: fresh.receipt_id, expiresAt: fresh.expires_at },
+          after: {
+            status: 'settled', resolvedAt: now, receiptId: id, amountUsd,
+            maxUsd: fresh.max_usd, differenceUsd: amountUsd! - fresh.max_usd,
+            exceededApprovedCap: amountUsd! > fresh.max_usd, lateReconciliation: late
+          },
+          metadata: {
+            reservationId: fresh.id, provider: fresh.provider, operationKey: fresh.operation_key,
+            maxUsd: fresh.max_usd, amountUsd, receiptId: id, lateReconciliation: late,
+            previousStatus: fresh.status, previousReleaseReason: fresh.release_reason,
+            reconciliationDifferenceUsd: amountUsd! - fresh.max_usd
+          }
+        })
+        if (amountUsd! > fresh.max_usd) {
+          store.recordActivity({
+            projectId: fresh.project_id,
+            accountTrackId: fresh.account_track_id,
+            taskId: fresh.task_id,
+            actor: 'user',
+            action: 'cost.reservation_exceeded',
+            eventType: 'production_cost_reservation_exceeded',
+            decision: 'allowed',
+            reason: `实际成本 $${amountUsd!.toFixed(2)} 超过预占上限 $${fresh.max_usd.toFixed(2)}，已如实入账`,
+            before: { maxUsd: fresh.max_usd },
+            after: { amountUsd, exceededByUsd: amountUsd! - fresh.max_usd, receiptId: id },
+            metadata: {
+              reservationId: fresh.id, provider: fresh.provider, operationKey: fresh.operation_key,
+              maxUsd: fresh.max_usd, amountUsd, exceededApprovedCap: true, receiptId: id
+            }
+          })
+        }
+      } else {
+        // 凭证金额仍未知：只绑定 receipt，不改变预占状态，继续留在待对账列表。
+        store.recordActivity({
+          projectId: fresh.project_id,
+          accountTrackId: fresh.account_track_id,
+          taskId: fresh.task_id,
+          actor: 'user',
+          action: 'cost.reservation_receipt_pending',
+          eventType: 'production_cost_reservation_receipt_pending',
+          decision: 'allowed',
+          reason: '已绑定凭证但金额未知，保持待对账',
+          before: { status: fresh.status, receiptId: fresh.receipt_id },
+          after: { status: nextStatus, receiptId: id, reconciliationStatus: 'pending' },
+          metadata: {
+            reservationId: fresh.id, provider: fresh.provider, operationKey: fresh.operation_key,
+            maxUsd: fresh.max_usd, receiptId: id
+          }
+        })
+      }
+      return { from: fresh.status, to: nextStatus, late }
+    }
+
     if (prior && !reconcile) {
       if (sameReceipt && prior.amount === input.amount && prior.currency === (input.currency ?? null) &&
           prior.minutes === (input.minutes ?? null) && (prior.amountUsd ?? null) === (amountUsd ?? null)) {
@@ -154,20 +593,30 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       throw new Error('该供应商凭证已存在且内容不一致，请核对原记录')
     }
     if (reconcile) {
-      store.db.prepare(
-        'UPDATE cost_entries SET amount = ?, amount_usd = ?, currency = ?, reason = ? WHERE id = ?'
-      ).run(input.amount, amountUsd, input.currency ?? null, input.reason ?? null, id)
+      if (current) {
+        store.db.prepare(
+          `UPDATE cost_entries
+              SET amount = ?, amount_usd = ?, currency = ?, reason = ?,
+                  sku_id = ?, account_track_id = ?, task_id = ?, run_id = ?
+            WHERE id = ?`
+        ).run(input.amount, amountUsd, input.currency ?? null, input.reason ?? null,
+          current.sku_id, current.account_track_id, current.task_id, current.run_id, id)
+      } else {
+        store.db.prepare(
+          'UPDATE cost_entries SET amount = ?, amount_usd = ?, currency = ?, reason = ? WHERE id = ?'
+        ).run(input.amount, amountUsd, input.currency ?? null, input.reason ?? null, id)
+      }
     } else {
       store.db.prepare(
         `INSERT INTO cost_entries (
           id, project_id, sku_id, account_track_id, task_id, run_id, provider, model, amount_usd, amount,
           currency, category, source, evidence_ref, occurred_at, minutes, reason, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(id, input.projectId, task?.skuId ?? null, task?.accountTrackId ?? null, task?.id ?? null,
-        run?.id ?? null, input.provider, input.model ?? '', amountUsd, input.amount, input.currency ?? null,
+      ).run(id, input.projectId, skuId, accountTrackId, taskId ?? null,
+        runId ?? null, input.provider, input.model ?? '', amountUsd, input.amount, input.currency ?? null,
         input.category, input.source, input.evidenceRef, occurredAt, input.minutes ?? null, input.reason ?? null, nowIso())
     }
-    linkReservation()
+    const reservationTransition = linkReservation()
     if (input.category === 'production' && amountUsd != null) {
       if (task) {
         store.db.prepare('UPDATE tasks SET actual_cost_usd = actual_cost_usd + ?, actual_cost_recorded = 1 WHERE id = ?').run(amountUsd, task.id)
@@ -177,16 +626,18 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       }
     }
     store.recordActivity({
-      projectId: input.projectId, taskId, accountTrackId: task?.accountTrackId,
+      projectId: input.projectId, taskId, accountTrackId: current?.account_track_id ?? accountTrackId,
       actor: 'user', eventType: reconcile ? 'cost_reconciled' : 'actual_cost_recorded',
       action: reconcile ? 'cost.reconcile' : 'cost.record', decision: 'allowed',
       reason: input.reason ?? input.evidenceRef,
       after: {
         id, category: input.category, amount: input.amount, currency: input.currency ?? null,
-        ...(reservation ? {
-          reservationId: reservation.id, maxUsd: reservation.max_usd,
+        ...(current ? {
+          reservationId: current.id, maxUsd: current.max_usd,
+          reservationStatus: reservationTransition?.to ?? current.status,
           reconciliationStatus: amountUsd == null ? 'pending' : 'reconciled',
-          exceededApprovedCap: amountUsd != null && amountUsd > reservation.max_usd
+          exceededApprovedCap: amountUsd != null && amountUsd > current.max_usd,
+          ...(reservationTransition ? { lateReconciliation: reservationTransition.late } : {})
         } : {})
       }
     })

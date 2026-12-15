@@ -37,8 +37,9 @@ import {
 import { computePreFlightIssues } from './preflight'
 import { hasOpenHumanItems } from './task-selection'
 import type { BotTurnSessionPort } from './turn'
-import { handleInterpreted, type TurnHandlerDeps } from './turns'
+import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
+import type { runStructuredCli } from '../runtime/cli-runner'
 
 /**
  * 默认任务执行器：把 Bot 运行时的技能库（getSkills()）一并传给执行器，
@@ -65,7 +66,9 @@ export interface BotRuntimeOptions {
   getSkills: () => SkillMeta[]
   runTask?: BotTaskRunner
   /** 主 Agent 制定计划；默认实现走真实 CLI（可注入以便测试） */
-  planAsync?: (projectId: string, text: string) => Promise<PlanPreview>
+  planAsync?: (projectId: string, text: string, options?: GoalPlanOptions) => Promise<PlanPreview>
+  /** 传给默认 previewPlanWithRuntime 的 CLI runner（测试可注入；生产默认走真实 runStructuredCli） */
+  cliRunnerOverride?: typeof runStructuredCli
   /** 主 Agent 的对话理解函数；默认实现走真实 CLI（可注入以便测试） */
   interpretConversation?: ConversationInterpreter
   /** 常驻会话服务；有会话驱动的运行时把两次模型调用改走会话回合（bot/turn.ts），不传则照旧 */
@@ -78,15 +81,15 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   const interpret = options.interpretConversation ?? createDefaultConversationInterpreter({ dataDir })
   const planAsync =
     options.planAsync ??
-    ((projectId: string, text: string) =>
+    ((projectId: string, text: string, planOptions?: GoalPlanOptions) =>
       previewPlanWithRuntime(
         store,
         getSkills(),
         projectId,
         text,
-        undefined,
+        planOptions?.learningRequired ? { learningRequired: true } : undefined,
         dataDir,
-        undefined,
+        options.cliRunnerOverride,
         options.sessions
       ))
 
@@ -222,12 +225,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
    * 计划出来后再发计划卡片。调用方已确认绑定的是可用的 Agent。
    * 制定失败不降级成模板计划：模板不是对目标的理解，如实告诉 CEO。
    */
-  function startGoalPlan(projectId: string, goalText: string, binding: RuntimeBinding): BotMessage[] {
+  function startGoalPlan(
+    projectId: string,
+    goalText: string,
+    binding: RuntimeBinding,
+    planOptions?: GoalPlanOptions
+  ): BotMessage[] {
     const wf = ensureWorkflow(projectId)
     const thinking = appendBotText(store, projectId, '收到目标，正在制定计划，请稍候…')
     const planGeneratedBy = runtimeDisplayName(binding.runtimeId, binding.modelOverride)
     wf.planning = true
-    void planAsync(projectId, goalText)
+    void planAsync(projectId, goalText, planOptions)
       .then((preview) => {
         postPlanMessage(projectId, preview, planGeneratedBy)
       })
@@ -291,7 +299,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return appendBotText(store, projectId, '已记住')
   }
 
-  async function send(projectId: string, text: string): Promise<BotMessage[]> {
+  async function send(
+    projectId: string,
+    text: string,
+    planOptions?: GoalPlanOptions
+  ): Promise<BotMessage[]> {
     const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
     store.ensureBotState(projectId)
 
@@ -323,8 +335,49 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       return created
     }
 
-    created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding))
+    created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding, planOptions))
     return created
+  }
+
+  /** 显式规划入口（供确定性代码/测试调用）：把 learningRequired 等显式选项原样交给 planner。 */
+  async function planGoal(
+    projectId: string,
+    goalText: string,
+    planOptions?: GoalPlanOptions
+  ): Promise<PlanPreview> {
+    const binding = store.getRuntimeBinding('coordinator', projectId)
+    if (!isBrainCliRuntime(binding.runtimeId)) {
+      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+    }
+    return planAsync(projectId, goalText, planOptions)
+  }
+
+  /**
+   * FIX-04.2 显式“基于已确认复盘规划下一轮”生产入口：不经过自然语言意图识别，
+   * 强制 learningRequired=true 交给默认 planner，并把计划卡片落库。
+   */
+  async function planFromConfirmedRetrospectives(
+    projectId: string,
+    goalText: string
+  ): Promise<PlanPreview> {
+    const binding = store.getRuntimeBinding('coordinator', projectId)
+    if (!isBrainCliRuntime(binding.runtimeId)) {
+      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+    }
+    if (store.getBotState(projectId)?.paused) {
+      throw new Error('项目已暂停，请先恢复执行后再基于已确认复盘规划下一轮。')
+    }
+    const busyReason = turnDeps.busyReason(projectId)
+    if (busyReason) throw new Error(busyReason)
+    const wf = ensureWorkflow(projectId)
+    wf.planning = true
+    try {
+      const preview = await planAsync(projectId, goalText, { learningRequired: true })
+      postPlanMessage(projectId, preview, runtimeDisplayName(binding.runtimeId, binding.modelOverride))
+      return preview
+    } finally {
+      wf.planning = false
+    }
   }
 
   async function act(
@@ -423,7 +476,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return results
   }
 
-  return { send, act, listMessages, status, pause, runDueChecks, runDueChecksForAllProjects }
+  return {
+    send,
+    act,
+    listMessages,
+    status,
+    pause,
+    runDueChecks,
+    runDueChecksForAllProjects,
+    planGoal,
+    planFromConfirmedRetrospectives
+  }
 }
 
 export type BotRuntime = ReturnType<typeof createBotRuntime>

@@ -1,4 +1,11 @@
-import { listActualCosts, recordActualCost, setProductionBudget } from './db/actual-costs'
+import {
+  listActualCosts,
+  listProductionReservations,
+  recordActualCost,
+  releaseReservation,
+  setProductionBudget,
+  settleReservation
+} from './db/actual-costs'
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
@@ -24,7 +31,9 @@ import type {
   OkrDraft,
   OpenAgentSessionInput,
   PlanScope,
+  ProductionReservationFilter,
   ProjectMemoryAddInput,
+  ProjectMemoryReconfirmInput,
   ProjectMemoryUpdateInput,
   RecordMetricInput,
   RegisterPublishInput,
@@ -247,6 +256,34 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.PROJECT_COSTS_RECORD:
         return recordActualCost(store, unwrapSingle<unknown>(params))
+
+      case IPC_CHANNELS.PROJECT_COSTS_RESERVATIONS_LIST: {
+        const record = asRecord(params)
+        const projectId = resolveProjectIdParam(params)
+        const filter = record.filter && typeof record.filter === 'object' && !Array.isArray(record.filter)
+          ? record.filter as ProductionReservationFilter
+          : {}
+        return listProductionReservations(store, projectId, filter)
+      }
+
+      case IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE: {
+        const record = asRecord(params)
+        return releaseReservation(
+          store,
+          String(record.reservationId ?? ''),
+          String(record.reason ?? ''),
+          'user'
+        )
+      }
+
+      case IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE: {
+        const record = asRecord(params)
+        return settleReservation(store, String(record.reservationId ?? ''), {
+          amountUsd: Number(record.amountUsd),
+          reason: String(record.reason ?? ''),
+          actor: 'user'
+        })
+      }
 
       case IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET:
         return setProductionBudget(store, unwrapSingle<unknown>(params))
@@ -628,6 +665,14 @@ export function createUtilityRuntime(options?: {
         }
         await writeMemoryFile(store, removed.projectId)
         return memoryOverview(store, removed.projectId)
+      }
+
+      case IPC_CHANNELS.MEMORY_RECONFIRM: {
+        const input = unwrapSingle<ProjectMemoryReconfirmInput>(params)
+        const id = String(input?.id ?? '')
+        const note = String(input?.note ?? '')
+        const updated = store.reconfirmProjectMemoryContent(id, { note, actor: 'user' })
+        return memoryOverview(store, updated.projectId)
       }
 
       case IPC_CHANNELS.SETTINGS_GET:

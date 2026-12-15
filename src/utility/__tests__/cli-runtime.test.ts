@@ -8,12 +8,16 @@ import {
   resolveCliCommand,
   resolveWindowsNpmShim,
   testRuntimeConnectivity,
+  toSpawnableCommand,
   type ResolvedCommand,
   type TestRuntimeConnectivityOptions
 } from '../runtime/cli-detector'
 import {
+  StructuredCliJsonError,
   buildCliInvocation,
+  checkCodexWorkspaceIsolation,
   getRuntimeRealRuns,
+  probeCodexWorkspaceToolIsolation,
   readRunLogTail,
   resetRuntimeRealRunsForTests,
   runStructuredCli,
@@ -164,6 +168,8 @@ describe('CLI Runtime & MiniMax Media Adapter', () => {
       expect(inv.args).toEqual(expect.arrayContaining([
         '--ignore-user-config', '--ignore-rules', '--ephemeral', 'read-only',
         'shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'image_generation',
+        'computer_use', 'browser_use_external', 'browser_use_full_cdp_access',
+        'unified_exec_tty', 'code_mode_host',
         'web_search="disabled"', 'approval_policy="never"', 'mcp_servers={}'
       ]))
       expect(inv.args).not.toContain('--add-dir')
@@ -613,7 +619,9 @@ process.stdin.on('end', () => {
       })
       expect(res.modelUsed).toBe('codex-test-mini')
       expect(res.durationMs).toBeGreaterThanOrEqual(0)
-      expect(existsSync(join(workDir, 'schema.json'))).toBe(true)
+      expect(existsSync(join(workDir, '.host', 'schema.json'))).toBe(true)
+      expect(existsSync(join(workDir, '.host', 'output.json'))).toBe(true)
+      expect(existsSync(join(workDir, 'schema.json'))).toBe(false)
       expect(existsSync(logPath)).toBe(true)
 
       const logTail = readRunLogTail(logPath)
@@ -762,6 +770,199 @@ process.stdin.on('end', () => {
       const logTail = readRunLogTail(logPath)
       expect(logTail).toContain('[schema-error]')
     })
+
+    it('attaches bounded rawOutput and Zod issues to structured output validation errors', async () => {
+      const workDir = join(tempRoot, 'e2e-diagnostics-zod')
+      const badScript = join(tempRoot, 'mock-diag-zod.cjs')
+      writeFileSync(
+        badScript,
+        [
+          'process.stdin.resume();',
+          "process.stdin.on('end', () => {",
+          "  console.log(JSON.stringify({",
+          "    type: 'result', is_error: false, model: 'diag-model',",
+          "    structured_output: { hook: '', score: 'not-a-number', pad: 'x'.repeat(20000) }",
+          '  }));',
+          '});'
+        ].join('\n'),
+        'utf-8'
+      )
+      let caught: unknown
+      try {
+        await runStructuredCli({
+          runtimeId: 'cli_claude',
+          prompt: 'Produce bad schema',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath: join(workDir, 'run.log'),
+          commandOverride: { executable: process.execPath, prefixArgs: [badScript], resolvedPath: badScript }
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(z.ZodError)
+      const diagnostics = caught as Error & {
+        rawOutput: string
+        rawOutputTruncated: boolean
+        issues: Array<{ path: Array<string | number> }>
+      }
+      expect(diagnostics.rawOutput).toHaveLength(12_000)
+      expect(diagnostics.rawOutputTruncated).toBe(true)
+      expect(diagnostics.issues.some((issue) => issue.path.includes('hook'))).toBe(true)
+    })
+
+    it('attaches bounded rawOutput and invalid_json issues to JSON parse failures', async () => {
+      const workDir = join(tempRoot, 'e2e-diagnostics-json')
+      const badJsonScript = join(tempRoot, 'mock-diag-json.cjs')
+      writeFileSync(
+        badJsonScript,
+        "process.stdin.resume(); process.stdin.on('end', () => { console.log('not-json ' + 'z'.repeat(20000)); });",
+        'utf-8'
+      )
+      let caught: unknown
+      try {
+        await runStructuredCli({
+          runtimeId: 'cli_claude',
+          prompt: 'Produce invalid JSON',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath: join(workDir, 'run.log'),
+          commandOverride: { executable: process.execPath, prefixArgs: [badJsonScript], resolvedPath: badJsonScript }
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(StructuredCliJsonError)
+      const diagnostics = caught as Error & {
+        rawOutput: string
+        rawOutputTruncated: boolean
+        issues: Array<{ code?: string }>
+      }
+      expect(diagnostics.rawOutput).toHaveLength(12_000)
+      expect(diagnostics.rawOutputTruncated).toBe(true)
+      expect(diagnostics.issues).toContainEqual(expect.objectContaining({ code: 'invalid_json' }))
+    })
+
+    it('probes actual model-visible tools from the resolved Codex CLI rather than trusting argv', async () => {
+      const dirtyProbeScript = join(tempRoot, 'mock-codex-probe-dirty.cjs')
+      writeFileSync(
+        dirtyProbeScript,
+        "console.log(JSON.stringify([{ type: 'additional_tools', tools: [{ type: 'function', name: 'computer_use' }, { type: 'custom', name: 'exec' }] }]));",
+        'utf-8'
+      )
+      const dirtyResolved = {
+        executable: process.execPath, prefixArgs: [dirtyProbeScript], resolvedPath: dirtyProbeScript
+      }
+      const dirty = await probeCodexWorkspaceToolIsolation({
+        resolved: dirtyResolved,
+        workDir: join(tempRoot, 'probe-dirty')
+      })
+      expect(dirty.tools).toEqual(['custom:exec', 'function:computer_use'])
+      const dirtyCheck = await checkCodexWorkspaceIsolation({
+        commandOverride: dirtyResolved,
+        workDir: join(tempRoot, 'probe-dirty-check')
+      })
+      expect(dirtyCheck).toMatchObject({ ok: false, tools: ['custom:exec', 'function:computer_use'] })
+
+      const cleanProbeScript = join(tempRoot, 'mock-codex-probe-clean.cjs')
+      writeFileSync(
+        cleanProbeScript,
+        "console.log(JSON.stringify([{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'no tools' }] }]));",
+        'utf-8'
+      )
+      const clean = await probeCodexWorkspaceToolIsolation({
+        resolved: { executable: process.execPath, prefixArgs: [cleanProbeScript], resolvedPath: cleanProbeScript },
+        workDir: join(tempRoot, 'probe-clean')
+      })
+      expect(clean.tools).toEqual([])
+      const cleanCheck = await checkCodexWorkspaceIsolation({
+        commandOverride: { executable: process.execPath, prefixArgs: [cleanProbeScript], resolvedPath: cleanProbeScript },
+        workDir: join(tempRoot, 'probe-clean-check')
+      })
+      expect(cleanCheck).toEqual({ ok: true, tools: [], reason: null })
+    })
+
+    it('fails closed when Codex still exposes native tools, and blocks native tool events during a run', async () => {
+      const dirtyScript = join(tempRoot, 'mock-codex-host-dirty.cjs')
+      writeFileSync(
+        dirtyScript,
+        [
+          'const args = process.argv.slice(2);',
+          "if (args.includes('debug') && args.includes('prompt-input')) {",
+          "  console.log(JSON.stringify([{ type: 'additional_tools', tools: [{ type: 'custom', name: 'exec' }] }]));",
+          '  process.exit(0);',
+          '}',
+          "console.error('model must not be invoked after a failed isolation probe');",
+          'process.exit(7);'
+        ].join('\n'),
+        'utf-8'
+      )
+      const dirtyWorkDir = join(tempRoot, 'host-tools-dirty')
+      await expect(runStructuredCli({
+        runtimeId: 'cli_codex',
+        prompt: 'must be blocked',
+        jsonSchema: OutputJsonSchema,
+        zodSchema: OutputSchema,
+        workDir: dirtyWorkDir,
+        logPath: join(dirtyWorkDir, 'run.log'),
+        hostToolsOnly: true,
+        commandOverride: { executable: process.execPath, prefixArgs: [dirtyScript], resolvedPath: dirtyScript }
+      })).rejects.toMatchObject({ code: 'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE' })
+
+      const eventScript = join(tempRoot, 'mock-codex-host-event.cjs')
+      writeFileSync(
+        eventScript,
+        [
+          'const args = process.argv.slice(2);',
+          "if (args.includes('debug') && args.includes('prompt-input')) {",
+          "  console.log(JSON.stringify([{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'no tools' }] }]));",
+          '  process.exit(0);',
+          '}',
+          "process.stdin.resume();",
+          "process.stdin.on('end', () => {",
+          "  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: '{}' } }));",
+          "  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_2', type: 'command_execution', command: 'whoami' } }));",
+          '});'
+        ].join('\n'),
+        'utf-8'
+      )
+      const eventWorkDir = join(tempRoot, 'host-tools-event')
+      let caught: unknown
+      try {
+        await runStructuredCli({
+          runtimeId: 'cli_codex',
+          prompt: 'try to run a native tool',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir: eventWorkDir,
+          logPath: join(eventWorkDir, 'run.log'),
+          hostToolsOnly: true,
+          commandOverride: { executable: process.execPath, prefixArgs: [eventScript], resolvedPath: eventScript }
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({
+        code: 'WORKSPACE_NATIVE_TOOL_BLOCKED',
+        toolNames: ['command_execution']
+      })
+      expect(readRunLogTail(join(eventWorkDir, 'run.log'))).toContain('[tool-isolation-blocked]')
+    })
+
+    it('verifies the installed Codex CLI exposes no model-visible tools under the host-only flags', async () => {
+      const raw = resolveCliCommand('cli_codex')
+      if (!raw) return
+      const resolved = await toSpawnableCommand(raw)
+      if (!resolved) return
+      const probe = await probeCodexWorkspaceToolIsolation({
+        resolved,
+        workDir: join(tempRoot, 'real-codex-tool-probe'),
+        timeoutMs: 30_000
+      })
+      expect(probe.tools).toEqual([])
+    }, 45_000)
 
     it('throws with the event error message when real agy result status is ERROR despite exit code 0', async () => {
       // 实测：agy 的 stream-json 输入解码失败/推理失败时进程仍以 exit 0 结束，

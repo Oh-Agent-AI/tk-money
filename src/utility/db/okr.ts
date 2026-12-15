@@ -14,7 +14,7 @@ import {
   type RetroReviewStatus,
   type Retrospective
 } from '../../shared/contracts'
-import { newId, nowIso, type SqlRow } from './store-shared'
+import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
 // ==================== 行映射 ====================
@@ -343,6 +343,91 @@ export function updateProjectMemoryContent(
     after: { id: existing.id, content: normalized, source: existing.source, approvedContentHash: null }
   })
   return getProjectMemory(store, id)!
+}
+
+export interface ReconfirmProjectMemoryOptions {
+  /** 用户填写的确认说明（必填，记录到审计 reason 与 metadata.note） */
+  note: string
+  /** 操作者；缺省 'user'。只应由显式的人工确认入口调用，不能在自动流程里恢复批准 */
+  actor?: string
+}
+
+/**
+ * 显式确认当前记忆内容为新的已批准版本（FIX-05.2）。
+ * - 只适用于关联了同项目、已批准复盘的 retro 记忆；
+ * - 必须填写确认说明；
+ * - 只写新的 approvedContentHash（当前 content 的 sha256），不改 content；
+ * - 写 memory.reconfirm 审计：beforeJson/afterJson 含前后内容与 hash，metadata 含说明、操作者与时间。
+ * 未调用本函数之前，编辑过的记忆 hash 为空，confirmedLessons / Planner 不会引用它。
+ */
+export function reconfirmProjectMemoryContent(
+  store: AdeStore,
+  id: string,
+  options: ReconfirmProjectMemoryOptions
+): ProjectMemoryEntry {
+  const note = typeof options?.note === 'string' ? options.note.trim() : ''
+  if (!note) {
+    throw new Error('确认修改为新版本必须填写确认说明')
+  }
+  const existing = getProjectMemory(store, id)
+  if (!existing) {
+    throw new Error(`项目记忆不存在: ${id}`)
+  }
+  if (existing.source !== 'retro' || !existing.sourceRetrospectiveId) {
+    throw new Error('只有关联了已批准复盘的 retro 记忆可以重新确认')
+  }
+  const retro = store.getRetrospective(existing.sourceRetrospectiveId)
+  if (!retro || retro.projectId !== existing.projectId) {
+    throw new Error('无法重新确认：来源复盘不存在或不属于本项目')
+  }
+  if (retro.reviewStatus !== 'approved') {
+    throw new Error('无法重新确认：来源复盘尚未批准')
+  }
+  const newHash = createHash('sha256').update(existing.content).digest('hex')
+  // 已是当前内容的有效批准版本：幂等返回，不重复写审计
+  if (existing.approvedContentHash === newHash) return existing
+
+  const actor = typeof options.actor === 'string' && options.actor.trim() ? options.actor.trim() : 'user'
+  const confirmedAt = nowIso()
+  const previousApprovedContentHash = existing.approvedContentHash ?? null
+  const before = {
+    id: existing.id,
+    content: existing.content,
+    source: existing.source,
+    sourceRetrospectiveId: existing.sourceRetrospectiveId,
+    approvedContentHash: previousApprovedContentHash
+  }
+  const after = { ...before, approvedContentHash: newHash }
+  return withTransaction(store, () => {
+    const result = store.db
+      .prepare('UPDATE project_memory SET approved_content_hash = ? WHERE id = ? AND content = ?')
+      .run(newHash, id, existing.content)
+    if (Number(result.changes) !== 1) {
+      throw new Error('项目记忆在确认过程中被修改，请刷新后重试')
+    }
+    store.recordAudit({
+      projectId: existing.projectId,
+      actor,
+      action: 'memory.reconfirm',
+      eventType: 'project_memory_reconfirmed',
+      decision: 'allowed',
+      reason: note,
+      beforeJson: JSON.stringify(before),
+      afterJson: JSON.stringify(after),
+      metadataJson: JSON.stringify({
+        memoryId: existing.id,
+        retrospectiveId: existing.sourceRetrospectiveId,
+        note,
+        confirmedBy: actor,
+        confirmedAt,
+        previousContent: existing.content,
+        newContent: existing.content,
+        previousApprovedContentHash,
+        newApprovedContentHash: newHash
+      })
+    })
+    return getProjectMemory(store, id)!
+  })
 }
 
 /** 删除一条记忆；返回被删条目以便调用方获知所属项目，不存在时返回 null */

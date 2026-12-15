@@ -1,4 +1,5 @@
 import type { Task } from '../../shared/contracts'
+import { classifyExecution } from '../../shared/execution'
 import { placeholderShotIdsOf } from '../acceptance/content-acceptance'
 import type { AdeStore } from '../db/store'
 
@@ -9,6 +10,21 @@ export interface DependencyDecision {
   /** Short reason stored on the task when the dependency blocks execution. */
   blockedReason: string | null
   detail: string | null
+}
+
+/**
+ * FIX-04.5: “任务自有 targetAsset”豁免只适用于 generic_agent 的
+ * 默认上游交接（inputArtifactIds 为空时自动读取父 target）或显式把父 target
+ * 列为输入的重新读取路径；且仍由后续检查重新确认上游 target 存在/可用/版本未变。
+ * 视频与专用执行器不享受该豁免，必须保持上下游版本一致。
+ */
+function genericAgentReadsParentTarget(task: Task, parent: Task): boolean {
+  if (task.executionContractError) return false
+  const dispatch = classifyExecution(task)
+  if (dispatch.kind !== 'run' || dispatch.executorId !== 'generic_agent') return false
+  const inputs = dispatch.execution.inputArtifactIds
+  return inputs.length === 0 ||
+    (parent.targetArtifactId !== null && inputs.includes(parent.targetArtifactId))
 }
 
 /**
@@ -55,7 +71,8 @@ export function evaluateDependency(store: AdeStore, task: Task): DependencyDecis
     parent.targetArtifactId &&
     task.targetArtifactId &&
     task.targetArtifactId !== parent.targetArtifactId &&
-    store.getAsset(task.targetArtifactId)?.taskId !== task.id
+    !(store.getAsset(task.targetArtifactId)?.taskId === task.id &&
+      genericAgentReadsParentTarget(task, parent))
   ) {
     return {
       satisfied: false,

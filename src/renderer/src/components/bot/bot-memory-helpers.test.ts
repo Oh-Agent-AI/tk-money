@@ -3,6 +3,7 @@ import { PROJECT_MEMORY_LIMITS } from '@shared/contracts'
 import type { PromptMemoryEntry } from '@shared/contracts'
 import {
   isEntryCarried,
+  memoryEntrySourceLabel,
   memorySourceLabel,
   memorySummaryLine,
   sortMemoryEntries
@@ -25,6 +26,12 @@ describe('memorySourceLabel', () => {
   it('ceo 与 retro 各有一个固定叫法', () => {
     expect(memorySourceLabel('ceo')).toBe('CEO 交代')
     expect(memorySourceLabel('retro')).toBe('复盘经验')
+  })
+
+  it('没有批准哈希的 retro 记忆在列表中显示为待确认', () => {
+    expect(memoryEntrySourceLabel({ source: 'retro' })).toBe('复盘记忆（待确认）')
+    expect(memoryEntrySourceLabel({ source: 'retro', approvedContentHash: 'abc' })).toBe('复盘经验')
+    expect(memoryEntrySourceLabel({ source: 'ceo' })).toBe('CEO 交代')
   })
 })
 

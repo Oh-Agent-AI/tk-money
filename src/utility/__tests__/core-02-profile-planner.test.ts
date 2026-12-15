@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -41,7 +41,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
   it('keeps historical projects on the ecommerce baseline and allows more than one account', () => {
     const store = new AdeStore(':memory:')
     try {
-      expect(SCHEMA_VERSION).toBe(22)
+      expect(SCHEMA_VERSION).toBe(23)
       const columns = store.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>
       expect(columns.map((column) => column.name)).toEqual(
         expect.arrayContaining(['business_profile_json', 'single_account'])
@@ -489,6 +489,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       const project = store.createProject({
         name: '童鞋', category: '童鞋', businessProfile: { domain: 'ecommerce', purpose: 'commerce' }
       })
+      writeFileSync(join(tempDir, 'brief.md'), '上游商品简报：轻量、透气。')
       const asset = store.createAsset({
         projectId: project.id, kind: 'document', filePath: join(tempDir, 'brief.md'), sha256: 'fixture'
       })

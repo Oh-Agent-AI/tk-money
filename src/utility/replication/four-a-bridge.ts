@@ -17,6 +17,7 @@ import type {
   StoryboardBlueprint,
   StoryboardShot
 } from '../../shared/contracts'
+import { recordActualCost, releaseReservation } from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { classifyGeneratedVideo } from '../acceptance/content-acceptance'
@@ -66,6 +67,86 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError'
 }
 
+function errorCodeOf(err: unknown): string {
+  if (!err || typeof err !== 'object' || !('code' in err)) return ''
+  const code = (err as { code?: unknown }).code
+  return code == null ? '' : String(code).toUpperCase()
+}
+
+/**
+ * 只有明确表明供应商拒单/请求无效/未扣费的错误才释放预占；
+ * 超时、网络中断、未知异常都按“结果未知”保留预占（TTL 到期后进入待对账），不得静默释放。
+ */
+function isExplicitProviderRejection(err: unknown): boolean {
+  const code = errorCodeOf(err)
+  if ([
+    'PROVIDER_REJECTED', 'PAID_MEDIA_REJECTED', 'INVALID_REQUEST', 'CONTENT_REJECTED',
+    'QUOTA_EXCEEDED', 'INSUFFICIENT_BALANCE', 'AUTH_FAILED', 'UNAUTHORIZED', 'RISK_REJECTED'
+  ].includes(code)) return true
+  const message = err instanceof Error ? err.message : String(err)
+  return /(provider rejected|rejected by provider|invalid (request|prompt|parameter)|content rejected|quota exceeded|明确拒绝|供应商拒单|请求被拒)/i.test(message)
+}
+
+function isTimeoutLikeError(err: unknown): boolean {
+  const code = errorCodeOf(err)
+  if (code === 'ETIMEDOUT' || code === 'TIMEOUT') return true
+  if (err instanceof Error && err.name === 'TimeoutError') return true
+  const message = err instanceof Error ? err.message : String(err)
+  return /(timed?\s*out|timeout|超时)/i.test(message)
+}
+
+function numericUsd(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
+  return value
+}
+
+/** 从生成结果回执里读取可核验的实际 USD 金额；读不到就返回 null（保持待对账）。 */
+function extractMmxActualUsd(result: { metadata?: Record<string, unknown> | null }): number | null {
+  const meta = result.metadata
+  if (!meta || typeof meta !== 'object') return null
+  const containers: unknown[] = [meta, meta.usage, meta.billing, meta.cost]
+  for (const container of containers) {
+    if (!container || typeof container !== 'object') continue
+    const record = container as Record<string, unknown>
+    for (const key of ['actualCostUsd', 'costUsd', 'amountUsd', 'cost_usd', 'amount_usd']) {
+      const value = numericUsd(record[key])
+      if (value != null) return value
+    }
+  }
+  return null
+}
+
+/**
+ * 稳定业务键：包含 projectId、taskId、provider、镜头与输入内容哈希（蓝图/提示词/绑定素材），
+ * 不包含 runId/runTag/时间戳，因此同一任务的同镜头重试会命中同一预占。
+ */
+function buildMmxOperationKey(
+  input: RunReplicationInput,
+  blueprint: StoryboardBlueprint,
+  shot: StoryboardShot
+): string {
+  const boundPath = shot.boundAssetPath ?? ''
+  let assetHash = ''
+  try {
+    if (boundPath && existsSync(boundPath) && statSync(boundPath).isFile() && statSync(boundPath).size <= 20 * 1024 * 1024) {
+      assetHash = createHash('sha256').update(readFileSync(boundPath)).digest('hex')
+    }
+  } catch {
+    assetHash = ''
+  }
+  const shotHash = createHash('sha256').update(JSON.stringify({
+    shotId: shot.shotId,
+    role: shot.role,
+    slotType: shot.slotType,
+    durationSec: shot.durationSec,
+    prompt: buildMmxShotPrompt(shot, blueprint),
+    visualLock: blueprint.visualLock,
+    boundPath,
+    assetHash
+  })).digest('hex')
+  return `minimax:v1:${input.projectId}:${input.taskId ?? 'no-task'}:MiniMax:${shot.shotId}:${shotHash}`
+}
+
 function buildMmxShotPrompt(shot: StoryboardShot, blueprint: StoryboardBlueprint): string {
   const mustNotText =
     blueprint.visualLock.mustNot.length > 0
@@ -93,6 +174,17 @@ export interface RunFastCloneReplicationOptions {
   signal?: AbortSignal
   logPath?: string
   mmxGeneratorOverride?: typeof generateVideoWithMmx
+  /**
+   * 仅用于可审计的 mock/演练：显式给出可信 maxUsd 与 capEvidenceRef 时，
+   * 即使注入了 generator 也走预占→结算/释放/待对账生命周期。
+   * 真实 adapter 路径（未注入 generator）始终以 maxUsd:null 调用并保持阻断，不受此字段影响。
+   * ttlMs 仅用于测试/演练配置预占有效期（默认 24h）。
+   */
+  mmxCharge?: {
+    maxUsd: number | null
+    capEvidenceRef?: string
+    ttlMs?: number
+  }
   /**
    * 占位镜头（没有真实画面、只渲染了深色占位片）的处理策略：
    * - 'warn'（默认）：照常导出，但把占位镜头 id 放进 placeholderShotIds 并写告警（素材工坊人工调用走这条）；
@@ -377,7 +469,20 @@ export async function runFastCloneReplication(
           (shot.slotType === 'image_to_video' && (!sourcePath || isImageFilePath(sourcePath))))
 
       if (shouldGenerateWithMmx) {
-        if (!options.mmxGeneratorOverride) {
+        const mmxRawOutPath = join(mmxDir, `${shot.shotId}_mmx.mp4`)
+        const boundImagePath = sourcePath && isImageFilePath(sourcePath) ? sourcePath : null
+        const useSubjectMode = Boolean(
+          boundImagePath && /subject|s2v/i.test(shot.annotationNote ?? '')
+        )
+        const operationKey = buildMmxOperationKey(input, blueprint, shot)
+        // 真实 adapter 路径始终传 maxUsd:null（保持阻断）；注入的 mock 仅在显式提供 mmxCharge 时模拟付费预占。
+        const reserveCharge = options.mmxGeneratorOverride
+          ? options.mmxCharge
+          : { maxUsd: null as number | null, capEvidenceRef: undefined, ttlMs: undefined }
+        let reservationId: string | null = null
+        let reservationOpen = false
+
+        if (reserveCharge) {
           const task = input.taskId ? store.getTask(input.taskId) : null
           const decision = guardrails.reserveProduction({
             projectId: input.projectId,
@@ -386,19 +491,37 @@ export async function runFastCloneReplication(
             taskId: input.taskId,
             agentRole: task?.agentRole ?? 'creative',
             toolName: 'i2v_slot_generate',
-            productionCharge: { maxUsd: null }
+            productionCharge: { maxUsd: reserveCharge.maxUsd }
           }, {
             provider: 'MiniMax',
-            operationKey: `${input.runId ?? runTag}:${shot.shotId}`,
-            runId: input.runId
+            operationKey,
+            runId: input.runId,
+            capEvidenceRef: reserveCharge.capEvidenceRef,
+            ttlMs: reserveCharge.ttlMs
           })
           if (!decision.allowed || !decision.reservationId) throw new PaidMediaBlockedError(decision.reason)
+          reservationId = decision.reservationId
+          if (decision.reservationReused) {
+            const existing = store.getProductionReservation(reservationId)
+            throw new PaidMediaBlockedError(existing?.receiptId
+              ? '该镜头已有绑定凭证的预占，正在待对账或已结算，禁止重复调用供应商'
+              : '该镜头已有未结算的活跃预占，结果未知；请先对账释放或结算，禁止重复调用供应商')
+          }
+          reservationOpen = true
+          store.recordActivity({
+            projectId: input.projectId, taskId: input.taskId ?? null,
+            accountTrackId: input.accountTrackId ?? null, actor: 'creative',
+            action: 'cost.reservation_idempotency_risk',
+            eventType: 'production_cost_idempotency_risk',
+            decision: 'allowed',
+            reason: '当前 MiniMax 适配器不支持透传供应商幂等键；重试依赖本地业务键预占与对账',
+            metadata: {
+              reservationId, provider: 'MiniMax', operationKey,
+              idempotencyPassthrough: false, risk: 'provider_does_not_accept_idempotency_key',
+              shotId: shot.shotId, reservationReused: Boolean(decision.reservationReused)
+            }
+          })
         }
-        const mmxRawOutPath = join(mmxDir, `${shot.shotId}_mmx.mp4`)
-        const boundImagePath = sourcePath && isImageFilePath(sourcePath) ? sourcePath : null
-        const useSubjectMode = Boolean(
-          boundImagePath && /subject|s2v/i.test(shot.annotationNote ?? '')
-        )
 
         try {
           const mmxResult = await mmxGenerator({
@@ -411,6 +534,31 @@ export async function runFastCloneReplication(
             signal: options.signal
           })
 
+          if (reservationId) {
+            // 只要供应商调用成功，就登记真实回执；金额已知 → 结算，金额未知 → 保留预占待对账。
+            const actualUsd = extractMmxActualUsd(mmxResult)
+            const modelValue = mmxResult.metadata?.model
+            const baseReceipt = {
+              projectId: input.projectId,
+              taskId: input.taskId ?? undefined,
+              runId: input.runId ?? undefined,
+              accountTrackId: input.accountTrackId ?? undefined,
+              skuId: input.skuId ?? undefined,
+              provider: 'MiniMax',
+              model: typeof modelValue === 'string' && modelValue.trim() ? modelValue.trim().slice(0, 120) : undefined,
+              category: 'production' as const,
+              occurredAt: new Date().toISOString(),
+              source: 'manual' as const,
+              evidenceRef: `mmx:${reservationId}`,
+              reservationId,
+              ...(actualUsd != null
+                ? { amount: actualUsd, currency: 'USD', reason: '供应商成功回执的实际金额' }
+                : { amount: null, currency: undefined, reason: '生成成功但回执未提供可核验的实际金额，待对账' })
+            }
+            recordActualCost(store, baseReceipt)
+            reservationOpen = false
+          }
+
           if (existsSync(mmxResult.outPath) && statSync(mmxResult.outPath).size > 0) {
             sourcePath = mmxResult.outPath
             sourceIsImage = false
@@ -420,10 +568,36 @@ export async function runFastCloneReplication(
             )
           }
         } catch (err) {
-          if (options.signal?.aborted || isAbortError(err)) {
+          const errMsg = err instanceof Error ? err.message : String(err)
+          const cancelled = Boolean(options.signal?.aborted) || isAbortError(err)
+          if (reservationId && reservationOpen) {
+            if (cancelled) {
+              releaseReservation(store, reservationId, `MiniMax 生成被取消，未产生费用：${errMsg}`, 'creative')
+            } else if (isExplicitProviderRejection(err)) {
+              releaseReservation(store, reservationId, `供应商明确拒绝且未产生费用：${errMsg}`, 'creative')
+            } else {
+              // 超时/网络中断/未知错误：不得静默释放，保持预占（或关联待对账凭证）并写审计。
+              store.recordActivity({
+                projectId: input.projectId, taskId: input.taskId ?? null,
+                accountTrackId: input.accountTrackId ?? null, actor: 'creative',
+                action: 'cost.reservation_outcome_unknown',
+                eventType: 'production_cost_reservation_outcome_unknown',
+                decision: 'needs_you',
+                reason: `MiniMax 生成结果未知，预占保留待对账：${errMsg}`,
+                metadata: {
+                  reservationId, provider: 'MiniMax', operationKey, shotId: shot.shotId,
+                  timedOut: isTimeoutLikeError(err), error: errMsg
+                }
+              })
+              warnings.push(
+                `${shot.shotId} MiniMax 生成结果未知（${errMsg}），费用预占 ${reservationId} 保持待对账，未释放。`
+              )
+            }
+            reservationOpen = false
+          }
+          if (cancelled) {
             throw err
           }
-          const errMsg = err instanceof Error ? err.message : String(err)
           warnings.push(
             `${shot.shotId} MiniMax Hailuo (cli_mmx) 视频生成失败，已降级为本地占位/静态渲染：${errMsg}`
           )

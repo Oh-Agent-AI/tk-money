@@ -14,7 +14,7 @@ import type {
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { scoreKeyResults } from '../okr/scoring'
-import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
+import { renderMemoryPromptSection, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
 
 // ==================== 对话上下文装配（spec §6.4 / §5.1 / §5.3 / §6.2） ====================
 //
@@ -198,7 +198,10 @@ export function buildConversationContext(
   const runningTasks = tasks.filter((t) => t.status === 'running')
 
   // 项目记忆每回合都带（spec 6.2）：按 30 条 / 2000 字选好，渲染时只取 inPrompt 的条目
-  const memory = selectMemoryForPrompt(store.listProjectMemory(projectId))
+  const memory = withMemoryApproval(
+    store,
+    selectMemoryForPrompt(store.listProjectMemory(projectId))
+  )
 
   const excerpt =
     recentMode === 'excerpt' ? collectRecentExcerpt(store, projectId) : null

@@ -4,7 +4,7 @@ import type { ProjectMemoryEntry } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
 import { formatDateTime, objectiveScoreFromOverview } from './okr-helpers'
-import { memorySourceLabel } from '@renderer/components/bot/bot-memory-helpers'
+import { memoryEntrySourceLabel } from '@renderer/components/bot/bot-memory-helpers'
 import { CycleActions, CycleHeader } from './OkrCycleHeader'
 import { KeyResultList } from './KeyResultList'
 import { ProjectCostPanel } from './ProjectCostPanel'
@@ -170,7 +170,7 @@ function MemorySection({ memory }: { memory: ProjectMemoryEntry[] }) {
                 {entry.content}
               </p>
               <p className="text-[10px] text-fg-muted font-mono">
-                {memorySourceLabel(entry.source)} · {formatDateTime(entry.createdAt)}
+                {memoryEntrySourceLabel(entry)} · {formatDateTime(entry.createdAt)}
               </p>
             </div>
           ))}

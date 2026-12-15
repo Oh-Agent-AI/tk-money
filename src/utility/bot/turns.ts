@@ -25,7 +25,20 @@ export interface TurnHandlerDeps {
   pauseProject: (projectId: string) => BotMessage
   resumeProject: (projectId: string) => BotMessage
   /** 下目标：先回“正在制定计划”，计划出来后再发计划卡片 */
-  startGoalPlan: (projectId: string, goalText: string, binding: RuntimeBinding) => BotMessage[]
+  startGoalPlan: (
+    projectId: string,
+    goalText: string,
+    binding: RuntimeBinding,
+    options?: GoalPlanOptions
+  ) => BotMessage[]
+}
+
+/**
+ * 显式规划选项（FIX-04.2）：只由明确的调用参数传入，不做自然语言关键词猜测。
+ * learningRequired=true 表示本轮必须基于已确认复盘规划并提交结构化 learning。
+ */
+export interface GoalPlanOptions {
+  learningRequired?: boolean
 }
 
 export function handleInterpreted(
@@ -33,7 +46,8 @@ export function handleInterpreted(
   projectId: string,
   text: string,
   interpreted: InterpretResult,
-  binding: RuntimeBinding
+  binding: RuntimeBinding,
+  planOptions?: GoalPlanOptions
 ): BotMessage[] {
   const { store } = deps
   // 状态在模型返回之后才读：一次调用最长 45 秒，期间项目可能已经暂停或开始执行
@@ -54,7 +68,7 @@ export function handleInterpreted(
     if (busyReason) {
       return [appendBotText(store, projectId, busyReason)]
     }
-    return deps.startGoalPlan(projectId, interpreted.goalText ?? text, binding)
+    return deps.startGoalPlan(projectId, interpreted.goalText ?? text, binding, planOptions)
   }
 
   switch (interpreted.intent) {

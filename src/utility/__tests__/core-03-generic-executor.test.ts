@@ -15,6 +15,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { StructuredCliResult } from '../runtime/cli-runner'
 import { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
+import type { WorkspacePromptReferenceTrace } from '../executor/artifact-input'
 
 const SKILLS: SkillMeta[] = []
 
@@ -255,7 +256,14 @@ describe('CORE-03 explicit execution and generic agent', () => {
       expect(turns[2]).toContain('宿主工具回执')
       expect(complete.task.status).toBe('review')
       expect(complete.run.promptReferences).toContainEqual(expect.objectContaining({
-        kind: 'artifact', id: input.id, status: 'included', sentHash: input.sha256
+        kind: 'artifact', id: input.id, status: 'included', delivery: 'read',
+        contentHash: input.sha256, source: 'imported_asset'
+      }))
+      const readTrace = complete.run.promptReferences?.find(({ kind, id }) => kind === 'artifact' && id === input.id) as
+        | WorkspacePromptReferenceTrace
+        | undefined
+      expect(readTrace?.readRanges).toContainEqual(expect.objectContaining({
+        offset: 0, size: Buffer.byteLength(fact), sha256: input.sha256
       }))
       expect(readFileSync(store.getAsset(complete.run.artifactIds[0])!.filePath, 'utf8')).toContain(fact)
       const receipts = store.listAuditLogs(project.id).filter(({ action }) => action === 'runtime.workspace_tool')
@@ -626,11 +634,11 @@ describe('CORE-03 explicit execution and generic agent', () => {
       expect(publish?.execution?.mode).toBe('human')
       expect(preview.items.every((item) => item.execution?.executorId !== 'video_replication')).toBe(true)
 
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
       const confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId: promotion.id })
       const draftTask = confirmed.createdTasks.find((task) => task.taskType !== 'publish')
       expect(draftTask?.execution?.executorId).toBe('generic_agent')
       expect(draftTask?.agentRole).not.toBe('creative')
-      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
       const executed = await runTaskExecutor({
         store,
         guardrails,
@@ -843,9 +851,16 @@ describe('CORE-03 explicit execution and generic agent', () => {
       })
       expect(store.getRuntimeBinding('coordinator', project.id).runtimeId).toBe('local_builtin')
       const preview = previewPlan(store, SKILLS, project.id, '写一条介绍')
-      const confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId: project.id })
-      const draft = confirmed.createdTasks.find((task) => task.execution?.executorId === 'generic_agent')
-      expect(draft?.agentRole).toBe('coordinator')
+      // Confirmation validates Runtime availability for every automatically executable contract.
+      expect(() => confirmPlan(store, { previewToken: preview.previewToken, projectId: project.id }))
+        .toThrow(/没有可用的 Agent/)
+      const draft = store.createTask({
+        projectId: project.id,
+        title: '默认推广草稿',
+        taskType: 'general',
+        agentRole: 'coordinator',
+        execution: genericDocumentExecution([])
+      })
       let runCalls = 0
       await runWorkflowLoop({
         store,
@@ -860,14 +875,12 @@ describe('CORE-03 explicit execution and generic agent', () => {
         failureCounts: new Map()
       })
       expect(runCalls).toBe(0)
-      const blocked = store.getTask(draft!.id)
+      const blocked = store.getTask(draft.id)
       expect(blocked?.status).toBe('needs_you')
       expect(blocked?.blockedReason).toMatch(/local_builtin/)
       expect(blocked?.blockedReason).toMatch(/通用文本执行不会开始/)
       expect(blocked?.blockedReason).toMatch(/不会改走视频复刻或带货/)
-      expect(store.listAgentRuns(draft!.id)).toHaveLength(0)
-      const publish = confirmed.createdTasks.find((task) => task.taskType === 'publish')
-      expect(store.getTask(publish!.id)?.status).toBe('todo')
+      expect(store.listAgentRuns(draft.id)).toHaveLength(0)
     } finally {
       store.close()
     }

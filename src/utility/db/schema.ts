@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 22
+export const SCHEMA_VERSION = 23
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -846,6 +846,97 @@ const MIGRATIONS: MigrationSpec[] = [
       );
       CREATE INDEX IF NOT EXISTS idx_cost_reservation_project ON production_cost_reservations(project_id);
     `)
+  },
+  {
+    version: 23,
+    name: 'cost_reservation_lifecycle_v23',
+    up: (db) => {
+      // v22 的表级 UNIQUE(project_id, provider, operation_key) 会阻止失败后以同一业务键重新预占，
+      // 因此 v23 需要重建表，把唯一性改为“活跃/已结算预占唯一”的部分唯一索引。
+      addColumnIfMissing(
+        db,
+        'production_cost_reservations',
+        'status',
+        "TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved','settled','released','expired'))"
+      )
+      addColumnIfMissing(db, 'production_cost_reservations', 'expires_at', "TEXT NOT NULL DEFAULT ''")
+      addColumnIfMissing(db, 'production_cost_reservations', 'resolved_at', 'TEXT')
+      addColumnIfMissing(db, 'production_cost_reservations', 'release_reason', 'TEXT')
+      addColumnIfMissing(db, 'production_cost_reservations', 'updated_at', "TEXT NOT NULL DEFAULT ''")
+
+      // 只回填旧行（新列都落在默认空值上）。有 receipt 且金额已知 => settled；
+      // 无 receipt 或金额未知 => reserved；TTL 默认创建时间 + 24h。
+      const now = new Date().toISOString()
+      db.prepare(`
+        UPDATE production_cost_reservations
+        SET status = CASE WHEN receipt_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM cost_entries entry
+               WHERE entry.id = production_cost_reservations.receipt_id AND entry.amount_usd IS NOT NULL
+            ) THEN 'settled' ELSE 'reserved' END,
+            expires_at = COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+1 day'), created_at, ?),
+            resolved_at = CASE WHEN receipt_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM cost_entries entry
+               WHERE entry.id = production_cost_reservations.receipt_id AND entry.amount_usd IS NOT NULL
+            ) THEN COALESCE((
+              SELECT entry.created_at FROM cost_entries entry
+               WHERE entry.id = production_cost_reservations.receipt_id
+            ), created_at) ELSE NULL END,
+            updated_at = CASE WHEN receipt_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM cost_entries entry
+               WHERE entry.id = production_cost_reservations.receipt_id AND entry.amount_usd IS NOT NULL
+            ) THEN COALESCE((
+              SELECT entry.created_at FROM cost_entries entry
+               WHERE entry.id = production_cost_reservations.receipt_id
+            ), created_at) ELSE COALESCE(created_at, ?) END
+        WHERE expires_at = '' OR updated_at = ''
+      `).run(now, now)
+
+      db.exec(`
+        DROP TABLE IF EXISTS production_cost_reservations_v23;
+        CREATE TABLE production_cost_reservations_v23 (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          account_track_id TEXT REFERENCES account_tracks(id) ON DELETE SET NULL,
+          sku_id TEXT REFERENCES skus(id) ON DELETE SET NULL,
+          tool_name TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          operation_key TEXT NOT NULL,
+          max_usd REAL NOT NULL CHECK (max_usd > 0),
+          estimate_usd REAL,
+          cap_evidence_ref TEXT NOT NULL,
+          receipt_id TEXT UNIQUE REFERENCES cost_entries(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'reserved'
+            CHECK (status IN ('reserved', 'settled', 'released', 'expired')),
+          expires_at TEXT NOT NULL,
+          resolved_at TEXT,
+          release_reason TEXT,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO production_cost_reservations_v23 (
+          id, project_id, task_id, run_id, account_track_id, sku_id, tool_name, provider,
+          operation_key, max_usd, estimate_usd, cap_evidence_ref, receipt_id, created_at,
+          status, expires_at, resolved_at, release_reason, updated_at
+        )
+        SELECT id, project_id, task_id, run_id, account_track_id, sku_id, tool_name, provider,
+               operation_key, max_usd, estimate_usd, cap_evidence_ref, receipt_id, created_at,
+               status, expires_at, resolved_at, release_reason, updated_at
+          FROM production_cost_reservations;
+        DROP TABLE production_cost_reservations;
+        ALTER TABLE production_cost_reservations_v23 RENAME TO production_cost_reservations;
+        CREATE INDEX IF NOT EXISTS idx_cost_reservation_project
+          ON production_cost_reservations(project_id);
+        CREATE INDEX IF NOT EXISTS idx_cost_reservation_project_status
+          ON production_cost_reservations(project_id, status);
+        CREATE INDEX IF NOT EXISTS idx_cost_reservation_scope
+          ON production_cost_reservations(project_id, account_track_id, sku_id, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cost_reservation_active_operation
+          ON production_cost_reservations(project_id, provider, operation_key)
+          WHERE status IN ('reserved', 'settled');
+      `)
+    }
   }
 ]
 
@@ -876,8 +967,13 @@ export function applyMigrations(db: DatabaseSync): void {
       ).run(migration.version, migration.name, new Date().toISOString())
       db.exec('COMMIT')
     } catch (err) {
-      db.exec('ROLLBACK')
-      throw err
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // 保留原始迁移错误；回滚失败时也不静默成功。
+      }
+      const detail = err instanceof Error ? err.message : String(err)
+      throw new Error(`迁移 v${migration.version} (${migration.name}) 失败，已回滚: ${detail}`)
     }
   }
 }
@@ -887,22 +983,54 @@ export function openDatabase(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath)
   if (existing) {
     const hasSchema = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get()
-    const hasMetrics = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_snapshots'").get()
+    const hasTable = (name: string): boolean => Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+    )
+    const hasMetrics = hasTable('metric_snapshots')
+    const hasCostEntries = hasTable('cost_entries')
+    const hasProjectMemory = hasTable('project_memory')
+    const hasReservations = hasTable('production_cost_reservations')
+    // v22/v23 即使旧库还没有预占表（例如 v20 一步升级）也要在语义升级前留一份可回退备份。
+    const hasReservationHistory = Boolean(hasSchema) || hasReservations
     const backups = [
       { exists: hasMetrics, version: 18, suffix: 'metrics-v18' },
-      { exists: db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cost_entries'").get(), version: 19, suffix: 'costs-v19' }
+      { exists: hasCostEntries, version: 19, suffix: 'costs-v19' },
+      { exists: hasProjectMemory, version: 21, suffix: 'memory-v21' },
+      { exists: hasReservationHistory, version: 22, suffix: 'reservations-v22' },
+      { exists: hasReservationHistory, version: 23, suffix: 'reservations-v23' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
         !db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration.version))) {
         const backup = `${dbPath}.before-${migration.suffix}.sqlite`
-        if (!existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
+        if (!existsSync(backup)) {
+          try {
+            db.prepare('VACUUM INTO ?').run(backup)
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err)
+            try {
+              db.close()
+            } catch {
+              // ignore close errors; original backup failure is more useful
+            }
+            throw new Error(`迁移前备份失败 (${migration.suffix} → ${backup}): ${detail}`)
+          }
+        }
       }
     }
   }
   db.exec('PRAGMA journal_mode = WAL;')
   db.exec('PRAGMA foreign_keys = ON;')
-  db.exec(SCHEMA_SQL)
-  applyMigrations(db)
+  try {
+    db.exec(SCHEMA_SQL)
+    applyMigrations(db)
+  } catch (err) {
+    try {
+      db.close()
+    } catch {
+      // keep the original migration error
+    }
+    throw err
+  }
   return db
 }

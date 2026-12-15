@@ -24,15 +24,22 @@ import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { usesEcommerceBaseline } from '../business/profile'
-import { getExecutorCapabilities, isExecutorSupported } from '../executor/task-executor'
+import { isExecutorSupported } from '../executor/task-executor'
 import {
   EXECUTOR_IDS,
+  MAX_ACTIONS_PER_TURN,
+  MAX_MAX_TOOL_TURNS,
+  MAX_TOOL_ACTIONS,
+  OUTPUT_KEY_MAX_LENGTH,
+  WORKSPACE_WRITER_ROLES,
   classifyExecution,
   executionForPlanItem,
   executionRuntimeGapReason,
+  isUsableAgentRuntime,
   parseTaskExecution,
   stampPreviewItems,
-  videoExecution
+  videoExecution,
+  workspaceRuntimeCapability
 } from '../../shared/execution'
 import {
   createPromotionTasks,
@@ -41,13 +48,22 @@ import {
   promotionColdStartItem
 } from './promotion-baseline'
 import { channelRoleForPlatform, getPlatformProfile, requireKnownPlatform } from '../../shared/platform-registry'
-import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
+import { countMemoryChars, renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
-import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
+import { preflightArtifactInputs } from '../executor/artifact-input'
+import { acceptedArtifactRejectionReason, isAcceptedArtifact } from '../acceptance/accepted-artifact'
 import { promptContentHash } from '../executor/skill-prompt'
-import { DEFAULT_TIMEOUT_MS, StructuredCliJsonError, runStructuredCli, type BrainCliRuntimeId, type StructuredCliResult } from '../runtime/cli-runner'
+import {
+  DEFAULT_TIMEOUT_MS,
+  StructuredCliJsonError,
+  checkCodexWorkspaceIsolation,
+  runStructuredCli,
+  type BrainCliRuntimeId,
+  type StructuredCliResult
+} from '../runtime/cli-runner'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec } from '../tools/tool-registry'
 import {
+  type ConfirmedLesson,
   LearningProposalError,
   PlanLearningProposalSchema,
   assertPlanLearningCurrent,
@@ -73,6 +89,130 @@ const NO_AGENT_PLAN_MESSAGE =
   'Bot 没有接入可用的 Agent，无法制定计划。请先在对话上方的 Agent 选择器里选一个已安装的 Agent。'
 const MAX_CACHED_PREVIEWS = 200
 const previewCache = new Map<string, PlanPreview>()
+
+/** FIX-04.1: 写入审计并喂回修复提示的提案/原始输出字符上限 */
+export const PROPOSAL_SNAPSHOT_LIMIT = 12_000
+
+/** FIX-04.3: 已批准复盘经验进入规划提示的独立预算（不与普通项目记忆窗口共享） */
+export const PLANNER_LESSON_PROMPT_LIMITS = {
+  maxCount: 20,
+  maxChars: 8_000
+} as const
+
+/** 结构化前置条件错误（例如 learningRequired 但无可用已批准经验）。 */
+export class PlanPreconditionError extends Error {
+  constructor(
+    readonly code: 'LEARNING_UNAVAILABLE',
+    message: string,
+    readonly reason: string,
+    readonly actions: readonly string[]
+  ) {
+    super(`${code}: ${message}`)
+    this.name = 'PlanPreconditionError'
+  }
+}
+
+/** 确认阶段拒绝输入契约时使用，message 与 code 都保留机器可读错误码。 */
+export class PlanInputError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(`${code}: ${message}`)
+    this.name = 'PlanInputError'
+  }
+}
+
+export interface PlannerLessonSelection {
+  included: ConfirmedLesson[]
+  total: number
+  omitted: number
+  truncated: boolean
+  maxCount: number
+  maxChars: number
+  sentChars: number
+}
+
+/**
+ * 选取要进入规划提示的已批准经验：按调用方给出的顺序（store.listProjectMemory 为最新优先），
+ * 整条纳入；达到条数或字符上限即停止，并如实报告被截断数量。
+ */
+export function selectPlannerLessons(
+  lessons: readonly ConfirmedLesson[],
+  limits: { maxCount: number; maxChars: number } = PLANNER_LESSON_PROMPT_LIMITS
+): PlannerLessonSelection {
+  const maxCount = Math.max(1, Math.floor(limits.maxCount))
+  const maxChars = Math.max(1, Math.floor(limits.maxChars))
+  const included: ConfirmedLesson[] = []
+  let sentChars = 0
+  for (const lesson of lessons) {
+    if (included.length >= maxCount) break
+    const chars = countMemoryChars(JSON.stringify({
+      id: lesson.memory.id,
+      retrospectiveId: lesson.retrospectiveId,
+      contentHash: lesson.contentHash,
+      content: lesson.memory.content
+    }))
+    // 至少纳入最新一条，避免有经验却因单条预算被误报为“没有可用经验”。
+    if (included.length > 0 && sentChars + chars > maxChars) break
+    included.push(lesson)
+    sentChars += chars
+  }
+  return {
+    included,
+    total: lessons.length,
+    omitted: lessons.length - included.length,
+    truncated: included.length < lessons.length,
+    maxCount,
+    maxChars,
+    sentChars
+  }
+}
+
+const GENERIC_DELIVERABLE_KINDS = ['document', 'text', 'structured_data', 'content_package']
+
+export interface PlannerExecutionCapability {
+  executorId: string
+  entryTool: string
+  entryToolStatus: string
+  allowedRoles: string[]
+  deliverableOutputs: Array<Record<string, unknown>>
+  runtimeConstraints: string[]
+  acceptsInputArtifactIds: boolean
+}
+
+/**
+ * 规划提示展示的执行能力索引：来自已登记的入口 ToolSpec.allowedRoles 与
+ * shared/execution 的执行器/输出/Runtime 约束，不再使用按角色写的旧能力表。
+ */
+export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
+  return [...EXECUTOR_IDS].map((executorId) => {
+    const entryTool = EXECUTOR_ENTRY_TOOLS[executorId]
+    const tool = getToolSpec(entryTool)
+    const deliverableOutputs: Array<Record<string, unknown>> =
+      executorId === 'generic_agent'
+          ? [{
+            kinds: [...GENERIC_DELIVERABLE_KINDS],
+            note: `可声明多项输出，至少一项为必需；每项 key 为 1-${OUTPUT_KEY_MAX_LENGTH} 个 ASCII 字母、数字、下划线或短横线，大小写不敏感唯一，禁止 schema/output/stage/turn-*/.host 与 Windows 设备名`
+          }]
+        : videoExecution(executorId).expectedOutputs.map(({ key, kind, required }) => ({ key, kind, required }))
+    return {
+      executorId,
+      entryTool,
+      entryToolStatus: tool?.status ?? 'missing',
+      allowedRoles: tool ? [...tool.allowedRoles] : [],
+      deliverableOutputs,
+      runtimeConstraints: executorId === 'generic_agent'
+        ? [
+            '角色必须绑定可用的 Agent Runtime（local_builtin、cli_mmx 不是 Agent）',
+            `runtimeMode=workspace 仅允许 ${WORKSPACE_WRITER_ROLES.join('/')}，且角色当前 Runtime 必须是 cli_codex`,
+            '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定'
+          ]
+        : [
+            '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
+            '应用专用执行器只能声明固定交付契约中的唯一输出，且不接受 inputArtifactIds'
+          ],
+      acceptsInputArtifactIds: executorId === 'generic_agent'
+    }
+  })
+}
 
 /** Test and confirm entry: store a preview without re-running the planner. */
 export function rememberPlanPreview(preview: PlanPreview): void {
@@ -580,6 +720,9 @@ export const CoordinatorPlanCliSchema = z.object({
           executorId: z.string().nullable(),
           runtimeId: z.string().nullable(),
           runtimeMode: z.enum(['inference', 'workspace']).nullish(),
+          maxToolTurns: z.number().int().min(1).max(MAX_MAX_TOOL_TURNS).optional(),
+          maxActionsPerTurn: z.number().int().min(1).max(MAX_ACTIONS_PER_TURN).optional(),
+          maxActionsPerRun: z.number().int().min(1).max(MAX_TOOL_ACTIONS).optional(),
           inputArtifactIds: z.array(z.string()),
           expectedOutputs: z.array(z.object({
             key: z.string(),
@@ -670,6 +813,9 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
               executorId: { type: ['string', 'null'] },
               runtimeId: { type: ['string', 'null'] },
               runtimeMode: { type: ['string', 'null'], enum: ['inference', 'workspace', null] },
+              maxToolTurns: { type: 'integer', minimum: 1, maximum: MAX_MAX_TOOL_TURNS },
+              maxActionsPerTurn: { type: 'integer', minimum: 1, maximum: MAX_ACTIONS_PER_TURN },
+              maxActionsPerRun: { type: 'integer', minimum: 1, maximum: MAX_TOOL_ACTIONS },
               inputArtifactIds: { type: 'array', items: { type: 'string' } },
               expectedOutputs: {
                 type: 'array',
@@ -732,9 +878,72 @@ interface PlanIssue {
 
 class PlanProposalError extends Error {
   constructor(readonly issues: PlanIssue[]) {
-    super(issues.map(({ taskKey, field, reason }) => `${taskKey ? `任务「${taskKey}」` : ''}${field}：${reason}`).join('；'))
+    super(issues.map(({ code, taskKey, field, reason }) =>
+      `[${code}] ${taskKey ? `任务「${taskKey}」` : ''}${field}：${reason}`).join('；'))
     this.name = 'PlanProposalError'
   }
+}
+
+function errorProperty(error: unknown, key: string): unknown {
+  try {
+    if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+      return (error as Record<string, unknown>)[key]
+    }
+  } catch {
+    // 不可读取的属性按缺失处理（结构化错误可能来自外部/代理对象）
+  }
+  return undefined
+}
+
+export function errorRawOutput(error: unknown): string | undefined {
+  const rawOutput = errorProperty(error, 'rawOutput')
+  return typeof rawOutput === 'string' ? rawOutput : undefined
+}
+
+function errorRawIssues(error: unknown): unknown {
+  return errorProperty(error, 'issues')
+}
+
+function issuesFromErrorPayload(raw: unknown): PlanIssue[] | null {
+  if (!Array.isArray(raw)) return null
+  const mapped: PlanIssue[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const rawCode = typeof rec.code === 'string' ? rec.code : ''
+    const message = typeof rec.message === 'string'
+      ? rec.message
+      : typeof rec.reason === 'string'
+        ? rec.reason
+        : ''
+    const field = Array.isArray(rec.path)
+      ? rec.path.map(String).join('.')
+      : typeof rec.field === 'string'
+        ? rec.field
+        : typeof rec.path === 'string'
+          ? rec.path
+          : 'plan'
+    if (rawCode === 'invalid_json' || rawCode === 'INVALID_JSON') {
+      mapped.push({
+        code: 'INVALID_JSON',
+        severity: 'block',
+        field: 'plan',
+        reason: 'Agent 返回的计划格式不合法',
+        resolution: message
+          ? `${message}。重新返回一个符合计划 JSON Schema 的完整 JSON 对象。`
+          : '重新返回一个符合计划 JSON Schema 的完整 JSON 对象。'
+      })
+      continue
+    }
+    mapped.push({
+      code: 'INVALID_SCHEMA',
+      severity: 'block',
+      field: field || 'plan',
+      reason: 'Agent 返回的计划格式不合法',
+      resolution: `${message || '不符合计划 JSON Schema'}。按计划 JSON Schema 修正此字段。`
+    })
+  }
+  return mapped.length > 0 ? mapped : null
 }
 
 function proposalIssues(error: unknown): PlanIssue[] | null {
@@ -767,6 +976,20 @@ function proposalIssues(error: unknown): PlanIssue[] | null {
       reason: error.message, resolution: '使用唯一的任务 key，并修正缺失、自引用或循环依赖。'
     }]
   }
+  // 结构化解析/校验错误可能只是原始 Error（或 ZOD 错误）挂了 rawOutput/issues，
+  // 不依赖具体包装类，按属性安全读取。
+  const rawIssues = errorRawIssues(error)
+  const parsedIssues = rawIssues instanceof z.ZodError
+    ? null
+    : issuesFromErrorPayload(rawIssues)
+  if (parsedIssues) return parsedIssues
+  if (errorRawOutput(error) !== undefined) {
+    return [{
+      code: 'INVALID_JSON', severity: 'block', field: 'plan',
+      reason: 'Agent 返回的计划格式不合法',
+      resolution: '重新返回一个符合计划 JSON Schema 的完整 JSON 对象。'
+    }]
+  }
   return null
 }
 
@@ -779,7 +1002,9 @@ export async function previewPlanWithRuntime(
   dataDir?: string,
   cliRunnerOverride?: typeof runStructuredCli,
   /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
-  sessions?: BotTurnSessionPort
+  sessions?: BotTurnSessionPort,
+  /** FIX-03.1: workspace 契约的 Codex 原生工具隔离探测；默认生产路径用真实探测，测试可注入 */
+  workspaceIsolationProbe?: typeof checkCodexWorkspaceIsolation
 ): Promise<PlanPreview> {
   const binding = store.getRuntimeBinding('coordinator', projectId)
   // 计划只由主 Agent 制定（spec-项目Bot §6.1）：规则计划器不单独给 CEO，只作为参考基线交给 Agent
@@ -815,12 +1040,35 @@ export async function previewPlanWithRuntime(
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
   const catalog = selectDomainKnowledge(project)
-  const planMemories = selectMemoryForPrompt(store.listProjectMemory(projectId))
-  const lessons = confirmedLessons(store, projectId, planMemories.filter((entry) => entry.inPrompt))
+  const allMemories = store.listProjectMemory(projectId)
+  // FIX-04.3: 已批准经验从项目全部记忆严格判定，不经过 selectMemoryForPrompt 的截断窗口。
+  const lessons = confirmedLessons(store, projectId, allMemories)
   const learningRequired = scope?.learningRequired === true
   if (learningRequired && lessons.length === 0) {
-    throw new Error('本轮缺少可引用的已确认复盘经验，请先确认复盘再规划')
+    throw new PlanPreconditionError(
+      'LEARNING_UNAVAILABLE',
+      '本轮明确要求基于已确认复盘规划，但项目没有可引用的已批准复盘经验。请先在复盘中批准至少一条经验，或取消复盘驱动后重新规划。',
+      '项目没有已批准且内容哈希仍有效的复盘经验',
+      ['approve_retrospective_lesson', 'plan_without_learning_required']
+    )
   }
+  const lessonSelection = selectPlannerLessons(lessons)
+  const lessonPayloads = lessonSelection.included.map(({ memory, retrospectiveId, contentHash }) => ({
+    id: memory.id,
+    retrospectiveId,
+    contentHash,
+    content: memory.content
+  }))
+  const lessonPromptNotice = lessonSelection.truncated
+    ? `（已批准经验提示已截断：共 ${lessonSelection.total} 条，按最新优先整条纳入，最多 ${lessonSelection.maxCount} 条 / ${lessonSelection.maxChars} 字符；本轮发送 ${lessonSelection.included.length} 条，其余 ${lessonSelection.omitted} 条未发送，请勿声称已看到未列出的经验。）`
+    : ''
+  const lessonTruncationWarning = lessonSelection.truncated
+    ? `可引用的已批准经验共 ${lessonSelection.total} 条，规划提示按独立上限（最多 ${lessonSelection.maxCount} 条 / ${lessonSelection.maxChars} 字符，最新优先）只发送 ${lessonSelection.included.length} 条，已截断 ${lessonSelection.omitted} 条；可在复盘中查看未纳入的经验。`
+    : null
+  // 普通项目记忆窗口只承载未被严格判定为“已批准经验”的条目，与批准经验分别计量，
+  // 普通 CEO 记忆无法占满窗口后把已批准经验挤出提示词。
+  const lessonMemoryIds = new Set(lessons.map((lesson) => lesson.memory.id))
+  const planMemories = selectMemoryForPrompt(allMemories.filter((entry) => !lessonMemoryIds.has(entry.id)))
   const activeObjective = store.getActiveObjective(projectId)
   const activeSprint = store.getActiveSprint(projectId)
 
@@ -835,6 +1083,22 @@ export async function previewPlanWithRuntime(
   const skillIndex = scopedSkills.map(({ id, description, version, platforms, stages }) => ({
     id, description, version, platforms, stages
   }))
+  const includedLessonIds = new Set(lessonSelection.included.map((lesson) => lesson.memory.id))
+  const lessonReferences: PromptReferenceTrace[] = [
+    ...lessonPayloads.map((payload): PromptReferenceTrace => {
+      const sent = JSON.stringify(payload)
+      return {
+        kind: 'memory', id: payload.id, source: 'retro', status: 'included',
+        contentHash: payload.contentHash,
+        sentHash: promptContentHash(sent), sentChars: countMemoryChars(sent)
+      }
+    }),
+    ...lessons.filter((lesson) => !includedLessonIds.has(lesson.memory.id))
+      .map((lesson): PromptReferenceTrace => ({
+        kind: 'memory', id: lesson.memory.id, source: 'retro', status: 'omitted',
+        contentHash: lesson.contentHash
+      }))
+  ]
   const planReferences: PromptReferenceTrace[] = [
     ...knowledgeIndex.map((entry): PromptReferenceTrace => ({
       kind: 'knowledge', id: entry.id, version: entry.version, source: entry.source,
@@ -848,8 +1112,33 @@ export async function previewPlanWithRuntime(
     ...planMemories.filter((entry) => entry.inPrompt).map((entry): PromptReferenceTrace => ({
       kind: 'memory', id: entry.id, source: entry.source, status: 'included',
       sentHash: promptContentHash(entry.content), sentChars: entry.content.length
-    }))
+    })),
+    ...lessonReferences
   ]
+  const executionCapabilities = plannerExecutionCapabilities()
+  const roleCapabilityIndex: Record<string, string[]> = {}
+  for (const capability of executionCapabilities) {
+    for (const role of capability.allowedRoles) {
+      ;(roleCapabilityIndex[role] ??= []).push(capability.executorId)
+    }
+  }
+  const assetIndex = store.listAssets(projectId).map((asset) => {
+    const producer = asset.taskId ? store.getTask(asset.taskId) : null
+    const accepted = isAcceptedArtifact(store, projectId, asset)
+    return {
+      id: asset.id,
+      kind: asset.kind,
+      versionNo: asset.versionNo,
+      verificationStatus: asset.verificationStatus,
+      taskId: asset.taskId,
+      taskStatus: producer?.status ?? null,
+      isAccepted: accepted,
+      ...(asset.taskId === null ? { origin: 'imported_asset' } : { origin: 'task_output' }),
+      ...(accepted ? {} : { rejectionReason: acceptedArtifactRejectionReason(store, projectId, asset) })
+    }
+  })
+  const referenceableAssets = assetIndex.filter((entry) => entry.isAccepted)
+  const nonReferenceableAssets = assetIndex.filter((entry) => !entry.isAccepted)
   const plannerPrompt = [
     '你是经营项目的 Coordinator Agent。根据用户目标、经营配置和现有能力提出结构化任务计划。规划阶段不执行任务或外部操作。',
     `项目：${project.name}（市场：${project.market}，类目：${project.category}，日预算：$${project.budgetDailyUsd}，月预算：$${project.budgetMonthlyUsd}）`,
@@ -868,14 +1157,15 @@ export async function previewPlanWithRuntime(
     '1. accountTrackId 只能为 null 或下列允许的活跃账号 ID，绝不能引用范围外或 setup/paused 账号；',
     '2. skuId 只能为 null 或下列允许的 SKU ID；若账号处于 warmup 阶段，skuId 必须为 null（严格禁止挂车）；推广项目可以没有 SKU；',
     '3. taskType="publish" 的任务 requiresHumanConfirm 必须为 true，agentRole 为该账号平台对应的渠道角色（channel_tiktok、channel_youtube、channel_x 或 channel_xiaohongshu）；',
-    '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
+    '执行契约：优先在 execution 声明运行方式、执行器、运行时、已有输入产物 ID 和预期交付。runtimeMode 可用 inference；已绑定 Codex 的通用 Agent 可选 workspace，在宿主授权下按输入 ID 读取并按输出键写入。仅 generic_agent 可声明非空 inputArtifactIds，且只能引用下方“可引用输入产物”中 isAccepted=true 的 ID；专用/视频执行器声明输入会被拒绝。通用执行器可登记多个文本、文档、结构化数据或纯文本内容包；每项输出 key 使用唯一的 ASCII 字母、数字、下划线或短横线。未知能力会拒绝。人工发布的 execution 使用 human，executorId、runtimeId 填 null；发布回执由运营另行登记。为每项新任务明确填写 execution，按已注册能力选择，不要从领域、角色或任务文案推测交付方式。',
+    'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
     // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
     // 计划是另一次模型调用，常驻会话的上下文在换会话、切 Agent、一次性 CLI 之后都保证不了，
     // CEO 交代的事必须每次明确带上。
-    renderMemoryPromptSection(planMemories),
+    renderMemoryPromptSection(planMemories, { store }),
     `当前周期状态：${JSON.stringify({
       objective: activeObjective && { id: activeObjective.id, title: activeObjective.title, status: activeObjective.status },
       sprint: activeSprint && { id: activeSprint.id, status: activeSprint.status },
@@ -883,9 +1173,8 @@ export async function previewPlanWithRuntime(
     })}`,
     '根据用户反馈和项目状态判断是否需要学习计划。若计划基于首轮结果或复盘进行调整，在 learning 中提交 evidenceRefs、hypotheses、verificationPlan。假设应可验证，验证方案需说明指标、比较条件和观察窗口。普通计划可填 null；无可用经验时不要声称已有复盘证据。',
     learningRequired ? '当前明确要求制定经验驱动的计划，learning 不得为空。' : '',
-    `可引用的已批准经验：${JSON.stringify(
-      lessons.map(({ memory, retrospectiveId, contentHash }) => ({ id: memory.id, retrospectiveId, contentHash, content: memory.content }))
-    )}`,
+    `可引用的已批准经验：${JSON.stringify(lessonPayloads)}`,
+    lessonPromptNotice,
 
     `允许的活跃账号列表：${JSON.stringify(
       activeScopedAccounts.map((a) => ({
@@ -926,20 +1215,21 @@ export async function previewPlanWithRuntime(
           : { accountTrackId: account.id, id: account.platform, unknown: true }
       })
     )}`,
-    `执行能力：${JSON.stringify(
-      getExecutorCapabilities().map((cap) => ({
-        role: cap.agentRole,
-        supported: cap.supported,
-        summary: cap.summary
-      }))
-    )}`,
+    `执行能力：${JSON.stringify(executionCapabilities)}`,
+    '执行能力说明：allowedRoles/entryToolStatus/deliverableOutputs/runtimeConstraints 来自真实 ToolSpec、执行器契约与 Runtime 约束。',
+    `按角色可用的自动执行器（只来自 ToolSpec.allowedRoles）：${JSON.stringify(roleCapabilityIndex)}`,
     `已登记执行器 ID：${JSON.stringify([...EXECUTOR_IDS])}`,
     `当前角色生效的 Runtime：${JSON.stringify(
-      store.listRuntimeBindings(projectId).map(({ agentRole, runtimeId }) => ({ agentRole, runtimeId }))
+      store.listRuntimeBindings(projectId).map(({ agentRole, runtimeId }) => ({
+        agentRole,
+        runtimeId,
+        usableAgentRuntime: isUsableAgentRuntime(runtimeId),
+        workspace: workspaceRuntimeCapability(runtimeId)
+      }))
     )}`,
-    `已有项目产物（按 ID 引用）：${JSON.stringify(
-      store.listAssets(projectId).slice(0, 20).map(({ id, outputLabel, kind }) => ({ id, outputLabel, kind }))
-    )}`,
+    `可引用输入产物：${JSON.stringify(referenceableAssets)}`,
+    '输入产物说明：只有 isAccepted=true 的 ID 可写入 execution.inputArtifactIds；origin=imported_asset 表示导入素材、未绑定任务，不是已验收上游；isAccepted=false 的产物仅用于识别，不得引用。',
+    `不可选的项目产物：${JSON.stringify(nonReferenceableAssets)}`,
     `项目参考样例：${JSON.stringify(
       baseline.items.map((item) => ({
         key: item.key,
@@ -988,7 +1278,8 @@ export async function previewPlanWithRuntime(
       }
       for (const id of rawItem.skills.filter((id) => {
         const skill = skillById.get(id)
-        return !skill || (account !== null && !skillAppliesTo(skill, account))
+        // 无账号任务只能使用 platforms/stages 都为空的通用技能；有账号按平台/阶段校验。
+        return !skill || !skillAppliesTo(skill, account)
       })) {
         issue('SKILL_UNAVAILABLE', 'skills', `技能「${id}」未在可用范围内`,
           '从当前提供的技能索引中选择技能，或提交不依赖该技能的任务。')
@@ -1069,17 +1360,22 @@ export async function previewPlanWithRuntime(
             }
           }
 
-          const seenInputs = new Set<string>()
-          for (const artifactId of execution.inputArtifactIds) {
-            const asset = store.getAsset(artifactId)
-            if (seenInputs.has(artifactId) || asset?.projectId !== projectId) {
-              issue('INPUT_ARTIFACT_INVALID', 'execution.inputArtifactIds', '输入产物重复、缺失或超出项目范围',
-                '仅引用当前项目中可用且互不重复的产物 ID。')
-            } else if (dispatch.kind === 'run' && dispatch.executorId === 'generic_agent' && !TEXT_INPUT_KINDS.has(asset.kind)) {
-              issue('INPUT_ARTIFACT_UNSUPPORTED', 'execution.inputArtifactIds', '该产物暂不支持文本交接',
-                '引用文档、文本、结构化数据或内容包产物。')
-            }
-            seenInputs.add(artifactId)
+          if (execution.inputArtifactIds.length > 0 &&
+              !(dispatch.kind === 'run' && dispatch.executorId === 'generic_agent')) {
+            issue('INPUTS_UNSUPPORTED_BY_EXECUTOR', 'execution.inputArtifactIds',
+              '只有 generic_agent 执行器会读取 inputArtifactIds；视频/专用执行器不接受声明输入',
+              '移除 inputArtifactIds，或改用 generic_agent 执行器。')
+          }
+          // FIX-01.2/01.4: 规划阶段即用与执行器同一套 preflight 校验验收状态、类型、可读性、
+          // 重复与 12 文件 / 64 KiB（workspace 模式另有预算）上限，附可修复的 remediation。
+          const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
+          for (const inputIssue of inputPreflight.issues) {
+            issue(
+              inputIssue.code,
+              'execution.inputArtifactIds',
+              inputIssue.reason,
+              inputIssue.remediation ?? '仅引用当前项目中已验收的文本类产物，并遵守输入数量与大小上限。'
+            )
           }
           if (execution.expectedOutputs.length > 1 &&
               new Set(execution.expectedOutputs.map(({ key }) => key)).size !== execution.expectedOutputs.length) {
@@ -1133,7 +1429,7 @@ export async function previewPlanWithRuntime(
       Math.round(plannedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
     const engineLabel = `${binding.runtimeId}${cliRes.modelUsed ? ` / ${cliRes.modelUsed}` : ''}`
     if (learningRequired && !cliRes.data.learning) {
-      throw new LearningProposalError('本轮明确要求结构化学习计划')
+      throw new LearningProposalError('本轮明确要求基于已确认复盘的结构化学习计划，learning 不能为 null')
     }
     const learning = cliRes.data.learning ? validatePlanLearning(cliRes.data.learning, lessons) : undefined
     const summary = [
@@ -1155,7 +1451,11 @@ export async function previewPlanWithRuntime(
       items: plannedItems,
       totalEstimatedCostUsd,
       accountStageSnapshot: baseline.accountStageSnapshot,
-      warnings: [...baseline.warnings, ...sanitizeWarnings],
+      warnings: [
+        ...baseline.warnings,
+        ...sanitizeWarnings,
+        ...(lessonTruncationWarning ? [lessonTruncationWarning] : [])
+      ],
       learning,
       // 计划器不懂 OKR：草案由 Bot 层在发计划消息时按项目当前状态附加
       okrDraft: null,
@@ -1172,7 +1472,21 @@ export async function previewPlanWithRuntime(
     eventType: 'plan_prompt_references',
     decision: 'allowed',
     reason: '向规划执行器提交知识与技能索引及选中的项目记忆',
-    metadata: { previewToken: cliPreviewToken, runtimeId: binding.runtimeId, references: planReferences }
+    metadata: {
+      previewToken: cliPreviewToken,
+      runtimeId: binding.runtimeId,
+      references: planReferences,
+      learningRequired,
+      lessonPrompt: {
+        total: lessonSelection.total,
+        included: lessonSelection.included.length,
+        omitted: lessonSelection.omitted,
+        truncated: lessonSelection.truncated,
+        maxCount: lessonSelection.maxCount,
+        maxChars: lessonSelection.maxChars,
+        rule: 'newest_first_whole_entry'
+      }
+    }
   })
 
   let attemptPrompt = plannerPrompt
@@ -1203,13 +1517,51 @@ export async function previewPlanWithRuntime(
             logPath: attempt === 1 ? logPath : join(runWorkDir, 'repair', 'run.log')
           })
       preview = validateProposal(cliRes)
+      const workspaceItems = preview.items.filter((item) => item.execution?.runtimeMode === 'workspace')
+      if (workspaceItems.length > 0) {
+        // checkCodexWorkspaceIsolation 是异步的；confirmPlan 保持同步 API 兼容，
+        // 因此把真实能力探测放在同样异步的规划阶段，探测失败进入一次修复（可改为 inference）。
+        const probe = workspaceIsolationProbe ??
+          (cliRunnerOverride ? null : checkCodexWorkspaceIsolation)
+        if (probe) {
+          const probeResult = await probe()
+          if (!probeResult.ok) {
+            const reason = probeResult.reason ??
+              `Codex 原生工具隔离探测失败${probeResult.tools.length > 0 ? `：${probeResult.tools.join('、')}` : ''}`
+            throw new PlanProposalError([{
+              code: 'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
+              severity: 'block',
+              field: 'execution.runtimeMode',
+              taskKey: workspaceItems[0].key,
+              reason,
+              resolution: '升级 Codex、移除自定义工具/配置，或把任务的 runtimeMode 改为 inference 后重新提交计划。'
+            }])
+          }
+        }
+      }
     } catch (error) {
       const issues = proposalIssues(error)
       if (!issues) throw error
 
-      // Keep a bounded proposal snapshot. Raw CLI output and the full prompt are not audit fields.
-      const proposal = cliRes ? JSON.stringify(cliRes.data) : ''
-      const snapshot = proposal.slice(0, 12000)
+      // FIX-04.1: cliRes 为空（JSON 解析 / Zod 校验失败）时，结构化错误上的
+      // rawOutput / issues 属性仍可安全读取，作为受限快照与修复依据；不把空串当快照。
+      const rawOutput = errorRawOutput(error)
+      const serializedProposal = cliRes ? JSON.stringify(cliRes.data) : ''
+      const proposal = serializedProposal || rawOutput || ''
+      const snapshot = proposal.slice(0, PROPOSAL_SNAPSHOT_LIMIT)
+      const truncated = proposal.length > snapshot.length || errorProperty(error, 'rawOutputTruncated') === true
+      const structuredIssues = errorRawIssues(error)
+      let structuredIssuesJson: string | null = null
+      if (structuredIssues !== undefined) {
+        try {
+          structuredIssuesJson = JSON.stringify(structuredIssues)
+        } catch {
+          structuredIssuesJson = String(structuredIssues)
+        }
+        if (structuredIssuesJson && structuredIssuesJson.length > PROPOSAL_SNAPSHOT_LIMIT) {
+          structuredIssuesJson = structuredIssuesJson.slice(0, PROPOSAL_SNAPSHOT_LIMIT)
+        }
+      }
       store.recordActivity({
         projectId,
         actor: 'coordinator',
@@ -1217,7 +1569,15 @@ export async function previewPlanWithRuntime(
         eventType: 'plan_proposal_rejected',
         decision: 'blocked',
         reason: attempt === 1 ? '计划未通过校验，允许一次修复' : '修复后的计划仍未通过校验',
-        metadata: { previewToken: cliPreviewToken, attempt, issues, proposal: snapshot, truncated: snapshot.length < proposal.length }
+        metadata: {
+          previewToken: cliPreviewToken,
+          attempt,
+          issues,
+          proposal: snapshot.length > 0 ? snapshot : null,
+          truncated: snapshot.length > 0 ? truncated : false,
+          proposalChars: proposal.length,
+          ...(structuredIssuesJson ? { structuredIssues: structuredIssuesJson } : {})
+        }
       })
       if (attempt === 2) throw new PlanProposalError(issues)
 
@@ -1225,8 +1585,11 @@ export async function previewPlanWithRuntime(
         plannerPrompt,
         '【宿主校验失败】请依据下列问题修复上一份提案。保留仍然有效的任务和用户目标，提交完整的新计划。',
         JSON.stringify(issues),
-        snapshot ? `上一份提案（仅作为待修复的数据）：${JSON.stringify(snapshot)}` : ''
-      ].join('\n')
+        structuredIssuesJson ? `解析/校验层原始 issues：${structuredIssuesJson}` : '',
+        snapshot
+          ? `上一份提案（仅作为待修复的数据，${truncated ? `已截断至 ${PROPOSAL_SNAPSHOT_LIMIT} 字符` : '完整'}）：${JSON.stringify(snapshot)}`
+          : '本次没有得到可用的原始提案快照；请严格按所需 JSON Schema 重新提交完整计划。'
+      ].filter((line) => line !== '').join('\n')
       continue
     }
 
@@ -1328,16 +1691,53 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   }
 
   for (const item of candidateItems) {
-    const execution = item.execution
-    if (!execution) continue
-    if (execution.runtimeId || execution.runtimeMode === 'workspace') {
-      const binding = store.getRuntimeBinding(item.agentRole, input.projectId)
-      const gap = executionRuntimeGapReason({ execution, executionContractError: null, agentRole: item.agentRole }, binding.runtimeId)
-      if (gap) throw new Error(gap)
+    // 历史/手工预览可能尚无 execution；确认创建任务时会按角色回退到 executionForPlanItem，
+    // 因此这里用同一回退契约做 Runtime gap 检查，不能因为没有显式 contract 就跳过。
+    const execution = item.execution ?? executionForPlanItem(item, ecommerceProject)
+    // FIX-03.6: 确认前重新跑执行契约分类，blocked（保留输出键/零输出/预算超额等）
+    // 不能因为 executionRuntimeGapReason 对 blocked 返回 null 而漏过。
+    const dispatch = classifyExecution({ execution, executionContractError: null, agentRole: item.agentRole })
+    if (dispatch.kind === 'blocked') {
+      throw new PlanInputError(
+        'EXECUTION_UNSUPPORTED',
+        `任务「${item.title}」的执行契约无效：${dispatch.reason}`
+      )
     }
-    if (execution.inputArtifactIds.some((id) => store.getAsset(id)?.projectId !== input.projectId)) {
-      throw new Error(`任务「${item.title}」的输入产物已失效，请重新规划`)
+    if (execution.inputArtifactIds.length > 0 &&
+        !(execution.mode === 'agent' && execution.executorId === 'generic_agent')) {
+      throw new PlanInputError(
+        'INPUTS_UNSUPPORTED_BY_EXECUTOR',
+        `任务「${item.title}」的执行器 ${execution.executorId ?? execution.mode} 不支持 inputArtifactIds，请重新规划`
+      )
     }
+    for (const artifactId of execution.inputArtifactIds) {
+      const asset = store.getAsset(artifactId)
+      if (!asset || !isAcceptedArtifact(store, input.projectId, asset)) {
+        const rejection = asset
+          ? acceptedArtifactRejectionReason(store, input.projectId, asset) ?? 'INPUT_NOT_ACCEPTED'
+          : 'missing'
+        throw new PlanInputError(
+          'INPUT_NOT_ACCEPTED',
+          `任务「${item.title}」的输入产物 ${artifactId} 不是已验收输入（${rejection}），请重新规划`
+        )
+      }
+    }
+    const inputPreflight = preflightArtifactInputs(store, { projectId: input.projectId }, execution)
+    if (inputPreflight.issues.length > 0) {
+      const first = inputPreflight.issues[0]
+      throw new PlanInputError(
+        first.code,
+        `${first.reason}${first.remediation ? `；${first.remediation}` : ''}`
+      )
+    }
+    // FIX-04.4: 对每个执行契约无条件重新计算 Runtime gap（不再只查 pinned/workspace）；
+    // 预览后角色绑定变成 local_builtin/cli_mmx 时静态确认即拒绝，避免创建必然失败的任务。
+    const binding = store.getRuntimeBinding(item.agentRole, input.projectId)
+    const gap = executionRuntimeGapReason(
+      { execution, executionContractError: null, agentRole: item.agentRole },
+      binding.runtimeId
+    )
+    if (gap) throw new Error(gap)
   }
 
   const targetSprintId =

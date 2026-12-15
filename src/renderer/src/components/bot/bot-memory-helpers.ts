@@ -15,6 +15,15 @@ export function memorySourceLabel(source: ProjectMemorySource): string {
   return source === 'ceo' ? 'CEO 交代' : '复盘经验'
 }
 
+/** 列表里的来源文案：没有有效批准哈希的 retro 记忆不能显示为已确认复盘经验。 */
+export function memoryEntrySourceLabel(entry: {
+  source: ProjectMemorySource
+  approvedContentHash?: string | null
+}): string {
+  if (entry.source === 'ceo') return 'CEO 交代'
+  return entry.approvedContentHash ? '复盘经验' : '复盘记忆（待确认）'
+}
+
 /**
  * 这条记忆有没有被带进管家提示词：inPrompt 由后端按上限算好（spec §6.2）。
  * 旧数据缺这个字段时按「带进了」处理，不置灰。

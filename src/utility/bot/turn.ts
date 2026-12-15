@@ -171,13 +171,39 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<StructuredC
   sessionMemoryById.set(session.id, memory)
 
   // 解析与 runStructuredCli 同一套：extractJsonValue 的报错文案也一样
-  const payload = extractJsonValue(sendResult.text)
-  const validated = input.zodSchema.parse(payload)
+  try {
+    const payload = extractJsonValue(sendResult.text)
+    const validated = input.zodSchema.parse(payload)
 
-  return {
-    data: validated,
-    rawOutput: sendResult.text,
-    modelUsed: sendResult.modelUsed ?? input.binding.modelOverride ?? null,
-    durationMs: Date.now() - startedAt
+    return {
+      data: validated,
+      rawOutput: sendResult.text,
+      modelUsed: sendResult.modelUsed ?? input.binding.modelOverride ?? null,
+      durationMs: Date.now() - startedAt
+    }
+  } catch (error) {
+    // FIX-04.1: 与 runStructuredCli 一致，JSON 提取 / Zod 校验失败时让原错误带上
+    // 受限原始输出（≤12000 字符）与结构化 issues，供 Planner 保留坏提案并修复。
+    if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+      const target = error as Record<string, unknown>
+      try {
+        if (typeof target.rawOutput !== 'string') {
+          target.rawOutput = sendResult.text.slice(0, 12_000)
+        }
+        if (sendResult.text.length > 12_000) {
+          target.rawOutputTruncated = true
+        }
+        if (target.issues === undefined) {
+          target.issues = [{
+            code: 'invalid_json',
+            path: [],
+            message: error instanceof Error ? error.message : String(error)
+          }]
+        }
+      } catch {
+        // 不可扩展的错误对象保持原样向上抛
+      }
+    }
+    throw error
   }
 }

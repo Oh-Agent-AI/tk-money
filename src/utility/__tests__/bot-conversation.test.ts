@@ -962,7 +962,7 @@ describe('working style enters the CLI planner prompt after the hard constraints
       expect(prompt).toContain('【CEO 交代和复盘确认的事】')
       expect(prompt).toContain('- （CEO 交代，')
       expect(prompt).toContain('口播一律用真人声，不用 AI 声音')
-      expect(prompt).toContain('- （复盘经验，')
+      expect(prompt).toContain('- （复盘记忆（待确认），')
       // 位置：硬约束与工作方式之后，允许账号列表之前
       const memoryIdx = prompt.indexOf('【CEO 交代和复盘确认的事】')
       expect(memoryIdx).toBeGreaterThan(prompt.indexOf('【硬约束】'))
@@ -972,7 +972,8 @@ describe('working style enters the CLI planner prompt after the hard constraints
         buildConversationContext(store, projectId, { recent: 'none' })
       )
       const memoryBlock = renderMemoryPromptSection(
-        selectMemoryForPrompt(store.listProjectMemory(projectId))
+        selectMemoryForPrompt(store.listProjectMemory(projectId)),
+        { store }
       )
       expect(prompt).toContain(memoryBlock)
       expect(chatText).toContain(memoryBlock)

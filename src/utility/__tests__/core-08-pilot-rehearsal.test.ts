@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { genericTextPackageExecution } from '../../shared/execution'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
-import { confirmPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { createBotRuntime } from '../bot/runtime'
+import { confirmPlan } from '../coordinator/planner'
 import { applyMigrations } from '../db/schema'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
@@ -134,35 +135,49 @@ describe('CORE-08 isolated rehearsal (synthetic observations and release receipt
       applyMigrations(store.db)
       expect(store.getProjectMemory(cited.id)?.approvedContentHash).toBe(cited.approvedContentHash)
 
-      const draftNext = (memoryId: string, requireLearning = false) => previewPlanWithRuntime(
-        store, [], saas.project.id, '上次效果一般，这次试试产品演示内容。',
-        requireLearning ? { learningRequired: true } : undefined, dataDir, async (request) => {
-          const approvedIndex = request.prompt.split('\n').find((line) => line.startsWith('可引用的已批准经验：'))
-          expect(approvedIndex).not.toContain(retailMemory.id)
-          if (store.getProjectMemory(cited.id)?.approvedContentHash) expect(request.prompt).toContain(cited.id)
-          return {
-            data: request.zodSchema.parse({
-              summary: '增加实际使用流程演示',
-              learning: {
-                evidenceRefs: [memoryId],
-                hypotheses: ['加入实际使用步骤可以改善点击量。'],
-                verificationPlan: '保持观测窗一致，比较两轮已登记内容的点击量。'
-              },
-              items: [{
-                key: 'followup', title: '导览步骤对照', description: '按首轮口径比较链接点击',
-                deliverable: '两轮点击量记录', taskType: 'general', agentRole: 'creative',
-                accountTrackId: saas.account.id, skuId: null, skills: [], estimatedCostUsd: 0,
-                requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
-                execution: { mode: 'agent', executorId: 'generic_agent', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'brief', kind: 'document', required: true, acceptanceCriteria: [] }] }
-              }]
-            }),
-            rawOutput: '', durationMs: 1, modelUsed: 'fixture-planner'
+      const draftNext = async (memoryId: string, requireLearning = false) => {
+        const bot = createBotRuntime({
+          store,
+          guardrails: new GuardrailEngine(store, getToolSpec),
+          dataDir,
+          getSkills: () => [],
+          cliRunnerOverride: async (request) => {
+            if (requireLearning) {
+              expect(request.prompt).toContain('当前明确要求制定经验驱动的计划')
+              expect(request.prompt).toContain('learning 不得为空')
+            }
+            const approvedIndex = request.prompt.split('\n').find((line) => line.startsWith('可引用的已批准经验：'))
+            expect(approvedIndex).not.toContain(retailMemory.id)
+            if (store.getProjectMemory(cited.id)?.approvedContentHash) expect(request.prompt).toContain(cited.id)
+            return {
+              data: request.zodSchema.parse({
+                summary: '增加实际使用流程演示',
+                learning: {
+                  evidenceRefs: [memoryId],
+                  hypotheses: ['加入实际使用步骤可以改善点击量。'],
+                  verificationPlan: '保持观测窗一致，比较两轮已登记内容的点击量。'
+                },
+                items: [{
+                  key: 'followup', title: '导览步骤对照', description: '按首轮口径比较链接点击',
+                  deliverable: '两轮点击量记录', taskType: 'general', agentRole: 'creative',
+                  accountTrackId: saas.account.id, skuId: null, skills: [], estimatedCostUsd: 0,
+                  requiresHumanConfirm: false, humanConfirmNote: null, dependsOnKey: null,
+                  execution: { mode: 'agent', executorId: 'generic_agent', runtimeId: null, inputArtifactIds: [], expectedOutputs: [{ key: 'brief', kind: 'document', required: true, acceptanceCriteria: [] }] }
+                }]
+              }),
+              rawOutput: '', durationMs: 1, modelUsed: 'fixture-planner'
+            }
           }
-        }
-      )
+        })
+        // FIX-04.2: 显式生产入口强制 learningRequired=true；普通目标也走 Bot 默认 planner。
+        return requireLearning
+          ? bot.planFromConfirmedRetrospectives(saas.project.id, '上次效果一般，这次试试产品演示内容。')
+          : bot.planGoal(saas.project.id, '上次效果一般，这次试试产品演示内容。')
+      }
       await expect(draftNext(retailMemory.id)).rejects.toThrow(/本次未提供/)
       const stale = await draftNext(cited.id)
       const current = await draftNext(cited.id, true)
+      expect(current.scope.learningRequired).toBe(true)
       expect(current.learning).toMatchObject({
         evidence: [{ memoryId: cited.id, retrospectiveId: saasRetro.id, contentHash: cited.approvedContentHash }],
         hypotheses: [expect.stringContaining('改善点击量')],

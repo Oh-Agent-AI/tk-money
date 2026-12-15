@@ -205,7 +205,7 @@ describe('项目记忆进提示词（spec 6.2）', () => {
     const text = renderContextAsText(ctx)
     expect(text).toContain('【CEO 交代和复盘确认的事】')
     expect(text).toContain('- （CEO 交代，2026-12-08）这个客户不要用 AI 口播')
-    expect(text).toContain('- （复盘经验，2026-12-12）起号期先做内容不发广告')
+    expect(text).toContain('- （复盘记忆（待确认），2026-12-12）起号期先做内容不发广告')
     // 后续回合（不带最近对话）同样带记忆
     const noneCtx = buildConversationContext(store, projectId, { recent: 'none' })
     expect(renderContextAsText(noneCtx)).toContain('【CEO 交代和复盘确认的事】')
@@ -219,7 +219,7 @@ describe('项目记忆进提示词（spec 6.2）', () => {
     const rendered = ctx.memory.filter((entry) => entry.inPrompt)
     expect(rendered).toHaveLength(30)
     const text = renderContextAsText(ctx)
-    expect(text.split('- （复盘经验').length - 1).toBe(30)
+    expect(text.split('- （复盘记忆（待确认）').length - 1).toBe(30)
   })
 
   it('遵守 2000 字上限：条数没到 30 也停，超出的旧条目不带', () => {

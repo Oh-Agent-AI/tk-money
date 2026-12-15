@@ -4,13 +4,16 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
@@ -70,6 +73,59 @@ export interface BuiltCliInvocation {
 
 export const DEFAULT_TIMEOUT_MS = 180_000
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+export const STRUCTURED_CLI_RAW_OUTPUT_LIMIT = 12_000
+
+/**
+ * Strengthened host-tool isolation flags for Codex. Feature names are checked
+ * against the actual CLI (`features list`/`debug prompt-input`); a version that
+ * does not recognize a flag fails the preflight probe closed.
+ */
+export const CODEX_HOST_TOOLS_DISABLED_FEATURES = [
+  'shell_tool',
+  'unified_exec',
+  'unified_exec_tty',
+  'apps',
+  'plugins',
+  'hooks',
+  'multi_agent',
+  'multi_agent_v2',
+  'browser_use',
+  'in_app_browser',
+  'image_generation',
+  'view_image',
+  'computer_use',
+  'browser_use_external',
+  'browser_use_full_cdp_access',
+  'code_mode_host',
+  'code_mode_host_output_truncation',
+  'code_mode_interrupt',
+  'incremental_tools',
+  'incremental_tools_legacy',
+  'incremental_tools_legacy_gcp',
+  'tool_suggest',
+  'skill_catalog_deltas',
+  'js_repl',
+  'js_repl_tools_only'
+] as const
+
+export const CODEX_HOST_TOOL_CONFIG_ARGS = [
+  '-c', 'web_search="disabled"',
+  '-c', 'approval_policy="never"',
+  '-c', 'mcp_servers={}'
+] as const
+
+export const CODEX_HOST_TOOL_EXEC_ARGS = [
+  '--ignore-user-config',
+  '--ignore-rules',
+  '--ephemeral',
+  ...CODEX_HOST_TOOLS_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
+  ...CODEX_HOST_TOOL_CONFIG_ARGS
+] as const
+
+export const CODEX_HOST_TOOL_PROBE_ARGS = [
+  ...CODEX_HOST_TOOLS_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
+  ...CODEX_HOST_TOOL_CONFIG_ARGS
+] as const
 
 // ==================== 最近一次真实调用登记（C2） ====================
 //
@@ -147,15 +203,7 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         '--skip-git-repo-check',
         '--sandbox',
         'read-only',
-        ...(opts.hostToolsOnly ? [
-          '--ignore-user-config', '--ignore-rules', '--ephemeral',
-          '--disable', 'shell_tool', '--disable', 'unified_exec',
-          '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks',
-          '--disable', 'multi_agent', '--disable', 'multi_agent_v2',
-          '--disable', 'browser_use', '--disable', 'in_app_browser',
-          '--disable', 'image_generation', '--disable', 'view_image',
-          '-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'mcp_servers={}'
-        ] : []),
+        ...(opts.hostToolsOnly ? CODEX_HOST_TOOL_EXEC_ARGS : []),
         '-C',
         opts.workDir,
         '--output-schema',
@@ -356,6 +404,71 @@ function extractBalancedJsonSlices(text: string): string[] {
 /** 从模型输出里提取 JSON 值；bot/turn.ts 的会话回合复用同一套约定（导出共用，行为不变） */
 export class StructuredCliJsonError extends Error {}
 
+export interface StructuredCliErrorDiagnostics {
+  rawOutput: string
+  rawOutputTruncated: boolean
+  issues: unknown[]
+}
+
+/**
+ * Attach bounded raw output and structured issues directly to the original
+ * error object (normally a ZodError or StructuredCliJsonError). Planner reads
+ * error.rawOutput / error.issues without depending on a wrapper class.
+ */
+export function attachStructuredCliDiagnostics<T extends Error>(
+  error: T,
+  rawOutput: string,
+  issues?: unknown
+): T & StructuredCliErrorDiagnostics {
+  const truncated = rawOutput.length > STRUCTURED_CLI_RAW_OUTPUT_LIMIT
+  const bounded = truncated ? rawOutput.slice(0, STRUCTURED_CLI_RAW_OUTPUT_LIMIT) : rawOutput
+  try {
+    Object.defineProperty(error, 'rawOutput', {
+      value: bounded,
+      writable: true,
+      configurable: true,
+      enumerable: true
+    })
+    Object.defineProperty(error, 'rawOutputTruncated', {
+      value: truncated,
+      writable: true,
+      configurable: true,
+      enumerable: true
+    })
+    const existingIssues = (error as { issues?: unknown }).issues
+    const nextIssues = issues !== undefined
+      ? issues
+      : Array.isArray(existingIssues)
+        ? existingIssues
+        : [{
+            code: 'invalid_json',
+            path: [],
+            message: error.message
+          }]
+    Object.defineProperty(error, 'issues', {
+      value: nextIssues,
+      writable: true,
+      configurable: true,
+      enumerable: true
+    })
+  } catch {
+    // Error objects from other realms may be non-extensible; preserve the original error.
+  }
+  return error as T & StructuredCliErrorDiagnostics
+}
+
+export class WorkspaceToolIsolationError extends Error {
+  readonly code: string
+  readonly toolNames: string[]
+
+  constructor(code: string, message: string, toolNames: string[] = []) {
+    super(message)
+    this.name = 'WorkspaceToolIsolationError'
+    this.code = code
+    this.toolNames = toolNames
+  }
+}
+
 export function extractJsonValue(rawText: string): unknown {
   const trimmed = rawText.trim()
   if (!trimmed) {
@@ -412,6 +525,230 @@ export function parseNdjsonObjects(text: string): Record<string, unknown>[] {
     }
   }
   return events
+}
+
+function collectCodexToolNames(value: unknown, names: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectCodexToolNames(item, names)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  const rec = value as Record<string, unknown>
+  if (typeof rec.type === 'string' && typeof rec.name === 'string') {
+    const benign = new Set(['message', 'input_text', 'output_text', 'text', 'refusal'])
+    if (!benign.has(rec.type)) names.add(`${rec.type}:${rec.name}`)
+  }
+  for (const child of Object.values(rec)) collectCodexToolNames(child, names)
+}
+
+/**
+ * Real capability probe: ask the resolved Codex binary to render the actual
+ * model-visible prompt input under the same isolation flags, with an empty
+ * CODEX_HOME to avoid user config. Any model-visible tool definition fails
+ * closed; argv-only assertions are not treated as evidence of isolation.
+ */
+export async function probeCodexWorkspaceToolIsolation(options: {
+  resolved: ResolvedCommand
+  workDir: string
+  timeoutMs?: number
+}): Promise<{ tools: string[]; rawOutput: string }> {
+  mkdirSync(options.workDir, { recursive: true })
+  const hostDir = join(options.workDir, '.host')
+  mkdirSync(hostDir, { recursive: true, mode: 0o700 })
+  const probeHome = join(hostDir, 'codex-probe-home')
+  mkdirSync(probeHome, { recursive: true, mode: 0o700 })
+  const args = [
+    ...(options.resolved.prefixArgs ?? []),
+    'debug',
+    'prompt-input',
+    ...CODEX_HOST_TOOL_PROBE_ARGS,
+    'workspace tool isolation probe'
+  ]
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(options.resolved.env ?? {}),
+    CODEX_HOME: probeHome
+  }
+  if (process.versions.electron && options.resolved.executable === process.execPath) {
+    env.ELECTRON_RUN_AS_NODE = '1'
+  }
+  const timeoutMs = Math.max(1_000, Math.min(options.timeoutMs ?? 15_000, 30_000))
+  return new Promise((resolveProbe, rejectProbe) => {
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let timedOut = false
+    const child = spawn(options.resolved.executable, args, {
+      cwd: options.workDir,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env
+    })
+    const cleanup = () => clearTimeout(timer)
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectProbe(error)
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (child.pid) killProcessTree(child.pid)
+      else {
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+      }
+      fail(new WorkspaceToolIsolationError(
+        'WORKSPACE_TOOL_ISOLATION_UNVERIFIED',
+        `Codex 工具隔离探测超时（${timeoutMs}ms）；请升级/修复 Codex 或改用推理模式`
+      ))
+    }, timeoutMs)
+    timer.unref()
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      if (stdout.length < 8 * 1024 * 1024) stdout += chunk.toString()
+    })
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 256 * 1024) stderr += chunk.toString()
+    })
+    child.on('error', (error) => fail(new WorkspaceToolIsolationError(
+      'WORKSPACE_TOOL_ISOLATION_UNVERIFIED',
+      `无法执行 Codex 工具隔离探测：${error.message}`
+    )))
+    child.on('close', (code) => {
+      if (settled) return
+      if (timedOut) return
+      if (code !== 0) {
+        fail(new WorkspaceToolIsolationError(
+          'WORKSPACE_TOOL_ISOLATION_UNVERIFIED',
+          `Codex 工具隔离探测失败（exit=${code ?? 'null'}）：${(stderr || stdout).trim().slice(-600)}`
+        ))
+        return
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(stdout)
+      } catch {
+        const first = stdout.indexOf('[')
+        const last = stdout.lastIndexOf(']')
+        if (first >= 0 && last > first) {
+          try {
+            parsed = JSON.parse(stdout.slice(first, last + 1))
+          } catch {
+            parsed = undefined
+          }
+        }
+      }
+      if (parsed === undefined) {
+        fail(new WorkspaceToolIsolationError(
+          'WORKSPACE_TOOL_ISOLATION_UNVERIFIED',
+          'Codex 工具隔离探测未返回可解析的 prompt-input 工具清单'
+        ))
+        return
+      }
+      const names = new Set<string>()
+      collectCodexToolNames(parsed, names)
+      settled = true
+      cleanup()
+      resolveProbe({ tools: [...names].sort(), rawOutput: stdout })
+    })
+  })
+}
+
+/**
+ * Planning/confirmation friendly wrapper around the real prompt-input probe.
+ * No model call or auth is needed; any unsupported flag, missing CLI, probe
+ * failure, or remaining model-visible tool returns ok:false with remediation.
+ */
+export async function checkCodexWorkspaceIsolation(options: {
+  commandOverride?: ResolvedCommand
+  workDir?: string
+  timeoutMs?: number
+} = {}): Promise<{ ok: boolean; tools: string[]; reason: string | null }> {
+  let resolved = options.commandOverride
+  if (!resolved) {
+    const raw = resolveCliCommand('cli_codex')
+    if (!raw) {
+      return { ok: false, tools: [], reason: '未检测到 Codex CLI；请安装/修复 Codex，或改用推理模式。' }
+    }
+    resolved = (await toSpawnableCommand(raw)) ?? undefined
+    if (!resolved) {
+      return { ok: false, tools: [], reason: '无法解析 Codex CLI 可执行文件；请检查安装或改用推理模式。' }
+    }
+  }
+  let workDir = options.workDir
+  let temporary = false
+  if (!workDir) {
+    workDir = mkdtempSync(join(tmpdir(), 'tk-money-codex-isolation-'))
+    temporary = true
+  }
+  try {
+    const probe = await probeCodexWorkspaceToolIsolation({
+      resolved,
+      workDir,
+      timeoutMs: options.timeoutMs
+    })
+    if (probe.tools.length > 0) {
+      return {
+        ok: false,
+        tools: probe.tools,
+        reason: `Codex 仍暴露未授权的原生工具：${probe.tools.join('、')}。请升级 Codex、移除自定义工具/配置，或改用推理模式。`
+      }
+    }
+    return { ok: true, tools: [], reason: null }
+  } catch (error) {
+    return {
+      ok: false,
+      tools: [],
+      reason: `${error instanceof Error ? error.message : String(error)}。请升级/修复 Codex，或改用推理模式。`
+    }
+  } finally {
+    if (temporary) {
+      try {
+        rmSync(workDir, { recursive: true, force: true })
+      } catch {
+        // Temporary probe dir cleanup is best effort.
+      }
+    }
+  }
+}
+
+const CODEX_BENIGN_ITEM_TYPES = new Set([
+  'agent_message',
+  'reasoning',
+  'todo_list',
+  'error',
+  'plan'
+])
+
+function codexUnauthorizedToolEvent(ev: Record<string, unknown>): string | null {
+  const eventType = typeof ev.type === 'string' ? ev.type : ''
+  if (eventType === 'item.started' || eventType === 'item.updated' || eventType === 'item.completed') {
+    const item = asRecord(ev.item)
+    const itemType = item && typeof item.type === 'string' ? item.type : 'unknown'
+    if (CODEX_BENIGN_ITEM_TYPES.has(itemType)) return null
+    const name = item && typeof item.name === 'string' ? item.name : item && typeof item.tool_name === 'string' ? item.tool_name : ''
+    return name ? `${itemType}:${name}` : itemType
+  }
+  if (eventType === 'response_item') {
+    const payload = asRecord(ev.payload)
+    const payloadType = payload && typeof payload.type === 'string' ? payload.type : 'unknown'
+    if (CODEX_BENIGN_ITEM_TYPES.has(payloadType) || payloadType === 'message') return null
+    const name = payload && typeof payload.name === 'string' ? payload.name : ''
+    return name ? `${payloadType}:${name}` : payloadType
+  }
+  if (eventType === 'function_call' || eventType === 'custom_tool_call' ||
+      eventType === 'local_shell_call' || eventType === 'tool_call' ||
+      eventType === 'tool_result' || eventType === 'command_execution' ||
+      eventType === 'mcp_tool_call' || eventType === 'web_search' ||
+      eventType === 'computer_use' || eventType === 'browser_use' ||
+      eventType === 'file_change') {
+    return eventType
+  }
+  return null
 }
 
 function unwrapMaybeJson(value: unknown): unknown {
@@ -803,8 +1140,29 @@ async function executeStructuredCli<T>(
   mkdirSync(req.workDir, { recursive: true })
   mkdirSync(dirname(req.logPath), { recursive: true })
 
-  const schemaFilePath = join(req.workDir, 'schema.json')
-  const outputFilePath = join(req.workDir, 'output.json')
+  if (req.runtimeId === 'cli_codex' && req.hostToolsOnly) {
+    // Capability probe runs BEFORE any user prompt reaches the model. The
+    // probe renders Codex's actual model-visible tools under the same feature
+    // flags in an isolated CODEX_HOME; any remaining native tool fails closed.
+    const probe = await probeCodexWorkspaceToolIsolation({
+      resolved,
+      workDir: req.workDir,
+      timeoutMs: 15_000
+    })
+    if (probe.tools.length > 0) {
+      throw new WorkspaceToolIsolationError(
+        'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
+        `Codex 仍暴露未授权的原生工具：${probe.tools.join('、')}。已阻断本次工作区运行；请升级 Codex、移除自定义工具/配置，或改用推理模式。`,
+        probe.tools
+      )
+    }
+  }
+
+  // Host-owned files never share the delivery-key namespace.
+  const hostDir = join(req.workDir, '.host')
+  mkdirSync(hostDir, { recursive: true, mode: 0o700 })
+  const schemaFilePath = join(hostDir, 'schema.json')
+  const outputFilePath = join(hostDir, 'output.json')
   const schemaJsonCompact = JSON.stringify(req.jsonSchema)
 
   writeFileSync(schemaFilePath, JSON.stringify(req.jsonSchema, null, 2), 'utf-8')
@@ -838,8 +1196,16 @@ async function executeStructuredCli<T>(
         logPath: req.logPath,
         signal: req.signal
       })
-      const payload = extractJsonValue(dsh.text)
-      const validated = req.zodSchema.parse(payload)
+      let validated: T
+      try {
+        const payload = extractJsonValue(dsh.text)
+        validated = req.zodSchema.parse(payload)
+      } catch (err) {
+        if (err instanceof Error) {
+          attachStructuredCliDiagnostics(err, dsh.rawOutput || dsh.text)
+        }
+        throw err
+      }
       safeAppendLog(
         req.logPath,
         `\n[${new Date().toISOString()}] [done] runtime=cli_dsh transport=acp durationMs=${dsh.durationMs} chars=${dsh.text.length}\n`
@@ -906,6 +1272,9 @@ async function executeStructuredCli<T>(
     let timedOut = false
     let settled = false
     let killFallbackTimer: NodeJS.Timeout | null = null
+    let violationError: Error | null = null
+    let codexEventLineBuffer = ''
+    const monitorCodexTools = req.runtimeId === 'cli_codex' && req.hostToolsOnly === true
 
     const child = spawn(invocation.executable, invocation.args, {
       cwd: req.workDir,
@@ -958,6 +1327,32 @@ async function executeStructuredCli<T>(
       }
     }
 
+    const inspectCodexEventLine = (rawLine: string) => {
+      if (!monitorCodexTools || violationError) return
+      const line = rawLine.trim()
+      if (!line.startsWith('{')) return
+      let event: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(line)
+        event = asRecord(parsed) ?? {}
+      } catch {
+        return
+      }
+      if (Object.keys(event).length === 0) return
+      const unauthorized = codexUnauthorizedToolEvent(event)
+      if (!unauthorized) return
+      violationError = new WorkspaceToolIsolationError(
+        'WORKSPACE_NATIVE_TOOL_BLOCKED',
+        `检测到未授权的 Codex 原生工具事件：${unauthorized}。已终止本次运行，不登记任何产物。`,
+        [unauthorized]
+      )
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [tool-isolation-blocked] ${unauthorized}\n`
+      )
+      triggerKillWithFallback(violationError)
+    }
+
     const onAbort = () => {
       if (aborted || settled) return
       aborted = true
@@ -1001,6 +1396,16 @@ async function executeStructuredCli<T>(
         stdoutBuf += text
       }
       safeAppendLog(req.logPath, text)
+      if (monitorCodexTools && !violationError) {
+        codexEventLineBuffer += text
+        let newline = codexEventLineBuffer.indexOf('\n')
+        while (newline >= 0 && !violationError) {
+          const line = codexEventLineBuffer.slice(0, newline)
+          codexEventLineBuffer = codexEventLineBuffer.slice(newline + 1)
+          inspectCodexEventLine(line)
+          newline = codexEventLineBuffer.indexOf('\n')
+        }
+      }
     })
 
     child.stderr.on('data', (chunk: Buffer | string) => {
@@ -1019,8 +1424,16 @@ async function executeStructuredCli<T>(
     })
 
     child.on('close', (code, sig) => {
+      if (monitorCodexTools && !violationError && codexEventLineBuffer.trim()) {
+        inspectCodexEventLine(codexEventLineBuffer)
+        codexEventLineBuffer = ''
+      }
       if (aborted) {
         settleReject(createAbortError(`CLI run for ${req.runtimeId} cancelled`))
+        return
+      }
+      if (violationError) {
+        settleReject(violationError)
         return
       }
       if (timedOut) {
@@ -1058,6 +1471,22 @@ async function executeStructuredCli<T>(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [parse-error] ${msg}\n`)
+    if (err instanceof Error && err instanceof StructuredCliJsonError) {
+      let rawForError = stdout
+      if (invocation.outputFilePath && existsSync(invocation.outputFilePath)) {
+        try {
+          const fileContent = readFileSync(invocation.outputFilePath, 'utf-8').trim()
+          if (fileContent) rawForError = fileContent
+        } catch {
+          // fall back to stdout
+        }
+      }
+      attachStructuredCliDiagnostics(err, rawForError, [{
+        code: 'invalid_json',
+        path: [],
+        message: msg
+      }])
+    }
     throw err
   }
 
@@ -1067,6 +1496,16 @@ async function executeStructuredCli<T>(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [schema-error] ${msg}\n`)
+    if (err instanceof Error) {
+      const existingIssues = (err as { issues?: unknown }).issues
+      attachStructuredCliDiagnostics(
+        err,
+        extracted.rawOutput,
+        Array.isArray(existingIssues)
+          ? existingIssues
+          : [{ code: 'invalid_schema', path: [], message: msg }]
+      )
+    }
     throw err
   }
 

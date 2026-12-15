@@ -129,6 +129,10 @@ export interface TaskExecution {
   /** When specified, execution requires this provider in the current role binding. */
   runtimeId?: RuntimeProviderId
   runtimeMode?: 'inference' | 'workspace'
+  /** Optional workspace tool budget, validated by the host contract. */
+  maxToolTurns?: number
+  maxActionsPerTurn?: number
+  maxActionsPerRun?: number
   skillIds: string[]
   inputArtifactIds: string[]
   expectedOutputs: OutputSpec[]
@@ -694,6 +698,12 @@ export interface PromptReferenceTrace {
   contentHash?: string
   sentHash?: string
   sentChars?: number
+  /** Whether the input was sent, actually read, indexed or omitted. */
+  delivery?: 'sent' | 'read' | 'indexed' | 'omitted'
+  byteLength?: number
+  readRanges?: Array<{ offset: number; size: number; sha256: string; chunkSha256: string }>
+  readBytes?: number
+  readComplete?: boolean
 }
 
 export interface AgentRun {
@@ -990,10 +1000,61 @@ export interface Approval {
 
 export type ActualCostCategory = 'production' | 'advertising' | 'human_time' | 'income'
 
+export type ProductionReservationStatus = 'reserved' | 'settled' | 'released' | 'expired'
+
+export interface ProductionReservationReceipt {
+  id: string
+  amountUsd: number | null
+  amount: number | null
+  currency: string | null
+  evidenceRef: string | null
+  occurredAt: string
+  createdAt: string
+}
+
+export interface ProductionReservation {
+  id: string
+  projectId: string
+  taskId: string | null
+  runId: string | null
+  accountTrackId: string | null
+  skuId: string | null
+  toolName: string
+  provider: string
+  operationKey: string
+  maxUsd: number
+  estimateUsd: number | null
+  capEvidenceRef: string
+  receiptId: string | null
+  status: ProductionReservationStatus
+  expiresAt: string
+  resolvedAt: string | null
+  releaseReason: string | null
+  createdAt: string
+  updatedAt: string
+  /** 已绑定 receipt 的金额摘要（待对账时 amountUsd 为空） */
+  receipt: ProductionReservationReceipt | null
+}
+
+export interface ProductionReservationFilter {
+  status?: ProductionReservationStatus | ProductionReservationStatus[]
+  accountTrackId?: string | null
+  skuId?: string | null
+  taskId?: string | null
+  runId?: string | null
+  scope?: {
+    accountTrackId?: string | null
+    skuId?: string | null
+  }
+}
+
 export interface ActualCostInput {
   projectId: string
   taskId?: string
   runId?: string
+  /** 可选的归属校验；带 reservationId 时必须与预占维度一致，否则拒绝 */
+  accountTrackId?: string
+  skuId?: string
   provider: string
   model?: string
   category: ActualCostCategory
@@ -1152,6 +1213,12 @@ export interface GuardrailDecision {
   approvalKind?: ApprovalKind
   reason: string
   budgetUtilizationPct?: number
+  reservationId?: string
+  reservationStatus?: ProductionReservationStatus
+  /** 同一 (project, provider, operationKey) 的幂等命中 */
+  reservationReused?: boolean
+  /** 同一业务键参数不一致时的结构化冲突 */
+  reservationConflict?: boolean
 }
 
 export interface BrowserBounds {
@@ -1526,6 +1593,11 @@ export interface ProjectMemoryAddInput {
 export interface ProjectMemoryUpdateInput {
   id: string
   content: string
+}
+
+export interface ProjectMemoryReconfirmInput {
+  id: string
+  note: string
 }
 
 /** 「目标」面板一次取齐的数据 */

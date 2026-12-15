@@ -32,6 +32,9 @@ import type {
   KrEvaluationKind,
   MetricSnapshot,
   Objective,
+  ProductionReservation,
+  ProductionReservationFilter,
+  ProductionReservationStatus,
   Project,
   ProjectMemoryEntry,
   PublishRecord,
@@ -69,11 +72,13 @@ import {
   getProjectMemory,
   listKeyResults,
   listProjectMemory,
+  reconfirmProjectMemoryContent,
   updateKeyResultRow,
   updateProjectMemoryContent,
   type CreateKeyResultInput,
   type CreateObjectiveInput,
   type CreateProjectMemoryInput,
+  type ReconfirmProjectMemoryOptions,
   type UpdateKeyResultPatch
 } from './okr'
 import {
@@ -200,6 +205,14 @@ import {
   savePlanConfirmation
 } from './analytics'
 import { seedDemoProjectIfEmpty } from './demo-seed'
+import {
+  getProductionReservation,
+  listProductionReservations,
+  pendingProductionUsd,
+  releaseReservation,
+  settleReservation,
+  type ProductionReservationWindow
+} from './actual-costs'
 
 export { computeCopyHash } from './store-shared'
 export type {
@@ -220,6 +233,7 @@ export type {
   CreateKeyResultInput,
   CreateObjectiveInput,
   CreateProjectMemoryInput,
+  ReconfirmProjectMemoryOptions,
   UpdateKeyResultPatch
 } from './okr'
 export type { CreateKrEvaluationInput, CreateRetrospectiveInput } from './okr-reviews'
@@ -591,6 +605,38 @@ export class AdeStore {
     return getMonthlySpend(this, scope)
   }
 
+  /** 活跃 reserved 预占占用，可按 UTC 日/月窗口与 project/account/SKU 维度过滤 */
+  pendingProductionUsd(
+    scope: { projectId: string; accountTrackId?: string | null; skuId?: string | null },
+    window?: ProductionReservationWindow
+  ): number {
+    return pendingProductionUsd(this, scope, window)
+  }
+
+  listProductionReservations(
+    projectId: string,
+    filter: ProductionReservationStatus | ProductionReservationFilter = {}
+  ): ProductionReservation[] {
+    return listProductionReservations(this, projectId, filter)
+  }
+
+  getProductionReservation(reservationId: string): ProductionReservation | null {
+    return getProductionReservation(this, reservationId)
+  }
+
+  releaseReservation(reservationId: string, reason: string, actor = 'user'): ProductionReservation {
+    return releaseReservation(this, reservationId, reason, actor)
+  }
+
+  settleReservation(
+    reservationId: string,
+    input: { amountUsd: number; reason: string; actor?: string } | number,
+    positionalReason?: string,
+    positionalActor?: string
+  ): ProductionReservation {
+    return settleReservation(this, reservationId, input, positionalReason, positionalActor)
+  }
+
   getDailyPublishCount(accountTrackId: string): number {
     return getDailyPublishCount(this, accountTrackId)
   }
@@ -739,6 +785,10 @@ export class AdeStore {
 
   updateProjectMemoryContent(id: string, content: string): ProjectMemoryEntry {
     return updateProjectMemoryContent(this, id, content)
+  }
+
+  reconfirmProjectMemoryContent(id: string, options: ReconfirmProjectMemoryOptions): ProjectMemoryEntry {
+    return reconfirmProjectMemoryContent(this, id, options)
   }
 
   deleteProjectMemory(id: string): ProjectMemoryEntry | null {

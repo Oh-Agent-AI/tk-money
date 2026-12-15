@@ -1,5 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import type { ActualCostCategory, CostEntry, Project } from '@shared/contracts'
+import type {
+  ActualCostCategory,
+  CostEntry,
+  ProductionReservation,
+  ProductionReservationStatus,
+  Project
+} from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 
 const categoryLabels: Record<ActualCostCategory, string> = {
@@ -9,11 +15,20 @@ const categoryLabels: Record<ActualCostCategory, string> = {
   income: '收入'
 }
 
+const reservationStatusLabels: Record<ProductionReservationStatus, string> = {
+  reserved: '已预占/执行中',
+  settled: '已结算',
+  released: '已释放（未扣费）',
+  expired: '已过期（待对账）'
+}
+
 const field = 'block w-full rounded border border-border bg-input px-2 py-1.5 text-xs text-foreground'
 const button = 'rounded border border-border px-3 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50'
 
 export function ProjectCostPanel({ project }: { project: Project }) {
   const [rows, setRows] = useState<CostEntry[]>([])
+  const [reservations, setReservations] = useState<ProductionReservation[]>([])
+  const [reservationAction, setReservationAction] = useState('')
   const [category, setCategory] = useState<ActualCostCategory>('production')
   const [taskId, setTaskId] = useState('')
   const [busy, setBusy] = useState(false)
@@ -25,12 +40,79 @@ export function ProjectCostPanel({ project }: { project: Project }) {
 
   useEffect(() => {
     let current = true
-    window.ade.projects.listCosts(id).then(
-      (entries) => { if (current) setRows(entries) },
+    Promise.all([window.ade.projects.listCosts(id), window.ade.projects.listReservations(id)]).then(
+      ([entries, reservationRows]) => {
+        if (!current) return
+        setRows(entries)
+        setReservations(reservationRows)
+      },
       (error: unknown) => { if (current) setMessage(error instanceof Error ? error.message : String(error)) }
     )
     return () => { current = false }
   }, [id])
+
+  async function refreshCostData(): Promise<void> {
+    const [entries, reservationRows] = await Promise.all([
+      window.ade.projects.listCosts(id),
+      window.ade.projects.listReservations(id)
+    ])
+    setRows(entries)
+    setReservations(reservationRows)
+  }
+
+  async function submitRelease(
+    event: FormEvent<HTMLFormElement>,
+    reservation: ProductionReservation
+  ): Promise<void> {
+    event.preventDefault()
+    const reason = String(new FormData(event.currentTarget).get('reason') ?? '').trim()
+    if (!reason) {
+      setMessage('释放预占必须填写原因')
+      return
+    }
+    setBusy(true)
+    setMessage('')
+    try {
+      await window.ade.projects.releaseReservation(reservation.id, reason)
+      await refreshCostData()
+      setReservationAction('')
+      setMessage('已释放预占，对应活跃预算占用已恢复')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submitSettle(
+    event: FormEvent<HTMLFormElement>,
+    reservation: ProductionReservation
+  ): Promise<void> {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const amountUsd = Number(String(data.get('amount') ?? ''))
+    const reason = String(data.get('reason') ?? '').trim()
+    if (!Number.isFinite(amountUsd) || amountUsd < 0) {
+      setMessage('人工结算金额必须是非负的 USD 金额')
+      return
+    }
+    if (!reason) {
+      setMessage('人工结算必须填写原因')
+      return
+    }
+    setBusy(true)
+    setMessage('')
+    try {
+      await window.ade.projects.settleReservation(reservation.id, amountUsd, reason)
+      await refreshCostData()
+      setReservationAction('')
+      setMessage('已按确认的实际 USD 金额结算')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (taskId) void loadTaskRuns(taskId)
@@ -75,7 +157,7 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         occurredAt: new Date(value('occurred')).toISOString(),
         evidenceRef: value('evidence'), reservationId: value('reservation') || undefined, reason: value('reason') || undefined
       })
-      setRows(await window.ade.projects.listCosts(id))
+      await refreshCostData()
       form.reset()
       setMessage('已保存凭证')
     } catch (error) {
@@ -84,6 +166,11 @@ export function ProjectCostPanel({ project }: { project: Project }) {
       setBusy(false)
     }
   }
+
+  const activeReservations = reservations.filter((reservation) => reservation.status === 'reserved')
+  const pendingReconciliation = reservations.filter(
+    (reservation) => reservation.receipt != null && reservation.receipt.amountUsd == null
+  )
 
   return (
     <section className="rounded-xl border border-border bg-card p-4 space-y-3 text-xs">
@@ -145,6 +232,91 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         </form>
       </details>
       {message && <p role="status" className="break-words">{message}</p>}
+      <details open={activeReservations.length > 0 || pendingReconciliation.length > 0}>
+        <summary className="cursor-pointer">
+          生产费用预占与待对账（共 {reservations.length} 条 · 活跃预占 {activeReservations.length} · 待对账 {pendingReconciliation.length}）
+        </summary>
+        {reservations.length === 0 ? <p className="mt-2 text-fg-subtle">暂无生产费用预占记录</p> : (
+          <ul className="mt-2 space-y-2">
+            {reservations.map((reservation) => (
+              <li key={reservation.id} className="border-t border-border pt-2">
+                <p>
+                  {reservationStatusLabels[reservation.status]} · {reservation.provider} · 上限 $
+                  {reservation.maxUsd}
+                  {reservation.estimateUsd != null ? ` · 预估 $${reservation.estimateUsd}` : ''}
+                </p>
+                <p className="break-all text-fg-subtle">预占 {reservation.id} · {reservation.toolName}</p>
+                <p className="break-all text-fg-subtle">业务键 {reservation.operationKey}</p>
+                <p className="break-all text-fg-subtle">
+                  创建 {new Date(reservation.createdAt).toLocaleString()} · 到期 {new Date(reservation.expiresAt).toLocaleString()}
+                  {reservation.resolvedAt ? ` · 处理 ${new Date(reservation.resolvedAt).toLocaleString()}` : ''}
+                </p>
+                {(reservation.taskId || reservation.runId) && (
+                  <p className="break-all text-fg-subtle">
+                    {reservation.taskId ? `任务 ${reservation.taskId}` : ''}
+                    {reservation.runId ? ` · 运行 ${reservation.runId}` : ''}
+                  </p>
+                )}
+                {reservation.releaseReason && (
+                  <p className="break-all text-fg-subtle">原因：{reservation.releaseReason}</p>
+                )}
+                {reservation.receipt && (
+                  <p className="break-all text-fg-subtle">
+                    凭证 {reservation.receipt.evidenceRef ?? reservation.receipt.id} · {
+                      reservation.receipt.amountUsd != null
+                        ? `实际 $${reservation.receipt.amountUsd} USD`
+                        : reservation.receipt.amount != null
+                          ? `${reservation.receipt.amount} ${reservation.receipt.currency ?? ''} · 未折算 USD，待对账`
+                          : '金额未知，待对账'
+                    }
+                  </p>
+                )}
+                {reservation.status !== 'settled' && (
+                  <div className="mt-1 space-y-1">
+                    <div className="flex gap-2">
+                      {reservation.status === 'reserved' && (
+                        <button className={button} disabled={busy} onClick={() => setReservationAction(
+                          reservationAction === `release:${reservation.id}` ? '' : `release:${reservation.id}`
+                        )}>
+                          人工核销（释放）
+                        </button>
+                      )}
+                      <button className={button} disabled={busy} onClick={() => setReservationAction(
+                        reservationAction === `settle:${reservation.id}` ? '' : `settle:${reservation.id}`
+                      )}>
+                        人工结算
+                      </button>
+                    </div>
+                    {reservationAction === `release:${reservation.id}` && (
+                      <form onSubmit={(event) => void submitRelease(event, reservation)} className="space-y-1">
+                        <input
+                          className={field} name="reason" required maxLength={500}
+                          placeholder="释放原因（必填；确认未调用或供应商明确未扣费）"
+                        />
+                        <button className={button} disabled={busy}>确认释放</button>
+                      </form>
+                    )}
+                    {reservationAction === `settle:${reservation.id}` && (
+                      <form onSubmit={(event) => void submitSettle(event, reservation)} className="space-y-1">
+                        <input
+                          className={field} name="amount" type="number" min={0} step="any" required
+                          defaultValue={reservation.receipt?.amountUsd ?? reservation.maxUsd}
+                          placeholder="人工确认的实际 USD 金额"
+                        />
+                        <input
+                          className={field} name="reason" required maxLength={500}
+                          placeholder="人工结算原因（必填；按确认金额登记 USD 凭证）"
+                        />
+                        <button className={button} disabled={busy}>确认结算</button>
+                      </form>
+                    )}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </details>
       {rows.length === 0 ? <p className="text-fg-subtle">暂无实际凭证</p> : (
         <details>
           <summary className="cursor-pointer">凭证记录（{rows.length} 条）</summary>

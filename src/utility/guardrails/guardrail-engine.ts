@@ -1,11 +1,55 @@
 import type {
   GuardrailCheckInput,
   GuardrailDecision,
+  ProductionReservationStatus,
   ToolSpec
 } from '../../shared/contracts'
-import { hasUnreconciledProductionCost, pendingProductionUsd } from '../db/actual-costs'
+import {
+  expireStaleReservations,
+  hasUnreconciledProductionCost,
+  pendingProductionUsd
+} from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
-import { newId, nowIso, withTransaction } from '../db/store-shared'
+import { newId, withTransaction } from '../db/store-shared'
+
+export const DEFAULT_PRODUCTION_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000
+
+interface ReservationRecord {
+  id: string
+  project_id: string
+  task_id: string | null
+  run_id: string | null
+  account_track_id: string | null
+  sku_id: string | null
+  tool_name: string
+  provider: string
+  operation_key: string
+  max_usd: number
+  estimate_usd: number | null
+  cap_evidence_ref: string
+  receipt_id: string | null
+  created_at: string
+  status: ProductionReservationStatus
+  expires_at: string
+  updated_at: string
+}
+
+function sameReservationParams(
+  row: ReservationRecord,
+  input: GuardrailCheckInput,
+  provider: string,
+  capEvidenceRef: string,
+  maxUsd: number
+): boolean {
+  return row.task_id === (input.taskId ?? null) &&
+    row.account_track_id === (input.accountTrackId ?? null) &&
+    row.sku_id === (input.skuId ?? null) &&
+    row.tool_name === input.toolName &&
+    row.provider === provider &&
+    row.max_usd === maxUsd &&
+    row.cap_evidence_ref === capEvidenceRef &&
+    (row.estimate_usd ?? null) === (input.estimatedCostUsd ?? null)
+}
 
 export type ToolSpecLookup = (toolName: string) => ToolSpec | undefined
 
@@ -25,16 +69,86 @@ export class GuardrailEngine {
 
   reserveProduction(
     input: GuardrailCheckInput & { productionCharge: NonNullable<GuardrailCheckInput['productionCharge']> },
-    charge: { provider: string; operationKey: string; capEvidenceRef?: string; runId?: string | null }
+    charge: {
+      provider: string
+      operationKey: string
+      capEvidenceRef?: string
+      runId?: string | null
+      /** 可配置 TTL，默认 24 小时 */
+      ttlMs?: number
+    }
   ): GuardrailDecision & { reservationId?: string } {
     return withTransaction(this.store, () => {
-      const decision = this.check(input)
+      // 先把过期的 reserved 落下，避免过期预占阻止同一业务键重新预占。
+      expireStaleReservations(this.store)
       const maxUsd = input.productionCharge.maxUsd
-      if (!decision.allowed || maxUsd == null) return decision
+      if (maxUsd == null || !Number.isFinite(maxUsd) || maxUsd <= 0) {
+        return this.check(input)
+      }
       const provider = charge.provider.trim()
       const operationKey = charge.operationKey.trim()
-      const capEvidenceRef = charge.capEvidenceRef?.trim()
-      if (!provider || !operationKey || !capEvidenceRef) {
+      const capEvidenceRef = charge.capEvidenceRef?.trim() ?? ''
+      if (!provider || !operationKey) {
+        return this.finalize(input, {
+          allowed: false, requiresApproval: false, reason: '费用预占需要供应商、操作标识及可信上限凭证'
+        })
+      }
+
+      const keyRows = this.store.db.prepare(`
+        SELECT * FROM production_cost_reservations
+         WHERE project_id = ? AND provider = ? AND operation_key = ?
+         ORDER BY CASE status WHEN 'reserved' THEN 0 WHEN 'settled' THEN 1 ELSE 2 END,
+                  created_at DESC, rowid DESC
+      `).all(input.projectId, provider, operationKey) as unknown as ReservationRecord[]
+      const active = keyRows.find((row) => row.status === 'reserved' || row.status === 'settled')
+      if (active) {
+        const same = sameReservationParams(active, input, provider, capEvidenceRef, maxUsd)
+        if (!same) {
+          return this.finalize(input, {
+            allowed: false,
+            requiresApproval: false,
+            reason: '该供应商操作已存在不同参数的预占，禁止重复提交（预占冲突）',
+            reservationId: active.id,
+            reservationStatus: active.status,
+            reservationReused: false,
+            reservationConflict: true
+          }, { reservationId: active.id, reservationConflict: true })
+        }
+        if (active.status === 'settled') {
+          return this.finalize(input, {
+            allowed: false,
+            requiresApproval: false,
+            reason: '该供应商操作已结算，禁止重复提交',
+            reservationId: active.id,
+            reservationStatus: 'settled',
+            reservationReused: true
+          }, { reservationId: active.id, reservationReused: true })
+        }
+        // 同一业务键、参数一致：幂等命中，返回同一个 reservationId，不再插入新行。
+        this.store.recordActivity({
+          projectId: input.projectId, taskId: input.taskId ?? null,
+          accountTrackId: input.accountTrackId ?? null, actor: input.agentRole,
+          action: 'cost.reservation_reuse', eventType: 'production_cost_reservation_reused',
+          decision: 'allowed', reason: '同一业务键与参数一致，复用已有活跃预占',
+          metadata: {
+            reservationId: active.id, provider, operationKey, maxUsd,
+            requestedRunId: charge.runId ?? null, reservedRunId: active.run_id,
+            reservationStatus: active.status
+          }
+        })
+        return this.finalize(input, {
+          allowed: true,
+          requiresApproval: false,
+          reason: '该供应商操作已有活跃预占，复用同一预占（不重复计入预算）',
+          reservationId: active.id,
+          reservationStatus: 'reserved',
+          reservationReused: true
+        }, { reservationId: active.id, reservationReused: true })
+      }
+
+      const decision = this.check(input)
+      if (!decision.allowed) return decision
+      if (!capEvidenceRef) {
         return this.finalize(input, {
           allowed: false, requiresApproval: false, reason: '费用预占需要供应商、操作标识及可信上限凭证'
         })
@@ -48,31 +162,46 @@ export class GuardrailEngine {
           allowed: false, requiresApproval: false, reason: '费用预占与当前任务或运行的授权范围不一致'
         })
       }
-      const existing = this.store.db.prepare(`
-        SELECT id FROM production_cost_reservations WHERE project_id = ? AND provider = ? AND operation_key = ?
-      `).get(input.projectId, provider, operationKey)
-      if (existing) {
+      const ttlMs = charge.ttlMs ?? DEFAULT_PRODUCTION_RESERVATION_TTL_MS
+      if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
         return this.finalize(input, {
-          allowed: false, requiresApproval: false, reason: '该供应商操作已预占，禁止重复提交'
-        }, { reservationId: existing.id })
+          allowed: false, requiresApproval: false, reason: '费用预占 TTL 必须是正数毫秒'
+        })
       }
+      const nowMs = Date.now()
+      const createdAt = new Date(nowMs).toISOString()
+      const expiresAt = new Date(nowMs + ttlMs).toISOString()
       const reservationId = newId('reserve')
-      this.store.db.prepare(`
-        INSERT INTO production_cost_reservations (
-          id, project_id, task_id, run_id, account_track_id, sku_id, tool_name,
-          provider, operation_key, max_usd, estimate_usd, cap_evidence_ref, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        reservationId, input.projectId, input.taskId ?? null, charge.runId ?? null,
-        input.accountTrackId ?? null, input.skuId ?? null, input.toolName, provider, operationKey,
-        maxUsd, input.estimatedCostUsd ?? null, capEvidenceRef, nowIso()
-      )
+      try {
+        this.store.db.prepare(`
+          INSERT INTO production_cost_reservations (
+            id, project_id, task_id, run_id, account_track_id, sku_id, tool_name,
+            provider, operation_key, max_usd, estimate_usd, cap_evidence_ref, created_at,
+            status, expires_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
+        `).run(
+          reservationId, input.projectId, input.taskId ?? null, charge.runId ?? null,
+          input.accountTrackId ?? null, input.skuId ?? null, input.toolName, provider, operationKey,
+          maxUsd, input.estimatedCostUsd ?? null, capEvidenceRef, createdAt, expiresAt, createdAt
+        )
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        return this.finalize(input, {
+          allowed: false, requiresApproval: false,
+          reason: `费用预占写入冲突，禁止重复提交：${detail}`
+        }, { provider, operationKey, maxUsd })
+      }
+      const previous = keyRows[0]
       this.store.recordActivity({
         projectId: input.projectId, taskId: input.taskId ?? null, accountTrackId: input.accountTrackId ?? null,
         actor: input.agentRole, action: 'cost.reserve', eventType: 'production_cost_reserved', decision: 'allowed',
-        metadata: { reservationId, provider, operationKey, maxUsd, estimatedCostUsd: input.estimatedCostUsd, capEvidenceRef }
+        metadata: {
+          reservationId, provider, operationKey, maxUsd, estimatedCostUsd: input.estimatedCostUsd,
+          capEvidenceRef, expiresAt, skuId: input.skuId ?? null,
+          ...(previous ? { previousReservationId: previous.id, previousStatus: previous.status } : {})
+        }
       })
-      return { ...decision, reservationId }
+      return { ...decision, reservationId, reservationStatus: 'reserved' as const, reservationReused: false }
     })
   }
 
@@ -143,10 +272,9 @@ export class GuardrailEngine {
     }
 
     // Estimates still provide planning warnings for historical projects.
+    // 预占按同一 UTC 日/月窗口与对应维度计入所有预算 scope（SKU 日、账号日、项目日/月）。
     const scopes: BudgetScopeResult[] = []
-    const reserved = (dimensions: { accountTrackId?: string; skuId?: string } = {}): number =>
-      charge ? pendingProductionUsd(this.store, { projectId: input.projectId, ...dimensions }) : 0
-    const projectReservations = reserved()
+    const projectReservations = pendingProductionUsd(this.store, { projectId: input.projectId }, 'day')
 
     if (project.budgetDailyUsd > 0) {
       const spent = this.store.getDailySpend({ projectId: project.id }) + projectReservations
@@ -160,7 +288,8 @@ export class GuardrailEngine {
     }
 
     if (project.budgetMonthlyUsd > 0) {
-      const spent = this.store.getMonthlySpend({ projectId: project.id }) + projectReservations
+      const spent = this.store.getMonthlySpend({ projectId: project.id }) +
+        pendingProductionUsd(this.store, { projectId: input.projectId }, 'month')
       scopes.push({
         label: `项目月度(${project.name})`,
         period: 'monthly',
@@ -171,7 +300,8 @@ export class GuardrailEngine {
     }
 
     if (sku && sku.budgetDailyUsd > 0) {
-      const spent = this.store.getDailySpend({ projectId: input.projectId, skuId: sku.id })
+      const spent = this.store.getDailySpend({ projectId: input.projectId, skuId: sku.id }) +
+        pendingProductionUsd(this.store, { projectId: input.projectId, skuId: sku.id }, 'day')
       scopes.push({
         label: `SKU(${sku.code})`,
         period: 'daily',
@@ -185,7 +315,10 @@ export class GuardrailEngine {
       const spent = this.store.getDailySpend({
         projectId: input.projectId,
         accountTrackId: account.id
-      })
+      }) + pendingProductionUsd(this.store, {
+        projectId: input.projectId,
+        accountTrackId: account.id
+      }, 'day')
       scopes.push({
         label: `账号(${account.name})`,
         period: 'daily',
