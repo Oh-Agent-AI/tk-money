@@ -1,11 +1,23 @@
-import { Check, CircleAlert, ClipboardList, Loader2, Target, TriangleAlert } from 'lucide-react'
-import type { BotMessage, OkrDraft, PlanPreviewItem } from '@shared/contracts'
+import { useEffect, useState } from 'react'
+import {
+  Check,
+  CircleAlert,
+  ClipboardList,
+  Clock,
+  Loader2,
+  RefreshCw,
+  Target,
+  TriangleAlert
+} from 'lucide-react'
+import type { BotMessage, OkrDraft, PlanPreviewItem, PlanPreviewState } from '@shared/contracts'
 import type { ManagerKeyResultProposal, ObjectiveProposal } from '@shared/manager-contracts'
 import { executionBadge } from '@shared/execution'
 import { ROLE_META } from '@renderer/components/task-card/meta'
 import { formatMetricValue } from '@renderer/components/okr/okr-helpers'
+import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
-import { formatUsd, getPlanConfirmBlockReason, metricScopeLabel, sortPreFlightIssues } from './chat-helpers'
+import { formatUsd, metricScopeLabel, sortPreFlightIssues } from './chat-helpers'
+import { describePlanCard, formatPlanExpiry, type PlanCardStatus } from './plan-state'
 
 const BADGE_CLASS = {
   confirm: 'bg-warning-surface text-warning-fg border-amber-500/35',
@@ -59,6 +71,54 @@ export function PlanMessageCard({
   pendingToken: string | null
 }) {
   const plan = message.plan
+  const previewToken = plan?.previewToken ?? ''
+  const [state, setState] = useState<PlanPreviewState | null>(null)
+  const planStateNonce = useBotStore((s) => s.planStateNonce)
+  const tasks = useAdeStore((s) => s.tasks)
+
+  // 宿主回执才是真值：消息 actedAt / 本地消息标志不能证明成功。
+  useEffect(() => {
+    if (!previewToken) return
+    let cancelled = false
+    window.ade.coordinator
+      .previewState(projectId, previewToken)
+      .then((next) => {
+        if (cancelled) return
+        // 跨项目或没有记录时也落到「缺少可验证快照」，不沿用旧页面状态
+        setState(
+          next ?? {
+            previewToken,
+            projectId: null,
+            status: 'missing',
+            version: null,
+            createdAt: null,
+            expiresAt: null,
+            supersededBy: null,
+            confirmation: null,
+            lastFailure: null
+          }
+        )
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setState({
+            previewToken,
+            projectId,
+            status: 'missing',
+            version: null,
+            createdAt: null,
+            expiresAt: null,
+            supersededBy: null,
+            confirmation: null,
+            lastFailure: null
+          })
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [projectId, previewToken, acted, acting, pendingToken, planStateNonce])
+
   if (!plan) {
     return (
       <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap">
@@ -69,27 +129,49 @@ export function PlanMessageCard({
 
   const confirmAction = message.actions.find((action) => action.type === 'confirm_plan') ?? null
   const blockingCount = message.preFlight.filter((issue) => issue.blocking).length
-  const blockReason = getPlanConfirmBlockReason({
-    acted,
-    acting,
-    tokenMatches: pendingToken === plan.previewToken
-  })
+  const view = describePlanCard(state, acting)
+  const expiry = view.showExpiry ? formatPlanExpiry(state?.expiresAt ?? null) : null
+  const confirmation = state?.confirmation ?? null
+  const failureIssues = view.status === 'failed' ? state?.lastFailure?.issues ?? [] : []
+  const skipped = confirmation?.skipped ?? []
   const issues = sortPreFlightIssues(message.preFlight)
-  const canStart = blockReason === null
+  const canStart = view.canConfirm && Boolean(confirmAction) && !acting
   const startLabel =
-    blockingCount > 0 ? `仍要开始（${blockingCount} 项待处理）` : (confirmAction?.label ?? '确认并开始执行')
+    view.status === 'failed'
+      ? '重新确认'
+      : blockingCount > 0
+        ? `仍要开始（${blockingCount} 项待处理）`
+        : (confirmAction?.label ?? '确认并开始执行')
+  const regenerate = (): void => {
+    void useBotStore.getState().regeneratePlan(projectId, plan.prompt)
+  }
+  const openNewVersion = (): void => {
+    if (!state?.supersededBy) return
+    const target = document.getElementById(`plan-card-${state.supersededBy}`)
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+  const retryDispatch = (): void => {
+    void useBotStore.getState().retryPlanDispatch(projectId, plan.previewToken)
+  }
 
   return (
-    <div className="w-full rounded-xl border border-border bg-card p-3.5 space-y-3">
+    <div
+      id={`plan-card-${plan.previewToken}`}
+      className="w-full rounded-xl border border-border bg-card p-3.5 space-y-3"
+    >
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-info-surface text-info-fg border-sky-500/30">
           <ClipboardList className="w-3 h-3" />
           执行计划
         </span>
         <span className="text-[11px] text-fg-subtle">目标：{plan.prompt}</span>
+        <PlanStatusBadge status={view.status} label={view.label} />
       </div>
 
       <p className="text-xs text-fg-subtle leading-relaxed whitespace-pre-wrap">{plan.summary}</p>
+      <div className="text-[11px] leading-relaxed text-fg-subtle" role="status" aria-live="polite">
+        {view.detail}
+      </div>
 
       <div className="space-y-1.5">
         {plan.items.map((item) => (
@@ -158,35 +240,154 @@ export function PlanMessageCard({
         </div>
       )}
 
+      {confirmation && confirmation.createdTaskIds.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-foreground">
+            {view.status === 'partial' ? '已创建的任务' : '已创建任务'}（{confirmation.createdTaskIds.length}）
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {confirmation.createdTaskIds.map((taskId) => {
+              const task = tasks.find((entry) => entry.id === taskId)
+              return (
+                <button
+                  key={taskId}
+                  type="button"
+                  onClick={() => useAdeStore.getState().selectTask(taskId)}
+                  className="px-2 py-1 rounded-lg border border-border bg-surface hover:bg-hover text-[11px] text-info-fg cursor-pointer max-w-full truncate"
+                  title={task?.title ?? taskId}
+                >
+                  {task?.title ?? taskId}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {skipped.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-foreground">
+            {confirmation ? '被跳过的任务' : '跳过原因'}（{skipped.length}）
+          </div>
+          {skipped.map((item) => (
+            <div
+              key={item.key}
+              className="rounded-lg border border-amber-500/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg"
+            >
+              <span className="font-medium">{item.title}</span>：{item.reason}
+              {item.issues.length > 0 && (
+                <div className="text-[10px] text-fg-subtle">
+                  {item.issues.map((issue) => issue.code).join('、')}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {failureIssues.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-medium text-danger-fg">确认失败的原因</div>
+          {failureIssues.map((issue, idx) => (
+            <div
+              key={`${issue.code}-${idx}`}
+              className="rounded-lg border border-rose-500/35 bg-danger-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-danger-fg"
+            >
+              <div className="font-medium">
+                [{issue.code}] {issue.taskKey ? `任务「${issue.taskKey}」` : ''} · {issue.field}
+              </div>
+              <div>{issue.reason}</div>
+              <div className="text-fg-subtle">下一步：{issue.resolution}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {confirmation && view.dispatch === 'failed' && (
+        <div className="rounded-lg border border-amber-500/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg space-y-1.5">
+          <div>
+            任务已创建并已保存，但启动调度失败：{view.dispatchError ?? '未知错误'}。
+            重试调度不会重复创建任务。
+          </div>
+          <button
+            type="button"
+            onClick={retryDispatch}
+            className="px-2.5 py-1 rounded-lg border border-border bg-surface hover:bg-hover text-[11px] text-foreground cursor-pointer"
+          >
+            重试调度
+          </button>
+        </div>
+      )}
+
       <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
         <span className="text-xs text-fg-subtle">
           共 {plan.items.length} 项任务 · 预估总花费{' '}
           <span className="font-mono text-foreground font-medium">{formatUsd(plan.totalEstimatedCostUsd)}</span>
         </span>
-        {confirmAction && (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {view.canOpenNew && (
+            <button
+              type="button"
+              onClick={openNewVersion}
+              className="px-3 py-1.5 rounded-lg border border-border bg-surface hover:bg-hover text-foreground text-xs font-medium cursor-pointer"
+            >
+              打开新版
+            </button>
+          )}
+          {view.canRegenerate && (
+            <button
+              type="button"
+              disabled={acting}
+              onClick={regenerate}
+              className="px-3 py-1.5 rounded-lg border border-border bg-surface hover:bg-hover disabled:opacity-50 text-foreground text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              基于原需求重新生成
+            </button>
+          )}
+          {confirmAction && view.canConfirm && (
           <button
             type="button"
             disabled={!canStart}
-            title={blockReason ?? undefined}
+            title={acting ? '正在处理，请稍候…' : undefined}
             onClick={() => void useBotStore.getState().act(projectId, message.id, confirmAction.id)}
             className="px-3 py-1.5 rounded-lg bg-primary hover:opacity-90 disabled:bg-surface disabled:text-fg-muted text-primary-fg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed shrink-0"
           >
             {acting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-            {canStart ? startLabel : confirmAction.label}
+            {acting ? '确认中…' : startLabel}
           </button>
-        )}
+          )}
+        </div>
       </div>
 
-      {blockReason ? (
-        <div className="text-[11px] text-warning-fg">{blockReason}</div>
-      ) : (
-        blockingCount > 0 && (
+      {view.canConfirm && blockingCount > 0 && (
           <div className="text-[11px] text-warning-fg">
             有 {blockingCount} 项阻塞未处理：相关任务执行到那一步会停下来等你。可以先开始，之后再补。
           </div>
-        )
+      )}
+      {expiry && (
+        <div className="text-[10px] text-fg-muted flex items-center gap-1">
+          <Clock className="w-3 h-3" />
+          预览有效期至 {expiry}
+        </div>
       )}
     </div>
+  )
+}
+
+function PlanStatusBadge({ status, label }: { status: PlanCardStatus; label: string }) {
+  const className =
+    status === 'confirmed'
+      ? 'bg-success-surface text-success-fg border-emerald-500/35'
+      : status === 'partial' || status === 'empty' || status === 'confirming' || status === 'failed'
+        ? 'bg-warning-surface text-warning-fg border-amber-500/35'
+        : status === 'pending'
+          ? 'bg-info-surface text-info-fg border-sky-500/30'
+          : 'bg-surface text-fg-subtle border-border'
+  return (
+    <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${className}`}>
+      {label}
+    </span>
   )
 }
 

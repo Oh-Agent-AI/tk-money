@@ -62,6 +62,7 @@ import {
   previewPlanWithRuntime
 } from './coordinator/planner'
 import { createManualTask } from './coordinator/manual-task'
+import { getPlanPreviewState } from './db/plan-previews'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -877,6 +878,25 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.COORDINATOR_CONFIRM:
         return confirmPlan(store, unwrapSingle<ConfirmPlanInput>(params))
 
+      case IPC_CHANNELS.COORDINATOR_PREVIEW_STATE: {
+        const rec = asRecord(params)
+        const previewToken = String(rec.previewToken ?? '')
+        const projectId = String(rec.projectId ?? '')
+        if (!previewToken) return null
+        const state = getPlanPreviewState(store, previewToken)
+        // 跨项目读取一律当作没有记录（不泄露别的项目预览状态）
+        if (projectId && state.projectId !== null && state.projectId !== projectId) return null
+        return state
+      }
+
+      case IPC_CHANNELS.COORDINATOR_RETRY_DISPATCH: {
+        const rec = asRecord(params)
+        return bot.retryPlanDispatch(
+          String(rec.projectId ?? ''),
+          String(rec.previewToken ?? '')
+        )
+      }
+
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
         return await bot.send(String(rec.projectId ?? ''), String(rec.text ?? ''))
@@ -890,6 +910,11 @@ export function createUtilityRuntime(options?: {
           String(rec.actionId ?? ''),
           rec.note != null ? String(rec.note) : undefined
         )
+      }
+
+      case IPC_CHANNELS.BOT_REGENERATE_PLAN: {
+        const rec = asRecord(params)
+        return bot.regeneratePlan(String(rec.projectId ?? ''), String(rec.prompt ?? ''))
       }
 
       case IPC_CHANNELS.BOT_MESSAGES_LIST: {

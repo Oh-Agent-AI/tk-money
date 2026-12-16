@@ -939,6 +939,8 @@ export interface PlanLearning {
 export interface PlanPreview {
   previewToken: string
   projectId: string
+  /** 预览来源（INT-14）：由哪个入口生成；旧预览缺省按 coordinator。 */
+  source?: PlanPreviewSource
   prompt: string
   scope: PlanScope
   summary: string
@@ -1688,4 +1690,99 @@ export interface AppSettings {
 export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = {
   agentAutoName: true,
   botSummarize: true
+}
+
+// ==================== 计划预览持久化与确认回执（INT-14 / UX-01） ====================
+
+/** 预览来源：coordinator 规划器 / manager 联合提案 / goal 基于已确认复盘的目标入口。 */
+export type PlanPreviewSource = 'coordinator' | 'manager' | 'goal'
+
+/** 持久化预览的生命周期状态（plan_previews.status）。 */
+export type PlanPreviewStatus = 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'superseded'
+
+/** 卡片可见状态：缺少可验证快照的历史卡为 missing。 */
+export type PlanPreviewDisplayStatus = PlanPreviewStatus | 'missing'
+
+/** 一次确认尝试的业务结果：有创建且有跳过＝partial；全部跳过或没有创建＝empty。 */
+export type PlanConfirmOutcome = 'confirmed' | 'partial' | 'empty' | 'failed'
+
+export interface PlanConfirmIssue {
+  code: string
+  field: string
+  taskKey?: string
+  reason: string
+  resolution: string
+  retryable: boolean
+}
+
+export interface PlanPreviewSkippedItem {
+  key: string
+  title: string
+  reason: string
+  issues: PlanConfirmIssue[]
+}
+
+/** 预览时记下的输入产物版本；确认时逐项比对，任一改变整单拒绝。 */
+export interface PlanPreviewInputVersion {
+  artifactId: string
+  /** 预览时产物的登记 sha256（assets.sha256） */
+  sha256: string
+  /** 预览时实际文件内容的 sha256；文件不可读时缺省，仅比对登记哈希 */
+  fileSha256?: string
+  /** 引用该输入的任务局部 key */
+  taskKeys: string[]
+}
+
+/** 确认成功后的调度结果；与「任务是否已创建」分开显示。 */
+export interface PlanConfirmDispatch {
+  status: 'pending' | 'scheduled' | 'failed'
+  error: string | null
+  updatedAt: string
+}
+
+/** 一次确认尝试的类型化回执（持久化在 plan_previews.confirm_result_json）。 */
+export interface PlanConfirmAttempt {
+  outcome: PlanConfirmOutcome
+  createdTaskIds: string[]
+  skipped: PlanPreviewSkippedItem[]
+  objectiveId: string | null
+  issues: PlanConfirmIssue[]
+  warnings: string[]
+  deduplicated: boolean
+  at: string
+  dispatch: PlanConfirmDispatch | null
+}
+
+/** 计划确认的返回结果：既有字段保持兼容，新增字段来自实际写入与确认记录。 */
+export interface ConfirmPlanResult {
+  createdTasks: Task[]
+  createdTaskIds: string[]
+  deduplicated: boolean
+  warnings: string[]
+  /** 本次确认事务内按联合提案新建的目标；未新建目标时不返回 */
+  createdObjective?: Objective
+  projectId: string
+  previewToken: string
+  /** plan_confirmations.version（已确认计划版本；Plan Patch 后递增） */
+  version: number
+  outcome: 'confirmed' | 'partial' | 'empty'
+  skipped: PlanPreviewSkippedItem[]
+  objectiveId: string | null
+  issues: PlanConfirmIssue[]
+}
+
+/** 计划卡片查询到的确认状态（宿主真值，不依赖消息 actedAt）。 */
+export interface PlanPreviewState {
+  previewToken: string
+  projectId: string | null
+  status: PlanPreviewDisplayStatus
+  /** 预览快照版本（plan_previews.version） */
+  version: number | null
+  createdAt: string | null
+  expiresAt: string | null
+  supersededBy: string | null
+  /** 已提交的确认记录（plan_confirmations）及其回执 */
+  confirmation: (PlanConfirmAttempt & { version: number }) | null
+  /** 最近一次失败的确认尝试；确认成功后为 null */
+  lastFailure: PlanConfirmAttempt | null
 }

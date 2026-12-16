@@ -3,6 +3,7 @@ import type {
   BotStatus,
   BotWorkflowState,
   PlanPreview,
+  PlanPreviewState,
   RuntimeBinding,
   SkillMeta
 } from '../../shared/contracts'
@@ -15,7 +16,8 @@ import { writeMemoryFile } from '../memory/memory-file'
 import { countMemoryChars } from '../memory/prompt-memory'
 import { createOkrRuntime, type OkrDueCheckResult, type OkrPostMessage } from '../okr/service'
 import { buildOkrDraft } from '../okr/draft'
-import { applyBotAction, type BotActionContext } from './actions'
+import { applyBotActionWithOutcome, type BotActionContext } from './actions'
+import { getPlanPreviewState, markPlanPreviewDispatch } from '../db/plan-previews'
 import {
   assertUsableInterpretation,
   buildAgentFailureMessage,
@@ -112,7 +114,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         planOptions?.learningRequired ? { learningRequired: true } : undefined,
         dataDir,
         options.cliRunnerOverride,
-        options.sessions
+        options.sessions,
+        undefined,
+        planOptions?.source
       ))
 
   const workflows = new Map<string, ProjectWorkflowState>()
@@ -535,12 +539,75 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const wf = ensureWorkflow(projectId)
     wf.planning = true
     try {
-      const preview = await planAsync(projectId, goalText, { learningRequired: true })
+      const preview = await planAsync(projectId, goalText, { learningRequired: true, source: 'goal' })
       postPlanMessage(projectId, preview, runtimeDisplayName(binding.runtimeId, binding.modelOverride))
       return preview
     } finally {
       wf.planning = false
     }
+  }
+
+  /**
+   * 「基于原需求重新生成」入口（INT-14 / UX-02）：用旧卡片里的原话重新走预览，
+   * 只生成新的待确认计划卡片，不自动确认，也不复用任何旧的临时授权。
+   */
+  function regeneratePlanFromPrompt(projectId: string, promptText: string): BotMessage[] {
+    const text = promptText.trim()
+    if (!text) throw new Error('原需求为空，无法重新生成计划')
+    if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
+    const binding = store.getRuntimeBinding('coordinator', projectId)
+    if (!isBrainCliRuntime(binding.runtimeId)) {
+      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+    }
+    if (store.getBotState(projectId)?.paused) {
+      throw new Error('项目已暂停，请先恢复执行后再重新生成计划。')
+    }
+    const busyReason = turnDeps.busyReason(projectId)
+    if (busyReason) throw new Error(busyReason)
+    const wf = ensureWorkflow(projectId)
+    wf.planning = true
+    const thinking = appendBotText(
+      store,
+      projectId,
+      '收到，基于原需求重新制定计划（仅生成新的待确认预览，不会自动确认）…'
+    )
+    void planAsync(projectId, text)
+      .then((preview) => {
+        postPlanMessage(projectId, preview, runtimeDisplayName(binding.runtimeId, binding.modelOverride))
+      })
+      .catch((err) => {
+        appendBotText(store, projectId, buildPlanFailureMessage(err))
+      })
+      .finally(() => {
+        wf.planning = false
+      })
+    return [thinking]
+  }
+
+  /**
+   * 重试调度（只启动工作流）：确认已成功、任务已创建，重试不会再次调用 confirmPlan。
+   * 返回最新的宿主回执（调度状态单独记录，不改变确认记录）。
+   */
+  function retryPlanDispatch(projectId: string, previewToken: string): PlanPreviewState {
+    const confirmation = store.getPlanConfirmation(previewToken)
+    if (!confirmation || confirmation.projectId !== projectId) {
+      throw new Error('找不到该计划的确认记录，无法重试调度')
+    }
+    try {
+      startWorkflow(projectId)
+      markPlanPreviewDispatch(store, previewToken, {
+        status: 'scheduled',
+        error: null,
+        updatedAt: new Date().toISOString()
+      })
+    } catch (err) {
+      markPlanPreviewDispatch(store, previewToken, {
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+        updatedAt: new Date().toISOString()
+      })
+    }
+    return getPlanPreviewState(store, previewToken)
   }
 
   async function act(
@@ -572,9 +639,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }
     }
-    const created = await applyBotAction(ctx, { projectId, message, action, note })
-    store.markBotMessageActed(messageId)
-    return created
+    const outcome = await applyBotActionWithOutcome(ctx, { projectId, message, action, note })
+    // 确认被校验拒绝且仍可重试时不把消息标成已执行；是否成功以确认记录/回执为准。
+    if (outcome.markActed !== false) store.markBotMessageActed(messageId)
+    return outcome.messages
   }
 
   function listMessages(projectId: string, limit?: number): BotMessage[] {
@@ -654,7 +722,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     /** 人工恢复一条被阻塞的 Manager 事件；不是 needs_manual 时返回 false */
     retryBlockedManagerEvent,
     planGoal,
-    planFromConfirmedRetrospectives
+    planFromConfirmedRetrospectives,
+    regeneratePlan: regeneratePlanFromPrompt,
+    retryPlanDispatch
   }
 }
 

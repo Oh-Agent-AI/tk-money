@@ -214,7 +214,11 @@ const api: AdeRendererApi = {
     preview: (projectId: string, prompt: string, scope?: PlanScope) =>
       ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_PREVIEW, { projectId, prompt, scope }),
     confirm: (input: ConfirmPlanInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_CONFIRM, input)
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_CONFIRM, input),
+    previewState: (projectId: string, previewToken: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_PREVIEW_STATE, { projectId, previewToken }),
+    retryDispatch: (projectId: string, previewToken: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_RETRY_DISPATCH, { projectId, previewToken })
   },
 
   bot: {
@@ -222,6 +226,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text }),
     act: (projectId: string, messageId: string, actionId: string, note?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_ACT, { projectId, messageId, actionId, note }),
+    regeneratePlan: (projectId: string, prompt: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_REGENERATE_PLAN, { projectId, prompt }),
     listMessages: (projectId: string, limit?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_MESSAGES_LIST, { projectId, limit }),
     status: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_STATUS, { projectId }),

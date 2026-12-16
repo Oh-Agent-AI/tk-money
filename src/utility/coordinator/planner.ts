@@ -6,10 +6,15 @@ import type {
   AccountStage,
   AccountTrack,
   AgentRole,
+  ConfirmPlanResult,
   ConfirmPlanInput,
   Objective,
+  PlanConfirmAttempt,
+  PlanConfirmIssue,
   PlanPreview,
   PlanPreviewItem,
+  PlanPreviewSkippedItem,
+  PlanPreviewSource,
   PlanScope,
   Platform,
   PromptReferenceTrace,
@@ -27,6 +32,15 @@ import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { savePlanTaskKeys } from '../db/manager-state'
+import {
+  checkPlanPreviewInputVersions,
+  getPlanPreview,
+  getPlanPreviewState,
+  markPlanPreviewConfirmed,
+  PLAN_PREVIEW_ISSUE_CODES,
+  savePlanPreview
+} from '../db/plan-previews'
+import { getCostAuthorization } from '../db/cost-authorization'
 import { usesEcommerceBaseline } from '../business/profile'
 import { isExecutorSupported } from '../executor/task-executor'
 import {
@@ -90,13 +104,7 @@ export interface CoordinatorPlanResult {
   createdTasks: Task[]
 }
 
-export interface ConfirmPlanResult {
-  createdTasks: Task[]
-  deduplicated: boolean
-  warnings: string[]
-  /** 本次确认事务内按联合提案新建的目标；未新建目标时不返回 */
-  createdObjective?: Objective
-}
+export type { ConfirmPlanResult }
 
 const RESEARCH_KEYWORD_RE = /竞品|爆款|拆解|对标|选品|teardown|benchmark/i
 /** Bot 没有可用的主 Agent 时，制定计划抛出的说明 */
@@ -259,8 +267,19 @@ export function browserResearchCapabilities(): PlannerBrowserResearchTool[] {
   return result
 }
 
-/** Test and confirm entry: store a preview without re-running the planner. */
-export function rememberPlanPreview(preview: PlanPreview): void {
+/**
+ * Test and confirm entry: store a preview without re-running the planner.
+ * 有 store 时同时落库（并原子 supersede 同项目旧 pending 预览）；不传 store 的旧调用方
+ * 只写内存缓存（仅测试夹具使用，生产路径都必须传入 store）。
+ */
+export function rememberPlanPreview(
+  preview: PlanPreview,
+  store?: AdeStore,
+  source?: PlanPreviewSource
+): void {
+  if (store) {
+    savePlanPreview(store, { preview, ...(source ? { source } : {}) })
+  }
   cachePreview(preview)
 }
 
@@ -340,7 +359,9 @@ export function previewPlan(
   skills: SkillMeta[],
   projectId: string,
   prompt: string,
-  scope?: PlanScope
+  scope?: PlanScope,
+  /** 内部使用：previewPlanWithRuntime 的基线预览不落库（最终 CLI 预览才落库） */
+  persist = true
 ): PlanPreview {
   const project = store.getProject(projectId)
   if (!project) {
@@ -705,6 +726,7 @@ export function previewPlan(
   const preview: PlanPreview = {
     previewToken: `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
     projectId,
+    source: 'coordinator',
     prompt,
     scope: {
       accountTrackIds: requestedAccountIds.length > 0 ? [...requestedAccountIds] : undefined,
@@ -723,7 +745,8 @@ export function previewPlan(
   }
 
   validatePlanGraph(preview.items)
-  cachePreview(preview)
+  if (persist) rememberPlanPreview(preview, store)
+  else cachePreview(preview)
   return preview
 }
 
@@ -968,7 +991,9 @@ export async function previewPlanWithRuntime(
   /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
   sessions?: BotTurnSessionPort,
   /** FIX-03.1: workspace 契约的 Codex 原生工具隔离探测；默认生产路径用真实探测，测试可注入 */
-  workspaceIsolationProbe?: typeof checkCodexWorkspaceIsolation
+  workspaceIsolationProbe?: typeof checkCodexWorkspaceIsolation,
+  /** 预览来源（INT-14）：缺省 coordinator；基于已确认复盘的目标入口为 goal */
+  source: PlanPreviewSource = 'coordinator'
 ): Promise<PlanPreview> {
   const binding = store.getRuntimeBinding('coordinator', projectId)
   // 计划只由主 Agent 制定（spec-项目Bot §6.1）：规则计划器不单独给 CEO，只作为参考基线交给 Agent
@@ -977,7 +1002,8 @@ export async function previewPlanWithRuntime(
   }
 
   // Build deterministic baseline first (validates project & scope, creates ZERO DB tasks)
-  const baseline = previewPlan(store, skills, projectId, prompt, scope)
+  // 基线只用于装配提示与范围，不是会给 CEO 确认的那份预览：不落库，避免占用版本号
+  const baseline = previewPlan(store, skills, projectId, prompt, scope, false)
   const project = store.getProject(projectId)!
   const allAccounts = store.listAccountTracks(projectId)
   const allSkus = store.listSkus(projectId)
@@ -1281,6 +1307,7 @@ export async function previewPlanWithRuntime(
     const cliPreview: PlanPreview = {
       previewToken: cliPreviewToken,
       projectId,
+      source,
       prompt,
       scope: baseline.scope,
       summary,
@@ -1442,7 +1469,7 @@ export async function previewPlanWithRuntime(
       })
       preview.warnings.push('初次提案未通过宿主校验，Agent 修复后已通过。')
     }
-    cachePreview(preview)
+    rememberPlanPreview(preview, store)
     return preview
   }
   throw new Error('Agent 未能提供可用计划')
@@ -1469,27 +1496,156 @@ function confirmSkipReason(item: PlanPreviewItem, current: AccountTrack | null):
   return `账号「${current.name}」当前未开放这项任务所需的能力，已拦截任务「${item.title}」。`
 }
 
+function toPlanConfirmIssue(issue: PlanIssue): PlanConfirmIssue {
+  return {
+    code: issue.code,
+    field: issue.field,
+    ...(issue.taskKey ? { taskKey: issue.taskKey } : {}),
+    reason: issue.reason,
+    resolution: issue.resolution,
+    retryable: issue.retryable
+  }
+}
+
+function planPreviewRejection(
+  code: string,
+  reason: string,
+  resolution: string,
+  field = 'previewToken'
+): PlanConfirmError {
+  return new PlanConfirmError([{
+    code,
+    severity: 'block',
+    field,
+    reason,
+    resolution,
+    retryable: false
+  }])
+}
+
+/** 已提交确认记录的幂等回执：重复确认返回同一组任务 ID 与当时保存的业务结果。 */
+function confirmationResult(
+  store: AdeStore,
+  confirmation: NonNullable<ReturnType<AdeStore['getPlanConfirmation']>>
+): ConfirmPlanResult {
+  const createdTasks = confirmation.taskIds
+    .map((id) => store.getTask(id))
+    .filter((task): task is Task => Boolean(task))
+  const receipt = getPlanPreviewState(store, confirmation.previewToken).confirmation
+  const skipped = receipt?.skipped ?? []
+  const outcome: 'confirmed' | 'partial' | 'empty' =
+    receipt?.outcome === 'confirmed' || receipt?.outcome === 'partial' || receipt?.outcome === 'empty'
+      ? receipt.outcome
+      : createdTasks.length === 0
+        ? 'empty'
+        : skipped.length > 0
+          ? 'partial'
+          : 'confirmed'
+  const objectiveId =
+    receipt?.objectiveId ??
+    createdTasks.map((task) => task.objectiveId).find((id): id is string => Boolean(id)) ??
+    null
+  return {
+    createdTasks,
+    createdTaskIds: [...confirmation.taskIds],
+    deduplicated: true,
+    warnings: receipt?.warnings ?? [],
+    projectId: confirmation.projectId,
+    previewToken: confirmation.previewToken,
+    version: confirmation.version,
+    outcome,
+    skipped,
+    objectiveId,
+    issues: receipt?.issues ?? []
+  }
+}
+
 export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPlanResult {
-  // 1. Idempotency check via SQLite plan_confirmations
+  // 1. Idempotency check via SQLite plan_confirmations (preview_token 仍是唯一幂等键)
   const existingConfirmation = store.getPlanConfirmation(input.previewToken)
   if (existingConfirmation) {
-    const existingTasks = existingConfirmation.taskIds
-      .map((id) => store.getTask(id))
-      .filter((t): t is Task => Boolean(t))
-    return {
-      createdTasks: existingTasks,
-      deduplicated: true,
-      warnings: []
+    if (existingConfirmation.projectId !== input.projectId) {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.PROJECT_MISMATCH,
+        '计划预览与目标项目不匹配，请重新生成计划预览。',
+        '在当前项目重新生成计划预览后再确认。'
+      )
     }
+    return confirmationResult(store, existingConfirmation)
   }
 
-  // 2. Load cached preview
-  const preview = previewCache.get(input.previewToken)
-  if (!preview) {
-    throw new Error(`计划预览不存在或已过期（previewToken=${input.previewToken}），请重新生成计划预览。`)
+  // 2. 真值来源是 SQLite plan_previews：缓存未命中（例如重启后）时回读持久化快照。
+  // 旧测试夹具用不传 store 的 rememberPlanPreview 只写缓存，这里仍兼容。
+  let stored: ReturnType<typeof getPlanPreview> = null
+  try {
+    stored = getPlanPreview(store, input.previewToken)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw planPreviewRejection(
+      PLAN_PREVIEW_ISSUE_CODES.CONTENT_HASH_MISMATCH,
+      detail,
+      '快照损坏或被篡改，请基于原需求重新生成计划预览。'
+    )
   }
-  if (preview.projectId !== input.projectId) {
-    throw new Error('计划预览与目标项目不匹配，请重新生成计划预览。')
+  const preview = stored?.preview ?? previewCache.get(input.previewToken)
+  if (!preview) {
+    throw planPreviewRejection(
+      PLAN_PREVIEW_ISSUE_CODES.NOT_FOUND,
+      `计划预览不存在或已过期（previewToken=${input.previewToken}），请重新生成计划预览。`,
+      '这张卡片没有可验证的预览快照，请基于原需求重新生成计划后再确认。'
+    )
+  }
+  if (preview.projectId !== input.projectId || (stored && stored.projectId !== input.projectId)) {
+    throw planPreviewRejection(
+      PLAN_PREVIEW_ISSUE_CODES.PROJECT_MISMATCH,
+      '计划预览与目标项目不匹配，请重新生成计划预览。',
+      '在当前项目重新生成计划预览后再确认。'
+    )
+  }
+  if (stored) {
+    if (stored.status === 'expired') {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.EXPIRED,
+        `计划预览已过期（到期时间 ${stored.expiresAt}），旧计划不能确认，请基于原需求重新生成。`,
+        '基于原需求重新生成新的计划预览后再确认。'
+      )
+    }
+    if (stored.status === 'cancelled') {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.CANCELLED,
+        '计划预览已被取消，不能确认；如需继续请基于原需求重新生成计划。',
+        '基于原需求重新生成新的计划预览后再确认。'
+      )
+    }
+    if (stored.status === 'superseded') {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.SUPERSEDED,
+        `计划预览已被新版本替代${stored.supersededBy ? `（新令牌 ${stored.supersededBy}）` : ''}，旧令牌不能确认，请打开新版或基于原需求重新生成。`,
+        stored.supersededBy ? '打开被替代后的新版计划卡片再确认。' : '基于原需求重新生成计划预览。'
+      )
+    }
+    if (stored.status === 'confirmed') {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.ALREADY_CONFIRMED,
+        `计划预览已标记为已确认，但找不到对应的确认记录（previewToken=${input.previewToken}），请重新生成计划预览。`,
+        '重新生成计划预览，或用确认记录查询实际创建结果。'
+      )
+    }
+    if (!stored.contentHashValid) {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.CONTENT_HASH_MISMATCH,
+        `计划预览快照的内容哈希校验失败（previewToken=${input.previewToken}），快照不可信，已拒绝确认。`,
+        '基于原需求重新生成计划预览后再确认。'
+      )
+    }
+    if (getCostAuthorization(store, input.projectId).status === 'revoked') {
+      throw planPreviewRejection(
+        PLAN_PREVIEW_ISSUE_CODES.AUTHORIZATION_REVOKED,
+        '预览后项目的费用授权已被撤销，旧计划不能继续确认；请重新授权后再基于原需求重新生成计划。',
+        '先到项目设置重新确认费用授权，再重新生成计划并确认。',
+        'authorization'
+      )
+    }
   }
   const project = store.getProject(input.projectId)
   if (!project) {
@@ -1575,6 +1731,23 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   }
   if (rejected.length > 0) throw new PlanConfirmError(rejected)
 
+  // 输入版本比对放在逐项校验之后、任何写入之前：先把结构/权限/契约问题按原有规则报出来，
+  // 再核对「预览时的输入产物版本」——任一条不一致整单拒绝、不创建任何任务。
+  if (stored) {
+    const drift = checkPlanPreviewInputVersions(store, stored.inputVersions)
+    if (drift.length > 0) {
+      throw new PlanConfirmError(drift.map((entry) => ({
+        code: PLAN_PREVIEW_ISSUE_CODES.INPUT_CHANGED,
+        severity: 'block' as const,
+        field: 'execution.inputArtifactIds',
+        ...(entry.taskKeys[0] ? { taskKey: entry.taskKeys[0] } : {}),
+        reason: entry.reason,
+        resolution: '输入产物在预览后发生了变化；整单拒绝，未创建任务。请基于原需求重新生成计划，确认新的输入版本后再确认。',
+        retryable: false
+      })))
+    }
+  }
+
   const targetSprintId =
     input.sprintId !== undefined ? input.sprintId : (preview.scope.sprintId ?? null)
   const createOrder = validatePlanGraph(candidateItems)
@@ -1606,13 +1779,42 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     if (!parent || parent.skipReason) {
       const parentTitle = itemByKey.get(parentKey)?.title ?? parentKey
       row.skipReason = `已跳过任务「${row.item.title}」：上游「${parentTitle}」未创建，不能脱离依赖单独开工。`
+      const downstreamIssue: PlanIssue = {
+        code: 'UPSTREAM_SKIPPED',
+        severity: 'block',
+        field: 'dependsOnKey',
+        taskKey: key,
+        reason: row.skipReason,
+        resolution: '先修复上游任务，再重新确认计划。',
+        retryable: true
+      }
+      skippedIssues.set(key, [...(skippedIssues.get(key) ?? []), downstreamIssue])
     }
   }
   for (const row of prepared.values()) {
     if (row.skipReason) warnings.push(row.skipReason)
   }
+  const skipped: PlanPreviewSkippedItem[] = []
+  for (const key of createOrder) {
+    const row = prepared.get(key)
+    if (!row || !row.skipReason) continue
+    skipped.push({
+      key,
+      title: row.item.title,
+      reason: row.skipReason,
+      issues: (skippedIssues.get(key) ?? []).map(toPlanConfirmIssue)
+    })
+  }
+  const skippedIssueViews: PlanConfirmIssue[] = []
+  for (const key of createOrder) {
+    for (const issue of skippedIssues.get(key) ?? []) skippedIssueViews.push(toPlanConfirmIssue(issue))
+  }
 
   return withTransaction(store, () => {
+    // 同一事务内再查一次确认记录：不同窗口/并发请求在进入事务前若已经有人提交，
+    // 后到者直接拿到已生效的确认结果，不进入创建流程。
+    const raced = store.getPlanConfirmation(input.previewToken)
+    if (raced) return confirmationResult(store, raced)
     const createdByKey = new Map<string, Task>()
     const createdTasks: Task[] = []
     let createdObjective: Objective | undefined
@@ -1676,16 +1878,41 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       createdTasks.push(created)
     }
 
+    const createdTaskIds = createdTasks.map((t) => t.id)
+    const objectiveId = createdObjective?.id ?? preparedObjective.activeObjectiveId ?? null
+    const outcome: 'confirmed' | 'partial' | 'empty' =
+      createdTasks.length === 0 ? 'empty' : skipped.length > 0 ? 'partial' : 'confirmed'
     store.savePlanConfirmation(
       input.previewToken,
       input.projectId,
-      createdTasks.map((t) => t.id)
+      createdTaskIds
     )
     savePlanTaskKeys(
       store,
       input.previewToken,
       [...createdByKey.entries()].map(([taskKey, task]) => ({ taskKey, taskId: task.id }))
     )
+    // 预览状态与回执在同一事务里提交：任一步失败（包括这里的条件更新）全部回滚。
+    if (stored) {
+      const attempt: PlanConfirmAttempt = {
+        outcome,
+        createdTaskIds,
+        skipped,
+        objectiveId,
+        issues: skippedIssueViews,
+        warnings: [...warnings],
+        deduplicated: false,
+        at: new Date().toISOString(),
+        dispatch: null
+      }
+      if (!markPlanPreviewConfirmed(store, input.previewToken, attempt)) {
+        throw planPreviewRejection(
+          PLAN_PREVIEW_ISSUE_CODES.CONFLICT,
+          '计划预览状态在确认过程中已变化（可能已被其他窗口确认、取消或替代），本次确认已整体回滚，请刷新查看已生效的结果。',
+          '刷新计划卡片，先读取已提交的确认记录或新的预览版本。'
+        )
+      }
+    }
 
     const totalEstCost = createdTasks.reduce((sum, t) => sum + t.estimatedCostUsd, 0)
     store.recordActivity({
@@ -1697,9 +1924,11 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       reason: `确认计划预览（${input.previewToken}），创建 ${createdTasks.length} 个任务（预估成本 $${totalEstCost.toFixed(2)}）`,
       after: {
         previewToken: input.previewToken,
-        taskIds: createdTasks.map((t) => t.id),
+        taskIds: createdTaskIds,
         sprintId: targetSprintId,
-        objectiveId: createdObjective?.id ?? null
+        objectiveId: createdObjective?.id ?? null,
+        effectiveObjectiveId: objectiveId,
+        outcome
       },
       metadata: {
         previewToken: input.previewToken,
@@ -1707,18 +1936,35 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         scope: preview.scope,
         learning: preview.learning,
         sprintId: targetSprintId,
-        taskIds: createdTasks.map((t) => t.id),
+        taskIds: createdTaskIds,
         objectiveId: createdObjective?.id ?? null,
+        effectiveObjectiveId: objectiveId,
         objectiveTitle: createdObjective?.title ?? null,
         warnings,
-        estimatedCostUsd: totalEstCost
+        estimatedCostUsd: totalEstCost,
+        outcome,
+        skipped: skipped.map((entry) => ({
+          key: entry.key,
+          title: entry.title,
+          reason: entry.reason,
+          codes: entry.issues.map((issue) => issue.code)
+        })),
+        issues: skippedIssueViews
       }
     })
 
     return {
       createdTasks,
+      createdTaskIds,
       deduplicated: false,
       warnings,
+      projectId: input.projectId,
+      previewToken: input.previewToken,
+      version: store.getPlanConfirmation(input.previewToken)?.version ?? 1,
+      outcome,
+      skipped,
+      objectiveId,
+      issues: skippedIssueViews,
       ...(createdObjective ? { createdObjective } : {})
     }
   })

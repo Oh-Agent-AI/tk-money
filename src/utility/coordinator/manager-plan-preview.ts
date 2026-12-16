@@ -110,6 +110,7 @@ export function buildPlanPreviewFromManagerProposal(
   const preview: PlanPreview = {
     previewToken: `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
     projectId,
+    source: 'manager',
     prompt,
     scope: {},
     summary: proposal.summary.trim() || 'Manager 计划提案',
@@ -131,6 +132,6 @@ export function buildPlanPreviewFromManagerProposal(
   if (preview.objectiveProposal?.needsConfirmation !== true) {
     preparePlanObjective({ store, projectId, preview, items: stamped })
   }
-  rememberPlanPreview(preview)
+  rememberPlanPreview(preview, store, 'manager')
   return preview
 }

@@ -31,6 +31,7 @@ import type {
   MetricSnapshot,
   CloseSprintInput,
   ConfirmPlanInput,
+  ConfirmPlanResult,
   CreateAccountTrackInput,
   CreateProjectInput,
   CreateSkuInput,
@@ -44,6 +45,7 @@ import type {
   OkrDraft,
   OkrOverview,
   PlanPreview,
+  PlanPreviewState,
   PlanScope,
   ProductionReservation,
   ProductionReservationFilter,
@@ -142,8 +144,11 @@ export const IPC_CHANNELS = {
   COORDINATOR_PLAN: 'ade:coordinator:plan',
   COORDINATOR_PREVIEW: 'ade:coordinator:preview',
   COORDINATOR_CONFIRM: 'ade:coordinator:confirm',
+  COORDINATOR_PREVIEW_STATE: 'ade:coordinator:previewState',
+  COORDINATOR_RETRY_DISPATCH: 'ade:coordinator:retryDispatch',
   BOT_SEND: 'ade:bot:send',
   BOT_ACT: 'ade:bot:act',
+  BOT_REGENERATE_PLAN: 'ade:bot:regeneratePlan',
   BOT_MESSAGES_LIST: 'ade:bot:messages:list',
   BOT_STATUS: 'ade:bot:status',
   BOT_PAUSE: 'ade:bot:pause',
@@ -356,11 +361,17 @@ export interface AdeRendererApi {
   coordinator: {
     plan(projectId: string, prompt: string): Promise<{ reply: string; createdTasks: Task[] }>
     preview(projectId: string, prompt: string, scope?: PlanScope): Promise<PlanPreview>
-    confirm(input: ConfirmPlanInput): Promise<{ createdTasks: Task[]; deduplicated: boolean; warnings: string[] }>
+    confirm(input: ConfirmPlanInput): Promise<ConfirmPlanResult>
+    /** 计划卡片的宿主真值：确认记录 / 未确认快照 / 过期替代 / 缺失快照（旧卡） */
+    previewState(projectId: string, previewToken: string): Promise<PlanPreviewState | null>
+    /** 确认已成功但调度失败时只重试启动工作流，不重复创建任务 */
+    retryDispatch(projectId: string, previewToken: string): Promise<PlanPreviewState>
   }
   bot: {
     send(projectId: string, text: string): Promise<BotMessage[]>
     act(projectId: string, messageId: string, actionId: string, note?: string): Promise<BotMessage[]>
+    /** 「基于原需求重新生成」：用卡片里的原话重新走预览，不自动确认 */
+    regeneratePlan(projectId: string, prompt: string): Promise<BotMessage[]>
     listMessages(projectId: string, limit?: number): Promise<BotMessage[]>
     status(projectId: string): Promise<BotStatus>
     pause(projectId: string): Promise<BotStatus>
