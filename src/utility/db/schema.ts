@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 31
+export const SCHEMA_VERSION = 32
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1286,6 +1286,175 @@ const MIGRATIONS: MigrationSpec[] = [
           ON run_checkpoints(task_id, created_at);
       `)
     }
+  },
+  {
+    version: 32,
+    name: 'work_order_core_v32',
+    up: (db) => {
+      // TK-Money V1.4 R4 M5-A（PM-01–PM-05）：需求工单、不可变基线、条件、任务关联、
+      // 生命周期事件与确认幂等账本。全部为新增表，不改既有表。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS work_orders (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'draft'
+            CHECK (state IN ('draft', 'clarifying', 'pending_confirmation', 'active', 'paused', 'in_review', 'closed', 'cancelled')),
+          revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+          baseline_version INTEGER NOT NULL DEFAULT 0 CHECK (baseline_version >= 0),
+          plan_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          confirmed_at TEXT,
+          last_transition_at TEXT,
+          closed_at TEXT,
+          cancelled_at TEXT,
+          paused_at TEXT,
+          CHECK (length(trim(title)) > 0),
+          CHECK (length(trim(owner_id)) > 0)
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_orders_project_state
+          ON work_orders(project_id, state, updated_at);
+
+        CREATE TABLE IF NOT EXISTS work_order_proposals (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'draft'
+            CHECK (status IN ('draft', 'pending_confirmation', 'confirmed', 'superseded', 'cancelled')),
+          target_baseline_version INTEGER NOT NULL CHECK (target_baseline_version >= 1),
+          content_json TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          submitted_at TEXT,
+          confirmed_at TEXT,
+          confirmed_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_proposals_order
+          ON work_order_proposals(order_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS work_order_baselines (
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          version INTEGER NOT NULL CHECK (version >= 1),
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          original_ref_json TEXT NOT NULL,
+          intent_json TEXT NOT NULL,
+          constraints_json TEXT NOT NULL DEFAULT '[]',
+          plan_id TEXT,
+          deadline TEXT,
+          timezone TEXT,
+          pending_authorizations_json TEXT NOT NULL DEFAULT '[]',
+          approved_by TEXT NOT NULL,
+          approved_at TEXT NOT NULL,
+          source_proposal_id TEXT,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (order_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_baselines_order_project
+          ON work_order_baselines(order_id, project_id);
+
+        CREATE TABLE IF NOT EXISTS work_order_criteria (
+          order_id TEXT NOT NULL,
+          baseline_version INTEGER NOT NULL,
+          id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+          required INTEGER NOT NULL CHECK (required IN (0, 1)),
+          statement TEXT NOT NULL,
+          method TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL,
+          source TEXT NOT NULL,
+          target_json TEXT NOT NULL,
+          window_json TEXT,
+          verifier TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (order_id, baseline_version, id),
+          FOREIGN KEY (order_id, baseline_version)
+            REFERENCES work_order_baselines(order_id, version) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_criteria_order
+          ON work_order_criteria(order_id, baseline_version);
+
+        CREATE TABLE IF NOT EXISTS work_order_task_links (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          baseline_version INTEGER NOT NULL,
+          purpose TEXT NOT NULL CHECK (purpose IN ('direct', 'support', 'exploration')),
+          criterion_ids_json TEXT NOT NULL DEFAULT '[]',
+          supports_json TEXT NOT NULL DEFAULT '[]',
+          purpose_note TEXT NOT NULL DEFAULT '',
+          question TEXT,
+          stop_condition TEXT,
+          review_at TEXT,
+          resource_limit TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (order_id, baseline_version)
+            REFERENCES work_order_baselines(order_id, version) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_task_links_order
+          ON work_order_task_links(order_id, baseline_version);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_work_order_task_links_task
+          ON work_order_task_links(task_id);
+
+        CREATE TABLE IF NOT EXISTS work_order_transitions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL CHECK (seq >= 1),
+          action TEXT NOT NULL,
+          from_state TEXT NOT NULL,
+          to_state TEXT NOT NULL,
+          from_revision INTEGER NOT NULL,
+          to_revision INTEGER NOT NULL,
+          baseline_version INTEGER NOT NULL,
+          actor TEXT NOT NULL,
+          reason TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          UNIQUE (order_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_transitions_order
+          ON work_order_transitions(order_id, seq);
+
+        CREATE TABLE IF NOT EXISTS work_order_requests (
+          request_id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          proposal_id TEXT NOT NULL,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          request_kind TEXT NOT NULL DEFAULT 'confirm' CHECK (request_kind IN ('confirm')),
+          fingerprint TEXT NOT NULL,
+          response_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_requests_order
+          ON work_order_requests(order_id, created_at);
+
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_baselines_no_update
+        BEFORE UPDATE ON work_order_baselines
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_baselines is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_baselines_no_delete
+        BEFORE DELETE ON work_order_baselines
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_baselines is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_criteria_no_update
+        BEFORE UPDATE ON work_order_criteria
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_criteria is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_criteria_no_delete
+        BEFORE DELETE ON work_order_criteria
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_criteria is append-only');
+        END;
+      `)
+    }
   }
 ]
 
@@ -1378,7 +1547,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v30 新增宿主 Runtime 适配器观测指纹表，升级前留一份可回退备份
       { exists: hasSchema, version: 30, suffix: 'runtime-adapter-observations-v30' },
       // v31 新增长程执行检查点表，升级前留一份可回退备份
-      { exists: hasSchema, version: 31, suffix: 'run-checkpoints-v31' }
+      { exists: hasSchema, version: 31, suffix: 'run-checkpoints-v31' },
+      // v32 新增需求工单、基线、条件、任务关联与确认幂等账本，升级前留一份可回退备份
+      { exists: hasSchema, version: 32, suffix: 'work-orders-v32' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
