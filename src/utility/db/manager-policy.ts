@@ -13,6 +13,10 @@ export interface ManagerSettings {
   /** 是否让对话回合走 Manager 路径；关闭时保持既有意图分类路径 */
   enabled: boolean
   policy: ManagerPolicy
+  /** 设置版本：每次写入加一；旧数据没有该字段时按 0 读 */
+  revision: number
+  /** 最后写入时间（ISO）；旧数据没有该字段时为空串 */
+  updatedAt: string
 }
 
 const KEY_PREFIX = 'manager_settings:'
@@ -22,7 +26,7 @@ export function managerSettingsKey(projectId: string): string {
 }
 
 function defaultSettings(): ManagerSettings {
-  return { enabled: false, policy: { ...DEFAULT_MANAGER_POLICY } }
+  return { enabled: false, policy: { ...DEFAULT_MANAGER_POLICY }, revision: 0, updatedAt: '' }
 }
 
 function asBoolean(value: unknown): boolean {
@@ -31,6 +35,11 @@ function asBoolean(value: unknown): boolean {
 
 function asLimit(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return Math.floor(value)
+}
+
+function asRevision(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0
   return Math.floor(value)
 }
 
@@ -50,6 +59,8 @@ function parseSettings(raw: unknown): ManagerSettings {
       : {}
   return {
     enabled: asBoolean(record.enabled),
+    revision: asRevision(record.revision),
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
     policy: {
       autoDispatchApprovedTasks: asBoolean(policyRaw.autoDispatchApprovedTasks),
       autoReprioritizePendingTasks: asBoolean(policyRaw.autoReprioritizePendingTasks),
@@ -81,7 +92,8 @@ export interface ManagerSettingsPatch {
 export function updateManagerSettings(
   store: AdeStore,
   projectId: string,
-  patch: ManagerSettingsPatch
+  patch: ManagerSettingsPatch,
+  options?: { recordAudit?: boolean }
 ): ManagerSettings {
   const id = projectId.trim()
   if (!id) throw new Error('项目 id 不能为空')
@@ -89,8 +101,11 @@ export function updateManagerSettings(
 
   const current = getManagerSettings(store, id)
   const mergedPolicy: ManagerPolicy = { ...current.policy, ...(patch.policy ?? {}) }
+  const updatedAt = nowIso()
   const next: ManagerSettings = {
     enabled: patch.enabled === undefined ? current.enabled : patch.enabled === true,
+    revision: current.revision + 1,
+    updatedAt,
     policy: {
       autoDispatchApprovedTasks: mergedPolicy.autoDispatchApprovedTasks === true,
       autoReprioritizePendingTasks: mergedPolicy.autoReprioritizePendingTasks === true,
@@ -108,18 +123,20 @@ export function updateManagerSettings(
          VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
       )
-      .run(managerSettingsKey(id), JSON.stringify(next), nowIso())
+      .run(managerSettingsKey(id), JSON.stringify(next), updatedAt)
   })
 
-  store.recordAudit({
-    projectId: id,
-    actor: 'ceo',
-    action: 'manager.settings_updated',
-    eventType: 'manager',
-    decision: 'allowed',
-    reason: `Manager 设置更新：enabled=${next.enabled}`,
-    metadataJson: JSON.stringify(next)
-  })
+  if (options?.recordAudit !== false) {
+    store.recordAudit({
+      projectId: id,
+      actor: 'ceo',
+      action: 'manager.settings_updated',
+      eventType: 'manager',
+      decision: 'allowed',
+      reason: `Manager 设置更新：enabled=${next.enabled}（v${next.revision}）`,
+      metadataJson: JSON.stringify(next)
+    })
+  }
 
   return next
 }

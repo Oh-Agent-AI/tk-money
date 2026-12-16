@@ -1,0 +1,591 @@
+/**
+ * 项目设置 → Manager 的纯规则与界面辅助（INT-11B / INT-16 UI）。
+ *
+ * 只做草稿形状、差异说明与表单组装；授权/计费规则仍以宿主 shared/cost-authorization.ts、
+ * shared/manager-contracts.ts 为准，界面不另写一套判断。
+ */
+import type { BotAction, BotMessage, RuntimeInfo, RuntimeProviderId, AgentRole } from '@shared/contracts'
+import type {
+  ManagerCostSpendView,
+  ManagerEventType,
+  ManagerManualEventView,
+  ManagerPolicy,
+  ManagerRuntimeBindingView,
+  ManagerSettingsPatch,
+  ManagerSettingsState,
+  ManagerSettingsView
+} from '@shared/manager-contracts'
+import type {
+  ConfirmCostAuthorizationInput,
+  CostAuthorization,
+  CostBillingMode
+} from '@shared/cost-authorization'
+import { RUNTIME_SHORT_NAME } from '../components/chat/agent-switcher-helpers'
+
+export const AUTO_POLICY_KEYS = [
+  'autoDispatchApprovedTasks',
+  'autoReprioritizePendingTasks',
+  'autoReviewInternalDeliveries',
+  'autoRecoverFailedTasks'
+] as const
+export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
+
+export const MANAGER_ENABLE_META = {
+  label: '启用 Manager',
+  impact:
+    '开启后，本项目的对话与后台事件走 Manager 回合；关闭后回到原有对话意图路径。启用只代表可以对话与提案，自动动作仍需逐项授权。'
+} as const
+
+export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact: string }> = {
+  autoDispatchApprovedTasks: {
+    label: '自动派发已批准任务',
+    impact:
+      '仅限已确认计划中、依赖已满足且可自动执行的待办任务。Manager 只请求唤醒调度器，不等于指定任务已经启动。'
+  },
+  autoReprioritizePendingTasks: {
+    label: '自动调整优先级',
+    impact: '只作用于可调整的待办项（未启动任务），不会修改正在运行、待验收或已完成的任务。'
+  },
+  autoReviewInternalDeliveries: {
+    label: '自动验收内部交付',
+    impact: '按验收契约检查版本与证据后自动验收内部交付；对外发布仍需单独审批，不在自动范围内。'
+  },
+  autoRecoverFailedTasks: {
+    label: '自动恢复失败任务',
+    impact:
+      '允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
+  }
+}
+
+export const MANAGER_LIMIT_META = {
+  maxRecoveryAttempts: {
+    label: '最大恢复次数',
+    impact: '跨回合累计的自动恢复次数上限；0 表示不可自动增加恢复尝试。已用次数来自持久账本。'
+  },
+  maxAdditionalTasks: {
+    label: '最大新增任务数',
+    impact: '计划补丁可累计新增的任务数上限；0 表示不可自动增加任务。'
+  }
+} as const
+
+export interface ManagerSettingsDraft {
+  enabled: boolean
+  policy: Record<AutoPolicyKey, boolean>
+  maxRecoveryAttempts: string
+  maxAdditionalTasks: string
+}
+
+export function managerDraftFromSettings(settings: ManagerSettingsState): ManagerSettingsDraft {
+  return {
+    enabled: settings.enabled,
+    policy: {
+      autoDispatchApprovedTasks: settings.policy.autoDispatchApprovedTasks,
+      autoReprioritizePendingTasks: settings.policy.autoReprioritizePendingTasks,
+      autoReviewInternalDeliveries: settings.policy.autoReviewInternalDeliveries,
+      autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks
+    },
+    maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
+    maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)
+  }
+}
+
+/** 数字输入草稿转数字：留空按 0（不可自动增加）；非法值原样交给宿主 zod 拒绝。 */
+export function parseManagerLimit(text: string): number {
+  const trimmed = text.trim()
+  if (trimmed === '') return 0
+  return Number(trimmed)
+}
+
+/** 保存前组装最小 patch：只发送与服务器快照不同的字段。 */
+export function buildManagerSettingsPatch(
+  settings: ManagerSettingsState,
+  draft: ManagerSettingsDraft
+): ManagerSettingsPatch {
+  const patch: ManagerSettingsPatch = {}
+  if (draft.enabled !== settings.enabled) patch.enabled = draft.enabled
+  const policy: Partial<ManagerPolicy> = {}
+  for (const key of AUTO_POLICY_KEYS) {
+    if (draft.policy[key] !== settings.policy[key]) policy[key] = draft.policy[key]
+  }
+  const recovery = parseManagerLimit(draft.maxRecoveryAttempts)
+  if (!Object.is(recovery, settings.policy.maxRecoveryAttempts)) policy.maxRecoveryAttempts = recovery
+  const additional = parseManagerLimit(draft.maxAdditionalTasks)
+  if (!Object.is(additional, settings.policy.maxAdditionalTasks)) policy.maxAdditionalTasks = additional
+  if (Object.keys(policy).length > 0) patch.policy = policy
+  return patch
+}
+
+export function isManagerDraftDirty(settings: ManagerSettingsState, draft: ManagerSettingsDraft): boolean {
+  return Object.keys(buildManagerSettingsPatch(settings, draft)).length > 0
+}
+
+export function hasAutoManagerPermission(policy: ManagerPolicy): boolean {
+  return AUTO_POLICY_KEYS.some((key) => policy[key])
+}
+
+export function formatManagerLimit(value: number | string): string {
+  const parsed = typeof value === 'string' ? parseManagerLimit(value) : value
+  if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
+    return typeof value === 'string' ? `无效输入「${value}」` : '无效取值'
+  }
+  return parsed === 0 ? '不可自动增加' : `最多 ${parsed}`
+}
+
+export interface ManagerImpactRow {
+  field: string
+  label: string
+  before: string
+  after: string
+  impact: string
+}
+
+const onOff = (value: boolean): string => (value ? '开启' : '关闭')
+
+/** 保存前/冲突时的字段差异与影响说明：权限范围逐项列出，预算影响另行给出。 */
+export function describeManagerDraftChanges(
+  settings: ManagerSettingsState,
+  draft: ManagerSettingsDraft
+): ManagerImpactRow[] {
+  const rows: ManagerImpactRow[] = []
+  if (draft.enabled !== settings.enabled) {
+    rows.push({
+      field: 'enabled',
+      label: MANAGER_ENABLE_META.label,
+      before: onOff(settings.enabled),
+      after: onOff(draft.enabled),
+      impact: MANAGER_ENABLE_META.impact
+    })
+  }
+  for (const key of AUTO_POLICY_KEYS) {
+    if (draft.policy[key] !== settings.policy[key]) {
+      rows.push({
+        field: key,
+        label: MANAGER_POLICY_META[key].label,
+        before: onOff(settings.policy[key]),
+        after: onOff(draft.policy[key]),
+        impact: MANAGER_POLICY_META[key].impact
+      })
+    }
+  }
+  for (const key of ['maxRecoveryAttempts', 'maxAdditionalTasks'] as const) {
+    const beforeValue = settings.policy[key]
+    const afterValue = parseManagerLimit(draft[key])
+    if (!Object.is(beforeValue, afterValue) || formatManagerLimit(beforeValue) !== formatManagerLimit(draft[key])) {
+      rows.push({
+        field: key,
+        label: MANAGER_LIMIT_META[key].label,
+        before: formatManagerLimit(beforeValue),
+        after: formatManagerLimit(draft[key]),
+        impact: MANAGER_LIMIT_META[key].impact
+      })
+    }
+  }
+  return rows
+}
+
+export const COST_BILLING_MODE_LABEL: Record<CostBillingMode, string> = {
+  free: '免费',
+  subscription: '订阅',
+  pay_as_you_go: '按量付费'
+}
+
+export const COST_BILLING_MODES_UI: readonly CostBillingMode[] = ['free', 'subscription', 'pay_as_you_go']
+
+export const COST_BILLING_MODE_HINT: Record<CostBillingMode, string> = {
+  free: '本地免费执行：只在明确确认所选运行时不产生外部扣费时记 0。',
+  subscription: '使用已绑定的订阅额度：不得按免费计入实际支出，费用未知时保持未知。',
+  pay_as_you_go: '调用前按可信单次上限预占额外支出额度，再发起调用；结果不明时保留待对账。'
+}
+
+export const COST_AUTHORIZATION_STATUS_LABEL: Record<CostAuthorization['status'], string> = {
+  unconfirmed: '待确认',
+  active: '已生效',
+  revoked: '已撤销'
+}
+
+export const MANAGER_MODE_LABEL: Record<ManagerMode, string> = {
+  disabled: '未启用',
+  enabled: '已启用',
+  paused: '已暂停',
+  revoked: '已撤销'
+}
+
+export const MANAGER_MODE_DETAIL: Record<ManagerMode, string> = {
+  disabled: 'Manager 未启用：继续沿用旧版对话路径，不处理后台事件。',
+  enabled: 'Manager 已启用：按已授权的自动动作范围处理；每项自动动作仍需单独开关。',
+  paused: '已暂停：不领取新事件、不执行自动动作；CEO 对话仍然可用。',
+  revoked: '自动管理权限已撤销：仅保留对话与提案，排队与重试的动作会按新权限重新核验。'
+}
+
+export type ManagerMode = 'disabled' | 'enabled' | 'paused' | 'revoked'
+
+export function deriveManagerMode(
+  settings: ManagerSettingsState | null | undefined,
+  paused: boolean
+): ManagerMode {
+  if (!settings || !settings.enabled) return 'disabled'
+  if (paused) return 'paused'
+  if (!hasAutoManagerPermission(settings.policy)) return 'revoked'
+  return 'enabled'
+}
+
+export function managerBudgetImpactText(auth: CostAuthorization): string {
+  const flag =
+    auth.status === 'active' && auth.billingMode
+      ? `当前计费方式已生效：${COST_BILLING_MODE_LABEL[auth.billingMode]}`
+      : `当前费用授权：${COST_AUTHORIZATION_STATUS_LABEL[auth.status]}`
+  return (
+    `预算影响：${flag}。开启自动动作只会增加 Manager 回合触发的模型调用，` +
+    '每次调用仍逐次经过费用门禁（未确认计费方式时不会发出）；' +
+    'Worker 的生产预算与费用预占走独立入口，不由此处授权。'
+  )
+}
+
+// ==================== 费用授权草稿 ====================
+
+export interface CostAuthorizationDraft {
+  billingMode: CostBillingMode
+  allowedRuntimeIds: string[]
+  freeConfirmed: boolean
+  extraSpendCapUsd: string
+  perCallCapUsd: string
+  perCallCapEvidenceRef: string
+  subscriptionSource: string
+  subscriptionDailyCallLimit: string
+  note: string
+}
+
+export function costDraftFromAuthorization(auth: CostAuthorization): CostAuthorizationDraft {
+  return {
+    billingMode: auth.billingMode ?? 'free',
+    allowedRuntimeIds: [...auth.allowedRuntimeIds],
+    freeConfirmed: auth.status === 'active' && auth.billingMode === 'free',
+    extraSpendCapUsd: auth.billingMode === 'pay_as_you_go' ? String(auth.extraSpendCapUsd) : '',
+    perCallCapUsd: auth.perCallCap ? String(auth.perCallCap.amountUsd) : '',
+    perCallCapEvidenceRef: auth.perCallCap?.evidenceRef ?? '',
+    subscriptionSource: auth.subscription?.source ?? '',
+    subscriptionDailyCallLimit:
+      auth.subscription && auth.subscription.dailyCallLimit !== null
+        ? String(auth.subscription.dailyCallLimit)
+        : '',
+    note: auth.note ?? ''
+  }
+}
+
+function costDraftKey(draft: CostAuthorizationDraft): string {
+  return JSON.stringify({
+    billingMode: draft.billingMode,
+    allowedRuntimeIds: [...draft.allowedRuntimeIds].sort(),
+    freeConfirmed: draft.freeConfirmed,
+    extraSpendCapUsd: draft.extraSpendCapUsd.trim(),
+    perCallCapUsd: draft.perCallCapUsd.trim(),
+    perCallCapEvidenceRef: draft.perCallCapEvidenceRef.trim(),
+    subscriptionSource: draft.subscriptionSource.trim(),
+    subscriptionDailyCallLimit: draft.subscriptionDailyCallLimit.trim(),
+    note: draft.note.trim()
+  })
+}
+
+/** 与"上次同步/保存的草稿基准"比较，而不是直接和服务器当前授权比较。 */
+export function isCostDraftDirty(
+  draft: CostAuthorizationDraft,
+  base: CostAuthorizationDraft | null | undefined
+): boolean {
+  if (!base) return false
+  return costDraftKey(draft) !== costDraftKey(base)
+}
+
+function parseDraftNumber(text: string): number | undefined {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  return Number(trimmed)
+}
+
+/**
+ * 组装确认授权的入参：只带当前计费模式有效的字段。
+ * 空白必填项保持缺失（交给宿主校验并显示宿主文本），不在这里复制一份业务判断。
+ */
+export function buildConfirmCostAuthorizationInput(
+  projectId: string,
+  draft: CostAuthorizationDraft
+): ConfirmCostAuthorizationInput {
+  const note = draft.note.trim()
+  const base = {
+    projectId,
+    allowedRuntimeIds: [...draft.allowedRuntimeIds],
+    extraSpendCapUsd: 0,
+    currency: 'USD',
+    ...(note ? { note } : {})
+  }
+  if (draft.billingMode === 'free') {
+    return { ...base, billingMode: 'free' }
+  }
+  if (draft.billingMode === 'subscription') {
+    const source = draft.subscriptionSource.trim()
+    const dailyRaw = draft.subscriptionDailyCallLimit.trim()
+    const daily = dailyRaw === '' ? null : Number(dailyRaw)
+    return {
+      ...base,
+      billingMode: 'subscription',
+      ...(source ? { subscriptionSource: source } : {}),
+      subscriptionDailyCallLimit: daily
+    }
+  }
+  const perCall = parseDraftNumber(draft.perCallCapUsd)
+  const evidence = draft.perCallCapEvidenceRef.trim()
+  const capRaw = draft.extraSpendCapUsd.trim()
+  return {
+    ...base,
+    billingMode: 'pay_as_you_go',
+    extraSpendCapUsd: capRaw === '' ? Number.NaN : Number(capRaw),
+    ...(perCall !== undefined ? { perCallCapUsd: perCall } : {}),
+    ...(evidence ? { perCallCapEvidenceRef: evidence } : {})
+  }
+}
+
+export interface CostRuntimeOption {
+  id: RuntimeProviderId
+  label: string
+  probe: RuntimeInfo | null
+  boundRoles: AgentRole[]
+  authorized: boolean
+}
+
+export function runtimeLabel(runtimeId: RuntimeProviderId | string): string {
+  return RUNTIME_SHORT_NAME[runtimeId as RuntimeProviderId] ?? runtimeId
+}
+
+/**
+ * 允许的运行时选项：已探测到的运行时优先，另补上当前绑定的、授权里已有的
+ * 以及草稿里已勾选的（已授权但当前离线/探测失败的运行时必须仍可查看与保留）。
+ */
+export function buildCostRuntimeOptions(
+  view: ManagerSettingsView,
+  draft: CostAuthorizationDraft | null
+): CostRuntimeOption[] {
+  const byId = new Map<string, CostRuntimeOption>()
+  const ensure = (id: string): CostRuntimeOption => {
+    let option = byId.get(id)
+    if (!option) {
+      option = {
+        id: id as RuntimeProviderId,
+        label: runtimeLabel(id),
+        probe: null,
+        boundRoles: [],
+        authorized: false
+      }
+      byId.set(id, option)
+    }
+    return option
+  }
+  for (const info of view.runtimes) {
+    ensure(info.id).probe = info
+  }
+  for (const binding of view.runtimeBindings) {
+    const option = ensure(binding.binding.runtimeId)
+    if (!option.boundRoles.includes(binding.binding.agentRole)) {
+      option.boundRoles.push(binding.binding.agentRole)
+    }
+    if (!option.probe && binding.probe) option.probe = binding.probe
+  }
+  for (const id of view.costAuthorization.allowedRuntimeIds) ensure(id).authorized = true
+  for (const id of draft?.allowedRuntimeIds ?? []) ensure(id)
+  return [...byId.values()]
+}
+
+export interface CostSpendSummary {
+  committedUsd: number
+  reservedUsd: number
+  settledUsd: number
+  remainingUsd: number | null
+  expiredCount: number
+  subscriptionCallsToday: number
+  subscriptionRemainingCalls: number | null
+}
+
+export function costSpendSummary(
+  auth: CostAuthorization,
+  spend: ManagerCostSpendView
+): CostSpendSummary {
+  const active = auth.status === 'active'
+  const remainingUsd =
+    active && auth.billingMode === 'pay_as_you_go'
+      ? Math.max(0, auth.extraSpendCapUsd - spend.committedUsd)
+      : null
+  const limit = auth.subscription?.dailyCallLimit ?? null
+  const subscriptionRemainingCalls =
+    active && auth.billingMode === 'subscription' && limit !== null
+      ? Math.max(0, limit - spend.subscriptionCallsToday)
+      : null
+  return {
+    committedUsd: spend.committedUsd,
+    reservedUsd: spend.reservedUsd,
+    settledUsd: spend.settledUsd,
+    remainingUsd,
+    expiredCount: spend.expiredCount,
+    subscriptionCallsToday: spend.subscriptionCallsToday,
+    subscriptionRemainingCalls
+  }
+}
+
+export function formatUsd(value: number): string {
+  return `$${value.toFixed(2)}`
+}
+
+export interface CostSummaryItem {
+  label: string
+  value: string
+}
+
+/** 服务器当前授权摘要（不以草稿/自然语言推断状态）。 */
+export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryItem[] {
+  const items: CostSummaryItem[] = [
+    { label: '状态', value: COST_AUTHORIZATION_STATUS_LABEL[auth.status] },
+    {
+      label: '计费方式',
+      value: auth.billingMode ? COST_BILLING_MODE_LABEL[auth.billingMode] : '—'
+    },
+    {
+      label: '允许的运行时',
+      value: auth.allowedRuntimeIds.length > 0 ? auth.allowedRuntimeIds.map(runtimeLabel).join('、') : '—'
+    }
+  ]
+  if (auth.billingMode === 'free') {
+    items.push({
+      label: '免费确认',
+      value: auth.status === 'active' ? 'CEO 已确认无外部扣费（记 0）' : '尚未确认无外部扣费'
+    })
+  }
+  if (auth.billingMode === 'pay_as_you_go') {
+    items.push({
+      label: '额外支出上限',
+      value: `${formatUsd(auth.extraSpendCapUsd)}（${auth.extraSpendCapUsd === 0 ? '禁止新增扣费' : auth.currency}）`
+    })
+    items.push({
+      label: '单次调用上限',
+      value: auth.perCallCap ? formatUsd(auth.perCallCap.amountUsd) : '缺少可信单次上限'
+    })
+    items.push({
+      label: '单次上限依据',
+      value: auth.perCallCap?.evidenceRef?.trim() || '未填写'
+    })
+  }
+  if (auth.billingMode === 'subscription') {
+    items.push({
+      label: '订阅额度来源',
+      value: auth.subscription?.source?.trim() || '未填写'
+    })
+    items.push({
+      label: '每日调用上限',
+      value:
+        auth.subscription?.dailyCallLimit == null
+          ? '不按次数限制（留空）'
+          : `${auth.subscription.dailyCallLimit} 次/日`
+    })
+  }
+  items.push({ label: '授权 ID', value: auth.authorizationId })
+  if (auth.decidedAt) items.push({ label: '决定时间', value: formatManagerTime(auth.decidedAt) })
+  if (auth.revokedAt) items.push({ label: '撤销时间', value: formatManagerTime(auth.revokedAt) })
+  if (auth.note) items.push({ label: '备注', value: auth.note })
+  return items
+}
+
+export function costAuthorizationStatusDetail(auth: CostAuthorization): string {
+  switch (auth.status) {
+    case 'unconfirmed':
+      return '计费方式待确认：在确认之前，Manager 不会发起任何外部模型调用（旧项目升级后同样视为待确认）。'
+    case 'revoked':
+      return '费用授权已撤销：此后不再发起新的自动化调用；已产生的预占与费用保留，仍需对账。需要继续时在下方重新确认。'
+    case 'active':
+      return '费用授权已生效：Manager 每次模型调用前仍会逐次核验授权、运行时、上限与对账状态。'
+  }
+}
+
+/** 草稿摘要（冲突时和服务器最新授权并排展示差异，不改变任何业务状态）。 */
+export function describeCostDraft(draft: CostAuthorizationDraft): CostSummaryItem[] {
+  const items: CostSummaryItem[] = [
+    { label: '计费方式', value: COST_BILLING_MODE_LABEL[draft.billingMode] },
+    {
+      label: '允许的运行时',
+      value: draft.allowedRuntimeIds.length > 0 ? draft.allowedRuntimeIds.map(runtimeLabel).join('、') : '—'
+    }
+  ]
+  if (draft.billingMode === 'free') {
+    items.push({ label: '免费确认', value: draft.freeConfirmed ? '已勾选确认无外部扣费' : '尚未勾选确认' })
+  }
+  if (draft.billingMode === 'subscription') {
+    items.push({ label: '订阅额度来源', value: draft.subscriptionSource.trim() || '未填写' })
+    items.push({
+      label: '每日调用上限',
+      value:
+        draft.subscriptionDailyCallLimit.trim() === ''
+          ? '不按次数限制（留空）'
+          : `${draft.subscriptionDailyCallLimit.trim()} 次/日（按 UTC 自然日）`
+    })
+  }
+  if (draft.billingMode === 'pay_as_you_go') {
+    items.push({
+      label: '额外支出上限（USD）',
+      value: draft.extraSpendCapUsd.trim() === '' ? '未填写' : `$${draft.extraSpendCapUsd.trim()}`
+    })
+    items.push({
+      label: '单次调用上限（USD）',
+      value: draft.perCallCapUsd.trim() === '' ? '未填写' : `$${draft.perCallCapUsd.trim()}`
+    })
+    items.push({ label: '单次上限依据', value: draft.perCallCapEvidenceRef.trim() || '未填写' })
+  }
+  if (draft.note.trim()) items.push({ label: '备注', value: draft.note.trim() })
+  return items
+}
+
+// ==================== 事件与暂停控件辅助 ====================
+
+export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
+  ceo_request: 'CEO 对话请求',
+  task_failed: '任务失败',
+  task_review_ready: '待验收交付',
+  metric_updated: '指标更新'
+}
+
+/** 费用门禁导致的事件失败（按宿主的稳定错误码判断，不解析自然语言）。 */
+export function isCostRelatedManagerError(lastError: string | null | undefined): boolean {
+  if (!lastError) return false
+  return lastError.includes('MANAGER_COST_NOT_AUTHORIZED') || lastError.includes('[COST_')
+}
+
+export function formatManagerTime(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return iso
+  return new Date(ms).toLocaleString()
+}
+
+/** 最近一条尚未操作的「恢复执行」消息动作（复用现有 resumeAction 路径，不另造恢复语义）。 */
+export function findPendingResumeAction(
+  messages: readonly BotMessage[],
+  actedMessageIds: readonly string[]
+): { messageId: string; action: BotAction } | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!
+    if (message.actedAt !== null || actedMessageIds.includes(message.id)) continue
+    const action = message.actions.find((candidate) => candidate.type === 'resume')
+    if (action) return { messageId: message.id, action }
+  }
+  return null
+}
+
+/** 某个角色的绑定与探测结果摘要（设置页运行环境栏用）。 */
+export function describeRuntimeBinding(binding: ManagerRuntimeBindingView): string {
+  const parts: string[] = [runtimeLabel(binding.binding.runtimeId)]
+  parts.push(binding.binding.scope === 'project' ? '项目覆盖' : '全局默认')
+  if (binding.binding.modelOverride) parts.push(`模型 ${binding.binding.modelOverride}`)
+  return parts.join(' · ')
+}
+
+/** 待人工恢复事件可用的下一步文案。 */
+export function manualEventNextStep(event: ManagerManualEventView): string {
+  if (isCostRelatedManagerError(event.lastError)) {
+    return '先到「费用授权」补齐计费方式、运行时或额度，再恢复并重试；只继续未完成动作。'
+  }
+  return '修复失败原因后恢复并重试；事件回到待处理，只继续未完成动作。'
+}

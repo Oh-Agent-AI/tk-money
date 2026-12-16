@@ -81,6 +81,13 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type {
+  ManagerEventRetryInput,
+  ManagerEventRetryResult,
+  ManagerManualEventView,
+  ManagerSettingsUpdateInput,
+  ManagerSettingsView
+} from './manager-contracts'
 
 export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
@@ -93,6 +100,10 @@ export const IPC_CHANNELS = {
   PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
   PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
   PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
+  MANAGER_SETTINGS_GET: 'ade:manager:settings:get',
+  MANAGER_SETTINGS_UPDATE: 'ade:manager:settings:update',
+  MANAGER_EVENTS_LIST_MANUAL: 'ade:manager:events:manual:list',
+  MANAGER_EVENT_RETRY: 'ade:manager:event:retry',
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
@@ -257,6 +268,16 @@ export interface AdeRendererApi {
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
+  }
+  manager: {
+    /** 项目设置页的服务端快照：设置与版本、费用授权、运行时绑定与探测缓存、待人工恢复事件 */
+    getSettings(projectId: string): Promise<ManagerSettingsView>
+    /** 带 expectedRevision 的乐观并发写入；旧版本提交被拒绝且不写入 */
+    updateSettings(input: ManagerSettingsUpdateInput): Promise<ManagerSettingsView>
+    /** 只读取待人工恢复事件（刷新事件列表不重拉也不覆盖设置草稿） */
+    listManualEvents(projectId: string): Promise<ManagerManualEventView[]>
+    /** 把一条 needs_manual 事件放回待处理并立即尝试处理 */
+    retryEvent(input: ManagerEventRetryInput): Promise<ManagerEventRetryResult>
   }
   memory: {
     list(projectId: string): Promise<ProjectMemoryOverview>

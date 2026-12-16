@@ -2,18 +2,29 @@ import { useEffect, useRef, useState } from 'react'
 import { CircleAlert, Loader2 } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { DEFAULT_BOT_NAME } from '@shared/bot-profile'
+import {
+  MANAGER_MODE_DETAIL,
+  MANAGER_MODE_LABEL,
+  deriveManagerMode
+} from '@renderer/lib/manager-settings-helpers'
 import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
 import { ChatMessageItem } from './ChatMessage'
 import { LiveTurnBlock } from './LiveTurnBlock'
 import { ConversationComposer } from './ConversationComposer'
+import { BotPauseButton } from '../bot/BotPauseButton'
+import { BotResumeActionButton } from '../bot/BotResumeActionButton'
 
 const NEAR_BOTTOM_THRESHOLD_PX = 80
 
 export function ChatStream() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const selectedProjectName = useAdeStore(
+    (s) => s.projects.find((project) => project.id === s.selectedProjectId)?.name ?? null
+  )
   const tasks = useAdeStore((s) => s.tasks)
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)
@@ -28,6 +39,9 @@ export function ChatStream() {
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const managerView = useManagerSettingsStore((s) =>
+    s.view && s.view.projectId === s.projectId ? s.view : null
+  )
 
   const [draft, setDraft] = useState('')
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -76,6 +90,8 @@ export function ChatStream() {
   // 没选中项目时谈不上「有没有接入 Agent」：空状态保持原样，不出接入提示
   const emptyStateHasAgent = !selectedProjectId || hasAgent
   const botName = profile?.name?.trim() || DEFAULT_BOT_NAME
+  const paused = status?.state === 'paused'
+  const mode = deriveManagerMode(managerView?.settings, paused)
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
@@ -93,6 +109,36 @@ export function ChatStream() {
           </span>
         </div>
       )}
+
+      {/* 对话页的模式与暂停状态：只读 store 快照，暂停/恢复复用现有控件与 resume 动作 */}
+      <div
+        data-testid="chat-manager-status"
+        className="px-4 py-1.5 border-b border-border bg-panel/60 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0"
+      >
+        <span className="text-fg-muted shrink-0">
+          当前项目：<span className="text-foreground font-medium">{selectedProjectName ?? '—'}</span>
+        </span>
+        <span className="text-fg-muted shrink-0">
+          管理模式：
+          <span data-testid="chat-manager-mode" className="text-foreground font-medium">
+            {MANAGER_MODE_LABEL[mode]}
+          </span>
+        </span>
+        <span className="text-fg-muted shrink-0">
+          暂停状态：<span className="text-foreground">{paused ? '已暂停' : '未暂停'}</span>
+        </span>
+        <span className="text-fg-subtle min-w-0 flex-1 truncate" title={MANAGER_MODE_DETAIL[mode]}>
+          {MANAGER_MODE_DETAIL[mode]}
+        </span>
+        {selectedProjectId && managerView?.settings.enabled && !paused && (
+          <BotPauseButton
+            label="暂停自动动作"
+            title="暂停自动动作（与对话输入舱的暂停控件相同）"
+            onPause={() => void useBotStore.getState().pause(selectedProjectId)}
+          />
+        )}
+        {selectedProjectId && paused && <BotResumeActionButton projectId={selectedProjectId} />}
+      </div>
 
       <div
         ref={scrollRef}

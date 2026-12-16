@@ -317,6 +317,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     trigger?: 'event'
     /** 本回合 ID，用于把已生效的动作与事件领取对应起来（INT-15） */
     turnId?: string
+    /** 项目已暂停（INT-11A）：CEO 对话仍可用，但非 ceo_confirm 的自动动作不执行 */
+    paused?: boolean
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -397,7 +399,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             ...(skills ? { skills } : {}),
             ...(input.turnId ? { turnId: input.turnId } : {}),
             startWorkflow: options.startWorkflow,
-            resetTaskFailures: options.resetTaskFailures
+            resetTaskFailures: options.resetTaskFailures,
+            paused: input.paused === true
           })
         ],
         policy: settings.policy,

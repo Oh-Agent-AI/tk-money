@@ -226,7 +226,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
         }
       })
-      return runner.run({ projectId: targetProjectId, text: eventText, binding, trigger: 'event', turnId })
+      return runner.run({
+        projectId: targetProjectId,
+        text: eventText,
+        binding,
+        trigger: 'event',
+        turnId,
+        paused: Boolean(store.getBotState(targetProjectId)?.paused)
+      })
     }
   })
 
@@ -258,6 +265,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     }
     if (!getManagerSettings(store, projectId).enabled) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: 'Manager 未开启' }
+    }
+    if (store.getBotState(projectId)?.paused) {
+      return {
+        status: 'empty',
+        eventIds: [],
+        remainingPending: managerEventDispatcher.pendingCount(projectId),
+        error: '项目已暂停，Manager 的自动处理已暂停'
+      }
     }
     return managerEventDispatcher.drain(projectId, drainOptions)
   }
@@ -468,7 +483,13 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         // 回合期间持有租约并续期，跑得比默认租约久也不会被定时检查当成过期收回。
         const { message, result } = await managerTurnGate.run(projectId, () =>
           holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () =>
-            runner.run({ projectId, text, binding, turnId })
+            runner.run({
+              projectId,
+              text,
+              binding,
+              turnId,
+              paused: Boolean(store.getBotState(projectId)?.paused)
+            })
           )
         )
         const outcome = managerTurnOutcome(result)

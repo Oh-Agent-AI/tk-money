@@ -11,6 +11,14 @@ import {
   getCostAuthorization,
   revokeCostAuthorization
 } from './db/cost-authorization'
+import { countPendingManagerEvents } from './db/manager-events'
+import {
+  listManagerManualEvents,
+  managerEventRetrySchema,
+  managerSettingsUpdateSchema,
+  readManagerSettingsView,
+  updateManagerSettingsChecked
+} from './bot/manager-settings-service'
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
@@ -312,6 +320,43 @@ export function createUtilityRuntime(options?: {
           resolveProjectIdParam(params),
           typeof record.reason === 'string' ? record.reason : ''
         )
+      }
+
+      case IPC_CHANNELS.MANAGER_SETTINGS_GET:
+        return readManagerSettingsView(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.MANAGER_SETTINGS_UPDATE: {
+        const input = managerSettingsUpdateSchema.parse(unwrapSingle<unknown>(params))
+        return updateManagerSettingsChecked(store, input.projectId, input.patch, {
+          expectedRevision: input.expectedRevision,
+          actor: 'ceo'
+        })
+      }
+
+      case IPC_CHANNELS.MANAGER_EVENTS_LIST_MANUAL:
+        return listManagerManualEvents(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.MANAGER_EVENT_RETRY: {
+        const input = managerEventRetrySchema.parse(unwrapSingle<unknown>(params))
+        if (!store.getProject(input.projectId)) throw new Error(`项目不存在: ${input.projectId}`)
+        const retried = bot.retryBlockedManagerEvent(input.projectId, input.eventId)
+        if (!retried) {
+          return {
+            retried: false,
+            eventId: input.eventId,
+            drainStatus: null,
+            error: '事件不存在、不属于当前项目，或不在待人工恢复状态',
+            remainingPending: countPendingManagerEvents(store, input.projectId)
+          }
+        }
+        const drained = await bot.processManagerEvents(input.projectId, { force: true })
+        return {
+          retried: true,
+          eventId: input.eventId,
+          drainStatus: drained.status,
+          error: drained.error ?? null,
+          remainingPending: drained.remainingPending
+        }
       }
 
       case IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET:

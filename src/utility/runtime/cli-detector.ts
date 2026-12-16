@@ -852,6 +852,8 @@ const DEFAULT_DETECT_CONCURRENCY = 2
 
 export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
   detect(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]>
+  /** 只读最近一次成功探测的缓存（含探测时间），不触发探测 */
+  peek(): { at: number; runtimes: RuntimeInfo[] } | null
 } {
   const now = deps.now ?? Date.now
   const ttlMs = deps.ttlMs ?? DEFAULT_DETECT_TTL_MS
@@ -933,7 +935,10 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
     return inFlight.then(decorate)
   }
 
-  return { detect }
+  return {
+    detect,
+    peek: () => (cache ? { at: cache.at, runtimes: decorate(cache.runtimes) } : null)
+  }
 }
 
 const runtimeDetector = createRuntimeDetector({
@@ -944,6 +949,16 @@ const runtimeDetector = createRuntimeDetector({
 export async function detectInstalledRuntimes(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]> {
   const cliRuntimes = await runtimeDetector.detect(options)
   return [...cliRuntimes, buildLocalBuiltinRuntimeInfo()]
+}
+
+/**
+ * 只读探测缓存快照：读取 Manager 设置时用它展示「最近一次探测结果与时间」，
+ * 缺缓存返回 null，绝不为此重新拉起任何 CLI。
+ */
+export function getCachedRuntimeDetection(): { probedAt: string; runtimes: RuntimeInfo[] } | null {
+  const cached = runtimeDetector.peek()
+  if (!cached) return null
+  return { probedAt: new Date(cached.at).toISOString(), runtimes: cached.runtimes }
 }
 
 export interface TestRuntimeConnectivityOptions {
