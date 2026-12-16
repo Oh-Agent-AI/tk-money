@@ -5,7 +5,7 @@
  * - 本文件只放类型、常量与纯函数，不依赖 node 内置模块，也不依赖 zod；
  *   tsconfig.node.json 与 tsconfig.web.json 都会编译 src/shared。
  * - 所有结构都是可 JSON 序列化的普通对象，不含 Date / Map / class 实例。
- * - 状态机只表达生命周期；执行健康度与结果判定（PM-12+）不在本包。
+ * - 状态机只表达生命周期；验收结果、证据、归因与进度契约见本文件后半段（PM-12–15）。
  */
 
 // ==================== 状态机 ====================
@@ -171,6 +171,8 @@ export interface WorkOrderCriterion {
   window: WorkOrderCriterionWindow | null
   /** 核验人 / 验收责任方；必需项必须非空。 */
   verifier: string
+  /** 参考分权重（缺省 1）。只影响 referenceScore，不参与正式验收是否通过的判定。 */
+  weight?: number
 }
 
 export interface WorkOrderBaseline {
@@ -327,6 +329,10 @@ export interface WorkOrderSummary {
   counts: WorkOrderSummaryCounts
   timestamps: WorkOrderSummaryTimestamps
   pendingProposal: WorkOrderProposal | null
+  /** PM-12–PM-15：同版本的缺数判定、证据覆盖与参考分；尚未确认基线时为 null。 */
+  progress: WorkOrderEvaluation | null
+  /** PM-15：最新验收快照与待复核状态；尚未签收时为 null。 */
+  acceptance: WorkOrderAcceptanceState | null
 }
 
 /** Worker 上下文里的条件差距。M5-A 没有验收/度量，因此永远是未知，不能当作 0 或通过。 */
@@ -375,6 +381,283 @@ export interface WorkerWorkOrderContext {
   /** 文档、网页与模型建议不授予权限；执行前仍按授权校验。 */
   authorizationNotice: string
   assembledAt: string
+}
+
+// ==================== 验收、缺数与归因（PM-12–PM-15） ====================
+
+export const WORK_ORDER_CRITERION_RESULT_STATUSES = ['pending', 'unknown', 'passed', 'failed'] as const
+export type WorkOrderCriterionResultStatus = (typeof WORK_ORDER_CRITERION_RESULT_STATUSES)[number]
+
+/**
+ * 工单汇总结果。与 §3 的「进行中、待核验、已达成、部分达成、未达成、无法核验」一一对应：
+ * in_progress / pending_verification / achieved / partial / not_achieved / unverifiable。
+ */
+export const WORK_ORDER_EVALUATION_OUTCOMES = [
+  'in_progress',
+  'pending_verification',
+  'achieved',
+  'partial',
+  'not_achieved',
+  'unverifiable'
+] as const
+export type WorkOrderEvaluationOutcome = (typeof WORK_ORDER_EVALUATION_OUTCOMES)[number]
+
+/** 签收时 CEO 选择的最终结论：已达成 / 部分达成 / 未达成 / 无法核验。 */
+export const WORK_ORDER_ACCEPTANCE_VERDICTS = ['achieved', 'partial', 'not_achieved', 'unverifiable'] as const
+export type WorkOrderAcceptanceVerdict = (typeof WORK_ORDER_ACCEPTANCE_VERDICTS)[number]
+
+export const WORK_ORDER_EVALUATION_ISSUE_CODES = [
+  'EVIDENCE_MISSING',
+  'SCOPE_MISMATCH',
+  'TARGET_NOT_MET',
+  'EVIDENCE_REVOKED',
+  'EVIDENCE_INVALID',
+  'MANUAL_VERIFIER_MISMATCH',
+  'ARTIFACT_NOT_VERIFIED',
+  'CHECKS_INCOMPLETE',
+  'UNRESOLVED_DISPUTE'
+] as const
+export type WorkOrderEvaluationIssueCode = (typeof WORK_ORDER_EVALUATION_ISSUE_CODES)[number]
+
+export type WorkOrderCriterionResultCode =
+  | 'TARGET_MET'
+  | 'TARGET_NOT_MET'
+  | 'EVIDENCE_MISSING'
+  | 'SCOPE_MISMATCH'
+  | 'EVIDENCE_REVOKED'
+  | 'EVIDENCE_INVALID'
+  | 'MANUAL_VERIFIER_MISMATCH'
+  | 'ARTIFACT_NOT_VERIFIED'
+
+/** 单条件判定。任何非 passed 的必需条件都不能签收 achieved。 */
+export interface WorkOrderCriterionResult {
+  criterionId: string
+  statement: string
+  required: boolean
+  target: WorkOrderCriterionTarget
+  weight: number
+  status: WorkOrderCriterionResultStatus
+  actualValue: number | boolean | string | null
+  unit: string | null
+  evidenceId: string | null
+  evidenceHash: string | null
+  evidenceVersion: number | null
+  query: Record<string, unknown> | null
+  observedAt: string | null
+  signedBy: string | null
+  evaluatedAt: string
+  code: WorkOrderCriterionResultCode | null
+  action: string | null
+  retryable: boolean | null
+  reason: string | null
+  /** 参考分：passed=1，failed=0，其余 null。不可用于正式签收。 */
+  score: number | null
+}
+
+/** 失败响应附的具体条件、可恢复动作与是否允许重试（R4 §8）。 */
+export interface WorkOrderEvaluationIssue {
+  code: WorkOrderEvaluationIssueCode
+  /** 条件 id；权限成本核对或争议等非条件阻塞为 null。 */
+  condition: string | null
+  message: string
+  action: string
+  retryable: boolean
+}
+
+/** 参考分与正式验收分离：只对有确定结果的条件按权重平均（与 scoreObjective 同一口径）。 */
+export interface WorkOrderReferenceScore {
+  score: number | null
+  evaluatedCount: number
+  missingDataCount: number
+  note: string
+  items: Array<{ criterionId: string; weight: number; score: number | null }>
+}
+
+export interface WorkOrderAcceptanceChecks {
+  permissionsVerified: boolean
+  costsVerified: boolean
+  note?: string | null
+}
+
+export interface WorkOrderEvaluation {
+  orderId: string
+  baselineVersion: number
+  state: WorkOrderState
+  evaluatedAt: string
+  outcome: WorkOrderEvaluationOutcome
+  results: WorkOrderCriterionResult[]
+  issues: WorkOrderEvaluationIssue[]
+  criteriaTotal: number
+  criteriaRequired: number
+  criteriaOptional: number
+  passedCount: number
+  failedCount: number
+  pendingCount: number
+  unknownCount: number
+  requiredPassedCount: number
+  requiredFailedCount: number
+  requiredPendingCount: number
+  requiredUnknownCount: number
+  /** 有有效核验依据（passed 或 failed 均可）的必需条件数 / 全部必需条件数。 */
+  coveredRequiredCount: number
+  requiredEvidenceCoverage: number
+  coveredCount: number
+  evidenceCoverage: number
+  referenceScore: WorkOrderReferenceScore
+  checks: WorkOrderAcceptanceChecks
+  openDisputeIds: string[]
+  canSignAchieved: boolean
+  /** 结合当前结果与理由后允许选择的结案结论。 */
+  closableVerdicts: WorkOrderAcceptanceVerdict[]
+}
+
+export type WorkOrderEvidenceStatus = 'active' | 'revoked' | 'superseded'
+
+export interface WorkOrderEvidence {
+  id: string
+  orderId: string
+  projectId: string
+  baselineVersion: number
+  criterionId: string
+  version: number
+  sourceEventKey: string
+  kind: WorkOrderCriterionKind
+  evidenceHash: string
+  scope: string
+  source: string
+  unit: string | null
+  window: WorkOrderCriterionWindow | null
+  query: Record<string, unknown>
+  actualValue: number | boolean | string | null
+  artifactId: string | null
+  signedBy: string
+  observedAt: string
+  note: string | null
+  status: WorkOrderEvidenceStatus
+  revokedAt: string | null
+  revokedBy: string | null
+  revocationReason: string | null
+  supersededBy: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export type WorkOrderMetricAttribution = 'pending_attribution' | 'attributed'
+
+export interface WorkOrderMetricObservation {
+  id: string
+  projectId: string
+  orderId: string | null
+  criterionId: string | null
+  sourceEventKey: string
+  metricKey: string
+  value: number
+  unit: string
+  observedAt: string
+  windowStart: string | null
+  windowEnd: string | null
+  attribution: WorkOrderMetricAttribution
+  source: string
+  sourceRef: string | null
+  payload: Record<string, unknown>
+  createdAt: string
+  updatedAt: string
+}
+
+export interface WorkOrderMetricSummary {
+  orderId: string
+  metricKey: string | null
+  criterionId: string | null
+  /** count=0 时为 null（缺失），不是 0；有记录且值为 0 时才是 0。 */
+  value: number | null
+  count: number
+  hasData: boolean
+  unit: string | null
+  firstObservedAt: string | null
+  lastObservedAt: string | null
+  observationIds: string[]
+}
+
+export interface WorkOrderAcceptanceEvidenceRef {
+  criterionId: string
+  evidenceId: string
+  evidenceHash: string
+  evidenceVersion: number
+}
+
+export type WorkOrderAcceptanceReviewCode =
+  | 'evidence_revoked'
+  | 'evidence_version_changed'
+  | 'baseline_changed'
+  | 'manual'
+
+export interface WorkOrderAcceptanceReview {
+  id: string
+  acceptanceId: string
+  orderId: string
+  code: WorkOrderAcceptanceReviewCode
+  detail: string | null
+  evidenceId: string | null
+  notifiedTo: string | null
+  createdAt: string
+  resolvedAt: string | null
+  resolvedBy: string | null
+  resolution: string | null
+}
+
+/** 已签收的验收快照。只追加，不可改写；待复核标记来自 work_order_acceptance_reviews。 */
+export interface WorkOrderAcceptanceSnapshot {
+  id: string
+  orderId: string
+  projectId: string
+  baselineVersion: number
+  verdict: WorkOrderAcceptanceVerdict
+  results: WorkOrderCriterionResult[]
+  evidenceRefs: WorkOrderAcceptanceEvidenceRef[]
+  checks: WorkOrderAcceptanceChecks
+  signedBy: string
+  signedAt: string
+  reason: string | null
+  snapshotHash: string
+  createdAt: string
+  needsReview: boolean
+  reviewCodes: WorkOrderAcceptanceReviewCode[]
+}
+
+export interface WorkOrderAcceptanceState {
+  orderId: string
+  acceptance: WorkOrderAcceptanceSnapshot | null
+  needsReview: boolean
+  openReviews: WorkOrderAcceptanceReview[]
+  reviewCount: number
+}
+
+export interface WorkOrderAcceptanceReceipt {
+  order: WorkOrder
+  acceptance: WorkOrderAcceptanceSnapshot
+}
+
+export interface WorkOrderAcceptanceDispute {
+  id: string
+  orderId: string
+  criterionId: string | null
+  required: boolean
+  statement: string
+  raisedBy: string
+  status: 'open' | 'resolved'
+  createdAt: string
+  resolvedAt: string | null
+  resolvedBy: string | null
+  resolution: string | null
+}
+
+/** 已签收结论的独立计数（按每个工单的最新签收快照统计）。 */
+export interface WorkOrderAcceptanceVerdictCounts {
+  achieved: number
+  partial: number
+  not_achieved: number
+  unverifiable: number
+  total: number
 }
 
 // ==================== 校验 ====================
@@ -511,6 +794,11 @@ export function validateWorkOrderCriterion(
   }
   if (!isNonEmptyString(value.scope)) pushRequired(issues, path + '.scope', '条件范围 scope')
   if (!isNonEmptyString(value.source)) pushRequired(issues, path + '.source', '条件来源 source')
+  if (value.weight !== undefined) {
+    if (typeof value.weight !== 'number' || !Number.isFinite(value.weight) || value.weight <= 0) {
+      issues.push({ path: path + '.weight', code: 'WORK_ORDER_CRITERION_INVALID', message: '参考分权重 weight 必须是正有限数' })
+    }
+  }
   issues.push(...validateWorkOrderCriterionTarget(value.target, path + '.target'))
   issues.push(...validateWorkOrderCriterionWindow(value.window, path + '.window'))
   return issues
@@ -684,7 +972,22 @@ export const WORK_ORDER_ERROR_CODES = {
   BASELINE_VERSION_CONFLICT: 'WORK_ORDER_BASELINE_VERSION_CONFLICT',
   NO_BASELINE: 'WORK_ORDER_NO_BASELINE',
   ORDER_NOT_LINKABLE: 'WORK_ORDER_ORDER_NOT_LINKABLE',
-  CONTENT_HASH_MISMATCH: 'WORK_ORDER_CONTENT_HASH_MISMATCH'
+  CONTENT_HASH_MISMATCH: 'WORK_ORDER_CONTENT_HASH_MISMATCH',
+  // PM-12–PM-15：缺数、口径不符、证据与验收签收
+  EVIDENCE_MISSING: 'EVIDENCE_MISSING',
+  SCOPE_MISMATCH: 'SCOPE_MISMATCH',
+  EVIDENCE_NOT_FOUND: 'WORK_ORDER_EVIDENCE_NOT_FOUND',
+  EVIDENCE_CONFLICT: 'WORK_ORDER_EVIDENCE_CONFLICT',
+  EVIDENCE_INVALID: 'WORK_ORDER_EVIDENCE_INVALID',
+  ACCEPTANCE_CHECKS_REQUIRED: 'WORK_ORDER_ACCEPTANCE_CHECKS_REQUIRED',
+  ACCEPTANCE_DISPUTE_OPEN: 'WORK_ORDER_ACCEPTANCE_DISPUTE_OPEN',
+  ACCEPTANCE_VERDICT_NOT_ALLOWED: 'WORK_ORDER_ACCEPTANCE_VERDICT_NOT_ALLOWED',
+  ACCEPTANCE_REASON_REQUIRED: 'WORK_ORDER_ACCEPTANCE_REASON_REQUIRED',
+  ACCEPTANCE_NOT_FOUND: 'WORK_ORDER_ACCEPTANCE_NOT_FOUND',
+  DISPUTE_NOT_FOUND: 'WORK_ORDER_DISPUTE_NOT_FOUND',
+  OBSERVATION_CONFLICT: 'WORK_ORDER_OBSERVATION_CONFLICT',
+  OBSERVATION_NOT_FOUND: 'WORK_ORDER_OBSERVATION_NOT_FOUND',
+  REVIEW_NOT_FOUND: 'WORK_ORDER_ACCEPTANCE_REVIEW_NOT_FOUND'
 } as const
 
 export type WorkOrderErrorCode = (typeof WORK_ORDER_ERROR_CODES)[keyof typeof WORK_ORDER_ERROR_CODES]

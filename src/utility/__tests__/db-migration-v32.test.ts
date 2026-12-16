@@ -73,7 +73,7 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   ],
   work_order_criteria: [
     'order_id', 'baseline_version', 'id', 'ordinal', 'required', 'statement', 'method', 'scope',
-    'source', 'target_json', 'window_json', 'verifier'
+    'source', 'target_json', 'window_json', 'verifier', 'weight'
   ],
   work_order_task_links: [
     'id', 'task_id', 'order_id', 'project_id', 'baseline_version', 'purpose', 'criterion_ids_json',
@@ -112,10 +112,18 @@ function makeV31Database(dbPath: string): { projectId: string } {
   try {
     raw.exec(`
       PRAGMA foreign_keys = OFF;
+      DROP TRIGGER IF EXISTS trg_work_order_acceptances_no_update;
+      DROP TRIGGER IF EXISTS trg_work_order_acceptances_no_delete;
       DROP TRIGGER IF EXISTS trg_work_order_criteria_no_update;
       DROP TRIGGER IF EXISTS trg_work_order_criteria_no_delete;
       DROP TRIGGER IF EXISTS trg_work_order_baselines_no_update;
       DROP TRIGGER IF EXISTS trg_work_order_baselines_no_delete;
+      DROP TABLE IF EXISTS work_order_acceptance_reviews;
+      DROP TABLE IF EXISTS work_order_acceptance_disputes;
+      DROP TABLE IF EXISTS work_order_acceptances;
+      DROP TABLE IF EXISTS work_order_evidence;
+      DROP TABLE IF EXISTS work_order_metric_observations;
+      ALTER TABLE work_order_criteria DROP COLUMN weight;
       DROP TABLE IF EXISTS work_order_requests;
       DROP TABLE IF EXISTS work_order_transitions;
       DROP TABLE IF EXISTS work_order_task_links;
@@ -175,12 +183,14 @@ describe('数据库迁移 v32：需求工单主链', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 32, name: 'work_order_core_v32' })
+      expect(rows.at(-1)).toEqual({ version: 33, name: 'work_order_acceptance_v33' })
       for (const [table, columns] of Object.entries(EXPECTED_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(EXPECTED_INDEXES[table])
       }
       expect(triggerNames(upgraded)).toEqual([
+        'trg_work_order_acceptances_no_delete',
+        'trg_work_order_acceptances_no_update',
         'trg_work_order_baselines_no_delete',
         'trg_work_order_baselines_no_update',
         'trg_work_order_criteria_no_delete',

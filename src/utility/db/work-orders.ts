@@ -8,7 +8,8 @@
  * - 确认幂等账本（work_order_requests）：同 requestId 同参数重放原回执；不同参数冲突。
  * - 生命周期事件（work_order_transitions）：每次状态转换都留 applied 记录。
  *
- * 本条链只实现 PM-01–05；覆盖差异、验收判定、阻塞与 UI 不在本模块。
+ * M5-C（PM-12–15）的验收判定、证据写入与验收签收在 ./work-order-acceptance.ts。
+ * 覆盖差异、阻塞与 UI 不在本模块。
  */
 import { createHash } from 'node:crypto'
 import type { TaskStatus } from '../../shared/contracts'
@@ -40,6 +41,14 @@ import {
 } from '../../shared/work-order-contracts'
 import { newId, nowIso, parseJsonArray, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import {
+  closeOrderWithAcceptance,
+  evaluateOrder,
+  flagAcceptanceReviewForBaselineChange,
+  getWorkOrderAcceptanceState,
+  type CloseOrderInput
+} from './work-order-acceptance'
+import type { WorkOrderAcceptanceReceipt } from '../../shared/work-order-contracts'
 
 const C = WORK_ORDER_ERROR_CODES
 
@@ -243,7 +252,9 @@ function rowToProposal(row: SqlRow): WorkOrderProposal {
 }
 
 function rowToCriterion(row: SqlRow): WorkOrderCriterion {
-  return {
+  const weightRaw = row.weight
+  const weight = weightRaw === null || weightRaw === undefined ? 1 : Number(weightRaw)
+  const criterion: WorkOrderCriterion = {
     id: str(row, 'id'),
     statement: str(row, 'statement'),
     required: num(row, 'required') === 1,
@@ -256,6 +267,8 @@ function rowToCriterion(row: SqlRow): WorkOrderCriterion {
       : JSON.parse(str(row, 'window_json')) as WorkOrderCriterion['window'],
     verifier: str(row, 'verifier')
   }
+  if (weight !== 1) criterion.weight = weight
+  return criterion
 }
 
 function rowToTaskLink(row: SqlRow): WorkOrderTaskLink {
@@ -699,8 +712,8 @@ export function confirmOrder(store: AdeStore, input: ConfirmOrderInput): WorkOrd
     const insertCriterion = store.db.prepare(
       `INSERT INTO work_order_criteria
          (order_id, baseline_version, id, ordinal, required, statement, method, scope, source,
-          target_json, window_json, verifier)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          target_json, window_json, verifier, weight)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     content.criteria.forEach((criterion, index) => {
       insertCriterion.run(
@@ -715,7 +728,8 @@ export function confirmOrder(store: AdeStore, input: ConfirmOrderInput): WorkOrd
         criterion.source,
         JSON.stringify(criterion.target),
         criterion.window === null ? null : JSON.stringify(criterion.window),
-        criterion.verifier
+        criterion.verifier,
+        criterion.weight ?? 1
       )
     })
 
@@ -769,6 +783,7 @@ export function confirmOrder(store: AdeStore, input: ConfirmOrderInput): WorkOrd
       metadata: { proposalId: proposal.id },
       at: now
     })
+    flagAcceptanceReviewForBaselineChange(store, order.id, version, now)
 
     const receipt: WorkOrderConfirmationReceipt = {
       requestId: input.requestId,
@@ -863,6 +878,9 @@ export function createBaselineRevisionProposal(
 // ==================== 生命周期转换 ====================
 
 export function transitionWorkOrder(store: AdeStore, input: TransitionWorkOrderInput): WorkOrder {
+  if (input.action === 'close') {
+    throw new WorkOrderError(C.INVALID_INPUT, 'close 必须通过 closeOrder 完成验收签收（结论、核对与快照）')
+  }
   const spec = WORK_ORDER_ACTION_TRANSITIONS[input.action]
   if (!spec) throw new WorkOrderError(C.INVALID_INPUT, '未知的生命周期动作: ' + input.action)
   const reason = input.reason?.trim() || null
@@ -945,8 +963,8 @@ export function startOrderReview(store: AdeStore, input: WorkOrderLifecycleInput
   return transitionWorkOrder(store, { ...input, action: 'start_review' })
 }
 
-export function closeOrder(store: AdeStore, input: WorkOrderLifecycleInput): WorkOrder {
-  return transitionWorkOrder(store, { ...input, action: 'close' })
+export function closeOrder(store: AdeStore, input: CloseOrderInput): WorkOrderAcceptanceReceipt {
+  return closeOrderWithAcceptance(store, input)
 }
 
 export function cancelOrder(store: AdeStore, input: WorkOrderLifecycleInput): WorkOrder {
@@ -1165,6 +1183,8 @@ export function getOrderSummary(store: AdeStore, orderId: string): WorkOrderSumm
       linkedTasks: new Set(taskLinks.map((link) => link.taskId)).size,
       pendingProposals: pending.length
     }
+    const progress = baseline ? evaluateOrder(store, { orderId: order.id }) : null
+    const acceptance = order.baselineVersion > 0 ? getWorkOrderAcceptanceState(store, order.id) : null
     return {
       orderId: order.id,
       projectId: order.projectId,
@@ -1188,7 +1208,9 @@ export function getOrderSummary(store: AdeStore, orderId: string): WorkOrderSumm
         closedAt: order.closedAt,
         cancelledAt: order.cancelledAt
       },
-      pendingProposal
+      pendingProposal,
+      progress,
+      acceptance
     }
   })
 }

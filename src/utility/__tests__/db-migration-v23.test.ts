@@ -140,7 +140,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 29, name: 'plan_preview_persistence_v29' },
         { version: 30, name: 'runtime_adapter_observations_v30' },
         { version: 31, name: 'long_run_checkpoints_v31' },
-        { version: 32, name: 'work_order_core_v32' }
+        { version: 32, name: 'work_order_core_v32' },
+        { version: 33, name: 'work_order_acceptance_v33' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

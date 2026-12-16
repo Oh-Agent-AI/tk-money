@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 32
+export const SCHEMA_VERSION = 33
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1455,6 +1455,142 @@ const MIGRATIONS: MigrationSpec[] = [
         END;
       `)
     }
+  },
+  {
+    version: 33,
+    name: 'work_order_acceptance_v33',
+    up: (db) => {
+      // TK-Money V1.4 R4 M5-C（PM-12–PM-15）：验收证据、归因观察、签收快照、
+      // 待复核标记与验收争议。除给条件追加参考分权重外，全部为新增表。
+      addColumnIfMissing(db, 'work_order_criteria', 'weight', 'REAL NOT NULL DEFAULT 1')
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS work_order_evidence (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          baseline_version INTEGER NOT NULL CHECK (baseline_version >= 1),
+          criterion_id TEXT NOT NULL,
+          version INTEGER NOT NULL CHECK (version >= 1),
+          source_event_key TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('number', 'boolean', 'artifact', 'manual')),
+          evidence_hash TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          source TEXT NOT NULL,
+          unit TEXT,
+          window_json TEXT,
+          query_json TEXT NOT NULL DEFAULT '{}',
+          actual_value_json TEXT,
+          artifact_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+          signed_by TEXT NOT NULL,
+          observed_at TEXT NOT NULL,
+          note TEXT,
+          status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'revoked', 'superseded')),
+          revoked_at TEXT,
+          revoked_by TEXT,
+          revocation_reason TEXT,
+          superseded_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (order_id, criterion_id, source_event_key),
+          UNIQUE (order_id, baseline_version, criterion_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_evidence_order
+          ON work_order_evidence(order_id, baseline_version, criterion_id);
+
+        CREATE TABLE IF NOT EXISTS work_order_metric_observations (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT REFERENCES work_orders(id) ON DELETE CASCADE,
+          criterion_id TEXT,
+          source_event_key TEXT NOT NULL,
+          metric_key TEXT NOT NULL,
+          value REAL NOT NULL,
+          unit TEXT NOT NULL DEFAULT '',
+          observed_at TEXT NOT NULL,
+          window_start TEXT,
+          window_end TEXT,
+          attribution TEXT NOT NULL DEFAULT 'pending_attribution'
+            CHECK (attribution IN ('pending_attribution', 'attributed')),
+          source TEXT NOT NULL,
+          source_ref TEXT,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (source_event_key),
+          CHECK ((attribution = 'pending_attribution' AND order_id IS NULL)
+            OR (attribution = 'attributed' AND order_id IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_metric_observations_order
+          ON work_order_metric_observations(order_id, metric_key);
+        CREATE INDEX IF NOT EXISTS idx_work_order_metric_observations_project
+          ON work_order_metric_observations(project_id, attribution);
+
+        CREATE TABLE IF NOT EXISTS work_order_acceptances (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          baseline_version INTEGER NOT NULL,
+          verdict TEXT NOT NULL CHECK (verdict IN ('achieved', 'partial', 'not_achieved', 'unverifiable')),
+          results_json TEXT NOT NULL,
+          evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+          checks_json TEXT NOT NULL DEFAULT '{}',
+          signed_by TEXT NOT NULL,
+          signed_at TEXT NOT NULL,
+          reason TEXT,
+          snapshot_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_acceptances_order
+          ON work_order_acceptances(order_id, signed_at);
+
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_acceptances_no_update
+        BEFORE UPDATE ON work_order_acceptances
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_acceptances is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_work_order_acceptances_no_delete
+        BEFORE DELETE ON work_order_acceptances
+        BEGIN
+          SELECT RAISE(ABORT, 'work_order_acceptances is append-only');
+        END;
+
+        CREATE TABLE IF NOT EXISTS work_order_acceptance_reviews (
+          id TEXT PRIMARY KEY,
+          acceptance_id TEXT NOT NULL REFERENCES work_order_acceptances(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          code TEXT NOT NULL
+            CHECK (code IN ('evidence_revoked', 'evidence_version_changed', 'baseline_changed', 'manual')),
+          detail TEXT,
+          evidence_id TEXT,
+          notified_to TEXT,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          resolution TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_acceptance_reviews_order
+          ON work_order_acceptance_reviews(order_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_work_order_acceptance_reviews_acceptance
+          ON work_order_acceptance_reviews(acceptance_id);
+
+        CREATE TABLE IF NOT EXISTS work_order_acceptance_disputes (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          criterion_id TEXT,
+          required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
+          statement TEXT NOT NULL,
+          raised_by TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          resolution TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_acceptance_disputes_order
+          ON work_order_acceptance_disputes(order_id, status);
+      `)
+    }
   }
 ]
 
@@ -1549,7 +1685,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v31 新增长程执行检查点表，升级前留一份可回退备份
       { exists: hasSchema, version: 31, suffix: 'run-checkpoints-v31' },
       // v32 新增需求工单、基线、条件、任务关联与确认幂等账本，升级前留一份可回退备份
-      { exists: hasSchema, version: 32, suffix: 'work-orders-v32' }
+      { exists: hasSchema, version: 32, suffix: 'work-orders-v32' },
+      // v33 新增验收证据、归因观察、签收快照与待复核标记，升级前留一份可回退备份
+      { exists: hasSchema, version: 33, suffix: 'work-order-acceptance-v33' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

@@ -453,10 +453,17 @@ describe('M5-A 工单确认主链', () => {
     ).toBe('VERSION_CONFLICT')
     expect(getWorkOrder(store, orderId)?.state).toBe('in_review')
 
-    const closed = closeOrder(store, { orderId, expectedRevision: 7, reason: '按已验收结果签收', actor: 'ceo-1' })
-    expect(closed.state).toBe('closed')
-    expect(closed.revision).toBe(8)
-    expect(closed.closedAt).not.toBeNull()
+    const closed = closeOrder(store, {
+      orderId,
+      expectedRevision: 7,
+      verdict: 'unverifiable',
+      reason: '无有效证据，按无法核验结案',
+      actor: 'ceo-1'
+    })
+    expect(closed.order.state).toBe('closed')
+    expect(closed.order.revision).toBe(8)
+    expect(closed.order.closedAt).not.toBeNull()
+    expect(closed.acceptance.verdict).toBe('unverifiable')
 
     expect(expectWorkOrderError(() => reopenOrder(store, { orderId, expectedRevision: 8 })).code).toBe(
       'WORK_ORDER_INVALID_INPUT'
