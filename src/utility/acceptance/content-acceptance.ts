@@ -213,7 +213,7 @@ export function jianyingDraftDeliveryRejectionReason(asset: Asset): string | nul
   }
   try {
     const parsed = JSON.parse(readFileSync(contentPath, 'utf8')) as { tracks?: unknown }
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tracks)) {
+    if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.tracks) || parsed.tracks.length === 0)) {
       return `剪映草稿包 ${asset.id} 的 draft_content.json 缺少 tracks 轨道结构`
     }
   } catch {

@@ -142,7 +142,7 @@ describe('HC-04 视频复刻验收绑定显式交付契约', () => {
     }
   })
 
-  it('显式要求剪映草稿时核验实际可编辑目录，缺失或空壳草稿不能验收通过', () => {
+  it.each(['content', 'general'] as const)('显式要求剪映草稿时校验 %s 任务的当前交付版本', (taskType) => {
     const store = new AdeStore(':memory:')
     try {
       const project = store.createProject({ name: 'HC-04 验收', category: '解压玩具' })
@@ -163,7 +163,7 @@ describe('HC-04 视频复刻验收绑定显式交付契约', () => {
         projectId: project.id,
         accountTrackId: account.id,
         skuId: sku.id,
-        taskType: 'content',
+        taskType,
         agentRole: 'creative',
         title: '商品复刻成片',
         execution: explicit
@@ -184,6 +184,8 @@ describe('HC-04 视频复刻验收绑定显式交付契约', () => {
       store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'creative' })
       store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'creative' })
 
+      expect(() => store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'creative' }))
+        .toThrow(/人工验收/)
       // 没有草稿产物：显式契约要求的必需项缺失，不能验收通过。
       expect(() => store.reviewTask({ taskId: task.id, decision: 'approve' }))
         .toThrow(/缺少.*剪映草稿|剪映草稿包/)
@@ -203,13 +205,17 @@ describe('HC-04 视频复刻验收绑定显式交付契约', () => {
       expect(() => store.reviewTask({ taskId: task.id, decision: 'approve' }))
         .toThrow(/draft_content\.json/)
 
+      writeFileSync(join(emptyDraftDir, 'draft_content.json'), JSON.stringify({ tracks: [] }))
+      expect(() => store.reviewTask({ taskId: task.id, decision: 'approve' })).toThrow(/tracks/)
+      store.db.prepare('DELETE FROM assets WHERE id = ?').run(emptyDraft.id)
+
       // 真实可编辑草稿（轨道结构、素材文件与登记哈希都匹配）才通过。
       const draftDir = join(tempDir, 'valid-draft')
       mkdirSync(join(draftDir, 'Resources'), { recursive: true })
       const draftContent = JSON.stringify({ tracks: [{ type: 'video', segments: [] }] })
       writeFileSync(join(draftDir, 'draft_content.json'), draftContent)
       writeFileSync(join(draftDir, 'Resources', 'clip.mp4'), 'resource')
-      store.createAsset({
+      const laterDraft = store.createAsset({
         projectId: project.id,
         taskId: task.id,
         kind: 'jianying_draft',
@@ -218,6 +224,20 @@ describe('HC-04 视频复刻验收绑定显式交付契约', () => {
         verificationStatus: 'verified',
         versionNo: 2
       })
+      // 同一任务的另一执行版本有效，也不能替当前成片通过验收。
+      expect(() => store.reviewTask({ taskId: task.id, decision: 'approve' }))
+        .toThrow(/同一执行版本/)
+      const laterVideo = store.createAsset({
+        projectId: project.id,
+        taskId: task.id,
+        kind: 'generated_video',
+        filePath: videoPath,
+        sha256: video.sha256,
+        verificationStatus: 'verified',
+        durationMs: 15_000,
+        versionNo: laterDraft.versionNo
+      })
+      store.updateTask({ taskId: task.id, targetArtifactId: laterVideo.id, actor: 'creative' })
       const done = store.reviewTask({ taskId: task.id, decision: 'approve' })
       expect(done.status).toBe('done')
     } finally {

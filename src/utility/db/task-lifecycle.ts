@@ -79,7 +79,10 @@ function requiresImageDelivery(task: Task): boolean {
 }
 
 export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
-  return hasMultipleGenericOutputs(store, task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task) || requiresImageDelivery(task)
+  const professional = declaredVideoReplicationRequirements(task.execution)
+  return professional.jianyingDraft || professional.productReplication ||
+    hasMultipleGenericOutputs(store, task) || requiresContentPackage(store, task) ||
+    requiresStructuredDelivery(task) || requiresImageDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
@@ -177,7 +180,7 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
     }
     return texts
   }
-  if (task.taskType === 'content') {
+  if (task.taskType === 'content' || task.execution?.executorId === 'video_replication') {
     const video = task.targetArtifactId
       ? (linked.find((asset) => asset.id === task.targetArtifactId) ?? null)
       : (linked.find((asset) => asset.kind === 'generated_video') ?? null)
@@ -211,15 +214,19 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
   // HC-04：显式交付契约要求剪映草稿/商品复刻时逐项核验实际文件；未声明的任务不受这些专业要求约束。
   const declaredRequirements = declaredVideoReplicationRequirements(task.execution)
   if (declaredRequirements.jianyingDraft) {
-    const drafts = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
-      .filter((asset) => asset.kind === 'jianying_draft')
+    const video = assets.find((asset) => asset.kind === 'generated_video' &&
+      asset.taskId === task.id && asset.projectId === task.projectId)
+    const drafts = video ? getLinkedAssetsRaw(store, task.id, task.targetArtifactId).filter(
+      (asset) => asset.kind === 'jianying_draft' && asset.taskId === task.id &&
+        asset.projectId === task.projectId && asset.runId === video.runId &&
+        asset.versionNo === video.versionNo
+    ) : []
     if (drafts.length === 0) {
-      throw new Error('无法验收：显式交付契约要求剪映草稿包，但任务没有关联的 jianying_draft 产物')
+      throw new Error('无法验收：显式交付契约要求与当前成片同一执行版本的剪映草稿包')
     }
-    const latestVersion = Math.max(...drafts.map((asset) => asset.versionNo))
-    const latestDrafts = drafts.filter((asset) => asset.versionNo === latestVersion)
-    const rejection = latestDrafts.map((asset) => jianyingDraftDeliveryRejectionReason(asset)).find(Boolean)
+    const rejection = drafts.map((asset) => jianyingDraftDeliveryRejectionReason(asset)).find(Boolean)
     if (rejection) throw new Error(`无法验收：${rejection}`)
+    assets.push(...drafts)
   }
   if (declaredRequirements.productReplication && !task.skuId) {
     throw new Error('无法验收：显式交付契约要求商品实拍复刻，但任务未绑定目标 SKU')
