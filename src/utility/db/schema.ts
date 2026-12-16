@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 28
+export const SCHEMA_VERSION = 29
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1179,6 +1179,39 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'cost_entries', 'authorization_id', 'TEXT')
       addColumnIfMissing(db, 'cost_entries', 'cost_source', 'TEXT')
     }
+  },
+  {
+    version: 29,
+    name: 'plan_preview_persistence_v29',
+    up: (db) => {
+      // TK-Money V1.3 INT-14：计划预览的持久化快照。SQLite 是真值来源，内存缓存只做加速。
+      // plan_confirmations 保持原样：确认记录仍是已确认计划的版本来源，预览状态单独记在这里。
+      // confirm_result_json 存最近一次确认尝试的类型化回执（成功 / 部分跳过 / 零任务 / 失败），
+      // 供卡片在重启后不依赖消息 actedAt 也能读出真实结果。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS plan_previews (
+          preview_token TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          version INTEGER NOT NULL DEFAULT 1,
+          content_hash TEXT NOT NULL,
+          preview_json TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'coordinator'
+            CHECK (source IN ('coordinator', 'manager', 'goal')),
+          input_versions_json TEXT NOT NULL DEFAULT '[]',
+          authorization_revision TEXT,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'confirmed', 'cancelled', 'expired', 'superseded')),
+          superseded_by TEXT,
+          confirm_result_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_plan_previews_project_status
+          ON plan_previews(project_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_plan_previews_expiry
+          ON plan_previews(status, expires_at);
+      `)
+    }
   }
 ]
 
@@ -1265,7 +1298,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v27 重建事件收件箱表，升级前留一份可回退备份
       { exists: hasSchema, version: 27, suffix: 'manager-events-v27' },
       // v28 给预占与费用加列、给旧项目打待确认标记，升级前留一份可回退备份
-      { exists: hasSchema, version: 28, suffix: 'cost-authorization-v28' }
+      { exists: hasSchema, version: 28, suffix: 'cost-authorization-v28' },
+      // v29 新增计划预览持久化表，升级前留一份可回退备份
+      { exists: hasSchema, version: 29, suffix: 'plan-previews-v29' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

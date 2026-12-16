@@ -826,8 +826,10 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
       expect(store.listTasks(project.id)).toEqual([])
 
       // A video/dedicated executor declaring inputs is rejected at confirmation as well.
-      rememberPlanPreview({
+      // 预览内容是不可变快照：改计划（哪怕是测试里的反例）要新令牌并重新落库
+      const videoInputPreview = {
         ...preview,
+        previewToken: `${preview.previewToken}_video_input`,
         items: preview.items.map((item) => ({
           ...item,
           execution: {
@@ -837,9 +839,10 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
             inputArtifactIds: ['ast_fake_input']
           }
         }))
-      })
+      }
+      rememberPlanPreview(videoInputPreview, store)
       store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
-      expect(() => confirmPlan(store, { projectId: project.id, previewToken: preview.previewToken }))
+      expect(() => confirmPlan(store, { projectId: project.id, previewToken: videoInputPreview.previewToken }))
         .toThrow(/INPUTS_UNSUPPORTED_BY_EXECUTOR/)
       expect(store.listTasks(project.id)).toEqual([])
 
@@ -851,8 +854,9 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
         sha256: 'later-hash',
         verificationStatus: 'missing_source'
       })
-      rememberPlanPreview({
+      const invalidInputPreview = {
         ...preview,
+        previewToken: `${preview.previewToken}_invalid_input`,
         items: preview.items.map((item) => ({
           ...item,
           execution: {
@@ -860,8 +864,9 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
             inputArtifactIds: [importer.id]
           }
         }))
-      })
-      expect(() => confirmPlan(store, { projectId: project.id, previewToken: preview.previewToken }))
+      }
+      rememberPlanPreview(invalidInputPreview, store)
+      expect(() => confirmPlan(store, { projectId: project.id, previewToken: invalidInputPreview.previewToken }))
         .toThrow(/INPUT_NOT_ACCEPTED/)
       expect(store.listTasks(project.id)).toEqual([])
       expect(calls).toBe(1)

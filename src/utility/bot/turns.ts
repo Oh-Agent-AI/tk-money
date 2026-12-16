@@ -1,4 +1,4 @@
-import type { BotMessage, PlanPreview, RuntimeBinding } from '../../shared/contracts'
+import type { BotMessage, PlanPreview, PlanPreviewSource, RuntimeBinding } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { runtimeDisplayName, type InterpretResult } from './conversation'
 import { appendBotMessage, appendBotText, resumeAction } from './messages'
@@ -39,6 +39,8 @@ export interface TurnHandlerDeps {
  */
 export interface GoalPlanOptions {
   learningRequired?: boolean
+  /** 预览来源（INT-14）：基于已确认复盘/目标入口重新规划时标为 goal */
+  source?: PlanPreviewSource
 }
 
 export function handleInterpreted(

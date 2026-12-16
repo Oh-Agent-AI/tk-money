@@ -188,8 +188,12 @@ describe('CORE-08 isolated rehearsal (synthetic observations and release receipt
       const audit = store.listAuditLogs(saas.project.id).find((log) => log.action === 'coordinator.plan_confirm')
       expect(JSON.parse(audit!.metadataJson).learning).toEqual(current.learning)
 
+      // INT-14：新预览会替代同项目旧待确认版本，旧令牌在结构上先被拒绝。
+      expect(() => confirmPlan(store, { projectId: saas.project.id, previewToken: stale.previewToken })).toThrow(/已被新版本替代/)
+      // 仍要验证「预览后修改已批准经验」的确认防线：用当前版本生成一份新预览，再修改经验。
+      const memoryBound = await draftNext(cited.id)
       store.updateProjectMemoryContent(cited.id, '修订后的同项目观察：按相同窗口比较链接点击。')
-      expect(() => confirmPlan(store, { projectId: saas.project.id, previewToken: stale.previewToken })).toThrow(/经验已修改/)
+      expect(() => confirmPlan(store, { projectId: saas.project.id, previewToken: memoryBound.previewToken })).toThrow(/经验已修改/)
       expect(store.getProjectMemory(cited.id)?.approvedContentHash).toBeNull()
       await expect(draftNext(cited.id)).rejects.toThrow(/本次未提供/)
       store.updateProjectMemoryContent(cited.id, cited.content)

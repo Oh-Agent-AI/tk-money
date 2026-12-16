@@ -10,21 +10,19 @@ import {
   verdictBadge
 } from '@renderer/components/okr/okr-helpers'
 import { PROJECT_BOARD_TABS } from '@renderer/lib/workspace-views'
-import { ProjectManagerSettings } from './ProjectManagerSettings'
-import { useAdeStore } from '@renderer/store/useAdeStore'
 import { BoardView } from './BoardView'
 import { OkrPanel } from '../okr/OkrPanel'
+import { ProjectSettingsPanel } from '../settings/ProjectSettingsPanel'
 
 /** 目标条里最多列出几条关键结果；再多只给总数 */
 const GOAL_BAR_KR_LIMIT = 6
 
 /**
- * 项目看板：顶部一条本周期目标，下面两个页签——任务看板，以及并进来的目标与考核。
+ * 项目看板：顶部一条本周期目标，下面三个页签——任务看板、并进来的目标与考核、项目设置。
  * 目标与考核原来是左栏的独立入口；并进来以后看任务时就能看到目标走到哪了，
  * 录入数据、评分和复盘仍在它自己的页签里。
  */
 export function ProjectBoardView() {
-  const projectId = useAdeStore((s) => s.selectedProjectId)
   const tab = useUiShellStore((s) => s.projectBoardTab)
   const setProjectBoardTab = useUiShellStore((s) => s.setProjectBoardTab)
   const overview = useOkrStore((s) => s.overview)
@@ -140,9 +138,7 @@ export function ProjectBoardView() {
       )}
 
       <div className="flex-1 min-h-0 flex flex-col">
-        {tab === 'board' && <BoardView />}
-        {tab === 'okr' && <OkrPanel />}
-        {tab === 'settings' && projectId && <ProjectManagerSettings key={projectId} projectId={projectId} />}
+        {tab === 'board' ? <BoardView /> : tab === 'okr' ? <OkrPanel /> : <ProjectSettingsPanel />}
       </div>
     </div>
   )

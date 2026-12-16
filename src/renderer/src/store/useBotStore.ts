@@ -42,6 +42,8 @@ interface BotStoreState {
   acting: boolean
   error: string | null
   actedMessageIds: string[]
+  /** 计划确认/调度回执更新后自增，触发计划卡片重新读取宿主回执 */
+  planStateNonce: number
   /** 发送在途时驱动推来的实时回合（阶段 / 思考 / 工具行）；send 收尾即清空 */
   liveTurn: LiveTurnState | null
   load: (projectId: string) => Promise<void>
@@ -50,6 +52,10 @@ interface BotStoreState {
   saveProfile: (input: UpdateBotProfileInput) => Promise<BotProfile | null>
   send: (projectId: string, text: string) => Promise<void>
   act: (projectId: string, messageId: string, actionId: string, note?: string) => Promise<void>
+  /** 基于卡片里的原需求重新生成预览（不自动确认） */
+  regeneratePlan: (projectId: string, prompt: string) => Promise<void>
+  /** 确认已成功但调度失败时只重试调度，不重复创建任务 */
+  retryPlanDispatch: (projectId: string, previewToken: string) => Promise<void>
   pause: (projectId: string) => Promise<void>
   reset: () => void
 }
@@ -205,6 +211,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     acting: false,
     error: null,
     actedMessageIds: [],
+    planStateNonce: 0,
     liveTurn: null,
 
     load: async (projectId) => {
@@ -322,16 +329,56 @@ export const useBotStore = create<BotStoreState>((set, get) => {
           if (token === actToken) set({ acting: false })
           return
         }
-        set((s) => ({ messages: mergeMessages(s.messages, created), acting: false }))
+        set((s) => ({
+          messages: mergeMessages(s.messages, created),
+          acting: false,
+          planStateNonce: s.planStateNonce + 1
+        }))
         await settle(projectId, seq)
       } catch (err) {
         if (token === actToken) set({ acting: false })
         if (seq === requestSeq) {
           set((s) => ({
             error: extractErrorMessage(err),
-            actedMessageIds: s.actedMessageIds.filter((id) => id !== messageId)
+            actedMessageIds: s.actedMessageIds.filter((id) => id !== messageId),
+            planStateNonce: s.planStateNonce + 1
           }))
         }
+      }
+    },
+
+    regeneratePlan: async (projectId, prompt) => {
+      if (get().acting || get().sending) return
+      const seq = requestSeq
+      const token = ++actToken
+      set({ acting: true, error: null })
+      try {
+        const created = await window.ade.bot.regeneratePlan(projectId, prompt)
+        if (seq !== requestSeq) {
+          if (token === actToken) set({ acting: false })
+          return
+        }
+        set((s) => ({
+          messages: mergeMessages(s.messages, created),
+          acting: false,
+          planStateNonce: s.planStateNonce + 1
+        }))
+        await settle(projectId, seq)
+      } catch (err) {
+        if (token === actToken) set({ acting: false })
+        if (seq === requestSeq) set({ error: extractErrorMessage(err) })
+      }
+    },
+
+    retryPlanDispatch: async (projectId, previewToken) => {
+      const seq = requestSeq
+      try {
+        await window.ade.coordinator.retryDispatch(projectId, previewToken)
+        if (seq !== requestSeq) return
+        set((s) => ({ planStateNonce: s.planStateNonce + 1 }))
+        await syncOperationalData(projectId)
+      } catch (err) {
+        if (seq === requestSeq) set({ error: extractErrorMessage(err) })
       }
     },
 
@@ -361,6 +408,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         acting: false,
         error: null,
         actedMessageIds: [],
+        planStateNonce: 0,
         liveTurn: null
       })
     }

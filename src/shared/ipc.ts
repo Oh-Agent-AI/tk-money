@@ -31,6 +31,7 @@ import type {
   MetricSnapshot,
   CloseSprintInput,
   ConfirmPlanInput,
+  ConfirmPlanResult,
   CreateAccountTrackInput,
   CreateProjectInput,
   CreateSkuInput,
@@ -44,6 +45,7 @@ import type {
   OkrDraft,
   OkrOverview,
   PlanPreview,
+  PlanPreviewState,
   PlanScope,
   ProductionReservation,
   ProductionReservationFilter,
@@ -81,6 +83,13 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type {
+  ManagerEventRetryInput,
+  ManagerEventRetryResult,
+  ManagerManualEventView,
+  ManagerSettingsUpdateInput,
+  ManagerSettingsView
+} from './manager-contracts'
 
 export interface BlockedManagerEvent {
   eventId: string
@@ -106,6 +115,10 @@ export const IPC_CHANNELS = {
   PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
   PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
   PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
+  MANAGER_SETTINGS_GET: 'ade:manager:settings:get',
+  MANAGER_SETTINGS_UPDATE: 'ade:manager:settings:update',
+  MANAGER_EVENTS_LIST_MANUAL: 'ade:manager:events:manual:list',
+  MANAGER_EVENT_RETRY: 'ade:manager:event:retry',
   PROJECTS_SET_PRODUCTION_BUDGET: 'ade:projects:productionBudget:set',
   PROJECTS_CREATE: 'ade:projects:create',
   PROJECTS_SET_DIRECTORY: 'ade:projects:setDirectory',
@@ -155,8 +168,11 @@ export const IPC_CHANNELS = {
   COORDINATOR_PLAN: 'ade:coordinator:plan',
   COORDINATOR_PREVIEW: 'ade:coordinator:preview',
   COORDINATOR_CONFIRM: 'ade:coordinator:confirm',
+  COORDINATOR_PREVIEW_STATE: 'ade:coordinator:previewState',
+  COORDINATOR_RETRY_DISPATCH: 'ade:coordinator:retryDispatch',
   BOT_SEND: 'ade:bot:send',
   BOT_ACT: 'ade:bot:act',
+  BOT_REGENERATE_PLAN: 'ade:bot:regeneratePlan',
   BOT_MESSAGES_LIST: 'ade:bot:messages:list',
   BOT_STATUS: 'ade:bot:status',
   BOT_PAUSE: 'ade:bot:pause',
@@ -275,6 +291,16 @@ export interface AdeRendererApi {
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
   }
+  manager: {
+    /** 项目设置页的服务端快照：设置与版本、费用授权、运行时绑定与探测缓存、待人工恢复事件 */
+    getSettings(projectId: string): Promise<ManagerSettingsView>
+    /** 带 expectedRevision 的乐观并发写入；旧版本提交被拒绝且不写入 */
+    updateSettings(input: ManagerSettingsUpdateInput): Promise<ManagerSettingsView>
+    /** 只读取待人工恢复事件（刷新事件列表不重拉也不覆盖设置草稿） */
+    listManualEvents(projectId: string): Promise<ManagerManualEventView[]>
+    /** 把一条 needs_manual 事件放回待处理并立即尝试处理 */
+    retryEvent(input: ManagerEventRetryInput): Promise<ManagerEventRetryResult>
+  }
   memory: {
     list(projectId: string): Promise<ProjectMemoryOverview>
     add(input: ProjectMemoryAddInput): Promise<ProjectMemoryOverview>
@@ -373,11 +399,17 @@ export interface AdeRendererApi {
   coordinator: {
     plan(projectId: string, prompt: string): Promise<{ reply: string; createdTasks: Task[] }>
     preview(projectId: string, prompt: string, scope?: PlanScope): Promise<PlanPreview>
-    confirm(input: ConfirmPlanInput): Promise<{ createdTasks: Task[]; deduplicated: boolean; warnings: string[] }>
+    confirm(input: ConfirmPlanInput): Promise<ConfirmPlanResult>
+    /** 计划卡片的宿主真值：确认记录 / 未确认快照 / 过期替代 / 缺失快照（旧卡） */
+    previewState(projectId: string, previewToken: string): Promise<PlanPreviewState | null>
+    /** 确认已成功但调度失败时只重试启动工作流，不重复创建任务 */
+    retryDispatch(projectId: string, previewToken: string): Promise<PlanPreviewState>
   }
   bot: {
     send(projectId: string, text: string): Promise<BotMessage[]>
     act(projectId: string, messageId: string, actionId: string, note?: string): Promise<BotMessage[]>
+    /** 「基于原需求重新生成」：用卡片里的原话重新走预览，不自动确认 */
+    regeneratePlan(projectId: string, prompt: string): Promise<BotMessage[]>
     listMessages(projectId: string, limit?: number): Promise<BotMessage[]>
     status(projectId: string): Promise<BotStatus>
     pause(projectId: string): Promise<BotStatus>

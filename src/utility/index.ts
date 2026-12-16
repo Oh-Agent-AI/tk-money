@@ -14,6 +14,14 @@ import {
   getCostAuthorization,
   revokeCostAuthorization
 } from './db/cost-authorization'
+import { countPendingManagerEvents } from './db/manager-events'
+import {
+  listManagerManualEvents,
+  managerEventRetrySchema,
+  managerSettingsUpdateSchema,
+  readManagerSettingsView,
+  updateManagerSettingsChecked
+} from './bot/manager-settings-service'
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
@@ -65,6 +73,7 @@ import {
   previewPlanWithRuntime
 } from './coordinator/planner'
 import { createManualTask } from './coordinator/manual-task'
+import { getPlanPreviewState } from './db/plan-previews'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -351,6 +360,43 @@ export function createUtilityRuntime(options?: {
           resolveProjectIdParam(params),
           typeof record.reason === 'string' ? record.reason : ''
         )
+      }
+
+      case IPC_CHANNELS.MANAGER_SETTINGS_GET:
+        return readManagerSettingsView(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.MANAGER_SETTINGS_UPDATE: {
+        const input = managerSettingsUpdateSchema.parse(unwrapSingle<unknown>(params))
+        return updateManagerSettingsChecked(store, input.projectId, input.patch, {
+          expectedRevision: input.expectedRevision,
+          actor: 'ceo'
+        })
+      }
+
+      case IPC_CHANNELS.MANAGER_EVENTS_LIST_MANUAL:
+        return listManagerManualEvents(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.MANAGER_EVENT_RETRY: {
+        const input = managerEventRetrySchema.parse(unwrapSingle<unknown>(params))
+        if (!store.getProject(input.projectId)) throw new Error(`项目不存在: ${input.projectId}`)
+        const retried = bot.retryBlockedManagerEvent(input.projectId, input.eventId)
+        if (!retried) {
+          return {
+            retried: false,
+            eventId: input.eventId,
+            drainStatus: null,
+            error: '事件不存在、不属于当前项目，或不在待人工恢复状态',
+            remainingPending: countPendingManagerEvents(store, input.projectId)
+          }
+        }
+        const drained = await bot.processManagerEvents(input.projectId, { force: true })
+        return {
+          retried: true,
+          eventId: input.eventId,
+          drainStatus: drained.status,
+          error: drained.error ?? null,
+          remainingPending: drained.remainingPending
+        }
       }
 
       case IPC_CHANNELS.PROJECTS_SET_PRODUCTION_BUDGET:
@@ -916,6 +962,25 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.COORDINATOR_CONFIRM:
         return confirmPlan(store, unwrapSingle<ConfirmPlanInput>(params))
 
+      case IPC_CHANNELS.COORDINATOR_PREVIEW_STATE: {
+        const rec = asRecord(params)
+        const previewToken = String(rec.previewToken ?? '')
+        const projectId = String(rec.projectId ?? '')
+        if (!previewToken) return null
+        const state = getPlanPreviewState(store, previewToken)
+        // 跨项目读取一律当作没有记录（不泄露别的项目预览状态）
+        if (projectId && state.projectId !== null && state.projectId !== projectId) return null
+        return state
+      }
+
+      case IPC_CHANNELS.COORDINATOR_RETRY_DISPATCH: {
+        const rec = asRecord(params)
+        return bot.retryPlanDispatch(
+          String(rec.projectId ?? ''),
+          String(rec.previewToken ?? '')
+        )
+      }
+
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
         return await bot.send(String(rec.projectId ?? ''), String(rec.text ?? ''))
@@ -929,6 +994,11 @@ export function createUtilityRuntime(options?: {
           String(rec.actionId ?? ''),
           rec.note != null ? String(rec.note) : undefined
         )
+      }
+
+      case IPC_CHANNELS.BOT_REGENERATE_PLAN: {
+        const rec = asRecord(params)
+        return bot.regeneratePlan(String(rec.projectId ?? ''), String(rec.prompt ?? ''))
       }
 
       case IPC_CHANNELS.BOT_MESSAGES_LIST: {

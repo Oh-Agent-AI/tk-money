@@ -10,6 +10,7 @@
  */
 import type { SkillMeta, Task } from '../../shared/contracts'
 import {
+  MANAGER_ACTION_TIER,
   MANAGER_ERROR_CODES,
   type ManagerActionEnvelope,
   type ManagerActionKind,
@@ -70,6 +71,8 @@ export interface ManagerActionToolOptions {
   turnId?: string
   startWorkflow?: (projectId: string) => void
   resetTaskFailures?: (taskId: string) => void
+  /** 项目已暂停（INT-11A）：非 ceo_confirm 档位的动作一律不执行，回执为 approval_required */
+  paused?: boolean
 }
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
@@ -420,6 +423,13 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         }
       }
       const safeEnvelope = validated.envelope
+      if (options.paused === true && MANAGER_ACTION_TIER[safeEnvelope.action.kind] !== 'ceo_confirm') {
+        return {
+          actionId: safeEnvelope.actionId,
+          status: 'approval_required',
+          reason: '项目已暂停，自动动作已停止；恢复执行后可重新提交'
+        }
+      }
       const decision = authorizeManagerAction(
         policy,
         safeEnvelope,

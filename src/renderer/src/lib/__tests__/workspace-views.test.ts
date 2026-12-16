@@ -46,10 +46,11 @@ describe('workspace view labels', () => {
     expect(getViewLabel('asset-library')).toBe('素材与资料库')
   })
 
-  it('names the two tabs of the project board, which replaced the standalone OKR entry', () => {
+  it('names the three tabs of the project board (settings lives here, not in the sidebar)', () => {
     expect(PROJECT_BOARD_TABS.map((tab) => tab.id)).toEqual(['board', 'okr', 'settings'])
     expect(PROJECT_BOARD_TABS.map((tab) => tab.label)).toEqual(['任务看板', '目标与考核', '项目设置'])
     expect(getProjectBoardTabLabel('board')).toBe('任务看板')
     expect(getProjectBoardTabLabel('okr')).toBe('目标与考核')
+    expect(getProjectBoardTabLabel('settings')).toBe('项目设置')
   })
 })

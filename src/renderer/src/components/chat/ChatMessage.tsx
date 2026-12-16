@@ -13,6 +13,7 @@ import {
   WithAttribution
 } from './ChatMessageParts'
 import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
+import { BotActionButton } from '../bot/BotActionButton'
 
 function InlineSegments({ segments }: { segments: ChatInlineSegment[] }) {
   return (
@@ -163,19 +164,12 @@ function MessageActions({
       {noteError && <p className="text-[11px] text-danger-fg">{noteError}</p>}
       <div className="flex items-center justify-end gap-1.5 flex-wrap">
         {message.actions.map((action) => (
-          <button
+          <BotActionButton
             key={action.id}
-            type="button"
+            action={action}
             disabled={acted || acting}
             onClick={() => runAction(action)}
-            className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-              action.recommended
-                ? 'bg-primary text-primary-fg hover:opacity-90 border border-transparent'
-                : 'bg-surface hover:bg-hover border border-border text-foreground'
-            }`}
-          >
-            {action.label}
-          </button>
+          />
         ))}
       </div>
     </div>
