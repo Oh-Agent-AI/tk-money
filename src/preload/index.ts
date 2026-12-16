@@ -237,6 +237,15 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_UPDATE, input)
   },
 
+  manager: {
+    getSettings: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MANAGER_SETTINGS_GET, { projectId }),
+    updateSettings: (input) => ipcRenderer.invoke(IPC_CHANNELS.MANAGER_SETTINGS_UPDATE, input),
+    listManualEvents: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MANAGER_EVENTS_LIST_MANUAL, { projectId }),
+    retryEvent: (input) => ipcRenderer.invoke(IPC_CHANNELS.MANAGER_EVENT_RETRY, input)
+  },
+
   agentSession: {
     open: (input: OpenAgentSessionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),

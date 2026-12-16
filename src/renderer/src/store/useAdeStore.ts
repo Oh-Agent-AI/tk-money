@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { useUiShellStore } from './useUiShellStore'
 import { useGlobalPortfolioStore } from './useGlobalPortfolioStore'
+import { useManagerSettingsStore } from './useManagerSettingsStore'
 import type {
   AccountStage,
   AccountTrack,
@@ -485,6 +486,11 @@ export const useAdeStore = create<AdeState>((set, get) => {
     },
 
     selectProject: async (id: string) => {
+      const from = get().selectedProjectId
+      if (from && from !== id) {
+        // 当前项目有未保存的 Manager 设置或费用授权草稿：先停下，由守卫弹窗让用户选择保存/放弃/返回。
+        if (useManagerSettingsStore.getState().requestProjectSwitch(from, id)) return
+      }
       await get().loadProjectData(id)
     },
 

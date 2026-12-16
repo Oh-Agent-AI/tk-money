@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, X } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
+import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { LeftSidebar } from './components/LeftSidebar'
 import { ProjectBoardView } from './components/board/ProjectBoardView'
@@ -18,6 +19,7 @@ import { StatusBar } from './components/shell/StatusBar'
 import { WorkspaceTopBar } from './components/shell/WorkspaceTopBar'
 import { TaskDetailDrawer } from './components/TaskDetailDrawer'
 import { SettingsModal } from './components/SettingsModal'
+import { ProjectSwitchGuardModal } from './components/settings/ProjectSwitchGuardModal'
 
 /** 中栏主画布：项目外看全局，项目内看管家、看板（含目标与考核）和 Agent 会话 */
 function MainCanvas({ view }: { view: MainWorkspaceView }) {
@@ -77,6 +79,12 @@ export function App() {
     } else {
       useBotStore.getState().reset()
     }
+  }, [selectedProjectId, utilityReady])
+
+  // 项目设置快照跟随所选项目加载：对话页的模式/暂停状态与「项目设置」标签共用这一份。
+  useEffect(() => {
+    if (selectedProjectId) void useManagerSettingsStore.getState().openProject(selectedProjectId)
+    else useManagerSettingsStore.getState().reset()
   }, [selectedProjectId, utilityReady])
 
   // OKR 概览同样跟随所选项目加载（侧栏「目标与考核」入口行也读这份数据）；
@@ -213,6 +221,7 @@ export function App() {
         onOpenChange={setSettingsOpen}
         onTabChange={setSettingsTab}
       />
+      <ProjectSwitchGuardModal />
     </div>
   )
 }

@@ -5,10 +5,11 @@ import {
   type ReactNode,
   type RefObject
 } from 'react'
-import { ArrowUp, Loader2, Pause, Plus } from 'lucide-react'
+import { ArrowUp, Loader2, Plus } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { AgentSwitcher } from './AgentSwitcher'
+import { BotPauseButton } from '../bot/BotPauseButton'
 
 const COMPOSER_MAX_HEIGHT_PX = 132
 
@@ -113,17 +114,7 @@ export function ConversationComposer({
         <div className="flex items-center gap-1.5 min-w-0 ml-auto">
           {agentSwitcher === undefined ? <AgentSwitcher placement="composer" /> : agentSwitcher}
 
-          {isRunning && onPause && (
-            <button
-              type="button"
-              onClick={onPause}
-              title="暂停 Bot 执行"
-              className="px-2.5 py-1 rounded-full bg-warning-surface border border-amber-500/35 text-warning-fg text-xs font-medium flex items-center gap-1 hover:opacity-90 transition-opacity cursor-pointer"
-            >
-              <Pause className="w-3.5 h-3.5" />
-              <span>暂停</span>
-            </button>
-          )}
+          {isRunning && onPause && <BotPauseButton onPause={onPause} />}
 
           <button
             type="button"

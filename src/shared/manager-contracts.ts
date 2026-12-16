@@ -8,6 +8,8 @@
  * - 模型提交的动作提案不含 projectId；宿主补齐后才成为可信动作（ManagerActionEnvelope）。
  */
 import type { OkrDraftKr, PlanLearning, PlanPreviewItem, TaskPriority } from './contracts'
+import type { AgentRole, RuntimeBinding, RuntimeInfo } from './contracts'
+import type { CostAuthorization } from './cost-authorization'
 
 // ==================== §7.1 数字分类 ====================
 
@@ -385,3 +387,102 @@ export interface ManagerEvent {
   occurredAt: string
   stateVersion: number
 }
+
+// ==================== V1.3 INT-11 Manager 设置与授权视图 ====================
+
+/** 项目级 Manager 设置（持久化形状）；revision 每次写入递增，旧数据缺省为 0 / 空串。 */
+export interface ManagerSettingsState {
+  enabled: boolean
+  policy: ManagerPolicy
+  revision: number
+  updatedAt: string
+}
+
+/** Manager 设置补丁：只包含要修改的字段。 */
+export interface ManagerSettingsPatch {
+  enabled?: boolean
+  policy?: Partial<ManagerPolicy>
+}
+
+/** 设置更新 IPC 入参；expectedRevision 与当前版本不一致时宿主拒绝且不写入。 */
+export interface ManagerSettingsUpdateInput {
+  projectId: string
+  expectedRevision: number
+  patch: ManagerSettingsPatch
+}
+
+/** 各角色的运行时绑定 + 最近一次探测结果（只读缓存，不触发新探测）。 */
+export interface ManagerRuntimeBindingView {
+  binding: RuntimeBinding
+  /** 该绑定运行时的最近一次探测结果；没有缓存时为 null */
+  probe: RuntimeInfo | null
+  /** 最近一次探测完成时间（ISO）；没有缓存时为空串 */
+  probedAt: string
+  lastRealRun: RuntimeInfo['lastRealRun'] | null
+}
+
+/** 待人工恢复（needs_manual）的 Manager 事件，供项目设置页展示与人工恢复。 */
+export interface ManagerManualEventView {
+  eventId: string
+  type: ManagerEventType
+  ref: string
+  attemptCount: number
+  maxAttempts: number
+  lastError: string | null
+  occurredAt: string
+  receivedAt: string
+  nextAttemptAt: string | null
+  /** 最近一次尝试的时间（ISO）；还没有尝试记录时为 null */
+  latestAttemptAt: string | null
+}
+
+/** 自动化费用占用摘要：已结算、预占、待对账与订阅当日调用数。 */
+export interface ManagerCostSpendView {
+  committedUsd: number
+  reservedUsd: number
+  settledUsd: number
+  /** 超过有效期仍未对账的自动化预占条数 */
+  expiredCount: number
+  /** 今天按订阅额度发起的调用次数 */
+  subscriptionCallsToday: number
+}
+
+/** Manager 设置页一次读取的全部服务端快照。 */
+export interface ManagerSettingsView {
+  projectId: string
+  settings: ManagerSettingsState
+  revision: number
+  updatedAt: string
+  /** 最近一次设置审计的操作者；没有修改记录时为 null */
+  lastModifiedBy: string | null
+  costAuthorization: CostAuthorization
+  costSpend: ManagerCostSpendView
+  runtimeBindings: ManagerRuntimeBindingView[]
+  /** 最近一次运行时探测缓存（全部 CLI）；没有缓存时为空数组，reading 不会触发探测 */
+  runtimes: RuntimeInfo[]
+  /** 最近一次探测完成时间（ISO）；没有缓存时为空串 */
+  runtimesProbedAt: string
+  /** 仍待人工恢复的 Manager 事件 */
+  needsManualEvents: ManagerManualEventView[]
+}
+
+export interface ManagerEventRetryInput {
+  projectId: string
+  eventId: string
+}
+
+export type ManagerEventDrainStatusView = 'empty' | 'rate_limited' | 'processed' | 'failed'
+
+/** 人工恢复事件的队列回执；不把列表消失当成成功。 */
+export interface ManagerEventRetryResult {
+  /** 事件确实从 needs_manual 回到了 pending */
+  retried: boolean
+  eventId: string
+  /** 恢复后立即尝试处理的回执；未恢复时为 null */
+  drainStatus: ManagerEventDrainStatusView | null
+  error: string | null
+  remainingPending: number
+}
+
+/** Manager 与各 Worker 角色的展示名（只在界面层使用）。 */
+export type ManagerRuntimeRole = AgentRole
