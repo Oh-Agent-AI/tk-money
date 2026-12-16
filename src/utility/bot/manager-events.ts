@@ -35,6 +35,10 @@ import {
 } from '../db/manager-events'
 import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
 import { appendNeedsYou, openTaskAction } from './messages'
+import {
+  readManagerFailureFacts,
+  type ManagerFailureFacts
+} from './manager-failure-facts'
 
 export const DEFAULT_MANAGER_EVENT_WINDOW_MS = 10 * 60 * 1000
 
@@ -74,16 +78,134 @@ export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed'
  * 必须由人处理的失败：认证与登录异常、额度或计费问题、运行时未绑定 / 未安装 / 被关闭、权限被撤销。
  * 其余失败（超时、CLI 暂时不可用、模型输出不符合契约）换一次采样或等一会儿可能恢复，按可重试处理，
  * 由尝试次数上限兜底。
+ *
+ * 认证失败优先看异常自带的结构化事实（HTTP 状态、错误类型/错误码），读不到才回退文案。
  */
 const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
-  /登录|login|log[ -]?in|认证|auth|credential|unauthorized|forbidden|\b401\b|\b403\b/i,
   /quota|额度|计费|billing|余额不足/i,
   /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
   /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent/i
 ]
 
-function failureKind(message: string): ManagerTurnFailure['kind'] {
-  return MANUAL_FAILURE_PATTERNS.some((pattern) => pattern.test(message)) ? 'manual' : 'retryable'
+/**
+ * 认证失效的文案兜底（没有结构化事实时使用）。
+ * - 不再写裸 `auth`：`author` 等普通单词不能被当成认证异常；
+ * - 401/403 必须带 HTTP / 状态语义（见 HTTP_AUTH_STATUS_PATTERNS），
+ *   `request timed out after 401 ms` 这类耗时不能触发认证失败。
+ */
+const AUTH_FAILURE_TEXT_PATTERN =
+  /登录|log[ -]?in\b|认证|鉴权|\bauth\b|credential|unauthori[sz]ed|unauthenticated|forbidden|(?:authentication|authorization)[\s_-]+(?:failed|failure|error|expired|required|denied|invalid)/i
+
+const HTTP_AUTH_STATUS_PATTERNS: readonly RegExp[] = [
+  /(?:\bhttp(?:\/\d(?:\.\d+)?)?(?:\s+(?:error|status))?(?:\s*code)?|\b(?:status|response)(?:\s+status)?(?:\s*code)?|\berror(?:\s*code)?|\bapi\s+error|状态码|状态|错误码|返回码|响应码|响应|返回)\s*[:：=#-]?\s*["'“]?\s*(?:401|403)\b(?!\s*(?:ms|msec|milliseconds?|毫秒|sec(?:onds?)?|s\b|秒))/i,
+  /\b401\b[^\n]{0,24}\b(?:unauthori[sz]ed|unauthenticated)\b/i,
+  /\b403\b[^\n]{0,24}\bforbidden\b/i,
+  /\b(?:unauthori[sz]ed|unauthenticated)\b[^\n]{0,24}\b401\b/i,
+  /\bforbidden\b[^\n]{0,24}\b403\b/i
+]
+
+const AUTH_FAILURE_TYPE_TOKENS: ReadonlySet<string> = new Set([
+  'auth',
+  'authentication',
+  'authorization',
+  'authenticationerror',
+  'authorizationerror',
+  'authenticationfailed',
+  'authorizationfailed',
+  'authenticationfailure',
+  'authorizationfailure',
+  'authfailed',
+  'authfailure',
+  'autherror',
+  'authexpired',
+  'authenticationexpired',
+  'authorizationexpired',
+  'unauthorized',
+  'unauthorizederror',
+  'unauthenticated',
+  'unauthenticatederror',
+  'forbidden',
+  'forbiddenerror',
+  'tokenexpired',
+  'tokenexpirederror',
+  'expiredtoken',
+  'invalidtoken',
+  'invalidtokenerror',
+  'invalidcredentials',
+  'invalidcredentialserror',
+  'credentialsexpired',
+  'invalidapikey',
+  'apikeyinvalid',
+  'loginfailed',
+  'loginrequired',
+  'sessionexpired',
+  'notauthenticated',
+  'missingcredentials',
+  '401',
+  '403',
+  'http401',
+  'http403',
+  'status401',
+  'status403'
+])
+
+const TRANSIENT_FAILURE_TYPE_TOKENS: ReadonlySet<string> = new Set([
+  'timeout',
+  'timeouterror',
+  'requesttimeout',
+  'requesttimeouterror',
+  'connecttimeout',
+  'connecttimeouterror',
+  'aborterror',
+  'networkerror',
+  'fetcherror',
+  'connectionerror',
+  'etimedout',
+  'esockettimedout',
+  'econnreset',
+  'econnrefused',
+  'econnaborted',
+  'enotfound',
+  'eaiagain',
+  'ehostunreach',
+  'enetunreach',
+  'epipe',
+  'underrconnecttimeout',
+  'underrheaderstimeout',
+  'underrbodytimeout',
+  'underrsocket',
+  'errsocketconnectiontimeout'
+])
+
+function normalizedFailureToken(value: string | undefined): string {
+  return (value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '')
+}
+
+type StructuredAuthDecision = 'manual' | 'not-auth' | 'unknown'
+
+function structuredAuthDecision(facts: ManagerFailureFacts): StructuredAuthDecision {
+  if (facts.httpStatus !== undefined) {
+    return facts.httpStatus === 401 || facts.httpStatus === 403 ? 'manual' : 'not-auth'
+  }
+  const tokens = [normalizedFailureToken(facts.errorName), normalizedFailureToken(facts.errorCode)].filter(Boolean)
+  if (tokens.some((token) => AUTH_FAILURE_TYPE_TOKENS.has(token))) return 'manual'
+  if (tokens.some((token) => TRANSIENT_FAILURE_TYPE_TOKENS.has(token))) return 'not-auth'
+  return 'unknown'
+}
+
+function textIndicatesAuthFailure(message: string): boolean {
+  return (
+    AUTH_FAILURE_TEXT_PATTERN.test(message) ||
+    HTTP_AUTH_STATUS_PATTERNS.some((pattern) => pattern.test(message))
+  )
+}
+
+function failureKind(message: string, facts: ManagerFailureFacts = { messages: [] }): ManagerTurnFailure['kind'] {
+  const structured = structuredAuthDecision(facts)
+  if (structured === 'manual') return 'manual'
+  const text = facts.messages.length > 0 ? [message, ...facts.messages].join('\n') : message
+  if (structured === 'unknown' && textIndicatesAuthFailure(text)) return 'manual'
+  return MANUAL_FAILURE_PATTERNS.some((pattern) => pattern.test(text)) ? 'manual' : 'retryable'
 }
 
 /**
@@ -97,7 +219,12 @@ export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcom
     const reason = `${result.error.code}: ${result.error.reason}`
     // 费用门禁的拒绝只能由人补条件（确认计费方式、提高上限、先对账），不重试
     if (result.error.code === MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED) return { kind: 'manual', reason }
-    return { kind: failureKind(result.error.reason), reason }
+    // 授权被宿主明确拒绝：补授权前重试不会改变结果
+    if (result.error.code === MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED) return { kind: 'manual', reason }
+    return {
+      kind: failureKind(result.error.reason, readManagerFailureFacts(result.error)),
+      reason
+    }
   }
   const deferredActions = result.receipts.filter(
     (receipt) => receipt.status === 'rejected' && receipt.reason?.includes(MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
@@ -118,8 +245,15 @@ export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcom
 
 /** 回合本身抛出异常（运行时没绑定、CLI 启动失败等）时的分类。 */
 export function thrownManagerTurnOutcome(error: unknown): ManagerTurnFailure {
-  const message = error instanceof Error ? error.message : String(error)
-  return { kind: failureKind(message), reason: message }
+  const message =
+    error instanceof Error
+      ? error.message
+      : error !== null &&
+          typeof error === 'object' &&
+          typeof (error as { message?: unknown }).message === 'string'
+        ? (error as { message: string }).message
+        : String(error)
+  return { kind: failureKind(message, readManagerFailureFacts(error)), reason: message }
 }
 
 // ==================== 渲染与待办 ====================

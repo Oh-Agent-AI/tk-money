@@ -127,16 +127,17 @@ const ManagerPlanItemSchema = z
     taskType: TaskTypeSchema,
     agentRole: AgentRoleSchema,
     accountTrackId: z.string().nullable(),
-    accountName: z.string().nullable(),
-    accountStage: AccountStageSchema.nullable(),
+    // 以下展示字段由宿主按真实账号 / SKU / 执行契约重算；模型可以省略，省略与显式 null 等价。
+    accountName: z.string().nullable().default(null),
+    accountStage: AccountStageSchema.nullable().default(null),
     skuId: z.string().nullable(),
-    skuCode: z.string().nullable(),
+    skuCode: z.string().nullable().default(null),
     skills: z.array(z.string()),
     estimatedCostUsd: z.number(),
     requiresHumanConfirm: z.boolean(),
     humanConfirmNote: z.string().nullable(),
     dependsOnKey: z.string().nullable(),
-    executorSupported: z.boolean(),
+    executorSupported: z.boolean().default(false),
     execution: TaskExecutionSchema.optional(),
     // ManagerPlanItem 扩展字段
     objective: z.string().optional(),
@@ -208,6 +209,7 @@ const PlanPatchSchema = z
 
 const TaskIdPayloadSchema = z.object({ taskId: z.string().min(1) }).strict()
 
+// 省略展示字段时由 Zod default 在输出中补齐；输入类型比 ManagerAction 宽，沿用 contract-zod 的显式断言。
 export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('propose_plan'), payload: ManagerPlanProposalSchema }).strict(),
   z.object({ kind: z.literal('propose_plan_patch'), payload: PlanPatchSchema }).strict(),
@@ -247,7 +249,7 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
       payload: z.object({ content: z.string().min(1), rationale: z.string() }).strict()
     })
     .strict()
-])
+]) as unknown as z.ZodType<ManagerAction>
 
 export const ManagerNumberClaimSchema: z.ZodType<ManagerNumberClaim> = z.object({
   kind: z.enum(['observed', 'derived', 'estimated', 'assumption', 'target']),

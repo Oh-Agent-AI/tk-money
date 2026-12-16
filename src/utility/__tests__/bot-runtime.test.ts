@@ -27,6 +27,7 @@ import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createOkrRuntime } from '../okr/service'
 import { getToolSpec } from '../tools/tool-registry'
+import { genericDocumentExecution, videoExecution } from '../../shared/execution'
 
 let tempDir: string
 
@@ -529,6 +530,53 @@ describe('bot pre-flight checks', () => {
       expect(issues.some((i) => i.kind === 'material' && i.blocking)).toBe(true)
       expect(issues.some((i) => i.kind === 'runtime' && !i.blocking)).toBe(true)
       expect(issues.some((i) => i.kind === 'budget')).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('only warns about missing SKU footage when the declared delivery needs real footage (HC-01)', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const preview = previewPlan(store, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
+      const content = preview.items.find((item) => item.taskType === 'content' && item.skuId)!
+      expect(content).toBeTruthy()
+      const withDelivery = (item: Partial<PlanPreview['items'][number]>): PlanPreview => ({
+        ...preview,
+        items: [{ ...content, ...item }]
+      })
+
+      // 同一 SKU 的纯文案/文档交付不需要实拍，不能因为 taskType=content 与 skuId 就阻断。
+      const text = withDelivery({
+        title: '法语商品文案',
+        deliverable: '法语文案文档',
+        agentRole: 'coordinator',
+        taskType: 'content',
+        execution: genericDocumentExecution()
+      })
+      expect(computePreFlightIssues(store, text).some((issue) => issue.kind === 'material')).toBe(false)
+
+      // 显式依赖真实画面的视频复刻仍要指出缺少实拍素材，而且保持 blocking 语义。
+      const video = withDelivery({
+        title: '实拍商品复刻',
+        agentRole: 'creative',
+        taskType: 'content',
+        execution: videoExecution('video_replication')
+      })
+      const material = computePreFlightIssues(store, video).find((issue) => issue.kind === 'material')
+      expect(material?.blocking).toBe(true)
+      expect(material?.message).toContain('缺少 SKU')
+      expect(material?.message).toContain('实拍素材')
+
+      // 历史无 execution 行仍按原 creative→video_replication 规则保守提示。
+      const legacy = withDelivery({
+        title: '历史视频任务',
+        agentRole: 'creative',
+        taskType: 'content',
+        execution: undefined
+      })
+      expect(computePreFlightIssues(store, legacy).some((issue) => issue.kind === 'material')).toBe(true)
     } finally {
       store.close()
     }

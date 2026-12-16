@@ -40,6 +40,7 @@ import {
   resolveManagerPolicy,
   type ManagerAuthorizationContext
 } from './manager-policy'
+import { readManagerFailureFacts } from './manager-failure-facts'
 
 // ==================== 注入接口 ====================
 
@@ -133,7 +134,16 @@ export interface ManagerTurnResult {
   stopDetail?: string
   budgetState: ManagerBudgetState
   steps: ManagerTurnStep[]
-  error?: { code: ManagerErrorCode; reason: string }
+  error?: {
+    code: ManagerErrorCode
+    reason: string
+    /** 模型调用异常带来的结构化 HTTP 状态（若有），失败分类优先于自由文案。 */
+    httpStatus?: number
+    /** 模型调用异常的类型名（若有），例如 UnauthorizedError / TimeoutError。 */
+    errorName?: string
+    /** 模型调用异常的业务错误码（若有）。 */
+    errorCode?: string
+  }
 }
 
 export interface RunManagerTurnInput {
@@ -357,9 +367,13 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
         stopDetail = message
         break
       }
+      const facts = readManagerFailureFacts(err)
       error = {
         code: hostCode ?? MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
-        reason: (hostCode ? '调用被宿主拒绝：' : '模型调用失败：') + message
+        reason: (hostCode ? '调用被宿主拒绝：' : '模型调用失败：') + message,
+        ...(facts.httpStatus !== undefined ? { httpStatus: facts.httpStatus } : {}),
+        ...(facts.errorName !== undefined ? { errorName: facts.errorName } : {}),
+        ...(facts.errorCode !== undefined ? { errorCode: facts.errorCode } : {})
       }
       break
     }

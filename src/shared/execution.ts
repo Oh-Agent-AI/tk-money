@@ -790,3 +790,21 @@ export function usesVideoResearch(item: PlanPreviewItem): boolean {
   if (item.execution) return item.execution.executorId === 'video_research'
   return item.taskType === 'research' && item.agentRole === 'research'
 }
+
+/**
+ * 计划项是否必须使用同一 SKU 的实拍素材（raw_footage / product_image）。
+ * 必要输入由显式执行契约决定：视频复刻要用镜头实拍；通用执行器的纯文案、文档与文本内容包
+ * 不会因为 taskType=content 且带 skuId 就被要求补拍。video_assembly 的输入以声明的产物为准。
+ * 没有契约的历史行沿用按角色分发的旧规则（creative → video_replication）。
+ */
+export function requiresSkuFootage(item: PlanPreviewItem): boolean {
+  if (!item.skuId) return false
+  if (item.execution) {
+    if (item.execution.executorId === 'video_replication') return true
+    return (
+      item.execution.executorId !== 'video_assembly' &&
+      item.execution.expectedOutputs.some((output) => output.required && output.kind === 'video')
+    )
+  }
+  return item.taskType === 'content' && item.agentRole === 'creative'
+}

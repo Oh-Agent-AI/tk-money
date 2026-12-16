@@ -1,5 +1,5 @@
 import type { BotPreFlightIssue, PlanPreview } from '../../shared/contracts'
-import { usesVideoResearch } from '../../shared/execution'
+import { requiresSkuFootage, usesVideoResearch } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 
 function formatUsd(amount: number): string {
@@ -10,11 +10,10 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
   const issues: BotPreFlightIssue[] = []
   const project = store.getProject(preview.projectId)
 
-  // material: content tasks need raw_footage / product_image assets for their SKU
+  // material: only the explicit execution contract decides whether the SKU needs real footage.
+  // A text/document task for the same SKU must not be told to supply raw_footage / product_image.
   for (const item of preview.items) {
-    if (item.taskType !== 'content' || !item.skuId) {
-      continue
-    }
+    if (!requiresSkuFootage(item) || !item.skuId) continue
     const skuAssets = store.listAssets(preview.projectId, item.skuId)
     const hasMaterial = skuAssets.some(
       (asset) => asset.kind === 'raw_footage' || asset.kind === 'product_image'

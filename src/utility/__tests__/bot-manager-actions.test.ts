@@ -16,6 +16,7 @@ import {
   type ManagerActionHost
 } from '../bot/manager-actions'
 import type { ManagerAuthorizationDecision } from '../bot/manager-policy'
+import { genericDocumentExecution } from '../../shared/execution'
 
 // ==================== 管理动作契约、宿主校验与回执（SPEC V1.1 §7.2） ====================
 //
@@ -440,6 +441,53 @@ describe('propose_plan 契约包含目标确认字段', () => {
     if (parsed.ok) {
       expect(parsed.value.kind).toBe('propose_plan')
     }
+  })
+
+  it('HC-05 省略可选展示字段与显式 null 等价，核心引用字段仍需保留', () => {
+    const base = {
+      key: 'copy',
+      title: '商品法语文案',
+      deliverable: '文案文档',
+      description: '根据商品资料写文案',
+      taskType: 'content' as const,
+      agentRole: 'coordinator' as const,
+      accountTrackId: null,
+      skuId: null,
+      skills: [],
+      estimatedCostUsd: 0,
+      requiresHumanConfirm: false,
+      humanConfirmNote: null,
+      dependsOnKey: null,
+      execution: genericDocumentExecution()
+    }
+    const omitted = parseManagerAction({
+      kind: 'propose_plan',
+      payload: { summary: '无账号文案', items: [base] }
+    })
+    expect(omitted.ok).toBe(true)
+    if (omitted.ok && omitted.value.kind === 'propose_plan') {
+      const item = omitted.value.payload.items[0]!
+      expect(item.accountName).toBeNull()
+      expect(item.accountStage).toBeNull()
+      expect(item.skuCode).toBeNull()
+      expect(item.executorSupported).toBe(false)
+    }
+    const explicit = parseManagerAction({
+      kind: 'propose_plan',
+      payload: {
+        summary: '无账号文案',
+        items: [{ ...base, accountName: null, accountStage: null, skuCode: null, executorSupported: false }]
+      }
+    })
+    expect(explicit.ok).toBe(true)
+    if (explicit.ok && explicit.value.kind === 'propose_plan' && omitted.ok && omitted.value.kind === 'propose_plan') {
+      expect(explicit.value.payload.items[0]).toEqual(omitted.value.payload.items[0])
+    }
+    const missingCore = parseManagerAction({
+      kind: 'propose_plan',
+      payload: { summary: '缺核心引用', items: [{ ...base, accountTrackId: undefined }] }
+    })
+    expect(missingCore.ok).toBe(false)
   })
 })
 
