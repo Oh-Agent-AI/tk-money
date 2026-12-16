@@ -19,6 +19,7 @@ import type { StructuredCliResult } from '../runtime/cli-runner'
 import { runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 import type { WorkspacePromptReferenceTrace } from '../executor/artifact-input'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 const SKILLS: SkillMeta[] = []
 
@@ -37,6 +38,7 @@ function setup() {
   tempDir = mkdtempSync(join(tmpdir(), 'ade-core03-'))
   const store = new AdeStore(':memory:')
   const guardrails = new GuardrailEngine(store, getToolSpec)
+  seedVerifiedCodexObservation(store)
   return { store, guardrails, dataDir: tempDir }
 }
 

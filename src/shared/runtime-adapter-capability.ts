@@ -1,5 +1,5 @@
 /**
- * HC-16: structured Runtime adapter capability records.
+ * HC-16: structured Runtime adapter capability records + host observations.
  *
  * Workspace access used to be granted by the literal Runtime id string
  * (`cli_codex`). This module replaces that name check with a small, testable
@@ -8,14 +8,17 @@
  * failed, mismatched or conflicting records fail closed (no workspace tools)
  * and carry a human-readable reason.
  *
- * Wiring scope: workspaceRuntimeCapability/workspaceRuntimeGapReason accept
- * `options.observed` (and an injected `registry`). Current planner/admission
- * call sites pass runtimeId only because no persisted live adapter fingerprint
- * is available there yet; they therefore admit the single unambiguous default
- * verified Codex record. Passing an observed fingerprint narrows immediately
- * on version/OS/config mismatch. Persisting detected CLI versions and wiring
- * them into `observed` remains follow-up work; cli-runner's per-Run isolation
- * probe still runs before every workspace execution.
+ * Two layers exist:
+ * - RuntimeAdapterCapabilityRecord is the verified capability registry (what a
+ *   given adapter fingerprint has been shown able to do).
+ * - RuntimeAdapterObservation is a host-recorded observation of the adapter
+ *   actually running on this machine (runtime, adapterVersion, os,
+ *   configDigest, verifiedAt, result/reason, source). It lives in the host
+ *   SQLite database (utility/db/runtime-adapter-observations.ts); only host
+ *   code may write it. Planning/execution call sites pass `hostObservations`,
+ *   which requires an unambiguous verified observation matching the verified
+ *   registry record exactly. Without that option the legacy one-argument
+ *   lookup behaviour is preserved for callers/tests that predate HC-16.
  *
  * Keep this file free of Node built-ins: planner/renderer bundles import it.
  */
@@ -50,6 +53,29 @@ export interface RuntimeAdapterCapabilityRecord extends RuntimeAdapterEnvironmen
 
 export type RuntimeAdapterRegistry = readonly RuntimeAdapterCapabilityRecord[]
 
+/**
+ * A host-recorded observation of the adapter actually running on this host.
+ * Written only by the host repository API (recordRuntimeAdapterObservation);
+ * never sourced from task text, model output, web pages or user input.
+ */
+export interface RuntimeAdapterObservation extends RuntimeAdapterEnvironment {
+  verifiedAt: string
+  result: RuntimeAdapterVerificationResult
+  reason?: string
+  /** Host-owned source label, always prefixed `host:` (no model/user input). */
+  source: string
+  id?: string
+  recordedAt?: string
+}
+
+/** Input accepted by the host record API (id/recordedAt are assigned by the store). */
+export interface RuntimeAdapterObservationInput extends RuntimeAdapterEnvironment {
+  verifiedAt: string
+  result: RuntimeAdapterVerificationResult
+  reason?: string | null
+  source: string
+}
+
 export type RuntimeAdapterCapabilityStatus =
   | 'verified'
   | 'not_supported'
@@ -59,6 +85,7 @@ export type RuntimeAdapterCapabilityStatus =
   | 'os_mismatch'
   | 'config_mismatch'
   | 'conflict'
+  | 'observation_missing'
 
 export interface RuntimeAdapterCapabilityResolution {
   runtime: string
@@ -76,6 +103,14 @@ export interface RuntimeAdapterCapabilityOptions {
   observed?: RuntimeAdapterEnvironment
   /** Injection seam for tests and host-owned registries. */
   registry?: RuntimeAdapterRegistry
+  /**
+   * Host-recorded observations loaded from the host SQLite store.
+   * Supplying this key (even `[]`) opts into the strict observed path used by
+   * planning/execution: an unambiguous verified observation whose fingerprint
+   * exactly matches a verified registry record is required. Omitting the key
+   * keeps the legacy no-observation lookup for existing callers.
+   */
+  hostObservations?: readonly RuntimeAdapterObservation[]
 }
 
 /**
@@ -153,14 +188,112 @@ function resolutionFromVerifiedRecord(
   }
 }
 
+function hasText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+/** Host-owned observation source labels are namespaced so model/user text cannot pose as one. */
+export function isHostRuntimeObservationSource(value: unknown): value is string {
+  return typeof value === 'string' && /^host:[A-Za-z0-9._:-]+$/.test(value.trim())
+}
+
+function observationShapeIssue(observation: RuntimeAdapterObservation): string | null {
+  if (!observation || typeof observation !== 'object') return '记录不是对象'
+  if (!hasText(observation.runtime)) return '缺少 runtime'
+  if (!hasText(observation.adapterVersion)) return '缺少 adapterVersion'
+  if (!hasText(observation.os)) return '缺少 os'
+  if (!hasText(observation.configDigest)) return '缺少 configDigest'
+  if (!hasText(observation.verifiedAt) || Number.isNaN(Date.parse(observation.verifiedAt))) {
+    return 'verifiedAt 不是有效时间'
+  }
+  if (observation.result !== 'verified' && observation.result !== 'failed' && observation.result !== 'unverified') {
+    return 'result 不是 verified/failed/unverified'
+  }
+  if (!isHostRuntimeObservationSource(observation.source)) return 'source 不是宿主来源标识（需为 host:...）'
+  if (observation.result !== 'verified' && !hasText(observation.reason)) return '失败/未验证观测缺少 reason'
+  return null
+}
+
+type HostObservationEvaluation =
+  | { ok: true; observation: RuntimeAdapterObservation }
+  | { ok: false; status: RuntimeAdapterCapabilityStatus; reason: string }
+
+function sameEnvironment(a: RuntimeAdapterEnvironment, b: RuntimeAdapterEnvironment): boolean {
+  return a.runtime === b.runtime && a.adapterVersion === b.adapterVersion &&
+    a.os === b.os && a.configDigest === b.configDigest
+}
+
+/**
+ * Evaluates the host-recorded observations for one Runtime. Exactly one
+ * unambiguous verified fingerprint is required; missing, invalid, conflicting,
+ * failed and unverified observations all return a fail-closed status.
+ */
+function evaluateHostRuntimeObservations(
+  runtime: string,
+  observations: readonly RuntimeAdapterObservation[]
+): HostObservationEvaluation {
+  const relevant = observations.filter((entry) => entry && entry.runtime === runtime)
+  if (relevant.length === 0) {
+    return {
+      ok: false,
+      status: 'observation_missing',
+      reason: `Runtime ${runtime} 没有宿主 Runtime 适配器观测记录（runtime/adapterVersion/os/configDigest）；实际适配器版本与隔离配置未验证，保持受控工作区关闭。需宿主重新探测并登记观测后再试。`
+    }
+  }
+  for (const observation of relevant) {
+    const issue = observationShapeIssue(observation)
+    if (issue) {
+      return {
+        ok: false,
+        status: 'unverified',
+        reason: `Runtime ${runtime} 的宿主适配器观测记录无效（${issue}），按未验证处理并关闭受控工作区`
+      }
+    }
+  }
+  const shapes = new Set(relevant.map((observation) =>
+    JSON.stringify([observation.adapterVersion, observation.os, observation.configDigest])))
+  if (shapes.size > 1) {
+    return {
+      ok: false,
+      status: 'conflict',
+      reason: `Runtime ${runtime} 存在多条相互冲突的宿主适配器观测指纹（${shapes.size} 组），无法确认实际版本/OS/配置；按最窄范围关闭受控工作区`
+    }
+  }
+  const results = new Set(relevant.map((observation) => observation.result))
+  if (results.size > 1) {
+    return {
+      ok: false,
+      status: 'conflict',
+      reason: `Runtime ${runtime} 的同一适配器指纹同时存在 verified 与 failed/unverified 观测记录，按最窄范围关闭受控工作区`
+    }
+  }
+  const observation = relevant[0]!
+  if (observation.result === 'failed') {
+    return {
+      ok: false,
+      status: 'failed',
+      reason: observation.reason ?? `Runtime ${runtime} 的宿主适配器观测结果为 failed，不能进入受控工作区`
+    }
+  }
+  if (observation.result === 'unverified') {
+    return {
+      ok: false,
+      status: 'unverified',
+      reason: observation.reason ?? `Runtime ${runtime} 的宿主适配器观测结果为 unverified，不能进入受控工作区`
+    }
+  }
+  return { ok: true, observation }
+}
+
 /**
  * Pure, injectable workspace-capability decision.
  *
  * Without an observed environment we accept only a single unambiguous
- * verified record for that Runtime (the existing planner/confirmation path has
- * no adapter fingerprint yet). With an observed environment, every recorded
- * dimension must match exactly; a changed version/OS/config is rejected with
- * an explanatory status instead of being treated like the verified version.
+ * verified record for that Runtime (legacy lookup for callers/tests that
+ * predate HC-16). With an observed environment, every recorded dimension must
+ * match exactly. With `hostObservations` (the wired planning/execution path),
+ * an unambiguous verified host observation is required as well: missing,
+ * changed, conflicting, failed or unverified observations fail closed.
  */
 export function resolveRuntimeAdapterCapability(
   runtimeId: string,
@@ -192,7 +325,24 @@ export function resolveRuntimeAdapterCapability(
     )
   }
 
-  const observed = options.observed
+  let observed = options.observed
+  if (options.hostObservations !== undefined) {
+    const evaluation = evaluateHostRuntimeObservations(runtime, options.hostObservations)
+    if (!evaluation.ok) return failedResolution(runtime, evaluation.status, evaluation.reason)
+    if (observed && !sameEnvironment(observed, evaluation.observation)) {
+      return failedResolution(
+        runtime,
+        'conflict',
+        '调用方声明的适配器环境与宿主 Runtime 观测指纹不一致，按最窄范围关闭受控工作区'
+      )
+    }
+    observed = {
+      runtime: evaluation.observation.runtime,
+      adapterVersion: evaluation.observation.adapterVersion,
+      os: evaluation.observation.os,
+      configDigest: evaluation.observation.configDigest
+    }
+  }
   if (observed) {
     if (observed.runtime !== runtime) {
       return failedResolution(

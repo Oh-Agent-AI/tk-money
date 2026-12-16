@@ -17,6 +17,7 @@ import {
   type WorkspaceTaskAuthorization
 } from '../../shared/workspace-task-authorization'
 import type { AdeStore } from '../db/store'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import {
   DEFAULT_TIMEOUT_MS,
@@ -297,7 +298,8 @@ export async function runWorkspaceAgent(input: {
     recordInputReads, browser
   } = input
   const skillDocuments = new Map((input.skillDocuments ?? []).map((document) => [document.id, document]))
-  const workspaceGap = workspaceRuntimeGapReason(request.runtimeId)
+  const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, request.runtimeId)
+  const workspaceGap = workspaceRuntimeGapReason(request.runtimeId, runtimeCapabilityOptions)
   if (workspaceGap) throw new Error(workspaceGap)
   const limits = readExecutionLimits(execution)
   const authorizationResult = authorizeWorkspaceTask({
@@ -322,7 +324,8 @@ export async function runWorkspaceAgent(input: {
     outputs,
     inputs: artifactInputs.inputs,
     browserAvailable: Boolean(browser),
-    authorization
+    authorization,
+    hostObservations: runtimeCapabilityOptions.hostObservations
   })
   if (allowedTools.length === 0) {
     throw new Error('WORKSPACE_TOOL_UNAVAILABLE：当前任务契约与运行时能力没有可用的受控工作区工具')

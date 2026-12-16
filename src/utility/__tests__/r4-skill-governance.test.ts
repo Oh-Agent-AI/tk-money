@@ -20,6 +20,7 @@ import {
 } from '../executor/skill-prompt'
 import { loadSkillsFromDir } from '../skills/skill-loader'
 import { loadDomainKnowledge, selectDomainKnowledge } from '../knowledge/domain-catalog'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 function skill(id: string, content: string, over: Partial<SkillMeta> = {}): SkillMeta {
   return {
@@ -146,6 +147,7 @@ describe('V1.4 R4 SK-01 受控工作区 skill_read 续读', () => {
     try {
       const project = store.createProject({ name: 'skill_read 试点', category: '软件' })
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      seedVerifiedCodexObservation(store)
       const tail = 'TAIL_EXCEPTION_AFTER_BUDGET_XYZ'
       const long = skill('long-guide', '甲'.repeat(13_000) + tail, { version: '5' })
       const execution = { ...genericDocumentExecution(['long-guide']), runtimeMode: 'workspace' as const }

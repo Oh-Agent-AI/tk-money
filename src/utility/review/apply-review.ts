@@ -1,5 +1,6 @@
 import type { ReviewTaskInput, SkillMeta, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { canAutoExecute, executionRuntimeGapReason } from '../../shared/execution'
 import { runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -21,7 +22,11 @@ export async function applyReviewDecision(deps: ApplyReviewDeps, input: ReviewTa
   if (input.decision !== 'reject') return reviewed
   if (!canAutoExecute(reviewed)) return reviewed
   const runtimeId = deps.store.getRuntimeBinding(reviewed.agentRole, reviewed.projectId).runtimeId
-  if (executionRuntimeGapReason(reviewed, runtimeId)) return reviewed
+  if (executionRuntimeGapReason(
+    reviewed,
+    runtimeId,
+    hostRuntimeAdapterCapabilityOptions(deps.store, runtimeId)
+  )) return reviewed
 
   const result = await runTaskExecutor({
     store: deps.store,

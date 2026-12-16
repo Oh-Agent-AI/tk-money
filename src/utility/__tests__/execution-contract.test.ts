@@ -41,6 +41,7 @@ import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { confirmPlan, CoordinatorPlanCliSchema, previewPlanWithRuntime } from '../coordinator/planner'
@@ -90,6 +91,7 @@ function setup(): { store: AdeStore; projectId: string } {
   store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex', projectId: project.id })
   updateManagerSettings(store, project.id, { enabled: true })
   allowFreeManagerRuntime(store, project.id, 'cli_codex')
+  seedVerifiedCodexObservation(store)
   return { store, projectId: project.id }
 }
 

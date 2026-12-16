@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 29
+export const SCHEMA_VERSION = 30
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1212,6 +1212,30 @@ const MIGRATIONS: MigrationSpec[] = [
           ON plan_previews(status, expires_at);
       `)
     }
+  },
+  {
+    version: 30,
+    name: 'runtime_adapter_observations_v30',
+    up: (db) => {
+      // HC-16：宿主 Runtime 适配器观测指纹。只由宿主主体（utility/db/runtime-adapter-observations.ts）
+      // 写入，模型输出、网页、用户原文或执行契约都不能成为观测来源。新表为纯增量，不改既有表。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS runtime_adapter_observations (
+          id TEXT PRIMARY KEY,
+          runtime TEXT NOT NULL,
+          adapter_version TEXT NOT NULL,
+          os TEXT NOT NULL,
+          config_digest TEXT NOT NULL,
+          verified_at TEXT NOT NULL,
+          result TEXT NOT NULL CHECK (result IN ('verified', 'failed', 'unverified')),
+          reason TEXT,
+          source TEXT NOT NULL,
+          recorded_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_runtime_adapter_observations_runtime
+          ON runtime_adapter_observations(runtime, recorded_at);
+      `)
+    }
   }
 ]
 
@@ -1300,7 +1324,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v28 给预占与费用加列、给旧项目打待确认标记，升级前留一份可回退备份
       { exists: hasSchema, version: 28, suffix: 'cost-authorization-v28' },
       // v29 新增计划预览持久化表，升级前留一份可回退备份
-      { exists: hasSchema, version: 29, suffix: 'plan-previews-v29' }
+      { exists: hasSchema, version: 29, suffix: 'plan-previews-v29' },
+      // v30 新增宿主 Runtime 适配器观测指纹表，升级前留一份可回退备份
+      { exists: hasSchema, version: 30, suffix: 'runtime-adapter-observations-v30' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

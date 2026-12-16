@@ -41,6 +41,7 @@ import {
   savePlanPreview
 } from '../db/plan-previews'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { usesEcommerceBaseline } from '../business/profile'
 import { isExecutorSupported } from '../executor/task-executor'
 import {
@@ -224,7 +225,7 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
         ? [
             '角色必须绑定可用的 Agent Runtime（local_builtin、cli_mmx 不是 Agent）',
             'runtimeMode=workspace 由任务契约授权（generic_agent + runtimeMode=workspace + 声明的输出/输入/动作额度）；角色不是权限来源',
-            '实际 Runtime 必须具备已验证的适配器能力记录（版本、操作系统、隔离配置摘要匹配，结果 verified 且 nativeToolIsolation=allowlist）',
+            '实际 Runtime 必须具备宿主记录的 Runtime 适配器观测指纹（runtime、adapterVersion、os、configDigest 与已验证记录精确匹配，结果 verified 且 nativeToolIsolation=allowlist）；缺少观测或指纹失配时保持关闭',
             '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
             'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
@@ -1280,7 +1281,10 @@ export async function previewPlanWithRuntime(
         agentRole,
         runtimeId,
         usableAgentRuntime: isUsableAgentRuntime(runtimeId),
-        workspace: workspaceRuntimeCapability(runtimeId)
+        workspace: workspaceRuntimeCapability(
+          runtimeId,
+          hostRuntimeAdapterCapabilityOptions(store, runtimeId)
+        )
       }))
     )}`,
     `可引用输入产物：${JSON.stringify(referenceableAssets)}`,

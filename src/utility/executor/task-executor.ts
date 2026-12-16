@@ -23,6 +23,7 @@ import { executeVideoAssembly } from './video-assembly'
 import { executeGenericAgentTask } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256, extractKeyframes1fps } from '../media/ffprobe-ffmpeg'
 import { analyzeCompetitorVideo } from '../replication/fast-clone-analyzer'
@@ -587,7 +588,11 @@ export async function runTaskExecutor(
 
   // The role binding is the runtime. local_builtin is the default and is not an
   // agent, so generic text stops here: no run, no failed task, no video path.
-  const runtimeGap = executionRuntimeGapReason(task, binding.runtimeId)
+  const runtimeGap = executionRuntimeGapReason(
+    task,
+    binding.runtimeId,
+    hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+  )
   if (runtimeGap) {
     store.transitionTask({
       taskId: task.id,

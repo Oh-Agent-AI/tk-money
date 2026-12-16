@@ -19,6 +19,7 @@ import {
   revokeBrowserSourceAuthorization
 } from '../db/browser-source-authorizations'
 import { AdeStore } from '../db/store'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 let tempDir: string
 
@@ -39,6 +40,7 @@ function setupProject(store: AdeStore, name: string): string {
   for (const agentRole of ['coordinator', 'research', 'creative'] as const) {
     store.setRuntimeBinding({ agentRole, runtimeId: 'cli_codex', projectId: project.id })
   }
+  seedVerifiedCodexObservation(store)
   return project.id
 }
 

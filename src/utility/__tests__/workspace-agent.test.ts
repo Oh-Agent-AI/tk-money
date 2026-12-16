@@ -24,6 +24,7 @@ import {
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { StructuredCliRequest, StructuredCliResult } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 let tempDir = ''
 
@@ -38,6 +39,7 @@ function setup() {
   const guardrails = new GuardrailEngine(store, getToolSpec)
   const project = store.createProject({ name: '受控工作区', category: '软件' })
   store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+  seedVerifiedCodexObservation(store)
   return { store, guardrails, project, dataDir: tempDir }
 }
 

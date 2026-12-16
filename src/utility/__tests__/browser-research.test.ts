@@ -16,6 +16,7 @@ import type { runStructuredCli } from '../runtime/cli-runner'
 import {
   setBrowserMainRpcTransportForTest
 } from '../browser/browser-client'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 const BROWSER_TOOLS = ['browser_open', 'browser_navigate', 'browser_snapshot', 'browser_screenshot', 'browser_close']
 
@@ -90,6 +91,7 @@ describe('browser research workspace loop', () => {
     const guardrails = new GuardrailEngine(store, getToolSpec)
     const project = store.createProject({ name: '浏览器研究演练', category: '软件' })
     store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_codex' })
+    seedVerifiedCodexObservation(store)
     const item = {
       key: 'research',
       title: '研究公开来源并写报告',

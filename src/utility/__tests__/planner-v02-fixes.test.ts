@@ -19,6 +19,7 @@ import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { StructuredCliJsonError, type runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 function planItem(overrides: Record<string, unknown> = {}) {
   return {
@@ -68,6 +69,7 @@ function setupProject(
   })
   store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
   store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_codex' })
+  seedVerifiedCodexObservation(store)
   const account = options?.account
     ? store.createAccountTrack({
         projectId: project.id,

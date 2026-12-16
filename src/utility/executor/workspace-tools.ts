@@ -23,6 +23,7 @@ import {
   outputKeyRejectionReason,
   workspaceRuntimeCapability
 } from '../../shared/execution'
+import type { RuntimeAdapterObservation } from '../../shared/runtime-adapter-capability'
 import {
   workspaceOperationsForContract,
   workspaceTaskAuthorizationDenial,
@@ -682,8 +683,13 @@ export function resolveWorkspaceTools(input: {
   browserAvailable?: boolean
   /** Host-built task authorization; when absent, a contract projection is used. */
   authorization?: WorkspaceTaskAuthorization
+  /** Host-recorded adapter observations (wired path); omitted = legacy lookup. */
+  hostObservations?: readonly RuntimeAdapterObservation[]
 }): WorkspaceToolDefinition[] {
-  const capability = workspaceRuntimeCapability(input.runtimeId)
+  const capability = workspaceRuntimeCapability(
+    input.runtimeId,
+    input.hostObservations === undefined ? {} : { hostObservations: input.hostObservations }
+  )
   if (!capability.supportsWorkspace || capability.nativeToolIsolation !== 'allowlist') return []
   const contractOperations = new Set<WorkspaceTaskOperation>(workspaceOperationsForContract({
     outputs: input.outputs,

@@ -35,6 +35,7 @@ import { resolveSkillApplicability } from '../../shared/skill-applicability'
 import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
 import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import type { AdeStore } from '../db/store'
 
 export { browserOriginsInRequest } from '../../shared/browser-source-authorization'
@@ -336,7 +337,11 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
         '选择当前角色已获授权的能力，或提交符合工具授权的分工。')
     }
     const binding = store.getRuntimeBinding(agentRole, projectId)
-    const runtimeGap = executionRuntimeGapReason({ execution, executionContractError: null, agentRole }, binding.runtimeId)
+    const runtimeGap = executionRuntimeGapReason(
+      { execution, executionContractError: null, agentRole },
+      binding.runtimeId,
+      hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+    )
     if (runtimeGap) add(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE, 'execution.runtimeId', runtimeGap,
       '为该角色绑定可用的 Runtime，或提交人工执行方案。')
     const outputs = execution.expectedOutputs

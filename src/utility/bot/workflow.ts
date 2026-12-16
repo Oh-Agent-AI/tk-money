@@ -1,6 +1,7 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -288,7 +289,11 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
   for (const task of readyWithoutExecutor()) {
     const runtimeId = store.getRuntimeBinding(task.agentRole, task.projectId).runtimeId
-    const runtimeGap = executionRuntimeGapReason(task, runtimeId)
+    const runtimeGap = executionRuntimeGapReason(
+      task,
+      runtimeId,
+      hostRuntimeAdapterCapabilityOptions(store, runtimeId)
+    )
     if (classifyExecution(task).kind !== 'blocked' && !runtimeGap) continue
     if (!humanCardAllowed(humanItems.length)) {
       stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`

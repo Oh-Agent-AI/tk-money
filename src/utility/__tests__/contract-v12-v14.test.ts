@@ -53,7 +53,7 @@ afterEach(() => {
 
 describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
   it('v11 升级到 v14：新列新表到位，旧行 title / work_dir 保持为空且幂等', () => {
-    expect(SCHEMA_VERSION).toBe(29)
+    expect(SCHEMA_VERSION).toBe(30)
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
 
@@ -107,7 +107,8 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [26, 'manager_runtime_state_v26'],
         [27, 'manager_event_recovery_v27'],
         [28, 'cost_authorization_v28'],
-        [29, 'plan_preview_persistence_v29']
+        [29, 'plan_preview_persistence_v29'],
+        [30, 'runtime_adapter_observations_v30']
       ])
 
       const sessionColumns = (

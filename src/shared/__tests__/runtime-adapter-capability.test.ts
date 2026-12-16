@@ -4,6 +4,7 @@ import {
   VERIFIED_CODEX_WORKSPACE_ADAPTER,
   resolveRuntimeAdapterCapability,
   type RuntimeAdapterCapabilityRecord,
+  type RuntimeAdapterObservation,
   type RuntimeAdapterRegistry
 } from '../runtime-adapter-capability'
 import {
@@ -170,5 +171,82 @@ describe('HC-16 structured Runtime adapter capability', () => {
     const gap = executionRuntimeGapReason(task, 'cli_dsh')
     expect(gap).toContain('cli_dsh')
     expect(gap).toMatch(/未验证|没有已验证/)
+  })
+})
+
+function codexObservation(overrides: Partial<RuntimeAdapterObservation> = {}): RuntimeAdapterObservation {
+  return {
+    ...codexObserved(),
+    verifiedAt: VERIFIED_CODEX_WORKSPACE_ADAPTER.verifiedAt,
+    result: 'verified',
+    source: 'host:verification-harness',
+    ...overrides
+  }
+}
+
+describe('HC-16 host-recorded Runtime observation fingerprints', () => {
+  it('requires an exact unique verified host observation when hostObservations is supplied', () => {
+    expect(resolveRuntimeAdapterCapability('cli_codex', { hostObservations: [] })).toMatchObject({
+      supportsWorkspace: false,
+      nativeToolIsolation: 'unverified',
+      status: 'observation_missing',
+      verified: false
+    })
+    expect(resolveRuntimeAdapterCapability('cli_codex', { hostObservations: [codexObservation()] })).toMatchObject({
+      supportsWorkspace: true,
+      nativeToolIsolation: 'allowlist',
+      status: 'verified',
+      verified: true
+    })
+    // Identical repeated observations agree; they are not a conflict.
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation(), codexObservation()]
+    }).supportsWorkspace).toBe(true)
+  })
+
+  it('narrows immediately on observed adapter version, OS or config digest mismatch', () => {
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ adapterVersion: 'codex-host-tools-allowlist/v2' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'version_mismatch' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ os: 'linux' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'os_mismatch' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ configDigest: 'changed-config' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'config_mismatch' })
+    expect(workspaceRuntimeGapReason('cli_codex', {
+      hostObservations: [codexObservation({ configDigest: 'changed-config' })]
+    })).toMatch(/隔离配置摘要不匹配/)
+  })
+
+  it('fails closed on conflicted, failed, unverified, malformed or non-host observations', () => {
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation(), codexObservation({ adapterVersion: 'v2' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'conflict' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation(), codexObservation({ result: 'failed', reason: '验证失败' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'conflict' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ result: 'failed', reason: '隔离探测失败' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'failed' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ result: 'unverified' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'unverified' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ source: 'model-output' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'unverified' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation()],
+      observed: { ...codexObserved(), adapterVersion: 'v2' }
+    })).toMatchObject({ supportsWorkspace: false, status: 'conflict' })
+  })
+
+  it('keeps legacy no-observation lookups unchanged', () => {
+    expect(workspaceRuntimeCapability('cli_codex')).toMatchObject({
+      supportsWorkspace: true,
+      nativeToolIsolation: 'allowlist',
+      status: 'verified'
+    })
+    expect(workspaceRuntimeCapability('cli_codex', { hostObservations: [] }).supportsWorkspace).toBe(false)
   })
 })
