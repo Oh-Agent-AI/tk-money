@@ -64,7 +64,6 @@ export interface ManagerActionToolOptions {
   policy: ManagerPolicy
   /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
   text?: string
-  browserAuthorizationText?: string
   /** 已加载的技能目录；提供后计划提案与补丁会按统一规则校验技能范围 */
   skills?: readonly SkillMeta[]
   /** 本回合 ID：已生效的动作记进幂等账本时带上它，回合中断后重试可据此只继续未完成的部分（INT-15） */
@@ -250,7 +249,6 @@ function performManagerAction(
         projectId,
         proposal: action.payload,
         prompt: options.text,
-        browserAuthorizationText: options.browserAuthorizationText,
         ...(options.skills ? { skills: options.skills } : {})
       })
       const message = appendBotMessage(store, {

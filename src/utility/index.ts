@@ -14,6 +14,18 @@ import {
   getCostAuthorization,
   revokeCostAuthorization
 } from './db/cost-authorization'
+import {
+  browserSourceApproveSchema,
+  browserSourceCandidateSchema,
+  browserSourceProjectSchema,
+  browserSourceRejectSchema,
+  browserSourceRevokeSchema,
+  decideBrowserSourceAuthorization,
+  listBrowserSourceAuthorizations,
+  listBrowserSourceCandidates,
+  revokeBrowserSourceAuthorization,
+  submitBrowserSourceCandidate
+} from './db/browser-source-authorizations'
 import { countPendingManagerEvents } from './db/manager-events'
 import {
   listManagerManualEvents,
@@ -360,6 +372,60 @@ export function createUtilityRuntime(options?: {
           resolveProjectIdParam(params),
           typeof record.reason === 'string' ? record.reason : ''
         )
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_LIST: {
+        const { projectId } = browserSourceProjectSchema.parse(unwrapSingle<unknown>(params))
+        if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
+        return listBrowserSourceAuthorizations(store, projectId)
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_CANDIDATES_LIST: {
+        const { projectId } = browserSourceProjectSchema.parse(unwrapSingle<unknown>(params))
+        if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
+        return listBrowserSourceCandidates(store, projectId)
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_CANDIDATES_SUBMIT: {
+        const input = browserSourceCandidateSchema.parse(unwrapSingle<unknown>(params))
+        return submitBrowserSourceCandidate(store, input)
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_APPROVE: {
+        const input = browserSourceApproveSchema.parse(unwrapSingle<unknown>(params))
+        return decideBrowserSourceAuthorization(store, {
+          authorizationId: input.authorizationId,
+          projectId: input.projectId,
+          decision: 'approve',
+          decidedBy: 'ceo',
+          ...(input.note !== undefined ? { note: input.note } : {}),
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+          ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {})
+        })
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_REJECT: {
+        const input = browserSourceRejectSchema.parse(unwrapSingle<unknown>(params))
+        return decideBrowserSourceAuthorization(store, {
+          authorizationId: input.authorizationId,
+          projectId: input.projectId,
+          decision: 'reject',
+          decidedBy: 'ceo',
+          ...(input.note !== undefined ? { note: input.note } : {}),
+          ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {})
+        })
+      }
+
+      case IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_REVOKE: {
+        const input = browserSourceRevokeSchema.parse(unwrapSingle<unknown>(params))
+        return revokeBrowserSourceAuthorization(store, {
+          authorizationId: input.authorizationId,
+          projectId: input.projectId,
+          revokedBy: 'ceo',
+          ...(input.reason !== undefined ? { reason: input.reason } : {}),
+          ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {})
+        })
       }
 
       case IPC_CHANNELS.MANAGER_SETTINGS_GET:

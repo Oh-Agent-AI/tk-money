@@ -84,6 +84,14 @@ import type {
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
 import type {
+  BrowserSourceApproveInput,
+  BrowserSourceAuthorization,
+  BrowserSourceCandidateDiscoveryResult,
+  BrowserSourceCandidateInput,
+  BrowserSourceRejectInput,
+  BrowserSourceRevokeInput
+} from './browser-source-authorization'
+import type {
   ManagerEventRetryInput,
   ManagerEventRetryResult,
   ManagerManualEventView,
@@ -115,6 +123,12 @@ export const IPC_CHANNELS = {
   PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
   PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
   PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
+  BROWSER_SOURCE_AUTHORIZATIONS_LIST: 'ade:browserSources:list',
+  BROWSER_SOURCE_CANDIDATES_LIST: 'ade:browserSources:candidates:list',
+  BROWSER_SOURCE_CANDIDATES_SUBMIT: 'ade:browserSources:candidates:submit',
+  BROWSER_SOURCE_AUTHORIZATIONS_APPROVE: 'ade:browserSources:approve',
+  BROWSER_SOURCE_AUTHORIZATIONS_REJECT: 'ade:browserSources:reject',
+  BROWSER_SOURCE_AUTHORIZATIONS_REVOKE: 'ade:browserSources:revoke',
   MANAGER_SETTINGS_GET: 'ade:manager:settings:get',
   MANAGER_SETTINGS_UPDATE: 'ade:manager:settings:update',
   MANAGER_EVENTS_LIST_MANUAL: 'ade:manager:events:manual:list',
@@ -290,6 +304,19 @@ export interface AdeRendererApi {
     setProductionBudget(input: ProductionBudgetInput): Promise<Project>
     create(input: CreateProjectInput): Promise<Project>
     setDirectory(projectId: string, directory: string): Promise<SetProjectDirectoryResult>
+  }
+  browserSources: {
+    /** 项目范围内全部浏览器研究来源授权（候选、有效、已拒绝、已撤销、过期都在内） */
+    list(projectId: string): Promise<BrowserSourceAuthorization[]>
+    /** 只读待 CEO 决定且未过期的候选来源 */
+    listCandidates(projectId: string): Promise<BrowserSourceAuthorization[]>
+    /** 运营/CEO 提交来源候选：只创建 pending，不授予任何访问权限 */
+    submitCandidate(input: BrowserSourceCandidateInput): Promise<BrowserSourceCandidateDiscoveryResult>
+    /** CEO 明确批准候选；expectedRevision 防止用过期界面重复决定 */
+    approve(input: BrowserSourceApproveInput): Promise<BrowserSourceAuthorization>
+    reject(input: BrowserSourceRejectInput): Promise<BrowserSourceAuthorization>
+    /** CEO 撤销有效授权；此后规划与执行前复核都会拒绝该来源 */
+    revoke(input: BrowserSourceRevokeInput): Promise<BrowserSourceAuthorization>
   }
   manager: {
     /** 项目设置页的服务端快照：设置与版本、费用授权、运行时绑定与探测缓存、待人工恢复事件 */

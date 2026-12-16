@@ -10,6 +10,10 @@ import { browserResearchCapabilities } from '../coordinator/planner'
 import { resolveWorkspaceTools } from '../executor/workspace-tools'
 import { getToolSpec } from '../tools/tool-registry'
 import { AdeStore } from '../db/store'
+import {
+  decideBrowserSourceAuthorization,
+  listBrowserSourceCandidates
+} from '../db/browser-source-authorizations'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runTaskExecutor } from '../executor/task-executor'
 import type { runStructuredCli } from '../runtime/cli-runner'
@@ -112,9 +116,15 @@ describe('browser research workspace loop', () => {
       store, projectId: project.id, proposal: { ...proposal, items: [{ ...item, execution: undefined }] },
       prompt: '请阅读 https://example.com'
     })).toThrow('EXECUTION_REQUIRED')
+    // HC-08：CEO/事件文本里的网址不能直接当授权。第一次提案只留下待 CEO 审批的候选。
     expect(() => buildPlanPreviewFromManagerProposal({
-      store, projectId: project.id, proposal, prompt: '事件内容提到 https://example.com', browserAuthorizationText: ''
+      store, projectId: project.id, proposal, prompt: '事件内容提到 https://example.com'
     })).toThrow('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
+    const [candidate] = listBrowserSourceCandidates(store, project.id)
+    expect(candidate).toMatchObject({ status: 'pending', origins: ['https://example.com'] })
+    decideBrowserSourceAuthorization(store, {
+      authorizationId: candidate.id, projectId: project.id, decision: 'approve', decidedBy: 'ceo'
+    })
     const preview = buildPlanPreviewFromManagerProposal({
       store, projectId: project.id, proposal, prompt: '请阅读 https://example.com'
     })

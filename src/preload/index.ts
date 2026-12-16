@@ -50,6 +50,12 @@ import {
   type FilePickerOptions,
   type WindowChromeState
 } from '@shared/ipc'
+import type {
+  BrowserSourceApproveInput,
+  BrowserSourceCandidateInput,
+  BrowserSourceRejectInput,
+  BrowserSourceRevokeInput
+} from '@shared/browser-source-authorization'
 
 const api: AdeRendererApi = {
   projects: {
@@ -75,6 +81,21 @@ const api: AdeRendererApi = {
     create: (input: CreateProjectInput) => ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_CREATE, input),
     setDirectory: (projectId: string, directory: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECTS_SET_DIRECTORY, { projectId, directory })
+  },
+
+  browserSources: {
+    list: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_LIST, { projectId }),
+    listCandidates: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_CANDIDATES_LIST, { projectId }),
+    submitCandidate: (input: BrowserSourceCandidateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_CANDIDATES_SUBMIT, input),
+    approve: (input: BrowserSourceApproveInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_APPROVE, input),
+    reject: (input: BrowserSourceRejectInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_REJECT, input),
+    revoke: (input: BrowserSourceRevokeInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SOURCE_AUTHORIZATIONS_REVOKE, input)
   },
 
   memory: {

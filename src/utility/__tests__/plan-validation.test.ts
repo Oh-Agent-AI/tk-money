@@ -205,7 +205,6 @@ async function submitThrough(
     projectId,
     policy: { ...DEFAULT_MANAGER_POLICY, autoReprioritizePendingTasks: true, maxAdditionalTasks: 100 },
     text: PROMPT,
-    browserAuthorizationText: PROMPT,
     skills: SKILLS
   })
   const added = items[items.length - 1]
@@ -500,7 +499,7 @@ describe('HC-03 养号账号的内部商品研究与对外推广区分', () => {
     const { store, projectId, ids } = fixture
     try {
       const validated = validatePlanItem(
-        { store, projectId, stage: 'preview', scope: { accountIds: null, skuIds: null, browserAuthorizationText: '' } },
+        { store, projectId, stage: 'preview', scope: { accountIds: null, skuIds: null } },
         {
           key: 'offline-copy',
           title: '商品卖点离线文案草稿',

@@ -5,9 +5,8 @@
  * - stage：proposal（提案）/ preview（预览成卡）/ patch（计划变更）/ confirm（确认）/ pre_execute（执行前）
  * - 范围：Coordinator 传本次规划的账号、SKU 范围与可用技能；其余入口默认项目内全部活跃账号，
  *   技能目录由调用方提供（没有目录就不校验技能，生产接线必须提供）
- * - browserAuthorizationText：本轮 CEO 明确授权浏览器来源的原文；只在提案/预览入口作为尚未登记授权时的
- *   临时依据。通过校验后入口把来源登记为结构化授权；确认、补丁、事件重放必须命中已登记且有效的授权。
- *   网页内容、事件上下文与模型输出不能通过该字段获得授权。
+ * - 浏览器来源只认宿主已登记、当前仍有效的结构化授权（pending / 过期 / 撤销都不算）。
+ *   CEO 自由文本、网页内容、事件上下文与模型输出都不能直接成为授权；未覆盖的来源只能先成为待审批候选。
  *
  * 每个问题都带：错误码、任务键、字段路径、原因、修复建议，以及「补资源或补授权后原样重试能否通过」。
  * 所有校验都发生在写入之前——被拒绝时不会留下孤立任务、部分目标或外部调用。
@@ -30,7 +29,6 @@ import {
 } from '../../shared/execution'
 import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
-import { browserOriginsInRequest } from '../../shared/browser-source-authorization'
 import { resolveSkillApplicability } from '../../shared/skill-applicability'
 import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
@@ -107,8 +105,6 @@ export interface PlanValidationScope {
   skuIds: ReadonlySet<string> | null
   /** 已加载的技能目录；undefined 表示本次没有目录，不校验技能范围。 */
   skills?: readonly SkillMeta[]
-  /** 本轮 CEO 原文（仅在提案/预览入口作为待登记授权的临时依据）；空串表示没有新的原文授权。 */
-  browserAuthorizationText?: string
 }
 
 export interface PlanValidationContext {
@@ -303,14 +299,13 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
   }
 
   if (execution.browserResearch) {
-    // 结构化授权是唯一可复用的授权依据；本轮 CEO 原文只作为提案通过后会被持久化的临时依据。
+    // 结构化授权是唯一授权依据：pending 候选、CEO 原文里的网址与网页内容都不算。
     const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, projectId, { now: ctx.now })
-    const provisionalOrigins = browserOriginsInRequest(scope.browserAuthorizationText ?? '')
     for (const origin of execution.browserResearch.allowedOrigins) {
-      if (!authorizedOrigins.has(origin) && !provisionalOrigins.has(origin)) {
+      if (!authorizedOrigins.has(origin)) {
         add(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
-          `浏览器研究来源 ${origin} 没有当前项目内有效的结构化授权（未授权、已过期、已撤销或不属于当前任务）`,
-          '请由 CEO 在宿主侧显式授权该来源并给出用途与期限，或改用有效授权内的来源；模型和网页内容不能自行授权。')
+          `浏览器研究来源 ${origin} 没有当前项目内有效的结构化授权（待审批、已过期、已撤销或不属于当前任务）`,
+          '请由 CEO 在项目设置 → 浏览器来源授权中明确批准该来源候选（待审批候选不算授权），或改用有效授权内的来源；模型、网页内容和自由文本不能自行授权。')
       }
     }
   }

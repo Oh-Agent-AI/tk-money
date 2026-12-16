@@ -77,7 +77,6 @@ function createTaskFromPatchItem(
   // 与提案、预览、手工创建同一份规则（INT-13）；补丁不能新增浏览器来源授权，
   // 但会按当前项目中仍有效的结构化授权重新核验。
   const normalized = normalizeManagerPlanItemForHost(store, projectId, item, projectPlanScope({
-    browserAuthorizationText: '',
     ...(options.skills ? { skills: options.skills } : {})
   }))
   const stamped = stampPreviewItem(normalized, false)

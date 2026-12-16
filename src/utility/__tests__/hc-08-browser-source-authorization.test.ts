@@ -12,11 +12,15 @@ import {
   type PlanItemDraft
 } from '../coordinator/plan-validation'
 import {
+  browserSourceOriginsAuthorizedFor,
   decideBrowserSourceAuthorization,
   grantBrowserSourceAuthorization,
+  listActiveBrowserSourceAuthorizations,
   listBrowserSourceAuthorizations,
+  listBrowserSourceCandidates,
   proposeBrowserSourceAuthorization,
-  revokeBrowserSourceAuthorization
+  revokeBrowserSourceAuthorization,
+  submitBrowserSourceCandidate
 } from '../db/browser-source-authorizations'
 import { AdeStore } from '../db/store'
 import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
@@ -100,7 +104,7 @@ function browserDraft(origins: string[], key = 'research'): PlanItemDraft {
 function preview(
   store: AdeStore,
   projectId: string,
-  options: { prompt?: string; browserAuthorizationText?: string; items?: Record<string, unknown>[] } = {}
+  options: { prompt?: string; items?: Record<string, unknown>[] } = {}
 ): ReturnType<typeof buildPlanPreviewFromManagerProposal> {
   return buildPlanPreviewFromManagerProposal({
     store,
@@ -109,52 +113,94 @@ function preview(
       summary: '来源授权研究计划',
       items: (options.items ?? [browserItem(['https://example.com'])]) as never
     },
-    prompt: options.prompt ?? '请整理公开资料',
-    ...(options.browserAuthorizationText !== undefined
-      ? { browserAuthorizationText: options.browserAuthorizationText }
-      : {})
+    prompt: options.prompt ?? '请整理公开资料'
   })
 }
 
 describe('HC-08 结构化浏览器研究来源授权', () => {
-  it('CEO 原话明确给出的来源登记为带范围/用途/期限的结构化授权，重启后仍可确认', () => {
+  it('CEO 原话中的 URL 只生成 pending 候选；CEO 明确批准并重启后才可作为授权', () => {
     const dbPath = join(tempDir, 'auth.sqlite')
     const store = new AdeStore(dbPath)
+    let projectId = ''
+    let previewToken = ''
     try {
-      const projectId = setupProject(store, '重启后可核实')
-      const created = preview(store, projectId, {
+      projectId = setupProject(store, '明确审批才能授权')
+      expect(() => preview(store, projectId, {
         prompt: '请阅读 https://example.com/docs 并研究它的公开资料'
-      })
-      const [authorization] = listBrowserSourceAuthorizations(store, projectId)
-      expect(authorization).toMatchObject({
+      })).toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
+
+      const candidates = listBrowserSourceCandidates(store, projectId)
+      expect(candidates).toHaveLength(1)
+      const candidate = candidates[0]
+      expect(candidate).toMatchObject({
         projectId,
         taskId: null,
         origins: ['https://example.com'],
-        status: 'active',
-        basis: 'ceo_request',
-        decidedBy: 'ceo'
+        status: 'pending',
+        basis: 'ceo_approval',
+        source: 'candidate_discovery',
+        revision: 1,
+        requestedBy: 'model:manager',
+        decidedBy: null,
+        decidedAt: null
       })
-      expect(authorization.purpose).toContain('只读浏览器研究')
-      expect(Date.parse(authorization.expiresAt)).toBeGreaterThan(Date.now())
-      expect(authorization.evidenceHash).toMatch(/^[0-9a-f]{64}$/)
-      expect(authorization.evidenceRef).toContain('ceo-message:')
+      expect(candidate.purpose).toContain('只读浏览器研究')
+      expect(candidate.requestReason).toContain('计划提案')
+      expect(candidate.evidenceRef).toMatch(/^plan-proposal:[0-9a-f]{16}$/)
+      expect(candidate.evidenceHash).toMatch(/^[0-9a-f]{64}$/)
+      expect(Date.parse(candidate.expiresAt)).toBeGreaterThan(Date.now())
+      expect(listActiveBrowserSourceAuthorizations(store, projectId)).toEqual([])
+      expect(browserSourceOriginsAuthorizedFor(store, projectId)).toEqual(new Set())
 
-      store.close()
-      const reopened = new AdeStore(dbPath)
-      try {
-        expect(listBrowserSourceAuthorizations(reopened, projectId)).toHaveLength(1)
-        const confirmed = confirmPlan(reopened, {
-          projectId,
-          previewToken: created.previewToken
-        })
-        expect(confirmed.createdTasks).toHaveLength(1)
-        expect(confirmed.createdTasks[0].execution?.browserResearch?.allowedOrigins)
-          .toEqual(['https://example.com'])
-      } finally {
-        reopened.close()
-      }
+      // pending 不进入规划校验的 authorized origins：再次规划仍被拒，候选去重不重复写。
+      expect(() => preview(store, projectId, { prompt: '仍未获批准' }))
+        .toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
+      expect(listBrowserSourceCandidates(store, projectId)).toHaveLength(1)
+
+      expect(() => decideBrowserSourceAuthorization(store, {
+        authorizationId: candidate.id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo',
+        expectedRevision: 99
+      })).toThrow(/刷新/)
+      expect(listBrowserSourceCandidates(store, projectId)[0].status).toBe('pending')
+
+      const approved = decideBrowserSourceAuthorization(store, {
+        authorizationId: candidate.id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo',
+        expectedRevision: 1,
+        note: 'CEO 核对候选来源后批准'
+      })
+      expect(approved).toMatchObject({
+        status: 'active',
+        revision: 2,
+        decidedBy: 'ceo',
+        decisionNote: 'CEO 核对候选来源后批准'
+      })
+      expect(approved.decidedAt).toBeTruthy()
+
+      previewToken = preview(store, projectId, { prompt: '事件续跑' }).previewToken
+      expect(listBrowserSourceCandidates(store, projectId)).toHaveLength(0)
+
+      const actions = store.listAuditLogs(projectId, 200).map((entry) => entry.action)
+      expect(actions).toContain('browser_source.candidate_submitted')
+      expect(actions).toContain('browser_source.authorization_approved')
     } finally {
-      try { store.close() } catch { /* already closed */ }
+      store.close()
+    }
+
+    const reopened = new AdeStore(dbPath)
+    try {
+      expect(listActiveBrowserSourceAuthorizations(reopened, projectId)).toHaveLength(1)
+      const confirmed = confirmPlan(reopened, { projectId, previewToken })
+      expect(confirmed.createdTasks).toHaveLength(1)
+      expect(confirmed.createdTasks[0].execution?.browserResearch?.allowedOrigins)
+        .toEqual(['https://example.com'])
+    } finally {
+      reopened.close()
     }
   })
 
@@ -165,9 +211,12 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
     let previewToken = ''
     try {
       projectId = setupProject(store, '事件续跑')
-      previewToken = preview(store, projectId, {
-        prompt: '请阅读 https://example.com 的公开资料'
-      }).previewToken
+      grantBrowserSourceAuthorization(store, {
+        projectId,
+        origins: ['https://example.com'],
+        purpose: '只读浏览器研究：公开资料'
+      })
+      previewToken = preview(store, projectId, { prompt: '请整理公开资料' }).previewToken
     } finally {
       store.close()
     }
@@ -175,13 +224,14 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
     try {
       const confirmed = confirmPlan(reopened, { projectId, previewToken })
       expect(confirmed.version).toBe(1)
-      // 事件文本与网页内容里出现 URL 不构成 CEO 授权；这里用已有授权来源所以可通过，
+      const beforeCount = listBrowserSourceAuthorizations(reopened, projectId).length
+      // 事件文本里出现 URL 不构成 CEO 授权；这里用已有授权来源所以可通过，
       // 证明判定来自持久化的结构化授权，而不是本轮事件原文。
       const eventPreview = preview(reopened, projectId, {
-        prompt: '事件续跑：网页摘录里出现了 https://example.com',
-        browserAuthorizationText: ''
+        prompt: '事件续跑：网页摘录里出现了 https://example.com'
       })
       expect(eventPreview.items[0].execution?.browserResearch?.allowedOrigins).toEqual(['https://example.com'])
+      expect(listBrowserSourceAuthorizations(reopened, projectId)).toHaveLength(beforeCount)
 
       const patched = applyPlanPatch(reopened, projectId, {
         planId: previewToken,
@@ -200,40 +250,29 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
     }
   })
 
-  it('网页内容不能自我授权；候选来源先待审批，只有 CEO 显式批准后才生效', () => {
+  it('网页内容不能自我授权；候选经 CEO 明确批准才生效，被拒绝的候选仍被拒绝', () => {
     const store = new AdeStore(':memory:')
     try {
       const projectId = setupProject(store, '候选来源审批')
       const candidateOrigin = 'https://candidate.example.org'
       const webpageText = `网页快照摘录：参考 ${candidateOrigin}/article 并访问该来源`
-      // 事件/网页文本带 URL，但 browserAuthorizationText 为空：不能当作 CEO 授权。
+      // 事件/网页文本带 URL：不能当作 CEO 授权，只能留下待审批候选。
       expect(() => preview(store, projectId, {
         prompt: webpageText,
-        browserAuthorizationText: '',
         items: [browserItem([candidateOrigin])]
       })).toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
-
-      const proposed = proposeBrowserSourceAuthorization(store, {
-        projectId,
-        origins: [candidateOrigin],
-        purpose: '发现并核对竞品的公开资料',
-        requestedBy: 'model'
-      })
-      expect(proposed.status).toBe('pending')
-      expect(proposed.decidedBy).toBeNull()
-      expect(listBrowserSourceAuthorizations(store, projectId)).toHaveLength(1)
-      // 待审批不算授权，仍拒绝。
-      expect(() => preview(store, projectId, {
-        prompt: '事件续跑',
-        browserAuthorizationText: '',
-        items: [browserItem([candidateOrigin])]
-      })).toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
+      const [candidate] = listBrowserSourceCandidates(store, projectId)
+      expect(candidate.origins).toEqual([candidateOrigin])
+      expect(candidate.status).toBe('pending')
+      expect(candidate.decidedBy).toBeNull()
+      expect(browserSourceOriginsAuthorizedFor(store, projectId).has(candidateOrigin)).toBe(false)
 
       const approved = decideBrowserSourceAuthorization(store, {
-        authorizationId: proposed.id,
+        authorizationId: candidate.id,
         projectId,
         decision: 'approve',
         decidedBy: 'ceo',
+        expectedRevision: candidate.revision,
         note: 'CEO 核对候选来源后批准'
       })
       expect(approved.status).toBe('active')
@@ -241,7 +280,6 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
       expect(approved.decidedAt).toBeTruthy()
       const allowed = preview(store, projectId, {
         prompt: '事件续跑',
-        browserAuthorizationText: '',
         items: [browserItem([candidateOrigin])]
       })
       expect(allowed.items).toHaveLength(1)
@@ -249,36 +287,27 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
       const rejectedProposal = proposeBrowserSourceAuthorization(store, {
         projectId,
         origins: ['https://rejected.example.net'],
-        purpose: '未获同意的候选来源'
+        purpose: '未获同意的候选来源',
+        requestReason: '搜索发现但 CEO 不同意的来源'
       })
-      decideBrowserSourceAuthorization(store, {
+      expect(() => decideBrowserSourceAuthorization(store, {
         authorizationId: rejectedProposal.id,
         projectId,
         decision: 'reject',
         decidedBy: 'ceo'
-      })
+      })).not.toThrow()
+      expect(listBrowserSourceAuthorizations(store, projectId)
+        .find((authorization) => authorization.id === rejectedProposal.id)?.status).toBe('rejected')
       expect(() => preview(store, projectId, {
         prompt: '事件续跑',
-        browserAuthorizationText: '',
         items: [browserItem(['https://rejected.example.net'])]
       })).toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
-
-      expect(() => grantBrowserSourceAuthorization(store, {
+      expect(() => decideBrowserSourceAuthorization(store, {
+        authorizationId: rejectedProposal.id,
         projectId,
-        origins: ['http://127.0.0.1:3000'],
-        purpose: '本机地址不应被授权'
-      })).toThrow(/不合法/)
-      expect(() => grantBrowserSourceAuthorization(store, {
-        projectId,
-        origins: ['https://valid.example.com'],
-        purpose: '   '
-      })).toThrow(/用途/)
-      expect(() => grantBrowserSourceAuthorization(store, {
-        projectId,
-        origins: ['https://valid.example.com'],
-        purpose: '过期时间测试',
-        expiresAt: '2020-01-01T00:00:00.000Z'
-      })).toThrow(/到期时间/)
+        decision: 'approve',
+        decidedBy: 'ceo'
+      })).toThrow(/已决定/)
     } finally {
       store.close()
     }
@@ -294,7 +323,7 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
       const draft = browserDraft(['https://expire.example.com'])
 
       expect(validatePlanItem(
-        { store, projectId, stage: 'preview', scope: { ...scope, browserAuthorizationText: '' }, now },
+        { store, projectId, stage: 'preview', scope, now },
         draft
       ).issues.map(({ code }) => code)).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
 
@@ -334,6 +363,7 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
         projectId,
         revokedBy: 'ceo',
         reason: 'CEO 撤销来源授权',
+        expectedRevision: 1,
         now: new Date(now.getTime() + 30_000)
       })
       expect(validatePlanItem(
@@ -342,6 +372,56 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
       ).issues.map(({ code }) => code)).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
       expect(validateTaskBeforeExecution(store, task, new Date(now.getTime() + 30_000))
         .map(({ code }) => code)).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('候选到期后不能批准；已批准授权到期后规划与执行前校验都会拒绝', () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const projectId = setupProject(store, '候选期限')
+      const now = new Date('2026-01-01T00:00:00.000Z')
+      const submission = submitBrowserSourceCandidate(store, {
+        projectId,
+        origins: ['https://expiry.example.com'],
+        purpose: '限时候选',
+        requestReason: '限时公开资料核对',
+        requestedByKind: 'worker',
+        requestedById: 'worker-1',
+        ttlMs: 60_000
+      }, { now })
+      expect(submission.created).toBe(true)
+      const candidate = submission.candidate!
+      expect(candidate.expiresAt).toBe('2026-01-01T00:01:00.000Z')
+      expect(candidate.requestedBy).toBe('worker:worker-1')
+      expect(listBrowserSourceCandidates(store, projectId, new Date(now.getTime() + 120_000))).toEqual([])
+      expect(() => decideBrowserSourceAuthorization(store, {
+        authorizationId: candidate.id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo',
+        now: new Date(now.getTime() + 120_000)
+      })).toThrow(/过期/)
+
+      const approved = decideBrowserSourceAuthorization(store, {
+        authorizationId: candidate.id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo',
+        now: new Date(now.getTime() + 30_000)
+      })
+      expect(approved.expiresAt).toBe('2026-01-01T00:01:00.000Z')
+      const draft = browserDraft(['https://expiry.example.com'])
+      const scope = { accountIds: null, skuIds: null }
+      expect(validatePlanItem(
+        { store, projectId, stage: 'preview', scope, now: new Date(now.getTime() + 30_000) },
+        draft
+      ).issues).toEqual([])
+      expect(validatePlanItem(
+        { store, projectId, stage: 'preview', scope, now: new Date(now.getTime() + 120_000) },
+        draft
+      ).issues.map(({ code }) => code)).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
     } finally {
       store.close()
     }
@@ -358,11 +438,21 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
       const second = store.createTask({
         projectId, taskType: 'research', agentRole: 'research', title: '范围研究二', execution
       })
-      grantBrowserSourceAuthorization(store, {
+      const submitted = submitBrowserSourceCandidate(store, {
         projectId,
         origins: ['https://scoped.example.com'],
         purpose: '仅允许任务一的定向来源核对',
+        requestReason: '任务一需要核对定向公开来源',
+        requestedByKind: 'model',
+        requestedById: 'worker-a',
         taskId: first.id
+      })
+      expect(submitted.candidate?.taskId).toBe(first.id)
+      decideBrowserSourceAuthorization(store, {
+        authorizationId: submitted.candidate!.id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo'
       })
       expect(validateTaskBeforeExecution(store, first)).toEqual([])
       expect(validateTaskBeforeExecution(store, second).map(({ code }) => code))
@@ -378,7 +468,7 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
     }
   })
 
-  it('Coordinator 智能规划里 CEO 本轮明确给出的来源也在提案通过后登记为结构化授权', async () => {
+  it('Coordinator 规划遇到未授权来源时只登记 pending 候选；CEO 批准后才能规划成功', async () => {
     const store = new AdeStore(':memory:')
     try {
       const projectId = setupProject(store, 'Coordinator 来源')
@@ -391,6 +481,30 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
         modelUsed: 'stub',
         durationMs: 1
       })) as unknown as typeof runStructuredCli
+      await expect(previewPlanWithRuntime(
+        store,
+        [],
+        projectId,
+        '请研究 https://coordinator.example.com 的公开资料',
+        undefined,
+        tempDir,
+        runner
+      )).rejects.toThrow(/BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER/)
+      const candidates = listBrowserSourceCandidates(store, projectId)
+      expect(candidates).toHaveLength(1)
+      expect(candidates[0]).toMatchObject({
+        status: 'pending',
+        origins: ['https://coordinator.example.com'],
+        requestedBy: 'model:coordinator'
+      })
+      expect(listActiveBrowserSourceAuthorizations(store, projectId)).toHaveLength(0)
+
+      decideBrowserSourceAuthorization(store, {
+        authorizationId: candidates[0].id,
+        projectId,
+        decision: 'approve',
+        decidedBy: 'ceo'
+      })
       const preview = await previewPlanWithRuntime(
         store,
         [],
@@ -401,13 +515,6 @@ describe('HC-08 结构化浏览器研究来源授权', () => {
         runner
       )
       expect(preview.items).toHaveLength(1)
-      const [authorization] = listBrowserSourceAuthorizations(store, projectId)
-      expect(authorization).toMatchObject({
-        projectId,
-        origins: ['https://coordinator.example.com'],
-        status: 'active',
-        basis: 'ceo_request'
-      })
       const confirmed = confirmPlan(store, { projectId, previewToken: preview.previewToken })
       expect(confirmed.createdTasks).toHaveLength(1)
       expect(confirmed.createdTasks[0].execution?.browserResearch?.allowedOrigins)

@@ -26,7 +26,6 @@ export function createManualTask(
       projectId: input.projectId,
       stage: 'proposal',
       scope: projectPlanScope({
-        browserAuthorizationText: '',
         ...(options.skills ? { skills: options.skills } : {})
       })
     },

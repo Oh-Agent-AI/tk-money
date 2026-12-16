@@ -40,6 +40,7 @@ import { parseManagerTurn } from '../bot/manager-actions'
 import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
+import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 import { runTaskExecutor } from '../executor/task-executor'
@@ -368,6 +369,12 @@ describe('INT-12 四组契约样例从 Manager 模型输出解析入口到确认
         managerItem(samples.copyPngCsv, { key: 'bundle', title: '图文数据', taskType: 'content', agentRole: 'creative' }),
         managerItem(samples.human, { key: 'manual', title: '人工处理', taskType: 'general', agentRole: 'coordinator' })
       ]
+      // HC-08：来源授权必须由宿主显式登记；CEO 文本里的 URL 不再自动成为授权。
+      grantBrowserSourceAuthorization(store, {
+        projectId,
+        origins: ['https://example.com'],
+        purpose: '只读浏览器研究：公开资料'
+      })
       const runner = createManagerTurnRunner({
         store,
         dataDir: tempDir,

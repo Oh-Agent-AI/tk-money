@@ -124,8 +124,7 @@ function managerToolFor(store: AdeStore, projectId: string) {
       autoReprioritizePendingTasks: true,
       maxAdditionalTasks: 100
     },
-    text: '为同一 SKU 写文案',
-    browserAuthorizationText: '为同一 SKU 写文案'
+    text: '为同一 SKU 写文案'
   })
 }
 

@@ -11,12 +11,13 @@ import type { AccountStage, PlanPreview, PlanPreviewItem, Project, SkillMeta } f
 import type { ManagerPlanItem, ManagerPlanProposal } from '../../shared/manager-contracts'
 import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
-import { ensureBrowserSourceAuthorizationsFromCeoPrompt } from '../db/browser-source-authorizations'
+import { proposeBrowserSourceCandidatesFromPlan } from './browser-source-discovery'
 import { preparePlanObjective } from './objective-proposal'
 import { PlanInputError } from './plan-errors'
 import { validatePlanGraph } from './plan-graph'
 import { rememberPlanPreview } from './planner'
 import {
+  PLAN_ISSUE_CODES,
   formatPlanIssues,
   validatePlanItem,
   type PlanValidationScope
@@ -24,14 +25,12 @@ import {
 
 /** 项目内全部活跃账号与 SKU；技能目录与浏览器来源授权由调用方补充。 */
 export function projectPlanScope(options: {
-  browserAuthorizationText?: string
   skills?: readonly SkillMeta[]
 } = {}): PlanValidationScope {
   return {
     accountIds: null,
     skuIds: null,
-    ...(options.skills ? { skills: options.skills } : {}),
-    ...(options.browserAuthorizationText ? { browserAuthorizationText: options.browserAuthorizationText } : {})
+    ...(options.skills ? { skills: options.skills } : {})
   }
 }
 
@@ -73,9 +72,8 @@ export interface BuildManagerPlanPreviewInput {
   store: AdeStore
   projectId: string
   proposal: ManagerPlanProposal
-  /** 触发本次提案的 CEO 原文；用于计划卡片的“目标”一行 */
+  /** 触发本次提案的 CEO 原文；只用于计划卡片的“目标”一行，不构成来源授权 */
   prompt?: string
-  browserAuthorizationText?: string
   /** 已加载的技能目录；提供后才校验技能范围 */
   skills?: readonly SkillMeta[]
   now?: Date
@@ -91,12 +89,32 @@ export function buildPlanPreviewFromManagerProposal(
     throw new PlanInputError('PLAN_PROPOSAL_INVALID', '计划提案至少需要一项任务')
   }
 
-  const browserAuthorizationText = input.browserAuthorizationText ?? input.prompt ?? ''
   const scope = projectPlanScope({
-    browserAuthorizationText,
     ...(input.skills ? { skills: input.skills } : {})
   })
-  const items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item, scope))
+  let items: PlanPreviewItem[]
+  try {
+    items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item, scope))
+  } catch (error) {
+    // HC-08：自由文本与模型提案里的网址不能直接当授权。校验失败时只把未授权来源记为
+    // 待 CEO 审批的候选（pending）；这份计划仍被拒绝，直到 CEO 明确批准后重新规划。
+    if (
+      error instanceof PlanInputError &&
+      error.issues.some((issue) => issue.code === PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER)
+    ) {
+      proposeBrowserSourceCandidatesFromPlan({
+        store,
+        projectId,
+        items: proposal.items,
+        summary: proposal.summary,
+        requestedByKind: 'model',
+        requestedById: 'manager',
+        evidenceText: JSON.stringify(proposal),
+        ...(input.now ? { now: input.now } : {})
+      })
+    }
+    throw error
+  }
   const stamped = items.map((item) => stampPreviewItem(item, false))
   validatePlanGraph(stamped)
 
@@ -134,21 +152,6 @@ export function buildPlanPreviewFromManagerProposal(
   // 目标已确认的提案在展示前就校验局部 KR 引用；待确认提案仍会成卡，但确认时被宿主拒绝。
   if (preview.objectiveProposal?.needsConfirmation !== true) {
     preparePlanObjective({ store, projectId, preview, items: stamped })
-  }
-  // HC-08：提案通过校验后，才把本轮 CEO 原文明确给出且计划实际引用的来源登记为
-  // 结构化授权（项目范围、用途、到期时间与原文证据哈希）；待确认/事件回合不会自动新增授权。
-  const usedBrowserOrigins = [...new Set(stamped.flatMap((item) =>
-    item.execution?.browserResearch?.allowedOrigins ?? []))]
-  if (usedBrowserOrigins.length > 0 && browserAuthorizationText.trim()) {
-    const browserTitles = [...new Set(stamped
-      .filter((item) => item.execution?.browserResearch)
-      .map((item) => item.title))]
-    ensureBrowserSourceAuthorizationsFromCeoPrompt(store, {
-      projectId,
-      text: browserAuthorizationText,
-      onlyOrigins: usedBrowserOrigins,
-      purpose: `只读浏览器研究：${browserTitles.join('、').slice(0, 200) || '公开来源调研'}`
-    })
   }
   rememberPlanPreview(preview, store, 'manager')
   return preview
