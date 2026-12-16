@@ -60,12 +60,18 @@ export function ProjectManagerSettings({ projectId }: { projectId: string }) {
   function confirm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const values = new FormData(event.currentTarget)
+    const allowedRuntimeIds = values.getAll('runtimes').map(String)
+    setFeedback('')
+    if (allowedRuntimeIds.length === 0) {
+      setError('请至少选择一个允许调用的运行时。')
+      return
+    }
     const dailyLimit = String(values.get('dailyLimit') ?? '')
     void update(async () => {
       const saved = await window.ade.projects.confirmCostAuthorization({
         projectId,
         billingMode: mode,
-        allowedRuntimeIds: values.getAll('runtimes').map(String),
+        allowedRuntimeIds,
         extraSpendCapUsd: mode === 'pay_as_you_go' ? Number(values.get('extraSpendCap')) : 0,
         ...(mode === 'pay_as_you_go' ? {
           perCallCapUsd: Number(values.get('perCallCap')),

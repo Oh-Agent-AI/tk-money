@@ -73,7 +73,8 @@ try {
       businessProfile: { domain: 'saas_growth', goal: 'traffic', purpose: 'promotion' }
     })
     const task = await window.ade.tasks.create({
-      projectId: project.id, title: '桌面隔离文本', taskType: 'general', agentRole: 'coordinator'
+      projectId: project.id, title: '桌面隔离文本', taskType: 'general', agentRole: 'coordinator',
+      execution: { mode: 'human', executorId: null, inputArtifactIds: [], expectedOutputs: [] }
     })
     const asset = await window.ade.tasks.assembleContentPackage({
       taskId: task.id, type: 'text', body: '本地 Electron 桌面演练', assetIds: []
