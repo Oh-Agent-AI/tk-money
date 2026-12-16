@@ -168,7 +168,11 @@ export function PlanMessageCard({
         <PlanStatusBadge status={view.status} label={view.label} />
       </div>
 
-      <p className="text-xs text-fg-subtle leading-relaxed whitespace-pre-wrap">{plan.summary}</p>
+      {/* 预览摘要以「尚未创建任务」为口径；一旦有确认回执，改由下面的 receipt 文案陈述真实结果，
+          避免「已确认 / 创建 6 项任务」与旧的未创建文案同时出现。 */}
+      {!confirmation && (
+        <p className="text-xs text-fg-subtle leading-relaxed whitespace-pre-wrap">{plan.summary}</p>
+      )}
       <div className="text-[11px] leading-relaxed text-fg-subtle" role="status" aria-live="polite">
         {view.detail}
       </div>
