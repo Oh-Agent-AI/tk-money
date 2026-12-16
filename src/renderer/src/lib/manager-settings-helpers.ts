@@ -544,7 +544,8 @@ export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
   ceo_request: 'CEO 对话请求',
   task_failed: '任务失败',
   task_review_ready: '待验收交付',
-  metric_updated: '指标更新'
+  metric_updated: '指标更新',
+  work_order_recheck: '工单复查'
 }
 
 /** 费用门禁导致的事件失败（按宿主的稳定错误码判断，不解析自然语言）。 */

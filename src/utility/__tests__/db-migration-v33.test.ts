@@ -186,7 +186,7 @@ function seedV33ThenDowngrade(): { dbPath: string; projectId: string; orderId: s
 
 describe('数据库迁移 v33：验收、归因与快照', () => {
   it('v32 升级到 v33：备份、新表/索引/触发器/约束正确，旧条件权重回填 1 且可写可读', () => {
-    expect(SCHEMA_VERSION).toBe(33)
+    expect(SCHEMA_VERSION).toBe(34)
     const { dbPath, projectId, orderId } = seedV33ThenDowngrade()
     const backupPath = dbPath + '.before-work-order-acceptance-v33.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -195,7 +195,7 @@ describe('数据库迁移 v33：验收、归因与快照', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 33, name: 'work_order_acceptance_v33' })
+      expect(rows.at(-1)).toEqual({ version: 34, name: 'work_order_blockers_v34' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])

@@ -377,7 +377,7 @@ export function budgetStopReason(
 
 // ==================== §10 事件 ====================
 
-export type ManagerEventType = 'ceo_request' | 'task_failed' | 'task_review_ready' | 'metric_updated'
+export type ManagerEventType = 'ceo_request' | 'task_failed' | 'task_review_ready' | 'metric_updated' | 'work_order_recheck'
 
 export interface ManagerEvent {
   eventId: string

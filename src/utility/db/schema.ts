@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 33
+export const SCHEMA_VERSION = 34
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1591,6 +1591,78 @@ const MIGRATIONS: MigrationSpec[] = [
           ON work_order_acceptance_disputes(order_id, status);
       `)
     }
+  },
+  {
+    version: 34,
+    name: 'work_order_blockers_v34',
+    up: (db) => {
+      // TK-Money V1.4 R4 M5-D（PM-09–PM-11）：工单阻塞、sourceEventId 幂等账本与复查运行状态。
+      // 全部为新增表；不改既有表结构与数据。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS work_order_blockers (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          source_event_id TEXT NOT NULL,
+          source_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          kind TEXT NOT NULL CHECK (kind IN (
+            'task_failed', 'delivery_rejected', 'cancellation_gap', 'coverage_gap',
+            'evidence_invalidated', 'evidence_version_changed', 'data_updated',
+            'recheck_due', 'manual'
+          )),
+          facts_json TEXT NOT NULL DEFAULT '[]',
+          reason TEXT NOT NULL,
+          criterion_ids_json TEXT NOT NULL DEFAULT '[]',
+          task_ids_json TEXT NOT NULL DEFAULT '[]',
+          owner TEXT NOT NULL,
+          decide_by TEXT,
+          next_check TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'resolved')),
+          merge_key TEXT NOT NULL DEFAULT '',
+          alternatives_json TEXT NOT NULL DEFAULT '[]',
+          resolution_ref TEXT,
+          resolution_kind TEXT CHECK (resolution_kind IS NULL OR resolution_kind IN ('evidence', 'task', 'coverage')),
+          resolution_note TEXT,
+          resolution_json TEXT,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          CHECK (state <> 'resolved' OR resolution_ref IS NOT NULL)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_work_order_blockers_source_event
+          ON work_order_blockers(source_event_id);
+        CREATE INDEX IF NOT EXISTS idx_work_order_blockers_order_state
+          ON work_order_blockers(order_id, state);
+        CREATE INDEX IF NOT EXISTS idx_work_order_blockers_next_check
+          ON work_order_blockers(order_id, next_check);
+        CREATE INDEX IF NOT EXISTS idx_work_order_blockers_merge
+          ON work_order_blockers(order_id, merge_key, state);
+
+        CREATE TABLE IF NOT EXISTS work_order_blocker_events (
+          source_event_id TEXT PRIMARY KEY,
+          blocker_id TEXT NOT NULL REFERENCES work_order_blockers(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          occurred_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_blocker_events_blocker
+          ON work_order_blocker_events(blocker_id);
+
+        CREATE TABLE IF NOT EXISTS work_order_recheck_runs (
+          order_id TEXT PRIMARY KEY REFERENCES work_orders(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          last_checked_at TEXT NOT NULL,
+          last_plan_hash TEXT,
+          last_event_keys_json TEXT NOT NULL DEFAULT '[]',
+          run_count INTEGER NOT NULL DEFAULT 0 CHECK (run_count >= 0),
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_order_recheck_runs_project
+          ON work_order_recheck_runs(project_id, last_checked_at);
+      `)
+    }
   }
 ]
 
@@ -1687,7 +1759,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v32 新增需求工单、基线、条件、任务关联与确认幂等账本，升级前留一份可回退备份
       { exists: hasSchema, version: 32, suffix: 'work-orders-v32' },
       // v33 新增验收证据、归因观察、签收快照与待复核标记，升级前留一份可回退备份
-      { exists: hasSchema, version: 33, suffix: 'work-order-acceptance-v33' }
+      { exists: hasSchema, version: 33, suffix: 'work-order-acceptance-v33' },
+      // v34 新增工单阻塞、blocker sourceEvent 账本与复查运行状态，升级前留一份可回退备份
+      { exists: hasSchema, version: 34, suffix: 'work-order-blockers-v34' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
