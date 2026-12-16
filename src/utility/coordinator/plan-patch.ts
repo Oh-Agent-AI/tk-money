@@ -11,6 +11,7 @@ import type { PlanPreviewItem, SkillMeta, Task, UpdateTaskInput } from '../../sh
 import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
+import { withDeferredWorkOrderRechecks } from '../db/work-order-recheck-wiring'
 import { bumpPlanConfirmation, getPlanConfirmation } from '../db/analytics'
 import {
   getPlanTaskKeyMap,
@@ -145,7 +146,8 @@ export function applyPlanPatch(
   patch: PlanPatch,
   options: { skills?: readonly SkillMeta[] } = {}
 ): ApplyPlanPatchResult {
-  return withTransaction(store, () => {
+  return withTransaction(store, () =>
+    withDeferredWorkOrderRechecks(store, () => {
     const plan = getPlanConfirmation(store, patch.planId)
     if (!plan || plan.projectId !== projectId) {
       reject('PLAN_PATCH_PLAN_NOT_FOUND', `计划不存在或不属于当前项目：${patch.planId}`)
@@ -297,5 +299,6 @@ export function applyPlanPatch(
       addedTaskIds,
       changedTaskIds
     }
-  })
+    })
+  )
 }

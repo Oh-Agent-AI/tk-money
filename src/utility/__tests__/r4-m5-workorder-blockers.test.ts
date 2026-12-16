@@ -244,9 +244,13 @@ describe('M5-D PM-09 Blocker 持久化', () => {
     const task = makeTask('采集注册数据')
     linkTo(order.id, task.id, ['registered'])
     failTask(task.id)
-    const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
-    expect(run.blockersCreated).toHaveLength(1)
-    const blocker = run.blockersCreated[0]
+    // M5-E：失败写入已自动落 blocker；显式调用只重放同一份确定性计划（幂等）。
+    const autoBlockers = listWorkOrderBlockers(store, { orderId: order.id, state: 'open' })
+    expect(autoBlockers).toHaveLength(1)
+    const blocker = autoBlockers[0]
+    const replay = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
+    expect(replay.blockersCreated).toHaveLength(0)
+    expect(replay.eventsEnqueued).toHaveLength(0)
     expect(blocker.criterionIds).toEqual(['registered'])
     expect(blocker.kind).toBe('task_failed')
     expect(blocker.alternatives.length).toBeGreaterThan(0)
@@ -291,15 +295,18 @@ describe('M5-D PM-09 Blocker 持久化', () => {
     const task = makeTask('采集注册数据')
     linkTo(order.id, task.id, ['registered'])
     failTask(task.id)
+    // M5-E：失败写入自动生成一条事件 + 一条合并 blocker；显式复查重放同一状态。
+    expect((store.db.prepare("SELECT COUNT(*) AS n FROM manager_events WHERE type = 'work_order_recheck'").get() as Record<string, unknown>).n).toBe(1)
     const first = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
     expect(first.plan.checks.map((check) => check.kind).sort()).toEqual(['coverage_gap', 'task_failed'])
     expect(first.plan.checks).toHaveLength(2)
     expect(first.plan.events).toHaveLength(1)
     expect(first.plan.mergedEventKeys).toHaveLength(1)
     expect(first.plan.checks.every((check) => check.mergeKey === 'criterion:registered' || check.mergeKey === order.id + ':criterion:registered')).toBe(true)
-    expect(first.eventsEnqueued).toHaveLength(1)
-    expect(first.blockersCreated).toHaveLength(1)
-    expect(first.blockersMerged).toHaveLength(1)
+    expect(first.eventsEnqueued).toHaveLength(0)
+    expect(first.blockersCreated).toHaveLength(0)
+    expect(first.blockersMerged).toHaveLength(0)
+    expect(first.duplicateSourceEvents).toHaveLength(2)
     expect(first.plan.requiresModel).toBe(true)
 
     const events = store.db.prepare("SELECT event_id, type, ref, payload_json FROM manager_events WHERE type = 'work_order_recheck'").all() as Array<Record<string, unknown>>
@@ -316,7 +323,8 @@ describe('M5-D PM-09 Blocker 持久化', () => {
     expect(second.duplicateSourceEvents).toHaveLength(2)
     expect((store.db.prepare("SELECT COUNT(*) AS n FROM manager_events WHERE type = 'work_order_recheck'").get() as Record<string, unknown>).n).toBe(1)
     expect(listWorkOrderBlockers(store, { orderId: order.id })).toHaveLength(1)
-    expect(getWorkOrderRecheckRun(store, order.id)?.runCount).toBe(2)
+    // 自动触发 1 次 + 两次显式重放 = 3。
+    expect(getWorkOrderRecheckRun(store, order.id)?.runCount).toBe(3)
   })
 })
 
@@ -331,9 +339,11 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     linkTo(order.id, materialTask.id, ['material'])
     store.transitionTask({ taskId: collect.id, toStatus: 'cancelled', actor: 'manager-1', reason: '取消采集分支' })
 
-    const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
-    const blocker = run.blockersCreated.find((item) => item.criterionIds.includes('registered'))
+    // M5-E：取消写入已自动落 blocker；显式复查只重放同一份确定性计划。
+    const blocker = listWorkOrderBlockers(store, { orderId: order.id, state: 'open' })
+      .find((item) => item.criterionIds.includes('registered'))
     expect(blocker).toBeTruthy()
+    const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
     expect(blocker!.kind).toBe('cancellation_gap')
     expect(blocker!.owner).toBe('manager-1')
     expect(blocker!.taskIds).toEqual(expect.arrayContaining([collect.id, child.id]))
@@ -348,7 +358,7 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     expect(run.plan.readyTaskIds).toEqual(expect.arrayContaining([materialTask.id, unrelated.id]))
     expect(run.plan.readyTaskIds).not.toContain(collect.id)
     expect(run.plan.coverage.readyTaskIds).toEqual(expect.arrayContaining([materialTask.id, unrelated.id]))
-    expect(run.eventsEnqueued).toHaveLength(1)
+    expect(run.eventsEnqueued).toHaveLength(0)
   })
 
   it('非关键分支失败不阻塞其它无依赖且就绪的任务 (AT-08)；受影响条件与无关条件隔离', () => {
@@ -365,8 +375,9 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     expect(run.plan.coverage.gapCriterionIds).toEqual(['registered'])
     expect(run.plan.readyTaskIds).toEqual(expect.arrayContaining([independent.id, unrelated.id]))
     expect(run.plan.readyTaskIds).not.toContain(failed.id)
-    expect(run.blockersCreated).toHaveLength(1)
-    expect(run.blockersCreated[0].criterionIds).toEqual(['registered'])
+    // 自动触发已落 blocker；显式复查幂等，不再新建。
+    expect(run.blockersCreated).toHaveLength(0)
+    expect(listWorkOrderBlockers(store, { orderId: order.id, state: 'open' })[0]!.criterionIds).toEqual(['registered'])
     const material = run.plan.coverage.criteria.find((item) => item.criterionId === 'material')!
     expect(material.gap).toBe(false)
     expect(material.status).toBe('covered')
@@ -434,10 +445,13 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     const task = makeTask('采集注册数据')
     linkTo(order.id, task.id, ['registered'])
     failTask(task.id)
-    const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
-    expect(run.eventsEnqueued).toHaveLength(1)
-    const eventId = run.eventsEnqueued[0]
+    // M5-E：失败写入已自动入队一条 work_order_recheck 事件。
+    const autoRows = store.db.prepare("SELECT event_id FROM manager_events WHERE type = 'work_order_recheck' AND ref = ?").all(order.id) as Array<Record<string, unknown>>
+    expect(autoRows).toHaveLength(1)
+    const eventId = String(autoRows[0].event_id)
     expect(getManagerEvent(store, eventId)!.type).toBe('work_order_recheck')
+    const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
+    expect(run.eventsEnqueued).toHaveLength(0)
 
     const claims1 = claimManagerEvents(store, projectId, [eventId], 'turn-1', { at: NOW })
     expect(claims1).toHaveLength(1)

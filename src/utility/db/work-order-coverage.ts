@@ -26,6 +26,7 @@ import { computeWorkOrderCoverage, simulateWorkOrderPatch } from '../work-order-
 import { getWorkOrder, getWorkOrderBaseline, listWorkOrderTaskLinks, linkTask } from './work-orders'
 import { nowIso, withTransaction } from './store-shared'
 import type { AdeStore } from './store'
+import { triggerWorkOrderRecheckForOrder, withDeferredWorkOrderRechecks } from './work-order-recheck-wiring'
 
 function buildCoverageStateInput(
   store: AdeStore,
@@ -91,7 +92,8 @@ export function applyWorkOrderPatch(
   patch: WorkOrderPatch,
   options: WorkOrderCoverageOptions = {}
 ): ApplyWorkOrderPatchResult {
-  return withTransaction(store, () => {
+  return withTransaction(store, () =>
+    withDeferredWorkOrderRechecks(store, () => {
     const input = buildCoverageStateInput(store, patch.orderId, options)
     if (!input) {
       throw new WorkOrderCoverageError(C.NOT_FOUND, '工单不存在: ' + patch.orderId, { details: { orderId: patch.orderId } })
@@ -221,6 +223,10 @@ export function applyWorkOrderPatch(
       })
     })
 
+    // M5-E：补丁成功（revision 已 +1）后按写入后的同一状态做一次确定性复查。
+    // 批处理 deferral 让同批 transitionTask 的取消不按中间态单独触发。
+    triggerWorkOrderRecheckForOrder(store, input.orderId, { now: at })
+
     return {
       orderId: input.orderId,
       projectId: input.projectId,
@@ -230,7 +236,8 @@ export function applyWorkOrderPatch(
       simulation,
       auditLogId: audit.id
     }
-  })
+    })
+  )
 }
 
 export const applyPatch = applyWorkOrderPatch

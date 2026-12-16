@@ -42,6 +42,7 @@ import {
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 import { getWorkOrder, getWorkOrderBaseline, listWorkOrderCriteria } from './work-orders'
+import { triggerWorkOrderRecheckForOrder } from './work-order-recheck-wiring'
 
 const C = WORK_ORDER_ERROR_CODES
 
@@ -432,6 +433,9 @@ export function submitWorkOrderEvidence(
       markAcceptanceReviewsForEvidence(store, order.id, previousId, 'evidence_version_changed', '证据被新版本替代', now)
     }
 
+    // M5-E：证据换版（旧 active 被 supersede、待复核标记产生）后触发确定性复查。
+    if (previousIds.length > 0) triggerWorkOrderRecheckForOrder(store, order.id, { now })
+
     return {
       evidence: getWorkOrderEvidence(store, evidenceId) as WorkOrderEvidence,
       inserted: true,
@@ -460,6 +464,8 @@ export function revokeWorkOrderEvidence(
       )
       .run(now, input.actor, input.reason, now, evidence.id)
     markAcceptanceReviewsForEvidence(store, evidence.orderId, evidence.id, 'evidence_revoked', input.reason, now)
+    // M5-E：证据撤销已写库（旧快照保留、待复核标记产生）后触发确定性复查。
+    triggerWorkOrderRecheckForOrder(store, evidence.orderId, { now })
     return getWorkOrderEvidence(store, evidence.id) as WorkOrderEvidence
   })
 }
@@ -546,6 +552,8 @@ export function flagAcceptanceReviewForBaselineChange(
       order.ownerId,
       at
     )
+  // M5-E：基线改版产生 baseline_changed 待复核后触发确定性复查。
+  triggerWorkOrderRecheckForOrder(store, orderId, { now: at })
 }
 
 export function listWorkOrderAcceptanceReviews(

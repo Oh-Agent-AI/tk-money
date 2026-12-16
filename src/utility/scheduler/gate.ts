@@ -176,3 +176,65 @@ export function evaluateSchedulerCheckGate(
 
   return { allowed: true, waiting: false, code: null, reason: null }
 }
+
+export interface WorkOrderRecheckGateEvent {
+  eventId: string
+  projectId: string
+  type: string
+  ref: string
+  stateVersion: number
+}
+
+/**
+ * M5-E：状态触发的 work_order_recheck 事件在领取前的复核。
+ * 复用 scheduler candidate 门禁的同一批当前状态检查：Manager 启用 / 项目未归档 / 工单未关闭 /
+ * 运行时绑定存在 / 费用授权与上限（decideAutomationCost）。没有调度来源，所以没有
+ * requiredScopes 白名单与 costLimitUsd；事件不是调度快照，也不按 orderVersion 做相等判定
+ * （revision 变化后仍可处理；是否需要处理由确定性计划与 Manager 当前读取决定）。
+ */
+export function evaluateWorkOrderRecheckGate(
+  store: AdeStore,
+  event: WorkOrderRecheckGateEvent,
+  _nowMs: number = Date.now()
+): SchedulerGateDecision {
+  if (event.type !== 'work_order_recheck') return { allowed: true, waiting: false, code: null, reason: null }
+  const settings = getManagerSettings(store, event.projectId)
+  if (!settings.enabled) {
+    return block(SCHEDULER_GATE_CODES.MANAGER_DISABLED, 'Manager 未启用：事件保持 pending，不自动发起调用', true)
+  }
+  const project = store.getProject(event.projectId)
+  if (!project) return block(SCHEDULER_GATE_CODES.PROJECT_CLOSED, '项目不存在', false)
+  if (project.status === 'archived') {
+    return block(SCHEDULER_GATE_CODES.PROJECT_CLOSED, '项目已归档，不再派工', false)
+  }
+  const order = getWorkOrder(store, event.ref)
+  if (!order) return block(SCHEDULER_GATE_CODES.TARGET_MISSING, '工单不存在: ' + event.ref, false)
+  if (order.projectId !== event.projectId) {
+    return block(SCHEDULER_GATE_CODES.TARGET_MISSING, '工单不属于该项目', false)
+  }
+  if (order.state === 'closed' || order.state === 'cancelled') {
+    return block(SCHEDULER_GATE_CODES.TARGET_CLOSED, '工单已关闭/取消: ' + order.state, false)
+  }
+  const authorization = getCostAuthorization(store, event.projectId)
+  const binding = store.getRuntimeBinding('coordinator', event.projectId)
+  if (!binding || !binding.runtimeId) {
+    return block(SCHEDULER_GATE_CODES.RUNTIME_NOT_BOUND, '没有可用的 Manager 运行时绑定', true)
+  }
+  const spend = automationSpendSummary(store, event.projectId)
+  const decision = decideAutomationCost({
+    authorization,
+    runtimeId: binding.runtimeId,
+    currency: authorization.currency,
+    committedUsd: spend.committedUsd,
+    needsReconciliation: spend.expiredCount > 0,
+    subscriptionCallsToday: spend.subscriptionCallsToday
+  })
+  if (!decision.allowed) {
+    return block(
+      SCHEDULER_GATE_CODES.COST_NOT_AUTHORIZED,
+      `费用门禁拒绝（${decision.code}）：${decision.reason}`,
+      true
+    )
+  }
+  return { allowed: true, waiting: false, code: null, reason: null }
+}

@@ -37,7 +37,7 @@ import {
 } from '../db/manager-events'
 import { getWorkOrder } from '../db/work-orders'
 import { previewDueOccurrences, previewNextRun, occurrenceWindow } from './preview-next-run'
-import { evaluateSchedulerCheckGate } from './gate'
+import { evaluateSchedulerCheckGate, evaluateWorkOrderRecheckGate } from './gate'
 import { withTransaction } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 
@@ -482,6 +482,8 @@ export function admitScheduledCheckEvent(
   event: ManagerEventRecord,
   nowMs: number = Date.now()
 ): SchedulerEventAdmission {
+  // M5-E 兼容入口：沿用本函数的调度调用方，遇到 work_order_recheck 也走领取前门禁。
+  if (event.type === 'work_order_recheck') return admitWorkOrderRecheckEvent(store, event, nowMs)
   if (event.type !== 'scheduled_check') return { allowed: true }
   const check =
     getSchedulerCheckByEventId(store, event.eventId) ??
@@ -511,6 +513,44 @@ export function admitScheduledCheckEvent(
     metadataJson: JSON.stringify({ checkKey: check.checkKey, eventId: event.eventId, withdrawn })
   })
   return { allowed: false, code: decision.code, reason: decision.reason }
+}
+
+
+/**
+ * M5-E：状态写入自动入队的 work_order_recheck 事件在领取前的最后复核。
+ * 不允许时返回 allowed=false 但**不改事件行**：预算未确认 / Manager 停用等 waiting 条件恢复后
+ * 同一条事件仍可被领取；关闭 / 取消等终态条件下事件保持 pending，不调用模型，也不会丢。
+ */
+export function admitWorkOrderRecheckEvent(
+  store: AdeStore,
+  event: ManagerEventRecord,
+  nowMs: number = Date.now()
+): SchedulerEventAdmission {
+  if (event.type !== 'work_order_recheck') return { allowed: true }
+  const decision = evaluateWorkOrderRecheckGate(store, event, nowMs)
+  if (decision.allowed) return { allowed: true }
+  const at = new Date(nowMs).toISOString()
+  store.recordAudit({
+    projectId: event.projectId,
+    actor: 'manager',
+    action: 'work_order.recheck_admission_denied',
+    eventType: 'work_order_recheck',
+    decision: 'blocked',
+    reason: decision.code + ': ' + decision.reason,
+    metadataJson: JSON.stringify({ eventId: event.eventId, code: decision.code, waiting: decision.waiting, at })
+  })
+  return { allowed: false, code: decision.code, reason: decision.reason }
+}
+
+/** 领取前 admission 的统一入口：scheduled_check 走调度门禁，work_order_recheck 走 M5-E 门禁。 */
+export function admitManagerEventForDispatch(
+  store: AdeStore,
+  event: ManagerEventRecord,
+  nowMs: number = Date.now()
+): SchedulerEventAdmission {
+  if (event.type === 'scheduled_check') return admitScheduledCheckEvent(store, event, nowMs)
+  if (event.type === 'work_order_recheck') return admitWorkOrderRecheckEvent(store, event, nowMs)
+  return { allowed: true }
 }
 
 export type { ManagerEventRecord }

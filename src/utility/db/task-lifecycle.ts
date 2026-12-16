@@ -15,6 +15,7 @@ import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './s
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
+import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 
 const TEXT_DELIVERY_KINDS = new Set<Asset['kind']>(['document', 'text'])
 
@@ -482,6 +483,12 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       }
     })
 
+    // M5-E：任务失败 / 取消的写入在同一事务里触发确定性工单复查（未关联工单则不触发）。
+    // applyWorkOrderPatch 等批处理会通过 withDeferredWorkOrderRechecks 把它们合并到事务末尾。
+    if (toStatus === 'failed' || toStatus === 'cancelled') {
+      triggerWorkOrderRecheckForTask(store, updated.id, { now })
+    }
+
     return updated
   })
 }
@@ -534,6 +541,9 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
         after: { status: updated.status, reviewFeedback: updated.reviewFeedback }
       })
+
+      // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。
+      triggerWorkOrderRecheckForTask(store, updated.id, { now })
 
       return updated
     })
