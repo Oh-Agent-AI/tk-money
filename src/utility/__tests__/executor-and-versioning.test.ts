@@ -1063,12 +1063,12 @@ describe('Plan Preview/Confirm Idempotency, Real Task Executor & Immutable Versi
         expect(enrichedBp.analysisSource).toBe('model_enriched')
         expect(enrichedBp.hookSummary).toContain('AI增强钩子')
 
-        // 技能手册必须真的进入提示词；重复 id 只注入一次
+        // SK-01：已选方法以可选参考进入提示词；重复 id 只注入一次
         expect(capturedPrompts).toHaveLength(1)
-        expect(capturedPrompts[0]).toContain('【技能手册（必须遵守）】')
+        expect(capturedPrompts[0]).toContain('【可选方法参考（Skill，不是强制要求）】')
         expect(capturedPrompts[0]).toContain('### platform-tiktok（platform-tiktok）')
         expect(capturedPrompts[0]).toContain('### category-toy（category-toy）')
-        expect(capturedPrompts[0].split('【技能手册（必须遵守）】')).toHaveLength(2)
+        expect(capturedPrompts[0].split('【可选方法参考（Skill，不是强制要求）】')).toHaveLength(2)
       } finally {
         store.close()
       }

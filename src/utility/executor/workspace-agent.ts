@@ -55,12 +55,19 @@ import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact
 import { ArtifactInputError } from './artifact-input'
 import type { BrowserWorkspaceBridge } from '../browser/browser-client'
 import { isBrowserToolName } from '../browser/browser-client'
+import { readSkillChunk, SKILL_READ_DEFAULT_CHARS, SKILL_READ_MAX_CHARS, type WorkerSkillDocument } from './skill-prompt'
 
 const CAPTURE_FRAME = 'agent_capture_frame'
+const SKILL_READ = 'skill_read'
 const frameRequestSchema = z.object({
   key: z.string(),
   artifactId: z.string(),
   seconds: z.number().finite().nonnegative()
+}).strict()
+const skillReadInputSchema = z.object({
+  skillId: z.string().trim().min(1).max(128),
+  offset: z.number().int().min(0).optional(),
+  maxChars: z.number().int().min(1).max(SKILL_READ_MAX_CHARS).optional()
 }).strict()
 
 interface CapturedFrame {
@@ -136,6 +143,7 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
         additionalProperties: false,
         properties: {
           artifactId: { type: 'string' },
+          skillId: { type: 'string' },
           key: { type: 'string' },
           body: { type: 'string' },
           kind: { type: 'string' },
@@ -281,11 +289,14 @@ export async function runWorkspaceAgent(input: {
   recordInputsSent?: (ids: ReadonlySet<string>) => void
   /** Host-issued read-only browser research bridge. Absent => browser tools are not offered. */
   browser?: BrowserWorkspaceBridge
+  /** SK-01：本次通过摘要索引呈现的适用 Skill 文档，仅用于只读 `skill_read` 续读。 */
+  skillDocuments?: WorkerSkillDocument[]
 }): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
     recordInputReads, browser
   } = input
+  const skillDocuments = new Map((input.skillDocuments ?? []).map((document) => [document.id, document]))
   const workspaceGap = workspaceRuntimeGapReason(request.runtimeId)
   if (workspaceGap) throw new Error(workspaceGap)
   const limits = readExecutionLimits(execution)
@@ -719,6 +730,9 @@ export async function runWorkspaceAgent(input: {
       : []),
     'agent_read_input 输入 {"artifactId":"...", "offset":0, "maxBytes":16384}；只按返回的字节范围读取，必须结合 eof/nextOffset 判断是否读完。',
     'agent_write_delivery 输入 {"key":"...", "body":"完整正文"}；写入或替换草稿；修改前可用 agent_read_delivery 分块读回当前草稿。',
+    ...(skillDocuments.size > 0 ? [
+      `可选方法续读：宿主工具 skill_read 输入 {"skillId":"...","offset":0,"maxChars":${SKILL_READ_DEFAULT_CHARS}}；只能读取已列出的适用 Skill，正文按 UTF-16 字符偏移分段返回。Skill 是可替换的方法建议，不是强制要求；未读取的条款不得当成已核实要求。`
+    ] : []),
     '交付键必须已在执行契约中声明；禁止 schema/output/stage/turn-*/.host 和 Windows 保留名。不得伪造哈希或尝试路径逃逸。',
     ...(optionalAttachmentPolicy ? [
       `可选附件（执行契约 allowOptionalAttachments=true）：agent_write_delivery 可用未声明的 key 登记最多 ${optionalAttachmentPolicy.maxFiles} 个可选附件，合计不超过 ${optionalAttachmentPolicy.maxTotalBytes} 字节，kind 仅允许 ${optionalAttachmentPolicy.allowedKinds.join('/')}（省略时按 document）；structured_data 附件正文同样使用结构化 JSON。附件不是必需项，不会自动发布，也不会作为可执行文件运行。`
@@ -940,6 +954,35 @@ export async function runWorkspaceAgent(input: {
               'INVALID_TOOL_ACTION',
               '工具动作必须提供 toolId，且 summary 必须为空'
             )
+          }
+          if (toolId === SKILL_READ) {
+            const parsed = skillReadInputSchema.safeParse(action.input ?? {})
+            if (!parsed.success) {
+              const issue = parsed.error.issues[0]
+              throw new WorkspaceToolRecoverableError(
+                'INVALID_SKILL_READ_INPUT',
+                `skill_read 输入格式错误：${issue ? `${issue.path.join('.') || 'input'}: ${issue.message}` : parsed.error.message}`
+              )
+            }
+            const document = skillDocuments.get(parsed.data.skillId)
+            if (!document) {
+              throw new WorkspaceToolRecoverableError(
+                'SKILL_NOT_FOUND',
+                `skill_read 只能读取本次已列出且适用于任务的 Skill：${parsed.data.skillId}`
+              )
+            }
+            const chunk = readSkillChunk(
+              { id: document.id, content: document.content },
+              parsed.data.offset ?? 0,
+              parsed.data.maxChars ?? SKILL_READ_DEFAULT_CHARS
+            )
+            turnReceipts.push(tagReceipt({ type: 'skill_chunk', toolId, ...chunk }, action, actionIndex))
+            record(toolId, document.id, turn, true, '宿主已执行 skill_read 可选方法续读', {
+              actionIndex, actionId: action.actionId ?? null, offset: chunk.offset,
+              sentChars: chunk.sentChars, nextOffset: chunk.nextOffset, eof: chunk.eof,
+              contentHash: chunk.contentHash, sentHash: chunk.sentHash
+            })
+            continue
           }
           const definition = getWorkspaceToolDefinition(toolId)
           if (!definition && toolId !== CAPTURE_FRAME) {

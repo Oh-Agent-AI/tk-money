@@ -65,6 +65,7 @@ import { countMemoryChars, renderMemoryPromptSection, selectMemoryForPrompt } fr
 import { defaultDomainSkillIds, selectDomainKnowledge } from '../knowledge/domain-catalog'
 import { acceptedArtifactRejectionReason, isAcceptedArtifact } from '../acceptance/accepted-artifact'
 import { promptContentHash } from '../executor/skill-prompt'
+import { resolveSkillApplicability, SKILL_APPLICABILITY_ACCOUNTLESS_NOTE } from '../../shared/skill-applicability'
 import {
   DEFAULT_TIMEOUT_MS,
   StructuredCliJsonError,
@@ -709,6 +710,11 @@ export function previewPlan(
 
   const stamped = stampPreviewItems(items, ecommerceProject)
   items.splice(0, items.length, ...stamped)
+  if (persist && items.some((item) => item.skills.length > 0)) {
+    warnings.push(
+      '模板假设：内置规则模板按平台、领域和角色预选了可选方法（Skill）与草案执行方式；这些只是候选，不是强制要求，也不改变权限或验收条件。可改选、替换或跳过方法，确认前请核对执行契约。'
+    )
+  }
 
   const totalEstimatedCostUsd =
     Math.round(items.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
@@ -1069,11 +1075,19 @@ export async function previewPlanWithRuntime(
   const activeObjective = store.getActiveObjective(projectId)
   const activeSprint = store.getActiveSprint(projectId)
 
-  const skillAppliesTo = (skill: SkillMeta, account: AccountTrack | null): boolean =>
-    (skill.platforms.length === 0 || Boolean(account && skill.platforms.includes(account.platform))) &&
-    (skill.stages.length === 0 || Boolean(account && skill.stages.includes(account.stage)))
-  const scopedSkills = skills.filter((skill) =>
-    skillAppliesTo(skill, null) || activeScopedAccounts.some((account) => skillAppliesTo(skill, account))
+  // SK-02：与 Worker / 宿主校验共用同一个适用性解析。没有活跃账号时，平台/阶段范围只是
+  // 公开指南的适用场景说明，不构成账号访问权限；有账号时按平台/阶段匹配，不匹配原因随索引展示。
+  const scopedSkills = skills
+  const skillCandidateRank = (skill: SkillMeta): number => {
+    let rank = 10
+    if (project.businessProfile.skillIds.includes(skill.id)) rank -= 4
+    if (defaultDomainSkillIds(project, 'coordinator').includes(skill.id)) rank -= 3
+    if (activeScopedAccounts.some((account) => getPlatformProfile(account.platform)?.skillIds.includes(skill.id))) rank -= 2
+    if (activeScopedAccounts.some((account) => resolveSkillApplicability(skill, account).applicable)) rank -= 1
+    return rank
+  }
+  const orderedSkills = [...scopedSkills].sort((a, b) =>
+    skillCandidateRank(a) - skillCandidateRank(b) || a.id.localeCompare(b.id)
   )
   // 统一校验的范围（INT-13）：只认本次规划的活跃账号、SKU 与技能；浏览器来源还要命中
   // 已登记的有效结构化授权（本轮 CEO 原文通过校验后会由宿主登记为结构化授权）。
@@ -1084,9 +1098,31 @@ export async function previewPlanWithRuntime(
     browserAuthorizationText: prompt
   }
   const knowledgeIndex = catalog.entries.map(({ id, title, version, source }) => ({ id, title, version, source }))
-  const skillIndex = scopedSkills.map(({ id, description, version, platforms, stages }) => ({
-    id, description, version, platforms, stages
-  }))
+  const skillIndex = orderedSkills.map((skill) => {
+    const applicability: {
+      candidateRank: number
+      accountlessReference?: boolean
+      note?: string
+      applicableAccountIds?: string[]
+      mismatchReasons?: Record<string, string | null>
+    } = { candidateRank: skillCandidateRank(skill) }
+    if (activeScopedAccounts.length === 0) {
+      applicability.accountlessReference = true
+      applicability.note = SKILL_APPLICABILITY_ACCOUNTLESS_NOTE
+    } else {
+      applicability.applicableAccountIds = []
+      applicability.mismatchReasons = {}
+      for (const account of activeScopedAccounts) {
+        const result = resolveSkillApplicability(skill, account)
+        if (result.applicable) applicability.applicableAccountIds.push(account.id)
+        else applicability.mismatchReasons[account.id] = result.reason
+      }
+    }
+    return {
+      id: skill.id, description: skill.description, version: skill.version,
+      platforms: skill.platforms, stages: skill.stages, applicability
+    }
+  })
   const includedLessonIds = new Set(lessonSelection.included.map((lesson) => lesson.memory.id))
   const lessonReferences: PromptReferenceTrace[] = [
     ...lessonPayloads.map((payload): PromptReferenceTrace => {
@@ -1214,7 +1250,7 @@ export async function previewPlanWithRuntime(
         sellingPoints: s.sellingPoints
       }))
     )}`,
-    `可用技能索引（正文由 Worker 加载）：${JSON.stringify(skillIndex)}`,
+    `可用技能索引（摘要；candidateRank 只是候选排序，不代表必须采用或已获授权；方法可替换或跳过；正文由 Worker 按需读取）：${JSON.stringify(skillIndex)}`,
     `平台能力：${JSON.stringify(
       scopedAccounts.map((account) => {
         const profile = getPlatformProfile(account.platform)

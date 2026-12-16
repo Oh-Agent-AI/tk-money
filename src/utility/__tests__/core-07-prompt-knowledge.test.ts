@@ -134,7 +134,7 @@ describe('CORE-07 prompt reference evidence', () => {
         ...f, guardrails, taskId: task.id, skills: [f.skill, long, late],
         cliRunnerOverride: async (req) => {
           expect(req.prompt).toContain(f.skill.content)
-          expect(req.prompt).toContain('本技能内容在此截断')
+          expect(req.prompt).toContain('截断：正文未完整发送')
           expect(req.prompt).toContain('SaaS 推广的首轮观测')
           expect(req.prompt).not.toContain(late.content)
           return { data: req.zodSchema.parse({ summary: '候选', body: '第一稿' }), rawOutput: '', modelUsed: '第一模型', durationMs: 1 }
@@ -145,8 +145,9 @@ describe('CORE-07 prompt reference evidence', () => {
         expect.objectContaining({ id: f.skill.id, status: 'included', version: '7', sentHash: promptContentHash(f.skill.content) }),
         expect.objectContaining({ id: 'missing-skill', status: 'missing' }),
         expect.objectContaining({ id: 'long', status: 'truncated', contentHash: promptContentHash(long.content) }),
-        expect.objectContaining({ id: 'late', status: 'omitted' }),
-        expect.objectContaining({ kind: 'knowledge', id: 'saas-promotion', status: 'included', version: '1' })
+        // SK-01：预算外的方法只保留适用摘要，正文未发送，不能再标成 included。
+        expect.objectContaining({ id: 'late', status: 'indexed' }),
+        expect.objectContaining({ kind: 'knowledge', id: 'saas-promotion', status: 'included', version: '2' })
       ]))
       const partial = trace?.find((ref) => ref.id === 'long')
       expect(partial?.sentHash).toBe(promptContentHash(long.content.slice(0, partial?.sentChars)))

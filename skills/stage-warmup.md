@@ -1,53 +1,45 @@
 ---
 id: stage-warmup
-name: Account Warmup & Follower Growth Playbook
-description: Warmup stage content strategy for TikTok and YouTube Shorts focused on high completion rate hooks, niche audience calibration, and follower/subscriber growth with zero product links.
+name: Account Warmup Reference
+description: 养号阶段的可选内容假设、观察窗口与自检建议；不是强制规则，能力与权限以现行契约为准。
 scope: stage
+version: 2
 platforms: [tiktok, youtube_shorts]
 stages: [warmup]
 ---
 
-# Account Warmup & Follower Growth Playbook
+# Account Warmup 可选方法
 
-## 适用条件
-- **适用阶段**：`warmup`（TikTok 绑店号 3-7 天冷启动 / 达人号冲粉期；YouTube Shorts 冲 YPP 500 订阅 + 3M 播放期）
-- **平台**：`tiktok`, `youtube_shorts`
-- **能力约束**：`canPublish: true`, **`canAttachProduct: false`**, `canSpendAds: false`
+> 本手册只是可验证的方法假设，不是硬性规则或强制义务。是否发布、挂车、花费仍由当前执行契约、账号权限和宿主校验决定。
 
-## 1. 阶段核心目标
-- **只做三件事**：拉高 **前 3 秒留存**、拉高 **完播率（Completion Rate）**、校准 **垂直品类人群标签** 与 **涨粉/订阅速度**。
-- **严禁硬推销与挂车**：冷启动阶段挂载商品锚点或强营销口吻会显著压低自然流量池权重，且可能触发新号风控。
+## 先核对事实
+- 账号当前阶段、平台及 `canPublish` / `canAttachProduct` / `canSpendAds` 等能力，以宿主账户记录、授权与连接器返回为准；不要从阶段名称推断账户权限。
+- 平台政策、阈值、时区与统计口径会变化。使用前先看当前任务给出的已验证事实并注明日期。
 
-## 2. 高完播涨粉脚本打法
-- **结构公式（12–22 秒短平快）**：
-  1. **0–3s 视觉/悬念强钩子**：反常识痛点、强解压 ASMR、前后反差对比、或"90% 人不知道的挑法/用法"。
-  2. **3–12s 高密度干货/爽感演示**：用自家垂直品类的真实工厂实拍展示细节、测试对比或解压瞬间（让算法精准识别受众为鞋服/玩具目标买手，而非泛娱乐无效流量）。
-  3. **最后 2–3s 互动/关注钩子（Engagement CTA）**：引导评论投票（“A 还是 B？”）、收藏防走丢或“关注看下一期实测”，**绝对不提价格与购买链接**。
-- **无缝循环设计（Loopable Ending）**：结尾台词自然衔接开头第一句，拉高重复播放率（Rewatch Rate），撬动二次推流。
+## 可以试验的假设（先用小样本验证）
+- **短时长假设**：12–22 秒可能更容易提高完播率。可比较 12–15 秒、16–22 秒与 23–30 秒三组，在 3–7 天或每累积约 30 条作品后看 3 秒留存和完播率；若样本不足则保持未知。
+- **钩子假设**：前 3 秒给出视觉反差、ASMR 或明确问题可能提高停留，但不能保证。为不同钩子保留对照版本，记录差异。
+- **频次假设**：每日 1–2 条是一个可检验的起点，不是平台统一要求。先确认账号配置中的 `dailyPublishLimit` 与 `minPublishIntervalMin`，再按观察窗口比较效果和风控信号。
+- **零链接假设**：养号期不出现价格、链接或购物车引导可能减少风控，也可能是当前任务的硬限制。当前契约或账号策略明确禁止时，依该约束执行；没有该约束时，把“无链接”当成待验证的内容假设。
+- **人群校准假设**：围绕目标品类的可核实资料做内容可能帮助账号标签，不要只凭品类词或账号名称判断意图。
 
-## 3. 运营节奏与跃迁信号
-- 保持稳定日更（建议每日 1-2 条，遵守 `minPublishIntervalMin`），连续观察 3-7 天数据。
-- 当 `growth_analyst` 回收数据满足跃迁门槛（如账号无违规、播放稳定破基础流量池、达人号粉丝或 YPP 指标达标）时，由 Coordinator 发起 `stage_transition` 审批卡，**经人工确认后**进入 `limited` 或 `selling` 阶段。
+## 观察与转向
+- 观察窗口开始时记录基线、样本量、指标来源和更新频率；结束时用同一口径核对。数据不足或缺失写成未知，不能当作零或成功。
+- 连续观察 3–7 天、形成足够样本且平台账号达到实际门槛后，可由 Coordinator 发起 `stage_transition` 审批；阶段变更需按已有权限流程确认。
 
-## 4. 必做检查
-- [ ] 全片无任何商品链接、购物车引导词、价格促销信息或硬广口播。
-- [ ] 画面与主题紧扣目标垂直品类（鞋服/玩具等），确保拉来的是未来可转化的精准人群。
-- [ ] 前 3 秒有明确画面变化或听觉钩子，无冗长片头 Logo。
-- [ ] 视频时长控制在 12-25 秒以优化完播率。
+## 自检建议（可选）
+- 若任务契约要求，检查是否违反当前禁止事项（如 warmup 的挂车限制）。实际限制由宿主执行，不以本手册代替。
+- 核对前 3 秒钩子、时长、频次与每轮的实际留存数据，并保留原始证据和复查日期。
+- 不把单条爆款或小样本均值外推成承诺。
 
-## 5. 禁止事项
-- 禁止在 `warmup` 阶段尝试调用挂车或商品标签工具（护栏层将直接拦截）。
-- 禁止发与目标带货品类完全无关的泛搞笑/搬运视频（会导致账号人群标签跑偏，后续带货转化率崩盘）。
-- 禁止私自自动切换账号阶段，阶段跃迁必须经过 `stage_transition` 人工确认。
-
-## 6. 输出格式
+## 可选的记录格式
 ```json
 {
-  "stage": "warmup",
-  "productLinkAttached": false,
-  "targetMetrics": ["3s_retention", "completion_rate", "followers_gain"],
-  "hookStyle": "curiosity | contrast | asmr | tip",
-  "loopableEnding": true,
-  "durationSec": 16
+  "hypothesis": "前 3 秒 ASMR 钩子可能提高 3 秒留存",
+  "compareWith": "普通开场",
+  "observationWindowDays": 7,
+  "metrics": ["3s_retention", "completion_rate", "followers_gain"],
+  "decisionRule": "达到样本量且差异稳定时继续；否则换假设",
+  "constraintsSource": "当前执行契约与账号有效权限"
 }
 ```

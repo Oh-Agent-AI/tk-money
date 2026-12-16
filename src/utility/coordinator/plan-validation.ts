@@ -31,6 +31,7 @@ import {
 import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { browserOriginsInRequest } from '../../shared/browser-source-authorization'
+import { resolveSkillApplicability } from '../../shared/skill-applicability'
 import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
 import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
@@ -165,11 +166,6 @@ export function formatPlanIssues(issues: readonly PlanIssue[], limit = 5): strin
     .join('；')
 }
 
-function skillAppliesTo(skill: SkillMeta, account: AccountTrack | null): boolean {
-  return (skill.platforms.length === 0 || Boolean(account && skill.platforms.includes(account.platform))) &&
-    (skill.stages.length === 0 || Boolean(account && skill.stages.includes(account.stage)))
-}
-
 function registeredCapabilityIds(): ReadonlySet<string> {
   const ids = new Set<string>(listBuiltinTools().map((tool) => tool.name))
   for (const executorId of Object.keys(EXECUTOR_ENTRY_TOOLS)) ids.add(executorId)
@@ -238,10 +234,19 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     const skillById = new Map(scope.skills.map((skill) => [skill.id, skill]))
     for (const id of draft.skills ?? []) {
       const skill = skillById.get(id)
-      // 无账号任务只能使用 platforms/stages 都为空的通用技能；有账号按平台/阶段校验。
-      if (!skill || !skillAppliesTo(skill, account)) {
-        add(PLAN_ISSUE_CODES.SKILL_UNAVAILABLE, 'skills', `技能「${id}」未在可用范围内`,
-          '从当前提供的技能索引中选择技能，或提交不依赖该技能的任务。')
+      // SK-02：与 Worker 共用同一解析。无账号可参考公开平台指南；有账号才校验平台/阶段范围。
+      // 技能的适用性只说明方法是否适合，绝不授予账号访问、发布或花费权限。
+      if (!skill) {
+        add(PLAN_ISSUE_CODES.SKILL_UNAVAILABLE, 'skills',
+          `技能「${id}」未在可用范围内：提供的技能目录中没有该 id`,
+          '可从当前提供的技能索引中改选，或提交不依赖该技能的任务。')
+        continue
+      }
+      const applicability = resolveSkillApplicability(skill, account)
+      if (!applicability.applicable) {
+        add(PLAN_ISSUE_CODES.SKILL_UNAVAILABLE, 'skills',
+          `技能「${id}」未在可用范围内：${applicability.reason ?? '适用性校验未通过'}`,
+          '可从当前提供的技能索引中改选，或提交不依赖该技能的任务。')
       }
     }
   }

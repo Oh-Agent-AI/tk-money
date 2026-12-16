@@ -684,6 +684,12 @@ export interface PromptReferenceTrace {
   readRanges?: Array<{ offset: number; size: number; sha256: string; chunkSha256: string }>
   readBytes?: number
   readComplete?: boolean
+  /** V1.4 R4 SK-01/02：技能是任务显式选择，还是平台/领域/通用候选。 */
+  selectedBy?: 'chosen' | 'platform_suggested' | 'domain_suggested' | 'candidate'
+  /** 未发送正文或不适用时的具体原因，便于区分 missing / omitted / truncated。 */
+  omissionReason?: string
+  /** truncated 或分段发送时，下一段正文的起始字符偏移（与 sentChars 同口径）。 */
+  nextOffset?: number
 }
 
 export interface AgentRun {

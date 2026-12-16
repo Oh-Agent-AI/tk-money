@@ -1,66 +1,40 @@
 ---
 id: export-jianying-draft
-name: Dual Export (JianYing/CapCut Draft + FFmpeg MP4)
-description: Non-destructive dual export workflow using --target both via 4A-creative-team/scripts/generate_capcut_draft.py to output both editable JianYing/CapCut multi-track drafts and publish-ready FFmpeg MP4 renders.
+name: Optional Editable Draft Export Reference
+description: 按需导出可编辑剪映/CapCut 草稿与 MP4 的可选方法；仅在任务确实要求草稿包时核验草稿结构与完整性。
 scope: export
+version: 2
 platforms: [tiktok, youtube_shorts]
 stages: [warmup, limited, selling, scaling]
 ---
 
-# Dual Export (JianYing/CapCut Draft + FFmpeg MP4)
+# 可编辑草稿导出（按需方法）
 
-## 适用条件
-- **角色**：`creative` Agent
-- **平台**：`tiktok`, `youtube_shorts`
-- **适用阶段**：`warmup`, `limited`, `selling`, `scaling`
+> 若当前任务的显式验收条件要求可编辑草稿包，则由宿主按该版本核验并验收；只要求 MP4 时，不强制同时导出剪映/CapCut 草稿。
 
-## 1. 为什么必须双导出（`--target both`）
-跨境带货运营经常需要在发布前微调价格卡、替换本地字幕文案、微调卡点或增删 1 秒工厂特写。
-因此每次成片合成必须复用 `4A-creative-team/scripts/generate_capcut_draft.py`（通过工具 `export_jianying_and_ffmpeg`），**默认使用 `--target both` 同时交付**：
-1. **剪映 / CapCut 可编辑草稿包（`jianying_draft`）**：保留独立视频主轨、工厂实拍切片轨、口播音轨、BGM 音轨与 `post_only` 字幕/贴纸/价格卡图层，非破坏式编辑。
-2. **FFmpeg 标准成片（`generated_video` MP4）**：直接可用于 `compliance` VLM 终审以及 `channel_tiktok` / `channel_youtube` 上传发布。
+## 什么时候考虑双导出
+- 需要在发布前继续微调价格卡、替换本地字幕、调整卡点或增删片段的项目，可以考虑同时保留可编辑草稿与标准成片。
+- 没有任何要求提到草稿时，只需按当前输出契约交付；不要将额外草稿计为必需交付。
 
-## 2. 标准导出规范与参数
-- **画幅与编码**：竖屏 `9:16`，分辨率 `1080x1920`，帧率 `30fps`，H.264（`libx264`）+ AAC 音频（48kHz / 128-192kbps），`yuv420p` + `+faststart` 确保移动端秒开。
-- **音频响度与混音分层**：
-  - 口播 / 真实操作 ASMR 原声为主导（`-14 LUFS` 左右清晰突出）；
-  - BGM 自动闪避（Ducking），位于口播下方 `-16 dB ~ -20 dB`，禁止盖过人声或解压音效。
-- **安全区（Safe Zones）**：
-  - `post_only` 字幕、卖点角标与价格卡必须避开 TikTok 与 YouTube Shorts 右侧互动按钮区（右侧留白 ≥ 140px）与底部文案/挂车锚点区（底部留白 ≥ 380px）。
-- **资产落盘与登记**：
-  - 草稿目录与成片 MP4 均写入当前项目 `assetRootDir/exports/<sku_code>/<variant_id>/`；
-  - 计算成片 SHA-256 哈希并登记至项目资产库（`kind: 'jianying_draft'` 与 `kind: 'generated_video'`）。
+## 可选的导出参考
+- 本仓库已有的可选脚本示例：`4A-creative-team/scripts/generate_capcut_draft.py`（通过已登记工具调用；是否存在与可用性以当前适配器、授权和运行时能力为准）。
+- 可编辑草稿：保留主轨、素材轨、口播/BGM 轨与后期字幕/贴纸图层，便于非破坏式编辑。
+- 成片：按当前契约约定的分辨率、编码与时长；常用参考是竖屏 9:16、1080×1920、30fps、H.264/AAC。
+- 字幕、贴纸、价格卡等后期元素可单独留轨，避开平台互动区；安全区数值以平台最新规格核对。
+- 导出文件与草稿目录落盘后，保留路径、大小、时长与 SHA-256，供审核与追溯。
 
-## 3. 调用参考（4A Bridge）
-```bash
-python C:/Users/gold3/Code/4A-creative-team/scripts/generate_capcut_draft.py \
-  --timeline <timeline_manifest.json> \
-  --output-dir <project_asset_root>/exports/<sku>/<variant> \
-  --target both
-```
+## 运行时先核对
+- 当前已登记的导出工具及其适配器版本；工具不存在或未验证时说明缺口，改用当前可用的方法或请求确认。
+- 若任务显式要求草稿包，验收会核对真实文件、轨道结构与可读性，而不只凭 `target: both` 等声明。
 
-## 4. 必做检查
-- [ ] 同时生成了剪映/CapCut 可编辑草稿目录（含 `draft_content.json`）与可播放 MP4 成片。
-- [ ] 成片规格校验通过：`1080x1920`、`30fps`、音画同步无黑帧、时长 ≤ 60 秒（Shorts 硬约束）。
-- [ ] 所有 `post_only` 元素（字幕/贴纸/价格卡）位于独立轨道且处于平台安全区内。
-- [ ] 草稿与成片文件路径、时长及 SHA-256 已完整记录，供 `compliance` 审核调用。
-
-## 5. 禁止事项
-- 禁止只输出压死字幕的单一 MP4 而丢弃可编辑草稿。
-- 禁止在草稿中使用临时的未落盘缓存路径（所有媒体引用必须指向项目持久化 `assetRootDir`）。
-- 禁止导出带有第三方工具水印的成品。
-
-## 6. 输出格式
+## 可选记录格式
 ```json
 {
-  "target": "both",
-  "scriptRef": "4A-creative-team/scripts/generate_capcut_draft.py",
+  "requestedTarget": "mp4_only|both",
   "mp4Path": "",
   "mp4Sha256": "",
-  "jianyingDraftDir": "",
+  "jianyingDraftDir": "仅在契约要求时填写",
   "resolution": "1080x1920",
-  "fps": 30,
-  "durationMs": 18000,
-  "safeZoneChecked": true
+  "durationMs": 18000
 }
 ```

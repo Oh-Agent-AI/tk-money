@@ -332,7 +332,8 @@ export async function executeGenericAgentTask(ctx: {
     { skills: execution.skillIds.length > 0 ? execution.skillIds : task.skills, agentRole: task.agentRole },
     skills,
     project,
-    account
+    account,
+    { allowSkillRead: workspace }
   )
   const promptReferences = [...references.references, ...artifactInputs.references]
   const loadedSkillIds = references.references
@@ -436,6 +437,7 @@ export async function executeGenericAgentTask(ctx: {
       }
       const result = await runWorkspaceAgent({
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
+        skillDocuments: references.skillDocuments,
         recordInputReads: (ranges) => {
           readRanges.clear()
           for (const [id, entries] of ranges) {

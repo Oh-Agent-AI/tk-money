@@ -628,7 +628,7 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
     }
   })
 
-  it('rejects platform/stage-limited skills for accountless tasks but permits them for a matching account', async () => {
+  it('permits public platform guides for accountless tasks, rejects only account mismatches, and grants no account access', async () => {
     const store = new AdeStore(':memory:')
     const temp = tempContext()
     try {
@@ -655,10 +655,13 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
           durationMs: 1
         }
       }
-      await expect(previewPlanWithRuntime(
+      // SK-02：无账号也可以参考公开平台指南，但技能本身不生成任何账号或发布权限。
+      const accountless = await previewPlanWithRuntime(
         store, [universal, xWarmup, tiktokSelling], project.id, '写介绍', undefined, temp.dataDir, accountlessRunner
-      )).rejects.toThrow(/技能「x-warmup」未在可用范围内/)
-      expect(calls).toBe(2)
+      )
+      expect(accountless.items[0].skills).toEqual(['x-warmup'])
+      expect(accountless.items[0].accountTrackId).toBeNull()
+      expect(calls).toBe(1)
 
       const goodRunner: typeof runStructuredCli = async (request) => ({
         data: request.zodSchema.parse(planData({ accountTrackId: account!.id, skills: ['x-warmup'] })),

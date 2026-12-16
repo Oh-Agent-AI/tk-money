@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SkillMeta } from '../../shared/contracts'
-import { buildSkillSection } from '../executor/skill-prompt'
+import { buildSkillSection, SKILL_SECTION_HEADER } from '../executor/skill-prompt'
 
 function makeSkill(id: string, content: string, name?: string): SkillMeta {
   return {
@@ -34,7 +34,9 @@ describe('buildSkillSection', () => {
     ]
     const section = buildSkillSection({ skills: ['platform-tiktok', 'category-toy'] }, library)
 
-    expect(section).toContain('【技能手册（必须遵守）】')
+    expect(section).toContain(SKILL_SECTION_HEADER)
+    expect(section).not.toContain('【技能手册（必须遵守）】')
+    expect(section).toContain('可选用、组合、替换或跳过')
     expect(section).toContain('### platform-tiktok 手册（platform-tiktok）')
     expect(section).toContain('TikTok 平台规则全文')
     expect(section).toContain('### 玩具类目（category-toy）')
@@ -68,7 +70,8 @@ describe('buildSkillSection', () => {
     expect(section.length).toBeLessThanOrEqual(12_100)
     expect(section).toContain('### long-manual 手册（long-manual）')
     expect(section).toContain('截断')
-    // 超出容量被整段放弃的技能不能在提示词里出现
-    expect(section).not.toContain('second-manual')
+    // SK-01：未获得正文预算的技能仍有适用摘要，但正文不能被当成已发送/已核实。
+    expect(section).toContain('second-manual')
+    expect(section).not.toContain('第二本全文')
   })
 })

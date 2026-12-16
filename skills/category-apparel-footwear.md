@@ -1,65 +1,44 @@
 ---
 id: category-apparel-footwear
-name: Apparel & Footwear Category Playbook
-description: Factory real-footage-first production rules for apparel and footwear across SEA TikTok and YouTube Shorts, requiring mandatory fit, texture, and sole detail shots with strict anti-distortion constraints.
+name: Apparel & Footwear Reference
+description: 鞋服类目的可选内容方法：按待证明卖点选镜头、可核实资料与多模态自检建议，不设普遍必拍清单。
 scope: category
+version: 2
 platforms: [tiktok, youtube_shorts]
 stages: [warmup, limited, selling, scaling]
 ---
 
-# Apparel & Footwear Category Playbook
+# 鞋服类目可选方法
 
-## 适用条件
-- **品类**：服装、鞋靴、箱包配饰（`apparel` / `footwear`）
-- **平台**：`tiktok`, `youtube_shorts`
-- **适用阶段**：`warmup`, `limited`, `selling`, `scaling`
+> 这里列出的是待验证的卖点假设与可选镜头，不是所有鞋服视频都要套用的必拍清单。纯文案任务可使用已核实资料，不需要为了手册补拍或制作视频。执行契约另有要求的，从其约定。
 
-## 1. 核心原则：工厂实拍优先（Real-Footage First）
-- 鞋服类目退货率高度依赖「所见即所得」，**严禁全片纯 AI 生成替代商品本体**。
-- 分镜蓝图中涉及商品主体、版型上身、鞋底防滑、面料拉扯、走线车缝的槽位，**强制标记为 `factory_footage_slot`**。
-- AI 生成仅用于：
-  1. 氛围开场（生活痛点/穿搭场景过渡）；
-  2. 多场景背景延展（严格锁定商品首帧，不允许改动商品本体结构）；
-  3. 多语言母语口播与字幕包装。
+## 先列出待证明的卖点
+把商品资料中的事实分成：已核实（来源、日期）、待核实、未知。围绕本任务要证明的 1–2 个卖点选择证据；不要凭品类自动加“防滑”“显瘦”等承诺。
 
-## 2. 强制必拍/必含镜头清单（Mandatory Shots）
-每条鞋服带货成片（`limited` / `selling` / `scaling`）**必须至少包含以下 3 类实拍细节镜头**：
-1. **版型与上身/上脚动态（Fit & Drape）**：真实模特或实拍试穿转身、走路、下蹲动作，展示垂坠感、显瘦/包脚效果与真实尺码比例。
-2. **面料与材质特写（Texture & Breathability）**：近景手摸、拉扯弹性、透气网面透光或防水泼水实测镜头（≥ 1.5 秒稳定清晰）。
-3. **鞋底与做工细节（Sole / Stitching Detail）**：
-   - 鞋类：**必须包含鞋底防滑纹路特写 + 弯折回弹测试**（体现缓震与抓地力）。
-   - 服装：**必须包含领口/袖口/拉链或内里走线特写**，打消东南亚消费者对低价货做工粗糙的顾虑。
+| 待证明卖点 | 可考虑的镜头／资料 | 观察什么 |
+|---|---|---|
+| 版型是否合身 | 试穿转身、坐立或走动对比（可选） | 版型比例是否真实可见 |
+| 面料手感 | 近景触摸、拉伸或透气演示（可选） | 是否与商品描述一致 |
+| 鞋底或做工 | 纹路、弯折或走线细节（可选） | 是否有可回查的实拍来源 |
+| 颜色／材质 | 自然光下的实拍或已核实资料 | 是否与商品图和文字一致 |
 
-## 3. 防畸变与视觉真实性约束（Anti-Distortion Rules）
-- 严禁 AI I2V 对带有 Logo、印花、鞋带孔、纽扣、格纹面料的镜头做剧烈运镜或长时生成（极易出现文字融化、鞋带错位、手指畸变）。
-- 涉及鞋服主体的 AI 镜头必须遵守：
-  - 单段运动时长 ≤ 5 秒，以轻微推拉或环境光变化为主；
-  - `visual_lock.json` 中将品牌标识、鞋型轮廓、主色系写入 `must_keep`，将畸变肢体、多余手指、漂浮文字写入 `must_not`；
-  - 价格标签、尺码表、促销倒计时全部放入 `post_only`，由后期剪映/FFmpeg 图层叠加。
+- 纯文案或图文任务可以用可核实的商品资料、参数或用户已提供的事实；不必已有实拍，也不必生成视频。
+- 若任务契约明确要求实拍、约特定镜头、时码或证据，按该版本化契约验收；若手册与契约冲突，以契约为准并暂停相关动作请求确认。
+- 镜头是否存在不能证明卖点；没有证据时在交付中标注待核实。
 
-## 4. 必做检查
-- [ ] `factory_footage_slot` 在成片总时长中占比 ≥ 50%（带货阶段）。
-- [ ] 鞋类已包含鞋底防滑/弯折实拍特写；服装已包含面料手感/上身版型实拍。
-- [ ] 全片无商品颜色偏差（与 Shopee/TikTok Shop 详情页主图一致）。
-- [ ] 无 AI 导致的 Logo 扭曲、多指、鞋型变形或穿模。
-- [ ] 已给出清晰尺码建议（如偏小半码/按平时尺码选）以降低退货率。
+## 自检建议（可选）
+- 每个判断能否回查到具体素材、时码或资料来源？
+- 实物外观、颜色、尺码建议与已核实资料一致吗？
+- 是否把 AI 生成或后期特效误写成真实拍摄？如使用合成画面，按适用的平台披露与授权要求处理。
+- 宣传表述是否超出已核实证据？
 
-## 5. 禁止事项
-- 禁止用纯文生视频凭空捏造商品外观或材质质感。
-- 禁止夸大功能（如未经认证宣称“绝对防滑不摔倒”“医疗矫形鞋垫”）。
-- 禁止使用竞品模特实拍片段做拼贴。
-
-## 6. 输出格式
+## 可选记录格式
 ```json
 {
-  "category": "apparel_footwear",
-  "mandatoryShotsCovered": {
-    "fitDynamic": true,
-    "textureCloseUp": true,
-    "soleOrStitchingDetail": true
-  },
-  "factoryFootageRatio": 0.65,
-  "distortionAuditPassed": true,
-  "sizeGuidanceIncluded": true
+  "claims": [
+    { "claim": "鞋底有纹理", "evidenceType": "factory_footage|verified_document|unknown", "source": "时码或资料引用" }
+  ],
+  "unknowns": [],
+  "requiredShots": "仅在任务契约要求时填写"
 }
 ```
