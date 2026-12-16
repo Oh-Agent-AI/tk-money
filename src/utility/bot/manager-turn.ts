@@ -30,6 +30,7 @@ import {
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
+import type { RunCheckpointExternalRequest } from '../db/run-checkpoints'
 import {
   bindManagerActionProposal,
   duplicateActionReceipt,
@@ -88,6 +89,11 @@ export interface ManagerModelCallResult {
   costUsd?: number | null
   /** 本次调用按单次上限预占的额度（USD）；按量付费之外的调用省略或为 0 */
   reservedCostUsd?: number
+  /**
+   * AA-05：这次模型调用对应的外部请求（稳定请求 ID、预占/回执状态）。
+   * 由宿主费用门禁提供；写入持久检查点后在续跑前先查回执。
+   */
+  externalRequest?: RunCheckpointExternalRequest
 }
 
 export type ManagerCallModel = (
@@ -134,6 +140,8 @@ export interface ManagerTurnResult {
   stopDetail?: string
   budgetState: ManagerBudgetState
   steps: ManagerTurnStep[]
+  /** AA-05：本回合发起的模型调用外部请求（供持久检查点核对，不参与业务判断）。 */
+  externalRequests?: RunCheckpointExternalRequest[]
   error?: {
     code: ManagerErrorCode
     reason: string
@@ -146,12 +154,27 @@ export interface ManagerTurnResult {
   }
 }
 
+/** AA-05：每完成一个步骤后的检查点快照（宿主负责落库；错误时不会回调）。 */
+export interface ManagerTurnCheckpointSnapshot {
+  budgetState: ManagerBudgetState
+  externalRequests: RunCheckpointExternalRequest[]
+  pendingActionIds: string[]
+  progressEvidence: string[]
+  complete: boolean
+  stopReason: ManagerBudgetStopReason
+}
+
 export interface RunManagerTurnInput {
   store: AdeStore
   projectId: string
   text: string
   callModel: ManagerCallModel
   tools: ManagerTurnTool[]
+  /**
+   * AA-05：步骤级检查点回调。宿主在每个步骤结束后拿到当前用量、外部请求与新增
+   * 进展；进程若在此后中断，下一次可以读取最近检查点并先核对回执。
+   */
+  onCheckpoint?: (snapshot: ManagerTurnCheckpointSnapshot) => void
   /** 不传时按 resolveManagerPolicy 返回默认全关策略（最小权限） */
   policy?: ManagerPolicy
   /** 不传时使用 DEFAULT_MANAGER_TURN_BUDGET */
@@ -273,8 +296,24 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
   let stopReason: ManagerBudgetStopReason = null
   let stopDetail: string | undefined
   let error: ManagerTurnResult['error']
+  const externalRequests: RunCheckpointExternalRequest[] = []
 
   const snapshotState = (): ManagerBudgetState => ({ ...state })
+  /** AA-05：可用于「续跑是否带来新增进展」的凭证。只读查询成功也算新回执。 */
+  const progressEvidence = (): string[] => [
+    ...receipts.filter((receipt) => receipt.status === 'applied').map((receipt) => `action:${receipt.actionId}`),
+    ...readReceipts.filter((receipt) => receipt.status === 'ok').map((receipt) => `read:${receipt.callId}`)
+  ]
+  const notifyCheckpoint = (completeNow: boolean): void => {
+    input.onCheckpoint?.({
+      budgetState: snapshotState(),
+      externalRequests: externalRequests.map((request) => ({ ...request })),
+      pendingActionIds: [...pendingActionIds],
+      progressEvidence: progressEvidence(),
+      complete: completeNow,
+      stopReason
+    })
+  }
 
   const project = input.projectId.trim().length > 0 ? input.store.getProject(input.projectId) : null
   if (!project) {
@@ -376,6 +415,10 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
         ...(facts.errorCode !== undefined ? { errorCode: facts.errorCode } : {})
       }
       break
+    }
+
+    if (modelResult && typeof modelResult === 'object' && modelResult.externalRequest) {
+      externalRequests.push({ ...modelResult.externalRequest })
     }
 
     const reportedCost =
@@ -603,8 +646,10 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     // 没有动作也没有只读查询才结束；有任何调用都继续下一轮，让模型看到真实回执（受预算约束）
     if (actions.length === 0 && reads.length === 0) {
       complete = true
+      notifyCheckpoint(true)
       break
     }
+    notifyCheckpoint(false)
   }
 
   let continuation: ManagerTurnContinuation | null = null
@@ -657,6 +702,9 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     ...(stopDetail ? { stopDetail } : {}),
     budgetState: snapshotState(),
     steps,
+    ...(externalRequests.length > 0
+      ? { externalRequests: externalRequests.map((request) => ({ ...request })) }
+      : {}),
     ...(error ? { error } : {})
   }
 }

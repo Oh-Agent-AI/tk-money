@@ -13,8 +13,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { BotMessage } from '../../shared/contracts'
-import { MANAGER_ERROR_CODES } from '../../shared/manager-contracts'
-import type { ManagerTurnResult } from './manager-turn'
+import {
+  DEFAULT_MANAGER_TURN_BUDGET,
+  MANAGER_ERROR_CODES,
+  type ManagerTurnBudget
+} from '../../shared/manager-contracts'
+import type { ManagerTurnCheckpointSnapshot, ManagerTurnResult } from './manager-turn'
 import type { AdeStore } from '../db/store'
 import {
   DEFAULT_MANAGER_EVENT_LEASE_MS,
@@ -34,6 +38,37 @@ import {
   type ManagerEventRecord
 } from '../db/manager-events'
 import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
+import { getManagerSettings } from '../db/manager-policy'
+import {
+  EMPTY_RUN_CHECKPOINT_USAGE,
+  claimRunCheckpointLease,
+  evaluateRunCheckpointResume,
+  finishRunCheckpoint,
+  getLatestRunCheckpoint,
+  releaseRunCheckpointLease,
+  saveRunCheckpoint,
+  updateRunCheckpointStatus,
+  type RunCheckpoint,
+  type RunCheckpointExternalReceipt,
+  type RunCheckpointExternalRequest,
+  type RunCheckpointLease,
+  type RunCheckpointUsage
+} from '../db/run-checkpoints'
+import {
+  addManagerAttemptUsage,
+  managerAcceptedOutputsFromResult,
+  managerAttemptBudgetForRemaining,
+  managerBudgetToCheckpointBudget,
+  managerConfigFingerprint,
+  managerEventBaselineVersion,
+  managerEventInputVersion,
+  managerEventLongRunScopeKey,
+  managerExternalReceiptFromLedger,
+  managerExternalRequestsFromResult,
+  managerPendingActionsFromResult,
+  managerPolicyFingerprint,
+  managerProgressEvidenceFromResult
+} from './manager-longrun'
 import { appendNeedsYou, openTaskAction } from './messages'
 import {
   readManagerFailureFacts,
@@ -364,12 +399,47 @@ export interface ManagerEventTurnResult {
   message: BotMessage
 }
 
+/** AA-05：长程续跑时随事件回合交给 runner 的上下文。 */
+export interface ManagerEventLongRunTurnInput {
+  /** 同一条续跑逻辑线的稳定键（项目 + 事件批次） */
+  scopeKey: string
+  /** 本次尝试可用的额度（单回合上限与原授权剩余取小） */
+  budget: ManagerTurnBudget
+  /** 续跑时领到的检查点与租约版本；首次尝试为 null */
+  checkpointId: string | null
+  leaseVersion: number | null
+  /** 步骤级检查点快照；runner 负责把回调透传给 runManagerTurn */
+  onCheckpoint: (snapshot: ManagerTurnCheckpointSnapshot) => void
+}
+
 export type ManagerEventTurnRunner = (input: {
   projectId: string
   text: string
   events: ManagerEventRecord[]
   turnId: string
+  longRun?: ManagerEventLongRunTurnInput
 }) => Promise<ManagerEventTurnResult>
+
+/** AA-05：事件级长程续跑配置。不提供时保持旧的逐回合行为（不写检查点）。 */
+export interface ManagerLongRunOptions {
+  /** 原授权总额度：跨回合累计，不因重试或新回合重置。 */
+  totalBudget: ManagerTurnBudget
+  /** 单回合额度；缺省 DEFAULT_MANAGER_TURN_BUDGET。 */
+  attemptBudget?: ManagerTurnBudget
+  /**
+   * 外部请求回执查询（可注入）。缺省只读本地成本账本。
+   * 本地账本不能证明供应商实际扣费：真实对账接口需另行接入并验证。
+   */
+  lookupExternalReceipt?: (request: RunCheckpointExternalRequest) => RunCheckpointExternalReceipt
+  /** 对账后可确认的费用总额：提供时替换检查点里的 null 费用（未知不得按 0）。 */
+  reconciledCostUsd?: number | ((checkpoint: RunCheckpoint) => number | undefined)
+  /** 额外的新增进展凭证（例如 CEO 补录的新材料）；没有时用上一回合的成功回执。 */
+  newProgress?: (input: {
+    projectId: string
+    checkpoint: RunCheckpoint
+    events: readonly ManagerEventRecord[]
+  }) => string[]
+}
 
 export interface ManagerEventDispatcherOptions {
   store: AdeStore
@@ -383,6 +453,8 @@ export interface ManagerEventDispatcherOptions {
   leaseMs?: number
   /** 一条事件最多自动处理几次（含第一次）；默认 3。 */
   maxAttempts?: number
+  /** AA-05：启用持久检查点与跨回合总额度。缺省不启用（旧行为）。 */
+  longRun?: ManagerLongRunOptions
 }
 
 export type ManagerEventDrainStatus = 'empty' | 'rate_limited' | 'processed' | 'failed'
@@ -404,6 +476,17 @@ export interface ManagerEventDrainResult {
   needsManualEventIds?: string[]
   /** 租约版本已变（被恢复后重新领取）的迟到回执，只进了审计 */
   staleEventIds?: string[]
+}
+
+/** 合并跨回合的外部请求 ID：同一 requestId 以最新一次记录为准。 */
+function mergeCheckpointExternalRequests(
+  prior: readonly RunCheckpointExternalRequest[],
+  next: readonly RunCheckpointExternalRequest[]
+): RunCheckpointExternalRequest[] {
+  const byId = new Map<string, RunCheckpointExternalRequest>()
+  for (const request of prior) byId.set(request.requestId, { ...request })
+  for (const request of next) byId.set(request.requestId, { ...request })
+  return [...byId.values()]
 }
 
 export function createManagerEventDispatcher(options: ManagerEventDispatcherOptions): {
@@ -472,17 +555,189 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
         const text = renderManagerEventBatch(claimedEvents, { priorActions })
         let turn: ManagerEventTurnResult | undefined
         let failure: ManagerTurnFailure | undefined
-        try {
-          turn = await options.runTurn({ projectId, text, events: claimedEvents, turnId })
-          const outcome = managerTurnOutcome(turn.result)
-          if (outcome.kind === 'retryable' || outcome.kind === 'manual') failure = outcome
-        } catch (err) {
-          failure = thrownManagerTurnOutcome(err)
+
+        const longRun = options.longRun
+        const longRunScopeKey = longRun ? managerEventLongRunScopeKey(projectId, claimedEvents) : null
+        const longRunNowMs = drainOptions.nowMs ?? clock()
+        const linkedTask = claimedEvents.length === 1 ? store.getTask(claimedEvents[0]!.ref) : null
+        const linkedTaskId = linkedTask && linkedTask.projectId === projectId ? linkedTask.id : null
+        const checkpointSettings = longRun ? getManagerSettings(store, projectId) : null
+        const checkpointBinding = longRun ? store.getRuntimeBinding('coordinator', projectId) : null
+        const checkpointBase =
+          longRun && checkpointSettings && checkpointBinding
+            ? {
+                inputVersion: managerEventInputVersion(claimedEvents),
+                baselineVersion: managerEventBaselineVersion(claimedEvents),
+                policyFingerprint: managerPolicyFingerprint(checkpointSettings),
+                configFingerprint: managerConfigFingerprint(checkpointBinding),
+                budget: managerBudgetToCheckpointBudget(longRun.totalBudget)
+              }
+            : null
+        let longRunLease: RunCheckpointLease | null = null
+        let longRunPriorUsage: RunCheckpointUsage = { ...EMPTY_RUN_CHECKPOINT_USAGE }
+        let longRunBaseExternalRequests: RunCheckpointExternalRequest[] = []
+        let longRunBaseAcceptedOutputs: unknown[] = []
+        let longRunBlocked: { code: string; reason: string } | null = null
+        let plannedAttemptBudget: ManagerTurnBudget = longRun?.attemptBudget ?? DEFAULT_MANAGER_TURN_BUDGET
+
+        if (longRun && longRunScopeKey && checkpointBase) {
+          const latest = getLatestRunCheckpoint(store, 'manager_event', longRunScopeKey)
+          if (latest && (latest.status === 'active' || latest.status === 'waiting')) {
+            const receipts = latest.externalRequests
+              .filter((request) => request.status === 'unknown' || request.status === 'reserved')
+              .map((request) =>
+                longRun.lookupExternalReceipt
+                  ? longRun.lookupExternalReceipt(request)
+                  : managerExternalReceiptFromLedger(store, projectId, request)
+              )
+            const reconciledCostUsd =
+              typeof longRun.reconciledCostUsd === 'function'
+                ? longRun.reconciledCostUsd(latest)
+                : longRun.reconciledCostUsd
+            const decision = evaluateRunCheckpointResume(latest, {
+              nowMs: longRunNowMs,
+              ...checkpointBase,
+              newProgress: longRun.newProgress
+                ? longRun.newProgress({ projectId, checkpoint: latest, events: claimedEvents })
+                : [],
+              externalReceipts: receipts,
+              ...(reconciledCostUsd !== undefined ? { reconciledCostUsd } : {})
+            })
+            if (decision.allowed) {
+              const claimedLease = claimRunCheckpointLease(store, latest.id, {
+                owner: turnId,
+                nowMs: longRunNowMs,
+                leaseMs,
+                expectedLeaseVersion: latest.leaseVersion
+              })
+              if (claimedLease.ok) {
+                longRunLease = claimedLease.lease
+                longRunPriorUsage = decision.usage
+                longRunBaseExternalRequests = decision.externalRequests
+                longRunBaseAcceptedOutputs = [...latest.acceptedOutputs]
+                plannedAttemptBudget = managerAttemptBudgetForRemaining(
+                  longRun.attemptBudget ?? DEFAULT_MANAGER_TURN_BUDGET,
+                  decision.remaining
+                )
+              } else {
+                longRunBlocked = { code: claimedLease.code, reason: '检查点租约不可用：' + claimedLease.code }
+              }
+            } else {
+              longRunBlocked = { code: decision.code, reason: decision.reason }
+            }
+            if (longRunBlocked) {
+              updateRunCheckpointStatus(store, latest.id, 'waiting', {
+                reason: longRunBlocked.code + ': ' + longRunBlocked.reason,
+                nowMs: longRunNowMs
+              })
+              store.recordAudit({
+                projectId,
+                actor: 'manager',
+                action: 'manager.longrun_checkpoint_waiting',
+                eventType: 'manager_event',
+                decision: 'needs_you',
+                reason: '长程检查点等待人工：' + longRunBlocked.code + ' ' + longRunBlocked.reason,
+                metadataJson: JSON.stringify({
+                  checkpointId: latest.id,
+                  checkpointSeq: latest.seq,
+                  scopeKey: longRunScopeKey,
+                  code: longRunBlocked.code,
+                  turnId
+                })
+              })
+            }
+          }
+        }
+
+        const persistSnapshot = (snapshot: ManagerTurnCheckpointSnapshot): void => {
+          if (!longRun || !longRunScopeKey || !checkpointBase) return
+          const elapsedMs = Math.max(0, clock() - snapshot.budgetState.startedAtMs)
+          const usage = addManagerAttemptUsage(longRunPriorUsage, snapshot.budgetState, elapsedMs)
+          const externalRequests = mergeCheckpointExternalRequests(
+            longRunBaseExternalRequests,
+            snapshot.externalRequests
+          )
+          const pendingActions = snapshot.pendingActionIds.map((id) => ({
+            id,
+            kind: 'action' as const
+          }))
+          saveRunCheckpoint(store, {
+            projectId,
+            taskId: linkedTaskId,
+            runId: null,
+            scope: 'manager_event',
+            scopeKey: longRunScopeKey,
+            attemptKey: turnId,
+            status: 'active',
+            ...checkpointBase,
+            acceptedOutputs: longRunBaseAcceptedOutputs,
+            usage,
+            externalRequests,
+            pendingActions,
+            nextAction:
+              pendingActions.length > 0
+                ? '继续处理 ' + pendingActions.length + ' 个未决动作'
+                : '继续 Manager 回合以完成剩余工作',
+            progressEvidence: snapshot.progressEvidence,
+            reason: snapshot.stopReason ? '预算耗尽：' + snapshot.stopReason : '步骤检查点（回合进行中）'
+          })
+        }
+
+        if (longRunBlocked) {
+          failure = {
+            kind: 'manual',
+            reason: '长程检查点等待人工（' + longRunBlocked.code + '）：' + longRunBlocked.reason
+          }
+        } else {
+          try {
+            turn = await options.runTurn({
+              projectId,
+              text,
+              events: claimedEvents,
+              turnId,
+              ...(longRun && longRunScopeKey
+                ? {
+                    longRun: {
+                      scopeKey: longRunScopeKey,
+                      budget: plannedAttemptBudget,
+                      checkpointId: longRunLease?.checkpointId ?? null,
+                      leaseVersion: longRunLease?.leaseVersion ?? null,
+                      onCheckpoint: persistSnapshot
+                    }
+                  }
+                : {})
+            })
+            const outcome = managerTurnOutcome(turn.result)
+            if (outcome.kind === 'retryable' || outcome.kind === 'manual') failure = outcome
+          } catch (err) {
+            failure = thrownManagerTurnOutcome(err)
+          }
         }
 
         const completedAt = new Date(drainOptions.nowMs ?? clock()).toISOString()
         if (failure === undefined) {
           if (!turn) throw new Error('Manager 回合没有返回结果')
+          if (longRun && longRunScopeKey) {
+            // 步骤快照可能已经为本回合建了一行检查点：成功提交时把这一行也标记为 completed，
+            // 否则最新行仍是 active，会被下一次同逻辑线事件误当成可续跑状态。
+            const latestCheckpoint = getLatestRunCheckpoint(store, 'manager_event', longRunScopeKey)
+            if (
+              latestCheckpoint &&
+              latestCheckpoint.attemptKey === turnId &&
+              (latestCheckpoint.status === 'active' || latestCheckpoint.status === 'waiting')
+            ) {
+              updateRunCheckpointStatus(store, latestCheckpoint.id, 'completed', {
+                reason: 'Manager 回合完成并提交',
+                nowMs: clock()
+              })
+            }
+            if (longRunLease) {
+              finishRunCheckpoint(store, longRunLease, 'completed', {
+                reason: 'Manager 回合完成并提交',
+                nowMs: clock()
+              })
+            }
+          }
           const commit = completeManagerEvents(store, projectId, claims, completedAt)
           if (commit.stale.length > 0) auditStaleReceipts(store, projectId, turnId, commit.stale)
           return {
@@ -493,6 +748,70 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
             message: turn.message,
             remainingPending: countPendingManagerEvents(store, projectId),
             ...(commit.stale.length > 0 ? { staleEventIds: commit.stale } : {})
+          }
+        }
+
+        // AA-05：失败提交前先把本次跨回合用量、回执 ID、未决动作与下一动作写入检查点。
+        if (longRun && !longRunBlocked && longRunScopeKey && checkpointBase) {
+          let savedCheckpointId: string | null = null
+          if (turn) {
+            const attemptEvidence = managerProgressEvidenceFromResult(turn.result)
+            // 只对预算耗尽或有新增进展的失败落检查点；没有任何进展的一次性普通失败仍走既有
+            // 事件重试上限（例如短暂 CLI 错误、或撤权后下一回合应先按新策略得到拒绝回执），
+            // 不把既有「有限重试后按新策略核验」提前变成人工阻塞。
+            if (turn.result.stopReason !== null || attemptEvidence.length > 0) {
+              const elapsedMs = Math.max(0, clock() - turn.result.budgetState.startedAtMs)
+              const usage = addManagerAttemptUsage(longRunPriorUsage, turn.result.budgetState, elapsedMs)
+              const pendingActions = managerPendingActionsFromResult(turn.result)
+              const acceptedOutputs = [
+                ...longRunBaseAcceptedOutputs,
+                ...managerAcceptedOutputsFromResult(turn.result)
+              ]
+              const externalRequests = mergeCheckpointExternalRequests(
+                longRunBaseExternalRequests,
+                managerExternalRequestsFromResult(turn.result)
+              )
+              const saved = saveRunCheckpoint(store, {
+                projectId,
+                taskId: linkedTaskId,
+                runId: null,
+                scope: 'manager_event',
+                scopeKey: longRunScopeKey,
+                attemptKey: turnId,
+                status: failure.kind === 'retryable' ? 'active' : 'waiting',
+                ...checkpointBase,
+                acceptedOutputs,
+                usage,
+                externalRequests,
+                pendingActions,
+                nextAction:
+                  pendingActions.length > 0
+                    ? '继续处理 ' + pendingActions.length + ' 个未决动作'
+                    : '从检查点继续 Manager 回合',
+                progressEvidence: attemptEvidence,
+                reason:
+                  'Manager 回合中止：' +
+                  (turn.result.stopReason ?? 'error') +
+                  '；失败类型 ' +
+                  failure.kind
+              })
+              savedCheckpointId = saved.checkpoint.id
+            }
+          }
+          if (longRunLease) {
+            if (savedCheckpointId && savedCheckpointId !== longRunLease.checkpointId) {
+              finishRunCheckpoint(store, longRunLease, 'superseded', {
+                reason: '已由后续检查点接续',
+                nowMs: clock()
+              })
+            } else if (failure.kind === 'manual') {
+              finishRunCheckpoint(store, longRunLease, 'waiting', {
+                reason: failure.reason,
+                nowMs: clock()
+              })
+            } else {
+              releaseRunCheckpointLease(store, longRunLease)
+            }
           }
         }
 

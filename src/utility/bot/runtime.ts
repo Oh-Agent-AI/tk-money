@@ -61,6 +61,8 @@ import {
   type ManagerEventDrainResult
 } from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
+import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
+import { DEFAULT_MANAGER_TURN_BUDGET } from '../../shared/manager-contracts'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
 /**
@@ -213,7 +215,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   const managerEventDispatcher = createManagerEventDispatcher({
     store,
     gate: managerTurnGate,
-    runTurn: async ({ projectId: targetProjectId, text: eventText, events, turnId }) => {
+    // AA-05：原授权总额度跨回合累计（3 × 默认单回合额度），检查点持久化到 run_checkpoints。
+    longRun: {
+      totalBudget: DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,
+      attemptBudget: DEFAULT_MANAGER_TURN_BUDGET
+    },
+    runTurn: async ({ projectId: targetProjectId, text: eventText, events, turnId, longRun }) => {
       const binding = store.getRuntimeBinding('coordinator', targetProjectId)
       if (!isBrainCliRuntime(binding.runtimeId)) {
         throw new Error('Manager 事件唤醒需要可用的主 Agent 绑定')
@@ -236,7 +243,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         binding,
         trigger: 'event',
         turnId,
-        paused: Boolean(store.getBotState(targetProjectId)?.paused)
+        paused: Boolean(store.getBotState(targetProjectId)?.paused),
+        ...(longRun
+          ? { budgetOverride: longRun.budget, onCheckpoint: longRun.onCheckpoint }
+          : {})
       })
     }
   })

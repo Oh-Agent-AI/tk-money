@@ -53,6 +53,7 @@ import {
 import {
   runManagerTurn,
   type ManagerCallModel,
+  type ManagerTurnCheckpointSnapshot,
   type ManagerTurnResult,
   type ManagerTurnStep
 } from './manager-turn'
@@ -75,6 +76,8 @@ export interface ManagerRuntimeOptions {
   cliRunnerOverride?: typeof runStructuredCli
   timeoutMs?: number
   budget?: ManagerTurnBudget
+  /** 可注入时钟（毫秒）；与事件分发器的 now 对齐，用于跨回合墙钟累计的确定性测试。 */
+  now?: number | (() => number)
   /** BotRuntime 的执行循环触发器（post-commit 调起 startWorkflow） */
   startWorkflow?: (projectId: string) => void
   /** 恢复类动作成功后清除该任务的连续失败计数 */
@@ -378,6 +381,10 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     turnId?: string
     /** 项目已暂停（INT-11A）：CEO 对话仍可用，但非 ceo_confirm 的自动动作不执行 */
     paused?: boolean
+    /** AA-05：长程续跑时本次尝试可用的额度（单回合上限与剩余原授权的较小值） */
+    budgetOverride?: ManagerTurnBudget
+    /** AA-05：步骤级检查点回调，由事件分发器落库 */
+    onCheckpoint?: (snapshot: ManagerTurnCheckpointSnapshot) => void
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -437,7 +444,20 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             modelUsed: cliRes.modelUsed
           })
           // 费用未知：不得按 0 处理
-          return { output: cliRes.data, costUsd: cost.costUsd, reservedCostUsd: cost.reservedCostUsd }
+          return {
+            output: cliRes.data,
+            costUsd: cost.costUsd,
+            reservedCostUsd: cost.reservedCostUsd,
+            // AA-05：外部请求 ID 进持久检查点；续跑前先凭它查回执，发现未知就停。
+            externalRequest: {
+              requestId: spend.operationKey,
+              provider: runtimeId,
+              status: cost.reservedCostUsd > 0 || cost.costUsd === null ? 'unknown' : 'settled',
+              reservedUsd: cost.reservedCostUsd,
+              amountUsd: cost.costUsd,
+              receiptRef: null
+            }
+          }
         } catch (err) {
           recordManagerModelCallResult(options.store, spend, {
             outcome: cliFailureWasNotCharged(err) ? 'not_charged' : 'unknown',
@@ -466,7 +486,9 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           })
         ],
         policy: settings.policy,
-        budget: options.budget,
+        budget: input.budgetOverride ?? options.budget,
+        ...(input.onCheckpoint ? { onCheckpoint: input.onCheckpoint } : {}),
+        ...(options.now !== undefined ? { now: options.now } : {}),
         // 事件重试时上一回合已生效的动作不再执行，也不占工具预算（INT-15）
         isActionApplied: (actionId) => isManagerActionRecorded(options.store, input.projectId, actionId),
         executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call),

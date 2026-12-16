@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 30
+export const SCHEMA_VERSION = 31
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1236,6 +1236,56 @@ const MIGRATIONS: MigrationSpec[] = [
           ON runtime_adapter_observations(runtime, recorded_at);
       `)
     }
+  },
+  {
+    version: 31,
+    name: 'long_run_checkpoints_v31',
+    up: (db) => {
+      // TK-Money V1.4 R4 AA-05：长程执行检查点。所有列都是新增表，不改旧表。
+      // 一个 scope_key 是一次持续续跑的逻辑线；seq 递增保留每次尝试的证据；
+      // (scope, scope_key, attempt_key) 是幂等键：同一 attempt 重放不会重复计费。
+      // lease_version 是围栏：旧处理者拿着过期版本回写会被条件更新拒绝。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS run_checkpoints (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('manager_event', 'worker_workspace')),
+          scope_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          attempt_key TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'waiting', 'completed', 'cancelled', 'superseded')),
+          input_version TEXT,
+          baseline_version TEXT,
+          accepted_outputs_json TEXT NOT NULL DEFAULT '[]',
+          usage_json TEXT NOT NULL DEFAULT '{}',
+          budget_json TEXT NOT NULL DEFAULT '{}',
+          external_requests_json TEXT NOT NULL DEFAULT '[]',
+          pending_actions_json TEXT NOT NULL DEFAULT '[]',
+          next_action TEXT,
+          progress_json TEXT NOT NULL DEFAULT '[]',
+          policy_fingerprint TEXT,
+          config_fingerprint TEXT,
+          reason TEXT,
+          lease_owner TEXT,
+          lease_version INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          finished_at TEXT,
+          UNIQUE (scope, scope_key, attempt_key),
+          UNIQUE (scope, scope_key, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_checkpoints_scope
+          ON run_checkpoints(scope, scope_key, seq);
+        CREATE INDEX IF NOT EXISTS idx_run_checkpoints_project
+          ON run_checkpoints(project_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_run_checkpoints_task
+          ON run_checkpoints(task_id, created_at);
+      `)
+    }
   }
 ]
 
@@ -1326,7 +1376,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v29 新增计划预览持久化表，升级前留一份可回退备份
       { exists: hasSchema, version: 29, suffix: 'plan-previews-v29' },
       // v30 新增宿主 Runtime 适配器观测指纹表，升级前留一份可回退备份
-      { exists: hasSchema, version: 30, suffix: 'runtime-adapter-observations-v30' }
+      { exists: hasSchema, version: 30, suffix: 'runtime-adapter-observations-v30' },
+      // v31 新增长程执行检查点表，升级前留一份可回退备份
+      { exists: hasSchema, version: 31, suffix: 'run-checkpoints-v31' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
