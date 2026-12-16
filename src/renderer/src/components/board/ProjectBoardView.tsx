@@ -14,6 +14,7 @@ import { BoardView } from './BoardView'
 import { OkrPanel } from '../okr/OkrPanel'
 import { ProjectSettingsPanel } from '../settings/ProjectSettingsPanel'
 import { WorkOrdersPanel } from '../work-orders/WorkOrdersPanel'
+import { CeoInboxPanel } from '../work-orders/CeoInboxPanel'
 
 /** 目标条里最多列出几条关键结果；再多只给总数 */
 const GOAL_BAR_KR_LIMIT = 6
@@ -145,6 +146,8 @@ export function ProjectBoardView() {
           <OkrPanel />
         ) : tab === 'work-orders' ? (
           <WorkOrdersPanel />
+        ) : tab === 'inbox' ? (
+          <CeoInboxPanel />
         ) : (
           <ProjectSettingsPanel />
         )}

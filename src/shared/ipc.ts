@@ -99,6 +99,7 @@ import type {
   ManagerSettingsView
 } from './manager-contracts'
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
+import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
   WorkOrderCloseRequest,
   WorkOrderCloseResult,
@@ -190,6 +191,8 @@ export const IPC_CHANNELS = {
   WORK_ORDERS_CLOSE: 'ade:workOrders:close',
   WORK_ORDERS_TRANSITION: 'ade:workOrders:transition',
   WORK_ORDERS_RESOLVE_BLOCKER: 'ade:workOrders:resolveBlocker',
+  WORK_ORDERS_INBOX: 'ade:workOrders:inbox',
+  WORK_ORDERS_INBOX_MARK_READ: 'ade:workOrders:inboxMarkRead',
   APPROVALS_LIST: 'ade:approvals:list',
   APPROVALS_RESOLVE: 'ade:approvals:resolve',
   GUARDRAILS_CHECK: 'ade:guardrails:check',
@@ -434,6 +437,10 @@ export interface AdeRendererApi {
     transition(input: WorkOrderTransitionRequest): Promise<WorkOrderTransitionResult>
     /** R4 M6-B：解除 open 阻塞（引用处理证据 / 任务 / 覆盖，由宿主重算验证）。 */
     resolveBlocker(input: WorkOrderResolveBlockerRequest): Promise<WorkOrderResolveBlockerResult>
+    /** R4 M6-C：CEO 统一收件箱（只读聚合，按最晚介入时间排序）。 */
+    inbox(projectId: string): Promise<CeoInboxView>
+    /** R4 M6-C：只写 app_settings 的已读时间，不改变 unresolved。 */
+    markInboxRead(input: CeoInboxMarkReadRequest): Promise<CeoInboxView>
   }
   approvals: {
     list(projectId?: string): Promise<Approval[]>

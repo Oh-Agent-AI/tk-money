@@ -33,6 +33,7 @@ export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> =
   { id: 'board', label: '任务看板' },
   { id: 'okr', label: '目标与考核' },
   { id: 'work-orders', label: '工单' },
+  { id: 'inbox', label: '收件箱' },
   { id: 'settings', label: '项目设置' }
 ]
 

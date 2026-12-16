@@ -62,6 +62,7 @@ import type {
   WorkOrderResolveBlockerRequest,
   WorkOrderTransitionRequest
 } from '@shared/work-order-action-contracts'
+import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -227,7 +228,11 @@ const api: AdeRendererApi = {
     transition: (input: WorkOrderTransitionRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_TRANSITION, input),
     resolveBlocker: (input: WorkOrderResolveBlockerRequest) =>
-      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER, input)
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER, input),
+    inbox: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX, { projectId }),
+    markInboxRead: (input: CeoInboxMarkReadRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_INBOX_MARK_READ, input)
   },
 
   approvals: {

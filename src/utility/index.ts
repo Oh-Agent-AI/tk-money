@@ -97,6 +97,7 @@ import {
   resolveWorkOrderBlockerAction,
   transitionWorkOrderAction
 } from './db/work-order-actions'
+import { getCeoInbox, markCeoInboxRead } from './db/work-order-inbox'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -957,6 +958,14 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER:
         return resolveWorkOrderBlockerAction(store, params)
+
+      case IPC_CHANNELS.WORK_ORDERS_INBOX: {
+        const rec = asRecord(params)
+        return getCeoInbox(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
+
+      case IPC_CHANNELS.WORK_ORDERS_INBOX_MARK_READ:
+        return markCeoInboxRead(store, params)
 
       case IPC_CHANNELS.APPROVALS_LIST: {
         if (params == null) return store.listApprovals()
