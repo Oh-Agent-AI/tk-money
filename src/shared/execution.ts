@@ -78,6 +78,12 @@ export const OUTPUT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const RESERVED_OUTPUT_KEYS = new Set(['schema', 'output', 'stage', '.host'])
 const WINDOWS_RESERVED_OUTPUT_KEYS = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/
 
+/** Optional workspace attachments are text-like only; binaries/executables are never admitted. */
+export const OPTIONAL_ATTACHMENT_KINDS = ['text', 'document', 'structured_data'] as const
+export type OptionalAttachmentKind = (typeof OPTIONAL_ATTACHMENT_KINDS)[number]
+export const MAX_OPTIONAL_ATTACHMENT_FILES = 3
+export const MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES = 256 * 1024
+
 /**
  * Output keys become host file names. They must not collide with the host's
  * metadata directory, protocol turn names, or Windows device names.
@@ -157,9 +163,13 @@ export function genericExecutionContractError(execution: WorkspaceExecutionLimit
   expectedOutputs: OutputSpec[]
   inputArtifactIds?: readonly string[]
   runtimeMode?: TaskExecution['runtimeMode']
+  allowOptionalAttachments?: boolean
 }): string | null {
   const limitError = executionLimitContractError(execution)
   if (limitError) return limitError
+  if (execution.allowOptionalAttachments === true && execution.runtimeMode !== 'workspace') {
+    return '可选附件仅支持受控工作区模式（runtimeMode=workspace）；不能在纯推理模式登记附件'
+  }
   if (execution.expectedOutputs.length === 0) {
     return '通用执行器契约必须至少声明一项输出；不能把零输出静默改写为必需 document'
   }
@@ -472,6 +482,12 @@ export function parseTaskExecution(
   }
   const limitError = executionLimitContractError(workspaceLimits)
   if (limitError) return { error: limitError }
+  if (
+    record.allowOptionalAttachments !== undefined && record.allowOptionalAttachments !== null &&
+    typeof record.allowOptionalAttachments !== 'boolean'
+  ) {
+    return { error: '执行契约的 allowOptionalAttachments 必须是布尔值' }
+  }
   let browserResearch: TaskExecution['browserResearch']
   if (record.browserResearch != null) {
     if (typeof record.browserResearch !== 'object' || Array.isArray(record.browserResearch)) {
@@ -502,6 +518,7 @@ export function parseTaskExecution(
       inputArtifactIds,
       expectedOutputs,
       ...(browserResearch ? { browserResearch } : {}),
+      ...(record.allowOptionalAttachments === true ? { allowOptionalAttachments: true } : {}),
       ...workspaceLimits
     }
   }
@@ -612,6 +629,7 @@ export function parseProposedExecution(
     ...(record.maxActionsPerRun !== undefined
       ? { maxActionsPerRun: record.maxActionsPerRun as number }
       : {}),
+    ...(record.allowOptionalAttachments === true ? { allowOptionalAttachments: true } : {}),
     skillIds: [...host.skillIds],
     inputArtifactIds: [...(record.inputArtifactIds as string[])],
     expectedOutputs,

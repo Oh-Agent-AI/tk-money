@@ -1,5 +1,10 @@
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
+import {
+  MAX_OPTIONAL_ATTACHMENT_FILES,
+  MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
+  OPTIONAL_ATTACHMENT_KINDS
+} from '../../shared/execution'
 import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
@@ -32,8 +37,36 @@ function requiresStructuredDelivery(task: Task): boolean {
     execution.expectedOutputs.some((output) => output.required && output.kind === 'structured_data')
 }
 
-function hasMultipleGenericOutputs(task: Task): boolean {
-  return task.execution?.executorId === 'generic_agent' && task.execution.expectedOutputs.length > 1
+interface DeliveryAssetMetadata {
+  outputKey?: string
+  outputKind?: string
+  optionalAttachment?: boolean
+}
+
+function deliveryMetadata(asset: Asset): DeliveryAssetMetadata {
+  try {
+    const parsed = JSON.parse(asset.metadataJson || '{}')
+    return parsed && typeof parsed === 'object' ? parsed as DeliveryAssetMetadata : {}
+  } catch {
+    return {}
+  }
+}
+
+function hasOptionalAttachmentDelivery(store: AdeStore, task: Task): boolean {
+  const execution = task.execution
+  if (execution?.executorId !== 'generic_agent' || execution.allowOptionalAttachments !== true) return false
+  const target = task.targetArtifactId ? store.getAsset(task.targetArtifactId) : null
+  const run = target?.runId ? store.getAgentRun(target.runId) : null
+  if (!run || run.taskId !== task.id) return false
+  const runArtifactIds = new Set(run.artifactIds)
+  return getLinkedAssetsRaw(store, task.id, task.targetArtifactId).some((asset) =>
+    runArtifactIds.has(asset.id) && deliveryMetadata(asset).optionalAttachment === true
+  )
+}
+
+function hasMultipleGenericOutputs(store: AdeStore, task: Task): boolean {
+  return task.execution?.executorId === 'generic_agent' &&
+    (task.execution.expectedOutputs.length > 1 || hasOptionalAttachmentDelivery(store, task))
 }
 
 function requiresImageDelivery(task: Task): boolean {
@@ -42,12 +75,12 @@ function requiresImageDelivery(task: Task): boolean {
 }
 
 export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
-  return hasMultipleGenericOutputs(task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task) || requiresImageDelivery(task)
+  return hasMultipleGenericOutputs(store, task) || requiresContentPackage(store, task) || requiresStructuredDelivery(task) || requiresImageDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
-  if (hasMultipleGenericOutputs(task)) {
+  if (hasMultipleGenericOutputs(store, task)) {
     const target = linked.find((asset) => asset.id === task.targetArtifactId && asset.taskId === task.id)
     const run = target?.runId ? store.getAgentRun(target.runId) : null
     if (!target || !run || run.taskId !== task.id || run.status !== 'succeeded' || !run.artifactIds.includes(target.id)) {
@@ -55,16 +88,45 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
     }
     const outputSpecs = new Map(task.execution!.expectedOutputs.map((output) => [output.key, output]))
     const delivery = new Map<string, Asset>()
+    const deliveredKeys = new Set<string>()
+    let attachmentCount = 0
+    let attachmentTotalBytes = 0
     for (const artifactId of run.artifactIds) {
       const asset = linked.find((candidate) => candidate.id === artifactId)
-      const metadata = asset ? JSON.parse(asset.metadataJson) as { outputKey?: string } : null
+      const metadata = asset ? deliveryMetadata(asset) : null
       const key = metadata?.outputKey
       const expected = key ? outputSpecs.get(key) : null
       if (!asset || asset.runId !== run.id || asset.taskId !== task.id ||
-          !key || !expected || expected.kind !== asset.kind || delivery.has(key)) {
+          !key || deliveredKeys.has(key.toLowerCase()) || delivery.has(key)) {
         throw new Error('无法验收：产物清单中的文件缺失、重复或不符合交付类型')
       }
+      if (expected) {
+        if (expected.kind !== asset.kind) {
+          throw new Error('无法验收：产物清单中的文件缺失、重复或不符合交付类型')
+        }
+      } else {
+        if (task.execution?.allowOptionalAttachments !== true || metadata?.optionalAttachment !== true ||
+            task.execution.expectedOutputs.some((output) => output.key.toLowerCase() === key.toLowerCase()) ||
+            !(OPTIONAL_ATTACHMENT_KINDS as readonly string[]).includes(asset.kind) ||
+            metadata.outputKind !== asset.kind) {
+          throw new Error('无法验收：产物清单中的文件缺失、重复或不符合交付类型')
+        }
+        attachmentCount += 1
+        let size: number
+        try {
+          size = statSync(asset.filePath).size
+        } catch {
+          throw new Error('无法验收：可选附件文件缺失或不可读')
+        }
+        if (size <= 0) throw new Error('无法验收：可选附件文件为空')
+        attachmentTotalBytes += size
+        if (attachmentCount > MAX_OPTIONAL_ATTACHMENT_FILES ||
+            attachmentTotalBytes > MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES) {
+          throw new Error('无法验收：可选附件超出数量或总字节上限')
+        }
+      }
       delivery.set(key, asset)
+      deliveredKeys.add(key.toLowerCase())
     }
     for (const [key, spec] of outputSpecs) {
       if (spec.required && !delivery.has(key)) throw new Error(`无法验收：缺少必需产物 ${key}`)

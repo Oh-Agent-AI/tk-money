@@ -17,7 +17,7 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import { AGENT_ROLES, type AgentRole, type OutputSpec, type RuntimeProviderId, type ToolSpec } from '../../shared/contracts'
+import { AGENT_ROLES, type AgentRole, type OutputKind, type OutputSpec, type RuntimeProviderId, type ToolSpec } from '../../shared/contracts'
 import { BROWSER_TOOL_NAMES, type BrowserToolName } from '../../shared/browser-harness'
 import {
   outputKeyRejectionReason,
@@ -82,6 +82,8 @@ export interface WorkspaceDraft {
   sha256: string
   size: number
   version: number
+  kind?: OutputKind
+  optionalAttachment?: boolean
 }
 
 export interface WorkspaceToolBudget {
@@ -105,6 +107,15 @@ export interface WorkspaceToolContext {
   readRanges: Map<string, WorkspaceInputReadRange[]>
   budget: WorkspaceToolBudget
   readInputChunk: (artifactId: string, offset?: number, maxBytes?: number) => InputChunk
+  /** Async reader for independent read-only batches; absent means only sync reads are available. */
+  readInputChunkAsync?: (artifactId: string, offset?: number, maxBytes?: number) => Promise<InputChunk>
+  optionalAttachments?: WorkspaceOptionalAttachmentPolicy
+}
+
+export interface WorkspaceOptionalAttachmentPolicy {
+  maxFiles: number
+  maxTotalBytes: number
+  allowedKinds: readonly OutputKind[]
 }
 
 export type WorkspaceToolResult =
@@ -151,7 +162,8 @@ const READ_INPUT_SCHEMA = z.object({
 
 const WRITE_DELIVERY_SCHEMA = z.object({
   key: z.string().min(1).max(256),
-  body: z.string()
+  body: z.string(),
+  kind: z.string().min(1).max(64).optional()
 }).strict()
 
 const READ_DELIVERY_SCHEMA = z.object({
@@ -256,7 +268,9 @@ export function cleanupWorkspaceStagingDir(stagingDir: string, runWorkDir: strin
 function writeDraftExclusive(
   ctx: WorkspaceToolContext,
   key: string,
-  body: string
+  body: string,
+  kind?: OutputKind,
+  optionalAttachment = false
 ): { draft: WorkspaceDraft; previousPath: string | null } {
   const realRoot = safeRoot(ctx.stagingDir)
   const tempName = `draft-${randomBytes(16).toString('hex')}.tmp`
@@ -295,7 +309,15 @@ function writeDraftExclusive(
     }
     const previous = ctx.drafts.get(key)
     const version = (previous?.version ?? 0) + 1
-    const draft = { key, path: realTemp, sha256: digest, size: bytes.length, version }
+    const draft: WorkspaceDraft = {
+      key,
+      path: realTemp,
+      sha256: digest,
+      size: bytes.length,
+      version,
+      ...(kind ? { kind } : {}),
+      ...(optionalAttachment ? { optionalAttachment: true } : {})
+    }
     ctx.drafts.set(key, draft)
     return { draft, previousPath: previous?.path ?? null }
   } catch (error) {
@@ -449,7 +471,7 @@ const AGENT_READ_INPUT: WorkspaceToolDefinition = {
 
 const AGENT_WRITE_DELIVERY: WorkspaceToolDefinition = {
   id: 'agent_write_delivery',
-  description: 'Stage or replace the complete text body for a declared output key. Replaces the previous draft for that key only.',
+  description: 'Stage or replace the complete text body for a declared output key. With allowOptionalAttachments, a bounded optional text/table attachment may use an undeclared key and an allowed kind. Replaces the previous draft for that key only.',
   risk: 'write',
   allowedRoles: [...AGENT_ROLES],
   inputSchema: WRITE_DELIVERY_SCHEMA,
@@ -461,25 +483,90 @@ const AGENT_WRITE_DELIVERY: WorkspaceToolDefinition = {
     if (formatError) {
       throw new WorkspaceToolRecoverableError('INVALID_OUTPUT_KEY', formatError, { key: input.key })
     }
-    if (!ctx.outputs.some((output) => output.key === input.key && output.kind !== 'image')) {
-      throw new WorkspaceToolRecoverableError(
-        'UNKNOWN_OUTPUT_KEY',
-        `交付键「${input.key}」未在当前任务执行契约中声明`,
-        { key: input.key }
-      )
-    }
     const body = input.body.trim()
+    const bodyBytes = Buffer.byteLength(body, 'utf8')
+    const declared = ctx.outputs.find((output) => output.key === input.key)
+    let kind: OutputKind
+    let optionalAttachment = false
+    if (declared) {
+      if (declared.kind === 'image') {
+        throw new WorkspaceToolRecoverableError(
+          'UNKNOWN_OUTPUT_KEY',
+          `交付键「${input.key}」未在当前任务执行契约中声明`,
+          { key: input.key }
+        )
+      }
+      if (input.kind !== undefined && input.kind !== declared.kind) {
+        throw new WorkspaceToolRecoverableError(
+          'OUTPUT_KIND_MISMATCH',
+          `交付键「${input.key}」声明的类型是 ${declared.kind}，不能按 ${input.kind} 写入`,
+          { key: input.key }
+        )
+      }
+      kind = declared.kind
+    } else {
+      const policy = ctx.optionalAttachments
+      if (!policy) {
+        throw new WorkspaceToolRecoverableError(
+          'UNKNOWN_OUTPUT_KEY',
+          `交付键「${input.key}」未在当前任务执行契约中声明`,
+          { key: input.key }
+        )
+      }
+      if (ctx.outputs.some((output) => output.key.toLowerCase() === input.key.toLowerCase())) {
+        throw new WorkspaceToolRecoverableError(
+          'ATTACHMENT_KEY_CONFLICT',
+          `可选附件键「${input.key}」与已声明交付键冲突`,
+          { key: input.key }
+        )
+      }
+      kind = (input.kind ?? 'document') as OutputKind
+      if (!policy.allowedKinds.includes(kind)) {
+        throw new WorkspaceToolRecoverableError(
+          'ATTACHMENT_KIND_NOT_ALLOWED',
+          `可选附件类型 ${kind} 不在允许的类型白名单（${policy.allowedKinds.join('/')}）中`,
+          { key: input.key, kind }
+        )
+      }
+      const extras = [...ctx.drafts.values()].filter((draft) => draft.optionalAttachment === true)
+      if (extras.some((draft) => draft.key !== input.key && draft.key.toLowerCase() === input.key.toLowerCase())) {
+        throw new WorkspaceToolRecoverableError(
+          'ATTACHMENT_KEY_CONFLICT',
+          `可选附件键「${input.key}」与已登记附件冲突（文件名大小写不敏感）`,
+          { key: input.key }
+        )
+      }
+      const replacing = extras.some((draft) => draft.key === input.key)
+      if (!replacing && extras.length >= policy.maxFiles) {
+        throw new WorkspaceToolRecoverableError(
+          'ATTACHMENT_LIMIT_EXCEEDED',
+          `可选附件最多 ${policy.maxFiles} 个，当前已登记 ${extras.length} 个`,
+          { key: input.key, maxFiles: policy.maxFiles }
+        )
+      }
+      const otherBytes = extras
+        .filter((draft) => draft.key !== input.key)
+        .reduce((sum, draft) => sum + draft.size, 0)
+      if (otherBytes + bodyBytes > policy.maxTotalBytes) {
+        throw new WorkspaceToolRecoverableError(
+          'ATTACHMENT_TOTAL_BYTES_EXCEEDED',
+          `可选附件合计不得超过 ${policy.maxTotalBytes} 字节，本次写入后将为 ${otherBytes + bodyBytes} 字节`,
+          { key: input.key, maxTotalBytes: policy.maxTotalBytes }
+        )
+      }
+      optionalAttachment = true
+    }
     if (!body) {
       throw new WorkspaceToolRecoverableError('EMPTY_DELIVERY_BODY', '交付正文不能为空', { key: input.key })
     }
-    if (Buffer.byteLength(body, 'utf8') > WORKSPACE_MAX_DRAFT_BYTES) {
+    if (bodyBytes > WORKSPACE_MAX_DRAFT_BYTES) {
       throw new WorkspaceToolRecoverableError(
         'OUTPUT_TOO_LARGE',
         `交付正文超过单文件 ${WORKSPACE_MAX_DRAFT_BYTES} 字节上限`,
         { key: input.key }
       )
     }
-    const { draft, previousPath } = writeDraftExclusive(ctx, input.key, body)
+    const { draft, previousPath } = writeDraftExclusive(ctx, input.key, body, kind, optionalAttachment)
     if (previousPath && previousPath !== draft.path) {
       try {
         unlinkSync(previousPath)
@@ -710,6 +797,88 @@ export function executeWorkspaceTool(
     }
   }
   return tool.execute(parsed.data, ctx)
+}
+
+export interface WorkspaceInputReadReservation {
+  artifactId: string
+  offset: number
+  maxBytes: number
+  reservedBytes: number
+}
+
+/**
+ * Atomically reserve the read budget for one input read before any concurrent
+ * batch starts. The reservation is taken in action order; later reservations
+ * only see the leftover budget.
+ */
+export function reserveWorkspaceInputRead(
+  rawInput: unknown,
+  ctx: WorkspaceToolContext
+): WorkspaceInputReadReservation {
+  const parsed = READ_INPUT_SCHEMA.safeParse(rawInput)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    throw new WorkspaceToolRecoverableError(
+      'INVALID_TOOL_INPUT',
+      `agent_read_input 输入格式错误：${issue ? `${issue.path.join('.') || 'input'}: ${issue.message}` : parsed.error.message}`,
+      { issues: parsed.error.issues }
+    )
+  }
+  const input = parsed.data
+  assertSafeArtifactId(input.artifactId)
+  if (!ctx.inputs.some((item) => item.id === input.artifactId)) {
+    throw new WorkspaceToolRecoverableError(
+      INPUT_ERROR_CODES.notAccepted,
+      `输入产物 ${input.artifactId} 未在本任务已验收输入清单中`,
+      { artifactId: input.artifactId }
+    )
+  }
+  const remainingBudget = ctx.budget.maxInputReadBytes - ctx.budget.inputReadBytes
+  if (remainingBudget <= 0) {
+    throw new WorkspaceToolRecoverableError(
+      INPUT_ERROR_CODES.readBudgetExceeded,
+      '本次 Run 的输入读取字节预算已耗尽，请缩小读取范围或基于已读内容完成交付',
+      { remainingReadBytes: 0 }
+    )
+  }
+  const maxBytes = Math.min(
+    input.maxBytes ?? DEFAULT_INPUT_CHUNK_BYTES,
+    MAX_INPUT_CHUNK_BYTES,
+    remainingBudget
+  )
+  ctx.budget.inputReadBytes += maxBytes
+  return {
+    artifactId: input.artifactId,
+    offset: input.offset ?? 0,
+    maxBytes,
+    reservedBytes: maxBytes
+  }
+}
+
+export function releaseWorkspaceInputReadReservation(
+  ctx: WorkspaceToolContext,
+  reservation: WorkspaceInputReadReservation
+): void {
+  ctx.budget.inputReadBytes = Math.max(0, ctx.budget.inputReadBytes - reservation.reservedBytes)
+}
+
+export function completeWorkspaceInputReadReservation(
+  ctx: WorkspaceToolContext,
+  reservation: WorkspaceInputReadReservation,
+  chunk: InputChunk
+): void {
+  ctx.budget.inputReadBytes = Math.max(
+    0,
+    ctx.budget.inputReadBytes - Math.max(0, reservation.reservedBytes - chunk.size)
+  )
+  const ranges = ctx.readRanges.get(chunk.artifactId) ?? []
+  ranges.push({
+    offset: chunk.offset,
+    size: chunk.size,
+    sha256: chunk.sha256,
+    chunkSha256: chunk.chunkSha256
+  })
+  ctx.readRanges.set(chunk.artifactId, ranges)
 }
 
 export function workspaceToolInputFromAction(

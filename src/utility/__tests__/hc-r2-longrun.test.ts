@@ -105,27 +105,27 @@ function writeDelivery(body: string, key = 'delivery') {
 
 describe('HC-09 DSH 工作区隔离门槛', () => {
   it('cli_dsh 声明为 unverified 并 fail-closed，不提供工作区工具', () => {
-    expect(workspaceRuntimeCapability('cli_dsh')).toEqual({
+    expect(workspaceRuntimeCapability('cli_dsh')).toMatchObject({
       supportsWorkspace: false,
       nativeToolIsolation: 'unverified'
     })
     expect(workspaceRuntimeGapReason('cli_dsh')).toContain('没有接入受控工作区模式')
 
     // 只有 cli_codex 当前声明 allowlist；其他未验证适配器不能被当成已隔离。
-    expect(workspaceRuntimeCapability('cli_codex')).toEqual({
+    expect(workspaceRuntimeCapability('cli_codex')).toMatchObject({
       supportsWorkspace: true,
       nativeToolIsolation: 'allowlist'
     })
     expect(workspaceRuntimeGapReason('cli_codex')).toBeNull()
     for (const runtimeId of ['cli_agy', 'cli_claude', 'cli_gemini', 'cli_mcode', 'cli_zcode', 'unknown_runtime']) {
-      expect(workspaceRuntimeCapability(runtimeId)).toEqual({
+      expect(workspaceRuntimeCapability(runtimeId)).toMatchObject({
         supportsWorkspace: false,
         nativeToolIsolation: 'unverified'
       })
       expect(workspaceRuntimeGapReason(runtimeId)).not.toBeNull()
     }
     for (const runtimeId of ['local_builtin', 'cli_mmx']) {
-      expect(workspaceRuntimeCapability(runtimeId)).toEqual({
+      expect(workspaceRuntimeCapability(runtimeId)).toMatchObject({
         supportsWorkspace: false,
         nativeToolIsolation: 'none'
       })

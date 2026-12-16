@@ -59,6 +59,8 @@ export interface WorkspaceTaskAuthorization {
   readonly outputKeys: readonly string[]
   readonly inputArtifactIds: readonly string[]
   readonly operations: readonly WorkspaceTaskOperation[]
+  /** Contract flag: bounded text-like optional attachments may use undeclared output keys. */
+  readonly allowOptionalAttachments: boolean
   readonly limits: WorkspaceTaskLimits
   readonly browserGrant: WorkspaceBrowserGrantReference | null
   /** Audit label only — never consulted for admission. */
@@ -79,6 +81,7 @@ export interface WorkspaceTaskAuthorizationInput {
     | 'expectedOutputs'
     | 'inputArtifactIds'
     | 'browserResearch'
+    | 'allowOptionalAttachments'
     | 'maxToolTurns'
     | 'maxActionsPerTurn'
     | 'maxActionsPerRun'
@@ -210,6 +213,7 @@ export function authorizeWorkspaceTask(input: WorkspaceTaskAuthorizationInput): 
       outputKeys: input.outputs.map((output) => output.key),
       inputArtifactIds: [...execution.inputArtifactIds],
       operations,
+      allowOptionalAttachments: execution.allowOptionalAttachments === true,
       limits,
       browserGrant,
       roleLabel: input.roleLabel ?? null
@@ -251,7 +255,9 @@ export function workspaceTaskAuthorizationDenial(
     return `任务授权未包含操作 ${check.toolId}`
   }
   if (check.outputKey && !authorization.outputKeys.includes(check.outputKey)) {
-    return `交付键 ${check.outputKey} 未在当前任务授权中声明`
+    const optionalAttachmentAccess = authorization.allowOptionalAttachments === true &&
+      (check.toolId === 'agent_write_delivery' || check.toolId === 'agent_read_delivery')
+    if (!optionalAttachmentAccess) return `交付键 ${check.outputKey} 未在当前任务授权中声明`
   }
   if (check.artifactId && !authorization.inputArtifactIds.includes(check.artifactId)) {
     return `输入产物 ${check.artifactId} 未在当前任务授权中声明`

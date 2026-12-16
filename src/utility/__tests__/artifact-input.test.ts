@@ -262,7 +262,7 @@ describe('accepted artifact and artifact input handoff', () => {
     }
   })
 
-  it('preflights inference limits but allows workspace chunked reads of a >64 KiB document', () => {
+  it('preflights inference limits but allows workspace chunked reads of a >64 KiB document', async () => {
     const { store, project } = setup()
     try {
       const importedIds: string[] = []
@@ -321,6 +321,11 @@ describe('accepted artifact and artifact input handoff', () => {
       expect(third.eof).toBe(true)
       expect(third.content).toHaveLength(20_848)
       expect(() => loaded.readChunk(large.id, 70_001, 10)).toThrow(/超出/)
+      const asyncFirst = await loaded.readChunkAsync(large.id, 0, 16_384)
+      expect(asyncFirst).toEqual(first)
+      const asyncTail = await loaded.readChunkAsync(large.id, third.offset, 50_000)
+      expect(asyncTail).toEqual(third)
+      await expect(loaded.readChunkAsync(large.id, 70_001, 10)).rejects.toThrow(/超出/)
 
       const ranges: WorkspaceInputReadRange[] = [
         { offset: first.offset, size: first.size, sha256: first.sha256, chunkSha256: first.chunkSha256 },
@@ -337,6 +342,7 @@ describe('accepted artifact and artifact input handoff', () => {
       writeFileSync(large.filePath, `${largeContent}tampered`, 'utf-8')
       expect(() => loaded.assertCurrent()).toThrow(/在运行期间发生变化/)
       expect(() => loaded.readChunk(large.id, 0, 10)).toThrow(/在运行期间发生变化/)
+      await expect(loaded.readChunkAsync(large.id, 0, 10)).rejects.toThrow(/在运行期间发生变化/)
     } finally {
       store.close()
     }

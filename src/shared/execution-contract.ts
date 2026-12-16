@@ -95,6 +95,8 @@ export interface TaskExecution {
   maxToolTurns?: number
   maxActionsPerTurn?: number
   maxActionsPerRun?: number
+  /** Workspace-only: allow bounded, optional text/table attachments beyond declared output keys. */
+  allowOptionalAttachments?: boolean
   skillIds: string[]
   inputArtifactIds: string[]
   expectedOutputs: OutputSpec[]
@@ -162,6 +164,7 @@ export const PROPOSED_EXECUTION_SHAPE: ContractObjectShape = {
     'maxToolTurns',
     'maxActionsPerTurn',
     'maxActionsPerRun',
+    'allowOptionalAttachments',
     'skillIds',
     'browserResearch'
   ],
@@ -175,6 +178,7 @@ export const PROPOSED_EXECUTION_SHAPE: ContractObjectShape = {
     maxToolTurns: { kind: 'integer', min: MIN_MAX_TOOL_TURNS, max: MAX_MAX_TOOL_TURNS },
     maxActionsPerTurn: { kind: 'integer', min: 1, max: MAX_ACTIONS_PER_TURN },
     maxActionsPerRun: { kind: 'integer', min: 1, max: MAX_TOOL_ACTIONS },
+    allowOptionalAttachments: { kind: 'boolean' },
     skillIds: { kind: 'string_array', nullable: true },
     inputArtifactIds: { kind: 'string_array' },
     expectedOutputs: { kind: 'object_array', shape: OUTPUT_SPEC_SHAPE },

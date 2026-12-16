@@ -3,8 +3,14 @@ import { constants, copyFileSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
-import type { Asset, OutputSpec, Task, TaskExecution } from '../../shared/contracts'
-import { readExecutionLimits, workspaceRuntimeGapReason } from '../../shared/execution'
+import type { Asset, OutputKind, OutputSpec, Task, TaskExecution } from '../../shared/contracts'
+import {
+  MAX_OPTIONAL_ATTACHMENT_FILES,
+  MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
+  OPTIONAL_ATTACHMENT_KINDS,
+  readExecutionLimits,
+  workspaceRuntimeGapReason
+} from '../../shared/execution'
 import {
   authorizeWorkspaceTask,
   workspaceTaskAuthorizationDenial,
@@ -21,20 +27,25 @@ import {
 } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
 import type {
+  InputChunk,
   loadArtifactInputs,
   WorkspaceInputReadRange
 } from './artifact-input'
 import {
   cleanupWorkspaceStagingDir,
   createWorkspaceStagingDir,
+  completeWorkspaceInputReadReservation,
   executeWorkspaceTool,
   getWorkspaceToolDefinition,
+  releaseWorkspaceInputReadReservation,
+  reserveWorkspaceInputRead,
   resolveWorkspaceTools,
   workspaceToolInputFromAction,
   WorkspaceBudgetExhaustedError,
   WorkspaceToolRecoverableError,
   WorkspaceToolViolationError,
   type WorkspaceDraft,
+  type WorkspaceInputReadReservation,
   type WorkspaceToolContext
 } from './workspace-tools'
 import { captureLocalVideoFrame, computeFileSha256 } from '../media/ffprobe-ffmpeg'
@@ -60,13 +71,42 @@ interface CapturedFrame {
   sourceSha256: string
   seconds: number
 }
-export type WorkspaceDelivery = { key: string; body: string } | { key: string; frame: CapturedFrame }
+export type WorkspaceDelivery =
+  | { key: string; body: string; kind?: OutputKind }
+  | { key: string; frame: CapturedFrame }
 
-const MAX_RECOVERABLE_REJECTIONS = 2
+/** A single error category may consume two recoverable rejections before the run stops. */
+export const MAX_RECOVERABLE_REJECTIONS_PER_CATEGORY = 2
+/** Independent categories do not share one small bucket, but the whole run still has a hard cap. */
+export const MAX_TOTAL_RECOVERABLE_REJECTIONS = 6
 const MAX_ACTION_STRING = 256
 const MAX_HISTORY_ACTIONS = 12
 
+/**
+ * Group recoverable failures by the kind of correction they require. Repeated
+ * failures in one category exhaust that category; unrelated categories keep
+ * their own counters. Unknown codes stay isolated instead of sharing a bucket.
+ */
+function recoverableCategory(code: string): string {
+  if (
+    code === 'INVALID_ACTION_RESPONSE' || code === 'INVALID_ACTION_ORDER' ||
+    code === 'INVALID_FINISH_ACTION' || code === 'INVALID_TOOL_ACTION'
+  ) return 'response_format'
+  if (code === 'INVALID_TOOL_INPUT' || code === 'INVALID_FRAME_INPUT') return 'tool_input'
+  if (
+    code === 'UNKNOWN_OUTPUT_KEY' || code === 'INVALID_OUTPUT_KEY' ||
+    code === 'EMPTY_DELIVERY_BODY' || code === 'MISSING_OUTPUTS' ||
+    code === 'OUTPUT_TOO_LARGE' || code === 'DELIVERY_NOT_FOUND' ||
+    code === 'BINARY_OUTPUT' || code === 'OUTPUT_KIND_MISMATCH' ||
+    code.startsWith('ATTACHMENT_')
+  ) return 'delivery_validation'
+  if (code.startsWith('INPUT_')) return 'artifact_input'
+  if (code.startsWith('BROWSER_')) return 'browser'
+  return code
+}
+
 const actionSchema = z.object({
+  actionId: z.string().min(1).max(128).nullable().optional(),
   action: z.enum(['tool', 'finish']),
   toolId: z.string().max(128).nullable().optional(),
   key: z.string().max(256).nullable().optional(),
@@ -85,6 +125,7 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
     additionalProperties: false,
     required: ['action'],
     properties: {
+      actionId: { type: ['string', 'null'] },
       action: { type: 'string', enum: ['tool', 'finish'] },
       toolId: { type: ['string', 'null'] },
       key: { type: ['string', 'null'] },
@@ -97,6 +138,7 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
           artifactId: { type: 'string' },
           key: { type: 'string' },
           body: { type: 'string' },
+          kind: { type: 'string' },
           seconds: { type: 'number', minimum: 0 },
           offset: { type: 'integer' },
           maxBytes: { type: 'integer' },
@@ -164,6 +206,7 @@ function truncateText(text: string, max = 500): string {
 
 function actionSummary(action: WorkspaceAction, index: number): Record<string, unknown> {
   const base: Record<string, unknown> = { index, action: action.action }
+  if (action.actionId != null) base.actionId = action.actionId
   if (action.toolId != null) base.toolId = action.toolId
   if (action.action === 'finish') {
     base.summary = action.summary ? truncateText(action.summary, 300) : null
@@ -196,6 +239,14 @@ function stripLargePayload(receipt: ActionReceipt): ActionReceipt {
   const { content: _content, ...rest } = receipt
   if (typeof rest.message === 'string') rest.message = truncateText(rest.message, 300)
   return rest
+}
+
+function tagReceipt(
+  receipt: ActionReceipt,
+  action: WorkspaceAction,
+  actionIndex: number
+): ActionReceipt {
+  return { ...receipt, actionId: action.actionId ?? null, actionIndex }
 }
 
 function buildToolPrompt(tools: ReturnType<typeof resolveWorkspaceTools>): string {
@@ -293,6 +344,13 @@ export async function runWorkspaceAgent(input: {
     deliveryReadBytes: 0,
     maxDeliveryReadBytes: 1024 * 1024
   }
+  const optionalAttachmentPolicy = execution.allowOptionalAttachments === true
+    ? {
+        maxFiles: MAX_OPTIONAL_ATTACHMENT_FILES,
+        maxTotalBytes: MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
+        allowedKinds: [...OPTIONAL_ATTACHMENT_KINDS] as OutputKind[]
+      }
+    : undefined
   const context: WorkspaceToolContext = {
     turn: 0,
     outputs,
@@ -305,10 +363,15 @@ export async function runWorkspaceAgent(input: {
     drafts,
     readRanges,
     budget,
-    readInputChunk: artifactInputs.readChunk
+    readInputChunk: artifactInputs.readChunk,
+    readInputChunkAsync: artifactInputs.readChunkAsync,
+    ...(optionalAttachmentPolicy ? { optionalAttachments: optionalAttachmentPolicy } : {})
   }
   const failures: TurnRecord[] = []
-  let recoverableRejections = 0
+  const recoverableRejectionsByCategory: Record<string, number> = {}
+  let totalRecoverableRejections = 0
+  const evidenceReadSignatures = new Set<string>()
+  let progressEvents = 0
   let toolCallsUsed = 0
   let modelUsed: string | null = null
   let preserveDrafts = false
@@ -364,6 +427,14 @@ export async function runWorkspaceAgent(input: {
       readBytes: ranges.reduce((sum, range) => sum + range.size, 0)
     }))
 
+  const recoverableSummary = (): string => {
+    const categories = Object.entries(recoverableRejectionsByCategory)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([category, count]) => `${category}:${count}`)
+      .join(', ')
+    return `总计 ${totalRecoverableRejections}/${MAX_TOTAL_RECOVERABLE_REJECTIONS}；按类别 ${categories || '无'}（每类上限 ${MAX_RECOVERABLE_REJECTIONS_PER_CATEGORY}）`
+  }
+
   const recoverable = (
     receipt: ActionReceipt,
     turn: number,
@@ -371,25 +442,268 @@ export async function runWorkspaceAgent(input: {
     key: string | null,
     metadata: Record<string, unknown> = {}
   ): void => {
-    if (recoverableRejections >= MAX_RECOVERABLE_REJECTIONS) {
+    const code = String(receipt.code ?? 'UNKNOWN_RECOVERABLE_ERROR')
+    const category = recoverableCategory(code)
+    const categoryRejections = recoverableRejectionsByCategory[category] ?? 0
+    const categoryExhausted = categoryRejections >= MAX_RECOVERABLE_REJECTIONS_PER_CATEGORY
+    const totalExhausted = totalRecoverableRejections >= MAX_TOTAL_RECOVERABLE_REJECTIONS
+    if (categoryExhausted || totalExhausted) {
+      const limit = categoryExhausted
+        ? `错误类别 ${category} 已用尽每类 ${MAX_RECOVERABLE_REJECTIONS_PER_CATEGORY} 次可恢复拒绝`
+        : `本 Run 已用尽总计 ${MAX_TOTAL_RECOVERABLE_REJECTIONS} 次可恢复拒绝`
       const error = new Error(
-        `WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED：本 Run 已用尽 ${MAX_RECOVERABLE_REJECTIONS} 次可恢复拒绝，最后一次错误：${String(receipt.message ?? receipt.code ?? 'unknown')}`
+        `WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED：${limit}（${recoverableSummary()}），最后一次错误：${String(receipt.message ?? receipt.code ?? 'unknown')}`
       )
       record(toolId, key, turn, false, error.message, {
-        ...metadata, code: receipt.code, recoverableExhausted: true
+        ...metadata,
+        code,
+        category,
+        recoverableExhausted: true,
+        exhaustedBy: categoryExhausted ? 'category' : 'run_total',
+        categoryRejections,
+        totalRecoverableRejections
       })
       throw error
     }
-    recoverableRejections += 1
+    recoverableRejectionsByCategory[category] = categoryRejections + 1
+    totalRecoverableRejections += 1
     if (toolId) record(toolId, key, turn, false, String(receipt.message ?? receipt.code), {
-      ...metadata, code: receipt.code, recoverable: true
+      ...metadata,
+      code,
+      category,
+      recoverable: true,
+      categoryRejections: categoryRejections + 1,
+      totalRecoverableRejections
     })
+  }
+
+  const noteProgress = (kind: 'new_evidence' | 'delivery_check', detail: Record<string, unknown>): void => {
+    for (const category of Object.keys(recoverableRejectionsByCategory)) {
+      delete recoverableRejectionsByCategory[category]
+    }
+    progressEvents += 1
+    store.recordActivity({
+      projectId: task.projectId,
+      taskId: task.id,
+      actor: task.agentRole,
+      action: 'runtime.workspace_progress',
+      eventType: 'workspace_progress',
+      decision: 'allowed',
+      reason: kind === 'new_evidence' ? '取得新的有效输入证据' : '交付检查通过',
+      metadata: { runId, turn: context.turn, kind, ...detail }
+    })
+  }
+
+  const noteEvidenceProgress = (
+    artifactId: string,
+    offset: number,
+    size: number,
+    chunkSha256: string
+  ): void => {
+    const signature = `${artifactId}:${offset}:${size}:${chunkSha256}`
+    if (evidenceReadSignatures.has(signature)) return
+    evidenceReadSignatures.add(signature)
+    noteProgress('new_evidence', { artifactId, offset, size, chunkSha256 })
+  }
+
+  const noteDeliveryProgress = (key: string, sha256: string, previousSha256: string | undefined): void => {
+    if (previousSha256 === sha256) return
+    noteProgress('delivery_check', { key, sha256 })
+  }
+
+  /**
+   * Run one contiguous run of independent agent_read_input actions concurrently.
+   * Action/scalar budgets are reserved in action order before any read starts.
+   * Only pure input reads enter this function; everything else stays ordered.
+   */
+  const runParallelInputReadBatch = async (
+    turn: number,
+    turnReceipts: ActionReceipt[],
+    actions: WorkspaceAction[],
+    startIndex: number,
+    endIndex: number
+  ): Promise<void> => {
+    const batchSize = endIndex - startIndex + 1
+    toolCallsUsed += batchSize
+    const inputBudgetBeforeBatch = budget.inputReadBytes
+    const prepared: Array<{
+      action: WorkspaceAction
+      actionIndex: number
+      rawKeyForAudit: string | null
+      reservation?: WorkspaceInputReadReservation
+      preflightError?: unknown
+    }> = []
+    for (let actionIndex = startIndex; actionIndex <= endIndex; actionIndex++) {
+      const action = actions[actionIndex]
+      const toolId = 'agent_read_input'
+      const rawKeyForAudit = action.key ?? (
+        action.input && typeof action.input.artifactId === 'string' ? action.input.artifactId : null
+      )
+      try {
+        const definition = getWorkspaceToolDefinition(toolId)
+        if (!definition) {
+          throw new WorkspaceToolViolationError(
+            'WORKSPACE_TOOL_NOT_REGISTERED',
+            `未注册的宿主工具：${toolId}`
+          )
+        }
+        if (!allowedToolIds.has(toolId)) {
+          throw new WorkspaceToolViolationError(
+            'WORKSPACE_TOOL_NOT_AUTHORIZED',
+            `当前任务授权未包含工具 ${toolId}（角色 ${task.agentRole} 仅作审计标签）`
+          )
+        }
+        const authorizationDenial = workspaceTaskAuthorizationDenial(authorization, {
+          projectId: task.projectId,
+          taskId: task.id,
+          runId,
+          toolId
+        })
+        if (authorizationDenial) {
+          throw new WorkspaceToolViolationError(
+            'WORKSPACE_TOOL_NOT_AUTHORIZED',
+            `任务级授权拒绝工具 ${toolId}：${authorizationDenial}`
+          )
+        }
+        const decision = guardrails.check({
+          projectId: task.projectId,
+          taskId: task.id,
+          accountTrackId: task.accountTrackId,
+          skuId: task.skuId,
+          agentRole: task.agentRole,
+          toolName: toolId,
+          estimatedCostUsd: 0
+        }, authorization)
+        if (!decision.allowed) {
+          throw new WorkspaceToolViolationError(
+            'WORKSPACE_TOOL_GUARDRAIL_BLOCKED',
+            decision.reason
+          )
+        }
+        const rawInput = workspaceToolInputFromAction(toolId, action)
+        if (action.input == null && action.key == null) {
+          throw new WorkspaceToolRecoverableError('INVALID_TOOL_INPUT', `${toolId} 缺少输入`)
+        }
+        // Reserve byte budget atomically, in action order, before launching any read.
+        const reservation = reserveWorkspaceInputRead(rawInput, context)
+        prepared.push({ action, actionIndex, rawKeyForAudit, reservation })
+      } catch (error) {
+        if (error instanceof WorkspaceToolViolationError) {
+          record(toolId, rawKeyForAudit, turn, false, error.message, {
+            code: error.code, actionIndex, actionId: action.actionId ?? null
+          })
+          throw error
+        }
+        if (error instanceof WorkspaceToolRecoverableError) {
+          prepared.push({ action, actionIndex, rawKeyForAudit, preflightError: error })
+          continue
+        }
+        throw error
+      }
+    }
+    if (request.signal?.aborted) {
+      for (const entry of prepared) {
+        if (entry.reservation) releaseWorkspaceInputReadReservation(context, entry.reservation)
+      }
+      throw createAbortError('Workspace run cancelled')
+    }
+    type PreparedRead = (typeof prepared)[number]
+    type PreparedReadResult =
+      | { entry: PreparedRead; chunk: InputChunk }
+      | { entry: PreparedRead; error: unknown }
+    const results: PreparedReadResult[] = await Promise.all(prepared.map(async (entry): Promise<PreparedReadResult> => {
+      if (!entry.reservation) return { entry, error: entry.preflightError }
+      try {
+        const chunk = await artifactInputs.readChunkAsync(
+          entry.reservation.artifactId,
+          entry.reservation.offset,
+          entry.reservation.maxBytes
+        )
+        return { entry, chunk }
+      } catch (error) {
+        return { entry, error }
+      }
+    }))
+    if (request.signal?.aborted) {
+      for (const { entry } of results) {
+        if (entry.reservation) releaseWorkspaceInputReadReservation(context, entry.reservation)
+      }
+      throw createAbortError('Workspace run cancelled')
+    }
+    let readBytesSettled = inputBudgetBeforeBatch
+    for (const result of results) {
+      const { action, actionIndex, rawKeyForAudit, reservation } = result.entry
+      const toolId = 'agent_read_input'
+      if ('chunk' in result) {
+        const chunk = result.chunk
+        completeWorkspaceInputReadReservation(context, reservation!, chunk)
+        readBytesSettled += chunk.size
+        const receipt: ActionReceipt = {
+          type: 'input_chunk',
+          toolId,
+          artifactId: chunk.artifactId,
+          offset: chunk.offset,
+          size: chunk.size,
+          nextOffset: chunk.nextOffset,
+          totalBytes: chunk.totalBytes,
+          eof: chunk.eof,
+          sha256: chunk.sha256,
+          chunkSha256: chunk.chunkSha256,
+          remainingReadBytes: Math.max(0, budget.maxInputReadBytes - readBytesSettled),
+          content: chunk.content
+        }
+        turnReceipts.push(tagReceipt(receipt, action, actionIndex))
+        record(toolId, chunk.artifactId, turn, true, '宿主已并行执行独立输入读取', {
+          actionIndex,
+          actionId: action.actionId ?? null,
+          offset: chunk.offset,
+          size: chunk.size,
+          sha256: chunk.sha256,
+          chunkSha256: chunk.chunkSha256,
+          parallelReadBatch: true,
+          batchSize
+        })
+        publishTrace()
+        noteEvidenceProgress(chunk.artifactId, chunk.offset, chunk.size, chunk.chunkSha256)
+        continue
+      }
+      if (reservation) releaseWorkspaceInputReadReservation(context, reservation)
+      const error = result.error
+      if (error instanceof WorkspaceToolRecoverableError ||
+          (error instanceof ArtifactInputError && error.recoverable)) {
+        const code = error instanceof WorkspaceToolRecoverableError ? error.code : error.code
+        const receipt: ActionReceipt = {
+          type: 'error',
+          toolId,
+          key: rawKeyForAudit,
+          code,
+          message: error.message,
+          recoverable: true
+        }
+        turnReceipts.push(tagReceipt(receipt, action, actionIndex))
+        recoverable(receipt, turn, toolId, rawKeyForAudit, {
+          code, actionIndex, actionId: action.actionId ?? null, parallelReadBatch: true
+        })
+        continue
+      }
+      if (error instanceof ArtifactInputError) {
+        const violation = new WorkspaceToolViolationError(error.code, error.message)
+        record(toolId, rawKeyForAudit, turn, false, violation.message, {
+          code: violation.code, actionIndex, actionId: action.actionId ?? null
+        })
+        throw violation
+      }
+      record(toolId, rawKeyForAudit, turn, false, asErrorMessage(error), {
+        actionIndex, actionId: action.actionId ?? null
+      })
+      throw error
+    }
   }
 
   const basePrompt = [
     request.prompt,
     '【受控工作区协议】',
-    `每轮只返回一个 JSON 对象：{"actions":[...]}，本轮 1..${limits.maxActionsPerTurn} 个动作；宿主按顺序校验并执行。finish 必须是最后一个动作，且不占工具预算。`,
+    `每轮只返回一个 JSON 对象：{"actions":[...]}，本轮 1..${limits.maxActionsPerTurn} 个动作；宿主按顺序校验并按依赖执行，只有互不依赖的输入读取会并行，其余动作保序。finish 必须是最后一个动作，且不占工具预算。`,
     '动作格式：{"action":"tool","toolId":"...","input":{...}}；完成动作：{"action":"finish","summary":"非空完成说明"}。',
     '旧版单动作格式仍然兼容，但推荐批量 actions。',
     '可用工具（仅以下宿主工具会执行，任何原生 CLI 工具都未授权）：',
@@ -406,6 +720,9 @@ export async function runWorkspaceAgent(input: {
     'agent_read_input 输入 {"artifactId":"...", "offset":0, "maxBytes":16384}；只按返回的字节范围读取，必须结合 eof/nextOffset 判断是否读完。',
     'agent_write_delivery 输入 {"key":"...", "body":"完整正文"}；写入或替换草稿；修改前可用 agent_read_delivery 分块读回当前草稿。',
     '交付键必须已在执行契约中声明；禁止 schema/output/stage/turn-*/.host 和 Windows 保留名。不得伪造哈希或尝试路径逃逸。',
+    ...(optionalAttachmentPolicy ? [
+      `可选附件（执行契约 allowOptionalAttachments=true）：agent_write_delivery 可用未声明的 key 登记最多 ${optionalAttachmentPolicy.maxFiles} 个可选附件，合计不超过 ${optionalAttachmentPolicy.maxTotalBytes} 字节，kind 仅允许 ${optionalAttachmentPolicy.allowedKinds.join('/')}（省略时按 document）；structured_data 附件正文同样使用结构化 JSON。附件不是必需项，不会自动发布，也不会作为可执行文件运行。`
+    ] : []),
     `输入索引（仅元数据，正文未进入 prompt，必须用 agent_read_input 分块读取；输入读取总预算 ${budget.maxInputReadBytes} 字节）：${JSON.stringify(artifactInputs.references)}`,
     `交付要求：${JSON.stringify(outputs)}`
   ].join('\n')
@@ -421,7 +738,7 @@ export async function runWorkspaceAgent(input: {
       const previous = failures[failures.length - 1]
       const older = failures.slice(Math.max(0, failures.length - 4), -1)
       const stateLines = [
-        `当前轮次：${turn}/${limits.maxToolTurns}；剩余工具动作预算：${Math.max(0, limits.maxActionsPerRun - toolCallsUsed)}/${limits.maxActionsPerRun}；可恢复拒绝：${recoverableRejections}/${MAX_RECOVERABLE_REJECTIONS}`,
+        `当前轮次：${turn}/${limits.maxToolTurns}；剩余工具动作预算：${Math.max(0, limits.maxActionsPerRun - toolCallsUsed)}/${limits.maxActionsPerRun}；可恢复拒绝：${recoverableSummary()}`,
         `当前草稿摘要（仅 key+size+sha256+version；正文需用 agent_read_delivery 分块读回）：${JSON.stringify(draftSummary())}`,
         `输入已读范围摘要（read，不含正文）：${JSON.stringify(readSummary())}`
       ]
@@ -470,12 +787,7 @@ export async function runWorkspaceAgent(input: {
           const recordForPrompt: TurnRecord = { turn, actions: [], receipts: [receipt] }
           failures.push(recordForPrompt)
           recordProtocol(turn, 'INVALID_ACTION_RESPONSE', receipt.message as string)
-          if (recoverableRejections >= MAX_RECOVERABLE_REJECTIONS) {
-            throw new Error(
-              `WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED：本 Run 已用尽 ${MAX_RECOVERABLE_REJECTIONS} 次可恢复拒绝`
-            )
-          }
-          recoverableRejections += 1
+          recoverable(receipt, turn, null, null)
           continue
         }
         if (error instanceof WorkspaceToolIsolationError) {
@@ -497,12 +809,7 @@ export async function runWorkspaceAgent(input: {
         }
         failures.push({ turn, actions: [], receipts: [receipt] })
         recordProtocol(turn, 'INVALID_ACTION_RESPONSE', receipt.message as string)
-        if (recoverableRejections >= MAX_RECOVERABLE_REJECTIONS) {
-          throw new Error(
-            `WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED：本 Run 已用尽 ${MAX_RECOVERABLE_REJECTIONS} 次可恢复拒绝`
-          )
-        }
-        recoverableRejections += 1
+        recoverable(receipt, turn, null, null)
         continue
       }
       const actions: WorkspaceAction[] = 'actions' in parsedResponse.data
@@ -532,6 +839,23 @@ export async function runWorkspaceAgent(input: {
         const action = actions[actionIndex]
         if (request.signal?.aborted) throw createAbortError('Workspace run cancelled')
 
+        const isReadAction = action.action === 'tool' &&
+          action.toolId?.trim() === 'agent_read_input' && action.summary == null
+        if (isReadAction && typeof artifactInputs.readChunkAsync === 'function') {
+          let readEnd = actionIndex
+          while (readEnd + 1 < actions.length) {
+            const next = actions[readEnd + 1]
+            if (!(next.action === 'tool' && next.toolId?.trim() === 'agent_read_input' && next.summary == null)) break
+            readEnd += 1
+          }
+          const readCount = readEnd - actionIndex + 1
+          if (readCount > 1 && toolCallsUsed + readCount <= limits.maxActionsPerRun) {
+            await runParallelInputReadBatch(turn, turnReceipts, actions, actionIndex, readEnd)
+            actionIndex = readEnd
+            continue
+          }
+        }
+
         if (action.action === 'finish') {
           if (
             action.toolId != null || action.key != null || action.body != null || action.input != null ||
@@ -544,7 +868,7 @@ export async function runWorkspaceAgent(input: {
               message: 'finish 只允许提交非空 summary，其他字段必须留空',
               recoverable: true
             }
-            turnReceipts.push(receipt)
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
             recordProtocol(turn, 'INVALID_FINISH_ACTION', receipt.message as string)
             recoverable(receipt, turn, null, null)
             continue
@@ -559,7 +883,7 @@ export async function runWorkspaceAgent(input: {
               missingOutputs: missing,
               recoverable: true
             }
-            turnReceipts.push(receipt)
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
             recordProtocol(turn, 'MISSING_OUTPUTS', receipt.message as string, { missingOutputs: missing })
             recoverable(receipt, turn, null, null, { missingOutputs: missing })
             continue
@@ -581,7 +905,11 @@ export async function runWorkspaceAgent(input: {
               assertVideoCurrent(videoById.get(frame.artifactId)!)
               deliveries.push({ key, frame })
             } else {
-              deliveries.push({ key, body: bytes.toString('utf8') })
+              deliveries.push({
+                key,
+                body: bytes.toString('utf8'),
+                ...(draft.kind ? { kind: draft.kind } : {})
+              })
             }
           }
           turnFinished = { summary: action.summary }
@@ -599,7 +927,9 @@ export async function runWorkspaceAgent(input: {
             `WORKSPACE_BUDGET_EXHAUSTED：达到 ${limits.maxActionsPerRun} 个工具动作预算，交付未完成`,
             { turn, toolCallsUsed, drafts: draftSummary(), requiredOutputs: requiredOutputs.filter((key) => !drafts.has(key)) }
           )
-          record(toolId || null, rawKeyForAudit, turn, false, error.message, { code: error.code })
+          record(toolId || null, rawKeyForAudit, turn, false, error.message, {
+            code: error.code, actionIndex, actionId: action.actionId ?? null
+          })
           throw error
         }
         toolCallsUsed += 1
@@ -686,8 +1016,8 @@ export async function runWorkspaceAgent(input: {
               ? envelope.result as Record<string, unknown>
               : {})
             const receipt: ActionReceipt = { type: 'browser_receipt', toolId, ...payload }
-            turnReceipts.push(receipt)
-            const meta: Record<string, unknown> = { actionIndex }
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
+            const meta: Record<string, unknown> = { actionIndex, actionId: action.actionId ?? null }
             const receiptValue = payload.receipt as Record<string, unknown> | undefined
             const snapshotValue = payload.snapshot as Record<string, unknown> | undefined
             if (receiptValue) {
@@ -742,15 +1072,25 @@ export async function runWorkspaceAgent(input: {
             await captureLocalVideoFrame(source, seconds, path, captureSignal)
             const sha256 = await computeFileSha256(path)
             const size = statSync(path).size
-            const version = (drafts.get(key)?.version ?? 0) + 1
+            const previousDraft = drafts.get(key)
+            const version = (previousDraft?.version ?? 0) + 1
             drafts.set(key, { key, path, sha256, size, version })
             frames.set(key, { filePath: path, sha256, artifactId, artifactVersion: asset.versionNo, sourceSha256, seconds })
-            turnReceipts.push({ type: 'delivery_written', toolId, key, size, sha256, version, status: 'staged' })
+            turnReceipts.push(tagReceipt(
+              { type: 'delivery_written', toolId, key, size, sha256, version, status: 'staged' },
+              action,
+              actionIndex
+            ))
             record(toolId, key, turn, true, '宿主已从登记视频取帧', {
-              actionIndex, artifactId, sourceSha256, seconds, sha256, size, version
+              actionIndex, actionId: action.actionId ?? null, artifactId, sourceSha256, seconds, sha256, size, version
             })
+            noteDeliveryProgress(key, sha256, previousDraft?.sha256)
             continue
           }
+          const previousDeliverySha = toolId === 'agent_write_delivery' &&
+            rawInput && typeof rawInput === 'object' && typeof (rawInput as { key?: unknown }).key === 'string'
+            ? drafts.get((rawInput as { key: string }).key)?.sha256
+            : undefined
           const result = executeWorkspaceTool(definition!, rawInput, context)
           if (result.type === 'input_chunk') {
             const receipt: ActionReceipt = {
@@ -767,15 +1107,22 @@ export async function runWorkspaceAgent(input: {
               remainingReadBytes: result.remainingReadBytes,
               content: result.chunk.content
             }
-            turnReceipts.push(receipt)
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
             record(toolId, result.chunk.artifactId, turn, true, '宿主已执行任务范围内的工具调用', {
               actionIndex,
+              actionId: action.actionId ?? null,
               offset: result.chunk.offset,
               size: result.chunk.size,
               sha256: result.chunk.sha256,
               chunkSha256: result.chunk.chunkSha256
             })
             publishTrace()
+            noteEvidenceProgress(
+              result.chunk.artifactId,
+              result.chunk.offset,
+              result.chunk.size,
+              result.chunk.chunkSha256
+            )
           } else if (result.type === 'delivery_written') {
             const receipt: ActionReceipt = {
               type: 'delivery_written',
@@ -786,10 +1133,12 @@ export async function runWorkspaceAgent(input: {
               version: result.version,
               status: 'staged'
             }
-            turnReceipts.push(receipt)
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
             record(toolId, result.key, turn, true, '宿主已执行任务范围内的工具调用', {
-              actionIndex, size: result.size, sha256: result.sha256, version: result.version
+              actionIndex, actionId: action.actionId ?? null,
+              size: result.size, sha256: result.sha256, version: result.version
             })
+            noteDeliveryProgress(result.key, result.sha256, previousDeliverySha)
           } else {
             const receipt: ActionReceipt = {
               type: 'delivery_chunk',
@@ -805,15 +1154,17 @@ export async function runWorkspaceAgent(input: {
               remainingReadBytes: result.remainingReadBytes,
               content: result.content
             }
-            turnReceipts.push(receipt)
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
             record(toolId, result.key, turn, true, '宿主已执行任务范围内的工具调用', {
-              actionIndex, offset: result.offset, size: result.size,
+              actionIndex, actionId: action.actionId ?? null, offset: result.offset, size: result.size,
               sha256: result.sha256, chunkSha256: result.chunkSha256
             })
           }
         } catch (error) {
           if (error instanceof WorkspaceToolViolationError) {
-            record(toolId || null, rawKeyForAudit, turn, false, error.message, { code: error.code, actionIndex })
+            record(toolId || null, rawKeyForAudit, turn, false, error.message, {
+              code: error.code, actionIndex, actionId: action.actionId ?? null
+            })
             throw error
           }
           if (error instanceof WorkspaceToolRecoverableError ||
@@ -827,20 +1178,28 @@ export async function runWorkspaceAgent(input: {
               message: error.message,
               recoverable: true
             }
-            turnReceipts.push(receipt)
-            recoverable(receipt, turn, toolId || null, rawKeyForAudit, { code, actionIndex })
+            turnReceipts.push(tagReceipt(receipt, action, actionIndex))
+            recoverable(receipt, turn, toolId || null, rawKeyForAudit, {
+              code, actionIndex, actionId: action.actionId ?? null
+            })
             continue
           }
           if (error instanceof WorkspaceBudgetExhaustedError) {
-            record(toolId || null, rawKeyForAudit, turn, false, error.message, { code: error.code, actionIndex })
+            record(toolId || null, rawKeyForAudit, turn, false, error.message, {
+              code: error.code, actionIndex, actionId: action.actionId ?? null
+            })
             throw error
           }
           if (error instanceof ArtifactInputError) {
             const violation = new WorkspaceToolViolationError(error.code, error.message)
-            record(toolId || null, rawKeyForAudit, turn, false, violation.message, { code: violation.code, actionIndex })
+            record(toolId || null, rawKeyForAudit, turn, false, violation.message, {
+              code: violation.code, actionIndex, actionId: action.actionId ?? null
+            })
             throw violation
           }
-          record(toolId || null, rawKeyForAudit, turn, false, asErrorMessage(error), { actionIndex })
+          record(toolId || null, rawKeyForAudit, turn, false, asErrorMessage(error), {
+            actionIndex, actionId: action.actionId ?? null
+          })
           throw error
         }
       }
@@ -858,7 +1217,9 @@ export async function runWorkspaceAgent(input: {
           maxActionsPerRun: limits.maxActionsPerRun,
           missingOutputs: requiredOutputs.filter((key) => !drafts.has(key)),
           drafts: draftSummary(),
-          recoverableRejections
+          recoverableRejections: totalRecoverableRejections,
+          recoverableRejectionsByCategory: { ...recoverableRejectionsByCategory },
+          progressEvents
         }
       )
     }

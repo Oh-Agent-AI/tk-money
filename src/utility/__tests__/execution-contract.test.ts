@@ -29,8 +29,10 @@ import {
 } from '../../shared/execution-contract'
 import {
   canAutoExecute,
+  classifyExecution,
   nonAutomaticReason,
   parseProposedExecution,
+  parseTaskExecution,
   videoExecution
 } from '../../shared/execution'
 import { proposedExecutionZod } from '../contract-zod'
@@ -205,6 +207,36 @@ describe('INT-12 执行契约同源生成', () => {
     expect(text).not.toContain('runtimeBindingId')
     expect(text).not.toContain('skillIds')
     expect(text).toContain('maxToolTurns?: integer(1..32)')
+  })
+
+  it('允许受控工作区以可选布尔字段开启有界附件，并拒绝纯推理模式开启', () => {
+    const schema = contractJsonSchema(PROPOSED_EXECUTION_SHAPE)
+    expect(schema.required).not.toContain('allowOptionalAttachments')
+    const properties = schema.properties as Record<string, Record<string, unknown>>
+    expect(properties.allowOptionalAttachments).toEqual({ type: 'boolean' })
+    expect(contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)).toContain('allowOptionalAttachments?: boolean')
+
+    const proposed = {
+      mode: 'agent', executorId: 'generic_agent', runtimeMode: 'workspace', allowOptionalAttachments: true,
+      inputArtifactIds: [],
+      expectedOutputs: [{ key: 'report', kind: 'document', required: true, acceptanceCriteria: [] }]
+    }
+    expect(proposedExecutionZod().safeParse(proposed).success).toBe(true)
+    expect(proposedExecutionZod().safeParse({ ...proposed, allowOptionalAttachments: 'yes' }).success).toBe(false)
+    const parsed = parseProposedExecution(proposed, { skillIds: [] })
+    expect('execution' in parsed && parsed.execution.allowOptionalAttachments).toBe(true)
+    const stored = parseTaskExecution(proposed)
+    expect('execution' in stored && stored.execution.allowOptionalAttachments).toBe(true)
+
+    const inference = parseProposedExecution({ ...proposed, runtimeMode: 'inference' }, { skillIds: [] })
+    expect('execution' in inference).toBe(true)
+    if ('execution' in inference) {
+      const dispatch = classifyExecution({
+        execution: inference.execution, executionContractError: null, agentRole: 'coordinator'
+      })
+      expect(dispatch.kind).toBe('blocked')
+      if (dispatch.kind === 'blocked') expect(dispatch.reason).toContain('可选附件仅支持受控工作区')
+    }
   })
 
   it('Coordinator 交给运行时的输出 Schema 里的 execution 就是生成的那一份', async () => {

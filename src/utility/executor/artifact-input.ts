@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
+import { open as openAsync } from 'node:fs/promises'
 import { MAX_VIDEO_ASSEMBLY_INPUTS, VIDEO_ASSEMBLY_INPUT_KINDS } from '../../shared/execution'
 import type { Asset, PromptReferenceTrace, Task, TaskExecution } from '../../shared/contracts'
 import { parseContentPackage } from '../acceptance/content-package'
@@ -474,6 +475,7 @@ export function loadArtifactInputs(
   inputs: InputArtifactDescriptor[]
   references: WorkspacePromptReferenceTrace[]
   readChunk: (artifactId: string, offset?: number, maxBytes?: number) => InputChunk
+  readChunkAsync: (artifactId: string, offset?: number, maxBytes?: number) => Promise<InputChunk>
   assertCurrent: () => void
 } {
   const preflight = preflightArtifactInputs(
@@ -747,12 +749,184 @@ export function loadArtifactInputs(
     }
   }
 
+  const readChunkAsync = async (
+    artifactId: string,
+    offset = 0,
+    maxBytes = DEFAULT_INPUT_CHUNK_BYTES
+  ): Promise<InputChunk> => {
+    const descriptor = descriptorById.get(artifactId)
+    if (!descriptor) {
+      throw new ArtifactInputError(
+        INPUT_ERROR_CODES.notAccepted,
+        `输入产物 ${artifactId} 不在本任务已验收输入清单中`,
+        { artifactId, recoverable: true }
+      )
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.readInvalid, 'offset 必须是非负安全整数', {
+        artifactId,
+        recoverable: true
+      })
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.readInvalid, 'maxBytes 必须是正整数', {
+        artifactId,
+        recoverable: true
+      })
+    }
+    const appliedMaxBytes = Math.min(maxBytes, MAX_INPUT_CHUNK_BYTES)
+    const asset = inspectCurrent(artifactId)
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined
+    try {
+      try {
+        handle = await openAsync(
+          asset.filePath,
+          constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+        )
+      } catch (error) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.fileUnreadable,
+          `输入产物 ${asset.id} 的文件缺失或不可读`,
+          { artifactId: asset.id, cause: error }
+        )
+      }
+      const stat = await handle.stat()
+      if (!stat.isFile()) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.fileUnreadable,
+          `输入产物 ${asset.id} 的文件缺失或不可读`,
+          { artifactId: asset.id }
+        )
+      }
+      if (stat.size !== descriptor.byteLength) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在运行期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+      if (offset > stat.size) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.readOutOfRange,
+          `offset ${offset} 超出输入产物 ${artifactId} 的总字节数 ${stat.size}`,
+          { artifactId, recoverable: true }
+        )
+      }
+
+      // Verify the complete file on every read, not just the requested slice.
+      const fullHash = createHash('sha256')
+      const hashBuffer = Buffer.allocUnsafe(64 * 1024)
+      let hashPosition = 0
+      while (hashPosition < stat.size) {
+        const { bytesRead } = await handle.read(
+          hashBuffer,
+          0,
+          Math.min(hashBuffer.length, stat.size - hashPosition),
+          hashPosition
+        )
+        if (!bytesRead) break
+        fullHash.update(hashBuffer.subarray(0, bytesRead))
+        hashPosition += bytesRead
+      }
+      const actualFullSha = fullHash.digest('hex')
+      if (hashPosition !== stat.size || actualFullSha !== asset.sha256) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在运行期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+
+      const requested = Math.min(appliedMaxBytes, stat.size - offset)
+      const buffer = Buffer.alloc(requested)
+      let readTotal = 0
+      while (readTotal < requested) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          readTotal,
+          requested - readTotal,
+          offset + readTotal
+        )
+        if (!bytesRead) break
+        readTotal += bytesRead
+      }
+      if (readTotal !== requested) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在读取期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+      let bytes = buffer.subarray(0, readTotal)
+      let content = ''
+      let decoderError: unknown = null
+      const end = offset + readTotal
+      for (let trim = 0; trim <= Math.min(3, bytes.length); trim++) {
+        const candidate = bytes.subarray(0, bytes.length - trim)
+        try {
+          content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(candidate)
+          bytes = candidate
+          decoderError = null
+          break
+        } catch (error) {
+          decoderError = error
+          // Only trim incomplete UTF-8 code points at a non-EOF chunk boundary.
+          if (end >= stat.size) break
+        }
+      }
+      if (decoderError !== null || (bytes.length === 0 && requested > 0)) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.contentInvalid,
+          bytes.length === 0 && end < stat.size
+            ? `输入产物 ${artifactId} 的 maxBytes 太小，无法包含一个完整 UTF-8 字符`
+            : `输入产物 ${artifactId} 不是可读的 UTF-8 文本`,
+          { artifactId, cause: decoderError, recoverable: bytes.length === 0 && end < stat.size }
+        )
+      }
+      if (content.includes(String.fromCharCode(0))) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.contentInvalid,
+          `输入产物 ${artifactId} 不包含可用文本`,
+          { artifactId }
+        )
+      }
+      const after = await handle.stat()
+      if (after.size !== stat.size) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.changed,
+          `输入产物 ${artifactId} 在读取期间发生变化，请重新执行`,
+          { artifactId }
+        )
+      }
+      return {
+        artifactId,
+        offset,
+        size: bytes.length,
+        nextOffset: offset + bytes.length,
+        totalBytes: stat.size,
+        eof: offset + bytes.length >= stat.size,
+        content,
+        sha256: asset.sha256,
+        chunkSha256: createHash('sha256').update(bytes).digest('hex')
+      }
+    } finally {
+      if (handle) {
+        try {
+          await handle.close()
+        } catch {
+          // ignore close failure while translating the original error
+        }
+      }
+    }
+  }
+
   return {
     artifacts,
     videos: preflight.videos,
     inputs: descriptors,
     references,
     readChunk,
+    readChunkAsync,
     assertCurrent: () => {
       for (const video of preflight.videos) inspectCurrent(video.id)
       for (const descriptor of descriptors) {

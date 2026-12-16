@@ -1155,6 +1155,7 @@ export async function previewPlanWithRuntime(
     // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Manager 提示同源
     `execution 的形状（带 ? 的可省略；不写契约里没有的字段）：${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
     'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
+    '受控工作区任务可在 execution 设置 allowOptionalAttachments=true，允许 Worker 在必需主件之外登记有限的文本或表格可选附件（最多 3 个、合计 256 KiB，仅 text/document/structured_data）；附件不是必需交付，不会自动运行或发布，缺少必需主件仍失败。纯推理模式不可开启。',
     `只读浏览器研究（可选，任务级只读授权，不按角色白名单）：仅当用户需求明确给出要访问的公开来源 URL 时，可在 execution.browserResearch.allowedOrigins 填写这些来源的 http(s) origin（不得写内网/环回地址，不得扩大范围）。必须同时满足 generic_agent、runtimeMode=\"workspace\"、任务声明 browserResearch，并由宿主为本次 Run 签发只读 Grant；任何角色只要获得同等任务级只读授权都可使用，无授权/跨 origin 跳转/写操作都会拒绝。用户未明确给出来源时不要启用浏览器研究，也不要编造网址。可用只读浏览器工具：${JSON.stringify(browserResearchCapabilities())}`,
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）

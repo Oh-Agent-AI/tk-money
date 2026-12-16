@@ -11,6 +11,7 @@ import { runWorkflowLoop } from '../bot/workflow'
 import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
+import { buildGenericAgentPrompt } from '../executor/generic-agent'
 import { isRunActive } from '../runtime/run-controller'
 import { verifyPackageMedia } from '../media/ffprobe-ffmpeg'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -106,6 +107,180 @@ describe('CORE-03 explicit execution and generic agent', () => {
       expect(assets[0].runId).toBe(result.run.id)
       expect(readFileSync(assets[0].filePath, 'utf-8')).toContain('这是一篇介绍正文')
       expect(assets[0].sha256).toMatch(/^[a-f0-9]{64}$/)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('builds one output protocol per mode and keeps the shared permission denials', () => {
+    const task = {
+      title: '分析订单并写报告',
+      deliverable: '研究报告与订单 CSV',
+      description: '按订单明细统计，未知值留空，不要编造。',
+      acceptanceCriteria: [],
+      reviewFeedback: null
+    }
+    const report = { key: 'report', kind: 'document' as const, required: true, acceptanceCriteria: [] }
+    const orders = {
+      key: 'orders', kind: 'structured_data' as const, format: 'csv' as const,
+      required: true, acceptanceCriteria: []
+    }
+    const text = buildGenericAgentPrompt({
+      task, outputs: [report], workspace: false, acceptanceCriteria: [], project: null, referencesText: ''
+    })
+    expect(text).toContain('请只输出一个 JSON 对象，字段为 summary 和 body')
+    expect(text).toContain('"key":"report"')
+    expect(text).not.toContain('请只输出一个 JSON 对象，字段为 summary 和 deliveries')
+    expect(text).not.toContain('受控工作区协议')
+    expect(text).not.toContain('只交付文本或 Markdown 正文')
+    expect(text).toContain('不要发布到任何平台')
+    expect(text).toContain('不要花费广告预算')
+
+    const research = buildGenericAgentPrompt({
+      task, outputs: [report, orders], workspace: false, acceptanceCriteria: [], project: null, referencesText: ''
+    })
+    expect(research).toContain('请只输出一个 JSON 对象，字段为 summary 和 deliveries')
+    expect(research).toContain('"key":"report"')
+    expect(research).toContain('"key":"orders"')
+    expect(research).toContain('format=csv')
+    expect(research).toContain('scope（统计口径）')
+    expect(research).toContain('schemaVersion:1')
+    expect(research).not.toContain('只交付文本或 Markdown 正文')
+    expect(research).not.toContain('受控工作区协议')
+
+    const workspace = buildGenericAgentPrompt({
+      task, outputs: [report, orders], workspace: true, acceptanceCriteria: [], project: null, referencesText: ''
+    })
+    expect(workspace).toContain('【受控工作区协议】')
+    expect(workspace).toContain('agent_write_delivery')
+    expect(workspace).toContain('scope（统计口径）')
+    expect(workspace).not.toContain('请只输出一个 JSON 对象')
+    expect(workspace).not.toContain('只交付文本或 Markdown 正文')
+    expect(workspace).not.toContain('正文由宿主写入本次运行目录')
+    expect(workspace).toContain('不要发布到任何平台')
+  })
+
+  it('executes a research-plus-CSV inference task with the multi-delivery JSON protocol', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '订单研究', category: '软件' })
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_codex' })
+      const task = store.createTask({
+        projectId: project.id,
+        title: '分析订单研究并导出 CSV',
+        taskType: 'research',
+        agentRole: 'research',
+        execution: {
+          ...genericDocumentExecution([]),
+          expectedOutputs: [
+            { key: 'report', kind: 'document', required: true, acceptanceCriteria: ['说明统计口径'] },
+            { key: 'orders', kind: 'structured_data', format: 'csv', required: true, acceptanceCriteria: [] }
+          ]
+        }
+      })
+      let prompt = ''
+      const result = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async (req) => {
+          prompt = req.prompt
+          return {
+            data: req.zodSchema.parse({
+              summary: '完成订单分析',
+              deliveries: [
+                { key: 'report', body: '# 订单研究\n统计口径：全部订单，未知值留空。' },
+                {
+                  key: 'orders',
+                  body: JSON.stringify({
+                    schemaVersion: 1,
+                    source: '订单明细输入',
+                    scope: '全部有效订单',
+                    rows: [{ orderId: 'A-1', amount: 12.5 }, { orderId: 'A-2', amount: null }]
+                  })
+                }
+              ]
+            }),
+            rawOutput: '', modelUsed: 'fixture-research-model', durationMs: 1
+          }
+        }
+      })
+      expect(prompt).toContain('请只输出一个 JSON 对象，字段为 summary 和 deliveries')
+      expect(prompt).toContain('"key":"report"')
+      expect(prompt).toContain('"key":"orders"')
+      expect(prompt).toContain('scope（统计口径）')
+      expect(prompt).not.toContain('只交付文本或 Markdown 正文')
+      expect(prompt).not.toContain('【受控工作区协议】')
+      expect(result.run.status, result.run.errorMessage ?? undefined).toBe('succeeded')
+      const assets = store.listTaskArtifacts(task.id)
+      expect(assets.map(({ kind }) => kind).sort()).toEqual(['document', 'structured_data'])
+      const csv = assets.find(({ kind }) => kind === 'structured_data')!
+      expect(csv.filePath.endsWith('.csv')).toBe(true)
+      expect(readFileSync(csv.filePath, 'utf8')).toContain('"orderId","amount"')
+      expect(JSON.parse(csv.metadataJson)).toMatchObject({ structuredOutputFormat: 'csv' })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('gives a workspace tool task only the workspace action protocol, with inputs, scope and keys', async () => {
+    const { store, guardrails, dataDir } = setup()
+    try {
+      const project = store.createProject({ name: '订单工作区', category: '软件' })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      const task = store.createTask({
+        projectId: project.id,
+        title: '分析订单并写报告',
+        taskType: 'general',
+        agentRole: 'coordinator',
+        execution: {
+          ...genericDocumentExecution([]),
+          runtimeMode: 'workspace',
+          expectedOutputs: [
+            { key: 'report', kind: 'document', required: true, acceptanceCriteria: ['说明输入来源与统计口径'] },
+            { key: 'orders', kind: 'structured_data', format: 'csv', required: true, acceptanceCriteria: [] }
+          ]
+        }
+      })
+      let prompt = ''
+      const result = await runTaskExecutor({
+        store, guardrails, dataDir, taskId: task.id,
+        cliRunnerOverride: async (req) => {
+          prompt = req.prompt
+          return {
+            data: req.zodSchema.parse({
+              actions: [
+                { action: 'tool', toolId: 'agent_write_delivery', input: { key: 'report', body: '# 报告\n来源与口径见下。' } },
+                {
+                  action: 'tool', toolId: 'agent_write_delivery',
+                  input: {
+                    key: 'orders',
+                    body: JSON.stringify({
+                      schemaVersion: 1,
+                      source: '订单明细输入',
+                      scope: '全部有效订单',
+                      rows: [{ amount: 12.5 }]
+                    })
+                  }
+                },
+                { action: 'finish', summary: '报告与表格已完成' }
+              ]
+            }),
+            rawOutput: '', modelUsed: 'fixture-workspace-model', durationMs: 1
+          }
+        }
+      })
+      expect(prompt).toContain('【受控工作区协议】')
+      expect(prompt).toContain('"actions":[...]')
+      expect(prompt).toContain('agent_write_delivery')
+      expect(prompt).toContain('agent_read_input')
+      expect(prompt).toContain('"key":"report"')
+      expect(prompt).toContain('"key":"orders"')
+      expect(prompt).toContain('scope（统计口径）')
+      expect(prompt).not.toContain('请只输出一个 JSON 对象')
+      expect(prompt).not.toContain('只交付文本或 Markdown 正文')
+      expect(prompt).not.toContain('正文由宿主写入本次运行目录')
+      expect(prompt).toContain('不要发布到任何平台')
+      expect(prompt).toContain('不要花费广告预算')
+      expect(result.run.status, result.run.errorMessage ?? undefined).toBe('succeeded')
     } finally {
       store.close()
     }
