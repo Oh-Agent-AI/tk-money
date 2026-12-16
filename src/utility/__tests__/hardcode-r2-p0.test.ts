@@ -269,7 +269,8 @@ describe('HC-02 耗时数字与普通单词不触发认证失败', () => {
       '模型调用失败：request timed out after 403 ms',
       'request timed out after 403ms',
       'waited 401 milliseconds before timeout',
-      'author lookup unavailable'
+      'author lookup unavailable',
+      'authority metadata missing'
     ]
     for (const reason of retryableReasons) {
       expect(outcomeForReason(reason), reason).toMatchObject({ kind: 'retryable' })
@@ -287,8 +288,13 @@ describe('HC-02 耗时数字与普通单词不触发认证失败', () => {
       '登录已失效',
       '认证失败',
       'auth failed',
+      'Authentication Fails',
+      'OAuth token expired',
+      'invalid api key',
       'login required',
-      'Unauthorized'
+      'Unauthorized',
+      'status_code=403',
+      '{"status":401}'
     ]
     for (const reason of manualReasons) {
       expect(outcomeForReason(reason), reason).toMatchObject({ kind: 'manual' })

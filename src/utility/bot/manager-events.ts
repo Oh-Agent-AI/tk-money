@@ -94,10 +94,10 @@ const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
  *   `request timed out after 401 ms` 这类耗时不能触发认证失败。
  */
 const AUTH_FAILURE_TEXT_PATTERN =
-  /登录|log[ -]?in\b|认证|鉴权|\bauth\b|credential|unauthori[sz]ed|unauthenticated|forbidden|(?:authentication|authorization)[\s_-]+(?:failed|failure|error|expired|required|denied|invalid)/i
+  /登录|log[ -]?in\b|认证|鉴权|\bauth(?:entication|orization|n|z)?\b|\boauth2?\b|credential|unauthori[sz]ed|unauthenticated|forbidden|(?:authentication|authorization)[\s_-]+(?:failed|failure|fails|error|expired|required|denied|invalid)|(?:invalid|expired|missing|bad|rejected|revoked)[\s_-]+(?:api[\s_-]?key|token|credentials?)|(?:api[\s_-]?key|token|credentials?)[\s_-]+(?:expired|invalid|missing|rejected|revoked)|(?:凭证|令牌|密钥)(?:失效|过期|无效|错误)/i
 
 const HTTP_AUTH_STATUS_PATTERNS: readonly RegExp[] = [
-  /(?:\bhttp(?:\/\d(?:\.\d+)?)?(?:\s+(?:error|status))?(?:\s*code)?|\b(?:status|response)(?:\s+status)?(?:\s*code)?|\berror(?:\s*code)?|\bapi\s+error|状态码|状态|错误码|返回码|响应码|响应|返回)\s*[:：=#-]?\s*["'“]?\s*(?:401|403)\b(?!\s*(?:ms|msec|milliseconds?|毫秒|sec(?:onds?)?|s\b|秒))/i,
+  /(?:\bhttp(?:\/\d(?:\.\d+)?)?(?:\s+(?:error|status))?(?:[\s_-]*code)?|\b(?:status|response)(?:\s+status)?(?:[\s_-]*code)?|\berror(?:[\s_-]*code)?|\bapi\s+error|状态码|状态|错误码|返回码|响应码|响应|返回)[\s"'“”:：=#-]*(?:401|403)\b(?!\s*(?:ms|msec|milliseconds?|毫秒|sec(?:onds?)?|s\b|秒))/i,
   /\b401\b[^\n]{0,24}\b(?:unauthori[sz]ed|unauthenticated)\b/i,
   /\b403\b[^\n]{0,24}\bforbidden\b/i,
   /\b(?:unauthori[sz]ed|unauthenticated)\b[^\n]{0,24}\b401\b/i,
