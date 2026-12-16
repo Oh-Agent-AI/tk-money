@@ -10,7 +10,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { IPC_CHANNELS } from '../../shared/ipc'
+import { createUtilityRuntime } from '../index'
 import type { BotMessage, RuntimeBinding, Task } from '../../shared/contracts'
 import {
   DEFAULT_MANAGER_TURN_BUDGET,
@@ -50,6 +52,8 @@ import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { runStructuredCli } from '../runtime/cli-runner'
+import { unregisteredCapabilityReason } from '../coordinator/plan-validation'
+import { cliFailureWasNotCharged } from '../bot/manager-cost-gate'
 import { getToolSpec } from '../tools/tool-registry'
 
 let tempDir: string
@@ -665,7 +669,7 @@ describe('INT-15 有界重试与人工阻塞', () => {
 })
 
 describe('INT-15 完成判定与部分完成', () => {
-  it('managerTurnOutcome：有结论即完成；报错按原因分类；预算耗尽且还有动作没执行才算可重试', () => {
+  it('managerTurnOutcome：仅完成的回合标记为完成，预算中断可重试', () => {
     const base = turnResult().result
     expect(managerTurnOutcome(base)).toEqual({ kind: 'completed' })
 
@@ -687,7 +691,7 @@ describe('INT-15 完成判定与部分完成', () => {
 
     // 被预算拦下的动作只要还有，就不算完成——哪怕模型随后收尾、没有留下续接说明
     const continuation = { reason: 'tool_actions' as const, conclusions: ['已应用 1 条管理动作：a-1'], openQuestions: [], nextSteps: [] }
-    expect(managerTurnOutcome({ ...base, continuation, complete: false, stopReason: 'tool_actions' })).toEqual({ kind: 'completed' })
+    expect(managerTurnOutcome({ ...base, continuation, complete: false, stopReason: 'tool_actions' }).kind).toBe('retryable')
     const cutShort = {
       ...base,
       continuation,
@@ -700,11 +704,11 @@ describe('INT-15 完成判定与部分完成', () => {
     }
     expect(managerTurnOutcome(cutShort)).toEqual({
       kind: 'retryable',
-      reason: '回合预算耗尽（tool_actions），还有 1 个动作未执行：a-2'
+      reason: '回合尚未完成（tool_actions），未执行的调用：a-2'
     })
     expect(managerTurnOutcome({ ...cutShort, continuation: null, complete: true, stopReason: null })).toEqual({
       kind: 'retryable',
-      reason: '回合预算耗尽，还有 1 个动作未执行：a-2'
+      reason: '回合尚未完成，未执行的调用：a-2'
     })
     // 已生效的动作、因其他原因被拒的动作都不算未完成
     expect(managerTurnOutcome({
@@ -728,6 +732,7 @@ describe('INT-15 完成判定与部分完成', () => {
         store,
         windowMs: 0,
         leaseMs: LEASE,
+        maxAttempts: 4,
         now: () => clock,
         runTurn: realTurn(
           store,
@@ -746,7 +751,7 @@ describe('INT-15 完成判定与部分完成', () => {
 
       const first = await dispatcher.drain(projectId, { nowMs: clock })
       expect(first).toMatchObject({ status: 'failed', failureKind: 'retryable' })
-      expect(first.error).toContain('还有 2 个动作未执行：review-y、review-z')
+      expect(first.error).toContain('未执行的调用：review-y、review-z')
       expect(receiptStatuses(first)).toEqual([
         ['review-x', 'applied'],
         ['review-y', 'rejected'],
@@ -759,7 +764,7 @@ describe('INT-15 完成判定与部分完成', () => {
       const secondStart = prompts.length
       const second = await dispatcher.drain(projectId, { nowMs: clock })
       expect(second).toMatchObject({ status: 'failed', failureKind: 'retryable' })
-      expect(second.error).toContain('还有 1 个动作未执行：review-z')
+      expect(second.error).toContain('未执行的调用：review-z')
       expect(prompts[secondStart]).toContain('【本批事件此前已经生效的动作】')
       expect(prompts[secondStart]).toContain('review-x（review_delivery')
       expect(prompts[secondStart]).not.toContain('review-y（review_delivery')
@@ -776,7 +781,7 @@ describe('INT-15 完成判定与部分完成', () => {
       clock = T0 + MINUTE + 5 * MINUTE
       const thirdStart = prompts.length
       const third = await dispatcher.drain(projectId, { nowMs: clock })
-      expect(third).toMatchObject({ status: 'processed', eventIds: ['partial'] })
+      expect(third).toMatchObject({ status: 'failed', failureKind: 'retryable' })
       expect(prompts[thirdStart]).toContain('review-x（review_delivery')
       expect(prompts[thirdStart]).toContain('review-y（review_delivery')
       expect(prompts[thirdStart]).not.toContain('review-z（review_delivery')
@@ -786,7 +791,11 @@ describe('INT-15 完成判定与部分完成', () => {
         ['review-z', 'applied']
       ])
       expect(taskStatuses()).toEqual(['done', 'done', 'done'])
-      expect(getManagerEvent(store, 'partial')).toMatchObject({ status: 'processed', attemptCount: 3 })
+      // 工具计数达到上限时模型还没读到最后的回执，下一回合只收尾。
+      clock += 15 * MINUTE
+      const final = await dispatcher.drain(projectId, { nowMs: clock })
+      expect(final).toMatchObject({ status: 'processed', eventIds: ['partial'] })
+      expect(getManagerEvent(store, 'partial')).toMatchObject({ status: 'processed', attemptCount: 4 })
       // 每个动作在账本里只有一条
       const ledger = store.db
         .prepare('SELECT action_id FROM manager_action_ledger WHERE project_id = ? ORDER BY action_id ASC')
@@ -932,4 +941,91 @@ describe('INT-15 CEO 请求与后台事件使用同一完成判定', () => {
       store.close()
     }
   })
+})
+
+
+it('accepts registered executor IDs', () => {
+  expect(unregisteredCapabilityReason('generic_agent')).toBeNull()
+})
+
+it('retains reservation on nonzero CLI exit with ambiguous diagnostics', () => {
+  const err = new Error('CLI runtime "cli_codex" exited with code 1: secondary tool is not installed or could not be resolved')
+  expect(cliFailureWasNotCharged(err)).toBe(false)
+})
+
+it('starts backoff when the failed call ends', async () => {
+  const { store, projectId, tasks } = setup()
+  try {
+    let clock = T0
+    const dispatcher = createManagerEventDispatcher({
+      store, windowMs: 0, now: () => clock,
+      runTurn: async () => {
+        clock += 90000
+        throw new Error('timeout')
+      }
+    })
+    enqueueManagerEvent(store, projectId, event({ eventId: 'flaky', type: 'task_failed', ref: tasks[0]!.id }))
+    await dispatcher.drain(projectId)
+    expect(getManagerEvent(store, 'flaky')?.nextAttemptAt).toBe(iso(clock + MINUTE))
+  } finally {
+    store.close()
+  }
+})
+
+it('retries an unfinished read after tool exhaustion', async () => {
+  const { store, projectId } = setup()
+  try {
+    const turn = realTurn(store, [{
+      reply: '检查中', actions: [],
+      reads: ['q1', 'q2'].map(callId => ({ callId, tool: 'get_project_state' as const, input: { includeText: false } }))
+    }], [], { ...DEFAULT_MANAGER_TURN_BUDGET, maxToolActions: 1 })
+    const { result } = await turn({ projectId, text: '查询状态', turnId: 'read-turn' })
+    expect(result.complete).toBe(false)
+    expect(result.readReceipts[1]?.code).toBe(MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
+    expect(managerTurnOutcome(result).kind).toBe('retryable')
+  } finally {
+    store.close()
+  }
+})
+
+
+it('exposes project-scoped Manager activation, fee authorization, and event recovery over IPC', async () => {
+  const runtime = createUtilityRuntime({ dataDir: tempDir, dbPath: ':memory:' })
+  const { store } = runtime
+  const rpc = (method: string, params: unknown) => runtime.handleRequest({ id: method, method, params })
+  try {
+    const projectId = store.listProjects()[0].id
+    const otherId = store.createProject({ name: '另一个项目', category: 'SaaS' }).id
+    const eventId = 'ipc-blocked'
+    enqueueManagerEvent(store, projectId, event({ eventId, type: 'ceo_request', ref: 'msg-1' }))
+    const claims = claimManagerEvents(store, projectId, [eventId], 'ipc-turn')
+    failManagerEvents(store, projectId, claims, { error: '授权缺失', manual: true })
+    expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED, { projectId }))
+      .toMatchObject({ ok: true, result: [{ eventId, lastError: '授权缺失' }] })
+    expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED, { projectId: otherId }))
+      .toMatchObject({ ok: true, result: [] })
+    expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY, { projectId, eventId }))
+      .toMatchObject({ ok: false })
+
+    expect(await rpc(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_CONFIRM, {
+      projectId, allowedRuntimeIds: ['cli_codex'], billingMode: 'free', extraSpendCapUsd: 0
+    })).toMatchObject({ ok: true, result: { status: 'active' } })
+    expect(await rpc(IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_REVOKE, { projectId }))
+      .toMatchObject({ ok: true, result: { status: 'revoked' } })
+    for (const id of [projectId, otherId]) {
+      expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET, { projectId: id, enabled: true }))
+        .toMatchObject({ ok: true, result: true })
+    }
+    expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY, { projectId: otherId, eventId }))
+      .toMatchObject({ ok: true, result: false })
+    expect(getManagerEvent(store, eventId)?.status).toBe('needs_manual')
+    expect(await rpc(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY, { projectId, eventId }))
+      .toMatchObject({ ok: true, result: true })
+    await vi.waitFor(() => {
+      expect(listManagerEventAttempts(store, eventId)).toHaveLength(2)
+      expect(getManagerEvent(store, eventId)?.status).toBe('needs_manual')
+    })
+  } finally {
+    store.close()
+  }
 })

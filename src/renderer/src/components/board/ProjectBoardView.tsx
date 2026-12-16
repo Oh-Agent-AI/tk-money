@@ -10,6 +10,8 @@ import {
   verdictBadge
 } from '@renderer/components/okr/okr-helpers'
 import { PROJECT_BOARD_TABS } from '@renderer/lib/workspace-views'
+import { ProjectManagerSettings } from './ProjectManagerSettings'
+import { useAdeStore } from '@renderer/store/useAdeStore'
 import { BoardView } from './BoardView'
 import { OkrPanel } from '../okr/OkrPanel'
 
@@ -22,6 +24,7 @@ const GOAL_BAR_KR_LIMIT = 6
  * 录入数据、评分和复盘仍在它自己的页签里。
  */
 export function ProjectBoardView() {
+  const projectId = useAdeStore((s) => s.selectedProjectId)
   const tab = useUiShellStore((s) => s.projectBoardTab)
   const setProjectBoardTab = useUiShellStore((s) => s.setProjectBoardTab)
   const overview = useOkrStore((s) => s.overview)
@@ -137,7 +140,9 @@ export function ProjectBoardView() {
       )}
 
       <div className="flex-1 min-h-0 flex flex-col">
-        {tab === 'board' ? <BoardView /> : <OkrPanel />}
+        {tab === 'board' && <BoardView />}
+        {tab === 'okr' && <OkrPanel />}
+        {tab === 'settings' && projectId && <ProjectManagerSettings key={projectId} projectId={projectId} />}
       </div>
     </div>
   )

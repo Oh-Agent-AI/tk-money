@@ -351,6 +351,12 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       const message = err instanceof Error ? err.message : String(err)
       // 宿主的确定性拒绝（例如费用门禁）带着自己的 Manager 错误码：原样使用，不归为「能力不可用」
       const hostCode = hostErrorCode(err)
+      if (hostCode === MANAGER_ERROR_CODES.BUDGET_EXHAUSTED) {
+        state.modelCalls -= 1
+        stopReason = 'cost'
+        stopDetail = message
+        break
+      }
       error = {
         code: hostCode ?? MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE,
         reason: (hostCode ? '调用被宿主拒绝：' : '模型调用失败：') + message

@@ -1,3 +1,4 @@
+import { StructuredCliNotStartedError } from '../runtime/cli-runner'
 /**
  * INT-16 Manager 费用门禁：每次对外部运行时的模型调用先过授权，再调用。
  * 用真实的 Manager 回合与真实记账（预占、凭证、对账），只把模型换成桩。
@@ -358,7 +359,7 @@ describe('INT-16 按量付费：先原子预占，再调用', () => {
       // 运行时没装上：请求根本没发出去，确认未扣费
       const missing = await runnerFor(
         store,
-        cliScript([new Error('CLI runtime "cli_codex" is not installed or could not be resolved')], []),
+        cliScript([new StructuredCliNotStartedError('CLI runtime "cli_codex" is not installed or could not be resolved')], []),
         'turn-missing'
       )
       expect(missing.result.error?.code).toBe(MANAGER_ERROR_CODES.CAPABILITY_UNAVAILABLE)
@@ -446,6 +447,34 @@ describe('INT-16 按量付费：先原子预占，再调用', () => {
 })
 
 describe('INT-16 回合费用预算', () => {
+  it('在第二次调用预占会超过回合上限时保留首笔预占并阻止调用', async () => {
+    const { store, projectId } = setup()
+    try {
+      payAsYouGo(store, projectId, 20, 3)
+      const prompts: string[] = []
+      const first: ManagerTurn = {
+        reply: '我先查询项目状态。',
+        actions: [],
+        reads: [{ callId: 'state', tool: 'get_project_state', input: { includeText: false } }]
+      }
+      const runner = createManagerTurnRunner({
+        store,
+        dataDir: tempDir,
+        cliRunnerOverride: cliScript([first, REPLY], prompts),
+        budget: { ...DEFAULT_MANAGER_TURN_BUDGET, maxCostUsd: 5 }
+      })
+      const { result } = await runner.run({ projectId, text: '检查现状', binding: BINDING, turnId: 'turn-cap' })
+      expect(prompts).toHaveLength(1)
+      expect(result.budgetState).toMatchObject({ modelCalls: 1, reservedCostUsd: 3 })
+      expect(result.stopReason).toBe('cost')
+      expect(result.continuation?.reason).toBe('cost')
+      expect(store.listProductionReservations(projectId)).toHaveLength(1)
+      expect(automationSpendSummary(store, projectId).committedUsd).toBe(3)
+    } finally {
+      store.close()
+    }
+  })
+
   it('预占的额度计入费用预算：达到上限就不再发起下一次模型调用', async () => {
     const { store, projectId } = setup()
     try {

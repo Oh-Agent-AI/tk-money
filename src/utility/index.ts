@@ -1,3 +1,6 @@
+import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
+import { listManagerActionsByTurns } from './db/manager-state'
+import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
 import {
   listActualCosts,
   listProductionReservations,
@@ -297,6 +300,42 @@ export function createUtilityRuntime(options?: {
           reason: String(record.reason ?? ''),
           actor: 'user'
         })
+      }
+
+      case IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET:
+        return getManagerSettings(store, resolveProjectIdParam(params)).enabled
+
+      case IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET: {
+        const { enabled } = asRecord(params)
+        if (typeof enabled !== 'boolean') throw new Error('Manager 启用状态必须是布尔值')
+        return updateManagerSettings(store, resolveProjectIdParam(params), { enabled }).enabled
+      }
+
+      case IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED: {
+        const projectId = resolveProjectIdParam(params)
+        return listManagerEventsNeedingManual(store, projectId).map((event) => ({
+          eventId: event.eventId,
+          type: event.type,
+          ref: event.ref,
+          lastError: event.lastError,
+          attemptCount: event.attemptCount,
+          appliedActions: listManagerActionsByTurns(store, projectId, listManagerEventTurnIds(store, event.eventId))
+            .map(({ actionId, actionKind, receipt }) => ({ actionId, kind: actionKind, reason: receipt.reason }))
+        }))
+      }
+
+      case IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY: {
+        const projectId = resolveProjectIdParam(params)
+        const { eventId } = asRecord(params)
+        if (typeof eventId !== 'string' || !eventId.trim()) throw new Error('缺少 Manager 事件 ID')
+        if (!getManagerSettings(store, projectId).enabled) throw new Error('请先启用 Manager')
+        const queued = bot.retryBlockedManagerEvent(projectId, eventId)
+        if (queued) {
+          void bot.processManagerEvents(projectId).catch((err: unknown) => {
+            console.error('[manager] 人工恢复后的事件调度失败', err)
+          })
+        }
+        return queued
       }
 
       case IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_GET:

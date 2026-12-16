@@ -82,6 +82,15 @@ import type {
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
 
+export interface BlockedManagerEvent {
+  eventId: string
+  type: string
+  ref: string
+  lastError: string | null
+  attemptCount: number
+  appliedActions: Array<{ actionId: string; kind: string; reason: string | undefined }>
+}
+
 export const IPC_CHANNELS = {
   // Utility-backed domain RPCs (proxied via Main -> utilityProcess)
   PROJECTS_LIST: 'ade:projects:list',
@@ -90,6 +99,10 @@ export const IPC_CHANNELS = {
   PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
   PROJECT_COSTS_RESERVATION_RELEASE: 'ade:projects:costs:reservations:release',
   PROJECT_COSTS_RESERVATION_SETTLE: 'ade:projects:costs:reservations:settle',
+  PROJECT_MANAGER_ENABLED_GET: 'ade:projects:manager:enabled:get',
+  PROJECT_MANAGER_ENABLED_SET: 'ade:projects:manager:enabled:set',
+  PROJECT_MANAGER_EVENTS_BLOCKED: 'ade:projects:manager:events:blocked',
+  PROJECT_MANAGER_EVENTS_RETRY: 'ade:projects:manager:events:retry',
   PROJECT_COST_AUTHORIZATION_GET: 'ade:projects:costs:authorization:get',
   PROJECT_COST_AUTHORIZATION_CONFIRM: 'ade:projects:costs:authorization:confirm',
   PROJECT_COST_AUTHORIZATION_REVOKE: 'ade:projects:costs:authorization:revoke',
@@ -248,6 +261,10 @@ export interface AdeRendererApi {
     releaseReservation(reservationId: string, reason: string): Promise<ProductionReservation>
     /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
+    getManagerEnabled(projectId: string): Promise<boolean>
+    setManagerEnabled(projectId: string, enabled: boolean): Promise<boolean>
+    listBlockedManagerEvents(projectId: string): Promise<BlockedManagerEvent[]>
+    retryManagerEvent(projectId: string, eventId: string): Promise<boolean>
     /** 项目的自动化费用授权（INT-16）；还没有记录时返回「待确认」，不推断付费同意 */
     getCostAuthorization(projectId: string): Promise<CostAuthorization>
     /** CEO 确认计费方式与上限；每次确认都是一份新的授权 */

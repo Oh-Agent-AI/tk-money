@@ -17,6 +17,7 @@ import { MANAGER_ERROR_CODES } from '../../shared/manager-contracts'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { expireStaleReservations, recordActualCost } from '../db/actual-costs'
 import { DEFAULT_PRODUCTION_RESERVATION_TTL_MS } from '../guardrails/guardrail-engine'
+import { StructuredCliNotStartedError } from '../runtime/cli-runner'
 import type { AdeStore } from '../db/store'
 import { newId, nowIso, withTransaction, type SqlRow } from '../db/store-shared'
 
@@ -36,6 +37,14 @@ export class ManagerCostDeniedError extends Error {
     this.name = 'ManagerCostDeniedError'
     this.code = code
     this.resolution = resolution
+  }
+}
+
+export class ManagerTurnCostBudgetError extends Error {
+  readonly managerCode = MANAGER_ERROR_CODES.BUDGET_EXHAUSTED
+
+  constructor() {
+    super('本次调用的预占金额超过回合剩余额度')
   }
 }
 
@@ -105,6 +114,7 @@ export interface AuthorizeManagerModelCallInput {
   turnId: string
   /** 本回合第几次模型调用 */
   iteration: number
+  remainingTurnCostUsd?: number
 }
 
 const CALL_REASONS: Record<CostBillingMode, string> = {
@@ -143,6 +153,9 @@ export function authorizeManagerModelCall(
     if (!decision.allowed) {
       // 拒绝不在事务里抛：否则审计会跟着回滚。把结果带出去，由外面记审计再抛
       return { denied: decision, runtimeId, authorizationId: authorization.authorizationId, committedUsd: spend.committedUsd }
+    }
+    if (input.remainingTurnCostUsd !== undefined && decision.reserveUsd > input.remainingTurnCostUsd) {
+      throw new ManagerTurnCostBudgetError()
     }
     // 同一操作键重复进入（重放、重入）：沿用第一次的预占与凭证，不重复占用额度
     const prior = store.db
@@ -325,6 +338,5 @@ export function recordManagerModelCallResult(
  * 请求没有发出去。超时、非零退出、输出不合规都算结果不明：请求可能已经到了对方那里。
  */
 export function cliFailureWasNotCharged(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return /is not installed or could not be resolved|runs over ACP, not CLI arguments/i.test(message)
+  return error instanceof StructuredCliNotStartedError
 }

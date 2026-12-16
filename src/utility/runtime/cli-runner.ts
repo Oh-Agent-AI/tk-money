@@ -260,7 +260,7 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
 
     case 'cli_dsh':
       // DSH 不走 CLI 参数：它由 runStructuredCli 分支交给 ACP 客户端处理
-      throw new Error('cli_dsh runs over ACP, not CLI arguments')
+      throw new StructuredCliNotStartedError('cli_dsh runs over ACP, not CLI arguments')
 
     case 'cli_mcode':
       // MiniMax Code 的 headless 入口：prompt 走 stdin（--input -），结构化结果写 -o 文件
@@ -403,6 +403,9 @@ function extractBalancedJsonSlices(text: string): string[] {
 
 /** 从模型输出里提取 JSON 值；bot/turn.ts 的会话回合复用同一套约定（导出共用，行为不变） */
 export class StructuredCliJsonError extends Error {}
+
+/** Only thrown by host checks before starting the CLI. */
+export class StructuredCliNotStartedError extends Error {}
 
 export interface StructuredCliErrorDiagnostics {
   rawOutput: string
@@ -1134,7 +1137,7 @@ async function executeStructuredCli<T>(
   const resolved =
     req.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(req.runtimeId)))
   if (!resolved) {
-    throw new Error(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`)
+    throw new StructuredCliNotStartedError(`CLI runtime "${req.runtimeId}" is not installed or could not be resolved`)
   }
 
   mkdirSync(req.workDir, { recursive: true })

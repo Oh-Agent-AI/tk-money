@@ -79,7 +79,7 @@ const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
   /登录|login|log[ -]?in|认证|auth|credential|unauthorized|forbidden|\b401\b|\b403\b/i,
   /quota|额度|计费|billing|余额不足/i,
   /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
-  /未安装|不是外部推理|没有可用的主 Agent/i
+  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent/i
 ]
 
 function failureKind(message: string): ManagerTurnFailure['kind'] {
@@ -99,15 +99,18 @@ export function managerTurnOutcome(result: ManagerTurnResult): ManagerTurnOutcom
     if (result.error.code === MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED) return { kind: 'manual', reason }
     return { kind: failureKind(result.error.reason), reason }
   }
-  const deferred = result.receipts.filter(
+  const deferredActions = result.receipts.filter(
     (receipt) => receipt.status === 'rejected' && receipt.reason?.includes(MANAGER_ERROR_CODES.BUDGET_EXHAUSTED)
   )
-  if (deferred.length > 0) {
+  const deferredReads = result.readReceipts.filter(
+    (receipt) => receipt.status === 'rejected' && receipt.code === MANAGER_ERROR_CODES.BUDGET_EXHAUSTED
+  )
+  if (!result.complete || deferredActions.length > 0 || deferredReads.length > 0) {
+    const detail = result.stopDetail ?? result.continuation?.reason ?? result.stopReason
+    const outstanding = [...deferredActions.map(({ actionId }) => actionId), ...deferredReads.map(({ callId }) => callId)]
     return {
       kind: 'retryable',
-      reason: `回合预算耗尽${result.continuation ? `（${result.continuation.reason}）` : ''}，还有 ${deferred.length} 个动作未执行：${deferred
-        .map((receipt) => receipt.actionId)
-        .join('、')}`
+      reason: `回合尚未完成${detail ? `（${detail}）` : ''}${outstanding.length ? `，未执行的调用：${outstanding.join('、')}` : ''}`
     }
   }
   return { kind: 'completed' }
@@ -181,7 +184,7 @@ export function postManagerEventBlockedCard(store: AdeStore, event: ManagerEvent
       'Manager 事件处理已暂停，需要你处理。',
       `事件：${event.eventId}（${event.type}，关联 ${event.ref}）`,
       `原因：${event.lastError ?? '自动处理失败'}`,
-      `已自动尝试 ${event.attemptCount} 次。处理完原因后让 Manager 重新处理这条事件即可继续。`
+      `已自动尝试 ${event.attemptCount} 次。处理完原因后，前往项目看板的「项目设置」重试。`
     ].join('\n'),
     ...(taskInProject ? { actions: [openTaskAction(taskInProject.id)], taskId: taskInProject.id } : {})
   })
@@ -290,8 +293,6 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
     }
     const nowMs = drainOptions.nowMs ?? clock()
     const at = new Date(nowMs).toISOString()
-    // 回合结束才记完成时间与下次重试时间：生产环境读结束时的时钟，测试传入的 nowMs 则固定不变
-    const completedAt = new Date(drainOptions.nowMs ?? clock()).toISOString()
     const force = drainOptions.force === true
     // 退避中的事件不到时间不会被领走；人工触发的 force 立即处理（尝试次数照常累加）
     const events = listPendingManagerEvents(store, projectId, batchSize, at, { includeNotDue: force })
@@ -345,6 +346,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
           failure = thrownManagerTurnOutcome(err)
         }
 
+        const completedAt = new Date(drainOptions.nowMs ?? clock()).toISOString()
         if (failure === undefined) {
           if (!turn) throw new Error('Manager 回合没有返回结果')
           const commit = completeManagerEvents(store, projectId, claims, completedAt)

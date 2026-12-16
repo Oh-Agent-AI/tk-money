@@ -350,11 +350,15 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
         // 费用门禁（INT-16）：对外部运行时的调用先核验项目的费用授权并记账，再调用
+        const { maxCostUsd } = options.budget ?? DEFAULT_MANAGER_TURN_BUDGET
         const spend = authorizeManagerModelCall(options.store, {
           projectId: input.projectId,
           runtimeId,
           turnId: input.turnId ?? `turn_${callId}`,
-          iteration: call.iteration
+          iteration: call.iteration,
+          ...(maxCostUsd > 0 ? {
+            remainingTurnCostUsd: maxCostUsd - (call.budgetState.costUsd ?? 0) - (call.budgetState.reservedCostUsd ?? 0)
+          } : {})
         })
         try {
           const cliRes = await cliRunner({

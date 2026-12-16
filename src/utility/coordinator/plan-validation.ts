@@ -174,7 +174,7 @@ function skillAppliesTo(skill: SkillMeta, account: AccountTrack | null): boolean
 
 function registeredCapabilityIds(): ReadonlySet<string> {
   const ids = new Set<string>(listBuiltinTools().map((tool) => tool.name))
-  for (const executorId of Object.values(EXECUTOR_ENTRY_TOOLS)) ids.add(executorId)
+  for (const executorId of Object.keys(EXECUTOR_ENTRY_TOOLS)) ids.add(executorId)
   return ids
 }
 

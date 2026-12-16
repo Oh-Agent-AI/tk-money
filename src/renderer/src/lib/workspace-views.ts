@@ -31,7 +31,8 @@ export const PROJECT_SPACE_LABEL = '项目空间'
 /** 项目看板里的页签：本周期目标与考核并进了看板，不再是左栏的独立入口 */
 export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
   { id: 'board', label: '任务看板' },
-  { id: 'okr', label: '目标与考核' }
+  { id: 'okr', label: '目标与考核' },
+  { id: 'settings', label: '项目设置' }
 ]
 
 export function getProjectBoardTabLabel(tab: ProjectBoardTab): string {

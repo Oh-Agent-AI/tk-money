@@ -10,7 +10,7 @@ export type MainWorkspaceView =
   | 'agent-session'
 
 /** 项目看板里的两个页签：任务看板，以及并进来的本周期目标与考核 */
-export type ProjectBoardTab = 'board' | 'okr'
+export type ProjectBoardTab = 'board' | 'okr' | 'settings'
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
 
