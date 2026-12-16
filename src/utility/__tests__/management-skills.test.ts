@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildManagerPrompt, type ManagerPromptBundle } from '../bot/manager-runtime'
+import { AdeStore } from '../db/store'
 import { loadSkillsFromDir } from '../skills/skill-loader'
 import {
   MANAGEMENT_SKILL_IDS,
@@ -49,7 +51,49 @@ function makeSkillMarkdown(id: string, scope = 'custom', body = '测试正文，
   ].join('\n')
 }
 
+function makeSkillsRoot(): { root: string; managementDir: string } {
+  const root = makeTempDir()
+  const managementDir = path.join(root, 'management')
+  copyManagementSkills(managementDir)
+  return { root, managementDir }
+}
+
+function healthySkill(id: (typeof MANAGEMENT_SKILL_IDS)[number]) {
+  const skill = loadManagementSkills(MANAGEMENT_SKILLS_DIR).skills.find((item) => item.id === id)
+  if (!skill) throw new Error(`missing healthy fixture skill: ${id}`)
+  return skill
+}
+
+function promptFor(skillsRoot: string): ManagerPromptBundle {
+  const store = new AdeStore(':memory:')
+  try {
+    const project = store.createProject({
+      name: 'SK-05 管理技能隔离测试',
+      category: '软件',
+      budgetDailyUsd: 1,
+      budgetMonthlyUsd: 10
+    })
+    return buildManagerPrompt({
+      store,
+      projectId: project.id,
+      text: 'SK-05 管理技能隔离测试',
+      skillsDir: skillsRoot
+    })
+  } finally {
+    store.close()
+  }
+}
+
+function expectHealthySkillsInPrompt(promptBundle: ManagerPromptBundle, skills: { id: string; content: string }[]): void {
+  expect(promptBundle.skillTraces.map((trace) => trace.id)).toEqual(skills.map((skill) => skill.id))
+  for (const skill of skills) {
+    expect(promptBundle.prompt).toContain(`### ${skill.id}\n`)
+    expect(promptBundle.prompt).toContain(skill.content)
+  }
+}
+
 afterEach(() => {
+  vi.restoreAllMocks()
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
     if (dir) {
@@ -64,6 +108,8 @@ describe('management-skill-registry', () => {
 
     expect(bundle.skills.map((skill) => skill.id)).toEqual([...MANAGEMENT_SKILL_IDS])
     expect(bundle.traces.map((trace) => trace.id)).toEqual([...MANAGEMENT_SKILL_IDS])
+    expect(bundle.diagnostics).toEqual([])
+    expect(bundle.unavailableIds).toEqual([])
 
     for (const [index, skill] of bundle.skills.entries()) {
       const trace = bundle.traces[index]
@@ -97,61 +143,278 @@ describe('management-skill-registry', () => {
     )
   })
 
-  it('rejects an unknown skill id even when all four required skills exist', () => {
-    const dir = makeTempDir()
-    copyManagementSkills(dir)
+  it('isolates an unknown id while all four healthy skills still reach the Manager prompt', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const badBody = 'UNKNOWN_MANAGEMENT_SKILL_BODY_7f4a'
+    const badPath = path.resolve(managementDir, 'unknown-management-skill.md')
     fs.writeFileSync(
-      path.join(dir, 'unknown-management-skill.md'),
-      makeSkillMarkdown('unknown-management-skill'),
+      badPath,
+      makeSkillMarkdown('unknown-management-skill', 'custom', badBody),
       'utf-8'
     )
 
-    expect(() => loadManagementSkills(dir)).toThrow(/未知管理技能 id "unknown-management-skill"/)
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual([...MANAGEMENT_SKILL_IDS])
+    expect(bundle.unavailableIds).toEqual([])
+    const diagnostic = bundle.diagnostics.find((item) => item.code === 'unknown_id')
+    expect(diagnostic).toBeDefined()
+    expect(diagnostic).toMatchObject({ id: 'unknown-management-skill', path: badPath })
+    expect(diagnostic?.reason).toContain('unknown-management-skill')
+
+    const prompt = promptFor(root)
+    expectHealthySkillsInPrompt(prompt, bundle.skills)
+    expect(prompt.prompt).not.toContain(badBody)
+    expect(prompt.prompt).toContain('unknown_id')
+    expect(prompt.prompt).toContain(badPath)
+    expect(prompt.skillDiagnostics).toEqual(bundle.diagnostics)
   })
 
-  it('rejects malformed frontmatter and invalid scope', () => {
-    const missingFrontmatterDir = makeTempDir()
-    copyManagementSkills(missingFrontmatterDir)
-    fs.writeFileSync(path.join(missingFrontmatterDir, 'no-frontmatter.md'), '# 没有 frontmatter', 'utf-8')
-    expect(() => loadManagementSkills(missingFrontmatterDir)).toThrow(/frontmatter/i)
+  it('isolates malformed frontmatter while the other three healthy skills stay usable', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const badBody = 'MALFORMED_FRONTMATTER_BODY_7f4b'
+    const badPath = path.resolve(managementDir, 'goal-management.md')
+    fs.writeFileSync(badPath, `# 没有 frontmatter\n${badBody}`, 'utf-8')
 
-    const invalidScopeDir = makeTempDir()
-    copyManagementSkills(invalidScopeDir)
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual(
+      MANAGEMENT_SKILL_IDS.filter((id) => id !== 'goal-management')
+    )
+    expect(bundle.unavailableIds).toEqual(['goal-management'])
+    const diagnostic = bundle.diagnostics.find((item) => item.code === 'frontmatter_invalid')
+    expect(diagnostic).toMatchObject({ id: 'goal-management', path: badPath })
+    expect(diagnostic?.reason).toMatch(/frontmatter/i)
+
+    const prompt = promptFor(root)
+    expectHealthySkillsInPrompt(prompt, bundle.skills)
+    expect(prompt.prompt).not.toContain(badBody)
+    expect(prompt.prompt).toContain('frontmatter_invalid')
+    expect(prompt.prompt).toContain(badPath)
+  })
+
+  it('isolates non-custom scope and empty-body entries without treating their text as management skills', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const scopeBody = 'NON_CUSTOM_SCOPE_BODY_7f4c'
+    const emptyBody = '   '
+    const scopePath = path.resolve(managementDir, 'task-decomposition.md')
+    const emptyPath = path.resolve(managementDir, 'agent-delegation.md')
+    fs.writeFileSync(scopePath, makeSkillMarkdown('task-decomposition', 'stage', scopeBody), 'utf-8')
+    fs.writeFileSync(emptyPath, makeSkillMarkdown('agent-delegation', 'custom', emptyBody), 'utf-8')
+
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual(['goal-management', 'delivery-review'])
+    expect(bundle.unavailableIds).toEqual(['task-decomposition', 'agent-delegation'])
+    expect(bundle.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'invalid_scope', id: 'task-decomposition', path: scopePath
+    }))
+    expect(bundle.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'empty_content', id: 'agent-delegation', path: emptyPath
+    }))
+
+    const prompt = promptFor(root)
+    expectHealthySkillsInPrompt(prompt, bundle.skills)
+    expect(prompt.prompt).not.toContain(scopeBody)
+    expect(prompt.prompt).toContain('invalid_scope')
+    expect(prompt.prompt).toContain('empty_content')
+    expect(prompt.prompt).toContain(scopePath)
+  })
+
+  it('treats an out-of-enum scope as a parse failure and never loads it', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const badBody = 'INVALID_SCOPE_ENUM_BODY_7f4d'
+    const badPath = path.resolve(managementDir, 'goal-management.md')
+    fs.writeFileSync(badPath, makeSkillMarkdown('goal-management', 'management', badBody), 'utf-8')
+
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual(
+      MANAGEMENT_SKILL_IDS.filter((id) => id !== 'goal-management')
+    )
+    const diagnostic = bundle.diagnostics.find((item) => item.code === 'frontmatter_invalid')
+    expect(diagnostic).toMatchObject({ id: 'goal-management', path: badPath })
+    expect(diagnostic?.reason).toMatch(/Invalid skill scope/i)
+
+    const prompt = promptFor(root)
+    expect(prompt.prompt).not.toContain(badBody)
+    expect(prompt.prompt).not.toContain('### goal-management\n')
+    expect(prompt.prompt).toContain('frontmatter_invalid')
+  })
+
+  it('quarantines every duplicate-id entry, reports all conflict files, and keeps other healthy skills', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const duplicateBody = 'DUPLICATE_ID_BODY_7f4e'
+    const original = healthySkill('goal-management')
+    const duplicatePath = path.resolve(managementDir, 'goal-management-copy.md')
     fs.writeFileSync(
-      path.join(invalidScopeDir, 'bad-scope.md'),
-      makeSkillMarkdown('bad-scope', 'management'),
+      duplicatePath,
+      makeSkillMarkdown('goal-management', 'custom', duplicateBody),
       'utf-8'
     )
-    expect(() => loadManagementSkills(invalidScopeDir)).toThrow(/Invalid skill scope/i)
-  })
+    const originalPath = path.resolve(managementDir, 'goal-management.md')
 
-  it('rejects a management skill whose scope is not custom', () => {
-    const dir = makeTempDir()
-    copyManagementSkills(dir)
-    fs.writeFileSync(path.join(dir, 'goal-management.md'), makeSkillMarkdown('goal-management', 'stage'), 'utf-8')
-
-    expect(() => loadManagementSkills(dir)).toThrow(/scope 必须为 "custom"/)
-  })
-
-  it('rejects duplicate skill ids and missing required skills', () => {
-    const duplicateDir = makeTempDir()
-    copyManagementSkills(duplicateDir)
-    fs.copyFileSync(
-      path.join(duplicateDir, 'goal-management.md'),
-      path.join(duplicateDir, 'goal-management-copy.md')
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual([
+      'task-decomposition',
+      'agent-delegation',
+      'delivery-review'
+    ])
+    expect(bundle.unavailableIds).toEqual(['goal-management'])
+    const duplicateDiagnostics = bundle.diagnostics.filter((item) => item.code === 'duplicate_id')
+    expect(duplicateDiagnostics).toHaveLength(2)
+    expect(new Set(duplicateDiagnostics.map((item) => item.path))).toEqual(
+      new Set([originalPath, duplicatePath])
     )
-    expect(() => loadManagementSkills(duplicateDir)).toThrow(/重复/)
+    for (const diagnostic of duplicateDiagnostics) {
+      expect(diagnostic.id).toBe('goal-management')
+      expect(new Set(diagnostic.conflictPaths)).toEqual(new Set([originalPath, duplicatePath]))
+      expect(diagnostic.reason).toContain('goal-management')
+      expect(diagnostic.reason).toContain('冲突文件')
+    }
+    expect(JSON.stringify(bundle)).not.toContain(duplicateBody)
+    expect(JSON.stringify(bundle)).not.toContain(original.content)
 
-    const missingDir = makeTempDir()
-    copyManagementSkills(missingDir)
-    fs.rmSync(path.join(missingDir, 'delivery-review.md'))
-    expect(() => loadManagementSkills(missingDir)).toThrow(/缺少必需技能：delivery-review/)
+    const prompt = promptFor(root)
+    expectHealthySkillsInPrompt(prompt, bundle.skills)
+    expect(prompt.prompt).not.toContain(duplicateBody)
+    expect(prompt.prompt).not.toContain(original.content)
+    expect(prompt.prompt).toContain('duplicate_id')
+    expect(prompt.prompt).toContain(duplicatePath)
+    expect(prompt.prompt).toContain(originalPath)
   })
 
-  it('throws when the management skills directory does not exist', () => {
-    expect(() => loadManagementSkills(path.join(WORKSPACE_ROOT, 'no-such-management-skills'))).toThrow(
-      /管理技能目录不存在/
+  it('still quarantines a duplicate id when the conflicting file also has another defect', () => {
+    const { managementDir } = makeSkillsRoot()
+    fs.writeFileSync(
+      path.join(managementDir, 'goal-management-copy.md'),
+      makeSkillMarkdown('goal-management', 'stage', 'DUPLICATE_INVALID_SCOPE_BODY_7f4f'),
+      'utf-8'
     )
+
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).not.toContain('goal-management')
+    expect(bundle.diagnostics.some((item) => item.code === 'duplicate_id' && item.id === 'goal-management')).toBe(true)
+    expect(bundle.diagnostics.some((item) => item.code === 'invalid_scope' && item.id === 'goal-management')).toBe(true)
+  })
+
+  it('reports a missing whitelisted skill without failing the remaining three', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const missing = healthySkill('delivery-review')
+    const missingPath = path.resolve(managementDir, 'delivery-review.md')
+    fs.rmSync(missingPath)
+
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills.map((skill) => skill.id)).toEqual([
+      'goal-management',
+      'task-decomposition',
+      'agent-delegation'
+    ])
+    expect(bundle.unavailableIds).toEqual(['delivery-review'])
+    expect(bundle.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'missing_required', id: 'delivery-review', path: missingPath
+    }))
+
+    const prompt = promptFor(root)
+    expectHealthySkillsInPrompt(prompt, bundle.skills)
+    expect(prompt.prompt).not.toContain(missing.content)
+    expect(prompt.prompt).toContain('missing_required')
+    expect(prompt.prompt).toContain(missingPath)
+    expect(prompt.prompt).toContain('已加载 3/4 条管理技能')
+  })
+
+  it('degrades explicitly when the management directory is missing or not a directory', () => {
+    const root = makeTempDir()
+    const missingDir = path.resolve(root, 'management')
+    const missing = loadManagementSkills(missingDir)
+    expect(missing.skills).toEqual([])
+    expect(missing.traces).toEqual([])
+    expect(missing.unavailableIds).toEqual([...MANAGEMENT_SKILL_IDS])
+    expect(missing.diagnostics).toEqual([
+      expect.objectContaining({ code: 'directory_missing', id: null, path: missingDir })
+    ])
+    expect(missing.diagnostics[0].reason).toContain('管理技能目录不存在')
+
+    const prompt = promptFor(root)
+    expect(prompt.skillTraces).toEqual([])
+    expect(prompt.skillDiagnostics).toEqual(missing.diagnostics)
+    expect(prompt.prompt).toContain('加载降级：已加载 0/4')
+    expect(prompt.prompt).toContain('directory_missing')
+    expect(prompt.prompt).toContain(missingDir)
+    // 技能加载降级不影响平台规则：对外发布与花费仍必须由 CEO 决定
+    expect(prompt.prompt).toContain('对外发布与实际花费一律提出提案，不要替 CEO 做决定')
+
+    fs.writeFileSync(missingDir, 'not a directory', 'utf-8')
+    const notDirectory = loadManagementSkills(missingDir)
+    expect(notDirectory.skills).toEqual([])
+    expect(notDirectory.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'directory_not_directory', id: null, path: missingDir
+    }))
+  })
+
+  it('records a directory_unreadable diagnostic when the directory cannot be listed', () => {
+    const { managementDir } = makeSkillsRoot()
+    const error = Object.assign(new Error('EACCES: permission denied, scandir'), { code: 'EACCES' })
+    const spy = vi.spyOn(fs, 'readdirSync').mockImplementationOnce(() => {
+      throw error
+    })
+    try {
+      const bundle = loadManagementSkills(managementDir)
+      expect(bundle.skills).toEqual([])
+      expect(bundle.traces).toEqual([])
+      expect(bundle.unavailableIds).toEqual([...MANAGEMENT_SKILL_IDS])
+      expect(bundle.diagnostics).toEqual([
+        expect.objectContaining({ code: 'directory_unreadable', id: null, path: path.resolve(managementDir) })
+      ])
+      expect(bundle.diagnostics[0].reason).toContain('EACCES')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('degrades to zero skills with per-file diagnostics when every entry is corrupt', () => {
+    const { root, managementDir } = makeSkillsRoot()
+    const corruptBody = 'ALL_CORRUPT_BODY_7f50'
+    for (const id of MANAGEMENT_SKILL_IDS) {
+      fs.writeFileSync(
+        path.join(managementDir, `${id}.md`),
+        `# corrupt\n${corruptBody}_${id}`,
+        'utf-8'
+      )
+    }
+
+    const bundle = loadManagementSkills(managementDir)
+    expect(bundle.skills).toEqual([])
+    expect(bundle.traces).toEqual([])
+    expect(bundle.unavailableIds).toEqual([...MANAGEMENT_SKILL_IDS])
+    expect(bundle.diagnostics.filter((item) => item.code === 'frontmatter_invalid')).toHaveLength(4)
+    expect(new Set(bundle.diagnostics.map((item) => item.id))).toEqual(new Set(MANAGEMENT_SKILL_IDS))
+    for (const diagnostic of bundle.diagnostics) {
+      expect(path.isAbsolute(diagnostic.path)).toBe(true)
+      expect(diagnostic.reason.length).toBeGreaterThan(0)
+    }
+
+    const prompt = promptFor(root)
+    expect(prompt.skillTraces).toEqual([])
+    expect(prompt.prompt).toContain('本回合没有可用的管理技能（加载降级：已加载 0/4）')
+    expect(prompt.prompt).toContain('【管理技能加载诊断')
+    expect(prompt.prompt).toContain('frontmatter_invalid')
+    expect(prompt.prompt).not.toContain(corruptBody)
+  })
+
+  it('isolates one unreadable file and still loads the remaining three', () => {
+    const { managementDir } = makeSkillsRoot()
+    const error = Object.assign(new Error('EACCES: permission denied, open'), { code: 'EACCES' })
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw error
+    })
+    try {
+      const bundle = loadManagementSkills(managementDir)
+      expect(bundle.skills).toHaveLength(3)
+      const diagnostic = bundle.diagnostics.find((item) => item.code === 'file_unreadable')
+      expect(diagnostic).toBeDefined()
+      expect(diagnostic?.id).toBe(path.basename(diagnostic?.path ?? '', '.md'))
+      expect(diagnostic?.reason).toContain('EACCES')
+      expect(bundle.unavailableIds).toEqual([diagnostic?.id])
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('keeps management skills isolated from the Worker library loaded by loadSkillsFromDir', () => {

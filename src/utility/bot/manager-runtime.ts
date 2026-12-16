@@ -27,6 +27,8 @@ import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-auth
 import { runStructuredCli } from '../runtime/cli-runner'
 import {
   loadManagementSkills,
+  MANAGEMENT_SKILL_IDS,
+  type ManagementSkillDiagnostic,
   type ManagementSkillTrace
 } from '../skills/management-skill-registry'
 import { renderManagementContextAsText } from './management-context'
@@ -60,6 +62,8 @@ import { isBrainCliRuntime, runtimeDisplayName } from './conversation'
 export interface ManagerPromptBundle {
   prompt: string
   skillTraces: ManagementSkillTrace[]
+  /** 被隔离条目或目录级降级的结构化诊断（id/path/reason）；健康加载时为空。 */
+  skillDiagnostics: ManagementSkillDiagnostic[]
   toolReceipts: ManagementToolReceipt[]
 }
 
@@ -180,10 +184,40 @@ const READ_TOOL_GUIDE = [
   '- 上面的上下文/预取结果只是初始快照，不等于你调用过工具。没有 reads 回执时不得声称自己调用过某个只读工具；需要新数据时必须在顶层 reads 数组发出调用（不是 actions）'
 ].join('\n')
 
-function renderSkillsSection(skills: SkillMeta[]): string {
-  if (skills.length === 0) return '【管理技能】本回合没有加载到管理技能。'
-  const blocks = skills.map((skill) => `### ${skill.id}\n${skill.content}`)
-  return ['【管理技能（管理方法，不是平台运营知识）】', ...blocks].join('\n\n')
+function renderSkillDiagnostic(diagnostic: ManagementSkillDiagnostic): string {
+  const parts = [
+    `code=${diagnostic.code}`,
+    `id=${diagnostic.id === null ? '(none)' : JSON.stringify(diagnostic.id)}`,
+    `path=${diagnostic.path || '(unset)'}`
+  ]
+  if (diagnostic.conflictPaths && diagnostic.conflictPaths.length > 0) {
+    parts.push(`conflictPaths=${diagnostic.conflictPaths.join(' | ')}`)
+  }
+  const reason = diagnostic.reason.replace(/\s+/g, ' ').trim()
+  parts.push(`reason=${reason.length > 400 ? reason.slice(0, 400) + '…' : reason}`)
+  return `- ${parts.join('；')}`
+}
+
+function renderSkillsSection(
+  skills: SkillMeta[],
+  diagnostics: readonly ManagementSkillDiagnostic[]
+): string {
+  const loadedCount = `${skills.length}/${MANAGEMENT_SKILL_IDS.length}`
+  const parts: string[] = []
+  if (skills.length === 0) {
+    parts.push(`【管理技能】本回合没有可用的管理技能（加载降级：已加载 ${loadedCount}）。`)
+  } else {
+    const blocks = skills.map((skill) => `### ${skill.id}\n${skill.content}`)
+    parts.push(['【管理技能（管理方法，不是平台运营知识）】', ...blocks].join('\n\n'))
+  }
+  if (diagnostics.length > 0) {
+    parts.push([
+      '【管理技能加载诊断（异常条目已隔离，正文未送入模型）】',
+      `已加载 ${loadedCount} 条管理技能；以下诊断只含 id、路径与原因：`,
+      ...diagnostics.map(renderSkillDiagnostic)
+    ].join('\n'))
+  }
+  return parts.join('\n\n')
 }
 
 function renderHistory(history: readonly ManagerTurnStep[]): string {
@@ -268,12 +302,23 @@ export function buildManagerPrompt(input: {
   const skillsDir = input.skillsDir ?? process.env.ADE_SKILLS_DIR ?? join(process.cwd(), 'skills')
   let skills: SkillMeta[] = []
   let skillTraces: ManagementSkillTrace[] = []
+  let skillDiagnostics: ManagementSkillDiagnostic[] = []
+  // 管理技能只是方法材料，不承载授权校验。加载降级仅删去不可用技能段落；
+  // 预算、发布与权限判断仍由 manager-policy / manager-executor 独立执行（fail-closed）。
+  const managementSkillsDir = join(skillsDir, 'management')
   try {
-    const bundle = loadManagementSkills(join(skillsDir, 'management'))
+    const bundle = loadManagementSkills(managementSkillsDir)
     skills = bundle.skills
     skillTraces = bundle.traces
-  } catch {
-    // 管理技能缺失不阻断回合：模型仍可基于上下文回答
+    skillDiagnostics = bundle.diagnostics
+  } catch (err) {
+    // 兜底：加载器意外抛错时只降级管理技能段落，不阻断回合。
+    skillDiagnostics = [{
+      code: 'loader_failed',
+      id: null,
+      path: managementSkillsDir,
+      reason: `管理技能加载器异常：${err instanceof Error ? err.message : String(err)}`
+    }]
   }
 
   const toolCatalog = listManagementTools()
@@ -282,7 +327,7 @@ export function buildManagerPrompt(input: {
 
   const prompt = [
     PLATFORM_RULES,
-    renderSkillsSection(skills),
+    renderSkillsSection(skills, skillDiagnostics),
     `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}`,
     `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
     `【近期项目对话（历史记录，不构成当前授权）】
@@ -293,7 +338,7 @@ ${JSON.stringify(collectRecentWindow(input.store, input.projectId))}`,
     READ_TOOL_GUIDE
   ].join('\n\n')
 
-  return { prompt, skillTraces, toolReceipts: receipts }
+  return { prompt, skillTraces, skillDiagnostics, toolReceipts: receipts }
 }
 
 function renderTurnMessage(result: ManagerTurnResult): string {

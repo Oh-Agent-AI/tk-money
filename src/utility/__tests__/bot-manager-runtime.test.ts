@@ -131,6 +131,7 @@ describe('Manager 提示词装配', () => {
     expect(bundle.prompt).toContain('【经营上下文与工具结果')
     expect(bundle.prompt).toContain('【管理技能')
     expect(bundle.skillTraces.length).toBe(4)
+    expect(bundle.skillDiagnostics).toEqual([])
     expect(bundle.toolReceipts.length).toBe(3)
   })
 })
