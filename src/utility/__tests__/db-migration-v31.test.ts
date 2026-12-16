@@ -60,6 +60,8 @@ function makeV29Database(dbPath: string): { projectId: string } {
   const raw = new DatabaseSync(dbPath)
   try {
     raw.exec(`
+      DROP INDEX IF EXISTS idx_runtime_adapter_observations_runtime;
+      DROP TABLE IF EXISTS runtime_adapter_observations;
       DROP INDEX IF EXISTS idx_run_checkpoints_scope;
       DROP INDEX IF EXISTS idx_run_checkpoints_project;
       DROP INDEX IF EXISTS idx_run_checkpoints_task;
@@ -197,7 +199,7 @@ describe('数据库迁移 v31：长程检查点表', () => {
     try {
       expect(tableColumns(afterFailure, 'run_checkpoints')).toEqual([])
       expect(migrationRows(afterFailure).some((row) => row.version === 31)).toBe(false)
-      expect(migrationRows(afterFailure).at(-1)).toEqual({ version: 29, name: 'plan_preview_persistence_v29' })
+      expect(migrationRows(afterFailure).at(-1)).toEqual({ version: 30, name: 'runtime_adapter_observations_v30' })
       afterFailure.exec('DROP TRIGGER fail_v31_record;')
     } finally {
       afterFailure.close()

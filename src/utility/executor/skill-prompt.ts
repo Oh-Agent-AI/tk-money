@@ -205,7 +205,7 @@ export function composeWorkerReferences(
       references.push({
         kind: 'skill', id: skill.id, version: skill.version, source: skill.filePath,
         contentHash: document.contentHash, status: 'omitted',
-        omissionReason: '摘要超出员工 Skill 区预算', selectedBy: candidate.relation
+        omissionReason: '摘要超出 Worker Skill 区预算', selectedBy: candidate.relation
       })
     }
   }

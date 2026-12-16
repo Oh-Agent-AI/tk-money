@@ -61,10 +61,15 @@ function makeV29Database(dbPath: string): { projectId: string } {
     raw.exec(`
       DROP INDEX IF EXISTS idx_runtime_adapter_observations_runtime;
       DROP TABLE IF EXISTS runtime_adapter_observations;
+      DROP INDEX IF EXISTS idx_run_checkpoints_scope;
+      DROP INDEX IF EXISTS idx_run_checkpoints_project;
+      DROP INDEX IF EXISTS idx_run_checkpoints_task;
+      DROP TABLE IF EXISTS run_checkpoints;
       DELETE FROM schema_migrations WHERE version > 29;
     `)
     expect(migrationRows(raw).at(-1)).toEqual({ version: 29, name: 'plan_preview_persistence_v29' })
     expect(tableColumns(raw, 'runtime_adapter_observations')).toEqual([])
+    expect(tableColumns(raw, 'run_checkpoints')).toEqual([])
   } finally {
     raw.close()
   }
@@ -83,7 +88,8 @@ describe('数据库迁移 v30：宿主 Runtime 适配器观测指纹表', () => 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 30, name: 'runtime_adapter_observations_v30' })
+      expect(rows.find((row) => row.version === 30)).toEqual({ version: 30, name: 'runtime_adapter_observations_v30' })
+      expect(rows.at(-1)).toEqual({ version: 31, name: 'long_run_checkpoints_v31' })
       expect(tableColumns(upgraded, 'runtime_adapter_observations')).toEqual(OBSERVATION_COLUMNS)
       expect(indexNames(upgraded, 'runtime_adapter_observations')).toEqual([
         'idx_runtime_adapter_observations_runtime'

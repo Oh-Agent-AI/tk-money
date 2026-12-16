@@ -6,8 +6,8 @@
 
 ## 01　持久化模型与迁移
 
-- 新增迁移 **v30**（`long_run_checkpoints_v30`，`SCHEMA_VERSION` 29 → 30），只新增 `run_checkpoints` 表与三个索引，不改旧表。**合并时 migration number 由 lead 统一确认/改号**（本分支使用下一个可用号 30）。
-- `openDatabase` 为 v30 登记升级前备份 `*.before-run-checkpoints-v30.sqlite`（与 v27–v29 同一模式）。
+- 新增迁移 **v31**（`long_run_checkpoints_v31`，`SCHEMA_VERSION` 30 → 31），只新增 `run_checkpoints` 表与三个索引，不改旧表。分支原用 v30，lead 集成 HC-16 后统一重编号为 v31（HC-16 保留 v30）。
+- `openDatabase` 为 v31 登记升级前备份 `*.before-run-checkpoints-v31.sqlite`（与 v27–v30 同一模式）。
 - 新表字段（`src/utility/db/run-checkpoints.ts`）：
   - 关联：`project_id` / `task_id`（单任务事件且 ref 是该项目的任务时）/ `run_id`（Manager 事件没有 agent_run 行，当前为 NULL）/ `scope`+`scope_key`（同一条续跑逻辑线）/ `attempt_key`（幂等键）/ `seq`（同一逻辑线每次尝试递增，保留旧行）。
   - 版本：`input_version`、`baseline_version`、`policy_fingerprint`、`config_fingerprint`。
@@ -16,7 +16,7 @@
   - 外部请求：`external_requests_json`（requestId、provider、status、reservedUsd、amountUsd、receiptRef）。
   - 租约：`lease_owner`、`lease_version`、`lease_expires_at`；`lease_version` 是围栏，过期租约可被接管，旧版本回写被条件更新拒绝。
   - 约束：`UNIQUE(scope, scope_key, attempt_key)` 保证同一 attempt 重放只更新同一行（不新增 seq、不重复累计）；`UNIQUE(scope, scope_key, seq)` 保留每次尝试的历史行。
-- 追加迁移测试 `db-migration-v30.test.ts`：v29 升级、备份、字段/索引/外键/CHECK、重跑幂等与失败回滚。
+- 追加迁移测试 `db-migration-v31.test.ts`：v29 升级（在 HC-16 v30 之后）、备份、字段/索引/外键/CHECK、重跑幂等与失败回滚。
 
 ## 02　续跑闸门（唯一判定入口）
 
@@ -55,7 +55,7 @@
 
 ## 04　自动化证据（对应任务要求覆盖）
 
-新增 `src/utility/__tests__/r4-aa05-longrun-checkpoint.test.ts`（11 项）与 `db-migration-v30.test.ts`（2 项）。覆盖：
+新增 `src/utility/__tests__/r4-aa05-longrun-checkpoint.test.ts`（11 项）与 `db-migration-v31.test.ts`（2 项）。覆盖：
 
 | 要求 | 证据 |
 |---|---|
@@ -69,14 +69,14 @@
 | 未决动作 / 下一动作 | 回合中预算挡下第二次只读查询时 `pendingActions = [{id:'q-1-2',kind:'read'}]`、`nextAction` 提到未决动作；下一回合累计为 modelCalls 2 / toolActions 2 |
 | 注入回执 | 注入 `lookupExternalReceipt` mismatch → `EXTERNAL_RECEIPT_MISMATCH`；改为 settled 金额但未知费用仍在 → `COST_UNKNOWN`；再注入 `reconciledCostUsd:1` 才续跑（seq 2，modelCalls 8） |
 | 成功收口 | 续跑成功后本回合步骤检查点与旧租约检查点都标为 `completed`，`evaluate` 返回 `NOT_RESUMABLE`，再次 drain 为 `empty`，不新增模型调用 |
-| 迁移 | v30 备份/结构/约束/幂等/失败回滚 |
+| 迁移 | v31 备份/结构/约束/幂等/失败回滚 |
 
 **本轮验证命令与结果：**
 
 - `pnpm run typecheck`：node 与 web 通过。
 - `pnpm test -- --reporter=dot`：**106 个测试文件通过，1037 项通过，1 项跳过（共 1038），0 失败**（最终运行；并行 worktree 争用下耗时 403.55s）。
 - 相关回归：`hc-r2-longrun.test.ts`、`manager-event-recovery.test.ts`、`bot-manager-events.test.ts`、`bot-manager-runtime.test.ts`、`manager-cost-gate.test.ts` 5 文件 57 项通过；`bot-runtime.test.ts`、`bot-manager-cost.test.ts`、`hardcode-r2-p0.test.ts`、`bot-manager-executor.test.ts`、`bot-management-turn.test.ts` 5 文件 77 项通过。
-- 因 SCHEMA_VERSION 29→30，按月脚本 `scripts/bump-schema-version.mjs 30 long_run_checkpoints_v30` 更新 8 处测试断言的版本号/迁移清单；`db-migration-v29.test.ts` 的「模拟 v28 库」补删 v30 产物。
+- lead 集成时把本分支的 v30 重编号为 v31，并同时把 SCHEMA_VERSION 断言更新到 31、更新迁移清单（30=HC-16 runtime 观测，31=长程检查点）；`db-migration-v29.test.ts` 的「模拟 v28 库」同时补删两个新表产物。
 
 ## 05　未验证、未做与风险
 
@@ -86,9 +86,9 @@
 - **「中断」覆盖有限**：每步之后会写步骤检查点（供进程硬中断后读取），但没有执行真实进程 kill 演练；模型调用授权/发出到该步检查点落盘之间的窗口没有 write-ahead 保护（该窗口内崩溃无法凭检查点发现已发外部请求）。抛出异常且没有 `ManagerTurnResult` 的尝试不增加 usage/wallclock，只保留旧检查点。
 - 检查点租约不与事件租约联动续期（创建时用 dispatcher 的 `leaseMs`）；一次回合最长 120 秒×...仍小于默认 5 分钟租约，但长时间挂起时过期后可能被同项目新 drain 接管（同项目还有事件租约 + TurnGate 串行）。
 - 默认总授权 `3 ×` 单回合额度是本次实现的暂定值，没有 UI/设置可调；是否合适需要产品确认。`longRun` 在 `bot/runtime.ts` 的事件分发器默认启用，但 CEO 直连对话的 Manager 回合未启用检查点。
-- 迁移编号 30 为本分支所取；与其他 worktree 合并时需由 lead 统一编号并同步 `SCHEMA_VERSION` 断言。
+- 本分支原用迁移编号 30；lead 集成时因 HC-16 已占用 v30，已重编号为 v31 并同步相关测试断言（见 git 集成提交）。
 - 未改 UI、未改规范文档、未做桌面实机验证。
 
 ## 06　回退说明
 
-回退本提交即可回到 `4b080d8` 的逐回合预算行为（`longRun` 配置随之移除）；`run_checkpoints` 为 additive 新表，回退前已写入的检查点行保留可查，但旧代码不再读取。需要保留证据时不要 DROP 该表；迁移记录可随后续版本处理。关闭入口：从 `bot/runtime.ts` 的分发器参数移除 `longRun`，即恢复旧行为（旧测试的断言不变）。
+回退本提交即可回到未引入长程检查点的逐回合预算行为（`longRun` 配置随之移除）；`run_checkpoints` 为 additive 新表，回退前已写入的检查点行保留可查，但旧代码不再读取。需要保留证据时不要 DROP 该表；迁移记录可随后续版本处理。关闭入口：从 `bot/runtime.ts` 的分发器参数移除 `longRun`，即恢复旧行为（旧测试的断言不变）。
