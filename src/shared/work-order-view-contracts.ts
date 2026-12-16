@@ -17,6 +17,7 @@ import type {
   WorkOrderState
 } from './work-order-contracts'
 import type { WorkOrderCoverageReport } from './work-order-coverage-contracts'
+import type { WorkOrderBlocker } from './work-order-blockers-contracts'
 
 /**
  * 项目工单总览的一行：列表排序、状态徽标与下一步提示所需的宿主事实。
@@ -98,4 +99,6 @@ export interface WorkOrderDetailView {
   evidenceSummary: WorkOrderEvidenceSummary
   coverage: WorkOrderCoverageReport | null
   openDisputes: WorkOrderAcceptanceDispute[]
+  /** R4 M6-B：当前 open 的工单阻塞；解除阻塞必须引用有效的处理证据并经宿主重算。 */
+  openBlockers: WorkOrderBlocker[]
 }

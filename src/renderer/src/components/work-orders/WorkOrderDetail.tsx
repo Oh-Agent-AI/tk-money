@@ -7,6 +7,8 @@ import type {
 import type {
   WorkOrderDetailView
 } from '@shared/work-order-view-contracts'
+import { WorkOrderActionsPanel } from './WorkOrderActionsPanel'
+import { WorkOrderBlockersPanel } from './WorkOrderBlockersPanel'
 import {
   WORK_ORDER_CONSTRAINT_KIND_LABEL,
   WORK_ORDER_COVERAGE_STATUS_LABEL,
@@ -143,10 +145,18 @@ export interface WorkOrderDetailProps {
   nowMs: number
   refreshing: boolean
   onRefresh: () => void
+  /** R4 M6-B：CEO 写操作成功后，用宿主返回的同一工单最新详情替换当前快照。 */
+  onActionApplied: (detail: WorkOrderDetailView) => void
 }
 
-/** 工单详情的只读视图：不使用任务完成率冒充达成，也不把评估结果当作已签收。 */
-export function WorkOrderDetail({ detail, nowMs, refreshing, onRefresh }: WorkOrderDetailProps) {
+/** 工单详情：不使用任务完成率冒充达成，也不把评估结果当作已签收；写操作走宿主闸门。 */
+export function WorkOrderDetail({
+  detail,
+  nowMs,
+  refreshing,
+  onRefresh,
+  onActionApplied
+}: WorkOrderDetailProps) {
   const summary = detail.summary
   const progress = summary.progress
   const baseline = summary.baseline
@@ -229,7 +239,7 @@ export function WorkOrderDetail({ detail, nowMs, refreshing, onRefresh }: WorkOr
       <section className="rounded-2xl border border-border bg-card p-4 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">下一步</h3>
-          <span className="text-[10px] text-fg-subtle">只读提示，不提交任何决定</span>
+          <span className="text-[10px] text-fg-subtle">提示，不代替下方 CEO 操作</span>
         </div>
         <p className="leading-relaxed break-words">{nextStep}</p>
         {attention.decisionReasons.length > 0 && (
@@ -243,6 +253,10 @@ export function WorkOrderDetail({ detail, nowMs, refreshing, onRefresh }: WorkOr
           </p>
         )}
       </section>
+
+      <WorkOrderActionsPanel detail={detail} onApplied={onActionApplied} onRefresh={onRefresh} />
+
+      <WorkOrderBlockersPanel detail={detail} onApplied={onActionApplied} onRefresh={onRefresh} />
 
       <section className="rounded-2xl border border-border bg-card p-4 space-y-2">
         <h3 className="text-sm font-semibold">原始承诺与基线</h3>
@@ -612,7 +626,8 @@ export function WorkOrderDetail({ detail, nowMs, refreshing, onRefresh }: WorkOr
           {summary.pendingProposal ? `v${summary.pendingProposal.targetBaselineVersion}` : '无'}
         </p>
         <p>
-          这是只读总览/详情切片：本页不提供确认、改基线、解阻、签收或退回按钮。证据、任务与验收结论都来自宿主读取时的库内事实。
+          本页提供确认提案、签收结案、退回补做、生命周期与解除阻塞操作（见「CEO 操作」）；每次操作带当前修订或处理依据，由宿主事务内重新校验。
+          改基线编辑、证据写入、统一收件箱与趋势预测不在本页。证据、任务与验收结论都来自宿主读取时的库内事实。
         </p>
         <p>
           缺证据保持“未知 / 缺证据”；参考分、评估结果与签收结论分开显示。未实现趋势预测，也不展示达成概率。

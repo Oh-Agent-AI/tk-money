@@ -328,6 +328,7 @@ describe('逐条件展示行', () => {
         ]
       } as unknown as WorkOrderDetailView['coverage'],
       openDisputes: [],
+      openBlockers: [],
       summary: {
         criteria: [criterion('optional-missing', false), criterion('required-ok', true), criterion('required-missing', true)],
         progress: {

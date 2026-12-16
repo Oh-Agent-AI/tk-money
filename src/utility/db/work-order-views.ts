@@ -25,6 +25,7 @@ import type {
 import { getOrderSummary, listWorkOrders } from './work-orders'
 import { listWorkOrderDisputes, listWorkOrderEvidence } from './work-order-acceptance'
 import { getWorkOrderCoverage } from './work-order-coverage'
+import { listWorkOrderBlockers } from './work-order-blockers'
 import { nowIso, withTransaction } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -233,7 +234,10 @@ export function getWorkOrderDetailView(
       evidence,
       evidenceSummary: evidenceSummaryOf(evidence),
       coverage,
-      openDisputes: listWorkOrderDisputes(store, oid, 'open')
+      openDisputes: listWorkOrderDisputes(store, oid, 'open'),
+      openBlockers: listWorkOrderBlockers(store, { orderId: oid, state: 'open' }).filter(
+        (blocker) => blocker.projectId === pid && blocker.orderId === oid
+      )
     }
   })
 }

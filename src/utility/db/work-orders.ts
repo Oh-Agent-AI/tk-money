@@ -96,6 +96,7 @@ export type WorkOrderLifecycleAction =
   | 'close'
   | 'cancel'
   | 'reopen'
+  | 'return_for_rework'
 
 export interface TransitionWorkOrderInput {
   orderId: string
@@ -892,7 +893,10 @@ export function transitionWorkOrder(store: AdeStore, input: TransitionWorkOrderI
   const spec = WORK_ORDER_ACTION_TRANSITIONS[input.action]
   if (!spec) throw new WorkOrderError(C.INVALID_INPUT, '未知的生命周期动作: ' + input.action)
   const reason = input.reason?.trim() || null
-  if ((input.action === 'pause' || input.action === 'cancel' || input.action === 'reopen') && !reason) {
+  if (
+    (input.action === 'pause' || input.action === 'cancel' || input.action === 'reopen' ||
+      input.action === 'return_for_rework') && !reason
+  ) {
     throw new WorkOrderError(C.INVALID_INPUT, input.action + ' 必须说明 reason')
   }
 

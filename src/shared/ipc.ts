@@ -99,6 +99,16 @@ import type {
   ManagerSettingsView
 } from './manager-contracts'
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
+import type {
+  WorkOrderCloseRequest,
+  WorkOrderCloseResult,
+  WorkOrderConfirmRequest,
+  WorkOrderConfirmResult,
+  WorkOrderResolveBlockerRequest,
+  WorkOrderResolveBlockerResult,
+  WorkOrderTransitionRequest,
+  WorkOrderTransitionResult
+} from './work-order-action-contracts'
 
 export interface BlockedManagerEvent {
   eventId: string
@@ -176,6 +186,10 @@ export const IPC_CHANNELS = {
   WORKBENCH_SUMMARY: 'ade:workbench:summary',
   WORK_ORDERS_LIST: 'ade:workOrders:list',
   WORK_ORDERS_DETAIL: 'ade:workOrders:detail',
+  WORK_ORDERS_CONFIRM: 'ade:workOrders:confirm',
+  WORK_ORDERS_CLOSE: 'ade:workOrders:close',
+  WORK_ORDERS_TRANSITION: 'ade:workOrders:transition',
+  WORK_ORDERS_RESOLVE_BLOCKER: 'ade:workOrders:resolveBlocker',
   APPROVALS_LIST: 'ade:approvals:list',
   APPROVALS_RESOLVE: 'ade:approvals:resolve',
   GUARDRAILS_CHECK: 'ade:guardrails:check',
@@ -412,6 +426,14 @@ export interface AdeRendererApi {
     list(projectId: string): Promise<WorkOrderOverviewItem[]>
     /** 同一张工单的详情：原始承诺、版本、逐条件状态、证据来源、任务链接、覆盖与验收状态。 */
     detail(projectId: string, orderId: string): Promise<WorkOrderDetailView>
+    /** R4 M6-B CEO 写操作：确认待确认提案（requestId 幂等；需 expectedRevision）。 */
+    confirm(input: WorkOrderConfirmRequest): Promise<WorkOrderConfirmResult>
+    /** R4 M6-B CEO 写操作：签收结案（achieved 需权限/成本核对；按实际结果需 reason）。 */
+    close(input: WorkOrderCloseRequest): Promise<WorkOrderCloseResult>
+    /** R4 M6-B CEO 写操作：生命周期（发起验收 / 暂停 / 恢复 / 取消 / 重新开启 / 退回补做）。 */
+    transition(input: WorkOrderTransitionRequest): Promise<WorkOrderTransitionResult>
+    /** R4 M6-B：解除 open 阻塞（引用处理证据 / 任务 / 覆盖，由宿主重算验证）。 */
+    resolveBlocker(input: WorkOrderResolveBlockerRequest): Promise<WorkOrderResolveBlockerResult>
   }
   approvals: {
     list(projectId?: string): Promise<Approval[]>

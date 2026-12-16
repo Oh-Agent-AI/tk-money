@@ -45,6 +45,7 @@ export type WorkOrderTransitionAction =
   | 'close'
   | 'cancel'
   | 'reopen'
+  | 'return_for_rework'
 
 export const WORK_ORDER_ACTION_TRANSITIONS: Readonly<
   Record<WorkOrderTransitionAction, { from: readonly WorkOrderState[]; to: WorkOrderState }>
@@ -60,7 +61,9 @@ export const WORK_ORDER_ACTION_TRANSITIONS: Readonly<
     from: ['draft', 'clarifying', 'pending_confirmation', 'active', 'paused', 'in_review'],
     to: 'cancelled'
   },
-  reopen: { from: ['closed', 'cancelled'], to: 'active' }
+  reopen: { from: ['closed', 'cancelled'], to: 'active' },
+  /** R4 §3：验收退回或需要补做，in_review → active，保留退回理由及证据。 */
+  return_for_rework: { from: ['in_review'], to: 'active' }
 }
 
 export function isWorkOrderState(value: unknown): value is WorkOrderState {

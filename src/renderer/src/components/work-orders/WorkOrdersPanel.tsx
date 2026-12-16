@@ -144,8 +144,9 @@ function OverviewRow({
 }
 
 /**
- * R4 M6-A（PM-17–18）项目看板 → 工单：项目工单总览 + 单张工单详情，全部只读。
+ * R4 M6-A/B 项目看板 → 工单：项目工单总览 + 单张工单详情 + CEO 写操作入口。
  * 每次切换项目清空选中项；同一次选中始终读取同一个 projectId/orderId 的详情。
+ * 写操作成功只用宿主返回的同工单详情，失败不改动当前详情。
  */
 export function WorkOrdersPanel() {
   const projectId = useAdeStore((s) => s.selectedProjectId)
@@ -243,6 +244,15 @@ export function WorkOrdersPanel() {
     }
   }, [projectId, selectedOrderId, detailReload])
 
+  function handleActionApplied(nextDetail: WorkOrderDetailView): void {
+    if (nextDetail.projectId !== projectId || nextDetail.orderId !== selectedOrderId) return
+    // 先用宿主同一次事务回读的详情立即替换；随后再刷新同工单 / 列表，确认结果不以本地推测为准。
+    setDetail(nextDetail)
+    setDetailError(null)
+    setDetailReload((value) => value + 1)
+    setListReload((value) => value + 1)
+  }
+
   if (!projectId) {
     return (
       <div className="flex flex-1 min-h-0 items-center justify-center p-6 text-xs text-fg-muted">
@@ -269,7 +279,7 @@ export function WorkOrdersPanel() {
             <div className="min-w-0">
               <h1 className="text-base font-semibold text-foreground">工单</h1>
               <p className="truncate text-[11px] text-fg-subtle">
-                项目：{projectName ?? projectId} · 只读总览
+                项目：{projectName ?? projectId} · 总览
               </p>
             </div>
             <button
@@ -319,7 +329,7 @@ export function WorkOrdersPanel() {
               <ClipboardList className="mx-auto h-6 w-6 text-fg-muted" />
               <p className="text-xs text-fg-muted">这个项目还没有工单。</p>
               <p className="text-[11px] leading-relaxed text-fg-subtle">
-                工单必须来自已确认的需求与承诺；当前视图只读，不会在这里自动创建。可在对话中提出需求并确认后，再回这里查看。
+                工单必须来自已确认的需求与承诺；总览不会在这里自动创建。可在对话中提出需求并确认后，再回这里查看。
               </p>
               <button
                 type="button"
@@ -365,6 +375,7 @@ export function WorkOrdersPanel() {
             nowMs={nowMs}
             refreshing={detailLoading}
             onRefresh={() => setDetailReload((value) => value + 1)}
+            onActionApplied={handleActionApplied}
           />
         ) : selectedOrderId && detailLoading ? (
           <div className="flex items-center justify-center gap-2 p-8 text-xs text-fg-muted">

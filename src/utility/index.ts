@@ -91,6 +91,12 @@ import {
   listWorkOrderOverviews,
   requireWorkOrderViewId
 } from './db/work-order-views'
+import {
+  closeWorkOrderAction,
+  confirmWorkOrderAction,
+  resolveWorkOrderBlockerAction,
+  transitionWorkOrderAction
+} from './db/work-order-actions'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -939,6 +945,18 @@ export function createUtilityRuntime(options?: {
           requireWorkOrderViewId(rec.orderId, 'orderId')
         )
       }
+
+      case IPC_CHANNELS.WORK_ORDERS_CONFIRM:
+        return confirmWorkOrderAction(store, params)
+
+      case IPC_CHANNELS.WORK_ORDERS_CLOSE:
+        return closeWorkOrderAction(store, params)
+
+      case IPC_CHANNELS.WORK_ORDERS_TRANSITION:
+        return transitionWorkOrderAction(store, params)
+
+      case IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER:
+        return resolveWorkOrderBlockerAction(store, params)
 
       case IPC_CHANNELS.APPROVALS_LIST: {
         if (params == null) return store.listApprovals()

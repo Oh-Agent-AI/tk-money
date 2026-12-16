@@ -56,6 +56,12 @@ import type {
   BrowserSourceRejectInput,
   BrowserSourceRevokeInput
 } from '@shared/browser-source-authorization'
+import type {
+  WorkOrderCloseRequest,
+  WorkOrderConfirmRequest,
+  WorkOrderResolveBlockerRequest,
+  WorkOrderTransitionRequest
+} from '@shared/work-order-action-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -213,7 +219,15 @@ const api: AdeRendererApi = {
     list: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LIST, { projectId }),
     detail: (projectId: string, orderId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_DETAIL, { projectId, orderId })
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_DETAIL, { projectId, orderId }),
+    confirm: (input: WorkOrderConfirmRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_CONFIRM, input),
+    close: (input: WorkOrderCloseRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_CLOSE, input),
+    transition: (input: WorkOrderTransitionRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_TRANSITION, input),
+    resolveBlocker: (input: WorkOrderResolveBlockerRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER, input)
   },
 
   approvals: {
