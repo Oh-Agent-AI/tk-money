@@ -671,9 +671,6 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
       if (!task || task.projectId !== request.projectId) {
         throw new Error('BROWSER_GRANT_INVALID: task not found in this project')
       }
-      if (task.agentRole !== 'research') {
-        throw new Error('BROWSER_GRANT_INVALID: only the research role may receive a browser research Grant')
-      }
       if (task.execution?.runtimeMode !== 'workspace' || task.execution?.executorId !== 'generic_agent') {
         throw new Error('BROWSER_GRANT_INVALID: browser research requires generic_agent + workspace runtime mode')
       }

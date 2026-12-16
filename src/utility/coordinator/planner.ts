@@ -47,7 +47,6 @@ import {
   CHANNEL_ROLES,
   EXECUTOR_IDS,
   OUTPUT_KEY_MAX_LENGTH,
-  WORKSPACE_WRITER_ROLES,
   executionForPlanItem,
   isUsableAgentRuntime,
   stampPreviewItems,
@@ -218,7 +217,8 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
       runtimeConstraints: executorId === 'generic_agent'
         ? [
             '角色必须绑定可用的 Agent Runtime（local_builtin、cli_mmx 不是 Agent）',
-            `runtimeMode=workspace 仅允许 ${WORKSPACE_WRITER_ROLES.join('/')}，且角色当前 Runtime 必须是 cli_codex`,
+            'runtimeMode=workspace 由任务契约授权（generic_agent + runtimeMode=workspace + 声明的输出/输入/动作额度）；角色不是权限来源',
+            '实际 Runtime 必须具备已验证的适配器能力记录（版本、操作系统、隔离配置摘要匹配，结果 verified 且 nativeToolIsolation=allowlist）',
             '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
             'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
@@ -1155,7 +1155,7 @@ export async function previewPlanWithRuntime(
     // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Manager 提示同源
     `execution 的形状（带 ? 的可省略；不写契约里没有的字段）：${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
     'workspace 执行可选声明预算字段：maxToolTurns（1..32，默认 8）、maxActionsPerTurn（1..32，默认 8）、maxActionsPerRun（≤ maxToolTurns × maxActionsPerTurn）；必需输出数量超过动作预算或隔离能力探测失败会被拒绝。',
-    `只读浏览器研究（可选，首轮仅 research 角色）：仅当用户需求明确给出要访问的公开来源 URL 时，可在 execution.browserResearch.allowedOrigins 填写这些来源的 http(s) origin（不得写内网/环回地址，不得扩大范围）。必须同时满足 generic_agent、runtimeMode=\"workspace\"、agentRole=research，否则会被拒绝。用户未明确给出来源时不要启用浏览器研究，也不要编造网址。可用只读浏览器工具：${JSON.stringify(browserResearchCapabilities())}`,
+    `只读浏览器研究（可选，任务级只读授权，不按角色白名单）：仅当用户需求明确给出要访问的公开来源 URL 时，可在 execution.browserResearch.allowedOrigins 填写这些来源的 http(s) origin（不得写内网/环回地址，不得扩大范围）。必须同时满足 generic_agent、runtimeMode=\"workspace\"、任务声明 browserResearch，并由宿主为本次 Run 签发只读 Grant；任何角色只要获得同等任务级只读授权都可使用，无授权/跨 origin 跳转/写操作都会拒绝。用户未明确给出来源时不要启用浏览器研究，也不要编造网址。可用只读浏览器工具：${JSON.stringify(browserResearchCapabilities())}`,
     '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),

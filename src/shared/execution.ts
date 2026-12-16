@@ -28,6 +28,21 @@ import {
   type TaskExecution
 } from './execution-contract'
 import { normalizeResearchOrigins } from './browser-harness'
+import {
+  resolveRuntimeAdapterCapability,
+  type RuntimeAdapterCapabilityOptions,
+  type RuntimeAdapterCapabilityRecord,
+  type RuntimeAdapterCapabilityStatus,
+  type RuntimeAdapterEnvironment,
+  type RuntimeAdapterRegistry
+} from './runtime-adapter-capability'
+
+export type {
+  RuntimeAdapterCapabilityRecord,
+  RuntimeAdapterCapabilityStatus,
+  RuntimeAdapterEnvironment,
+  RuntimeAdapterRegistry
+} from './runtime-adapter-capability'
 
 // 取值与上限只在 execution-contract.ts 声明一次；这里转出给既有调用方。
 export {
@@ -177,29 +192,56 @@ export type NativeToolIsolation = 'allowlist' | 'none' | 'unverified'
 export interface WorkspaceRuntimeCapability {
   supportsWorkspace: boolean
   nativeToolIsolation: NativeToolIsolation
+  /** Present when workspace capability is denied/narrowed (HC-16). */
+  reason?: string
+  status?: RuntimeAdapterCapabilityStatus
+  /** The verified adapter record that admitted this Runtime, when available. */
+  verification?: Pick<
+    RuntimeAdapterCapabilityRecord,
+    'adapterVersion' | 'os' | 'configDigest' | 'verifiedAt' | 'result'
+  >
 }
 
 /**
- * Runtime capability declaration used by planning/confirmation. cli_codex is
- * the only adapter that provides the opt-in host-tool isolation mechanism;
- * cli-runner still probes actual model-visible tool definitions and monitors
- * runtime tool events before/while executing.
+ * Runtime capability declaration used by planning/confirmation. Access is
+ * decided from the structured adapter verification registry (runtime, adapter
+ * version, OS, config digest, capabilities, verification time and result)
+ * instead of the Runtime name string. Missing/mismatched/conflicting records
+ * fail closed with a reason. cli-runner still probes actual model-visible tool
+ * definitions and monitors runtime tool events before/while executing.
  */
-export function workspaceRuntimeCapability(runtimeId: RuntimeProviderId | string): WorkspaceRuntimeCapability {
-  if (runtimeId === 'cli_codex') {
-    return { supportsWorkspace: true, nativeToolIsolation: 'allowlist' }
+export function workspaceRuntimeCapability(
+  runtimeId: RuntimeProviderId | string,
+  options: RuntimeAdapterCapabilityOptions = {}
+): WorkspaceRuntimeCapability {
+  const resolution = resolveRuntimeAdapterCapability(runtimeId, options)
+  return {
+    supportsWorkspace: resolution.supportsWorkspace,
+    nativeToolIsolation: resolution.nativeToolIsolation,
+    status: resolution.status,
+    ...(resolution.reason ? { reason: resolution.reason } : {}),
+    ...(resolution.record
+      ? {
+          verification: {
+            adapterVersion: resolution.record.adapterVersion,
+            os: resolution.record.os,
+            configDigest: resolution.record.configDigest,
+            verifiedAt: resolution.record.verifiedAt,
+            result: resolution.record.result
+          }
+        }
+      : {})
   }
-  if (runtimeId === 'local_builtin' || runtimeId === 'cli_mmx') {
-    return { supportsWorkspace: false, nativeToolIsolation: 'none' }
-  }
-  return { supportsWorkspace: false, nativeToolIsolation: 'unverified' }
 }
 
-export function workspaceRuntimeGapReason(runtimeId: RuntimeProviderId | string): string | null {
-  const capability = workspaceRuntimeCapability(runtimeId)
+export function workspaceRuntimeGapReason(
+  runtimeId: RuntimeProviderId | string,
+  options: RuntimeAdapterCapabilityOptions = {}
+): string | null {
+  const capability = workspaceRuntimeCapability(runtimeId, options)
   if (!capability.supportsWorkspace || capability.nativeToolIsolation === 'unverified' ||
       capability.nativeToolIsolation !== 'allowlist') {
-    return '当前 Runtime 没有接入受控工作区模式，需使用已绑定的 Codex，或重新规划为推理模式。'
+    return `当前 Runtime ${runtimeId} 没有接入受控工作区模式：${capability.reason ?? '隔离能力未验证'}。需使用已验证的 Runtime，或重新规划为推理模式。`
   }
   return null
 }
@@ -212,6 +254,11 @@ export const CHANNEL_ROLES: ReadonlySet<AgentRole> = new Set([
   'channel_xiaohongshu'
 ])
 
+/**
+ * @deprecated Role names are only a planning/display default hint and are never
+ * consulted for workspace authorization. Access is derived from the task
+ * contract in shared/workspace-task-authorization.ts (HC-06).
+ */
 export const WORKSPACE_WRITER_ROLES: readonly AgentRole[] = ['coordinator', 'research', 'creative']
 
 export const MANUAL_STEP_MARK = '尚未接入自动执行器'
@@ -600,18 +647,12 @@ export function classifyExecution(input: {
       (execution.mode !== 'agent' || execution.executorId !== 'generic_agent')) {
     return { kind: 'blocked', execution, reason: '受控工作区模式仅由通用 Agent 执行器使用。' }
   }
-  if (execution.runtimeMode === 'workspace' && !WORKSPACE_WRITER_ROLES.includes(input.agentRole)) {
-    return { kind: 'blocked', execution, reason: '该角色没有工作区写入权限。' }
-  }
   if (execution.browserResearch) {
     if (execution.executorId !== 'generic_agent') {
       return { kind: 'blocked', execution, reason: '浏览器只读研究工具只由通用 Agent 执行器提供。' }
     }
     if (execution.runtimeMode !== 'workspace') {
       return { kind: 'blocked', execution, reason: '浏览器只读研究工具仅在受控工作区模式（runtimeMode=workspace）可用。' }
-    }
-    if (input.agentRole !== 'research') {
-      return { kind: 'blocked', execution, reason: '当前角色没有只读浏览器研究授权；首轮仅开放 research 角色。' }
     }
     const normalizedOrigins = normalizeResearchOrigins(execution.browserResearch.allowedOrigins)
     if (normalizedOrigins.rejected.length > 0 || normalizedOrigins.origins.length === 0) {
@@ -684,7 +725,8 @@ export function isUsableAgentRuntime(runtimeId: string): boolean {
  */
 export function executionRuntimeGapReason(
   task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>,
-  runtimeId: string
+  runtimeId: string,
+  options: RuntimeAdapterCapabilityOptions = {}
 ): string | null {
   const dispatch = classifyExecution(task)
   if (dispatch.kind !== 'run') return null
@@ -694,7 +736,7 @@ export function executionRuntimeGapReason(
     return `执行契约要求 Runtime ${requiredRuntimeId}，角色 ${task.agentRole} 当前绑定 ${runtimeId}。请更新绑定或重新规划。`
   }
   if (dispatch.execution.runtimeMode === 'workspace') {
-    const workspaceGap = workspaceRuntimeGapReason(runtimeId)
+    const workspaceGap = workspaceRuntimeGapReason(runtimeId, options)
     if (workspaceGap) return workspaceGap
   }
   if (dispatch.executorId !== 'generic_agent' || isUsableAgentRuntime(runtimeId)) return null

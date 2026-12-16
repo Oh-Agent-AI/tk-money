@@ -10,6 +10,7 @@ import type {
 } from '../../shared/contracts'
 import { loadSkillsFromDir, parseSkillMarkdown } from '../skills/skill-loader'
 import { getToolSpec, listBuiltinTools } from '../tools/tool-registry'
+import { TASK_SCOPED_WORKSPACE_TOOLS } from '../../shared/workspace-task-authorization'
 
 const WORKSPACE_ROOT = path.resolve(__dirname, '../../..')
 const SKILLS_DIR = path.join(WORKSPACE_ROOT, 'skills')
@@ -209,6 +210,9 @@ describe('tool-registry', () => {
 
     // Compliance and growth_analyst are strictly read-only
     for (const tool of tools) {
+      // Task-scoped workspace tools are authorized by the host-built task
+      // authorization (project/task/Run/outputs/inputs/quota), not by role.
+      if (TASK_SCOPED_WORKSPACE_TOOLS.has(tool.name)) continue
       if (tool.allowedRoles.includes('compliance')) {
         expect(tool.riskLevel).toBe('read')
       }

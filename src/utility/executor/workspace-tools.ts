@@ -17,13 +17,18 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import type { AgentRole, OutputSpec, RuntimeProviderId, ToolSpec } from '../../shared/contracts'
+import { AGENT_ROLES, type AgentRole, type OutputSpec, type RuntimeProviderId, type ToolSpec } from '../../shared/contracts'
 import { BROWSER_TOOL_NAMES, type BrowserToolName } from '../../shared/browser-harness'
 import {
-  WORKSPACE_WRITER_ROLES,
   outputKeyRejectionReason,
   workspaceRuntimeCapability
 } from '../../shared/execution'
+import {
+  workspaceOperationsForContract,
+  workspaceTaskAuthorizationDenial,
+  type WorkspaceTaskAuthorization,
+  type WorkspaceTaskOperation
+} from '../../shared/workspace-task-authorization'
 import type {
   InputArtifactDescriptor,
   InputChunk,
@@ -91,6 +96,11 @@ export interface WorkspaceToolContext {
   outputs: readonly OutputSpec[]
   inputs: readonly InputArtifactDescriptor[]
   stagingDir: string
+  /** Host-built task authorization; production runs always provide it. */
+  authorization?: WorkspaceTaskAuthorization
+  projectId?: string
+  taskId?: string
+  runId?: string
   drafts: Map<string, WorkspaceDraft>
   readRanges: Map<string, WorkspaceInputReadRange[]>
   budget: WorkspaceToolBudget
@@ -124,6 +134,7 @@ export interface WorkspaceToolDefinition {
   id: string
   description: string
   risk: 'read' | 'write'
+  /** Default display hint only (HC-06); admission uses the task authorization. */
   allowedRoles: readonly AgentRole[]
   inputSchema: z.ZodTypeAny
   maxBytes: number
@@ -153,7 +164,7 @@ const AGENT_READ_DELIVERY_SPEC: ToolSpec = {
   name: 'agent_read_delivery',
   description: 'Read a staged delivery draft in bounded chunks using its declared output key.',
   riskLevel: 'read',
-  allowedRoles: [...WORKSPACE_WRITER_ROLES],
+  allowedRoles: [...AGENT_ROLES],
   estimatedCostUsd: 0,
   source: 'builtin',
   status: 'implemented'
@@ -392,7 +403,7 @@ const AGENT_READ_INPUT: WorkspaceToolDefinition = {
   id: 'agent_read_input',
   description: 'Read an accepted input artifact in a bounded byte range (offset/maxBytes), returning total size, full-file SHA-256, chunk SHA-256 and the text slice.',
   risk: 'read',
-  allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+  allowedRoles: [...AGENT_ROLES],
   inputSchema: READ_INPUT_SCHEMA,
   maxBytes: MAX_INPUT_CHUNK_BYTES,
   execute: (rawInput, ctx) => {
@@ -440,7 +451,7 @@ const AGENT_WRITE_DELIVERY: WorkspaceToolDefinition = {
   id: 'agent_write_delivery',
   description: 'Stage or replace the complete text body for a declared output key. Replaces the previous draft for that key only.',
   risk: 'write',
-  allowedRoles: [...WORKSPACE_WRITER_ROLES],
+  allowedRoles: [...AGENT_ROLES],
   inputSchema: WRITE_DELIVERY_SCHEMA,
   maxBytes: WORKSPACE_MAX_DRAFT_BYTES,
   execute: (rawInput, ctx) => {
@@ -490,7 +501,7 @@ const AGENT_READ_DELIVERY: WorkspaceToolDefinition = {
   id: 'agent_read_delivery',
   description: 'Read back a staged delivery draft in a bounded byte range by output key so it can be revised across turns.',
   risk: 'read',
-  allowedRoles: [...WORKSPACE_WRITER_ROLES],
+  allowedRoles: [...AGENT_ROLES],
   inputSchema: READ_DELIVERY_SCHEMA,
   maxBytes: MAX_INPUT_CHUNK_BYTES,
   toolSpec: AGENT_READ_DELIVERY_SPEC,
@@ -544,7 +555,7 @@ const BROWSER_WORKSPACE_TOOLS: WorkspaceToolDefinition[] = BROWSER_TOOL_NAMES.ma
   id,
   description: BROWSER_TOOL_DESCRIPTIONS[id],
   risk: 'read' as const,
-  allowedRoles: ['research'] as AgentRole[],
+  allowedRoles: [...AGENT_ROLES],
   inputSchema: BROWSER_TOOL_INPUT_SCHEMAS[id],
   maxBytes: 20_000,
   execute: () => {
@@ -569,30 +580,35 @@ export function getWorkspaceToolDefinition(id: string): WorkspaceToolDefinition 
 }
 
 /**
- * Intersection of ToolSpec.allowedRoles/implementation status, the task's
- * declared contract (readable inputs/writable outputs), and Runtime workspace
- * capability. Unknown or unauthorized tools are never returned.
+ * Intersection of ToolSpec implementation status, the task-level
+ * WorkspaceTaskAuthorization (project/task/Run bound operations, output keys,
+ * input IDs and quota), the declared contract projection, and verified
+ * Runtime workspace capability. Role names are not consulted: HC-06/HC-07.
  */
 export function resolveWorkspaceTools(input: {
   runtimeId: RuntimeProviderId
+  /** Legacy hint retained for callers; never used for admission. */
   agentRole: AgentRole
   outputs: readonly OutputSpec[]
   inputs: readonly InputArtifactDescriptor[]
   /** True only when this Run has a host-issued browser research Grant. */
   browserAvailable?: boolean
+  /** Host-built task authorization; when absent, a contract projection is used. */
+  authorization?: WorkspaceTaskAuthorization
 }): WorkspaceToolDefinition[] {
   const capability = workspaceRuntimeCapability(input.runtimeId)
   if (!capability.supportsWorkspace || capability.nativeToolIsolation !== 'allowlist') return []
+  const contractOperations = new Set<WorkspaceTaskOperation>(workspaceOperationsForContract({
+    outputs: input.outputs,
+    browserAvailable: input.browserAvailable === true
+  }))
+  const effectiveOperations = input.authorization
+    ? new Set(input.authorization.operations.filter((operation) => contractOperations.has(operation)))
+    : contractOperations
   return WORKSPACE_TOOLS.filter((tool) => {
     const spec = getToolSpec(tool.id) ?? tool.toolSpec
-    if (!spec || spec.status !== 'implemented' || !spec.allowedRoles.includes(input.agentRole)) return false
-    // Reading an artifact that is not in the task's accepted input list is a
-    // recoverable tool error; keep the registered read tool available to
-    // authorized roles even when the contract currently selects zero inputs.
-    if (tool.id === 'agent_read_input') return true
-    if (tool.id === 'agent_write_delivery' || tool.id === 'agent_read_delivery') return input.outputs.length > 0
-    if (BROWSER_WORKSPACE_TOOL_IDS.has(tool.id)) return input.browserAvailable === true
-    return false
+    if (!spec || spec.status !== 'implemented') return false
+    return effectiveOperations.has(tool.id as WorkspaceTaskOperation)
   })
 }
 
@@ -601,6 +617,40 @@ export function executeWorkspaceTool(
   rawInput: unknown,
   ctx: WorkspaceToolContext
 ): WorkspaceToolResult {
+  if (ctx.authorization) {
+    const operationDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+      projectId: ctx.projectId ?? ctx.authorization.projectId,
+      taskId: ctx.taskId ?? ctx.authorization.taskId,
+      runId: ctx.runId ?? ctx.authorization.runId,
+      toolId: tool.id
+    })
+    if (operationDenial) {
+      throw new WorkspaceToolViolationError(
+        'WORKSPACE_TOOL_NOT_AUTHORIZED',
+        `任务授权拒绝工具 ${tool.id}：${operationDenial}`
+      )
+    }
+    const resolvedRoot = resolve(ctx.authorization.workspaceRoot)
+    const resolvedStaging = resolve(ctx.stagingDir)
+    let realRoot = resolvedRoot
+    let realStaging = resolvedStaging
+    try {
+      realRoot = realpathSync(resolvedRoot)
+    } catch {
+      throw new WorkspaceToolViolationError('WORKSPACE_SCOPE_PATH_ESCAPE', '任务授权的工作目录无法解析')
+    }
+    try {
+      realStaging = realpathSync(resolvedStaging)
+    } catch {
+      throw new WorkspaceToolViolationError('WORKSPACE_SCOPE_PATH_ESCAPE', '本次暂存目录无法解析')
+    }
+    if (!pathInside(realRoot, realStaging)) {
+      throw new WorkspaceToolViolationError(
+        'WORKSPACE_SCOPE_PATH_ESCAPE',
+        '本次暂存目录不在任务授权的工作目录内，拒绝跨项目/越界写入'
+      )
+    }
+  }
   const parsed = tool.inputSchema.safeParse(rawInput)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
@@ -609,6 +659,55 @@ export function executeWorkspaceTool(
       `${tool.id} 输入格式错误：${issue ? `${issue.path.join('.') || 'input'}: ${issue.message}` : parsed.error.message}`,
       { issues: parsed.error.issues }
     )
+  }
+  if (ctx.authorization) {
+    const value = parsed.data && typeof parsed.data === 'object'
+      ? parsed.data as Record<string, unknown>
+      : {}
+    const key = typeof value.key === 'string' ? value.key : undefined
+    const artifactId = typeof value.artifactId === 'string' ? value.artifactId : undefined
+    // Keep the existing recoverable protocol for undeclared keys/inputs, but
+    // only after the syntactic path-escape safety checks so those stay fatal.
+    if (tool.id === 'agent_write_delivery' || tool.id === 'agent_read_delivery') {
+      if (key !== undefined) {
+        assertDraftKeySyntax(key)
+        const formatError = outputKeyRejectionReason(key)
+        if (formatError) {
+          throw new WorkspaceToolRecoverableError('INVALID_OUTPUT_KEY', formatError, { key })
+        }
+        const keyDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+          projectId: ctx.projectId ?? ctx.authorization.projectId,
+          taskId: ctx.taskId ?? ctx.authorization.taskId,
+          runId: ctx.runId ?? ctx.authorization.runId,
+          toolId: tool.id,
+          outputKey: key
+        })
+        if (keyDenial) {
+          throw new WorkspaceToolRecoverableError(
+            'UNKNOWN_OUTPUT_KEY',
+            `交付键「${key}」未在当前任务授权中声明：${keyDenial}`,
+            { key }
+          )
+        }
+      }
+    }
+    if (tool.id === 'agent_read_input' && artifactId !== undefined) {
+      assertSafeArtifactId(artifactId)
+      const artifactDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+        projectId: ctx.projectId ?? ctx.authorization.projectId,
+        taskId: ctx.taskId ?? ctx.authorization.taskId,
+        runId: ctx.runId ?? ctx.authorization.runId,
+        toolId: tool.id,
+        artifactId
+      })
+      if (artifactDenial) {
+        throw new WorkspaceToolRecoverableError(
+          INPUT_ERROR_CODES.notAccepted,
+          `输入产物 ${artifactId} 未在当前任务授权中声明：${artifactDenial}`,
+          { artifactId }
+        )
+      }
+    }
   }
   return tool.execute(parsed.data, ctx)
 }

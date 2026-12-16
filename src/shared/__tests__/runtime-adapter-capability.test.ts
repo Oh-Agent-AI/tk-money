@@ -1,0 +1,174 @@
+import { describe, expect, it } from 'vitest'
+import {
+  DEFAULT_RUNTIME_ADAPTER_REGISTRY,
+  VERIFIED_CODEX_WORKSPACE_ADAPTER,
+  resolveRuntimeAdapterCapability,
+  type RuntimeAdapterCapabilityRecord,
+  type RuntimeAdapterRegistry
+} from '../runtime-adapter-capability'
+import {
+  classifyExecution,
+  executionRuntimeGapReason,
+  genericDocumentExecution,
+  workspaceRuntimeCapability,
+  workspaceRuntimeGapReason
+} from '../execution'
+
+function codexObserved() {
+  return {
+    runtime: VERIFIED_CODEX_WORKSPACE_ADAPTER.runtime,
+    adapterVersion: VERIFIED_CODEX_WORKSPACE_ADAPTER.adapterVersion,
+    os: VERIFIED_CODEX_WORKSPACE_ADAPTER.os,
+    configDigest: VERIFIED_CODEX_WORKSPACE_ADAPTER.configDigest
+  }
+}
+
+function record(
+  overrides: Partial<RuntimeAdapterCapabilityRecord> = {}
+): RuntimeAdapterCapabilityRecord {
+  return {
+    runtime: 'cli_test',
+    adapterVersion: 'adapter-1',
+    os: 'win32',
+    configDigest: 'config-a',
+    capabilities: { supportsWorkspace: true, nativeToolIsolation: 'allowlist' },
+    verifiedAt: '2026-12-16T00:00:00.000Z',
+    result: 'verified',
+    ...overrides
+  }
+}
+
+describe('HC-16 structured Runtime adapter capability', () => {
+  it('admits the same verified Codex adapter version/OS/config and exposes verification metadata', () => {
+    const observed = codexObserved()
+    expect(workspaceRuntimeCapability('cli_codex', { observed })).toMatchObject({
+      supportsWorkspace: true,
+      nativeToolIsolation: 'allowlist',
+      status: 'verified',
+      verification: {
+        adapterVersion: observed.adapterVersion,
+        os: observed.os,
+        configDigest: observed.configDigest,
+        result: 'verified'
+      }
+    })
+    // Legacy one-argument lookup keeps the existing Codex admission path.
+    expect(workspaceRuntimeCapability('cli_codex')).toMatchObject({
+      supportsWorkspace: true,
+      nativeToolIsolation: 'allowlist',
+      status: 'verified'
+    })
+    expect(workspaceRuntimeGapReason('cli_codex')).toBeNull()
+  })
+
+  it('fails closed with a reason when adapter version, OS or isolation config changes', () => {
+    const base = codexObserved()
+    const upgraded = resolveRuntimeAdapterCapability('cli_codex', {
+      observed: { ...base, adapterVersion: 'adapter-2' }
+    })
+    expect(upgraded).toMatchObject({
+      supportsWorkspace: false,
+      nativeToolIsolation: 'unverified',
+      status: 'version_mismatch'
+    })
+    expect(upgraded.reason).toMatch(/版本不匹配|升级/)
+
+    const otherOs = resolveRuntimeAdapterCapability('cli_codex', {
+      observed: { ...base, os: 'linux' }
+    })
+    expect(otherOs).toMatchObject({ supportsWorkspace: false, status: 'os_mismatch' })
+    expect(otherOs.reason).toContain('操作系统不匹配')
+
+    const changedConfig = resolveRuntimeAdapterCapability('cli_codex', {
+      observed: { ...base, configDigest: 'config-changed' }
+    })
+    expect(changedConfig).toMatchObject({ supportsWorkspace: false, status: 'config_mismatch' })
+    expect(changedConfig.reason).toMatch(/隔离配置摘要不匹配|重新核验/)
+
+    expect(workspaceRuntimeCapability('cli_codex', {
+      observed: { ...base, adapterVersion: 'adapter-2' }
+    })).toMatchObject({ supportsWorkspace: false, nativeToolIsolation: 'unverified' })
+    expect(workspaceRuntimeGapReason('cli_codex', {
+      observed: { ...base, configDigest: 'changed' }
+    })).toMatch(/隔离配置摘要不匹配/)
+  })
+
+  it('uses an injectable registry for verified/unverified/failed/conflicting records', () => {
+    const verified = record()
+    const registry: RuntimeAdapterRegistry = [verified]
+    expect(resolveRuntimeAdapterCapability('cli_test', {
+      registry,
+      observed: { runtime: 'cli_test', adapterVersion: 'adapter-1', os: 'win32', configDigest: 'config-a' }
+    })).toMatchObject({ supportsWorkspace: true, status: 'verified', verified: true })
+
+    expect(resolveRuntimeAdapterCapability('cli_test', {
+      registry,
+      observed: { runtime: 'cli_test', adapterVersion: 'adapter-2', os: 'win32', configDigest: 'config-a' }
+    }).supportsWorkspace).toBe(false)
+
+    const failed: RuntimeAdapterRegistry = [record({ result: 'failed', reason: '真实探测失败' })]
+    const failedResult = resolveRuntimeAdapterCapability('cli_test', { registry: failed })
+    expect(failedResult).toMatchObject({ supportsWorkspace: false, status: 'failed' })
+    expect(failedResult.reason).toContain('真实探测失败')
+
+    const unverified: RuntimeAdapterRegistry = [record({ result: 'unverified', reason: '尚未实测' })]
+    expect(resolveRuntimeAdapterCapability('cli_test', { registry: unverified })).toMatchObject({
+      supportsWorkspace: false,
+      status: 'unverified'
+    })
+
+    const conflict: RuntimeAdapterRegistry = [
+      record(),
+      record({ capabilities: { supportsWorkspace: true, nativeToolIsolation: 'none' } })
+    ]
+    const conflictResult = resolveRuntimeAdapterCapability('cli_test', {
+      registry: conflict,
+      observed: { runtime: 'cli_test', adapterVersion: 'adapter-1', os: 'win32', configDigest: 'config-a' }
+    })
+    expect(conflictResult).toMatchObject({
+      supportsWorkspace: false,
+      nativeToolIsolation: 'unverified',
+      status: 'conflict'
+    })
+    expect(conflictResult.reason).toMatch(/冲突/)
+
+    const mixedConflict = resolveRuntimeAdapterCapability('cli_test', {
+      registry: [record(), record({ result: 'failed', reason: '升级前探测失败' })],
+      observed: { runtime: 'cli_test', adapterVersion: 'adapter-1', os: 'win32', configDigest: 'config-a' }
+    })
+    expect(mixedConflict).toMatchObject({ supportsWorkspace: false, status: 'conflict' })
+
+    // Without an observed fingerprint, two verified records are ambiguous.
+    const ambiguous = resolveRuntimeAdapterCapability('cli_test', { registry: conflict })
+    expect(ambiguous.supportsWorkspace).toBe(false)
+    expect(ambiguous.status).toBe('conflict')
+  })
+
+  it('keeps HC-09: cli_dsh remains unverified by default, and unknown/media runtimes fail closed', () => {
+    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.runtime)).toEqual(['cli_codex'])
+    const dsh = workspaceRuntimeCapability('cli_dsh')
+    expect(dsh).toMatchObject({ supportsWorkspace: false, nativeToolIsolation: 'unverified' })
+    expect(dsh.reason).toMatch(/未验证|没有已验证/)
+    expect(dsh.reason).toContain('HC-09')
+
+    const unknown = workspaceRuntimeCapability('cli_unknown')
+    expect(unknown).toMatchObject({ supportsWorkspace: false, nativeToolIsolation: 'unverified' })
+    expect(unknown.reason).toContain('没有已验证的适配器能力记录')
+
+    expect(workspaceRuntimeCapability('local_builtin')).toMatchObject({
+      supportsWorkspace: false,
+      nativeToolIsolation: 'none'
+    })
+    expect(workspaceRuntimeCapability('cli_mmx')).toMatchObject({
+      supportsWorkspace: false,
+      nativeToolIsolation: 'none'
+    })
+
+    const workspaceExecution = { ...genericDocumentExecution([]), runtimeMode: 'workspace' as const }
+    const task = { execution: workspaceExecution, executionContractError: null, agentRole: 'research' as const }
+    expect(classifyExecution(task).kind).toBe('run')
+    const gap = executionRuntimeGapReason(task, 'cli_dsh')
+    expect(gap).toContain('cli_dsh')
+    expect(gap).toMatch(/未验证|没有已验证/)
+  })
+})

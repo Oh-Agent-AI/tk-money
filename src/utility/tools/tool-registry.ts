@@ -1,5 +1,9 @@
-import type { ExecutorId, ToolSpec } from '../../shared/contracts'
-import { WORKSPACE_WRITER_ROLES } from '../../shared/execution'
+import { AGENT_ROLES, type ExecutorId, type ToolSpec } from '../../shared/contracts'
+
+// NOTE (HC-06/HC-07): for the task-scoped workspace/host tools below,
+// allowedRoles is only a display/default hint. Admission is decided by the
+// host-built WorkspaceTaskAuthorization (project + task + Run + declared
+// outputs/inputs + operations + quota), never by this role list.
 
 export const EXECUTOR_ENTRY_TOOLS: Readonly<Record<ExecutorId, string>> = {
   generic_agent: 'generic_text_delivery',
@@ -234,7 +238,7 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     name: 'agent_read_input',
     description: 'Read a verified input explicitly available to the current task.',
     riskLevel: 'read',
-    allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
@@ -243,7 +247,7 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     name: 'agent_capture_frame',
     description: 'Capture a PNG frame from a declared project video using local FFmpeg.',
     riskLevel: 'write',
-    allowedRoles: [...WORKSPACE_WRITER_ROLES],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
@@ -252,7 +256,7 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
     name: 'agent_write_delivery',
     description: 'Stage a text delivery using a key declared by the current task.',
     riskLevel: 'write',
-    allowedRoles: [...WORKSPACE_WRITER_ROLES],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
@@ -279,7 +283,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'agent_read_delivery',
     description: 'Read a staged workspace delivery draft in bounded chunks by declared output key.',
     riskLevel: 'read',
-    allowedRoles: [...WORKSPACE_WRITER_ROLES],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'builtin',
     status: 'implemented'
@@ -288,7 +292,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_open',
     description: 'Open the host-issued, anonymous read-only research browser session for this Run. Input: {}. Returns leaseId; no cookie/account session is ever used.',
     riskLevel: 'read',
-    allowedRoles: ['research'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',
     status: 'implemented'
@@ -297,7 +301,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_navigate',
     description: 'Navigate the research lease to a URL whose origin is in the host-issued Grant. Input: {leaseId, url}. Returns a NavigationReceipt (loaded/failed/cancelled/blocked).',
     riskLevel: 'read',
-    allowedRoles: ['research'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',
     status: 'implemented'
@@ -306,7 +310,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_snapshot',
     description: 'Observe the currently loaded page with a bounded host-extracted text snapshot. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text, links and headings.',
     riskLevel: 'read',
-    allowedRoles: ['research'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',
     status: 'implemented'
@@ -315,7 +319,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_screenshot',
     description: 'Capture the currently loaded page into a host-registered PNG evidence receipt bound to pageRevision. Input: {leaseId, expectedRevision?}.',
     riskLevel: 'read',
-    allowedRoles: ['research'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',
     status: 'implemented'
@@ -324,7 +328,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_close',
     description: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
     riskLevel: 'read',
-    allowedRoles: ['research'],
+    allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',
     status: 'implemented'

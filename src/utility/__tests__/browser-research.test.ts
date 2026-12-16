@@ -35,13 +35,17 @@ function workspaceBrowserExecution(origins = ['https://example.com']): TaskExecu
 }
 
 describe('browser research execution contract', () => {
-  it('registers the 5 read-only browser tools as implemented, research-only and workspace-gated', () => {
+  it('registers the 5 read-only browser tools as implemented, task-scoped and workspace-gated', () => {
     for (const name of BROWSER_TOOLS) {
       const spec = getToolSpec(name)
       expect(spec?.status).toBe('implemented')
       expect(spec?.riskLevel).toBe('read')
       expect(spec?.source).toBe('browser_harness')
-      expect(spec?.allowedRoles).toEqual(['research'])
+      // HC-07: allowedRoles is only a display/default hint; any role can use
+      // the tools when the task carries the same read-only grant.
+      expect(spec?.allowedRoles).toContain('research')
+      expect(spec?.allowedRoles).toContain('creative')
+      expect(spec?.allowedRoles).toContain('growth_analyst')
     }
     expect(browserResearchCapabilities().map((tool) => tool.name)).toEqual(BROWSER_TOOLS)
     expect(browserResearchCapabilities().every((tool) => tool.riskLevel === 'read')).toBe(true)
@@ -68,7 +72,11 @@ describe('browser research execution contract', () => {
 
     const inference = { ...workspaceBrowserExecution(), runtimeMode: 'inference' as const }
     expect(classifyExecution({ execution: inference, executionContractError: null, agentRole: 'research' }).kind).toBe('blocked')
-    expect(classifyExecution({ execution: parsed.execution, executionContractError: null, agentRole: 'coordinator' }).kind).toBe('blocked')
+    expect(classifyExecution({ execution: parsed.execution, executionContractError: null, agentRole: 'research' }).kind).toBe('run')
+    // Same task-level read-only grant works for other roles too; the host
+    // Grant and origin whitelist are still required at run time.
+    expect(classifyExecution({ execution: parsed.execution, executionContractError: null, agentRole: 'coordinator' }).kind).toBe('run')
+    expect(classifyExecution({ execution: parsed.execution, executionContractError: null, agentRole: 'creative' }).kind).toBe('run')
 
     const video = { ...workspaceBrowserExecution(), executorId: 'video_research' as const }
     expect(classifyExecution({ execution: video, executionContractError: null, agentRole: 'research' }).kind).toBe('blocked')

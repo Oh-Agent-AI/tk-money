@@ -11,6 +11,11 @@ import {
 } from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
 import { newId, withTransaction } from '../db/store-shared'
+import {
+  TASK_SCOPED_WORKSPACE_TOOLS,
+  workspaceTaskAuthorizationDenial,
+  type WorkspaceTaskAuthorization
+} from '../../shared/workspace-task-authorization'
 
 export const DEFAULT_PRODUCTION_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000
 
@@ -205,7 +210,7 @@ export class GuardrailEngine {
     })
   }
 
-  check(input: GuardrailCheckInput): GuardrailDecision {
+  check(input: GuardrailCheckInput, taskAuthorization?: WorkspaceTaskAuthorization): GuardrailDecision {
     const tool = this.getToolSpec(input.toolName)
     if (!tool) {
       return this.finalize(input, {
@@ -215,8 +220,23 @@ export class GuardrailEngine {
       })
     }
 
-    // 1. Agent role permission check
-    if (!tool.allowedRoles.includes(input.agentRole)) {
+    // 1. Authorization. Task-scoped workspace/browser host tools (HC-06/HC-07)
+    // require a host-built task authorization; their allowedRoles field is
+    // only a display hint. Legacy tools keep the role separation guard.
+    if (TASK_SCOPED_WORKSPACE_TOOLS.has(tool.name)) {
+      const denial = workspaceTaskAuthorizationDenial(taskAuthorization, {
+        projectId: input.projectId,
+        taskId: input.taskId ?? '',
+        toolId: tool.name
+      })
+      if (denial) {
+        return this.finalize(input, {
+          allowed: false,
+          requiresApproval: false,
+          reason: `任务级授权拒绝工具 ${tool.name}：${denial}`
+        })
+      }
+    } else if (!tool.allowedRoles.includes(input.agentRole)) {
       return this.finalize(input, {
         allowed: false,
         requiresApproval: false,

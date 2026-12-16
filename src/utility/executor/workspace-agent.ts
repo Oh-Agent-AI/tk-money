@@ -5,6 +5,11 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { Asset, OutputSpec, Task, TaskExecution } from '../../shared/contracts'
 import { readExecutionLimits, workspaceRuntimeGapReason } from '../../shared/execution'
+import {
+  authorizeWorkspaceTask,
+  workspaceTaskAuthorizationDenial,
+  type WorkspaceTaskAuthorization
+} from '../../shared/workspace-task-authorization'
 import type { AdeStore } from '../db/store'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import {
@@ -233,21 +238,38 @@ export async function runWorkspaceAgent(input: {
   const workspaceGap = workspaceRuntimeGapReason(request.runtimeId)
   if (workspaceGap) throw new Error(workspaceGap)
   const limits = readExecutionLimits(execution)
+  const authorizationResult = authorizeWorkspaceTask({
+    projectId: task.projectId,
+    taskId: task.id,
+    runId,
+    workspaceRoot: request.workDir,
+    roleLabel: task.agentRole,
+    execution,
+    outputs,
+    browserGrant: browser
+      ? { grantId: browser.grantId, allowedOrigins: browser.allowedOrigins }
+      : null
+  })
+  if (!authorizationResult.ok) {
+    throw new Error(`WORKSPACE_TASK_NOT_AUTHORIZED：${authorizationResult.reason}`)
+  }
+  const authorization: WorkspaceTaskAuthorization = authorizationResult.authorization
   const allowedTools = resolveWorkspaceTools({
     runtimeId: request.runtimeId,
     agentRole: task.agentRole,
     outputs,
     inputs: artifactInputs.inputs,
-    browserAvailable: Boolean(browser)
+    browserAvailable: Boolean(browser),
+    authorization
   })
   if (allowedTools.length === 0) {
-    throw new Error('WORKSPACE_TOOL_UNAVAILABLE：当前任务契约与角色没有可用的受控工作区工具')
+    throw new Error('WORKSPACE_TOOL_UNAVAILABLE：当前任务契约与运行时能力没有可用的受控工作区工具')
   }
   const allowedToolIds = new Set(allowedTools.map((tool) => tool.id))
   const videoById = new Map(input.videos?.map((asset) => [asset.id, asset]))
   const captureSpec = getToolSpec(CAPTURE_FRAME)
   if (videoById.size > 0 && outputs.some(({ kind }) => kind === 'image') &&
-      captureSpec?.status === 'implemented' && captureSpec.allowedRoles.includes(task.agentRole)) {
+      captureSpec?.status === 'implemented' && authorization.operations.includes('agent_capture_frame')) {
     allowedToolIds.add(CAPTURE_FRAME)
   }
   const requiredOutputs = outputs.filter(({ required }) => required).map(({ key }) => key)
@@ -276,6 +298,10 @@ export async function runWorkspaceAgent(input: {
     outputs,
     inputs: artifactInputs.inputs,
     stagingDir,
+    authorization,
+    projectId: task.projectId,
+    taskId: task.id,
+    runId,
     drafts,
     readRanges,
     budget,
@@ -595,7 +621,19 @@ export async function runWorkspaceAgent(input: {
           if (!allowedToolIds.has(toolId)) {
             throw new WorkspaceToolViolationError(
               'WORKSPACE_TOOL_NOT_AUTHORIZED',
-              `角色 ${task.agentRole} 无权调用工具 ${toolId}`
+              `当前任务授权未包含工具 ${toolId}（角色 ${task.agentRole} 仅作审计标签）`
+            )
+          }
+          const authorizationDenial = workspaceTaskAuthorizationDenial(authorization, {
+            projectId: task.projectId,
+            taskId: task.id,
+            runId,
+            toolId
+          })
+          if (authorizationDenial) {
+            throw new WorkspaceToolViolationError(
+              'WORKSPACE_TOOL_NOT_AUTHORIZED',
+              `任务级授权拒绝工具 ${toolId}：${authorizationDenial}`
             )
           }
           const decision = guardrails.check({
@@ -606,7 +644,7 @@ export async function runWorkspaceAgent(input: {
             agentRole: task.agentRole,
             toolName: toolId,
             estimatedCostUsd: 0
-          })
+          }, authorization)
           if (!decision.allowed) {
             throw new WorkspaceToolViolationError(
               'WORKSPACE_TOOL_GUARDRAIL_BLOCKED',
