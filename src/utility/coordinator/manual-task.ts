@@ -3,7 +3,7 @@
  *
  * 与模型提案走同一份规则：新任务必须显式声明 execution（交由人工处理的选 human），
  * 账号 / SKU 归属、阶段与平台能力、执行契约、输入与输出都由宿主校验；不通过时不写入任何任务。
- * 手工创建没有 CEO 原文，因此不授权任何浏览器来源。
+ * 手工创建没有 CEO 原文，不能新增浏览器来源授权；来源只认当前项目中已登记且有效的结构化授权。
  */
 import type { CreateTaskInput, SkillMeta, Task, TaskType } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'

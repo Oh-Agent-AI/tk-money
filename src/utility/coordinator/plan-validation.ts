@@ -5,7 +5,9 @@
  * - stage：proposal（提案）/ preview（预览成卡）/ patch（计划变更）/ confirm（确认）/ pre_execute（执行前）
  * - 范围：Coordinator 传本次规划的账号、SKU 范围与可用技能；其余入口默认项目内全部活跃账号，
  *   技能目录由调用方提供（没有目录就不校验技能，生产接线必须提供）
- * - browserAuthorizationText：授权浏览器来源的 CEO 原文；Plan Patch 与事件唤醒的回合传空串，等于不授权任何来源
+ * - browserAuthorizationText：本轮 CEO 明确授权浏览器来源的原文；只在提案/预览入口作为尚未登记授权时的
+ *   临时依据。通过校验后入口把来源登记为结构化授权；确认、补丁、事件重放必须命中已登记且有效的授权。
+ *   网页内容、事件上下文与模型输出不能通过该字段获得授权。
  *
  * 每个问题都带：错误码、任务键、字段路径、原因、修复建议，以及「补资源或补授权后原样重试能否通过」。
  * 所有校验都发生在写入之前——被拒绝时不会留下孤立任务、部分目标或外部调用。
@@ -27,10 +29,14 @@ import {
   videoExecution
 } from '../../shared/execution'
 import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
-import { normalizeBrowserOrigin } from '../../shared/browser-harness'
+import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
+import { browserOriginsInRequest } from '../../shared/browser-source-authorization'
 import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
+import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
 import type { AdeStore } from '../db/store'
+
+export { browserOriginsInRequest } from '../../shared/browser-source-authorization'
 
 export type PlanValidationStage = 'proposal' | 'preview' | 'patch' | 'confirm' | 'pre_execute'
 
@@ -99,8 +105,8 @@ export interface PlanValidationScope {
   skuIds: ReadonlySet<string> | null
   /** 已加载的技能目录；undefined 表示本次没有目录，不校验技能范围。 */
   skills?: readonly SkillMeta[]
-  /** 授权浏览器来源的 CEO 原文；空串表示不授权任何来源。 */
-  browserAuthorizationText: string
+  /** 本轮 CEO 原文（仅在提案/预览入口作为待登记授权的临时依据）；空串表示没有新的原文授权。 */
+  browserAuthorizationText?: string
 }
 
 export interface PlanValidationContext {
@@ -108,6 +114,8 @@ export interface PlanValidationContext {
   projectId: string
   stage: PlanValidationStage
   scope: PlanValidationScope
+  /** 测试可注入的当前时间，用于核对授权期限。 */
+  now?: Date
 }
 
 /** 模型或人工提交的一项任务；execution 是尚未经宿主认可的原始值。 */
@@ -155,16 +163,6 @@ export function formatPlanIssues(issues: readonly PlanIssue[], limit = 5): strin
     .map(({ code, taskKey, field, reason, resolution }) =>
       `${taskKey ? `任务「${taskKey}」` : '计划'}[${code}] · ${field}：${reason} → ${resolution}`)
     .join('；')
-}
-
-/** 从 CEO 原文里取出明确给出的公开来源 origin；模型不能自行添加授权来源。 */
-export function browserOriginsInRequest(text: string): Set<string> {
-  const origins = new Set<string>()
-  for (const [candidate] of (text ?? '').matchAll(/https?:\/\/[^\s<>"'\x60，。；！？、）】]+/gi)) {
-    const origin = normalizeBrowserOrigin(candidate.replace(/[),.;!?\]]+$/, ''))
-    if (origin) origins.add(origin)
-  }
-  return origins
 }
 
 function skillAppliesTo(skill: SkillMeta, account: AccountTrack | null): boolean {
@@ -231,9 +229,6 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     add(PLAN_ISSUE_CODES.SKU_OUT_OF_SCOPE, 'skuId', 'SKU 超出所选范围',
       '选择允许的 SKU，或为无需商品的任务填 null。')
   }
-  if (sku && account?.stage === 'warmup') {
-    add(PLAN_ISSUE_CODES.WARMUP_SKU, 'skuId', 'warmup 阶段不允许绑定 SKU', '为该账号制定无需 SKU 的任务。')
-  }
   if (sku && account && isPublishTask &&
       (!account.capabilities.canAttachProduct || !getPlatformProfile(account.platform)?.supportsProductAttachment)) {
     add(PLAN_ISSUE_CODES.PRODUCT_ATTACHMENT_UNAVAILABLE, 'skuId', '账号或平台未开放商品绑定',
@@ -289,13 +284,27 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
   }
   const execution = parsed.execution
 
+  // HC-03：warmup 账号可以读取商品资料、做内部研究或离线草稿；只有对外推广/挂车
+  // （publish、渠道角色、视频/内容包产出等）引用 SKU 才被拒。实际发布/挂车仍由下文
+  // 平台能力、发布审批与运行时 attach_product 护栏逐层拦截。
+  if (sku && account?.stage === 'warmup' && isWarmupSkuExternalPromotion({
+    taskType: draft.taskType,
+    agentRole,
+    execution
+  })) {
+    add(PLAN_ISSUE_CODES.WARMUP_SKU, 'skuId', 'warmup 阶段不允许对外推广或挂车任务引用 SKU',
+      '把该项改为内部研究、商品资料读取或离线草稿任务，或为无需对外推广的任务解除 SKU 绑定。')
+  }
+
   if (execution.browserResearch) {
-    const userOrigins = browserOriginsInRequest(scope.browserAuthorizationText)
+    // 结构化授权是唯一可复用的授权依据；本轮 CEO 原文只作为提案通过后会被持久化的临时依据。
+    const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, projectId, { now: ctx.now })
+    const provisionalOrigins = browserOriginsInRequest(scope.browserAuthorizationText ?? '')
     for (const origin of execution.browserResearch.allowedOrigins) {
-      if (!userOrigins.has(origin)) {
+      if (!authorizedOrigins.has(origin) && !provisionalOrigins.has(origin)) {
         add(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
-          `浏览器研究来源 ${origin} 未在当前用户需求中出现，模型不能自行添加授权来源`,
-          '只填写用户明确给出的公开来源 origin；请用户在需求里写明要访问的来源，或不要启用浏览器研究。')
+          `浏览器研究来源 ${origin} 没有当前项目内有效的结构化授权（未授权、已过期、已撤销或不属于当前任务）`,
+          '请由 CEO 在宿主侧显式授权该来源并给出用途与期限，或改用有效授权内的来源；模型和网页内容不能自行授权。')
       }
     }
   }
@@ -399,7 +408,7 @@ export const CONFIRM_SKIPPABLE_ISSUE_CODES: ReadonlySet<string> = new Set([
  * 执行前复核可变条件：任务创建后账号或 SKU 被删除、挪到别的项目时不得继续启动。
  * 历史任务（没有显式契约）同样复核归属，其余执行条件仍由执行器自己的门禁负责。
  */
-export function validateTaskBeforeExecution(store: AdeStore, task: Task): PlanIssue[] {
+export function validateTaskBeforeExecution(store: AdeStore, task: Task, now: Date = new Date()): PlanIssue[] {
   const issues: PlanIssue[] = []
   const push = (code: string, field: string, reason: string): void => {
     issues.push({ code, severity: 'block', field, taskKey: task.id, reason, resolution: '请重新规划这项任务。', retryable: false })
@@ -411,6 +420,22 @@ export function validateTaskBeforeExecution(store: AdeStore, task: Task): PlanIs
   const sku = task.skuId ? store.getSku(task.skuId) : null
   if (task.skuId && (!sku || sku.projectId !== task.projectId)) {
     push(PLAN_ISSUE_CODES.SKU_OUT_OF_SCOPE, 'skuId', `任务引用的 SKU ${task.skuId} 已不存在或不属于当前项目`)
+  }
+  if (account?.stage === 'warmup' && task.skuId && isWarmupSkuExternalPromotion({
+    taskType: task.taskType,
+    agentRole: task.agentRole,
+    execution: task.execution
+  })) {
+    push(PLAN_ISSUE_CODES.WARMUP_SKU, 'skuId', `账号「${account.name}」处于 warmup 阶段，不能执行引用 SKU 的对外推广或挂车任务`)
+  }
+  if (task.execution?.browserResearch) {
+    const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, task.projectId, { taskId: task.id, now })
+    for (const origin of task.execution.browserResearch.allowedOrigins) {
+      if (!authorizedOrigins.has(origin)) {
+        push(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
+          `浏览器研究来源 ${origin} 的任务授权已过期、被撤销或未覆盖当前任务`)
+      }
+    }
   }
   return issues
 }

@@ -4,7 +4,7 @@
  * 首版只接受四种变更，且只能改尚未启动（todo 且没有任何 AgentRun）的计划内任务。
  * 版本号来自持久化的 plan_confirmations.version；整个补丁在一个事务内应用并递增一次版本，
  * 事务末尾重新校验计划依赖图。新增任务走统一计划校验（INT-13）；补丁没有 CEO 原文，
- * 不授权任何浏览器来源。
+ * 不能新增浏览器来源授权，只有此前已登记且仍有效的结构化授权可以覆盖新任务的来源。
  */
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
 import type { PlanPreviewItem, SkillMeta, Task, UpdateTaskInput } from '../../shared/contracts'
@@ -74,7 +74,8 @@ function createTaskFromPatchItem(
     skills?: readonly SkillMeta[]
   }
 ): Task {
-  // 与提案、预览、手工创建同一份规则（INT-13）；补丁不授权浏览器来源
+  // 与提案、预览、手工创建同一份规则（INT-13）；补丁不能新增浏览器来源授权，
+  // 但会按当前项目中仍有效的结构化授权重新核验。
   const normalized = normalizeManagerPlanItemForHost(store, projectId, item, projectPlanScope({
     browserAuthorizationText: '',
     ...(options.skills ? { skills: options.skills } : {})

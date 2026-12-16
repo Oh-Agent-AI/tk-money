@@ -24,6 +24,7 @@ import { createManualTask } from '../coordinator/manual-task'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { PlanInputError } from '../coordinator/plan-errors'
 import { confirmPlan, PlanProposalError, previewPlanWithRuntime } from '../coordinator/planner'
+import { validatePlanItem, validateTaskBeforeExecution } from '../coordinator/plan-validation'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
 let tempDir: string
@@ -286,6 +287,13 @@ const COUNTEREXAMPLES: Counterexample[] = [
     items: () => [baseItem({ taskType: 'content', agentRole: 'creative', accountTrackId: 'warmupAccountA', skuId: 'skuA' })]
   },
   {
+    name: '养号期挂车发布', code: 'WARMUP_SKU',
+    items: () => [baseItem({
+      taskType: 'publish', agentRole: 'channel_tiktok', accountTrackId: 'warmupAccountA', skuId: 'skuA',
+      requiresHumanConfirm: true, execution: humanExecution()
+    })]
+  },
+  {
     name: '未登记的能力', code: 'CAPABILITY_UNREGISTERED',
     items: () => [baseItem({ requiredCapabilities: ['time_travel'] })],
     skip: {
@@ -409,6 +417,112 @@ describe('INT-13 确认阶段重读当前状态', () => {
       expect(() => confirmPlan(store, { previewToken, projectId })).toThrow(/RUNTIME_UNAVAILABLE/)
       store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_codex', projectId })
       expect(confirmPlan(store, { previewToken, projectId }).createdTasks).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+describe('HC-03 养号账号的内部商品研究与对外推广区分', () => {
+  it('warmup 账号的内部研究/离线草稿引用 SKU 在四个入口都被接受', async () => {
+    const fixture = await setup()
+    const { store, projectId, ids } = fixture
+    try {
+      let seq = 0
+      for (const entry of ALL_ENTRIES) {
+        seq += 1
+        const item = resolveIds({
+          ...baseItem({
+            key: `internal-${seq}`,
+            title: '内部商品资料研究与离线草稿',
+            taskType: 'research',
+            agentRole: 'research',
+            accountTrackId: 'warmupAccountA',
+            skuId: 'skuA'
+          })
+        }, ids) as Record<string, unknown>
+        const outcome = await submitThrough(entry, fixture, [item], seq)
+        expect(outcome.codes, entry).toEqual([])
+      }
+      // 种子计划 1 项 + Plan Patch 追加 1 项 + 手工创建 1 项；Coordinator/Manager 只出预览。
+      expect(store.listTasks(projectId)).toHaveLength(3)
+      const warmupSkuTasks = store.listTasks(projectId).filter((task) =>
+        task.accountTrackId === ids.warmupAccountA && task.skuId === ids.skuA)
+      expect(warmupSkuTasks).toHaveLength(2)
+      expect(warmupSkuTasks.every((task) => task.taskType === 'research')).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('warmup 账号的对外推广任务引用 SKU 即使执行方式是文档也继续被拒', async () => {
+    const fixture = await setup()
+    const { store, projectId, ids } = fixture
+    try {
+      const content = store.createTask({
+        projectId,
+        accountTrackId: ids.warmupAccountA,
+        skuId: ids.skuA,
+        taskType: 'content',
+        agentRole: 'creative',
+        title: '养号期对外推广',
+        execution: genericExecution() as unknown as TaskExecution
+      })
+      expect(validateTaskBeforeExecution(store, content).map(({ code }) => code)).toContain('WARMUP_SKU')
+
+      const allowed = store.createTask({
+        projectId,
+        accountTrackId: ids.warmupAccountA,
+        skuId: ids.skuA,
+        taskType: 'research',
+        agentRole: 'research',
+        title: '内部商品研究',
+        execution: genericExecution() as unknown as TaskExecution
+      })
+      expect(validateTaskBeforeExecution(store, allowed)).toEqual([])
+
+      const publish = store.createTask({
+        projectId,
+        accountTrackId: ids.warmupAccountA,
+        skuId: ids.skuA,
+        taskType: 'publish',
+        agentRole: 'channel_tiktok',
+        title: '养号期挂车发布',
+      })
+      expect(validateTaskBeforeExecution(store, publish).map(({ code }) => code)).toContain('WARMUP_SKU')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('warmup 账号的 general 离线文案任务引用 SKU 被接受，仍不执行对外发布', async () => {
+    const fixture = await setup()
+    const { store, projectId, ids } = fixture
+    try {
+      const validated = validatePlanItem(
+        { store, projectId, stage: 'preview', scope: { accountIds: null, skuIds: null, browserAuthorizationText: '' } },
+        {
+          key: 'offline-copy',
+          title: '商品卖点离线文案草稿',
+          taskType: 'general',
+          agentRole: 'coordinator',
+          accountTrackId: ids.warmupAccountA,
+          skuId: ids.skuA,
+          skills: [],
+          estimatedCostUsd: 0,
+          requiresHumanConfirm: false,
+          execution: genericExecution({
+            expectedOutputs: [{
+              key: 'copy',
+              kind: 'document',
+              required: true,
+              acceptanceCriteria: ['只生成内部离线草稿，不对外发布']
+            }]
+          })
+        }
+      )
+      expect(validated.issues).toEqual([])
+      expect(validated.item?.skuId).toBe(ids.skuA)
     } finally {
       store.close()
     }

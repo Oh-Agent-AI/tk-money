@@ -11,6 +11,7 @@ import type { AccountStage, PlanPreview, PlanPreviewItem, Project, SkillMeta } f
 import type { ManagerPlanItem, ManagerPlanProposal } from '../../shared/manager-contracts'
 import { stampPreviewItem } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
+import { ensureBrowserSourceAuthorizationsFromCeoPrompt } from '../db/browser-source-authorizations'
 import { preparePlanObjective } from './objective-proposal'
 import { PlanInputError } from './plan-errors'
 import { validatePlanGraph } from './plan-graph'
@@ -23,21 +24,22 @@ import {
 
 /** 项目内全部活跃账号与 SKU；技能目录与浏览器来源授权由调用方补充。 */
 export function projectPlanScope(options: {
-  browserAuthorizationText: string
+  browserAuthorizationText?: string
   skills?: readonly SkillMeta[]
-} = { browserAuthorizationText: '' }): PlanValidationScope {
+} = {}): PlanValidationScope {
   return {
     accountIds: null,
     skuIds: null,
     ...(options.skills ? { skills: options.skills } : {}),
-    browserAuthorizationText: options.browserAuthorizationText
+    ...(options.browserAuthorizationText ? { browserAuthorizationText: options.browserAuthorizationText } : {})
   }
 }
 
 /**
  * 宿主重新核实一个 ManagerPlanItem：归属、阶段与平台能力、技能、执行契约、输入与输出都走统一规则；
  * 展示信息与执行契约由宿主重算，不信任模型填写的值。
- * 缺省范围不授权任何浏览器来源——Plan Patch 与事件唤醒的回合没有 CEO 原文可以授权。
+ * 缺省范围不授权任何浏览器来源——Plan Patch 与事件唤醒的回合没有 CEO 原文可以授权；
+ * 它们必须命中此前由宿主登记、仍然有效的结构化来源授权。
  */
 export function normalizeManagerPlanItemForHost(
   store: AdeStore,
@@ -89,8 +91,9 @@ export function buildPlanPreviewFromManagerProposal(
     throw new PlanInputError('PLAN_PROPOSAL_INVALID', '计划提案至少需要一项任务')
   }
 
+  const browserAuthorizationText = input.browserAuthorizationText ?? input.prompt ?? ''
   const scope = projectPlanScope({
-    browserAuthorizationText: input.browserAuthorizationText ?? input.prompt ?? '',
+    browserAuthorizationText,
     ...(input.skills ? { skills: input.skills } : {})
   })
   const items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item, scope))
@@ -131,6 +134,21 @@ export function buildPlanPreviewFromManagerProposal(
   // 目标已确认的提案在展示前就校验局部 KR 引用；待确认提案仍会成卡，但确认时被宿主拒绝。
   if (preview.objectiveProposal?.needsConfirmation !== true) {
     preparePlanObjective({ store, projectId, preview, items: stamped })
+  }
+  // HC-08：提案通过校验后，才把本轮 CEO 原文明确给出且计划实际引用的来源登记为
+  // 结构化授权（项目范围、用途、到期时间与原文证据哈希）；待确认/事件回合不会自动新增授权。
+  const usedBrowserOrigins = [...new Set(stamped.flatMap((item) =>
+    item.execution?.browserResearch?.allowedOrigins ?? []))]
+  if (usedBrowserOrigins.length > 0 && browserAuthorizationText.trim()) {
+    const browserTitles = [...new Set(stamped
+      .filter((item) => item.execution?.browserResearch)
+      .map((item) => item.title))]
+    ensureBrowserSourceAuthorizationsFromCeoPrompt(store, {
+      projectId,
+      text: browserAuthorizationText,
+      onlyOrigins: usedBrowserOrigins,
+      purpose: `只读浏览器研究：${browserTitles.join('、').slice(0, 200) || '公开来源调研'}`
+    })
   }
   rememberPlanPreview(preview, store, 'manager')
   return preview

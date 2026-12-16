@@ -9,6 +9,7 @@ import {
   workspaceTaskAuthorizationDenial
 } from '../../shared/workspace-task-authorization'
 import { setBrowserMainRpcTransportForTest } from '../browser/browser-client'
+import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
 import { AdeStore } from '../db/store'
 import {
   executeWorkspaceTool,
@@ -352,6 +353,11 @@ describe('HC-07 task-level read-only browser authorization', () => {
   it('issues a host Grant and runs the read-only browser flow for a creative-role task', async () => {
     const { store, guardrails, project, dataDir } = setup('creative')
     try {
+      grantBrowserSourceAuthorization(store, {
+        projectId: project.id,
+        origins: ['https://example.com'],
+        purpose: 'HC-07 任务级只读浏览器授权测试'
+      })
       const execution = browserExecution()
       const task = store.createTask({
         projectId: project.id,
@@ -428,6 +434,11 @@ describe('HC-07 task-level read-only browser authorization', () => {
   it('denies browser tools when the host Grant cannot be issued', async () => {
     const { store, guardrails, project, dataDir } = setup('creative')
     try {
+      grantBrowserSourceAuthorization(store, {
+        projectId: project.id,
+        origins: ['https://example.com'],
+        purpose: 'HC-07 宿主 Grant 失败测试'
+      })
       const task = store.createTask({
         projectId: project.id,
         title: '无宿主 Grant 的浏览请求',

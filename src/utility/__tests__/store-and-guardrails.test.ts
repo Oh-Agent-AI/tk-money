@@ -366,7 +366,7 @@ describe('AdeStore, GuardrailEngine & Coordinator Planner', () => {
     expect(sellingCreative).toBeDefined()
     expect(sellingCreative!.skills).toContain('stage-conversion')
     expect(sellingCreative!.skills).toContain('replication-fast-clone')
-    expect(sellingCreative!.skills).toContain('export-jianying-draft')
+    expect(sellingCreative!.skills).not.toContain('export-jianying-draft')
     expect(sellingCreative!.skuId).not.toBeNull()
 
     const warmupCreative = result.createdTasks.find(

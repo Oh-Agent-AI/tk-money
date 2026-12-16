@@ -16,6 +16,7 @@ import type {
   TaskStatus
 } from '../../shared/contracts'
 import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
+import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
@@ -1594,8 +1595,12 @@ async function executeComplianceTask(ctx: {
   const project = store.getProject(task.projectId)
 
   if (account?.stage === 'warmup') {
-    if (task.skuId !== null) {
-      issues.push(`账号「${account.name}」处于 warmup 养号阶段，禁止关联挂车 SKU`)
+    if (task.skuId !== null && isWarmupSkuExternalPromotion({
+      taskType: task.taskType,
+      agentRole: task.agentRole,
+      execution: task.execution
+    })) {
+      issues.push(`账号「${account.name}」处于 warmup 养号阶段，禁止对外推广或挂车任务关联 SKU`)
     }
     if (task.publishCopy && /小黄车|挂车|购物车|shop\s*link/i.test(task.publishCopy)) {
       issues.push(`账号「${account.name}」处于 warmup 养号阶段，发布文案不得包含挂车导购引导`)

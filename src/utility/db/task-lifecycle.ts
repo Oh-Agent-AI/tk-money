@@ -6,7 +6,11 @@ import {
   OPTIONAL_ATTACHMENT_KINDS
 } from '../../shared/execution'
 import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
-import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import {
+  declaredVideoReplicationRequirements,
+  deliveryRejectionReason,
+  jianyingDraftDeliveryRejectionReason
+} from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
@@ -203,6 +207,22 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
       if (!account || account.projectId !== task.projectId) throw new Error('内容任务的目标账号无效')
       assertPackagePlatform(readContentPackage(asset), account.platform)
     }
+  }
+  // HC-04：显式交付契约要求剪映草稿/商品复刻时逐项核验实际文件；未声明的任务不受这些专业要求约束。
+  const declaredRequirements = declaredVideoReplicationRequirements(task.execution)
+  if (declaredRequirements.jianyingDraft) {
+    const drafts = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+      .filter((asset) => asset.kind === 'jianying_draft')
+    if (drafts.length === 0) {
+      throw new Error('无法验收：显式交付契约要求剪映草稿包，但任务没有关联的 jianying_draft 产物')
+    }
+    const latestVersion = Math.max(...drafts.map((asset) => asset.versionNo))
+    const latestDrafts = drafts.filter((asset) => asset.versionNo === latestVersion)
+    const rejection = latestDrafts.map((asset) => jianyingDraftDeliveryRejectionReason(asset)).find(Boolean)
+    if (rejection) throw new Error(`无法验收：${rejection}`)
+  }
+  if (declaredRequirements.productReplication && !task.skuId) {
+    throw new Error('无法验收：显式交付契约要求商品实拍复刻，但任务未绑定目标 SKU')
   }
   return assets
 }

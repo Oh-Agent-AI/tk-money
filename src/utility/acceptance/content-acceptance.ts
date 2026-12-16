@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { assertStructuredCsv, readStructuredDelivery } from './structured-data'
 import { readContentPackage } from './content-package'
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
-import type { Asset, AssetVerificationStatus, Task } from '../../shared/contracts'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Asset, AssetVerificationStatus, Task, TaskExecution } from '../../shared/contracts'
 
 export interface VideoClassificationInput {
   fileBytes: number
@@ -159,6 +160,87 @@ export function deliveryRejectionReason(
     if (!asset.durationMs || asset.durationMs <= 0) {
       return `视频 ${asset.id} 没有有效时长，不能当作可解码成片`
     }
+  }
+  return null
+}
+
+export interface DeclaredVideoReplicationRequirements {
+  jianyingDraft: boolean
+  productReplication: boolean
+}
+
+/**
+ * HC-04：视频复刻的专业验收要求只有在显式交付契约的必需输出 acceptanceCriteria 里写明时才算，
+ * 不再由角色或执行器自动继承商品外观/剪映草稿标准。
+ */
+export function declaredVideoReplicationRequirements(
+  execution: TaskExecution | null | undefined
+): DeclaredVideoReplicationRequirements {
+  if (!execution || execution.executorId !== 'video_replication') {
+    return { jianyingDraft: false, productReplication: false }
+  }
+  const criteria = execution.expectedOutputs
+    .filter((output) => output.required)
+    .flatMap((output) => output.acceptanceCriteria)
+    .join('\n')
+  return {
+    jianyingDraft: /剪映|capcut|jianying|可编辑草稿|草稿包/i.test(criteria),
+    productReplication: /商品.*(实拍|复刻|外观)|实物.*(一致|复刻|实拍)|实拍.*(槽位|商品)|外观一致/.test(criteria)
+  }
+}
+
+/**
+ * 显式要求剪映草稿时，逐项核对实际文件：可编辑工程目录、draft_content.json 的轨道结构、
+ * Resources 内至少有真实素材，并核对登记哈希，不能用空目录或降级素材包冒充。
+ */
+export function jianyingDraftDeliveryRejectionReason(asset: Asset): string | null {
+  if (asset.kind !== 'jianying_draft') return null
+  if (!asset.filePath || !existsSync(asset.filePath)) {
+    return `剪映草稿包 ${asset.id} 源目录缺失或不可读`
+  }
+  let stat: ReturnType<typeof statSync>
+  try {
+    stat = statSync(asset.filePath)
+  } catch {
+    return `剪映草稿包 ${asset.id} 源目录缺失或不可读`
+  }
+  if (!stat.isDirectory()) {
+    return `剪映草稿包 ${asset.id} 不是有效的可编辑草稿目录（只有 draft_meta 素材包不算草稿）`
+  }
+  const contentPath = join(asset.filePath, 'draft_content.json')
+  if (!existsSync(contentPath)) {
+    return `剪映草稿包 ${asset.id} 缺少 draft_content.json`
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(contentPath, 'utf8')) as { tracks?: unknown }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tracks)) {
+      return `剪映草稿包 ${asset.id} 的 draft_content.json 缺少 tracks 轨道结构`
+    }
+  } catch {
+    return `剪映草稿包 ${asset.id} 的 draft_content.json 无法解析`
+  }
+  const resourcesDir = join(asset.filePath, 'Resources')
+  if (!existsSync(resourcesDir)) {
+    return `剪映草稿包 ${asset.id} 缺少 Resources 素材目录`
+  }
+  try {
+    const resourceFiles = readdirSync(resourcesDir).filter((name) => {
+      const fullPath = join(resourcesDir, name)
+      return statSync(fullPath).isFile() && statSync(fullPath).size > 0
+    })
+    if (resourceFiles.length === 0) {
+      return `剪映草稿包 ${asset.id} 的 Resources 没有有效素材文件`
+    }
+  } catch {
+    return `剪映草稿包 ${asset.id} 的 Resources 无法读取`
+  }
+  try {
+    const actualSha256 = fileSha256Sync(contentPath)
+    if ((asset.sha256 ?? '').trim().toLowerCase() !== actualSha256) {
+      return `剪映草稿包 ${asset.id} 的 draft_content.json 哈希与登记不一致（文件可能被改动或替换）`
+    }
+  } catch {
+    return `剪映草稿包 ${asset.id} 的 draft_content.json 无法读取`
   }
   return null
 }
