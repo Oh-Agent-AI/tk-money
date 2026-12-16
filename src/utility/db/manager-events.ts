@@ -140,7 +140,8 @@ const MANAGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'task_failed',
   'task_review_ready',
   'metric_updated',
-  'work_order_recheck'
+  'work_order_recheck',
+  'scheduled_check'
 ])
 
 function rowToManagerEvent(row: SqlRow): ManagerEventRecord {
@@ -602,4 +603,38 @@ export function retryManagerEvent(
     metadataJson: JSON.stringify({ eventId })
   })
   return getManagerEvent(store, eventId)
+}
+
+/**
+ * 撤回一条尚未领取的 pending 事件（例如领取前复核发现调度已停用或工单已关闭）。
+ * 仅用于宿主复核后的作废：只改 pending，不覆盖别人已领取的状态；
+ * 尝试历史不新增（没有发生领取），last_error 留原因供审计。
+ */
+export function withdrawPendingManagerEvent(
+  store: AdeStore,
+  projectId: string,
+  eventId: string,
+  reason: string,
+  at: string = nowIso()
+): boolean {
+  const changes = Number(
+    store.db
+      .prepare(
+        `UPDATE manager_events
+            SET status = 'processed', processed_at = ?, lease_expires_at = NULL, last_error = ?
+          WHERE project_id = ? AND event_id = ? AND status = 'pending'`
+      )
+      .run(at, reason, projectId, eventId).changes
+  )
+  if (changes !== 1) return false
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.event_withdrawn',
+    eventType: 'manager_event',
+    decision: 'blocked',
+    reason: '领取前复核未通过，撤回未领取的 pending 事件：' + reason,
+    metadataJson: JSON.stringify({ eventId, reason })
+  })
+  return true
 }

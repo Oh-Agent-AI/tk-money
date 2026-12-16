@@ -62,6 +62,7 @@ import {
 } from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
 import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
+import { admitScheduledCheckEvent } from '../scheduler/service'
 import { DEFAULT_MANAGER_TURN_BUDGET } from '../../shared/manager-contracts'
 import type { runStructuredCli } from '../runtime/cli-runner'
 
@@ -215,6 +216,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   const managerEventDispatcher = createManagerEventDispatcher({
     store,
     gate: managerTurnGate,
+    // ADE-13：调度检查在真正领取前再按当前版本 / 授权 / 预算 / 关闭状态复核一遍。
+    admission: (event) => admitScheduledCheckEvent(store, event, Date.now()),
     // AA-05：原授权总额度跨回合累计（3 × 默认单回合额度），检查点持久化到 run_checkpoints。
     longRun: {
       totalBudget: DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET,

@@ -441,6 +441,12 @@ export interface ManagerLongRunOptions {
   }) => string[]
 }
 
+export interface ManagerEventAdmission {
+  allowed: boolean
+  code?: string
+  reason?: string
+}
+
 export interface ManagerEventDispatcherOptions {
   store: AdeStore
   runTurn: ManagerEventTurnRunner
@@ -455,6 +461,11 @@ export interface ManagerEventDispatcherOptions {
   maxAttempts?: number
   /** AA-05：启用持久检查点与跨回合总额度。缺省不启用（旧行为）。 */
   longRun?: ManagerLongRunOptions
+  /**
+   * 可选：领取前按当前状态再复核一次（例如调度检查的版本/授权/预算/关闭状态）。
+   * 返回 allowed=false 的事件本轮不领取；由调用方决定保留 pending 还是撤回。
+   */
+  admission?: (event: ManagerEventRecord) => ManagerEventAdmission
 }
 
 export type ManagerEventDrainStatus = 'empty' | 'rate_limited' | 'processed' | 'failed'
@@ -476,6 +487,8 @@ export interface ManagerEventDrainResult {
   needsManualEventIds?: string[]
   /** 租约版本已变（被恢复后重新领取）的迟到回执，只进了审计 */
   staleEventIds?: string[]
+  /** 领取前复核未通过、本轮未领取的事件 */
+  admissionDenied?: Array<{ eventId: string; code: string; reason: string }>
 }
 
 /** 合并跨回合的外部请求 ID：同一 requestId 以最新一次记录为准。 */
@@ -532,9 +545,36 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
       }
     }
 
+    // 领取前最后复核：不通过的事件本轮不领走（调用方可在 admission 中撤回 pending 事件）。
+    let admittedIds = eventIds
+    let admissionDenied: Array<{ eventId: string; code: string; reason: string }> = []
+    if (options.admission) {
+      admittedIds = []
+      for (const event of events) {
+        const verdict = options.admission(event)
+        if (verdict.allowed) {
+          admittedIds.push(event.eventId)
+        } else {
+          admissionDenied.push({
+            eventId: event.eventId,
+            code: verdict.code ?? 'ADMISSION_DENIED',
+            reason: verdict.reason ?? '领取前复核未通过'
+          })
+        }
+      }
+      if (admittedIds.length === 0) {
+        return {
+          status: 'empty',
+          eventIds: [],
+          remainingPending: countPendingManagerEvents(store, projectId),
+          ...(admissionDenied.length > 0 ? { admissionDenied } : {})
+        }
+      }
+    }
+
     // 领取：只有仍为 pending 且到了时间的事件才会被领走，每个事件带上新的租约版本
     const turnId = `mgr_event_${randomUUID().replace(/-/g, '').slice(0, 12)}`
-    const claims = claimManagerEvents(store, projectId, eventIds, turnId, {
+    const claims = claimManagerEvents(store, projectId, admittedIds, turnId, {
       leaseMs,
       at,
       includeNotDue: force

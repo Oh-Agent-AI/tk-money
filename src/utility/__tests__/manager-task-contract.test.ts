@@ -53,7 +53,7 @@ function downgradeTaskContractToV23(dbPath: string): void {
 
 describe('Manager 任务契约落库（SPEC V1.1 §7.3）', () => {
   it('v23 旧库升级到 v24：升级前备份保留、旧任务原样保留、新列为 NULL 且重复迁移幂等', () => {
-    expect(SCHEMA_VERSION).toBe(35)
+    expect(SCHEMA_VERSION).toBe(36)
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
     const first = new AdeStore(dbPath)
@@ -101,7 +101,8 @@ describe('Manager 任务契约落库（SPEC V1.1 §7.3）', () => {
         { version: 32, name: 'work_order_core_v32' },
         { version: 33, name: 'work_order_acceptance_v33' },
         { version: 34, name: 'work_order_blockers_v34' },
-        { version: 35, name: 'worker_collaboration_v35' }
+        { version: 35, name: 'worker_collaboration_v35' },
+        { version: 36, name: 'scheduler_hooks_v36' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'tasks')).toEqual(expect.arrayContaining([

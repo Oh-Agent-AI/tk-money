@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 35
+export const SCHEMA_VERSION = 36
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1815,6 +1815,141 @@ const MIGRATIONS: MigrationSpec[] = [
           ON collab_messages(target_task_id, status, created_at);
       `)
     }
+  },
+  {
+    version: 36,
+    name: 'scheduler_hooks_v36',
+    up: (db) => {
+      // TK-Money V1.4 R4 M4 — ADE-13 持久化调度 / ADE-14 生命周期 Hooks。
+      // 全部为新增表；不改既有 manager_events 路径或其它表结构。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scheduler_schedules (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT REFERENCES work_orders(id) ON DELETE SET NULL,
+          name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+          purpose TEXT NOT NULL CHECK (length(trim(purpose)) > 0),
+          trigger_json TEXT NOT NULL,
+          timezone TEXT NOT NULL,
+          rule_version INTEGER NOT NULL DEFAULT 1 CHECK (rule_version >= 1),
+          executor TEXT NOT NULL CHECK (executor IN ('manager')),
+          required_scopes_json TEXT NOT NULL DEFAULT '[]',
+          cost_limit_usd REAL NOT NULL DEFAULT 0 CHECK (cost_limit_usd >= 0),
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+          missed_policy TEXT NOT NULL DEFAULT 'coalesce'
+            CHECK (missed_policy IN ('coalesce', 'run_each')),
+          next_run_at TEXT,
+          last_scheduled_slot TEXT,
+          last_receipt_json TEXT,
+          depends_on_schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          disabled_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduler_schedules_due
+          ON scheduler_schedules(enabled, next_run_at);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_schedules_project
+          ON scheduler_schedules(project_id, enabled);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_schedules_order
+          ON scheduler_schedules(order_id);
+
+        CREATE TABLE IF NOT EXISTS scheduler_checks (
+          check_key TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT REFERENCES work_orders(id) ON DELETE SET NULL,
+          order_version INTEGER NOT NULL DEFAULT 0 CHECK (order_version >= 0),
+          purpose TEXT NOT NULL,
+          window_start TEXT NOT NULL,
+          window_end TEXT NOT NULL,
+          rule_version INTEGER NOT NULL DEFAULT 0 CHECK (rule_version >= 0),
+          schedule_id TEXT REFERENCES scheduler_schedules(id) ON DELETE SET NULL,
+          required_scopes_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'candidate'
+            CHECK (status IN ('candidate', 'queued', 'consumed', 'blocked', 'cancelled')),
+          missed_count INTEGER NOT NULL DEFAULT 0 CHECK (missed_count >= 0),
+          sources_json TEXT NOT NULL DEFAULT '[]',
+          queued_event_id TEXT,
+          last_gate_code TEXT,
+          last_gate_reason TEXT,
+          lease_owner TEXT,
+          lease_version INTEGER NOT NULL DEFAULT 0 CHECK (lease_version >= 0),
+          lease_expires_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          consumed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduler_checks_project
+          ON scheduler_checks(project_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_checks_event
+          ON scheduler_checks(queued_event_id);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_checks_lease
+          ON scheduler_checks(status, lease_expires_at);
+
+        CREATE TABLE IF NOT EXISTS scheduler_occurrences (
+          id TEXT PRIMARY KEY,
+          schedule_id TEXT NOT NULL REFERENCES scheduler_schedules(id) ON DELETE CASCADE,
+          slot_key TEXT NOT NULL,
+          scheduled_for TEXT NOT NULL,
+          check_key TEXT NOT NULL REFERENCES scheduler_checks(check_key) ON DELETE CASCADE,
+          missed INTEGER NOT NULL DEFAULT 0 CHECK (missed IN (0, 1)),
+          created_at TEXT NOT NULL,
+          UNIQUE (schedule_id, slot_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduler_occurrences_check
+          ON scheduler_occurrences(check_key);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_occurrences_schedule
+          ON scheduler_occurrences(schedule_id, scheduled_for);
+
+        CREATE TABLE IF NOT EXISTS scheduler_external_receipts (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          schedule_id TEXT NOT NULL REFERENCES scheduler_schedules(id) ON DELETE CASCADE,
+          occurrence_id TEXT NOT NULL REFERENCES scheduler_occurrences(id) ON DELETE CASCADE,
+          check_key TEXT NOT NULL,
+          external_action_key TEXT NOT NULL UNIQUE CHECK (length(trim(external_action_key)) > 0),
+          status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'unknown')),
+          amount_usd REAL,
+          receipt_json TEXT NOT NULL DEFAULT '{}',
+          recorded_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduler_external_receipts_schedule
+          ON scheduler_external_receipts(schedule_id, recorded_at);
+        CREATE INDEX IF NOT EXISTS idx_scheduler_external_receipts_check
+          ON scheduler_external_receipts(check_key);
+
+        CREATE TABLE IF NOT EXISTS lifecycle_hook_sources (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          label TEXT NOT NULL DEFAULT '',
+          secret TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          disabled_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_hook_sources_project
+          ON lifecycle_hook_sources(project_id, enabled);
+
+        CREATE TABLE IF NOT EXISTS lifecycle_hook_deliveries (
+          id TEXT PRIMARY KEY,
+          source_id TEXT NOT NULL REFERENCES lifecycle_hook_sources(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          replay_id TEXT NOT NULL,
+          received_at TEXT NOT NULL,
+          decision TEXT NOT NULL CHECK (decision IN ('accepted', 'rejected')),
+          code TEXT NOT NULL,
+          reason TEXT NOT NULL DEFAULT '',
+          payload_hash TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          check_key TEXT,
+          UNIQUE (source_id, replay_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_hook_deliveries_project
+          ON lifecycle_hook_deliveries(project_id, received_at);
+        CREATE INDEX IF NOT EXISTS idx_lifecycle_hook_deliveries_check
+          ON lifecycle_hook_deliveries(check_key);
+      `)
+    }
   }
 ]
 
@@ -1915,7 +2050,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v34 新增工单阻塞、blocker sourceEvent 账本与复查运行状态，升级前留一份可回退备份
       { exists: hasSchema, version: 34, suffix: 'work-order-blockers-v34' },
       // v35 新增 Worker 独立 scope、资源租约、产物共享与协作消息表，升级前留一份可回退备份
-      { exists: hasSchema, version: 35, suffix: 'worker-collaboration-v35' }
+      { exists: hasSchema, version: 35, suffix: 'worker-collaboration-v35' },
+      // v36 新增持久化调度、候选检查/租约/逐笔回执与生命周期 hook 来源/重放账本，升级前留一份可回退备份
+      { exists: hasSchema, version: 36, suffix: 'scheduler-hooks-v36' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

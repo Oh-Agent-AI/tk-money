@@ -101,6 +101,7 @@ import { getCeoInbox, markCeoInboxRead } from './db/work-order-inbox'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
+import { runSchedulerTickForAllProjects } from './scheduler/service'
 import { appendBotMessage } from './bot/messages'
 import { createOkrRuntime } from './okr/service'
 import { AdeStore } from './db/store'
@@ -255,6 +256,13 @@ export function createUtilityRuntime(options?: {
     void Promise.resolve()
       .then(async () => {
         bot.runDueChecksForAllProjects()
+        try {
+          // ADE-13：复用现有 10 分钟检查定时器物化到期调度并过门禁入队（不调用模型）。
+          runSchedulerTickForAllProjects(store)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.error(`[scheduler] 定时调度检查失败: ${msg}`)
+        }
         await bot.processManagerEventsForAllProjects()
       })
       .catch((err) => {
