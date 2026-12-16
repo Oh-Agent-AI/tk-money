@@ -147,7 +147,7 @@ function seedV34ThenDowngrade(): { dbPath: string; projectId: string; orderId: s
 
 describe('数据库迁移 v34：工单阻塞与复查', () => {
   it('v33 升级到 v34：备份、新表/索引/约束正确，可写可读；删 v34 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(34)
+    expect(SCHEMA_VERSION).toBe(35)
     const { dbPath, projectId, orderId } = seedV34ThenDowngrade()
     const backupPath = dbPath + '.before-work-order-blockers-v34.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -156,7 +156,7 @@ describe('数据库迁移 v34：工单阻塞与复查', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 34, name: 'work_order_blockers_v34' })
+      expect(rows.at(-1)).toEqual({ version: 35, name: 'worker_collaboration_v35' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])

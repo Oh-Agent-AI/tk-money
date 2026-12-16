@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 34
+export const SCHEMA_VERSION = 35
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1663,6 +1663,158 @@ const MIGRATIONS: MigrationSpec[] = [
           ON work_order_recheck_runs(project_id, last_checked_at);
       `)
     }
+  },
+  {
+    version: 35,
+    name: 'worker_collaboration_v35',
+    up: (db) => {
+      // TK-Money V1.4 R4 AA-08：多 Worker 独立运行范围、资源租约、产物共享/读取与协作消息。
+      // 全部为新增表；不改既有表结构或数据。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS collab_worker_scopes (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          worker_id TEXT NOT NULL CHECK (length(trim(worker_id)) > 0),
+          workspace_dir TEXT NOT NULL CHECK (length(trim(workspace_dir)) > 0),
+          input_version TEXT NOT NULL CHECK (length(trim(input_version)) > 0),
+          input_hash TEXT NOT NULL,
+          input_manifest_json TEXT NOT NULL DEFAULT '{}',
+          baseline_version INTEGER NOT NULL CHECK (baseline_version >= 1),
+          budget_json TEXT NOT NULL DEFAULT '{}',
+          usage_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'completed', 'cancelled')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          closed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_collab_worker_scopes_order
+          ON collab_worker_scopes(order_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_collab_worker_scopes_task
+          ON collab_worker_scopes(task_id, status);
+        CREATE INDEX IF NOT EXISTS idx_collab_worker_scopes_project
+          ON collab_worker_scopes(project_id, created_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_worker_scopes_workspace
+          ON collab_worker_scopes(workspace_dir);
+
+        CREATE TABLE IF NOT EXISTS collab_resource_leases (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          scope_id TEXT NOT NULL REFERENCES collab_worker_scopes(id) ON DELETE CASCADE,
+          resource_kind TEXT NOT NULL
+            CHECK (resource_kind IN ('account', 'file_write', 'browser_page', 'publish_target')),
+          resource_key TEXT NOT NULL CHECK (length(trim(resource_key)) > 0),
+          lease_token TEXT NOT NULL,
+          fence INTEGER NOT NULL CHECK (fence >= 1),
+          status TEXT NOT NULL DEFAULT 'held'
+            CHECK (status IN ('held', 'released', 'expired')),
+          acquired_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          released_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_resource_leases_held
+          ON collab_resource_leases(resource_kind, resource_key) WHERE status = 'held';
+        CREATE INDEX IF NOT EXISTS idx_collab_resource_leases_scope
+          ON collab_resource_leases(scope_id, status);
+        CREATE INDEX IF NOT EXISTS idx_collab_resource_leases_resource
+          ON collab_resource_leases(resource_kind, resource_key, fence);
+
+        CREATE TABLE IF NOT EXISTS collab_artifact_shares (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          source_scope_id TEXT NOT NULL REFERENCES collab_worker_scopes(id) ON DELETE CASCADE,
+          source_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          target_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          artifact_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+          artifact_version_no INTEGER NOT NULL CHECK (artifact_version_no >= 1),
+          artifact_sha256 TEXT NOT NULL,
+          series_key TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+          created_at TEXT NOT NULL,
+          revoked_at TEXT,
+          revoked_by TEXT,
+          revoke_reason TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_artifact_shares_active
+          ON collab_artifact_shares(artifact_id, target_task_id) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_collab_artifact_shares_target
+          ON collab_artifact_shares(target_task_id, status);
+        CREATE INDEX IF NOT EXISTS idx_collab_artifact_shares_source
+          ON collab_artifact_shares(source_task_id, status);
+        CREATE INDEX IF NOT EXISTS idx_collab_artifact_shares_artifact
+          ON collab_artifact_shares(artifact_id);
+
+        CREATE TABLE IF NOT EXISTS collab_artifact_reads (
+          id TEXT PRIMARY KEY,
+          share_id TEXT NOT NULL REFERENCES collab_artifact_shares(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          reader_scope_id TEXT NOT NULL REFERENCES collab_worker_scopes(id) ON DELETE CASCADE,
+          reader_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          artifact_id TEXT NOT NULL,
+          artifact_version_no INTEGER NOT NULL CHECK (artifact_version_no >= 1),
+          sha256 TEXT NOT NULL,
+          observed_sha256 TEXT,
+          byte_length INTEGER,
+          status TEXT NOT NULL
+            CHECK (status IN ('valid', 'stale', 'revoked', 'failed')),
+          error_code TEXT,
+          error_message TEXT,
+          read_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_collab_artifact_reads_share
+          ON collab_artifact_reads(share_id, read_at);
+        CREATE INDEX IF NOT EXISTS idx_collab_artifact_reads_reader
+          ON collab_artifact_reads(reader_scope_id, status, read_at);
+
+        CREATE TABLE IF NOT EXISTS collab_messages (
+          id TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL UNIQUE,
+          seq INTEGER NOT NULL CHECK (seq >= 1),
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          order_id TEXT NOT NULL REFERENCES work_orders(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL DEFAULT 'request'
+            CHECK (kind IN ('request', 'response', 'notice')),
+          message_version INTEGER NOT NULL DEFAULT 1 CHECK (message_version >= 1),
+          source_scope_id TEXT NOT NULL REFERENCES collab_worker_scopes(id) ON DELETE CASCADE,
+          source_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          source_worker_id TEXT NOT NULL,
+          target_scope_id TEXT REFERENCES collab_worker_scopes(id) ON DELETE SET NULL,
+          target_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          target_worker_id TEXT,
+          baseline_version INTEGER NOT NULL CHECK (baseline_version >= 1),
+          artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+          question TEXT NOT NULL CHECK (length(trim(question)) > 0),
+          status TEXT NOT NULL DEFAULT 'unread'
+            CHECK (status IN ('unread', 'read', 'completed', 'cancelled')),
+          result TEXT,
+          result_json TEXT,
+          reply_to_request_id TEXT,
+          fingerprint TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          read_at TEXT,
+          read_by_scope_id TEXT,
+          completed_at TEXT,
+          completed_by_scope_id TEXT,
+          UNIQUE (order_id, seq),
+          CHECK (target_scope_id IS NOT NULL OR target_task_id IS NOT NULL OR target_worker_id IS NOT NULL)
+        );
+        CREATE INDEX IF NOT EXISTS idx_collab_messages_order
+          ON collab_messages(order_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_collab_messages_target_scope
+          ON collab_messages(target_scope_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_collab_messages_target_task
+          ON collab_messages(target_task_id, status, created_at);
+      `)
+    }
   }
 ]
 
@@ -1761,7 +1913,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v33 新增验收证据、归因观察、签收快照与待复核标记，升级前留一份可回退备份
       { exists: hasSchema, version: 33, suffix: 'work-order-acceptance-v33' },
       // v34 新增工单阻塞、blocker sourceEvent 账本与复查运行状态，升级前留一份可回退备份
-      { exists: hasSchema, version: 34, suffix: 'work-order-blockers-v34' }
+      { exists: hasSchema, version: 34, suffix: 'work-order-blockers-v34' },
+      // v35 新增 Worker 独立 scope、资源租约、产物共享与协作消息表，升级前留一份可回退备份
+      { exists: hasSchema, version: 35, suffix: 'worker-collaboration-v35' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
