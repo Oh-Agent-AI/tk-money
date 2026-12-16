@@ -551,6 +551,23 @@ function runProbeCommand(
   })
 }
 
+/**
+ * Host-side provenance for an already-resolved CLI: the first bounded line of
+ * `--version` (or the package.json fallback). Probe failures return null and
+ * never make a Runtime available; callers decide how to record that fact.
+ */
+export async function probeCliVersion(
+  resolved: ResolvedCommand,
+  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS
+): Promise<string | null> {
+  try {
+    const probe = await runProbeCommand(resolved, ['--version'], timeoutMs)
+    return extractVersionLine(probe.stdout, probe.stderr) ?? readFallbackPackageVersion(resolved)
+  } catch {
+    return null
+  }
+}
+
 function parseMmxAuthStatus(probe: ProbeOutput): {
   authStatus: RuntimeInfo['authStatus']
   detail: string | null

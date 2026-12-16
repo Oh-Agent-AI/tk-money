@@ -114,6 +114,14 @@ export interface RuntimeAdapterCapabilityOptions {
 }
 
 /**
+ * Runtime id and host adapter contract version. These are the host implementation's
+ * own version labels (NOT the Codex CLI semver): the capability record and the
+ * host-side probe observation must derive adapterVersion from this same constant.
+ */
+export const CODEX_WORKSPACE_ADAPTER_RUNTIME = 'cli_codex'
+export const CODEX_WORKSPACE_ADAPTER_VERSION = 'codex-host-tools-allowlist/v1'
+
+/**
  * Baseline record for the existing host-tools-only Codex path. It preserves
  * the already-documented allowlist capability, but now records the adapter
  * contract version, OS and isolation config summary so a future version or
@@ -123,17 +131,21 @@ export interface RuntimeAdapterCapabilityOptions {
  * workspace execution; this record is the planning/admission gate.
  */
 export const VERIFIED_CODEX_WORKSPACE_ADAPTER: RuntimeAdapterCapabilityRecord = Object.freeze({
-  runtime: 'cli_codex',
-  adapterVersion: 'codex-host-tools-allowlist/v1',
+  runtime: CODEX_WORKSPACE_ADAPTER_RUNTIME,
+  adapterVersion: CODEX_WORKSPACE_ADAPTER_VERSION,
   os: 'win32',
-  configDigest: 'host-tools-only;ignore-user-config;ignore-rules;ephemeral;web_search=disabled;mcp_servers={};native-features-disabled/v1',
+  // sha256 over the actual host-tools-only isolation argv (disabled feature list +
+  // config args + exec args); see computeCodexWorkspaceConfigDigest() in
+  // utility/runtime/codex-workspace-adapter-probe.ts. A config change changes this
+  // digest and therefore fails closed until the capability record is re-verified.
+  configDigest: 'sha256:e032f3c485208fd10cbcccafed9540997717f36562603a3a1c8525e92b94da01',
   capabilities: Object.freeze({
     supportsWorkspace: true,
     nativeToolIsolation: 'allowlist' as const
   }),
   verifiedAt: '2026-12-16T00:00:00.000Z',
   result: 'verified' as const,
-  evidence: 'cli-runner.ts CODEX_HOST_TOOL_EXEC_ARGS + probeCodexWorkspaceToolIsolation (existing verified Codex allowlist path)'
+  evidence: 'cli-runner.ts CODEX_HOST_TOOL_EXEC_ARGS + probeCodexWorkspaceToolIsolation (existing verified Codex allowlist path); configDigest is the host-computed sha256 of those isolation args'
 })
 
 export const DEFAULT_RUNTIME_ADAPTER_REGISTRY: RuntimeAdapterRegistry = Object.freeze([

@@ -75,6 +75,10 @@ import {
   type BrainCliRuntimeId,
   type StructuredCliResult
 } from '../runtime/cli-runner'
+import {
+  probeCodexWorkspaceAdapter,
+  verifyAndRecordCodexWorkspaceAdapter
+} from '../runtime/codex-workspace-adapter-probe'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec } from '../tools/tool-registry'
 import { createObjectiveFromDraftWithMapping } from '../okr/objective-setup'
 import {
@@ -1284,6 +1288,7 @@ export async function previewPlanWithRuntime(
         )
       }))
     )}`,
+    'Runtime 观测说明：绑定 cli_codex 且 workspace.status=observation_missing 时，如任务适合受控工作区，仍可提交 execution.runtimeMode="workspace"；宿主会在校验前运行真实 Codex 隔离探测并把观测写入宿主记录，通过后才放行，失败时请改为 inference。适配器指纹只能由宿主探测产生。',
     `可引用输入产物：${JSON.stringify(referenceableAssets)}`,
     '输入产物说明：只有 isAccepted=true 的 ID 可写入 execution.inputArtifactIds；origin=imported_asset 表示导入素材、未绑定任务，不是已验收上游；isAccepted=false 的产物仅用于识别，不得引用。',
     `不可选的项目产物：${JSON.stringify(nonReferenceableAssets)}`,
@@ -1454,30 +1459,35 @@ export async function previewPlanWithRuntime(
             effort: binding.effort ?? null,
             logPath: attempt === 1 ? logPath : join(runWorkDir, 'repair', 'run.log')
           })
-      preview = validateProposal(cliRes)
-      const workspaceItems = preview.items.filter((item) => item.execution?.runtimeMode === 'workspace')
-      if (workspaceItems.length > 0) {
-        // checkCodexWorkspaceIsolation 是异步的；confirmPlan 保持同步 API 兼容，
-        // 因此把真实能力探测放在同样异步的规划阶段，探测失败进入一次修复（可改为 inference）。
+      // HC-16：宿主观测是 workspace 校验的前提（validatePlanItem 读取 hostObservations）。
+      // 因此在 validateProposal 之前就跑真实 Codex 探测并落库观测，否则空库会永远
+      // observation_missing；探测失败记录 failed/unverified 后仍走既有一次修复（可改 inference）。
+      const workspaceItems = cliRes.data.items.filter((item) =>
+        item.execution?.runtimeMode === 'workspace')
+      const codexWorkspaceItems = workspaceItems.filter((item) =>
+        store.getRuntimeBinding(item.agentRole, projectId).runtimeId === 'cli_codex')
+      if (codexWorkspaceItems.length > 0) {
         const probe = workspaceIsolationProbe ??
-          (cliRunnerOverride ? null : checkCodexWorkspaceIsolation)
+          (cliRunnerOverride ? null : probeCodexWorkspaceAdapter)
         if (probe) {
           const probeResult = await probe()
-          if (!probeResult.ok) {
-            const reason = probeResult.reason ??
+          const verification = await verifyAndRecordCodexWorkspaceAdapter(store, { probeOutcome: probeResult })
+          if (!verification.ok) {
+            const reason = verification.reason ?? probeResult.reason ??
               `Codex 原生工具隔离探测失败${probeResult.tools.length > 0 ? `：${probeResult.tools.join('、')}` : ''}`
             throw new PlanProposalError([{
               code: 'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
               // 用户升级 Codex 或清理自定义工具后，同一份提案原样重试即可通过
               severity: 'block', retryable: true,
               field: 'execution.runtimeMode',
-              taskKey: workspaceItems[0].key,
+              taskKey: codexWorkspaceItems[0]!.key,
               reason,
               resolution: '升级 Codex、移除自定义工具/配置，或把任务的 runtimeMode 改为 inference 后重新提交计划。'
             }])
           }
         }
       }
+      preview = validateProposal(cliRes)
     } catch (error) {
       const issues = proposalIssues(error)
       if (!issues) throw error
