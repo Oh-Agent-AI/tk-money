@@ -1,5 +1,7 @@
 # TK-Money V1.3 UI/UX 与经营流程验收规格
 
+> V1.4 实施入口为 [R4 统一规格](TK_MONEY_V1.4_R4_AGENT_OPERATIONS_SPEC.md)。保留原 UX 回归用例，新增收件箱、现场接管和版本审查见第 7、24 章及联合验收清单。
+
 **版本 1.0 · 评审稿**　适用对象为产品、设计、桌面端、Utility、Agent 与测试负责人。
 
 审查基线为本地 `fix/v13-review@aef426d`，包含远端 `feat/v13-contracts@f824a51` 之后的两个修复提交。本文补充《TK-Money 产品迭代规格 V1.3》及 [V1.3 共享契约与任务包](TK_MONEY_V13_MODEL_ALLOCATION_AND_TASK_PACKS.md)。UX 编号用于追踪用户体验，INT 编号沿用原研发任务，T 编号沿用原测试计划。同一项能力只实现一次。
