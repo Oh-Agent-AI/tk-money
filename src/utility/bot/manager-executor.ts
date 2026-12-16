@@ -262,7 +262,7 @@ function performManagerAction(
         actions: [confirmPlanAction()]
       })
       store.setBotPendingPlanToken(projectId, preview.previewToken)
-      return applied(`已生成计划预览 ${preview.previewToken}（消息 ${message.id}），等待 CEO 确认`)
+      return applied(`已生成计划预览 ${preview.previewToken}（消息 ${message.id}），创建时等待 CEO 确认，当前状态请查看计划卡片`)
     }
 
     case 'propose_plan_patch': {

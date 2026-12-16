@@ -156,3 +156,14 @@ describe('metricScopeLabel', () => {
     expect(metricScopeLabel({ kind: 'platform_metric' })).toBe('平台指标')
   })
 })
+
+describe('历史管理回执', () => {
+  it('说明旧计划回执中的等待状态属于创建时，同时保留其他审批信息', async () => {
+    const { parseBotRichBlocks } = await import('./chat-helpers')
+    const text = '【管理动作回执】\n- action：applied（已生成计划预览 plan_123（消息 msg_456），等待 CEO 确认）\n- 其他审批：等待 CEO 确认'
+    const rendered = JSON.stringify(parseBotRichBlocks(text))
+    expect(rendered).toContain('创建时等待 CEO 确认，当前状态请查看计划卡片')
+    expect(rendered).toContain('其他审批：等待 CEO 确认')
+    expect(JSON.stringify(parseBotRichBlocks('已生成计划预览 plan_123（消息 msg_456），等待 CEO 确认'))).not.toContain('创建时等待')
+  })
+})

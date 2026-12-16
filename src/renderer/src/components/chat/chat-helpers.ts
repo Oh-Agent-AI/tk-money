@@ -44,7 +44,22 @@ function isTableSeparatorLine(line: string): boolean {
 
 export function parseBotRichBlocks(text: string): ChatRichBlock[] {
   const blocks: ChatRichBlock[] = []
+  // 旧回执记录的是创建计划时的状态，避免将历史状态理解为实时状态。
   const lines = text.split(/\r?\n/)
+  let inManagementReceipts = false
+  for (let index = 0; index < lines.length; index++) {
+    if (lines[index].trim() === '【管理动作回执】') {
+      inManagementReceipts = true
+      continue
+    }
+    if (inManagementReceipts && /^【.+】$/.test(lines[index].trim())) inManagementReceipts = false
+    if (inManagementReceipts) {
+      lines[index] = lines[index].replace(
+        /(已生成计划预览 [^\s（）]+（消息 [^（）]+），)等待 CEO 确认(?=）|$)/g,
+        '$1创建时等待 CEO 确认，当前状态请查看计划卡片'
+      )
+    }
+  }
   let i = 0
 
   while (i < lines.length) {
