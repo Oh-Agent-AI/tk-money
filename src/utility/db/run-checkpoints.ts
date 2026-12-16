@@ -208,6 +208,19 @@ export interface SaveRunCheckpointInput {
   policyFingerprint?: string | null
   configFingerprint?: string | null
   reason?: string | null
+  /** 续跑领取租约后，新 attempt 的首个检查点带上的 lease 归属（仅 INSERT 生效）。 */
+  lease?: { owner: string; version: number; expiresAt: string }
+  /** 带租约尝试的写入围栏：更新必须仍匹配当前 lease_owner / lease_version。 */
+  leaseFence?: { owner: string; version: number }
+}
+
+/** 旧 leaseVersion / 旧 owner 的迟到写入会被条件更新拒绝并抛此错误。 */
+export class RunCheckpointLeaseFenceError extends Error {
+  readonly code = 'LEASE_VERSION_CHANGED'
+  constructor(message = '检查点租约已失效：旧 lease 不能再写入检查点') {
+    super(message)
+    this.name = 'RunCheckpointLeaseFenceError'
+  }
 }
 
 /**
@@ -222,20 +235,27 @@ export function saveRunCheckpoint(
   const now = nowIso()
   const usage = normalizeRunCheckpointUsage(input.usage)
   const budget = normalizeRunCheckpointBudget(input.budget)
+  if (
+    input.lease && input.leaseFence &&
+    (input.lease.owner !== input.leaseFence.owner || input.lease.version !== input.leaseFence.version)
+  ) {
+    throw new RunCheckpointLeaseFenceError('检查点租约围栏与写入的 lease 不一致')
+  }
   return withTransaction(store, () => {
     const existing = store.db
       .prepare('SELECT * FROM run_checkpoints WHERE scope = ? AND scope_key = ? AND attempt_key = ?')
       .get(input.scope, input.scopeKey, input.attemptKey) as SqlRow | undefined
     if (existing) {
       const id = String(existing.id)
-      store.db
+      const fence = input.leaseFence
+      const changes = Number(store.db
         .prepare(
           `UPDATE run_checkpoints
               SET status = ?, input_version = ?, baseline_version = ?, accepted_outputs_json = ?,
                   usage_json = ?, budget_json = ?, external_requests_json = ?, pending_actions_json = ?,
                   next_action = ?, progress_json = ?, policy_fingerprint = ?, config_fingerprint = ?,
                   reason = ?, updated_at = ?
-            WHERE id = ?`
+            WHERE id = ?${fence ? ' AND lease_owner = ? AND lease_version = ?' : ''}`
         )
         .run(
           input.status ?? String(existing.status),
@@ -256,8 +276,14 @@ export function saveRunCheckpoint(
             : input.configFingerprint,
           input.reason === undefined ? (existing.reason == null ? null : String(existing.reason)) : input.reason,
           now,
-          id
+          id,
+          ...(fence ? [fence.owner, fence.version] : [])
         )
+        .changes
+      )
+      if (changes !== 1) {
+        throw new RunCheckpointLeaseFenceError()
+      }
       return { checkpoint: getRunCheckpoint(store, id)!, created: false }
     }
 
@@ -303,6 +329,11 @@ export function saveRunCheckpoint(
         now,
         now
       )
+    if (input.lease) {
+      store.db
+        .prepare('UPDATE run_checkpoints SET lease_owner = ?, lease_version = ?, lease_expires_at = ? WHERE id = ?')
+        .run(input.lease.owner, input.lease.version, input.lease.expiresAt, id)
+    }
     return { checkpoint: getRunCheckpoint(store, id)!, created: true }
   })
 }

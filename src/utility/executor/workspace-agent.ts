@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { constants, copyFileSync, readFileSync, statSync } from 'node:fs'
+import { constants, copyFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
@@ -58,9 +58,11 @@ import type { BrowserWorkspaceBridge } from '../browser/browser-client'
 import { isBrowserToolName } from '../browser/browser-client'
 import { readSkillChunk, SKILL_READ_DEFAULT_CHARS, SKILL_READ_MAX_CHARS, type WorkerSkillDocument } from './skill-prompt'
 import type {
+  WorkerCheckpointAttemptLimits,
   WorkerWorkspaceAttemptUsage,
   WorkerWorkspaceCheckpointSnapshot,
-  WorkerWorkspaceCheckpointStopKind
+  WorkerWorkspaceCheckpointStopKind,
+  WorkerWorkspaceResumeState
 } from './worker-checkpoints'
 
 const CAPTURE_FRAME = 'agent_capture_frame'
@@ -299,6 +301,11 @@ export async function runWorkspaceAgent(input: {
   skillDocuments?: WorkerSkillDocument[]
   /** AA-05-W：轮次结束 / 终止节点交给 generic_agent 的检查点快照回调。 */
   onCheckpoint?: (snapshot: WorkerWorkspaceCheckpointSnapshot) => void
+  /** AA-05-R：续跑 attempt 的剩余额度（<= 原授权），以及重建的草稿/已读范围。 */
+  attemptLimits?: WorkerCheckpointAttemptLimits
+  resumeState?: WorkerWorkspaceResumeState
+  /** AA-05-R：每轮模型调用前检查租约仍属于本尝试（围栏）。 */
+  beforeTurn?: () => void
 }): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
@@ -308,7 +315,14 @@ export async function runWorkspaceAgent(input: {
   const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, request.runtimeId)
   const workspaceGap = workspaceRuntimeGapReason(request.runtimeId, runtimeCapabilityOptions)
   if (workspaceGap) throw new Error(workspaceGap)
-  const limits = readExecutionLimits(execution)
+  const contractLimits = readExecutionLimits(execution)
+  const limits = { ...contractLimits }
+  if (input.attemptLimits?.maxToolTurns != null) {
+    limits.maxToolTurns = Math.min(limits.maxToolTurns, Math.max(1, Math.floor(input.attemptLimits.maxToolTurns)))
+  }
+  if (input.attemptLimits?.maxActionsPerRun != null) {
+    limits.maxActionsPerRun = Math.min(limits.maxActionsPerRun, Math.max(1, Math.floor(input.attemptLimits.maxActionsPerRun)))
+  }
   const authorizationResult = authorizeWorkspaceTask({
     projectId: task.projectId,
     taskId: task.id,
@@ -388,10 +402,48 @@ export async function runWorkspaceAgent(input: {
     readInputChunkAsync: artifactInputs.readChunkAsync,
     ...(optionalAttachmentPolicy ? { optionalAttachments: optionalAttachmentPolicy } : {})
   }
+  if (input.resumeState) {
+    const restoredKeys = new Set<string>()
+    for (const restored of input.resumeState.drafts) {
+      if (restoredKeys.has(restored.key)) {
+        throw new WorkspaceToolViolationError('WORKSPACE_RESUME_DRAFT_INVALID', `续跑状态包含重复的草稿 key：${restored.key}`)
+      }
+      restoredKeys.add(restored.key)
+      const spec = outputs.find((output) => output.key === restored.key)
+      if (!spec || spec.kind !== restored.kind) {
+        throw new WorkspaceToolViolationError('WORKSPACE_RESUME_DRAFT_INVALID', `续跑草稿 ${restored.key} 与当前输出契约不一致，不能恢复`)
+      }
+      const bytes = readFileSync(restored.sourcePath)
+      if (bytes.length !== restored.size || createHash('sha256').update(bytes).digest('hex') !== restored.sha256) {
+        throw new WorkspaceToolViolationError('WORKSPACE_RESUME_DRAFT_MISMATCH', `续跑草稿 ${restored.key} 的旧 staged 文件缺失或哈希已变`)
+      }
+      const path = join(stagingDir, `draft-resumed-${randomUUID()}.tmp`)
+      writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 })
+      drafts.set(restored.key, {
+        key: restored.key,
+        path,
+        sha256: restored.sha256,
+        size: restored.size,
+        version: restored.version,
+        kind: restored.kind
+      })
+    }
+    for (const entry of input.resumeState.readRanges) {
+      readRanges.set(entry.artifactId, entry.ranges.map((range) => ({ ...range })))
+    }
+    budget.inputReadBytes = input.resumeState.inputReadBytes
+  }
   const failures: TurnRecord[] = []
   const recoverableRejectionsByCategory: Record<string, number> = {}
   let totalRecoverableRejections = 0
   const evidenceReadSignatures = new Set<string>()
+  if (input.resumeState) {
+    for (const entry of input.resumeState.readRanges) {
+      for (const range of entry.ranges) {
+        evidenceReadSignatures.add(`${entry.artifactId}:${range.offset}:${range.size}:${range.chunkSha256}`)
+      }
+    }
+  }
   let progressEvents = 0
   let toolCallsUsed = 0
   let turnsUsed = 0
@@ -817,6 +869,7 @@ export async function runWorkspaceAgent(input: {
   try {
     for (let turn = 1; turn <= limits.maxToolTurns; turn++) {
       if (request.signal?.aborted) throw createAbortError('Workspace run cancelled')
+      input.beforeTurn?.()
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error('受控工作区运行超时')
       context.turn = turn

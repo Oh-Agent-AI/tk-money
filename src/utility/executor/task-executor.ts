@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -20,7 +20,13 @@ import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
-import { executeGenericAgentTask } from './generic-agent'
+import {
+  executeGenericAgentTask,
+  genericAgentCheckpointFacts,
+  inspectGenericAgentCheckpointResumeState,
+  type GenericAgentCheckpointFacts,
+  type GenericAgentCheckpointResumeExecution
+} from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
@@ -38,6 +44,33 @@ import {
 } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
 import { composeWorkerReferences } from './skill-prompt'
+import {
+  beginResumedWorkerWorkspaceAttempt,
+  prepareWorkerCheckpointResume,
+  workerCheckpointContextFromResume,
+  WorkerCheckpointResumeBlockedError,
+  type WorkerCheckpointAttemptBudgetInput,
+  type WorkerCheckpointAttemptLimits,
+  type WorkerCheckpointResumePreparation,
+  type WorkerWorkspaceResumeState
+} from './worker-checkpoints'
+import {
+  finishRunCheckpoint,
+  type RunCheckpointExternalReceipt,
+  type RunCheckpointLease
+} from '../db/run-checkpoints'
+
+/** 续跑闸门需要的输入（新增进展 / 对账 / 外部回执）；省略时只按原检查点确定性判定。 */
+export interface WorkerCheckpointResumeOptions {
+  nowMs?: number
+  leaseMs?: number
+  owner?: string
+  newProgress?: string[]
+  externalReceipts?: RunCheckpointExternalReceipt[]
+  reconciledCostUsd?: number
+  /** 本次尝试的已知费用（USD，测试/回执注入）；不传则本次费用保持未知 null。 */
+  attemptCostUsd?: number
+}
 
 export interface RunTaskExecutorOptions {
   store: AdeStore
@@ -50,6 +83,49 @@ export interface RunTaskExecutorOptions {
   mmxGeneratorOverride?: typeof generateVideoWithMmx
   /** 任务可用的技能库（按 id 匹配 task.skills 后注入三个模型提示词） */
   skills?: SkillMeta[]
+  /** AA-05-R：从该 Worker 检查点经闸门续跑；省略时完全沿用旧 runTaskExecutor 行为。 */
+  resumeFromCheckpointId?: string
+  resume?: WorkerCheckpointResumeOptions
+  /** 单次尝试上限（可选，<= 原授权总额度）；原授权 budget 与累计 usage 不因此改变。 */
+  attemptBudget?: WorkerCheckpointAttemptBudgetInput
+}
+
+const DEFAULT_WORKER_CHECKPOINT_LEASE_MS = 5 * 60_000
+
+function capWorkerAttemptLimits(
+  limits: WorkerCheckpointAttemptLimits,
+  cap: WorkerCheckpointAttemptBudgetInput | undefined
+): WorkerCheckpointAttemptLimits {
+  if (!cap) return limits
+  const positive = (value: number, label: string): number => {
+    if (!Number.isFinite(value) || value < 1) throw new Error(`${label} 必须是正整数`)
+    return Math.floor(value)
+  }
+  const capOne = (current: number | null, requested: number | undefined, label: string): number | null => {
+    if (requested === undefined) return current
+    const value = positive(requested, label)
+    return current === null ? value : Math.min(current, value)
+  }
+  return {
+    maxModelCalls: limits.maxModelCalls,
+    maxToolTurns: capOne(limits.maxToolTurns, cap.maxToolTurns, 'attemptBudget.maxToolTurns'),
+    maxActionsPerRun: capOne(limits.maxActionsPerRun, cap.maxActionsPerRun, 'attemptBudget.maxActionsPerRun'),
+    maxWallClockMs: capOne(limits.maxWallClockMs, cap.maxWallClockMs, 'attemptBudget.maxWallClockMs')
+  }
+}
+
+function attemptLimitsFromBudget(budget: {
+  maxModelCalls?: number | null
+  maxToolTurns?: number | null
+  maxActionsPerRun?: number | null
+  maxWallClockMs?: number | null
+}): WorkerCheckpointAttemptLimits {
+  return {
+    maxModelCalls: budget.maxModelCalls ?? null,
+    maxToolTurns: budget.maxToolTurns ?? null,
+    maxActionsPerRun: budget.maxActionsPerRun ?? null,
+    maxWallClockMs: budget.maxWallClockMs ?? null
+  }
 }
 
 const ShotRoleSchema = z.enum(['hook', 'pain_point', 'product_demo', 'social_proof', 'cta'])
@@ -642,6 +718,79 @@ export async function runTaskExecutor(
     return { task: blockedTask, run: finishedRun }
   }
 
+  // AA-05-R：显式 resumeFromCheckpointId 才走续跑闸门。闸门（evaluate → 原子 claim）
+  // 全部通过之前不创建新的 AgentRun / 不改任务状态；任何阻断都不产生「隐藏成功 run」。
+  let resumeGate: {
+    preparation: Extract<WorkerCheckpointResumePreparation, { allowed: true }>
+    facts: GenericAgentCheckpointFacts
+    state: WorkerWorkspaceResumeState
+  } | null = null
+  if (options.resumeFromCheckpointId) {
+    if (executorId !== 'generic_agent' || dispatch.kind !== 'run') {
+      throw new Error('resumeFromCheckpointId 只支持 generic_agent 的 Worker 检查点续跑')
+    }
+    const resumeOptions = options.resume ?? {}
+    const nowMs = resumeOptions.nowMs ?? Date.now()
+    const leaseMs = resumeOptions.leaseMs ?? DEFAULT_WORKER_CHECKPOINT_LEASE_MS
+    if (!Number.isFinite(leaseMs) || leaseMs < 1) throw new Error('resume.leaseMs 必须是正整数')
+    if (
+      resumeOptions.attemptCostUsd !== undefined &&
+      (!Number.isFinite(resumeOptions.attemptCostUsd) || resumeOptions.attemptCostUsd < 0)
+    ) {
+      throw new Error('resume.attemptCostUsd 必须是非负有限数字')
+    }
+    if (options.attemptBudget) {
+      for (const value of [
+        options.attemptBudget.maxToolTurns,
+        options.attemptBudget.maxActionsPerRun,
+        options.attemptBudget.maxWallClockMs
+      ]) {
+        if (value !== undefined && (!Number.isFinite(value) || value < 1)) {
+          throw new Error('attemptBudget 的额度必须是正整数')
+        }
+      }
+    }
+    const execution = dispatch.execution
+    const facts = genericAgentCheckpointFacts({ store, task, execution, binding, skills })
+    const prepared = prepareWorkerCheckpointResume(store, {
+      projectId: task.projectId,
+      taskId: task.id,
+      nowMs,
+      owner: resumeOptions.owner ?? `worker-resume:${randomUUID()}`,
+      leaseMs,
+      inputVersion: facts.inputVersion,
+      policyFingerprint: facts.policyFingerprint,
+      configFingerprint: facts.configFingerprint,
+      budget: facts.budget,
+      checkpointId: options.resumeFromCheckpointId,
+      ...(resumeOptions.newProgress !== undefined ? { newProgress: resumeOptions.newProgress } : {}),
+      ...(resumeOptions.externalReceipts !== undefined ? { externalReceipts: resumeOptions.externalReceipts } : {}),
+      ...(resumeOptions.reconciledCostUsd !== undefined ? { reconciledCostUsd: resumeOptions.reconciledCostUsd } : {})
+    })
+    if (!prepared.allowed) {
+      throw new WorkerCheckpointResumeBlockedError({
+        code: prepared.code,
+        reason: prepared.reason,
+        checkpointId: prepared.checkpoint?.id ?? null
+      })
+    }
+    const stateResult = inspectGenericAgentCheckpointResumeState({
+      store, task, execution, checkpoint: prepared.checkpoint
+    })
+    if (!stateResult.ok) {
+      finishRunCheckpoint(store, prepared.lease, 'waiting', {
+        reason: `${stateResult.code}: ${stateResult.reason}`,
+        nowMs
+      })
+      throw new WorkerCheckpointResumeBlockedError({
+        code: stateResult.code,
+        reason: stateResult.reason,
+        checkpointId: prepared.checkpoint.id
+      })
+    }
+    resumeGate = { preparation: prepared, facts, state: stateResult.state }
+  }
+
   const priorStatus = task.status
   const hasPriorProgress = Boolean(
     task.targetArtifactId ||
@@ -675,6 +824,23 @@ export async function runTaskExecutor(
 
   const run = store.updateAgentRun(initialRun.id, { logPath })
   const controller = registerActiveRun(run.id)
+  let activeResumeLease: RunCheckpointLease | null = null
+  const finalizeResumeLease = (status: 'completed' | 'waiting' | 'cancelled'): void => {
+    if (!activeResumeLease) return
+    const lease = activeResumeLease
+    activeResumeLease = null
+    try {
+      const finished = finishRunCheckpoint(store, lease, status)
+      appendExecutorLog(
+        logPath,
+        finished
+          ? `[checkpoint] resume lease finalized status=${status} checkpoint=${finished.id} leaseVersion=${lease.leaseVersion}`
+          : `[checkpoint] resume lease stale: finalize rejected leaseVersion=${lease.leaseVersion}`
+      )
+    } catch (error) {
+      appendExecutorLog(logPath, `[checkpoint] resume lease finalize failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   try {
     if (task.blockedReason !== null) {
@@ -707,6 +873,47 @@ export async function runTaskExecutor(
       if (!execution) {
         throw new Error('通用执行缺少执行契约，不会改走视频复刻')
       }
+      let attemptLimits: WorkerCheckpointAttemptLimits | undefined
+      let checkpointResume: GenericAgentCheckpointResumeExecution | undefined
+      if (resumeGate) {
+        const { preparation, facts, state } = resumeGate
+        const baseContext = workerCheckpointContextFromResume({
+          projectId: task.projectId,
+          taskId: task.id,
+          runId: run.id,
+          inputVersion: facts.inputVersion,
+          policyFingerprint: facts.policyFingerprint,
+          configFingerprint: facts.configFingerprint,
+          budget: facts.budget,
+          resume: preparation
+        })
+        const begun = beginResumedWorkerWorkspaceAttempt(store, {
+          context: baseContext,
+          checkpoint: preparation.checkpoint,
+          lease: preparation.lease
+        })
+        activeResumeLease = begun.lease
+        checkpointResume = {
+          context: { ...baseContext, lease: activeResumeLease },
+          lease: activeResumeLease,
+          state,
+          ...(options.resume?.attemptCostUsd !== undefined
+            ? { attemptCostUsd: options.resume.attemptCostUsd }
+            : {})
+        }
+        attemptLimits = capWorkerAttemptLimits(preparation.attemptLimits, options.attemptBudget)
+        appendExecutorLog(
+          logPath,
+          `[checkpoint] resume checkpoint=${preparation.checkpoint.id} seq=${preparation.checkpoint.seq} leaseVersion=${activeResumeLease.leaseVersion} attemptTurns=${attemptLimits.maxToolTurns ?? 'n/a'}`
+        )
+      } else if (options.attemptBudget) {
+        const factsForLimits = genericAgentCheckpointFacts({ store, task, execution, binding, skills })
+        attemptLimits = capWorkerAttemptLimits(attemptLimitsFromBudget(factsForLimits.budget), options.attemptBudget)
+        appendExecutorLog(
+          logPath,
+          `[checkpoint] attemptBudget turns=${attemptLimits.maxToolTurns ?? 'n/a'} actions=${attemptLimits.maxActionsPerRun ?? 'n/a'} wallClockMs=${attemptLimits.maxWallClockMs ?? 'n/a'}`
+        )
+      }
       result = await executeGenericAgentTask({
         store,
         guardrails,
@@ -719,7 +926,9 @@ export async function runTaskExecutor(
         signal: controller.signal,
         cliRunner,
         skills,
-        pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision })
+        pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision }),
+        ...(attemptLimits ? { attemptLimits } : {}),
+        ...(checkpointResume ? { checkpointResume } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({
@@ -775,6 +984,7 @@ export async function runTaskExecutor(
       logPath,
       `[executor] finished run=${run.id} status=${result.run.status} taskStatus=${result.task.status}`
     )
+    finalizeResumeLease(result.run.status === 'succeeded' ? 'completed' : 'waiting')
     return result
   } catch (err) {
     if (controller.signal.aborted || isAbortError(err)) {
@@ -814,6 +1024,7 @@ export async function runTaskExecutor(
         }
       })
 
+      finalizeResumeLease('cancelled')
       return { task: revertedTask, run: cancelledRun }
     }
 
@@ -842,8 +1053,10 @@ export async function runTaskExecutor(
         .run(nowIso(), task.id)
     }
     const failedTask = store.getTask(task.id)!
+    finalizeResumeLease('waiting')
     return { task: failedTask, run: failedRun }
   } finally {
+    if (activeResumeLease) finalizeResumeLease('waiting')
     unregisterActiveRun(run.id)
   }
 }

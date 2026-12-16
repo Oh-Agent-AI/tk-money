@@ -24,6 +24,8 @@ import {
 } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
+import type { RunCheckpoint, RunCheckpointBudget, RunCheckpointLease } from '../db/run-checkpoints'
+import { RunCheckpointLeaseFenceError } from '../db/run-checkpoints'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
 import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
@@ -38,13 +40,18 @@ import {
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
 import {
+  assertWorkerCheckpointLease,
+  loadWorkerWorkspaceResumeState,
   saveWorkerWorkspaceCheckpoint,
   workerCheckpointBudgetFromExecution,
   workerCheckpointConfigFingerprint,
   workerCheckpointPolicyFingerprint,
+  type WorkerCheckpointAttemptLimits,
   type WorkerWorkspaceAttemptUsage,
   type WorkerWorkspaceCheckpointContext,
-  type WorkerWorkspaceCheckpointSnapshot
+  type WorkerWorkspaceCheckpointSnapshot,
+  type WorkerWorkspaceResumeState,
+  type WorkerWorkspaceResumeStateLoad
 } from './worker-checkpoints'
 import { RESEARCH_BROWSER_CAPABILITIES } from '../../shared/browser-harness'
 import {
@@ -279,6 +286,94 @@ export function outputsFor(execution: TaskExecution): GenericOutput[] {
   }))
 }
 
+export const GENERIC_AGENT_TIMEOUT_MS = 180_000
+
+export interface GenericAgentCheckpointFacts {
+  workspace: boolean
+  inputVersion: string
+  policyFingerprint: string
+  configFingerprint: string
+  budget: RunCheckpointBudget
+}
+
+/** 与 executeGenericAgentTask 的 inputVersion / 指纹 / 预算算法完全一致，供续跑闸门在
+ *  建新 AgentRun 之前核对当前契约、权限与配置。 */
+export function genericAgentCheckpointFacts(input: {
+  store: AdeStore
+  task: Task
+  execution: TaskExecution
+  binding: RuntimeBinding
+  skills?: SkillMeta[]
+}): GenericAgentCheckpointFacts {
+  const { store, task, execution, binding, skills } = input
+  const workspace = execution.runtimeMode === 'workspace'
+  outputsFor(execution)
+  const artifactInputs = loadArtifactInputs(store, task, execution)
+  const { videos } = artifactInputs
+  for (const { id, versionNo, sha256 } of videos) {
+    artifactInputs.references.push({
+      kind: 'artifact', id, status: 'indexed', version: String(versionNo),
+      source: 'workspace_video', contentHash: sha256.trim().toLowerCase()
+    })
+  }
+  const project = store.getProject(task.projectId)
+  const account = task.accountTrackId ? store.getAccountTrack(task.accountTrackId) : null
+  const references = composeWorkerReferences(
+    { skills: execution.skillIds.length > 0 ? execution.skillIds : task.skills, agentRole: task.agentRole },
+    skills,
+    project,
+    account,
+    { allowSkillRead: workspace }
+  )
+  const promptReferences = [...references.references, ...artifactInputs.references]
+  const inputVersion = createHash('sha256')
+    .update(JSON.stringify({
+      title: task.title,
+      description: task.description,
+      acceptanceCriteria: task.acceptanceCriteria,
+      promptReferences,
+      execution
+    }))
+    .digest('hex')
+  return {
+    workspace,
+    inputVersion,
+    policyFingerprint: workerCheckpointPolicyFingerprint(
+      execution,
+      workspace && Boolean(execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0)
+    ),
+    configFingerprint: workerCheckpointConfigFingerprint(binding, execution),
+    budget: workspace
+      ? workerCheckpointBudgetFromExecution(execution, GENERIC_AGENT_TIMEOUT_MS)
+      : { maxModelCalls: 1, maxWallClockMs: GENERIC_AGENT_TIMEOUT_MS, maxCostUsd: 0 }
+  }
+}
+
+/** 续跑前核对：旧检查点的草稿仍能从保留的 staged 文件校验、读取范围可从证据重建。 */
+export function inspectGenericAgentCheckpointResumeState(input: {
+  store: AdeStore
+  task: Task
+  execution: TaskExecution
+  checkpoint: RunCheckpoint
+}): WorkerWorkspaceResumeStateLoad {
+  const outputs = outputsFor(input.execution)
+  const artifactInputs = loadArtifactInputs(input.store, input.task, input.execution)
+  return loadWorkerWorkspaceResumeState({
+    store: input.store,
+    checkpoint: input.checkpoint,
+    outputs,
+    inputs: artifactInputs.inputs
+  })
+}
+
+/** runTaskExecutor 在闸门 claim 成功、新 AgentRun 建好后交给 generic_agent 的续跑状态。 */
+export interface GenericAgentCheckpointResumeExecution {
+  context: WorkerWorkspaceCheckpointContext
+  lease: RunCheckpointLease
+  attemptCostUsd?: number
+  state: WorkerWorkspaceResumeState
+}
+
 export async function executeGenericAgentTask(ctx: {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -292,6 +387,9 @@ export async function executeGenericAgentTask(ctx: {
   cliRunner: typeof runStructuredCli
   skills?: SkillMeta[]
   pauseForGuardrail: (decision: GuardrailDecision) => { task: Task; run: AgentRun }
+  /** AA-05-R：新 attempt 的额度上限（<= 原授权剩余）与续跑上下文。 */
+  attemptLimits?: WorkerCheckpointAttemptLimits
+  checkpointResume?: GenericAgentCheckpointResumeExecution
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, execution, run, binding, runWorkDir, logPath, signal, cliRunner, skills } =
     ctx
@@ -391,34 +489,61 @@ export async function executeGenericAgentTask(ctx: {
     effort: binding.effort ?? null,
     logPath,
     signal,
-    timeoutMs: 180_000
+    timeoutMs:
+      ctx.attemptLimits?.maxWallClockMs == null
+        ? GENERIC_AGENT_TIMEOUT_MS
+        : Math.max(1, Math.min(GENERIC_AGENT_TIMEOUT_MS, ctx.attemptLimits.maxWallClockMs))
   }
 
   // AA-05-W：Worker 通用执行的检查点上下文。权限指纹取跨 run 稳定的授权事实；
   // 配置指纹取 Runtime 绑定 + runtimeMode；预算来自执行契约的轮次/动作额度与本次超时。
   // 推理模式只有一次模型调用额度，因此单列 maxModelCalls: 1。
-  const workerCheckpointContext: WorkerWorkspaceCheckpointContext = {
-    projectId: task.projectId,
-    taskId: task.id,
-    runId: run.id,
-    inputVersion,
-    policyFingerprint: workerCheckpointPolicyFingerprint(
+  const checkpointResume = ctx.checkpointResume
+  const workerCheckpointContext: WorkerWorkspaceCheckpointContext = checkpointResume
+    ? checkpointResume.context
+    : {
+        projectId: task.projectId,
+        taskId: task.id,
+        runId: run.id,
+        inputVersion,
+        policyFingerprint: workerCheckpointPolicyFingerprint(
+          execution,
+          workspace && Boolean(execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0)
+        ),
+        configFingerprint: workerCheckpointConfigFingerprint(binding, execution),
+        budget: workspace
+          ? workerCheckpointBudgetFromExecution(execution, GENERIC_AGENT_TIMEOUT_MS)
+          : { maxModelCalls: 1, maxWallClockMs: GENERIC_AGENT_TIMEOUT_MS, maxCostUsd: 0 }
+      }
+  if (checkpointResume) {
+    const expectedPolicy = workerCheckpointPolicyFingerprint(
       execution,
       workspace && Boolean(execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0)
-    ),
-    configFingerprint: workerCheckpointConfigFingerprint(binding, execution),
-    budget: workspace
-      ? workerCheckpointBudgetFromExecution(execution, request.timeoutMs ?? null)
-      : { maxModelCalls: 1, maxWallClockMs: request.timeoutMs ?? null, maxCostUsd: 0 }
+    )
+    if (
+      workerCheckpointContext.projectId !== task.projectId ||
+      workerCheckpointContext.taskId !== task.id ||
+      workerCheckpointContext.runId !== run.id ||
+      workerCheckpointContext.inputVersion !== inputVersion ||
+      workerCheckpointContext.policyFingerprint !== expectedPolicy ||
+      workerCheckpointContext.configFingerprint !== workerCheckpointConfigFingerprint(binding, execution)
+    ) {
+      throw new Error('Worker 续跑上下文与当前输入/权限/配置不一致，拒绝执行')
+    }
   }
   let lastWorkerCheckpointSnapshot: WorkerWorkspaceCheckpointSnapshot | null = null
   const recordWorkerCheckpoint = (snapshot: WorkerWorkspaceCheckpointSnapshot): void => {
     lastWorkerCheckpointSnapshot = snapshot
+    const snapshotToSave = checkpointResume?.attemptCostUsd !== undefined
+      ? { ...snapshot, usage: { ...snapshot.usage, costUsd: checkpointResume.attemptCostUsd } }
+      : snapshot
     try {
-      saveWorkerWorkspaceCheckpoint(store, workerCheckpointContext, snapshot)
+      saveWorkerWorkspaceCheckpoint(store, workerCheckpointContext, snapshotToSave)
     } catch (error) {
       // 检查点写入失败不能改变本次 Worker 的既有结果；日志保留原因。
       appendLog(logPath, `[checkpoint] save failed: ${error instanceof Error ? error.message : String(error)}`)
+      // 续跑 attempt 的 lease 已被接管（旧 leaseVersion）属于围栏拒绝：必须中止本次尝试。
+      if (error instanceof RunCheckpointLeaseFenceError) throw error
     }
   }
 
@@ -427,6 +552,11 @@ export async function executeGenericAgentTask(ctx: {
   let deliveries: ReturnType<typeof verifyDeliveries>
   if (workspace) {
     const readRanges = new Map<string, WorkspaceInputReadRange[]>()
+    if (checkpointResume) {
+      for (const entry of checkpointResume.state.readRanges) {
+        readRanges.set(entry.artifactId, entry.ranges.map((range) => ({ ...range })))
+      }
+    }
     const traceWorkspaceInputs = (): PromptReferenceTrace[] =>
       withWorkspaceReadRanges(artifactInputs.references, readRanges)
     const updateWorkspaceTrace = (): void => {
@@ -476,6 +606,13 @@ export async function executeGenericAgentTask(ctx: {
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
         skillDocuments: references.skillDocuments,
         onCheckpoint: recordWorkerCheckpoint,
+        ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
+        ...(checkpointResume
+          ? {
+              resumeState: checkpointResume.state,
+              beforeTurn: () => assertWorkerCheckpointLease(store, checkpointResume.lease)
+            }
+          : {}),
         recordInputReads: (ranges) => {
           readRanges.clear()
           for (const [id, entries] of ranges) {

@@ -8,15 +8,18 @@
  *   由 generic_agent 计算输入版本 / 权限指纹 / 配置指纹并写入检查点。
  * - 提供唯一的续跑判定入口 prepareWorkerCheckpointResume：先走
  *   evaluateRunCheckpointResume，再原子领取检查点租约（leaseVersion 围栏）。
- * - 本模块只提供「保存 + 闸门 + 租约领取 + 下一尝试额度」；仍未把续跑接回
- *   runWorkspaceAgent（草稿、已完成读取范围等内存状态没有恢复载体）。
- *   因此不能宣称 AT-27 / AT-51 已通过。
+ * - AA-05-R：runTaskExecutor({ resumeFromCheckpointId }) 真实调用 prepare→claim→
+ *   beginResumedWorkerWorkspaceAttempt→execute→finish；草稿与输入读取范围从检查点
+ *   证据重建。仍不能宣称 AT-27 / AT-51 已通过（没有真实供应商回执 / 72h 演练）。
  *
  * 费用：generic_agent 的模型费用目前只记录为 unknown（null），绝不按 0 处理。
  * Worker 路径本轮没有新的付费外部动作，externalRequests 默认空；调用方仍可写入
  * 外部请求，闸门会按 evaluateRunCheckpointResume 的规则在回执未知时阻断。
  */
-import type { RuntimeBinding, TaskExecution } from '../../shared/contracts'
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { OutputSpec, RuntimeBinding, TaskExecution } from '../../shared/contracts'
 import { readExecutionLimits } from '../../shared/execution'
 import { workspaceOperationsForContract } from '../../shared/workspace-task-authorization'
 import type { AdeStore } from '../db/store'
@@ -25,6 +28,7 @@ import {
   claimRunCheckpointLease,
   EMPTY_RUN_CHECKPOINT_USAGE,
   evaluateRunCheckpointResume,
+  finishRunCheckpoint,
   getLatestRunCheckpoint,
   getRunCheckpoint,
   normalizeRunCheckpointUsage,
@@ -41,6 +45,7 @@ import {
   type RunCheckpointStatus,
   type RunCheckpointUsage
 } from '../db/run-checkpoints'
+import type { InputArtifactDescriptor, WorkspaceInputReadRange } from './artifact-input'
 
 /** 同一条 Worker 逻辑线：项目 + 任务。新的尝试（新的 run）仍沿用同一 scopeKey。 */
 export function workerCheckpointScopeKey(projectId: string, taskId: string): string {
@@ -205,6 +210,8 @@ export interface WorkerWorkspaceCheckpointContext {
   priorProgressEvidence?: string[]
   priorAcceptedOutputs?: unknown[]
   priorExternalRequests?: RunCheckpointExternalRequest[]
+  /** AA-05-R：续跑 attempt 继承的租约；有 lease 时每次保存都按 lease_version 围栏。 */
+  lease?: RunCheckpointLease
 }
 
 function mergeWorkerExternalRequests(
@@ -219,6 +226,29 @@ function mergeWorkerExternalRequests(
 
 function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values)]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 合并 acceptedOutputs：draft 快照按 key 覆盖旧草稿（不重复堆积）；成功收口时
+ * 的 asset 快照取代旧草稿；空快照沿用旧值（例如手工保存的中间快照）。
+ */
+function mergeWorkerAcceptedOutputs(prior: readonly unknown[], next: readonly unknown[]): unknown[] {
+  if (next.some((entry) => isRecord(entry) && entry.type === 'worker_workspace_asset')) {
+    return [...next]
+  }
+  const nextDrafts = next.filter((entry) => isRecord(entry) && entry.type === 'worker_workspace_draft')
+  if (nextDrafts.length === 0) return [...prior]
+  const replacedKeys = new Set(nextDrafts.map((entry) => String((entry as Record<string, unknown>).key)))
+  return [
+    ...prior.filter((entry) =>
+      !(isRecord(entry) && entry.type === 'worker_workspace_draft' && replacedKeys.has(String(entry.key)))
+    ),
+    ...next
+  ]
 }
 
 /**
@@ -238,10 +268,10 @@ export function saveWorkerWorkspaceCheckpoint(
     ...(context.priorProgressEvidence ?? []),
     ...(snapshot.progressEvidence ?? [])
   ])
-  const acceptedOutputs = [
-    ...(context.priorAcceptedOutputs ?? []),
-    ...(snapshot.acceptedOutputs ?? [])
-  ]
+  const acceptedOutputs = mergeWorkerAcceptedOutputs(
+    context.priorAcceptedOutputs ?? [],
+    snapshot.acceptedOutputs ?? []
+  )
   const externalRequests = mergeWorkerExternalRequests(
     context.priorExternalRequests ?? [],
     snapshot.externalRequests ?? []
@@ -265,7 +295,17 @@ export function saveWorkerWorkspaceCheckpoint(
     progressEvidence,
     policyFingerprint: context.policyFingerprint,
     configFingerprint: context.configFingerprint,
-    reason: snapshot.reason ?? null
+    reason: snapshot.reason ?? null,
+    ...(context.lease
+      ? {
+          lease: {
+            owner: context.lease.leaseOwner,
+            version: context.lease.leaseVersion,
+            expiresAt: context.lease.leaseExpiresAt
+          },
+          leaseFence: { owner: context.lease.leaseOwner, version: context.lease.leaseVersion }
+        }
+      : {})
   })
 }
 
@@ -297,7 +337,22 @@ export function workerCheckpointAttemptLimits(
   }
 }
 
-export type WorkerCheckpointResumeBlockCode = RunCheckpointResumeBlockCode | 'NO_CHECKPOINT'
+export type WorkerCheckpointResumeBlockCode =
+  | RunCheckpointResumeBlockCode
+  | 'NO_CHECKPOINT'
+  | 'RESUME_STATE_UNAVAILABLE'
+
+/** 真实续跑入口在闸门阻断时抛出的类型化错误；此时不得创建新的 AgentRun。 */
+export class WorkerCheckpointResumeBlockedError extends Error {
+  readonly code: WorkerCheckpointResumeBlockCode
+  readonly checkpointId: string | null
+  constructor(block: { code: WorkerCheckpointResumeBlockCode; reason: string; checkpointId?: string | null }) {
+    super(`${block.code}: ${block.reason}`)
+    this.name = 'WorkerCheckpointResumeBlockedError'
+    this.code = block.code
+    this.checkpointId = block.checkpointId ?? null
+  }
+}
 
 export interface PrepareWorkerCheckpointResumeOptions {
   projectId: string
@@ -453,4 +508,221 @@ export function workerCheckpointContextFromResume(input: {
     priorAcceptedOutputs: input.resume.checkpoint.acceptedOutputs,
     priorExternalRequests: input.resume.externalRequests
   }
+}
+
+export type WorkerCheckpointAttemptBudgetInput = {
+  maxToolTurns?: number
+  maxActionsPerRun?: number
+  maxWallClockMs?: number
+}
+
+/** 只续自己持有、版本未变的检查点行；每次尝试开始前 / 每轮前调用（围栏检查）。 */
+export class WorkerCheckpointLeaseLostError extends Error {
+  readonly code = 'LEASE_VERSION_CHANGED'
+  constructor(message = '检查点租约已失效（leaseVersion 已变），本次尝试不得继续写入') {
+    super(message)
+    this.name = 'WorkerCheckpointLeaseLostError'
+  }
+}
+
+export function assertWorkerCheckpointLease(store: AdeStore, lease: RunCheckpointLease): void {
+  const current = getRunCheckpoint(store, lease.checkpointId)
+  if (!current || current.leaseOwner !== lease.leaseOwner || current.leaseVersion !== lease.leaseVersion) {
+    throw new WorkerCheckpointLeaseLostError()
+  }
+}
+
+/**
+ * 续跑闸门通过并领取旧检查点租约后，为新 attempt 建一行带同一 leaseVersion 的
+ * active 检查点，并把旧行标为 superseded。返回的 lease.checkpointId 指向新行；
+ * 之后的每次 saveWorkerWorkspaceCheckpoint 都以 lease_owner / lease_version 为围栏。
+ */
+export function beginResumedWorkerWorkspaceAttempt(
+  store: AdeStore,
+  input: {
+    context: WorkerWorkspaceCheckpointContext
+    checkpoint: RunCheckpoint
+    lease: RunCheckpointLease
+  }
+): { checkpoint: RunCheckpoint; lease: RunCheckpointLease } {
+  const { context, checkpoint, lease } = input
+  const saved = saveRunCheckpoint(store, {
+    projectId: context.projectId,
+    taskId: context.taskId,
+    runId: context.runId,
+    scope: 'worker_workspace',
+    scopeKey: context.scopeKey ?? workerCheckpointScopeKey(context.projectId, context.taskId),
+    attemptKey: context.runId,
+    status: 'active',
+    inputVersion: context.inputVersion,
+    baselineVersion: null,
+    acceptedOutputs: context.priorAcceptedOutputs ?? checkpoint.acceptedOutputs,
+    usage: context.priorUsage ?? checkpoint.usage,
+    budget: context.budget,
+    externalRequests: context.priorExternalRequests ?? checkpoint.externalRequests,
+    pendingActions: checkpoint.pendingActions,
+    nextAction: checkpoint.nextAction ?? '从检查点继续 Worker 执行',
+    progressEvidence: context.priorProgressEvidence ?? checkpoint.progressEvidence,
+    policyFingerprint: context.policyFingerprint,
+    configFingerprint: context.configFingerprint,
+    reason: `续跑闸门通过，从检查点 ${checkpoint.id}（seq ${checkpoint.seq}）接续新尝试`,
+    lease: {
+      owner: lease.leaseOwner,
+      version: lease.leaseVersion,
+      expiresAt: lease.leaseExpiresAt
+    }
+  })
+  if (!saved.created) {
+    throw new Error(`续跑新尝试的检查点 attemptKey ${context.runId} 已存在，拒绝覆盖`)
+  }
+  const superseded = finishRunCheckpoint(store, lease, 'superseded', {
+    reason: `已由新尝试检查点 ${saved.checkpoint.id} 接续`
+  })
+  if (!superseded) {
+    throw new Error(`旧检查点 ${checkpoint.id} 的租约已被接管，不能完成续跑接管`)
+  }
+  return {
+    checkpoint: saved.checkpoint,
+    lease: { ...lease, checkpointId: saved.checkpoint.id }
+  }
+}
+
+export interface WorkerWorkspaceResumedDraft {
+  key: string
+  sha256: string
+  size: number
+  version: number
+  kind: OutputSpec['kind']
+  /** 旧 attempt 的 staged 文件（调用方新 staging 会重新复制并核验）。 */
+  sourcePath: string
+}
+
+export interface WorkerWorkspaceResumeState {
+  drafts: WorkerWorkspaceResumedDraft[]
+  readRanges: Array<{ artifactId: string; ranges: WorkspaceInputReadRange[] }>
+  inputReadBytes: number
+}
+
+export type WorkerWorkspaceResumeStateLoad =
+  | { ok: true; state: WorkerWorkspaceResumeState }
+  | { ok: false; code: 'RESUME_STATE_UNAVAILABLE'; reason: string }
+
+function parseInputReadEvidence(
+  evidence: string
+): { artifactId: string; offset: number; size: number; chunkSha256: string } | null {
+  const rest = evidence.slice('input_read:'.length)
+  const parts = rest.split(':')
+  if (parts.length !== 4) return null
+  const [artifactId, offsetRaw, sizeRaw, chunkSha256] = parts
+  const offset = Number(offsetRaw)
+  const size = Number(sizeRaw)
+  if (!artifactId || !chunkSha256 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size <= 0) {
+    return null
+  }
+  return { artifactId, offset, size, chunkSha256 }
+}
+
+/**
+ * 从检查点重建新 attempt 可用的草稿（文件仍来自保留的旧 staged 目录，读取并核验
+ * sha256/size）与已读范围（来自 progressEvidence 的 input_read 凭证）。
+ * 只支持契约声明的文本类输出；图片取帧草稿 / 可选附件草稿缺少可恢复元数据，fail closed。
+ */
+export function loadWorkerWorkspaceResumeState(input: {
+  store: AdeStore
+  checkpoint: RunCheckpoint
+  outputs: readonly OutputSpec[]
+  inputs: readonly InputArtifactDescriptor[]
+}): WorkerWorkspaceResumeStateLoad {
+  const { checkpoint, outputs, inputs } = input
+  const draftByKey = new Map<string, { key: string; sha256: string; size: number; version: number }>()
+  for (const entry of checkpoint.acceptedOutputs) {
+    if (!isRecord(entry) || entry.type !== 'worker_workspace_draft') continue
+    if (
+      typeof entry.key !== 'string' || typeof entry.sha256 !== 'string' ||
+      typeof entry.size !== 'number' || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+      typeof entry.version !== 'number' || !Number.isSafeInteger(entry.version) || entry.version < 1
+    ) {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: '检查点中的草稿摘要格式无效' }
+    }
+    draftByKey.set(entry.key, { key: entry.key, sha256: entry.sha256.toLowerCase(), size: entry.size, version: entry.version })
+  }
+
+  const rangeMap = new Map<string, WorkspaceInputReadRange[]>()
+  const seen = new Set<string>()
+  let inputReadBytes = 0
+  for (const evidence of checkpoint.progressEvidence) {
+    if (!evidence.startsWith('input_read:')) continue
+    const parsed = parseInputReadEvidence(evidence)
+    if (!parsed) {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `无法解析输入读取凭证：${evidence}` }
+    }
+    const signature = `${parsed.artifactId}:${parsed.offset}:${parsed.size}:${parsed.chunkSha256}`
+    if (seen.has(signature)) continue
+    const descriptor = inputs.find((item) => item.id === parsed.artifactId)
+    if (!descriptor) {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `输入读取凭证引用了当前输入清单之外的产物：${parsed.artifactId}` }
+    }
+    seen.add(signature)
+    const ranges = rangeMap.get(parsed.artifactId) ?? []
+    ranges.push({
+      offset: parsed.offset,
+      size: parsed.size,
+      sha256: descriptor.sha256,
+      chunkSha256: parsed.chunkSha256
+    })
+    rangeMap.set(parsed.artifactId, ranges)
+    inputReadBytes += parsed.size
+  }
+  const readRanges = [...rangeMap].map(([artifactId, ranges]) => ({ artifactId, ranges }))
+
+  if (draftByKey.size === 0) {
+    return { ok: true, state: { drafts: [], readRanges, inputReadBytes } }
+  }
+  const oldRun = checkpoint.runId ? input.store.getAgentRun(checkpoint.runId) : null
+  if (!oldRun?.logPath) {
+    return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: '旧尝试的 Run 记录/工作目录不可用，无法恢复草稿' }
+  }
+  const stagingDir = join(dirname(oldRun.logPath), 'staged')
+  if (!existsSync(stagingDir)) {
+    return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: '旧尝试的 staged 草稿目录已不存在，无法恢复草稿' }
+  }
+  const wantedSizes = new Set([...draftByKey.values()].map((draft) => draft.size))
+  const candidates: Array<{ path: string; size: number; sha256: string }> = []
+  try {
+    for (const dirent of readdirSync(stagingDir, { withFileTypes: true })) {
+      if (!dirent.isFile()) continue
+      const filePath = join(stagingDir, dirent.name)
+      try {
+        if (!lstatSync(filePath).isFile()) continue
+        const size = statSync(filePath).size
+        if (!wantedSizes.has(size)) continue
+        const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
+        candidates.push({ path: filePath, size, sha256 })
+      } catch {
+        // 单个文件读失败时留给匹配阶段 fail closed。
+      }
+    }
+  } catch (error) {
+    return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `读取旧 staged 目录失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+  const used = new Set<string>()
+  const drafts: WorkerWorkspaceResumedDraft[] = []
+  for (const draft of [...draftByKey.values()].sort((left, right) => left.key.localeCompare(right.key))) {
+    const spec = outputs.find((output) => output.key === draft.key)
+    if (!spec) {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `草稿 ${draft.key} 不在当前执行契约的声明输出中（可选附件草稿暂不自动续跑）` }
+    }
+    if (spec.kind === 'image') {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `图片草稿 ${draft.key} 的取帧上下文未持久化，暂不自动续跑` }
+    }
+    const match = candidates.find((candidate) =>
+      !used.has(candidate.path) && candidate.size === draft.size && candidate.sha256 === draft.sha256
+    )
+    if (!match) {
+      return { ok: false, code: 'RESUME_STATE_UNAVAILABLE', reason: `旧尝试的草稿文件缺失或哈希不符：${draft.key}` }
+    }
+    used.add(match.path)
+    drafts.push({ ...draft, kind: spec.kind, sourcePath: match.path })
+  }
+  return { ok: true, state: { drafts, readRanges, inputReadBytes } }
 }
