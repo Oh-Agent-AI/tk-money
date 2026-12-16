@@ -13,6 +13,7 @@ import { PROJECT_BOARD_TABS } from '@renderer/lib/workspace-views'
 import { BoardView } from './BoardView'
 import { OkrPanel } from '../okr/OkrPanel'
 import { ProjectSettingsPanel } from '../settings/ProjectSettingsPanel'
+import { WorkOrdersPanel } from '../work-orders/WorkOrdersPanel'
 
 /** 目标条里最多列出几条关键结果；再多只给总数 */
 const GOAL_BAR_KR_LIMIT = 6
@@ -138,7 +139,15 @@ export function ProjectBoardView() {
       )}
 
       <div className="flex-1 min-h-0 flex flex-col">
-        {tab === 'board' ? <BoardView /> : tab === 'okr' ? <OkrPanel /> : <ProjectSettingsPanel />}
+        {tab === 'board' ? (
+          <BoardView />
+        ) : tab === 'okr' ? (
+          <OkrPanel />
+        ) : tab === 'work-orders' ? (
+          <WorkOrdersPanel />
+        ) : (
+          <ProjectSettingsPanel />
+        )}
       </div>
     </div>
   )

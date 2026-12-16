@@ -9,8 +9,8 @@ export type MainWorkspaceView =
   | 'project-board'
   | 'agent-session'
 
-/** 项目看板的三个页签：任务看板、并进来的本周期目标与考核、项目设置 */
-export type ProjectBoardTab = 'board' | 'okr' | 'settings'
+/** 项目看板的页签：任务看板、本周期目标与考核、工单总览/详情（R4 M6-A）、项目设置 */
+export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'settings'
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
 

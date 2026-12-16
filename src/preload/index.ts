@@ -209,6 +209,13 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.WORKBENCH_SUMMARY, { projectId })
   },
 
+  workOrders: {
+    list: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LIST, { projectId }),
+    detail: (projectId: string, orderId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_DETAIL, { projectId, orderId })
+  },
+
   approvals: {
     list: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_LIST, { projectId }),
     resolve: (approvalId: string, status: 'approved' | 'rejected' | 'invalidated', note?: string) =>

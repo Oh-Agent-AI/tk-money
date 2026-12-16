@@ -32,6 +32,7 @@ export const PROJECT_SPACE_LABEL = '项目空间'
 export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
   { id: 'board', label: '任务看板' },
   { id: 'okr', label: '目标与考核' },
+  { id: 'work-orders', label: '工单' },
   { id: 'settings', label: '项目设置' }
 ]
 

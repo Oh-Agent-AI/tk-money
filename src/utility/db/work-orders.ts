@@ -315,6 +315,14 @@ export function getWorkOrder(store: AdeStore, orderId: string): WorkOrder | null
   return row ? rowToWorkOrder(row) : null
 }
 
+/** 项目内工单列表（只按 project_id 过滤）。M6-A 总览读取用，不跨项目。 */
+export function listWorkOrders(store: AdeStore, projectId: string): WorkOrder[] {
+  const rows = store.db
+    .prepare('SELECT * FROM work_orders WHERE project_id = ? ORDER BY updated_at DESC, id ASC')
+    .all(projectId) as SqlRow[]
+  return rows.map(rowToWorkOrder)
+}
+
 export function getWorkOrderProposal(store: AdeStore, proposalId: string): WorkOrderProposal | null {
   const row = store.db
     .prepare('SELECT * FROM work_order_proposals WHERE id = ?')

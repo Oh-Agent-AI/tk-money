@@ -86,6 +86,11 @@ import {
 } from './coordinator/planner'
 import { createManualTask } from './coordinator/manual-task'
 import { getPlanPreviewState } from './db/plan-previews'
+import {
+  getWorkOrderDetailView,
+  listWorkOrderOverviews,
+  requireWorkOrderViewId
+} from './db/work-order-views'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -920,6 +925,20 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.WORKBENCH_SUMMARY:
         return store.getWorkbenchSummary(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.WORK_ORDERS_LIST: {
+        const rec = asRecord(params)
+        return listWorkOrderOverviews(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
+      }
+
+      case IPC_CHANNELS.WORK_ORDERS_DETAIL: {
+        const rec = asRecord(params)
+        return getWorkOrderDetailView(
+          store,
+          requireWorkOrderViewId(rec.projectId, 'projectId'),
+          requireWorkOrderViewId(rec.orderId, 'orderId')
+        )
+      }
 
       case IPC_CHANNELS.APPROVALS_LIST: {
         if (params == null) return store.listApprovals()

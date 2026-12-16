@@ -98,6 +98,7 @@ import type {
   ManagerSettingsUpdateInput,
   ManagerSettingsView
 } from './manager-contracts'
+import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
 
 export interface BlockedManagerEvent {
   eventId: string
@@ -173,6 +174,8 @@ export const IPC_CHANNELS = {
   PUBLISH_REQUEST_APPROVAL: 'ade:publish:requestApproval',
   PUBLISH_REGISTER: 'ade:publish:register',
   WORKBENCH_SUMMARY: 'ade:workbench:summary',
+  WORK_ORDERS_LIST: 'ade:workOrders:list',
+  WORK_ORDERS_DETAIL: 'ade:workOrders:detail',
   APPROVALS_LIST: 'ade:approvals:list',
   APPROVALS_RESOLVE: 'ade:approvals:resolve',
   GUARDRAILS_CHECK: 'ade:guardrails:check',
@@ -402,6 +405,13 @@ export interface AdeRendererApi {
   }
   workbench: {
     summary(projectId: string): Promise<WorkbenchSummary>
+  }
+  /** R4 M6-A 工单总览 / 详情（只读）；只按 projectId / orderId 归属读取，不跨项目。 */
+  workOrders: {
+    /** 项目内工单总览（生命周期、评估结果、覆盖缺口、待决策/风险线索）。 */
+    list(projectId: string): Promise<WorkOrderOverviewItem[]>
+    /** 同一张工单的详情：原始承诺、版本、逐条件状态、证据来源、任务链接、覆盖与验收状态。 */
+    detail(projectId: string, orderId: string): Promise<WorkOrderDetailView>
   }
   approvals: {
     list(projectId?: string): Promise<Approval[]>
