@@ -57,6 +57,11 @@ import { ArtifactInputError } from './artifact-input'
 import type { BrowserWorkspaceBridge } from '../browser/browser-client'
 import { isBrowserToolName } from '../browser/browser-client'
 import { readSkillChunk, SKILL_READ_DEFAULT_CHARS, SKILL_READ_MAX_CHARS, type WorkerSkillDocument } from './skill-prompt'
+import type {
+  WorkerWorkspaceAttemptUsage,
+  WorkerWorkspaceCheckpointSnapshot,
+  WorkerWorkspaceCheckpointStopKind
+} from './worker-checkpoints'
 
 const CAPTURE_FRAME = 'agent_capture_frame'
 const SKILL_READ = 'skill_read'
@@ -292,6 +297,8 @@ export async function runWorkspaceAgent(input: {
   browser?: BrowserWorkspaceBridge
   /** SK-01：本次通过摘要索引呈现的适用 Skill 文档，仅用于只读 `skill_read` 续读。 */
   skillDocuments?: WorkerSkillDocument[]
+  /** AA-05-W：轮次结束 / 终止节点交给 generic_agent 的检查点快照回调。 */
+  onCheckpoint?: (snapshot: WorkerWorkspaceCheckpointSnapshot) => void
 }): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
@@ -387,6 +394,11 @@ export async function runWorkspaceAgent(input: {
   const evidenceReadSignatures = new Set<string>()
   let progressEvents = 0
   let toolCallsUsed = 0
+  let turnsUsed = 0
+  let modelCalls = 0
+  const checkpointStartedAtMs = Date.now()
+  const progressEvidence: string[] = []
+  let pendingActionsForCheckpoint: NonNullable<WorkerWorkspaceCheckpointSnapshot['pendingActions']> = []
   let modelUsed: string | null = null
   let preserveDrafts = false
   const deadline = Date.now() + (request.timeoutMs ?? DEFAULT_TIMEOUT_MS)
@@ -440,6 +452,59 @@ export async function runWorkspaceAgent(input: {
       ranges,
       readBytes: ranges.reduce((sum, range) => sum + range.size, 0)
     }))
+
+  const checkpointDraftOutputs = (): unknown[] =>
+    [...drafts.values()]
+      .sort((left, right) => left.key.localeCompare(right.key))
+      .map(({ key, sha256, size, version }) => ({
+        type: 'worker_workspace_draft',
+        key,
+        sha256,
+        size,
+        version,
+        status: 'staged'
+      }))
+
+  const missingRequiredOutputs = (): string[] => requiredOutputs.filter((key) => !drafts.has(key))
+
+  const checkpointNextAction = (fallback: string): string => {
+    const missing = missingRequiredOutputs()
+    return missing.length > 0 ? `${fallback}（缺少必需输出：${missing.join('、')}）` : fallback
+  }
+
+  const emitCheckpoint = (
+    stopKind: WorkerWorkspaceCheckpointStopKind,
+    status: WorkerWorkspaceCheckpointSnapshot['status'],
+    extra: {
+      reason?: string | null
+      nextAction?: string | null
+      errorCode?: string | null
+      pendingActions?: NonNullable<WorkerWorkspaceCheckpointSnapshot['pendingActions']>
+    } = {}
+  ): void => {
+    if (!input.onCheckpoint) return
+    const usage: WorkerWorkspaceAttemptUsage = {
+      modelCalls,
+      turnsUsed,
+      toolCallsUsed,
+      toolActions: toolCallsUsed,
+      wallClockMs: Math.max(0, Date.now() - checkpointStartedAtMs),
+      costUsd: null,
+      reservedCostUsd: 0
+    }
+    input.onCheckpoint({
+      stopKind,
+      status,
+      turn: context.turn,
+      usage,
+      acceptedOutputs: checkpointDraftOutputs(),
+      pendingActions: extra.pendingActions ?? [],
+      progressEvidence: [...progressEvidence],
+      nextAction: extra.nextAction ?? null,
+      reason: extra.reason ?? null,
+      errorCode: extra.errorCode ?? null
+    })
+  }
 
   const recoverableSummary = (): string => {
     const categories = Object.entries(recoverableRejectionsByCategory)
@@ -496,6 +561,10 @@ export async function runWorkspaceAgent(input: {
       delete recoverableRejectionsByCategory[category]
     }
     progressEvents += 1
+    const evidence = kind === 'new_evidence'
+      ? `input_read:${String(detail.artifactId)}:${String(detail.offset)}:${String(detail.size)}:${String(detail.chunkSha256)}`
+      : `delivery_write:${String(detail.key)}:${String(detail.sha256)}`
+    if (!progressEvidence.includes(evidence)) progressEvidence.push(evidence)
     store.recordActivity({
       projectId: task.projectId,
       taskId: task.id,
@@ -778,6 +847,8 @@ export async function runWorkspaceAgent(input: {
         z.object({ actions: z.array(actionSchema).min(1).max(limits.maxActionsPerTurn) }).strict(),
         actionSchema
       ])
+      modelCalls += 1
+      turnsUsed += 1
       let response: Awaited<ReturnType<typeof runStructuredCli>>
       try {
         response = await cliRunner({
@@ -805,6 +876,10 @@ export async function runWorkspaceAgent(input: {
           failures.push(recordForPrompt)
           recordProtocol(turn, 'INVALID_ACTION_RESPONSE', receipt.message as string)
           recoverable(receipt, turn, null, null)
+          emitCheckpoint('turn_completed', 'active', {
+            reason: `第 ${turn} 轮动作响应可恢复失败，已计入可恢复拒绝`,
+            nextAction: checkpointNextAction('修正动作响应后继续')
+          })
           continue
         }
         if (error instanceof WorkspaceToolIsolationError) {
@@ -944,6 +1019,11 @@ export async function runWorkspaceAgent(input: {
             `WORKSPACE_BUDGET_EXHAUSTED：达到 ${limits.maxActionsPerRun} 个工具动作预算，交付未完成`,
             { turn, toolCallsUsed, drafts: draftSummary(), requiredOutputs: requiredOutputs.filter((key) => !drafts.has(key)) }
           )
+          pendingActionsForCheckpoint = [{
+            id: action.actionId ?? `turn-${turn}-action-${actionIndex}`,
+            kind: 'action',
+            reason: error.message
+          }]
           record(toolId || null, rawKeyForAudit, turn, false, error.message, {
             code: error.code, actionIndex, actionId: action.actionId ?? null
           })
@@ -985,6 +1065,8 @@ export async function runWorkspaceAgent(input: {
               sentChars: chunk.sentChars, nextOffset: chunk.nextOffset, eof: chunk.eof,
               contentHash: chunk.contentHash, sentHash: chunk.sentHash
             })
+            const skillEvidence = `skill_read:${document.id}:${chunk.offset}:${chunk.eof ? 'eof' : chunk.nextOffset}:${chunk.sentHash}`
+            if (!progressEvidence.includes(skillEvidence)) progressEvidence.push(skillEvidence)
             continue
           }
           const definition = getWorkspaceToolDefinition(toolId)
@@ -1250,7 +1332,17 @@ export async function runWorkspaceAgent(input: {
         }
       }
       failures.push({ turn, actions: summaries, receipts: turnReceipts })
-      if (turnFinished && finalResult) break
+      if (turnFinished && finalResult) {
+        emitCheckpoint('deliveries_ready', 'active', {
+          reason: `受控工作区第 ${turn} 轮交付已就绪，等待宿主登记产物`,
+          nextAction: '登记交付产物并进入验收'
+        })
+        break
+      }
+      emitCheckpoint('turn_completed', 'active', {
+        reason: `受控工作区第 ${turn} 轮完成，尚未交付`,
+        nextAction: checkpointNextAction('继续下一轮受控工作区回合')
+      })
     }
 
     if (!finalResult) {
@@ -1277,7 +1369,42 @@ export async function runWorkspaceAgent(input: {
     }
     return { ...finalResult, modelUsed }
   } catch (error) {
+    const aborted = isAbortLike(error, request.signal)
     if (error instanceof WorkspaceBudgetExhaustedError) preserveDrafts = true
+    if (input.onCheckpoint && !aborted) preserveDrafts = true
+    const message = asErrorMessage(error)
+    if (aborted) {
+      emitCheckpoint('cancelled', 'cancelled', {
+        reason: `受控工作区运行被取消：${message}`,
+        nextAction: null,
+        errorCode: 'CANCELLED'
+      })
+    } else if (error instanceof WorkspaceBudgetExhaustedError) {
+      emitCheckpoint('budget_exhausted', 'waiting', {
+        reason: message,
+        nextAction: checkpointNextAction('补充授权后从检查点继续'),
+        errorCode: error.code,
+        pendingActions: pendingActionsForCheckpoint
+      })
+    } else if (message.includes('WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED')) {
+      emitCheckpoint('recoverable_failure', 'waiting', {
+        reason: message,
+        nextAction: checkpointNextAction('根据最后一次可恢复错误修正后继续'),
+        errorCode: 'WORKSPACE_RECOVERABLE_REJECTIONS_EXHAUSTED'
+      })
+    } else if (isTimeoutError(error)) {
+      emitCheckpoint('timeout', 'waiting', {
+        reason: message,
+        nextAction: checkpointNextAction('等待超时后经闸门确认再续跑'),
+        errorCode: 'WORKSPACE_TIMEOUT'
+      })
+    } else {
+      emitCheckpoint('failed', 'waiting', {
+        reason: message,
+        nextAction: checkpointNextAction('查看错误并经闸门确认后继续'),
+        errorCode: error instanceof WorkspaceToolViolationError ? error.code : null
+      })
+    }
     throw error
   } finally {
     if (!preserveDrafts) cleanupWorkspaceStagingDir(stagingDir, request.workDir)

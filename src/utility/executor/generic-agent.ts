@@ -37,6 +37,15 @@ import {
 } from './artifact-input'
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
+import {
+  saveWorkerWorkspaceCheckpoint,
+  workerCheckpointBudgetFromExecution,
+  workerCheckpointConfigFingerprint,
+  workerCheckpointPolicyFingerprint,
+  type WorkerWorkspaceAttemptUsage,
+  type WorkerWorkspaceCheckpointContext,
+  type WorkerWorkspaceCheckpointSnapshot
+} from './worker-checkpoints'
 import { RESEARCH_BROWSER_CAPABILITIES } from '../../shared/browser-harness'
 import {
   createBrowserResearchGrant,
@@ -385,6 +394,34 @@ export async function executeGenericAgentTask(ctx: {
     timeoutMs: 180_000
   }
 
+  // AA-05-W：Worker 通用执行的检查点上下文。权限指纹取跨 run 稳定的授权事实；
+  // 配置指纹取 Runtime 绑定 + runtimeMode；预算来自执行契约的轮次/动作额度与本次超时。
+  // 推理模式只有一次模型调用额度，因此单列 maxModelCalls: 1。
+  const workerCheckpointContext: WorkerWorkspaceCheckpointContext = {
+    projectId: task.projectId,
+    taskId: task.id,
+    runId: run.id,
+    inputVersion,
+    policyFingerprint: workerCheckpointPolicyFingerprint(
+      execution,
+      workspace && Boolean(execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0)
+    ),
+    configFingerprint: workerCheckpointConfigFingerprint(binding, execution),
+    budget: workspace
+      ? workerCheckpointBudgetFromExecution(execution, request.timeoutMs ?? null)
+      : { maxModelCalls: 1, maxWallClockMs: request.timeoutMs ?? null, maxCostUsd: 0 }
+  }
+  let lastWorkerCheckpointSnapshot: WorkerWorkspaceCheckpointSnapshot | null = null
+  const recordWorkerCheckpoint = (snapshot: WorkerWorkspaceCheckpointSnapshot): void => {
+    lastWorkerCheckpointSnapshot = snapshot
+    try {
+      saveWorkerWorkspaceCheckpoint(store, workerCheckpointContext, snapshot)
+    } catch (error) {
+      // 检查点写入失败不能改变本次 Worker 的既有结果；日志保留原因。
+      appendLog(logPath, `[checkpoint] save failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   let summary: string
   let modelUsed: string | null
   let deliveries: ReturnType<typeof verifyDeliveries>
@@ -438,6 +475,7 @@ export async function executeGenericAgentTask(ctx: {
       const result = await runWorkspaceAgent({
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
         skillDocuments: references.skillDocuments,
+        onCheckpoint: recordWorkerCheckpoint,
         recordInputReads: (ranges) => {
           readRanges.clear()
           for (const [id, entries] of ranges) {
@@ -482,32 +520,78 @@ export async function executeGenericAgentTask(ctx: {
     }
   } else {
     store.updateAgentRun(run.id, { promptReferences, inputVersion })
-    if (multi) {
-      const result = await cliRunner({
-        ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
-      })
-      const parsed = GenericMultiDeliverySchema.parse(result.data)
-      summary = parsed.summary
-      modelUsed = result.modelUsed
-      deliveries = verifyDeliveries(outputs, parsed.deliveries)
-    } else {
-      const result = await cliRunner({
-        ...request, jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA, zodSchema: GenericDeliverySchema
-      })
-      const parsed = GenericDeliverySchema.safeParse(result.data)
-      const body = parsed.success ? parsed.data.body.trim() : ''
-      if (!parsed.success || !body) {
-        throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
-      }
-      for (const output of parsed.data.outputs ?? []) {
-        const claimed = output.path?.trim()
-        if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
-          throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
+    const inferenceStartedAtMs = Date.now()
+    const inferenceUsage = (): WorkerWorkspaceAttemptUsage => ({
+      modelCalls: 1,
+      turnsUsed: 1,
+      toolCallsUsed: 0,
+      wallClockMs: Math.max(0, Date.now() - inferenceStartedAtMs),
+      costUsd: null
+    })
+    recordWorkerCheckpoint({
+      stopKind: 'model_call_inflight',
+      status: 'active',
+      turn: 1,
+      usage: inferenceUsage(),
+      acceptedOutputs: [],
+      progressEvidence: [],
+      nextAction: '等待本次推理返回交付',
+      reason: 'Worker 推理模型调用进行中'
+    })
+    try {
+      if (multi) {
+        const result = await cliRunner({
+          ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
+        })
+        const parsed = GenericMultiDeliverySchema.parse(result.data)
+        summary = parsed.summary
+        modelUsed = result.modelUsed
+        deliveries = verifyDeliveries(outputs, parsed.deliveries)
+      } else {
+        const result = await cliRunner({
+          ...request, jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA, zodSchema: GenericDeliverySchema
+        })
+        const parsed = GenericDeliverySchema.safeParse(result.data)
+        const body = parsed.success ? parsed.data.body.trim() : ''
+        if (!parsed.success || !body) {
+          throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
         }
+        for (const output of parsed.data.outputs ?? []) {
+          const claimed = output.path?.trim()
+          if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
+            throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
+          }
+        }
+        summary = parsed.data.summary.trim()
+        modelUsed = result.modelUsed
+        deliveries = [{ ...firstOutput, body }]
       }
-      summary = parsed.data.summary.trim()
-      modelUsed = result.modelUsed
-      deliveries = [{ ...firstOutput, body }]
+    } catch (error) {
+      const aborted = signal.aborted || (error instanceof Error && error.name === 'AbortError')
+      const message = error instanceof Error ? error.message : String(error)
+      const timeout = error instanceof Error && /timed out|timeout|超时/i.test(message)
+      recordWorkerCheckpoint({
+        stopKind: aborted ? 'cancelled' : timeout ? 'timeout' : 'failed',
+        status: aborted ? 'cancelled' : 'waiting',
+        turn: 1,
+        usage: inferenceUsage(),
+        acceptedOutputs: [],
+        progressEvidence: [],
+        nextAction: aborted ? null : '修正失败原因并经闸门确认后重新推理',
+        reason: message,
+        errorCode: aborted ? 'CANCELLED' : timeout ? 'WORKER_TIMEOUT' : null
+      })
+      throw error
+    }
+    lastWorkerCheckpointSnapshot = {
+      stopKind: 'deliveries_ready',
+      status: 'active',
+      turn: 1,
+      usage: inferenceUsage(),
+      acceptedOutputs: [],
+      progressEvidence: [],
+      nextAction: '登记交付产物并进入验收',
+      reason: 'Worker 推理完成，等待宿主登记产物'
     }
   }
 
@@ -560,7 +644,7 @@ export async function executeGenericAgentTask(ctx: {
   const primary = files.findIndex(({ kind, required }) => required && kind === 'content_package')
   const primaryIndex = primary >= 0 ? primary : files.findIndex(({ required }) => required)
   const resultSummary = `${summary} 费用未知。`
-  return withTransaction(store, () => {
+  const committed = withTransaction(store, () => {
     const assets = files.map(({ key, kind, filePath, outputLabel, frame, dataMetadata, optionalAttachment }, index) => store.createAsset({
       projectId: task.projectId,
       skuId: task.skuId,
@@ -612,4 +696,31 @@ export async function executeGenericAgentTask(ctx: {
     }
     return { task: finalTask, run: finalRun }
   })
+
+  // AA-05-W：成功提交后把这次尝试的检查点收口为 completed，并写入宿主已登记的产物。
+  // 若在此前失败，则停留在最后一个可续跑快照（由闸门重新判定）。
+  if (lastWorkerCheckpointSnapshot) {
+    const acceptedOutputs = committed.run.artifactIds.map((assetId, index) => {
+      const asset = store.getAsset(assetId)
+      return {
+        type: 'worker_workspace_asset',
+        assetId,
+        key: files[index]?.key ?? null,
+        kind: asset?.kind ?? null,
+        sha256: asset?.sha256 ?? null,
+        versionNo: asset?.versionNo ?? null
+      }
+    })
+    recordWorkerCheckpoint({
+      ...lastWorkerCheckpointSnapshot,
+      stopKind: 'completed',
+      status: 'completed',
+      acceptedOutputs,
+      pendingActions: [],
+      nextAction: null,
+      reason: 'Worker 通用执行完成，交付已登记并进入验收',
+      errorCode: null
+    })
+  }
+  return committed
 }
