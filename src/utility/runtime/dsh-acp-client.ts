@@ -121,6 +121,41 @@ export type {
 
 export type DshSessionEvent = AgentDriverEvent
 
+/** ACP `mcpServers[].env` / `headers` 的条目：协议用有序的 `{ name, value }[]`，不是对象映射 */
+export interface AcpMcpEntry {
+  name: string
+  value: string
+}
+
+/**
+ * ACP 的 stdio MCP 服务器声明（本地最小结构，对齐 `@agentclientprotocol/sdk` 的 `McpServerStdio`，
+ * 不引入新依赖）。`command` 必须是绝对路径；字段原样透传，不在此层校验或补默认值。
+ *
+ * 注意：本机 DSH ACP 0.3.0-rc.3 随附的 ACP SDK 1.4.0 运行时 schema 把 `args` / `env` 作为必填项，
+ * 缺失时会跳过该条目。调用方构造给 DSH 时通常应显式传 `args: []` / `env: []`。
+ */
+export interface AcpMcpStdioServer {
+  name: string
+  command: string
+  args?: string[]
+  env?: AcpMcpEntry[]
+}
+
+/**
+ * ACP 的 Streamable HTTP MCP 服务器声明（本地最小结构，对齐 `McpServerHttp`）。
+ * 只支持 `type: 'http'`（不支持 SSE / ACP transport）；`headers` 原样透传。
+ * 同 stdio：本机 ACP SDK 1.4.0 的运行时 schema 要求 `headers` 必填，缺失会跳过该条目。
+ */
+export interface AcpMcpHttpServer {
+  type: 'http'
+  name: string
+  url: string
+  headers?: AcpMcpEntry[]
+}
+
+/** 调用方构造的 ACP MCP 服务器声明；session/new 与 session/resume 传同一份 */
+export type AcpMcpServer = AcpMcpStdioServer | AcpMcpHttpServer
+
 export interface DshAcpSessionOptions {
   /** 哪个 ACP 运行时（决定启动参数与模型/强度下发方式）；默认 cli_dsh */
   runtimeId?: DshAcpRuntimeId
@@ -130,6 +165,12 @@ export interface DshAcpSessionOptions {
   /** 已落库的 DSH sessionId；有则先 session/resume，失败再新开 */
   resumeSessionId?: string | null
   logPath: string
+  /**
+   * 调用方构造的 ACP MCP 服务器声明；不传等价于 []。
+   * 同一份列表原样发给 session/new 与 session/resume（resume 不会沿用上次声明）；本层不读取、
+   * 不构造业务配置，也不修改该数组。构造与授权、stdio 绝对路径等校验由调用方负责。
+   */
+  mcpServers?: readonly AcpMcpServer[]
   onEvent?: (event: DshSessionEvent) => void
   /** 权限请求的决策；不传 = 一律 cancelled（保持现有执行器的行为） */
   onPermission?: (
@@ -158,6 +199,8 @@ export interface DshAcpRunOptions {
   logPath: string
   signal?: AbortSignal
   commandOverride?: ResolvedCommand
+  /** 透传给内部 DshAcpSession.start() 的 ACP MCP 服务器声明；不传等价于 [] */
+  mcpServers?: readonly AcpMcpServer[]
 }
 
 export interface DshAcpRunResult {
@@ -669,13 +712,25 @@ export class DshAcpSession {
       const resumeSessionId = this.opts.resumeSessionId?.trim() ?? ''
       // 续接成功过：应答里没有 sessionId 时（实测 DSH 的 session/resume 只回 configOptions）沿用请求里的 id
       let resumed = false
-      const openNewSession = () => this.request('session/new', { cwd: this.opts.workDir, mcpServers: [] })
+      // 调用方给的声明在新建、续接、续接失败回退新建三条路径上是同一份；未传保持 []。
+      // session/resume 只挂载本次请求的声明（DSH 是 params.mcpServers ?? []），不会沿用上次声明。
+      const mcpServers = this.opts.mcpServers ?? []
+      const openNewSession = () =>
+        this.request('session/new', { cwd: this.opts.workDir, mcpServers }).catch((error: unknown) => {
+          // mcpServers 挂载失败（DSH 的 failOnStartupError）会让 session/new 直接 reject
+          this.log(
+            `[${new Date().toISOString()}] [new] failed: ${
+              error instanceof Error ? error.message : String(error)
+            }\n`
+          )
+          throw error
+        })
       const session = asRecord(
         await (resumeSessionId
           ? this.request('session/resume', {
               sessionId: resumeSessionId,
               cwd: this.opts.workDir,
-              mcpServers: []
+              mcpServers
             })
               .then((result) => {
                 resumed = true
@@ -1001,7 +1056,8 @@ export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult
     modelOverride: opts.modelOverride,
     effort: opts.effort,
     logPath: opts.logPath,
-    commandOverride: opts.commandOverride
+    commandOverride: opts.commandOverride,
+    mcpServers: opts.mcpServers
   })
 
   try {

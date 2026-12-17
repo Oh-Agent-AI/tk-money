@@ -2,8 +2,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DshAcpSession, type DshSessionEvent } from '../runtime/dsh-acp-client'
-import { cleanupAgentDirs, commandFor, PREAMBLE } from './acp-agent-mock'
+import {
+  DshAcpSession,
+  type AcpMcpHttpServer,
+  type AcpMcpStdioServer,
+  type DshSessionEvent
+} from '../runtime/dsh-acp-client'
+import {
+  captureRequests,
+  cleanupAgentDirs,
+  commandFor,
+  PREAMBLE,
+  readCapturedRequests
+} from './acp-agent-mock'
 
 const tempDirs: string[] = []
 
@@ -19,6 +30,30 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
+}
+
+/** 覆盖 stdio（args/env）与 Streamable HTTP（headers）两种声明；每个用例重新构造以断言调用方数组未被修改 */
+function mcpServersFixture(): [AcpMcpStdioServer, AcpMcpHttpServer] {
+  return [
+    {
+      name: 'tk-money-stdio',
+      command: process.execPath,
+      args: ['tk-money-mcp-server.mjs', '--stdio'],
+      env: [
+        { name: 'TK_MONEY_PROJECT_ID', value: 'proj-1' },
+        { name: 'TK_MONEY_RUN_ID', value: 'run-1' }
+      ]
+    },
+    {
+      type: 'http',
+      name: 'tk-money-http',
+      url: 'http://127.0.0.1:43119/mcp',
+      headers: [
+        { name: 'Authorization', value: 'Bearer test-token' },
+        { name: 'X-TK-Run', value: 'run-1' }
+      ]
+    }
+  ]
 }
 
 describe('DshAcpSession', () => {
@@ -173,6 +208,242 @@ rl.on('line', (line) => {
     try {
       // 续接失败就另开一个：如实报告新会话的 id，不冒充旧的
       expect((await session.start()).sessionId).toBe('sess-brand-new')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('sends caller-provided stdio and http mcpServers unchanged to session/new', async () => {
+    const dir = makeTempDir('dsh-session-mcp-new-')
+    const script = join(dir, 'agent.mjs')
+    const capturePath = join(dir, 'capture.jsonl')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+${captureRequests(capturePath)}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-mcp-new', configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const mcpServers = mcpServersFixture()
+    const before = JSON.stringify(mcpServers)
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      mcpServers,
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      expect((await session.start()).sessionId).toBe('sess-mcp-new')
+      const captured = readCapturedRequests(capturePath)
+      expect(captured.map((request) => request.method)).toEqual(['session/new'])
+      expect(captured[0].params.cwd).toBe(dir)
+      expect(captured[0].params.mcpServers).toEqual(mcpServers)
+      // env / headers 在 wire 上仍是 { name, value }[]，不能丢字段或变成对象映射
+      const wire = captured[0].params.mcpServers as [AcpMcpStdioServer, AcpMcpHttpServer]
+      expect(wire[0].args).toEqual(mcpServers[0].args)
+      expect(wire[0].env).toEqual(mcpServers[0].env)
+      expect(Array.isArray(wire[0].env)).toBe(true)
+      expect(wire[1].headers).toEqual(mcpServers[1].headers)
+      expect(Array.isArray(wire[1].headers)).toBe(true)
+      expect(JSON.stringify(mcpServers)).toBe(before)
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('keeps mcpServers as [] on session/new and session/resume when not provided', async () => {
+    const dir = makeTempDir('dsh-session-mcp-default-')
+    const script = join(dir, 'agent.mjs')
+    const capturePath = join(dir, 'capture.jsonl')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+${captureRequests(capturePath)}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-default-new', configOptions: [] } })
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const fresh = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'new.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      expect((await fresh.start()).sessionId).toBe('sess-default-new')
+    } finally {
+      fresh.close()
+      await fresh.waitForExit()
+    }
+
+    const resumed = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'resume.log'),
+      resumeSessionId: 'sess-default-resume',
+      commandOverride: commandFor(script)
+    })
+    try {
+      expect((await resumed.start()).sessionId).toBe('sess-default-resume')
+    } finally {
+      resumed.close()
+      await resumed.waitForExit()
+    }
+
+    const captured = readCapturedRequests(capturePath)
+    expect(captured.map((request) => request.method)).toEqual(['session/new', 'session/resume'])
+    expect(captured[0].params.mcpServers).toEqual([])
+    expect(captured[1].params.mcpServers).toEqual([])
+  }, 30_000)
+
+  it('sends the same mcpServers on a successful session/resume', async () => {
+    const dir = makeTempDir('dsh-session-mcp-resume-')
+    const script = join(dir, 'agent.mjs')
+    const capturePath = join(dir, 'capture.jsonl')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+${captureRequests(capturePath)}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-unexpected-new', configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const mcpServers = mcpServersFixture()
+    const before = JSON.stringify(mcpServers)
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      resumeSessionId: 'sess-mcp-resume',
+      mcpServers,
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      expect((await session.start()).sessionId).toBe('sess-mcp-resume')
+      const captured = readCapturedRequests(capturePath)
+      expect(captured.map((request) => request.method)).toEqual(['session/resume'])
+      expect(captured[0].params.sessionId).toBe('sess-mcp-resume')
+      expect(captured[0].params.cwd).toBe(dir)
+      expect(captured[0].params.mcpServers).toEqual(mcpServers)
+      const wire = captured[0].params.mcpServers as [AcpMcpStdioServer, AcpMcpHttpServer]
+      expect(wire[0].env).toEqual(mcpServers[0].env)
+      expect(wire[1].headers).toEqual(mcpServers[1].headers)
+      expect(JSON.stringify(mcpServers)).toBe(before)
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('sends the same mcpServers when session/resume fails and falls back to session/new', async () => {
+    const dir = makeTempDir('dsh-session-mcp-fallback-')
+    const script = join(dir, 'agent.mjs')
+    const capturePath = join(dir, 'capture.jsonl')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+${captureRequests(capturePath)}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } }, authMethods: [] } })
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, error: { code: -32000, message: 'session not found' } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-mcp-fallback', configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const mcpServers = mcpServersFixture()
+    const before = JSON.stringify(mcpServers)
+    const logPath = join(dir, 'run.log')
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath,
+      resumeSessionId: 'sess-mcp-stale',
+      mcpServers,
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      expect((await session.start()).sessionId).toBe('sess-mcp-fallback')
+      const captured = readCapturedRequests(capturePath)
+      expect(captured.map((request) => request.method)).toEqual(['session/resume', 'session/new'])
+      expect(captured[0].params.mcpServers).toEqual(mcpServers)
+      expect(captured[1].params.mcpServers).toEqual(mcpServers)
+      expect(captured[1].params.mcpServers).toEqual(captured[0].params.mcpServers)
+      expect(JSON.stringify(mcpServers)).toBe(before)
+      const log = readFileSync(logPath, 'utf-8')
+      expect(log).toContain('[resume] failed: session not found; opening a new session')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('logs and rejects when session/new fails on the caller MCP declarations', async () => {
+    const dir = makeTempDir('dsh-session-mcp-new-fail-')
+    const script = join(dir, 'agent.mjs')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, error: { code: -32602, message: 'mcp server failed to start: boom' } })
+  }
+})
+`,
+      'utf-8'
+    )
+    const logPath = join(dir, 'run.log')
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath,
+      mcpServers: mcpServersFixture(),
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      await expect(session.start()).rejects.toThrow('mcp server failed to start: boom')
+      const log = readFileSync(logPath, 'utf-8')
+      expect(log).toContain('[new] failed: mcp server failed to start: boom')
     } finally {
       session.close()
       await session.waitForExit()

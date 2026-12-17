@@ -2,7 +2,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { resolveDshModelValue, runDshAcp } from '../runtime/dsh-acp-client'
+import {
+  resolveDshModelValue,
+  runDshAcp,
+  type AcpMcpServer
+} from '../runtime/dsh-acp-client'
 import { cleanupAgentDirs, commandFor, makeAgentScript, PREAMBLE } from './acp-agent-mock'
 
 const MODEL_OPTION = {
@@ -113,6 +117,56 @@ process.on('SIGTERM', () => process.exit(0))
     expect(log).toContain('runtime=cli_dsh')
     expect(log).toContain('session/set_config_option')
   })
+
+  it('forwards caller-provided mcpServers to its internal session/new and keeps [] by default', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+let received = null
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    received = msg.params.mcpServers
+    send({ id: msg.id, result: { sessionId: 'sess-run-mcp', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk(JSON.stringify(received))
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`)
+    const mcpServers: AcpMcpServer[] = [
+      {
+        name: 'tk-money-stdio',
+        command: process.execPath,
+        args: ['tk-money-mcp-server.mjs', '--stdio'],
+        env: [{ name: 'TK_MONEY_RUN_ID', value: 'run-1' }]
+      },
+      {
+        type: 'http',
+        name: 'tk-money-http',
+        url: 'http://127.0.0.1:43119/mcp',
+        headers: [{ name: 'Authorization', value: 'Bearer test-token' }]
+      }
+    ]
+    const withMcp = await runDshAcp({
+      prompt: 'return mcp',
+      workDir: tmpdir(),
+      timeoutMs: 15_000,
+      logPath: join(makeTempDir('dsh-log-'), 'run-mcp.log'),
+      commandOverride: commandFor(script),
+      mcpServers
+    })
+    expect(JSON.parse(withMcp.text)).toEqual(mcpServers)
+
+    const withoutMcp = await runDshAcp({
+      prompt: 'return mcp',
+      workDir: tmpdir(),
+      timeoutMs: 15_000,
+      logPath: join(makeTempDir('dsh-log-'), 'run-default.log'),
+      commandOverride: commandFor(script)
+    })
+    expect(JSON.parse(withoutMcp.text)).toEqual([])
+  }, 30_000)
 
   it('answers a permission request with cancelled instead of hanging', async () => {
     const script = makeAgentScript(`${PREAMBLE}
