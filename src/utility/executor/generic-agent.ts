@@ -374,6 +374,16 @@ export interface GenericAgentCheckpointResumeExecution {
   state: WorkerWorkspaceResumeState
 }
 
+/** AA-08-X：执行入口已领取的 Worker scope / 资源租约守卫。 */
+export interface GenericAgentCollaborationGuard {
+  /** 每次模型调用 / 每个工作区动作之前：续租并核对输入版本。失败抛出即中止。 */
+  beforeStep: () => void
+  /** 登记交付前最后核对：租约仍由本 scope 持有、输入版本未漂移。 */
+  beforeCommit: () => void
+  /** 检查点快照的本次尝试用量（用于 scope 自己的 usage 账本）。 */
+  onUsage?: (usage: WorkerWorkspaceAttemptUsage) => void
+}
+
 export async function executeGenericAgentTask(ctx: {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -390,6 +400,8 @@ export async function executeGenericAgentTask(ctx: {
   /** AA-05-R：新 attempt 的额度上限（<= 原授权剩余）与续跑上下文。 */
   attemptLimits?: WorkerCheckpointAttemptLimits
   checkpointResume?: GenericAgentCheckpointResumeExecution
+  /** AA-08-X：真实执行入口领取的 Worker scope / 资源租约守卫（未接线时为 undefined）。 */
+  collaborationGuard?: GenericAgentCollaborationGuard
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, execution, run, binding, runWorkDir, logPath, signal, cliRunner, skills } =
     ctx
@@ -545,6 +557,11 @@ export async function executeGenericAgentTask(ctx: {
       // 续跑 attempt 的 lease 已被接管（旧 leaseVersion）属于围栏拒绝：必须中止本次尝试。
       if (error instanceof RunCheckpointLeaseFenceError) throw error
     }
+    try {
+      ctx.collaborationGuard?.onUsage?.(snapshotToSave.usage)
+    } catch (error) {
+      appendLog(logPath, `[collab] usage sync failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   let summary: string
@@ -607,12 +624,12 @@ export async function executeGenericAgentTask(ctx: {
         skillDocuments: references.skillDocuments,
         onCheckpoint: recordWorkerCheckpoint,
         ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
-        ...(checkpointResume
-          ? {
-              resumeState: checkpointResume.state,
-              beforeTurn: () => assertWorkerCheckpointLease(store, checkpointResume.lease)
-            }
-          : {}),
+        ...(checkpointResume ? { resumeState: checkpointResume.state } : {}),
+        beforeTurn: () => {
+          if (checkpointResume) assertWorkerCheckpointLease(store, checkpointResume.lease)
+          ctx.collaborationGuard?.beforeStep()
+        },
+        ...(ctx.collaborationGuard ? { beforeAction: ctx.collaborationGuard.beforeStep } : {}),
         recordInputReads: (ranges) => {
           readRanges.clear()
           for (const [id, entries] of ranges) {
@@ -676,6 +693,7 @@ export async function executeGenericAgentTask(ctx: {
       reason: 'Worker 推理模型调用进行中'
     })
     try {
+      ctx.collaborationGuard?.beforeStep()
       if (multi) {
         const result = await cliRunner({
           ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
@@ -777,6 +795,7 @@ export async function executeGenericAgentTask(ctx: {
   }))
   if (signal.aborted) throw createAbortError('Generic run cancelled before registering delivery')
   artifactInputs.assertCurrent()
+  ctx.collaborationGuard?.beforeCommit()
 
   const primary = files.findIndex(({ kind, required }) => required && kind === 'content_package')
   const primaryIndex = primary >= 0 ? primary : files.findIndex(({ required }) => required)

@@ -16,6 +16,7 @@ import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
+import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 
 const TEXT_DELIVERY_KINDS = new Set<Asset['kind']>(['document', 'text'])
 
@@ -489,6 +490,11 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       triggerWorkOrderRecheckForTask(store, updated.id, { now })
     }
 
+    // AA-08-X：任务验收通过后，把已验收产物共享给同工单同基线里显式引用它的下游任务。
+    if (toStatus === 'done' && existing.status !== 'done') {
+      shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
+    }
+
     return updated
   })
 }
@@ -631,6 +637,9 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         verifiedArtifactIds: acceptedAssets.map((a) => a.id)
       }
     })
+
+    // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
+    shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
 
     return updated
   })

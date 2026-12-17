@@ -21,10 +21,12 @@ import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/pl
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { executeVideoAssembly } from './video-assembly'
 import {
+  GENERIC_AGENT_TIMEOUT_MS,
   executeGenericAgentTask,
   genericAgentCheckpointFacts,
   inspectGenericAgentCheckpointResumeState,
   type GenericAgentCheckpointFacts,
+  type GenericAgentCollaborationGuard,
   type GenericAgentCheckpointResumeExecution
 } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
@@ -59,6 +61,15 @@ import {
   type RunCheckpointExternalReceipt,
   type RunCheckpointLease
 } from '../db/run-checkpoints'
+import {
+  assertExecutorWorkerCollaborationInputVersion,
+  assertExecutorWorkerCollaborationLeaseHeld,
+  beginExecutorWorkerCollaboration,
+  finishExecutorWorkerCollaboration,
+  renewExecutorWorkerCollaborationLease,
+  syncExecutorWorkerCollaborationUsage,
+  type ExecutorWorkerCollaboration
+} from '../db/worker-collaboration-wiring'
 
 /** 续跑闸门需要的输入（新增进展 / 对账 / 外部回执）；省略时只按原检查点确定性判定。 */
 export interface WorkerCheckpointResumeOptions {
@@ -88,6 +99,15 @@ export interface RunTaskExecutorOptions {
   resume?: WorkerCheckpointResumeOptions
   /** 单次尝试上限（可选，<= 原授权总额度）；原授权 budget 与累计 usage 不因此改变。 */
   attemptBudget?: WorkerCheckpointAttemptBudgetInput
+  /** AA-08-X：真实执行入口的 Worker scope / 资源租约接线。缺省使用默认 TTL 与系统时钟。 */
+  collaboration?: RunTaskExecutorCollaborationOptions
+}
+
+export interface RunTaskExecutorCollaborationOptions {
+  /** 覆盖 account 资源租约的 TTL（毫秒），缺省 5 分钟；测试可注入更短值。 */
+  leaseTtlMs?: number
+  /** 注入时钟（测试用），缺省 Date.now。 */
+  nowMs?: () => number
 }
 
 const DEFAULT_WORKER_CHECKPOINT_LEASE_MS = 5 * 60_000
@@ -825,6 +845,9 @@ export async function runTaskExecutor(
   const run = store.updateAgentRun(initialRun.id, { logPath })
   const controller = registerActiveRun(run.id)
   let activeResumeLease: RunCheckpointLease | null = null
+  let collaboration: ExecutorWorkerCollaboration | null = null
+  let collaborationOutcome: 'completed' | 'cancelled' = 'cancelled'
+  const collaborationNowMs = (): number => options.collaboration?.nowMs?.() ?? Date.now()
   const finalizeResumeLease = (status: 'completed' | 'waiting' | 'cancelled'): void => {
     if (!activeResumeLease) return
     const lease = activeResumeLease
@@ -854,6 +877,64 @@ export async function runTaskExecutor(
       .prepare('UPDATE tasks SET error_message = NULL, updated_at = ? WHERE id = ?')
       .run(nowIso(), task.id)
 
+    if (controller.signal.aborted) {
+      throw createAbortError('Run cancelled before execution started')
+    }
+
+    // AA-08-X：先领取独立 Worker scope（独立目录/输入版本/预算）与 account 资源租约，
+    // 再进入原任务授权/guardrail 执行。领不到租约时任务进入可解释的等待，不调用模型。
+    const collaborationStart = beginExecutorWorkerCollaboration(store, {
+      task,
+      run,
+      workspaceDir: runWorkDir,
+      nowMs: collaborationNowMs(),
+      timeoutMs: GENERIC_AGENT_TIMEOUT_MS,
+      ...(options.collaboration?.leaseTtlMs !== undefined
+        ? { leaseTtlMs: options.collaboration.leaseTtlMs }
+        : {})
+    })
+    if (collaborationStart.kind === 'blocked') {
+      appendExecutorLog(
+        logPath,
+        `[collab] account lease busy: holder=${collaborationStart.holder.scopeId} fence=${collaborationStart.holder.fence}`
+      )
+      const blockedRun = store.updateAgentRun(run.id, {
+        status: 'failed',
+        errorMessage: collaborationStart.reason,
+        summary: collaborationStart.reason,
+        finishedAt: nowIso()
+      })
+      const blockedTask = store.transitionTask({
+        taskId: task.id,
+        toStatus: 'needs_you',
+        actor: task.agentRole,
+        reason: collaborationStart.reason,
+        summary: collaborationStart.reason
+      })
+      if (resumeGate) {
+        try {
+          finishRunCheckpoint(store, resumeGate.preparation.lease, 'waiting', {
+            reason: collaborationStart.reason
+          })
+        } catch (error) {
+          appendExecutorLog(
+            logPath,
+            `[checkpoint] lease-busy finalize failed: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      }
+      return { task: blockedTask, run: blockedRun }
+    }
+    if (collaborationStart.kind === 'started') {
+      collaboration = collaborationStart.collaboration
+      appendExecutorLog(
+        logPath,
+        `[collab] scope=${collaboration.scope.id} workspace=${collaboration.scope.workspaceDir} inputVersion=${collaboration.scope.inputVersion} lease=${collaboration.lease ? collaboration.lease.resourceKind + ':' + collaboration.lease.resourceKey + ' fence=' + collaboration.lease.fence : 'none'}`
+      )
+    } else if (collaborationStart.reason !== 'not_generic_agent') {
+      appendExecutorLog(logPath, `[collab] skipped: ${collaborationStart.reason}`)
+    }
+
     // Inside try: if this transition races a concurrent cancel it must still
     // converge the run record instead of leaking the active-run entry.
     store.transitionTask({
@@ -873,6 +954,29 @@ export async function runTaskExecutor(
       if (!execution) {
         throw new Error('通用执行缺少执行契约，不会改走视频复刻')
       }
+      const activeCollaboration = collaboration
+      const collaborationGuard: GenericAgentCollaborationGuard | undefined = activeCollaboration
+        ? {
+            beforeStep: () => {
+              renewExecutorWorkerCollaborationLease(store, activeCollaboration, collaborationNowMs())
+              assertExecutorWorkerCollaborationInputVersion(store, activeCollaboration)
+            },
+            beforeCommit: () => {
+              assertExecutorWorkerCollaborationLeaseHeld(store, activeCollaboration, collaborationNowMs())
+              assertExecutorWorkerCollaborationInputVersion(store, activeCollaboration)
+            },
+            onUsage: (usage) => {
+              try {
+                syncExecutorWorkerCollaborationUsage(store, activeCollaboration, usage, collaborationNowMs())
+              } catch (error) {
+                appendExecutorLog(
+                  logPath,
+                  `[collab] usage sync failed: ${error instanceof Error ? error.message : String(error)}`
+                )
+              }
+            }
+          }
+        : undefined
       let attemptLimits: WorkerCheckpointAttemptLimits | undefined
       let checkpointResume: GenericAgentCheckpointResumeExecution | undefined
       if (resumeGate) {
@@ -928,7 +1032,8 @@ export async function runTaskExecutor(
         skills,
         pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision }),
         ...(attemptLimits ? { attemptLimits } : {}),
-        ...(checkpointResume ? { checkpointResume } : {})
+        ...(checkpointResume ? { checkpointResume } : {}),
+        ...(collaborationGuard ? { collaborationGuard } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({
@@ -984,6 +1089,7 @@ export async function runTaskExecutor(
       logPath,
       `[executor] finished run=${run.id} status=${result.run.status} taskStatus=${result.task.status}`
     )
+    if (collaboration && result.run.status === 'succeeded') collaborationOutcome = 'completed'
     finalizeResumeLease(result.run.status === 'succeeded' ? 'completed' : 'waiting')
     return result
   } catch (err) {
@@ -1056,6 +1162,23 @@ export async function runTaskExecutor(
     finalizeResumeLease('waiting')
     return { task: failedTask, run: failedRun }
   } finally {
+    if (collaboration) {
+      try {
+        const closedScope = finishExecutorWorkerCollaboration(store, collaboration, {
+          outcome: collaborationOutcome,
+          nowMs: collaborationNowMs()
+        })
+        appendExecutorLog(
+          logPath,
+          `[collab] scope=${closedScope.id} closed=${closedScope.status} usage=${JSON.stringify(closedScope.usage)}`
+        )
+      } catch (error) {
+        appendExecutorLog(
+          logPath,
+          `[collab] scope close failed: ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
+    }
     if (activeResumeLease) finalizeResumeLease('waiting')
     unregisterActiveRun(run.id)
   }

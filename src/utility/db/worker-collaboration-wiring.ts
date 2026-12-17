@@ -1,0 +1,491 @@
+/**
+ * TK-Money V1.4 R4 AA-08-X — 把已有的 Worker scope / 资源租约 / 产物共享接到真实执行入口。
+ *
+ * 这里只编排 worker-collaboration.ts 的既有 store API，不新增 schema/迁移：
+ * - runTaskExecutor 为已关联 active 工单的 generic_agent run 创建一条
+ *   collab_worker_scopes：workspaceDir = 该 run 自己的 dataDir/runs/<runId>，
+ *   inputHash 冻结任务输入，budget 来自执行契约；run 结束/失败都用 closeWorkerScope 收口，
+ *   它同时释放该 scope 的全部 held 租约。
+ * - 有 accountTrackId 的任务在整次执行期间持有 account 资源租约（一个资源同时只能有一个
+ *   holder）；领取失败时调用方把任务置为 needs_you 并写明 holder，不调用模型。
+ * - 租约在每轮模型调用/动作前续租，并在登记交付前再校验一次：过期被接管后的旧 Worker
+ *   不能继续提交产物（fence 语义落到执行路径）。
+ * - 验收通过（reviewTask approve / transitionTask -> done）后，把已验收产物共享给
+ *   同一工单、同一基线里显式引用它的下游任务；共享记录沿用 shareWorkerArtifact 的
+ *   版本/撤销/过期判定，不另立一套验收口径。
+ *
+ * 不改 workspace-task-authorization / guardrails / 执行契约；协作失败不绕过它们。
+ */
+import type { AgentRun, Asset, Task, TaskExecution } from '../../shared/contracts'
+import { readExecutionLimits } from '../../shared/execution'
+import {
+  WorkerCollaborationError,
+  type WorkerLeaseConflict,
+  type WorkerResourceLease,
+  type WorkerScope,
+  type WorkerScopeBudget,
+  type WorkerScopeUsage
+} from '../../shared/worker-collaboration-contracts'
+import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
+import type { AdeStore } from './store'
+import { nowIso } from './store-shared'
+import { getWorkOrder, getWorkOrderTaskLink } from './work-orders'
+import {
+  DEFAULT_WORKER_LEASE_TTL_MS,
+  chargeWorkerScopeBudget,
+  checkWorkerScopeInputVersion,
+  claimWorkerResourceLease,
+  closeWorkerScope,
+  createWorkerScope,
+  getWorkerResourceLease,
+  getWorkerScope,
+  listWorkerScopes,
+  renewWorkerResourceLease,
+  shareWorkerArtifact
+} from './worker-collaboration'
+
+export const WORKER_COLLABORATION_WIRING_ACTIONS = {
+  SCOPE_CREATED: 'worker_collab.scope_created',
+  SCOPE_CLOSED: 'worker_collab.scope_closed',
+  LEASE_ACQUIRED: 'worker_collab.lease_acquired',
+  LEASE_BLOCKED: 'worker_collab.lease_blocked',
+  BUDGET_DENIED: 'worker_collab.budget_denied',
+  SHARE_CREATED: 'worker_collab.artifact_shared',
+  SHARE_BLOCKED: 'worker_collab.artifact_share_blocked'
+} as const
+
+/** 已领取的 scope 与（可选）account 租约；随一次 run 存活。 */
+export interface ExecutorWorkerCollaboration {
+  scope: WorkerScope
+  lease: WorkerResourceLease | null
+  leaseTtlMs: number
+  /** 已记入 scope usage 的累计值（用于按候选检查点快照做差值扣账）。 */
+  chargedUsage: WorkerScopeUsage
+}
+
+export type StartExecutorWorkerCollaborationResult =
+  | { kind: 'skipped'; reason: string }
+  | { kind: 'blocked'; reason: string; holder: WorkerLeaseConflict; scope: WorkerScope }
+  | { kind: 'started'; collaboration: ExecutorWorkerCollaboration }
+
+/** 租约已被接管/过期：旧 Worker 不得继续提交结果。 */
+export class ExecutorWorkerLeaseLostError extends Error {
+  readonly code = 'WORKER_LEASE_LOST'
+  constructor(message: string) {
+    super(message)
+    this.name = 'ExecutorWorkerLeaseLostError'
+  }
+}
+
+function isoAt(nowMs: number): string {
+  return new Date(nowMs).toISOString()
+}
+
+function zeroUsage(): WorkerScopeUsage {
+  return { costUsd: 0, modelCalls: 0, toolActions: 0, wallClockMs: 0 }
+}
+
+export interface BeginExecutorWorkerCollaborationInput {
+  task: Task
+  run: AgentRun
+  /** 该 run 自己的可写目录（runTaskExecutor 的 runWorkDir）；与其他 run 不重叠。 */
+  workspaceDir: string
+  nowMs?: number
+  leaseTtlMs?: number
+  /** 本次执行契约的超时上限（作用于 scope.budget.maxWallClockMs）。 */
+  timeoutMs?: number | null
+}
+
+/** 只有已关联 active 工单、基线一致且走 generic_agent 契约的任务才进入协作 scope。 */
+function workerCollaborationSkipReason(store: AdeStore, task: Task): string | null {
+  if (!task.execution || task.execution.executorId !== 'generic_agent') return 'not_generic_agent'
+  const link = getWorkOrderTaskLink(store, task.id)
+  if (!link) return 'task_not_linked_to_work_order'
+  const order = getWorkOrder(store, link.orderId)
+  if (!order || order.projectId !== task.projectId || link.projectId !== task.projectId) return 'work_order_project_mismatch'
+  if (order.state !== 'active') return 'work_order_not_active'
+  if (order.baselineVersion < 1 || link.baselineVersion !== order.baselineVersion) return 'work_order_baseline_changed'
+  return null
+}
+
+export function beginExecutorWorkerCollaboration(
+  store: AdeStore,
+  input: BeginExecutorWorkerCollaborationInput
+): StartExecutorWorkerCollaborationResult {
+  const { task, run } = input
+  const skipReason = workerCollaborationSkipReason(store, task)
+  if (skipReason !== null) return { kind: 'skipped', reason: skipReason }
+  const link = getWorkOrderTaskLink(store, task.id)!
+  const nowMs = input.nowMs ?? Date.now()
+  const now = isoAt(nowMs)
+  const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_WORKER_LEASE_TTL_MS
+  if (!Number.isFinite(leaseTtlMs) || leaseTtlMs <= 0) {
+    throw new Error('collaboration.leaseTtlMs 必须是正数')
+  }
+  const limits = readExecutionLimits(task.execution as TaskExecution)
+  const budget: WorkerScopeBudget = {
+    // Worker 的费用未知：不会按 0 元假扣；费用预算留空，沿用原有未知费用语境。
+    maxCostUsd: null,
+    maxModelCalls: limits.maxToolTurns,
+    maxToolActions: limits.maxActionsPerRun,
+    maxWallClockMs: input.timeoutMs ?? null
+  }
+  const scope = createWorkerScope(store, {
+    orderId: link.orderId,
+    taskId: task.id,
+    runId: run.id,
+    workerId: 'worker:' + task.agentRole + ':' + run.id,
+    workspaceDir: input.workspaceDir,
+    budget,
+    now
+  })
+  store.recordActivity({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    taskId: task.id,
+    actor: task.agentRole,
+    action: WORKER_COLLABORATION_WIRING_ACTIONS.SCOPE_CREATED,
+    eventType: 'worker_collab_scope',
+    decision: 'allowed',
+    reason: '为本次 run 领取独立 Worker scope：' + scope.id,
+    metadata: {
+      scopeId: scope.id,
+      runId: run.id,
+      orderId: link.orderId,
+      inputVersion: scope.inputVersion,
+      inputHash: scope.inputHash,
+      baselineVersion: scope.baselineVersion,
+      workspaceDir: scope.workspaceDir,
+      budget: scope.budget
+    }
+  })
+
+  const accountId = typeof task.accountTrackId === 'string' ? task.accountTrackId.trim() : ''
+  if (!accountId) {
+    return {
+      kind: 'started',
+      collaboration: { scope, lease: null, leaseTtlMs, chargedUsage: zeroUsage() }
+    }
+  }
+
+  let claim: ReturnType<typeof claimWorkerResourceLease>
+  try {
+    claim = claimWorkerResourceLease(store, {
+      scopeId: scope.id,
+      resourceKind: 'account',
+      resourceKey: accountId,
+      ttlMs: leaseTtlMs,
+      now
+    })
+  } catch (error) {
+    // 跨项目账号等硬拒绝：关闭刚创建的 scope，再把原始错误交回执行入口。
+    try {
+      closeWorkerScope(store, { scopeId: scope.id, status: 'cancelled', now })
+    } catch {
+      // 清理失败不能掩盖原始拒绝原因
+    }
+    throw error
+  }
+  if (!claim.acquired) {
+    const holder = claim.holder
+    const holderScope = getWorkerScope(store, holder.scopeId)
+    const holderTask = holderScope ? store.getTask(holderScope.taskId) : null
+    const reason =
+      'WORKER_LEASE_BUSY：资源 ' + holder.resourceKind + ':' + holder.resourceKey + ' 的租约当前由 Worker scope ' +
+      holder.scopeId + ' 持有（fence ' + holder.fence + '，到期 ' + holder.expiresAt +
+      (holderTask ? '，任务「' + holderTask.title + '」' : '') +
+      '）。本次没有调用模型；租约释放或过期后重新执行即可。'
+    closeWorkerScope(store, { scopeId: scope.id, status: 'cancelled', now })
+    store.recordActivity({
+      projectId: task.projectId,
+      accountTrackId: task.accountTrackId,
+      taskId: task.id,
+      actor: task.agentRole,
+      action: WORKER_COLLABORATION_WIRING_ACTIONS.LEASE_BLOCKED,
+      eventType: 'worker_collab_lease',
+      decision: 'blocked',
+      reason,
+      metadata: {
+        scopeId: scope.id,
+        runId: run.id,
+        resourceKind: holder.resourceKind,
+        resourceKey: holder.resourceKey,
+        holder
+      }
+    })
+    return { kind: 'blocked', reason, holder, scope }
+  }
+  store.recordActivity({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    taskId: task.id,
+    actor: task.agentRole,
+    action: WORKER_COLLABORATION_WIRING_ACTIONS.LEASE_ACQUIRED,
+    eventType: 'worker_collab_lease',
+    decision: 'allowed',
+    reason: '领取 account 资源租约：' + accountId,
+    metadata: {
+      scopeId: scope.id,
+      leaseId: claim.lease.id,
+      resourceKind: claim.lease.resourceKind,
+      resourceKey: claim.lease.resourceKey,
+      fence: claim.lease.fence,
+      expiresAt: claim.lease.expiresAt,
+      reused: claim.reused
+    }
+  })
+  return {
+    kind: 'started',
+    collaboration: { scope, lease: claim.lease, leaseTtlMs, chargedUsage: zeroUsage() }
+  }
+}
+
+/** 每轮模型调用 / 每个动作前：续租；续不上（过期或被接管）即抛出，旧 Worker 停止。 */
+export function renewExecutorWorkerCollaborationLease(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration,
+  nowMs: number
+): void {
+  if (!collaboration.lease) return
+  const result = renewWorkerResourceLease(store, {
+    leaseId: collaboration.lease.id,
+    leaseToken: collaboration.lease.leaseToken,
+    ttlMs: collaboration.leaseTtlMs,
+    now: isoAt(nowMs)
+  })
+  if (!result.renewed) {
+    throw new ExecutorWorkerLeaseLostError(
+      'WORKER_LEASE_LOST：Worker scope ' + collaboration.scope.id + ' 的 account 租约已过期或被其他 Worker 接管，拒绝继续执行'
+    )
+  }
+  collaboration.lease = result.lease
+}
+
+/** 提交产物前的最后一道围栏：必须仍由本 scope 持有且未过期。 */
+export function assertExecutorWorkerCollaborationLeaseHeld(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration,
+  nowMs: number
+): void {
+  if (!collaboration.lease) return
+  const current = getWorkerResourceLease(store, collaboration.lease.id)
+  if (
+    !current ||
+    current.leaseToken !== collaboration.lease.leaseToken ||
+    current.status !== 'held' ||
+    Date.parse(current.expiresAt) <= nowMs
+  ) {
+    throw new ExecutorWorkerLeaseLostError(
+      'WORKER_LEASE_LOST：Worker scope ' + collaboration.scope.id + ' 的 account 租约已过期或被其他 Worker 接管，拒绝登记交付'
+    )
+  }
+  collaboration.lease = current
+}
+
+/** scope 冻结的输入版本与当前任务输入快照不一致时拒绝继续。 */
+export function assertExecutorWorkerCollaborationInputVersion(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration
+): void {
+  const check = checkWorkerScopeInputVersion(store, collaboration.scope.id)
+  if (!check.current) {
+    throw new Error(
+      'WORKER_INPUT_VERSION_CHANGED：Worker scope ' + collaboration.scope.id + ' 冻结的输入版本 ' +
+      collaboration.scope.inputVersion + ' 已与当前任务输入不一致，拒绝继续并登记产物'
+    )
+  }
+}
+
+/** 把检查点快照里的尝试用量按差值记入该 scope 自己的 usage（不与其他 scope 共享）。 */
+export function syncExecutorWorkerCollaborationUsage(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration,
+  usage: { modelCalls?: number; toolActions?: number; wallClockMs?: number },
+  nowMs: number
+): void {
+  const next: WorkerScopeUsage = {
+    costUsd: collaboration.chargedUsage.costUsd,
+    modelCalls: Math.max(0, Math.floor(usage.modelCalls ?? 0)),
+    toolActions: Math.max(0, Math.floor(usage.toolActions ?? 0)),
+    wallClockMs: Math.max(0, Math.floor(usage.wallClockMs ?? 0))
+  }
+  const delta: Partial<WorkerScopeUsage> = {}
+  for (const key of ['modelCalls', 'toolActions', 'wallClockMs'] as const) {
+    const difference = next[key] - collaboration.chargedUsage[key]
+    if (difference > 0) delta[key] = difference
+  }
+  if (Object.keys(delta).length === 0) return
+  if (collaboration.scope.status !== 'active') return
+  const result = chargeWorkerScopeBudget(store, {
+    scopeId: collaboration.scope.id,
+    ...delta,
+    now: isoAt(nowMs)
+  })
+  if (!result.ok) {
+    store.recordActivity({
+      projectId: collaboration.scope.projectId,
+      taskId: collaboration.scope.taskId,
+      actor: 'worker_collab',
+      action: WORKER_COLLABORATION_WIRING_ACTIONS.BUDGET_DENIED,
+      eventType: 'worker_collab_budget',
+      decision: 'blocked',
+      reason: 'Worker scope 预算记账被拒：' + result.limit + ' 已用 ' + result.used + '，请求 ' + result.requested,
+      metadata: { scopeId: collaboration.scope.id, limit: result.limit, limitValue: result.limitValue }
+    })
+    return
+  }
+  collaboration.scope = result.scope
+  collaboration.chargedUsage = { ...result.usage }
+}
+
+/** run 结束（成功 completed / 失败或取消 cancelled）：关闭 scope，同时释放它的 held 租约。 */
+export function finishExecutorWorkerCollaboration(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration,
+  input: { outcome: 'completed' | 'cancelled'; reason?: string; nowMs?: number }
+): WorkerScope {
+  const now = isoAt(input.nowMs ?? Date.now())
+  const closed = closeWorkerScope(store, {
+    scopeId: collaboration.scope.id,
+    status: input.outcome,
+    now
+  })
+  collaboration.scope = closed
+  store.recordActivity({
+    projectId: closed.projectId,
+    taskId: closed.taskId,
+    actor: 'worker_collab',
+    action: WORKER_COLLABORATION_WIRING_ACTIONS.SCOPE_CLOSED,
+    eventType: 'worker_collab_scope',
+    decision: 'allowed',
+    reason: 'Worker scope ' + closed.id + ' 收口为 ' + input.outcome + (input.reason ? '：' + input.reason : ''),
+    metadata: {
+      scopeId: closed.id,
+      status: closed.status,
+      usage: closed.usage,
+      leaseId: collaboration.lease?.id ?? null
+    }
+  })
+  return closed
+}
+
+export interface AcceptedArtifactShareOutcome {
+  artifactId: string
+  targetTaskId: string
+  shareId: string | null
+  created: boolean
+  reason: string | null
+}
+
+function downstreamReferencesArtifactSeries(
+  store: AdeStore,
+  candidate: Task,
+  sourceTask: Task,
+  asset: Asset
+): boolean {
+  const references = [...(candidate.execution?.inputArtifactIds ?? [])]
+  if (references.length === 0 && candidate.parentTaskId === sourceTask.id) {
+    if (sourceTask.targetArtifactId) references.push(sourceTask.targetArtifactId)
+  }
+  if (references.includes(asset.id)) return true
+  // 下游显式引用的是同系列的旧版本时，新版本验收后继续共享到同一目标。
+  const label = typeof asset.outputLabel === 'string' ? asset.outputLabel.trim() : ''
+  for (const referencedId of references) {
+    const referenced = store.getAsset(referencedId)
+    if (!referenced || referenced.projectId !== asset.projectId || referenced.taskId !== asset.taskId) continue
+    const referencedLabel = typeof referenced.outputLabel === 'string' ? referenced.outputLabel.trim() : ''
+    if (label ? referencedLabel === label : referenced.id === asset.id) return true
+  }
+  return false
+}
+
+/**
+ * 验收通过后，把来源任务当前可共享（已验收）的产物，共享给同一工单、同一基线里
+ * 显式引用它的下游任务。目标必须同项目、同工单、同基线，且不是来源任务；
+ * 具体拒绝口径全部复用 shareWorkerArtifact。这里是尽力而为的副作用：
+ * 单个共享失败只记 activity，不影响已经成立的验收。
+ */
+export function shareAcceptedTaskArtifactsWithDownstream(
+  store: AdeStore,
+  taskId: string,
+  options: { now?: string } = {}
+): AcceptedArtifactShareOutcome[] {
+  const task = store.getTask(taskId)
+  if (!task || task.status !== 'done') return []
+  const link = getWorkOrderTaskLink(store, task.id)
+  if (!link) return []
+  const order = getWorkOrder(store, link.orderId)
+  if (!order) return []
+  const now = options.now ?? nowIso()
+  const scopes = listWorkerScopes(store, { taskId: task.id, projectId: task.projectId })
+  const outcomes: AcceptedArtifactShareOutcome[] = []
+  const candidates = store.listTasks(task.projectId)
+  for (const asset of store.listTaskArtifacts(task.id)) {
+    if (asset.taskId !== task.id || asset.projectId !== task.projectId) continue
+    if (acceptedArtifactRejectionReason(store, task.projectId, asset) !== null) continue
+    const sourceScope = [...scopes]
+      .reverse()
+      .find((scope) => scope.status !== 'cancelled' && (asset.runId === null || scope.runId === asset.runId))
+    if (!sourceScope) continue
+    for (const candidate of candidates) {
+      if (candidate.id === task.id) continue
+      const candidateLink = getWorkOrderTaskLink(store, candidate.id)
+      if (!candidateLink || candidateLink.orderId !== link.orderId) continue
+      if (candidateLink.baselineVersion !== link.baselineVersion) continue
+      if (!downstreamReferencesArtifactSeries(store, candidate, task, asset)) continue
+      try {
+        const shared = shareWorkerArtifact(store, {
+          sourceScopeId: sourceScope.id,
+          artifactId: asset.id,
+          targetTaskId: candidate.id,
+          now
+        })
+        outcomes.push({
+          artifactId: asset.id,
+          targetTaskId: candidate.id,
+          shareId: shared.share.id,
+          created: shared.created,
+          reason: null
+        })
+        if (shared.created) {
+          store.recordActivity({
+            projectId: task.projectId,
+            taskId: task.id,
+            actor: 'worker_collab',
+            action: WORKER_COLLABORATION_WIRING_ACTIONS.SHARE_CREATED,
+            eventType: 'worker_collab_share',
+            decision: 'allowed',
+            reason: '已验收产物 ' + asset.id + ' 共享给下游任务 ' + candidate.id,
+            metadata: {
+              shareId: shared.share.id,
+              sourceScopeId: sourceScope.id,
+              sourceTaskId: task.id,
+              targetTaskId: candidate.id,
+              artifactId: asset.id,
+              artifactVersionNo: shared.share.artifactVersionNo,
+              artifactSha256: shared.share.artifactSha256
+            }
+          })
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        outcomes.push({ artifactId: asset.id, targetTaskId: candidate.id, shareId: null, created: false, reason })
+        store.recordActivity({
+          projectId: task.projectId,
+          taskId: task.id,
+          actor: 'worker_collab',
+          action: WORKER_COLLABORATION_WIRING_ACTIONS.SHARE_BLOCKED,
+          eventType: 'worker_collab_share',
+          decision: 'blocked',
+          reason,
+          metadata: {
+            artifactId: asset.id,
+            targetTaskId: candidate.id,
+            code: error instanceof WorkerCollaborationError ? error.code : null
+          }
+        })
+      }
+    }
+  }
+  return outcomes
+}

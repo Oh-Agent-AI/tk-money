@@ -306,6 +306,8 @@ export async function runWorkspaceAgent(input: {
   resumeState?: WorkerWorkspaceResumeState
   /** AA-05-R：每轮模型调用前检查租约仍属于本尝试（围栏）。 */
   beforeTurn?: () => void
+  /** AA-08-X：每个动作执行前核对协作租约仍有效（过期/被接管后不得继续写）。 */
+  beforeAction?: () => void
 }): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
@@ -983,6 +985,7 @@ export async function runWorkspaceAgent(input: {
       for (let actionIndex = 0; actionIndex < actions.length; actionIndex++) {
         const action = actions[actionIndex]
         if (request.signal?.aborted) throw createAbortError('Workspace run cancelled')
+        input.beforeAction?.()
 
         const isReadAction = action.action === 'tool' &&
           action.toolId?.trim() === 'agent_read_input' && action.summary == null
