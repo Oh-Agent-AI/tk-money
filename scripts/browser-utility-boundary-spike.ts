@@ -237,7 +237,15 @@ async function main(): Promise<void> {
   } finally {
     bridge?.dispose()
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 250))
-    rmSync(dataDir, { recursive: true, force: true })
+    try {
+      // On Windows the killed Utility process may still hold the SQLite file
+      // for a few moments. Cleanup is best-effort; it must not turn a passed
+      // assertion run into a non-zero exit.
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
+    } catch (error) {
+      console.warn('UTILITY_BOUNDARY_SPIKE_CLEANUP_WARNING',
+        error instanceof Error ? error.message : String(error))
+    }
     app.exit(report.ok === true ? 0 : 1)
   }
 }
