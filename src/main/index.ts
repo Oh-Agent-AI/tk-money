@@ -737,6 +737,35 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
       if (run.status !== 'running') {
         throw new Error('BROWSER_GRANT_INVALID: run is not active')
       }
+      const contextScopeId = typeof request.contextScopeId === 'string' ? request.contextScopeId.trim() : ''
+      const workerId = typeof request.workerId === 'string' ? request.workerId.trim() : ''
+      const scopeId = typeof request.scopeId === 'string' ? request.scopeId.trim() : ''
+      const hasCollaborationIdentity = Boolean(contextScopeId || workerId || scopeId)
+      let contextAllowedOrigins: string[] | undefined
+      if (hasCollaborationIdentity) {
+        if (!contextScopeId || !workerId || !scopeId) {
+          throw new Error('BROWSER_GRANT_INVALID: collaboration identity requires contextScopeId, workerId and scopeId')
+        }
+        const verified = await bridge.call<{
+          ok: boolean
+          code?: string
+          allowedOrigins?: string[]
+        }>(IPC_CHANNELS.BROWSER_WORKER_SCOPE_VERIFY, {
+          scopeId,
+          workerId,
+          contextScopeId,
+          taskId: task.id,
+          runId: run.id,
+          projectId: task.projectId,
+          allowPrivateOrigins: process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE === '1'
+        })
+        if (!verified?.ok || !Array.isArray(verified.allowedOrigins)) {
+          throw new Error(
+            `BROWSER_GRANT_INVALID: worker scope does not match this run (${verified?.code ?? 'VERIFY_FAILED'})`
+          )
+        }
+        contextAllowedOrigins = verified.allowedOrigins
+      }
       // Host truth: use the persisted contract origins, not caller-supplied values.
       return harness.createResearchGrant({
         projectId: task.projectId,
@@ -745,14 +774,8 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
         allowedOrigins: contractOrigins,
         ...(request.allowedCapabilities ? { allowedCapabilities: request.allowedCapabilities } : {}),
         ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {}),
-        ...(typeof request.contextScopeId === 'string' && request.contextScopeId
-          ? { contextScopeId: request.contextScopeId }
-          : {}),
-        ...(typeof request.workerId === 'string' && request.workerId
-          ? { workerId: request.workerId }
-          : {}),
-        ...(typeof request.scopeId === 'string' && request.scopeId
-          ? { scopeId: request.scopeId }
+        ...(hasCollaborationIdentity
+          ? { contextScopeId, workerId, scopeId, contextAllowedOrigins }
           : {})
       })
     }

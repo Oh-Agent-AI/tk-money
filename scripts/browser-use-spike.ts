@@ -272,7 +272,7 @@ async function main(): Promise<void> {
     const workerA = harness.createResearchGrant({
       projectId: 'spike-project', taskId: 'spike-worker-a-task', runId: 'spike-worker-a-run',
       workerId: 'spike-worker-a', contextScopeId: 'work_order:spike-shared',
-      scopeId: 'spike-scope-a',
+      scopeId: 'spike-scope-a', contextAllowedOrigins: [origin],
       allowedOrigins: [origin],
       allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES, 'click', 'fill', 'wait'],
       ttlMs: 5 * 60_000
@@ -280,7 +280,7 @@ async function main(): Promise<void> {
     const workerB = harness.createResearchGrant({
       projectId: 'spike-project', taskId: 'spike-worker-b-task', runId: 'spike-worker-b-run',
       workerId: 'spike-worker-b', contextScopeId: 'work_order:spike-shared',
-      scopeId: 'spike-scope-b',
+      scopeId: 'spike-scope-b', contextAllowedOrigins: [origin],
       allowedOrigins: [origin],
       allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES, 'click', 'fill', 'wait'],
       ttlMs: 5 * 60_000
@@ -340,7 +340,7 @@ async function main(): Promise<void> {
     const parallelGrant = harness.createResearchGrant({
       projectId: 'spike-project', taskId: 'spike-parallel-task', runId: 'spike-parallel-run',
       workerId: 'spike-parallel-worker', contextScopeId: 'work_order:spike-parallel',
-      scopeId: 'spike-scope-parallel',
+      scopeId: 'spike-scope-parallel', contextAllowedOrigins: [origin],
       allowedOrigins: [origin], allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES], ttlMs: 5 * 60_000
     })
     const tabOne = await harness.open(parallelGrant.id)

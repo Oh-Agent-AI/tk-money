@@ -87,9 +87,10 @@ import {
 import { createManualTask } from './coordinator/manual-task'
 import { getPlanPreviewState } from './db/plan-previews'
 import {
-  assertBrowserPageResourceLease,
-  claimBrowserPageResourceLease,
-  releaseBrowserPageResourceLease
+    assertBrowserPageResourceLease,
+    claimBrowserPageResourceLease,
+    releaseBrowserPageResourceLease,
+    verifyBrowserWorkerScopePolicy
 } from './db/browser-page-resource-lease'
 import {
   getWorkOrderDetailView,
@@ -768,6 +769,19 @@ export function createUtilityRuntime(options?: {
         return releaseBrowserPageResourceLease(store, {
           resourceLeaseId: String(rec.resourceLeaseId ?? '').trim(),
           leaseToken: String(rec.leaseToken ?? '').trim()
+        })
+      }
+
+      case IPC_CHANNELS.BROWSER_WORKER_SCOPE_VERIFY: {
+        const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+        return verifyBrowserWorkerScopePolicy(store, {
+          scopeId: String(rec.scopeId ?? '').trim(),
+          workerId: String(rec.workerId ?? '').trim(),
+          contextScopeId: String(rec.contextScopeId ?? '').trim(),
+          taskId: String(rec.taskId ?? '').trim(),
+          runId: String(rec.runId ?? '').trim(),
+          projectId: String(rec.projectId ?? '').trim(),
+          allowPrivateOrigins: rec.allowPrivateOrigins === true
         })
       }
 

@@ -331,6 +331,31 @@ export class BrowserHarness {
     if (!projectId || !taskId || !runId) {
       throw new BrowserHarnessError('BROWSER_GRANT_INVALID', 'Grant 必须绑定项目、任务与 Run')
     }
+    const contextScopeId = request.contextScopeId?.trim() || undefined
+    let contextAllowedOrigins: string[] | undefined
+    if (contextScopeId) {
+      if (!Array.isArray(request.contextAllowedOrigins) || request.contextAllowedOrigins.length === 0) {
+        throw new BrowserHarnessError(
+          'BROWSER_CONTEXT_POLICY_REQUIRED',
+          '共享 Context 缺少 WorkOrder 级来源上限',
+          '由宿主从该 WorkOrder 已确认任务契约计算 allowedOrigins 并随 Grant 传入'
+        )
+      }
+      const policy = normalizeResearchOrigins(request.contextAllowedOrigins, {
+        allowPrivateOrigins: this.allowPrivateOrigins
+      })
+      if (policy.rejected.length > 0) {
+        const detail = policy.rejected
+          .slice(0, 5)
+          .map((item) => `${item.raw}（${item.reason}）`)
+          .join('；')
+        throw new BrowserHarnessError('BROWSER_ORIGIN_INVALID', `WorkOrder 来源上限不合法：${detail}`)
+      }
+      if (policy.origins.length === 0) {
+        throw new BrowserHarnessError('BROWSER_CONTEXT_POLICY_REQUIRED', 'WorkOrder 来源上限不能为空')
+      }
+      contextAllowedOrigins = policy.origins
+    }
     const normalized = normalizeResearchOrigins(request.allowedOrigins ?? [], {
       allowPrivateOrigins: this.allowPrivateOrigins
     })
@@ -350,6 +375,14 @@ export class BrowserHarness {
         'BROWSER_ORIGIN_REQUIRED',
         '研究 Grant 至少需要一个明确允许的公开来源 origin',
         '由用户确认来源后重新规划，不要由模型自行猜测或扩大授权'
+      )
+    }
+    if (contextAllowedOrigins &&
+        normalized.origins.some((origin) => !contextAllowedOrigins!.includes(origin))) {
+      throw new BrowserHarnessError(
+        'BROWSER_ORIGIN_NOT_ALLOWED',
+        '该 Grant 的来源不在所属 WorkOrder 的来源上限内',
+        '只允许使用 WorkOrder 内已确认任务契约的显式来源；不要自行扩大授权'
       )
     }
     const capabilities = normalizeAllowedCapabilities(request.allowedCapabilities)
@@ -376,7 +409,6 @@ export class BrowserHarness {
       )
     )
     const created = this.now()
-    const contextScopeId = request.contextScopeId?.trim() || undefined
     const workerId = request.workerId?.trim() || `run:${runId}`
     const scopeId = request.scopeId?.trim() || undefined
     // Collaboration-mode Grants share one deterministic Context id. Ordinary
@@ -384,6 +416,20 @@ export class BrowserHarness {
     const sessionId = contextScopeId
       ? `ctx_${sha256(`${projectId}\n${contextScopeId}`).slice(0, 20)}`
       : this.id('brs')
+    if (contextScopeId && contextAllowedOrigins) {
+      const existingContext = this.contexts.get(sessionId)
+      if (existingContext) {
+        const samePolicy = existingContext.allowedOrigins.length === contextAllowedOrigins.length &&
+          existingContext.allowedOrigins.every((origin) => contextAllowedOrigins!.includes(origin))
+        if (!samePolicy) {
+          throw new BrowserHarnessError(
+            'BROWSER_CONTEXT_POLICY_MISMATCH',
+            '该 WorkOrder 的来源上限与已创建 Context 的固定策略不一致',
+            '由宿主显式关闭旧 Context 后再按新的 WorkOrder 来源策略重建'
+          )
+        }
+      }
+    }
     const grant: GrantRecord = {
       id: this.id('bgr'),
       kind: 'research',
@@ -394,6 +440,7 @@ export class BrowserHarness {
       ...(contextScopeId ? { contextScopeId } : {}),
       workerId,
       ...(scopeId ? { scopeId } : {}),
+      ...(contextAllowedOrigins ? { contextAllowedOrigins } : {}),
       ...(request.accountTrackId ? { accountTrackId: String(request.accountTrackId) } : {}),
       allowedOrigins: normalized.origins,
       allowedCapabilities: capabilities,
@@ -443,7 +490,6 @@ export class BrowserHarness {
     if (context) {
       context.grantIds.delete(grantId)
       if (context.grantIds.size === 0) this.destroyContext(context, reason)
-      else this.refreshContextPolicy(context)
     }
     this.audit({ type: 'grant.revoked', grantId, reason, code: 'BROWSER_GRANT_REVOKED' })
     return { grantId, revoked: true, releasedLeases }
@@ -657,8 +703,13 @@ export class BrowserHarness {
       // Only register the Grant after all validation has passed, so a failed
       // busy/origin attach cannot extend Context lifetime or origin policy.
       if (!currentContext.grantIds.has(currentGrant.id)) {
+        if (currentGrant.allowedOrigins.some((origin) => !currentContext.allowedOrigins.includes(origin))) {
+          throw new BrowserHarnessError(
+            'BROWSER_ORIGIN_NOT_ALLOWED',
+            '该 Grant 的来源不在所属 Context 的固定 WorkOrder 来源上限内'
+          )
+        }
         currentContext.grantIds.add(currentGrant.id)
-        this.refreshContextPolicy(currentContext)
       }
       // The previous holder may have had a different Grant origin set. The
       // physical WebContents navigation guard must follow the new controller.
@@ -829,10 +880,11 @@ export class BrowserHarness {
     if (!context || context.destroyed) {
       const partitionId = `research-${grant.sessionId}`
       const sess = electronSession.fromPartition(partitionId)
+      const scopeOrigins = grant.contextAllowedOrigins ?? grant.allowedOrigins
       const policy = installBrowserSessionPolicy({
         session: sess,
         kind: 'research',
-        allowedOrigins: grant.allowedOrigins,
+        allowedOrigins: scopeOrigins,
         allowPrivateOrigins: this.allowPrivateOrigins,
         onBlock: (block) => this.notePolicyBlock(grant, block)
       })
@@ -842,7 +894,7 @@ export class BrowserHarness {
         partitionId,
         session: sess,
         policy,
-        allowedOrigins: [...grant.allowedOrigins],
+        allowedOrigins: [...scopeOrigins],
         tabIds: new Set(),
         grantIds: new Set([grant.id]),
         destroyed: false
@@ -858,19 +910,13 @@ export class BrowserHarness {
       )
     }
     if (!context.grantIds.has(grant.id)) {
-      context.grantIds.add(grant.id)
-      const merged = [...new Set([...context.allowedOrigins, ...grant.allowedOrigins])]
-      if (merged.length !== context.allowedOrigins.length) {
-        context.policy.uninstall()
-        context.allowedOrigins = merged
-        context.policy = installBrowserSessionPolicy({
-          session: context.session,
-          kind: 'research',
-          allowedOrigins: merged,
-          allowPrivateOrigins: this.allowPrivateOrigins,
-          onBlock: (block) => this.notePolicyBlock(grant, block)
-        })
+      if (grant.allowedOrigins.some((origin) => !context.allowedOrigins.includes(origin))) {
+        throw new BrowserHarnessError(
+          'BROWSER_ORIGIN_NOT_ALLOWED',
+          '该 Grant 的来源不在所属 Context 的固定 WorkOrder 来源上限内'
+        )
       }
+      context.grantIds.add(grant.id)
     }
     const partitionId = context.partitionId
     const sess = context.session
@@ -984,25 +1030,6 @@ export class BrowserHarness {
     context.tabIds.add(tabId)
     this.tabs.set(tabId, record)
     return record
-  }
-
-  private refreshContextPolicy(context: BrowserContextRecord): void {
-    const active = [...this.grants.values()].filter((grant) =>
-      grant.sessionId === context.contextId && !grant.revokedAt
-    )
-    if (active.length === 0) return
-    const origins = [...new Set(active.flatMap((grant) => grant.allowedOrigins))]
-    if (origins.length === context.allowedOrigins.length &&
-        origins.every((origin) => context.allowedOrigins.includes(origin))) return
-    context.policy.uninstall()
-    context.allowedOrigins = origins
-    context.policy = installBrowserSessionPolicy({
-      session: context.session,
-      kind: 'research',
-      allowedOrigins: origins,
-      allowPrivateOrigins: this.allowPrivateOrigins,
-      onBlock: (block) => this.notePolicyBlock(active[0]!, block)
-    })
   }
 
   private notePolicyBlock(grant: GrantRecord, block: BrowserPolicyBlock): void {
@@ -2199,7 +2226,6 @@ export class BrowserHarness {
     if (context) {
       context.grantIds.delete(grant.id)
       if (context.grantIds.size === 0) this.destroyContext(context, 'grant_expired')
-      else this.refreshContextPolicy(context)
     }
     this.audit({ type: 'grant.revoked', grantId: grant.id, reason: 'grant_expired' })
   }
@@ -2219,6 +2245,9 @@ export class BrowserHarness {
       ...(grant.contextScopeId ? { contextScopeId: grant.contextScopeId } : {}),
       ...(grant.workerId ? { workerId: grant.workerId } : {}),
       ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+      ...(grant.contextAllowedOrigins
+        ? { contextAllowedOrigins: [...grant.contextAllowedOrigins] }
+        : {}),
       ...(grant.accountTrackId ? { accountTrackId: grant.accountTrackId } : {}),
       allowedOrigins: [...grant.allowedOrigins],
       allowedCapabilities: [...grant.allowedCapabilities],

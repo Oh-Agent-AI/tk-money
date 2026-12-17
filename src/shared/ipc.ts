@@ -180,6 +180,7 @@ export const IPC_CHANNELS = {
   BROWSER_PAGE_LEASE_CLAIM: 'ade:browser:pageLeaseClaim',
   BROWSER_PAGE_LEASE_ASSERT: 'ade:browser:pageLeaseAssert',
   BROWSER_PAGE_LEASE_RELEASE: 'ade:browser:pageLeaseRelease',
+  BROWSER_WORKER_SCOPE_VERIFY: 'ade:browser:workerScopeVerify',
   EXECUTOR_CAPABILITIES: 'ade:executor:capabilities',
   RUNTIMES_DETECT: 'ade:runtimes:detect',
   RUNTIMES_GET_BINDINGS: 'ade:runtimes:getBindings',

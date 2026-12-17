@@ -23,7 +23,8 @@ import {
 import {
   assertBrowserPageResourceLease,
   claimBrowserPageResourceLease,
-  releaseBrowserPageResourceLease
+  releaseBrowserPageResourceLease,
+  verifyBrowserWorkerScopePolicy
 } from '../db/browser-page-resource-lease'
 import type { Asset, Task } from '../../shared/contracts'
 import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
@@ -935,5 +936,69 @@ describe('browser_page collaboration resource lease', () => {
       grantId: 'g-a', tabId: 'tab_broker_2'
     })
     expect(wrong).toEqual({ acquired: false, code: 'WORKER_SCOPE_MISMATCH' })
+  })
+
+  it('verifies WorkerScope identity against the run and computes the fixed WorkOrder origin union', () => {
+    const setOrigins = (taskId: string, origins: string[]) => {
+      store.db.prepare('UPDATE tasks SET execution_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          mode: 'agent',
+          executorId: 'generic_agent',
+          runtimeMode: 'workspace',
+          runtimeId: 'cli_codex',
+          inputArtifactIds: [],
+          expectedOutputs: [{
+            key: 'report', kind: 'document', required: true, acceptanceCriteria: ['引用可追溯的来源']
+          }],
+          browserResearch: { allowedOrigins: origins }
+        }),
+        taskId
+      )
+    }
+    setOrigins(taskA.id, ['https://example.com'])
+    setOrigins(taskB.id, ['https://docs.example.org'])
+    const runA = store.createAgentRun({
+      taskId: taskA.id, projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', status: 'running'
+    })
+    const runB = store.createAgentRun({
+      taskId: taskB.id, projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', status: 'running'
+    })
+    const scopeA = createWorkerScope(store, {
+      orderId, taskId: taskA.id, runId: runA.id, workerId: 'verify-worker-a',
+      workspaceDir: join(dir, 'workers', 'verify-worker-a')
+    })
+    const scopeB = createWorkerScope(store, {
+      orderId, taskId: taskB.id, runId: runB.id, workerId: 'verify-worker-b',
+      workspaceDir: join(dir, 'workers', 'verify-worker-b')
+    })
+    const input = {
+      scopeId: scopeA.id,
+      workerId: scopeA.workerId,
+      contextScopeId: `work_order:${orderId}`,
+      taskId: taskA.id,
+      runId: runA.id,
+      projectId
+    }
+    const verified = verifyBrowserWorkerScopePolicy(store, input)
+    expect(verified).toMatchObject({
+      ok: true,
+      scopeId: scopeA.id,
+      orderId,
+      taskId: taskA.id,
+      runId: runA.id,
+      workerId: 'verify-worker-a',
+      allowedOrigins: ['https://docs.example.org', 'https://example.com']
+    })
+    expect(verifyBrowserWorkerScopePolicy(store, { ...input, workerId: 'someone-else' }))
+      .toEqual({ ok: false, code: 'WORKER_SCOPE_IDENTITY_MISMATCH' })
+    expect(verifyBrowserWorkerScopePolicy(store, { ...input, runId: runB.id }))
+      .toEqual({ ok: false, code: 'WORKER_SCOPE_RUN_MISMATCH' })
+    expect(verifyBrowserWorkerScopePolicy(store, { ...input, contextScopeId: 'work_order:other' }))
+      .toEqual({ ok: false, code: 'WORKER_SCOPE_ORDER_MISMATCH' })
+    expect(verifyBrowserWorkerScopePolicy(store, { ...input, scopeId: scopeB.id, workerId: scopeB.workerId,
+      taskId: taskB.id, runId: runB.id }).ok).toBe(true)
+    closeWorkerScope(store, { scopeId: scopeA.id, status: 'completed' })
+    expect(verifyBrowserWorkerScopePolicy(store, input))
+      .toEqual({ ok: false, code: 'WORKER_SCOPE_NOT_ACTIVE' })
   })
 })

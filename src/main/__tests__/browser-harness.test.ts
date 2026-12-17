@@ -485,12 +485,14 @@ describe('BrowserHarness navigation receipts and observation', () => {
       const workerA = harness.createResearchGrant({
         projectId: 'p', taskId: 'task_a', runId: 'run_a', workerId: 'worker-a',
         scopeId: 'scope-a',
-        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com']
+        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
       })
       const workerB = harness.createResearchGrant({
         projectId: 'p', taskId: 'task_b', runId: 'run_b', workerId: 'worker-b',
         scopeId: 'scope-b',
-        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com']
+        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
       })
       expect(workerB.sessionId).toBe(workerA.sessionId)
       const leaseA = await harness.open(workerA.id)
@@ -529,6 +531,53 @@ describe('BrowserHarness navigation receipts and observation', () => {
       const internal = harness as unknown as { contexts: Map<string, unknown>; tabs: Map<string, unknown> }
       expect(internal.contexts.has(workerA.sessionId)).toBe(false)
       expect(internal.tabs.has(leaseA.tabId)).toBe(false)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('pins shared Context origins to the WorkOrder ceiling and rejects missing or drifting policy', async () => {
+    const harness = makeHarness()
+    try {
+      const ceiling = ['https://example.com', 'https://docs.example.org']
+      expect(() => harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_missing_policy', runId: 'run_missing_policy',
+        contextScopeId: 'work_order_missing', allowedOrigins: ['https://example.com']
+      })).toThrowError(expect.objectContaining({ code: 'BROWSER_CONTEXT_POLICY_REQUIRED' }))
+      expect(() => harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_outside_policy', runId: 'run_outside_policy',
+        contextScopeId: 'work_order_outside', allowedOrigins: ['https://outside.example'],
+        contextAllowedOrigins: ceiling, workerId: 'worker-outside'
+      })).toThrowError(expect.objectContaining({ code: 'BROWSER_ORIGIN_NOT_ALLOWED' }))
+
+      const workerA = harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_policy_a', runId: 'run_policy_a', workerId: 'policy-a',
+        contextScopeId: 'work_order_policy', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ceiling
+      })
+      const workerB = harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_policy_b', runId: 'run_policy_b', workerId: 'policy-b',
+        contextScopeId: 'work_order_policy', allowedOrigins: ['https://docs.example.org'],
+        contextAllowedOrigins: ceiling
+      })
+      const leaseA = await harness.open(workerA.id)
+      const leaseB = await harness.open(workerB.id)
+      const internal = harness as unknown as {
+        contexts: Map<string, { allowedOrigins: string[]; grantIds: Set<string> }>
+      }
+      const context = internal.contexts.get(workerA.sessionId)!
+      expect(context.allowedOrigins).toEqual(ceiling)
+
+      harness.revokeGrant(workerA.id, 'policy_a_done')
+      expect(internal.contexts.get(workerA.sessionId)?.allowedOrigins).toEqual(ceiling)
+      expect((await harness.navigate(leaseB.leaseId, 'https://docs.example.org/still-allowed')).status).toBe('loaded')
+      expect(() => harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_policy_drift', runId: 'run_policy_drift', workerId: 'policy-c',
+        contextScopeId: 'work_order_policy', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
+      })).toThrowError(expect.objectContaining({ code: 'BROWSER_CONTEXT_POLICY_MISMATCH' }))
+      expect(harness.getLease(leaseB.leaseId)?.state).toBe('active')
+      expect(leaseB.workerId).toBe('policy-b')
     } finally {
       harness.dispose()
     }
@@ -653,11 +702,13 @@ describe('BrowserHarness navigation receipts and observation', () => {
     try {
       const firstGrant = harness.createResearchGrant({
         projectId: 'p', taskId: 'limit_a', runId: 'run_a', workerId: 'limit-a',
-        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com']
+        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
       })
       const secondGrant = harness.createResearchGrant({
         projectId: 'p', taskId: 'limit_b', runId: 'run_b', workerId: 'limit-b',
-        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com']
+        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
       })
       await harness.open(firstGrant.id)
       await expect(harness.open(secondGrant.id)).rejects.toMatchObject({ code: 'BROWSER_TAB_LIMIT' })

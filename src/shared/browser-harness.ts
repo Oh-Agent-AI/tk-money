@@ -75,6 +75,8 @@ export interface BrowserGrant {
   workerId?: string
   /** Host WorkerScope id; present only for collaboration-mode Grants. */
   scopeId?: string
+  /** Host-computed WorkOrder origin ceiling (never model-supplied). */
+  contextAllowedOrigins?: string[]
   accountTrackId?: string
   allowedOrigins: string[]
   allowedCapabilities: BrowserCapability[]
@@ -319,6 +321,7 @@ export interface CreateBrowserGrantRequest {
   contextScopeId?: string
   workerId?: string
   scopeId?: string
+  contextAllowedOrigins?: string[]
 }
 
 export interface BrowserHarnessRequest {
