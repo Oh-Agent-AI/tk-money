@@ -10,6 +10,11 @@ import {
   type ResolvedCommand
 } from './cli-detector'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
+import {
+  createAgentDriverCapabilitySnapshot,
+  type AgentCapabilitySnapshot,
+  type AgentDriverCapabilityClaim
+} from '../../shared/agent-capabilities'
 import type {
   AgentDriverEvent,
   AgentDriverStage,
@@ -44,6 +49,53 @@ const DEFAULT_START_TIMEOUT_MS = 30_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode'
+
+/** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
+export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v1'
+
+const DSH_02_ACCEPTANCE_REF = 'docs/TK_MONEY_EMBEDDED_DSH_DSH_02_ACP_SUBAGENT_ACCEPTANCE.md'
+
+/**
+ * ACP 驱动（DSH / MiniMax Code 共用）的能力快照。
+ *
+ * 这里只是**驱动声明**：所有 `unverified` 都表示代码实现了路径但还没有
+ * 针对当前指纹的宿主验证记录；`unsupported` 表示驱动/协议明确不做。
+ * 唯一有真实验收依据的是 DSH 0.3.0-rc.3 的 DSH-02：它把
+ * `cancel.descendants` 判为失败、把 ACP `usage_update` 限定为根上下文占用，
+ * 所以这两项只能是 `unsupported`，不能因为共享代码而改成 verified。
+ * DSH-02 中成功的取消根回合/流式事件等同样需要宿主验证记录才能升为
+ * `verified`，本分支不凭一次验收文档直接晋升。
+ */
+export function dshAcpSessionCapabilitySnapshot(
+  runtimeId: DshAcpRuntimeId
+): AgentCapabilitySnapshot {
+  const dshEvidence = (claim: AgentDriverCapabilityClaim): AgentDriverCapabilityClaim =>
+    runtimeId === 'cli_dsh' ? { ...claim, evidenceRef: DSH_02_ACCEPTANCE_REF } : claim
+  return createAgentDriverCapabilitySnapshot({
+    runtimeId,
+    adapterVersion: DSH_ACP_SESSION_ADAPTER_VERSION,
+    claims: [
+      // ACP prompt 只收 text，outputSchema 在驱动里被原样忽略。
+      { key: 'structured_output', state: 'unsupported' },
+      { key: 'native_session', state: 'unverified' },
+      { key: 'session.resume', state: 'unverified' },
+      { key: 'events.stream', state: 'unverified' },
+      // session/cancel 只停根 turn；DSH-02 证明后代不会随 cancel 停止。
+      { key: 'cancel.turn', state: 'unverified', scope: 'root_turn' },
+      dshEvidence({ key: 'cancel.descendants', state: 'unsupported' }),
+      // ACP 的 usage_update 只是根上下文占用，不是完整的回合 token 用量。
+      { key: 'usage.turn', state: 'unverified' },
+      dshEvidence({ key: 'usage.tree', state: 'unsupported' }),
+      { key: 'usage.cost', state: 'unsupported' },
+      // mcpServers 透传在代码里存在，但真实 MCP 注入/权限尚未验收。
+      { key: 'mcp.stdio', state: 'unverified' },
+      { key: 'mcp.http', state: 'unverified' },
+      // HC-09/HC-16：DSH 工作区隔离未验证；mcode 也没有 HC-16 记录。
+      { key: 'tools.workspace', state: 'unverified' },
+      { key: 'attachments.image', state: 'unsupported' }
+    ]
+  })
+}
 
 interface AcpLaunchProfile {
   /** 启动解析用哪个运行时 id（resolveCliCommand 的入参） */
@@ -427,9 +479,12 @@ export class DshAcpSession {
   private emittedThinking = false
   private emittedWriting = false
   readonly capabilities = { streams: true, structuredOutput: false } as const
+  /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
+  readonly capabilityPassport: AgentCapabilitySnapshot
 
   constructor(private readonly opts: DshAcpSessionOptions) {
     this.runtimeId = opts.runtimeId ?? 'cli_dsh'
+    this.capabilityPassport = dshAcpSessionCapabilitySnapshot(this.runtimeId)
     mkdirSync(dirname(opts.logPath), { recursive: true })
     this.log = (line: string): void => {
       try {
