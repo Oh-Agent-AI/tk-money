@@ -473,6 +473,9 @@ export class DshAcpSession {
   private modelUsedValue: string | null = null
   private runningPrompt: Promise<DshAcpPromptResult> | null = null
   private cancelPrompt: (() => void) | null = null
+  /** 本次 prompt 派发的宿主 attemptId；事件回填用于服务端过滤迟到事件 */
+  private activeAttemptId: string | null = null
+  private lastAttemptId: string | null = null
   /** 本回合传入的 onEvent；回合结束恢复为 null */
   private turnListener: ((event: DshSessionEvent) => void) | null = null
   /** 阶段提示每回合各只发一次，回合开始时复位 */
@@ -510,10 +513,15 @@ export class DshAcpSession {
   }
 
   private emit(event: DshSessionEvent): void {
+    // ACP 协议没有 turnId：只能携带宿主下发的 attemptId。回合已结算后的迟到通知
+    // 仍带最后一个 attemptId（旧尝试），由服务层按当前活动 attempt 丢弃/标 unknown。
+    const attemptId = this.activeAttemptId ?? this.lastAttemptId
+    const stamped: DshSessionEvent =
+      attemptId && event.attemptId === undefined ? { ...event, attemptId } : event
     // 构造时的 onEvent 与本回合传入的 onEvent 并存；消费者抛错不能打断会话
     for (const listener of [this.opts.onEvent, this.turnListener]) {
       try {
-        listener?.(event)
+        listener?.(stamped)
       } catch {
         // 事件消费者失败不能打断会话
       }
@@ -961,6 +969,9 @@ export class DshAcpSession {
     // 阶段提示每个回合各自重新判断
     this.emittedThinking = false
     this.emittedWriting = false
+    const attemptId = options.attemptId ?? null
+    this.activeAttemptId = attemptId
+    if (attemptId) this.lastAttemptId = attemptId
     // prompt 的返回文本：本回合监听器一边攒正文，一边转发给按回合传入的 onEvent
     this.turnListener = (event: DshSessionEvent): void => {
       if (event.type === 'text') chunks.push(event.text)
@@ -1019,6 +1030,7 @@ export class DshAcpSession {
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', onAbort)
       this.turnListener = null
+      if (this.activeAttemptId === attemptId) this.activeAttemptId = null
     }
   }
 

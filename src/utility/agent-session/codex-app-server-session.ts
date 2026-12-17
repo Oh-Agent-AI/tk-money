@@ -158,6 +158,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
   private modelUsedValue: string | null = null
   private activeTurn: CodexActiveTurn | null = null
   private cancelPrompt: (() => void) | null = null
+  /** 本次 prompt 派发的宿主 attemptId；事件回填用于服务端过滤迟到事件 */
+  private activeAttemptId: string | null = null
+  private lastAttemptId: string | null = null
   /** 已经结束（完成/失败/被打断）的 turnId；用来识别迟到的新回合消息 */
   private endedTurnIds = new Set<string>()
 
@@ -186,15 +189,18 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   /** 事件两个通道都发：会话级的 opts.onEvent 和本回合的 options.onEvent */
   private emit(event: AgentDriverEvent): void {
+    const active = this.activeTurn
+    const attemptId = this.activeAttemptId ?? this.lastAttemptId
+    const stamped: AgentDriverEvent =
+      event.attemptId === undefined && attemptId ? { ...event, attemptId } : event
     try {
-      this.opts.onEvent?.(event)
+      this.opts.onEvent?.(stamped)
     } catch {
       // 事件消费者失败不能打断会话
     }
-    const active = this.activeTurn
     if (active?.onEvent) {
       try {
-        active.onEvent(event)
+        active.onEvent(stamped)
       } catch {
         // 同上
       }
@@ -437,6 +443,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
       fail = reject
     })
     this.activeTurn = active
+    const attemptId = options.attemptId ?? null
+    this.activeAttemptId = attemptId
+    if (attemptId) this.lastAttemptId = attemptId
 
     // 发出前先报「已提交」，两个事件通道都收得到
     this.emit({ type: 'status', stage: 'submitted' })
@@ -485,6 +494,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
       options.signal?.removeEventListener('abort', onAbort)
       if (this.activeTurn === active) this.activeTurn = null
       this.cancelPrompt = null
+      if (this.activeAttemptId === attemptId) this.activeAttemptId = null
     }
   }
 

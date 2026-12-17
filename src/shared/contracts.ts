@@ -893,6 +893,25 @@ export interface AgentSessionSummary extends AgentSession {
   resident: boolean
 }
 
+/** 事件/状态的回合归属：known=驱动模式或宿主标识可核对；unknown=协议无法核对 */
+export type AgentTurnAttribution = 'known' | 'unknown'
+
+export type AgentTurnState = 'queued' | 'running'
+
+/** 宿主活动/排队回合记录的可读快照；可信 runId 只由宿主绑定，交互式会话为 null */
+export interface AgentSessionTurnSnapshot {
+  sessionId: string
+  runId: string | null
+  turnId: string
+  attemptId: string
+  state: AgentTurnState
+  attribution: AgentTurnAttribution
+  cancellable: boolean
+  /** 协议提供的原生 turn id（例如 Codex）；协议不提供或未收到时为 null */
+  driverTurnId: string | null
+  startedAt: number | null
+}
+
 export interface AgentSessionEventRecord {
   sessionId: string
   event: AgentSessionEvent
@@ -900,6 +919,11 @@ export interface AgentSessionEventRecord {
   projectId: string
   surface: AgentSessionSurface
   phase: AgentSessionPhase | null
+  /** 回合归属元数据（可选；历史/旧记录缺省按 unknown 容错读取） */
+  turnId?: string | null
+  attemptId?: string | null
+  runId?: string | null
+  attribution?: AgentTurnAttribution
 }
 
 /** 驱动报告的阶段变化；只推给界面，不落库 */
@@ -910,6 +934,11 @@ export interface AgentSessionStatusRecord {
   phase: AgentSessionPhase | null
   stage: AgentSessionStage
   at: number
+  /** 回合归属元数据（可选；协议无法核实时为 null / unknown） */
+  turnId?: string | null
+  attemptId?: string | null
+  runId?: string | null
+  attribution?: AgentTurnAttribution
 }
 
 export interface ManualPublishReceipt {

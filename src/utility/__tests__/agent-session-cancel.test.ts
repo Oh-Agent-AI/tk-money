@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { AgentSessionEventRecord } from '../../shared/contracts'
+import type { AgentSessionEventRecord, AgentSessionStatusRecord } from '../../shared/contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
@@ -695,4 +695,198 @@ describe('AgentSessionService.cancelTurn', () => {
       store.close()
     }
   }, 30_000)
+})
+
+describe('AgentSessionService active turn records, queued cancellation and late-event attribution', () => {
+  it('records sessionId/turnId/attemptId on queued and active turns (runId null for interactive), and clears after settlement', async () => {
+    const fx = setup({
+      prompt: async ({ options, emit, callIndex }) => {
+        if (callIndex === 1) {
+          emit({ type: 'status', stage: 'thinking', attemptId: options.attemptId })
+          emit({ type: 'text', text: '半段', attemptId: options.attemptId })
+          return await waitForAbort(options.signal)
+        }
+        emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+        return { stopReason: 'end_turn', text: '排队回合完成' }
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+
+    const sending = fx.service.send(session.id, '长任务')
+    await waitFor(() => fx.events.some((record) => record.event.type === 'text'))
+    const active = fx.service.getActiveTurn(session.id)!
+    expect(active).toMatchObject({
+      sessionId: session.id,
+      runId: null,
+      state: 'running',
+      cancellable: true
+    })
+    expect(active.turnId).toMatch(/^turn_/)
+    expect(active.attemptId).toMatch(/^attempt_/)
+    expect(active.attribution).toBe('known')
+
+    // 排队中的下一回合也有完整回合身份，且与活动回合不同
+    const queuedSending = fx.service.send(session.id, '排队回合')
+    await waitFor(() => fx.service.listQueuedTurns(session.id).length === 1)
+    const queued = fx.service.listQueuedTurns(session.id)[0]
+    expect(queued).toMatchObject({
+      sessionId: session.id,
+      runId: null,
+      state: 'queued',
+      attribution: 'unknown'
+    })
+    expect(queued.turnId).not.toBe(active.turnId)
+    expect(queued.attemptId).not.toBe(active.attemptId)
+    expect(fx.service.getTurnRecord(queued.turnId)?.state).toBe('queued')
+
+    // 宿主落库的 user 事件带可信 turnId/attemptId；匹配当前 attempt 的驱动事件归属 known
+    const userRecord = fx.events.find(
+      (record) => record.event.type === 'user' && record.turnId === active.turnId
+    )
+    expect(userRecord).toMatchObject({
+      turnId: active.turnId,
+      attemptId: active.attemptId,
+      runId: null,
+      attribution: 'known'
+    })
+    const textRecord = fx.events.find(
+      (record) => record.event.type === 'text' && record.turnId === active.turnId
+    )
+    expect(textRecord).toMatchObject({
+      turnId: active.turnId,
+      attemptId: active.attemptId,
+      attribution: 'known'
+    })
+
+    expect(fx.service.cancelTurn(session.id)).toBe(true)
+    const firstResult = await sending
+    expect(firstResult.stopReason).toBe('cancelled')
+    expect(firstResult.text).toBe('半段')
+    const queuedResult = await queuedSending
+    expect(queuedResult.stopReason).toBe('end_turn')
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+    expect(fx.service.getTurnRecord(active.turnId)).toBeNull()
+    expect(fx.service.getTurnRecord(queued.turnId)).toBeNull()
+  })
+
+  it('checks the cancellation signal of a queued turn before dispatch: the driver is not called for it', async () => {
+    const releaseFirst = deferred()
+    const fx = setup({
+      prompt: async ({ options, emit, text }) => {
+        if (text === '第一回合') {
+          await releaseFirst.promise
+          emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+          return { stopReason: 'end_turn', text: '第一回合完成' }
+        }
+        emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+        return { stopReason: 'end_turn', text: '不应执行的排队回合' }
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+    const first = fx.service.send(session.id, '第一回合')
+    await waitFor(() => fx.drivers[0].promptCalls.length === 1)
+    const queuedSignal = new AbortController()
+    const second = fx.service.send(session.id, '被取消的排队回合', {
+      signal: queuedSignal.signal
+    })
+    await waitFor(() => fx.service.listQueuedTurns(session.id).length === 1)
+    expect(fx.drivers[0].promptCalls).toHaveLength(1)
+
+    // 排队期间收到取消信号：真正 dispatch 前检查到 aborted，不调用驱动
+    queuedSignal.abort()
+    releaseFirst.resolve()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+    expect(firstResult.stopReason).toBe('end_turn')
+    expect(secondResult.stopReason).toBe('cancelled')
+    expect(secondResult.text).toBe('')
+    expect(fx.drivers[0].promptCalls).toHaveLength(1)
+    expect(fx.drivers[0].promptCalls[0].text).toBe('第一回合')
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    // 被取消的排队回合仍留下可辨认的 user / turn-end{cancelled} 事件
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.filter((event) => event.type === 'user')).toHaveLength(2)
+    expect(
+      rows.some(
+        (event) =>
+          event.type === 'turn-end' &&
+          (event.payload as { stopReason?: string }).stopReason === 'cancelled'
+      )
+    ).toBe(true)
+  })
+
+  it('drops events from an old attempt after a new turn starts, and marks unverifiable protocol events unknown', async () => {
+    let firstAttemptId: string | undefined
+    const statuses: AgentSessionStatusRecord[] = []
+    const fx = setup({
+      prompt: async ({ options, emit, text, callIndex }) => {
+        if (callIndex === 1) {
+          firstAttemptId = options.attemptId
+          emit({ type: 'text', text: '第一回合正文', attemptId: options.attemptId })
+          emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+          return { stopReason: 'end_turn', text: '第一回合正文' }
+        }
+        // 新回合已开始：旧 attemptId 的迟到 status/text 必须被丢弃
+        emit({ type: 'status', stage: 'thinking', attemptId: firstAttemptId })
+        emit({ type: 'text', text: '旧回合迟到碎片', attemptId: firstAttemptId })
+        // 协议无法区分（不带 attemptId/turnId）的事件标 unknown，不给当前回合记 known
+        emit({ type: 'text', text: '无标识碎片' })
+        // 当前 attempt 的事件正常归属
+        emit({ type: 'status', stage: 'writing', attemptId: options.attemptId })
+        emit({ type: 'text', text: '新回合正文', attemptId: options.attemptId })
+        emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+        return { stopReason: 'end_turn', text: '新回合正文' }
+      }
+    })
+    fx.service.onStatus((record) => statuses.push(record))
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+    const firstResult = await fx.service.send(session.id, '第一回合')
+    expect(firstResult.text).toBe('第一回合正文')
+    const expectedFirstAttempt = firstAttemptId!
+    expect(expectedFirstAttempt).toBeTruthy()
+
+    const secondResult = await fx.service.send(session.id, '第二回合')
+    expect(secondResult.stopReason).toBe('end_turn')
+    expect(secondResult.text).toBe('新回合正文')
+
+    // 旧回合迟到碎片没有进入事件流或返回文本
+    const rows = fx.service.listEvents(session.id)
+    expect(
+      rows.some(
+        (event) =>
+          event.type === 'text' &&
+          String((event.payload as { text?: string }).text ?? '').includes('旧回合迟到碎片')
+      )
+    ).toBe(false)
+    // 旧 attempt 的迟到 status 被丢弃；当前 attempt 的 status 带当前回合归属
+    expect(statuses.some((record) => record.attemptId === expectedFirstAttempt)).toBe(false)
+    const currentStatus = statuses.find((record) => record.stage === 'writing')
+    expect(currentStatus).toBeDefined()
+    expect(currentStatus!.turnId).toMatch(/^turn_/)
+    expect(currentStatus!.attemptId).toMatch(/^attempt_/)
+    expect(currentStatus!.attemptId).not.toBe(expectedFirstAttempt)
+    expect(currentStatus!.attribution).toBe('known')
+
+    // 无标识事件仍被记录，但明确标 unknown，而不是冒充 known
+    const unknownRecord = fx.events.find(
+      (record) =>
+        record.event.type === 'text' &&
+        (record.event.payload as { text?: string }).text === '无标识碎片'
+    )
+    expect(unknownRecord).toBeDefined()
+    expect(unknownRecord!.attribution).toBe('unknown')
+    expect(unknownRecord!.turnId).toBeTruthy()
+  })
 })

@@ -18,6 +18,8 @@ export interface AgentPromptOptions {
   onEvent?: (event: AgentDriverEvent) => void
   /** 驱动支持时下发给 Agent 的输出结构；不支持时忽略 */
   outputSchema?: Record<string, unknown>
+  /** 宿主分配的本次派发标识；驱动应把它回填到事件元数据里，便于过滤迟到事件 */
+  attemptId?: string
 }
 
 export interface AgentPromptResult {

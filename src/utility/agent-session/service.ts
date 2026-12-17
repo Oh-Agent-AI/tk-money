@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
@@ -12,6 +13,8 @@ import type {
   AgentSessionStatusRecord,
   AgentSessionSummary,
   AgentSessionSurface,
+  AgentSessionTurnSnapshot,
+  AgentTurnAttribution,
   AgentTurnUsage,
   OpenAgentSessionInput,
   OpenRunAgentSessionInput,
@@ -70,6 +73,13 @@ export interface AgentSendOptions {
   onEvent?: (event: AgentDriverEvent) => void
   /** Bot 回合所处的阶段；面板会话不传 */
   phase?: AgentSessionPhase
+  /**
+   * 业务 Run 上下文：由宿主绑定，服务会核对 Run 有效且当前拥有该会话。
+   * 交互式会话不传；purpose=task_run 的会话必须传。
+   */
+  runId?: string
+  /** 宿主侧取消信号：排队中或运行中的本回合收到 abort 后不再 dispatch / 取消当前回合 */
+  signal?: AbortSignal
 }
 
 const PERMISSION_TIMEOUT_MS = 5 * 60_000
@@ -112,21 +122,36 @@ interface StreamBuffer {
   timer: NodeJS.Timeout | null
 }
 
-/** 一个「当前回合」的上下文：事件记录要用的 phase、usage 事件里记住的用量、合并缓冲 */
-interface TurnContext {
+/**
+ * 一个回合的宿主记录（排队中或已进入驱动）：
+ * - runId 由宿主在 send 时绑定并核对归属，交互式会话为 null；
+ * - turnId/attemptId 由宿主生成，attemptId 传给驱动并回填事件，用于过滤迟到事件；
+ * - sessionId 标明归属会话，取消路径只命中当前活动/排队回合。
+ */
+interface TurnRecord {
+  sessionId: string
+  runId: string | null
+  turnId: string
+  attemptId: string
+  /** 协议原生 turnId（例如 Codex）；协议不提供时为 null */
+  driverTurnId: string | null
+  state: 'queued' | 'running'
+  /** 事件归属能否由驱动 attemptId/turnId 核对；协议无法区分时为 unknown */
+  attribution: AgentTurnAttribution
+  controller: AbortController
+  /** 驱动是否声明支持按 signal 取消根回合；zcode 的 resume 适配器没有这个能力 */
+  cancellable: boolean
+  createdAt: number
+  startedAt: number | null
   phase: AgentSessionPhase | null
   usage: AgentTurnUsage | null
   thought: StreamBuffer
   text: StreamBuffer
   /** 本回合累计收到的正文：取消时驱动拿不到正常返回值，用它带回已经输出的部分 */
   textSoFar: string
-}
-
-/** sessionId → 当前真正在运行（已进入 runTurn）的回合的取消句柄；排队中的 send 不在里面 */
-interface ActivePrompt {
-  controller: AbortController
-  /** 驱动是否声明支持按 signal 取消根回合；zcode 的 resume 适配器没有这个能力 */
-  cancellable: boolean
+  /** 宿主外部取消信号的订阅（send options.signal），回合结束解绑 */
+  abortSource?: AbortSignal
+  onAbortSignal?: () => void
 }
 
 function isAbortError(error: unknown): boolean {
@@ -203,14 +228,18 @@ export class AgentSessionService {
   >()
   /** sessionId → 会话记录；事件记录和 status 推送都要带 projectId / surface */
   private readonly sessionsById = new Map<string, AgentSession>()
-  /** sessionId → 当前回合上下文；回合结束清掉 */
-  private readonly turns = new Map<string, TurnContext>()
+  /** sessionId → 当前已进入驱动的活动回合记录；回合结束清掉（不含排队中的下一回合） */
+  private readonly turns = new Map<string, TurnRecord>()
+  /** sessionId → 尚未 dispatch 的排队回合记录（按 send 顺序） */
+  private readonly queuedTurns = new Map<string, TurnRecord[]>()
+  /** turnId → 活动/排队回合记录；用于按 turnId 核对 */
+  private readonly turnsById = new Map<string, TurnRecord>()
+  /** runId → 同一 Run 的 openForRun 串行链，防止并发创建重复根会话 */
+  private readonly runOpenChains = new Map<string, Promise<AgentSession>>()
   /** sessionId → 发送链尾；同一会话的 send 依次排队，不同会话互不阻塞 */
   private readonly sendQueues = new Map<string, Promise<void>>()
   /** sessionId → 正在进行或排队的真实用户回合数 */
   private readonly pendingUserTurns = new Map<string, number>()
-  /** sessionId → 当前正在运行的 prompt 的取消控制器；只包含当前回合，不含排队中的下一回合 */
-  private readonly activePrompts = new Map<string, ActivePrompt>()
   /** 本次运行里已经读过原生标题的会话 id（每条会话每次运行最多一次） */
   private readonly adoptedInRun = new Set<string>()
   /** 下一条消息需要加项目指路行的面板会话（新原生会话首次发消息消费） */
@@ -420,6 +449,23 @@ export class AgentSessionService {
    *   这些仍由 Run/Grant/Checkpoint 负责（本切片未实现）。
    */
   async openForRun(input: OpenRunAgentSessionInput): Promise<AgentSession> {
+    // 同一 Run 的并发调用串行执行：后到者在前者建好链接后按已有链接复用，
+    // 不会在 ensureSession 等待窗口里各自新建根会话；冲突快照仍由后到者按既有规则拒绝。
+    const previous: Promise<unknown> = this.runOpenChains.get(input.runId) ?? Promise.resolve()
+    const current = previous
+      .catch(() => undefined)
+      .then(() => this.openForRunSerial(input))
+    this.runOpenChains.set(input.runId, current)
+    try {
+      return await current
+    } finally {
+      if (this.runOpenChains.get(input.runId) === current) {
+        this.runOpenChains.delete(input.runId)
+      }
+    }
+  }
+
+  private async openForRunSerial(input: OpenRunAgentSessionInput): Promise<AgentSession> {
     const run = this.store.getAgentRun(input.runId)
     if (!run) {
       throw new Error(`Agent run not found: ${input.runId}`)
@@ -545,13 +591,27 @@ export class AgentSessionService {
       if (snapshot.workDir) {
         session = this.store.setAgentSessionWorkDir(session.id, snapshot.workDir)
       }
-      this.store.createAgentSessionRunLink({
-        runId: run.id,
-        sessionId: session.id,
-        inputVersion: snapshot.inputVersion,
-        configurationFingerprint: snapshot.configurationFingerprint,
-        workDir: snapshot.workDir
-      })
+      try {
+        this.store.createAgentSessionRunLink({
+          runId: run.id,
+          sessionId: session.id,
+          inputVersion: snapshot.inputVersion,
+          configurationFingerprint: snapshot.configurationFingerprint,
+          workDir: snapshot.workDir
+        })
+      } catch (error) {
+        // 并发/跨进程：另一个实例可能已为同一 Run 建好链接。清掉本实例刚建出的孤儿根会话，
+        // 若已有链接则按既有链接与快照规则重走，不留下重复根会话。
+        try {
+          this.store.deleteAgentSession(session.id)
+        } catch {
+          // 清理失败不覆盖原始错误
+        }
+        if (this.store.getAgentSessionRunLink(run.id)) {
+          return this.openForRunSerial(input)
+        }
+        throw error
+      }
     }
 
     this.sessionsById.set(session.id, session)
@@ -634,13 +694,30 @@ export class AgentSessionService {
     if (this.removing.has(sessionId)) {
       throw new Error('会话正在被删除，不能继续发送')
     }
+    const trustedRunId = this.validateSendRunBinding(record, options.runId)
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
+    const turn = this.createTurnRecord(sessionId, trustedRunId)
+    if (options.signal) {
+      const source = options.signal
+      const onAbort = (): void => {
+        this.abortTurnRecord(turn)
+      }
+      turn.abortSource = source
+      turn.onAbortSignal = onAbort
+      if (source.aborted) {
+        this.abortTurnRecord(turn)
+      } else {
+        source.addEventListener('abort', onAbort, { once: true })
+      }
+    }
+    this.turnsById.set(turn.turnId, turn)
+    this.enqueueTurn(sessionId, turn)
     this.incrementPendingUserTurns(sessionId)
     const previous = this.sendQueues.get(sessionId) ?? Promise.resolve()
     const result = previous
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
-      .then(() => this.runTurn(record, session, text, options))
+      .then(() => this.runTurn(record, session, text, options, turn))
     const tail = result.then(
       async (turnResult) => {
         this.decrementPendingUserTurns(sessionId)
@@ -660,6 +737,128 @@ export class AgentSessionService {
     return result
   }
 
+  /** 业务 send 的宿主 Run 绑定校验；交互式会话不传 runId 时返回 null */
+  private validateSendRunBinding(record: AgentSession, runId: string | undefined): string | null {
+    if (runId === undefined) {
+      if (record.purpose === 'task_run') {
+        throw new Error(`task_run 会话 ${record.id} 的发送必须由宿主提供 runId`)
+      }
+      return null
+    }
+    const link = this.store.getAgentSessionRunLink(runId)
+    if (!link || link.sessionId !== record.id) {
+      throw new Error(`Agent run ${runId} 未关联当前会话 ${record.id}`)
+    }
+    const run = this.store.getAgentRun(runId)
+    if (!run) {
+      throw new Error(`Agent run not found: ${runId}`)
+    }
+    this.assertRunCanDriveSession(run, record.id)
+    return run.id
+  }
+
+  /** Run 仍有效、当前拥有该会话、未被撤销；同一会话不能同时被另一个未结束 Run 占用 */
+  private assertRunCanDriveSession(run: AgentRun, sessionId: string): void {
+    if (run.status !== 'running' && run.status !== 'queued') {
+      throw new Error(
+        `Agent run ${run.id} 已结束（${run.status}），不能通过历史关联控制会话 ${sessionId}`
+      )
+    }
+    const link = this.store.getAgentSessionRunLink(run.id)
+    if (!link || link.sessionId !== sessionId) {
+      throw new Error(`Agent run ${run.id} 当前未拥有会话 ${sessionId}`)
+    }
+    const session = this.store.getAgentSession(sessionId)
+    if (!session) {
+      throw new Error(`Agent session not found: ${sessionId}`)
+    }
+    this.assertRunSessionOwner(session, run)
+    for (const other of this.store.listAgentSessionRunLinks(sessionId)) {
+      if (other.runId === run.id) continue
+      const otherRun = this.store.getAgentRun(other.runId)
+      if (otherRun && (otherRun.status === 'running' || otherRun.status === 'queued')) {
+        throw new Error(`会话仍被另一个未结束的 Run ${otherRun.id} 占用，不能同时控制`)
+      }
+    }
+  }
+
+  private createTurnRecord(sessionId: string, runId: string | null): TurnRecord {
+    const now = this.now()
+    return {
+      sessionId,
+      runId,
+      turnId: `turn_${randomUUID()}`,
+      attemptId: `attempt_${randomUUID()}`,
+      driverTurnId: null,
+      state: 'queued',
+      attribution: 'unknown',
+      controller: new AbortController(),
+      cancellable: false,
+      createdAt: now,
+      startedAt: null,
+      phase: null,
+      usage: null,
+      thought: emptyBuffer(now),
+      text: emptyBuffer(now),
+      textSoFar: ''
+    }
+  }
+
+  private snapshotOfTurn(turn: TurnRecord): AgentSessionTurnSnapshot {
+    return {
+      sessionId: turn.sessionId,
+      runId: turn.runId,
+      turnId: turn.turnId,
+      attemptId: turn.attemptId,
+      state: turn.state,
+      attribution: turn.attribution,
+      cancellable: turn.cancellable,
+      driverTurnId: turn.driverTurnId,
+      startedAt: turn.startedAt
+    }
+  }
+
+  /** 读取某条会话当前已进入驱动的回合记录；没有活动回合返回 null */
+  getActiveTurn(sessionId: string): AgentSessionTurnSnapshot | null {
+    const turn = this.turns.get(sessionId)
+    return turn ? this.snapshotOfTurn(turn) : null
+  }
+
+  /** 读取某条会话仍在排队的回合记录（按 send 顺序） */
+  listQueuedTurns(sessionId: string): AgentSessionTurnSnapshot[] {
+    return (this.queuedTurns.get(sessionId) ?? []).map((turn) => this.snapshotOfTurn(turn))
+  }
+
+  /** 按 turnId 读取活动/排队回合记录；已结算返回 null */
+  getTurnRecord(turnId: string): AgentSessionTurnSnapshot | null {
+    const turn = this.turnsById.get(turnId)
+    return turn ? this.snapshotOfTurn(turn) : null
+  }
+
+  private enqueueTurn(sessionId: string, turn: TurnRecord): void {
+    const list = this.queuedTurns.get(sessionId) ?? []
+    list.push(turn)
+    this.queuedTurns.set(sessionId, list)
+  }
+
+  private removeQueuedTurn(sessionId: string, turn: TurnRecord): void {
+    const list = this.queuedTurns.get(sessionId)
+    if (!list) return
+    const index = list.indexOf(turn)
+    if (index < 0) return
+    list.splice(index, 1)
+    if (list.length === 0) this.queuedTurns.delete(sessionId)
+  }
+
+  /** 宿主取消/外部信号只 abort 这个回合记录；排队中的在 dispatch 前检查时结算 */
+  private abortTurnRecord(turn: TurnRecord): void {
+    if (turn.controller.signal.aborted) return
+    turn.controller.abort(createAbortError('Agent session turn cancelled'))
+    if (turn.state === 'running') {
+      this.denyPendingPermissions(turn.sessionId)
+    }
+  }
+
   /**
    * 取消这条会话当前正在运行的一回合：只 abort 它当前 prompt 的 signal。
    *
@@ -676,8 +875,8 @@ export class AgentSessionService {
    *   session/close 才释放后代）。这里不做也不宣称子树取消。
    */
   cancelTurn(sessionId: string): boolean {
-    const active = this.activePrompts.get(sessionId)
-    if (!active || !active.cancellable) {
+    const active = this.turns.get(sessionId)
+    if (!active || !active.cancellable || active.state !== 'running') {
       return false
     }
     if (!active.controller.signal.aborted) {
@@ -689,10 +888,41 @@ export class AgentSessionService {
     return true
   }
 
-  /** 按 Run 取消它根会话的当前根回合；没有链接、没有活动回合或驱动不支持时返回 false */
+  /**
+   * 按 Run 取消它当前的活动/排队回合：只命中绑定到该 runId 的回合记录，
+   * 不靠历史 agent_session_run_links 推测当前归属。
+   *
+   * - 已结束（非 running/queued）的 Run 直接返回 false，不能凭历史链接控制复用同一 Session 的新 Run；
+   * - 活动回合属于别的 Run / 交互式会话时不被影响；
+   * - 该 Run 仍排在队列里的回合同样置取消信号，dispatch 前检查后不调用驱动；
+   * - 其他 Session、其他 Run 的无关队列完全不受影响。
+   */
   cancelRun(runId: string): boolean {
     const link = this.store.getAgentSessionRunLink(runId)
-    return link ? this.cancelTurn(link.sessionId) : false
+    if (!link) return false
+    const run = this.store.getAgentRun(runId)
+    if (!run || (run.status !== 'running' && run.status !== 'queued')) {
+      return false
+    }
+    let cancelled = false
+    const active = this.turns.get(link.sessionId)
+    if (active && active.runId === runId && active.state === 'running') {
+      if (active.cancellable) {
+        if (!active.controller.signal.aborted) {
+          active.controller.abort(createAbortError('Agent session turn cancelled'))
+          this.denyPendingPermissions(link.sessionId)
+        }
+        cancelled = true
+      }
+    }
+    for (const queued of this.queuedTurns.get(link.sessionId) ?? []) {
+      if (queued.runId !== runId) continue
+      if (!queued.controller.signal.aborted) {
+        queued.controller.abort(createAbortError('Agent session queued turn cancelled'))
+        cancelled = true
+      }
+    }
+    return cancelled
   }
 
   /** 取消当前回合或关闭会话时，把这条会话尚未答复的权限请求按拒绝收尾（optionId=null） */
@@ -708,17 +938,17 @@ export class AgentSessionService {
     record: AgentSession,
     session: AgentSessionHandle,
     text: string,
-    options: AgentSendOptions
+    options: AgentSendOptions,
+    turn: TurnRecord
   ): Promise<AgentSessionSendResult> {
     const sessionId = record.id
     const fresh = this.store.getAgentSession(sessionId) ?? record
-    const turn: TurnContext = {
-      phase: options.phase ?? null,
-      usage: null,
-      thought: emptyBuffer(this.now()),
-      text: emptyBuffer(this.now()),
-      textSoFar: ''
-    }
+    // 真正进入派发：移出排队表，写入活动回合记录（身份信息在 send 时已确定）
+    this.removeQueuedTurn(sessionId, turn)
+    turn.state = 'running'
+    turn.startedAt = this.now()
+    turn.phase = options.phase ?? null
+    turn.cancellable = session.supportsTurnCancel === true
     this.turns.set(sessionId, turn)
     let promptText = text
     // 只有面板会话在新原生会话首条消息前加指路行与（续接失败时的）历史摘录；管家会话不掺东西
@@ -735,17 +965,38 @@ export class AgentSessionService {
     }
     // G6：用户自己说的话也进事件流，面板重开后能看到自己发过什么（只存 CEO 原话）
     this.recordEvent(sessionId, 'user', { text })
-    const controller = new AbortController()
-    this.activePrompts.set(sessionId, {
-      controller,
-      cancellable: session.supportsTurnCancel === true
-    })
+    const controller = turn.controller
     try {
+      // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
+      if (controller.signal.aborted) {
+        this.recordCancelledTurnEnd(sessionId)
+        return {
+          stopReason: 'cancelled',
+          text: turn.textSoFar,
+          usage: turn.usage ?? null,
+          modelUsed: this.models.get(sessionId) ?? null
+        }
+      }
+      // 业务回合在真正进入驱动前再次验证 Run 仍有效、当前拥有该 Session、未撤销
+      if (turn.runId) {
+        const run = this.store.getAgentRun(turn.runId)
+        if (!run || run.status === 'cancelled') {
+          this.recordCancelledTurnEnd(sessionId)
+          return {
+            stopReason: 'cancelled',
+            text: turn.textSoFar,
+            usage: turn.usage ?? null,
+            modelUsed: this.models.get(sessionId) ?? null
+          }
+        }
+        this.assertRunCanDriveSession(run, sessionId)
+      }
       const promptOptions: AgentPromptOptions = {
         timeoutMs: options.timeoutMs,
         outputSchema: options.outputSchema,
         onEvent: options.onEvent,
-        signal: controller.signal
+        signal: controller.signal,
+        attemptId: turn.attemptId
       }
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
@@ -782,10 +1033,11 @@ export class AgentSessionService {
       }
       throw error
     } finally {
-      if (this.activePrompts.get(sessionId)?.controller === controller) {
-        this.activePrompts.delete(sessionId)
+      this.endTurn(sessionId, turn)
+      this.turnsById.delete(turn.turnId)
+      if (turn.abortSource && turn.onAbortSignal) {
+        turn.abortSource.removeEventListener('abort', turn.onAbortSignal)
       }
-      this.endTurn(sessionId)
     }
   }
 
@@ -854,17 +1106,24 @@ export class AgentSessionService {
     }
   }
 
-  /** 回合结束（含发送失败）：把合并缓冲冲掉、清掉回合上下文 */
-  private endTurn(sessionId: string): void {
+  /** 回合结束（含发送失败）：把合并缓冲冲掉、清掉回合上下文（只清属于本回合的记录） */
+  private endTurn(sessionId: string, turn?: TurnRecord): void {
     this.flushBuffered('thought', sessionId)
     this.flushBuffered('text', sessionId)
-    this.turns.delete(sessionId)
+    if (!turn || this.turns.get(sessionId) === turn) {
+      this.turns.delete(sessionId)
+    }
   }
 
   /** 取消结算时补记一条 turn-end{cancelled}；驱动已经发过 turn-end 的话回合上下文已清掉，不重复记 */
   private recordCancelledTurnEnd(sessionId: string): void {
-    if (!this.turns.has(sessionId)) return
-    this.handleSessionEvent(sessionId, { type: 'turn-end', stopReason: 'cancelled' })
+    const active = this.turns.get(sessionId)
+    if (!active) return
+    this.handleSessionEvent(sessionId, {
+      type: 'turn-end',
+      stopReason: 'cancelled',
+      attemptId: active.attemptId
+    })
   }
 
   answerPermission(
@@ -886,7 +1145,6 @@ export class AgentSessionService {
     this.denyPendingPermissions(sessionId)
     this.manager.close(sessionId)
     // 会话已结束：不再有可取消的活动回合（在途 prompt 会随进程关闭自行收尾）
-    this.activePrompts.delete(sessionId)
     // 回合中途关闭：缓冲里还没落库的增量先写进去
     this.flushBuffered('thought', sessionId)
     this.flushBuffered('text', sessionId)
@@ -1045,31 +1303,66 @@ export class AgentSessionService {
     })
   }
 
+  /**
+   * 驱动事件能否归属到当前回合：
+   * - 带 attemptId 时必须等于当前派发 attempt（旧 attempt 的迟到通知丢弃）；
+   * - 带原生 turnId 且当前回合已知 driverTurnId 时必须一致；
+   * - 两者都没有（协议无法区分/旧驱动）时保留兼容路径，由调用方标 unknown。
+   */
+  private eventBelongsToTurn(turn: TurnRecord, event: AgentDriverEvent): boolean {
+    if (event.attemptId !== undefined && event.attemptId !== turn.attemptId) return false
+    if (event.turnId !== undefined && turn.driverTurnId !== null && event.turnId !== turn.driverTurnId) {
+      return false
+    }
+    return true
+  }
+
+  /** 事件是否带有能核对当前回合身份的宿主/协议标识 */
+  private eventProvesTurn(turn: TurnRecord, event: AgentDriverEvent): boolean {
+    if (event.attemptId !== undefined) return event.attemptId === turn.attemptId
+    if (event.turnId !== undefined) return turn.driverTurnId !== null && event.turnId === turn.driverTurnId
+    return false
+  }
+
   private handleSessionEvent(sessionId: string, event: AgentDriverEvent): void {
+    const active = this.turns.get(sessionId) ?? null
+    if (active) {
+      if (!this.eventBelongsToTurn(active, event)) return
+      if (event.turnId !== undefined && active.driverTurnId === null) {
+        active.driverTurnId = event.turnId
+      }
+      if (this.eventProvesTurn(active, event)) active.attribution = 'known'
+    } else if (event.attemptId !== undefined) {
+      // 没有任何活动回合时，携带派发标识的事件只可能是已结束回合的迟到产物：丢弃
+      return
+    }
+    const eventAttribution: AgentTurnAttribution = active
+      ? this.eventProvesTurn(active, event)
+        ? 'known'
+        : 'unknown'
+      : 'unknown'
     // 阶段提示：不落库、不进 onEvent，转成 status 记录推给订阅者
     if (event.type === 'status') {
-      this.pushStatus(sessionId, event.stage)
+      this.pushStatus(sessionId, event.stage, active, eventAttribution)
       return
     }
     const type = eventTypeOf(event)
     if (!type) return
     if (event.type === 'thought' || event.type === 'text') {
-      const turn = this.turns.get(sessionId)
-      if (!turn) {
-        // 没有回合上下文（理论上不会发生）：退回逐片落库
-        this.recordEvent(sessionId, type, event)
+      if (!active) {
+        // 没有回合上下文（迟到的旧碎片）：标 unknown 落库，不归属任何新回合
+        this.recordEvent(sessionId, type, event, 'unknown', null)
         return
       }
       // 界面要实时显示：推给订阅者仍然逐片；落库走合并缓冲（设计 §4.6）
-      this.pushEvent(sessionId, type, event)
+      this.pushEvent(sessionId, type, event, active, eventAttribution)
       this.appendBuffered(event.type, sessionId, event.text)
-      if (event.type === 'text') turn.textSoFar += event.text
+      if (event.type === 'text') active.textSoFar += event.text
       return
     }
     if (event.type === 'usage') {
       // G8：用量事件照旧落库；当前回合记住它，回合结束放进返回值
-      const turn = this.turns.get(sessionId)
-      if (turn) turn.usage = normalizeUsage(event.usage)
+      if (active) active.usage = normalizeUsage(event.usage)
     } else if (event.type === 'turn-end') {
       // 内容行要排在 turn-end 行之前：先冲缓冲，再落 turn-end
       this.flushBuffered('thought', sessionId)
@@ -1079,8 +1372,8 @@ export class AgentSessionService {
       this.flushBuffered('thought', sessionId)
       this.flushBuffered('text', sessionId)
     }
-    this.recordEvent(sessionId, type, event)
-    if (event.type === 'turn-end') {
+    this.recordEvent(sessionId, type, event, eventAttribution, active)
+    if (event.type === 'turn-end' && active && this.turns.get(sessionId) === active) {
       // 推送完再清回合上下文，turn-end 这条记录才带得上阶段
       this.turns.delete(sessionId)
     }
@@ -1091,7 +1384,12 @@ export class AgentSessionService {
     return this.sessionsById.get(sessionId) ?? this.store.getAgentSession(sessionId)
   }
 
-  private pushStatus(sessionId: string, stage: AgentDriverStage): void {
+  private pushStatus(
+    sessionId: string,
+    stage: AgentDriverStage,
+    turn: TurnRecord | null = this.turns.get(sessionId) ?? null,
+    attribution: AgentTurnAttribution = turn ? turn.attribution : 'unknown'
+  ): void {
     if (this.statusListeners.size === 0) return
     const record = this.recordOf(sessionId)
     if (!record) return
@@ -1099,9 +1397,13 @@ export class AgentSessionService {
       sessionId,
       projectId: record.projectId,
       surface: record.surface,
-      phase: this.turns.get(sessionId)?.phase ?? null,
+      phase: turn?.phase ?? null,
       stage,
-      at: this.now()
+      at: this.now(),
+      turnId: turn?.turnId ?? null,
+      attemptId: turn?.attemptId ?? null,
+      runId: turn?.runId ?? null,
+      attribution: turn ? attribution : 'unknown'
     }
     for (const listener of this.statusListeners) {
       try {
@@ -1113,7 +1415,13 @@ export class AgentSessionService {
   }
 
   /** 流式片段只推不落（落库走合并缓冲）；事件用递减的负数 seq 标记「未持久化」 */
-  private pushEvent(sessionId: string, type: AgentSessionEventType, payload: unknown): void {
+  private pushEvent(
+    sessionId: string,
+    type: AgentSessionEventType,
+    payload: unknown,
+    turn: TurnRecord | null = this.turns.get(sessionId) ?? null,
+    attribution: AgentTurnAttribution = turn ? turn.attribution : 'unknown'
+  ): void {
     if (this.listeners.size === 0) return
     const record = this.recordOf(sessionId)
     if (!record) return
@@ -1126,20 +1434,52 @@ export class AgentSessionService {
       payload,
       createdAt: new Date(this.now()).toISOString()
     }
-    this.notify(sessionId, record, event)
+    this.notify(sessionId, record, event, turn, attribution)
   }
 
-  private recordEvent(sessionId: string, type: AgentSessionEventType, payload: unknown): void {
+  private recordEvent(
+    sessionId: string,
+    type: AgentSessionEventType,
+    payload: unknown,
+    attribution?: AgentTurnAttribution,
+    turnOverride?: TurnRecord | null
+  ): void {
+    const active =
+      turnOverride === undefined ? (this.turns.get(sessionId) ?? null) : turnOverride
     const event = this.store.appendAgentSessionEvent(sessionId, type, payload)
     const record = this.recordOf(sessionId)
-    if (record) this.notify(sessionId, record, event)
+    if (record) {
+      this.notify(
+        sessionId,
+        record,
+        event,
+        active,
+        attribution ?? (active ? 'known' : 'unknown')
+      )
+    }
   }
 
-  private notify(sessionId: string, record: AgentSession, event: AgentSessionEvent): void {
+  private notify(
+    sessionId: string,
+    record: AgentSession,
+    event: AgentSessionEvent,
+    turn: TurnRecord | null = this.turns.get(sessionId) ?? null,
+    attribution: AgentTurnAttribution = turn ? turn.attribution : 'unknown'
+  ): void {
     const phase = this.turns.get(sessionId)?.phase ?? null
     for (const listener of this.listeners) {
       try {
-        listener({ sessionId, event, projectId: record.projectId, surface: record.surface, phase })
+        listener({
+          sessionId,
+          event,
+          projectId: record.projectId,
+          surface: record.surface,
+          phase,
+          turnId: turn?.turnId ?? null,
+          attemptId: turn?.attemptId ?? null,
+          runId: turn?.runId ?? null,
+          attribution: turn ? attribution : 'unknown'
+        })
       } catch {
         // 订阅方失败不能打断会话
       }

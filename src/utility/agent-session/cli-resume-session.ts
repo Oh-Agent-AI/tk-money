@@ -8,7 +8,7 @@ import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
 } from '../../shared/agent-capabilities'
-import type { AgentSessionHandle } from './session-handle'
+import type { AgentPromptOptions, AgentSessionHandle } from './session-handle'
 
 /**
  * resume 型会话适配器：没有常驻进程，每条消息 spawn 一次 CLI，
@@ -342,7 +342,7 @@ export class CliResumeSession implements AgentSessionHandle {
 
   async prompt(
     text: string,
-    options: { timeoutMs?: number } = {}
+    options: AgentPromptOptions = {}
   ): Promise<CliResumePromptResult> {
     if (this.closed) {
       throw new Error('CLI resume session already closed')
@@ -396,15 +396,27 @@ export class CliResumeSession implements AgentSessionHandle {
       this.warnedMissingSessionId = true
       const message = `未能从 ${this.opts.runtimeId} 的输出中提取会话 id，后续消息将无法延续上下文（CLI 版本可能需要更新）`
       safeAppendLog(this.opts.logPath, `[warn] ${message}\n`)
-      this.opts.onEvent?.({ type: 'closed', error: message })
+      this.opts.onEvent?.({
+        type: 'closed',
+        error: message,
+        ...(options.attemptId ? { attemptId: options.attemptId } : {})
+      })
     }
 
     safeAppendLog(
       this.opts.logPath,
       `[${new Date().toISOString()}] [done] stopReason=${outcome.stopReason} session=${this.currentSessionId ?? 'none'} model=${outcome.modelUsed ?? 'default'}\n`
     )
-    this.opts.onEvent?.({ type: 'text', text: outcome.text })
-    this.opts.onEvent?.({ type: 'turn-end', stopReason: outcome.stopReason })
+    this.opts.onEvent?.({
+      type: 'text',
+      text: outcome.text,
+      ...(options.attemptId ? { attemptId: options.attemptId } : {})
+    })
+    this.opts.onEvent?.({
+      type: 'turn-end',
+      stopReason: outcome.stopReason,
+      ...(options.attemptId ? { attemptId: options.attemptId } : {})
+    })
     return { stopReason: outcome.stopReason, text: outcome.text }
   }
 

@@ -29,6 +29,7 @@ import { pushLiveBuffer, replayWithLive, takeLiveBuffer } from './replay'
 import {
   beginPending,
   beginTurn,
+  bindTurn as bindTrackedTurn,
   endPending,
   endTurn,
   hasTurn,
@@ -395,6 +396,12 @@ export function AgentSessionPanel() {
       }
       // 每条事件先进缓冲：正在打开的会话取回历史后，靠它把取历史期间到达的事件补回
       pushLiveBuffer(liveBufferRef.current, record)
+      // 宿主为这次 send 落的第一条 user 事件带回可信 turnId：把它绑定到这一屏的在途条目，
+      // 之后旧回合迟到的 status/turnId 就匹配不上，不会污染新回合的舞台状态
+      if (record.event.type === 'user' && typeof record.turnId === 'string') {
+        const boundTurnId = record.turnId
+        setTurnStages((prev) => bindTrackedTurn(prev, record.sessionId, boundTurnId))
+      }
       if (record.sessionId !== liveRef.current.id) return
       setItems((prev) => applyEvent(prev, record.event))
       requestAnimationFrame(scrollToBottom)
@@ -406,7 +413,9 @@ export function AgentSessionPanel() {
   useEffect(() => {
     return window.ade.agentSession.onStatus((record) => {
       if (record.surface !== 'panel') return
-      setTurnStages((prev) => setTrackedTurnStage(prev, record.sessionId, record.stage))
+      setTurnStages((prev) =>
+        setTrackedTurnStage(prev, record.sessionId, record.stage, record.turnId)
+      )
     })
   }, [])
 

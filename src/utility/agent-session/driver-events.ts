@@ -26,7 +26,15 @@ export type DshPermissionDecision =
 
 export type AgentDriverStage = 'submitted' | 'thinking' | 'writing'
 
-export type AgentDriverEvent =
+/** 驱动事件的回合归属元数据；协议不提供或旧驱动不填时缺省（宿主按 unknown 容错） */
+export interface AgentDriverEventMeta {
+  /** 宿主通过 AgentPromptOptions.attemptId 下发的本次派发标识，驱动 echoed 回来用于过滤迟到事件 */
+  attemptId?: string
+  /** 协议原生 turnId（例如 Codex turn/started）；ACP 协议不提供时缺省 */
+  turnId?: string
+}
+
+export type AgentDriverEvent = (
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
   | {
@@ -44,3 +52,5 @@ export type AgentDriverEvent =
   | { type: 'turn-end'; stopReason: string }
   | { type: 'closed'; error?: string }
   | { type: 'status'; stage: AgentDriverStage }
+) &
+  AgentDriverEventMeta

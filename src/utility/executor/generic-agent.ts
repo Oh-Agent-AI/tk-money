@@ -761,6 +761,7 @@ export async function executeGenericAgentTask(ctx: {
         let sendResult: Awaited<ReturnType<NativeAgentSessionPort['send']>>
         try {
           sendResult = await sessions.send(session.id, request.prompt, {
+            runId: run.id,
             timeoutMs: request.timeoutMs,
             outputSchema: multi
               ? GENERIC_MULTI_DELIVERY_JSON_SCHEMA

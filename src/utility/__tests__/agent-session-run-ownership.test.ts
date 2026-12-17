@@ -38,6 +38,34 @@ async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<voi
   }
 }
 
+function deferred<T = void>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function waitForAbortSignal(signal: AbortSignal | undefined): Promise<AgentPromptResult> {
+  return new Promise<AgentPromptResult>((_resolve, reject) => {
+    if (!signal) {
+      reject(new Error('服务必须把 AbortSignal 传给 prompt'))
+      return
+    }
+    if (signal.aborted) {
+      reject(createAbortError('cancelled'))
+      return
+    }
+    signal.addEventListener('abort', () => reject(createAbortError('cancelled')), { once: true })
+  })
+}
+
 interface FakeBehavior {
   nativeSessionId?: string
   prompt?: (context: {
@@ -213,7 +241,7 @@ describe('Run ↔ Session explicit ownership', () => {
     expect(panelAgain.purpose).toBe('interactive')
 
     await fx.service.send(panel.id, '面板聊天')
-    await fx.service.send(session.id, '业务任务说明')
+    await fx.service.send(session.id, '业务任务说明', { runId: run.id })
     // 聊天列表只显示交互式 panel 会话
     expect(fx.service.listSessionSummaries(fx.projectId).map((item) => item.id)).toEqual([panel.id])
   })
@@ -370,7 +398,7 @@ describe('Run ↔ Session explicit ownership', () => {
 
     expect(fx.service.cancelRun(run.id)).toBe(false)
     expect(fx.service.cancelRun('run_missing')).toBe(false)
-    const sending = fx.service.send(session.id, '长任务')
+    const sending = fx.service.send(session.id, '长任务', { runId: run.id })
     await waitFor(() => seenSignal !== undefined)
     expect(fx.service.cancelRun(run.id)).toBe(true)
     expect(seenSignal!.aborted).toBe(true)
@@ -379,5 +407,217 @@ describe('Run ↔ Session explicit ownership', () => {
     expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
     expect(fx.store.getAgentSessionRunLink(run.id)?.sessionId).toBe(session.id)
     expect(fx.service.cancelRun(run.id)).toBe(false)
+  })
+
+  it('binds the active turn to the host run id, records sessionId/turnId/attemptId, and rejects unowned or ended runs', async () => {
+    const started = deferred<void>()
+    const fx = setup({
+      nativeSessionId: 'native-run-record',
+      prompt: async ({ options }) => {
+        started.resolve()
+        return await waitForAbortSignal(options.signal)
+      }
+    })
+    const run = createRun(fx)
+    const session = await fx.service.openForRun({ runId: run.id, ...snapshotOf(fx) })
+    const otherRun = createRun(fx)
+
+    // 未提供 runId 的 task_run 发送必须被拒绝（宿主必须绑定 Run 上下文）
+    await expect(fx.service.send(session.id, '缺少上下文')).rejects.toThrow(/必须由宿主提供 runId/)
+    // Run 未关联该会话：不能借用别人的 Run 上下文
+    await expect(
+      fx.service.send(session.id, '错绑', { runId: otherRun.id })
+    ).rejects.toThrow(/未关联当前会话/)
+    // 伪造/不存在的 Run 同样拒绝
+    await expect(
+      fx.service.send(session.id, '伪造', { runId: 'run_missing' })
+    ).rejects.toThrow(/未关联当前会话/)
+
+    // 活动回合记录：可信 runId、sessionId、turnId/attemptId 齐全
+    const sending = fx.service.send(session.id, '长任务', { runId: run.id })
+    await started.promise
+    await waitFor(() => fx.service.getActiveTurn(session.id) !== null)
+    const activeSnapshot = fx.service.getActiveTurn(session.id)
+    expect(activeSnapshot).toMatchObject({
+      sessionId: session.id,
+      runId: run.id,
+      state: 'running',
+      cancellable: true
+    })
+    expect(activeSnapshot!.turnId).toMatch(/^turn_/)
+    expect(activeSnapshot!.attemptId).toMatch(/^attempt_/)
+    expect(fx.service.getTurnRecord(activeSnapshot!.turnId)?.attemptId).toBe(
+      activeSnapshot!.attemptId
+    )
+    // 通过 turnId 读取到的记录与活动回合一致；取消后记录清理
+    expect(fx.service.cancelRun(run.id)).toBe(true)
+    const cancelled = await sending
+    expect(cancelled.stopReason).toBe('cancelled')
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    expect(fx.service.getTurnRecord(activeSnapshot!.turnId)).toBeNull()
+
+    // Run 已结束后不能再凭历史关联发送新回合
+    fx.store.updateAgentRun(run.id, { status: 'succeeded', finishedAt: new Date().toISOString() })
+    await expect(fx.service.send(session.id, '结束后再发', { runId: run.id })).rejects.toThrow(
+      /已结束/
+    )
+    // 已结束 Run 的 cancelRun 也不再命中
+    expect(fx.service.cancelRun(run.id)).toBe(false)
+  })
+
+  it('Run A ended and B reuses the same session: late cancel(A) does not affect B; cancel(B) affects only B and unrelated sessions/queues keep running', async () => {
+    const promptCalls: Array<{ text: string; signal?: AbortSignal }> = []
+    const releaseOther = deferred<void>()
+    let other1Started = deferred<void>()
+    const fx = setup({
+      nativeSessionId: 'native-run-reuse',
+      prompt: async ({ text, options, emit }) => {
+        promptCalls.push({ text, signal: options.signal })
+        if (text === 'B-turn') {
+          emit({ type: 'text', text: 'B 已开始', attemptId: options.attemptId })
+          return await waitForAbortSignal(options.signal)
+        }
+        if (text === 'other-1') {
+          other1Started.resolve()
+          emit({ type: 'text', text: 'other-1 开始', attemptId: options.attemptId })
+          await releaseOther.promise
+          emit({ type: 'text', text: 'other-1 完成', attemptId: options.attemptId })
+          emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+          return { stopReason: 'end_turn', text: 'other-1 完成' }
+        }
+        emit({ type: 'text', text: `done:${text}`, attemptId: options.attemptId })
+        emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+        return { stopReason: 'end_turn', text: `done:${text}` }
+      }
+    })
+    const runA = createRun(fx)
+    const session = await fx.service.openForRun({ runId: runA.id, ...snapshotOf(fx) })
+    fx.store.updateAgentRun(runA.id, { status: 'succeeded', finishedAt: new Date().toISOString() })
+    const runB = createRun(fx)
+    const reused = await fx.service.openForRun({
+      runId: runB.id,
+      sessionId: session.id,
+      inputVersion: 'input-1',
+      ...snapshotOf(fx)
+    })
+    expect(reused.id).toBe(session.id)
+
+    // 另一条无关会话（自己的 Run + 一个排队回合）
+    const otherRun = createRun(fx)
+    const otherSession = await fx.service.openForRun({ runId: otherRun.id, ...snapshotOf(fx) })
+    const sendingOther1 = fx.service.send(otherSession.id, 'other-1', { runId: otherRun.id })
+    await other1Started.promise
+    const sendingOther2 = fx.service.send(otherSession.id, 'other-2', { runId: otherRun.id })
+    await waitFor(() => fx.service.listQueuedTurns(otherSession.id).length === 1)
+
+    // B 复用同一 Session 开始新回合
+    const sendingB = fx.service.send(session.id, 'B-turn', { runId: runB.id })
+    await waitFor(() => promptCalls.some((call) => call.text === 'B-turn'))
+    const signalB = promptCalls.find((call) => call.text === 'B-turn')!.signal!
+    const activeB = fx.service.getActiveTurn(session.id)
+    expect(activeB?.runId).toBe(runB.id)
+    expect(activeB?.sessionId).toBe(session.id)
+    const signalOther1 = promptCalls.find((call) => call.text === 'other-1')!.signal!
+    expect(signalB.aborted).toBe(false)
+    expect(signalOther1.aborted).toBe(false)
+
+    // 迟到的 cancel(A)：Run A 已结束且活动回合属于 B，不得命中 B 或任何别的队列
+    expect(fx.service.cancelRun(runA.id)).toBe(false)
+    expect(signalB.aborted).toBe(false)
+    expect(signalOther1.aborted).toBe(false)
+    expect(fx.service.getActiveTurn(session.id)?.runId).toBe(runB.id)
+    expect(fx.service.listQueuedTurns(otherSession.id)).toHaveLength(1)
+
+    // 已结束的 Run A 也不能借历史链接发送新回合
+    await expect(
+      fx.service.send(session.id, 'A 迟到发送', { runId: runA.id })
+    ).rejects.toThrow(/已结束/)
+
+    // cancel(B) 只影响 B：B 取消收尾，其他会话活动回合与排队回合照常完成
+    expect(fx.service.cancelRun(runB.id)).toBe(true)
+    expect(signalB.aborted).toBe(true)
+    expect(signalOther1.aborted).toBe(false)
+    const resultB = await sendingB
+    expect(resultB.stopReason).toBe('cancelled')
+    expect(fx.service.getActiveTurn(otherSession.id)?.runId).toBe(otherRun.id)
+    expect(fx.service.listQueuedTurns(otherSession.id)).toHaveLength(1)
+
+    releaseOther.resolve()
+    const [resultOther1, resultOther2] = await Promise.all([sendingOther1, sendingOther2])
+    expect(resultOther1.stopReason).toBe('end_turn')
+    expect(resultOther2.stopReason).toBe('end_turn')
+    expect(resultOther2.text).toBe('done:other-2')
+    // B 已结束后再次 cancel(B) 返回 false，且不影响其他会话
+    expect(fx.service.cancelRun(runB.id)).toBe(false)
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+  })
+
+  it('checks the cancellation signal before dispatching a queued run turn', async () => {
+    const promptCalls: Array<{ text: string; signal?: AbortSignal }> = []
+    const fx = setup({
+      nativeSessionId: 'native-run-queued',
+      prompt: async ({ text, options }) => {
+        promptCalls.push({ text, signal: options.signal })
+        if (text === '第一回合') {
+          return await waitForAbortSignal(options.signal)
+        }
+        return { stopReason: 'end_turn', text: `不应执行:${text}` }
+      }
+    })
+    const run = createRun(fx)
+    const session = await fx.service.openForRun({ runId: run.id, ...snapshotOf(fx) })
+    const first = fx.service.send(session.id, '第一回合', { runId: run.id })
+    await waitFor(() => promptCalls.length === 1)
+    const second = fx.service.send(session.id, '排队回合', { runId: run.id })
+    await waitFor(() => fx.service.listQueuedTurns(session.id).length === 1)
+    const queued = fx.service.listQueuedTurns(session.id)[0]
+    expect(queued.runId).toBe(run.id)
+    expect(queued.turnId).not.toBe(fx.service.getActiveTurn(session.id)?.turnId)
+
+    // 取消同时命中活动回合与该 Run 仍在排队的回合
+    expect(fx.service.cancelRun(run.id)).toBe(true)
+    const firstResult = await first
+    const secondResult = await second
+    expect(firstResult.stopReason).toBe('cancelled')
+    expect(secondResult.stopReason).toBe('cancelled')
+    // 排队回合在 dispatch 前已看到取消信号，没有调用驱动
+    expect(promptCalls).toHaveLength(1)
+    expect(promptCalls[0].text).toBe('第一回合')
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+  })
+
+  it('concurrent openForRun for the same run creates only one root session and one link', async () => {
+    const fx = setup({ nativeSessionId: 'native-run-concurrent' })
+    const run = createRun(fx)
+    const [first, second] = await Promise.all([
+      fx.service.openForRun({ runId: run.id, ...snapshotOf(fx) }),
+      fx.service.openForRun({ runId: run.id, ...snapshotOf(fx) })
+    ])
+    expect(second.id).toBe(first.id)
+    const taskRunSessions = fx.store
+      .listAgentSessions(fx.projectId)
+      .filter((session) => session.purpose === 'task_run')
+    expect(taskRunSessions).toHaveLength(1)
+    expect(taskRunSessions[0].id).toBe(first.id)
+    expect(fx.store.listAgentSessionRunLinks(first.id)).toHaveLength(1)
+    expect(fx.drivers).toHaveLength(1)
+
+    // 并发时若第二个调用的快照与先到者冲突：拒绝而非静默新建/改绑
+    const run2 = createRun(fx)
+    const results = await Promise.allSettled([
+      fx.service.openForRun({ runId: run2.id, ...snapshotOf(fx) }),
+      fx.service.openForRun({
+        runId: run2.id,
+        inputVersion: 'input-OTHER',
+        ...snapshotOf(fx)
+      })
+    ])
+    expect(results[0].status).toBe('fulfilled')
+    expect(results[1].status).toBe('rejected')
+    const run2Sessions = fx.store
+      .listAgentSessions(fx.projectId)
+      .filter((session) => session.purpose === 'task_run' && session.id !== first.id)
+    expect(run2Sessions).toHaveLength(1)
   })
 })

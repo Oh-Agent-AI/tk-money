@@ -485,7 +485,7 @@ rl.on('line', (line) => {
     // 不落库、不进 onEvent
     expect(fx.service.listEvents(session.id).map((event) => event.type)).not.toContain('status')
     expect(fx.events.map((record) => record.event.type)).not.toContain('status')
-    // onStatus 的订阅者收到带 projectId / surface / phase 的记录
+    // onStatus 的订阅者收到带 projectId / surface / phase 与回合归属元数据的记录
     expect(fx.statuses).toEqual([
       {
         sessionId: session.id,
@@ -493,7 +493,11 @@ rl.on('line', (line) => {
         surface: 'bot',
         phase: 'interpret',
         stage: 'thinking',
-        at: 5_000
+        at: 5_000,
+        turnId: expect.any(String),
+        attemptId: expect.any(String),
+        runId: null,
+        attribution: 'unknown'
       },
       {
         sessionId: session.id,
@@ -501,9 +505,15 @@ rl.on('line', (line) => {
         surface: 'bot',
         phase: 'interpret',
         stage: 'writing',
-        at: 5_000
+        at: 5_000,
+        turnId: expect.any(String),
+        attemptId: expect.any(String),
+        runId: null,
+        attribution: 'unknown'
       }
     ])
+    expect(fx.statuses[0].turnId).toBe(fx.statuses[1].turnId)
+    expect(fx.statuses[0].attemptId).toBe(fx.statuses[1].attemptId)
   })
 
   it('keeps bot and panel sessions apart and reads pre-v11 records as panel', async () => {
