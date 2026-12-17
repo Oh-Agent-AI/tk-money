@@ -39,7 +39,8 @@ export const WORKER_COLLABORATION_ERROR_CODES = {
   MESSAGE_REQUEST_CONFLICT: 'WORKER_MESSAGE_REQUEST_CONFLICT',
   MESSAGE_ALREADY_COMPLETED: 'WORKER_MESSAGE_ALREADY_COMPLETED',
   MESSAGE_FORBIDDEN: 'WORKER_MESSAGE_FORBIDDEN',
-  MESSAGE_STATE_CONFLICT: 'WORKER_MESSAGE_STATE_CONFLICT'
+  MESSAGE_STATE_CONFLICT: 'WORKER_MESSAGE_STATE_CONFLICT',
+  STOP_RECONCILIATION_REQUIRED: 'WORKER_STOP_RECONCILIATION_REQUIRED'
 } as const
 
 export type WorkerCollaborationErrorCode =
@@ -241,6 +242,9 @@ export interface WorkerResourceLease {
   acquiredAt: string
   expiresAt: string
   releasedAt: string | null
+  /** 停止结果未核实/在途未结算时设置：阻止过期接管与普通释放，需人工核实后显式对账。 */
+  releaseBlockedReason?: string | null
+  releaseBlockedAt?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -252,6 +256,7 @@ export interface WorkerLeaseConflict {
   resourceKey: string
   fence: number
   expiresAt: string
+  releaseBlockedReason?: string | null
 }
 
 // ==================== 产物共享与读取 ====================

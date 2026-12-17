@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 37
+export const SCHEMA_VERSION = 38
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1982,6 +1982,16 @@ const MIGRATIONS: MigrationSpec[] = [
           ON agent_session_run_links(project_id);
       `)
     }
+  },
+  {
+    version: 38,
+    name: 'worker_lease_stop_gate_v38',
+    up: (db) => {
+      // REL-10：停止结果未核实/在途未结算时给现有资源租约加释放阻断标记，
+      // 阻止过期自动接管与普通释放；不新增资源表或资源管理系统。
+      addColumnIfMissing(db, 'collab_resource_leases', 'release_blocked_reason', 'TEXT')
+      addColumnIfMissing(db, 'collab_resource_leases', 'release_blocked_at', 'TEXT')
+    }
   }
 ]
 
@@ -2086,7 +2096,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v36 新增持久化调度、候选检查/租约/逐笔回执与生命周期 hook 来源/重放账本，升级前留一份可回退备份
       { exists: hasSchema, version: 36, suffix: 'scheduler-hooks-v36' },
       // v37 新增业务 Run ↔ 根 Session 归属链接与会话用途，升级前留一份可回退备份
-      { exists: hasSchema, version: 37, suffix: 'agent-session-links-v37' }
+      { exists: hasSchema, version: 37, suffix: 'agent-session-links-v37' },
+      // v38 给协作资源租约增加停止未核实时的释放阻断标记，升级前留一份可回退备份
+      { exists: hasSchema, version: 38, suffix: 'worker-lease-stop-gate-v38' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

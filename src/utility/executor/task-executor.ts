@@ -49,7 +49,8 @@ import {
   unregisterActiveRun
 } from '../runtime/run-controller'
 import {
-  isConfirmedStop,
+  classifyAgentRunStop,
+  isUnresolvedStopBlockReason,
   type AgentRunStopResult
 } from '../agent-session/stop-result'
 import { getToolSpec } from '../tools/tool-registry'
@@ -69,11 +70,13 @@ import {
   type RunCheckpointExternalReceipt,
   type RunCheckpointLease
 } from '../db/run-checkpoints'
+import { listStopBlockedWorkerLeases } from '../db/worker-collaboration'
 import {
   assertExecutorWorkerCollaborationInputVersion,
   assertExecutorWorkerCollaborationLeaseHeld,
   beginExecutorWorkerCollaboration,
   finishExecutorWorkerCollaboration,
+  holdExecutorWorkerCollaborationForStop,
   renewExecutorWorkerCollaborationLease,
   syncExecutorWorkerCollaborationUsage,
   type ExecutorWorkerCollaboration
@@ -121,6 +124,11 @@ export interface RunTaskExecutorCollaborationOptions {
 }
 
 const DEFAULT_WORKER_CHECKPOINT_LEASE_MS = 5 * 60_000
+
+function hasUnresolvedStopBlock(task: Task): boolean {
+  if (task.status !== 'needs_you') return false
+  return isUnresolvedStopBlockReason(task.blockedReason)
+}
 
 function capWorkerAttemptLimits(
   limits: WorkerCheckpointAttemptLimits,
@@ -689,6 +697,18 @@ export async function runTaskExecutor(
     throw new Error('已取消的任务不能启动执行器')
   }
 
+  // REL-10：停止未知或在途未结算时不得重新派工；必须人工核实停止并解除阻断后才可再次执行。
+  if (hasUnresolvedStopBlock(task)) {
+    throw new Error(
+      '任务存在未核实的停止结果（停止未确认或在途操作未结算），已阻断重新派工；请先人工核实执行已停止并解除阻断'
+    )
+  }
+  if (listStopBlockedWorkerLeases(store, { taskId: task.id }).length > 0) {
+    throw new Error(
+      '任务存在停止结果未核实的 Worker 资源租约，已阻断重新派工；请先人工核实执行已停止并完成资源对账'
+    )
+  }
+
   // One active run per task: concurrent triggers (double-click / duplicated
   // message) would otherwise run the whole generation flow twice and double-bill.
   const runningRun = store.listAgentRuns(taskId).find((r) => r.status === 'running')
@@ -923,6 +943,7 @@ export async function runTaskExecutor(
   let activeResumeLease: RunCheckpointLease | null = null
   let collaboration: ExecutorWorkerCollaboration | null = null
   let collaborationOutcome: 'completed' | 'cancelled' = 'cancelled'
+  let holdCollaborationForStop = false
   const collaborationNowMs = (): number => options.collaboration?.nowMs?.() ?? Date.now()
   const finalizeResumeLease = (
     status: 'completed' | 'waiting' | 'cancelled',
@@ -1206,26 +1227,55 @@ export async function runTaskExecutor(
               detail: 'native session stop result unavailable'
             }
           : {
-              // 旧 CLI 执行器经 controller abort 自行终止并确认退出；不涉及常驻会话子树
+              // 旧 CLI 执行器为一次性外部进程：controller abort 后按本地关闭口径收尾，
+              // 不存在常驻会话子树；与原生会话的 root turn cancel 区分，避免与后代未核实混淆。
               runId: run.id,
               outcome: 'cancelled',
-              scope: 'root_turn',
+              scope: 'session',
               confirmed: true,
-              mechanism: 'turn_cancel',
+              mechanism: 'local_close',
               descendants: 'not_verified',
               stage: 'stopped',
               inFlight: 'settled'
             })
 
-      if (!isConfirmedStop(stopForDecision)) {
-        // 停止无法确认：保留待核实状态，不把 Task 回退 todo、不自动重试、不转交资源
+      const stopDisposition = classifyAgentRunStop(stopForDecision)
+      if (stopDisposition === 'unconfirmed' || stopDisposition === 'in_flight') {
+        // 停止未知或仍有在途操作未结算：保留待核实状态，不把 Task 回退 todo、不自动重试、
+        // 不释放/转交 Worker 资源租约；阻断状态留给人工核实后显式对账。
+        holdCollaborationForStop = true
         const outcome = stopForDecision.outcome
-        const detail = stopForDecision.detail ?? `停止结果未确认（${outcome}）`
-        const summary = `停止未确认（${outcome}）：保留待核实，不自动重试`
+        const detail =
+          stopForDecision.detail ??
+          (stopDisposition === 'in_flight'
+            ? `停止后在途操作未结算（${outcome}）`
+            : `停止结果未确认（${outcome}）`)
+        const summary =
+          stopDisposition === 'in_flight'
+            ? `在途操作未结算（${outcome}）：保留待核实，不自动重试`
+            : `停止未确认（${outcome}）：保留待核实，不自动重试`
         appendExecutorLog(
           logPath,
-          `[executor] stop unconfirmed run=${run.id} outcome=${outcome} detail=${detail}`
+          `[executor] stop held run=${run.id} disposition=${stopDisposition} outcome=${outcome} detail=${detail}`
         )
+        if (collaboration) {
+          try {
+            const blockedLeases = holdExecutorWorkerCollaborationForStop(store, collaboration, {
+              reason: `${summary}；${detail}`,
+              stopDisposition,
+              nowMs: collaborationNowMs()
+            })
+            appendExecutorLog(
+              logPath,
+              `[collab] scope=${collaboration.scope.id} stop-held disposition=${stopDisposition} blockedLeases=${blockedLeases.length}`
+            )
+          } catch (error) {
+            appendExecutorLog(
+              logPath,
+              `[collab] stop-hold failed: ${error instanceof Error ? error.message : String(error)}`
+            )
+          }
+        }
         const latestRun = store.getAgentRun(run.id)
         const failedRun =
           latestRun && latestRun.status === 'failed'
@@ -1256,12 +1306,14 @@ export async function runTaskExecutor(
             runId: run.id,
             runtimeId: binding.runtimeId,
             stopOutcome: outcome,
+            stopDisposition,
             stopScope: stopForDecision.scope,
             stopMechanism: stopForDecision.mechanism,
             stopDescendants: stopForDecision.descendants,
             stopStage: stopForDecision.stage,
             stopInFlight: stopForDecision.inFlight,
             confirmed: stopForDecision.confirmed,
+            resourcesHeld: Boolean(collaboration),
             detail
           }
         })
@@ -1344,27 +1396,34 @@ export async function runTaskExecutor(
     return { task: failedTask, run: failedRun }
   } finally {
     if (collaboration) {
-      try {
-        const closedScope = finishExecutorWorkerCollaboration(store, collaboration, {
-          outcome: collaborationOutcome,
-          nowMs: collaborationNowMs()
-        })
+      if (holdCollaborationForStop) {
         appendExecutorLog(
           logPath,
-          `[collab] scope=${closedScope.id} closed=${closedScope.status} usage=${JSON.stringify(closedScope.usage)}`
+          `[collab] scope=${collaboration.scope.id} kept active with release-blocked leases; awaiting manual reconciliation`
         )
-        if (isMainRpcAvailable()) {
-          // BrowserHarness is in Main: proactively invalidate this Worker's
-          // browser_page execution handles after its WorkerScope is closed.
-          void callMainRpc(BROWSER_MAIN_RPC_METHODS.WORKER_ENDED, {
-            workerScopeId: closedScope.id
-          }, 2_000).catch(() => undefined)
+      } else {
+        try {
+          const closedScope = finishExecutorWorkerCollaboration(store, collaboration, {
+            outcome: collaborationOutcome,
+            nowMs: collaborationNowMs()
+          })
+          appendExecutorLog(
+            logPath,
+            `[collab] scope=${closedScope.id} closed=${closedScope.status} usage=${JSON.stringify(closedScope.usage)}`
+          )
+          if (isMainRpcAvailable()) {
+            // BrowserHarness is in Main: proactively invalidate this Worker's
+            // browser_page execution handles after its WorkerScope is closed.
+            void callMainRpc(BROWSER_MAIN_RPC_METHODS.WORKER_ENDED, {
+              workerScopeId: closedScope.id
+            }, 2_000).catch(() => undefined)
+          }
+        } catch (error) {
+          appendExecutorLog(
+            logPath,
+            `[collab] scope close failed: ${error instanceof Error ? error.message : String(error)}`
+          )
         }
-      } catch (error) {
-        appendExecutorLog(
-          logPath,
-          `[collab] scope close failed: ${error instanceof Error ? error.message : String(error)}`
-        )
       }
     }
     controller.signal.removeEventListener('abort', stopRunOnAbort)
