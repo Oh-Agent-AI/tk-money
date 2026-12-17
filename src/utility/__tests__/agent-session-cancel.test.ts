@@ -1243,7 +1243,8 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     })
     const zcodeSession = await zcodeLike.service.open({
       projectId: zcodeLike.projectId,
-      agentRole: 'coordinator'
+      agentRole: 'coordinator',
+      runtimeId: 'cli_zcode'
     })
     const capabilities = zcodeLike.service.getStopCapabilities(zcodeSession.id)
     expect(capabilities).toMatchObject({

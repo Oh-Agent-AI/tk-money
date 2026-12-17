@@ -528,8 +528,9 @@ rl.on('line', (line) => {
     expect(bot.surface).toBe('bot')
     expect(panel.surface).toBe('panel')
 
-    // bot 会话不传 onPermission（权限请求一律 cancelled）；面板会话保留人工审批
-    expect(fx.drivers[0].driverOptions.onPermission).toBeUndefined()
+    // REL-03: bot 与面板会话统一挂同一个权限裁决入口（不再按 surface 分叉）；
+    // 是否放行由宿主绑定的执行上下文与 Grant 决定
+    expect(fx.drivers[0].driverOptions.onPermission).toBeTypeOf('function')
     expect(fx.drivers[1].driverOptions.onPermission).toBeTypeOf('function')
 
     // 复用判定按 surface 分开：各自复用自己的会话

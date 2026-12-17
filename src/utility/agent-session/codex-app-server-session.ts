@@ -14,6 +14,7 @@ import {
   type AgentCapabilitySnapshot
 } from '../../shared/agent-capabilities'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
+import { driverPermissionBindingFromCodexApproval } from './permission-binding'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
 import {
   asRecord,
@@ -1012,7 +1013,8 @@ function approvalRequestOf(
     sessionId: threadId,
     title: approvalTitleOf(method, params),
     ...(itemId ? { toolCallId: itemId } : {}),
-    options
+    options,
+    binding: driverPermissionBindingFromCodexApproval(method, params)
   }
 }
 

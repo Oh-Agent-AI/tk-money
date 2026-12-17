@@ -11,11 +11,8 @@ import {
 } from '../db/actual-costs'
 import type { AdeStore } from '../db/store'
 import { newId, withTransaction } from '../db/store-shared'
-import {
-  TASK_SCOPED_WORKSPACE_TOOLS,
-  workspaceTaskAuthorizationDenial,
-  type WorkspaceTaskAuthorization
-} from '../../shared/workspace-task-authorization'
+import type { WorkspaceTaskAuthorization } from '../../shared/workspace-task-authorization'
+import { decideGuardrailToolAuthorization } from './execution-authorization-context'
 
 export const DEFAULT_PRODUCTION_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000
 
@@ -220,27 +217,25 @@ export class GuardrailEngine {
       })
     }
 
-    // 1. Authorization. Task-scoped workspace/browser host tools (HC-06/HC-07)
-    // require a host-built task authorization; their allowedRoles field is
-    // only a display hint. Legacy tools keep the role separation guard.
-    if (TASK_SCOPED_WORKSPACE_TOOLS.has(tool.name)) {
-      const denial = workspaceTaskAuthorizationDenial(taskAuthorization, {
-        projectId: input.projectId,
-        taskId: input.taskId ?? '',
-        toolId: tool.name
-      })
-      if (denial) {
-        return this.finalize(input, {
-          allowed: false,
-          requiresApproval: false,
-          reason: `任务级授权拒绝工具 ${tool.name}：${denial}`
-        })
-      }
-    } else if (!tool.allowedRoles.includes(input.agentRole)) {
+    // 1. Authorization. All tool admission goes through the single unified
+    // execution-authorization entry (REL-03 / CLEANUP-01). Task-scoped
+    // workspace/browser host tools (HC-06/HC-07) use the host-built task
+    // authorization; legacy tools keep the role policy as a compatibility
+    // branch until CLEANUP-04/REL-07 retires implicit role dispatch.
+    const authDecision = decideGuardrailToolAuthorization({
+      check: input,
+      tool,
+      ...(taskAuthorization ? { taskAuthorization } : {})
+    })
+    if (!authDecision.allowed) {
+      const reason =
+        authDecision.code === 'legacy_role_denied'
+          ? authDecision.reason
+          : `任务级授权拒绝工具 ${tool.name}：${authDecision.reason}`
       return this.finalize(input, {
         allowed: false,
         requiresApproval: false,
-        reason: `角色 ${input.agentRole} 无权调用工具 ${tool.name}（仅允许: ${tool.allowedRoles.join(', ')}）`
+        reason
       })
     }
 

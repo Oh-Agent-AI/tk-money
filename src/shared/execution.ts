@@ -30,6 +30,11 @@ import {
 } from './execution-contract'
 import { normalizeBrowserInteractionTestOrigins, normalizeResearchOrigins } from './browser-harness'
 import {
+  agentCapabilitySnapshotFromAdapterRecord,
+  isAgentCapabilityVerified,
+  type AgentCapabilitySnapshot
+} from './agent-capabilities'
+import {
   resolveRuntimeAdapterCapability,
   type RuntimeAdapterCapabilityOptions,
   type RuntimeAdapterCapabilityRecord,
@@ -212,6 +217,8 @@ export interface WorkspaceRuntimeCapability {
     RuntimeAdapterCapabilityRecord,
     'adapterVersion' | 'os' | 'configDigest' | 'verifiedAt' | 'result'
   >
+  /** Host-verified capability passport derived from the admitted HC-16 record. */
+  capabilityPassport?: AgentCapabilitySnapshot
 }
 
 /**
@@ -227,11 +234,23 @@ export function workspaceRuntimeCapability(
   options: RuntimeAdapterCapabilityOptions = {}
 ): WorkspaceRuntimeCapability {
   const resolution = resolveRuntimeAdapterCapability(runtimeId, options)
+  // REL-03: 能力护照消费——受控工作区准入以宿主验证记录映射出的能力护照为准
+  // （tools.workspace 必须为 verified），不再直接信旧布尔字段或驱动自报。
+  const passport =
+    resolution.verified && resolution.record
+      ? agentCapabilitySnapshotFromAdapterRecord(resolution.record)
+      : null
+  const supportsWorkspace =
+    resolution.supportsWorkspace && isAgentCapabilityVerified(passport, 'tools.workspace')
+  const reason =
+    !supportsWorkspace && !resolution.reason
+      ? '能力护照未验证 tools.workspace，按未验证处理并拒绝受控工作区'
+      : resolution.reason
   return {
-    supportsWorkspace: resolution.supportsWorkspace,
+    supportsWorkspace,
     nativeToolIsolation: resolution.nativeToolIsolation,
     status: resolution.status,
-    ...(resolution.reason ? { reason: resolution.reason } : {}),
+    ...(reason ? { reason } : {}),
     ...(resolution.record
       ? {
           verification: {
@@ -242,7 +261,8 @@ export function workspaceRuntimeCapability(
             result: resolution.record.result
           }
         }
-      : {})
+      : {}),
+    ...(passport ? { capabilityPassport: passport } : {})
   }
 }
 

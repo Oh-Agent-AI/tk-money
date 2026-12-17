@@ -51,6 +51,19 @@ import {
   normalizeManualSessionTitle
 } from './prompt-context'
 import { createAbortError } from '../runtime/run-controller'
+import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
+import {
+  decideExecutionAuthorization,
+  type ExecutionAuthorizationDecision
+} from '../../shared/execution-authorization'
+import {
+  buildSessionExecutionAuthorization,
+  driverPermissionActionRequest,
+  recordExecutionAuthorizationAudit,
+  selectAllowOptionId,
+  sessionAuthorizationActiveReason
+} from '../guardrails/execution-authorization-context'
+import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from './session-capabilities'
 import { DshSessionManager } from './session-manager'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
 
@@ -274,6 +287,10 @@ export class AgentSessionService {
   private readonly pendingExcerpt = new Set<string>()
   /** sessionId → 驱动启动时报告的模型；send 返回值里 modelUsed 的来源 */
   private readonly models = new Map<string, string | null>()
+  /** REL-03: sessionId → 宿主合成的有效能力护照（驱动声明 + 宿主 HC-16 证据） */
+  private readonly capabilityPassports = new Map<string, AgentCapabilitySnapshot | null>()
+  /** REL-03: sessionId → 本次驱动进程实际绑定的宿主工作目录 */
+  private readonly sessionWorkspaces = new Map<string, string>()
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -402,6 +419,11 @@ export class AgentSessionService {
 
   listEvents(sessionId: string, afterSeq = 0): AgentSessionEvent[] {
     return this.store.listAgentSessionEvents(sessionId, afterSeq)
+  }
+
+  /** REL-03: 宿主合成的有效能力护照（驱动声明 + 宿主 HC-16 证据）；无声明时为 null */
+  getEffectiveCapabilityPassport(sessionId: string): AgentCapabilitySnapshot | null {
+    return this.capabilityPassports.get(sessionId) ?? null
   }
 
   /** 打开（或复用）一个项目/角色/界面的会话；有 nativeSessionId 时优先 resume。 */
@@ -989,7 +1011,10 @@ export class AgentSessionService {
     turn.state = 'running'
     turn.startedAt = this.now()
     turn.phase = options.phase ?? null
-    turn.cancellable = this.resolveStopCapabilities(session).rootTurnCancelScope === 'root_turn'
+    turn.cancellable = sessionSupportsTurnCancel(
+      session.supportsTurnCancel === true,
+      this.capabilityPassports.get(sessionId) ?? session.capabilityPassport ?? null
+    )
     this.turns.set(sessionId, turn)
     let promptText = text
     // 只有面板会话在新原生会话首条消息前加指路行与（续接失败时的）历史摘录；管家会话不掺东西
@@ -1250,17 +1275,52 @@ export class AgentSessionService {
     const key = `${sessionId}:${String(requestId)}`
     const resolve = this.permissionResolvers.get(key)
     if (!resolve) return false
+    // REL-03: 批准前用同一授权入口复核授权仍有效（运行结束/取消/scope 关闭/租约过期则拒绝）
+    if (optionId) {
+      const record = this.store.getAgentSession(sessionId) ?? this.sessionsById.get(sessionId) ?? null
+      if (record) {
+        const activeTurn = this.turns.get(sessionId)
+        const check = sessionAuthorizationActiveReason(this.store, record, {
+          ...(activeTurn?.runId ? { runId: activeTurn.runId } : {}),
+          capabilityPassport: this.capabilityPassports.get(sessionId) ?? null,
+          workspaceRoot: this.sessionWorkspaces.get(sessionId) ?? null
+        })
+        if (!check.granted) {
+          this.permissionResolvers.delete(key)
+          this.recordEvent(sessionId, 'permission-answer', { requestId, optionId: null })
+          recordExecutionAuthorizationAudit(this.store, {
+            actor: 'agent_session',
+            context: null,
+            request: { kind: 'driver_permission', action: 'answer_permission' },
+            decision: check.decision ?? {
+              decision: 'deny',
+              allowed: false,
+              requiresApproval: false,
+              code: 'revoked',
+              reason: check.reason ?? '授权已失效，不能批准' 
+            },
+            sessionId,
+            requestId
+          })
+          resolve(null)
+          return true
+        }
+      }
+    }
     this.permissionResolvers.delete(key)
     this.recordEvent(sessionId, 'permission-answer', { requestId, optionId })
     resolve(optionId)
     return true
   }
 
-  /** 解析驱动的停止能力：消费 capabilityPassport，不把驱动自报当成 verified */
-  private resolveStopCapabilities(session: AgentSessionHandle): AgentStopCapabilities {
+  /** 解析驱动的停止能力：消费 REL-03 宿主有效护照（缺失时回退到句柄声明），不把驱动自报当成 verified */
+  private resolveStopCapabilities(
+    session: AgentSessionHandle,
+    passport: AgentCapabilitySnapshot | null = session.capabilityPassport ?? null
+  ): AgentStopCapabilities {
     const legacyTurnCancel = session.supportsTurnCancel === true
-    const cancelTurn = resolveAgentCapability(session.capabilityPassport, 'cancel.turn')
-    const cancelDescendants = resolveAgentCapability(session.capabilityPassport, 'cancel.descendants')
+    const cancelTurn = resolveAgentCapability(passport, 'cancel.turn')
+    const cancelDescendants = resolveAgentCapability(passport, 'cancel.descendants')
     return {
       legacyTurnCancel,
       cancelTurn: {
@@ -1284,7 +1344,9 @@ export class AgentSessionService {
   /** 查询会话当前驱动的停止能力（没有常驻句柄返回 null） */
   getStopCapabilities(sessionId: string): AgentStopCapabilities | null {
     const handle = this.manager.get(sessionId)
-    return handle ? this.resolveStopCapabilities(handle) : null
+    return handle
+      ? this.resolveStopCapabilities(handle, this.capabilityPassports.get(sessionId) ?? handle.capabilityPassport ?? null)
+      : null
   }
 
   /** 等待句柄关闭确认；优先驱动自己的退出确认，缺省退回 waitForExit + isClosed */
@@ -1383,6 +1445,8 @@ export class AgentSessionService {
     this.flushBuffered('text', sessionId)
     this.turns.delete(sessionId)
     this.models.delete(sessionId)
+    this.capabilityPassports.delete(sessionId)
+    this.sessionWorkspaces.delete(sessionId)
     this.sessionsById.delete(sessionId)
     this.pendingGuide.delete(sessionId)
     this.pendingExcerpt.delete(sessionId)
@@ -1546,7 +1610,9 @@ export class AgentSessionService {
     }
     this.denyPendingPermissions(sessionId)
     const handle = this.manager.get(sessionId)
-    const capabilities = handle ? this.resolveStopCapabilities(handle) : undefined
+    const capabilities = handle
+      ? this.resolveStopCapabilities(handle, this.capabilityPassports.get(sessionId) ?? handle.capabilityPassport ?? null)
+      : undefined
     let stop: AgentStopResult
     if (capabilities?.descendantsStopAvailable && activeForRun && activeForRun.cancellable) {
       // 宿主已验证 cancel.descendants：取消根回合会同时释放后代
@@ -1695,11 +1761,10 @@ export class AgentSessionService {
       }
 
       const onEvent = (event: AgentDriverEvent): void => this.handleSessionEvent(current.id, event)
-      // 只有 interactive 的 panel 会话保持人工审批；bot 与 task_run 不传 onPermission（权限请求按取消处理）
-      const onPermission =
-        current.purpose === 'interactive' && current.surface !== 'bot'
-          ? (request: DshPermissionRequest) => this.handlePermission(current.id, request)
-          : undefined
+      // REL-03: 所有 purpose/surface（panel/bot/task_run）统一走同一授权裁决入口，
+      // 是否放行由宿主绑定的执行上下文与 Grant 决定，不再按 surface/purpose 分叉
+      const onPermission = (request: DshPermissionRequest) =>
+        this.handleSessionPermission(current.id, request)
 
       let session: AgentSessionHandle
       if (isSessionDriverRuntime(current.runtimeId)) {
@@ -1731,6 +1796,21 @@ export class AgentSessionService {
         })
       }
       try {
+        const resolvedPassport = resolveSessionCapabilityPassport(
+          this.store,
+          current.runtimeId,
+          session.capabilityPassport
+        )
+        if (resolvedPassport.runtimeMismatch) {
+          try {
+            session.close()
+          } catch {
+            // ignore close failure before start
+          }
+          throw new Error(resolvedPassport.runtimeMismatch)
+        }
+        this.capabilityPassports.set(current.id, resolvedPassport.passport)
+        this.sessionWorkspaces.set(current.id, workDir)
         const started = await session.start()
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
         // 驱动启动时报告的模型记下来，作为 send 返回值里 modelUsed 的来源
@@ -1758,6 +1838,7 @@ export class AgentSessionService {
         }
         return session
       } catch (error) {
+        this.capabilityPassports.delete(current.id)
         this.recordEvent(current.id, 'error', {
           message: error instanceof Error ? error.message : String(error)
         })
@@ -1997,6 +2078,112 @@ export class AgentSessionService {
     buffer.pending = ''
     // seq 由 appendAgentSessionEvent 在事务里按会话递增；这里都是同步写，顺序不会乱
     this.store.appendAgentSessionEvent(sessionId, kind, { text })
+  }
+
+  /**
+   * REL-03: 统一权限裁决入口。宿主绑定上下文/Grant → 唯一裁决函数：
+   * - allow：选驱动提供的允许项并记录 permission-answer；
+   * - deny：立即拒绝并记录审计；
+   * - needs_approval：落到既有 handlePermission 人工审批入口（等待 answerPermission）。
+   */
+  private handleSessionPermission(
+    sessionId: string,
+    request: DshPermissionRequest
+  ): Promise<{ decision: 'allow'; optionId: string } | null> {
+    const record = this.store.getAgentSession(sessionId) ?? this.sessionsById.get(sessionId) ?? null
+    if (!record) {
+      const decision: ExecutionAuthorizationDecision = {
+        decision: 'deny',
+        allowed: false,
+        requiresApproval: false,
+        code: 'context_invalid',
+        reason: '会话记录不存在，无法建立宿主绑定的执行上下文'
+      }
+      this.recordEvent(sessionId, 'permission', request)
+      this.recordEvent(sessionId, 'permission-answer', { requestId: request.requestId, optionId: null })
+      recordExecutionAuthorizationAudit(this.store, {
+        actor: 'agent_session',
+        context: null,
+        request: { kind: 'driver_permission', action: 'unknown' },
+        decision,
+        sessionId,
+        requestId: request.requestId
+      })
+      return Promise.resolve(null)
+    }
+    const activeTurn = this.turns.get(sessionId)
+    const passport = this.capabilityPassports.get(sessionId) ?? null
+    const bundle = buildSessionExecutionAuthorization(this.store, record, {
+      ...(activeTurn?.runId ? { runId: activeTurn.runId } : {}),
+      capabilityPassport: passport,
+      workspaceRoot: this.sessionWorkspaces.get(sessionId) ?? null
+    })
+    const actionRequest = driverPermissionActionRequest(request)
+    const decision = decideExecutionAuthorization({
+      context: bundle.context,
+      grant: bundle.grant,
+      request: actionRequest,
+      capabilityPassport: passport
+    })
+    if (decision.decision === 'needs_approval') {
+      recordExecutionAuthorizationAudit(this.store, {
+        actor: 'agent_session',
+        context: bundle.context,
+        request: actionRequest,
+        decision,
+        grant: bundle.grant,
+        sessionId,
+        requestId: request.requestId
+      })
+      return this.handlePermission(sessionId, request)
+    }
+    this.recordEvent(sessionId, 'permission', request)
+    if (decision.decision === 'allow') {
+      const optionId = selectAllowOptionId(request.options)
+      if (optionId !== null) {
+        this.recordEvent(sessionId, 'permission-answer', { requestId: request.requestId, optionId })
+        recordExecutionAuthorizationAudit(this.store, {
+          actor: 'agent_session',
+          context: bundle.context,
+          request: actionRequest,
+          decision,
+          grant: bundle.grant,
+          sessionId,
+          requestId: request.requestId
+        })
+        return Promise.resolve({ decision: 'allow', optionId })
+      }
+      const denied: ExecutionAuthorizationDecision = {
+        decision: 'deny',
+        allowed: false,
+        requiresApproval: false,
+        code: 'forbidden',
+        reason: '驱动权限请求未提供可用的允许选项，不能自动批准',
+        ...(decision.grantRef ? { grantRef: decision.grantRef } : {})
+      }
+      this.recordEvent(sessionId, 'permission-answer', { requestId: request.requestId, optionId: null })
+      recordExecutionAuthorizationAudit(this.store, {
+        actor: 'agent_session',
+        context: bundle.context,
+        request: actionRequest,
+        decision: denied,
+        grant: bundle.grant,
+        sessionId,
+        requestId: request.requestId
+      })
+      return Promise.resolve(null)
+    }
+    this.recordEvent(sessionId, 'permission-answer', { requestId: request.requestId, optionId: null })
+    recordExecutionAuthorizationAudit(this.store, {
+      actor: 'agent_session',
+      context: bundle.context,
+      request: actionRequest,
+      decision,
+      grant: bundle.grant,
+      sessionId,
+      requestId: request.requestId
+    })
+    return Promise.resolve(null)
   }
 
   private handlePermission(

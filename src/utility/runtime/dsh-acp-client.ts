@@ -28,6 +28,7 @@ import {
   createStopUnknownError,
   type AgentStopResult
 } from '../agent-session/stop-result'
+import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
 import { createAbortError, killProcessTree } from './run-controller'
 
 /**
@@ -455,11 +456,13 @@ function readPermissionRequest(
   }
   const toolCallId =
     toolCall && typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : undefined
+  const binding = driverPermissionBindingFromAcpToolCall(toolCall)
   return {
     requestId,
     sessionId,
     title,
     ...(toolCallId ? { toolCallId } : {}),
+    ...(binding ? { binding } : {}),
     options
   }
 }

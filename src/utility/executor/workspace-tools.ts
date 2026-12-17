@@ -28,9 +28,9 @@ import {
   workspaceRuntimeCapability
 } from '../../shared/execution'
 import type { RuntimeAdapterObservation } from '../../shared/runtime-adapter-capability'
+import { workspaceAuthorizationDecision } from '../../shared/execution-authorization'
 import {
   workspaceOperationsForContract,
-  workspaceTaskAuthorizationDenial,
   type WorkspaceTaskAuthorization,
   type WorkspaceTaskOperation
 } from '../../shared/workspace-task-authorization'
@@ -750,16 +750,16 @@ export function executeWorkspaceTool(
   ctx: WorkspaceToolContext
 ): WorkspaceToolResult {
   if (ctx.authorization) {
-    const operationDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+    const operationDecision = workspaceAuthorizationDecision(ctx.authorization, {
       projectId: ctx.projectId ?? ctx.authorization.projectId,
       taskId: ctx.taskId ?? ctx.authorization.taskId,
       runId: ctx.runId ?? ctx.authorization.runId,
       toolId: tool.id
     })
-    if (operationDenial) {
+    if (!operationDecision.allowed) {
       throw new WorkspaceToolViolationError(
         'WORKSPACE_TOOL_NOT_AUTHORIZED',
-        `任务授权拒绝工具 ${tool.id}：${operationDenial}`
+        `任务授权拒绝工具 ${tool.id}：${operationDecision.reason}`
       )
     }
     const resolvedRoot = resolve(ctx.authorization.workspaceRoot)
@@ -807,17 +807,17 @@ export function executeWorkspaceTool(
         if (formatError) {
           throw new WorkspaceToolRecoverableError('INVALID_OUTPUT_KEY', formatError, { key })
         }
-        const keyDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+        const keyDecision = workspaceAuthorizationDecision(ctx.authorization, {
           projectId: ctx.projectId ?? ctx.authorization.projectId,
           taskId: ctx.taskId ?? ctx.authorization.taskId,
           runId: ctx.runId ?? ctx.authorization.runId,
           toolId: tool.id,
           outputKey: key
         })
-        if (keyDenial) {
+        if (!keyDecision.allowed) {
           throw new WorkspaceToolRecoverableError(
             'UNKNOWN_OUTPUT_KEY',
-            `交付键「${key}」未在当前任务授权中声明：${keyDenial}`,
+            `交付键「${key}」未在当前任务授权中声明：${keyDecision.reason}`,
             { key }
           )
         }
@@ -825,17 +825,17 @@ export function executeWorkspaceTool(
     }
     if (tool.id === 'agent_read_input' && artifactId !== undefined) {
       assertSafeArtifactId(artifactId)
-      const artifactDenial = workspaceTaskAuthorizationDenial(ctx.authorization, {
+      const artifactDecision = workspaceAuthorizationDecision(ctx.authorization, {
         projectId: ctx.projectId ?? ctx.authorization.projectId,
         taskId: ctx.taskId ?? ctx.authorization.taskId,
         runId: ctx.runId ?? ctx.authorization.runId,
         toolId: tool.id,
         artifactId
       })
-      if (artifactDenial) {
+      if (!artifactDecision.allowed) {
         throw new WorkspaceToolRecoverableError(
           INPUT_ERROR_CODES.notAccepted,
-          `输入产物 ${artifactId} 未在当前任务授权中声明：${artifactDenial}`,
+          `输入产物 ${artifactId} 未在当前任务授权中声明：${artifactDecision.reason}`,
           { artifactId }
         )
       }

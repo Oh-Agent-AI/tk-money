@@ -11,9 +11,9 @@ import {
   readExecutionLimits,
   workspaceRuntimeGapReason
 } from '../../shared/execution'
+import { workspaceAuthorizationDecision } from '../../shared/execution-authorization'
 import {
   authorizeWorkspaceTask,
-  workspaceTaskAuthorizationDenial,
   type WorkspaceTaskAuthorization
 } from '../../shared/workspace-task-authorization'
 import type { AdeStore } from '../db/store'
@@ -709,16 +709,16 @@ export async function runWorkspaceAgent(input: {
             `当前任务授权未包含工具 ${toolId}（角色 ${task.agentRole} 仅作审计标签）`
           )
         }
-        const authorizationDenial = workspaceTaskAuthorizationDenial(authorization, {
+        const authorizationDecision = workspaceAuthorizationDecision(authorization, {
           projectId: task.projectId,
           taskId: task.id,
           runId,
           toolId
         })
-        if (authorizationDenial) {
+        if (!authorizationDecision.allowed) {
           throw new WorkspaceToolViolationError(
             'WORKSPACE_TOOL_NOT_AUTHORIZED',
-            `任务级授权拒绝工具 ${toolId}：${authorizationDenial}`
+            `任务级授权拒绝工具 ${toolId}：${authorizationDecision.reason}`
           )
         }
         const decision = guardrails.check({
@@ -1159,16 +1159,16 @@ export async function runWorkspaceAgent(input: {
               `当前任务授权未包含工具 ${toolId}（角色 ${task.agentRole} 仅作审计标签）`
             )
           }
-          const authorizationDenial = workspaceTaskAuthorizationDenial(authorization, {
+          const authorizationDecision = workspaceAuthorizationDecision(authorization, {
             projectId: task.projectId,
             taskId: task.id,
             runId,
             toolId
           })
-          if (authorizationDenial) {
+          if (!authorizationDecision.allowed) {
             throw new WorkspaceToolViolationError(
               'WORKSPACE_TOOL_NOT_AUTHORIZED',
-              `任务级授权拒绝工具 ${toolId}：${authorizationDenial}`
+              `任务级授权拒绝工具 ${toolId}：${authorizationDecision.reason}`
             )
           }
           const decision = guardrails.check({

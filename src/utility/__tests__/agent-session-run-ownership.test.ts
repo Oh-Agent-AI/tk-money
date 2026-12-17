@@ -226,9 +226,10 @@ describe('Run ↔ Session explicit ownership', () => {
     expect(fx.service.getRunSession(run.id)?.id).toBe(session.id)
     expect(fx.service.getRunSession('run_missing')).toBeNull()
 
-    // task_run 会话默认没有交互式人工审批回调（fail-closed：权限请求按取消处理）
+    // REL-03: task_run 会话与 panel 会话共用同一权限裁决入口；是否放行由
+    // 宿主绑定的 Run/Task 授权与 Grant 决定，不再按 purpose 直接缺省取消
     const taskRunDriver = fx.drivers[fx.drivers.length - 1]
-    expect(taskRunDriver.driverOptions.onPermission).toBeUndefined()
+    expect(taskRunDriver.driverOptions.onPermission).toBeTypeOf('function')
     expect(fx.drivers[0].driverOptions.onPermission).toBeTypeOf('function')
 
     // 面板 open() 仍然复用自己那条 interactive 会话，不会复用 task_run 会话

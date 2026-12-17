@@ -5,6 +5,8 @@
  * 其余成员和落库的事件类型一一对应。
  */
 
+import type { DriverPermissionActionBinding } from '../../shared/execution-authorization'
+
 export interface DshPermissionOption {
   optionId: string
   name: string
@@ -17,6 +19,8 @@ export interface DshPermissionRequest {
   title: string
   toolCallId?: string
   options: DshPermissionOption[]
+  /** REL-03: 结构化动作/资源绑定（由协议字段映射；标题不参与授权） */
+  binding?: DriverPermissionActionBinding
 }
 
 export type DshPermissionDecision =
