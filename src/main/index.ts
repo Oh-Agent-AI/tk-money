@@ -801,6 +801,15 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
       }
       return { released }
     }
+    case BROWSER_MAIN_RPC_METHODS.CLOSE_CONTEXT: {
+      const result = harness.closeContextForScope(
+        String(rec.projectId ?? ''),
+        String(rec.contextScopeId ?? ''),
+        typeof rec.reason === 'string' && rec.reason ? rec.reason : 'host_close_context'
+      )
+      for (const grantId of result.revokedGrantIds) await releaseBrowserPageLeasesForGrant(grantId)
+      return result
+    }
     case BROWSER_MAIN_RPC_METHODS.TOOL: {
       const toolName = String(rec.tool ?? '')
       const args = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : {}

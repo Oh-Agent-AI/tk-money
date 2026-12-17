@@ -345,7 +345,7 @@ V1 只解决“同一协作范围内的 Tab 可在 Worker 间交接控制权”�
 - `BrowserLease`、Snapshot、语义快照、Navigation/Screenshot/Action Receipt 已增补 `contextId/tabId/workerId`（`workerId` 由宿主传入；无协作时回退为 `run:<runId>`）。
 - 新增 `contextScopeId` / `workerId` 宿主 Grant 字段：同一 `contextScopeId`（由 WorkerScope 的 `work_order:<orderId>` 派生）的多个 Grant 共享一个 Context；一个 Grant 撤销只移除自己的 Lease/授权，其他 Grant 仍可继续使用 Tab。独立 Run 不提供 scope 时仍按 Grant 隔离。
 - `browser_list_tabs`、`browser_attach`、`browser_release` 已进入共享工具契约、ToolSpec、Workspace 授权、Bridge grantId 注入和 Main RPC；`browser_wait` 的风险级已调整为 `read`。
-- 新增跨 Grant 共享 Context、Worker B 在 Worker A release 后 attach 的测试；当前相关 10 个测试文件 **86/86 通过**，`typecheck`、`build` 与真实 Electron Spike 通过。
+- 新增跨 Grant 共享 Context、Worker B 在 Worker A release 后 attach 的测试；当前相关 10 个测试文件 **87/87 通过**，`typecheck`、`build` 与真实 Electron Spike 通过。
 - 已接入 `collab_resource_leases.browser_page`：新增 Utility 内部 IPC（claim/assert/release），Main 在 `open` 成功后为 `browser-tab:<tabId>` 领取资源 Lease，在 `attach` 前先 claim、失败释放，后续每个带协作 scope 的页面工具调用前 assert/续期，release/close/revoke 释放。Utility claim 校验 WorkerScope active、`workerId` 一致及 `contextScopeId === work_order:<orderId>`；Main 保存 1:1 的 browserLeaseId → resourceLeaseId/leaseToken/fence 映射。
 - 新增 `browser_page` 持久层回归：同 key 唯一持有者、冲突返回 holder、release 后接管 fence +1、`closeWorkerScope` 自动释放。
 - 同一 Tab 的串行队列已扩展到 `navigate` 与 `snapshot`/`screenshot`（原先只有 click/fill/wait）；新增用例验证 snapshot 会等待同 Tab 的在途导航完成而不是读取半导航页面。
@@ -361,10 +361,13 @@ V1 只解决“同一协作范围内的 Tab 可在 Worker 间交接控制权”�
 - Main 创建协作 Grant 前新增 `BROWSER_WORKER_SCOPE_VERIFY` Utility 权威校验：要求 scopeId/workerId/contextScopeId 齐全且 WorkerScope active、project/task/run/order 均匹配，同时返回由该 WorkOrder 当前已确认基线任务契约计算的 allowedOrigins 并集。
 - 共享 Context 的 `allowedOrigins` 固定为宿主传入的 WorkOrder 级策略：Grant 只能取子集；新 Grant 的策略不一致会被拒绝；Grant 撤销不缩小 Context 上限。缺少该策略的协作 Grant 拒绝签发。
 - 新增真实 Electron UtilityProcess 边界 Spike（`scripts/run-browser-utility-boundary-spike.mjs`）：通过 fork 的 `out/main/utility.js` 实测 WorkerScope 身份校验、WorkOrder 来源并集、claim/assert/release、busy、fence+1 接管与旧 token 失效。
+- 新增宿主专用 `browser.harness.closeContext` RPC / `closeContextForScope`：可显式关闭指定 project + contextScopeId 的整个 Context，撤销该范围全部 Grant、释放对应 browser_page 资源租约并销毁全部 Tab；用于来源策略变化后的重建。Utility 客户端已提供 `closeBrowserContext`。
+- 新增 `idleContextTtlMs`（默认 30 分钟）：在无任何 active Lease 的 Context 上按最后活动时间回收，销毁 Tab/Context；下次同 Grant 的 open 可按当前固定策略重建 Context。有 active Lease 的 Context 不会被回收。
+- 真实 Electron 浏览器 Spike 的并行 Tab 场景提升到默认上限 4 个：四个 Tab 同时导航、各自取得独立 tabId 的导航回执与四个不同 pageRevision、分别核对 page/next 内容；关闭一个后保留其余三个。
 
 尚未完成（下一迭代优先项）：
 
-1. WorkOrder 来源策略在 Context 创建后变化（例如新增任务契约）会以 `BROWSER_CONTEXT_POLICY_MISMATCH` 拒绝新 Grant，目前没有公开的 `closeContext(scopeId)` 来显式重建；需要整 Context 结束后再建。
-2. Grant 到期后的空闲 Tab 依赖下一次 open/list 的 sweep，没有独立定时清理器；Context 级 TTL 仍未实现。
+1. 来源策略在 Context 创建后变化会以 `BROWSER_CONTEXT_POLICY_MISMATCH` 拒绝新 Grant；现已提供宿主 RPC `closeContext` 重建，但尚未自动挂到 WorkOrder 终态/UI 操作上，也没有前台可见按钮。
+2. Tab 与 Context 的空闲回收依赖下一次 open/list 的 sweep，没有独立定时清理器；Context TTL 的默认值尚需产品侧确认。
 3. 尚未在真实 Electron 并发中验证「旧 Worker 的延迟 CDP 动作在接管后被拒」；已有 release 期间取消导航/快照作废的单测和每 Tab 串行队列，但已派发到页面的动作无法撤回。
-4. 真实 Electron Spike 已覆盖 2 个并行 Tab、UtilityProcess 资源边界与跨 Grant 接管；更多 Tab 的高并发压力和前台 UI 接入尚未验证。
+4. 真实 Electron Spike 已覆盖 4 个并行 Tab、UtilityProcess 资源边界与跨 Grant 接管；前台 UI 接入尚未验证。

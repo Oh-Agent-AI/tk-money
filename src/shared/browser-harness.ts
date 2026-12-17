@@ -307,7 +307,8 @@ export const BROWSER_MAIN_RPC_METHODS = {
   REVOKE_GRANT: 'browser.harness.revokeGrant',
   TOOL: 'browser.harness.tool',
   LIST_GRANTS: 'browser.harness.listGrants',
-  WORKER_ENDED: 'browser.harness.workerEnded'
+  WORKER_ENDED: 'browser.harness.workerEnded',
+  CLOSE_CONTEXT: 'browser.harness.closeContext'
 } as const
 
 export interface CreateBrowserGrantRequest {

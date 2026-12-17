@@ -336,7 +336,7 @@ async function main(): Promise<void> {
       workerBClick: clickB.status
     }
 
-    // RFC V0.3: two independently navigated, snapshotted Tabs in one Context.
+    // RFC V0.3: four independently navigated, snapshotted Tabs in one Context.
     const parallelGrant = harness.createResearchGrant({
       projectId: 'spike-project', taskId: 'spike-parallel-task', runId: 'spike-parallel-run',
       workerId: 'spike-parallel-worker', contextScopeId: 'work_order:spike-parallel',
@@ -345,29 +345,41 @@ async function main(): Promise<void> {
     })
     const tabOne = await harness.open(parallelGrant.id)
     const tabTwo = await harness.open(parallelGrant.id)
-    assert(tabOne.tabId !== tabTwo.tabId && tabOne.contextId === tabTwo.contextId,
-      'two opens in one Context create distinct Tabs')
-    const [navOne, navTwo] = await Promise.all([
-      harness.navigate(tabOne.leaseId, `${origin}/page`),
-      harness.navigate(tabTwo.leaseId, `${origin}/next`)
-    ])
-    assert(navOne.status === 'loaded' && navTwo.status === 'loaded', 'two Tabs navigate in parallel')
-    const [snapOne, snapTwo] = await Promise.all([
-      harness.snapshot(tabOne.leaseId),
-      harness.snapshot(tabTwo.leaseId)
-    ])
-    assert(snapOne.pageRevision !== snapTwo.pageRevision, 'parallel Tabs keep independent page revisions')
-    assert(snapOne.semantic?.ariaTree.includes('Controlled browser test page') === true,
-      'Tab one snapshot contains only page one content')
-    assert(snapTwo.semantic?.ariaTree.includes('Arrived on next page') === true,
-      'Tab two snapshot contains only page two content')
+    const tabThree = await harness.open(parallelGrant.id)
+    const tabFour = await harness.open(parallelGrant.id)
+    const parallelLeases = [tabOne, tabTwo, tabThree, tabFour]
+    assert(new Set(parallelLeases.map((lease) => lease.tabId)).size === 4 &&
+      parallelLeases.every((lease) => lease.contextId === tabOne.contextId),
+      'four opens in one Context create four distinct Tabs')
+    const parallelUrls = [`${origin}/page`, `${origin}/next`, `${origin}/page`, `${origin}/next`]
+    const parallelNavigations = await Promise.all(
+      parallelLeases.map((lease, index) => harness.navigate(lease.leaseId, parallelUrls[index]))
+    )
+    assert(parallelNavigations.every((receipt) => receipt.status === 'loaded'),
+      'four Tabs navigate in parallel')
+    assert(new Set(parallelNavigations.map((receipt) => receipt.tabId)).size === 4,
+      'each parallel navigation receipt belongs to its own Tab')
+    const parallelSnapshots = await Promise.all(
+      parallelLeases.map((lease) => harness.snapshot(lease.leaseId))
+    )
+    assert(new Set(parallelSnapshots.map((snapshot) => snapshot.pageRevision)).size === 4,
+      'four parallel Tabs keep four independent page revisions')
+    assert(parallelSnapshots[0].semantic?.ariaTree.includes('Controlled browser test page') === true &&
+      parallelSnapshots[2].semantic?.ariaTree.includes('Controlled browser test page') === true,
+      'parallel page Tabs contain only page one content')
+    assert(parallelSnapshots[1].semantic?.ariaTree.includes('Arrived on next page') === true &&
+      parallelSnapshots[3].semantic?.ariaTree.includes('Arrived on next page') === true,
+      'parallel next Tabs contain only page two content')
     await harness.close(tabOne.leaseId)
     const remainingTabs = harness.listTabs(parallelGrant.id)
-    assert(remainingTabs.length === 1 && remainingTabs[0].tabId === tabTwo.tabId,
-      'closing one Tab leaves only the sibling Tab in the Context')
+    assert(remainingTabs.length === 3 && remainingTabs.every((tab) => tab.tabId !== tabOne.tabId) &&
+      remainingTabs.some((tab) => tab.tabId === tabTwo.tabId) &&
+      remainingTabs.some((tab) => tab.tabId === tabThree.tabId) &&
+      remainingTabs.some((tab) => tab.tabId === tabFour.tabId),
+      'closing one Tab leaves the other three sibling Tabs in the Context')
     report.multiTab = {
-      tabCountBeforeClose: 2,
-      independentRevisions: snapOne.pageRevision !== snapTwo.pageRevision,
+      tabCountBeforeClose: 4,
+      independentRevisions: new Set(parallelSnapshots.map((snapshot) => snapshot.pageRevision)).size === 4,
       pageOneMatched: true,
       pageTwoMatched: true,
       remainingAfterClose: remainingTabs.length

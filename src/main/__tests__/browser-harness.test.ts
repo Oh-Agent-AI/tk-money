@@ -177,13 +177,15 @@ function makeHarness(extra?: {
   now?: () => number
   maxTabsPerContext?: number
   idleTabTtlMs?: number
+  idleContextTtlMs?: number
 }) {
   return new BrowserHarness({
     dataDir,
     ...(extra?.now ? { now: extra.now } : {}),
     ...(extra?.allowPrivateOrigins ? { allowPrivateOrigins: true } : {}),
     ...(extra?.maxTabsPerContext ? { maxTabsPerContext: extra.maxTabsPerContext } : {}),
-    ...(extra?.idleTabTtlMs ? { idleTabTtlMs: extra.idleTabTtlMs } : {})
+    ...(extra?.idleTabTtlMs ? { idleTabTtlMs: extra.idleTabTtlMs } : {}),
+    ...(extra?.idleContextTtlMs ? { idleContextTtlMs: extra.idleContextTtlMs } : {})
   })
 }
 
@@ -578,6 +580,20 @@ describe('BrowserHarness navigation receipts and observation', () => {
       })).toThrowError(expect.objectContaining({ code: 'BROWSER_CONTEXT_POLICY_MISMATCH' }))
       expect(harness.getLease(leaseB.leaseId)?.state).toBe('active')
       expect(leaseB.workerId).toBe('policy-b')
+
+      const closed = harness.closeContextForScope('p', 'work_order_policy', 'policy_rebuild')
+      expect(closed).toMatchObject({ closed: true, closedTabs: 2 })
+      expect(closed.revokedGrantIds).toContain(workerB.id)
+      expect(harness.getLease(leaseB.leaseId)?.state).toBe('released')
+      expect(internal.contexts.has(workerA.sessionId)).toBe(false)
+      const replacement = harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_policy_rebuild', runId: 'run_policy_rebuild', workerId: 'policy-rebuilt',
+        contextScopeId: 'work_order_policy', allowedOrigins: ['https://example.com'],
+        contextAllowedOrigins: ['https://example.com']
+      })
+      const rebuiltLease = await harness.open(replacement.id)
+      expect(rebuiltLease.contextId).toBe(workerA.sessionId)
+      expect(internal.contexts.get(workerA.sessionId)?.allowedOrigins).toEqual(['https://example.com'])
     } finally {
       harness.dispose()
     }
@@ -738,6 +754,29 @@ describe('BrowserHarness navigation receipts and observation', () => {
       now += 5_000
       const withActive = harness.listTabs(grant.id)
       expect(withActive.some((tab) => tab.tabId === active.tabId && tab.hasActiveLease)).toBe(true)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('expires an idle Context after idleContextTtlMs and recreates it on the next open', async () => {
+    let now = Date.parse('2026-01-01T00:00:00.000Z')
+    const harness = makeHarness({ now: () => now, idleTabTtlMs: 60_000, idleContextTtlMs: 1_000 })
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      harness.release(lease.leaseId)
+      now += 1_500
+      expect(harness.listTabs(grant.id)).toEqual([])
+      const internal = harness as unknown as { contexts: Map<string, unknown> }
+      expect(internal.contexts.has(grant.sessionId)).toBe(false)
+
+      const reopened = await harness.open(grant.id)
+      expect(reopened.contextId).toBe(grant.sessionId)
+      expect(harness.listTabs(grant.id)).toHaveLength(1)
+      now += 1_500
+      expect(harness.listTabs(grant.id).some((tab) => tab.tabId === reopened.tabId && tab.hasActiveLease)).toBe(true)
+      expect(internal.contexts.has(grant.sessionId)).toBe(true)
     } finally {
       harness.dispose()
     }

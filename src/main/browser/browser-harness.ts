@@ -57,6 +57,7 @@ const MAX_FILL_VALUE_BYTES = 10_000
 const SEMANTIC_VIEWPORT = { width: 1280, height: 900 } as const
 const DEFAULT_MAX_TABS_PER_CONTEXT = 4
 const DEFAULT_IDLE_TAB_TTL_MS = 10 * 60_000
+const DEFAULT_IDLE_CONTEXT_TTL_MS = 30 * 60_000
 
 interface SemanticRefBinding extends SemanticElementDraft {
   revision: string
@@ -159,6 +160,7 @@ interface BrowserContextRecord {
   allowedOrigins: string[]
   tabIds: Set<string>
   grantIds: Set<string>
+  lastActivityAt: number
   destroyed: boolean
 }
 
@@ -184,6 +186,8 @@ export interface BrowserHarnessOptions {
   maxTabsPerContext?: number
   /** Close a Tab that has had no active Lease for this long. */
   idleTabTtlMs?: number
+  /** Close a whole idle Context (when no Tab has an active Lease) after this long. */
+  idleContextTtlMs?: number
 }
 
 function defaultId(prefix: string): string {
@@ -291,6 +295,7 @@ export class BrowserHarness {
   private readonly createSemanticHostWindow?: () => BrowserWindow
   private readonly maxTabsPerContext: number
   private readonly idleTabTtlMs: number
+  private readonly idleContextTtlMs: number
 
   private readonly grants = new Map<string, GrantRecord>()
   private readonly leases = new Map<string, LeaseRecord>()
@@ -315,6 +320,10 @@ export class BrowserHarness {
       Number.isFinite(options.idleTabTtlMs)
       ? Math.max(1, Math.floor(options.idleTabTtlMs))
       : DEFAULT_IDLE_TAB_TTL_MS
+    this.idleContextTtlMs = typeof options.idleContextTtlMs === 'number' &&
+      Number.isFinite(options.idleContextTtlMs)
+      ? Math.max(1, Math.floor(options.idleContextTtlMs))
+      : DEFAULT_IDLE_CONTEXT_TTL_MS
   }
 
   // -----------------------------------------------------------------------
@@ -414,7 +423,7 @@ export class BrowserHarness {
     // Collaboration-mode Grants share one deterministic Context id. Ordinary
     // research Grants without a host scope keep the legacy random sessionId.
     const sessionId = contextScopeId
-      ? `ctx_${sha256(`${projectId}\n${contextScopeId}`).slice(0, 20)}`
+      ? this.contextIdForScope(projectId, contextScopeId)
       : this.id('brs')
     if (contextScopeId && contextAllowedOrigins) {
       const existingContext = this.contexts.get(sessionId)
@@ -459,6 +468,50 @@ export class BrowserHarness {
     return this.publicGrant(grant)
   }
 
+  private contextIdForScope(projectId: string, contextScopeId: string): string {
+    return `ctx_${sha256(`${projectId}\n${contextScopeId}`).slice(0, 20)}`
+  }
+
+  /**
+   * Host-only escape hatch after a WorkOrder's origin policy changed (or the
+   * host otherwise wants to drop a collaboration Context). Closes every Tab
+   * and revokes every Grant scoped to this project/contextScopeId.
+   */
+  closeContextForScope(projectId: string, contextScopeId: string, reason = 'host_close_context'): {
+    contextId: string
+    closed: boolean
+    closedTabs: number
+    revokedGrantIds: string[]
+  } {
+    const cleanProjectId = String(projectId ?? '').trim()
+    const cleanScopeId = String(contextScopeId ?? '').trim()
+    if (!cleanProjectId || !cleanScopeId) {
+      return { contextId: '', closed: false, closedTabs: 0, revokedGrantIds: [] }
+    }
+    const contextId = this.contextIdForScope(cleanProjectId, cleanScopeId)
+    const context = this.contexts.get(contextId)
+    const revokedGrantIds: string[] = []
+    const revokedGrants = new Set<string>()
+    for (const grant of this.grants.values()) {
+      if (grant.projectId !== cleanProjectId || grant.contextScopeId !== cleanScopeId) continue
+      if (!grant.revokedAt) {
+        grant.revokedAt = iso(this.now())
+        grant.revokedReason = reason
+      }
+      revokedGrantIds.push(grant.id)
+      revokedGrants.add(grant.id)
+    }
+    const closedTabs = context?.tabIds.size ?? 0
+    if (context) this.destroyContext(context, reason)
+    for (const record of this.leases.values()) {
+      if (!revokedGrants.has(record.lease.grantId) || record.lease.state !== 'active') continue
+      record.lease.state = 'released'
+      record.releasedAt = iso(this.now())
+      record.releaseReason = reason
+    }
+    return { contextId, closed: Boolean(context), closedTabs, revokedGrantIds }
+  }
+
   revokeGrant(grantId: string, reason = 'grant_revoked'): { grantId: string; revoked: boolean; releasedLeases: number } {
     const grant = this.grants.get(grantId)
     if (!grant) return { grantId, revoked: false, releasedLeases: 0 }
@@ -490,6 +543,7 @@ export class BrowserHarness {
     if (context) {
       context.grantIds.delete(grantId)
       if (context.grantIds.size === 0) this.destroyContext(context, reason)
+      else context.lastActivityAt = this.now()
     }
     this.audit({ type: 'grant.revoked', grantId, reason, code: 'BROWSER_GRANT_REVOKED' })
     return { grantId, revoked: true, releasedLeases }
@@ -531,6 +585,7 @@ export class BrowserHarness {
   async open(grantId: string): Promise<BrowserLease> {
     const grant = this.requireGrant(grantId)
     this.assertCapability(grant, 'open')
+    this.sweepExpiredContexts()
     this.sweepIdleTabs()
     const record = this.ensureSession(grant)
     const lease: BrowserLease = {
@@ -553,6 +608,8 @@ export class BrowserHarness {
     }
     this.leases.set(lease.leaseId, { lease })
     record.activeLeases.add(lease.leaseId)
+    const openedContext = this.contexts.get(record.contextId)
+    if (openedContext) openedContext.lastActivityAt = this.now()
     this.audit({
       type: 'lease.opened',
       grantId: grant.id,
@@ -619,6 +676,8 @@ export class BrowserHarness {
       tab.controlEpoch += 1
       this.syncLeaseViews(tab)
     }
+    const releasedContext = this.contexts.get(lease.contextId)
+    if (releasedContext) releasedContext.lastActivityAt = this.now()
     this.audit({
       type: 'lease.released',
       grantId: lease.grantId,
@@ -747,6 +806,7 @@ export class BrowserHarness {
       currentTab.activeLeases.add(lease.leaseId)
       currentTab.workerId = workerId
       currentTab.lastLeaseReleasedAt = null
+      currentContext.lastActivityAt = this.now()
       this.invalidateSemantics(currentTab)
       currentTab.controlEpoch += 1
       lease.controlEpoch = currentTab.controlEpoch
@@ -779,6 +839,7 @@ export class BrowserHarness {
   }> {
     const grant = this.requireGrant(grantId)
     this.assertCapability(grant, 'observe')
+    this.sweepExpiredContexts()
     this.sweepIdleTabs()
     const context = this.contexts.get(grant.sessionId)
     if (!context) return []
@@ -897,6 +958,7 @@ export class BrowserHarness {
         allowedOrigins: [...scopeOrigins],
         tabIds: new Set(),
         grantIds: new Set([grant.id]),
+        lastActivityAt: this.now(),
         destroyed: false
       }
       this.contexts.set(context.contextId, context)
@@ -1067,6 +1129,7 @@ export class BrowserHarness {
     this.tabs.delete(record.tabId)
     const context = this.contexts.get(record.contextId)
     context?.tabIds.delete(record.tabId)
+    if (context && !context.destroyed) context.lastActivityAt = this.now()
     for (const leaseId of record.activeLeases) {
       const leaseRecord = this.leases.get(leaseId)
       if (leaseRecord && leaseRecord.lease.state === 'active') {
@@ -1542,6 +1605,20 @@ export class BrowserHarness {
       if (tab.lastLeaseReleasedAt !== null && tab.lastLeaseReleasedAt <= cutoff) {
         this.destroyTab(tab, 'tab_idle_timeout')
       }
+    }
+  }
+
+  private sweepExpiredContexts(): void {
+    const cutoff = this.now() - this.idleContextTtlMs
+    for (const context of [...this.contexts.values()]) {
+      if (context.destroyed) continue
+      const leased = [...context.tabIds].some((tabId) => {
+        const tab = this.tabs.get(tabId)
+        return tab !== undefined &&
+          [...tab.activeLeases].some((leaseId) => this.leases.get(leaseId)?.lease.state === 'active')
+      })
+      if (leased) continue
+      if (context.lastActivityAt <= cutoff) this.destroyContext(context, 'context_idle_timeout')
     }
   }
 
@@ -2226,6 +2303,7 @@ export class BrowserHarness {
     if (context) {
       context.grantIds.delete(grant.id)
       if (context.grantIds.size === 0) this.destroyContext(context, 'grant_expired')
+      else context.lastActivityAt = this.now()
     }
     this.audit({ type: 'grant.revoked', grantId: grant.id, reason: 'grant_expired' })
   }

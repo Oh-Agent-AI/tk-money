@@ -38,6 +38,15 @@ export async function revokeBrowserGrant(grantId: string, reason: string): Promi
   await rpc(BROWSER_MAIN_RPC_METHODS.REVOKE_GRANT, { grantId, reason })
 }
 
+/** Host-only: close the WorkOrder-scoped Context and revoke all its Grants. */
+export async function closeBrowserContext(input: {
+  projectId: string
+  contextScopeId: string
+  reason?: string
+}): Promise<{ contextId: string; closed: boolean; closedTabs: number; revokedGrantIds: string[] }> {
+  return rpc(BROWSER_MAIN_RPC_METHODS.CLOSE_CONTEXT, input)
+}
+
 export async function callBrowserTool(
   tool: BrowserToolName,
   args: Record<string, unknown>
