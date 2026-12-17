@@ -58,18 +58,28 @@ export interface BrowserWorkspaceBridge {
   grantId: string
   allowedOrigins: string[]
   allowedCapabilities: BrowserCapability[]
+  /** Host-verified WorkerScope id; injected into internal browser tool args only. */
+  workerScopeId?: string
   call: (tool: BrowserToolName, args: Record<string, unknown>) => Promise<BrowserToolEnvelope>
 }
 
 export function createBrowserWorkspaceBridge(
-  grant: Pick<BrowserGrant, 'id' | 'allowedOrigins' | 'allowedCapabilities'>
+  grant: Pick<BrowserGrant, 'id' | 'allowedOrigins' | 'allowedCapabilities'>,
+  workerScopeId?: string
 ): BrowserWorkspaceBridge {
   return {
     grantId: grant.id,
     allowedOrigins: [...grant.allowedOrigins],
     allowedCapabilities: [...grant.allowedCapabilities],
+    ...(workerScopeId ? { workerScopeId } : {}),
     call: (tool, args) =>
-      callBrowserTool(tool, tool === 'browser_open' ? { ...args, grantId: grant.id } : args)
+      callBrowserTool(tool, {
+        ...args,
+        ...(tool === 'browser_open' || tool === 'browser_attach' || tool === 'browser_list_tabs'
+          ? { grantId: grant.id }
+          : {}),
+        ...(workerScopeId ? { workerScopeId } : {})
+      })
   }
 }
 

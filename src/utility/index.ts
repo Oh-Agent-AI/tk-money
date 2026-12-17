@@ -87,6 +87,11 @@ import {
 import { createManualTask } from './coordinator/manual-task'
 import { getPlanPreviewState } from './db/plan-previews'
 import {
+  assertBrowserPageResourceLease,
+  claimBrowserPageResourceLease,
+  releaseBrowserPageResourceLease
+} from './db/browser-page-resource-lease'
+import {
   getWorkOrderDetailView,
   listWorkOrderOverviews,
   requireWorkOrderViewId
@@ -739,6 +744,32 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TASKS_LIST_RUNS:
         return store.listAgentRuns(resolveTaskIdParam(params))
+
+      case IPC_CHANNELS.BROWSER_PAGE_LEASE_CLAIM: {
+        const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+        return claimBrowserPageResourceLease(store, {
+          scopeId: String(rec.scopeId ?? '').trim(),
+          workerId: String(rec.workerId ?? '').trim(),
+          contextScopeId: String(rec.contextScopeId ?? '').trim(),
+          tabId: String(rec.tabId ?? '').trim()
+        })
+      }
+
+      case IPC_CHANNELS.BROWSER_PAGE_LEASE_ASSERT: {
+        const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+        return assertBrowserPageResourceLease(store, {
+          resourceLeaseId: String(rec.resourceLeaseId ?? '').trim(),
+          leaseToken: String(rec.leaseToken ?? '').trim()
+        })
+      }
+
+      case IPC_CHANNELS.BROWSER_PAGE_LEASE_RELEASE: {
+        const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>
+        return releaseBrowserPageResourceLease(store, {
+          resourceLeaseId: String(rec.resourceLeaseId ?? '').trim(),
+          leaseToken: String(rec.leaseToken ?? '').trim()
+        })
+      }
 
       case IPC_CHANNELS.EXECUTOR_CAPABILITIES:
         return getExecutorCapabilities()

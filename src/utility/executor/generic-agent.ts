@@ -379,6 +379,13 @@ export interface GenericAgentCheckpointResumeExecution {
 
 /** AA-08-X：执行入口已领取的 Worker scope / 资源租约守卫。 */
 export interface GenericAgentCollaborationGuard {
+  /** 宿主已校验的 WorkerScope 身份；仅用于宿主侧浏览器通信，不进入模型输入。 */
+  browserWorker?: {
+    scopeId: string
+    workerId: string
+    collaborationScopeId: string
+    orderId: string
+  }
   /** 每次模型调用 / 每个工作区动作之前：续租并核对输入版本。失败抛出即中止。 */
   beforeStep: () => void
   /** 登记交付前最后核对：租约仍由本 scope 持有、输入版本未漂移。 */
@@ -601,10 +608,17 @@ export async function executeGenericAgentTask(ctx: {
           runId: run.id,
           allowedOrigins: execution.browserResearch.allowedOrigins,
           allowedCapabilities,
-          ttlMs: 30 * 60_000
+          ttlMs: 30 * 60_000,
+          ...(ctx.collaborationGuard?.browserWorker
+            ? {
+                contextScopeId: `work_order:${ctx.collaborationGuard.browserWorker.collaborationScopeId}`,
+                workerId: ctx.collaborationGuard.browserWorker.workerId,
+                scopeId: ctx.collaborationGuard.browserWorker.scopeId
+              }
+            : {})
         })
         browserGrantId = grant.id
-        browser = createBrowserWorkspaceBridge(grant)
+        browser = createBrowserWorkspaceBridge(grant, ctx.collaborationGuard?.browserWorker?.scopeId)
         store.recordActivity({
           projectId: task.projectId,
           accountTrackId: task.accountTrackId,

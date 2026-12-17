@@ -371,6 +371,27 @@ describe('bounded actions and evidence', () => {
     expect(mockState.executeCalls).toHaveLength(1)
   })
 
+  it('release keeps the Tab; attach clears semantic refs and requires a fresh snapshot before another click', async () => {
+    const { grant, lease, snapshot } = await setup()
+    const oldRef = snapshot.semantic!.elements[0].ref
+    const released = harness.release(lease.leaseId)
+    expect(released).toMatchObject({ released: true, tabId: lease.tabId, contextId: lease.contextId })
+    expect(harness.listTabs(grant.id)).toHaveLength(1)
+    expect(harness.listTabs(grant.id)[0]).toMatchObject({ tabId: lease.tabId, hasActiveLease: false })
+    await expect(harness.click(lease.leaseId, oldRef, snapshot.pageRevision)).rejects.toMatchObject({ code: 'BROWSER_LEASE_RELEASED' })
+
+    const attached = await harness.attach(grant.id, lease.tabId)
+    expect(attached.tabId).toBe(lease.tabId)
+    await expect(harness.click(attached.leaseId, oldRef, snapshot.pageRevision)).rejects.toMatchObject({
+      code: 'BROWSER_SEMANTIC_SNAPSHOT_REQUIRED'
+    })
+    const refreshed = await harness.snapshot(attached.leaseId)
+    expect(refreshed.semantic?.elements.length).toBe(2)
+    const freshRef = refreshed.semantic!.elements[0].ref
+    const clicked = await harness.click(attached.leaseId, freshRef, refreshed.pageRevision)
+    expect(clicked.status).toBe('applied')
+  })
+
   it('sends waitFor with a bounded timeout and leaves the page revision unusable after success', async () => {
     const { lease, snapshot } = await setup()
     const ref = snapshot.semantic!.elements[0].ref

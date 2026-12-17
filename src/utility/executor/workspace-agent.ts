@@ -275,7 +275,10 @@ function buildToolPrompt(tools: ReturnType<typeof resolveWorkspaceTools>): strin
     browser_navigate: '{"leaseId":"<browser_open 返回的 leaseId>","url":"<授权 origin 内的 URL>"}',
     browser_snapshot: '{"leaseId":"<leaseId>","offset":0,"maxChars":8000}',
     browser_screenshot: '{"leaseId":"<leaseId>"}',
-    browser_close: '{"leaseId":"<leaseId>"}'
+    browser_close: '{"leaseId":"<leaseId>"}',
+    browser_list_tabs: '{}',
+    browser_attach: '{"tabId":"<browser_list_tabs 返回的 tabId>"}',
+    browser_release: '{"leaseId":"<leaseId>"}'
   }
   return tools.map((tool) =>
     `- ${tool.id}（${tool.risk}，单次上限 ${tool.maxBytes} 字节）：${tool.description} 输入示例：${examples[tool.id] ?? '{}'}`

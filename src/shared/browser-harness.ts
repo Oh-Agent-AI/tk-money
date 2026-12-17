@@ -43,6 +43,11 @@ export type BrowserNavigationStatus = 'loaded' | 'failed' | 'cancelled' | 'block
 export interface NavigationReceipt {
   requestId: string
   sessionId: string
+  contextId?: string
+  tabId?: string
+  workerId?: string
+  scopeId?: string
+  controlEpoch?: number
   leaseId?: string
   status: BrowserNavigationStatus
   requestedUrl: string
@@ -61,6 +66,15 @@ export interface BrowserGrant {
   taskId: string
   runId: string
   sessionId: string
+  /**
+   * Host-only collaboration scope key. When absent, `sessionId` is unique to
+   * this Grant; when present, Grants with the same key share a Context.
+   */
+  contextScopeId?: string
+  /** Host-derived Worker identity. Never accepted from model tool input. */
+  workerId?: string
+  /** Host WorkerScope id; present only for collaboration-mode Grants. */
+  scopeId?: string
   accountTrackId?: string
   allowedOrigins: string[]
   allowedCapabilities: BrowserCapability[]
@@ -72,6 +86,11 @@ export interface BrowserLease {
   leaseId: string
   grantId: string
   sessionId: string
+  contextId: string
+  tabId: string
+  workerId: string
+  scopeId?: string
+  controlEpoch?: number
   projectId: string
   taskId: string
   runId: string
@@ -96,6 +115,11 @@ export interface BrowserSnapshotHeading {
 export interface BrowserSnapshot {
   leaseId: string
   sessionId: string
+  contextId?: string
+  tabId?: string
+  workerId?: string
+  scopeId?: string
+  controlEpoch?: number
   pageRevision: string
   url: string
   title: string
@@ -127,6 +151,11 @@ export interface BrowserSemanticElement {
 
 /** Version-bound semantic observation of the main frame only (v0.1). */
 export interface BrowserSemanticSnapshot {
+  contextId?: string
+  tabId?: string
+  workerId?: string
+  scopeId?: string
+  controlEpoch?: number
   pageRevision: string
   url: string
   title: string
@@ -141,6 +170,11 @@ export interface BrowserScreenshotReceipt {
   screenshotId: string
   leaseId: string
   sessionId: string
+  contextId?: string
+  tabId?: string
+  workerId?: string
+  scopeId?: string
+  controlEpoch?: number
   pageRevision: string
   url: string
   capturedAt: string
@@ -188,6 +222,9 @@ export type BrowserToolName =
   | 'browser_click'
   | 'browser_fill'
   | 'browser_wait'
+  | 'browser_list_tabs'
+  | 'browser_attach'
+  | 'browser_release'
 
 export const BROWSER_TOOL_NAMES: readonly BrowserToolName[] = [
   'browser_open',
@@ -204,9 +241,16 @@ export const BROWSER_INTERACTION_TOOL_NAMES: readonly BrowserToolName[] = [
   'browser_wait'
 ]
 
+export const BROWSER_TAB_TOOL_NAMES: readonly BrowserToolName[] = [
+  'browser_list_tabs',
+  'browser_attach',
+  'browser_release'
+]
+
 export const BROWSER_ALL_TOOL_NAMES: readonly BrowserToolName[] = [
   ...BROWSER_TOOL_NAMES,
-  ...BROWSER_INTERACTION_TOOL_NAMES
+  ...BROWSER_INTERACTION_TOOL_NAMES,
+  ...BROWSER_TAB_TOOL_NAMES
 ]
 
 export type BrowserActionKind = 'click' | 'fill' | 'wait'
@@ -219,6 +263,11 @@ export interface BrowserActionResultReceipt {
   grantId: string
   leaseId: string
   sessionId: string
+  contextId?: string
+  tabId?: string
+  workerId?: string
+  scopeId?: string
+  controlEpoch?: number
   projectId: string
   taskId: string
   runId: string
@@ -255,7 +304,8 @@ export const BROWSER_MAIN_RPC_METHODS = {
   CREATE_GRANT: 'browser.harness.createGrant',
   REVOKE_GRANT: 'browser.harness.revokeGrant',
   TOOL: 'browser.harness.tool',
-  LIST_GRANTS: 'browser.harness.listGrants'
+  LIST_GRANTS: 'browser.harness.listGrants',
+  WORKER_ENDED: 'browser.harness.workerEnded'
 } as const
 
 export interface CreateBrowserGrantRequest {
@@ -266,6 +316,9 @@ export interface CreateBrowserGrantRequest {
   allowedCapabilities?: BrowserCapability[]
   ttlMs?: number
   accountTrackId?: string
+  contextScopeId?: string
+  workerId?: string
+  scopeId?: string
 }
 
 export interface BrowserHarnessRequest {

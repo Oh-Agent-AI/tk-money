@@ -55,6 +55,8 @@ const ACTION_NAVIGATION_WAIT_MS = 1_500
 const MAX_ACTION_REASON_CHARS = 500
 const MAX_FILL_VALUE_BYTES = 10_000
 const SEMANTIC_VIEWPORT = { width: 1280, height: 900 } as const
+const DEFAULT_MAX_TABS_PER_CONTEXT = 4
+const DEFAULT_IDLE_TAB_TTL_MS = 10 * 60_000
 
 interface SemanticRefBinding extends SemanticElementDraft {
   revision: string
@@ -81,6 +83,7 @@ export interface BrowserHarnessAuditEvent {
     | 'grant.created'
     | 'grant.revoked'
     | 'lease.opened'
+    | 'lease.attached'
     | 'lease.released'
     | 'navigation'
     | 'snapshot'
@@ -90,12 +93,15 @@ export interface BrowserHarnessAuditEvent {
   grantId?: string
   leaseId?: string
   sessionId?: string
+  tabId?: string
+  contextId?: string
+  workerId?: string
   taskId?: string
   runId?: string
   url?: string
   status?: string
   code?: string
-  pageRevision?: string
+  pageRevision?: string | null
   sha256?: string
   reason?: string
   operationId?: string
@@ -113,7 +119,11 @@ interface LeaseRecord {
   releaseReason?: string
 }
 
-interface ResearchSessionRecord {
+/** One WebContentsView and all state that belongs to that page only. */
+interface BrowserTabRecord {
+  tabId: string
+  contextId: string
+  workerId: string
   sessionId: string
   grantId: string
   partitionId: string
@@ -134,6 +144,21 @@ interface ResearchSessionRecord {
   actionAbort: AbortController | null
   actionTail: Promise<void>
   semanticHostWindow: BrowserWindow | null
+  controlEpoch: number
+  lastLeaseReleasedAt: number | null
+  destroyed: boolean
+}
+
+/** One Electron Session shared by tabs in the same in-memory context. */
+interface BrowserContextRecord {
+  contextId: string
+  grantId: string
+  partitionId: string
+  session: Session
+  policy: BrowserSessionPolicyHandle
+  allowedOrigins: string[]
+  tabIds: Set<string>
+  grantIds: Set<string>
   destroyed: boolean
 }
 
@@ -155,6 +180,10 @@ export interface BrowserHarnessOptions {
    * Never attach the research WebContentsView to the visible app window.
    */
   createSemanticHostWindow?: () => BrowserWindow
+  /** Maximum live Tabs (including leased Tabs) in one Context. */
+  maxTabsPerContext?: number
+  /** Close a Tab that has had no active Lease for this long. */
+  idleTabTtlMs?: number
 }
 
 function defaultId(prefix: string): string {
@@ -260,10 +289,13 @@ export class BrowserHarness {
   private readonly policyVersion: string
   private readonly allowPrivateOrigins: boolean
   private readonly createSemanticHostWindow?: () => BrowserWindow
+  private readonly maxTabsPerContext: number
+  private readonly idleTabTtlMs: number
 
   private readonly grants = new Map<string, GrantRecord>()
   private readonly leases = new Map<string, LeaseRecord>()
-  private readonly sessions = new Map<string, ResearchSessionRecord>()
+  private readonly contexts = new Map<string, BrowserContextRecord>()
+  private readonly tabs = new Map<string, BrowserTabRecord>()
   private readonly auditEvents: BrowserHarnessAuditEvent[] = []
 
   constructor(options: BrowserHarnessOptions) {
@@ -275,6 +307,14 @@ export class BrowserHarness {
     this.policyVersion = options.policyVersion ?? BROWSER_POLICY_VERSION
     this.allowPrivateOrigins = options.allowPrivateOrigins === true
     this.createSemanticHostWindow = options.createSemanticHostWindow
+    this.maxTabsPerContext = typeof options.maxTabsPerContext === 'number' &&
+      Number.isFinite(options.maxTabsPerContext)
+      ? Math.max(1, Math.floor(options.maxTabsPerContext))
+      : DEFAULT_MAX_TABS_PER_CONTEXT
+    this.idleTabTtlMs = typeof options.idleTabTtlMs === 'number' &&
+      Number.isFinite(options.idleTabTtlMs)
+      ? Math.max(1, Math.floor(options.idleTabTtlMs))
+      : DEFAULT_IDLE_TAB_TTL_MS
   }
 
   // -----------------------------------------------------------------------
@@ -336,7 +376,14 @@ export class BrowserHarness {
       )
     )
     const created = this.now()
-    const sessionId = this.id('brs')
+    const contextScopeId = request.contextScopeId?.trim() || undefined
+    const workerId = request.workerId?.trim() || `run:${runId}`
+    const scopeId = request.scopeId?.trim() || undefined
+    // Collaboration-mode Grants share one deterministic Context id. Ordinary
+    // research Grants without a host scope keep the legacy random sessionId.
+    const sessionId = contextScopeId
+      ? `ctx_${sha256(`${projectId}\n${contextScopeId}`).slice(0, 20)}`
+      : this.id('brs')
     const grant: GrantRecord = {
       id: this.id('bgr'),
       kind: 'research',
@@ -344,6 +391,9 @@ export class BrowserHarness {
       taskId,
       runId,
       sessionId,
+      ...(contextScopeId ? { contextScopeId } : {}),
+      workerId,
+      ...(scopeId ? { scopeId } : {}),
       ...(request.accountTrackId ? { accountTrackId: String(request.accountTrackId) } : {}),
       allowedOrigins: normalized.origins,
       allowedCapabilities: capabilities,
@@ -377,19 +427,23 @@ export class BrowserHarness {
         record.releasedAt = iso(this.now())
         record.releaseReason = reason
         releasedLeases += 1
+        const tab = this.tabs.get(record.lease.tabId)
+        if (tab) {
+          tab.activeLeases.delete(record.lease.leaseId)
+          if (tab.activeLeases.size === 0) tab.lastLeaseReleasedAt = this.now()
+          tab.actionAbort?.abort()
+          this.cancelInFlightNavigation(tab, reason)
+          this.invalidateSemantics(tab)
+          tab.controlEpoch += 1
+          this.syncLeaseViews(tab)
+        }
       }
     }
-    const sessionRecord = this.sessions.get(grant.sessionId)
-    if (sessionRecord) {
-      sessionRecord.inFlight = sessionRecord.inFlight
-        ? { ...sessionRecord.inFlight, cancelReason: reason }
-        : null
-      try {
-        if (!sessionRecord.view.webContents.isDestroyed()) sessionRecord.view.webContents.stop()
-      } catch {
-        // ignore
-      }
-      this.destroySession(sessionRecord, reason)
+    const context = this.contexts.get(grant.sessionId)
+    if (context) {
+      context.grantIds.delete(grantId)
+      if (context.grantIds.size === 0) this.destroyContext(context, reason)
+      else this.refreshContextPolicy(context)
     }
     this.audit({ type: 'grant.revoked', grantId, reason, code: 'BROWSER_GRANT_REVOKED' })
     return { grantId, revoked: true, releasedLeases }
@@ -431,11 +485,17 @@ export class BrowserHarness {
   async open(grantId: string): Promise<BrowserLease> {
     const grant = this.requireGrant(grantId)
     this.assertCapability(grant, 'open')
+    this.sweepIdleTabs()
     const record = this.ensureSession(grant)
     const lease: BrowserLease = {
       leaseId: this.id('ble'),
       grantId: grant.id,
       sessionId: grant.sessionId,
+      contextId: record.contextId,
+      tabId: record.tabId,
+      workerId: record.workerId,
+      ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+      controlEpoch: record.controlEpoch,
       projectId: grant.projectId,
       taskId: grant.taskId,
       runId: grant.runId,
@@ -467,7 +527,248 @@ export class BrowserHarness {
     return [...this.leases.values()].map((record) => ({ ...record.lease }))
   }
 
-  private requireLease(leaseId: string): { record: LeaseRecord; session: ResearchSessionRecord } {
+  /**
+   * Release control of a Tab without closing the page. The Task keeps its
+   * Context and can later be attached again (subject to Grant/origin checks).
+   */
+  release(leaseId: string, reason = 'released_by_agent'): {
+    leaseId: string
+    tabId: string
+    contextId: string
+    released: boolean
+    alreadyReleased: boolean
+    releasedAt: string
+    reason?: string
+  } {
+    const leaseRecord = this.leases.get(leaseId)
+    if (!leaseRecord) {
+      throw new BrowserHarnessError(
+        'BROWSER_LEASE_NOT_FOUND',
+        '没有找到该浏览器 Lease',
+        '使用当前会话返回的 leaseId；不要自行构造'
+      )
+    }
+    const lease = leaseRecord.lease
+    if (lease.state !== 'active') {
+      return {
+        leaseId,
+        tabId: lease.tabId,
+        contextId: lease.contextId,
+        released: false,
+        alreadyReleased: true,
+        releasedAt: leaseRecord.releasedAt ?? iso(this.now()),
+        reason: leaseRecord.releaseReason
+      }
+    }
+    lease.state = 'released'
+    leaseRecord.releasedAt = iso(this.now())
+    leaseRecord.releaseReason = reason
+    const tab = this.tabs.get(lease.tabId)
+    if (tab) {
+      tab.actionAbort?.abort()
+      this.cancelInFlightNavigation(tab, 'lease_released')
+      tab.activeLeases.delete(leaseId)
+      tab.lastLeaseReleasedAt = this.now()
+      this.invalidateSemantics(tab)
+      tab.controlEpoch += 1
+      this.syncLeaseViews(tab)
+    }
+    this.audit({
+      type: 'lease.released',
+      grantId: lease.grantId,
+      leaseId,
+      sessionId: lease.sessionId,
+      tabId: lease.tabId,
+      contextId: lease.contextId,
+      workerId: lease.workerId,
+      taskId: lease.taskId,
+      runId: lease.runId,
+      reason
+    })
+    return {
+      leaseId,
+      tabId: lease.tabId,
+      contextId: lease.contextId,
+      released: true,
+      alreadyReleased: false,
+      releasedAt: leaseRecord.releasedAt,
+      reason
+    }
+  }
+
+  /**
+   * Attach a new Lease to a released Tab in a Context shared by Grants with
+   * the same host-issued contextScopeId. Worker Collaboration fencing is
+   * layered on top by the host; this layer enforces Grant/origin/exclusivity.
+   */
+  async attach(grantId: string, tabId: string): Promise<BrowserLease> {
+    const grant = this.requireGrant(grantId)
+    this.assertCapability(grant, 'open')
+    const context = this.contexts.get(grant.sessionId)
+    const tab = this.tabs.get(tabId)
+    if (!context || context.destroyed || !tab || tab.contextId !== context.contextId || tab.destroyed) {
+      throw new BrowserHarnessError(
+        'BROWSER_TAB_NOT_FOUND',
+        '当前授权范围内没有该浏览器 Tab',
+        '使用 browser_list_tabs 获取当前运行仍存活的 Tab'
+      )
+    }
+    // Wait for any operation started under the previous Lease to settle before
+    // transferring control. The release itself has already invalidated that
+    // Lease and cancelled an in-flight navigation; this barrier guarantees no
+    // old operation can mutate the Tab after the new Lease is installed.
+    return this.withActionLock(tab, async () => {
+      const currentGrant = this.requireGrant(grantId)
+      this.assertCapability(currentGrant, 'open')
+      const currentContext = this.contexts.get(currentGrant.sessionId)
+      const currentTab = this.tabs.get(tabId)
+      if (!currentContext || currentContext.destroyed || !currentTab ||
+          currentTab.contextId !== currentContext.contextId || currentTab.destroyed) {
+        throw new BrowserHarnessError(
+          'BROWSER_TAB_NOT_FOUND',
+          '当前授权范围内没有该浏览器 Tab',
+          '使用 browser_list_tabs 获取当前运行仍存活的 Tab'
+        )
+      }
+      if ([...currentTab.activeLeases].some((activeLeaseId) =>
+        this.leases.get(activeLeaseId)?.lease.state === 'active')) {
+        throw new BrowserHarnessError(
+          'BROWSER_TAB_BUSY',
+          '该 Tab 当前仍被另一个 Lease 控制',
+          '等待当前持有者释放 Lease 后再 attach；不允许同时修改同一页面'
+        )
+      }
+      if (currentTab.currentUrl) {
+        try {
+          const origin = new URL(currentTab.currentUrl).origin
+          if ((currentTab.currentUrl.startsWith('http://') || currentTab.currentUrl.startsWith('https://')) &&
+              !currentGrant.allowedOrigins.includes(origin)) {
+            throw new BrowserHarnessError(
+              'BROWSER_TAB_ORIGIN_NOT_ALLOWED',
+              '该 Tab 当前页面不在当前 Grant 允许的来源内',
+              '不要 attach 超出此次授权来源的页面'
+            )
+          }
+        } catch (error) {
+          if (error instanceof BrowserHarnessError) throw error
+          throw new BrowserHarnessError('BROWSER_TAB_ORIGIN_NOT_ALLOWED', '无法确认该 Tab 当前来源')
+        }
+      }
+      // Only register the Grant after all validation has passed, so a failed
+      // busy/origin attach cannot extend Context lifetime or origin policy.
+      if (!currentContext.grantIds.has(currentGrant.id)) {
+        currentContext.grantIds.add(currentGrant.id)
+        this.refreshContextPolicy(currentContext)
+      }
+      // The previous holder may have had a different Grant origin set. The
+      // physical WebContents navigation guard must follow the new controller.
+      try {
+        currentTab.uninstallWcPolicy()
+      } catch {
+        // The previous Tab may already be shutting down; install below decides.
+      }
+      currentTab.uninstallWcPolicy = installWebContentsNavigationPolicy(currentTab.view.webContents, {
+        kind: 'research',
+        allowedOrigins: currentGrant.allowedOrigins,
+        allowPrivateOrigins: this.allowPrivateOrigins,
+        onBlock: (block) => this.notePolicyBlock(currentGrant, block)
+      })
+      const workerId = currentGrant.workerId ?? `run:${currentGrant.runId}`
+      const lease: BrowserLease = {
+        leaseId: this.id('ble'),
+        grantId: currentGrant.id,
+        sessionId: currentGrant.sessionId,
+        contextId: currentContext.contextId,
+        tabId: currentTab.tabId,
+        workerId,
+        ...(currentGrant.scopeId ? { scopeId: currentGrant.scopeId } : {}),
+        controlEpoch: currentTab.controlEpoch,
+        projectId: currentGrant.projectId,
+        taskId: currentGrant.taskId,
+        runId: currentGrant.runId,
+        state: 'active',
+        createdAt: iso(this.now()),
+        expiresAt: currentGrant.expiresAt,
+        pageRevision: currentTab.pageRevision,
+        url: currentTab.currentUrl || null
+      }
+      this.leases.set(lease.leaseId, { lease })
+      currentTab.activeLeases.add(lease.leaseId)
+      currentTab.workerId = workerId
+      currentTab.lastLeaseReleasedAt = null
+      this.invalidateSemantics(currentTab)
+      currentTab.controlEpoch += 1
+      lease.controlEpoch = currentTab.controlEpoch
+      this.syncLeaseViews(currentTab)
+      this.audit({
+        type: 'lease.attached',
+        grantId: currentGrant.id,
+        leaseId: lease.leaseId,
+        sessionId: currentGrant.sessionId,
+        tabId: currentTab.tabId,
+        contextId: currentContext.contextId,
+        workerId,
+        taskId: currentGrant.taskId,
+        runId: currentGrant.runId,
+        pageRevision: currentTab.pageRevision
+      })
+      return { ...lease }
+    })
+  }
+
+  listTabs(grantId: string): Array<{
+    tabId: string
+    contextId: string
+    workerId: string
+    status: 'active'
+    url: string
+    title: string
+    pageRevision: string | null
+    hasActiveLease: boolean
+  }> {
+    const grant = this.requireGrant(grantId)
+    this.assertCapability(grant, 'observe')
+    this.sweepIdleTabs()
+    const context = this.contexts.get(grant.sessionId)
+    if (!context) return []
+    const tabs: Array<{
+      tabId: string
+      contextId: string
+      workerId: string
+      status: 'active'
+      url: string
+      title: string
+      pageRevision: string | null
+      hasActiveLease: boolean
+    }> = []
+    for (const tabId of context.tabIds) {
+      const tab = this.tabs.get(tabId)
+      if (!tab || tab.destroyed) continue
+      if (tab.currentUrl.startsWith('http://') || tab.currentUrl.startsWith('https://')) {
+        try {
+          if (!grant.allowedOrigins.includes(new URL(tab.currentUrl).origin)) continue
+        } catch {
+          continue
+        }
+      }
+      const activeLease = [...tab.activeLeases]
+        .map((id) => this.leases.get(id)?.lease)
+        .find((lease) => lease?.state === 'active')
+      tabs.push({
+        tabId: tab.tabId,
+        contextId: tab.contextId,
+        workerId: activeLease?.workerId ?? tab.workerId,
+        status: 'active',
+        url: tab.currentUrl,
+        title: tab.currentTitle,
+        pageRevision: tab.pageRevision,
+        hasActiveLease: Boolean(activeLease)
+      })
+    }
+    return tabs
+  }
+
+  private requireLease(leaseId: string): { record: LeaseRecord; session: BrowserTabRecord } {
     const record = this.leases.get(leaseId)
     if (!record) {
       throw new BrowserHarnessError(
@@ -502,12 +803,12 @@ export class BrowserHarness {
         '请求宿主重新签发授权，或转人工处理'
       )
     }
-    const session = this.sessions.get(record.lease.sessionId)
+    const session = this.tabs.get(record.lease.tabId)
     if (!session || session.destroyed || session.view.webContents.isDestroyed()) {
       throw new BrowserHarnessError(
         'BROWSER_SESSION_CLOSED',
-        '该浏览器会话已关闭，不能继续调用',
-        '请在 Grant 有效时重新 browser_open'
+        '该浏览器 Tab 已关闭，不能继续调用',
+        '请在 Grant 有效时重新 browser_open 或 browser_attach'
       )
     }
     return { record, session }
@@ -523,20 +824,57 @@ export class BrowserHarness {
     }
   }
 
-  private ensureSession(grant: BrowserGrant): ResearchSessionRecord {
-    const existing = this.sessions.get(grant.sessionId)
-    if (existing && !existing.destroyed && !existing.view.webContents.isDestroyed()) {
-      return existing
+  private ensureSession(grant: BrowserGrant): BrowserTabRecord {
+    let context = this.contexts.get(grant.sessionId)
+    if (!context || context.destroyed) {
+      const partitionId = `research-${grant.sessionId}`
+      const sess = electronSession.fromPartition(partitionId)
+      const policy = installBrowserSessionPolicy({
+        session: sess,
+        kind: 'research',
+        allowedOrigins: grant.allowedOrigins,
+        allowPrivateOrigins: this.allowPrivateOrigins,
+        onBlock: (block) => this.notePolicyBlock(grant, block)
+      })
+      context = {
+        contextId: grant.sessionId,
+        grantId: grant.id,
+        partitionId,
+        session: sess,
+        policy,
+        allowedOrigins: [...grant.allowedOrigins],
+        tabIds: new Set(),
+        grantIds: new Set([grant.id]),
+        destroyed: false
+      }
+      this.contexts.set(context.contextId, context)
     }
-    const partitionId = `research-${grant.sessionId}`
-    const sess = electronSession.fromPartition(partitionId)
-    const policy = installBrowserSessionPolicy({
-      session: sess,
-      kind: 'research',
-      allowedOrigins: grant.allowedOrigins,
-      allowPrivateOrigins: this.allowPrivateOrigins,
-      onBlock: (block) => this.notePolicyBlock(grant, block)
-    })
+    const tabId = this.id('tab')
+    if (context.tabIds.size >= this.maxTabsPerContext) {
+      throw new BrowserHarnessError(
+        'BROWSER_TAB_LIMIT',
+        `当前浏览器 Context 已达到 ${this.maxTabsPerContext} 个 Tab 的上限`,
+        '先关闭不再使用的 Tab，或在明确释放后重试'
+      )
+    }
+    if (!context.grantIds.has(grant.id)) {
+      context.grantIds.add(grant.id)
+      const merged = [...new Set([...context.allowedOrigins, ...grant.allowedOrigins])]
+      if (merged.length !== context.allowedOrigins.length) {
+        context.policy.uninstall()
+        context.allowedOrigins = merged
+        context.policy = installBrowserSessionPolicy({
+          session: context.session,
+          kind: 'research',
+          allowedOrigins: merged,
+          allowPrivateOrigins: this.allowPrivateOrigins,
+          onBlock: (block) => this.notePolicyBlock(grant, block)
+        })
+      }
+    }
+    const partitionId = context.partitionId
+    const sess = context.session
+    const policy = context.policy
     const view = new WebContentsView({
       webPreferences: {
         session: sess,
@@ -558,8 +896,11 @@ export class BrowserHarness {
       allowPrivateOrigins: this.allowPrivateOrigins,
       onBlock: (block) => this.notePolicyBlock(grant, block)
     })
-    const record: ResearchSessionRecord = {
-      sessionId: grant.sessionId,
+    const record: BrowserTabRecord = {
+      tabId,
+      contextId: context.contextId,
+      workerId: grant.workerId ?? `run:${grant.runId}`,
+      sessionId: context.contextId,
       grantId: grant.id,
       partitionId,
       session: sess,
@@ -579,6 +920,8 @@ export class BrowserHarness {
       actionAbort: null,
       actionTail: Promise.resolve(),
       semanticHostWindow: null,
+      controlEpoch: 0,
+      lastLeaseReleasedAt: null,
       destroyed: false
     }
     try {
@@ -638,13 +981,38 @@ export class BrowserHarness {
         // The navigation activity's own receipt checks whether state is usable.
       }
     })
-    this.sessions.set(grant.sessionId, record)
+    context.tabIds.add(tabId)
+    this.tabs.set(tabId, record)
     return record
   }
 
+  private refreshContextPolicy(context: BrowserContextRecord): void {
+    const active = [...this.grants.values()].filter((grant) =>
+      grant.sessionId === context.contextId && !grant.revokedAt
+    )
+    if (active.length === 0) return
+    const origins = [...new Set(active.flatMap((grant) => grant.allowedOrigins))]
+    if (origins.length === context.allowedOrigins.length &&
+        origins.every((origin) => context.allowedOrigins.includes(origin))) return
+    context.policy.uninstall()
+    context.allowedOrigins = origins
+    context.policy = installBrowserSessionPolicy({
+      session: context.session,
+      kind: 'research',
+      allowedOrigins: origins,
+      allowPrivateOrigins: this.allowPrivateOrigins,
+      onBlock: (block) => this.notePolicyBlock(active[0]!, block)
+    })
+  }
+
   private notePolicyBlock(grant: GrantRecord, block: BrowserPolicyBlock): void {
-    const record = this.sessions.get(grant.sessionId)
-    if (record) record.lastBlock = block
+    const context = this.contexts.get(grant.sessionId)
+    if (context) {
+      for (const tabId of context.tabIds) {
+        const tab = this.tabs.get(tabId)
+        if (tab) tab.lastBlock = block
+      }
+    }
     this.audit({
       type: 'policy.blocked',
       grantId: grant.id,
@@ -657,8 +1025,9 @@ export class BrowserHarness {
     })
   }
 
-  private destroySession(record: ResearchSessionRecord, reason: string): void {
+  private destroyTab(record: BrowserTabRecord, reason: string): void {
     record.actionAbort?.abort()
+    this.cancelInFlightNavigation(record, reason)
     this.invalidateSemantics(record)
     const semanticHostWindow = record.semanticHostWindow
     record.semanticHostWindow = null
@@ -668,8 +1037,19 @@ export class BrowserHarness {
       // ignore
     }
     record.cdpLease = null
+    this.tabs.delete(record.tabId)
+    const context = this.contexts.get(record.contextId)
+    context?.tabIds.delete(record.tabId)
+    for (const leaseId of record.activeLeases) {
+      const leaseRecord = this.leases.get(leaseId)
+      if (leaseRecord && leaseRecord.lease.state === 'active') {
+        leaseRecord.lease.state = 'released'
+        leaseRecord.releasedAt = iso(this.now())
+        leaseRecord.releaseReason = reason
+      }
+    }
+    record.activeLeases.clear()
     if (record.destroyed) {
-      this.sessions.delete(record.sessionId)
       try {
         if (semanticHostWindow && !semanticHostWindow.isDestroyed()) semanticHostWindow.close()
       } catch {
@@ -678,14 +1058,8 @@ export class BrowserHarness {
       return
     }
     record.destroyed = true
-    this.sessions.delete(record.sessionId)
     try {
       record.uninstallWcPolicy()
-    } catch {
-      // ignore
-    }
-    try {
-      record.policy.uninstall()
     } catch {
       // ignore
     }
@@ -699,13 +1073,29 @@ export class BrowserHarness {
     } catch {
       // ignore
     }
+    this.audit({ type: 'lease.released', sessionId: record.contextId, reason, code: 'TAB_CLOSED' })
+  }
+
+  private destroyContext(context: BrowserContextRecord, reason: string): void {
+    if (context.destroyed) return
+    context.destroyed = true
+    for (const tabId of [...context.tabIds]) {
+      const tab = this.tabs.get(tabId)
+      if (tab) this.destroyTab(tab, reason)
+    }
     try {
-      const perhapsPromise = (record.session as unknown as { clearStorageData?: () => Promise<void> }).clearStorageData?.()
+      context.policy.uninstall()
+    } catch {
+      // ignore
+    }
+    try {
+      const perhapsPromise = (context.session as unknown as { clearStorageData?: () => Promise<void> }).clearStorageData?.()
       if (perhapsPromise && typeof perhapsPromise.catch === 'function') perhapsPromise.catch(() => undefined)
     } catch {
       // ignore
     }
-    this.audit({ type: 'lease.released', sessionId: record.sessionId, reason, code: 'SESSION_CLOSED' })
+    this.contexts.delete(context.contextId)
+    this.audit({ type: 'lease.released', sessionId: context.contextId, reason, code: 'CONTEXT_CLOSED' })
   }
 
   // -----------------------------------------------------------------------
@@ -713,9 +1103,15 @@ export class BrowserHarness {
   // -----------------------------------------------------------------------
 
   async navigate(leaseId: string, rawUrl: string): Promise<NavigationReceipt> {
+    const active = this.requireLease(leaseId)
+    return this.withActionLock(active.session, () => this.navigateUnlocked(leaseId, rawUrl))
+  }
+
+  private async navigateUnlocked(leaseId: string, rawUrl: string): Promise<NavigationReceipt> {
     const { record: leaseRecord, session: record } = this.requireLease(leaseId)
     const grant = this.grants.get(leaseRecord.lease.grantId)!
     this.assertCapability(grant, 'navigate')
+    const controlEpoch = record.controlEpoch
     const requestId = this.id('bnav')
     const requestedUrl = String(rawUrl ?? '')
     const capturedAt = iso(this.now())
@@ -724,6 +1120,11 @@ export class BrowserHarness {
       const receipt: NavigationReceipt = {
         requestId,
         sessionId: record.sessionId,
+        contextId: record.contextId,
+        tabId: record.tabId,
+        workerId: record.workerId,
+        ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+        controlEpoch: record.controlEpoch,
         leaseId,
         status: 'blocked',
         requestedUrl,
@@ -849,10 +1250,18 @@ export class BrowserHarness {
         )
       })
 
+      // release/revoke cancels the in-flight navigation and bumps controlEpoch;
+      // never let the old holder publish state or a success receipt after that.
+      this.assertLeaseStillActive(leaseId, record, controlEpoch)
       const nowMs = this.now()
       const receipt: NavigationReceipt = {
         requestId,
         sessionId: record.sessionId,
+        contextId: record.contextId,
+        tabId: record.tabId,
+        workerId: record.workerId,
+        ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+        controlEpoch: record.controlEpoch,
         leaseId,
         status: result.status,
         requestedUrl,
@@ -901,9 +1310,18 @@ export class BrowserHarness {
     leaseId: string,
     options: { offset?: number; maxChars?: number; expectedRevision?: string } = {}
   ): Promise<BrowserSnapshot> {
+    const active = this.requireLease(leaseId)
+    return this.withActionLock(active.session, () => this.snapshotUnlocked(leaseId, options))
+  }
+
+  private async snapshotUnlocked(
+    leaseId: string,
+    options: { offset?: number; maxChars?: number; expectedRevision?: string } = {}
+  ): Promise<BrowserSnapshot> {
     const { record: leaseRecord, session: record } = this.requireLease(leaseId)
     const grant = this.grants.get(leaseRecord.lease.grantId)!
     this.assertCapability(grant, 'observe')
+    const controlEpoch = record.controlEpoch
     if (!record.pageRevision) {
       throw new BrowserHarnessError(
         'BROWSER_NO_PAGE',
@@ -929,6 +1347,7 @@ export class BrowserHarness {
         '页面可能已跳转或不支持脚本读取；重新导航到已授权来源后重试'
       )
     }
+    this.assertLeaseStillActive(leaseId, record, controlEpoch)
     if (record.pageRevision !== before) {
       throw new BrowserHarnessError(
         'BROWSER_STALE_REVISION',
@@ -946,6 +1365,7 @@ export class BrowserHarness {
       }
       const view = createZCodeControlledView(record.view.webContents, record.cdpLease)
       const captured = await captureSemanticSnapshot(view)
+      this.assertLeaseStillActive(leaseId, record, controlEpoch)
       if (record.destroyed || record.pageRevision !== before) {
         throw new BrowserHarnessError(
           'BROWSER_STALE_REVISION',
@@ -955,6 +1375,11 @@ export class BrowserHarness {
       }
       const elements = this.recordBoundElements(record, captured.elements, before)
       semantic = {
+        contextId: record.contextId,
+        tabId: record.tabId,
+        workerId: record.workerId,
+        ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+        controlEpoch,
         pageRevision: before,
         url: extracted.url || record.currentUrl,
         title: extracted.title || record.currentTitle,
@@ -966,7 +1391,13 @@ export class BrowserHarness {
       }
     } catch (error) {
       this.invalidateSemantics(record)
-      if (error instanceof BrowserHarnessError && error.code === 'BROWSER_STALE_REVISION') throw error
+      if (error instanceof BrowserHarnessError &&
+          (error.code === 'BROWSER_STALE_REVISION' ||
+           error.code === 'BROWSER_LEASE_RELEASED' ||
+           error.code === 'BROWSER_LEASE_EXPIRED' ||
+           error.code === 'BROWSER_LEASE_NOT_FOUND' ||
+           error.code === 'BROWSER_GRANT_REVOKED' ||
+           error.code === 'BROWSER_SESSION_CLOSED')) throw error
       if (record.destroyed || record.pageRevision !== before) {
         throw new BrowserHarnessError(
           'BROWSER_STALE_REVISION',
@@ -991,6 +1422,11 @@ export class BrowserHarness {
     const snapshot: BrowserSnapshot = {
       leaseId,
       sessionId: record.sessionId,
+      contextId: record.contextId,
+      tabId: record.tabId,
+      workerId: record.workerId,
+      ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+      controlEpoch: record.controlEpoch,
       pageRevision: before,
       url: extracted.url || record.currentUrl,
       title: extracted.title || record.currentTitle,
@@ -1021,7 +1457,7 @@ export class BrowserHarness {
   }
 
   /** Serialize model-driven actions on one browser session. */
-  private async withActionLock<T>(record: ResearchSessionRecord, run: () => Promise<T>): Promise<T> {
+  private async withActionLock<T>(record: BrowserTabRecord, run: () => Promise<T>): Promise<T> {
     const previous = record.actionTail
     let release!: () => void
     const current = new Promise<void>((resolve) => {
@@ -1036,12 +1472,58 @@ export class BrowserHarness {
     }
   }
 
-  private invalidateSemantics(record: ResearchSessionRecord): void {
+  /**
+   * A control transfer must not let an old Worker's in-flight navigation finish
+   * into the new holder's page. Stop it and make its pending receipt fail the
+   * post-await Lease check.
+   */
+  private cancelInFlightNavigation(record: BrowserTabRecord, reason: string): void {
+    if (!record.inFlight) return
+    record.inFlight.cancelReason = record.inFlight.cancelReason ?? reason
+    try {
+      if (!record.view.webContents.isDestroyed()) record.view.webContents.stop()
+    } catch {
+      // The WebContents may be tearing down already.
+    }
+  }
+
+  /** Re-check the exact Lease epoch after an await before publishing any state. */
+  private assertLeaseStillActive(
+    leaseId: string,
+    record: BrowserTabRecord,
+    expectedControlEpoch: number
+  ): void {
+    this.requireLease(leaseId)
+    if (record.destroyed || record.controlEpoch !== expectedControlEpoch) {
+      throw new BrowserHarnessError(
+        'BROWSER_LEASE_RELEASED',
+        '该浏览器 Lease 在操作期间已释放或被接管，本次操作作废',
+        '重新通过 browser_open 或 browser_attach 获取 Lease，并重新观察页面'
+      )
+    }
+  }
+
+  private sweepIdleTabs(): void {
+    const cutoff = this.now() - this.idleTabTtlMs
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.destroyed) continue
+      const leased = [...tab.activeLeases].some((id) => this.leases.get(id)?.lease.state === 'active')
+      if (leased) {
+        tab.lastLeaseReleasedAt = null
+        continue
+      }
+      if (tab.lastLeaseReleasedAt !== null && tab.lastLeaseReleasedAt <= cutoff) {
+        this.destroyTab(tab, 'tab_idle_timeout')
+      }
+    }
+  }
+
+  private invalidateSemantics(record: BrowserTabRecord): void {
     record.semanticRefs.clear()
     record.semanticRevision = null
   }
 
-  private ensureSemanticHostWindow(record: ResearchSessionRecord): boolean {
+  private ensureSemanticHostWindow(record: BrowserTabRecord): boolean {
     if (record.semanticHostWindow && !record.semanticHostWindow.isDestroyed()) return true
     record.semanticHostWindow = null
     if (!this.createSemanticHostWindow) return false
@@ -1082,7 +1564,7 @@ export class BrowserHarness {
     }
   }
 
-  private syncLeaseViews(record: ResearchSessionRecord): void {
+  private syncLeaseViews(record: BrowserTabRecord): void {
     for (const leaseId of record.activeLeases) {
       const recordLease = this.leases.get(leaseId)
       if (!recordLease) continue
@@ -1096,7 +1578,7 @@ export class BrowserHarness {
   }
 
   private writeActionReceipt(
-    record: ResearchSessionRecord,
+    record: BrowserTabRecord,
     receipt: MutableActionReceipt,
     mode: 'intent' | 'final' = 'final'
   ): void {
@@ -1114,7 +1596,7 @@ export class BrowserHarness {
   }
 
   private finishAction(
-    record: ResearchSessionRecord,
+    record: BrowserTabRecord,
     receipt: MutableActionReceipt,
     status: BrowserActionStatus,
     fields: { errorCode?: string; reason?: string } = {}
@@ -1133,7 +1615,7 @@ export class BrowserHarness {
   }
 
   private recordBoundElements(
-    record: ResearchSessionRecord,
+    record: BrowserTabRecord,
     elements: SemanticElementDraft[],
     revision: string
   ): Array<{ ref: string; role: string; name: string }> {
@@ -1203,6 +1685,7 @@ export class BrowserHarness {
       const { record: leaseRecord, session: record } = this.requireLease(input.leaseId)
       const grant = this.grants.get(leaseRecord.lease.grantId)!
       this.assertCapability(grant, input.kind)
+      const controlEpoch = record.controlEpoch
       if (!record.pageRevision) {
         throw new BrowserHarnessError(
           'BROWSER_NO_PAGE',
@@ -1271,6 +1754,11 @@ export class BrowserHarness {
         grantId: grant.id,
         leaseId: input.leaseId,
         sessionId: record.sessionId,
+        contextId: record.contextId,
+        tabId: record.tabId,
+        workerId: record.workerId,
+        ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+        controlEpoch,
         projectId: grant.projectId,
         taskId: grant.taskId,
         runId: grant.runId,
@@ -1341,6 +1829,7 @@ export class BrowserHarness {
         }
 
         await new Promise((resolve) => setTimeout(resolve, ACTION_SETTLE_MS))
+        this.assertLeaseStillActive(input.leaseId, record, controlEpoch)
         if (record.destroyed) {
           const finalReceipt = this.finishAction(record, receipt, 'unknown', {
             errorCode: 'BROWSER_SESSION_CLOSED',
@@ -1355,6 +1844,7 @@ export class BrowserHarness {
         while (!record.pageRevision && !record.destroyed && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 25))
         }
+        this.assertLeaseStillActive(input.leaseId, record, controlEpoch)
         const wc = record.view.webContents
         if (!record.destroyed && !wc.isDestroyed()) {
           try {
@@ -1384,7 +1874,7 @@ export class BrowserHarness {
     })
   }
 
-  private auditAction(receipt: MutableActionReceipt, record: ResearchSessionRecord): void {
+  private auditAction(receipt: MutableActionReceipt, record: BrowserTabRecord): void {
     this.audit({
       type: 'action',
       operationId: receipt.operationId,
@@ -1404,9 +1894,15 @@ export class BrowserHarness {
   }
 
   async screenshot(leaseId: string, expectedRevision?: string): Promise<BrowserScreenshotReceipt> {
+    const active = this.requireLease(leaseId)
+    return this.withActionLock(active.session, () => this.screenshotUnlocked(leaseId, expectedRevision))
+  }
+
+  private async screenshotUnlocked(leaseId: string, expectedRevision?: string): Promise<BrowserScreenshotReceipt> {
     const { record: leaseRecord, session: record } = this.requireLease(leaseId)
     const grant = this.grants.get(leaseRecord.lease.grantId)!
     this.assertCapability(grant, 'screenshot')
+    const controlEpoch = record.controlEpoch
     if (!record.pageRevision) {
       throw new BrowserHarnessError(
         'BROWSER_NO_PAGE',
@@ -1423,6 +1919,7 @@ export class BrowserHarness {
     }
     const pageRevision = record.pageRevision
     const image = await record.view.webContents.capturePage()
+    this.assertLeaseStillActive(leaseId, record, controlEpoch)
     const png = image.toPNG()
     const screenshotId = this.id('bshot')
     const capturedAt = iso(this.now())
@@ -1435,6 +1932,11 @@ export class BrowserHarness {
       screenshotId,
       leaseId,
       sessionId: record.sessionId,
+      contextId: record.contextId,
+      tabId: record.tabId,
+      workerId: record.workerId,
+      ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
+      controlEpoch,
       pageRevision,
       url: record.currentUrl,
       capturedAt,
@@ -1485,11 +1987,8 @@ export class BrowserHarness {
     record.lease.state = 'released'
     record.releasedAt = iso(this.now())
     record.releaseReason = reason
-    const session = this.sessions.get(record.lease.sessionId)
-    if (session) {
-      session.activeLeases.delete(leaseId)
-      if (session.activeLeases.size === 0) this.destroySession(session, reason)
-    }
+    const tab = this.tabs.get(record.lease.tabId)
+    if (tab) this.destroyTab(tab, reason)
     this.audit({
       type: 'lease.released',
       grantId: record.lease.grantId,
@@ -1512,7 +2011,7 @@ export class BrowserHarness {
   cancelNavigation(leaseId: string, reason = 'cancelled'): boolean {
     const record = this.leases.get(leaseId)
     if (!record || record.lease.state !== 'active') return false
-    const session = this.sessions.get(record.lease.sessionId)
+    const session = this.tabs.get(record.lease.tabId)
     if (!session || !session.inFlight) return false
     session.inFlight.cancelReason = reason
     try {
@@ -1530,11 +2029,12 @@ export class BrowserHarness {
         grant.revokedReason = 'app_shutdown'
       }
     }
-    for (const session of [...this.sessions.values()]) this.destroySession(session, 'app_shutdown')
+    for (const context of [...this.contexts.values()]) this.destroyContext(context, 'app_shutdown')
     for (const record of this.leases.values()) {
       if (record.lease.state === 'active') record.lease.state = 'released'
     }
-    this.sessions.clear()
+    this.tabs.clear()
+    this.contexts.clear()
   }
 
   // -----------------------------------------------------------------------
@@ -1635,6 +2135,26 @@ export class BrowserHarness {
           )
           return { ok: true, result: { receipt } }
         }
+        case 'browser_list_tabs': {
+          const grantId = String(args.grantId ?? '').trim()
+          if (!grantId) throw new BrowserHarnessError('BROWSER_GRANT_REQUIRED', 'browser_list_tabs 需要宿主签发的 grantId')
+          return { ok: true, result: { tabs: this.listTabs(grantId) } }
+        }
+        case 'browser_attach': {
+          const grantId = String(args.grantId ?? '').trim()
+          const tabId = String(args.tabId ?? '').trim()
+          if (!grantId || !tabId) {
+            throw new BrowserHarnessError('BROWSER_ACTION_INVALID_INPUT', 'browser_attach 需要 grantId 和 tabId')
+          }
+          const lease = await this.attach(grantId, tabId)
+          return { ok: true, result: { lease, snapshotRequired: true } }
+        }
+        case 'browser_release': {
+          const leaseId = String(args.leaseId ?? '').trim()
+          if (!leaseId) throw new BrowserHarnessError('BROWSER_ACTION_INVALID_INPUT', 'browser_release 需要 leaseId')
+          const receipt = this.release(leaseId, typeof args.reason === 'string' ? args.reason : undefined)
+          return { ok: true, result: { receipt } }
+        }
         default:
           return { ok: false, code: 'BROWSER_TOOL_UNKNOWN', message: `没有该浏览器工具：${String(tool)}` }
       }
@@ -1652,9 +2172,8 @@ export class BrowserHarness {
 
   private expireGrantIfNeeded(grant: GrantRecord): void {
     if (grant.revokedAt) {
-      // Revoked grants are intentionally kept for audit until process shutdown.
-      const session = this.sessions.get(grant.sessionId)
-      if (session) this.destroySession(session, 'grant_revoked')
+      // Revocation already detached this Grant from its Context. Never destroy
+      // a Still-active shared Context merely because a revoked Grant is listed.
       return
     }
     if (Date.parse(grant.expiresAt) > this.now()) return
@@ -1665,15 +2184,22 @@ export class BrowserHarness {
       record.lease.state = 'expired'
       record.releasedAt = iso(this.now())
       record.releaseReason = 'grant_expired'
-    }
-    const session = this.sessions.get(grant.sessionId)
-    if (session) {
-      try {
-        if (!session.view.webContents.isDestroyed()) session.view.webContents.stop()
-      } catch {
-        // ignore
+      const tab = this.tabs.get(record.lease.tabId)
+      if (tab) {
+        tab.activeLeases.delete(record.lease.leaseId)
+        if (tab.activeLeases.size === 0) tab.lastLeaseReleasedAt = this.now()
+        tab.actionAbort?.abort()
+        this.cancelInFlightNavigation(tab, 'grant_expired')
+        this.invalidateSemantics(tab)
+        tab.controlEpoch += 1
+        this.syncLeaseViews(tab)
       }
-      this.destroySession(session, 'grant_expired')
+    }
+    const context = this.contexts.get(grant.sessionId)
+    if (context) {
+      context.grantIds.delete(grant.id)
+      if (context.grantIds.size === 0) this.destroyContext(context, 'grant_expired')
+      else this.refreshContextPolicy(context)
     }
     this.audit({ type: 'grant.revoked', grantId: grant.id, reason: 'grant_expired' })
   }
@@ -1690,6 +2216,9 @@ export class BrowserHarness {
       taskId: grant.taskId,
       runId: grant.runId,
       sessionId: grant.sessionId,
+      ...(grant.contextScopeId ? { contextScopeId: grant.contextScopeId } : {}),
+      ...(grant.workerId ? { workerId: grant.workerId } : {}),
+      ...(grant.scopeId ? { scopeId: grant.scopeId } : {}),
       ...(grant.accountTrackId ? { accountTrackId: grant.accountTrackId } : {}),
       allowedOrigins: [...grant.allowedOrigins],
       allowedCapabilities: [...grant.allowedCapabilities],

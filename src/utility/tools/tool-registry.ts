@@ -326,7 +326,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'browser_close',
-    description: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
+    description: 'Close this research Tab and release its Lease (idempotent). Input: {leaseId, reason?}. Use browser_release to keep the Tab. Never clears any account session storage.',
     riskLevel: 'read',
     allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
@@ -354,7 +354,34 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
   {
     name: 'browser_wait',
     description: 'Host-test-only interaction: wait for one snapshot-bound element to become visible or hidden within a bounded timeout.',
-    riskLevel: 'write',
+    riskLevel: 'read',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_list_tabs',
+    description: 'List Tabs in the current browser Context that the current Grant is allowed to access. Read-only; never accepts a worker id.',
+    riskLevel: 'read',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_attach',
+    description: 'Claim the single active control Lease of an existing released Tab in the same Context. Input: {tabId}. Host derives Worker/Grant; a fresh snapshot is required.',
+    riskLevel: 'read',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_release',
+    description: 'Release control of a Tab without closing it. Input: {leaseId, reason?}. Context and page remain available for a later attach.',
+    riskLevel: 'read',
     allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',

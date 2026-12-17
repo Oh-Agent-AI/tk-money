@@ -16,6 +16,12 @@ import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@s
 import { AccountBrowserManager, parseAndValidateProxy } from './browser/account-browser-manager'
 import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
 import {
+  assertBrowserPageLease,
+  claimBrowserPageLease,
+  releaseBrowserPageLease,
+  type BrowserPageResourceLeaseBinding
+} from './browser/browser-page-lease-client'
+import {
   proxyCredentialKey,
   readProxyCredential,
   sanitizeProxyForStorage,
@@ -25,6 +31,8 @@ import {
   BROWSER_MAIN_RPC_METHODS,
   BROWSER_INTERACTION_CAPABILITIES,
   RESEARCH_BROWSER_CAPABILITIES,
+  type BrowserGrant,
+  type BrowserLease,
   type BrowserToolName,
   type CreateBrowserGrantRequest
 } from '@shared/browser-harness'
@@ -45,6 +53,16 @@ let utilityBridge: UtilityBridge | null = null
 let browserManager: AccountBrowserManager | null = null
 let secretsStore: SecretsStore | null = null
 let browserHarness: BrowserHarness | null = null
+
+/** Main-side execution handles linked 1:1 to Utility-owned collab_resource_leases rows. */
+const browserPageLeases = new Map<string, BrowserPageResourceLeaseBinding>()
+
+async function releaseBrowserPageLeasesForGrant(grantId: string): Promise<void> {
+  for (const [browserLeaseId, binding] of [...browserPageLeases.entries()]) {
+    if (binding.grantId !== grantId) continue
+    if (await releaseBrowserPageLease(utilityBridge, binding)) browserPageLeases.delete(browserLeaseId)
+  }
+}
 
 function sendUtilityStatus(status: UtilityStatusEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
@@ -726,28 +744,60 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
         runId: run.id,
         allowedOrigins: contractOrigins,
         ...(request.allowedCapabilities ? { allowedCapabilities: request.allowedCapabilities } : {}),
-        ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {})
+        ...(typeof request.ttlMs === 'number' ? { ttlMs: request.ttlMs } : {}),
+        ...(typeof request.contextScopeId === 'string' && request.contextScopeId
+          ? { contextScopeId: request.contextScopeId }
+          : {}),
+        ...(typeof request.workerId === 'string' && request.workerId
+          ? { workerId: request.workerId }
+          : {}),
+        ...(typeof request.scopeId === 'string' && request.scopeId
+          ? { scopeId: request.scopeId }
+          : {})
       })
     }
-    case BROWSER_MAIN_RPC_METHODS.REVOKE_GRANT:
-      return harness.revokeGrant(String(rec.grantId ?? ''), rec.reason ? String(rec.reason) : undefined)
+    case BROWSER_MAIN_RPC_METHODS.REVOKE_GRANT: {
+      const grantId = String(rec.grantId ?? '')
+      await releaseBrowserPageLeasesForGrant(grantId)
+      return harness.revokeGrant(grantId, rec.reason ? String(rec.reason) : undefined)
+    }
     case BROWSER_MAIN_RPC_METHODS.LIST_GRANTS:
       return harness.listGrants()
+    case BROWSER_MAIN_RPC_METHODS.WORKER_ENDED: {
+      const workerScopeId = String(rec.workerScopeId ?? '').trim()
+      let released = 0
+      for (const [browserLeaseId, binding] of [...browserPageLeases.entries()]) {
+        if (!workerScopeId || binding.workerScopeId !== workerScopeId) continue
+        browserPageLeases.delete(browserLeaseId)
+        try {
+          const receipt = harness.release(browserLeaseId, 'worker_scope_ended')
+          if (receipt.released) released += 1
+        } catch {
+          // Run end/Grant revoke may already have released this in-memory Lease.
+        }
+      }
+      return { released }
+    }
     case BROWSER_MAIN_RPC_METHODS.TOOL: {
       const toolName = String(rec.tool ?? '')
       const args = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : {}
       // Re-check task/run liveness on every call (in addition to harness lease/origin checks).
       let grantId: string | null = null
-      if (toolName === 'browser_open') grantId = String(args.grantId ?? '')
+      if (toolName === 'browser_open' || toolName === 'browser_attach' || toolName === 'browser_list_tabs') {
+        grantId = String(args.grantId ?? '')
+      }
       else if (typeof args.leaseId === 'string') grantId = harness.getLease(args.leaseId)?.grantId ?? null
+      let grant: BrowserGrant | null = null
       if (grantId) {
         try {
-          const grant = harness.requireGrant(grantId)
+          const requiredGrant = harness.requireGrant(grantId)
+          grant = requiredGrant
           const bridge = utilityBridge
           if (bridge) {
-            const runs = await bridge.call<AgentRun[]>(IPC_CHANNELS.TASKS_LIST_RUNS, grant.taskId)
-            const run = Array.isArray(runs) ? runs.find((item) => item.id === grant.runId) : undefined
+            const runs = await bridge.call<AgentRun[]>(IPC_CHANNELS.TASKS_LIST_RUNS, requiredGrant.taskId)
+            const run = Array.isArray(runs) ? runs.find((item) => item.id === requiredGrant.runId) : undefined
             if (!run || run.status !== 'running') {
+              await releaseBrowserPageLeasesForGrant(grantId)
               harness.revokeGrant(grantId, 'run_not_active')
               return {
                 ok: false,
@@ -764,7 +814,112 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
           throw error
         }
       }
-      return harness.executeTool(toolName as BrowserToolName, args)
+      const leaseId = typeof args.leaseId === 'string' ? args.leaseId : ''
+      const workerScopeId = typeof args.workerScopeId === 'string' ? args.workerScopeId.trim() : ''
+      const hostBridge = utilityBridge
+      let preclaimed: Omit<BrowserPageResourceLeaseBinding, 'browserLeaseId'> | null = null
+      if (hostBridge && grant && workerScopeId && toolName === 'browser_attach') {
+        const tabId = String(args.tabId ?? '').trim()
+        const claim = await claimBrowserPageLease(hostBridge, {
+          workerScopeId,
+          workerId: grant.workerId ?? '',
+          contextScopeId: grant.contextScopeId ?? '',
+          grantId: grant.id,
+          tabId
+        })
+        if (!claim.acquired) {
+          return {
+            ok: false,
+            code: claim.code === 'WORKER_LEASE_FENCE_CONFLICT' ? 'BROWSER_TAB_BUSY' : 'BROWSER_WORKER_LEASE_UNAVAILABLE',
+            message: '该 Tab 的 Worker 资源租约当前不可领取',
+            remediation: '等待当前 Worker 释放该 Tab，或重新查看可接管的 Tab'
+          }
+        }
+        preclaimed = claim.binding
+      } else if (hostBridge && workerScopeId && grant && toolName !== 'browser_open' && toolName !== 'browser_list_tabs') {
+        const binding = leaseId ? browserPageLeases.get(leaseId) : undefined
+        if (!binding) {
+          // Fail closed for a still-active collaborative Lease. A released
+          // Lease may proceed so release/close remains idempotent.
+          if (leaseId && harness.getLease(leaseId)?.state === 'active') {
+            return {
+              ok: false,
+              code: 'BROWSER_WORKER_LEASE_UNAVAILABLE',
+              message: '当前浏览器 Lease 缺少可校验的 Worker 资源租约，拒绝操作',
+              remediation: '重新使用 browser_list_tabs 与 browser_attach 获取有效 Lease'
+            }
+          }
+        } else {
+          const asserted = await assertBrowserPageLease(hostBridge, binding)
+          if (!asserted) {
+            browserPageLeases.delete(leaseId)
+            try {
+              harness.release(leaseId, 'worker_lease_lost')
+            } catch {
+              // The in-memory Lease may already be gone.
+            }
+            return {
+              ok: false,
+              code: 'BROWSER_WORKER_LEASE_LOST',
+              message: '当前 Worker 不再持有该 Tab 的协作资源租约，拒绝操作',
+              remediation: '不要重试旧 leaseId；使用 browser_list_tabs 重新观察并 attach'
+            }
+          }
+        }
+      }
+      const envelope = await harness.executeTool(toolName as BrowserToolName, args)
+      if (preclaimed) {
+        if (!envelope.ok) {
+          await releaseBrowserPageLease(hostBridge, preclaimed)
+          return envelope
+        }
+        const resultLease = (envelope.result as { lease?: BrowserLease } | undefined)?.lease
+        if (!resultLease?.leaseId) {
+          await releaseBrowserPageLease(hostBridge, preclaimed)
+          return { ok: false, code: 'BROWSER_WORKER_LEASE_UNAVAILABLE', message: '接管成功但缺少 Lease 回执' }
+        }
+        browserPageLeases.set(resultLease.leaseId, { ...preclaimed, browserLeaseId: resultLease.leaseId })
+      } else if (hostBridge && grant && workerScopeId && envelope.ok) {
+        const result = envelope.result as {
+          lease?: BrowserLease
+          receipt?: { leaseId?: string }
+        } | undefined
+        if (toolName === 'browser_open' && result?.lease) {
+          let claim: Awaited<ReturnType<typeof claimBrowserPageLease>>
+          try {
+            claim = await claimBrowserPageLease(hostBridge, {
+              workerScopeId,
+              workerId: grant.workerId ?? '',
+              contextScopeId: grant.contextScopeId ?? '',
+              grantId: grant.id,
+              tabId: result.lease.tabId
+            })
+          } catch {
+            await harness.close(result.lease.leaseId, 'resource_lease_claim_failed')
+            return { ok: false, code: 'BROWSER_WORKER_LEASE_UNAVAILABLE', message: '新建 Tab 的 Worker 资源租约领取失败，已关闭未托管的 Tab' }
+          }
+          if (!claim.acquired) {
+            await harness.close(result.lease.leaseId, 'resource_lease_claim_failed')
+            return { ok: false, code: 'BROWSER_WORKER_LEASE_UNAVAILABLE', message: '新建 Tab 的 Worker 资源租约领取失败' }
+          }
+          browserPageLeases.set(result.lease.leaseId, { ...claim.binding, browserLeaseId: result.lease.leaseId })
+        } else if ((toolName === 'browser_release' || toolName === 'browser_close') && leaseId) {
+          const binding = browserPageLeases.get(leaseId)
+          if (binding) {
+            const released = await releaseBrowserPageLease(hostBridge, binding)
+            if (released) browserPageLeases.delete(leaseId)
+            else if (envelope.ok) {
+              return {
+                ok: false,
+                code: 'BROWSER_WORKER_LEASE_RELEASE_FAILED',
+                message: '浏览器 Tab 控制已释放，但协作资源租约释放失败，请重试同一操作',
+                remediation: '再次调用 browser_release 或 browser_close；WorkerScope 结束时也会释放资源租约'
+              }
+            }
+          }
+        }
+      }
+      return envelope
     }
     default:
       throw new Error(`Unknown browser harness RPC: ${method}`)

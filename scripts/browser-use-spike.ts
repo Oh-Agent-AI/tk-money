@@ -10,13 +10,14 @@ import { join } from 'node:path'
 import { BrowserHarness, BrowserHarnessError } from '../src/main/browser/browser-harness'
 import {
   RESEARCH_BROWSER_CAPABILITIES,
-  type BrowserGrant
+  type BrowserGrant,
+  type BrowserLease
 } from '../src/shared/browser-harness'
 
 app.commandLine.appendSwitch('disable-gpu')
 
 type AnyHarness = BrowserHarness & {
-  sessions: Map<string, { view: { webContents: Electron.WebContents } }>
+  tabs: Map<string, { view: { webContents: Electron.WebContents } }>
 }
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -106,7 +107,7 @@ async function main(): Promise<void> {
       ttlMs: 5 * 60_000
     })
     const lease = await harness.open(grant.id)
-    const session = harness.sessions.get(grant.sessionId)
+    const session = harness.tabs.get(lease.tabId)
     assert(session, 'harness created its WebContentsView')
     const wc = session.view.webContents
 
@@ -265,6 +266,113 @@ async function main(): Promise<void> {
     }
     assert(denied === 'BROWSER_CAPABILITY_DENIED', `read-only grant cannot click, got ${denied}`)
     report.readOnly = { semanticObservation: true, clickDenied: denied }
+
+    // RFC V0.3: two Worker Grants share one Context; Worker B takes over the
+    // released Tab in a real Electron WebContentsView and cannot reuse A's ref.
+    const workerA = harness.createResearchGrant({
+      projectId: 'spike-project', taskId: 'spike-worker-a-task', runId: 'spike-worker-a-run',
+      workerId: 'spike-worker-a', contextScopeId: 'work_order:spike-shared',
+      scopeId: 'spike-scope-a',
+      allowedOrigins: [origin],
+      allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES, 'click', 'fill', 'wait'],
+      ttlMs: 5 * 60_000
+    })
+    const workerB = harness.createResearchGrant({
+      projectId: 'spike-project', taskId: 'spike-worker-b-task', runId: 'spike-worker-b-run',
+      workerId: 'spike-worker-b', contextScopeId: 'work_order:spike-shared',
+      scopeId: 'spike-scope-b',
+      allowedOrigins: [origin],
+      allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES, 'click', 'fill', 'wait'],
+      ttlMs: 5 * 60_000
+    })
+    assert(workerA.sessionId === workerB.sessionId, 'same contextScopeId shares one Context id')
+    const leaseA = await harness.open(workerA.id)
+    assert(leaseA.workerId === 'spike-worker-a', 'host worker id is carried by Worker A lease')
+    const sharedWc = harness.tabs.get(leaseA.tabId)!.view.webContents
+    assert((await harness.navigate(leaseA.leaseId, `${origin}/page`)).status === 'loaded', 'Worker A navigates shared Tab')
+    const snapshotA = await harness.snapshot(leaseA.leaseId)
+    assert(snapshotA.semantic, 'Worker A gets a semantic snapshot before release')
+    const oldRef = snapshotA.semantic.elements.find((item) => item.role === 'button' && item.name === 'Run action')!.ref
+    const listEnvelope = await harness.executeTool('browser_list_tabs', { grantId: workerB.id })
+    assert(listEnvelope.ok, 'browser_list_tabs returns Worker B accessible tabs')
+    const releaseEnvelope = await harness.executeTool('browser_release', { leaseId: leaseA.leaseId })
+    assert(releaseEnvelope.ok, 'browser_release releases Worker A control')
+    const attachEnvelope = await harness.executeTool('browser_attach', { grantId: workerB.id, tabId: leaseA.tabId })
+    assert(attachEnvelope.ok, 'browser_attach lets Worker B acquire the released Tab')
+    const leaseB = (attachEnvelope.result as { lease?: BrowserLease } | undefined)?.lease
+    assert(leaseB && leaseB.workerId === 'spike-worker-b' && leaseB.tabId === leaseA.tabId,
+      'Worker B gets a new lease to the same Tab')
+    assert(leaseB.scopeId === 'spike-scope-b', 'host scopeId follows the new Lease')
+    assert(sharedWc.getURL() === `${origin}/page`, 'Tab URL and DOM survived the worker handoff')
+
+    let oldRefRejected = ''
+    try {
+      await harness.click(leaseB.leaseId, oldRef, snapshotA.pageRevision)
+    } catch (error) {
+      oldRefRejected = error instanceof BrowserHarnessError ? error.code : String(error)
+    }
+    assert(oldRefRejected === 'BROWSER_SEMANTIC_SNAPSHOT_REQUIRED' || oldRefRejected === 'BROWSER_STALE_REVISION',
+      `Worker A's old ref cannot be used by Worker B, got ${oldRefRejected}`)
+    const snapshotB = await harness.snapshot(leaseB.leaseId)
+    assert(snapshotB.semantic, 'Worker B can re-observe the transferred Tab')
+    assert(snapshotB.workerId === 'spike-worker-b' && snapshotB.scopeId === 'spike-scope-b',
+      'Worker B snapshot carries the current workerId and scopeId')
+    assert(snapshotB.controlEpoch === leaseB.controlEpoch, 'snapshot controlEpoch matches the attached Lease')
+    const buttonB = snapshotB.semantic.elements.find((item) => item.role === 'button' && item.name === 'Run action')
+    assert(buttonB, 'Worker B gets a fresh ref after takeover')
+    const clickB = await harness.click(leaseB.leaseId, buttonB.ref, snapshotB.pageRevision)
+    assert(clickB.status === 'applied', `Worker B acts on the transferred Tab, got ${clickB.status}/${clickB.errorCode ?? ''}`)
+    assert(await sharedWc.executeJavaScript('document.getElementById("result").textContent') === 'clicked:', 'Worker B click ran in the original page')
+
+    harness.revokeGrant(workerA.id, 'worker-a-done')
+    assert(harness.getLease(leaseB.leaseId)?.state === 'active', 'revoking Worker A does not cancel Worker B lease')
+    harness.revokeGrant(workerB.id, 'worker-b-done')
+    assert(!harness.tabs.has(leaseA.tabId), 'last shared Grant revocation closes the Tab')
+    report.multiWorker = {
+      contextShared: workerA.sessionId === workerB.sessionId,
+      tabTransferred: leaseB.tabId === leaseA.tabId,
+      workerB: leaseB.workerId,
+      oldRefRejected,
+      workerBClick: clickB.status
+    }
+
+    // RFC V0.3: two independently navigated, snapshotted Tabs in one Context.
+    const parallelGrant = harness.createResearchGrant({
+      projectId: 'spike-project', taskId: 'spike-parallel-task', runId: 'spike-parallel-run',
+      workerId: 'spike-parallel-worker', contextScopeId: 'work_order:spike-parallel',
+      scopeId: 'spike-scope-parallel',
+      allowedOrigins: [origin], allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES], ttlMs: 5 * 60_000
+    })
+    const tabOne = await harness.open(parallelGrant.id)
+    const tabTwo = await harness.open(parallelGrant.id)
+    assert(tabOne.tabId !== tabTwo.tabId && tabOne.contextId === tabTwo.contextId,
+      'two opens in one Context create distinct Tabs')
+    const [navOne, navTwo] = await Promise.all([
+      harness.navigate(tabOne.leaseId, `${origin}/page`),
+      harness.navigate(tabTwo.leaseId, `${origin}/next`)
+    ])
+    assert(navOne.status === 'loaded' && navTwo.status === 'loaded', 'two Tabs navigate in parallel')
+    const [snapOne, snapTwo] = await Promise.all([
+      harness.snapshot(tabOne.leaseId),
+      harness.snapshot(tabTwo.leaseId)
+    ])
+    assert(snapOne.pageRevision !== snapTwo.pageRevision, 'parallel Tabs keep independent page revisions')
+    assert(snapOne.semantic?.ariaTree.includes('Controlled browser test page') === true,
+      'Tab one snapshot contains only page one content')
+    assert(snapTwo.semantic?.ariaTree.includes('Arrived on next page') === true,
+      'Tab two snapshot contains only page two content')
+    await harness.close(tabOne.leaseId)
+    const remainingTabs = harness.listTabs(parallelGrant.id)
+    assert(remainingTabs.length === 1 && remainingTabs[0].tabId === tabTwo.tabId,
+      'closing one Tab leaves only the sibling Tab in the Context')
+    report.multiTab = {
+      tabCountBeforeClose: 2,
+      independentRevisions: snapOne.pageRevision !== snapTwo.pageRevision,
+      pageOneMatched: true,
+      pageTwoMatched: true,
+      remainingAfterClose: remainingTabs.length
+    }
+    harness.revokeGrant(parallelGrant.id, 'parallel-done')
 
     const targetLease = harness.getLease(lease.leaseId)
     assert(targetLease, 'main lease still exists')

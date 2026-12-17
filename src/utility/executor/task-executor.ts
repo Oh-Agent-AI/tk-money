@@ -16,6 +16,8 @@ import type {
   TaskStatus
 } from '../../shared/contracts'
 import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
+import { BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
+import { callMainRpc, isMainRpcAvailable } from '../browser/main-rpc'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { formatPlanIssues, validateTaskBeforeExecution } from '../coordinator/plan-validation'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
@@ -957,6 +959,12 @@ export async function runTaskExecutor(
       const activeCollaboration = collaboration
       const collaborationGuard: GenericAgentCollaborationGuard | undefined = activeCollaboration
         ? {
+            browserWorker: {
+              scopeId: activeCollaboration.scope.id,
+              workerId: activeCollaboration.scope.workerId,
+              collaborationScopeId: activeCollaboration.scope.orderId,
+              orderId: activeCollaboration.scope.orderId
+            },
             beforeStep: () => {
               renewExecutorWorkerCollaborationLease(store, activeCollaboration, collaborationNowMs())
               assertExecutorWorkerCollaborationInputVersion(store, activeCollaboration)
@@ -1164,6 +1172,13 @@ export async function runTaskExecutor(
           logPath,
           `[collab] scope=${closedScope.id} closed=${closedScope.status} usage=${JSON.stringify(closedScope.usage)}`
         )
+        if (isMainRpcAvailable()) {
+          // BrowserHarness is in Main: proactively invalidate this Worker's
+          // browser_page execution handles after its WorkerScope is closed.
+          void callMainRpc(BROWSER_MAIN_RPC_METHODS.WORKER_ENDED, {
+            workerScopeId: closedScope.id
+          }, 2_000).catch(() => undefined)
+        }
       } catch (error) {
         appendExecutorLog(
           logPath,

@@ -21,6 +21,7 @@ import {
   BROWSER_CAPABILITIES,
   BROWSER_INTERACTION_CAPABILITIES,
   BROWSER_INTERACTION_TOOL_NAMES,
+  BROWSER_TAB_TOOL_NAMES,
   BROWSER_TOOL_NAMES,
   normalizeBrowserInteractionTestOrigins,
   normalizeResearchOrigins,
@@ -141,6 +142,7 @@ export function workspaceOperationsForContract(input: {
   }
   if (input.browserAvailable === true) {
     operations.push(...BROWSER_TOOL_NAMES)
+    operations.push(...BROWSER_TAB_TOOL_NAMES)
   }
   if (input.browserAvailable === true && input.browserInteractionAvailable === true) {
     // Interaction operations are only unlocked by the explicit contract flag

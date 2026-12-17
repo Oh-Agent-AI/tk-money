@@ -172,11 +172,18 @@ import { BrowserHarness, BrowserHarnessError } from '../browser/browser-harness'
 
 let dataDir = ''
 
-function makeHarness(extra?: { allowPrivateOrigins?: boolean; now?: () => number }) {
+function makeHarness(extra?: {
+  allowPrivateOrigins?: boolean
+  now?: () => number
+  maxTabsPerContext?: number
+  idleTabTtlMs?: number
+}) {
   return new BrowserHarness({
     dataDir,
     ...(extra?.now ? { now: extra.now } : {}),
-    ...(extra?.allowPrivateOrigins ? { allowPrivateOrigins: true } : {})
+    ...(extra?.allowPrivateOrigins ? { allowPrivateOrigins: true } : {}),
+    ...(extra?.maxTabsPerContext ? { maxTabsPerContext: extra.maxTabsPerContext } : {}),
+    ...(extra?.idleTabTtlMs ? { idleTabTtlMs: extra.idleTabTtlMs } : {})
   })
 }
 
@@ -388,19 +395,298 @@ describe('BrowserHarness navigation receipts and observation', () => {
     }
   })
 
-  it('keeps the session alive while another lease is active; closing the last lease tears it down', async () => {
+  it('gives every open its own Tab while sharing the Context; closing a Tab keeps the Context until Grant revoke', async () => {
     const harness = makeHarness()
     try {
       const grant = makeGrant(harness)
       const first = await harness.open(grant.id)
       const second = await harness.open(grant.id)
       expect(second.sessionId).toBe(first.sessionId)
-      const maybeSession = harness as unknown as { sessions: Map<string, { view: { webContents: { close: any } } }> }
-      const internal = maybeSession.sessions.get(grant.sessionId)!
+      expect(second.contextId).toBe(first.contextId)
+      expect(second.tabId).not.toBe(first.tabId)
+      expect(second.leaseId).not.toBe(first.leaseId)
+      const internal = harness as unknown as {
+        tabs: Map<string, { view: { webContents: { close: any } } }>
+        contexts: Map<string, { session: { clearStorageData: any } }>
+      }
+      const firstTab = internal.tabs.get(first.tabId)!
+      const secondTab = internal.tabs.get(second.tabId)!
+      expect(firstTab).not.toBe(secondTab)
+      expect(firstTab.view).not.toBe(secondTab.view)
       await harness.close(first.leaseId)
-      expect(internal.view.webContents.close).not.toHaveBeenCalled()
+      expect(firstTab.view.webContents.close).toHaveBeenCalledTimes(1)
+      expect(secondTab.view.webContents.close).not.toHaveBeenCalled()
+      expect(internal.tabs.has(first.tabId)).toBe(false)
+      expect(internal.contexts.has(grant.sessionId)).toBe(true)
       await harness.close(second.leaseId)
-      expect(internal.view.webContents.close).toHaveBeenCalledTimes(1)
+      expect(secondTab.view.webContents.close).toHaveBeenCalledTimes(1)
+      expect(internal.contexts.has(grant.sessionId)).toBe(true)
+      harness.revokeGrant(grant.id, 'test_cleanup')
+      expect(internal.contexts.has(grant.sessionId)).toBe(false)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('isolates page navigation by Tab and lets release → attach → close transfer control without closing siblings', async () => {
+    mockState.setLoadImpl(async (url, wc) => {
+      wc.url = url
+      wc.title = `Title ${url}`
+    })
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const first = await harness.open(grant.id)
+      const second = await harness.open(grant.id)
+      expect(second.contextId).toBe(first.contextId)
+      expect(second.tabId).not.toBe(first.tabId)
+      expect(first.workerId).toBe('run:run_1')
+      expect(first.tabId).toBeTruthy()
+
+      expect((await harness.navigate(first.leaseId, 'https://example.com/a')).status).toBe('loaded')
+      expect((await harness.navigate(second.leaseId, 'https://example.com/b')).status).toBe('loaded')
+      expect(harness.getLease(first.leaseId)?.url).toBe('https://example.com/a')
+      expect(harness.getLease(second.leaseId)?.url).toBe('https://example.com/b')
+      await harness.snapshot(first.leaseId)
+      await harness.snapshot(second.leaseId)
+
+      await expect(harness.attach(grant.id, first.tabId)).rejects.toMatchObject({ code: 'BROWSER_TAB_BUSY' })
+      const released = harness.release(first.leaseId)
+      expect(released).toMatchObject({ released: true, tabId: first.tabId, contextId: first.contextId })
+      expect(harness.getLease(first.leaseId)?.state).toBe('released')
+      await expect(harness.snapshot(first.leaseId)).rejects.toMatchObject({ code: 'BROWSER_LEASE_RELEASED' })
+      const listed = harness.listTabs(grant.id)
+      expect(listed.find((tab) => tab.tabId === first.tabId)).toMatchObject({ status: 'active', hasActiveLease: false, url: 'https://example.com/a' })
+      expect(listed.find((tab) => tab.tabId === second.tabId)).toMatchObject({ hasActiveLease: true, url: 'https://example.com/b' })
+
+      const attached = await harness.attach(grant.id, first.tabId)
+      expect(attached).toMatchObject({ tabId: first.tabId, contextId: first.contextId, workerId: 'run:run_1', state: 'active' })
+      expect(attached.leaseId).not.toBe(first.leaseId)
+      expect(harness.getLease(attached.leaseId)?.url).toBe('https://example.com/a')
+      await harness.snapshot(attached.leaseId)
+      await harness.snapshot(second.leaseId)
+
+      await harness.close(attached.leaseId)
+      expect(harness.listTabs(grant.id).some((tab) => tab.tabId === first.tabId)).toBe(false)
+      expect(harness.listTabs(grant.id).some((tab) => tab.tabId === second.tabId)).toBe(true)
+      expect(harness.getLease(second.leaseId)?.state).toBe('active')
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('shares one Context across Grants with the same contextScopeId and lets Worker B attach after Worker A releases', async () => {
+    mockState.setLoadImpl(async (url, wc) => {
+      wc.url = url
+      wc.title = `Title ${url}`
+    })
+    const harness = makeHarness()
+    try {
+      const workerA = harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_a', runId: 'run_a', workerId: 'worker-a',
+        scopeId: 'scope-a',
+        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com']
+      })
+      const workerB = harness.createResearchGrant({
+        projectId: 'p', taskId: 'task_b', runId: 'run_b', workerId: 'worker-b',
+        scopeId: 'scope-b',
+        contextScopeId: 'work_order_42', allowedOrigins: ['https://example.com']
+      })
+      expect(workerB.sessionId).toBe(workerA.sessionId)
+      const leaseA = await harness.open(workerA.id)
+      expect(leaseA.workerId).toBe('worker-a')
+      expect(leaseA.scopeId).toBe('scope-a')
+      await harness.navigate(leaseA.leaseId, 'https://example.com/a')
+      expect(harness.listTabs(workerB.id).some((tab) => tab.tabId === leaseA.tabId)).toBe(true)
+      await expect(harness.attach(workerB.id, leaseA.tabId)).rejects.toMatchObject({ code: 'BROWSER_TAB_BUSY' })
+      const contextView = harness as unknown as { contexts: Map<string, { grantIds: Set<string> }> }
+      expect(contextView.contexts.get(workerA.sessionId)?.grantIds.has(workerB.id)).toBe(false)
+
+      harness.release(leaseA.leaseId)
+      const leaseB = await harness.attach(workerB.id, leaseA.tabId)
+      expect(leaseB).toMatchObject({
+        tabId: leaseA.tabId, contextId: leaseA.contextId, workerId: 'worker-b', scopeId: 'scope-b',
+        state: 'active'
+      })
+      expect(harness.listTabs(workerB.id)[0]).toMatchObject({ workerId: 'worker-b', hasActiveLease: true })
+      expect(contextView.contexts.get(workerA.sessionId)?.grantIds.has(workerB.id)).toBe(true)
+      const snapshotB = await harness.snapshot(leaseB.leaseId)
+      expect(snapshotB.workerId).toBe('worker-b')
+      expect(snapshotB.scopeId).toBe('scope-b')
+      expect(snapshotB.controlEpoch).toBe(leaseB.controlEpoch)
+
+      // Revoking A's Grant only invalidates A's access; Worker B's shared Tab stays alive.
+      harness.revokeGrant(workerA.id, 'worker_a_done')
+      expect(harness.listTabs(workerB.id).some((tab) => tab.tabId === leaseA.tabId)).toBe(true)
+      expect(harness.getLease(leaseB.leaseId)?.state).toBe('active')
+      const navigationB = await harness.navigate(leaseB.leaseId, 'https://example.com/b')
+      expect(navigationB.status).toBe('loaded')
+      expect(navigationB.workerId).toBe('worker-b')
+      expect(navigationB.scopeId).toBe('scope-b')
+
+      // Grant B ends the last grant using the Context; all tabs and Context are disposed.
+      harness.revokeGrant(workerB.id, 'worker_b_done')
+      const internal = harness as unknown as { contexts: Map<string, unknown>; tabs: Map<string, unknown> }
+      expect(internal.contexts.has(workerA.sessionId)).toBe(false)
+      expect(internal.tabs.has(leaseA.tabId)).toBe(false)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('queues snapshot behind an in-flight navigation on the same Tab instead of observing a half-navigated page', async () => {
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      let releaseLoad!: () => void
+      const gate = new Promise<void>((resolve) => { releaseLoad = resolve })
+      mockState.setLoadImpl(async (url, wc) => {
+        await gate
+        wc.url = url
+        wc.title = 'Slow page'
+      })
+      const navigation = harness.navigate(lease.leaseId, 'https://example.com/slow')
+      const snapshot = harness.snapshot(lease.leaseId)
+      releaseLoad()
+      expect((await navigation).status).toBe('loaded')
+      const observed = await snapshot
+      expect(observed.pageRevision).toBe(harness.getLease(lease.leaseId)?.pageRevision)
+      expect(observed.pageRevision).toBeTruthy()
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('release cancels an in-flight navigation and attach waits for the old operation to settle', async () => {
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      let releaseLoad!: () => void
+      let loadStarted!: () => void
+      const gate = new Promise<void>((resolve) => { releaseLoad = resolve })
+      const started = new Promise<void>((resolve) => { loadStarted = resolve })
+      mockState.setLoadImpl(async (url, wc) => {
+        loadStarted()
+        await gate
+        wc.url = url
+        wc.title = 'Old worker page'
+      })
+      const internal = harness as unknown as {
+        tabs: Map<string, { view: { webContents: { stop: ReturnType<typeof vi.fn> } }; pageRevision: string | null }>
+      }
+      const tabView = internal.tabs.get(lease.tabId)!
+      const navigation = harness.navigate(lease.leaseId, 'https://example.com/slow')
+      await started
+      harness.release(lease.leaseId)
+      expect(tabView.view.webContents.stop).toHaveBeenCalled()
+      let attached = false
+      const attaching = harness.attach(grant.id, lease.tabId).then((next) => {
+        attached = true
+        return next
+      })
+      await Promise.resolve()
+      expect(attached).toBe(false)
+      releaseLoad()
+      await expect(navigation).rejects.toMatchObject({ code: 'BROWSER_LEASE_RELEASED' })
+      const next = await attaching
+      expect(next.workerId).toBe('run:run_1')
+      expect(next.pageRevision).toBeNull()
+      expect(tabView.pageRevision).toBeNull()
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('discards an in-flight snapshot after release instead of writing refs for the old Lease', async () => {
+    const harness = makeHarness()
+    try {
+      const grant = makeGrant(harness)
+      const lease = await harness.open(grant.id)
+      await harness.navigate(lease.leaseId, 'https://example.com/start')
+      const internal = harness as unknown as {
+        tabs: Map<string, { view: { webContents: { executeJavaScript: ReturnType<typeof vi.fn> } }; semanticRefs: Map<string, unknown> }>
+      }
+      const tabRecord = internal.tabs.get(lease.tabId)!
+      let releaseCapture!: (value: unknown) => void
+      const captureGate = new Promise((resolve) => { releaseCapture = resolve })
+      tabRecord.view.webContents.executeJavaScript = vi.fn(() => captureGate)
+      const snapshot = harness.snapshot(lease.leaseId)
+      await vi.waitFor(() => expect(tabRecord.view.webContents.executeJavaScript).toHaveBeenCalled())
+      harness.release(lease.leaseId)
+      releaseCapture({
+        title: 'Old worker capture',
+        url: 'https://example.com/start',
+        text: 'stale text',
+        textTruncated: false,
+        links: [],
+        headings: []
+      })
+      await expect(snapshot).rejects.toMatchObject({ code: 'BROWSER_LEASE_RELEASED' })
+      expect(tabRecord.semanticRefs.size).toBe(0)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('enforces maxTabsPerContext without creating extra Tabs and frees the slot after close', async () => {
+    const harness = makeHarness({ maxTabsPerContext: 2 })
+    try {
+      const grant = makeGrant(harness)
+      const first = await harness.open(grant.id)
+      const second = await harness.open(grant.id)
+      await expect(harness.open(grant.id)).rejects.toMatchObject({ code: 'BROWSER_TAB_LIMIT' })
+      expect(harness.listTabs(grant.id)).toHaveLength(2)
+      await harness.close(first.leaseId)
+      const replacement = await harness.open(grant.id)
+      expect(replacement.tabId).not.toBe(first.tabId)
+      expect(replacement.tabId).not.toBe(second.tabId)
+      expect(harness.listTabs(grant.id)).toHaveLength(2)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('does not register a Grant into a shared Context when its open fails due to the Tab cap', async () => {
+    const harness = makeHarness({ maxTabsPerContext: 1 })
+    try {
+      const firstGrant = harness.createResearchGrant({
+        projectId: 'p', taskId: 'limit_a', runId: 'run_a', workerId: 'limit-a',
+        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com']
+      })
+      const secondGrant = harness.createResearchGrant({
+        projectId: 'p', taskId: 'limit_b', runId: 'run_b', workerId: 'limit-b',
+        contextScopeId: 'limit_scope', allowedOrigins: ['https://example.com']
+      })
+      await harness.open(firstGrant.id)
+      await expect(harness.open(secondGrant.id)).rejects.toMatchObject({ code: 'BROWSER_TAB_LIMIT' })
+      const internal = harness as unknown as { contexts: Map<string, { grantIds: Set<string> }> }
+      expect(internal.contexts.get(firstGrant.sessionId)?.grantIds.has(secondGrant.id)).toBe(false)
+      expect(internal.contexts.get(firstGrant.sessionId)?.grantIds.has(firstGrant.id)).toBe(true)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('reclaims only unleased Tabs after idleTabTtlMs and keeps a Context alive for a new Tab', async () => {
+    let now = Date.parse('2026-01-01T00:00:00.000Z')
+    const harness = makeHarness({ now: () => now, idleTabTtlMs: 1_000 })
+    try {
+      const grant = makeGrant(harness)
+      const first = await harness.open(grant.id)
+      harness.release(first.leaseId)
+      now += 1_500
+      const afterRelease = harness.listTabs(grant.id)
+      expect(afterRelease.some((tab) => tab.tabId === first.tabId)).toBe(false)
+      const internal = harness as unknown as { tabs: Map<string, unknown>; contexts: Map<string, unknown> }
+      expect(internal.tabs.has(first.tabId)).toBe(false)
+      expect(internal.contexts.has(grant.sessionId)).toBe(true)
+
+      const active = await harness.open(grant.id)
+      now += 5_000
+      const withActive = harness.listTabs(grant.id)
+      expect(withActive.some((tab) => tab.tabId === active.tabId && tab.hasActiveLease)).toBe(true)
     } finally {
       harness.dispose()
     }

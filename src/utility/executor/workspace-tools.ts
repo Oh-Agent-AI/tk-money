@@ -650,6 +650,14 @@ const BROWSER_TOOL_INPUT_SCHEMAS: Record<BrowserToolName, z.ZodTypeAny> = {
     condition: z.enum(['visible', 'hidden']),
     timeoutMs: z.number().int().min(100).max(10_000).optional(),
     expectedRevision: z.string().min(1).max(128).optional()
+  }).strict(),
+  browser_list_tabs: z.object({}).strict(),
+  browser_attach: z.object({
+    tabId: z.string().min(1).max(128)
+  }).strict(),
+  browser_release: z.object({
+    leaseId: z.string().min(1).max(128),
+    reason: z.string().max(200).optional()
   }).strict()
 }
 
@@ -658,16 +666,19 @@ const BROWSER_TOOL_DESCRIPTIONS: Record<BrowserToolName, string> = {
   browser_navigate: 'Navigate the research lease to a URL allowed by the host-issued Grant. Input: {leaseId, url}. Returns a NavigationReceipt (loaded/failed/cancelled/blocked).',
   browser_snapshot: 'Observe the loaded page as bounded host-extracted text plus a Playwright ARIA semantic tree and host-issued element refs (when available). Ref values are single-snapshot opaque tokens, never raw selectors. Input: {leaseId, offset?, maxChars?, expectedRevision?}.',
   browser_screenshot: 'Capture the loaded page into a host-registered PNG evidence receipt. Input: {leaseId, expectedRevision?}.',
-  browser_close: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
+  browser_close: 'Close this research Tab and release its Lease (idempotent). Input: {leaseId, reason?}. Use browser_release to keep the Tab. Never clears any account session storage.',
   browser_click: 'Interaction-only: click one element from the latest host semantic snapshot once. Input: {leaseId, ref, expectedRevision}. Never available from a read-only Grant.',
   browser_fill: 'Interaction-only: fill one editable element from the latest host semantic snapshot once. Input: {leaseId, ref, value, expectedRevision}. Never echo the value in logs or receipts.',
-  browser_wait: 'Interaction-only: wait for one snapshot-bound element to become visible or hidden. Input: {leaseId, ref, condition, timeoutMs?, expectedRevision?}.'
+  browser_wait: 'Interaction-only: wait for one snapshot-bound element to become visible or hidden. Input: {leaseId, ref, condition, timeoutMs?, expectedRevision?}.',
+  browser_list_tabs: 'List Tabs in the current browser Context that this Grant may access. Input: {}.',
+  browser_attach: 'Claim exclusive control of a released Tab in this Grant’s Context. Input: {tabId}. Always snapshot again before acting.',
+  browser_release: 'Release this Lease without closing the Tab. Input: {leaseId, reason?}. The page remains for another lease holder.'
 }
 
 const BROWSER_WORKSPACE_TOOLS: WorkspaceToolDefinition[] = BROWSER_ALL_TOOL_NAMES.map((id) => ({
   id,
   description: BROWSER_TOOL_DESCRIPTIONS[id],
-  risk: BROWSER_INTERACTION_TOOL_NAMES.includes(id) ? 'write' : 'read',
+  risk: id === 'browser_wait' ? 'read' : BROWSER_INTERACTION_TOOL_NAMES.includes(id) ? 'write' : 'read',
   allowedRoles: [...AGENT_ROLES],
   inputSchema: BROWSER_TOOL_INPUT_SCHEMAS[id],
   maxBytes: 20_000,

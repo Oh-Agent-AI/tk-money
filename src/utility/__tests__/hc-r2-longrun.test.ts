@@ -213,7 +213,8 @@ describe('HC-11 受控工作区没有原生脚本/工作簿出口', () => {
       }).map(({ id }) => id)
       expect(researchBrowser).toEqual([
         'agent_read_input', 'agent_write_delivery', 'agent_read_delivery',
-        'browser_open', 'browser_navigate', 'browser_snapshot', 'browser_screenshot', 'browser_close'
+        'browser_open', 'browser_navigate', 'browser_snapshot', 'browser_screenshot', 'browser_close',
+        'browser_list_tabs', 'browser_attach', 'browser_release'
       ])
       for (const id of researchBrowser) {
         expect(id, id).not.toMatch(/shell|script|exec|python|node|xlsx|excel|workbook/i)

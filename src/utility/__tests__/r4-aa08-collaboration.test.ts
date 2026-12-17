@@ -14,6 +14,17 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { IPC_CHANNELS } from '../../shared/ipc'
+import {
+  assertBrowserPageLease,
+  claimBrowserPageLease,
+  releaseBrowserPageLease
+} from '../../main/browser/browser-page-lease-client'
+import {
+  assertBrowserPageResourceLease,
+  claimBrowserPageResourceLease,
+  releaseBrowserPageResourceLease
+} from '../db/browser-page-resource-lease'
 import type { Asset, Task } from '../../shared/contracts'
 import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
 import {
@@ -833,5 +844,96 @@ describe('AA-08 协作消息与产物交接', () => {
         readSha256: 'h1'
       })
     ).toBe('revoked')
+  })
+})
+
+describe('browser_page collaboration resource lease', () => {
+  it('enforces one holder per browser-tab key, releases on WorkerScope close, and fences takeover', () => {
+    const scopeA = makeScope(taskA, 'browser-worker-a')
+    const scopeB = makeScope(taskB, 'browser-worker-b')
+    const resourceKey = 'browser-tab:tab_contract_test'
+    const first = claimWorkerResourceLease(store, {
+      scopeId: scopeA.id, resourceKind: 'browser_page', resourceKey
+    })
+    expect(first.acquired).toBe(true)
+    if (!first.acquired) return
+
+    const busy = claimWorkerResourceLease(store, {
+      scopeId: scopeB.id, resourceKind: 'browser_page', resourceKey
+    })
+    expect(busy.acquired).toBe(false)
+    if (!busy.acquired) expect(busy.holder.scopeId).toBe(scopeA.id)
+
+    expect(releaseWorkerResourceLease(store, {
+      leaseId: first.lease.id, leaseToken: first.lease.leaseToken
+    })).toBe(true)
+    const second = claimWorkerResourceLease(store, {
+      scopeId: scopeB.id, resourceKind: 'browser_page', resourceKey
+    })
+    expect(second.acquired).toBe(true)
+    if (!second.acquired) return
+    expect(second.lease.fence).toBe(first.lease.fence + 1)
+    expect(second.lease.id).not.toBe(first.lease.id)
+
+    closeWorkerScope(store, { scopeId: scopeB.id, status: 'completed' })
+    expect(getWorkerResourceLease(store, second.lease.id)?.status).toBe('released')
+    expect(listWorkerResourceLeases(store, {
+      resourceKind: 'browser_page', resourceKey, status: 'held'
+    })).toEqual([])
+  })
+
+  it('round-trips the Main broker payload contract through the Utility browser_page handlers', async () => {
+    const scopeA = makeScope(taskA, 'broker-worker-a')
+    const scopeB = makeScope(taskB, 'broker-worker-b')
+    const gateway = {
+      async call(method: string, params?: unknown): Promise<any> {
+        switch (method) {
+          case IPC_CHANNELS.BROWSER_PAGE_LEASE_CLAIM:
+            return claimBrowserPageResourceLease(store, params as any)
+          case IPC_CHANNELS.BROWSER_PAGE_LEASE_ASSERT:
+            return assertBrowserPageResourceLease(store, params as any)
+          case IPC_CHANNELS.BROWSER_PAGE_LEASE_RELEASE:
+            return releaseBrowserPageResourceLease(store, params as any)
+          default:
+            throw new Error('unexpected method ' + method)
+        }
+      }
+    }
+    const scopeKeyA = { workerScopeId: scopeA.id, workerId: scopeA.workerId, contextScopeId: `work_order:${orderId}` }
+    const first = await claimBrowserPageLease(gateway, {
+      ...scopeKeyA, grantId: 'g-a', tabId: 'tab_broker_1'
+    })
+    expect(first.acquired).toBe(true)
+    if (!first.acquired) return
+    expect(first.binding).toMatchObject({ workerScopeId: scopeA.id, grantId: 'g-a', fence: 1 })
+    expect(await assertBrowserPageLease(gateway, first.binding)).toBe(true)
+    const busy = await claimBrowserPageLease(gateway, {
+      workerScopeId: scopeB.id, workerId: scopeB.workerId, contextScopeId: `work_order:${orderId}`,
+      grantId: 'g-b', tabId: 'tab_broker_1'
+    })
+    expect(busy.acquired).toBe(false)
+    if (!busy.acquired) expect(busy.code).toBe('WORKER_LEASE_FENCE_CONFLICT')
+
+    expect(await releaseBrowserPageLease(gateway, first.binding)).toBe(true)
+    expect(await releaseBrowserPageLease({
+      async call() { throw new Error('utility rpc down') }
+    }, first.binding)).toBe(false)
+    expect(await assertBrowserPageLease(gateway, first.binding)).toBe(false)
+    const second = await claimBrowserPageLease(gateway, {
+      workerScopeId: scopeB.id, workerId: scopeB.workerId, contextScopeId: `work_order:${orderId}`,
+      grantId: 'g-b', tabId: 'tab_broker_1'
+    })
+    expect(second.acquired).toBe(true)
+    if (!second.acquired) return
+    expect(second.binding.fence).toBe(first.binding.fence + 1)
+    expect(second.binding.resourceLeaseId).not.toBe(first.binding.resourceLeaseId)
+    closeWorkerScope(store, { scopeId: scopeB.id, status: 'cancelled' })
+    expect(await assertBrowserPageLease(gateway, second.binding)).toBe(false)
+
+    const wrong = await claimBrowserPageLease(gateway, {
+      workerScopeId: scopeA.id, workerId: 'not-the-owner', contextScopeId: `work_order:${orderId}`,
+      grantId: 'g-a', tabId: 'tab_broker_2'
+    })
+    expect(wrong).toEqual({ acquired: false, code: 'WORKER_SCOPE_MISMATCH' })
   })
 })
