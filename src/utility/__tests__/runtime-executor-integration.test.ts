@@ -257,7 +257,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-    expect(SCHEMA_VERSION).toBe(36)
+    expect(SCHEMA_VERSION).toBe(37)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +271,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37])
       const v23Migration = rawDb
         .prepare('SELECT name FROM schema_migrations WHERE version = 23')
         .get() as Record<string, unknown> | undefined

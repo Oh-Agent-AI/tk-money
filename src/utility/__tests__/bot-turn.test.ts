@@ -195,7 +195,8 @@ function makeFakePort(config?: {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         lastActiveAt: new Date().toISOString(),
-        surface: input.surface ?? 'panel'
+        surface: input.surface ?? 'panel',
+        purpose: 'interactive'
       }
       return session
     },

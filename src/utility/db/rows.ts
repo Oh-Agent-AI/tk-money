@@ -10,6 +10,8 @@ import {
   type AgentSession,
   type AgentSessionEvent,
   type AgentSessionEventType,
+  type AgentSessionPurpose,
+  type AgentSessionRunLink,
   type AgentSessionStatus,
   type AgentSessionSurface,
   type AgentSessionTitleSource,
@@ -527,6 +529,8 @@ export function rowToAgentSession(row: SqlRow): AgentSession {
     workDir: row.work_dir == null ? null : String(row.work_dir),
     // v11 之前的行没有这一列的值，迁移时统一补成 panel
     surface: (row.surface == null ? 'panel' : String(row.surface)) as AgentSessionSurface,
+    // v37 之前的行迁移时统一补成 interactive
+    purpose: (row.purpose == null ? 'interactive' : String(row.purpose)) as AgentSessionPurpose,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     lastActiveAt: String(row.last_active_at)
@@ -540,6 +544,20 @@ export function rowToAgentSessionEvent(row: SqlRow): AgentSessionEvent {
     seq: Number(row.seq),
     type: String(row.type) as AgentSessionEventType,
     payload: parseJsonValue(row.payload_json),
+    createdAt: String(row.created_at)
+  }
+}
+
+export function rowToAgentSessionRunLink(row: SqlRow): AgentSessionRunLink {
+  return {
+    runId: String(row.run_id),
+    sessionId: String(row.session_id),
+    taskId: String(row.task_id),
+    projectId: String(row.project_id),
+    inputVersion: row.input_version == null ? null : String(row.input_version),
+    configurationFingerprint:
+      row.configuration_fingerprint == null ? null : String(row.configuration_fingerprint),
+    workDir: row.work_dir == null ? null : String(row.work_dir),
     createdAt: String(row.created_at)
   }
 }
