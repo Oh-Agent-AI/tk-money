@@ -848,6 +848,11 @@ export function createUtilityRuntime(options?: {
         })
       }
 
+      case IPC_CHANNELS.AGENT_SESSION_CANCEL_TURN: {
+        const rec = asRecord(params)
+        return agentSessions.cancelTurn(String(rec.sessionId ?? ''))
+      }
+
       case IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION: {
         const rec = asRecord(params)
         return {

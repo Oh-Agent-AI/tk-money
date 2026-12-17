@@ -152,6 +152,18 @@ function applyEvent(items: TimelineItem[], event: AgentSessionEvent): TimelineIt
           : item
       )
     }
+    // 取消当前回合是正常结算，不是失败：用一行状态说明，不显示成错误横幅
+    case 'turn-end':
+      if (payload.stopReason !== 'cancelled') return items
+      return [
+        ...items,
+        {
+          key: `e${event.seq}`,
+          kind: 'notice',
+          tone: 'info',
+          text: '已取消当前回合（仅根回合，会话未关闭）'
+        }
+      ]
     case 'error':
       return [
         ...items,
@@ -297,6 +309,10 @@ export function AgentSessionPanel() {
   const openSeqRef = useRef(0)
   const refreshSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
+  /** 取消请求没能生效时的中性说明（不是失败横幅）：没有活动回合，或引擎不支持取消 */
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null)
+  /** 正在等待 cancelTurn IPC 回复的会话 id */
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
   /** 每条在途回合的最新阶段：按会话记，切到别的会话再看回来还在 */
   const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(readPreferredRuntime)
   const [model, setModel] = useState('')
@@ -344,6 +360,8 @@ export function AgentSessionPanel() {
     setSession(null)
     setItems([])
     setError(null)
+    setCancelNotice(null)
+    setCancellingId(null)
     setTurnStages({})
     setPendings({})
     if (!selectedProjectId) return
@@ -399,6 +417,7 @@ export function AgentSessionPanel() {
       setSession(summary)
       liveRef.current = { id: summary.id, session: summary }
       setError(null)
+      setCancelNotice(null)
       // 先清掉上一条会话的内容，历史读回来之前不留别人的对话
       setItems([])
       // 换会话时退出标题编辑，避免把上一个会话的草稿存到新会话上
@@ -428,6 +447,7 @@ export function AgentSessionPanel() {
     liveRef.current = { id: null, session: null }
     setItems([])
     setError(null)
+    setCancelNotice(null)
     // 不清在途回合表：切到「新建会话」不等于别的会话停了
     setEditingTitle(false)
   }
@@ -452,6 +472,7 @@ export function AgentSessionPanel() {
     }
     setDraft('')
     setError(null)
+    setCancelNotice(null)
     // 启动期间用户可能点了别的会话：话照样送到目标会话，但不把界面拽回来
     const originId = selectedId
     setPendings((prev) => beginPending(prev, viewKey))
@@ -548,6 +569,27 @@ export function AgentSessionPanel() {
       // 界面状态已先改好；关闭失败不影响继续操作
     }
     await refreshList()
+  }
+
+  /**
+   * 取消当前会话正在运行的根回合：不关闭会话、也不影响其他会话。
+   * 没有可取消的回合（或该引擎不支持，例如 zcode）时如实提示，不假装成功。
+   */
+  const handleCancelTurn = async (): Promise<void> => {
+    const target = session
+    if (!target) return
+    setCancellingId(target.id)
+    setCancelNotice(null)
+    try {
+      const cancelled = await window.ade.agentSession.cancelTurn(target.id)
+      if (!cancelled && liveRef.current.id === target.id) {
+        setCancelNotice('未取消：当前没有可取消的活动回合，或这个引擎不支持取消回合。')
+      }
+    } catch (err) {
+      if (liveRef.current.id === target.id) setError(errorMessage(err))
+    } finally {
+      setCancellingId((current) => (current === target.id ? null : current))
+    }
   }
 
   /**
@@ -809,15 +851,29 @@ export function AgentSessionPanel() {
                 )}
               </div>
             </div>
-            {sessionStatus === 'active' && (
-              <button
-                type="button"
-                onClick={() => void handleClose()}
-                className="px-2 py-1 rounded-lg border border-border text-[11px] text-fg-subtle hover:text-danger-fg hover:border-danger-fg/40 cursor-pointer shrink-0"
-              >
-                结束会话
-              </button>
-            )}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {sending && (
+                <button
+                  type="button"
+                  data-testid="session-cancel-turn"
+                  onClick={() => void handleCancelTurn()}
+                  disabled={cancellingId === session.id}
+                  title="只取消当前正在运行的根回合，不关闭会话"
+                  className="px-2 py-1 rounded-lg border border-border text-[11px] text-fg-subtle hover:text-foreground hover:border-border-hover cursor-pointer shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {cancellingId === session.id ? '正在取消…' : '取消当前回合'}
+                </button>
+              )}
+              {sessionStatus === 'active' && (
+                <button
+                  type="button"
+                  onClick={() => void handleClose()}
+                  className="px-2 py-1 rounded-lg border border-border text-[11px] text-fg-subtle hover:text-danger-fg hover:border-danger-fg/40 cursor-pointer shrink-0"
+                >
+                  结束会话
+                </button>
+              )}
+            </div>
           </header>
         )}
 
@@ -981,6 +1037,15 @@ export function AgentSessionPanel() {
             )}
             {sending && (
               <PanelTurnStage stage={viewedStage} startedAt={turnStartedAtRef.current[selectedId ?? ''] ?? 0} />
+            )}
+            {cancelNotice && (
+              <div
+                data-testid="session-cancel-notice"
+                className="rounded-lg border border-border bg-surface px-3 py-2 text-[11px] text-fg-subtle flex items-start gap-1.5"
+              >
+                <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="break-words">{cancelNotice}</span>
+              </div>
             )}
             {error && (
               <div className="rounded-lg border border-danger-fg/40 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">

@@ -56,6 +56,12 @@ export interface AgentSessionHandle {
    * 可核对的验证记录（如 HC-16 映射），不能由驱动自报。
    */
   readonly capabilityPassport?: AgentCapabilitySnapshot
+  /**
+   * 可选：驱动是否支持按 `AgentPromptOptions.signal` 取消当前正在运行的根回合。
+   * 缺省 / false 视为不支持（zcode 的 resume 适配器就没有）；服务对这类驱动取消会返回 false，
+   * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
+   */
+  readonly supportsTurnCancel?: boolean
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
 }

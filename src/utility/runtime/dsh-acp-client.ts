@@ -481,6 +481,8 @@ export class DshAcpSession {
   readonly capabilities = { streams: true, structuredOutput: false } as const
   /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
   readonly capabilityPassport: AgentCapabilitySnapshot
+  /** prompt 的 signal 会发 session/cancel 并中止当前根回合（不停止后代） */
+  readonly supportsTurnCancel = true
 
   constructor(private readonly opts: DshAcpSessionOptions) {
     this.runtimeId = opts.runtimeId ?? 'cli_dsh'

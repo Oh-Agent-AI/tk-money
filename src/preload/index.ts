@@ -314,6 +314,9 @@ const api: AdeRendererApi = {
         phase?: AgentSessionPhase
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
+    /** 只取消这条会话当前正在运行的根回合；返回 false 表示没有活动回合或引擎不支持，不关闭会话 */
+    cancelTurn: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_CANCEL_TURN, { sessionId }),
     answerPermission: (sessionId: string, requestId: number | string, optionId: string | null) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION, {
         sessionId,

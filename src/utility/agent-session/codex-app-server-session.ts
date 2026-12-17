@@ -139,6 +139,8 @@ export class CodexAppServerSession implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
   readonly capabilityPassport = codexAppServerSessionCapabilitySnapshot()
+  /** prompt 的 signal 会发 turn/interrupt 并中止当前根回合 */
+  readonly supportsTurnCancel = true
 
   private readonly log: (line: string) => void
   private child: ChildProcessWithoutNullStreams | null = null
