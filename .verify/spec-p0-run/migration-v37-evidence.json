@@ -1,0 +1,40 @@
+{
+  "migrations": [
+    {
+      "version": 37,
+      "name": "agent_session_run_links_v37"
+    },
+    {
+      "version": 36,
+      "name": "scheduler_hooks_v36"
+    },
+    {
+      "version": 35,
+      "name": "worker_collaboration_v35"
+    }
+  ],
+  "purposeCols": [
+    {
+      "cid": 15,
+      "name": "purpose",
+      "type": "TEXT",
+      "notnull": 1,
+      "dflt_value": "'interactive'",
+      "pk": 0
+    }
+  ],
+  "linkTable": {
+    "name": "agent_session_run_links"
+  },
+  "purposeCounts": [
+    {
+      "purpose": "interactive",
+      "c": 16
+    }
+  ],
+  "linkCount": {
+    "c": 0
+  },
+  "backupExists": true,
+  "backupSize": 1232896
+}
