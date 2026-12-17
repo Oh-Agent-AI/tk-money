@@ -9,6 +9,7 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
+  AgentSessionRunLink,
   AgentSessionTitleSource,
   AppSettings,
   Approval,
@@ -170,14 +171,18 @@ import {
   appendAgentSessionEvent,
   closeActiveAgentSessions,
   createAgentSession,
+  createAgentSessionRunLink,
   deleteAgentSession,
   getAgentSession,
+  getAgentSessionRunLink,
   listAgentSessionEvents,
+  listAgentSessionRunLinks,
   listAgentSessions,
   listAgentSessionSummaries,
   setAgentSessionWorkDir,
   updateAgentSession,
-  updateAgentSessionTitle
+  updateAgentSessionTitle,
+  type CreateAgentSessionRunLinkInput
 } from './agent-sessions'
 import { getAppSettings, updateAppSettings } from './settings'
 import { getBotProfile, updateBotProfile } from './bot-profiles'
@@ -484,6 +489,20 @@ export class AdeStore {
 
   listAgentSessionEvents(sessionId: string, afterSeq = 0): AgentSessionEvent[] {
     return listAgentSessionEvents(this, sessionId, afterSeq)
+  }
+
+  /** 业务 Run ↔ 根 Session 的显式归属链接（一个 Run 一条根会话链接） */
+  createAgentSessionRunLink(input: CreateAgentSessionRunLinkInput): AgentSessionRunLink {
+    return createAgentSessionRunLink(this, input)
+  }
+
+  getAgentSessionRunLink(runId: string): AgentSessionRunLink | null {
+    return getAgentSessionRunLink(this, runId)
+  }
+
+  /** 一条会话被哪些 Run 使用过（按建立链接的先后） */
+  listAgentSessionRunLinks(sessionId: string): AgentSessionRunLink[] {
+    return listAgentSessionRunLinks(this, sessionId)
   }
 
   // ==================== Runtime Bindings ====================

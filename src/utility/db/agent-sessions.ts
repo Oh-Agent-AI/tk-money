@@ -2,6 +2,7 @@ import type {
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
+  AgentSessionRunLink,
   AgentSessionSurface,
   AgentSessionSummary,
   AgentSessionTitleSource,
@@ -9,7 +10,7 @@ import type {
   UpdateAgentSessionInput
 } from '../../shared/contracts'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
-import { rowToAgentSession, rowToAgentSessionEvent } from './rows'
+import { rowToAgentSession, rowToAgentSessionEvent, rowToAgentSessionRunLink } from './rows'
 import type { AdeStore } from './store'
 
 // ==================== Agent Sessions ====================
@@ -33,8 +34,8 @@ export function createAgentSession(
     .prepare(
       `INSERT INTO agent_sessions (
         id, project_id, agent_role, runtime_id, native_session_id,
-        model_override, effort, surface, status, created_at, updated_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        model_override, effort, surface, purpose, status, created_at, updated_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -45,6 +46,7 @@ export function createAgentSession(
       input.modelOverride ?? null,
       input.effort ?? null,
       input.surface ?? 'panel',
+      input.purpose ?? 'interactive',
       input.status ?? 'active',
       now,
       now,
@@ -113,6 +115,7 @@ export function listAgentSessionSummaries(
           WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count
        FROM agent_sessions s
        WHERE s.project_id = ? AND s.surface = ?
+         AND s.purpose = 'interactive'
          AND EXISTS (SELECT 1 FROM agent_session_events e
           WHERE e.session_id = s.id AND e.type = 'user')
        ORDER BY s.last_active_at DESC, s.created_at DESC`
@@ -277,4 +280,84 @@ export function listAgentSessionEvents(
     )
     .all(sessionId, afterSeq) as SqlRow[]
   return rows.map(rowToAgentSessionEvent)
+}
+
+export interface CreateAgentSessionRunLinkInput {
+  runId: string
+  sessionId: string
+  inputVersion?: string | null
+  configurationFingerprint?: string | null
+  workDir?: string | null
+}
+
+/**
+ * 把业务 Run 显式链接到一条 task_run 根会话。
+ * 归属字段（taskId / projectId / agentRole / runtimeId）只从宿主已登记的 Run 与 Session 推导，
+ * 不接受调用方另行声明；用途不是 task_run 的会话不能挂到 Run 上。
+ */
+export function createAgentSessionRunLink(
+  store: AdeStore,
+  input: CreateAgentSessionRunLinkInput
+): AgentSessionRunLink {
+  const run = store.getAgentRun(input.runId)
+  if (!run) {
+    throw new Error(`Agent run not found: ${input.runId}`)
+  }
+  const session = getAgentSession(store, input.sessionId)
+  if (!session) {
+    throw new Error(`Agent session not found: ${input.sessionId}`)
+  }
+  if (session.purpose !== 'task_run') {
+    throw new Error('只能把 task_run 用途的会话关联到业务 Run')
+  }
+  if (
+    session.projectId !== run.projectId ||
+    session.agentRole !== run.agentRole ||
+    session.runtimeId !== run.runtimeId
+  ) {
+    throw new Error('会话与 Run 的项目、角色或运行时不一致，不能建立归属')
+  }
+  const existing = getAgentSessionRunLink(store, run.id)
+  if (existing) {
+    throw new Error(
+      existing.sessionId === session.id
+        ? `Agent run ${run.id} 已关联会话 ${session.id}`
+        : `Agent run ${run.id} 已关联另一条会话 ${existing.sessionId}`
+    )
+  }
+  store.db
+    .prepare(
+      `INSERT INTO agent_session_run_links (
+        run_id, session_id, task_id, project_id,
+        input_version, configuration_fingerprint, work_dir, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      run.id,
+      session.id,
+      run.taskId,
+      run.projectId,
+      input.inputVersion ?? null,
+      input.configurationFingerprint ?? null,
+      input.workDir ?? null,
+      nowIso()
+    )
+  return getAgentSessionRunLink(store, run.id)!
+}
+
+export function getAgentSessionRunLink(store: AdeStore, runId: string): AgentSessionRunLink | null {
+  const row = store.db
+    .prepare('SELECT * FROM agent_session_run_links WHERE run_id = ?')
+    .get(runId) as SqlRow | undefined
+  return row ? rowToAgentSessionRunLink(row) : null
+}
+
+/** 一条会话被哪些 Run 使用过（按建立链接的先后）；用于跨 Run 复用同一 Session 的校验与审计 */
+export function listAgentSessionRunLinks(store: AdeStore, sessionId: string): AgentSessionRunLink[] {
+  const rows = store.db
+    .prepare(
+      'SELECT * FROM agent_session_run_links WHERE session_id = ? ORDER BY created_at ASC, run_id ASC'
+    )
+    .all(sessionId) as SqlRow[]
+  return rows.map(rowToAgentSessionRunLink)
 }

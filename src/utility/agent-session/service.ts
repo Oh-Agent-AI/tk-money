@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 import type {
+  AgentRun,
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
@@ -13,6 +14,7 @@ import type {
   AgentSessionSurface,
   AgentTurnUsage,
   OpenAgentSessionInput,
+  OpenRunAgentSessionInput,
   AgentSessionEventRecord
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
@@ -129,6 +131,18 @@ interface ActivePrompt {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
+}
+
+interface RunSessionSnapshot {
+  inputVersion: string | null
+  configurationFingerprint: string | null
+  workDir: string | null
+}
+
+function normalizeSnapshotValue(value: string | null | undefined): string | null {
+  if (value == null) return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
 }
 
 function emptyBuffer(now: number): StreamBuffer {
@@ -259,7 +273,7 @@ export class AgentSessionService {
     return this.store.listAgentSessions(projectId)
   }
 
-  /** 会话列表：只列给某个界面用的会话（面板不看 Bot 的对话回合），标题取第一条用户消息 */
+  /** 会话列表：只列 interactive 用途里给某个界面用的会话（不含 Bot 的回合与 task_run 业务会话），标题取第一条用户消息 */
   listSessionSummaries(projectId: string, surface: AgentSessionSurface = 'panel'): AgentSessionSummary[] {
     return this.store.listAgentSessionSummaries(projectId, surface).map((summary) => ({
       ...summary,
@@ -353,6 +367,7 @@ export class AgentSessionService {
           session.agentRole === input.agentRole &&
           session.runtimeId === runtimeId &&
           session.surface === surface &&
+          session.purpose === 'interactive' &&
           session.status === 'active'
       )
     // 新建：同引擎已经在线的会话先结束（它仍留在列表里，之后可以续接），否则下面会直接复用它。
@@ -390,6 +405,183 @@ export class AgentSessionService {
     const fresh = this.store.getAgentSession(record.id)!
     this.sessionsById.set(fresh.id, fresh)
     return fresh
+  }
+
+  /**
+   * 为业务 Run 打开（或复用）它自己的 task_run 根会话（SPEC V0.1 EQ-09、§4.2）。
+   *
+   * - 归属只从宿主已登记的 AgentRun/Task 推导，不按 project+role+runtime+surface 猜测：
+   *   新 Run 默认新建自己的根会话，不会撞到 panel/bot 或别的 Run 的会话；
+   * - 同一 Run 再次调用返回同一条已链接会话，并按保存的 nativeSessionId 续接；
+   * - 传入 sessionId 可让新 Run 显式续接旧的 task_run 会话：必须 project/role/runtime 一致，
+   *   inputVersion/configurationFingerprint/workDir 三项快照齐全且与已有全部链接完全一致，
+   *   且该会话没有被另一个 running/queued Run 占用；否则抛错，不静默新建或降级；
+   * - 快照只覆盖宿主给出的输入/配置/目录，不代表业务授权、预算或“上次已执行动作”已恢复；
+   *   这些仍由 Run/Grant/Checkpoint 负责（本切片未实现）。
+   */
+  async openForRun(input: OpenRunAgentSessionInput): Promise<AgentSession> {
+    const run = this.store.getAgentRun(input.runId)
+    if (!run) {
+      throw new Error(`Agent run not found: ${input.runId}`)
+    }
+    if (!AGENT_SESSION_RUNTIMES.includes(run.runtimeId as (typeof AGENT_SESSION_RUNTIMES)[number])) {
+      throw new Error(
+        `运行时 ${run.runtimeId} 暂不支持常驻 Agent 会话；当前支持：${AGENT_SESSION_RUNTIMES.join(', ')}`
+      )
+    }
+    if (!this.store.getTask(run.taskId)) {
+      throw new Error(`Task not found for agent run: ${run.taskId}`)
+    }
+
+    const existingLink = this.store.getAgentSessionRunLink(run.id)
+    if (existingLink) {
+      if (input.sessionId !== undefined && input.sessionId !== existingLink.sessionId) {
+        throw new Error(
+          `Agent run ${run.id} 已关联会话 ${existingLink.sessionId}，不能改绑 ${input.sessionId}`
+        )
+      }
+      const requested: RunSessionSnapshot = {
+        inputVersion:
+          input.inputVersion === undefined
+            ? existingLink.inputVersion
+            : normalizeSnapshotValue(input.inputVersion),
+        configurationFingerprint:
+          input.configurationFingerprint === undefined
+            ? existingLink.configurationFingerprint
+            : normalizeSnapshotValue(input.configurationFingerprint),
+        workDir:
+          input.workDir === undefined ? existingLink.workDir : normalizeSnapshotValue(input.workDir)
+      }
+      if (
+        requested.inputVersion !== existingLink.inputVersion ||
+        requested.configurationFingerprint !== existingLink.configurationFingerprint ||
+        requested.workDir !== existingLink.workDir
+      ) {
+        throw new Error(
+          'Run 已关联的会话快照不一致（inputVersion / configurationFingerprint / workDir），拒绝复用'
+        )
+      }
+      const session = this.store.getAgentSession(existingLink.sessionId)
+      if (!session) {
+        throw new Error(`Agent session not found: ${existingLink.sessionId}`)
+      }
+      this.assertRunSessionOwner(session, run)
+      const modelOverride =
+        input.modelOverride === undefined ? session.modelOverride : input.modelOverride
+      const effort = input.effort === undefined ? session.effort : input.effort
+      await this.ensureSession(session, modelOverride, effort)
+      const fresh = this.store.getAgentSession(session.id)!
+      this.sessionsById.set(fresh.id, fresh)
+      return fresh
+    }
+
+    const project = this.store.getProject(run.projectId)
+    const snapshot: RunSessionSnapshot = {
+      inputVersion:
+        input.inputVersion !== undefined
+          ? normalizeSnapshotValue(input.inputVersion)
+          : normalizeSnapshotValue(run.inputVersion),
+      configurationFingerprint:
+        input.configurationFingerprint === undefined
+          ? null
+          : normalizeSnapshotValue(input.configurationFingerprint),
+      workDir:
+        input.workDir !== undefined
+          ? normalizeSnapshotValue(input.workDir)
+          : normalizeSnapshotValue(project?.projectDir)
+    }
+
+    let session: AgentSession
+    if (input.sessionId) {
+      const target = this.store.getAgentSession(input.sessionId)
+      if (!target) {
+        throw new Error(`Agent session not found: ${input.sessionId}`)
+      }
+      this.assertRunSessionOwner(target, run)
+      if (!snapshot.inputVersion || !snapshot.configurationFingerprint || !snapshot.workDir) {
+        throw new Error(
+          '复用已有 Run 会话必须提供完整的 inputVersion、configurationFingerprint 与 workDir 快照'
+        )
+      }
+      const previousLinks = this.store.listAgentSessionRunLinks(target.id)
+      for (const link of previousLinks) {
+        if (
+          link.inputVersion !== snapshot.inputVersion ||
+          link.configurationFingerprint !== snapshot.configurationFingerprint ||
+          link.workDir !== snapshot.workDir
+        ) {
+          throw new Error(
+            '已有会话的 inputVersion / configurationFingerprint / workDir 快照与新 Run 不一致，拒绝复用'
+          )
+        }
+        const previousRun = this.store.getAgentRun(link.runId)
+        if (
+          previousRun &&
+          previousRun.id !== run.id &&
+          (previousRun.status === 'running' || previousRun.status === 'queued')
+        ) {
+          throw new Error(`会话仍被另一个未结束的 Run ${previousRun.id} 占用，不能同时复用`)
+        }
+      }
+      session = target
+      this.store.createAgentSessionRunLink({
+        runId: run.id,
+        sessionId: session.id,
+        inputVersion: snapshot.inputVersion,
+        configurationFingerprint: snapshot.configurationFingerprint,
+        workDir: snapshot.workDir
+      })
+    } else {
+      session = this.store.createAgentSession({
+        projectId: run.projectId,
+        agentRole: run.agentRole,
+        runtimeId: run.runtimeId,
+        modelOverride: input.modelOverride ?? null,
+        effort: input.effort ?? null,
+        // 用途是 task_run（不是聊天界面）；列表、open() 复用与交互式权限路径都按 purpose 隔离
+        surface: 'panel',
+        purpose: 'task_run'
+      })
+      if (snapshot.workDir) {
+        session = this.store.setAgentSessionWorkDir(session.id, snapshot.workDir)
+      }
+      this.store.createAgentSessionRunLink({
+        runId: run.id,
+        sessionId: session.id,
+        inputVersion: snapshot.inputVersion,
+        configurationFingerprint: snapshot.configurationFingerprint,
+        workDir: snapshot.workDir
+      })
+    }
+
+    this.sessionsById.set(session.id, session)
+    const modelOverride =
+      input.modelOverride === undefined ? session.modelOverride : input.modelOverride
+    const effort = input.effort === undefined ? session.effort : input.effort
+    await this.ensureSession(session, modelOverride, effort)
+    const fresh = this.store.getAgentSession(session.id)!
+    this.sessionsById.set(fresh.id, fresh)
+    return fresh
+  }
+
+  /** task_run 会话只能属于同一 project / role / runtime 的 Run；交互式会话不能改归属 */
+  private assertRunSessionOwner(session: AgentSession, run: AgentRun): void {
+    if (session.purpose !== 'task_run') {
+      throw new Error('只有 purpose=task_run 的会话可以作为业务 Run 的根会话')
+    }
+    if (
+      session.projectId !== run.projectId ||
+      session.agentRole !== run.agentRole ||
+      session.runtimeId !== run.runtimeId
+    ) {
+      throw new Error('会话与 Run 的项目、角色或运行时不一致')
+    }
+  }
+
+  /** 查询 Run 当前关联的根会话；没有链接或会话已删除时返回 null */
+  getRunSession(runId: string): AgentSession | null {
+    const link = this.store.getAgentSessionRunLink(runId)
+    return link ? this.store.getAgentSession(link.sessionId) : null
   }
 
   /** 调用方指定了模型或强度，且和会话记录里的不一样（空串和 null 都算「用默认」） */
@@ -497,6 +689,12 @@ export class AgentSessionService {
     return true
   }
 
+  /** 按 Run 取消它根会话的当前根回合；没有链接、没有活动回合或驱动不支持时返回 false */
+  cancelRun(runId: string): boolean {
+    const link = this.store.getAgentSessionRunLink(runId)
+    return link ? this.cancelTurn(link.sessionId) : false
+  }
+
   /** 取消当前回合或关闭会话时，把这条会话尚未答复的权限请求按拒绝收尾（optionId=null） */
   private denyPendingPermissions(sessionId: string): void {
     for (const key of [...this.permissionResolvers.keys()]) {
@@ -524,7 +722,7 @@ export class AgentSessionService {
     this.turns.set(sessionId, turn)
     let promptText = text
     // 只有面板会话在新原生会话首条消息前加指路行与（续接失败时的）历史摘录；管家会话不掺东西
-    if (fresh.surface === 'panel') {
+    if (fresh.surface === 'panel' && fresh.purpose === 'interactive') {
       const needGuide = this.pendingGuide.delete(sessionId)
       const needExcerpt = this.pendingExcerpt.delete(sessionId)
       const guideLine = needGuide
@@ -603,7 +801,7 @@ export class AgentSessionService {
     if (result.stopReason === 'cancelled' || result.stopReason === 'error') return false
     if (typeof session.readNativeTitle !== 'function') return false
     const fresh = this.store.getAgentSession(sessionId)
-    if (!fresh || fresh.surface !== 'panel') return false
+    if (!fresh || fresh.surface !== 'panel' || fresh.purpose !== 'interactive') return false
     if (fresh.titleSource === 'user' || fresh.title?.trim()) return false
     return this.store.getAppSettings().agentAutoName
   }
@@ -619,7 +817,14 @@ export class AgentSessionService {
     this.adoptedInRun.add(sessionId)
     try {
       const current = this.store.getAgentSession(sessionId)
-      if (!current || current.surface !== 'panel' || session.isClosed) return
+      if (
+        !current ||
+        current.surface !== 'panel' ||
+        current.purpose !== 'interactive' ||
+        session.isClosed
+      ) {
+        return
+      }
       if (current.titleSource === 'user' || current.title?.trim()) return
       if (typeof session.readNativeTitle !== 'function') return
 
@@ -725,7 +930,11 @@ export class AgentSessionService {
       }
       return recordedWorkDir
     }
-    if (!record.nativeSessionId && record.surface === 'panel') {
+    if (
+      !record.nativeSessionId &&
+      record.surface === 'panel' &&
+      record.purpose === 'interactive'
+    ) {
       const project = this.store.getProject(record.projectId)
       const projectDir = project?.projectDir?.trim() ?? ''
       if (projectDir) {
@@ -764,11 +973,11 @@ export class AgentSessionService {
       }
 
       const onEvent = (event: AgentDriverEvent): void => this.handleSessionEvent(current.id, event)
-      // bot 会话不传 onPermission：权限请求一律 cancelled；面板会话保持人工审批
+      // 只有 interactive 的 panel 会话保持人工审批；bot 与 task_run 不传 onPermission（权限请求按取消处理）
       const onPermission =
-        current.surface === 'bot'
-          ? undefined
-          : (request: DshPermissionRequest) => this.handlePermission(current.id, request)
+        current.purpose === 'interactive' && current.surface !== 'bot'
+          ? (request: DshPermissionRequest) => this.handlePermission(current.id, request)
+          : undefined
 
       let session: AgentSessionHandle
       if (isSessionDriverRuntime(current.runtimeId)) {
@@ -815,7 +1024,7 @@ export class AgentSessionService {
         })
         this.sessionsById.set(current.id, updated)
         // 面板会话：新原生会话首条消息带指路行；续接失败退回新开时落 notice 并带对话摘录（spec §8.4）
-        if (current.surface === 'panel') {
+        if (current.surface === 'panel' && current.purpose === 'interactive') {
           if (!previousNativeId) {
             this.pendingGuide.add(current.id)
           } else if (started.sessionId && started.sessionId !== previousNativeId) {

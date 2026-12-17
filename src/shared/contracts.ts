@@ -755,6 +755,12 @@ export type AgentSessionTitleSource = 'model' | 'user'
 /** 会话给哪个界面用：bot = 项目 Bot 的对话回合，panel = Agent 会话面板 */
 export type AgentSessionSurface = 'bot' | 'panel'
 
+/**
+ * 会话用途（与 surface 分开）：interactive = 面板/Bot 的交互聊天；
+ * task_run = 业务 Run 的根执行会话，只由 Run 归属与复用规则管理，不进聊天列表、不被 open() 复用。
+ */
+export type AgentSessionPurpose = 'interactive' | 'task_run'
+
 /** Bot 回合所处的阶段（含换会话前整理摘要）；面板会话为 null */
 export type AgentSessionPhase = 'interpret' | 'plan' | 'summarize'
 
@@ -793,6 +799,8 @@ export interface AgentSession {
   lastActiveAt: string
   /** 这个会话给哪个界面用（v11 起必填；v10 的旧记录在迁移里补成 panel） */
   surface: AgentSessionSurface
+  /** 这个会话用来做什么（v37 起必填；旧记录在迁移里补成 interactive） */
+  purpose: AgentSessionPurpose
 }
 
 export interface CreateAgentSessionInput {
@@ -804,6 +812,8 @@ export interface CreateAgentSessionInput {
   effort?: string | null
   status?: AgentSessionStatus
   surface?: AgentSessionSurface
+  /** 默认 interactive */
+  purpose?: AgentSessionPurpose
 }
 
 export interface UpdateAgentSessionInput {
@@ -833,6 +843,33 @@ export interface OpenAgentSessionInput {
   surface?: AgentSessionSurface
   /** 新建：同一个引擎已经有在线会话也先把它结束、另开一个（旧会话仍在列表里，可以续接） */
   fresh?: boolean
+}
+
+/** 业务 Run 的原生根会话入口：runId 指向宿主已登记的 AgentRun，归属由 Run/Task 推导 */
+export interface OpenRunAgentSessionInput {
+  runId: string
+  /**
+   * 显式续接已有 task_run 会话（新 Run 复用旧 Session），必须与旧链接的
+   * inputVersion / configurationFingerprint / workDir 完全一致；不传则新 Run 新建自己的根会话。
+   */
+  sessionId?: string
+  modelOverride?: string | null
+  effort?: string | null
+  inputVersion?: string | null
+  configurationFingerprint?: string | null
+  workDir?: string | null
+}
+
+/** Run ↔ Session 的显式归属：一个 Run 一条根会话链接；同一 Session 可被多个 Run 顺序复用（须校验快照） */
+export interface AgentSessionRunLink {
+  runId: string
+  sessionId: string
+  taskId: string
+  projectId: string
+  inputVersion: string | null
+  configurationFingerprint: string | null
+  workDir: string | null
+  createdAt: string
 }
 
 export interface AgentSessionSendResult {

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 36
+export const SCHEMA_VERSION = 37
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1950,6 +1950,38 @@ const MIGRATIONS: MigrationSpec[] = [
           ON lifecycle_hook_deliveries(check_key);
       `)
     }
+  },
+  {
+    version: 37,
+    name: 'agent_session_run_links_v37',
+    up: (db) => {
+      // SPEC V0.1 EQ-09：业务 Run 与原生根 Session 的显式归属（一 Run 一条根会话链接），
+      // 以及与交互式 panel/bot 聊天分开的用途。旧会话一律视为 interactive。
+      addColumnIfMissing(
+        db,
+        'agent_sessions',
+        'purpose',
+        "TEXT NOT NULL DEFAULT 'interactive' CHECK (purpose IN ('interactive', 'task_run'))"
+      )
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_session_run_links (
+          run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          input_version TEXT,
+          configuration_fingerprint TEXT,
+          work_dir TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_session_run_links_session
+          ON agent_session_run_links(session_id);
+        CREATE INDEX IF NOT EXISTS idx_agent_session_run_links_task
+          ON agent_session_run_links(task_id);
+        CREATE INDEX IF NOT EXISTS idx_agent_session_run_links_project
+          ON agent_session_run_links(project_id);
+      `)
+    }
   }
 ]
 
@@ -2052,7 +2084,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v35 新增 Worker 独立 scope、资源租约、产物共享与协作消息表，升级前留一份可回退备份
       { exists: hasSchema, version: 35, suffix: 'worker-collaboration-v35' },
       // v36 新增持久化调度、候选检查/租约/逐笔回执与生命周期 hook 来源/重放账本，升级前留一份可回退备份
-      { exists: hasSchema, version: 36, suffix: 'scheduler-hooks-v36' }
+      { exists: hasSchema, version: 36, suffix: 'scheduler-hooks-v36' },
+      // v37 新增业务 Run ↔ 根 Session 归属链接与会话用途，升级前留一份可回退备份
+      { exists: hasSchema, version: 37, suffix: 'agent-session-links-v37' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||
