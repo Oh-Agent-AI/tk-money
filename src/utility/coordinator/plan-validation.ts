@@ -56,6 +56,7 @@ export const PLAN_ISSUE_CODES = {
   EXECUTION_REQUIRED: 'EXECUTION_REQUIRED',
   EXECUTION_CONTRACT_INVALID: 'EXECUTION_CONTRACT_INVALID',
   BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER: 'BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER',
+  BROWSER_INTERACTION_TEST_NOT_ENABLED: 'BROWSER_INTERACTION_TEST_NOT_ENABLED',
   HUMAN_CHANNEL_REQUIRED: 'HUMAN_CHANNEL_REQUIRED',
   EXECUTION_UNSUPPORTED: 'EXECUTION_UNSUPPORTED',
   PUBLISH_OUTPUT_UNSUPPORTED: 'PUBLISH_OUTPUT_UNSUPPORTED',
@@ -299,13 +300,21 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
   }
 
   if (execution.browserResearch) {
-    // 结构化授权是唯一授权依据：pending 候选、CEO 原文里的网址与网页内容都不算。
-    const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, projectId, { now: ctx.now })
-    for (const origin of execution.browserResearch.allowedOrigins) {
-      if (!authorizedOrigins.has(origin)) {
-        add(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
-          `浏览器研究来源 ${origin} 没有当前项目内有效的结构化授权（待审批、已过期、已撤销或不属于当前任务）`,
-          '请由 CEO 在项目设置 → 浏览器来源授权中明确批准该来源候选（待审批候选不算授权），或改用有效授权内的来源；模型、网页内容和自由文本不能自行授权。')
+    if (execution.browserResearch.allowInteractionTest === true) {
+      if (process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE !== '1') {
+        add(PLAN_ISSUE_CODES.BROWSER_INTERACTION_TEST_NOT_ENABLED, 'execution.browserResearch.allowInteractionTest',
+          '本地浏览器交互测试未由宿主显式启用（需要 ADE_BROWSER_RESEARCH_ALLOW_PRIVATE=1）',
+          '这是宿主级隔离测试开关，不能让模型或计划自行开启；关闭该测试任务，或由宿主在自有机上显式开启后重试。')
+      }
+    } else {
+      // 结构化授权是唯一授权依据：pending 候选、CEO 原文里的网址与网页内容都不算。
+      const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, projectId, { now: ctx.now })
+      for (const origin of execution.browserResearch.allowedOrigins) {
+        if (!authorizedOrigins.has(origin)) {
+          add(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
+            `浏览器研究来源 ${origin} 没有当前项目内有效的结构化授权（待审批、已过期、已撤销或不属于当前任务）`,
+            '请由 CEO 在项目设置 → 浏览器来源授权中明确批准该来源候选（待审批候选不算授权），或改用有效授权内的来源；模型、网页内容和自由文本不能自行授权。')
+        }
       }
     }
   }
@@ -434,11 +443,18 @@ export function validateTaskBeforeExecution(store: AdeStore, task: Task, now: Da
     push(PLAN_ISSUE_CODES.WARMUP_SKU, 'skuId', `账号「${account.name}」处于 warmup 阶段，不能执行引用 SKU 的对外推广或挂车任务`)
   }
   if (task.execution?.browserResearch) {
-    const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, task.projectId, { taskId: task.id, now })
-    for (const origin of task.execution.browserResearch.allowedOrigins) {
-      if (!authorizedOrigins.has(origin)) {
-        push(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
-          `浏览器研究来源 ${origin} 的任务授权已过期、被撤销或未覆盖当前任务`)
+    if (task.execution.browserResearch.allowInteractionTest === true) {
+      if (process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE !== '1') {
+        push(PLAN_ISSUE_CODES.BROWSER_INTERACTION_TEST_NOT_ENABLED, 'execution.browserResearch.allowInteractionTest',
+          '宿主本地浏览器交互测试开关已关闭，不能继续使用该测试任务')
+      }
+    } else {
+      const authorizedOrigins = browserSourceOriginsAuthorizedFor(store, task.projectId, { taskId: task.id, now })
+      for (const origin of task.execution.browserResearch.allowedOrigins) {
+        if (!authorizedOrigins.has(origin)) {
+          push(PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER, 'execution.browserResearch',
+            `浏览器研究来源 ${origin} 的任务授权已过期、被撤销或未覆盖当前任务`)
+        }
       }
     }
   }

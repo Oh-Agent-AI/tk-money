@@ -27,7 +27,7 @@ import {
   type OutputSpec,
   type TaskExecution
 } from './execution-contract'
-import { normalizeResearchOrigins } from './browser-harness'
+import { normalizeBrowserInteractionTestOrigins, normalizeResearchOrigins } from './browser-harness'
 import {
   resolveRuntimeAdapterCapability,
   type RuntimeAdapterCapabilityOptions,
@@ -497,15 +497,26 @@ export function parseTaskExecution(
     if (!Array.isArray(rawOrigins) || rawOrigins.some((origin) => typeof origin !== 'string')) {
       return { error: '执行契约的 browserResearch.allowedOrigins 必须是字符串列表' }
     }
-    const normalized = normalizeResearchOrigins(rawOrigins as string[])
+    const allowInteractionTest = (record.browserResearch as Record<string, unknown>).allowInteractionTest
+    if (allowInteractionTest !== undefined && typeof allowInteractionTest !== 'boolean') {
+      return { error: '执行契约的 browserResearch.allowInteractionTest 必须是布尔值' }
+    }
+    const normalized = allowInteractionTest === true
+      ? normalizeBrowserInteractionTestOrigins(rawOrigins as string[])
+      : normalizeResearchOrigins(rawOrigins as string[])
     if (normalized.rejected.length > 0) {
       const detail = normalized.rejected.map((item) => `${item.raw}（${item.reason}）`).join('；')
       return { error: `执行契约的浏览器研究来源不合法：${detail}` }
     }
     if (normalized.origins.length === 0) {
-      return { error: '浏览器研究契约至少需要一项明确允许的公开来源 origin' }
+      return { error: allowInteractionTest === true
+        ? '浏览器交互测试契约至少需要一项明确的本地/私网测试站点 origin'
+        : '浏览器研究契约至少需要一项明确允许的公开来源 origin' }
     }
-    browserResearch = { allowedOrigins: normalized.origins }
+    browserResearch = {
+      allowedOrigins: normalized.origins,
+      ...(allowInteractionTest === true ? { allowInteractionTest: true } : {})
+    }
   }
   return {
     execution: {
@@ -599,7 +610,10 @@ export function parseProposedExecution(
   let browserResearch: TaskExecution['browserResearch']
   if (record.browserResearch != null) {
     const origins = (record.browserResearch as Record<string, unknown>).allowedOrigins as string[]
-    const normalized = normalizeResearchOrigins(origins)
+    const allowInteractionTest = (record.browserResearch as Record<string, unknown>).allowInteractionTest === true
+    const normalized = allowInteractionTest
+      ? normalizeBrowserInteractionTestOrigins(origins)
+      : normalizeResearchOrigins(origins)
     if (normalized.rejected.length > 0 || normalized.origins.length === 0) {
       const originIssues: ContractIssue[] = normalized.rejected.map((item) => ({
         path: 'browserResearch.allowedOrigins',
@@ -613,7 +627,10 @@ export function parseProposedExecution(
       }
       return { error: `执行契约的浏览器研究来源不合法：${describeContractIssues(originIssues)}`, issues: originIssues }
     }
-    browserResearch = { allowedOrigins: normalized.origins }
+    browserResearch = {
+      allowedOrigins: normalized.origins,
+      ...(allowInteractionTest ? { allowInteractionTest: true } : {})
+    }
   }
 
   const execution: ExecutionWithWorkspaceLimits = {
@@ -672,7 +689,9 @@ export function classifyExecution(input: {
     if (execution.runtimeMode !== 'workspace') {
       return { kind: 'blocked', execution, reason: '浏览器只读研究工具仅在受控工作区模式（runtimeMode=workspace）可用。' }
     }
-    const normalizedOrigins = normalizeResearchOrigins(execution.browserResearch.allowedOrigins)
+    const normalizedOrigins = execution.browserResearch.allowInteractionTest === true
+      ? normalizeBrowserInteractionTestOrigins(execution.browserResearch.allowedOrigins)
+      : normalizeResearchOrigins(execution.browserResearch.allowedOrigins)
     if (normalizedOrigins.rejected.length > 0 || normalizedOrigins.origins.length === 0) {
       return { kind: 'blocked', execution, reason: '浏览器研究契约的 allowedOrigins 不合法或为空。' }
     }

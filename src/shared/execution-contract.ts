@@ -104,7 +104,7 @@ export interface TaskExecution {
    * Host-validated origins for the read-only anonymous browser research tools.
    * Only generic_agent + runtimeMode=workspace accepts this field (see classifyExecution).
    */
-  browserResearch?: { allowedOrigins: string[] }
+  browserResearch?: { allowedOrigins: string[]; allowInteractionTest?: boolean }
 }
 
 // ==================== 字段形状 ====================
@@ -148,8 +148,11 @@ export const OUTPUT_SPEC_SHAPE: ContractObjectShape = {
 }
 
 export const BROWSER_RESEARCH_SHAPE: ContractObjectShape = {
-  optional: [],
-  fields: { allowedOrigins: { kind: 'string_array' } }
+  optional: ['allowInteractionTest'],
+  fields: {
+    allowedOrigins: { kind: 'string_array' },
+    allowInteractionTest: { kind: 'boolean' }
+  }
 }
 
 /**

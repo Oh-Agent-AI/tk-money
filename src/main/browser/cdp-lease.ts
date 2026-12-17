@@ -2,7 +2,15 @@ import type { WebContents } from 'electron'
 
 export interface ElectronDebuggerLease {
   release: () => void
-  sendCommand: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
+  /**
+   * `sessionId` is the flattened CDP child-session id (used by upstream
+   * ZCode OOPIF helpers). Electron's debugger API accepts it as the third arg.
+   */
+  sendCommand: <T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string
+  ) => Promise<T>
 }
 
 interface DebuggerEntry {
@@ -130,7 +138,8 @@ export function acquireElectronDebugger(webContents: WebContents): ElectronDebug
 
     sendCommand: async <T = unknown>(
       method: string,
-      params?: Record<string, unknown>
+      params?: Record<string, unknown>,
+      sessionId?: string
     ): Promise<T> => {
       if (released) {
         throw new Error(`Cannot send CDP command "${method}": debugger lease already released`)
@@ -139,7 +148,7 @@ export function acquireElectronDebugger(webContents: WebContents): ElectronDebug
       if (!webContents.debugger.isAttached()) {
         throw new Error(`Cannot send CDP command "${method}": debugger is no longer attached`)
       }
-      const result = await webContents.debugger.sendCommand(method, params)
+      const result = await webContents.debugger.sendCommand(method, params, sessionId)
       return result as T
     }
   }

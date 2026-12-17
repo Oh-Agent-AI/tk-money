@@ -29,6 +29,7 @@ export function browserResearchOriginsInPlanItem(item: unknown): string[] {
   const record = asRecord(item) as PlanLikeItem | null
   const execution = asRecord(record?.execution)
   const browser = asRecord(execution?.browserResearch)
+  if (browser?.allowInteractionTest === true) return []
   const allowed = browser?.allowedOrigins
   if (!Array.isArray(allowed)) return []
   return allowed.filter((origin): origin is string => typeof origin === 'string')

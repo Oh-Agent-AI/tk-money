@@ -53,7 +53,10 @@ import {
   type WorkerWorkspaceResumeState,
   type WorkerWorkspaceResumeStateLoad
 } from './worker-checkpoints'
-import { RESEARCH_BROWSER_CAPABILITIES } from '../../shared/browser-harness'
+import {
+  BROWSER_INTERACTION_CAPABILITIES,
+  RESEARCH_BROWSER_CAPABILITIES
+} from '../../shared/browser-harness'
 import {
   createBrowserResearchGrant,
   createBrowserWorkspaceBridge,
@@ -584,13 +587,20 @@ export async function executeGenericAgentTask(ctx: {
     let browserGrantId: string | null = null
     try {
       if (execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0) {
+        const interactionTest = execution.browserResearch.allowInteractionTest === true
+        if (interactionTest && process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE !== '1') {
+          throw new Error('BROWSER_INTERACTION_TEST_NOT_ENABLED：本地浏览器交互测试需要宿主显式开启测试开关')
+        }
+        const allowedCapabilities = interactionTest
+          ? [...RESEARCH_BROWSER_CAPABILITIES, ...BROWSER_INTERACTION_CAPABILITIES]
+          : [...RESEARCH_BROWSER_CAPABILITIES]
         // The host (not model output) issues the origin-scoped Grant for this Run.
         const grant = await createBrowserResearchGrant({
           projectId: task.projectId,
           taskId: task.id,
           runId: run.id,
           allowedOrigins: execution.browserResearch.allowedOrigins,
-          allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES],
+          allowedCapabilities,
           ttlMs: 30 * 60_000
         })
         browserGrantId = grant.id
@@ -603,7 +613,7 @@ export async function executeGenericAgentTask(ctx: {
           action: 'browser.grant_created',
           eventType: 'browser_grant',
           decision: 'allowed',
-          reason: `浏览器只读研究 Grant：${grant.allowedOrigins.join('、')}`,
+          reason: `${interactionTest ? '本地浏览器交互测试' : '浏览器只读研究'} Grant：${grant.allowedOrigins.join('、')}`,
           metadata: {
             runId: run.id,
             grantId: grant.id,

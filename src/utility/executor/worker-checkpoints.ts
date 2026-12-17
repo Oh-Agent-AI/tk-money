@@ -60,9 +60,11 @@ export function workerCheckpointScopeKey(projectId: string, taskId: string): str
  */
 export function workerCheckpointPolicyFingerprint(execution: TaskExecution, browserAvailable: boolean): string {
   const limits = readExecutionLimits(execution)
+  const browserInteractionTest = execution.browserResearch?.allowInteractionTest === true
   const operations = [...workspaceOperationsForContract({
     outputs: execution.expectedOutputs,
-    browserAvailable
+    browserAvailable,
+    browserInteractionAvailable: browserAvailable && browserInteractionTest
   })].sort()
   const origins = execution.browserResearch?.allowedOrigins ?? []
   return checkpointContentHash({
@@ -77,6 +79,7 @@ export function workerCheckpointPolicyFingerprint(execution: TaskExecution, brow
       maxActionsPerRun: limits.maxActionsPerRun
     },
     browserOrigins: [...origins].sort(),
+    browserInteractionTest,
     runtimeMode: execution.runtimeMode ?? null
   })
 }

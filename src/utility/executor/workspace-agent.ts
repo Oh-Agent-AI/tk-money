@@ -56,6 +56,7 @@ import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact
 import { ArtifactInputError } from './artifact-input'
 import type { BrowserWorkspaceBridge } from '../browser/browser-client'
 import { isBrowserToolName } from '../browser/browser-client'
+import { BROWSER_INTERACTION_CAPABILITIES } from '../../shared/browser-harness'
 import { readSkillChunk, SKILL_READ_DEFAULT_CHARS, SKILL_READ_MAX_CHARS, type WorkerSkillDocument } from './skill-prompt'
 import type {
   WorkerCheckpointAttemptLimits,
@@ -314,6 +315,11 @@ export async function runWorkspaceAgent(input: {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
     recordInputReads, browser
   } = input
+  const browserInteractionAvailable = Boolean(
+    browser &&
+    execution.browserResearch?.allowInteractionTest === true &&
+    BROWSER_INTERACTION_CAPABILITIES.every((capability) => browser.allowedCapabilities.includes(capability))
+  )
   const skillDocuments = new Map((input.skillDocuments ?? []).map((document) => [document.id, document]))
   const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, request.runtimeId)
   const workspaceGap = workspaceRuntimeGapReason(request.runtimeId, runtimeCapabilityOptions)
@@ -335,7 +341,7 @@ export async function runWorkspaceAgent(input: {
     execution,
     outputs,
     browserGrant: browser
-      ? { grantId: browser.grantId, allowedOrigins: browser.allowedOrigins }
+      ? { grantId: browser.grantId, allowedOrigins: browser.allowedOrigins, allowedCapabilities: browser.allowedCapabilities }
       : null
   })
   if (!authorizationResult.ok) {
@@ -348,6 +354,7 @@ export async function runWorkspaceAgent(input: {
     outputs,
     inputs: artifactInputs.inputs,
     browserAvailable: Boolean(browser),
+    browserInteractionAvailable,
     authorization,
     hostObservations: runtimeCapabilityOptions.hostObservations
   })
@@ -861,7 +868,7 @@ export async function runWorkspaceAgent(input: {
       })))}`
     ] : []),
     ...(browser
-      ? [`浏览器研究授权（宿主签发，仅限 origin：${browser.allowedOrigins.join('、')}）。browser_open 无需参数；url 必须属于这些 origin；导航回执 status 必须为 loaded 才能观察。`]
+      ? [`浏览器研究授权（宿主签发，仅限 origin：${browser.allowedOrigins.join('、')}）。browser_open 无需参数；url 必须属于这些 origin；导航回执 status 必须为 loaded 才能观察。browser_snapshot 的 semantic.elements 是宿主签发的不透明 ref，仅绑定该次 pageRevision 且一次性；需要时重新观察，不能构造 selector 或 CDP。${browserInteractionAvailable ? '本次为显式开启的本地测试交互授权：仅可对上述本地/私网测试站点使用 browser_click/browser_fill/browser_wait；每个 ref 仅能消费一次，动作后必须重新快照；这仍不是生产写入授权。' : '当前只读授权不包含 browser_click/browser_fill/browser_wait。'}`]
       : []),
     'agent_read_input 输入 {"artifactId":"...", "offset":0, "maxBytes":16384}；只按返回的字节范围读取，必须结合 eof/nextOffset 判断是否读完。',
     'agent_write_delivery 输入 {"key":"...", "body":"完整正文"}；写入或替换草稿；修改前可用 agent_read_delivery 分块读回当前草稿。',
@@ -1216,7 +1223,10 @@ export async function runWorkspaceAgent(input: {
             const receiptValue = payload.receipt as Record<string, unknown> | undefined
             const snapshotValue = payload.snapshot as Record<string, unknown> | undefined
             if (receiptValue) {
-              for (const field of ['status', 'errorCode', 'pageRevision', 'finalUrl', 'sha256', 'screenshotId', 'leaseId']) {
+              for (const field of [
+                'status', 'errorCode', 'pageRevision', 'finalUrl', 'sha256', 'screenshotId', 'leaseId',
+                'operationId', 'kind', 'beforeRevision', 'afterRevision', 'targetRef'
+              ]) {
                 const value = receiptValue[field]
                 if (typeof value === 'string' || typeof value === 'number') meta[field] = value
               }
@@ -1225,8 +1235,15 @@ export async function runWorkspaceAgent(input: {
               meta.pageRevision = snapshotValue.pageRevision
               meta.totalChars = snapshotValue.totalChars
               meta.truncated = snapshotValue.truncated
+              const semantic = snapshotValue.semantic as Record<string, unknown> | undefined
+              if (semantic) {
+                meta.semanticAvailable = true
+                meta.semanticTruncated = semantic.truncated
+                meta.semanticElementCount = Array.isArray(semantic.elements) ? semantic.elements.length : 0
+                meta.iframesOmitted = semantic.iframesOmitted
+              }
             }
-            record(toolId, null, turn, true, '宿主已执行浏览器只读工具', meta)
+            record(toolId, null, turn, true, browserInteractionAvailable ? '宿主已执行浏览器工具（本地测试交互模式）' : '宿主已执行浏览器只读工具', meta)
             continue
           }
           const rawInput = workspaceToolInputFromAction(toolId, action)

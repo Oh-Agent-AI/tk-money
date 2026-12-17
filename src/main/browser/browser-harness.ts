@@ -1,19 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { session as electronSession, WebContentsView } from 'electron'
-import type { Session } from 'electron'
+import type { BrowserWindow, Session } from 'electron'
 import {
   BROWSER_CAPABILITIES,
   BROWSER_POLICY_VERSION,
+  isPrivateBrowserHost,
   normalizeAllowedCapabilities,
   normalizeBrowserUrl,
   normalizeResearchOrigins,
   type BrowserCapability,
+  type BrowserActionKind,
+  type BrowserActionResultReceipt,
+  type BrowserActionStatus,
   type BrowserCloseReceipt,
   type BrowserGrant,
   type BrowserLease,
   type BrowserScreenshotReceipt,
+  type BrowserSemanticSnapshot,
   type BrowserSnapshot,
   type BrowserToolEnvelope,
   type BrowserToolName,
@@ -27,6 +32,14 @@ import {
   type BrowserPolicyBlock,
   type BrowserSessionPolicyHandle
 } from './session-policy'
+import { acquireElectronDebugger, type ElectronDebuggerLease } from './cdp-lease'
+import {
+  captureSemanticSnapshot,
+  createZCodeControlledView,
+  executeSemanticLocatorAction,
+  type BrowserPlaywrightLocatorAction,
+  type SemanticElementDraft
+} from './semantic-adapter'
 
 const DEFAULT_GRANT_TTL_MS = 30 * 60_000
 const MAX_GRANT_TTL_MS = 2 * 60 * 60_000
@@ -35,6 +48,20 @@ const DEFAULT_SNAPSHOT_CHARS = 8_000
 const MAX_SNAPSHOT_CHARS = 20_000
 const MAX_SNAPSHOT_TEXT = 60_000
 const MAX_AUDIT_EVENTS = 500
+const DEFAULT_ACTION_TIMEOUT_MS = 5_000
+const MAX_WAIT_TIMEOUT_MS = 10_000
+const ACTION_SETTLE_MS = 75
+const ACTION_NAVIGATION_WAIT_MS = 1_500
+const MAX_ACTION_REASON_CHARS = 500
+const MAX_FILL_VALUE_BYTES = 10_000
+const SEMANTIC_VIEWPORT = { width: 1280, height: 900 } as const
+
+interface SemanticRefBinding extends SemanticElementDraft {
+  revision: string
+  used: boolean
+}
+
+type MutableActionReceipt = BrowserActionResultReceipt
 
 export class BrowserHarnessError extends Error {
   readonly code: string
@@ -59,6 +86,7 @@ export interface BrowserHarnessAuditEvent {
     | 'snapshot'
     | 'screenshot'
     | 'policy.blocked'
+    | 'action'
   grantId?: string
   leaseId?: string
   sessionId?: string
@@ -70,6 +98,8 @@ export interface BrowserHarnessAuditEvent {
   pageRevision?: string
   sha256?: string
   reason?: string
+  operationId?: string
+  action?: BrowserActionKind
 }
 
 interface GrantRecord extends BrowserGrant {
@@ -98,6 +128,12 @@ interface ResearchSessionRecord {
   lastNavigation: NavigationReceipt | null
   lastBlock: BrowserPolicyBlock | null
   inFlight: { requestId: string; cancelReason: string | null } | null
+  cdpLease: ElectronDebuggerLease | null
+  semanticRefs: Map<string, SemanticRefBinding>
+  semanticRevision: string | null
+  actionAbort: AbortController | null
+  actionTail: Promise<void>
+  semanticHostWindow: BrowserWindow | null
   destroyed: boolean
 }
 
@@ -114,6 +150,11 @@ export interface BrowserHarnessOptions {
    * Planner/model output can never turn this on.
    */
   allowPrivateOrigins?: boolean
+  /**
+   * Creates an isolated hidden host window for the semantic browser view.
+   * Never attach the research WebContentsView to the visible app window.
+   */
+  createSemanticHostWindow?: () => BrowserWindow
 }
 
 function defaultId(prefix: string): string {
@@ -218,6 +259,7 @@ export class BrowserHarness {
   private readonly navigationTimeoutMs: number
   private readonly policyVersion: string
   private readonly allowPrivateOrigins: boolean
+  private readonly createSemanticHostWindow?: () => BrowserWindow
 
   private readonly grants = new Map<string, GrantRecord>()
   private readonly leases = new Map<string, LeaseRecord>()
@@ -232,6 +274,7 @@ export class BrowserHarness {
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS
     this.policyVersion = options.policyVersion ?? BROWSER_POLICY_VERSION
     this.allowPrivateOrigins = options.allowPrivateOrigins === true
+    this.createSemanticHostWindow = options.createSemanticHostWindow
   }
 
   // -----------------------------------------------------------------------
@@ -272,6 +315,16 @@ export class BrowserHarness {
     const capabilities = normalizeAllowedCapabilities(request.allowedCapabilities)
     if (capabilities.length === 0) {
       throw new BrowserHarnessError('BROWSER_GRANT_INVALID', 'Grant 未包含任何浏览器能力')
+    }
+    if (capabilities.some((capacity) => capacity === 'click' || capacity === 'fill' || capacity === 'wait')) {
+      if (!this.allowPrivateOrigins ||
+          normalized.origins.some((origin) => !isPrivateBrowserHost(new URL(origin).hostname))) {
+        throw new BrowserHarnessError(
+          'BROWSER_INTERACTION_TEST_ORIGINS_ONLY',
+          '浏览器交互能力只允许在显式开启的环回/私网测试环境中签发',
+          '由宿主设置 ADE_BROWSER_RESEARCH_ALLOW_PRIVATE=1 并使用本地测试站点；不要对公开或生产站点授权交互'
+        )
+      }
     }
     const ttl = Math.max(
       1_000,
@@ -465,7 +518,7 @@ export class BrowserHarness {
       throw new BrowserHarnessError(
         'BROWSER_CAPABILITY_DENIED',
         `该 Grant 未授权浏览器能力：${capability}`,
-        '该项目首轮仅开放只读研究能力；不要尝试超出授权的动作'
+        '交互能力必须由宿主在签发 Grant 时逐项显式加入；旧只读 Grant 不会自动升级'
       )
     }
   }
@@ -492,9 +545,13 @@ export class BrowserHarness {
         sandbox: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
-        webviewTag: false
+        webviewTag: false,
+        // The session is intentionally not attached to a visible window. Keep
+        // layout/rAF alive so Playwright actionability checks are not frozen.
+        backgroundThrottling: false
       }
     })
+    view.setBounds({ x: 0, y: 0, width: 1280, height: 900 })
     const uninstallWcPolicy = installWebContentsNavigationPolicy(view.webContents, {
       kind: 'research',
       allowedOrigins: grant.allowedOrigins,
@@ -516,6 +573,12 @@ export class BrowserHarness {
       lastNavigation: null,
       lastBlock: null,
       inFlight: null,
+      cdpLease: null,
+      semanticRefs: new Map(),
+      semanticRevision: null,
+      actionAbort: null,
+      actionTail: Promise.resolve(),
+      semanticHostWindow: null,
       destroyed: false
     }
     try {
@@ -529,6 +592,7 @@ export class BrowserHarness {
     view.webContents.on('did-navigate-in-page', (_event, url) => {
       record.currentUrl = String(url ?? '')
       record.pageRevision = this.computeRevision(record.currentUrl, record.currentTitle)
+      this.invalidateSemantics(record)
     })
     view.webContents.on('page-title-updated', (_event, title) => {
       record.currentTitle = String(title ?? '')
@@ -541,9 +605,38 @@ export class BrowserHarness {
     })
     view.webContents.on('render-process-gone', () => {
       record.destroyed = true
+      record.actionAbort?.abort()
+      this.invalidateSemantics(record)
     })
     view.webContents.on('destroyed', () => {
       record.destroyed = true
+      record.actionAbort?.abort()
+      this.invalidateSemantics(record)
+    })
+    view.webContents.on('did-start-navigation', (details, _url, isInPlace, legacyMainFrame) => {
+      const isMainFrame = typeof details.isMainFrame === 'boolean'
+        ? details.isMainFrame
+        : legacyMainFrame === true
+      const sameDocument = typeof details.isSameDocument === 'boolean'
+        ? details.isSameDocument
+        : isInPlace === true
+      if (isMainFrame && !sameDocument) {
+        record.pageRevision = null
+        this.invalidateSemantics(record)
+      }
+    })
+    view.webContents.on('did-finish-load', () => {
+      if (record.destroyed || record.view.webContents.isDestroyed()) return
+      try {
+        record.currentUrl = record.view.webContents.getURL() || record.currentUrl
+        record.currentTitle = record.view.webContents.getTitle() || record.currentTitle
+        record.pageRevision = this.computeRevision(record.currentUrl, record.currentTitle)
+        record.semanticRefs.clear()
+        record.semanticRevision = null
+        this.syncLeaseViews(record)
+      } catch {
+        // The navigation activity's own receipt checks whether state is usable.
+      }
     })
     this.sessions.set(grant.sessionId, record)
     return record
@@ -565,8 +658,23 @@ export class BrowserHarness {
   }
 
   private destroySession(record: ResearchSessionRecord, reason: string): void {
+    record.actionAbort?.abort()
+    this.invalidateSemantics(record)
+    const semanticHostWindow = record.semanticHostWindow
+    record.semanticHostWindow = null
+    try {
+      record.cdpLease?.release()
+    } catch {
+      // ignore
+    }
+    record.cdpLease = null
     if (record.destroyed) {
       this.sessions.delete(record.sessionId)
+      try {
+        if (semanticHostWindow && !semanticHostWindow.isDestroyed()) semanticHostWindow.close()
+      } catch {
+        // ignore
+      }
       return
     }
     record.destroyed = true
@@ -583,6 +691,11 @@ export class BrowserHarness {
     }
     try {
       if (!record.view.webContents.isDestroyed()) record.view.webContents.close()
+    } catch {
+      // ignore
+    }
+    try {
+      if (semanticHostWindow && !semanticHostWindow.isDestroyed()) semanticHostWindow.close()
     } catch {
       // ignore
     }
@@ -644,6 +757,7 @@ export class BrowserHarness {
     record.lastBlock = null
     // Any navigation attempt invalidates the old page revision until load succeeds.
     record.pageRevision = null
+    this.invalidateSemantics(record)
     const epochMarker = { requestId, cancelReason: null as string | null }
     record.inFlight = epochMarker
     const wc = record.view.webContents
@@ -823,6 +937,51 @@ export class BrowserHarness {
       )
     }
     const extracted = normalizeExtractedDom(raw)
+    let semantic: BrowserSemanticSnapshot | undefined
+    let semanticError: string | undefined
+    this.invalidateSemantics(record)
+    try {
+      if (!record.cdpLease) {
+        record.cdpLease = acquireElectronDebugger(record.view.webContents)
+      }
+      const view = createZCodeControlledView(record.view.webContents, record.cdpLease)
+      const captured = await captureSemanticSnapshot(view)
+      if (record.destroyed || record.pageRevision !== before) {
+        throw new BrowserHarnessError(
+          'BROWSER_STALE_REVISION',
+          '观察期间页面已导航或关闭，本次快照作废',
+          '等待页面稳定后重新调用 browser_snapshot'
+        )
+      }
+      const elements = this.recordBoundElements(record, captured.elements, before)
+      semantic = {
+        pageRevision: before,
+        url: extracted.url || record.currentUrl,
+        title: extracted.title || record.currentTitle,
+        ariaTree: captured.ariaTree,
+        elements,
+        truncated: captured.truncated,
+        iframesOmitted: captured.iframesOmitted,
+        source: 'zcode_playwright_aria'
+      }
+    } catch (error) {
+      this.invalidateSemantics(record)
+      if (error instanceof BrowserHarnessError && error.code === 'BROWSER_STALE_REVISION') throw error
+      if (record.destroyed || record.pageRevision !== before) {
+        throw new BrowserHarnessError(
+          'BROWSER_STALE_REVISION',
+          '观察期间页面已导航或关闭，本次快照作废',
+          '等待页面稳定后重新调用 browser_snapshot'
+        )
+      }
+      semanticError = 'BROWSER_SEMANTIC_SNAPSHOT_FAILED'
+      try {
+        record.cdpLease?.release()
+      } catch {
+        // ignore
+      }
+      record.cdpLease = null
+    }
     const offset = Math.max(0, Math.floor(Number(options.offset ?? 0)) || 0)
     const requestedMax = Math.floor(Number(options.maxChars ?? DEFAULT_SNAPSHOT_CHARS)) || DEFAULT_SNAPSHOT_CHARS
     const maxChars = Math.max(1, Math.min(requestedMax, MAX_SNAPSHOT_CHARS))
@@ -843,7 +1002,9 @@ export class BrowserHarness {
       truncated: extracted.textTruncated || nextOffset !== null,
       links: extracted.links,
       headings: extracted.headings,
-      source: 'host_dom'
+      source: 'host_dom',
+      ...(semantic ? { semantic } : {}),
+      ...(semanticError ? { semanticError } : {})
     }
     this.audit({
       type: 'snapshot',
@@ -854,9 +1015,392 @@ export class BrowserHarness {
       runId: grant.runId,
       url: snapshot.url,
       pageRevision: before,
-      reason: `offset=${offset} chars=${slice.length}/${allText.length}`
+      reason: `offset=${offset} chars=${slice.length}/${allText.length} semantic=${semantic ? 'ok' : semanticError ?? 'skipped'}`
     })
     return snapshot
+  }
+
+  /** Serialize model-driven actions on one browser session. */
+  private async withActionLock<T>(record: ResearchSessionRecord, run: () => Promise<T>): Promise<T> {
+    const previous = record.actionTail
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    record.actionTail = current
+    await previous
+    try {
+      return await run()
+    } finally {
+      release()
+    }
+  }
+
+  private invalidateSemantics(record: ResearchSessionRecord): void {
+    record.semanticRefs.clear()
+    record.semanticRevision = null
+  }
+
+  private ensureSemanticHostWindow(record: ResearchSessionRecord): boolean {
+    if (record.semanticHostWindow && !record.semanticHostWindow.isDestroyed()) return true
+    record.semanticHostWindow = null
+    if (!this.createSemanticHostWindow) return false
+    let host: BrowserWindow | null = null
+    try {
+      host = this.createSemanticHostWindow()
+      host.contentView.addChildView(record.view)
+      record.view.setBounds({
+        x: 0,
+        y: 0,
+        width: SEMANTIC_VIEWPORT.width,
+        height: SEMANTIC_VIEWPORT.height
+      })
+      record.semanticHostWindow = host
+      if (!host.isVisible()) {
+        // Chromium only delivers CDP pointer input to a visible, composited
+        // renderer. The factory makes the window transparent, unfocusable and
+        // absent from the taskbar; showInactive does not steal user focus.
+        host.showInactive()
+      }
+      try {
+        record.view.webContents.focus()
+      } catch {
+        // Focus is best-effort; CDP input still targets the specific view.
+      }
+      return true
+    } catch {
+      try {
+        if (host && !host.isDestroyed()) host.close()
+      } catch {
+        // ignore
+      }
+      throw new BrowserHarnessError(
+        'BROWSER_SEMANTIC_HOST_UNAVAILABLE',
+        '无法创建隔离的隐藏浏览器宿主窗口，语义观察/动作保持关闭',
+        '让任务转人工，或在可用的桌面环境重试'
+      )
+    }
+  }
+
+  private syncLeaseViews(record: ResearchSessionRecord): void {
+    for (const leaseId of record.activeLeases) {
+      const recordLease = this.leases.get(leaseId)
+      if (!recordLease) continue
+      recordLease.lease.pageRevision = record.pageRevision
+      recordLease.lease.url = record.currentUrl || null
+    }
+  }
+
+  private actionEvidenceDir(sessionId: string): string {
+    return join(this.dataDir, 'browser-evidence', sessionId, 'actions')
+  }
+
+  private writeActionReceipt(
+    record: ResearchSessionRecord,
+    receipt: MutableActionReceipt,
+    mode: 'intent' | 'final' = 'final'
+  ): void {
+    const dir = this.actionEvidenceDir(record.sessionId)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const target = join(dir, `${receipt.operationId}.json`)
+    const body = JSON.stringify(receipt, null, 2)
+    if (mode === 'intent') {
+      writeFileSync(target, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      return
+    }
+    const temporary = `${target}.tmp-${process.pid}-${Date.now()}`
+    writeFileSync(temporary, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    renameSync(temporary, target)
+  }
+
+  private finishAction(
+    record: ResearchSessionRecord,
+    receipt: MutableActionReceipt,
+    status: BrowserActionStatus,
+    fields: { errorCode?: string; reason?: string } = {}
+  ): MutableActionReceipt {
+    receipt.status = status
+    receipt.capturedAt = iso(this.now())
+    if (fields.errorCode) receipt.errorCode = fields.errorCode
+    if (fields.reason) receipt.reason = fields.reason.slice(0, MAX_ACTION_REASON_CHARS)
+    try {
+      this.writeActionReceipt(record, receipt, 'final')
+    } catch {
+      // The pre-dispatch journal is already on disk. Never turn an action that
+      // may have been applied into a thrown failure that invites a blind retry.
+    }
+    return receipt
+  }
+
+  private recordBoundElements(
+    record: ResearchSessionRecord,
+    elements: SemanticElementDraft[],
+    revision: string
+  ): Array<{ ref: string; role: string; name: string }> {
+    record.semanticRefs.clear()
+    record.semanticRevision = revision
+    return elements.map((element) => {
+      const ref = this.id('bref')
+      record.semanticRefs.set(ref, {
+        internalRef: element.internalRef,
+        role: element.role,
+        name: element.name,
+        revision,
+        used: false
+      })
+      return { ref, role: element.role, name: element.name }
+    })
+  }
+
+  async click(
+    leaseId: string,
+    ref: string,
+    expectedRevision: string
+  ): Promise<BrowserActionResultReceipt> {
+    return this.performAction({ kind: 'click', leaseId, ref, expectedRevision })
+  }
+
+  async fill(
+    leaseId: string,
+    ref: string,
+    value: string,
+    expectedRevision: string
+  ): Promise<BrowserActionResultReceipt> {
+    return this.performAction({ kind: 'fill', leaseId, ref, value, expectedRevision })
+  }
+
+  async wait(
+    leaseId: string,
+    ref: string,
+    condition: 'visible' | 'hidden',
+    timeoutMs: number,
+    expectedRevision?: string
+  ): Promise<BrowserActionResultReceipt> {
+    return this.performAction({
+      kind: 'wait',
+      leaseId,
+      ref,
+      condition,
+      timeoutMs,
+      ...(expectedRevision ? { expectedRevision } : {})
+    })
+  }
+
+  private async performAction(input: {
+    kind: BrowserActionKind
+    leaseId: string
+    ref: string
+    expectedRevision?: string
+    value?: string
+    condition?: 'visible' | 'hidden'
+    timeoutMs?: number
+  }): Promise<BrowserActionResultReceipt> {
+    const initial = this.requireLease(input.leaseId)
+    const initialGrant = this.grants.get(initial.record.lease.grantId)!
+    this.assertCapability(initialGrant, input.kind)
+
+    return this.withActionLock(initial.session, async () => {
+      const { record: leaseRecord, session: record } = this.requireLease(input.leaseId)
+      const grant = this.grants.get(leaseRecord.lease.grantId)!
+      this.assertCapability(grant, input.kind)
+      if (!record.pageRevision) {
+        throw new BrowserHarnessError(
+          'BROWSER_NO_PAGE',
+          '当前会话没有可操作的已加载页面',
+          '先通过 browser_navigate 获取 loaded 回执，再调用 browser_snapshot'
+        )
+      }
+      if (input.kind !== 'wait' && !input.expectedRevision) {
+        throw new BrowserHarnessError('BROWSER_STALE_REVISION', '该动作必须携带最新快照的 expectedRevision')
+      }
+      if (input.expectedRevision && input.expectedRevision !== record.pageRevision) {
+        throw new BrowserHarnessError(
+          'BROWSER_STALE_REVISION',
+          '页面已变化，expectedRevision 与当前 pageRevision 不一致',
+          '重新调用 browser_snapshot，使用新 revision 和新 ref；不要重放旧动作'
+        )
+      }
+      if (record.semanticRevision !== record.pageRevision) {
+        throw new BrowserHarnessError(
+          'BROWSER_SEMANTIC_SNAPSHOT_REQUIRED',
+          '缺少与当前页面 revision 绑定的语义快照',
+          '先成功调用支持语义快照的 browser_snapshot，再使用其中的 ref'
+        )
+      }
+      const binding = record.semanticRefs.get(input.ref)
+      if (!binding || binding.revision !== record.pageRevision) {
+        throw new BrowserHarnessError(
+          'BROWSER_STALE_REF',
+          '引用的元素不属于当前有效语义快照',
+          '重新调用 browser_snapshot 获取新的 ref'
+        )
+      }
+      if (binding.used) {
+        throw new BrowserHarnessError(
+          'BROWSER_REF_USED',
+          '该元素引用已经被使用；一个 ref 只能触发一次动作',
+          '重新调用 browser_snapshot 后再选择动作'
+        )
+      }
+
+      if (!record.cdpLease) {
+        try {
+          record.cdpLease = acquireElectronDebugger(record.view.webContents)
+        } catch (error) {
+          throw new BrowserHarnessError(
+            'BROWSER_SEMANTIC_UNAVAILABLE',
+            '无法连接 Electron 的 CDP debugger，拒绝执行未经验证的浏览器动作',
+            '让任务转人工或在可用的受控桌面环境重试'
+          )
+        }
+      }
+      if (input.kind === 'click' && !this.ensureSemanticHostWindow(record)) {
+        throw new BrowserHarnessError(
+          'BROWSER_SEMANTIC_HOST_UNAVAILABLE',
+          '当前宿主没有可用的隔离浏览器窗口，拒绝执行受控交互',
+          '仅宿主装配隐藏窗口后才能使用语义交互；普通匿名研究仍保持只读'
+        )
+      }
+
+      const beforeUrl = record.currentUrl || record.view.webContents.getURL()
+      const beforeRevision = record.pageRevision
+      const operationId = this.id('bact')
+      const receipt: MutableActionReceipt = {
+        operationId,
+        kind: input.kind,
+        grantId: grant.id,
+        leaseId: input.leaseId,
+        sessionId: record.sessionId,
+        projectId: grant.projectId,
+        taskId: grant.taskId,
+        runId: grant.runId,
+        targetRef: input.ref,
+        beforeUrl,
+        afterUrl: null,
+        beforeRevision,
+        afterRevision: null,
+        status: 'unknown',
+        capturedAt: iso(this.now()),
+        evidenceRefs: [operationId]
+      }
+      // Write the uncertain state before dispatch. A crash leaves an explicit
+      // unknown receipt instead of silently losing the action.
+      this.writeActionReceipt(record, receipt, 'intent')
+
+      binding.used = true
+      const controller = new AbortController()
+      record.actionAbort = controller
+      const selector = `aria-ref=${binding.internalRef}`
+      const action: BrowserPlaywrightLocatorAction = input.kind === 'click'
+        ? { name: 'locator', operation: 'click', selector }
+        : input.kind === 'fill'
+          ? { name: 'locator', operation: 'fill', selector, value: input.value ?? '', replace: true }
+          : {
+              name: 'locator',
+              operation: 'waitFor',
+              selector,
+              state: input.condition ?? 'visible'
+            }
+      const timeoutMs = input.kind === 'wait'
+        ? Math.max(100, Math.min(MAX_WAIT_TIMEOUT_MS, Math.floor(input.timeoutMs ?? 3_000)))
+        : DEFAULT_ACTION_TIMEOUT_MS
+      const view = createZCodeControlledView(record.view.webContents, record.cdpLease)
+
+      try {
+        let result
+        try {
+          result = await executeSemanticLocatorAction(view, action, timeoutMs, controller.signal)
+        } catch {
+          const finalReceipt = this.finishAction(record, receipt, 'unknown', {
+            errorCode: 'BROWSER_ACTION_OUTCOME_UNKNOWN',
+            // Never echo page exception text: a page handler for a filled field
+            // could include the secret input in its thrown message.
+            reason: input.kind === 'fill'
+              ? '填写动作异常，结果未知；回执不记录输入内容'
+              : '浏览器动作异常，结果未知'
+          })
+          this.auditAction(finalReceipt, record)
+          return finalReceipt
+        }
+
+        if (result.kind === 'cancelled') {
+          const finalReceipt = this.finishAction(record, receipt, 'blocked', {
+            errorCode: 'BROWSER_ACTION_CANCELLED',
+            reason: '浏览器动作在执行前或执行过程中被取消'
+          })
+          this.auditAction(finalReceipt, record)
+          return finalReceipt
+        }
+        if (result.kind === 'timeout') {
+          const finalReceipt = this.finishAction(record, receipt, 'failed', {
+            errorCode: 'BROWSER_ACTION_TIMEOUT',
+            reason: result.reason
+          })
+          this.auditAction(finalReceipt, record)
+          return finalReceipt
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, ACTION_SETTLE_MS))
+        if (record.destroyed) {
+          const finalReceipt = this.finishAction(record, receipt, 'unknown', {
+            errorCode: 'BROWSER_SESSION_CLOSED',
+            reason: '动作派发后浏览器会话关闭，无法确认动作结果'
+          })
+          this.auditAction(finalReceipt, record)
+          return finalReceipt
+        }
+        // If the action began a document navigation, wait briefly for its
+        // did-finish-load revision instead of reporting the old page revision.
+        const deadline = Date.now() + ACTION_NAVIGATION_WAIT_MS
+        while (!record.pageRevision && !record.destroyed && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        const wc = record.view.webContents
+        if (!record.destroyed && !wc.isDestroyed()) {
+          try {
+            record.currentUrl = wc.getURL() || record.currentUrl
+            record.currentTitle = wc.getTitle() || record.currentTitle
+          } catch {
+            // The revision remains whatever the navigation events last set.
+          }
+        }
+        if (record.pageRevision) {
+          // A successful model action advances the host epoch. Even when the
+          // URL did not change (React re-render, form fill), old refs are dead.
+          if (record.pageRevision === beforeRevision) {
+            record.pageRevision = this.computeRevision(record.currentUrl, record.currentTitle)
+          }
+          this.invalidateSemantics(record)
+          this.syncLeaseViews(record)
+        }
+        receipt.afterUrl = record.currentUrl || null
+        receipt.afterRevision = record.pageRevision
+        const finalReceipt = this.finishAction(record, receipt, 'applied')
+        this.auditAction(finalReceipt, record)
+        return finalReceipt
+      } finally {
+        if (record.actionAbort === controller) record.actionAbort = null
+      }
+    })
+  }
+
+  private auditAction(receipt: MutableActionReceipt, record: ResearchSessionRecord): void {
+    this.audit({
+      type: 'action',
+      operationId: receipt.operationId,
+      action: receipt.kind,
+      grantId: receipt.grantId,
+      leaseId: receipt.leaseId,
+      sessionId: receipt.sessionId,
+      taskId: receipt.taskId,
+      runId: receipt.runId,
+      url: receipt.afterUrl ?? receipt.beforeUrl,
+      status: receipt.status,
+      code: receipt.errorCode,
+      pageRevision: receipt.afterRevision ?? receipt.beforeRevision,
+      reason: receipt.reason
+    })
+    void record
   }
 
   async screenshot(leaseId: string, expectedRevision?: string): Promise<BrowserScreenshotReceipt> {
@@ -1033,6 +1577,62 @@ export class BrowserHarness {
         case 'browser_close': {
           const leaseId = String(args.leaseId ?? '').trim()
           const receipt = await this.close(leaseId, typeof args.reason === 'string' ? args.reason : undefined)
+          return { ok: true, result: { receipt } }
+        }
+        case 'browser_click': {
+          const leaseId = String(args.leaseId ?? '').trim()
+          const ref = String(args.ref ?? '').trim()
+          const expectedRevision = String(args.expectedRevision ?? '').trim()
+          if (!leaseId || !ref || !expectedRevision) {
+            throw new BrowserHarnessError(
+              'BROWSER_ACTION_INVALID_INPUT',
+              'browser_click 需要 leaseId、ref 和 expectedRevision'
+            )
+          }
+          const receipt = await this.click(leaseId, ref, expectedRevision)
+          return { ok: true, result: { receipt } }
+        }
+        case 'browser_fill': {
+          const leaseId = String(args.leaseId ?? '').trim()
+          const ref = String(args.ref ?? '').trim()
+          const expectedRevision = String(args.expectedRevision ?? '').trim()
+          if (!leaseId || !ref || !expectedRevision || typeof args.value !== 'string') {
+            throw new BrowserHarnessError(
+              'BROWSER_ACTION_INVALID_INPUT',
+              'browser_fill 需要 leaseId、ref、value 和 expectedRevision'
+            )
+          }
+          if (Buffer.byteLength(args.value, 'utf8') > MAX_FILL_VALUE_BYTES) {
+            throw new BrowserHarnessError(
+              'BROWSER_FILL_VALUE_TOO_LARGE',
+              `browser_fill 的 value 超过 ${MAX_FILL_VALUE_BYTES} 字节上限`
+            )
+          }
+          const receipt = await this.fill(leaseId, ref, args.value, expectedRevision)
+          return { ok: true, result: { receipt } }
+        }
+        case 'browser_wait': {
+          const leaseId = String(args.leaseId ?? '').trim()
+          const ref = String(args.ref ?? '').trim()
+          if (!leaseId || !ref) {
+            throw new BrowserHarnessError('BROWSER_ACTION_INVALID_INPUT', 'browser_wait 需要 leaseId 和 ref')
+          }
+          if (args.condition !== 'visible' && args.condition !== 'hidden') {
+            throw new BrowserHarnessError(
+              'BROWSER_ACTION_INVALID_INPUT',
+              'browser_wait 的 condition 只能是 visible 或 hidden'
+            )
+          }
+          const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+            ? args.timeoutMs
+            : 3_000
+          const receipt = await this.wait(
+            leaseId,
+            ref,
+            args.condition,
+            timeoutMs,
+            typeof args.expectedRevision === 'string' ? args.expectedRevision : undefined
+          )
           return { ok: true, result: { receipt } }
         }
         default:

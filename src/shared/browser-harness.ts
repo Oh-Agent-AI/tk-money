@@ -7,9 +7,16 @@
  * a grant: grants are only issued by host code (see src/main/browser/browser-harness.ts).
  */
 
-export type BrowserCapability = 'open' | 'navigate' | 'observe' | 'screenshot' | 'close'
+export type BrowserReadCapability = 'open' | 'navigate' | 'observe' | 'screenshot' | 'close'
+/**
+ * Interaction capabilities are separate from the legacy research set. They are
+ * never granted by omission: a caller must spell each one out in the request.
+ */
+export type BrowserInteractionCapability = 'click' | 'fill' | 'wait'
+export type BrowserCapability = BrowserReadCapability | BrowserInteractionCapability
 
-export const BROWSER_CAPABILITIES: readonly BrowserCapability[] = [
+/** The legacy five read-only capabilities. Kept as the default for old callers. */
+export const BROWSER_CAPABILITIES: readonly BrowserReadCapability[] = [
   'open',
   'navigate',
   'observe',
@@ -18,6 +25,17 @@ export const BROWSER_CAPABILITIES: readonly BrowserCapability[] = [
 ]
 
 export const RESEARCH_BROWSER_CAPABILITIES: readonly BrowserCapability[] = [...BROWSER_CAPABILITIES]
+
+export const BROWSER_INTERACTION_CAPABILITIES: readonly BrowserInteractionCapability[] = [
+  'click',
+  'fill',
+  'wait'
+]
+
+export const ALL_BROWSER_CAPABILITIES: readonly BrowserCapability[] = [
+  ...BROWSER_CAPABILITIES,
+  ...BROWSER_INTERACTION_CAPABILITIES
+]
 
 export type BrowserNavigationStatus = 'loaded' | 'failed' | 'cancelled' | 'blocked'
 
@@ -91,6 +109,32 @@ export interface BrowserSnapshot {
   links: BrowserSnapshotLink[]
   headings: BrowserSnapshotHeading[]
   source: 'host_dom'
+  /**
+   * Playwright ARIA observation, when the optional semantic adapter is
+   * available. Legacy text/link fields above remain the compatibility contract.
+   */
+  semantic?: BrowserSemanticSnapshot
+  /** Safe, non-page-derived error code when semantic observation was unavailable. */
+  semanticError?: string
+}
+
+export interface BrowserSemanticElement {
+  /** Opaque, host-issued reference valid only for the latest snapshot. */
+  ref: string
+  role: string
+  name: string
+}
+
+/** Version-bound semantic observation of the main frame only (v0.1). */
+export interface BrowserSemanticSnapshot {
+  pageRevision: string
+  url: string
+  title: string
+  ariaTree: string
+  elements: BrowserSemanticElement[]
+  truncated: boolean
+  iframesOmitted: number
+  source: 'zcode_playwright_aria'
 }
 
 export interface BrowserScreenshotReceipt {
@@ -141,6 +185,9 @@ export type BrowserToolName =
   | 'browser_snapshot'
   | 'browser_screenshot'
   | 'browser_close'
+  | 'browser_click'
+  | 'browser_fill'
+  | 'browser_wait'
 
 export const BROWSER_TOOL_NAMES: readonly BrowserToolName[] = [
   'browser_open',
@@ -149,6 +196,43 @@ export const BROWSER_TOOL_NAMES: readonly BrowserToolName[] = [
   'browser_screenshot',
   'browser_close'
 ]
+
+/** Interaction tools. They are never part of the legacy read-only offering. */
+export const BROWSER_INTERACTION_TOOL_NAMES: readonly BrowserToolName[] = [
+  'browser_click',
+  'browser_fill',
+  'browser_wait'
+]
+
+export const BROWSER_ALL_TOOL_NAMES: readonly BrowserToolName[] = [
+  ...BROWSER_TOOL_NAMES,
+  ...BROWSER_INTERACTION_TOOL_NAMES
+]
+
+export type BrowserActionKind = 'click' | 'fill' | 'wait'
+export type BrowserActionStatus = 'applied' | 'blocked' | 'failed' | 'unknown'
+
+/** Host-side result of one bounded browser interaction. Never contains fill values. */
+export interface BrowserActionResultReceipt {
+  operationId: string
+  kind: BrowserActionKind
+  grantId: string
+  leaseId: string
+  sessionId: string
+  projectId: string
+  taskId: string
+  runId: string
+  targetRef: string | null
+  beforeUrl: string
+  afterUrl: string | null
+  beforeRevision: string
+  afterRevision: string | null
+  status: BrowserActionStatus
+  capturedAt: string
+  evidenceRefs: string[]
+  errorCode?: string
+  reason?: string
+}
 
 export interface BrowserToolError {
   ok: false
@@ -293,6 +377,28 @@ export function normalizeResearchOrigins(
   return { origins, rejected }
 }
 
+/**
+ * Interaction testing is deliberately narrower than research: only loopback /
+ * private test origins are eligible. The public-entry parser still needs an
+ * explicit host test switch before it permits these origins at all.
+ */
+export function normalizeBrowserInteractionTestOrigins(rawOrigins: readonly string[]): NormalizedOrigins {
+  const normalized = normalizeResearchOrigins(rawOrigins, { allowPrivateOrigins: true })
+  const rejected = [...normalized.rejected]
+  const origins: string[] = []
+  for (const origin of normalized.origins) {
+    if (!isPrivateBrowserHost(new URL(origin).hostname)) {
+      rejected.push({
+        raw: origin,
+        reason: '浏览器交互测试只允许环回或私网测试站点，不能授权公开站点'
+      })
+      continue
+    }
+    origins.push(origin)
+  }
+  return { origins, rejected }
+}
+
 export function isUrlAllowedByOrigins(url: string, allowedOrigins: readonly string[]): boolean {
   const normalized = normalizeBrowserUrl(url)
   if (!normalized.ok) return false
@@ -303,6 +409,6 @@ export function normalizeAllowedCapabilities(
   raw: readonly BrowserCapability[] | undefined
 ): BrowserCapability[] {
   if (!raw) return [...BROWSER_CAPABILITIES]
-  const allowed = new Set(BROWSER_CAPABILITIES)
+  const allowed = new Set(ALL_BROWSER_CAPABILITIES)
   return [...new Set(raw)].filter((cap) => allowed.has(cap))
 }

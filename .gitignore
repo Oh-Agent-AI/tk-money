@@ -10,3 +10,5 @@ dist/
 .DS_Store
 *.tsbuildinfo
 debug.log
+.tmp-build/
+.tmp-spike-build/

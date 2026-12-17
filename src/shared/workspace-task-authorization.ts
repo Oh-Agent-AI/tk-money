@@ -16,9 +16,15 @@ import {
   type TaskExecution
 } from './execution-contract'
 import {
+  ALL_BROWSER_CAPABILITIES,
+  BROWSER_ALL_TOOL_NAMES,
+  BROWSER_CAPABILITIES,
+  BROWSER_INTERACTION_CAPABILITIES,
+  BROWSER_INTERACTION_TOOL_NAMES,
   BROWSER_TOOL_NAMES,
+  normalizeBrowserInteractionTestOrigins,
   normalizeResearchOrigins,
-  type BrowserToolName
+  type BrowserCapability
 } from './browser-harness'
 
 export const WORKSPACE_TASK_OPERATIONS = [
@@ -26,7 +32,7 @@ export const WORKSPACE_TASK_OPERATIONS = [
   'agent_write_delivery',
   'agent_read_delivery',
   'agent_capture_frame',
-  ...BROWSER_TOOL_NAMES
+  ...BROWSER_ALL_TOOL_NAMES
 ] as const
 
 export type WorkspaceTaskOperation = (typeof WORKSPACE_TASK_OPERATIONS)[number]
@@ -47,6 +53,8 @@ export interface WorkspaceBrowserGrantReference {
   /** Host-issued BrowserGrant id. The Main-process harness owns expiry/revocation. */
   readonly grantId: string
   readonly allowedOrigins: readonly string[]
+  /** Present for explicitly authorized local interaction tests only. */
+  readonly allowedCapabilities?: readonly BrowserCapability[]
 }
 
 export interface WorkspaceTaskAuthorization {
@@ -122,6 +130,7 @@ function sameOutputShape(left: readonly OutputSpec[], right: readonly OutputSpec
 export function workspaceOperationsForContract(input: {
   outputs: readonly OutputSpec[]
   browserAvailable?: boolean
+  browserInteractionAvailable?: boolean
 }): WorkspaceTaskOperation[] {
   const operations: WorkspaceTaskOperation[] = []
   if (input.outputs.length > 0) {
@@ -131,7 +140,12 @@ export function workspaceOperationsForContract(input: {
     }
   }
   if (input.browserAvailable === true) {
-    operations.push(...(BROWSER_TOOL_NAMES as readonly BrowserToolName[]))
+    operations.push(...BROWSER_TOOL_NAMES)
+  }
+  if (input.browserAvailable === true && input.browserInteractionAvailable === true) {
+    // Interaction operations are only unlocked by the explicit contract flag
+    // plus a host-issued Grant containing all interaction capabilities.
+    operations.push(...BROWSER_INTERACTION_TOOL_NAMES)
   }
   return operations
 }
@@ -152,8 +166,14 @@ function narrowedBrowserGrant(
   if (!grant || !nonEmpty(grant.grantId) || !grant.allowedOrigins || grant.allowedOrigins.length === 0) {
     return null
   }
-  const declared = normalizeResearchOrigins(execution.browserResearch?.allowedOrigins ?? [])
-  const granted = normalizeResearchOrigins([...grant.allowedOrigins])
+  const interactionTest = execution.browserResearch?.allowInteractionTest === true
+  const declaredRaw = execution.browserResearch?.allowedOrigins ?? []
+  const declared = interactionTest
+    ? normalizeBrowserInteractionTestOrigins(declaredRaw)
+    : normalizeResearchOrigins(declaredRaw)
+  const granted = interactionTest
+    ? normalizeBrowserInteractionTestOrigins([...grant.allowedOrigins])
+    : normalizeResearchOrigins([...grant.allowedOrigins])
   if (declared.rejected.length > 0 || declared.origins.length === 0 || granted.rejected.length > 0) {
     return null
   }
@@ -161,7 +181,11 @@ function narrowedBrowserGrant(
   const grantedSet = new Set(granted.origins)
   const origins = declared.origins.filter((origin) => grantedSet.has(origin))
   if (origins.length === 0) return null
-  return { grantId: grant.grantId, allowedOrigins: origins }
+  if (!interactionTest) return { grantId: grant.grantId, allowedOrigins: origins }
+  const sawCapability = new Set(grant.allowedCapabilities ?? [])
+  const allowed = new Set<BrowserCapability>(ALL_BROWSER_CAPABILITIES)
+  const allowedCapabilities = [...sawCapability].filter((capability) => allowed.has(capability))
+  return { grantId: grant.grantId, allowedOrigins: origins, allowedCapabilities }
 }
 
 /**
@@ -198,9 +222,15 @@ export function authorizeWorkspaceTask(input: WorkspaceTaskAuthorizationInput): 
     return { ok: false, reason: '工作区动作额度不合法，拒绝授权' }
   }
   const browserGrant = narrowedBrowserGrant(execution, input.browserGrant)
+  const browserInteractionAvailable = browserGrant !== null &&
+    execution.browserResearch?.allowInteractionTest === true &&
+    BROWSER_INTERACTION_CAPABILITIES.every((capability) =>
+      browserGrant.allowedCapabilities?.includes(capability) === true
+    )
   const operations = workspaceOperationsForContract({
     outputs: input.outputs,
-    browserAvailable: browserGrant !== null
+    browserAvailable: browserGrant !== null,
+    browserInteractionAvailable
   })
   return {
     ok: true,

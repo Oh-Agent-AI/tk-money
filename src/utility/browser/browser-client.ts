@@ -1,10 +1,11 @@
 import type {
   BrowserGrant,
+  BrowserCapability,
   BrowserToolEnvelope,
   BrowserToolName,
   CreateBrowserGrantRequest
 } from '../../shared/browser-harness'
-import { BROWSER_MAIN_RPC_METHODS, BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
+import { BROWSER_ALL_TOOL_NAMES, BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
 import { callMainRpc, isMainRpcAvailable } from './main-rpc'
 
 type MainRpcTransport = (method: string, params?: unknown) => Promise<unknown>
@@ -56,20 +57,22 @@ export async function callBrowserTool(
 export interface BrowserWorkspaceBridge {
   grantId: string
   allowedOrigins: string[]
+  allowedCapabilities: BrowserCapability[]
   call: (tool: BrowserToolName, args: Record<string, unknown>) => Promise<BrowserToolEnvelope>
 }
 
 export function createBrowserWorkspaceBridge(
-  grant: Pick<BrowserGrant, 'id' | 'allowedOrigins'>
+  grant: Pick<BrowserGrant, 'id' | 'allowedOrigins' | 'allowedCapabilities'>
 ): BrowserWorkspaceBridge {
   return {
     grantId: grant.id,
     allowedOrigins: [...grant.allowedOrigins],
+    allowedCapabilities: [...grant.allowedCapabilities],
     call: (tool, args) =>
       callBrowserTool(tool, tool === 'browser_open' ? { ...args, grantId: grant.id } : args)
   }
 }
 
 export function isBrowserToolName(value: string): value is BrowserToolName {
-  return (BROWSER_TOOL_NAMES as readonly string[]).includes(value)
+  return (BROWSER_ALL_TOOL_NAMES as readonly string[]).includes(value)
 }

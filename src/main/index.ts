@@ -23,6 +23,8 @@ import {
 } from './browser/proxy-credentials'
 import {
   BROWSER_MAIN_RPC_METHODS,
+  BROWSER_INTERACTION_CAPABILITIES,
+  RESEARCH_BROWSER_CAPABILITIES,
   type BrowserToolName,
   type CreateBrowserGrantRequest
 } from '@shared/browser-harness'
@@ -174,6 +176,10 @@ function createMainWindow(): BrowserWindow {
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      // Semantic browser views live in separate transparent host windows.
+      // Revoke and close them with the app's only visible window so they do
+      // not keep the app alive invisibly (especially on Windows).
+      browserHarness?.dispose()
     }
   })
 
@@ -694,6 +700,17 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
       if (!contractOrigins || contractOrigins.length === 0) {
         throw new Error('BROWSER_GRANT_INVALID: task execution contract has no browserResearch.allowedOrigins')
       }
+      const interactionTest = task.execution?.browserResearch?.allowInteractionTest === true
+      if (interactionTest && process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE !== '1') {
+        throw new Error('BROWSER_GRANT_INVALID: interaction test mode requires ADE_BROWSER_RESEARCH_ALLOW_PRIVATE=1')
+      }
+      const allowedCapabilities = new Set([
+        ...RESEARCH_BROWSER_CAPABILITIES,
+        ...(interactionTest ? BROWSER_INTERACTION_CAPABILITIES : [])
+      ])
+      if (request.allowedCapabilities?.some((capability) => !allowedCapabilities.has(capability))) {
+        throw new Error('BROWSER_GRANT_INVALID: requested capability is not authorized by the persisted task contract')
+      }
       const runs = await bridge.call<AgentRun[]>(IPC_CHANNELS.TASKS_LIST_RUNS, request.taskId)
       const run = Array.isArray(runs) ? runs.find((item) => item.id === request.runId) : undefined
       if (!run || run.taskId !== request.taskId || run.projectId !== request.projectId) {
@@ -813,7 +830,24 @@ void app.whenReady().then(() => {
   browserHarness = new BrowserHarness({
     dataDir,
     // Explicitly isolated test environments only; never set from planner/model output.
-    allowPrivateOrigins: process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE === '1'
+    allowPrivateOrigins: process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE === '1',
+    // Research views stay off the visible app window. Semantic snapshots and
+    // controlled actions need a real compositor/input surface in a separate
+    // hidden host window; without one those capabilities fail closed.
+    createSemanticHostWindow: () => new BrowserWindow({
+      show: false,
+      opacity: 0,
+      width: 1280,
+      height: 900,
+      skipTaskbar: true,
+      focusable: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false
+      }
+    })
   })
   browserManager = new AccountBrowserManager(4, {
     resolveProxyAuth: (account) =>

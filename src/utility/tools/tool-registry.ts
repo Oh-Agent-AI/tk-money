@@ -308,7 +308,7 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
   },
   {
     name: 'browser_snapshot',
-    description: 'Observe the currently loaded page with a bounded host-extracted text snapshot. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text, links and headings.',
+    description: 'Observe the currently loaded page with bounded host-extracted text plus an optional Playwright ARIA semantic tree and host-issued element refs. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text, links, headings and semantic elements when available.',
     riskLevel: 'read',
     allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
@@ -328,6 +328,33 @@ const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
     name: 'browser_close',
     description: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
     riskLevel: 'read',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_click',
+    description: 'Host-test-only interaction: click one element from the latest semantic snapshot once. Requires explicit local-test capability and a snapshot-bound ref.',
+    riskLevel: 'write',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_fill',
+    description: 'Host-test-only interaction: fill one snapshot-bound editable element once. The value is never echoed in receipts or logs.',
+    riskLevel: 'write',
+    allowedRoles: [...AGENT_ROLES],
+    estimatedCostUsd: 0,
+    source: 'browser_harness',
+    status: 'implemented'
+  },
+  {
+    name: 'browser_wait',
+    description: 'Host-test-only interaction: wait for one snapshot-bound element to become visible or hidden within a bounded timeout.',
+    riskLevel: 'write',
     allowedRoles: [...AGENT_ROLES],
     estimatedCostUsd: 0,
     source: 'browser_harness',

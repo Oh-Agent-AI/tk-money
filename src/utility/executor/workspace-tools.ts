@@ -18,7 +18,11 @@ import {
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { AGENT_ROLES, type AgentRole, type OutputKind, type OutputSpec, type RuntimeProviderId, type ToolSpec } from '../../shared/contracts'
-import { BROWSER_TOOL_NAMES, type BrowserToolName } from '../../shared/browser-harness'
+import {
+  BROWSER_ALL_TOOL_NAMES,
+  BROWSER_INTERACTION_TOOL_NAMES,
+  type BrowserToolName
+} from '../../shared/browser-harness'
 import {
   outputKeyRejectionReason,
   workspaceRuntimeCapability
@@ -628,33 +632,54 @@ const BROWSER_TOOL_INPUT_SCHEMAS: Record<BrowserToolName, z.ZodTypeAny> = {
   browser_close: z.object({
     leaseId: z.string().min(1).max(128),
     reason: z.string().max(200).optional()
+  }).strict(),
+  browser_click: z.object({
+    leaseId: z.string().min(1).max(128),
+    ref: z.string().min(1).max(128),
+    expectedRevision: z.string().min(1).max(128)
+  }).strict(),
+  browser_fill: z.object({
+    leaseId: z.string().min(1).max(128),
+    ref: z.string().min(1).max(128),
+    value: z.string().max(10_000),
+    expectedRevision: z.string().min(1).max(128)
+  }).strict(),
+  browser_wait: z.object({
+    leaseId: z.string().min(1).max(128),
+    ref: z.string().min(1).max(128),
+    condition: z.enum(['visible', 'hidden']),
+    timeoutMs: z.number().int().min(100).max(10_000).optional(),
+    expectedRevision: z.string().min(1).max(128).optional()
   }).strict()
 }
 
 const BROWSER_TOOL_DESCRIPTIONS: Record<BrowserToolName, string> = {
   browser_open: 'Open this Run\'s host-issued anonymous read-only research browser. Input: {}. Returns a leaseId; no account cookie or existing account session is used.',
   browser_navigate: 'Navigate the research lease to a URL allowed by the host-issued Grant. Input: {leaseId, url}. Returns a NavigationReceipt (loaded/failed/cancelled/blocked).',
-  browser_snapshot: 'Observe the loaded page as bounded host-extracted text with links/headings. Input: {leaseId, offset?, maxChars?, expectedRevision?}. Returns pageRevision-bound text.',
+  browser_snapshot: 'Observe the loaded page as bounded host-extracted text plus a Playwright ARIA semantic tree and host-issued element refs (when available). Ref values are single-snapshot opaque tokens, never raw selectors. Input: {leaseId, offset?, maxChars?, expectedRevision?}.',
   browser_screenshot: 'Capture the loaded page into a host-registered PNG evidence receipt. Input: {leaseId, expectedRevision?}.',
-  browser_close: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.'
+  browser_close: 'Release a research browser lease (idempotent). Input: {leaseId, reason?}. Never clears any account session storage.',
+  browser_click: 'Interaction-only: click one element from the latest host semantic snapshot once. Input: {leaseId, ref, expectedRevision}. Never available from a read-only Grant.',
+  browser_fill: 'Interaction-only: fill one editable element from the latest host semantic snapshot once. Input: {leaseId, ref, value, expectedRevision}. Never echo the value in logs or receipts.',
+  browser_wait: 'Interaction-only: wait for one snapshot-bound element to become visible or hidden. Input: {leaseId, ref, condition, timeoutMs?, expectedRevision?}.'
 }
 
-const BROWSER_WORKSPACE_TOOLS: WorkspaceToolDefinition[] = BROWSER_TOOL_NAMES.map((id) => ({
+const BROWSER_WORKSPACE_TOOLS: WorkspaceToolDefinition[] = BROWSER_ALL_TOOL_NAMES.map((id) => ({
   id,
   description: BROWSER_TOOL_DESCRIPTIONS[id],
-  risk: 'read' as const,
+  risk: BROWSER_INTERACTION_TOOL_NAMES.includes(id) ? 'write' : 'read',
   allowedRoles: [...AGENT_ROLES],
   inputSchema: BROWSER_TOOL_INPUT_SCHEMAS[id],
   maxBytes: 20_000,
   execute: () => {
     throw new WorkspaceToolViolationError(
       'BROWSER_TOOL_REQUIRES_HOST',
-      '浏览器研究工具只能由宿主 Main 进程的 BrowserHarness 执行'
+      '浏览器工具只能由宿主 Main 进程的 BrowserHarness 执行'
     )
   }
 }))
 
-export const BROWSER_WORKSPACE_TOOL_IDS: ReadonlySet<string> = new Set(BROWSER_TOOL_NAMES)
+export const BROWSER_WORKSPACE_TOOL_IDS: ReadonlySet<string> = new Set(BROWSER_ALL_TOOL_NAMES)
 
 export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
   AGENT_READ_INPUT,
@@ -681,6 +706,8 @@ export function resolveWorkspaceTools(input: {
   inputs: readonly InputArtifactDescriptor[]
   /** True only when this Run has a host-issued browser research Grant. */
   browserAvailable?: boolean
+  /** True only when both the test contract flag and all host capabilities are present. */
+  browserInteractionAvailable?: boolean
   /** Host-built task authorization; when absent, a contract projection is used. */
   authorization?: WorkspaceTaskAuthorization
   /** Host-recorded adapter observations (wired path); omitted = legacy lookup. */
@@ -693,7 +720,8 @@ export function resolveWorkspaceTools(input: {
   if (!capability.supportsWorkspace || capability.nativeToolIsolation !== 'allowlist') return []
   const contractOperations = new Set<WorkspaceTaskOperation>(workspaceOperationsForContract({
     outputs: input.outputs,
-    browserAvailable: input.browserAvailable === true
+    browserAvailable: input.browserAvailable === true,
+    browserInteractionAvailable: input.browserInteractionAvailable === true
   }))
   const effectiveOperations = input.authorization
     ? new Set(input.authorization.operations.filter((operation) => contractOperations.has(operation)))
