@@ -27,6 +27,12 @@
  *     session/cancel as soon as both starts are observed, and checks the
  *     root prompt settlement + descendant turn/end evidence.
  *   - Calls session/close, verifies session/list, closes stdin, and checks exit.
+ *   - REL-02 Stop Run case: after cancel leaves descendant turns open, the
+ *     business Stop Run path closes the native session (session/close), records
+ *     whether descendants were released and whether the old run was redispatched.
+ *     DSH 0.3.0-rc.3 session/cancel only stops the root turn; cancel.descendants
+ *     remains unsupported in capabilityPassport, so this script never claims
+ *     whole-tree stop without the session/close confirmation evidence.
  *
  * Evidence written to --out:
  *   summary.json, acp-transcript.jsonl, acp-events.jsonl,
@@ -872,6 +878,7 @@ async function main() {
     usage: null,
     sessions: null,
     sessionClose: null,
+    stopRun: null,
     process: null,
     cleanup: null,
     checks: [],
@@ -1609,6 +1616,54 @@ async function main() {
       )
     }
 
+    // --- REL-02 Stop Run case (business Stop Run = root abort + native session/close) ---
+    const finalRootLog = finalSnapshot.find((l) => l.header.id === sessionId)
+    const rootTurnStartsAfterClose =
+      finalRootLog?.events.filter((e) => e.type === 'turn/start' && e.time > closeStartedAt).length ?? 0
+    const rootAssistantAfterClose =
+      finalRootLog?.events.filter((e) => e.type === 'assistant/message' && e.time > closeStartedAt).length ?? 0
+    const stopRunCloseConfirmed =
+      closeError === null && closeResult !== null && typeof closeResult === 'object'
+    const stopRunOldRunNotRedispatched =
+      rootTurnStartsAfterClose === 0 && rootAssistantAfterClose === 0
+    summary.stopRun = {
+      semantics: {
+        stopMechanism: 'session_close',
+        sessionCancelScope: 'root_turn_only',
+        productionAllTreeStopAvailable: false,
+        note: 'DSH 0.3.0-rc.3: session/cancel stops only the root turn; business Stop Run relies on native session/close confirmation to release descendants. capabilityPassport cancel.descendants stays unsupported until host verification exists; do not claim whole-tree stop from session/cancel alone.'
+      },
+      sessionId,
+      closeRequestedAt: closeStartedAt,
+      closeConfirmed: stopRunCloseConfirmed,
+      descendantsReleasedByClose: cancelChildrenReleasedByClose,
+      oldRunNotRedispatched: stopRunOldRunNotRedispatched,
+      rootTurnStartsAfterClose,
+      rootAssistantMessagesAfterClose: rootAssistantAfterClose,
+      skippedBecause: opts.skipCancel
+        ? 'cancel scenario skipped; no open descendant turns to release'
+        : null
+    }
+    if (opts.skipCancel) {
+      skip('stop_run.scenario', '--skip-cancel was passed; Stop Run descendant release is unverified in this run')
+    } else {
+      check(
+        'stop_run.descendants_released_by_session_close',
+        cancelChildrenReleasedByClose,
+        `stopRun descendants released by session/close: allReleasedByClose=${cancelChildrenReleasedByClose} cancelChildren=${cancelChildIdSet.size} finalChildren=${finalCancelChildrenEv.length} closeResponse=${compact(closeResult)}`
+      )
+      check(
+        'stop_run.old_run_not_redispatched',
+        stopRunOldRunNotRedispatched,
+        `turnStartsAfterClose=${rootTurnStartsAfterClose} assistantMessagesAfterClose=${rootAssistantAfterClose}`
+      )
+      check(
+        'stop_run.close_confirmed',
+        stopRunCloseConfirmed,
+        `closeResponse=${compact(closeResult)} closeError=${closeError?.message ?? 'none'}`
+      )
+    }
+
     // --- write raw + derived session evidence ------------------------------
     const sessionLogDir = join(outDir, 'session-logs')
     mkdirSync(sessionLogDir, { recursive: true })
@@ -1664,7 +1719,7 @@ async function main() {
     }
     check('cleanup.temp_root_removed', opts.keepTemp ? true : summary.cleanup.removed === true, opts.keepTemp ? 'kept by --keep-temp' : `tempRoot removed=${summary.cleanup.removed}`)
 
-    const isExtendedCheck = (id) => /^(cancel\.|close\.|cleanup\.)/.test(id)
+    const isExtendedCheck = (id) => /^(cancel\.|close\.|stop_run\.|cleanup\.)/.test(id)
     const failed = checks.filter((c) => c.status === 'fail')
     const failedCore = failed.filter((c) => !isExtendedCheck(c.id))
     const failedExtended = failed.filter((c) => isExtendedCheck(c.id))

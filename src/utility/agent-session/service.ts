@@ -33,6 +33,16 @@ import {
   type SessionDriverOptions
 } from './driver-factory'
 import type { AgentDriverEvent, AgentDriverStage, DshPermissionRequest } from './driver-events'
+import { resolveAgentCapability } from '../../shared/agent-capabilities'
+import {
+  isConfirmedStop,
+  isTimeoutStopError,
+  stopResult,
+  type AgentRunStopResult,
+  type AgentStopCapabilities,
+  type AgentStopResult,
+  type AgentStopStage
+} from './stop-result'
 import {
   buildProjectGuideLine,
   buildTranscriptExcerpt,
@@ -152,10 +162,20 @@ interface TurnRecord {
   /** 宿主外部取消信号的订阅（send options.signal），回合结束解绑 */
   abortSource?: AbortSignal
   onAbortSignal?: () => void
+  /** 回合完全结算（含 finally 清理完成）的宿主信号；Stop Run 判断在途动作是否已结算 */
+  settled: Promise<void>
+  markSettled: () => void
 }
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref()
+  })
 }
 
 interface RunSessionSnapshot {
@@ -236,6 +256,12 @@ export class AgentSessionService {
   private readonly turnsById = new Map<string, TurnRecord>()
   /** runId → 同一 Run 的 openForRun 串行链，防止并发创建重复根会话 */
   private readonly runOpenChains = new Map<string, Promise<AgentSession>>()
+  /** sessionId → 停止未确认的会话：保留历史但禁止继续派工或转交资源 */
+  private readonly stopBlockedSessions = new Set<string>()
+  /** runId → 最近一次 Stop Run 诊断结果（持久状态仍由 Run/Checkpoint/Task 表达） */
+  private readonly runStopResults = new Map<string, AgentRunStopResult>()
+  private readonly runStopPromises = new Map<string, Promise<AgentRunStopResult>>()
+  private readonly runStopStages = new Map<string, AgentStopStage>()
   /** sessionId → 发送链尾；同一会话的 send 依次排队，不同会话互不阻塞 */
   private readonly sendQueues = new Map<string, Promise<void>>()
   /** sessionId → 正在进行或排队的真实用户回合数 */
@@ -511,6 +537,7 @@ export class AgentSessionService {
       if (!session) {
         throw new Error(`Agent session not found: ${existingLink.sessionId}`)
       }
+      this.assertSessionNotStopBlocked(session.id)
       this.assertRunSessionOwner(session, run)
       const modelOverride =
         input.modelOverride === undefined ? session.modelOverride : input.modelOverride
@@ -543,6 +570,7 @@ export class AgentSessionService {
       if (!target) {
         throw new Error(`Agent session not found: ${input.sessionId}`)
       }
+      this.assertSessionNotStopBlocked(target.id)
       this.assertRunSessionOwner(target, run)
       if (!snapshot.inputVersion || !snapshot.configurationFingerprint || !snapshot.workDir) {
         throw new Error(
@@ -694,6 +722,7 @@ export class AgentSessionService {
     if (this.removing.has(sessionId)) {
       throw new Error('会话正在被删除，不能继续发送')
     }
+    this.assertSessionNotStopBlocked(sessionId)
     const trustedRunId = this.validateSendRunBinding(record, options.runId)
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
@@ -782,8 +811,18 @@ export class AgentSessionService {
     }
   }
 
+  private assertSessionNotStopBlocked(sessionId: string): void {
+    if (this.stopBlockedSessions.has(sessionId)) {
+      throw new Error(`会话 ${sessionId} 上一次停止未确认：保留待核实状态，不能继续派工或转交资源`)
+    }
+  }
+
   private createTurnRecord(sessionId: string, runId: string | null): TurnRecord {
     const now = this.now()
+    let resolveSettled!: () => void
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve
+    })
     return {
       sessionId,
       runId,
@@ -800,7 +839,9 @@ export class AgentSessionService {
       usage: null,
       thought: emptyBuffer(now),
       text: emptyBuffer(now),
-      textSoFar: ''
+      textSoFar: '',
+      settled,
+      markSettled: resolveSettled
     }
   }
 
@@ -948,7 +989,7 @@ export class AgentSessionService {
     turn.state = 'running'
     turn.startedAt = this.now()
     turn.phase = options.phase ?? null
-    turn.cancellable = session.supportsTurnCancel === true
+    turn.cancellable = this.resolveStopCapabilities(session).rootTurnCancelScope === 'root_turn'
     this.turns.set(sessionId, turn)
     let promptText = text
     // 只有面板会话在新原生会话首条消息前加指路行与（续接失败时的）历史摘录；管家会话不掺东西
@@ -969,7 +1010,17 @@ export class AgentSessionService {
     try {
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {
-        this.recordCancelledTurnEnd(sessionId)
+        this.recordCancelledTurnEnd(
+          sessionId,
+          stopResult({
+            outcome: 'cancelled',
+            scope: 'root_turn',
+            confirmed: true,
+            mechanism: 'none',
+            descendants: 'not_verified',
+            detail: 'cancelled before dispatch'
+          })
+        )
         return {
           stopReason: 'cancelled',
           text: turn.textSoFar,
@@ -981,7 +1032,17 @@ export class AgentSessionService {
       if (turn.runId) {
         const run = this.store.getAgentRun(turn.runId)
         if (!run || run.status === 'cancelled') {
-          this.recordCancelledTurnEnd(sessionId)
+          this.recordCancelledTurnEnd(
+            sessionId,
+            stopResult({
+              outcome: 'cancelled',
+              scope: 'root_turn',
+              confirmed: true,
+              mechanism: 'none',
+              descendants: 'not_verified',
+              detail: 'run no longer active before dispatch'
+            })
+          )
           return {
             stopReason: 'cancelled',
             text: turn.textSoFar,
@@ -1012,7 +1073,9 @@ export class AgentSessionService {
       const usage = result.usage ?? turn.usage
       // Codex 被服务端标成 interrupted 时会正常返回 stopReason=cancelled：
       // 驱动若没发过 turn-end，这里补一条，让取消在事件流和重放里都可辨认。
-      if (result.stopReason === 'cancelled') this.recordCancelledTurnEnd(sessionId)
+      if (result.stopReason === 'cancelled') {
+        this.recordCancelledTurnEnd(sessionId, session.getStopDiagnostic?.() ?? null)
+      }
       return {
         stopReason: result.stopReason,
         text: result.text,
@@ -1020,10 +1083,51 @@ export class AgentSessionService {
         modelUsed: this.models.get(sessionId) ?? null
       }
     } catch (error) {
+      // D-11：停止等待超时（DSH 先 cancel 再 abort、Codex timeout）不得被归一成 cancelled
+      if (isTimeoutStopError(error)) {
+        throw error
+      }
       // DSH/Codex 被 signal 取消时 prompt 会 reject AbortError；驱动自身报 cancelled 时也可能
       // 以 AbortError 收尾。统一归一成可区分的取消结果，不让上层把它当普通失败。
       if (controller.signal.aborted || isAbortError(error)) {
-        this.recordCancelledTurnEnd(sessionId)
+        const diagnostic = session.getStopDiagnostic?.() ?? null
+        if (diagnostic?.outcome === 'timeout') {
+          // 取消与超时竞态时以驱动的超时诊断为准，不误报 cancelled
+          this.handleSessionEvent(sessionId, {
+            type: 'turn-end',
+            stopReason: 'timeout',
+            attemptId: turn.attemptId
+          })
+          return {
+            stopReason: 'timeout',
+            text: turn.textSoFar,
+            usage: turn.usage ?? null,
+            modelUsed: this.models.get(sessionId) ?? null
+          }
+        }
+        if (diagnostic && (diagnostic.outcome === 'failed' || diagnostic.outcome === 'unknown')) {
+          // 取消/中断请求明确失败或无法核对：保留诊断，不冒充已取消
+          this.recordEvent(
+            sessionId,
+            'error',
+            {
+              message: diagnostic.detail ?? `停止结果未确认（${diagnostic.outcome}）`,
+              stopOutcome: diagnostic.outcome,
+              scope: diagnostic.scope,
+              mechanism: diagnostic.mechanism,
+              descendants: diagnostic.descendants
+            },
+            'known',
+            turn
+          )
+          return {
+            stopReason: 'unknown',
+            text: turn.textSoFar,
+            usage: turn.usage ?? null,
+            modelUsed: this.models.get(sessionId) ?? null
+          }
+        }
+        this.recordCancelledTurnEnd(sessionId, diagnostic)
         return {
           stopReason: 'cancelled',
           text: turn.textSoFar,
@@ -1033,11 +1137,14 @@ export class AgentSessionService {
       }
       throw error
     } finally {
+      // 正常结束、取消、失败、断连都拒绝尚未答复的权限请求，临时授权不跨回合残留
+      this.denyPendingPermissions(sessionId)
       this.endTurn(sessionId, turn)
       this.turnsById.delete(turn.turnId)
       if (turn.abortSource && turn.onAbortSignal) {
         turn.abortSource.removeEventListener('abort', turn.onAbortSignal)
       }
+      turn.markSettled()
     }
   }
 
@@ -1116,14 +1223,23 @@ export class AgentSessionService {
   }
 
   /** 取消结算时补记一条 turn-end{cancelled}；驱动已经发过 turn-end 的话回合上下文已清掉，不重复记 */
-  private recordCancelledTurnEnd(sessionId: string): void {
+  private recordCancelledTurnEnd(sessionId: string, diagnostic?: AgentStopResult | null): void {
     const active = this.turns.get(sessionId)
     if (!active) return
-    this.handleSessionEvent(sessionId, {
-      type: 'turn-end',
+    const confirmed = diagnostic?.confirmed ?? false
+    const payload = {
+      type: 'turn-end' as const,
       stopReason: 'cancelled',
-      attemptId: active.attemptId
-    })
+      attemptId: active.attemptId,
+      stopOutcome: 'cancelled' as const,
+      stopScope: diagnostic?.scope ?? 'root_turn',
+      stopMechanism: diagnostic?.mechanism ?? 'turn_cancel',
+      stopDescendants: diagnostic?.descendants ?? 'not_verified',
+      stopConfirmed: confirmed,
+      // 取消只保证根回合结算；后代是否仍运行由驱动/能力护照给出，不得把收到请求当实际结束
+      requestAcceptedOnly: !confirmed
+    }
+    this.handleSessionEvent(sessionId, payload as AgentDriverEvent)
   }
 
   answerPermission(
@@ -1140,11 +1256,128 @@ export class AgentSessionService {
     return true
   }
 
-  close(sessionId: string): void {
-    // 会话结束使尚未答复的权限请求失效：按拒绝收尾，避免残留 resolver 拖到 5 分钟超时
-    this.denyPendingPermissions(sessionId)
-    this.manager.close(sessionId)
-    // 会话已结束：不再有可取消的活动回合（在途 prompt 会随进程关闭自行收尾）
+  /** 解析驱动的停止能力：消费 capabilityPassport，不把驱动自报当成 verified */
+  private resolveStopCapabilities(session: AgentSessionHandle): AgentStopCapabilities {
+    const legacyTurnCancel = session.supportsTurnCancel === true
+    const cancelTurn = resolveAgentCapability(session.capabilityPassport, 'cancel.turn')
+    const cancelDescendants = resolveAgentCapability(session.capabilityPassport, 'cancel.descendants')
+    return {
+      legacyTurnCancel,
+      cancelTurn: {
+        state: cancelTurn.state,
+        verified: cancelTurn.verified,
+        reason: cancelTurn.reason
+      },
+      cancelDescendants: {
+        state: cancelDescendants.state,
+        verified: cancelDescendants.verified,
+        reason: cancelDescendants.reason
+      },
+      // 只有旧驱动支持且能力护照未声明 cancel.turn 不支持时才允许 Cancel Turn；范围仍只是根回合
+      rootTurnCancelScope:
+        legacyTurnCancel && cancelTurn.state !== 'unsupported' ? 'root_turn' : 'none',
+      // 只有宿主验证的 cancel.descendants 才算能停止后代；驱动自报不算
+      descendantsStopAvailable: cancelDescendants.verified === true
+    }
+  }
+
+  /** 查询会话当前驱动的停止能力（没有常驻句柄返回 null） */
+  getStopCapabilities(sessionId: string): AgentStopCapabilities | null {
+    const handle = this.manager.get(sessionId)
+    return handle ? this.resolveStopCapabilities(handle) : null
+  }
+
+  /** 等待句柄关闭确认；优先驱动自己的退出确认，缺省退回 waitForExit + isClosed */
+  private async confirmHandleClosed(handle: AgentSessionHandle, timeoutMs: number): Promise<boolean> {
+    if (typeof handle.waitForExitConfirmed === 'function') {
+      return handle.waitForExitConfirmed(timeoutMs)
+    }
+    try {
+      await handle.waitForExit(timeoutMs)
+    } catch {
+      // 等待超时或失败都按未确认处理
+    }
+    return handle.isClosed
+  }
+
+  /**
+   * 停止一个会话句柄并返回可核对结果：
+   * 1. 驱动支持原生关闭（如 ACP session/close）先走原生确认，确认即 descendants=released；
+   * 2. 原生关闭未确认时，只回收本句柄自己 spawn 的宿主自有进程树并确认退出（isolated）；
+   * 3. 没有原生关闭的驱动（Codex/ZCode）回收宿主自有进程树；
+   * 4. 旧驱动/测试替身只有本地 close：按 isClosed/退出确认，descendants 保持 not_verified。
+   * 任何一步未确认都如实返回 timeout/failed/unknown，不冒充 stopped。
+   */
+  private async stopSessionHandle(
+    handle: AgentSessionHandle,
+    options: { timeoutMs?: number } = {}
+  ): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? 5_000
+    if (typeof handle.closeSession === 'function') {
+      const primary = await handle.closeSession({ timeoutMs })
+      if (isConfirmedStop(primary)) return primary
+      const primaryDetail = `${primary.outcome}${primary.detail ? `：${primary.detail}` : ''}`
+      if (primary.processExited === true) {
+        return {
+          outcome: 'stopped',
+          scope: 'process',
+          confirmed: true,
+          mechanism: 'process_tree',
+          descendants: 'isolated',
+          processExited: true,
+          detail: `原生关闭未确认（${primaryDetail}），但宿主自有进程已退出并隔离`
+        }
+      }
+      if (typeof handle.stopOwnedProcess === 'function') {
+        const isolated = await handle.stopOwnedProcess({ timeoutMs })
+        if (isConfirmedStop(isolated)) {
+          return {
+            outcome: 'stopped',
+            scope: 'process',
+            confirmed: true,
+            mechanism: 'process_tree',
+            descendants: 'isolated',
+            processExited: isolated.processExited ?? true,
+            detail: `原生关闭未确认（${primaryDetail}）；${isolated.detail ?? '宿主自有进程树已确认退出并隔离'}`
+          }
+        }
+        return {
+          outcome: primary.outcome,
+          scope: primary.scope,
+          confirmed: false,
+          mechanism: primary.mechanism,
+          descendants: primary.descendants,
+          ...(isolated.processExited !== undefined ? { processExited: isolated.processExited } : {}),
+          detail: `原生关闭未确认（${primaryDetail}）；进程树回收未确认（${isolated.outcome}${isolated.detail ? `：${isolated.detail}` : ''}）`
+        }
+      }
+      return primary
+    }
+    if (typeof handle.stopOwnedProcess === 'function') {
+      return handle.stopOwnedProcess({ timeoutMs })
+    }
+    handle.close()
+    const closed = await this.confirmHandleClosed(handle, timeoutMs)
+    return closed
+      ? {
+          outcome: 'stopped',
+          scope: 'session',
+          confirmed: true,
+          mechanism: 'local_close',
+          descendants: 'not_verified'
+        }
+      : {
+          outcome: 'unknown',
+          scope: 'session',
+          confirmed: false,
+          mechanism: 'local_close',
+          descendants: 'unknown',
+          detail: '本地关闭后未能确认会话/进程已停止'
+        }
+  }
+
+  /** 结束会话后的内存收尾与状态落库（保留历史事件）；不触碰驱动句柄。未确认停止时不得把记录标成 closed */
+  private finalizeClosedSessionState(sessionId: string, options: { markClosed?: boolean } = {}): void {
     // 回合中途关闭：缓冲里还没落库的增量先写进去
     this.flushBuffered('thought', sessionId)
     this.flushBuffered('text', sessionId)
@@ -1154,15 +1387,246 @@ export class AgentSessionService {
     this.pendingGuide.delete(sessionId)
     this.pendingExcerpt.delete(sessionId)
     const record = this.store.getAgentSession(sessionId)
-    if (record && record.status !== 'closed') {
+    if (options.markClosed !== false && record && record.status !== 'closed') {
       this.store.updateAgentSession(sessionId, { status: 'closed' })
     }
   }
 
+  close(sessionId: string): void {
+    // 会话结束使尚未答复的权限请求失效：按拒绝收尾，避免残留 resolver 拖到 5 分钟超时
+    this.denyPendingPermissions(sessionId)
+    this.manager.close(sessionId)
+    // 会话已结束：不再有可取消的活动回合（在途 prompt 会随进程关闭自行收尾）
+    this.finalizeClosedSessionState(sessionId)
+  }
+
+  /**
+   * Close Session：关闭指定原生会话，正常关闭保留历史，并按驱动语义释放后代与宿主自有进程。
+   * 返回真实停止结果；原生关闭未确认时如实返回 timeout/failed/unknown，不伪装 stopped。
+   */
+  async closeSession(
+    sessionId: string,
+    options: { timeoutMs?: number } = {}
+  ): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? 5_000
+    this.denyPendingPermissions(sessionId)
+    const handle = this.manager.get(sessionId)
+    const record = this.store.getAgentSession(sessionId)
+    if (!handle) {
+      if (this.stopBlockedSessions.has(sessionId)) {
+        return {
+          outcome: 'unknown',
+          scope: 'session',
+          confirmed: false,
+          mechanism: 'none',
+          descendants: 'unknown',
+          detail: '此前停止未确认且已无驻留句柄可复核；保留待核实阻断'
+        }
+      }
+      this.manager.close(sessionId)
+      this.finalizeClosedSessionState(sessionId)
+      this.stopBlockedSessions.delete(sessionId)
+      return {
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: true,
+        mechanism: 'none',
+        descendants: 'not_verified',
+        detail: record ? 'no resident session driver to close' : 'session not found'
+      }
+    }
+    const stop = await this.stopSessionHandle(handle, { timeoutMs })
+    if (isConfirmedStop(stop)) {
+      this.manager.close(sessionId)
+      this.finalizeClosedSessionState(sessionId)
+      this.stopBlockedSessions.delete(sessionId)
+    } else {
+      // 未确认停止：保留会话记录、历史与驻留句柄以便后续重试核实；仅阻断继续派工/转交
+      this.stopBlockedSessions.add(sessionId)
+    }
+    return stop
+  }
+
   async closeAndWait(sessionId: string, timeoutMs = 3_000): Promise<void> {
-    const session = this.manager.get(sessionId)
-    this.close(sessionId)
-    await session?.waitForExit(timeoutMs)
+    await this.closeSession(sessionId, { timeoutMs })
+  }
+
+  /**
+   * Stop Run：停止业务 Run 下的全部实际执行，请求后立即中止本 Run 回合并拒绝挂起权限。
+   * - 只有确认停止或可靠隔离（原生 session/close 确认或宿主自有进程树退出确认）才返回 stopped；
+   * - 无法确认时保留 unknown/timeout/failed 与待核实阻断，不自动重派也不移交资源；
+   * - 在途动作结算状态单独返回（inFlight），不虚报回滚。
+   */
+  async stopRun(
+    runId: string,
+    options: { timeoutMs?: number; settleTimeoutMs?: number } = {}
+  ): Promise<AgentRunStopResult> {
+    const cached = this.runStopResults.get(runId)
+    if (cached) return cached
+    const pending = this.runStopPromises.get(runId)
+    if (pending) return pending
+    this.runStopStages.set(runId, 'stopping')
+    const promise = this.performStopRun(runId, options).finally(() => {
+      this.runStopPromises.delete(runId)
+    })
+    this.runStopPromises.set(runId, promise)
+    return promise
+  }
+
+  private async performStopRun(
+    runId: string,
+    options: { timeoutMs?: number; settleTimeoutMs?: number } = {}
+  ): Promise<AgentRunStopResult> {
+    const timeoutMs = options.timeoutMs ?? 5_000
+    const settleTimeoutMs = options.settleTimeoutMs ?? 2_000
+    const finish = (result: AgentRunStopResult): AgentRunStopResult => {
+      this.runStopStages.set(runId, result.stage)
+      this.runStopResults.set(runId, result)
+      return result
+    }
+    const run = this.store.getAgentRun(runId)
+    const link = this.store.getAgentSessionRunLink(runId)
+    if (!link) {
+      return finish({
+        runId,
+        outcome: run ? 'stopped' : 'unknown',
+        scope: 'session',
+        confirmed: Boolean(run),
+        mechanism: 'none',
+        descendants: 'not_verified',
+        stage: run ? 'stopped' : 'unknown',
+        inFlight: 'none',
+        detail: run
+          ? 'run has no linked agent session; nothing active to stop'
+          : 'agent run not found'
+      })
+    }
+    const sessionId = link.sessionId
+    const runActive = Boolean(run && (run.status === 'running' || run.status === 'queued'))
+    const active = this.turns.get(sessionId) ?? null
+    const activeForRun = active && active.runId === runId ? active : null
+    const queuedForRun = (this.queuedTurns.get(sessionId) ?? []).filter(
+      (turn) => turn.runId === runId
+    )
+    if (active && active.runId !== runId && active.state === 'running') {
+      // 会话正被另一个 Run/交互式回合实际驱动：不能凭历史链接触碰，也不能声称已停止
+      return finish({
+        runId,
+        outcome: 'failed',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'none',
+        descendants: 'unknown',
+        stage: 'unknown',
+        inFlight: 'none',
+        detail: `session ${sessionId} is currently running another run (${active.runId ?? 'interactive'})`
+      })
+    }
+    const hadWork = Boolean(activeForRun || queuedForRun.length > 0)
+    if (!hadWork && !runActive) {
+      return finish({
+        runId,
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: true,
+        mechanism: 'none',
+        descendants: 'not_verified',
+        stage: 'stopped',
+        inFlight: 'none',
+        detail: 'run already ended; no active execution for this run'
+      })
+    }
+    // 先立即中止本 Run 的排队/活动回合并拒绝挂起权限：新副作用授权在业务层同步撤销
+    const targets: TurnRecord[] = [...queuedForRun]
+    if (activeForRun) targets.push(activeForRun)
+    for (const turn of targets) {
+      if (!turn.controller.signal.aborted) {
+        turn.controller.abort(createAbortError('Agent run stop requested'))
+      }
+    }
+    this.denyPendingPermissions(sessionId)
+    const handle = this.manager.get(sessionId)
+    const capabilities = handle ? this.resolveStopCapabilities(handle) : undefined
+    let stop: AgentStopResult
+    if (capabilities?.descendantsStopAvailable && activeForRun && activeForRun.cancellable) {
+      // 宿主已验证 cancel.descendants：取消根回合会同时释放后代
+      stop = {
+        outcome: 'stopped',
+        scope: 'root_turn',
+        confirmed: true,
+        mechanism: 'turn_cancel',
+        descendants: 'released',
+        detail: '宿主已验证 cancel.descendants，取消根回合同时停止后代'
+      }
+    } else if (handle) {
+      stop = await this.stopSessionHandle(handle, { timeoutMs })
+    } else if (hadWork) {
+      stop = {
+        outcome: 'unknown',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'none',
+        descendants: 'unknown',
+        detail: 'active turn has no resident driver handle; stop cannot be confirmed'
+      }
+    } else {
+      stop = {
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: true,
+        mechanism: 'none',
+        descendants: 'not_verified',
+        detail: 'no resident driver handle and no active turn for this run'
+      }
+    }
+    if (isConfirmedStop(stop) || handle?.isClosed) {
+      this.manager.close(sessionId)
+      this.finalizeClosedSessionState(sessionId)
+      if (isConfirmedStop(stop)) {
+        this.stopBlockedSessions.delete(sessionId)
+      } else {
+        this.stopBlockedSessions.add(sessionId)
+      }
+    } else {
+      // 无法确认停止：保留会话记录与历史，但清掉内存回合上下文并阻断继续派工/转交
+      this.flushBuffered('thought', sessionId)
+      this.flushBuffered('text', sessionId)
+      this.turns.delete(sessionId)
+      this.models.delete(sessionId)
+      this.sessionsById.delete(sessionId)
+      this.stopBlockedSessions.add(sessionId)
+    }
+    let inFlight: AgentRunStopResult['inFlight']
+    if (targets.length === 0) {
+      inFlight = 'none'
+    } else {
+      const settled = await Promise.race([
+        Promise.all(targets.map((turn) => turn.settled)).then(() => true),
+        delayMs(settleTimeoutMs).then(() => false)
+      ])
+      inFlight = settled ? 'settled' : 'pending'
+    }
+    const confirmed = isConfirmedStop(stop)
+    return finish({
+      runId,
+      ...stop,
+      confirmed,
+      stage: confirmed ? 'stopped' : 'unknown',
+      inFlight,
+      ...(capabilities ? { capabilities } : {})
+    })
+  }
+
+  /** 读取某次 Stop Run 的最终诊断结果；尚无结果返回 null */
+  getRunStopResult(runId: string): AgentRunStopResult | null {
+    return this.runStopResults.get(runId) ?? null
+  }
+
+  /** 读取某次 Stop Run 的阶段与结果（stopping 期间 result 为 null） */
+  getRunStopState(runId: string): { stage: AgentStopStage; result: AgentRunStopResult | null } {
+    const result = this.runStopResults.get(runId) ?? null
+    const stage = this.runStopStages.get(runId) ?? result?.stage ?? 'idle'
+    return { stage, result }
   }
 
   closeAll(): void {
@@ -1325,6 +1789,10 @@ export class AgentSessionService {
   }
 
   private handleSessionEvent(sessionId: string, event: AgentDriverEvent): void {
+    if (event.type === 'closed') {
+      // 断连/崩溃：尚未答复的权限请求一律拒绝，临时授权不随断连残留
+      this.denyPendingPermissions(sessionId)
+    }
     const active = this.turns.get(sessionId) ?? null
     if (active) {
       if (!this.eventBelongsToTurn(active, event)) return

@@ -116,9 +116,9 @@ import { appendBotMessage } from './bot/messages'
 import { createOkrRuntime } from './okr/service'
 import { AdeStore } from './db/store'
 import {
-  cancelTaskRun,
   getExecutorCapabilities,
-  runTaskExecutor
+  runTaskExecutor,
+  stopTaskRun
 } from './executor/task-executor'
 import { GuardrailEngine } from './guardrails/guardrail-engine'
 import { applyReviewDecision } from './review/apply-review'
@@ -750,7 +750,7 @@ export function createUtilityRuntime(options?: {
       }
 
       case IPC_CHANNELS.TASKS_CANCEL_RUN:
-        return cancelTaskRun(store, resolveRunIdParam(params))
+        return await stopTaskRun(store, resolveRunIdParam(params), { agentSessions })
 
       case IPC_CHANNELS.TASKS_GET_RUN_LOG: {
         const runId = resolveRunIdParam(params)
@@ -869,9 +869,10 @@ export function createUtilityRuntime(options?: {
         }
       }
 
-      case IPC_CHANNELS.AGENT_SESSION_CLOSE:
-        agentSessions.close(String(asRecord(params).sessionId ?? ''))
-        return { closed: true }
+      case IPC_CHANNELS.AGENT_SESSION_CLOSE: {
+        const stop = await agentSessions.closeSession(String(asRecord(params).sessionId ?? ''))
+        return { closed: stop.outcome === 'stopped', stop }
+      }
 
       case IPC_CHANNELS.AGENT_SESSION_LIST:
         return agentSessions.listSessions(resolveProjectIdParam(params))

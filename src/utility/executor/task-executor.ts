@@ -48,6 +48,10 @@ import {
   registerActiveRun,
   unregisterActiveRun
 } from '../runtime/run-controller'
+import {
+  isConfirmedStop,
+  type AgentRunStopResult
+} from '../agent-session/stop-result'
 import { getToolSpec } from '../tools/tool-registry'
 import { composeWorkerReferences } from './skill-prompt'
 import {
@@ -427,6 +431,44 @@ export function cancelTaskRun(
   }
 
   return { cancelled: false, run: existing }
+}
+
+/**
+ * Stop Run（业务入口）：立即请求取消 Run，并等待 AgentSessionService 停止/可靠隔离该 Run 的
+ * 根回合与所属会话/进程。只有确认停止才返回 stopped；未确认时为 timeout/failed/unknown，
+ * 由调用方与执行器保留待核实状态（不自动重试、不转交资源）。
+ */
+export async function stopTaskRun(
+  store: AdeStore,
+  runId: string,
+  options: { agentSessions?: NativeAgentSessionPort; timeoutMs?: number } = {}
+): Promise<{ cancelled: boolean; run: AgentRun | null; stop: AgentRunStopResult | null }> {
+  const cancel = cancelTaskRun(store, runId)
+  if (!cancel.cancelled) {
+    return { cancelled: false, run: cancel.run, stop: null }
+  }
+  let stop: AgentRunStopResult | null = null
+  const sessions = options.agentSessions
+  if (sessions && typeof sessions.stopRun === 'function') {
+    try {
+      stop =
+        (await sessions.stopRun(runId, { timeoutMs: options.timeoutMs })) ??
+        null
+    } catch (error) {
+      stop = {
+        runId,
+        outcome: 'unknown',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'none',
+        descendants: 'unknown',
+        stage: 'unknown',
+        inFlight: 'none',
+        detail: `stopRun failed: ${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+  }
+  return { cancelled: true, run: store.getAgentRun(runId) ?? cancel.run, stop }
 }
 
 /**
@@ -866,16 +908,33 @@ export async function runTaskExecutor(
 
   const run = store.updateAgentRun(initialRun.id, { logPath })
   const controller = registerActiveRun(run.id)
+  // Stop Run：取消信号到达时立即要求会话服务停止该 Run 的实际执行并释放资源；
+  // cancelTaskRun 的同步状态更新之后，执行器 catch 会等待同一份 stopRun 结果再决定 Task 状态。
+  const stopRunOnAbort = (): void => {
+    const sessions = options.agentSessions
+    if (!sessions || typeof sessions.stopRun !== 'function') return
+    void sessions.stopRun(run.id, { timeoutMs: 5_000 }).catch(() => undefined)
+  }
+  if (controller.signal.aborted) {
+    stopRunOnAbort()
+  } else {
+    controller.signal.addEventListener('abort', stopRunOnAbort, { once: true })
+  }
   let activeResumeLease: RunCheckpointLease | null = null
   let collaboration: ExecutorWorkerCollaboration | null = null
   let collaborationOutcome: 'completed' | 'cancelled' = 'cancelled'
   const collaborationNowMs = (): number => options.collaboration?.nowMs?.() ?? Date.now()
-  const finalizeResumeLease = (status: 'completed' | 'waiting' | 'cancelled'): void => {
+  const finalizeResumeLease = (
+    status: 'completed' | 'waiting' | 'cancelled',
+    reason?: string
+  ): void => {
     if (!activeResumeLease) return
     const lease = activeResumeLease
     activeResumeLease = null
     try {
-      const finished = finishRunCheckpoint(store, lease, status)
+      const finished = reason
+        ? finishRunCheckpoint(store, lease, status, { reason })
+        : finishRunCheckpoint(store, lease, status)
       appendExecutorLog(
         logPath,
         finished
@@ -1115,6 +1174,101 @@ export async function runTaskExecutor(
     return result
   } catch (err) {
     if (controller.signal.aborted || isAbortError(err)) {
+      const sessions = options.agentSessions
+      const isNativeSession =
+        dispatch.kind === 'run' && dispatch.execution.runtimeMode === 'native_session'
+      let stop: AgentRunStopResult | null = null
+      if (sessions && typeof sessions.getRunStopResult === 'function') {
+        stop = sessions.getRunStopResult(run.id) ?? null
+      }
+      if (!stop && sessions && typeof sessions.stopRun === 'function') {
+        try {
+          stop = (await sessions.stopRun(run.id, { timeoutMs: 5_000 })) ?? null
+        } catch (error) {
+          appendExecutorLog(
+            logPath,
+            `[executor] stopRun call failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      }
+      const stopForDecision: AgentRunStopResult =
+        stop ??
+        (isNativeSession
+          ? {
+              runId: run.id,
+              outcome: 'unknown',
+              scope: 'session',
+              confirmed: false,
+              mechanism: 'none',
+              descendants: 'unknown',
+              stage: 'unknown',
+              inFlight: 'pending',
+              detail: 'native session stop result unavailable'
+            }
+          : {
+              // 旧 CLI 执行器经 controller abort 自行终止并确认退出；不涉及常驻会话子树
+              runId: run.id,
+              outcome: 'cancelled',
+              scope: 'root_turn',
+              confirmed: true,
+              mechanism: 'turn_cancel',
+              descendants: 'not_verified',
+              stage: 'stopped',
+              inFlight: 'settled'
+            })
+
+      if (!isConfirmedStop(stopForDecision)) {
+        // 停止无法确认：保留待核实状态，不把 Task 回退 todo、不自动重试、不转交资源
+        const outcome = stopForDecision.outcome
+        const detail = stopForDecision.detail ?? `停止结果未确认（${outcome}）`
+        const summary = `停止未确认（${outcome}）：保留待核实，不自动重试`
+        appendExecutorLog(
+          logPath,
+          `[executor] stop unconfirmed run=${run.id} outcome=${outcome} detail=${detail}`
+        )
+        const latestRun = store.getAgentRun(run.id)
+        const failedRun =
+          latestRun && latestRun.status === 'failed'
+            ? latestRun
+            : store.updateAgentRun(run.id, {
+                status: 'failed',
+                summary,
+                errorMessage: `${summary}；${detail}`,
+                finishedAt: nowIso()
+              })
+        const blockedTask = store.transitionTask({
+          taskId: task.id,
+          toStatus: 'needs_you',
+          actor: task.agentRole,
+          reason: `${summary}（Run ${run.id}）`,
+          summary: detail
+        })
+        store.recordActivity({
+          projectId: task.projectId,
+          accountTrackId: task.accountTrackId,
+          taskId: task.id,
+          actor: task.agentRole,
+          action: 'agent_run.stop_unconfirmed',
+          eventType: 'run_stop_unconfirmed',
+          decision: 'blocked',
+          reason: summary,
+          metadata: {
+            runId: run.id,
+            runtimeId: binding.runtimeId,
+            stopOutcome: outcome,
+            stopScope: stopForDecision.scope,
+            stopMechanism: stopForDecision.mechanism,
+            stopDescendants: stopForDecision.descendants,
+            stopStage: stopForDecision.stage,
+            stopInFlight: stopForDecision.inFlight,
+            confirmed: stopForDecision.confirmed,
+            detail
+          }
+        })
+        finalizeResumeLease('waiting', `${summary}：${detail}`)
+        return { task: blockedTask, run: failedRun }
+      }
+
       appendExecutorLog(logPath, `[executor] cancelled run=${run.id}; reverting task without failure`)
       const latestRun = store.getAgentRun(run.id)
       const cancelledRun =
@@ -1147,7 +1301,13 @@ export async function runTaskExecutor(
         metadata: {
           runId: run.id,
           runtimeId: binding.runtimeId,
-          revertedStatus: revertStatus
+          revertedStatus: revertStatus,
+          stopOutcome: stopForDecision.outcome,
+          stopScope: stopForDecision.scope,
+          stopMechanism: stopForDecision.mechanism,
+          stopDescendants: stopForDecision.descendants,
+          stopStage: stopForDecision.stage,
+          stopInFlight: stopForDecision.inFlight
         }
       })
 
@@ -1207,6 +1367,7 @@ export async function runTaskExecutor(
         )
       }
     }
+    controller.signal.removeEventListener('abort', stopRunOnAbort)
     if (activeResumeLease) finalizeResumeLease('waiting')
     unregisterActiveRun(run.id)
   }

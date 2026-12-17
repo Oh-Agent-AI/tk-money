@@ -16,8 +16,9 @@ import type {
   AgentPromptResult,
   AgentSessionHandle
 } from '../agent-session/session-handle'
+import type { AgentStopResult } from '../agent-session/stop-result'
 import { AdeStore } from '../db/store'
-import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
+import { cancelTaskRun, runTaskExecutor, stopTaskRun } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createAbortError } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
@@ -39,6 +40,7 @@ async function waitFor(condition: () => boolean, timeoutMs = 3_000): Promise<voi
 }
 
 interface FakeBehavior {
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   prompt?: (context: {
     text: string
     options: AgentPromptOptions
@@ -50,12 +52,15 @@ class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   readonly supportsTurnCancel = true
   readonly promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   private closed = false
 
   constructor(
     readonly driverOptions: SessionDriverOptions,
     private readonly behavior: FakeBehavior
-  ) {}
+  ) {
+    if (behavior.closeSession) this.closeSession = behavior.closeSession
+  }
 
   get sessionId(): string {
     return 'native-exec-session'
@@ -208,10 +213,13 @@ describe('TaskExecutor runtimeMode=native_session 最小原生委派', () => {
     }
   })
 
-  it('cancelTaskRun aborts the TaskExecutor run, cancels the linked root turn through AgentSessionService, and keeps the session alive for history', async () => {
+  it('cancelTaskRun aborts the TaskExecutor run, stops the linked root turn through Stop Run, closes the session while keeping history, and allows re-dispatch only after confirmed stop', async () => {
     let seenSignal: AbortSignal | undefined
+    let promptCalls = 0
     const fx = setup({
       prompt: async ({ options }) => {
+        promptCalls += 1
+        if (promptCalls > 1) return { stopReason: 'end_turn', text: NATIVE_DELIVERY }
         seenSignal = options.signal
         return await new Promise<AgentPromptResult>((_resolve, reject) => {
           if (!options.signal) {
@@ -247,13 +255,126 @@ describe('TaskExecutor runtimeMode=native_session 最小原生委派', () => {
       expect(result.run.status).toBe('cancelled')
       expect(result.task.status).toBe('todo')
       expect(seenSignal!.aborted).toBe(true)
-      expect(fx.store.getAgentSession(link!.sessionId)?.status).toBe('active')
+      // Stop Run 确认停止（本地 close 路径）：会话关闭但历史保留
+      expect(fx.store.getAgentSession(link!.sessionId)?.status).toBe('closed')
       expect(fx.service.cancelTurn(link!.sessionId)).toBe(false)
       expect(fx.service.listEvents(link!.sessionId).some((event) => event.type === 'user')).toBe(true)
+      const stop = fx.service.getRunStopResult(running!.id)
+      expect(stop).toMatchObject({
+        outcome: 'stopped',
+        confirmed: true,
+        mechanism: 'local_close',
+        stage: 'stopped'
+      })
+      expect(fx.drivers[0].isClosed).toBe(true)
+      // 旧 Run 没有被自动重派：原驱动只收到一次 prompt
+      expect(fx.drivers[0].promptCalls).toHaveLength(1)
+      expect(fx.store.listAgentRuns(fx.task.id)).toHaveLength(1)
+      const audit = fx.store
+        .listAuditLogs(fx.projectId)
+        .find((entry) => entry.action === 'agent_run.cancelled')
+      expect(audit).toBeTruthy()
+      expect(JSON.parse(audit!.metadataJson)).toMatchObject({
+        runId: running!.id,
+        stopOutcome: 'stopped',
+        stopMechanism: 'local_close',
+        stopStage: 'stopped'
+      })
+
+      // 只有确认停止后才允许重新派工：新 Run 使用新会话并成功交付
+      const second = await runTaskExecutor({
+        store: fx.store,
+        guardrails: fx.guardrails,
+        dataDir: fx.dir,
+        taskId: fx.task.id,
+        agentSessions: fx.service
+      })
+      expect(second.run.id).not.toBe(running!.id)
+      expect(second.run.status, second.run.errorMessage ?? '').toBe('succeeded')
+      expect(second.task.status).toBe('review')
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.service.listEvents(link!.sessionId).filter((event) => event.type === 'user')).toHaveLength(1)
     } finally {
       fx.dispose()
     }
-  })
+  }, 20_000)
+
+  it('Stop Run without confirmation keeps the task in needs_you (not todo), records failed run + blocked audit, and never auto-retries', async () => {
+    let seenSignal: AbortSignal | undefined
+    const fx = setup({
+      closeSession: async () => ({
+        outcome: 'timeout',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'session_close',
+        descendants: 'unknown',
+        processExited: false,
+        detail: 'session/close timed out waiting for peer'
+      }),
+      prompt: async ({ options }) => {
+        seenSignal = options.signal
+        return await new Promise<AgentPromptResult>((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(createAbortError('cancelled')), {
+            once: true
+          })
+        })
+      }
+    })
+    try {
+      const pending = runTaskExecutor({
+        store: fx.store,
+        guardrails: fx.guardrails,
+        dataDir: fx.dir,
+        taskId: fx.task.id,
+        agentSessions: fx.service
+      })
+      await waitFor(
+        () => fx.drivers.length === 1 && fx.drivers[0].promptCalls.length === 1 && seenSignal !== undefined
+      )
+      const running = fx.store.listAgentRuns(fx.task.id).find((run) => run.status === 'running')!
+      const link = fx.store.getAgentSessionRunLink(running.id)!
+      const stopResult = await stopTaskRun(fx.store, running.id, {
+        agentSessions: fx.service,
+        timeoutMs: 100
+      })
+      expect(stopResult.cancelled).toBe(true)
+      expect(stopResult.stop).toMatchObject({
+        runId: running.id,
+        outcome: 'timeout',
+        confirmed: false,
+        mechanism: 'session_close',
+        stage: 'unknown'
+      })
+
+      const result = await pending
+      expect(result.run.id).toBe(running.id)
+      expect(result.run.status).toBe('failed')
+      expect(result.run.errorMessage ?? '').toContain('停止未确认（timeout）')
+      expect(result.run.summary ?? '').toContain('保留待核实')
+      // 不回退 todo、不自动重试：Task 进入 needs_you 待人工核实
+      expect(result.task.status).toBe('needs_you')
+      expect(result.task.blockedReason ?? '').toContain('停止未确认')
+      expect(fx.store.listAgentRuns(fx.task.id)).toHaveLength(1)
+      expect(seenSignal!.aborted).toBe(true)
+      // 会话记录与历史保留，但停止未确认阻断新派工
+      expect(fx.store.getAgentSession(link.sessionId)?.status).toBe('active')
+      expect(fx.service.listEvents(link.sessionId).some((event) => event.type === 'user')).toBe(true)
+      const audit = fx.store
+        .listAuditLogs(fx.projectId)
+        .find((entry) => entry.action === 'agent_run.stop_unconfirmed')
+      expect(audit).toBeTruthy()
+      expect(audit!.decision).toBe('blocked')
+      expect(JSON.parse(audit!.metadataJson)).toMatchObject({
+        runId: running.id,
+        stopOutcome: 'timeout',
+        stopMechanism: 'session_close',
+        stopDescendants: 'unknown',
+        confirmed: false
+      })
+    } finally {
+      fx.dispose()
+    }
+  }, 20_000)
 
   it('fails closed when the execution entry has no AgentSessionService and creates no run or CLI fallback', async () => {
     const fx = setup()

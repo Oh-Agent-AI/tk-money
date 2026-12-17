@@ -30,6 +30,12 @@ import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
 import { extractJsonValue, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
+import {
+  createStopTimeoutError,
+  createStopUnknownError,
+  isTimeoutStopError,
+  isUnknownStopError
+} from '../agent-session/stop-result'
 import type { AgentSessionService } from '../agent-session/service'
 import { NATIVE_SESSION_RUNTIME_IDS } from '../../shared/execution-contract'
 import { parseStructuredDelivery, structuredDeliveryToCsv } from '../acceptance/structured-data'
@@ -400,7 +406,10 @@ export interface GenericAgentCollaborationGuard {
 export type NativeAgentSessionPort = Pick<
   AgentSessionService,
   'openForRun' | 'send' | 'cancelRun'
->
+> &
+  Partial<
+    Pick<AgentSessionService, 'stopRun' | 'getRunStopResult' | 'getStopCapabilities' | 'closeSession'>
+  >
 
 export async function executeGenericAgentTask(ctx: {
   store: AdeStore
@@ -613,7 +622,47 @@ export async function executeGenericAgentTask(ctx: {
     updateWorkspaceTrace()
     let browser: BrowserWorkspaceBridge | undefined
     let browserGrantId: string | null = null
+    let grantRevokePromise: Promise<void> | null = null
+    const revokeGrantOnce = (reason: 'run_finished' | 'run_stopped'): Promise<void> => {
+      if (!browserGrantId) return Promise.resolve()
+      if (grantRevokePromise) return grantRevokePromise
+      const grantId = browserGrantId
+      grantRevokePromise = (async () => {
+        try {
+          await revokeBrowserGrant(grantId, reason)
+          store.recordActivity({
+            projectId: task.projectId,
+            accountTrackId: task.accountTrackId,
+            taskId: task.id,
+            actor: task.agentRole,
+            action: 'browser.grant_revoked',
+            eventType: 'browser_grant',
+            decision: 'allowed',
+            reason:
+              reason === 'run_stopped'
+                ? 'Run 停止，立即撤销本次浏览器研究 Grant'
+                : 'Run 结束，撤销本次浏览器研究 Grant',
+            metadata: { runId: run.id, grantId }
+          })
+        } catch (error) {
+          appendLog(logPath, `[browser] grant revoke failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })()
+      return grantRevokePromise
+    }
+    const onStopAbort = (): void => {
+      // 停止请求到达即撤销该 Run 的浏览器副作用授权，不等在途动作自然结束
+      void revokeGrantOnce('run_stopped')
+    }
+    if (signal.aborted) {
+      onStopAbort()
+    } else {
+      signal.addEventListener('abort', onStopAbort, { once: true })
+    }
     try {
+      if (signal.aborted) {
+        throw createAbortError('Generic run stopped before browser grant')
+      }
       if (execution.browserResearch && execution.browserResearch.allowedOrigins.length > 0) {
         const interactionTest = execution.browserResearch.allowInteractionTest === true
         if (interactionTest && process.env.ADE_BROWSER_RESEARCH_ALLOW_PRIVATE !== '1') {
@@ -639,6 +688,11 @@ export async function executeGenericAgentTask(ctx: {
             : {})
         })
         browserGrantId = grant.id
+        if (signal.aborted) {
+          // 授权创建与停止请求竞态：立即撤销，不进入工作区继续动作
+          onStopAbort()
+          throw createAbortError('Generic run stopped right after browser grant creation')
+        }
         browser = createBrowserWorkspaceBridge(grant, ctx.collaborationGuard?.browserWorker?.scopeId)
         store.recordActivity({
           projectId: task.projectId,
@@ -669,10 +723,14 @@ export async function executeGenericAgentTask(ctx: {
         ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
         ...(checkpointResume ? { resumeState: checkpointResume.state } : {}),
         beforeTurn: () => {
+          if (signal.aborted) throw createAbortError('Generic run stopped before the next turn')
           if (checkpointResume) assertWorkerCheckpointLease(store, checkpointResume.lease)
           ctx.collaborationGuard?.beforeStep()
         },
-        ...(ctx.collaborationGuard ? { beforeAction: ctx.collaborationGuard.beforeStep } : {}),
+        beforeAction: () => {
+          if (signal.aborted) throw createAbortError('Generic run stopped before the next action')
+          ctx.collaborationGuard?.beforeStep()
+        },
         recordInputReads: (ranges) => {
           readRanges.clear()
           for (const [id, entries] of ranges) {
@@ -696,23 +754,9 @@ export async function executeGenericAgentTask(ctx: {
           : undefined
       )
     } finally {
+      signal.removeEventListener('abort', onStopAbort)
       if (browserGrantId) {
-        try {
-          await revokeBrowserGrant(browserGrantId, 'run_finished')
-          store.recordActivity({
-            projectId: task.projectId,
-            accountTrackId: task.accountTrackId,
-            taskId: task.id,
-            actor: task.agentRole,
-            action: 'browser.grant_revoked',
-            eventType: 'browser_grant',
-            decision: 'allowed',
-            reason: 'Run 结束，撤销本次浏览器研究 Grant',
-            metadata: { runId: run.id, grantId: browserGrantId }
-          })
-        } catch (error) {
-          appendLog(logPath, `[browser] grant revoke failed: ${error instanceof Error ? error.message : String(error)}`)
-        }
+        await revokeGrantOnce(signal.aborted ? 'run_stopped' : 'run_finished')
       }
     }
   } else {
@@ -755,7 +799,12 @@ export async function executeGenericAgentTask(ctx: {
           `[native-session] session=${session.id} purpose=${session.purpose} runtime=${binding.runtimeId} native=${session.nativeSessionId || 'pending'}`
         )
         const onAbort = (): void => {
-          sessions.cancelRun(run.id)
+          if (typeof sessions.stopRun === 'function') {
+            // Stop Run：停止本 Run 的根回合并释放会话/进程（业务层同步撤销新副作用授权）
+            void sessions.stopRun(run.id, { timeoutMs: 5_000 }).catch(() => undefined)
+          } else {
+            sessions.cancelRun(run.id)
+          }
         }
         signal.addEventListener('abort', onAbort, { once: true })
         let sendResult: Awaited<ReturnType<NativeAgentSessionPort['send']>>
@@ -772,6 +821,17 @@ export async function executeGenericAgentTask(ctx: {
         }
         if (signal.aborted || sendResult.stopReason === 'cancelled') {
           throw createAbortError('Native agent session run cancelled')
+        }
+        if (sendResult.stopReason === 'timeout') {
+          throw createStopTimeoutError('Native agent session turn timed out')
+        }
+        if (sendResult.stopReason === 'unknown') {
+          throw createStopUnknownError('Native agent session stop outcome unknown')
+        }
+        if (sendResult.stopReason !== 'end_turn') {
+          throw new Error(
+            `Native agent session turn ended without completion (stopReason=${sendResult.stopReason})`
+          )
         }
         appendLog(
           logPath,
@@ -827,11 +887,14 @@ export async function executeGenericAgentTask(ctx: {
         deliveries = [{ ...firstOutput, body }]
       }
     } catch (error) {
-      const aborted = signal.aborted || (error instanceof Error && error.name === 'AbortError')
       const message = error instanceof Error ? error.message : String(error)
-      const timeout = error instanceof Error && /timed out|timeout|超时/i.test(message)
+      const timeout = isTimeoutStopError(error)
+      const unknownStop = isUnknownStopError(error)
+      const aborted =
+        !timeout && !unknownStop && (signal.aborted || (error instanceof Error && error.name === 'AbortError'))
+      const stopKind = timeout ? 'timeout' : aborted ? 'cancelled' : 'failed'
       recordWorkerCheckpoint({
-        stopKind: aborted ? 'cancelled' : timeout ? 'timeout' : 'failed',
+        stopKind,
         status: aborted ? 'cancelled' : 'waiting',
         turn: 1,
         usage: inferenceUsage(),
@@ -839,7 +902,13 @@ export async function executeGenericAgentTask(ctx: {
         progressEvidence: [],
         nextAction: aborted ? null : '修正失败原因并经闸门确认后重新推理',
         reason: message,
-        errorCode: aborted ? 'CANCELLED' : timeout ? 'WORKER_TIMEOUT' : null
+        errorCode: timeout
+          ? 'WORKER_TIMEOUT'
+          : unknownStop
+            ? 'STOP_UNKNOWN'
+            : aborted
+              ? 'CANCELLED'
+              : null
       })
       throw error
     }

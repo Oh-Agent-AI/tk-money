@@ -15,7 +15,8 @@ import {
   listBrowserSourceCandidates
 } from '../db/browser-source-authorizations'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { runTaskExecutor } from '../executor/task-executor'
+import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
+import { createAbortError } from '../runtime/run-controller'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import {
   setBrowserMainRpcTransportForTest
@@ -244,6 +245,94 @@ describe('browser research workspace loop', () => {
       store.close()
     }
   })
+
+  it('Stop Run revokes the browser research Grant immediately while the turn is still in flight and does not create another Grant', async () => {
+    const { store, guardrails, project, task, dataDir } = setup()
+    try {
+      const rpcCalls: Array<{ method: string; params: any }> = []
+      setBrowserMainRpcTransportForTest(async (method, params: any) => {
+        rpcCalls.push({ method, params })
+        if (method === 'browser.harness.createGrant') {
+          return {
+            id: 'bgr_stop_1',
+            kind: 'research',
+            projectId: params.projectId,
+            taskId: params.taskId,
+            runId: params.runId,
+            sessionId: 'brs_stop',
+            allowedOrigins: params.allowedOrigins,
+            allowedCapabilities: params.allowedCapabilities,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            policyVersion: 'test'
+          }
+        }
+        if (method === 'browser.harness.revokeGrant') {
+          return { grantId: params.grantId, revoked: true, releasedLeases: 0 }
+        }
+        throw new Error(`unexpected RPC ${method}`)
+      })
+
+      let runnerStarted!: () => void
+      const started = new Promise<void>((resolve) => {
+        runnerStarted = resolve
+      })
+      let releaseRunner!: () => void
+      const gate = new Promise<void>((resolve) => {
+        releaseRunner = resolve
+      })
+      let runnerCalls = 0
+      const pending = runTaskExecutor({
+        store,
+        guardrails,
+        dataDir,
+        taskId: task.id,
+        cliRunnerOverride: (async () => {
+          runnerCalls += 1
+          runnerStarted()
+          await gate
+          throw createAbortError('stopped after grant revoked')
+        }) as unknown as typeof runStructuredCli
+      })
+      await started
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const running = store.listAgentRuns(task.id).find((run) => run.status === 'running')
+      expect(running).toBeTruthy()
+      expect(rpcCalls.filter((call) => call.method === 'browser.harness.createGrant')).toHaveLength(1)
+
+      const cancel = cancelTaskRun(store, running!.id)
+      expect(cancel.cancelled).toBe(true)
+      // 在途动作还没释放：Grant 必须在停止请求到达时立即撤销
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline && !rpcCalls.some((call) => call.method === 'browser.harness.revokeGrant')) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      const revoke = rpcCalls.find((call) => call.method === 'browser.harness.revokeGrant')
+      expect(revoke).toBeTruthy()
+      expect(revoke!.params).toMatchObject({ grantId: 'bgr_stop_1', reason: 'run_stopped' })
+      // 撤销 RPC 已发出后才写审计：等审计落库再断言理由，避免读到 RPC 在途的竞态
+      let revokedAudit = store
+        .listAuditLogs(project.id)
+        .find((entry) => entry.action === 'browser.grant_revoked')
+      while (Date.now() < deadline && !revokedAudit?.reason?.includes('立即撤销')) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        revokedAudit = store
+          .listAuditLogs(project.id)
+          .find((entry) => entry.action === 'browser.grant_revoked')
+      }
+      expect(revokedAudit?.reason).toContain('立即撤销')
+
+      releaseRunner()
+      const result = await pending
+      expect(result.run.status).toBe('cancelled')
+      expect(result.task.status).toBe('todo')
+      expect(runnerCalls).toBe(1)
+      const methods = rpcCalls.map((call) => call.method)
+      expect(methods.filter((method) => method === 'browser.harness.revokeGrant')).toHaveLength(1)
+      expect(methods.filter((method) => method === 'browser.harness.createGrant')).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  }, 20_000)
 
   it('does not offer browser tools (and denies them) when the contract has no browserResearch Grant', async () => {
     const { store, guardrails, task, dataDir } = setup()

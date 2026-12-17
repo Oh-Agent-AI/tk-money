@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
+import { createAgentDriverCapabilitySnapshot } from '../../shared/agent-capabilities'
 import type { AgentSessionEventRecord, AgentSessionStatusRecord } from '../../shared/contracts'
+import { genericDocumentExecution } from '../../shared/execution'
 import { IPC_CHANNELS } from '../../shared/ipc'
+import type { AgentStopResult } from '../agent-session/stop-result'
 import { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
@@ -86,6 +90,16 @@ interface FakeBehavior {
   modelUsed?: string | null
   /** 缺省 true；传 false 模拟没有取消能力的驱动 */
   supportsTurnCancel?: boolean
+  capabilityPassport?: AgentCapabilitySnapshot
+  closeSession?: (
+    options: { timeoutMs?: number } | undefined,
+    driver: FakeDriver
+  ) => Promise<AgentStopResult>
+  stopOwnedProcess?: (
+    options: { timeoutMs?: number } | undefined,
+    driver: FakeDriver
+  ) => Promise<AgentStopResult>
+  getStopDiagnostic?: (driver: FakeDriver) => AgentStopResult | null
   prompt?: (context: FakePromptContext) => Promise<AgentPromptResult>
 }
 
@@ -93,7 +107,11 @@ interface FakeBehavior {
 class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   readonly supportsTurnCancel: boolean
+  readonly capabilityPassport?: AgentCapabilitySnapshot
   readonly promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
+  stopOwnedProcess?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
+  getStopDiagnostic?: () => AgentStopResult | null
   closeCalls = 0
   private closed = false
 
@@ -103,6 +121,16 @@ class FakeDriver implements AgentSessionHandle {
     private readonly index: number
   ) {
     this.supportsTurnCancel = behavior.supportsTurnCancel !== false
+    if (behavior.capabilityPassport) this.capabilityPassport = behavior.capabilityPassport
+    if (behavior.closeSession) {
+      this.closeSession = (options) => behavior.closeSession!(options, this)
+    }
+    if (behavior.stopOwnedProcess) {
+      this.stopOwnedProcess = (options) => behavior.stopOwnedProcess!(options, this)
+    }
+    if (behavior.getStopDiagnostic) {
+      this.getStopDiagnostic = () => behavior.getStopDiagnostic!(this)
+    }
   }
 
   get sessionId(): string {
@@ -584,6 +612,14 @@ describe('AgentSessionService.cancelTurn', () => {
       runtimeId: 'cli_zcode'
     })
     expect(session.runtimeId).toBe('cli_zcode')
+    // 能力护照：zcode 明确声明 cancel.turn / cancel.descendants 不支持，不能把业务 Stop Run 当成根取消
+    expect(fx.service.getStopCapabilities(session.id)).toMatchObject({
+      legacyTurnCancel: false,
+      cancelTurn: { state: 'unsupported', verified: false },
+      cancelDescendants: { state: 'unsupported', verified: false },
+      rootTurnCancelScope: 'none',
+      descendantsStopAvailable: false
+    })
 
     const sending = fx.service.send(session.id, 'zcode 长任务')
     await started.promise
@@ -684,6 +720,20 @@ describe('AgentSessionService.cancelTurn', () => {
       const result = await sending
       expect(result.stopReason).toBe('cancelled')
       expect(result.text).toBe('partial')
+      // Cancel Turn 只证明根回合结算：事件写明后代未验证、收到请求不等于实际结束
+      const cancelledTurnEnd = streamed.find(
+        (record) =>
+          record.event.type === 'turn-end' &&
+          (record.event.payload as { stopReason?: string }).stopReason === 'cancelled'
+      )
+      expect(cancelledTurnEnd?.event.payload).toMatchObject({
+        stopOutcome: 'cancelled',
+        stopScope: 'root_turn',
+        stopMechanism: 'turn_cancel',
+        stopDescendants: 'not_verified',
+        stopConfirmed: false,
+        requestAcceptedOnly: true
+      })
 
       // 同一条 ACP 会话紧接着再发：脚本确认收到过 session/cancel，第二回合正常完成
       const next = await service.send(session.id, '取消后再来')
@@ -889,4 +939,384 @@ describe('AgentSessionService active turn records, queued cancellation and late-
     expect(unknownRecord!.attribution).toBe('unknown')
     expect(unknownRecord!.turnId).toBeTruthy()
   })
+})
+
+describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semantics', () => {
+  function createLinkedRun(
+    fx: Fixture,
+    runtimeId: 'cli_dsh' | 'cli_zcode' = 'cli_dsh',
+    workDir = makeTempDir('agent-session-stop-work-')
+  ): { taskId: string; runId: string; workDir: string } {
+    const task = fx.store.createTask({
+      projectId: fx.projectId,
+      taskType: 'content',
+      title: '停止语义测试任务',
+      description: '验证业务 Run 停止与资源回收。',
+      agentRole: 'coordinator',
+      execution: { ...genericDocumentExecution([]), runtimeMode: 'native_session' }
+    })
+    const run = fx.store.createAgentRun({
+      taskId: task.id,
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId,
+      modelUsed: null,
+      triggeredBy: 'user',
+      status: 'running'
+    })
+    return { taskId: task.id, runId: run.id, workDir }
+  }
+
+  it('Stop Run stops the bound run turn, cancels queued turns, closes the session but keeps history', async () => {
+    const fx = setup({
+      nativeSessionId: 'native-stop-run',
+      // task_run 会话不挂人工审批（驱动收到权限请求按取消处理），这里只验证停止与资源回收
+      prompt: async ({ options }) => await waitForAbort(options.signal)
+    })
+    const { runId, workDir } = createLinkedRun(fx)
+    const session = await fx.service.openForRun({
+      runId,
+      inputVersion: 'input-v1',
+      configurationFingerprint: 'config-v1',
+      workDir
+    })
+    const sending = fx.service.send(session.id, '业务长任务', { runId })
+    await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+    const queuedSending = fx.service.send(session.id, '排队的后续任务', { runId })
+    await waitFor(() => fx.service.listQueuedTurns(session.id).length === 1)
+
+    const stop = await fx.service.stopRun(runId, { timeoutMs: 500, settleTimeoutMs: 1_500 })
+    expect(stop).toMatchObject({
+      runId,
+      outcome: 'stopped',
+      confirmed: true,
+      scope: 'session',
+      mechanism: 'local_close',
+      descendants: 'not_verified',
+      stage: 'stopped',
+      inFlight: 'settled'
+    })
+    expect(stop.capabilities).toMatchObject({
+      rootTurnCancelScope: 'root_turn',
+      descendantsStopAvailable: false
+    })
+    expect(fx.service.getRunStopResult(runId)?.outcome).toBe('stopped')
+    expect(fx.service.getRunStopState(runId)).toMatchObject({
+      stage: 'stopped',
+      result: { outcome: 'stopped' }
+    })
+
+    // 请求后立即生效：活动与排队回合都不再调用驱动
+    const first = await sending
+    expect(first.stopReason).toBe('cancelled')
+    const queued = await queuedSending
+    expect(queued.stopReason).toBe('cancelled')
+    expect(fx.drivers[0].promptCalls).toHaveLength(1)
+
+    // 确认停止后会话关闭、进程句柄关闭，但历史事件保留
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.drivers[0].isClosed).toBe(true)
+    expect(fx.drivers[0].closeCalls).toBe(1)
+    expect(fx.service.getActiveTurn(session.id)).toBeNull()
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.some((event) => event.type === 'user')).toBe(true)
+    expect(
+      rows.some(
+        (event) =>
+          event.type === 'turn-end' &&
+          (event.payload as { stopReason?: string }).stopReason === 'cancelled'
+      )
+    ).toBe(true)
+  })
+
+  it('Close Session rejects pending permission requests immediately and keeps the transcript', async () => {
+    const pending = deferred<AgentPromptResult>()
+    let permissionDecision: Promise<unknown> | undefined
+    const fx = setup({
+      nativeSessionId: 'native-close-permission',
+      prompt: async ({ driverOptions }) => {
+        permissionDecision = Promise.resolve(
+          driverOptions.onPermission?.({
+            requestId: 32,
+            sessionId: 'native-close-permission',
+            title: '写入外部副作用',
+            options: [{ optionId: 'allow', name: '允许' }]
+          })
+        )
+        return pending.promise
+      }
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    const sending = fx.service.send(session.id, '等待审批的回合')
+    await waitFor(() => fx.events.some((record) => record.event.type === 'permission'))
+
+    const stop = await fx.service.closeSession(session.id, { timeoutMs: 500 })
+    expect(stop).toMatchObject({
+      outcome: 'stopped',
+      confirmed: true,
+      mechanism: 'local_close',
+      scope: 'session'
+    })
+    await expect(permissionDecision).resolves.toBeNull()
+    pending.reject(new Error('fake driver session closed'))
+    await expect(sending).rejects.toThrow('fake driver session closed')
+
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.some((event) => event.type === 'user')).toBe(true)
+    expect(rows.some((event) => event.type === 'permission-answer')).toBe(true)
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.drivers[0].isClosed).toBe(true)
+  })
+
+  it('Stop Run reports timeout/failed/unknown without pretending stopped and blocks further dispatch until reconciled', async () => {
+    for (const scenario of [
+      { outcome: 'timeout' as const, detail: 'session/close timed out after 100ms' },
+      { outcome: 'failed' as const, detail: 'session/close failed: permission denied' },
+      { outcome: 'unknown' as const, detail: 'session/close was not confirmed' }
+    ]) {
+      const fx = setup({
+        closeSession: async () => ({
+          outcome: scenario.outcome,
+          scope: 'session',
+          confirmed: false,
+          mechanism: 'session_close',
+          descendants: 'unknown',
+          processExited: false,
+          detail: scenario.detail
+        }),
+        prompt: async ({ options }) => await waitForAbort(options.signal)
+      })
+      const { runId, workDir } = createLinkedRun(fx)
+      const session = await fx.service.openForRun({
+        runId,
+        inputVersion: 'input-v1',
+        configurationFingerprint: 'config-v1',
+        workDir
+      })
+      const sending = fx.service.send(session.id, '无法确认停止的任务', { runId })
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+
+      const stop = await fx.service.stopRun(runId, { timeoutMs: 100, settleTimeoutMs: 500 })
+      expect(stop).toMatchObject({
+        runId,
+        outcome: scenario.outcome,
+        confirmed: false,
+        scope: 'session',
+        mechanism: 'session_close',
+        stage: 'unknown'
+      })
+      expect(stop.detail).toContain(scenario.detail)
+      expect(stop.inFlight).not.toBe('none')
+      const result = await sending
+      expect(result.stopReason).toBe('cancelled')
+
+      // 未确认停止：保留会话记录与历史，但阻断继续派工/转交，不冒充已停止
+      expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
+      expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
+      await expect(fx.service.send(session.id, '不应继续派工')).rejects.toThrow(/停止未确认/)
+      expect(fx.service.getRunStopResult(runId)?.outcome).toBe(scenario.outcome)
+    }
+  }, 30_000)
+
+  it('Close Session uses the native close result, releases descendants only when confirmed, and keeps history', async () => {
+    const fx = setup({
+      nativeSessionId: 'native-close-session',
+      prompt: async ({ emit, text }) => {
+        emit({ type: 'text', text: `ok:${text}` })
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text: `ok:${text}` }
+      },
+      closeSession: async (_options, driver) => {
+        driver.close()
+        return {
+          outcome: 'stopped',
+          scope: 'session',
+          confirmed: true,
+          mechanism: 'session_close',
+          descendants: 'released',
+          processExited: true
+        }
+      }
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    await fx.service.send(session.id, '第一轮')
+
+    const stop = await fx.service.closeSession(session.id, { timeoutMs: 500 })
+    expect(stop).toMatchObject({
+      outcome: 'stopped',
+      scope: 'session',
+      confirmed: true,
+      mechanism: 'session_close',
+      descendants: 'released'
+    })
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.drivers[0].isClosed).toBe(true)
+    // 原生关闭已回收句柄：manager 不再重复 close
+    expect(fx.drivers[0].closeCalls).toBe(1)
+    expect(fx.service.cancelTurn(session.id)).toBe(false)
+    expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
+  })
+
+  it('Close Session surfaces timeout and blocks dispatch until a later confirmed close', async () => {
+    let mode: 'timeout' | 'stopped' = 'timeout'
+    const fx = setup({
+      closeSession: async (_options, driver) => {
+        if (mode === 'timeout') {
+          return {
+            outcome: 'timeout',
+            scope: 'session',
+            confirmed: false,
+            mechanism: 'session_close',
+            descendants: 'unknown',
+            processExited: false,
+            detail: 'session/close timed out after 50ms'
+          }
+        }
+        driver.close()
+        return {
+          outcome: 'stopped',
+          scope: 'session',
+          confirmed: true,
+          mechanism: 'session_close',
+          descendants: 'released',
+          processExited: true
+        }
+      }
+    })
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+
+    const first = await fx.service.closeSession(session.id, { timeoutMs: 50 })
+    expect(first).toMatchObject({ outcome: 'timeout', confirmed: false, mechanism: 'session_close' })
+    // 未确认停止不把会话标成 closed，保留待核实状态与历史并阻断派工
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
+    await expect(fx.service.send(session.id, '停止未确认不应发送')).rejects.toThrow(/停止未确认/)
+
+    // 后续确认关闭成功后解除阻断；会话历史仍在，允许正常续接
+    mode = 'stopped'
+    const second = await fx.service.closeSession(session.id, { timeoutMs: 50 })
+    expect(second).toMatchObject({
+      outcome: 'stopped',
+      confirmed: true,
+      mechanism: 'session_close',
+      descendants: 'released'
+    })
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    const resumed = await fx.service.send(session.id, '确认后继续')
+    expect(resumed.stopReason).toBe('end_turn')
+    expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
+  })
+
+  it('consumes capabilityPassport for cancel.turn / cancel.descendants instead of trusting driver self-report', async () => {
+    const dshLike = setup({
+      capabilityPassport: createAgentDriverCapabilitySnapshot({
+        runtimeId: 'cli_dsh',
+        adapterVersion: 'test-v1',
+        claims: [
+          { key: 'cancel.turn', state: 'unverified', scope: 'root_turn' },
+          { key: 'cancel.descendants', state: 'unsupported' }
+        ]
+      })
+    })
+    const dshSession = await dshLike.service.open({
+      projectId: dshLike.projectId,
+      agentRole: 'coordinator'
+    })
+    expect(dshLike.service.getStopCapabilities(dshSession.id)).toMatchObject({
+      legacyTurnCancel: true,
+      cancelTurn: { state: 'unverified', verified: false },
+      cancelDescendants: { state: 'unsupported', verified: false },
+      rootTurnCancelScope: 'root_turn',
+      descendantsStopAvailable: false
+    })
+
+    const zcodeLike = setup({
+      supportsTurnCancel: false,
+      capabilityPassport: createAgentDriverCapabilitySnapshot({
+        runtimeId: 'cli_zcode',
+        adapterVersion: 'test-v1',
+        claims: [
+          { key: 'cancel.turn', state: 'unsupported' },
+          { key: 'cancel.descendants', state: 'unsupported' }
+        ]
+      })
+    })
+    const zcodeSession = await zcodeLike.service.open({
+      projectId: zcodeLike.projectId,
+      agentRole: 'coordinator'
+    })
+    const capabilities = zcodeLike.service.getStopCapabilities(zcodeSession.id)
+    expect(capabilities).toMatchObject({
+      legacyTurnCancel: false,
+      rootTurnCancelScope: 'none',
+      descendantsStopAvailable: false
+    })
+    expect(capabilities?.cancelTurn.state).toBe('unsupported')
+    expect(capabilities?.cancelDescendants.verified).toBe(false)
+  })
+
+  it('Stop Run on zcode (no root cancel) stops the host-owned CLI process tree and confirms isolation', async () => {
+    const dir = makeTempDir('agent-session-stop-zcode-')
+    const script = join(dir, 'zcode-long.mjs')
+    const marker = join(dir, 'started.flag')
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs'",
+        `writeFileSync(${JSON.stringify(marker)}, 'started')`,
+        'setTimeout(() => {}, 30_000)'
+      ].join('\n'),
+      'utf-8'
+    )
+    const fx = setup(
+      {},
+      {
+        createCliSession: (options) =>
+          new CliResumeSession({
+            ...options,
+            commandOverride: {
+              executable: process.execPath,
+              prefixArgs: [script],
+              resolvedPath: script
+            }
+          })
+      }
+    )
+    const { runId } = createLinkedRun(fx, 'cli_zcode', dir)
+    const session = await fx.service.openForRun({
+      runId,
+      inputVersion: 'input-v1',
+      configurationFingerprint: 'config-v1',
+      workDir: dir
+    })
+    expect(session.runtimeId).toBe('cli_zcode')
+    expect(fx.service.getStopCapabilities(session.id)).toMatchObject({
+      legacyTurnCancel: false,
+      cancelTurn: { state: 'unsupported', verified: false },
+      rootTurnCancelScope: 'none',
+      descendantsStopAvailable: false
+    })
+
+    const sending = fx.service.send(session.id, 'zcode 长任务', { runId })
+    await waitFor(() => existsSync(marker))
+    // zcode 不支持根取消，Cancel Turn 如实返回 false
+    expect(fx.service.cancelTurn(session.id)).toBe(false)
+
+    const stop = await fx.service.stopRun(runId, { timeoutMs: 3_000, settleTimeoutMs: 2_000 })
+    expect(stop).toMatchObject({
+      runId,
+      outcome: 'stopped',
+      confirmed: true,
+      scope: 'process',
+      mechanism: 'process_tree',
+      descendants: 'isolated',
+      processExited: true,
+      stage: 'stopped'
+    })
+    expect(stop.capabilities?.rootTurnCancelScope).toBe('none')
+    const result = await sending
+    expect(result.stopReason).toBe('cancelled')
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
+  }, 20_000)
 })
