@@ -33,6 +33,7 @@ import {
 import { enqueueManagerEvent, getManagerEvent } from './manager-events'
 import { getWorkOrder, getWorkOrderBaseline, listWorkOrderTaskLinks } from './work-orders'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { listWorkOrderProjectTasks } from './tasks'
 import type { AdeStore } from './store'
 
 export interface WorkOrderRecheckRunRecord {
@@ -93,19 +94,30 @@ export function collectWorkOrderRecheckState(
   const baseline = order.baselineVersion > 0 ? getWorkOrderBaseline(store, order.id, order.baselineVersion) : null
   const criteria = baseline ? baseline.criteria : []
   const taskLinks = order.baselineVersion > 0 ? listWorkOrderTaskLinks(store, order.id, order.baselineVersion) : []
-  const tasks = store.listTasks(order.projectId).map((task) => ({
-    id: task.id,
-    title: task.title,
-    status: task.status,
-    parentTaskId: task.parentTaskId,
-    assignee: task.assignee,
-    estimatedCostUsd: task.estimatedCostUsd,
-    actualCostUsd: task.actualCostUsd,
-    reviewFeedback: task.reviewFeedback,
-    blockedReason: task.blockedReason,
-    errorMessage: task.errorMessage,
-    updatedAt: task.updatedAt
-  }))
+  const linkedIds = new Set(taskLinks.map(link => link.taskId))
+  const recentFailures = store.db.prepare(`
+    SELECT id FROM audit_logs WHERE task_id = ? AND action = 'task.transition'
+      AND json_extract(after_json, '$.status') = 'failed'
+      AND json_extract(before_json, '$.status') <> 'failed'
+    ORDER BY rowid DESC LIMIT 2`)
+  const tasks = listWorkOrderProjectTasks(store, order.projectId).map((task) => {
+    // Keep the historical key for the first failure, then identify each subsequent transition.
+    const failures = linkedIds.has(task.id) && task.status === 'failed' ? recentFailures.all(task.id) : []
+    return {
+      failureTransitionId: failures.length > 1 ? String(failures[0].id) : undefined,
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      parentTaskId: task.parentTaskId,
+      assignee: task.assignee,
+      estimatedCostUsd: task.estimatedCostUsd,
+      actualCostUsd: task.actualCostUsd,
+      reviewFeedback: task.reviewFeedback,
+      blockedReason: task.blockedReason,
+      errorMessage: task.errorMessage,
+      updatedAt: task.updatedAt
+    }
+  })
   const evaluation = order.baselineVersion > 0 ? evaluateOrder(store, { orderId, at: now }) : null
   const evidence = evaluation ? workOrderCoverageEvidenceFromEvaluation(evaluation) : []
   const reviews: WorkOrderRecheckEvidenceReview[] = listWorkOrderAcceptanceReviews(store, order.id, { openOnly: true }).map((review) => ({

@@ -290,6 +290,33 @@ describe('M5-D PM-09 Blocker 持久化', () => {
     })).code).toBe(BC.ALREADY_RESOLVED)
   })
 
+  it('同项目的另一工单不会收到本任务的失败；恢复后再次失败会生成新事件', () => {
+    const order = makeActiveOrder()
+    const otherOrder = makeActiveOrder()
+    const task = makeTask('采集注册数据')
+    linkTo(order.id, task.id, ['registered'])
+    failTask(task.id)
+    const other = runWorkOrderRecheck(store, { orderId: otherOrder.id, now: NOW })
+    expect(other.plan.checks.some(check => check.taskIds.includes(task.id))).toBe(false)
+    const eventCount = () => store.db.prepare("SELECT COUNT(*) AS n FROM manager_events WHERE type = 'work_order_recheck' AND ref = ?").get(order.id)!.n
+    expect(eventCount()).toBe(1)
+    store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'manager', reason: '重试' })
+    failTask(task.id)
+    expect(eventCount()).toBe(2)
+    runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
+    expect(eventCount()).toBe(2)
+  })
+
+  it('工单外的上游仍参与就绪判定', () => {
+    const order = makeActiveOrder()
+    const parent = makeTask('项目共享上游')
+    const child = makeTask('等待上游交付', { parentTaskId: parent.id })
+    linkTo(order.id, child.id, ['registered'])
+    const { plan } = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
+    expect(plan.coverage.waitingTaskIds).toEqual([child.id])
+    expect(plan.coverage.taskAvailability.map(entry => entry.taskId)).toEqual([child.id])
+  })
+
   it('复查：两次运行相同状态只入队一条 manager_events；同条件 task_failed + gap 两条检查合并成一个事件', () => {
     const order = makeActiveOrder()
     const task = makeTask('采集注册数据')
@@ -346,7 +373,8 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
     expect(blocker!.kind).toBe('cancellation_gap')
     expect(blocker!.owner).toBe('manager-1')
-    expect(blocker!.taskIds).toEqual(expect.arrayContaining([collect.id, child.id]))
+    expect(blocker!.taskIds).toEqual(expect.arrayContaining([collect.id]))
+    expect(blocker!.taskIds).not.toContain(child.id)
     expect(blocker!.taskIds).not.toContain(materialTask.id)
     expect(blocker!.alternatives.length).toBeGreaterThan(0)
     expect(blocker!.alternatives.some((item) => item.kind === 'replan')).toBe(true)
@@ -355,9 +383,10 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     expect(blocker!.facts.some((fact) => fact.code === 'CANCELLATION_GAP')).toBe(true)
     expect(run.plan.affectedCriterionIds).toContain('registered')
     expect(run.plan.affectedCriterionIds).not.toContain('material')
-    expect(run.plan.readyTaskIds).toEqual(expect.arrayContaining([materialTask.id, unrelated.id]))
+    expect(run.plan.readyTaskIds).toContain(materialTask.id)
+    expect(run.plan.readyTaskIds).not.toContain(unrelated.id)
     expect(run.plan.readyTaskIds).not.toContain(collect.id)
-    expect(run.plan.coverage.readyTaskIds).toEqual(expect.arrayContaining([materialTask.id, unrelated.id]))
+    expect(run.plan.coverage.readyTaskIds).toEqual(expect.arrayContaining([materialTask.id]))
     expect(run.eventsEnqueued).toHaveLength(0)
   })
 
@@ -373,7 +402,8 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
     const run = runWorkOrderRecheck(store, { orderId: order.id, now: NOW })
     expect(run.plan.affectedCriterionIds).toEqual(['registered'])
     expect(run.plan.coverage.gapCriterionIds).toEqual(['registered'])
-    expect(run.plan.readyTaskIds).toEqual(expect.arrayContaining([independent.id, unrelated.id]))
+    expect(run.plan.readyTaskIds).toEqual(expect.arrayContaining([independent.id]))
+    expect(run.plan.readyTaskIds).not.toContain(unrelated.id)
     expect(run.plan.readyTaskIds).not.toContain(failed.id)
     // 自动触发已落 blocker；显式复查幂等，不再新建。
     expect(run.blockersCreated).toHaveLength(0)
@@ -547,9 +577,9 @@ describe('M5-D PM-10 Manager 确定性复查', () => {
 describe('M5-D PM-11 多上游 / 关键路径（纯函数）', () => {
   it('共享上游进入 sharedUpstreamTaskIds；多可行路径进入 multiUpstreamCriterionIds；无时长估时 durationKnown=false', () => {
     const order = makeActiveOrder([registeredCriterion(), materialCriterion()])
-    const shared = makeTask('共享调研上游')
-    const directA = makeTask('注册直接任务 A')
-    const directA2 = makeTask('注册直接任务 A2')
+    const shared = makeTask('共享调研上游', { estimatedCostUsd: 0 })
+    const directA = makeTask('注册直接任务 A', { estimatedCostUsd: 0 })
+    const directA2 = makeTask('注册直接任务 A2', { estimatedCostUsd: 0 })
     const directB = makeTask('素材直接任务 B')
     linkTo(order.id, directA.id, ['registered'])
     linkTo(order.id, directA2.id, ['registered'])
@@ -559,7 +589,7 @@ describe('M5-D PM-11 多上游 / 关键路径（纯函数）', () => {
       supports: [directA.id, directB.id], purposeNote: '共享调研上游'
     })
     const state = collectWorkOrderRecheckStateForTest(order.id)!
-    const analysis = analyzeWorkOrderCriticalPath({
+    const input = {
       orderId: order.id,
       projectId,
       baselineVersion: order.baselineVersion,
@@ -569,7 +599,8 @@ describe('M5-D PM-11 多上游 / 关键路径（纯函数）', () => {
       taskLinks: state.taskLinks,
       tasks: state.tasks,
       now: NOW
-    })
+    }
+    const analysis = analyzeWorkOrderCriticalPath(input)
     expect(analysis.sharedUpstreamTaskIds).toContain(shared.id)
     expect(analysis.multiUpstreamCriterionIds).toContain('registered')
     expect(analysis.criticalTaskIds).toEqual(expect.arrayContaining([shared.id, directA.id]))
@@ -579,7 +610,10 @@ describe('M5-D PM-11 多上游 / 关键路径（纯函数）', () => {
     expect(registered.taskIds).toHaveLength(2)
     expect(registered.taskIds[0]).toBe(shared.id)
     expect(registered.viable).toBe(true)
-    expect(registered.costKnown).toBe(false)
+    expect(registered.costKnown).toBe(true)
+    expect(registered.estimatedCostUsd).toBe(0)
+    expect(analysis.byCriterion.find(item => item.criterionId === 'material'))
+      .toMatchObject({ costKnown: false, estimatedCostUsd: null })
   })
 })
 

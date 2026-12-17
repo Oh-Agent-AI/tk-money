@@ -34,6 +34,19 @@ export function listTasks(store: AdeStore, projectId: string): Task[] {
   return rows.map(rowToTask)
 }
 
+export function listWorkOrderProjectTasks(store: AdeStore, projectId: string) {
+  // tasks historically defaults missing estimates to zero. Only an explicit estimate
+  // in the creation receipt distinguishes a known zero from an unspecified amount.
+  const explicitZeroIds = new Set(store.db.prepare(`
+    SELECT task_id FROM audit_logs WHERE project_id = ? AND action = 'task.created'
+      AND json_extract(after_json, '$.estimatedCostUsd') = 0
+  `).all(projectId).map(row => String(row.task_id)))
+  return listTasks(store, projectId).map(task => ({
+    ...task,
+    estimatedCostUsd: task.estimatedCostUsd === 0 && !explicitZeroIds.has(task.id) ? null : task.estimatedCostUsd
+  }))
+}
+
 export function getTask(store: AdeStore, taskId: string): Task | null {
   const row = store.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as SqlRow | undefined
   return row ? rowToTask(row) : null
@@ -137,6 +150,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
       decision: 'allowed',
       reason: `创建任务：${created.title}`,
       after: {
+        estimatedCostUsd: input.estimatedCostUsd ?? null,
         status: created.status,
         taskType: created.taskType,
         sprintId: created.sprintId,

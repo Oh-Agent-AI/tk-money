@@ -221,6 +221,10 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
   const { order, criteria, taskLinks } = input
   const nowMs = Date.parse(input.now)
   if (!Number.isFinite(nowMs)) throw new Error('planWorkOrderRecheck: now 必须是可解析的 ISO 时间')
+  const linkedIds = new Set(taskLinks
+    .filter(link => link.orderId === order.id && link.projectId === order.projectId && link.baselineVersion === order.baselineVersion)
+    .map(link => link.taskId))
+  const linkedTasks = input.tasks.filter(task => linkedIds.has(task.id))
   const coverage = computeWorkOrderCoverage({
     orderId: order.id,
     projectId: order.projectId,
@@ -232,7 +236,7 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
     tasks: input.tasks.map((task) => ({ ...task, projectId: order.projectId })) as WorkOrderCoverageTask[],
     evidence: input.evidence ?? [],
     now: input.now
-  })
+  }, linkedIds)
   const drafts: DraftCheck[] = []
   const failedTaskIds: string[] = []
   const lastRecheckMs = parseMs(input.lastRecheckAt)
@@ -245,11 +249,11 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
   })
 
   // 1. 任务失败
-  for (const task of input.tasks) {
+  for (const task of linkedTasks) {
     if (task.status !== 'failed') continue
     failedTaskIds.push(task.id)
     const criterionIds = criteriaForTask(coverage, task.id)
-    const taskIds = sortUnique([task.id, ...descendantsOf(input.tasks, task.id)])
+    const taskIds = sortUnique([task.id, ...descendantsOf(linkedTasks, task.id)])
     const facts: WorkOrderBlockerFact[] = [{
       code: 'TASK_FAILED',
       message: '任务「' + task.title + '」状态为 failed' + (task.errorMessage ? '：' + task.errorMessage : ''),
@@ -261,7 +265,7 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
       : order.id + ':task:' + task.id
     const alternatives = buildAlternatives(coverage, criterionIds, [task.id])
     drafts.push({
-      ...base('task_failed:' + task.id, 'task_failed', mergeKey),
+      ...base('task_failed:' + task.id + (task.failureTransitionId ? ':' + task.failureTransitionId : ''), 'task_failed', mergeKey),
       criterionIds,
       taskIds,
       reason: '任务「' + task.title + '」执行失败，需要 Manager 复查受影响条件并给出替代路径。',
@@ -276,10 +280,10 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
   }
 
   // 2. 交付退回（reviewTask reject 写 reviewFeedback 并回到 todo）
-  for (const task of input.tasks) {
+  for (const task of linkedTasks) {
     if (task.status !== 'todo' || !task.reviewFeedback || !task.reviewFeedback.trim()) continue
     const criterionIds = criteriaForTask(coverage, task.id)
-    const taskIds = sortUnique([task.id, ...descendantsOf(input.tasks, task.id)])
+    const taskIds = sortUnique([task.id, ...descendantsOf(linkedTasks, task.id)])
     const mergeKey = criterionIds.length > 0
       ? order.id + ':criterion:' + criterionIds.join('|')
       : order.id + ':task:' + task.id
@@ -314,7 +318,7 @@ export function planWorkOrderRecheck(input: WorkOrderRecheckInput): WorkOrderRec
       ...criterion.directTaskIds,
       ...criterion.supportTaskIds,
       ...criterion.paths.flatMap((path) => path.taskIds),
-      ...criterion.paths.flatMap((path) => path.taskIds.flatMap((id) => descendantsOf(input.tasks, id)))
+      ...criterion.paths.flatMap((path) => path.taskIds.flatMap((id) => descendantsOf(linkedTasks, id)))
     ])
     const reason = cancelled
       ? '取消 / 级联后必需条件「' + criterion.statement + '」失去覆盖路径。'

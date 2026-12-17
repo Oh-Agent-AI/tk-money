@@ -182,7 +182,10 @@ function dedupeUncertainties(items: WorkOrderCoverageUncertainty[]): WorkOrderCo
   return out
 }
 
-export function computeWorkOrderCoverage(input: WorkOrderCoverageInput): WorkOrderCoverageReport {
+export function computeWorkOrderCoverage(
+  input: WorkOrderCoverageInput,
+  reportTaskIds?: ReadonlySet<string>
+): WorkOrderCoverageReport {
   const now = input.now ?? new Date().toISOString()
   const nowMs = Date.parse(now)
   const nowValid = Number.isFinite(nowMs)
@@ -376,6 +379,8 @@ export function computeWorkOrderCoverage(input: WorkOrderCoverageInput): WorkOrd
 
   const availabilityById = new Map<string, WorkOrderTaskAvailabilityEntry>()
   for (const task of tasksById.values()) {
+    // Keep the full project lookup for dependency resolution, even for a scoped report.
+    if (reportTaskIds && !reportTaskIds.has(task.id)) continue
     availabilityById.set(task.id, computeTaskAvailability(task, tasksById, input.projectId))
   }
 
@@ -617,11 +622,11 @@ export function computeWorkOrderCoverage(input: WorkOrderCoverageInput): WorkOrd
         const link = linkByTask.get(path.terminalTaskId)
         if (!task) continue
         const estimate = task.estimatedCostUsd
-        if (typeof estimate !== 'number' || !Number.isFinite(estimate) || estimate <= 0) {
+        if (typeof estimate !== 'number' || !Number.isFinite(estimate) || estimate < 0) {
           uncertainties.push({
             code: 'WORK_ORDER_COVERAGE_COST_UNKNOWN',
             kind: 'cost',
-            message: '任务「' + task.title + '」没有正的估算成本；未知成本不能当作 0。',
+            message: '任务「' + task.title + '」缺少有效的成本估算。',
             criterionId: criterion.id,
             taskId: task.id,
             blocking: false
@@ -702,7 +707,7 @@ export function computeWorkOrderCoverage(input: WorkOrderCoverageInput): WorkOrd
   }
   const childrenByParent = new Map<string, string[]>()
   for (const task of tasksById.values()) {
-    if (!task.parentTaskId) continue
+    if (!task.parentTaskId || (reportTaskIds && !reportTaskIds.has(task.id))) continue
     const list = childrenByParent.get(task.parentTaskId) ?? []
     list.push(task.id)
     childrenByParent.set(task.parentTaskId, list)
@@ -1082,7 +1087,7 @@ export function simulateWorkOrderPatch(
     const missing: string[] = []
     for (const task of tasks) {
       const estimate = task.estimatedCostUsd
-      if (typeof estimate === 'number' && Number.isFinite(estimate) && estimate > 0) total += estimate
+      if (typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0) total += estimate
       else missing.push(task.id)
     }
     return { total, missing: missing.sort() }

@@ -22,6 +22,7 @@ import { WORKER_COLLABORATION_ERROR_CODES as E } from '../../shared/worker-colla
 import { AdeStore } from '../db/store'
 import { confirmOrder, createWorkOrderProposal, linkTask, submitWorkOrderProposal } from '../db/work-orders'
 import {
+  chargeWorkerScopeBudget,
   getWorkerArtifactShare,
   listWorkerArtifactReads,
   listWorkerArtifactShares,
@@ -424,6 +425,21 @@ describe('AA-08-X 资源租约守住真实执行入口', () => {
     expect(scopes).toHaveLength(1)
     expect(scopes[0].status).toBe('cancelled')
     expect(listWorkerResourceLeases(store, { resourceKey: foreignAccount.id })).toEqual([])
+  })
+
+  it('模型返回时 scope 的工具额度已耗尽，写入动作和交付均被阻断', async () => {
+    const task = createLinkedTask('额度耗尽', { execution: workspaceExecution() })
+    const result = await runTaskExecutor({
+      store, guardrails, dataDir: tempDir, taskId: task.id,
+      cliRunnerOverride: async (req) => {
+        const scope = listWorkerScopes(store, { taskId: task.id })[0]!
+        expect(chargeWorkerScopeBudget(store, { scopeId: scope.id, toolActions: 6 }).ok).toBe(true)
+        return workspaceActionsRunner('不应写入')(req)
+      }
+    })
+    expect(result.run.errorMessage).toContain(E.BUDGET_EXHAUSTED)
+    expect(result.run.status).toBe('failed')
+    expect(store.listTaskArtifacts(task.id)).toEqual([])
   })
 
   it('执行中冻结的输入版本漂移时拒绝提交产物', async () => {

@@ -209,6 +209,7 @@ export const DEFAULT_WORK_ORDER_RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 /** 交给 planWorkOrderRecheck 的任务状态切片（既有 tasks 表的只读投影 + reviewFeedback 等）。 */
 export interface WorkOrderRecheckTaskState {
+  failureTransitionId?: string
   id: string
   title: string
   status: TaskStatus
@@ -362,7 +363,7 @@ export interface WorkOrderCriticalPath {
   /** 这条链是否仍为可行路径（不把 failed / cancelled 路径当关键路径）。 */
   viable: boolean
   estimatedCostUsd: number | null
-  /** 沿链有任务缺正的成本估算 → 未知，不是 0。 */
+  /** 链上每个任务均有有限、非负的成本估算时为 true。 */
   costKnown: boolean
 }
 

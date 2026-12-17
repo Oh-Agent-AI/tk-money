@@ -25,6 +25,7 @@ import type { WorkOrderCriterion } from '../../shared/work-order-contracts'
 import { computeWorkOrderCoverage, simulateWorkOrderPatch } from '../work-order-coverage'
 import { getWorkOrder, getWorkOrderBaseline, listWorkOrderTaskLinks, linkTask } from './work-orders'
 import { nowIso, withTransaction } from './store-shared'
+import { listWorkOrderProjectTasks } from './tasks'
 import type { AdeStore } from './store'
 import { triggerWorkOrderRecheckForOrder, withDeferredWorkOrderRechecks } from './work-order-recheck-wiring'
 
@@ -48,7 +49,7 @@ function buildCoverageStateInput(
     deadline: baseline?.deadline ?? null,
     criteria,
     taskLinks,
-    tasks: store.listTasks(order.projectId),
+    tasks: listWorkOrderProjectTasks(store, order.projectId),
     evidence: options.evidence ? [...options.evidence] : [],
     now: options.now ?? nowIso(),
     revision: order.revision,

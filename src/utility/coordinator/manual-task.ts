@@ -57,7 +57,7 @@ export function createManualTask(
     accountTrackId: item.accountTrackId,
     skuId: item.skuId,
     skills: item.skills,
-    estimatedCostUsd: item.estimatedCostUsd,
+    estimatedCostUsd: input.estimatedCostUsd == null ? undefined : item.estimatedCostUsd,
     execution: item.execution
   })
 }

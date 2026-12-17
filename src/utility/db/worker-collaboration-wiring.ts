@@ -330,12 +330,15 @@ export function syncExecutorWorkerCollaborationUsage(
       eventType: 'worker_collab_budget',
       decision: 'blocked',
       reason: 'Worker scope 预算记账被拒：' + result.limit + ' 已用 ' + result.used + '，请求 ' + result.requested,
-      metadata: { scopeId: collaboration.scope.id, limit: result.limit, limitValue: result.limitValue }
+      metadata: { scopeId: collaboration.scope.id, limit: result.limit, limitValue: result.limitValue, usage, recorded: result.scope.usage }
     })
-    return
+    throw new Error(`${result.code}：${result.limit} 超出 Worker scope 预算`)
   }
   collaboration.scope = result.scope
-  collaboration.chargedUsage = { ...result.usage }
+  collaboration.chargedUsage = {
+    ...next,
+    wallClockMs: Math.max(next.wallClockMs, collaboration.chargedUsage.wallClockMs)
+  }
 }
 
 /** run 结束（成功 completed / 失败或取消 cancelled）：关闭 scope，同时释放它的 held 租约。 */

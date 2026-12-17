@@ -304,6 +304,7 @@ export async function runWorkspaceAgent(input: {
   /** AA-05-R：续跑 attempt 的剩余额度（<= 原授权），以及重建的草稿/已读范围。 */
   attemptLimits?: WorkerCheckpointAttemptLimits
   resumeState?: WorkerWorkspaceResumeState
+  beforeUsage?: (usage: { modelCalls: number; toolActions: number; wallClockMs: number }) => void
   /** AA-05-R：每轮模型调用前检查租约仍属于本尝试（围栏）。 */
   beforeTurn?: () => void
   /** AA-08-X：每个动作执行前核对协作租约仍有效（过期/被接管后不得继续写）。 */
@@ -451,6 +452,13 @@ export async function runWorkspaceAgent(input: {
   let turnsUsed = 0
   let modelCalls = 0
   const checkpointStartedAtMs = Date.now()
+  const reserveUsage = (calls: number, actions: number): void => {
+    input.beforeUsage?.({
+      modelCalls: modelCalls + calls,
+      toolActions: toolCallsUsed + actions,
+      wallClockMs: Math.max(0, Date.now() - checkpointStartedAtMs)
+    })
+  }
   const progressEvidence: string[] = []
   let pendingActionsForCheckpoint: NonNullable<WorkerWorkspaceCheckpointSnapshot['pendingActions']> = []
   let modelUsed: string | null = null
@@ -661,6 +669,7 @@ export async function runWorkspaceAgent(input: {
     endIndex: number
   ): Promise<void> => {
     const batchSize = endIndex - startIndex + 1
+    reserveUsage(0, batchSize)
     toolCallsUsed += batchSize
     const inputBudgetBeforeBatch = budget.inputReadBytes
     const prepared: Array<{
@@ -902,6 +911,7 @@ export async function runWorkspaceAgent(input: {
         z.object({ actions: z.array(actionSchema).min(1).max(limits.maxActionsPerTurn) }).strict(),
         actionSchema
       ])
+      reserveUsage(1, 0)
       modelCalls += 1
       turnsUsed += 1
       let response: Awaited<ReturnType<typeof runStructuredCli>>
@@ -1085,6 +1095,7 @@ export async function runWorkspaceAgent(input: {
           })
           throw error
         }
+        reserveUsage(0, 1)
         toolCallsUsed += 1
 
         try {

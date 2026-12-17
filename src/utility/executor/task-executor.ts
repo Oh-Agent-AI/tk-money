@@ -965,16 +965,8 @@ export async function runTaskExecutor(
               assertExecutorWorkerCollaborationLeaseHeld(store, activeCollaboration, collaborationNowMs())
               assertExecutorWorkerCollaborationInputVersion(store, activeCollaboration)
             },
-            onUsage: (usage) => {
-              try {
-                syncExecutorWorkerCollaborationUsage(store, activeCollaboration, usage, collaborationNowMs())
-              } catch (error) {
-                appendExecutorLog(
-                  logPath,
-                  `[collab] usage sync failed: ${error instanceof Error ? error.message : String(error)}`
-                )
-              }
-            }
+            onUsage: (usage) =>
+              syncExecutorWorkerCollaborationUsage(store, activeCollaboration, usage, collaborationNowMs())
           }
         : undefined
       let attemptLimits: WorkerCheckpointAttemptLimits | undefined

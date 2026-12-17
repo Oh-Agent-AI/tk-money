@@ -231,7 +231,8 @@ describe('M5-E 写入路径自动触发确定性 recheck', () => {
     const blocker = listWorkOrderBlockers(store, { orderId: order.id, state: 'open' })[0]!
     expect(blocker.kind).toBe('cancellation_gap')
     expect(blocker.criterionIds).toEqual(['registered'])
-    expect(blocker.taskIds).toEqual(expect.arrayContaining([collect.id, child.id]))
+    expect(blocker.taskIds).toEqual(expect.arrayContaining([collect.id]))
+    expect(blocker.taskIds).not.toContain(child.id)
     expect(blocker.taskIds).not.toContain(materialTask.id)
     expect(blocker.facts.some((fact) => fact.code === 'CANCELLATION_GAP')).toBe(true)
 

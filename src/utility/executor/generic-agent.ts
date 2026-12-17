@@ -381,7 +381,7 @@ export interface GenericAgentCollaborationGuard {
   /** 登记交付前最后核对：租约仍由本 scope 持有、输入版本未漂移。 */
   beforeCommit: () => void
   /** 检查点快照的本次尝试用量（用于 scope 自己的 usage 账本）。 */
-  onUsage?: (usage: WorkerWorkspaceAttemptUsage) => void
+  onUsage?: (usage: Pick<WorkerWorkspaceAttemptUsage, 'modelCalls' | 'toolActions' | 'wallClockMs'>) => void
 }
 
 export async function executeGenericAgentTask(ctx: {
@@ -543,6 +543,7 @@ export async function executeGenericAgentTask(ctx: {
       throw new Error('Worker 续跑上下文与当前输入/权限/配置不一致，拒绝执行')
     }
   }
+  const attemptStartedAtMs = Date.now()
   let lastWorkerCheckpointSnapshot: WorkerWorkspaceCheckpointSnapshot | null = null
   const recordWorkerCheckpoint = (snapshot: WorkerWorkspaceCheckpointSnapshot): void => {
     lastWorkerCheckpointSnapshot = snapshot
@@ -557,11 +558,7 @@ export async function executeGenericAgentTask(ctx: {
       // 续跑 attempt 的 lease 已被接管（旧 leaseVersion）属于围栏拒绝：必须中止本次尝试。
       if (error instanceof RunCheckpointLeaseFenceError) throw error
     }
-    try {
-      ctx.collaborationGuard?.onUsage?.(snapshotToSave.usage)
-    } catch (error) {
-      appendLog(logPath, `[collab] usage sync failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
+    if (snapshot.status !== 'completed') ctx.collaborationGuard?.onUsage?.(snapshotToSave.usage)
   }
 
   let summary: string
@@ -623,6 +620,7 @@ export async function executeGenericAgentTask(ctx: {
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
         skillDocuments: references.skillDocuments,
         onCheckpoint: recordWorkerCheckpoint,
+        beforeUsage: ctx.collaborationGuard?.onUsage,
         ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
         ...(checkpointResume ? { resumeState: checkpointResume.state } : {}),
         beforeTurn: () => {
@@ -795,6 +793,12 @@ export async function executeGenericAgentTask(ctx: {
   }))
   if (signal.aborted) throw createAbortError('Generic run cancelled before registering delivery')
   artifactInputs.assertCurrent()
+  if (ctx.collaborationGuard && lastWorkerCheckpointSnapshot) {
+    ctx.collaborationGuard.onUsage?.({
+      ...lastWorkerCheckpointSnapshot.usage,
+      wallClockMs: Math.max(0, Date.now() - attemptStartedAtMs)
+    })
+  }
   ctx.collaborationGuard?.beforeCommit()
 
   const primary = files.findIndex(({ kind, required }) => required && kind === 'content_package')

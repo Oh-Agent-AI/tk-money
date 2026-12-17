@@ -40,7 +40,7 @@ export function analyzeWorkOrderCriticalPath(input: WorkOrderCriticalPathInput):
     let costKnown = taskIds.length > 0
     for (const taskId of taskIds) {
       const estimate = taskById.get(taskId)?.estimatedCostUsd
-      if (typeof estimate === 'number' && Number.isFinite(estimate) && estimate > 0) cost += estimate
+      if (typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0) cost += estimate
       else costKnown = false
     }
     byCriterion.push({
@@ -50,7 +50,7 @@ export function analyzeWorkOrderCriticalPath(input: WorkOrderCriticalPathInput):
       length: taskIds.length,
       viablePathCount: paths.filter((path) => path.viable).length,
       viable: Boolean(chosen?.viable),
-      estimatedCostUsd: taskIds.length > 0 ? cost : null,
+      estimatedCostUsd: costKnown ? cost : null,
       costKnown
     })
   }
