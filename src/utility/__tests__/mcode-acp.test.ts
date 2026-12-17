@@ -82,7 +82,11 @@ process.on('SIGTERM', () => process.exit(0))
         inputTokens: 210,
         cachedInputTokens: 180,
         outputTokens: 111,
-        totalTokens: 321
+        totalTokens: 321,
+        source: 'root_turn',
+        coverage: 'complete',
+        costUsd: null,
+        costStatus: 'unknown'
       })
       // 日志里的 runtime= 写实际的运行时
       expect(readFileSync(logPath, 'utf-8')).toContain('runtime=cli_mcode')

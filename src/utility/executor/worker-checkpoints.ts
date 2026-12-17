@@ -19,8 +19,17 @@
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { OutputSpec, RuntimeBinding, TaskExecution } from '../../shared/contracts'
+import type {
+  AgentCostStatus,
+  AgentTurnUsage,
+  AgentUsageCoverage,
+  AgentUsageSource,
+  OutputSpec,
+  RuntimeBinding,
+  TaskExecution
+} from '../../shared/contracts'
 import { readExecutionLimits } from '../../shared/execution'
+import { worstAgentUsageCoverage } from '../../shared/usage-ledger'
 import { workspaceOperationsForContract } from '../../shared/workspace-task-authorization'
 import type { AdeStore } from '../db/store'
 import {
@@ -123,34 +132,52 @@ export function workerCheckpointBudgetFromExecution(
 
 /** 单次尝试内的用量计数（从本次 run 开始计）。costUsd 缺省表示未知，必须落为 null。 */
 export interface WorkerWorkspaceAttemptUsage {
+  /** usageSource=host_request 时等于宿主发起请求次数，不是底层模型调用次数 */
   modelCalls: number
   turnsUsed: number
-  toolCallsUsed: number
+  /** null 表示内部工具调用未知（host_request 不冒充 0 次） */
+  toolCallsUsed: number | null
   wallClockMs: number
   /** 未传时视为未知（null），绝不按 0 */
   costUsd?: number | null
   reservedCostUsd?: number
-  /** 工具动作数；未传时等于 toolCallsUsed。 */
-  toolActions?: number
+  /** 工具动作数；未传时等于 toolCallsUsed。null 表示未知。 */
+  toolActions?: number | null
+  /** REL-07 账本口径 */
+  usageSource?: AgentUsageSource
+  usageCoverage?: AgentUsageCoverage
+  costStatus?: AgentCostStatus
+  hostRequests?: number
+  reportedUsage?: AgentTurnUsage | null
 }
 
 /** 把一次尝试的计数换算成检查点用量；未知费用保持 null。 */
 export function workerAttemptUsage(attempt: WorkerWorkspaceAttemptUsage): RunCheckpointUsage {
   return normalizeRunCheckpointUsage({
     modelCalls: attempt.modelCalls,
-    toolActions: attempt.toolActions ?? attempt.toolCallsUsed,
+    toolActions: attempt.toolActions === undefined ? attempt.toolCallsUsed : attempt.toolActions,
     turnsUsed: attempt.turnsUsed,
     toolCallsUsed: attempt.toolCallsUsed,
     // undefined 不是「明确的 0」：这里显式保留未知
     costUsd: attempt.costUsd === undefined ? null : attempt.costUsd,
     reservedCostUsd: attempt.reservedCostUsd ?? 0,
-    wallClockMs: attempt.wallClockMs
+    wallClockMs: attempt.wallClockMs,
+    ...(attempt.usageSource !== undefined ? { usageSource: attempt.usageSource } : {}),
+    ...(attempt.usageCoverage !== undefined ? { usageCoverage: attempt.usageCoverage } : {}),
+    ...(attempt.costStatus !== undefined ? { costStatus: attempt.costStatus } : {}),
+    ...(attempt.hostRequests !== undefined ? { hostRequests: attempt.hostRequests } : {}),
+    ...(attempt.reportedUsage !== undefined ? { reportedUsage: attempt.reportedUsage } : {})
   })
+}
+
+function sumOrUnknown(left: number | null, right: number | null): number | null {
+  return left === null || right === null ? null : left + right
 }
 
 /**
  * 跨尝试累加用量：prior 是上一检查点已确认的累计，attempt 是本次尝试从 0 开始的计数。
- * 任一侧费用未知，累计就保持 null。重试、新尝试都不重置累计。
+ * 任一侧费用未知，累计就保持 null；内部工具数未知（null）也保持 null，不记 0。
+ * 重试、新尝试都不重置累计。
  */
 export function addWorkerAttemptUsage(
   prior: RunCheckpointUsage | null | undefined,
@@ -158,15 +185,35 @@ export function addWorkerAttemptUsage(
 ): RunCheckpointUsage {
   const base = normalizeRunCheckpointUsage(prior ?? EMPTY_RUN_CHECKPOINT_USAGE)
   const current = workerAttemptUsage(attempt)
+  const costUsd =
+    base.costUsd === null || current.costUsd === null ? null : base.costUsd + current.costUsd
+  const costStatus: AgentCostStatus | undefined =
+    base.costStatus === 'unknown' || current.costStatus === 'unknown' || costUsd === null
+      ? 'unknown'
+      : current.costStatus ?? base.costStatus
+  const usageCoverage = worstAgentUsageCoverage(base.usageCoverage, current.usageCoverage)
+  const hostRequests =
+    base.hostRequests !== undefined || current.hostRequests !== undefined
+      ? (base.hostRequests ?? 0) + (current.hostRequests ?? 0)
+      : undefined
+  const reportedUsage =
+    current.reportedUsage !== undefined ? current.reportedUsage : base.reportedUsage
   return normalizeRunCheckpointUsage({
     ...base,
     modelCalls: base.modelCalls + current.modelCalls,
-    toolActions: base.toolActions + current.toolActions,
+    toolActions: sumOrUnknown(base.toolActions, current.toolActions),
     turnsUsed: base.turnsUsed + current.turnsUsed,
-    toolCallsUsed: base.toolCallsUsed + current.toolCallsUsed,
-    costUsd: base.costUsd === null || current.costUsd === null ? null : base.costUsd + current.costUsd,
+    toolCallsUsed: sumOrUnknown(base.toolCallsUsed, current.toolCallsUsed),
+    costUsd,
     reservedCostUsd: base.reservedCostUsd + current.reservedCostUsd,
-    wallClockMs: base.wallClockMs + current.wallClockMs
+    wallClockMs: base.wallClockMs + current.wallClockMs,
+    ...(current.usageSource ?? base.usageSource
+      ? { usageSource: current.usageSource ?? base.usageSource }
+      : {}),
+    ...(usageCoverage ? { usageCoverage } : {}),
+    ...(costStatus ? { costStatus } : {}),
+    ...(hostRequests !== undefined ? { hostRequests } : {}),
+    ...(reportedUsage !== undefined ? { reportedUsage } : {})
   })
 }
 

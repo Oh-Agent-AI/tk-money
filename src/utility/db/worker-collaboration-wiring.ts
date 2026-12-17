@@ -16,7 +16,16 @@
  *
  * 不改 workspace-task-authorization / guardrails / 执行契约；协作失败不绕过它们。
  */
-import type { AgentRun, Asset, Task, TaskExecution } from '../../shared/contracts'
+import type {
+  AgentCostStatus,
+  AgentRun,
+  AgentTurnUsage,
+  AgentUsageCoverage,
+  AgentUsageSource,
+  Asset,
+  Task,
+  TaskExecution
+} from '../../shared/contracts'
 import { readExecutionLimits } from '../../shared/execution'
 import {
   WorkerCollaborationError,
@@ -24,8 +33,10 @@ import {
   type WorkerResourceLease,
   type WorkerScope,
   type WorkerScopeBudget,
-  type WorkerScopeUsage
+  type WorkerScopeUsage,
+  type WorkerScopeUsageMeta
 } from '../../shared/worker-collaboration-contracts'
+import { worstAgentUsageCoverage } from '../../shared/usage-ledger'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import type { AdeStore } from './store'
 import { nowIso } from './store-shared'
@@ -297,29 +308,108 @@ export function assertExecutorWorkerCollaborationInputVersion(
   }
 }
 
+/**
+ * REL-07：检查点快照里的尝试用量 / 口径元数据；未知用 null（不记 0）。
+ * - toolCallsUsed/toolActions 为 null 表示内部工具调用未知；
+ * - costUsd 为 null 表示成本未知，不当作 0 元已确认；
+ * - usageSource=host_request 时 modelCalls 只是宿主请求次数。
+ */
+export interface ExecutorWorkerUsageUpdate {
+  modelCalls?: number
+  toolCallsUsed?: number | null
+  toolActions?: number | null
+  wallClockMs?: number
+  costUsd?: number | null
+  usageSource?: AgentUsageSource
+  usageCoverage?: AgentUsageCoverage
+  costStatus?: AgentCostStatus
+  hostRequests?: number
+  reportedUsage?: AgentTurnUsage | null
+}
+
 /** 把检查点快照里的尝试用量按差值记入该 scope 自己的 usage（不与其他 scope 共享）。 */
 export function syncExecutorWorkerCollaborationUsage(
   store: AdeStore,
   collaboration: ExecutorWorkerCollaboration,
-  usage: { modelCalls?: number; toolActions?: number; wallClockMs?: number },
+  usage: ExecutorWorkerUsageUpdate,
   nowMs: number
 ): void {
+  const numericToolActions =
+    typeof usage.toolActions === 'number'
+      ? Math.max(0, Math.floor(usage.toolActions))
+      : typeof usage.toolCallsUsed === 'number'
+        ? Math.max(0, Math.floor(usage.toolCallsUsed))
+        : null
+  const numericCost =
+    typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0
+      ? usage.costUsd
+      : null
   const next: WorkerScopeUsage = {
-    costUsd: collaboration.chargedUsage.costUsd,
+    costUsd: numericCost ?? collaboration.chargedUsage.costUsd,
     modelCalls: Math.max(0, Math.floor(usage.modelCalls ?? 0)),
-    toolActions: Math.max(0, Math.floor(usage.toolActions ?? 0)),
+    toolActions: numericToolActions ?? collaboration.chargedUsage.toolActions,
     wallClockMs: Math.max(0, Math.floor(usage.wallClockMs ?? 0))
   }
   const delta: Partial<WorkerScopeUsage> = {}
-  for (const key of ['modelCalls', 'toolActions', 'wallClockMs'] as const) {
+  for (const key of ['costUsd', 'modelCalls', 'toolActions', 'wallClockMs'] as const) {
     const difference = next[key] - collaboration.chargedUsage[key]
     if (difference > 0) delta[key] = difference
   }
-  if (Object.keys(delta).length === 0) return
+  const current = collaboration.chargedUsage
+  const usageMeta: WorkerScopeUsageMeta = {}
+  if (usage.usageSource !== undefined && usage.usageSource !== current.usageSource) {
+    usageMeta.usageSource = usage.usageSource
+  }
+  if (usage.usageCoverage !== undefined) {
+    const merged = worstAgentUsageCoverage(current.usageCoverage, usage.usageCoverage)
+    if (merged !== undefined && merged !== current.usageCoverage) usageMeta.usageCoverage = merged
+  }
+  if (usage.costStatus !== undefined) {
+    if (usage.costStatus !== current.costStatus) usageMeta.costStatus = usage.costStatus
+  } else if (usage.costUsd === null && current.costStatus === undefined) {
+    usageMeta.costStatus = 'unknown'
+  }
+  if (usage.hostRequests !== undefined) {
+    const wanted = Math.max(0, Math.floor(usage.hostRequests))
+    const difference = wanted - (current.hostRequests ?? 0)
+    if (difference > 0) usageMeta.hostRequests = difference
+  }
+  const wantedToolActionsKnown =
+    usage.toolCallsUsed === null || usage.toolActions === null
+      ? false
+      : typeof usage.toolActions === 'number' || typeof usage.toolCallsUsed === 'number'
+        ? true
+        : undefined
+  const mergedToolActionsKnown =
+    current.toolActionsKnown === false ? false : wantedToolActionsKnown
+  if (
+    mergedToolActionsKnown !== undefined &&
+    mergedToolActionsKnown !== current.toolActionsKnown
+  ) {
+    usageMeta.toolActionsKnown = mergedToolActionsKnown
+  }
+  if (usage.usageSource === 'host_request' && current.modelCallsAreHostRequests !== true) {
+    usageMeta.modelCallsAreHostRequests = true
+  }
+  const hasDelta = Object.keys(delta).length > 0
+  const hasMeta = Object.keys(usageMeta).length > 0
+  if (!hasDelta && !hasMeta) return
   if (collaboration.scope.status !== 'active') return
+  if (!hasDelta) {
+    // 只有口径元数据变化（例如内部工具数变为未知）：记事实，不触发预算扣账。
+    const recorded = recordWorkerScopeUsage(store, {
+      scopeId: collaboration.scope.id,
+      usageMeta,
+      now: isoAt(nowMs)
+    })
+    collaboration.scope = recorded
+    collaboration.chargedUsage = recorded.usage
+    return
+  }
   const result = chargeWorkerScopeBudget(store, {
     scopeId: collaboration.scope.id,
     ...delta,
+    usageMeta,
     now: isoAt(nowMs)
   })
   if (!result.ok) {
@@ -329,15 +419,11 @@ export function syncExecutorWorkerCollaborationUsage(
       const reconciled = recordWorkerScopeUsage(store, {
         scopeId: collaboration.scope.id,
         ...delta,
+        usageMeta,
         now: isoAt(nowMs)
       })
       collaboration.scope = reconciled
-      collaboration.chargedUsage = {
-        costUsd: collaboration.chargedUsage.costUsd + (delta.costUsd ?? 0),
-        modelCalls: collaboration.chargedUsage.modelCalls + (delta.modelCalls ?? 0),
-        toolActions: collaboration.chargedUsage.toolActions + (delta.toolActions ?? 0),
-        wallClockMs: collaboration.chargedUsage.wallClockMs + (delta.wallClockMs ?? 0)
-      }
+      collaboration.chargedUsage = reconciled.usage
     } catch {
       // 对账补记失败不能掩盖拒绝原因
     }
@@ -354,10 +440,7 @@ export function syncExecutorWorkerCollaborationUsage(
     throw new Error(`${result.code}：${result.limit} 超出 Worker scope 预算`)
   }
   collaboration.scope = result.scope
-  collaboration.chargedUsage = {
-    ...next,
-    wallClockMs: Math.max(next.wallClockMs, collaboration.chargedUsage.wallClockMs)
-  }
+  collaboration.chargedUsage = result.scope.usage
 }
 
 /** run 结束（成功 completed / 失败或取消 cancelled）：关闭 scope，同时释放它的 held 租约。 */

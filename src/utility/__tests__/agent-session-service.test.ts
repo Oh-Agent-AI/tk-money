@@ -582,11 +582,24 @@ rl.on('line', (line) => {
     const b = await fx.service.open({ projectId: fx.projectId, agentRole: 'research' })
 
     const first = await fx.service.send(a.id, 'q1')
-    expect(first.usage).toEqual({ inputTokens: 10, outputTokens: 5 })
+    expect(first.usage).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      source: 'root_turn',
+      coverage: 'complete',
+      costUsd: null,
+      costStatus: 'unknown'
+    })
     expect(first.modelUsed).toBe('glm-5.3')
 
     const second = await fx.service.send(b.id, 'q2')
-    expect(second.usage).toEqual({ outputTokens: 99 })
+    expect(second.usage).toEqual({
+      outputTokens: 99,
+      source: 'root_turn',
+      coverage: 'partial',
+      costUsd: null,
+      costStatus: 'unknown'
+    })
     expect(second.modelUsed).toBe('glm-5.3')
 
     // usage 事件照旧落库

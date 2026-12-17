@@ -117,7 +117,11 @@ rl.on('line', (line) => {
         outputTokens: 20,
         reasoningOutputTokens: 5,
         totalTokens: 120,
-        contextWindow: 258400
+        contextWindow: 258400,
+        source: 'root_turn',
+        coverage: 'complete',
+        costUsd: null,
+        costStatus: 'unknown'
       })
 
       // prompt 级和会话级两个事件通道都要收到完整阶段序列

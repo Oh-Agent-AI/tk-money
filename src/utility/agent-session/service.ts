@@ -38,6 +38,7 @@ import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AgentDriverEvent, AgentDriverStage, DshPermissionRequest } from './driver-events'
 import { resolveAgentCapability } from '../../shared/agent-capabilities'
+import { enrichAgentTurnUsage, normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
   isConfirmedStop,
   isTimeoutStopError,
@@ -222,32 +223,12 @@ function emptyBuffer(now: number): StreamBuffer {
  * 把用量事件归一成 AgentTurnUsage。各驱动的形状不一样：
  * - Codex 是 { last, total, modelContextWindow }，last 才是本回合；
  * - ACP 是平铺的字段，缓存命中叫 cachedReadTokens。
+ *
+ * REL-07：统一走 shared/usage-ledger，补齐来源/覆盖范围/成本可知性；
+ * ACP usage_update {used,size} 只记 contextOccupancy，不当 token 消耗。
  */
 function normalizeUsage(raw: Record<string, unknown>): AgentTurnUsage {
-  const last = raw.last
-  const source =
-    last && typeof last === 'object' && !Array.isArray(last)
-      ? (last as Record<string, unknown>)
-      : raw
-  const usage: AgentTurnUsage = {}
-  for (const key of [
-    'inputTokens',
-    'cachedInputTokens',
-    'outputTokens',
-    'reasoningOutputTokens',
-    'totalTokens'
-  ] as const) {
-    if (typeof source[key] === 'number') usage[key] = source[key]
-  }
-  if (usage.cachedInputTokens === undefined && typeof source.cachedReadTokens === 'number') {
-    usage.cachedInputTokens = source.cachedReadTokens
-  }
-  if (typeof raw.modelContextWindow === 'number') {
-    usage.contextWindow = raw.modelContextWindow
-  } else if (typeof raw.contextWindow === 'number') {
-    usage.contextWindow = raw.contextWindow
-  }
-  return usage
+  return normalizeAgentTurnUsage(raw, { source: 'root_turn' })
 }
 
 /**
@@ -1130,7 +1111,8 @@ export class AgentSessionService {
         this.store.updateAgentSession(sessionId, { nativeSessionId })
       }
       // 驱动返回值里有用量用返回值的；没有就用 usage 事件里记住的那份（G8）
-      const usage = result.usage ?? turn.usage
+      // REL-07：沿用驱动的已知字段并补齐来源/覆盖范围/成本可知性（未知保持 null）。
+      const usage = enrichAgentTurnUsage(result.usage ?? turn.usage, { source: 'root_turn' })
       // Codex 被服务端标成 interrupted 时会正常返回 stopReason=cancelled：
       // 驱动若没发过 turn-end，这里补一条，让取消在事件流和重放里都可辨认。
       if (result.stopReason === 'cancelled') {

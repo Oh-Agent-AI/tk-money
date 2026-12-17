@@ -768,6 +768,20 @@ export type AgentSessionPhase = 'interpret' | 'plan' | 'summarize'
 /** 驱动在回合里报告的阶段：已提交、思考中、输出中。只推给界面，不落库 */
 export type AgentSessionStage = 'submitted' | 'thinking' | 'writing'
 
+/**
+ * 用量来源：
+ * - host_request：宿主发起一次原生执行/推理请求（请求次数，不等同底层模型调用次数）；
+ * - root_turn：驱动报告的根回合用量；
+ * - tree：覆盖整棵子代理执行树的树级用量（当前 DSH ACP 明确不支持）。
+ */
+export type AgentUsageSource = 'host_request' | 'root_turn' | 'tree'
+
+/** 用量覆盖范围；unknown 表示没有可信测量，字段缺失或 null 时不得按 0 解释。 */
+export type AgentUsageCoverage = 'complete' | 'partial' | 'unknown'
+
+/** 成本可知性；unknown 时 costUsd 必须为 null，不得按 0 计。 */
+export type AgentCostStatus = 'known' | 'unknown'
+
 /** 驱动在回合结束时带回的用量；字段都是可选的，不同驱动能给到的不同 */
 export interface AgentTurnUsage {
   inputTokens?: number
@@ -777,6 +791,19 @@ export interface AgentTurnUsage {
   totalTokens?: number
   /** 模型的上下文窗口大小（token） */
   contextWindow?: number
+  /** REL-07：这份用量覆盖的来源；缺省由归一化按 root_turn 处理 */
+  source?: AgentUsageSource
+  /** REL-07：覆盖范围；complete / partial / unknown */
+  coverage?: AgentUsageCoverage
+  /** REL-07：成本（USD）；未知为 null，不能按 0 计 */
+  costUsd?: number | null
+  /** REL-07：成本可知性 */
+  costStatus?: AgentCostStatus
+  /**
+   * REL-07：ACP `usage_update {used,size}` 之类的上下文占用量。
+   * 它不是 token 消耗，不得映射到 inputTokens/outputTokens/totalTokens。
+   */
+  contextOccupancy?: { used: number; size: number }
 }
 
 export interface AgentSession {

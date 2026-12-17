@@ -137,7 +137,8 @@ export function addManagerAttemptUsage(
   return normalizeRunCheckpointUsage({
     ...base,
     modelCalls: base.modelCalls + Math.max(0, attempt.modelCalls),
-    toolActions: base.toolActions + Math.max(0, attempt.toolActions),
+    toolActions:
+      base.toolActions === null ? null : base.toolActions + Math.max(0, attempt.toolActions),
     costUsd: base.costUsd === null || attempt.costUsd === null ? null : base.costUsd + attempt.costUsd,
     reservedCostUsd: base.reservedCostUsd + Math.max(0, attempt.reservedCostUsd ?? 0),
     wallClockMs: base.wallClockMs + Math.max(0, elapsedMs)

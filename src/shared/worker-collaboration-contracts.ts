@@ -10,6 +10,8 @@
  *   重复调用；真正的写入仍以 SQLite 事务和约束为准。
  */
 
+import type { AgentCostStatus, AgentUsageCoverage, AgentUsageSource } from './contracts'
+
 // ==================== 错误与错误码 ====================
 
 export const WORKER_COLLABORATION_ERROR_CODES = {
@@ -100,9 +102,32 @@ export interface WorkerScopeUsage {
   modelCalls: number
   toolActions: number
   wallClockMs: number
+  /**
+   * REL-07 账本口径增量字段（旧记录缺失按未知处理）：
+   * - usageSource=host_request 时 modelCalls 只是宿主请求次数，不是底层模型调用次数；
+   * - toolActionsKnown=false 时 toolActions 0 不代表内部工具未调用；
+   * - costStatus=unknown 时 costUsd 0 不是已确认零成本；
+   * - usageCoverage 为 complete/partial/unknown。
+   */
+  usageSource?: AgentUsageSource
+  usageCoverage?: AgentUsageCoverage
+  costStatus?: AgentCostStatus
+  hostRequests?: number
+  toolActionsKnown?: boolean
+  modelCallsAreHostRequests?: boolean
 }
 
-export type WorkerBudgetKey = keyof WorkerScopeUsage
+/** 写入 scope 账本时附带的增量口径元数据。 */
+export interface WorkerScopeUsageMeta {
+  usageSource?: AgentUsageSource
+  usageCoverage?: AgentUsageCoverage
+  costStatus?: AgentCostStatus
+  hostRequests?: number
+  toolActionsKnown?: boolean
+  modelCallsAreHostRequests?: boolean
+}
+
+export type WorkerBudgetKey = 'costUsd' | 'modelCalls' | 'toolActions' | 'wallClockMs'
 
 export const WORKER_BUDGET_LIMIT_KEYS: Readonly<Record<WorkerBudgetKey, keyof WorkerScopeBudget>> = {
   costUsd: 'maxCostUsd',
@@ -166,6 +191,7 @@ export function evaluateWorkerBudgetCharge(
   charge: Partial<WorkerScopeUsage>
 ): WorkerBudgetEvaluation {
   const next: WorkerScopeUsage = {
+    ...usage,
     costUsd: usage.costUsd ?? 0,
     modelCalls: usage.modelCalls ?? 0,
     toolActions: usage.toolActions ?? 0,

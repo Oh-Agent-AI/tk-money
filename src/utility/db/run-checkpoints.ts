@@ -11,6 +11,13 @@
  * 需要通过注入的回执查询接口另行接入与验证。
  */
 import { createHash } from 'node:crypto'
+import type {
+  AgentCostStatus,
+  AgentTurnUsage,
+  AgentUsageCoverage,
+  AgentUsageSource
+} from '../../shared/contracts'
+import { isAgentCostStatus, isAgentUsageCoverage, isAgentUsageSource, normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import type { AdeStore } from './store'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 
@@ -18,14 +25,27 @@ export type RunCheckpointScope = 'manager_event' | 'worker_workspace'
 export type RunCheckpointStatus = 'active' | 'waiting' | 'completed' | 'cancelled' | 'superseded'
 
 export interface RunCheckpointUsage {
+  /**
+   * REL-07：当 usageSource=host_request 时，这个数只代表宿主发起的请求次数，
+   * 不冒充底层模型调用次数；真实模型调用数未知时不得推断为 1。
+   */
   modelCalls: number
-  toolActions: number
+  /** REL-07：null 表示内部工具动作未知（host_request 不冒充 0 次） */
+  toolActions: number | null
   turnsUsed: number
-  toolCallsUsed: number
+  /** REL-07：null 表示内部工具调用未知（host_request 不冒充 0 次） */
+  toolCallsUsed: number | null
   /** null 表示费用未知；禁止按 0 处理 */
   costUsd: number | null
   reservedCostUsd: number
   wallClockMs: number
+  /** REL-07 账本口径增量字段；旧记录缺失按未知处理 */
+  hostRequests?: number
+  usageSource?: AgentUsageSource
+  usageCoverage?: AgentUsageCoverage
+  costStatus?: AgentCostStatus
+  /** 本次宿主请求收到的引擎用量报告（usage_update 只落 contextOccupancy） */
+  reportedUsage?: AgentTurnUsage | null
 }
 
 export interface RunCheckpointBudget {
@@ -118,16 +138,30 @@ export function normalizeRunCheckpointUsage(
 ): RunCheckpointUsage {
   if (!partial || typeof partial !== 'object') return { ...EMPTY_RUN_CHECKPOINT_USAGE }
   const cost = partial.costUsd
-  return {
+  const usage: RunCheckpointUsage = {
     modelCalls: Math.floor(finiteNonNegative(partial.modelCalls)),
-    toolActions: Math.floor(finiteNonNegative(partial.toolActions)),
+    // null 保留为未知（不按 0）；undefined 走旧记录默认 0
+    toolActions: partial.toolActions === null ? null : Math.floor(finiteNonNegative(partial.toolActions)),
     turnsUsed: Math.floor(finiteNonNegative(partial.turnsUsed)),
-    toolCallsUsed: Math.floor(finiteNonNegative(partial.toolCallsUsed)),
+    toolCallsUsed: partial.toolCallsUsed === null ? null : Math.floor(finiteNonNegative(partial.toolCallsUsed)),
     // null 保留为未知；只有数字才是已知费用（0 是明确的零）
     costUsd: cost === null ? null : finiteNonNegative(cost),
     reservedCostUsd: finiteNonNegative(partial.reservedCostUsd),
     wallClockMs: finiteNonNegative(partial.wallClockMs)
   }
+  if (isAgentUsageSource(partial.usageSource)) usage.usageSource = partial.usageSource
+  if (isAgentUsageCoverage(partial.usageCoverage)) usage.usageCoverage = partial.usageCoverage
+  if (isAgentCostStatus(partial.costStatus)) usage.costStatus = partial.costStatus
+  else if (cost === null) usage.costStatus = 'unknown'
+  if (typeof partial.hostRequests === 'number') {
+    usage.hostRequests = Math.floor(finiteNonNegative(partial.hostRequests))
+  }
+  if (partial.reportedUsage !== undefined) {
+    usage.reportedUsage = partial.reportedUsage === null
+      ? null
+      : normalizeAgentTurnUsage(partial.reportedUsage as Record<string, unknown>)
+  }
+  return usage
 }
 
 export function normalizeRunCheckpointBudget(budget: RunCheckpointBudget | null | undefined): RunCheckpointBudget {
@@ -600,8 +634,9 @@ export function computeRunCheckpointRemaining(
 ): RunCheckpointRemaining {
   const b = normalizeRunCheckpointBudget(budget)
   const u = normalizeRunCheckpointUsage(usage)
-  const left = (max: number | null | undefined, used: number): number | null =>
-    max === null || max === undefined ? null : Math.max(0, max - used)
+  // 未知用量（null）不冒充 0：无法证明剩余额度时返回 null（不据此判额度耗尽）。
+  const left = (max: number | null | undefined, used: number | null): number | null =>
+    max === null || max === undefined || used === null ? null : Math.max(0, max - used)
   return {
     modelCalls: left(b.maxModelCalls, u.modelCalls),
     toolActions: left(b.maxToolActions, u.toolActions),
@@ -743,8 +778,10 @@ export function evaluateRunCheckpointResume(
       return { allowed: false, code: 'COST_UNKNOWN', reason: '对账费用值无效，保持未知' }
     }
     usage.costUsd = input.reconciledCostUsd
+    // 对账后确认的费用是已知的：不能让旧的 costStatus=unknown 在续跑里继续冒充未知。
+    usage.costStatus = 'known'
   }
-  if (usage.costUsd === null) {
+  if (usage.costUsd === null || usage.costStatus === 'unknown') {
     return {
       allowed: false,
       code: 'COST_UNKNOWN',

@@ -51,8 +51,15 @@ import {
   type WorkerScopeBudget,
   type WorkerScopeBudgetInput,
   type WorkerScopeStatus,
-  type WorkerScopeUsage
+  type WorkerScopeUsage,
+  type WorkerScopeUsageMeta
 } from '../../shared/worker-collaboration-contracts'
+import {
+  isAgentCostStatus,
+  isAgentUsageCoverage,
+  isAgentUsageSource,
+  worstAgentUsageCoverage
+} from '../../shared/usage-ledger'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { getWorkOrder, getWorkOrderTaskLink } from './work-orders'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
@@ -247,7 +254,58 @@ function usageFromStored(raw: unknown): WorkerScopeUsage {
     const value = parsed[key]
     out[key] = typeof value === 'number' && Number.isFinite(value) ? value : 0
   }
+  if (isAgentUsageSource(parsed.usageSource)) out.usageSource = parsed.usageSource
+  if (isAgentUsageCoverage(parsed.usageCoverage)) out.usageCoverage = parsed.usageCoverage
+  if (isAgentCostStatus(parsed.costStatus)) out.costStatus = parsed.costStatus
+  if (typeof parsed.hostRequests === 'number' && Number.isFinite(parsed.hostRequests) && parsed.hostRequests >= 0) {
+    out.hostRequests = Math.floor(parsed.hostRequests)
+  }
+  if (typeof parsed.toolActionsKnown === 'boolean') out.toolActionsKnown = parsed.toolActionsKnown
+  if (typeof parsed.modelCallsAreHostRequests === 'boolean') {
+    out.modelCallsAreHostRequests = parsed.modelCallsAreHostRequests
+  }
   return out
+}
+
+/** REL-07：只接受已知形状的账本口径元数据；非法值丢弃而不是猜。 */
+function normalizeUsageMeta(input: WorkerScopeUsageMeta | undefined): WorkerScopeUsageMeta {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
+  const out: WorkerScopeUsageMeta = {}
+  if (isAgentUsageSource(input.usageSource)) out.usageSource = input.usageSource
+  if (isAgentUsageCoverage(input.usageCoverage)) out.usageCoverage = input.usageCoverage
+  if (isAgentCostStatus(input.costStatus)) out.costStatus = input.costStatus
+  if (typeof input.hostRequests === 'number' && Number.isFinite(input.hostRequests) && input.hostRequests >= 0) {
+    out.hostRequests = Math.floor(input.hostRequests)
+  }
+  if (typeof input.toolActionsKnown === 'boolean') out.toolActionsKnown = input.toolActionsKnown
+  if (typeof input.modelCallsAreHostRequests === 'boolean') {
+    out.modelCallsAreHostRequests = input.modelCallsAreHostRequests
+  }
+  return out
+}
+
+function applyUsageMeta(usage: WorkerScopeUsage, meta: WorkerScopeUsageMeta): WorkerScopeUsage {
+  if (Object.keys(meta).length === 0) return usage
+  const next: WorkerScopeUsage = { ...usage }
+  if (meta.usageSource !== undefined) next.usageSource = meta.usageSource
+  const coverage = worstAgentUsageCoverage(usage.usageCoverage, meta.usageCoverage)
+  if (coverage !== undefined) next.usageCoverage = coverage
+  if (meta.costStatus === 'unknown') next.costStatus = 'unknown'
+  else if (meta.costStatus !== undefined) {
+    next.costStatus = usage.costStatus === 'unknown' ? 'unknown' : meta.costStatus
+  }
+  if (meta.hostRequests !== undefined) {
+    next.hostRequests = (usage.hostRequests ?? 0) + meta.hostRequests
+  }
+  if (meta.toolActionsKnown === false || usage.toolActionsKnown === false) {
+    next.toolActionsKnown = false
+  } else if (meta.toolActionsKnown === true) {
+    next.toolActionsKnown = true
+  }
+  if (meta.modelCallsAreHostRequests !== undefined) {
+    next.modelCallsAreHostRequests = meta.modelCallsAreHostRequests
+  }
+  return next
 }
 
 function normalizeCharge(charge: Partial<WorkerScopeUsage>): WorkerScopeUsage {
@@ -539,7 +597,15 @@ export type WorkerBudgetChargeResult =
 
 export function chargeWorkerScopeBudget(
   store: AdeStore,
-  input: { scopeId: string; costUsd?: number; modelCalls?: number; toolActions?: number; wallClockMs?: number; now?: string }
+  input: {
+    scopeId: string
+    costUsd?: number
+    modelCalls?: number
+    toolActions?: number
+    wallClockMs?: number
+    now?: string
+    usageMeta?: WorkerScopeUsageMeta
+  }
 ): WorkerBudgetChargeResult {
   const charge = normalizeCharge({
     costUsd: input.costUsd,
@@ -563,9 +629,10 @@ export function chargeWorkerScopeBudget(
         scope
       }
     }
+    const nextWithMeta = applyUsageMeta(evaluation.next, normalizeUsageMeta(input.usageMeta))
     store.db
       .prepare('UPDATE collab_worker_scopes SET usage_json = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(evaluation.next), now, scope.id)
+      .run(JSON.stringify(nextWithMeta), now, scope.id)
     const updated = requireWorkerScope(store, scope.id)
     return { ok: true as const, scope: updated, usage: updated.usage }
   })
@@ -579,7 +646,15 @@ export function chargeWorkerScopeBudget(
  */
 export function recordWorkerScopeUsage(
   store: AdeStore,
-  input: { scopeId: string; costUsd?: number; modelCalls?: number; toolActions?: number; wallClockMs?: number; now?: string }
+  input: {
+    scopeId: string
+    costUsd?: number
+    modelCalls?: number
+    toolActions?: number
+    wallClockMs?: number
+    now?: string
+    usageMeta?: WorkerScopeUsageMeta
+  }
 ): WorkerScope {
   const delta = normalizeCharge({
     costUsd: input.costUsd,
@@ -591,11 +666,12 @@ export function recordWorkerScopeUsage(
   return withTransaction(store, () => {
     const scope = requireWorkerScope(store, input.scopeId)
     if (scope.status !== 'active') fail(E.SCOPE_NOT_ACTIVE, 'Worker scope 已关闭: ' + scope.id)
-    const next = emptyUsage()
+    const next = { ...scope.usage }
     for (const key of USAGE_KEYS) next[key] = scope.usage[key] + delta[key]
+    const nextWithMeta = applyUsageMeta(next, normalizeUsageMeta(input.usageMeta))
     store.db
       .prepare('UPDATE collab_worker_scopes SET usage_json = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(next), now, scope.id)
+      .run(JSON.stringify(nextWithMeta), now, scope.id)
     return requireWorkerScope(store, scope.id)
   })
 }

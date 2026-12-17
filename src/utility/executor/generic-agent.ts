@@ -3,7 +3,10 @@ import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFil
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import type {
+  AgentCostStatus,
   AgentRun,
+  AgentTurnUsage,
+  AgentUsageCoverage,
   GuardrailDecision,
   OutputSpec,
   Project,
@@ -13,6 +16,7 @@ import type {
   Task,
   TaskExecution
 } from '../../shared/contracts'
+import { enrichAgentTurnUsage } from '../../shared/usage-ledger'
 import {
   genericExecutionContractError,
   MAX_OPTIONAL_ATTACHMENT_FILES,
@@ -398,8 +402,11 @@ export interface GenericAgentCollaborationGuard {
   beforeStep: () => void
   /** 登记交付前最后核对：租约仍由本 scope 持有、输入版本未漂移。 */
   beforeCommit: () => void
-  /** 检查点快照的本次尝试用量（用于 scope 自己的 usage 账本）。 */
-  onUsage?: (usage: Pick<WorkerWorkspaceAttemptUsage, 'modelCalls' | 'toolActions' | 'wallClockMs'>) => void
+  /**
+   * 检查点快照的本次尝试用量（用于 scope 自己的 usage 账本）。
+   * REL-07：同时带上来源/覆盖范围/成本可知性，未知不记零。
+   */
+  onUsage?: (usage: Partial<WorkerWorkspaceAttemptUsage>) => void
 }
 
 /** 原生 Session 执行只需要的最小 AgentSessionService 面；TaskExecutor 测试可注入 fake。 */
@@ -761,19 +768,35 @@ export async function executeGenericAgentTask(ctx: {
     }
   } else {
     store.updateAgentRun(run.id, { promptReferences, inputVersion })
-    const inferenceStartedAtMs = Date.now()
-    const inferenceUsage = (): WorkerWorkspaceAttemptUsage => ({
-      modelCalls: 1,
-      turnsUsed: 1,
-      toolCallsUsed: 0,
-      wallClockMs: Math.max(0, Date.now() - inferenceStartedAtMs),
-      costUsd: null
-    })
+    const hostRequestStartedAtMs = Date.now()
+    // REL-07：宿主的账本只记录「宿主发起了一次原生执行/推理请求」（host_request）。
+    // 底层模型调用次数与 Agent 内部工具调用不可观测，保持未知（null），不冒充 1/0；
+    // 引擎能报告的根回合用量放进 reportedUsage，成本未知保持 null。
+    let hostTurnUsage: AgentTurnUsage | null = null
+    const hostRequestUsage = (): WorkerWorkspaceAttemptUsage => {
+      const turn = hostTurnUsage
+      const coverage: AgentUsageCoverage = turn?.coverage ?? 'unknown'
+      const costStatus: AgentCostStatus =
+        turn?.costStatus === 'known' && typeof turn.costUsd === 'number' ? 'known' : 'unknown'
+      return {
+        modelCalls: 1,
+        turnsUsed: 1,
+        toolCallsUsed: null,
+        toolActions: null,
+        wallClockMs: Math.max(0, Date.now() - hostRequestStartedAtMs),
+        costUsd: costStatus === 'known' ? turn?.costUsd ?? null : null,
+        usageSource: 'host_request',
+        usageCoverage: coverage,
+        costStatus,
+        hostRequests: 1,
+        reportedUsage: turn
+      }
+    }
     recordWorkerCheckpoint({
       stopKind: 'model_call_inflight',
       status: 'active',
       turn: 1,
-      usage: inferenceUsage(),
+      usage: hostRequestUsage(),
       acceptedOutputs: [],
       progressEvidence: [],
       nextAction: '等待本次推理返回交付',
@@ -819,6 +842,8 @@ export async function executeGenericAgentTask(ctx: {
         } finally {
           signal.removeEventListener('abort', onAbort)
         }
+        // 驱动/服务返回的用量归一化（来源/覆盖范围/成本可知性）；未知保持 null。
+        hostTurnUsage = enrichAgentTurnUsage(sendResult.usage)
         if (signal.aborted || sendResult.stopReason === 'cancelled') {
           throw createAbortError('Native agent session run cancelled')
         }
@@ -897,7 +922,7 @@ export async function executeGenericAgentTask(ctx: {
         stopKind,
         status: aborted ? 'cancelled' : 'waiting',
         turn: 1,
-        usage: inferenceUsage(),
+        usage: hostRequestUsage(),
         acceptedOutputs: [],
         progressEvidence: [],
         nextAction: aborted ? null : '修正失败原因并经闸门确认后重新推理',
@@ -916,7 +941,7 @@ export async function executeGenericAgentTask(ctx: {
       stopKind: 'deliveries_ready',
       status: 'active',
       turn: 1,
-      usage: inferenceUsage(),
+      usage: hostRequestUsage(),
       acceptedOutputs: [],
       progressEvidence: [],
       nextAction: '登记交付产物并进入验收',

@@ -449,7 +449,19 @@ describe('AA-05-W Worker 检查点写入：真实 generic_agent 路径', () => {
       let cp = getLatestWorkerCheckpoint(f.store, f.project.id, failedTask.id)!
       expect(cp.status).toBe('waiting')
       expect(cp.reason).toContain('inference backend down')
-      expect(cp.usage).toMatchObject({ modelCalls: 1, turnsUsed: 1, toolCallsUsed: 0, costUsd: null })
+      // REL-07：推理/原生路径只记录一次宿主请求；内部工具调用未知记 null（不冒充 0），
+      // 费用未知保持 null，来源/覆盖范围/成本可知性写入同一份账本。
+      expect(cp.usage).toMatchObject({
+        modelCalls: 1,
+        hostRequests: 1,
+        turnsUsed: 1,
+        toolCallsUsed: null,
+        toolActions: null,
+        costUsd: null,
+        costStatus: 'unknown',
+        usageSource: 'host_request',
+        usageCoverage: 'unknown'
+      })
       expect(cp.budget.maxModelCalls).toBe(1)
 
       const okTask = f.store.createTask({

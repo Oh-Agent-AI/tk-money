@@ -10,6 +10,7 @@ import {
   type ResolvedCommand
 } from './cli-detector'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
+import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot,
@@ -411,22 +412,22 @@ function genericEffortOptionOf(configOptions: AcpConfigOption[]): AcpConfigOptio
   return null
 }
 
-/** session/prompt 结果里的 usage → AgentTurnUsage；mcode 用 cachedReadTokens 表示缓存命中 */
+/**
+ * session/prompt 结果里的 usage → AgentTurnUsage；mcode 用 cachedReadTokens 表示缓存命中。
+ * REL-07：来源固定为 root_turn，并带覆盖范围/成本可知性（成本未知保持 null）。
+ * DSH 0.3.0-rc.3 的 session/prompt 响应没有 usage，此处返回 null 而非 0。
+ */
 function turnUsageOf(raw: unknown): AgentTurnUsage | null {
   const rec = asRecord(raw)
   if (!rec) return null
-  const pick = (key: string): number | undefined =>
-    typeof rec[key] === 'number' ? (rec[key] as number) : undefined
-  const inputTokens = pick('inputTokens')
-  const cachedInputTokens = pick('cachedReadTokens')
-  const outputTokens = pick('outputTokens')
-  const totalTokens = pick('totalTokens')
-  const usage: AgentTurnUsage = {}
-  if (inputTokens !== undefined) usage.inputTokens = inputTokens
-  if (cachedInputTokens !== undefined) usage.cachedInputTokens = cachedInputTokens
-  if (outputTokens !== undefined) usage.outputTokens = outputTokens
-  if (totalTokens !== undefined) usage.totalTokens = totalTokens
-  return Object.keys(usage).length > 0 ? usage : null
+  const usage = normalizeAgentTurnUsage(rec, { source: 'root_turn' })
+  const hasTokens =
+    usage.inputTokens !== undefined ||
+    usage.cachedInputTokens !== undefined ||
+    usage.outputTokens !== undefined ||
+    usage.reasoningOutputTokens !== undefined ||
+    usage.totalTokens !== undefined
+  return hasTokens || usage.contextOccupancy ? usage : null
 }
 
 function readPermissionRequest(
@@ -685,6 +686,8 @@ export class DshAcpSession {
       return
     }
     if (kind === 'usage_update') {
+      // REL-07：ACP usage_update 只有根会话上下文占用 {used,size}，不是 token 消耗；
+      // 原样交给服务层归一化为 contextOccupancy（不映射到 token 字段）。
       this.emit({ type: 'usage', usage: update })
     }
   }

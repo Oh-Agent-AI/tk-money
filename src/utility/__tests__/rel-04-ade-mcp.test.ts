@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Task } from '../../shared/contracts'
+import type { RuntimeProviderId } from '../../shared/execution-contract'
 import { genericDocumentExecution } from '../../shared/execution'
 import { ADE_MCP_ACTIONS } from '../../shared/execution-authorization'
 import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
@@ -238,7 +239,7 @@ function createConfirmedOrder(store: AdeStore, projectId: string, title: string)
   return created.order.id
 }
 
-function createWorkspaceTask(fx: Fixture, runtimeId: 'cli_dsh' | 'cli_mcode' = 'cli_dsh'): Task {
+function createWorkspaceTask(fx: Fixture, runtimeId: RuntimeProviderId = 'cli_dsh'): Task {
   return fx.store.createTask({
     projectId: fx.projectId,
     title: 'REL-04 工作区任务',

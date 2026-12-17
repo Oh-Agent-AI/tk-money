@@ -9,6 +9,7 @@ import {
   type AgentStopResult
 } from './stop-result'
 import type { AgentTurnUsage } from '../../shared/contracts'
+import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
@@ -1117,27 +1118,14 @@ function approvalDeclineResponseOf(method: CodexApprovalMethod): Record<string, 
 
 // ==================== 用量映射 ====================
 
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-/** tokenUsage.last 映射成 AgentTurnUsage，contextWindow 取 modelContextWindow */
+/**
+ * tokenUsage.last 映射成 AgentTurnUsage，contextWindow 取 modelContextWindow。
+ * REL-07：走共享归一化，标注来源 root_turn、覆盖范围与成本可知性（未知保持 null）。
+ */
 function codexUsageOf(tokenUsage: CodexTokenUsage): AgentTurnUsage | null {
   const last = asRecord(tokenUsage.last)
   if (!last) return null
-  const usage: AgentTurnUsage = {}
-  const fields: Array<[keyof AgentTurnUsage, unknown]> = [
-    ['inputTokens', last.inputTokens],
-    ['cachedInputTokens', last.cachedInputTokens],
-    ['outputTokens', last.outputTokens],
-    ['reasoningOutputTokens', last.reasoningOutputTokens],
-    ['totalTokens', last.totalTokens]
-  ]
-  for (const [key, value] of fields) {
-    const num = finiteNumber(value)
-    if (num !== undefined) usage[key] = num
-  }
-  const contextWindow = finiteNumber(tokenUsage.modelContextWindow)
-  if (contextWindow !== undefined) usage.contextWindow = contextWindow
-  return usage
+  return normalizeAgentTurnUsage(tokenUsage as unknown as Record<string, unknown>, {
+    source: 'root_turn'
+  })
 }
