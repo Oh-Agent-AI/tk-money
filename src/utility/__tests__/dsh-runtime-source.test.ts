@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -11,15 +11,21 @@ import {
   type RuntimeStaticMeta
 } from '../runtime/cli-detector'
 import {
+  BUNDLED_DSH_COLD_START_TIMEOUT_MS,
   BUNDLED_DSH_NODE_VERSION,
   BUNDLED_DSH_PACKAGE,
   BUNDLED_DSH_VERSION,
   DSH_BUNDLED_DIR_ENV,
   DSH_SOURCE_ENV,
   buildBundledDshEnv,
+  bundledDshWarmMarkerPath,
   defaultBundledDshRoot,
   dshPlatformKey,
+  isBundledDshWarmMarkerValid,
+  markBundledDshWarmed,
+  mergeProvisionedDshCredentials,
   resolveDshRuntime,
+  resolveDshStartTimeoutPolicy,
   satisfiesBundledDshNodeRange,
   type BundledDshManifest
 } from '../runtime/dsh-runtime'
@@ -356,6 +362,121 @@ describe('bundled DSH probe wiring', () => {
     expect(dsh.note).toContain('探测超过')
     expect(dsh.note).toContain('未回退到外部 DSH')
   }, 60_000)
+})
+
+describe('bundled DSH cold-start timeout policy and warm marker', () => {
+  it('uses a one-time bounded cold budget only for an unmarked bundled cli_dsh start', () => {
+    const dataDir = tempDir('tk-dsh-warm-')
+    const cold = resolveDshStartTimeoutPolicy({
+      runtimeId: 'cli_dsh',
+      source: 'bundled',
+      defaultTimeoutMs: 30_000,
+      dataDir
+    })
+    expect(cold).toMatchObject({
+      timeoutMs: BUNDLED_DSH_COLD_START_TIMEOUT_MS,
+      coldStart: true,
+      warmed: false
+    })
+    expect(cold.timeoutMs).toBeGreaterThan(30_000)
+
+    const markerPath = markBundledDshWarmed({ dataDir, now: new Date('2026-12-18T00:00:00.000Z') })
+    expect(markerPath).toBe(bundledDshWarmMarkerPath({ dataDir }))
+    expect(JSON.parse(readFileSync(markerPath, 'utf-8'))).toMatchObject({
+      schemaVersion: 1,
+      package: BUNDLED_DSH_PACKAGE,
+      version: BUNDLED_DSH_VERSION,
+      node: BUNDLED_DSH_NODE_VERSION,
+      platform: dshPlatformKey(),
+      warmedAt: '2026-12-18T00:00:00.000Z'
+    })
+    expect(isBundledDshWarmMarkerValid({ markerPath })).toBe(true)
+
+    const warm = resolveDshStartTimeoutPolicy({
+      runtimeId: 'cli_dsh',
+      source: 'bundled',
+      defaultTimeoutMs: 30_000,
+      dataDir
+    })
+    expect(warm).toMatchObject({ timeoutMs: 30_000, coldStart: false, warmed: true })
+  })
+
+  it('keeps the default timeout for external DSH, MiniMax Code, and invalid or stale markers', () => {
+    const dataDir = tempDir('tk-dsh-warm-stale-')
+    for (const source of ['external', null] as const) {
+      const policy = resolveDshStartTimeoutPolicy({
+        runtimeId: 'cli_dsh',
+        source,
+        defaultTimeoutMs: 30_000,
+        dataDir
+      })
+      expect(policy).toMatchObject({ timeoutMs: 30_000, coldStart: false })
+    }
+    const mcode = resolveDshStartTimeoutPolicy({
+      runtimeId: 'cli_mcode',
+      source: 'bundled',
+      defaultTimeoutMs: 90_000,
+      dataDir
+    })
+    expect(mcode).toMatchObject({ timeoutMs: 90_000, coldStart: false })
+
+    const markerPath = markBundledDshWarmed({ dataDir })
+    writeFileSync(
+      markerPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        package: BUNDLED_DSH_PACKAGE,
+        version: '0.2.0',
+        node: BUNDLED_DSH_NODE_VERSION,
+        platform: dshPlatformKey(),
+        warmedAt: new Date().toISOString()
+      })
+    )
+    expect(isBundledDshWarmMarkerValid({ markerPath })).toBe(false)
+    expect(
+      resolveDshStartTimeoutPolicy({
+        runtimeId: 'cli_dsh',
+        source: 'bundled',
+        defaultTimeoutMs: 30_000,
+        dataDir
+      })
+    ).toMatchObject({ timeoutMs: BUNDLED_DSH_COLD_START_TIMEOUT_MS, coldStart: true })
+
+    writeFileSync(markerPath, '{not json')
+    expect(isBundledDshWarmMarkerValid({ markerPath })).toBe(false)
+  })
+})
+
+describe('provisioned DSH credential env merge', () => {
+  it('allowlists only DEEPSEEK_API_KEY, ignores blank/unknown keys and does not mutate the base env', () => {
+    const base: NodeJS.ProcessEnv = { Path: 'C:\\Windows', DEEPSEEK_API_KEY: 'host-key' }
+    const merged = mergeProvisionedDshCredentials(base, {
+      DEEPSEEK_API_KEY: '  provisioned-key  ',
+      OPENAI_API_KEY: 'must-not-pass',
+      GEMINI_API_KEY: ''
+    })
+    expect(merged).toMatchObject({ Path: 'C:\\Windows', DEEPSEEK_API_KEY: 'provisioned-key' })
+    expect(merged.OPENAI_API_KEY).toBeUndefined()
+    expect(merged.GEMINI_API_KEY).toBeUndefined()
+    expect(base.DEEPSEEK_API_KEY).toBe('host-key')
+
+    expect(mergeProvisionedDshCredentials(base, null)).toBe(base)
+    expect(mergeProvisionedDshCredentials(base, { DEEPSEEK_API_KEY: '   ' })).toBe(base)
+  })
+
+  it('still blocks inherited host provider keys in the isolated bundled env while allowing explicit overrides', () => {
+    const env = mergeProvisionedDshCredentials(
+      buildBundledDshEnv(
+        { DSH_HOME: 'C:\\isolated\\home' },
+        { Path: 'C:\\Windows', DEEPSEEK_API_KEY: 'host-key', OPENAI_API_KEY: 'host-openai' },
+        'win32'
+      ),
+      { DEEPSEEK_API_KEY: 'provisioned-key', OPENAI_API_KEY: 'ignored' }
+    )
+    expect(env.DEEPSEEK_API_KEY).toBe('provisioned-key')
+    expect(env.OPENAI_API_KEY).toBeUndefined()
+    expect(env.DSH_HOME).toBe('C:\\isolated\\home')
+  })
 })
 
 describe('bundled DSH environment isolation', () => {

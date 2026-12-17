@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { RuntimeSource } from '../../shared/contracts'
+import { DSH_PROVISIONED_CREDENTIAL_KEYS } from '../../shared/dsh-credentials'
 import type { ResolvedCommand } from './cli-detector'
 
 /**
@@ -41,6 +42,21 @@ export const BUNDLED_DSH_NODE_VERSION = '24.22.3'
 export const BUNDLED_DSH_DATA_SUBDIR = 'dsh'
 export const BUNDLED_DSH_HOME_SUBDIR = 'home'
 export const BUNDLED_DSH_AGENTS_SUBDIR = 'agents'
+
+/**
+ * 内置 DSH 首次启动的一次性有界冷启动时限。
+ *
+ * 实测（2026-12-18，本机，官方 @deepseek-ai/dsh@0.3.0-rc.3 + Node 24.22.3 暂存件）：
+ * - 全新 DSH_HOME + 首次读取暂存运行时：ACP initialize 响应 53.7s（超过默认 30s → 超时）；
+ * - 同一运行时已被系统读取过之后，另一个全新 DSH_HOME：initialize 5.9s；
+ * - 同一 DSH_HOME 热启动：initialize 8.7s。
+ * 即冷启动超时来自首次读取 ~780MB/43k 文件时的文件系统/杀软扫描，而不是 profile 初始化本身。
+ * 因此只对「尚未记录成功启动的本版本内置运行时」给一次性 120s 有界时限；成功后写入
+ * 预热标记，后续回到默认 30s。版本/平台/Node 变化会使标记失效。不是无限延长 timeout。
+ */
+export const BUNDLED_DSH_COLD_START_TIMEOUT_MS = 120_000
+/** 标记内置 DSH 当前版本至少成功启动过一次（位于 ADE_DATA_DIR/dsh/ 下，不含任何凭据）。 */
+export const BUNDLED_DSH_WARM_MARKER_FILENAME = 'runtime-warm.json'
 
 export interface BundledDshManifest {
   schemaVersion: number
@@ -162,6 +178,156 @@ export function resolveBundledDshDataDirs(
     home: join(dshDir, BUNDLED_DSH_HOME_SUBDIR),
     agentsHome: join(dshDir, BUNDLED_DSH_AGENTS_SUBDIR)
   }
+}
+
+export interface DshWarmMarker {
+  schemaVersion: 1
+  package: string
+  version: string
+  node: string
+  platform: string
+  warmedAt: string
+}
+
+export interface DshStartTimeoutPolicy {
+  /** 本次启动允许的握手+开会话总时限。 */
+  timeoutMs: number
+  /** 是否按一次性内置冷启动处理。 */
+  coldStart: boolean
+  /** 是否已有匹配当前版本/平台/Node 的成功启动标记。 */
+  warmed: boolean
+  markerPath: string
+  reason: string
+}
+
+/** 预热标记文件路径：<dataDir>/dsh/runtime-warm.json（遵循 resolveBundledDshDataDirs 约定）。 */
+export function bundledDshWarmMarkerPath(
+  options: { env?: NodeJS.ProcessEnv; cwd?: string; dataDir?: string } = {}
+): string {
+  const dirs = resolveBundledDshDataDirs(options)
+  return join(dirs.dataDir, BUNDLED_DSH_DATA_SUBDIR, BUNDLED_DSH_WARM_MARKER_FILENAME)
+}
+
+/** 标记是否与当前固定版本、独立 Node 版本和平台匹配；损坏/不匹配一律按未预热处理。 */
+export function isBundledDshWarmMarkerValid(options: {
+  markerPath: string
+  platform?: NodeJS.Platform
+  arch?: string
+}): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(options.markerPath, 'utf-8')) as Partial<DshWarmMarker>
+    return (
+      parsed.schemaVersion === 1 &&
+      parsed.package === BUNDLED_DSH_PACKAGE &&
+      parsed.version === BUNDLED_DSH_VERSION &&
+      parsed.node === BUNDLED_DSH_NODE_VERSION &&
+      parsed.platform === dshPlatformKey(options.platform, options.arch)
+    )
+  } catch {
+    return false
+  }
+}
+
+/** 成功完成一次内置 DSH 握手后写入/刷新预热标记（原子写，不含凭据）。 */
+export function markBundledDshWarmed(
+  options: {
+    env?: NodeJS.ProcessEnv
+    cwd?: string
+    dataDir?: string
+    platform?: NodeJS.Platform
+    arch?: string
+    now?: Date
+  } = {}
+): string {
+  const markerPath = bundledDshWarmMarkerPath(options)
+  const payload: DshWarmMarker = {
+    schemaVersion: 1,
+    package: BUNDLED_DSH_PACKAGE,
+    version: BUNDLED_DSH_VERSION,
+    node: BUNDLED_DSH_NODE_VERSION,
+    platform: dshPlatformKey(options.platform, options.arch),
+    warmedAt: (options.now ?? new Date()).toISOString()
+  }
+  mkdirSync(dirname(markerPath), { recursive: true })
+  const tmpPath = `${markerPath}.tmp-${process.pid}`
+  writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8')
+  renameSync(tmpPath, markerPath)
+  return markerPath
+}
+
+/**
+ * 计算一次 ACP 启动的时限策略：
+ * - 仅 cli_dsh + source=bundled 且没有匹配预热标记时，使用一次性的 120s 冷启动时限；
+ * - 其它情况（external、cli_mcode、已预热的内置 DSH）沿默认时限；
+ * - 默认时限若被显式配置得更大，则取较大值。
+ */
+export function resolveDshStartTimeoutPolicy(options: {
+  runtimeId: string
+  source: DshRuntimeSource | null | undefined
+  defaultTimeoutMs: number
+  env?: NodeJS.ProcessEnv
+  cwd?: string
+  dataDir?: string
+  platform?: NodeJS.Platform
+  arch?: string
+}): DshStartTimeoutPolicy {
+  const markerPath = bundledDshWarmMarkerPath({
+    env: options.env,
+    cwd: options.cwd,
+    dataDir: options.dataDir
+  })
+  const bundledDsh = options.runtimeId === 'cli_dsh' && options.source === 'bundled'
+  if (!bundledDsh) {
+    return {
+      timeoutMs: options.defaultTimeoutMs,
+      coldStart: false,
+      warmed: true,
+      markerPath,
+      reason: '非内置 DSH，沿用默认启动时限'
+    }
+  }
+  const warmed = isBundledDshWarmMarkerValid({
+    markerPath,
+    platform: options.platform,
+    arch: options.arch
+  })
+  if (warmed) {
+    return {
+      timeoutMs: options.defaultTimeoutMs,
+      coldStart: false,
+      warmed: true,
+      markerPath,
+      reason: '内置 DSH 已有本版本成功启动标记，沿用默认启动时限'
+    }
+  }
+  return {
+    timeoutMs: Math.max(options.defaultTimeoutMs, BUNDLED_DSH_COLD_START_TIMEOUT_MS),
+    coldStart: true,
+    warmed: false,
+    markerPath,
+    reason: `内置 DSH ${BUNDLED_DSH_VERSION} 首次启动（全新 DSH_HOME/运行时首次读取可能超过默认时限）；使用一次性有界冷启动时限`
+  }
+}
+
+/**
+ * 把主进程安全配置供给的 DSH 凭据合并进子进程环境（只认白名单键）；
+ * 不修改入参，未提供时原样返回。内置与外置 DSH 共用同一函数。
+ */
+export function mergeProvisionedDshCredentials(
+  baseEnv: NodeJS.ProcessEnv,
+  credentials: Partial<Record<string, string>> | null | undefined
+): NodeJS.ProcessEnv {
+  if (!credentials) return baseEnv
+  const allowed = new Set<string>(DSH_PROVISIONED_CREDENTIAL_KEYS)
+  let changed = false
+  const out: NodeJS.ProcessEnv = { ...baseEnv }
+  for (const [key, value] of Object.entries(credentials)) {
+    if (!allowed.has(key)) continue
+    if (typeof value !== 'string' || !value.trim()) continue
+    out[key] = value.trim()
+    changed = true
+  }
+  return changed ? out : baseEnv
 }
 
 function isFile(filePath: string): boolean {

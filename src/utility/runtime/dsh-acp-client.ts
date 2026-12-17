@@ -9,6 +9,12 @@ import {
   toSpawnableCommand,
   type ResolvedCommand
 } from './cli-detector'
+import {
+  markBundledDshWarmed,
+  mergeProvisionedDshCredentials,
+  resolveDshStartTimeoutPolicy
+} from './dsh-runtime'
+import { resolveDshProvisionedCredentials } from './dsh-credentials'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
 import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
@@ -250,6 +256,8 @@ export interface DshAcpSessionOptions {
   ) => Promise<DshPermissionDecision> | DshPermissionDecision
   /** 测试注入：跳过 resolveCliCommand */
   commandOverride?: ResolvedCommand
+  /** 覆盖 ADE_DATA_DIR（预热标记/数据目录）；默认读取进程环境，测试可显式传入临时目录 */
+  dataDir?: string
 }
 
 export interface DshAcpSessionStart {
@@ -757,10 +765,26 @@ export class DshAcpSession {
       throw new Error(unavailableReason ?? profile.missingMessage)
     }
 
+    const startedAt = Date.now()
+    const startupPolicy = resolveDshStartTimeoutPolicy({
+      runtimeId: this.runtimeId,
+      source: resolved.dshSource,
+      defaultTimeoutMs: profile.startTimeoutMs,
+      dataDir: this.opts.dataDir
+    })
+    // 凭据只来自主进程安全配置（按白名单）；内置与外置 DSH 共用同一供给规则，值不进日志。
+    const provisionedCredentials =
+      this.runtimeId === 'cli_dsh' ? await resolveDshProvisionedCredentials() : {}
+    const spawnEnv = mergeProvisionedDshCredentials(
+      buildCliSpawnEnv(resolved),
+      provisionedCredentials
+    )
+    const credentialKeys = Object.keys(provisionedCredentials).join(',') || 'none'
+
     const provenance = resolved.dshSource ? ` source=${resolved.dshSource}` : ''
     const pinnedVersion = resolved.dshVersion ? ` version=${resolved.dshVersion}` : ''
     this.log(
-      `[${new Date().toISOString()}] [start] runtime=${this.runtimeId}${provenance}${pinnedVersion} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.runtimeId}${provenance}${pinnedVersion} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'} coldStart=${startupPolicy.coldStart} timeoutMs=${startupPolicy.timeoutMs} credentialKeys=${credentialKeys} dataDir=${this.opts.dataDir ?? 'env'}\n`
     )
 
     this.child = spawn(resolved.executable, [...resolved.prefixArgs, ...profile.extraArgs], {
@@ -769,8 +793,12 @@ export class DshAcpSession {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       // 内置 DSH 只带白名单宿主环境 + 受控 DSH_HOME/DSH_AGENTS_HOME；外部 DSH 仍继承旧环境。
-      env: buildCliSpawnEnv(resolved)
+      // 用户在主进程安全配置里保存的 DSH 凭据（白名单）在两种来源上同等显式覆盖。
+      env: spawnEnv
     })
+    this.log(
+      `[${new Date().toISOString()}] [start-phase] spawned pid=${this.child.pid ?? 'unknown'} elapsedMs=${Date.now() - startedAt}\n`
+    )
 
     this.child.on('error', (err) => {
       this.log(`\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
@@ -801,10 +829,22 @@ export class DshAcpSession {
       )
     })
 
+    const timeoutMs = startupPolicy.timeoutMs
     const timer = setTimeout(() => {
-      this.fail(new Error(`${profile.label} ACP start timed out after ${profile.startTimeoutMs}ms`))
+      const elapsedMs = Date.now() - startedAt
+      const lastStderr = this.stderrTail
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(-1)[0]
+        ?.slice(0, 300)
+      this.fail(
+        new Error(
+          `${profile.label} ACP start timed out after ${timeoutMs}ms (elapsed=${elapsedMs}ms coldStart=${startupPolicy.coldStart} source=${resolved.dshSource ?? 'unknown'})${lastStderr ? `: ${lastStderr}` : ''}`
+        )
+      )
       this.killChild()
-    }, profile.startTimeoutMs)
+    }, timeoutMs)
     timer.unref()
 
     try {
@@ -816,6 +856,9 @@ export class DshAcpSession {
         },
         clientInfo: { name: 'tk-money', version: '1' }
       })
+      this.log(
+        `[${new Date().toISOString()}] [start-phase] initialize ok elapsedMs=${Date.now() - startedAt}\n`
+      )
 
       const resumeSessionId = this.opts.resumeSessionId?.trim() ?? ''
       // 续接成功过：应答里没有 sessionId 时（实测 DSH 的 session/resume 只回 configOptions）沿用请求里的 id
@@ -957,6 +1000,19 @@ export class DshAcpSession {
       }
 
       this.started = true
+      this.log(
+        `[${new Date().toISOString()}] [start-phase] session ready elapsedMs=${Date.now() - startedAt}\n`
+      )
+      if (this.runtimeId === 'cli_dsh' && resolved.dshSource === 'bundled') {
+        try {
+          const markerPath = markBundledDshWarmed({ dataDir: this.opts.dataDir })
+          this.log(`[${new Date().toISOString()}] [warm] bundled runtime marked warm: ${markerPath}\n`)
+        } catch (error) {
+          this.log(
+            `[${new Date().toISOString()}] [warm] failed to write warm marker: ${error instanceof Error ? error.message : String(error)}\n`
+          )
+        }
+      }
       return { sessionId, modelUsed: this.modelUsedValue }
     } finally {
       clearTimeout(timer)

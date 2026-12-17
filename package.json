@@ -12,7 +12,11 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "stage:dsh-runtime": "node scripts/stage-dsh-runtime.mjs",
+    "verify:dsh-runtime": "node scripts/stage-dsh-runtime.mjs --verify-only resources/dsh-runtime",
+    "package:win": "node scripts/package-windows.mjs",
+    "db:maintenance": "node scripts/ade-db-maintenance.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

@@ -9,6 +9,11 @@ interface SecretDef {
 
 const KNOWN_SECRETS: SecretDef[] = [
   {
+    key: 'DEEPSEEK_API_KEY',
+    label: 'DeepSeek API Key',
+    hint: '供 TK-Money 内置 / 外置 DSH 的 deepseek-official 路由使用（经安全存储注入 DSH 子进程环境，不写入日志）'
+  },
+  {
     key: 'OPENAI_API_KEY',
     label: 'OpenAI API Key',
     hint: '用于 Coordinator 规划、脚本改写与合规审查'
