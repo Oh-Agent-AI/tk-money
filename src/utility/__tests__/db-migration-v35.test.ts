@@ -50,7 +50,8 @@ const NEW_COLUMNS: Record<string, string[]> = {
   ],
   collab_resource_leases: [
     'id', 'project_id', 'order_id', 'scope_id', 'resource_kind', 'resource_key', 'lease_token',
-    'fence', 'status', 'acquired_at', 'expires_at', 'released_at', 'created_at', 'updated_at'
+    'fence', 'status', 'acquired_at', 'expires_at', 'released_at', 'created_at', 'updated_at',
+    'release_blocked_reason', 'release_blocked_at'
   ],
   collab_artifact_shares: [
     'id', 'project_id', 'order_id', 'source_scope_id', 'source_task_id', 'target_task_id',
@@ -140,7 +141,7 @@ function seedV34ThenDowngrade(): { dbPath: string; projectId: string; taskId: st
 
 describe('数据库迁移 v35：Worker 独立协作表', () => {
   it('v34 升级到 v35：备份、新表/索引/外键正确，旧项目任务保留；删 v35 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(37)
+    expect(SCHEMA_VERSION).toBe(38)
     const { dbPath, projectId, taskId } = seedV34ThenDowngrade()
     const backupPath = dbPath + '.before-worker-collaboration-v35.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -149,7 +150,7 @@ describe('数据库迁移 v35：Worker 独立协作表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 37, name: 'agent_session_run_links_v37' })
+      expect(rows.at(-1)).toEqual({ version: 38, name: 'worker_lease_stop_gate_v38' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])

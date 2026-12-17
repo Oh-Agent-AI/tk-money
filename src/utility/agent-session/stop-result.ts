@@ -56,8 +56,69 @@ export interface AgentRunStopResult extends AgentStopResult {
   capabilities?: AgentStopCapabilities
 }
 
-export function isConfirmedStop(result: Pick<AgentStopResult, 'outcome' | 'confirmed'>): boolean {
-  return result.confirmed && (result.outcome === 'stopped' || result.outcome === 'cancelled')
+/**
+ * 停止结果在资源收口上的四类处置：
+ * - confirmed：已确认停止（宿主持有的执行/会话已确认停止），可安全释放与重新派工；
+ * - isolated：已可靠隔离（宿主自有进程树确认退出），按隔离范围释放；
+ * - in_flight：停止已发出但仍有在途操作未结算（inFlight=pending），不得释放/转交资源或重派；
+ * - unconfirmed：停止未知/未确认（timeout/failed/unknown 或后代/机制不足以证明停止），不得释放/转交资源或重派。
+ */
+export type AgentRunStopDisposition = 'confirmed' | 'isolated' | 'in_flight' | 'unconfirmed'
+
+export type AgentRunStopClassificationInput = Pick<AgentStopResult, 'outcome' | 'confirmed'> &
+  Partial<Pick<AgentStopResult, 'scope' | 'mechanism' | 'descendants' | 'processExited'>> & {
+    inFlight?: AgentRunStopResult['inFlight']
+  }
+
+export function classifyAgentRunStop(result: AgentRunStopClassificationInput): AgentRunStopDisposition {
+  if (!result.confirmed || (result.outcome !== 'stopped' && result.outcome !== 'cancelled')) {
+    return 'unconfirmed'
+  }
+  // 停止请求已发出但回合/在途动作尚未结算：即便进程/会话已确认停止，也不能把资源交给下一个 Worker
+  if (result.inFlight === 'pending') return 'in_flight'
+  if (result.descendants === 'unknown') return 'unconfirmed'
+  // 根回合取消只覆盖根回合：没有确认后代已释放时，不能当成整棵执行已停止
+  if (
+    result.scope === 'root_turn' &&
+    result.mechanism === 'turn_cancel' &&
+    result.descendants !== 'released'
+  ) {
+    return 'unconfirmed'
+  }
+  if (result.mechanism === 'process_tree') {
+    if (result.processExited === false) return 'unconfirmed'
+    if (result.descendants === 'isolated' || result.descendants === 'released') return 'isolated'
+    if (result.processExited === true) return 'isolated'
+    return 'unconfirmed'
+  }
+  // 会话级确认但后代状态未核实：只有本地 close / 无活动执行（none）的既有确认口径可信
+  if (
+    result.descendants === 'not_verified' &&
+    result.mechanism !== 'local_close' &&
+    result.mechanism !== 'none'
+  ) {
+    return 'unconfirmed'
+  }
+  return 'confirmed'
+}
+
+/** 停止结果是否必须阻止释放/转交资源与重新派工（停止未知或在途未结算）。 */
+export function mustHoldResourcesForRunStop(result: AgentRunStopClassificationInput): boolean {
+  const disposition = classifyAgentRunStop(result)
+  return disposition === 'unconfirmed' || disposition === 'in_flight'
+}
+
+/** 任务被停止阻断守卫写入的阻塞原因前缀；人工核实并显式对账后才可清除。 */
+export const UNRESOLVED_STOP_BLOCK_PREFIXES = ['停止未确认（', '在途操作未结算（'] as const
+
+export function isUnresolvedStopBlockReason(reason: string | null | undefined): boolean {
+  const text = reason ?? ''
+  return UNRESOLVED_STOP_BLOCK_PREFIXES.some((prefix) => text.startsWith(prefix))
+}
+
+export function isConfirmedStop(result: AgentRunStopClassificationInput): boolean {
+  const disposition = classifyAgentRunStop(result)
+  return disposition === 'confirmed' || disposition === 'isolated'
 }
 
 export function createStopTimeoutError(message: string): Error {

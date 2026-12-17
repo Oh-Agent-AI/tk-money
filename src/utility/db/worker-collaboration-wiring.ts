@@ -40,9 +40,11 @@ import { worstAgentUsageCoverage } from '../../shared/usage-ledger'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import type { AdeStore } from './store'
 import { nowIso } from './store-shared'
+import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { getWorkOrder, getWorkOrderTaskLink } from './work-orders'
 import {
   DEFAULT_WORKER_LEASE_TTL_MS,
+  blockWorkerScopeLeaseRelease,
   chargeWorkerScopeBudget,
   checkWorkerScopeInputVersion,
   claimWorkerResourceLease,
@@ -51,6 +53,7 @@ import {
   getWorkerResourceLease,
   getWorkerScope,
   listWorkerScopes,
+  reconcileStopBlockedWorkerScope,
   recordWorkerScopeUsage,
   renewWorkerResourceLease,
   shareWorkerArtifact
@@ -63,7 +66,9 @@ export const WORKER_COLLABORATION_WIRING_ACTIONS = {
   LEASE_BLOCKED: 'worker_collab.lease_blocked',
   BUDGET_DENIED: 'worker_collab.budget_denied',
   SHARE_CREATED: 'worker_collab.artifact_shared',
-  SHARE_BLOCKED: 'worker_collab.artifact_share_blocked'
+  SHARE_BLOCKED: 'worker_collab.artifact_share_blocked',
+  SCOPE_STOP_HELD: 'worker_collab.scope_stop_held',
+  SCOPE_RECONCILED: 'worker_collab.scope_reconciled'
 } as const
 
 /** 已领取的 scope 与（可选）account 租约；随一次 run 存活。 */
@@ -206,7 +211,10 @@ export function beginExecutorWorkerCollaboration(
       'WORKER_LEASE_BUSY：资源 ' + holder.resourceKind + ':' + holder.resourceKey + ' 的租约当前由 Worker scope ' +
       holder.scopeId + ' 持有（fence ' + holder.fence + '，到期 ' + holder.expiresAt +
       (holderTask ? '，任务「' + holderTask.title + '」' : '') +
-      '）。本次没有调用模型；租约释放或过期后重新执行即可。'
+      '）。本次没有调用模型；' +
+      (holder.releaseBlockedReason
+        ? '该租约因停止结果未核实/在途未结算被阻断释放，须人工核实后对账，不能等待过期自动接管。'
+        : '租约释放或过期后重新执行即可。')
     closeWorkerScope(store, { scopeId: scope.id, status: 'cancelled', now })
     store.recordActivity({
       projectId: task.projectId,
@@ -472,6 +480,87 @@ export function finishExecutorWorkerCollaboration(
     }
   })
   return closed
+}
+
+/**
+ * 停止未知/在途未结算：不关闭 Worker scope、不释放租约，而是给现有 held 租约加释放阻断。
+ * 回执写入活动日志，便于人工对账；该路径不授权任何新操作。
+ */
+export function holdExecutorWorkerCollaborationForStop(
+  store: AdeStore,
+  collaboration: ExecutorWorkerCollaboration,
+  input: { reason: string; stopDisposition?: 'unconfirmed' | 'in_flight'; nowMs?: number }
+): WorkerResourceLease[] {
+  const now = isoAt(input.nowMs ?? Date.now())
+  const held = blockWorkerScopeLeaseRelease(store, {
+    scopeId: collaboration.scope.id,
+    reason: input.reason,
+    now
+  })
+  store.recordActivity({
+    projectId: collaboration.scope.projectId,
+    taskId: collaboration.scope.taskId,
+    actor: 'worker_collab',
+    action: WORKER_COLLABORATION_WIRING_ACTIONS.SCOPE_STOP_HELD,
+    eventType: 'worker_collab_scope',
+    decision: 'blocked',
+    reason:
+      '停止结果未核实/在途未结算：Worker scope ' + collaboration.scope.id + ' 保持 active，阻断 ' + held.length + ' 条资源租约的释放与过期接管',
+    metadata: {
+      scopeId: collaboration.scope.id,
+      runId: collaboration.scope.runId,
+      stopDisposition: input.stopDisposition ?? 'unconfirmed',
+      leaseIds: held.map((lease) => lease.id),
+      reason: input.reason
+    }
+  })
+  return held
+}
+
+/** 人工核实停止后的显式对账入口：释放阻断租约并关闭 scope。 */
+export function reconcileStopBlockedExecutorCollaboration(
+  store: AdeStore,
+  input: { scopeId: string; actor: string; reason: string; nowMs?: number }
+): WorkerScope {
+  const actor = input.actor.trim()
+  const reason = input.reason.trim()
+  if (!actor) throw new Error('对账 Worker scope 必须提供 actor')
+  if (!reason) throw new Error('对账 Worker scope 必须提供 reason')
+  const reconciled = reconcileStopBlockedWorkerScope(store, {
+    scopeId: input.scopeId,
+    reason,
+    now: isoAt(input.nowMs ?? Date.now())
+  })
+  // 人工核实停止并完成资源对账后，一并解除该任务的停止阻断标记；任务本身仍需人工决定是否重新派工。
+  const task = store.getTask(reconciled.scope.taskId)
+  const taskBlockCleared = Boolean(
+    task && task.status === 'needs_you' && isUnresolvedStopBlockReason(task.blockedReason)
+  )
+  if (taskBlockCleared && task) {
+    store.updateTask({
+      taskId: task.id,
+      blockedReason: null,
+      actor
+    })
+  }
+  store.recordActivity({
+    projectId: reconciled.scope.projectId,
+    taskId: reconciled.scope.taskId,
+    actor,
+    action: WORKER_COLLABORATION_WIRING_ACTIONS.SCOPE_RECONCILED,
+    eventType: 'worker_collab_scope',
+    decision: 'allowed',
+    reason: '人工对账确认停止并释放 Worker scope ' + reconciled.scope.id + ' 的租约：' + reason,
+    metadata: {
+      scopeId: reconciled.scope.id,
+      runId: reconciled.scope.runId,
+      releasedLeaseIds: reconciled.releasedLeaseIds,
+      blockedLeaseIds: reconciled.blockedLeaseIds,
+      taskBlockCleared,
+      reason
+    }
+  })
+  return reconciled.scope
 }
 
 export interface AcceptedArtifactShareOutcome {
