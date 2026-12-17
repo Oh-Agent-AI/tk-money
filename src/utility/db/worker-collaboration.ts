@@ -571,6 +571,35 @@ export function chargeWorkerScopeBudget(
   })
 }
 
+/**
+ * 预算拒绝后的对账记录：把已经发生、但被 chargeWorkerScopeBudget 整单拒掉的用量
+ * 无条件写进 scope 账本（允许 usage 超过预算上限）。全有或全无的扣账在拒绝时会把
+ * 已发生的真实用量一起丢掉（少记）；这里不再评估预算，只补记事实。调用方仍须把
+ * 拒绝传回执行循环停止后续开销。
+ */
+export function recordWorkerScopeUsage(
+  store: AdeStore,
+  input: { scopeId: string; costUsd?: number; modelCalls?: number; toolActions?: number; wallClockMs?: number; now?: string }
+): WorkerScope {
+  const delta = normalizeCharge({
+    costUsd: input.costUsd,
+    modelCalls: input.modelCalls,
+    toolActions: input.toolActions,
+    wallClockMs: input.wallClockMs
+  })
+  const now = normalizeIso(input.now, 'now')
+  return withTransaction(store, () => {
+    const scope = requireWorkerScope(store, input.scopeId)
+    if (scope.status !== 'active') fail(E.SCOPE_NOT_ACTIVE, 'Worker scope 已关闭: ' + scope.id)
+    const next = emptyUsage()
+    for (const key of USAGE_KEYS) next[key] = scope.usage[key] + delta[key]
+    store.db
+      .prepare('UPDATE collab_worker_scopes SET usage_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(next), now, scope.id)
+    return requireWorkerScope(store, scope.id)
+  })
+}
+
 export function closeWorkerScope(
   store: AdeStore,
   input: { scopeId: string; status?: 'completed' | 'cancelled'; now?: string }

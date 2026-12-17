@@ -32,7 +32,10 @@ import {
   revokeWorkerArtifactShare,
   workerWorkspacePathsOverlap
 } from '../db/worker-collaboration'
-import { beginExecutorWorkerCollaboration } from '../db/worker-collaboration-wiring'
+import {
+  beginExecutorWorkerCollaboration,
+  syncExecutorWorkerCollaborationUsage
+} from '../db/worker-collaboration-wiring'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli, type StructuredCliResult } from '../runtime/cli-runner'
@@ -440,6 +443,30 @@ describe('AA-08-X 资源租约守住真实执行入口', () => {
     expect(result.run.errorMessage).toContain(E.BUDGET_EXHAUSTED)
     expect(result.run.status).toBe('failed')
     expect(store.listTaskArtifacts(task.id)).toEqual([])
+  })
+
+  it('预算拒绝时先补记已发生的实际用量，再把拒绝抛回执行循环', () => {
+    const task = createLinkedTask('预算对账任务', { execution: workspaceExecution(1, 2) })
+    const run = store.createAgentRun({
+      taskId: task.id, projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', status: 'running'
+    })
+    const started = beginExecutorWorkerCollaboration(store, {
+      task, run, workspaceDir: join(tempDir, 'budget-reconcile-scope')
+    })
+    expect(started.kind).toBe('started')
+    if (started.kind !== 'started') return
+    const collaboration = started.collaboration
+
+    // 预算 maxModelCalls=1 / maxToolActions=2：第一笔在额度内；第二笔实际用量超出预算。
+    syncExecutorWorkerCollaborationUsage(store, collaboration, { modelCalls: 1, toolActions: 1, wallClockMs: 5 }, Date.now())
+    expect(() =>
+      syncExecutorWorkerCollaborationUsage(store, collaboration, { modelCalls: 2, toolActions: 3, wallClockMs: 15 }, Date.now())
+    ).toThrow(/超出 Worker scope 预算/)
+
+    // 拒绝后账本保留已发生的真实用量（允许越过上限），不再少记。
+    const scope = listWorkerScopes(store, { taskId: task.id })[0]!
+    expect(scope.usage).toMatchObject({ modelCalls: 2, toolActions: 3, wallClockMs: 15 })
+    expect(scope.status).toBe('active')
   })
 
   it('执行中冻结的输入版本漂移时拒绝提交产物', async () => {

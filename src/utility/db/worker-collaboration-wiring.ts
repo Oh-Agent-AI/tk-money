@@ -40,6 +40,7 @@ import {
   getWorkerResourceLease,
   getWorkerScope,
   listWorkerScopes,
+  recordWorkerScopeUsage,
   renewWorkerResourceLease,
   shareWorkerArtifact
 } from './worker-collaboration'
@@ -322,6 +323,24 @@ export function syncExecutorWorkerCollaborationUsage(
     now: isoAt(nowMs)
   })
   if (!result.ok) {
+    // 预算拒绝：先把已经发生、但被整单拒掉的用量补记进账本（允许越过上限，避免少记），
+    // 再把拒绝抛回执行循环——后续模型调用 / 工具动作 / 交付登记都不会再发生。
+    try {
+      const reconciled = recordWorkerScopeUsage(store, {
+        scopeId: collaboration.scope.id,
+        ...delta,
+        now: isoAt(nowMs)
+      })
+      collaboration.scope = reconciled
+      collaboration.chargedUsage = {
+        costUsd: collaboration.chargedUsage.costUsd + (delta.costUsd ?? 0),
+        modelCalls: collaboration.chargedUsage.modelCalls + (delta.modelCalls ?? 0),
+        toolActions: collaboration.chargedUsage.toolActions + (delta.toolActions ?? 0),
+        wallClockMs: collaboration.chargedUsage.wallClockMs + (delta.wallClockMs ?? 0)
+      }
+    } catch {
+      // 对账补记失败不能掩盖拒绝原因
+    }
     store.recordActivity({
       projectId: collaboration.scope.projectId,
       taskId: collaboration.scope.taskId,
@@ -329,8 +348,8 @@ export function syncExecutorWorkerCollaborationUsage(
       action: WORKER_COLLABORATION_WIRING_ACTIONS.BUDGET_DENIED,
       eventType: 'worker_collab_budget',
       decision: 'blocked',
-      reason: 'Worker scope 预算记账被拒：' + result.limit + ' 已用 ' + result.used + '，请求 ' + result.requested,
-      metadata: { scopeId: collaboration.scope.id, limit: result.limit, limitValue: result.limitValue, usage, recorded: result.scope.usage }
+      reason: 'Worker scope 预算记账被拒：' + result.limit + ' 已用 ' + result.used + '，请求 ' + result.requested + '；已发生用量已补记，拒绝继续执行',
+      metadata: { scopeId: collaboration.scope.id, limit: result.limit, limitValue: result.limitValue, usage, requested: delta, recorded: collaboration.scope.usage }
     })
     throw new Error(`${result.code}：${result.limit} 超出 Worker scope 预算`)
   }

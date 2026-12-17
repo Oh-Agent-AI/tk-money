@@ -49,6 +49,7 @@ import {
   markWorkerMessageRead,
   readWorkerScopedFile,
   readWorkerSharedArtifact,
+  recordWorkerScopeUsage,
   releaseWorkerResourceLease,
   renewWorkerResourceLease,
   revokeWorkerArtifactShare,
@@ -336,6 +337,31 @@ describe('AA-08 Worker 独立 scope、输入版本与隔离目录', () => {
 
     closeWorkerScope(store, { scopeId: a.id })
     expect(expectWorkerError(() => chargeWorkerScopeBudget(store, { scopeId: a.id, modelCalls: 1 })).code).toBe(
+      E.SCOPE_NOT_ACTIVE
+    )
+  })
+
+  it('预算拒绝后 recordWorkerScopeUsage 补记已发生用量：允许超过上限，后续扣账仍被拒', () => {
+    const a = makeScope(taskA, 'worker-a', { budget: { maxModelCalls: 2, maxCostUsd: null, maxToolActions: 3, maxWallClockMs: null } })
+
+    expect(chargeWorkerScopeBudget(store, { scopeId: a.id, modelCalls: 2 }).ok).toBe(true)
+
+    // 已发生但被整单拒掉的用量：拒绝时一起丢弃会让账本少记，补记后允许 usage 越过上限。
+    const reconciled = recordWorkerScopeUsage(store, {
+      scopeId: a.id, modelCalls: 1, toolActions: 4, costUsd: 0.2, now: '2026-12-17T01:05:00.000Z'
+    })
+    expect(reconciled.usage).toMatchObject({ modelCalls: 3, toolActions: 4, costUsd: 0.2 })
+
+    const further = chargeWorkerScopeBudget(store, { scopeId: a.id, modelCalls: 1 })
+    expect(further.ok).toBe(false)
+    if (!further.ok) {
+      expect(further.code).toBe(E.BUDGET_EXHAUSTED)
+      expect(further.limit).toBe('modelCalls')
+      expect(further.used).toBe(3)
+    }
+
+    closeWorkerScope(store, { scopeId: a.id })
+    expect(expectWorkerError(() => recordWorkerScopeUsage(store, { scopeId: a.id, modelCalls: 1 })).code).toBe(
       E.SCOPE_NOT_ACTIVE
     )
   })
