@@ -8,6 +8,7 @@
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import type { AgentSession, GuardrailCheckInput, ToolSpec } from '../../shared/contracts'
 import {
+  ADE_MCP_ACTIONS,
   decideExecutionAuthorization,
   executionAuthorizationGrantState,
   interactiveSessionBinding,
@@ -58,6 +59,10 @@ function compileWorkspaceRules(authorization: WorkspaceTaskAuthorization): Execu
   const rules: ExecutionGrantRule[] = []
   if (operations.has('agent_read_input') || operations.has('agent_read_delivery')) {
     rules.push({ action: 'file.read', decision: 'allow', workspaceScoped: true })
+    // REL-04: ADE MCP read tools follow the same task-scoped read coverage.
+    rules.push({ action: ADE_MCP_ACTIONS.workOrderRead, decision: 'allow' })
+    rules.push({ action: ADE_MCP_ACTIONS.artifactRead, decision: 'allow' })
+    rules.push({ action: ADE_MCP_ACTIONS.artifactReadContent, decision: 'allow', workspaceScoped: true })
   }
   if (operations.has('agent_write_delivery')) {
     rules.push({
@@ -66,6 +71,9 @@ function compileWorkspaceRules(authorization: WorkspaceTaskAuthorization): Execu
       workspaceScoped: true,
       requiresVerifiedCapability: 'tools.workspace'
     })
+    // REL-04: host-mediated deliverable/evidence submission (host computes hash
+    // and path containment; it does not write files itself).
+    rules.push({ action: ADE_MCP_ACTIONS.deliverySubmit, decision: 'allow', workspaceScoped: true })
   }
   // Shell/network are not part of the HC-06 workspace contract operations.
   rules.push({ action: 'shell.command', decision: 'needs_approval' })

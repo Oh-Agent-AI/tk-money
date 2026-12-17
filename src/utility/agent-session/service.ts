@@ -29,9 +29,13 @@ import {
 import {
   createSessionDriver,
   isSessionDriverRuntime,
+  sessionDriverSupportsAdeMcp,
   SESSION_DRIVER_RUNTIMES,
+  withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
+import type { AcpMcpServer } from '../runtime/dsh-acp-client'
+import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AgentDriverEvent, AgentDriverStage, DshPermissionRequest } from './driver-events'
 import { resolveAgentCapability } from '../../shared/agent-capabilities'
 import {
@@ -88,6 +92,13 @@ export interface AgentSessionServiceOptions {
   createCliSession?: (options: CliResumeSessionOptions) => CliResumeSession
   /** 时间来源：合并落库与 status 时间戳用；测试可注入虚拟时钟 */
   now?: () => number
+  /**
+   * REL-04: 宿主生成并注入经授权的 ADE MCP 配置；显式 false 回退旧行为。
+   * 移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归（责任人：发布负责人）。
+   */
+  mcpEnabled?: boolean
+  /** 宿主签发的 ADE MCP 短期凭据 TTL（默认 30 分钟；测试可注入更短值） */
+  mcpTokenTtlMs?: number
 }
 
 export interface AgentSendOptions {
@@ -291,6 +302,10 @@ export class AgentSessionService {
   private readonly capabilityPassports = new Map<string, AgentCapabilitySnapshot | null>()
   /** REL-03: sessionId → 本次驱动进程实际绑定的宿主工作目录 */
   private readonly sessionWorkspaces = new Map<string, string>()
+  /** REL-04: 是否向支持 MCP 的驱动注入宿主生成的 ADE MCP 配置 */
+  private readonly mcpEnabled: boolean
+  /** REL-04: 宿主自有的 ADE MCP 回环端点、每会话短期凭据与工具执行 */
+  private readonly adeMcp: AdeMcpHost
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -304,6 +319,24 @@ export class AgentSessionService {
     )
     this.now = options.now ?? Date.now
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
+    this.mcpEnabled = options.mcpEnabled ?? true
+    this.adeMcp = new AdeMcpHost({
+      store,
+      now: this.now,
+      ...(options.mcpTokenTtlMs !== undefined ? { tokenTtlMs: options.mcpTokenTtlMs } : {}),
+      getSessionState: (sessionId) => {
+        const session = this.store.getAgentSession(sessionId) ?? this.sessionsById.get(sessionId) ?? null
+        if (!session) return null
+        const active = this.turns.get(sessionId) ?? null
+        return {
+          session,
+          activeTurn: active ? { runId: active.runId, aborted: active.controller.signal.aborted } : null,
+          capabilityPassport: this.capabilityPassports.get(sessionId) ?? null,
+          workspaceRoot: this.sessionWorkspaces.get(sessionId) ?? session.workDir ?? null,
+          stopBlocked: this.stopBlockedSessions.has(sessionId)
+        }
+      }
+    })
     // 进程不会跨应用重启存活：上次留下的 active 记录没有进程对应，启动时统一关掉
     this.store.closeActiveAgentSessions()
     this.sweepOrphanSessionDirs()
@@ -1447,6 +1480,7 @@ export class AgentSessionService {
     this.models.delete(sessionId)
     this.capabilityPassports.delete(sessionId)
     this.sessionWorkspaces.delete(sessionId)
+    this.adeMcp.revokeSession(sessionId)
     this.sessionsById.delete(sessionId)
     this.pendingGuide.delete(sessionId)
     this.pendingExcerpt.delete(sessionId)
@@ -1474,6 +1508,8 @@ export class AgentSessionService {
   ): Promise<AgentStopResult> {
     const timeoutMs = options.timeoutMs ?? 5_000
     this.denyPendingPermissions(sessionId)
+    // 关闭一开始就撤销 MCP 凭据：即使原生关闭未确认，旧凭据也不能继续访问
+    this.adeMcp.revokeSession(sessionId)
     const handle = this.manager.get(sessionId)
     const record = this.store.getAgentSession(sessionId)
     if (!handle) {
@@ -1609,6 +1645,8 @@ export class AgentSessionService {
       }
     }
     this.denyPendingPermissions(sessionId)
+    // Stop Run 请求一发出就撤销该会话的 MCP 凭据，不等停止确认
+    this.adeMcp.revokeSession(sessionId)
     const handle = this.manager.get(sessionId)
     const capabilities = handle
       ? this.resolveStopCapabilities(handle, this.capabilityPassports.get(sessionId) ?? handle.capabilityPassport ?? null)
@@ -1696,11 +1734,13 @@ export class AgentSessionService {
   }
 
   closeAll(): void {
+    this.adeMcp.close()
     this.manager.closeAll()
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
     await this.manager.closeAllAndWait(timeoutMs)
+    this.adeMcp.close()
   }
 
   /**
@@ -1768,16 +1808,31 @@ export class AgentSessionService {
 
       let session: AgentSessionHandle
       if (isSessionDriverRuntime(current.runtimeId)) {
-        // 常驻驱动：dsh/mcode 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
-        const driverOptions: SessionDriverOptions = {
-          workDir,
-          modelOverride,
-          effort,
-          resumeSessionId: current.nativeSessionId,
-          logPath,
-          onEvent,
-          onPermission
+        // REL-04: 宿主为支持 MCP 的 ACP 驱动（new/resume 同一路径）签发当前会话的短期配置；
+        // 旧凭据在同会话重签时立即失效，调用方/模型提供的 mcpServers 一律丢弃。
+        let hostMcpServers: AcpMcpServer[] | undefined
+        if (this.mcpEnabled && sessionDriverSupportsAdeMcp(current.runtimeId)) {
+          try {
+            hostMcpServers = [await this.adeMcp.issueSessionConfig(current.id)]
+          } catch (error) {
+            this.store.updateAgentSession(current.id, { status: 'failed' })
+            throw error
+          }
         }
+        // 常驻驱动：dsh/mcode 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
+        const driverOptions: SessionDriverOptions = withHostMcpServers(
+          current.runtimeId,
+          {
+            workDir,
+            modelOverride,
+            effort,
+            resumeSessionId: current.nativeSessionId,
+            logPath,
+            onEvent,
+            onPermission
+          },
+          hostMcpServers
+        ) as SessionDriverOptions
         session = this.options.createSession
           ? this.options.createSession(driverOptions)
           : createSessionDriver(current.runtimeId, driverOptions)
@@ -1839,6 +1894,7 @@ export class AgentSessionService {
         return session
       } catch (error) {
         this.capabilityPassports.delete(current.id)
+        this.adeMcp.revokeSession(current.id)
         this.recordEvent(current.id, 'error', {
           message: error instanceof Error ? error.message : String(error)
         })

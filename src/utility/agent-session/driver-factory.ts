@@ -17,6 +17,33 @@ export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionD
 
 export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionOptions
 
+/**
+ * REL-04: only the ACP drivers (DSH / MiniMax Code) accept host-issued MCP
+ * server declarations. Codex app-server and the zcode resume adapter stay on
+ * their existing no-MCP behavior and are recorded as unsupported in the
+ * support matrix.
+ */
+export function sessionDriverSupportsAdeMcp(runtimeId: string): boolean {
+  return runtimeId === 'cli_dsh' || runtimeId === 'cli_mcode'
+}
+
+/**
+ * Host-owned MCP config gate: strip any caller-supplied mcpServers and only
+ * attach the host-issued declaration for supported runtimes. Models never
+ * configure arbitrary MCP commands/URLs.
+ */
+export function withHostMcpServers<T extends object>(
+  runtimeId: string,
+  options: T,
+  mcpServers: readonly import('../runtime/dsh-acp-client').AcpMcpServer[] | undefined
+): T {
+  const { mcpServers: _discarded, ...rest } = options as T & { mcpServers?: unknown }
+  if (!mcpServers || mcpServers.length === 0 || !sessionDriverSupportsAdeMcp(runtimeId)) {
+    return rest as T
+  }
+  return { ...(rest as T), mcpServers: [...mcpServers] }
+}
+
 export function createSessionDriver(
   runtimeId: SessionDriverRuntime,
   options: SessionDriverOptions

@@ -96,7 +96,19 @@ export interface DriverPermissionActionBinding {
   protocolKind?: string
 }
 
-export type ExecutionActionKind = 'workspace_tool' | 'driver_permission' | 'legacy_tool'
+/**
+ * REL-04: host-bound action ids for the minimal ADE MCP tools. Rules are
+ * compiled into the same host grant as driver permissions / workspace tools;
+ * MCP tool calls go through decideExecutionAuthorization like every other path.
+ */
+export const ADE_MCP_ACTIONS = {
+  workOrderRead: 'mcp.ade.work_order.read',
+  artifactRead: 'mcp.ade.artifact.read',
+  artifactReadContent: 'mcp.ade.artifact.read_content',
+  deliverySubmit: 'mcp.ade.delivery.submit'
+} as const
+
+export type ExecutionActionKind = 'workspace_tool' | 'driver_permission' | 'legacy_tool' | 'mcp_tool'
 
 export interface ExecutionActionRequest {
   kind: ExecutionActionKind
@@ -629,6 +641,13 @@ export function createInteractiveSessionGrant(input: {
       { action: 'permission.request', decision: 'needs_approval' },
       { action: 'user.input', decision: 'needs_approval' },
       { action: 'mcp.elicitation', decision: 'needs_approval' },
+      // REL-04: minimal ADE MCP tools. Reads are project/session scoped by the
+      // host-bound context; content reads and delivery submissions stay inside
+      // the host workspace root.
+      { action: ADE_MCP_ACTIONS.workOrderRead, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.artifactRead, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.artifactReadContent, decision: 'allow', workspaceScoped: true },
+      { action: ADE_MCP_ACTIONS.deliverySubmit, decision: 'allow', workspaceScoped: true },
       { action: 'unknown', decision: 'needs_approval' }
     ]
   }

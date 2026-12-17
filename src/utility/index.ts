@@ -248,7 +248,12 @@ export function createUtilityRuntime(options?: {
   let skills = safeLoadSkills(skillsDir)
   const guardrails = new GuardrailEngine(store, getToolSpec)
   // 会话服务要先于 Bot 建立：主 Agent 的运行时有常驻驱动时，Bot 的两次模型调用走它（设计 §4.5）
-  const agentSessions = new AgentSessionService(store, { dataDir })
+  // REL-04: 宿主生成并注入 ADE MCP 配置；ADE_DISABLE_ADE_MCP=1 为显式回退开关
+  // （移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归；责任人：发布负责人）。
+  const agentSessions = new AgentSessionService(store, {
+    dataDir,
+    mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1'
+  })
   if (options?.onAgentSessionEvent) {
     agentSessions.onEvent(options.onAgentSessionEvent)
   }
