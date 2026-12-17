@@ -16,6 +16,7 @@ import {
   MAX_TOOL_ACTIONS,
   MAX_VIDEO_ASSEMBLY_INPUTS,
   MIN_MAX_TOOL_TURNS,
+  NATIVE_SESSION_RUNTIME_IDS,
   OUTPUT_KEY_MAX_LENGTH,
   OUTPUT_KINDS,
   RUNTIME_PROVIDER_IDS,
@@ -63,6 +64,7 @@ export { EXECUTOR_IDS }
 const EXECUTOR_ID_SET: ReadonlySet<string> = new Set(EXECUTOR_IDS)
 const RUNTIME_ID_SET: ReadonlySet<string> = new Set(RUNTIME_PROVIDER_IDS)
 const OUTPUT_KIND_SET: ReadonlySet<string> = new Set(OUTPUT_KINDS)
+const NATIVE_SESSION_RUNTIME_SET: ReadonlySet<string> = new Set(NATIVE_SESSION_RUNTIME_IDS)
 
 export const VIDEO_ASSEMBLY_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set(['raw_footage', 'generated_video'])
 
@@ -468,7 +470,12 @@ export function parseTaskExecution(
     return { error: '执行契约指定了未知的 Runtime' }
   }
   const runtimeMode = record.runtimeMode
-  if (runtimeMode !== undefined && runtimeMode !== 'inference' && runtimeMode !== 'workspace') {
+  if (
+    runtimeMode !== undefined &&
+    runtimeMode !== 'inference' &&
+    runtimeMode !== 'workspace' &&
+    runtimeMode !== 'native_session'
+  ) {
     return { error: '执行契约指定了未知的 Runtime 模式' }
   }
   const workspaceLimits: WorkspaceExecutionLimits = {}
@@ -682,6 +689,10 @@ export function classifyExecution(input: {
       (execution.mode !== 'agent' || execution.executorId !== 'generic_agent')) {
     return { kind: 'blocked', execution, reason: '受控工作区模式仅由通用 Agent 执行器使用。' }
   }
+  if (execution.runtimeMode === 'native_session' &&
+      (execution.mode !== 'agent' || execution.executorId !== 'generic_agent')) {
+    return { kind: 'blocked', execution, reason: '原生 Session 模式仅由通用 Agent 执行器使用。' }
+  }
   if (execution.browserResearch) {
     if (execution.executorId !== 'generic_agent') {
       return { kind: 'blocked', execution, reason: '浏览器只读研究工具只由通用 Agent 执行器提供。' }
@@ -775,6 +786,12 @@ export function executionRuntimeGapReason(
   if (dispatch.execution.runtimeMode === 'workspace') {
     const workspaceGap = workspaceRuntimeGapReason(runtimeId, options)
     if (workspaceGap) return workspaceGap
+  }
+  if (
+    dispatch.execution.runtimeMode === 'native_session' &&
+    !NATIVE_SESSION_RUNTIME_SET.has(runtimeId)
+  ) {
+    return `Runtime ${runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）；请绑定支持会话的 Runtime 或重新规划。`
   }
   if (dispatch.executorId !== 'generic_agent' || isUsableAgentRuntime(runtimeId)) return null
   return `角色 ${task.agentRole} 当前绑定 ${runtimeId}，没有可用的 Agent。通用文本执行不会开始，也不会改走视频复刻或带货。`

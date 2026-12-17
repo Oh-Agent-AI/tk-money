@@ -28,8 +28,10 @@ import type { RunCheckpoint, RunCheckpointBudget, RunCheckpointLease } from '../
 import { RunCheckpointLeaseFenceError } from '../db/run-checkpoints'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { computeFileSha256 } from '../media/ffprobe-ffmpeg'
-import { runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
+import { extractJsonValue, runStructuredCli, type BrainCliRuntimeId } from '../runtime/cli-runner'
 import { createAbortError } from '../runtime/run-controller'
+import type { AgentSessionService } from '../agent-session/service'
+import { NATIVE_SESSION_RUNTIME_IDS } from '../../shared/execution-contract'
 import { parseStructuredDelivery, structuredDeliveryToCsv } from '../acceptance/structured-data'
 import { buildTextContentPackage } from '../acceptance/content-package'
 import {
@@ -394,6 +396,12 @@ export interface GenericAgentCollaborationGuard {
   onUsage?: (usage: Pick<WorkerWorkspaceAttemptUsage, 'modelCalls' | 'toolActions' | 'wallClockMs'>) => void
 }
 
+/** 原生 Session 执行只需要的最小 AgentSessionService 面；TaskExecutor 测试可注入 fake。 */
+export type NativeAgentSessionPort = Pick<
+  AgentSessionService,
+  'openForRun' | 'send' | 'cancelRun'
+>
+
 export async function executeGenericAgentTask(ctx: {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -412,6 +420,8 @@ export async function executeGenericAgentTask(ctx: {
   checkpointResume?: GenericAgentCheckpointResumeExecution
   /** AA-08-X：真实执行入口领取的 Worker scope / 资源租约守卫（未接线时为 undefined）。 */
   collaborationGuard?: GenericAgentCollaborationGuard
+  /** runtimeMode=native_session 时由 TaskExecutor 注入的统一 Agent Session 服务 */
+  agentSessions?: NativeAgentSessionPort
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, execution, run, binding, runWorkDir, logPath, signal, cliRunner, skills } =
     ctx
@@ -423,6 +433,17 @@ export async function executeGenericAgentTask(ctx: {
   }
   const contractError = genericExecutionContractError(execution as ExecutionWithWorkspaceLimits)
   if (contractError) throw new Error(`执行契约无效：${contractError}`)
+  const nativeSession = execution.runtimeMode === 'native_session'
+  if (nativeSession) {
+    if (!ctx.agentSessions) {
+      throw new Error('原生 Session 执行需要 AgentSessionService（当前入口未提供），不会改走一次性 CLI')
+    }
+    if (!(NATIVE_SESSION_RUNTIME_IDS as readonly string[]).includes(binding.runtimeId)) {
+      throw new Error(
+        `Runtime ${binding.runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）`
+      )
+    }
+  }
 
   const decision = guardrails.check({
     projectId: task.projectId,
@@ -716,7 +737,68 @@ export async function executeGenericAgentTask(ctx: {
     })
     try {
       ctx.collaborationGuard?.beforeStep()
-      if (multi) {
+      if (nativeSession) {
+        const sessions = ctx.agentSessions!
+        const session = await sessions.openForRun({
+          runId: run.id,
+          modelOverride: request.modelOverride,
+          effort: request.effort,
+          inputVersion,
+          configurationFingerprint: workerCheckpointConfigFingerprint(binding, execution),
+          workDir: runWorkDir
+        })
+        if (signal.aborted) {
+          throw createAbortError('Native agent session run cancelled before send')
+        }
+        appendLog(
+          logPath,
+          `[native-session] session=${session.id} purpose=${session.purpose} runtime=${binding.runtimeId} native=${session.nativeSessionId || 'pending'}`
+        )
+        const onAbort = (): void => {
+          sessions.cancelRun(run.id)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        let sendResult: Awaited<ReturnType<NativeAgentSessionPort['send']>>
+        try {
+          sendResult = await sessions.send(session.id, request.prompt, {
+            timeoutMs: request.timeoutMs,
+            outputSchema: multi
+              ? GENERIC_MULTI_DELIVERY_JSON_SCHEMA
+              : GENERIC_DELIVERY_JSON_SCHEMA
+          })
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
+        if (signal.aborted || sendResult.stopReason === 'cancelled') {
+          throw createAbortError('Native agent session run cancelled')
+        }
+        appendLog(
+          logPath,
+          `[native-session] turn-end session=${session.id} stop=${sendResult.stopReason} chars=${sendResult.text.length}`
+        )
+        const data = extractJsonValue(sendResult.text)
+        if (multi) {
+          const parsed = GenericMultiDeliverySchema.parse(data)
+          summary = parsed.summary
+          modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
+          deliveries = verifyDeliveries(outputs, parsed.deliveries)
+        } else {
+          const parsed = GenericDeliverySchema.safeParse(data)
+          const body = parsed.success ? parsed.data.body.trim() : ''
+          if (!parsed.success || !body) {
+            throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
+          }
+          for (const output of parsed.data.outputs ?? []) {
+            const claimed = output.path?.trim()
+            if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
+              throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
+            }
+          }
+          summary = parsed.data.summary.trim()
+          modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
+          deliveries = [{ ...firstOutput, body }]
+        }
+      } else if (multi) {
         const result = await cliRunner({
           ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
         })

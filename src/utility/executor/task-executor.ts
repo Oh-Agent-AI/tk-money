@@ -29,8 +29,10 @@ import {
   inspectGenericAgentCheckpointResumeState,
   type GenericAgentCheckpointFacts,
   type GenericAgentCollaborationGuard,
-  type GenericAgentCheckpointResumeExecution
+  type GenericAgentCheckpointResumeExecution,
+  type NativeAgentSessionPort
 } from './generic-agent'
+export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
@@ -103,6 +105,8 @@ export interface RunTaskExecutorOptions {
   attemptBudget?: WorkerCheckpointAttemptBudgetInput
   /** AA-08-X：真实执行入口的 Worker scope / 资源租约接线。缺省使用默认 TTL 与系统时钟。 */
   collaboration?: RunTaskExecutorCollaborationOptions
+  /** runtimeMode=native_session 的根会话入口；不提供时该模式在创建 Run 前拒绝，不会退回一次性 CLI */
+  agentSessions?: NativeAgentSessionPort
 }
 
 export interface RunTaskExecutorCollaborationOptions {
@@ -701,6 +705,22 @@ export async function runTaskExecutor(
     })
     throw new Error(runtimeGap)
   }
+  if (
+    dispatch.kind === 'run' &&
+    dispatch.execution.runtimeMode === 'native_session' &&
+    !options.agentSessions
+  ) {
+    const reason =
+      '原生 Session 执行需要 AgentSessionService（当前执行入口未提供），不能开始，也不会退回一次性 CLI'
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: task.agentRole,
+      reason,
+      summary: reason
+    })
+    throw new Error(reason)
+  }
 
   const executorId = dispatch.executorId
 
@@ -1033,7 +1053,8 @@ export async function runTaskExecutor(
         pauseForGuardrail: (decision) => pauseTaskForGuardrail({ store, task, run, decision }),
         ...(attemptLimits ? { attemptLimits } : {}),
         ...(checkpointResume ? { checkpointResume } : {}),
-        ...(collaborationGuard ? { collaborationGuard } : {})
+        ...(collaborationGuard ? { collaborationGuard } : {}),
+        ...(options.agentSessions ? { agentSessions: options.agentSessions } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({

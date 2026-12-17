@@ -2,7 +2,8 @@
 
 - 日期：2026-12-17
 - 对应：`SPEC V0.1` EQ-09、§4.2；DSH RFC §4.2 的“宿主 Task/Run → Session 显式归属”
-- 状态：**数据/服务基础已落地；TaskExecutor 原生分派与统一执行入口尚未接入**
+- 状态：**数据/服务归属 + `TaskExecutor` 的 `runtimeMode=native_session` 最小原生委派已落地**；
+  通用 Agent Execution Port、统一 Grant/Permission、预算/WorkerScope 仍未接入
 - 数据库：`SCHEMA_VERSION = 37`（迁移 `agent_session_run_links_v37`）
 
 ## 1. 解决的问题
@@ -54,10 +55,32 @@
 - 关闭、取消、恢复、删除、空闲回收等生命周期函数对两类会话共用同一套实现；
   关闭会话仍不改变已登记的产物或验收。
 
+### 3.3 `TaskExecutor` 的最小原生委派（`runtimeMode=native_session`）
+
+- `runtimeMode=native_session` 是**仅宿主可写入**的模式：不在模型可见的 `RUNTIME_MODES` / 生成 Schema
+  与提示词枚举里（planner 不能提议、UI 也没有入口），`parseProposedExecution` 会拒绝它；
+  `parseTaskExecution`（已落库任务契约）可读。`native_session` 只允许 `mode=agent` + `executorId=generic_agent`。
+- 只有绑定了常驻会话 Runtime（`NATIVE_SESSION_RUNTIME_IDS = cli_dsh / cli_mcode / cli_codex / cli_zcode`）
+  才能通过 `executionRuntimeGapReason`；其他 Runtime 在执行前得到明确 gap，不会退回一次性 CLI。
+- `runTaskExecutor` 必须由调用入口显式传入 `agentSessions`（`openForRun/send/cancelRun`）：
+  真实入口（utility RPC、Bot workflow、Review 退回重试）已接线；没有提供时在创建 Run 前拒绝并
+  把任务置为 `needs_you`，不会走一次性 CLI 或写假成功 Run。
+- 通用执行器的 native 分支：`AgentSessionService.openForRun({ runId, modelOverride, effort, inputVersion,
+  configurationFingerprint: workerCheckpointConfigFingerprint(binding, execution), workDir: runWorkDir })`
+  → `send(sessionId, prompt, { timeoutMs, outputSchema })`（仍然要求模型返回既有 `GenericDeliverySchema`
+  JSON 交付，宿主沿用原有 `verifyDeliveries` / 文件落盘 / 哈希 / Artifact 登记 / 任务转 `review` 流程）；
+  模型来自 send 结果的 `modelUsed`。
+- 取消：TaskExecutor 的 `AbortSignal` abort（如 `cancelTaskRun`）会监听并调用 `agentSessions.cancelRun(run.id)`
+  取消当前根回合；`stopReason=cancelled` 或 abort 都按取消抛出，TaskExecutor 走已有 `cancelled` Run /
+  task 回退 `todo` 路径。只停根回合，不宣称停止 DSH 后代。
+- 原生路径的结果不直接等于验收：任务只进入 `review`，后续仍由现有 Work Order/验收规则决定。
+
 ## 4. 本切片明确不做
 
-- **没有**让 `TaskExecutor` 走 `openForRun` 或新增原生 Session 执行路径（统一执行入口 / DSH-03 尚待下一
-  切片）；因此生产任务目前还不会自动产生 Run↔Session 链接，也没有改动 `runTaskExecutor` 的行为。
+- **没有**新增独立的 Agent Execution Port 或重写 TaskExecutor：原生分支仍挂在现有
+  `generic_agent` 执行器内部，其余结构化/视频路径不变。
+- `native_session` 不是 planner 可选、也没有经过能力护照/隔离验证，不能视为生产可用的原生蜂群路径；
+  DSH `session/cancel` 不停止后代、DSH 全树 usage 未知等 blocker 原样保留。
 - **没有**校验业务授权、预算、Grant/Lease、输入文件内容或“上次已执行动作”；快照仅覆盖
   `inputVersion` / `configurationFingerprint` / `workDir` 三项宿主文本。
 - 没有自动在 Run 结束时关闭/解除链接；链接是审计归属，会话历史保留。
@@ -74,4 +97,12 @@
   - `cancelRun` 经链接取消当前根回合，会话保持 active。
 - 新增 [db-migration-v37.test.ts](../src/utility/__tests__/db-migration-v37.test.ts)（2 用例）：
   v36→v37 备份、`purpose` 回填 interactive、链接表/索引/外键、CHECK、旧数据保留、重跑幂等、失败回滚。
-- 相关测试（21 个文件）与 `pnpm run typecheck` 结果见交付报告；迁移/版本断言已更新为 37。
+- 新增 [native-session-executor.test.ts](../src/utility/__tests__/native-session-executor.test.ts)（5 用例）：
+  - `native_session` 只接受宿主存储契约、模型提议解析拒绝（`runtimeMode`）；
+  - 通用任务经 `openForRun/send` 完成，run ↔ task_run 会话链接/快照可查询，交付仍通过原 JSON
+    交付校验与 Artifact 登记，未调用一次性 `cliRunner`；
+  - `cancelTaskRun` 中止 TaskExecutor 的 Run 并经链接取消根回合，Run 为 `cancelled`、任务回 `todo`、
+    会话保持 active；
+  - 缺 `agentSessions` 时创建 Run 前拒绝（任务 `needs_you`，无 Run、无 CLI 回退）；
+  - 不支持常驻会话的 Runtime（如 `cli_agy`）在创建 Run 前被 gap 拒绝。
+- 相关测试与 `pnpm run typecheck`、全量回归结果见交付报告；迁移/版本断言已更新为 37。
