@@ -30,10 +30,10 @@ import {
   createSessionDriver,
   isSessionDriverRuntime,
   sessionDriverSupportsAdeMcp,
-  SESSION_DRIVER_RUNTIMES,
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
+import { AGENT_SESSION_RUNTIMES } from '../../shared/runtime-descriptors'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AgentDriverEvent, AgentDriverStage, DshPermissionRequest } from './driver-events'
@@ -79,8 +79,11 @@ export type AgentSessionEventListener = (record: AgentSessionEventRecord) => voi
 /** 阶段变化（已提交、思考中、输出中）的订阅者；这类记录不落库 */
 export type AgentSessionStatusListener = (record: AgentSessionStatusRecord) => void
 
-/** 支持常驻 Agent 会话的运行时：dsh/mcode/codex 走常驻驱动（mcode 已归 ACP），zcode 走 resume 适配器 */
-export const AGENT_SESSION_RUNTIMES = [...SESSION_DRIVER_RUNTIMES, 'cli_zcode'] as const
+/**
+ * 支持 Agent 会话的运行时由共享描述表派生（CLEANUP-02）：
+ * dsh/mcode/codex 是常驻驱动（mcode 归 ACP），zcode 是可续接 CLI。
+ */
+export { AGENT_SESSION_RUNTIMES }
 
 export interface AgentSessionServiceOptions {
   dataDir: string
@@ -648,7 +651,7 @@ export class AgentSessionService {
         runtimeId: run.runtimeId,
         modelOverride: input.modelOverride ?? null,
         effort: input.effort ?? null,
-        // 用途是 task_run（不是聊天界面）；列表、open() 复用与交互式权限路径都按 purpose 隔离
+        // 用途是 task_run（不是聊天界面）；仅用于列表/归属与 open() 复用隔离（CLEANUP-01：权限路径不再按 purpose 分叉）
         surface: 'panel',
         purpose: 'task_run'
       })

@@ -45,6 +45,7 @@ import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { dshAcpSessionCapabilitySnapshot } from '../runtime/dsh-acp-client'
 import { getToolSpec } from '../tools/tool-registry'
+import { seedVerifiedSessionObservation } from './helpers/session-adapter-observation-fixtures'
 
 interface FakeBehavior {
   prompt?: (context: {
@@ -175,6 +176,8 @@ function setup(behavior: FakeBehavior = {}): Env {
   tempDirs.push(dir)
   const dbPath = join(dir, 'ade.sqlite')
   const store = new AdeStore(dbPath)
+  // REL-06：原生会话准入消费宿主验证记录（未验证默认不放行），夹具通过宿主 API 登记核验。
+  seedVerifiedSessionObservation(store)
   const guardrails = new GuardrailEngine(store, getToolSpec)
   const drivers: FakeDriverSession[] = []
   const service = new AgentSessionService(store, {

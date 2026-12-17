@@ -1,0 +1,116 @@
+/**
+ * CLEANUP-02: single static source of truth for Runtime connection topology.
+ *
+ * Pure and serializable on purpose: planner, renderer and utility code all
+ * import it without pulling in Node/Electron driver implementations. The table
+ * only answers "how can this Runtime be attached and which driver protocol
+ * carries it" — never "is it verified / allowed". Capability states come from
+ * the driver declaration plus host-owned HC-16 verification records
+ * (src/shared/agent-capabilities.ts); admission/authorization stays in the
+ * execution and guardrail layers.
+ *
+ * Persisted runtime_id and native_session_id values are unchanged: every key
+ * below is the existing canonical Runtime id string.
+ */
+
+export type RuntimeSessionAttachment = 'persistent' | 'resumable_cli' | 'none'
+
+export type RuntimeDriverKind =
+  | 'acp'
+  | 'codex_app_server'
+  | 'resume_cli'
+  | 'structured_cli'
+  | 'builtin'
+
+export interface RuntimeDescriptor {
+  /** persistent = resident process; resumable_cli = one process per message with CLI resume; none = no Agent session. */
+  readonly sessionAttachment: RuntimeSessionAttachment
+  /** Which host driver protocol carries an Agent session for this Runtime. */
+  readonly driverKind: RuntimeDriverKind
+  /** Display/derivation order for session-capable Runtimes (persistent first, then resumable). */
+  readonly sessionOrder?: number
+}
+
+/** Canonical Runtime provider ids, in the historical display/enum order. */
+export const RUNTIME_DESCRIPTORS = Object.freeze({
+  cli_agy: { sessionAttachment: 'none', driverKind: 'structured_cli' },
+  cli_codex: { sessionAttachment: 'persistent', driverKind: 'codex_app_server', sessionOrder: 3 },
+  cli_claude: { sessionAttachment: 'none', driverKind: 'structured_cli' },
+  cli_gemini: { sessionAttachment: 'none', driverKind: 'structured_cli' },
+  cli_dsh: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1 },
+  cli_mcode: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 2 },
+  cli_zcode: { sessionAttachment: 'resumable_cli', driverKind: 'resume_cli', sessionOrder: 4 },
+  cli_mmx: { sessionAttachment: 'none', driverKind: 'builtin' },
+  local_builtin: { sessionAttachment: 'none', driverKind: 'builtin' }
+} as const satisfies Record<string, RuntimeDescriptor>)
+
+export type RuntimeProviderId = keyof typeof RUNTIME_DESCRIPTORS
+
+export const RUNTIME_PROVIDER_IDS: readonly RuntimeProviderId[] = Object.freeze(
+  Object.keys(RUNTIME_DESCRIPTORS) as RuntimeProviderId[]
+)
+
+export type SessionDriverRuntime = {
+  [K in RuntimeProviderId]: (typeof RUNTIME_DESCRIPTORS)[K]['sessionAttachment'] extends 'persistent'
+    ? K
+    : never
+}[RuntimeProviderId]
+
+export type ResumableCliRuntime = {
+  [K in RuntimeProviderId]: (typeof RUNTIME_DESCRIPTORS)[K]['sessionAttachment'] extends 'resumable_cli'
+    ? K
+    : never
+}[RuntimeProviderId]
+
+function runtimesWithAttachment(
+  ...attachments: readonly RuntimeSessionAttachment[]
+): RuntimeProviderId[] {
+  return (Object.keys(RUNTIME_DESCRIPTORS) as RuntimeProviderId[])
+    .filter((id) => attachments.includes(RUNTIME_DESCRIPTORS[id].sessionAttachment))
+    .sort(
+      (a, b) =>
+        ((RUNTIME_DESCRIPTORS[a] as RuntimeDescriptor).sessionOrder ?? Number.MAX_SAFE_INTEGER) -
+        ((RUNTIME_DESCRIPTORS[b] as RuntimeDescriptor).sessionOrder ?? Number.MAX_SAFE_INTEGER)
+    )
+}
+
+/** Runtimes with a resident session process (ACP / Codex app-server). */
+export const SESSION_DRIVER_RUNTIMES: readonly SessionDriverRuntime[] = Object.freeze(
+  runtimesWithAttachment('persistent') as SessionDriverRuntime[]
+)
+
+/** Runtimes whose CLI can resume a previous session one process per message. */
+export const CLI_RESUME_RUNTIMES: readonly ResumableCliRuntime[] = Object.freeze(
+  runtimesWithAttachment('resumable_cli') as ResumableCliRuntime[]
+)
+
+/** All Runtimes the Agent session service can open (resident + resumable CLI). */
+export const AGENT_SESSION_RUNTIMES: readonly RuntimeProviderId[] = Object.freeze([
+  ...SESSION_DRIVER_RUNTIMES,
+  ...CLI_RESUME_RUNTIMES
+])
+
+/**
+ * Structural session-capable Runtimes (host-only runtimeMode=native_session).
+ * Membership here only says the connection shape exists; production admission
+ * additionally requires the host-verified native_session capability passport.
+ */
+export const NATIVE_SESSION_RUNTIME_IDS: readonly RuntimeProviderId[] = Object.freeze([
+  ...AGENT_SESSION_RUNTIMES
+])
+
+export function isSessionCapableRuntime(runtimeId: string): runtimeId is RuntimeProviderId {
+  return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId) &&
+    RUNTIME_DESCRIPTORS[runtimeId as RuntimeProviderId].sessionAttachment !== 'none'
+}
+
+export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionDriverRuntime {
+  return (SESSION_DRIVER_RUNTIMES as readonly string[]).includes(runtimeId)
+}
+
+/** Which session attachment a Runtime uses; unknown ids are 'none' (fail closed). */
+export function runtimeSessionAttachment(runtimeId: string): RuntimeSessionAttachment {
+  return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId)
+    ? RUNTIME_DESCRIPTORS[runtimeId as RuntimeProviderId].sessionAttachment
+    : 'none'
+}

@@ -30,7 +30,22 @@ export type RuntimeAdapterVerificationResult = 'verified' | 'failed' | 'unverifi
 export interface RuntimeAdapterCapabilities {
   supportsWorkspace: boolean
   nativeToolIsolation: RuntimeIsolationMode
+  /**
+   * REL-06: whether this exact adapter fingerprint was host-verified to run a
+   * resident/resumable native Agent session (native_session capability).
+   * Optional: older records only cover workspace isolation and say nothing
+   * about native sessions (undefined stays unverified, never promoted).
+   */
+  nativeSession?: boolean
 }
+
+/**
+ * Host-owned observation source marking a session-adapter verification for the
+ * observed fingerprint. Only rows written through the host repository API can
+ * carry it; the host derives a native_session-adapter registry record from the
+ * same fingerprint at admission time (no schema migration).
+ */
+export const HOST_SESSION_ADAPTER_VERIFICATION_SOURCE = 'host:session-adapter-verification'
 
 /** The observed adapter identity that must match a verified record. */
 export interface RuntimeAdapterEnvironment {
@@ -176,7 +191,8 @@ function failedResolution(
 function capabilitySignature(record: RuntimeAdapterCapabilityRecord): string {
   return JSON.stringify([
     record.capabilities.supportsWorkspace,
-    record.capabilities.nativeToolIsolation
+    record.capabilities.nativeToolIsolation,
+    record.capabilities.nativeSession === true
   ])
 }
 

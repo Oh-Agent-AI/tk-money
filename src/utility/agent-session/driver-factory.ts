@@ -1,19 +1,18 @@
 import { DshAcpSession, type DshAcpSessionOptions } from '../runtime/dsh-acp-client'
 import { CodexAppServerSession, type CodexAppServerSessionOptions } from './codex-app-server-session'
 import type { AgentSessionHandle } from './session-handle'
+import {
+  isSessionDriverRuntime,
+  SESSION_DRIVER_RUNTIMES,
+  type SessionDriverRuntime
+} from '../../shared/runtime-descriptors'
 
 /**
  * 常驻会话的驱动分派：某个运行时归哪种驱动，只在这里决定。
- *
- * 不在这张表里的运行时（目前只有 zcode）走每条消息一个进程的 resume 适配器。
+ * CLEANUP-02：常驻 Runtime 列表来自共享描述表（src/shared/runtime-descriptors.ts），
+ * 不再各自手写；不在常驻列表里的会话型运行时（zcode）走每条消息一个进程的 resume 适配器。
  */
-export const SESSION_DRIVER_RUNTIMES = ['cli_dsh', 'cli_mcode', 'cli_codex'] as const
-
-export type SessionDriverRuntime = (typeof SESSION_DRIVER_RUNTIMES)[number]
-
-export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionDriverRuntime {
-  return (SESSION_DRIVER_RUNTIMES as readonly string[]).includes(runtimeId)
-}
+export { isSessionDriverRuntime, SESSION_DRIVER_RUNTIMES, type SessionDriverRuntime }
 
 export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionOptions
 

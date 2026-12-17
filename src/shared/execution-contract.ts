@@ -56,20 +56,11 @@ export type TaskRuntimeMode = RuntimeMode | 'native_session'
  * 有常驻 Agent Session 驱动、可承接 runtimeMode=native_session 的 Runtime（SPEC V0.1 EQ-09 / §4.2）。
  * native_session 仍是 generic_agent 执行器的一个 runtimeMode；任务仍按 Task Run 粒度，原生子代理不进 Task 表。
  */
-export const NATIVE_SESSION_RUNTIME_IDS = ['cli_dsh', 'cli_mcode', 'cli_codex', 'cli_zcode'] as const
-
-export const RUNTIME_PROVIDER_IDS = [
-  'cli_agy',
-  'cli_codex',
-  'cli_claude',
-  'cli_gemini',
-  'cli_dsh',
-  'cli_mcode',
-  'cli_zcode',
-  'cli_mmx',
-  'local_builtin'
-] as const
-export type RuntimeProviderId = (typeof RUNTIME_PROVIDER_IDS)[number]
+// CLEANUP-02: Runtime 列表由共享描述表派生，这里只转出保持既有 import 路径。
+import { RUNTIME_PROVIDER_IDS } from './runtime-descriptors'
+import type { RuntimeProviderId } from './runtime-descriptors'
+export { NATIVE_SESSION_RUNTIME_IDS, RUNTIME_PROVIDER_IDS } from './runtime-descriptors'
+export type { RuntimeProviderId } from './runtime-descriptors'
 
 // ==================== 工作区预算 ====================
 
