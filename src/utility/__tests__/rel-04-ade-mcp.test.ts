@@ -167,7 +167,7 @@ function mcpConfigOf(driver: FakeDriver): AcpMcpHttpServer {
   expect(servers).toBeDefined()
   expect(servers).toHaveLength(1)
   const server = servers![0]
-  expect(server.type).toBe('http')
+  expect(server && 'type' in server && server.type).toBe('http')
   return server as AcpMcpHttpServer
 }
 
@@ -238,7 +238,7 @@ function createConfirmedOrder(store: AdeStore, projectId: string, title: string)
   return created.order.id
 }
 
-function createWorkspaceTask(fx: Fixture, runtimeId = 'cli_dsh'): Task {
+function createWorkspaceTask(fx: Fixture, runtimeId: 'cli_dsh' | 'cli_mcode' = 'cli_dsh'): Task {
   return fx.store.createTask({
     projectId: fx.projectId,
     title: 'REL-04 工作区任务',
@@ -619,13 +619,15 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     let releasePrompt!: () => void
     let promptStarted!: () => void
     const started = new Promise<void>((resolve) => { promptStarted = resolve })
-    let afterCancel: { isError: boolean; payload: any } | null = null
+    const observed: { afterCancel: { isError: boolean; payload: any } | null } = {
+      afterCancel: null
+    }
     const fx = setup({
       prompt: async ({ driver, emit }) => {
         promptStarted()
         await new Promise<void>((resolve) => { releasePrompt = resolve })
         const config = mcpConfigOf(driver)
-        afterCancel = await callTool(config, tokenOf(config), 'ade_work_order_read', {}, 31)
+        observed.afterCancel = await callTool(config, tokenOf(config), 'ade_work_order_read', {}, 31)
         emit({ type: 'turn-end', stopReason: 'end_turn' })
         return { stopReason: 'end_turn', text: 'cancelled' }
       }
@@ -645,9 +647,9 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     expect(fx.service.cancelTurn(session.id)).toBe(true)
     releasePrompt()
     await sending
-    expect(afterCancel?.isError).toBe(true)
-    expect(afterCancel?.payload.code).toBe('revoked')
-    expect(afterCancel?.payload.reason).toContain('取消')
+    expect(observed.afterCancel?.isError).toBe(true)
+    expect(observed.afterCancel?.payload.code).toBe('revoked')
+    expect(observed.afterCancel?.payload.reason).toContain('取消')
 
     // task_run: allowed while run is active, denied once the run is no longer active.
     let taskRunResults: { allowed: boolean; denied: boolean; code: string } | null = null
@@ -719,7 +721,7 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     const taskIdForRuntime = task.id
     // Shared task/workspace grant context: interactive sessions derive the same
     // project/session grant rules; no runtime-specific rule branch exists.
-    for (const runtimeId of ['cli_dsh', 'cli_mcode']) {
+    for (const runtimeId of ['cli_dsh', 'cli_mcode'] as const) {
       expectedRuntime = runtimeId
       const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId })
       await fx.service.send(session.id, '对照调用')

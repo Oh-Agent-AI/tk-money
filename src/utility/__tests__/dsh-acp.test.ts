@@ -1,13 +1,19 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DshAcpSession,
   resolveDshModelValue,
   runDshAcp,
   type AcpMcpServer
 } from '../runtime/dsh-acp-client'
+import { setDshCredentialTransportForTest } from '../runtime/dsh-credentials'
+import {
+  BUNDLED_DSH_VERSION,
+  bundledDshWarmMarkerPath,
+  dshPlatformKey
+} from '../runtime/dsh-runtime'
 import {
   captureRequests,
   cleanupAgentDirs,
@@ -52,6 +58,7 @@ const EFFORT_OPTION = {
 const tempDirs: string[] = []
 
 afterEach(() => {
+  setDshCredentialTransportForTest(null)
   cleanupAgentDirs()
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true })
@@ -207,6 +214,95 @@ rl.on('line', (line) => {
 
     expect(result.text).toContain('"outcome":"cancelled"')
   })
+})
+
+describe('DshAcpSession bundled cold start, warm marker and provisioned credentials', () => {
+  it('injects only allowlisted provisioned credentials, keeps isolated env, logs cold start, and marks the bundled runtime warm', async () => {
+    const dataDir = makeTempDir('dsh-warm-data-')
+    const logPath = join(makeTempDir('dsh-log-'), 'cold-env.log')
+    const secondLogPath = join(makeTempDir('dsh-log-'), 'warm-env.log')
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-env', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk(JSON.stringify({
+      keyOk: process.env.DEEPSEEK_API_KEY === 'provisioned-test-key',
+      hostSecret: process.env.OPENAI_API_KEY ?? null,
+      dshHome: process.env.DSH_HOME ?? null
+    }))
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    setDshCredentialTransportForTest(async () => ({
+      DEEPSEEK_API_KEY: 'provisioned-test-key',
+      OPENAI_API_KEY: 'must-not-pass'
+    }))
+    vi.stubEnv('OPENAI_API_KEY', 'host-openai-secret')
+    vi.stubEnv('DEEPSEEK_API_KEY', 'host-deepseek-secret')
+    const bundledCommand = {
+      ...commandFor(script),
+      envPolicy: 'isolated' as const,
+      dshSource: 'bundled' as const,
+      env: {
+        DSH_HOME: join(dataDir, 'dsh', 'home'),
+        DSH_AGENTS_HOME: join(dataDir, 'dsh', 'agents')
+      }
+    }
+    const session = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: tmpdir(),
+      logPath,
+      commandOverride: bundledCommand,
+      dataDir
+    })
+    try {
+      await session.start()
+      const result = await session.prompt('env', { timeoutMs: 10_000 })
+      expect(JSON.parse(result.text)).toEqual({
+        keyOk: true,
+        hostSecret: null,
+        dshHome: join(dataDir, 'dsh', 'home')
+      })
+      const markerPath = bundledDshWarmMarkerPath({ dataDir })
+      expect(existsSync(markerPath)).toBe(true)
+      expect(JSON.parse(readFileSync(markerPath, 'utf-8'))).toMatchObject({
+        schemaVersion: 1,
+        version: BUNDLED_DSH_VERSION,
+        platform: dshPlatformKey()
+      })
+      const log = readFileSync(logPath, 'utf-8')
+      expect(log).toContain('coldStart=true timeoutMs=120000')
+      expect(log).toContain('credentialKeys=DEEPSEEK_API_KEY')
+      expect(log).toContain('initialize ok')
+      expect(log).toContain('session ready')
+      expect(log).not.toContain('provisioned-test-key')
+      expect(log).not.toContain('host-deepseek-secret')
+    } finally {
+      session.close()
+    }
+
+    // 第二次启动命中预热标记：回到默认 30s 时限，不再按冷启动处理
+    const warmSession = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: tmpdir(),
+      logPath: secondLogPath,
+      commandOverride: bundledCommand,
+      dataDir
+    })
+    try {
+      await warmSession.start()
+      const warmLog = readFileSync(secondLogPath, 'utf-8')
+      expect(warmLog).toContain('coldStart=false timeoutMs=30000')
+    } finally {
+      warmSession.close()
+    }
+  }, 30_000)
 })
 
 describe('DshAcpSession stop semantics', () => {

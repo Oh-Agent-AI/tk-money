@@ -43,6 +43,8 @@ import {
   setAllowedMediaRoots,
   validateShellOpenPath
 } from './media-protocol'
+import { DSH_CREDENTIAL_RPC_METHOD } from '@shared/dsh-credentials'
+import { collectDshProvisionedCredentials } from './dsh-credentials'
 import { SecretsStore } from './secrets'
 import { UtilityBridge, type UtilityStatusEvent } from './utility-bridge'
 
@@ -698,6 +700,12 @@ function registerIpcHandlers(
 }
 
 async function handleBrowserMainRpc(method: string, params: unknown): Promise<unknown> {
+  // DSH 凭据供给：只按白名单读取主进程安全配置，不依赖浏览器 Harness；值不写日志。
+  if (method === DSH_CREDENTIAL_RPC_METHOD) {
+    const secrets = secretsStore
+    if (!secrets) throw new Error('Secrets store is not ready')
+    return collectDshProvisionedCredentials(secrets)
+  }
   const harness = browserHarness
   if (!harness) throw new Error('Browser harness is not ready')
   const rec = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
