@@ -3,11 +3,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  DshAcpSession,
   resolveDshModelValue,
   runDshAcp,
   type AcpMcpServer
 } from '../runtime/dsh-acp-client'
-import { cleanupAgentDirs, commandFor, makeAgentScript, PREAMBLE } from './acp-agent-mock'
+import {
+  captureRequests,
+  cleanupAgentDirs,
+  commandFor,
+  makeAgentScript,
+  PREAMBLE,
+  readCapturedRequests
+} from './acp-agent-mock'
 
 const MODEL_OPTION = {
   id: 'model',
@@ -199,4 +207,159 @@ rl.on('line', (line) => {
 
     expect(result.text).toContain('"outcome":"cancelled"')
   })
+})
+
+describe('DshAcpSession stop semantics', () => {
+  it('times out with TimeoutError after sending session/cancel and never treats an unsettled remote turn as idle', async () => {
+    const capture = join(makeTempDir('dsh-stop-capture-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/prompt', 'session/cancel', 'session/close'])}
+let prompts = 0
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-timeout', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    prompts++
+    if (prompts === 1) chunk('partial')
+    else send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  } else if (msg.method === 'session/cancel') {
+    // 故意不结算第一个 prompt：本地超时不能当作远端已空闲
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+
+    const session = new DshAcpSession({
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('dsh-log-'), 'timeout.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const firstError = await session
+        .prompt('first', { timeoutMs: 150 })
+        .then(() => null, (error: unknown) => error as Error)
+      expect(firstError?.name).toBe('TimeoutError')
+      expect(session.getStopDiagnostic()).toMatchObject({
+        outcome: 'timeout',
+        confirmed: false,
+        scope: 'root_turn',
+        mechanism: 'turn_cancel'
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      const captured = readCapturedRequests(capture)
+      expect(
+        captured.some(
+          (request) =>
+            request.method === 'session/cancel' && request.params.sessionId === 'sess-timeout'
+        )
+      ).toBe(true)
+      expect(captured.filter((request) => request.method === 'session/prompt')).toHaveLength(1)
+
+      // 远端第一回合还没结算：下一条 prompt 不能当作空闲，有界等待后如实报 unknown
+      const secondError = await session
+        .prompt('second', { timeoutMs: 100 })
+        .then(() => null, (error: unknown) => error as Error)
+      expect(secondError?.name).toBe('StopUnknownError')
+      expect(readCapturedRequests(capture).filter((request) => request.method === 'session/prompt')).toHaveLength(1)
+    } finally {
+      await session.closeSession({ timeoutMs: 1_000 })
+    }
+  }, 30_000)
+
+  it('closeSession sends native session/close with sessionId and only reports released descendants after peer confirmation', async () => {
+    const capture = join(makeTempDir('dsh-close-capture-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/close'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-close', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+
+    const session = new DshAcpSession({
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('dsh-log-'), 'close.log'),
+      commandOverride: commandFor(script)
+    })
+    await session.start()
+    const reply = await session.prompt('hello', { timeoutMs: 10_000 })
+    expect(reply.text).toBe('ok')
+
+    const stop = await session.closeSession({ timeoutMs: 1_500 })
+    expect(stop).toMatchObject({
+      outcome: 'stopped',
+      scope: 'session',
+      confirmed: true,
+      mechanism: 'session_close',
+      descendants: 'released',
+      processExited: true
+    })
+    const captured = readCapturedRequests(capture)
+    expect(captured).toContainEqual({
+      method: 'session/close',
+      params: { sessionId: 'sess-close' }
+    })
+  }, 30_000)
+
+  it('closeSession times out honestly when the peer ignores session/close and still recycles the host-owned process', async () => {
+    const capture = join(makeTempDir('dsh-close-timeout-capture-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/close'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-close-timeout', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  } else if (msg.method === 'session/close') {
+    // 故意不回应：不能把进程回收冒充成原生关闭确认
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+
+    const session = new DshAcpSession({
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('dsh-log-'), 'close-timeout.log'),
+      commandOverride: commandFor(script)
+    })
+    await session.start()
+    await session.prompt('hello', { timeoutMs: 10_000 })
+
+    const stop = await session.closeSession({ timeoutMs: 150 })
+    expect(stop).toMatchObject({
+      outcome: 'timeout',
+      scope: 'session',
+      confirmed: false,
+      mechanism: 'session_close',
+      processExited: true
+    })
+    expect(stop.detail).toContain('session/close timed out')
+    expect(readCapturedRequests(capture)).toContainEqual({
+      method: 'session/close',
+      params: { sessionId: 'sess-close-timeout' }
+    })
+  }, 30_000)
 })

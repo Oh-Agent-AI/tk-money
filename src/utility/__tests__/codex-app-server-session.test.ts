@@ -568,4 +568,156 @@ rl.on('line', (line) => {
       await session.waitForExit()
     }
   }, 60_000)
+
+  it('turn/start 响应还没带 turnId 时取消：先保持 busy 不当作空闲，拿到 turnId 后补发 turn/interrupt，迟到完成不干扰新回合', async () => {
+    const dir = makeTempDir('codex-session-cancel-race-')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(
+      script,
+      `${PREAMBLE.replace(
+        "let THREAD_ID = 'thread-1'",
+        "let THREAD_ID = 'thread-1'\nlet interruptSeen = false\nlet turnStarts = 0"
+      )}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    HANDSHAKE(msg)
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
+  } else if (msg.method === 'turn/start') {
+    turnStarts++
+    const turnId = 'turn-' + turnStarts
+    const first = turnStarts === 1
+    setTimeout(() => {
+      send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+      if (!first) {
+        send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'm2', text: JSON.stringify({ interruptSeen }) } } })
+        send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed', error: null } } })
+      }
+    }, 80)
+  } else if (msg.method === 'turn/interrupt') {
+    interruptSeen = true
+    send({ id: msg.id, result: {} })
+    if (msg.params.turnId === 'turn-1') {
+      setTimeout(() => {
+        send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: 'turn-1', status: 'interrupted', error: null } } })
+      }, 140)
+    }
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const controller = new AbortController()
+      const first = session.prompt('等待 turnId 的长任务', {
+        signal: controller.signal,
+        timeoutMs: 20_000
+      })
+      // turn/start 响应还没回来：本地先取消，此时 turnId 未知
+      controller.abort()
+      const firstErr = await first.then(
+        () => null,
+        (error: unknown) => error as Error
+      )
+      expect(firstErr?.name).toBe('AbortError')
+      // 还不知道 turnId 的已取消回合不能被当作空闲
+      await expect(session.prompt('第二条')).rejects.toThrow(
+        'Codex app-server session is busy with another prompt'
+      )
+
+      // 等 turn/start 响应到达、补发 turn/interrupt 并收到远端 interrupted
+      const deadline = Date.now() + 3_000
+      let echoed: AgentDriverEvent[] = []
+      let nextText: string | null = null
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        try {
+          const next = await session.prompt('现在回我', {
+            timeoutMs: 20_000,
+            onEvent: (event) => echoed.push(event)
+          })
+          nextText = next.text
+          break
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes('busy with another prompt')) throw error
+        }
+      }
+      expect(nextText).not.toBeNull()
+      expect(JSON.parse(nextText!)).toEqual({ interruptSeen: true })
+      void echoed
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
+  it('turn/interrupt 返回失败时不静默：诊断保留 failed 且不冒充已取消', async () => {
+    const dir = makeTempDir('codex-session-interrupt-failed-')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    HANDSHAKE(msg)
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
+  } else if (msg.method === 'turn/start') {
+    setTimeout(() => {
+      send({ id: msg.id, result: { turn: { id: 'turn-1', status: 'inProgress' } } })
+    }, 60)
+  } else if (msg.method === 'turn/interrupt') {
+    send({ id: msg.id, error: { code: -32000, message: 'interrupt denied by server' } })
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const controller = new AbortController()
+      const first = session.prompt('打断会被拒绝的任务', {
+        signal: controller.signal,
+        timeoutMs: 20_000
+      })
+      controller.abort()
+      const firstErr = await first.then(
+        () => null,
+        (error: unknown) => error as Error
+      )
+      expect(firstErr?.name).toBe('AbortError')
+
+      const deadline = Date.now() + 3_000
+      while (Date.now() < deadline && session.getStopDiagnostic()?.outcome !== 'failed') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const diagnostic = session.getStopDiagnostic()
+      expect(diagnostic).toMatchObject({
+        outcome: 'failed',
+        scope: 'root_turn',
+        confirmed: false,
+        mechanism: 'turn_cancel',
+        descendants: 'not_verified'
+      })
+      expect(diagnostic?.detail).toContain('interrupt denied by server')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
 })

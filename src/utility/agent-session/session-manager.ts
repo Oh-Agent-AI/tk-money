@@ -85,7 +85,8 @@ export class DshSessionManager {
     const entry = this.entries.get(key)
     if (!entry) return
     this.drop(key)
-    entry.session.close()
+    // 原生 closeSession 已回收过的句柄不重复 close，避免重复 kill/计数
+    if (!entry.session.isClosed) entry.session.close()
   }
 
   closeAll(): void {

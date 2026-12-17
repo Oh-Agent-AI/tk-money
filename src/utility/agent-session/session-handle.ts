@@ -1,6 +1,7 @@
 import type { AgentTurnUsage } from '../../shared/contracts'
 import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import type { AgentDriverEvent } from './driver-events'
+import type { AgentStopResult } from './stop-result'
 
 /**
  * service / session-manager 依赖的最小会话面。
@@ -66,4 +67,18 @@ export interface AgentSessionHandle {
   readonly supportsTurnCancel?: boolean
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
+  /** 可选：驱动最近一次取消/超时/中断尝试的诊断；没有发生返回 null */
+  getStopDiagnostic?(): AgentStopResult | null
+  /**
+   * 可选：显式关闭原生会话并等待对端确认（例如 ACP session/close），随后释放本句柄拥有的进程。
+   * 不得用进程 kill 或 stdin EOF 冒充原生关闭；不支持显式关闭的驱动可缺省，由服务按能力降级。
+   */
+  closeSession?(options?: { timeoutMs?: number }): Promise<AgentStopResult>
+  /**
+   * 可选：回收本句柄自己 spawn 的宿主自有进程树并确认退出；不触碰用户外部运行时。
+   * 用于无法取消根回合的驱动（如 zcode 的业务 Stop Run）或显式关闭失败后的可靠隔离兜底。
+   */
+  stopOwnedProcess?(options?: { timeoutMs?: number }): Promise<AgentStopResult>
+  /** 可选：等待本句柄子进程退出并确认是否已退出；缺省时退回 waitForExit + isClosed 判断 */
+  waitForExitConfirmed?(timeoutMs?: number): Promise<boolean>
 }

@@ -4,6 +4,10 @@ import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
 import { createAbortError, killProcessTree } from '../runtime/run-controller'
+import {
+  createStopTimeoutError,
+  type AgentStopResult
+} from './stop-result'
 import type { AgentTurnUsage } from '../../shared/contracts'
 import {
   createAgentDriverCapabilitySnapshot,
@@ -60,6 +64,10 @@ interface CodexActiveTurn {
   settle: (result: AgentPromptResult) => void
   fail: (error: Error) => void
   settled: boolean
+  /** 收到取消/超时请求；需要发 turn/interrupt（turnId 未知时等 turn/start 响应/通知补发） */
+  interruptReason: 'cancel' | 'timeout' | null
+  /** 已经为哪个 turnId 发过 turn/interrupt，避免重复发送 */
+  interruptSentForTurnId: string | null
 }
 
 /** userAgent 形如 `tk-money/0.175.0 (Windows …)`：clientInfo.name 后面跟的是 CLI 版本 */
@@ -163,6 +171,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
   private lastAttemptId: string | null = null
   /** 已经结束（完成/失败/被打断）的 turnId；用来识别迟到的新回合消息 */
   private endedTurnIds = new Set<string>()
+  /** 取消/超时时还不知道 turnId 的回合；等 turn/start 响应或 turn/started 通知补发 interrupt */
+  private pendingInterruptTurns: CodexActiveTurn[] = []
+  /** 最近一次取消/超时/中断尝试的诊断 */
+  private lastStopDiagnostic: AgentStopResult | null = null
 
   constructor(private readonly opts: CodexAppServerSessionOptions) {
     mkdirSync(dirname(opts.logPath), { recursive: true })
@@ -407,6 +419,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
     if (this.activeTurn) {
       throw new Error('Codex app-server session is busy with another prompt')
     }
+    if (this.pendingInterruptTurns.some((turn) => turn.turnId === null)) {
+      // 上一回合取消了但还没拿到 turnId：打断还没送达，不能把它当空闲开新回合
+      throw new Error('Codex app-server session is busy with another prompt')
+    }
     const run = this.runPrompt(text, options)
     try {
       return await run
@@ -418,6 +434,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   private async runPrompt(text: string, options: AgentPromptOptions): Promise<AgentPromptResult> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    this.lastStopDiagnostic = null
     let settle: ((result: AgentPromptResult) => void) | null = null
     let fail: ((error: Error) => void) | null = null
     const active: CodexActiveTurn = {
@@ -427,6 +444,8 @@ export class CodexAppServerSession implements AgentSessionHandle {
       usage: null,
       onEvent: options.onEvent,
       settled: false,
+      interruptReason: null,
+      interruptSentForTurnId: null,
       settle: (result) => {
         if (active.settled) return
         active.settled = true
@@ -455,16 +474,35 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
     const controller = new AbortController()
     this.cancelPrompt = () => {
-      // 先发 turn/interrupt（带 id 的请求），本回合以 abort 错误收尾
-      this.interruptActiveTurn(active)
+      // 先安排 turn/interrupt（带 id 的请求），本回合以 abort 错误收尾；
+      // 尚无 turnId 时记为待打断，等 turn/start 响应/通知到达后补发。
+      active.interruptReason = 'cancel'
+      this.lastStopDiagnostic = {
+        outcome: 'cancelled',
+        scope: 'root_turn',
+        confirmed: false,
+        mechanism: 'turn_cancel',
+        descendants: 'not_verified',
+        detail: 'turn/interrupt requested; root turn not yet confirmed and descendants are not covered'
+      }
+      this.maybeInterruptActiveTurn(active)
       controller.abort(createAbortError('Codex app-server prompt cancelled'))
     }
     const onAbort = (): void => this.cancelPrompt?.()
     options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
-      // 超时和 signal 取消的报错要区分开：超时直接发打断，不走 cancelPrompt 的 abort
-      this.interruptActiveTurn(active)
-      controller.abort(new Error(`Codex app-server prompt timed out after ${timeoutMs}ms`))
+      // 超时和 signal 取消的报错要区分开：超时用 TimeoutError，不误报 cancelled
+      active.interruptReason = 'timeout'
+      this.lastStopDiagnostic = {
+        outcome: 'timeout',
+        scope: 'root_turn',
+        confirmed: false,
+        mechanism: 'turn_cancel',
+        descendants: 'not_verified',
+        detail: `turn/interrupt requested after timeout ${timeoutMs}ms`
+      }
+      this.maybeInterruptActiveTurn(active)
+      controller.abort(createStopTimeoutError(`Codex app-server prompt timed out after ${timeoutMs}ms`))
     }, timeoutMs)
     timer.unref()
 
@@ -479,15 +517,18 @@ export class CodexAppServerSession implements AgentSessionHandle {
     ])
 
     try {
-      const startedTurn = asRecord(
-        await Promise.race([
-          this.request('turn/start', this.turnStartParams(text, options)),
-          settled
-        ])
+      const turnStartRequest = this.request('turn/start', this.turnStartParams(text, options))
+      // turn/start 的响应可能晚于本地取消到达：响应里带 turn.id 时仍要补发 turn/interrupt，
+      // 不能因为本地已 reject 就丢掉远端回合。
+      turnStartRequest.then(
+        (result) => {
+          const startedTurn = asRecord(result)
+          const turnId = asString(asRecord(startedTurn?.turn)?.id)
+          if (turnId) this.adoptTurnId(active, turnId)
+        },
+        () => undefined
       )
-      // turn/start 的响应里就有 turn.id；turn/started 通知一般更早到
-      const turnId = asString(asRecord(startedTurn?.turn)?.id)
-      if (turnId && !active.turnId) active.turnId = turnId
+      await Promise.race([turnStartRequest, settled])
       return await settled
     } finally {
       clearTimeout(timer)
@@ -498,19 +539,60 @@ export class CodexAppServerSession implements AgentSessionHandle {
     }
   }
 
-  private interruptActiveTurn(active: CodexActiveTurn): void {
+  private adoptTurnId(active: CodexActiveTurn, turnId: string): void {
+    if (active.turnId === null) active.turnId = turnId
+    if (active.turnId !== turnId) return
+    if (active.interruptReason !== null) this.maybeInterruptActiveTurn(active)
+  }
+
+  /** 发送 turn/interrupt；无 turnId 时排队，等 turn/start 响应/通知补发。失败不再静默忽略。 */
+  private maybeInterruptActiveTurn(active: CodexActiveTurn): void {
     if (this.closed || !this.child) return
+    if (active.interruptReason === null) return
     const turnId = active.turnId
     if (!turnId) {
-      // turn/start 还没回、拿不到 turnId：打断请求发不出去，只能由 abort 在本地收尾
+      if (!this.pendingInterruptTurns.includes(active)) this.pendingInterruptTurns.push(active)
+      this.log(`[${new Date().toISOString()}] [cancel] turn/interrupt deferred until turnId is known\n`)
       return
     }
-    this.log(`[${new Date().toISOString()}] [cancel] turn/interrupt\n`)
+    if (active.interruptSentForTurnId === turnId) return
+    active.interruptSentForTurnId = turnId
     this.endedTurnIds.add(turnId)
-    // turn/interrupt 是带 id 的请求，结果无所谓，别让它悬着
-    this.request('turn/interrupt', { threadId: this.sessionIdValue, turnId }).catch(() => {
-      // ignore
-    })
+    const pendingIndex = this.pendingInterruptTurns.indexOf(active)
+    if (pendingIndex >= 0) this.pendingInterruptTurns.splice(pendingIndex, 1)
+    this.log(`[${new Date().toISOString()}] [cancel] turn/interrupt turn=${turnId}\n`)
+    this.request('turn/interrupt', { threadId: this.sessionIdValue, turnId }).then(
+      () => {
+        if (active.interruptReason === 'timeout') return
+        // 请求被接受不等于回合已实际结束：等待 turn/completed 再确认
+        this.lastStopDiagnostic = {
+          outcome: 'cancelled',
+          scope: 'root_turn',
+          confirmed: false,
+          mechanism: 'turn_cancel',
+          descendants: 'not_verified',
+          detail: `turn/interrupt accepted for ${turnId}; waiting for turn/completed`
+        }
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        this.log(`[${new Date().toISOString()}] [cancel] turn/interrupt failed: ${message}\n`)
+        const outcome = active.interruptReason === 'timeout' ? 'timeout' : 'failed'
+        const previous = this.lastStopDiagnostic?.detail
+        this.lastStopDiagnostic = {
+          outcome,
+          scope: 'root_turn',
+          confirmed: false,
+          mechanism: 'turn_cancel',
+          descendants: 'not_verified',
+          detail: `turn/interrupt failed for ${turnId}: ${message}${previous ? ` (${previous})` : ''}`
+        }
+      }
+    )
+  }
+
+  getStopDiagnostic(): AgentStopResult | null {
+    return this.lastStopDiagnostic
   }
 
   async cancel(): Promise<void> {
@@ -622,24 +704,64 @@ export class CodexAppServerSession implements AgentSessionHandle {
       }
       case 'turn/started': {
         // turn/started 是回合通知里最早到的，负责把 turnId 立到本回合上
-        const active = this.activeTurn
-        if (!active) return
         const threadId = asString(params?.threadId)
         if (threadId && threadId !== this.sessionIdValue) return
         const turnId = asString(asRecord(params?.turn)?.id)
-        if (turnId && (!active.turnId || active.turnId === turnId)) active.turnId = turnId
+        if (!turnId || this.endedTurnIds.has(turnId)) return
+        const active = this.activeTurn
+        if (active && (active.turnId === null || active.turnId === turnId)) {
+          this.adoptTurnId(active, turnId)
+          return
+        }
+        // 本地已结算但取消时还没拿到 turnId 的回合：把 turnId 交给它并补发打断
+        const pending = this.pendingInterruptTurns.find((entry) => entry.turnId === null)
+        if (pending) this.adoptTurnId(pending, turnId)
         return
       }
       case 'turn/completed': {
-        const active = this.turnFor(params)
-        if (!active) return
         const turn = asRecord(params?.turn)
         // turn/completed 的 turnId 在 params.turn.id 里（没有顶层 turnId 字段）
         const turnId = asString(turn?.id)
         if (!turnId) return
+        const active = this.turnFor(params)
+        if (!active) {
+          if (this.endedTurnIds.has(turnId)) {
+            // 取消/超时后的迟到完成：只用于更新停止诊断，不影响当前新回合
+            const status = asString(turn?.status) ?? ''
+            if (
+              this.lastStopDiagnostic &&
+              this.lastStopDiagnostic.outcome === 'cancelled' &&
+              !this.lastStopDiagnostic.confirmed
+            ) {
+              this.lastStopDiagnostic = {
+                ...this.lastStopDiagnostic,
+                confirmed: status === 'interrupted' || status === 'completed' || status === 'failed',
+                detail: `turn/completed(${status || 'unknown'}) for ${turnId}; descendants are not verified`
+              }
+            }
+            this.pendingInterruptTurns = this.pendingInterruptTurns.filter(
+              (entry) => entry.turnId !== turnId
+            )
+          }
+          return
+        }
         // turnId 已立好时对不上、还没立好但属于已结束回合的，都是迟到的旧消息
         if (active.turnId ? turnId !== active.turnId : this.endedTurnIds.has(turnId)) return
         this.endedTurnIds.add(turnId)
+        const status = asString(turn?.status) ?? ''
+        if (active.interruptReason === 'cancel' && this.lastStopDiagnostic?.outcome === 'cancelled') {
+          this.lastStopDiagnostic = {
+            ...this.lastStopDiagnostic,
+            confirmed: status === 'interrupted',
+            detail: `turn/completed(${status || 'unknown'}) for ${turnId}; descendants are not verified`
+          }
+        } else if (active.interruptReason === 'timeout' && this.lastStopDiagnostic?.outcome === 'timeout') {
+          this.lastStopDiagnostic = {
+            ...this.lastStopDiagnostic,
+            confirmed: false,
+            detail: `turn/completed(${status || 'unknown'}) after timeout; outcome remains timeout`
+          }
+        }
         this.settleTurnFromCompleted(active, turn)
         return
       }
@@ -772,16 +894,71 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
   async waitForExit(timeoutMs = 3_000): Promise<void> {
+    await this.waitForExitConfirmed(timeoutMs)
+  }
+
+  async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
     const child = this.child
-    if (!child || child.exitCode !== null || child.signalCode !== null) return
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs)
-      timer.unref()
-      child.once('exit', () => {
+    if (!child) return true
+    if (child.exitCode !== null || child.signalCode !== null) return true
+    return await new Promise<boolean>((resolve) => {
+      let done = false
+      const finish = (value: boolean): void => {
+        if (done) return
+        done = true
         clearTimeout(timer)
-        resolve()
-      })
+        resolve(value)
+      }
+      const timer = setTimeout(() => {
+        finish(child.exitCode !== null || child.signalCode !== null)
+      }, timeoutMs)
+      timer.unref()
+      child.once('exit', () => finish(true))
     })
+  }
+
+  /**
+   * 只回收本句柄 spawn 的 Codex app-server 进程并确认退出；不触碰用户外部其他进程。
+   * Codex 协议没有原生 session/close，可靠隔离以宿主自有进程树退出为准。
+   */
+  async stopOwnedProcess(options: { timeoutMs?: number } = {}): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? 5_000
+    const child = this.child
+    if (!child) {
+      this.close()
+      return {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'not_verified',
+        processExited: true,
+        detail: 'no host-owned Codex process to stop'
+      }
+    }
+    if (!this.closed) this.close()
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    if (processExited) {
+      const result: AgentStopResult = {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'isolated',
+        processExited: true
+      }
+      this.lastStopDiagnostic = result
+      return result
+    }
+    return {
+      outcome: 'timeout',
+      scope: 'process',
+      confirmed: false,
+      mechanism: 'process_tree',
+      descendants: 'unknown',
+      processExited: false,
+      detail: `host-owned Codex process did not exit within ${timeoutMs}ms`
+    }
   }
 
   close(): void {

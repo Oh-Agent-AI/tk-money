@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
@@ -9,6 +9,7 @@ import {
   type AgentCapabilitySnapshot
 } from '../../shared/agent-capabilities'
 import type { AgentPromptOptions, AgentSessionHandle } from './session-handle'
+import { createStopTimeoutError, type AgentStopResult } from './stop-result'
 
 /**
  * resume 型会话适配器：没有常驻进程，每条消息 spawn 一次 CLI，
@@ -223,12 +224,21 @@ interface RunProcessResult {
   exitCode: number | null
 }
 
+/** 本适配器自己 spawn 的宿主自有 CLI 进程；Stop Run 只回收这个句柄，不碰用户外部进程 */
+interface CliTrackedProcess {
+  child: ChildProcess
+  isExited: () => boolean
+  kill: () => void
+  exited: Promise<void>
+}
+
 function runProcess(
   runtimeId: CliResumeRuntimeId,
   resolved: ResolvedCommand,
   args: string[],
   workDir: string,
-  timeoutMs: number
+  timeoutMs: number,
+  onProcess?: (proc: CliTrackedProcess) => void
 ): Promise<RunProcessResult> {
   return new Promise((resolve, reject) => {
     let stdoutBuf = ''
@@ -241,6 +251,34 @@ function runProcess(
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
+    })
+    let exited = false
+    let resolveExited!: () => void
+    const exitedPromise = new Promise<void>((resolveExit) => {
+      resolveExited = resolveExit
+    })
+    const markExited = (): void => {
+      exited = true
+      resolveExited()
+    }
+    const kill = (): void => {
+      if (child.pid) {
+        killProcessTree(child.pid)
+      } else {
+        try {
+          child.kill()
+        } catch {
+          // already exited
+        }
+      }
+    }
+    child.once('exit', markExited)
+    child.once('close', markExited)
+    onProcess?.({
+      child,
+      exited: exitedPromise,
+      isExited: () => exited || child.exitCode !== null || child.signalCode !== null,
+      kill
     })
 
     const cleanup = () => clearTimeout(timeoutTimer)
@@ -260,19 +298,11 @@ function runProcess(
     const timeoutTimer = setTimeout(() => {
       if (settled) return
       timedOut = true
-      if (child.pid) {
-        killProcessTree(child.pid)
-      } else {
-        try {
-          child.kill()
-        } catch {
-          // already exited
-        }
-      }
-      // 给进程树一点退出时间；仍未退出也按超时返回
+      kill()
+      // 给进程树一点退出时间；仍未退出也按超时返回（TimeoutError，不混同 cancelled）
       const grace = setTimeout(() => {
         settleReject(
-          new Error(`${runtimeId} 在 ${timeoutMs}ms 内未完成，已终止进程树`)
+          createStopTimeoutError(`${runtimeId} 在 ${timeoutMs}ms 内未完成（超时 timeout），已终止进程树`)
         )
       }, 1_500)
       grace.unref()
@@ -315,6 +345,8 @@ export class CliResumeSession implements AgentSessionHandle {
   private currentSessionId: string | null
   private closed = false
   private warnedMissingSessionId = false
+  /** 当前回合自 spawn 的 CLI 进程（只用于宿主自有的 Stop Run 隔离） */
+  private activeProcess: CliTrackedProcess | null = null
   readonly capabilities = { streams: false, structuredOutput: false } as const
   /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
   readonly capabilityPassport: AgentCapabilitySnapshot
@@ -368,13 +400,26 @@ export class CliResumeSession implements AgentSessionHandle {
       `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} timeoutMs=${timeoutMs}\n`
     )
 
-    const { stdout, stderr } = await runProcess(
-      this.opts.runtimeId,
-      resolved,
-      args,
-      this.opts.workDir,
-      timeoutMs
-    )
+    let procRef: CliTrackedProcess | null = null
+    let stdout: string
+    let stderr: string
+    try {
+      const result = await runProcess(
+        this.opts.runtimeId,
+        resolved,
+        args,
+        this.opts.workDir,
+        timeoutMs,
+        (proc) => {
+          procRef = proc
+          this.activeProcess = proc
+        }
+      )
+      stdout = result.stdout
+      stderr = result.stderr
+    } finally {
+      if (procRef && this.activeProcess === procRef) this.activeProcess = null
+    }
     safeAppendLog(
       this.opts.logPath,
       `\n${stdout}${stderr ? `\n[stderr]\n${stderr}` : ''}\n`
@@ -420,12 +465,71 @@ export class CliResumeSession implements AgentSessionHandle {
     return { stopReason: outcome.stopReason, text: outcome.text }
   }
 
-  /** 没有常驻进程；只标记关闭，空闲回收与手动关闭都走这里 */
+  /** 没有常驻进程；标记关闭并结束本适配器当前 spawn 的子进程（不碰外部进程） */
   close(): void {
     this.closed = true
+    this.activeProcess?.kill()
   }
 
-  async waitForExit(_timeoutMs = 3_000): Promise<void> {
-    // 无进程，无需等待
+  async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
+    const proc = this.activeProcess
+    if (!proc || proc.isExited()) return true
+    return await new Promise<boolean>((resolve) => {
+      let done = false
+      const finish = (value: boolean): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve(value)
+      }
+      const timer = setTimeout(() => finish(proc.isExited()), timeoutMs)
+      timer.unref()
+      void proc.exited.then(() => finish(true))
+    })
+  }
+
+  async waitForExit(timeoutMs = 3_000): Promise<void> {
+    await this.waitForExitConfirmed(timeoutMs)
+  }
+
+  /**
+   * zcode 等 resume 适配器不支持根回合取消（Cancel Turn 如实返回 false），
+   * 但业务 Stop Run 可以结束本适配器自己 spawn 的 CLI 进程树并等待退出确认。
+   */
+  async stopOwnedProcess(options: { timeoutMs?: number } = {}): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? 3_000
+    const proc = this.activeProcess
+    if (!proc || proc.isExited()) {
+      return {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'not_verified',
+        processExited: true,
+        detail: 'no active CLI resume process to stop'
+      }
+    }
+    proc.kill()
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    if (processExited) {
+      return {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'isolated',
+        processExited: true
+      }
+    }
+    return {
+      outcome: 'timeout',
+      scope: 'process',
+      confirmed: false,
+      mechanism: 'process_tree',
+      descendants: 'unknown',
+      processExited: false,
+      detail: `host-owned CLI resume process did not exit within ${timeoutMs}ms`
+    }
   }
 }

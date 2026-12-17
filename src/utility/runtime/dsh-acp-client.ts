@@ -23,6 +23,11 @@ import type {
   DshPermissionRequest
 } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult } from '../agent-session/session-handle'
+import {
+  createStopTimeoutError,
+  createStopUnknownError,
+  type AgentStopResult
+} from '../agent-session/stop-result'
 import { createAbortError, killProcessTree } from './run-controller'
 
 /**
@@ -46,6 +51,10 @@ import { createAbortError, killProcessTree } from './run-controller'
 const ACP_PROTOCOL_VERSION = 1
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const DEFAULT_START_TIMEOUT_MS = 30_000
+/** 远端未结算回合等待上限：超时后保持 unknown，不把会话当作空闲 */
+const REMOTE_TURN_SETTLE_WAIT_MS = 10_000
+/** 显式关闭原生会话的等待上限 */
+const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode'
@@ -473,6 +482,12 @@ export class DshAcpSession {
   private modelUsedValue: string | null = null
   private runningPrompt: Promise<DshAcpPromptResult> | null = null
   private cancelPrompt: (() => void) | null = null
+  /** 本地 Promise.race 已结束后，远端 session/prompt 仍未结算：不能把会话当作空闲 */
+  private remoteTurnUnsettled = false
+  private remoteTurnWaiters: Array<() => void> = []
+  private lastStopDiagnostic: AgentStopResult | null = null
+  /** 是否已有一次被对端确认的原生 session/close（重试/兜底时不得把进程 kill 冒充成它） */
+  private nativeCloseConfirmed = false
   /** 本次 prompt 派发的宿主 attemptId；事件回填用于服务端过滤迟到事件 */
   private activeAttemptId: string | null = null
   private lastAttemptId: string | null = null
@@ -950,6 +965,20 @@ export class DshAcpSession {
     if (this.runningPrompt) {
       throw new Error('DSH ACP session is busy with another prompt')
     }
+    if (this.remoteTurnUnsettled) {
+      // 本地取消/超时只让等待方 reject；远端回合未结算前发送新 prompt 会撞上远端 busy，
+      // 这里等待远端结算（有界），超时则如实保持 unknown，不把它当作空闲。
+      const waitMs = Math.min(options.timeoutMs ?? REMOTE_TURN_SETTLE_WAIT_MS, REMOTE_TURN_SETTLE_WAIT_MS)
+      const settled = await this.waitForRemoteTurnSettlement(waitMs)
+      if (!settled) {
+        throw createStopUnknownError(
+          'DSH ACP 上一回合远端尚未结算（unknown），不能当作会话空闲'
+        )
+      }
+      if (this.runningPrompt) {
+        throw new Error('DSH ACP session is busy with another prompt')
+      }
+    }
     const run = this.runPrompt(text, options)
     this.runningPrompt = run
     try {
@@ -987,8 +1016,18 @@ export class DshAcpSession {
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
-      void this.cancel()
-      controller.abort(new Error(`DSH ACP prompt timed out after ${timeoutMs}ms`))
+      // 超时与取消分开：超时只发远端 session/cancel，不让 cancelPrompt 先把
+      // controller 以 AbortError 中止（否则超时会被误报成 cancelled）。
+      this.requestSessionCancel()
+      this.lastStopDiagnostic = {
+        outcome: 'timeout',
+        scope: 'root_turn',
+        confirmed: false,
+        mechanism: 'turn_cancel',
+        descendants: 'not_verified',
+        detail: `session/cancel sent after timeout ${timeoutMs}ms; timeout is not reported as cancelled`
+      }
+      controller.abort(createStopTimeoutError(`DSH ACP prompt timed out after ${timeoutMs}ms`))
     }, timeoutMs)
     timer.unref()
 
@@ -997,6 +1036,11 @@ export class DshAcpSession {
         sessionId: this.sessionIdValue,
         prompt: [{ type: 'text', text }]
       })
+      this.remoteTurnUnsettled = true
+      promptRequest.then(
+        () => this.markRemoteTurnSettled(),
+        () => this.markRemoteTurnSettled()
+      )
       // 请求已发出：先报「已提交」，首个思考/正文块再推进阶段
       this.emit({ type: 'status', stage: 'submitted' })
       const promptResult = asRecord(
@@ -1014,6 +1058,14 @@ export class DshAcpSession {
       const stopReason =
         typeof promptResult?.stopReason === 'string' ? promptResult.stopReason : ''
       if (stopReason === 'cancelled') {
+        this.lastStopDiagnostic = {
+          outcome: 'cancelled',
+          scope: 'root_turn',
+          confirmed: true,
+          mechanism: 'turn_cancel',
+          descendants: 'not_verified',
+          detail: 'root turn settled cancelled; descendants are not covered by session/cancel'
+        }
         throw createAbortError('DSH ACP turn cancelled')
       }
       const result: DshAcpPromptResult = {
@@ -1036,13 +1088,68 @@ export class DshAcpSession {
 
   async cancel(): Promise<void> {
     if (!this.started || this.closed) return
+    this.requestSessionCancel()
+    if (!this.lastStopDiagnostic || this.lastStopDiagnostic.outcome === 'cancelled') {
+      this.lastStopDiagnostic = {
+        outcome: 'cancelled',
+        scope: 'root_turn',
+        confirmed: false,
+        mechanism: 'turn_cancel',
+        descendants: 'not_verified',
+        detail: 'session/cancel sent; root turn not yet confirmed and descendants are not covered'
+      }
+    }
+    this.cancelPrompt?.()
+  }
+
+  /** 只向远端发 session/cancel（不改本地等待状态）；超时路径与取消路径共用 */
+  private requestSessionCancel(): void {
+    if (!this.started || this.closed) return
     this.log(`[${new Date().toISOString()}] [cancel] session/cancel\n`)
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.sessionIdValue } })
     } catch {
       // ignore
     }
-    this.cancelPrompt?.()
+  }
+
+  private releaseRemoteTurnWaiters(): void {
+    this.remoteTurnUnsettled = false
+    for (const resolve of this.remoteTurnWaiters.splice(0)) resolve()
+  }
+
+  /** 远端 session/prompt 真正结算：清未结算标记并唤醒等待方 */
+  private markRemoteTurnSettled(): void {
+    const hadPendingCancel =
+      this.lastStopDiagnostic?.outcome === 'cancelled' && !this.lastStopDiagnostic.confirmed
+    this.releaseRemoteTurnWaiters()
+    if (hadPendingCancel && this.lastStopDiagnostic) {
+      this.lastStopDiagnostic = {
+        ...this.lastStopDiagnostic,
+        confirmed: true,
+        detail: 'root turn settled after session/cancel; descendants are not covered'
+      }
+    }
+  }
+
+  private waitForRemoteTurnSettlement(timeoutMs: number): Promise<boolean> {
+    if (!this.remoteTurnUnsettled) return Promise.resolve(true)
+    return new Promise<boolean>((resolve) => {
+      let done = false
+      const finish = (value: boolean): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve(value)
+      }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      timer.unref()
+      this.remoteTurnWaiters.push(() => finish(true))
+    })
+  }
+
+  getStopDiagnostic(): AgentStopResult | null {
+    return this.lastStopDiagnostic
   }
 
   /**
@@ -1091,15 +1198,205 @@ export class DshAcpSession {
 
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
   async waitForExit(timeoutMs = 3_000): Promise<void> {
+    await this.waitForExitConfirmed(timeoutMs)
+  }
+
+  /** 等待本句柄子进程退出并确认结果；超时返回 false，不把未退出当成已退出 */
+  async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
     const child = this.child
-    if (!child || child.exitCode !== null || child.signalCode !== null) return
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs)
-      timer.unref()
-      child.once('exit', () => {
+    if (!child) return true
+    if (child.exitCode !== null || child.signalCode !== null) return true
+    // exitCode 在 'exit' 事件之后同步写入；先查一次避免错过已完成退出
+    return await new Promise<boolean>((resolve) => {
+      let done = false
+      const finish = (value: boolean): void => {
+        if (done) return
+        done = true
         clearTimeout(timer)
-        resolve()
-      })
+        resolve(value)
+      }
+      const timer = setTimeout(() => {
+        finish(child.exitCode !== null || child.signalCode !== null)
+      }, timeoutMs)
+      timer.unref()
+      child.once('exit', () => finish(true))
+    })
+  }
+
+  /**
+   * 显式关闭原生会话：发送 ACP session/close 并等待对端确认，随后才回收本地进程。
+   * 不允许用 kill/EOF 冒充原生 session/close；协议未确认时如实返回 timeout/failed/unknown。
+   */
+  async closeSession(options: { timeoutMs?: number } = {}): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
+    if (this.closed || !this.started || !this.sessionIdValue) {
+      const openedNativeSession = Boolean(this.started && this.sessionIdValue)
+      if (!this.closed) this.close()
+      const processExited = await this.waitForExitConfirmed(2_000)
+      if (this.nativeCloseConfirmed) {
+        const result: AgentStopResult = {
+          outcome: 'stopped',
+          scope: 'session',
+          confirmed: true,
+          mechanism: 'session_close',
+          descendants: 'released',
+          processExited,
+          ...(processExited ? {} : { detail: 'session/close previously confirmed; local process exit still unconfirmed' })
+        }
+        this.lastStopDiagnostic = result
+        return result
+      }
+      if (processExited) {
+        const result: AgentStopResult = openedNativeSession
+          ? {
+              outcome: 'stopped',
+              scope: 'process',
+              confirmed: true,
+              mechanism: 'process_tree',
+              descendants: 'isolated',
+              processExited: true,
+              detail: '原生关闭未确认，但本句柄自有进程已退出并隔离'
+            }
+          : {
+              outcome: 'stopped',
+              scope: 'session',
+              confirmed: true,
+              mechanism: 'local_close',
+              descendants: 'not_verified',
+              processExited: true,
+              detail: 'no native ACP session was opened'
+            }
+        this.lastStopDiagnostic = result
+        return result
+      }
+      const result: AgentStopResult = {
+        outcome: 'timeout',
+        scope: 'process',
+        confirmed: false,
+        mechanism: 'process_tree',
+        descendants: 'unknown',
+        processExited: false,
+        detail: '已关闭的 ACP 会话仍未能确认宿主自有进程退出'
+      }
+      this.lastStopDiagnostic = result
+      return result
+    }
+    let nativeConfirmed = false
+    let failure: { outcome: 'timeout' | 'failed'; detail: string } | null = null
+    try {
+      await this.requestWithTimeout(
+        this.request('session/close', { sessionId: this.sessionIdValue }),
+        timeoutMs,
+        'session/close'
+      )
+      nativeConfirmed = true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const timedOut = error instanceof Error && error.name === 'TimeoutError'
+      failure = {
+        outcome: timedOut ? 'timeout' : 'failed',
+        detail: timedOut
+          ? `session/close timed out after ${timeoutMs}ms`
+          : `session/close failed: ${message}`
+      }
+      this.log(`[${new Date().toISOString()}] [close] ${failure.detail}\n`)
+    }
+    // 无论对端是否确认，都回收本地传输与本句柄拥有的进程，避免泄漏
+    this.close()
+    const processExited = await this.waitForExitConfirmed(2_000)
+    if (nativeConfirmed) {
+      this.nativeCloseConfirmed = true
+      const result: AgentStopResult = {
+        outcome: 'stopped',
+        scope: 'session',
+        confirmed: true,
+        mechanism: 'session_close',
+        descendants: 'released',
+        processExited,
+        ...(processExited ? {} : { detail: 'session/close confirmed; local process exit not confirmed' })
+      }
+      this.lastStopDiagnostic = result
+      return result
+    }
+    const result: AgentStopResult = {
+      outcome: failure?.outcome ?? 'unknown',
+      scope: 'session',
+      confirmed: false,
+      mechanism: 'session_close',
+      descendants: 'unknown',
+      processExited,
+      detail: failure?.detail ?? 'session/close was not confirmed'
+    }
+    this.lastStopDiagnostic = result
+    return result
+  }
+
+  /**
+   * 只回收本句柄自己 spawn 的宿主自有进程树并等待退出确认；不触碰用户外部 DSH。
+   * 仅作为显式 session/close 失败后的隔离兜底或 Stop Run 的可靠隔离路径。
+   */
+  async stopOwnedProcess(options: { timeoutMs?: number } = {}): Promise<AgentStopResult> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
+    const child = this.child
+    if (!child) {
+      this.close()
+      return {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'not_verified',
+        processExited: true,
+        detail: 'no host-owned ACP process to stop'
+      }
+    }
+    if (!this.closed) {
+      // 回收本句柄拥有的传输与进程树（close 只结束自己 spawn 的子进程）
+      this.close()
+    } else if (child.exitCode === null && child.signalCode === null && child.pid) {
+      killProcessTree(child.pid)
+    }
+    const processExited = await this.waitForExitConfirmed(timeoutMs)
+    if (processExited) {
+      const result: AgentStopResult = {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'isolated',
+        processExited: true
+      }
+      this.lastStopDiagnostic = result
+      return result
+    }
+    return {
+      outcome: 'timeout',
+      scope: 'process',
+      confirmed: false,
+      mechanism: 'process_tree',
+      descendants: 'unknown',
+      processExited: false,
+      detail: `host-owned ACP process did not exit within ${timeoutMs}ms`
+    }
+  }
+
+  private requestWithTimeout<T>(request: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let done = false
+      const finish = (fn: () => void): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        fn()
+      }
+      const timer = setTimeout(() => {
+        finish(() => reject(createStopTimeoutError(`${label} timed out after ${timeoutMs}ms`)))
+      }, timeoutMs)
+      timer.unref()
+      request.then(
+        (value) => finish(() => resolve(value)),
+        (error) => finish(() => reject(error))
+      )
     })
   }
 
@@ -1128,6 +1425,7 @@ export class DshAcpSession {
       entry.reject(new Error('DSH ACP session closed'))
     }
     this.pending.clear()
+    this.releaseRemoteTurnWaiters()
     this.log(`\n[${new Date().toISOString()}] [closed] runtime=${this.runtimeId}\n`)
   }
 }
