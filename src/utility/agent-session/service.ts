@@ -35,6 +35,7 @@ import {
   composeSessionPrompt,
   normalizeManualSessionTitle
 } from './prompt-context'
+import { createAbortError } from '../runtime/run-controller'
 import { DshSessionManager } from './session-manager'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
 
@@ -115,6 +116,19 @@ interface TurnContext {
   usage: AgentTurnUsage | null
   thought: StreamBuffer
   text: StreamBuffer
+  /** 本回合累计收到的正文：取消时驱动拿不到正常返回值，用它带回已经输出的部分 */
+  textSoFar: string
+}
+
+/** sessionId → 当前真正在运行（已进入 runTurn）的回合的取消句柄；排队中的 send 不在里面 */
+interface ActivePrompt {
+  controller: AbortController
+  /** 驱动是否声明支持按 signal 取消根回合；zcode 的 resume 适配器没有这个能力 */
+  cancellable: boolean
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
 }
 
 function emptyBuffer(now: number): StreamBuffer {
@@ -181,6 +195,8 @@ export class AgentSessionService {
   private readonly sendQueues = new Map<string, Promise<void>>()
   /** sessionId → 正在进行或排队的真实用户回合数 */
   private readonly pendingUserTurns = new Map<string, number>()
+  /** sessionId → 当前正在运行的 prompt 的取消控制器；只包含当前回合，不含排队中的下一回合 */
+  private readonly activePrompts = new Map<string, ActivePrompt>()
   /** 本次运行里已经读过原生标题的会话 id（每条会话每次运行最多一次） */
   private readonly adoptedInRun = new Set<string>()
   /** 下一条消息需要加项目指路行的面板会话（新原生会话首次发消息消费） */
@@ -452,6 +468,38 @@ export class AgentSessionService {
     return result
   }
 
+  /**
+   * 取消这条会话当前正在运行的一回合：只 abort 它当前 prompt 的 signal。
+   *
+   * 语义边界：
+   * - 不关闭会话、不删会话记录、不影响其他会话；取消完成后同一条会话仍可继续 send；
+   * - 只针对已经进入驱动的当前回合（根回合）；已在队列里等待的下一回合不会被取消，
+   *   它会在当前回合结束之后照常开始，并使用自己的新 signal；
+   * - 没有活动回合，或驱动声明不支持（zcode 的 resume 适配器）时返回 false，不假装成功；
+   *   当前回合已请求过取消、但还没结算时再调返回 true（幂等，不重复 abort）；
+   * - 这类驱动上排队与正常执行不受影响；
+   * - 驱动因 signal 取消而 reject 的 AbortError 在这里归一为 `{ stopReason: 'cancelled' }` 的正常
+   *   返回结果（同时记一条 turn-end{cancelled} 事件），不当作普通失败；
+   * - 只承诺取消当前根回合；驱动真实范围见各自实现（DSH session/cancel 只停根、不停止后代，
+   *   session/close 才释放后代）。这里不做也不宣称子树取消。
+   */
+  cancelTurn(sessionId: string): boolean {
+    const active = this.activePrompts.get(sessionId)
+    if (!active || !active.cancellable) {
+      return false
+    }
+    if (!active.controller.signal.aborted) {
+      active.controller.abort(createAbortError('Agent session turn cancelled'))
+      // 当前回合可能正停在等待人工审批上：一并拒绝这条会话尚未答复的权限请求，
+      // 让驱动侧的权限请求收尾，避免 resolver 悬着占住会话的空闲回收。
+      for (const key of [...this.permissionResolvers.keys()]) {
+        if (!key.startsWith(`${sessionId}:`)) continue
+        this.answerPermission(sessionId, key.slice(sessionId.length + 1), null)
+      }
+    }
+    return true
+  }
+
   /** 一个回合：组装发给驱动的文字 → user 事件入流（只存原话）→ prompt → 结束时清理 */
   private async runTurn(
     record: AgentSession,
@@ -465,7 +513,8 @@ export class AgentSessionService {
       phase: options.phase ?? null,
       usage: null,
       thought: emptyBuffer(this.now()),
-      text: emptyBuffer(this.now())
+      text: emptyBuffer(this.now()),
+      textSoFar: ''
     }
     this.turns.set(sessionId, turn)
     let promptText = text
@@ -483,11 +532,17 @@ export class AgentSessionService {
     }
     // G6：用户自己说的话也进事件流，面板重开后能看到自己发过什么（只存 CEO 原话）
     this.recordEvent(sessionId, 'user', { text })
+    const controller = new AbortController()
+    this.activePrompts.set(sessionId, {
+      controller,
+      cancellable: session.supportsTurnCancel === true
+    })
     try {
       const promptOptions: AgentPromptOptions = {
         timeoutMs: options.timeoutMs,
         outputSchema: options.outputSchema,
-        onEvent: options.onEvent
+        onEvent: options.onEvent,
+        signal: controller.signal
       }
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
@@ -501,13 +556,32 @@ export class AgentSessionService {
       }
       // 驱动返回值里有用量用返回值的；没有就用 usage 事件里记住的那份（G8）
       const usage = result.usage ?? turn.usage
+      // Codex 被服务端标成 interrupted 时会正常返回 stopReason=cancelled：
+      // 驱动若没发过 turn-end，这里补一条，让取消在事件流和重放里都可辨认。
+      if (result.stopReason === 'cancelled') this.recordCancelledTurnEnd(sessionId)
       return {
         stopReason: result.stopReason,
         text: result.text,
         usage: usage ?? null,
         modelUsed: this.models.get(sessionId) ?? null
       }
+    } catch (error) {
+      // DSH/Codex 被 signal 取消时 prompt 会 reject AbortError；驱动自身报 cancelled 时也可能
+      // 以 AbortError 收尾。统一归一成可区分的取消结果，不让上层把它当普通失败。
+      if (controller.signal.aborted || isAbortError(error)) {
+        this.recordCancelledTurnEnd(sessionId)
+        return {
+          stopReason: 'cancelled',
+          text: turn.textSoFar,
+          usage: turn.usage ?? null,
+          modelUsed: this.models.get(sessionId) ?? null
+        }
+      }
+      throw error
     } finally {
+      if (this.activePrompts.get(sessionId)?.controller === controller) {
+        this.activePrompts.delete(sessionId)
+      }
       this.endTurn(sessionId)
     }
   }
@@ -577,6 +651,12 @@ export class AgentSessionService {
     this.turns.delete(sessionId)
   }
 
+  /** 取消结算时补记一条 turn-end{cancelled}；驱动已经发过 turn-end 的话回合上下文已清掉，不重复记 */
+  private recordCancelledTurnEnd(sessionId: string): void {
+    if (!this.turns.has(sessionId)) return
+    this.handleSessionEvent(sessionId, { type: 'turn-end', stopReason: 'cancelled' })
+  }
+
   answerPermission(
     sessionId: string,
     requestId: number | string,
@@ -593,6 +673,8 @@ export class AgentSessionService {
 
   close(sessionId: string): void {
     this.manager.close(sessionId)
+    // 会话已结束：不再有可取消的活动回合（在途 prompt 会随进程关闭自行收尾）
+    this.activePrompts.delete(sessionId)
     // 回合中途关闭：缓冲里还没落库的增量先写进去
     this.flushBuffered('thought', sessionId)
     this.flushBuffered('text', sessionId)
@@ -765,6 +847,7 @@ export class AgentSessionService {
       // 界面要实时显示：推给订阅者仍然逐片；落库走合并缓冲（设计 §4.6）
       this.pushEvent(sessionId, type, event)
       this.appendBuffered(event.type, sessionId, event.text)
+      if (event.type === 'text') turn.textSoFar += event.text
       return
     }
     if (event.type === 'usage') {

@@ -37,6 +37,12 @@ export interface AgentSessionHandle {
   readonly sessionId: string
   /** streams：回合里会不会流式发事件；structuredOutput：能不能按输出结构返回 */
   readonly capabilities: { streams: boolean; structuredOutput: boolean }
+  /**
+   * 可选：驱动是否支持按 `AgentPromptOptions.signal` 取消当前正在运行的根回合。
+   * 缺省 / false 视为不支持（zcode 的 resume 适配器就没有）；服务对这类驱动取消会返回 false，
+   * 不会假装成功。只表示根回合可取消，不代表能停止已派生的后代。
+   */
+  readonly supportsTurnCancel?: boolean
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
 }

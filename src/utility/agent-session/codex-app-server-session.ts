@@ -98,6 +98,8 @@ export interface CodexAppServerSessionOptions {
 
 export class CodexAppServerSession implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
+  /** prompt 的 signal 会发 turn/interrupt 并中止当前根回合 */
+  readonly supportsTurnCancel = true
 
   private readonly log: (line: string) => void
   private child: ChildProcessWithoutNullStreams | null = null

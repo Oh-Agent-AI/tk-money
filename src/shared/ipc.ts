@@ -226,6 +226,7 @@ export const IPC_CHANNELS = {
   RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
   AGENT_SESSION_OPEN: 'ade:agentSession:open',
   AGENT_SESSION_SEND: 'ade:agentSession:send',
+  AGENT_SESSION_CANCEL_TURN: 'ade:agentSession:cancelTurn',
   AGENT_SESSION_ANSWER_PERMISSION: 'ade:agentSession:answerPermission',
   AGENT_SESSION_CLOSE: 'ade:agentSession:close',
   AGENT_SESSION_LIST: 'ade:agentSession:list',
@@ -509,6 +510,8 @@ export interface AdeRendererApi {
         phase?: AgentSessionPhase
       }
     ): Promise<AgentSessionSendResult>
+    /** 取消这条会话当前正在运行的根回合；没有活动回合或驱动不支持（zcode）时返回 false；不关闭会话 */
+    cancelTurn(sessionId: string): Promise<boolean>
     answerPermission(
       sessionId: string,
       requestId: number | string,
