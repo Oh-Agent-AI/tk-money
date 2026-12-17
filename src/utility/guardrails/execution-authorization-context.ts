@@ -106,10 +106,15 @@ function compileWorkspaceRules(
 
 /**
  * Build the host-bound context/grant for one session permission request.
- * - interactive sessions: explicit project/session grant inside the session
- *   workDir/projectDir; no fake Task/Run is created;
- * - task_run sessions: run-bound grant derived from the persisted Run link +
- *   Task execution contract; ended/cancelled/revoked runs fail closed.
+ * CLEANUP-01: the grant source is chosen from host-persisted facts only —
+ * - no caller runId and no host Run link on the session → explicit
+ *   project/session grant inside the session workDir/projectDir (no fake
+ *   Task/Run is created);
+ * - a runId or host Run link exists → run-bound grant derived from the
+ *   persisted Run link + Task execution contract; ended/cancelled/revoked/
+ *   missing links fail closed.
+ * The purpose field is kept only as an audit label, never as an authorization
+ * input.
  */
 export function buildSessionExecutionAuthorization(
   store: AdeStore,
@@ -125,7 +130,12 @@ export function buildSessionExecutionAuthorization(
   const project = store.getProject(session.projectId)
   const labels = { purpose: session.purpose, surface: session.surface }
 
-  if (session.purpose === 'interactive') {
+  // CLEANUP-01: decide by host Run linkage, not by the purpose field.
+  // A task_run session is always created together with its Run link; a caller
+  // passing an explicit runId always takes the run-bound path (fail closed on
+  // a missing/mismatched link).
+  const links = store.listAgentSessionRunLinks(session.id)
+  if (!input.runId && links.length === 0) {
     const scopeId = 'session:' + session.id
     const grantRef = 'session-grant:' + session.id
     if (!project) {
@@ -164,7 +174,6 @@ export function buildSessionExecutionAuthorization(
 
   // Business task_run session: bind to the persisted run link; never infer from
   // model output or from another project's session.
-  const links = store.listAgentSessionRunLinks(session.id)
   const linkedActive = links.find((link) => {
     const candidate = store.getAgentRun(link.runId)
     return candidate && (candidate.status === 'running' || candidate.status === 'queued')

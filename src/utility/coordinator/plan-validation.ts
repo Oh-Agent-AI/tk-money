@@ -34,6 +34,8 @@ import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
 import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
+import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
+import { hostNativeSessionPolicy } from './host-native-session-policy'
 import type { AdeStore } from '../db/store'
 
 export { browserOriginsInRequest } from '../../shared/browser-source-authorization'
@@ -285,7 +287,28 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
     return { issues, item: null }
   }
-  const execution = parsed.execution
+  const binding = store.getRuntimeBinding(agentRole, projectId)
+  const runtimeCapabilityOptions = hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+  const hostPolicy = hostNativeSessionPolicy()
+  const selection = selectHostExecutionRuntimeMode({
+    execution: parsed.execution,
+    runtimeId: binding.runtimeId,
+    capabilityOptions: runtimeCapabilityOptions,
+    policy: hostPolicy.selection,
+    allowPaidAutomation: hostPolicy.allowPaidAutomation,
+    estimatedCostUsd: Number.isFinite(draft.estimatedCostUsd) ? draft.estimatedCostUsd : 0
+  })
+  const execution = selection.execution ?? parsed.execution
+  if (
+    hostPolicy.selection !== 'off' &&
+    selection.required &&
+    !selection.selected &&
+    execution.runtimeMode !== 'workspace'
+  ) {
+    add(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE, 'execution.runtimeMode',
+      selection.reason ?? '任务需要宿主已验证的 native_session 能力',
+      '为该角色绑定并通过宿主核验 native_session 的 Runtime，或改用受控工作区/推理方案。')
+  }
 
   // HC-03：warmup 账号可以读取商品资料、做内部研究或离线草稿；只有对外推广/挂车
   // （publish、渠道角色、视频/内容包产出等）引用 SKU 才被拒。实际发布/挂车仍由下文
@@ -340,11 +363,10 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       add(PLAN_ISSUE_CODES.EXECUTOR_ROLE_NOT_AUTHORIZED, 'execution.executorId', '任务角色没有调用该执行能力的授权',
         '选择当前角色已获授权的能力，或提交符合工具授权的分工。')
     }
-    const binding = store.getRuntimeBinding(agentRole, projectId)
     const runtimeGap = executionRuntimeGapReason(
       { execution, executionContractError: null, agentRole },
       binding.runtimeId,
-      hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+      runtimeCapabilityOptions
     )
     if (runtimeGap) add(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE, 'execution.runtimeId', runtimeGap,
       '为该角色绑定可用的 Runtime，或提交人工执行方案。')

@@ -501,9 +501,12 @@ export function decideExecutionAuthorization(input: {
       const reason = resolution.verified
         ? '动作 ' + action + ' 需要宿主已验证能力 ' + rule.requiresVerifiedCapability + '：能力快照的验证证据不是宿主记录（' + (evidenceRef ?? '缺失') + '），按未验证处理'
         : '动作 ' + action + ' 需要宿主已验证能力 ' + rule.requiresVerifiedCapability + '：' + (resolution.reason ?? '尚未验证')
-      // Production business runs (runId bound) may not execute on an
-      // unverified isolation profile; interactive sessions stay supervised and
-      // route to human approval instead of auto-allowing.
+      // CLEANUP-01 retained distinction (no purpose/surface read): a Run-bound
+      // business grant (host Run link → context.runId) has no interactive human
+      // supervising each step, so an unverified isolation profile is denied
+      // outright; a session-scoped supervised grant routes to explicit human
+      // approval instead of auto-allowing. Both decisions come from the same
+      // entry and never let an unverified capability auto-allow.
       if (context?.runId) {
         return deny('capability_unverified', reason, validGrant.grantRef)
       }

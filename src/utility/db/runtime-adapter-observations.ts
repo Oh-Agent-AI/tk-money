@@ -19,10 +19,15 @@
 import { randomUUID } from 'node:crypto'
 import type {
   RuntimeAdapterCapabilityOptions,
+  RuntimeAdapterCapabilityRecord,
   RuntimeAdapterObservation,
   RuntimeAdapterObservationInput
 } from '../../shared/runtime-adapter-capability'
-import { isHostRuntimeObservationSource } from '../../shared/runtime-adapter-capability'
+import {
+  DEFAULT_RUNTIME_ADAPTER_REGISTRY,
+  HOST_SESSION_ADAPTER_VERIFICATION_SOURCE,
+  isHostRuntimeObservationSource
+} from '../../shared/runtime-adapter-capability'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 
@@ -174,13 +179,51 @@ export function replaceRuntimeAdapterObservations(
 }
 
 /**
+ * REL-06: derive a host verification record for the native_session capability
+ * from observations written with the dedicated host session-verification
+ * source. Only verified rows produce a record; the fingerprint (runtime,
+ * adapterVersion, os, configDigest) comes from the observation itself so the
+ * existing HC-16 matching/conflict rules apply unchanged.
+ */
+export function hostSessionAdapterVerificationRecords(
+  observations: readonly RuntimeAdapterObservation[]
+): RuntimeAdapterCapabilityRecord[] {
+  return observations
+    .filter(
+      (observation) =>
+        observation.source === HOST_SESSION_ADAPTER_VERIFICATION_SOURCE &&
+        observation.result === 'verified'
+    )
+    .map((observation) => ({
+      runtime: observation.runtime,
+      adapterVersion: observation.adapterVersion,
+      os: observation.os,
+      configDigest: observation.configDigest,
+      capabilities: {
+        supportsWorkspace: false,
+        nativeToolIsolation: 'none' as const,
+        nativeSession: true
+      },
+      verifiedAt: observation.verifiedAt,
+      result: 'verified' as const,
+      evidence: `${observation.source}:${observation.id ?? 'recorded'}`
+    }))
+}
+
+/**
  * Options for the wiring path: planning/execution passes host observations
  * (even an empty list) so a missing fingerprint fails closed instead of
- * falling back to the legacy static Runtime-name admission.
+ * falling back to the legacy static Runtime-name admission. REL-06 also makes
+ * host-verified session adapter records available to the same lookup.
  */
 export function hostRuntimeAdapterCapabilityOptions(
   store: AdeStore,
   runtimeId: string
 ): RuntimeAdapterCapabilityOptions {
-  return { hostObservations: listRuntimeAdapterObservations(store, runtimeId) }
+  const hostObservations = listRuntimeAdapterObservations(store, runtimeId)
+  const sessionRecords = hostSessionAdapterVerificationRecords(hostObservations)
+  return {
+    hostObservations,
+    registry: [...DEFAULT_RUNTIME_ADAPTER_REGISTRY, ...sessionRecords]
+  }
 }

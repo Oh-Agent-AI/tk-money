@@ -22,6 +22,7 @@ import { cancelTaskRun, runTaskExecutor, stopTaskRun } from '../executor/task-ex
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createAbortError } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
+import { seedVerifiedSessionObservation } from './helpers/session-adapter-observation-fixtures'
 
 const tempDirs: string[] = []
 
@@ -95,6 +96,8 @@ function setup(behavior: FakeBehavior = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tk-native-session-exec-'))
   tempDirs.push(dir)
   const store = new AdeStore(':memory:')
+  // REL-06：原生会话准入消费宿主验证记录（未验证默认不放行），夹具通过宿主 API 登记核验。
+  seedVerifiedSessionObservation(store)
   const guardrails = new GuardrailEngine(store, getToolSpec)
   const drivers: FakeDriver[] = []
   const service = new AgentSessionService(store, {

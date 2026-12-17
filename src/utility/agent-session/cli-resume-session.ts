@@ -20,9 +20,14 @@ import { createStopTimeoutError, type AgentStopResult } from './stop-result'
  * 与架构调研文档 §13.3 P3.2 的定位一致：「多轮但每轮一个进程」，
  * 能力上没有流式增量、工具卡与权限审批——事件只有 text / turn-end。
  */
+/**
+ * 兼容读取旧 MCode `--session` 的适配器类型；CLEANUP-02 起支持的 resumable CLI
+ * Runtime 列表由共享描述表派生（当前仅 cli_zcode），cli_mcode 不再列入支持列表，
+ * 旧分支保留给已有兼容测试与 CLEANUP-07 决策。
+ */
 export type CliResumeRuntimeId = 'cli_zcode' | 'cli_mcode'
 
-export const CLI_RESUME_RUNTIMES: readonly CliResumeRuntimeId[] = ['cli_zcode', 'cli_mcode']
+export { CLI_RESUME_RUNTIMES } from '../../shared/runtime-descriptors'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver）。 */
 export const CLI_RESUME_SESSION_ADAPTER_VERSION = 'cli-resume-session/v1'

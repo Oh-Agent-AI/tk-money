@@ -16,7 +16,6 @@ import {
   MAX_TOOL_ACTIONS,
   MAX_VIDEO_ASSEMBLY_INPUTS,
   MIN_MAX_TOOL_TURNS,
-  NATIVE_SESSION_RUNTIME_IDS,
   OUTPUT_KEY_MAX_LENGTH,
   OUTPUT_KINDS,
   RUNTIME_PROVIDER_IDS,
@@ -32,8 +31,10 @@ import { normalizeBrowserInteractionTestOrigins, normalizeResearchOrigins } from
 import {
   agentCapabilitySnapshotFromAdapterRecord,
   isAgentCapabilityVerified,
+  type AgentCapabilityKey,
   type AgentCapabilitySnapshot
 } from './agent-capabilities'
+import { isSessionCapableRuntime } from './runtime-descriptors'
 import {
   resolveRuntimeAdapterCapability,
   type RuntimeAdapterCapabilityOptions,
@@ -69,7 +70,6 @@ export { EXECUTOR_IDS }
 const EXECUTOR_ID_SET: ReadonlySet<string> = new Set(EXECUTOR_IDS)
 const RUNTIME_ID_SET: ReadonlySet<string> = new Set(RUNTIME_PROVIDER_IDS)
 const OUTPUT_KIND_SET: ReadonlySet<string> = new Set(OUTPUT_KINDS)
-const NATIVE_SESSION_RUNTIME_SET: ReadonlySet<string> = new Set(NATIVE_SESSION_RUNTIME_IDS)
 
 export const VIDEO_ASSEMBLY_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set(['raw_footage', 'generated_video'])
 
@@ -276,6 +276,92 @@ export function workspaceRuntimeGapReason(
     return `当前 Runtime ${runtimeId} 没有接入受控工作区模式：${capability.reason ?? '隔离能力未验证'}。需使用已验证的 Runtime，或重新规划为推理模式。`
   }
   return null
+}
+
+export interface NativeSessionRuntimeCapability {
+  supportsNativeSession: boolean
+  structurallyCapable: boolean
+  status?: RuntimeAdapterCapabilityStatus
+  reason?: string
+  verification?: Pick<
+    RuntimeAdapterCapabilityRecord,
+    'adapterVersion' | 'os' | 'configDigest' | 'verifiedAt' | 'result'
+  >
+  /** Host-verified capability passport derived from the admitted HC-16 record. */
+  capabilityPassport?: AgentCapabilitySnapshot
+}
+
+/**
+ * REL-06: native_session admission consumes the capability passport instead of
+ * trusting membership in the Runtime id list. The Runtime must be structurally
+ * session-capable (descriptor table) AND the host-owned verification record
+ * matching the observed fingerprint must verify `native_session`.
+ * Driver declarations, old `capabilities` booleans and the id list never admit.
+ */
+export function nativeSessionRuntimeCapability(
+  runtimeId: RuntimeProviderId | string,
+  options: RuntimeAdapterCapabilityOptions = {}
+): NativeSessionRuntimeCapability {
+  if (!isSessionCapableRuntime(runtimeId)) {
+    return {
+      supportsNativeSession: false,
+      structurallyCapable: false,
+      reason: `Runtime ${runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）；请绑定支持会话的 Runtime 或重新规划。`
+    }
+  }
+  const resolution = resolveRuntimeAdapterCapability(runtimeId, options)
+  const passport =
+    resolution.verified && resolution.record
+      ? agentCapabilitySnapshotFromAdapterRecord(resolution.record)
+      : null
+  const supportsNativeSession = resolution.verified && isAgentCapabilityVerified(passport, 'native_session')
+  const reason = supportsNativeSession
+    ? undefined
+    : `Runtime ${runtimeId} 没有宿主已验证的 native_session 能力记录，按未验证处理并拒绝原生会话任务：${resolution.reason ?? '能力护照未验证 native_session'}`
+  return {
+    supportsNativeSession,
+    structurallyCapable: true,
+    status: resolution.status,
+    ...(reason ? { reason } : {}),
+    ...(resolution.record
+      ? {
+          verification: {
+            adapterVersion: resolution.record.adapterVersion,
+            os: resolution.record.os,
+            configDigest: resolution.record.configDigest,
+            verifiedAt: resolution.record.verifiedAt,
+            result: resolution.record.result
+          }
+        }
+      : {}),
+    ...(passport ? { capabilityPassport: passport } : {})
+  }
+}
+
+export function nativeSessionRuntimeGapReason(
+  runtimeId: RuntimeProviderId | string,
+  options: RuntimeAdapterCapabilityOptions = {}
+): string | null {
+  const capability = nativeSessionRuntimeCapability(runtimeId, options)
+  return capability.supportsNativeSession
+    ? null
+    : (capability.reason ?? `Runtime ${runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）`)
+}
+
+/**
+ * REL-06: capability keys a task actually needs, decided from its explicit
+ * execution contract only. Unrelated capabilities (image, tree usage, cost,
+ * descendants cancel, ...) are never required globally. The one-shot
+ * inference / legacy paths keep their existing admission and are not newly
+ * gated here.
+ */
+export function executionRequiredCapabilityKeys(
+  execution: Pick<TaskExecution, 'mode' | 'executorId' | 'runtimeMode'> | null | undefined
+): AgentCapabilityKey[] {
+  if (!execution || execution.mode !== 'agent' || execution.executorId !== 'generic_agent') return []
+  if (execution.runtimeMode === 'native_session') return ['native_session']
+  if (execution.runtimeMode === 'workspace') return ['tools.workspace']
+  return []
 }
 
 /** 对外发布由人工完成的渠道角色；发布任务与渠道角色任务只能走 human。 */
@@ -717,8 +803,12 @@ export function classifyExecution(input: {
     if (execution.executorId !== 'generic_agent') {
       return { kind: 'blocked', execution, reason: '浏览器只读研究工具只由通用 Agent 执行器提供。' }
     }
-    if (execution.runtimeMode !== 'workspace') {
-      return { kind: 'blocked', execution, reason: '浏览器只读研究工具仅在受控工作区模式（runtimeMode=workspace）可用。' }
+    if (execution.runtimeMode !== 'workspace' && execution.runtimeMode !== 'native_session') {
+      return {
+        kind: 'blocked',
+        execution,
+        reason: '浏览器只读研究工具仅在受控工作区模式（runtimeMode=workspace）或宿主已验证的原生会话模式（runtimeMode=native_session）可用。'
+      }
     }
     const normalizedOrigins = execution.browserResearch.allowInteractionTest === true
       ? normalizeBrowserInteractionTestOrigins(execution.browserResearch.allowedOrigins)
@@ -807,11 +897,10 @@ export function executionRuntimeGapReason(
     const workspaceGap = workspaceRuntimeGapReason(runtimeId, options)
     if (workspaceGap) return workspaceGap
   }
-  if (
-    dispatch.execution.runtimeMode === 'native_session' &&
-    !NATIVE_SESSION_RUNTIME_SET.has(runtimeId)
-  ) {
-    return `Runtime ${runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）；请绑定支持会话的 Runtime 或重新规划。`
+  if (dispatch.execution.runtimeMode === 'native_session') {
+    // REL-06: 消费能力护照与宿主验证记录，不再因 Runtime 在列表中就放行。
+    const nativeGap = nativeSessionRuntimeGapReason(runtimeId, options)
+    if (nativeGap) return nativeGap
   }
   if (dispatch.executorId !== 'generic_agent' || isUsableAgentRuntime(runtimeId)) return null
   return `角色 ${task.agentRole} 当前绑定 ${runtimeId}，没有可用的 Agent。通用文本执行不会开始，也不会改走视频复刻或带货。`

@@ -263,6 +263,39 @@ function nowIso(): string {
   return new Date().toISOString()
 }
 
+/**
+ * CLEANUP-03：native 会话与一次性 structured CLI 共用的交付解析（纯函数）。
+ * 保留原有截断 rawOutput、字段级 Zod issues、非 JSON 输出与路径安全诊断。
+ */
+function parseGenericDeliveryPayload(input: {
+  multi: boolean
+  data: unknown
+  outputs: GenericOutput[]
+  firstOutput: GenericOutput
+  runWorkDir: string
+}): { summary: string; deliveries: ReturnType<typeof verifyDeliveries> } {
+  const { multi, data, outputs, firstOutput, runWorkDir } = input
+  if (multi) {
+    const parsed = GenericMultiDeliverySchema.parse(data)
+    return { summary: parsed.summary, deliveries: verifyDeliveries(outputs, parsed.deliveries) }
+  }
+  const parsed = GenericDeliverySchema.safeParse(data)
+  const body = parsed.success ? parsed.data.body.trim() : ''
+  if (!parsed.success || !body) {
+    throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
+  }
+  for (const output of parsed.data.outputs ?? []) {
+    const claimed = output.path?.trim()
+    if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
+      throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
+    }
+  }
+  return {
+    summary: parsed.data.summary.trim(),
+    deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>
+  }
+}
+
 function isBrainCliRuntime(runtimeId: RuntimeBinding['runtimeId']): runtimeId is BrainCliRuntimeId {
   return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
 }
@@ -862,54 +895,44 @@ export async function executeGenericAgentTask(ctx: {
           logPath,
           `[native-session] turn-end session=${session.id} stop=${sendResult.stopReason} chars=${sendResult.text.length}`
         )
-        const data = extractJsonValue(sendResult.text)
-        if (multi) {
-          const parsed = GenericMultiDeliverySchema.parse(data)
-          summary = parsed.summary
-          modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
-          deliveries = verifyDeliveries(outputs, parsed.deliveries)
-        } else {
-          const parsed = GenericDeliverySchema.safeParse(data)
-          const body = parsed.success ? parsed.data.body.trim() : ''
-          if (!parsed.success || !body) {
-            throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
-          }
-          for (const output of parsed.data.outputs ?? []) {
-            const claimed = output.path?.trim()
-            if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
-              throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
-            }
-          }
-          summary = parsed.data.summary.trim()
-          modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
-          deliveries = [{ ...firstOutput, body }]
-        }
+        const parsed = parseGenericDeliveryPayload({
+          multi,
+          data: extractJsonValue(sendResult.text),
+          outputs,
+          firstOutput,
+          runWorkDir
+        })
+        summary = parsed.summary
+        modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
+        deliveries = parsed.deliveries
       } else if (multi) {
         const result = await cliRunner({
           ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
         })
-        const parsed = GenericMultiDeliverySchema.parse(result.data)
+        const parsed = parseGenericDeliveryPayload({
+          multi,
+          data: result.data,
+          outputs,
+          firstOutput,
+          runWorkDir
+        })
         summary = parsed.summary
         modelUsed = result.modelUsed
-        deliveries = verifyDeliveries(outputs, parsed.deliveries)
+        deliveries = parsed.deliveries
       } else {
         const result = await cliRunner({
           ...request, jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA, zodSchema: GenericDeliverySchema
         })
-        const parsed = GenericDeliverySchema.safeParse(result.data)
-        const body = parsed.success ? parsed.data.body.trim() : ''
-        if (!parsed.success || !body) {
-          throw new Error('Agent 自报完成但没有必需的正文输出，不登记交付')
-        }
-        for (const output of parsed.data.outputs ?? []) {
-          const claimed = output.path?.trim()
-          if (claimed && !pathInsideRoot(runWorkDir, claimed)) {
-            throw new Error(`输出路径不在本次 Run 目录内（${claimed}），不登记可信结果`)
-          }
-        }
-        summary = parsed.data.summary.trim()
+        const parsed = parseGenericDeliveryPayload({
+          multi,
+          data: result.data,
+          outputs,
+          firstOutput,
+          runWorkDir
+        })
+        summary = parsed.summary
         modelUsed = result.modelUsed
-        deliveries = [{ ...firstOutput, body }]
+        deliveries = parsed.deliveries
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

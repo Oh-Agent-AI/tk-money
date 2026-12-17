@@ -302,23 +302,45 @@ export function agentCapabilityClaimsFromAdapterRecord(
   record: RuntimeAdapterCapabilityRecord
 ): AgentCapabilityClaim[] {
   const scope = record.capabilities.nativeToolIsolation
+  const nativeSession = record.capabilities.nativeSession
+  const claims: AgentCapabilityClaim[] = []
   if (record.result !== 'verified') {
-    return [{ key: 'tools.workspace', state: 'unverified', scope }]
+    claims.push({ key: 'tools.workspace', state: 'unverified', scope })
+    if (nativeSession !== undefined) {
+      claims.push({
+        key: 'native_session',
+        state: nativeSession === true ? 'unverified' : 'unsupported'
+      })
+    }
+    return claims
   }
   if (record.capabilities.supportsWorkspace === true && scope === 'allowlist') {
-    return [
-      {
-        key: 'tools.workspace',
+    claims.push({
+      key: 'tools.workspace',
+      state: 'verified',
+      scope: 'allowlist',
+      evidenceRef: adapterRecordEvidenceRef(record)
+    })
+  } else if (record.capabilities.supportsWorkspace === false && scope === 'none') {
+    claims.push({ key: 'tools.workspace', state: 'unsupported', scope })
+  } else {
+    claims.push({ key: 'tools.workspace', state: 'unverified', scope })
+  }
+  // REL-06: only an explicit host verification record field may produce a
+  // verified native_session claim. Records predating REL-06 (field undefined)
+  // keep every other capability unverified via normalization.
+  if (nativeSession !== undefined) {
+    if (nativeSession === true) {
+      claims.push({
+        key: 'native_session',
         state: 'verified',
-        scope: 'allowlist',
         evidenceRef: adapterRecordEvidenceRef(record)
-      }
-    ]
+      })
+    } else {
+      claims.push({ key: 'native_session', state: 'unsupported' })
+    }
   }
-  if (record.capabilities.supportsWorkspace === false && scope === 'none') {
-    return [{ key: 'tools.workspace', state: 'unsupported', scope }]
-  }
-  return [{ key: 'tools.workspace', state: 'unverified', scope }]
+  return claims
 }
 
 /** Snapshot view of one HC-16 record, with every other capability explicitly unverified. */
