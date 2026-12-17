@@ -492,12 +492,17 @@ export class AgentSessionService {
       active.controller.abort(createAbortError('Agent session turn cancelled'))
       // 当前回合可能正停在等待人工审批上：一并拒绝这条会话尚未答复的权限请求，
       // 让驱动侧的权限请求收尾，避免 resolver 悬着占住会话的空闲回收。
-      for (const key of [...this.permissionResolvers.keys()]) {
-        if (!key.startsWith(`${sessionId}:`)) continue
-        this.answerPermission(sessionId, key.slice(sessionId.length + 1), null)
-      }
+      this.denyPendingPermissions(sessionId)
     }
     return true
+  }
+
+  /** 取消当前回合或关闭会话时，把这条会话尚未答复的权限请求按拒绝收尾（optionId=null） */
+  private denyPendingPermissions(sessionId: string): void {
+    for (const key of [...this.permissionResolvers.keys()]) {
+      if (!key.startsWith(`${sessionId}:`)) continue
+      this.answerPermission(sessionId, key.slice(sessionId.length + 1), null)
+    }
   }
 
   /** 一个回合：组装发给驱动的文字 → user 事件入流（只存原话）→ prompt → 结束时清理 */
@@ -672,6 +677,8 @@ export class AgentSessionService {
   }
 
   close(sessionId: string): void {
+    // 会话结束使尚未答复的权限请求失效：按拒绝收尾，避免残留 resolver 拖到 5 分钟超时
+    this.denyPendingPermissions(sessionId)
     this.manager.close(sessionId)
     // 会话已结束：不再有可取消的活动回合（在途 prompt 会随进程关闭自行收尾）
     this.activePrompts.delete(sessionId)
@@ -797,16 +804,16 @@ export class AgentSessionService {
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
         // 驱动启动时报告的模型记下来，作为 send 返回值里 modelUsed 的来源
         this.models.set(current.id, started.modelUsed ?? null)
-        // resume 型适配器在无历史会话时返回空串，此时不要把空串写进库
-        if (started.sessionId && started.sessionId !== previousNativeId) {
-          const updated = this.store.updateAgentSession(current.id, {
-            nativeSessionId: started.sessionId,
-            modelOverride,
-            effort,
-            status: 'active'
-          })
-          this.sessionsById.set(current.id, updated)
-        }
+        // 驱动启动成功就是一次成功激活/续接：记录回到 active（即使原生会话 id 没变，
+        // 例如关闭或重启后按 same native id 续接，或 resume 型无历史会话返回空串）。
+        // 空串不能覆盖已有的 nativeSessionId，沿用记录里的旧值。
+        const updated = this.store.updateAgentSession(current.id, {
+          nativeSessionId: started.sessionId || current.nativeSessionId,
+          modelOverride,
+          effort,
+          status: 'active'
+        })
+        this.sessionsById.set(current.id, updated)
         // 面板会话：新原生会话首条消息带指路行；续接失败退回新开时落 notice 并带对话摘录（spec §8.4）
         if (current.surface === 'panel') {
           if (!previousNativeId) {

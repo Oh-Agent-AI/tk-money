@@ -56,12 +56,18 @@ async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<voi
   }
 }
 
-function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+function deferred<T = void>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+} {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
     resolve = res
+    reject = rej
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 interface FakePromptContext {
@@ -195,6 +201,122 @@ function waitForAbort(signal: AbortSignal | undefined): Promise<never> {
     })
   })
 }
+
+describe('AgentSessionService lifecycle: close is not cancel, resume restores the same session', () => {
+  it('close during an active turn ends it as an error (not cancelled), denies pending permissions, keeps the transcript and is resumable', async () => {
+    const pending = deferred<AgentPromptResult>()
+    let permissionDecision: Promise<unknown> | undefined
+    const fx = setup({
+      nativeSessionId: 'native-close',
+      prompt: async ({ driverOptions, driverIndex, emit, text }) => {
+        if (driverIndex > 0) {
+          emit({ type: 'text', text: `恢复后:${text}` })
+          emit({ type: 'turn-end', stopReason: 'end_turn' })
+          return { stopReason: 'end_turn', text: `恢复后:${text}` }
+        }
+        permissionDecision = Promise.resolve(
+          driverOptions.onPermission?.({
+            requestId: 21,
+            sessionId: 'native-close',
+            title: '写文件',
+            options: [{ optionId: 'allow', name: '允许' }]
+          })
+        )
+        return pending.promise
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+    const sending = fx.service.send(session.id, '正在跑的任务')
+    await waitFor(() => fx.events.some((record) => record.event.type === 'permission'))
+
+    // 结束会话不是取消当前回合：close 收掉进程，在途 prompt 由驱动以普通错误收尾
+    fx.service.close(session.id)
+    expect(fx.service.cancelTurn(session.id)).toBe(false)
+    pending.reject(new Error('fake driver session closed'))
+    await expect(sending).rejects.toThrow('fake driver session closed')
+
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.drivers[0].isClosed).toBe(true)
+    expect(fx.drivers[0].closeCalls).toBe(1)
+    // 关闭让挂起审批按拒绝失效（不是 5 分钟后才悬空 resolver）
+    await expect(permissionDecision).resolves.toBeNull()
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.map((event) => event.type)).toContain('permission-answer')
+    expect(rows.map((event) => event.type)).toContain('user')
+    // 没有伪造 turn-end{cancelled}：close 的失败仍是失败
+    expect(
+      rows.some(
+        (event) =>
+          event.type === 'turn-end' &&
+          (event.payload as { stopReason?: string }).stopReason === 'cancelled'
+      )
+    ).toBe(false)
+    expect(fx.service.listSessionSummaries(fx.projectId)[0]).toMatchObject({
+      id: session.id,
+      status: 'closed',
+      resident: false
+    })
+    // 重复 close 幂等：不会多关一次驱动
+    fx.service.close(session.id)
+    expect(fx.drivers[0].closeCalls).toBe(1)
+
+    // 关闭后会话记录和对话都还在，resume 用同一个 nativeSessionId 重新拉起
+    const resumed = await fx.service.resume(session.id)
+    expect(resumed.id).toBe(session.id)
+    expect(resumed.status).toBe('active')
+    expect(fx.drivers).toHaveLength(2)
+    expect(fx.drivers[1].driverOptions.resumeSessionId).toBe('native-close')
+    expect(fx.service.listEvents(session.id).filter((event) => event.type === 'user')).toHaveLength(1)
+
+    const next = await fx.service.send(session.id, '继续聊')
+    expect(next.stopReason).toBe('end_turn')
+    expect(next.text).toBe('恢复后:继续聊')
+    expect(fx.service.listEvents(session.id).filter((event) => event.type === 'user')).toHaveLength(2)
+  })
+
+  it('send on a closed session re-acquires a driver with the stored native session id and marks the record active again', async () => {
+    const fx = setup({
+      nativeSessionId: 'native-reopen',
+      prompt: async ({ emit, text }) => {
+        emit({ type: 'text', text: `回复:${text}` })
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text: `回复:${text}` }
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+    await fx.service.send(session.id, '第一轮')
+    fx.service.close(session.id)
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('closed')
+    expect(fx.service.listSessionSummaries(fx.projectId)[0]).toMatchObject({
+      status: 'closed',
+      resident: false
+    })
+
+    // 不显式 resume，直接 send 也会按记录里的原生会话 id 续接，并把状态恢复为 active
+    const result = await fx.service.send(session.id, '关掉后直接发')
+    expect(result.stopReason).toBe('end_turn')
+    expect(result.text).toBe('回复:关掉后直接发')
+    expect(fx.store.getAgentSession(session.id)?.status).toBe('active')
+    expect(fx.drivers).toHaveLength(2)
+    expect(fx.drivers[1].driverOptions.resumeSessionId).toBe('native-reopen')
+    expect(fx.service.listSessionSummaries(fx.projectId)[0]).toMatchObject({
+      status: 'active',
+      resident: true
+    })
+
+    // 已经 active 且 resident 时再 resume：不新建驱动、不丢历史
+    const resumed = await fx.service.resume(session.id)
+    expect(resumed.status).toBe('active')
+    expect(fx.drivers).toHaveLength(2)
+    expect(fx.service.listEvents(session.id).filter((event) => event.type === 'user')).toHaveLength(2)
+  })
+})
 
 describe('AgentSessionService.cancelTurn', () => {
   it('aborts the active turn signal, normalizes cancellation, keeps the session and driver alive, then allows another send', async () => {
