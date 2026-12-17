@@ -536,4 +536,67 @@ rl.on('line', (line) => {
       await session.waitForExit()
     }
   }, 30_000)
+
+  it('spawns an isolated bundled command without unrelated host secrets', async () => {
+    const dir = makeTempDir('dsh-session-env-')
+    const script = join(dir, 'agent.mjs')
+    const envFile = join(dir, 'child-env.json')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env))
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-env-1', configOptions: [] } })
+  }
+})
+`,
+      'utf-8'
+    )
+
+    const previous = new Map<string, string | undefined>()
+    for (const key of ['TK_MONEY_TEST_SECRET', 'ADE_DATA_DIR', 'DSH_HOME']) {
+      previous.set(key, process.env[key])
+    }
+    process.env.TK_MONEY_TEST_SECRET = 'do-not-leak'
+    process.env.ADE_DATA_DIR = join(dir, 'host-data')
+    process.env.DSH_HOME = join(dir, 'host-home')
+
+    const session = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: {
+        ...commandFor(script),
+        envPolicy: 'isolated',
+        dshSource: 'bundled',
+        dshVersion: '0.3.0-rc.3',
+        env: { DSH_HOME: join(dir, 'isolated-home'), DSH_AGENTS_HOME: join(dir, 'isolated-agents') }
+      }
+    })
+
+    try {
+      await session.start()
+      const childEnv = JSON.parse(readFileSync(envFile, 'utf-8')) as Record<string, string>
+      expect(childEnv.DSH_HOME).toBe(join(dir, 'isolated-home'))
+      expect(childEnv.DSH_AGENTS_HOME).toBe(join(dir, 'isolated-agents'))
+      expect(childEnv.TK_MONEY_TEST_SECRET).toBeUndefined()
+      expect(childEnv.ADE_DATA_DIR).toBeUndefined()
+      expect(childEnv.DSH_HOME).not.toBe(join(dir, 'host-home'))
+      expect(readFileSync(join(dir, 'run.log'), 'utf-8')).toContain(
+        'source=bundled version=0.3.0-rc.3'
+      )
+    } finally {
+      session.close()
+      await session.waitForExit()
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }, 30_000)
 })

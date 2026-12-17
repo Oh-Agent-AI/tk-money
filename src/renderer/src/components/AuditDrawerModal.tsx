@@ -27,7 +27,7 @@ import type {
 } from '@shared/contracts'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
-import { runtimeRealRunBadge } from './chat/agent-switcher-helpers'
+import { runtimeRealRunBadge, runtimeSourceBadge } from './chat/agent-switcher-helpers'
 import { AgentSessionSettingsSection } from './settings/AgentSessionSettingsSection'
 import { BrowserDiagnostics } from './settings/BrowserDiagnostics'
 
@@ -361,6 +361,17 @@ export function EngineSettingsContent() {
                       </div>
 
                       <div className="flex items-center gap-2 text-[11px] font-mono text-fg-subtle flex-wrap">
+                        {(() => {
+                          const sourceBadge = runtimeSourceBadge(rt)
+                          return sourceBadge ? (
+                            <span
+                              className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${sourceBadge.className}`}
+                              title={sourceBadge.title}
+                            >
+                              {sourceBadge.label}
+                            </span>
+                          ) : null
+                        })()}
                         <span>{rt.version ?? '未检出版本'}</span>
                         {rt.resolvedPath && (
                           <span
@@ -383,10 +394,12 @@ export function EngineSettingsContent() {
                         title={
                           rt.available
                             ? '本机检测到该 CLI。只代表命令存在，不代表推理能跑通。'
-                            : '本机没有检测到该 CLI。'
+                            : rt.source === 'bundled'
+                              ? rt.note || 'TK-Money 内置 DSH 不可用（不会回退到外部版本）。'
+                              : '本机没有检测到该 CLI。'
                         }
                       >
-                        {rt.available ? '已安装' : '未安装'}
+                        {rt.available ? '已安装' : rt.source === 'bundled' ? '内置不可用' : '未安装'}
                       </span>
                       {(() => {
                         const realRunBadge = runtimeRealRunBadge(rt)
@@ -1077,4 +1090,3 @@ export function DiagnosticsSettingsContent() {
     </div>
   )
 }
-

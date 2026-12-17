@@ -1514,8 +1514,13 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
         const dsh = byId.get('cli_dsh')!
         expect(dsh.category).toBe('brain')
         expect(dsh.supportsStructuredSchema).toBe(false)
+        // DSH-01：检测结果必须标明来源；本仓库尚未暂存内置 runtime 时是 external（不是 bundled）
+        expect(['bundled', 'external']).toContain(dsh.source)
         if (dsh.available) {
           expect(dsh.resolvedPath).toBeTruthy()
+          if (dsh.source === 'bundled') {
+            expect(dsh.version).toBe('0.3.0-rc.3')
+          }
         }
 
         const mcode = byId.get('cli_mcode')!

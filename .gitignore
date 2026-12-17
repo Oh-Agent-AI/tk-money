@@ -12,3 +12,7 @@ dist/
 debug.log
 .tmp-build/
 .tmp-spike-build/
+
+# DSH-01：TK-Money 内置 DSH 的暂存目录（Node 运行时 + 官方 npm 包，体积大且含第三方代码）
+# 只在本机按文档暂存/校验，不进 git；打包时由安装器复制到 resources/dsh-runtime。
+resources/dsh-runtime/

@@ -146,6 +146,28 @@ export function runtimeStatusBadges(
   return badges
 }
 
+/**
+ * DSH 来源徽标：bundled = TK-Money 自带固定版本；external = 本机已安装的外部 DSH。
+ * 没有 source（其他运行时或旧 fixture）时不显示，绝不猜测来源。
+ */
+export function runtimeSourceBadge(info: Pick<RuntimeInfo, 'source'>): RuntimeBadge | null {
+  if (info.source === 'bundled') {
+    return {
+      label: 'TK-Money 内置',
+      className: 'bg-info-surface text-info-fg border-info-fg/30',
+      title: '来源：TK-Money 自带固定版本的 DSH（bundled）。'
+    }
+  }
+  if (info.source === 'external') {
+    return {
+      label: '外部 DSH',
+      className: 'bg-warning-surface text-warning-fg border-warning-fg/30',
+      title: '来源：本机已安装的外部 DSH（external），不是 TK-Money 自带固定版本。'
+    }
+  }
+  return null
+}
+
 /** 不可用运行时的悬停说明：优先用探测给出的 note，否则统一「未安装」 */
 export function runtimeUnavailableReason(
   info: Pick<RuntimeInfo, 'available' | 'note'>
