@@ -15,6 +15,8 @@ export interface UtilityBridgeOptions {
   utilityPath: string
   dataDir: string
   skillsDir: string
+  /** TK-Money 内置 DSH 的暂存根目录（dev 为项目 resources/dsh-runtime，打包后为 resources/dsh-runtime） */
+  dshRuntimeDir?: string
   requestTimeoutMs?: number
   maxRestarts?: number
   onStatusChange?: (status: UtilityStatusEvent) => void
@@ -41,6 +43,7 @@ export class UtilityBridge {
   private readonly utilityPath: string
   private readonly dataDir: string
   private readonly skillsDir: string
+  private readonly dshRuntimeDir?: string
   private readonly requestTimeoutMs: number
   private readonly maxRestarts: number
   private readonly onStatusChange?: (status: UtilityStatusEvent) => void
@@ -59,6 +62,7 @@ export class UtilityBridge {
     this.utilityPath = options.utilityPath
     this.dataDir = options.dataDir
     this.skillsDir = options.skillsDir
+    this.dshRuntimeDir = options.dshRuntimeDir
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS
     this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS
     this.onStatusChange = options.onStatusChange
@@ -87,7 +91,8 @@ export class UtilityBridge {
       env: {
         ...process.env,
         ADE_DATA_DIR: this.dataDir,
-        ADE_SKILLS_DIR: this.skillsDir
+        ADE_SKILLS_DIR: this.skillsDir,
+        ...(this.dshRuntimeDir ? { ADE_DSH_RUNTIME_DIR: this.dshRuntimeDir } : {})
       },
       serviceName: 'tk-money-utility'
     })

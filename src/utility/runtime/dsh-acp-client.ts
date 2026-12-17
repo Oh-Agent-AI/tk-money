@@ -2,7 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
-import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
+import {
+  buildCliSpawnEnv,
+  resolveCliCommand,
+  resolveCliDshRuntime,
+  toSpawnableCommand,
+  type ResolvedCommand
+} from './cli-detector'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
 import type {
   AgentDriverEvent,
@@ -602,15 +608,27 @@ export class DshAcpSession {
       return { sessionId: this.sessionIdValue, modelUsed: this.modelUsedValue }
     }
     const profile = ACP_LAUNCH_PROFILES[this.runtimeId]
-    // G9：启动解析统一经过防弹窗包装；测试注入的 commandOverride 直接使用
-    const resolved =
-      this.opts.commandOverride ?? (await toSpawnableCommand(resolveCliCommand(profile.resolveId)))
+    // G9：启动解析统一经过防弹窗包装；测试注入的 commandOverride 直接使用。
+    // cli_dsh 用带来源的解析：内置候选校验失败时把原因带回错误信息（不回退外部版本）。
+    let unavailableReason: string | null = null
+    let resolved: ResolvedCommand | null
+    if (this.opts.commandOverride) {
+      resolved = this.opts.commandOverride
+    } else if (profile.resolveId === 'cli_dsh') {
+      const resolution = resolveCliDshRuntime()
+      unavailableReason = resolution.error
+      resolved = await toSpawnableCommand(resolution.command)
+    } else {
+      resolved = await toSpawnableCommand(resolveCliCommand(profile.resolveId))
+    }
     if (!resolved) {
-      throw new Error(profile.missingMessage)
+      throw new Error(unavailableReason ?? profile.missingMessage)
     }
 
+    const provenance = resolved.dshSource ? ` source=${resolved.dshSource}` : ''
+    const pinnedVersion = resolved.dshVersion ? ` version=${resolved.dshVersion}` : ''
     this.log(
-      `[${new Date().toISOString()}] [start] runtime=${this.runtimeId} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.runtimeId}${provenance}${pinnedVersion} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
     )
 
     this.child = spawn(resolved.executable, [...resolved.prefixArgs, ...profile.extraArgs], {
@@ -618,7 +636,8 @@ export class DshAcpSession {
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(resolved.env ?? {}) }
+      // 内置 DSH 只带白名单宿主环境 + 受控 DSH_HOME/DSH_AGENTS_HOME；外部 DSH 仍继承旧环境。
+      env: buildCliSpawnEnv(resolved)
     })
 
     this.child.on('error', (err) => {

@@ -5,6 +5,14 @@ import { tmpdir } from 'node:os'
 import { z } from 'zod'
 import type { RuntimeInfo, RuntimeProviderId, RuntimeTestResult } from '../../shared/contracts'
 import { getRuntimeRealRuns, runStructuredCli } from './cli-runner'
+import {
+  BUNDLED_DSH_VERSION,
+  buildBundledDshEnv,
+  resolveDshRuntime,
+  type DshRuntimeResolution,
+  type DshRuntimeSource,
+  type ResolveDshRuntimeOptions
+} from './dsh-runtime'
 import { killProcessTree } from './run-controller'
 
 export interface ResolvedCommand {
@@ -13,6 +21,15 @@ export interface ResolvedCommand {
   resolvedPath: string
   /** 启动该命令必须附带的环境变量（如 DSH 桌面版要 ELECTRON_RUN_AS_NODE=1） */
   env?: Record<string, string>
+  /**
+   * 未设置/inherit：继承宿主 process.env 后合并 env（所有既有外部 CLI 的旧行为）。
+   * isolated：只用 DSH 启动环境白名单 + env（TK-Money 内置 DSH 专用）。
+   */
+  envPolicy?: 'inherit' | 'isolated'
+  /** cli_dsh 来源标记；由 resolveCliDshRuntime 填写，其他运行时缺省。 */
+  dshSource?: DshRuntimeSource
+  /** bundled DSH 的固定版本，写入启动日志便于核对。 */
+  dshVersion?: string
 }
 
 interface ProbeOutput {
@@ -371,7 +388,12 @@ function resolveBinaryInDir(dir: string, binaryName: string): ResolvedCommand | 
   return null
 }
 
-function resolveBundledDsh(): ResolvedCommand | null {
+/**
+ * 历史路径：Windows 上已安装的 DeepSeek Harness 桌面版。
+ * 这是**外部** DSH，不是 TK-Money 自带的内置 runtime；这里保留原解析行为，
+ * 只是把名不副实的旧名字改掉，避免把外部桌面版误称为 bundled。
+ */
+function resolveExternalDshDesktopCommand(): ResolvedCommand | null {
   if (process.platform !== 'win32') return null
   const localAppData = process.env.LOCALAPPDATA ?? ''
   const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
@@ -407,16 +429,37 @@ function resolveBundledDsh(): ResolvedCommand | null {
   return null
 }
 
+function resolveExternalDshCommand(): ResolvedCommand | null {
+  // DSH 桌面版自带 CLI，但它不在 PATH 上；bin\dsh.cmd 又是「先启动 Electron 再进 cli.js」的 shim，
+  // 普通 shim 解析会只拿到 exe、丢掉 --expose-internals 和脚本参数，所以这里单独解析。
+  const desktop = resolveExternalDshDesktopCommand()
+  if (desktop) return desktop
+
+  const dirs = getSearchDirs('cli_dsh')
+  for (const dir of dirs) {
+    const found = resolveBinaryInDir(dir, CLI_BINARY_NAMES.cli_dsh)
+    if (found) return found
+  }
+  return null
+}
+
+/**
+ * cli_dsh 的完整解析（来源 + 失败原因）：供检测与 ACP 启动共用。
+ * 外部查找仍走原来的桌面版 → PATH/npm 顺序；内置候选校验失败不会调用它。
+ */
+export function resolveCliDshRuntime(
+  options: Omit<ResolveDshRuntimeOptions, 'findExternal'> = {}
+): DshRuntimeResolution {
+  return resolveDshRuntime({ ...options, findExternal: resolveExternalDshCommand })
+}
+
 export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null {
   if (id === 'local_builtin') {
     return null
   }
 
-  // DSH 桌面版自带 CLI，但它不在 PATH 上；bin\dsh.cmd 又是「先启动 Electron 再进 cli.js」的 shim，
-  // 普通 shim 解析会只拿到 exe、丢掉 --expose-internals 和脚本参数，所以这里单独解析。
   if (id === 'cli_dsh') {
-    const bundled = resolveBundledDsh()
-    if (bundled) return bundled
+    return resolveCliDshRuntime().command
   }
 
   const binaryName = CLI_BINARY_NAMES[id]
@@ -447,8 +490,19 @@ export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null
   return null
 }
 
-function buildSpawnEnv(cmd: ResolvedCommand): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(cmd.env ?? {}) }
+/**
+ * 所有 CLI 子进程共用的环境构造：
+ * - 默认继承宿主环境并合并 cmd.env（既有外部 CLI 行为不变）；
+ * - envPolicy=isolated（TK-Money 内置 DSH）时只放行白名单系统变量，再合并受控 env。
+ */
+export function buildCliSpawnEnv(
+  cmd: ResolvedCommand,
+  hostEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv =
+    cmd.envPolicy === 'isolated'
+      ? buildBundledDshEnv(cmd.env ?? {}, hostEnv)
+      : { ...hostEnv, ...(cmd.env ?? {}) }
   if (process.versions.electron && cmd.executable === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
@@ -474,7 +528,7 @@ function runProbeCommand(
         shell: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: buildSpawnEnv(cmd)
+        env: buildCliSpawnEnv(cmd)
       })
     } catch (err) {
       resolvePromise({
@@ -720,7 +774,121 @@ function lastRealRunFor(id: RuntimeProviderId): RuntimeInfo['lastRealRun'] {
   return getRuntimeRealRuns().get(id) ?? null
 }
 
+function normalizeDshVersionLine(line: string | null): string | null {
+  if (!line) return null
+  const token = line.trim().split(/\s+/)[0] ?? ''
+  return token.replace(/^v/i, '') || null
+}
+
+/**
+ * DSH 的探测单独走来源解析：bundled 必须 manifest 固定版本与 --version 实际输出一致；
+ * 外部来源保持原有语义，但 note 会标明这是 external（auto 回退时也说明未暂存内置）。
+ */
+export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
+  const resolution = resolveCliDshRuntime()
+  const base = {
+    id: meta.id,
+    label: meta.label,
+    category: meta.category,
+    supportsNativeVideo: meta.supportsNativeVideo,
+    supportsStructuredSchema: meta.supportsStructuredSchema,
+    supportsMediaGen: meta.supportsMediaGen,
+    supportsCancel: meta.supportsCancel,
+    authStatus: 'unknown' as const,
+    lastRealRun: lastRealRunFor(meta.id),
+    ...(resolution.source ? { source: resolution.source } : {})
+  }
+
+  if (!resolution.command) {
+    return {
+      ...base,
+      available: false,
+      version: null,
+      resolvedPath: null,
+      note: resolution.error ?? meta.missingNote
+    }
+  }
+
+  const resolved = await toSpawnableCommand(resolution.command)
+  if (!resolved) {
+    return {
+      ...base,
+      available: false,
+      version: resolution.version,
+      resolvedPath: null,
+      note: resolution.error ?? `${meta.readyNote} · 无法构造 DSH 启动命令`
+    }
+  }
+  const timeoutMs = probeTimeoutMsFor('cli_dsh')
+  let versionProbe = await runProbeCommand(resolved, ['--version'], timeoutMs)
+  if (versionProbe.timedOut) {
+    versionProbe = await runProbeCommand(resolved, ['--version'], timeoutMs)
+  }
+  const reportedLine = extractVersionLine(versionProbe.stdout, versionProbe.stderr)
+  const reported = normalizeDshVersionLine(reportedLine)
+
+  if (resolution.source === 'bundled') {
+    const pinned = resolution.version ?? BUNDLED_DSH_VERSION
+    const sourceNote = `${meta.readyNote} · ${resolution.note}`
+    if (versionProbe.timedOut) {
+      return {
+        ...base,
+        available: Boolean(resolved.resolvedPath),
+        version: pinned,
+        resolvedPath: resolved.resolvedPath,
+        note: `${sourceNote} · --version 探测超过 ${timeoutMs / 1000}s，版本未经实测确认`
+      }
+    }
+    if (!versionProbe.ok) {
+      return {
+        ...base,
+        available: false,
+        version: pinned,
+        resolvedPath: resolved.resolvedPath,
+        note: `TK-Money 内置 DSH ${pinned} 已通过 manifest 校验，但 --version 返回失败：${versionProbe.error ?? '未知错误'}（未回退到外部 DSH）`
+      }
+    }
+    if (reported !== pinned) {
+      return {
+        ...base,
+        available: false,
+        version: pinned,
+        resolvedPath: resolved.resolvedPath,
+        note: `TK-Money 内置 DSH 版本不一致：manifest 固定 ${pinned}，--version 输出 ${reported ?? '空'}（未回退到外部 DSH）`
+      }
+    }
+    return {
+      ...base,
+      available: true,
+      version: pinned,
+      resolvedPath: resolved.resolvedPath,
+      note: sourceNote
+    }
+  }
+
+  // external：保持原探测语义，只追加来源说明，避免“悄悄”使用外部版本。
+  const fallbackVersion = readFallbackPackageVersion(resolved)
+  const version = reportedLine ?? (versionProbe.timedOut ? fallbackVersion : null)
+  const available = versionProbe.ok || (versionProbe.timedOut && Boolean(resolved.resolvedPath))
+  let note = meta.readyNote
+  if (versionProbe.timedOut) {
+    note = `${meta.readyNote} · --version 探测超过 5s（冷启动较慢）`
+  } else if (!versionProbe.ok) {
+    note = `已找到外部 DSH 可执行文件，但 --version 返回失败：${versionProbe.error ?? '未知错误'}`
+  }
+  return {
+    ...base,
+    available,
+    version,
+    resolvedPath: resolved.resolvedPath,
+    note: `${note} · ${resolution.note}`
+  }
+}
+
 async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
+  if (meta.id === 'cli_dsh') {
+    return probeDshRuntime(meta)
+  }
   const resolved = await toSpawnableCommand(resolveCliCommand(meta.id))
   if (!resolved) {
     return {
@@ -1018,6 +1186,17 @@ export async function testRuntimeConnectivity(
 
   const resolved = (options.resolveOverride ?? resolveCliCommand)(id)
   if (!resolved) {
+    if (id === 'cli_dsh' && !options.resolveOverride) {
+      const reason = resolveCliDshRuntime().error ?? '未找到可用的 DSH'
+      return {
+        runtimeId: id,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        version: null,
+        output: `实测失败：${reason}`,
+        error: reason
+      }
+    }
     const notInstalled = '本机没有找到该 CLI（未安装），无法实测。'
     return {
       runtimeId: id,

@@ -9,6 +9,7 @@ import {
   findCoordinatorBinding,
   formatSwitcherLabel,
   getSeedModelSuggestions,
+  runtimeSourceBadge,
   runtimeStatusBadges,
   runtimeUnavailableReason
 } from './agent-switcher-helpers'
@@ -63,6 +64,19 @@ describe('SEED_MODEL_SUGGESTIONS', () => {
     expect(getSeedModelSuggestions('cli_agy')).toEqual([])
     expect(getSeedModelSuggestions('local_builtin')).toEqual([])
     expect(getSeedModelSuggestions('cli_mmx')).toEqual([])
+  })
+})
+
+describe('runtimeSourceBadge', () => {
+  it('labels bundled and external DSH sources distinctly', () => {
+    expect(runtimeSourceBadge({ source: 'bundled' })).toMatchObject({ label: 'TK-Money 内置' })
+    const external = runtimeSourceBadge({ source: 'external' })
+    expect(external).toMatchObject({ label: '外部 DSH' })
+    expect(external?.title).toContain('不是 TK-Money 自带固定版本')
+  })
+
+  it('returns null for other runtimes / old fixtures without guessing a source', () => {
+    expect(runtimeSourceBadge({})).toBeNull()
   })
 })
 

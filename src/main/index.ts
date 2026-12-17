@@ -1009,6 +1009,11 @@ void app.whenReady().then(() => {
   const dataDir = join(app.getPath('userData'), 'ade-data')
   const utilityPath = join(__dirname, 'utility.js')
   const skillsDir = join(app.getAppPath(), 'skills')
+  // DSH-01：内置 DSH 的暂存/打包位置约定。开发时读仓库 resources/dsh-runtime；
+  // 打包后读 process.resourcesPath/dsh-runtime（当前仓库还没有安装器把它放进去）。
+  const dshRuntimeDir = app.isPackaged
+    ? join(process.resourcesPath, 'dsh-runtime')
+    : join(app.getAppPath(), 'resources', 'dsh-runtime')
 
   setAllowedMediaRoots([dataDir])
   installMediaProtocolHandler()
@@ -1044,6 +1049,7 @@ void app.whenReady().then(() => {
     utilityPath,
     dataDir,
     skillsDir,
+    dshRuntimeDir,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },

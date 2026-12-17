@@ -129,6 +129,14 @@ export type AssetVerificationStatus =
   | 'missing_source'
   | 'unplayable'
 
+/**
+ * 运行时来源（目前仅 cli_dsh 填写）：
+ * - bundled：TK-Money 自带、固定版本的 DSH；
+ * - external：本机已安装的外部 DSH（桌面版 / PATH / npm）。
+ * 其他运行时与旧 fixture 可省略此字段。
+ */
+export type RuntimeSource = 'bundled' | 'external'
+
 export interface RuntimeInfo {
   id: RuntimeProviderId
   label: string
@@ -142,6 +150,8 @@ export interface RuntimeInfo {
   supportsCancel: boolean
   authStatus: 'ready' | 'missing_auth' | 'unknown'
   note: string
+  /** 来源（可选，兼容旧 fixture）；cli_dsh 会尽量填写，其他运行时通常缺省。 */
+  source?: RuntimeSource
   /**
    * 最近一次真实调用（完整跑了一次推理或生成）的结果；从没跑过为 null 或缺省。
    * 探测到已安装只说明命令存在，不等于能用，所以和 available 分开记录。
