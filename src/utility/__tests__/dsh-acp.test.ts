@@ -134,6 +134,7 @@ rl.on('line', (line) => {
   }
 })
 `)
+    // 锁定 ACP SDK 1.4.0 要求 stdio 的 args/env 与 http 的 headers 必填（缺字段会被 vecSkipError 静默丢弃）
     const mcpServers: AcpMcpServer[] = [
       {
         name: 'tk-money-stdio',

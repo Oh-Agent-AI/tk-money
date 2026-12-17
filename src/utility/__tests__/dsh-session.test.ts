@@ -32,7 +32,11 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-/** 覆盖 stdio（args/env）与 Streamable HTTP（headers）两种声明；每个用例重新构造以断言调用方数组未被修改 */
+/**
+ * 覆盖 stdio（args/env）与 Streamable HTTP（headers）两种声明；每个用例重新构造以断言调用方数组未被修改。
+ * 锁定 ACP SDK 1.4.0 的 zod schema 将 args/env/headers 设为必填，缺失会被 vecSkipError 静默丢弃，
+ * 所以这里一律显式提供数组（即使为空也要传 []）。
+ */
 function mcpServersFixture(): [AcpMcpStdioServer, AcpMcpHttpServer] {
   return [
     {

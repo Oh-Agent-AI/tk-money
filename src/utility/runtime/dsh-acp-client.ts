@@ -131,26 +131,28 @@ export interface AcpMcpEntry {
  * ACP 的 stdio MCP 服务器声明（本地最小结构，对齐 `@agentclientprotocol/sdk` 的 `McpServerStdio`，
  * 不引入新依赖）。`command` 必须是绝对路径；字段原样透传，不在此层校验或补默认值。
  *
- * 注意：本机 DSH ACP 0.3.0-rc.3 随附的 ACP SDK 1.4.0 运行时 schema 把 `args` / `env` 作为必填项，
- * 缺失时会跳过该条目。调用方构造给 DSH 时通常应显式传 `args: []` / `env: []`。
+ * 锁定的 `@deepseek-ai/dsh-acp@0.3.0-rc.3` 随附 ACP SDK 1.4.0：其 zod schema 把 `args` / `env`
+ * 设为必填，缺失的条目会被 `vecSkipError` 静默丢弃（不会报错）。因此这里也声明为必填；
+ * 即使没有内容也要显式传 `args: []` / `env: []`（显式传 [] 最安全），不要省略字段。
  */
 export interface AcpMcpStdioServer {
   name: string
   command: string
-  args?: string[]
-  env?: AcpMcpEntry[]
+  args: string[]
+  env: AcpMcpEntry[]
 }
 
 /**
  * ACP 的 Streamable HTTP MCP 服务器声明（本地最小结构，对齐 `McpServerHttp`）。
  * 只支持 `type: 'http'`（不支持 SSE / ACP transport）；`headers` 原样透传。
- * 同 stdio：本机 ACP SDK 1.4.0 的运行时 schema 要求 `headers` 必填，缺失会跳过该条目。
+ * 同 stdio：锁定 SDK 1.4.0 的 zod schema 要求 `headers` 必填，缺失会被 `vecSkipError`
+ * 静默丢弃，因此这里也声明为必填；没有 header 时显式传 `headers: []` 最安全。
  */
 export interface AcpMcpHttpServer {
   type: 'http'
   name: string
   url: string
-  headers?: AcpMcpEntry[]
+  headers: AcpMcpEntry[]
 }
 
 /** 调用方构造的 ACP MCP 服务器声明；session/new 与 session/resume 传同一份 */
@@ -168,7 +170,8 @@ export interface DshAcpSessionOptions {
   /**
    * 调用方构造的 ACP MCP 服务器声明；不传等价于 []。
    * 同一份列表原样发给 session/new 与 session/resume（resume 不会沿用上次声明）；本层不读取、
-   * 不构造业务配置，也不修改该数组。构造与授权、stdio 绝对路径等校验由调用方负责。
+   * 不构造业务配置，也不修改该数组。声明里的 args/env/headers 为必填（锁定 SDK 缺字段会静默
+   * 丢弃条目），空值请显式传 []。构造与授权、stdio 绝对路径等校验由调用方负责。
    */
   mcpServers?: readonly AcpMcpServer[]
   onEvent?: (event: DshSessionEvent) => void
