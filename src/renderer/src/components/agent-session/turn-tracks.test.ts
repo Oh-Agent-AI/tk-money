@@ -39,6 +39,14 @@ describe('turn-tracks（多会话在途状态，按会话记）', () => {
     expect(hasTurn(tracks, 'a')).toBe(true)
   })
 
+  it('回合已经结束后的迟到阶段通知不会重建在途条目', () => {
+    let tracks = beginTurn({}, 'a')
+    tracks = endTurn(tracks, 'a')
+    const after = setTurnStage(tracks, 'a', 'thinking')
+    expect(after).toBe(tracks)
+    expect(hasTurn(after, 'a')).toBe(false)
+  })
+
   it('在途启动按屏计数：别的屏建立会话不挡这一屏', () => {
     let pendings = beginPending({}, 'a')
     pendings = beginPending(pendings, 'a')

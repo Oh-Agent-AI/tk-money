@@ -1,0 +1,78 @@
+{
+  "session": {
+    "id": "sess_ef2db30b18cb",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "a7088159-c09d-4157-b42e-da91715e0559",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "active",
+    "surface": "panel",
+    "last_active_at": "2026-12-17T11:00:28.905Z"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "type": "user",
+      "at": "2026-12-17T11:00:23.300Z",
+      "payload": {
+        "text": "这是一次真机取消验收。请写一篇约 5000 字的中文文章，主题请逐字列出从一数到三千的每个阿拉伯数字（用逗号分隔）。只输出文章正文，不要调用任何工具，不要读写文件。"
+      }
+    },
+    {
+      "seq": 2,
+      "type": "turn-end",
+      "at": "2026-12-17T11:00:26.256Z",
+      "payload": {
+        "type": "turn-end",
+        "stopReason": "cancelled"
+      }
+    },
+    {
+      "seq": 3,
+      "type": "user",
+      "at": "2026-12-17T11:00:27.612Z",
+      "payload": {
+        "text": "取消后继续：请只回复一行 OK-UI-CANCEL-AFTER-20261217，不要调用任何工具，不要读写文件。"
+      }
+    },
+    {
+      "seq": 4,
+      "type": "thought",
+      "at": "2026-12-17T11:00:28.870Z",
+      "payload": {
+        "text": "The user's latest message is a cancellation instruction: reply only with one line \"OK-UI-CANCEL-AFTER-20261217\", no tools, no file reads/writes. This overrides the earlier request. Simply output that line."
+      }
+    },
+    {
+      "seq": 5,
+      "type": "text",
+      "at": "2026-12-17T11:00:28.886Z",
+      "payload": {
+        "text": "OK-UI-CANCEL-AFTER-20261217"
+      }
+    },
+    {
+      "seq": 6,
+      "type": "usage",
+      "at": "2026-12-17T11:00:28.898Z",
+      "payload": {
+        "type": "usage",
+        "usage": {
+          "sessionUpdate": "usage_update",
+          "used": 8265,
+          "size": 1048576
+        }
+      }
+    },
+    {
+      "seq": 7,
+      "type": "turn-end",
+      "at": "2026-12-17T11:00:28.905Z",
+      "payload": {
+        "type": "turn-end",
+        "stopReason": "end_turn"
+      }
+    }
+  ]
+}

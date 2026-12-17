@@ -14,8 +14,13 @@ export function beginTurn(tracks: TurnTracks, id: string): TurnTracks {
   return { ...tracks, [id]: null }
 }
 
-/** 更新一条会话的阶段；值没变就返回原引用，避免多余的渲染 */
+/**
+ * 更新一条已在途的会话的阶段；值没变就返回原引用，避免多余的渲染。
+ * 先要求 `id in tracks`：回合已经 endTurn 后，驱动迟到的 status（取消后的残余
+ * 思考/输出通知等）不能把在途条目重新建出来，否则发送按钮/输入舱会被永久占住。
+ */
 export function setTurnStage(tracks: TurnTracks, id: string, stage: AgentSessionStage | null): TurnTracks {
+  if (!(id in tracks)) return tracks
   if (id in tracks && tracks[id] === stage) return tracks
   return { ...tracks, [id]: stage }
 }
