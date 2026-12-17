@@ -364,10 +364,11 @@ V1 只解决“同一协作范围内的 Tab 可在 Worker 间交接控制权”�
 - 新增宿主专用 `browser.harness.closeContext` RPC / `closeContextForScope`：可显式关闭指定 project + contextScopeId 的整个 Context，撤销该范围全部 Grant、释放对应 browser_page 资源租约并销毁全部 Tab；用于来源策略变化后的重建。Utility 客户端已提供 `closeBrowserContext`。
 - 新增 `idleContextTtlMs`（默认 30 分钟）：在无任何 active Lease 的 Context 上按最后活动时间回收，销毁 Tab/Context；下次同 Grant 的 open 可按当前固定策略重建 Context。有 active Lease 的 Context 不会被回收。
 - 真实 Electron 浏览器 Spike 的并行 Tab 场景提升到默认上限 4 个：四个 Tab 同时导航、各自取得独立 tabId 的导航回执与四个不同 pageRevision、分别核对 page/next 内容；关闭一个后保留其余三个。
+- Utility 的 WorkOrder 关闭/状态转换 IPC 在结果进入 `closed` / `cancelled` 时，会通过 Main RPC 自动调用 `browser.harness.closeContext`；真实 UtilityProcess 边界 Spike 现通过取消 WorkOrder 验证该终态清理触发（`terminalCloseContext.called=true`）。
 
 尚未完成（下一迭代优先项）：
 
-1. 来源策略在 Context 创建后变化会以 `BROWSER_CONTEXT_POLICY_MISMATCH` 拒绝新 Grant；现已提供宿主 RPC `closeContext` 重建，但尚未自动挂到 WorkOrder 终态/UI 操作上，也没有前台可见按钮。
+1. 来源策略在 Context 创建后变化会以 `BROWSER_CONTEXT_POLICY_MISMATCH` 拒绝新 Grant；宿主 RPC `closeContext` 与 WorkOrder 终态自动关闭已接线，但自动钩子只覆盖 Utility 的 WorkOrder close/transition IPC，直接调用 DB 层的内部路径不会触发；前台仍没有手动重建按钮。
 2. Tab 与 Context 的空闲回收依赖下一次 open/list 的 sweep，没有独立定时清理器；Context TTL 的默认值尚需产品侧确认。
 3. 尚未在真实 Electron 并发中验证「旧 Worker 的延迟 CDP 动作在接管后被拒」；已有 release 期间取消导航/快照作废的单测和每 Tab 串行队列，但已派发到页面的动作无法撤回。
 4. 真实 Electron Spike 已覆盖 4 个并行 Tab、UtilityProcess 资源边界与跨 Grant 接管；前台 UI 接入尚未验证。

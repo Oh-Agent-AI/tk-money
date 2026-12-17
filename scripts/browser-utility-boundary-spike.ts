@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { IPC_CHANNELS } from '../src/shared/ipc'
+import { BROWSER_MAIN_RPC_METHODS } from '../src/shared/browser-harness'
 import type { Task } from '../src/shared/contracts'
 import type { WorkOrderProposalContent } from '../src/shared/work-order-contracts'
 import { UtilityBridge } from '../src/main/utility-bridge'
@@ -18,6 +19,7 @@ import { createWorkerScope } from '../src/utility/db/worker-collaboration'
 import {
   confirmOrder,
   createWorkOrderProposal,
+  getWorkOrder,
   linkTask,
   submitWorkOrderProposal
 } from '../src/utility/db/work-orders'
@@ -147,6 +149,7 @@ async function main(): Promise<void> {
       orderId, taskId: taskB.id, runId: runB.id, workerId: 'boundary-worker-b',
       workspaceDir: join(dataDir, 'workers', 'boundary-b')
     }) as WorkerScopeSeed
+    const orderRevision = getWorkOrder(store, orderId)!.revision
     store.close()
 
     let runningResolve!: () => void
@@ -155,12 +158,25 @@ async function main(): Promise<void> {
       runningResolve = resolvePromise
       runningReject = rejectPromise
     })
+    const mainRpcCalls: Array<{ method: string; params: unknown }> = []
+    let closeContextSeenResolve!: (params: Record<string, unknown>) => void
+    const closeContextSeen = new Promise<Record<string, unknown>>((resolvePromise) => {
+      closeContextSeenResolve = resolvePromise
+    })
     bridge = new UtilityBridge({
       utilityPath,
       dataDir,
       skillsDir: resolve(process.cwd(), 'skills'),
       requestTimeoutMs: 20_000,
       maxRestarts: 0,
+      onMainRpc: async (method, params) => {
+        mainRpcCalls.push({ method, params })
+        if (method === BROWSER_MAIN_RPC_METHODS.CLOSE_CONTEXT) {
+          closeContextSeenResolve(params as Record<string, unknown>)
+          return { contextId: '', closed: false, closedTabs: 0, revokedGrantIds: [] }
+        }
+        throw new Error('unexpected Main RPC from boundary Utility: ' + method)
+      },
       onStatusChange: (status) => {
         if (status.state === 'running') runningResolve()
         if (status.state === 'failed') runningReject(new Error(status.error ?? 'utility process failed'))
@@ -228,10 +244,30 @@ async function main(): Promise<void> {
     await bridge.call(IPC_CHANNELS.BROWSER_PAGE_LEASE_RELEASE, {
       resourceLeaseId: claimedB.lease.resourceLeaseId, leaseToken: claimedB.lease.leaseToken
     })
+
+    await bridge.call(IPC_CHANNELS.WORK_ORDERS_TRANSITION, {
+      projectId: project.id,
+      orderId,
+      expectedRevision: orderRevision,
+      action: 'cancel',
+      reason: 'UtilityProcess boundary test terminal context cleanup'
+    })
+    const closeParams = await Promise.race([
+      closeContextSeen,
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error('terminal WorkOrder did not call browser.harness.closeContext')), 5_000
+      ))
+    ])
+    assert(closeParams.projectId === project.id &&
+      closeParams.contextScopeId === contextScopeId &&
+      closeParams.reason === 'work_order_cancelled' &&
+      mainRpcCalls.some((call) => call.method === BROWSER_MAIN_RPC_METHODS.CLOSE_CONTEXT),
+      'cancelling the WorkOrder sends the host closeContext RPC')
     report.workerScopeVerified = true
     report.allowedOrigins = verified.allowedOrigins
     report.fenceTakeover = { from: claimedA.lease.fence, to: claimedB.lease.fence }
     report.staleAssertRejected = !staleA.ok
+    report.terminalCloseContext = { called: true, reason: closeParams.reason }
     report.ok = true
     console.log(`UTILITY_BOUNDARY_SPIKE ${JSON.stringify(report)}`)
   } finally {

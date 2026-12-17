@@ -131,11 +131,26 @@ import { detectInstalledRuntimes, testRuntimeConnectivity } from './runtime/cli-
 import { readRunLogTail } from './runtime/cli-runner'
 import { loadSkillsFromDir } from './skills/skill-loader'
 import { getToolSpec, listBuiltinTools } from './tools/tool-registry'
-import { attachMainRpcClient } from './browser/main-rpc'
+import { attachMainRpcClient, callMainRpc, isMainRpcAvailable } from './browser/main-rpc'
+import { BROWSER_MAIN_RPC_METHODS } from '../shared/browser-harness'
 
 interface ParentPortLike {
   on(event: 'message', listener: (event: { data?: unknown } | unknown) => void): void
   postMessage(message: unknown): void
+}
+
+function closeBrowserContextForTerminalWorkOrder(order: {
+  projectId: string
+  id: string
+  state: string
+}): void {
+  if (order.state !== 'closed' && order.state !== 'cancelled') return
+  if (!isMainRpcAvailable()) return
+  void callMainRpc(BROWSER_MAIN_RPC_METHODS.CLOSE_CONTEXT, {
+    projectId: order.projectId,
+    contextScopeId: `work_order:${order.id}`,
+    reason: `work_order_${order.state}`
+  }, 5_000).catch(() => undefined)
 }
 
 function asRecord(params: unknown): Record<string, unknown> {
@@ -1020,10 +1035,18 @@ export function createUtilityRuntime(options?: {
         return confirmWorkOrderAction(store, params)
 
       case IPC_CHANNELS.WORK_ORDERS_CLOSE:
-        return closeWorkOrderAction(store, params)
+        {
+          const result = closeWorkOrderAction(store, params)
+          closeBrowserContextForTerminalWorkOrder(result.order)
+          return result
+        }
 
       case IPC_CHANNELS.WORK_ORDERS_TRANSITION:
-        return transitionWorkOrderAction(store, params)
+        {
+          const result = transitionWorkOrderAction(store, params)
+          closeBrowserContextForTerminalWorkOrder(result.order)
+          return result
+        }
 
       case IPC_CHANNELS.WORK_ORDERS_RESOLVE_BLOCKER:
         return resolveWorkOrderBlockerAction(store, params)
