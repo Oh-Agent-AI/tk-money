@@ -44,6 +44,20 @@ export type OutputFormat = (typeof OUTPUT_FORMATS)[number]
 export const RUNTIME_MODES = ['inference', 'workspace'] as const
 export type RuntimeMode = (typeof RUNTIME_MODES)[number]
 
+/**
+ * 仅宿主可写入的 runtimeMode（不进入模型输出 Schema 与提示词，planner 不能选择）：
+ * `native_session` = 把一次 Task Run 委派给现有 AgentSessionService 的原生根会话。
+ * 当前能力护照尚未把 `native_session` / tools.workspace 标为 verified，因此它对模型保持不可见；
+ * 只有宿主显式写入的任务契约 + 显式注入 AgentSessionService 才会走通用执行器的这一分支。
+ */
+export type TaskRuntimeMode = RuntimeMode | 'native_session'
+
+/**
+ * 有常驻 Agent Session 驱动、可承接 runtimeMode=native_session 的 Runtime（SPEC V0.1 EQ-09 / §4.2）。
+ * native_session 仍是 generic_agent 执行器的一个 runtimeMode；任务仍按 Task Run 粒度，原生子代理不进 Task 表。
+ */
+export const NATIVE_SESSION_RUNTIME_IDS = ['cli_dsh', 'cli_mcode', 'cli_codex', 'cli_zcode'] as const
+
 export const RUNTIME_PROVIDER_IDS = [
   'cli_agy',
   'cli_codex',
@@ -90,7 +104,7 @@ export interface TaskExecution {
   runtimeBindingId: string | null
   /** When specified, execution requires this provider in the current role binding. */
   runtimeId?: RuntimeProviderId
-  runtimeMode?: RuntimeMode
+  runtimeMode?: TaskRuntimeMode
   /** Optional workspace tool budget, validated by the host contract. */
   maxToolTurns?: number
   maxActionsPerTurn?: number

@@ -65,13 +65,22 @@ import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
 import { admitManagerEventForDispatch } from '../scheduler/service'
 import { DEFAULT_MANAGER_TURN_BUDGET } from '../../shared/manager-contracts'
 import type { runStructuredCli } from '../runtime/cli-runner'
+import type { NativeAgentSessionPort } from '../executor/generic-agent'
 
 /**
  * 默认任务执行器：把 Bot 运行时的技能库（getSkills()）一并传给执行器，
  * 这样任务挂载的技能手册才会真正进入三个模型提示词，而不是只给模型看裸 id。
  */
-export function createDefaultBotTaskRunner(getSkills: () => SkillMeta[]): BotTaskRunner {
-  return (options) => runTaskExecutor({ ...options, skills: getSkills() })
+export function createDefaultBotTaskRunner(
+  getSkills: () => SkillMeta[],
+  agentSessions?: NativeAgentSessionPort
+): BotTaskRunner {
+  return (options) =>
+    runTaskExecutor({
+      ...options,
+      skills: getSkills(),
+      ...(agentSessions ? { agentSessions } : {})
+    })
 }
 
 interface ProjectWorkflowState {
@@ -100,11 +109,13 @@ export interface BotRuntimeOptions {
   interpretConversation?: ConversationInterpreter
   /** 常驻会话服务；有会话驱动的运行时把两次模型调用改走会话回合（bot/turn.ts），不传则照旧 */
   sessions?: BotTurnSessionPort
+  /** 原生 Session 任务执行（runtimeMode=native_session）；通常与 sessions 是同一个 AgentSessionService */
+  agentSessions?: NativeAgentSessionPort
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
   const { store, guardrails, dataDir, getSkills } = options
-  const runTask = options.runTask ?? createDefaultBotTaskRunner(getSkills)
+  const runTask = options.runTask ?? createDefaultBotTaskRunner(getSkills, options.agentSessions)
   const interpret = options.interpretConversation ?? createDefaultConversationInterpreter({ dataDir })
   const planAsync =
     options.planAsync ??

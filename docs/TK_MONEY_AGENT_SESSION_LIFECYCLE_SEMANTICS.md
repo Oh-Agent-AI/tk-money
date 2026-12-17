@@ -51,5 +51,7 @@
 ## 5. 明确不做
 
 - 子树取消（例如自动调用 `session/close` 或宿主进程树兜底）；如需业务要求子树停止，另开 DSH-06 设计。
-- Run↔Session 归属与 `TaskExecutor` 原生分派（EQ-09 / DSH-03 的后续切片）。
+- Run↔Session 归属与 `TaskExecutor` 的 `runtimeMode=native_session` 最小原生分派由
+  [Run ↔ Session 显式归属](./TK_MONEY_AGENT_SESSION_RUN_OWNERSHIP.md) 单独记录（仅宿主写入，
+  仍待统一能力门禁、Grant/Permission、预算接入）。
 - 权限策略按 Run 授权、全树 token/成本预算、恢复业务副作用。

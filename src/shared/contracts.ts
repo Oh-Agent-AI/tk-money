@@ -110,6 +110,7 @@ export type {
   OutputSpec,
   RuntimeMode,
   RuntimeProviderId,
+  TaskRuntimeMode,
   TaskExecution
 } from './execution-contract'
 import type { RuntimeProviderId, TaskExecution } from './execution-contract'

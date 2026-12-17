@@ -3,6 +3,7 @@ import type { AdeStore } from '../db/store'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { canAutoExecute, executionRuntimeGapReason } from '../../shared/execution'
 import { runTaskExecutor } from '../executor/task-executor'
+import type { NativeAgentSessionPort } from '../executor/generic-agent'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 
 export interface ApplyReviewDeps {
@@ -10,6 +11,7 @@ export interface ApplyReviewDeps {
   guardrails: GuardrailEngine
   dataDir: string
   skills?: SkillMeta[]
+  agentSessions?: NativeAgentSessionPort
 }
 
 /**
@@ -34,7 +36,8 @@ export async function applyReviewDecision(deps: ApplyReviewDeps, input: ReviewTa
     dataDir: deps.dataDir,
     taskId: reviewed.id,
     triggeredBy: input.actor ?? 'user',
-    skills: deps.skills
+    skills: deps.skills,
+    ...(deps.agentSessions ? { agentSessions: deps.agentSessions } : {})
   })
 
   const leaked = deps.store.listAgentRuns(reviewed.id).find((run) => run.status === 'running')

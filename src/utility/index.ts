@@ -260,6 +260,7 @@ export function createUtilityRuntime(options?: {
     guardrails,
     dataDir,
     sessions: agentSessions,
+    agentSessions,
     getSkills: () => {
       skills = safeLoadSkills(skillsDir)
       return skills
@@ -700,7 +701,8 @@ export function createUtilityRuntime(options?: {
             store,
             guardrails,
             dataDir,
-            skills: safeLoadSkills(skillsDir)
+            skills: safeLoadSkills(skillsDir),
+            agentSessions
           },
           unwrapSingle<ReviewTaskInput>(params)
         )
@@ -714,7 +716,8 @@ export function createUtilityRuntime(options?: {
             guardrails,
             dataDir,
             taskId: params,
-            skills: executorSkills
+            skills: executorSkills,
+            agentSessions
           })
         }
         if (Array.isArray(params)) {
@@ -726,7 +729,8 @@ export function createUtilityRuntime(options?: {
             taskId: String(params[0] ?? ''),
             retryOfRunId: opts.retryOfRunId ? String(opts.retryOfRunId) : undefined,
             triggeredBy: opts.triggeredBy ? String(opts.triggeredBy) : undefined,
-            skills: executorSkills
+            skills: executorSkills,
+            agentSessions
           })
         }
         const rec = asRecord(params)
@@ -740,7 +744,8 @@ export function createUtilityRuntime(options?: {
           taskId: String(rec.taskId ?? ''),
           retryOfRunId: retryOfRunId ? String(retryOfRunId) : undefined,
           triggeredBy: triggeredBy ? String(triggeredBy) : undefined,
-          skills: executorSkills
+          skills: executorSkills,
+          agentSessions
         })
       }
 
