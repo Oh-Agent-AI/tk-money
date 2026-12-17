@@ -98,6 +98,10 @@ import {
   transitionWorkOrderAction
 } from './db/work-order-actions'
 import { getCeoInbox, markCeoInboxRead } from './db/work-order-inbox'
+import {
+  getWorkOrderAcceptanceView,
+  submitWorkOrderEvidenceAction
+} from './db/work-order-evidence'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
 import { createBotRuntime } from './bot/runtime'
@@ -954,6 +958,18 @@ export function createUtilityRuntime(options?: {
           requireWorkOrderViewId(rec.orderId, 'orderId')
         )
       }
+
+      case IPC_CHANNELS.WORK_ORDERS_ACCEPTANCE: {
+        const rec = asRecord(params)
+        return getWorkOrderAcceptanceView(
+          store,
+          requireWorkOrderViewId(rec.projectId, 'projectId'),
+          requireWorkOrderViewId(rec.orderId, 'orderId')
+        )
+      }
+
+      case IPC_CHANNELS.WORK_ORDERS_SUBMIT_EVIDENCE:
+        return submitWorkOrderEvidenceAction(store, params)
 
       case IPC_CHANNELS.WORK_ORDERS_CONFIRM:
         return confirmWorkOrderAction(store, params)

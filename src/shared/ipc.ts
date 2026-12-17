@@ -101,6 +101,11 @@ import type {
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
+  WorkOrderAcceptanceView,
+  WorkOrderSubmitEvidenceRequest,
+  WorkOrderSubmitEvidenceResult
+} from './work-order-evidence-contracts'
+import type {
   WorkOrderCloseRequest,
   WorkOrderCloseResult,
   WorkOrderConfirmRequest,
@@ -187,6 +192,8 @@ export const IPC_CHANNELS = {
   WORKBENCH_SUMMARY: 'ade:workbench:summary',
   WORK_ORDERS_LIST: 'ade:workOrders:list',
   WORK_ORDERS_DETAIL: 'ade:workOrders:detail',
+  WORK_ORDERS_ACCEPTANCE: 'ade:workOrders:acceptance',
+  WORK_ORDERS_SUBMIT_EVIDENCE: 'ade:workOrders:submitEvidence',
   WORK_ORDERS_CONFIRM: 'ade:workOrders:confirm',
   WORK_ORDERS_CLOSE: 'ade:workOrders:close',
   WORK_ORDERS_TRANSITION: 'ade:workOrders:transition',
@@ -429,6 +436,10 @@ export interface AdeRendererApi {
     list(projectId: string): Promise<WorkOrderOverviewItem[]>
     /** 同一张工单的详情：原始承诺、版本、逐条件状态、证据来源、任务链接、覆盖与验收状态。 */
     detail(projectId: string, orderId: string): Promise<WorkOrderDetailView>
+    /** R4 M6-D：逐条件评估结果 + 证据列表 + 签收 / 争议状态的验收读取（只读）。 */
+    acceptance(projectId: string, orderId: string): Promise<WorkOrderAcceptanceView>
+    /** R4 M6-D：按当前基线提交 / 更新一条证据（宿主校验基线、修订、归属并重新评估）。 */
+    submitEvidence(input: WorkOrderSubmitEvidenceRequest): Promise<WorkOrderSubmitEvidenceResult>
     /** R4 M6-B CEO 写操作：确认待确认提案（requestId 幂等；需 expectedRevision）。 */
     confirm(input: WorkOrderConfirmRequest): Promise<WorkOrderConfirmResult>
     /** R4 M6-B CEO 写操作：签收结案（achieved 需权限/成本核对；按实际结果需 reason）。 */

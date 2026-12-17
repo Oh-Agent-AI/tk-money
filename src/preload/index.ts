@@ -63,6 +63,7 @@ import type {
   WorkOrderTransitionRequest
 } from '@shared/work-order-action-contracts'
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
+import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -221,6 +222,10 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LIST, { projectId }),
     detail: (projectId: string, orderId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_DETAIL, { projectId, orderId }),
+    acceptance: (projectId: string, orderId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_ACCEPTANCE, { projectId, orderId }),
+    submitEvidence: (input: WorkOrderSubmitEvidenceRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_SUBMIT_EVIDENCE, input),
     confirm: (input: WorkOrderConfirmRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_CONFIRM, input),
     close: (input: WorkOrderCloseRequest) =>

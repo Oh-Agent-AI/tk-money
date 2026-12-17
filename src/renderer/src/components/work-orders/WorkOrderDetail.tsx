@@ -8,6 +8,7 @@ import type {
   WorkOrderDetailView
 } from '@shared/work-order-view-contracts'
 import { WorkOrderActionsPanel } from './WorkOrderActionsPanel'
+import { WorkOrderAcceptancePanel } from './WorkOrderAcceptancePanel'
 import { WorkOrderBlockersPanel } from './WorkOrderBlockersPanel'
 import {
   WORK_ORDER_CONSTRAINT_KIND_LABEL,
@@ -373,6 +374,8 @@ export function WorkOrderDetail({
         )}
       </section>
 
+      <WorkOrderAcceptancePanel detail={detail} onApplied={onActionApplied} onRefresh={onRefresh} />
+
       <section className="rounded-2xl border border-border bg-card p-4 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">必需条件与可选条件</h3>
@@ -627,7 +630,8 @@ export function WorkOrderDetail({
         </p>
         <p>
           本页提供确认提案、签收结案、退回补做、生命周期与解除阻塞操作（见「CEO 操作」）；每次操作带当前修订或处理依据，由宿主事务内重新校验。
-          改基线编辑、证据写入与趋势预测不在本页；统一收件箱见项目看板的「收件箱」页签。证据、任务与验收结论都来自宿主读取时的库内事实。
+          验收录入见「验收」面板：按当前基线提交证据并重新评估。改基线编辑与趋势预测不在本页；统一收件箱见项目看板的「收件箱」页签。
+          证据、任务与验收结论都来自宿主读取时的库内事实。
         </p>
         <p>
           缺证据保持“未知 / 缺证据”；参考分、评估结果与签收结论分开显示。未实现趋势预测，也不展示达成概率。

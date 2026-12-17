@@ -146,7 +146,7 @@ export function WorkOrderActionsPanel({
       </p>
       {actions.length === 0 ? (
         <p className="text-[11px] text-fg-subtle leading-relaxed">
-          当前状态没有可用的写操作；此页不提供改基线编辑或证据写入。
+          当前状态没有可用的 CEO 状态动作；改基线编辑不在本页，验收证据录入见「验收」面板。
         </p>
       ) : (
         <div className="flex flex-wrap gap-2">
