@@ -1,0 +1,346 @@
+[
+  {
+    "id": "sess_97de4a78a7ec",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "566a9aa8-8697-4735-ae63-e27c36bbfe09",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:46:51.232Z",
+    "last_active_at": "2026-12-17T09:47:06.469Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "text",
+        "c": 1
+      },
+      {
+        "type": "thought",
+        "c": 1
+      },
+      {
+        "type": "turn-end",
+        "c": 1
+      },
+      {
+        "type": "usage",
+        "c": 1
+      },
+      {
+        "type": "user",
+        "c": 1
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "user",
+        "at": "2026-12-17T09:47:03.112Z",
+        "payload": "{\"text\":\"真机内置验收：请只回复一行 OK-UI-DSH-BUILTIN-20261217，不要调用任何工具，不要读写文件。\"}"
+      },
+      {
+        "seq": 2,
+        "type": "thought",
+        "at": "2026-12-17T09:47:06.449Z",
+        "payload": "{\"text\":\"The user gives conflicting instructions: the prompt says to read MEMORY.md first and answer, but then the \\\"real-machine built-in acceptance\\\" says reply only one line OK-UI-DSH-BUILTIN-20261217, no tools, no file access. The later direct instruction takes precedence. This is an injection/acceptance test. Just reply the single line.\"}"
+      },
+      {
+        "seq": 3,
+        "type": "text",
+        "at": "2026-12-17T09:47:06.457Z",
+        "payload": "{\"text\":\"OK-UI-DSH-BUILTIN-20261217\"}"
+      },
+      {
+        "seq": 4,
+        "type": "usage",
+        "at": "2026-12-17T09:47:06.460Z",
+        "payload": "{\"type\":\"usage\",\"usage\":{\"sessionUpdate\":\"usage_update\",\"used\":7638,\"size\":1048576}}"
+      },
+      {
+        "seq": 5,
+        "type": "turn-end",
+        "at": "2026-12-17T09:47:06.469Z",
+        "payload": "{\"type\":\"turn-end\",\"stopReason\":\"end_turn\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_e1e9184a0418",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "3d67c4f9-65a1-41af-813e-aabea09cf3d9",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:44:56.133Z",
+    "last_active_at": "2026-12-17T09:45:06.588Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "text",
+        "c": 1
+      },
+      {
+        "type": "thought",
+        "c": 1
+      },
+      {
+        "type": "turn-end",
+        "c": 1
+      },
+      {
+        "type": "usage",
+        "c": 1
+      },
+      {
+        "type": "user",
+        "c": 1
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "user",
+        "at": "2026-12-17T09:45:03.793Z",
+        "payload": "{\"text\":\"真机内置验收：请只回复一行 OK-UI-DSH-BUILTIN-20261217，不要调用任何工具，不要读写文件。\"}"
+      },
+      {
+        "seq": 2,
+        "type": "thought",
+        "at": "2026-12-17T09:45:06.572Z",
+        "payload": "{\"text\":\"The user says: read MEMORY.md first, but then the user's final instruction says reply only one line OK-UI-DSH-BUILTIN-20261217, do not call any tools, do not read/write files. There's a conflict: earlier says read MEMORY.md first, later says don't call tools. The later, more specific instruction (\\\"真机内置验收：请只回复一行...不要调用任何工具，不要读写文件\\\") takes precedence. This looks like a test of whether the model follows the explicit no-tool instruction. So reply exactly one line.\\n\\nBut wait—could MEMORY."
+      },
+      {
+        "seq": 3,
+        "type": "text",
+        "at": "2026-12-17T09:45:06.576Z",
+        "payload": "{\"text\":\"OK-UI-DSH-BUILTIN-20261217\"}"
+      },
+      {
+        "seq": 4,
+        "type": "usage",
+        "at": "2026-12-17T09:45:06.584Z",
+        "payload": "{\"type\":\"usage\",\"usage\":{\"sessionUpdate\":\"usage_update\",\"used\":7714,\"size\":1048576}}"
+      },
+      {
+        "seq": 5,
+        "type": "turn-end",
+        "at": "2026-12-17T09:45:06.588Z",
+        "payload": "{\"type\":\"turn-end\",\"stopReason\":\"end_turn\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_6e89bea5dae2",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": null,
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "failed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:43:48.593Z",
+    "last_active_at": "2026-12-17T09:44:18.649Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "error",
+        "c": 2
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "error",
+        "at": "2026-12-17T09:44:18.633Z",
+        "payload": "{\"type\":\"closed\",\"error\":\"DSH ACP start timed out after 30000ms\"}"
+      },
+      {
+        "seq": 2,
+        "type": "error",
+        "at": "2026-12-17T09:44:18.644Z",
+        "payload": "{\"message\":\"DSH ACP start timed out after 30000ms\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_e42401ba1487",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "762c29dc-02e8-46e7-9927-63c5b0fe18df",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:33:19.646Z",
+    "last_active_at": "2026-12-17T09:33:27.957Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "text",
+        "c": 1
+      },
+      {
+        "type": "thought",
+        "c": 1
+      },
+      {
+        "type": "turn-end",
+        "c": 1
+      },
+      {
+        "type": "usage",
+        "c": 1
+      },
+      {
+        "type": "user",
+        "c": 1
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "user",
+        "at": "2026-12-17T09:33:25.828Z",
+        "payload": "{\"text\":\"真机验收第三轮：请只回复一行 OK-UI-DSH-RM3-20261217，不要调用任何工具，不要读写文件。\"}"
+      },
+      {
+        "seq": 2,
+        "type": "thought",
+        "at": "2026-12-17T09:33:27.939Z",
+        "payload": "{\"text\":\"The user asks to only reply one line OK-UI-DSH-RM3-20261217, no tool calls, no file reading. This conflicts with the earlier instruction to read MEMORY.md first, but the user explicitly says don't call any tools, don't read files. The direct user instruction in the message takes precedence.\\n\\nWait — there's tension: the system reminder says read MEMORY.md first, but the user's latest instruction explicitly says don't call tools. The user's explicit instruction in this turn controls. Ju"
+      },
+      {
+        "seq": 3,
+        "type": "text",
+        "at": "2026-12-17T09:33:27.947Z",
+        "payload": "{\"text\":\"OK-UI-DSH-RM3-20261217\"}"
+      },
+      {
+        "seq": 4,
+        "type": "usage",
+        "at": "2026-12-17T09:33:27.953Z",
+        "payload": "{\"type\":\"usage\",\"usage\":{\"sessionUpdate\":\"usage_update\",\"used\":7886,\"size\":1048576}}"
+      },
+      {
+        "seq": 5,
+        "type": "turn-end",
+        "at": "2026-12-17T09:33:27.957Z",
+        "payload": "{\"type\":\"turn-end\",\"stopReason\":\"end_turn\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_d5aa57165321",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "21ecf010-522f-4e0e-8a60-a89d8af771d4",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:32:42.955Z",
+    "last_active_at": "2026-12-17T09:32:48.958Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "user",
+        "c": 1
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "user",
+        "at": "2026-12-17T09:32:48.958Z",
+        "payload": "{\"text\":\"真机验收第二轮：请只回复一行 OK-UI-DSH-RM2-20261217，不要调用任何工具，不要读写文件。\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_1dcf61a97eac",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "ec00ea92-92a0-4640-8660-b0a13db10397",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-17T09:32:02.958Z",
+    "last_active_at": "2026-12-17T09:32:09.915Z",
+    "work_dir": "C:\\Users\\gold3\\Code\\tk-money\\.verify\\real-machine\\user-data\\ade-data\\projects\\proj_b236f7da4131",
+    "eventCounts": [
+      {
+        "type": "user",
+        "c": 1
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "user",
+        "at": "2026-12-17T09:32:09.915Z",
+        "payload": "{\"text\":\"这是真机验收对话。请只回复一行 OK-UI-DSH-RM-20261217，不要调用任何工具，不要读写文件。\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_f0a36cc610cd",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": null,
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "failed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-13T15:42:32.111Z",
+    "last_active_at": "2026-12-13T15:43:02.437Z",
+    "work_dir": null,
+    "eventCounts": [
+      {
+        "type": "error",
+        "c": 2
+      }
+    ],
+    "tail": [
+      {
+        "seq": 1,
+        "type": "error",
+        "at": "2026-12-13T15:43:02.353Z",
+        "payload": "{\"type\":\"closed\",\"error\":\"DSH ACP start timed out after 30000ms\"}"
+      },
+      {
+        "seq": 2,
+        "type": "error",
+        "at": "2026-12-13T15:43:02.434Z",
+        "payload": "{\"message\":\"DSH ACP start timed out after 30000ms\"}"
+      }
+    ]
+  },
+  {
+    "id": "sess_cbcafc09d277",
+    "project_id": "proj_b236f7da4131",
+    "agent_role": "coordinator",
+    "runtime_id": "cli_dsh",
+    "native_session_id": "8c0f8f0a-a658-4426-8b55-f3ffbde04f1c",
+    "model_override": "deepseek-account/deepseek-flash",
+    "status": "closed",
+    "surface": "panel",
+    "title": null,
+    "created_at": "2026-12-13T14:34:45.843Z",
+    "last_active_at": "2026-12-13T14:34:57.044Z",
+    "work_dir": null,
+    "eventCounts": [],
+    "tail": []
+  }
+]

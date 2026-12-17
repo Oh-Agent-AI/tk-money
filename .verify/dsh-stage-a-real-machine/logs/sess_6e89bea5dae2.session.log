@@ -1,0 +1,2 @@
+[2026-12-17T09:43:48.609Z] [start] runtime=cli_dsh source=bundled version=0.3.0-rc.3 transport=acp exec=C:\Users\gold3\Code\tk-money\resources\dsh-runtime\node.exe model=deepseek-account/deepseek-flash effort=default
+[2026-12-17T09:43:48.627Z] [sent] initialize

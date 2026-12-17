@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "package": "@deepseek-ai/dsh",
+  "version": "0.3.0-rc.3",
+  "node": "24.22.3",
+  "platform": "win32-x64",
+  "entry": "node_modules/@deepseek-ai/dsh/lib/bin.js",
+  "nodeExecutable": "node.exe"
+}

@@ -5,14 +5,14 @@
 - 主基线：`main@82914b1`
 - 集成分支：`feat/dsh-stage-a-integration`（验收代码基线 `4ead1c5`；本文档与收口修正随后提交）
 - 范围：[RFC V0.1](./TK_MONEY_EMBEDDED_DSH_GOAL_ORIENTED_ORCHESTRATION_RFC_V0.1.md) §7 A 阶段（DSH-01、DSH-02）+ §7.1 的 MCP 注入接入预研
-- **结论：A 阶段门禁未通过**。不能据此进入 B 阶段（Task/Run 分派、业务 MCP/权限）。DSH-01 是脚手架，AT-01 未通过；DSH-02 的 AT-02 主路径通过，但取消覆盖子树失败；DSH-04 仅完成客户端传参。
+- **结论：A 阶段门禁未通过**。不能据此进入 B 阶段（Task/Run 分派、业务 MCP/权限）。DSH-01 是脚手架，AT-01 未通过；DSH-02 的 AT-02 主路径通过，但取消覆盖子树失败；DSH-04 仅完成客户端传参。**同日真机复验见 §7**：真实 Electron 窗口的外部 DSH 路径通过；手动 staging 的内置 DSH 冷启动 30s 超时，warm 启动后成功问答。
 
 ## 1. 结论总表
 
 | 项 | 结果 | 依据 |
 |---|---|---|
-| DSH-01 来源解析 / 隔离 / 可见性（代码与单测） | **部分通过（脚手架）** | 16 个单测（含新增 timeout fail-closed）；`pnpm run typecheck` 通过；本机实测报告 `source=external`、版本 `0.3.0-rc.3` |
-| DSH-01 AT-01：无外部 DSH 的干净安装环境 | **未通过** | 没有安装器，没有真实暂存的 `@deepseek-ai/dsh@0.3.0-rc.3` + Node 24.22.3 运行时，没有干净机实跑 |
+| DSH-01 来源解析 / 隔离 / 可见性（代码与单测） | **部分通过（脚手架，真机 UI 已验证，见 §7）** | 16 个单测（含新增 timeout fail-closed）；`pnpm run typecheck` 通过；本机实测报告 `source=external`、版本 `0.3.0-rc.3`；真机 UI 显示来源 |
+| DSH-01 AT-01：无外部 DSH 的干净安装环境 | **未通过（已真机复验，见 §7）** | 手动 staging 后来源显示与 warm ACP 通过，但首次 start 30s 超时；仍无安装器与干净环境实跑 |
 | DSH-02 AT-02 / 真实原生 Subagent 主路径 | **通过** | 真实 DSH `0.3.0-rc.3` + 真实模型 `deepseek-account/deepseek-flash`；2 个原生子 Agent 并发完成（独立复跑：overlap 581 ms；根等待 1,028 ms） |
 | DSH-02 扩展：`session/cancel` 覆盖子树（DSH-06 / AT-08 相关） | **未通过** | cancel 只结算根 turn；+4.5 s 后两个子会话仍未结束，`session/close` 开始后约 10 ms 才 `turn/end` |
 | ACP usage 是否覆盖全树（DSH-05 相关） | **未通过 / 缺口确认** | ACP 只有 `usage_update {used,size}`（根上下文占用）；prompt 响应无 usage 字段；子会话用量不在 ACP 中 |
@@ -119,14 +119,14 @@ node scripts/dsh-acp-subagent-acceptance.mjs `
 1. **`session/cancel` 不是子树取消。** 对 `0.3.0-rc.3`，要停住后代只能 `session/close`（会关闭整个根会话，是否满足取消语义待设计）或宿主按进程树兜底。RFC §1.2 的 README 静态概括已按实测回填并明确“DSH-06 / AT-08 未通过”。在解决前不能把取消能力宣称为覆盖子树。
 2. **ACP usage 只是根会话上下文占用**（`usage_update {used,size}`，响应无 usage），不覆盖子会话；不能拿来当全树 token/成本或硬预算口径。需要全树用量时另查官方 SDK/插件或宿主可控路径。
 3. **AT-02 主路径已由真实模型证据支持**（两次独立运行：子代理一次 + 主代理一次），不是静态文档推断。
-4. **真实内置仍缺。** 当前本机实际使用时来源仍是 external；DSH-01 只是让来源、版本、隔离、失败关闭可被表达与验证。
+4. **真实内置已手动 staging 真机跑通 warm，但冷启动失败且发行仍未完成。** 用官方 `@deepseek-ai/dsh@0.3.0-rc.3` + Node 24.22.3 手工 staging 到 `resources/dsh-runtime` 后，产品能识别 `TK-Money 内置` 来源并真实问答；但首次 start 在 30s 超时（见 §7）。还没有安装器、没有干净无外部 DSH 环境验收。
 5. DSH-04 目前只是协议传参；在宿主 MCP 工具面/授权完成前不应向 panel/bot 会话默认注工具。
 
 ## 5. 未验证 / 跳过（诚实清单）
 
-- AT-01：真实暂存内置（Node 24.22.3 + `@deepseek-ai/dsh@0.3.0-rc.3`）的 `--version` / ACP / 新会话 / 取消 / 回收；无安装器；无干净无外部 DSH 环境；未做安装包构建。
-- DSH-01 内置布局下真实凭据供给（当前隔离环境会剥离 provider key，内置 `DSH_HOME` 为空）、代理、实际模型调用。
-- UI 真实窗口点击（只做了 renderer helper 单测与 typecheck）；未启动 Electron 桌面做可见结果验收。
+- AT-01 仍未通过：手动 staging 已做 `--version` / ACP / 新会话 / 真实问答（§7），但首次冷启动 30s 超时；无安装器、无干净无外部 DSH 环境、未做安装包构建，取消/回收未验证。
+- DSH-01 内置布局的真实凭据是**手工复制**到临时 `DSH_HOME` 后完成问答（不是产品凭据供给）；代理未测试；安装/升级与部署路径未验证。
+- 真机 UI 已用 Playwright `_electron` 驱动真实构建的 Electron 窗口做可见结果验收（设置卡、Agent 会话回复，见 §7）；未用 CUA 可访问性树做人工鼠标点击验收（CUA 应用访问授权超时）。
 - 子代理权限上行/MCP 继承、全树用量/预算、取消/恢复、未知副作用对账、浏览器租约、DSH-03 及之后阶段；Claude Code/Antigravity 会话化、异构协作。
 - 全量回归首跑有 1 个超时（单独复跑与第二次全量均通过）；未改该测试的超时设置，后续仍需留意负载下的时序敏感性。
 - 未跑 `--launch dsh` 或 `--skip-cancel` 变体；DSH-02 脚本只做了默认 desktop 启动路径的真实验收。
@@ -138,3 +138,25 @@ node scripts/dsh-acp-subagent-acceptance.mjs `
 3. **DSH-01 AT-01**：暂存真实 Node 24.22.3 + 官方 DSH 0.3.0-rc.3（含来源/锁/许可），补打包器复制到 `resources/dsh-runtime`，在干净 Windows 机跑通 ACP；在此之前 `TK_MONEY_DSH_SOURCE` 默认 auto 仍是明确的 external fallback（UI/日志可见，不伪装内置）。
 4. **DSH-04 真实最小切片**：宿主只读 MCP server + 每会话/任务授权 + new/resume 真实挂载验证；只读优先，不宣称沙箱/自动执行/全树预算。
 5. 上述 A 门禁通过后再进入 B 的 DSH-03（Task/Run 归属）等；不新增 agent runtime adapter。
+
+## 7. 真机补充验收（2026-12-17，构建自 `640d569`）
+
+**方法**：`pnpm run build` 后，用 Playwright `_electron` 启动 `out/` 的 Electron 主进程（真实 main / preload / renderer / utility），以 `--user-data-dir` 指向 `.verify/real-machine/user-data`（原始 `tk-money-ade/ade-data` 的副本，路径已重写为副本内，不写原库）；启动环境删除 `ELECTRON_RUN_AS_NODE` 与继承的 `DSH_*`。模型用账号路由 `deepseek-account/deepseek-flash`。这是真实 Electron 窗口的程序化验收（不是单测/mock）；未做人工鼠标验收。
+
+| 真机项 | 结果 | 证据 |
+|---|---|---|
+| 设置 → 执行引擎，外部 DSH 卡片 | **通过**：显示 `外部 DSH`、`0.3.0-rc.3`、`...\resources\runtime\cli\bin\dsh.cmd`，note 标明未暂存内置 | [settings-external.txt](../.verify/dsh-stage-a-real-machine/settings-external.txt) |
+| Agent 会话页面用外部 DSH 发真实 prompt | **通过**：UI 显示 `思考` 后回复 `OK-UI-DSH-RM3-20261217`；DB：`sess_e424…` / native `762c29dc…` / model `deepseek-account/deepseek-flash` / active；事件 user→thought→text→usage→turn-end(`end_turn`) | [session-external-ui.txt](../.verify/dsh-stage-a-real-machine/session-external-ui.txt)、[截图](../.verify/dsh-stage-a-real-machine/session-external-reply.png)、[会话日志](../.verify/dsh-stage-a-real-machine/logs/sess_e42401ba1487.session.log) |
+| 手动 staging 官方内置：`npm install --ignore-scripts` `@deepseek-ai/dsh@0.3.0-rc.3`（666 packages）+ DSH 桌面版自带 Node `24.22.3` + manifest → `resources/dsh-runtime`（gitignored，~780 MB / 43,393 files） | 完成（非安装器） | [manifest](../.verify/dsh-stage-a-real-machine/manifest.json) |
+| 设置 → 执行引擎，内置 DSH 卡片 | **通过**：显示 `TK-Money 内置`、`0.3.0-rc.3`、入口 `resources\dsh-runtime\node_modules\@deepseek-ai\dsh\lib\bin.js`、独立 `DSH_HOME` | [settings-bundled.txt](../.verify/dsh-stage-a-real-machine/settings-bundled.txt)、[截图](../.verify/dsh-stage-a-real-machine/settings-bundled-dsh-card.png) |
+| **内置 DSH 首次从新 `DSH_HOME` 启动** | **失败**：`sess_6e89…` start `09:43:48.609Z`，initialize 发于 `09:43:48.627Z`，到 `09:44:18.649Z` 报 `DSH ACP start timed out after 30000ms`，会话 `failed`；日志只有 start/initialize | [session-builtin-cold.txt](../.verify/dsh-stage-a-real-machine/session-builtin-cold.txt)、[失败会话日志](../.verify/dsh-stage-a-real-machine/logs/sess_6e89bea5dae2.session.log)、[summary.json](../.verify/dsh-stage-a-real-machine/session-summary.json) |
+| 同内置路径的后续成功会话 | **通过**：`sess_e1e9…` start `09:44:56.14Z`（`source=bundled version=0.3.0-rc.3`）→ session/new `09:45:03.3Z` → 真实回复 `OK-UI-DSH-BUILTIN-20261217` `09:45:06.576Z` → `turn-end end_turn`；子进程命令行确认 `resources\dsh-runtime\node.exe …\lib\bin.js --profile acp` | [session-builtin-cold.txt](../.verify/dsh-stage-a-real-machine/session-builtin-cold.txt)（首次测试同一输出含后续 success）、[成功会话日志](../.verify/dsh-stage-a-real-machine/logs/sess_e1e9184a0418.session.log)、[截图](../.verify/dsh-stage-a-real-machine/session-builtin-reply.png) |
+| 重启后再用内置（warm） | **通过**：`sess_97de…` 于 `09:46:51.261Z` 启动，约 16.1 s 取得精确回复 `OK-UI-DSH-BUILTIN-20261217`，无 start timeout | [session-builtin-warm.txt](../.verify/dsh-stage-a-real-machine/session-builtin-warm.txt)、[日志](../.verify/dsh-stage-a-real-machine/logs/sess_97de4a78a7ec.session.log) |
+
+**关键失败**：内置 DSH 从全新 `DSH_HOME` 首次启动时，在 30 秒（`DshAcpSession.start()` 的 `startTimeoutMs`）内没有返回 initialize 响应，会话被记为 failed。首次超时后约 37 秒出现第二次会话 `sess_e1e9…` 并成功（验收脚本在超时后没有再次点击发送；是否界面自动重试/排队未确认，需复现）。warm 重跑稳定、无超时。因此：
+
+- **AT-01 仍未通过**：没有安装器、没有干净无外部 DSH 环境，且首次冷启动超时是实测失败。
+- 但已实证：手工 staging 的官方 runtime 被产品识别为 `TK-Money 内置`，真实 prompt 经生产 ACP driver 走 `resources/dsh-runtime/node.exe … --profile acp` 得到真实回复并落库（`user → thought → text → usage → turn-end`）。这补上了「真实内置布局」的 warm 路径。
+- 下一轮必须先处理：复现首次冷启动超时，决定 `startTimeoutMs`、预热/重试策略、或 DSH profile 首次初始化耗时。不能仅以 warm 成功掩盖冷启失败。
+
+**staging 说明**：验收时把手工 staging 的 runtime 临时放到 `resources/dsh-runtime`（`.gitignore` 忽略，不随本次提交），验完已移回 `.verify/real-machine/dsh-runtime` 保留，避免把仓库的默认启动来源从 external 改成未完成凭据供给的内置版。manifest 是手工创建的 `{schemaVersion:1, package:'@deepseek-ai/dsh', version:'0.3.0-rc.3', node:'24.22.3', platform:'win32-x64', entry:'node_modules/@deepseek-ai/dsh/lib/bin.js', nodeExecutable:'node.exe'}`。`node.exe` 来自本机 DSH 桌面版自带 Node `24.22.3`。内置 `DSH_HOME` 中的账号凭据是手工复制自现有登录（仅本地 `.verify`，未进 git，验收后已删除）。这不是「安装器已实现」。
