@@ -167,7 +167,7 @@ function mcpConfigOf(driver: FakeDriver): AcpMcpHttpServer {
   expect(servers).toBeDefined()
   expect(servers).toHaveLength(1)
   const server = servers![0]
-  expect(server.type).toBe('http')
+  expect((server as { type?: string }).type).toBe('http')
   return server as AcpMcpHttpServer
 }
 
@@ -238,7 +238,7 @@ function createConfirmedOrder(store: AdeStore, projectId: string, title: string)
   return created.order.id
 }
 
-function createWorkspaceTask(fx: Fixture, runtimeId = 'cli_dsh'): Task {
+function createWorkspaceTask(fx: Fixture, runtimeId: 'cli_dsh' | 'cli_mcode' = 'cli_dsh'): Task {
   return fx.store.createTask({
     projectId: fx.projectId,
     title: 'REL-04 工作区任务',
@@ -316,7 +316,7 @@ describe('REL-04 ADE MCP host credentials and transport', () => {
     expect(mcode.id).toBeTruthy()
   })
 
-  it('rejects missing/wrong credentials, foreign Host headers, notifications return 202, and tools/list exposes exactly the minimal three tools', async () => {
+  it('rejects missing/wrong credentials, foreign Host headers, notifications return 202, and tools/list exposes exactly the minimal tool set', async () => {
     const fx = setup()
     await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh' })
     const config = mcpConfigOf(fx.drivers[0])
@@ -373,8 +373,11 @@ describe('REL-04 ADE MCP host credentials and transport', () => {
     expect(list.status).toBe(200)
     expect(list.body.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
       'ade_artifact_read',
+      'ade_browser_research',
       'ade_delivery_submit',
-      'ade_work_order_read'
+      'ade_work_order_read',
+      'ade_workspace_read',
+      'ade_workspace_write'
     ])
   })
 
@@ -619,13 +622,13 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     let releasePrompt!: () => void
     let promptStarted!: () => void
     const started = new Promise<void>((resolve) => { promptStarted = resolve })
-    let afterCancel: { isError: boolean; payload: any } | null = null
+    const afterCancelBox: { current: { isError: boolean; payload: any } | null } = { current: null }
     const fx = setup({
       prompt: async ({ driver, emit }) => {
         promptStarted()
         await new Promise<void>((resolve) => { releasePrompt = resolve })
         const config = mcpConfigOf(driver)
-        afterCancel = await callTool(config, tokenOf(config), 'ade_work_order_read', {}, 31)
+        afterCancelBox.current = await callTool(config, tokenOf(config), 'ade_work_order_read', {}, 31)
         emit({ type: 'turn-end', stopReason: 'end_turn' })
         return { stopReason: 'end_turn', text: 'cancelled' }
       }
@@ -645,9 +648,9 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     expect(fx.service.cancelTurn(session.id)).toBe(true)
     releasePrompt()
     await sending
-    expect(afterCancel?.isError).toBe(true)
-    expect(afterCancel?.payload.code).toBe('revoked')
-    expect(afterCancel?.payload.reason).toContain('取消')
+    expect(afterCancelBox.current?.isError).toBe(true)
+    expect(afterCancelBox.current?.payload.code).toBe('revoked')
+    expect(afterCancelBox.current?.payload.reason).toContain('取消')
 
     // task_run: allowed while run is active, denied once the run is no longer active.
     let taskRunResults: { allowed: boolean; denied: boolean; code: string } | null = null
@@ -719,7 +722,7 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     const taskIdForRuntime = task.id
     // Shared task/workspace grant context: interactive sessions derive the same
     // project/session grant rules; no runtime-specific rule branch exists.
-    for (const runtimeId of ['cli_dsh', 'cli_mcode']) {
+    for (const runtimeId of ['cli_dsh', 'cli_mcode'] as const) {
       expectedRuntime = runtimeId
       const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId })
       await fx.service.send(session.id, '对照调用')

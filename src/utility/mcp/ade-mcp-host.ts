@@ -1,12 +1,42 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync
+} from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { pathWithinWorkspaceRoot } from '../../shared/execution-authorization'
+import type { WorkspaceTaskAuthorization } from '../../shared/workspace-task-authorization'
+import {
+  RESEARCH_BROWSER_CAPABILITIES,
+  browserGrantTaskExecutionAllowed,
+  normalizeResearchOrigins
+} from '../../shared/browser-harness'
 import type { AdeStore } from '../db/store'
 import { listWorkOrderOverviews, getWorkOrderDetailView } from '../db/work-order-views'
 import { submitWorkOrderEvidenceAction } from '../db/work-order-evidence'
+import { listWorkerArtifactShares } from '../db/worker-collaboration'
+import {
+  callBrowserTool,
+  createBrowserResearchGrant,
+  revokeBrowserGrant
+} from '../browser/browser-client'
+import {
+  AdeMcpLeaseRegistry,
+  resolveConfinedWorkspacePath,
+  resolveSessionWorkerScope
+} from './ade-mcp-resources'
 import {
   ADE_MCP_TOOL_DEFINITIONS,
   AdeMcpCredentialStore,
@@ -22,6 +52,20 @@ const DEFAULT_TOKEN_TTL_MS = 30 * 60_000
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_ARTIFACT_CONTENT_BYTES = 64 * 1024
 const MAX_DELIVERY_BYTES = 10 * 1024 * 1024
+const DEFAULT_WORKSPACE_READ_BYTES = 64 * 1024
+const MAX_WORKSPACE_READ_BYTES = 256 * 1024
+const MAX_WORKSPACE_WRITE_BYTES = 1024 * 1024
+const BROWSER_GRANT_TTL_MS = 30 * 60_000
+const BROWSER_RESEARCH_OPERATIONS = new Set([
+  'open',
+  'list_tabs',
+  'navigate',
+  'snapshot',
+  'screenshot',
+  'attach',
+  'release',
+  'close'
+])
 const ASSET_KINDS = new Set([
   'raw_footage',
   'product_image',
@@ -41,6 +85,9 @@ export interface AdeMcpHostOptions {
   getSessionState: (sessionId: string) => AdeMcpSessionRuntimeState | null
   now?: () => number
   tokenTtlMs?: number
+  /** REL-05: file_write lease renewal TTL and bounded total lifetime (tests may inject). */
+  leaseTtlMs?: number
+  leaseMaxLifetimeMs?: number
 }
 
 interface JsonRpcRequest {
@@ -122,6 +169,9 @@ export class AdeMcpHost {
   private readonly getSessionState: (sessionId: string) => AdeMcpSessionRuntimeState | null
   private readonly tokenTtlMs: number
   private readonly credentials = new AdeMcpCredentialStore()
+  private readonly leaseRegistry: AdeMcpLeaseRegistry
+  /** REL-05: session -> host-issued BrowserHarness Grant ids (revoked on close/stop/turn end). */
+  private readonly browserGrantsBySession = new Map<string, Set<string>>()
   private server: Server | null = null
   private port: number | null = null
   private starting: Promise<number> | null = null
@@ -131,6 +181,10 @@ export class AdeMcpHost {
     this.now = options.now ?? Date.now
     this.getSessionState = options.getSessionState
     this.tokenTtlMs = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS
+    this.leaseRegistry = new AdeMcpLeaseRegistry({
+      ...(options.leaseTtlMs !== undefined ? { ttlMs: options.leaseTtlMs } : {}),
+      ...(options.leaseMaxLifetimeMs !== undefined ? { maxLifetimeMs: options.leaseMaxLifetimeMs } : {})
+    })
   }
 
   /** Issue (or rotate) the host MCP config for a session; used on new and resume. */
@@ -141,11 +195,27 @@ export class AdeMcpHost {
   }
 
   revokeSession(sessionId: string): boolean {
+    this.leaseRegistry.clearSession(sessionId)
+    this.revokeBrowserGrants(sessionId)
     return this.credentials.revokeSession(sessionId)
+  }
+
+  /** REL-05: revoke BrowserHarness Grants issued for this session (keeps credentials). */
+  revokeBrowserGrants(sessionId: string): void {
+    const grants = this.browserGrantsBySession.get(sessionId)
+    if (!grants) return
+    this.browserGrantsBySession.delete(sessionId)
+    for (const grantId of grants) {
+      void revokeBrowserGrant(grantId, 'session_turn_ended_or_closed').catch(() => undefined)
+    }
   }
 
   close(): void {
     this.credentials.revokeAll()
+    for (const sessionId of [...this.browserGrantsBySession.keys()]) {
+      this.revokeBrowserGrants(sessionId)
+    }
+    this.leaseRegistry.clearAll()
     const server = this.server
     this.server = null
     this.port = null
@@ -406,9 +476,21 @@ export class AdeMcpHost {
         case 'ade_work_order_read':
           return textResult(this.readWorkOrder(state, args))
         case 'ade_artifact_read':
-          return await this.readArtifact(sessionId, state, args, requestId)
+          return await this.readArtifact(
+            sessionId,
+            state,
+            args,
+            requestId,
+            auth.grant?.workspaceAuthorization ?? null
+          )
         case 'ade_delivery_submit':
-          return this.submitDelivery(state, args)
+          return this.submitDelivery(sessionId, state, args)
+        case 'ade_workspace_read':
+          return this.readWorkspace(state, args)
+        case 'ade_workspace_write':
+          return await this.writeWorkspace(sessionId, state, args, requestId)
+        case 'ade_browser_research':
+          return await this.browserResearch(sessionId, state, args, requestId)
       }
     } catch (error) {
       return this.deniedResult({
@@ -423,10 +505,26 @@ export class AdeMcpHost {
     name: string,
     state: AdeMcpSessionRuntimeState | null,
     args: Record<string, unknown>
-  ): { paths?: string[] } | undefined {
+  ): { paths?: string[]; origins?: string[] } | undefined {
     if (name === 'ade_delivery_submit') {
       const filePath = optionalText(args.filePath)
       return { paths: filePath ? [filePath] : [] }
+    }
+    if (name === 'ade_workspace_read' || name === 'ade_workspace_write') {
+      const rawPath = optionalText(args.path)
+      if (!rawPath || !state) return { paths: [] }
+      const root = workspaceRootOf(state, this.store)
+      if (!root) return { paths: [] }
+      return { paths: [isAbsolute(rawPath) ? rawPath : resolve(root, rawPath)] }
+    }
+    if (name === 'ade_browser_research' && optionalText(args.operation) === 'navigate') {
+      const url = optionalText(args.url)
+      if (!url) return { origins: [] }
+      try {
+        return { origins: [new URL(url).origin] }
+      } catch {
+        return { origins: [url] }
+      }
     }
     if (name === 'ade_artifact_read' && args.includeContent === true && state) {
       const assetId = optionalText(args.assetId)
@@ -438,6 +536,374 @@ export class AdeMcpHost {
       }
     }
     return undefined
+  }
+
+  private readWorkspace(state: AdeMcpSessionRuntimeState, args: Record<string, unknown>): McpToolResult {
+    const projectId = state.session.projectId
+    const root = workspaceRootOf(state, this.store)
+    const resolved = resolveConfinedWorkspacePath({
+      root,
+      requestedPath: optionalText(args.path),
+      mustExist: true
+    })
+    if (!resolved.ok) {
+      return this.deniedResult({
+        error: 'workspace_path_denied',
+        code: resolved.code,
+        reason: resolved.reason
+      })
+    }
+    const st = statSync(resolved.absolutePath)
+    if (!st.isFile()) {
+      return this.deniedResult({ error: 'workspace_path_denied', code: 'not_a_file', reason: '目标不是普通文件' })
+    }
+    const maxBytesRaw =
+      typeof args.maxBytes === 'number' && Number.isFinite(args.maxBytes)
+        ? Math.floor(args.maxBytes)
+        : DEFAULT_WORKSPACE_READ_BYTES
+    if (maxBytesRaw <= 0) {
+      return this.deniedResult({ error: 'invalid_input', code: 'invalid_max_bytes', reason: 'maxBytes 必须为正数' })
+    }
+    const maxBytes = Math.min(maxBytesRaw, MAX_WORKSPACE_READ_BYTES)
+    const bytes = readFileSync(resolved.absolutePath)
+    const slice = bytes.subarray(0, maxBytes)
+    if (slice.includes(0)) {
+      return this.deniedResult({
+        error: 'workspace_read_denied',
+        code: 'binary_file',
+        reason: '工作区文本读取不返回包含 NUL 的二进制文件'
+      })
+    }
+    return textResult({
+      projectId,
+      relativePath: resolved.relativePath,
+      content: slice.toString('utf-8'),
+      contentTruncated: bytes.length > slice.length,
+      bytes: bytes.length,
+      sha256: sha256Of(bytes),
+      source: 'host_workspace_read'
+    })
+  }
+
+  private async writeWorkspace(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const projectId = state.session.projectId
+    const content = typeof args.content === 'string' ? args.content : null
+    if (content === null) {
+      return this.deniedResult({ error: 'invalid_input', code: 'content_required', reason: 'content 必须是字符串' })
+    }
+    const bytes = Buffer.from(content, 'utf8')
+    if (bytes.length > MAX_WORKSPACE_WRITE_BYTES) {
+      return this.deniedResult({
+        error: 'workspace_write_denied',
+        code: 'content_too_large',
+        reason: '写入内容超过宿主上限 ' + MAX_WORKSPACE_WRITE_BYTES + ' 字节'
+      })
+    }
+    const root = workspaceRootOf(state, this.store)
+    const resolved = resolveConfinedWorkspacePath({
+      root,
+      requestedPath: optionalText(args.path),
+      mustExist: false
+    })
+    if (!resolved.ok) {
+      return this.deniedResult({
+        error: 'workspace_path_denied',
+        code: resolved.code,
+        reason: resolved.reason
+      })
+    }
+    let leaseView: { leaseId: string; fence: number; expiresAt: string; renewed: boolean } | null = null
+    const runId = state.activeTurn?.runId ?? null
+    if (runId) {
+      // REL-05: native business writes must assert the collab file_write lease on every call.
+      const scope = resolveSessionWorkerScope(this.store, state.session, runId)
+      if (!scope) {
+        return this.deniedResult({
+          error: 'resource_lease_denied',
+          code: 'worker_scope_unavailable',
+          reason: '业务 Run 没有活动的 Worker scope，不能获取文件写入租约'
+        })
+      }
+      const lease = this.leaseRegistry.ensureFileWriteLease({
+        store: this.store,
+        sessionId,
+        scope,
+        workspaceRoot: resolved.realRoot,
+        targetPath: resolved.absolutePath,
+        nowMs: this.now()
+      })
+      if (!lease.ok) {
+        return this.deniedResult({
+          error: 'resource_lease_denied',
+          code: lease.code,
+          reason: lease.reason,
+          ...(lease.holder ? { holder: lease.holder } : {})
+        })
+      }
+      leaseView = {
+        leaseId: lease.lease.leaseId,
+        fence: lease.lease.fence,
+        expiresAt: lease.lease.expiresAt,
+        renewed: lease.renewed
+      }
+    }
+    try {
+      mkdirSync(dirname(resolved.absolutePath), { recursive: true })
+      const tempPath = resolve(dirname(resolved.absolutePath), '.ade-write-' + randomBytes(12).toString('hex') + '.tmp')
+      let fd: number | undefined
+      try {
+        fd = openSync(tempPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+        let written = 0
+        while (written < bytes.length) {
+          written += writeSync(fd, bytes, written, bytes.length - written)
+        }
+        fsyncSync(fd)
+        closeSync(fd)
+        fd = undefined
+        renameSync(tempPath, resolved.absolutePath)
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd)
+          } catch {
+            // ignore cleanup error
+          }
+        }
+        if (existsSync(tempPath)) {
+          try {
+            unlinkSync(tempPath)
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+      const writtenBytes = readFileSync(resolved.absolutePath)
+      const digest = sha256Of(writtenBytes)
+      if (writtenBytes.length !== bytes.length || digest !== sha256Of(bytes)) {
+        return this.deniedResult({
+          error: 'workspace_write_denied',
+          code: 'host_verify_failed',
+          reason: '宿主写入后读回校验失败'
+        })
+      }
+      return textResult({
+        projectId,
+        taskId: state.activeTurn?.runId
+          ? this.store.getAgentSessionRunLink(state.activeTurn.runId)?.taskId ?? null
+          : null,
+        relativePath: resolved.relativePath,
+        sha256: digest,
+        bytes: writtenBytes.length,
+        previousFileExisted: resolved.existed,
+        lease: leaseView,
+        hostVerification: {
+          pathInsideWorkspace: true,
+          sha256ComputedByHost: true,
+          atomicReplace: true
+        },
+        requestId
+      })
+    } catch (error) {
+      return this.deniedResult({
+        error: 'workspace_write_denied',
+        code: 'write_failed',
+        reason: error instanceof Error ? error.message : String(error)
+      })
+    }
+  }
+
+  private async browserResearch(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const operation = optionalText(args.operation)
+    if (!operation || !BROWSER_RESEARCH_OPERATIONS.has(operation)) {
+      return this.deniedResult({
+        error: 'browser_operation_denied',
+        code: 'operation_not_allowed',
+        reason: '仅支持受控只读浏览器操作：open/list_tabs/navigate/snapshot/screenshot/attach/release/close',
+        requestId
+      })
+    }
+    const runId = state.activeTurn?.runId ?? null
+    if (!runId) {
+      return this.deniedResult({
+        error: 'authorization_denied',
+        code: 'revoked',
+        reason: '浏览器研究只允许绑定活动业务 Run 的原生会话调用',
+        action: 'mcp.ade.browser.research'
+      })
+    }
+    const link = this.store.getAgentSessionRunLink(runId)
+    const run = this.store.getAgentRun(runId)
+    const task = link ? this.store.getTask(link.taskId) : null
+    if (
+      !link ||
+      link.sessionId !== state.session.id ||
+      !run ||
+      run.status !== 'running' ||
+      !task ||
+      task.projectId !== state.session.projectId
+    ) {
+      return this.deniedResult({
+        error: 'browser_grant_denied',
+        code: 'run_context_invalid',
+        reason: '浏览器研究缺少与当前会话绑定的活动业务 Run / 任务'
+      })
+    }
+    if (!browserGrantTaskExecutionAllowed(task.execution)) {
+      return this.deniedResult({
+        error: 'browser_grant_denied',
+        code: 'contract_runtime_mode',
+        reason: '任务执行契约不允许浏览器研究（需要 generic_agent + workspace/native_session）'
+      })
+    }
+    const declaredOrigins = task.execution?.browserResearch?.allowedOrigins ?? []
+    if (declaredOrigins.length === 0) {
+      return this.deniedResult({
+        error: 'browser_grant_denied',
+        code: 'origins_not_declared',
+        reason: '任务契约未声明 browserResearch.allowedOrigins'
+      })
+    }
+    const normalized = normalizeResearchOrigins([...declaredOrigins])
+    if (normalized.rejected.length > 0 || normalized.origins.length === 0) {
+      return this.deniedResult({
+        error: 'browser_grant_denied',
+        code: 'origins_invalid',
+        reason: '任务契约的浏览器来源不合法（不允许私网/非法 origin）'
+      })
+    }
+    const scope = resolveSessionWorkerScope(this.store, state.session, runId)
+    if (!scope) {
+      return this.deniedResult({
+        error: 'resource_lease_denied',
+        code: 'worker_scope_unavailable',
+        reason: '业务 Run 没有活动的 Worker scope，不能建立浏览器单写租约'
+      })
+    }
+    const grantId = await this.ensureBrowserGrant(sessionId, state, task.id, runId, scope.orderId, scope.id, scope.workerId, normalized.origins)
+    if (!grantId.ok) return this.deniedResult(grantId.payload)
+    const workerScopeId = scope.id
+    const leaseId = optionalText(args.leaseId)
+    let toolName: string
+    let toolArgs: Record<string, unknown>
+    switch (operation) {
+      case 'open':
+        toolName = 'browser_open'
+        toolArgs = { grantId: grantId.grantId, workerScopeId }
+        break
+      case 'list_tabs':
+        toolName = 'browser_list_tabs'
+        toolArgs = { grantId: grantId.grantId, workerScopeId }
+        break
+      case 'attach': {
+        const tabId = optionalText(args.tabId)
+        if (!tabId) {
+          return this.deniedResult({ error: 'invalid_input', code: 'tab_id_required', reason: 'attach 需要 tabId' })
+        }
+        toolName = 'browser_attach'
+        toolArgs = { grantId: grantId.grantId, tabId, workerScopeId }
+        break
+      }
+      case 'navigate':
+      case 'snapshot':
+      case 'screenshot':
+      case 'release':
+      case 'close': {
+        if (!leaseId) {
+          return this.deniedResult({ error: 'invalid_input', code: 'lease_id_required', reason: operation + ' 需要 leaseId' })
+        }
+        toolName = 'browser_' + operation
+        toolArgs = {
+          leaseId,
+          workerScopeId,
+          ...(operation === 'navigate' ? { url: optionalText(args.url) } : {}),
+          ...(operation === 'snapshot' && typeof args.offset === 'number' ? { offset: args.offset } : {}),
+          ...(operation === 'snapshot' && typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
+          ...((operation === 'snapshot' || operation === 'screenshot') && optionalText(args.expectedRevision)
+            ? { expectedRevision: optionalText(args.expectedRevision) }
+            : {}),
+          ...((operation === 'release' || operation === 'close') && optionalText(args.reason)
+            ? { reason: optionalText(args.reason) }
+            : {})
+        }
+        break
+      }
+      default:
+        return this.deniedResult({ error: 'browser_operation_denied', code: 'operation_not_allowed', reason: '不支持的浏览器操作' })
+    }
+    const envelope = await callBrowserTool(toolName as Parameters<typeof callBrowserTool>[0], toolArgs)
+    if (!envelope.ok) {
+      // A revoked grant is not reusable; drop it so the next authorised call re-issues.
+      if (envelope.code === 'BROWSER_GRANT_REVOKED') this.dropBrowserGrant(sessionId, grantId.grantId)
+      return this.deniedResult({
+        error: 'browser_tool_denied',
+        code: envelope.code,
+        reason: envelope.message,
+        ...(envelope.remediation ? { remediation: envelope.remediation } : {}),
+        operation,
+        requestId
+      })
+    }
+    return textResult({ operation, grantId: grantId.grantId, ...(envelope.result as Record<string, unknown>) })
+  }
+
+  private async ensureBrowserGrant(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    taskId: string,
+    runId: string,
+    orderId: string,
+    scopeId: string,
+    workerId: string,
+    allowedOrigins: readonly string[]
+  ): Promise<{ ok: true; grantId: string } | { ok: false; payload: Record<string, unknown> }> {
+    const existing = this.browserGrantsBySession.get(sessionId)
+    if (existing && existing.size > 0) {
+      const last = [...existing][existing.size - 1]
+      if (last) return { ok: true, grantId: last }
+    }
+    try {
+      const grant = await createBrowserResearchGrant({
+        projectId: state.session.projectId,
+        taskId,
+        runId,
+        allowedOrigins: [...allowedOrigins],
+        allowedCapabilities: [...RESEARCH_BROWSER_CAPABILITIES],
+        ttlMs: BROWSER_GRANT_TTL_MS,
+        contextScopeId: 'work_order:' + orderId,
+        workerId,
+        scopeId
+      })
+      const set = this.browserGrantsBySession.get(sessionId) ?? new Set<string>()
+      set.add(grant.id)
+      this.browserGrantsBySession.set(sessionId, set)
+      return { ok: true, grantId: grant.id }
+    } catch (error) {
+      return {
+        ok: false,
+        payload: {
+          error: 'browser_grant_denied',
+          code: 'browser_grant_failed',
+          reason: error instanceof Error ? error.message : String(error)
+        }
+      }
+    }
+  }
+
+  private dropBrowserGrant(sessionId: string, grantId: string): void {
+    const set = this.browserGrantsBySession.get(sessionId)
+    if (!set) return
+    set.delete(grantId)
+    if (set.size === 0) this.browserGrantsBySession.delete(sessionId)
   }
 
   private readWorkOrder(state: AdeMcpSessionRuntimeState, args: Record<string, unknown>): unknown {
@@ -469,38 +935,103 @@ export class AdeMcpHost {
     sessionId: string,
     state: AdeMcpSessionRuntimeState,
     args: Record<string, unknown>,
-    requestId: string | number | null
+    requestId: string | number | null,
+    workspaceAuthorization?: WorkspaceTaskAuthorization | null
   ): Promise<McpToolResult> {
     const projectId = state.session.projectId
     const assetId = optionalText(args.assetId)
     const taskId = optionalText(args.taskId)
     const includeContent = args.includeContent === true
-    let assets
+    const runId = state.activeTurn?.runId ?? null
+    const workerScope = runId ? resolveSessionWorkerScope(this.store, state.session, runId) : null
+    const inputArtifactIds = new Set(workspaceAuthorization?.inputArtifactIds ?? [])
+    type AssetAccess = { shareId?: string; sharedFromTaskId?: string }
+    const checkAssetAccess = (
+      asset: { id: string; taskId: string | null }
+    ): { ok: true; access: AssetAccess } | { ok: false; code: string; reason: string } => {
+      if (!workerScope) return { ok: true, access: {} }
+      if (asset.taskId === workerScope.taskId || asset.taskId === null || inputArtifactIds.has(asset.id)) {
+        return { ok: true, access: {} }
+      }
+      const shares = listWorkerArtifactShares(this.store, {
+        projectId,
+        targetTaskId: workerScope.taskId,
+        artifactId: asset.id
+      })
+      const active = shares.find((share) => share.state === 'active' && share.orderId === workerScope.orderId)
+      if (active) {
+        return { ok: true, access: { shareId: active.id, sharedFromTaskId: active.sourceTaskId } }
+      }
+      const revoked = shares.find((share) => share.state === 'revoked')
+      return {
+        ok: false,
+        code: revoked ? 'share_revoked' : 'share_required',
+        reason: revoked
+          ? '产物共享已撤销，不能继续读取该下游产物'
+          : '跨任务产物需要同一工单内有效的产物共享授权'
+      }
+    }
+    let assets: Array<NonNullable<ReturnType<AdeStore['getAsset']>>>
+    const assetAccess = new Map<string, AssetAccess>()
     if (assetId) {
       const asset = this.store.getAsset(assetId)
       if (!asset || asset.projectId !== projectId) throw new Error('Artifact 不存在或不属于当前项目: ' + assetId)
+      const access = checkAssetAccess(asset)
+      if (!access.ok) {
+        return this.deniedResult({
+          error: 'artifact_not_authorized',
+          code: access.code,
+          reason: access.reason,
+          artifactId: assetId
+        })
+      }
+      assetAccess.set(asset.id, access.access)
       assets = [asset]
     } else if (taskId) {
       const task = this.store.getTask(taskId)
       if (!task || task.projectId !== projectId) throw new Error('任务不存在或不属于当前项目: ' + taskId)
-      assets = this.store.listTaskArtifacts(taskId).filter((asset) => asset.projectId === projectId)
+      const filtered = this.store.listTaskArtifacts(taskId).filter((asset) => asset.projectId === projectId)
+      assets = []
+      for (const asset of filtered) {
+        const access = checkAssetAccess(asset)
+        if (!access.ok) continue
+        assetAccess.set(asset.id, access.access)
+        assets.push(asset)
+      }
     } else {
-      assets = this.store.listAssets(projectId).slice(0, 50)
+      const filtered = this.store.listAssets(projectId).slice(0, 50)
+      assets = []
+      for (const asset of filtered) {
+        const access = checkAssetAccess(asset)
+        if (!access.ok) continue
+        assetAccess.set(asset.id, access.access)
+        assets.push(asset)
+      }
     }
-    const describe = (asset: (typeof assets)[number]) => ({
-      id: asset.id,
-      projectId: asset.projectId,
-      taskId: asset.taskId,
-      runId: asset.runId,
-      versionNo: asset.versionNo,
-      kind: asset.kind,
-      outputLabel: asset.outputLabel,
-      verificationStatus: asset.verificationStatus,
-      sha256: asset.sha256,
-      sizeHint: null,
-      createdAt: asset.createdAt,
-      metadataJson: asset.metadataJson
-    })
+    const describe = (asset: (typeof assets)[number]) => {
+      const access = assetAccess.get(asset.id) ?? {}
+      return {
+        id: asset.id,
+        projectId: asset.projectId,
+        taskId: asset.taskId,
+        runId: asset.runId,
+        versionNo: asset.versionNo,
+        kind: asset.kind,
+        outputLabel: asset.outputLabel,
+        verificationStatus: asset.verificationStatus,
+        sha256: asset.sha256,
+        sizeHint: null,
+        createdAt: asset.createdAt,
+        metadataJson: asset.metadataJson,
+        provenance: {
+          sourceTaskId: asset.taskId,
+          sourceRunId: asset.runId,
+          sessionId: state.session.id,
+          sharedFromTaskId: access.sharedFromTaskId ?? null,
+          shareId: access.shareId ?? null
+        }
+      }
+    }
     if (!includeContent) {
       return textResult({ projectId, artifacts: assets.map(describe) })
     }
@@ -551,12 +1082,28 @@ export class AdeMcpHost {
     })
   }
 
-  private submitDelivery(state: AdeMcpSessionRuntimeState, args: Record<string, unknown>): McpToolResult {
+  private submitDelivery(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>
+  ): McpToolResult {
     const projectId = state.session.projectId
     const taskId = optionalText(args.taskId)
     if (!taskId) throw new Error('taskId 必须是非空字符串')
     const task = this.store.getTask(taskId)
     if (!task || task.projectId !== projectId) throw new Error('任务不存在或不属于当前项目: ' + taskId)
+    const runId = state.activeTurn?.runId ?? null
+    const workerScope = runId ? resolveSessionWorkerScope(this.store, state.session, runId) : null
+    if (workerScope) {
+      const leaseHealth = this.leaseRegistry.assertTrackedLeasesHealthy(this.store, sessionId, this.now())
+      if (!leaseHealth.ok) {
+        return this.deniedResult({
+          error: 'resource_lease_denied',
+          code: leaseHealth.code,
+          reason: leaseHealth.reason
+        })
+      }
+    }
     const filePath = optionalText(args.filePath)
     if (!filePath) throw new Error('filePath 必须是非空字符串')
     const root = workspaceRootOf(state, this.store)
@@ -594,7 +1141,10 @@ export class AdeMcpHost {
       metadataJson: JSON.stringify({
         submittedVia: 'ade_mcp',
         sessionId: state.session.id,
-        callerId: 'session:' + state.session.id,
+        callerId: workerScope ? 'worker:' + workerScope.workerId : 'session:' + state.session.id,
+        runId,
+        taskId,
+        workerScopeId: workerScope?.id ?? null,
         sizeBytes: bytes.length,
         declaredSha256Matched: declaredRaw ? true : null,
         selfReportedStatusIgnored: ['verificationStatus', 'verified', 'status'].some(

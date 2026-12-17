@@ -24,6 +24,7 @@ import {
   TASK_SCOPED_WORKSPACE_TOOLS,
   type WorkspaceTaskAuthorization
 } from '../../shared/workspace-task-authorization'
+import { normalizeResearchOrigins } from '../../shared/browser-harness'
 import type { DshPermissionOption, DshPermissionRequest } from '../agent-session/driver-events'
 import { listWorkerResourceLeases, listWorkerScopes } from '../db/worker-collaboration'
 import type { AdeStore } from '../db/store'
@@ -54,7 +55,10 @@ function baseContext(input: {
   }
 }
 
-function compileWorkspaceRules(authorization: WorkspaceTaskAuthorization): ExecutionGrantRule[] {
+function compileWorkspaceRules(
+  authorization: WorkspaceTaskAuthorization,
+  mcpBrowserOrigins: readonly string[] = []
+): ExecutionGrantRule[] {
   const operations = new Set(authorization.operations)
   const rules: ExecutionGrantRule[] = []
   if (operations.has('agent_read_input') || operations.has('agent_read_delivery')) {
@@ -63,6 +67,8 @@ function compileWorkspaceRules(authorization: WorkspaceTaskAuthorization): Execu
     rules.push({ action: ADE_MCP_ACTIONS.workOrderRead, decision: 'allow' })
     rules.push({ action: ADE_MCP_ACTIONS.artifactRead, decision: 'allow' })
     rules.push({ action: ADE_MCP_ACTIONS.artifactReadContent, decision: 'allow', workspaceScoped: true })
+    // REL-05: host-mediated workspace read stays inside the grant workspace root.
+    rules.push({ action: ADE_MCP_ACTIONS.workspaceRead, decision: 'allow', workspaceScoped: true })
   }
   if (operations.has('agent_write_delivery')) {
     rules.push({
@@ -74,6 +80,13 @@ function compileWorkspaceRules(authorization: WorkspaceTaskAuthorization): Execu
     // REL-04: host-mediated deliverable/evidence submission (host computes hash
     // and path containment; it does not write files itself).
     rules.push({ action: ADE_MCP_ACTIONS.deliverySubmit, decision: 'allow', workspaceScoped: true })
+    // REL-05: host-mediated workspace write; lease + realpath checks happen per call.
+    rules.push({ action: ADE_MCP_ACTIONS.workspaceWrite, decision: 'allow', workspaceScoped: true })
+  }
+  if (mcpBrowserOrigins.length > 0) {
+    // REL-05: controlled read-only browser research for native sessions; the
+    // concrete origin and single-writer Lease are enforced by BrowserHarness.
+    rules.push({ action: ADE_MCP_ACTIONS.browserResearch, decision: 'allow' })
   }
   // Shell/network are not part of the HC-06 workspace contract operations.
   rules.push({ action: 'shell.command', decision: 'needs_approval' })
@@ -229,6 +242,13 @@ export function buildSessionExecutionAuthorization(
 
   const workspaceRoot =
     trimmed(link.workDir) || trimmed(session.workDir) || trimmed(project?.projectDir)
+  const nativeSession = Boolean(
+    task &&
+      task.execution &&
+      task.execution.mode === 'agent' &&
+      task.execution.executorId === 'generic_agent' &&
+      task.execution.runtimeMode === 'native_session'
+  )
   let workspaceAuthorization: WorkspaceTaskAuthorization | undefined
   if (
     run &&
@@ -237,7 +257,7 @@ export function buildSessionExecutionAuthorization(
     task.execution &&
     task.execution.mode === 'agent' &&
     task.execution.executorId === 'generic_agent' &&
-    task.execution.runtimeMode === 'workspace' &&
+    (task.execution.runtimeMode === 'workspace' || task.execution.runtimeMode === 'native_session') &&
     workspaceRoot
   ) {
     const result = authorizeWorkspaceTask({
@@ -248,9 +268,19 @@ export function buildSessionExecutionAuthorization(
       roleLabel: task.agentRole,
       execution: task.execution,
       outputs: task.execution.expectedOutputs,
-      browserGrant: null
+      browserGrant: null,
+      allowNativeSession: task.execution.runtimeMode === 'native_session'
     })
     if (result.ok) workspaceAuthorization = result.authorization
+  }
+  // REL-05: native session browser research origins come from the persisted
+  // task execution contract (never model input); BrowserHarness re-verifies them.
+  let mcpBrowserOrigins: string[] = []
+  if (nativeSession && task?.execution?.browserResearch?.allowedOrigins?.length) {
+    const normalized = normalizeResearchOrigins([
+      ...task.execution.browserResearch.allowedOrigins
+    ])
+    if (normalized.rejected.length === 0) mcpBrowserOrigins = normalized.origins
   }
 
   const grant: ExecutionGrant = {
@@ -268,10 +298,12 @@ export function buildSessionExecutionAuthorization(
     ...(workspaceAuthorization ? { workspaceAuthorization } : {}),
     ...(workspaceAuthorization?.browserGrant
       ? { allowedOrigins: workspaceAuthorization.browserGrant.allowedOrigins }
-      : {}),
+      : mcpBrowserOrigins.length > 0
+        ? { allowedOrigins: mcpBrowserOrigins }
+        : {}),
     capabilityPassport: effectivePassport,
     rules: workspaceAuthorization
-      ? compileWorkspaceRules(workspaceAuthorization)
+      ? compileWorkspaceRules(workspaceAuthorization, mcpBrowserOrigins)
       : [
           { action: 'permission.request', decision: 'needs_approval' },
           { action: 'user.input', decision: 'needs_approval' },

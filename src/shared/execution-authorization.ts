@@ -105,7 +105,11 @@ export const ADE_MCP_ACTIONS = {
   workOrderRead: 'mcp.ade.work_order.read',
   artifactRead: 'mcp.ade.artifact.read',
   artifactReadContent: 'mcp.ade.artifact.read_content',
-  deliverySubmit: 'mcp.ade.delivery.submit'
+  deliverySubmit: 'mcp.ade.delivery.submit',
+  // REL-05: host-mediated workspace file access and controlled read-only browser research.
+  workspaceRead: 'mcp.ade.workspace.read',
+  workspaceWrite: 'mcp.ade.workspace.write',
+  browserResearch: 'mcp.ade.browser.research'
 } as const
 
 export type ExecutionActionKind = 'workspace_tool' | 'driver_permission' | 'legacy_tool' | 'mcp_tool'
@@ -544,6 +548,22 @@ export function decideExecutionAuthorization(input: {
       )
     }
   }
+  if (action === ADE_MCP_ACTIONS.browserResearch) {
+    // REL-05: a concrete navigation URL origin hint must be covered by the
+    // host-bound task contract origins; non-navigation operations rely on the
+    // host-issued BrowserHarness Grant / Lease for per-call origin enforcement.
+    const requestedOrigins = request.resources?.origins ?? []
+    if (
+      requestedOrigins.length > 0 &&
+      (!validGrant.allowedOrigins || !sameOriginList(validGrant.allowedOrigins, requestedOrigins))
+    ) {
+      return needsApproval(
+        'needs_approval',
+        '浏览器访问来源未包含在宿主任务契约与仍有效的来源授权中，需人工核实或审批',
+        validGrant.grantRef
+      )
+    }
+  }
 
   return allowDecision('allowed', rule.reason ?? '动作 ' + action + ' 已由宿主绑定授权覆盖', validGrant.grantRef)
 }
@@ -648,6 +668,10 @@ export function createInteractiveSessionGrant(input: {
       { action: ADE_MCP_ACTIONS.artifactRead, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.artifactReadContent, decision: 'allow', workspaceScoped: true },
       { action: ADE_MCP_ACTIONS.deliverySubmit, decision: 'allow', workspaceScoped: true },
+      // REL-05: host-mediated workspace tools stay inside the bound session root.
+      // Native tools still require the host-verified tools.workspace passport above.
+      { action: ADE_MCP_ACTIONS.workspaceRead, decision: 'allow', workspaceScoped: true },
+      { action: ADE_MCP_ACTIONS.workspaceWrite, decision: 'allow', workspaceScoped: true },
       { action: 'unknown', decision: 'needs_approval' }
     ]
   }

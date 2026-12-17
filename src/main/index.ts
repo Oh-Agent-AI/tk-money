@@ -29,6 +29,7 @@ import {
 } from './browser/proxy-credentials'
 import {
   BROWSER_MAIN_RPC_METHODS,
+  browserGrantTaskExecutionAllowed,
   BROWSER_INTERACTION_CAPABILITIES,
   RESEARCH_BROWSER_CAPABILITIES,
   type BrowserGrant,
@@ -712,8 +713,8 @@ async function handleBrowserMainRpc(method: string, params: unknown): Promise<un
       if (!task || task.projectId !== request.projectId) {
         throw new Error('BROWSER_GRANT_INVALID: task not found in this project')
       }
-      if (task.execution?.runtimeMode !== 'workspace' || task.execution?.executorId !== 'generic_agent') {
-        throw new Error('BROWSER_GRANT_INVALID: browser research requires generic_agent + workspace runtime mode')
+      if (!browserGrantTaskExecutionAllowed(task.execution)) {
+        throw new Error('BROWSER_GRANT_INVALID: browser research requires generic_agent + workspace or native_session runtime mode')
       }
       const contractOrigins = task.execution?.browserResearch?.allowedOrigins
       if (!contractOrigins || contractOrigins.length === 0) {

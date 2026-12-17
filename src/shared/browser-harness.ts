@@ -301,6 +301,18 @@ export type BrowserToolEnvelope<T = unknown> = BrowserToolOk<T> | BrowserToolErr
 
 export const BROWSER_POLICY_VERSION = 'browser-harness-v0.1'
 
+/**
+ * REL-05: which persisted task executions may obtain a host-issued read-only
+ * BrowserHarness Grant. Native sessions reuse the same contract gate as the
+ * controlled workspace runtime; other executors are rejected by Main.
+ */
+export function browserGrantTaskExecutionAllowed(
+  execution: { executorId?: string | null; runtimeMode?: string | null } | null | undefined
+): boolean {
+  if (!execution || execution.executorId !== 'generic_agent') return false
+  return execution.runtimeMode === 'workspace' || execution.runtimeMode === 'native_session'
+}
+
 /** Methods used over the Utility -> Main RPC channel. */
 export const BROWSER_MAIN_RPC_METHODS = {
   CREATE_GRANT: 'browser.harness.createGrant',

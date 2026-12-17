@@ -99,6 +99,12 @@ export interface WorkspaceTaskAuthorizationInput {
   outputs: readonly OutputSpec[]
   /** Present only when the host already issued a BrowserResearch Grant for this Run. */
   browserGrant?: WorkspaceBrowserGrantReference | null
+  /**
+   * REL-05: native_session task runs use the same host-built contract coverage
+   * for host-mediated ADE MCP resources (workspace/artifact/delivery). Native
+   * shell/file tools remain gated by the host-verified capability passport.
+   */
+  allowNativeSession?: boolean
 }
 
 export type WorkspaceTaskAuthorizationResult =
@@ -205,7 +211,10 @@ export function authorizeWorkspaceTask(input: WorkspaceTaskAuthorizationInput): 
   if (execution.mode !== 'agent' || execution.executorId !== 'generic_agent') {
     return { ok: false, reason: '受控工作区仅由通用 Agent 执行器使用，其他执行器没有工作区授权' }
   }
-  if (execution.runtimeMode !== 'workspace') {
+  if (
+    execution.runtimeMode !== 'workspace' &&
+    !(input.allowNativeSession === true && execution.runtimeMode === 'native_session')
+  ) {
     return { ok: false, reason: '当前任务没有声明 runtimeMode=workspace 的工作区契约' }
   }
   if (!Array.isArray(execution.expectedOutputs) || execution.expectedOutputs.length === 0) {

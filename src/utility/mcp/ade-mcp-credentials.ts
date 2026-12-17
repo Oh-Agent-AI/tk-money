@@ -15,6 +15,9 @@ export type AdeMcpToolName =
   | 'ade_work_order_read'
   | 'ade_artifact_read'
   | 'ade_delivery_submit'
+  | 'ade_workspace_read'
+  | 'ade_workspace_write'
+  | 'ade_browser_research'
 
 export interface AdeMcpToolDefinition {
   name: AdeMcpToolName
@@ -23,7 +26,7 @@ export interface AdeMcpToolDefinition {
   inputSchema: Record<string, unknown>
 }
 
-/** Minimal 3-tool vertical slice for WP-04 (browser tool stays in WP-05). */
+/** Minimal host-authorised ADE MCP tools: WP-04 three tools + WP-05 workspace/browser resources. */
 export const ADE_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
   {
     name: 'ade_work_order_read',
@@ -81,6 +84,63 @@ export const ADE_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
         }
       },
       required: ['taskId', 'filePath'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_workspace_read',
+    action: ADE_MCP_ACTIONS.workspaceRead,
+    description:
+      'Read a bounded UTF-8 file inside the host-authorized workspace root. Lexical traversal and symlink/junction escapes are rejected; the host computes SHA-256 itself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path inside the host-authorised workspace root.' },
+        maxBytes: {
+          type: 'number',
+          description: 'Optional bounded read size (default 65536, max 262144 bytes).'
+        }
+      },
+      required: ['path'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_workspace_write',
+    action: ADE_MCP_ACTIONS.workspaceWrite,
+    description:
+      'Write a UTF-8 file inside the host-authorized workspace root. Native task runs must hold the current WorkerScope file_write lease; the host verifies path containment, writes atomically and computes SHA-256.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path inside the host-authorised workspace root.' },
+        content: { type: 'string', description: 'Complete UTF-8 content to write (max 1 MiB).' }
+      },
+      required: ['path', 'content'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_browser_research',
+    action: ADE_MCP_ACTIONS.browserResearch,
+    description:
+      'Controlled read-only browser research through the host BrowserHarness and its per-session Grant/Lease. Supports open, list_tabs, navigate, snapshot, screenshot, attach, release, close. Interaction tools are not exposed; allowed origins come from the persisted task contract.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        operation: {
+          type: 'string',
+          enum: ['open', 'list_tabs', 'navigate', 'snapshot', 'screenshot', 'attach', 'release', 'close']
+        },
+        leaseId: { type: 'string', description: 'Browser Lease id returned by open or attach.' },
+        tabId: { type: 'string', description: 'Tab id to attach after list_tabs.' },
+        url: { type: 'string', description: 'URL to navigate (origin checked against the task contract).' },
+        offset: { type: 'number' },
+        maxChars: { type: 'number' },
+        expectedRevision: { type: 'string' },
+        reason: { type: 'string' }
+      },
+      required: ['operation'],
       additionalProperties: false
     }
   }

@@ -980,6 +980,8 @@ export class AgentSessionService {
       // 当前回合可能正停在等待人工审批上：一并拒绝这条会话尚未答复的权限请求，
       // 让驱动侧的权限请求收尾，避免 resolver 悬着占住会话的空闲回收。
       this.denyPendingPermissions(sessionId)
+      // REL-05: 取消回合即撤销该会话已签发的浏览器研究 Grant，不等回合自然结束
+      this.adeMcp.revokeBrowserGrants(sessionId)
     }
     return true
   }
@@ -1277,6 +1279,8 @@ export class AgentSessionService {
     this.flushBuffered('text', sessionId)
     if (!turn || this.turns.get(sessionId) === turn) {
       this.turns.delete(sessionId)
+      // REL-05: 回合结束（含发送失败）即撤销本会话的浏览器研究 Grant
+      this.adeMcp.revokeBrowserGrants(sessionId)
     }
   }
 
@@ -1981,6 +1985,7 @@ export class AgentSessionService {
     if (event.type === 'turn-end' && active && this.turns.get(sessionId) === active) {
       // 推送完再清回合上下文，turn-end 这条记录才带得上阶段
       this.turns.delete(sessionId)
+      this.adeMcp.revokeBrowserGrants(sessionId)
     }
   }
 
