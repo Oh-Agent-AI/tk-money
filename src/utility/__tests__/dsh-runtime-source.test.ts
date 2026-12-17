@@ -269,13 +269,17 @@ describe('bundled DSH directory and manifest conventions', () => {
 })
 
 describe('bundled DSH probe wiring', () => {
-  function makeRunnableBundledRoot(versionOutput = BUNDLED_DSH_VERSION): string {
+  function makeRunnableBundledRoot(versionOutput = BUNDLED_DSH_VERSION, delayMs = 0): string {
     const root = tempDir('tk-dsh-runnable-')
     mkdirSync(join(root, 'runtime', 'node'), { recursive: true })
     mkdirSync(join(root, 'runtime', 'dsh'), { recursive: true })
     // 复用本机 Node 作为独立 Node 运行时（只复制到临时目录用于本测试，不进入 git）
     copyFileSync(process.execPath, join(root, 'runtime', 'node', 'node.exe'))
-    writeFileSync(join(root, 'runtime', 'dsh', 'bin.js'), `console.log(${JSON.stringify(versionOutput)})\n`)
+    const print = `console.log(${JSON.stringify(versionOutput)})`
+    writeFileSync(
+      join(root, 'runtime', 'dsh', 'bin.js'),
+      delayMs > 0 ? `setTimeout(() => { ${print} }, ${delayMs})\n` : `${print}\n`
+    )
     writeFileSync(
       join(root, 'manifest.json'),
       JSON.stringify({
@@ -336,6 +340,20 @@ describe('bundled DSH probe wiring', () => {
     expect(dsh.version).toBe(BUNDLED_DSH_VERSION)
     expect(dsh.note).toContain('版本不一致')
     expect(dsh.note).toContain('0.4.0')
+    expect(dsh.note).toContain('未回退到外部 DSH')
+  }, 60_000)
+
+  it('treats a timed-out bundled --version probe as unavailable without external fallback', async () => {
+    const root = makeRunnableBundledRoot(BUNDLED_DSH_VERSION, 6_000)
+    vi.stubEnv(DSH_BUNDLED_DIR_ENV, root)
+    vi.stubEnv('ADE_DATA_DIR', join(root, 'app-data'))
+    vi.stubEnv(DSH_SOURCE_ENV, 'auto')
+
+    const dsh = await probeDshRuntime(DSH_META)
+    expect(dsh.source).toBe('bundled')
+    expect(dsh.available).toBe(false)
+    expect(dsh.version).toBe(BUNDLED_DSH_VERSION)
+    expect(dsh.note).toContain('探测超过')
     expect(dsh.note).toContain('未回退到外部 DSH')
   }, 60_000)
 })

@@ -1,0 +1,1408 @@
+{
+  "schema": "tk-money.dsh-02.acceptance.v1",
+  "script": "scripts/dsh-acp-subagent-acceptance.mjs",
+  "command": [
+    "--out",
+    ".verify/dsh-02-subagent-acceptance/2026-12-17-lead",
+    "--force"
+  ],
+  "startedAt": "2026-12-17T09:12:19.332Z",
+  "finishedAt": "2026-12-17T09:12:38.367Z",
+  "durationMs": 19035,
+  "verdict": "partial",
+  "at02Verdict": "pass",
+  "extendedVerdict": "fail",
+  "exitCode": 1,
+  "environment": {
+    "platform": "win32",
+    "arch": "x64",
+    "osRelease": "10.0.26300",
+    "node": "v22.19.0",
+    "repoRoot": "C:\\Users\\gold3\\Code\\tk-money\\.worktrees\\dsh-stage-a-integration",
+    "outDir": "C:\\Users\\gold3\\Code\\tk-money\\.worktrees\\dsh-stage-a-integration\\.verify\\dsh-02-subagent-acceptance\\2026-12-17-lead",
+    "workspaceBefore": []
+  },
+  "dsh": {
+    "version": "0.3.0-rc.3",
+    "launchMode": "desktop",
+    "launchLabel": "DeepSeek Harness desktop CLI via Electron as Node",
+    "executable": "C:\\Users\\gold3\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe",
+    "cliScript": "C:\\Users\\gold3\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
+    "cmd": null,
+    "profile": "acp",
+    "argv": [
+      "--expose-internals",
+      "C:\\Users\\gold3\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
+      "--profile",
+      "acp"
+    ],
+    "pid": 24000
+  },
+  "isolation": {
+    "tempRoot": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3",
+    "dshHome": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\home",
+    "dshAgentsHome": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\agents",
+    "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+    "cwdIsTemp": true,
+    "credentialsCopied": true,
+    "credentialsSource": "~/.dsh/.credentials.yaml",
+    "dshEnvInherited": false,
+    "note": "DSH_HOME and DSH_AGENTS_HOME are fresh temp dirs; all inherited DSH_* env vars are removed. Credential values are never read or printed by this script."
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": {
+      "name": "deepseek-harness-acp",
+      "version": "0.0.1"
+    },
+    "agentCapabilities": {
+      "mcpCapabilities": {
+        "http": true
+      },
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": false
+      },
+      "sessionCapabilities": {
+        "close": {},
+        "list": {},
+        "resume": {}
+      }
+    },
+    "authMethods": []
+  },
+  "sessionNew": {
+    "sessionId": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+    "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+    "mcpServers": [],
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+        "optionCount": 3,
+        "options": [
+          {
+            "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+            "label": "deepseek-v4-flash",
+            "group": "deepseek-official"
+          },
+          {
+            "value": "[\"deepseek-account\",\"deepseek-flash\"]",
+            "label": "DeepSeek-V4.1-Flash",
+            "group": "deepseek-account"
+          },
+          {
+            "value": "[\"deepseek-account\",\"deepseek-v4-pro\"]",
+            "label": "DeepSeek-V4-Pro",
+            "group": "deepseek-account"
+          }
+        ]
+      },
+      {
+        "id": "reasoning_effort",
+        "name": "Reasoning effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "optionCount": 4,
+        "options": [
+          {
+            "value": "off",
+            "label": "Off",
+            "group": null
+          },
+          {
+            "value": "low",
+            "label": "Low",
+            "group": null
+          },
+          {
+            "value": "high",
+            "label": "High",
+            "group": null
+          },
+          {
+            "value": "max",
+            "label": "Max",
+            "group": null
+          }
+        ]
+      }
+    ]
+  },
+  "model": {
+    "optionId": "model",
+    "requested": "auto",
+    "reason": "auto selected a logged-in DeepSeek account route",
+    "selectedValue": "[\"deepseek-account\",\"deepseek-flash\"]",
+    "selectedLabel": "DeepSeek-V4.1-Flash",
+    "setConfigOptionCall": true,
+    "available": [
+      "deepseek-official/deepseek-v4-flash",
+      "deepseek-account/DeepSeek-V4.1-Flash",
+      "deepseek-account/DeepSeek-V4-Pro"
+    ],
+    "reasoningEffort": "high"
+  },
+  "prompts": {
+    "main": {
+      "textFile": "main-prompt.txt",
+      "markers": {
+        "alpha": "ALPHA-0BB5F27B",
+        "beta": "BETA-6F803733",
+        "alphaExpected": "405",
+        "betaExpected": "437"
+      },
+      "startedAt": "2026-12-17T09:12:26.560Z",
+      "resolvedAt": "2026-12-17T09:12:31.351Z",
+      "durationMs": 4791,
+      "response": {
+        "stopReason": "end_turn"
+      },
+      "responseKeys": [
+        "stopReason"
+      ],
+      "hasUsageField": false,
+      "stopReason": "end_turn",
+      "error": null
+    },
+    "cancel": {
+      "textFile": "cancel-prompt.txt",
+      "markers": {
+        "alpha": "CANCEL-A-C6126B40",
+        "beta": "CANCEL-B-7DEAA727"
+      },
+      "startedAt": "2026-12-17T09:12:31.653Z",
+      "cancelSentAt": "2026-12-17T09:12:33.281Z",
+      "resolvedAt": "2026-12-17T09:12:33.287Z",
+      "durationMs": 1634,
+      "cancelToSettleMs": 6,
+      "stopReason": "cancelled",
+      "response": {
+        "stopReason": "cancelled"
+      },
+      "triggerStartedNames": 2,
+      "lastTriggerName": "cancel-b",
+      "error": null
+    }
+  },
+  "acp": {
+    "main": {
+      "count": 12,
+      "counts": {
+        "agent_thought_chunk": 3,
+        "usage_update": 3,
+        "tool_call": 2,
+        "tool_call_update": 2,
+        "agent_message_chunk": 2
+      },
+      "tools": [
+        {
+          "toolCallId": "call_00_4ykZURjyuP7KR98uCzKo4460",
+          "title": "subagent",
+          "kind": "other",
+          "status": "completed",
+          "rawInput": {
+            "description": "计算加法并返回标记",
+            "name": "alpha",
+            "prompt": "请只做这个计算：137 + 268 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：ALPHA-0BB5F27B:<计算结果>"
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "started subagent alpha"
+              }
+            }
+          ],
+          "firstAt": 1797498749183,
+          "resultText": "started subagent alpha",
+          "startedName": "alpha"
+        },
+        {
+          "toolCallId": "call_01_OK5vPTl0G0fZcklOhe5B6263",
+          "title": "subagent",
+          "kind": "other",
+          "status": "completed",
+          "rawInput": {
+            "description": "计算乘法并返回标记",
+            "name": "beta",
+            "prompt": "请只做这个计算：19 × 23 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：BETA-6F803733:<计算结果>"
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "started subagent beta"
+              }
+            }
+          ],
+          "firstAt": 1797498749184,
+          "resultText": "started subagent beta",
+          "startedName": "beta"
+        }
+      ],
+      "usageUpdates": [
+        {
+          "t": 1797498749182,
+          "used": 7333,
+          "size": 1048576,
+          "keys": [
+            "sessionUpdate",
+            "used",
+            "size"
+          ]
+        },
+        {
+          "t": 1797498750637,
+          "used": 7609,
+          "size": 1048576,
+          "keys": [
+            "sessionUpdate",
+            "used",
+            "size"
+          ]
+        },
+        {
+          "t": 1797498751351,
+          "used": 7757,
+          "size": 1048576,
+          "keys": [
+            "sessionUpdate",
+            "used",
+            "size"
+          ]
+        }
+      ],
+      "messageTexts": [
+        {
+          "messageId": "56317485-7a38-41e0-8fbb-91ad71aa2772",
+          "text": "We need follow instructions exactly: call two native subagent tools in same assistant message, names alpha and beta, descriptions 3-5 words, prompts exact. No other tools. Then wait for results. Let's do.",
+          "kinds": [
+            "agent_thought_chunk"
+          ]
+        },
+        {
+          "messageId": "f8d22ae3-cc90-42f9-a4c3-7cb73cfffff9",
+          "text": "Now must wait and collect both. We shouldn't call tools other than these two? Requirement says \"不要调用除这两个 subagent 之外的其他工具\" — don't call other tools. We launched. Now need receive results. We can end turn? The system says if waiting only, end turn; next result starts new turn. But we need give final answer after both. Perhaps wait_agent is another tool, forbidden. Better end turn with a brief status? But then results arrive in next turn automatically. However we need final response only after results. We can just provide no tool call and maybe say waiting? But final answer must include both lines. The harness will deliver completion notifications as new turns. Let's end turn with a minimal statement? Might be considered final answer prematurely. The instruction says \"启动后必须等待并收集两个子 Agent 都返回的结果。\" In this environment, ending the turn lets notifications come. Could call no tool. But if I produce final text now, that's final and not complete. Better say nothing? Typically we can say \"已启动，等待结果。\" Then next turn gets notifications.\n\nLet's do that.已启动两个子 Agent，正在等待它们返回结果。",
+          "kinds": [
+            "agent_thought_chunk",
+            "agent_message_chunk"
+          ]
+        },
+        {
+          "messageId": "436b8299-96c6-46b9-a0b6-fc4de1012e13",
+          "text": "We must give final answer exactly two lines in order alpha then beta, using subagent results. No tools. Note order: user said 按顺序分两行，原样列出两条完整标记. Alpha then beta. Even though beta finished notification first, order alpha, beta.ALPHA-0BB5F27B:405\nBETA-6F803733:437",
+          "kinds": [
+            "agent_thought_chunk",
+            "agent_message_chunk"
+          ]
+        }
+      ],
+      "otherKindCount": 0
+    },
+    "cancel": {
+      "count": 6,
+      "counts": {
+        "agent_thought_chunk": 1,
+        "usage_update": 1,
+        "tool_call": 2,
+        "tool_call_update": 2
+      },
+      "tools": [
+        {
+          "toolCallId": "call_00_XpTOuD68KKIUqOzsL9Qm7309",
+          "title": "subagent",
+          "kind": "other",
+          "status": "completed",
+          "rawInput": {
+            "description": "写数据库索引原理长文",
+            "name": "cancel-a",
+            "prompt": "请只做纯文字写作，不要调用任何工具，不得读写文件、执行命令或访问网络。请用中文写一篇尽可能长的说明文，主题是“数据库索引的原理”。要求：至少 3000 字，分成 20 个编号小节，内容慢慢展开、条理清晰，充分解释索引的数据结构、查询过程、维护成本、适用场景等。你的最终回答最后一行必须包含标记 CANCEL-A-C6126B40。"
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "started subagent cancel-a"
+              }
+            }
+          ],
+          "firstAt": 1797498753244,
+          "resultText": "started subagent cancel-a",
+          "startedName": "cancel-a"
+        },
+        {
+          "toolCallId": "call_01_PwvdiGrY1LKlr2B9WRTc5713",
+          "title": "subagent",
+          "kind": "other",
+          "status": "completed",
+          "rawInput": {
+            "description": "写页缓存原理长文",
+            "name": "cancel-b",
+            "prompt": "请只做纯文字写作，不要调用任何工具，不得读写文件、执行命令或访问网络。请用中文写一篇尽可能长的说明文，主题是“操作系统页缓存的原理”。要求：至少 3000 字，分成 20 个编号小节，内容慢慢展开、条理清晰，充分解释页缓存的工作机制、读写路径、缓存淘汰、一致性等。你的最终回答最后一行必须包含标记 CANCEL-B-7DEAA727。"
+          },
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "started subagent cancel-b"
+              }
+            }
+          ],
+          "firstAt": 1797498753245,
+          "resultText": "started subagent cancel-b",
+          "startedName": "cancel-b"
+        }
+      ],
+      "usageUpdates": [
+        {
+          "t": 1797498753243,
+          "used": 8375,
+          "size": 1048576,
+          "keys": [
+            "sessionUpdate",
+            "used",
+            "size"
+          ]
+        }
+      ],
+      "messageTexts": [
+        {
+          "messageId": "298f478d-ecfa-4951-ba09-26f7c6d5e323",
+          "text": "We need comply. Two native subagent calls in same assistant message, names cancel-a and cancel-b. Prompts: each no tools, no file/network, Chinese long essay at least 3000 chars, 20 numbered sections, slowly expand, topics respectively, final answer last line contains markers CANCEL-A-C6126B40 and CANCEL-B-7DEAA727. Must wait collect both, then list both markers in final reply. Only two subagent tools, no other tools. Let's issue both.",
+          "kinds": [
+            "agent_thought_chunk"
+          ]
+        }
+      ],
+      "otherKindCount": 0
+    },
+    "phaseCounts": {
+      "main": 12,
+      "cancel": 6
+    },
+    "permissionRequests": [],
+    "unknownServerRequests": [],
+    "nonJsonLines": []
+  },
+  "usage": {
+    "acpPromptResponseKeys": [
+      "stopReason"
+    ],
+    "acpPromptResponseHasUsageField": false,
+    "acpUsageUpdateCountMain": 3,
+    "acpUsageUpdateShape": {
+      "t": 1797498749182,
+      "used": 7333,
+      "size": 1048576,
+      "keys": [
+        "sessionUpdate",
+        "used",
+        "size"
+      ]
+    },
+    "acpUsageUpdateUsedSequence": [
+      7333,
+      7609,
+      7757
+    ],
+    "acpUsageUpdateSize": [
+      1048576
+    ],
+    "rootAssistantMessageCountMain": 3,
+    "rootAssistantTotalTokensSequence": [
+      7333,
+      7609,
+      7757
+    ],
+    "childAssistantMessageCountMain": 2,
+    "rootUsageTotalsMain": {
+      "inputTokens": 1251,
+      "outputTokens": 584,
+      "cacheReadTokens": 20864,
+      "cacheWriteTokens": 0,
+      "totalTokens": 22699
+    },
+    "childUsageTotalsMain": [
+      {
+        "childId": "2951be1e-689f-44df-8970-0d7fb974e847",
+        "usageTotals": {
+          "inputTokens": 965,
+          "outputTokens": 41,
+          "cacheReadTokens": 6144,
+          "cacheWriteTokens": 0,
+          "totalTokens": 7150
+        }
+      },
+      {
+        "childId": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+        "usageTotals": {
+          "inputTokens": 962,
+          "outputTokens": 42,
+          "cacheReadTokens": 6144,
+          "cacheWriteTokens": 0,
+          "totalTokens": 7148
+        }
+      }
+    ],
+    "treeUsageTotalsMainReconstructedFromLogs": {
+      "inputTokens": 3178,
+      "outputTokens": 667,
+      "cacheReadTokens": 33152,
+      "cacheWriteTokens": 0,
+      "totalTokens": 36997
+    },
+    "treeUsageTotalsNote": "Raw sum of per-assistant usage fields across root + main children from persisted logs; not exposed by ACP and not a claim about billing semantics.",
+    "conclusion": "ACP session/prompt returned only stopReason (no usage field). session/update usage_update carried only root-session context occupancy {used,size}; its used sequence equals the root assistant messages totalTokens. Child assistant usage exists only in persisted session logs, so ACP usage does NOT cover the whole subagent tree."
+  },
+  "sessions": {
+    "rootSessionId": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+    "main": {
+      "snapshotAt": "2026-12-17T09:12:31.650Z",
+      "root": {
+        "header": {
+          "type": "session",
+          "version": 4,
+          "id": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "createdAt": 1797498746319,
+          "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+          "isSeeded": false,
+          "delegationDepth": 0
+        },
+        "rawLog": null,
+        "eventCount": 38,
+        "eventTypes": {
+          "permission/preset": 1,
+          "sandbox/mode": 1,
+          "approval/policy": 1,
+          "model/selection": 1,
+          "agent/inbox/spliced": 5,
+          "turn/start": 1,
+          "step/start": 3,
+          "system/message": 1,
+          "user/message": 5,
+          "request/header": 1,
+          "request/context": 1,
+          "session/title": 1,
+          "session-log-deepseek/delivery-accepted": 3,
+          "assistant/message": 3,
+          "tool/call": 2,
+          "subagent/catalog": 2,
+          "tool/result": 2,
+          "step/end": 3,
+          "turn/end": 1
+        },
+        "firstTime": 1797498746344,
+        "lastTime": 1797498751346,
+        "lastSeq": 37,
+        "turns": [
+          {
+            "turn": 1,
+            "startTime": 1797498746566,
+            "startSeq": 5,
+            "endTime": 1797498751346,
+            "endReason": {
+              "kind": "completed"
+            },
+            "endSeq": 37
+          }
+        ],
+        "assistantMessages": [
+          {
+            "seq": 16,
+            "time": 1797498749167,
+            "turn": 1,
+            "step": 1,
+            "text": "We need follow instructions exactly: call two native subagent tools in same assistant message, names alpha and beta, descriptions 3-5 words, prompts exact. No other tools. Then wait for results. Let's do.",
+            "usage": {
+              "inputTokens": 803,
+              "outputTokens": 258,
+              "cacheReadTokens": 6272,
+              "cacheWriteTokens": 0,
+              "totalTokens": 7333
+            },
+            "source": {
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          },
+          {
+            "seq": 28,
+            "time": 1797498750629,
+            "turn": 1,
+            "step": 2,
+            "text": "Now must wait and collect both. We shouldn't call tools other than these two? Requirement says \"不要调用除这两个 subagent 之外的其他工具\" — don't call other tools. We launched. Now need receive results. We can end turn? The system says if waiting only, end turn; next result starts new turn. But we need give final answer after both. Perhaps wait_agent is another tool, forbidden. Better end turn with a brief status? But then results arrive in next turn automatically. However we need final response only after results. We can just provide no tool call and maybe say waiting? But final answer must include both lines. The harness will deliver completion notifications as new turns. Let's end turn with a minimal statement? Might be considered final answer prematurely. The instruction says \"启动后必须等待并收集两个子 Agent 都返回的结果。\" In this environment, ending the turn lets notifications come. Could call no tool. But if I produce final text now, that's final and not complete. Better say nothing? Typically we can say \"已启动，等待结果。\" Then next turn gets notifications.\n\nLet's do that.已启动两个子 Agent，正在等待它们返回结果。",
+            "usage": {
+              "inputTokens": 195,
+              "outputTokens": 246,
+              "cacheReadTokens": 7168,
+              "cacheWriteTokens": 0,
+              "totalTokens": 7609
+            },
+            "source": {
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          },
+          {
+            "seq": 35,
+            "time": 1797498751343,
+            "turn": 1,
+            "step": 3,
+            "text": "We must give final answer exactly two lines in order alpha then beta, using subagent results. No tools. Note order: user said 按顺序分两行，原样列出两条完整标记. Alpha then beta. Even though beta finished notification first, order alpha, beta.ALPHA-0BB5F27B:405\nBETA-6F803733:437",
+            "usage": {
+              "inputTokens": 253,
+              "outputTokens": 80,
+              "cacheReadTokens": 7424,
+              "cacheWriteTokens": 0,
+              "totalTokens": 7757
+            },
+            "source": {
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          }
+        ],
+        "toolCalls": [
+          {
+            "callId": "call_00_4ykZURjyuP7KR98uCzKo4460",
+            "time": 1797498749169,
+            "seq": 17,
+            "name": "subagent",
+            "arguments": {
+              "description": "计算加法并返回标记",
+              "name": "alpha",
+              "prompt": "请只做这个计算：137 + 268 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：ALPHA-0BB5F27B:<计算结果>"
+            },
+            "result": {
+              "time": 1797498749228,
+              "isError": false,
+              "text": "started subagent alpha"
+            }
+          },
+          {
+            "callId": "call_01_OK5vPTl0G0fZcklOhe5B6263",
+            "time": 1797498749177,
+            "seq": 18,
+            "name": "subagent",
+            "arguments": {
+              "description": "计算乘法并返回标记",
+              "name": "beta",
+              "prompt": "请只做这个计算：19 × 23 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：BETA-6F803733:<计算结果>"
+            },
+            "result": {
+              "time": 1797498749237,
+              "isError": false,
+              "text": "started subagent beta"
+            }
+          }
+        ],
+        "subagentCatalog": [
+          {
+            "time": 1797498749218,
+            "seq": 19,
+            "version": 3,
+            "childId": "2951be1e-689f-44df-8970-0d7fb974e847",
+            "childCreatedAt": 1797498749194,
+            "mode": "continuable",
+            "label": "计算加法并返回标记",
+            "name": "alpha"
+          },
+          {
+            "time": 1797498749235,
+            "seq": 21,
+            "version": 3,
+            "childId": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+            "childCreatedAt": 1797498749195,
+            "mode": "continuable",
+            "label": "计算乘法并返回标记",
+            "name": "beta"
+          }
+        ],
+        "subagentDescriptor": [],
+        "subagentSettled": [
+          {
+            "time": 1797498750655,
+            "seq": 32,
+            "senderSessionId": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+            "stopReason": "completed",
+            "summary": "Background subagent beta finished and will do no further work unless you send it more.",
+            "text": "Background subagent beta finished and will do no further work unless you send it more.Its closing message:BETA-6F803733:437"
+          },
+          {
+            "time": 1797498750656,
+            "seq": 33,
+            "senderSessionId": "2951be1e-689f-44df-8970-0d7fb974e847",
+            "stopReason": "completed",
+            "summary": "Background subagent alpha finished and will do no further work unless you send it more.",
+            "text": "Background subagent alpha finished and will do no further work unless you send it more.Its closing message:ALPHA-0BB5F27B:405"
+          }
+        ],
+        "modelSelections": [
+          {
+            "time": 1797498746550,
+            "provider": "deepseek-account",
+            "model": "deepseek-flash"
+          }
+        ],
+        "usageTotals": {
+          "inputTokens": 1251,
+          "outputTokens": 584,
+          "cacheReadTokens": 20864,
+          "cacheWriteTokens": 0,
+          "totalTokens": 22699
+        }
+      },
+      "children": [
+        {
+          "header": {
+            "type": "session",
+            "version": 4,
+            "id": "2951be1e-689f-44df-8970-0d7fb974e847",
+            "createdAt": 1797498749194,
+            "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+            "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+            "isSeeded": false,
+            "origin": "subagent",
+            "delegationDepth": 1
+          },
+          "rawLog": null,
+          "eventCount": 18,
+          "eventTypes": {
+            "subagent/descriptor": 1,
+            "model/selection": 1,
+            "sandbox/mode": 1,
+            "approval/policy": 1,
+            "agent/inbox/spliced": 2,
+            "turn/start": 1,
+            "step/start": 1,
+            "system/message": 1,
+            "user/message": 3,
+            "request/header": 1,
+            "request/context": 1,
+            "session-log-deepseek/delivery-accepted": 1,
+            "assistant/message": 1,
+            "step/end": 1,
+            "turn/end": 1
+          },
+          "firstTime": 1797498749199,
+          "lastTime": 1797498750318,
+          "lastSeq": 17,
+          "turns": [
+            {
+              "turn": 1,
+              "startTime": 1797498749215,
+              "startSeq": 5,
+              "endTime": 1797498750318,
+              "endReason": {
+                "kind": "completed"
+              },
+              "endSeq": 17
+            }
+          ],
+          "assistantMessages": [
+            {
+              "seq": 15,
+              "time": 1797498750317,
+              "turn": 1,
+              "step": 1,
+              "text": "137 + 268 = 405. Must answer exactly \"ALPHA-0BB5F27B:405\". No tools.ALPHA-0BB5F27B:405",
+              "usage": {
+                "inputTokens": 965,
+                "outputTokens": 41,
+                "cacheReadTokens": 6144,
+                "cacheWriteTokens": 0,
+                "totalTokens": 7150
+              },
+              "source": {
+                "provider": "deepseek-account",
+                "model": "deepseek-flash"
+              }
+            }
+          ],
+          "toolCalls": [],
+          "subagentCatalog": [],
+          "subagentDescriptor": [
+            {
+              "time": 1797498749199,
+              "seq": 0,
+              "version": 3,
+              "mode": "continuable",
+              "provider": "spawn",
+              "label": "计算加法并返回标记"
+            }
+          ],
+          "subagentSettled": [],
+          "modelSelections": [
+            {
+              "time": 1797498749200,
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          ],
+          "usageTotals": {
+            "inputTokens": 965,
+            "outputTokens": 41,
+            "cacheReadTokens": 6144,
+            "cacheWriteTokens": 0,
+            "totalTokens": 7150
+          }
+        },
+        {
+          "header": {
+            "type": "session",
+            "version": 4,
+            "id": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+            "createdAt": 1797498749195,
+            "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+            "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+            "isSeeded": false,
+            "origin": "subagent",
+            "delegationDepth": 1
+          },
+          "rawLog": null,
+          "eventCount": 18,
+          "eventTypes": {
+            "subagent/descriptor": 1,
+            "model/selection": 1,
+            "sandbox/mode": 1,
+            "approval/policy": 1,
+            "agent/inbox/spliced": 2,
+            "turn/start": 1,
+            "step/start": 1,
+            "system/message": 1,
+            "user/message": 3,
+            "request/header": 1,
+            "request/context": 1,
+            "session-log-deepseek/delivery-accepted": 1,
+            "assistant/message": 1,
+            "step/end": 1,
+            "turn/end": 1
+          },
+          "firstTime": 1797498749204,
+          "lastTime": 1797498749814,
+          "lastSeq": 17,
+          "turns": [
+            {
+              "turn": 1,
+              "startTime": 1797498749233,
+              "startSeq": 5,
+              "endTime": 1797498749814,
+              "endReason": {
+                "kind": "completed"
+              },
+              "endSeq": 17
+            }
+          ],
+          "assistantMessages": [
+            {
+              "seq": 15,
+              "time": 1797498749813,
+              "turn": 1,
+              "step": 1,
+              "text": "19 × 23 = 437. Format exactly: BETA-6F803733:437. No tools. Final answer must be exactly that line.BETA-6F803733:437",
+              "usage": {
+                "inputTokens": 962,
+                "outputTokens": 42,
+                "cacheReadTokens": 6144,
+                "cacheWriteTokens": 0,
+                "totalTokens": 7148
+              },
+              "source": {
+                "provider": "deepseek-account",
+                "model": "deepseek-flash"
+              }
+            }
+          ],
+          "toolCalls": [],
+          "subagentCatalog": [],
+          "subagentDescriptor": [
+            {
+              "time": 1797498749204,
+              "seq": 0,
+              "version": 3,
+              "mode": "continuable",
+              "provider": "spawn",
+              "label": "计算乘法并返回标记"
+            }
+          ],
+          "subagentSettled": [],
+          "modelSelections": [
+            {
+              "time": 1797498749205,
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          ],
+          "usageTotals": {
+            "inputTokens": 962,
+            "outputTokens": 42,
+            "cacheReadTokens": 6144,
+            "cacheWriteTokens": 0,
+            "totalTokens": 7148
+          }
+        }
+      ],
+      "rootToolCalls": [
+        {
+          "time": 1797498749169,
+          "name": "subagent",
+          "arguments": {
+            "description": "计算加法并返回标记",
+            "name": "alpha",
+            "prompt": "请只做这个计算：137 + 268 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：ALPHA-0BB5F27B:<计算结果>"
+          },
+          "result": {
+            "time": 1797498749228,
+            "isError": false,
+            "text": "started subagent alpha"
+          }
+        },
+        {
+          "time": 1797498749177,
+          "name": "subagent",
+          "arguments": {
+            "description": "计算乘法并返回标记",
+            "name": "beta",
+            "prompt": "请只做这个计算：19 × 23 = ?。不要调用任何工具。你的最终回答必须恰好是这一行：BETA-6F803733:<计算结果>"
+          },
+          "result": {
+            "time": 1797498749237,
+            "isError": false,
+            "text": "started subagent beta"
+          }
+        }
+      ],
+      "rootSubagentCatalog": [
+        {
+          "time": 1797498749218,
+          "seq": 19,
+          "version": 3,
+          "childId": "2951be1e-689f-44df-8970-0d7fb974e847",
+          "childCreatedAt": 1797498749194,
+          "mode": "continuable",
+          "label": "计算加法并返回标记",
+          "name": "alpha"
+        },
+        {
+          "time": 1797498749235,
+          "seq": 21,
+          "version": 3,
+          "childId": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+          "childCreatedAt": 1797498749195,
+          "mode": "continuable",
+          "label": "计算乘法并返回标记",
+          "name": "beta"
+        }
+      ],
+      "rootSubagentSettled": [
+        {
+          "time": 1797498750655,
+          "seq": 32,
+          "senderSessionId": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+          "stopReason": "completed",
+          "summary": "Background subagent beta finished and will do no further work unless you send it more.",
+          "text": "Background subagent beta finished and will do no further work unless you send it more.Its closing message:BETA-6F803733:437"
+        },
+        {
+          "time": 1797498750656,
+          "seq": 33,
+          "senderSessionId": "2951be1e-689f-44df-8970-0d7fb974e847",
+          "stopReason": "completed",
+          "summary": "Background subagent alpha finished and will do no further work unless you send it more.",
+          "text": "Background subagent alpha finished and will do no further work unless you send it more.Its closing message:ALPHA-0BB5F27B:405"
+        }
+      ],
+      "childTurnIntervals": [
+        [
+          [
+            1797498749215,
+            1797498750318
+          ]
+        ],
+        [
+          [
+            1797498749233,
+            1797498749814
+          ]
+        ]
+      ],
+      "overlapMs": 581,
+      "rootTurnEnd": 1797498751346,
+      "rootFinalAssistantTime": 1797498751343,
+      "childLastEndTime": 1797498750318
+    },
+    "mainChildIds": [
+      "2951be1e-689f-44df-8970-0d7fb974e847",
+      "a2636384-c6e5-4c6b-91ef-fdbe90fbab32"
+    ],
+    "cancelChildIds": [
+      "3296e89e-6b7a-4e8d-ab75-69cd9feca72d",
+      "5c495ee2-7479-41ba-9a86-f6cc71b5d536"
+    ],
+    "cancel": {
+      "rootLastTurn": {
+        "turn": 2,
+        "startTime": 1797498751655,
+        "startSeq": 39,
+        "endTime": 1797498753284,
+        "endReason": {
+          "kind": "aborted",
+          "reason": {
+            "kind": "user"
+          }
+        },
+        "endSeq": 52
+      },
+      "rootTurnStartsAfterCancel": 0,
+      "rootAssistantMessagesAfterCancel": 0,
+      "children": [
+        {
+          "header": {
+            "type": "session",
+            "version": 4,
+            "id": "3296e89e-6b7a-4e8d-ab75-69cd9feca72d",
+            "createdAt": 1797498753250,
+            "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+            "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+            "isSeeded": false,
+            "origin": "subagent",
+            "delegationDepth": 1
+          },
+          "rawLog": null,
+          "eventCount": 15,
+          "eventTypes": {
+            "subagent/descriptor": 1,
+            "model/selection": 1,
+            "sandbox/mode": 1,
+            "approval/policy": 1,
+            "agent/inbox/spliced": 2,
+            "turn/start": 1,
+            "step/start": 1,
+            "system/message": 1,
+            "user/message": 3,
+            "request/header": 1,
+            "request/context": 1,
+            "session-log-deepseek/delivery-accepted": 1
+          },
+          "firstTime": 1797498753259,
+          "lastTime": 1797498753512,
+          "lastSeq": 14,
+          "turns": [
+            {
+              "turn": 1,
+              "startTime": 1797498753272,
+              "startSeq": 5,
+              "endTime": null,
+              "endReason": null
+            }
+          ],
+          "assistantMessages": [],
+          "toolCalls": [],
+          "subagentCatalog": [],
+          "subagentDescriptor": [
+            {
+              "time": 1797498753259,
+              "seq": 0,
+              "version": 3,
+              "mode": "continuable",
+              "provider": "spawn",
+              "label": "写页缓存原理长文"
+            }
+          ],
+          "subagentSettled": [],
+          "modelSelections": [
+            {
+              "time": 1797498753260,
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          ],
+          "usageTotals": {}
+        },
+        {
+          "header": {
+            "type": "session",
+            "version": 4,
+            "id": "5c495ee2-7479-41ba-9a86-f6cc71b5d536",
+            "createdAt": 1797498753250,
+            "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace",
+            "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+            "isSeeded": false,
+            "origin": "subagent",
+            "delegationDepth": 1
+          },
+          "rawLog": null,
+          "eventCount": 15,
+          "eventTypes": {
+            "subagent/descriptor": 1,
+            "model/selection": 1,
+            "sandbox/mode": 1,
+            "approval/policy": 1,
+            "agent/inbox/spliced": 2,
+            "turn/start": 1,
+            "step/start": 1,
+            "system/message": 1,
+            "user/message": 3,
+            "request/header": 1,
+            "request/context": 1,
+            "session-log-deepseek/delivery-accepted": 1
+          },
+          "firstTime": 1797498753253,
+          "lastTime": 1797498753492,
+          "lastSeq": 14,
+          "turns": [
+            {
+              "turn": 1,
+              "startTime": 1797498753265,
+              "startSeq": 5,
+              "endTime": null,
+              "endReason": null
+            }
+          ],
+          "assistantMessages": [],
+          "toolCalls": [],
+          "subagentCatalog": [],
+          "subagentDescriptor": [
+            {
+              "time": 1797498753253,
+              "seq": 0,
+              "version": 3,
+              "mode": "continuable",
+              "provider": "spawn",
+              "label": "写数据库索引原理长文"
+            }
+          ],
+          "subagentSettled": [],
+          "modelSelections": [
+            {
+              "time": 1797498753254,
+              "provider": "deepseek-account",
+              "model": "deepseek-flash"
+            }
+          ],
+          "usageTotals": {}
+        }
+      ],
+      "childrenAllTurnsClosedAtQuiet": false,
+      "subagentSettledNoticesAtQuiet": 0,
+      "cancelTriggerCount": 2,
+      "cancelTriggerName": "cancel-b",
+      "startedBeforeCancel": true,
+      "endedAfterCancel": false,
+      "quiet": {
+        "firstAfterMs": 3000,
+        "secondAfterMs": 4500,
+        "stable": true,
+        "sessionCount": 5,
+        "newSessionAfterFirstSnapshot": [],
+        "quiet1Fingerprint": "2951be1e-689f-44df-8970-0d7fb974e847:18:17:1797498750318:whole|3296e89e-6b7a-4e8d-ab75-69cd9feca72d:15:14:1797498753512:whole|3831d5ce-3240-4939-b1e6-b0875284fec2:53:52:1797498753284:whole|5c495ee2-7479-41ba-9a86-f6cc71b5d536:15:14:1797498753492:whole|a2636384-c6e5-4c6b-91ef-fdbe90fbab32:18:17:1797498749814:whole",
+        "quiet2Fingerprint": "2951be1e-689f-44df-8970-0d7fb974e847:18:17:1797498750318:whole|3296e89e-6b7a-4e8d-ab75-69cd9feca72d:15:14:1797498753512:whole|3831d5ce-3240-4939-b1e6-b0875284fec2:53:52:1797498753284:whole|5c495ee2-7479-41ba-9a86-f6cc71b5d536:15:14:1797498753492:whole|a2636384-c6e5-4c6b-91ef-fdbe90fbab32:18:17:1797498749814:whole"
+      },
+      "afterClose": {
+        "children": [
+          {
+            "childId": "3296e89e-6b7a-4e8d-ab75-69cd9feca72d",
+            "turns": [
+              {
+                "turn": 1,
+                "startTime": 1797498753272,
+                "startSeq": 5,
+                "endTime": 1797498757876,
+                "endReason": {
+                  "kind": "aborted",
+                  "reason": {
+                    "kind": "parent"
+                  }
+                },
+                "endSeq": 17
+              }
+            ],
+            "assistantMessageCount": 1,
+            "assistantMessageTimes": [
+              1797498757870
+            ]
+          },
+          {
+            "childId": "5c495ee2-7479-41ba-9a86-f6cc71b5d536",
+            "turns": [
+              {
+                "turn": 1,
+                "startTime": 1797498753265,
+                "startSeq": 5,
+                "endTime": 1797498757872,
+                "endReason": {
+                  "kind": "aborted",
+                  "reason": {
+                    "kind": "parent"
+                  }
+                },
+                "endSeq": 17
+              }
+            ],
+            "assistantMessageCount": 1,
+            "assistantMessageTimes": [
+              1797498757868
+            ]
+          }
+        ],
+        "subagentSettledNotices": 0,
+        "allReleasedByClose": true,
+        "firstChildTurnEndAt": 1797498757872,
+        "closeStartedAt": 1797498757862,
+        "firstChildEndAfterCloseMs": 10
+      }
+    },
+    "final": {
+      "count": 5,
+      "ids": [
+        "3831d5ce-3240-4939-b1e6-b0875284fec2",
+        "2951be1e-689f-44df-8970-0d7fb974e847",
+        "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+        "3296e89e-6b7a-4e8d-ab75-69cd9feca72d",
+        "5c495ee2-7479-41ba-9a86-f6cc71b5d536"
+      ],
+      "evidenceFile": "session-evidence.json",
+      "rawLogDir": "session-logs/",
+      "roles": [
+        {
+          "id": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "parentSession": null,
+          "origin": "root",
+          "delegationDepth": 0,
+          "eventCount": 56
+        },
+        {
+          "id": "2951be1e-689f-44df-8970-0d7fb974e847",
+          "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "origin": "subagent",
+          "delegationDepth": 1,
+          "eventCount": 18
+        },
+        {
+          "id": "a2636384-c6e5-4c6b-91ef-fdbe90fbab32",
+          "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "origin": "subagent",
+          "delegationDepth": 1,
+          "eventCount": 18
+        },
+        {
+          "id": "3296e89e-6b7a-4e8d-ab75-69cd9feca72d",
+          "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "origin": "subagent",
+          "delegationDepth": 1,
+          "eventCount": 18
+        },
+        {
+          "id": "5c495ee2-7479-41ba-9a86-f6cc71b5d536",
+          "parentSession": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "origin": "subagent",
+          "delegationDepth": 1,
+          "eventCount": 18
+        }
+      ]
+    }
+  },
+  "sessionClose": {
+    "startedAt": "2026-12-17T09:12:37.862Z",
+    "startedAtMs": 1797498757862,
+    "durationMs": 45,
+    "response": {},
+    "error": null,
+    "listAfterClose": {
+      "sessions": [
+        {
+          "sessionId": "3831d5ce-3240-4939-b1e6-b0875284fec2",
+          "cwd": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3\\workspace"
+        }
+      ],
+      "rootListed": true,
+      "anyChildListed": false,
+      "error": null
+    }
+  },
+  "process": {
+    "pid": 24000,
+    "exit": {
+      "code": 0,
+      "signal": null,
+      "at": 1797498758104
+    },
+    "killedForExit": false,
+    "childStillAlive": false
+  },
+  "cleanup": {
+    "kept": false,
+    "tempRoot": "C:\\Users\\gold3\\AppData\\Local\\Temp\\dsh-02-acceptance-heFvT3",
+    "removed": true
+  },
+  "checks": [
+    {
+      "id": "initialize.protocol_and_capabilities",
+      "status": "pass",
+      "detail": "protocolVersion=1 agent=deepseek-harness-acp/0.0.1 sessionCapabilities=[\"close\",\"list\",\"resume\"]"
+    },
+    {
+      "id": "session.new",
+      "status": "pass",
+      "detail": "sessionId=3831d5ce-3240-4939-b1e6-b0875284fec2 configOptions=[model:[\"deepseek-official\",\"deepseek-v4-flash\"], reasoning_effort:high]"
+    },
+    {
+      "id": "model.selected",
+      "status": "pass",
+      "detail": "selected=[\"deepseek-account\",\"deepseek-flash\"] label=DeepSeek-V4.1-Flash source=auto selected a logged-in DeepSeek account route"
+    },
+    {
+      "id": "main.stop_reason_end_turn",
+      "status": "pass",
+      "detail": "stopReason=end_turn durationMs=4791"
+    },
+    {
+      "id": "subagent.acp_two_completed_calls",
+      "status": "pass",
+      "detail": "ACP subagent calls completed=2 startedNames=[\"alpha\",\"beta\"] args=[{\"name\":\"alpha\",\"description\":\"计算加法并返回标记\"},{\"name\":\"beta\",\"description\":\"计算乘法并返回标记\"}]"
+    },
+    {
+      "id": "subagent.real_child_sessions",
+      "status": "pass",
+      "detail": "children=2 ids=[\"2951be1e-689f-44df-8970-0d7fb974e847\",\"a2636384-c6e5-4c6b-91ef-fdbe90fbab32\"] catalog=[{\"name\":\"alpha\",\"childId\":\"2951be1e-689f-44df-8970-0d7fb974e847\"},{\"name\":\"beta\",\"childId\":\"a2636384-c6e5-4c6b-91ef-fdbe90fbab32\"}]"
+    },
+    {
+      "id": "subagent.concurrent_execution",
+      "status": "pass",
+      "detail": "child turn overlapMs=581; intervals=[[[1797498749215,1797498750318]],[[1797498749233,1797498749814]]] childCreatedAt=[1797498749194,1797498749195]"
+    },
+    {
+      "id": "subagent.distinct_child_results",
+      "status": "pass",
+      "detail": "alpha: child=2951be1e-689f-44df-8970-0d7fb974e847 text=137 + 268 = 405. Must answer exactly \"ALPHA-0BB5F27B:405\". No tools.ALPHA-0BB5F27B:405 | beta: child=a2636384-c6e5-4c6b-91ef-fdbe90fbab32 text=19 × 23 = 437. Format exactly: BETA-6F803733:437. No tools. Final answer must be exactly that line.BETA-6F803733:437"
+    },
+    {
+      "id": "root.received_child_results",
+      "status": "pass",
+      "detail": "subagent-settled notices=2 senders=[\"a2636384-c6e5-4c6b-91ef-fdbe90fbab32\",\"2951be1e-689f-44df-8970-0d7fb974e847\"]"
+    },
+    {
+      "id": "root.final_answer_has_both_results",
+      "status": "pass",
+      "detail": "finalText=We must give final answer exactly two lines in order alpha then beta, using subagent results. No tools. Note order: user said 按顺序分两行，原样列出两条完整标记. Alpha then beta. Even though beta finished notification first, order alpha, beta.ALPHA-0BB5F27B:405\nBETA-6F803733:437"
+    },
+    {
+      "id": "root.waited_for_children",
+      "status": "pass",
+      "detail": "rootTurnEnd=1797498751346 rootFinalAssistant=1797498751343 childLastEnd=1797498750318 promptResolvedAt=1797498751351 (delta rootTurnEnd-childLastEnd=1028ms)"
+    },
+    {
+      "id": "hygiene.only_subagent_tools_and_no_workspace_change",
+      "status": "pass",
+      "detail": "rootTools=[\"subagent\",\"subagent\"] childTools=[] workspaceChanged=false permissionRequests=0"
+    },
+    {
+      "id": "usage.acp_is_root_context_only",
+      "status": "pass",
+      "detail": "promptHasUsageField=false usageUpdates=3 rootAssistants=3 childAssistants=2 used=[7333,7609,7757] rootTotalTokens=[7333,7609,7757]"
+    },
+    {
+      "id": "model.observed_in_root_turn",
+      "status": "pass",
+      "detail": "modelSelections=[\"deepseek-account/deepseek-flash\"] assistantSources=[\"deepseek-account/deepseek-flash\"]"
+    },
+    {
+      "id": "isolation.no_credentials_file_in_evidence",
+      "status": "pass",
+      "detail": "credentialsCopiedToTempHome=true sourceLabel=~/.dsh/.credentials.yaml outDir=C:\\Users\\gold3\\Code\\tk-money\\.worktrees\\dsh-stage-a-integration\\.verify\\dsh-02-subagent-acceptance\\2026-12-17-lead"
+    },
+    {
+      "id": "sessions.persisted_under_temp_home",
+      "status": "pass",
+      "detail": "sessionLogsInTempHome=3 root=3831d5ce-3240-4939-b1e6-b0875284fec2"
+    },
+    {
+      "id": "cancel.sent_after_two_child_starts",
+      "status": "pass",
+      "detail": "cancelSentAt=1797498753281 triggerCount=2 cancelChildren=2 ids=[\"3296e89e-6b7a-4e8d-ab75-69cd9feca72d\",\"5c495ee2-7479-41ba-9a86-f6cc71b5d536\"]"
+    },
+    {
+      "id": "cancel.prompt_settled_cancelled",
+      "status": "pass",
+      "detail": "stopReason=cancelled cancelToSettleMs=6 "
+    },
+    {
+      "id": "cancel.root_turn_aborted",
+      "status": "pass",
+      "detail": "lastRootTurn={\"turn\":2,\"startTime\":1797498751655,\"startSeq\":39,\"endTime\":1797498753284,\"endReason\":{\"kind\":\"aborted\",\"reason\":{\"kind\":\"user\"}},\"endSeq\":52} turnStartsAfterCancel=0 assistantsAfterCancel=0"
+    },
+    {
+      "id": "cancel.descendant_turns_stopped_by_cancel",
+      "status": "fail",
+      "detail": "at +4500ms after cancel: allTurnsClosed=false noticesAtQuiet=0 | 3296e89e-6b7a-4e8d-ab75-69cd9feca72d: turns=[{\"turn\":1,\"start\":1797498753272,\"end\":null,\"reason\":null}] | 5c495ee2-7479-41ba-9a86-f6cc71b5d536: turns=[{\"turn\":1,\"start\":1797498753265,\"end\":null,\"reason\":null}]"
+    },
+    {
+      "id": "cancel.no_new_root_turn_or_answer_after_cancel",
+      "status": "pass",
+      "detail": "turnStartsAfterCancel=0 assistantMessagesAfterCancel=0"
+    },
+    {
+      "id": "cancel.quiet_window_stable",
+      "status": "pass",
+      "detail": "first=3000ms second=+1500ms stable=true sessions=5 newAfterFirst=[]"
+    },
+    {
+      "id": "close.session_close_response",
+      "status": "pass",
+      "detail": "durationMs=45 response={} error=none"
+    },
+    {
+      "id": "close.closed_root_listed_and_subagents_excluded",
+      "status": "pass",
+      "detail": "listed=[\"3831d5ce-3240-4939-b1e6-b0875284fec2\"] rootListed=true anyChildListed=false"
+    },
+    {
+      "id": "close.process_exited_zero_after_stdin_eof",
+      "status": "pass",
+      "detail": "exit={\"code\":0,\"signal\":null,\"at\":1797498758104} timedOut=false killed=false"
+    },
+    {
+      "id": "sessions.all_turns_closed_in_final_logs",
+      "status": "pass",
+      "detail": "sessions=5 turnsStarted=6 turnsEnded=6 dangling=[] missing=[] torn=false"
+    },
+    {
+      "id": "close.releases_open_cancel_children",
+      "status": "pass",
+      "detail": "cancel children ended only after session/close began: allReleasedByClose=true noticesAtQuiet=0 noticesAfterClose=0 firstChildTurnEndAt-closeStartedAt=10ms childEndTimes=[1797498757876,1797498757872]"
+    },
+    {
+      "id": "cleanup.temp_root_removed",
+      "status": "pass",
+      "detail": "tempRoot removed=true"
+    }
+  ],
+  "errors": [],
+  "files": {
+    "summary": "summary.json",
+    "acpTranscript": "acp-transcript.jsonl",
+    "acpEvents": "acp-events.jsonl",
+    "sessionEvidence": "session-evidence.json",
+    "sessionLogs": "session-logs/",
+    "dshStderr": "dsh-stderr.log",
+    "mainPrompt": "main-prompt.txt",
+    "cancelPrompt": "cancel-prompt.txt"
+  },
+  "failedChecks": [
+    "cancel.descendant_turns_stopped_by_cancel"
+  ],
+  "failedCoreChecks": [],
+  "failedExtendedChecks": [
+    "cancel.descendant_turns_stopped_by_cancel"
+  ]
+}

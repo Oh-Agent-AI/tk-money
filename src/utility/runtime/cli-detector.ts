@@ -833,10 +833,10 @@ export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeI
     if (versionProbe.timedOut) {
       return {
         ...base,
-        available: Boolean(resolved.resolvedPath),
+        available: false,
         version: pinned,
         resolvedPath: resolved.resolvedPath,
-        note: `${sourceNote} · --version 探测超过 ${timeoutMs / 1000}s，版本未经实测确认`
+        note: `${sourceNote} · --version 探测超过 ${timeoutMs / 1000}s，固定版本无法确认，按不可用处理（未回退到外部 DSH）`
       }
     }
     if (!versionProbe.ok) {
