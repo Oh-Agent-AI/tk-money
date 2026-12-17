@@ -4,6 +4,10 @@ import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
 import { killProcessTree } from '../runtime/run-controller'
+import {
+  createAgentDriverCapabilitySnapshot,
+  type AgentCapabilitySnapshot
+} from '../../shared/agent-capabilities'
 import type { AgentSessionHandle } from './session-handle'
 
 /**
@@ -18,6 +22,43 @@ import type { AgentSessionHandle } from './session-handle'
 export type CliResumeRuntimeId = 'cli_zcode' | 'cli_mcode'
 
 export const CLI_RESUME_RUNTIMES: readonly CliResumeRuntimeId[] = ['cli_zcode', 'cli_mcode']
+
+/** 宿主适配器契约版本（不是 Agent CLI 的 semver）。 */
+export const CLI_RESUME_SESSION_ADAPTER_VERSION = 'cli-resume-session/v1'
+
+/**
+ * CLI Resume 驱动（zcode / mcode，每条消息一个进程）的能力声明。
+ *
+ * 代码只解析进程退出后的最终 JSON，没有增量事件、AbortSignal 取消、用量或
+ * 结构化输出；对应能力是 `unsupported`（旧布尔值 streams=false /
+ * structuredOutput=false 是同一个自报，不是验证记录）。native_session 和
+ * session.resume 走的是 CLI 自己的 `--resume` / `--session`，但尚无宿主针对
+ * 当前指纹的验证记录，只能 `unverified`。工作区隔离（zcode --mode plan 等）
+ * 也没有 HC-16 记录，不能声明 verified。
+ */
+export function cliResumeSessionCapabilitySnapshot(
+  runtimeId: CliResumeRuntimeId
+): AgentCapabilitySnapshot {
+  return createAgentDriverCapabilitySnapshot({
+    runtimeId,
+    adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+    claims: [
+      { key: 'structured_output', state: 'unsupported' },
+      { key: 'native_session', state: 'unverified' },
+      { key: 'session.resume', state: 'unverified' },
+      { key: 'events.stream', state: 'unsupported' },
+      { key: 'cancel.turn', state: 'unsupported' },
+      { key: 'cancel.descendants', state: 'unsupported' },
+      { key: 'usage.turn', state: 'unsupported' },
+      { key: 'usage.tree', state: 'unsupported' },
+      { key: 'usage.cost', state: 'unsupported' },
+      { key: 'mcp.stdio', state: 'unsupported' },
+      { key: 'mcp.http', state: 'unsupported' },
+      { key: 'tools.workspace', state: 'unverified' },
+      { key: 'attachments.image', state: 'unsupported' }
+    ]
+  })
+}
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
@@ -275,9 +316,12 @@ export class CliResumeSession implements AgentSessionHandle {
   private closed = false
   private warnedMissingSessionId = false
   readonly capabilities = { streams: false, structuredOutput: false } as const
+  /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
+  readonly capabilityPassport: AgentCapabilitySnapshot
 
   constructor(private readonly opts: CliResumeSessionOptions) {
     this.currentSessionId = opts.resumeSessionId ?? null
+    this.capabilityPassport = cliResumeSessionCapabilitySnapshot(opts.runtimeId)
   }
 
   get sessionId(): string {

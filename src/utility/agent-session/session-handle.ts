@@ -1,4 +1,5 @@
 import type { AgentTurnUsage } from '../../shared/contracts'
+import type { AgentCapabilitySnapshot } from '../../shared/agent-capabilities'
 import type { AgentDriverEvent } from './driver-events'
 
 /**
@@ -26,6 +27,18 @@ export interface AgentPromptResult {
   usage?: AgentTurnUsage | null
 }
 
+/**
+ * 旧的驱动自报布尔值，保留给现有调用方（UI/会话服务）。
+ * 它们不是宿主验证记录，不能作为任务分派、授权或预算准入依据；
+ * 能力准入请看 `capabilityPassport`（SPEC V0.1 EQ-03）。
+ */
+export interface AgentSessionCapabilities {
+  /** streams：回合里会不会流式发事件 */
+  streams: boolean
+  /** structuredOutput：能不能按输出结构返回 */
+  structuredOutput: boolean
+}
+
 export interface AgentSessionHandle {
   /** 常驻型在此 spawn+握手；resume 型只确认初始会话 id（可能为空串） */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
@@ -35,8 +48,14 @@ export interface AgentSessionHandle {
   readonly isClosed: boolean
   /** 当前已知的原生会话 id；resume 型在每条消息后可能更新 */
   readonly sessionId: string
-  /** streams：回合里会不会流式发事件；structuredOutput：能不能按输出结构返回 */
-  readonly capabilities: { streams: boolean; structuredOutput: boolean }
+  /** 旧字段：驱动自报，不是已验证能力（见 AgentSessionCapabilities） */
+  readonly capabilities: AgentSessionCapabilities
+  /**
+   * SPEC V0.1 EQ-03 能力护照（可选，旧 handle/mock 不必实现）。
+   * 驱动在这里只能声明 `unverified` / `unsupported`；`verified` 只能来自宿主
+   * 可核对的验证记录（如 HC-16 映射），不能由驱动自报。
+   */
+  readonly capabilityPassport?: AgentCapabilitySnapshot
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
 }

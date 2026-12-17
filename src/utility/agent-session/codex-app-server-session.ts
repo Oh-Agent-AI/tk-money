@@ -5,6 +5,10 @@ import { createInterface } from 'node:readline'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
 import { createAbortError, killProcessTree } from '../runtime/run-controller'
 import type { AgentTurnUsage } from '../../shared/contracts'
+import {
+  createAgentDriverCapabilitySnapshot,
+  type AgentCapabilitySnapshot
+} from '../../shared/agent-capabilities'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
 import {
@@ -79,6 +83,41 @@ function isCodexVersionAtLeast(version: CodexVersion, min: CodexVersion): boolea
 /** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接 */
 export type CodexThreadPersistence = 'ephemeral' | 'persistent'
 
+/** 宿主适配器契约版本（不是 Codex CLI 的 semver）。 */
+export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-session/v1'
+
+/**
+ * Codex app-server 驱动（常驻 thread/turn）的能力声明。
+ *
+ * 代码实现了 events/turn-interrupt/resume/outputSchema 等路径，但还没有
+ * 针对该 app-server 适配器指纹的宿主验证记录，所以都不能写成 verified。
+ * 尤其不要把 HC-16 的 `VERIFIED_CODEX_WORKSPACE_ADAPTER`（那是 cli-runner
+ * 的 `codex-host-tools-allowlist/v1` 结构化工作区适配器）套到这个只读
+ * app-server 会话驱动上。本驱动固定 `approvalPolicy: never` + `read-only`
+ * 沙箱、不向宿主暴露 MCP 注入参数，也没有附件输入。
+ */
+export function codexAppServerSessionCapabilitySnapshot(): AgentCapabilitySnapshot {
+  return createAgentDriverCapabilitySnapshot({
+    runtimeId: 'cli_codex',
+    adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
+    claims: [
+      { key: 'structured_output', state: 'unverified' },
+      { key: 'native_session', state: 'unverified' },
+      { key: 'session.resume', state: 'unverified' },
+      { key: 'events.stream', state: 'unverified' },
+      { key: 'cancel.turn', state: 'unverified', scope: 'turn' },
+      { key: 'cancel.descendants', state: 'unsupported' },
+      { key: 'usage.turn', state: 'unverified' },
+      { key: 'usage.tree', state: 'unsupported' },
+      { key: 'usage.cost', state: 'unsupported' },
+      { key: 'mcp.stdio', state: 'unsupported' },
+      { key: 'mcp.http', state: 'unsupported' },
+      { key: 'tools.workspace', state: 'unverified' },
+      { key: 'attachments.image', state: 'unsupported' }
+    ]
+  })
+}
+
 export interface CodexAppServerSessionOptions {
   workDir: string
   modelOverride?: string | null
@@ -98,6 +137,8 @@ export interface CodexAppServerSessionOptions {
 
 export class CodexAppServerSession implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
+  /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
+  readonly capabilityPassport = codexAppServerSessionCapabilitySnapshot()
 
   private readonly log: (line: string) => void
   private child: ChildProcessWithoutNullStreams | null = null
