@@ -354,22 +354,34 @@ export function driverPermissionActionRequest(request: DshPermissionRequest): Ex
   return { kind: 'driver_permission', action: 'unknown' }
 }
 
-/** Choose the allow-style option the driver actually offered; null when none. */
+/**
+ * Choose the allow-style option the driver actually offered; null when none.
+ *
+ * A one-shot allow is always preferred: the host re-decides every permission
+ * request against the current grant, and an "always" option would let the driver
+ * answer later requests itself. "Always" is only used when the driver offered
+ * nothing else, so a driver that only has "always" still works.
+ */
 export function selectAllowOptionId(options: readonly DshPermissionOption[]): string | null {
   if (options.length === 0) return ''
+  const kindOf = (option: DshPermissionOption): string => (option.kind ?? '').toLowerCase()
+  const once = options.find((option) => kindOf(option) === 'allow_once' || kindOf(option) === 'allow')
+  if (once) return once.optionId
+  let always: string | null = null
   for (const option of options) {
-    const kind = (option.kind ?? '').toLowerCase()
-    if (kind === 'allow_once' || kind === 'allow_always' || kind === 'allow') {
-      return option.optionId
+    if (kindOf(option) === 'allow_always') {
+      always ??= option.optionId
+      continue
     }
-  }
-  for (const option of options) {
     const label = (option.optionId + ' ' + option.name).toLowerCase()
-    if (/(^|\s)(allow|approve|accept|yes|ok)(\s|$)|允许|批准|同意/.test(label)) {
-      return option.optionId
+    if (!/(^|\s)(allow|approve|accept|yes|ok)(\s|$)|允许|批准|同意/.test(label)) continue
+    if (/always|forever|永久|总是|始终/.test(label)) {
+      always ??= option.optionId
+      continue
     }
+    return option.optionId
   }
-  return null
+  return always
 }
 
 /** Re-check whether the host-bound session grant is still active at answer time. */
