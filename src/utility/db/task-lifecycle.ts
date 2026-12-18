@@ -12,6 +12,8 @@ import {
   jianyingDraftDeliveryRejectionReason
 } from '../acceptance/content-acceptance'
 import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
+import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
@@ -273,6 +275,18 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     return existing
   }
 
+  // REL-10：任务存在未核实的停止阻断时，任何路径（含 bypassReason）都不得重新进入 todo/running 或重开派工。
+  const stopBlockReason = getTaskUnresolvedStopBlockReason(store, existing)
+  if (stopBlockReason && (toStatus === 'todo' || toStatus === 'running')) {
+    rejectTransition(
+      store,
+      existing,
+      toStatus,
+      actor,
+      stopBlockTaskGateMessage(`状态流转 ${existing.status} -> ${toStatus}`, stopBlockReason)
+    )
+  }
+
   // Cancelled tasks can only be reopened back to todo
   if (existing.status === 'cancelled' && toStatus !== 'todo') {
     rejectTransition(
@@ -385,13 +399,22 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
   const nextStartedAt =
     toStatus === 'running' ? existing.startedAt ?? now : existing.startedAt
   const nextCompletedAt = toStatus === 'done' ? now : null
-  const nextBlockedReason = clearBlockedReason
+  let nextBlockedReason = clearBlockedReason
     ? null
     : toStatus === 'done' || toStatus === 'cancelled'
       ? null
       : toStatus === 'needs_you' && input.reason?.trim()
         ? input.reason.trim()
         : existing.blockedReason
+  if (stopBlockReason) {
+    if (toStatus === 'needs_you' && input.reason?.trim() && isUnresolvedStopBlockReason(input.reason)) {
+      nextBlockedReason = input.reason.trim()
+    } else if (toStatus !== 'todo' && toStatus !== 'running') {
+      nextBlockedReason = isUnresolvedStopBlockReason(existing.blockedReason)
+        ? existing.blockedReason
+        : stopBlockReason
+    }
+  }
   const nextOutputSummary =
     toStatus !== 'failed' && input.summary !== undefined ? input.summary : existing.outputSummary
   const nextErrorMessage =
@@ -503,6 +526,12 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   const existing = store.getTask(input.taskId)
   if (!existing) {
     throw new Error(`Task not found: ${input.taskId}`)
+  }
+
+  // REL-10：停止阻断未解除前不得验收/退回收口（两条路径都会改状态或清 blocked_reason）。
+  const stopBlockReason = getTaskUnresolvedStopBlockReason(store, existing)
+  if (stopBlockReason) {
+    throw new Error(stopBlockTaskGateMessage('验收处理', stopBlockReason))
   }
 
   const actor = input.actor ?? 'user'

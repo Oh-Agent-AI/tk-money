@@ -3,7 +3,9 @@ import { normalizeResearchOrigins } from '../../shared/browser-harness'
 import { getWorkOrder, listWorkOrderTaskLinks } from './work-orders'
 import {
   claimWorkerResourceLease,
+  getWorkerResourceLease,
   getWorkerScope,
+  getWorkerScopeStopBlockReason,
   releaseWorkerResourceLease,
   renewWorkerResourceLease
 } from './worker-collaboration'
@@ -19,7 +21,7 @@ export interface BrowserPageResourceLeaseView {
 
 export type BrowserPageLeaseClaimResult =
   | { acquired: true; lease: BrowserPageResourceLeaseView }
-  | { acquired: false; code: string; holder?: unknown }
+  | { acquired: false; code: string; holder?: unknown; reason?: string }
 
 /**
  * Claim the worker-resource control lease for one Browser Tab. Reuses the
@@ -34,6 +36,14 @@ export function claimBrowserPageResourceLease(
   if (!scope || scope.status !== 'active' || scope.workerId !== input.workerId ||
       input.contextScopeId !== `work_order:${scope.orderId}`) {
     return { acquired: false, code: 'WORKER_SCOPE_MISMATCH' }
+  }
+  const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+  if (stopBlockReason) {
+    return {
+      acquired: false,
+      code: 'STOP_RECONCILIATION_REQUIRED',
+      reason: 'Worker scope 处于停止结果未核实/在途未结算阻断状态，禁止发起新的浏览器操作：' + stopBlockReason
+    }
   }
   if (!input.tabId) return { acquired: false, code: 'BROWSER_TAB_ID_REQUIRED' }
   const claim = claimWorkerResourceLease(store, {
@@ -61,6 +71,10 @@ export function assertBrowserPageResourceLease(
   store: AdeStore,
   input: { resourceLeaseId: string; leaseToken: string }
 ): { ok: true; lease: BrowserPageResourceLeaseView } | { ok: false; code: string } {
+  const current = getWorkerResourceLease(store, input.resourceLeaseId)
+  if (current && getWorkerScopeStopBlockReason(store, current.scopeId)) {
+    return { ok: false, code: 'STOP_RECONCILIATION_REQUIRED' }
+  }
   const renewed = renewWorkerResourceLease(store, {
     leaseId: input.resourceLeaseId,
     leaseToken: input.leaseToken
@@ -124,6 +138,9 @@ export function verifyBrowserWorkerScopePolicy(
 ): BrowserWorkerScopePolicyResult {
   const scope = input.scopeId ? getWorkerScope(store, input.scopeId) : null
   if (!scope || scope.status !== 'active') return { ok: false, code: 'WORKER_SCOPE_NOT_ACTIVE' }
+  if (getWorkerScopeStopBlockReason(store, scope.id)) {
+    return { ok: false, code: 'WORKER_SCOPE_STOP_BLOCKED' }
+  }
   if (scope.workerId !== input.workerId ||
       scope.taskId !== input.taskId ||
       scope.projectId !== input.projectId) {

@@ -691,15 +691,11 @@ export function closeWorkerScope(
       if (scope.status === finalStatus) return scope
       fail(E.INVALID_INPUT, 'Worker scope 已处于 ' + scope.status + '，不能改为 ' + finalStatus)
     }
-    const blockedLease = store.db
-      .prepare(
-        "SELECT id FROM collab_resource_leases WHERE scope_id = ? AND status = 'held' AND release_blocked_reason IS NOT NULL LIMIT 1"
-      )
-      .get(scope.id) as SqlRow | undefined
-    if (blockedLease) {
+    const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+    if (stopBlockReason) {
       fail(
         E.STOP_RECONCILIATION_REQUIRED,
-        'Worker scope 存在停止结果未核实/在途未结算的阻断租约，关闭前必须人工核实并显式对账释放: ' + scope.id
+        'Worker scope 处于停止结果未核实/在途未结算的阻断状态，关闭前必须人工核实并显式对账释放: ' + scope.id
       )
     }
     store.db
@@ -729,6 +725,13 @@ export function writeWorkerScopedFile(
 ): WorkerScopedFileWriteResult {
   const scope = requireWorkerScope(store, input.scopeId)
   if (scope.status !== 'active') fail(E.SCOPE_NOT_ACTIVE, 'Worker scope 已关闭，不能继续写文件')
+  const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+  if (stopBlockReason) {
+    fail(
+      E.STOP_RECONCILIATION_REQUIRED,
+      'Worker scope 处于停止结果未核实/在途未结算的阻断状态，禁止发起新的文件写入: ' + scope.id
+    )
+  }
   if (typeof input.content !== 'string') fail(E.INVALID_INPUT, 'content 必须是字符串')
   const target = resolveWorkerWorkspacePath(scope, input.relativePath)
   const parent = dirname(target)
@@ -850,11 +853,15 @@ export function claimWorkerResourceLease(
   return withTransaction(store, () => {
     const scope = requireWorkerScope(store, input.scopeId)
     if (scope.status !== 'active') fail(E.SCOPE_NOT_ACTIVE, 'Worker scope 已关闭，不能领取租约')
+    const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+    if (stopBlockReason) {
+      fail(E.STOP_RECONCILIATION_REQUIRED, 'Worker scope 处于停止结果未核实/在途未结算的阻断状态，禁止领取新资源: ' + scope.id)
+    }
     const resourceKey = normalizeLeaseResourceKey(store, scope, input.resourceKind, input.resourceKey)
-    // 先清掉同一资源上的过期持有；过期转移在同一事务内完成。
+    // 先清掉同一资源上的过期持有；过期转移在同一事务内完成。停止阻断租约不参与过期。
     store.db
       .prepare(
-        "UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE resource_kind = ? AND resource_key = ? AND status = 'held' AND release_blocked_reason IS NULL AND expires_at <= ?"
+        "UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE resource_kind = ? AND resource_key = ? AND status = 'held' AND release_blocked_reason IS NULL AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM collab_worker_scopes s JOIN agent_runs r ON r.id = s.run_id WHERE s.id = collab_resource_leases.scope_id AND r.stop_blocked_reason IS NOT NULL)"
       )
       .run(now, input.resourceKind, resourceKey, now)
     const existingRow = store.db
@@ -863,7 +870,16 @@ export function claimWorkerResourceLease(
     if (existingRow) {
       const existing = leaseFromRow(existingRow)
       if (existing.scopeId === scope.id) return { acquired: true as const, lease: existing, reused: true }
-      return { acquired: false as const, code: E.LEASE_FENCE_CONFLICT, holder: conflictFromLease(existing) }
+      const holderBlockedReason =
+        existing.releaseBlockedReason ?? getWorkerScopeStopBlockReason(store, existing.scopeId) ?? undefined
+      return {
+        acquired: false as const,
+        code: E.LEASE_FENCE_CONFLICT,
+        holder: {
+          ...conflictFromLease(existing),
+          ...(holderBlockedReason ? { releaseBlockedReason: holderBlockedReason } : {})
+        }
+      }
     }
     const maxRow = store.db
       .prepare('SELECT COALESCE(MAX(fence), 0) AS max_fence FROM collab_resource_leases WHERE resource_kind = ? AND resource_key = ?')
@@ -900,7 +916,17 @@ export function claimWorkerResourceLease(
           .prepare("SELECT * FROM collab_resource_leases WHERE resource_kind = ? AND resource_key = ? AND status = 'held'")
           .get(input.resourceKind, resourceKey) as SqlRow | undefined
         if (holderRow) {
-          return { acquired: false as const, code: E.LEASE_FENCE_CONFLICT, holder: conflictFromLease(leaseFromRow(holderRow)) }
+          const holderLease = leaseFromRow(holderRow)
+          const holderBlockedReason =
+            holderLease.releaseBlockedReason ?? getWorkerScopeStopBlockReason(store, holderLease.scopeId) ?? undefined
+          return {
+            acquired: false as const,
+            code: E.LEASE_FENCE_CONFLICT,
+            holder: {
+              ...conflictFromLease(holderLease),
+              ...(holderBlockedReason ? { releaseBlockedReason: holderBlockedReason } : {})
+            }
+          }
         }
       }
       throw error
@@ -935,13 +961,13 @@ export function renewWorkerResourceLease(
     const row = store.db.prepare('SELECT * FROM collab_resource_leases WHERE id = ?').get(input.leaseId) as SqlRow | undefined
     if (!row) return { renewed: false as const, code: E.LEASE_NOT_FOUND, lease: null }
     const lease = leaseFromRow(row)
-    if (lease.releaseBlockedReason) {
+    if (lease.releaseBlockedReason || getWorkerScopeStopBlockReason(store, lease.scopeId)) {
       return { renewed: false as const, code: E.LEASE_FENCE_CONFLICT, lease }
     }
     if (lease.leaseToken !== input.leaseToken || lease.status !== 'held' || lease.expiresAt <= now) {
       if (lease.status === 'held' && lease.expiresAt <= now) {
         store.db
-          .prepare("UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE id = ? AND lease_token = ? AND status = 'held' AND release_blocked_reason IS NULL")
+          .prepare("UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE id = ? AND lease_token = ? AND status = 'held' AND release_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM collab_worker_scopes s JOIN agent_runs r ON r.id = s.run_id WHERE s.id = collab_resource_leases.scope_id AND r.stop_blocked_reason IS NOT NULL)")
           .run(now, lease.id, input.leaseToken)
       }
       return { renewed: false as const, code: E.LEASE_FENCE_CONFLICT, lease: getWorkerResourceLease(store, lease.id) }
@@ -967,10 +993,10 @@ export function releaseWorkerResourceLease(
     if (lease.status === 'released') return true
     if (lease.status === 'expired') return false
     // 停止结果未核实/在途未结算：普通释放不可用，必须走显式人工对账
-    if (lease.releaseBlockedReason) return false
+    if (lease.releaseBlockedReason || getWorkerScopeStopBlockReason(store, lease.scopeId)) return false
     if (lease.expiresAt <= now) {
       store.db
-        .prepare("UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE id = ? AND lease_token = ? AND status = 'held' AND release_blocked_reason IS NULL")
+        .prepare("UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE id = ? AND lease_token = ? AND status = 'held' AND release_blocked_reason IS NULL AND NOT EXISTS (SELECT 1 FROM collab_worker_scopes s JOIN agent_runs r ON r.id = s.run_id WHERE s.id = collab_resource_leases.scope_id AND r.stop_blocked_reason IS NOT NULL)")
         .run(now, lease.id, lease.leaseToken)
       return false
     }
@@ -1007,6 +1033,48 @@ export function blockWorkerScopeLeaseRelease(
 }
 
 /**
+ * 停止请求/停止未确认：给某 Run 下所有 active scope 的 held 租约打释放阻断。
+ * 保留租约占有权（禁止其他 Worker 接管），但阻断过期/释放与旧 Worker 继续操作。
+ */
+export function blockWorkerRunLeaseRelease(
+  store: AdeStore,
+  input: { runId: string; reason: string; now?: string }
+): WorkerResourceLease[] {
+  const reason = cleanText(input.reason, 'reason', { max: 1024 })
+  const now = normalizeIso(input.now, 'now')
+  return withTransaction(store, () => {
+    const scopes = store.db
+      .prepare("SELECT id FROM collab_worker_scopes WHERE run_id = ? AND status = 'active'")
+      .all(input.runId) as SqlRow[]
+    const out: WorkerResourceLease[] = []
+    for (const scopeRow of scopes) {
+      const scopeId = str(scopeRow, 'id')
+      store.db
+        .prepare(
+          "UPDATE collab_resource_leases SET release_blocked_reason = ?, release_blocked_at = COALESCE(release_blocked_at, ?), updated_at = ? WHERE scope_id = ? AND status = 'held'"
+        )
+        .run(reason, now, now, scopeId)
+      out.push(...listWorkerResourceLeases(store, { scopeId, status: 'held' }))
+    }
+    return out
+  })
+}
+
+/** 仅在停止结果已确认且结算完成（或显式人工对账）后解除某 Run 的租约释放阻断。 */
+export function clearWorkerRunLeaseRelease(
+  store: AdeStore,
+  input: { runId: string; now?: string }
+): number {
+  const now = normalizeIso(input.now, 'now')
+  const result = store.db
+    .prepare(
+      "UPDATE collab_resource_leases SET release_blocked_reason = NULL, release_blocked_at = NULL, updated_at = ? WHERE status = 'held' AND scope_id IN (SELECT id FROM collab_worker_scopes WHERE run_id = ?)"
+    )
+    .run(now, input.runId)
+  return Number(result.changes)
+}
+
+/**
  * 人工核实停止后的显式对账收口：释放该 scope 的阻断/持有租约并关闭 scope。
  * 只允许由明确的人工/管理对账入口调用，不作为执行器自动收尾路径。
  */
@@ -1017,6 +1085,13 @@ export function reconcileStopBlockedWorkerScope(
   const now = normalizeIso(input.now, 'now')
   return withTransaction(store, () => {
     const scope = requireWorkerScope(store, input.scopeId)
+    if (scope.status !== 'active') {
+      fail(E.INVALID_INPUT, '只有 active 的停止阻断 Worker scope 可以人工对账: ' + scope.id)
+    }
+    const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+    if (!stopBlockReason) {
+      fail(E.INVALID_INPUT, 'Worker scope 不在停止阻断状态，拒绝未核实的人工对账: ' + scope.id)
+    }
     const heldRows = store.db
       .prepare("SELECT id, release_blocked_reason FROM collab_resource_leases WHERE scope_id = ? AND status = 'held'")
       .all(scope.id) as SqlRow[]
@@ -1028,10 +1103,13 @@ export function reconcileStopBlockedWorkerScope(
         "UPDATE collab_resource_leases SET status = 'released', released_at = ?, updated_at = ? WHERE scope_id = ? AND status = 'held'"
       )
       .run(now, now, scope.id)
-    if (scope.status === 'active') {
+    store.db
+      .prepare("UPDATE collab_worker_scopes SET status = 'cancelled', closed_at = ?, updated_at = ? WHERE id = ? AND status = 'active'")
+      .run(now, now, scope.id)
+    if (scope.runId) {
       store.db
-        .prepare("UPDATE collab_worker_scopes SET status = 'cancelled', closed_at = ?, updated_at = ? WHERE id = ? AND status = 'active'")
-        .run(now, now, scope.id)
+        .prepare('UPDATE agent_runs SET stop_blocked_reason = NULL, stop_blocked_at = NULL WHERE id = ?')
+        .run(scope.runId)
     }
     return {
       scope: requireWorkerScope(store, scope.id),
@@ -1066,12 +1144,39 @@ export function listWorkerResourceLeases(store: AdeStore, filter: WorkerLeaseFil
   return rows.map(leaseFromRow)
 }
 
-/** 查询仍处于 held 且被停止未核实/在途未结算阻断释放的租约（可按 scope 或任务过滤）。 */
+
+/**
+ * 查询 Worker scope 是否处于停止阻断状态：
+ * - 该 scope 有 held 且带 release_blocked_reason 的租约；或
+ * - 该 scope 关联的 AgentRun 持久化了 stop_blocked_reason（先阻断后请求停止/崩溃恢复）。
+ * 阻断保留危险资源的占有权，但禁止旧 Worker 继续操作与领取新资源。
+ */
+export function getWorkerScopeStopBlockReason(store: AdeStore, scopeId: string): string | null {
+  const leaseRow = store.db
+    .prepare(
+      "SELECT release_blocked_reason FROM collab_resource_leases WHERE scope_id = ? AND status = 'held' AND release_blocked_reason IS NOT NULL LIMIT 1"
+    )
+    .get(scopeId) as SqlRow | undefined
+  if (leaseRow && leaseRow.release_blocked_reason != null) {
+    return String(leaseRow.release_blocked_reason)
+  }
+  const scope = getWorkerScope(store, scopeId)
+  if (scope?.runId) {
+    const runRow = store.db
+      .prepare('SELECT stop_blocked_reason FROM agent_runs WHERE id = ?')
+      .get(scope.runId) as SqlRow | undefined
+    if (runRow && runRow.stop_blocked_reason != null) {
+      return String(runRow.stop_blocked_reason)
+    }
+  }
+  return null
+}
+
 export function listStopBlockedWorkerLeases(
   store: AdeStore,
   filter: { scopeId?: string; taskId?: string } = {}
 ): WorkerResourceLease[] {
-  const clauses: string[] = ["l.status = 'held'", 'l.release_blocked_reason IS NOT NULL']
+  const clauses: string[] = ["l.status = 'held'", '(l.release_blocked_reason IS NOT NULL OR r.stop_blocked_reason IS NOT NULL)']
   const params: string[] = []
   if (filter.scopeId !== undefined) {
     clauses.push('l.scope_id = ?')
@@ -1083,7 +1188,7 @@ export function listStopBlockedWorkerLeases(
   }
   const rows = store.db
     .prepare(
-      'SELECT l.* FROM collab_resource_leases l JOIN collab_worker_scopes s ON s.id = l.scope_id WHERE ' +
+      'SELECT l.* FROM collab_resource_leases l JOIN collab_worker_scopes s ON s.id = l.scope_id LEFT JOIN agent_runs r ON r.id = s.run_id WHERE ' +
         clauses.join(' AND ') +
         ' ORDER BY l.created_at ASC, l.rowid ASC'
     )
@@ -1094,7 +1199,9 @@ export function listStopBlockedWorkerLeases(
 export function expireWorkerResourceLeases(store: AdeStore, input: { now?: string } = {}): number {
   const now = normalizeIso(input.now, 'now')
   const result = store.db
-    .prepare("UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE status = 'held' AND expires_at <= ?")
+    .prepare(
+      "UPDATE collab_resource_leases SET status = 'expired', updated_at = ? WHERE status = 'held' AND release_blocked_reason IS NULL AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM collab_worker_scopes s JOIN agent_runs r ON r.id = s.run_id WHERE s.id = collab_resource_leases.scope_id AND r.stop_blocked_reason IS NOT NULL)"
+    )
     .run(now, now)
   return Number(result.changes)
 }

@@ -26,7 +26,7 @@ import {
 import type { AdeStore } from '../db/store'
 import { listWorkOrderOverviews, getWorkOrderDetailView } from '../db/work-order-views'
 import { submitWorkOrderEvidenceAction } from '../db/work-order-evidence'
-import { listWorkerArtifactShares } from '../db/worker-collaboration'
+import { getWorkerScopeStopBlockReason, listWorkerArtifactShares } from '../db/worker-collaboration'
 import {
   callBrowserTool,
   createBrowserResearchGrant,
@@ -789,6 +789,15 @@ export class AdeMcpHost {
         reason: '业务 Run 没有活动的 Worker scope，不能建立浏览器单写租约'
       })
     }
+    const scopeStopBlockReason =
+      getWorkerScopeStopBlockReason(this.store, scope.id) ?? run.stopBlockedReason ?? null
+    if (scopeStopBlockReason) {
+      return this.deniedResult({
+        error: 'resource_lease_denied',
+        code: 'worker_scope_stop_blocked',
+        reason: 'Worker scope 处于停止结果未核实/在途未结算阻断状态，禁止继续浏览器操作：' + scopeStopBlockReason
+      })
+    }
     const grantId = await this.ensureBrowserGrant(sessionId, state, task.id, runId, scope.orderId, scope.id, scope.workerId, normalized.origins)
     if (!grantId.ok) return this.deniedResult(grantId.payload)
     const workerScopeId = scope.id
@@ -1094,6 +1103,18 @@ export class AdeMcpHost {
     if (!task || task.projectId !== projectId) throw new Error('任务不存在或不属于当前项目: ' + taskId)
     const runId = state.activeTurn?.runId ?? null
     const workerScope = runId ? resolveSessionWorkerScope(this.store, state.session, runId) : null
+    const run = runId ? this.store.getAgentRun(runId) : null
+    const stopBlockedReason =
+      (workerScope ? getWorkerScopeStopBlockReason(this.store, workerScope.id) : null) ??
+      run?.stopBlockedReason ??
+      null
+    if (stopBlockedReason) {
+      return this.deniedResult({
+        error: 'resource_lease_denied',
+        code: 'worker_scope_stop_blocked',
+        reason: 'Worker scope 处于停止结果未核实/在途未结算阻断状态，禁止提交新的交付产物：' + stopBlockedReason
+      })
+    }
     if (workerScope) {
       const leaseHealth = this.leaseRegistry.assertTrackedLeasesHealthy(this.store, sessionId, this.now())
       if (!leaseHealth.ok) {

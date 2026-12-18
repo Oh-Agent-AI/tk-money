@@ -36,6 +36,11 @@ import {
   registerActiveRun,
   unregisterActiveRun
 } from '../runtime/run-controller'
+import {
+  buildLocalProcessStopResult,
+  classifyAgentRunStop,
+  getLocalProcessStopEvidence
+} from '../agent-session/stop-result'
 
 describe('CLI Runtime & MiniMax Media Adapter', () => {
   let tempRoot: string
@@ -1044,6 +1049,57 @@ process.on('exit', () => clearInterval(timer));
 
       const logTail = readRunLogTail(logPath)
       expect(logTail).toContain('[cancelled]')
+
+      const evidence = getLocalProcessStopEvidence(controller.signal)
+      expect(evidence).toMatchObject({ started: true, processExited: true })
+      const stopResult = buildLocalProcessStopResult('run_cancel_e2e', evidence)
+      expect(stopResult.mechanism).not.toBe('local_close')
+      expect(stopResult.processExited).toBe(true)
+      expect(classifyAgentRunStop(stopResult)).toBe('isolated')
+    })
+
+    it('records not-started evidence and never fabricates local_close when the signal is already aborted', async () => {
+      const preAborted = new AbortController()
+      preAborted.abort()
+      const workDir = join(tempRoot, 'e2e-pre-aborted')
+      const logPath = join(workDir, 'run.log')
+      const marker = join(tempRoot, 'pre-aborted-should-not-run.txt')
+      const markerScript = join(tempRoot, 'mock-marker.cjs')
+      writeFileSync(
+        markerScript,
+        "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ", 'ran');",
+        'utf-8'
+      )
+      let caught: unknown
+      try {
+        await runStructuredCli({
+          runtimeId: 'cli_codex',
+          prompt: 'pre-aborted',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath,
+          signal: preAborted.signal,
+          commandOverride: {
+            executable: process.execPath,
+            prefixArgs: [markerScript],
+            resolvedPath: markerScript
+          }
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({ name: 'AbortError' })
+      expect(existsSync(marker)).toBe(false)
+
+      const evidence = getLocalProcessStopEvidence(preAborted.signal)
+      expect(evidence).toMatchObject({ started: false, processExited: true })
+      expect(evidence?.detail ?? '').toContain('启动子进程前')
+      const stopResult = buildLocalProcessStopResult('run_pre_aborted', evidence)
+      expect(stopResult.mechanism).not.toBe('local_close')
+      expect(stopResult.confirmed).toBe(true)
+      expect(stopResult.processExited).toBe(true)
+      expect(classifyAgentRunStop(stopResult)).toBe('confirmed')
     })
 
     it('reads run log tail safely for missing files and truncates oversized logs to maxBytes', () => {

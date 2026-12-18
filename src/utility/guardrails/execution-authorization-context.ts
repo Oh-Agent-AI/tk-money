@@ -26,7 +26,11 @@ import {
 } from '../../shared/workspace-task-authorization'
 import { normalizeResearchOrigins } from '../../shared/browser-harness'
 import type { DshPermissionOption, DshPermissionRequest } from '../agent-session/driver-events'
-import { listWorkerResourceLeases, listWorkerScopes } from '../db/worker-collaboration'
+import {
+  getWorkerScopeStopBlockReason,
+  listWorkerResourceLeases,
+  listWorkerScopes
+} from '../db/worker-collaboration'
 import type { AdeStore } from '../db/store'
 
 export interface SessionAuthorizationBundle {
@@ -247,6 +251,15 @@ export function buildSessionExecutionAuthorization(
   } else if (workerScope && workerScope.status !== 'active') {
     status = 'revoked'
     revokedReason = 'Worker scope 已关闭（' + workerScope.status + '），不能继续获取新副作用授权'
+  } else if (workerScope && getWorkerScopeStopBlockReason(store, workerScope.id)) {
+    status = 'revoked'
+    revokedReason = 'Worker scope 处于停止结果未核实/在途未结算阻断状态，禁止旧 Worker 继续获取新副作用授权'
+  } else if (run.stopBlockedReason) {
+    status = 'revoked'
+    revokedReason = 'Run 处于停止结果未核实/在途未结算阻断状态，禁止旧 Worker 继续获取新副作用授权'
+  } else if (lease?.releaseBlockedReason) {
+    status = 'revoked'
+    revokedReason = 'Worker 资源租约处于停止阻断状态，禁止继续获取新副作用授权'
   }
 
   const workspaceRoot =

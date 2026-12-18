@@ -39,8 +39,9 @@ import {
 import { worstAgentUsageCoverage } from '../../shared/usage-ledger'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import type { AdeStore } from './store'
-import { nowIso } from './store-shared'
+import { nowIso, withTransaction } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
+import { hasUnresolvedStopBlockedRun, setAgentRunStopBlock } from './agent-runs'
 import { getWorkOrder, getWorkOrderTaskLink } from './work-orders'
 import {
   DEFAULT_WORKER_LEASE_TTL_MS,
@@ -52,6 +53,8 @@ import {
   createWorkerScope,
   getWorkerResourceLease,
   getWorkerScope,
+  getWorkerScopeStopBlockReason,
+  listStopBlockedWorkerLeases,
   listWorkerScopes,
   reconcileStopBlockedWorkerScope,
   recordWorkerScopeUsage,
@@ -68,7 +71,8 @@ export const WORKER_COLLABORATION_WIRING_ACTIONS = {
   SHARE_CREATED: 'worker_collab.artifact_shared',
   SHARE_BLOCKED: 'worker_collab.artifact_share_blocked',
   SCOPE_STOP_HELD: 'worker_collab.scope_stop_held',
-  SCOPE_RECONCILED: 'worker_collab.scope_reconciled'
+  SCOPE_RECONCILED: 'worker_collab.scope_reconciled',
+  TASK_RECONCILED: 'worker_collab.task_reconciled'
 } as const
 
 /** 已领取的 scope 与（可选）account 租约；随一次 run 存活。 */
@@ -266,6 +270,12 @@ export function renewExecutorWorkerCollaborationLease(
   collaboration: ExecutorWorkerCollaboration,
   nowMs: number
 ): void {
+  const stopBlockReason = getWorkerScopeStopBlockReason(store, collaboration.scope.id)
+  if (stopBlockReason) {
+    throw new ExecutorWorkerLeaseLostError(
+      'WORKER_STOP_BLOCKED：Worker scope ' + collaboration.scope.id + ' 处于停止结果未核实/在途未结算阻断状态，拒绝继续执行（' + stopBlockReason + '）'
+    )
+  }
   if (!collaboration.lease) return
   const result = renewWorkerResourceLease(store, {
     leaseId: collaboration.lease.id,
@@ -287,6 +297,13 @@ export function assertExecutorWorkerCollaborationLeaseHeld(
   collaboration: ExecutorWorkerCollaboration,
   nowMs: number
 ): void {
+  // 即使该任务没有 account 租约（协作跳过/无 accountTrackId），停止阻断仍必须拒绝旧 Worker 提交交付产物。
+  const stopBlockReason = getWorkerScopeStopBlockReason(store, collaboration.scope.id)
+  if (stopBlockReason) {
+    throw new ExecutorWorkerLeaseLostError(
+      'WORKER_STOP_BLOCKED：Worker scope ' + collaboration.scope.id + ' 处于停止结果未核实/在途未结算阻断状态，拒绝登记交付（' + stopBlockReason + '）'
+    )
+  }
   if (!collaboration.lease) return
   const current = getWorkerResourceLease(store, collaboration.lease.id)
   if (
@@ -492,11 +509,26 @@ export function holdExecutorWorkerCollaborationForStop(
   input: { reason: string; stopDisposition?: 'unconfirmed' | 'in_flight'; nowMs?: number }
 ): WorkerResourceLease[] {
   const now = isoAt(input.nowMs ?? Date.now())
-  const held = blockWorkerScopeLeaseRelease(store, {
-    scopeId: collaboration.scope.id,
-    reason: input.reason,
-    now
-  })
+  let firstError: unknown = null
+  if (collaboration.scope.runId) {
+    // 停止阻断事实持久化在 AgentRun 上，不依赖可编辑的 Task 状态/文案。
+    try {
+      setAgentRunStopBlock(store, collaboration.scope.runId, input.reason, now)
+    } catch (error) {
+      firstError = error
+    }
+  }
+  let held: WorkerResourceLease[] = []
+  try {
+    held = blockWorkerScopeLeaseRelease(store, {
+      scopeId: collaboration.scope.id,
+      reason: input.reason,
+      now
+    })
+  } catch (error) {
+    if (firstError === null) firstError = error
+  }
+  if (firstError !== null) throw firstError
   store.recordActivity({
     projectId: collaboration.scope.projectId,
     taskId: collaboration.scope.taskId,
@@ -517,6 +549,24 @@ export function holdExecutorWorkerCollaborationForStop(
   return held
 }
 
+function clearTaskStopBlockedReasonDirect(store: AdeStore, taskId: string, now: string): void {
+  store.db
+    .prepare('UPDATE tasks SET blocked_reason = NULL, updated_at = ? WHERE id = ?')
+    .run(now, taskId)
+}
+
+function releaseBlockedTaskLeases(store: AdeStore, taskId: string, now: string): string[] {
+  const blockedIds = listStopBlockedWorkerLeases(store, { taskId }).map((lease) => lease.id)
+  for (const leaseId of blockedIds) {
+    store.db
+      .prepare(
+        "UPDATE collab_resource_leases SET status = 'released', released_at = ?, updated_at = ?, release_blocked_reason = NULL, release_blocked_at = NULL WHERE id = ? AND status = 'held'"
+      )
+      .run(now, now, leaseId)
+  }
+  return blockedIds
+}
+
 /** 人工核实停止后的显式对账入口：释放阻断租约并关闭 scope。 */
 export function reconcileStopBlockedExecutorCollaboration(
   store: AdeStore,
@@ -526,41 +576,103 @@ export function reconcileStopBlockedExecutorCollaboration(
   const reason = input.reason.trim()
   if (!actor) throw new Error('对账 Worker scope 必须提供 actor')
   if (!reason) throw new Error('对账 Worker scope 必须提供 reason')
-  const reconciled = reconcileStopBlockedWorkerScope(store, {
-    scopeId: input.scopeId,
-    reason,
-    now: isoAt(input.nowMs ?? Date.now())
-  })
-  // 人工核实停止并完成资源对账后，一并解除该任务的停止阻断标记；任务本身仍需人工决定是否重新派工。
-  const task = store.getTask(reconciled.scope.taskId)
-  const taskBlockCleared = Boolean(
-    task && task.status === 'needs_you' && isUnresolvedStopBlockReason(task.blockedReason)
-  )
-  if (taskBlockCleared && task) {
-    store.updateTask({
-      taskId: task.id,
-      blockedReason: null,
-      actor
+  const now = isoAt(input.nowMs ?? Date.now())
+  let reconciled: ReturnType<typeof reconcileStopBlockedWorkerScope>
+  let taskBlockCleared = false
+  let remainingBlockedLeaseIds: string[] = []
+  withTransaction(store, () => {
+    reconciled = reconcileStopBlockedWorkerScope(store, {
+      scopeId: input.scopeId,
+      reason,
+      now
     })
-  }
+    // 人工核实停止并完成资源对账后，解除该任务剩余的已阻断租约与停止阻断标记；任务本身仍需人工决定是否重新派工。
+    remainingBlockedLeaseIds = releaseBlockedTaskLeases(store, reconciled.scope.taskId, now)
+    const stillBlockedRun = hasUnresolvedStopBlockedRun(store, reconciled.scope.taskId)
+    const stillBlockedLease = listStopBlockedWorkerLeases(store, { taskId: reconciled.scope.taskId }).length > 0
+    const task = store.getTask(reconciled.scope.taskId)
+    if (task && isUnresolvedStopBlockReason(task.blockedReason) && !stillBlockedRun && !stillBlockedLease) {
+      clearTaskStopBlockedReasonDirect(store, task.id, now)
+      taskBlockCleared = true
+    }
+  })
   store.recordActivity({
-    projectId: reconciled.scope.projectId,
-    taskId: reconciled.scope.taskId,
+    projectId: reconciled!.scope.projectId,
+    taskId: reconciled!.scope.taskId,
     actor,
     action: WORKER_COLLABORATION_WIRING_ACTIONS.SCOPE_RECONCILED,
     eventType: 'worker_collab_scope',
     decision: 'allowed',
-    reason: '人工对账确认停止并释放 Worker scope ' + reconciled.scope.id + ' 的租约：' + reason,
+    reason: '人工对账确认停止并释放 Worker scope ' + reconciled!.scope.id + ' 的租约：' + reason,
     metadata: {
-      scopeId: reconciled.scope.id,
-      runId: reconciled.scope.runId,
-      releasedLeaseIds: reconciled.releasedLeaseIds,
-      blockedLeaseIds: reconciled.blockedLeaseIds,
+      scopeId: reconciled!.scope.id,
+      runId: reconciled!.scope.runId,
+      releasedLeaseIds: reconciled!.releasedLeaseIds,
+      blockedLeaseIds: reconciled!.blockedLeaseIds,
+      remainingBlockedLeaseIds,
       taskBlockCleared,
       reason
     }
   })
-  return reconciled.scope
+  return reconciled!.scope
+}
+
+/**
+ * 无阻断租约任务（协作跳过/非 generic_agent/未关联 active 工单/无 accountTrackId）的人工对账入口：
+ * 先严格确认任务确有未核实停止阻断（否则拒绝未核实对账），再关闭仍处于停止阻断的 scope、
+ * 释放剩余阻断租约并清除 AgentRun 上持久化的停止阻断事实，最后允许人工重新派工。
+ */
+export function reconcileStopBlockedTask(
+  store: AdeStore,
+  input: { taskId: string; actor: string; reason: string; nowMs?: number }
+): Task {
+  const actor = input.actor.trim()
+  const reason = input.reason.trim()
+  if (!actor) throw new Error('对账任务必须提供 actor')
+  if (!reason) throw new Error('对账任务必须提供 reason')
+  const now = isoAt(input.nowMs ?? Date.now())
+  return withTransaction(store, () => {
+    const task = store.getTask(input.taskId)
+    if (!task) throw new Error('任务不存在: ' + input.taskId)
+    const blockedRun = hasUnresolvedStopBlockedRun(store, task.id)
+    const blockedTaskReason = isUnresolvedStopBlockReason(task.blockedReason)
+    const blockedLeases = listStopBlockedWorkerLeases(store, { taskId: task.id })
+    if (!blockedRun && !blockedTaskReason && blockedLeases.length === 0) {
+      throw new Error('STOP_RECONCILIATION_REQUIRED：任务不存在未核实的停止阻断，拒绝对账: ' + task.id)
+    }
+    const reconciledScopeIds: string[] = []
+    for (const scope of listWorkerScopes(store, { taskId: task.id, status: 'active' })) {
+      if (!getWorkerScopeStopBlockReason(store, scope.id)) continue
+      reconcileStopBlockedWorkerScope(store, { scopeId: scope.id, reason, now })
+      reconciledScopeIds.push(scope.id)
+    }
+    const releasedLeaseIds = releaseBlockedTaskLeases(store, task.id, now)
+    store.db
+      .prepare('UPDATE agent_runs SET stop_blocked_reason = NULL, stop_blocked_at = NULL WHERE task_id = ? AND stop_blocked_reason IS NOT NULL')
+      .run(task.id)
+    let taskBlockCleared = false
+    if (isUnresolvedStopBlockReason(store.getTask(task.id)?.blockedReason)) {
+      clearTaskStopBlockedReasonDirect(store, task.id, now)
+      taskBlockCleared = true
+    }
+    store.recordActivity({
+      projectId: task.projectId,
+      accountTrackId: task.accountTrackId,
+      taskId: task.id,
+      actor,
+      action: WORKER_COLLABORATION_WIRING_ACTIONS.TASK_RECONCILED,
+      eventType: 'worker_collab_task',
+      decision: 'allowed',
+      reason: '人工对账确认停止并解除任务停止阻断：' + reason,
+      metadata: {
+        reconciledScopeIds,
+        releasedLeaseIds,
+        taskBlockCleared,
+        reason
+      }
+    })
+    return store.getTask(task.id)!
+  })
 }
 
 export interface AcceptedArtifactShareOutcome {

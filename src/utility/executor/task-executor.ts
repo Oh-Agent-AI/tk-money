@@ -45,12 +45,15 @@ import type { generateVideoWithMmx } from '../runtime/mmx-media-adapter'
 import {
   cancelActiveRun,
   createAbortError,
+  isRunActive,
   registerActiveRun,
   unregisterActiveRun
 } from '../runtime/run-controller'
 import {
+  buildLocalProcessStopResult,
   classifyAgentRunStop,
-  isUnresolvedStopBlockReason,
+  getLocalProcessStopEvidence,
+  setLocalProcessStopEvidence,
   type AgentRunStopResult
 } from '../agent-session/stop-result'
 import { getToolSpec } from '../tools/tool-registry'
@@ -70,7 +73,13 @@ import {
   type RunCheckpointExternalReceipt,
   type RunCheckpointLease
 } from '../db/run-checkpoints'
-import { listStopBlockedWorkerLeases } from '../db/worker-collaboration'
+import { withTransaction } from '../db/store-shared'
+import { clearAgentRunStopBlock, setAgentRunStopBlock } from '../db/agent-runs'
+import { getTaskUnresolvedStopBlockReason, taskHasUnresolvedStopBlock } from '../db/stop-block-guard'
+import {
+  clearWorkerRunLeaseRelease,
+  listStopBlockedWorkerLeases
+} from '../db/worker-collaboration'
 import {
   assertExecutorWorkerCollaborationInputVersion,
   assertExecutorWorkerCollaborationLeaseHeld,
@@ -125,9 +134,9 @@ export interface RunTaskExecutorCollaborationOptions {
 
 const DEFAULT_WORKER_CHECKPOINT_LEASE_MS = 5 * 60_000
 
-function hasUnresolvedStopBlock(task: Task): boolean {
-  if (task.status !== 'needs_you') return false
-  return isUnresolvedStopBlockReason(task.blockedReason)
+function hasUnresolvedStopBlock(store: AdeStore, task: Task): boolean {
+  // 不依赖可编辑的 Task 状态/文案：AgentRun 上持久化的停止阻断事实同样生效。
+  return taskHasUnresolvedStopBlock(store, task)
 }
 
 function capWorkerAttemptLimits(
@@ -418,27 +427,46 @@ export function cancelTaskRun(
   runId: string
 ): { cancelled: boolean; run: AgentRun | null } {
   const existing = store.getAgentRun(runId)
-  const wasActive = cancelActiveRun(runId)
   if (!existing) {
+    const wasActive = cancelActiveRun(runId)
     return { cancelled: wasActive, run: null }
   }
 
-  if (wasActive || existing.status === 'running' || existing.status === 'queued') {
-    if (existing.logPath) {
-      appendExecutorLog(existing.logPath, `[cancel] Cancellation requested for run ${runId}`)
-    }
-    if (existing.status !== 'cancelled') {
-      const updated = store.updateAgentRun(runId, {
-        status: 'cancelled',
-        summary: existing.summary ?? '执行已被用户取消',
-        finishedAt: nowIso()
-      })
-      return { cancelled: true, run: updated }
-    }
-    return { cancelled: true, run: existing }
+  const isActive = isRunActive(runId)
+  const shouldCancel = isActive || existing.status === 'running' || existing.status === 'queued'
+  if (!shouldCancel) {
+    return { cancelled: false, run: existing }
   }
 
-  return { cancelled: false, run: existing }
+  if (existing.logPath) {
+    appendExecutorLog(existing.logPath, `[cancel] Cancellation requested for run ${runId}`)
+  }
+  const now = nowIso()
+  const blockReason = `停止未确认（停止请求已发出）：Run ${runId} 等待停止与在途结算确认`
+  // 写前阻断：先把停止阻断事实持久化到 AgentRun 并为该 Run 的 held 租约打释放阻断，
+  // 再请求停止（abort）。这样即使停止请求后崩溃，也不会退化成可派工或可接管资源。
+  withTransaction(store, () => {
+    store.db
+      .prepare(
+        'UPDATE agent_runs SET stop_blocked_reason = COALESCE(stop_blocked_reason, ?), stop_blocked_at = COALESCE(stop_blocked_at, ?) WHERE id = ?'
+      )
+      .run(blockReason, now, runId)
+    const heldLeases = store.db
+      .prepare(
+        "SELECT id FROM collab_resource_leases WHERE status = 'held' AND scope_id IN (SELECT id FROM collab_worker_scopes WHERE run_id = ? AND status = 'active')"
+      )
+      .all(runId) as Array<Record<string, unknown>>
+    for (const row of heldLeases) {
+      store.db
+        .prepare(
+          'UPDATE collab_resource_leases SET release_blocked_reason = COALESCE(release_blocked_reason, ?), release_blocked_at = COALESCE(release_blocked_at, ?), updated_at = ? WHERE id = ?'
+        )
+        .run(blockReason, now, now, String(row.id))
+    }
+  })
+  // 请求停止：仅中止进程内活动 Run；停止结果确认与资源释放由执行器按 StopResult 决定。
+  if (isActive) cancelActiveRun(runId)
+  return { cancelled: true, run: store.getAgentRun(runId) ?? existing }
 }
 
 /**
@@ -457,7 +485,10 @@ export async function stopTaskRun(
   }
   let stop: AgentRunStopResult | null = null
   const sessions = options.agentSessions
-  if (sessions && typeof sessions.stopRun === 'function') {
+  // 只有确实关联了 AgentSession 的 Run 才交给 AgentSessionService 停止；
+  // 旧 CLI 执行路径没有 session link，不能拿「无会话可停」当成本地已确认停止。
+  const link = store.getAgentSessionRunLink(runId)
+  if (sessions && link && typeof sessions.stopRun === 'function') {
     try {
       stop =
         (await sessions.stopRun(runId, { timeoutMs: options.timeoutMs })) ??
@@ -698,14 +729,16 @@ export async function runTaskExecutor(
   }
 
   // REL-10：停止未知或在途未结算时不得重新派工；必须人工核实停止并解除阻断后才可再次执行。
-  if (hasUnresolvedStopBlock(task)) {
+  // 两道门禁错误前缀可区分：STOP_BLOCK_TASK_GATE（任务级）与 STOP_BLOCK_LEASE_GATE（租约级）。
+  if (hasUnresolvedStopBlock(store, task)) {
+    const reason = getTaskUnresolvedStopBlockReason(store, task) ?? '停止未确认或在途操作未结算'
     throw new Error(
-      '任务存在未核实的停止结果（停止未确认或在途操作未结算），已阻断重新派工；请先人工核实执行已停止并解除阻断'
+      `STOP_BLOCK_TASK_GATE：任务存在未核实的停止结果（${reason}），已阻断重新派工；请先人工核实执行已停止并解除阻断`
     )
   }
   if (listStopBlockedWorkerLeases(store, { taskId: task.id }).length > 0) {
     throw new Error(
-      '任务存在停止结果未核实的 Worker 资源租约，已阻断重新派工；请先人工核实执行已停止并完成资源对账'
+      'STOP_BLOCK_LEASE_GATE：任务存在停止结果未核实的 Worker 资源租约，已阻断重新派工；请先人工核实执行已停止并完成资源对账'
     )
   }
 
@@ -928,9 +961,18 @@ export async function runTaskExecutor(
 
   const run = store.updateAgentRun(initialRun.id, { logPath })
   const controller = registerActiveRun(run.id)
-  // Stop Run：取消信号到达时立即要求会话服务停止该 Run 的实际执行并释放资源；
-  // cancelTaskRun 的同步状态更新之后，执行器 catch 会等待同一份 stopRun 结果再决定 Task 状态。
+  const isNativeSessionRun =
+    dispatch.kind === 'run' && dispatch.execution.runtimeMode === 'native_session'
+  // 旧 CLI 默认初始证据：执行尚未启动子进程；cli-runner 在真正 spawn 后覆盖为「已启动、未确认退出」。
+  setLocalProcessStopEvidence(controller.signal, {
+    started: false,
+    processExited: true,
+    detail: '旧 CLI 执行尚未启动子进程'
+  })
+  // Stop Run：取消信号到达时立即要求会话服务停止该 Run 的实际执行；
+  // cancelTaskRun 已先持久化阻断再 abort，执行器 catch 再按 StopResult 决定资源释放。
   const stopRunOnAbort = (): void => {
+    if (!isNativeSessionRun) return
     const sessions = options.agentSessions
     if (!sessions || typeof sessions.stopRun !== 'function') return
     void sessions.stopRun(run.id, { timeoutMs: 5_000 }).catch(() => undefined)
@@ -1196,48 +1238,41 @@ export async function runTaskExecutor(
   } catch (err) {
     if (controller.signal.aborted || isAbortError(err)) {
       const sessions = options.agentSessions
-      const isNativeSession =
-        dispatch.kind === 'run' && dispatch.execution.runtimeMode === 'native_session'
-      let stop: AgentRunStopResult | null = null
-      if (sessions && typeof sessions.getRunStopResult === 'function') {
-        stop = sessions.getRunStopResult(run.id) ?? null
-      }
-      if (!stop && sessions && typeof sessions.stopRun === 'function') {
-        try {
-          stop = (await sessions.stopRun(run.id, { timeoutMs: 5_000 })) ?? null
-        } catch (error) {
-          appendExecutorLog(
-            logPath,
-            `[executor] stopRun call failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
-          )
+      const isNativeSession = isNativeSessionRun
+      let stopForDecision: AgentRunStopResult
+      if (isNativeSession) {
+        let stop: AgentRunStopResult | null = null
+        if (sessions && typeof sessions.getRunStopResult === 'function') {
+          stop = sessions.getRunStopResult(run.id) ?? null
         }
+        if (!stop && sessions && typeof sessions.stopRun === 'function') {
+          try {
+            stop = (await sessions.stopRun(run.id, { timeoutMs: 5_000 })) ?? null
+          } catch (error) {
+            appendExecutorLog(
+              logPath,
+              `[executor] stopRun call failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
+            )
+          }
+        }
+        stopForDecision = stop ?? {
+          runId: run.id,
+          outcome: 'unknown',
+          scope: 'session',
+          confirmed: false,
+          mechanism: 'none',
+          descendants: 'unknown',
+          stage: 'unknown',
+          inFlight: 'pending',
+          detail: 'native session stop result unavailable'
+        }
+      } else {
+        // 旧 CLI 一次性执行器：统一按 cli-runner 记录的子进程退出确认证据判定，不再构造 local_close confirmed:true。
+        stopForDecision = buildLocalProcessStopResult(
+          run.id,
+          getLocalProcessStopEvidence(controller.signal)
+        )
       }
-      const stopForDecision: AgentRunStopResult =
-        stop ??
-        (isNativeSession
-          ? {
-              runId: run.id,
-              outcome: 'unknown',
-              scope: 'session',
-              confirmed: false,
-              mechanism: 'none',
-              descendants: 'unknown',
-              stage: 'unknown',
-              inFlight: 'pending',
-              detail: 'native session stop result unavailable'
-            }
-          : {
-              // 旧 CLI 执行器为一次性外部进程：controller abort 后按本地关闭口径收尾，
-              // 不存在常驻会话子树；与原生会话的 root turn cancel 区分，避免与后代未核实混淆。
-              runId: run.id,
-              outcome: 'cancelled',
-              scope: 'session',
-              confirmed: true,
-              mechanism: 'local_close',
-              descendants: 'not_verified',
-              stage: 'stopped',
-              inFlight: 'settled'
-            })
 
       const stopDisposition = classifyAgentRunStop(stopForDecision)
       if (stopDisposition === 'unconfirmed' || stopDisposition === 'in_flight') {
@@ -1254,14 +1289,24 @@ export async function runTaskExecutor(
           stopDisposition === 'in_flight'
             ? `在途操作未结算（${outcome}）：保留待核实，不自动重试`
             : `停止未确认（${outcome}）：保留待核实，不自动重试`
+        const stopBlockReason = `${summary}；${detail}`
         appendExecutorLog(
           logPath,
           `[executor] stop held run=${run.id} disposition=${stopDisposition} outcome=${outcome} detail=${detail}`
         )
+        // 先确保停止阻断事实落在 AgentRun 上；即使后续协作阻断写入失败，也不能退化成可派工。
+        try {
+          setAgentRunStopBlock(store, run.id, stopBlockReason)
+        } catch (error) {
+          appendExecutorLog(
+            logPath,
+            `[executor] run stop-block persist failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
         if (collaboration) {
           try {
             const blockedLeases = holdExecutorWorkerCollaborationForStop(store, collaboration, {
-              reason: `${summary}；${detail}`,
+              reason: stopBlockReason,
               stopDisposition,
               nowMs: collaborationNowMs()
             })
@@ -1274,6 +1319,34 @@ export async function runTaskExecutor(
               logPath,
               `[collab] stop-hold failed: ${error instanceof Error ? error.message : String(error)}`
             )
+            // 兜底：协作阻断写入失败时，直接用最小写入给该 Run 的 held 租约加释放阻断并补写 Run 阻断事实。
+            try {
+              const now = nowIso()
+              withTransaction(store, () => {
+                store.db
+                  .prepare(
+                    'UPDATE agent_runs SET stop_blocked_reason = COALESCE(stop_blocked_reason, ?), stop_blocked_at = COALESCE(stop_blocked_at, ?) WHERE id = ?'
+                  )
+                  .run(stopBlockReason, now, run.id)
+                const heldRows = store.db
+                  .prepare(
+                    "SELECT id FROM collab_resource_leases WHERE status = 'held' AND scope_id IN (SELECT id FROM collab_worker_scopes WHERE run_id = ? AND status = 'active')"
+                  )
+                  .all(run.id) as Array<Record<string, unknown>>
+                for (const heldRow of heldRows) {
+                  store.db
+                    .prepare(
+                      'UPDATE collab_resource_leases SET release_blocked_reason = COALESCE(release_blocked_reason, ?), release_blocked_at = COALESCE(release_blocked_at, ?), updated_at = ? WHERE id = ?'
+                    )
+                    .run(stopBlockReason, now, now, String(heldRow.id))
+                }
+              })
+            } catch (fallbackError) {
+              appendExecutorLog(
+                logPath,
+                `[collab] stop-hold fallback failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`
+              )
+            }
           }
         }
         const latestRun = store.getAgentRun(run.id)
@@ -1321,6 +1394,17 @@ export async function runTaskExecutor(
         return { task: blockedTask, run: failedRun }
       }
 
+      // 停止已确认且 inFlight 已结算：先解除写前持久化阻断，再由后续收尾更新 Run/Task 并释放资源。
+      try {
+        clearAgentRunStopBlock(store, run.id)
+        clearWorkerRunLeaseRelease(store, { runId: run.id, now: nowIso() })
+      } catch (error) {
+        holdCollaborationForStop = true
+        appendExecutorLog(
+          logPath,
+          `[executor] stop-block clear failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
+        )
+      }
       appendExecutorLog(logPath, `[executor] cancelled run=${run.id}; reverting task without failure`)
       const latestRun = store.getAgentRun(run.id)
       const cancelledRun =

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 38
+export const SCHEMA_VERSION = 39
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -1992,6 +1992,63 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'collab_resource_leases', 'release_blocked_reason', 'TEXT')
       addColumnIfMissing(db, 'collab_resource_leases', 'release_blocked_at', 'TEXT')
     }
+  },
+  {
+    version: 39,
+    name: 'run_stop_block_v39',
+    up: (db) => {
+      // 停止阻断事实持久化在 AgentRun（不依赖可编辑的 Task 状态或 blockedReason）；
+      // 同时回填 v38 未覆盖的升级前遗留 active scope + held 租约。
+      addColumnIfMissing(db, 'agent_runs', 'stop_blocked_reason', 'TEXT')
+      addColumnIfMissing(db, 'agent_runs', 'stop_blocked_at', 'TEXT')
+      const now = new Date().toISOString()
+      const legacyReason = '升级前遗留 active scope + held 租约：停止/崩溃后的执行状态未核实，需人工对账'
+      db.prepare(
+        `UPDATE agent_runs
+         SET stop_blocked_reason = COALESCE(stop_blocked_reason, (SELECT t.blocked_reason FROM tasks t WHERE t.id = agent_runs.task_id)),
+             stop_blocked_at = COALESCE(stop_blocked_at, (SELECT t.updated_at FROM tasks t WHERE t.id = agent_runs.task_id))
+         WHERE id IN (
+           SELECT r.id FROM agent_runs r JOIN tasks t ON t.id = r.task_id
+           WHERE (t.blocked_reason LIKE '停止未确认（%' OR t.blocked_reason LIKE '在途操作未结算（%')
+             AND r.id = (
+               SELECT r2.id FROM agent_runs r2
+               WHERE r2.task_id = r.task_id
+               ORDER BY r2.started_at DESC, r2.rowid DESC LIMIT 1
+             )
+         )`
+      ).run()
+      db.prepare(
+        `UPDATE agent_runs
+         SET stop_blocked_reason = COALESCE(stop_blocked_reason, ?),
+             stop_blocked_at = COALESCE(stop_blocked_at, ?)
+         WHERE id IN (
+           SELECT DISTINCT s.run_id FROM collab_worker_scopes s
+           WHERE s.status = 'active' AND s.run_id IS NOT NULL
+         )`
+      ).run(legacyReason, now)
+      db.prepare(
+        `UPDATE collab_resource_leases
+         SET release_blocked_reason = COALESCE(release_blocked_reason, COALESCE(
+               (SELECT r.stop_blocked_reason FROM collab_worker_scopes s JOIN agent_runs r ON r.id = s.run_id WHERE s.id = collab_resource_leases.scope_id),
+               (SELECT t.blocked_reason FROM collab_worker_scopes s JOIN tasks t ON t.id = s.task_id WHERE s.id = collab_resource_leases.scope_id),
+               ?
+             )),
+             release_blocked_at = COALESCE(release_blocked_at, ?)
+         WHERE status = 'held'
+           AND scope_id IN (
+             SELECT s.id FROM collab_worker_scopes s
+             WHERE s.status = 'active' AND (
+               EXISTS (SELECT 1 FROM agent_runs r WHERE r.id = s.run_id AND r.stop_blocked_reason IS NOT NULL)
+               OR (s.run_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_runs r WHERE r.id = s.run_id))
+               OR EXISTS (
+                 SELECT 1 FROM tasks t
+                 WHERE t.id = s.task_id
+                   AND (t.blocked_reason LIKE '停止未确认（%' OR t.blocked_reason LIKE '在途操作未结算（%')
+               )
+             )
+           )`
+      ).run(legacyReason, now)
+    }
   }
 ]
 
@@ -2098,7 +2155,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v37 新增业务 Run ↔ 根 Session 归属链接与会话用途，升级前留一份可回退备份
       { exists: hasSchema, version: 37, suffix: 'agent-session-links-v37' },
       // v38 给协作资源租约增加停止未核实时的释放阻断标记，升级前留一份可回退备份
-      { exists: hasSchema, version: 38, suffix: 'worker-lease-stop-gate-v38' }
+      { exists: hasSchema, version: 38, suffix: 'worker-lease-stop-gate-v38' },
+      // v39 给 AgentRun 增加停止阻断事实并回填遗留阻断记录，升级前留一份可回退备份
+      { exists: hasSchema, version: 39, suffix: 'run-stop-block-v39' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

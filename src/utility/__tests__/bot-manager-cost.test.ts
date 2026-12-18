@@ -101,7 +101,7 @@ describe('MGR-07/M-S11 成本未知与零区分（SPEC V1.1 §9.3）', () => {
   it('v24 旧库升到 v25：旧的未知 0 还原为 NULL，真实成本、外键、索引与重试链保持', () => {
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
-    expect(SCHEMA_VERSION).toBe(38)
+    expect(SCHEMA_VERSION).toBe(39)
 
     let projectId = ''
     let taskId = ''
@@ -183,7 +183,7 @@ describe('MGR-07/M-S11 成本未知与零区分（SPEC V1.1 §9.3）', () => {
         ALTER TABLE agent_runs_v24 RENAME TO agent_runs;
         CREATE INDEX IF NOT EXISTS idx_agent_runs_task ON agent_runs(task_id, started_at);
         CREATE INDEX IF NOT EXISTS idx_agent_runs_project ON agent_runs(project_id, started_at);
-        DELETE FROM schema_migrations WHERE version = 25;
+        DELETE FROM schema_migrations WHERE version >= 25;
       `)
       expect(tableColumns(raw, 'agent_runs').find((column) => column.name === 'cost_usd')?.notnull).toBe(1)
       expect(

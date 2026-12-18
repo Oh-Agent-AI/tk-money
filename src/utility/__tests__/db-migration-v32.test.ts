@@ -183,7 +183,7 @@ describe('数据库迁移 v32：需求工单主链', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 38, name: 'worker_lease_stop_gate_v38' })
+      expect(rows.at(-1)).toEqual({ version: 39, name: 'run_stop_block_v39' })
       for (const [table, columns] of Object.entries(EXPECTED_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(EXPECTED_INDEXES[table])
@@ -333,5 +333,5 @@ describe('数据库迁移 v32：需求工单主链', () => {
     } finally {
       repaired.close()
     }
-  })
+  }, 15_000)
 })

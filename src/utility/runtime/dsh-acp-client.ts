@@ -31,6 +31,7 @@ import type {
 } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult } from '../agent-session/session-handle'
 import {
+  attachLocalProcessStopEvidence,
   createStopTimeoutError,
   createStopUnknownError,
   type AgentStopResult
@@ -1499,6 +1500,11 @@ export class DshAcpSession {
 export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult> {
   const startedAt = Date.now()
   if (opts.signal?.aborted) {
+    attachLocalProcessStopEvidence(opts.signal, {
+      started: false,
+      processExited: true,
+      detail: 'DSH ACP 在启动子进程前已收到取消请求'
+    })
     throw createAbortError('DSH ACP run aborted before start')
   }
 
@@ -1510,9 +1516,20 @@ export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult
     commandOverride: opts.commandOverride,
     mcpServers: opts.mcpServers
   })
+  let abortedFailure = false
 
   try {
+    attachLocalProcessStopEvidence(opts.signal, {
+      started: false,
+      processExited: true,
+      detail: 'DSH ACP 尚未启动子进程'
+    })
     await session.start()
+    attachLocalProcessStopEvidence(opts.signal, {
+      started: true,
+      processExited: false,
+      detail: 'DSH ACP 自有子进程已启动，尚未确认退出'
+    })
     const result = await session.prompt(opts.prompt, {
       timeoutMs: opts.timeoutMs,
       signal: opts.signal
@@ -1527,7 +1544,23 @@ export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult
       durationMs,
       rawOutput: result.text
     }
+  } catch (err) {
+    if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      abortedFailure = true
+    }
+    throw err
   } finally {
     session.close()
+    if (abortedFailure) {
+      const processExited = await session.waitForExitConfirmed(2_000)
+      attachLocalProcessStopEvidence(opts.signal, {
+        started: true,
+        processExited,
+        ...(processExited ? {} : { timedOut: true }),
+        detail: processExited
+          ? 'DSH ACP 自有子进程在取消后已确认退出'
+          : 'DSH ACP 自有子进程在取消后 2s 内未确认退出'
+      })
+    }
   }
 }

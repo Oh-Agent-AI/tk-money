@@ -12,6 +12,7 @@ import { confirmPlan, previewPlan, previewPlanWithRuntime } from '../coordinator
 import { AdeStore } from '../db/store'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import { buildGenericAgentPrompt } from '../executor/generic-agent'
+import { setLocalProcessStopEvidence } from '../agent-session/stop-result'
 import { isRunActive } from '../runtime/run-controller'
 import { verifyPackageMedia } from '../media/ffprobe-ffmpeg'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -901,10 +902,20 @@ describe('CORE-03 explicit execution and generic agent', () => {
         dataDir,
         taskId: cancelTask.id,
         cliRunnerOverride: async (req) => {
+          setLocalProcessStopEvidence(req.signal, {
+            started: true,
+            processExited: false,
+            detail: '测试子进程已启动'
+          })
           await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => resolve(), 20_000)
             const abort = () => {
               clearTimeout(timer)
+              setLocalProcessStopEvidence(req.signal, {
+                started: true,
+                processExited: true,
+                detail: '测试子进程在取消后已退出'
+              })
               const err = new Error('aborted')
               err.name = 'AbortError'
               reject(err)

@@ -119,6 +119,8 @@ export interface CreateAgentRunInput {
   retryOfRunId?: string | null
   startedAt?: string
   finishedAt?: string | null
+  stopBlockedReason?: string | null
+  stopBlockedAt?: string | null
 }
 
 export interface UpdateAgentRunInput {
@@ -134,6 +136,8 @@ export interface UpdateAgentRunInput {
   /** undefined = 不改；null = 置为未知；数字 = 明确金额。 */
   costUsd?: number | null
   finishedAt?: string | null
+  stopBlockedReason?: string | null
+  stopBlockedAt?: string | null
 }
 
 export interface PlanConfirmationRecord {

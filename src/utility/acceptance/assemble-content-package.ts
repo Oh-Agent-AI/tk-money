@@ -6,6 +6,7 @@ import type { Asset, Task } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { computeFileSha256, verifyPackageMedia } from '../media/ffprobe-ffmpeg'
+import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from '../db/stop-block-guard'
 import { deliveryRejectionReason } from './content-acceptance'
 import { assertPackagePlatform, buildContentPackage } from './content-package'
 
@@ -26,6 +27,12 @@ const inputSchema = z.object({
 
 function editableTask(store: AdeStore, taskId: string): Task {
   const task = store.getTask(taskId)
+  if (task) {
+    const stopBlockReason = getTaskUnresolvedStopBlockReason(store, task)
+    if (stopBlockReason) {
+      throw new Error(stopBlockTaskGateMessage('保存内容包', stopBlockReason))
+    }
+  }
   if (!task || !['general', 'content'].includes(task.taskType) ||
       !['todo', 'needs_you', 'review'].includes(task.status)) {
     throw new Error('只有待处理或待验收的内容任务可以生成内容包')
