@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * DSH-02 acceptance: drive the real, installed DeepSeek Harness ACP server with a
  * real model and verify native subagent fan-out, prompt settlement, usage shape,
@@ -6,11 +5,28 @@
  *
  * This script deliberately does not import TK-Money production code: it is an
  * independent ACP JSON-RPC client so the raw protocol can be captured and
- * audited. It only uses Node built-ins. It never changes package.json.
+ * audited. It only uses Node built-ins. It never changes package.json. It has
+ * no shebang on purpose: Vite's SSR transform hoists imports above a shebang
+ * and then fails on it, which would break the exported-helper unit tests. Run
+ * it as `node scripts/dsh-acp-subagent-acceptance.mjs`, never `./scripts/...`.
  *
  * Typical use (from the repository root):
  *   node scripts/dsh-acp-subagent-acceptance.mjs \
  *     --out .verify/dsh-02-subagent-acceptance/2026-12-17
+ *
+ * RG-05 mode (mount the real TK-Money ADE MCP host on the DSH session; see
+ * TK_MONEY_ADE_RELEASE_IMPLEMENTATION_SPEC_V1.1 §5 B4 / §9 RG-05):
+ *   node scripts/dsh-acp-subagent-acceptance.mjs \
+ *     --out .verify/release/rg05-ade-mcp/<date> \
+ *     --ade-mcp-url http://127.0.0.1:<port>/mcp \
+ *     --ade-mcp-token-file <file with the short-lived bearer token> \
+ *     --ade-tool-prompt-file <prompt asking two native subagents to call ADE tools>
+ *
+ * The ADE MCP declaration mirrors the production host config
+ * (`buildAdeMcpHttpServerConfig`: `{ type: 'http', name: 'tk-money-ade', url,
+ * headers }`). The token is read from the file, never travels on argv and is
+ * scrubbed from every evidence file. Without the ADE options the run is the
+ * plain DSH-02 acceptance, unchanged.
  *
  * What it does by default:
  *   - Creates an isolated DSH_HOME + DSH_AGENTS_HOME + session cwd in OS temp.
@@ -37,7 +53,7 @@
  * Evidence written to --out:
  *   summary.json, acp-transcript.jsonl, acp-events.jsonl,
  *   session-evidence.json, session-logs/<id>.jsonl, main-prompt.txt,
- *   cancel-prompt.txt (when run), dsh-stderr.log
+ *   cancel-prompt.txt (when run), ade-prompt.txt (ADE MCP mode), dsh-stderr.log
  *
  * No credentials or environment variable values are written anywhere.
  */
@@ -91,13 +107,17 @@ function usage() {
     '  --settle-window-ms <n>      Second quiet-window wait (default 1500)',
     '  --credentials-from <path>   Credential store to copy into the temp DSH_HOME (default: local DSH one)',
     '  --no-credentials            Do not copy any credential store (use environment/routes without login)',
+    '  --ade-mcp-url <url>         Streamable HTTP ADE MCP endpoint to mount at session/new (RG-05)',
+    '  --ade-mcp-token-file <path> File holding the endpoint bearer token (given together with the URL)',
+    '  --ade-tool-prompt-file <path>',
+    '                              Extra prompt after the scenarios, to elicit ADE tool calls (needs the two ADE options)',
     '  --keep-temp                 Keep the temp DSH_HOME (it may contain the copied credential file; never commit it)',
     '  --force                     Replace a non-empty --out directory',
     '  -h, --help                  Show this help'
   ].join('\n')
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     out: null,
     cwd: null,
@@ -114,6 +134,9 @@ function parseArgs(argv) {
     settleWindowMs: 1_500,
     credentialsFrom: null,
     noCredentials: false,
+    adeMcpUrl: null,
+    adeMcpTokenFile: null,
+    adeToolPromptFile: null,
     keepTemp: false,
     force: false,
     help: false
@@ -180,6 +203,15 @@ function parseArgs(argv) {
       case '--no-credentials':
         opts.noCredentials = true
         break
+      case '--ade-mcp-url':
+        opts.adeMcpUrl = value(i, a); i++
+        break
+      case '--ade-mcp-token-file':
+        opts.adeMcpTokenFile = value(i, a); i++
+        break
+      case '--ade-tool-prompt-file':
+        opts.adeToolPromptFile = value(i, a); i++
+        break
       case '--keep-temp':
         opts.keepTemp = true
         break
@@ -190,7 +222,186 @@ function parseArgs(argv) {
         throw new Error(`unknown option: ${a}`)
     }
   }
+  if ((opts.adeMcpUrl ? 1 : 0) + (opts.adeMcpTokenFile ? 1 : 0) === 1) {
+    throw new Error('--ade-mcp-url and --ade-mcp-token-file must be given together')
+  }
+  if (opts.adeMcpUrl) {
+    let parsedUrl
+    try {
+      parsedUrl = new URL(opts.adeMcpUrl)
+    } catch {
+      throw new Error(`--ade-mcp-url must be an http(s) URL, got ${opts.adeMcpUrl}`)
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new Error(`--ade-mcp-url must be an http(s) URL, got ${opts.adeMcpUrl}`)
+    }
+  }
+  if (opts.adeToolPromptFile && !opts.adeMcpUrl) {
+    throw new Error('--ade-tool-prompt-file requires --ade-mcp-url and --ade-mcp-token-file')
+  }
   return opts
+}
+
+// ---------------------------------------------------------------------------
+// ADE MCP declaration + evidence redaction (exported pure helpers; the script
+// stays import-free of production code, so the shapes mirror
+// src/utility/mcp/ade-mcp-credentials.ts by hand)
+// ---------------------------------------------------------------------------
+
+/** Production ADE MCP server name (ADE_MCP_SERVER_NAME). */
+export const ADE_MCP_SERVER_NAME = 'tk-money-ade'
+
+/** Mirrors production buildAdeMcpHttpServerConfig: an ACP Streamable HTTP declaration. */
+export function buildAdeMcpDeclaration({ url, token }) {
+  return {
+    type: 'http',
+    name: ADE_MCP_SERVER_NAME,
+    url,
+    headers: [{ name: 'Authorization', value: `Bearer ${token}` }]
+  }
+}
+
+/** mcpServers payload for session/new: empty unless an ADE MCP endpoint was given. */
+export function adeMcpServersForRequest(adeMcp) {
+  return adeMcp ? [adeMcp.declaration] : []
+}
+
+/** Evidence-safe URL: scheme/host/port/path only, no query or fragment. */
+export function redactAdeMcpUrl(url) {
+  try {
+    const parsed = new URL(url)
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return '<invalid-url>'
+  }
+}
+
+/** Evidence-safe copy of an mcpServers entry: names only, never header/env values. */
+export function redactMcpServerForEvidence(server) {
+  if (server?.type === 'http') {
+    return {
+      type: 'http',
+      name: server.name ?? null,
+      url: redactAdeMcpUrl(server.url ?? ''),
+      headerNames: (server.headers ?? []).map((h) => h?.name ?? null)
+    }
+  }
+  if (server?.type === 'stdio') {
+    return {
+      type: 'stdio',
+      name: server.name ?? null,
+      command: server.command ?? null,
+      argCount: (server.args ?? []).length,
+      envNames: (server.env ?? []).map((e) => e?.name ?? null)
+    }
+  }
+  return { type: server?.type ?? 'unknown', name: server?.name ?? null }
+}
+
+/** Deep copy of `value` (or text) with every occurrence of each secret replaced. */
+export function redactSecrets(value, secrets, placeholder = '<redacted>') {
+  const replaceIn = (s) => {
+    let out = s
+    for (const secret of secrets) {
+      if (secret && out.includes(secret)) out = out.split(secret).join(placeholder)
+    }
+    return out
+  }
+  const walk = (node) => {
+    if (typeof node === 'string') return replaceIn(node)
+    if (Array.isArray(node)) return node.map(walk)
+    if (node && typeof node === 'object') {
+      const out = {}
+      for (const [key, val] of Object.entries(node)) out[key] = walk(val)
+      return out
+    }
+    return node
+  }
+  return secrets.length === 0 ? value : walk(value)
+}
+
+/**
+ * RG-05 attribution from the persisted native session logs: pin every observed
+ * ade_* tool call to its concrete session, while stating that the MCP transport
+ * itself carries one shared session identity (root/tree scope). The host cannot
+ * distinguish root from subagent callers on the wire, so no independent
+ * per-subagent caller identity is fabricated here.
+ */
+export function collectAdeToolCallAttribution(sessions) {
+  const bySession = []
+  let total = 0
+  let unpinned = 0
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    const adeCalls = (session?.toolCalls ?? []).filter(
+      (t) => typeof t?.name === 'string' && t.name.startsWith('ade_')
+    )
+    if (adeCalls.length === 0) continue
+    total += adeCalls.length
+    if (!session.sessionId) {
+      unpinned += adeCalls.length
+      continue
+    }
+    bySession.push({
+      sessionId: session.sessionId,
+      origin: session.origin ?? 'root',
+      names: [...new Set(adeCalls.map((t) => t.name))],
+      callCount: adeCalls.length,
+      errorCount: adeCalls.filter((t) => t.isError === true).length
+    })
+  }
+  return {
+    adeToolCallCount: total,
+    unpinnedCallCount: unpinned,
+    bySession,
+    transportCallerIdentity: 'shared',
+    scope: 'root/tree',
+    conclusion:
+      total === 0
+        ? 'No ADE tool calls were observed in the native session tree.'
+        : unpinned > 0
+          ? `${unpinned} ADE tool call(s) could not be pinned to a native session log; recorded as the root/tree shared trust boundary instead of fabricated independent callers.`
+          : `All ${total} ADE tool call(s) are pinned to concrete native sessions via the persisted session logs. The MCP transport carries one shared session identity (root/tree scope), so caller attribution beyond these logs is not claimable.`
+  }
+}
+
+/**
+ * Direct tools/list probe against the mounted ADE MCP endpoint (loopback HTTP,
+ * no model involved): proves the endpoint is live with the session credential
+ * and records the exact tool list the session sees. Exported for the unit tests.
+ */
+export async function probeAdeMcpToolList(url, token, timeoutMs = 15_000) {
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    const text = await response.text()
+    if (response.status !== 200) {
+      return { ok: false, status: response.status, toolNames: [], error: compact(text, 200) }
+    }
+    let body = null
+    try {
+      body = JSON.parse(text)
+    } catch {
+      return { ok: false, status: response.status, toolNames: [], error: 'tools/list returned non-JSON' }
+    }
+    const tools = Array.isArray(body?.result?.tools) ? body.result.tools : []
+    const toolNames = tools.map((t) => t?.name).filter((n) => typeof n === 'string')
+    return {
+      ok: toolNames.length > 0,
+      status: response.status,
+      toolNames,
+      error: toolNames.length === 0 ? 'tools/list returned no tools' : null
+    }
+  } catch (error) {
+    return { ok: false, status: null, toolNames: [], error: error?.message ?? String(error) }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,10 +814,11 @@ function workspaceChanged(before, after) {
 // ---------------------------------------------------------------------------
 
 class AcpClient {
-  constructor({ child, transcriptPath, eventsPath, onUpdate, onPermission, onUnknownRequest }) {
+  constructor({ child, transcriptPath, eventsPath, scrubText = (s) => s, onUpdate, onPermission, onUnknownRequest }) {
     this.child = child
     this.transcriptPath = transcriptPath
     this.eventsPath = eventsPath
+    this.scrubText = scrubText
     this.onUpdate = onUpdate
     this.onPermission = onPermission
     this.onUnknownRequest = onUnknownRequest
@@ -627,7 +839,7 @@ class AcpClient {
   }
 
   record(dir, message) {
-    appendFileSync(this.transcriptPath, JSON.stringify({ t: Date.now(), dir, message }) + '\n')
+    appendFileSync(this.transcriptPath, this.scrubText(JSON.stringify({ t: Date.now(), dir, message })) + '\n')
   }
 
   send(message) {
@@ -689,7 +901,7 @@ class AcpClient {
     this.record('in', message)
     if (message.method === 'session/update' && (message.id === undefined || message.id === null)) {
       const update = message.params?.update
-      appendFileSync(this.eventsPath, JSON.stringify({ t: Date.now(), update }) + '\n')
+      appendFileSync(this.eventsPath, this.scrubText(JSON.stringify({ t: Date.now(), update })) + '\n')
       this.onUpdate?.(update, Date.now())
       return
     }
@@ -914,6 +1126,10 @@ async function main() {
   let credentialsSourceLabel = null
   let credentialsCopied = false
   let workspaceBefore = []
+  // ADE MCP state (null/identity unless --ade-mcp-url + --ade-mcp-token-file);
+  // declared out here because writeSummary and the finally block scrub with it.
+  let adeMcp = null
+  let scrubText = (s) => s
 
   const writeSummary = () => {
     if (finalized) return
@@ -921,7 +1137,7 @@ async function main() {
     summary.finishedAt = new Date().toISOString()
     summary.durationMs = Date.now() - runStartedAt
     try {
-      writeFileSync(join(outDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n')
+      writeFileSync(join(outDir, 'summary.json'), scrubText(JSON.stringify(summary, null, 2)) + '\n')
     } catch (error) {
       console.error(`[dsh-02] failed to write summary.json: ${error.message}`)
     }
@@ -942,6 +1158,33 @@ async function main() {
   }
 
   try {
+    // ADE MCP (RG-05): read the short-lived bearer token from its file (never
+    // argv, never evidence) and scrub it from every evidence write below.
+    // Everything ADE-related stays skipped unless both --ade-mcp-url and
+    // --ade-mcp-token-file were given.
+    if (opts.adeMcpUrl) {
+      const token = readFileSync(opts.adeMcpTokenFile, 'utf8').trim()
+      if (!token) throw new Error(`--ade-mcp-token-file is empty: ${opts.adeMcpTokenFile}`)
+      adeMcp = { token, declaration: buildAdeMcpDeclaration({ url: opts.adeMcpUrl, token }) }
+      const evidenceSecrets = [adeMcp.token]
+      scrubText = (text) => redactSecrets(text, evidenceSecrets, '<ade-token-redacted>')
+    }
+    if (adeMcp) {
+      summary.adeMcp = {
+        requested: true,
+        serverName: adeMcp.declaration.name,
+        url: redactAdeMcpUrl(adeMcp.declaration.url),
+        mountedInSessionNew: false,
+        transportCallerIdentity: 'shared',
+        attributionScope: 'root/tree',
+        toolListProbe: null,
+        toolPrompt: null,
+        attribution: null,
+        note:
+          'The ADE MCP declaration and its bearer credential are issued once for session/new and inherited by the whole native subagent tree; every tools/call arrives with the same session-bound token. The transport cannot tell root and subagent callers apart, so per-caller attribution comes only from the persisted native session logs and the boundary is recorded as root/tree shared — never as fabricated independent callers.'
+      }
+    }
+
     tempRoot = mkdtempSync(join(tmpdir(), 'dsh-02-acceptance-'))
     home = join(tempRoot, 'home')
     agentsHome = join(tempRoot, 'agents')
@@ -1008,13 +1251,14 @@ async function main() {
       child.once('error', (error) => resolveExit({ code: null, signal: null, at: Date.now(), error: error.message }))
     })
     child.stdin.on('error', () => {})
-    child.stderr.on('data', (chunk) => appendFileSync(stderrPath, chunk.toString()))
+    child.stderr.on('data', (chunk) => appendFileSync(stderrPath, scrubText(chunk.toString())))
     summary.dsh.pid = child.pid ?? null
 
     client = new AcpClient({
       child,
       transcriptPath,
       eventsPath,
+      scrubText,
       onUpdate: (update, at) => {
         const record = { t: at, phase: currentPhase, update }
         updatesAll.push(record)
@@ -1056,22 +1300,38 @@ async function main() {
 
     // --- session/new --------------------------------------------------------
     currentPhase = 'session-new'
-    const sessionNew = await client.request('session/new', { cwd, mcpServers: [] }, 120_000)
+    const mcpServers = adeMcpServersForRequest(adeMcp)
+    const sessionNew = await client.request('session/new', { cwd, mcpServers }, 120_000)
     const sessionId = sessionNew?.sessionId
     if (typeof sessionId !== 'string' || !sessionId) throw new Error('session/new did not return a sessionId')
     const sessionIdShown = sessionId
     summary.sessionNew = {
       sessionId: sessionIdShown,
       cwd,
-      mcpServers: [],
+      mcpServers: mcpServers.map(redactMcpServerForEvidence),
       configOptions: describeConfigOptions(sessionNew.configOptions)
     }
+    if (adeMcp) summary.adeMcp.mountedInSessionNew = true
     let configOptions = sessionNew.configOptions ?? []
     check(
       'session.new',
       typeof sessionId === 'string' && Array.isArray(configOptions) && configOptions.some((o) => o.id === 'model'),
       `sessionId=${sessionId} configOptions=[${configOptions.map((o) => `${o.id}:${o.currentValue}`).join(', ')}]`
     )
+    if (adeMcp) {
+      check(
+        'ade.mcp_declared_at_session_new',
+        summary.adeMcp.mountedInSessionNew === true,
+        `mcpServers=[{ type=http, name=${adeMcp.declaration.name}, url=${summary.adeMcp.url} }] accepted by session/new; DSH fails session/new outright when a declared MCP server cannot start`
+      )
+      const probe = await probeAdeMcpToolList(adeMcp.declaration.url, adeMcp.token)
+      summary.adeMcp.toolListProbe = probe
+      check(
+        'ade.mcp_tool_list',
+        probe.ok === true,
+        `status=${probe.status} tools=[${probe.toolNames.join(', ')}] error=${probe.error ?? 'none'}`
+      )
+    }
 
     // --- model selection ----------------------------------------------------
     const modelOption = configOptions.find((o) => o.id === 'model') ?? null
@@ -1487,6 +1747,40 @@ async function main() {
         check('cancel.root_session_log', false, 'root session log missing after cancel prompt')
       }
     }
+
+    // --- ADE MCP tool prompt (RG-05, only with --ade-tool-prompt-file) ------
+    if (adeMcp && opts.adeToolPromptFile) {
+      const adePromptPath = resolve(opts.adeToolPromptFile)
+      const adePrompt = readFileSync(adePromptPath, 'utf8')
+      writeFileSync(join(outDir, 'ade-prompt.txt'), adePrompt)
+      currentPhase = 'ade-tools'
+      const adeStartedAt = Date.now()
+      let adeResult = null
+      let adeError = null
+      try {
+        adeResult = await client.request('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: adePrompt }]
+        }, opts.promptTimeoutMs)
+      } catch (error) {
+        adeError = error
+        summary.errors.push({ phase: 'ade-tool-prompt', message: error.message })
+      }
+      const adeResultAt = Date.now()
+      currentPhase = 'after-ade-tools'
+      const adeDigest = updateDigest(phaseEvents().filter((r) => r.phase === 'ade-tools'))
+      summary.adeMcp.toolPrompt = {
+        textFile: 'ade-prompt.txt',
+        startedAt: new Date(adeStartedAt).toISOString(),
+        resolvedAt: new Date(adeResultAt).toISOString(),
+        durationMs: adeResultAt - adeStartedAt,
+        stopReason: adeResult?.stopReason ?? null,
+        response: adeResult,
+        acpToolCalls: adeDigest.tools.map((t) => ({ title: t.title, status: t.status, startedName: t.startedName })),
+        error: adeError ? adeError.message : null
+      }
+      await sleep(250)
+    }
     summary.acp = {
       main: mainDigest,
       cancel: cancelDigest,
@@ -1664,6 +1958,30 @@ async function main() {
       )
     }
 
+    // --- RG-05 ADE tool-call attribution over the final session tree --------
+    if (adeMcp) {
+      const attributionSessions = finalSnapshot.map((log) => ({
+        sessionId: log.header.id,
+        origin: log.header.origin ?? 'root',
+        toolCalls: summarizeSession(log).toolCalls.map((t) => ({ name: t.name, isError: t.result?.isError ?? null }))
+      }))
+      summary.adeMcp.attribution = collectAdeToolCallAttribution(attributionSessions)
+      const attribution = summary.adeMcp.attribution
+      check(
+        'ade.call_attribution_recorded',
+        attribution.unpinnedCallCount === 0,
+        `adeCalls=${attribution.adeToolCallCount} pinnedSessions=${compact(attribution.bySession.map((s) => ({ id: s.sessionId, origin: s.origin, names: s.names })))} transportCallerIdentity=${attribution.transportCallerIdentity}(${attribution.scope}) conclusion=${compact(attribution.conclusion)}`
+      )
+      if (summary.adeMcp.toolPrompt) {
+        const subagentSessions = attribution.bySession.filter((s) => s.origin === 'subagent')
+        check(
+          'ade.two_subagents_called_ade_tools',
+          subagentSessions.length >= 2 && subagentSessions.filter((s) => s.callCount > s.errorCount).length >= 2,
+          `subagentSessionsWithAdeCalls=${subagentSessions.length} ${compact(subagentSessions.map((s) => ({ id: s.sessionId, names: s.names, calls: s.callCount, errors: s.errorCount })))} (RG-05: two native subagents each directly called an ADE tool)`
+        )
+      }
+    }
+
     // --- write raw + derived session evidence ------------------------------
     const sessionLogDir = join(outDir, 'session-logs')
     mkdirSync(sessionLogDir, { recursive: true })
@@ -1671,17 +1989,17 @@ async function main() {
     for (const log of finalSnapshot) {
       const id = log.header.id
       const rawOut = join(sessionLogDir, `${id}.jsonl`)
-      const rawText = [log.header, ...log.events].map((e) => JSON.stringify(e)).join('\n') + '\n'
+      const rawText = scrubText([log.header, ...log.events].map((e) => JSON.stringify(e)).join('\n') + '\n')
       writeFileSync(rawOut, rawText)
       const ev = summarizeSession(log)
       ev.rawLog = `session-logs/${id}.jsonl`
       ev.relativeSource = log.relativeFile
       sessionEvidence.push(ev)
     }
-    writeFileSync(join(outDir, 'session-evidence.json'), JSON.stringify({
+    writeFileSync(join(outDir, 'session-evidence.json'), scrubText(JSON.stringify({
       note: 'Derived from the isolated DSH_HOME session.v4.jsonl.zstd logs (concatenated zstd frames). Raw full JSONL is next to this file in session-logs/. System prompts and tool schemas are in the raw logs; no credentials are present.',
       sessions: sessionEvidence
-    }, null, 2) + '\n')
+    }, null, 2)) + '\n')
     summary.sessions.final = {
       count: finalSnapshot.length,
       ids: finalSnapshot.map((l) => l.header.id),
@@ -1703,7 +2021,8 @@ async function main() {
       sessionLogs: 'session-logs/',
       dshStderr: 'dsh-stderr.log',
       mainPrompt: 'main-prompt.txt',
-      cancelPrompt: summary.prompts.cancel ? 'cancel-prompt.txt' : null
+      cancelPrompt: summary.prompts.cancel ? 'cancel-prompt.txt' : null,
+      ...(summary.adeMcp?.toolPrompt ? { adePrompt: 'ade-prompt.txt' } : {})
     }
 
     // --- cleanup & verdict --------------------------------------------------
@@ -1771,18 +2090,30 @@ async function main() {
       } catch {}
     }
     try {
-      writeFileSync(join(outDir, 'acp-events.jsonl'), updatesAll.map((r) => JSON.stringify({ t: r.t, phase: r.phase, update: r.update })).join('\n') + (updatesAll.length ? '\n' : ''))
+      writeFileSync(join(outDir, 'acp-events.jsonl'), scrubText(updatesAll.map((r) => JSON.stringify({ t: r.t, phase: r.phase, update: r.update })).join('\n') + (updatesAll.length ? '\n' : '')))
     } catch {}
     writeSummary()
   }
   return summary.exitCode
 }
 
-main()
-  .then((code) => {
-    process.exitCode = code
-  })
-  .catch((error) => {
-    console.error(`[dsh-02] unhandled: ${error?.stack ?? error}`)
-    process.exitCode = 2
-  })
+// Only auto-run when executed directly (node scripts/...); importing the module
+// (the exported-helper unit tests do) must never start DSH.
+const scriptSelfPath = fileURLToPath(import.meta.url)
+const scriptEntryPath = process.argv[1] ? resolve(process.argv[1]) : null
+const isDirectRun =
+  scriptEntryPath !== null &&
+  (process.platform === 'win32'
+    ? scriptEntryPath.toLowerCase() === scriptSelfPath.toLowerCase()
+    : scriptEntryPath === scriptSelfPath)
+
+if (isDirectRun) {
+  main()
+    .then((code) => {
+      process.exitCode = code
+    })
+    .catch((error) => {
+      console.error(`[dsh-02] unhandled: ${error?.stack ?? error}`)
+      process.exitCode = 2
+    })
+}
