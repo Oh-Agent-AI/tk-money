@@ -4,10 +4,13 @@ import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
 import {
-  captureProcessTree,
+  captureProcessTreeAsync,
   killProcessTree,
+  mergeProcessTreeSnapshots,
+  startProcessTreeTracker,
   waitForProcessTreeExit,
-  type ProcessTreeSnapshot
+  type ProcessTreeSnapshot,
+  type ProcessTreeTracker
 } from '../runtime/run-controller'
 import {
   createAgentDriverCapabilitySnapshot,
@@ -225,6 +228,10 @@ interface CliTrackedProcess {
   kill: () => void
   exited: Promise<void>
   treeSnapshot: ProcessTreeSnapshot | null
+  /** 终止触发后的补拍快照；终止前为 null */
+  postKillCapture: Promise<ProcessTreeSnapshot> | null
+  /** 后台持续拍快照的 tracker；进程没有 PID 时为 null */
+  treeTracker: ProcessTreeTracker | null
 }
 
 function runProcess(
@@ -256,15 +263,29 @@ function runProcess(
       exited = true
       resolveExited()
     }
+    // spawn 后就在后台持续拍进程树快照（非阻塞）；同步触发终止时直接复用最近快照，不再同步枚举
+    const treeTracker = child.pid ? startProcessTreeTracker(child.pid) : null
     const proc: CliTrackedProcess = {
       child,
       exited: exitedPromise,
       isExited: () => exited || child.exitCode !== null || child.signalCode !== null,
       treeSnapshot: null,
+      postKillCapture: null,
+      treeTracker,
       kill: () => {
         if (child.pid) {
-          if (!proc.treeSnapshot) proc.treeSnapshot = captureProcessTree(child.pid)
+          // 终止立即执行，不等快照：先用后台已拍好的最近快照（还没有就只留根 PID 占位，fail-closed）
+          if (!proc.treeSnapshot) {
+            proc.treeSnapshot = treeTracker?.snapshot() ?? {
+              rootPid: child.pid,
+              pids: [child.pid],
+              complete: false
+            }
+          }
+          treeTracker?.stop()
           killProcessTree(child.pid)
+          // 杀完再补拍一张：Windows 上父进程退出后后代的 ParentProcessId 仍指向原父 PID，按根向下仍能找全
+          proc.postKillCapture ??= captureProcessTreeAsync(child.pid)
         } else {
           try {
             child.kill()
@@ -278,7 +299,10 @@ function runProcess(
     child.once('close', markExited)
     onProcess?.(proc)
 
-    const cleanup = () => clearTimeout(timeoutTimer)
+    const cleanup = () => {
+      clearTimeout(timeoutTimer)
+      treeTracker?.stop()
+    }
     const settleResolve = (value: RunProcessResult) => {
       if (settled) return
       settled = true
@@ -299,7 +323,10 @@ function runProcess(
       // 给进程树一点退出时间；仍未退出也按超时返回（TimeoutError，不混同 cancelled）
       const grace = setTimeout(() => {
         void (async () => {
-          if (proc.treeSnapshot) await waitForProcessTreeExit(proc.treeSnapshot, 500)
+          // 补拍合并后再确认；补拍没完成时合并不出完整快照，按「无法确认」处理（fail-closed）
+          const recapture = proc.postKillCapture ? await proc.postKillCapture : null
+          const snapshot = mergeProcessTreeSnapshots(proc.treeSnapshot, recapture)
+          if (snapshot) await waitForProcessTreeExit(snapshot, 500)
           settleReject(
             createStopTimeoutError(`${runtimeId} 在 ${timeoutMs}ms 内未完成（超时 timeout），已终止进程树`)
           )
@@ -491,7 +518,12 @@ export class CliResumeSession implements AgentSessionHandle {
       if (!rootExited) return false
     }
     if (!proc.treeSnapshot) return true
-    return await waitForProcessTreeExit(proc.treeSnapshot, Math.max(0, timeoutMs - (Date.now() - startedAt)))
+    // 终止过才走到这里：等补拍完成后与最近快照合并，再确认整棵树退出；
+    // 补拍没完成时合并不出完整快照，按「无法确认」处理（fail-closed）
+    const recapture = proc.postKillCapture ? await proc.postKillCapture : null
+    const snapshot = mergeProcessTreeSnapshots(proc.treeSnapshot, recapture)
+    if (!snapshot) return true
+    return await waitForProcessTreeExit(snapshot, Math.max(0, timeoutMs - (Date.now() - startedAt)))
   }
 
   async waitForExit(timeoutMs = 3_000): Promise<void> {

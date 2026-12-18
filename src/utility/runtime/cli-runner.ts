@@ -20,9 +20,11 @@ import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runDshAcp } from './dsh-acp-client'
 import {
-  captureProcessTree,
+  captureProcessTreeAsync,
   createAbortError,
   killProcessTree,
+  mergeProcessTreeSnapshots,
+  startProcessTreeTracker,
   waitForProcessTreeExit,
   type ProcessTreeSnapshot
 } from './run-controller'
@@ -1296,6 +1298,7 @@ async function executeStructuredCli<T>(
     let settled = false
     let killFallbackTimer: NodeJS.Timeout | null = null
     let treeSnapshot: ProcessTreeSnapshot | null = null
+    let postKillCapture: Promise<ProcessTreeSnapshot> | null = null
     let violationError: Error | null = null
     let codexEventLineBuffer = ''
     const monitorCodexTools = req.runtimeId === 'cli_codex' && req.hostToolsOnly === true
@@ -1312,10 +1315,13 @@ async function executeStructuredCli<T>(
       processExited: false,
       detail: '旧 CLI 子进程已启动，尚未确认退出'
     })
+    // spawn 后就在后台持续拍进程树快照（非阻塞）；同步触发终止时直接复用最近快照，不再同步枚举
+    const treeTracker = child.pid ? startProcessTreeTracker(child.pid) : null
 
     const cleanup = () => {
       clearTimeout(timeoutTimer)
       if (killFallbackTimer) clearTimeout(killFallbackTimer)
+      treeTracker?.stop()
       req.signal?.removeEventListener('abort', onAbort)
     }
 
@@ -1339,9 +1345,11 @@ async function executeStructuredCli<T>(
     }
 
     const attachKillEvidence = async (waitMs: number, timeoutDetail: boolean): Promise<boolean> => {
-      const treeExited = treeSnapshot
-        ? await waitForProcessTreeExit(treeSnapshot, waitMs)
-        : false
+      // 终止后补拍一张快照（非阻塞），与终止前的最近快照合并去重后再确认整棵树退出；
+      // 补拍在自身超时内没完成时合并不出完整快照，按「无法确认」处理（fail-closed）
+      const recapture = postKillCapture ? await postKillCapture : null
+      const snapshot = mergeProcessTreeSnapshots(treeSnapshot, recapture)
+      const treeExited = snapshot ? await waitForProcessTreeExit(snapshot, waitMs) : false
       attachLocalProcessStopEvidence(req.signal, {
         started: true,
         processExited: treeExited,
@@ -1357,8 +1365,18 @@ async function executeStructuredCli<T>(
 
     const triggerKillWithFallback = (reasonErr: Error) => {
       if (child.pid) {
-        if (!treeSnapshot) treeSnapshot = captureProcessTree(child.pid)
+        // 终止立即执行，不等快照：先用后台已拍好的最近快照（还没有就只留根 PID 占位，fail-closed）
+        if (!treeSnapshot) {
+          treeSnapshot = treeTracker?.snapshot() ?? {
+            rootPid: child.pid,
+            pids: [child.pid],
+            complete: false
+          }
+        }
+        treeTracker?.stop()
         killProcessTree(child.pid)
+        // 杀完再补拍一张：Windows 上父进程退出后后代的 ParentProcessId 仍指向原父 PID，按根向下仍能找全
+        postKillCapture ??= captureProcessTreeAsync(child.pid)
       } else {
         try {
           child.kill()

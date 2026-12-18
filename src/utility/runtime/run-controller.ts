@@ -110,7 +110,10 @@ function readProcessTable(): ProcessTableRow[] | null {
 }
 
 /** 进程表的非阻塞枚举：异步的停止/关闭路径在回收进程前拍快照用；任何失败都返回 null。 */
-function readProcessTableAsync(timeoutMs: number): Promise<ProcessTableRow[] | null> {
+function readProcessTableAsync(
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<ProcessTableRow[] | null> {
   const isWindows = process.platform === 'win32'
   const command = isWindows ? 'powershell.exe' : 'ps'
   const args = isWindows
@@ -120,10 +123,15 @@ function readProcessTableAsync(timeoutMs: number): Promise<ProcessTableRow[] | n
     let settled = false
     let stdout = ''
     let child: ReturnType<typeof spawn> | null = null
+    const onAbort = (): void => {
+      child?.kill()
+      finish(null)
+    }
     const finish = (table: ProcessTableRow[] | null): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       resolve(table)
     }
     const timer = setTimeout(() => {
@@ -131,6 +139,11 @@ function readProcessTableAsync(timeoutMs: number): Promise<ProcessTableRow[] | n
       finish(null)
     }, Math.max(0, timeoutMs))
     timer.unref()
+    if (signal?.aborted) {
+      finish(null)
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     try {
       child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch {
@@ -202,6 +215,8 @@ export interface CaptureProcessTreeAsyncOptions {
   timeoutMs?: number
   /** 测试注入：替身进程表读取；返回 null 表示无法枚举。 */
   readTable?: () => Promise<ProcessTableRow[] | null>
+  /** 中止进行中的枚举（已 resolve 的结果不受影响）；不传行为不变。 */
+  signal?: AbortSignal
 }
 
 /**
@@ -215,7 +230,9 @@ export async function captureProcessTreeAsync(
   if (!Number.isInteger(rootPid) || rootPid <= 0) {
     return { rootPid, pids: [], complete: true }
   }
-  const readTable = options.readTable ?? (() => readProcessTableAsync(options.timeoutMs ?? PROCESS_TABLE_ASYNC_TIMEOUT_MS))
+  const readTable =
+    options.readTable ??
+    (() => readProcessTableAsync(options.timeoutMs ?? PROCESS_TABLE_ASYNC_TIMEOUT_MS, options.signal))
   let table: ProcessTableRow[] | null = null
   try {
     table = await readTable()
@@ -223,6 +240,98 @@ export async function captureProcessTreeAsync(
     table = null
   }
   return buildProcessTreeSnapshot(rootPid, table)
+}
+
+/**
+ * 把多份快照合并成一份确认用快照：PID 取并集（去重），任一份来自完整枚举即视为完整。
+ * 不完整快照按构造只含根 PID（读不到进程表时 fail-closed），所以并集不会虚增覆盖范围。
+ */
+export function mergeProcessTreeSnapshots(
+  ...snapshots: (ProcessTreeSnapshot | null)[]
+): ProcessTreeSnapshot | null {
+  const present = snapshots.filter((snapshot): snapshot is ProcessTreeSnapshot => snapshot !== null)
+  if (present.length === 0) return null
+  const pids: number[] = []
+  const seen = new Set<number>()
+  for (const snapshot of present) {
+    for (const pid of snapshot.pids) {
+      if (!seen.has(pid)) {
+        seen.add(pid)
+        pids.push(pid)
+      }
+    }
+  }
+  return { rootPid: present[0].rootPid, pids, complete: present.some((snapshot) => snapshot.complete) }
+}
+
+export interface ProcessTreeTracker {
+  /** 最近一次完整枚举的快照；还没有拿到时返回 null（调用方按 fail-closed 占位处理） */
+  snapshot(): ProcessTreeSnapshot | null
+  /** 停止后台轮询：清理定时器，忽略迟到的枚举结果 */
+  stop(): void
+}
+
+export interface StartProcessTreeTrackerOptions extends CaptureProcessTreeAsyncOptions {
+  /**
+   * 两轮枚举之间的停顿；默认 5s。枚举本身要几秒（Windows 上是 PowerShell + WMI），
+   * 停顿太短就等于每个在跑的 CLI 进程常驻一个枚举，和机器上其它事情抢 WMI。
+   */
+  intervalMs?: number
+}
+
+/**
+ * spawn 之后就在后台持续拍进程树快照：终止必须立刻发生、不能等快照，
+ * 所以由它在进程存活期间维护一份「最近完整快照」，同步触发终止的路径直接复用。
+ * 每轮枚举完成后再排下一轮（间隔 unref 的定时器）；stop() 后迟到的结果一律丢弃，
+ * 定时器和枚举子进程都不会让事件循环多活。
+ */
+export function startProcessTreeTracker(
+  rootPid: number,
+  options: StartProcessTreeTrackerOptions = {}
+): ProcessTreeTracker {
+  const intervalMs = options.intervalMs ?? 5_000
+  let latest: ProcessTreeSnapshot | null = null
+  let stopped = false
+  let timer: NodeJS.Timeout | null = null
+  // stop() 时一并中止进行中的枚举：结果反正会被丢弃，不该继续占着进程表枚举
+  const abort = new AbortController()
+
+  const scheduleNext = (): void => {
+    if (stopped) return
+    timer = setTimeout(() => {
+      timer = null
+      void captureOnce()
+    }, Math.max(0, intervalMs))
+    timer.unref()
+  }
+
+  const captureOnce = async (): Promise<void> => {
+    if (stopped) return
+    try {
+      const snapshot = await captureProcessTreeAsync(rootPid, { ...options, signal: abort.signal })
+      if (stopped) return // 迟到的结果：忽略
+      if (snapshot.complete) latest = snapshot
+    } catch {
+      // 无法枚举：保留已有快照，下一轮再试
+    }
+    scheduleNext()
+  }
+
+  if (Number.isInteger(rootPid) && rootPid > 0) {
+    void captureOnce()
+  }
+
+  return {
+    snapshot: () => latest,
+    stop: () => {
+      stopped = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      abort.abort()
+    }
+  }
 }
 
 export function isProcessTreeExited(
