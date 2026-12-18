@@ -7,7 +7,7 @@ import { filterAgentModelChoices, getAgentModelChoices } from '@shared/agent-mod
 /**
  * 「模型」一栏：可搜索的模型选择器 + 自由输入。
  * 对话页切换面板与 Bot 设置面板的主 Agent 共用这一块：
- * - 留空 = 交给 CLI 自己的默认模型；
+ * - 留空 = 交给 CLI 自己的默认模型（DSH 例外：宿主先试目录里的默认模型，它自己的默认路由要 API Key）；
  * - 列表来自 @shared/agent-model-catalog 的静态目录，点选即明确指定；
  * - 目录里没有的模型仍可直接输入（原样传给 CLI --model）。
  */
@@ -264,7 +264,7 @@ export function AgentModelField({
       <p className="text-[10px] text-fg-muted leading-relaxed">
         {hint ??
           (currentRuntimeId === 'cli_dsh'
-            ? 'DSH 的默认路由（deepseek-official）需要 DEEPSEEK_API_KEY；用账号登录时选 deepseek-account/…，也可手填 provider/model。'
+            ? `留空用默认模型「${choices.find((choice) => choice.isDefault)?.label ?? '账号路由'}」（账号登录，无需 API Key）；用 API Key 时选 deepseek-official/…，也可手填 provider/model。`
             : currentRuntimeId === 'cli_mcode'
               ? 'MiniMax Code 用 provider/model 写模型（如 minimax/M2）；留空使用它的默认模型。'
               : currentRuntimeId === 'cli_zcode'

@@ -1,5 +1,5 @@
 import type { RuntimeProviderId } from '@shared/contracts'
-import { getAgentModelChoices } from '@shared/agent-model-catalog'
+import { defaultAgentModelId, getAgentModelChoices } from '@shared/agent-model-catalog'
 
 /** Agent 会话可选的引擎（对应 utility 侧的常驻会话驱动）；会话列表和输入舱里的选择器共用 */
 export const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
@@ -58,7 +58,7 @@ export function resolveSessionModel(
   if (runtimeId === 'cli_zcode') return null
   const typed = (model ?? '').trim()
   if (typed) return typed
-  return getAgentModelChoices(runtimeId).find((choice) => choice.isDefault)?.id ?? null
+  return defaultAgentModelId(runtimeId)
 }
 
 /** 选择器里模型栏下面的一句说明：这里的「留空」是目录默认模型，和 Bot 设置里「交给 CLI 默认」不是一回事 */

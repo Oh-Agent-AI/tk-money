@@ -16,6 +16,7 @@ import {
 } from './dsh-runtime'
 import { resolveDshProvisionedCredentials } from './dsh-credentials'
 import type { AgentTurnUsage, RuntimeProviderId } from '../../shared/contracts'
+import { defaultAgentModelId } from '../../shared/agent-model-catalog'
 import { normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
   createAgentDriverCapabilitySnapshot,
@@ -247,6 +248,11 @@ export interface DshAcpSessionOptions {
   runtimeId?: DshAcpRuntimeId
   workDir: string
   modelOverride?: string | null
+  /**
+   * 没有指定 modelOverride 时先试的模型，只在会话列出它时才下发。不传 = cli_dsh 用宿主目录的默认模型
+   * （DSH 自己的默认路由要另配 API Key），其它运行时没有兜底；传 null 表示明确不要兜底。
+   */
+  fallbackModel?: string | null
   effort?: string | null
   /** 已落库的 DSH sessionId；有则先 session/resume，失败再新开 */
   resumeSessionId?: string | null
@@ -401,6 +407,28 @@ export function resolveDshModelValue(
     )
   }
   return { value: trimmed, label: trimmed }
+}
+
+/** 没指定模型时的兜底：调用方给了 fallbackModel 就用它（null = 明确不要兜底），没给就用宿主目录的默认模型 */
+function resolveDshFallbackModel(fallbackModel: string | null | undefined): string {
+  if (fallbackModel !== undefined) return fallbackModel?.trim() ?? ''
+  return defaultAgentModelId('cli_dsh') ?? ''
+}
+
+/** 只认会话已列出的模型：会话没宣告模型选项、或没列出这个模型时返回 null，不抛错 */
+function resolveListedDshModelValue(
+  input: string,
+  modelOption: AcpConfigOption | null
+): { value: string; label: string } | null {
+  if (!modelOption) return null
+  try {
+    const resolved = resolveDshModelValue(input, modelOption)
+    return flattenOptions(modelOption.options).some((option) => option.value === resolved.value)
+      ? resolved
+      : null
+  } catch {
+    return null
+  }
 }
 
 function modelOptionOf(configOptions: AcpConfigOption[]): AcpConfigOption | null {
@@ -923,15 +951,33 @@ export class DshAcpSession {
         ? (session.configOptions as AcpConfigOption[])
         : []
 
-      const requestedModel = this.opts.modelOverride?.trim()
+      const requestedModel = this.opts.modelOverride?.trim() || ''
+      // DSH 不带模型会落到它自己的 API Key 路由（用账号登录的机器上回合直接失败）：没指定模型就先试兜底模型，
+      // 会话没列出再沿用 CLI 默认值，不报错。
+      const fallbackModel =
+        !requestedModel && this.runtimeId === 'cli_dsh'
+          ? resolveDshFallbackModel(this.opts.fallbackModel)
+          : ''
+      if (fallbackModel) {
+        this.log(
+          `[${new Date().toISOString()}] [model] no model requested; trying the fallback ${fallbackModel}\n`
+        )
+      }
       // modelUsed 只记真正下发给 Agent 的模型：会话没宣告模型选项、Agent 沿用自身默认值时，
       // 实际模型对宿主未知（保持 null），不能把请求值冒充成已生效的模型。
-      if (requestedModel) {
+      if (requestedModel || fallbackModel) {
         if (this.runtimeId === 'cli_dsh') {
           // DSH 专属：把用户填的模型解析成 provider/model tuple
           const modelOption = modelOptionOf(configOptions)
-          const resolvedModel = resolveDshModelValue(requestedModel, modelOption)
-          if (modelOption) {
+          // 用户指定的模型没列出照旧报错；兜底模型只在会话列出它时才下发
+          const resolvedModel = requestedModel
+            ? resolveDshModelValue(requestedModel, modelOption)
+            : resolveListedDshModelValue(fallbackModel, modelOption)
+          if (!resolvedModel) {
+            this.log(
+              `[${new Date().toISOString()}] [model] session does not list the fallback model ${fallbackModel}; keeping CLI default; modelUsed stays unknown\n`
+            )
+          } else if (modelOption) {
             await this.request('session/set_config_option', {
               sessionId,
               configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
