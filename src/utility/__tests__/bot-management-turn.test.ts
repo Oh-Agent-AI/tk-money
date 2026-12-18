@@ -22,7 +22,7 @@ import {
 //
 // 全部用注入的 callModel 与工具，不发起真实 CLI 调用、不访问网络。
 // 覆盖：默认策略、模型调用与工具动作分别计数、四类预算上限、费用未知不按 0、
-// 预算耗尽保留部分结论与继续建议、数字声明五类校验、未知动作 kind 拒绝。
+// 预算耗尽保留部分结论与继续建议、数字声明五类校验、不合格动作提案只拒绝它自己（spec 5.1）。
 
 let store: AdeStore
 let projectId: string
@@ -621,20 +621,28 @@ describe('只读查询 reads：宿主执行并回喂下一轮模型', () => {
 })
 
 describe('回合错误与边界', () => {
-  it('模型输出未知动作 kind 时整条回合拒绝，不执行任何动作', async () => {
+  it('动作提案不合格时只拒绝它自己：其它动作照常执行，拒绝原因进下一轮历史（spec 5.1）', async () => {
     const calls: ToolCall[] = []
-    const callModel: ManagerCallModel = () => ({
-      output: {
-        reply: '尝试对外发布',
-        actions: [
-          {
-            ...memoryProposal('m1'),
-            action: { kind: 'publish_externally', payload: { taskId: 'task-1' } }
-          }
-        ]
-      },
-      costUsd: 0
-    })
+    const modelInputs: ManagerModelCallInput[] = []
+    const callModel: ManagerCallModel = (input) => {
+      modelInputs.push(input)
+      if (input.iteration === 1) {
+        return {
+          output: {
+            reply: '一边沉淀经验，一边尝试对外发布',
+            actions: [
+              memoryProposal('m1'),
+              {
+                ...memoryProposal('m2'),
+                action: { kind: 'publish_externally', payload: { taskId: 'task-1' } }
+              }
+            ]
+          },
+          costUsd: 0
+        }
+      }
+      return { output: { reply: '发布动作被拒绝了，我不再尝试' }, costUsd: 0 }
+    }
 
     const result = await runManagerTurn({
       store,
@@ -645,12 +653,55 @@ describe('回合错误与边界', () => {
       budget: makeBudget()
     })
 
-    expect(result.complete).toBe(false)
-    expect(result.error?.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
-    expect(result.receipts).toHaveLength(0)
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
+    // 合法的动作照常执行，不合格的只拒绝它自己（解析阶段的拒绝回执排在动作回执之前）
+    expect(calls.map((call) => call.actionId)).toEqual(['m1'])
+    expect(result.receipts.map((receipt) => [receipt.actionId, receipt.status])).toEqual([
+      ['m2', 'rejected'],
+      ['m1', 'applied']
+    ])
+    expect(result.receipts[0].reason).toContain('publish_externally')
+    expect(result.warnings.some((warning) => warning.includes('m2'))).toBe(true)
+    // 拒绝原因要模型看得到：下一轮的历史渲染里有这条回执
+    expect(modelInputs).toHaveLength(2)
+    expect(
+      modelInputs[1].history[0].receipts.some(
+        (receipt) => receipt.actionId === 'm2' && receipt.reason?.includes('publish_externally')
+      )
+    ).toBe(true)
+  })
+
+  it('提案缺 actionId 时用序号占位拒绝；只有不合格提案的回合继续下一轮让模型看到原因', async () => {
+    const calls: ToolCall[] = []
+    const callModel: ManagerCallModel = (input) => {
+      if (input.iteration === 1) {
+        return {
+          output: {
+            reply: null,
+            actions: [{ targetRef: 'task-1', expectedVersion: 1, reason: '缺 actionId', action: { kind: 'dispatch_task', payload: { taskId: 'task-1' } } }]
+          },
+          costUsd: 0
+        }
+      }
+      return { output: { reply: '收到，我补上 actionId 再提交', questions: [] }, costUsd: 0 }
+    }
+
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '推进任务',
+      callModel,
+      tools: createTools(calls),
+      budget: makeBudget({ maxModelCalls: 4 })
+    })
+
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
     expect(calls).toHaveLength(0)
-    expect(result.steps).toHaveLength(0)
-    expect(result.reply).toBeNull()
+    expect(result.receipts).toHaveLength(1)
+    expect(result.receipts[0]).toMatchObject({ actionId: '#1', status: 'rejected' })
+    expect(result.warnings.some((warning) => warning.includes('#1'))).toBe(true)
   })
 
   it('后续模型调用失败时保留前序回执与结论，不丢弃整个回合', async () => {

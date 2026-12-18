@@ -320,18 +320,22 @@ describe('INT-12 字段级错误在三个入口一致', () => {
     }
   })
 
-  it('契约外的字段：Manager 与 Coordinator 的 Zod 都拒绝，严格解析报出字段路径', () => {
+  it('契约外的字段：Manager 只拒绝含多余字段的那个动作（spec 5.1），Coordinator 的 Zod 整份拒绝，严格解析报出字段路径', () => {
     const proposed = { mode: 'human', executorId: null, inputArtifactIds: [], expectedOutputs: [], brain: 'x' }
+    // 动作逐个解析后，含多余字段的提案进 rejectedActions，拒绝原因仍点名字段路径
     const managerTurn = parseManagerTurn({
       reply: null,
       actions: [{ actionId: 'a1', targetRef: 'p', expectedVersion: 0, reason: 'r',
         action: { kind: 'propose_plan', payload: { summary: 's', items: [managerItem(proposed, {})] } } }]
     })
-    expect(managerTurn.ok).toBe(false)
-    if (!managerTurn.ok) {
+    expect(managerTurn.ok).toBe(true)
+    if (managerTurn.ok) {
+      expect(managerTurn.value.actions).toBeUndefined()
+      expect(managerTurn.rejectedActions).toHaveLength(1)
+      expect(managerTurn.rejectedActions[0].actionId).toBe('a1')
       // Zod 层指到出问题的对象并点名多余字段；宿主严格解析再给出精确到字段的路径
-      expect(managerTurn.reason).toContain('items.0.execution')
-      expect(managerTurn.reason).toContain("'brain'")
+      expect(managerTurn.rejectedActions[0].reason).toContain('items.0.execution')
+      expect(managerTurn.rejectedActions[0].reason).toContain("'brain'")
     }
     expect(CoordinatorPlanCliSchema.safeParse(coordinatorPlan(proposed)).success).toBe(false)
     const parsed = parseProposedExecution(proposed, { skillIds: [] })

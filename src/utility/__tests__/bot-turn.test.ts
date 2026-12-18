@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type {
   AgentSession,
@@ -11,7 +11,7 @@ import type {
   RuntimeBinding,
   SkillMeta
 } from '../../shared/contracts'
-import { interpretWithRuntime } from '../bot/conversation'
+import { describeCliFailure, interpretWithRuntime } from '../bot/conversation'
 import {
   runBotTurn,
   resetBotTurnUsageCacheForTests,
@@ -19,6 +19,7 @@ import {
   type BotTurnSendOptions,
   type BotTurnSessionPort
 } from '../bot/turn'
+import { StructuredFormatError } from '../bot/structured-repair'
 import { previewPlanWithRuntime } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { extractJsonValue, type runStructuredCli } from '../runtime/cli-runner'
@@ -502,6 +503,202 @@ describe('runBotTurn（假会话端口）', () => {
   })
 })
 
+describe('格式修复只发生一次（spec 5.3，runBotTurn 显式打开）', () => {
+  it('repair 默认关闭：第一次不合格就抛错，会话里只有一次发送（计划预览沿用这个语义）', async () => {
+    const store = newStore()
+    try {
+      const { port, sends } = makeFakePort({ text: JSON.stringify({ intent: 'bogus', reply: null }) })
+      await expect(runBotTurn(makeTurnInput(store, port))).rejects.toBeInstanceOf(z.ZodError)
+      expect(sends).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('第一次不合格 → 同一条会话收到修复提示 → 第二次合格，且只多发了这一次', async () => {
+    const store = newStore()
+    try {
+      const onRepairStart = vi.fn()
+      const { port, sends } = makeFakePort({
+        textByCall: [
+          JSON.stringify({ intent: 'chat', reply: 42 }),
+          JSON.stringify({ intent: 'chat', reply: '第二次的回复' })
+        ]
+      })
+      const logLines: string[] = []
+      const loggedPort: BotTurnSessionPort = {
+        ...port,
+        logLine: (_sessionId, line) => {
+          logLines.push(line)
+        }
+      }
+      const result = await runBotTurn(
+        makeTurnInput(store, loggedPort, { repair: true, onRepairStart })
+      )
+      expect(sends).toHaveLength(2)
+      expect(sends[0].sessionId).toBe(sends[1].sessionId)
+      expect(sends[1].text).toContain('你上一次的回复程序读不了')
+      expect(sends[1].text).toContain('reply')
+      // 修复那一次的超时与第一次相同
+      expect(sends[1].options?.timeoutMs).toBe(sends[0].options?.timeoutMs)
+      expect(sends[1].options?.phase).toBe('interpret')
+      expect(onRepairStart).toHaveBeenCalledTimes(1)
+      expect(result.data).toEqual({ intent: 'chat', reply: '第二次的回复' })
+      expect(result.repair).toMatchObject({ attempts: 2 })
+      expect(result.repair?.issues[0]).toMatchObject({ path: 'reply' })
+      // spec 5.5：一行日志——没提取成功、字段路径、修复过、结果 ok；只记路径不记内容
+      expect(logLines).toHaveLength(1)
+      expect(logLines[0]).toContain('phase=interpret')
+      expect(logLines[0]).toContain('extracted=false')
+      expect(logLines[0]).toContain('issues=reply')
+      expect(logLines[0]).toContain('repaired=true')
+      expect(logLines[0]).toContain('result=ok')
+      expect(logLines[0]).not.toContain('第二次的回复')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('两次都不合格才抛错：错误带两轮 issues、第二次原始输出与已修复标记，文案含字段名', async () => {
+    const store = newStore()
+    try {
+      const secondRaw = JSON.stringify({ intent: 'bogus', reply: null })
+      const { port, sends } = makeFakePort({
+        textByCall: [JSON.stringify({ intent: 'chat', reply: 42 }), secondRaw]
+      })
+      const err = await runBotTurn(
+        makeTurnInput(store, port, { repair: true })
+      ).catch((caught: unknown) => caught)
+      expect(err).toBeInstanceOf(Error)
+      const failure = err as Error & { repairedOnce?: boolean; issues: unknown[]; rawOutput?: string }
+      expect(failure.repairedOnce).toBe(true)
+      expect(failure.issues.map((issue) => (issue as { path: string }).path)).toEqual([
+        'reply',
+        'intent'
+      ])
+      expect(failure.rawOutput).toBe(secondRaw)
+      // spec 5.4：失败文案说出第一处不合格的字段和「让它改了一次仍不对」
+      expect(describeCliFailure(failure)).toBe('返回的内容里 intent 一项不合格，让它改了一次仍不对')
+      expect(sends).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('checkUsable 的可用性失败也算「程序读不了」，走同一次修复', async () => {
+    const store = newStore()
+    try {
+      const ControlSchema = z.object({
+        intent: z.enum(['chat', 'goal', 'control']),
+        control: z.enum(['pause', 'resume']).nullish()
+      })
+      type ControlParsed = z.infer<typeof ControlSchema>
+      const assertUsable = (data: ControlParsed): void => {
+        if (data.intent === 'control' && !data.control) {
+          // 校验方把失败定位到字段：错误上带 repairPath（解释回合的做法）
+          throw Object.assign(new Error('没有说明是暂停还是继续'), { repairPath: 'control' })
+        }
+      }
+      const { port, sends } = makeFakePort({
+        textByCall: [JSON.stringify({ intent: 'control' }), JSON.stringify({ intent: 'control', control: 'pause' })]
+      })
+      const input: BotTurnInput<ControlParsed> = {
+        store,
+        sessions: port,
+        projectId: 'proj_turn',
+        binding: bindingFor(),
+        prompt: '【回合提示词】',
+        jsonSchema: TURN_JSON_SCHEMA,
+        zodSchema: ControlSchema,
+        timeoutMs: 45_000,
+        phase: 'interpret',
+        repair: true,
+        checkUsable: assertUsable
+      }
+      const result = await runBotTurn(input)
+      expect(sends).toHaveLength(2)
+      // 修复提示把可用性失败的原因连同字段名带给模型
+      expect(sends[1].text).toContain('- control：没有说明是暂停还是继续')
+      expect(result.data).toEqual({ intent: 'control', control: 'pause' })
+      expect(result.repair).toMatchObject({ attempts: 2 })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('两次都不是 JSON：修复提示说读不了，失败文案说「不是 JSON」并带「让它改了一次仍不对」', async () => {
+    const store = newStore()
+    try {
+      const { port, sends } = makeFakePort({
+        textByCall: ['好的，我来帮你。', '（没有 JSON 的第二段话）']
+      })
+      const err = await runBotTurn(
+        makeTurnInput(store, port, { repair: true })
+      ).catch((caught: unknown) => caught)
+      expect(err).toBeInstanceOf(StructuredFormatError)
+      expect(sends).toHaveLength(2)
+      expect(sends[1].text).toContain('你上一次的回复程序读不了')
+      expect(describeCliFailure(err)).toBe('返回的内容不是 JSON，让它改了一次仍不对')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('超时不触发修复：send 抛超时立刻上抛，只有一次发送', async () => {
+    const store = newStore()
+    try {
+      const { port, sends } = makeFakePort({ sendError: new Error('CLI runtime "fake" timed out after 30000ms') })
+      await expect(
+        runBotTurn(makeTurnInput(store, port, { repair: true }))
+      ).rejects.toThrow('timed out')
+      expect(sends).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('修复那一次自己的超时照原样抛，不带修复包装', async () => {
+    const store = newStore()
+    try {
+      let calls = 0
+      const port: BotTurnSessionPort = {
+        open: async () => ({
+          id: 'sess_repair_timeout',
+          projectId: 'proj_turn',
+          agentRole: 'coordinator',
+          runtimeId: 'cli_codex',
+          nativeSessionId: null,
+          modelOverride: null,
+          effort: null,
+          status: 'active',
+          title: null,
+          titleSource: null,
+          workDir: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          lastActiveAt: new Date().toISOString(),
+          surface: 'bot',
+          purpose: 'interactive'
+        }),
+        send: async () => {
+          calls += 1
+          if (calls === 1) {
+            return { stopReason: 'end_turn', text: JSON.stringify({ intent: 'chat', reply: 42 }), usage: null }
+          }
+          throw new Error('CLI runtime "fake" timed out after 30000ms')
+        },
+        close: async () => undefined
+      }
+      await expect(
+        runBotTurn(makeTurnInput(store, port, { repair: true }))
+      ).rejects.toThrow('timed out')
+      expect(calls).toBe(2)
+    } finally {
+      store.close()
+    }
+  })
+})
+
 describe('第一回合按原生会话 id 判（spec 5.1）', () => {
   it('原生会话 id 变了按第一回合处理，且占用估算清零', async () => {
     const store = newStore()
@@ -700,6 +897,40 @@ describe('interpretWithRuntime分流（sessions + 运行时是否带常驻驱动
     }
   }, 30_000)
 
+  it('解释回合走会话路径时打开一次格式修复：同一会话收到修复提示，结果带修复标记', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store)
+      const onRepairStart = vi.fn()
+      const { port, sends } = makeFakePort({
+        textByCall: [
+          JSON.stringify({ intent: 'chat', reply: 42 }),
+          INTERPRET_CHAT_TEXT
+        ],
+        nativeSessionIds: ['repair_n1', 'repair_n1'],
+        modelUsed: 'gpt-5.5'
+      })
+      const result = await interpretWithRuntime(
+        store,
+        projectId,
+        bindingFor({ runtimeId: 'cli_dsh' }),
+        '你好',
+        { dataDir: tempDir, sessions: port, onRepairStart }
+      )
+      expect(result.intent).toBe('chat')
+      expect(result.reply).toBe('你好呀')
+      expect(result.repair).toMatchObject({ attempts: 2 })
+      expect(result.repair?.issues[0]).toMatchObject({ path: 'reply' })
+      expect(sends).toHaveLength(2)
+      expect(sends[0].sessionId).toBe(sends[1].sessionId)
+      expect(sends[1].text).toContain('你上一次的回复程序读不了')
+      expect(onRepairStart).toHaveBeenCalledTimes(1)
+    } finally {
+      resetBotTurnUsageCacheForTests()
+      store.close()
+    }
+  }, 30_000)
+
   it('still goes through cliRunner without sessions, without a driver runtime, or with an override', async () => {
     const store = newStore()
     try {
@@ -828,6 +1059,37 @@ describe('previewPlanWithRuntime 分流（sessions + 运行时是否带常驻驱
       expect(portB.opens).toHaveLength(0)
       expect(portB.sends).toHaveLength(0)
     } finally {
+      store.close()
+    }
+  }, 30_000)
+
+  it('计划预览的调用不触发 runBotTurn 的格式修复（repair 默认关闭，计划有自己的修复循环）', async () => {
+    const store = newStore()
+    try {
+      const projectId = setupProject(store, { withAccount: false })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+      // 第一次的输出读不了：runBotTurn 不修（repair 未打开），计划预览用自己的修复循环再调一次
+      const { port, sends } = makeFakePort({
+        textByCall: ['{not-json', PLAN_TEXT],
+        nativeSessionIds: ['plan_n1', 'plan_n1']
+      })
+      const preview = await previewPlanWithRuntime(
+        store,
+        MOCK_SKILLS,
+        projectId,
+        '把解压玩具做成爆款',
+        undefined,
+        tempDir,
+        undefined,
+        port
+      )
+      expect(preview.items).toHaveLength(1)
+      expect(sends).toHaveLength(2)
+      // 第二次发送是计划预览自己的修复提示，不是 runBotTurn 的格式修复
+      expect(sends[1].text).toContain('【宿主校验失败】')
+      expect(sends[1].text).not.toContain('你上一次的回复程序读不了')
+    } finally {
+      resetBotTurnUsageCacheForTests()
       store.close()
     }
   }, 30_000)

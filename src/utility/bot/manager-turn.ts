@@ -9,6 +9,7 @@
  * - callModel 抛出带宿主 Manager 错误码（managerCode）的异常时沿用该错误码，其余归为能力不可用。
  * - 预算耗尽不得丢弃整个回合：返回已得结论 + 未完成问题 + 继续建议。
  * - 输出中的数字声明逐条用 validateNumberClaim() 校验；不合规的拒绝并明确标注。
+ * - 格式不合格的动作提案只拒绝它自己（spec 5.1），回执进下一轮历史；顶层信封读不了才算整回合失败。
  * - 回合内跨动作累计恢复/新增任务次数；真实接线用 authorizationContext 读宿主持久账本。
  */
 import {
@@ -440,6 +441,19 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     }
     const turn = parsed.value
 
+    // spec 5.1：格式不合格的动作只拒绝它自己；回执进本步记录，下一轮历史里让模型看到原因
+    const stepReceipts: ManagerActionReceipt[] = []
+    for (const rejected of parsed.rejectedActions) {
+      const receipt: ManagerActionReceipt = {
+        actionId: rejected.actionId,
+        status: 'rejected',
+        reason: withCode(rejected.reason, rejected.code)
+      }
+      stepReceipts.push(receipt)
+      receipts.push(receipt)
+      warnings.push('已拒绝不合格的动作提案「' + rejected.actionId + '」：' + rejected.reason)
+    }
+
     // 数字声明逐条校验；不合规的拒绝并明确标注，绝不静默放行
     const rejectedBefore = rejectedClaims.length
     for (const claim of turn.claims ?? []) {
@@ -524,7 +538,6 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     }
 
     const actions = turn.actions ?? []
-    const stepReceipts: ManagerActionReceipt[] = []
 
     for (let index = 0; index < actions.length; index += 1) {
       // 已生效的动作原样回执，不算工具动作、不受预算影响（INT-15）
@@ -643,8 +656,8 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       budgetState: snapshotState()
     })
 
-    // 没有动作也没有只读查询才结束；有任何调用都继续下一轮，让模型看到真实回执（受预算约束）
-    if (actions.length === 0 && reads.length === 0) {
+    // 没有动作也没有只读查询才结束；有被拒的动作提案时也继续下一轮，让模型看到拒绝原因（受预算约束）
+    if (actions.length === 0 && reads.length === 0 && parsed.rejectedActions.length === 0) {
       complete = true
       notifyCheckpoint(true)
       break

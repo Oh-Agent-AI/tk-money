@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import type { RuntimeBinding } from '../../shared/contracts'
 import { DEFAULT_MANAGER_POLICY, type ManagerTurn } from '../../shared/manager-contracts'
 import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
@@ -252,6 +253,83 @@ describe('Manager 回合运行器', () => {
       additionalTasksUsed: 0
     })
     expect(store.getTask(task.id)?.status).toBe('todo')
+  })
+
+  it('整份输出读不了时带不合格项修复一次；两次调用都先过费用门禁并记账（spec 5.3）', async () => {
+    const { store, projectId } = setup()
+    const prompts: string[] = []
+    const rawOutput = '{"reply": 42}'
+    let calls = 0
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: (async (request: { prompt: string }) => {
+        prompts.push(request.prompt)
+        calls += 1
+        if (calls === 1) {
+          // 真实 runStructuredCli 的形状：zod 校验失败时把受限原始输出挂在错误上再抛
+          const error = new z.ZodError([{
+            code: 'invalid_type',
+            expected: 'string',
+            received: 'number',
+            path: ['reply'],
+            message: 'Expected string, received number'
+          }])
+          Object.assign(error, { rawOutput })
+          throw error
+        }
+        return { data: { reply: '修复后给出的结论' }, modelUsed: 'test-model' }
+      }) as unknown as typeof runStructuredCli
+    })
+    const { result } = await runner.run({ projectId, text: '分析一下', binding: BINDING })
+
+    expect(result.error).toBeUndefined()
+    expect(result.complete).toBe(true)
+    expect(result.reply).toBe('修复后给出的结论')
+    expect(calls).toBe(2)
+    // 修复提示带不合格字段与上一次的原文
+    expect(prompts[1]).toContain('你上一次的回复程序读不了')
+    expect(prompts[1]).toContain('reply')
+    expect(prompts[1]).toContain(rawOutput)
+    // 两次调用各自过了费用门禁：两次放行、两次记账
+    const allowed = store
+      .listAuditLogs(projectId, 100)
+      .filter((log) => log.action === 'cost.manager_call_allowed')
+    expect(allowed).toHaveLength(2)
+    const recorded = store
+      .listAuditLogs(projectId, 100)
+      .filter((log) => log.action === 'cost.manager_call_result')
+    expect(recorded).toHaveLength(2)
+  })
+
+  it('修复也救不回来时带两轮不合格项报错，两笔调用都已记账', async () => {
+    const { store, projectId } = setup()
+    let calls = 0
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: (async (request: { prompt: string }) => {
+        void request.prompt
+        calls += 1
+        const error = new z.ZodError([{
+          code: 'invalid_type',
+          expected: 'object',
+          received: 'number',
+          path: [],
+          message: 'Expected object, received number'
+        }])
+        Object.assign(error, { rawOutput: `bad-output-${calls}` })
+        throw error
+      }) as unknown as typeof runStructuredCli
+    })
+    const { result } = await runner.run({ projectId, text: '分析一下', binding: BINDING })
+
+    expect(result.error).toBeDefined()
+    expect(calls).toBe(2)
+    const allowed = store
+      .listAuditLogs(projectId, 100)
+      .filter((log) => log.action === 'cost.manager_call_allowed')
+    expect(allowed).toHaveLength(2)
   })
 })
 

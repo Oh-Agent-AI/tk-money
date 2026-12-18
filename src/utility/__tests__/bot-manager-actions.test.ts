@@ -18,10 +18,11 @@ import {
 import type { ManagerAuthorizationDecision } from '../bot/manager-policy'
 import { genericDocumentExecution } from '../../shared/execution'
 
-// ==================== 管理动作契约、宿主校验与回执（SPEC V1.1 §7.2） ====================
+// ==================== 管理动作契约、宿主校验与回执（SPEC V1.1 §7.2 / SPEC 第 5 节） ====================
 //
-// 覆盖：Zod 解析与未知 kind 整条拒绝、projectId 宿主绑定、targetRef 归属、
-// expectedVersion 冲突、actionId 幂等（duplicate）、依赖未完成、授权回执与 executor 分发。
+// 覆盖：Zod 解析与结构化错误、动作提案逐个解析（不合格只拒绝它自己，spec 5.1）、
+// projectId 宿主绑定、targetRef 归属、expectedVersion 冲突、actionId 幂等（duplicate）、
+// 依赖未完成、授权回执与 executor 分发。
 
 const HOST_PROJECT = 'project-host'
 
@@ -113,15 +114,50 @@ describe('Zod Schema 解析与结构化错误', () => {
       expect(proposalResult.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
     }
 
-    // 回合里只要有一条动作未知 kind，整条回合拒绝
+    // 回合里的动作逐个解析：未知 kind 只拒绝它自己（spec 5.1），不再整条拒绝
     const turnResult = parseManagerTurn({
       reply: '尝试发布',
       actions: [dispatchProposal('ok-1'), { ...dispatchProposal('bad-1'), action: unknownAction }]
     })
-    expect(turnResult.ok).toBe(false)
-    if (!turnResult.ok) {
-      expect(turnResult.code).toBe(MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN)
-      expect(turnResult.reason).toContain('整条拒绝')
+    expect(turnResult.ok).toBe(true)
+    if (turnResult.ok) {
+      expect(turnResult.value.actions?.map((proposal) => proposal.actionId)).toEqual(['ok-1'])
+      expect(turnResult.rejectedActions).toHaveLength(1)
+      expect(turnResult.rejectedActions[0]).toMatchObject({
+        index: 1,
+        actionId: 'bad-1',
+        code: MANAGER_ERROR_CODES.ACTION_KIND_UNKNOWN
+      })
+      expect(turnResult.rejectedActions[0].reason).toContain('publish_externally')
+    }
+  })
+
+  it('reply 可缺省（spec 5.1）；动作参数保持严格，多余键只拒绝那一个动作', () => {
+    const omitted = parseManagerTurn({ actions: [dispatchProposal()] })
+    expect(omitted.ok).toBe(true)
+    if (omitted.ok) {
+      expect(omitted.value.reply).toBeNull()
+      expect(omitted.value.actions).toHaveLength(1)
+      expect(omitted.rejectedActions).toHaveLength(0)
+    }
+
+    const extraKey = parseManagerTurn({
+      actions: [
+        dispatchProposal('ok-1'),
+        {
+          ...dispatchProposal('bad-1'),
+          action: { kind: 'dispatch_task', payload: { taskId: 'task-1' }, surprise: true }
+        }
+      ]
+    })
+    expect(extraKey.ok).toBe(true)
+    if (extraKey.ok) {
+      expect(extraKey.value.actions?.map((proposal) => proposal.actionId)).toEqual(['ok-1'])
+      expect(extraKey.rejectedActions[0]).toMatchObject({
+        actionId: 'bad-1',
+        code: MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
+      })
+      expect(extraKey.rejectedActions[0].reason).toContain('surprise')
     }
   })
 

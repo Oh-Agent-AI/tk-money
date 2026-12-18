@@ -276,15 +276,17 @@ export const ManagerActionProposalSchema: z.ZodType<ManagerActionProposal> = z.o
 })
 
 /**
- * 模型原始回合输出：claims 先按 unknown[] 接收，再逐条校验成 ManagerNumberClaim。
+ * 模型原始回合输出：claims 先按 unknown[] 接收，再逐条校验成 ManagerNumberClaim；
+ * actions 同样在信封层只按数组接收，逐个解析成 ManagerActionProposal（spec 5.1）。
  *
  * 真实 Runtime 会把数字写成 "1200 元" 之类的描述字符串；这类单条数字声明应被逐条拒绝并
  * 标注，不能因为 claims[0].value 不是 number 就把整条回复（包括合法的 reply/actions）丢掉。
- * 动作与回复结构仍然严格校验。
+ * 一个动作参数不合格也只拒绝它自己，不再让整回合解析失败（spec 5.1 / 5.3）。
+ * reply 改为可缺省：没有结论的回合可以不写这个键（spec 5.1）。动作参数本身仍 .strict()。
  */
 export interface ManagerTurnWire {
-  reply: string | null
-  actions?: ManagerActionProposal[]
+  reply?: string | null
+  actions?: unknown[]
   reads?: ManagerReadCall[]
   questions?: string[]
   claims?: unknown[]
@@ -299,8 +301,8 @@ export const ManagerReadCallSchema: z.ZodType<ManagerReadCall> = z
   .strict()
 
 export const ManagerTurnWireSchema: z.ZodType<ManagerTurnWire> = z.object({
-  reply: z.string().nullable(),
-  actions: z.array(ManagerActionProposalSchema).optional(),
+  reply: z.string().nullish(),
+  actions: z.array(z.unknown()).optional(),
   reads: z.array(ManagerReadCallSchema).optional(),
   questions: z.array(z.string()).optional(),
   claims: z.array(z.unknown()).optional()
@@ -419,17 +421,25 @@ export function parseManagerActionProposal(input: unknown): ManagerParseResult<M
   return { ok: true, value: parsed.data }
 }
 
-/** 校验一次管理回合输出；任意动作未知 kind 时整条回合拒绝 */
-export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn> {
-  if (isRecord(input) && Array.isArray(input.actions)) {
-    for (const proposal of input.actions) {
-      if (!isRecord(proposal)) continue
-      const action = proposal.action
-      if (isRecord(action) && isUnknownActionKind(action.kind)) {
-        return unknownKindFailure(action.kind)
-      }
-    }
-  }
+/** 信封层被单独拒绝的动作提案（spec 5.1：一个不合格只拒绝它自己） */
+export interface ManagerRejectedActionProposal {
+  /** actions 数组里的位置，便于模型与回执对上是哪一个 */
+  index: number
+  /** 原始提案里能读到的 actionId；读不到时用序号占位，保证回执仍有稳定标识 */
+  actionId: string
+  code: ManagerErrorCode
+  reason: string
+}
+
+export type ManagerTurnParseResult =
+  | { ok: true; value: ManagerTurn; rejectedActions: ManagerRejectedActionProposal[] }
+  | { ok: false; code: ManagerErrorCode; reason: string }
+
+/**
+ * 校验一次管理回合输出。顶层信封照旧整份校验（读不了才算整次调用失败，走 5.3 的修复）；
+ * actions 逐个解析：合格的往下走，不合格的只拒绝它自己，拒绝原因进回执与下一轮历史。
+ */
+export function parseManagerTurn(input: unknown): ManagerTurnParseResult {
   const parsed = ManagerTurnWireSchema.safeParse(input)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
@@ -448,12 +458,29 @@ export function parseManagerTurn(input: unknown): ManagerParseResult<ManagerTurn
     }
   }
   const wire = parsed.data
+  const rejectedActions: ManagerRejectedActionProposal[] = []
+  const acceptedActions: ManagerActionProposal[] = []
+  const rawActions = Array.isArray(wire.actions) ? wire.actions : []
+  rawActions.forEach((proposal, index) => {
+    const parsedProposal = parseManagerActionProposal(proposal)
+    if (parsedProposal.ok) {
+      acceptedActions.push(parsedProposal.value)
+      return
+    }
+    rejectedActions.push({
+      index,
+      actionId: actionIdOfRaw(proposal) || `#${index + 1}`,
+      code: parsedProposal.code,
+      reason: parsedProposal.reason
+    })
+  })
   const claims = wire.claims === undefined ? undefined : wire.claims.map(normalizeRawNumberClaim)
   return {
     ok: true,
+    rejectedActions,
     value: {
-      reply: wire.reply,
-      ...(wire.actions !== undefined ? { actions: wire.actions } : {}),
+      reply: wire.reply ?? null,
+      ...(acceptedActions.length > 0 ? { actions: acceptedActions } : {}),
       ...(wire.reads !== undefined ? { reads: wire.reads } : {}),
       ...(wire.questions !== undefined ? { questions: wire.questions } : {}),
       ...(claims !== undefined ? { claims } : {})

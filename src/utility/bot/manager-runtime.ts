@@ -42,9 +42,20 @@ import {
 import { ManagerTurnWireSchema } from './manager-actions'
 import { executeManagerReadCall } from './manager-read-tools'
 import {
+  appendStructuredTurnLogLine,
+  buildRepairPrompt,
+  collectRepairIssues,
+  errorRawOutput,
+  isFormatRepairableError,
+  structuredTurnLogLine,
+  StructuredFormatError
+} from './structured-repair'
+import {
   authorizeManagerModelCall,
   cliFailureWasNotCharged,
-  recordManagerModelCallResult
+  recordManagerModelCallResult,
+  type ManagerCallCost,
+  type ManagerCallSpend
 } from './manager-cost-gate'
 import {
   buildManagerAuthorizationContext,
@@ -91,10 +102,12 @@ export interface ManagerRuntimeOptions {
 
 const MANAGER_TIMEOUT_MS = 60_000
 
-const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
+/** 一次管理回合的输出结构（spec 5.2：与 ManagerTurnWireSchema 同源，同源校验测试见 structured-repair.test.ts）；
+ * reply 可缺省（spec 5.1），动作在宿主侧逐个解析，信封层只约束数组与只读工具的取值 */
+export const MANAGER_TURN_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['reply'],
+  required: [],
   properties: {
     reply: { type: ['string', 'null'] },
     actions: { type: 'array', items: { type: 'object' } },
@@ -145,7 +158,8 @@ const PLATFORM_RULES = [
 
 const OUTPUT_CONTRACT = [
   '【输出约定】只返回一个 JSON 对象，不要输出任何其他内容：',
-  '{ "reply": string | null, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
+  '{ "reply"?: string, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
+  '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory',
@@ -417,53 +431,150 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
 
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
-        // 费用门禁（INT-16）：对外部运行时的调用先核验项目的费用授权并记账，再调用
-        const { maxCostUsd } = options.budget ?? DEFAULT_MANAGER_TURN_BUDGET
-        const spend = authorizeManagerModelCall(options.store, {
-          projectId: input.projectId,
-          runtimeId,
-          turnId: input.turnId ?? `turn_${callId}`,
-          iteration: call.iteration,
-          ...(maxCostUsd > 0 ? {
-            remainingTurnCostUsd: maxCostUsd - (call.budgetState.costUsd ?? 0) - (call.budgetState.reservedCostUsd ?? 0)
-          } : {})
-        })
-        try {
-          const cliRes = await cliRunner({
+        const runLogPath = join(workDir, 'run.log')
+        // 一次带费用门禁的结构化调用（INT-16）：先核验项目的费用授权并记账，再调用。
+        // gateTurnId 决定操作键：格式修复那一次用独立的键（…_repair），不与第一次复用预占。
+        let failedCallCost: ManagerCallCost | null = null
+        const callOnce = async (
+          callPrompt: string,
+          gateTurnId: string,
+          callWorkDir: string,
+          logPath: string
+        ) => {
+          const { maxCostUsd } = options.budget ?? DEFAULT_MANAGER_TURN_BUDGET
+          const spend = authorizeManagerModelCall(options.store, {
+            projectId: input.projectId,
             runtimeId,
-            prompt,
-            jsonSchema: MANAGER_TURN_JSON_SCHEMA,
-            zodSchema: ManagerTurnWireSchema,
-            workDir,
-            modelOverride: input.binding.modelOverride,
-            logPath: join(workDir, 'run.log'),
-            timeoutMs
+            turnId: gateTurnId,
+            iteration: call.iteration,
+            ...(maxCostUsd > 0 ? {
+              remainingTurnCostUsd: maxCostUsd - (call.budgetState.costUsd ?? 0) - (call.budgetState.reservedCostUsd ?? 0)
+            } : {})
           })
-          const cost = recordManagerModelCallResult(options.store, spend, {
-            outcome: 'returned',
-            modelUsed: cliRes.modelUsed
-          })
-          // 费用未知：不得按 0 处理
-          return {
-            output: cliRes.data,
-            costUsd: cost.costUsd,
-            reservedCostUsd: cost.reservedCostUsd,
-            // AA-05：外部请求 ID 进持久检查点；续跑前先凭它查回执，发现未知就停。
-            externalRequest: {
-              requestId: spend.operationKey,
-              provider: runtimeId,
-              status: cost.reservedCostUsd > 0 || cost.costUsd === null ? 'unknown' : 'settled',
-              reservedUsd: cost.reservedCostUsd,
-              amountUsd: cost.costUsd,
-              receiptRef: null
+          try {
+            const cliRes = await cliRunner({
+              runtimeId,
+              prompt: callPrompt,
+              jsonSchema: MANAGER_TURN_JSON_SCHEMA,
+              zodSchema: ManagerTurnWireSchema,
+              workDir: callWorkDir,
+              modelOverride: input.binding.modelOverride,
+              logPath,
+              timeoutMs
+            })
+            const cost = recordManagerModelCallResult(options.store, spend, {
+              outcome: 'returned',
+              modelUsed: cliRes.modelUsed
+            })
+            return { cliRes, cost, spend }
+          } catch (err) {
+            failedCallCost = recordManagerModelCallResult(options.store, spend, {
+              outcome: cliFailureWasNotCharged(err) ? 'not_charged' : 'unknown',
+              error: err instanceof Error ? err.message : String(err)
+            })
+            throw err
+          }
+        }
+
+        const gateTurnId = input.turnId ?? `turn_${callId}`
+        // spec 5.5：本回合的模型调用在它的 run.log 里记一行（一次性调用路径）
+        const logTurn = (
+          extracted: boolean,
+          issuePaths: string[],
+          repaired: boolean,
+          outcome: 'ok' | 'failed'
+        ): void => {
+          appendStructuredTurnLogLine(
+            runLogPath,
+            structuredTurnLogLine({
+              phase: 'manager_turn',
+              extracted,
+              issuePaths,
+              repaired,
+              result: outcome
+            })
+          )
+        }
+
+        let callOutcome: {
+          cliRes: { data: unknown; modelUsed: string | null }
+          cost: ManagerCallCost
+          spend: ManagerCallSpend
+        }
+        try {
+          const first = await callOnce(prompt, gateTurnId, workDir, runLogPath)
+          logTurn(true, [], false, 'ok')
+          callOutcome = first
+        } catch (err) {
+          if (!isFormatRepairableError(err)) {
+            // 超时、中止、CLI 未安装、进程报错退出：不修复，照旧立刻抛出（spec 5.3 边界）
+            logTurn(false, collectRepairIssues(err).map((issue) => issue.path), false, 'failed')
+            throw err
+          }
+          // spec 5.3：模型输出整体读不了（取不出 JSON / 顶层结构不对）时，带着不合格项
+          // 与原输出再调一次，只改一次；这一次调用同样先过费用门禁并记账
+          const issues = collectRepairIssues(err)
+          const repairDir = join(workDir, 'repair')
+          const repairPrompt = buildRepairPrompt(prompt, issues, errorRawOutput(err) ?? '')
+          let second
+          try {
+            second = await callOnce(
+              repairPrompt,
+              `${gateTurnId}_repair`,
+              repairDir,
+              join(repairDir, 'run.log')
+            )
+          } catch (err2) {
+            logTurn(
+              false,
+              [...issues, ...collectRepairIssues(err2)].map((issue) => issue.path),
+              true,
+              'failed'
+            )
+            if (isFormatRepairableError(err2)) {
+              throw new StructuredFormatError({
+                latestIssues: collectRepairIssues(err2),
+                earlierIssues: issues,
+                rawOutput: errorRawOutput(err2) ?? ''
+              })
+            }
+            throw err2
+          }
+          logTurn(false, issues.map((issue) => issue.path), true, 'ok')
+          // failedCallCost 在 callOnce 的 catch 里赋值，控制流分析看不到：显式放宽类型
+          const costAfterFailure = failedCallCost as ManagerCallCost | null
+          callOutcome = {
+            cliRes: second.cliRes,
+            spend: second.spend,
+            cost: {
+              // 费用未知不得按 0 处理：两笔里有未知就保持未知
+              costUsd:
+                !costAfterFailure ||
+                costAfterFailure.costUsd === null ||
+                second.cost.costUsd === null
+                  ? null
+                  : costAfterFailure.costUsd + second.cost.costUsd,
+              reservedCostUsd:
+                (costAfterFailure?.reservedCostUsd ?? 0) + second.cost.reservedCostUsd
             }
           }
-        } catch (err) {
-          recordManagerModelCallResult(options.store, spend, {
-            outcome: cliFailureWasNotCharged(err) ? 'not_charged' : 'unknown',
-            error: err instanceof Error ? err.message : String(err)
-          })
-          throw err
+        }
+
+        const { cliRes, cost, spend } = callOutcome
+        // 费用未知：不得按 0 处理
+        return {
+          output: cliRes.data,
+          costUsd: cost.costUsd,
+          reservedCostUsd: cost.reservedCostUsd,
+          // AA-05：外部请求 ID 进持久检查点；续跑前先凭它查回执，发现未知就停。
+          externalRequest: {
+            requestId: spend.operationKey,
+            provider: runtimeId,
+            status: cost.reservedCostUsd > 0 || cost.costUsd === null ? 'unknown' : 'settled',
+            reservedUsd: cost.reservedCostUsd,
+            amountUsd: cost.costUsd,
+            receiptRef: null
+          }
         }
       }
 

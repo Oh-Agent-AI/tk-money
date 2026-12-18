@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { BotMessage, PlanPreview, RuntimeBinding, SkillMeta } from '../../shared/contracts'
 import {
@@ -19,6 +19,7 @@ import {
   buildPlanFailureMessage,
   describeCliFailure,
   interpretWithRuntime,
+  REPAIRING_FORMAT_TEXT,
   runtimeDisplayName,
   summarizeCliFailure,
   type ConversationInterpreter
@@ -33,7 +34,7 @@ import { previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
-import type { runStructuredCli } from '../runtime/cli-runner'
+import { StructuredCliJsonError, type runStructuredCli } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 
 const MOCK_SKILLS: SkillMeta[] = [
@@ -530,6 +531,178 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
     } finally {
       store.close()
     }
+  })
+})
+
+describe('interpretWithRuntime 一次性调用路径的格式修复（spec 5.3 / 5.4）', () => {
+  function bindingFor(): RuntimeBinding {
+    return {
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex',
+      modelOverride: null,
+      mediaRuntimeId: null,
+      enableAiMediaGen: false,
+      scope: 'project',
+      updatedAt: new Date().toISOString()
+    }
+  }
+
+  const replyIssue: z.ZodIssue = {
+    code: 'invalid_type',
+    expected: 'string',
+    received: 'number',
+    path: ['reply'],
+    message: 'Expected string, received number'
+  }
+  const intentIssue: z.ZodIssue = {
+    code: 'invalid_enum_value',
+    options: ['chat', 'goal', 'status_question', 'control'],
+    received: 'bogus',
+    path: ['intent'],
+    message: "Invalid enum value. Expected 'chat' | 'goal' | 'status_question' | 'control', received 'bogus'"
+  }
+
+  it('第一次不合格 → 带着不合格项与原输出再调一次 → 第二次合格，结果带修复标记', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const onRepairStart = vi.fn()
+      const prompts: string[] = []
+      const logPaths: string[] = []
+      const workDirs: string[] = []
+      let calls = 0
+      const fake: typeof runStructuredCli = async (req) => {
+        prompts.push(req.prompt)
+        logPaths.push(req.logPath)
+        workDirs.push(req.workDir)
+        calls += 1
+        if (calls === 1) {
+          const err = new z.ZodError([replyIssue])
+          Object.assign(err, { rawOutput: '{"intent":"chat","reply":42}' })
+          throw err
+        }
+        return {
+          data: req.zodSchema.parse({ intent: 'chat', reply: '修复后的回复' }),
+          rawOutput: '{"intent":"chat","reply":"修复后的回复"}',
+          modelUsed: null,
+          durationMs: 1
+        }
+      }
+      const result = await interpretWithRuntime(store, projectId, bindingFor(), '你好', {
+        dataDir: tempDir,
+        cliRunnerOverride: fake,
+        onRepairStart
+      })
+      expect(result.intent).toBe('chat')
+      expect(result.reply).toBe('修复后的回复')
+      expect(result.repair).toMatchObject({ attempts: 2 })
+      expect(result.repair?.issues[0]).toMatchObject({ path: 'reply' })
+      expect(calls).toBe(2)
+      expect(onRepairStart).toHaveBeenCalledTimes(1)
+      // 修复提示 = 原提示词 + 不合格字段与原因 + 上一次的原文 + 只返回修正后的 JSON
+      expect(prompts[1].startsWith(prompts[0])).toBe(true)
+      expect(prompts[1]).toContain('你上一次的回复程序读不了')
+      expect(prompts[1]).toContain('reply')
+      expect(prompts[1]).toContain('{"intent":"chat","reply":42}')
+      expect(prompts[1]).toContain('只返回修正后的 JSON')
+      // 工作目录 join(workDir, 'repair')，日志另起一个文件
+      expect(workDirs[1]).toBe(join(workDirs[0], 'repair'))
+      expect(logPaths[1]).not.toBe(logPaths[0])
+      expect(logPaths[1]).toContain('repair')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('两次都不合格才报错：错误带字段与修复标记，文案含字段名和「让它改了一次仍不对」', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      let calls = 0
+      const fake: typeof runStructuredCli = async (req) => {
+        req.prompt.length // 保持与真实调用同样的入参形状
+        calls += 1
+        const err = new z.ZodError([calls === 1 ? replyIssue : intentIssue])
+        Object.assign(err, { rawOutput: calls === 1 ? '{"intent":"chat","reply":42}' : '{"intent":"bogus"}' })
+        throw err
+      }
+      const err = await interpretWithRuntime(store, projectId, bindingFor(), '你好', {
+        dataDir: tempDir,
+        cliRunnerOverride: fake
+      }).catch((caught: unknown) => caught)
+      expect(err).toBeInstanceOf(Error)
+      const failure = err as Error & { repairedOnce?: boolean }
+      expect(failure.repairedOnce).toBe(true)
+      expect(describeCliFailure(failure)).toBe(
+        '返回的内容里 intent 一项不合格，让它改了一次仍不对'
+      )
+      expect(calls).toBe(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('要闲聊却没有回复也会修一次：第二次给出回复，修复记录定位到 reply', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      const prompts: string[] = []
+      let calls = 0
+      const fake: typeof runStructuredCli = async (req) => {
+        prompts.push(req.prompt)
+        calls += 1
+        const good = calls === 1 ? { intent: 'chat' } : { intent: 'chat', reply: '补上的回复' }
+        return {
+          data: req.zodSchema.parse(good),
+          rawOutput: JSON.stringify(good),
+          modelUsed: null,
+          durationMs: 1
+        }
+      }
+      const result = await interpretWithRuntime(store, projectId, bindingFor(), '你好', {
+        dataDir: tempDir,
+        cliRunnerOverride: fake
+      })
+      expect(result.reply).toBe('补上的回复')
+      expect(result.repair).toMatchObject({ attempts: 2 })
+      expect(result.repair?.issues[0]).toMatchObject({ path: 'reply' })
+      expect(calls).toBe(2)
+      expect(prompts[1]).toContain('reply')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('超时不触发修复：只有一次调用', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      let calls = 0
+      const failing: typeof runStructuredCli = async () => {
+        calls += 1
+        throw new Error('CLI runtime "cli_codex" timed out after 45000ms')
+      }
+      await expect(
+        interpretWithRuntime(store, projectId, bindingFor(), '你好', {
+          dataDir: tempDir,
+          cliRunnerOverride: failing
+        })
+      ).rejects.toThrow('timed out')
+      expect(calls).toBe(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('失败文案说出第一处不合格的字段；取不出 JSON 说不是 JSON；界面状态文案只留常量', () => {
+    expect(
+      describeCliFailure(new z.ZodError([{ ...replyIssue, path: ['goalText'] }]))
+    ).toBe('返回的内容里 goalText 一项不合格')
+    expect(describeCliFailure(new z.ZodError([]))).toBe('返回的内容不符合约定格式')
+    expect(describeCliFailure(new StructuredCliJsonError('Failed to extract valid JSON'))).toBe(
+      '返回的内容不是 JSON'
+    )
+    expect(REPAIRING_FORMAT_TEXT).toBe('正在让 Agent 修正格式')
   })
 })
 

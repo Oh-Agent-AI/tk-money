@@ -8,16 +8,32 @@ import type { AdeStore } from '../db/store'
 import {
   DEFAULT_TIMEOUT_MS,
   runStructuredCli,
-  type BrainCliRuntimeId
+  StructuredCliJsonError,
+  type BrainCliRuntimeId,
+  type StructuredCliResult
 } from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText } from './context'
 import { runBotTurn, type BotTurnSessionPort } from './turn'
+import {
+  appendStructuredTurnLogLine,
+  attachRepairTrail,
+  buildRepairPrompt,
+  collectRepairIssues,
+  errorRawOutput,
+  formatFailureText,
+  isFormatRepairableError,
+  structuredTurnLogLine,
+  StructuredFormatError,
+  wasRepaired,
+  type RepairIssue
+} from './structured-repair'
 
 // ==================== 主 Agent 驱动的对话理解（spec §6.1 / §6.5 / §6.6） ====================
 //
 // Bot 的消息只由主 Agent 理解：每回合把上下文、平台规则和 Bot 的工作方式说明拼成提示词，
 // 做一次结构化调用。调用失败（超时、报错、非合法输出）由调用方如实告诉 CEO，
-// 不改用别的方式处理这一条，也不重试。
+// 不改用别的方式处理这一条；唯一例外是 spec 5.3 的格式修复——输出读不了时让同一个
+// Agent 在同一条会话里只改一次格式，仍不合格才报错。
 
 /** 模型能表达的全部意图 */
 export type BotIntent = 'goal' | 'status_question' | 'chat' | 'control'
@@ -100,11 +116,23 @@ export function summarizeCliFailure(raw: string): string {
   return text.length > 120 ? `${text.slice(0, 120)}…` : text
 }
 
-/** 失败原因短语：超时、未安装、格式不对写成固定文案，其余挑出最像原因的一句 */
+/** 修复进行中的界面文案（spec 5.3）：只留常量接口，渲染层接线由负责人做 */
+export const REPAIRING_FORMAT_TEXT = '正在让 Agent 修正格式'
+
+/**
+ * 失败原因短语：超时、未安装写成固定文案；格式失败说出第一处不合格的字段
+ * （spec 5.4），完整的字段清单只进日志，不进界面文案。
+ */
 export function describeCliFailure(err: unknown, timeoutMs = CONVERSATION_TIMEOUT_MS): string {
-  // zod 的报错是一大段 JSON，给 CEO 看不如一句人话
+  // 修复过一次仍不合格：错误上已带两轮 issues 与修复标记
+  if (err instanceof StructuredFormatError) {
+    return err.userText
+  }
   if (err instanceof z.ZodError) {
-    return '返回的内容不符合约定格式'
+    return formatFailureText(collectRepairIssues(err), wasRepaired(err))
+  }
+  if (err instanceof StructuredCliJsonError) {
+    return `返回的内容不是 JSON${wasRepaired(err) ? '，让它改了一次仍不对' : ''}`
   }
   const raw = err instanceof Error ? err.message : String(err)
   if (/timed out|aborted/i.test(raw)) {
@@ -114,7 +142,8 @@ export function describeCliFailure(err: unknown, timeoutMs = CONVERSATION_TIMEOU
     return '本机找不到这个 Agent，可能没有安装'
   }
   const reason = summarizeCliFailure(raw).replace(/[.。!！]+$/, '')
-  return reason ? `出错：${reason}` : '出错'
+  const repairedNote = wasRepaired(err) ? '，让它改了一次仍不对' : ''
+  return reason ? `出错：${reason}${repairedNote}` : '出错'
 }
 
 /** 没有可用的主 Agent 时 Bot 的唯一回复：说清缺什么、去哪里选 */
@@ -150,22 +179,28 @@ export interface InterpretResult {
   /** 只有 control 意图才有值，且只接受 pause / resume */
   control: BotControlCommand | null
   modelUsed: string | null
+  /** 这次结果是一次格式修复之后才拿到的（spec 5.3）；一次通过时没有这个字段 */
+  repair?: { attempts: 2; issues: RepairIssue[] }
 }
 
-// 三个可空字段用 nullish（键可以缺失，缺失等同 null）：真实模型会省略「本轮用不上」的字段，
-// 实测（2026-12-18，DSH 账号路由）第一条闲聊只回 {intent, reply}，不给 goalText / control；
-// nullable 只容许值为 null，键缺失仍是 Required，会把合规回复错杀成「不符合约定格式」。
-const ConversationCliSchema = z.object({
+// 键都可以缺失（nullish，缺失等同 null），required 只收必需的 intent（spec 5.1）：
+// 真实模型会省略「本轮用不上」的字段，实测（2026-12-18，DSH 账号路由）第一条闲聊
+// 只回 {intent, reply}，不给 goalText / control；nullable 只容许值为 null，键缺失
+// 仍是 Required，会把合规回复错杀成「不符合约定格式」。
+// 闲聊必须有回复、暂停必须说明是哪一个，仍由 assertUsableInterpretation 按意图判断。
+// 导出供同源校验测试使用（spec 5.2：与 CONVERSATION_JSON_SCHEMA 是同一份契约的两个出口）。
+export const ConversationCliSchema = z.object({
   intent: z.enum(['chat', 'goal', 'status_question', 'control']),
   reply: z.string().nullish(),
   goalText: z.string().nullish(),
   control: z.enum(['pause', 'resume']).nullish()
 })
 
-const CONVERSATION_JSON_SCHEMA: Record<string, unknown> = {
+/** 解释回合的输出结构（spec 5.2：与 ConversationCliSchema 同源，同源校验测试见 structured-repair.test.ts） */
+export const CONVERSATION_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['intent', 'reply', 'goalText', 'control'],
+  required: ['intent'],
   properties: {
     intent: { type: 'string', enum: ['chat', 'goal', 'status_question', 'control'] },
     reply: { type: ['string', 'null'] },
@@ -210,6 +245,7 @@ export function buildConversationPrompt(
   "goalText": string | null,
   "control": "pause" | "resume" | null
 }
+- intent 必须有；reply、goalText、control 本轮用不上时可以不写这个键。
 - 项目事实以本回合的上下文为准，之前回合里出现过的数字可能已经变了。
 - 打招呼、闲聊、问你怎么用 → intent 填 "chat"，reply 用「${botName}」的身份简短回应（不超过 500 字）。
 - CEO 在下达新目标 → intent 填 "goal"，把目标整理成一句可执行的描述放进 goalText，reply 留空。
@@ -226,6 +262,86 @@ export interface InterpretConversationOptions {
   timeoutMs?: number
   /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
   sessions?: BotTurnSessionPort
+  /** 修复调用之前调一次（spec 5.3：界面上显示「正在让 Agent 修正格式」；渲染层接线由负责人做） */
+  onRepairStart?: () => void
+}
+
+type ParsedConversation = z.infer<typeof ConversationCliSchema>
+
+/** 从模型的原始输出拼出 InterpretResult；goalText 缺失时退回 CEO 原话 */
+function buildInterpretation(
+  parsed: ParsedConversation,
+  text: string,
+  modelUsed: string | null
+): InterpretResult {
+  return {
+    intent: parsed.intent,
+    // 只有 chat 使用模型写的 reply；status_question 仍出确定性报告
+    reply: parsed.intent === 'chat' ? clampReply(parsed.reply ?? null) : null,
+    // goal 用整理后的目标描述，没有就退回 CEO 原话
+    goalText:
+      parsed.intent === 'goal' ? (parsed.goalText?.trim() || text.trim()) : null,
+    control: parsed.intent === 'control' ? (parsed.control ?? null) : null,
+    modelUsed
+  }
+}
+
+/**
+ * assertUsableInterpretation 的两条失败定位到缺失的字段（spec 5.3：要暂停却没说哪个、
+ * 要闲聊却没有回复，也算「程序读不了」，纳入同一次格式修复）。
+ */
+function interpretationIssue(err: unknown): RepairIssue | null {
+  const message = err instanceof Error ? err.message : String(err)
+  if (message.includes('没有说明是暂停还是继续')) return { path: 'control', message }
+  if (message.includes('没有返回回复内容')) return { path: 'reply', message }
+  return null
+}
+
+function interpretationRepairIssues(err: unknown): RepairIssue[] {
+  const assertIssue = interpretationIssue(err)
+  return assertIssue
+    ? [...collectRepairIssues(err), assertIssue]
+    : collectRepairIssues(err)
+}
+
+function isRepairableInterpretationError(err: unknown): boolean {
+  return isFormatRepairableError(err) || interpretationIssue(err) !== null
+}
+
+/** 把可用性失败定位到的字段挂到错误上（runBotTurn 的 checkUsable 分支读 repairPath）；不可扩展的错误原样返回 */
+function withRepairPath(err: unknown, path: string | undefined): unknown {
+  if (!path || err === null || typeof err !== 'object') return err
+  try {
+    Object.defineProperty(err, 'repairPath', {
+      value: path,
+      enumerable: true,
+      configurable: true,
+      writable: true
+    })
+  } catch {
+    // 不可扩展的错误对象保持原样
+  }
+  return err
+}
+
+/** 修复过一次仍不合格的收尾：格式错误带两轮 issues，可用性错误原样带修复痕迹 */
+function finalInterpretationFailure(
+  err: unknown,
+  earlierIssues: RepairIssue[],
+  rawOutput: string
+): Error {
+  if (isFormatRepairableError(err)) {
+    return new StructuredFormatError({
+      latestIssues: collectRepairIssues(err),
+      earlierIssues,
+      rawOutput
+    })
+  }
+  return attachRepairTrail(
+    err instanceof Error ? err : new Error(String(err)),
+    rawOutput,
+    [...earlierIssues, ...interpretationRepairIssues(err)]
+  )
 }
 
 /** 用主 Agent 做一次结构化对话理解；没有给出可用结果时抛出，由调用方如实告诉 CEO */
@@ -239,6 +355,7 @@ export async function interpretWithRuntime(
   if (!isBrainCliRuntime(binding.runtimeId)) {
     throw new Error(`运行时 ${binding.runtimeId} 不是外部推理 CLI，无需模型理解`)
   }
+  const runtimeId = binding.runtimeId
 
   const effectiveDataDir = options?.dataDir ?? store.dataDir ?? join(tmpdir(), 'tk-money-bot')
   const callId = `bot_conv_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
@@ -258,59 +375,137 @@ export async function interpretWithRuntime(
     )
   }
 
+  // 一次性路径的一次调用：提取、校验并断言可用性；三条失败都在可修复范围里（spec 5.3）
+  const interpretOnce = async (
+    promptForCall: string,
+    callWorkDir: string,
+    callLogPath: string
+  ): Promise<{ result: InterpretResult; raw: StructuredCliResult<ParsedConversation> }> => {
+    const res = await cliRunner({
+      runtimeId,
+      prompt: promptForCall,
+      jsonSchema: CONVERSATION_JSON_SCHEMA,
+      zodSchema: ConversationCliSchema,
+      workDir: callWorkDir,
+      modelOverride: binding.modelOverride,
+      logPath: callLogPath,
+      timeoutMs
+    })
+    const result = buildInterpretation(res.data, text, res.modelUsed ?? binding.modelOverride ?? null)
+    try {
+      assertUsableInterpretation(result)
+    } catch (err) {
+      // 留痕（不标已修复）：原始输出与字段级问题挂上错误，供修复提示引用
+      throw attachRepairTrail(
+        err instanceof Error ? err : new Error(String(err)),
+        res.rawOutput,
+        interpretationRepairIssues(err),
+        { repairedOnce: false }
+      )
+    }
+    return { result, raw: res }
+  }
+
+  // 一次性路径按 spec 5.5 记一行：提取是否成功、不合格的字段路径、有没有修复、结果
+  const logOneShotTurn = (
+    extracted: boolean,
+    issuePaths: string[],
+    repaired: boolean,
+    outcome: 'ok' | 'failed'
+  ): void => {
+    appendStructuredTurnLogLine(
+      logPath,
+      structuredTurnLogLine({ phase: 'interpret', extracted, issuePaths, repaired, result: outcome })
+    )
+  }
+
   // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
-  // 其余情况照旧 runStructuredCli，现有测试和没有会话驱动的运行时行为不变
-  const cliRes =
+  // 其余情况照旧 runStructuredCli，现有测试和没有会话驱动的运行时行为不变。
+  // 两条路径都打开 spec 5.3 的一次格式修复：会话回合在同一条会话里改，一次性调用另起 repair 目录
+  let result: InterpretResult
+  if (
     options?.sessions != null &&
     !options.cliRunnerOverride &&
     isSessionDriverRuntime(binding.runtimeId)
-      ? await runBotTurn({
-          store,
-          sessions: options.sessions,
-          projectId,
-          binding,
-          // 先开会话、判出是不是第一回合，再按 5.1 装配：第一回合带摘录和项目记忆，
-          // 之后的回合不带最近对话（原生会话里已有）
-          buildPrompt: (isFirstTurn) => {
-            const ctx = buildConversationContext(store, projectId, {
-              recent: isFirstTurn ? 'excerpt' : 'none'
-            })
-            return buildConversationPrompt(
-              renderContextAsText(ctx),
-              ctx.profile.name,
-              ctx.profile.instructions,
-              text
-            )
-          },
-          jsonSchema: CONVERSATION_JSON_SCHEMA,
-          zodSchema: ConversationCliSchema,
-          timeoutMs,
-          phase: 'interpret'
+  ) {
+    const cliRes = await runBotTurn({
+      store,
+      sessions: options.sessions,
+      projectId,
+      binding,
+      // 先开会话、判出是不是第一回合，再按 5.1 装配：第一回合带摘录和项目记忆，
+      // 之后的回合不带最近对话（原生会话里已有）
+      buildPrompt: (isFirstTurn) => {
+        const ctx = buildConversationContext(store, projectId, {
+          recent: isFirstTurn ? 'excerpt' : 'none'
         })
-      : await cliRunner({
-          runtimeId: binding.runtimeId,
-          prompt: buildOneShotPrompt(),
-          jsonSchema: CONVERSATION_JSON_SCHEMA,
-          zodSchema: ConversationCliSchema,
-          workDir,
-          modelOverride: binding.modelOverride,
-          logPath,
-          timeoutMs
-        })
-
-  const modelUsed = cliRes.modelUsed ?? binding.modelOverride ?? null
-  const parsed = cliRes.data
-
-  const result: InterpretResult = {
-    intent: parsed.intent,
-    // 只有 chat 使用模型写的 reply；status_question 仍出确定性报告
-    reply: parsed.intent === 'chat' ? clampReply(parsed.reply ?? null) : null,
-    // goal 用整理后的目标描述，没有就退回 CEO 原话
-    goalText:
-      parsed.intent === 'goal' ? (parsed.goalText?.trim() || text.trim()) : null,
-    control: parsed.intent === 'control' ? (parsed.control ?? null) : null,
-    modelUsed
+        return buildConversationPrompt(
+          renderContextAsText(ctx),
+          ctx.profile.name,
+          ctx.profile.instructions,
+          text
+        )
+      },
+      jsonSchema: CONVERSATION_JSON_SCHEMA,
+      zodSchema: ConversationCliSchema,
+      timeoutMs,
+      phase: 'interpret',
+      repair: true,
+      // 要暂停没说是哪个、要闲聊没有回复，也算「程序读不了」，让会话回合纳入修复
+      checkUsable: (parsed) => {
+        try {
+          assertUsableInterpretation(buildInterpretation(parsed, text, null))
+        } catch (err) {
+          // 把失败定位到字段（reply / control）：修复提示和日志里点得出名字
+          throw withRepairPath(err, interpretationIssue(err)?.path)
+        }
+      },
+      ...(options.onRepairStart ? { onRepairStart: options.onRepairStart } : {})
+    })
+    result = buildInterpretation(
+      cliRes.data,
+      text,
+      cliRes.modelUsed ?? binding.modelOverride ?? null
+    )
+    if (cliRes.repair) {
+      result.repair = cliRes.repair
+    }
+  } else {
+    const prompt = buildOneShotPrompt()
+    try {
+      const outcome = await interpretOnce(prompt, workDir, logPath)
+      logOneShotTurn(true, [], false, 'ok')
+      result = outcome.result
+    } catch (err) {
+      if (!isRepairableInterpretationError(err)) {
+        throw err
+      }
+      // spec 5.3：带着不合格项和原输出再调一次，只改一次；工作目录 join(workDir, 'repair')，
+      // 日志另起一个文件，超时与第一次相同
+      options?.onRepairStart?.()
+      const issues = interpretationRepairIssues(err)
+      const repairDir = join(workDir, 'repair')
+      const repairPrompt = buildRepairPrompt(prompt, issues, errorRawOutput(err) ?? '')
+      try {
+        const outcome = await interpretOnce(repairPrompt, repairDir, join(repairDir, 'run.log'))
+        logOneShotTurn(false, issues.map((issue) => issue.path), true, 'ok')
+        result = { ...outcome.result, repair: { attempts: 2, issues } }
+      } catch (err2) {
+        logOneShotTurn(
+          false,
+          [...issues, ...interpretationRepairIssues(err2)].map((issue) => issue.path),
+          true,
+          'failed'
+        )
+        if (!isRepairableInterpretationError(err2)) {
+          throw err2
+        }
+        throw finalInterpretationFailure(err2, issues, errorRawOutput(err2) ?? '')
+      }
+    }
   }
+
+  // 会话与一次性路径在校验通过后都已断言过；这里兜底防未来改动把空回复发给 CEO
   assertUsableInterpretation(result)
   return result
 }
