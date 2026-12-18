@@ -20,17 +20,17 @@ import { createStopTimeoutError, type AgentStopResult } from './stop-result'
  * resume 型会话适配器：没有常驻进程，每条消息 spawn 一次 CLI，
  * 用 CLI 自己的会话机制延续上下文：
  * - zcode：`zcode -p <text> --json --resume <sess_...>`（实测 0.18.4 支持 --resume）
- * - mcode：`mcode exec <text> --output-format json --session <mvs_...>`（实测支持）
  *
  * 与架构调研文档 §13.3 P3.2 的定位一致：「多轮但每轮一个进程」，
  * 能力上没有流式增量、工具卡与权限审批——事件只有 text / turn-end。
  */
 /**
- * 兼容读取旧 MCode `--session` 的适配器类型；CLEANUP-02 起支持的 resumable CLI
- * Runtime 列表由共享描述表派生（当前仅 cli_zcode），cli_mcode 不再列入支持列表，
- * 旧分支保留给已有兼容测试与 CLEANUP-07 决策。
+ * CLEANUP-07：resumable CLI Runtime 列表由共享描述表派生，只剩 cli_zcode。
+ * 旧 MCode `--session` resume 分支已退役：mcode 现走 ACP 常驻驱动。exec 时代留下的会话
+ * 与 ACP 会话的 id 同为 mvs_ 前缀（2026-12-18 实测），宿主分不出来，所以照常交给
+ * ACP 的 session/resume，不在宿主按前缀拦截。
  */
-export type CliResumeRuntimeId = 'cli_zcode' | 'cli_mcode'
+export type CliResumeRuntimeId = 'cli_zcode'
 
 export { CLI_RESUME_RUNTIMES } from '../../shared/runtime-descriptors'
 
@@ -38,12 +38,12 @@ export { CLI_RESUME_RUNTIMES } from '../../shared/runtime-descriptors'
 export const CLI_RESUME_SESSION_ADAPTER_VERSION = 'cli-resume-session/v1'
 
 /**
- * CLI Resume 驱动（zcode / mcode，每条消息一个进程）的能力声明。
+ * CLI Resume 驱动（zcode，每条消息一个进程）的能力声明。
  *
  * 代码只解析进程退出后的最终 JSON，没有增量事件、AbortSignal 取消、用量或
  * 结构化输出；对应能力是 `unsupported`（旧布尔值 streams=false /
  * structuredOutput=false 是同一个自报，不是验证记录）。native_session 和
- * session.resume 走的是 CLI 自己的 `--resume` / `--session`，但尚无宿主针对
+ * session.resume 走的是 CLI 自己的 `--resume`，但尚无宿主针对
  * 当前指纹的验证记录，只能 `unverified`。工作区隔离（zcode --mode plan 等）
  * 也没有 HC-16 记录，不能声明 verified。
  */
@@ -77,11 +77,8 @@ const MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 export interface CliResumeSessionOptions {
   runtimeId: CliResumeRuntimeId
   workDir: string
-  /** 已落库的原生会话 id（zcode sess_... / mcode mvs_...）；有则按消息续接 */
+  /** 已落库的原生会话 id（zcode sess_...）；有则按消息续接 */
   resumeSessionId?: string | null
-  /** 仅 mcode exec 支持 --model / --effort；zcode headless 不接受模型参数 */
-  modelOverride?: string | null
-  effort?: string | null
   logPath: string
   onEvent?: (event: DshSessionEvent) => void
   /** 测试注入：跳过 resolveCliCommand */
@@ -106,31 +103,18 @@ function buildPromptArgs(
   text: string,
   sessionId: string | null
 ): string[] {
-  if (opts.runtimeId === 'cli_zcode') {
-    return [
-      '-p',
-      text,
-      '--json',
-      // headless 默认权限是 yolo，聊天会话必须只读
-      '--mode',
-      'plan',
-      '--no-color',
-      '--cwd',
-      opts.workDir,
-      // zcode 不接受模型/effort 参数（模型在 ZCode 内选择）
-      ...(sessionId ? ['--resume', sessionId] : [])
-    ]
-  }
   return [
-    'exec',
+    '-p',
     text,
-    '--output-format',
-    'json',
+    '--json',
+    // headless 默认权限是 yolo，聊天会话必须只读
+    '--mode',
+    'plan',
+    '--no-color',
     '--cwd',
     opts.workDir,
-    ...(opts.modelOverride ? ['--model', opts.modelOverride] : []),
-    ...(opts.effort ? ['--effort', opts.effort] : []),
-    ...(sessionId ? ['--session', sessionId] : [])
+    // zcode 不接受模型/effort 参数（模型在 ZCode 内选择）
+    ...(sessionId ? ['--resume', sessionId] : [])
   ]
 }
 

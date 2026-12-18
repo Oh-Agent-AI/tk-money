@@ -1858,8 +1858,6 @@ export class AgentSessionService {
           runtimeId: current.runtimeId as CliResumeRuntimeId,
           workDir,
           resumeSessionId: current.nativeSessionId,
-          modelOverride,
-          effort,
           logPath,
           onEvent
         })

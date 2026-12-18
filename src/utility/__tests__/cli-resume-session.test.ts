@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   CliResumeSession,
+  type CliResumeRuntimeId,
   type CliResumeSessionOptions
 } from '../agent-session/cli-resume-session'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
@@ -28,7 +29,7 @@ function commandFor(script: string): ResolvedCommand {
 }
 
 function makeOptions(
-  runtimeId: 'cli_zcode' | 'cli_mcode',
+  runtimeId: CliResumeRuntimeId,
   script: string,
   resumeSessionId?: string | null
 ): CliResumeSessionOptions {
@@ -59,25 +60,7 @@ if (!resumeId) {
 }
 `
 
-const MCODE_SCRIPT = `import readline from 'node:readline'
-const args = process.argv.slice(2)
-const sIndex = args.indexOf('--session')
-const sessionId = sIndex >= 0 ? args[sIndex + 1] : null
-// mcode exec 的 prompt 是 'exec' 后的第一个位置参数
-const execIdx = args.indexOf('exec')
-const text = execIdx >= 0 ? args[execIdx + 1] : ''
-if (args.includes('--fail')) {
-  process.stdout.write(JSON.stringify({ type: 'exec.result', status: 'failed', error: 'boom from mcode', sessionId: 'mvs-1' }) + '\\n')
-  process.exit(0)
-}
-if (!sessionId) {
-  process.stdout.write(JSON.stringify({ type: 'exec.result', sessionId: 'mvs-1', status: 'succeeded', output: 'fresh:' + text, model: { providerId: 'minimax', modelId: 'MiniMax-M3.1' } }) + '\\n')
-} else {
-  process.stdout.write(JSON.stringify({ type: 'exec.result', sessionId, status: 'succeeded', output: 'resumed:' + sessionId + ':' + text }) + '\\n')
-}
-`
-
-describe('CliResumeSession (zcode --resume / mcode exec --session)', () => {
+describe('CliResumeSession (zcode --resume)', () => {
   it('zcode: first prompt starts a fresh session and later prompts pass --resume', async () => {
     const script = join(tempRoot, 'fake-zcode.mjs')
     writeFileSync(script, ZCODE_SCRIPT, 'utf-8')
@@ -99,20 +82,6 @@ describe('CliResumeSession (zcode --resume / mcode exec --session)', () => {
     // 事件：text + turn-end（每个 prompt 两个）
     expect(events.filter((e) => e.type === 'text')).toHaveLength(2)
     expect(events.filter((e) => e.type === 'turn-end')).toHaveLength(2)
-  })
-
-  it('mcode: first exec creates mvs session and later prompts pass --session', async () => {
-    const script = join(tempRoot, 'fake-mcode.mjs')
-    writeFileSync(script, MCODE_SCRIPT, 'utf-8')
-
-    const session = new CliResumeSession(makeOptions('cli_mcode', script))
-    const first = await session.prompt('hi')
-    expect(first.text).toBe('fresh:hi')
-    expect(session.sessionId).toBe('mvs-1')
-
-    const resumed = new CliResumeSession(makeOptions('cli_mcode', script, 'mvs-1'))
-    const second = await resumed.prompt('more')
-    expect(second.text).toBe('resumed:mvs-1:more')
   })
 
   it('surfaces failure status as a thrown error instead of a silent empty reply', async () => {
