@@ -372,13 +372,6 @@ export const CHANNEL_ROLES: ReadonlySet<AgentRole> = new Set([
   'channel_xiaohongshu'
 ])
 
-/**
- * @deprecated Role names are only a planning/display default hint and are never
- * consulted for workspace authorization. Access is derived from the task
- * contract in shared/workspace-task-authorization.ts (HC-06).
- */
-export const WORKSPACE_WRITER_ROLES: readonly AgentRole[] = ['coordinator', 'research', 'creative']
-
 export const MANUAL_STEP_MARK = '尚未接入自动执行器'
 
 export type ExecutionDispatch =

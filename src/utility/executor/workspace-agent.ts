@@ -297,8 +297,6 @@ export async function runWorkspaceAgent(input: {
   artifactInputs: ReturnType<typeof loadArtifactInputs>
   videos?: Asset[]
   recordInputReads?: (ranges: ReadonlyMap<string, readonly WorkspaceInputReadRange[]>) => void
-  /** @deprecated legacy callback; new callers should use recordInputReads. */
-  recordInputsSent?: (ids: ReadonlySet<string>) => void
   /** Host-issued read-only browser research bridge. Absent => browser tools are not offered. */
   browser?: BrowserWorkspaceBridge
   /** SK-01：本次通过摘要索引呈现的适用 Skill 文档，仅用于只读 `skill_read` 续读。 */
@@ -510,7 +508,6 @@ export async function runWorkspaceAgent(input: {
 
   const publishTrace = (): void => {
     recordInputReads?.(new Map([...readRanges].map(([id, ranges]) => [id, ranges.map((range) => ({ ...range }))])))
-    input.recordInputsSent?.(new Set(readRanges.keys()))
   }
 
   const draftSummary = (): Array<{ key: string; size: number; sha256: string; version: number }> =>
