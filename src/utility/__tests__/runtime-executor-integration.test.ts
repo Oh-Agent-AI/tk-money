@@ -26,6 +26,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createUtilityRuntime } from '../index'
 import { runFastCloneReplication } from '../replication/four-a-bridge'
 import { readRunLogTail, type StructuredCliRequest, type StructuredCliResult } from '../runtime/cli-runner'
+import { setLocalProcessStopEvidence } from '../agent-session/stop-result'
 import { createAbortError } from '../runtime/run-controller'
 import { getToolSpec } from '../tools/tool-registry'
 
@@ -257,7 +258,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-    expect(SCHEMA_VERSION).toBe(38)
+    expect(SCHEMA_VERSION).toBe(39)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -271,7 +272,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39])
       const v23Migration = rawDb
         .prepare('SELECT name FROM schema_migrations WHERE version = 23')
         .get() as Record<string, unknown> | undefined
@@ -895,18 +896,26 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           req: StructuredCliRequest<T>
         ): Promise<StructuredCliResult<T>> => {
           notifyStarted()
+          // 模拟真实 cli-runner：子进程已启动且尚未退出；取消后确认子进程退出再拒绝。
+          setLocalProcessStopEvidence(req.signal, {
+            started: true,
+            processExited: false,
+            detail: '测试子进程已启动'
+          })
           return await new Promise<StructuredCliResult<T>>((_resolve, reject) => {
+            const abortWith = () => {
+              setLocalProcessStopEvidence(req.signal, {
+                started: true,
+                processExited: true,
+                detail: '测试子进程在取消后已退出'
+              })
+              reject(createAbortError('Cancelled by test'))
+            }
             if (req.signal?.aborted) {
-              reject(createAbortError('Already aborted'))
+              abortWith()
               return
             }
-            req.signal?.addEventListener(
-              'abort',
-              () => {
-                reject(createAbortError('Cancelled by test'))
-              },
-              { once: true }
-            )
+            req.signal?.addEventListener('abort', abortWith, { once: true })
           })
         }
 
@@ -925,10 +934,11 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
         const activeRunId = inFlightRuns[0].id
         expect(inFlightRuns[0].status).toBe('running')
 
-        // Cancel the active run
+        // Cancel the active run：先持久化停止阻断并请求停止，不提前把 Run 标成 cancelled
         const cancelRes = cancelTaskRun(store, activeRunId)
         expect(cancelRes.cancelled).toBe(true)
-        expect(cancelRes.run?.status).toBe('cancelled')
+        expect(cancelRes.run?.status).toBe('running')
+        expect(cancelRes.run?.stopBlockedReason ?? '').toContain('停止未确认')
 
         // Await executor settlement
         const settled = await execPromise

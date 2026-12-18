@@ -7,6 +7,7 @@ import type { AdeStore } from '../db/store'
 import {
   claimWorkerResourceLease,
   getWorkerResourceLease,
+  getWorkerScopeStopBlockReason,
   listWorkerScopes,
   renewWorkerResourceLease
 } from '../db/worker-collaboration'
@@ -223,6 +224,14 @@ export class AdeMcpLeaseRegistry {
     if (scope.status !== 'active') {
       return { ok: false, code: 'worker_scope_unavailable', reason: 'Worker scope 已关闭，不能获取写入租约' }
     }
+    const stopBlockReason = getWorkerScopeStopBlockReason(store, scope.id)
+    if (stopBlockReason) {
+      return {
+        ok: false,
+        code: 'worker_scope_stop_blocked',
+        reason: 'Worker scope 处于停止结果未核实/在途未结算阻断状态，禁止发起新的文件写入：' + stopBlockReason
+      }
+    }
     let realScopeRoot: string
     try {
       realScopeRoot = realpathSync.native(scope.workspaceDir)
@@ -338,6 +347,10 @@ export class AdeMcpLeaseRegistry {
       if (!key.startsWith(prefix)) continue
       if (entry.lostReason) return { ok: false, code: 'lease_lost', reason: entry.lostReason }
       const current = getWorkerResourceLease(store, entry.leaseId)
+      if (current && getWorkerScopeStopBlockReason(store, current.scopeId)) {
+        entry.lostReason = 'Worker scope 处于停止结果未核实/在途未结算阻断状态，拒绝继续操作或登记交付'
+        return { ok: false, code: 'lease_lost', reason: entry.lostReason }
+      }
       const valid =
         current &&
         current.leaseToken === entry.leaseToken &&

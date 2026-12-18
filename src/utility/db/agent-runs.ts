@@ -46,8 +46,8 @@ export function createAgentRun(store: AdeStore, input: CreateAgentRunInput): Age
         `INSERT INTO agent_runs (
           id, task_id, project_id, agent_role, runtime_id, model_used, log_path,
           triggered_by, status, input_version, summary, artifact_ids_json, error_message,
-          cost_usd, retry_of_run_id, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          cost_usd, retry_of_run_id, started_at, finished_at, stop_blocked_reason, stop_blocked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -66,7 +66,9 @@ export function createAgentRun(store: AdeStore, input: CreateAgentRunInput): Age
         input.costUsd ?? null,
         input.retryOfRunId ?? null,
         startedAt,
-        finishedAt
+        finishedAt,
+        input.stopBlockedReason ?? null,
+        input.stopBlockedAt ?? null
       )
 
     if (input.retryOfRunId) {
@@ -118,6 +120,10 @@ export function updateAgentRun(store: AdeStore, runId: string, patch: UpdateAgen
   const nextErrorMessage =
     patch.errorMessage !== undefined ? patch.errorMessage : existing.errorMessage
   const nextCostUsd = patch.costUsd !== undefined ? patch.costUsd : existing.costUsd
+  const nextStopBlockedReason =
+    patch.stopBlockedReason !== undefined ? patch.stopBlockedReason : (existing.stopBlockedReason ?? null)
+  const nextStopBlockedAt =
+    patch.stopBlockedAt !== undefined ? patch.stopBlockedAt : (existing.stopBlockedAt ?? null)
   const isTerminal =
     nextStatus === 'succeeded' || nextStatus === 'failed' || nextStatus === 'cancelled'
   const nextFinishedAt =
@@ -141,7 +147,9 @@ export function updateAgentRun(store: AdeStore, runId: string, patch: UpdateAgen
              artifact_ids_json = ?,
              error_message = ?,
              cost_usd = ?,
-             finished_at = ?
+             finished_at = ?,
+             stop_blocked_reason = ?,
+             stop_blocked_at = ?
          WHERE id = ?`
       )
       .run(
@@ -156,6 +164,8 @@ export function updateAgentRun(store: AdeStore, runId: string, patch: UpdateAgen
         nextErrorMessage,
         nextCostUsd,
         nextFinishedAt,
+        nextStopBlockedReason,
+        nextStopBlockedAt,
         runId
       )
 
@@ -201,6 +211,69 @@ export function getAgentRun(store: AdeStore, runId: string): AgentRun | null {
     .prepare('SELECT * FROM agent_runs WHERE id = ?')
     .get(runId) as SqlRow | undefined
   return row ? rowToAgentRun(row) : null
+}
+
+
+export function listStopBlockedAgentRuns(
+  store: AdeStore,
+  filter: { taskId?: string; runId?: string } = {}
+): AgentRun[] {
+  const clauses: string[] = ['stop_blocked_reason IS NOT NULL']
+  const params: string[] = []
+  if (filter.taskId !== undefined) {
+    clauses.push('task_id = ?')
+    params.push(filter.taskId)
+  }
+  if (filter.runId !== undefined) {
+    clauses.push('id = ?')
+    params.push(filter.runId)
+  }
+  const rows = store.db
+    .prepare('SELECT * FROM agent_runs WHERE ' + clauses.join(' AND ') + ' ORDER BY started_at DESC, rowid DESC')
+    .all(...params) as SqlRow[]
+  return rows.map(rowToAgentRun)
+}
+
+export function hasUnresolvedStopBlockedRun(store: AdeStore, taskId: string): boolean {
+  const row = store.db
+    .prepare("SELECT 1 AS present FROM agent_runs WHERE task_id = ? AND stop_blocked_reason IS NOT NULL LIMIT 1")
+    .get(taskId) as SqlRow | undefined
+  return Boolean(row)
+}
+
+export function getTaskStopBlockReason(store: AdeStore, taskId: string): string | null {
+  const row = store.db
+    .prepare(
+      "SELECT stop_blocked_reason FROM agent_runs WHERE task_id = ? AND stop_blocked_reason IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1"
+    )
+    .get(taskId) as SqlRow | undefined
+  return row ? String(row.stop_blocked_reason) : null
+}
+
+/** 持久化停止阻断事实到 AgentRun（先阻断后请求停止；不依赖可编辑的 Task 状态/提示文案）。 */
+export function setAgentRunStopBlock(
+  store: AdeStore,
+  runId: string,
+  reason: string,
+  now: string = nowIso()
+): AgentRun {
+  const existing = getAgentRun(store, runId)
+  if (!existing) throw new Error(`AgentRun not found: ${runId}`)
+  store.db
+    .prepare(
+      'UPDATE agent_runs SET stop_blocked_reason = ?, stop_blocked_at = COALESCE(stop_blocked_at, ?) WHERE id = ?'
+    )
+    .run(reason, now, runId)
+  return getAgentRun(store, runId)!
+}
+
+export function clearAgentRunStopBlock(store: AdeStore, runId: string): AgentRun | null {
+  const existing = getAgentRun(store, runId)
+  if (!existing) return null
+  store.db
+    .prepare('UPDATE agent_runs SET stop_blocked_reason = NULL, stop_blocked_at = NULL WHERE id = ?')
+    .run(runId)
+  return getAgentRun(store, runId)
 }
 
 // ==================== Runtime Bindings ====================

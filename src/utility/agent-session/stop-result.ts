@@ -152,3 +152,106 @@ export function isUnknownStopError(error: unknown): boolean {
 export function stopResult(partial: Partial<AgentStopResult> & Pick<AgentStopResult, 'outcome' | 'scope' | 'confirmed' | 'mechanism' | 'descendants'>): AgentStopResult {
   return { ...partial }
 }
+
+/**
+ * 旧 CLI 一次性执行器的宿主自有进程退出证据：
+ * 由 cli-runner 在子进程实际启动/关闭/终止超时时写入对应 AbortSignal，
+ * 执行器停止分支只按该证据判定，不再无条件构造 local_close confirmed:true。
+ */
+export interface LocalProcessStopEvidence {
+  /** 是否已经 spawn 出子进程；false 表示取消发生在启动前，没有残留执行。 */
+  started: boolean
+  /** 子进程/进程树是否已确认退出（close/exit 事件或已知未启动）。 */
+  processExited: boolean
+  /** kill 兜底超时仍未确认退出。 */
+  timedOut?: boolean
+  detail?: string
+}
+
+const localProcessStopEvidenceBySignal = new WeakMap<AbortSignal, LocalProcessStopEvidence>()
+
+export function setLocalProcessStopEvidence(
+  signal: AbortSignal | undefined,
+  evidence: LocalProcessStopEvidence
+): void {
+  if (!signal) return
+  localProcessStopEvidenceBySignal.set(signal, evidence)
+}
+
+export function attachLocalProcessStopEvidence(
+  signal: AbortSignal | undefined,
+  evidence: LocalProcessStopEvidence
+): void {
+  setLocalProcessStopEvidence(signal, evidence)
+}
+
+export function getLocalProcessStopEvidence(signal: AbortSignal | undefined): LocalProcessStopEvidence | null {
+  if (!signal) return null
+  return localProcessStopEvidenceBySignal.get(signal) ?? null
+}
+
+/**
+ * 按统一停止口径把旧 CLI 进程退出证据转换成 Run 停止结果：
+ * - 未启动即取消：没有子进程残留，按已确认处理；
+ * - 进程/进程树已退出：process_tree + processExited=true（可靠隔离）；
+ * - 未确认退出或缺少证据：fail-closed 为 timeout/unknown，inFlight=pending，必须阻断重派与资源转交。
+ */
+export function buildLocalProcessStopResult(
+  runId: string,
+  evidence: LocalProcessStopEvidence | null
+): AgentRunStopResult {
+  if (!evidence) {
+    return {
+      runId,
+      outcome: 'unknown',
+      scope: 'process',
+      confirmed: false,
+      mechanism: 'none',
+      descendants: 'unknown',
+      stage: 'unknown',
+      inFlight: 'pending',
+      processExited: false,
+      detail: '旧 CLI 缺少子进程退出确认证据，不能当作已确认停止'
+    }
+  }
+  if (!evidence.started) {
+    return {
+      runId,
+      outcome: 'stopped',
+      scope: 'process',
+      confirmed: true,
+      mechanism: 'none',
+      descendants: 'not_verified',
+      stage: 'stopped',
+      inFlight: 'settled',
+      processExited: true,
+      detail: evidence.detail ?? '旧 CLI 子进程尚未启动即取消'
+    }
+  }
+  if (evidence.processExited) {
+    return {
+      runId,
+      outcome: 'stopped',
+      scope: 'process',
+      confirmed: true,
+      mechanism: 'process_tree',
+      descendants: 'isolated',
+      stage: 'stopped',
+      inFlight: 'settled',
+      processExited: true,
+      detail: evidence.detail ?? '旧 CLI 子进程/进程树已确认退出'
+    }
+  }
+  return {
+    runId,
+    outcome: evidence.timedOut ? 'timeout' : 'unknown',
+    scope: 'process',
+    confirmed: false,
+    mechanism: 'process_tree',
+    descendants: 'unknown',
+    stage: 'unknown',
+    inFlight: 'pending',
+    processExited: false,
+    detail: evidence.detail ?? '旧 CLI 子进程退出未确认'
+  }
+}

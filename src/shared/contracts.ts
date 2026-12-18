@@ -724,6 +724,9 @@ export interface AgentRun {
   retryOfRunId: string | null
   startedAt: string
   finishedAt: string | null
+  /** 停止结果未核实/停止请求处理中：持久化在 Run 上，不随 Task 状态或 blockedReason 被改写而消失。 */
+  stopBlockedReason?: string | null
+  stopBlockedAt?: string | null
 }
 
 // ==================== Agent Sessions（常驻会话） ====================

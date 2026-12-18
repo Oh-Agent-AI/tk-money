@@ -4,6 +4,7 @@ import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './
 import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
+import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import type { AdeStore } from './store'
 
 export function defaultTaskTypeForRole(role: AgentRole): TaskType {
@@ -166,6 +167,19 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
   const existing = getTask(store, input.taskId)
   if (!existing) {
     throw new Error(`Task not found: ${input.taskId}`)
+  }
+
+  // REL-10：停止未确认/在途未结算的阻断状态必须由人工对账解除；UI/编辑入口不得清空或改写阻塞原因。
+  if (input.blockedReason !== undefined && input.blockedReason !== existing.blockedReason) {
+    const stopBlockReason = getTaskUnresolvedStopBlockReason(store, existing)
+    if (stopBlockReason) {
+      throw new Error(
+        stopBlockTaskGateMessage(
+          `改写阻塞原因（${existing.blockedReason ?? 'null'} -> ${input.blockedReason ?? 'null'}）`,
+          stopBlockReason
+        )
+      )
+    }
   }
 
   const nextTitle = input.title !== undefined ? input.title : existing.title
@@ -369,6 +383,16 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
   const existing = getTask(store, taskId)
   if (!existing) {
     throw new Error(`Task not found: ${taskId}`)
+  }
+
+  // REL-10：停止未确认/在途未结算时，原始状态写入也不得绕过门禁把任务改回可派工或脱离阻断。
+  if (status !== existing.status) {
+    const stopBlockReason = getTaskUnresolvedStopBlockReason(store, existing)
+    if (stopBlockReason) {
+      throw new Error(
+        stopBlockTaskGateMessage(`经原始写入改写任务状态 ${existing.status} -> ${status}`, stopBlockReason)
+      )
+    }
   }
 
   // This method is exposed over IPC untyped — validate the value explicitly.

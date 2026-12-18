@@ -479,7 +479,9 @@ export function rowToAgentRun(row: SqlRow): AgentRun {
     actualCostRecorded: Number(row.actual_cost_recorded) === 1,
     retryOfRunId: row.retry_of_run_id == null ? null : String(row.retry_of_run_id),
     startedAt: String(row.started_at),
-    finishedAt: row.finished_at == null ? null : String(row.finished_at)
+    finishedAt: row.finished_at == null ? null : String(row.finished_at),
+    stopBlockedReason: row.stop_blocked_reason == null ? null : String(row.stop_blocked_reason),
+    stopBlockedAt: row.stop_blocked_at == null ? null : String(row.stop_blocked_at)
   }
 }
 

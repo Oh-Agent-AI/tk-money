@@ -20,6 +20,7 @@ import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runDshAcp } from './dsh-acp-client'
 import { createAbortError, killProcessTree } from './run-controller'
+import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
 
 export type BrainCliRuntimeId = Exclude<RuntimeProviderId, 'local_builtin' | 'cli_mmx'>
 
@@ -1126,6 +1127,11 @@ async function executeStructuredCli<T>(
   const startedAt = Date.now()
 
   if (req.signal?.aborted) {
+    attachLocalProcessStopEvidence(req.signal, {
+      started: false,
+      processExited: true,
+      detail: '旧 CLI 在启动子进程前已收到取消请求'
+    })
     throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
   }
 
@@ -1262,6 +1268,14 @@ async function executeStructuredCli<T>(
   if (process.versions.electron && invocation.executable === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
+  if (req.signal?.aborted) {
+    attachLocalProcessStopEvidence(req.signal, {
+      started: false,
+      processExited: true,
+      detail: '旧 CLI 在启动子进程前已收到取消请求'
+    })
+    throw createAbortError(`CLI run for ${req.runtimeId} was aborted before start`)
+  }
 
   const { stdout, stderr, exitCode, exitSignal } = await new Promise<{
     stdout: string
@@ -1285,6 +1299,11 @@ async function executeStructuredCli<T>(
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env
+    })
+    attachLocalProcessStopEvidence(req.signal, {
+      started: true,
+      processExited: false,
+      detail: '旧 CLI 子进程已启动，尚未确认退出'
     })
 
     const cleanup = () => {
@@ -1324,6 +1343,12 @@ async function executeStructuredCli<T>(
       }
       if (!killFallbackTimer) {
         killFallbackTimer = setTimeout(() => {
+          attachLocalProcessStopEvidence(req.signal, {
+            started: true,
+            processExited: false,
+            timedOut: true,
+            detail: '终止进程树后 1.5s 内未收到子进程退出确认'
+          })
           settleReject(reasonErr)
         }, 1_500)
         killFallbackTimer.unref()
@@ -1421,12 +1446,24 @@ async function executeStructuredCli<T>(
 
     child.on('error', (err) => {
       safeAppendLog(req.logPath, `\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
+      attachLocalProcessStopEvidence(req.signal, {
+        started: false,
+        processExited: true,
+        detail: '旧 CLI 子进程启动失败（没有残留进程）'
+      })
       settleReject(
         aborted ? createAbortError(`CLI run for ${req.runtimeId} cancelled`) : err
       )
     })
 
     child.on('close', (code, sig) => {
+      attachLocalProcessStopEvidence(req.signal, {
+        started: true,
+        processExited: true,
+        detail: aborted
+          ? '旧 CLI 子进程/进程树在取消后已确认退出'
+          : `旧 CLI 子进程已退出（code=${code ?? 'null'} signal=${sig ?? 'null'}）`
+      })
       if (monitorCodexTools && !violationError && codexEventLineBuffer.trim()) {
         inspectCodexEventLine(codexEventLineBuffer)
         codexEventLineBuffer = ''

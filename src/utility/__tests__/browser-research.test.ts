@@ -16,6 +16,7 @@ import {
 } from '../db/browser-source-authorizations'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
+import { setLocalProcessStopEvidence } from '../agent-session/stop-result'
 import { createAbortError } from '../runtime/run-controller'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import {
@@ -286,10 +287,20 @@ describe('browser research workspace loop', () => {
         guardrails,
         dataDir,
         taskId: task.id,
-        cliRunnerOverride: (async () => {
+        cliRunnerOverride: (async (req: { signal?: AbortSignal }) => {
           runnerCalls += 1
+          setLocalProcessStopEvidence(req.signal, {
+            started: true,
+            processExited: false,
+            detail: '测试子进程已启动'
+          })
           runnerStarted()
           await gate
+          setLocalProcessStopEvidence(req.signal, {
+            started: true,
+            processExited: true,
+            detail: '测试子进程在取消后已退出'
+          })
           throw createAbortError('stopped after grant revoked')
         }) as unknown as typeof runStructuredCli
       })

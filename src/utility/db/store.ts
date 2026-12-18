@@ -266,15 +266,68 @@ export class AdeStore {
    * construction time only — no in-flight runs can exist yet.
    */
   private recoverInterruptedAgentRuns(): void {
-    this.db
+    const now = nowIso()
+    const interrupted = this.db
+      .prepare("SELECT id FROM agent_runs WHERE status IN ('running', 'queued')")
+      .all() as Array<Record<string, unknown>>
+    for (const row of interrupted) {
+      const runId = String(row.id)
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = 'failed',
+               error_message = COALESCE(error_message, 'utility 进程中断，执行记录已标记为失败'),
+               finished_at = COALESCE(finished_at, ?),
+               stop_blocked_reason = COALESCE(stop_blocked_reason, ?),
+               stop_blocked_at = COALESCE(stop_blocked_at, ?)
+           WHERE id = ?`
+        )
+        .run(now, `进程中断：遗留 Run 的停止结果未核实（Run ${runId}）`, now, runId)
+    }
+    // 恢复不能证明外部执行已停止：所有带停止阻断 Run 的 active scope 持有租约都补上释放阻断。
+    const stoppedScopes = this.db
       .prepare(
-        `UPDATE agent_runs
-         SET status = 'failed',
-             error_message = COALESCE(error_message, 'utility 进程中断，执行记录已标记为失败'),
-             finished_at = COALESCE(finished_at, ?)
-         WHERE status IN ('running', 'queued')`
+        `SELECT DISTINCT s.id AS scope_id, r.stop_blocked_reason AS reason
+         FROM collab_worker_scopes s
+         JOIN agent_runs r ON r.id = s.run_id
+         WHERE s.status = 'active' AND r.stop_blocked_reason IS NOT NULL`
       )
-      .run(nowIso())
+      .all() as Array<Record<string, unknown>>
+    for (const row of stoppedScopes) {
+      this.db
+        .prepare(
+          "UPDATE collab_resource_leases SET release_blocked_reason = COALESCE(release_blocked_reason, ?), release_blocked_at = COALESCE(release_blocked_at, ?) WHERE scope_id = ? AND status = 'held'"
+        )
+        .run(String(row.reason), now, String(row.scope_id))
+    }
+    // 启动时仍为 active 且持有 held 租约的 Run 关联 scope 必是上次进程遗留：
+    // 无法证明旧执行已停止时保守阻断租约与重派，交给人工对账。
+    const orphanScopes = this.db
+      .prepare(
+        `SELECT DISTINCT s.id AS scope_id, s.run_id AS run_id
+         FROM collab_worker_scopes s
+         WHERE s.status = 'active' AND s.run_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM collab_resource_leases l WHERE l.scope_id = s.id AND l.status = 'held')`
+      )
+      .all() as Array<Record<string, unknown>>
+    for (const row of orphanScopes) {
+      const scopeId = String(row.scope_id)
+      const runId = String(row.run_id)
+      const reason = `进程中断/升级前遗留：active scope 仍持有租约，停止结果未核实（Run ${runId}）`
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET stop_blocked_reason = COALESCE(stop_blocked_reason, ?),
+               stop_blocked_at = COALESCE(stop_blocked_at, ?)
+           WHERE id = ?`
+        )
+        .run(reason, now, runId)
+      this.db
+        .prepare(
+          "UPDATE collab_resource_leases SET release_blocked_reason = COALESCE(release_blocked_reason, ?), release_blocked_at = COALESCE(release_blocked_at, ?) WHERE scope_id = ? AND status = 'held'"
+        )
+        .run(reason, now, scopeId)
+    }
   }
 
   close(): void {
