@@ -29,6 +29,7 @@ import {
 } from '../media/ffprobe-ffmpeg'
 import { generateVideoWithMmx } from '../runtime/mmx-media-adapter'
 import { createAbortError } from '../runtime/run-controller'
+import { getLocalProcessStopEvidence } from '../agent-session/stop-result'
 
 import { getToolSpec } from '../tools/tool-registry'
 
@@ -570,10 +571,14 @@ export async function runFastCloneReplication(
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err)
           const cancelled = Boolean(options.signal?.aborted) || isAbortError(err)
+          // 停止未确认、进程树未确认退出或付费媒体请求可能仍在途时，取消不等于未产生费用，不能释放预占。
+          const stopEvidence = getLocalProcessStopEvidence(options.signal)
+          const stopUnconfirmed =
+            stopEvidence?.paidRequestInFlight === true || stopEvidence?.timedOut === true
           if (reservationId && reservationOpen) {
-            if (cancelled) {
+            if (cancelled && !stopUnconfirmed) {
               releaseReservation(store, reservationId, `MiniMax 生成被取消，未产生费用：${errMsg}`, 'creative')
-            } else if (isExplicitProviderRejection(err)) {
+            } else if (!cancelled && isExplicitProviderRejection(err)) {
               releaseReservation(store, reservationId, `供应商明确拒绝且未产生费用：${errMsg}`, 'creative')
             } else {
               // 超时/网络中断/未知错误：不得静默释放，保持预占（或关联待对账凭证）并写审计。
@@ -586,7 +591,9 @@ export async function runFastCloneReplication(
                 reason: `MiniMax 生成结果未知，预占保留待对账：${errMsg}`,
                 metadata: {
                   reservationId, provider: 'MiniMax', operationKey, shotId: shot.shotId,
-                  timedOut: isTimeoutLikeError(err), error: errMsg
+                  timedOut: isTimeoutLikeError(err),
+                  stopUnconfirmed,
+                  error: errMsg
                 }
               })
               warnings.push(
@@ -595,7 +602,7 @@ export async function runFastCloneReplication(
             }
             reservationOpen = false
           }
-          if (cancelled) {
+          if (cancelled || stopUnconfirmed) {
             throw err
           }
           warnings.push(

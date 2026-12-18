@@ -165,6 +165,8 @@ export interface LocalProcessStopEvidence {
   processExited: boolean
   /** kill 兜底超时仍未确认退出。 */
   timedOut?: boolean
+  /** 付费媒体请求可能仍在供应商侧在途：即使本地进程已退出也不能判定停止已确认。 */
+  paidRequestInFlight?: boolean
   detail?: string
 }
 
@@ -226,6 +228,20 @@ export function buildLocalProcessStopResult(
       inFlight: 'settled',
       processExited: true,
       detail: evidence.detail ?? '旧 CLI 子进程尚未启动即取消'
+    }
+  }
+  if (evidence.paidRequestInFlight) {
+    return {
+      runId,
+      outcome: evidence.timedOut ? 'timeout' : 'unknown',
+      scope: 'process',
+      confirmed: false,
+      mechanism: 'process_tree',
+      descendants: 'unknown',
+      stage: 'unknown',
+      inFlight: 'pending',
+      processExited: evidence.processExited,
+      detail: evidence.detail ?? '付费媒体请求可能仍在途，停止结果不得判定为已确认'
     }
   }
   if (evidence.processExited) {

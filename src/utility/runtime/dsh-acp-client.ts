@@ -37,7 +37,13 @@ import {
   type AgentStopResult
 } from '../agent-session/stop-result'
 import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
-import { createAbortError, killProcessTree } from './run-controller'
+import {
+  captureProcessTree,
+  createAbortError,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from './run-controller'
 
 /**
  * ACP（Agent Client Protocol）会话驱动，按 runtimeId 覆盖多个运行时：
@@ -481,6 +487,7 @@ export class DshAcpSession {
   private readonly log: (line: string) => void
   private readonly runtimeId: DshAcpRuntimeId
   private child: ChildProcessWithoutNullStreams | null = null
+  private stopTreeSnapshot: ProcessTreeSnapshot | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
     number,
@@ -1256,7 +1263,10 @@ export class DshAcpSession {
   }
 
   private killChild(): void {
-    if (this.child?.pid) killProcessTree(this.child.pid)
+    if (this.child?.pid) {
+      if (!this.stopTreeSnapshot) this.stopTreeSnapshot = captureProcessTree(this.child.pid)
+      killProcessTree(this.child.pid)
+    }
   }
 
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
@@ -1268,22 +1278,27 @@ export class DshAcpSession {
   async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
     const child = this.child
     if (!child) return true
-    if (child.exitCode !== null || child.signalCode !== null) return true
-    // exitCode 在 'exit' 事件之后同步写入；先查一次避免错过已完成退出
-    return await new Promise<boolean>((resolve) => {
-      let done = false
-      const finish = (value: boolean): void => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve(value)
-      }
-      const timer = setTimeout(() => {
-        finish(child.exitCode !== null || child.signalCode !== null)
-      }, timeoutMs)
-      timer.unref()
-      child.once('exit', () => finish(true))
-    })
+    const startedAt = Date.now()
+    if (child.exitCode === null && child.signalCode === null) {
+      // exitCode 在 'exit' 事件之后同步写入；先查一次避免错过已完成退出
+      const rootExited = await new Promise<boolean>((resolve) => {
+        let done = false
+        const finish = (value: boolean): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve(value)
+        }
+        const timer = setTimeout(() => {
+          finish(child.exitCode !== null || child.signalCode !== null)
+        }, timeoutMs)
+        timer.unref()
+        child.once('exit', () => finish(true))
+      })
+      if (!rootExited) return false
+    }
+    if (!this.stopTreeSnapshot) return true
+    return await waitForProcessTreeExit(this.stopTreeSnapshot, Math.max(0, timeoutMs - (Date.now() - startedAt)))
   }
 
   /**
@@ -1477,6 +1492,9 @@ export class DshAcpSession {
       // ignore
     }
     this.rl?.close()
+    if (this.child?.pid && !this.stopTreeSnapshot) {
+      this.stopTreeSnapshot = captureProcessTree(this.child.pid)
+    }
     try {
       // 先直接结束直属子进程，taskkill 作为兜底；Windows 上能让 cwd 更快释放
       this.child?.kill()

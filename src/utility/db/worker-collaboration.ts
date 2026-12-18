@@ -1107,9 +1107,16 @@ export function reconcileStopBlockedWorkerScope(
       .prepare("UPDATE collab_worker_scopes SET status = 'cancelled', closed_at = ?, updated_at = ? WHERE id = ? AND status = 'active'")
       .run(now, now, scope.id)
     if (scope.runId) {
-      store.db
-        .prepare('UPDATE agent_runs SET stop_blocked_reason = NULL, stop_blocked_at = NULL WHERE id = ?')
-        .run(scope.runId)
+      // 只解除当前 Scope 的阻断；同一 Run 下仍有其他 active Scope 时保留 Run 级停止阻断，
+      // 避免对账一个 Scope 时连带放开尚未核实的资源。
+      const otherActiveScope = store.db
+        .prepare("SELECT 1 AS present FROM collab_worker_scopes WHERE run_id = ? AND id <> ? AND status = 'active' LIMIT 1")
+        .get(scope.runId, scope.id) as SqlRow | undefined
+      if (!otherActiveScope) {
+        store.db
+          .prepare('UPDATE agent_runs SET stop_blocked_reason = NULL, stop_blocked_at = NULL WHERE id = ?')
+          .run(scope.runId)
+      }
     }
     return {
       scope: requireWorkerScope(store, scope.id),
