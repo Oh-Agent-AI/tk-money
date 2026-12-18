@@ -97,3 +97,14 @@ node .verify/spec-p0-cancel/cancel-ui-check.cjs
 2. **消费能力护照**：把 `verified` 快照接入规划/执行准入（缺证据 fail-closed），并为各能力补宿主验证记录；`supportsTurnCancel` 最终由能力护照的 `cancel.turn` 收敛。
 3. **Run 级权限与资源**（EQ-05/06）：去掉 surface 决定权限的路径，补 action digest/绑定 Run 的审批；把 WorkerScope/Lease/MCP 接到原生会话。
 4. **Usage scope / 全树用量**（EQ-07）与 DSH 取消语义修复（EQ-08），再谈 DSH-03/04/05 的阶段门禁。
+
+## 4. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> 本文档是 P0 第一批验收记录：§1 的实现描述（能力护照契约、cancelTurn 语义、生命周期补丁）、§2 的测试与真机结果、§2.3 的竞态修复均为历史证据，原样保留；§2.2 的取消按钮/信息行在当前代码仍成立（`AgentSessionPanel.tsx:593,873`）。以下条目描述的「当前状态」已过时。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| 头部 状态（行 4） | 已完成第一批 P0；「其余 SPEC 条款未开始」 | 状态已过时：后续批次已落地——Run↔Session 显式归属（v37）、native_session 执行分支、统一权限裁决（REL-03）、宿主 MCP 签发（REL-04/05）、usage scope 字段（REL-07）、会话适配器验证门禁（REL-06） | `src/utility/db/schema.ts:1956-1982`、`src/utility/agent-session/service.ts:1829-1832`、`src/utility/executor/generic-agent.ts:494-504`、`src/utility/executor/task-executor.ts:789-802`、`src/shared/contracts.ts:789-810` |
+| §1.1（行 18） | HC-16 `RuntimeAdapterCapabilityRecord` 映射「只」把已验证的 cli_codex 工区 allowlist 记录表为 `tools.workspace: verified` | 已过时：映射现在也会从宿主会话适配器验证记录（`nativeSession: true` 字段）产生 `native_session: verified` claim（REL-06） | `src/shared/agent-capabilities.ts:329-341`（「REL-06: only an explicit host verification record field may produce a verified native_session claim」） |
+| §2.4（行 90） | 能力护照没有任何 `verified`，也尚未被 TaskExecutor/授权/预算消费；`supportsTurnCancel` 是护照落地前的临时机械开关 | 已过时：护照已接入消费——native_session 准入要求宿主验证的护照（缺验证记录按未验证拒绝）；权限裁决消费护照；取消能力已按护照 `cancel.turn` 收敛（`resolveStopCapabilities`） | `src/shared/execution.ts:319`（`resolution.verified && isAgentCapabilityVerified(passport, 'native_session')`）、`src/utility/agent-session/service.ts:1376-1399`、`service.ts:2401-2406` |
+| §2.4（行 92） | 未做 Run↔Session 归属、Run 级 Grant/Permission、WorkerScope/MCP 接入、用量 scope；这些仍属后续 P0/P1 | 部分已过时：Run↔Session 归属、统一权限裁决、宿主 MCP 接入、usage scope 字段均已落地；统一 Agent Execution Port、DSH 方言迁移、全树取消/全树用量仍未做；WorkerScope 仍未接入会话 | `src/utility/db/schema.ts:1956-1982`、`src/utility/agent-session/service.ts:1829-1832,1940-1956`、`src/shared/contracts.ts:789-810`；`src/utility/agent-session/` 目录无 WorkerScope 引用 |

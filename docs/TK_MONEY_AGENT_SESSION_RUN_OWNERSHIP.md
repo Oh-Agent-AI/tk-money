@@ -106,3 +106,19 @@
   - 缺 `agentSessions` 时创建 Run 前拒绝（任务 `needs_you`，无 Run、无 CLI 回退）；
   - 不支持常驻会话的 Runtime（如 `cli_agy`）在创建 Run 前被 gap 拒绝。
 - 相关测试与 `pnpm run typecheck`、全量回归结果见交付报告；迁移/版本断言已更新为 37。
+
+## 6. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> 本文档记录的 v37 数据模型（§2）、`openForRun` 归属/快照/续接规则（§3.1）、`open()`/`listSessionSummaries` 的 interactive 隔离（§3.2）、native_session 仅宿主可写入与 `mode=agent + executorId=generic_agent` 约束（§3.3）、§5 验证记录均仍成立。以下条目已过时。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| 头部（行 7） | 数据库：`SCHEMA_VERSION = 37`（迁移 `agent_session_run_links_v37`） | 版本事实过时：主线已推进到 `SCHEMA_VERSION = 39`；v37 迁移本身仍在 | `src/utility/db/schema.ts:7`（`export const SCHEMA_VERSION = 39`） |
+| 头部 状态（行 5-6） | 统一 Grant/Permission、预算/WorkerScope 仍未接入 | Grant/Permission 部分已过时：REL-03 已把所有 purpose/surface 的驱动权限请求接入统一宿主授权裁决（绑定执行上下文/Grant/能力护照）；「WorkerScope/预算仍未接入」仍成立 | `src/utility/agent-session/service.ts:72`（`buildSessionExecutionAuthorization`）、`service.ts:1829-1832`、`service.ts:2374-2416` |
+| §3.1（行 47-48） | `cancelRun(runId)` 只取消它的当前根回合 | 行为已扩展：还会把该 Run 仍排在队列里的回合一并置取消信号，且只对 running/queued 的 Run 生效 | `src/utility/agent-session/service.ts:1010-1044`（注释「按 Run 取消它当前的活动/排队回合」） |
+| §3.2（行 53-54） | `task_run` 会话不传交互式 `onPermission`（没答的权限请求按取消处理），直到统一 Grant/Permission 切片接管 | 已过时：task_run 会话同样传 `onPermission`，统一走 `handleSessionPermission` 裁决 | `src/utility/agent-session/service.ts:1829-1832`（「所有 purpose/surface（panel/bot/task_run）统一走同一授权裁决入口」） |
+| §3.3（行 63-64） | 只有绑定了常驻会话 Runtime（`NATIVE_SESSION_RUNTIME_IDS`）才能通过 `executionRuntimeGapReason` | 已过时（native executor）：REL-06 之后列表成员不再自动放行——native_session 准入还要求宿主已验证的会话适配器记录与能力护照 `native_session` | `src/shared/execution.ts:893-898`（「不再因 Runtime 在列表中就放行」）、`src/shared/execution.ts:303-341`、`src/utility/executor/task-executor.ts:789-802` |
+| §3.3（行 65） | 调用入口显式传入 `agentSessions`（`openForRun/send/cancelRun`） | 端口面已扩展：`NativeAgentSessionPort` 现在还含可选 `stopRun`/`getRunStopResult`/`getStopCapabilities`/`closeSession`/`sessionAdapterFingerprint`/`verifyAdapter` | `src/utility/executor/generic-agent.ts:446-457` |
+| §3.3（行 68-70） | `send(sessionId, prompt, { timeoutMs, outputSchema })` | 已过时（Run↔Session）：send 现在还传 `runId` 绑定，服务端校验 Run 与会话链接 | `src/utility/executor/generic-agent.ts:869-874`（`runId: run.id`）、`src/utility/agent-session/service.ts:801,845-861` |
+| §3.3（行 73-75） | AbortSignal abort（如 `cancelTaskRun`）会监听并调用 `agentSessions.cancelRun(run.id)` 取消当前根回合 | 已过时（取消入口）：abort 现在优先调用 `sessions.stopRun(run.id)`（Stop Run：停止回合并请求释放会话/进程），`cancelRun` 只是端口未提供 `stopRun` 时的回退 | `src/utility/executor/generic-agent.ts:864-872`、`src/utility/executor/task-executor.ts:995-1004` |
+| §4（行 82） | native_session「也没有经过能力护照/隔离验证」 | 半过时：「planner 不可选」仍成立；「未经验证」已不成立——执行前强制会话适配器宿主验证，缺失/过期时真实握手探测，未验证则拒绝 | `src/utility/executor/task-executor.ts:789-802`、`src/shared/execution.ts:319`；模型不可选仍由 `src/shared/execution-contract.ts:185`（`RUNTIME_MODES` 枚举）保证 |

@@ -160,3 +160,14 @@ node scripts/dsh-acp-subagent-acceptance.mjs `
 - 下一轮必须先处理：复现首次冷启动超时，决定 `startTimeoutMs`、预热/重试策略、或 DSH profile 首次初始化耗时。不能仅以 warm 成功掩盖冷启失败。
 
 **staging 说明**：验收时把手工 staging 的 runtime 临时放到 `resources/dsh-runtime`（`.gitignore` 忽略，不随本次提交），验完已移回 `.verify/real-machine/dsh-runtime` 保留，避免把仓库的默认启动来源从 external 改成未完成凭据供给的内置版。manifest 是手工创建的 `{schemaVersion:1, package:'@deepseek-ai/dsh', version:'0.3.0-rc.3', node:'24.22.3', platform:'win32-x64', entry:'node_modules/@deepseek-ai/dsh/lib/bin.js', nodeExecutable:'node.exe'}`。`node.exe` 来自本机 DSH 桌面版自带 Node `24.22.3`。内置 `DSH_HOME` 中的账号凭据是手工复制自现有登录（仅本地 `.verify`，未进 git，验收后已删除）。这不是「安装器已实现」。
+
+## 8. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> 本文档是 Stage A 验收记录：§1 结论总表、§2 命令与结果、§3 提交清单、§4/§5 的实测结论与诚实清单、§7 真机记录均为历史证据，原样保留，不在核对范围。以下条目描述的「当时未完成/现状」已被后续提交改变；是否已按当时建议补齐对应真实验收，本核对未查证，以各自验收记录为准。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| §2.7（行 104） | 未做：宿主 MCP server、每会话/任务授权、service/task-executor 注入 pass-through | 代码现状已变（MCP 参数透传）：宿主 ADE MCP（host/凭据/授权/资源）已实现，service 经 `buildSessionDriver` 按会话签发配置并透传驱动；「真实 DSH 的 MCP 端到端验收」是否已完成，本核对未查证 | `src/utility/mcp/ade-mcp-host.ts:197-222`、`src/utility/agent-session/service.ts:1940-1956`、`src/utility/agent-session/driver-factory.ts:33-52` |
+| §4.5（行 123） | DSH-04 目前只是协议传参；在宿主 MCP 工具面/授权完成前不应向 panel/bot 会话默认注工具 | 前半已过时（MCP 参数透传）：宿主 MCP 工具面与每会话授权已实现；注入点在 `buildSessionDriver`，`mcpEnabled` 时对支持 MCP 的常驻运行时会话统一生效，代码不按 surface（panel/bot/task_run）区分 | `src/utility/agent-session/service.ts:1940-1956`、`service.ts:1838-1852` |
+| §5（行 128） | DSH-01 内置布局的真实凭据是手工复制到临时 `DSH_HOME`，不是产品凭据供给 | 作为当时记录成立；现状已变：主进程安全配置按白名单下发 `DEEPSEEK_API_KEY` 的产品凭据供给已实现，内置与外置 DSH 共用同一供给规则 | `src/utility/runtime/dsh-credentials.ts:35-46`、`src/utility/runtime/dsh-acp-client.ts:783-789` |
+| §6.3（行 138） | `TK_MONEY_DSH_SOURCE` 默认 auto 仍是明确的 external fallback（不伪装内置） | 代码现状已变：`auto` 优先内置候选目录（manifest 校验，失败即不可用、不回退外部），候选目录完全不存在才走外部查找并标 `autoFallbackToExternal`；另有 `stage:dsh-runtime`/`verify:dsh-runtime` 脚本做随包分发 | `src/utility/runtime/dsh-runtime.ts:458-499`（「不会回退到外部 DSH」在 `:494`）、`package.json:16-17` |

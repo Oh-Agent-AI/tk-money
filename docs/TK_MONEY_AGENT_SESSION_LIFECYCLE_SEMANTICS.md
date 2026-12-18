@@ -55,3 +55,14 @@
   [Run ↔ Session 显式归属](./TK_MONEY_AGENT_SESSION_RUN_OWNERSHIP.md) 单独记录（仅宿主写入，
   仍待统一能力门禁、Grant/Permission、预算接入）。
 - 权限策略按 Run 授权、全树 token/成本预算、恢复业务副作用。
+
+## 6. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> §1 表格中 cancelTurn/close/resume 三行的语义、§2 的取消边界（AbortController、排队回合不受牵连、幂等返回值、AbortError 归一为 `stopReason: 'cancelled'`、挂起权限按拒绝收尾）、§2 各驱动的真实能力（ACP signal→`session/cancel` 只停根、Codex signal→`turn/interrupt`、zcode 无取消能力）、§3 的 close/resume 流程与 §4 验证记录均仍成立。以下条目已过时或不完整。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| §1（行 7-15） | 会话生命周期只有「取消当前回合 / 结束会话 / 续接会话」三个动作 | 入口清单已不完整（取消入口）：服务与 IPC 后续新增 `cancelRun`（按 Run 取消活动+排队回合）、`closeSession`（显式原生关闭并返回确认的停止结果）、`stopRun`（Stop Run：停止 Run 的全部实际执行），业务 Run 取消走 `TASKS_CANCEL_RUN` → `stopTaskRun` | `src/utility/agent-session/service.ts:1018,1530,1585`、`src/utility/executor/task-executor.ts:482-514`、`src/shared/ipc.ts:177,230` |
+| §2（行 20） | `cancelTurn` 只 abort 这个 controller；不关闭、不清理会话、不影响其他会话 | 行为已扩展（取消入口）：取消当前运行回合时还会一并撤销该会话已签发的浏览器研究 Grant（REL-05）；「不关闭会话/不影响其他会话」仍成立 | `src/utility/agent-session/service.ts:1003-1004`（「REL-05: 取消回合即撤销该会话已签发的浏览器研究 Grant」） |
+| §3 close（行 33-36） | close 的动作：拒绝挂起权限 → 关闭驱动 → 冲刷缓冲 → 记录改 `closed` | 行为已扩展：关闭还会撤销该会话的 ADE MCP 凭据（`finalizeClosedSessionState` 内 `adeMcp.revokeSession`）；其余步骤仍成立 | `src/utility/agent-session/service.ts:1508`、`service.ts:1518-1524` |
+| §5（行 54-56） | Run↔Session 归属「仍待统一能力门禁、Grant/Permission、预算接入」 | Grant/Permission 部分已过时：权限请求已统一接入宿主授权裁决（绑定执行上下文/Grant/能力护照）；native_session 能力门禁（适配器验证）也已落地；预算/WorkerScope 仍未接入 | `src/utility/agent-session/service.ts:1829-1832,2374-2416`、`src/utility/executor/task-executor.ts:789-802` |
