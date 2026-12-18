@@ -8,6 +8,7 @@ import {
   RUNTIME_DESCRIPTORS,
   RUNTIME_PROVIDER_IDS,
   runtimeSessionAttachment,
+  runtimeToolChannel,
   SESSION_DRIVER_RUNTIMES
 } from '../runtime-descriptors'
 import {
@@ -33,7 +34,9 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     expect([...CONTRACT_NATIVE_IDS]).toEqual([...NATIVE_SESSION_RUNTIME_IDS])
     for (const descriptor of Object.values(RUNTIME_DESCRIPTORS)) {
       expect(Object.keys(descriptor).every((key) =>
-        key === 'sessionAttachment' || key === 'driverKind' || key === 'sessionOrder')).toBe(true)
+        key === 'sessionAttachment' || key === 'driverKind' || key === 'sessionOrder' ||
+        key === 'toolChannel')).toBe(true)
+      expect('toolChannel' in descriptor).toBe(true)
       expect('verified' in descriptor).toBe(false)
     }
   })
@@ -63,5 +66,21 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     expect(runtimeSessionAttachment('cli_zcode')).toBe('resumable_cli')
     expect(runtimeSessionAttachment('local_builtin')).toBe('none')
     expect(runtimeSessionAttachment('unknown_runtime')).toBe('none')
+  })
+
+  it('names the tool channel per protocol family and fails closed for unknown ids', () => {
+    // 只有协议上能挂宿主工具的运行时才有通道；写了通道不等于已经接好
+    expect(runtimeToolChannel('cli_dsh')).toBe('session')
+    expect(runtimeToolChannel('cli_mcode')).toBe('session')
+    expect(runtimeToolChannel('cli_codex')).toBe('thread_config')
+    expect(runtimeToolChannel('cli_agy')).toBe('none')
+    expect(runtimeToolChannel('cli_zcode')).toBe('none')
+    expect(runtimeToolChannel('unknown_runtime')).toBe('none')
+    // 没有会话的运行时不可能挂工具
+    for (const id of RUNTIME_PROVIDER_IDS) {
+      if (runtimeSessionAttachment(id) === 'none') {
+        expect(runtimeToolChannel(id)).toBe('none')
+      }
+    }
   })
 })

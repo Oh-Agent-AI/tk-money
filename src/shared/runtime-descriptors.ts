@@ -22,6 +22,14 @@ export type RuntimeDriverKind =
   | 'structured_cli'
   | 'builtin'
 
+/**
+ * 宿主工具（ADE MCP）按哪种协议挂到这条会话上（spec-管家动作化与Agent通道 §7.2、§9.1）：
+ * session = 开会话和续接的请求里带 mcpServers（ACP）；thread_config = 写在线程配置里（Codex app-server）；
+ * sdk = 启动选项里的 MCP 配置（Claude Agent SDK）；none = 这条通道上没有可以挂的会话。
+ * 它只说明协议上怎么挂，不说明已经接好或已验证——那由驱动和宿主验证记录回答。
+ */
+export type RuntimeToolChannel = 'session' | 'thread_config' | 'sdk' | 'none'
+
 export interface RuntimeDescriptor {
   /** persistent = resident process; resumable_cli = one process per message with CLI resume; none = no Agent session. */
   readonly sessionAttachment: RuntimeSessionAttachment
@@ -29,19 +37,34 @@ export interface RuntimeDescriptor {
   readonly driverKind: RuntimeDriverKind
   /** Display/derivation order for session-capable Runtimes (persistent first, then resumable). */
   readonly sessionOrder?: number
+  /** How host tools are mounted onto this Runtime's session protocol. */
+  readonly toolChannel: RuntimeToolChannel
 }
 
-/** Canonical Runtime provider ids, in the historical display/enum order. */
+/**
+ * Canonical Runtime provider ids, in the historical display/enum order.
+ * toolChannel：Claude 的 sdk 驱动和 ZCode 的 app-server 驱动都还没有，Antigravity 接上 ACP 驱动后改成 session。
+ */
 export const RUNTIME_DESCRIPTORS = Object.freeze({
-  cli_agy: { sessionAttachment: 'none', driverKind: 'structured_cli' },
-  cli_codex: { sessionAttachment: 'persistent', driverKind: 'codex_app_server', sessionOrder: 3 },
-  cli_claude: { sessionAttachment: 'none', driverKind: 'structured_cli' },
-  cli_gemini: { sessionAttachment: 'none', driverKind: 'structured_cli' },
-  cli_dsh: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1 },
-  cli_mcode: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 2 },
-  cli_zcode: { sessionAttachment: 'resumable_cli', driverKind: 'resume_cli', sessionOrder: 4 },
-  cli_mmx: { sessionAttachment: 'none', driverKind: 'builtin' },
-  local_builtin: { sessionAttachment: 'none', driverKind: 'builtin' }
+  cli_agy: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
+  cli_codex: {
+    sessionAttachment: 'persistent',
+    driverKind: 'codex_app_server',
+    sessionOrder: 3,
+    toolChannel: 'thread_config'
+  },
+  cli_claude: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
+  cli_gemini: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
+  cli_dsh: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 1, toolChannel: 'session' },
+  cli_mcode: { sessionAttachment: 'persistent', driverKind: 'acp', sessionOrder: 2, toolChannel: 'session' },
+  cli_zcode: {
+    sessionAttachment: 'resumable_cli',
+    driverKind: 'resume_cli',
+    sessionOrder: 4,
+    toolChannel: 'none'
+  },
+  cli_mmx: { sessionAttachment: 'none', driverKind: 'builtin', toolChannel: 'none' },
+  local_builtin: { sessionAttachment: 'none', driverKind: 'builtin', toolChannel: 'none' }
 } as const satisfies Record<string, RuntimeDescriptor>)
 
 export type RuntimeProviderId = keyof typeof RUNTIME_DESCRIPTORS
@@ -112,5 +135,12 @@ export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionD
 export function runtimeSessionAttachment(runtimeId: string): RuntimeSessionAttachment {
   return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId)
     ? RUNTIME_DESCRIPTORS[runtimeId as RuntimeProviderId].sessionAttachment
+    : 'none'
+}
+
+/** How host tools are mounted for a Runtime; unknown ids are 'none' (fail closed). */
+export function runtimeToolChannel(runtimeId: string): RuntimeToolChannel {
+  return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId)
+    ? RUNTIME_DESCRIPTORS[runtimeId as RuntimeProviderId].toolChannel
     : 'none'
 }

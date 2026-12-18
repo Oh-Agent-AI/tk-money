@@ -11,6 +11,7 @@ import {
 import type { AgentSessionHandle } from './session-handle'
 import {
   isSessionDriverRuntime,
+  runtimeToolChannel,
   SESSION_DRIVER_RUNTIMES,
   type SessionDriverRuntime
 } from '../../shared/runtime-descriptors'
@@ -26,12 +27,13 @@ export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionO
 
 /**
  * REL-04: only the ACP drivers (DSH / MiniMax Code) accept host-issued MCP
- * server declarations. Codex app-server and the zcode resume adapter stay on
- * their existing no-MCP behavior and are recorded as unsupported in the
- * support matrix.
+ * server declarations, so the gate follows the descriptor table's
+ * `toolChannel === 'session'`. Codex app-server (thread_config) and the zcode
+ * resume adapter stay on their existing no-MCP behavior and are recorded as
+ * unsupported in the support matrix.
  */
 export function sessionDriverSupportsAdeMcp(runtimeId: string): boolean {
-  return runtimeId === 'cli_dsh' || runtimeId === 'cli_mcode'
+  return runtimeToolChannel(runtimeId) === 'session'
 }
 
 /**
