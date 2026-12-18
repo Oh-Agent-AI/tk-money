@@ -129,7 +129,10 @@ interface Fixture {
   drivers: FakeDriver[]
 }
 
-function setup(behavior: FakeBehavior = {}, serviceOptions: { mcpEnabled?: boolean; mcpTokenTtlMs?: number } = {}): Fixture {
+function setup(
+  behavior: FakeBehavior = {},
+  serviceOptions: { mcpEnabled?: boolean; mcpTokenTtlMs?: number; now?: () => number } = {}
+): Fixture {
   const dir = mkdtempSync(join(tmpdir(), 'rel-04-mcp-'))
   tempDirs.push(dir)
   const workDir = join(dir, 'work')
@@ -274,6 +277,40 @@ describe('REL-04 ADE MCP host credentials and transport', () => {
     const other = credentials.issue('session-b', 100, 3_000)
     expect(credentials.resolve('not-a-real-token', 3_000)).toBeNull()
     expect(credentials.resolve(other.token, 3_001)?.sessionId).toBe('session-b')
+  })
+
+  it('renews a credential on use but never beyond its hard lifetime; without renewal the TTL is absolute', () => {
+    const credentials = new AdeMcpCredentialStore()
+    const renew = { ttlMs: 100, maxLifetimeMs: 250 }
+    const issued = credentials.issue('session-a', 100, 1_000)
+    // 使用一次：有效期滑到 now + TTL
+    expect(credentials.resolve(issued.token, 1_080, renew)?.expiresAt).toBe(1_180)
+    // 再用：本来该到 1_260，但被签发时间 + 总寿命（1_250）封顶
+    expect(credentials.resolve(issued.token, 1_160, renew)?.expiresAt).toBe(1_250)
+    expect(credentials.resolve(issued.token, 1_249, renew)?.expiresAt).toBe(1_250)
+    expect(credentials.resolve(issued.token, 1_250, renew)).toBeNull()
+
+    const plain = credentials.issue('session-b', 100, 2_000)
+    expect(credentials.resolve(plain.token, 2_050)?.expiresAt).toBe(2_100)
+    expect(credentials.resolve(plain.token, 2_100)).toBeNull()
+  })
+
+  it('keeps MCP access across a turn longer than the token TTL while calls keep coming, and expires once idle', async () => {
+    let now = 1_000_000
+    const fx = setup({}, { mcpTokenTtlMs: 100, now: () => now })
+    await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh' })
+    const config = mcpConfigOf(fx.drivers[0]!)
+    const token = tokenOf(config)
+    const list = () => rpc(config, token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+
+    // 每次调用间隔 60ms，小于 100ms 的 TTL；累计 360ms，早已超过签发时的 100ms 有效期
+    for (let call = 0; call < 6; call += 1) {
+      now += 60
+      expect((await list()).status).toBe(200)
+    }
+    // 之后闲置超过一个 TTL：令牌失效
+    now += 101
+    expect((await list()).status).toBe(401)
   })
 
   it('injects host config on new/resume, rotates token, keeps tokens out of events/audit, and leaves unsupported runtimes without MCP', async () => {

@@ -185,7 +185,17 @@ export class AdeMcpCredentialStore {
     return { ...record, token }
   }
 
-  resolve(token: string, nowMs: number): AdeMcpCredential | null {
+  /**
+   * Resolve a bearer token. With `renew`, a still-valid credential slides forward on
+   * use: its expiry moves to now + ttlMs, never beyond issuedAt + maxLifetimeMs. A long
+   * active turn keeps its access, while an idle or leaked token still dies within one
+   * TTL of its last use and always by the hard limit.
+   */
+  resolve(
+    token: string,
+    nowMs: number,
+    renew?: { ttlMs: number; maxLifetimeMs: number }
+  ): AdeMcpCredential | null {
     if (typeof token !== 'string' || !token.trim()) return null
     const hash = hashToken(token.trim())
     const record = this.byHash.get(hash)
@@ -193,6 +203,10 @@ export class AdeMcpCredentialStore {
     if (nowMs >= record.expiresAt) {
       this.removeHash(hash)
       return null
+    }
+    if (renew) {
+      const next = Math.min(nowMs + renew.ttlMs, record.issuedAt + renew.maxLifetimeMs)
+      if (next > record.expiresAt) record.expiresAt = next
     }
     return record
   }
