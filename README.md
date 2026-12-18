@@ -45,7 +45,7 @@ pnpm dev
 
 ## 本地数据与开发
 
-桌面端默认将 SQLite 数据库保存在 Electron 用户数据目录下的 `ade-data/ade.sqlite`。开发时可通过 `ADE_DB_PATH` 指定独立的数据库文件。项目工作目录可在 Bot 设置中查看。
+桌面端默认将 SQLite 数据库保存在 Electron 用户数据目录下的 `ade-data/ade.sqlite`。开发时可通过 `ADE_DB_PATH` 指定独立的数据库文件。项目工作目录可在 Bot 设置中查看。其余宿主环境变量开关（DSH 来源选择、安全护栏等）见[宿主环境变量开关说明](docs/TK_MONEY_HOST_ENV_SWITCHES.md)。
 
 | 命令 | 用途 |
 |---|---|
