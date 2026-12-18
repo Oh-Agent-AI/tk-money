@@ -152,11 +152,14 @@ export interface InterpretResult {
   modelUsed: string | null
 }
 
+// 三个可空字段用 nullish（键可以缺失，缺失等同 null）：真实模型会省略「本轮用不上」的字段，
+// 实测（2026-12-18，DSH 账号路由）第一条闲聊只回 {intent, reply}，不给 goalText / control；
+// nullable 只容许值为 null，键缺失仍是 Required，会把合规回复错杀成「不符合约定格式」。
 const ConversationCliSchema = z.object({
   intent: z.enum(['chat', 'goal', 'status_question', 'control']),
-  reply: z.string().nullable(),
-  goalText: z.string().nullable(),
-  control: z.enum(['pause', 'resume']).nullable()
+  reply: z.string().nullish(),
+  goalText: z.string().nullish(),
+  control: z.enum(['pause', 'resume']).nullish()
 })
 
 const CONVERSATION_JSON_SCHEMA: Record<string, unknown> = {
@@ -301,11 +304,11 @@ export async function interpretWithRuntime(
   const result: InterpretResult = {
     intent: parsed.intent,
     // 只有 chat 使用模型写的 reply；status_question 仍出确定性报告
-    reply: parsed.intent === 'chat' ? clampReply(parsed.reply) : null,
+    reply: parsed.intent === 'chat' ? clampReply(parsed.reply ?? null) : null,
     // goal 用整理后的目标描述，没有就退回 CEO 原话
     goalText:
       parsed.intent === 'goal' ? (parsed.goalText?.trim() || text.trim()) : null,
-    control: parsed.intent === 'control' ? parsed.control : null,
+    control: parsed.intent === 'control' ? (parsed.control ?? null) : null,
     modelUsed
   }
   assertUsableInterpretation(result)
