@@ -3,7 +3,12 @@ import { appendFileSync } from 'node:fs'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
-import { killProcessTree } from '../runtime/run-controller'
+import {
+  captureProcessTree,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from '../runtime/run-controller'
 import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
@@ -235,6 +240,7 @@ interface CliTrackedProcess {
   isExited: () => boolean
   kill: () => void
   exited: Promise<void>
+  treeSnapshot: ProcessTreeSnapshot | null
 }
 
 function runProcess(
@@ -266,25 +272,27 @@ function runProcess(
       exited = true
       resolveExited()
     }
-    const kill = (): void => {
-      if (child.pid) {
-        killProcessTree(child.pid)
-      } else {
-        try {
-          child.kill()
-        } catch {
-          // already exited
+    const proc: CliTrackedProcess = {
+      child,
+      exited: exitedPromise,
+      isExited: () => exited || child.exitCode !== null || child.signalCode !== null,
+      treeSnapshot: null,
+      kill: () => {
+        if (child.pid) {
+          if (!proc.treeSnapshot) proc.treeSnapshot = captureProcessTree(child.pid)
+          killProcessTree(child.pid)
+        } else {
+          try {
+            child.kill()
+          } catch {
+            // already exited
+          }
         }
       }
     }
     child.once('exit', markExited)
     child.once('close', markExited)
-    onProcess?.({
-      child,
-      exited: exitedPromise,
-      isExited: () => exited || child.exitCode !== null || child.signalCode !== null,
-      kill
-    })
+    onProcess?.(proc)
 
     const cleanup = () => clearTimeout(timeoutTimer)
     const settleResolve = (value: RunProcessResult) => {
@@ -303,12 +311,15 @@ function runProcess(
     const timeoutTimer = setTimeout(() => {
       if (settled) return
       timedOut = true
-      kill()
+      proc.kill()
       // 给进程树一点退出时间；仍未退出也按超时返回（TimeoutError，不混同 cancelled）
       const grace = setTimeout(() => {
-        settleReject(
-          createStopTimeoutError(`${runtimeId} 在 ${timeoutMs}ms 内未完成（超时 timeout），已终止进程树`)
-        )
+        void (async () => {
+          if (proc.treeSnapshot) await waitForProcessTreeExit(proc.treeSnapshot, 500)
+          settleReject(
+            createStopTimeoutError(`${runtimeId} 在 ${timeoutMs}ms 内未完成（超时 timeout），已终止进程树`)
+          )
+        })()
       }, 1_500)
       grace.unref()
     }, timeoutMs)
@@ -478,19 +489,25 @@ export class CliResumeSession implements AgentSessionHandle {
 
   async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
     const proc = this.activeProcess
-    if (!proc || proc.isExited()) return true
-    return await new Promise<boolean>((resolve) => {
-      let done = false
-      const finish = (value: boolean): void => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve(value)
-      }
-      const timer = setTimeout(() => finish(proc.isExited()), timeoutMs)
-      timer.unref()
-      void proc.exited.then(() => finish(true))
-    })
+    if (!proc) return true
+    const startedAt = Date.now()
+    if (!proc.isExited()) {
+      const rootExited = await new Promise<boolean>((resolve) => {
+        let done = false
+        const finish = (value: boolean): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve(value)
+        }
+        const timer = setTimeout(() => finish(proc.isExited()), timeoutMs)
+        timer.unref()
+        void proc.exited.then(() => finish(true))
+      })
+      if (!rootExited) return false
+    }
+    if (!proc.treeSnapshot) return true
+    return await waitForProcessTreeExit(proc.treeSnapshot, Math.max(0, timeoutMs - (Date.now() - startedAt)))
   }
 
   async waitForExit(timeoutMs = 3_000): Promise<void> {

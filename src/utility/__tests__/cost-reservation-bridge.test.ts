@@ -9,6 +9,7 @@ import { setProductionBudget } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runFastCloneReplication } from '../replication/four-a-bridge'
+import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
 import { getToolSpec } from '../tools/tool-registry'
 
 const execFileAsync = promisify(execFile)
@@ -215,6 +216,39 @@ describe('four-a-bridge 预占生命周期（mock generator，不调用真实网
       expect(f.store.getTask(f.task.id)?.actualCostUsd).toBe(0)
       const audits = f.store.listAuditLogs(f.project.id, 200)
       expect(audits.some((log) => log.action === 'cost.reservation_release')).toBe(true)
+    } finally {
+      f.store.close()
+    }
+  })
+
+  it('取消但停止未确认/付费请求可能在途：不释放预占，保持 reserved 待对账并上抛取消错误', async () => {
+    const f = setupBridge({ mockImplementedTool: true })
+    const controller = new AbortController()
+    try {
+      const pendingPaidGenerator = (async () => {
+        controller.abort()
+        attachLocalProcessStopEvidence(controller.signal, {
+          started: true,
+          processExited: true,
+          paidRequestInFlight: true,
+          detail: 'MiniMax 进程树已退出，但付费媒体请求可能仍在途'
+        })
+        throw Object.assign(new Error('cancelled after paid request sent'), { name: 'AbortError' })
+      }) as unknown as Parameters<typeof runFastCloneReplication>[0]['mmxGeneratorOverride']
+      await expect(runFastCloneReplication({
+        store: f.store, guardrails: f.guardrails, dataDir, input: f.input,
+        mmxCharge: f.mmxCharge, mmxGeneratorOverride: pendingPaidGenerator,
+        signal: controller.signal
+      })).rejects.toThrow(/cancelled after paid request sent/)
+      const reservation = f.store.listProductionReservations(f.project.id)[0]
+      expect(reservation).toMatchObject({ status: 'reserved', receiptId: null, resolvedAt: null })
+      expect(f.store.pendingProductionUsd({ projectId: f.project.id }, 'day')).toBe(1.5)
+      expect(f.store.getTask(f.task.id)?.actualCostUsd).toBe(0)
+      const audits = f.store.listAuditLogs(f.project.id, 200)
+      const unknown = audits.find((log) => log.action === 'cost.reservation_outcome_unknown')
+      expect(unknown).toBeTruthy()
+      expect(unknown!.metadataJson).toContain('"stopUnconfirmed":true')
+      expect(audits.some((log) => log.action === 'cost.reservation_release')).toBe(false)
     } finally {
       f.store.close()
     }

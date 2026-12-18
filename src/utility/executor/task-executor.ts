@@ -53,6 +53,8 @@ import {
   buildLocalProcessStopResult,
   classifyAgentRunStop,
   getLocalProcessStopEvidence,
+  isTimeoutStopError,
+  isUnknownStopError,
   setLocalProcessStopEvidence,
   type AgentRunStopResult
 } from '../agent-session/stop-result'
@@ -1236,10 +1238,32 @@ export async function runTaskExecutor(
     finalizeResumeLease(result.run.status === 'succeeded' ? 'completed' : 'waiting')
     return result
   } catch (err) {
-    if (controller.signal.aborted || isAbortError(err)) {
+    const userStop = controller.signal.aborted || isAbortError(err)
+    const timeoutStop = err instanceof Error && err.name === 'TimeoutError'
+    const unknownStop = isUnknownStopError(err)
+    const timeoutEvidence =
+      isTimeoutStopError(err) && getLocalProcessStopEvidence(controller.signal)?.timedOut === true
+    if (userStop || timeoutStop || unknownStop || timeoutEvidence) {
       const sessions = options.agentSessions
       const isNativeSession = isNativeSessionRun
       let stopForDecision: AgentRunStopResult
+      if (!userStop) {
+        // 系统自动超时/执行状态未知与用户主动停止遵循同一套资源保护：先持久化阻断，再请求/核实停止。
+        const preliminaryOutcome = timeoutStop || timeoutEvidence ? 'timeout' : 'unknown'
+        try {
+          setAgentRunStopBlock(
+            store,
+            run.id,
+            `停止未确认（${preliminaryOutcome}）：系统自动超时或执行状态未知，等待停止与在途结算确认`,
+            nowIso()
+          )
+        } catch (error) {
+          appendExecutorLog(
+            logPath,
+            `[executor] preliminary stop-block persist failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      }
       if (isNativeSession) {
         let stop: AgentRunStopResult | null = null
         if (sessions && typeof sessions.getRunStopResult === 'function') {
@@ -1405,50 +1429,57 @@ export async function runTaskExecutor(
           `[executor] stop-block clear failed run=${run.id}: ${error instanceof Error ? error.message : String(error)}`
         )
       }
-      appendExecutorLog(logPath, `[executor] cancelled run=${run.id}; reverting task without failure`)
-      const latestRun = store.getAgentRun(run.id)
-      const cancelledRun =
-        latestRun && latestRun.status === 'cancelled'
-          ? latestRun
-          : store.updateAgentRun(run.id, {
-              status: 'cancelled',
-              summary: '执行已被用户取消',
-              finishedAt: nowIso()
-            })
+      if (userStop) {
+        appendExecutorLog(logPath, `[executor] cancelled run=${run.id}; reverting task without failure`)
+        const latestRun = store.getAgentRun(run.id)
+        const cancelledRun =
+          latestRun && latestRun.status === 'cancelled'
+            ? latestRun
+            : store.updateAgentRun(run.id, {
+                status: 'cancelled',
+                summary: '执行已被用户取消',
+                finishedAt: nowIso()
+              })
 
-      // A cancelled run must not leave the task looking in-progress with no active run.
-      const revertStatus: TaskStatus = 'todo'
-      const revertedTask = store.transitionTask({
-        taskId: task.id,
-        toStatus: revertStatus,
-        actor: task.agentRole,
-        reason: `执行记录 ${run.id} 已取消，已回退状态并保留历史产物`
-      })
+        // A cancelled run must not leave the task looking in-progress with no active run.
+        const revertStatus: TaskStatus = 'todo'
+        const revertedTask = store.transitionTask({
+          taskId: task.id,
+          toStatus: revertStatus,
+          actor: task.agentRole,
+          reason: `执行记录 ${run.id} 已取消，已回退状态并保留历史产物`
+        })
 
-      store.recordActivity({
-        projectId: task.projectId,
-        accountTrackId: task.accountTrackId,
-        taskId: task.id,
-        actor: task.agentRole,
-        action: 'agent_run.cancelled',
-        eventType: 'run_cancelled',
-        decision: 'allowed',
-        reason: `执行记录 ${run.id} 已取消，任务已恢复为 ${revertStatus}`,
-        metadata: {
-          runId: run.id,
-          runtimeId: binding.runtimeId,
-          revertedStatus: revertStatus,
-          stopOutcome: stopForDecision.outcome,
-          stopScope: stopForDecision.scope,
-          stopMechanism: stopForDecision.mechanism,
-          stopDescendants: stopForDecision.descendants,
-          stopStage: stopForDecision.stage,
-          stopInFlight: stopForDecision.inFlight
-        }
-      })
+        store.recordActivity({
+          projectId: task.projectId,
+          accountTrackId: task.accountTrackId,
+          taskId: task.id,
+          actor: task.agentRole,
+          action: 'agent_run.cancelled',
+          eventType: 'run_cancelled',
+          decision: 'allowed',
+          reason: `执行记录 ${run.id} 已取消，任务已恢复为 ${revertStatus}`,
+          metadata: {
+            runId: run.id,
+            runtimeId: binding.runtimeId,
+            revertedStatus: revertStatus,
+            stopOutcome: stopForDecision.outcome,
+            stopScope: stopForDecision.scope,
+            stopMechanism: stopForDecision.mechanism,
+            stopDescendants: stopForDecision.descendants,
+            stopStage: stopForDecision.stage,
+            stopInFlight: stopForDecision.inFlight
+          }
+        })
 
-      finalizeResumeLease('cancelled')
-      return { task: revertedTask, run: cancelledRun }
+        finalizeResumeLease('cancelled')
+        return { task: revertedTask, run: cancelledRun }
+      }
+      // 自动超时/停止状态未知已通过同一停止判定确认停止：不标记为取消，按普通失败路径收尾并释放资源。
+      appendExecutorLog(
+        logPath,
+        `[executor] timeout/unknown stop confirmed run=${run.id} outcome=${stopForDecision.outcome}; recording failure`
+      )
     }
 
     const errMsg = err instanceof Error ? err.message : String(err)

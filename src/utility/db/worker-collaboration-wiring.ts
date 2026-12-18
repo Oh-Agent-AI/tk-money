@@ -586,10 +586,13 @@ export function reconcileStopBlockedExecutorCollaboration(
       reason,
       now
     })
-    // 人工核实停止并完成资源对账后，解除该任务剩余的已阻断租约与停止阻断标记；任务本身仍需人工决定是否重新派工。
-    remainingBlockedLeaseIds = releaseBlockedTaskLeases(store, reconciled.scope.taskId, now)
+    // 单 Scope 对账只释放并解除当前 Scope；同一任务下其他尚未核实的阻断租约/Run 保持原状，
+    // 仅在任务已无任何未核实阻断时才清除任务级停止文案。
+    remainingBlockedLeaseIds = listStopBlockedWorkerLeases(store, {
+      taskId: reconciled.scope.taskId
+    }).map((lease) => lease.id)
     const stillBlockedRun = hasUnresolvedStopBlockedRun(store, reconciled.scope.taskId)
-    const stillBlockedLease = listStopBlockedWorkerLeases(store, { taskId: reconciled.scope.taskId }).length > 0
+    const stillBlockedLease = remainingBlockedLeaseIds.length > 0
     const task = store.getTask(reconciled.scope.taskId)
     if (task && isUnresolvedStopBlockReason(task.blockedReason) && !stillBlockedRun && !stillBlockedLease) {
       clearTaskStopBlockedReasonDirect(store, task.id, now)

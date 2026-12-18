@@ -2,7 +2,18 @@ import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
-import { createAbortError, killProcessTree } from './run-controller'
+import {
+  captureProcessTree,
+  createAbortError,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from './run-controller'
+import {
+  attachLocalProcessStopEvidence,
+  createStopTimeoutError,
+  getLocalProcessStopEvidence
+} from '../agent-session/stop-result'
 
 export interface MmxVideoArgsOptions {
   prompt: string
@@ -170,6 +181,15 @@ async function runMmxCommand(opts: {
   const startedAt = Date.now()
 
   if (opts.signal?.aborted) {
+    const existingEvidence = getLocalProcessStopEvidence(opts.signal)
+    if (!existingEvidence || existingEvidence.started === false || existingEvidence.processExited) {
+      attachLocalProcessStopEvidence(opts.signal, {
+        started: false,
+        processExited: true,
+        paidRequestInFlight: false,
+        detail: `MiniMax ${opts.label} 在启动子进程前已收到取消请求，没有残留进程或付费请求`
+      })
+    }
     throw createAbortError(`MiniMax ${opts.label} run aborted before start`)
   }
 
@@ -209,6 +229,7 @@ async function runMmxCommand(opts: {
     let timedOut = false
     let settled = false
     let killFallbackTimer: NodeJS.Timeout | null = null
+    let treeSnapshot: ProcessTreeSnapshot | null = null
 
     const child = spawn(resolved.executable, fullArgs, {
       cwd,
@@ -216,6 +237,12 @@ async function runMmxCommand(opts: {
       windowsHide: true,
       stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env
+    })
+    attachLocalProcessStopEvidence(opts.signal, {
+      started: true,
+      processExited: false,
+      paidRequestInFlight: true,
+      detail: `MiniMax ${opts.label} 子进程已启动，付费媒体请求可能仍在途`
     })
 
     const cleanup = () => {
@@ -243,8 +270,27 @@ async function runMmxCommand(opts: {
       resolveRun(val)
     }
 
+    const attachKillEvidence = async (waitMs: number, timedOutByTimer: boolean): Promise<boolean> => {
+      const treeExited = treeSnapshot
+        ? await waitForProcessTreeExit(treeSnapshot, waitMs)
+        : false
+      attachLocalProcessStopEvidence(opts.signal, {
+        started: true,
+        processExited: treeExited,
+        paidRequestInFlight: true,
+        ...(treeExited ? {} : { timedOut: true }),
+        detail: treeExited
+          ? `MiniMax ${opts.label} 进程树已确认退出，但付费媒体请求结果仍未知，保持待核实`
+          : timedOutByTimer
+            ? `MiniMax ${opts.label} 超时后仍未确认整棵进程树退出`
+            : `MiniMax ${opts.label} 子进程已关闭但仍有后代进程存活，且付费媒体请求可能仍在途`
+      })
+      return treeExited
+    }
+
     const triggerKillWithFallback = (reasonErr: Error) => {
       if (child.pid) {
+        if (!treeSnapshot) treeSnapshot = captureProcessTree(child.pid)
         killProcessTree(child.pid)
       } else {
         try {
@@ -255,8 +301,11 @@ async function runMmxCommand(opts: {
       }
       if (!killFallbackTimer) {
         killFallbackTimer = setTimeout(() => {
-          settleReject(reasonErr)
-        }, 1_500)
+          void (async () => {
+            await attachKillEvidence(500, true)
+            settleReject(reasonErr)
+          })()
+        }, 2_500)
         killFallbackTimer.unref()
       }
     }
@@ -287,7 +336,7 @@ async function runMmxCommand(opts: {
         `\n[${new Date().toISOString()}] [timeout] Exceeded ${opts.timeoutMs}ms; terminating mmx process tree\n`
       )
       triggerKillWithFallback(
-        new Error(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`)
+        createStopTimeoutError(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`)
       )
     }, opts.timeoutMs)
     timeoutTimer.unref()
@@ -318,14 +367,23 @@ async function runMmxCommand(opts: {
     })
 
     child.on('close', (code, sig) => {
-      if (aborted) {
-        settleReject(createAbortError(`MiniMax ${opts.label} cancelled`))
+      if (aborted || timedOut) {
+        const reasonErr = aborted
+          ? createAbortError(`MiniMax ${opts.label} cancelled`)
+          : createStopTimeoutError(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`)
+        void (async () => {
+          await attachKillEvidence(2_000, timedOut)
+          settleReject(reasonErr)
+        })()
         return
       }
-      if (timedOut) {
-        settleReject(new Error(`MiniMax ${opts.label} timed out after ${opts.timeoutMs}ms`))
-        return
-      }
+      // 正常 close 只代表直属子进程关闭；不凭 close 宣称整棵进程树退出。
+      attachLocalProcessStopEvidence(opts.signal, {
+        started: true,
+        processExited: false,
+        paidRequestInFlight: false,
+        detail: `MiniMax ${opts.label} 子进程已关闭（code=${code ?? 'null'} signal=${sig ?? 'null'}），尚未核实整棵进程树退出`
+      })
       settleResolve({
         stdout: stdoutBuf,
         stderr: stderrBuf,

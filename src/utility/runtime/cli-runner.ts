@@ -19,8 +19,14 @@ import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runDshAcp } from './dsh-acp-client'
-import { createAbortError, killProcessTree } from './run-controller'
-import { attachLocalProcessStopEvidence } from '../agent-session/stop-result'
+import {
+  captureProcessTree,
+  createAbortError,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from './run-controller'
+import { attachLocalProcessStopEvidence, createStopTimeoutError } from '../agent-session/stop-result'
 
 export type BrainCliRuntimeId = Exclude<RuntimeProviderId, 'local_builtin' | 'cli_mmx'>
 
@@ -1289,6 +1295,7 @@ async function executeStructuredCli<T>(
     let timedOut = false
     let settled = false
     let killFallbackTimer: NodeJS.Timeout | null = null
+    let treeSnapshot: ProcessTreeSnapshot | null = null
     let violationError: Error | null = null
     let codexEventLineBuffer = ''
     const monitorCodexTools = req.runtimeId === 'cli_codex' && req.hostToolsOnly === true
@@ -1331,8 +1338,26 @@ async function executeStructuredCli<T>(
       resolveRun(val)
     }
 
+    const attachKillEvidence = async (waitMs: number, timeoutDetail: boolean): Promise<boolean> => {
+      const treeExited = treeSnapshot
+        ? await waitForProcessTreeExit(treeSnapshot, waitMs)
+        : false
+      attachLocalProcessStopEvidence(req.signal, {
+        started: true,
+        processExited: treeExited,
+        ...(treeExited ? {} : { timedOut: true }),
+        detail: treeExited
+          ? '旧 CLI 子进程及后代进程树已确认退出'
+          : timeoutDetail
+            ? '终止进程树后仍未确认整棵进程树退出（含后代进程）'
+            : '子进程已关闭但仍有后代进程存活或无法确认进程树退出'
+      })
+      return treeExited
+    }
+
     const triggerKillWithFallback = (reasonErr: Error) => {
       if (child.pid) {
+        if (!treeSnapshot) treeSnapshot = captureProcessTree(child.pid)
         killProcessTree(child.pid)
       } else {
         try {
@@ -1343,14 +1368,11 @@ async function executeStructuredCli<T>(
       }
       if (!killFallbackTimer) {
         killFallbackTimer = setTimeout(() => {
-          attachLocalProcessStopEvidence(req.signal, {
-            started: true,
-            processExited: false,
-            timedOut: true,
-            detail: '终止进程树后 1.5s 内未收到子进程退出确认'
-          })
-          settleReject(reasonErr)
-        }, 1_500)
+          void (async () => {
+            await attachKillEvidence(500, true)
+            settleReject(reasonErr)
+          })()
+        }, 2_500)
         killFallbackTimer.unref()
       }
     }
@@ -1407,7 +1429,7 @@ async function executeStructuredCli<T>(
         `\n[${new Date().toISOString()}] [timeout] Exceeded ${timeoutMs}ms; terminating process tree\n`
       )
       triggerKillWithFallback(
-        new Error(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`)
+        createStopTimeoutError(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`)
       )
     }, timeoutMs)
     timeoutTimer.unref()
@@ -1457,29 +1479,27 @@ async function executeStructuredCli<T>(
     })
 
     child.on('close', (code, sig) => {
-      attachLocalProcessStopEvidence(req.signal, {
-        started: true,
-        processExited: true,
-        detail: aborted
-          ? '旧 CLI 子进程/进程树在取消后已确认退出'
-          : `旧 CLI 子进程已退出（code=${code ?? 'null'} signal=${sig ?? 'null'}）`
-      })
       if (monitorCodexTools && !violationError && codexEventLineBuffer.trim()) {
         inspectCodexEventLine(codexEventLineBuffer)
         codexEventLineBuffer = ''
       }
-      if (aborted) {
-        settleReject(createAbortError(`CLI run for ${req.runtimeId} cancelled`))
+      if (aborted || timedOut || violationError) {
+        const reasonErr = aborted
+          ? createAbortError(`CLI run for ${req.runtimeId} cancelled`)
+          : violationError ??
+            createStopTimeoutError(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`)
+        void (async () => {
+          await attachKillEvidence(2_000, Boolean(timedOut || violationError))
+          settleReject(reasonErr)
+        })()
         return
       }
-      if (violationError) {
-        settleReject(violationError)
-        return
-      }
-      if (timedOut) {
-        settleReject(new Error(`CLI runtime "${req.runtimeId}" timed out after ${timeoutMs}ms`))
-        return
-      }
+      // 正常 close 只代表直属子进程已关闭，不直接宣称整棵进程树已退出。
+      attachLocalProcessStopEvidence(req.signal, {
+        started: true,
+        processExited: false,
+        detail: `旧 CLI 子进程已关闭（code=${code ?? 'null'} signal=${sig ?? 'null'}），尚未核实整棵进程树退出`
+      })
       settleResolve({
         stdout: stdoutBuf,
         stderr: stderrBuf,

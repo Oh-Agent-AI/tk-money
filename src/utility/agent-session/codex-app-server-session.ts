@@ -3,7 +3,13 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
-import { createAbortError, killProcessTree } from '../runtime/run-controller'
+import {
+  captureProcessTree,
+  createAbortError,
+  killProcessTree,
+  waitForProcessTreeExit,
+  type ProcessTreeSnapshot
+} from '../runtime/run-controller'
 import {
   createStopTimeoutError,
   type AgentStopResult
@@ -154,6 +160,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   private readonly log: (line: string) => void
   private child: ChildProcessWithoutNullStreams | null = null
+  private stopTreeSnapshot: ProcessTreeSnapshot | null = null
   private rl: ReturnType<typeof createInterface> | null = null
   private pending = new Map<
     number,
@@ -891,7 +898,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
   }
 
   private killChild(): void {
-    if (this.child?.pid) killProcessTree(this.child.pid)
+    if (this.child?.pid) {
+      if (!this.stopTreeSnapshot) this.stopTreeSnapshot = captureProcessTree(this.child.pid)
+      killProcessTree(this.child.pid)
+    }
   }
 
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
@@ -902,21 +912,26 @@ export class CodexAppServerSession implements AgentSessionHandle {
   async waitForExitConfirmed(timeoutMs = 3_000): Promise<boolean> {
     const child = this.child
     if (!child) return true
-    if (child.exitCode !== null || child.signalCode !== null) return true
-    return await new Promise<boolean>((resolve) => {
-      let done = false
-      const finish = (value: boolean): void => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve(value)
-      }
-      const timer = setTimeout(() => {
-        finish(child.exitCode !== null || child.signalCode !== null)
-      }, timeoutMs)
-      timer.unref()
-      child.once('exit', () => finish(true))
-    })
+    const startedAt = Date.now()
+    if (child.exitCode === null && child.signalCode === null) {
+      const rootExited = await new Promise<boolean>((resolve) => {
+        let done = false
+        const finish = (value: boolean): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve(value)
+        }
+        const timer = setTimeout(() => {
+          finish(child.exitCode !== null || child.signalCode !== null)
+        }, timeoutMs)
+        timer.unref()
+        child.once('exit', () => finish(true))
+      })
+      if (!rootExited) return false
+    }
+    if (!this.stopTreeSnapshot) return true
+    return await waitForProcessTreeExit(this.stopTreeSnapshot, Math.max(0, timeoutMs - (Date.now() - startedAt)))
   }
 
   /**
@@ -972,6 +987,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
       // ignore
     }
     this.rl?.close()
+    if (this.child?.pid && !this.stopTreeSnapshot) {
+      this.stopTreeSnapshot = captureProcessTree(this.child.pid)
+    }
     try {
       // 先直接结束直属子进程，taskkill 作为兜底；Windows 上能让 cwd 更快释放
       this.child?.kill()
