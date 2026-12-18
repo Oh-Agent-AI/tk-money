@@ -133,6 +133,40 @@ process.on('SIGTERM', () => process.exit(0))
     expect(log).toContain('session/set_config_option')
   })
 
+  it('reports modelUsed as unknown when the session never advertised a way to deliver the requested model', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-no-model', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`)
+    const logPath = join(makeTempDir('dsh-log-'), 'run.log')
+    const session = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: makeTempDir('dsh-no-model-'),
+      modelOverride: 'deepseek-official/deepseek-v4-pro',
+      logPath,
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      const started = await session.start()
+      expect(started.sessionId).toBe('sess-no-model')
+      // 请求的模型没有真正下发（Agent 沿用自身默认值）：实际模型对宿主未知
+      expect(started.modelUsed).toBeNull()
+      expect(readFileSync(logPath, 'utf-8')).toContain('modelUsed stays unknown')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
   it('forwards caller-provided mcpServers to its internal session/new and keeps [] by default', async () => {
     const script = makeAgentScript(`${PREAMBLE}
 let received = null

@@ -922,6 +922,8 @@ export class DshAcpSession {
         : []
 
       const requestedModel = this.opts.modelOverride?.trim()
+      // modelUsed 只记真正下发给 Agent 的模型：会话没宣告模型选项、Agent 沿用自身默认值时，
+      // 实际模型对宿主未知（保持 null），不能把请求值冒充成已生效的模型。
       if (requestedModel) {
         if (this.runtimeId === 'cli_dsh') {
           // DSH 专属：把用户填的模型解析成 provider/model tuple
@@ -933,17 +935,18 @@ export class DshAcpSession {
               configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
               value: resolvedModel.value
             })
+            this.modelUsedValue = resolvedModel.label
           } else {
             const models = asRecord(session?.models)
             if (Array.isArray(models?.availableModels)) {
               await this.request('session/set_model', { sessionId, modelId: resolvedModel.value })
+              this.modelUsedValue = resolvedModel.label
             } else {
               this.log(
-                `[${new Date().toISOString()}] [model] session did not advertise models; keeping CLI default (requested ${requestedModel})\n`
+                `[${new Date().toISOString()}] [model] session did not advertise models; keeping CLI default (requested ${requestedModel}); modelUsed stays unknown\n`
               )
             }
           }
-          this.modelUsedValue = resolvedModel.label
         } else {
           // 通用规则：模型值原样下发，不走 DSH 的 provider/model 解析
           const modelOption = genericModelOptionOf(configOptions)
@@ -953,13 +956,13 @@ export class DshAcpSession {
               configId: typeof modelOption.id === 'string' ? modelOption.id : 'model',
               value: requestedModel
             })
+            this.modelUsedValue = requestedModel
           } else {
             // Agent 常常在会话打开或跑过一次之后才宣告选项：没宣告就跳过，不失败
             this.log(
-              `[${new Date().toISOString()}] [model] session did not advertise a model option; keeping CLI default (requested ${requestedModel})\n`
+              `[${new Date().toISOString()}] [model] session did not advertise a model option; keeping CLI default (requested ${requestedModel}); modelUsed stays unknown\n`
             )
           }
-          this.modelUsedValue = requestedModel
         }
       }
 

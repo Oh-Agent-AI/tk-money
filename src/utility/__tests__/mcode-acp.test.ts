@@ -130,6 +130,8 @@ rl.on('line', (line) => {
       // 未宣告对应选项：跳过且不报错
       const started = await session.start()
       expect(started.sessionId).toBe('mvs-2')
+      // 请求的模型没有真正下发：实际模型对宿主未知，不能把请求值当成已生效的模型
+      expect(started.modelUsed).toBeNull()
       const result = await session.prompt('hi', { timeoutMs: 15_000 })
       expect(JSON.parse(result.text)).toEqual({ setCalls: [] })
       const log = readFileSync(logPath, 'utf-8')
