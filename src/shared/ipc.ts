@@ -175,6 +175,7 @@ export const IPC_CHANNELS = {
   TASKS_READ_CONTENT_PACKAGE: 'ade:tasks:readContentPackage',
   TASKS_RUN_EXECUTOR: 'ade:tasks:runExecutor',
   TASKS_CANCEL_RUN: 'ade:tasks:cancelRun',
+  TASKS_RECONCILE_STOP: 'ade:tasks:reconcileStop',
   TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
   TASKS_LIST_RUNS: 'ade:tasks:listRuns',
   BROWSER_PAGE_LEASE_CLAIM: 'ade:browser:pageLeaseClaim',
@@ -404,6 +405,11 @@ export interface AdeRendererApi {
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
     runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<{ task: Task; run: AgentRun }>
     cancelRun(runId: string): Promise<{ cancelled: boolean; run: AgentRun | null }>
+    /**
+     * REL-10：人工核实"停止未确认/在途未结算"的任务确实已停止后，释放被阻断的资源租约并解除重新派工的阻断。
+     * reason 必填并写入审计；不自动重新执行任务。
+     */
+    reconcileStop(taskId: string, reason: string): Promise<Task>
     getRunLog(runId: string): Promise<{ runId: string; log: string; logPath: string | null }>
     listRuns(taskId: string): Promise<AgentRun[]>
   }

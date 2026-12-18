@@ -108,13 +108,8 @@ export function mustHoldResourcesForRunStop(result: AgentRunStopClassificationIn
   return disposition === 'unconfirmed' || disposition === 'in_flight'
 }
 
-/** 任务被停止阻断守卫写入的阻塞原因前缀；人工核实并显式对账后才可清除。 */
-export const UNRESOLVED_STOP_BLOCK_PREFIXES = ['停止未确认（', '在途操作未结算（'] as const
-
-export function isUnresolvedStopBlockReason(reason: string | null | undefined): boolean {
-  const text = reason ?? ''
-  return UNRESOLVED_STOP_BLOCK_PREFIXES.some((prefix) => text.startsWith(prefix))
-}
+/** 任务被停止阻断守卫写入的阻塞原因前缀；人工核实并显式对账后才可清除。定义在 shared，供渲染层识别同一类阻断。 */
+export { UNRESOLVED_STOP_BLOCK_PREFIXES, isUnresolvedStopBlockReason } from '../../shared/stop-reconciliation'
 
 export function isConfirmedStop(result: AgentRunStopClassificationInput): boolean {
   const disposition = classifyAgentRunStop(result)
