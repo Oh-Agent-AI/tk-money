@@ -57,15 +57,15 @@ function fail(message) {
   process.exit(1)
 }
 
-function sha256File(path) {
+export function sha256File(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
 
-function sha256Text(text) {
+export function sha256Text(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
-function download(url, destPath, redirects = 5) {
+export function download(url, destPath, redirects = 5) {
   return new Promise((resolvePromise, reject) => {
     const request = httpsGet(url, (response) => {
       if ([301, 302, 303, 307, 308].includes(response.statusCode ?? 0)) {
@@ -100,15 +100,15 @@ export function parseShasums(text) {
   return map
 }
 
-export function validateManifest(manifest, platform = PINS.nodePlatform) {
+export function validateManifest(manifest, platform = PINS.nodePlatform, pins = PINS) {
   const errors = []
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     return ['manifest 顶层必须是对象']
   }
   if (manifest.schemaVersion !== 1) errors.push('schemaVersion 必须为 1')
-  if (manifest.package !== PINS.package) errors.push(`package 必须为 ${PINS.package}`)
-  if (manifest.version !== PINS.version) errors.push(`version 必须固定为 ${PINS.version}`)
-  if (manifest.node !== PINS.nodeVersion) errors.push(`node 必须固定为 ${PINS.nodeVersion}`)
+  if (manifest.package !== pins.package) errors.push(`package 必须为 ${pins.package}`)
+  if (manifest.version !== pins.version) errors.push(`version 必须固定为 ${pins.version}`)
+  if (manifest.node !== pins.nodeVersion) errors.push(`node 必须固定为 ${pins.nodeVersion}`)
   if (manifest.platform !== platform) errors.push(`platform 必须为 ${platform}`)
   if (typeof manifest.entry !== 'string' || !manifest.entry) errors.push('entry 缺失')
   if (typeof manifest.nodeExecutable !== 'string' || !manifest.nodeExecutable) {
@@ -117,7 +117,7 @@ export function validateManifest(manifest, platform = PINS.nodePlatform) {
   return errors
 }
 
-function insideRoot(root, relativePath) {
+export function insideRoot(root, relativePath) {
   if (!relativePath || relativePath.startsWith('/') || /^[A-Za-z]:/.test(relativePath)) return null
   const full = resolve(root, relativePath)
   const back = relative(root, full)
@@ -125,7 +125,7 @@ function insideRoot(root, relativePath) {
   return full
 }
 
-function collectLicenseSummary(nodeModulesDir) {
+export function collectLicenseSummary(nodeModulesDir) {
   const packages = []
   const noLicense = []
   const visitScope = (dir, scope) => {
@@ -169,7 +169,7 @@ function collectLicenseSummary(nodeModulesDir) {
   return { packages, noLicense }
 }
 
-function writeNotices(outDir, licenseSummary) {
+export function writeNotices(outDir, licenseSummary, pins = PINS) {
   const counts = new Map()
   for (const item of licenseSummary.packages) {
     counts.set(item.license, (counts.get(item.license) ?? 0) + 1)
@@ -177,8 +177,8 @@ function writeNotices(outDir, licenseSummary) {
   const lines = [
     '# TK-Money 内置 DSH Runtime 第三方 notices',
     '',
-    `固定包：${PINS.package}@${PINS.version}（${PINS.license}）`,
-    `独立 Node：${PINS.nodeVersion}（${PINS.nodePlatform}），许可证全文见 licenses/Node-LICENSE.txt`,
+    `固定包：${pins.package}@${pins.version}（${pins.license}）`,
+    `独立 Node：${pins.nodeVersion}（${pins.nodePlatform}），许可证全文见 licenses/Node-LICENSE.txt`,
     '',
     '## 许可证汇总',
     '',
@@ -197,6 +197,7 @@ function writeNotices(outDir, licenseSummary) {
 }
 
 export function verifyStagedRuntime(dir, options = {}) {
+  const pins = options.pins ?? PINS
   const root = resolve(dir)
   const problems = []
   const warnings = []
@@ -213,7 +214,7 @@ export function verifyStagedRuntime(dir, options = {}) {
   } catch {
     return { ok: false, problems: ['manifest 不是合法 JSON'], warnings, manifest: null }
   }
-  problems.push(...validateManifest(manifest, options.platform ?? PINS.nodePlatform))
+  problems.push(...validateManifest(manifest, options.platform ?? pins.nodePlatform, pins))
   const entry = insideRoot(root, manifest.entry ?? '')
   const nodeExe = insideRoot(root, manifest.nodeExecutable ?? '')
   if (!entry) problems.push(`entry 无效或越出根目录：${manifest.entry}`)
@@ -222,19 +223,19 @@ export function verifyStagedRuntime(dir, options = {}) {
   else if (!existsSync(nodeExe) || !statSync(nodeExe).isFile()) problems.push(`Node 可执行文件不存在：${nodeExe}`)
   else {
     const nodeHash = sha256File(nodeExe)
-    if (nodeHash !== PINS.nodeExeSha256) {
+    if (nodeHash !== pins.nodeExeSha256) {
       problems.push(`Node 可执行文件 SHA256 与官方固定值不符：${nodeHash}`)
     }
   }
   const dshPkgPath = join(root, 'node_modules', '@deepseek-ai', 'dsh', 'package.json')
   if (!existsSync(dshPkgPath)) {
-    problems.push(`缺少 ${PINS.package} 安装：${dshPkgPath}`)
+    problems.push(`缺少 ${pins.package} 安装：${dshPkgPath}`)
   } else {
     try {
       const pkg = JSON.parse(readFileSync(dshPkgPath, 'utf8'))
-      if (pkg.version !== PINS.version) problems.push(`已安装 DSH 版本不符：${pkg.version}`)
-      if (pkg.license !== PINS.license) problems.push(`已安装 DSH license 不符：${pkg.license}`)
-      if (pkg.engines?.node !== PINS.enginesNode) {
+      if (pkg.version !== pins.version) problems.push(`已安装 DSH 版本不符：${pkg.version}`)
+      if (pkg.license !== pins.license) problems.push(`已安装 DSH license 不符：${pkg.license}`)
+      if (pkg.engines?.node !== pins.enginesNode) {
         problems.push(`已安装 DSH engines.node 不符：${pkg.engines?.node}`)
       }
     } catch {
@@ -245,12 +246,12 @@ export function verifyStagedRuntime(dir, options = {}) {
   if (existsSync(provenancePath)) {
     try {
       const provenance = JSON.parse(readFileSync(provenancePath, 'utf8'))
-      if (provenance.package !== PINS.package || provenance.version !== PINS.version) {
+      if (provenance.package !== pins.package || provenance.version !== pins.version) {
         problems.push('provenance.json 的包/版本与固定值不符')
       }
-      if (provenance.nodeZipSha256 !== PINS.nodeZipSha256) problems.push('provenance.json node zip 哈希不符')
-      if (provenance.packageIntegrity !== PINS.packageIntegrity) problems.push('provenance.json npm integrity 不符')
-      if (provenance.nodeExeSha256 !== PINS.nodeExeSha256) problems.push('provenance.json node.exe 哈希不符')
+      if (provenance.nodeZipSha256 !== pins.nodeZipSha256) problems.push('provenance.json node zip 哈希不符')
+      if (provenance.packageIntegrity !== pins.packageIntegrity) problems.push('provenance.json npm integrity 不符')
+      if (provenance.nodeExeSha256 !== pins.nodeExeSha256) problems.push('provenance.json node.exe 哈希不符')
       if (nodeExe) {
         const actual = sha256File(nodeExe)
         if (provenance.nodeExeSha256 !== actual) problems.push('provenance.json 记录与实际 node.exe 哈希不一致')
@@ -270,7 +271,7 @@ export function verifyStagedRuntime(dir, options = {}) {
   return { ok: problems.length === 0, problems, warnings, manifest }
 }
 
-function run(cmd, args, options = {}) {
+export function run(cmd, args, options = {}) {
   const result = spawnSync(cmd, args, {
     stdio: options.capture ? 'pipe' : 'inherit',
     encoding: 'utf8',
@@ -453,6 +454,6 @@ function main() {
   stage(outDir).catch((error) => fail(error instanceof Error ? error.message : String(error)))
 }
 
-if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}` || process.argv[1]?.endsWith('stage-dsh-runtime.mjs')) {
+if (import.meta.url === `file:///${(process.argv[1] ?? '').replace(/\\/g, '/')}` || process.argv[1]?.endsWith('stage-dsh-runtime.mjs')) {
   main()
 }
