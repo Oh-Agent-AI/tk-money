@@ -15,7 +15,10 @@
     "test:watch": "vitest",
     "stage:dsh-runtime": "node scripts/stage-dsh-runtime.mjs",
     "verify:dsh-runtime": "node scripts/stage-dsh-runtime.mjs --verify-only resources/dsh-runtime",
+    "stage:dsh-runtime-darwin": "node scripts/stage-dsh-runtime-darwin.mjs",
+    "verify:dsh-runtime-darwin": "node scripts/stage-dsh-runtime-darwin.mjs --verify-only resources/dsh-runtime",
     "package:win": "node scripts/package-windows.mjs",
+    "package:darwin": "node scripts/package-darwin.mjs",
     "db:maintenance": "node scripts/ade-db-maintenance.mjs"
   },
   "dependencies": {

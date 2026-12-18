@@ -163,7 +163,7 @@ function preflight(options) {
  * 解析 package.json dependencies 的生产依赖闭包（不包含 devDependencies）。
  * 返回 [{ name, version, sourceDir }]；遇到同名不同版本时 fail-closed。
  */
-function resolveProductionDependencyClosure() {
+export function resolveProductionDependencyClosure() {
   const repoPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
   const roots = Object.keys(repoPkg.dependencies ?? {})
   const resolved = new Map()
@@ -210,7 +210,7 @@ function resolveProductionDependencyClosure() {
   return [...resolved.values()]
 }
 
-function copyDir(src, dest) {
+export function copyDir(src, dest) {
   cpSync(src, dest, {
     recursive: true,
     dereference: true,
@@ -225,7 +225,7 @@ function copyDir(src, dest) {
 }
 
 /** 逐文件复制并跳过 junction/symlink，避免跟随指向仓库的链接把无关内容带入发行包。 */
-function copyTreeSkippingLinks(src, dest) {
+export function copyTreeSkippingLinks(src, dest) {
   const stack = [[resolve(src), resolve(dest)]]
   while (stack.length > 0) {
     const [from, to] = stack.pop()
