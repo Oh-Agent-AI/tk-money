@@ -77,6 +77,9 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
   } else if (msg.method === 'session/new') {
     send({ id: msg.id, result: { sessionId: SESSION_ID, configOptions: [{ id: 'model', category: 'model', currentValue: '["deepseek-account","deepseek-flash"]', options: [{ group: 'deepseek-account', name: 'DeepSeek Account', options: [{ value: '["deepseek-account","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' }] }] }] } })
+  } else if (msg.method === 'session/set_config_option') {
+    // 宿主在没人指定模型时会把目录默认（账号路由）下发到这里；真实 DSH 会应答，假 Agent 也必须应答
+    send({ id: msg.id, result: { configOptions: [] } })
   } else if (msg.method === 'session/prompt') {
     prompts++
     if (prompts === 1) {
