@@ -29,14 +29,21 @@ import {
 import {
   createSessionDriver,
   isSessionDriverRuntime,
+  sessionAdapterVersion,
   sessionDriverSupportsAdeMcp,
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
-import { AGENT_SESSION_RUNTIMES } from '../../shared/runtime-descriptors'
+import { AGENT_SESSION_RUNTIMES, type SessionDriverRuntime } from '../../shared/runtime-descriptors'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
-import type { AgentDriverEvent, AgentDriverStage, DshPermissionRequest } from './driver-events'
+import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import type {
+  AgentDriverEvent,
+  AgentDriverStage,
+  DshPermissionDecision,
+  DshPermissionRequest
+} from './driver-events'
 import { resolveAgentCapability } from '../../shared/agent-capabilities'
 import { enrichAgentTurnUsage, normalizeAgentTurnUsage } from '../../shared/usage-ledger'
 import {
@@ -69,6 +76,12 @@ import {
   sessionAuthorizationActiveReason
 } from '../guardrails/execution-authorization-context'
 import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from './session-capabilities'
+import {
+  sessionAdapterConfigDigest,
+  type SessionAdapterFingerprint,
+  type SessionAdapterProbe,
+  type SessionAdapterProbeStep
+} from './session-adapter-verification'
 import { DshSessionManager } from './session-manager'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
 
@@ -122,6 +135,29 @@ export interface AgentSendOptions {
 
 const PERMISSION_TIMEOUT_MS = 5 * 60_000
 const AUTO_NAME_TIMEOUT_MS = 15_000
+/** 适配器握手探测：内置 DSH 首次冷启动的有界时限是 120s，外层留出余量 */
+const ADAPTER_VERIFY_START_TIMEOUT_MS = 150_000
+const ADAPTER_VERIFY_CLOSE_TIMEOUT_MS = 30_000
+
+/** 探测步骤的外层时限；驱动的内部时限仍然生效，这里只保证探测一定会结束。 */
+async function withProbeTimeout<T>(promise: Promise<T>, timeoutMs: number, step: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${step}在 ${timeoutMs}ms 内未完成`)), timeoutMs)
+        timer.unref()
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 function isExistingDir(dirPath: string): boolean {
   try {
@@ -1797,34 +1833,23 @@ export class AgentSessionService {
 
       let session: AgentSessionHandle
       if (isSessionDriverRuntime(current.runtimeId)) {
-        // REL-04: 宿主为支持 MCP 的 ACP 驱动（new/resume 同一路径）签发当前会话的短期配置；
-        // 旧凭据在同会话重签时立即失效，调用方/模型提供的 mcpServers 一律丢弃。
-        let hostMcpServers: AcpMcpServer[] | undefined
-        if (this.mcpEnabled && sessionDriverSupportsAdeMcp(current.runtimeId)) {
-          try {
-            hostMcpServers = [await this.adeMcp.issueSessionConfig(current.id)]
-          } catch (error) {
-            this.store.updateAgentSession(current.id, { status: 'failed' })
-            throw error
-          }
-        }
         // 常驻驱动：dsh/mcode 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
-        const driverOptions: SessionDriverOptions = withHostMcpServers(
-          current.runtimeId,
-          {
+        try {
+          session = await this.buildSessionDriver({
+            runtimeId: current.runtimeId,
             workDir,
+            logPath,
             modelOverride,
             effort,
             resumeSessionId: current.nativeSessionId,
-            logPath,
+            mcpSessionId: current.id,
             onEvent,
             onPermission
-          },
-          hostMcpServers
-        ) as SessionDriverOptions
-        session = this.options.createSession
-          ? this.options.createSession(driverOptions)
-          : createSessionDriver(current.runtimeId, driverOptions)
+          })
+        } catch (error) {
+          this.store.updateAgentSession(current.id, { status: 'failed' })
+          throw error
+        }
       } else {
         const create =
           this.options.createCliSession ??
@@ -1891,6 +1916,220 @@ export class AgentSessionService {
         throw error
       }
     })
+  }
+
+  /**
+   * 常驻会话驱动的唯一构造点。REL-04：宿主为支持 MCP 的 ACP 驱动（new/resume 同一路径）
+   * 签发该会话的短期配置；旧凭据在同会话重签时立即失效，调用方/模型提供的 mcpServers 一律丢弃。
+   * 业务会话与适配器握手探测（verifyAdapter）共用这里，保证被验证的就是生产配置。
+   */
+  private async buildSessionDriver(input: {
+    runtimeId: SessionDriverRuntime
+    workDir: string
+    logPath: string
+    modelOverride: string | null
+    effort: string | null
+    resumeSessionId: string | null | undefined
+    /** MCP 凭据按它签发与撤销：业务会话 id，或探测用的临时 id */
+    mcpSessionId: string
+    onEvent: (event: AgentDriverEvent) => void
+    onPermission: (
+      request: DshPermissionRequest
+    ) => Promise<DshPermissionDecision> | DshPermissionDecision
+  }): Promise<AgentSessionHandle> {
+    let hostMcpServers: AcpMcpServer[] | undefined
+    if (this.mcpEnabled && sessionDriverSupportsAdeMcp(input.runtimeId)) {
+      hostMcpServers = [await this.adeMcp.issueSessionConfig(input.mcpSessionId)]
+    }
+    const driverOptions: SessionDriverOptions = withHostMcpServers(
+      input.runtimeId,
+      {
+        workDir: input.workDir,
+        modelOverride: input.modelOverride,
+        effort: input.effort,
+        resumeSessionId: input.resumeSessionId,
+        logPath: input.logPath,
+        onEvent: input.onEvent,
+        onPermission: input.onPermission
+      },
+      hostMcpServers
+    ) as SessionDriverOptions
+    return this.options.createSession
+      ? this.options.createSession(driverOptions)
+      : createSessionDriver(input.runtimeId, driverOptions)
+  }
+
+  /**
+   * REL-06：会话适配器验证对应的指纹——Runtime、驱动声明的适配器版本、OS，以及宿主侧
+   * 影响原生会话行为的配置摘要（是否注入 ADE MCP 及其工具面）。验证记录按它落库，
+   * 任一项变化都视为未验证，需要重新握手。
+   */
+  sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
+    if (!isSessionDriverRuntime(runtimeId)) return null
+    return {
+      runtime: runtimeId,
+      adapterVersion: sessionAdapterVersion(runtimeId),
+      os: process.platform,
+      configDigest: sessionAdapterConfigDigest({
+        mcpToolNames:
+          this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
+            ? ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+            : null
+      })
+    }
+  }
+
+  /**
+   * REL-06：对会话适配器做一次真实握手探测。驱动构造与业务会话完全相同（Runtime 解析、
+   * 凭据、宿主 MCP 配置），但不发 prompt——不调用模型、不产生费用、不建会话记录。
+   * 通过标准：驱动护照与宿主登记的适配器版本一致 → 原生会话建立 → 会话被可靠结束（显式原生
+   * 关闭被确认，或宿主自有进程树回收被确认）→ 宿主持有的进程树确认退出。任何一步不满足都如实
+   * 返回，不会被升级成已验证。
+   */
+  async verifyAdapter(
+    runtimeId: string,
+    options: { workDir?: string; timeoutMs?: number } = {}
+  ): Promise<SessionAdapterProbe> {
+    const startTimeoutMs = options.timeoutMs ?? ADAPTER_VERIFY_START_TIMEOUT_MS
+    // 结论默认按失败：只有四步全部通过的分支才改写成 verified
+    const probe: SessionAdapterProbe = {
+      runtimeId,
+      adapterVersion: null,
+      mcpAttached: false,
+      sessionId: null,
+      started: false,
+      closed: false,
+      processExited: false,
+      ok: false,
+      outcome: 'failed',
+      reason: null,
+      steps: []
+    }
+    const fingerprint = this.sessionAdapterFingerprint(runtimeId)
+    if (!fingerprint) {
+      return { ...probe, reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/codex），没有可握手的会话适配器` }
+    }
+    const probeId = `adapter-verify_${randomUUID()}`
+    const logDir = join(this.options.dataDir, 'adapter-verification', probeId)
+    mkdirSync(logDir, { recursive: true })
+    let driver: AgentSessionHandle | null = null
+    const fail = (step: SessionAdapterProbeStep['step'], detail: string): void => {
+      probe.steps.push({ step, outcome: 'failed', detail })
+      probe.reason = probe.reason ?? `${step}：${detail}`
+    }
+    try {
+      driver = await this.buildSessionDriver({
+        runtimeId: runtimeId as SessionDriverRuntime,
+        workDir: options.workDir ?? logDir,
+        logPath: join(logDir, 'session.log'),
+        modelOverride: null,
+        effort: null,
+        resumeSessionId: null,
+        mcpSessionId: probeId,
+        onEvent: () => {},
+        // 探测不发 prompt：到达的权限请求没有可授权的具体动作，一律拒绝
+        onPermission: () => null
+      })
+      probe.mcpAttached = this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
+      const passport = driver.capabilityPassport
+      probe.adapterVersion = passport?.adapterVersion ?? null
+      if (!passport || passport.runtimeId !== runtimeId) {
+        probe.steps.push({ step: 'passport', outcome: 'failed', detail: '驱动未声明与该 Runtime 一致的能力护照' })
+        probe.reason = '驱动没有声明与该 Runtime 一致的能力护照，无法确定要验证的适配器版本'
+        return { ...probe, outcome: 'unverified' }
+      }
+      probe.steps.push({ step: 'passport', outcome: 'passed', detail: passport.adapterVersion })
+      if (passport.adapterVersion !== fingerprint.adapterVersion) {
+        probe.steps.push({
+          step: 'passport',
+          outcome: 'failed',
+          detail: `护照 ${passport.adapterVersion} ≠ 宿主登记 ${fingerprint.adapterVersion}`
+        })
+        probe.reason = `驱动护照的适配器版本（${passport.adapterVersion}）与宿主登记的会话适配器版本（${fingerprint.adapterVersion}）不一致`
+        return { ...probe, outcome: 'unverified' }
+      }
+
+      let sessionId = ''
+      try {
+        const started = await withProbeTimeout(driver.start(), startTimeoutMs, '握手')
+        sessionId = started.sessionId ?? ''
+      } catch (error) {
+        fail('start', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      if (!sessionId.trim()) {
+        fail('start', '握手完成但驱动没有返回原生会话 id')
+        return { ...probe, outcome: 'failed' }
+      }
+      probe.started = true
+      probe.sessionId = sessionId
+      probe.steps.push({ step: 'start', outcome: 'passed', detail: '原生会话已建立' })
+
+      let close: AgentStopResult
+      try {
+        if (driver.closeSession) {
+          close = await withProbeTimeout(
+            driver.closeSession({ timeoutMs: ADAPTER_VERIFY_CLOSE_TIMEOUT_MS }),
+            ADAPTER_VERIFY_CLOSE_TIMEOUT_MS + 5_000,
+            '原生关闭'
+          )
+        } else if (driver.stopOwnedProcess) {
+          // 没有显式原生关闭的驱动（如 Codex app-server）：回收宿主持有的进程树并确认退出，
+          // 在停止语义里属于"可靠隔离"，同样能证明这个会话可以被宿主可靠结束。
+          close = await withProbeTimeout(
+            driver.stopOwnedProcess({ timeoutMs: ADAPTER_VERIFY_CLOSE_TIMEOUT_MS }),
+            ADAPTER_VERIFY_CLOSE_TIMEOUT_MS + 5_000,
+            '进程树回收'
+          )
+        } else {
+          throw new Error('驱动既不支持显式原生会话关闭，也不支持宿主进程树回收，无法确认会话可被可靠结束')
+        }
+      } catch (error) {
+        fail('close', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      probe.closed = isConfirmedStop(close) && close.scope !== 'root_turn'
+      probe.steps.push({
+        step: 'close',
+        outcome: probe.closed ? 'passed' : 'failed',
+        detail: `${close.mechanism}/${close.descendants}：${close.detail ?? close.outcome}`
+      })
+      if (!probe.closed) {
+        probe.reason = `原生会话关闭未获确认（${close.outcome}/${close.mechanism}）：${close.detail ?? '无详情'}`
+        return { ...probe, outcome: 'failed' }
+      }
+
+      try {
+        probe.processExited = await withProbeTimeout(
+          driver.waitForExitConfirmed
+            ? driver.waitForExitConfirmed(ADAPTER_VERIFY_CLOSE_TIMEOUT_MS)
+            : driver.waitForExit(ADAPTER_VERIFY_CLOSE_TIMEOUT_MS).then(() => driver!.isClosed),
+          ADAPTER_VERIFY_CLOSE_TIMEOUT_MS + 5_000,
+          '进程退出确认'
+        )
+      } catch (error) {
+        fail('process_exit', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      if (!probe.processExited) {
+        fail('process_exit', '宿主持有的进程树未确认退出')
+        return { ...probe, outcome: 'failed' }
+      }
+      probe.steps.push({ step: 'process_exit', outcome: 'passed', detail: '宿主持有的进程树已退出' })
+      return { ...probe, ok: true, outcome: 'verified' }
+    } finally {
+      try {
+        driver?.close()
+      } catch {
+        // 探测结束：进程回收已由 close/stop 路径尽力完成
+      }
+      this.adeMcp.revokeSession(probeId)
+      try {
+        rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // Windows 上进程可能仍占用日志目录；留在数据目录的 adapter-verification 下，不影响结果
+      }
+    }
   }
 
   /**

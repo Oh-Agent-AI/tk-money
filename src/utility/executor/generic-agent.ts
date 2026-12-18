@@ -448,7 +448,16 @@ export type NativeAgentSessionPort = Pick<
   'openForRun' | 'send' | 'cancelRun'
 > &
   Partial<
-    Pick<AgentSessionService, 'stopRun' | 'getRunStopResult' | 'getStopCapabilities' | 'closeSession'>
+    Pick<
+      AgentSessionService,
+      | 'stopRun'
+      | 'getRunStopResult'
+      | 'getStopCapabilities'
+      | 'closeSession'
+      /** REL-06：会话适配器的宿主握手验证（执行前发现验证记录缺失/过期时触发） */
+      | 'sessionAdapterFingerprint'
+      | 'verifyAdapter'
+    >
   >
 
 export async function executeGenericAgentTask(ctx: {

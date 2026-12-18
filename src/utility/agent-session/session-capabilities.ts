@@ -19,6 +19,7 @@ import {
   type AgentDriverCapabilityClaim
 } from '../../shared/agent-capabilities'
 import {
+  HOST_SESSION_ADAPTER_VERIFICATION_SOURCE,
   resolveRuntimeAdapterCapability,
   type RuntimeAdapterCapabilityOptions
 } from '../../shared/runtime-adapter-capability'
@@ -74,7 +75,22 @@ export function resolveSessionCapabilityPassport(
     const options =
       capabilityOptions ??
       hostRuntimeAdapterCapabilityOptions(store, runtimeId)
-    const resolution = resolveRuntimeAdapterCapability(runtimeId, options)
+    // Only host rows for the adapter version this driver declares can apply. A verified
+    // adapter with another version on the same Runtime (cli_codex: the host-tools
+    // workspace adapter vs the app-server session adapter) is never borrowed, and it
+    // must not turn this lookup into a fingerprint conflict either. What is left belongs
+    // to one adapter, so it is read in that adapter's own lane: the session lane when
+    // the rows are the host's session-adapter verification, the workspace lane otherwise.
+    const sameVersion = (options.hostObservations ?? []).filter(
+      (entry) => entry && typeof entry === 'object' && entry.adapterVersion === driverPassport.adapterVersion
+    )
+    const scopedOptions: RuntimeAdapterCapabilityOptions =
+      sameVersion.some((entry) => entry.source === HOST_SESSION_ADAPTER_VERIFICATION_SOURCE)
+        ? { ...options, hostObservations: sameVersion, adapterLane: 'session' }
+        : options.hostObservations
+          ? { ...options, hostObservations: sameVersion }
+          : options
+    const resolution = resolveRuntimeAdapterCapability(runtimeId, scopedOptions)
     if (
       resolution.verified &&
       resolution.record &&
