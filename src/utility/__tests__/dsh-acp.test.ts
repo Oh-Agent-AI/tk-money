@@ -450,6 +450,54 @@ process.on('SIGTERM', () => process.exit(0))
     })
   }, 30_000)
 
+  it('closeSession takes the process-tree snapshot in the background before recycling the process', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-bg-snapshot', configOptions: [] } })
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+
+    let prepared = 0
+    class ObservedSession extends DshAcpSession {
+      // 只验证调用时机：注入一份完整的快照，不依赖本机的 PowerShell 枚举
+      override async prepareStopTreeSnapshot(): Promise<void> {
+        prepared += 1
+        this['stopTreeSnapshot'] = {
+          rootPid: this['child']?.pid ?? 0,
+          pids: [this['child']?.pid ?? 0],
+          complete: true
+        }
+      }
+    }
+    const session = new ObservedSession({
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('dsh-log-'), 'bg-snapshot.log'),
+      commandOverride: commandFor(script)
+    })
+    await session.start()
+
+    const stop = await session.closeSession({ timeoutMs: 1_500 })
+
+    // 快照在回收进程之前拍了一次；close()/killChild() 里有快照就不再同步枚举
+    expect(prepared).toBe(1)
+    expect(session['stopTreeSnapshot']).toMatchObject({ complete: true })
+    expect(stop).toMatchObject({
+      outcome: 'stopped',
+      scope: 'session',
+      confirmed: true,
+      mechanism: 'session_close',
+      descendants: 'released'
+    })
+  }, 30_000)
+
   it('closeSession times out honestly when the peer ignores session/close and still recycles the host-owned process', async () => {
     const capture = join(makeTempDir('dsh-close-timeout-capture-'), 'requests.jsonl')
     const script = makeAgentScript(`${PREAMBLE}

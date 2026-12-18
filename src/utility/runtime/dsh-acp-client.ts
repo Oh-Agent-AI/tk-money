@@ -39,9 +39,11 @@ import {
 import { driverPermissionBindingFromAcpToolCall } from '../agent-session/permission-binding'
 import {
   captureProcessTree,
+  captureProcessTreeAsync,
   createAbortError,
   killProcessTree,
   waitForProcessTreeExit,
+  type CaptureProcessTreeAsyncOptions,
   type ProcessTreeSnapshot
 } from './run-controller'
 
@@ -1272,6 +1274,16 @@ export class DshAcpSession {
     }
   }
 
+  /**
+   * 异步的停止/关闭路径在回收进程前调用：趁进程树还在，用非阻塞枚举拍下退出确认要用的快照。
+   * 有了它，close()/killChild() 就不必再同步枚举（同步 PowerShell 会卡事件循环，繁忙时 5s 超时即 fail-closed）。
+   */
+  async prepareStopTreeSnapshot(options: CaptureProcessTreeAsyncOptions = {}): Promise<void> {
+    const pid = this.child?.pid
+    if (!pid || this.stopTreeSnapshot) return
+    this.stopTreeSnapshot = await captureProcessTreeAsync(pid, options)
+  }
+
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
   async waitForExit(timeoutMs = 3_000): Promise<void> {
     await this.waitForExitConfirmed(timeoutMs)
@@ -1382,7 +1394,8 @@ export class DshAcpSession {
       }
       this.log(`[${new Date().toISOString()}] [close] ${failure.detail}\n`)
     }
-    // 无论对端是否确认，都回收本地传输与本句柄拥有的进程，避免泄漏
+    // 无论对端是否确认，都回收本地传输与本句柄拥有的进程，避免泄漏（先在后台拍好进程树快照）
+    await this.prepareStopTreeSnapshot()
     this.close()
     const processExited = await this.waitForExitConfirmed(2_000)
     if (nativeConfirmed) {
@@ -1432,7 +1445,8 @@ export class DshAcpSession {
       }
     }
     if (!this.closed) {
-      // 回收本句柄拥有的传输与进程树（close 只结束自己 spawn 的子进程）
+      // 回收本句柄拥有的传输与进程树（close 只结束自己 spawn 的子进程）；快照先在后台拍好
+      await this.prepareStopTreeSnapshot()
       this.close()
     } else if (child.exitCode === null && child.signalCode === null && child.pid) {
       killProcessTree(child.pid)
@@ -1571,6 +1585,7 @@ export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult
     }
     throw err
   } finally {
+    await session.prepareStopTreeSnapshot()
     session.close()
     if (abortedFailure) {
       const processExited = await session.waitForExitConfirmed(2_000)

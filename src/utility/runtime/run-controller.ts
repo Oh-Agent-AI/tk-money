@@ -42,48 +42,116 @@ export interface ProcessTreeSnapshot {
   complete: boolean
 }
 
-function readProcessTable(): Array<{ pid: number; ppid: number }> | null {
+export type ProcessTableRow = { pid: number; ppid: number }
+
+const WINDOWS_PROCESS_TABLE_SCRIPT =
+  'Get-CimInstance Win32_Process | ForEach-Object { $_.ProcessId.ToString() + "," + $_.ParentProcessId.ToString() }'
+
+/**
+ * 进程表枚举的超时。Windows 上 powershell.exe 冷启动加 CIM 查询实测要 2.6~3.4s，机器繁忙时更久；
+ * 超时一律按「无法枚举」处理（fail-closed），所以同步兜底保持 5s，异步路径放宽到 20s。
+ */
+const PROCESS_TABLE_SYNC_TIMEOUT_MS = 5_000
+const PROCESS_TABLE_ASYNC_TIMEOUT_MS = 20_000
+
+function parseWindowsProcessTable(stdout: string): ProcessTableRow[] | null {
+  const table: ProcessTableRow[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const match = /^(\d+),(\d+)$/.exec(line)
+    if (!match) continue
+    table.push({ pid: Number(match[1]), ppid: Number(match[2]) })
+  }
+  return table.length > 0 ? table : null
+}
+
+function parsePosixProcessTable(stdout: string): ProcessTableRow[] | null {
+  const table: ProcessTableRow[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const parts = raw.trim().split(/\s+/)
+    if (parts.length < 2) continue
+    const pid = Number(parts[0])
+    const ppid = Number(parts[1])
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue
+    table.push({ pid, ppid })
+  }
+  return table.length > 0 ? table : null
+}
+
+/** 同步枚举：只给同步的 close()/killChild() 兜底；会卡住事件循环，繁忙时超时即无法枚举。 */
+function readProcessTable(): ProcessTableRow[] | null {
   try {
     if (process.platform === 'win32') {
-      const script =
-        'Get-CimInstance Win32_Process | ForEach-Object { $_.ProcessId.ToString() + "," + $_.ParentProcessId.ToString() }'
-      const out = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        encoding: 'utf8',
-        timeout: 5_000,
-        windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024
-      })
+      const out = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TABLE_SCRIPT],
+        {
+          encoding: 'utf8',
+          timeout: PROCESS_TABLE_SYNC_TIMEOUT_MS,
+          windowsHide: true,
+          maxBuffer: 8 * 1024 * 1024
+        }
+      )
       if (out.error || out.status !== 0) return null
-      const table: Array<{ pid: number; ppid: number }> = []
-      for (const raw of String(out.stdout ?? '').split(/\r?\n/)) {
-        const line = raw.trim()
-        if (!line) continue
-        const match = /^(\d+),(\d+)$/.exec(line)
-        if (!match) continue
-        table.push({ pid: Number(match[1]), ppid: Number(match[2]) })
-      }
-      return table.length > 0 ? table : null
+      return parseWindowsProcessTable(String(out.stdout ?? ''))
     }
     const out = spawnSync('ps', ['-eo', 'pid=,ppid='], {
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout: PROCESS_TABLE_SYNC_TIMEOUT_MS,
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024
     })
     if (out.error || out.status !== 0) return null
-    const table: Array<{ pid: number; ppid: number }> = []
-    for (const raw of String(out.stdout ?? '').split(/\r?\n/)) {
-      const parts = raw.trim().split(/\s+/)
-      if (parts.length < 2) continue
-      const pid = Number(parts[0])
-      const ppid = Number(parts[1])
-      if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue
-      table.push({ pid, ppid })
-    }
-    return table.length > 0 ? table : null
+    return parsePosixProcessTable(String(out.stdout ?? ''))
   } catch {
     return null
   }
+}
+
+/** 进程表的非阻塞枚举：异步的停止/关闭路径在回收进程前拍快照用；任何失败都返回 null。 */
+function readProcessTableAsync(timeoutMs: number): Promise<ProcessTableRow[] | null> {
+  const isWindows = process.platform === 'win32'
+  const command = isWindows ? 'powershell.exe' : 'ps'
+  const args = isWindows
+    ? ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TABLE_SCRIPT]
+    : ['-eo', 'pid=,ppid=']
+  return new Promise((resolve) => {
+    let settled = false
+    let stdout = ''
+    let child: ReturnType<typeof spawn> | null = null
+    const finish = (table: ProcessTableRow[] | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(table)
+    }
+    const timer = setTimeout(() => {
+      child?.kill()
+      finish(null)
+    }, Math.max(0, timeoutMs))
+    timer.unref()
+    try {
+      child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch {
+      finish(null)
+      return
+    }
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk
+      if (stdout.length > 16 * 1024 * 1024) {
+        child?.kill()
+        finish(null)
+      }
+    })
+    // stderr 只排空：失败原因不参与判定，一律按「无法枚举」处理
+    child.stderr?.resume()
+    child.on('error', () => finish(null))
+    child.on('close', (code) =>
+      finish(code === 0 ? (isWindows ? parseWindowsProcessTable(stdout) : parsePosixProcessTable(stdout)) : null)
+    )
+  })
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -96,11 +164,8 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function captureProcessTree(rootPid: number): ProcessTreeSnapshot {
-  if (!Number.isInteger(rootPid) || rootPid <= 0) {
-    return { rootPid, pids: [], complete: true }
-  }
-  const table = readProcessTable()
+/** 以 rootPid 为根整理进程表；表读不到时只留根 PID 并标记 incomplete（fail-closed）。 */
+function buildProcessTreeSnapshot(rootPid: number, table: ProcessTableRow[] | null): ProcessTreeSnapshot {
   if (!table) {
     return { rootPid, pids: [rootPid], complete: false }
   }
@@ -124,6 +189,40 @@ export function captureProcessTree(rootPid: number): ProcessTreeSnapshot {
     }
   }
   return { rootPid, pids, complete: true }
+}
+
+export function captureProcessTree(rootPid: number): ProcessTreeSnapshot {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) {
+    return { rootPid, pids: [], complete: true }
+  }
+  return buildProcessTreeSnapshot(rootPid, readProcessTable())
+}
+
+export interface CaptureProcessTreeAsyncOptions {
+  timeoutMs?: number
+  /** 测试注入：替身进程表读取；返回 null 表示无法枚举。 */
+  readTable?: () => Promise<ProcessTableRow[] | null>
+}
+
+/**
+ * captureProcessTree 的非阻塞版本，判定语义相同（读不到进程表即 fail-closed）。
+ * 停止/关闭的异步路径在回收进程前用它拍快照：既不卡事件循环，也不因机器繁忙把 5s 超时误判成「未确认退出」。
+ */
+export async function captureProcessTreeAsync(
+  rootPid: number,
+  options: CaptureProcessTreeAsyncOptions = {}
+): Promise<ProcessTreeSnapshot> {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) {
+    return { rootPid, pids: [], complete: true }
+  }
+  const readTable = options.readTable ?? (() => readProcessTableAsync(options.timeoutMs ?? PROCESS_TABLE_ASYNC_TIMEOUT_MS))
+  let table: ProcessTableRow[] | null = null
+  try {
+    table = await readTable()
+  } catch {
+    table = null
+  }
+  return buildProcessTreeSnapshot(rootPid, table)
 }
 
 export function isProcessTreeExited(
