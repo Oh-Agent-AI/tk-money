@@ -232,12 +232,22 @@ export function listProductionReservations(
   ).all(...bindings) as SqlRow[]).map(rowToProductionReservation)
 }
 
-/** 人工/自动释放预占（必须填写原因）。只允许 reserved → released。 */
+/** 释放过期预占必须带上的明确确认：人工已向供应商核实，这笔调用没有执行、没有扣费。 */
+export interface ReleaseReservationOptions {
+  readonly confirmNotCharged?: boolean
+}
+
+/**
+ * 人工/自动释放预占（必须填写原因）。reserved → released 表示明确未产生费用，同一业务键可以重新预占。
+ * 过期的预占结果未知，默认不能释放；带 confirmNotCharged 的明确确认可以释放，但已绑定凭证的只能结算。
+ * 释放不丢失对账路径：迟到的真实凭证仍可把已释放的预占补结算。
+ */
 export function releaseReservation(
   store: AdeStore,
   reservationId: string,
   reason: string,
-  actor = 'user'
+  actor = 'user',
+  options: ReleaseReservationOptions = {}
 ): ProductionReservation {
   const trimmedReason = reason?.trim()
   if (!trimmedReason) throw new Error('释放生产费用预占必须填写原因')
@@ -248,12 +258,17 @@ export function releaseReservation(
     if (!row) throw new Error('生产费用预占不存在')
     if (row.status === 'released') return readReservation(store, row.id)!
     if (row.status === 'settled') throw new Error('已结算的生产费用预占不能释放')
-    if (row.status === 'expired') throw new Error('已过期的生产费用预占不能释放，迟到的真实凭证仍可登记结算')
+    if (row.status === 'expired') {
+      if (!options.confirmNotCharged) {
+        throw new Error('已过期的生产费用预占不能释放，迟到的真实凭证仍可登记结算；确认供应商未执行且未扣费请明确确认后释放')
+      }
+      if (row.receipt_id) throw new Error('该过期预占已绑定凭证，只能按实际金额结算，不能按未扣费释放')
+    }
     const now = nowIso()
     const result = store.db.prepare(`
       UPDATE production_cost_reservations
          SET status = 'released', resolved_at = ?, updated_at = ?, release_reason = ?
-       WHERE id = ? AND status = 'reserved'
+       WHERE id = ? AND status IN ('reserved', 'expired')
     `).run(now, now, trimmedReason, row.id)
     if (Number(result.changes) !== 1) throw new Error('生产费用预占状态已变化，请刷新后重试')
     store.recordActivity({
@@ -265,12 +280,14 @@ export function releaseReservation(
       eventType: 'production_cost_reservation_released',
       decision: 'allowed',
       reason: trimmedReason,
-      before: { status: 'reserved', expiresAt: row.expires_at },
+      before: { status: row.status, expiresAt: row.expires_at, releaseReason: row.release_reason },
       after: { status: 'released', resolvedAt: now, releaseReason: trimmedReason },
       metadata: {
         reservationId: row.id, provider: row.provider, operationKey: row.operation_key,
         maxUsd: row.max_usd, receiptId: row.receipt_id,
-        taskId: row.task_id, runId: row.run_id, skuId: row.sku_id, accountTrackId: row.account_track_id
+        taskId: row.task_id, runId: row.run_id, skuId: row.sku_id, accountTrackId: row.account_track_id,
+        // 过期后释放是「明确未产生费用」的人工确认：留下确认前的状态，同一业务键此后可以重新预占
+        ...(row.status === 'expired' ? { previousStatus: 'expired', confirmedNotCharged: true } : {})
       }
     })
     return readReservation(store, row.id)!
