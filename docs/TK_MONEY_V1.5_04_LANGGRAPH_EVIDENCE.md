@@ -1,0 +1,146 @@
+# V1.5-04 · LangGraph 独立验证 · 证据记录
+
+分支 `feat/v1.5-04-langgraph`（基于 `feat/v1.5-03-workflow-kit-contract` 的提交 f596e86），未 push。
+主依据：`docs/TK_MONEY_V1.5_WORKFLOW_KIT_SPEC_V0.1.md` §5、§6、§7；迭代包 04 文档仅在不冲突处沿用。
+本记录只写实际运行过的命令与真实得到的结果。
+
+## 1. 依赖与版本
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| Node | v24.22.3（`$HOME/tools/node-dist/node-v24.22.3-darwin-x64`） | 每条命令前 `export PATH=...` |
+| pnpm | 10.34.10 | 同上 |
+| @langchain/langgraph | 1.8.1（devDependencies，精确版本） | `pnpm add -D @langchain/langgraph` |
+| @langchain/core | 1.5.6（devDependencies，精确版本；langgraph 1.8.1 的 peer 依赖要求） | `pnpm add -D @langchain/core` |
+| 传递依赖 | @langchain/langgraph-checkpoint 1.2.3、@langchain/langgraph-sdk 1.18.3、@langchain/protocol 0.0.21 | pnpm-lock.yaml |
+| 安装顺序 | `pnpm install --frozen-lockfile --offline` 成功（5.8s）；`pnpm add -D @langchain/langgraph` 因全局 `.npmrc` 指向的 `registry.npm.taobao.org` 证书过期而失败，改用环境变量 `npm_config_registry=https://registry.npmmirror.com` 重试成功，未改任何 `.npmrc` | 命令输出 |
+
+## 2. 落点与文件
+
+- `src/utility/workflow/`（新）：`canonical.ts`（稳定序列化与 sha256）、`compile.ts`（validateKit 前置的编译计划）、`confirmation.ts`（试算 + planHash + 确认快照）、`receipts.ts`（operationKey + 意图/回执 + 对账钩子）、`authority.ts`（授权清单与撤权）、`ade-execution-port.ts`（ADE 执行端口接口）、`graph.ts`（Kit → LangGraph StateGraph）、`run.ts`（运行协调器）。
+- `src/shared/workflow/kit-contract.ts`（改）：agent 步骤新增可选 `runtime` / `skills` / `budget` / `timeoutMs` / `acceptance` 与诊断码 `RUNTIME_UNKNOWN`；全部可省略。
+- `src/utility/__tests__/v15-04-*.test.ts`（新，7 个文件 35 个用例）与 `helpers/workflow-run-fixture.ts`（模拟 ADE 端口、授权、协调器装配）。
+- 未触碰：`src/utility/executor/task-executor.ts`、`src/utility/bot/`、Project Loop、IPC、渲染层；无数据库迁移；检查点用内存 `MemorySaver`。
+
+## 3. 实际运行的命令与结果
+
+~~~sh
+pnpm install --frozen-lockfile --offline                 # 成功
+pnpm add -D @langchain/langgraph                          # 首次失败（taobao 证书过期），npm_config_registry 覆盖后成功
+pnpm add -D @langchain/core                               # 成功
+pnpm run typecheck                                        # 0 错误（node + web 两个工程）
+pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15-03-*.test.ts
+# Test Files 11 passed (11); Tests 79 passed (79)
+# 其 中 v15-03 共 44 个用例全部保持通过；v15-04 新增 35 个用例全部通过
+~~~
+
+未跑全量 `pnpm test`（按任务书；本机全量约 15–20 分钟且有 13 个环境相关的既有失败文件）。
+
+## 4. 验收编号 → 实现与测试
+
+### AT05 · 非法连接在编译阶段逐项定位，无副作用
+
+实现：`compileKit` 先走共享层 `validateKit`（全部诊断一次返回、定位到 `steps.N.字段`），有诊断即整体拒收，不构建图、不调用任何执行器。测试（`v15-04-compile.test.ts`）：
+
+- `依赖环被定位，编译拒绝，没有触发任何执行`（DEPENDENCY_CYCLE，registry.invocations=0、端口请求=0）
+- `未知端口被定位；非法条件与类型错配被逐条报出`（UNKNOWN_PORT / UNSUPPORTED_CONDITION / SCHEMA_MISMATCH）
+- `同一份定义里的多类语义问题一次性全部报出，不做部分编译`（三类语义诊断同批返回；注：结构性错误沿用 03 口径「只报结构问题」短路）
+- `三组夹具的合法定义编译为计划；编译本身零副作用、可重复`（entry/terminal/metered/review/依赖序断言，两次编译结果一致）
+- `结构错误的定义不会走到执行路径：重复步骤 ID 在编译前被拒收`
+- `没有注册表时仍能校验结构与引用，计量标记按未登记处理`
+
+### AT06 · planHash 绑定与已启动快照
+
+实现：`planRun` 把模板、实际依赖、能力、模型配置、输入版本、预算、目标六段摘要绑定为 planHash；`startRun` 每次按当前状态重算并逐段比对（`PlanHashMismatchError` 携带失配段名）；启动时深拷贝快照（`frozenCopy`）。测试（`v15-04-confirmation.test.ts`）：
+
+- `试算列出停靠点、计量操作与未知项，全程零副作用`
+- `六段绑定任一变化都改变 planHash，可以定位到具体段`（含依赖版本变化：未登记版本先被 VERSION_UNKNOWN 拒绝，登记后依赖段摘要变化）
+- `试算后改变模型配置，旧的 planHash 不能启动`（modelConfig / inputs 段失配分别验证）
+- `已启动的运行使用启动时快照：之后改动输入与配置都不影响它，也不影响派生的修订`（启动后外部改输入对象 → 派生修订成功且 planHash 一致；同样改动走全新启动被拒）
+- `启动请求按（项目、requestId）去重：重复请求返回同一运行，不启动第二份图`
+
+### AT32 · 暂停、独立推进、顺序汇聚
+
+实现：图线程按条目独立推进（threadId=`runId:itemId`）；登记后 `startRun` 立即返回运行关联，条目线程在后台推进；条目暂停（needs_review 或审批 interrupt）时不占宿主调度槽；汇聚按冻结清单顺序、缺项单列。测试（`v15-04-run.test.ts` AT32 组）：
+
+- `A-s3 待审期间 B 全程可推进，调研任务在等待窗口内完成；恢复后两份各合成一次`——断言：调度事件顺序 `dispatch:video-task → registered → parked → dispatch:research-task → completed → resumed`；A 停靠时 9 镜质检结论已在条目输出、A-s3 hard_fail 列出全部三种硬错误且未放行；B-s2 首检可返工；等待窗口内调研任务完成且 compose 次数为 0；派生修订后各自停在审批；批准后 `composeCalls = { A: 1, B: 1 }`、成片顺序与冻结清单一致、`assertOutcome(redo=['A-s3'] / ['B-s2'])` 无问题、两组结论互不串片、status().items 保持冻结顺序。
+
+### AT33 · 回执重放与恢复
+
+实现：计量步骤（描述符 `effect: 'metered'`）先落意图（`recordIntent`，幂等）再调用再写回执；图状态只保存 operationKey 引用；恢复路径：已有回执直接读取；只有意图 → 必须先对账（`Reconciler`），确认已执行则采纳回执、未执行才重发；未配置对账钩子时拒绝盲目重发（`OutcomeUnknownError`）。测试（`v15-04-receipts.test.ts`）：
+
+- `重启后重试同一线程：已完成的调用直接读取回执，合成只发生一次`（回执后崩溃 → retryItem → composeCalls 仍为 1、receiptRefs 指向同一 operationKey、产物 sha256 = digestOf(回执输出)）
+- `只有意图没有回执时先对账：外部未执行才重发，且只重发一次`
+- `对账确认外部已执行：采纳当时的回执，不再重新调用`（composeCalls 终值为 0）
+- `未配置对账钩子时保持未知：拒绝盲目重发，费用风险不被掩盖`
+
+### WK01 · 通用层不带领域判断
+
+- 运行部分（`v15-04-run.test.ts` WK01 组）：三组夹具（调研/小说/视频）与一个内联新领域（`hello-pipeline`：新工具 `text.compose@1.0.0` + 新能力 `polish` + 新模板 + 测试数据）走同一个 `WorkflowRunCoordinator.startRun`；新领域运行全程未改通用层。
+- 静态部分（`v15-04-compile.test.ts`）：`src/utility/workflow/` 全部源码不匹配 `/video\.|story\.|book\.|research\.|shot|小说|镜头|调研/`，也不匹配 `/codex|dsh|gemini|mcode|zcode|agy|claude/i`（后者为增补要求：LangGraph 相关代码不出现具体 Runtime 名字）。
+- 附代码差异：新增领域用例只在测试文件内新增执行器描述、能力实现、模板对象与条目数据；`git diff` 中通用层无任何领域分支。
+
+### WK02 · 撤权
+
+实现：`AuthorityGrant`（项目 × 执行器精确版本 × 能力清单，`revokeExecutor` / `revokeCapability`）；工具调用与 agent 委派前运行时核验，拒绝时不提供任何替代路径。测试（`v15-04-authority.test.ts`）：
+
+- `撤销质检工具的授权后视频条目被阻断；小说与调研条目在同一项目里照常完成`——先试算确认再撤权（快照不延长有效期）；条目失败且错误含 `AUTHORITY_REVOKED` / `shot.qc@1.0.0` / 「不会自动改用其他版本」；未批准的 `shot.qc@0.9.0` 作为诱饵登记、从未被调用；上游生成委派照常发生、下游合成未执行；同项目的小说条目与调研条目完成。
+- `撤掉 agent 能力的授权时，委派请求同样被运行时核验拒绝`
+
+### WK03 · 审批绑定
+
+实现：审批停靠点以（候选摘要、修订号）绑定；`submitDecision` 先查幂等集（同一候选同一动作只推进一次），再核对候选摘要（旧候选拒绝 `stale_candidate`）；图节点恢复后就绪再核一次。测试（`v15-04-approval.test.ts`）：
+
+- `返工后提交旧候选的审批被拒绝；同一新候选重复确认只推进一次`——修订 1 待审（旧候选摘要 D1）→ 修复后派生修订 2（停靠点摘要 D2 ≠ D1）→ 用 D1 提交被拒、运行仍停在同一点 → 用 D2 提交被接受、合成一次 → 再次提交 D2 返回 `duplicate`、drives 不再增加、compose 仍为 1 → 修订 1 快照未被覆盖。
+
+## 5. Agent 委派（增补要求）
+
+**端口**：`src/utility/workflow/ade-execution-port.ts` 定义唯一出口 `AdeExecutionPort.executeAgent(request)`。请求字段：projectId、taskId、workflowRunId、itemId、nodeId、goal、requires、runtime、skills、acceptance、inputs（端口解析后的值）、outputs（SchemaRef 声明）、budget、timeoutMs、revision；返回 executionRef（执行引用）、output、artifacts。字段与 `shared/execution-contract.ts` 的 TaskExecution 对应：skills ↔ skillIds、budget ↔ 费用上限（正数）、acceptance ↔ acceptanceCriteria、runtime ↔ runtimeId / preferred+fallback。运行层 `run.ts:invokeAgent` 组装请求并先核验能力授权；测试经 `helpers/workflow-run-fixture.ts` 的模拟端口委派 03 夹具的模拟 Agent，端口记录全部请求并可注入故障。
+
+**三种选择方式在模拟端口里的表现**：
+
+1. 指定单个 Runtime（字符串）：原样透传（`v15-04-run.test.ts` 新领域用例断言 `request.runtime === runtimeA`）。
+2. 省略 runtime、只写 requires：请求不带 runtime，由宿主按能力自动选择（调研夹具运行断言 `runtime === undefined` 且 `requires === ['evidence_citation']`）。
+3. `{ preferred, fallback }`：原样透传（断言 `request.runtime` deep-equal `{ preferred: [runtimeA], fallback: [runtimeB] }`）。
+
+**留给 05 的部分**：按能力实际可用性选择 Runtime；切换备用前先对账（上一次调用结果未知时不得直接切换）；嵌套委派的深度 / 并发 / 累计费用上限；把端口请求映射成真实 Task 契约与授权核对。04 内 Runtime ID 合法性已校验（`RUNTIME_PROVIDER_IDS` 白名单，未登记报 `RUNTIME_UNKNOWN`，不做替代）。
+
+## 6. 独立 thread：结论与证据
+
+实现对比在 `v15-04-threads.test.ts`（通用批次场景，条目名 b1–b5 为实验数据）：
+
+- **方案 A（Send，单线程）**：`一项等待时其余项的结论已提交；恢复只重放被中断实例，汇聚按冻结顺序执行一次`——被中断超步里同批其他条目的结论已提交；恢复后汇聚恰好执行一次且按冻结清单排序；完成条目的 produce/assess 不重放。
+- **多项同时等待的实测**：`多项同时等待时单值 resume 送到全部中断实例；逐项决定必须用 interrupt id 映射`——同一超步两个 interrupt 时，`Command({ resume: 单值 })` 让两个实例拿到同一个值；逐项决定必须按 interrupt id 的映射下发。
+- **方案 B（独立持久化 thread）**：`逐项线程各自提交；等待项独立恢复；重启后只需恢复等待线程`——每条目独立 threadId；等待项暂停时其余条目结果已提交、缺项按冻结顺序单列；用「全新图实例 + 同一检查点器」模拟重启，只恢复等待线程，其余条目零重放（调用次数仍为 1）。
+
+**结论：两者都采用，按等待形态分工。** 短批次且无独立等待 → Send（语义正确、无重放开销、单线程内汇聚简单）；需要独立等待的项（人工审批、外部回调）→ 独立持久化 thread（逐项恢复、逐项提交、重启隔离；且天然避免「同一线程多项等待时单值 resume 无法逐项路由」的限制）。运行协调器按此落地：条目 = 独立线程（`runId:itemId`），条目内部的短批次才用 Send。
+
+实验中还量得两条 LangGraph.js 1.8.1 的边界事实（写进实现约束）：
+
+1. Send 派生的节点经静态边进入下一节点时拿到的是全局状态而非 Send 参数——逐项数据链必须在每一跳用 `Command({ goto: Send })` 传递并声明 `ends`。
+2. 依赖分布在不同超步时，汇合节点会对每次触发重复执行，必须在节点内做就绪检查（未就绪返回空对象）；同超步父级只触发一次。
+
+## 7. 未验证清单
+
+1. SQLite/桌面检查点（`SqliteSaver` 类持久化）：未实现，按任务书允许留空；重启模拟用「新图实例 + 共享内存检查点器」代替，覆盖语义但不覆盖落盘、锁竞争与异常退出。
+2. 真实进程崩溃（kill -9、断电）：只注入了节点级异常（`SimulatedCrashError`）；进程级退出后的恢复属桌面验证。
+3. 真实模型、真实付费调用、发布：全部模拟（任务书禁止）。
+4. 停止语义的完整链路（后代进程退出未确认、外部调用在途时保留租约与费用风险占用、TTL/跨日不解除阻断）：协调器只在条目级实现了失败/重试；停止与对账的宿主裁决留给 05/06，未验证。
+5. 并发配额与费用恢复（AT10–15、AT35）：属迭代 06。
+6. 条目级增量重算：派生修订目前整支重跑条目图，只重做的效果依赖夹具执行器自身的去重语义（qc 对已通过镜头返回原结论）；「只重算受影响产物」的通用缓存复用机制留给 06（§5.6）。
+7. 桌面端到端（UI、IPC、看板）：不在本轮范围。
+8. workflow 子图步骤（type: 'workflow'）：编译计划保留其形状，执行时明确拒绝（`UnsupportedStepError`），子图展开规则未纳入本轮。
+
+## 8. 回退方式
+
+- 运行入口与图编译是独立实验层：删除 `src/utility/workflow/` 与 `src/utility/__tests__/v15-04-*.test.ts`、`helpers/workflow-run-fixture.ts`，普通任务入口即恢复原状（它们不依赖本层）。
+- `kit-contract.ts` 的 agent 步骤新字段全部可选、向后兼容：回退只需还原该文件与 `package.json` / `pnpm-lock.yaml`（移除 @langchain/langgraph、@langchain/core）。
+- 回退后 03 的 44 个用例应保持通过（基线在依赖安装后、动工前复核过一次）。
+
+## 9. 解读与待确认
+
+1. **输出端口取值约定**：非标量端口 = 执行器整个返回值；标量端口 = 返回对象同名字段（如布尔通过位）。这是从 03 夹具执行器的实际形状反推的（`qc` 的 verdicts 端口携带完整报告对象、`passed` 是伴随布尔），已写成数据驱动的规则并注明；05 接真实执行器时按端口 Schema 组织。
+2. **budget 读作费用上限**（单个正数），TaskExecution 的工具轮次上限（maxToolTurns 等）视为宿主侧配置，未放进 Kit；若需要结构化预算对象，字段形状需在冻结协议前调整。
+3. **派生修订**目前整支重跑条目图（沿用同一确认快照与输入），增量性来自执行器语义；与 §5.6「只重算受影响的产物」的完整机制（缓存复用、失效定位）留待 06 落地。
+4. **调度演示**中的「调度槽」是测试内建的符号化模型（布尔 + 事件顺序），证明的是登记即返回、等待不阻塞派发；真实并发额度与租约属 05/06。
+5. **同一线程多审批**：当前 kits 每条目至多一个审批停靠点，协调器只取 `__interrupt__[0]`；多停靠点并行等待时的宿主交互形态未验证。
