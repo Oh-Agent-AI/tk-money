@@ -85,6 +85,7 @@ describe('停止与对账 · 取消先停止新的派工', () => {
       registry: fixture.registry,
       grant: fixture.grant,
       port,
+      store: fixture.store,
       artifacts: fixture.artifacts,
       receiptStore: fixture.receiptStore
     })
@@ -358,7 +359,8 @@ describe('授权按项目发放', () => {
     const foreign = new WorkflowRunCoordinator({
       registry: fixture.registry,
       grant: createGrant('p-other'),
-      port: fixture.mock.port
+      port: fixture.mock.port,
+      store: fixture.store
     })
     const { confirmed } = planAndConfirm(fixture.registry, videoKitAt(), videoItems())
     expect(() =>
