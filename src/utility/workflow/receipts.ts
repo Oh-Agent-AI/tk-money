@@ -3,7 +3,8 @@
  *
  * 付费调用与人工中断分属不同步骤；以项目、逻辑操作、对象、请求摘要生成稳定 operationKey。
  * 先持久化调用意图，再由宿主写回执，图内只保存引用。恢复时：已完成的直接读取回执，
- * 只有意图没有回执的属于「结果未知」，必须先对账再决定是否重发，不允许直接重复付费（AT33）。
+ * 只有意图没有回执的属于「结果未知」，必须先对账再决定是否重发，不允许直接重复付费（AT33）；
+ * 对账的结论落回账本（已执行 → 回执入账，未执行 → 记为 not_executed），这笔调用才算了结。
  * 纯内存实现；生产里意图与回执落宿主账本，落库方式另行评估。
  */
 import type { ExecutorLookup } from '../../shared/workflow/executor-registry'
@@ -52,14 +53,27 @@ export interface CallReceipt {
   readonly recordedAt: number
 }
 
+/** 对账结论：外部没有执行这笔调用。有了它，这笔调用不再算「结果未明」。 */
+export interface NotExecutedResolution {
+  readonly operationKey: string
+  readonly note: string
+  readonly resolvedAt: number
+}
+
 export type ReceiptLookup =
   | { readonly status: 'none' }
   | { readonly status: 'intent_only'; readonly intent: CallIntent }
+  | {
+      readonly status: 'not_executed'
+      readonly intent: CallIntent
+      readonly resolution: NotExecutedResolution
+    }
   | { readonly status: 'recorded'; readonly intent: CallIntent; readonly receipt: CallReceipt }
 
 /**
  * 对账钩子：宿主向外部渠道核实「这笔调用到底执行了没有」。
  * executed=true 时必须带回当时的回执；executed=false 表示外部没有执行，调用方可以安全重发。
+ * 两种结论都要落回账本：已执行的回执登记入账，未执行的记为 not_executed，这笔调用才算了结。
  */
 export type Reconciler = (intent: CallIntent) => Promise<ReconcileResult> | ReconcileResult
 
@@ -72,12 +86,26 @@ export interface ReconcileResult {
 export class ReceiptStore {
   private readonly intents = new Map<string, CallIntent>()
   private readonly receipts = new Map<string, CallReceipt>()
+  private readonly resolutions = new Map<string, NotExecutedResolution>()
 
-  /** 意图先行；同一 operationKey 重复落意图是幂等的，不产生第二条记录。 */
+  /**
+   * 意图先行；同一 operationKey 重复落意图是幂等的，不产生第二条记录。
+   * 同一键再次登记意图说明调用方要重新发起这笔调用，之前「外部未执行」的结论随之作废。
+   */
   recordIntent(intent: CallIntent): 'created' | 'existing' {
-    if (this.intents.has(intent.operationKey)) return 'existing'
+    if (this.intents.has(intent.operationKey)) {
+      this.resolutions.delete(intent.operationKey)
+      return 'existing'
+    }
     this.intents.set(intent.operationKey, intent)
     return 'created'
+  }
+
+  /** 对账确认外部没有执行：未决调用有了结论，之后同一逻辑的重试可以作为新的调用重新发起。 */
+  resolveIntent(operationKey: string, resolution: Omit<NotExecutedResolution, 'operationKey'>): 'resolved' | 'missing' {
+    if (!this.intents.has(operationKey)) return 'missing'
+    this.resolutions.set(operationKey, { operationKey, ...resolution })
+    return 'resolved'
   }
 
   recordReceipt(receipt: CallReceipt): void {
@@ -91,7 +119,9 @@ export class ReceiptStore {
     const intent = this.intents.get(operationKey)
     if (!intent) return { status: 'none' }
     const receipt = this.receipts.get(operationKey)
-    return receipt ? { status: 'recorded', intent, receipt } : { status: 'intent_only', intent }
+    if (receipt) return { status: 'recorded', intent, receipt }
+    const resolution = this.resolutions.get(operationKey)
+    return resolution ? { status: 'not_executed', intent, resolution } : { status: 'intent_only', intent }
   }
 
   /** 全部已落定的调用意图；宿主对账与测试断言从这里找键。 */

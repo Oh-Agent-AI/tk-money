@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { AgentDelegationRequest, AgentDelegationResult, AdeExecutionPort } from '../workflow/ade-execution-port'
-import { UnresolvedCallsError, type ReconcileResult } from '../workflow/receipts'
+import { ReceiptStore, UnresolvedCallsError, type CallIntent, type ReconcileResult } from '../workflow/receipts'
 import { WorkflowRunCoordinator } from '../workflow/run'
 import * as video from './fixtures/workflow-kit/ecommerce-video'
 import {
@@ -179,6 +179,176 @@ describe('停止与对账 · 取消先停止新的派工', () => {
     const child = fixture.coordinator.deriveRun(assoc.runId, 'unresolved-child')
     expect(child.parentRunId).toBe(assoc.runId)
     expect(child.revision).toBe(assoc.revision + 1)
+  })
+})
+
+describe('停止与对账 · 对账等待期间的取消', () => {
+  /** 合成步骤的意图落定后崩溃一次；重试时对账钩子在对账期间取消运行。 */
+  function crashedComposeRun(
+    fixture: ReturnType<typeof createRunFixture>,
+    requestId: string,
+    reconciler: (intent: CallIntent) => ReconcileResult
+  ): { assoc: ReturnType<typeof fixture.coordinator.startRun> } {
+    let crashed = false
+    return startConfirmedRun(fixture, videoKitAt(), [videoItems()[0]], requestId, {
+      candidateDigest: videoCandidateDigest,
+      faults: {
+        crashAfterIntent: (key) => {
+          if (!crashed && key.includes('video.compose')) {
+            crashed = true
+            return true
+          }
+          return false
+        }
+      },
+      reconciler
+    })
+  }
+
+  /** 停在人工确认的条目批准通过，让计量合成步骤真正走到意图落定。 */
+  async function approveThroughScreen(fixture: ReturnType<typeof createRunFixture>, runId: string): Promise<void> {
+    await waitQuiet(fixture.coordinator, runId)
+    const parked = fixture.coordinator.itemState(runId, 'A')
+    expect(fixture.coordinator.submitDecision(runId, 'A', videoApprove(parked.outputs?.verdicts as video.QcReport)).status).toBe('accepted')
+    await waitQuiet(fixture.coordinator, runId)
+  }
+
+  it('对账期间运行被取消：确认外部未执行也不重发，计量合成不再发生，这笔调用已了结', async () => {
+    const fixture = createRunFixture()
+    const { assoc } = crashedComposeRun(fixture, 'cancel-during-reconcile', (): ReconcileResult => {
+      // 对账向外部核实期间，用户取消了运行
+      expect(fixture.coordinator.cancelRun(assoc.runId).cancelled).toBe(true)
+      return { executed: false, note: '对账确认：外部没有执行这笔调用' }
+    })
+    await approveThroughScreen(fixture, assoc.runId)
+    const failed = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(failed.state).toBe('failed')
+    expect(failed.error).toContain('crash_after_intent')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    const key = failed.unresolvedCalls[0]!
+    expect(fixture.receiptStore.lookup(key).status).toBe('intent_only')
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    // 运行已取消：对账说「可以重发」不等于「现在应该重发」，付费的合成没有再发生
+    expect(item.state).toBe('cancelled')
+    expect(item.error).toContain('已取消')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    // 没有留下一笔从未发出的「未决调用」：对账结论已落账
+    expect(item.unresolvedCalls).toEqual([])
+    expect(fixture.receiptStore.lookup(key)).toMatchObject({
+      status: 'not_executed', resolution: { note: '对账确认：外部没有执行这笔调用' }
+    })
+    // 取消之后不能再重试
+    expect(() => fixture.coordinator.retryItem(assoc.runId, 'A')).toThrow(/已取消/)
+    // 这笔调用已有结论：之后由人派生新的修订，不会被一笔明知未发生的调用挡住
+    const derived = fixture.coordinator.deriveRun(assoc.runId, 'cancel-during-reconcile-rev2')
+    expect(derived.revision).toBe(assoc.revision + 1)
+    await waitQuiet(fixture.coordinator, derived.runId)
+  })
+
+  it('对账期间运行被取消：agent 委派同样不再发起，后续步骤也不开始', async () => {
+    const fixture = createRunFixture()
+    let crashed = false
+    const { assoc } = startConfirmedRun(fixture, videoKitAt(), [videoItems()[0]], 'cancel-during-reconcile-agent', {
+      candidateDigest: videoCandidateDigest,
+      faults: {
+        crashAfterIntent: (key) => {
+          if (!crashed && key.includes('generate')) {
+            crashed = true
+            return true
+          }
+          return false
+        }
+      },
+      reconciler: (): ReconcileResult => {
+        fixture.coordinator.cancelRun(assoc.runId)
+        return { executed: false, note: '对账确认：外部没有执行这笔委派' }
+      }
+    })
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const failed = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(failed.error).toContain('crash_after_intent')
+    // 崩溃之前只有分镜规划执行过（一次），委派的意图落定后进程崩溃，没有任何委派发出
+    const plannedBefore = fixture.registry.invocations
+    expect(plannedBefore).toBe(1)
+    expect(fixture.mock.requests).toHaveLength(0)
+    const key = failed.unresolvedCalls[0]!
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(item.state).toBe('cancelled')
+    // 没有新的委派，也没有新的执行器调用
+    expect(fixture.mock.requests).toHaveLength(0)
+    expect(fixture.registry.invocations).toBe(plannedBefore)
+    expect(item.pendingReview).toBeUndefined()
+    expect(item.unresolvedCalls).toEqual([])
+    expect(fixture.receiptStore.lookup(key).status).toBe('not_executed')
+  })
+
+  it('对账确认外部已执行时运行已被取消：采纳回执、不再调用，条目停在当前步骤', async () => {
+    const fixture = createRunFixture()
+    const externalRender: video.VideoRender = { productId: 'A', renderId: 'external-render', order: ['A-s1'] }
+    const { assoc } = crashedComposeRun(fixture, 'cancel-during-reconcile-executed', (intent): ReconcileResult => {
+      fixture.coordinator.cancelRun(assoc.runId)
+      return {
+        executed: true,
+        receipt: { operationKey: intent.operationKey, output: externalRender, costUnknown: true, recordedAt: intent.recordedAt },
+        note: '对账确认：外部渠道已执行并返回结果'
+      }
+    })
+    await approveThroughScreen(fixture, assoc.runId)
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(item.state).toBe('cancelled')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    // 外部确实执行过：回执落进账本，这笔调用有据可查，不再算结果未明
+    expect(item.unresolvedCalls).toEqual([])
+    const stored = fixture.receiptStore.lookup(item.receiptRefs!.compose!)
+    expect(stored.status).toBe('recorded')
+    if (stored.status === 'recorded') expect(stored.receipt.output).toEqual(externalRender)
+  })
+
+  it('对账带回的回执不是这笔调用：拒绝采纳，不把别的操作的结果安到这笔上', async () => {
+    const fixture = createRunFixture()
+    const { assoc } = crashedComposeRun(fixture, 'reconcile-mismatched', (): ReconcileResult => ({
+      executed: true,
+      receipt: { operationKey: 'p-demo:other:operation', output: { fake: true }, costUnknown: true, recordedAt: 1 },
+      note: '对账钩子返回了别的操作'
+    }))
+    await approveThroughScreen(fixture, assoc.runId)
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(item.state).toBe('failed')
+    expect(item.error).toContain('不是这笔调用')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    // 账本里没有混入别的操作的回执
+    expect(fixture.receiptStore.lookup('p-demo:other:operation').status).toBe('none')
+    expect(fixture.receiptStore.lookup(item.unresolvedCalls[0]!).status).toBe('intent_only')
+  })
+
+  it('对账结论落回账本：未执行记为 not_executed，重新登记意图后作废；已执行的回执入账', () => {
+    const store = new ReceiptStore()
+    const intent: CallIntent = {
+      operationKey: 'p:op:target:digest', projectId: 'p', runId: 'run', itemId: 'A', stepId: 'compose',
+      executorKey: 'video.compose@1.0.0', requestDigest: 'digest', recordedAt: 1
+    }
+    expect(store.recordIntent(intent)).toBe('created')
+    expect(store.lookup(intent.operationKey).status).toBe('intent_only')
+    expect(store.resolveIntent('p:no-such-intent', { note: 'x', resolvedAt: 2 })).toBe('missing')
+    expect(store.resolveIntent(intent.operationKey, { note: '外部未执行', resolvedAt: 2 })).toBe('resolved')
+    expect(store.lookup(intent.operationKey)).toMatchObject({
+      status: 'not_executed', intent, resolution: { operationKey: intent.operationKey, note: '外部未执行', resolvedAt: 2 }
+    })
+    // 调用方重新发起这笔调用：之前「未执行」的结论作废，回到只有意图的状态
+    expect(store.recordIntent(intent)).toBe('existing')
+    expect(store.lookup(intent.operationKey).status).toBe('intent_only')
+    store.recordReceipt({ operationKey: intent.operationKey, output: { ok: true }, costUnknown: true, recordedAt: 3 })
+    expect(store.lookup(intent.operationKey).status).toBe('recorded')
   })
 })
 

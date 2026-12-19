@@ -2,17 +2,18 @@
  * Workflow 运行入口（Workflow Kit V0.1 §5.3「确认」、§5.4「推进」、§5.5「验收」、§5.6「修订」）。
  *
  * 三组跨领域夹具走同一个入口：校验 → 编译 → 试算 → 核对 planHash → 按（项目、requestId）去重启动。
- * 条目清单先过闸：空标识与重复标识在试算、启动两个入口都被拒绝，运行状态报告批次覆盖，
+ * 条目清单先过闸：空清单、空标识与重复标识在试算、启动两个入口都被拒绝，运行状态报告批次覆盖，
  * 冻结清单里的条目不会无声丢失（WK04）。requestId 绑定请求内容：内容相同的重复请求返回原运行，
  * 内容不同却复用同一 requestId 报 REQUEST_CONFLICT，不把旧运行交回去（WK05）。
  * 长图登记后立即返回运行关联，图线程在后台推进；宿主的调度槽在等待人工决定或等待结果时释放，
  * 其他就绪任务可以继续（AT32）。审批绑定当前候选摘要、修订号与停靠点，旧决定不能重放到新候选，
  * 同一候选在同一停靠点的重复确认只推进一次（WK03）。试算之后撤销授权，运行时核验拒绝实际调用，
  * 不自动切换执行者（WK02）。计量工具调用与 agent 委派都是付费调用：先落意图、再写回执，
- * 图内只保存引用；恢复时已完成直接读取、未知先对账（AT33）。运行标识由（项目、请求、父运行）
- * 决定，进程重启后 operationKey 不变，已付费的调用不会被重复发起。
+ * 图内只保存引用；恢复时已完成直接读取、未知先对账，对账的结论落回账本（AT33）。运行标识由
+ * （项目、请求、父运行）决定，进程重启后 operationKey 不变，已付费的调用不会被重复发起。
  * 取消先停止新的派工；在途调用照常写回执，结果未明的调用保持待对账，不自动重派，
- * 未对账前也不能派生修订另起一笔（Workflow Kit V0.1 §5「停止与对账」）。
+ * 对账等待期间被取消的运行也不会因「对账确认未执行」而重发；未对账前不能派生修订另起一笔
+ * （Workflow Kit V0.1 §5「停止与对账」）。
  *
  * 本文件是独立实验层：不接生产调度，不改任务执行器；检查点用内存实现。
  */
@@ -770,9 +771,20 @@ export class WorkflowRunCoordinator {
       const verdict = await run.reconciler(existing.intent)
       if (verdict.executed) {
         if (!verdict.receipt) throw new OutcomeUnknownError(existing.intent)
+        if (verdict.receipt.operationKey !== key) {
+          throw new Error(`对账带回的回执（${verdict.receipt.operationKey}）不是这笔调用（${key}），不能采纳`)
+        }
+        // 对账拿到的回执落进账本：这笔调用有据可查，不再算结果未明
+        this.receiptStore.recordReceipt(verdict.receipt)
         return { output: verdict.receipt.output, receiptKey: key }
       }
+      // 对账确认外部没有执行：未决调用有了结论。重发与否是另一个决定，见下方
+      this.receiptStore.resolveIntent(key, { note: verdict.note, resolvedAt: Date.now() })
     }
+    // 对账要等外部答复，期间运行可能已被取消。未执行只说明可以重发，不说明现在应该重发：
+    // 取消之后不落新的意图、不发起新的调用。检查必须落在落意图之前——意图与调用之间没有等待，
+    // 这里查过之后就没有再被取消的间隙；若在落意图之后才拒绝，会留下一笔从未发出的「未决调用」。
+    this.assertNotCancelled(run)
     const intent: CallIntent = {
       operationKey: key,
       projectId: run.projectId,
