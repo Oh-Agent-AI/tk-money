@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, CircleAlert, Cpu, Loader2 } from 'lucide-react'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
-import { BOT_TURN_MODE_LABELS } from '@shared/bot-turn-copy'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   bindingScopeBadge,
@@ -12,24 +11,6 @@ import {
 } from '@renderer/components/chat/agent-switcher-helpers'
 import { useCoordinatorBindingActions } from '@renderer/components/chat/useCoordinatorBinding'
 import { AgentModelField } from '@renderer/components/chat/AgentModelField'
-
-function runtimeOptionBadgeClass(label: string): string {
-  if (label === '已安装' || label === '实测通过' || label === '鉴权就绪') {
-    return 'bg-success-surface text-success-fg border-success-fg/30'
-  }
-  if (label === '缺少鉴权') {
-    return 'bg-warning-surface text-warning-fg border-warning-fg/30'
-  }
-  if (label === '实测失败') {
-    return 'bg-danger-surface text-danger-fg border-danger-fg/30'
-  }
-  // 管家回合模式徽标（spec 管家动作化 §6.5）：动作模式用 info 色，信封 / 一次性调用
-  // 落到下面的中性色；文字常量取自共享模块，不在这里抄第二份
-  if (label === BOT_TURN_MODE_LABELS.action) {
-    return 'bg-info-surface text-info-fg border-indigo-500/30'
-  }
-  return 'bg-surface text-fg-muted border-border'
-}
 
 /**
  * Bot 设置面板的「主 Agent」一节：运行时列表 + 模型 + 示例模型。
@@ -179,10 +160,11 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
               </span>
               <span className="flex items-center gap-1 shrink-0">
                 {option.badges.map((badge) => (
+                  // 徽标的文字和配色都来自 helpers：和对话页的切换器是同一套，不在这里按标签重算颜色
                   <span
                     key={badge.label}
                     title={badge.title}
-                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${runtimeOptionBadgeClass(badge.label)}`}
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${badge.className}`}
                   >
                     {badge.label}
                   </span>
