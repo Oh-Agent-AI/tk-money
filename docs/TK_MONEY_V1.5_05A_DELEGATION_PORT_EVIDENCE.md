@@ -279,3 +279,39 @@ pnpm test
 ~~~
 
 变异检查 7 项（不再核对归属 Task、不再核对预占、不再核对验证记录、不再查取消、过期预占不按未扣费释放、不调用 `beforeSend`、不比费用决策），每一项都有对应用例失败；明细在集成分支的证据文档 §4.4。做法是临时改源码、跑、从字节副本还原后比对哈希——这一轮不再用 `git checkout` 还原：我在调试一条用例时用它还原过一次，把同一文件里没提交的用例改动一起撤掉了，重写了一遍。
+
+## 10. 第七轮复审修正 WF-16（主控，2026-12-20，`fix/v1.5-05-review-wf16`）
+
+复审对象 `55a5240`：§9 的三条通过；追加并发测试报了一条 P0——已有运行的费用预占可能被另一次失败的委派释放。
+
+### 10.1 同一业务键的预占归属
+
+- **问题**：护栏 `reserveProduction` 对同一业务键的活跃预占是「参数一致就复用」，比较的字段里有 Task、账号、SKU、工具、供应商、金额、上限凭证，**没有运行**。端口 `reserveProductionCost` 只取出 `reservationId`，不看 `reservationReused`。于是并发的第二笔委派（同 Task、同操作键、同 Runtime）拿到的是第一笔正在用的预占；它走到派发前核对，§9.2 的 `heldForDispatch` 发现运行对不上，报 `COST_RESERVATION_LOST`——然后按统一清理把这笔预占释放了。释放的是在途那笔的预占；第三笔再来就是一笔新预占，同一笔逻辑操作被调用两次。实测（修复前）：后来的一笔报 `COST_RESERVATION_LOST`，被拒之后账上一笔在途预占都不剩。
+- **改成**（审核给的最小方案，两处，不动架构、不加表）：
+  1. `reserveProductionCost`：`reservation.allowed` 但 `reservationReused` 的，直接拒绝 `COST_RESERVATION_IN_USE`，消息带上那笔预占的标识。这发生在建运行行之后、打开会话之前——不开会话、不留会话。
+  2. `releaseReservation` 增加可选的 `expectedRunId`：在释放事务内、读完行之后核对，行上的运行与它不一致就抛错、回滚，什么也不改。「已经释放」的短路放在归属核对前面：重复调用不报错，也不改变状态。端口的 `releaseUnboundReservation` 改为传入自己的 `runId`，不再自己先读一遍预占——归属、凭证、状态都在事务里核对，只有一处判据。人工释放（费用面板、IPC、管家工具、复制桥）不带 `expectedRunId`，行为不变。
+- **触发面比审核说的宽**：审核认为正常产品入口不一定能触发、只有直接调端口才会。核对协调器代码：`retryItem` 不看条目上结果未明的调用，在途调用被打断、预占留着待对账时，重试同一个步骤会走到端口，拿到的是上一次那笔预占。修复前这条路同样会释放上一次的预占、再发一次。修复后在同一处被拒。协调器层没有为此加检查（审核建议 05 不再扩大范围）。
+- **用例**（端口层 4 条，「复审修正 WF-16（同一业务键的预占归属）」）：
+  - 同一业务键并发：第一笔在途（假驱动的回合停住直到测试放行），第二笔以 `COST_RESERVATION_IN_USE` 被拒，只有一个会话；放行后第一笔照常完成，提示词只发了 1 次。
+  - 第二笔被拒时第一笔的预占原样保留：同一笔、仍 `reserved`、运行与金额没变、没有凭证、没有释放审计。
+  - 第一笔完成之后再来一笔（假驱动不带用量，预占绑着金额未知的凭证）：同样被拒，不重复调用。
+  - 第一笔被打断、预占留着待对账之后重试：先被 Task 的停止阻断挡下；解除阻断后端口拒绝，预占不动；对完账之后护栏拒绝已结算的业务键。自始至终只有一次调用。
+  - 协调器 + 真实端口 1 条（`v15-05a-coordinator-integration.test.ts`）：协调器派出的在途委派，用协调器生成的同一个操作键再派一次——端口拒绝，在途那笔的预占不动，整条运行只发生一次调用。
+  - 数据库层 1 条（`core-06-actual-costs.test.ts`）：别的运行带着归属声明来释放 → 事务内拒绝，状态、凭证、审计都不动，同一业务键仍不能重新预占；持有它的运行来释放 → 放行；已释放的重复调用不报错；人工释放不带归属声明，任何预占都能释放。
+- **变异**（4 项，3 项有用例失败）：端口不拒绝复用的预占 → 端口 3 条、协调器 1 条失败；数据库释放不核对归属 → 数据库层用例失败；端口释放时传了别人的运行标识 → 端口既有 8 条失败（调用前被拒的各场景里预占都该释放，说明「端口传的是自己的运行」被钉住了）；**端口释放时不带归属声明 → 没有用例失败**：有了第一处修复，端口手里永远只会是自己新建的预占，这层声明在现有流程里走不到，是第二道防线。没有为它硬凑用例。
+- **没有做的**：免费与订阅计费没有预占，同一业务键的并发委派在端口层没有东西可仲裁（订阅的「发出前计数」按操作键幂等，并发的第二笔不会多计数、也不会被拦），靠协调器的去重。读代码得出的，没有写用例验证。
+
+### 10.2 实际运行的命令
+
+环境同 §2，在 `39e4353` 上。
+
+~~~sh
+pnpm run typecheck
+# 通过（node + web，0 错误）
+pnpm vitest run src/utility/__tests__/v15-05a-delegation-port.test.ts src/utility/__tests__/v15-05a-coordinator-integration.test.ts src/utility/__tests__/v15-05b-run-records.test.ts src/utility/__tests__/v15-05c-at38-acceptance.test.ts src/utility/__tests__/v15-05c-at09-cancel-timing.test.ts src/utility/__tests__/v15-05c-bot-workflow-tools.test.ts src/utility/__tests__/v15-05c-host-registry.test.ts src/utility/__tests__/db-migration-v40.test.ts src/utility/__tests__/v15-04-cancel.test.ts src/utility/__tests__/bot-tools.test.ts src/utility/__tests__/board-and-lifecycle.test.ts src/utility/__tests__/rel-10-stop-task-gates.test.ts src/utility/__tests__/v15-02-delivery-check.test.ts src/utility/__tests__/hc-04-delivery-contract.test.ts src/utility/__tests__/core-06-actual-costs.test.ts src/utility/__tests__/cost-authorization.test.ts src/utility/__tests__/fix-01-expired-reservation-reentry.test.ts src/utility/__tests__/cost-reservation-bridge.test.ts src/utility/__tests__/cost-reservation-rpc.test.ts src/utility/__tests__/bot-manager-cost.test.ts
+# Test Files 20 passed (20); Tests 214 passed (214)，71.07 s
+#   ← 比上一轮多了费用账本与释放调用方的 4 个文件
+#   ← v15-05a-delegation-port 由 38 条增至 42 条，v15-05a-coordinator-integration 由 9 条增至 10 条，core-06-actual-costs 由 8 条增至 9 条
+pnpm test
+# 2 既有失败 / 1993 通过 / 3 跳过，360.61 s，明细记在集成分支的证据文档 §6
+~~~
