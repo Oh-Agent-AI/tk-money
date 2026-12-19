@@ -773,8 +773,9 @@ describe('AgentSessionService session list', () => {
       status: 'active',
       resident: true
     })
-    // 续接用的是 Agent 自己的会话 id，而不是另起一个原生会话
+    // 每次重建都重签宿主声明并续接原线程（2026-12-19 实测 thread/resume 带 config 生效）
     expect(fx.drivers[fx.drivers.length - 1].driverOptions.resumeSessionId).toBe('native-1')
+    expect(fx.service.hostToolsAttached(session.id)).toBe(true)
     await expect(fx.service.resume('sess_missing')).rejects.toThrow(/not found/)
   })
 

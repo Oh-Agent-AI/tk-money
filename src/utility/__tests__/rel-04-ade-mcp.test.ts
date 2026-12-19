@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Task } from '../../shared/contracts'
 import type { RuntimeProviderId } from '../../shared/execution-contract'
 import { genericDocumentExecution } from '../../shared/execution'
@@ -12,6 +12,7 @@ import type { WorkOrderProposalContent } from '../../shared/work-order-contracts
 import type { AcpMcpHttpServer, AcpMcpServer } from '../runtime/dsh-acp-client'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
+import type { CodexAppServerSessionOptions } from '../agent-session/codex-app-server-session'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AdeStore } from '../db/store'
@@ -20,8 +21,18 @@ import { AdeMcpCredentialStore } from '../mcp/ade-mcp-credentials'
 
 const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
+// CODEX_HOME 全文件钉在空目录：不读用户真实 config.toml，同名冲突用例各自布置
+const originalCodexHome = process.env.CODEX_HOME
+
+beforeEach(() => {
+  const codexHome = mkdtempSync(join(tmpdir(), 'rel-04-codex-home-'))
+  tempDirs.push(codexHome)
+  process.env.CODEX_HOME = codexHome
+})
 
 afterEach(() => {
+  if (originalCodexHome === undefined) delete process.env.CODEX_HOME
+  else process.env.CODEX_HOME = originalCodexHome
   for (const cleanup of cleanups.splice(0)) cleanup()
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
@@ -69,6 +80,10 @@ function orderContent(title: string): WorkOrderProposalContent {
 }
 
 interface FakeBehavior {
+  /** 固定返回的原生会话 id（默认按驱动序号生成）；Codex 续接用例需要前后一致 */
+  nativeSessionId?: string
+  /** 模拟实现了 hostMcpStatus 的驱动（Codex）；不配置 = 没有这个字段（按构建时结果算挂载） */
+  hostMcpStatus?: 'pending' | 'ready' | 'failed' | null
   prompt?: (context: {
     driver: FakeDriver
     text: string
@@ -90,7 +105,11 @@ class FakeDriver implements AgentSessionHandle {
   ) {}
 
   get sessionId(): string {
-    return 'native-rel-04-' + this.index
+    return this.behavior.nativeSessionId ?? 'native-rel-04-' + this.index
+  }
+
+  get hostMcpStatus(): 'pending' | 'ready' | 'failed' | null | undefined {
+    return this.behavior.hostMcpStatus
   }
 
   get isClosed(): boolean {
@@ -131,7 +150,12 @@ interface Fixture {
 
 function setup(
   behavior: FakeBehavior = {},
-  serviceOptions: { mcpEnabled?: boolean; mcpTokenTtlMs?: number; now?: () => number } = {}
+  serviceOptions: {
+    mcpEnabled?: boolean
+    mcpTokenTtlMs?: number
+    now?: () => number
+    idleTimeoutMs?: number
+  } = {}
 ): Fixture {
   const dir = mkdtempSync(join(tmpdir(), 'rel-04-mcp-'))
   tempDirs.push(dir)
@@ -333,12 +357,21 @@ describe('REL-04 ADE MCP host credentials and transport', () => {
     })
     expect(mcpConfigOf(fx.drivers[1]).url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
-    // Codex app-server does not support host MCP injection yet: support matrix entry.
-    await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex' })
-    expect((fx.drivers[2].driverOptions as { mcpServers?: unknown }).mcpServers).toBeUndefined()
+    // Codex 走 thread_config 通道（规格 §7.2）：宿主声明交给驱动写进线程配置，不再走 mcpServers
+    const codex = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex' })
+    const codexOptions = fx.drivers[2].driverOptions as {
+      mcpServers?: unknown
+      hostMcpServer?: AcpMcpHttpServer
+    }
+    expect(codexOptions.mcpServers).toBeUndefined()
+    expect(codexOptions.hostMcpServer?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+    expect(fx.service.hostToolsAttached(dsh.id)).toBe(true)
+    expect(fx.service.hostToolsAttached(mcode.id)).toBe(true)
+    expect(fx.service.hostToolsAttached(codex.id)).toBe(true)
 
     // Closing revokes the old token immediately.
     fx.service.close(dsh.id)
+    expect(fx.service.hostToolsAttached(dsh.id)).toBe(false)
     const revoked = await rpc(firstConfig, firstToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
     expect(revoked.status).toBe(401)
 
@@ -735,7 +768,7 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     expect(audits(fx2).some((log) => log.decision === 'blocked' && log.reason?.includes('已结束'))).toBe(true)
   })
 
-  it('gives the same allow/deny result for the same host grant on both ACP runtimes (DSH and MiniMax Code) while Codex stays unsupported', async () => {
+  it('gives the same allow/deny result for the same host grant on both ACP runtimes (DSH and MiniMax Code); Codex gets its declaration via the thread-config channel', async () => {
     const outcomes: Record<string, { readAllowed: boolean; escapeCode: string }> = {}
     let expectedRuntime = 'cli_dsh'
     const fx = setup({
@@ -769,6 +802,165 @@ describe('REL-04 ADE MCP tools under unified authorization', () => {
     expect(outcomes.cli_mcode).toEqual(outcomes.cli_dsh)
 
     await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex' })
-    expect((fx.drivers.at(-1)!.driverOptions as { mcpServers?: unknown }).mcpServers).toBeUndefined()
+    const codexOptions = fx.drivers.at(-1)!.driverOptions as {
+      mcpServers?: unknown
+      hostMcpServer?: AcpMcpHttpServer
+    }
+    expect(codexOptions.mcpServers).toBeUndefined()
+    // Codex 同样拿到宿主签发的声明，只是挂载通道不同（thread_config）
+    expect(codexOptions.hostMcpServer?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+  })
+})
+
+describe('REL-04 Codex thread_config 通道（规格 §7.2/§7.3）', () => {
+  function codexOptionsOf(driver: FakeDriver): CodexAppServerSessionOptions & { mcpServers?: unknown } {
+    return driver.driverOptions as CodexAppServerSessionOptions & { mcpServers?: unknown }
+  }
+
+  function tokenOfHostServer(server: AcpMcpHttpServer | null | undefined): string | null {
+    const header = server?.headers.find((entry) => entry.name.toLowerCase() === 'authorization')
+    return header?.value.slice('Bearer '.length) ?? null
+  }
+
+  it('每次重建都重签一份新令牌，resumeSessionId 照传（2026-12-19 实测续接带 config 生效）', async () => {
+    const fx = setup({ nativeSessionId: 'native-codex-thread' }, { idleTimeoutMs: 40 })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex'
+    })
+    const firstOptions = codexOptionsOf(fx.drivers[0])
+    const firstToken = tokenOfHostServer(firstOptions.hostMcpServer)
+    expect(firstToken).toMatch(/^[a-f0-9]{64}$/)
+    expect(fx.service.hostToolsAttached(session.id)).toBe(true)
+
+    // 驱动空闲被回收（记录还在）：下一条消息按同一条线程续接，服务重签新令牌
+    await waitFor(() => fx.drivers[0].isClosed)
+    await fx.service.send(session.id, '闲置后第一句')
+    expect(fx.drivers.length).toBeGreaterThanOrEqual(2)
+    const resumed = codexOptionsOf(fx.drivers.at(-1)!)
+    expect(resumed.resumeSessionId).toBe('native-codex-thread')
+    // 新声明、新令牌（旧的随重签立即失效），续接请求的 config 由驱动带上（驱动层用例覆盖）
+    expect(resumed.hostMcpServer).not.toBe(firstOptions.hostMcpServer)
+    expect(tokenOfHostServer(resumed.hostMcpServer)).not.toBe(firstToken)
+    expect(fx.service.hostToolsAttached(session.id)).toBe(true)
+  }, 20_000)
+
+  it('挂载结果以驱动启动后核实的 hostMcpStatus 为准：ready 才算挂上，failed/pending 不算', async () => {
+    for (const hostMcpStatus of ['ready', 'failed', 'pending'] as const) {
+      const fx = setup({ hostMcpStatus })
+      const session = await fx.service.open({
+        projectId: fx.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex'
+      })
+      expect(fx.drivers[0].hostMcpStatus).toBe(hostMcpStatus)
+      expect(fx.service.hostToolsAttached(session.id)).toBe(hostMcpStatus === 'ready')
+      fx.service.closeAll()
+    }
+  })
+
+  it('用户 Codex 配置里有同名 stdio 服务时退让不挂；url 同名、别的名字、无配置文件都照常挂', async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'rel-04-codex-conflict-'))
+    tempDirs.push(codexHome)
+    const previous = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    try {
+      // 同名 stdio：不挂，原因写进会话日志，hostToolsAttached 为 false
+      writeFileSync(
+        join(codexHome, 'config.toml'),
+        '[mcp_servers.tk-money-ade]\ncommand = "npx"\nargs = ["-y", "ade-clone"]\n',
+        'utf-8'
+      )
+      const conflicted = setup()
+      const session = await conflicted.service.open({
+        projectId: conflicted.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex'
+      })
+      const options = codexOptionsOf(conflicted.drivers[0])
+      expect(options.hostMcpServer).toBeUndefined()
+      expect(options.mcpServers).toBeUndefined()
+      expect(conflicted.service.hostToolsAttached(session.id)).toBe(false)
+      const logPath = join(conflicted.dir, 'agent-sessions', session.id, 'session.log')
+      const log = readFileSync(logPath, 'utf-8')
+      expect(log).toContain('tk-money-ade')
+      expect(log).toContain('同名 stdio')
+      expect(log).not.toMatch(/Bearer [a-f0-9]{64}/)
+      conflicted.service.closeAll()
+
+      // 同名但是 url 服务：合并无害，照常挂
+      writeFileSync(
+        join(codexHome, 'config.toml'),
+        'mcp_servers.tk-money-ade.url = "http://127.0.0.1:9/mcp"\n',
+        'utf-8'
+      )
+      const urlSameName = setup()
+      const urlSession = await urlSameName.service.open({
+        projectId: urlSameName.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex'
+      })
+      expect(codexOptionsOf(urlSameName.drivers[0]).hostMcpServer?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+      expect(urlSameName.service.hostToolsAttached(urlSession.id)).toBe(true)
+      urlSameName.service.closeAll()
+
+      // 别的名字：照常挂
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.other]\ncommand = "npx"\n', 'utf-8')
+      const otherName = setup()
+      const otherSession = await otherName.service.open({
+        projectId: otherName.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex'
+      })
+      expect(codexOptionsOf(otherName.drivers[0]).hostMcpServer).toBeDefined()
+      expect(otherName.service.hostToolsAttached(otherSession.id)).toBe(true)
+      otherName.service.closeAll()
+
+      // 没有 config.toml：按没有冲突处理，照常挂
+      rmSync(join(codexHome, 'config.toml'))
+      const noConfig = setup()
+      const noConfigSession = await noConfig.service.open({
+        projectId: noConfig.projectId,
+        agentRole: 'coordinator',
+        runtimeId: 'cli_codex'
+      })
+      expect(codexOptionsOf(noConfig.drivers[0]).hostMcpServer).toBeDefined()
+      expect(noConfig.service.hostToolsAttached(noConfigSession.id)).toBe(true)
+      noConfig.service.closeAll()
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = previous
+    }
+  }, 30_000)
+
+  it('mcpEnabled=false 时 Codex 与改动前一致：不挂、hostToolsAttached 恒为 false', async () => {
+    const fx = setup({}, { mcpEnabled: false })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex'
+    })
+    const options = codexOptionsOf(fx.drivers[0])
+    expect(options.hostMcpServer).toBeUndefined()
+    expect(options.mcpServers).toBeUndefined()
+    expect(fx.service.hostToolsAttached(session.id)).toBe(false)
+  })
+
+  it('Close Session 之后 hostToolsAttached 为 false，旧令牌立即失效', async () => {
+    const fx = setup()
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex'
+    })
+    const config = codexOptionsOf(fx.drivers[0]).hostMcpServer!
+    const token = tokenOfHostServer(config)!
+    expect(fx.service.hostToolsAttached(session.id)).toBe(true)
+    const stop = await fx.service.closeSession(session.id)
+    expect(stop.outcome).toBe('stopped')
+    expect(fx.service.hostToolsAttached(session.id)).toBe(false)
+    const denied = await rpc(config, token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    expect(denied.status).toBe(401)
   })
 })

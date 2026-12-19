@@ -26,20 +26,22 @@ export { isSessionDriverRuntime, SESSION_DRIVER_RUNTIMES, type SessionDriverRunt
 export type SessionDriverOptions = DshAcpSessionOptions | CodexAppServerSessionOptions
 
 /**
- * REL-04: only the ACP drivers (DSH / MiniMax Code) accept host-issued MCP
- * server declarations, so the gate follows the descriptor table's
- * `toolChannel === 'session'`. Codex app-server (thread_config) and the zcode
- * resume adapter stay on their existing no-MCP behavior and are recorded as
- * unsupported in the support matrix.
+ * REL-04（规格「管家动作化与 Agent 通道」§7.2）：宿主签发的 MCP 声明按描述表的
+ * `toolChannel` 挂载——`session`（ACP 开会话/续接的请求里带 mcpServers）和
+ * `thread_config`（Codex 写进 thread/start 的线程配置）都算支持，函数名保留（调用方多）。
+ * 怎么挂由 buildSessionDriver 按通道分；`sdk` / `none` 与 zcode 的 resume 适配器不支持。
  */
 export function sessionDriverSupportsAdeMcp(runtimeId: string): boolean {
-  return runtimeToolChannel(runtimeId) === 'session'
+  const channel = runtimeToolChannel(runtimeId)
+  return channel === 'session' || channel === 'thread_config'
 }
 
 /**
- * Host-owned MCP config gate: strip any caller-supplied mcpServers and only
- * attach the host-issued declaration for supported runtimes. Models never
- * configure arbitrary MCP commands/URLs.
+ * Host-owned MCP config gate for the ACP `session` channel: strip any
+ * caller-supplied mcpServers and only attach the host-issued declaration for
+ * supported runtimes. Models never configure arbitrary MCP commands/URLs.
+ * The Codex `thread_config` channel does not go through here; its host
+ * declaration rides `CodexAppServerSessionOptions.hostMcpServer` instead.
  */
 export function withHostMcpServers<T extends object>(
   runtimeId: string,

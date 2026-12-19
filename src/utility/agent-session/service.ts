@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 import type {
@@ -34,11 +34,13 @@ import {
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
-import { AGENT_SESSION_RUNTIMES, type SessionDriverRuntime } from '../../shared/runtime-descriptors'
+import { AGENT_SESSION_RUNTIMES, runtimeToolChannel, type SessionDriverRuntime } from '../../shared/runtime-descriptors'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
-import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import { ADE_MCP_SERVER_NAME, ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
 import { ADE_BOT_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
+import { readCodexHostToolsConflict } from './codex-host-tools'
+import type { CodexAppServerSessionOptions } from './codex-app-server-session'
 import type {
   AgentDriverEvent,
   AgentDriverStage,
@@ -84,7 +86,7 @@ import {
   type SessionAdapterProbeStep
 } from './session-adapter-verification'
 import { DshSessionManager } from './session-manager'
-import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
 
 export type { OpenAgentSessionInput, AgentSessionEventRecord } from '../../shared/contracts'
 
@@ -332,6 +334,8 @@ export class AgentSessionService {
   private readonly mcpEnabled: boolean
   /** REL-04: 宿主自有的 ADE MCP 回环端点、每会话短期凭据与工具执行 */
   private readonly adeMcp: AdeMcpHost
+  /** 规格 §9.1：真正挂上了宿主工具（ADE MCP）的会话；关闭/停止/吊销时清掉 */
+  private readonly hostToolsAttachedSessions = new Set<string>()
   /** 管家动作化：管家级工具执行器；Bot 运行时建好后由组装点经 setBotToolHandlers 登记 */
   private botToolHandlers: AdeBotToolHandlers | null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
@@ -1524,6 +1528,7 @@ export class AgentSessionService {
     this.capabilityPassports.delete(sessionId)
     this.sessionWorkspaces.delete(sessionId)
     this.adeMcp.revokeSession(sessionId)
+    this.hostToolsAttachedSessions.delete(sessionId)
     this.sessionsById.delete(sessionId)
     this.pendingGuide.delete(sessionId)
     this.pendingExcerpt.delete(sessionId)
@@ -1553,6 +1558,7 @@ export class AgentSessionService {
     this.denyPendingPermissions(sessionId)
     // 关闭一开始就撤销 MCP 凭据：即使原生关闭未确认，旧凭据也不能继续访问
     this.adeMcp.revokeSession(sessionId)
+    this.hostToolsAttachedSessions.delete(sessionId)
     const handle = this.manager.get(sessionId)
     const record = this.store.getAgentSession(sessionId)
     if (!handle) {
@@ -1690,6 +1696,7 @@ export class AgentSessionService {
     this.denyPendingPermissions(sessionId)
     // Stop Run 请求一发出就撤销该会话的 MCP 凭据，不等停止确认
     this.adeMcp.revokeSession(sessionId)
+    this.hostToolsAttachedSessions.delete(sessionId)
     const handle = this.manager.get(sessionId)
     const capabilities = handle
       ? this.resolveStopCapabilities(handle, this.capabilityPassports.get(sessionId) ?? handle.capabilityPassport ?? null)
@@ -1778,12 +1785,14 @@ export class AgentSessionService {
 
   closeAll(): void {
     this.adeMcp.close()
+    this.hostToolsAttachedSessions.clear()
     this.manager.closeAll()
   }
 
   async closeAllAndWait(timeoutMs = 3_000): Promise<void> {
     await this.manager.closeAllAndWait(timeoutMs)
     this.adeMcp.close()
+    this.hostToolsAttachedSessions.clear()
   }
 
   /**
@@ -1850,10 +1859,11 @@ export class AgentSessionService {
         this.handleSessionPermission(current.id, request)
 
       let session: AgentSessionHandle
+      let builtHostToolsAttached = false
       if (isSessionDriverRuntime(current.runtimeId)) {
         // 常驻驱动：dsh/mcode/agy 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
         try {
-          session = await this.buildSessionDriver({
+          const built = await this.buildSessionDriver({
             runtimeId: current.runtimeId,
             workDir,
             logPath,
@@ -1864,6 +1874,8 @@ export class AgentSessionService {
             onEvent,
             onPermission
           })
+          session = built.driver
+          builtHostToolsAttached = built.hostToolsAttached
         } catch (error) {
           this.store.updateAgentSession(current.id, { status: 'failed' })
           throw error
@@ -1900,6 +1912,13 @@ export class AgentSessionService {
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
         // 驱动启动时报告的模型记下来，作为 send 返回值里 modelUsed 的来源
         this.models.set(current.id, started.modelUsed ?? null)
+        // 挂载结果以启动之后的真实状态为准（Codex 驱动核实过宿主 MCP 才算 ready）；
+        // 挂不上不换通道，这条会话留在常驻驱动上退信封模式（spec §8.4）
+        if (this.hostToolsAttachedNow(session, builtHostToolsAttached)) {
+          this.hostToolsAttachedSessions.add(current.id)
+        } else {
+          this.hostToolsAttachedSessions.delete(current.id)
+        }
         // 驱动启动成功就是一次成功激活/续接：记录回到 active（即使原生会话 id 没变，
         // 例如关闭或重启后按 same native id 续接，或 resume 型无历史会话返回空串）。
         // 空串不能覆盖已有的 nativeSessionId，沿用记录里的旧值。
@@ -1925,6 +1944,7 @@ export class AgentSessionService {
       } catch (error) {
         this.capabilityPassports.delete(current.id)
         this.adeMcp.revokeSession(current.id)
+        this.hostToolsAttachedSessions.delete(current.id)
         this.recordEvent(current.id, 'error', {
           message: error instanceof Error ? error.message : String(error)
         })
@@ -1935,8 +1955,10 @@ export class AgentSessionService {
   }
 
   /**
-   * 常驻会话驱动的唯一构造点。REL-04：宿主为支持 MCP 的 ACP 驱动（new/resume 同一路径）
+   * 常驻会话驱动的唯一构造点。REL-04：宿主为支持的运行时（new/resume 同一路径）
    * 签发该会话的短期配置；旧凭据在同会话重签时立即失效，调用方/模型提供的 mcpServers 一律丢弃。
+   * 挂载按描述表的 toolChannel 分（规格 §7.2/§9.2）：ACP（session）经 withHostMcpServers
+   * 注入请求；Codex（thread_config）把声明交给驱动写进 thread/start 的线程配置。
    * 业务会话与适配器握手探测（verifyAdapter）共用这里，保证被验证的就是生产配置。
    */
   private async buildSessionDriver(input: {
@@ -1952,27 +1974,77 @@ export class AgentSessionService {
     onPermission: (
       request: DshPermissionRequest
     ) => Promise<DshPermissionDecision> | DshPermissionDecision
-  }): Promise<AgentSessionHandle> {
-    let hostMcpServers: AcpMcpServer[] | undefined
-    if (this.mcpEnabled && sessionDriverSupportsAdeMcp(input.runtimeId)) {
-      hostMcpServers = [await this.adeMcp.issueSessionConfig(input.mcpSessionId)]
+  }): Promise<{ driver: AgentSessionHandle; hostToolsAttached: boolean }> {
+    const base = {
+      workDir: input.workDir,
+      modelOverride: input.modelOverride,
+      effort: input.effort,
+      resumeSessionId: input.resumeSessionId,
+      logPath: input.logPath,
+      onEvent: input.onEvent,
+      onPermission: input.onPermission
     }
-    const driverOptions: SessionDriverOptions = withHostMcpServers(
-      input.runtimeId,
-      {
-        workDir: input.workDir,
-        modelOverride: input.modelOverride,
-        effort: input.effort,
-        resumeSessionId: input.resumeSessionId,
-        logPath: input.logPath,
-        onEvent: input.onEvent,
-        onPermission: input.onPermission
-      },
-      hostMcpServers
-    ) as SessionDriverOptions
-    return this.options.createSession
-      ? this.options.createSession(driverOptions)
-      : createSessionDriver(input.runtimeId, driverOptions)
+    const create = (options: SessionDriverOptions): AgentSessionHandle =>
+      this.options.createSession
+        ? this.options.createSession(options)
+        : createSessionDriver(input.runtimeId, options)
+
+    let hostToolsAttached: boolean
+    let driverOptions: SessionDriverOptions
+    if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
+      const codexOptions: CodexAppServerSessionOptions = { ...base }
+      hostToolsAttached = await this.attachCodexHostTools(input, codexOptions)
+      driverOptions = codexOptions
+    } else {
+      let hostMcpServers: AcpMcpServer[] | undefined
+      if (this.mcpEnabled && sessionDriverSupportsAdeMcp(input.runtimeId)) {
+        hostMcpServers = [await this.adeMcp.issueSessionConfig(input.mcpSessionId)]
+      }
+      hostToolsAttached = Boolean(hostMcpServers?.length)
+      driverOptions = withHostMcpServers(input.runtimeId, base, hostMcpServers) as SessionDriverOptions
+    }
+    return { driver: create(driverOptions), hostToolsAttached }
+  }
+
+  /**
+   * Codex 线程配置的宿主挂载（规格 §7.2）。用户 config.toml 里有同名 stdio 服务时
+   * 退让不挂（合并后所有线程都起不来），原因写进会话日志；否则每次新建/续接都
+   * 重签一份新声明（2026-12-19 真机实测：thread/resume 带 config 会生效，
+   * 令牌随每次构建轮换，与 ACP 同路径）；日志不带令牌与地址。
+   */
+  private async attachCodexHostTools(
+    input: { mcpSessionId: string; logPath: string },
+    options: CodexAppServerSessionOptions
+  ): Promise<boolean> {
+    if (!this.mcpEnabled) return false
+    if (readCodexHostToolsConflict()) {
+      this.appendSessionLog(
+        input.logPath,
+        `[host-tools] ${ADE_MCP_SERVER_NAME} 未挂载：用户 Codex 配置(config.toml)里有同名 stdio 服务，按规格退让`
+      )
+      return false
+    }
+    options.hostMcpServer = await this.adeMcp.issueSessionConfig(input.mcpSessionId)
+    return true
+  }
+
+  /** 会话日志写一行（与驱动同文件）；只写原因，不带令牌与地址 */
+  private appendSessionLog(logPath: string, line: string): void {
+    try {
+      appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`, 'utf-8')
+    } catch {
+      // 日志失败不影响主流程
+    }
+  }
+
+  /**
+   * 规格 §9.1：这条会话现在有没有挂上宿主工具。Codex 以驱动启动后核实的
+   * `hostMcpStatus` 为准（只有 'ready' 算挂上；failed/pending 都不算——规格 §8.4
+   * 挂不上退信封模式，不换通道）；ACP 驱动没有这个字段，按构建时的签发结果。
+   */
+  private hostToolsAttachedNow(handle: AgentSessionHandle, builtAttached: boolean): boolean {
+    const status = (handle as { hostMcpStatus?: HostMcpAttachState | null }).hostMcpStatus
+    return status === undefined ? builtAttached : status === 'ready'
   }
 
   /**
@@ -1998,6 +2070,15 @@ export class AgentSessionService {
             : null
       })
     }
+  }
+
+  /**
+   * 规格 §9.1：这条会话现在有没有真正挂上宿主工具（ADE MCP）。Bot 运行时按它选
+   * 动作模式还是信封模式；会话关闭、停止、凭据吊销、驱动重建失败之后都是 false
+   * （Codex 因同名冲突退让时也从不为真）。
+   */
+  hostToolsAttached(sessionId: string): boolean {
+    return this.hostToolsAttachedSessions.has(sessionId)
   }
 
   /**
@@ -2039,7 +2120,7 @@ export class AgentSessionService {
       probe.reason = probe.reason ?? `${step}：${detail}`
     }
     try {
-      driver = await this.buildSessionDriver({
+      const built = await this.buildSessionDriver({
         runtimeId: runtimeId as SessionDriverRuntime,
         workDir: options.workDir ?? logDir,
         logPath: join(logDir, 'session.log'),
@@ -2051,7 +2132,9 @@ export class AgentSessionService {
         // 探测不发 prompt：到达的权限请求没有可授权的具体动作，一律拒绝
         onPermission: () => null
       })
-      probe.mcpAttached = this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
+      driver = built.driver
+      // 如实反映这次构建是否真的把宿主声明交给了驱动（Codex 同名退让时为 false）
+      probe.mcpAttached = built.hostToolsAttached
       const passport = driver.capabilityPassport
       probe.adapterVersion = passport?.adapterVersion ?? null
       if (!passport || passport.runtimeId !== runtimeId) {
@@ -2084,6 +2167,11 @@ export class AgentSessionService {
       }
       probe.started = true
       probe.sessionId = sessionId
+      // 启动之后的挂载结果以驱动核实的状态为准（Codex：通知/mcpServerStatus/list）；
+      // 驱动没有 hostMcpStatus 字段时保持构建时的签发结果，探测结果如实带上最终值
+      probe.mcpAttached = this.hostToolsAttachedNow(driver, built.hostToolsAttached)
+      const driverHostMcpStatus = (driver as { hostMcpStatus?: HostMcpAttachState | null }).hostMcpStatus
+      if (driverHostMcpStatus !== undefined) probe.hostMcpStatus = driverHostMcpStatus
       probe.steps.push({ step: 'start', outcome: 'passed', detail: '原生会话已建立' })
 
       let close: AgentStopResult
@@ -2145,6 +2233,7 @@ export class AgentSessionService {
         // 探测结束：进程回收已由 close/stop 路径尽力完成
       }
       this.adeMcp.revokeSession(probeId)
+      this.hostToolsAttachedSessions.delete(probeId)
       try {
         rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
       } catch {

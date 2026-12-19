@@ -42,6 +42,13 @@ export interface AgentSessionCapabilities {
   structuredOutput: boolean
 }
 
+/**
+ * 宿主 MCP（ADE）在这条会话上的连接状态，由驱动按协议通知如实更新：
+ * `pending` = 配置已交给 Agent 还没收到就绪证据；`ready` / `failed` 来自协议通知；
+ * `null` = 没挂宿主工具，或通知形状认不出来（解析从宽，不猜）。
+ */
+export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
+
 export interface AgentSessionHandle {
   /** 常驻型在此 spawn+握手；resume 型只确认初始会话 id（可能为空串） */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
@@ -67,6 +74,11 @@ export interface AgentSessionHandle {
   readonly supportsTurnCancel?: boolean
   /** 可选：只读读取引擎自带的原生会话标题（仅 MiniMax Code 等支持 session/list 标题的驱动实现） */
   readNativeTitle?(timeoutMs?: number): Promise<string | null>
+  /**
+   * 可选：宿主 MCP（ADE）挂载状态的只读快照（规格 §7.2/§9.2，握手探测用，不发提示词）。
+   * 只有把宿主声明交给 Agent 的驱动实现它；没挂时恒为 null。
+   */
+  readonly hostMcpStatus?: HostMcpAttachState | null
   /** 可选：驱动最近一次取消/超时/中断尝试的诊断；没有发生返回 null */
   getStopDiagnostic?(): AgentStopResult | null
   /**

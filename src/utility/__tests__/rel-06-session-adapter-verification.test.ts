@@ -437,7 +437,11 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
       outcome: 'passed',
       detail: expect.stringContaining('process_tree')
     })
+    // Codex 走 thread_config 通道：探测拿到的是宿主签发的线程配置声明，不是 mcpServers
     expect(drivers[0]!.mcpServerCount).toBe(0)
+    expect(verification.probe?.mcpAttached).toBe(true)
+    const codexOptions = drivers[0]!.driverOptions as { hostMcpServer?: { url: string } }
+    expect(codexOptions.hostMcpServer?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
     expect(nativeSessionRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsNativeSession).toBe(true)
   })
 

@@ -1,9 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CodexAppServerSession } from '../agent-session/codex-app-server-session'
+import {
+  CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
+  CodexAppServerSession
+} from '../agent-session/codex-app-server-session'
+import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
+import { resolveAgentCapability } from '../../shared/agent-capabilities'
 
 const tempDirs: string[] = []
 
@@ -28,6 +33,15 @@ function commandFor(script: string): {
   return { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
 }
 
+function hostMcpServer(token: string): AcpMcpHttpServer {
+  return {
+    type: 'http',
+    name: 'tk-money-ade',
+    url: 'http://127.0.0.1:4545/mcp',
+    headers: [{ name: 'Authorization', value: `Bearer ${token}` }]
+  }
+}
+
 // 假 app-server：读 stdin 一行一条 JSON-RPC，按真实 Codex 的消息序列回放（设计文档附录 C）
 const PREAMBLE = `import readline from 'node:readline'
 const rl = readline.createInterface({ input: process.stdin })
@@ -47,6 +61,116 @@ function textEvents(events: AgentDriverEvent[]): string[] {
 function statusStages(events: AgentDriverEvent[]): string[] {
   return events.flatMap((event) => (event.type === 'status' ? [event.stage] : []))
 }
+
+/** 回显 thread/start 参数的假服务器：turn 回复里带 start/resume 的 params */
+const ECHO_THREAD_START = (extra = '') => `
+let startParams = null
+let resumeParams = null
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    HANDSHAKE(msg)
+  } else if (msg.method === 'thread/start') {
+    startParams = msg.params
+    send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
+  } else if (msg.method === 'thread/resume') {
+    resumeParams = msg.params
+    send({ id: msg.id, result: { thread: { id: msg.params.threadId } } })
+  } else if (msg.method === 'turn/start') {
+    const turnId = 'turn-e1'
+    send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'm1', text: JSON.stringify({ start: startParams, resume: resumeParams }) } } })
+    send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed', error: null } } })
+  }
+})
+${extra}
+`
+
+/**
+ * thread/start（和续接）参数写到单独文件的假服务器：参数里带令牌，不能从回合正文回显——
+ * 驱动会把收到的每一行 JSON 原样写进会话日志，回显等于把令牌写进日志。
+ * `listAnswer`：mcpServerStatus/list 的应答（默认 connected + 对象形状的工具表）；
+ * `startupStatus`：线程建立后补发的 mcpServer/startupStatus/updated 通知状态（null 不发）；
+ * `extraNotifications`：跟着补发的其它通知（宽容解析用例）。
+ */
+interface DumpOptions {
+  resumeOk?: boolean
+  listAnswer?: unknown
+  startupStatus?: string | null
+  extraNotifications?: Array<{ name?: string; status: string }>
+}
+
+const DEFAULT_LIST_ANSWER = {
+  data: [
+    {
+      name: 'tk-money-ade',
+      runtimeStatus: 'connected',
+      tools: { probe_tool: { name: 'probe_tool', description: 'probe', inputSchema: { type: 'object' } } }
+    }
+  ],
+  nextCursor: null
+}
+
+const DUMP_THREAD_START = (paramsPath: string, options: DumpOptions = {}): string => {
+  const {
+    resumeOk = true,
+    listAnswer = DEFAULT_LIST_ANSWER,
+    startupStatus = null,
+    extraNotifications = []
+  } = options
+  const startupLine =
+    startupStatus === null ? '' : `notify(${JSON.stringify(startupStatus)}, 'tk-money-ade')`
+  const extraLines = extraNotifications
+    .map((n) => `notify(${JSON.stringify(n.status)}, ${JSON.stringify(n.name ?? 'tk-money-ade')})`)
+    .join('\n  ')
+  return `${PREAMBLE.replace(
+    "let THREAD_ID = 'thread-1'",
+    "let THREAD_ID = 'thread-stored'\nlet startParams = null\nlet resumeParams = null"
+  ).replace(
+    "import readline from 'node:readline'",
+    "import readline from 'node:readline'\nimport { appendFileSync } from 'node:fs'"
+  )}
+let notified = false
+function notify(status, name) {
+  send({ method: 'mcpServer/startupStatus/updated', params: { threadId: THREAD_ID, name, environmentId: null, status, durationMs: 2, error: null, failureReason: null } })
+}
+function notifyStartup() {
+  if (notified) return
+  notified = true
+  ${startupLine}
+  ${extraLines}
+}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    HANDSHAKE(msg)
+  } else if (msg.method === 'thread/resume') {
+    resumeParams = msg.params
+    appendFileSync(${JSON.stringify(paramsPath)}, JSON.stringify({ kind: 'resume', params: msg.params }) + '\\n')
+    if (${resumeOk}) {
+      send({ id: msg.id, result: { thread: { id: msg.params.threadId } } })
+      notifyStartup()
+    } else {
+      send({ id: msg.id, error: { code: -32000, message: 'thread not found' } })
+    }
+  } else if (msg.method === 'thread/start') {
+    startParams = msg.params
+    appendFileSync(${JSON.stringify(paramsPath)}, JSON.stringify({ kind: 'start', params: msg.params }) + '\\n')
+    THREAD_ID = 'thread-fresh'
+    send({ id: msg.id, result: { thread: { id: THREAD_ID } } })
+    notifyStartup()
+  } else if (msg.method === 'mcpServerStatus/list') {
+    send({ id: msg.id, result: ${JSON.stringify(listAnswer)} })
+  } else if (msg.method === 'turn/start') {
+    const turnId = 'turn-d1'
+    send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress' } } })
+    send({ method: 'item/completed', params: { threadId: THREAD_ID, turnId, item: { type: 'agentMessage', id: 'm1', text: 'started' } } })
+    send({ method: 'turn/completed', params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed', error: null } } })
+  }
+})
+`
+}
+
 
 describe('CodexAppServerSession', () => {
   it('握手后建线程、同一进程连续两回合，事件按 submitted → thinking → writing 流出', async () => {
@@ -719,6 +843,324 @@ rl.on('line', (line) => {
         descendants: 'not_verified'
       })
       expect(diagnostic?.detail).toContain('interrupt denied by server')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
+  it('挂上宿主 MCP 时 thread/start 带线程配置；启动后核实 ready；日志与护照如实且不泄令牌（规格 §7.2）', async () => {
+    const dir = makeTempDir('codex-session-hostmcp-')
+    const script = join(dir, 'app-server.mjs')
+    const paramsPath = join(dir, 'start-params.jsonl')
+    writeFileSync(script, DUMP_THREAD_START(paramsPath), 'utf-8')
+
+    const token = 'a'.repeat(64)
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      hostMcpServer: hostMcpServer(token),
+      commandOverride: commandFor(script)
+    })
+    try {
+      // 挂上即 pending：配置已交给线程，还没收到就绪证据
+      expect(session.hostMcpStatus).toBe('pending')
+      await session.start()
+      // 不发提示词核实：mcpServerStatus/list 里 connected 且 tools 有工具 → ready
+      expect(session.hostMcpStatus).toBe('ready')
+      await session.prompt('看一眼线程配置', { timeoutMs: 20_000 })
+      const records = readFileSync(paramsPath, 'utf-8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind: string; params: Record<string, unknown> })
+      expect(records).toHaveLength(1)
+      const config = records[0].params.config as Record<string, unknown>
+      expect(config['mcp_servers.tk-money-ade.url']).toBe('http://127.0.0.1:4545/mcp')
+      expect(config['mcp_servers.tk-money-ade.http_headers']).toEqual({
+        Authorization: `Bearer ${token}`
+      })
+
+      // 日志里不能出现令牌和地址；[thread] 行只标 mcp=yes，结算行带 tools 数
+      const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+      expect(log).not.toContain(token)
+      expect(log).not.toContain('127.0.0.1:4545')
+      expect(log).toMatch(/\[thread\] id=thread-fresh model=default ephemeral=true mcp=yes/)
+      expect(log).toContain('[mcp] tk-money-ade state=ready tools=1')
+      expect(log).toMatch(/\[sent\] thread\/start/)
+
+      // 能力护照：mcp.http 是 unverified（路径已实现，无宿主验证记录），没有任何 verified
+      const snapshot = session.capabilityPassport!
+      expect(resolveAgentCapability(snapshot, 'mcp.http').state).toBe('unverified')
+      expect(resolveAgentCapability(snapshot, 'mcp.stdio').state).toBe('unsupported')
+      for (const claim of snapshot.claims) {
+        expect(claim.state).not.toBe('verified')
+      }
+      expect(snapshot.adapterVersion).toBe(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION)
+      expect(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION).toBe('codex-app-server-session/v2')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
+  it('mcpServerStatus/list 的 tools 是对象或数组都能数出工具数（2026-12-19 实测对象形状）', async () => {
+    const dir = makeTempDir('codex-session-mcp-tools-')
+    const arrayAnswer = {
+      data: [
+        {
+          name: 'tk-money-ade',
+          runtimeStatus: 'connected',
+          tools: [
+            { name: 'ade_work_order_read', description: 'read', inputSchema: {} },
+            { name: 'ade_workspace_read', description: 'read', inputSchema: {} }
+          ]
+        }
+      ],
+      nextCursor: null
+    }
+    const paramsPath = join(dir, 'params.jsonl')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(script, DUMP_THREAD_START(paramsPath, { listAnswer: arrayAnswer }), 'utf-8')
+
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      hostMcpServer: hostMcpServer('e'.repeat(64)),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      expect(session.hostMcpStatus).toBe('ready')
+      const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+      expect(log).toContain('[mcp] tk-money-ade state=ready tools=2')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
+  it('startupStatus/updated 通知先定论：ready 收下，failed/cancelled 判失败，start() 都不失败', async () => {
+    const startingList = {
+      data: [{ name: 'tk-money-ade', runtimeStatus: 'starting', tools: [] }],
+      nextCursor: null
+    }
+    for (const [notify, expected] of [
+      ['ready', 'ready'],
+      ['failed', 'failed'],
+      ['cancelled', 'failed']
+    ] as const) {
+      const dir = makeTempDir('codex-session-mcp-notify-')
+      const paramsPath = join(dir, 'params.jsonl')
+      const script = join(dir, 'app-server.mjs')
+      writeFileSync(
+        script,
+        DUMP_THREAD_START(paramsPath, { listAnswer: startingList, startupStatus: notify }),
+        'utf-8'
+      )
+      const session = new CodexAppServerSession({
+        workDir: dir,
+        logPath: join(dir, 'run.log'),
+        hostMcpServer: hostMcpServer('f'.repeat(64)),
+        commandOverride: commandFor(script)
+      })
+      try {
+        // 挂载失败不让 start 失败：这条会话留在常驻通道上退信封模式（规格 §8.4）
+        await expect(session.start()).resolves.toMatchObject({ sessionId: 'thread-fresh' })
+        expect(session.hostMcpStatus).toBe(expected)
+        const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+        expect(log).toContain(`[mcp] tk-money-ade state=${expected} tools=`)
+        expect(log).not.toContain('state=starting')
+      } finally {
+        session.close()
+        await session.waitForExit()
+      }
+    }
+  }, 60_000)
+
+  it('宽容解析：别的服务和认不出的状态不更新 hostMcpStatus（保持不猜）', async () => {
+    const dir = makeTempDir('codex-session-mcp-notify-tolerant-')
+    const paramsPath = join(dir, 'params.jsonl')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(
+      script,
+      DUMP_THREAD_START(paramsPath, {
+        listAnswer: { data: [{ name: 'tk-money-ade', runtimeStatus: 'starting', tools: [] }], nextCursor: null },
+        startupStatus: 'starting',
+        extraNotifications: [
+          { name: 'other-server', status: 'failed' },
+          { status: 'weird-shape' },
+          { status: 'ready' }
+        ]
+      }),
+      'utf-8'
+    )
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      hostMcpServer: hostMcpServer('1'.repeat(64)),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      expect(session.hostMcpStatus).toBe('ready')
+      const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+      expect(log).toContain('[mcp] tk-money-ade state=ready tools=')
+      // 别的服务和认不出的状态都不能更新宿主这个服务的状态
+      expect(log).not.toContain('[mcp] tk-money-ade state=failed')
+      expect(log).not.toContain('state=weird')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 60_000)
+
+  it('挂载失败不算就绪：toolsError 判 failed，列表里没有宿主条目到上限保持 pending', async () => {
+    // connected 但带 toolsError → failed
+    const withToolsError = {
+      data: [
+        {
+          name: 'tk-money-ade',
+          runtimeStatus: 'connected',
+          tools: {},
+          toolsError: 'tools/list failed after 3 attempts'
+        }
+      ],
+      nextCursor: null
+    }
+    // 列表里没有宿主这个服务 → 一直等到上限，保持 pending
+    const missing = {
+      data: [{ name: 'other-server', runtimeStatus: 'connected', tools: {} }],
+      nextCursor: null
+    }
+    for (const [listAnswer, expected] of [
+      [withToolsError, 'failed'],
+      [missing, 'pending']
+    ] as const) {
+      const dir = makeTempDir('codex-session-mcp-fail-')
+      const paramsPath = join(dir, 'params.jsonl')
+      const script = join(dir, 'app-server.mjs')
+      writeFileSync(
+        script,
+        DUMP_THREAD_START(paramsPath, { listAnswer }),
+        'utf-8'
+      )
+      const session = new CodexAppServerSession({
+        workDir: dir,
+        logPath: join(dir, 'run.log'),
+        hostMcpServer: hostMcpServer('2'.repeat(64)),
+        // 到上限不让 start 卡太久：pending 用短上限
+        ...(expected === 'pending' ? { hostMcpSettleTimeoutMs: 400 } : {}),
+        commandOverride: commandFor(script)
+      })
+      try {
+        await expect(session.start()).resolves.toMatchObject({ sessionId: 'thread-fresh' })
+        expect(session.hostMcpStatus).toBe(expected)
+        const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+        if (expected === 'failed') {
+          expect(log).toContain('[mcp] tk-money-ade state=failed tools=')
+        } else {
+          expect(log).toContain('[mcp] tk-money-ade state=pending tools=?')
+        }
+      } finally {
+        session.close()
+        await session.waitForExit()
+      }
+    }
+  }, 60_000)
+
+  it('续接带同一份声明（2026-12-19 实测 resume config 生效）；续接失败退回新开也用它', async () => {
+    const dir = makeTempDir('codex-session-mcp-resume-')
+    // 参数落到单独文件，日志里不能出现令牌
+    const resumeOkParams = join(dir, 'params-ok.jsonl')
+    const resumeFailParams = join(dir, 'params-fail.jsonl')
+    const resumeOkScript = join(dir, 'app-server-ok.mjs')
+    writeFileSync(resumeOkScript, DUMP_THREAD_START(resumeOkParams, { resumeOk: true }), 'utf-8')
+    const resumeFailScript = join(dir, 'app-server-fail.mjs')
+    writeFileSync(resumeFailScript, DUMP_THREAD_START(resumeFailParams, { resumeOk: false }), 'utf-8')
+
+    const readRecords = (path: string): Array<{ kind: string; params: Record<string, unknown> }> =>
+      readFileSync(path, 'utf-8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind: string; params: Record<string, unknown> })
+
+    const token = 'b'.repeat(64)
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      resumeSessionId: 'thread-stored',
+      hostMcpServer: hostMcpServer(token),
+      commandOverride: commandFor(resumeOkScript)
+    })
+    try {
+      await session.start()
+      expect(session.sessionId).toBe('thread-stored')
+      // 续接请求带 config，且与本次构建签发的声明相同（服务每次重签，令牌轮换由它负责）
+      const resumed = readRecords(resumeOkParams)
+      expect(resumed).toHaveLength(1)
+      expect(resumed[0]).toMatchObject({ kind: 'resume', params: { threadId: 'thread-stored', excludeTurns: true } })
+      const resumeConfig = resumed[0].params.config as Record<string, unknown>
+      expect(resumeConfig['mcp_servers.tk-money-ade.url']).toBe('http://127.0.0.1:4545/mcp')
+      expect(resumeConfig['mcp_servers.tk-money-ade.http_headers']).toEqual({
+        Authorization: `Bearer ${token}`
+      })
+      expect(session.hostMcpStatus).toBe('ready')
+      const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+      expect(log).not.toContain(token)
+      expect(log).not.toContain('127.0.0.1:4545')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+
+    // 空线程没有 rollout，续接失败退回新开：同一份声明跟着写进新线程的 thread/start
+    const fallback = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run2.log'),
+      resumeSessionId: 'thread-stored',
+      hostMcpServer: hostMcpServer(token),
+      commandOverride: commandFor(resumeFailScript)
+    })
+    try {
+      await fallback.start()
+      expect(fallback.sessionId).toBe('thread-fresh')
+      const records = readRecords(resumeFailParams)
+      expect(records.map((record) => record.kind)).toEqual(['resume', 'start'])
+      const startConfig = records[1].params.config as Record<string, unknown>
+      expect(startConfig['mcp_servers.tk-money-ade.http_headers']).toEqual({
+        Authorization: `Bearer ${token}`
+      })
+      const log = readFileSync(join(dir, 'run2.log'), 'utf-8')
+      expect(log).not.toContain(token)
+      expect(log).not.toContain('127.0.0.1:4545')
+      expect(log).toContain('starting a new thread')
+    } finally {
+      fallback.close()
+      await fallback.waitForExit()
+    }
+  }, 60_000)
+
+  it('没挂宿主 MCP 时行为与改动前一致：不带 config、不轮询、hostMcpStatus 恒为 null', async () => {
+    const dir = makeTempDir('codex-session-nomcp-')
+    const script = join(dir, 'app-server.mjs')
+    writeFileSync(script, `${PREAMBLE}${ECHO_THREAD_START()}`, 'utf-8')
+
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const echoed = JSON.parse((await session.prompt('普通回合', { timeoutMs: 20_000 })).text) as {
+        start: Record<string, unknown>
+      }
+      expect(echoed.start.config).toBeUndefined()
+      const log = readFileSync(join(dir, 'run.log'), 'utf-8')
+      expect(log).toMatch(/mcp=no/)
+      expect(log).not.toContain('[mcp] tk-money-ade')
+      expect(resolveAgentCapability(session.capabilityPassport!, 'mcp.http').state).toBe('unsupported')
+      expect(session.hostMcpStatus).toBeNull()
     } finally {
       session.close()
       await session.waitForExit()

@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
+import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import {
   captureProcessTree,
   captureProcessTreeAsync,
@@ -22,9 +23,17 @@ import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
 } from '../../shared/agent-capabilities'
+import { ADE_MCP_SERVER_NAME } from '../mcp/ade-mcp-credentials'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
 import { driverPermissionBindingFromCodexApproval } from './permission-binding'
-import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from './session-handle'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
+import {
+  codexHostMcpStateOf,
+  codexHostMcpStatusEntryOf,
+  codexHostMcpVerdictOf,
+  codexHostToolsThreadConfig,
+  codexMcpToolCountOf
+} from './codex-host-tools'
 import {
   asRecord,
   asString,
@@ -40,8 +49,14 @@ import {
  * Codex 的常驻会话驱动：一个 `codex app-server` 进程对应一个线程（thread），
  * 每条消息一次 `turn/start`，事件走 JSON-RPC 通知（stdio，一行一条）。
  *
- * 权限固定为 `approvalPolicy: 'never'` + 只读沙箱：这个驱动只服务「不需要工具」的回合
- * （项目 Bot 判断意图、出计划草案），服务器发来的审批请求一律拒绝。
+ * 权限固定为 `approvalPolicy: 'never'` + 只读沙箱；服务器发来的审批请求一律拒绝。
+ *
+ * 宿主工具（规格 §7.2/§7.3）：调用方交来的宿主签发 HTTP MCP 声明（hostMcpServer）写进
+ * `thread/start` 和 `thread/resume` 的线程配置（`mcp_servers.<名字>.url/.http_headers`），
+ * 只对这条线程可见，不改用户 config.toml。2026-12-19 真机实测：续接带 config 会生效
+ * （MCP 服务收到新令牌），所以每次新建/续接都随构建重签一份新令牌，与 ACP 同路径。
+ * 令牌只存在于内存里的这份配置，不写日志、不落库。线程建立后有界核实挂载结果
+ * （通知或 mcpServerStatus/list 轮询，不发提示词）；核实失败保持 pending/failed，start() 照常返回。
  *
  * 协议事实（2026-12-13 本机 Codex CLI 0.175.0 实测，字段名可用
  * `codex app-server generate-json-schema` 导出核对）：
@@ -52,6 +67,10 @@ import {
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const DEFAULT_START_TIMEOUT_MS = 30_000
+/** 线程建立后等宿主 MCP 就绪的总上限与单次轮询时限（不发提示词，2026-12-19 真机实测就绪约 0.2s） */
+const HOST_MCP_SETTLE_TIMEOUT_MS = 8_000
+const HOST_MCP_POLL_TIMEOUT_MS = 1_000
+const HOST_MCP_POLL_INTERVAL_MS = 100
 
 /** v2 的 thread/turn 协议从 0.175.0 起稳定；更老的版本握手字段对不上 */
 const MIN_CODEX_CLI_VERSION = { major: 0, minor: 175, patch: 0 }
@@ -101,8 +120,12 @@ function isCodexVersionAtLeast(version: CodexVersion, min: CodexVersion): boolea
 /** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接 */
 export type CodexThreadPersistence = 'ephemeral' | 'persistent'
 
-/** 宿主适配器契约版本（不是 Codex CLI 的 semver）。 */
-export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-session/v1'
+/**
+ * 宿主适配器契约版本（不是 Codex CLI 的 semver）。
+ * v2：thread/start 按线程配置挂宿主签发的 HTTP MCP（规格 §7.2），宿主已有的
+ * Codex 会话验证记录按设计需要重新握手。
+ */
+export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-session/v2'
 
 /**
  * Codex app-server 驱动（常驻 thread/turn）的能力声明。
@@ -112,9 +135,16 @@ export const CODEX_APP_SERVER_SESSION_ADAPTER_VERSION = 'codex-app-server-sessio
  * 尤其不要把 HC-16 的 `VERIFIED_CODEX_WORKSPACE_ADAPTER`（那是 cli-runner
  * 的 `codex-host-tools-allowlist/v1` 结构化工作区适配器）套到这个只读
  * app-server 会话驱动上。本驱动固定 `approvalPolicy: never` + `read-only`
- * 沙箱、不向宿主暴露 MCP 注入参数，也没有附件输入。
+ * 沙箱，也没有附件输入。
+ *
+ * MCP：v2 起经线程配置挂宿主签发的 HTTP MCP。挂上时 `mcp.http` 是
+ * `unverified`（路径已实现，还没有宿主验证记录，不许写 verified）；
+ * 没挂（同名冲突退让或未启用）保持 `unsupported`。stdio 仍不支持。
  */
-export function codexAppServerSessionCapabilitySnapshot(): AgentCapabilitySnapshot {
+export function codexAppServerSessionCapabilitySnapshot(
+  options: { hostMcpAttached?: boolean } = {}
+): AgentCapabilitySnapshot {
+  const hostMcpAttached = options.hostMcpAttached === true
   return createAgentDriverCapabilitySnapshot({
     runtimeId: 'cli_codex',
     adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
@@ -129,7 +159,7 @@ export function codexAppServerSessionCapabilitySnapshot(): AgentCapabilitySnapsh
       { key: 'usage.tree', state: 'unsupported' },
       { key: 'usage.cost', state: 'unsupported' },
       { key: 'mcp.stdio', state: 'unsupported' },
-      { key: 'mcp.http', state: 'unsupported' },
+      { key: 'mcp.http', state: hostMcpAttached ? 'unverified' : 'unsupported' },
       { key: 'tools.workspace', state: 'unverified' },
       { key: 'attachments.image', state: 'unsupported' }
     ]
@@ -151,12 +181,23 @@ export interface CodexAppServerSessionOptions {
   commandOverride?: ResolvedCommand
   /** 默认 ephemeral */
   threadPersistence?: CodexThreadPersistence
+  /**
+   * 宿主签发的 HTTP MCP 声明（规格 §7.2）：thread/start 和 thread/resume 都写进线程配置
+   * （2026-12-19 真机实测：续接带 config 会生效，MCP 服务收到新令牌，与 ACP 同路径）。
+   * 令牌只存在于内存里的这份配置；undefined = 不挂（同名冲突退让或未启用）。
+   */
+  hostMcpServer?: AcpMcpHttpServer | null
+  /**
+   * 线程建立后等宿主 MCP 就绪的上限（默认 8 秒；测试可注入更短值）。到上限仍在
+   * starting 时保持 pending——挂载失败不让 start 失败（规格 §8.4：不换通道，退信封模式）。
+   */
+  hostMcpSettleTimeoutMs?: number
 }
 
 export class CodexAppServerSession implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
-  readonly capabilityPassport = codexAppServerSessionCapabilitySnapshot()
+  readonly capabilityPassport: AgentCapabilitySnapshot
   /** prompt 的 signal 会发 turn/interrupt 并中止当前根回合 */
   readonly supportsTurnCancel = true
 
@@ -186,9 +227,17 @@ export class CodexAppServerSession implements AgentSessionHandle {
   private pendingInterruptTurns: CodexActiveTurn[] = []
   /** 最近一次取消/超时/中断尝试的诊断 */
   private lastStopDiagnostic: AgentStopResult | null = null
+  /** 宿主 MCP 挂载状态：配置交出去时记 pending，之后只按协议通知/轮询结果更新 */
+  private hostMcpStatusValue: HostMcpAttachState | null = null
+  /** 线程建立后的就绪核实进行中：通知只更新状态不写日志，由核实结束统一写一行结算日志 */
+  private hostMcpSettling = false
 
   constructor(private readonly opts: CodexAppServerSessionOptions) {
     mkdirSync(dirname(opts.logPath), { recursive: true })
+    this.capabilityPassport = codexAppServerSessionCapabilitySnapshot({
+      hostMcpAttached: this.opts.hostMcpServer != null
+    })
+    this.hostMcpStatusValue = this.opts.hostMcpServer != null ? 'pending' : null
     this.log = (line: string): void => {
       try {
         appendFileSync(opts.logPath, line, 'utf-8')
@@ -208,6 +257,11 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  /** 宿主 MCP（ADE）挂载状态；没挂时恒为 null。形状认不出的通知不更新它 */
+  get hostMcpStatus(): HostMcpAttachState | null {
+    return this.hostMcpStatusValue
   }
 
   /** 事件两个通道都发：会话级的 opts.onEvent 和本回合的 options.onEvent */
@@ -350,34 +404,54 @@ export class CodexAppServerSession implements AgentSessionHandle {
       this.write({ method: 'initialized' })
 
       const ephemeral = this.opts.threadPersistence !== 'persistent'
-      const threadResult = asRecord(
-        await (this.opts.resumeSessionId
-          ? this.request('thread/resume', {
+      // 2026-12-19 真机实测：thread/resume 带 config 会生效（MCP 服务收到新令牌），
+      // 所以新建和续接都带同一份本次签发的声明；续接失败退回新开也用它。
+      const hostMcpServer: AcpMcpHttpServer | null = this.opts.hostMcpServer ?? null
+      let threadResult: Record<string, unknown> | null
+      if (this.opts.resumeSessionId) {
+        try {
+          threadResult = asRecord(
+            await this.request('thread/resume', {
               threadId: this.opts.resumeSessionId,
               cwd: this.opts.workDir,
               approvalPolicy: 'never',
               sandbox: 'read-only',
-              excludeTurns: true
-            }).catch((error: unknown) => {
-              // 会话已失效/ephemeral 线程不能续接：退回新开，不阻塞聊天
-              this.log(
-                `[${new Date().toISOString()}] [resume] failed: ${
-                  error instanceof Error ? error.message : String(error)
-                }; starting a new thread\n`
-              )
-              return this.request('thread/start', this.threadStartParams(ephemeral))
+              excludeTurns: true,
+              ...(hostMcpServer ? { config: codexHostToolsThreadConfig(hostMcpServer) } : {})
             })
-          : this.request('thread/start', this.threadStartParams(ephemeral)))
-      )
+          )
+        } catch (error) {
+          // 会话已失效/ephemeral 线程不能续接：退回新开，不阻塞聊天
+          this.log(
+            `[${new Date().toISOString()}] [resume] failed: ${
+              error instanceof Error ? error.message : String(error)
+            }; starting a new thread\n`
+          )
+          threadResult = asRecord(
+            await this.request('thread/start', this.threadStartParams(ephemeral, hostMcpServer))
+          )
+        }
+      } else {
+        threadResult = asRecord(
+          await this.request('thread/start', this.threadStartParams(ephemeral, hostMcpServer))
+        )
+      }
       const threadId = asString(asRecord(threadResult?.thread)?.id) ?? ''
       if (!threadId) {
         throw new Error('Codex thread/start did not return a thread id')
       }
       this.sessionIdValue = threadId
       this.modelUsedValue = asString(threadResult?.model)
+      // mcp=yes 只说明配置交给了这条线程；日志不带地址和令牌
       this.log(
-        `[${new Date().toISOString()}] [thread] id=${threadId} model=${this.modelUsedValue ?? 'default'} ephemeral=${ephemeral}\n`
+        `[${new Date().toISOString()}] [thread] id=${threadId} model=${this.modelUsedValue ?? 'default'} ephemeral=${ephemeral} mcp=${hostMcpServer ? 'yes' : 'no'}\n`
       )
+
+      // 挂上了就核实一次（不发提示词）：等通知或轮询 mcpServerStatus/list，有上限；
+      // 挂载失败不抛错——这条会话留在常驻通道上退信封模式（规格 §8.4）
+      if (hostMcpServer) {
+        await this.waitForHostMcpSettled(threadId)
+      }
 
       this.started = true
       return { sessionId: threadId, modelUsed: this.modelUsedValue }
@@ -391,8 +465,14 @@ export class CodexAppServerSession implements AgentSessionHandle {
     }
   }
 
-  /** thread/start 的参数：审批永不询问、只读沙箱、ephemeral 按设置、有覆盖才带 model */
-  private threadStartParams(ephemeral: boolean): Record<string, unknown> {
+  /**
+   * thread/start 的参数：审批永不询问、只读沙箱、ephemeral 按设置、有覆盖才带 model；
+   * 宿主 MCP 声明写进线程配置（config），令牌不出现在日志（write 只记方法名）。
+   */
+  private threadStartParams(
+    ephemeral: boolean,
+    hostMcpServer: AcpMcpHttpServer | null
+  ): Record<string, unknown> {
     const params: Record<string, unknown> = {
       cwd: this.opts.workDir,
       approvalPolicy: 'never',
@@ -401,6 +481,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
     }
     const model = this.opts.modelOverride?.trim()
     if (model) params.model = model
+    if (hostMcpServer) {
+      params.config = codexHostToolsThreadConfig(hostMcpServer)
+    }
     return params
   }
 
@@ -790,9 +873,98 @@ export class CodexAppServerSession implements AgentSessionHandle {
         active.fail(new Error(detail))
         return
       }
-      default:
-        // thread/started、thread/status/changed、hook/*、mcpServer/* 等与本回合无关
+      default: {
+        if (method.startsWith('mcpServer/')) {
+          this.handleHostMcpServerNotification(params)
+          return
+        }
+        // thread/started、thread/status/changed、hook/* 等与本回合无关
         return
+      }
+    }
+  }
+
+  /**
+   * 宿主这个 MCP 服务（tk-money-ade）的状态通知（2026-12-19 真机实测：
+   * `mcpServer/startupStatus/updated`，params 是 { threadId, name, status: starting|ready|
+   * failed|cancelled, durationMs, error, failureReason }；name/status/state 都试一下，
+   * 认不出的保持原状，不猜）。日志只写状态字符串，不带地址和令牌。
+   */
+  private handleHostMcpServerNotification(params: Record<string, unknown> | null): void {
+    if (!this.opts.hostMcpServer) return
+    const threadId = asString(params?.threadId)
+    if (threadId && threadId !== this.sessionIdValue) return
+    const name = asString(params?.name)
+    if (name && name !== ADE_MCP_SERVER_NAME) return
+    const state = codexHostMcpStateOf(asString(params?.status) ?? asString(params?.state))
+    if (!state) return
+    this.hostMcpStatusValue = state
+    if (this.hostMcpSettling) return
+    this.log(`[${new Date().toISOString()}] [mcp] ${ADE_MCP_SERVER_NAME} state=${state}\n`)
+  }
+
+  /**
+   * 线程建立后不发提示词地核实宿主挂载（2026-12-19 真机实测就绪约 0.2s）：等
+   * `mcpServer/startupStatus/updated` 通知，或轮询 `mcpServerStatus/list { threadId }`；
+   * 有总上限，到上限仍在 starting 就保持 pending。挂载失败不抛错（规格 §8.4：
+   * 不换通道，这条会话退信封模式），start() 照常返回。结算写一行
+   * `[mcp] tk-money-ade state=… tools=N`，不带地址和令牌。
+   */
+  private async waitForHostMcpSettled(threadId: string): Promise<void> {
+    const timeoutMs = this.opts.hostMcpSettleTimeoutMs ?? HOST_MCP_SETTLE_TIMEOUT_MS
+    const deadline = Date.now() + timeoutMs
+    let toolsCount: number | null = null
+    this.hostMcpSettling = true
+    try {
+      while (Date.now() < deadline) {
+        // 通知已给定论（ready/failed）就直接收；否则轮询一次列表
+        if (this.hostMcpStatusValue === 'ready' || this.hostMcpStatusValue === 'failed') break
+        const entry = await this.pollHostMcpStatus(threadId)
+        if (entry) {
+          toolsCount = codexMcpToolCountOf(entry.tools)
+          const verdict = codexHostMcpVerdictOf(entry)
+          if (verdict) {
+            this.hostMcpStatusValue = verdict
+            break
+          }
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, HOST_MCP_POLL_INTERVAL_MS)
+          timer.unref()
+        })
+      }
+      if (toolsCount === null) {
+        // 结算前尽力补一次工具数（通知先定论时列表还没问过）
+        const entry = await this.pollHostMcpStatus(threadId)
+        if (entry) toolsCount = codexMcpToolCountOf(entry.tools)
+      }
+    } finally {
+      this.hostMcpSettling = false
+    }
+    const state = this.hostMcpStatusValue ?? 'pending'
+    this.log(
+      `[${new Date().toISOString()}] [mcp] ${ADE_MCP_SERVER_NAME} state=${state} tools=${toolsCount ?? '?'}\n`
+    )
+  }
+
+  /** 轮询一次 `mcpServerStatus/list`；请求失败/超时按还没就绪处理（返回 null，不抛错） */
+  private async pollHostMcpStatus(
+    threadId: string
+  ): Promise<ReturnType<typeof codexHostMcpStatusEntryOf>> {
+    try {
+      const answer = await Promise.race([
+        this.request('mcpServerStatus/list', { threadId }),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('mcpServerStatus/list timed out')),
+            HOST_MCP_POLL_TIMEOUT_MS
+          )
+          timer.unref()
+        })
+      ])
+      return codexHostMcpStatusEntryOf(answer, ADE_MCP_SERVER_NAME)
+    } catch {
+      return null
     }
   }
 

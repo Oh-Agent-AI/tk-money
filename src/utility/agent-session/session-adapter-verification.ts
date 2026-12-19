@@ -76,6 +76,12 @@ export interface SessionAdapterProbe {
   adapterVersion: string | null
   /** Whether the host ADE MCP declaration was attached, i.e. the production config was probed. */
   mcpAttached: boolean
+  /**
+   * Driver-reported host MCP attach state after start (Codex verifies via the
+   * startup notification / mcpServerStatus/list poll, no prompt); omitted when the
+   * driver does not implement the read-only field (ACP and other drivers).
+   */
+  hostMcpStatus?: 'pending' | 'ready' | 'failed' | null
   sessionId: string | null
   started: boolean
   closed: boolean
