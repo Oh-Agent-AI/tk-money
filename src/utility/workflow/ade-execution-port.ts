@@ -1,17 +1,19 @@
 /**
- * ADE 执行端口（V1.5-04 增补：委派外部 Agent 执行是一等能力）。
+ * ADE 执行端口（V1.5-04 增补：委派外部 Agent 执行是一等能力；V1.5-05A 接通真实执行）。
  *
  * 图内的 agent 步骤一律通过这一个端口委派，不直接调用任何具体 Runtime、CLI 或驱动；
- * 具体的适配、Runtime 选择、备用切换与授权核对统一归 ADE（本迭代只定义接口并用模拟实现验证编排语义）。
+ * 具体的适配、Runtime 选择、备用切换与授权核对统一归 ADE。05A 起由
+ * src/utility/executor/workflow-agent-delegation.ts 提供真实实现：按已验证的会话适配器
+ * 与项目费用授权选定 Runtime，在归属 Task 名下建一次 agent_runs 子运行并经统一的
+ * Agent 会话服务执行；04 的模拟实现继续只实现 executeAgent，新增成员全部可选。
  * 端口请求是 Task 执行契约的精简版：字段与 kit 的 agent 步骤及 shared/execution-contract.ts 的
- * TaskExecution 一一对应（skills ↔ skillIds、budget ↔ 费用上限、acceptance ↔ acceptanceCriteria），
- * 05 接通 ADE 时按此映射成真实 Task 契约。
+ * TaskExecution 一一对应（skills ↔ skillIds、budget ↔ 费用上限、acceptance ↔ acceptanceCriteria）。
  */
 import type { KitAgentRuntime, SchemaRef } from '../../shared/workflow/kit-contract'
 
 export interface AgentDelegationRequest {
   readonly projectId: string
-  /** 承载本次运行的 Task 引用；04 的独立实验里由运行入口生成稳定占位标识。 */
+  /** 承载本次运行的 Task 引用；必须是调用方项目下真实存在、处于可执行状态的已审批 Task。 */
   readonly taskId: string
   readonly workflowRunId: string
   readonly itemId: string
@@ -35,6 +37,23 @@ export interface AgentDelegationRequest {
   readonly timeoutMs?: number
   /** 运行修订号；重试沿用原授权与累计用量，修订号由宿主维护。 */
   readonly revision: number
+  /**
+   * 协调器的取消信号（05A 增补）：运行被取消时触发，端口据此停止在途调用。
+   * 04 的模拟实现与未升级的协调器不传；省略时取消只能经 cancelAgent(executionRef)。
+   */
+  readonly signal?: AbortSignal
+  /**
+   * 协调器生成的操作键（05A 增补）：同一逻辑重试复用同一个键。端口用它做费用预留与对账，
+   * 保证重试不会重复预占；未提供时端口按同一规则自行推导（见真实实现）。
+   */
+  readonly operationKey?: string
+}
+
+/** 本次委派的用量与费用可知性（REL-07）：未知保持未知，costUsd 为 null，不得填 0。 */
+export interface AgentDelegationUsage {
+  readonly costStatus: 'known' | 'unknown'
+  readonly costUsd: number | null
+  readonly model?: string
 }
 
 export interface AgentDelegationResult {
@@ -44,9 +63,52 @@ export interface AgentDelegationResult {
   readonly output: unknown
   /** 产物引用；04 的模拟实现允许为空。 */
   readonly artifacts?: ReadonlyArray<Record<string, unknown>>
+  /** 用量与费用可知性（05A 增补）；实现拿不到用量时省略，视为未知。 */
+  readonly usage?: AgentDelegationUsage
 }
 
-/** ADE 执行端口：唯一的 agent 委派出口。实现方负责记录请求、核对授权与注入故障（测试模拟）。 */
+/** REL-10 的停止处置分类，与 utility/agent-session/stop-result.ts 的口径一致。 */
+export type AgentDelegationStopDisposition = 'confirmed' | 'isolated' | 'in_flight' | 'unconfirmed'
+
+/** cancelAgent 的停止报告：处置必须如实；unconfirmed / in_flight 不得报告为已停止。 */
+export interface AgentDelegationStopReport {
+  readonly executionRef: string
+  readonly disposition: AgentDelegationStopDisposition
+  readonly detail?: string
+}
+
+/** inspectAgent 的执行状态；state 与 agent_runs 的状态口径一致。 */
+export interface AgentDelegationInspection {
+  readonly executionRef: string
+  readonly state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  /** 执行记录上是否挂着停止结果未核实/在途未结算的阻断（REL-10）。 */
+  readonly stopBlocked?: boolean
+}
+
+/**
+ * 调用发出之前的结构化拒绝：dispatched 恒为 false，code 是稳定的拒绝原因码
+ * （费用闸门的拒绝码用 shared/cost-authorization.ts 的 COST_GATE_CODES 原值）。
+ * 协调器据此区分「什么都没发生」（可以安全重试/另做决定）与调用发出后的「结果未知」——
+ * 调用发出之后的失败必须抛普通错误或 dispatched = true 的错误，不得伪装成拒绝。这是硬约定。
+ */
+export class DelegationRefusedError extends Error {
+  readonly dispatched = false as const
+  constructor(
+    readonly code: string,
+    message: string
+  ) {
+    // 稳定拒绝码随消息一起暴露（与 manager-cost-gate 的 [CODE] 前缀同口径），便于宿主与对账检索
+    super(`[${code}] ${message}`)
+    this.name = 'DelegationRefusedError'
+  }
+}
+
+/** ADE 执行端口：唯一的 agent 委派出口。实现方负责记录请求、核对授权与注入故障（测试模拟）。
+ *  cancelAgent / inspectAgent 是 05A 增补的生命周期入口；模拟实现可以不提供。 */
 export interface AdeExecutionPort {
   executeAgent(request: AgentDelegationRequest): Promise<AgentDelegationResult> | AgentDelegationResult
+  /** 请求停止 executionRef 指向的委派并返回 REL-10 处置；引用不属于本端口时返回 null。 */
+  cancelAgent?(executionRef: string, options?: { timeoutMs?: number }): Promise<AgentDelegationStopReport | null>
+  /** 查询 executionRef 的执行状态；引用不属于本端口时返回 null。 */
+  inspectAgent?(executionRef: string): Promise<AgentDelegationInspection | null>
 }

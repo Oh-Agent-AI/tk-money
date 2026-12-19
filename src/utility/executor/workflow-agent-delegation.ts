@@ -1,0 +1,746 @@
+/**
+ * V1.5-05A 真实委派端口：Workflow 图内 agent 节点的 ADE 执行入口。
+ *
+ * 与 04 的模拟端口不同，这里用普通 Task 同一套执行机制真实执行一次委派：
+ * 1. 归属 Task 必须是调用方项目下真实存在、处于可执行状态的已审批 Task（不创建任何 Task）；
+ * 2. Runtime 只从「会话适配器验证记录新鲜 + 项目费用授权允许」的候选里按确定顺序选，
+ *    只认已验证的（REL-06），验证不过时不退回别的执行路径；
+ * 3. 费用先过 decideAutomationCost 闸门，按量付费再经护栏 reserveProduction 按 operationKey
+ *    原子预占：完成 → 结算/绑定凭证，明确未扣费 → 释放，结果未知 → 保留待对账（未知不记零）；
+ * 4. 在归属 Task 名下建一次 agent_runs 子运行（triggeredBy=workflow_delegation），经统一的
+ *    AgentSessionService 打开 task_run 会话并执行；端口本身不挂任何额外工具，会话能拿到什么
+ *    由驱动与宿主统一授权入口决定（Codex 驱动固定只读沙箱 + approvalPolicy never）；
+ * 5. 返回值按节点声明的 outputs 校验，不符合就失败，不登记结果；
+ * 6. cancelAgent 停止在途执行并按 REL-10 分类：unconfirmed / in_flight 时落停止阻断，
+ *    不报告已停止；同一归属 Task 在阻断解决前拒绝新的委派。
+ *
+ * 图内不得新建经营 Task；协调器怎么调用本端口（取消信号、拒绝后的账本处理）由宿主装配层负责。
+ */
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import type {
+  AgentRun,
+  AgentSession,
+  AgentSessionSendResult,
+  OpenRunAgentSessionInput,
+  Task,
+  ToolSpec
+} from '../../shared/contracts'
+import { AGENT_ROLES } from '../../shared/contracts'
+import { decideAutomationCost, type CostGateDecision } from '../../shared/cost-authorization'
+import { AGENT_SESSION_RUNTIMES } from '../../shared/runtime-descriptors'
+import { isScalarSchema } from '../../shared/workflow/kit-contract'
+import type { AgentSendOptions } from '../agent-session/service'
+import type { AgentRunStopResult } from '../agent-session/stop-result'
+import { classifyAgentRunStop, mustHoldResourcesForRunStop } from '../agent-session/stop-result'
+import {
+  freshSessionAdapterVerification,
+  type SessionAdapterFingerprint
+} from '../agent-session/session-adapter-verification'
+import { automationSpendSummary } from '../bot/manager-cost-gate'
+import { getProductionReservation, recordActualCost, releaseReservation } from '../db/actual-costs'
+import { setAgentRunStopBlock } from '../db/agent-runs'
+import { getCostAuthorization } from '../db/cost-authorization'
+import type { AdeStore } from '../db/store'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { extractJsonValue } from '../runtime/cli-runner'
+import type {
+  AgentDelegationInspection,
+  AgentDelegationRequest,
+  AgentDelegationResult,
+  AgentDelegationStopReport,
+  AgentDelegationUsage,
+  AdeExecutionPort
+} from '../workflow/ade-execution-port'
+import { DelegationRefusedError } from '../workflow/ade-execution-port'
+import { digestOf } from '../workflow/canonical'
+import { operationKey, requestDigestOf } from '../workflow/receipts'
+
+/** 端口在护栏预占表里的工具名（委派不是工具，但与工具共用预占与对账账本）。 */
+export const WORKFLOW_DELEGATION_TOOL_NAME = 'workflow_agent_delegation'
+
+/**
+ * 现有验证记录唯一能支撑的能力名。宿主的会话适配器验证（REL-06）真实含义只有一条：
+ * 这个 Runtime 的适配器被宿主验证过能建立并可靠结束一次原生 Agent 会话——即能承接一次
+ * agent 委派。业务能力名（结构化生成、成片生成等）没有任何验证记录能支撑，凡 requires
+ * 里出现它们就明确拒绝并指出缺哪个能力，不得凭 Runtime 名字放行。
+ */
+export const AGENT_SESSION_EXECUTION_CAPABILITY = 'agent_session_execution'
+
+/** 子运行的 triggeredBy 来源值；cancelAgent / inspectAgent 只认本端口创建的运行。 */
+export const WORKFLOW_DELEGATION_TRIGGERED_BY = 'workflow_delegation'
+
+const DELEGATION_TOOL_SPEC: ToolSpec = {
+  name: WORKFLOW_DELEGATION_TOOL_NAME,
+  description:
+    'Workflow 图内 agent 节点经真实端口委派一次原生 Agent 会话；费用按项目授权预占与对账，不发布、不投放。',
+  riskLevel: 'read',
+  allowedRoles: [...AGENT_ROLES],
+  estimatedCostUsd: 0,
+  source: 'builtin',
+  status: 'implemented'
+}
+
+/** 端口需要的最小会话服务面；AgentSessionService 结构兼容，测试可注入替身。 */
+export interface DelegationAgentSessions {
+  openForRun(input: OpenRunAgentSessionInput): Promise<AgentSession>
+  send(sessionId: string, text: string, options?: AgentSendOptions): Promise<AgentSessionSendResult>
+  cancelRun(runId: string): boolean
+  stopRun(
+    runId: string,
+    options?: { timeoutMs?: number; settleTimeoutMs?: number }
+  ): Promise<AgentRunStopResult>
+  sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null
+}
+
+export interface WorkflowAgentDelegationPortOptions {
+  /** 费用预占用的护栏引擎；缺省按本端口的委派工具规格构造。 */
+  readonly guardrails?: GuardrailEngine
+  readonly now?: () => number
+  /** 取消时等待停止确认的时限（毫秒）。 */
+  readonly stopTimeoutMs?: number
+  /** 取消时等待在途回合结算的时限（毫秒）。 */
+  readonly settleTimeoutMs?: number
+}
+
+type AllowedCostDecision = Extract<CostGateDecision, { allowed: true }>
+
+/** 单个候选 Runtime 的核对结论；失败时 projectLevel 表示该结论与具体 Runtime 无关。 */
+type CandidateCheck =
+  | { readonly ok: true; readonly decision: AllowedCostDecision }
+  | { readonly ok: false; readonly code: string; readonly reason: string; readonly projectLevel: boolean }
+
+/**
+ * 归属 Task 的可执行状态口径：只接受「待开始」与「进行中」。todo 是计划确认后等待派发的
+ * 已审批状态；running 是已被 Project Loop 认领。其余一律拒绝：needs_you / review / failed
+ * 都在等待人工处理，done 已签收完结，cancelled 已取消——这些状态下继续委派要么绕过人工
+ * 门禁，要么在已了结的承诺上追加执行。恢复执行须先经 transitionTask 回到 todo。
+ */
+const DELEGATION_DISPATCHABLE_TASK_STATUSES: ReadonlySet<Task['status']> = new Set(['todo', 'running'])
+
+export class WorkflowAgentDelegationPort implements AdeExecutionPort {
+  private readonly guardrails: GuardrailEngine
+  private readonly now: () => number
+  private readonly stopTimeoutMs: number
+  private readonly settleTimeoutMs: number
+
+  constructor(
+    private readonly store: AdeStore,
+    private readonly sessions: DelegationAgentSessions,
+    private readonly dataDir: string,
+    options: WorkflowAgentDelegationPortOptions = {}
+  ) {
+    this.guardrails =
+      options.guardrails ??
+      new GuardrailEngine(store, (toolName) =>
+        toolName === WORKFLOW_DELEGATION_TOOL_NAME ? DELEGATION_TOOL_SPEC : undefined
+      )
+    this.now = options.now ?? Date.now
+    this.stopTimeoutMs = options.stopTimeoutMs ?? 5_000
+    this.settleTimeoutMs = options.settleTimeoutMs ?? 2_000
+  }
+
+  async executeAgent(request: AgentDelegationRequest): Promise<AgentDelegationResult> {
+    const task = this.requireDispatchableTask(request)
+    if (request.signal?.aborted) {
+      throw refuse('CANCELLED_BEFORE_DISPATCH', '委派在调用发出之前已被取消，没有发生任何调用')
+    }
+    const { runtimeId, decision } = this.selectRuntime(request)
+    const opKey = this.resolveOperationKey(request)
+    const run = this.store.createAgentRun({
+      taskId: task.id,
+      projectId: task.projectId,
+      agentRole: task.agentRole,
+      // 候选核对已确认这是登记表里的常驻会话驱动 Runtime，否则在选择阶段就被拒绝
+      runtimeId: runtimeId as AgentRun['runtimeId'],
+      triggeredBy: WORKFLOW_DELEGATION_TRIGGERED_BY,
+      status: 'running',
+      inputVersion: this.inputVersionOf(request)
+    })
+    const runId = run.id
+
+    let reservationId: string | null = null
+    if (decision.mode === 'pay_as_you_go') {
+      try {
+        reservationId = this.reserveProductionCost(task, runId, runtimeId, decision, opKey)
+      } catch (error) {
+        this.finalizeRun(runId, 'failed', error instanceof Error ? error.message : String(error))
+        throw error
+      }
+    }
+
+    // 外部取消信号：立即停止在途调用并按 REL-10 落处置（与 cancelAgent 同一条路径）
+    const abortController = new AbortController()
+    const onExternalAbort = (): void => {
+      abortController.abort()
+      void this.cancelAgent(runId, { timeoutMs: this.stopTimeoutMs }).catch(() => undefined)
+    }
+    const signal = request.signal
+    if (signal) {
+      if (signal.aborted) onExternalAbort()
+      else signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
+    let session: AgentSession
+    // 会话服务要求登记的 workDir 必须已存在：先建目录再打开会话
+    mkdirSync(this.runWorkDir(runId), { recursive: true })
+    try {
+      session = await this.sessions.openForRun({
+        runId,
+        inputVersion: this.inputVersionOf(request),
+        configurationFingerprint: `workflow-agent-delegation/v1:${runtimeId}`,
+        workDir: this.runWorkDir(runId)
+      })
+    } catch (error) {
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      // 会话没建立、提示词没有发出：供应商没有被调用，明确未扣费——释放预占并按调用前拒绝处理
+      const message = `会话打开失败，委派未发出：${error instanceof Error ? error.message : String(error)}`
+      this.releaseUnboundReservation(reservationId, message)
+      this.finalizeRun(runId, 'failed', message)
+      throw refuse('SESSION_OPEN_FAILED', message)
+    }
+    if (abortController.signal.aborted) {
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      const message = '委派在调用发出之前已被取消，没有发生任何调用'
+      this.releaseUnboundReservation(reservationId, message)
+      this.finalizeRun(runId, 'cancelled', message)
+      throw refuse('CANCELLED_BEFORE_DISPATCH', message)
+    }
+
+    let sendResult: AgentSessionSendResult
+    try {
+      sendResult = await this.sessions.send(session.id, this.composePrompt(request), {
+        runId,
+        ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+        signal: abortController.signal
+      })
+    } catch (error) {
+      // 调用已发出后的失败：结果未知，预占保留待对账；不得包装成调用前拒绝
+      this.settleInterruptedTurn(runId, decision.mode, error)
+      throw error
+    } finally {
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+    }
+    return this.settleSendResult(request, task, runId, runtimeId, decision, opKey, reservationId, sendResult)
+  }
+
+  /** 请求停止一次委派并按 REL-10 分类处置；引用不是本端口创建的运行时返回 null。 */
+  async cancelAgent(
+    executionRef: string,
+    options?: { timeoutMs?: number }
+  ): Promise<AgentDelegationStopReport | null> {
+    const run = this.store.getAgentRun(executionRef)
+    if (!run || run.triggeredBy !== WORKFLOW_DELEGATION_TRIGGERED_BY) return null
+    let stop: AgentRunStopResult
+    try {
+      stop = await this.sessions.stopRun(executionRef, {
+        timeoutMs: options?.timeoutMs ?? this.stopTimeoutMs,
+        settleTimeoutMs: this.settleTimeoutMs
+      })
+    } catch (error) {
+      stop = {
+        runId: executionRef,
+        outcome: 'unknown',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'none',
+        descendants: 'unknown',
+        stage: 'unknown',
+        inFlight: 'pending',
+        detail: `停止请求失败：${error instanceof Error ? error.message : String(error)}`
+      }
+    }
+    const disposition = classifyAgentRunStop(stop)
+    if (mustHoldResourcesForRunStop(stop)) {
+      // 停止未确认或在途未结算：落停止阻断，不报告已停止；阻断解决前该归属 Task 拒绝新的委派
+      const reason =
+        `停止未确认（${disposition}）：委派运行 ${executionRef} 等待停止与在途结算确认` +
+        (stop.detail ? `；${stop.detail}` : '')
+      setAgentRunStopBlock(this.store, executionRef, reason)
+      return { executionRef, disposition, detail: stop.detail ?? stop.outcome }
+    }
+    return { executionRef, disposition, detail: stop.detail ?? stop.outcome }
+  }
+
+  /** 查询委派的执行状态；引用不是本端口创建的运行时返回 null。 */
+  async inspectAgent(executionRef: string): Promise<AgentDelegationInspection | null> {
+    const run = this.store.getAgentRun(executionRef)
+    if (!run || run.triggeredBy !== WORKFLOW_DELEGATION_TRIGGERED_BY) return null
+    return {
+      executionRef,
+      state: run.status,
+      stopBlocked: Boolean(run.stopBlockedReason)
+    }
+  }
+
+  // ==================== 归属 Task ====================
+
+  private requireDispatchableTask(request: AgentDelegationRequest): Task {
+    const task = this.store.getTask(request.taskId)
+    if (!task) {
+      throw refuse(
+        'TASK_NOT_FOUND',
+        `归属 Task「${request.taskId}」不存在：委派必须有真实已审批的 Task 承载，图内不创建 Task`
+      )
+    }
+    if (task.projectId !== request.projectId) {
+      throw refuse(
+        'TASK_PROJECT_MISMATCH',
+        `归属 Task「${task.id}」属于项目 ${task.projectId}，不能承载项目 ${request.projectId} 的委派`
+      )
+    }
+    if (!DELEGATION_DISPATCHABLE_TASK_STATUSES.has(task.status)) {
+      throw refuse(
+        'TASK_NOT_DISPATCHABLE',
+        `归属 Task「${task.id}」处于 ${task.status}，不在可执行状态（todo/running）；先经人工处理回到待开始再委派`
+      )
+    }
+    const stopBlockReason = this.taskStopBlockReason(task.id)
+    if (stopBlockReason) {
+      throw refuse(
+        'STOP_BLOCK_UNRESOLVED',
+        `归属 Task「${task.id}」存在未核实的停止结果（${stopBlockReason}），阻断新的委派；先人工核实执行已停止并解除阻断`
+      )
+    }
+    return task
+  }
+
+  private taskStopBlockReason(taskId: string): string | null {
+    const blocked = this.store.listAgentRuns(taskId).find((run) => Boolean(run.stopBlockedReason))
+    return blocked?.stopBlockedReason ?? null
+  }
+
+  // ==================== Runtime 选择 ====================
+
+  /**
+   * Runtime 选择。候选顺序：显式 runtime 只有一个候选；{ preferred, fallback } 按 preferred
+   * 在前、fallback 在后；省略 runtime 时按 AGENT_SESSION_RUNTIMES 的既定顺序遍历常驻会话
+   * 驱动 Runtime。逐个候选做四道核对（适配器验证、能力支撑、费用授权、预算可保证），全部
+   * 通过的第一个候选胜出。项目级拒绝（计费方式、授权撤销、预算不可保证）对每个候选结论相同，
+   * 直接终止；候选级拒绝（验证缺失、能力不支撑、运行时未授权）才允许尝试下一候选——
+   * 交给 fallback 的只有「这个 Runtime 当前不可用」，不是任何执行路径的降级。
+   */
+  private selectRuntime(request: AgentDelegationRequest): { runtimeId: string; decision: AllowedCostDecision } {
+    const candidates = this.candidateRuntimeIds(request)
+    if (candidates.length === 0) {
+      throw refuse(
+        'NO_QUALIFIED_RUNTIME',
+        `requires ${JSON.stringify(request.requires)} 没有任何已验证的候选 Runtime；委派不会退回其他执行路径`
+      )
+    }
+    const failures: Array<{ code: string; reason: string; projectLevel: boolean; runtimeId: string }> = []
+    for (const runtimeId of candidates) {
+      const check = this.checkRuntimeCandidate(request, runtimeId)
+      if (check.ok) return { runtimeId, decision: check.decision }
+      failures.push({ code: check.code, reason: check.reason, projectLevel: check.projectLevel, runtimeId })
+      if (check.projectLevel) break
+    }
+    const last = failures[failures.length - 1]!
+    if (last.projectLevel) {
+      // 项目级拒绝对每个候选结论相同：原样抛出具体原因，不吞进聚合错误
+      throw refuse(last.code, last.reason)
+    }
+    if (candidates.length === 1) {
+      throw refuse(last.code, last.reason)
+    }
+    const detail = failures
+      .map((failure) => `${failure.runtimeId}: [${failure.code}] ${failure.reason}`)
+      .join('；')
+    throw refuse(
+      'NO_QUALIFIED_RUNTIME',
+      `没有符合「已验证 + 已授权」的候选 Runtime（共核对 ${failures.length} 个）：${detail}`
+    )
+  }
+
+  private candidateRuntimeIds(request: AgentDelegationRequest): string[] {
+    const runtime = request.runtime
+    if (runtime === undefined) {
+      // 自动选择：只遍历常驻会话驱动（有可验证的会话适配器），顺序由登记表固定
+      return AGENT_SESSION_RUNTIMES.filter((id) => this.sessions.sessionAdapterFingerprint(id) !== null)
+    }
+    if (typeof runtime === 'string') return [runtime]
+    return [...runtime.preferred, ...(runtime.fallback ?? [])]
+  }
+
+  private checkRuntimeCandidate(request: AgentDelegationRequest, runtimeId: string): CandidateCheck {
+    const fingerprint = this.sessions.sessionAdapterFingerprint(runtimeId)
+    if (!fingerprint) {
+      return {
+        ok: false,
+        code: 'SESSION_ADAPTER_NOT_VERIFIED',
+        reason: `${runtimeId} 不是可验证的常驻会话驱动，没有适配器验证机制；不凭名字放行`,
+        projectLevel: false
+      }
+    }
+    const fresh = freshSessionAdapterVerification(this.store, fingerprint, this.now())
+    if (!fresh || fresh.result !== 'verified') {
+      return {
+        ok: false,
+        code: 'SESSION_ADAPTER_NOT_VERIFIED',
+        reason: `${runtimeId} 的会话适配器验证记录缺失、过期或指纹已变化；需宿主重新握手验证后才能委派`,
+        projectLevel: false
+      }
+    }
+    const unsupported = request.requires.filter(
+      (capability) => capability !== AGENT_SESSION_EXECUTION_CAPABILITY
+    )
+    if (unsupported.length > 0) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNSUPPORTED',
+        reason: `能力 ${unsupported.join('、')} 没有任何本机验证记录能支撑（会话适配器验证只能证明 ${AGENT_SESSION_EXECUTION_CAPABILITY}）`,
+        projectLevel: false
+      }
+    }
+    return this.costGate(request, runtimeId)
+  }
+
+  private costGate(request: AgentDelegationRequest, runtimeId: string): CandidateCheck {
+    const authorization = getCostAuthorization(this.store, request.projectId)
+    const spend = automationSpendSummary(this.store, request.projectId)
+    const decision = decideAutomationCost({
+      authorization,
+      runtimeId,
+      currency: authorization.currency,
+      committedUsd: spend.committedUsd,
+      needsReconciliation: spend.expiredCount > 0,
+      subscriptionCallsToday: spend.subscriptionCallsToday
+    })
+    if (!decision.allowed) {
+      // 授权撤销、计费方式未确认、上限用尽、待对账：与具体 Runtime 无关，不再尝试下一候选
+      return {
+        ok: false,
+        code: decision.code,
+        reason: `${decision.reason}（${decision.resolution}）`,
+        projectLevel: decision.code !== 'COST_RUNTIME_NOT_AUTHORIZED'
+      }
+    }
+    // 节点 budget 读作这一笔委派的费用上限。按量付费：授权的单次可信上限必须落在这笔上限之内，
+    // 保证不了就拒绝（预占金额不缩水）。订阅计费无法在美元口径上给出单次上界，声明了 budget
+    // 就如实拒绝；免费计费费用恒为 0，任何正数上限都成立。
+    if (decision.mode === 'pay_as_you_go' && request.budget !== undefined && decision.reserveUsd > request.budget) {
+      return {
+        ok: false,
+        code: 'BUDGET_NOT_GUARANTEED',
+        reason: `授权的单次可信上限 $${decision.reserveUsd.toFixed(2)} 高于节点预算 $${request.budget.toFixed(2)}，无法保证这笔委派的费用上限`,
+        projectLevel: true
+      }
+    }
+    if (decision.mode === 'subscription' && request.budget !== undefined) {
+      return {
+        ok: false,
+        code: 'BUDGET_NOT_GUARANTEED',
+        reason: '订阅计费的单次费用无法折算成美元上界，无法保证节点声明的费用预算；去掉节点 budget 或改用按量/免费授权',
+        projectLevel: true
+      }
+    }
+    return { ok: true, decision }
+  }
+
+  // ==================== 费用预占与结算 ====================
+
+  private reserveProductionCost(
+    task: Task,
+    runId: string,
+    runtimeId: string,
+    decision: AllowedCostDecision,
+    opKey: string
+  ): string {
+    const reservation = this.reserveInput(task, runId, runtimeId, decision, opKey)
+    if (!reservation.allowed || !reservation.reservationId) {
+      throw refuse('COST_RESERVATION_FAILED', `按量付费的费用预占未成功：${reservation.reason}`)
+    }
+    return reservation.reservationId
+  }
+
+  private reserveInput(
+    task: Task,
+    runId: string,
+    runtimeId: string,
+    decision: AllowedCostDecision,
+    opKey: string
+  ): ReturnType<GuardrailEngine['reserveProduction']> {
+    return this.guardrails.reserveProduction(
+      {
+        projectId: task.projectId,
+        taskId: task.id,
+        accountTrackId: task.accountTrackId ?? null,
+        skuId: task.skuId ?? null,
+        agentRole: task.agentRole,
+        toolName: WORKFLOW_DELEGATION_TOOL_NAME,
+        productionCharge: { maxUsd: decision.reserveUsd }
+      },
+      {
+        provider: runtimeId,
+        operationKey: opKey,
+        capEvidenceRef: `authorization:${decision.authorizationId}:per_call_cap`,
+        runId,
+        ttlMs: 24 * 60 * 60 * 1000
+      }
+    )
+  }
+
+  /** 只释放还没有绑定凭证的预占；已绑定凭证的只能按实际金额结算，这是账本的既有规则。 */
+  private releaseUnboundReservation(reservationId: string | null, reason: string): void {
+    if (!reservationId) return
+    const reservation = getProductionReservation(this.store, reservationId)
+    if (!reservation || reservation.receiptId) return
+    try {
+      releaseReservation(this.store, reservationId, reason, WORKFLOW_DELEGATION_TRIGGERED_BY)
+    } catch {
+      // 释放失败不掩盖原始错误：预占留在待对账，等待人工核实
+    }
+  }
+
+  /** 回合有明确结局（end_turn）后的收尾：先校验输出，再落运行终态，最后按计费方式记账。 */
+  private settleSendResult(
+    request: AgentDelegationRequest,
+    task: Task,
+    runId: string,
+    runtimeId: string,
+    decision: AllowedCostDecision,
+    opKey: string,
+    reservationId: string | null,
+    sendResult: AgentSessionSendResult
+  ): AgentDelegationResult {
+    // REL-10：这条运行带着停止结果未核实的阻断。哪怕回合随后带着正常结果回来，
+    // 也不能把成功登记上去——停止是否成立、结果归谁只有人工核实与对账能回答。
+    if (this.store.getAgentRun(runId)?.stopBlockedReason) {
+      const message = '委派处于停止结果未核实状态，迟到的回合结果不作为成功登记；等待人工核实与对账'
+      this.finalizeRun(runId, 'failed', message)
+      if (sendResult.stopReason === 'end_turn') {
+        // 供应商确实完成了这次调用：费用如实记账（未知保持未知），结果不登记
+        this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, this.usageOf(sendResult))
+      }
+      throw new Error(message)
+    }
+    if (sendResult.stopReason !== 'end_turn') {
+      // 取消/超时/未知结局：供应商侧结果不明，不记账、不虚报成功，预占原样保留
+      const status = sendResult.stopReason === 'cancelled' ? 'cancelled' : 'failed'
+      const message = `委派回合未正常完成（stopReason=${sendResult.stopReason}）；结果未知，预占与对账状态不变`
+      this.finalizeRun(runId, status, message)
+      throw new Error(message)
+    }
+    const usage = this.usageOf(sendResult)
+    let parsed: unknown
+    try {
+      parsed = extractJsonValue(sendResult.text)
+    } catch (error) {
+      const message = `委派返回值不是可解析的 JSON：${error instanceof Error ? error.message : String(error)}`
+      this.finalizeRun(runId, 'failed', message)
+      this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, usage)
+      throw new Error(message)
+    }
+    const invalid = this.validateDeclaredOutputs(request.outputs, parsed)
+    if (invalid) {
+      // 供应商已经完成这次调用：费用如实记账（未知保持未知），但结果不登记
+      this.finalizeRun(runId, 'failed', invalid)
+      this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, usage)
+      throw new Error(invalid)
+    }
+    const summary = `${request.goal.slice(0, 80)}（workflow 委派完成）`
+    this.store.updateAgentRun(runId, {
+      status: 'succeeded',
+      summary,
+      modelUsed: sendResult.modelUsed ?? null
+    })
+    this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, usage)
+    return { executionRef: runId, output: parsed, usage }
+  }
+
+  /** 调用发出之后被打断（取消 / 超时 / 驱动失败）：运行行落终态，预占原样保留待对账。 */
+  private settleInterruptedTurn(
+    runId: string,
+    mode: AllowedCostDecision['mode'],
+    error: unknown
+  ): void {
+    const aborted =
+      error instanceof Error && (error.name === 'AbortError' || /cancel|取消/i.test(error.message))
+    const message = error instanceof Error ? error.message : String(error)
+    const detail =
+      mode === 'pay_as_you_go'
+        ? `${message}；按量付费预占保留待对账，不得按未扣费释放`
+        : message
+    this.finalizeRun(runId, aborted ? 'cancelled' : 'failed', detail)
+  }
+
+  private recordOutcomeReceipt(
+    task: Task,
+    runId: string,
+    runtimeId: string,
+    decision: AllowedCostDecision,
+    opKey: string,
+    reservationId: string | null,
+    usage: AgentDelegationUsage
+  ): void {
+    const costKnown = usage.costStatus === 'known' && usage.costUsd !== null
+    const amount = decision.mode === 'free' ? 0 : costKnown ? usage.costUsd! : null
+    const reason =
+      decision.mode === 'free'
+        ? '免费运行时的委派调用，无外部扣费'
+        : decision.mode === 'subscription'
+          ? '订阅额度内的委派调用，费用无法分摊，保持未知'
+          : amount !== null
+            ? '委派完成，按会话用量结算'
+            : '委派完成，实际费用未知，保持待对账'
+    try {
+      recordActualCost(this.store, {
+        projectId: task.projectId,
+        // 按量付费的凭证继承预占的 task/run 维度；其余模式直接挂本次子运行
+        ...(reservationId ? { reservationId } : { taskId: task.id, runId }),
+        provider: runtimeId,
+        category: 'production',
+        occurredAt: new Date(this.now()).toISOString(),
+        source: 'automation',
+        evidenceRef: opKey,
+        amount,
+        ...(amount !== null ? { currency: 'USD' } : {}),
+        reason,
+        costSource: decision.mode,
+        authorizationId: decision.authorizationId
+      })
+    } catch {
+      // 记账失败不改变执行结果：预占/凭证留在账本等待对账，不打断委派返回
+    }
+  }
+
+  // ==================== 其余装配 ====================
+
+  /** operationKey：协调器生成的优先；否则按协调器同一规则推导，保证重试幂等。 */
+  private resolveOperationKey(request: AgentDelegationRequest): string {
+    if (request.operationKey) return request.operationKey
+    return operationKey({
+      projectId: request.projectId,
+      operation: `delegate:${request.nodeId}`,
+      target: `${request.workflowRunId}/${request.itemId}/${request.nodeId}`,
+      requestDigest: requestDigestOf({
+        stepId: request.nodeId,
+        goal: request.goal,
+        requires: [...request.requires],
+        runtime: request.runtime ?? null,
+        skills: [...request.skills],
+        budget: request.budget ?? null,
+        timeoutMs: request.timeoutMs ?? null,
+        acceptance: [...request.acceptance],
+        revision: request.revision,
+        input: request.inputs
+      })
+    })
+  }
+
+  private inputVersionOf(request: AgentDelegationRequest): string {
+    return digestOf({
+      goal: request.goal,
+      inputs: request.inputs,
+      acceptance: [...request.acceptance],
+      revision: request.revision
+    })
+  }
+
+  private runWorkDir(runId: string): string {
+    return join(this.dataDir, 'runs', runId)
+  }
+
+  private composePrompt(request: AgentDelegationRequest): string {
+    const lines: string[] = [request.goal]
+    const inputJson = JSON.stringify(request.inputs, null, 2)
+    if (inputJson && inputJson !== '{}') lines.push(`\n输入值：\n${inputJson}`)
+    if (request.acceptance.length > 0) {
+      lines.push('\n验收条件：')
+      for (const item of request.acceptance) lines.push(`- ${item}`)
+    }
+    const outputPorts = Object.entries(request.outputs)
+    if (outputPorts.length > 0) {
+      lines.push('\n输出声明（只返回一个 JSON 对象，不要附加其他文字）：')
+      for (const [port, schema] of outputPorts) lines.push(`- 字段「${port}」：${schema}`)
+    } else {
+      lines.push('\n只返回一个 JSON 对象，不要附加其他文字。')
+    }
+    return lines.join('\n')
+  }
+
+  private usageOf(sendResult: AgentSessionSendResult): AgentDelegationUsage {
+    const usage = sendResult.usage ?? null
+    const known =
+      usage !== null &&
+      usage.costStatus === 'known' &&
+      typeof usage.costUsd === 'number' &&
+      Number.isFinite(usage.costUsd)
+    return {
+      costStatus: known ? 'known' : 'unknown',
+      costUsd: known ? usage!.costUsd! : null,
+      ...(sendResult.modelUsed ? { model: sendResult.modelUsed } : {})
+    }
+  }
+
+  /**
+   * 输出校验：非标量端口以整个返回值为端口值（须已定义且非 null）；标量端口从返回对象的
+   * 同名字段取值，类型必须与声明一致（string / number / boolean / integer / positiveInteger）。
+   * 不符合就失败，不登记结果——缺口由图层的验收与对账路径处理。
+   */
+  private validateDeclaredOutputs(outputs: Readonly<Record<string, string>>, result: unknown): string | null {
+    const ports = Object.entries(outputs)
+    if (ports.length === 0) return null
+    const record =
+      result !== null && typeof result === 'object' && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : null
+    for (const [port, schema] of ports) {
+      if (!isScalarSchema(schema)) {
+        if (result === undefined || result === null) {
+          return `输出端口「${port}」声明为 ${schema}，但委派没有返回可用值`
+        }
+        continue
+      }
+      if (!record || !Object.prototype.hasOwnProperty.call(record, port)) {
+        return `返回值缺少声明的输出端口「${port}」（${schema}）`
+      }
+      const mismatch = scalarTypeMismatch(schema, record[port])
+      if (mismatch) return `输出端口「${port}」${mismatch}`
+    }
+    return null
+  }
+
+  /** 运行行收尾：已是终态的不覆盖（晚到的失败不得改写已登记的成功）。 */
+  private finalizeRun(runId: string, status: 'succeeded' | 'failed' | 'cancelled', message: string): void {
+    try {
+      const run: AgentRun | null = this.store.getAgentRun(runId)
+      if (!run || run.status === 'succeeded' || run.status === 'failed' || run.status === 'cancelled') return
+      this.store.updateAgentRun(runId, {
+        status,
+        ...(status === 'succeeded' ? {} : { errorMessage: message, summary: message })
+      })
+    } catch {
+      // 运行行收尾失败不掩盖原始错误
+    }
+  }
+}
+
+function refuse(code: string, message: string): DelegationRefusedError {
+  return new DelegationRefusedError(code, message)
+}
+
+function scalarTypeMismatch(schema: string, value: unknown): string | null {
+  switch (schema) {
+    case 'string':
+      return typeof value === 'string' ? null : `应为 string，实际是 ${describeType(value)}`
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value) ? null : `应为 number，实际是 ${describeType(value)}`
+    case 'boolean':
+      return typeof value === 'boolean' ? null : `应为 boolean，实际是 ${describeType(value)}`
+    case 'integer':
+      return Number.isInteger(value) ? null : `应为 integer，实际是 ${describeType(value)}`
+    case 'positiveInteger':
+      return typeof value === 'number' && Number.isInteger(value) && value > 0
+        ? null
+        : `应为 positiveInteger，实际是 ${describeType(value)}`
+    default:
+      return null
+  }
+}
+
+function describeType(value: unknown): string {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
+}
