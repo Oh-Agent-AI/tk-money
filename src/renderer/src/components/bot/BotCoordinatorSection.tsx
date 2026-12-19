@@ -153,8 +153,12 @@ export function BotCoordinatorSection({ projectId }: { projectId: string }) {
                 >
                   <Check className="w-3.5 h-3.5" />
                 </span>
-                <span className={isSelected ? 'text-foreground' : undefined}>{option.name}</span>
-                <span className="text-[10px] font-mono text-fg-muted">
+                {/* 名字不折行；空间不够时截断的是版本号——和对话页切换器的排法一致 */}
+                <span className={`shrink-0 ${isSelected ? 'text-foreground' : ''}`}>{option.name}</span>
+                <span
+                  className="min-w-0 truncate text-[10px] font-mono text-fg-muted"
+                  title={option.version ?? undefined}
+                >
                   {option.version ?? '未检出版本'}
                 </span>
               </span>
