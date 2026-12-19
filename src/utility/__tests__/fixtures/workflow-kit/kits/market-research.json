@@ -1,0 +1,28 @@
+{
+  "id": "market-research",
+  "version": "0.1.0",
+  "description": "一个 Agent 从本地资料提取带证据的事实，另一个复核：重复来源只计一次，冲突结论标为待核实",
+  "inputs": {
+    "sources": "research.sources.v1"
+  },
+  "steps": [
+    {
+      "id": "extract",
+      "type": "agent",
+      "goal": "从每份资料提取可核查的事实，并保留证据定位",
+      "requires": ["evidence_citation"],
+      "in": { "sources": "$input.sources" },
+      "out": { "facts": "research.facts.v1" }
+    },
+    {
+      "id": "review",
+      "type": "agent",
+      "goal": "复核事实：重复来源只计一次，相互矛盾的结论标为待核实",
+      "requires": ["fact_checking"],
+      "in": { "facts": "extract.facts" },
+      "out": { "review": "research.review.v1", "openConflicts": "positiveInteger" }
+    }
+  ],
+  "outputs": { "review": "review.review" },
+  "acceptance": { "required": ["review"], "mustPass": [] }
+}

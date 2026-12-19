@@ -1,0 +1,43 @@
+{
+  "id": "fiction-preview",
+  "version": "0.1.0",
+  "description": "把一本授权小说的前几章改编成可试玩的互动故事：解析、改编、校验，通过后打包",
+  "inputs": {
+    "book": "book.source.v1",
+    "chapterLimit": "positiveInteger"
+  },
+  "steps": [
+    {
+      "id": "parse",
+      "type": "tool",
+      "use": "book.parse@1.0.0",
+      "in": { "source": "$input.book", "limit": "$input.chapterLimit" },
+      "out": { "chapters": "book.structure.v1" }
+    },
+    {
+      "id": "adapt",
+      "type": "agent",
+      "goal": "据原文证据生成有可见后果的互动选择",
+      "requires": ["structured_generation"],
+      "in": { "source": "parse.chapters" },
+      "out": { "graph": "story.graph.v1" }
+    },
+    {
+      "id": "check",
+      "type": "tool",
+      "use": "story.validate@1.0.0",
+      "in": { "graph": "adapt.graph" },
+      "out": { "report": "story.report.v1", "passed": "boolean" }
+    },
+    {
+      "id": "pack",
+      "type": "tool",
+      "use": "story.compile@1.0.0",
+      "when": { "eq": ["check.passed", true] },
+      "in": { "graph": "adapt.graph", "report": "check.report" },
+      "out": { "preview": "story.package.v1" }
+    }
+  ],
+  "outputs": { "preview": "pack.preview", "report": "check.report" },
+  "acceptance": { "required": ["preview", "report"], "mustPass": ["check.passed"] }
+}

@@ -1,0 +1,57 @@
+{
+  "id": "ecommerce-video",
+  "version": "0.1.0",
+  "description": "每款商品按分镜清单并行生成候选、逐镜质检，门禁通过并经人工确认后按序合成一次",
+  "inputs": {
+    "product": "product.brief.v1",
+    "shotList": "video.shotlist.v1"
+  },
+  "steps": [
+    {
+      "id": "plan",
+      "type": "tool",
+      "use": "shot.plan@1.0.0",
+      "in": { "product": "$input.product", "shotList": "$input.shotList" },
+      "out": { "shots": "video.shots.v1" }
+    },
+    {
+      "id": "generate",
+      "type": "agent",
+      "goal": "按分镜清单为每个镜头生成候选画面，保持商品与角色引用可追踪",
+      "requires": ["video_generation"],
+      "in": { "shots": "plan.shots" },
+      "out": { "candidates": "video.candidates.v1" }
+    },
+    {
+      "id": "qc",
+      "type": "tool",
+      "use": "shot.qc@1.0.0",
+      "in": { "candidates": "generate.candidates" },
+      "out": { "verdicts": "video.qc.v1", "passed": "boolean" }
+    },
+    {
+      "id": "screen",
+      "type": "review",
+      "candidate": "qc.verdicts",
+      "actions": ["approve", "reject"],
+      "in": {},
+      "out": { "decision": "review.decision.v1" },
+      "when": { "eq": ["qc.passed", true] }
+    },
+    {
+      "id": "compose",
+      "type": "tool",
+      "use": "video.compose@1.0.0",
+      "in": {
+        "shots": "plan.shots",
+        "verdicts": "qc.verdicts",
+        "candidates": "generate.candidates",
+        "decision": "screen.decision"
+      },
+      "out": { "video": "video.render.v1" },
+      "when": { "eq": ["qc.passed", true] }
+    }
+  ],
+  "outputs": { "video": "compose.video", "verdicts": "qc.verdicts" },
+  "acceptance": { "required": ["video", "verdicts"], "mustPass": ["qc.passed"] }
+}
