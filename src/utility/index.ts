@@ -97,6 +97,7 @@ import {
   listWorkOrderOverviews,
   requireWorkOrderViewId
 } from './db/work-order-views'
+import { getTaskCollaborationSummary } from './db/task-collaboration-views'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -785,6 +786,10 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TASKS_LIST_RUNS:
         return store.listAgentRuns(resolveTaskIdParam(params))
+
+      // V1.5-02：任务协作只读摘要（AT44）。宿主组装并过滤授权，渲染层不拉取原始日志。
+      case IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY:
+        return getTaskCollaborationSummary(store, resolveTaskIdParam(params))
 
       case IPC_CHANNELS.BROWSER_PAGE_LEASE_CLAIM: {
         const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>

@@ -177,7 +177,9 @@ const api: AdeRendererApi = {
     reconcileStop: (taskId: string, reason: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_RECONCILE_STOP, { taskId, reason }),
     getRunLog: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_GET_RUN_LOG, { runId }),
-    listRuns: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST_RUNS, { taskId })
+    listRuns: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST_RUNS, { taskId }),
+    collaborationSummary: (taskId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY, { taskId })
   },
 
   executor: {
