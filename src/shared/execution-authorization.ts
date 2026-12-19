@@ -109,7 +109,15 @@ export const ADE_MCP_ACTIONS = {
   // REL-05: host-mediated workspace file access and controlled read-only browser research.
   workspaceRead: 'mcp.ade.workspace.read',
   workspaceWrite: 'mcp.ade.workspace.write',
-  browserResearch: 'mcp.ade.browser.research'
+  browserResearch: 'mcp.ade.browser.research',
+  // 管家动作化（spec §6.1）：管家级工具由管家对话里的模型提出、宿主执行；
+  // 定目标只出计划预览，创建任务仍要 CEO 确认。只加进交互式会话授权，
+  // 任务运行的 Run 授权不含它们。
+  botGoalPropose: 'mcp.ade.bot.goal.propose',
+  botStatusReport: 'mcp.ade.bot.status.report',
+  botExecutionPause: 'mcp.ade.bot.execution.pause',
+  botExecutionResume: 'mcp.ade.bot.execution.resume',
+  botProjectRead: 'mcp.ade.bot.project.read'
 } as const
 
 export type ExecutionActionKind = 'workspace_tool' | 'driver_permission' | 'legacy_tool' | 'mcp_tool'
@@ -675,6 +683,13 @@ export function createInteractiveSessionGrant(input: {
       // Native tools still require the host-verified tools.workspace passport above.
       { action: ADE_MCP_ACTIONS.workspaceRead, decision: 'allow', workspaceScoped: true },
       { action: ADE_MCP_ACTIONS.workspaceWrite, decision: 'allow', workspaceScoped: true },
+      // 管家级工具（spec §7.1）：交互式会话的授权按会话签发；可见范围（只对
+      // surface=bot 的管家对话开放）由宿主 MCP 服务在裁决入口前核对，不在这里分支。
+      { action: ADE_MCP_ACTIONS.botGoalPropose, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botStatusReport, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botExecutionPause, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botExecutionResume, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botProjectRead, decision: 'allow' },
       { action: 'unknown', decision: 'needs_approval' }
     ]
   }

@@ -38,6 +38,7 @@ import { AGENT_SESSION_RUNTIMES, type SessionDriverRuntime } from '../../shared/
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import { ADE_BOT_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
 import type {
   AgentDriverEvent,
   AgentDriverStage,
@@ -116,6 +117,11 @@ export interface AgentSessionServiceOptions {
   mcpEnabled?: boolean
   /** 宿主签发的 ADE MCP 短期凭据 TTL（默认 30 分钟；测试可注入更短值） */
   mcpTokenTtlMs?: number
+  /**
+   * 管家动作化（spec §7.1）：管家级工具执行器的初始来源。Bot 运行时建在会话服务
+   * 之后，组装点通常用 `setBotToolHandlers` 晚一点登记；未登记时管家级工具不可见。
+   */
+  botTools?: () => AdeBotToolHandlers | null
 }
 
 export interface AgentSendOptions {
@@ -326,6 +332,8 @@ export class AgentSessionService {
   private readonly mcpEnabled: boolean
   /** REL-04: 宿主自有的 ADE MCP 回环端点、每会话短期凭据与工具执行 */
   private readonly adeMcp: AdeMcpHost
+  /** 管家动作化：管家级工具执行器；Bot 运行时建好后由组装点经 setBotToolHandlers 登记 */
+  private botToolHandlers: AdeBotToolHandlers | null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -340,10 +348,12 @@ export class AgentSessionService {
     this.now = options.now ?? Date.now
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
     this.mcpEnabled = options.mcpEnabled ?? true
+    this.botToolHandlers = options.botTools?.() ?? null
     this.adeMcp = new AdeMcpHost({
       store,
       now: this.now,
       ...(options.mcpTokenTtlMs !== undefined ? { tokenTtlMs: options.mcpTokenTtlMs } : {}),
+      botTools: () => this.botToolHandlers,
       getSessionState: (sessionId) => {
         const session = this.store.getAgentSession(sessionId) ?? this.sessionsById.get(sessionId) ?? null
         if (!session) return null
@@ -360,6 +370,14 @@ export class AgentSessionService {
     // 进程不会跨应用重启存活：上次留下的 active 记录没有进程对应，启动时统一关掉
     this.store.closeActiveAgentSessions()
     this.sweepOrphanSessionDirs()
+  }
+
+  /**
+   * 管家动作化（spec §7.1）：登记 / 撤销管家级工具的执行器。传 null 表示撤销，
+   * 管家级工具随即对任何会话不可见也不可调用（工具清单只显示真实可用的东西）。
+   */
+  setBotToolHandlers(handlers: AdeBotToolHandlers | null): void {
+    this.botToolHandlers = handlers
   }
 
   /**
@@ -1971,7 +1989,12 @@ export class AgentSessionService {
       configDigest: sessionAdapterConfigDigest({
         mcpToolNames:
           this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
-            ? ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+            ? [
+                ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+                // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
+                // 工具面变了，指纹跟着变，已验证记录按新名单重新握手。
+                ...ADE_BOT_TOOL_NAMES
+              ]
             : null
       })
     }

@@ -40,6 +40,7 @@ import { computePreFlightIssues } from './preflight'
 import { hasOpenHumanItems } from './task-selection'
 import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
+import { createBotToolHandlers } from './tool-handlers'
 import { runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -417,6 +418,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     startGoalPlan
   }
 
+  // 管家动作化（spec §6.1）：五个管家级工具的宿主执行器，复用同一份 turnDeps；
+  // 组装点在建好 Bot 运行时后经 AgentSessionService.setBotToolHandlers 登记。
+  const toolHandlers = createBotToolHandlers({ store, turnDeps })
+
   /** 「记住：」开头的消息只认这几个前缀（全角/半角冒号），后面的内容原样存为一条 CEO 记忆 */
   const REMEMBER_PREFIXES = ['记住：', '记住:'] as const
 
@@ -769,7 +774,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     planGoal,
     planFromConfirmedRetrospectives,
     regeneratePlan: regeneratePlanFromPrompt,
-    retryPlanDispatch
+    retryPlanDispatch,
+    /** 管家级工具的宿主执行器（spec 管家动作化 §6.1）；由组装点登记进会话服务 */
+    toolHandlers
   }
 }
 

@@ -272,6 +272,8 @@ export function createUtilityRuntime(options?: {
       return skills
     }
   })
+  // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
+  agentSessions.setBotToolHandlers(bot.toolHandlers)
 
   // 启动时先恢复上一次运行留下的 Manager 事件租约：处理中退出的回合不会再有人提交（INT-15）。
   // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。

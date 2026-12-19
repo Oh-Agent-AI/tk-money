@@ -41,9 +41,18 @@ import {
   ADE_MCP_TOOL_DEFINITIONS,
   AdeMcpCredentialStore,
   adeMcpToolDefinition,
-  buildAdeMcpHttpServerConfig
+  buildAdeMcpHttpServerConfig,
+  type AdeMcpToolDefinition
 } from './ade-mcp-credentials'
 import {
+  ADE_BOT_TOOL_DEFINITIONS,
+  callAdeBotTool,
+  isAdeBotToolName,
+  validateAdeBotToolArgs,
+  type AdeBotToolHandlers
+} from './bot-tools'
+import {
+  adeMcpToolVisibility,
   decideAdeMcpToolAuthorization,
   type AdeMcpSessionRuntimeState
 } from './ade-mcp-authorization'
@@ -92,6 +101,12 @@ export interface AdeMcpHostOptions {
   /** REL-05: file_write lease renewal TTL and bounded total lifetime (tests may inject). */
   leaseTtlMs?: number
   leaseMaxLifetimeMs?: number
+  /**
+   * 管家动作化（spec §7.1）：管家级工具的执行器来源。返回 null 表示宿主尚未登记，
+   * 此时管家级工具对任何会话都不可见、调用即拒绝；组装点在建好 Bot 运行时后经
+   * `setBotToolHandlers` 晚一点登记（每次 tools/list 与 tools/call 都重新读）。
+   */
+  botTools?: () => AdeBotToolHandlers | null
 }
 
 interface JsonRpcRequest {
@@ -177,6 +192,8 @@ export class AdeMcpHost {
   private readonly leaseRegistry: AdeMcpLeaseRegistry
   /** REL-05: session -> host-issued BrowserHarness Grant ids (revoked on close/stop/turn end). */
   private readonly browserGrantsBySession = new Map<string, Set<string>>()
+  /** 管家级工具执行器来源；未登记时管家级工具不可见也不可调用。 */
+  private readonly getBotTools: () => AdeBotToolHandlers | null
   private server: Server | null = null
   private port: number | null = null
   private starting: Promise<number> | null = null
@@ -187,6 +204,7 @@ export class AdeMcpHost {
     this.getSessionState = options.getSessionState
     this.tokenTtlMs = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS
     this.tokenMaxLifetimeMs = options.tokenMaxLifetimeMs ?? TOKEN_MAX_LIFETIME_MS
+    this.getBotTools = options.botTools ?? (() => null)
     this.leaseRegistry = new AdeMcpLeaseRegistry({
       ...(options.leaseTtlMs !== undefined ? { ttlMs: options.leaseTtlMs } : {}),
       ...(options.leaseMaxLifetimeMs !== undefined ? { maxLifetimeMs: options.leaseMaxLifetimeMs } : {})
@@ -415,7 +433,7 @@ export class AdeMcpHost {
             jsonrpc: '2.0',
             id,
             result: {
-              tools: ADE_MCP_TOOL_DEFINITIONS.map((tool) => ({
+              tools: this.visibleToolDefinitions(sessionId).map((tool) => ({
                 name: tool.name,
                 description: tool.description,
                 inputSchema: tool.inputSchema
@@ -448,6 +466,20 @@ export class AdeMcpHost {
     return textResult(payload, true)
   }
 
+  /**
+   * 本会话可见的工具清单（spec 管家动作化 §7.4）：和 tools/call 走同一条可见范围规则
+   * （adeMcpToolVisibility）。管家对话的会话看到只读的三个任务级工具加五个管家级工具
+   * （宿主登记了执行器才算真实可用，未登记不列出）；面板会话与任务运行的会话保持
+   * 原有六工具清单不变。
+   */
+  private visibleToolDefinitions(sessionId: string): readonly AdeMcpToolDefinition[] {
+    const state = this.getSessionState(sessionId)
+    const botToolsRegistered = Boolean(this.getBotTools())
+    return [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].filter((tool) =>
+      adeMcpToolVisibility({ toolName: tool.name, state, botToolsRegistered }).allowed
+    )
+  }
+
   private async executeTool(
     sessionId: string,
     name: string,
@@ -463,6 +495,8 @@ export class AdeMcpHost {
       sessionId,
       state,
       action,
+      toolName: name,
+      botToolsRegistered: Boolean(this.getBotTools()),
       ...(resources ? { resources } : {}),
       requestId,
       nowMs: this.now()
@@ -485,6 +519,9 @@ export class AdeMcpHost {
       })
     }
     try {
+      if (isAdeBotToolName(definition.name)) {
+        return await this.executeBotTool(definition, state, args, requestId)
+      }
       switch (definition.name) {
         case 'ade_work_order_read':
           return textResult(this.readWorkOrder(state, args))
@@ -512,6 +549,46 @@ export class AdeMcpHost {
         message: error instanceof Error ? error.message : String(error)
       })
     }
+  }
+
+  /**
+   * 管家级工具的宿主侧执行（spec 管家动作化 §6.2）：校验、授权、审计都已在上面
+   * 完成，这里只做参数逐个校验与分派。参数不合格只拒绝这一次调用（invalid_argument
+   * 写给模型看），不让回合失败；执行器返回的 blocked / unchanged 原样回给模型，
+   * 不改写成成功。
+   */
+  private async executeBotTool(
+    definition: AdeMcpToolDefinition,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const toolName = definition.name
+    const handlers = this.getBotTools()
+    if (!isAdeBotToolName(toolName) || !handlers) {
+      // 授权入口在未登记时已拒绝；这里只兜真实不一致的情形，不假装可执行。
+      return this.deniedResult({
+        error: 'bot_tools_unavailable',
+        action: definition.action,
+        reason: '宿主没有登记管家级工具的执行器，不能执行这个动作。',
+        requestId
+      })
+    }
+    const parsed = validateAdeBotToolArgs(toolName, args)
+    if (!parsed.ok) {
+      return textResult(
+        {
+          error: 'invalid_argument',
+          tool: toolName,
+          problems: parsed.problems,
+          hint: parsed.hint,
+          requestId
+        },
+        true
+      )
+    }
+    const outcome = await callAdeBotTool(handlers, state.session.projectId, toolName, parsed.args)
+    return textResult({ tool: toolName, requestId, ...(outcome as Record<string, unknown>) })
   }
 
   private authorizationResources(

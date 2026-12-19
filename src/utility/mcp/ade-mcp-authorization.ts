@@ -12,6 +12,10 @@ import {
   buildSessionExecutionAuthorization,
   recordExecutionAuthorizationAudit
 } from '../guardrails/execution-authorization-context'
+import {
+  ADE_BOT_EXCLUDED_TASK_TOOLS,
+  isAdeBotToolName
+} from './bot-tools'
 
 /**
  * REL-04: every ADE MCP tool call is decided by the single REL-03 entry
@@ -33,11 +37,52 @@ export interface AdeMcpAuthorizationResult {
   grant: ExecutionGrant | null
 }
 
+/**
+ * 管家动作化（spec §7.4）的工具可见范围：管家级工具只对管家对话的会话
+ * （session.surface === 'bot'）开放，且宿主登记了执行器才算真实可用；
+ * 写类的三个任务级工具不进管家对话。面板会话与任务运行的会话完全不变。
+ * 拒绝理由写给模型看，并随裁决一起进审计。
+ */
+export function adeMcpToolVisibility(input: {
+  toolName: string
+  state: AdeMcpSessionRuntimeState | null
+  botToolsRegistered: boolean
+}): { allowed: boolean; reason: string | null } {
+  if (isAdeBotToolName(input.toolName)) {
+    if (!input.state || input.state.session.surface !== 'bot') {
+      return {
+        allowed: false,
+        reason:
+          '管家级工具只在管家对话的会话里可用；当前会话不是管家对话，请改用该会话可见的任务级工具。'
+      }
+    }
+    if (!input.botToolsRegistered) {
+      return {
+        allowed: false,
+        reason: '宿主还没有登记管家级工具的执行器，这个动作暂时不可用。请改用其它工具或向 CEO 说明。'
+      }
+    }
+    return { allowed: true, reason: null }
+  }
+  if (input.state?.session.surface === 'bot' && ADE_BOT_EXCLUDED_TASK_TOOLS.includes(input.toolName)) {
+    return {
+      allowed: false,
+      reason:
+        '写类的任务级工具（ade_workspace_write / ade_delivery_submit / ade_browser_research）只在任务运行的会话里可用，管家对话不能调用。'
+    }
+  }
+  return { allowed: true, reason: null }
+}
+
 export function decideAdeMcpToolAuthorization(input: {
   store: AdeStore
   sessionId: string
   state: AdeMcpSessionRuntimeState | null
   action: string
+  /** 工具名（host 收到的 tools/call 参数）；给出时先按可见范围核对 */
+  toolName?: string
+  /** 宿主是否登记了管家级工具执行器（决定管家级工具是否真实可用） */
+  botToolsRegistered?: boolean
   resources?: ExecutionActionRequest['resources']
   requestId?: string | number | null
   nowMs?: number
@@ -72,6 +117,33 @@ export function decideAdeMcpToolAuthorization(input: {
     capabilityPassport: input.state.capabilityPassport,
     workspaceRoot: input.state.workspaceRoot
   })
+  // 可见范围先于回合/撤销检查：工具对这条会话根本不可用时，拒绝原因不变授权状态。
+  const visibility = input.toolName
+    ? adeMcpToolVisibility({
+        toolName: input.toolName,
+        state: input.state,
+        botToolsRegistered: input.botToolsRegistered ?? false
+      })
+    : { allowed: true, reason: null }
+  if (!visibility.allowed) {
+    const decision: ExecutionAuthorizationDecision = {
+      decision: 'deny',
+      allowed: false,
+      requiresApproval: false,
+      code: 'forbidden',
+      reason: visibility.reason ?? '工具对当前会话不可见'
+    }
+    recordExecutionAuthorizationAudit(input.store, {
+      actor: 'ade_mcp',
+      context: bundle.context,
+      request,
+      decision,
+      grant: bundle.grant,
+      sessionId: input.sessionId,
+      requestId: input.requestId ?? null
+    })
+    return { decision, context: bundle.context, grant: bundle.grant }
+  }
   let grant = bundle.grant
   let revokedReason: string | null = null
   if (input.state.session.status !== 'active') {
