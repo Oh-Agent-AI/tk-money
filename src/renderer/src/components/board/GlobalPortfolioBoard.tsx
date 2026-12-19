@@ -32,6 +32,7 @@ import {
 } from '@renderer/components/board/board-columns'
 import { StageFocusBar } from '@renderer/components/board/StageFocusBar'
 import { buildStageBoardModel, type FocusCategory } from '@renderer/components/board/board-stages'
+import { collaborationCardLine, type CollaborationLine } from '@renderer/components/board/board-collaboration'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
@@ -93,6 +94,8 @@ interface PortfolioTaskCardProps {
   projectName: string
   accountName: string | null
   skuCode: string | null
+  /** V1.5-02 扩展卡片协作行；boardCollaboration 开启时提供 */
+  collaboration?: CollaborationLine | null
   onOpenTask: (task: Task) => void
 }
 
@@ -101,6 +104,7 @@ function PortfolioTaskCard({
   projectName,
   accountName,
   skuCode,
+  collaboration,
   onOpenTask
 }: PortfolioTaskCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
@@ -147,6 +151,25 @@ function PortfolioTaskCard({
       <h4 className="text-xs font-semibold text-foreground leading-snug line-clamp-2">
         {task.title}
       </h4>
+
+      {/* V1.5-02 扩展卡片第二行：主责人、实际 Runtime、活跃协作者数；缺少观测值显示未确认 */}
+      {collaboration && (
+        <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-fg-muted">
+          <span className="inline-flex items-center gap-1 min-w-0">
+            <User className="w-2.5 h-2.5 text-fg-muted shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              主责人 {collaboration.owner ?? '未确认'}
+              {collaboration.ownerUnverified ? '（待核实）' : ''}
+            </span>
+          </span>
+          <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle font-mono truncate max-w-[120px]">
+            Runtime {collaboration.runtimeId ?? '未确认'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">
+            活跃协作者 {collaboration.activeCollaborators ?? '未确认'}
+          </span>
+        </div>
+      )}
 
       <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
         <span className="px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-border">
@@ -260,6 +283,12 @@ export function GlobalPortfolioBoard() {
   const openCreateModal = useUiShellStore((s) => s.openCreateModal)
   const boardStages = useUiShellStore((s) => s.boardStages)
   const setBoardStages = useUiShellStore((s) => s.setBoardStages)
+  // V1.5-02：扩展卡片协作行，独立开关默认关闭，与 boardStages 并列
+  const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
+  const setBoardCollaboration = useUiShellStore((s) => s.setBoardCollaboration)
+  const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
+  const taskCollaborationByTaskId = useAdeStore((s) => s.taskCollaborationByTaskId)
+  const loadTaskCollaboration = useAdeStore((s) => s.loadTaskCollaboration)
 
   const [filterProjectId, setFilterProjectId] = useState<string>('all')
   const [filterRole, setFilterRole] = useState<string>('all')
@@ -363,6 +392,15 @@ export function GlobalPortfolioBoard() {
     [boardStages, scopedTasks, allAssets]
   )
 
+  // V1.5-02：开关开启时按需补拉协作摘要（按 taskId 缓存去重）；关闭时不发请求
+  useEffect(() => {
+    if (!boardCollaboration) return
+    for (const task of scopedTasks) {
+      if (taskCollaborationByTaskId[task.id]) continue
+      void loadTaskCollaboration(task.id)
+    }
+  }, [boardCollaboration, scopedTasks, taskCollaborationByTaskId, loadTaskCollaboration])
+
   const focusFilteredIds = useMemo(() => {
     if (!stageModel || !focusFilter) return null
     return new Set(
@@ -454,6 +492,15 @@ export function GlobalPortfolioBoard() {
           projectName={projectName}
           accountName={accountName}
           skuCode={skuCode}
+          collaboration={
+            boardCollaboration
+              ? collaborationCardLine(
+                  task,
+                  taskRunsByTaskId[task.id],
+                  taskCollaborationByTaskId[task.id]
+                )
+              : null
+          }
           onOpenTask={handleOpenTask}
         />
       )
@@ -736,6 +783,16 @@ export function GlobalPortfolioBoard() {
                   className="cursor-pointer"
                 />
                 <span>六阶段看板</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover">
+                <input
+                  type="checkbox"
+                  checked={boardCollaboration}
+                  onChange={(e) => setBoardCollaboration(e.target.checked)}
+                  className="cursor-pointer"
+                />
+                <span>协作卡片</span>
               </label>
 
               {stageModel && (

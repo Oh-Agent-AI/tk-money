@@ -4,6 +4,7 @@ import type { Task, TaskPriority } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { ROLE_META, TASK_TYPE_LABEL } from '@renderer/components/task-card/meta'
 import { formatShortTime } from './board-columns'
+import type { CollaborationLine } from './board-collaboration'
 
 const CARD_PRIORITY_BADGE: Record<TaskPriority, string> = {
   P0: 'bg-danger-surface text-danger-fg border-danger-fg/30',
@@ -19,9 +20,18 @@ interface BoardCardProps {
   stageNote?: string | null
   /** needs_you、failed 恢复有效阶段后保留的关注标记 */
   attention?: boolean
+  /** V1.5-02 扩展卡片协作行（主责人 / 实际 Runtime / 活跃协作者数）；boardCollaboration 开启时提供 */
+  collaboration?: CollaborationLine | null
 }
 
-export function BoardCard({ task, accountName, skuCode, stageNote, attention }: BoardCardProps) {
+export function BoardCard({
+  task,
+  accountName,
+  skuCode,
+  stageNote,
+  attention,
+  collaboration
+}: BoardCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
   const isWaiting = task.status === 'needs_you' || Boolean(task.blockedReason)
 
@@ -67,6 +77,25 @@ export function BoardCard({ task, accountName, skuCode, stageNote, attention }: 
       <h3 className="text-xs font-semibold text-foreground leading-snug line-clamp-2">
         {task.title}
       </h3>
+
+      {/* V1.5-02 扩展卡片第二行：主责人、实际 Runtime、活跃协作者数；缺少观测值显示未确认 */}
+      {collaboration && (
+        <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-fg-muted">
+          <span className="inline-flex items-center gap-1 min-w-0">
+            <User className="w-2.5 h-2.5 text-fg-muted shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              主责人 {collaboration.owner ?? '未确认'}
+              {collaboration.ownerUnverified ? '（待核实）' : ''}
+            </span>
+          </span>
+          <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle font-mono truncate max-w-[130px]">
+            Runtime {collaboration.runtimeId ?? '未确认'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">
+            活跃协作者 {collaboration.activeCollaborators ?? '未确认'}
+          </span>
+        </div>
+      )}
 
       {(attention || stageNote) && (
         <p className="text-[10px] leading-snug flex items-start gap-1 text-fg-muted">

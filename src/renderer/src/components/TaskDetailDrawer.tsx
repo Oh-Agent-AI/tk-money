@@ -9,12 +9,14 @@ import {
   Film,
   History,
   Loader2,
+  Users,
   X
 } from 'lucide-react'
 import type { Approval, Asset, ExecutorCapability } from '@shared/contracts'
 import { executionBadge } from '@shared/execution'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { QuickActions } from '@renderer/components/task-card/QuickActions'
 import { ArtifactCard, ArtifactEmptyState } from '@renderer/components/task-card/ArtifactCard'
 import { FeedbackBanner } from '@renderer/components/task-card/FeedbackBanner'
@@ -35,6 +37,7 @@ import {
   type InlineFeedback,
   type ProgressTone
 } from '@renderer/components/task-card/meta'
+import { workerFactLines } from '@renderer/components/board/board-collaboration'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   running: { className: 'text-info-fg' },
@@ -71,12 +74,17 @@ export function TaskDetailDrawer() {
     executorCapabilities,
     taskRunsByTaskId,
     runningTaskIds,
+    taskCollaborationByTaskId,
+    loadTaskCollaboration,
     settingsOpen,
     setPrimaryView,
     selectBenchmark,
     loadTaskRuns,
     loadProjectData
   } = useAdeStore()
+
+  // V1.5-02：扩展卡片协作详情，与看板卡片共用同一个独立开关（默认关闭）
+  const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
 
   const task = useMemo(
     () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
@@ -160,6 +168,16 @@ export function TaskDetailDrawer() {
     void loadTaskRuns(selectedTaskId)
   }, [selectedTaskId, loadTaskRuns])
 
+  // V1.5-02：开关开启且打开详情时按需拉取协作摘要（缓存去重）
+  const collaborationSummary = selectedTaskId
+    ? taskCollaborationByTaskId[selectedTaskId] ?? null
+    : null
+  useEffect(() => {
+    if (!boardCollaboration || !selectedTaskId) return
+    if (useAdeStore.getState().taskCollaborationByTaskId[selectedTaskId]) return
+    void loadTaskCollaboration(selectedTaskId)
+  }, [boardCollaboration, selectedTaskId, taskCollaborationByTaskId, loadTaskCollaboration])
+
   // Poll AgentRun list while execution is in progress so the card surface
   // (启动执行 / 取消执行 / 一句进度) stays current without user refresh.
   useEffect(() => {
@@ -216,6 +234,9 @@ export function TaskDetailDrawer() {
 
   const roleMeta = ROLE_META[task.agentRole]
   const statusMeta = TASK_STATUS_META[task.status]
+  // V1.5-02：详情里的协作者可验证事实（各自负责的产物数 / 消息数 / 运行与等待状态）
+  const collaborationFacts =
+    boardCollaboration && collaborationSummary ? workerFactLines(collaborationSummary) : []
   const progress = buildProgressLine({
     task,
     isRunning: hasActiveRun,
@@ -351,6 +372,97 @@ export function TaskDetailDrawer() {
             onFeedback={setBannerFeedback}
             onChanged={handleActionChanged}
           />
+
+          {/* V1.5-02 扩展详情：主责人 / 实际 Runtime / 活跃协作者与授权范围内的证据（boardCollaboration 开启时显示） */}
+          {boardCollaboration && (
+            <section className="rounded-xl bg-surface border border-border p-3 space-y-2">
+              <h3 className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-fg-subtle" />
+                协作与证据
+              </h3>
+              <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-fg-muted">
+                <span>
+                  主责人 {collaborationSummary?.owner ?? '未确认'}
+                  {collaborationSummary?.ownerUnverified ? '（待核实）' : ''}
+                </span>
+                <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle font-mono">
+                  Runtime {collaborationSummary?.runtimeId ?? '未确认'}
+                </span>
+                <span className="px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle">
+                  活跃协作者 {collaborationSummary ? collaborationSummary.activeWorkerCount : '未确认'}
+                </span>
+              </div>
+              {!collaborationSummary ? (
+                <p className="text-[10px] text-fg-muted leading-snug">
+                  协作摘要尚未观测到，稍后自动补拉。
+                </p>
+              ) : collaborationFacts.length === 0 ? (
+                <p className="text-[10px] text-fg-muted leading-snug">
+                  本任务没有 Worker 协作记录（无 scope），活跃协作者数为 0 是观测事实。
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {collaborationFacts.map((worker, index) => {
+                    const workerSummary = collaborationSummary.workers[index]
+                    return (
+                      <div
+                        key={worker.scopeId ?? `${worker.workerId}-${index}`}
+                        className="rounded-lg bg-panel border border-border px-2 py-1.5 space-y-1"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-fg-muted">
+                          <span className="text-fg-subtle font-medium truncate max-w-[160px]">
+                            {worker.workerId}
+                          </span>
+                          <span className="px-1 py-0.5 rounded bg-surface border border-border">
+                            {worker.active ? '执行中' : worker.scopeStatus === 'completed' ? '已结束' : worker.scopeStatus === 'cancelled' ? '已取消' : '待命'}
+                          </span>
+                          <span className="font-mono">
+                            {worker.runtimeId ?? '未确认'}
+                          </span>
+                          {worker.runStatus && (
+                            <span>运行 {worker.runStatus}</span>
+                          )}
+                          {worker.waitingReason && (
+                            <span className="text-warning-fg truncate max-w-[180px]">
+                              等待人工：{worker.waitingReason}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-fg-muted leading-snug">
+                          产物 {worker.artifactCount} 项 · 授权输入 {worker.inputArtifactCount} 项 ·
+                          消息 {worker.messageCount} 条（未读 {worker.unreadMessageCount}）
+                        </p>
+                        {workerSummary.artifactIds.length > 0 && (
+                          <p className="text-[10px] text-fg-subtle font-mono truncate">
+                            产物：{workerSummary.artifactIds
+                              .map((artifactId) => {
+                                const asset = assets.find((a) => a.id === artifactId)
+                                return asset ? `${asset.id}（v${asset.versionNo} ${asset.kind}）` : artifactId
+                              })
+                              .join('、')}
+                          </p>
+                        )}
+                        {collaborationSummary.messages.length > 0 && (
+                          <div className="space-y-0.5">
+                            {collaborationSummary.messages.slice(0, 5).map((message) => (
+                              <p
+                                key={message.id}
+                                className="text-[10px] text-fg-muted leading-snug truncate"
+                              >
+                                [{message.kind}/{message.status}] {message.sourceWorkerId}
+                                {message.targetWorkerId ? ` → ${message.targetWorkerId}` : ''}：
+                                {message.question}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Collapsed read-only details; expand to reach everything else */}
           <div className="rounded-xl bg-surface border border-border">

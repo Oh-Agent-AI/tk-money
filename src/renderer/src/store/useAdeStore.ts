@@ -38,6 +38,7 @@ import type {
   UpdateTaskInput,
   WorkbenchSummary
 } from '@shared/contracts'
+import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
 
 // 中栏视图：对话（默认）、看板 或 待你处理
 export type CenterView = 'chat' | 'agent-session' | 'board' | 'needs-you'
@@ -99,6 +100,8 @@ interface AdeState {
   // Task execution
   taskRunsByTaskId: Record<string, AgentRun[]>
   runningTaskIds: Record<string, boolean>
+  /** V1.5-02：任务协作只读摘要缓存（按 taskId 去重拉取，避免每张卡重复请求） */
+  taskCollaborationByTaskId: Record<string, TaskCollaborationSummaryView>
 
   // UI feedback
   loading: boolean
@@ -154,6 +157,8 @@ interface AdeState {
     runId: string
   ) => Promise<{ runId: string; log: string; logPath: string | null }>
   loadTaskRuns: (taskId: string) => Promise<AgentRun[]>
+  /** V1.5-02：拉取任务协作摘要并写缓存；失败返回 null 不打断看板渲染 */
+  loadTaskCollaboration: (taskId: string) => Promise<TaskCollaborationSummaryView | null>
 
   // Runtime detection & binding actions
   /**
@@ -289,6 +294,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
 
     taskRunsByTaskId: {},
     runningTaskIds: {},
+    taskCollaborationByTaskId: {},
 
     loading: false,
     error: null,
@@ -390,7 +396,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
               workbench: null,
               auditLogs: [],
               browserState: null,
-              taskRunsByTaskId: {}
+              taskRunsByTaskId: {},
+              taskCollaborationByTaskId: {}
             }
           : {})
       })
@@ -890,6 +897,19 @@ export const useAdeStore = create<AdeState>((set, get) => {
       } catch (err) {
         set({ error: extractErrorMessage(err) })
         return []
+      }
+    },
+
+    // V1.5-02：协作摘要按需拉取并缓存；失败静默返回 null（看板卡片显示未确认即可，不弹全局错误）
+    loadTaskCollaboration: async (taskId: string) => {
+      try {
+        const summary = await window.ade.tasks.collaborationSummary(taskId)
+        set((s) => ({
+          taskCollaborationByTaskId: { ...s.taskCollaborationByTaskId, [taskId]: summary }
+        }))
+        return summary
+      } catch {
+        return null
       }
     },
 
