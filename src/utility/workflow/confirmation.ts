@@ -5,7 +5,7 @@
  * 不触发任何执行器调用、扣费或发布。确认把模板、实际依赖、模型配置、输入版本、预算与目标摘要
  * 绑定为 planHash；启动时按当前状态重算并逐段比对，任一段变化都拒绝用旧摘要启动（AT06），
  * 已启动运行用的是启动时的快照，不受后续变化影响。
- * 条目清单先校验标识：空标识与重复标识在试算与启动两个入口都被拒绝（WK04）。
+ * 条目清单先校验：空清单、空标识与重复标识在试算与启动两个入口都被拒绝（WK04）。
  * 启动请求的内容摘要与 planHash 的五段同源，供运行入口按 requestId 去重时比对请求内容（WK05）。
  */
 import type { CompiledPlan } from './compile'
@@ -19,7 +19,16 @@ export interface RunItemSpec {
 
 /** 条目标识就是规格里的业务键（Workflow Kit V0.1 §5.4「图内批量项用稳定 itemId 对齐」）。 */
 export abstract class InvalidRunItemsError extends Error {
-  abstract readonly code: 'EMPTY_ITEM_ID' | 'DUPLICATE_ITEM_ID'
+  abstract readonly code: 'EMPTY_ITEM_LIST' | 'EMPTY_ITEM_ID' | 'DUPLICATE_ITEM_ID'
+}
+
+/** 清单里一个条目都没有：多半是上游筛选或映射出了错，这样的运行没有意义，却会占掉 requestId。 */
+export class EmptyRunItemsError extends InvalidRunItemsError {
+  readonly code = 'EMPTY_ITEM_LIST' as const
+  constructor() {
+    super('条目清单为空：批次里没有任何条目，不会启动')
+    this.name = 'EmptyRunItemsError'
+  }
 }
 
 /** 有条目没有标识：它无法与任何输出对齐，签收时只能被丢掉。 */
@@ -57,10 +66,11 @@ export function duplicateItemIds(
 }
 
 /**
- * 拒绝空标识与重复标识。试算与启动两个入口都先过这一关：条目按标识对齐，
- * 这两种清单一旦进入运行，条目会在无声无息中丢失或相互覆盖。
+ * 拒绝空清单、空标识与重复标识。试算与启动两个入口都先过这一关：条目按标识对齐，
+ * 空标识与重复标识的清单一旦进入运行，条目会在无声无息中丢失或相互覆盖。
  */
 export function assertValidItems(items: readonly RunItemSpec[]): void {
+  if (!Array.isArray(items) || items.length === 0) throw new EmptyRunItemsError()
   const blank = items.flatMap((item, index) =>
     typeof item?.itemId !== 'string' || item.itemId.trim().length === 0 ? [index] : []
   )

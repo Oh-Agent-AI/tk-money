@@ -322,8 +322,15 @@ export interface AdeRendererApi {
     recordCost(input: ActualCostInput): Promise<CostEntry>
     /** 成本预占/待对账列表（可按状态、SKU、账号、task/run 过滤） */
     listReservations(projectId: string, filter?: ProductionReservationFilter): Promise<ProductionReservation[]>
-    /** 人工核销（必须原因，仅用户入口） */
-    releaseReservation(reservationId: string, reason: string): Promise<ProductionReservation>
+    /**
+     * 人工核销（必须原因，仅用户入口）。已绑定真实凭证的预占只能结算，不能释放。
+     * 过期预占须带 confirmNotCharged：表示已向供应商核实这笔调用未执行、未扣费。
+     */
+    releaseReservation(
+      reservationId: string,
+      reason: string,
+      options?: { confirmNotCharged?: boolean }
+    ): Promise<ProductionReservation>
     /** 人工结算（按确认的 USD 金额入账，仅用户入口） */
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
     getManagerEnabled(projectId: string): Promise<boolean>

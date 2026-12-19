@@ -72,8 +72,10 @@ const api: AdeRendererApi = {
     recordCost: (input) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RECORD, input),
     listReservations: (projectId, filter) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATIONS_LIST, { projectId, filter }),
-    releaseReservation: (reservationId, reason) =>
-      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE, { reservationId, reason }),
+    releaseReservation: (reservationId, reason, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE, {
+        reservationId, reason, confirmNotCharged: options?.confirmNotCharged === true
+      }),
     settleReservation: (reservationId, amountUsd, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
     getManagerEnabled: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET, { projectId }),

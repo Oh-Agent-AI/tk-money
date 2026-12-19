@@ -12,6 +12,8 @@ import { compileKit } from '../workflow/compile'
 import {
   DuplicateItemIdError,
   EmptyItemIdError,
+  EmptyRunItemsError,
+  InvalidRunItemsError,
   confirmPlan,
   planRun,
   type ConfirmedPlan,
@@ -79,6 +81,26 @@ const startError = (
 }
 
 describe('WK04 · 空与重复的条目标识被明确拒绝，批次数量对得上', () => {
+  it('空清单在试算与启动两个入口都被拒绝：不占 requestId，不登记运行', async () => {
+    const fixture = createRunFixture()
+    const empty = trialError(fixture, [])
+    expect(empty).toBeInstanceOf(EmptyRunItemsError)
+    expect((empty as InvalidRunItemsError).code).toBe('EMPTY_ITEM_LIST')
+    // 不是数组（例如 IPC 传丢了）同样拒绝，而不是在后面某处抛出类型错误
+    expect(trialError(fixture, undefined as never)).toBeInstanceOf(EmptyRunItemsError)
+
+    // 启动入口：确认快照与空清单逐段相符（展开量为 0），planHash 核对本来能通过，清单仍然不能启动
+    const requestId = 'wk04-empty'
+    expect(startError(fixture, requestId, confirmedFor(fixture, [alpha, beta], []), [])).toBeInstanceOf(EmptyRunItemsError)
+    expect(fixture.mock.requests).toHaveLength(0)
+    expect(fixture.receiptStore.listIntents()).toHaveLength(0)
+    // requestId 没有被一次空启动占掉：同一个 requestId 带上真实清单可以正常启动
+    const { assoc } = startConfirmedRun(fixture, novelKitAt(), [alpha, beta], requestId)
+    expect(assoc.status).toBe('started')
+    await waitQuiet(fixture, assoc.runId)
+    expect(fixture.coordinator.status(assoc.runId).coverage.declared).toBe(2)
+  })
+
   it('试算入口：重复 itemId 抛出 DuplicateItemIdError，并列出重复的键与位置', () => {
     const fixture = createRunFixture()
     const outcome = compileKit(novelKitAt(), fixture.registry)
