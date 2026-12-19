@@ -24,6 +24,7 @@ import {
   summarizeCliFailure,
   type ConversationInterpreter
 } from '../bot/conversation'
+import { genericDocumentExecution } from '../../shared/execution'
 import { REPAIRING_FORMAT_TEXT as SHARED_REPAIRING_FORMAT_TEXT } from '../../shared/bot-turn-copy'
 import {
   buildConversationContext,
@@ -1039,6 +1040,70 @@ describe('working style enters the CLI planner prompt after the hard constraints
       const rulePreview = previewPlan(store, MOCK_SKILLS, projectId, '把解压玩具做成爆款')
       expect(rulePreview.items.length).toBeGreaterThan(0)
     } finally {
+      store.close()
+    }
+  })
+
+  it('REL-06：提案里需要原生会话的任务绑定了 resumable CLI（cli_zcode）时，规划器预检也触发它的适配器验证', async () => {
+    // 预检只在宿主策略为 when_verified 时进行
+    const previousPolicy = process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+    process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store, { withAccount: false })
+      store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
+      store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_zcode' })
+      const fake: typeof runStructuredCli = async (req) => ({
+        data: req.zodSchema.parse({
+          summary: 'fake 计划',
+          items: [
+            {
+              key: 'research_1',
+              title: '竞品拆解',
+              deliverable: '拆解报告',
+              description: '拆一条竞品',
+              taskType: 'research',
+              agentRole: 'research',
+              accountTrackId: null,
+              skuId: null,
+              skills: [],
+              estimatedCostUsd: 0,
+              requiresHumanConfirm: false,
+              humanConfirmNote: null,
+              dependsOnKey: null,
+              // 有界的工具预算：这份契约需要原生会话
+              execution: {
+                ...genericDocumentExecution(),
+                maxToolTurns: 4
+              }
+            }
+          ]
+        }),
+        rawOutput: '',
+        modelUsed: 'fake-model',
+        durationMs: 1
+      })
+      const verified: string[] = []
+      const sessions = {
+        sessionAdapterFingerprint: (runtimeId: string) =>
+          runtimeId === 'cli_zcode'
+            ? { runtime: 'cli_zcode', adapterVersion: 'cli-resume-session/v1', os: 'darwin', configDigest: 'digest-zcode' }
+            : null,
+        verifyAdapter: async (runtimeId: string) => {
+          verified.push(runtimeId)
+          throw new Error('探测由宿主替身接管：这里只关心它有没有被触发')
+        }
+      } as unknown as Parameters<typeof previewPlanWithRuntime>[7]
+
+      // 探测失败：预览被拒，原因如实说明缺的是宿主验证记录（失败即拒，不回退到别的执行路径）
+      await expect(
+        previewPlanWithRuntime(store, MOCK_SKILLS, projectId, '把解压玩具做成爆款', undefined, tempDir, fake, sessions)
+      ).rejects.toThrow(/RUNTIME_UNAVAILABLE.*cli_zcode 没有宿主已验证的 native_session 能力记录/)
+      // 只认常驻驱动的旧过滤会漏掉 cli_zcode：它的验证记录永远只能靠别处写入
+      expect(verified).toEqual(['cli_zcode'])
+    } finally {
+      if (previousPolicy === undefined) delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+      else process.env.ADE_NATIVE_SESSION_HOST_SELECTION = previousPolicy
       store.close()
     }
   })

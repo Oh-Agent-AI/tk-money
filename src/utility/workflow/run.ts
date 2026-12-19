@@ -21,6 +21,10 @@
  * 推进中的实例在每次派工、停靠、决定、重试和读状态之前读库同步，取消之后不再派发。
  * 一个运行只由登记它的实例推进，别的实例的推进类操作一律拒绝；库里已有、不在本实例内存里的
  * 运行只返回投影——投影读不到回执账本与图线程，相应的字段是「未知」而不是「没有」。
+ * 真实执行端口（05A）接进来之后：取消时协调器把取消信号交给端口，由端口停掉在途调用并给出
+ * REL-10 的停止处置；端口在调用发出之前拒绝（DelegationRefusedError）时，那笔意图当场结清——
+ * 外部什么都没发生，不留一笔幽灵式的待对账；调用发出之后的失败照旧保持待对账。
+ * 端口按协调器给的 operationKey 做费用预占，与这里的回执是同一笔逻辑操作。
  * 租约这一轮只登记不围栏。检查点与回执仍用内存实现，崩溃后恢复属下一轮：
  * 推进中的实例崩溃后，运行停在库里的投影上，在新实例里不能续跑。
  * 本文件是独立实验层：不接生产调度，不改任务执行器。
@@ -72,7 +76,8 @@ import {
   type Reconciler
 } from './receipts'
 import type { AuthorityGrant } from './authority'
-import type { AdeExecutionPort, AgentDelegationRequest } from './ade-execution-port'
+import { DelegationRefusedError } from './ade-execution-port'
+import type { AdeExecutionPort, AgentDelegationRequest, AgentDelegationUsage } from './ade-execution-port'
 import {
   buildKitGraph,
   type DecisionEnvelope,
@@ -338,6 +343,8 @@ interface RunRecord {
   readonly faults?: RunFaults
   /** 取消后置位：不再开始任何新的调用，在途调用照常写回执。 */
   cancelled: boolean
+  /** 取消信号：运行被取消时触发，交给执行端口去停在途调用（不认这个字段的端口不受影响）。 */
+  readonly abort: AbortController
   readonly itemStates: Map<string, ItemState>
 }
 
@@ -481,6 +488,7 @@ export class WorkflowRunCoordinator {
       reconciler: options.reconciler,
       faults: options.faults,
       cancelled: false,
+      abort: new AbortController(),
       itemStates: this.indexItems(items, runId)
     }
     // 登记走数据库（运行行、租约认领与全部条目行在一个事务里）；真有并发竞争时由唯一约束裁决
@@ -650,6 +658,8 @@ export class WorkflowRunCoordinator {
   private applyCancelIntent(run: RunRecord): void {
     if (run.cancelled) return
     run.cancelled = true
+    // 先发中断信号：执行端口据此停掉在途调用并落 REL-10 的停止处置（只发一次）
+    run.abort.abort()
     const parked = [...run.itemStates.values()].filter((item) => item.state === 'waiting_review')
     for (const item of parked) {
       item.state = 'cancelled'
@@ -1059,7 +1069,11 @@ export class WorkflowRunCoordinator {
     executorKey: string,
     requestDigest: string,
     operation: string,
-    call: () => Promise<{ readonly output: unknown; readonly executionRef?: string }>
+    call: () => Promise<{
+      readonly output: unknown
+      readonly executionRef?: string
+      readonly usage?: AgentDelegationUsage
+    }>
   ): Promise<ToolOutcome> {
     const key = operationKey({
       projectId: run.projectId,
@@ -1102,12 +1116,27 @@ export class WorkflowRunCoordinator {
     }
     this.receiptStore.recordIntent(intent)
     if (run.faults?.crashAfterIntent?.(key)) throw new SimulatedCrashError('crash_after_intent', key)
-    const result = await call()
+    let result: Awaited<ReturnType<typeof call>>
+    try {
+      result = await call()
+    } catch (error) {
+      // 执行端口明确声明「调用发出之前被拒」：外部什么都没发生，这笔意图当场有了结论，
+      // 不再占着费用风险。调用发出之后的失败不走这里——结果未知，意图保持待对账
+      if (error instanceof DelegationRefusedError) {
+        this.receiptStore.resolveIntent(key, {
+          note: `调用发出之前被拒 [${error.code}]：${error.message}`,
+          resolvedAt: Date.now()
+        })
+      }
+      throw error
+    }
     this.receiptStore.recordReceipt({
       operationKey: key,
       output: result.output,
       ...(result.executionRef ? { executionRef: result.executionRef } : {}),
-      costUnknown: true,
+      // 端口如实带出费用可知性；不带用量信息的端口（模拟端口、计量工具）保持未知
+      costUnknown: result.usage ? result.usage.costStatus !== 'known' : true,
+      ...(result.usage ? { usage: result.usage } : {}),
       recordedAt: Date.now()
     })
     if (run.faults?.crashAfterReceipt?.(key)) throw new SimulatedCrashError('crash_after_receipt', key)
@@ -1127,6 +1156,26 @@ export class WorkflowRunCoordinator {
       if (!allowed.allowed) throw allowed.denial
     }
     this.assertNotCancelled(run)
+    // 同一步骤、同一份请求内容是同一笔逻辑操作：重试复用同一个键，只有请求内容变了才是新的委派
+    const requestDigest = requestDigestOf({
+      stepId: step.id,
+      goal: step.goal,
+      requires: step.requires ?? [],
+      runtime: step.runtime ?? null,
+      skills: step.skills ?? [],
+      budget: step.budget ?? null,
+      timeoutMs: step.timeoutMs ?? null,
+      acceptance: step.acceptance ?? [],
+      revision: run.revision,
+      input
+    })
+    // 与下面 runMetered 里的回执是同一个键：端口按它做费用预占与对账，回执与预占可以互查
+    const key = operationKey({
+      projectId: run.projectId,
+      operation: `delegate:${step.id}`,
+      target: `${run.runId}/${item.itemId}/${step.id}`,
+      requestDigest
+    })
     const request: AgentDelegationRequest = {
       projectId: run.projectId,
       taskId: run.taskId,
@@ -1142,24 +1191,17 @@ export class WorkflowRunCoordinator {
       outputs: step.outputs,
       budget: step.budget,
       timeoutMs: step.timeoutMs,
-      revision: run.revision
-    }
-    // 同一步骤、同一份请求内容是同一笔逻辑操作：重试复用同一个键，只有请求内容变了才是新的委派
-    const requestDigest = requestDigestOf({
-      stepId: step.id,
-      goal: step.goal,
-      requires: step.requires ?? [],
-      runtime: step.runtime ?? null,
-      skills: step.skills ?? [],
-      budget: step.budget ?? null,
-      timeoutMs: step.timeoutMs ?? null,
-      acceptance: step.acceptance ?? [],
       revision: run.revision,
-      input
-    })
+      operationKey: key,
+      signal: run.abort.signal
+    }
     return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, async () => {
       const result = await this.options.port.executeAgent(request)
-      return { output: result.output, ...(result.executionRef ? { executionRef: result.executionRef } : {}) }
+      return {
+        output: result.output,
+        ...(result.executionRef ? { executionRef: result.executionRef } : {}),
+        ...(result.usage ? { usage: result.usage } : {})
+      }
     })
   }
 }

@@ -57,7 +57,6 @@ import type {
 } from '../workflow/ade-execution-port'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
 import { digestOf } from '../workflow/canonical'
-import { operationKey, requestDigestOf } from '../workflow/receipts'
 
 /** 端口在护栏预占表里的工具名（委派不是工具，但与工具共用预占与对账账本）。 */
 export const WORKFLOW_DELEGATION_TOOL_NAME = 'workflow_agent_delegation'
@@ -151,7 +150,15 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       throw refuse('CANCELLED_BEFORE_DISPATCH', '委派在调用发出之前已被取消，没有发生任何调用')
     }
     const { runtimeId, decision } = this.selectRuntime(request)
-    const opKey = this.resolveOperationKey(request)
+    // 操作键由协调器生成并随请求传入：端口按它做费用预占与对账，与协调器的回执是同一笔逻辑操作。
+    // 不在端口里再推导一遍——两处各算一次，迟早漂移
+    const opKey = request.operationKey?.trim()
+    if (!opKey) {
+      throw refuse(
+        'OPERATION_KEY_REQUIRED',
+        '委派请求没有带操作键（operationKey）：没有它就无法把费用预占、凭证与图内回执对上，委派未发出'
+      )
+    }
     const run = this.store.createAgentRun({
       taskId: task.id,
       projectId: task.projectId,
@@ -727,28 +734,6 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   }
 
   // ==================== 其余装配 ====================
-
-  /** operationKey：协调器生成的优先；否则按协调器同一规则推导，保证重试幂等。 */
-  private resolveOperationKey(request: AgentDelegationRequest): string {
-    if (request.operationKey) return request.operationKey
-    return operationKey({
-      projectId: request.projectId,
-      operation: `delegate:${request.nodeId}`,
-      target: `${request.workflowRunId}/${request.itemId}/${request.nodeId}`,
-      requestDigest: requestDigestOf({
-        stepId: request.nodeId,
-        goal: request.goal,
-        requires: [...request.requires],
-        runtime: request.runtime ?? null,
-        skills: [...request.skills],
-        budget: request.budget ?? null,
-        timeoutMs: request.timeoutMs ?? null,
-        acceptance: [...request.acceptance],
-        revision: request.revision,
-        input: request.inputs
-      })
-    })
-  }
 
   private inputVersionOf(request: AgentDelegationRequest): string {
     return digestOf({

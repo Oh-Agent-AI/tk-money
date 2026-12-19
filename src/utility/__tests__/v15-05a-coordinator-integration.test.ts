@@ -1,10 +1,9 @@
 /**
- * V1.5-05A：真实委派端口注入 WorkflowRunCoordinator 的端到端回归。
+ * V1.5-05A：真实委派端口注入 WorkflowRunCoordinator 的端到端回归（合并 05B 之后）。
  *
- * 用 createRunFixture 的装配思路：03 夹具的模拟执行器注册表 + 真实端口（经真实
- * AgentSessionService、假驱动）+ 真实归属 Task。协调器把 agent 步骤经端口委派一次，
- * 验证产物交接、回执执行引用与拒绝场景下的 intent_only 账本缺口（run.ts 的账本处理
- * 由主控在合并时接上，这里只确认观察到了缺口）。
+ * 03 夹具的模拟执行器注册表 + 真实端口（经真实 AgentSessionService、假驱动）+ 真实归属 Task
+ * + 宿主数据库里的运行关联（05B）。协调器把 agent 步骤经端口委派：验证产物交接、回执执行引用、
+ * 协调器交给端口的键 / 归属 Task / 取消信号、端口调用前拒绝时意图当场结清、取消信号到达端口。
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,17 +12,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import { AgentSessionService } from '../agent-session/service'
-import type { AgentDriverEvent } from '../agent-session/driver-events'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
-import type {
-  AgentPromptOptions,
-  AgentPromptResult,
-  AgentSessionHandle
-} from '../agent-session/session-handle'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { AdeStore } from '../db/store'
 import { WorkflowAgentDelegationPort } from '../executor/workflow-agent-delegation'
+import type { AdeExecutionPort, AgentDelegationRequest } from '../workflow/ade-execution-port'
 import { AuthorityGrant } from '../workflow/authority'
 import { WorkflowRunCoordinator } from '../workflow/run'
 import { ReceiptStore } from '../workflow/receipts'
@@ -38,13 +33,28 @@ afterEach(() => {
   }
 })
 
+async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const start = Date.now()
+  while (!condition()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor：条件在超时前未满足')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+type FakeReply = (text: string, options: AgentPromptOptions) => AgentPromptResult | Promise<AgentPromptResult>
+
+const defaultReply: FakeReply = () => ({ stopReason: 'end_turn', text: '{"report":"端到端摘要"}' })
+
 class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   readonly supportsTurnCancel = true
   readonly promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
   private closed = false
 
-  constructor(readonly driverOptions: SessionDriverOptions) {}
+  constructor(
+    readonly driverOptions: SessionDriverOptions,
+    private readonly reply: FakeReply
+  ) {}
 
   get sessionId(): string {
     return `native-e2e-${FakeDriver.sequence++}`
@@ -62,7 +72,7 @@ class FakeDriver implements AgentSessionHandle {
 
   async prompt(text: string, options: AgentPromptOptions = {}): Promise<AgentPromptResult> {
     this.promptCalls.push({ text, options })
-    return { stopReason: 'end_turn', text: '{"report":"端到端摘要"}' }
+    return await this.reply(text, options)
   }
 
   close(): void {
@@ -83,7 +93,7 @@ interface Fixture {
   readonly dispose: () => void
 }
 
-function setup(): Fixture {
+function setup(reply: FakeReply = defaultReply): Fixture {
   const dir = mkdtempSync(join(tmpdir(), 'tk-05a-e2e-'))
   tempDirs.push(dir)
   const store = new AdeStore(':memory:')
@@ -91,7 +101,7 @@ function setup(): Fixture {
   const service = new AgentSessionService(store, {
     dataDir: dir,
     createSession: (driverOptions) => {
-      const driver = new FakeDriver(driverOptions)
+      const driver = new FakeDriver(driverOptions, reply)
       drivers.push(driver)
       return driver
     }
@@ -129,8 +139,18 @@ function seedVerified(fx: Fixture, runtimeId: string): void {
   })
 }
 
+function confirmFreeCodex(fx: Fixture): void {
+  confirmCostAuthorization(fx.store, {
+    projectId: fx.projectId,
+    billingMode: 'free',
+    allowedRuntimeIds: ['cli_codex'],
+    extraSpendCapUsd: 0
+  })
+  seedVerified(fx, 'cli_codex')
+}
+
 /** 只含一个 agent 步骤的最小 Kit：能力是端口唯一支撑的 agent_session_execution。 */
-function delegationKit(runtime: string | undefined): WorkflowKit {
+function delegationKit(): WorkflowKit {
   return {
     id: 'delegation-e2e',
     version: '0.1.0',
@@ -142,7 +162,7 @@ function delegationKit(runtime: string | undefined): WorkflowKit {
         in: {},
         goal: '读输入并返回一句只读摘要',
         requires: ['agent_session_execution'],
-        ...(runtime ? { runtime } : {}),
+        runtime: 'cli_codex',
         out: { report: 'string' }
       }
     ],
@@ -151,52 +171,31 @@ function delegationKit(runtime: string | undefined): WorkflowKit {
   } as WorkflowKit
 }
 
-
-/** tasks 表对自身有外键（parent_task_id）：改名前临时关闭连接级外键检查，仅用于装配夹具。 */
-function renameTaskId(store: AdeStore, from: string, to: string): void {
-  store.db.exec('PRAGMA foreign_keys = OFF')
-  try {
-    store.db.prepare('UPDATE tasks SET id = ? WHERE id = ?').run(to, from)
-  } finally {
-    store.db.exec('PRAGMA foreign_keys = ON')
-  }
+interface Assembled {
+  readonly coordinator: WorkflowRunCoordinator
+  readonly start: (requestId: string) => ReturnType<WorkflowRunCoordinator['startRun']>
 }
 
-describe('V1.5-05A · 真实端口注入 WorkflowRunCoordinator（端到端）', () => {
-  it('一个 agent 节点经真实端口执行完成：产物、回执执行引用与运行行都可追溯', async () => {
-    const fx = setup()
-    try {
-      confirmCostAuthorization(fx.store, {
-        projectId: fx.projectId,
-        billingMode: 'free',
-        allowedRuntimeIds: ['cli_codex'],
-        extraSpendCapUsd: 0
-      })
-      seedVerified(fx, 'cli_codex')
-      const requestId = 'req-e2e-1'
-      // 协调器当前把归属 Task 定为「<项目>:task:<requestId>」占位（run.ts，主控合并时接真实 Task）。
-      // 端到端验证把真实 Task 的 id 改成该占位值：端口收到的就是协调器原样传来的 taskId。
-      const placeholder = `${fx.projectId}:task:${requestId}`
-      renameTaskId(fx.store, fx.taskId, placeholder)
-      const taskId = placeholder
-
-      const registry = createFixtureRegistry({}).registry
-      const kit = delegationKit('cli_codex')
-      const items = [{ itemId: 'only', input: {} }]
-      const { confirmed } = planAndConfirm(registry, kit, items)
-      const grant = new AuthorityGrant(fx.projectId, {
-        executors: ['shot.plan@1.0.0'],
-        capabilities: ['agent_session_execution']
-      })
-      const coordinator = new WorkflowRunCoordinator({
-        registry,
-        grant,
-        port: fx.port,
-        receiptStore: fx.receiptStore
-      })
-      const assoc = coordinator.startRun({
+/** 用给定的端口装配协调器：运行关联落宿主库（05B 起 store 必填），归属 Task 传真实的那个。 */
+function assemble(fx: Fixture, port: AdeExecutionPort = fx.port): Assembled {
+  const registry = createFixtureRegistry({}).registry
+  const kit = delegationKit()
+  const items = [{ itemId: 'only', input: {} }]
+  const { confirmed } = planAndConfirm(registry, kit, items)
+  const coordinator = new WorkflowRunCoordinator({
+    registry,
+    grant: new AuthorityGrant(fx.projectId, { executors: ['shot.plan@1.0.0'], capabilities: ['agent_session_execution'] }),
+    port,
+    store: fx.store,
+    receiptStore: fx.receiptStore
+  })
+  return {
+    coordinator,
+    start: (requestId) =>
+      coordinator.startRun({
         projectId: fx.projectId,
         requestId,
+        taskId: fx.taskId,
         kit,
         confirmed,
         items,
@@ -204,85 +203,197 @@ describe('V1.5-05A · 真实端口注入 WorkflowRunCoordinator（端到端）',
         budget: RUN_DEFAULTS.budget,
         goal: RUN_DEFAULTS.goal
       })
-      expect(assoc.taskId).toBe(taskId)
+  }
+}
+
+describe('V1.5-05 · 真实端口注入 WorkflowRunCoordinator（端到端）', () => {
+  it('一个 agent 节点经真实端口执行完成：键、归属 Task 与取消信号都来自协调器，产物与回执可追溯', async () => {
+    const fx = setup()
+    try {
+      confirmFreeCodex(fx)
+      // 端口在 startRun 返回之后的微任务里才被调用：用一个记录请求的包装端口，
+      // 拿到协调器真正交给端口的请求
+      const seen: AgentDelegationRequest[] = []
+      const recording: AdeExecutionPort = {
+        executeAgent: (request) => {
+          seen.push(request)
+          return fx.port.executeAgent(request)
+        }
+      }
+      const { coordinator, start } = assemble(fx, recording)
+      const assoc = start('req-e2e-1')
+      expect(assoc.taskId).toBe(fx.taskId)
       await coordinator.waitUntilQuiescent(assoc.runId)
 
       const status = coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('succeeded')
       expect(status.items[0]!.state).toBe('completed')
       expect(status.items[0]!.outputs).toEqual({ answer: '端到端摘要' })
-      // 回执引用 → operationKey → 回执里保存执行引用（agent run id）
+      // 回执引用 → operationKey → 回执里保存执行引用（agent run id）与端口带出的费用可知性
       const receiptKey = status.items[0]!.receiptRefs?.['delegate']
-      expect(receiptKey).toBeTruthy()
       const receipt = fx.receiptStore.lookup(receiptKey!)
       expect(receipt.status).toBe('recorded')
       expect(receipt.status === 'recorded' ? receipt.receipt.executionRef : undefined).toBeTruthy()
-      const executionRef = receipt.status === 'recorded' ? receipt.receipt.executionRef! : ''
-      const run = fx.store.getAgentRun(executionRef)
+      expect(receipt.status === 'recorded' ? receipt.receipt.costUnknown : undefined).toBe(true)
+      const run = fx.store.getAgentRun(
+        receipt.status === 'recorded' ? receipt.receipt.executionRef! : ''
+      )
       expect(run?.status).toBe('succeeded')
       expect(run?.runtimeId).toBe('cli_codex')
-      expect(run?.taskId).toBe(taskId)
+      expect(run?.taskId).toBe(fx.taskId)
+      // 协调器交给端口的键就是回执的键：端口的费用预占与这里的回执是同一笔逻辑操作，可以互查
+      expect(seen).toHaveLength(1)
+      expect(seen[0]!.taskId).toBe(fx.taskId)
+      expect(seen[0]!.operationKey).toBe(receiptKey)
+      expect(seen[0]!.signal).toBeInstanceOf(AbortSignal)
+      expect(seen[0]!.signal?.aborted).toBe(false)
+      // 运行关联落在宿主库，归属的就是这个真实 Task
+      expect(fx.store.getWorkflowRun(assoc.runId)?.taskId).toBe(fx.taskId)
       expect(fx.drivers).toHaveLength(1)
-      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
       expect(fx.drivers[0]!.promptCalls[0]!.text).toContain('读输入并返回一句只读摘要')
     } finally {
       fx.dispose()
     }
   })
 
-  it('拒绝场景：端口调用前拒绝后，协调器留下一笔 intent_only（已知集成缺口，run.ts 由主控接手）', async () => {
+  it('端口在调用发出之前拒绝：条目失败并带上拒绝码，那笔意图当场结清，不留待对账', async () => {
     const fx = setup()
     try {
-      confirmCostAuthorization(fx.store, {
-        projectId: fx.projectId,
-        billingMode: 'free',
-        allowedRuntimeIds: ['cli_codex'],
-        extraSpendCapUsd: 0
-      })
-      seedVerified(fx, 'cli_codex')
-      const requestId = 'req-e2e-2'
-      const placeholder = `${fx.projectId}:task:${requestId}`
-      renameTaskId(fx.store, fx.taskId, placeholder)
-
-      const registry = createFixtureRegistry({}).registry
-      const kit = delegationKit('cli_codex')
-      const items = [{ itemId: 'only', input: {} }]
-      const { confirmed } = planAndConfirm(registry, kit, items)
-      const grant = new AuthorityGrant(fx.projectId, {
-        executors: ['shot.plan@1.0.0'],
-        capabilities: ['agent_session_execution']
-      })
-      const coordinator = new WorkflowRunCoordinator({
-        registry,
-        grant,
-        port: fx.port,
-        receiptStore: fx.receiptStore
-      })
-      // 运行启动之后撤销费用授权：端口在真正调用前拒绝
-      const assoc = coordinator.startRun({
-        projectId: fx.projectId,
-        requestId,
-        kit,
-        confirmed,
-        items,
-        modelConfig: RUN_DEFAULTS.modelConfig,
-        budget: RUN_DEFAULTS.budget,
-        goal: RUN_DEFAULTS.goal
-      })
+      confirmFreeCodex(fx)
+      const { coordinator, start } = assemble(fx)
+      const assoc = start('req-e2e-2')
       // startRun 返回后、图的微任务真正调用端口之前同步撤销授权：端口在调用发出之前拒绝
       revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
       await coordinator.waitUntilQuiescent(assoc.runId)
 
       const status = coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('failed')
       expect(status.items[0]!.state).toBe('failed')
-      expect(status.items[0]!.error).toContain('COST_AUTHORIZATION_REVOKED')
-      // 已知集成缺口：意图已落、回执没有回——留下一笔 intent_only，宿主（run.ts）需在对账路径处理
+      expect(status.items[0]!.error).toContain('[COST_AUTHORIZATION_REVOKED]')
+      // 外部什么都没发生：这笔意图有了结论，不再占着费用风险
       const intents = fx.receiptStore.listIntents().filter((intent) => intent.runId === assoc.runId)
-      expect(intents.length).toBe(1)
-      expect(fx.receiptStore.lookup(intents[0]!.operationKey).status).toBe('intent_only')
-      expect(status.items[0]!.unresolvedCalls).toEqual([intents[0]!.operationKey])
+      expect(intents).toHaveLength(1)
+      expect(fx.receiptStore.lookup(intents[0]!.operationKey).status).toBe('not_executed')
+      expect(status.items[0]!.unresolvedCalls).toEqual([])
       // 端口侧没有开会话、没有留运行
       expect(fx.drivers).toHaveLength(0)
-      expect(fx.store.listAgentRuns(placeholder)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('调用前被拒的委派在授权恢复后可以重试：同一笔逻辑操作，结清过的意图重新登记', async () => {
+    const fx = setup()
+    try {
+      confirmFreeCodex(fx)
+      const { coordinator, start } = assemble(fx)
+      const assoc = start('req-e2e-4')
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await coordinator.waitUntilQuiescent(assoc.runId)
+      expect(coordinator.status(assoc.runId).batchStatus).toBe('failed')
+
+      // 授权恢复后人工重试：未执行只说明可以重发，重发沿用同一个键
+      confirmFreeCodex(fx)
+      coordinator.retryItem(assoc.runId, 'only')
+      await coordinator.waitUntilQuiescent(assoc.runId)
+      const status = coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('succeeded')
+      expect(status.items[0]!.state).toBe('completed')
+      expect(fx.receiptStore.lookup(status.items[0]!.receiptRefs!['delegate']!).status).toBe('recorded')
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.store.listAgentRuns(fx.taskId)).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('取消信号经协调器到达真实端口：在途委派被停，意图保持待对账，没有新的委派', async () => {
+    // 用对象持有释放函数：闭包里的赋值不参与 TS 的控制流收窄
+    const release: { fn: (() => void) | null } = { fn: null }
+    const fx = setup(
+      () =>
+        new Promise<AgentPromptResult>((resolve) => {
+          // 假驱动不响应取消信号：模拟停止无法确认结算的在途回合
+          release.fn = () => resolve({ stopReason: 'end_turn', text: '{"report":"迟到的回执"}' })
+        })
+    )
+    try {
+      confirmFreeCodex(fx)
+      const { coordinator, start } = assemble(fx)
+      const assoc = start('req-e2e-3')
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+      expect(coordinator.status(assoc.runId).batchStatus).toBe('running')
+
+      coordinator.cancelRun(assoc.runId)
+      // 取消信号到了端口：端口去取 REL-10 的停止处置，在途回合未结算 → 停止阻断落在委派运行上
+      const until = Date.now() + 5_000
+      while (!fx.store.listAgentRuns(fx.taskId)[0]?.stopBlockedReason && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      expect(fx.store.listAgentRuns(fx.taskId)[0]?.stopBlockedReason).toBeTruthy()
+      // 调用还在途：批次是 cancelling，不是 cancelled
+      expect(coordinator.status(assoc.runId).batchStatus).toBe('cancelling')
+
+      release.fn?.()
+      await coordinator.waitUntilQuiescent(assoc.runId)
+      const status = coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('cancelled')
+      expect(status.items[0]!.state).toBe('cancelled')
+      // 调用已经发出、没有正常收尾：意图保持待对账，费用风险不被掩盖
+      expect(status.items[0]!.unresolvedCalls).toHaveLength(1)
+      expect(fx.receiptStore.lookup(status.items[0]!.unresolvedCalls![0]!).status).toBe('intent_only')
+      // 整个生命周期只有这一笔委派；运行行没有被虚报为成功
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]?.status).not.toBe('succeeded')
+    } finally {
+      release.fn?.()
+      fx.dispose()
+    }
+  })
+
+  it('端口带出的费用可知性写进回执：未知保持未知，已知如实记录', async () => {
+    const fx = setup()
+    try {
+      // 不经真实端口的模拟端口：只核对协调器怎样把 usage 写进回执
+      const known: AdeExecutionPort = {
+        executeAgent: () => ({
+          executionRef: 'delegated-known',
+          output: { report: '已知费用' },
+          usage: { costStatus: 'known', costUsd: 0.02, model: 'fake-model' }
+        })
+      }
+      const { coordinator, start } = assemble(fx, known)
+      const assoc = start('req-e2e-5')
+      await coordinator.waitUntilQuiescent(assoc.runId)
+      const knownKey = coordinator.status(assoc.runId).items[0]!.receiptRefs!['delegate']!
+      const knownReceipt = fx.receiptStore.lookup(knownKey)
+      expect(knownReceipt.status).toBe('recorded')
+      expect(knownReceipt.status === 'recorded' ? knownReceipt.receipt.costUnknown : undefined).toBe(false)
+      expect(knownReceipt.status === 'recorded' ? knownReceipt.receipt.usage : undefined).toEqual({
+        costStatus: 'known',
+        costUsd: 0.02,
+        model: 'fake-model'
+      })
+      // 未知的用量不记成 0：costStatus 仍是 unknown，costUsd 是 null
+      const unknown: AdeExecutionPort = {
+        executeAgent: () => ({
+          executionRef: 'delegated-unknown',
+          output: { report: '未知费用' },
+          usage: { costStatus: 'unknown', costUsd: null }
+        })
+      }
+      const second = assemble(fx, unknown)
+      const assoc2 = second.start('req-e2e-6')
+      await second.coordinator.waitUntilQuiescent(assoc2.runId)
+      const unknownKey = second.coordinator.status(assoc2.runId).items[0]!.receiptRefs!['delegate']!
+      const unknownReceipt = fx.receiptStore.lookup(unknownKey)
+      expect(unknownReceipt.status === 'recorded' ? unknownReceipt.receipt.costUnknown : undefined).toBe(true)
+      expect(unknownReceipt.status === 'recorded' ? unknownReceipt.receipt.usage : undefined).toEqual({
+        costStatus: 'unknown',
+        costUsd: null
+      })
     } finally {
       fx.dispose()
     }

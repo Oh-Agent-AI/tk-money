@@ -180,6 +180,8 @@ function delegationRequest(
     inputs: { topic: 'demo' },
     outputs: { report: 'string' },
     revision: 1,
+    // 协调器生成并传入的操作键；这里按节点给一个稳定的键，重试同一节点时仍然是同一个键
+    operationKey: `test-op:${(overrides.nodeId ?? 'step-1') as string}`,
     ...overrides
   }
 }
@@ -972,6 +974,27 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
       expect(receipts[0]!.costSource).toBe('subscription')
       expect(receipts[0]!.amountUsd).toBeNull()
       void pending
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('委派请求没有带操作键：调用前拒绝，不建运行、不开会话', async () => {
+    const fx = setup()
+    try {
+      confirmFreeAuth(fx, ['cli_codex'])
+      seedVerified(fx, 'cli_codex')
+      let caught: unknown = null
+      try {
+        await fx.port.executeAgent({ ...delegationRequest(fx, { runtime: 'cli_codex' }), operationKey: '  ' })
+      } catch (error) {
+        caught = error
+      }
+      // 端口不再自己推导操作键：没有键，费用预占 / 凭证与图内回执就对不上
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('OPERATION_KEY_REQUIRED')
+      expect(fx.drivers).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)).toHaveLength(0)
     } finally {
       fx.dispose()
     }
