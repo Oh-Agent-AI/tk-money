@@ -238,3 +238,44 @@ pnpm test
 ~~~
 
 变异检查共 7 项（WF-09 三项、WF-10 两项、WF-11、WF-12），六项有对应用例失败；做法是临时改源码、跑、`git checkout` 还原后核对与提交逐字节一致。
+
+## 9. 第六轮复审修正 WF-13 / WF-14 / WF-15（主控，2026-12-19，`fix/v1.5-05-review-wf13-15`）
+
+复审对象 `1106dc7`：§8 的两条通过；新报两条 P0，并指出 WF-01 / 07 / 09 / 10 / 13 / 14 都出在同一个间隙上，建议把派发前的检查收拢。三条都落在同一个位置：`openForRun` 返回之后、`sessions.send` 之前。
+
+### 9.1 WF-13 归属 Task 已取消，仍然发送 Agent 请求
+
+- **问题**：`requireDispatchableTask` 只在进入端口时查一次。握手期间 Task 被取消，端口不知道——§8.2 的 `beforeSend` 是协调器的回调，只看运行取消和能力授权。实测（审核方与我各自复现）：Task 是 `cancelled`，提示词发了 1 次，预占 `reserved`，Workflow 显示成功。
+- **改成**：`requireDispatchableTask` 拆出 `inspectDispatchableTask`（返回「能承载」或拒绝码与原因），派发前再查一次。拒绝码沿用 Task 自己的：`TASK_NOT_FOUND` / `TASK_PROJECT_MISMATCH` / `TASK_NOT_DISPATCHABLE` / `STOP_BLOCK_UNRESOLVED`，消息前注明是会话打开之后才不通过的。
+- **用例**（端口层 3 条）：握手期间取消 → `TASK_NOT_DISPATCHABLE`、提示词没发、驱动已关、预占释放、没有凭证、运行 `failed`；Task 还在取消状态时重试在打开会话之前就被拒；重新打开后同一个操作键重试，先预占再发，只发一次。进入待验收（general 任务）与等待人工（研究任务进不了待验收，用 `needs_you`）→ 同样拒绝。新增未核实的停止阻断 → `STOP_BLOCK_UNRESOLVED`。协调器 + 真实端口 1 条：条目以 `[TASK_NOT_DISPATCHABLE]` 失败、`unresolvedCalls` 为空、批次 `failed`，重新打开后重试完成只发一次。
+- **没有做的**：Task 取消不传递给关联的 Workflow Run。端口只是不再发出新的 Agent 请求；工具步骤不看归属 Task，照常执行。复审建议在 Project Loop 接入时保证传递，已记进集成证据 §9。
+
+### 9.2 WF-14 预占已经释放，Agent 仍继续执行
+
+- **问题**：§8.1 的第二次闸门只重算授权，从不重读那笔预占。握手期间预占被人工释放：它已经不在已占用里，`recheckCostGate` 还按 `first.reserveUsd` 再减一次；授权没变，闸门放行，提示词照发。回执到了之后 WF-08 的保护把预占回到 `expired`——但这次调用本来就不该发出。实测：Task `todo`、预占已释放、提示词 1 次、Workflow 成功、回执后预占 `expired`。
+- **改成**：新增 `heldForDispatch`。按量付费的预占必须原样在手里：存在、仍是 `reserved`、属于本项目和本次执行（项目、操作键、供应商、金额、运行、Task 逐项比对）、没过有效期、没绑定凭证；任一不满足就是 `COST_RESERVATION_LOST`，消息列出全部对不上的地方。`recheckCostGate` 改成只扣传进来的 `heldUsd`——也就是刚确认仍然有效的那一笔。审核流程图里费用决策排在预占前面，这里把预占放在前面：预占先失效时报的是具体原因，而不是闸门的「有待对账」；两种顺序的结果差别只有拒绝码。
+- **顺带处理的一处**：过期的预占按「明确未扣费」释放。`releaseUnboundReservation` 的调用点都停在提示词发出之前，供应商没有被调用。之前过期的那笔释放不了（`releaseReservation` 对过期的预占要求明确确认），留在 `expired`：护栏不允许同一操作键重新预占，整个项目的按量付费调用也会被「待对账」挡住。现在带上 `confirmNotCharged`，审计记录里留下 `previousStatus: 'expired'`、`confirmedNotCharged: true`。
+- **用例**（端口层 3 条）：被人工释放 → `COST_RESERVATION_LOST`、提示词没发、预占停在 `released` 且没有凭证，重试重新预占只发一次；过期 → 同样拒绝，预占释放而不是挂着待对账，重试可以重走；字段对不上 → 项目 / 操作键 / 供应商 / 金额 / 运行 / Task 逐个换掉，各自拒绝。协调器 + 真实端口 1 条：条目以 `[COST_RESERVATION_LOST]` 失败、意图了结、不产生凭证，重试重新预占只发一次。
+- **走不到的一种情形**：「在途预占被绑上迟到凭证」。账本不允许给运行中的运行登记凭证（`请在执行结束后登记运行成本`），握手期间这笔预占的运行正是 `running`。`receiptId` 的核对照审核的表保留，没有单独的用例。
+
+### 9.3 WF-15 派发前检查收拢到一处
+
+- **改成**：`validateBeforeDispatch`——运行取消 → 归属 Task → 调用方的 `beforeSend` → Runtime 的验证记录仍然新鲜 → 预占 → 费用决策。任何一项不通过都是调用前拒绝，`executeAgent` 里的清理只有一个地方（去掉中断监听、释放没用的预占、落运行终态、关会话）。判据全部复用已有的，没有新增任何 Manager。运行取消的复查保持在最前面：它的处置不同（运行落 `cancelled`，不是 `failed`）。
+- **顺带补上的一处**：「Runtime 仍可用」。验证记录之前只在选 Runtime 时查（`checkRuntimeCandidate`），握手期间过了有效期或指纹变了没人管。现在两处共用 `verificationProblem`。
+- **变异检查时发现的缺口**：「会话打开之后取消信号才到」这道检查在收拢之前就有，一直没有用例——协调器层靠 `beforeSend` 里的取消核对兜住了，端口自己那道没人测。去掉它之后 53 条全过。补了一条：取消信号在握手期间到达 → `CANCELLED_BEFORE_DISPATCH`、提示词没发、运行落 `cancelled`、预占释放；去掉这道检查后，这条用例看到的是提示词发了出去再被打断（`stopReason=cancelled`）。
+
+### 9.4 实际运行的命令
+
+环境同 §2，在 `e2be364` 上。
+
+~~~sh
+pnpm run typecheck
+# 通过（node + web，0 错误）
+pnpm vitest run src/utility/__tests__/v15-05a-delegation-port.test.ts src/utility/__tests__/v15-05a-coordinator-integration.test.ts src/utility/__tests__/v15-05b-run-records.test.ts src/utility/__tests__/v15-05c-at38-acceptance.test.ts src/utility/__tests__/v15-05c-at09-cancel-timing.test.ts src/utility/__tests__/v15-05c-bot-workflow-tools.test.ts src/utility/__tests__/v15-05c-host-registry.test.ts src/utility/__tests__/db-migration-v40.test.ts src/utility/__tests__/v15-04-cancel.test.ts src/utility/__tests__/bot-tools.test.ts src/utility/__tests__/board-and-lifecycle.test.ts src/utility/__tests__/rel-10-stop-task-gates.test.ts src/utility/__tests__/v15-02-delivery-check.test.ts src/utility/__tests__/hc-04-delivery-contract.test.ts src/utility/__tests__/core-06-actual-costs.test.ts src/utility/__tests__/cost-authorization.test.ts
+# Test Files 16 passed (16); Tests 185 passed (185)，53.88 s
+#   ← v15-05a-delegation-port 由 29 条增至 38 条，v15-05a-coordinator-integration 由 7 条增至 9 条
+pnpm test
+# 2 既有失败 / 1987 通过 / 3 跳过，360.33 s，明细记在集成分支的证据文档 §6
+~~~
+
+变异检查 7 项（不再核对归属 Task、不再核对预占、不再核对验证记录、不再查取消、过期预占不按未扣费释放、不调用 `beforeSend`、不比费用决策），每一项都有对应用例失败；明细在集成分支的证据文档 §4.4。做法是临时改源码、跑、从字节副本还原后比对哈希——这一轮不再用 `git checkout` 还原：我在调试一条用例时用它还原过一次，把同一文件里没提交的用例改动一起撤掉了，重写了一遍。
