@@ -18,6 +18,7 @@ import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './st
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
+import { workflowBatchStatus, type WorkflowBatchStatus } from './workflow-runs'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 
@@ -350,6 +351,58 @@ function rejectTransition(
   throw new Error(reason)
 }
 
+// ==================== V1.5-05C AT38：承载 Workflow 运行的 Task 的签收对照 ====================
+
+/** succeeded 之外的批次状态各有一句具体的不可签收原因（05 规格 §7.1 的词表）。 */
+function workflowRunBlockingText(batchStatus: WorkflowBatchStatus): string {
+  switch (batchStatus) {
+    case 'running':
+      return '还有条目在推进'
+    case 'paused':
+      return '有条目停在审批等待决定'
+    case 'cancelling':
+      return '取消已请求但还有在途调用，尚未停止'
+    case 'cancelled':
+      return '运行已取消（批次保留成功项与费用）'
+    case 'partial':
+      return '部分成功：接受部分交付须重新明确范围和余项，保留原目标及审批记录'
+    case 'failed':
+      return '全部失败'
+    case 'needs_review':
+      return '有条目缺必需产物，等人工处理'
+    case 'succeeded':
+      return ''
+  }
+}
+
+/**
+ * AT38（05 规格「本轮验收」）：承载 Workflow 运行的 Task，直接完成与人工验收两条签收入口
+ * 都要先核对该 Task 名下的运行（范围 = 按 workflow_runs.task_id 关联的那些运行）处于可签收
+ * 的批次状态——只有 succeeded 才生成候选交付；partial / paused / running / cancelling /
+ * cancelled 不可整批签收（§7.1「任务签收」）。版本与必需产物按库里的投影核对：拒绝理由
+ * 带修订号；批次覆盖（冻结清单、落库条目数、已完成数）对得上才说明条目没有被无声丢掉，
+ * 全部条目 completed 才说明必需产物在停靠结算时都齐了（缺产物会停在 needs_review）。
+ * 普通任务没有关联运行：返回 null，两条入口的行为与改动前完全一致（无回归）。
+ */
+export function workflowAcceptanceRejectionReason(store: AdeStore, task: Task): string | null {
+  const runs = store.listWorkflowRuns({ taskId: task.id })
+  for (const run of runs) {
+    const items = store.listWorkflowItems(run.id)
+    const batchStatus = workflowBatchStatus(
+      run.cancelRequestedAt !== null,
+      items.map((item) => item.state)
+    )
+    if (batchStatus !== 'succeeded') {
+      return `无法签收：Workflow 运行 ${run.id}（修订 r${run.revision}）的批次状态是 ${batchStatus}（${workflowRunBlockingText(batchStatus)}）；只有批次状态 succeeded 的运行才生成候选交付，不能整批签收`
+    }
+    const completed = items.filter((item) => item.state === 'completed').length
+    if (run.items.length !== items.length || completed !== run.items.length) {
+      return `无法签收：Workflow 运行 ${run.id}（修订 r${run.revision}）的批次覆盖对不上：冻结清单 ${run.items.length} 条，落库 ${items.length} 条，已完成 ${completed} 条；有条目被丢掉或未完成，不能整批签收`
+    }
+  }
+  return null
+}
+
 // ==================== Task State Machine ====================
 
 export function transitionTask(store: AdeStore, input: TransitionTaskInput): Task {
@@ -458,6 +511,13 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
+    // V1.5-05C AT38：承载 Workflow 运行的 Task，直接完成这条入口同样核对其运行的批次状态、
+    // 修订与批次覆盖；普通任务没有关联运行，这里直接放行
+    const workflowReason = workflowAcceptanceRejectionReason(store, existing)
+    if (workflowReason) {
+      rejectTransition(store, existing, toStatus, actor, workflowReason)
+    }
+
     // V1.5-02 AT43：检查失败（如检查失败后拖到完成）不能直接完成，任何任务类型一律拒绝；
     // 旧审批不能绕过返工新候选的检查结果——签收的必须是当前绑定且通过检查的候选版本。
     const doneCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
@@ -707,6 +767,13 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
     if (Number(pubCountRow.cnt) === 0) {
       throw new Error('发布任务必须通过发布审批并在平台发布后登记发布记录，不能通过内容验收直接完成')
     }
+  }
+
+  // V1.5-05C AT38：人工验收这条入口同样核对承载的 Workflow 运行处于可签收的批次状态
+  //（succeeded 才生成候选交付）；拒绝理由具体到运行的修订号与批次状态，并记审计
+  const workflowReason = workflowAcceptanceRejectionReason(store, existing)
+  if (workflowReason) {
+    blockReview(store, existing, actor, workflowReason)
   }
 
   let acceptedAssets: Asset[] = []
