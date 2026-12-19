@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DshSessionManager } from '../agent-session/session-manager'
+import { DEFAULT_SESSION_IDLE_TIMEOUT_MS, DshSessionManager } from '../agent-session/session-manager'
 import type { DshAcpSession } from '../runtime/dsh-acp-client'
 
 interface StubSession {
@@ -127,5 +127,10 @@ describe('DshSessionManager', () => {
     await sleep(200)
     expect(busySession.closed).toBe(true)
     expect(manager.list()).toHaveLength(0)
+  })
+
+  it('keeps a resident session for 30 minutes by default (2026-12-19)', () => {
+    // 时限本身在测试里等不到，只钉住默认值；放宽依据见 DEFAULT_SESSION_IDLE_TIMEOUT_MS 的注释
+    expect(DEFAULT_SESSION_IDLE_TIMEOUT_MS).toBe(30 * 60_000)
   })
 })
