@@ -316,7 +316,9 @@ function reviewTaskToItem(
             taskId: task.id,
             decision: 'approve',
             feedback: feedback?.trim() || undefined,
-            actor: 'user'
+            actor: 'user',
+            // V1.5-02 AT43：审批绑定候选版本——带上列表项显示的候选，返工换了候选时宿主拒绝旧审批签收新产物
+            candidateArtifactId: task.targetArtifactId
           })
       },
       {

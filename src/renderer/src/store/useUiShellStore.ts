@@ -35,6 +35,8 @@ interface PersistedShellPrefs {
   rightPanelWidth: number
   /** 六阶段看板投影（V1.5-01）：默认关闭，关闭后回退四列 */
   boardStages: boolean
+  /** 扩展卡片协作行（V1.5-02）：默认关闭，关闭后卡片保持原有行布局 */
+  boardCollaboration: boolean
 }
 
 export function clampLeftSidebarWidth(width: number): number {
@@ -60,7 +62,8 @@ function readPersistedPrefs(): PersistedShellPrefs {
     leftSidebarOpen: true,
     leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
     rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH,
-    boardStages: false
+    boardStages: false,
+    boardCollaboration: false
   }
   if (typeof window === 'undefined' || !window.localStorage) {
     return defaults
@@ -81,7 +84,8 @@ function readPersistedPrefs(): PersistedShellPrefs {
         typeof parsed.rightPanelWidth === 'number'
           ? clampRightPanelWidth(parsed.rightPanelWidth)
           : RIGHT_PANEL_DEFAULT_WIDTH,
-      boardStages: parsed.boardStages === true
+      boardStages: parsed.boardStages === true,
+      boardCollaboration: parsed.boardCollaboration === true
     }
   } catch {
     return defaults
@@ -115,6 +119,7 @@ export interface UiShellState {
   assetLibraryProjectFilter: string
   projectBoardTab: ProjectBoardTab
   boardStages: boolean
+  boardCollaboration: boolean
 
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
@@ -139,6 +144,7 @@ export interface UiShellState {
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
   setBoardStages: (enabled: boolean) => void
+  setBoardCollaboration: (enabled: boolean) => void
   resetForTests: () => void
 }
 
@@ -153,7 +159,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       leftSidebarOpen: overrides?.leftSidebarOpen ?? s.leftSidebarOpen,
       leftSidebarWidth: overrides?.leftSidebarWidth ?? s.leftSidebarWidth,
       rightPanelWidth: overrides?.rightPanelWidth ?? s.rightPanelWidth,
-      boardStages: overrides?.boardStages ?? s.boardStages
+      boardStages: overrides?.boardStages ?? s.boardStages,
+      boardCollaboration: overrides?.boardCollaboration ?? s.boardCollaboration
     })
   }
 
@@ -174,6 +181,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     assetLibraryProjectFilter: 'all',
     projectBoardTab: 'board',
     boardStages: initialPrefs.boardStages,
+    boardCollaboration: initialPrefs.boardCollaboration,
 
     setTheme: (theme) => {
       applyDocumentTheme(theme)
@@ -280,6 +288,11 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       persistCurrent({ boardStages: enabled })
     },
 
+    setBoardCollaboration: (enabled) => {
+      set({ boardCollaboration: enabled })
+      persistCurrent({ boardCollaboration: enabled })
+    },
+
     resetForTests: () => {
       applyDocumentTheme('dark')
       set({
@@ -298,7 +311,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
         projectBoardTab: 'board',
-        boardStages: false
+        boardStages: false,
+        boardCollaboration: false
       })
     }
   }

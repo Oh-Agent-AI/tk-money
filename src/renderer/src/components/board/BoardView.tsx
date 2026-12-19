@@ -14,6 +14,8 @@ import { BoardCard } from './BoardCard'
 import { BoardColumnShell } from './BoardColumnShell'
 import { StageFocusBar } from './StageFocusBar'
 import { buildStageBoardModel, type FocusCategory } from './board-stages'
+import { collaborationCardLine } from './board-collaboration'
+import { useCollaborationSummaries } from './useCollaborationSummaries'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -22,9 +24,13 @@ export function BoardView() {
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)
   const assets = useAdeStore((s) => s.assets)
+  const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
   const setCenterView = useAdeStore((s) => s.setCenterView)
   const boardStages = useUiShellStore((s) => s.boardStages)
   const setBoardStages = useUiShellStore((s) => s.setBoardStages)
+  // V1.5-02：扩展卡片协作行，独立开关默认关闭，与 boardStages 并列
+  const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
+  const setBoardCollaboration = useUiShellStore((s) => s.setBoardCollaboration)
 
   const [filterAccountId, setFilterAccountId] = useState('all')
   const [filterAssignee, setFilterAssignee] = useState('all')
@@ -43,6 +49,9 @@ export function BoardView() {
       tasks.filter((t) => matchesBoardFilters(t, filterAccountId, filterAssignee)),
     [tasks, filterAccountId, filterAssignee]
   )
+
+  // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
+  const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
 
   // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
   const stageModel = useMemo(
@@ -111,6 +120,15 @@ export function BoardView() {
           skuCode={task.skuId ? skuCodeById.get(task.skuId) ?? null : null}
           stageNote={projection?.note ?? null}
           attention={projection?.attention ?? false}
+          collaboration={
+            boardCollaboration
+              ? collaborationCardLine(
+                  task,
+                  taskRunsByTaskId[task.id],
+                  taskCollaborationByTaskId[task.id]
+                )
+              : null
+          }
         />
       )
     })
@@ -190,6 +208,16 @@ export function BoardView() {
             className="accent-primary cursor-pointer"
           />
           <span>六阶段看板</span>
+        </label>
+
+        <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover transition-colors">
+          <input
+            type="checkbox"
+            checked={boardCollaboration}
+            onChange={(e) => setBoardCollaboration(e.target.checked)}
+            className="accent-primary cursor-pointer"
+          />
+          <span>协作卡片</span>
         </label>
 
         {stageModel && (

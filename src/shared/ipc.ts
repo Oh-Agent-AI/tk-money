@@ -99,6 +99,7 @@ import type {
   ManagerSettingsView
 } from './manager-contracts'
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
+import type { TaskCollaborationSummaryView } from './task-collaboration-view-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
   WorkOrderAcceptanceView,
@@ -178,6 +179,7 @@ export const IPC_CHANNELS = {
   TASKS_RECONCILE_STOP: 'ade:tasks:reconcileStop',
   TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
   TASKS_LIST_RUNS: 'ade:tasks:listRuns',
+  TASKS_COLLABORATION_SUMMARY: 'ade:tasks:collaborationSummary',
   BROWSER_PAGE_LEASE_CLAIM: 'ade:browser:pageLeaseClaim',
   BROWSER_PAGE_LEASE_ASSERT: 'ade:browser:pageLeaseAssert',
   BROWSER_PAGE_LEASE_RELEASE: 'ade:browser:pageLeaseRelease',
@@ -412,6 +414,11 @@ export interface AdeRendererApi {
     reconcileStop(taskId: string, reason: string): Promise<Task>
     getRunLog(runId: string): Promise<{ runId: string; log: string; logPath: string | null }>
     listRuns(taskId: string): Promise<AgentRun[]>
+    /**
+     * V1.5-02：任务协作只读摘要（主责人 / 实际 Runtime / 活跃协作者数与授权范围内证据）。
+     * 宿主按任务读取 scope、run 与任务内消息并过滤授权，渲染层不自行拼接 Worker 数据。
+     */
+    collaborationSummary(taskId: string): Promise<TaskCollaborationSummaryView>
   }
   executor: {
     capabilities(): Promise<ExecutorCapability[]>
