@@ -11,7 +11,7 @@ import {
   deliveryRejectionReason,
   jianyingDraftDeliveryRejectionReason
 } from '../acceptance/content-acceptance'
-import { checkAssetReadability, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { checkAssetReadability, isPathReadable, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -238,6 +238,53 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
   return assets
 }
 
+// ==================== V1.5-02 候选版本检查与审批绑定门禁 ====================
+
+/**
+ * 当前候选版本的产物集合（与看板投影 selectCandidateAssets 同口径）：
+ * 绑定 targetArtifactId 时取该产物所在同一次执行的产物清单（多输出交付看整体），
+ * 历史任务没有绑定或绑定不属于本任务时回退任务关联产物。检查只看当前候选，
+ * 返工后旧报告与旧版本只存历史，不再阻断新候选。
+ */
+function currentCandidateAssets(store: AdeStore, task: Task): Asset[] {
+  const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  const taskOwned = linked.filter((asset) => asset.taskId === task.id)
+  const target = task.targetArtifactId
+    ? taskOwned.find((asset) => asset.id === task.targetArtifactId)
+    : null
+  if (!target) return taskOwned
+  if (!target.runId) return [target]
+  const run = store.getAgentRun(target.runId)
+  if (run && run.taskId === task.id) {
+    const runAssets = taskOwned.filter((asset) => run.artifactIds.includes(asset.id))
+    if (runAssets.length > 0) return runAssets
+  }
+  return [target]
+}
+
+/**
+ * 检查失败的候选：与看板投影 candidateCheckState 同口径（missing_source / unplayable）。
+ * missing_source 按「检查失败未决」处理时要重看当前文件：源文件已修复可读的不再算失败，
+ * 否则修复后无法重新提交验收；unplayable 是探测结论，只能靠返工产出新版本解除。
+ */
+function failedCheckCandidates(assets: Asset[]): Asset[] {
+  return assets.filter((asset) => {
+    if (asset.verificationStatus === 'unplayable') return true
+    if (asset.verificationStatus === 'missing_source') return !isPathReadable(asset.filePath)
+    return false
+  })
+}
+
+function failedCheckRejectionReason(assets: Asset[]): string | null {
+  if (assets.length === 0) return null
+  const failed = failedCheckCandidates(assets)
+  if (failed.length === 0) return null
+  const detail = failed
+    .map((asset) => `${asset.id}（${asset.verificationStatus}）`)
+    .join('、')
+  return `检查未通过：当前候选产物 ${detail} 未通过检查，不能提交验收或直接完成任务；请返工产出通过检查的新版本`
+}
+
 function rejectTransition(
   store: AdeStore,
   task: Task,
@@ -317,6 +364,15 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     }
   }
 
+  // V1.5-02 AT43：检查失败的候选版本不能提交验收（对全部任务类型生效）；
+  // pending_verification 是检查排队中，沿用现有规则允许提交，由验收路径继续核验。
+  if (toStatus === 'review') {
+    const checkReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
+    if (checkReason) {
+      rejectTransition(store, existing, toStatus, actor, checkReason)
+    }
+  }
+
   // Guard: entering 'review' for content/research requires at least one existing, readable artifact
   if (toStatus === 'review' && (existing.taskType === 'content' || existing.taskType === 'research')) {
     const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
@@ -359,6 +415,13 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
+    // V1.5-02 AT43：检查失败（如检查失败后拖到完成）不能直接完成，任何任务类型一律拒绝；
+    // 旧审批不能绕过返工新候选的检查结果——签收的必须是当前绑定且通过检查的候选版本。
+    const doneCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
+    if (doneCheckReason) {
+      rejectTransition(store, existing, toStatus, actor, doneCheckReason)
+    }
+
     if (requiresHumanArtifactReview(store, existing)) {
       rejectTransition(store, existing, toStatus, actor, '交付产物须通过人工验收才能完成任务')
     }
@@ -564,6 +627,10 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         .run(feedback, now, existing.id)
 
       const updated = store.getTask(existing.id)!
+      // V1.5-02：退回时记录被退回的候选版本，旧报告只存历史；返工后的新候选须重新走检查与验收
+      const rejectedCandidate = existing.targetArtifactId
+        ? store.getAsset(existing.targetArtifactId)
+        : null
       store.recordActivity({
         projectId: updated.projectId,
         accountTrackId: updated.accountTrackId,
@@ -574,7 +641,12 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         decision: 'blocked',
         reason: `验收退回，任务回到待开始以便重新执行：${feedback}`,
         before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
-        after: { status: updated.status, reviewFeedback: updated.reviewFeedback }
+        after: {
+          status: updated.status,
+          reviewFeedback: updated.reviewFeedback,
+          rejectedArtifactId: existing.targetArtifactId,
+          rejectedArtifactVersionNo: rejectedCandidate?.versionNo ?? null
+        }
       })
 
       // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。
@@ -595,6 +667,22 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   }
 
   let acceptedAssets: Asset[] = []
+  // V1.5-02 AT43：人工签收同样只放行通过检查的当前候选。返工产生的新候选检查未通过时，
+  // 旧审批（提交验收时对旧候选的允许）不能签收它，必须先返工到通过检查。
+  const approveCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
+  if (approveCheckReason) {
+    store.recordActivity({
+      projectId: existing.projectId,
+      accountTrackId: existing.accountTrackId,
+      taskId: existing.id,
+      actor,
+      action: 'task.review_blocked',
+      eventType: 'review_blocked',
+      decision: 'blocked',
+      reason: approveCheckReason
+    })
+    throw new Error(approveCheckReason)
+  }
   if (requiresHumanArtifactReview(store, existing) && actor !== 'user') {
     throw new Error('交付产物只允许用户确认验收')
   }
