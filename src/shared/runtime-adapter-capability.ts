@@ -175,19 +175,21 @@ function verifiedCodexWorkspaceAdapterRecord(
 }
 
 /**
- * Baseline records for the existing host-tools-only Codex path. They preserve
- * the already-documented allowlist capability, but now record the adapter
- * contract version, OS and isolation config summary so a future version or
- * config change is a visible mismatch instead of silently inheriting trust.
+ * Verified records for the existing host-tools-only Codex path, one per platform
+ * on which the real isolation probe has actually passed. They preserve the
+ * already-documented allowlist capability, but now record the adapter contract
+ * version, OS and isolation config summary so a future version or config change
+ * is a visible mismatch instead of silently inheriting trust.
  *
  * The per-run Codex isolation probe in cli-runner.ts still runs before every
  * workspace execution; these records are the planning/admission gate.
  *
- * REL-06 platform coverage: the isolation comes from the same platform-neutral
- * argv plus that live probe (cli-runner.ts has no OS branches), so one record
- * per supported desktop OS carries the identical fingerprint. Any other OS —
- * and any observation whose OS has no record — still fails closed with
- * os_mismatch; a version or config change fails closed on every OS.
+ * REL-06: a platform is listed only after that probe was run on it, and the
+ * record's evidence says where and with which CLI. The isolation argv has no OS
+ * branches (cli-runner.ts), but that is a reason to expect the result to carry
+ * over, not a measurement. An OS with no record here — linux has not been
+ * measured — fails closed with os_mismatch even when its live probe passes; a
+ * version or config change fails closed on every OS.
  */
 export const VERIFIED_CODEX_WORKSPACE_ADAPTERS: RuntimeAdapterRegistry = Object.freeze([
   verifiedCodexWorkspaceAdapterRecord(
@@ -198,12 +200,7 @@ export const VERIFIED_CODEX_WORKSPACE_ADAPTERS: RuntimeAdapterRegistry = Object.
   verifiedCodexWorkspaceAdapterRecord(
     'darwin',
     '2026-12-19T07:07:45.000Z',
-    'measured on darwin 2026-12-19: real probeCodexWorkspaceAdapter run with codex-cli 0.178.0 returned ok=true tools=[]; same platform-neutral isolation argv and live per-run probe as win32; configDigest is the host-computed sha256 of those isolation args'
-  ),
-  verifiedCodexWorkspaceAdapterRecord(
-    'linux',
-    '2026-12-19T07:07:45.000Z',
-    'same platform-neutral isolation argv and live per-run probe as win32/darwin; not yet measured on a Linux host in this repo — the live probe still gates every workspace execution and fails closed; configDigest is the host-computed sha256 of those isolation args'
+    'measured on darwin 24.6.0 2026-12-19: real probeCodexWorkspaceAdapter run with codex-cli 0.178.0 returned ok=true tools=[] (run twice, independently); configDigest is the host-computed sha256 of those isolation args'
   )
 ])
 
@@ -529,12 +526,14 @@ export function resolveRuntimeAdapterCapability(
     )
   }
   if (records.length > 1) {
-    // REL-06 platform coverage: one verified record per supported OS means the
-    // legacy no-fingerprint lookup is ambiguous only in the os dimension. Keep
-    // the existing admission exactly when every record shares the same version,
-    // config digest, result and capability signature (os being the only
-    // difference); any other shape stays a conflict. The wired path with an
-    // observed fingerprint is unaffected: it still requires one exact record.
+    // REL-06: the registry now holds one verified record per measured OS. This
+    // legacy lookup receives no fingerprint and never checked os, so records
+    // that differ only in os are as unambiguous as the single record they
+    // replace: keep admitting exactly when every record is verified and shares
+    // the same version, config digest and capability signature. Any other shape
+    // stays a conflict. Callers that pass an observed fingerprint or host
+    // observations are unaffected — they still need one exact record for the
+    // observed os, and an os with no record fails above with os_mismatch.
     const identicalButOs = new Set(records.map((record) => JSON.stringify([
       record.adapterVersion,
       record.configDigest,

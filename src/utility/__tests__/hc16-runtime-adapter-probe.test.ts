@@ -126,6 +126,21 @@ function capability(store: AdeStore) {
   return workspaceRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex'))
 }
 
+/** 本机平台在注册表里有没有 verified 记录：有 → 放行；没有 → 即使探测通过也保持 os_mismatch。 */
+const HOST_PLATFORM_REGISTERED = VERIFIED_CODEX_WORKSPACE_ADAPTERS.some(
+  (record) => record.os === process.platform && record.result === 'verified'
+)
+
+/**
+ * REL-06：机制用例（通过的探测 → 观测 → 放行）不该取决于跑测试的机器登记了没有。
+ * 本机平台有 verified 记录就用真实指纹；没有（例如尚未实测的 linux）就把模拟宿主钉在
+ * 主验收平台的记录上，机制照样完整走通。准入跟着注册表走的断言另见
+ * 「本机平台的准入跟着注册表走」和规划器集成那条用例。
+ */
+const SIMULATED_HOST_OS =
+  VERIFIED_CODEX_WORKSPACE_ADAPTERS.find((record) => record.os === process.platform)?.os ??
+  VERIFIED_CODEX_WORKSPACE_ADAPTER.os
+
 describe('HC-16 host adapter probe facts', () => {
   it('derives adapterVersion/os/configDigest from host constants, platform and the actual isolation argv', () => {
     expect(CODEX_WORKSPACE_ADAPTER_VERSION).toBe(VERIFIED_CODEX_WORKSPACE_ADAPTER.adapterVersion)
@@ -142,8 +157,6 @@ describe('HC-16 host adapter probe facts', () => {
       cliPath: null
     })
     expect(facts.osRelease.length).toBeGreaterThan(0)
-    // REL-06 平台覆盖：宿主真实平台必须有对应的 verified 记录；没有记录的 OS 观测仍会 os_mismatch 关闭
-    expect(VERIFIED_CODEX_WORKSPACE_ADAPTERS.map((record) => record.os)).toContain(facts.os)
   })
 
   it('collects CLI version/path as host provenance from the resolved executable after the prompt-input probe passes', async () => {
@@ -187,6 +200,7 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       const verifiedAt = new Date('2026-12-17T02:00:00.000Z')
       const verification = await verifyAndRecordCodexWorkspaceAdapter(store, {
         probe: async () => ({ ok: true, tools: [], reason: null }),
+        hostFacts: { os: SIMULATED_HOST_OS },
         now: () => verifiedAt
       })
       expect(verification.ok).toBe(true)
@@ -199,8 +213,9 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       expect(observations[0]).toMatchObject({
         runtime: VERIFIED_CODEX_WORKSPACE_ADAPTER.runtime,
         adapterVersion: VERIFIED_CODEX_WORKSPACE_ADAPTER.adapterVersion,
-        // 观测的 os 来自宿主真实平台（deriveCodexWorkspaceAdapterHostFacts），不是固定值
-        os: process.platform,
+        // 观测的 os 取自宿主事实（deriveCodexWorkspaceAdapterHostFacts），不是固定值；
+        // 已登记的平台就是 process.platform，见 SIMULATED_HOST_OS
+        os: SIMULATED_HOST_OS,
         configDigest: VERIFIED_CODEX_WORKSPACE_ADAPTER.configDigest,
         verifiedAt: verifiedAt.toISOString(),
         result: 'verified',
@@ -310,12 +325,14 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
         scope: { accountIds: null, skuIds: null }
       }
       const success = async () => ({ ok: true, tools: [], reason: null })
-      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success })
+      // 探测通过的几次都把模拟宿主钉在已登记的指纹上，只让被测的维度（版本、配置）变化
+      const measured = { os: SIMULATED_HOST_OS }
+      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success, hostFacts: measured })
       const first = listRuntimeAdapterObservations(store, 'cli_codex')[0]!
       expect(capability(store).status).toBe('verified')
 
       const upgraded = await verifyAndRecordCodexWorkspaceAdapter(store, {
-        probe: success, hostFacts: { adapterVersion: 'codex-host-tools-allowlist/v2' }
+        probe: success, hostFacts: { ...measured, adapterVersion: 'codex-host-tools-allowlist/v2' }
       })
       expect(upgraded.result).toBe('verified')
       const afterUpgrade = listRuntimeAdapterObservations(store, 'cli_codex')
@@ -326,10 +343,10 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       expect(validatePlanItem(ctx, workspaceDraft()).issues.map((issue) => issue.code))
         .toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
 
-      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success })
+      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success, hostFacts: measured })
       expect(capability(store).status).toBe('verified')
       const configChanged = await verifyAndRecordCodexWorkspaceAdapter(store, {
-        probe: success, hostFacts: { configDigest: 'sha256:changed-config' }
+        probe: success, hostFacts: { ...measured, configDigest: 'sha256:changed-config' }
       })
       expect(configChanged.result).toBe('verified')
       const afterConfig = listRuntimeAdapterObservations(store, 'cli_codex')
@@ -337,7 +354,7 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       expect(afterConfig[0]!.configDigest).toBe('sha256:changed-config')
       expect(capability(store).status).toBe('config_mismatch')
 
-      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success })
+      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success, hostFacts: measured })
       recordRuntimeAdapterObservation(store, verifiedCodexObservationInput({
         configDigest: 'sha256:stale-conflict'
       }))
@@ -346,7 +363,7 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       expect(validatePlanItem(ctx, workspaceDraft()).issues.map((issue) => issue.code))
         .toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
 
-      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success })
+      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: success, hostFacts: measured })
       const afterReprobe = listRuntimeAdapterObservations(store, 'cli_codex')
       expect(afterReprobe).toHaveLength(1)
       expect(afterReprobe[0]!.result).toBe('verified')
@@ -366,7 +383,10 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       const project = store.createProject({ name: 'HC-16 重启', category: '软件' })
       projectId = project.id
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
-      await verifyAndRecordCodexWorkspaceAdapter(store, { probe: async () => ({ ok: true, tools: [], reason: null }) })
+      await verifyAndRecordCodexWorkspaceAdapter(store, {
+        probe: async () => ({ ok: true, tools: [], reason: null }),
+        hostFacts: { os: SIMULATED_HOST_OS }
+      })
       observationId = listRuntimeAdapterObservations(store, 'cli_codex')[0]!.id ?? ''
     } finally {
       store.close()
@@ -389,28 +409,54 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       reopened.close()
     }
   })
+
+  it('本机平台的准入跟着注册表走：登记过的平台放行，没登记的平台即使探测通过也保持 os_mismatch', async () => {
+    const { store, project } = setup()
+    try {
+      // 不钉宿主事实：观测的 os 就是本机真实平台
+      const verification = await verifyAndRecordCodexWorkspaceAdapter(store, {
+        probe: async () => ({ ok: true, tools: [], reason: null })
+      })
+      // 探测通过只说明本次隔离生效，与平台是否登记无关
+      expect(verification).toMatchObject({ ok: true, result: 'verified' })
+      expect(verification.observation.os).toBe(process.platform)
+      expect(capability(store)).toMatchObject(HOST_PLATFORM_REGISTERED
+        ? { supportsWorkspace: true, nativeToolIsolation: 'allowlist', status: 'verified' }
+        : { supportsWorkspace: false, status: 'os_mismatch' })
+      const workspaceIssues = validatePlanItem(
+        { store, projectId: project.id, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
+        workspaceDraft()
+      ).issues.filter((issue) => issue.code === PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
+      expect(workspaceIssues).toHaveLength(HOST_PLATFORM_REGISTERED ? 0 : 1)
+    } finally {
+      store.close()
+    }
+  })
 })
 
 describe('HC-16 planner probe integration', () => {
-  it('runs the injected probe before validation, records the observation, and admits the workspace preview', async () => {
+  it('runs the injected probe before validation, records the observation, and admits the workspace preview only on a registered platform', async () => {
     const { store, project } = setup()
     const dataDir = makeTempDir()
     try {
       const prompts: string[] = []
       let probes = 0
+      // 规划器内部按真实宿主事实落观测，没有接缝：第一次都提交 workspace 提案；本机平台没有
+      // verified 记录时它过不了校验，第二次按修复提示退回 inference。结论跟着注册表走
       const runner = async (req: StructuredCliRequest<unknown>) => {
         prompts.push(req.prompt)
-        return respond(req, workspaceProposal())
+        return respond(req, prompts.length > 1 ? inferenceProposal() : workspaceProposal())
       }
       const preview = await previewPlanWithRuntime(
         store, [], project.id, '写一份受控工作区交付', undefined, dataDir,
         runner as never, undefined,
         async () => { probes += 1; return { ok: true, tools: [], reason: null } }
       )
+      // 探测先于校验执行并落库，与本机平台是否登记无关
       expect(probes).toBe(1)
-      expect(preview.items[0]!.execution?.runtimeMode).toBe('workspace')
+      expect(preview.items[0]!.execution?.runtimeMode).toBe(HOST_PLATFORM_REGISTERED ? 'workspace' : undefined)
       expect(listRuntimeAdapterObservations(store, 'cli_codex')).toHaveLength(1)
-      expect(capability(store).status).toBe('verified')
+      expect(capability(store).status).toBe(HOST_PLATFORM_REGISTERED ? 'verified' : 'os_mismatch')
       expect(prompts[0]).toContain('Runtime 观测说明')
       expect(prompts[0]).toContain('observation_missing')
 
@@ -419,7 +465,7 @@ describe('HC-16 planner probe integration', () => {
         store, [], project.id, '再写一份受控工作区交付', undefined, dataDir,
         (async (req: StructuredCliRequest<unknown>) => {
           secondPrompt = req.prompt
-          return respond(req, workspaceProposal())
+          return respond(req, HOST_PLATFORM_REGISTERED ? workspaceProposal() : inferenceProposal())
         }) as never
       )
       const runtimeLine = secondPrompt.split('\n')
@@ -427,7 +473,10 @@ describe('HC-16 planner probe integration', () => {
       const runtimeStates = JSON.parse(runtimeLine.slice('当前角色生效的 Runtime：'.length)) as Array<{
         workspace: { supportsWorkspace: boolean; status: string }
       }>
-      expect(runtimeStates[0]!.workspace).toMatchObject({ supportsWorkspace: true, status: 'verified' })
+      // 提示里的 Runtime 状态取自已落库的观测，结论与注册表一致
+      expect(runtimeStates[0]!.workspace).toMatchObject(HOST_PLATFORM_REGISTERED
+        ? { supportsWorkspace: true, status: 'verified' }
+        : { supportsWorkspace: false, status: 'os_mismatch' })
     } finally {
       store.close()
     }

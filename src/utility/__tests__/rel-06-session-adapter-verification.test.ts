@@ -21,6 +21,7 @@ import {
 } from '../../shared/execution'
 import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
 import type { RuntimeProviderId } from '../../shared/execution-contract'
+import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-capability'
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
@@ -72,6 +73,15 @@ function usePolicy(selection: 'off' | 'when_verified'): void {
   else process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
   delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
 }
+
+/**
+ * REL-06：两条通道并存的用例验证的是记录之间互不冲掉，不该取决于跑测试的机器登记了没有。
+ * 本机平台有 verified 的 workspace 记录就用真实指纹；没有（例如尚未实测的 linux）就把模拟
+ * 宿主钉在主验收平台的记录上。准入跟着注册表走的断言在 hc16-runtime-adapter-probe.test.ts。
+ */
+const WORKSPACE_HOST_OS =
+  VERIFIED_CODEX_WORKSPACE_ADAPTERS.find((record) => record.os === process.platform)?.os ??
+  VERIFIED_CODEX_WORKSPACE_ADAPTERS[0]!.os
 
 function confirmedClose(): AgentStopResult {
   return {
@@ -463,7 +473,10 @@ describe('同一 Runtime 上的 workspace 适配器与会话适配器分属两�
   it('cli_codex：两类验证记录并存，各走各的准入，重跑任一方都不会冲掉另一方', async () => {
     usePolicy('when_verified')
     const { store, service } = setup({ runtimeId: 'cli_codex' })
-    const workspaceProbe = { probeOutcome: { ok: true, tools: [], reason: null } }
+    const workspaceProbe = {
+      probeOutcome: { ok: true, tools: [], reason: null },
+      hostFacts: { os: WORKSPACE_HOST_OS }
+    }
 
     // 先只有 Codex workspace 探测记录：workspace 通道可用，会话通道仍是 observation_missing
     expect((await verifyAndRecordCodexWorkspaceAdapter(store, workspaceProbe)).ok).toBe(true)
