@@ -478,6 +478,7 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 - Antigravity 的 ACP 握手和一个回合（12-13）。
 - Codex 0.175.0 接受线程配置里的 MCP 服务，`thread/resume` 换令牌后续接用的是新令牌，`mcpServerStatus/list` 不发提示词就能读到工具清单（12-19，隔离的 `CODEX_HOME`，假的 MCP 服务）。经产品自己的驱动在真实配置上：宿主服务就绪，读到 6 个任务级工具，会话日志里没有令牌。
 - Antigravity 1.5.30 接受带宿主 `mcpServers` 的 `session/new`；经产品自己的驱动，握手、启动、关闭、进程退出都通过（12-19，不发提示词）。它的选项 id 是 `model`、`thought_level`、`mode`。
+- 读 Codex 0.175.0 的协议导出（12-19，没有运行）：线程的审批策略只有 `untrusted`、`on-request`、`never` 三档，细项里和 MCP 有关的那一项是「MCP 服务向用户要输入」，不是工具调用；按工具设审批模式的只有 Apps 的工具。产品开的线程固定 `approvalPolicy: never` 加只读沙箱。所以 Codex 调宿主工具预计不会弹它自己的审批。
 
 读代码核对、没有运行的：
 
@@ -486,7 +487,7 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 没测过的：
 
 - 模型在真实回合里会不会调用宿主工具，调了之后回合怎么收尾（DSH、mcode、Codex、Antigravity 都没测）。
-- Agent 调用宿主 MCP 工具时，会不会触发它自己的审批请求（Codex、Antigravity、DSH、mcode）。会的话现在由 CEO 逐次批准。
+- Agent 调用宿主 MCP 工具时，会不会触发它自己的审批请求：DSH、mcode、Antigravity 没测（Codex 按协议导出预计不会，见上）。会的话现在由 CEO 逐次批准。
 - Antigravity 经 ACP 有没有思考文字。
 - Gemini 的 ACP（本机没登录）。
 - Claude 的 ACP 适配器在 Windows 上能不能跑，能不能带宿主工具；Claude Agent SDK 在本机的版本和行为。
