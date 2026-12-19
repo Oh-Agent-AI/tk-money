@@ -48,6 +48,8 @@ interface RegisterOptions {
   readonly itemIds?: readonly string[]
   readonly revision?: number
   readonly parentRunId?: string | null
+  /** 登记时间；不给就用当前时间。WF-11 用它把几次运行摆进同一毫秒。 */
+  readonly createdAt?: string
 }
 
 /** 按给定的条目清单登记一行运行（含条目行），返回 runId；状态随后用投影函数摆。 */
@@ -60,6 +62,7 @@ function registerRun(
   const runId = `${projectId}:at38-kit:${options.requestId}`
   const registered = registerWorkflowRun(store, {
     id: runId,
+    now: options.createdAt,
     projectId,
     taskId: options.taskId,
     requestId: options.requestId,
@@ -415,6 +418,93 @@ describe('V1.5-05C AT38 · Workflow 任务的批次状态门禁', () => {
       expect(() => store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' })).toThrow(
         new RegExp(`运行 ${second}（修订 r2）的批次状态是 failed（全部失败）`)
       )
+    } finally {
+      store.close()
+    }
+  })
+})
+
+/**
+ * 复审修正 WF-11：「最近的一次运行」靠登记时间排序，同一毫秒登记的两次运行只差一个时间戳的精度。
+ * 运行标识由请求标识拼出来，字典序与登记顺序没有关系——先登记的以 z 开头、后登记的以 a 开头时，
+ * 按标识排序会把早的那次当成最近的。用例把两次运行摆进同一毫秒，两条签收入口都必须以登记在后的那次为准。
+ */
+describe('V1.5-05C AT38 · 复审修正 WF-11（同一毫秒登记的运行按登记顺序取最近的一次）', () => {
+  const SAME_INSTANT = '2026-12-19T12:00:00.000Z'
+
+  it('直接完成：先成功、后失败不能签收；先失败、后成功可以签收——都看登记在后的那次', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+
+      const earlierWins = store.createTask({ projectId, title: '同毫秒：先成功、后失败', agentRole: 'coordinator' })
+      const succeededFirst = registerRun(store, projectId, {
+        requestId: 'z-early-succeeded', taskId: earlierWins.id, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, succeededFirst, ['completed'])
+      const failedLater = registerRun(store, projectId, {
+        requestId: 'a-late-failed', taskId: earlierWins.id, revision: 2, parentRunId: succeededFirst, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, failedLater, ['failed'])
+      expect(() => store.transitionTask({ taskId: earlierWins.id, toStatus: 'done', actor: 'user' })).toThrow(
+        new RegExp(`运行 ${failedLater}（修订 r2）的批次状态是 failed（全部失败）`)
+      )
+      expect(store.getTask(earlierWins.id)!.status).toBe('todo')
+      // 签收看的是库里的列表：同一毫秒的两次运行按登记先后返回
+      expect(store.listWorkflowRuns({ taskId: earlierWins.id }).map((run) => run.id)).toEqual([succeededFirst, failedLater])
+
+      const laterWins = store.createTask({ projectId, title: '同毫秒：先失败、后成功', agentRole: 'coordinator' })
+      const failedFirst = registerRun(store, projectId, {
+        requestId: 'z-early-failed', taskId: laterWins.id, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, failedFirst, ['failed'])
+      const succeededLater = registerRun(store, projectId, {
+        requestId: 'a-late-succeeded', taskId: laterWins.id, revision: 2, parentRunId: failedFirst, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, succeededLater, ['completed'])
+      expect(store.transitionTask({ taskId: laterWins.id, toStatus: 'done', actor: 'user' }).status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('人工验收：同一毫秒的两次运行同样以登记在后的那次为准，拒绝理由指向后登记的那次', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+
+      const blocked = store.createTask({ projectId, title: '同毫秒：人工验收被拒', agentRole: 'coordinator' })
+      const succeededFirst = registerRun(store, projectId, {
+        requestId: 'z-early-ok', taskId: blocked.id, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, succeededFirst, ['completed'])
+      const failedLater = registerRun(store, projectId, {
+        requestId: 'a-late-partial', taskId: blocked.id, revision: 2, parentRunId: succeededFirst,
+        itemIds: ['a', 'b'], createdAt: SAME_INSTANT
+      })
+      shapeItems(store, failedLater, ['completed', 'failed'])
+      store.transitionTask({ taskId: blocked.id, toStatus: 'review', actor: 'user' })
+      expect(() => store.reviewTask({ taskId: blocked.id, decision: 'approve', feedback: '想按第一次的结果签收' })).toThrow(
+        new RegExp(`运行 ${failedLater}（修订 r2）的批次状态是 partial（部分成功`)
+      )
+      expect(store.getTask(blocked.id)!.status).toBe('review')
+
+      // 没有父运行的独立重跑：两次都是 r1，修订号分不出先后，只能靠登记顺序
+      const accepted = store.createTask({ projectId, title: '同毫秒：独立重跑成功', agentRole: 'coordinator' })
+      const failedFirst = registerRun(store, projectId, {
+        requestId: 'z-early-rerun-failed', taskId: accepted.id, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, failedFirst, ['failed'])
+      const rerunSucceeded = registerRun(store, projectId, {
+        requestId: 'a-late-rerun-ok', taskId: accepted.id, createdAt: SAME_INSTANT
+      })
+      shapeItems(store, rerunSucceeded, ['completed'])
+      expect(store.listWorkflowRuns({ taskId: accepted.id }).map((run) => [run.id, run.revision])).toEqual([
+        [failedFirst, 1],
+        [rerunSucceeded, 1]
+      ])
+      store.transitionTask({ taskId: accepted.id, toStatus: 'review', actor: 'user' })
+      expect(store.reviewTask({ taskId: accepted.id, decision: 'approve', feedback: '重跑成功，签收' }).status).toBe('done')
     } finally {
       store.close()
     }

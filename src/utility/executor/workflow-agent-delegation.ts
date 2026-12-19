@@ -219,6 +219,25 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       this.closeSessionQuietly(session.id)
       throw refuse('CANCELLED_BEFORE_DISPATCH', message)
     }
+    // 会话已打开、提示词还没发出：调用方的最后一次前置核对（运行是否已取消、这一步的能力授权是否还有效）。
+    // 打开会话要等外部握手，调用方在进入端口之前做过的核对到这时可能已经过期；端口自己看不到那份授权清单，
+    // 所以由调用方在这最后一刻自己查。核对不通过就是调用前拒绝：释放预占、关闭会话、不发出提示词
+    if (request.beforeSend) {
+      let rejection: unknown = null
+      try {
+        request.beforeSend()
+      } catch (error) {
+        rejection = error
+      }
+      if (rejection !== null) {
+        if (signal) signal.removeEventListener('abort', onExternalAbort)
+        const message = `会话已打开，但派发前核对不再通过：${rejection instanceof Error ? rejection.message : String(rejection)}`
+        this.releaseUnboundReservation(reservationId, message)
+        this.finalizeRun(runId, 'failed', message)
+        this.closeSessionQuietly(session.id)
+        throw refuse('PRE_DISPATCH_REJECTED', message)
+      }
+    }
     // 打开会话要等外部握手，这段时间里费用授权可能已被撤销。提示词还没发出，派发前再过一次闸门；
     // 仍不通过就是明确的调用前拒绝（释放预占），不得带着过期的那次放行把提示词发出去
     const recheck = this.recheckCostGate(request, runtimeId, decision, reservationId)
@@ -493,7 +512,20 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       needsReconciliation: spend.expiredCount > 0,
       subscriptionCallsToday: spend.subscriptionCallsToday
     })
-    if (decision.allowed) return { ok: true, decision: first }
+    if (decision.allowed) {
+      // 闸门仍然放行，但放行的必须是同一笔费用决策。握手期间计费方式或授权变了（免费改成按量付费、
+      // 换了一份授权记录、单次上限变了），前面按旧决策做的事——比如免费时没有预占——就对不上现在的决策：
+      // 不能带着旧的放行把提示词发出去。按调用前拒绝处理（上面已经做的预占会释放），由下一次执行按新决策重走一遍
+      if (!sameCostDecision(first, decision)) {
+        return {
+          ok: false,
+          code: 'COST_DECISION_CHANGED',
+          reason: `打开会话期间费用决策已变化（派发前 ${describeCostDecision(first)}，现在 ${describeCostDecision(decision)}），委派未发出；请按当前的计费授权重新执行`,
+          projectLevel: true
+        }
+      }
+      return { ok: true, decision: first }
+    }
     // 授权状态在握手期间变了：这与具体 Runtime 无关，按调用前拒绝原样报出闸门的拒绝码
     return {
       ok: false,
@@ -825,6 +857,16 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
 
 function refuse(code: string, message: string): DelegationRefusedError {
   return new DelegationRefusedError(code, message)
+}
+
+/** 两笔放行的费用决策是不是同一笔：计费方式、授权记录、预占金额任一不同就是另一笔决策。 */
+function sameCostDecision(a: AllowedCostDecision, b: AllowedCostDecision): boolean {
+  return a.mode === b.mode && a.authorizationId === b.authorizationId && a.reserveUsd === b.reserveUsd
+}
+
+function describeCostDecision(decision: AllowedCostDecision): string {
+  const reserve = decision.mode === 'pay_as_you_go' ? `，预占 $${decision.reserveUsd.toFixed(2)}` : ''
+  return `${decision.mode}，授权 ${decision.authorizationId}${reserve}`
 }
 
 function scalarTypeMismatch(schema: string, value: unknown): string | null {

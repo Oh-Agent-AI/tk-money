@@ -29,7 +29,8 @@ import { AdeStore } from '../db/store'
 import {
   AGENT_SESSION_EXECUTION_CAPABILITY,
   WORKFLOW_DELEGATION_TRIGGERED_BY,
-  WorkflowAgentDelegationPort
+  WorkflowAgentDelegationPort,
+  type DelegationAgentSessions
 } from '../executor/workflow-agent-delegation'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
 import type { AgentDelegationRequest } from '../workflow/ade-execution-port'
@@ -104,6 +105,7 @@ interface Fixture {
   readonly drivers: FakeDriver[]
   readonly projectId: string
   readonly taskId: string
+  readonly dataDir: string
   readonly dispose: () => void
 }
 
@@ -136,7 +138,7 @@ function setup(behavior: FakeBehavior = {}): Fixture {
     service.closeAll()
     store.close()
   }
-  return { store, service, port, drivers, projectId: project.id, taskId: task.id, dispose }
+  return { store, service, port, drivers, projectId: project.id, taskId: task.id, dataDir: dir, dispose }
 }
 
 /** 用宿主 API 按服务当前指纹登记一条新鲜的已验证记录。 */
@@ -1159,6 +1161,208 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
       expect(await fx.port.inspectAgent(foreignRun.id)).toBeNull()
       expect(await fx.port.cancelAgent(foreignRun.id)).toBeNull()
       expect((await fx.port.inspectAgent(result.executionRef))?.state).toBe('succeeded')
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/**
+ * 真实会话服务外面套一层：在「会话已经打开、还没返回给端口」这一刻执行 duringOpen，
+ * 模拟握手那几秒里世界变了（计费方式改了、授权撤了）。
+ */
+function withHandshakeHook(fx: Fixture, duringOpen: () => void): DelegationAgentSessions {
+  const service = fx.service
+  return {
+    openForRun: async (input) => {
+      const session = await service.openForRun(input)
+      duringOpen()
+      return session
+    },
+    send: (id, text, options) => service.send(id, text, options),
+    cancelRun: (id) => service.cancelRun(id),
+    stopRun: (id, options) => service.stopRun(id, options),
+    sessionAdapterFingerprint: (id) => service.sessionAdapterFingerprint(id),
+    close: (id) => service.close(id)
+  }
+}
+
+describe('V1.5-05A · 复审修正 WF-09 / WF-10（打开会话的等待期间世界变了）', () => {
+  const payAsYouGo = (fx: Fixture): void => {
+    setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+    confirmCostAuthorization(fx.store, {
+      projectId: fx.projectId,
+      billingMode: 'pay_as_you_go',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 5,
+      perCallCapUsd: 1,
+      perCallCapEvidenceRef: 'evidence:test'
+    })
+  }
+
+  it('WF-09：握手期间计费方式从免费改成按量付费——不带着旧的免费决策发出提示词；重新执行时按新决策先预占再发', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmFreeAuth(fx, ['cli_codex'])
+      const port = new WorkflowAgentDelegationPort(fx.store, withHandshakeHook(fx, () => payAsYouGo(fx)), fx.dataDir)
+      let caught: unknown
+      try {
+        await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_DECISION_CHANGED')
+      // 提示词没有发出；按旧的免费决策没有做过预占，此刻账上也没有预占
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(listProductionReservations(fx.store, fx.projectId)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // 重新执行（同一个操作键）：按现在的按量付费决策走完整流程——先预占，再发提示词，只发一次
+      const result = await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(result.executionRef).toEqual(expect.any(String))
+      const reservations = listProductionReservations(fx.store, fx.projectId)
+      expect(reservations).toHaveLength(1)
+      expect(reservations[0]!.operationKey).toBe(delegationRequest(fx).operationKey)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-09：握手期间计费方式从免费改成订阅——提示词不发出、不计数；重新执行时先计数再发', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmFreeAuth(fx, ['cli_codex'])
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          confirmCostAuthorization(fx.store, {
+            projectId: fx.projectId,
+            billingMode: 'subscription',
+            allowedRuntimeIds: ['cli_codex'],
+            extraSpendCapUsd: 0,
+            subscriptionSource: 'ChatGPT 订阅',
+            subscriptionDailyCallLimit: 5
+          })
+        }),
+        fx.dataDir
+      )
+      let caught: unknown
+      try {
+        await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_DECISION_CHANGED')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      // 订阅调用按「发出即计数」：没有发出，账上一笔也没有
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+
+      await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      const receipts = listActualCosts(fx.store, fx.projectId)
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]!.costSource).toBe('subscription')
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-09：握手期间计费方式没变、单次上限变了——已做的预占对不上现在的决策，同样不发出提示词', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      payAsYouGo(fx)
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          // 仍是按量付费，但重新确认了授权：单次上限从 $1 降到 $0.5（换了一份授权记录）
+          confirmCostAuthorization(fx.store, {
+            projectId: fx.projectId,
+            billingMode: 'pay_as_you_go',
+            allowedRuntimeIds: ['cli_codex'],
+            extraSpendCapUsd: 5,
+            perCallCapUsd: 0.5,
+            perCallCapEvidenceRef: 'evidence:test'
+          })
+        }),
+        fx.dataDir
+      )
+      let caught: unknown
+      try {
+        await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_DECISION_CHANGED')
+      // 拒绝理由把前后两次决策都写出来
+      expect((caught as Error).message).toContain('预占 $1.00')
+      expect((caught as Error).message).toContain('预占 $0.50')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      // 按旧上限做的那笔预占已经释放，账上没有悬着的预占
+      expect(listProductionReservations(fx.store, fx.projectId).map((entry) => entry.status)).toEqual(['released'])
+
+      // 重新执行：按现在的单次上限预占，提示词只发一次
+      await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(
+        listProductionReservations(fx.store, fx.projectId).map((entry) => entry.status).sort()
+      ).toEqual(['released', 'reserved'])
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-10（端口层）：提示词发出之前的最后一次核对不通过——按调用前拒绝处理，预占释放、会话关闭、提示词不发出', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      payAsYouGo(fx)
+      let caught: unknown
+      try {
+        await fx.port.executeAgent(delegationRequest(fx, {
+          runtime: 'cli_codex',
+          beforeSend: () => {
+            throw new Error('[AUTHORITY_REVOKED] 能力「agent_session_execution」的授权已被撤销')
+          }
+        }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('PRE_DISPATCH_REJECTED')
+      expect((caught as Error).message).toContain('[AUTHORITY_REVOKED]')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(listProductionReservations(fx.store, fx.projectId)[0]!.status).toBe('released')
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('核对通过时照常发出：最后一次核对发生在会话打开之后、提示词发出之前，每次委派只核对一次', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmFreeAuth(fx, ['cli_codex'])
+      const seen: Array<{ drivers: number; prompts: number }> = []
+      await fx.port.executeAgent(delegationRequest(fx, {
+        runtime: 'cli_codex',
+        beforeSend: () => {
+          seen.push({ drivers: fx.drivers.length, prompts: fx.drivers[0]?.promptCalls.length ?? -1 })
+        }
+      }))
+      expect(seen).toEqual([{ drivers: 1, prompts: 0 }])
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
     } finally {
       fx.dispose()
     }

@@ -396,6 +396,8 @@ export class WorkflowRunCoordinator {
   /**
    * 按（项目、requestId）去重，且 requestId 绑定请求内容（WK05）：内容相同的重复请求返回原运行，
    * 不再启动第二份图；内容不同却复用同一 requestId 是冲突，不把旧运行交回去。
+   * 请求内容包含归属 Task（复审修正 WF-12）：另一个 Task 用同一个 requestId 提交相同内容同样报冲突，
+   * 不会拿到别人的运行。
    * 裁决在数据库（05 规格 §7.2「任务关联」的项目内请求幂等）：先查本实例内存（同一实例的快速路径），
    * 再查库——重启之后、另一个实例乃至另一个进程启动的运行都在库里；
    * 插入撞唯一约束（两方同时竞争）时同样按库里已有那行的请求摘要裁决。
@@ -430,7 +432,8 @@ export class WorkflowRunCoordinator {
       modelConfig: options.modelConfig,
       budget: options.budget,
       goal: options.goal,
-      parent: options.parent ?? null
+      parent: options.parent ?? null,
+      taskId
     })
     const dedupeKey = `${options.projectId}\u0000${options.requestId}`
     const existing = this.runsByRequest.get(dedupeKey)
@@ -1214,7 +1217,13 @@ export class WorkflowRunCoordinator {
       timeoutMs: step.timeoutMs,
       revision: run.revision,
       operationKey: key,
-      signal: run.abort.signal
+      signal: run.abort.signal,
+      // 端口打开会话要等外部握手：这段时间里运行可能被取消、这一步的能力授权可能被撤销，而上面那次核对
+      // 在进入端口之前就已经做完。提示词真正发出之前再核对一次（复审修正 WF-10）
+      beforeSend: () => {
+        this.assertNotCancelled(run)
+        assertAuthorized()
+      }
     }
     return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, assertAuthorized, async () => {
       const result = await this.options.port.executeAgent(request)

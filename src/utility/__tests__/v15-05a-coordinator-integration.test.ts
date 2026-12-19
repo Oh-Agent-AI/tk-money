@@ -16,11 +16,15 @@ import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
+import { listWorkflowRuns } from '../db/workflow-runs'
 import { AdeStore } from '../db/store'
-import { WorkflowAgentDelegationPort } from '../executor/workflow-agent-delegation'
+import {
+  WorkflowAgentDelegationPort,
+  type DelegationAgentSessions
+} from '../executor/workflow-agent-delegation'
 import type { AdeExecutionPort, AgentDelegationRequest } from '../workflow/ade-execution-port'
-import { AuthorityGrant } from '../workflow/authority'
-import { WorkflowRunCoordinator } from '../workflow/run'
+import { AuthorityDeniedError, AuthorityGrant } from '../workflow/authority'
+import { RequestConflictError, WorkflowRunCoordinator } from '../workflow/run'
 import { ReceiptStore } from '../workflow/receipts'
 import { createFixtureRegistry } from './helpers/workflow-kit-fixture'
 import { planAndConfirm, RUN_DEFAULTS } from './helpers/workflow-run-fixture'
@@ -90,6 +94,7 @@ interface Fixture {
   readonly receiptStore: ReceiptStore
   readonly projectId: string
   readonly taskId: string
+  readonly dataDir: string
   readonly dispose: () => void
 }
 
@@ -122,7 +127,9 @@ function setup(reply: FakeReply = defaultReply): Fixture {
     service.closeAll()
     store.close()
   }
-  return { store, service, port, drivers, receiptStore: new ReceiptStore(), projectId: project.id, taskId: task.id, dispose }
+  return {
+    store, service, port, drivers, receiptStore: new ReceiptStore(), projectId: project.id, taskId: task.id, dataDir: dir, dispose
+  }
 }
 
 function seedVerified(fx: Fixture, runtimeId: string): void {
@@ -173,36 +180,59 @@ function delegationKit(): WorkflowKit {
 
 interface Assembled {
   readonly coordinator: WorkflowRunCoordinator
+  readonly grant: AuthorityGrant
   readonly start: (requestId: string) => ReturnType<WorkflowRunCoordinator['startRun']>
+  /** 在同一个项目里另建一个 Task 作为归属，返回它的 id。 */
+  readonly newTask: () => string
+  /** 用给定的归属 Task 启动，Kit、清单与确认快照与 start 相同。 */
+  readonly startFor: (taskId: string, requestId: string) => ReturnType<WorkflowRunCoordinator['startRun']>
 }
 
 /** 用给定的端口装配协调器：运行关联落宿主库（05B 起 store 必填），归属 Task 传真实的那个。 */
-function assemble(fx: Fixture, port: AdeExecutionPort = fx.port): Assembled {
+function assemble(
+  fx: Fixture,
+  port: AdeExecutionPort = fx.port,
+  grant: AuthorityGrant = new AuthorityGrant(fx.projectId, {
+    executors: ['shot.plan@1.0.0'],
+    capabilities: ['agent_session_execution']
+  })
+): Assembled {
   const registry = createFixtureRegistry({}).registry
   const kit = delegationKit()
   const items = [{ itemId: 'only', input: {} }]
   const { confirmed } = planAndConfirm(registry, kit, items)
   const coordinator = new WorkflowRunCoordinator({
     registry,
-    grant: new AuthorityGrant(fx.projectId, { executors: ['shot.plan@1.0.0'], capabilities: ['agent_session_execution'] }),
+    grant,
     port,
     store: fx.store,
     receiptStore: fx.receiptStore
   })
+  const startFor = (taskId: string, requestId: string) =>
+    coordinator.startRun({
+      projectId: fx.projectId,
+      requestId,
+      taskId,
+      kit,
+      confirmed,
+      items,
+      modelConfig: RUN_DEFAULTS.modelConfig,
+      budget: RUN_DEFAULTS.budget,
+      goal: RUN_DEFAULTS.goal
+    })
   return {
     coordinator,
-    start: (requestId) =>
-      coordinator.startRun({
+    grant,
+    start: (requestId) => startFor(fx.taskId, requestId),
+    newTask: () =>
+      fx.store.createTask({
         projectId: fx.projectId,
-        requestId,
-        taskId: fx.taskId,
-        kit,
-        confirmed,
-        items,
-        modelConfig: RUN_DEFAULTS.modelConfig,
-        budget: RUN_DEFAULTS.budget,
-        goal: RUN_DEFAULTS.goal
-      })
+        taskType: 'research',
+        title: '另一个归属 Task',
+        description: '同一个项目里的另一个 Task。',
+        agentRole: 'research'
+      }).id,
+    startFor
   }
 }
 
@@ -394,6 +424,136 @@ describe('V1.5-05 · 真实端口注入 WorkflowRunCoordinator（端到端）', 
         costStatus: 'unknown',
         costUsd: null
       })
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/** 真实会话服务外面套一层：在「会话已经打开、还没返回给端口」这一刻执行 duringOpen，模拟握手那几秒里世界变了。 */
+function withHandshakeHook(fx: Fixture, duringOpen: () => void): DelegationAgentSessions {
+  const service = fx.service
+  return {
+    openForRun: async (input) => {
+      const session = await service.openForRun(input)
+      duringOpen()
+      return session
+    },
+    send: (id, text, options) => service.send(id, text, options),
+    cancelRun: (id) => service.cancelRun(id),
+    stopRun: (id, options) => service.stopRun(id, options),
+    sessionAdapterFingerprint: (id) => service.sessionAdapterFingerprint(id),
+    close: (id) => service.close(id)
+  }
+}
+
+/** 真实的授权清单只能撤销、不能恢复；这一份可以恢复，用来核对「授权恢复之后可以重试」。 */
+class SwitchableGrant extends AuthorityGrant {
+  private readonly switchedOff = new Set<string>()
+
+  constructor(projectId: string) {
+    super(projectId, { executors: [], capabilities: ['agent_session_execution'] })
+  }
+
+  switchOff(capability: string): void {
+    this.switchedOff.add(capability)
+  }
+
+  switchOn(capability: string): void {
+    this.switchedOff.delete(capability)
+  }
+
+  override allowsCapability(name: string) {
+    return this.switchedOff.has(name)
+      ? {
+          allowed: false,
+          denial: new AuthorityDeniedError('AUTHORITY_REVOKED', name, `[AUTHORITY_REVOKED] 能力「${name}」的授权已被撤销`)
+        }
+      : super.allowsCapability(name)
+  }
+}
+
+describe('V1.5-05 · 复审修正 WF-10 / WF-12（协调器 + 真实端口）', () => {
+  it('WF-10：打开会话的握手期间能力授权被撤销——提示词不发出，条目因撤权失败，意图已了结；授权恢复后重试只发一次', async () => {
+    const fx = setup()
+    try {
+      confirmFreeCodex(fx)
+      const grant = new SwitchableGrant(fx.projectId)
+      let onOpened: () => void = () => undefined
+      const port = new WorkflowAgentDelegationPort(fx.store, withHandshakeHook(fx, () => onOpened()), fx.dataDir)
+      const assembled = assemble(fx, port, grant)
+      // 握手那几秒里，这一步的能力授权被撤销：协调器进入端口之前的那次核对已经过了
+      onOpened = () => grant.switchOff('agent_session_execution')
+
+      const assoc = assembled.start('wf10-revoked-during-handshake')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      const item = assembled.coordinator.status(assoc.runId).items[0]!
+      expect(item.state).toBe('failed')
+      expect(item.error).toContain('[AUTHORITY_REVOKED]')
+      // 提示词没有发出，会话已关，这笔调用按「调用发出之前被拒」当场了结
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(item.unresolvedCalls).toEqual([])
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // 授权恢复：重试走完整流程，提示词只发一次
+      onOpened = () => undefined
+      grant.switchOn('agent_session_execution')
+      assembled.coordinator.retryItem(assoc.runId, 'only')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(assembled.coordinator.status(assoc.runId).items[0]!.state).toBe('completed')
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-12：同一个项目里两个不同的 Task 用同一个 requestId 和相同内容——返回 REQUEST_CONFLICT，第二个 Task 不被关联到别人的运行', async () => {
+    const fx = setup()
+    try {
+      confirmFreeCodex(fx)
+      const assembled = assemble(fx)
+      const first = assembled.start('same-request-id')
+      await assembled.coordinator.waitUntilQuiescent(first.runId)
+      expect(assembled.coordinator.status(first.runId).batchStatus).toBe('succeeded')
+
+      // 另一个 Task（比如另一个投放任务）用同一份 Kit、同样的输入和同一个 requestId
+      const otherTaskId = assembled.newTask()
+      let caught: unknown = null
+      try {
+        assembled.startFor(otherTaskId, 'same-request-id')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(RequestConflictError)
+      expect((caught as RequestConflictError).code).toBe('REQUEST_CONFLICT')
+      expect((caught as Error).message).toContain('换一个新的 requestId')
+      // 没有新登记运行；第二个 Task 名下没有任何运行，更不会被关联到第一个 Task 的运行上
+      expect(listWorkflowRuns(fx.store, { projectId: fx.projectId })).toHaveLength(1)
+      expect(listWorkflowRuns(fx.store, { taskId: otherTaskId })).toHaveLength(0)
+      expect(listWorkflowRuns(fx.store, { taskId: fx.taskId }).map((run) => run.id)).toEqual([first.runId])
+      // 换一个新的 requestId 照常启动
+      const distinct = assembled.startFor(otherTaskId, 'same-request-id-task-b')
+      expect(distinct.taskId).toBe(otherTaskId)
+      await assembled.coordinator.waitUntilQuiescent(distinct.runId)
+      expect(assembled.coordinator.status(distinct.runId).batchStatus).toBe('succeeded')
+
+      // 重启后的新实例（内存里没有那次运行，只有库里的行）：同一个 Task 原样重发仍然拿回原运行，
+      // 另一个 Task 用同一个 requestId 照样报冲突——裁决在库里，比的是落库的那份摘要
+      const restarted = assemble(fx)
+      const again = restarted.start('same-request-id')
+      expect(again.status).toBe('deduplicated')
+      expect(again.runId).toBe(first.runId)
+      const thirdTaskId = restarted.newTask()
+      let caughtOnRestart: unknown = null
+      try {
+        restarted.startFor(thirdTaskId, 'same-request-id')
+      } catch (error) {
+        caughtOnRestart = error
+      }
+      expect(caughtOnRestart).toBeInstanceOf(RequestConflictError)
+      expect(listWorkflowRuns(fx.store, { taskId: thirdTaskId })).toHaveLength(0)
     } finally {
       fx.dispose()
     }

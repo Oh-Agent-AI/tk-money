@@ -264,6 +264,11 @@ export function getWorkflowRunByRequest(store: AdeStore, projectId: string, requ
   return row ? rowToWorkflowRun(row) : null
 }
 
+/**
+ * 运行列表按登记先后返回（复审修正 WF-11）：登记时间只精确到毫秒，同一毫秒登记的几次运行
+ * 靠 rowid 分先后——它是 SQLite 插入时顺次分配的行号，与登记顺序一致。运行标识由请求标识拼出来，
+ * 字典序与登记顺序没有关系，不能用它兜底：签收按「最近的一次运行」核对，排错了会签收错的版本。
+ */
 export function listWorkflowRuns(
   store: AdeStore,
   filter: { projectId?: string; taskId?: string } = {}
@@ -279,7 +284,7 @@ export function listWorkflowRuns(
     params.push(filter.taskId)
   }
   const sql = `SELECT * FROM workflow_runs${where.length > 0 ? ' WHERE ' + where.join(' AND ') : ''}
-    ORDER BY created_at ASC, id ASC`
+    ORDER BY created_at ASC, rowid ASC`
   return (store.db.prepare(sql).all(...params) as SqlRow[]).map(rowToWorkflowRun)
 }
 
