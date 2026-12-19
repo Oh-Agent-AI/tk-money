@@ -74,6 +74,8 @@ describe('HC-16 structured Runtime adapter capability', () => {
     })
     expect(upgraded.reason).toMatch(/版本不匹配|升级/)
 
+    // linux has not been measured with the real probe, so it has no verified
+    // record and stays closed; only win32 and darwin are registered.
     const otherOs = resolveRuntimeAdapterCapability('cli_codex', {
       observed: { ...base, os: 'linux' }
     })
@@ -143,10 +145,32 @@ describe('HC-16 structured Runtime adapter capability', () => {
     const ambiguous = resolveRuntimeAdapterCapability('cli_test', { registry: conflict })
     expect(ambiguous.supportsWorkspace).toBe(false)
     expect(ambiguous.status).toBe('conflict')
+
+    // REL-06：只有 os 不同的多条 verified 记录（一个实测平台一条）在无指纹查询里不算歧义——
+    // 这条查询从来不看 os，行为与只有一条记录时一致；其它任何差异仍然是 conflict
+    const perOs: RuntimeAdapterRegistry = [record(), record({ os: 'darwin' })]
+    expect(resolveRuntimeAdapterCapability('cli_test', { registry: perOs })).toMatchObject({
+      supportsWorkspace: true, status: 'verified'
+    })
+    expect(resolveRuntimeAdapterCapability('cli_test', {
+      registry: [record(), record({ os: 'darwin', result: 'failed', reason: '该平台探测失败' })]
+    }).status).toBe('conflict')
+    expect(resolveRuntimeAdapterCapability('cli_test', {
+      registry: [record(), record({ os: 'darwin', configDigest: 'config-b' })]
+    }).status).toBe('conflict')
+    // 带指纹的路径不享受这个例外：没有记录的平台照样 os_mismatch
+    expect(resolveRuntimeAdapterCapability('cli_test', {
+      registry: perOs,
+      observed: { runtime: 'cli_test', adapterVersion: 'adapter-1', os: 'linux', configDigest: 'config-a' }
+    }).status).toBe('os_mismatch')
   })
 
   it('keeps HC-09: cli_dsh remains unverified by default, and unknown/media runtimes fail closed', () => {
-    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.runtime)).toEqual(['cli_codex'])
+    expect([...new Set(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.runtime))]).toEqual(['cli_codex'])
+    // REL-06：只登记用真实探测实测过的平台（win32 原验收平台、darwin 2026-12-19 实测）；
+    // linux 未实测，刻意不登记，观测到 linux 一律 os_mismatch 保持关闭
+    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.os).sort()).toEqual(['darwin', 'win32'])
+    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.every((entry) => entry.result === 'verified')).toBe(true)
     const dsh = workspaceRuntimeCapability('cli_dsh')
     expect(dsh).toMatchObject({ supportsWorkspace: false, nativeToolIsolation: 'unverified' })
     expect(dsh.reason).toMatch(/未验证|没有已验证/)
@@ -202,6 +226,13 @@ describe('HC-16 host-recorded Runtime observation fingerprints', () => {
     expect(resolveRuntimeAdapterCapability('cli_codex', {
       hostObservations: [codexObservation(), codexObservation()]
     }).supportsWorkspace).toBe(true)
+    // REL-06：darwin 有实测过的 verified 记录，观测照常放行；linux 没有记录，保持关闭
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ os: 'darwin' })]
+    })).toMatchObject({ supportsWorkspace: true, status: 'verified' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ os: 'linux' })]
+    })).toMatchObject({ supportsWorkspace: false, status: 'os_mismatch' })
   })
 
   it('narrows immediately on observed adapter version, OS or config digest mismatch', () => {
