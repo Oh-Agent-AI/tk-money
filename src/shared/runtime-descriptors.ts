@@ -136,6 +136,10 @@ export function isSessionDriverRuntime(runtimeId: string): runtimeId is SessionD
   return (SESSION_DRIVER_RUNTIMES as readonly string[]).includes(runtimeId)
 }
 
+export function isResumableCliRuntime(runtimeId: string): runtimeId is ResumableCliRuntime {
+  return (CLI_RESUME_RUNTIMES as readonly string[]).includes(runtimeId)
+}
+
 /** Which session attachment a Runtime uses; unknown ids are 'none' (fail closed). */
 export function runtimeSessionAttachment(runtimeId: string): RuntimeSessionAttachment {
   return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(runtimeId)

@@ -78,6 +78,11 @@ export class GuardrailEngine {
       runId?: string | null
       /** 可配置 TTL，默认 24 小时 */
       ttlMs?: number
+      /**
+       * 这笔预占所依据的费用授权 ID。自动化费用闸门（automationSpendSummary）统计已占用金额时
+       * 只算带授权 ID 的预占；按项目授权发起的调用必须带上，否则它的占用对上限检查不可见。
+       */
+      authorizationId?: string
     }
   ): GuardrailDecision & { reservationId?: string } {
     return withTransaction(this.store, () => {
@@ -211,12 +216,13 @@ export class GuardrailEngine {
           INSERT INTO production_cost_reservations (
             id, project_id, task_id, run_id, account_track_id, sku_id, tool_name,
             provider, operation_key, max_usd, estimate_usd, cap_evidence_ref, created_at,
-            status, expires_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)
+            status, expires_at, updated_at, authorization_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)
         `).run(
           reservationId, input.projectId, input.taskId ?? null, charge.runId ?? null,
           input.accountTrackId ?? null, input.skuId ?? null, input.toolName, provider, operationKey,
-          maxUsd, input.estimatedCostUsd ?? null, capEvidenceRef, createdAt, expiresAt, createdAt
+          maxUsd, input.estimatedCostUsd ?? null, capEvidenceRef, createdAt, expiresAt, createdAt,
+          charge.authorizationId ?? null
         )
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err)
@@ -232,6 +238,7 @@ export class GuardrailEngine {
         metadata: {
           reservationId, provider, operationKey, maxUsd, estimatedCostUsd: input.estimatedCostUsd,
           capEvidenceRef, expiresAt, skuId: input.skuId ?? null,
+          ...(charge.authorizationId ? { authorizationId: charge.authorizationId } : {}),
           ...(previous ? { previousReservationId: previous.id, previousStatus: previous.status } : {})
         }
       })

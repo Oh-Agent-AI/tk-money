@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 39
+export const SCHEMA_VERSION = 40
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2049,6 +2049,62 @@ const MIGRATIONS: MigrationSpec[] = [
            )`
       ).run(legacyReason, now)
     }
+  },
+  {
+    version: 40,
+    name: 'workflow_run_records_v40',
+    up: (db) => {
+      // V1.5-05B：Workflow 运行的关联记录落库（05 规格 §7.2「任务关联」「批次清单」）。
+      // (project_id, request_id) 唯一是「项目内请求幂等」的落点，也是两个进程竞争同一请求时的裁决者；
+      // 租约三列（持有者、版本、到期时间）这一轮只登记、不围栏：列先留出，到期 / 续期 / 接管
+      // 与带租约围栏的条件更新留给崩溃恢复那一轮一起设计，现在到期时间一律为空；
+      // 启动快照（Kit、条目清单、模型配置、预算、确认快照、目标）现在就存，下一轮崩溃恢复直接用。
+      // 条目状态是投影：协调器每次停靠写回，读的时候另算批次汇总，不另存会漂移的运行状态。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          parent_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
+          request_id TEXT NOT NULL CHECK (length(trim(request_id)) > 0),
+          request_digest TEXT NOT NULL,
+          kit_id TEXT NOT NULL,
+          kit_version TEXT NOT NULL,
+          plan_hash TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          cancel_requested_at TEXT,
+          lease_owner TEXT,
+          lease_version INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at TEXT,
+          kit_json TEXT NOT NULL,
+          items_json TEXT NOT NULL,
+          model_config_json TEXT NOT NULL DEFAULT 'null',
+          budget_json TEXT NOT NULL DEFAULT 'null',
+          confirmed_json TEXT NOT NULL,
+          goal TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (project_id, request_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_project
+          ON workflow_runs(project_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_task
+          ON workflow_runs(task_id);
+        CREATE TABLE IF NOT EXISTS workflow_items (
+          run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+          item_id TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          thread_id TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'running'
+            CHECK (state IN ('running', 'waiting_review', 'needs_review', 'completed', 'failed', 'cancelled')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (run_id, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_items_run
+          ON workflow_items(run_id, position);
+      `)
+    }
   }
 ]
 
@@ -2157,7 +2213,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v38 给协作资源租约增加停止未核实时的释放阻断标记，升级前留一份可回退备份
       { exists: hasSchema, version: 38, suffix: 'worker-lease-stop-gate-v38' },
       // v39 给 AgentRun 增加停止阻断事实并回填遗留阻断记录，升级前留一份可回退备份
-      { exists: hasSchema, version: 39, suffix: 'run-stop-block-v39' }
+      { exists: hasSchema, version: 39, suffix: 'run-stop-block-v39' },
+      // v40 新增 Workflow 运行关联与条目清单表，升级前留一份可回退备份
+      { exists: hasSchema, version: 40, suffix: 'workflow-run-records-v40' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

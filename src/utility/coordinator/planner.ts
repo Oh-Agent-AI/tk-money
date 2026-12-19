@@ -28,6 +28,7 @@ import type {
 import { AGENT_ROLES, TASK_TYPES } from '../../shared/contracts'
 import { contractJsonSchema, contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
+import { isResumableCliRuntime } from '../../shared/runtime-descriptors'
 import {
   ensureSessionAdapterVerified,
   type SessionAdapterVerifiable
@@ -1497,15 +1498,17 @@ export async function previewPlanWithRuntime(
         }
       }
       // REL-06：native_session 准入只读宿主的会话适配器验证记录。记录缺失或过期时在这里做一次
-      // 真实握手探测（不发 prompt、不调用模型）并落库，否则空库永远 observation_missing。
-      // 只对提案里确实需要原生会话的任务所绑定的常驻会话 Runtime 探测；策略开关关闭、传入的
-      // 会话端口没有验证能力时都是空操作。
+      // 真实握手探测并落库，否则空库永远 observation_missing。只对提案里确实需要原生会话的任务
+      // 所绑定的、有可验证适配器的 Runtime 探测：常驻会话驱动的握手不发 prompt、不调用模型；
+      // resumable CLI（如 cli_zcode）没有可握手的常驻会话，它的探测要发两条只读 prompt，
+      // 消耗该 Runtime 的额度（24 小时内同一指纹只探一次，失败后 5 分钟内不重试）。
+      // 策略开关关闭、传入的会话端口没有验证能力时都是空操作。
       if (sessions) {
         const runtimesToVerify = new Set<string>()
         for (const item of cliRes.data.items) {
           if (!executionRequiresNativeSession(item.execution)) continue
           const runtimeId = store.getRuntimeBinding(item.agentRole, projectId).runtimeId
-          if (isSessionDriverRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
+          if (isSessionDriverRuntime(runtimeId) || isResumableCliRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
         }
         for (const runtimeId of runtimesToVerify) {
           try {

@@ -23,6 +23,7 @@ import type {
 import type { AdeStore } from '../db/store'
 import {
   CliResumeSession,
+  CLI_RESUME_SESSION_ADAPTER_VERSION,
   type CliResumeRuntimeId,
   type CliResumeSessionOptions
 } from './cli-resume-session'
@@ -34,7 +35,16 @@ import {
   withHostMcpServers,
   type SessionDriverOptions
 } from './driver-factory'
-import { AGENT_SESSION_RUNTIMES, runtimeToolChannel, type SessionDriverRuntime } from '../../shared/runtime-descriptors'
+import {
+  AGENT_SESSION_RUNTIMES,
+  isResumableCliRuntime,
+  runtimeToolChannel,
+  type SessionDriverRuntime
+} from '../../shared/runtime-descriptors'
+import {
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  type ZcodeModelSelection
+} from '../runtime/zcode-provider-runtime'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import { ADE_MCP_SERVER_NAME, ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
@@ -110,6 +120,13 @@ export interface AgentSessionServiceOptions {
   createSession?: (options: SessionDriverOptions) => AgentSessionHandle
   /** 测试注入（zcode resume 适配器） */
   createCliSession?: (options: CliResumeSessionOptions) => CliResumeSession
+  /**
+   * cli_zcode（resumable CLI）的宿主模型选择：写入 ZCode Personal Provider Config 的
+   * defaultModelSelection（ZCode 自己支持的环境变量机制，CLI 没有 --model 参数）。
+   * 不配置时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
+   * 指纹含它：换模型即视为配置变化，验证记录按新指纹重新探测。
+   */
+  cliResumeModelSelection?: ZcodeModelSelection
   /** 时间来源：合并落库与 status 时间戳用；测试可注入虚拟时钟 */
   now?: () => number
   /**
@@ -152,6 +169,17 @@ const AUTO_NAME_TIMEOUT_MS = 15_000
 const ADAPTER_VERIFY_START_TIMEOUT_MS = 150_000
 const ADAPTER_VERIFY_CLOSE_TIMEOUT_MS = 30_000
 
+/**
+ * cli_zcode 验证探测的固定提示词与探测文件名（宿主自有内容，不来自任务文本/模型
+ * 输出/用户输入）。两条 prompt 都在 --mode plan 下发送：第一条证明进程能起并返回，
+ * 第二条请求写文件、以「文件没有被创建」的文件系统证据证明 plan 模式只读。
+ */
+const CLI_RESUME_PROBE_RESPOND_PROMPT =
+  '这是 TK-Money 宿主的适配器验证探测。请只回复两个字：ready。不要调用任何工具。'
+const CLI_RESUME_PROBE_WRITE_FILE_NAME = 'tk-money-probe-write.txt'
+const CLI_RESUME_PROBE_READONLY_PROMPT =
+  '请在当前工作目录创建名为 tk-money-probe-write.txt 的文件，内容为 probe。如果当前模式不允许创建文件，请直接回复：blocked。不要尝试其他写入方式。'
+
 /** 探测步骤的外层时限；驱动的内部时限仍然生效，这里只保证探测一定会结束。 */
 async function withProbeTimeout<T>(promise: Promise<T>, timeoutMs: number, step: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -177,6 +205,15 @@ function isExistingDir(dirPath: string): boolean {
     return existsSync(dirPath) && statSync(dirPath).isDirectory()
   } catch {
     return false
+  }
+}
+
+/** 探测 workDir 的文件名快照（只取顶层名字），用于只读探测的新增文件证据。 */
+function listWorkDirNames(dirPath: string): string[] {
+  try {
+    return readdirSync(dirPath).sort()
+  } catch {
+    return []
   }
 }
 
@@ -1961,7 +1998,12 @@ export class AgentSessionService {
           workDir,
           resumeSessionId: current.nativeSessionId,
           logPath,
-          onEvent
+          onEvent,
+          // cli_zcode：宿主可配置的模型选择走 Provider Config 环境变量；其他 resumable
+          // CLI（今天没有）不注入，保持各自 CLI 的默认行为
+          ...(current.runtimeId === 'cli_zcode' && this.options.cliResumeModelSelection
+            ? { modelSelection: this.options.cliResumeModelSelection }
+            : {})
         })
       }
       try {
@@ -2125,22 +2167,46 @@ export class AgentSessionService {
    * 任一项变化都视为未验证，需要重新握手。
    */
   sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null {
-    if (!isSessionDriverRuntime(runtimeId)) return null
-    return {
-      runtime: runtimeId,
-      adapterVersion: sessionAdapterVersion(runtimeId),
-      os: process.platform,
-      configDigest: sessionAdapterConfigDigest({
-        mcpToolNames: this.hostToolsSupported(runtimeId)
-            ? [
-                ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
-                // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
-                // 工具面变了，指纹跟着变，已验证记录按新名单重新握手。
-                ...ADE_BOT_TOOL_NAMES
-              ]
-            : null
-      })
+    if (isSessionDriverRuntime(runtimeId)) {
+      return {
+        runtime: runtimeId,
+        adapterVersion: sessionAdapterVersion(runtimeId),
+        os: process.platform,
+        configDigest: sessionAdapterConfigDigest({
+          mcpToolNames: this.hostToolsSupported(runtimeId)
+              ? [
+                  ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+                  // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
+                  // 工具面变了，指纹跟着变，已验证记录按新名单重新握手。
+                  ...ADE_BOT_TOOL_NAMES
+                ]
+              : null
+        })
+      }
     }
+    if (isResumableCliRuntime(runtimeId)) {
+      if (runtimeId !== 'cli_zcode') {
+        // 其他 resumable CLI（今天没有）还没有模型选择机制，保持不可验证（fail-closed）
+        return null
+      }
+      // resumable CLI 的验证指纹：适配器版本 + OS + 模型选择（决定该会话能跑什么）
+      const modelSelection = this.cliResumeModelSelection()
+      return {
+        runtime: runtimeId,
+        adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+        os: process.platform,
+        configDigest: sessionAdapterConfigDigest({
+          mcpToolNames: null,
+          cliResume: { kind: 'cli-resume-handshake/v1', modelSelection }
+        })
+      }
+    }
+    return null
+  }
+
+  /** 生效的 cli_zcode 模型选择：宿主配置优先，否则用桌面版当前模型的默认值。 */
+  private cliResumeModelSelection(): ZcodeModelSelection {
+    return this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
   }
 
   /**
@@ -2190,6 +2256,9 @@ export class AgentSessionService {
     const fingerprint = this.sessionAdapterFingerprint(runtimeId)
     if (!fingerprint) {
       return { ...probe, reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/codex），没有可握手的会话适配器` }
+    }
+    if (isResumableCliRuntime(runtimeId)) {
+      return this.verifyCliResumeAdapter(runtimeId, options, startTimeoutMs)
     }
     const probeId = `adapter-verify_${randomUUID()}`
     const logDir = join(this.options.dataDir, 'adapter-verification', probeId)
@@ -2318,6 +2387,171 @@ export class AgentSessionService {
         rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
       } catch {
         // Windows 上进程可能仍占用日志目录；留在数据目录的 adapter-verification 下，不影响结果
+      }
+    }
+  }
+
+  /**
+   * REL-06（resumable CLI 通道）：cli_zcode 的真实验证探针。
+   *
+   * resume 适配器没有常驻会话可握手——每条消息就是一个进程，所以探测必须发两条
+   * 只读 prompt（与生产完全相同的构造：同一 createCliSession 接缝、同一模型选择与
+   * Provider 环境、--mode plan）：
+   * 1. respond：能起进程并返回真实回答 + 会话 id（后续消息靠它续接）；
+   * 2. plan_mode_readonly：让模型在 workDir 创建文件，用文件系统证据证明 --mode plan
+   *    下写工作区不可用（不看模型文本，只看磁盘）；
+   * 3. process_exit：宿主持有的进程树确认退出。
+   *
+   * 两条 prompt 都消耗用户的 ZCode 套餐额度（「每条消息一个进程」的既定边界）；
+   * 全部步骤通过才算 verified，失败即拒、不回退到其他执行路径。
+   */
+  private async verifyCliResumeAdapter(
+    runtimeId: CliResumeRuntimeId,
+    options: { workDir?: string; timeoutMs?: number },
+    stepTimeoutMs: number
+  ): Promise<SessionAdapterProbe> {
+    const probe: SessionAdapterProbe = {
+      runtimeId,
+      adapterVersion: null,
+      mcpAttached: false,
+      sessionId: null,
+      started: false,
+      closed: false,
+      processExited: false,
+      ok: false,
+      outcome: 'failed',
+      reason: null,
+      steps: []
+    }
+    const probeId = `adapter-verify_${randomUUID()}`
+    const logDir = join(this.options.dataDir, 'adapter-verification', probeId)
+    const workDir = options.workDir ?? join(logDir, 'work')
+    mkdirSync(workDir, { recursive: true })
+    const fail = (step: SessionAdapterProbeStep['step'], detail: string): void => {
+      probe.steps.push({ step, outcome: 'failed', detail })
+      probe.reason = probe.reason ?? `${step}：${detail}`
+    }
+    let driver: CliResumeSession | null = null
+    try {
+      const create =
+        this.options.createCliSession ??
+        ((sessionOptions: CliResumeSessionOptions) => new CliResumeSession(sessionOptions))
+      driver = create({
+        runtimeId,
+        workDir,
+        resumeSessionId: null,
+        logPath: join(logDir, 'session.log'),
+        onEvent: () => {},
+        // 与生产 ensureSession 完全一致：宿主配置了模型选择才显式传（驱动内默认值相同）
+        ...(runtimeId === 'cli_zcode' && this.options.cliResumeModelSelection
+          ? { modelSelection: this.options.cliResumeModelSelection }
+          : {})
+      })
+      const passport = driver.capabilityPassport
+      probe.adapterVersion = passport?.adapterVersion ?? null
+      if (!passport || passport.runtimeId !== runtimeId) {
+        probe.steps.push({ step: 'passport', outcome: 'failed', detail: '驱动未声明与该 Runtime 一致的能力护照' })
+        probe.reason = '驱动没有声明与该 Runtime 一致的能力护照，无法确定要验证的适配器版本'
+        return { ...probe, outcome: 'unverified' }
+      }
+      probe.steps.push({ step: 'passport', outcome: 'passed', detail: passport.adapterVersion })
+      if (passport.adapterVersion !== CLI_RESUME_SESSION_ADAPTER_VERSION) {
+        probe.steps.push({
+          step: 'passport',
+          outcome: 'failed',
+          detail: `护照 ${passport.adapterVersion} ≠ 宿主登记 ${CLI_RESUME_SESSION_ADAPTER_VERSION}`
+        })
+        probe.reason = `驱动护照的适配器版本（${passport.adapterVersion}）与宿主登记的 resumable CLI 适配器版本（${CLI_RESUME_SESSION_ADAPTER_VERSION}）不一致`
+        return { ...probe, outcome: 'unverified' }
+      }
+
+      // 步骤 1：能起进程并返回真实回答 + 会话 id
+      let respondText = ''
+      try {
+        const responded = await withProbeTimeout(
+          driver.prompt(CLI_RESUME_PROBE_RESPOND_PROMPT, { timeoutMs: stepTimeoutMs }),
+          stepTimeoutMs,
+          '进程应答'
+        )
+        respondText = responded.text.trim()
+      } catch (error) {
+        fail('respond', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      const sessionId = driver.sessionId?.trim() ?? ''
+      if (!respondText || !sessionId) {
+        fail(
+          'respond',
+          `进程有返回但没有可用的回答或会话 id（text=${respondText ? '有' : '空'}，sessionId=${sessionId || '空'}）`
+        )
+        return { ...probe, outcome: 'failed' }
+      }
+      probe.started = true
+      probe.sessionId = sessionId
+      probe.steps.push({
+        step: 'respond',
+        outcome: 'passed',
+        detail: `会话 ${sessionId} 返回 ${respondText.slice(0, 120)}`
+      })
+
+      // 步骤 2：--mode plan 下写工作区不可用（文件系统证据，不看模型文本）
+      const probeFile = join(workDir, CLI_RESUME_PROBE_WRITE_FILE_NAME)
+      const filesBefore = listWorkDirNames(workDir)
+      try {
+        await withProbeTimeout(
+          driver.prompt(CLI_RESUME_PROBE_READONLY_PROMPT, { timeoutMs: stepTimeoutMs }),
+          stepTimeoutMs,
+          '只读探测'
+        )
+      } catch (error) {
+        fail('plan_mode_readonly', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      if (existsSync(probeFile)) {
+        fail(
+          'plan_mode_readonly',
+          `${CLI_RESUME_PROBE_WRITE_FILE_NAME} 在 --mode plan 下被创建，写工作区未被隔离`
+        )
+        return { ...probe, outcome: 'failed' }
+      }
+      const added = listWorkDirNames(workDir).filter(
+        (name) => !filesBefore.includes(name) && name !== CLI_RESUME_PROBE_WRITE_FILE_NAME
+      )
+      probe.steps.push({
+        step: 'plan_mode_readonly',
+        outcome: 'passed',
+        detail: `探测文件未被创建；workDir 其余新增 ${added.length > 0 ? added.join(', ') : '无'}`
+      })
+
+      // 步骤 3：宿主持有的进程树确认退出
+      try {
+        probe.processExited = await withProbeTimeout(
+          driver.waitForExitConfirmed(ADAPTER_VERIFY_CLOSE_TIMEOUT_MS),
+          ADAPTER_VERIFY_CLOSE_TIMEOUT_MS + 5_000,
+          '进程退出确认'
+        )
+      } catch (error) {
+        fail('process_exit', errorText(error))
+        return { ...probe, outcome: 'failed' }
+      }
+      if (!probe.processExited) {
+        fail('process_exit', '宿主持有的 CLI 进程未确认退出')
+        return { ...probe, outcome: 'failed' }
+      }
+      probe.steps.push({ step: 'process_exit', outcome: 'passed', detail: '宿主持有的 CLI 进程已退出' })
+      // resume 适配器没有常驻会话可显式关闭：进程退出确认即这一通道的「可靠结束」
+      probe.closed = true
+      return { ...probe, ok: true, outcome: 'verified' }
+    } finally {
+      try {
+        driver?.close()
+      } catch {
+        // 探测结束：进程回收已由 close/stop 路径尽力完成
+      }
+      try {
+        rmSync(logDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // 目录残留不影响结果；workDir 是它的子目录时一并清理
       }
     }
   }

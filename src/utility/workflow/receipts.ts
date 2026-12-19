@@ -9,6 +9,7 @@
  */
 import type { ExecutorLookup } from '../../shared/workflow/executor-registry'
 import { digestOf } from './canonical'
+import type { AgentDelegationUsage } from './ade-execution-port'
 
 export interface OperationKeyInput {
   readonly projectId: string
@@ -50,6 +51,8 @@ export interface CallReceipt {
   readonly costUnknown: boolean
   /** 经 ADE 执行端口委派时的执行引用；图内与回执里都只保存引用，不复制执行细节。 */
   readonly executionRef?: string
+  /** 执行端口如实带出的用量与费用可知性（05A）；端口不带时省略，费用按未知处理。 */
+  readonly usage?: AgentDelegationUsage
   readonly recordedAt: number
 }
 

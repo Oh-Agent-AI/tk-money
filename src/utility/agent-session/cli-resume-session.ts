@@ -1,7 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { ResolvedCommand } from '../runtime/cli-detector'
 import { resolveCliCommand, toSpawnableCommand } from '../runtime/cli-detector'
+import {
+  buildZcodeProviderSpawnEnv,
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  type ZcodeModelSelection,
+  type ZcodeProviderSpawnEnv
+} from '../runtime/zcode-provider-runtime'
 import type { DshSessionEvent } from '../runtime/dsh-acp-client'
 import {
   captureProcessTreeAsync,
@@ -26,6 +33,13 @@ import { createStopTimeoutError, type AgentStopResult } from './stop-result'
  *
  * 与架构调研文档 §13.3 P3.2 的定位一致：「多轮但每轮一个进程」，
  * 能力上没有流式增量、工具卡与权限审批——事件只有 text / turn-end。
+ *
+ * 模型选择（2026-12-19 按 0.18.4 zcode.cjs 反查）：CLI 没有 --model 参数，headless
+ * 会话的模型来自 Provider Registry 的 defaultModelSelection / 会话持久化选择，
+ * 由 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE + ZCODE_PERSONAL_PROVIDER_CONFIG_FILE 两个
+ * 环境变量指定来源（ZCode 自己支持的机制，见 zcode-provider-runtime.ts）。边界：
+ * 模型不能按单次调用指定；每条消息消耗用户的 ZCode 套餐额度；会在用户 ZCode 历史
+ * 里留下会话；不支持根回合取消。
  */
 /**
  * CLEANUP-07：resumable CLI Runtime 列表由共享描述表派生，只剩 cli_zcode。
@@ -46,9 +60,10 @@ export const CLI_RESUME_SESSION_ADAPTER_VERSION = 'cli-resume-session/v1'
  * 代码只解析进程退出后的最终 JSON，没有增量事件、AbortSignal 取消、用量或
  * 结构化输出；对应能力是 `unsupported`（旧布尔值 streams=false /
  * structuredOutput=false 是同一个自报，不是验证记录）。native_session 和
- * session.resume 走的是 CLI 自己的 `--resume`，但尚无宿主针对
- * 当前指纹的验证记录，只能 `unverified`。工作区隔离（zcode --mode plan 等）
- * 也没有 HC-16 记录，不能声明 verified。
+ * session.resume 走的是 CLI 自己的 `--resume`；REL-06 的 resumable CLI 验证探针
+ * 已实现（AgentSessionService.verifyCliResumeAdapter），但当前指纹下的真实探针
+ * 还没有跑通过——独立 CLI 的账号 provider 需要 `zcode login bigmodel` 后才有
+ * 授权态（2026-12-19 实测），所以只能保持 `unverified`，不写静态已验证记录。
  */
 export function cliResumeSessionCapabilitySnapshot(
   runtimeId: CliResumeRuntimeId
@@ -84,8 +99,16 @@ export interface CliResumeSessionOptions {
   resumeSessionId?: string | null
   logPath: string
   onEvent?: (event: DshSessionEvent) => void
+  /**
+   * 宿主可配置的模型选择（ZCode Personal Provider Config 的 defaultModelSelection）。
+   * 不传时用 DEFAULT_CLI_ZCODE_MODEL_SELECTION（桌面版当前在用的账号模型）。
+   * CLI 没有 --model 参数；模型按这条链路进入会话，不能按单次调用指定。
+   */
+  modelSelection?: ZcodeModelSelection
   /** 测试注入：跳过 resolveCliCommand */
   commandOverride?: ResolvedCommand
+  /** 测试注入：跳过真实的 Provider 环境解析/写文件（null = 显式不注入环境；undefined = 真实解析） */
+  providerEnvOverride?: ZcodeProviderSpawnEnv | null
 }
 
 export interface CliResumePromptResult {
@@ -116,7 +139,8 @@ function buildPromptArgs(
     '--no-color',
     '--cwd',
     opts.workDir,
-    // zcode 不接受模型/effort 参数（模型在 ZCode 内选择）
+    // CLI 没有 --model 参数（0.18.4 实测）：模型经环境变量指向的 Provider Config
+    // defaultModelSelection 进入会话（见 zcode-provider-runtime.ts），不能按调用指定
     ...(sessionId ? ['--resume', sessionId] : [])
   ]
 }
@@ -240,7 +264,8 @@ function runProcess(
   args: string[],
   workDir: string,
   timeoutMs: number,
-  onProcess?: (proc: CliTrackedProcess) => void
+  onProcess?: (proc: CliTrackedProcess) => void,
+  extraEnv?: Record<string, string>
 ): Promise<RunProcessResult> {
   return new Promise((resolve, reject) => {
     let stdoutBuf = ''
@@ -252,7 +277,8 @@ function runProcess(
       cwd: workDir,
       shell: false,
       windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
     })
     let exited = false
     let resolveExited!: () => void
@@ -374,13 +400,27 @@ export class CliResumeSession implements AgentSessionHandle {
   private warnedMissingSessionId = false
   /** 当前回合自 spawn 的 CLI 进程（只用于宿主自有的 Stop Run 隔离） */
   private activeProcess: CliTrackedProcess | null = null
+  /** 生效的模型选择：宿主显式配置优先，否则用桌面版当前模型的默认值 */
+  readonly modelSelection: ZcodeModelSelection
   readonly capabilities = { streams: false, structuredOutput: false } as const
   /** SPEC V0.1 capability passport: driver declaration only (no verified claims). */
   readonly capabilityPassport: AgentCapabilitySnapshot
 
   constructor(private readonly opts: CliResumeSessionOptions) {
     this.currentSessionId = opts.resumeSessionId ?? null
+    this.modelSelection = opts.modelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION
     this.capabilityPassport = cliResumeSessionCapabilitySnapshot(opts.runtimeId)
+  }
+
+  /**
+   * 一次 spawn 的 Provider 运行时环境。测试注入优先；否则真实解析——
+   * Built-in 路径解析不出来时返回 null（不注入任何 Provider 环境变量，
+   * 让 CLI 自己报出明确错误，而不是只注入一半触发成对校验错误）。
+   */
+  private resolveProviderEnv(): ZcodeProviderSpawnEnv | null {
+    if (this.opts.providerEnvOverride !== undefined) return this.opts.providerEnvOverride
+    // Personal Provider Config 放宿主自己的会话日志目录，不放 Agent 工作区
+    return buildZcodeProviderSpawnEnv(dirname(this.opts.logPath), this.modelSelection)
   }
 
   get sessionId(): string {
@@ -422,9 +462,11 @@ export class CliResumeSession implements AgentSessionHandle {
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
     const args = buildPromptArgs(this.opts, trimmed, this.currentSessionId)
+    const providerEnv = this.resolveProviderEnv()
+    const selectionLabel = `${this.modelSelection.providerId}/${this.modelSelection.modelId}${this.modelSelection.reasoningLevel ? `@${this.modelSelection.reasoningLevel}` : ''}`
     safeAppendLog(
       this.opts.logPath,
-      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} timeoutMs=${timeoutMs}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} timeoutMs=${timeoutMs} model=${selectionLabel} providerEnv=${providerEnv?.personalProviderConfigPath ?? 'none'}\n`
     )
 
     let procRef: CliTrackedProcess | null = null
@@ -440,7 +482,8 @@ export class CliResumeSession implements AgentSessionHandle {
         (proc) => {
           procRef = proc
           this.activeProcess = proc
-        }
+        },
+        providerEnv?.env
       )
       stdout = result.stdout
       stderr = result.stderr

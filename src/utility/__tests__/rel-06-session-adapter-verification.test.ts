@@ -5,7 +5,7 @@
  * 任何一步不过都写 failed/unverified 并带原因。验证记录与同一 Runtime 上的 Codex workspace
  * 探测记录分属两条通道，互不冲掉。
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -25,6 +25,9 @@ import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
+import { CLI_RESUME_SESSION_ADAPTER_VERSION, type CliResumeSessionOptions } from '../agent-session/cli-resume-session'
+import type { CliResumeSession } from '../agent-session/cli-resume-session'
+import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
 import type { AgentSessionHandle } from '../agent-session/session-handle'
 import { resolveSessionCapabilityPassport } from '../agent-session/session-capabilities'
@@ -455,16 +458,19 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     expect(nativeSessionRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsNativeSession).toBe(true)
   })
 
-  it('非常驻会话的 Runtime 没有可握手的适配器：不探测、不写记录', async () => {
+  it('没有任何验证路径的 Runtime（local_builtin）不探测、不写记录；cli_zcode 走 resume 探测通道', async () => {
     usePolicy('when_verified')
     const { store, service, drivers } = setup()
 
-    const zcode = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
     const builtin = await ensureSessionAdapterVerified({ service, store, runtimeId: 'local_builtin' })
 
-    expect(zcode.status).toBe('not_applicable')
     expect(builtin.status).toBe('not_applicable')
     expect(drivers).toHaveLength(0)
+    // cli_zcode 的验证走 resumable CLI 探测通道（见下方「resumable CLI 适配器」用例，
+    // 那里注入 createCliSession 假驱动，不 spawn 真实 CLI）。这里只对 local_builtin
+    // 触发验证，确认没有验证路径的 Runtime 保持 not_applicable 且零记录。
+    const zcodeFingerprint = service.sessionAdapterFingerprint('cli_zcode')
+    expect(zcodeFingerprint).not.toBeNull()
     expect(listRuntimeAdapterObservations(store)).toHaveLength(0)
   })
 })
@@ -518,6 +524,208 @@ describe('同一 Runtime 上的 workspace 适配器与会话适配器分属两�
       [CODEX_WORKSPACE_ADAPTER_SOURCE, SESSION_ADAPTER_VERIFICATION_SOURCE].sort()
     )
     expect(workspaceRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsWorkspace).toBe(true)
+  })
+})
+
+describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
+  interface CliProbeBehavior {
+    respondText?: string
+    /** null = 驱动拿不到会话 id */
+    respondSessionId?: string | null
+    respondError?: string
+    /** 第二条 prompt 是否模拟真实写入（探测必须因此判 failed） */
+    secondPromptCreatesFile?: boolean
+    exitConfirmed?: boolean
+    adapterVersion?: string
+  }
+
+  class FakeCliResumeDriver {
+    readonly capabilities = { streams: false, structuredOutput: false } as const
+    prompts: string[] = []
+    driverOptions: CliResumeSessionOptions
+
+    constructor(options: CliResumeSessionOptions, private readonly behavior: CliProbeBehavior) {
+      this.driverOptions = options
+    }
+
+    get capabilityPassport(): AgentCapabilitySnapshot {
+      return createAgentDriverCapabilitySnapshot({
+        runtimeId: 'cli_zcode',
+        adapterVersion: this.behavior.adapterVersion ?? CLI_RESUME_SESSION_ADAPTER_VERSION,
+        claims: [
+          { key: 'native_session', state: 'unverified' },
+          { key: 'session.resume', state: 'unverified' }
+        ]
+      })
+    }
+
+    get sessionId(): string {
+      return this.behavior.respondSessionId === null ? '' : 'sess-cli-probe-1'
+    }
+
+    get isClosed(): boolean {
+      return true
+    }
+
+    async start(): Promise<{ sessionId: string }> {
+      return { sessionId: '' }
+    }
+
+    async prompt(text: string): Promise<{ stopReason: string; text: string }> {
+      this.prompts.push(text)
+      if (this.behavior.respondError) throw new Error(this.behavior.respondError)
+      if (this.prompts.length === 1) {
+        return { stopReason: 'end_turn', text: this.behavior.respondText ?? 'ready' }
+      }
+      // 第二条 prompt：模拟模型真的在 workDir 里写出了文件（plan 模式失守的情形）
+      if (this.behavior.secondPromptCreatesFile) {
+        writeFileSync(join(this.driverOptions.workDir, 'tk-money-probe-write.txt'), 'probe', 'utf-8')
+      }
+      return { stopReason: 'end_turn', text: 'blocked' }
+    }
+
+    close(): void {}
+
+    async waitForExit(): Promise<void> {}
+
+    async waitForExitConfirmed(): Promise<boolean> {
+      return this.behavior.exitConfirmed ?? true
+    }
+
+    async stopOwnedProcess(): Promise<AgentStopResult> {
+      return {
+        outcome: 'stopped',
+        scope: 'process',
+        confirmed: true,
+        mechanism: 'process_tree',
+        descendants: 'isolated',
+        processExited: true
+      }
+    }
+  }
+
+  function setupCli(
+    behavior: CliProbeBehavior = {},
+    serviceOptions: { cliResumeModelSelection?: ZcodeModelSelection } = {}
+  ): { store: AdeStore; service: AgentSessionService; drivers: FakeCliResumeDriver[]; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-cli-'))
+    tempDirs.push(dir)
+    const store = new AdeStore(':memory:')
+    const drivers: FakeCliResumeDriver[] = []
+    const service = new AgentSessionService(store, {
+      dataDir: dir,
+      ...serviceOptions,
+      createCliSession: (cliOptions) => {
+        const fake = new FakeCliResumeDriver(cliOptions, behavior)
+        drivers.push(fake)
+        return fake as unknown as CliResumeSession
+      }
+    })
+    disposers.push(async () => {
+      await service.closeAllAndWait()
+      store.close()
+    })
+    return { store, service, drivers, dir }
+  }
+
+  it('两条只读 prompt 全过才写 verified：步骤、指纹与 native_session 准入一致', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setupCli()
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+
+    expect(verification.status).toBe('verified')
+    expect(verification.probe).toMatchObject({
+      ok: true,
+      outcome: 'verified',
+      started: true,
+      closed: true,
+      processExited: true,
+      adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+      sessionId: 'sess-cli-probe-1'
+    })
+    expect(verification.probe?.steps.map((step) => step.step)).toEqual([
+      'passport', 'respond', 'plan_mode_readonly', 'process_exit'
+    ])
+    const expected = service.sessionAdapterFingerprint('cli_zcode')!
+    expect(sessionRows(store, 'cli_zcode')).toHaveLength(1)
+    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({
+      runtime: 'cli_zcode',
+      adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+      os: process.platform,
+      configDigest: expected.configDigest,
+      result: 'verified',
+      source: SESSION_ADAPTER_VERIFICATION_SOURCE
+    })
+    // 探测用的就是生产构造：resume 适配器拿不到宿主 MCP 声明（toolChannel=none）
+    expect(drivers).toHaveLength(1)
+    expect(drivers[0]!.driverOptions.resumeSessionId).toBeNull()
+    expect(drivers[0]!.driverOptions.workDir.endsWith('work')).toBe(true)
+    expect(drivers[0]!.prompts).toHaveLength(2)
+    // 准入读到这条记录
+    expect(nativeSessionRuntimeCapability('cli_zcode', hostRuntimeAdapterCapabilityOptions(store, 'cli_zcode')).supportsNativeSession).toBe(true)
+  })
+
+  it('plan 模式没有隔离住写入（探测文件真的被创建）：写 failed 并点名文件', async () => {
+    usePolicy('when_verified')
+    const { store, service } = setupCli({ secondPromptCreatesFile: true })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+
+    expect(verification.status).toBe('failed')
+    expect(verification.result).toBe('failed')
+    expect(verification.reason).toContain('tk-money-probe-write.txt')
+    expect(verification.probe?.steps.find((step) => step.step === 'plan_mode_readonly')).toMatchObject({
+      outcome: 'failed'
+    })
+    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
+    expect(nativeSessionRuntimeCapability('cli_zcode', hostRuntimeAdapterCapabilityOptions(store, 'cli_zcode')).supportsNativeSession).toBe(false)
+  })
+
+  it('respond 拿不到会话 id：failed，后续消息无法续接的适配器不配 verified', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setupCli({ respondSessionId: null })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+
+    expect(verification.status).toBe('failed')
+    expect(verification.reason).toContain('sessionId')
+    expect(verification.probe?.started).toBe(false)
+    expect(drivers[0]!.prompts).toHaveLength(1)
+    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
+  })
+
+  it('CLI 进程起不来（respond 抛错）：failed 并带真实错误', async () => {
+    usePolicy('when_verified')
+    const { store, service } = setupCli({ respondError: 'zcode 退出码 1：Select a model before sending a message' })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+
+    expect(verification.status).toBe('failed')
+    expect(verification.reason).toContain('Select a model')
+    expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({ result: 'failed' })
+  })
+
+  it('宿主模型选择参与指纹：换模型后 configDigest 变化，旧记录被替换', async () => {
+    usePolicy('when_verified')
+    const selectionA = { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.4', reasoningLevel: 'max' }
+    const selectionB = { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.3', reasoningLevel: 'max' }
+    const withA = setupCli({}, { cliResumeModelSelection: selectionA })
+    const withB = setupCli({}, { cliResumeModelSelection: selectionB })
+
+    await ensureSessionAdapterVerified({ service: withA.service, store: withA.store, runtimeId: 'cli_zcode' })
+    const digestA = withA.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
+
+    await ensureSessionAdapterVerified({ service: withB.service, store: withB.store, runtimeId: 'cli_zcode' })
+    const digestB = withB.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
+
+    expect(digestA).not.toBe(digestB)
+    expect(withB.drivers[0]!.driverOptions.modelSelection).toEqual(selectionB)
+    // selectionA 就是默认模型：不配置时的摘要应与它一致、与换掉的模型不同
+    const defaultSetup = setupCli()
+    const digestDefault = defaultSetup.service.sessionAdapterFingerprint('cli_zcode')!.configDigest
+    expect(digestDefault).toBe(digestA)
+    expect(digestDefault).not.toBe(digestB)
   })
 })
 

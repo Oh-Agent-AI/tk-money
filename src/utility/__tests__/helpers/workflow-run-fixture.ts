@@ -1,11 +1,18 @@
 /**
  * V1.5-04 运行实验的公共装配：03 夹具的模拟执行器 + 经 ADE 执行端口调用的模拟 Agent。
  * 图内的 agent 步骤一律通过端口委派；端口记录收到的请求，可注入故障。
- * 这里是测试数据层，允许出现领域词汇；src/utility/workflow/ 的通用层由 WK01 静态检查守护。
+ * 05B 起每个夹具自带一个宿主数据库（临时目录里的 SQLite 文件）：
+ * 运行关联、取消意图与条目投影都落在这个库里，workflow_runs.project_id 外键指向 projects，
+ * 所以夹具把测试项目登记成真实项目行。这里是测试数据层，允许出现领域词汇；
+ * src/utility/workflow/ 的通用层由 WK01 静态检查守护。
  */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { MemorySaver } from '@langchain/langgraph'
 import { ProjectArtifactStore } from '../../../shared/workflow/artifact-scope'
 import type { WorkflowKit } from '../../../shared/workflow/kit-contract'
+import { AdeStore } from '../../db/store'
 import { AuthorityGrant } from '../../workflow/authority'
 import type { AdeExecutionPort, AgentDelegationRequest, AgentDelegationResult } from '../../workflow/ade-execution-port'
 import { compileKit } from '../../workflow/compile'
@@ -148,7 +155,16 @@ export interface RunFixture {
   readonly coordinator: WorkflowRunCoordinator
   readonly artifacts: ProjectArtifactStore
   readonly receiptStore: ReceiptStore
+  /** 宿主数据库：运行关联落在这里；dataDir 是所在的临时目录，测试结束后整体删掉。 */
+  readonly store: AdeStore
+  readonly dataDir: string
   readonly projectId: string
+}
+
+/** 关闭夹具数据库并删除临时目录；测试的 afterEach 里调用，避免临时文件堆积。 */
+export function disposeRunFixture(fixture: RunFixture): void {
+  fixture.store.close()
+  rmSync(fixture.dataDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
 }
 
 export interface RunFixtureOptions {
@@ -175,10 +191,19 @@ export function createRunFixture(options: RunFixtureOptions = {}): RunFixture {
   const grant = createGrant(projectId, options.extraGrant)
   const artifacts = new ProjectArtifactStore(projectId)
   const receiptStore = new ReceiptStore()
+  // 每个夹具一个独立的 SQLite 文件：运行关联的落库与跨实例行为在这上面验证
+  const dataDir = mkdtempSync(join(tmpdir(), 'tk-money-run-fixture-'))
+  const store = new AdeStore(join(dataDir, 'store.sqlite'))
+  // workflow_runs.project_id 外键指向 projects：把测试项目登记成真实项目行
+  const now = new Date().toISOString()
+  store.db
+    .prepare('INSERT INTO projects (id, name, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(projectId, `夹具项目 ${projectId}`, '夹具', now, now)
   const coordinator = new WorkflowRunCoordinator({
     registry,
     grant,
     port: mock.port,
+    store,
     checkpointer: options.checkpointer,
     artifacts: options.keepArtifacts === false ? undefined : artifacts,
     receiptStore
@@ -191,6 +216,8 @@ export function createRunFixture(options: RunFixtureOptions = {}): RunFixture {
     coordinator,
     artifacts,
     receiptStore,
+    store,
+    dataDir,
     projectId
   }
 }

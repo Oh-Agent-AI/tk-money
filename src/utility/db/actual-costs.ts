@@ -235,6 +235,11 @@ export function listProductionReservations(
 /** 释放过期预占必须带上的明确确认：人工已向供应商核实，这笔调用没有执行、没有扣费。 */
 export interface ReleaseReservationOptions {
   readonly confirmNotCharged?: boolean
+  /**
+   * 自动释放时的归属声明：这笔预占属于这一次运行。行上的 run_id 与它不一致就在事务内拒绝——
+   * 只有创建并持有这笔预占的运行才能自动释放它，不能释放别的运行正在用的预占。人工释放不带它。
+   */
+  readonly expectedRunId?: string
 }
 
 /**
@@ -242,6 +247,7 @@ export interface ReleaseReservationOptions {
  * 已绑定真实凭证的预占（供应商已经回执，金额可能还未知）只能按实际金额结算，任何状态下都不能释放：
  * 释放等于宣称「未扣费」，同一业务键随后可以重新预占，供应商会被再调一次。
  * 过期的预占结果未知，默认不能释放；带 confirmNotCharged 的明确确认可以释放。
+ * 归属核对（expectedRunId）与状态核对、写入在同一个事务里：读与写之间不会有别的状态变化插进来。
  * 释放不丢失对账路径：迟到的真实凭证仍可把已释放的预占补结算；迟到的凭证金额未知时，
  * 「已释放」的结论被推翻，预占撤回释放、回到待对账（见 recordActualCost）。
  */
@@ -260,6 +266,12 @@ export function releaseReservation(
       .get(reservationId) as unknown as ReservationRow | undefined
     if (!row) throw new Error('生产费用预占不存在')
     if (row.status === 'released') return readReservation(store, row.id)!
+    // 已经释放的不用再核对归属：这次调用不改变任何状态
+    if (options.expectedRunId !== undefined && row.run_id !== options.expectedRunId) {
+      throw new Error(
+        `生产费用预占属于运行 ${row.run_id ?? '（无）'}，不属于运行 ${options.expectedRunId}，本次运行不能释放它`
+      )
+    }
     if (row.status === 'settled') throw new Error('已结算的生产费用预占不能释放')
     if (row.receipt_id) throw new Error('已绑定真实凭证的费用预占只能按实际金额结算，不能按未扣费释放')
     if (row.status === 'expired' && !options.confirmNotCharged) {
