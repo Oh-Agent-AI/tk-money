@@ -14,6 +14,8 @@ import {
   dshAcpSessionCapabilitySnapshot,
   type AcpMcpServer
 } from '../runtime/dsh-acp-client'
+import { CLI_RESUME_SESSION_ADAPTER_VERSION } from '../agent-session/cli-resume-session'
+import { DEFAULT_CLI_ZCODE_MODEL_SELECTION } from '../runtime/zcode-provider-runtime'
 import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
 import {
   captureRequests,
@@ -357,8 +359,19 @@ describe('Antigravity session adapter fingerprint', () => {
           mcpToolNames: [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].map((tool) => tool.name)
         })
       )
-      // 对照：zcode/claude 不是常驻会话驱动，没有指纹
-      expect(service.sessionAdapterFingerprint('cli_zcode')).toBeNull()
+      // 对照：zcode 走 resumable CLI 通道有自己的指纹（模型选择参与摘要）；claude 无会话
+      const zcode = service.sessionAdapterFingerprint('cli_zcode')
+      expect(zcode).not.toBeNull()
+      expect(zcode!.adapterVersion).toBe(CLI_RESUME_SESSION_ADAPTER_VERSION)
+      expect(zcode!.configDigest).toBe(
+        sessionAdapterConfigDigest({
+          mcpToolNames: null,
+          cliResume: {
+            kind: 'cli-resume-handshake/v1',
+            modelSelection: DEFAULT_CLI_ZCODE_MODEL_SELECTION
+          }
+        })
+      )
       expect(service.sessionAdapterFingerprint('cli_claude')).toBeNull()
     } finally {
       service.closeAll()

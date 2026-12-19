@@ -39,7 +39,9 @@ function makeOptions(
     resumeSessionId: resumeSessionId ?? null,
     logPath: join(tempRoot, 'session.log'),
     onEvent: (event) => events.push(event),
-    commandOverride: commandFor(script)
+    commandOverride: commandFor(script),
+    // 单测不碰真实 ZCode 安装：显式关闭 Provider 环境注入
+    providerEnvOverride: null
   }
 }
 
@@ -126,5 +128,153 @@ process.stdout.write(JSON.stringify({ result: 'no id here' }) + '\\n')
     expect(session.isClosed).toBe(true)
     await expect(session.prompt('after close')).rejects.toThrow(/already closed/)
     await session.waitForExit()
+  })
+
+  it('injects the provider runtime env into the spawned CLI process', async () => {
+    const script = join(tempRoot, 'fake-zcode-env.mjs')
+    writeFileSync(
+      script,
+      [
+        "process.stdout.write(JSON.stringify({",
+        "  sessionId: 'sess-env1',",
+        "  result: 'builtin=' + (process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? '') +",
+        "          '|personal=' + (process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? '')",
+        "}) + '\\n')",
+        ""
+      ].join('\n'),
+      'utf-8'
+    )
+
+    const session = new CliResumeSession({
+      ...makeOptions('cli_zcode', script),
+      providerEnvOverride: {
+        env: {
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '/fake/builtin/zcode-builtin.json',
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: '/fake/state/zcode-provider-config.json'
+        },
+        personalProviderConfigPath: '/fake/state/zcode-provider-config.json'
+      }
+    })
+    const result = await session.prompt('env probe')
+    expect(result.text).toBe(
+      'builtin=/fake/builtin/zcode-builtin.json|personal=/fake/state/zcode-provider-config.json'
+    )
+    // 默认模型选择是桌面版当前在用的账号模型
+    expect(session.modelSelection).toEqual({
+      providerId: 'account:bigmodel-individual-coding-plan',
+      modelId: 'GLM-5.4',
+      reasoningLevel: 'max'
+    })
+    const log = readFileSync(join(tempRoot, 'session.log'), 'utf-8')
+    expect(log).toContain('model=account:bigmodel-individual-coding-plan/GLM-5.4@max')
+    expect(log).toContain('providerEnv=/fake/state/zcode-provider-config.json')
+  })
+
+  it('passes a host-configured model selection into the log and exposes it', async () => {
+    const script = join(tempRoot, 'fake-zcode.mjs')
+    writeFileSync(script, ZCODE_SCRIPT, 'utf-8')
+
+    const session = new CliResumeSession({
+      ...makeOptions('cli_zcode', script),
+      modelSelection: { providerId: 'account:bigmodel-individual-coding-plan', modelId: 'GLM-5.3' }
+    })
+    await session.prompt('hello')
+    expect(session.modelSelection).toEqual({
+      providerId: 'account:bigmodel-individual-coding-plan',
+      modelId: 'GLM-5.3'
+    })
+    const log = readFileSync(join(tempRoot, 'session.log'), 'utf-8')
+    expect(log).toContain('model=account:bigmodel-individual-coding-plan/GLM-5.3')
+  })
+
+  it('runs without provider env injection when explicitly disabled (providerEnvOverride=null)', async () => {
+    const script = join(tempRoot, 'fake-zcode-env.mjs')
+    writeFileSync(
+      script,
+      [
+        "process.stdout.write(JSON.stringify({",
+        "  sessionId: 'sess-env2',",
+        "  result: 'builtin=' + (process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? '<unset>') +",
+        "          '|personal=' + (process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? '<unset>')",
+        "}) + '\\n')",
+        ""
+      ].join('\n'),
+      'utf-8'
+    )
+
+    // 屏蔽运行环境里可能继承的 ZCode 变量，验证「显式关闭=不注入」本身
+    const previousBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+    const previousPersonal = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+    delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+    delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+    try {
+      const session = new CliResumeSession(makeOptions('cli_zcode', script))
+      const result = await session.prompt('env probe')
+      expect(result.text).toBe('builtin=<unset>|personal=<unset>')
+      const log = readFileSync(join(tempRoot, 'session.log'), 'utf-8')
+      expect(log).toContain('providerEnv=none')
+    } finally {
+      if (previousBuiltin !== undefined) process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = previousBuiltin
+      if (previousPersonal !== undefined) process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = previousPersonal
+    }
+  })
+
+  it('resolves provider env from the environment and writes the merged personal config', async () => {
+    const script = join(tempRoot, 'fake-zcode-env.mjs')
+    writeFileSync(
+      script,
+      [
+        "import { readFileSync } from 'node:fs'",
+        "const personalPath = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? ''",
+        "let selection = 'unreadable'",
+        "try { selection = JSON.parse(readFileSync(personalPath, 'utf-8')).config.defaultModelSelection.modelId } catch {}",
+        "process.stdout.write(JSON.stringify({",
+        "  sessionId: 'sess-env3',",
+        "  result: 'builtin=' + (process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? '<unset>') +",
+        "          '|selection=' + selection",
+        "}) + '\\n')",
+        ""
+      ].join('\n'),
+      'utf-8'
+    )
+
+    // 真实解析路径走继承环境：Built-in 指向假文件，Personal 指向用户配置（含规则键）
+    const fakeBuiltin = join(tempRoot, 'fake-builtin.json')
+    writeFileSync(fakeBuiltin, '{"schemaVersion":1}', 'utf-8')
+    const userConfigPath = join(tempRoot, 'user-provider-config.json')
+    writeFileSync(
+      userConfigPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        config: { providerConfigRules: { providerRules: [{ providerId: 'user-rule' }] } }
+      }),
+      'utf-8'
+    )
+    const previousBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+    const previousPersonal = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+    process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = fakeBuiltin
+    process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = userConfigPath
+    try {
+      // providerEnvOverride 显式 undefined：走真实解析路径（makeOptions 里的 null 只是默认占位）
+      const session = new CliResumeSession({
+        ...makeOptions('cli_zcode', script),
+        providerEnvOverride: undefined
+      })
+      const result = await session.prompt('env probe')
+      expect(result.text).toBe(`builtin=${fakeBuiltin}|selection=GLM-5.4`)
+      // 驱动把合并后的 Provider Config 写进会话日志目录（不带用户 defaultModelSelection 的旧值）
+      const written = JSON.parse(
+        readFileSync(join(tempRoot, 'zcode-provider-config.json'), 'utf-8')
+      )
+      expect(written.config.defaultModelSelection.modelId).toBe('GLM-5.4')
+      expect(written.config.providerConfigRules.providerRules).toEqual([{ providerId: 'user-rule' }])
+      const log = readFileSync(join(tempRoot, 'session.log'), 'utf-8')
+      expect(log).toContain(`providerEnv=${join(tempRoot, 'zcode-provider-config.json')}`)
+    } finally {
+      if (previousBuiltin === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+      else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = previousBuiltin
+      if (previousPersonal === undefined) delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+      else process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = previousPersonal
+    }
   })
 })

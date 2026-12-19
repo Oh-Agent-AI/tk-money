@@ -64,7 +64,7 @@ export interface SessionAdapterFingerprint {
 }
 
 export interface SessionAdapterProbeStep {
-  step: 'passport' | 'start' | 'close' | 'process_exit'
+  step: 'passport' | 'start' | 'respond' | 'plan_mode_readonly' | 'close' | 'process_exit'
   outcome: 'passed' | 'failed'
   detail: string
 }
@@ -111,16 +111,26 @@ export interface SessionAdapterVerification {
   probe: SessionAdapterProbe | null
 }
 
-/** Canonical content whose sha256 is the session adapter configDigest (no secrets, no paths). */
-export function sessionAdapterConfigDigest(input: { mcpToolNames: readonly string[] | null }): string {
+/**
+ * Canonical content whose sha256 is the session adapter configDigest (no secrets, no paths).
+ * `cliResume` only participates when the fingerprint is for a resumable-CLI adapter
+ * (model selection changes what such a session can do); omitting it keeps the digest
+ * byte-identical for the resident-driver fingerprints recorded before REL-06 covered them.
+ */
+export function sessionAdapterConfigDigest(input: {
+  mcpToolNames: readonly string[] | null
+  cliResume?: {
+    kind: string
+    modelSelection: { providerId: string; modelId: string; reasoningLevel?: string }
+  } | null
+}): string {
+  const payload: Record<string, unknown> = {
+    adapter: 'session-handshake/v1',
+    adeMcp: input.mcpToolNames === null ? 'none' : [...input.mcpToolNames].sort()
+  }
+  if (input.cliResume) payload.cliResume = input.cliResume
   return 'sha256:' + createHash('sha256')
-    .update(
-      JSON.stringify({
-        adapter: 'session-handshake/v1',
-        adeMcp: input.mcpToolNames === null ? 'none' : [...input.mcpToolNames].sort()
-      }),
-      'utf-8'
-    )
+    .update(JSON.stringify(payload), 'utf-8')
     .digest('hex')
 }
 
@@ -199,7 +209,7 @@ export async function verifyAndRecordSessionAdapter(
     return {
       status: 'not_applicable',
       result: 'unverified',
-      reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/agy/codex），没有可握手的会话适配器`,
+      reason: `Runtime ${runtimeId} 不是可验证的会话适配器（常驻驱动 dsh/mcode/agy/codex 或已配置模型选择的 resumable CLI），没有可握手/可探测的适配器`,
       observation: null,
       probe: null
     }
@@ -291,7 +301,7 @@ export function ensureSessionAdapterVerified(input: {
   if (!service?.sessionAdapterFingerprint || !verifyAdapter || !expected) {
     return skip(
       'not_applicable',
-      `Runtime ${runtimeId} 没有可握手的常驻会话适配器（或宿主没有会话服务），无需验证`
+      `Runtime ${runtimeId} 没有可验证的会话适配器（或宿主没有会话服务），无需验证`
     )
   }
   // 方法必须带着服务实例调用（内部读取 mcpEnabled / adeMcp）
