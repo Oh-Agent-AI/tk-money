@@ -12,7 +12,7 @@
 
 ```sh
 export PATH="$HOME/tools/ffmpeg-evermeet/ffmpeg:$HOME/tools/ffmpeg-evermeet/ffprobe:$HOME/tools/node-dist/node-v24.22.3-darwin-x64/bin:$PATH"
-cd /Users/em/project/tk-money/.worktrees/v1.5-05b-runs
+cd .worktrees/v1.5-05b-runs   # 仓库根目录下的作业 worktree
 ```
 
 | 命令 | 结果 |
