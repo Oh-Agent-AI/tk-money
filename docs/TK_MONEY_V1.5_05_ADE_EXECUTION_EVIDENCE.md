@@ -1,6 +1,6 @@
 # V1.5-05 · ADE 执行与停止 · 集成证据
 
-分支 `feat/v1.5-05-ade-execution`（worktree `.worktrees/v1.5-05`），基于 `caffccb`（第二轮复审修正的末位），另合入了第三轮复审修正。第五轮复审修正 WF-09 … WF-12 在自主分支 `fix/v1.5-05-review-wf09-12`（worktree `.worktrees/fix-wf09-12`，基于 `871a8ef`），第六轮复审修正 WF-13 … WF-15 在自主分支 `fix/v1.5-05-review-wf13-15`（worktree `.worktrees/fix-wf13-15`，基于 `1106dc7`），第七轮复审修正 WF-16 在自主分支 `fix/v1.5-05-review-wf16`（worktree `.worktrees/fix-wf16`，基于 `55a5240`）。**都未合并进 dev。** 规格：`docs/TK_MONEY_V1.5_ITERATIONS_REV1.3/05_ADE 执行与停止.md`、`00_共用约束.md`、`docs/TK_MONEY_V1.5_WORKFLOW_KIT_SPEC_V0.1.md` §5。
+分支 `feat/v1.5-05-ade-execution`（worktree `.worktrees/v1.5-05`），基于 `caffccb`（第二轮复审修正的末位），另合入了第三轮复审修正。第五轮复审修正 WF-09 … WF-12 在自主分支 `fix/v1.5-05-review-wf09-12`（worktree `.worktrees/fix-wf09-12`，基于 `871a8ef`），第六轮复审修正 WF-13 … WF-15 在自主分支 `fix/v1.5-05-review-wf13-15`（worktree `.worktrees/fix-wf13-15`，基于 `1106dc7`），第七轮复审修正 WF-16 在自主分支 `fix/v1.5-05-review-wf16`（worktree `.worktrees/fix-wf16`，基于 `55a5240`）。**已合并进 dev**：集成分支末位 `db37634` 以 `--no-ff` 合并为 `4dade10`（父提交 `7486c95` 与 `db37634`），并已推送 `origin/dev`；第八轮复审通过，WF-01 … WF-16 全部关闭，新增的 WF-17（免费与订阅计费缺执行去重）归入 06A。规格：`docs/TK_MONEY_V1.5_ITERATIONS_REV1.3/05_ADE 执行与停止.md`、`00_共用约束.md`、`docs/TK_MONEY_V1.5_WORKFLOW_KIT_SPEC_V0.1.md` §5。
 
 分线证据（各自含工人的原始报告与主控的复审修正）：[05A 真实委派端口](TK_MONEY_V1.5_05A_DELEGATION_PORT_EVIDENCE.md)、[05B 运行关联落库](TK_MONEY_V1.5_05B_RUN_RECORDS_EVIDENCE.md)、[ZCode 通道](TK_MONEY_ZCODE_CHANNEL_EVIDENCE.md)、[05C 宿主入口](TK_MONEY_V1.5_05C_HOST_ENTRY_EVIDENCE.md)。
 
@@ -22,6 +22,10 @@
 | `e2be364` | 第六轮复审修正 WF-13 / WF-14 / WF-15，自主分支 `fix/v1.5-05-review-wf13-15`（基于 `1106dc7`，见 §4.4） |
 | `55a5240` | 第六轮的证据文档（本文 §4.4 / §6 / §8 / §9 第 9 条，05A §9） |
 | `39e4353` | 第七轮复审修正 WF-16，自主分支 `fix/v1.5-05-review-wf16`（基于 `55a5240`，见 §4.5） |
+| `db37634` | 第七轮的证据文档（本文 §4.5 / §6 / §8 / §9） |
+| `4dade10` | 集成分支合并进 dev（`--no-ff`），已推送 `origin/dev`；合并后的全量回归与合并前一致（§6） |
+
+后续的产品集成（Kit 目录、执行契约、静态试算、Task 启动、产物与签收、管家工具与界面）另见 [05D 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)。
 
 ## 2. 现在能做什么
 
