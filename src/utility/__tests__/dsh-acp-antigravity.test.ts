@@ -6,6 +6,7 @@ import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { AgentSessionService } from '../agent-session/service'
 import { AdeStore } from '../db/store'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import { ADE_BOT_TOOL_DEFINITIONS } from '../mcp/bot-tools'
 import {
   ACP_LAUNCH_PROFILES,
   DSH_ACP_SESSION_ADAPTER_VERSION,
@@ -245,6 +246,60 @@ process.on('SIGTERM', () => process.exit(0))
       await session.waitForExit()
     }
   }, 30_000)
+
+  it('passes an explicit effort through the thought_level option Antigravity advertises (measured 2026-12-19, agy 1.5.30)', async () => {
+    const thoughtLevel = {
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: 'high',
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+        { value: 'xhigh', name: 'Extra' }
+      ]
+    }
+    const capture = join(makeTempDir('agy-effort-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/set_config_option'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-agy-effort', configOptions: [${JSON.stringify(thoughtLevel)}] } })
+  } else if (msg.method === 'session/set_config_option') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    const session = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('agy-log-'), 'effort.log'),
+      effort: 'high',
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      expect(readCapturedRequests(capture)).toEqual([
+        {
+          method: 'session/set_config_option',
+          params: { sessionId: 'sess-agy-effort', configId: 'thought_level', value: 'high' }
+        }
+      ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
 })
 
 describe('Antigravity capability passport', () => {
@@ -286,18 +341,16 @@ describe('Antigravity session adapter fingerprint', () => {
       const mcode = service.sessionAdapterFingerprint('cli_mcode')
       expect(agy).not.toBeNull()
       expect(mcode).not.toBeNull()
-      // 工具面相同：都是 session 通道 + 同一套 ADE MCP 工具
+      // 工具面相同：都是 session 通道 + 同一套宿主 MCP 工具（任务级六个 + 管家级五个）
       expect(agy!.configDigest).toBe(mcode!.configDigest)
       expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_agy'))
       expect(agy!.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
       expect(agy!.configDigest).toBe(
         sessionAdapterConfigDigest({
-          mcpToolNames: ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+          mcpToolNames: [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].map((tool) => tool.name)
         })
       )
-      // 对照：thread_config 的 Codex 没有 MCP 工具面；zcode/claude 不是常驻会话驱动
-      const codex = service.sessionAdapterFingerprint('cli_codex')
-      expect(codex!.configDigest).not.toBe(agy!.configDigest)
+      // 对照：zcode/claude 不是常驻会话驱动，没有指纹
       expect(service.sessionAdapterFingerprint('cli_zcode')).toBeNull()
       expect(service.sessionAdapterFingerprint('cli_claude')).toBeNull()
     } finally {

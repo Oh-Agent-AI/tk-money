@@ -176,12 +176,17 @@ export const ACP_LAUNCH_PROFILES: Record<DshAcpRuntimeId, AcpLaunchProfile> = {
   }
 }
 
-/** 通用（非 DSH）运行时的强度选项 id，按顺序取第一个被会话宣告的 */
+/**
+ * 通用（非 DSH）运行时的强度选项 id，按顺序取第一个被会话宣告的。
+ * thought_level：Antigravity 1.5.30 实测（2026-12-19，不发提示词的握手）把它宣告为
+ * id=thought_level、取值 low / medium / high / xhigh；不在名单里时强度会静默不下发。
+ */
 const GENERIC_EFFORT_OPTION_IDS = [
   'reasoning_effort',
   'reasoningEffort',
   'effort',
-  'thinkingEffort'
+  'thinkingEffort',
+  'thought_level'
 ] as const
 
 interface JsonRpcMessage {
