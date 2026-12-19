@@ -246,4 +246,79 @@ describe('FIX-01 · 预占过期后同一业务键不得重新预占', () => {
       f.store.close()
     }
   })
+
+  it('人工确认未扣费并释放之后，供应商迟到的凭证金额未知：撤回释放、重新待对账，供应商不会被调第二次', () => {
+    const f = setupFixture()
+    try {
+      let vendorCalls = 0
+      const submit = (operationKey: string): string => {
+        const decision = f.reserve(operationKey)
+        if (!decision.allowed || decision.reservationReused) return decision.reason
+        vendorCalls += 1
+        return 'called'
+      }
+      expect(submit('shot-late-unknown')).toBe('called')
+      const reservationId = f.rowsOf('shot-late-unknown')[0]!.id
+      // 调用发出去后结果迟迟未回，TTL 过期；人工向供应商核实后确认「未执行、未扣费」并释放
+      f.expire(reservationId)
+      releaseReservation(f.store, reservationId, '已向供应商核实：该调用未执行、未扣费', 'user', { confirmNotCharged: true })
+      expect(f.store.getProductionReservation(reservationId)?.status).toBe('released')
+
+      // 供应商其实执行了，回执来晚了，而且没有可核验的金额
+      const lateReceipt = f.receiptBase(reservationId, 'late-unknown-after-release')
+      const entry = recordActualCost(f.store, {
+        ...lateReceipt, amount: null, currency: undefined, reason: '迟到回执未提供实际金额'
+      })
+      expect(entry).toMatchObject({ amountUsd: null, reservationId })
+      // 「已释放」是人工宣称未扣费；迟到的凭证推翻了它：预占撤回释放，回到待对账
+      expect(f.store.getProductionReservation(reservationId)).toMatchObject({ status: 'expired', receiptId: entry.id })
+      const reopenedAudit = f.store.listAuditLogs(f.project.id, 100).find((log) =>
+        log.action === 'cost.reservation_receipt_pending' && log.metadataJson.includes(reservationId))
+      expect(reopenedAudit?.metadataJson).toContain('"previousStatus":"released"')
+      expect(reopenedAudit?.metadataJson).toContain('"releaseRevoked":true')
+      // 不能再按「未扣费」释放：已经绑定了凭证，只能按实际金额结算
+      expect(() => releaseReservation(f.store, reservationId, '再次声称未扣费', 'user', { confirmNotCharged: true }))
+        .toThrow(/凭证/)
+
+      // 同一业务键不能重新预占：没有第二笔预占，供应商没有被调第二次
+      expect(submit('shot-late-unknown')).not.toBe('called')
+      expect(vendorCalls).toBe(1)
+      expect(f.rowsOf('shot-late-unknown')).toHaveLength(1)
+
+      // 出路只有一条：按实际金额结算。账单出来之后结清，同一业务键照样禁止重复提交
+      const settled = recordActualCost(f.store, { ...lateReceipt, amount: 0.6, currency: 'USD', reason: '账单已出' })
+      expect(settled).toMatchObject({ id: entry.id, amountUsd: 0.6 })
+      expect(f.store.getProductionReservation(reservationId)?.status).toBe('settled')
+      expect(f.reserve('shot-late-unknown').allowed).toBe(false)
+      expect(f.store.getMonthlySpend({ projectId: f.project.id })).toBe(0.6)
+    } finally {
+      f.store.close()
+    }
+  })
+
+  it('修复之前留下的「已释放却绑定了金额未知凭证」的旧记录：护栏同样拦住同一业务键的重新预占', () => {
+    const f = setupFixture()
+    try {
+      const first = f.reserve('shot-legacy-released')
+      f.expire(first.reservationId!)
+      releaseReservation(f.store, first.reservationId!, '核实未扣费', 'user', { confirmNotCharged: true })
+      recordActualCost(f.store, {
+        ...f.receiptBase(first.reservationId!, 'legacy-late'), amount: null, currency: undefined, reason: '金额未知'
+      })
+      // 直接改库，复现修复前的数据形态：状态停在 released，凭证已绑定
+      f.store.db.prepare("UPDATE production_cost_reservations SET status = 'released' WHERE id = ?").run(first.reservationId!)
+      expect(f.store.getProductionReservation(first.reservationId!)).toMatchObject({
+        status: 'released', receiptId: expect.any(String)
+      })
+
+      const retry = f.reserve('shot-legacy-released')
+      expect(retry).toMatchObject({
+        allowed: false, reservationId: first.reservationId, reservationStatus: 'released', reservationReused: false
+      })
+      expect(retry.reason).toMatch(/凭证/)
+      expect(f.rowsOf('shot-legacy-released')).toHaveLength(1)
+    } finally {
+      f.store.close()
+    }
+  })
 })
