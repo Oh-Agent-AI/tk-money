@@ -363,3 +363,10 @@ pnpm vitest run src/utility/__tests__/v15-04-cancel.test.ts
 pnpm run typecheck                                       # 0 错误
 pnpm test                                                # 全量的结果记在集成分支的证据文档 §6
 ~~~
+
+### 12.6 第五轮复审修正 WF-11：同一毫秒登记的运行按登记先后取最近的一次（主控，2026-12-19，`fix/v1.5-05-review-wf09-12`）
+
+- **问题**：§12.2 的修正 2 让门禁取「最近的一次运行」，取法是 `listWorkflowRuns({ taskId })` 的最后一条。列表按 `created_at, id` 排；登记时间只精确到毫秒，运行标识由请求标识拼出来，字典序与登记顺序无关。同一毫秒里先登记的成功、后登记的失败，如果先登记的标识字典序更大，最后一条就是成功的那次——签收了旧的版本。
+- **改成**：`listWorkflowRuns` 按 `created_at, rowid` 排（`src/utility/db/workflow-runs.ts`），与库里其它列表的写法一致。门禁代码没动。
+- **用例**（`v15-05c-at38-acceptance.test.ts`，12 → 14 条）：夹具的 `registerRun` 增加 `createdAt`，把两次运行摆进同一毫秒；先登记的 requestId 以 `z` 开头、后登记的以 `a` 开头。直接完成：先成功后失败 → 拒绝，理由指向后登记的那次（r2，`failed`）；先失败后成功 → 放行；列表按登记先后返回。人工验收：先成功后部分成功 → 拒绝，Task 停在 `review`；没有父运行、修订号相同的独立重跑，先失败后成功 → 放行。变异（在 `f7cc30a` 上做）：排序退回 `created_at, id` → 两条都失败，后登记的那次失败或部分成功，Task 却被签收。
+- **没有改的**：`agent-sessions.ts`、`work-order-acceptance.ts`、`work-orders.ts` 等处还有按 `id` 或者不带兜底排序的列表。它们不在签收链路上，要不要同样的兜底没有逐个评估。

@@ -168,3 +168,10 @@ cd .worktrees/v1.5-05b-runs   # 仓库根目录下的作业 worktree
 ### 5.10 需要用户决定的事
 
 1. **要不要给数据库连接设全局 busy timeout**。这一轮只在运行登记这一段临时设了 500ms。其它写入（取消意图、条目投影，以及将来任何第二个进程的写入）在锁冲突时仍是立刻报 `database is locked`。设全局（例如 2–5 秒）是 SQLite 多进程的常规做法，代价是别的进程长时间握着写锁时主线程会同步等待那么久。这是应用级决定，没有擅自改 `openDatabase`。
+
+### 5.11 第五轮复审修正 WF-12：请求摘要纳入归属 Task（主控，2026-12-19，`fix/v1.5-05-review-wf09-12`）
+
+- **问题**：WK05 的去重按（项目、requestId）加内容摘要，摘要里没有归属 Task。另一个 Task 用同一个 requestId 提交同样的 Kit、输入、模型配置、预算、目标，被判成同一份请求：`startRun` 不报错，返回第一个 Task 的运行（`deduplicated`），第二个 Task 名下一行也没有。
+- **改成**：`runRequestDigest` 增加归属 Task（`task: taskId ?? null`），`startRun` 传入校验过的 `taskId`。内存、库、撞唯一约束三处裁决比的是同一个摘要，不用分别改。不挂 Task 的运行与挂了 Task 的运行摘要也不同。
+- **用例**（`v15-05a-coordinator-integration.test.ts` 的 WF-12）：同项目另一个 Task 复用 requestId → `RequestConflictError`（`REQUEST_CONFLICT`），库里只有一行、第二个 Task 名下没有运行；换新 requestId 照常启动；重建协调器实例之后，同 Task 原样重发拿回原运行（`deduplicated`），第三个 Task 复用 requestId 同样报冲突。变异（在 `f7cc30a` 上做）：摘要去掉归属 Task → 用例失败，没有抛冲突；变异时打印了返回的关联，第二个 Task 拿回的是 `deduplicated`、归属第一个 Task 的运行。
+- **决定——摘要算法变了，不做旧摘要兼容**：修复前落库的 `request_digest` 不含 Task；同一个 Task 原样重发一个修复前登记的请求，现在报 `REQUEST_CONFLICT` 而不是去重。依据是生产库里没有这样的行：dev（`7486c95`）上没有任何生产代码构造 `WorkflowRunCoordinator` 或调用 `startRun`；集成分支的宿主入口（`workflow-host.ts`）还没合进 dev，四个工具也没登记进工具面。这是查代码得出的，没有打开应用数据库核对。不新增迁移，`SCHEMA_VERSION` 不变。运行标识的算法没动——它决定重启后同一请求得到同一个标识。

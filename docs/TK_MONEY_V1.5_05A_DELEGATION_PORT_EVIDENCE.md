@@ -202,3 +202,39 @@ AT36 的「两个真实 Runtime 交接」本轮验不了：本机没有第二个
 - 决定 8「与 manager 调用同口径」：记账时点上原来不同口径，已按 §7.2 改成同口径。
 - §6 第 5 条「本分支未触碰 guardrail-engine.ts，合并无交叠」：复审动了 `guardrail-engine.ts`（§7.1，加一个可选入参）。
 - 真实 Codex 那一次（§2.4）是在修正之前跑的，结论（只读、未知费用记未知、无美元扣费）不受这些修正影响；修正后没有重跑真实 Codex，合并后再跑一次并记进合并分支的证据。
+
+## 8. 第五轮复审修正 WF-09 / WF-10（主控，2026-12-19，`fix/v1.5-05-review-wf09-12`）
+
+复审对象 `871a8ef`。两条都是 P0，出在同一个间隙上：`openForRun` 等外部握手的那几秒。§7.3 已经在这段等待之后补过一次费用闸门，但只回答了「还放不放行」。握手窗口的打开方式：在真实会话服务外面套一层包装，`openForRun` 真正返回之后、交回端口之前执行一段回调。
+
+### 8.1 WF-09 握手期间计费方式变了，仍用旧的决策发请求
+
+- **问题**：第二次闸门放行，就带着第一次的决策往下走。免费时没有预占；握手期间改成按量付费，闸门仍然放行，提示词照发，这一笔不在任何预占之下。改成订阅同理：没有计数。
+- **改成**：`recheckCostGate` 在放行时还要求是同一笔决策（`sameCostDecision`：计费方式、授权记录、预占金额都相同）。不同就返回 `COST_DECISION_CHANGED`，`executeAgent` 按调用前拒绝的同一套处置：释放预占、运行落 `failed`、关会话、抛 `DelegationRefusedError`。订阅的「发出前计数」排在这之后，所以也不会计数。
+- **用例**（3 条，「复审修正 WF-09 / WF-10」）：免费改按量付费 → 拒绝、账上没有预占、提示词没发，重试（同一个操作键）先预占再发，只发一次；免费改订阅 → 拒绝、账上一笔也没有，重试先计数再发；计费方式不变但单次上限从 $1 降到 $0.5 → 拒绝，理由里写着前后两次决策（`预占 $1.00` / `预占 $0.50`），旧预占释放，重试按新上限预占。
+- **变异**（在 `f7cc30a` 上做，还原后核对与提交一致）：放行即通过 → 3 条全失败；只比计费方式 → 「单次上限变了」失败；不比预占金额 → 没有用例失败（见下）。
+- **决定**：判据含授权记录的标识，所以重新确认一份参数相同的授权也算决策变了，这一笔会被拒，重走一次即可。`reserveUsd` 的比较在现有流程里是冗余的——单次上限只能经 `confirmCostAuthorization` 改，每次都是一条新的 `costauth` 记录——没有独立的用例能杀掉它，留着做防御。
+
+### 8.2 WF-10 握手期间这一步的能力授权被撤销，仍发请求
+
+- **问题**：协调器在进入端口之前核对这一步的授权；端口在会话打开之后只复查取消信号和费用闸门。握手期间能力授权被撤销，端口不知道（授权清单在协调器手里），提示词照发。
+- **改成**：`AgentDelegationRequest.beforeSend?: () => void`。端口在会话打开、取消复查之后、费用闸门之前调用它；抛错即 `PRE_DISPATCH_REJECTED`（释放预占、运行落 `failed`、关会话）。协调器的 `invokeAgent` 传「运行没有取消 + 这一步的能力授权还有效」。模拟端口不认这个字段，行为不变。
+- **用例**：端口层 2 条——核对抛错 → 拒绝码 `PRE_DISPATCH_REJECTED`、消息带原始原因、提示词没发、驱动已关、预占 `released`、运行 `failed`；核对通过 → 它在会话打开之后、提示词发出之前被调用恰好一次。协调器 + 真实端口 1 条（`v15-05a-coordinator-integration.test.ts`）——握手期间撤销 `agent_session_execution` → 条目以 `AUTHORITY_REVOKED` 失败、`unresolvedCalls` 为空、子运行 `failed`、驱动没收到提示词；授权恢复后 `retryItem` 完成，只发一次。
+- **变异**（在 `f7cc30a` 上做，还原后核对与提交一致）：协调器不传 `beforeSend` → 协调器层用例失败（条目是 `completed`）；端口不调用 → 端口层两条失败（「核对不通过」没有拒绝，提示词照发；「核对通过」里钩子没被调用）。
+- **覆盖边界**：钩子到 `sessions.send` 被调用为止。`send` 内部把回合排进该会话的发送队列，`runTurn` 在几个微任务之后开始、开始后同步走到驱动；这一段里端口与会话服务都不再核对授权。取消在这一段由会话服务的「派发前查取消」兜住。会话服务对所有调用方都是这样，关掉这个缺口要在服务的派发路径上加钩子，属架构改动，这一轮没有做。
+
+### 8.3 实际运行的命令
+
+环境同 §2，在 `f7cc30a` 上。
+
+~~~sh
+pnpm run typecheck
+# 通过（node + web，0 错误）
+pnpm vitest run src/utility/__tests__/v15-05a-delegation-port.test.ts src/utility/__tests__/v15-05a-coordinator-integration.test.ts src/utility/__tests__/v15-05b-run-records.test.ts src/utility/__tests__/v15-05c-at38-acceptance.test.ts src/utility/__tests__/v15-05c-at09-cancel-timing.test.ts src/utility/__tests__/v15-05c-bot-workflow-tools.test.ts src/utility/__tests__/v15-05c-host-registry.test.ts src/utility/__tests__/db-migration-v40.test.ts src/utility/__tests__/v15-04-cancel.test.ts src/utility/__tests__/bot-tools.test.ts src/utility/__tests__/board-and-lifecycle.test.ts src/utility/__tests__/rel-10-stop-task-gates.test.ts src/utility/__tests__/v15-02-delivery-check.test.ts src/utility/__tests__/hc-04-delivery-contract.test.ts src/utility/__tests__/core-06-actual-costs.test.ts src/utility/__tests__/cost-authorization.test.ts
+# Test Files 16 passed (16); Tests 174 passed (174)，53.60 s
+#   ← v15-05a-delegation-port 由 24 条增至 29 条，v15-05a-coordinator-integration 由 5 条增至 7 条
+pnpm test
+# 2 既有失败 / 1976 通过 / 3 跳过，明细记在集成分支的证据文档 §6
+~~~
+
+变异检查共 7 项（WF-09 三项、WF-10 两项、WF-11、WF-12），六项有对应用例失败；做法是临时改源码、跑、`git checkout` 还原后核对与提交逐字节一致。
