@@ -4,9 +4,12 @@
  * workflow_runs 是「项目内请求幂等」的落点：同（项目、requestId）只允许一行，
  * 唯一约束就是两个进程竞争同一请求时的裁决者——谁先插入谁启动，后到的按请求内容摘要
  * 要么拿到原运行（内容相同，deduplicated）、要么被拒绝（内容不同，REQUEST_CONFLICT）。
- * 租约三列沿用 run_checkpoints 的围栏写法：一个运行只有一个有效持有者，
- * 旧持有者拿旧版本回写会被条件更新拒绝。条目状态是投影：协调器每次停靠写回，
- * 批次汇总在读的时候用 workflowBatchStatus 现算，不另存一份会漂移的运行状态。
+ * 租约三列这一轮只登记、不围栏：持有者是发起登记的协调器实例，版本 1，没有到期时间。
+ * 本轮既不续期也不接管，写一个会「过期」的时间只会让活着的运行看起来被遗弃；
+ * 到期、续期、接管，以及带租约围栏的条件更新，留给崩溃恢复那一轮一起设计（V1.5-05C）。
+ * 「别的实例不能推进这个运行」这一轮靠协调器拒绝推进不在自己内存里的运行来保证，
+ * 不是靠租约。条目状态是投影：协调器每次停靠写回，批次汇总在读的时候用
+ * workflowBatchStatus 现算，不另存一份会漂移的运行状态。
  * 检查点与回执的落库、崩溃后恢复不在这一层（V1.5-05C）。
  */
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
@@ -24,26 +27,36 @@ export type WorkflowItemState =
   | 'cancelled'
 
 /**
- * 批次汇总（05 规格 §7.1）：读投影时现算，不落库。
- * 已取消的批次保留成功项与费用，标 cancelled；未取消时全成功 succeeded、全失败 failed；
- * 可运行项耗尽且仍有待处理项（停在 needs_review，缺必需产物等人工处理）时 needs_review；
- * 其余（有成功有失败、或仍在推进）都是 partial。
+ * 批次汇总（05 规格 §7.1）：读投影时现算，不落库，词汇取自规格里 Run 的状态表。
+ * - 已记录取消意图：没有条目还在途就是 cancelled（保留成功项与费用）；
+ *   还有在途调用就是 cancelling——未确认期间宿主不得当成已停止；
+ * - running：有条目在推进；paused：没有在途条目，但有条目停在审批等人决定；
+ * - 未取消时全完成 succeeded、全失败 failed；
+ * - needs_review：可运行项耗尽（没有在途、没有待审）且仍有待处理条目（缺必需产物等人工处理）；
+ * - partial：其余的终态组合，即部分成功。
+ * 「仍在推进」不是 partial：规格里 partial 的含义是部分成功，是终态。
  */
-export type WorkflowBatchStatus = 'succeeded' | 'failed' | 'partial' | 'cancelled' | 'needs_review'
-
-/** 仍可自行推进的条目状态；只剩这些之外的状态时批次才会进入 needs_review。 */
-const RUNNABLE_STATES: readonly WorkflowItemState[] = ['running', 'waiting_review']
+export type WorkflowBatchStatus =
+  | 'running'
+  | 'paused'
+  | 'cancelling'
+  | 'needs_review'
+  | 'succeeded'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
 
 export function workflowBatchStatus(
   cancelled: boolean,
   states: readonly WorkflowItemState[]
 ): WorkflowBatchStatus {
-  if (cancelled) return 'cancelled'
+  const inFlight = states.some((state) => state === 'running')
+  if (cancelled) return inFlight ? 'cancelling' : 'cancelled'
+  if (inFlight) return 'running'
+  if (states.some((state) => state === 'waiting_review')) return 'paused'
   if (states.length > 0 && states.every((state) => state === 'completed')) return 'succeeded'
   if (states.length > 0 && states.every((state) => state === 'failed')) return 'failed'
-  const runnable = states.some((state) => RUNNABLE_STATES.includes(state))
-  const attention = states.some((state) => state === 'needs_review')
-  if (!runnable && attention) return 'needs_review'
+  if (states.some((state) => state === 'needs_review')) return 'needs_review'
   return 'partial'
 }
 
@@ -52,8 +65,13 @@ export function workflowThreadId(runId: string, itemId: string): string {
   return `${runId}:${itemId}`
 }
 
-/** 租约到期时间；这一轮只登记不接管，过期接管与续期留给崩溃恢复那轮。 */
-const DEFAULT_RUN_LEASE_MS = 30 * 60 * 1000
+/** 登记时撞上别的进程的写锁最多等这么久：登记事务不到一毫秒，等它提交后由唯一约束裁决。 */
+const REGISTER_BUSY_TIMEOUT_MS = 500
+
+function currentBusyTimeout(store: AdeStore): number {
+  const row = store.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number } | undefined
+  return Number(row?.timeout ?? 0)
+}
 
 export interface WorkflowRunRow {
   readonly id: string
@@ -70,6 +88,7 @@ export interface WorkflowRunRow {
   readonly cancelRequestedAt: string | null
   readonly leaseOwner: string | null
   readonly leaseVersion: number
+  /** 本轮恒为 null：没有续期与接管，就不设到期时间（见文件头注）。 */
   readonly leaseExpiresAt: string | null
   /** 启动快照：下一轮崩溃恢复要用，登记时就存。 */
   readonly kit: WorkflowKit
@@ -105,9 +124,8 @@ export interface RegisterWorkflowRunInput {
   readonly kitVersion: string
   readonly planHash: string
   readonly revision: number
-  /** 租约持有者 = 发起登记的协调器实例标识。 */
+  /** 租约持有者 = 发起登记的协调器实例标识（只登记，不围栏）。 */
   readonly leaseOwner: string
-  readonly leaseMs?: number
   readonly kit: WorkflowKit
   readonly items: readonly RunItemSpec[]
   readonly modelConfig?: unknown
@@ -166,15 +184,23 @@ function rowToWorkflowItem(row: SqlRow): WorkflowItemRow {
 }
 
 /**
- * 启动登记：运行行（含租约认领：持有者 = 本实例，版本 1）与全部条目行在一个事务里写入。
+ * 启动登记：运行行（含租约登记：持有者 = 本实例，版本 1，无到期时间）与全部条目行在一个事务里写入。
  * 唯一约束冲突时不抛错，返回结构化结果让调用方读出已有那一行做裁决；
  * 其他插入失败（比如外键指向不存在的项目）原样抛出，不吞掉。
+ *
+ * 两个进程同时登记同一请求时，后到的 INSERT 先撞上的是先到者的写锁，不是唯一约束。
+ * 连接默认不等锁（打开数据库时没有设 busy timeout），那就直接报「database is locked」，
+ * 唯一约束根本没机会裁决——2026-12-19 用两个真实进程实测，40 轮全部如此。
+ * 所以只在下面这段同步登记期间给这一条连接设一个短暂的等锁时间：先到者的事务不到一毫秒，
+ * 等它提交后唯一约束照常裁决。返回前把连接的 busy timeout 恢复成原值，不改别的写入的行为；
+ * 等锁超过上限则照旧抛错，不登记第二份。
  */
 export function registerWorkflowRun(store: AdeStore, input: RegisterWorkflowRunInput): RegisterWorkflowRunResult {
   const now = input.now ?? nowIso()
-  const leaseMs = Math.max(1, input.leaseMs ?? DEFAULT_RUN_LEASE_MS)
-  const expiresAt = new Date(Date.parse(now) + leaseMs).toISOString()
-  return withTransaction(store, () => {
+  const previousTimeout = currentBusyTimeout(store)
+  store.db.exec(`PRAGMA busy_timeout = ${REGISTER_BUSY_TIMEOUT_MS}`)
+  try {
+    return withTransaction(store, () => {
     try {
       store.db
         .prepare(
@@ -184,7 +210,7 @@ export function registerWorkflowRun(store: AdeStore, input: RegisterWorkflowRunI
             cancel_requested_at, lease_owner, lease_version, lease_expires_at,
             kit_json, items_json, model_config_json, budget_json, confirmed_json, goal,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           input.id,
@@ -198,7 +224,6 @@ export function registerWorkflowRun(store: AdeStore, input: RegisterWorkflowRunI
           input.planHash,
           input.revision,
           input.leaseOwner,
-          expiresAt,
           JSON.stringify(input.kit),
           JSON.stringify(input.items),
           JSON.stringify(input.modelConfig ?? null),
@@ -222,6 +247,9 @@ export function registerWorkflowRun(store: AdeStore, input: RegisterWorkflowRunI
     })
     return { ok: true as const, run: getWorkflowRun(store, input.id)! }
   })
+  } finally {
+    store.db.exec(`PRAGMA busy_timeout = ${previousTimeout}`)
+  }
 }
 
 export function getWorkflowRun(store: AdeStore, runId: string): WorkflowRunRow | null {
@@ -283,6 +311,33 @@ export function recordWorkflowCancelIntent(store: AdeStore, runId: string, optio
     )
     .run(now, now, runId).changes
   return Number(changes) === 1
+}
+
+/**
+ * 取消意图是否已落库。别的实例落的取消意图没有信号可发给推进中的实例——
+ * 推进中的实例每次派工、停靠和读状态之前读一次这里来同步。运行行不存在按没有意图处理。
+ */
+export function workflowCancelRequested(store: AdeStore, runId: string): boolean {
+  const row = store.db
+    .prepare('SELECT cancel_requested_at FROM workflow_runs WHERE id = ?')
+    .get(runId) as SqlRow | undefined
+  return row !== undefined && row.cancel_requested_at !== null
+}
+
+/**
+ * 取消落在投影上：停在审批的条目直接结束（条件更新，只动 waiting_review 的行，可重复调用）。
+ * 取消方不一定是推进中的实例：它改不了别人的内存，但能让库里的投影立刻说实话；
+ * 推进中的实例读到意图后在内存里做同样的迁移。返回这次改写的行数。
+ */
+export function cancelWorkflowReviewItems(store: AdeStore, runId: string, options: { now?: string } = {}): number {
+  const now = options.now ?? nowIso()
+  const changes = store.db
+    .prepare(
+      `UPDATE workflow_items SET state = 'cancelled', updated_at = ?
+        WHERE run_id = ? AND state = 'waiting_review'`
+    )
+    .run(now, runId).changes
+  return Number(changes)
 }
 
 /** 条目状态投影：按（run_id、item_id）写回；行不存在返回 false，由调用方决定怎么处理。 */

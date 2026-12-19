@@ -1,7 +1,7 @@
 /**
  * 数据库迁移 v40 workflow_run_records_v40：
  * - 升级 v39 -> v40 前备份；
- * - 新增 workflow_runs（项目内请求幂等的唯一约束、租约围栏、启动快照）与 workflow_items（状态投影）；
+ * - 新增 workflow_runs（项目内请求幂等的唯一约束、租约登记、启动快照）与 workflow_items（状态投影）；
  * - 既有业务数据一行不少；foreign_key_check 干净；幂等；表级约束真的生效。
  */
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -195,6 +195,33 @@ describe('数据库迁移 v40：Workflow 运行关联与条目清单表', () => 
         })
         expect(registeredNow.ok).toBe(true)
         expect(store.listWorkflowItems('proj-v40:demo-kit:efgh5678').map((item) => item.itemId)).toEqual(['A', 'B'])
+        // 租约只登记：持有者是登记方、版本 1；这一轮没有续期与接管，所以不设到期时间
+        expect(store.getWorkflowRun('proj-v40:demo-kit:efgh5678')).toMatchObject({
+          leaseOwner: 'coord_after',
+          leaseVersion: 1,
+          leaseExpiresAt: null
+        })
+        // 空的 requestId 在库层就进不来：它是项目内请求幂等的业务键，不能是空串或纯空白
+        const insertRunWith = (requestId: string): void => {
+          store.db
+            .prepare(
+              `INSERT INTO workflow_runs (
+                id, project_id, request_id, request_digest, kit_id, kit_version, plan_hash, revision,
+                kit_json, items_json, confirmed_json, created_at, updated_at
+              ) VALUES (?, ?, ?, 'digest', ?, '1.0.0', 'hash', 1, '[]', '[]', '{}', ?, ?)`
+            )
+            .run(
+              `proj-v40:demo-kit:${requestId.length}`,
+              'proj-v40',
+              requestId,
+              kit.id,
+              '2026-12-19T00:00:00.000Z',
+              '2026-12-19T00:00:00.000Z'
+            )
+        }
+        expect(() => insertRunWith('')).toThrow(/CHECK constraint failed/)
+        expect(() => insertRunWith('   ')).toThrow(/CHECK constraint failed/)
+        expect(store.listWorkflowRuns({ projectId: 'proj-v40' })).toHaveLength(1)
         // 项目内请求幂等：同一（项目、requestId）第二次登记读出已有那一行，而不是写出第二行
         const again = registerWorkflowRun(store, {
           id: 'proj-v40:demo-kit:other',

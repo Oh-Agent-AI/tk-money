@@ -226,7 +226,9 @@ describe('停止与对账 · 对账等待期间的取消', () => {
     expect(failed.state).toBe('failed')
     expect(failed.error).toContain('crash_after_intent')
     expect(fixture.videoMocks.composeCalls()).toEqual({})
-    const key = failed.unresolvedCalls[0]!
+    // 推进中的实例读得到账本：未决调用是实时的（投影里读不到时这里是 null，不是空数组）
+    expect(failed.unresolvedCalls).not.toBeNull()
+    const key = failed.unresolvedCalls![0]!
     expect(fixture.receiptStore.lookup(key).status).toBe('intent_only')
 
     fixture.coordinator.retryItem(assoc.runId, 'A')
@@ -275,7 +277,8 @@ describe('停止与对账 · 对账等待期间的取消', () => {
     const plannedBefore = fixture.registry.invocations
     expect(plannedBefore).toBe(1)
     expect(fixture.mock.requests).toHaveLength(0)
-    const key = failed.unresolvedCalls[0]!
+    expect(failed.unresolvedCalls).not.toBeNull()
+    const key = failed.unresolvedCalls![0]!
 
     fixture.coordinator.retryItem(assoc.runId, 'A')
     await waitQuiet(fixture.coordinator, assoc.runId)
@@ -329,7 +332,8 @@ describe('停止与对账 · 对账等待期间的取消', () => {
     expect(fixture.videoMocks.composeCalls()).toEqual({})
     // 账本里没有混入别的操作的回执
     expect(fixture.receiptStore.lookup('p-demo:other:operation').status).toBe('none')
-    expect(fixture.receiptStore.lookup(item.unresolvedCalls[0]!).status).toBe('intent_only')
+    expect(item.unresolvedCalls).not.toBeNull()
+    expect(fixture.receiptStore.lookup(item.unresolvedCalls![0]!).status).toBe('intent_only')
   })
 
   it('对账结论落回账本：未执行记为 not_executed，重新登记意图后作废；已执行的回执入账', () => {
