@@ -1,0 +1,308 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { sessionAdapterVersion } from '../agent-session/driver-factory'
+import { AgentSessionService } from '../agent-session/service'
+import { AdeStore } from '../db/store'
+import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
+import {
+  ACP_LAUNCH_PROFILES,
+  DSH_ACP_SESSION_ADAPTER_VERSION,
+  DshAcpSession,
+  dshAcpSessionCapabilitySnapshot,
+  type AcpMcpServer
+} from '../runtime/dsh-acp-client'
+import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
+import {
+  captureRequests,
+  cleanupAgentDirs,
+  commandFor,
+  makeAgentScript,
+  PREAMBLE,
+  readCapturedRequests
+} from './acp-agent-mock'
+
+/**
+ * Antigravity（cli_agy）接入通用 ACP 驱动的回归：启动定义、宿主 MCP 声明、
+ * 模型按通用规则（无兜底）、能力护照如实（没有一项 verified）、适配器指纹与 mcode 同面。
+ * 全部用假 Agent 进程（commandOverride），不启动真实的 agy。
+ */
+
+const MODEL_OPTION = {
+  id: 'model',
+  category: 'model',
+  currentValue: '',
+  options: [{ value: 'glm-5.3', name: 'GLM' }]
+}
+
+// 与 mcode 的声明方式一致：宿主 MCP 按会话签发的 HTTP 环回端点（字段为协议必填形状）
+const HOST_MCP_SERVERS: AcpMcpServer[] = [
+  {
+    type: 'http',
+    name: 'ade-mcp',
+    url: 'http://127.0.0.1:43119/mcp',
+    headers: [{ name: 'Authorization', value: 'Bearer test-token' }]
+  }
+]
+
+const tempDirs: string[] = []
+
+afterEach(() => {
+  cleanupAgentDirs()
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+describe('Antigravity ACP launch profile', () => {
+  it('starts the resident driver as cli_agy, appends the acp argument, and labels failures Antigravity', async () => {
+    expect(ACP_LAUNCH_PROFILES.cli_agy).toMatchObject({
+      resolveId: 'cli_agy',
+      extraArgs: ['acp'],
+      label: 'Antigravity',
+      startTimeoutMs: 90_000
+    })
+
+    const capture = join(makeTempDir('agy-launch-'), 'requests.jsonl')
+    const logPath = join(makeTempDir('agy-log-'), 'session.log')
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-agy', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    // commandOverride 注入的是 process.execPath + 脚本 + 启动定义的 extraArgs
+    chunk(JSON.stringify(process.argv.slice(2)))
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    const driver = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath,
+      commandOverride: commandFor(script)
+    })
+    try {
+      await driver.start()
+      const result = await driver.prompt('argv', { timeoutMs: 10_000 })
+      expect(JSON.parse(result.text)).toEqual(['acp'])
+      // 日志按运行时记录，工厂不再把它折叠成 dsh/mcode
+      expect(readFileSync(logPath, 'utf-8')).toContain('runtime=cli_agy')
+    } finally {
+      driver.close()
+      await driver.waitForExit()
+    }
+
+    // 启动定义用哪张表的条目，报错文案的显示名就是哪个：Antigravity 而不是 DSH/MiniMax Code
+    const exitScript = makeAgentScript('process.exit(3)\n')
+    const failing = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('agy-log-'), 'failing.log'),
+      commandOverride: commandFor(exitScript)
+    })
+    await expect(failing.start()).rejects.toThrow('Antigravity ACP closed early')
+    failing.close()
+    await failing.waitForExit()
+  }, 30_000)
+})
+
+describe('Antigravity host MCP declaration', () => {
+  it('sends the host mcpServers on session/resume and on the fallback session/new', async () => {
+    const capture = join(makeTempDir('agy-mcp-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/new', 'session/resume'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/resume') {
+    // 失效会话：驱动退回 session/new，两条路径的声明在同一份上
+    send({ id: msg.id, error: { code: -32000, message: 'session not found' } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-agy-mcp', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    const session = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('agy-log-'), 'mcp.log'),
+      resumeSessionId: 'sess-stale',
+      commandOverride: commandFor(script),
+      mcpServers: HOST_MCP_SERVERS
+    })
+    try {
+      await session.start()
+      const captured = readCapturedRequests(capture)
+      expect(captured.filter((request) => request.method === 'session/resume')).toHaveLength(1)
+      expect(captured.filter((request) => request.method === 'session/new')).toHaveLength(1)
+      for (const request of captured) {
+        expect(request.params.mcpServers).toEqual(HOST_MCP_SERVERS)
+        expect(request.params.cwd).toBe(tmpdir())
+      }
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+})
+
+describe('Antigravity model handling follows the generic rules', () => {
+  it('sends no config option and no fallback model when modelOverride is absent', async () => {
+    const capture = join(makeTempDir('agy-model-'), 'requests.jsonl')
+    const logPath = join(makeTempDir('agy-log-'), 'default-model.log')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/set_config_option', 'session/set_model'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-agy-model', configOptions: [${JSON.stringify(MODEL_OPTION)}] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    // fallbackModel 是 DSH 专属的兜底：对 Antigravity 必须被忽略，不试任何默认模型
+    const session = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath,
+      fallbackModel: 'deepseek-account/deepseek-flash',
+      commandOverride: commandFor(script)
+    })
+    try {
+      const started = await session.start()
+      expect(started.modelUsed).toBeNull()
+      expect(readCapturedRequests(capture)).toEqual([])
+      expect(readFileSync(logPath, 'utf-8')).not.toContain('trying the fallback')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('passes an explicit model through as-is without the DSH provider/model parsing', async () => {
+    const capture = join(makeTempDir('agy-explicit-model-'), 'requests.jsonl')
+    const script = makeAgentScript(`${PREAMBLE}
+${captureRequests(capture, ['session/set_config_option', 'session/set_model'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-agy-explicit', configOptions: [${JSON.stringify(MODEL_OPTION)}] } })
+  } else if (msg.method === 'session/set_config_option') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    const session = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('agy-log-'), 'explicit-model.log'),
+      modelOverride: 'glm-5.3',
+      commandOverride: commandFor(script)
+    })
+    try {
+      const started = await session.start()
+      // 裸模型名不转 provider/model tuple，按通用规则原样下发
+      expect(started.modelUsed).toBe('glm-5.3')
+      expect(readCapturedRequests(capture)).toEqual([
+        {
+          method: 'session/set_config_option',
+          params: { sessionId: 'sess-agy-explicit', configId: 'model', value: 'glm-5.3' }
+        }
+      ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+})
+
+describe('Antigravity capability passport', () => {
+  it('declares cli_agy with the shared adapter version and no verified claim or borrowed DSH evidence', () => {
+    const snapshot = dshAcpSessionCapabilitySnapshot('cli_agy')
+    expect(snapshot.runtimeId).toBe('cli_agy')
+    expect(snapshot.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+    for (const claim of snapshot.claims) {
+      expect(claim.state === 'verified').toBe(false)
+      // MiniMax Code 与 Antigravity 没有 DSH-02 验收依据：不借用任何 evidenceRef
+      expect(claim.evidenceRef).toBeUndefined()
+    }
+    // 按通用规则能确定的：ACP prompt 不收 outputSchema；cancel 只停根回合
+    expect(snapshot.claims).toContainEqual({ key: 'structured_output', state: 'unsupported' })
+    expect(snapshot.claims).toContainEqual({ key: 'cancel.descendants', state: 'unsupported' })
+    expect(snapshot.claims).toContainEqual({ key: 'cancel.turn', state: 'unverified', scope: 'root_turn' })
+    expect(snapshot.claims).toContainEqual({ key: 'native_session', state: 'unverified' })
+  })
+
+  it('is the passport the resident driver carries for cli_agy', () => {
+    const driver = new DshAcpSession({
+      runtimeId: 'cli_agy',
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('agy-log-'), 'passport.log')
+    })
+    expect(driver.capabilityPassport.runtimeId).toBe('cli_agy')
+    expect(driver.capabilityPassport.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+    driver.close()
+  })
+})
+
+describe('Antigravity session adapter fingerprint', () => {
+  it('shares the mcode config digest when host MCP is enabled, and stays null for non-resident runtimes', () => {
+    const dir = makeTempDir('agy-fingerprint-')
+    const store = new AdeStore(':memory:')
+    const service = new AgentSessionService(store, { dataDir: dir })
+    try {
+      const agy = service.sessionAdapterFingerprint('cli_agy')
+      const mcode = service.sessionAdapterFingerprint('cli_mcode')
+      expect(agy).not.toBeNull()
+      expect(mcode).not.toBeNull()
+      // 工具面相同：都是 session 通道 + 同一套 ADE MCP 工具
+      expect(agy!.configDigest).toBe(mcode!.configDigest)
+      expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_agy'))
+      expect(agy!.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+      expect(agy!.configDigest).toBe(
+        sessionAdapterConfigDigest({
+          mcpToolNames: ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name)
+        })
+      )
+      // 对照：thread_config 的 Codex 没有 MCP 工具面；zcode/claude 不是常驻会话驱动
+      const codex = service.sessionAdapterFingerprint('cli_codex')
+      expect(codex!.configDigest).not.toBe(agy!.configDigest)
+      expect(service.sessionAdapterFingerprint('cli_zcode')).toBeNull()
+      expect(service.sessionAdapterFingerprint('cli_claude')).toBeNull()
+    } finally {
+      service.closeAll()
+      store.close()
+    }
+  })
+})

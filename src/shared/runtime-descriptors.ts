@@ -43,10 +43,15 @@ export interface RuntimeDescriptor {
 
 /**
  * Canonical Runtime provider ids, in the historical display/enum order.
- * toolChannel：Claude 的 sdk 驱动和 ZCode 的 app-server 驱动都还没有，Antigravity 接上 ACP 驱动后改成 session。
+ * toolChannel：Claude 的 sdk 驱动和 ZCode 的 app-server 驱动都还没有。
  */
 export const RUNTIME_DESCRIPTORS = Object.freeze({
-  cli_agy: { sessionAttachment: 'none', driverKind: 'structured_cli', toolChannel: 'none' },
+  cli_agy: {
+    sessionAttachment: 'persistent',
+    driverKind: 'acp',
+    sessionOrder: 5,
+    toolChannel: 'session'
+  },
   cli_codex: {
     sessionAttachment: 'persistent',
     driverKind: 'codex_app_server',

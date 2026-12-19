@@ -50,12 +50,14 @@ import {
 
 /**
  * ACP（Agent Client Protocol）会话驱动，按 runtimeId 覆盖多个运行时：
- * DSH（`--profile acp`）和 MiniMax Code（`mcode acp`），启动方式见 ACP_LAUNCH_PROFILES。
+ * DSH（`--profile acp`）、MiniMax Code（`mcode acp`）和 Antigravity（`agy acp`），
+ * 启动方式见 ACP_LAUNCH_PROFILES。
  *
  * 为什么要常驻：DSH 没有「一次 prompt 出结构化结果」的 headless 入口，
  * 而聊天的语义是多轮。Orca 的做法是 `dsh --profile acp` + JSON-RPC over stdio，
  * 一个 session 反复 `session/prompt`，事件通过 `session/update` 流式返回。
- * 握手和事件形状是通用 ACP，MiniMax Code 实测一致（2026-12-13）。
+ * 握手和事件形状是通用 ACP，MiniMax Code 实测一致（2026-12-13）；
+ * Antigravity 的握手实测跑通过一个回合（2026-12-13），宿主工具挂载未测。
  *
  * 本文件同时提供：
  * - `DshAcpSession`：长连接、多轮、事件回调、权限回调；
@@ -64,6 +66,8 @@ import {
  * 客户端能力按 Orca 的聊天主路径设置：fs=false、terminal=false，
  * 只桥接权限请求，不代理文件系统/终端。未知请求回 -32601。
  * 运行时差异收敛在三处：启动参数、模型取值（DSH 的 provider/model vs 原样下发）、强度选项 id。
+ * DSH 专属的还有凭据供给、内置运行时冷启动与预热标记；mcode 专属只有 session/list 的原生标题；
+ * Antigravity 一律走通用规则（不注入凭据、不试默认模型、不做原生标题）。
  */
 
 const ACP_PROTOCOL_VERSION = 1
@@ -75,7 +79,7 @@ const REMOTE_TURN_SETTLE_WAIT_MS = 10_000
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
-export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode'
+export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
 export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v1'
@@ -83,13 +87,15 @@ export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v1'
 const DSH_02_ACCEPTANCE_REF = 'docs/TK_MONEY_EMBEDDED_DSH_DSH_02_ACP_SUBAGENT_ACCEPTANCE.md'
 
 /**
- * ACP 驱动（DSH / MiniMax Code 共用）的能力快照。
+ * ACP 驱动（DSH / MiniMax Code / Antigravity 共用）的能力快照。
  *
  * 这里只是**驱动声明**：所有 `unverified` 都表示代码实现了路径但还没有
  * 针对当前指纹的宿主验证记录；`unsupported` 表示驱动/协议明确不做。
  * 唯一有真实验收依据的是 DSH 0.3.0-rc.3 的 DSH-02：它把
  * `cancel.descendants` 判为失败、把 ACP `usage_update` 限定为根上下文占用，
  * 所以这两项只能是 `unsupported`，不能因为共享代码而改成 verified。
+ * MiniMax Code 与 Antigravity 没有对应的验收依据，各项不带 evidenceRef，
+ * 全部按「代码实现了路径但没有宿主验证记录」保持 unverified/unsupported。
  * DSH-02 中成功的取消根回合/流式事件等同样需要宿主验证记录才能升为
  * `verified`，本分支不凭一次验收文档直接晋升。
  */
@@ -155,6 +161,17 @@ export const ACP_LAUNCH_PROFILES: Record<DshAcpRuntimeId, AcpLaunchProfile> = {
     label: 'MiniMax Code',
     missingMessage: 'MiniMax Code CLI (mcode) is not installed or could not be resolved',
     // 冷启动慢：2026-12-13 实测握手 10.3 秒 + 开会话 18.1 秒（机器满载），默认的 30 秒贴着边
+    startTimeoutMs: 90_000
+  },
+  cli_agy: {
+    resolveId: 'cli_agy',
+    extraArgs: ['acp'],
+    label: 'Antigravity',
+    // 与 cli-detector.ts 里 agy 的 missingNote 同一出处：PATH 或 %LOCALAPPDATA%\agy\bin
+    missingMessage:
+      'Antigravity CLI (agy) is not installed or could not be resolved; looked on PATH and %LOCALAPPDATA%\\agy\\bin',
+    // 90 秒按冷启动体量给的、未实测：agy.exe 接近 300 MB，与 mcode 同一档；
+    // 2026-12-13 真机握手 1.3–2.5 秒只是单次记录，未在冷启动/满载下复测
     startTimeoutMs: 90_000
   }
 }

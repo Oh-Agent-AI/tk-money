@@ -95,7 +95,7 @@ export type AgentSessionStatusListener = (record: AgentSessionStatusRecord) => v
 
 /**
  * 支持 Agent 会话的运行时由共享描述表派生（CLEANUP-02）：
- * dsh/mcode/codex 是常驻驱动（mcode 归 ACP），zcode 是可续接 CLI。
+ * dsh/mcode/agy 是常驻驱动（后两者归 ACP），codex 走 app-server，zcode 是可续接 CLI。
  */
 export { AGENT_SESSION_RUNTIMES }
 
@@ -280,7 +280,7 @@ function normalizeUsage(raw: Record<string, unknown>): AgentTurnUsage {
  * 会话服务：DB 会话记录 + 常驻驱动（或 resume 型适配器）+ 事件落库 + 权限审批。
  *
  * 职责边界：
- * - 进程与多轮由常驻驱动（dsh/mcode 走 ACP，codex 走 app-server，见 driver-factory）
+ * - 进程与多轮由常驻驱动（dsh/mcode/agy 走 ACP，codex 走 app-server，见 driver-factory）
  *   或 `CliResumeSession`（按消息一进程）负责，复用与空闲回收由 `DshSessionManager` 负责；
  * - 持久化与重放由 `AdeStore` 负责；
  * - 同一会话的发送在这里排队，thought/text 增量在这里合并后落库；
@@ -1851,7 +1851,7 @@ export class AgentSessionService {
 
       let session: AgentSessionHandle
       if (isSessionDriverRuntime(current.runtimeId)) {
-        // 常驻驱动：dsh/mcode 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
+        // 常驻驱动：dsh/mcode/agy 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
         try {
           session = await this.buildSessionDriver({
             runtimeId: current.runtimeId,

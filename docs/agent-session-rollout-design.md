@@ -155,7 +155,8 @@ export interface AgentSessionHandle {
 | Codex | 每条消息一次 `codex exec` | `app-server` 驱动（新增） | 是 | 阶段进度、文字、计划、用量；思考文字目前没有（§4.3） |
 | ZCode | 每条消息一个进程 | 不变 | 否 | 只有最终文字 |
 | MiniMax Code | 每条消息一个进程 | ACP 驱动（`mcode acp`，本机自带） | 是 | 思考文字、文字、工具（§4.4） |
-| Claude、Gemini、Antigravity | 每条消息一个进程 | 第一期不变，走回退；三者都有 ACP 入口，可以随后按 §4.4 接成常驻 | — | Antigravity 是否有思考文字未定 |
+| Antigravity | 每条消息一次 `agy` 调用 | ACP 驱动（`agy acp`，与 DSH/MiniMax Code 同一驱动）；宿主工具按 session 通道挂载（REL-04） | 是（未测） | 未测：ACP 握手与宿主工具挂载未在本机真机验证（2026-12-13 只实测过一次握手加一个回合）；思考文字未定 |
+| Claude、Gemini | 每条消息一个进程 | 第一期不变，走回退；两者都有 ACP 入口，可以随后按 §4.4 接成常驻 | — | — |
 | MiniMax（媒体运行时） | 不参与对话 | 无 | — | — |
 
 ### 4.3 Codex app-server 驱动（新增）

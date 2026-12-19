@@ -63,10 +63,10 @@ export function createSessionDriver(
       threadPersistence: (options as CodexAppServerSessionOptions).threadPersistence ?? 'ephemeral'
     })
   }
-  // DSH 与 MiniMax Code 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
+  // DSH、MiniMax Code 与 Antigravity 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
   return new DshAcpSession({
     ...(options as DshAcpSessionOptions),
-    runtimeId: runtimeId === 'cli_mcode' ? 'cli_mcode' : 'cli_dsh'
+    runtimeId
   })
 }
 

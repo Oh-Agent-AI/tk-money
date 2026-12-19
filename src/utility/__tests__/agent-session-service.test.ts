@@ -632,11 +632,11 @@ rl.on('line', (line) => {
     }
   })
 
-  it('rejects runtimes without a session driver and keeps mcode on the resident driver', async () => {
+  it('rejects runtimes without a session driver and keeps mcode/agy on the resident driver', async () => {
     const fx = setup()
     await expect(
-      fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_agy' })
-    ).rejects.toThrow('cli_dsh, cli_mcode, cli_codex, cli_zcode')
+      fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_claude' })
+    ).rejects.toThrow('cli_dsh, cli_mcode, cli_codex, cli_agy, cli_zcode')
     // 一个驱动都没建
     expect(fx.drivers).toHaveLength(0)
 
@@ -647,7 +647,14 @@ rl.on('line', (line) => {
       runtimeId: 'cli_mcode'
     })
     expect(mcode.runtimeId).toBe('cli_mcode')
-    expect(fx.drivers).toHaveLength(1)
+    // agy 同样归 ACP 常驻驱动（Antigravity 的启动定义在 ACP_LAUNCH_PROFILES）
+    const agy = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_agy'
+    })
+    expect(agy.runtimeId).toBe('cli_agy')
+    expect(fx.drivers).toHaveLength(2)
   })
 })
 

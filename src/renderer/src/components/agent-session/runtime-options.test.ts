@@ -13,7 +13,8 @@ describe('session runtime options', () => {
       'cli_dsh',
       'cli_codex',
       'cli_zcode',
-      'cli_mcode'
+      'cli_mcode',
+      'cli_agy'
     ])
     for (const option of AGENT_SESSION_RUNTIME_OPTIONS) {
       expect(option.label.trim()).not.toBe('')
@@ -21,7 +22,7 @@ describe('session runtime options', () => {
       expect(sessionRuntimeLabel(option.id)).toBe(option.label)
     }
     // 目录之外的引擎 id 原样显示，不吞掉
-    expect(sessionRuntimeLabel('cli_agy' as never)).toBe('cli_agy')
+    expect(sessionRuntimeLabel('cli_gemini' as never)).toBe('cli_gemini')
   })
 
   it('names a model by its catalog label and falls back to the raw id', () => {

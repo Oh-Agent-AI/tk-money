@@ -32,6 +32,12 @@ export const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
     label: 'mcode',
     mode: '常驻',
     hint: 'MiniMax Code 常驻进程（mcode acp）；模型留空走账号默认'
+  },
+  {
+    id: 'cli_agy',
+    label: 'Antigravity',
+    mode: '常驻',
+    hint: 'Antigravity 常驻进程（agy acp）；模型留空走它自己的默认模型'
   }
 ]
 

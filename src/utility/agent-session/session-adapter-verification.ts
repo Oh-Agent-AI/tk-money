@@ -11,7 +11,7 @@
  * adapter fingerprint the host expects.
  *
  * What each fingerprint field comes from:
- * - runtime: the bound session-driver runtime (cli_dsh / cli_mcode / cli_codex).
+ * - runtime: the bound session-driver runtime (cli_dsh / cli_mcode / cli_agy / cli_codex).
  * - adapterVersion: the driver contract constant (driver-factory.ts), never a CLI
  *   semver; the probe requires the driver's own passport to declare the same value.
  * - os: process.platform.
@@ -193,7 +193,7 @@ export async function verifyAndRecordSessionAdapter(
     return {
       status: 'not_applicable',
       result: 'unverified',
-      reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/codex），没有可握手的会话适配器`,
+      reason: `Runtime ${runtimeId} 不是常驻会话驱动（dsh/mcode/agy/codex），没有可握手的会话适配器`,
       observation: null,
       probe: null
     }

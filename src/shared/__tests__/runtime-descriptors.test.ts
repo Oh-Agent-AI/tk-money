@@ -42,27 +42,38 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
   })
 
   it('derives the session runtime lists with identical values and order', () => {
-    expect([...SESSION_DRIVER_RUNTIMES]).toEqual(['cli_dsh', 'cli_mcode', 'cli_codex'])
+    expect([...SESSION_DRIVER_RUNTIMES]).toEqual(['cli_dsh', 'cli_mcode', 'cli_codex', 'cli_agy'])
     expect([...CLI_RESUME_RUNTIMES]).toEqual(['cli_zcode'])
-    expect([...AGENT_SESSION_RUNTIMES]).toEqual(['cli_dsh', 'cli_mcode', 'cli_codex', 'cli_zcode'])
+    expect([...AGENT_SESSION_RUNTIMES]).toEqual([
+      'cli_dsh',
+      'cli_mcode',
+      'cli_codex',
+      'cli_agy',
+      'cli_zcode'
+    ])
     expect([...NATIVE_SESSION_RUNTIME_IDS]).toEqual([
       'cli_dsh',
       'cli_mcode',
       'cli_codex',
+      'cli_agy',
       'cli_zcode'
     ])
     expect((CLI_RESUME_RUNTIMES as readonly string[]).includes('cli_mcode')).toBe(false)
+    expect((CLI_RESUME_RUNTIMES as readonly string[]).includes('cli_agy')).toBe(false)
   })
 
   it('keeps topology predicates structural and fail closed for unknown ids', () => {
     expect(isSessionDriverRuntime('cli_dsh')).toBe(true)
     expect(isSessionDriverRuntime('cli_mcode')).toBe(true)
     expect(isSessionDriverRuntime('cli_codex')).toBe(true)
+    expect(isSessionDriverRuntime('cli_agy')).toBe(true)
     expect(isSessionDriverRuntime('cli_zcode')).toBe(false)
     expect(isSessionCapableRuntime('cli_zcode')).toBe(true)
-    expect(isSessionCapableRuntime('cli_agy')).toBe(false)
+    expect(isSessionCapableRuntime('cli_agy')).toBe(true)
+    expect(isSessionCapableRuntime('cli_claude')).toBe(false)
     expect(isSessionCapableRuntime('unknown_runtime')).toBe(false)
     expect(runtimeSessionAttachment('cli_codex')).toBe('persistent')
+    expect(runtimeSessionAttachment('cli_agy')).toBe('persistent')
     expect(runtimeSessionAttachment('cli_zcode')).toBe('resumable_cli')
     expect(runtimeSessionAttachment('local_builtin')).toBe('none')
     expect(runtimeSessionAttachment('unknown_runtime')).toBe('none')
@@ -73,7 +84,7 @@ describe('CLEANUP-02 shared Runtime descriptor table', () => {
     expect(runtimeToolChannel('cli_dsh')).toBe('session')
     expect(runtimeToolChannel('cli_mcode')).toBe('session')
     expect(runtimeToolChannel('cli_codex')).toBe('thread_config')
-    expect(runtimeToolChannel('cli_agy')).toBe('none')
+    expect(runtimeToolChannel('cli_agy')).toBe('session')
     expect(runtimeToolChannel('cli_zcode')).toBe('none')
     expect(runtimeToolChannel('unknown_runtime')).toBe('none')
     // 没有会话的运行时不可能挂工具

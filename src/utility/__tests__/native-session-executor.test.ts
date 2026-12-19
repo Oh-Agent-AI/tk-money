@@ -401,7 +401,9 @@ describe('TaskExecutor runtimeMode=native_session 最小原生委派', () => {
   it('rejects native_session for a runtime without a resident session driver before creating a run', async () => {
     const fx = setup()
     try {
-      fx.store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_agy' })
+      // cli_agy 已接常驻 ACP 驱动并进入 NATIVE_SESSION_RUNTIME_IDS；
+      // 结构上没有会话驱动的示例改用 cli_claude（attachment=none）
+      fx.store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_claude' })
       await expect(
         runTaskExecutor({
           store: fx.store,
