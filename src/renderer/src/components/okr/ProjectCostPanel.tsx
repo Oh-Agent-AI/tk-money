@@ -7,6 +7,7 @@ import type {
   Project
 } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { RELEASE_ACTION_LABELS, reservationReleaseAction } from '@renderer/lib/reservation-reconciliation'
 
 const categoryLabels: Record<ActualCostCategory, string> = {
   production: '生产成本',
@@ -65,18 +66,28 @@ export function ProjectCostPanel({ project }: { project: Project }) {
     reservation: ProductionReservation
   ): Promise<void> {
     event.preventDefault()
+    const releaseAction = reservationReleaseAction(reservation)
+    // 没有可用的释放入口（已绑定凭证、已结算、已释放）时表单不会出现；真到了这里也不发请求
+    if (!releaseAction) {
+      setMessage('该预占只能按实际金额结算，不能释放')
+      return
+    }
     const reason = String(new FormData(event.currentTarget).get('reason') ?? '').trim()
     if (!reason) {
-      setMessage('释放预占必须填写原因')
+      setMessage(releaseAction === 'confirm_not_charged' ? '释放过期预占必须填写核实说明' : '释放预占必须填写原因')
       return
     }
     setBusy(true)
     setMessage('')
     try {
-      await window.ade.projects.releaseReservation(reservation.id, reason)
+      await window.ade.projects.releaseReservation(
+        reservation.id,
+        reason,
+        releaseAction === 'confirm_not_charged' ? { confirmNotCharged: true } : undefined
+      )
       await refreshCostData()
       setReservationAction('')
-      setMessage('已释放预占，对应活跃预算占用已恢复')
+      setMessage(RELEASE_ACTION_LABELS[releaseAction].done)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error))
     } finally {
@@ -239,80 +250,15 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         {reservations.length === 0 ? <p className="mt-2 text-fg-subtle">暂无生产费用预占记录</p> : (
           <ul className="mt-2 space-y-2">
             {reservations.map((reservation) => (
-              <li key={reservation.id} className="border-t border-border pt-2">
-                <p>
-                  {reservationStatusLabels[reservation.status]} · {reservation.provider} · 上限 $
-                  {reservation.maxUsd}
-                  {reservation.estimateUsd != null ? ` · 预估 $${reservation.estimateUsd}` : ''}
-                </p>
-                <p className="break-all text-fg-subtle">预占 {reservation.id} · {reservation.toolName}</p>
-                <p className="break-all text-fg-subtle">业务键 {reservation.operationKey}</p>
-                <p className="break-all text-fg-subtle">
-                  创建 {new Date(reservation.createdAt).toLocaleString()} · 到期 {new Date(reservation.expiresAt).toLocaleString()}
-                  {reservation.resolvedAt ? ` · 处理 ${new Date(reservation.resolvedAt).toLocaleString()}` : ''}
-                </p>
-                {(reservation.taskId || reservation.runId) && (
-                  <p className="break-all text-fg-subtle">
-                    {reservation.taskId ? `任务 ${reservation.taskId}` : ''}
-                    {reservation.runId ? ` · 运行 ${reservation.runId}` : ''}
-                  </p>
-                )}
-                {reservation.releaseReason && (
-                  <p className="break-all text-fg-subtle">原因：{reservation.releaseReason}</p>
-                )}
-                {reservation.receipt && (
-                  <p className="break-all text-fg-subtle">
-                    凭证 {reservation.receipt.evidenceRef ?? reservation.receipt.id} · {
-                      reservation.receipt.amountUsd != null
-                        ? `实际 $${reservation.receipt.amountUsd} USD`
-                        : reservation.receipt.amount != null
-                          ? `${reservation.receipt.amount} ${reservation.receipt.currency ?? ''} · 未折算 USD，待对账`
-                          : '金额未知，待对账'
-                    }
-                  </p>
-                )}
-                {reservation.status !== 'settled' && (
-                  <div className="mt-1 space-y-1">
-                    <div className="flex gap-2">
-                      {reservation.status === 'reserved' && (
-                        <button className={button} disabled={busy} onClick={() => setReservationAction(
-                          reservationAction === `release:${reservation.id}` ? '' : `release:${reservation.id}`
-                        )}>
-                          人工核销（释放）
-                        </button>
-                      )}
-                      <button className={button} disabled={busy} onClick={() => setReservationAction(
-                        reservationAction === `settle:${reservation.id}` ? '' : `settle:${reservation.id}`
-                      )}>
-                        人工结算
-                      </button>
-                    </div>
-                    {reservationAction === `release:${reservation.id}` && (
-                      <form onSubmit={(event) => void submitRelease(event, reservation)} className="space-y-1">
-                        <input
-                          className={field} name="reason" required maxLength={500}
-                          placeholder="释放原因（必填；确认未调用或供应商明确未扣费）"
-                        />
-                        <button className={button} disabled={busy}>确认释放</button>
-                      </form>
-                    )}
-                    {reservationAction === `settle:${reservation.id}` && (
-                      <form onSubmit={(event) => void submitSettle(event, reservation)} className="space-y-1">
-                        <input
-                          className={field} name="amount" type="number" min={0} step="any" required
-                          defaultValue={reservation.receipt?.amountUsd ?? reservation.maxUsd}
-                          placeholder="人工确认的实际 USD 金额"
-                        />
-                        <input
-                          className={field} name="reason" required maxLength={500}
-                          placeholder="人工结算原因（必填；按确认金额登记 USD 凭证）"
-                        />
-                        <button className={button} disabled={busy}>确认结算</button>
-                      </form>
-                    )}
-                  </div>
-                )}
-              </li>
+              <ReservationRecord
+                key={reservation.id}
+                reservation={reservation}
+                action={reservationAction}
+                busy={busy}
+                onToggleAction={setReservationAction}
+                onRelease={(event, target) => void submitRelease(event, target)}
+                onSettle={(event, target) => void submitSettle(event, target)}
+              />
             ))}
           </ul>
         )}
@@ -342,5 +288,108 @@ export function ProjectCostPanel({ project }: { project: Project }) {
         </details>
       )}
     </section>
+  )
+}
+
+export interface ReservationRecordProps {
+  reservation: ProductionReservation
+  /** 当前展开的动作表单：`release:<预占 ID>`、`settle:<预占 ID>` 或空。 */
+  action: string
+  busy: boolean
+  onToggleAction: (action: string) => void
+  onRelease: (event: FormEvent<HTMLFormElement>, reservation: ProductionReservation) => void
+  onSettle: (event: FormEvent<HTMLFormElement>, reservation: ProductionReservation) => void
+}
+
+/**
+ * 一条生产费用预占及其对账动作。释放入口按状态与是否绑定凭证决定（见 reservationReleaseAction）：
+ * 已绑定真实凭证的只能结算；已过期的要先向供应商核实未扣费才能释放。
+ */
+export function ReservationRecord({ reservation, action, busy, onToggleAction, onRelease, onSettle }: ReservationRecordProps) {
+  const releaseAction = reservationReleaseAction(reservation)
+  const releaseForm = `release:${reservation.id}`
+  const settleForm = `settle:${reservation.id}`
+  return (
+    <li
+      className="border-t border-border pt-2"
+      data-testid="reservation-record"
+      data-status={reservation.status}
+      data-receipt-bound={reservation.receiptId ? 'true' : 'false'}
+    >
+      <p>
+        {reservationStatusLabels[reservation.status]} · {reservation.provider} · 上限 $
+        {reservation.maxUsd}
+        {reservation.estimateUsd != null ? ` · 预估 $${reservation.estimateUsd}` : ''}
+      </p>
+      <p className="break-all text-fg-subtle">预占 {reservation.id} · {reservation.toolName}</p>
+      <p className="break-all text-fg-subtle">业务键 {reservation.operationKey}</p>
+      <p className="break-all text-fg-subtle">
+        创建 {new Date(reservation.createdAt).toLocaleString()} · 到期 {new Date(reservation.expiresAt).toLocaleString()}
+        {reservation.resolvedAt ? ` · 处理 ${new Date(reservation.resolvedAt).toLocaleString()}` : ''}
+      </p>
+      {(reservation.taskId || reservation.runId) && (
+        <p className="break-all text-fg-subtle">
+          {reservation.taskId ? `任务 ${reservation.taskId}` : ''}
+          {reservation.runId ? ` · 运行 ${reservation.runId}` : ''}
+        </p>
+      )}
+      {reservation.releaseReason && (
+        <p className="break-all text-fg-subtle">原因：{reservation.releaseReason}</p>
+      )}
+      {reservation.receipt && (
+        <p className="break-all text-fg-subtle">
+          凭证 {reservation.receipt.evidenceRef ?? reservation.receipt.id} · {
+            reservation.receipt.amountUsd != null
+              ? `实际 $${reservation.receipt.amountUsd} USD`
+              : reservation.receipt.amount != null
+                ? `${reservation.receipt.amount} ${reservation.receipt.currency ?? ''} · 未折算 USD，待对账`
+                : '金额未知，待对账'
+          }
+        </p>
+      )}
+      {reservation.status !== 'settled' && (
+        <div className="mt-1 space-y-1">
+          <div className="flex gap-2">
+            {/* 已绑定真实凭证的预占没有释放入口：供应商已经回执，只能按实际金额结算 */}
+            {releaseAction && (
+              <button className={button} disabled={busy} onClick={() => onToggleAction(action === releaseForm ? '' : releaseForm)}>
+                {RELEASE_ACTION_LABELS[releaseAction].button}
+              </button>
+            )}
+            <button className={button} disabled={busy} onClick={() => onToggleAction(action === settleForm ? '' : settleForm)}>
+              人工结算
+            </button>
+          </div>
+          {action === releaseForm && releaseAction && (
+            <form onSubmit={(event) => onRelease(event, reservation)} className="space-y-1">
+              {releaseAction === 'confirm_not_charged' && (
+                <p className="text-fg-subtle">
+                  这笔预占已过期，结果未知。释放前请先向供应商核实：这笔调用没有执行、没有扣费。释放后同一业务键可以重新预占。
+                </p>
+              )}
+              <input
+                className={field} name="reason" required maxLength={500}
+                placeholder={RELEASE_ACTION_LABELS[releaseAction].placeholder}
+              />
+              <button className={button} disabled={busy}>确认释放</button>
+            </form>
+          )}
+          {action === settleForm && (
+            <form onSubmit={(event) => onSettle(event, reservation)} className="space-y-1">
+              <input
+                className={field} name="amount" type="number" min="0" step="any" required
+                defaultValue={reservation.receipt?.amountUsd ?? reservation.maxUsd}
+                placeholder="人工确认的实际 USD 金额"
+              />
+              <input
+                className={field} name="reason" required maxLength={500}
+                placeholder="人工结算原因（必填；按确认金额登记 USD 凭证）"
+              />
+              <button className={button} disabled={busy}>确认结算</button>
+            </form>
+          )}
+        </div>
+      )}
+    </li>
   )
 }

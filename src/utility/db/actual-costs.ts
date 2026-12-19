@@ -238,8 +238,10 @@ export interface ReleaseReservationOptions {
 }
 
 /**
- * 人工/自动释放预占（必须填写原因）。reserved → released 表示明确未产生费用，同一业务键可以重新预占。
- * 过期的预占结果未知，默认不能释放；带 confirmNotCharged 的明确确认可以释放，但已绑定凭证的只能结算。
+ * 人工/自动释放预占（必须填写原因）。released 表示明确未产生费用，同一业务键可以重新预占。
+ * 已绑定真实凭证的预占（供应商已经回执，金额可能还未知）只能按实际金额结算，任何状态下都不能释放：
+ * 释放等于宣称「未扣费」，同一业务键随后可以重新预占，供应商会被再调一次。
+ * 过期的预占结果未知，默认不能释放；带 confirmNotCharged 的明确确认可以释放。
  * 释放不丢失对账路径：迟到的真实凭证仍可把已释放的预占补结算。
  */
 export function releaseReservation(
@@ -258,11 +260,9 @@ export function releaseReservation(
     if (!row) throw new Error('生产费用预占不存在')
     if (row.status === 'released') return readReservation(store, row.id)!
     if (row.status === 'settled') throw new Error('已结算的生产费用预占不能释放')
-    if (row.status === 'expired') {
-      if (!options.confirmNotCharged) {
-        throw new Error('已过期的生产费用预占不能释放，迟到的真实凭证仍可登记结算；确认供应商未执行且未扣费请明确确认后释放')
-      }
-      if (row.receipt_id) throw new Error('该过期预占已绑定凭证，只能按实际金额结算，不能按未扣费释放')
+    if (row.receipt_id) throw new Error('已绑定真实凭证的费用预占只能按实际金额结算，不能按未扣费释放')
+    if (row.status === 'expired' && !options.confirmNotCharged) {
+      throw new Error('已过期的生产费用预占不能释放，迟到的真实凭证仍可登记结算；确认供应商未执行且未扣费请明确确认后释放')
     }
     const now = nowIso()
     const result = store.db.prepare(`

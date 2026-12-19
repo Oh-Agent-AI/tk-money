@@ -216,4 +216,34 @@ describe('FIX-01 · 预占过期后同一业务键不得重新预占', () => {
       f.store.close()
     }
   })
+
+  it('已绑定凭证的预占在过期前也不能释放：带不带确认标志都只能按实际金额结算', () => {
+    const f = setupFixture()
+    try {
+      const first = f.reserve('shot-bound-before-expiry')
+      const pendingReceipt = f.receiptBase(first.reservationId!, 'rcpt-bound-early')
+      recordActualCost(f.store, { ...pendingReceipt, amount: null, currency: undefined, reason: '回执未提供实际金额' })
+      // 供应商已经回执：预占仍是 reserved，金额未知
+      expect(f.store.getProductionReservation(first.reservationId!)).toMatchObject({
+        status: 'reserved', receiptId: expect.any(String)
+      })
+      // 人工核销被拒——费用面板的「人工核销（释放）」走的就是这一条
+      expect(() => f.store.releaseReservation(first.reservationId!, '人工核销')).toThrow(/已绑定真实凭证/)
+      expect(() => releaseReservation(f.store, first.reservationId!, '声称未扣费', 'user', { confirmNotCharged: true }))
+        .toThrow(/已绑定真实凭证/)
+      expect(f.store.getProductionReservation(first.reservationId!)?.status).toBe('reserved')
+
+      // 同一业务键没有第二笔预占：只有幂等命中，宿主据此不再调用供应商
+      const again = f.reserve('shot-bound-before-expiry')
+      expect(again).toMatchObject({ allowed: true, reservationReused: true, reservationId: first.reservationId })
+      expect(f.rowsOf('shot-bound-before-expiry')).toHaveLength(1)
+
+      // 唯一的出路是结算：补录金额后同一业务键禁止重复提交
+      recordActualCost(f.store, { ...pendingReceipt, amount: 1.1, currency: 'USD', reason: '账单已出' })
+      expect(f.store.getProductionReservation(first.reservationId!)?.status).toBe('settled')
+      expect(f.reserve('shot-bound-before-expiry').allowed).toBe(false)
+    } finally {
+      f.store.close()
+    }
+  })
 })

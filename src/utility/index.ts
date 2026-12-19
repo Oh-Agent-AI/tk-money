@@ -362,11 +362,13 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.PROJECT_COSTS_RESERVATION_RELEASE: {
         const record = asRecord(params)
+        // 只有明确的 true 才算「已向供应商核实未扣费」的确认；缺省、字符串等一律按未确认处理
         return releaseReservation(
           store,
           String(record.reservationId ?? ''),
           String(record.reason ?? ''),
-          'user'
+          'user',
+          { confirmNotCharged: record.confirmNotCharged === true }
         )
       }
 
