@@ -25,6 +25,8 @@ import {
 // 回合：只是换传输方式——提示词、上下文装配、解析约定和失败语义都与 runStructuredCli
 // 完全一致，返回形状也一样，调用方的清洗、卡片和失败文案都不用改。
 // 「第一回合」按原生会话 id 判（spec 5.1），换会话前先让旧会话写摘要（spec 5.4）。
+// 管家对话的回合另有动作模式（spec 管家动作化 §4/§6.2，runBotActionTurn）：会话挂上了
+// 宿主工具时模型用自然语言回复、需要时调用工具，没有 JSON 提取；没挂上照旧走信封回合。
 
 /** Bot 回合交给会话服务 send 的选项；与升级后的 AgentSessionService.send 参数结构一致 */
 export interface BotTurnSendOptions {
@@ -51,6 +53,43 @@ export interface BotTurnSessionPort {
    * 接线由会话服务那一侧负责。
    */
   logLine?: (sessionId: string, line: string) => void
+  /**
+   * 这条会话有没有挂上宿主工具（spec 管家动作化 §4/§9.1）。会话打开之后才判：
+   * 真 = 本回合走动作模式；为假或方法不存在 = 信封模式（现有路径）。
+   */
+  hostToolsAttached?(sessionId: string): boolean
+  /**
+   * 宿主 MCP 服务按（会话，回合）记账的工具调用统计（spec 管家动作化 §5.3）。
+   * 动作模式用它判断「本回合有没有成功的工具调用」；没有就按 0 处理。
+   */
+  botTurnToolStats?(sessionId: string): { calls: number; rejected: number }
+}
+
+/**
+ * 动作模式回合的配置（spec 管家动作化 §6.2/§6.3）：只给对话回合（interpret）用，
+ * 计划预览不给，照旧走信封回合。给了 action 之后，会话打开后按
+ * sessions.hostToolsAttached 选模式。
+ */
+export interface BotActionTurnOptions {
+  /** 动作模式的提示词装配：在打开会话、判定第一回合之后调（第一回合带摘录，之后不带） */
+  buildPrompt: (isFirstTurn: boolean) => string
+  /** 收集本回合驱动事件的回调；动作回合在发送时把它接到 send 的 onEvent 上 */
+  onEvent?: (event: unknown) => void
+}
+
+/** 动作模式的一个回合的返回（spec 管家动作化 §6.2）：模型回复的文字加成功的工具调用数 */
+export interface BotActionTurnResult {
+  /** 区分动作回合与信封回合的返回（信封回合没有这个字段） */
+  kind: 'action'
+  /** 模型的回复文字；只调了工具没写字时为空 */
+  text: string
+  modelUsed: string | null
+  usage: AgentTurnUsage | null
+  durationMs: number
+  /** 本回合成功的工具调用次数：以宿主 MCP 服务的（会话，回合）记账为准 */
+  toolCalls: number
+  /** 本回合收到的 tool 事件（type: 'tool'）；按到达顺序收集 */
+  toolEvents: unknown[]
 }
 
 /** 一次成功的格式修复（spec 5.3）：只在真的修复过一次时出现在返回值上 */
@@ -96,6 +135,12 @@ export interface BotTurnInput<T> {
   checkUsable?: (data: T) => void
   /** 修复调用之前调一次（界面据此显示「正在让 Agent 修正格式」；渲染层接线由负责人做） */
   onRepairStart?: () => void
+  /**
+   * 管家动作模式（spec 管家动作化 §4/§6.2）：给了这个配置，会话打开之后按
+   * sessions.hostToolsAttached 选模式——挂上了宿主工具走动作回合（自然语言加工具调用，
+   * 没有 JSON 提取），否则照旧信封回合。只有对话解释回合给；计划预览不给，行为不变。
+   */
+  action?: BotActionTurnOptions
 }
 
 /** 一个会话到目前的占用：驱动报了用量就用量，没报就按累计发进去的提示词字符估 */
@@ -148,16 +193,29 @@ class CheckFailedError extends Error {
   }
 }
 
+// ==================== 动作模式（spec 管家动作化 §4 / §6.2 / §6.5） ====================
+
+/** 动作回合的超时（spec 管家动作化 §6.5）：要多走几步工具，比信封回合的 45 秒宽 */
+export const ACTION_TURN_TIMEOUT_MS = 90_000
+
 /**
- * 在常驻会话里跑一个 Bot 回合：打开（必要时换）会话 → 判出是不是第一回合 → 装配提示词 →
- * 发一次 → 按 runStructuredCli 的同一套约定提取 JSON 并过 Zod。任何失败（打开、发送、超时、
- * 解析）都原样向上抛，由调用方现有的 catch 生成规格 §6.6 的失败文案；
- * 这里不吞错、不退回一次性调用。
- * repair 打开时（只有解释回合），解析或可用性不合格会在同一条会话里让同一个 Agent
- * 只改一次格式（spec 5.3）；超时、中止、驱动报错照旧立刻抛出，不修复。
+ * 动作回合既没有回复文字、也没有成功的工具调用时的失败原因
+ * （spec 管家动作化 §6.2）；describeCliFailure 原样采用这句。
  */
-export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResult<T>> {
-  const startedAt = Date.now()
+export const ACTION_TURN_SILENT_TEXT = '没有回复，也没有调用工具'
+
+/** openBotTurnSession 的返回：回合要用到的会话与「是不是第一回合」的判定 */
+interface OpenedBotTurn {
+  session: AgentSession
+  isFirstTurn: boolean
+}
+
+/**
+ * 两种模式共用的内部步骤（spec 管家动作化 §6.2）：打开（必要时换）会话 → 判出是不是
+ * 第一回合（spec 5.1）→ 超过窗口一半先写摘要再换会话（spec 5.4）。模式在它返回之后、
+ * 装配提示词之前判定（spec 管家动作化 §4）。
+ */
+async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotTurn> {
   const openInput: OpenAgentSessionInput = {
     projectId: input.projectId,
     agentRole: 'coordinator',
@@ -198,6 +256,123 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResu
     isFirstTurn = true
   }
 
+  return { session, isFirstTurn }
+}
+
+/** 发送成功后照 spec 5.1 记占用：发进去多少提示词、驱动报了什么用量、用的是哪条原生会话 */
+function rememberSend(
+  session: AgentSession,
+  sentPrompt: string,
+  sendResult: AgentSessionSendResult
+): void {
+  const memory =
+    sessionMemoryById.get(session.id) ??
+    { promptChars: 0, nativeSessionId: session.nativeSessionId ?? null }
+  memory.promptChars += sentPrompt.length
+  // 这一回合真的发进去了，才把原生会话 id 记成「上一次发消息时用的」（spec 5.1）
+  memory.nativeSessionId = session.nativeSessionId ?? null
+  if (sendResult.usage) {
+    memory.usage = sendResult.usage
+  }
+  sessionMemoryById.set(session.id, memory)
+}
+
+/**
+ * 在常驻会话里跑一个 Bot 信封回合：打开（必要时换）会话 → 判出是不是第一回合 → 装配提示词 →
+ * 发一次 → 按 runStructuredCli 的同一套约定提取 JSON 并过 Zod。任何失败（打开、发送、超时、
+ * 解析）都原样向上抛，由调用方现有的 catch 生成规格 §6.6 的失败文案；
+ * 这里不吞错、不退回一次性调用。
+ * repair 打开时（只有解释回合），解析或可用性不合格会在同一条会话里让同一个 Agent
+ * 只改一次格式（spec 5.3）；超时、中止、驱动报错照旧立刻抛出，不修复。
+ *
+ * 管家对话的动作模式走 `runBotActionTurn`（spec 管家动作化 §6.2）；本函数是信封模式的
+ * 现有路径，计划预览照旧从这里过，签名与行为都不变。
+ */
+export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResult<T>> {
+  const startedAt = Date.now()
+  const opened = await openBotTurnSession(input)
+  return runEnvelopeTurn(input, opened, startedAt)
+}
+
+/**
+ * 管家对话的一个回合（spec 管家动作化 §4/§6.2）：会话打开之后判模式——
+ * `sessions.hostToolsAttached` 为真走动作回合（模型用自然语言回复，需要时调用工具，
+ * 没有 JSON 提取这一步）；为假或端口没有这个方法就退回信封回合（现有路径，
+ * §8.4：挂不上不换通道、不另开会话）。每回合都判。
+ */
+export async function runBotActionTurn<T>(
+  input: BotTurnInput<T> & { action: BotActionTurnOptions }
+): Promise<BotActionTurnResult | BotTurnResult<T>> {
+  const startedAt = Date.now()
+  const opened = await openBotTurnSession(input)
+  if (input.sessions.hostToolsAttached?.(opened.session.id) !== true) {
+    return runEnvelopeTurn(input, opened, startedAt)
+  }
+  return runActionTurn(input, opened, startedAt)
+}
+
+/** 动作回合（spec 管家动作化 §6.2）：发送不带 outputSchema，phase 仍是 interpret */
+async function runActionTurn<T>(
+  input: BotTurnInput<T> & { action: BotActionTurnOptions },
+  opened: OpenedBotTurn,
+  startedAt: number
+): Promise<BotActionTurnResult> {
+  const { session, isFirstTurn } = opened
+  const prompt = input.action.buildPrompt(isFirstTurn)
+  const toolEvents: unknown[] = []
+  const sendResult = await input.sessions.send(session.id, prompt, {
+    // 动作回合要多走几步工具，超时放宽（spec 管家动作化 §6.5）；不带 outputSchema
+    timeoutMs: ACTION_TURN_TIMEOUT_MS,
+    phase: 'interpret',
+    // 收集本回合的 tool 事件（AgentDriverEvent 的 type: 'tool'）
+    onEvent: (event: unknown) => {
+      if ((event as { type?: unknown } | null)?.type === 'tool') toolEvents.push(event)
+      input.action.onEvent?.(event)
+    }
+  })
+  // 会话占用（promptChars / usage / 原生会话 id）照结构化路径一样记账（spec 5.1）
+  rememberSend(session, prompt, sendResult)
+  // 「成功的工具调用」以宿主 MCP 服务的（会话，回合）记账为准（spec 管家动作化 §5.3），
+  // 不靠驱动事件的 status 去猜
+  const stats = input.sessions.botTurnToolStats?.(session.id) ?? null
+  const toolCalls = stats ? Math.max(stats.calls - stats.rejected, 0) : 0
+  const replied = sendResult.text.trim().length > 0
+  input.sessions.logLine?.(
+    session.id,
+    structuredTurnLogLine({
+      phase: 'interpret',
+      mode: 'action',
+      extracted: true,
+      issuePaths: [],
+      repaired: false,
+      result: replied || toolCalls > 0 ? 'ok' : 'failed',
+      tools: toolCalls
+    })
+  )
+  if (!replied && toolCalls <= 0) {
+    // 没有回复文字，也没有成功的工具调用：如实报错（spec 管家动作化 §6.2）
+    throw new Error(ACTION_TURN_SILENT_TEXT)
+  }
+  return {
+    kind: 'action',
+    text: sendResult.text,
+    modelUsed: sendResult.modelUsed ?? input.binding.modelOverride ?? null,
+    usage: sendResult.usage ?? null,
+    durationMs: Date.now() - startedAt,
+    toolCalls,
+    toolEvents
+  }
+}
+
+/** 信封回合（现有路径，spec 管家动作化 §6.4）：装配提示词 → 发送带 outputSchema → 提取与一次修复 */
+async function runEnvelopeTurn<T>(
+  input: BotTurnInput<T>,
+  opened: OpenedBotTurn,
+  startedAt: number
+): Promise<BotTurnResult<T>> {
+  const session = opened.session
+  const isFirstTurn = opened.isFirstTurn
+
   let prompt: string
   if (input.buildPrompt) {
     prompt = input.buildPrompt(isFirstTurn)
@@ -214,20 +389,6 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResu
       phase: input.phase
     })
 
-  // 发送成功后照 spec 5.1 记占用：发进去多少提示词、驱动报了什么用量、用的是哪条原生会话
-  const rememberSend = (sentPrompt: string, sendResult: AgentSessionSendResult): void => {
-    const memory =
-      sessionMemoryById.get(session.id) ??
-      { promptChars: 0, nativeSessionId: session.nativeSessionId ?? null }
-    memory.promptChars += sentPrompt.length
-    // 这一回合真的发进去了，才把原生会话 id 记成「上一次发消息时用的」（spec 5.1）
-    memory.nativeSessionId = session.nativeSessionId ?? null
-    if (sendResult.usage) {
-      memory.usage = sendResult.usage
-    }
-    sessionMemoryById.set(session.id, memory)
-  }
-
   // spec 5.5：会话日志拿不到文件，交给可选的 logLine 钩子；没有就跳过
   const logTurn = (
     extracted: boolean,
@@ -237,7 +398,14 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResu
   ): void => {
     input.sessions.logLine?.(
       session.id,
-      structuredTurnLogLine({ phase: input.phase, extracted, issuePaths, repaired, result })
+      structuredTurnLogLine({
+        phase: input.phase,
+        mode: 'envelope',
+        extracted,
+        issuePaths,
+        repaired,
+        result
+      })
     )
   }
 
@@ -268,7 +436,7 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResu
   })
 
   const firstSend = await doSend(prompt)
-  rememberSend(prompt, firstSend)
+  rememberSend(session, prompt, firstSend)
 
   try {
     const validated = extractAndValidate(firstSend)
@@ -308,7 +476,7 @@ export async function runBotTurn<T>(input: BotTurnInput<T>): Promise<BotTurnResu
       logTurn(false, issuePathsOf(issues), true, 'failed')
       throw err
     }
-    rememberSend(repairPrompt, repairSend)
+    rememberSend(session, repairPrompt, repairSend)
     try {
       const validated = extractAndValidate(repairSend)
       logTurn(false, issuePathsOf(issues), true, 'ok')

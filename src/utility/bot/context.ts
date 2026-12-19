@@ -258,6 +258,51 @@ function describeKr(kr: KeyResult, evaluation: KrEvaluation | undefined): string
   return `- ${kr.title}：目标 ${kr.target}${kr.unit ? ` ${kr.unit}` : ''}，当前 ${actual}，${scoreText}`
 }
 
+/** 上一段摘要与最近对话两节（spec 5.4 / 5.1）；renderContextAsText 与动作模式的摘录渲染共用 */
+function renderRecentSections(ctx: ConversationContext): string[] {
+  const lines: string[] = []
+
+  // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
+  if (ctx.previousSummary) {
+    lines.push('【上一段对话的摘要】')
+    lines.push('以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准')
+    lines.push(ctx.previousSummary)
+  }
+
+  // 常驻会话的后续回合不带最近对话（原生会话里已有，spec 5.1）
+  if (ctx.recentIncluded) {
+    lines.push('【最近对话】')
+    // 第一回合的摘录（spec 5.1、5.3）：新会话里没有别的历史，写明之前的内容以这里为准。
+    // 不写这句时实测模型会答「拿不到更早的历史」：它不把这一节当成这个对话里发生过的事
+    if (ctx.recentIsExcerpt) {
+      lines.push(
+        '以下是你和 CEO 在这个项目里之前的对话。你现在在一个新的会话里，之前的内容只有这里带的这些'
+      )
+    }
+    // 摘录没带全时写明（spec 5.3）
+    if (ctx.recentOmittedEarlier) {
+      lines.push('[更早的对话没有带]')
+    }
+    if (ctx.recentMessages.length > 0) {
+      for (const message of ctx.recentMessages) {
+        lines.push(`- ${message.role === 'user' ? 'CEO' : 'Bot'}：${message.text}`)
+      }
+    } else {
+      lines.push('- （还没有对话）')
+    }
+  }
+
+  return lines
+}
+
+/**
+ * 只渲染上一段摘要与最近对话两节（spec 管家动作化 §6.3）：动作模式的提示词不带
+ * 项目事实与项目记忆（改由 ade_project_read 现读），第一回合带最近对话的摘录。
+ */
+export function renderRecentAsText(ctx: ConversationContext): string {
+  return renderRecentSections(ctx).join('\n')
+}
+
 /** 把上下文渲染成放进提示词的中文文本 */
 export function renderContextAsText(ctx: ConversationContext): string {
   const lines: string[] = []
@@ -339,35 +384,8 @@ export function renderContextAsText(ctx: ConversationContext): string {
   // 项目记忆每回合都带（spec 6.2）：渲染与制定计划共用同一段（renderMemoryPromptSection）
   lines.push(renderMemoryPromptSection(ctx.memory))
 
-  // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
-  if (ctx.previousSummary) {
-    lines.push('【上一段对话的摘要】')
-    lines.push('以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准')
-    lines.push(ctx.previousSummary)
-  }
-
-  // 常驻会话的后续回合不带最近对话（原生会话里已有，spec 5.1）
-  if (ctx.recentIncluded) {
-    lines.push('【最近对话】')
-    // 第一回合的摘录（spec 5.1、5.3）：新会话里没有别的历史，写明之前的内容以这里为准。
-    // 不写这句时实测模型会答「拿不到更早的历史」：它不把这一节当成这个对话里发生过的事
-    if (ctx.recentIsExcerpt) {
-      lines.push(
-        '以下是你和 CEO 在这个项目里之前的对话。你现在在一个新的会话里，之前的内容只有这里带的这些'
-      )
-    }
-    // 摘录没带全时写明（spec 5.3）
-    if (ctx.recentOmittedEarlier) {
-      lines.push('[更早的对话没有带]')
-    }
-    if (ctx.recentMessages.length > 0) {
-      for (const message of ctx.recentMessages) {
-        lines.push(`- ${message.role === 'user' ? 'CEO' : 'Bot'}：${message.text}`)
-      }
-    } else {
-      lines.push('- （还没有对话）')
-    }
-  }
+  // 上一段摘要与最近对话两节与动作模式的摘录渲染共用同一份文字
+  lines.push(...renderRecentSections(ctx))
 
   return lines.join('\n')
 }

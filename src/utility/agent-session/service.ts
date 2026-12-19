@@ -336,6 +336,12 @@ export class AgentSessionService {
   private readonly adeMcp: AdeMcpHost
   /** 规格 §9.1：真正挂上了宿主工具（ADE MCP）的会话；关闭/停止/吊销时清掉 */
   private readonly hostToolsAttachedSessions = new Set<string>()
+  /**
+   * 管家动作化（spec §5.3）：每条会话最近一个完成回合的（会话，回合）工具调用记账。
+   * 回合结束时定格（宿主侧在回合开始清零、按调用累计），供回合结算后的动作模式读取；
+   * 关闭/停止/吊销时清掉。
+   */
+  private readonly lastBotTurnToolStats = new Map<string, { calls: number; rejected: number }>()
   /** 管家动作化：管家级工具执行器；Bot 运行时建好后由组装点经 setBotToolHandlers 登记 */
   private botToolHandlers: AdeBotToolHandlers | null
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
@@ -364,7 +370,14 @@ export class AgentSessionService {
         const active = this.turns.get(sessionId) ?? null
         return {
           session,
-          activeTurn: active ? { runId: active.runId, aborted: active.controller.signal.aborted } : null,
+          activeTurn: active
+            ? {
+                runId: active.runId,
+                aborted: active.controller.signal.aborted,
+                // 管家动作化（spec §5.3）：宿主 MCP 服务按（会话，回合）记账用
+                turnId: active.turnId
+              }
+            : null,
           capabilityPassport: this.capabilityPassports.get(sessionId) ?? null,
           workspaceRoot: this.sessionWorkspaces.get(sessionId) ?? session.workDir ?? null,
           stopBlocked: this.stopBlockedSessions.has(sessionId)
@@ -382,6 +395,28 @@ export class AgentSessionService {
    */
   setBotToolHandlers(handlers: AdeBotToolHandlers | null): void {
     this.botToolHandlers = handlers
+  }
+
+  /**
+   * Bot 回合的会话日志钩子（spec 5.5）：把一行写进这条会话的 session.log（和驱动
+   * 写的是同一个文件）。行自带时间戳时原样落一行；写不进去不影响回合。
+   */
+  logLine(sessionId: string, line: string): void {
+    const logPath = join(this.options.dataDir, 'agent-sessions', sessionId, 'session.log')
+    try {
+      mkdirSync(join(this.options.dataDir, 'agent-sessions', sessionId), { recursive: true })
+      appendFileSync(logPath, `${line}\n`, 'utf-8')
+    } catch {
+      // 日志追加失败与驱动侧同一态度：忽略
+    }
+  }
+
+  /**
+   * 管家动作回合（spec §5.3）：这条会话最近一个完成回合的工具调用记账
+   * （calls / rejected，宿主 MCP 服务按（会话，回合）记）。没有记账按 0 处理。
+   */
+  botTurnToolStats(sessionId: string): { calls: number; rejected: number } {
+    return this.lastBotTurnToolStats.get(sessionId) ?? { calls: 0, rejected: 0 }
   }
 
   /**
@@ -1093,6 +1128,8 @@ export class AgentSessionService {
       this.capabilityPassports.get(sessionId) ?? session.capabilityPassport ?? null
     )
     this.turns.set(sessionId, turn)
+    // 管家动作化（spec §5.3）：新回合开始，宿主按（会话，回合）的工具调用记账清零
+    this.adeMcp.beginBotTurn(sessionId, turn.turnId)
     let promptText = text
     // 只有面板会话在新原生会话首条消息前加指路行与（续接失败时的）历史摘录；管家会话不掺东西
     if (fresh.surface === 'panel' && fresh.purpose === 'interactive') {
@@ -1324,6 +1361,9 @@ export class AgentSessionService {
       this.turns.delete(sessionId)
       // REL-05: 回合结束（含发送失败）即撤销本会话的浏览器研究 Grant
       this.adeMcp.revokeBrowserGrants(sessionId)
+      // 管家动作化（spec §5.3）：回合结算时定格本回合的工具调用记账，
+      // 供回合结束后的动作模式读取（下个回合开始时宿主侧会清零）
+      this.lastBotTurnToolStats.set(sessionId, this.adeMcp.botTurnToolStats(sessionId))
     }
   }
 
@@ -1529,6 +1569,7 @@ export class AgentSessionService {
     this.sessionWorkspaces.delete(sessionId)
     this.adeMcp.revokeSession(sessionId)
     this.hostToolsAttachedSessions.delete(sessionId)
+    this.lastBotTurnToolStats.delete(sessionId)
     this.sessionsById.delete(sessionId)
     this.pendingGuide.delete(sessionId)
     this.pendingExcerpt.delete(sessionId)
@@ -1559,6 +1600,7 @@ export class AgentSessionService {
     // 关闭一开始就撤销 MCP 凭据：即使原生关闭未确认，旧凭据也不能继续访问
     this.adeMcp.revokeSession(sessionId)
     this.hostToolsAttachedSessions.delete(sessionId)
+    this.lastBotTurnToolStats.delete(sessionId)
     const handle = this.manager.get(sessionId)
     const record = this.store.getAgentSession(sessionId)
     if (!handle) {
@@ -1697,6 +1739,7 @@ export class AgentSessionService {
     // Stop Run 请求一发出就撤销该会话的 MCP 凭据，不等停止确认
     this.adeMcp.revokeSession(sessionId)
     this.hostToolsAttachedSessions.delete(sessionId)
+    this.lastBotTurnToolStats.delete(sessionId)
     const handle = this.manager.get(sessionId)
     const capabilities = handle
       ? this.resolveStopCapabilities(handle, this.capabilityPassports.get(sessionId) ?? handle.capabilityPassport ?? null)
@@ -1786,6 +1829,7 @@ export class AgentSessionService {
   closeAll(): void {
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
+    this.lastBotTurnToolStats.clear()
     this.manager.closeAll()
   }
 
@@ -1793,6 +1837,7 @@ export class AgentSessionService {
     await this.manager.closeAllAndWait(timeoutMs)
     this.adeMcp.close()
     this.hostToolsAttachedSessions.clear()
+    this.lastBotTurnToolStats.clear()
   }
 
   /**

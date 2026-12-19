@@ -552,6 +552,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       return created
     }
 
+    // 动作模式（spec 管家动作化 §6.2）：模型只调了工具、没有再写字——工具做过的
+    // 事（计划卡片、报告、暂停提示）已经在对话里了，不再贴任何东西，回合正常结束
+    if (
+      interpreted.intent === 'chat' &&
+      !interpreted.reply?.trim() &&
+      (interpreted.toolCallCount ?? 0) > 0
+    ) {
+      return created
+    }
+
     created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding, planOptions))
     return created
   }

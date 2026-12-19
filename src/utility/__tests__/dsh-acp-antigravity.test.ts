@@ -120,7 +120,7 @@ process.on('SIGTERM', () => process.exit(0))
 })
 
 describe('Antigravity host MCP declaration', () => {
-  it('sends the host mcpServers on session/resume and on the fallback session/new', async () => {
+  it('sends the host mcpServers on session/resume and on the fallback session/new; a failed resume retries once without them (spec 8.4)', async () => {
     const capture = join(makeTempDir('agy-mcp-'), 'requests.jsonl')
     const script = makeAgentScript(`${PREAMBLE}
 ${captureRequests(capture, ['session/new', 'session/resume'])}
@@ -130,7 +130,7 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
   } else if (msg.method === 'session/resume') {
-    // 失效会话：驱动退回 session/new，两条路径的声明在同一份上
+    // 失效会话：带声明的那次失败后去掉声明重试一次，仍失败才退回 session/new
     send({ id: msg.id, error: { code: -32000, message: 'session not found' } })
   } else if (msg.method === 'session/new') {
     send({ id: msg.id, result: { sessionId: 'sess-agy-mcp', configOptions: [] } })
@@ -152,12 +152,19 @@ process.on('SIGTERM', () => process.exit(0))
     try {
       await session.start()
       const captured = readCapturedRequests(capture)
-      expect(captured.filter((request) => request.method === 'session/resume')).toHaveLength(1)
-      expect(captured.filter((request) => request.method === 'session/new')).toHaveLength(1)
+      // 两次 session/resume：第一次带宿主声明，第二次去掉声明（spec 8.4 的重试）
+      const resumes = captured.filter((request) => request.method === 'session/resume')
+      expect(resumes).toHaveLength(2)
+      expect(resumes[0].params.mcpServers).toEqual(HOST_MCP_SERVERS)
+      expect(resumes[1].params.mcpServers).toEqual([])
+      // 退让后回退新建的那次仍带宿主声明，会话挂上工具
+      const news = captured.filter((request) => request.method === 'session/new')
+      expect(news).toHaveLength(1)
+      expect(news[0].params.mcpServers).toEqual(HOST_MCP_SERVERS)
       for (const request of captured) {
-        expect(request.params.mcpServers).toEqual(HOST_MCP_SERVERS)
         expect(request.params.cwd).toBe(tmpdir())
       }
+      expect(session.hostMcpStatus).toBe('ready')
     } finally {
       session.close()
       await session.waitForExit()

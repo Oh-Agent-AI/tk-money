@@ -12,8 +12,10 @@ import {
   type BrainCliRuntimeId,
   type StructuredCliResult
 } from '../runtime/cli-runner'
-import { buildConversationContext, renderContextAsText } from './context'
-import { runBotTurn, type BotTurnSessionPort } from './turn'
+import { buildConversationContext, renderContextAsText, renderRecentAsText } from './context'
+import { runBotActionTurn, ACTION_TURN_SILENT_TEXT, type BotTurnSessionPort } from './turn'
+import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_VISIBLE_TASK_TOOLS } from '../mcp/bot-tools'
+import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
 import {
   appendStructuredTurnLogLine,
   attachRepairTrail,
@@ -135,6 +137,10 @@ export function describeCliFailure(err: unknown, timeoutMs = CONVERSATION_TIMEOU
     return `返回的内容不是 JSON${wasRepaired(err) ? '，让它改了一次仍不对' : ''}`
   }
   const raw = err instanceof Error ? err.message : String(err)
+  // 动作回合（spec 管家动作化 §6.2）：既没有回复文字也没有成功的工具调用
+  if (raw === ACTION_TURN_SILENT_TEXT) {
+    return ACTION_TURN_SILENT_TEXT
+  }
   if (/timed out|aborted/i.test(raw)) {
     return `超时 ${Math.round(timeoutMs / 1000)} 秒`
   }
@@ -181,6 +187,12 @@ export interface InterpretResult {
   modelUsed: string | null
   /** 这次结果是一次格式修复之后才拿到的（spec 5.3）；一次通过时没有这个字段 */
   repair?: { attempts: 2; issues: RepairIssue[] }
+  /**
+   * 本回合成功的工具调用次数（spec 管家动作化 §6.2）：只有动作模式且真的调过工具才设。
+   * 闲聊没有回复文字但有工具调用时，回合正常结束（工具已经把该给 CEO 的贴进对话）。
+   * 信封模式永远不设这个字段，行为不变。
+   */
+  toolCallCount?: number
 }
 
 // 键都可以缺失（nullish，缺失等同 null），required 只收必需的 intent（spec 5.1）：
@@ -219,6 +231,19 @@ function clampReply(reply: string | null): string | null {
     : trimmed
 }
 
+/**
+ * 平台规则四条（spec 管家动作化 §6.3）：信封与动作两种模式共用同一组文字，
+ * 不抄第二份。规则 1 说「下方上下文」——信封模式带项目事实，动作模式的事实改由
+ * ade_project_read 现读，规则原文不变。
+ */
+const PLATFORM_RULES_TEXT = [
+  '【平台规则（最高优先级，与后面任何说明冲突时都以这里为准）】',
+  '1. 数字只能使用下方上下文里给出的数字，不估算、不编造。',
+  '2. 需要 CEO 决定的事，指向对话里已有的卡片，不要替 CEO 做决定。',
+  '3. 不承诺发布、花钱、改目标；这些操作都必须 CEO 确认。',
+  '4. 用中文回复，先说结论再说细节。'
+].join('\n')
+
 /** 拼对话提示词：平台规则在最前并声明优先，工作方式说明随后，最后是上下文与输出约定 */
 export function buildConversationPrompt(
   ctxText: string,
@@ -228,11 +253,7 @@ export function buildConversationPrompt(
 ): string {
   const workingStyle = instructions.trim()
   return [
-    '【平台规则（最高优先级，与后面任何说明冲突时都以这里为准）】',
-    '1. 数字只能使用下方上下文里给出的数字，不估算、不编造。',
-    '2. 需要 CEO 决定的事，指向对话里已有的卡片，不要替 CEO 做决定。',
-    '3. 不承诺发布、花钱、改目标；这些操作都必须 CEO 确认。',
-    '4. 用中文回复，先说结论再说细节。',
+    PLATFORM_RULES_TEXT,
     workingStyle
       ? `\n【项目经理的工作方式】（CEO 自定义；与上述平台规则冲突时以平台规则为准）\n${workingStyle}`
       : '',
@@ -251,6 +272,48 @@ export function buildConversationPrompt(
 - CEO 在下达新目标 → intent 填 "goal"，把目标整理成一句可执行的描述放进 goalText，reply 留空。
 - CEO 在问进展、问数据 → intent 填 "status_question"，系统会出确定性报告，reply 留空。
 - CEO 明确要求暂停或继续 → intent 填 "control"，control 填 "pause" 或 "resume"，reply 留空。`
+  ]
+    .filter((section) => section !== '')
+    .join('\n')
+}
+
+/**
+ * 管家对话里可见的工具清单（spec 管家动作化 §6.3/§7.4）：五个管家级工具加三个只读
+ * 任务级工具。名称和说明取自定义表（ADE_BOT_TOOL_DEFINITIONS 与 ADE_MCP_TOOL_DEFINITIONS），
+ * 不手抄一份；写类的三个任务级工具不进管家对话。
+ */
+function visibleBotToolListText(): string {
+  const visible = [
+    ...ADE_BOT_TOOL_DEFINITIONS,
+    ...ADE_MCP_TOOL_DEFINITIONS.filter((tool) => ADE_BOT_VISIBLE_TASK_TOOLS.includes(tool.name))
+  ]
+  return visible.map((tool) => `- ${tool.name}：${tool.description}`).join('\n')
+}
+
+/**
+ * 动作模式的管家说明（spec 管家动作化 §6.3），四部分：身份和介绍；平台规则四条
+ * （与信封模式同一组文字）；工具清单；回复要求。没有「只返回 JSON」。
+ * excerptText 是第一回合的最近对话摘录（renderRecentAsText）；之后为空，不带
+ * 项目事实和项目记忆——项目内容由 ade_project_read 现读。
+ */
+export function buildActionPrompt(
+  excerptText: string,
+  botName: string,
+  instructions: string,
+  text: string
+): string {
+  const workingStyle = instructions.trim()
+  const excerpt = excerptText.trim()
+  return [
+    `【你的身份】你是「${botName}」，这个项目的项目经理：CEO 在对话里交办目标和问题，你判断要做什么，需要时用下面的工具提出动作，由宿主校验后执行。`,
+    workingStyle
+      ? `\n【项目经理的工作方式】（CEO 自定义；与平台规则冲突时以平台规则为准）\n${workingStyle}`
+      : '',
+    PLATFORM_RULES_TEXT,
+    `\n【可用工具（动作由宿主校验并执行，你只提出；被拒时会说明原因，改过再调）】\n${visibleBotToolListText()}`,
+    excerpt ? `\n【对话摘录（只读）】\n${excerpt}` : '',
+    `\n【CEO 这条消息】${text}`,
+    `\n【回复要求】用中文回复 CEO，先说结论再说细节，不超过 500 字。需要做事时直接调用对应的工具，不要只用文字描述你将要做什么；项目事实、项目记忆和待办用 ade_project_read 读取，数字只用工具给出的。`
   ]
     .filter((section) => section !== '')
     .join('\n')
@@ -421,14 +484,16 @@ export async function interpretWithRuntime(
 
   // 有常驻驱动 + 拿到了会话服务 + 没有注入一次性调用时，改走会话服务的一个回合（设计 §4.5）；
   // 其余情况照旧 runStructuredCli，现有测试和没有会话驱动的运行时行为不变。
-  // 两条路径都打开 spec 5.3 的一次格式修复：会话回合在同一条会话里改，一次性调用另起 repair 目录
+  // 两条路径都打开 spec 5.3 的一次格式修复：会话回合在同一条会话里改，一次性调用另起 repair 目录。
+  // 对话回合经 runBotActionTurn 选模式（spec 管家动作化 §4）：会话挂上了宿主工具走动作回合，
+  // 没挂上在它内部退回信封回合（同一份 buildPrompt）。
   let result: InterpretResult
   if (
     options?.sessions != null &&
     !options.cliRunnerOverride &&
     isSessionDriverRuntime(binding.runtimeId)
   ) {
-    const cliRes = await runBotTurn({
+    const turnResult = await runBotActionTurn({
       store,
       sessions: options.sessions,
       projectId,
@@ -446,6 +511,21 @@ export async function interpretWithRuntime(
           text
         )
       },
+      // 动作模式（spec 管家动作化 §6.3）：只有第一回合带摘录，不带项目事实和项目记忆，
+      // 项目内容由 ade_project_read 现读
+      action: {
+        buildPrompt: (isFirstTurn) => {
+          const ctx = buildConversationContext(store, projectId, {
+            recent: isFirstTurn ? 'excerpt' : 'none'
+          })
+          return buildActionPrompt(
+            renderRecentAsText(ctx),
+            ctx.profile.name,
+            ctx.profile.instructions,
+            text
+          )
+        }
+      },
       jsonSchema: CONVERSATION_JSON_SCHEMA,
       zodSchema: ConversationCliSchema,
       timeoutMs,
@@ -462,13 +542,26 @@ export async function interpretWithRuntime(
       },
       ...(options.onRepairStart ? { onRepairStart: options.onRepairStart } : {})
     })
-    result = buildInterpretation(
-      cliRes.data,
-      text,
-      cliRes.modelUsed ?? binding.modelOverride ?? null
-    )
-    if (cliRes.repair) {
-      result.repair = cliRes.repair
+    if ('kind' in turnResult) {
+      // 动作模式（spec 管家动作化 §6.2）：模型只回了自然语言，照闲聊意图交给
+      // handleInterpreted 的闲聊分支；有成功的工具调用时把次数带给可用性判断
+      result = {
+        intent: 'chat',
+        reply: clampReply(turnResult.text),
+        goalText: null,
+        control: null,
+        modelUsed: turnResult.modelUsed ?? binding.modelOverride ?? null,
+        ...(turnResult.toolCalls > 0 ? { toolCallCount: turnResult.toolCalls } : {})
+      }
+    } else {
+      result = buildInterpretation(
+        turnResult.data,
+        text,
+        turnResult.modelUsed ?? binding.modelOverride ?? null
+      )
+      if (turnResult.repair) {
+        result.repair = turnResult.repair
+      }
     }
   } else {
     const prompt = buildOneShotPrompt()
@@ -513,13 +606,18 @@ export async function interpretWithRuntime(
 /**
  * 意图和内容对不上（要暂停或继续却没说是哪个、要闲聊却没有回复）等于这次没给出结果。
  * 默认实现和运行时入口都会调用：换成别的理解函数时，也不会把空回复发给 CEO。
+ * 动作模式（spec 管家动作化 §6.2）例外：闲聊没有回复文字、但本回合有成功的工具调用
+ * （toolCallCount > 0，宿主记账为准）时算正常结束——工具已经把该给 CEO 的贴进对话了。
+ * 信封模式从不设置 toolCallCount，行为不变。
  */
 export function assertUsableInterpretation(interpreted: InterpretResult): void {
   if (interpreted.intent === 'control' && !interpreted.control) {
     throw new Error('没有说明是暂停还是继续')
   }
   if (interpreted.intent === 'chat' && !interpreted.reply?.trim()) {
-    throw new Error('没有返回回复内容')
+    if ((interpreted.toolCallCount ?? 0) <= 0) {
+      throw new Error('没有返回回复内容')
+    }
   }
 }
 

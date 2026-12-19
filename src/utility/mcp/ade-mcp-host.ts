@@ -60,6 +60,15 @@ import {
 const DEFAULT_TOKEN_TTL_MS = 30 * 60_000
 /** 凭据在被使用时按 TTL 滑动续期；从签发起最长存活这么久，之后必须由宿主重新签发。 */
 const TOKEN_MAX_LIFETIME_MS = 7 * 24 * 60 * 60_000
+/**
+ * 管家对话每回合的工具调用上限（spec 管家动作化 §5.3）：超了拒绝这一次调用，
+ * 原因写给模型。只对管家对话的会话（surface === 'bot'）生效，任务运行的会话不设限。
+ */
+export const BOT_TURN_TOOL_CALL_LIMIT = 8
+/** 同一个工具连续被拒多少次后，这一回合再调它直接拒绝（中间有一次成功就重新数） */
+export const BOT_TURN_TOOL_CONSECUTIVE_REJECT_LIMIT = 2
+const BOT_TURN_CALL_LIMIT_REASON = '本回合的工具调用次数已用完，请直接用文字回复 CEO。'
+const BOT_TURN_CONSECUTIVE_REJECT_REASON = `这个工具已经连续 ${BOT_TURN_TOOL_CONSECUTIVE_REJECT_LIMIT} 次被拒绝，请换一种做法或直接用文字回复。`
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_ARTIFACT_CONTENT_BYTES = 64 * 1024
 const MAX_DELIVERY_BYTES = 10 * 1024 * 1024
@@ -114,6 +123,18 @@ interface JsonRpcRequest {
   id?: string | number | null
   method?: string
   params?: Record<string, unknown>
+}
+
+/**
+ * 管家对话一个回合的工具调用记账（spec 管家动作化 §5.3）：按（会话，回合）记
+ * calls（到达宿主的调用）与 rejected（返回了 isError 或被拒绝的调用）；
+ * 回合变了就清零。rejected 还按工具名记连续被拒次数，连续超限后本回合直接拒绝。
+ */
+interface BotTurnToolLedger {
+  turnId: string | null
+  calls: number
+  rejected: number
+  consecutiveRejects: Map<string, number>
 }
 
 interface McpToolResult {
@@ -194,6 +215,8 @@ export class AdeMcpHost {
   private readonly browserGrantsBySession = new Map<string, Set<string>>()
   /** 管家级工具执行器来源；未登记时管家级工具不可见也不可调用。 */
   private readonly getBotTools: () => AdeBotToolHandlers | null
+  /** sessionId → 当前回合的工具调用记账（spec 管家动作化 §5.3）；关闭/停止/吊销时清掉 */
+  private readonly botTurnToolLedgers = new Map<string, BotTurnToolLedger>()
   private server: Server | null = null
   private port: number | null = null
   private starting: Promise<number> | null = null
@@ -221,7 +244,28 @@ export class AdeMcpHost {
   revokeSession(sessionId: string): boolean {
     this.leaseRegistry.clearSession(sessionId)
     this.revokeBrowserGrants(sessionId)
+    this.botTurnToolLedgers.delete(sessionId)
     return this.credentials.revokeSession(sessionId)
+  }
+
+  /**
+   * 一个新回合开始（spec 管家动作化 §5.3）：把这条会话按（会话，回合）的工具调用
+   * 记账清零。宿主在派发回合时调用；直接经 executeTool 到达的调用也会在回合 id
+   * 变化时按上面的规则重置。
+   */
+  beginBotTurn(sessionId: string, turnId: string): void {
+    this.botTurnToolLedgers.set(sessionId, {
+      turnId,
+      calls: 0,
+      rejected: 0,
+      consecutiveRejects: new Map()
+    })
+  }
+
+  /** 当前回合的工具调用记账（spec 管家动作化 §5.3）；没有记账按 0 处理 */
+  botTurnToolStats(sessionId: string): { calls: number; rejected: number } {
+    const ledger = this.botTurnToolLedgers.get(sessionId)
+    return ledger ? { calls: ledger.calls, rejected: ledger.rejected } : { calls: 0, rejected: 0 }
   }
 
   /** REL-05: revoke BrowserHarness Grants issued for this session (keeps credentials). */
@@ -240,6 +284,7 @@ export class AdeMcpHost {
       this.revokeBrowserGrants(sessionId)
     }
     this.leaseRegistry.clearAll()
+    this.botTurnToolLedgers.clear()
     const server = this.server
     this.server = null
     this.port = null
@@ -480,7 +525,84 @@ export class AdeMcpHost {
     )
   }
 
+  /**
+   * 进入一次工具调用（spec 管家动作化 §5.3）：按（会话，回合）取记账，回合 id 变了就
+   * 清零。所有会话都记账；每回合上限只对管家对话的会话（surface === 'bot'）生效，
+   * 由 botTurnToolLimitReason 的调用方把关。
+   */
+  private enterBotTurnToolCall(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState | null
+  ): BotTurnToolLedger | null {
+    if (!state) return null
+    const turnId = state.activeTurn?.turnId ?? null
+    const existing = this.botTurnToolLedgers.get(sessionId)
+    if (!existing || existing.turnId !== turnId) {
+      const fresh: BotTurnToolLedger = {
+        turnId,
+        calls: 0,
+        rejected: 0,
+        consecutiveRejects: new Map()
+      }
+      this.botTurnToolLedgers.set(sessionId, fresh)
+      return fresh
+    }
+    return existing
+  }
+
+  /** 每回合上限与同一工具连续被拒的上限（spec 管家动作化 §5.3）；没超返回 null */
+  private botTurnToolLimitReason(ledger: BotTurnToolLedger, toolName: string): string | null {
+    if (ledger.calls >= BOT_TURN_TOOL_CALL_LIMIT) {
+      return BOT_TURN_CALL_LIMIT_REASON
+    }
+    if ((ledger.consecutiveRejects.get(toolName) ?? 0) >= BOT_TURN_TOOL_CONSECUTIVE_REJECT_LIMIT) {
+      return BOT_TURN_CONSECUTIVE_REJECT_REASON
+    }
+    return null
+  }
+
+  /** 一次调用结算：总数照记；被拒的记入 rejected 并累加该工具的连续被拒数，成功则重新数 */
+  private settleBotTurnToolCall(ledger: BotTurnToolLedger, toolName: string, rejected: boolean): void {
+    ledger.calls += 1
+    if (rejected) {
+      ledger.rejected += 1
+      ledger.consecutiveRejects.set(toolName, (ledger.consecutiveRejects.get(toolName) ?? 0) + 1)
+    } else {
+      ledger.consecutiveRejects.set(toolName, 0)
+    }
+  }
+
   private async executeTool(
+    sessionId: string,
+    name: string,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const state = this.getSessionState(sessionId)
+    // 按（会话，回合）记账（spec 管家动作化 §5.3）；管家对话的会话另设每回合上限：
+    // 超限直接拒绝这一次调用，原因写给模型，不再进入授权与执行。
+    const ledger = this.enterBotTurnToolCall(sessionId, state)
+    if (ledger && state?.session.surface === 'bot') {
+      const limitReason = this.botTurnToolLimitReason(ledger, name)
+      if (limitReason) {
+        ledger.calls += 1
+        ledger.rejected += 1
+        return this.deniedResult({
+          error: 'bot_turn_tool_limit',
+          tool: name,
+          reason: limitReason,
+          requestId
+        })
+      }
+    }
+    const result = await this.executeAuthorizedTool(sessionId, name, args, requestId)
+    if (ledger) {
+      this.settleBotTurnToolCall(ledger, name, result.isError === true)
+    }
+    return result
+  }
+
+  private async executeAuthorizedTool(
     sessionId: string,
     name: string,
     args: Record<string, unknown>,

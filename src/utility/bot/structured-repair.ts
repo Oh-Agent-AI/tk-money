@@ -216,6 +216,8 @@ export function firstIssuePath(issues: RepairIssue[]): string | null {
 export interface StructuredTurnLogFields {
   /** 回合阶段：interpret / plan / manager_turn 等 */
   phase: string
+  /** 模式（spec 管家动作化 §4/§5.5）：envelope 信封 / action 动作；旧调用方不传时不写 */
+  mode?: 'envelope' | 'action'
   /** 提取与校验是否一次通过 */
   extracted: boolean
   /** 不合格项的字段路径（只记路径，不记内容） */
@@ -223,6 +225,8 @@ export interface StructuredTurnLogFields {
   /** 有没有触发过格式修复 */
   repaired: boolean
   result: 'ok' | 'failed'
+  /** 动作模式的本回合成功工具调用数（以宿主记账为准）；只有动作模式写 */
+  tools?: number
 }
 
 /** 每个结构化回合一行：模式、提取是否成功、不合格的字段路径、有没有修复、结果 */
@@ -230,10 +234,12 @@ export function structuredTurnLogLine(fields: StructuredTurnLogFields): string {
   return (
     `[${new Date().toISOString()}] [structured-turn]` +
     ` phase=${fields.phase}` +
+    (fields.mode ? ` mode=${fields.mode}` : '') +
     ` extracted=${fields.extracted ? 'true' : 'false'}` +
     ` issues=${fields.issuePaths.length > 0 ? fields.issuePaths.join(',') : '(none)'}` +
     ` repaired=${fields.repaired ? 'true' : 'false'}` +
-    ` result=${fields.result}`
+    ` result=${fields.result}` +
+    (fields.tools !== undefined ? ` tools=${fields.tools}` : '')
   )
 }
 

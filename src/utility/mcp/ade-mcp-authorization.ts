@@ -25,7 +25,11 @@ import {
  */
 export interface AdeMcpSessionRuntimeState {
   session: AgentSession
-  activeTurn: { runId: string | null; aborted: boolean } | null
+  /**
+   * turnId 是宿主当前回合记录的回合 id（spec 管家动作化 §5.3）：宿主 MCP 服务按
+   * （会话，回合）记账工具调用并设每回合上限；可选是为了直接构造状态的旧调用方。
+   */
+  activeTurn: { runId: string | null; aborted: boolean; turnId?: string | null } | null
   capabilityPassport: AgentCapabilitySnapshot | null
   workspaceRoot: string | null
   stopBlocked: boolean

@@ -30,7 +30,7 @@ import type {
   DshPermissionOption,
   DshPermissionRequest
 } from '../agent-session/driver-events'
-import type { AgentPromptOptions, AgentPromptResult } from '../agent-session/session-handle'
+import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState } from '../agent-session/session-handle'
 import {
   attachLocalProcessStopEvidence,
   createStopTimeoutError,
@@ -573,6 +573,12 @@ export class DshAcpSession {
   readonly capabilityPassport: AgentCapabilitySnapshot
   /** prompt 的 signal 会发 session/cancel 并中止当前根回合（不停止后代） */
   readonly supportsTurnCancel = true
+  /**
+   * 宿主 MCP（ADE）挂载状态（session-handle.ts 的 HostMcpAttachState）：带宿主声明开
+   * 会话并被接受是 'ready'；没带声明或按规格 §8.4 退让（去掉声明重试成功）后是 null。
+   * start 之前无从谈起，保持 null。
+   */
+  private hostMcpStatusValue: HostMcpAttachState | null = null
 
   constructor(private readonly opts: DshAcpSessionOptions) {
     this.runtimeId = opts.runtimeId ?? 'cli_dsh'
@@ -593,6 +599,11 @@ export class DshAcpSession {
 
   get modelUsed(): string | null {
     return this.modelUsedValue
+  }
+
+  /** 宿主 MCP（ADE）挂载状态的只读快照；只有把声明交给 Agent 并被接受才是 'ready' */
+  get hostMcpStatus(): HostMcpAttachState | null {
+    return this.hostMcpStatusValue
   }
 
   get isClosed(): boolean {
@@ -926,22 +937,60 @@ export class DshAcpSession {
       // 调用方给的声明在新建、续接、续接失败回退新建三条路径上是同一份；未传保持 []。
       // session/resume 只挂载本次请求的声明（DSH 是 params.mcpServers ?? []），不会沿用上次声明。
       const mcpServers = this.opts.mcpServers ?? []
-      const openNewSession = () =>
-        this.request('session/new', { cwd: this.opts.workDir, mcpServers }).catch((error: unknown) => {
-          // mcpServers 挂载失败（DSH 的 failOnStartupError）会让 session/new 直接 reject
+      /**
+       * 一次开会话/续接请求（spec 管家动作化 §8.4）：带宿主 mcpServers 而失败时，
+       * 去掉声明重试一次——挂不上就退到信封模式（hostMcpStatus 为 null），不换通道；
+       * 去掉声明后仍失败才照旧抛错。日志只写原因，不带令牌与地址。
+       */
+      const openSessionCall = async (
+        method: 'session/new' | 'session/resume',
+        params: Record<string, unknown>
+      ): Promise<unknown> => {
+        const short = method === 'session/new' ? 'new' : 'resume'
+        const describe = (error: unknown): string =>
+          error instanceof Error ? error.message : String(error)
+        if (mcpServers.length === 0) {
+          try {
+            const result = await this.request(method, { ...params, mcpServers })
+            this.hostMcpStatusValue = null
+            return result
+          } catch (error) {
+            this.log(`[${new Date().toISOString()}] [${short}] failed: ${describe(error)}\n`)
+            throw error
+          }
+        }
+        this.hostMcpStatusValue = 'pending'
+        try {
+          const result = await this.request(method, { ...params, mcpServers })
+          this.hostMcpStatusValue = 'ready'
+          return result
+        } catch (error) {
           this.log(
-            `[${new Date().toISOString()}] [new] failed: ${
-              error instanceof Error ? error.message : String(error)
-            }\n`
+            `[${new Date().toISOString()}] [${short}] failed with host mcpServers (${describe(
+              error
+            )}); retrying without them (spec 8.4)\n`
           )
-          throw error
-        })
+          try {
+            const result = await this.request(method, { ...params, mcpServers: [] })
+            this.hostMcpStatusValue = null
+            return result
+          } catch (retryError) {
+            this.log(
+              `[${new Date().toISOString()}] [${short}] failed without host mcpServers (${describe(
+                retryError
+              )}); giving up\n`
+            )
+            throw retryError
+          }
+        }
+      }
+      const openNewSession = (): Promise<unknown> =>
+        openSessionCall('session/new', { cwd: this.opts.workDir })
       const session = asRecord(
         await (resumeSessionId
-          ? this.request('session/resume', {
+          ? openSessionCall('session/resume', {
               sessionId: resumeSessionId,
-              cwd: this.opts.workDir,
-              mcpServers
+              cwd: this.opts.workDir
             })
               .then((result) => {
                 resumed = true

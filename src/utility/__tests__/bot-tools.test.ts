@@ -641,7 +641,7 @@ describe('被挡住的状态如实返回', () => {
 })
 
 describe('参数不合格只拒绝这一次调用', () => {
-  it('四种不合格参数各自返回 invalid_argument，对话不出现消息，后续调用不受影响', async () => {
+  it('四种不合格参数各自返回 invalid_argument，对话不出现消息；同一工具连续被拒 2 次后本回合直接拒绝，别的工具不受影响', async () => {
     const seen: Record<string, { isError: boolean; payload: any }> = {}
     const fx = setup({
       prompt: async ({ driver, emit }) => {
@@ -651,8 +651,10 @@ describe('参数不合格只拒绝这一次调用', () => {
         seen.blank = await callTool(config, token, 'ade_goal_propose', { goalText: '   ' }, 72)
         seen.extraKey = await callTool(config, token, 'ade_status_report', { surprise: 1 } as Record<string, unknown>, 73)
         seen.badEnum = await callTool(config, token, 'ade_project_read', { section: 'everything' }, 74)
-        // 一次拒绝不影响别的工具的后续调用
-        seen.recovered = await callTool(config, token, 'ade_goal_propose', { goalText: '修正后的目标' }, 75)
+        // 同一个工具连续被拒 2 次（spec 管家动作化 §5.3）：第三次就算参数改对了也直接拒绝
+        seen.blocked = await callTool(config, token, 'ade_goal_propose', { goalText: '修正后的目标' }, 75)
+        // 被拒不影响别的工具的后续调用
+        seen.otherToolOk = await callTool(config, token, 'ade_status_report', {}, 76)
         emit({ type: 'text', text: 'done' })
         emit({ type: 'turn-end', stopReason: 'end_turn' })
         return { stopReason: 'end_turn', text: 'done' }
@@ -669,16 +671,20 @@ describe('参数不合格只拒绝这一次调用', () => {
       expect(typeof seen[key]!.payload.hint).toBe('string')
     }
     expect(seen.missing!.payload.problems.some((p: { path: string }) => p.path === 'goalText')).toBe(true)
-    expect(seen.recovered!.isError).toBe(false)
-    expect(seen.recovered!.payload.status).toBe('planning')
+    expect(seen.blocked!.isError).toBe(true)
+    expect(seen.blocked!.payload.reason).toBe(
+      '这个工具已经连续 2 次被拒绝，请换一种做法或直接用文字回复。'
+    )
+    expect(seen.otherToolOk!.isError).toBe(false)
+    expect(seen.otherToolOk!.payload.status).toBe('sent')
 
-    // 对话里只出现成功那次的消息（「正在制定计划」与其后的计划卡片）：
-    // 四次不合格的调用没有产生任何消息或卡片
+    // 对话里只出现成功调用的消息（「正在制定计划」与其后的计划卡片、确定性报告）：
+    // 四次不合格的调用与连续被拒的那次都没有产生任何消息或卡片
     const messages = fx.store.listBotMessages(fx.projectId)
     expect(messages.length).toBeGreaterThanOrEqual(1)
     for (const message of messages) {
       expect(
-        message.text.includes('正在制定计划') || message.kind === 'plan',
+        message.text.includes('正在制定计划') || message.kind === 'plan' || message.kind === 'report',
         message.text
       ).toBe(true)
     }

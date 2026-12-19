@@ -409,11 +409,19 @@ rl.on('line', (line) => {
     try {
       expect((await session.start()).sessionId).toBe('sess-mcp-fallback')
       const captured = readCapturedRequests(capturePath)
-      expect(captured.map((request) => request.method)).toEqual(['session/resume', 'session/new'])
+      // spec 8.4：带声明续接失败后去掉声明重试一次，仍失败才退回 session/new
+      expect(captured.map((request) => request.method)).toEqual([
+        'session/resume',
+        'session/resume',
+        'session/new'
+      ])
       expect(captured[0].params.mcpServers).toEqual(mcpServers)
-      expect(captured[1].params.mcpServers).toEqual(mcpServers)
-      expect(captured[1].params.mcpServers).toEqual(captured[0].params.mcpServers)
+      // 重试的那次不带声明（挂不上退信封模式，不换通道）
+      expect(captured[1].params.mcpServers).toEqual([])
+      expect(captured[2].params.mcpServers).toEqual(mcpServers)
+      expect(captured[2].params.mcpServers).toEqual(captured[0].params.mcpServers)
       expect(JSON.stringify(mcpServers)).toBe(before)
+      expect(session.hostMcpStatus).toBe('ready')
       const log = readFileSync(logPath, 'utf-8')
       expect(log).toContain('[resume] failed: session not found; opening a new session')
     } finally {
@@ -422,7 +430,60 @@ rl.on('line', (line) => {
     }
   }, 30_000)
 
-  it('logs and rejects when session/new fails on the caller MCP declarations', async () => {
+  it('retries session/new without the host declarations when mounting them fails (spec 8.4)', async () => {
+    const dir = makeTempDir('dsh-session-mcp-new-retry-')
+    const script = join(dir, 'agent.mjs')
+    const capturePath = join(dir, 'capture.jsonl')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+${captureRequests(capturePath)}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    if (Array.isArray(msg.params.mcpServers) && msg.params.mcpServers.length > 0) {
+      send({ id: msg.id, error: { code: -32602, message: 'mcp server failed to start: boom' } })
+    } else {
+      send({ id: msg.id, result: { sessionId: 'sess-no-mcp', configOptions: [] } })
+    }
+  }
+})
+`,
+      'utf-8'
+    )
+    const logPath = join(dir, 'run.log')
+    const session = new DshAcpSession({
+      workDir: dir,
+      logPath,
+      mcpServers: mcpServersFixture(),
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      // 挂不上不换通道：去掉声明重试成功，会话正常建立，只是没有工具
+      expect((await session.start()).sessionId).toBe('sess-no-mcp')
+      expect(session.hostMcpStatus).toBeNull()
+      const captured = readCapturedRequests(capturePath)
+      expect(captured.map((request) => request.method)).toEqual(['session/new', 'session/new'])
+      expect(captured[0].params.mcpServers).toEqual(mcpServersFixture())
+      expect(captured[1].params.mcpServers).toEqual([])
+      const log = readFileSync(logPath, 'utf-8')
+      expect(log).toContain(
+        '[new] failed with host mcpServers (mcp server failed to start: boom); retrying without them (spec 8.4)'
+      )
+      // 原因行不带令牌与地址（spec §7.3 同一纪律）
+      expect(log).not.toContain('test-token')
+      expect(log).not.toContain('http://127.0.0.1:43119/mcp')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('still rejects when session/new fails with and without the host declarations', async () => {
     const dir = makeTempDir('dsh-session-mcp-new-fail-')
     const script = join(dir, 'agent.mjs')
     writeFileSync(
@@ -448,9 +509,13 @@ rl.on('line', (line) => {
     })
 
     try {
+      // 去掉声明重试仍失败：照旧抛错
       await expect(session.start()).rejects.toThrow('mcp server failed to start: boom')
       const log = readFileSync(logPath, 'utf-8')
-      expect(log).toContain('[new] failed: mcp server failed to start: boom')
+      expect(log).toContain(
+        '[new] failed with host mcpServers (mcp server failed to start: boom); retrying without them (spec 8.4)'
+      )
+      expect(log).toContain('[new] failed without host mcpServers (mcp server failed to start: boom); giving up')
     } finally {
       session.close()
       await session.waitForExit()
