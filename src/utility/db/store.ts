@@ -216,7 +216,8 @@ import {
   pendingProductionUsd,
   releaseReservation,
   settleReservation,
-  type ProductionReservationWindow
+  type ProductionReservationWindow,
+  type ReleaseReservationOptions
 } from './actual-costs'
 
 export { computeCopyHash } from './store-shared'
@@ -696,8 +697,13 @@ export class AdeStore {
     return getProductionReservation(this, reservationId)
   }
 
-  releaseReservation(reservationId: string, reason: string, actor = 'user'): ProductionReservation {
-    return releaseReservation(this, reservationId, reason, actor)
+  releaseReservation(
+    reservationId: string,
+    reason: string,
+    actor = 'user',
+    options: ReleaseReservationOptions = {}
+  ): ProductionReservation {
+    return releaseReservation(this, reservationId, reason, actor, options)
   }
 
   settleReservation(

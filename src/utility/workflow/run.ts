@@ -2,6 +2,9 @@
  * Workflow 运行入口（Workflow Kit V0.1 §5.3「确认」、§5.4「推进」、§5.5「验收」、§5.6「修订」）。
  *
  * 三组跨领域夹具走同一个入口：校验 → 编译 → 试算 → 核对 planHash → 按（项目、requestId）去重启动。
+ * 条目清单先过闸：空标识与重复标识在试算、启动两个入口都被拒绝，运行状态报告批次覆盖，
+ * 冻结清单里的条目不会无声丢失（WK04）。requestId 绑定请求内容：内容相同的重复请求返回原运行，
+ * 内容不同却复用同一 requestId 报 REQUEST_CONFLICT，不把旧运行交回去（WK05）。
  * 长图登记后立即返回运行关联，图线程在后台推进；宿主的调度槽在等待人工决定或等待结果时释放，
  * 其他就绪任务可以继续（AT32）。审批绑定当前候选摘要、修订号与停靠点，旧决定不能重放到新候选，
  * 同一候选在同一停靠点的重复确认只推进一次（WK03）。试算之后撤销授权，运行时核验拒绝实际调用，
@@ -21,7 +24,17 @@ import { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
 import type { CompiledPlan, CompiledStep, ExecutorCatalog } from './compile'
 import { compileKit } from './compile'
 import { canonicalJson, digestOf } from './canonical'
-import { PlanHashMismatchError, confirmPlan, planRun, verifyPlanHash, type ConfirmedPlan } from './confirmation'
+import {
+  DuplicateItemIdError,
+  PlanHashMismatchError,
+  assertValidItems,
+  confirmPlan,
+  duplicateItemIds,
+  planRun,
+  runRequestDigest,
+  verifyPlanHash,
+  type ConfirmedPlan
+} from './confirmation'
 import type { RunItemSpec } from './confirmation'
 import {
   OutcomeUnknownError,
@@ -72,6 +85,28 @@ export class RunCancelledError extends Error {
   constructor(readonly runId: string) {
     super(`运行 ${runId} 已取消，不再派发新的调用；在途调用会写完回执，结果未明的调用保持待对账`)
     this.name = 'RunCancelledError'
+  }
+}
+
+/**
+ * 同一（项目、requestId）已经绑定了另一份请求内容（WK05）。不把旧运行交回去：
+ * 原样重发才返回原运行，内容不同必须换一个新的 requestId。
+ */
+export class RequestConflictError extends Error {
+  readonly code = 'REQUEST_CONFLICT' as const
+  constructor(
+    readonly requestId: string,
+    readonly runId: string,
+    /** 已登记运行的内容摘要。 */
+    readonly expected: string,
+    /** 本次请求的内容摘要。 */
+    readonly actual: string
+  ) {
+    super(
+      `请求 ${requestId} 已绑定运行 ${runId} 的另一份请求内容（原摘要 ${expected.slice(0, 12)}，本次 ${actual.slice(0, 12)}）；` +
+        '原样重发会返回原运行，内容不同请换一个新的 requestId'
+    )
+    this.name = 'RequestConflictError'
   }
 }
 
@@ -131,6 +166,18 @@ export type DecisionOutcome =
 
 export type ItemRunState = 'running' | 'waiting_review' | 'needs_review' | 'completed' | 'failed' | 'cancelled'
 
+/**
+ * 批次覆盖（WK04）：冻结清单里的每个条目都要有归属状态。签收整批之前核对它，
+ * 声明的条目数、登记的条目数与各状态数量之和对不上，说明有条目被丢掉了。
+ */
+export interface RunCoverage {
+  /** 冻结清单里的条目数。 */
+  readonly declared: number
+  /** 实际登记了状态的条目数。 */
+  readonly tracked: number
+  readonly byState: Readonly<Record<ItemRunState, number>>
+}
+
 export interface RunItemStatus {
   readonly itemId: string
   readonly threadId: string
@@ -160,6 +207,7 @@ export interface RunStatus {
   readonly parentRunId?: string
   readonly cancelled: boolean
   readonly items: readonly RunItemStatus[]
+  readonly coverage: RunCoverage
 }
 
 interface Deferred {
@@ -193,6 +241,8 @@ interface RunRecord {
   readonly runId: string
   readonly projectId: string
   readonly requestId: string
+  /** 启动这份运行时的请求内容摘要；同一 requestId 再来时据此判断是不是同一份请求（WK05）。 */
+  readonly requestDigest: string
   readonly taskId: string
   readonly kit: WorkflowKit
   readonly plan: CompiledPlan
@@ -244,25 +294,43 @@ export class WorkflowRunCoordinator {
     this.artifacts = options.artifacts
   }
 
-  /** 按（项目、requestId）去重：重复的启动请求返回原运行关联，不再启动第二份图。 */
+  /**
+   * 按（项目、requestId）去重，且 requestId 绑定请求内容（WK05）：内容相同的重复请求返回原运行，
+   * 不再启动第二份图；内容不同却复用同一 requestId 是冲突，不把旧运行交回去。
+   */
   startRun(options: StartRunOptions): RunAssociation {
+    // 清单先过闸：空标识与重复标识的清单在试算、启动两个入口都被拒绝，不留下任何运行
+    assertValidItems(options.items)
     // 授权按项目发放：别的项目的授权清单不能用于本次运行
     if (this.options.grant.projectId !== options.projectId) {
       throw new Error(
         `授权清单属于项目 ${this.options.grant.projectId}，不能用于项目 ${options.projectId} 的运行`
       )
     }
+    const requestDigest = runRequestDigest({
+      kit: options.kit,
+      items: options.items,
+      modelConfig: options.modelConfig,
+      budget: options.budget,
+      goal: options.goal,
+      parent: options.parent ?? null
+    })
+    const dedupeKey = `${options.projectId}\u0000${options.requestId}`
+    const existing = this.runsByRequest.get(dedupeKey)
+    if (existing) {
+      const run = this.runs.get(existing)
+      if (run) {
+        if (run.requestDigest !== requestDigest) {
+          throw new RequestConflictError(options.requestId, run.runId, run.requestDigest, requestDigest)
+        }
+        return this.association(run, 'deduplicated')
+      }
+    }
     if (options.parent) {
       // 父运行里还有结果未明的调用时，不允许用新修订绕过对账另起一笔
       const parent = this.requireRun(options.parent.runId)
       const unresolved = this.unresolvedCalls(parent)
       if (unresolved.length > 0) throw new UnresolvedCallsError(parent.runId, unresolved)
-    }
-    const dedupeKey = `${options.projectId}\u0000${options.requestId}`
-    const existing = this.runsByRequest.get(dedupeKey)
-    if (existing) {
-      const run = this.runs.get(existing)
-      if (run) return this.association(run, 'deduplicated')
     }
     const kit = frozenCopy(options.kit)
     const outcome = compileKit(kit, this.options.registry)
@@ -285,6 +353,7 @@ export class WorkflowRunCoordinator {
       runId,
       projectId: options.projectId,
       requestId: options.requestId,
+      requestDigest,
       taskId: `${options.projectId}:task:${options.requestId}`,
       kit,
       plan: outcome.plan,
@@ -299,12 +368,7 @@ export class WorkflowRunCoordinator {
       reconciler: options.reconciler,
       faults: options.faults,
       cancelled: false,
-      itemStates: new Map(
-        items.map((item) => [
-          item.itemId,
-          { itemId: item.itemId, threadId: `${runId}:${item.itemId}`, state: 'running', idle: deferred(), drives: 0 } as ItemState
-        ])
-      )
+      itemStates: this.indexItems(items, runId)
     }
     this.runs.set(runId, run)
     this.runsByRequest.set(dedupeKey, runId)
@@ -464,8 +528,42 @@ export class WorkflowRunCoordinator {
           unresolvedCalls: this.unresolvedCalls(run, itemId),
           drives: item.drives
         }
+      }),
+      coverage: this.coverage(run)
+    }
+  }
+
+  /** 批次覆盖：声明的条目数、登记的条目数与各状态数量，签收整批之前用它核对没有丢条目。 */
+  private coverage(run: RunRecord): RunCoverage {
+    const byState: Record<ItemRunState, number> = {
+      running: 0,
+      waiting_review: 0,
+      needs_review: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0
+    }
+    for (const item of run.itemStates.values()) byState[item.state] += 1
+    return { declared: run.items.length, tracked: run.itemStates.size, byState }
+  }
+
+  /**
+   * 清单里的每个条目登记一份自己的状态。按标识对齐的前提是标识唯一：登记数不等于清单数
+   * 就有条目被覆盖掉了，宁可拒绝启动，也不让条目无声丢失（WK04）。
+   */
+  private indexItems(items: readonly RunItemSpec[], runId: string): Map<string, ItemState> {
+    const states = new Map<string, ItemState>()
+    for (const item of items) {
+      states.set(item.itemId, {
+        itemId: item.itemId,
+        threadId: `${runId}:${item.itemId}`,
+        state: 'running',
+        idle: deferred(),
+        drives: 0
       })
     }
+    if (states.size !== items.length) throw new DuplicateItemIdError(duplicateItemIds(items))
+    return states
   }
 
   itemState(runId: string, itemId: string): RunItemStatus {

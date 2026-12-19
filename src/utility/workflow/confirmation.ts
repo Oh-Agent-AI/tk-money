@@ -5,13 +5,68 @@
  * 不触发任何执行器调用、扣费或发布。确认把模板、实际依赖、模型配置、输入版本、预算与目标摘要
  * 绑定为 planHash；启动时按当前状态重算并逐段比对，任一段变化都拒绝用旧摘要启动（AT06），
  * 已启动运行用的是启动时的快照，不受后续变化影响。
+ * 条目清单先校验标识：空标识与重复标识在试算与启动两个入口都被拒绝（WK04）。
+ * 启动请求的内容摘要与 planHash 的五段同源，供运行入口按 requestId 去重时比对请求内容（WK05）。
  */
 import type { CompiledPlan } from './compile'
+import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import { digestOf } from './canonical'
 
 export interface RunItemSpec {
   readonly itemId: string
   readonly input: Record<string, unknown>
+}
+
+/** 条目标识就是规格里的业务键（Workflow Kit V0.1 §5.4「图内批量项用稳定 itemId 对齐」）。 */
+export abstract class InvalidRunItemsError extends Error {
+  abstract readonly code: 'EMPTY_ITEM_ID' | 'DUPLICATE_ITEM_ID'
+}
+
+/** 有条目没有标识：它无法与任何输出对齐，签收时只能被丢掉。 */
+export class EmptyItemIdError extends InvalidRunItemsError {
+  readonly code = 'EMPTY_ITEM_ID' as const
+  constructor(readonly indexes: readonly number[]) {
+    super(`条目清单第 ${indexes.join('、')} 位（从 0 数）没有 itemId；每个条目都要有非空白的标识`)
+    this.name = 'EmptyItemIdError'
+  }
+}
+
+/** 同一个标识出现多次：按标识对齐时这些条目会互相覆盖，只留下最后一份（WK04）。 */
+export class DuplicateItemIdError extends InvalidRunItemsError {
+  readonly code = 'DUPLICATE_ITEM_ID' as const
+  constructor(readonly duplicates: ReadonlyArray<{ readonly itemId: string; readonly indexes: readonly number[] }>) {
+    const listing = duplicates.map(({ itemId, indexes }) => `「${itemId}」（第 ${indexes.join('、')} 位）`).join('、')
+    super(`条目清单里有重复的 itemId：${listing}；每个条目的标识必须唯一，重复的清单不会启动`)
+    this.name = 'DuplicateItemIdError'
+  }
+}
+
+/** 去掉首尾空白后相同的标识算同一个键：只有空白不同的两个标识是同一个键写了两次。 */
+export function duplicateItemIds(
+  items: readonly RunItemSpec[]
+): Array<{ readonly itemId: string; readonly indexes: readonly number[] }> {
+  const positions = new Map<string, number[]>()
+  items.forEach((item, index) => {
+    if (typeof item?.itemId !== 'string') return
+    const key = item.itemId.trim()
+    positions.set(key, [...(positions.get(key) ?? []), index])
+  })
+  return [...positions]
+    .filter(([, indexes]) => indexes.length > 1)
+    .map(([itemId, indexes]) => ({ itemId, indexes }))
+}
+
+/**
+ * 拒绝空标识与重复标识。试算与启动两个入口都先过这一关：条目按标识对齐，
+ * 这两种清单一旦进入运行，条目会在无声无息中丢失或相互覆盖。
+ */
+export function assertValidItems(items: readonly RunItemSpec[]): void {
+  const blank = items.flatMap((item, index) =>
+    typeof item?.itemId !== 'string' || item.itemId.trim().length === 0 ? [index] : []
+  )
+  if (blank.length > 0) throw new EmptyItemIdError(blank)
+  const duplicates = duplicateItemIds(items)
+  if (duplicates.length > 0) throw new DuplicateItemIdError(duplicates)
 }
 
 /** planHash 的六个绑定段；每段单独留摘要，便于在失配时定位是哪一项变了。 */
@@ -61,16 +116,49 @@ export interface PlanRunOptions {
   readonly goal?: string
 }
 
-/** 试算：纯静态推导，零副作用。费用在模拟层不可估算，一律列入未知项。 */
-export function planRun(options: PlanRunOptions): TrialPlan {
-  const { plan, items, modelConfig, budget, goal } = options
-  const sections: PlanSections = {
-    template: digestOf(plan.kit),
-    dependencies: digestOf({ executors: [...plan.executorKeys].sort(), capabilities: [...plan.requiredCapabilities].sort() }),
+/** planHash 里来自 Kit 原文与本次请求的五段；启动请求摘要与它同源（模板段已含 Kit 的标识与版本）。 */
+function contentSections(
+  kit: WorkflowKit,
+  items: readonly RunItemSpec[],
+  modelConfig: unknown,
+  budget: unknown,
+  goal: string
+): Pick<PlanSections, 'template' | 'modelConfig' | 'inputs' | 'budget' | 'goal'> {
+  return {
+    template: digestOf(kit),
     modelConfig: digestOf(modelConfig ?? null),
     inputs: digestOf(items.map((item) => ({ itemId: item.itemId, input: item.input }))),
     budget: digestOf(budget ?? null),
-    goal: digestOf(goal ?? '')
+    goal: digestOf(goal)
+  }
+}
+
+/**
+ * 启动请求的内容摘要（WK05）：模板、输入清单、模型配置、预算、目标五段与 planHash 同源，
+ * 另含父运行关联。同一（项目、requestId）只有摘要相同才算同一份请求的重复提交。
+ */
+export function runRequestDigest(input: {
+  readonly kit: WorkflowKit
+  readonly items: readonly RunItemSpec[]
+  readonly modelConfig?: unknown
+  readonly budget?: unknown
+  readonly goal?: string
+  readonly parent?: { readonly runId: string; readonly revision: number } | null
+}): string {
+  const { kit, items, modelConfig, budget, goal, parent } = input
+  return digestOf({
+    ...contentSections(kit, items, modelConfig, budget, goal ?? ''),
+    parent: parent ? { runId: parent.runId, revision: parent.revision } : null
+  })
+}
+
+/** 试算：纯静态推导，零副作用。费用在模拟层不可估算，一律列入未知项。 */
+export function planRun(options: PlanRunOptions): TrialPlan {
+  const { plan, items, modelConfig, budget, goal } = options
+  assertValidItems(items)
+  const sections: PlanSections = {
+    ...contentSections(plan.kit, items, modelConfig, budget, goal ?? ''),
+    dependencies: digestOf({ executors: [...plan.executorKeys].sort(), capabilities: [...plan.requiredCapabilities].sort() })
   }
   const delegations = plan.steps.filter((step) => step.type === 'agent').map((step) => step.id)
   const meteredOps = [...plan.meteredStepIds, ...delegations]

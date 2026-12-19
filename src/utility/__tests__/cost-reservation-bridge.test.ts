@@ -161,6 +161,49 @@ describe('four-a-bridge 预占生命周期（mock generator，不调用真实网
     }
   })
 
+  it('成功但金额未知，预占 TTL 过期后同一输入重试：过期不等于没执行，不重新预占、不再调用供应商，先对账', async () => {
+    const f = setupBridge({ mockImplementedTool: true })
+    try {
+      let attempts = 0
+      const unknownGenerator = (async (request: { outPath: string }) => {
+        attempts += 1
+        mkdirSync(dirname(request.outPath), { recursive: true })
+        copyFileSync(sampleVideoPath, request.outPath)
+        return { outPath: request.outPath, rawOutput: 'mock-mmx-success', metadata: null, durationMs: 10 }
+      }) as unknown as Parameters<typeof runFastCloneReplication>[0]['mmxGeneratorOverride']
+      await runFastCloneReplication({
+        store: f.store, guardrails: f.guardrails, dataDir, input: f.input,
+        mmxCharge: f.mmxCharge, mmxGeneratorOverride: unknownGenerator
+      })
+      expect(attempts).toBe(1)
+      const first = f.store.listProductionReservations(f.project.id)[0]
+
+      // 模拟 TTL 到期：只转 expired 待对账，记录与凭证都保留
+      f.store.db.prepare('UPDATE production_cost_reservations SET expires_at = ? WHERE id = ?')
+        .run(new Date(Date.now() - 1000).toISOString(), first.id)
+      expect(f.store.getProductionReservation(first.id)?.status).toBe('expired')
+      expect(f.store.pendingProductionUsd({ projectId: f.project.id }, 'day')).toBe(0)
+
+      // 同一业务输入重试：供应商可能已经执行并扣费，不能当作新请求再调一次
+      await expect(runFastCloneReplication({
+        store: f.store, guardrails: f.guardrails, dataDir, input: f.input,
+        mmxCharge: f.mmxCharge, mmxGeneratorOverride: unknownGenerator
+      })).rejects.toThrow(/已过期且凭证金额未知/)
+      expect(attempts).toBe(1)
+      const rows = f.store.listProductionReservations(f.project.id)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: first.id, status: 'expired', receipt: { amountUsd: null } })
+      expect(f.store.getTask(f.task.id)?.actualCostUsd).toBe(0)
+      expect(f.store.getMonthlySpend({ projectId: f.project.id })).toBe(0)
+      const audits = f.store.listAuditLogs(f.project.id, 200)
+      expect(audits.some((log) => log.action === 'cost.reservation_expire')).toBe(true)
+      // 只发生过一笔预占，也就只有一次供应商调用
+      expect(audits.filter((log) => log.action === 'cost.reserve')).toHaveLength(1)
+    } finally {
+      f.store.close()
+    }
+  })
+
   it('明确失败：释放预占且预算恢复，记释放审计，按原降级路径继续导出', async () => {
     const f = setupBridge({ mockImplementedTool: true })
     try {

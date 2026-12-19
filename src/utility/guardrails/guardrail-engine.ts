@@ -81,7 +81,8 @@ export class GuardrailEngine {
     }
   ): GuardrailDecision & { reservationId?: string } {
     return withTransaction(this.store, () => {
-      // 先把过期的 reserved 落下，避免过期预占阻止同一业务键重新预占。
+      // 先把到期的 reserved 转成 expired。过期只说明过了有效期仍未结算，不说明供应商没有执行：
+      // 过期的预占仍在待对账，同一业务键不能据此重新预占（见下方 expired 分支）。
       expireStaleReservations(this.store)
       const maxUsd = input.productionCharge.maxUsd
       if (maxUsd == null || !Number.isFinite(maxUsd) || maxUsd <= 0) {
@@ -146,6 +147,22 @@ export class GuardrailEngine {
           reservationStatus: 'reserved',
           reservationReused: true
         }, { reservationId: active.id, reservationReused: true })
+      }
+
+      // 过期不等于没执行：同一业务键的上一笔预占过期后结果未知，先对账再决定，不得重复提交。
+      // 已绑定凭证的只能按实际金额结算；没有凭证的可以登记真实凭证，或人工核实未扣费后释放。
+      const expired = keyRows.find((row) => row.status === 'expired')
+      if (expired) {
+        return this.finalize(input, {
+          allowed: false,
+          requiresApproval: false,
+          reason: expired.receipt_id
+            ? '该供应商操作的上一笔预占已过期且凭证金额未知，禁止重复提交；先按实际金额结算，需要新候选请用新的操作标识'
+            : '该供应商操作的上一笔预占已过期且结果未知，禁止重复提交；先对账（登记真实凭证结算，或核实供应商未扣费后释放），需要新候选请用新的操作标识',
+          reservationId: expired.id,
+          reservationStatus: 'expired',
+          reservationReused: false
+        }, { reservationId: expired.id, reservationStatus: 'expired' })
       }
 
       const decision = this.check(input)

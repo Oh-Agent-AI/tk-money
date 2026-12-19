@@ -146,6 +146,7 @@ isAcceptedArtifact(store, projectId, asset): boolean
 - `reserved → settled`：关联可信实际凭证且 `amount_usd` 已知；或人工确认结算。
 - `reserved → released`：调用前失败、供应商明确拒单/取消且可证明未扣费、或人工核销并填写原因。
 - `reserved → expired`：TTL 到期仍无结果；从“活跃预算占用”扣除但进入“待对账”列表，不静默删除。
+- `expired → released`（2026-12-19 审核修正 FIX-01 补充）：过期不等于没执行。同一业务键（项目、供应商、operationKey）存在未对账的 `expired` 预占时不得重新预占，否则 TTL 一过就会对同一笔供应商操作再调一次。人工向供应商核实「该调用未执行、未扣费」并带 `confirmNotCharged` 明确确认后可以释放（必填原因，写审计）；已绑定凭证的只能按实际金额结算。释放后同一业务键可以重新预占；需要新候选时使用新的 operationKey。
 - `expired/released → settled`：迟到真实凭证仍可登记，重算/记录对账差异并写审计。
 - `settled` 不得重复结算；如需调整走新的凭证/调整流程。
 
