@@ -2,6 +2,7 @@ import { PackageApprovalDetails } from './PackageApprovalDetails'
 import { useRef, useState } from 'react'
 import { AlertCircle, Check, CheckCircle2, Loader2, Play, ShieldCheck, Square, X, XCircle } from 'lucide-react'
 import type { Approval, ExecutorCapability, Task, AgentRun } from '@shared/contracts'
+import { isUnresolvedStopBlockReason } from '@shared/stop-reconciliation'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { ROLE_META, type InlineFeedback } from './meta'
 
@@ -24,13 +25,22 @@ export function QuickActions({
   onFeedback: (feedback: InlineFeedback) => void
   onChanged: () => void
 }) {
-  const { runTaskExecutor, cancelTaskRun, loadTaskRuns, requestPublishApproval, resolveApproval, reviewTask } =
-    useAdeStore()
+  const {
+    runTaskExecutor,
+    cancelTaskRun,
+    reconcileStoppedTask,
+    loadTaskRuns,
+    requestPublishApproval,
+    resolveApproval,
+    reviewTask
+  } = useAdeStore()
 
   const roleMeta = ROLE_META[task.agentRole]
   const canExecute = Boolean(capability?.supported)
   const canCancel = Boolean(capability?.supportsCancel)
   const showReviewActions = task.status === 'review'
+  // REL-10：停止未确认/在途未结算的任务在人工核实前不能重新派工，这里给出唯一的解除入口
+  const stopBlocked = isUnresolvedStopBlockReason(task.blockedReason)
 
   const [startingRun, setStartingRun] = useState(false)
   const [cancellingRun, setCancellingRun] = useState(false)
@@ -41,6 +51,10 @@ export function QuickActions({
   const [reviewValidationError, setReviewValidationError] = useState<string | null>(null)
   const [reviewing, setReviewing] = useState(false)
   const reviewTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const [reconcileNote, setReconcileNote] = useState('')
+  const [reconcileValidationError, setReconcileValidationError] = useState<string | null>(null)
+  const [reconciling, setReconciling] = useState(false)
+  const reconcileTextareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   const resolveStoreFeedback = (
     failed: boolean,
@@ -171,13 +185,80 @@ export function QuickActions({
     }
   }
 
-  const showStart = canExecute && !isRunning
+  const handleReconcileStop = async () => {
+    const trimmed = reconcileNote.trim()
+    if (!trimmed) {
+      setReconcileValidationError('请填写核实说明：你是如何确认该任务的执行已经停止的。')
+      reconcileTextareaRef.current?.focus()
+      return
+    }
+    setReconcileValidationError(null)
+    setReconciling(true)
+    try {
+      const res = await reconcileStoppedTask(task.id, trimmed)
+      const storeErr = useAdeStore.getState().error
+      if (!res || storeErr) {
+        onFeedback({ tone: 'error', text: storeErr || '解除停止阻断失败，请重试' })
+      } else {
+        onFeedback({
+          tone: 'success',
+          text: '已记录核实结果并解除停止阻断；任务仍在待处理，可按需重新执行'
+        })
+        setReconcileNote('')
+        onChanged()
+      }
+    } finally {
+      setReconciling(false)
+    }
+  }
+
+  // 停止未核实的任务在人工对账前不能重新派工：不给"启动执行"入口，避免点下去只得到一条阻断报错
+  const showStart = canExecute && !isRunning && !stopBlocked
   const showCancel = canCancel && activeRun !== null
   const showRequestApproval = !hasActiveApproval
   const showPendingApproval = pendingApproval !== null
 
   return (
     <div className="rounded-xl bg-card border border-border p-3 space-y-3">
+      {stopBlocked && (
+        <div className="space-y-2">
+          <div className="text-[11px] font-medium text-foreground">停止待核实</div>
+          <p className="text-[11px] text-fg-subtle leading-relaxed break-words">{task.blockedReason}</p>
+          <p className="text-[11px] text-fg-muted leading-relaxed">
+            确认前请先核实该任务的执行确实已经停止、没有仍在进行的操作。确认后会释放它占用的资源并允许重新执行；不会自动重新执行。
+          </p>
+          <textarea
+            ref={reconcileTextareaRef}
+            rows={2}
+            value={reconcileNote}
+            onChange={(e) => {
+              setReconcileNote(e.target.value)
+              if (reconcileValidationError) setReconcileValidationError(null)
+            }}
+            placeholder="核实说明（必填）：你是如何确认执行已经停止的..."
+            className={`w-full rounded-lg bg-input border px-3 py-2 text-xs text-foreground placeholder:text-fg-muted focus:outline-none resize-none leading-relaxed ${
+              reconcileValidationError
+                ? 'border-danger-fg/50 focus:border-danger-fg'
+                : 'border-border focus:border-border-hover'
+            }`}
+          />
+          {reconcileValidationError && (
+            <div role="alert" className="text-[11px] text-danger-fg flex items-center gap-1">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              {reconcileValidationError}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={reconciling}
+            onClick={() => void handleReconcileStop()}
+            className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer"
+          >
+            {reconciling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+            确认已停止并解除阻断
+          </button>
+        </div>
+      )}
       {showReviewActions && (
         <div className="space-y-2">
           <div className="text-[11px] font-medium text-foreground">人工验收</div>

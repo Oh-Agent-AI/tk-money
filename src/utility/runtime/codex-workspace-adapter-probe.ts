@@ -242,6 +242,7 @@ export async function verifyAndRecordCodexWorkspaceAdapter(
   }
 
   const verifiedAt = resolveVerifiedAt(options.now)
+  // 默认替换会保留同一 Runtime 上会话适配器的验证行；返回的是全部观测，按来源取回本次写入的那一条
   const observations = replaceRuntimeAdapterObservations(store, CODEX_WORKSPACE_ADAPTER_RUNTIME, [{
     runtime: CODEX_WORKSPACE_ADAPTER_RUNTIME,
     adapterVersion: hostFacts.adapterVersion || 'unverified',
@@ -252,7 +253,7 @@ export async function verifyAndRecordCodexWorkspaceAdapter(
     reason,
     source: CODEX_WORKSPACE_ADAPTER_SOURCE
   }])
-  const observation = observations[0]!
+  const observation = observations.find((entry) => entry.source === CODEX_WORKSPACE_ADAPTER_SOURCE) ?? observations[0]!
 
   store.recordActivity({
     actor: 'host',

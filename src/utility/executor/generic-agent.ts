@@ -264,20 +264,22 @@ function nowIso(): string {
 }
 
 /**
- * CLEANUP-03：native 会话与一次性 structured CLI 共用的交付解析（纯函数）。
- * 保留原有截断 rawOutput、字段级 Zod issues、非 JSON 输出与路径安全诊断。
+ * CLEANUP-03：native 会话与一次性 structured CLI 共用的交付解析与结果收尾（纯函数）。
+ * 保留原有截断 rawOutput、字段级 Zod issues、非 JSON 输出与路径安全诊断；
+ * modelUsed 由调用方按传输语义传入（native 回退运行时绑定，CLI 取自 CLI 结果）。
  */
 function parseGenericDeliveryPayload(input: {
   multi: boolean
   data: unknown
+  modelUsed: string | null
   outputs: GenericOutput[]
   firstOutput: GenericOutput
   runWorkDir: string
-}): { summary: string; deliveries: ReturnType<typeof verifyDeliveries> } {
-  const { multi, data, outputs, firstOutput, runWorkDir } = input
+}): { summary: string; modelUsed: string | null; deliveries: ReturnType<typeof verifyDeliveries> } {
+  const { multi, data, outputs, firstOutput, runWorkDir, modelUsed } = input
   if (multi) {
     const parsed = GenericMultiDeliverySchema.parse(data)
-    return { summary: parsed.summary, deliveries: verifyDeliveries(outputs, parsed.deliveries) }
+    return { summary: parsed.summary, modelUsed, deliveries: verifyDeliveries(outputs, parsed.deliveries) }
   }
   const parsed = GenericDeliverySchema.safeParse(data)
   const body = parsed.success ? parsed.data.body.trim() : ''
@@ -292,8 +294,20 @@ function parseGenericDeliveryPayload(input: {
   }
   return {
     summary: parsed.data.summary.trim(),
+    modelUsed,
     deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>
   }
+}
+
+/** CLEANUP-03：一次性 structured CLI 的交付请求；multi 与单项只差这对交付 schema。 */
+async function runGenericDeliveryCli(
+  cliRunner: typeof runStructuredCli,
+  request: Omit<Parameters<typeof runStructuredCli>[0], 'jsonSchema' | 'zodSchema'>,
+  multi: boolean
+) {
+  return multi
+    ? cliRunner({ ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema })
+    : cliRunner({ ...request, jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA, zodSchema: GenericDeliverySchema })
 }
 
 function isBrainCliRuntime(runtimeId: RuntimeBinding['runtimeId']): runtimeId is BrainCliRuntimeId {
@@ -448,7 +462,16 @@ export type NativeAgentSessionPort = Pick<
   'openForRun' | 'send' | 'cancelRun'
 > &
   Partial<
-    Pick<AgentSessionService, 'stopRun' | 'getRunStopResult' | 'getStopCapabilities' | 'closeSession'>
+    Pick<
+      AgentSessionService,
+      | 'stopRun'
+      | 'getRunStopResult'
+      | 'getStopCapabilities'
+      | 'closeSession'
+      /** REL-06：会话适配器的宿主握手验证（执行前发现验证记录缺失/过期时触发） */
+      | 'sessionAdapterFingerprint'
+      | 'verifyAdapter'
+    >
   >
 
 export async function executeGenericAgentTask(ctx: {
@@ -895,44 +918,28 @@ export async function executeGenericAgentTask(ctx: {
           logPath,
           `[native-session] turn-end session=${session.id} stop=${sendResult.stopReason} chars=${sendResult.text.length}`
         )
-        const parsed = parseGenericDeliveryPayload({
+        // CLEANUP-03：与一次性 CLI 共用交付解析与收尾；native 侧差异只在数据来源（根回合文本）
+        // 与 modelUsed 回退运行时绑定。
+        ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
           multi,
           data: extractJsonValue(sendResult.text),
+          modelUsed: sendResult.modelUsed ?? binding.modelOverride ?? null,
           outputs,
           firstOutput,
           runWorkDir
-        })
-        summary = parsed.summary
-        modelUsed = sendResult.modelUsed ?? binding.modelOverride ?? null
-        deliveries = parsed.deliveries
-      } else if (multi) {
-        const result = await cliRunner({
-          ...request, jsonSchema: GENERIC_MULTI_DELIVERY_JSON_SCHEMA, zodSchema: GenericMultiDeliverySchema
-        })
-        const parsed = parseGenericDeliveryPayload({
-          multi,
-          data: result.data,
-          outputs,
-          firstOutput,
-          runWorkDir
-        })
-        summary = parsed.summary
-        modelUsed = result.modelUsed
-        deliveries = parsed.deliveries
+        }))
       } else {
-        const result = await cliRunner({
-          ...request, jsonSchema: GENERIC_DELIVERY_JSON_SCHEMA, zodSchema: GenericDeliverySchema
-        })
-        const parsed = parseGenericDeliveryPayload({
+        // CLEANUP-03：multi 与单项一次性 CLI 只差交付 schema 对，调用与解析收尾共用；
+        // 差异只在传输层（jsonSchema 文件 + stdout 提取由 runStructuredCli 完成）。
+        const result = await runGenericDeliveryCli(cliRunner, request, multi)
+        ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
           multi,
           data: result.data,
+          modelUsed: result.modelUsed,
           outputs,
           firstOutput,
           runWorkDir
-        })
-        summary = parsed.summary
-        modelUsed = result.modelUsed
-        deliveries = parsed.deliveries
+        }))
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

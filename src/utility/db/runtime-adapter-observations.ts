@@ -152,30 +152,62 @@ export function recordRuntimeAdapterObservation(
 }
 
 /**
- * HOST-ONLY write API: retire all observations for `runtime` and install the
+ * HOST-ONLY write API: retire the Runtime's previous observations and install the
  * freshly verified fingerprint in one transaction (adapter upgrade / recheck).
+ *
+ * A Runtime can carry a verified adapter per lane (cli_codex: host-tools
+ * workspace adapter + app-server session adapter), so the default keeps rows of
+ * the session-verification lane; `onlySource` retires exactly one host source.
  */
 export function replaceRuntimeAdapterObservations(
   store: AdeStore,
   runtime: string,
-  inputs: readonly RuntimeAdapterObservationInput[]
+  inputs: readonly RuntimeAdapterObservationInput[],
+  options: { onlySource?: string } = {}
 ): RuntimeAdapterObservation[] {
   const expectedRuntime = requireText(runtime, 'runtime')
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new Error('替换 Runtime 适配器观测至少需要一条新观测')
   }
+  const onlySource = typeof options.onlySource === 'string' ? requireText(options.onlySource, 'onlySource') : null
   const normalized = inputs.map((input) => {
     const entry = normalizeObservationInput(input)
     if (entry.runtime !== expectedRuntime) {
       throw new Error('替换 Runtime 适配器观测的 runtime 必须一致')
     }
+    if (onlySource !== null && entry.source !== onlySource) {
+      throw new Error('替换 Runtime 适配器观测的 source 必须与 onlySource 一致')
+    }
     return entry
   })
   withTransaction(store, () => {
-    store.db.prepare('DELETE FROM runtime_adapter_observations WHERE runtime = ?').run(expectedRuntime)
+    store.db
+      .prepare(
+        onlySource !== null
+          ? 'DELETE FROM runtime_adapter_observations WHERE runtime = ? AND source = ?'
+          : 'DELETE FROM runtime_adapter_observations WHERE runtime = ? AND source <> ?'
+      )
+      .run(...(onlySource !== null ? [expectedRuntime, onlySource] : [expectedRuntime, HOST_SESSION_ADAPTER_VERIFICATION_SOURCE]))
     for (const entry of normalized) insertObservation(store, entry)
   })
   return listRuntimeAdapterObservations(store, expectedRuntime)
+}
+
+/**
+ * Most recent observation a host source recorded for a Runtime (null when that
+ * source never wrote one). Used to decide whether a verification is current.
+ */
+export function latestRuntimeAdapterObservation(
+  store: AdeStore,
+  runtime: string,
+  source: string
+): RuntimeAdapterObservation | null {
+  const row = store.db
+    .prepare(
+      'SELECT * FROM runtime_adapter_observations WHERE runtime = ? AND source = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
+    )
+    .get(runtime, source) as SqlRow | undefined
+  return row ? rowToObservation(row) : null
 }
 
 /**

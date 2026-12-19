@@ -148,6 +148,8 @@ interface AdeState {
     runId: string,
     taskId: string
   ) => Promise<{ cancelled: boolean; run: AgentRun | null } | null>
+  /** REL-10：人工核实任务已停止后解除停止阻断；返回更新后的任务，失败时为 null */
+  reconcileStoppedTask: (taskId: string, reason: string) => Promise<Task | null>
   getRunLog: (
     runId: string
   ) => Promise<{ runId: string; log: string; logPath: string | null }>
@@ -845,6 +847,23 @@ export const useAdeStore = create<AdeState>((set, get) => {
           set({ notice: '该运行已结束或不支持取消' })
         }
         return result
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    // REL-10：人工核实"停止未确认/在途未结算"的任务确实已停止后解除阻断；不自动重新执行
+    reconcileStoppedTask: async (taskId: string, reason: string) => {
+      set({ error: null })
+      try {
+        const task = await window.ade.tasks.reconcileStop(taskId, reason)
+        await get().loadTaskRuns(taskId)
+        const projectId = get().selectedProjectId
+        if (projectId) {
+          await syncProjectOperationalData(projectId)
+        }
+        return task
       } catch (err) {
         set({ error: extractErrorMessage(err) })
         return null

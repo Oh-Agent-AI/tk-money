@@ -49,6 +49,8 @@ import {
 } from './ade-mcp-authorization'
 
 const DEFAULT_TOKEN_TTL_MS = 30 * 60_000
+/** 凭据在被使用时按 TTL 滑动续期；从签发起最长存活这么久，之后必须由宿主重新签发。 */
+const TOKEN_MAX_LIFETIME_MS = 7 * 24 * 60 * 60_000
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_ARTIFACT_CONTENT_BYTES = 64 * 1024
 const MAX_DELIVERY_BYTES = 10 * 1024 * 1024
@@ -85,6 +87,8 @@ export interface AdeMcpHostOptions {
   getSessionState: (sessionId: string) => AdeMcpSessionRuntimeState | null
   now?: () => number
   tokenTtlMs?: number
+  /** 凭据滑动续期的总寿命上限（测试可注入）。 */
+  tokenMaxLifetimeMs?: number
   /** REL-05: file_write lease renewal TTL and bounded total lifetime (tests may inject). */
   leaseTtlMs?: number
   leaseMaxLifetimeMs?: number
@@ -168,6 +172,7 @@ export class AdeMcpHost {
   private readonly now: () => number
   private readonly getSessionState: (sessionId: string) => AdeMcpSessionRuntimeState | null
   private readonly tokenTtlMs: number
+  private readonly tokenMaxLifetimeMs: number
   private readonly credentials = new AdeMcpCredentialStore()
   private readonly leaseRegistry: AdeMcpLeaseRegistry
   /** REL-05: session -> host-issued BrowserHarness Grant ids (revoked on close/stop/turn end). */
@@ -181,6 +186,7 @@ export class AdeMcpHost {
     this.now = options.now ?? Date.now
     this.getSessionState = options.getSessionState
     this.tokenTtlMs = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS
+    this.tokenMaxLifetimeMs = options.tokenMaxLifetimeMs ?? TOKEN_MAX_LIFETIME_MS
     this.leaseRegistry = new AdeMcpLeaseRegistry({
       ...(options.leaseTtlMs !== undefined ? { ttlMs: options.leaseTtlMs } : {}),
       ...(options.leaseMaxLifetimeMs !== undefined ? { maxLifetimeMs: options.leaseMaxLifetimeMs } : {})
@@ -295,7 +301,14 @@ export class AdeMcpHost {
         ? request.headers.authorization[0]
         : request.headers.authorization
       const match = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null
-      const credential = match ? this.credentials.resolve(match[1], this.now()) : null
+      // 每次通过认证的请求都把有效期滑动到 now + TTL（不超过总寿命上限）：超过 30 分钟的长回合
+      // 不会中途失去 ADE 工具，而闲置或泄露的令牌仍会在最后一次使用后的一个 TTL 内失效。
+      const credential = match
+        ? this.credentials.resolve(match[1], this.now(), {
+            ttlMs: this.tokenTtlMs,
+            maxLifetimeMs: this.tokenMaxLifetimeMs
+          })
+        : null
       if (!credential) {
         respondJson(401, { error: 'invalid_or_expired_credential' }, { 'WWW-Authenticate': 'Bearer' })
         return

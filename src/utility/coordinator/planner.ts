@@ -28,6 +28,11 @@ import type {
 import { AGENT_ROLES, TASK_TYPES } from '../../shared/contracts'
 import { contractJsonSchema, contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
+import {
+  ensureSessionAdapterVerified,
+  type SessionAdapterVerifiable
+} from '../agent-session/session-adapter-verification'
+import { executionRequiresNativeSession } from '../../shared/execution-routing'
 import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
@@ -1007,7 +1012,8 @@ export async function previewPlanWithRuntime(
   dataDir?: string,
   cliRunnerOverride?: typeof runStructuredCli,
   /** 常驻会话服务；有会话驱动的运行时改走会话回合（bot/turn.ts），其余照旧一次性调用 */
-  sessions?: BotTurnSessionPort,
+  /** 传入真实 AgentSessionService 时同时具备会话适配器验证能力（REL-06 预检）；测试可只给 Bot 回合面 */
+  sessions?: BotTurnSessionPort & Partial<SessionAdapterVerifiable>,
   /** FIX-03.1: workspace 契约的 Codex 原生工具隔离探测；默认生产路径用真实探测，测试可注入 */
   workspaceIsolationProbe?: typeof checkCodexWorkspaceIsolation,
   /** 预览来源（INT-14）：缺省 coordinator；基于已确认复盘的目标入口为 goal */
@@ -1487,6 +1493,28 @@ export async function previewPlanWithRuntime(
               reason,
               resolution: '升级 Codex、移除自定义工具/配置，或把任务的 runtimeMode 改为 inference 后重新提交计划。'
             }])
+          }
+        }
+      }
+      // REL-06：native_session 准入只读宿主的会话适配器验证记录。记录缺失或过期时在这里做一次
+      // 真实握手探测（不发 prompt、不调用模型）并落库，否则空库永远 observation_missing。
+      // 只对提案里确实需要原生会话的任务所绑定的常驻会话 Runtime 探测；策略开关关闭、传入的
+      // 会话端口没有验证能力时都是空操作。
+      if (sessions) {
+        const runtimesToVerify = new Set<string>()
+        for (const item of cliRes.data.items) {
+          if (!executionRequiresNativeSession(item.execution)) continue
+          const runtimeId = store.getRuntimeBinding(item.agentRole, projectId).runtimeId
+          if (isSessionDriverRuntime(runtimeId)) runtimesToVerify.add(runtimeId)
+        }
+        for (const runtimeId of runtimesToVerify) {
+          try {
+            await ensureSessionAdapterVerified({ service: sessions, store, runtimeId })
+          } catch (error) {
+            // 落库等宿主错误不吞掉计划：随后的计划校验按"没有验证记录"给出 RUNTIME_UNAVAILABLE
+            console.error(
+              `[rel-06] 会话适配器验证未完成：${error instanceof Error ? error.message : String(error)}`
+            )
           }
         }
       }

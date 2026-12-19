@@ -297,6 +297,8 @@ export interface NativeSessionRuntimeCapability {
  * session-capable (descriptor table) AND the host-owned verification record
  * matching the observed fingerprint must verify `native_session`.
  * Driver declarations, old `capabilities` booleans and the id list never admit.
+ * Only session-adapter verification rows count: a verified workspace adapter on
+ * the same Runtime (cli_codex) is a different fingerprint and never admits.
  */
 export function nativeSessionRuntimeCapability(
   runtimeId: RuntimeProviderId | string,
@@ -309,7 +311,7 @@ export function nativeSessionRuntimeCapability(
       reason: `Runtime ${runtimeId} 不支持常驻 Agent Session（runtimeMode=native_session）；请绑定支持会话的 Runtime 或重新规划。`
     }
   }
-  const resolution = resolveRuntimeAdapterCapability(runtimeId, options)
+  const resolution = resolveRuntimeAdapterCapability(runtimeId, { ...options, adapterLane: 'session' })
   const passport =
     resolution.verified && resolution.record
       ? agentCapabilitySnapshotFromAdapterRecord(resolution.record)

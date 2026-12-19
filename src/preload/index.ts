@@ -174,6 +174,8 @@ const api: AdeRendererApi = {
         triggeredBy: options?.triggeredBy
       }),
     cancelRun: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_CANCEL_RUN, { runId }),
+    reconcileStop: (taskId: string, reason: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_RECONCILE_STOP, { taskId, reason }),
     getRunLog: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_GET_RUN_LOG, { runId }),
     listRuns: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST_RUNS, { taskId })
   },

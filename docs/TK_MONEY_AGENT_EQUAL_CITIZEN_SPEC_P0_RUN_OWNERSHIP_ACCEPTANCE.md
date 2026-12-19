@@ -77,3 +77,16 @@ pnpm test src/utility/__tests__/agent-session-run-ownership.test.ts `
 2. 在真正调用前补齐 Run 级 Grant/Permission、WorkerScope/Lease、MCP 注入；不要给 task_run 特殊放行。
 3. 收紧显式 workDir 与并发/幂等边界；让能力护照的 verified 能力进入准入。
 4. 全树 usage / 子树取消、DSH-03/04/05 仍按原有门禁推进。
+
+## 4. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> 本文档是 Run↔Session 切片验收记录：§1.1 的 v37 数据模型、§1.2 的 `openForRun` 归属/幂等/续接规则、`getRunSession`、interactive 隔离、§2 的迁移与回归证据均为历史记录且当前仍成立；`task_run` 会话 `surface` 仍沿用 `panel`（§1.3 行 34 仍成立）。以下条目描述的「当前状态」已过时。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| §1.2（行 25） | `cancelRun(runId)` 经链接调用 `cancelTurn`（仍仅根回合） | 已过时（取消入口）：`cancelRun` 不再经 `cancelTurn`——直接 abort 该 Run 的活动回合与排队回合，且只对 running/queued 的 Run 生效 | `src/utility/agent-session/service.ts:1010-1044`（注释「按 Run 取消它当前的活动/排队回合」） |
+| §1.2（行 26） | `task_run` 不获得交互式 `onPermission`（fail-closed） | 已过时：task_run 会话同样传 `onPermission`，统一走宿主授权裁决（CLEANUP-01：权限路径不再按 purpose 分叉）；指路行/摘录/标题采纳的隔离仍成立 | `src/utility/agent-session/service.ts:1829-1832`、`service.ts:694`、`service.ts:1076` |
+| §1.2（行 27） | 当前 TaskExecutor 尚未接 `openForRun`，生产任务尚未真正产生 Run↔Session 链接 | 已过时（native executor）：TaskExecutor 已注入 `agentSessions`，通用执行器的 native_session 分支调用 `openForRun`/`send`，真实任务会产生链接 | `src/utility/executor/task-executor.ts:1184-1200`、`src/utility/executor/generic-agent.ts:849-851` |
+| §1.3（行 31） | `TaskExecutor` / `runStructuredCli` 路径未改、无原生执行委派 | 已过时（native executor）：native_session 委派已接入 `executeGenericAgentTask`（structured 路径本身保留） | `src/utility/executor/generic-agent.ts:494-504,849-906` |
+| §1.3（行 33） | `task_run` 权限暂为 fail-closed；未接 Run 级 Grant/Permission、WorkerScope、Budget、MCP | 部分已过时：权限已接统一裁决（按活动回合的 runId 绑定执行上下文与 Grant）；MCP 已按会话签发；WorkerScope/Budget 仍未接入会话 | `src/utility/agent-session/service.ts:2397-2416`（`activeTurn?.runId`）、`service.ts:1940-1956` |
+| §1.3（行 36） | 并发 `openForRun` 同 Run 的竞态/失败回滚未专门验证 | 已过时：现已实现同 Run 串行链（`runOpenChains`）＋并发建链冲突时清理本实例孤儿会话并按既有链接重走 | `src/utility/agent-session/service.ts:301`、`service.ts:552-567`、`service.ts:704-716` |

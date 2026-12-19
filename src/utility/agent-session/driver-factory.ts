@@ -1,5 +1,13 @@
-import { DshAcpSession, type DshAcpSessionOptions } from '../runtime/dsh-acp-client'
-import { CodexAppServerSession, type CodexAppServerSessionOptions } from './codex-app-server-session'
+import {
+  DshAcpSession,
+  DSH_ACP_SESSION_ADAPTER_VERSION,
+  type DshAcpSessionOptions
+} from '../runtime/dsh-acp-client'
+import {
+  CODEX_APP_SERVER_SESSION_ADAPTER_VERSION,
+  CodexAppServerSession,
+  type CodexAppServerSessionOptions
+} from './codex-app-server-session'
 import type { AgentSessionHandle } from './session-handle'
 import {
   isSessionDriverRuntime,
@@ -58,4 +66,16 @@ export function createSessionDriver(
     ...(options as DshAcpSessionOptions),
     runtimeId: runtimeId === 'cli_mcode' ? 'cli_mcode' : 'cli_dsh'
   })
+}
+
+/**
+ * Adapter version the session driver of a Runtime declares in its passport.
+ * A host session-adapter verification is recorded against this value, so the
+ * recorded fingerprint and the driver that will actually run stay the same
+ * contract; bump the driver constant when its behavior changes.
+ */
+export function sessionAdapterVersion(runtimeId: SessionDriverRuntime): string {
+  return runtimeId === 'cli_codex'
+    ? CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
+    : DSH_ACP_SESSION_ADAPTER_VERSION
 }

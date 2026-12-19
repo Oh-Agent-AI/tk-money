@@ -93,6 +93,143 @@ describe('resolveDshModelValue', () => {
   })
 })
 
+describe('DshAcpSession fallback model', () => {
+  // 账号路由：宿主目录的默认模型在这里。不带模型的 DSH 会话会落到要 API Key 的 deepseek-official 路由
+  const ACCOUNT_MODEL_OPTION = {
+    ...MODEL_OPTION,
+    options: [
+      ...MODEL_OPTION.options,
+      {
+        group: 'deepseek-account',
+        name: 'DeepSeek Account',
+        options: [{ value: '["deepseek-account","deepseek-flash"]', name: 'deepseek-flash' }]
+      }
+    ]
+  }
+
+  function agentListing(modelOption: unknown, capturePath: string) {
+    return commandFor(
+      makeAgentScript(`${PREAMBLE}
+${captureRequests(capturePath, ['session/set_config_option', 'session/set_model'])}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  __captureRequest(msg)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-fallback', configOptions: [${JSON.stringify(modelOption)}] } })
+  } else if (msg.method === 'session/set_config_option') {
+    send({ id: msg.id, result: { configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    chunk('ok')
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+    )
+  }
+
+  function modelRequests(capturePath: string) {
+    return readCapturedRequests(capturePath).filter(
+      (request) => request.method === 'session/set_model' || request.params.configId === 'model'
+    )
+  }
+
+  async function startWith(
+    options: { modelOverride?: string | null; fallbackModel?: string | null },
+    modelOption: unknown = ACCOUNT_MODEL_OPTION
+  ) {
+    const capture = join(makeTempDir('dsh-fallback-'), 'requests.jsonl')
+    const logPath = join(makeTempDir('dsh-log-'), 'fallback.log')
+    const session = new DshAcpSession({
+      workDir: tmpdir(),
+      logPath,
+      commandOverride: agentListing(modelOption, capture),
+      ...options
+    })
+    return { session, capture, logPath }
+  }
+
+  it("delivers the host catalog's default model when none is requested and the session lists it", async () => {
+    const { session, capture } = await startWith({})
+    try {
+      const started = await session.start()
+      // 账号路由被下发，并记为实际使用的模型
+      expect(started.modelUsed).toBe('deepseek-account/deepseek-flash')
+      expect(modelRequests(capture)).toContainEqual({
+        method: 'session/set_config_option',
+        params: {
+          sessionId: 'sess-fallback',
+          configId: 'model',
+          value: '["deepseek-account","deepseek-flash"]'
+        }
+      })
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('keeps the CLI default when the session does not list the fallback model', async () => {
+    const { session, capture, logPath } = await startWith({}, MODEL_OPTION)
+    try {
+      const started = await session.start()
+      expect(started.modelUsed).toBeNull()
+      expect(modelRequests(capture)).toEqual([])
+      expect(readFileSync(logPath, 'utf-8')).toContain(
+        'does not list the fallback model deepseek-account/deepseek-flash'
+      )
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('lets the caller opt out with fallbackModel: null', async () => {
+    const { session, capture } = await startWith({ fallbackModel: null })
+    try {
+      const started = await session.start()
+      expect(started.modelUsed).toBeNull()
+      expect(modelRequests(capture)).toEqual([])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('an explicit model wins over the fallback', async () => {
+    const { session, capture } = await startWith({ modelOverride: 'openrouter/deepseek-v4-flash' })
+    try {
+      const started = await session.start()
+      expect(started.modelUsed).toBe('openrouter/deepseek-v4-flash')
+      expect(modelRequests(capture)).toEqual([
+        {
+          method: 'session/set_config_option',
+          params: {
+            sessionId: 'sess-fallback',
+            configId: 'model',
+            value: '["openrouter","deepseek-v4-flash"]'
+          }
+        }
+      ])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+
+  it('still fails when an explicit model is not listed', async () => {
+    const { session } = await startWith({ modelOverride: 'deepseek-account/nope' })
+    try {
+      await expect(session.start()).rejects.toThrow(/没有列出模型/)
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
+})
+
 describe('runDshAcp', () => {
   it('runs initialize → session/new → set_config_option → session/prompt and joins chunk text', async () => {
     const script = makeAgentScript(`${PREAMBLE}
@@ -131,7 +268,41 @@ process.on('SIGTERM', () => process.exit(0))
     const log = readFileSync(logPath, 'utf-8')
     expect(log).toContain('runtime=cli_dsh')
     expect(log).toContain('session/set_config_option')
-  })
+  }, 30_000)
+
+  it('reports modelUsed as unknown when the session never advertised a way to deliver the requested model', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-no-model', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`)
+    const logPath = join(makeTempDir('dsh-log-'), 'run.log')
+    const session = new DshAcpSession({
+      runtimeId: 'cli_dsh',
+      workDir: makeTempDir('dsh-no-model-'),
+      modelOverride: 'deepseek-official/deepseek-v4-pro',
+      logPath,
+      commandOverride: commandFor(script)
+    })
+
+    try {
+      const started = await session.start()
+      expect(started.sessionId).toBe('sess-no-model')
+      // 请求的模型没有真正下发（Agent 沿用自身默认值）：实际模型对宿主未知
+      expect(started.modelUsed).toBeNull()
+      expect(readFileSync(logPath, 'utf-8')).toContain('modelUsed stays unknown')
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
 
   it('forwards caller-provided mcpServers to its internal session/new and keeps [] by default', async () => {
     const script = makeAgentScript(`${PREAMBLE}
@@ -213,7 +384,7 @@ rl.on('line', (line) => {
     })
 
     expect(result.text).toContain('"outcome":"cancelled"')
-  })
+  }, 30_000)
 })
 
 describe('DshAcpSession bundled cold start, warm marker and provisioned credentials', () => {
@@ -413,6 +584,54 @@ process.on('SIGTERM', () => process.exit(0))
     expect(captured).toContainEqual({
       method: 'session/close',
       params: { sessionId: 'sess-close' }
+    })
+  }, 30_000)
+
+  it('closeSession takes the process-tree snapshot in the background before recycling the process', async () => {
+    const script = makeAgentScript(`${PREAMBLE}
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'sess-bg-snapshot', configOptions: [] } })
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
+  }
+})
+process.on('SIGTERM', () => process.exit(0))
+`)
+
+    let prepared = 0
+    class ObservedSession extends DshAcpSession {
+      // 只验证调用时机：注入一份完整的快照，不依赖本机的 PowerShell 枚举
+      override async prepareStopTreeSnapshot(): Promise<void> {
+        prepared += 1
+        this['stopTreeSnapshot'] = {
+          rootPid: this['child']?.pid ?? 0,
+          pids: [this['child']?.pid ?? 0],
+          complete: true
+        }
+      }
+    }
+    const session = new ObservedSession({
+      workDir: tmpdir(),
+      logPath: join(makeTempDir('dsh-log-'), 'bg-snapshot.log'),
+      commandOverride: commandFor(script)
+    })
+    await session.start()
+
+    const stop = await session.closeSession({ timeoutMs: 1_500 })
+
+    // 快照在回收进程之前拍了一次；close()/killChild() 里有快照就不再同步枚举
+    expect(prepared).toBe(1)
+    expect(session['stopTreeSnapshot']).toMatchObject({ complete: true })
+    expect(stop).toMatchObject({
+      outcome: 'stopped',
+      scope: 'session',
+      confirmed: true,
+      mechanism: 'session_close',
+      descendants: 'released'
     })
   }, 30_000)
 

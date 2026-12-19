@@ -120,6 +120,7 @@ import {
   runTaskExecutor,
   stopTaskRun
 } from './executor/task-executor'
+import { reconcileStopBlockedTask } from './db/worker-collaboration-wiring'
 import { GuardrailEngine } from './guardrails/guardrail-engine'
 import { applyReviewDecision } from './review/apply-review'
 import { importAssetWithOptionalCopy } from './assets/import-copy'
@@ -756,6 +757,17 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TASKS_CANCEL_RUN:
         return await stopTaskRun(store, resolveRunIdParam(params), { agentSessions })
+
+      // REL-10：人工核实停止后的对账入口（任务卡"确认已停止"）。释放被阻断的租约、解除重新派工的阻断；
+      // 不自动重新执行任务。actor 与其它界面操作一致记为 user，reason 写入审计。
+      case IPC_CHANNELS.TASKS_RECONCILE_STOP: {
+        const rec = asRecord(params)
+        return reconcileStopBlockedTask(store, {
+          taskId: String(rec.taskId ?? '').trim(),
+          actor: 'user',
+          reason: String(rec.reason ?? '').trim()
+        })
+      }
 
       case IPC_CHANNELS.TASKS_GET_RUN_LOG: {
         const runId = resolveRunIdParam(params)

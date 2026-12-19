@@ -15,7 +15,10 @@ export interface AgentModelChoice {
   id: string
   label: string
   description?: string
-  /** 该 Agent 的默认模型（仅用于界面标注，留空=交给 CLI 自己的默认） */
+  /**
+   * 该 Agent 的默认模型：留空的模型按它解释（界面标注 + 宿主侧的会话驱动兜底）。
+   * 没标默认的运行时，空模型 = 交给 CLI 自己的默认。
+   */
   isDefault?: boolean
   /**
    * 该模型支持的最高 effort 档位（对齐 Orca 逐模型的上限，如 codex sol=ultra、5.5=xhigh）。
@@ -95,6 +98,11 @@ export const AGENT_MODEL_CATALOG: Partial<
 /** 某个运行时的可选模型；没有目录的返回空数组（界面只显示自由输入） */
 export function getAgentModelChoices(runtimeId: RuntimeProviderId): readonly AgentModelChoice[] {
   return AGENT_MODEL_CATALOG[runtimeId] ?? []
+}
+
+/** 目录里标了默认的那个模型 id；没有目录或没标默认时返回 null（交给 CLI 自己的默认） */
+export function defaultAgentModelId(runtimeId: RuntimeProviderId): string | null {
+  return getAgentModelChoices(runtimeId).find((choice) => choice.isDefault)?.id ?? null
 }
 
 /**

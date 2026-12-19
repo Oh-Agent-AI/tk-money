@@ -5,9 +5,11 @@ import { createInterface } from 'node:readline'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from '../runtime/cli-detector'
 import {
   captureProcessTree,
+  captureProcessTreeAsync,
   createAbortError,
   killProcessTree,
   waitForProcessTreeExit,
+  type CaptureProcessTreeAsyncOptions,
   type ProcessTreeSnapshot
 } from '../runtime/run-controller'
 import {
@@ -918,6 +920,16 @@ export class CodexAppServerSession implements AgentSessionHandle {
     }
   }
 
+  /**
+   * 异步的停止/关闭路径在回收进程前调用：趁进程树还在，用非阻塞枚举拍下退出确认要用的快照。
+   * 有了它，close()/killChild() 就不必再同步枚举（同步 PowerShell 会卡事件循环，繁忙时 5s 超时即 fail-closed）。
+   */
+  async prepareStopTreeSnapshot(options: CaptureProcessTreeAsyncOptions = {}): Promise<void> {
+    const pid = this.child?.pid
+    if (!pid || this.stopTreeSnapshot) return
+    this.stopTreeSnapshot = await captureProcessTreeAsync(pid, options)
+  }
+
   /** 等待子进程真正退出（Windows 上 close() 的 taskkill 是异步的） */
   async waitForExit(timeoutMs = 3_000): Promise<void> {
     await this.waitForExitConfirmed(timeoutMs)
@@ -967,7 +979,11 @@ export class CodexAppServerSession implements AgentSessionHandle {
         detail: 'no host-owned Codex process to stop'
       }
     }
-    if (!this.closed) this.close()
+    if (!this.closed) {
+      // 快照先在后台拍好，再回收进程树
+      await this.prepareStopTreeSnapshot()
+      this.close()
+    }
     const processExited = await this.waitForExitConfirmed(timeoutMs)
     if (processExited) {
       const result: AgentStopResult = {

@@ -37,3 +37,15 @@
 ## 4. 全量回归结果
 
 - 结果：**146 个测试文件全部通过；1370 passed / 1 skipped（1371）；419.52 s；exit 0**。日志 `.verify/spec-p0-native/full-test.log`（相对上一轮 145 files 增加 native-session-executor.test.ts）。
+
+## 5. 代码事实核对（2026-12-18，基于 6e685a4）
+
+> 本文档是 native_session 最小委派切片的验收记录：§1 的共享契约/门禁/入口接线（`utility/index.ts` 各分支与 `bot/runtime.ts` 仍传入同一 `AgentSessionService`）、`openForRun`→`send`→交付校验流程、§3/§4 的测试与回归证据均为历史记录且当前仍成立；「重试不用 `openForRun({sessionId})` 显式续接」「Run 结束不自动关会话」「无全树 usage」等边界（§2 行 24、行 27 后半）也仍成立。以下条目描述的「当前状态」已过时。
+
+| 原文位置 | 原文说法 | 现状 | 依据 |
+|---|---|---|---|
+| §1（行 13） | `NativeAgentSessionPort = Pick<AgentSessionService,'openForRun'\|'send'\|'cancelRun'>` | 已过时：端口已扩展可选 `stopRun`/`getRunStopResult`/`getStopCapabilities`/`closeSession`/`sessionAdapterFingerprint`/`verifyAdapter` | `src/utility/executor/generic-agent.ts:446-457` |
+| §1（行 16） | AbortSignal（`cancelTaskRun`）在 native 分支调用 `sessions.cancelRun(run.id)`；仍只取消根回合 | 已过时（取消入口）：abort 现在优先调用 `sessions.stopRun`（Stop Run：中止回合并请求释放会话/进程）；`cancelRun` 只是端口未提供 `stopRun` 时的回退，且 `cancelRun` 本身已扩展到排队回合 | `src/utility/executor/generic-agent.ts:864-872`、`src/utility/executor/task-executor.ts:995-1004`、`src/utility/agent-session/service.ts:1010-1044` |
+| §2（行 21） | 没有消费能力护照；native_session 不是 verified 能力，能力门禁未接入分派/准入 | 已过时（native executor）：REL-06 已接入——native_session 准入消费宿主验证的护照与会话适配器验证记录，缺失/过期按未验证拒绝 | `src/shared/execution.ts:303-341,893-898`、`src/utility/executor/task-executor.ts:789-802` |
+| §2（行 22） | 没有 Grant/Permission、WorkerScope/Lease、MCP、预算/usage；`task_run` 权限仍 fail-closed（不传 onPermission） | 部分已过时：权限统一裁决（含按活动回合 runId 绑定）、宿主 MCP 按会话签发、usage 记录均已落地；WorkerScope/Lease/Budget 仍未接入会话；DSH 原生工具隔离仍未验证 | `src/utility/agent-session/service.ts:1829-1832,2397-2416,1940-1956` |
+| §2（行 27） | usage 未记、成本未知，未接全树 usage | 部分已过时：native 分支已记录宿主请求用量（`usageSource='host_request'`、coverage/costStatus、引擎上报的 `reportedUsage`），成本未知保持 null；全树 usage 仍不可得 | `src/utility/executor/generic-agent.ts:813-846,888` |

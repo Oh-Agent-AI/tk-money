@@ -362,6 +362,33 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
     }
   })
 
+  it('accepts replies that omit the nullable keys (measured DSH shape)', async () => {
+    const store = new AdeStore(':memory:')
+    try {
+      const { projectId } = setupProject(store)
+      // 实测（2026-12-18，DSH 账号路由）：第一条闲聊只回 intent + reply，没有 goalText / control 键；
+      // nullable 只容许值为 null，键缺失会错杀成「返回的内容不符合约定格式」
+      const chat = await interpretWithRuntime(store, projectId, bindingFor(), '你好', {
+        dataDir: tempDir,
+        cliRunnerOverride: makeFakeCli({ intent: 'chat', reply: '你好，我是「闭环验收管家」。' }, null).fake
+      })
+      expect(chat.intent).toBe('chat')
+      expect(chat.reply).toBe('你好，我是「闭环验收管家」。')
+      expect(chat.goalText).toBeNull()
+      expect(chat.control).toBeNull()
+
+      const goal = await interpretWithRuntime(store, projectId, bindingFor(), '做 3 条视频', {
+        dataDir: tempDir,
+        cliRunnerOverride: makeFakeCli({ intent: 'goal', goalText: '整理后的目标' }, null).fake
+      })
+      expect(goal.intent).toBe('goal')
+      expect(goal.goalText).toBe('整理后的目标')
+      expect(goal.reply).toBeNull()
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps goalText for goal, drops reply for status_question, and rejects a control without a command', async () => {
     const store = new AdeStore(':memory:')
     try {

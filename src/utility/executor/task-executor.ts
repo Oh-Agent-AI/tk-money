@@ -29,9 +29,10 @@ import {
   inspectGenericAgentCheckpointResumeState,
   type GenericAgentCheckpointFacts,
   type GenericAgentCollaborationGuard,
-  type GenericAgentCheckpointResumeExecution,
-  type NativeAgentSessionPort
+      type GenericAgentCheckpointResumeExecution,
+      type NativeAgentSessionPort
 } from './generic-agent'
+import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
 export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
@@ -783,6 +784,24 @@ export async function runTaskExecutor(
       retryOfRunId,
       reason: formatPlanIssues(preExecuteIssues)
     })
+  }
+
+  // REL-06：native_session 准入只认宿主的会话适配器验证记录。执行前发现记录缺失或过期时
+  // 做一次真实握手探测（不发 prompt、不调用模型）；策略开关关闭、记录仍有效时都是空操作。
+  if (dispatch.kind === 'run' && dispatch.execution.runtimeMode === 'native_session' && options.agentSessions) {
+    try {
+      await ensureSessionAdapterVerified({
+        service: options.agentSessions,
+        store,
+        runtimeId: binding.runtimeId
+      })
+    } catch (error) {
+      // 探测失败已在验证模块里转成失败记录；到这里说明是落库等宿主错误。不中断流程：
+      // 随后的准入检查会按"没有验证记录"如实拒绝，并把原因写给用户。
+      console.error(
+        `[rel-06] 会话适配器验证未完成：${error instanceof Error ? error.message : String(error)}`
+      )
+    }
   }
 
   // The role binding is the runtime. local_builtin is the default and is not an

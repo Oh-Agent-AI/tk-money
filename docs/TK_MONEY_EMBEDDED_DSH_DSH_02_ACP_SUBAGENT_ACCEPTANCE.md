@@ -28,6 +28,8 @@ node scripts/dsh-acp-subagent-acceptance.mjs `
 - 本轮未传 `--skip-cancel`；未跳过任何检查（`skipped` 0 项）。`--force` 仅用于替换之前保存在同一路径的中间结果。
 - 脚本默认值：`--launch auto`（本机解析到 DeepSeek Harness 桌面 CLI），`--model auto`（从已登录路由自动选 `deepseek-account/deepseek-flash`），`--cwd` 为新建临时 workspace，`--prompt-timeout-ms 600000`。
 - 可用参数：`--cwd`、`--launch auto|desktop|dsh`、`--dsh-exe`、`--dsh-script`、`--dsh-cmd`、`--model auto|default|provider/model|JSON tuple`、`--effort`、`--prompt-timeout-ms`、`--cancel-timeout-ms`、`--skip-cancel`、`--quiet-ms`、`--settle-window-ms`、`--credentials-from`、`--no-credentials`、`--keep-temp`、`--force`。`--help` 列出说明；核心流程只用 Node 内置模块，不需要安装依赖。
+- RG-05 模式（2026-12-18 加入，**尚未真机运行**）：`--ade-mcp-url` 与 `--ade-mcp-token-file` 成对给出时，`session/new` 带上宿主签发的 ADE MCP http 声明（与生产 `buildAdeMcpHttpServerConfig` 同形），令牌只从文件读、并从全部证据写出点清除；再加 `--ade-tool-prompt-file` 会在既有场景之后多发一个回合，用来让两个原生子代理各自调用 ADE 工具。`summary.adeMcp` 记录挂载、`tools/list` 探测和按原生会话日志钉住的 `ade_*` 调用归属；传输层调用者身份按 root/tree 共享记录。不传这三个参数时与原来的 DSH-02 验收完全一致。
+- RG-05 的全自动入口是 `src/utility/__tests__/real-machine-dsh02-ade-mcp.test.ts`：默认跳过，设 `ADE_REAL_MACHINE_DSH02=1` 才运行；它会启动真实 DSH 并调用真实模型（产生费用）。脚本不再带 shebang（便于单测 import 它导出的纯函数），一律用 `node scripts/...` 运行。
 - 脚本位置：[`scripts/dsh-acp-subagent-acceptance.mjs`](../scripts/dsh-acp-subagent-acceptance.mjs)
 
 ## 环境与隔离

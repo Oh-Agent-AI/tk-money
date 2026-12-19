@@ -1,0 +1,577 @@
+/**
+ * REL-06：会话适配器的宿主验证写入路径（真实 AgentSessionService + fake 驱动）。
+ *
+ * 探测不发 prompt（不调用模型）：start → 显式原生关闭 → 进程退出确认，四步都过才写 verified；
+ * 任何一步不过都写 failed/unverified 并带原因。验证记录与同一 Runtime 上的 Codex workspace
+ * 探测记录分属两条通道，互不冲掉。
+ */
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  createAgentDriverCapabilitySnapshot,
+  resolveAgentCapability,
+  type AgentCapabilitySnapshot
+} from '../../shared/agent-capabilities'
+import {
+  genericDocumentExecution,
+  nativeSessionRuntimeCapability,
+  workspaceRuntimeCapability
+} from '../../shared/execution'
+import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
+import type { RuntimeProviderId } from '../../shared/execution-contract'
+import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
+import { sessionAdapterVersion } from '../agent-session/driver-factory'
+import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
+import { AgentSessionService } from '../agent-session/service'
+import type { AgentSessionHandle } from '../agent-session/session-handle'
+import { resolveSessionCapabilityPassport } from '../agent-session/session-capabilities'
+import type { AgentStopResult } from '../agent-session/stop-result'
+import {
+  ensureSessionAdapterVerified,
+  SESSION_ADAPTER_FAILURE_RETRY_MS,
+  SESSION_ADAPTER_VERIFICATION_SOURCE,
+  SESSION_ADAPTER_VERIFICATION_TTL_MS,
+  sessionAdapterConfigDigest
+} from '../agent-session/session-adapter-verification'
+import { DSH_ACP_SESSION_ADAPTER_VERSION } from '../runtime/dsh-acp-client'
+import {
+  CODEX_WORKSPACE_ADAPTER_SOURCE,
+  verifyAndRecordCodexWorkspaceAdapter
+} from '../runtime/codex-workspace-adapter-probe'
+import {
+  hostRuntimeAdapterCapabilityOptions,
+  listRuntimeAdapterObservations,
+  recordRuntimeAdapterObservation
+} from '../db/runtime-adapter-observations'
+import { AdeStore } from '../db/store'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { getToolSpec } from '../tools/tool-registry'
+import { runTaskExecutor } from '../executor/task-executor'
+
+const tempDirs: string[] = []
+const disposers: Array<() => Promise<void> | void> = []
+
+const originalSelectionEnv = process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+const originalPaidEnv = process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
+
+afterEach(async () => {
+  for (const dispose of disposers.splice(0)) await dispose()
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
+  }
+  if (originalSelectionEnv === undefined) delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+  else process.env.ADE_NATIVE_SESSION_HOST_SELECTION = originalSelectionEnv
+  if (originalPaidEnv === undefined) delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
+  else process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION = originalPaidEnv
+})
+
+function usePolicy(selection: 'off' | 'when_verified'): void {
+  if (selection === 'off') delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+  else process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
+  delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
+}
+
+function confirmedClose(): AgentStopResult {
+  return {
+    outcome: 'stopped',
+    scope: 'session',
+    confirmed: true,
+    mechanism: 'session_close',
+    descendants: 'released',
+    processExited: true
+  }
+}
+
+interface ProbeBehavior {
+  runtimeId?: SessionDriverRuntime
+  /** 覆盖驱动护照里的适配器版本（模拟宿主登记表与驱动不一致） */
+  adapterVersion?: string
+  start?: () => Promise<{ sessionId: string; modelUsed?: string | null }>
+  closeSession?: () => Promise<AgentStopResult>
+  exitConfirmed?: boolean
+  /** 像 Codex app-server 一样没有显式原生关闭，只有宿主进程树回收 */
+  noExplicitClose?: boolean
+}
+
+class ProbeDriver implements AgentSessionHandle {
+  readonly capabilities = { streams: true, structuredOutput: true } as const
+  promptCalls = 0
+  closeCalls = 0
+
+  constructor(
+    readonly driverOptions: SessionDriverOptions,
+    private readonly behavior: ProbeBehavior
+  ) {
+    if (behavior.noExplicitClose) {
+      Object.defineProperty(this, 'closeSession', { value: undefined, configurable: true })
+    }
+  }
+
+  get capabilityPassport(): AgentCapabilitySnapshot {
+    const runtimeId = this.behavior.runtimeId ?? 'cli_dsh'
+    return createAgentDriverCapabilitySnapshot({
+      runtimeId,
+      adapterVersion: this.behavior.adapterVersion ?? sessionAdapterVersion(runtimeId),
+      claims: [
+        { key: 'native_session', state: 'unverified' },
+        { key: 'cancel.turn', state: 'unverified' }
+      ]
+    })
+  }
+
+  get sessionId(): string {
+    return 'native-probe-1'
+  }
+
+  get isClosed(): boolean {
+    return true
+  }
+
+  async start(): Promise<{ sessionId: string; modelUsed?: string | null }> {
+    return this.behavior.start ? this.behavior.start() : { sessionId: 'native-probe-1', modelUsed: null }
+  }
+
+  async prompt(): Promise<never> {
+    this.promptCalls += 1
+    throw new Error('适配器验证不得发送 prompt')
+  }
+
+  close(): void {
+    this.closeCalls += 1
+  }
+
+  async waitForExit(): Promise<void> {}
+
+  async closeSession(): Promise<AgentStopResult> {
+    return this.behavior.closeSession ? this.behavior.closeSession() : confirmedClose()
+  }
+
+  async waitForExitConfirmed(): Promise<boolean> {
+    return this.behavior.exitConfirmed ?? true
+  }
+
+  /** 宿主回收自己 spawn 的进程树并确认退出：停止语义里的"可靠隔离" */
+  async stopOwnedProcess(): Promise<AgentStopResult> {
+    return {
+      outcome: 'stopped',
+      scope: 'process',
+      confirmed: true,
+      mechanism: 'process_tree',
+      descendants: 'isolated',
+      processExited: true
+    }
+  }
+
+  /** 宿主是否给这次握手注入了 ADE MCP 声明 */
+  get mcpServerCount(): number {
+    const options = this.driverOptions as { mcpServers?: readonly unknown[] }
+    return options.mcpServers?.length ?? 0
+  }
+}
+
+function sessionPassport(runtimeId: SessionDriverRuntime): AgentCapabilitySnapshot {
+  return createAgentDriverCapabilitySnapshot({
+    runtimeId,
+    adapterVersion: sessionAdapterVersion(runtimeId),
+    claims: [{ key: 'native_session', state: 'unverified' }]
+  })
+}
+
+function setup(
+  behavior: ProbeBehavior = {},
+  serviceOptions: { mcpEnabled?: boolean } = {}
+): { store: AdeStore; service: AgentSessionService; drivers: ProbeDriver[]; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'session-adapter-verification-'))
+  tempDirs.push(dir)
+  const store = new AdeStore(':memory:')
+  const drivers: ProbeDriver[] = []
+  const service = new AgentSessionService(store, {
+    dataDir: dir,
+    ...serviceOptions,
+    createSession: (driverOptions) => {
+      const driver = new ProbeDriver(driverOptions, behavior)
+      drivers.push(driver)
+      return driver
+    }
+  })
+  disposers.push(async () => {
+    await service.closeAllAndWait()
+    store.close()
+  })
+  return { store, service, drivers, dir }
+}
+
+function nativeSessionExecution() {
+  return { ...genericDocumentExecution([]), maxToolTurns: 3 }
+}
+
+function sessionRows(store: AdeStore, runtimeId: string) {
+  return listRuntimeAdapterObservations(store, runtimeId).filter(
+    (row) => row.source === SESSION_ADAPTER_VERIFICATION_SOURCE
+  )
+}
+
+describe('REL-06 会话适配器的宿主握手验证', () => {
+  it('握手通过才写 verified：记录带宿主来源与预期指纹，native_session 准入放行，探测全程不发 prompt', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup({}, { mcpEnabled: false })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh' })
+
+    expect(verification.status).toBe('verified')
+    expect(verification.probe).toMatchObject({
+      ok: true,
+      outcome: 'verified',
+      started: true,
+      closed: true,
+      processExited: true,
+      adapterVersion: DSH_ACP_SESSION_ADAPTER_VERSION,
+      mcpAttached: false
+    })
+    expect(verification.probe?.steps.map((step) => step.step)).toEqual([
+      'passport', 'start', 'close', 'process_exit'
+    ])
+    const expected = service.sessionAdapterFingerprint('cli_dsh')!
+    expect(sessionRows(store, 'cli_dsh')).toHaveLength(1)
+    expect(sessionRows(store, 'cli_dsh')[0]).toMatchObject({
+      runtime: 'cli_dsh',
+      adapterVersion: DSH_ACP_SESSION_ADAPTER_VERSION,
+      os: process.platform,
+      configDigest: expected.configDigest,
+      result: 'verified',
+      source: SESSION_ADAPTER_VERIFICATION_SOURCE
+    })
+    // 探测只握手：没有 prompt、没有模型调用，也没有给驱动留下 MCP 声明（本例未启用）
+    expect(drivers).toHaveLength(1)
+    expect(drivers[0]!.promptCalls).toBe(0)
+    expect(drivers[0]!.mcpServerCount).toBe(0)
+
+    // 准入与宿主选择读取的就是这条记录
+    const options = hostRuntimeAdapterCapabilityOptions(store, 'cli_dsh')
+    expect(nativeSessionRuntimeCapability('cli_dsh', options).supportsNativeSession).toBe(true)
+    expect(
+      selectHostExecutionRuntimeMode({
+        execution: nativeSessionExecution(),
+        runtimeId: 'cli_dsh',
+        capabilityOptions: options,
+        policy: 'when_verified',
+        allowPaidAutomation: false,
+        estimatedCostUsd: 0
+      })
+    ).toMatchObject({ required: true, selected: true, execution: { runtimeMode: 'native_session' } })
+
+    // 宿主活动留痕：能看出这次验证是谁、对哪个适配器、结论是什么
+    const audit = store.listAuditLogs(undefined, 5)
+    expect(audit[0]).toMatchObject({
+      actor: 'host',
+      action: 'agent.session_adapter_verified',
+      decision: 'allowed'
+    })
+  })
+
+  it('握手失败：写 failed 并带原因，准入按该原因拒绝；重试窗口内不再重复探测，窗口过后才重试', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup({
+      start: async () => {
+        throw new Error('dsh acp 启动失败：ECONNREFUSED')
+      }
+    })
+    let now = Date.parse('2026-12-18T10:00:00.000Z')
+
+    const failed = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(failed.status).toBe('failed')
+    expect(failed.result).toBe('failed')
+    expect(failed.reason).toContain('ECONNREFUSED')
+    expect(sessionRows(store, 'cli_dsh')[0]).toMatchObject({ result: 'failed' })
+    expect(sessionRows(store, 'cli_dsh')[0]!.reason).toContain('ECONNREFUSED')
+    const gap = nativeSessionRuntimeCapability('cli_dsh', hostRuntimeAdapterCapabilityOptions(store, 'cli_dsh'))
+    expect(gap.supportsNativeSession).toBe(false)
+    expect(gap.reason).toContain('ECONNREFUSED')
+
+    // 失败记录仍在重试窗口内：直接沿用，不再起第二次握手
+    now += 60_000
+    const blocked = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(blocked.status).toBe('blocked')
+    expect(drivers).toHaveLength(1)
+
+    now += SESSION_ADAPTER_FAILURE_RETRY_MS
+    const retried = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(retried.status).toBe('failed')
+    expect(drivers).toHaveLength(2)
+  })
+
+  it('默认策略（开关关闭）不做探测、不写记录；显式 force 才探测', async () => {
+    usePolicy('off')
+    const { store, service, drivers } = setup()
+
+    const skipped = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh' })
+    expect(skipped.status).toBe('skipped_policy_off')
+    expect(drivers).toHaveLength(0)
+    expect(sessionRows(store, 'cli_dsh')).toHaveLength(0)
+
+    const forced = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', force: true })
+    expect(forced.status).toBe('verified')
+    expect(drivers).toHaveLength(1)
+  })
+
+  it('verified 记录在有效期内直接沿用；过期或指纹变化后重新握手，并替换掉旧记录', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup()
+    let now = Date.parse('2026-12-18T10:00:00.000Z')
+
+    await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    now += 60_000
+    const current = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(current.status).toBe('current')
+    expect(drivers).toHaveLength(1)
+
+    now += SESSION_ADAPTER_VERIFICATION_TTL_MS
+    const refreshed = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(refreshed.status).toBe('verified')
+    expect(drivers).toHaveLength(2)
+
+    // 宿主侧配置变了（旧指纹的记录还在）：必须重新握手，且该来源只保留最新一条
+    const expected = service.sessionAdapterFingerprint('cli_dsh')!
+    recordRuntimeAdapterObservation(store, {
+      runtime: 'cli_dsh',
+      adapterVersion: expected.adapterVersion,
+      os: expected.os,
+      configDigest: 'sha256:older-host-config',
+      verifiedAt: new Date(now).toISOString(),
+      result: 'verified',
+      source: SESSION_ADAPTER_VERIFICATION_SOURCE
+    })
+    now += 1_000
+    const changed = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh', now: () => now })
+    expect(changed.status).toBe('verified')
+    expect(drivers).toHaveLength(3)
+    expect(sessionRows(store, 'cli_dsh')).toHaveLength(1)
+    expect(sessionRows(store, 'cli_dsh')[0]!.configDigest).toBe(expected.configDigest)
+  })
+
+  it('驱动护照与宿主登记的适配器版本不一致：写 unverified，不当作已验证', async () => {
+    usePolicy('when_verified')
+    const { store, service } = setup({ adapterVersion: 'dsh-acp-session/v0-unknown' })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh' })
+
+    expect(verification.status).toBe('failed')
+    expect(verification.result).toBe('unverified')
+    expect(verification.reason).toContain('不一致')
+    // 没握手就结束：不能因为护照对不上而宣称会话可用
+    expect(verification.probe?.started).toBe(false)
+    expect(sessionRows(store, 'cli_dsh')[0]).toMatchObject({
+      result: 'unverified',
+      adapterVersion: DSH_ACP_SESSION_ADAPTER_VERSION
+    })
+    expect(
+      nativeSessionRuntimeCapability('cli_dsh', hostRuntimeAdapterCapabilityOptions(store, 'cli_dsh')).supportsNativeSession
+    ).toBe(false)
+  })
+
+  it('原生关闭未获确认，或进程树未确认退出：都不算通过', async () => {
+    usePolicy('when_verified')
+    const unconfirmedClose = setup({
+      closeSession: async () => ({
+        outcome: 'timeout',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'session_close',
+        descendants: 'unknown'
+      })
+    })
+    const closeFailed = await ensureSessionAdapterVerified({
+      service: unconfirmedClose.service,
+      store: unconfirmedClose.store,
+      runtimeId: 'cli_dsh'
+    })
+    expect(closeFailed.status).toBe('failed')
+    expect(closeFailed.reason).toContain('关闭未获确认')
+    expect(closeFailed.probe).toMatchObject({ started: true, closed: false })
+
+    const processAlive = setup({ runtimeId: 'cli_mcode', exitConfirmed: false })
+    const exitFailed = await ensureSessionAdapterVerified({
+      service: processAlive.service,
+      store: processAlive.store,
+      runtimeId: 'cli_mcode'
+    })
+    expect(exitFailed.status).toBe('failed')
+    expect(exitFailed.reason).toContain('未确认退出')
+    expect(exitFailed.probe).toMatchObject({ started: true, closed: true, processExited: false })
+    expect(sessionRows(processAlive.store, 'cli_mcode')[0]).toMatchObject({ result: 'failed' })
+  })
+
+  it('启用 ADE MCP 时按生产配置探测：驱动拿到宿主签发的 MCP 声明，配置摘要随之不同', async () => {
+    usePolicy('when_verified')
+    const withoutMcp = setup({}, { mcpEnabled: false })
+    const withMcp = setup({}, { mcpEnabled: true })
+
+    const verification = await ensureSessionAdapterVerified({
+      service: withMcp.service,
+      store: withMcp.store,
+      runtimeId: 'cli_dsh'
+    })
+
+    expect(verification.status).toBe('verified')
+    expect(verification.probe?.mcpAttached).toBe(true)
+    expect(withMcp.drivers[0]!.mcpServerCount).toBe(1)
+    expect(withMcp.service.sessionAdapterFingerprint('cli_dsh')!.configDigest).not.toBe(
+      withoutMcp.service.sessionAdapterFingerprint('cli_dsh')!.configDigest
+    )
+    expect(sessionAdapterConfigDigest({ mcpToolNames: null })).not.toBe(
+      sessionAdapterConfigDigest({ mcpToolNames: ['ade_work_order_read'] })
+    )
+  })
+
+  it('没有显式原生关闭的驱动（Codex app-server）：宿主进程树回收并确认退出才算通过', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup({ runtimeId: 'cli_codex', noExplicitClose: true })
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_codex' })
+
+    expect(verification.status).toBe('verified')
+    expect(verification.probe).toMatchObject({ closed: true, processExited: true, adapterVersion: CODEX_APP_SERVER_SESSION_ADAPTER_VERSION })
+    expect(verification.probe?.steps.find((step) => step.step === 'close')).toMatchObject({
+      outcome: 'passed',
+      detail: expect.stringContaining('process_tree')
+    })
+    expect(drivers[0]!.mcpServerCount).toBe(0)
+    expect(nativeSessionRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsNativeSession).toBe(true)
+  })
+
+  it('非常驻会话的 Runtime 没有可握手的适配器：不探测、不写记录', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup()
+
+    const zcode = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_zcode' })
+    const builtin = await ensureSessionAdapterVerified({ service, store, runtimeId: 'local_builtin' })
+
+    expect(zcode.status).toBe('not_applicable')
+    expect(builtin.status).toBe('not_applicable')
+    expect(drivers).toHaveLength(0)
+    expect(listRuntimeAdapterObservations(store)).toHaveLength(0)
+  })
+})
+
+describe('同一 Runtime 上的 workspace 适配器与会话适配器分属两条通道', () => {
+  it('cli_codex：两类验证记录并存，各走各的准入，重跑任一方都不会冲掉另一方', async () => {
+    usePolicy('when_verified')
+    const { store, service } = setup({ runtimeId: 'cli_codex' })
+    const workspaceProbe = { probeOutcome: { ok: true, tools: [], reason: null } }
+
+    // 先只有 Codex workspace 探测记录：workspace 通道可用，会话通道仍是 observation_missing
+    expect((await verifyAndRecordCodexWorkspaceAdapter(store, workspaceProbe)).ok).toBe(true)
+    let options = hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')
+    expect(workspaceRuntimeCapability('cli_codex', options).supportsWorkspace).toBe(true)
+    expect(nativeSessionRuntimeCapability('cli_codex', options)).toMatchObject({
+      supportsNativeSession: false,
+      status: 'observation_missing'
+    })
+
+    // 会话握手验证之后：两条通道都可用，但各自只认自己的记录
+    const verified = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_codex' })
+    expect(verified.status).toBe('verified')
+    expect(verified.probe?.adapterVersion).toBe(CODEX_APP_SERVER_SESSION_ADAPTER_VERSION)
+    options = hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')
+    expect(workspaceRuntimeCapability('cli_codex', options).supportsWorkspace).toBe(true)
+    expect(nativeSessionRuntimeCapability('cli_codex', options).supportsNativeSession).toBe(true)
+
+    const passport = resolveSessionCapabilityPassport(store, 'cli_codex', sessionPassport('cli_codex'))
+    expect(passport.hostEvidenceApplied).toBe(true)
+    expect(resolveAgentCapability(passport.passport!, 'native_session').state).toBe('verified')
+    // 验证只证明能起并干净关掉一个原生会话：其余能力仍然是未验证
+    expect(resolveAgentCapability(passport.passport!, 'cancel.descendants').state).toBe('unverified')
+
+    // 规划器每次预检都会重跑 Codex workspace 探测（按来源替换）：会话验证记录必须留着
+    expect((await verifyAndRecordCodexWorkspaceAdapter(store, workspaceProbe)).ok).toBe(true)
+    expect(listRuntimeAdapterObservations(store, 'cli_codex').map((row) => row.source).sort()).toEqual(
+      [CODEX_WORKSPACE_ADAPTER_SOURCE, SESSION_ADAPTER_VERIFICATION_SOURCE].sort()
+    )
+    // 会话重新验证：workspace 探测记录也必须留着
+    const reverified = await ensureSessionAdapterVerified({
+      service,
+      store,
+      runtimeId: 'cli_codex',
+      force: true
+    })
+    expect(reverified.status).toBe('verified')
+    expect(listRuntimeAdapterObservations(store, 'cli_codex').map((row) => row.source).sort()).toEqual(
+      [CODEX_WORKSPACE_ADAPTER_SOURCE, SESSION_ADAPTER_VERIFICATION_SOURCE].sort()
+    )
+    expect(workspaceRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsWorkspace).toBe(true)
+  })
+})
+
+describe('执行前的触发点', () => {
+  function nativeTask(store: AdeStore, projectId: string) {
+    return store.createTask({
+      projectId,
+      title: '需要原生会话的任务',
+      taskType: 'general',
+      agentRole: 'coordinator',
+      execution: { ...genericDocumentExecution([]), runtimeMode: 'native_session' }
+    })
+  }
+
+  function project(store: AdeStore, runtimeId: RuntimeProviderId): string {
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId })
+    return store.createProject({ name: 'REL-06 会话验证触发', category: 'SaaS' }).id
+  }
+
+  it('执行 native_session 任务前先做一次握手验证，准入读到记录后才继续', async () => {
+    usePolicy('when_verified')
+    const fx = setup()
+    const projectId = project(fx.store, 'cli_dsh')
+    const task = nativeTask(fx.store, projectId)
+    const guardrails = new GuardrailEngine(fx.store, getToolSpec)
+
+    // 驱动的 prompt 一律抛错。准入通过后执行才会走到驱动：执行器把这个错误记成一次失败的运行并正常返回
+    const result = await runTaskExecutor({
+      store: fx.store,
+      guardrails,
+      dataDir: fx.dir,
+      taskId: task.id,
+      triggeredBy: 'test',
+      agentSessions: fx.service
+    })
+
+    // 失败发生在真实执行（驱动的 prompt），而不是 Runtime 能力缺口；记录是执行前写入的
+    expect(result.run.errorMessage).toContain('适配器验证不得发送 prompt')
+    expect(sessionRows(fx.store, 'cli_dsh')).toHaveLength(1)
+    expect(sessionRows(fx.store, 'cli_dsh')[0]!.result).toBe('verified')
+    expect(fx.store.getTask(task.id)!.blockedReason ?? '').not.toContain('native_session')
+  })
+
+  it('会话端口没有验证能力时保持原来的拒绝：任务转 needs_you，原因说明缺的是宿主验证', async () => {
+    usePolicy('when_verified')
+    const fx = setup()
+    const projectId = project(fx.store, 'cli_dsh')
+    const task = nativeTask(fx.store, projectId)
+    const guardrails = new GuardrailEngine(fx.store, getToolSpec)
+    const portWithoutVerification = {
+      openForRun: async () => {
+        throw new Error('不应执行到 openForRun')
+      },
+      send: async () => {
+        throw new Error('不应执行到 send')
+      },
+      cancelRun: () => false
+    }
+
+    await expect(
+      runTaskExecutor({
+        store: fx.store,
+        guardrails,
+        dataDir: fx.dir,
+        taskId: task.id,
+        triggeredBy: 'test',
+        agentSessions: portWithoutVerification
+      })
+    ).rejects.toThrow('native_session')
+
+    expect(sessionRows(fx.store, 'cli_dsh')).toHaveLength(0)
+    expect(fx.store.getTask(task.id)!.status).toBe('needs_you')
+  })
+})

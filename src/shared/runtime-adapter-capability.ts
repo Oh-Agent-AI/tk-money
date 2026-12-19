@@ -126,6 +126,16 @@ export interface RuntimeAdapterCapabilityOptions {
    * keeps the legacy no-observation lookup for existing callers.
    */
   hostObservations?: readonly RuntimeAdapterObservation[]
+  /**
+   * Which adapter kind on this Runtime the caller is admitting (default
+   * `workspace`). One Runtime can carry two verified adapters with different
+   * fingerprints (cli_codex: the host-tools workspace adapter and the
+   * app-server session adapter), while the observation evaluation requires a
+   * single fingerprint per lookup; each lane therefore only sees its own rows:
+   * `session` reads host:session-adapter-verification rows, `workspace` reads
+   * every other host source.
+   */
+  adapterLane?: 'workspace' | 'session'
 }
 
 /**
@@ -251,6 +261,19 @@ function sameEnvironment(a: RuntimeAdapterEnvironment, b: RuntimeAdapterEnvironm
     a.os === b.os && a.configDigest === b.configDigest
 }
 
+/** Rows of the asked lane: session verifications, or every other host source. */
+function hostObservationsForLane(
+  observations: readonly RuntimeAdapterObservation[],
+  lane: 'workspace' | 'session' | undefined
+): readonly RuntimeAdapterObservation[] {
+  const sessionLane = lane === 'session'
+  return observations.filter((entry) => {
+    if (!entry || typeof entry !== 'object') return true
+    const isSession = entry.source === HOST_SESSION_ADAPTER_VERIFICATION_SOURCE
+    return sessionLane ? isSession : !isSession
+  })
+}
+
 /**
  * Evaluates the host-recorded observations for one Runtime. Exactly one
  * unambiguous verified fingerprint is required; missing, invalid, conflicting,
@@ -340,6 +363,18 @@ export function resolveRuntimeAdapterCapability(
       record: null
     }
   }
+  const laneObservations = options.hostObservations !== undefined
+    ? hostObservationsForLane(options.hostObservations, options.adapterLane)
+    : undefined
+  // The session lane's registry records are derived from its own observations, so a
+  // missing / failed / unverified session verification must report its real reason
+  // here, before the generic "no verified adapter record" taken when the registry
+  // for the Runtime is empty (e.g. dsh/mcode have no workspace record).
+  if (laneObservations && options.adapterLane === 'session') {
+    const early = evaluateHostRuntimeObservations(runtime, laneObservations)
+    if (!early.ok) return failedResolution(runtime, early.status, early.reason)
+  }
+
   const registry = options.registry ?? DEFAULT_RUNTIME_ADAPTER_REGISTRY
   const records = registry.filter((record) => record.runtime === runtime)
   if (records.length === 0) {
@@ -354,8 +389,8 @@ export function resolveRuntimeAdapterCapability(
   }
 
   let observed = options.observed
-  if (options.hostObservations !== undefined) {
-    const evaluation = evaluateHostRuntimeObservations(runtime, options.hostObservations)
+  if (laneObservations) {
+    const evaluation = evaluateHostRuntimeObservations(runtime, laneObservations)
     if (!evaluation.ok) return failedResolution(runtime, evaluation.status, evaluation.reason)
     if (observed && !sameEnvironment(observed, evaluation.observation)) {
       return failedResolution(

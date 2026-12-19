@@ -47,8 +47,9 @@ export type RuntimeMode = (typeof RUNTIME_MODES)[number]
 /**
  * 仅宿主可写入的 runtimeMode（不进入模型输出 Schema 与提示词，planner 不能选择）：
  * `native_session` = 把一次 Task Run 委派给现有 AgentSessionService 的原生根会话。
- * 当前能力护照尚未把 `native_session` / tools.workspace 标为 verified，因此它对模型保持不可见；
- * 只有宿主显式写入的任务契约 + 显式注入 AgentSessionService 才会走通用执行器的这一分支。
+ * 能力护照只在宿主留下适配器验证记录后才把 `native_session` / tools.workspace 标为 verified（REL-06）；
+ * 它对模型保持不可见，只由宿主写入（任务契约，或宿主的原生会话选择），
+ * 并且只有显式注入 AgentSessionService 才会走通用执行器的这一分支。
  */
 export type TaskRuntimeMode = RuntimeMode | 'native_session'
 
