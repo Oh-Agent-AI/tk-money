@@ -15,9 +15,13 @@ interface BoardCardProps {
   task: Task
   accountName: string | null
   skuCode: string | null
+  /** 六阶段投影的卡片副标题：排队 / 检查中 / 等待处理 / 对账提示等区分（V1.5-01） */
+  stageNote?: string | null
+  /** needs_you、failed 恢复有效阶段后保留的关注标记 */
+  attention?: boolean
 }
 
-export function BoardCard({ task, accountName, skuCode }: BoardCardProps) {
+export function BoardCard({ task, accountName, skuCode, stageNote, attention }: BoardCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
   const isWaiting = task.status === 'needs_you' || Boolean(task.blockedReason)
 
@@ -63,6 +67,18 @@ export function BoardCard({ task, accountName, skuCode }: BoardCardProps) {
       <h3 className="text-xs font-semibold text-foreground leading-snug line-clamp-2">
         {task.title}
       </h3>
+
+      {(attention || stageNote) && (
+        <p className="text-[10px] leading-snug flex items-start gap-1 text-fg-muted">
+          {attention && (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 mt-1"
+              aria-label="需要关注"
+            />
+          )}
+          {stageNote && <span className="min-w-0 truncate">{stageNote}</span>}
+        </p>
+      )}
 
       <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
         <span className={`px-1.5 py-0.5 rounded-md border ${roleMeta.className}`}>

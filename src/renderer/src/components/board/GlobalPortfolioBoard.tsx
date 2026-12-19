@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import type {
   AgentRole,
+  Asset,
   BotWorkflowState,
   ObjectiveVerdict,
   OkrOverview,
@@ -29,6 +30,8 @@ import {
   formatShortTime,
   sortBoardTasks
 } from '@renderer/components/board/board-columns'
+import { StageFocusBar } from '@renderer/components/board/StageFocusBar'
+import { buildStageBoardModel, type FocusCategory } from '@renderer/components/board/board-stages'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
@@ -79,6 +82,7 @@ interface MergedProjectSnapshot {
   tasks: Task[]
   accountNameById: Map<string, string>
   skuCodeById: Map<string, string>
+  assets: Asset[]
   okrOverview: OkrOverview | null
   botState: BotWorkflowState | null
   needsYouCount: number
@@ -240,6 +244,7 @@ export function GlobalPortfolioBoard() {
   const liveTasks = useAdeStore((s) => s.tasks)
   const liveAccounts = useAdeStore((s) => s.accounts)
   const liveSkus = useAdeStore((s) => s.skus)
+  const liveAssets = useAdeStore((s) => s.assets)
   const liveWorkbench = useAdeStore((s) => s.workbench)
   const selectProject = useAdeStore((s) => s.selectProject)
   const selectTask = useAdeStore((s) => s.selectTask)
@@ -253,10 +258,13 @@ export function GlobalPortfolioBoard() {
 
   const setMainView = useUiShellStore((s) => s.setMainView)
   const openCreateModal = useUiShellStore((s) => s.openCreateModal)
+  const boardStages = useUiShellStore((s) => s.boardStages)
+  const setBoardStages = useUiShellStore((s) => s.setBoardStages)
 
   const [filterProjectId, setFilterProjectId] = useState<string>('all')
   const [filterRole, setFilterRole] = useState<string>('all')
   const [showFailedCancelled, setShowFailedCancelled] = useState(false)
+  const [focusFilter, setFocusFilter] = useState<FocusCategory | null>(null)
 
   useEffect(() => {
     void useGlobalPortfolioStore.getState().refreshAll(projects)
@@ -280,6 +288,7 @@ export function GlobalPortfolioBoard() {
       const projectTasks = isSelected ? liveTasks : (cached?.tasks ?? [])
       const projectAccounts = isSelected ? liveAccounts : (cached?.accounts ?? [])
       const projectSkus = isSelected ? liveSkus : (cached?.skus ?? [])
+      const projectAssets = isSelected ? liveAssets : (cached?.assets ?? [])
 
       const okrOverview =
         isSelected && liveOkrProjectId === project.id
@@ -302,6 +311,7 @@ export function GlobalPortfolioBoard() {
         tasks: projectTasks,
         accountNameById: new Map(projectAccounts.map((a) => [a.id, a.name])),
         skuCodeById: new Map(projectSkus.map((s) => [s.id, s.code])),
+        assets: projectAssets,
         okrOverview,
         botState,
         needsYouCount
@@ -314,6 +324,7 @@ export function GlobalPortfolioBoard() {
     liveTasks,
     liveAccounts,
     liveSkus,
+    liveAssets,
     liveWorkbench,
     liveBotStatus,
     liveOkrOverview,
@@ -330,6 +341,8 @@ export function GlobalPortfolioBoard() {
     [snapshots]
   )
 
+  const allAssets = useMemo(() => snapshots.flatMap((s) => s.assets), [snapshots])
+
   const scopedTasks = useMemo(
     () =>
       allTasks.filter((task) => {
@@ -343,6 +356,29 @@ export function GlobalPortfolioBoard() {
       }),
     [allTasks, filterProjectId, filterRole]
   )
+
+  // 全局组合视图复用项目视图的阶段计算与计数规则（V1.5-01 §4.1）
+  const stageModel = useMemo(
+    () => (boardStages ? buildStageBoardModel(scopedTasks, allAssets) : null),
+    [boardStages, scopedTasks, allAssets]
+  )
+
+  const focusFilteredIds = useMemo(() => {
+    if (!stageModel || !focusFilter) return null
+    return new Set(
+      [...stageModel.projections.entries()]
+        .filter(([, projection]) => projection.focus.includes(focusFilter))
+        .map(([taskId]) => taskId)
+    )
+  }, [stageModel, focusFilter])
+
+  const stageColumns = useMemo(() => {
+    if (!stageModel) return []
+    return stageModel.columns.map(({ col, tasks: colTasks }) => ({
+      col,
+      tasks: focusFilteredIds ? colTasks.filter((t) => focusFilteredIds.has(t.id)) : colTasks
+    }))
+  }, [stageModel, focusFilteredIds])
 
   const visibleTasks = useMemo(
     () =>
@@ -377,7 +413,9 @@ export function GlobalPortfolioBoard() {
 
   const hiddenCount = showFailedCancelled
     ? 0
-    : scopedTasks.length - visibleTasks.length
+    : stageModel
+      ? stageModel.archived.length
+      : scopedTasks.length - visibleTasks.length
 
   const handleOpenProjectBoard = (projectId: string) => {
     void selectProject(projectId)
@@ -642,7 +680,7 @@ export function GlobalPortfolioBoard() {
               </h2>
               {hiddenCount > 0 && (
                 <span className="text-[11px] text-warning-fg">
-                  · 已隐藏 {hiddenCount} 项失败/已取消
+                  · 已隐藏 {hiddenCount} 项{stageModel ? '已归档' : '失败/已取消'}
                 </span>
               )}
             </div>
@@ -686,11 +724,40 @@ export function GlobalPortfolioBoard() {
                 />
                 <span>显示失败/已取消</span>
               </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover">
+                <input
+                  type="checkbox"
+                  checked={boardStages}
+                  onChange={(e) => {
+                    setBoardStages(e.target.checked)
+                    setFocusFilter(null)
+                  }}
+                  className="cursor-pointer"
+                />
+                <span>六阶段看板</span>
+              </label>
+
+              {stageModel && (
+                <StageFocusBar
+                  summary={stageModel.focus}
+                  active={focusFilter}
+                  onToggle={(category) =>
+                    setFocusFilter((current) => (current === category ? null : category))
+                  }
+                />
+              )}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 min-w-0">
-            {columns.map(({ col, tasks: colTasks }) => (
+          <div
+            className={
+              stageModel
+                ? 'grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-4 min-w-0'
+                : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 min-w-0'
+            }
+          >
+            {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
               <PortfolioColumn
                 key={col.id}
                 title={col.title}
@@ -704,7 +771,20 @@ export function GlobalPortfolioBoard() {
             ))}
           </div>
 
-          {showFailedCancelled && (
+          {showFailedCancelled && stageModel && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
+              <PortfolioColumn
+                title={`${TASK_STATUS_META.cancelled.label}（已归档）`}
+                dotClass={TASK_STATUS_META.cancelled.dotClass}
+                emptyText="当前筛选条件下无已归档任务"
+                count={stageModel.archived.length}
+              >
+                {renderCards(stageModel.archived)}
+              </PortfolioColumn>
+            </div>
+          )}
+
+          {showFailedCancelled && !stageModel && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
               <PortfolioColumn
                 title={TASK_STATUS_META.failed.label}

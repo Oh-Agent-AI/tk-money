@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { FolderKanban, MessageSquare } from 'lucide-react'
 import type { Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { TASK_STATUS_META } from '@renderer/components/task-card/meta'
 import {
   BOARD_COLUMNS,
@@ -11,6 +12,8 @@ import {
 } from './board-columns'
 import { BoardCard } from './BoardCard'
 import { BoardColumnShell } from './BoardColumnShell'
+import { StageFocusBar } from './StageFocusBar'
+import { buildStageBoardModel, type FocusCategory } from './board-stages'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -18,11 +21,15 @@ export function BoardView() {
   const tasks = useAdeStore((s) => s.tasks)
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)
+  const assets = useAdeStore((s) => s.assets)
   const setCenterView = useAdeStore((s) => s.setCenterView)
+  const boardStages = useUiShellStore((s) => s.boardStages)
+  const setBoardStages = useUiShellStore((s) => s.setBoardStages)
 
   const [filterAccountId, setFilterAccountId] = useState('all')
   const [filterAssignee, setFilterAssignee] = useState('all')
   const [showFailedCancelled, setShowFailedCancelled] = useState(false)
+  const [focusFilter, setFocusFilter] = useState<FocusCategory | null>(null)
 
   const assignees = useMemo(() => collectAssignees(tasks), [tasks])
   const accountNameById = useMemo(
@@ -36,6 +43,29 @@ export function BoardView() {
       tasks.filter((t) => matchesBoardFilters(t, filterAccountId, filterAssignee)),
     [tasks, filterAccountId, filterAssignee]
   )
+
+  // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
+  const stageModel = useMemo(
+    () => (boardStages ? buildStageBoardModel(scopedTasks, assets) : null),
+    [boardStages, scopedTasks, assets]
+  )
+
+  const focusFilteredIds = useMemo(() => {
+    if (!stageModel || !focusFilter) return null
+    return new Set(
+      [...stageModel.projections.entries()]
+        .filter(([, projection]) => projection.focus.includes(focusFilter))
+        .map(([taskId]) => taskId)
+    )
+  }, [stageModel, focusFilter])
+
+  const stageColumns = useMemo(() => {
+    if (!stageModel) return []
+    return stageModel.columns.map(({ col, tasks: colTasks }) => ({
+      col,
+      tasks: focusFilteredIds ? colTasks.filter((t) => focusFilteredIds.has(t.id)) : colTasks
+    }))
+  }, [stageModel, focusFilteredIds])
 
   // 失败与已取消默认隐藏，开启后才展示，且不混入四列统计
   const visibleTasks = useMemo(
@@ -67,22 +97,31 @@ export function BoardView() {
   )
 
   const renderCards = (list: Task[]) =>
-    list.map((task) => (
-      <BoardCard
-        key={task.id}
-        task={task}
-        accountName={
-          task.accountTrackId
-            ? accountNameById.get(task.accountTrackId) ?? null
-            : null
-        }
-        skuCode={task.skuId ? skuCodeById.get(task.skuId) ?? null : null}
-      />
-    ))
+    list.map((task) => {
+      const projection = stageModel?.projections.get(task.id)
+      return (
+        <BoardCard
+          key={task.id}
+          task={task}
+          accountName={
+            task.accountTrackId
+              ? accountNameById.get(task.accountTrackId) ?? null
+              : null
+          }
+          skuCode={task.skuId ? skuCodeById.get(task.skuId) ?? null : null}
+          stageNote={projection?.note ?? null}
+          attention={projection?.attention ?? false}
+        />
+      )
+    })
 
   // 隐藏了多少要说出来，否则一个计划被跳过后看板会显得“什么都没发生”
-  const hiddenCount = showFailedCancelled ? 0 : scopedTasks.length - visibleTasks.length
-  const summary = columns
+  const hiddenCount = showFailedCancelled
+    ? 0
+    : stageModel
+      ? stageModel.archived.length
+      : scopedTasks.length - visibleTasks.length
+  const summary = (stageModel ? stageColumns : columns)
     .map(({ col, tasks: colTasks }) => `${col.title} ${colTasks.length}`)
     .join(' · ')
 
@@ -94,7 +133,7 @@ export function BoardView() {
           {hiddenCount > 0 && (
             <span className="text-warning-fg">
               {' '}
-              · 已隐藏 {hiddenCount} 项失败/已取消（勾选下方选项查看）
+              · 已隐藏 {hiddenCount} 项{stageModel ? '已归档' : '失败/已取消'}（勾选下方选项查看）
             </span>
           )}
         </p>
@@ -139,6 +178,29 @@ export function BoardView() {
           />
           <span>显示失败与已取消</span>
         </label>
+
+        <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover transition-colors">
+          <input
+            type="checkbox"
+            checked={boardStages}
+            onChange={(e) => {
+              setBoardStages(e.target.checked)
+              setFocusFilter(null)
+            }}
+            className="accent-primary cursor-pointer"
+          />
+          <span>六阶段看板</span>
+        </label>
+
+        {stageModel && (
+          <StageFocusBar
+            summary={stageModel.focus}
+            active={focusFilter}
+            onToggle={(category) =>
+              setFocusFilter((current) => (current === category ? null : category))
+            }
+          />
+        )}
       </div>
 
       <div className="flex-1 min-h-0 overflow-auto p-5">
@@ -161,8 +223,14 @@ export function BoardView() {
           </div>
         ) : (
           <div className="flex flex-col gap-5 min-h-full">
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              {columns.map(({ col, tasks: colTasks }) => (
+            <div
+              className={
+                stageModel
+                  ? 'grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-4'
+                  : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4'
+              }
+            >
+              {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
                 <BoardColumnShell
                   key={col.id}
                   title={col.title}
@@ -177,7 +245,21 @@ export function BoardView() {
               ))}
             </div>
 
-            {showFailedCancelled && (
+            {showFailedCancelled && stageModel && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <BoardColumnShell
+                  title={`${TASK_STATUS_META.cancelled.label}（已归档）`}
+                  dotClass={TASK_STATUS_META.cancelled.dotClass}
+                  headerAccent="border-border"
+                  emptyText="当前筛选条件下无已归档任务"
+                  tasks={stageModel.archived}
+                >
+                  {renderCards(stageModel.archived)}
+                </BoardColumnShell>
+              </div>
+            )}
+
+            {showFailedCancelled && !stageModel && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <BoardColumnShell
                   title={TASK_STATUS_META.failed.label}

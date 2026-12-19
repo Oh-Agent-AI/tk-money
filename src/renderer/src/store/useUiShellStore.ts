@@ -33,6 +33,8 @@ interface PersistedShellPrefs {
   leftSidebarOpen: boolean
   leftSidebarWidth: number
   rightPanelWidth: number
+  /** 六阶段看板投影（V1.5-01）：默认关闭，关闭后回退四列 */
+  boardStages: boolean
 }
 
 export function clampLeftSidebarWidth(width: number): number {
@@ -57,7 +59,8 @@ function readPersistedPrefs(): PersistedShellPrefs {
     theme: 'dark',
     leftSidebarOpen: true,
     leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
-    rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH
+    rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH,
+    boardStages: false
   }
   if (typeof window === 'undefined' || !window.localStorage) {
     return defaults
@@ -77,7 +80,8 @@ function readPersistedPrefs(): PersistedShellPrefs {
       rightPanelWidth:
         typeof parsed.rightPanelWidth === 'number'
           ? clampRightPanelWidth(parsed.rightPanelWidth)
-          : RIGHT_PANEL_DEFAULT_WIDTH
+          : RIGHT_PANEL_DEFAULT_WIDTH,
+      boardStages: parsed.boardStages === true
     }
   } catch {
     return defaults
@@ -110,6 +114,7 @@ export interface UiShellState {
   shellMenuOpen: boolean
   assetLibraryProjectFilter: string
   projectBoardTab: ProjectBoardTab
+  boardStages: boolean
 
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
@@ -133,6 +138,7 @@ export interface UiShellState {
   setAgentMenuOpen: (open: boolean) => void
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
+  setBoardStages: (enabled: boolean) => void
   resetForTests: () => void
 }
 
@@ -146,7 +152,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       theme: overrides?.theme ?? s.theme,
       leftSidebarOpen: overrides?.leftSidebarOpen ?? s.leftSidebarOpen,
       leftSidebarWidth: overrides?.leftSidebarWidth ?? s.leftSidebarWidth,
-      rightPanelWidth: overrides?.rightPanelWidth ?? s.rightPanelWidth
+      rightPanelWidth: overrides?.rightPanelWidth ?? s.rightPanelWidth,
+      boardStages: overrides?.boardStages ?? s.boardStages
     })
   }
 
@@ -166,6 +173,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
     projectBoardTab: 'board',
+    boardStages: initialPrefs.boardStages,
 
     setTheme: (theme) => {
       applyDocumentTheme(theme)
@@ -267,6 +275,11 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     setAssetLibraryProjectFilter: (projectIdOrAll) =>
       set({ assetLibraryProjectFilter: projectIdOrAll }),
 
+    setBoardStages: (enabled) => {
+      set({ boardStages: enabled })
+      persistCurrent({ boardStages: enabled })
+    },
+
     resetForTests: () => {
       applyDocumentTheme('dark')
       set({
@@ -284,7 +297,8 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         agentMenuOpen: false,
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
-        projectBoardTab: 'board'
+        projectBoardTab: 'board',
+        boardStages: false
       })
     }
   }
