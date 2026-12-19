@@ -216,7 +216,14 @@ describe('AT33 · agent 委派与进程重启', () => {
     expect(fixture.mock.requests).toHaveLength(1)
   })
 
-  it('新的协调器实例用相同的（项目、请求）重新启动：运行标识不变，回执直接读取，不重复付费或委派', async () => {
+  // 05B 起这条用例证明的范围收窄了，如实写明：
+  //   证明的是——重建的协调器实例不会把同一（项目、请求）再启动成第二份图，不重复付费或委派；
+  //   以及仍持有图线程的实例重试时，已付费的委派与合成从回执直接读取。
+  //   不再证明——「新实例接手后从回执续跑」。05B 之前这条路径存在；现在没有租约心跳，
+  //   新实例分不清「别的实例在推进」和「原实例已经没了」，所以一律不推进。也就是说，
+  //   真实的进程崩溃之后运行会停在库里的投影上。新实例续跑要等检查点与回执落库、
+  //   租约接管那一轮（AT08）回来，把这条用例改回「新实例续跑、不重复付费」。
+  it('进程重建后用相同的（项目、请求）再启动：返回库里的原运行，不推进第二份图；原实例重试时回执直接读取', async () => {
     const first = createRunFixture()
     const { assoc, confirmed } = startConfirmedRun(first, videoKitAt(), [videoItems()[0]], 'at33-restart', {
       candidateDigest: videoCandidateDigest,
@@ -228,11 +235,12 @@ describe('AT33 · agent 委派与进程重启', () => {
     const delegations = first.mock.requests.length
     expect(first.videoMocks.composeCalls()).toEqual({ A: 1 })
 
-    // 进程重启：协调器的内存状态全部丢失，只有宿主账本（回执存储）与产物库留存
+    // 协调器实例重建：它的内存全部丢失，宿主数据库（运行关联）与账本（回执存储）仍在
     const restarted = new WorkflowRunCoordinator({
       registry: first.registry,
       grant: first.grant,
       port: first.mock.port,
+      store: first.store,
       artifacts: first.artifacts,
       receiptStore: first.receiptStore
     })
@@ -247,24 +255,33 @@ describe('AT33 · agent 委派与进程重启', () => {
       goal: RUN_DEFAULTS.goal,
       candidateDigest: videoCandidateDigest
     })
-    // 运行标识由（项目、Kit、请求、父运行）决定：重启后不变，嵌在 operationKey 里的运行部分才稳定
+    // 运行标识由（项目、Kit、请求、父运行）决定：重建后不变，嵌在 operationKey 里的运行部分才稳定。
+    // 05B 起同一（项目、请求）的裁决在数据库：库里已有同一内容的运行 → 返回原运行，不推进第二份图
     expect(again.runId).toBe(assoc.runId)
-    expect(again.status).toBe('started')
-    await restarted.waitUntilQuiescent(again.runId)
-    const waiting = restarted.itemState(again.runId, 'A')
-    // 新线程里没有旧的审批决定，停在审批；生成委派从回执读取，没有第二次
-    expect(waiting.state).toBe('waiting_review')
+    expect(again.status).toBe('deduplicated')
     expect(first.mock.requests).toHaveLength(delegations)
+    expect(first.videoMocks.composeCalls()).toEqual({ A: 1 })
+    // 新实例读不到图线程，但读得到库里的条目投影：崩溃现场（条目失败）与实例 1 一致；
+    // 账本对它是不可见的：未决调用是 null，不是「没有」
+    const crashed = restarted.itemState(again.runId, 'A')
+    expect(crashed.state).toBe('failed')
+    expect(crashed.unresolvedCalls).toBeNull()
+    // 新实例不能续跑这个运行（见本用例开头的说明）：这正是这一轮没收回来的那部分 AT33
+    expect(() => restarted.retryItem(again.runId, 'A')).toThrow(/不在本实例内存里/)
 
-    restarted.submitDecision(again.runId, 'A', videoApprove(waiting.outputs?.verdicts as video.QcReport))
-    await restarted.waitUntilQuiescent(again.runId)
-    const done = restarted.itemState(again.runId, 'A')
+    // 续跑只能由仍持有图线程的实例执行：已付费的委派与合成从回执直接读取，不再发生
+    first.coordinator.retryItem(assoc.runId, 'A')
+    await first.coordinator.waitUntilQuiescent(assoc.runId)
+    const done = first.coordinator.itemState(assoc.runId, 'A')
     expect(done.state).toBe('completed')
-    // 合成同样从回执读取：整个生命周期里委派与合成都只发生过一次
+    // 整个生命周期里委派与合成都只发生过一次
     expect(first.mock.requests).toHaveLength(delegations)
     expect(first.videoMocks.composeCalls()).toEqual({ A: 1 })
     const render = done.outputs?.video as video.VideoRender
     const artifact = done.artifactRefs?.find((ref) => ref.schema === 'video.render.v1')
     expect(artifact?.sha256).toBe(digestOf(render))
+    // 库里的投影跟着更新：重建的实例读到的终态与推进中的实例一致
+    expect(restarted.itemState(again.runId, 'A').state).toBe('completed')
+    expect(restarted.status(again.runId).batchStatus).toBe('succeeded')
   })
 })

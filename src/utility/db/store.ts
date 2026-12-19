@@ -219,6 +219,21 @@ import {
   type ProductionReservationWindow,
   type ReleaseReservationOptions
 } from './actual-costs'
+import {
+  getWorkflowItem,
+  getWorkflowRun,
+  getWorkflowRunByRequest,
+  listWorkflowItems,
+  listWorkflowRuns,
+  recordWorkflowCancelIntent,
+  registerWorkflowRun,
+  updateWorkflowItemState,
+  type RegisterWorkflowRunInput,
+  type RegisterWorkflowRunResult,
+  type WorkflowItemRow,
+  type WorkflowItemState,
+  type WorkflowRunRow
+} from './workflow-runs'
 
 export { computeCopyHash } from './store-shared'
 export type {
@@ -244,6 +259,13 @@ export type {
 } from './okr'
 export type { CreateKrEvaluationInput, CreateRetrospectiveInput } from './okr-reviews'
 export type { InsertMetricSnapshotInput, MetricSnapshotFilter } from './metrics'
+export type {
+  RegisterWorkflowRunInput,
+  RegisterWorkflowRunResult,
+  WorkflowItemRow,
+  WorkflowItemState,
+  WorkflowRunRow
+} from './workflow-runs'
 
 export class AdeStore {
   readonly db: DatabaseSync
@@ -895,5 +917,39 @@ export class AdeStore {
 
   listMetricSnapshots(filter: MetricSnapshotFilter): MetricSnapshot[] {
     return listMetricSnapshots(this, filter)
+  }
+
+  // ==================== Workflow 运行关联 ====================
+
+  registerWorkflowRun(input: RegisterWorkflowRunInput): RegisterWorkflowRunResult {
+    return registerWorkflowRun(this, input)
+  }
+
+  getWorkflowRun(runId: string): WorkflowRunRow | null {
+    return getWorkflowRun(this, runId)
+  }
+
+  getWorkflowRunByRequest(projectId: string, requestId: string): WorkflowRunRow | null {
+    return getWorkflowRunByRequest(this, projectId, requestId)
+  }
+
+  listWorkflowRuns(filter: { projectId?: string; taskId?: string } = {}): WorkflowRunRow[] {
+    return listWorkflowRuns(this, filter)
+  }
+
+  getWorkflowItem(runId: string, itemId: string): WorkflowItemRow | null {
+    return getWorkflowItem(this, runId, itemId)
+  }
+
+  listWorkflowItems(runId: string): WorkflowItemRow[] {
+    return listWorkflowItems(this, runId)
+  }
+
+  recordWorkflowCancelIntent(runId: string): boolean {
+    return recordWorkflowCancelIntent(this, runId)
+  }
+
+  updateWorkflowItemState(runId: string, itemId: string, state: WorkflowItemState): boolean {
+    return updateWorkflowItemState(this, runId, itemId, state)
   }
 }

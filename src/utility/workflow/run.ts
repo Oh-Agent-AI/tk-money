@@ -15,13 +15,38 @@
  * 对账等待期间被取消的运行也不会因「对账确认未执行」而重发；未对账前不能派生修订另起一笔
  * （Workflow Kit V0.1 §5「停止与对账」）。
  *
- * 本文件是独立实验层：不接生产调度，不改任务执行器；检查点用内存实现。
+ * 运行关联自 05B 起落宿主数据库（workflow_runs / workflow_items）：同一（项目、requestId）
+ * 的唯一性、requestId 与请求内容的绑定、取消先落库，在两个实例乃至两个进程之间同样成立；
+ * 运行与条目状态是写在库里的查询投影。取消意图可能由别的实例落库，没有信号可发：
+ * 推进中的实例在每次派工、停靠、决定、重试和读状态之前读库同步，取消之后不再派发。
+ * 一个运行只由登记它的实例推进，别的实例的推进类操作一律拒绝；库里已有、不在本实例内存里的
+ * 运行只返回投影——投影读不到回执账本与图线程，相应的字段是「未知」而不是「没有」。
+ * 租约这一轮只登记不围栏。检查点与回执仍用内存实现，崩溃后恢复属下一轮：
+ * 推进中的实例崩溃后，运行停在库里的投影上，在新实例里不能续跑。
+ * 本文件是独立实验层：不接生产调度，不改任务执行器。
  */
 import { Command, MemorySaver, interrupt } from '@langchain/langgraph'
 import type { ArtifactRef, ExecutorDescriptor, KitIssue, WorkflowKit } from '../../shared/workflow/kit-contract'
 import { KitValidationError } from '../../shared/workflow/kit-contract'
 import type { ExecutorLookup } from '../../shared/workflow/executor-registry'
 import { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
+import type { AdeStore } from '../db/store'
+import {
+  cancelWorkflowReviewItems,
+  getWorkflowRun,
+  getWorkflowRunByRequest,
+  listWorkflowItems,
+  recordWorkflowCancelIntent,
+  registerWorkflowRun,
+  updateWorkflowItemState,
+  workflowBatchStatus,
+  workflowCancelRequested,
+  workflowThreadId,
+  type WorkflowBatchStatus,
+  type WorkflowItemState,
+  type WorkflowRunRow
+} from '../db/workflow-runs'
+import { newId } from '../db/store-shared'
 import type { CompiledPlan, CompiledStep, ExecutorCatalog } from './compile'
 import { compileKit } from './compile'
 import { canonicalJson, digestOf } from './canonical'
@@ -111,6 +136,37 @@ export class RequestConflictError extends Error {
   }
 }
 
+/** requestId 的长度上限：它是项目内请求幂等的业务键，会原样落在运行行上。 */
+const MAX_REQUEST_ID_LENGTH = 200
+
+/**
+ * requestId 不能作为运行关联的键：空串、纯空白或超长。空键会让「同一个空请求」把互不相干的
+ * 两次启动判成重复或冲突，超长的键会原样落库并进入请求摘要。
+ */
+export class InvalidRequestIdError extends Error {
+  readonly code = 'INVALID_REQUEST_ID' as const
+  constructor(
+    readonly requestId: string,
+    readonly reason: 'empty' | 'too_long'
+  ) {
+    super(
+      reason === 'empty'
+        ? 'requestId 不能为空或纯空白：它是项目内请求幂等的业务键'
+        : `requestId 长度 ${requestId.length} 超过上限 ${MAX_REQUEST_ID_LENGTH}`
+    )
+    this.name = 'InvalidRequestIdError'
+  }
+}
+
+function assertRequestId(requestId: string): void {
+  if (typeof requestId !== 'string' || requestId.trim().length === 0) {
+    throw new InvalidRequestIdError(String(requestId), 'empty')
+  }
+  if (requestId.length > MAX_REQUEST_ID_LENGTH) {
+    throw new InvalidRequestIdError(requestId, 'too_long')
+  }
+}
+
 export interface StartRunOptions {
   readonly projectId: string
   readonly requestId: string
@@ -121,6 +177,11 @@ export interface StartRunOptions {
   readonly modelConfig?: unknown
   readonly budget?: unknown
   readonly goal?: string
+  /**
+   * 承载本次运行的已审批 Task。给了就必须是本项目真实存在的 Task，写入运行关联并用于
+   * agent 委派请求；不给时沿用占位标识（下一轮由入口传真实 Task）。
+   */
+  readonly taskId?: string
   readonly parent?: { readonly runId: string; readonly revision: number }
   /** 候选摘要函数：领域决定绑定的摘要来源；缺省用规范化内容摘要。 */
   readonly candidateDigest?: (value: unknown) => string
@@ -133,7 +194,10 @@ export interface RunAssociation {
   readonly runId: string
   readonly revision: number
   readonly parentRunId?: string
-  /** 承载本次运行的 Task 占位标识；05 接通 ADE 时映射为真实任务。 */
+  /**
+   * 承载本次运行的 Task：启动时给了 taskId 就是那个真实 Task，否则是项目内的占位标识
+   * （宿主入口接入后由入口传真实 Task）。
+   */
   readonly taskId: string
   readonly planHash: string
   readonly items: ReadonlyArray<{ readonly itemId: string; readonly threadId: string }>
@@ -165,7 +229,8 @@ export type DecisionOutcome =
       readonly message: string
     }
 
-export type ItemRunState = 'running' | 'waiting_review' | 'needs_review' | 'completed' | 'failed' | 'cancelled'
+/** 条目状态投影的词汇与数据库投影（workflow_items.state）保持同一套。 */
+export type ItemRunState = WorkflowItemState
 
 /**
  * 批次覆盖（WK04）：冻结清单里的每个条目都要有归属状态。签收整批之前核对它，
@@ -194,9 +259,12 @@ export interface RunItemStatus {
   /**
    * 结果未明的调用（只有意图没有回执的 operationKey）。宿主据此保留费用风险占用：
    * 这些键在对账出结果之前不会自行消失，重启、超时或跨日都不解除。
+   * null 表示这份状态看不到回执账本（库里的投影）：是未知，不是没有——
+   * 宿主不能拿 null 当作「没有未决调用」去释放费用风险占用。
    */
-  readonly unresolvedCalls: readonly string[]
-  readonly drives: number
+  readonly unresolvedCalls: readonly string[] | null
+  /** 条目线程被推进的次数；null 的含义同 unresolvedCalls——投影里读不到。 */
+  readonly drives: number | null
 }
 
 export interface RunStatus {
@@ -209,6 +277,17 @@ export interface RunStatus {
   readonly cancelled: boolean
   readonly items: readonly RunItemStatus[]
   readonly coverage: RunCoverage
+  /**
+   * 这份状态是谁算的。memory：本实例正在推进这个运行，条目的输出、待审内容、未决调用
+   * 都是实时的；stored：库里已有、但不在本实例内存里的运行，只有条目状态可信，
+   * 输出 / 待审内容 / 产物 / 回执引用缺省，未决调用与推进次数是 null。
+   */
+  readonly source: 'memory' | 'stored'
+  /**
+   * 批次汇总（05 规格 §7.1）：读状态时按条目投影现算，不落库；
+   * 别的实例从数据库读到的批次状态与推进中的实例一致。
+   */
+  readonly batchStatus: WorkflowBatchStatus
 }
 
 interface Deferred {
@@ -266,6 +345,11 @@ export interface CoordinatorOptions {
   readonly registry: WorkflowExecutorRegistry
   readonly grant: AuthorityGrant
   readonly port: AdeExecutionPort
+  /**
+   * 运行关联的宿主数据库：运行与条目登记、取消意图、状态投影都写在这里，
+   * 同一（项目、requestId）的唯一性由库里的唯一约束裁决。必填，不做「没传就退回纯内存」的静默降级。
+   */
+  readonly store: AdeStore
   /** 跨「进程重启」共享线程状态时，由调用方传入同一个检查点器。 */
   readonly checkpointer?: MemorySaver
   readonly receiptStore?: ReceiptStore
@@ -288,6 +372,8 @@ export class WorkflowRunCoordinator {
   private readonly receiptStore: ReceiptStore
   private readonly checkpointer: MemorySaver
   private readonly artifacts?: ProjectArtifactStore
+  /** 本实例标识：写在 workflow_runs.lease_owner 里，标记哪个实例在推进这个运行。 */
+  private readonly instanceId = newId('coord')
 
   constructor(private readonly options: CoordinatorOptions) {
     this.receiptStore = options.receiptStore ?? new ReceiptStore()
@@ -298,8 +384,14 @@ export class WorkflowRunCoordinator {
   /**
    * 按（项目、requestId）去重，且 requestId 绑定请求内容（WK05）：内容相同的重复请求返回原运行，
    * 不再启动第二份图；内容不同却复用同一 requestId 是冲突，不把旧运行交回去。
+   * 裁决在数据库（05 规格 §7.2「任务关联」的项目内请求幂等）：先查本实例内存（同一实例的快速路径），
+   * 再查库——重启之后、另一个实例乃至另一个进程启动的运行都在库里；
+   * 插入撞唯一约束（两方同时竞争）时同样按库里已有那行的请求摘要裁决。
+   * 库里已有、但不在本实例内存里的运行只返回关联（deduplicated），不推进：恢复属下一轮。
    */
   startRun(options: StartRunOptions): RunAssociation {
+    // requestId 是项目内请求幂等的业务键：空键与超长键在任何登记之前就被拒绝
+    assertRequestId(options.requestId)
     // 清单先过闸：空标识与重复标识的清单在试算、启动两个入口都被拒绝，不留下任何运行
     assertValidItems(options.items)
     // 授权按项目发放：别的项目的授权清单不能用于本次运行
@@ -307,6 +399,18 @@ export class WorkflowRunCoordinator {
       throw new Error(
         `授权清单属于项目 ${this.options.grant.projectId}，不能用于项目 ${options.projectId} 的运行`
       )
+    }
+    // taskId 必须是本项目真实存在的 Task；校验先于一切登记，被拒时库里不留任何运行行
+    let taskId: string | null = null
+    if (options.taskId !== undefined) {
+      const task = this.options.store.getTask(options.taskId)
+      if (!task) throw new Error(`Task ${options.taskId} 不存在，不能挂载项目 ${options.projectId} 的运行`)
+      if (task.projectId !== options.projectId) {
+        throw new Error(
+          `Task ${options.taskId} 属于项目 ${task.projectId}，不能挂载项目 ${options.projectId} 的运行`
+        )
+      }
+      taskId = task.id
     }
     const requestDigest = runRequestDigest({
       kit: options.kit,
@@ -327,9 +431,17 @@ export class WorkflowRunCoordinator {
         return this.association(run, 'deduplicated')
       }
     }
+    const existingRow = getWorkflowRunByRequest(this.options.store, options.projectId, options.requestId)
+    if (existingRow) {
+      if (existingRow.requestDigest !== requestDigest) {
+        throw new RequestConflictError(options.requestId, existingRow.id, existingRow.requestDigest, requestDigest)
+      }
+      // 库里已有的运行不在本实例内存里：只返回关联（投影），不推进；恢复属下一轮
+      return this.associationFromRow(existingRow, 'deduplicated')
+    }
     if (options.parent) {
       // 父运行里还有结果未明的调用时，不允许用新修订绕过对账另起一笔
-      const parent = this.requireRun(options.parent.runId)
+      const parent = this.requireLocalRun(options.parent.runId)
       const unresolved = this.unresolvedCalls(parent)
       if (unresolved.length > 0) throw new UnresolvedCallsError(parent.runId, unresolved)
     }
@@ -355,7 +467,7 @@ export class WorkflowRunCoordinator {
       projectId: options.projectId,
       requestId: options.requestId,
       requestDigest,
-      taskId: `${options.projectId}:task:${options.requestId}`,
+      taskId: taskId ?? `${options.projectId}:task:${options.requestId}`,
       kit,
       plan: outcome.plan,
       confirmed: options.confirmed,
@@ -371,6 +483,37 @@ export class WorkflowRunCoordinator {
       cancelled: false,
       itemStates: this.indexItems(items, runId)
     }
+    // 登记走数据库（运行行、租约认领与全部条目行在一个事务里）；真有并发竞争时由唯一约束裁决
+    const registered = registerWorkflowRun(this.options.store, {
+      id: runId,
+      projectId: options.projectId,
+      taskId,
+      parentRunId: options.parent?.runId ?? null,
+      requestId: options.requestId,
+      requestDigest,
+      kitId: kit.id,
+      kitVersion: kit.version,
+      planHash: options.confirmed.planHash,
+      revision: run.revision,
+      leaseOwner: this.instanceId,
+      kit,
+      items,
+      modelConfig,
+      budget,
+      confirmed: options.confirmed,
+      goal
+    })
+    if (!registered.ok) {
+      if (registered.existing.requestDigest !== requestDigest) {
+        throw new RequestConflictError(
+          options.requestId,
+          registered.existing.id,
+          registered.existing.requestDigest,
+          requestDigest
+        )
+      }
+      return this.associationFromRow(registered.existing, 'deduplicated')
+    }
     this.runs.set(runId, run)
     this.runsByRequest.set(dedupeKey, runId)
     // 长图登记后立即返回关联；线程在后台推进，宿主调度槽不被占住
@@ -385,7 +528,7 @@ export class WorkflowRunCoordinator {
 
   /** 修订：沿用已验证的快照派生新修订号；模板、依赖、输入、预算任一变化都会在启动核对时被拒绝。 */
   deriveRun(runId: string, requestId: string): RunAssociation {
-    const parent = this.requireRun(runId)
+    const parent = this.requireLocalRun(runId)
     return this.startRun({
       projectId: parent.projectId,
       requestId,
@@ -407,9 +550,11 @@ export class WorkflowRunCoordinator {
    * 决定绑定当前候选摘要与修订号；旧候选的决定被拒绝，不重放。
    */
   submitDecision(runId: string, itemId: string, submission: DecisionSubmission): DecisionOutcome {
-    const run = this.requireRun(runId)
+    const run = this.requireLocalRun(runId)
     const item = run.itemStates.get(itemId)
     if (!item) throw new Error(`运行 ${runId} 中没有条目 ${itemId}`)
+    // 取消意图可能是别的实例落库的：先读库同步，再判断这个运行还接不接受决定
+    this.syncCancelIntent(run)
     if (run.cancelled) {
       return {
         status: 'rejected',
@@ -453,6 +598,7 @@ export class WorkflowRunCoordinator {
     this.appliedActionsByItem.set(itemKey, appliedActions)
     item.pendingReview = undefined
     item.state = 'running'
+    this.projectItemState(run, item)
     item.idle = deferred()
     const envelope: DecisionEnvelope = {
       digest: submission.digest,
@@ -464,27 +610,68 @@ export class WorkflowRunCoordinator {
   }
 
   /**
-   * 取消：先停止新的派工。停在审批的条目直接结束；在途的条目在下一个步骤被拒后停下，
-   * 已经开始的调用照常写回执。只有意图没有回执的调用保持待对账（status().unresolvedCalls），
-   * 宿主据此保留费用风险占用；这里不做任何重派。
+   * 取消：先把取消意图落库，再把它落到库里的条目投影上，最后才动内存（05 规格 §7.1
+   * 「取消先持久化取消意图，再发中断信号」）。落库失败就不动内存，不假装取消。
+   * 停在审批的条目直接结束；在途的条目在下一个步骤被拒后停下，已经开始的调用照常写回执。
+   * 只有意图没有回执的调用保持待对账（status().unresolvedCalls），宿主据此保留费用风险占用；
+   * 这里不做任何重派。还有条目在途时批次是 cancelling，不是 cancelled。
+   * 运行不在本实例内存里时同样落意图、落投影，返回库里的投影；推进它的实例会在下一次
+   * 派工、停靠或读状态时读到意图并停下。
    */
   cancelRun(runId: string): RunStatus {
-    const run = this.requireRun(runId)
-    if (!run.cancelled) {
-      run.cancelled = true
-      for (const item of run.itemStates.values()) {
-        if (item.state === 'waiting_review') {
-          item.state = 'cancelled'
-          item.pendingReview = undefined
-        }
-      }
-    }
+    const run = this.runs.get(runId)
+    if (!run) return this.cancelRunFromRecord(runId)
+    this.persistCancel(runId)
+    this.applyCancelIntent(run)
     return this.status(runId)
+  }
+
+  /** 库里已有、但不在本实例内存里的运行：落取消意图与投影（幂等）后返回库里的投影状态。 */
+  private cancelRunFromRecord(runId: string): RunStatus {
+    this.requireStoredRun(runId)
+    this.persistCancel(runId)
+    return this.statusFromRecord(this.requireStoredRun(runId))
+  }
+
+  /**
+   * 取消意图先落库，再把「停在审批的条目直接结束」落到投影上；两步都在动任何内存之前。
+   * 投影那一步是条件更新，重复调用无副作用。
+   */
+  private persistCancel(runId: string): void {
+    recordWorkflowCancelIntent(this.options.store, runId)
+    cancelWorkflowReviewItems(this.options.store, runId)
+  }
+
+  /**
+   * 把取消作用到内存：置标志；停在审批的条目直接结束，不再展示待审内容。
+   * 在途的条目不动——它们的调用照常写回执，在下一个步骤被拒后停下。
+   * 先改完内存再逐个写投影：写投影半途失败时内存里的状态仍然是自洽的。
+   */
+  private applyCancelIntent(run: RunRecord): void {
+    if (run.cancelled) return
+    run.cancelled = true
+    const parked = [...run.itemStates.values()].filter((item) => item.state === 'waiting_review')
+    for (const item of parked) {
+      item.state = 'cancelled'
+      item.pendingReview = undefined
+    }
+    for (const item of parked) this.projectItemState(run, item)
+  }
+
+  /**
+   * 别的实例落的取消意图没有信号可发给本实例：读库同步。
+   * 每次派工前、图停靠后、接受决定或重试前、读状态前各查一次——一次主键查询。
+   */
+  private syncCancelIntent(run: RunRecord): void {
+    if (run.cancelled) return
+    if (workflowCancelRequested(this.options.store, run.runId)) this.applyCancelIntent(run)
   }
 
   /** 失败条目的恢复：重建图实例（等价于重启后从代码重建），同一检查点线程从上个落点继续。 */
   retryItem(runId: string, itemId: string): void {
-    const run = this.requireRun(runId)
+    const run = this.requireLocalRun(runId)
+    // 取消意图可能是别的实例落库的：已取消的运行不重派
+    this.syncCancelIntent(run)
     if (run.cancelled) {
       throw new Error(`运行 ${runId} 已取消，不会重派条目 ${itemId}；需要继续请在对账后派生新的修订`)
     }
@@ -494,17 +681,45 @@ export class WorkflowRunCoordinator {
     item.idle = deferred()
     item.state = 'running'
     item.error = undefined
+    this.projectItemState(run, item)
     void this.drive(run, item, {})
   }
 
   /** 等到所有条目线程不再推进（等待决定、待处理、完成或失败），供宿主安排后续派工。 */
   async waitUntilQuiescent(runId: string): Promise<void> {
-    const run = this.requireRun(runId)
+    const run = this.requireLocalRun(runId)
     await Promise.all([...run.itemStates.values()].map((item) => item.idle.promise))
   }
 
+  /**
+   * 运行状态：本实例内存里的运行返回实时状态（先读库同步取消意图，别处落的取消立刻可见）；
+   * 库里已有、但不在本实例内存里的运行返回基于投影的状态（条目状态取库里存的，见 statusFromRecord）。
+   */
   status(runId: string): RunStatus {
-    const run = this.requireRun(runId)
+    const run = this.runs.get(runId)
+    if (run) return this.statusOfMemoryRun(run)
+    return this.statusFromRecord(this.requireStoredRun(runId))
+  }
+
+  private statusOfMemoryRun(run: RunRecord): RunStatus {
+    this.syncCancelIntent(run)
+    const items = run.items.map(({ itemId }) => {
+      const item = run.itemStates.get(itemId)
+      if (!item) throw new Error(`运行 ${run.runId} 缺少条目状态：${itemId}`)
+      return {
+        itemId,
+        threadId: item.threadId,
+        state: item.state,
+        pendingReview: item.pendingReview,
+        outputs: item.outputs,
+        gaps: item.gaps,
+        error: item.error,
+        receiptRefs: item.receiptRefs,
+        artifactRefs: item.artifactRefs,
+        unresolvedCalls: this.unresolvedCalls(run, itemId),
+        drives: item.drives
+      }
+    })
     return {
       runId: run.runId,
       projectId: run.projectId,
@@ -513,29 +728,58 @@ export class WorkflowRunCoordinator {
       revision: run.revision,
       parentRunId: run.parentRunId,
       cancelled: run.cancelled,
-      items: run.items.map(({ itemId }) => {
-        const item = run.itemStates.get(itemId)
-        if (!item) throw new Error(`运行 ${runId} 缺少条目状态：${itemId}`)
-        return {
-          itemId,
-          threadId: item.threadId,
-          state: item.state,
-          pendingReview: item.pendingReview,
-          outputs: item.outputs,
-          gaps: item.gaps,
-          error: item.error,
-          receiptRefs: item.receiptRefs,
-          artifactRefs: item.artifactRefs,
-          unresolvedCalls: this.unresolvedCalls(run, itemId),
-          drives: item.drives
-        }
-      }),
-      coverage: this.coverage(run)
+      items,
+      coverage: this.coverage(run),
+      source: 'memory',
+      batchStatus: workflowBatchStatus(run.cancelled, items.map((item) => item.state))
+    }
+  }
+
+  /**
+   * 基于数据库投影的状态：条目状态取库里存的投影。本实例看不到别的实例的回执账本
+   * 与图线程——outputs、gaps、pendingReview、receiptRefs、artifactRefs 缺省，
+   * unresolvedCalls 与 drives 是 null：读不到就是未知，不能写成「没有未决调用」「没推进过」。
+   * 宿主要判断费用风险，得问正在推进这个运行的实例，或等回执账本落库。
+   */
+  private statusFromRecord(row: WorkflowRunRow): RunStatus {
+    const items = listWorkflowItems(this.options.store, row.id)
+    return {
+      runId: row.id,
+      projectId: row.projectId,
+      kitId: row.kitId,
+      kitVersion: row.kitVersion,
+      revision: row.revision,
+      parentRunId: row.parentRunId ?? undefined,
+      cancelled: row.cancelRequestedAt !== null,
+      items: items.map((item) => ({
+        itemId: item.itemId,
+        threadId: item.threadId,
+        state: item.state,
+        unresolvedCalls: null,
+        drives: null
+      })),
+      // 覆盖对照的是两处：冻结清单（运行行里的快照）与实际落了状态的条目行。
+      // 两边都取条目行数的话，行丢了这个对照也跟着缩，永远对得上（WK04 就空了）
+      coverage: {
+        declared: row.items.length,
+        tracked: items.length,
+        byState: this.countByState(items.map((item) => item.state))
+      },
+      source: 'stored',
+      batchStatus: workflowBatchStatus(
+        row.cancelRequestedAt !== null,
+        items.map((item) => item.state)
+      )
     }
   }
 
   /** 批次覆盖：声明的条目数、登记的条目数与各状态数量，签收整批之前用它核对没有丢条目。 */
   private coverage(run: RunRecord): RunCoverage {
+    const byState = this.countByState([...run.itemStates.values()].map((item) => item.state))
+    return { declared: run.items.length, tracked: run.itemStates.size, byState }
+  }
+
+  private countByState(states: readonly ItemRunState[]): Record<ItemRunState, number> {
     const byState: Record<ItemRunState, number> = {
       running: 0,
       waiting_review: 0,
@@ -544,8 +788,8 @@ export class WorkflowRunCoordinator {
       failed: 0,
       cancelled: 0
     }
-    for (const item of run.itemStates.values()) byState[item.state] += 1
-    return { declared: run.items.length, tracked: run.itemStates.size, byState }
+    for (const state of states) byState[state] += 1
+    return byState
   }
 
   /**
@@ -557,7 +801,7 @@ export class WorkflowRunCoordinator {
     for (const item of items) {
       states.set(item.itemId, {
         itemId: item.itemId,
-        threadId: `${runId}:${item.itemId}`,
+        threadId: workflowThreadId(runId, item.itemId),
         state: 'running',
         idle: deferred(),
         drives: 0
@@ -586,10 +830,51 @@ export class WorkflowRunCoordinator {
     }
   }
 
-  private requireRun(runId: string): RunRecord {
+  /** 库里那行运行给出的关联：条目与线程标识取条目表，taskId 缺省回落到项目内占位标识。 */
+  private associationFromRow(row: WorkflowRunRow, status: 'started' | 'deduplicated'): RunAssociation {
+    const items = listWorkflowItems(this.options.store, row.id)
+    return {
+      status,
+      runId: row.id,
+      revision: row.revision,
+      parentRunId: row.parentRunId ?? undefined,
+      taskId: row.taskId ?? `${row.projectId}:task:${row.requestId}`,
+      planHash: row.planHash,
+      items: items.map((item) => ({ itemId: item.itemId, threadId: item.threadId }))
+    }
+  }
+
+  /**
+   * 需要推进的操作（决定、重试、派生）只认本实例内存里的运行。库里已有但不在内存里的运行
+   * 本轮明确拒绝：恢复属下一轮，这里不能假装成功；连库里都没有的运行按未登记拒绝。
+   */
+  private requireLocalRun(runId: string): RunRecord {
     const run = this.runs.get(runId)
-    if (!run) throw new Error(`运行 ${runId} 未登记`)
-    return run
+    if (run) return run
+    const row = getWorkflowRun(this.options.store, runId)
+    if (row) {
+      throw new Error(
+        `运行 ${runId}（项目 ${row.projectId}）已登记在库，但不在本实例内存里；推进或恢复属下一轮，本实例不能操作它`
+      )
+    }
+    throw new Error(`运行 ${runId} 未登记`)
+  }
+
+  /** status / cancel 的兜底查询：库里必须有这一行，否则按未登记拒绝。 */
+  private requireStoredRun(runId: string): WorkflowRunRow {
+    const row = getWorkflowRun(this.options.store, runId)
+    if (!row) throw new Error(`运行 ${runId} 未登记`)
+    return row
+  }
+
+  /** 条目状态投影写穿：本实例登记的运行一定有行，写不进去说明出现了不该有的并发接管。 */
+  private projectItemState(run: RunRecord, item: ItemState): void {
+    const updated = updateWorkflowItemState(this.options.store, run.runId, item.itemId, item.state)
+    if (!updated) {
+      throw new Error(
+        `条目投影写不进去：运行 ${run.runId} 的条目 ${item.itemId} 在库里不存在（状态 ${item.state}）`
+      )
+    }
   }
 
   /** 结果未明的调用：本运行（可限定到某个条目）里只有意图没有回执的 operationKey。 */
@@ -602,10 +887,17 @@ export class WorkflowRunCoordinator {
   }
 
   private assertNotCancelled(run: RunRecord): void {
+    // 取消意图可能是别的实例落库的（只落库、发不了信号）：每次派工前读库同步。
+    // 这是同步查询，查过之后到落意图之间没有等待，WF-01 的保证不受影响
+    this.syncCancelIntent(run)
     if (run.cancelled) throw new RunCancelledError(run.runId)
   }
 
-  /** 推进一个条目线程到下一个停靠点（暂停、待处理、完成或失败）。 */
+  /**
+   * 推进一个条目线程到下一个停靠点（暂停、待处理、完成或失败）。
+   * 每次停靠都把条目状态投影写穿到库里：别的实例读 status() 时看到的是同一份状态
+   * （05 规格 §7.2「批次清单」：状态是查询投影）。
+   */
   private async drive(run: RunRecord, item: ItemState, input: object): Promise<void> {
     item.drives += 1
     const graph = buildKitGraph(run.plan, this.handlers(run, item), this.context(run, item), this.checkpointer)
@@ -615,6 +907,9 @@ export class WorkflowRunCoordinator {
       // 图里保存的回执引用随每次停靠一起暴露：等待审批的条目也能追溯到已经付费的调用
       item.receiptRefs = { ...result.receipts }
       const pending = result.__interrupt__ ?? []
+      // 图在跑的这一段里，可能有别的实例落了取消意图：先读库同步，再决定怎么停靠。
+      // 否则条目会以「等待审批」停在库里，而运行已经取消了
+      this.syncCancelIntent(run)
       if (run.cancelled) {
         // 取消之后停在当前位置：不展示待审内容，也不登记产物
         item.state = 'cancelled'
@@ -638,10 +933,20 @@ export class WorkflowRunCoordinator {
       } else {
         this.settle(run, item, result)
       }
+      this.projectItemState(run, item)
     } catch (error) {
       item.state = run.cancelled ? 'cancelled' : 'failed'
       item.pendingReview = undefined
       item.error = error instanceof Error ? error.message : String(error)
+      // 失败本身的投影再写不进去（库里出问题时会这样）：内存状态已经是失败，不往外抛——
+      // 这是后台线程，漏出去就是没人接的拒绝；投影失败的详情并进条目的错误里，不被吞掉
+      try {
+        this.projectItemState(run, item)
+      } catch (projectionError) {
+        item.error = `${item.error}；条目状态（${item.state}）写回数据库失败：${
+          projectionError instanceof Error ? projectionError.message : String(projectionError)
+        }`
+      }
       // 失败或取消时也带上已经落进检查点的回执引用：在途调用写完的回执可以追溯
       item.receiptRefs = await this.checkpointReceipts(graph, config)
     } finally {
