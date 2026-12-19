@@ -42,7 +42,12 @@ export interface ProcessTreeSnapshot {
   complete: boolean
 }
 
-export type ProcessTableRow = { pid: number; ppid: number }
+export type ProcessTableRow = {
+  pid: number
+  ppid: number
+  /** 所属进程组（仅 POSIX 枚举提供）：根进程死后后代被 reparent，pgid 是把孤儿归回进程树的唯一线索 */
+  pgid?: number
+}
 
 const WINDOWS_PROCESS_TABLE_SCRIPT =
   'Get-CimInstance Win32_Process | ForEach-Object { $_.ProcessId.ToString() + "," + $_.ParentProcessId.ToString() }'
@@ -74,7 +79,12 @@ function parsePosixProcessTable(stdout: string): ProcessTableRow[] | null {
     const pid = Number(parts[0])
     const ppid = Number(parts[1])
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue
-    table.push({ pid, ppid })
+    const row: ProcessTableRow = { pid, ppid }
+    // 第三列 pgid 可选（兼容两列的旧格式/测试假表）：解析失败就按没有该列处理
+    if (parts.length >= 3 && Number.isInteger(Number(parts[2]))) {
+      row.pgid = Number(parts[2])
+    }
+    table.push(row)
   }
   return table.length > 0 ? table : null
 }
@@ -96,7 +106,8 @@ function readProcessTable(): ProcessTableRow[] | null {
       if (out.error || out.status !== 0) return null
       return parseWindowsProcessTable(String(out.stdout ?? ''))
     }
-    const out = spawnSync('ps', ['-eo', 'pid=,ppid='], {
+    // pgid 列在 POSIX 上必带：终止/确认路径要靠它把 reparent 后的孤儿后代归回进程树
+    const out = spawnSync('ps', ['-eo', 'pid=,ppid=,pgid='], {
       encoding: 'utf8',
       timeout: PROCESS_TABLE_SYNC_TIMEOUT_MS,
       windowsHide: true,
@@ -118,7 +129,7 @@ function readProcessTableAsync(
   const command = isWindows ? 'powershell.exe' : 'ps'
   const args = isWindows
     ? ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TABLE_SCRIPT]
-    : ['-eo', 'pid=,ppid=']
+    : ['-eo', 'pid=,ppid=,pgid=']
   return new Promise((resolve) => {
     let settled = false
     let stdout = ''
@@ -199,6 +210,16 @@ function buildProcessTreeSnapshot(rootPid: number, table: ProcessTableRow[] | nu
     pids.push(pid)
     for (const child of children.get(pid) ?? []) {
       if (!seen.has(child)) queue.push(child)
+    }
+  }
+  // POSIX 上根进程死后后代被 reparent（ppid 变 1），按 ppid 链向下走会漏掉孤儿；
+  // 但孤儿保留原进程组（pgid 等于组长 PID，CLI 以独立进程组启动时即根 PID），按组并集补回。
+  // Windows 行没有 pgid，这段是空操作，判定路径不变。
+  for (const row of table) {
+    if (row.pid === row.ppid || row.pgid !== rootPid) continue
+    if (!seen.has(row.pid)) {
+      seen.add(row.pid)
+      pids.push(row.pid)
     }
   }
   return { rootPid, pids, complete: true }
@@ -359,9 +380,18 @@ export async function waitForProcessTreeExit(
   }
 }
 
-export function killProcessTree(pid: number): void {
+/**
+ * 结束以 pid 为根的整棵进程树，返回本次实际逐个发过终止信号的 PID 名单（调用方可并入退出确认证据）。
+ * Windows：taskkill /T /F 按父子关系整树强杀，名单只有根 PID，后代交给终止后的补拍快照确认
+ * （Windows 上父进程死后 ParentProcessId 仍指向原父，按根向下能找全）。
+ * POSIX：优先向整组发信号（要求调用方以 detached 启动让根成为组长），一发覆盖组内全部后代；
+ * 但组内成员可能已经 setpgid 换到别的组，整组信号打不到，所以发信号前先按进程表把整棵树
+ * 枚举出来（此刻根还没死、ppid 链完整），再对每个成员单独补一发。进程表读不到时名单只留
+ * 根 PID，终止动作照常执行，退出确认按「无法完整枚举」fail-closed。
+ */
+export function killProcessTree(pid: number): number[] {
   if (!Number.isInteger(pid) || pid <= 0) {
-    return
+    return []
   }
 
   if (process.platform === 'win32') {
@@ -386,16 +416,22 @@ export function killProcessTree(pid: number): void {
         // Process already exited
       }
     }
-    return
+    return [pid]
   }
 
+  // 先枚举后发信号：终止前 ppid 链完整，名单含换组后代；孤儿后代靠 pgid 并集兜住
+  const roster = buildProcessTreeSnapshot(pid, readProcessTable()).pids
   try {
     process.kill(-pid, 'SIGTERM')
   } catch {
+    // 根不是进程组长（例如旧启动路径没有 detached）：没有以它为 ID 的组，下面逐个补发
+  }
+  for (const memberPid of roster) {
     try {
-      process.kill(pid, 'SIGTERM')
+      process.kill(memberPid, 'SIGTERM')
     } catch {
-      // Process already exited
+      // 整组信号已经把它结束掉（ESRCH）；继续核销名单里剩下的成员
     }
   }
+  return roster
 }

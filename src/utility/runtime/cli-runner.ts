@@ -1307,6 +1307,10 @@ async function executeStructuredCli<T>(
       cwd: req.workDir,
       shell: false,
       windowsHide: true,
+      // POSIX 让 CLI 子进程自成一个进程组（detached 即 setsid，组长 PID = child.pid）：
+      // 停止时向整组发信号一发覆盖全部后代，后代再 spawn 的孙进程默认继承同一组。
+      // Windows 不需要这一层（taskkill /T 按父子关系整树展开），保持原语义不动。
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
       env
     })
@@ -1374,8 +1378,18 @@ async function executeStructuredCli<T>(
           }
         }
         treeTracker?.stop()
-        killProcessTree(child.pid)
-        // 杀完再补拍一张：Windows 上父进程退出后后代的 ParentProcessId 仍指向原父 PID，按根向下仍能找全
+        // 终止名单并入确认集合：终止前刚按进程表枚举过的成员（含换组后代）必须逐个确认退出；
+        // 否则后台快照没赶上后代出生、补拍又因 POSIX reparent 找不到孤儿时，会漏掉真实存在过的后代
+        const signaled = killProcessTree(child.pid)
+        if (signaled.length > 0) {
+          treeSnapshot = mergeProcessTreeSnapshots(treeSnapshot, {
+            rootPid: child.pid,
+            pids: signaled,
+            complete: false
+          })
+        }
+        // 杀完再补拍一张：Windows 上父进程退出后后代的 ParentProcessId 仍指向原父 PID，按根向下仍能找全；
+        // POSIX 上后代被 reparent 后父链断了，靠快照里的 pgid 并集兜住仍在原组的孤儿
         postKillCapture ??= captureProcessTreeAsync(child.pid)
       } else {
         try {
