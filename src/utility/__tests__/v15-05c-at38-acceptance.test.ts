@@ -313,4 +313,110 @@ describe('V1.5-05C AT38 · Workflow 任务的批次状态门禁', () => {
       disposeRunFixture(fixture)
     }
   })
+
+  // 下面三条的运行在同一毫秒内先后登记，「最近的一次」按登记顺序取（时间相同再按标识），
+  // 所以请求标识的字典序与登记顺序一致
+  it('旧修订取消或失败、新修订成功：以最近的一次运行为准，两条入口都放行', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+      // 直接完成：旧修订取消，派生的修订成功
+      const task = store.createTask({ projectId, title: '修订替换：直接完成', agentRole: 'coordinator' })
+      const oldRun = registerRun(store, projectId, { requestId: 'at38-superseded-r1', taskId: task.id })
+      shapeItems(store, oldRun, ['cancelled'])
+      store.recordWorkflowCancelIntent(oldRun)
+      const newRun = registerRun(store, projectId, {
+        requestId: 'at38-superseded-r2', taskId: task.id, revision: 2, parentRunId: oldRun
+      })
+      shapeItems(store, newRun, ['completed'])
+      expect(store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' }).status).toBe('done')
+
+      // 人工验收：旧修订失败，派生的修订成功
+      const task2 = store.createTask({ projectId, title: '修订替换：人工验收', agentRole: 'coordinator' })
+      const oldRun2 = registerRun(store, projectId, { requestId: 'at38-superseded-2-r1', taskId: task2.id })
+      shapeItems(store, oldRun2, ['failed'])
+      const newRun2 = registerRun(store, projectId, {
+        requestId: 'at38-superseded-2-r2', taskId: task2.id, revision: 2, parentRunId: oldRun2
+      })
+      shapeItems(store, newRun2, ['completed'])
+      store.transitionTask({ taskId: task2.id, toStatus: 'review', actor: 'user' })
+      expect(store.reviewTask({ taskId: task2.id, decision: 'approve', feedback: '新修订已核对' }).status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('更早的运行还没落定：即使之后登记过一次成功的运行，也先不签收', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+      const task = store.createTask({ projectId, title: '旧的在途', agentRole: 'coordinator' })
+      const stalled = registerRun(store, projectId, { requestId: 'at38-older-running', taskId: task.id })
+      shapeItems(store, stalled, ['running'])
+      const later = registerRun(store, projectId, { requestId: 'at38-older-running-2', taskId: task.id })
+      shapeItems(store, later, ['completed'])
+      // 拒绝理由指向还在推进的那一次，而不是成功的那一次
+      expect(() => store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' })).toThrow(
+        new RegExp(`运行 ${stalled}（修订 r1）的批次状态是 running（还有条目在推进）`)
+      )
+      expect(store.getTask(task.id)!.status).toBe('todo')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('第一次成功、第二次执行中：不能拿第一次的结果提前签收（两条入口）', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+      // 直接完成：第二次还在推进
+      const task = store.createTask({ projectId, title: '第二次执行中：直接完成', agentRole: 'coordinator' })
+      const first = registerRun(store, projectId, { requestId: 'at38-second-running-r1', taskId: task.id })
+      shapeItems(store, first, ['completed'])
+      const second = registerRun(store, projectId, {
+        requestId: 'at38-second-running-r2', taskId: task.id, revision: 2, parentRunId: first
+      })
+      shapeItems(store, second, ['running'])
+      // 拒绝理由指向还在推进的第二次，而不是成功的第一次
+      expect(() => store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' })).toThrow(
+        new RegExp(`运行 ${second}（修订 r2）的批次状态是 running（还有条目在推进）`)
+      )
+      expect(store.getTask(task.id)!.status).toBe('todo')
+
+      // 人工验收：第二次停在审批
+      const task2 = store.createTask({ projectId, title: '第二次执行中：人工验收', agentRole: 'coordinator' })
+      const first2 = registerRun(store, projectId, { requestId: 'at38-second-running-2-r1', taskId: task2.id })
+      shapeItems(store, first2, ['completed'])
+      const second2 = registerRun(store, projectId, {
+        requestId: 'at38-second-running-2-r2', taskId: task2.id, revision: 2, parentRunId: first2
+      })
+      shapeItems(store, second2, ['waiting_review'])
+      store.transitionTask({ taskId: task2.id, toStatus: 'review', actor: 'user' })
+      expect(() => store.reviewTask({ taskId: task2.id, decision: 'approve', feedback: '用第一次的结果签收' })).toThrow(
+        new RegExp(`运行 ${second2}（修订 r2）的批次状态是 paused（有条目停在审批等待决定）`)
+      )
+      expect(store.getTask(task2.id)!.status).toBe('review')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('最近的一次运行失败：更早的运行成功过也不能签收', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+      const task = store.createTask({ projectId, title: '最新修订失败', agentRole: 'coordinator' })
+      const first = registerRun(store, projectId, { requestId: 'at38-latest-failed-r1', taskId: task.id })
+      shapeItems(store, first, ['completed'])
+      const second = registerRun(store, projectId, {
+        requestId: 'at38-latest-failed-r2', taskId: task.id, revision: 2, parentRunId: first
+      })
+      shapeItems(store, second, ['failed'])
+      expect(() => store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' })).toThrow(
+        new RegExp(`运行 ${second}（修订 r2）的批次状态是 failed（全部失败）`)
+      )
+    } finally {
+      store.close()
+    }
+  })
 })

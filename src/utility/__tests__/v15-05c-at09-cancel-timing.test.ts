@@ -19,9 +19,12 @@ import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
+import { clearAgentRunStopBlock } from '../db/agent-runs'
 import { confirmCostAuthorization } from '../db/cost-authorization'
-import { listActualCosts } from '../db/actual-costs'
+import { listActualCosts, listProductionReservations, releaseReservation, setProductionBudget } from '../db/actual-costs'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
+import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
+import { workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
 import { AdeStore } from '../db/store'
 import { WorkflowAgentDelegationPort } from '../executor/workflow-agent-delegation'
 import { AuthorityGrant } from '../workflow/authority'
@@ -207,7 +210,7 @@ interface Fixture {
  * 05A 的端到端装配：真实端口 + 真实 AgentSessionService + 假驱动。reply 按提示词内容
  * 决定回合结果；测试用 gates 控制哪一步停在半空。
  */
-function setup(reply: FakeReply): Fixture {
+function setup(reply: FakeReply, billing: 'free' | 'pay_as_you_go' = 'free'): Fixture {
   const dir = mkdtempSync(join(tmpdir(), 'tk-05c-at09-'))
   tempDirs.push(dir)
   const store = new AdeStore(':memory:')
@@ -243,12 +246,25 @@ function setup(reply: FakeReply): Fixture {
     artifacts,
     receiptStore
   })
-  confirmCostAuthorization(store, {
-    projectId: project.id,
-    billingMode: 'free',
-    allowedRuntimeIds: ['cli_codex'],
-    extraSpendCapUsd: 0
-  })
+  if (billing === 'pay_as_you_go') {
+    // 按量付费：调用发出之前按单次可信上限预占；预占要求项目先有明确的日 / 月预算
+    setProductionBudget(store, { projectId: project.id, dailyUsd: 50, monthlyUsd: 500 })
+    confirmCostAuthorization(store, {
+      projectId: project.id,
+      billingMode: 'pay_as_you_go',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 5,
+      perCallCapUsd: 1,
+      perCallCapEvidenceRef: 'evidence:at09'
+    })
+  } else {
+    confirmCostAuthorization(store, {
+      projectId: project.id,
+      billingMode: 'free',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0
+    })
+  }
   const fingerprint = service.sessionAdapterFingerprint('cli_codex')
   if (!fingerprint) throw new Error('cli_codex 不是会话驱动')
   recordRuntimeAdapterObservation(store, {
@@ -346,6 +362,97 @@ describe('V1.5-05C AT09 · 调用进行时取消：不再派工，迟到证据�
       const costEntries = listActualCosts(fx.store, fx.projectId).filter((entry) => entry.evidenceRef === intentKey)
       expect(costEntries).toHaveLength(1)
       expect(costEntries[0]!.amount).toBe(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('按量付费下调用进行时取消：预占保留待对账、不被释放；迟到的回执到达后绑定金额未知的凭证，仍然待对账', { timeout: 30_000 }, async () => {
+    const gate = deferred<AgentPromptResult>()
+    const fx = setup(() => gate.promise, 'pay_as_you_go')
+    try {
+      const assoc = startRun(fx, singleAgentKit(), 'at09-reserved')
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+      // 调用发出之前按单次上限预占
+      const reserved = listProductionReservations(fx.store, fx.projectId)
+      expect(reserved).toHaveLength(1)
+      expect(reserved[0]).toMatchObject({ status: 'reserved', receiptId: null })
+
+      fx.coordinator.cancelRun(assoc.runId)
+      await waitFor(() => Boolean(fx.store.listAgentRuns(fx.taskId)[0]?.stopBlockedReason))
+      // 取消不等于供应商没执行：预占原样保留，没有按「未扣费」释放
+      expect(listProductionReservations(fx.store, fx.projectId)[0]!.status).toBe('reserved')
+
+      gate.resolve({ stopReason: 'end_turn', text: '{"report":"迟到的摘要"}' })
+      await fx.coordinator.waitUntilQuiescent(assoc.runId)
+      const status = fx.coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('cancelled')
+      const intentKey = status.items[0]!.unresolvedCalls![0]!
+      // 费用预占的去向：同一笔操作键的预占留在账上等对账，没有结算，也没有第二笔预占。
+      // 取消后的处置给这笔调用记了一张金额未知的凭证并绑到预占上：供应商可能执行过，
+      // 预占不能再按「未扣费」释放，只能核实后按实际金额结算
+      const after = listProductionReservations(fx.store, fx.projectId)
+      expect(after).toHaveLength(1)
+      expect(after[0]).toMatchObject({ status: 'reserved', operationKey: intentKey })
+      expect(after[0]!.receiptId).toEqual(expect.any(String))
+      const bound = listActualCosts(fx.store, fx.projectId).find((entry) => entry.id === after[0]!.receiptId)
+      expect(bound).toMatchObject({ amountUsd: null, reservationId: after[0]!.id, evidenceRef: intentKey })
+      expect(() => releaseReservation(fx.store, after[0]!.id, '声称未扣费')).toThrow(/凭证/)
+    } finally {
+      gate.resolve({ stopReason: 'end_turn', text: '{"report":"兜底放行"}' })
+      fx.dispose()
+    }
+  })
+})
+
+describe('V1.5-05C AT09 · 派生的修订沿用归属 Task', () => {
+  it('deriveRun 派生的修订挂在父运行的 Task 下：运行行带 task_id，agent 节点在同一个 Task 名下建子运行', async () => {
+    const fx = setup(() => ({ stopReason: 'end_turn', text: '{"report":"摘要"}' }))
+    try {
+      const first = startRun(fx, singleAgentKit(), 'at09-derive-r1')
+      await fx.coordinator.waitUntilQuiescent(first.runId)
+      expect(fx.coordinator.status(first.runId).batchStatus).toBe('succeeded')
+
+      const derived = fx.coordinator.deriveRun(first.runId, 'at09-derive-r2')
+      expect(derived.revision).toBe(2)
+      await fx.coordinator.waitUntilQuiescent(derived.runId)
+      // 真实端口要求归属 Task 是真实存在的：派生的修订带着同一个 Task，委派才发得出去
+      expect(fx.coordinator.status(derived.runId).batchStatus).toBe('succeeded')
+      expect(fx.store.getWorkflowRun(derived.runId)?.taskId).toBe(fx.taskId)
+      const delegated = fx.store.listAgentRuns(fx.taskId)
+      expect(delegated).toHaveLength(2)
+      expect(delegated.every((run) => run.status === 'succeeded')).toBe(true)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('父运行没有挂载 Task 时，派生的修订同样没有归属 Task', async () => {
+    const fx = setup(() => ({ stopReason: 'end_turn', text: '{"report":"摘要"}' }))
+    try {
+      const kit = singleAgentKit()
+      const items = [{ itemId: 'only', input: {} }]
+      const { confirmed } = planAndConfirm(fx.registry, kit, items)
+      const parent = fx.coordinator.startRun({
+        projectId: fx.projectId,
+        requestId: 'at09-derive-unbound-r1',
+        kit,
+        confirmed,
+        items,
+        modelConfig: RUN_DEFAULTS.modelConfig,
+        budget: RUN_DEFAULTS.budget,
+        goal: RUN_DEFAULTS.goal
+      })
+      // 没有归属 Task：真实端口在调用发出之前拒绝，条目失败
+      await fx.coordinator.waitUntilQuiescent(parent.runId)
+      expect(fx.coordinator.status(parent.runId).items[0]!.state).toBe('failed')
+
+      const derived = fx.coordinator.deriveRun(parent.runId, 'at09-derive-unbound-r2')
+      expect(derived.revision).toBe(2)
+      await fx.coordinator.waitUntilQuiescent(derived.runId)
+      expect(fx.store.getWorkflowRun(derived.runId)?.taskId).toBeNull()
+      expect(fx.coordinator.status(derived.runId).items[0]!.state).toBe('failed')
+      expect(fx.drivers).toHaveLength(0)
     } finally {
       fx.dispose()
     }
@@ -499,6 +606,70 @@ describe('V1.5-05C AT09 · 迟到回执不覆盖新修订', () => {
       const newDelegated = fx.store.listAgentRuns(freshTask.id)[0]!
       expect(newDelegated.stopBlockedReason ?? null).toBeNull()
       expect(newDelegated.status).toBe('succeeded')
+
+      // 签收按各自 Task 上最近的一次运行判断：旧修订的迟到回执没有让它的 Task 变得可签收，
+      // 新修订所在的 Task 以新修订为准
+      expect(workflowAcceptanceRejectionReason(fx.store, fx.store.getTask(fx.taskId)!)).toMatch(
+        new RegExp(`运行 ${blockedRevision.runId}（修订 r2）的批次状态是 failed`)
+      )
+      expect(workflowAcceptanceRejectionReason(fx.store, fx.store.getTask(freshTask.id)!)).toBeNull()
+    } finally {
+      gates[0].resolve({ stopReason: 'end_turn', text: '{"report":"兜底放行"}' })
+      gates[1].resolve({ stopReason: 'end_turn', text: '{"report":"兜底放行"}' })
+      fx.dispose()
+    }
+  })
+})
+
+describe('V1.5-05C AT09 / AT38 · 同一个 Task 上的修订替换', () => {
+  it('旧修订取消、解除停止阻断后在同一个 Task 上派生新修订：旧修订的迟到回执不改写新修订，签收以新修订为准', { timeout: 60_000 }, async () => {
+    const gates = [deferred<AgentPromptResult>(), deferred<AgentPromptResult>()]
+    // 驱动 0 是旧修订（r1）的委派，驱动 1 是新修订（r2）的委派
+    const fx = setup((text, options, index) => (index === 0 ? gates[0].promise : gates[1].promise))
+    try {
+      // 旧修订（r1）：调用进行时取消，运行时停没停下来确认不了 → 停止阻断
+      const oldRun = startRun(fx, singleAgentKit(), 'at09-same-task-r1')
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+      const oldDelegatedId = fx.store.listAgentRuns(fx.taskId)[0]!.id
+      fx.coordinator.cancelRun(oldRun.runId)
+      await waitFor(() => Boolean(fx.store.getAgentRun(oldDelegatedId)?.stopBlockedReason))
+      const oldKey = fx.coordinator.status(oldRun.runId).items[0]!.unresolvedCalls![0]!
+
+      // 对账：这笔调用有了结论；人工核实运行时已经停手，解除停止阻断
+      fx.receiptStore.resolveIntent(oldKey, { note: '对账：确认运行时已停止', resolvedAt: Date.now() })
+      clearAgentRunStopBlock(fx.store, oldDelegatedId)
+      expect(getTaskUnresolvedStopBlockReason(fx.store, fx.store.getTask(fx.taskId)!)).toBeNull()
+
+      // 派生的修订挂在同一个 Task 上，这次派得出去：第二个委派在途
+      const newRun = fx.coordinator.deriveRun(oldRun.runId, 'at09-same-task-r2')
+      expect(newRun.revision).toBe(2)
+      expect(fx.store.getWorkflowRun(newRun.runId)?.taskId).toBe(fx.taskId)
+      await waitFor(() => fx.drivers.length === 2 && fx.drivers[1]!.promptCalls.length === 1)
+      expect(fx.coordinator.status(newRun.runId).batchStatus).toBe('running')
+
+      // 旧修订的迟到回执这时才到：旧修订仍是取消，新修订还在推进
+      gates[0].resolve({ stopReason: 'end_turn', text: '{"report":"旧修订迟到的回执"}' })
+      await fx.coordinator.waitUntilQuiescent(oldRun.runId)
+      expect(fx.coordinator.status(oldRun.runId).batchStatus).toBe('cancelled')
+      expect(fx.coordinator.status(newRun.runId).batchStatus).toBe('running')
+
+      // 新修订完成：产物是新修订的
+      gates[1].resolve({ stopReason: 'end_turn', text: '{"report":"新修订的摘要"}' })
+      await fx.coordinator.waitUntilQuiescent(newRun.runId)
+      const final = fx.coordinator.status(newRun.runId)
+      expect(final.batchStatus).toBe('succeeded')
+      expect(final.items[0]!.outputs).toEqual({ answer: '新修订的摘要' })
+      expect(final.items[0]!.artifactRefs!.length).toBe(1)
+      const old = fx.coordinator.status(oldRun.runId)
+      expect(old.items[0]!.state).toBe('cancelled')
+      expect(old.items[0]!.artifactRefs ?? []).toHaveLength(0)
+      // 那次委派本身确实跑完了（迟到的回执到了、运行时也确认停手）：ADE 的账上如实记为 succeeded，
+      // 但 Workflow 层的旧修订仍是取消、不登记产物——旧修订的结果没有被用上
+      expect(fx.store.getAgentRun(oldDelegatedId)?.status).toBe('succeeded')
+      expect(fx.store.getAgentRun(oldDelegatedId)?.stopBlockedReason ?? null).toBeNull()
+
+      // 签收：同一个 Task 上两次运行，以最近的这一次（新修订）为准；旧修订已被取代，不单独拦
+      expect(workflowAcceptanceRejectionReason(fx.store, fx.store.getTask(fx.taskId)!)).toBeNull()
     } finally {
       gates[0].resolve({ stopReason: 'end_turn', text: '{"report":"兜底放行"}' })
       gates[1].resolve({ stopReason: 'end_turn', text: '{"report":"兜底放行"}' })

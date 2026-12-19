@@ -534,9 +534,18 @@ describe('取消工具的如实回带与审计', () => {
       const byRequest = await fx.handlers.workflowStatus(fx.otherProjectId, { requestId: 'tools-scope-run' })
       expect(byRequest.status).toBe('error')
       if (byRequest.status === 'error') expect(byRequest.reason).not.toContain(assoc.runId)
-      // 越权的取消没有写审计，也没有碰主项目的运行
+      // 越权的写操作没有碰主项目的运行，主项目下也没有留下任何 Workflow 审计
       expect(auditsOf(fx, 'workflow_cancel')).toHaveLength(0)
       expect(fx.host.coordinator.status(assoc.runId).cancelled).toBe(false)
+      // 被拒的三次写操作记在调用方自己的项目下：只带调用方给出的运行标识，不带任何状态；只读的状态查询不记
+      const foreignAudits = fx.store.listAuditLogs(fx.otherProjectId, 300).filter((log) => log.decision === 'blocked')
+      expect(foreignAudits.map((log) => log.eventType).sort()).toEqual(['workflow_cancel', 'workflow_decision', 'workflow_retry'])
+      for (const log of foreignAudits) {
+        expect(log.reason).toContain(`运行 ${assoc.runId} 不存在于当前项目，不能`)
+        expect(log.reason).not.toMatch(/succeeded|completed|running|cancelled|批次|条目状态/)
+        expect(log.metadataJson).toContain(assoc.runId)
+        expect(log.metadataJson).not.toMatch(/batchStatus|itemState|reserved|cost/)
+      }
     } finally {
       fx.dispose()
     }

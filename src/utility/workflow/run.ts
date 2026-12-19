@@ -329,6 +329,11 @@ interface RunRecord {
   /** 启动这份运行时的请求内容摘要；同一 requestId 再来时据此判断是不是同一份请求（WK05）。 */
   readonly requestDigest: string
   readonly taskId: string
+  /**
+   * 启动这份运行时挂载的真实 Task；null 表示没有挂载（taskId 是项目内的占位标识）。
+   * 派生的修订沿用父运行的归属 Task：agent 节点在同一个 Task 名下建子运行，签收时按 Task 也找得到这次修订。
+   */
+  readonly owningTaskId: string | null
   readonly kit: WorkflowKit
   readonly plan: CompiledPlan
   readonly confirmed: ConfirmedPlan
@@ -475,6 +480,7 @@ export class WorkflowRunCoordinator {
       requestId: options.requestId,
       requestDigest,
       taskId: taskId ?? `${options.projectId}:task:${options.requestId}`,
+      owningTaskId: taskId,
       kit,
       plan: outcome.plan,
       confirmed: options.confirmed,
@@ -540,6 +546,8 @@ export class WorkflowRunCoordinator {
     return this.startRun({
       projectId: parent.projectId,
       requestId,
+      // 派生的修订挂在父运行同一个归属 Task 下（父运行没有挂载 Task 时派生后同样没有）
+      ...(parent.owningTaskId !== null ? { taskId: parent.owningTaskId } : {}),
       kit: parent.kit,
       confirmed: parent.confirmed,
       items: parent.items,

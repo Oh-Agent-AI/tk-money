@@ -431,7 +431,10 @@ describe('停止与对账 · 对账等待期间的撤权', () => {
       return { executed: false, note: '对账确认：外部没有执行这笔调用' }
     })
     await approveOn(fixture.coordinator, assoc.runId)
-    const key = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls[0]!
+    // 崩溃留下一笔结果未明的调用（库里的投影读不到账本时这里是 null，推进中的实例看得到）
+    const unresolved = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls
+    expect(unresolved).toHaveLength(1)
+    const key = unresolved![0]!
 
     fixture.coordinator.retryItem(assoc.runId, 'A')
     await waitQuiet(fixture.coordinator, assoc.runId)
@@ -457,7 +460,10 @@ describe('停止与对账 · 对账等待期间的撤权', () => {
       }
     })
     await approveOn(fixture.coordinator, assoc.runId)
-    const key = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls[0]!
+    // 崩溃留下一笔结果未明的调用（库里的投影读不到账本时这里是 null，推进中的实例看得到）
+    const unresolved = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls
+    expect(unresolved).toHaveLength(1)
+    const key = unresolved![0]!
 
     fixture.coordinator.retryItem(assoc.runId, 'A')
     await waitQuiet(fixture.coordinator, assoc.runId)
@@ -499,7 +505,8 @@ describe('停止与对账 · 对账等待期间的撤权', () => {
     const plannedBefore = fixture.registry.invocations
     expect(plannedBefore).toBe(1)
     expect(fixture.mock.requests).toHaveLength(0)
-    const key = failed.unresolvedCalls[0]!
+    expect(failed.unresolvedCalls).toHaveLength(1)
+    const key = failed.unresolvedCalls![0]!
 
     fixture.coordinator.retryItem(assoc.runId, 'A')
     await waitQuiet(fixture.coordinator, assoc.runId)
@@ -520,6 +527,7 @@ describe('停止与对账 · 对账等待期间的撤权', () => {
       registry: fixture.registry,
       grant,
       port: fixture.mock.port,
+      store: fixture.store,
       artifacts: fixture.artifacts,
       receiptStore: fixture.receiptStore
     })

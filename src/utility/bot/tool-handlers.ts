@@ -252,6 +252,29 @@ function auditWorkflowAction(
 }
 
 /**
+ * 越权或查无的写操作被拒：记在调用方自己的项目下，只带调用方给出的运行标识，不带任何状态。
+ * 与仓库里其它被拒的流转一样留痕——管家拿着不属于本项目的运行标识来取消、转达决定或重试，
+ * 是事后要能查到的事。只读的状态查询不记。
+ */
+function refuseWorkflowTool(
+  options: BotToolHandlerOptions,
+  projectId: string,
+  input: { action: string; eventType: string; runId: string; verb: string }
+): { status: 'error'; reason: string } {
+  const reason = `运行 ${input.runId} 不存在于当前项目，不能${input.verb}`
+  auditWorkflowAction(options, {
+    projectId,
+    taskId: null,
+    action: input.action,
+    eventType: input.eventType,
+    decision: 'blocked',
+    reason,
+    runId: input.runId
+  })
+  return { status: 'error', reason }
+}
+
+/**
  * 组装管家级工具的执行器。 Bot 的绑定在执行时取（getRuntimeBinding），取不到或
  * 不是外部 Agent 时如实返回错误，不兜底（不用内置规则顶替，也不猜默认绑定）。
  */
@@ -389,11 +412,13 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
 
     async workflowCancel(projectId, args) {
       if (!options.workflowHostDeps) return { status: 'error', reason: WORKFLOW_HOST_DEPS_MISSING }
-      const row = scopedRunOf(options, projectId, args.runId)
-      if (!row) {
-        return { status: 'error', reason: `运行 ${args.runId} 不存在于当前项目，不能取消` }
-      }
       try {
+        const row = scopedRunOf(options, projectId, args.runId)
+        if (!row) {
+          return refuseWorkflowTool(options, projectId, {
+            action: 'workflow.cancel', eventType: 'workflow_cancel', runId: args.runId, verb: '取消'
+          })
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         const result = host.coordinator.cancelRun(row.id)
         const summary =
@@ -423,11 +448,13 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
 
     async workflowDecision(projectId, args) {
       if (!options.workflowHostDeps) return { status: 'error', reason: WORKFLOW_HOST_DEPS_MISSING }
-      const row = scopedRunOf(options, projectId, args.runId)
-      if (!row) {
-        return { status: 'error', reason: `运行 ${args.runId} 不存在于当前项目，不能转达决定` }
-      }
       try {
+        const row = scopedRunOf(options, projectId, args.runId)
+        if (!row) {
+          return refuseWorkflowTool(options, projectId, {
+            action: 'workflow.decision', eventType: 'workflow_decision', runId: args.runId, verb: '转达决定'
+          })
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         // 工具只转达人已经做出的决定：action / digest 原样提交，note 留在审计里
         const outcome = host.coordinator.submitDecision(row.id, args.itemId, {
@@ -483,15 +510,19 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
 
     async workflowRetry(projectId, args) {
       if (!options.workflowHostDeps) return { status: 'error', reason: WORKFLOW_HOST_DEPS_MISSING }
-      const row = scopedRunOf(options, projectId, args.runId)
-      if (!row) {
-        return { status: 'error', reason: `运行 ${args.runId} 不存在于当前项目，不能重试` }
-      }
       try {
+        const row = scopedRunOf(options, projectId, args.runId)
+        if (!row) {
+          return refuseWorkflowTool(options, projectId, {
+            action: 'workflow.retry', eventType: 'workflow_retry', runId: args.runId, verb: '重试'
+          })
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
+        // 条目不在这次运行里、条目没有失败、运行已取消：协调器自己会拒绝并说明原因，这里原样透出
         host.coordinator.retryItem(row.id, args.itemId)
         const status = host.coordinator.status(row.id)
-        const item = status.items.find((entry) => entry.itemId === args.itemId)
+        // 重试已被接受：条目一定在这份状态里。如实带条目的状态，不另给缺省值
+        const item = status.items.find((entry) => entry.itemId === args.itemId)!
         auditWorkflowAction(options, {
           projectId,
           taskId: row.taskId,
@@ -506,7 +537,7 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
           status: 'retry_started',
           runId: row.id,
           itemId: args.itemId,
-          itemState: item?.state ?? 'running',
+          itemState: item.state,
           batchStatus: status.batchStatus,
           summary: `条目 ${args.itemId} 已重新派发：会重新产生付费调用，费用按项目授权照常预占与记账。批次状态：${batchStatusText(status.batchStatus)}。`
         }

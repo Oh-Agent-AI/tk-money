@@ -18,7 +18,7 @@ import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './st
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
-import { workflowBatchStatus, type WorkflowBatchStatus } from './workflow-runs'
+import { workflowBatchStatus, type WorkflowBatchStatus, type WorkflowRunRow } from './workflow-runs'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 
@@ -375,32 +375,61 @@ function workflowRunBlockingText(batchStatus: WorkflowBatchStatus): string {
   }
 }
 
+/** 还没有落定的批次状态：有条目在推进、停在审批等决定、或取消已请求但还有在途调用。 */
+const WORKFLOW_IN_FLIGHT_STATUSES: readonly WorkflowBatchStatus[] = ['running', 'paused', 'cancelling']
+
+interface WorkflowRunCoverage {
+  readonly runId: string
+  readonly revision: number
+  readonly batchStatus: WorkflowBatchStatus
+  /** 冻结清单的条目数。 */
+  readonly declared: number
+  /** 库里的条目数。 */
+  readonly stored: number
+  /** 已完成的条目数。 */
+  readonly completed: number
+}
+
+function workflowRunCoverage(store: AdeStore, run: WorkflowRunRow): WorkflowRunCoverage {
+  const items = store.listWorkflowItems(run.id)
+  return {
+    runId: run.id,
+    revision: run.revision,
+    batchStatus: workflowBatchStatus(run.cancelRequestedAt !== null, items.map((item) => item.state)),
+    declared: run.items.length,
+    stored: items.length,
+    completed: items.filter((item) => item.state === 'completed').length
+  }
+}
+
+function workflowRunBlockingReason(run: WorkflowRunCoverage): string {
+  if (run.batchStatus !== 'succeeded') {
+    return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的批次状态是 ${run.batchStatus}（${workflowRunBlockingText(run.batchStatus)}）；只有批次状态 succeeded 的运行才生成候选交付，不能整批签收`
+  }
+  return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的批次覆盖对不上：冻结清单 ${run.declared} 条，落库 ${run.stored} 条，已完成 ${run.completed} 条；有条目被丢掉或未完成，不能整批签收`
+}
+
 /**
  * AT38（05 规格「本轮验收」）：承载 Workflow 运行的 Task，直接完成与人工验收两条签收入口
- * 都要先核对该 Task 名下的运行（范围 = 按 workflow_runs.task_id 关联的那些运行）处于可签收
- * 的批次状态——只有 succeeded 才生成候选交付；partial / paused / running / cancelling /
- * cancelled 不可整批签收（§7.1「任务签收」）。版本与必需产物按库里的投影核对：拒绝理由
- * 带修订号；批次覆盖（冻结清单、落库条目数、已完成数）对得上才说明条目没有被无声丢掉，
- * 全部条目 completed 才说明必需产物在停靠结算时都齐了（缺产物会停在 needs_review）。
+ * 都要先核对该 Task 名下的运行（范围 = 按 workflow_runs.task_id 关联的那些运行）：
+ * - 只要还有一次运行没有落定（running / paused / cancelling），这个 Task 上就还有事在发生，不签收；
+ * - 最近的一次运行必须 succeeded，partial / cancelled / failed / needs_review 都不可整批签收
+ *   （§7.1「任务签收」）。更早的运行已被它取代（旧修订取消、失败，或被派生修订替换），不再单独拦：
+ *   终态之后重跑或派生修订，签收看的是最近这一次。
+ * 版本与必需产物按库里的投影核对：拒绝理由带修订号；批次覆盖（冻结清单、落库条目数、已完成数）
+ * 对得上才说明条目没有被无声丢掉，全部条目 completed 才说明必需产物在停靠结算时都齐了
+ * （缺产物会停在 needs_review）。
  * 普通任务没有关联运行：返回 null，两条入口的行为与改动前完全一致（无回归）。
  */
 export function workflowAcceptanceRejectionReason(store: AdeStore, task: Task): string | null {
+  // 登记时间升序：最后一条是这个 Task 上最近的一次运行
   const runs = store.listWorkflowRuns({ taskId: task.id })
-  for (const run of runs) {
-    const items = store.listWorkflowItems(run.id)
-    const batchStatus = workflowBatchStatus(
-      run.cancelRequestedAt !== null,
-      items.map((item) => item.state)
-    )
-    if (batchStatus !== 'succeeded') {
-      return `无法签收：Workflow 运行 ${run.id}（修订 r${run.revision}）的批次状态是 ${batchStatus}（${workflowRunBlockingText(batchStatus)}）；只有批次状态 succeeded 的运行才生成候选交付，不能整批签收`
-    }
-    const completed = items.filter((item) => item.state === 'completed').length
-    if (run.items.length !== items.length || completed !== run.items.length) {
-      return `无法签收：Workflow 运行 ${run.id}（修订 r${run.revision}）的批次覆盖对不上：冻结清单 ${run.items.length} 条，落库 ${items.length} 条，已完成 ${completed} 条；有条目被丢掉或未完成，不能整批签收`
-    }
-  }
-  return null
+  if (runs.length === 0) return null
+  const coverage = runs.map((run) => workflowRunCoverage(store, run))
+  const inFlight = coverage.find((run) => WORKFLOW_IN_FLIGHT_STATUSES.includes(run.batchStatus))
+  if (inFlight) return workflowRunBlockingReason(inFlight)
+  const latest = coverage[coverage.length - 1]!
+  return latest.batchStatus === 'succeeded' && latest.stored === latest.declared ? null : workflowRunBlockingReason(latest)
 }
 
 // ==================== Task State Machine ====================
