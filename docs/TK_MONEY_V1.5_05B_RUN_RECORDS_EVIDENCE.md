@@ -156,6 +156,8 @@ cd /Users/em/project/tk-money/.worktrees/v1.5-05b-runs
 
 变异检查共 14 项（M-A 至 M-N），每一项都有对应用例失败，明细分列在上面各条里。做法同 §1：临时改源码、跑、从字节副本恢复，最后核对三个源文件与修正后的内容逐字节一致。
 
+**补记（合并时发现）**：`SCHEMA_VERSION` 升到 40 之后，除迁移测试之外还有 7 个文件钉着版本号或迁移清单：`ade-db-maintenance`（5 处）、`agent-session-store`、`bot-manager-cost`、`contract-v12-v14`（版本号 + 迁移清单）、`core-02-profile-planner`、`manager-task-contract`（版本号 + 末条迁移）、`runtime-executor-integration`（版本号 + 迁移版本清单）。工人按任务书只跑了 `db-migration-*.test.ts`，主控的 28 文件回归也不含它们，两边都漏了；是合并后跑更大的回归才暴露的（2 条失败），按上一版 38→39 的惯例全部改成精确的 40 并在清单末尾追加 `[40, 'workflow_run_records_v40']`。这一处说明「升 `SCHEMA_VERSION` 要跑全量」应写进做法，而不是只跑迁移文件。
+
 ### 5.9 仍未验证的范围（在 §3 基础上更新）
 
 - 真实的应用退出再启动（只做了协调器实例重建与真实双进程登记）。
