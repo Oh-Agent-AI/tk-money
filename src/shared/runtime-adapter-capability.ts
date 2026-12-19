@@ -146,36 +146,75 @@ export interface RuntimeAdapterCapabilityOptions {
 export const CODEX_WORKSPACE_ADAPTER_RUNTIME = 'cli_codex'
 export const CODEX_WORKSPACE_ADAPTER_VERSION = 'codex-host-tools-allowlist/v1'
 
+// sha256 over the actual host-tools-only isolation argv (disabled feature list +
+// config args + exec args); see computeCodexWorkspaceConfigDigest() in
+// utility/runtime/codex-workspace-adapter-probe.ts. A config change changes this
+// digest and therefore fails closed until the capability record is re-verified.
+const CODEX_WORKSPACE_ADAPTER_CONFIG_DIGEST = 'sha256:e032f3c485208fd10cbcccafed9540997717f36562603a3a1c8525e92b94da01'
+
+const CODEX_WORKSPACE_ADAPTER_CAPABILITIES = Object.freeze({
+  supportsWorkspace: true,
+  nativeToolIsolation: 'allowlist' as const
+})
+
+function verifiedCodexWorkspaceAdapterRecord(
+  os: 'win32' | 'darwin' | 'linux',
+  verifiedAt: string,
+  evidence: string
+): RuntimeAdapterCapabilityRecord {
+  return Object.freeze({
+    runtime: CODEX_WORKSPACE_ADAPTER_RUNTIME,
+    adapterVersion: CODEX_WORKSPACE_ADAPTER_VERSION,
+    os,
+    configDigest: CODEX_WORKSPACE_ADAPTER_CONFIG_DIGEST,
+    capabilities: CODEX_WORKSPACE_ADAPTER_CAPABILITIES,
+    verifiedAt,
+    result: 'verified' as const,
+    evidence
+  })
+}
+
 /**
- * Baseline record for the existing host-tools-only Codex path. It preserves
- * the already-documented allowlist capability, but now records the adapter
+ * Baseline records for the existing host-tools-only Codex path. They preserve
+ * the already-documented allowlist capability, but now record the adapter
  * contract version, OS and isolation config summary so a future version or
  * config change is a visible mismatch instead of silently inheriting trust.
  *
  * The per-run Codex isolation probe in cli-runner.ts still runs before every
- * workspace execution; this record is the planning/admission gate.
+ * workspace execution; these records are the planning/admission gate.
+ *
+ * REL-06 platform coverage: the isolation comes from the same platform-neutral
+ * argv plus that live probe (cli-runner.ts has no OS branches), so one record
+ * per supported desktop OS carries the identical fingerprint. Any other OS —
+ * and any observation whose OS has no record — still fails closed with
+ * os_mismatch; a version or config change fails closed on every OS.
  */
-export const VERIFIED_CODEX_WORKSPACE_ADAPTER: RuntimeAdapterCapabilityRecord = Object.freeze({
-  runtime: CODEX_WORKSPACE_ADAPTER_RUNTIME,
-  adapterVersion: CODEX_WORKSPACE_ADAPTER_VERSION,
-  os: 'win32',
-  // sha256 over the actual host-tools-only isolation argv (disabled feature list +
-  // config args + exec args); see computeCodexWorkspaceConfigDigest() in
-  // utility/runtime/codex-workspace-adapter-probe.ts. A config change changes this
-  // digest and therefore fails closed until the capability record is re-verified.
-  configDigest: 'sha256:e032f3c485208fd10cbcccafed9540997717f36562603a3a1c8525e92b94da01',
-  capabilities: Object.freeze({
-    supportsWorkspace: true,
-    nativeToolIsolation: 'allowlist' as const
-  }),
-  verifiedAt: '2026-12-16T00:00:00.000Z',
-  result: 'verified' as const,
-  evidence: 'cli-runner.ts CODEX_HOST_TOOL_EXEC_ARGS + probeCodexWorkspaceToolIsolation (existing verified Codex allowlist path); configDigest is the host-computed sha256 of those isolation args'
-})
-
-export const DEFAULT_RUNTIME_ADAPTER_REGISTRY: RuntimeAdapterRegistry = Object.freeze([
-  VERIFIED_CODEX_WORKSPACE_ADAPTER
+export const VERIFIED_CODEX_WORKSPACE_ADAPTERS: RuntimeAdapterRegistry = Object.freeze([
+  verifiedCodexWorkspaceAdapterRecord(
+    'win32',
+    '2026-12-16T00:00:00.000Z',
+    'cli-runner.ts CODEX_HOST_TOOL_EXEC_ARGS + probeCodexWorkspaceToolIsolation (existing verified Codex allowlist path); configDigest is the host-computed sha256 of those isolation args'
+  ),
+  verifiedCodexWorkspaceAdapterRecord(
+    'darwin',
+    '2026-12-19T07:07:45.000Z',
+    'measured on darwin 2026-12-19: real probeCodexWorkspaceAdapter run with codex-cli 0.178.0 returned ok=true tools=[]; same platform-neutral isolation argv and live per-run probe as win32; configDigest is the host-computed sha256 of those isolation args'
+  ),
+  verifiedCodexWorkspaceAdapterRecord(
+    'linux',
+    '2026-12-19T07:07:45.000Z',
+    'same platform-neutral isolation argv and live per-run probe as win32/darwin; not yet measured on a Linux host in this repo — the live probe still gates every workspace execution and fails closed; configDigest is the host-computed sha256 of those isolation args'
+  )
 ])
+
+/**
+ * The original win32 record (primary acceptance platform). Other modules use it
+ * as the fingerprint template for fixtures and evidence strings; it stays the
+ * first entry of the registry above.
+ */
+export const VERIFIED_CODEX_WORKSPACE_ADAPTER: RuntimeAdapterCapabilityRecord = VERIFIED_CODEX_WORKSPACE_ADAPTERS[0]!
+
+export const DEFAULT_RUNTIME_ADAPTER_REGISTRY: RuntimeAdapterRegistry = VERIFIED_CODEX_WORKSPACE_ADAPTERS
 
 /** Media/builtin runtimes do not claim Agent workspace support at all. */
 const NON_WORKSPACE_RUNTIMES: ReadonlySet<string> = new Set(['local_builtin', 'cli_mmx'])
@@ -449,10 +488,11 @@ export function resolveRuntimeAdapterCapability(
     }
     const sameVersion = records.filter((record) => record.adapterVersion === observed.adapterVersion)
     if (sameVersion.length === 0) {
+      const verifiedVersions = [...new Set(records.map((record) => record.adapterVersion))]
       return failedResolution(
         runtime,
         'version_mismatch',
-        `Runtime ${runtime} 的适配器版本不匹配：已验证版本 ${records.map((record) => record.adapterVersion).join('、')}，实际 ${observed.adapterVersion}；升级后需重新核验`
+        `Runtime ${runtime} 的适配器版本不匹配：已验证版本 ${verifiedVersions.join('、')}，实际 ${observed.adapterVersion}；升级后需重新核验`
       )
     }
     const sameOs = sameVersion.filter((record) => record.os === observed.os)
@@ -489,6 +529,21 @@ export function resolveRuntimeAdapterCapability(
     )
   }
   if (records.length > 1) {
+    // REL-06 platform coverage: one verified record per supported OS means the
+    // legacy no-fingerprint lookup is ambiguous only in the os dimension. Keep
+    // the existing admission exactly when every record shares the same version,
+    // config digest, result and capability signature (os being the only
+    // difference); any other shape stays a conflict. The wired path with an
+    // observed fingerprint is unaffected: it still requires one exact record.
+    const identicalButOs = new Set(records.map((record) => JSON.stringify([
+      record.adapterVersion,
+      record.configDigest,
+      record.result,
+      capabilitySignature(record)
+    ])))
+    if (verifiedRecords.length === records.length && identicalButOs.size === 1) {
+      return resolutionFromVerifiedRecord(runtime, verifiedRecords[0]!)
+    }
     return failedResolution(
       runtime,
       'conflict',

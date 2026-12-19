@@ -74,8 +74,9 @@ describe('HC-16 structured Runtime adapter capability', () => {
     })
     expect(upgraded.reason).toMatch(/版本不匹配|升级/)
 
+    // 'sunos' has no verified record; covered OSes (win32/darwin/linux) admit below.
     const otherOs = resolveRuntimeAdapterCapability('cli_codex', {
-      observed: { ...base, os: 'linux' }
+      observed: { ...base, os: 'sunos' }
     })
     expect(otherOs).toMatchObject({ supportsWorkspace: false, status: 'os_mismatch' })
     expect(otherOs.reason).toContain('操作系统不匹配')
@@ -146,7 +147,9 @@ describe('HC-16 structured Runtime adapter capability', () => {
   })
 
   it('keeps HC-09: cli_dsh remains unverified by default, and unknown/media runtimes fail closed', () => {
-    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.runtime)).toEqual(['cli_codex'])
+    expect([...new Set(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.runtime))]).toEqual(['cli_codex'])
+    // REL-06 平台覆盖：同一适配器契约在三个桌面 OS 各有一条 verified 记录
+    expect(DEFAULT_RUNTIME_ADAPTER_REGISTRY.map((entry) => entry.os).sort()).toEqual(['darwin', 'linux', 'win32'])
     const dsh = workspaceRuntimeCapability('cli_dsh')
     expect(dsh).toMatchObject({ supportsWorkspace: false, nativeToolIsolation: 'unverified' })
     expect(dsh.reason).toMatch(/未验证|没有已验证/)
@@ -202,6 +205,13 @@ describe('HC-16 host-recorded Runtime observation fingerprints', () => {
     expect(resolveRuntimeAdapterCapability('cli_codex', {
       hostObservations: [codexObservation(), codexObservation()]
     }).supportsWorkspace).toBe(true)
+    // REL-06 平台覆盖：darwin/linux 与 win32 共享同一条已验证契约，观测照常放行
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ os: 'darwin' })]
+    })).toMatchObject({ supportsWorkspace: true, status: 'verified' })
+    expect(resolveRuntimeAdapterCapability('cli_codex', {
+      hostObservations: [codexObservation({ os: 'linux' })]
+    })).toMatchObject({ supportsWorkspace: true, status: 'verified' })
   })
 
   it('narrows immediately on observed adapter version, OS or config digest mismatch', () => {
@@ -209,7 +219,7 @@ describe('HC-16 host-recorded Runtime observation fingerprints', () => {
       hostObservations: [codexObservation({ adapterVersion: 'codex-host-tools-allowlist/v2' })]
     })).toMatchObject({ supportsWorkspace: false, status: 'version_mismatch' })
     expect(resolveRuntimeAdapterCapability('cli_codex', {
-      hostObservations: [codexObservation({ os: 'linux' })]
+      hostObservations: [codexObservation({ os: 'sunos' })]
     })).toMatchObject({ supportsWorkspace: false, status: 'os_mismatch' })
     expect(resolveRuntimeAdapterCapability('cli_codex', {
       hostObservations: [codexObservation({ configDigest: 'changed-config' })]

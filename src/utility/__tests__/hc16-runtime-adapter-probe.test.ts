@@ -7,7 +7,8 @@ import type { TaskExecution } from '../../shared/contracts'
 import { genericDocumentExecution, workspaceRuntimeCapability } from '../../shared/execution'
 import {
   CODEX_WORKSPACE_ADAPTER_VERSION,
-  VERIFIED_CODEX_WORKSPACE_ADAPTER
+  VERIFIED_CODEX_WORKSPACE_ADAPTER,
+  VERIFIED_CODEX_WORKSPACE_ADAPTERS
 } from '../../shared/runtime-adapter-capability'
 import { automaticRunAllowed } from '../bot/task-selection'
 import { PLAN_ISSUE_CODES, validatePlanItem, type PlanItemDraft } from '../coordinator/plan-validation'
@@ -141,7 +142,8 @@ describe('HC-16 host adapter probe facts', () => {
       cliPath: null
     })
     expect(facts.osRelease.length).toBeGreaterThan(0)
-    expect(facts.os).toBe(VERIFIED_CODEX_WORKSPACE_ADAPTER.os)
+    // REL-06 平台覆盖：宿主真实平台必须有对应的 verified 记录；没有记录的 OS 观测仍会 os_mismatch 关闭
+    expect(VERIFIED_CODEX_WORKSPACE_ADAPTERS.map((record) => record.os)).toContain(facts.os)
   })
 
   it('collects CLI version/path as host provenance from the resolved executable after the prompt-input probe passes', async () => {
@@ -197,7 +199,8 @@ describe('HC-16 host verification writes RuntimeAdapterObservation', () => {
       expect(observations[0]).toMatchObject({
         runtime: VERIFIED_CODEX_WORKSPACE_ADAPTER.runtime,
         adapterVersion: VERIFIED_CODEX_WORKSPACE_ADAPTER.adapterVersion,
-        os: VERIFIED_CODEX_WORKSPACE_ADAPTER.os,
+        // 观测的 os 来自宿主真实平台（deriveCodexWorkspaceAdapterHostFacts），不是固定值
+        os: process.platform,
         configDigest: VERIFIED_CODEX_WORKSPACE_ADAPTER.configDigest,
         verifiedAt: verifiedAt.toISOString(),
         result: 'verified',
