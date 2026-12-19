@@ -2,6 +2,8 @@
 
 任务书：`.zcode/briefs/v1.5-05a-delegation-port.md`（唯一依据）。工作分支 `feat/v1.5-05a-delegation-port`（基于 `caffccb`），全部改动只在该 worktree 内。
 
+**阅读提示**：§1–§6 是工人交付时的原始报告。主控复审发现交付里有一个费用控制漏洞和几处缺口，已修正；**以 §7「复审修正」为准**，被更正的条目见 §7.9。
+
 ## 1. 交付物
 
 | 文件 | 内容 |
@@ -134,3 +136,69 @@ AT36 的「两个真实 Runtime 交接」本轮验不了：本机没有第二个
 3. **真实 Task 接入**：`run.ts` 357 行的占位 `taskId` 换成 Project Loop 的真实 Task（端口会校验项目归属、todo/running 状态、停止阻断）。端到端用例里的「改 Task id」装配随之删除。
 4. **数据库（可选）**：如需对「委派 ↔ 图运行」做一等查询，建议在 `agent_runs` 增加 `workflow_run_id`、`workflow_item_id`、`workflow_node_id`、`operation_key` 列（本轮未加迁移，避免与并行作业线冲突）。现有可查询路径：`triggered_by='workflow_delegation'` + 预占/凭证的 `operation_key`。
 5. **并行作业线提示**：本分支未触碰 `run.ts` / `receipts.ts` / `graph.ts` / `confirmation.ts` / `schema.ts` / `guardrail-engine.ts` / `actual-costs.ts` / `task-executor.ts` / `generic-agent.ts` / `agent-session/service.ts` / `bot/` / `mcp/` / `task-lifecycle.ts`，合并无交叠。
+## 7. 复审修正（主控，2026-12-19）
+
+逐条验收交付后，在 `feat/v1.5-05a-delegation-port` 上追加一笔修正提交。§1–§6 是工人交付时的原始报告；下面每条都是交付里实际存在的问题，修正以本节为准。其中 §7.1 是费用控制漏洞，优先级最高。
+
+### 7.1 按量付费的预占对费用闸门不可见（费用控制漏洞）
+
+- **问题**：端口经 `GuardrailEngine.reserveProduction` 做预占，这个接口没有传授权 ID 的入口；而费用闸门统计已占用金额（`automationSpendSummary`）只算 `authorization_id IS NOT NULL` 的预占。于是端口的每一笔按量付费预占在闸门眼里都不存在：上限 5 美元、单笔 1 美元，连续十笔费用未知的委派全部放行。管家路径不受影响——它是直接插预占行并带上授权 ID 的。交付里的按量付费用例只测了一笔，所以没暴露。
+- **怎么发现的**：我给「派发前第二次核对」加了「扣掉自己的预占」，做变异检查时去掉它用例照样通过——说明这笔预占根本没被计入。顺着查到了这里。
+- **改成**：`reserveProduction` 的 `charge` 增加可选的 `authorizationId`，落到 `production_cost_reservations.authorization_id`，审计元数据一并带上；端口传入 `decision.authorizationId`。护栏的裁决规则（同一业务键幂等、过期未对账拒绝、预占冲突）一行没动。这是加法，生产代码里另一个调用方（复制桥）不传，行为不变。
+- **用例**：端口层——上限只够一笔时第二笔在打开会话之前被 `COST_CAP_EXCEEDED` 拒绝，没有第二个会话、没有第二行运行；护栏层（`core-06-actual-costs.test.ts`）——带授权 ID 的预占计入已占用金额。
+- **变异**：端口不传授权 ID → 1 条失败；护栏不落这一列 → 2 条失败。
+
+### 7.2 订阅调用在途时不计数（更正决定 8）
+
+- **问题**：决定 8 写「与 manager 调用同口径」，但在记账时点上不同口径：管家是**调用前**先记一笔未知金额的凭证，端口是**完成后**才记。订阅计费按「今日调用次数」限额，于是并行的那几笔互相看不见，能越过每日上限（超出的量等于并发数减一）。
+- **改成**：订阅计费的委派在提示词发出前先记一笔未知金额的凭证（不带任务与运行维度——账本不收运行中的运行，这也是管家那样记的原因），完成后按操作键幂等，仍是同一凭证。记不上就不发（`COST_RECORD_FAILED`）：发出去了却不在账上，比拒绝更糟。
+- **用例**：每日上限 1 次，第一笔挂在途，第二笔在发出前被 `COST_SUBSCRIPTION_QUOTA_EXHAUSTED` 拒绝；账上只有一笔、金额未知。变异：去掉发出前的记账 → 1 条失败。
+
+### 7.3 握手之后、派发之前再过一次费用闸门（AT16 的补全）
+
+- **问题**：费用闸门只在选 Runtime 时过一次，之后 `openForRun` 要等外部握手（真实 Codex 约 5 秒）。这段时间里授权被撤销，提示词照发。会话打开这个 `await` 之后只复查了取消信号。
+- **改成**：`openForRun` 返回后再过一次闸门，不通过就按调用前拒绝处理（释放预占、运行落 failed、关会话、抛 `DelegationRefusedError` 带闸门的拒绝码）。核对时把本次自己刚预占的金额从已占用里扣掉，否则会被自己挤爆。
+- **用例**：真实会话服务，在「会话打开之后、返回之前」撤权 → 提示词没有发出、预占释放、没有凭证；上限刚好够这一笔时第二次核对不会被自己的预占挤掉。变异：去掉第二次核对 → 1 条失败；去掉扣减 → 2 条失败。
+
+### 7.4 调用发出后被打断时取 REL-10 的停止处置
+
+- **问题**：只有外部取消信号会触发 `cancelAgent`。超时、驱动失败这些「调用发出后没有正常收尾」的路径只把运行行落成 failed，没有去取停止处置、也不落停止阻断——而会话服务自己在超时时不做停止确认。回合可能还在跑，同一归属 Task 上却可以立刻再派一笔。
+- **改成**：`send` 抛错或返回非 `end_turn` 时，先 `cancelAgent` 取处置：未确认或在途未结算就落停止阻断（`cancelAgent` 既有逻辑），再把处置写进运行行。
+- **用例**（把原来的超时用例拆成两种情形）：停手得到确认 → 不落阻断、会话关闭；关闭确认不了 → 落阻断，同一 Task 的下一笔被 `STOP_BLOCK_UNRESOLVED` 拒绝。变异：去掉取处置 → 失败。
+- **实测中的一处更正**：假驱动超时后会话服务回的处置是 `confirmed`——它的回合已经结束，没有在途的东西可停。所以「超时必然落阻断」是错的；要不要落阻断由停止处置决定。
+
+### 7.5 停止阻断检查改用任务级的现成函数
+
+- **问题**：交付自己扫子运行上的阻断，漏掉了任务自身的 `blockedReason`（任务执行器的停止闸门会把未核实的停止写在 Task 上）。
+- **改成**：用 `getTaskUnresolvedStopBlockReason(store, task)`，与任务执行器的闸门同一口径。用例：Task 自身带阻断、没有任何子运行被阻断时拒绝委派。变异：退回只扫子运行 → 1 条失败。
+
+### 7.6 会话用完即关
+
+- **问题**：一笔委派开一个会话，用完不关，全靠宿主 30 分钟的空闲回收。一个十节点的图会留下十个驻留的原生进程。
+- **改成**：回合正常结束后关闭会话；停止已确认或已可靠隔离的也关；停止未核实的保留现场；派发前被拒的关掉那个没用过的会话。用例：成功后驱动已关闭。变异：去掉关闭 → 1 条失败；被拒后不关 → 1 条失败。
+
+### 7.7 核对过、没有改的
+
+- **非标量输出不做结构校验**：这个仓库的 Kit 设计是把结构校验交给图里的显式校验步骤（如 `story.validate`），没有中心化的 Schema 注册表。端口层不虚构一个。真实 Kit 必须自带校验步骤，否则真实模型的畸形输出会被当成产物登记——这要写进 Kit 编写规范。
+- **提示词只给 SchemaRef 的名字、不给结构**：同上，没有注册表可查。结构由 Kit 的 `goal` 文本与 `acceptance` 负责。真实运行前这是 Kit 编写者必须处理的。
+- **`budget` + 订阅计费一律拒绝**：保守且可回退，但意味着声明了 budget 的节点在订阅 Runtime（本机 Codex 就是）上一律跑不了。夹具 Kit 目前都没声明 budget，暂不阻塞。budget 在订阅口径下该怎么读，是一个待定的设计问题。
+- **能力名只认 `agent_session_execution`**：三组夹具 Kit 的能力名（`video_generation` 等）在真实端口下一律被拒。这是如实的——没有任何验证记录能支撑它们。真实端口的双 Runtime 交接要用声明 `agent_session_execution` 的 Kit 来验。
+- **ZCode 那条线给 `cli_zcode` 补了会话适配器验证机制**（`feat/zcode-runtime-channel`）。合并后 `sessionAdapterFingerprint('cli_zcode')` 不再是 null，端口在验证记录新鲜且已授权时会接受它——决定 5 的前提随之变化，合并时核对。
+
+### 7.8 修正后的验证
+
+环境同 §2。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | 通过（node + web） |
+| `pnpm vitest run`（05A 两个文件 + v15-04 九个文件 + 费用 / 护栏 / 执行器相关：core-06-actual-costs、cost-reservation-bridge、cost-reservation-rpc、fix-01-expired-reservation-reentry、db-migration-v23、cost-authorization、rel-07-usage-budget、native-session-executor、manager-cost-gate、bot-manager-cost） | 21 files passed，153 tests passed（`v15-05a-delegation-port` 由 18 条增至 23 条；`core-06-actual-costs` 增 1 条） |
+| 全量 `pnpm test` | 未跑（合并进 `feat/v1.5-05-ade-execution` 之后统一跑） |
+
+变异检查共 9 项（MA–MI），每一项都有对应用例失败，明细分列在上面各条里。做法同 §2.3：临时改源码、跑、从字节副本恢复。
+
+### 7.9 对原始报告的更正
+
+- 决定 8「与 manager 调用同口径」：记账时点上原来不同口径，已按 §7.2 改成同口径。
+- §6 第 5 条「本分支未触碰 guardrail-engine.ts，合并无交叠」：复审动了 `guardrail-engine.ts`（§7.1，加一个可选入参）。
+- 真实 Codex 那一次（§2.4）是在修正之前跑的，结论（只读、未知费用记未知、无美元扣费）不受这些修正影响；修正后没有重跑真实 Codex，合并后再跑一次并记进合并分支的证据。

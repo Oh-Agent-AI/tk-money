@@ -12,7 +12,9 @@
  *    由驱动与宿主统一授权入口决定（Codex 驱动固定只读沙箱 + approvalPolicy never）；
  * 5. 返回值按节点声明的 outputs 校验，不符合就失败，不登记结果；
  * 6. cancelAgent 停止在途执行并按 REL-10 分类：unconfirmed / in_flight 时落停止阻断，
- *    不报告已停止；同一归属 Task 在阻断解决前拒绝新的委派。
+ *    不报告已停止；同一归属 Task 在阻断解决前拒绝新的委派。调用发出之后没有正常收尾
+ *    （取消、超时、驱动失败）同样先取停止处置，不留给下一个调用去猜；
+ * 7. 打开会话要等外部握手，派发前再过一次费用闸门；会话用完即关，停止未确认的保留现场。
  *
  * 图内不得新建经营 Task；协调器怎么调用本端口（取消信号、拒绝后的账本处理）由宿主装配层负责。
  */
@@ -41,6 +43,7 @@ import { automationSpendSummary } from '../bot/manager-cost-gate'
 import { getProductionReservation, recordActualCost, releaseReservation } from '../db/actual-costs'
 import { setAgentRunStopBlock } from '../db/agent-runs'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
 import type { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { extractJsonValue } from '../runtime/cli-runner'
@@ -91,6 +94,8 @@ export interface DelegationAgentSessions {
     options?: { timeoutMs?: number; settleTimeoutMs?: number }
   ): Promise<AgentRunStopResult>
   sessionAdapterFingerprint(runtimeId: string): SessionAdapterFingerprint | null
+  /** 结束会话（不再答复挂起的权限请求，释放驻留驱动）。 */
+  close(sessionId: string): void
 }
 
 export interface WorkflowAgentDelegationPortOptions {
@@ -204,10 +209,38 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       const message = '委派在调用发出之前已被取消，没有发生任何调用'
       this.releaseUnboundReservation(reservationId, message)
       this.finalizeRun(runId, 'cancelled', message)
+      this.closeSessionQuietly(session.id)
       throw refuse('CANCELLED_BEFORE_DISPATCH', message)
     }
+    // 打开会话要等外部握手，这段时间里费用授权可能已被撤销。提示词还没发出，派发前再过一次闸门；
+    // 仍不通过就是明确的调用前拒绝（释放预占），不得带着过期的那次放行把提示词发出去
+    const recheck = this.recheckCostGate(request, runtimeId, decision, reservationId)
+    if (!recheck.ok) {
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      const message = `会话已打开，但派发前费用闸门不再放行：[${recheck.code}] ${recheck.reason}`
+      this.releaseUnboundReservation(reservationId, message)
+      this.finalizeRun(runId, 'failed', message)
+      this.closeSessionQuietly(session.id)
+      throw refuse(recheck.code, message)
+    }
+    // 订阅计费按「今日调用次数」限额：调用一发出就该计数。等完成再记的话，并行的那几笔互相看不见，
+    // 会越过每日上限。与管家调用同口径——调用前先记一笔未知金额的凭证（不带运行维度：账本不收
+    // 运行中的运行），完成后的那笔记账与之是同一笔（按操作键幂等）
+    if (decision.mode === 'subscription') {
+      try {
+        this.recordSubscriptionCall(task.projectId, runtimeId, decision, opKey)
+      } catch (error) {
+        // 记不上这笔调用就不发：发出去了却不在账上，比拒绝更糟
+        if (signal) signal.removeEventListener('abort', onExternalAbort)
+        const message = `订阅调用记账失败，委派未发出：${error instanceof Error ? error.message : String(error)}`
+        this.finalizeRun(runId, 'failed', message)
+        this.closeSessionQuietly(session.id)
+        throw refuse('COST_RECORD_FAILED', message)
+      }
+    }
 
-    let sendResult: AgentSessionSendResult
+    let sendResult: AgentSessionSendResult | null = null
+    let sendError: unknown = null
     try {
       sendResult = await this.sessions.send(session.id, this.composePrompt(request), {
         runId,
@@ -215,13 +248,41 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         signal: abortController.signal
       })
     } catch (error) {
-      // 调用已发出后的失败：结果未知，预占保留待对账；不得包装成调用前拒绝
-      this.settleInterruptedTurn(runId, decision.mode, error)
-      throw error
+      sendError = error
     } finally {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
     }
-    return this.settleSendResult(request, task, runId, runtimeId, decision, opKey, reservationId, sendResult)
+    if (sendError !== null || sendResult!.stopReason !== 'end_turn') {
+      // 调用已发出、但没有正常收尾（取消、超时、驱动失败）：回合可能还在跑，结果未知。
+      // 先取 REL-10 的停止处置——未确认或在途未结算由 cancelAgent 落停止阻断——再落运行行终态；
+      // 预占保留待对账。不得包装成调用前拒绝
+      const reason =
+        sendError !== null
+          ? sendError instanceof Error
+            ? sendError.message
+            : String(sendError)
+          : `委派回合未正常完成（stopReason=${sendResult!.stopReason}）`
+      const cancelled =
+        sendError === null
+          ? sendResult!.stopReason === 'cancelled'
+          : sendError instanceof Error && (sendError.name === 'AbortError' || /cancel|取消/i.test(sendError.message))
+      const stop = await this.cancelAgent(runId)
+      const message = this.interruptedMessage(decision.mode, reason, stop)
+      this.finalizeRun(runId, cancelled ? 'cancelled' : 'failed', message)
+      // 停止已确认或已可靠隔离：会话可以收掉；未确认的保留现场供核实
+      if (stop && (stop.disposition === 'confirmed' || stop.disposition === 'isolated')) {
+        this.closeSessionQuietly(session.id)
+      }
+      if (sendError !== null) throw sendError
+      throw new Error(message)
+    }
+    try {
+      return this.settleSendResult(request, task, runId, runtimeId, decision, opKey, reservationId, sendResult!)
+    } finally {
+      // 回合已经正常结束：会话用完即关，不让每一笔委派都留一个驻留的原生进程等空闲回收。
+      // 停止结果未核实的运行除外——保留现场
+      if (!this.store.getAgentRun(runId)?.stopBlockedReason) this.closeSessionQuietly(session.id)
+    }
   }
 
   /** 请求停止一次委派并按 REL-10 分类处置；引用不是本端口创建的运行时返回 null。 */
@@ -295,7 +356,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         `归属 Task「${task.id}」处于 ${task.status}，不在可执行状态（todo/running）；先经人工处理回到待开始再委派`
       )
     }
-    const stopBlockReason = this.taskStopBlockReason(task.id)
+    // 任务级的未核实停止阻断：任务自身的阻断文案与子运行上的阻断都算，口径与任务执行器的闸门一致
+    const stopBlockReason = getTaskUnresolvedStopBlockReason(this.store, task)
     if (stopBlockReason) {
       throw refuse(
         'STOP_BLOCK_UNRESOLVED',
@@ -303,11 +365,6 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       )
     }
     return task
-  }
-
-  private taskStopBlockReason(taskId: string): string | null {
-    const blocked = this.store.listAgentRuns(taskId).find((run) => Boolean(run.stopBlockedReason))
-    return blocked?.stopBlockedReason ?? null
   }
 
   // ==================== Runtime 选择 ====================
@@ -406,6 +463,44 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       needsReconciliation: spend.expiredCount > 0,
       subscriptionCallsToday: spend.subscriptionCallsToday
     })
+    return this.costGateVerdict(request, runtimeId, decision)
+  }
+
+  /**
+   * 派发前的第二次费用闸门。核对时把本次自己刚预占的金额从已占用里扣掉：预占已经占过一次上限，
+   * 不扣的话这次核对会被自己挤爆，报出一个并不存在的「上限不足」。
+   */
+  private recheckCostGate(
+    request: AgentDelegationRequest,
+    runtimeId: string,
+    first: AllowedCostDecision,
+    reservationId: string | null
+  ): CandidateCheck {
+    const authorization = getCostAuthorization(this.store, request.projectId)
+    const spend = automationSpendSummary(this.store, request.projectId)
+    const decision = decideAutomationCost({
+      authorization,
+      runtimeId,
+      currency: authorization.currency,
+      committedUsd: reservationId ? Math.max(0, spend.committedUsd - first.reserveUsd) : spend.committedUsd,
+      needsReconciliation: spend.expiredCount > 0,
+      subscriptionCallsToday: spend.subscriptionCallsToday
+    })
+    if (decision.allowed) return { ok: true, decision: first }
+    // 授权状态在握手期间变了：这与具体 Runtime 无关，按调用前拒绝原样报出闸门的拒绝码
+    return {
+      ok: false,
+      code: decision.code,
+      reason: `${decision.reason}（${decision.resolution}）`,
+      projectLevel: true
+    }
+  }
+
+  private costGateVerdict(
+    request: AgentDelegationRequest,
+    runtimeId: string,
+    decision: CostGateDecision
+  ): CandidateCheck {
     if (!decision.allowed) {
       // 授权撤销、计费方式未确认、上限用尽、待对账：与具体 Runtime 无关，不再尝试下一候选
       return {
@@ -475,7 +570,9 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         operationKey: opKey,
         capEvidenceRef: `authorization:${decision.authorizationId}:per_call_cap`,
         runId,
-        ttlMs: 24 * 60 * 60 * 1000
+        ttlMs: 24 * 60 * 60 * 1000,
+        // 不带授权 ID 的预占对费用闸门的已占用统计不可见，后面的委派会越过项目上限
+        authorizationId: decision.authorizationId
       }
     )
   }
@@ -490,6 +587,27 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     } catch {
       // 释放失败不掩盖原始错误：预占留在待对账，等待人工核实
     }
+  }
+
+  /** 订阅调用发出前的计数凭证：金额未知，按操作键幂等，不带任务与运行维度。 */
+  private recordSubscriptionCall(
+    projectId: string,
+    runtimeId: string,
+    decision: AllowedCostDecision,
+    opKey: string
+  ): void {
+    recordActualCost(this.store, {
+      projectId,
+      provider: runtimeId,
+      category: 'production',
+      occurredAt: new Date(this.now()).toISOString(),
+      source: 'automation',
+      evidenceRef: opKey,
+      amount: null,
+      reason: '订阅额度内的委派调用已发出，费用无法分摊，保持未知',
+      costSource: 'subscription',
+      authorizationId: decision.authorizationId
+    })
   }
 
   /** 回合有明确结局（end_turn）后的收尾：先校验输出，再落运行终态，最后按计费方式记账。 */
@@ -512,13 +630,6 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         // 供应商确实完成了这次调用：费用如实记账（未知保持未知），结果不登记
         this.recordOutcomeReceipt(task, runId, runtimeId, decision, opKey, reservationId, this.usageOf(sendResult))
       }
-      throw new Error(message)
-    }
-    if (sendResult.stopReason !== 'end_turn') {
-      // 取消/超时/未知结局：供应商侧结果不明，不记账、不虚报成功，预占原样保留
-      const status = sendResult.stopReason === 'cancelled' ? 'cancelled' : 'failed'
-      const message = `委派回合未正常完成（stopReason=${sendResult.stopReason}）；结果未知，预占与对账状态不变`
-      this.finalizeRun(runId, status, message)
       throw new Error(message)
     }
     const usage = this.usageOf(sendResult)
@@ -548,20 +659,31 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     return { executionRef: runId, output: parsed, usage }
   }
 
-  /** 调用发出之后被打断（取消 / 超时 / 驱动失败）：运行行落终态，预占原样保留待对账。 */
-  private settleInterruptedTurn(
-    runId: string,
+  /** 调用发出之后被打断时的运行行说明：原因、REL-10 的停止处置，以及预占的去向。 */
+  private interruptedMessage(
     mode: AllowedCostDecision['mode'],
-    error: unknown
-  ): void {
-    const aborted =
-      error instanceof Error && (error.name === 'AbortError' || /cancel|取消/i.test(error.message))
-    const message = error instanceof Error ? error.message : String(error)
-    const detail =
-      mode === 'pay_as_you_go'
-        ? `${message}；按量付费预占保留待对账，不得按未扣费释放`
-        : message
-    this.finalizeRun(runId, aborted ? 'cancelled' : 'failed', detail)
+    reason: string,
+    stop: AgentDelegationStopReport | null
+  ): string {
+    const disposition = stop?.disposition
+    const stopNote =
+      disposition === undefined
+        ? ''
+        : disposition === 'confirmed' || disposition === 'isolated'
+          ? `；停止处置 ${disposition}`
+          : `；停止处置 ${disposition}（未确认，已落停止阻断；阻断解决前该归属 Task 不接受新的委派）`
+    const hold =
+      mode === 'pay_as_you_go' ? '；按量付费预占保留待对账，不得按未扣费释放' : ''
+    return `${reason}${stopNote}${hold}`
+  }
+
+  /** 用完即关：一笔委派只开一个会话，正常结束后不留驻留进程。关闭失败不改变执行结果。 */
+  private closeSessionQuietly(sessionId: string): void {
+    try {
+      this.sessions.close(sessionId)
+    } catch {
+      // 关闭失败不掩盖原始结果：会话留给宿主的空闲回收
+    }
   }
 
   private recordOutcomeReceipt(

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { ActualCostInput, ToolSpec } from '../../shared/contracts'
 import { hasUnreconciledProductionCost, listActualCosts, pendingProductionUsd, recordActualCost, setProductionBudget } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
+import { automationSpendSummary } from '../bot/manager-cost-gate'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
 
@@ -437,6 +438,26 @@ describe('CORE-06 实际成本与预算', () => {
       expect(f.store.listProductionReservations(f.project.id, { status: 'settled', skuId: f.sku.id }))
         .toHaveLength(3)
       expect(f.store.listProductionReservations(f.project.id, 'settled')).toHaveLength(3)
+    } finally {
+      f.store.close()
+    }
+  })
+})
+
+describe('费用预占与自动化费用闸门', () => {
+  it('带授权 ID 的预占计入费用闸门的已占用金额', () => {
+    const f = budgetFixture({ daily: 50, monthly: 500, skuDaily: 50, accountDaily: 50 })
+    try {
+      expect(automationSpendSummary(f.store, f.project.id).committedUsd).toBe(0)
+      const decision = f.guard.reserveProduction(f.input(2), {
+        provider: '供应商',
+        operationKey: 'op-under-authorization',
+        capEvidenceRef: 'fixture-cap',
+        authorizationId: 'auth-fixture'
+      })
+      expect(decision.allowed).toBe(true)
+      // 费用闸门只统计带授权 ID 的预占：按项目授权发起的调用必须带上，否则它的占用对上限检查不可见
+      expect(automationSpendSummary(f.store, f.project.id).committedUsd).toBe(2)
     } finally {
       f.store.close()
     }

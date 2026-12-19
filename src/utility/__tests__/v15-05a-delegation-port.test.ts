@@ -213,6 +213,8 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
       expect(receipts).toHaveLength(1)
       expect(receipts[0]!.amountUsd).toBe(0)
       expect(receipts[0]!.costSource).toBe('free')
+      // 回合正常结束：会话用完即关，不留一个驻留驱动等空闲回收
+      expect(fx.drivers[0]!.isClosed).toBe(true)
     } finally {
       fx.dispose()
     }
@@ -712,7 +714,11 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
         stopRun: async () => {
           throw new Error('不应被调用')
         },
-        sessionAdapterFingerprint: (id) => fx.service.sessionAdapterFingerprint(id)
+        sessionAdapterFingerprint: (id) => fx.service.sessionAdapterFingerprint(id),
+        // 会话根本没打开：不该有东西要关
+        close: () => {
+          throw new Error('不应被调用')
+        }
       }, '/tmp/tk-05a-unused')
       let caught: unknown
       try {
@@ -733,22 +739,28 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
     }
 
     // 回合超时：请求可能已经到达供应商 → 结果未知 → 预占保留且未绑定凭证
-    const fx2 = setup({
+    const timedOut = (): FakeBehavior => ({
       reply: () => {
         throw Object.assign(new Error('回合在时限内未完成'), { name: 'TimeoutError' })
       }
     })
-    try {
-      seedVerified(fx2, 'cli_codex')
-      confirmCostAuthorization(fx2.store, {
-        projectId: fx2.projectId,
+    const confirmPayAsYouGo = (fx: Fixture): void => {
+      seedVerified(fx, 'cli_codex')
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
         billingMode: 'pay_as_you_go',
         allowedRuntimeIds: ['cli_codex'],
         extraSpendCapUsd: 5,
         perCallCapUsd: 1,
         perCallCapEvidenceRef: 'evidence:test'
       })
-      setProductionBudget(fx2.store, { projectId: fx2.projectId, dailyUsd: 50, monthlyUsd: 500 })
+      setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+    }
+
+    // 情形一：超时之后停手得到确认（这个驱动的回合已经结束，没有在途的东西）——不落阻断
+    const fx2 = setup(timedOut())
+    try {
+      confirmPayAsYouGo(fx2)
       let caught: unknown
       try {
         await fx2.port.executeAgent(delegationRequest(fx2, { runtime: 'cli_codex' }))
@@ -761,9 +773,229 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
       expect(reservations).toHaveLength(1)
       expect(reservations[0]!.status).toBe('reserved')
       expect(reservations[0]!.receiptId).toBeNull()
-      expect(fx2.store.listAgentRuns(fx2.taskId)[0]!.status).toBe('failed')
+      const run = fx2.store.listAgentRuns(fx2.taskId)[0]!
+      expect(run.status).toBe('failed')
+      // 调用发出之后没有正常收尾：端口取了 REL-10 的停止处置并如实写进运行行
+      expect(run.errorMessage).toContain('回合在时限内未完成')
+      expect(run.errorMessage).toContain('停止处置 confirmed')
+      expect(run.errorMessage).toContain('按量付费预占保留待对账')
+      expect(run.stopBlockedReason).toBeNull()
+      expect(fx2.drivers[0]!.isClosed).toBe(true)
     } finally {
       fx2.dispose()
+    }
+
+    // 情形二：超时了，但确认不了运行时已经停手——落停止阻断，阻断解决前同一归属 Task 不接受新委派
+    const fx3 = setup({
+      ...timedOut(),
+      closeSession: async () => ({
+        outcome: 'timeout',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'session_close',
+        descendants: 'unknown',
+        processExited: false,
+        detail: 'session/close timed out waiting for peer'
+      })
+    })
+    try {
+      confirmPayAsYouGo(fx3)
+      let caught: unknown
+      try {
+        await fx3.port.executeAgent(delegationRequest(fx3, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).not.toBeInstanceOf(DelegationRefusedError)
+      const run = fx3.store.listAgentRuns(fx3.taskId)[0]!
+      expect(run.status).toBe('failed')
+      expect(run.errorMessage).toContain('停止处置 unconfirmed')
+      expect(run.stopBlockedReason).toBeTruthy()
+      expect(listProductionReservations(fx3.store, fx3.projectId)[0]!.status).toBe('reserved')
+      // 不能让下一笔调用去赌上一笔已经停了
+      let again: unknown = null
+      try {
+        await fx3.port.executeAgent(delegationRequest(fx3, { runtime: 'cli_codex' }))
+      } catch (error) {
+        again = error
+      }
+      expect(again).toBeInstanceOf(DelegationRefusedError)
+      expect((again as DelegationRefusedError).code).toBe('STOP_BLOCK_UNRESOLVED')
+      expect(fx3.drivers).toHaveLength(1)
+    } finally {
+      fx3.dispose()
+    }
+  })
+
+  it('AT16：打开会话的握手期间授权被撤销——派发前再过一次闸门，提示词不发出，预占释放', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'pay_as_you_go',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 5,
+        perCallCapUsd: 1,
+        perCallCapEvidenceRef: 'evidence:test'
+      })
+      setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+      // 真实会话服务，只在「会话打开之后、返回之前」这一刻撤销授权：模拟握手那几秒里 CEO 撤了权
+      const service = fx.service
+      const revoking = {
+        openForRun: async (input: Parameters<AgentSessionService['openForRun']>[0]) => {
+          const session = await service.openForRun(input)
+          revokeCostAuthorization(fx.store, fx.projectId, '握手期间撤权')
+          return session
+        },
+        send: (id: string, text: string, options?: Parameters<AgentSessionService['send']>[2]) =>
+          service.send(id, text, options),
+        cancelRun: (id: string) => service.cancelRun(id),
+        stopRun: async (id: string, options?: { timeoutMs?: number; settleTimeoutMs?: number }) =>
+          service.stopRun(id, options),
+        sessionAdapterFingerprint: (id: string) => service.sessionAdapterFingerprint(id),
+        close: (id: string) => service.close(id)
+      }
+      const port = new WorkflowAgentDelegationPort(fx.store, revoking, fx.drivers[0]?.driverOptions.workDir ?? '')
+      let caught: unknown
+      try {
+        await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_AUTHORIZATION_REVOKED')
+      // 会话打开了，但提示词没有发出
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      // 明确未扣费：预占释放，运行行落 failed
+      const reservations = listProductionReservations(fx.store, fx.projectId)
+      expect(reservations).toHaveLength(1)
+      expect(reservations[0]!.status).toBe('released')
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('按量付费：上限刚好够这一笔时，派发前的第二次核对不会被自己的预占挤掉', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'pay_as_you_go',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 1,
+        perCallCapUsd: 1,
+        perCallCapEvidenceRef: 'evidence:test'
+      })
+      setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+      // 假驱动不带用量：这笔委派完成后费用保持未知，预占保留待对账（不是 0，也不是已结算）
+      const result = await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(result.output).toEqual({ report: '默认报告' })
+      expect(result.usage).toEqual({ costStatus: 'unknown', costUsd: null, model: 'fake-model' })
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+      expect(fx.store.getAgentRun(result.executionRef)?.status).toBe('succeeded')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('按量付费的预占计入项目上限：上限只够一笔时，第二笔在打开会话之前被拒', async () => {
+    const fx = setup()
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'pay_as_you_go',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 1,
+        perCallCapUsd: 1,
+        perCallCapEvidenceRef: 'evidence:test'
+      })
+      setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+      await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex', nodeId: 'step-1' }))
+      // 第一笔完成后费用仍未知：预占保留，仍占着项目的额外支出上限
+      expect(listProductionReservations(fx.store, fx.projectId)[0]!.status).toBe('reserved')
+      let caught: unknown = null
+      try {
+        await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex', nodeId: 'step-2' }))
+      } catch (error) {
+        caught = error
+      }
+      // 预占不带授权 ID 时，它在费用闸门的已占用统计里是不存在的：第二笔会被放行，上限形同虚设
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_CAP_EXCEEDED')
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.store.listAgentRuns(fx.taskId)).toHaveLength(1)
+      expect(listProductionReservations(fx.store, fx.projectId)).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('订阅计费按调用次数限额：在途的那一笔也计数，并行的一笔在发出前被拒', async () => {
+    const fx = setup({
+      reply: () =>
+        new Promise<AgentPromptResult>(() => {
+          // 第一笔一直不返回：它已经发出、还没完成
+        })
+    })
+    try {
+      seedVerified(fx, 'cli_codex')
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'subscription',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 0,
+        subscriptionSource: 'ChatGPT 订阅',
+        subscriptionDailyCallLimit: 1
+      })
+      const pending = fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex', nodeId: 'step-1' }))
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+      // 完成后再计数的话，这时账上是 0 次：第二笔会被放行，每日上限 1 次形同虚设
+      let caught: unknown = null
+      try {
+        await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex', nodeId: 'step-2' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_SUBSCRIPTION_QUOTA_EXHAUSTED')
+      expect(fx.drivers).toHaveLength(1)
+      // 账上只有已发出的那一笔：金额未知，不是 0
+      const receipts = listActualCosts(fx.store, fx.projectId)
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]!.costSource).toBe('subscription')
+      expect(receipts[0]!.amountUsd).toBeNull()
+      void pending
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('归属 Task 自身带着未核实的停止阻断：即使没有任何子运行被阻断，也拒绝新的委派', async () => {
+    const fx = setup()
+    try {
+      confirmFreeAuth(fx, ['cli_codex'])
+      seedVerified(fx, 'cli_codex')
+      // 任务执行器的停止闸门把未核实的停止写在 Task 上；这里没有任何 workflow 委派运行
+      fx.store.updateTask({ taskId: fx.taskId, blockedReason: '停止未确认（别的执行入口留下的阻断）' })
+      let caught: unknown = null
+      try {
+        await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('STOP_BLOCK_UNRESOLVED')
+      expect(fx.drivers).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)).toHaveLength(0)
+    } finally {
+      fx.dispose()
     }
   })
 
