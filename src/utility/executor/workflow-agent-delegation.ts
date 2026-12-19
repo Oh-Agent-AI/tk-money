@@ -222,7 +222,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
       // 会话没建立、提示词没有发出：供应商没有被调用，明确未扣费——释放预占并按调用前拒绝处理
       const message = `会话打开失败，委派未发出：${error instanceof Error ? error.message : String(error)}`
-      this.releaseUnboundReservation(reservationId, message)
+      this.releaseUnboundReservation(reservationId, runId, message)
       this.finalizeRun(runId, 'failed', message)
       throw refuse('SESSION_OPEN_FAILED', message)
     }
@@ -240,7 +240,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     )
     if (!verdict.ok) {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
-      this.releaseUnboundReservation(reservationId, verdict.reason)
+      this.releaseUnboundReservation(reservationId, runId, verdict.reason)
       this.finalizeRun(runId, verdict.cancelled ? 'cancelled' : 'failed', verdict.reason)
       this.closeSessionQuietly(session.id)
       throw refuse(verdict.code, verdict.reason)
@@ -721,6 +721,15 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     if (!reservation.allowed || !reservation.reservationId) {
       throw refuse('COST_RESERVATION_FAILED', `按量付费的费用预占未成功：${reservation.reason}`)
     }
+    // 护栏对同一业务键的活跃预占是「参数一致就复用」：复用来的那笔属于另一次运行（在途的，或者结果未知
+    // 留着待对账的），本次运行不能拿它当自己的预占往下走——派发前核对会发现运行对不上，把它释放掉，
+    // 在途的那笔就没了预占，之后同一笔逻辑操作还能再发一次（复审修正 WF-16）。同一笔逻辑操作不重复发出
+    if (reservation.reservationReused) {
+      throw refuse(
+        'COST_RESERVATION_IN_USE',
+        `业务操作 ${opKey} 已有一笔${reservation.reservationStatus === 'reserved' ? '在途' : '活跃'}的费用预占 ${reservation.reservationId}，属于另一次运行；同一笔逻辑操作不重复发出，等原运行结束后按结果对账，或人工核实未扣费后释放再执行`
+      )
+    }
     return reservation.reservationId
   }
 
@@ -754,20 +763,20 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   }
 
   /**
-   * 只释放还没有绑定凭证的预占；已绑定凭证的只能按实际金额结算，这是账本的既有规则。
+   * 只释放本次运行自己预占、还没有绑定凭证的预占；已绑定凭证的只能按实际金额结算，这是账本的既有规则。
+   * 归属在释放事务内核对（expectedRunId）：只有创建并持有这笔预占的运行才能自动释放它。
    * 调用它的地方都停在「提示词还没有发出」：供应商没有被调用，过期的预占也按明确未扣费释放。
    * 不释放的话，同一操作键不能再预占，整个项目的付费调用都会被这笔「待对账」挡住。
    */
-  private releaseUnboundReservation(reservationId: string | null, reason: string): void {
+  private releaseUnboundReservation(reservationId: string | null, runId: string, reason: string): void {
     if (!reservationId) return
-    const reservation = getProductionReservation(this.store, reservationId)
-    if (!reservation || reservation.receiptId) return
     try {
       releaseReservation(this.store, reservationId, reason, WORKFLOW_DELEGATION_TRIGGERED_BY, {
-        confirmNotCharged: true
+        confirmNotCharged: true,
+        expectedRunId: runId
       })
     } catch {
-      // 释放失败不掩盖原始错误：预占留在待对账，等待人工核实
+      // 释放失败不改变结论：不是本次运行的、已绑定凭证的、状态已变的预占都原样留给对账，不掩盖原始错误
     }
   }
 

@@ -462,4 +462,77 @@ describe('费用预占与自动化费用闸门', () => {
       f.store.close()
     }
   })
+
+  it('自动释放带归属声明：只能释放属于本次运行的预占，别的运行的在途预占原样保留', () => {
+    const f = budgetFixture({ daily: 50, monthly: 500, skuDaily: 50, accountDaily: 50 })
+    try {
+      // 护栏新建预占时要求运行处于 running（端口也是先建运行、再预占）
+      const running = (inputVersion: string) =>
+        f.store.createAgentRun({
+          taskId: f.task.id,
+          projectId: f.project.id,
+          agentRole: 'coordinator',
+          runtimeId: 'cli_codex',
+          triggeredBy: 'test',
+          status: 'running',
+          inputVersion
+        }).id
+      const holder = { id: running('release-owner-1') }
+      const other = { id: running('release-owner-2') }
+      const first = f.guard.reserveProduction(f.input(1), {
+        provider: '供应商',
+        operationKey: 'op-owned-by-holder',
+        capEvidenceRef: 'fixture-cap',
+        runId: holder.id
+      })
+      expect(first.allowed).toBe(true)
+
+      // 另一次运行拿着同一个预占标识来释放：事务内拒绝，状态、凭证、审计都不动
+      expect(() =>
+        f.store.releaseReservation(
+          first.reservationId!,
+          '派发前核对不通过',
+          'workflow_delegation',
+          { confirmNotCharged: true, expectedRunId: other.id }
+        )
+      ).toThrow(/不属于运行/)
+      expect(f.store.listProductionReservations(f.project.id)[0]).toMatchObject({
+        id: first.reservationId, status: 'reserved', runId: holder.id, receiptId: null
+      })
+      expect(
+        f.store.listAuditLogs(f.project.id, 300).filter((log) => log.eventType === 'production_cost_reservation_released')
+      ).toHaveLength(0)
+      // 释放之后同一业务键还是不能重新预占：在途的那笔仍然挡着
+      expect(f.guard.reserveProduction(f.input(1), {
+        provider: '供应商',
+        operationKey: 'op-owned-by-holder',
+        capEvidenceRef: 'fixture-cap',
+        runId: other.id
+      })).toMatchObject({ allowed: true, reservationReused: true, reservationId: first.reservationId })
+
+      // 持有它的那次运行来释放：放行
+      const released = f.store.releaseReservation(
+        first.reservationId!,
+        '提示词没有发出，供应商未被调用',
+        'workflow_delegation',
+        { confirmNotCharged: true, expectedRunId: holder.id }
+      )
+      expect(released.status).toBe('released')
+      // 已经释放的再调一次（哪怕归属对不上）不报错、不改变状态
+      expect(
+        f.store.releaseReservation(first.reservationId!, '重复调用', 'workflow_delegation', { expectedRunId: other.id }).status
+      ).toBe('released')
+
+      // 人工释放不带归属声明：任何预占都能释放（人工核对过），行为不变
+      const second = f.guard.reserveProduction(f.input(1), {
+        provider: '供应商',
+        operationKey: 'op-manual-release',
+        capEvidenceRef: 'fixture-cap',
+        runId: holder.id
+      })
+      expect(f.store.releaseReservation(second.reservationId!, '人工核实未扣费').status).toBe('released')
+    } finally {
+      f.store.close()
+    }
+  })
 })

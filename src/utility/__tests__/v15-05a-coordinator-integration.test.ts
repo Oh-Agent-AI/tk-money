@@ -24,6 +24,7 @@ import {
   type DelegationAgentSessions
 } from '../executor/workflow-agent-delegation'
 import type { AdeExecutionPort, AgentDelegationRequest } from '../workflow/ade-execution-port'
+import { DelegationRefusedError } from '../workflow/ade-execution-port'
 import { AuthorityDeniedError, AuthorityGrant } from '../workflow/authority'
 import { RequestConflictError, WorkflowRunCoordinator } from '../workflow/run'
 import { ReceiptStore } from '../workflow/receipts'
@@ -666,6 +667,75 @@ describe('V1.5-05 · 复审修正 WF-13 / WF-14（协调器 + 真实端口）', 
       expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
       expect(reservationStatuses(fx)).toEqual(['released', 'reserved'])
     } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/**
+ * 第七轮复审修正 WF-16：协调器这边看到的「同一业务键已有在途预占」。
+ * retryItem 不看条目上结果未明的调用：在途的那笔被打断、预占留着待对账时，重试同一个步骤会走到端口，
+ * 护栏复用那笔预占——端口必须在打开会话之前拒绝，并且不动那笔预占。
+ */
+describe('V1.5-05 · 复审修正 WF-16（协调器 + 真实端口）', () => {
+  it('调用在途时同一步骤又派了一次：第二次以 COST_RESERVATION_IN_USE 被拒、意图当场了结，在途那笔的预占不动', async () => {
+    // 用对象持有结束函数：闭包里的赋值不参与 TS 的控制流收窄
+    const endTurn: { fn: (() => void) | null } = { fn: null }
+    const fx = setup(
+      () =>
+        new Promise<AgentPromptResult>((resolve) => {
+          endTurn.fn = () => resolve({ stopReason: 'end_turn', text: '{"report":"在途的那一笔"}' })
+        })
+    )
+    try {
+      confirmPayAsYouGoCodex(fx)
+      const assembled = assemble(fx)
+      const assoc = assembled.start('wf16-same-operation-key-twice')
+      // 第一个委派在途：提示词已发出，结果还没回来
+      await waitFor(() => fx.drivers[0]?.promptCalls.length === 1)
+      const held = listProductionReservations(fx.store, fx.projectId)[0]!
+      expect(held.status).toBe('reserved')
+
+      // 同一个步骤、同一个操作键，经同一个端口再派一次（协调器生成的键与第一次相同）
+      const first = assembled.coordinator.status(assoc.runId).items[0]!
+      const key = first.receiptRefs?.['delegate'] ?? first.unresolvedCalls?.[0]
+      expect(key).toBeTruthy()
+      let caught: unknown = null
+      try {
+        await fx.port.executeAgent({
+          projectId: fx.projectId,
+          taskId: fx.taskId,
+          workflowRunId: assoc.runId,
+          itemId: 'only',
+          nodeId: 'only',
+          goal: '读输入并返回只读摘要',
+          requires: ['agent_session_execution'],
+          skills: [],
+          acceptance: [],
+          inputs: {},
+          outputs: { report: 'string' },
+          revision: 1,
+          operationKey: key,
+          runtime: 'cli_codex'
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(DelegationRefusedError)
+      expect((caught as DelegationRefusedError).code).toBe('COST_RESERVATION_IN_USE')
+      // 没有第二个会话，在途那笔的预占原样不动
+      expect(fx.drivers).toHaveLength(1)
+      expect(
+        listProductionReservations(fx.store, fx.projectId).map((entry) => [entry.id, entry.status, entry.runId])
+      ).toEqual([[held.id, 'reserved', held.runId]])
+
+      // 在途的那一笔照常完成：整条运行只发生一次真实调用
+      endTurn.fn?.()
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(assembled.coordinator.status(assoc.runId).batchStatus).toBe('succeeded')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+    } finally {
+      endTurn.fn?.()
       fx.dispose()
     }
   })

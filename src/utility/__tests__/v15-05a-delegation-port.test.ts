@@ -23,7 +23,8 @@ import type {
 } from '../agent-session/session-handle'
 import type { AgentStopResult } from '../agent-session/stop-result'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
-import { listActualCosts, listProductionReservations, releaseReservation, setProductionBudget } from '../db/actual-costs'
+import { clearAgentRunStopBlock } from '../db/agent-runs'
+import { listActualCosts, listProductionReservations, releaseReservation, settleReservation, setProductionBudget } from '../db/actual-costs'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { recordActualCost } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
@@ -1720,6 +1721,185 @@ describe('V1.5-05A · 复审修正 WF-13 / WF-14 / WF-15（派发前核对）', 
       expect(statusesOf(fx)).toEqual(['released'])
       expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
     } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/**
+ * 让驱动的回合停住，直到测试放行：用来把一笔委派摆在「提示词已经发出、结果还没回来」的在途状态。
+ * 假驱动的行为是整个夹具共用的，所以被拒的那几笔不能走到提示词这一步——它们本来就不该走到。
+ */
+function heldTurn(): { behavior: FakeBehavior; untilReleased: () => Promise<AgentPromptResult>; release: () => void } {
+  let release = (): void => undefined
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return {
+    behavior: {
+      reply: async () => {
+        await gate
+        return { stopReason: 'end_turn', text: '{"report":"在途的那一笔"}' }
+      }
+    },
+    untilReleased: () => gate.then(() => ({ stopReason: 'end_turn' as const, text: '{"report":"在途的那一笔"}' })),
+    release: () => release()
+  }
+}
+
+/** 等到第 n 个驱动收到提示词（即第 n 笔委派真的发出了调用）。 */
+async function waitForPrompt(fx: Fixture, index: number): Promise<void> {
+  await waitFor(() => fx.drivers[index]?.promptCalls.length === 1)
+}
+
+/**
+ * 第七轮复审修正 WF-16：同一业务键（Task、操作键、Runtime 都相同）的另一笔委派不能动在途那笔的预占。
+ * 护栏对同一业务键的活跃预占是「参数一致就复用」；端口原来只取 reservationId、不看是不是复用来的，
+ * 派发前核对发现运行对不上就把它释放——释放的是在途那笔的预占，之后同一笔逻辑操作还能再发一次。
+ */
+describe('V1.5-05A · 复审修正 WF-16（同一业务键的预占归属）', () => {
+  const request = (fx: Fixture) => delegationRequest(fx, { runtime: 'cli_codex' })
+
+  it('同一业务键并发委派：在途的那一笔照常完成，后来的一笔在预占时就被拒——不开会话、只发生一次真实调用', async () => {
+    const turn = heldTurn()
+    const fx = setup(turn.behavior)
+    try {
+      confirmPayAsYouGo(fx)
+      const inFlight = fx.port.executeAgent(request(fx))
+      await waitForPrompt(fx, 0)
+      const holder = heldReservation(fx)
+
+      // 同一个 Task、同一个操作键、同一个 Runtime 的第二笔：护栏返回的是第一笔正在用的预占
+      const refused = await refuseOnce(fx.port, request(fx))
+      expect(refused.code).toBe('COST_RESERVATION_IN_USE')
+      expect(refused.message).toContain(holder.id)
+      // 没有第二个会话：后来的一笔在打开会话之前就被拒
+      expect(fx.drivers).toHaveLength(1)
+      expect(listProductionReservations(fx.store, fx.projectId)).toHaveLength(1)
+      expect(fx.store.listAgentRuns(fx.taskId).map((run) => run.status).sort()).toEqual(['failed', 'running'])
+
+      turn.release()
+      const result = await inFlight
+      expect(fx.store.getAgentRun(result.executionRef)?.status).toBe('succeeded')
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+    } finally {
+      turn.release()
+      fx.dispose()
+    }
+  })
+
+  it('后来的一笔被拒时，在途那笔的预占原样保留：状态仍是 reserved，运行与金额都没变', async () => {
+    const turn = heldTurn()
+    const fx = setup(turn.behavior)
+    try {
+      confirmPayAsYouGo(fx)
+      const inFlight = fx.port.executeAgent(request(fx))
+      await waitForPrompt(fx, 0)
+      const before = heldReservation(fx)
+
+      await refuseOnce(fx.port, request(fx))
+      const after = heldReservation(fx)
+      expect(after.id).toBe(before.id)
+      expect(after.status).toBe('reserved')
+      expect(after.runId).toBe(before.runId)
+      expect(after.maxUsd).toBe(before.maxUsd)
+      expect(after.receiptId).toBeNull()
+      // 账上没有多出释放的记录，也没有凭证
+      expect(
+        fx.store.listAuditLogs(fx.projectId, 300).filter((log) => log.eventType === 'production_cost_reservation_released')
+      ).toHaveLength(0)
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+
+      turn.release()
+      await inFlight
+    } finally {
+      turn.release()
+      fx.dispose()
+    }
+  })
+
+  it('在途那笔完成之后再来一笔：结果未知（费用未出）时同样不重复调用，预占等对账', async () => {
+    const turn = heldTurn()
+    const fx = setup(turn.behavior)
+    try {
+      confirmPayAsYouGo(fx)
+      const inFlight = fx.port.executeAgent(request(fx))
+      await waitForPrompt(fx, 0)
+      await refuseOnce(fx.port, request(fx))
+      turn.release()
+      await inFlight
+
+      // 假驱动不带用量：这笔调用的费用保持未知，预占绑着一张金额未知的凭证、仍是 reserved
+      const held = heldReservation(fx)
+      expect(held.receiptId).toBeTruthy()
+      // 第三笔用同一个操作键：护栏复用这笔活跃预占，端口拒绝——不重复发出，不动这笔预占
+      const refused = await refuseOnce(fx.port, request(fx))
+      expect(refused.code).toBe('COST_RESERVATION_IN_USE')
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+      expect(heldReservation(fx).id).toBe(held.id)
+      expect(heldReservation(fx).receiptId).toBe(held.receiptId)
+    } finally {
+      turn.release()
+      fx.dispose()
+    }
+  })
+
+  it('在途那笔被打断、预占留着待对账之后重试同一个操作键——不动那笔预占，不重复调用', async () => {
+    // 用对象持有结束函数：闭包里的赋值不参与 TS 的控制流收窄
+    const endTurn: { fn: (() => void) | null } = { fn: null }
+    const fx = setup({
+      // 假驱动不响应取消信号：回合一直挂着，直到测试放行——调用发出之后被打断，结果未知
+      reply: () =>
+        new Promise<AgentPromptResult>((resolve) => {
+          endTurn.fn = () => resolve({ stopReason: 'end_turn', text: '{"report":"迟到的回执"}' })
+        })
+    })
+    try {
+      confirmPayAsYouGo(fx)
+      const controller = new AbortController()
+      const inFlight = fx.port.executeAgent({ ...request(fx), signal: controller.signal })
+      await waitForPrompt(fx, 0)
+      controller.abort()
+      // 运行在等停止确认（在途回合没结算）：这时候它名下的预占是留着待对账的
+      await waitFor(() => fx.store.listAgentRuns(fx.taskId).some((run) => run.stopBlockedReason))
+      const pending = listProductionReservations(fx.store, fx.projectId)
+      expect(pending.map((entry) => entry.status)).toEqual(['reserved'])
+      const held = pending[0]!
+
+      // 重试：归属 Task 带着未核实的停止阻断，先被它自己的那道门挡下（比预占归属更靠前）
+      const blocked = await refuseOnce(fx.port, request(fx))
+      expect(blocked.code).toBe('STOP_BLOCK_UNRESOLVED')
+      expect(fx.drivers).toHaveLength(1)
+
+      // 迟到的回执到了：停止结果未核实，这笔调用不作为成功登记；预占仍然留着待对账
+      endTurn.fn?.()
+      await expect(inFlight).rejects.toThrow()
+      const heldAfter = listProductionReservations(fx.store, fx.projectId)[0]!
+      expect(heldAfter.id).toBe(held.id)
+      expect(heldAfter.status).toBe('reserved')
+      expect(heldAfter.receiptId).toBeTruthy()
+
+      // 人工核实停止结果、解除阻断，但费用还没对账：同一个操作键重试，护栏复用那笔预占，端口拒绝——
+      // 不发出第二次调用，那笔绑着未知金额凭证的预占原样不动
+      clearAgentRunStopBlock(fx.store, held.runId!)
+      const refused = await refuseOnce(fx.port, request(fx))
+      expect(refused.code).toBe('COST_RESERVATION_IN_USE')
+      expect(listProductionReservations(fx.store, fx.projectId).map((entry) => [entry.id, entry.status, entry.receiptId])).toEqual([
+        [held.id, 'reserved', heldAfter.receiptId]
+      ])
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+
+      // 费用对完账（按实际金额结算）之后，同一个操作键也不能再发：护栏拒绝已结算的业务键
+      settleReservation(fx.store, held.id, { amountUsd: 0, reason: '人工核实：取消时供应商没有执行、没有扣费', actor: 'user' })
+      const settled = await refuseOnce(fx.port, request(fx))
+      expect(settled.code).toBe('COST_RESERVATION_FAILED')
+      expect(fx.drivers).toHaveLength(1)
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+    } finally {
+      endTurn.fn?.()
       fx.dispose()
     }
   })
