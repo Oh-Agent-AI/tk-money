@@ -23,9 +23,16 @@ export const EXECUTOR_IDS = [
   'video_research',
   'video_replication',
   'video_assembly',
-  'video_compliance'
+  'video_compliance',
+  'workflow_kit'
 ] as const
 export type ExecutorId = (typeof EXECUTOR_IDS)[number]
+
+/**
+ * 工作流 Kit 执行器（05D D1）：只作 Task 的路由标志（mode=builtin + 受限 workflow 字段），
+ * 不是图内可递归调用的工具，也不占角色的 Runtime 绑定。
+ */
+export const WORKFLOW_KIT_EXECUTOR_ID: Extract<ExecutorId, 'workflow_kit'> = 'workflow_kit'
 
 export const OUTPUT_KINDS = [
   'document',
@@ -111,6 +118,46 @@ export interface TaskExecution {
    * Only generic_agent + runtimeMode=workspace accepts this field (see classifyExecution).
    */
   browserResearch?: { allowedOrigins: string[]; allowInteractionTest?: boolean }
+  /**
+   * 工作流 Kit 的方法与输入绑定（05D D1）。只与 executorId=workflow_kit + mode=builtin 同时出现；
+   * 模型不得借它提交运行 ID、授权、回执、宿主摘要或审批结果。
+   */
+  workflow?: ProposedWorkflow
+}
+
+// ==================== 工作流方法 ====================
+
+export const WORKFLOW_METHOD_SOURCES = ['kit', 'draft'] as const
+export type WorkflowMethodSource = (typeof WORKFLOW_METHOD_SOURCES)[number]
+
+export const WORKFLOW_BINDING_SOURCES = ['literal', 'asset', 'task'] as const
+export type WorkflowBindingSource = (typeof WORKFLOW_BINDING_SOURCES)[number]
+
+/** 产物版本号与草稿修订号按正整数声明；上限只是契约形状的边界，不是业务承诺。 */
+export const MAX_WORKFLOW_REVISION = 1_000_000
+
+/**
+ * 方法引用：05 只启用固定版本的 Kit；草稿（draft）由 M1 开启。
+ * Kit 版本必须是精确版本号（如 1.0.0），范围、通配与前缀都算浮动版本，宿主一律拒绝。
+ */
+export type WorkflowMethod =
+  | { readonly source: 'kit'; readonly kitId: string; readonly version: string }
+  | { readonly source: 'draft'; readonly draftId: string; readonly revision: number }
+
+/**
+ * 按 Kit 输入端口名索引的绑定。05 实现 literal 与 asset；task 绑定由 D5 增加。
+ * 已有的 inputRefs 只用于展示与原协议兼容，不是可执行路径。
+ */
+export type WorkflowBinding =
+  | { readonly from: 'literal'; readonly value: string | number | boolean }
+  | { readonly from: 'asset'; readonly artifactId: string; readonly version: number }
+  | { readonly from: 'task'; readonly taskKey: string; readonly outputKey: string }
+
+export interface ProposedWorkflow {
+  readonly method: WorkflowMethod
+  readonly bindings: Readonly<Record<string, WorkflowBinding>>
+  /** 选择这个方法的依据；用户明确指定 Kit 或普通任务时必须如实写明。 */
+  readonly selectionReason: string
 }
 
 // ==================== 字段形状 ====================
@@ -136,9 +183,13 @@ export type ContractFieldShape =
   | { readonly kind: 'integer'; readonly min: number; readonly max: number }
   | { readonly kind: 'number'; readonly min: number }
   | { readonly kind: 'boolean' }
+  /** 字符串、数字或布尔三选一；具体取哪种由宿主按语义核对（例如绑定字面量）。 */
+  | { readonly kind: 'scalar' }
   | { readonly kind: 'string_array' }
   | { readonly kind: 'object'; readonly shape: ContractObjectShape }
   | { readonly kind: 'object_array'; readonly shape: ContractObjectShape }
+  /** 任意键 → 固定形状的值（例如按输入端口名索引的绑定）；键名由宿主按语义核对。 */
+  | { readonly kind: 'record'; readonly value: ContractField }
 
 export type ContractField = ContractFieldShape & { readonly nullable?: true }
 
@@ -162,6 +213,43 @@ export const BROWSER_RESEARCH_SHAPE: ContractObjectShape = {
 }
 
 /**
+ * 方法引用。source 决定哪几个字段有效：kit 用 kitId + version，draft 用 draftId + revision；
+ * 另一支的字段出现即按字段路径拒绝（语义核对在 execution.ts）。
+ */
+export const WORKFLOW_METHOD_SHAPE: ContractObjectShape = {
+  optional: ['kitId', 'version', 'draftId', 'revision'],
+  fields: {
+    source: { kind: 'enum', values: WORKFLOW_METHOD_SOURCES },
+    kitId: { kind: 'string' },
+    version: { kind: 'string' },
+    draftId: { kind: 'string' },
+    revision: { kind: 'integer', min: 1, max: MAX_WORKFLOW_REVISION }
+  }
+}
+
+/** 一个输入端口的绑定。from 决定哪几个字段有效，其余字段必须省略。 */
+export const WORKFLOW_BINDING_SHAPE: ContractObjectShape = {
+  optional: ['value', 'artifactId', 'version', 'taskKey', 'outputKey'],
+  fields: {
+    from: { kind: 'enum', values: WORKFLOW_BINDING_SOURCES },
+    value: { kind: 'scalar' },
+    artifactId: { kind: 'string' },
+    version: { kind: 'integer', min: 1, max: MAX_WORKFLOW_REVISION },
+    taskKey: { kind: 'string' },
+    outputKey: { kind: 'string' }
+  }
+}
+
+export const WORKFLOW_SHAPE: ContractObjectShape = {
+  optional: [],
+  fields: {
+    method: { kind: 'object', shape: WORKFLOW_METHOD_SHAPE },
+    bindings: { kind: 'record', value: { kind: 'object', shape: WORKFLOW_BINDING_SHAPE } },
+    selectionReason: { kind: 'string' }
+  }
+}
+
+/**
  * 模型提交的 execution。必填项是 mode、executorId、inputArtifactIds、expectedOutputs；
  * 其余可省略，省略即「未指定」。runtimeBindingId 与 skillIds 由宿主按任务与绑定补齐。
  */
@@ -175,7 +263,8 @@ export const PROPOSED_EXECUTION_SHAPE: ContractObjectShape = {
     'maxActionsPerRun',
     'allowOptionalAttachments',
     'skillIds',
-    'browserResearch'
+    'browserResearch',
+    'workflow'
   ],
   hostFilled: ['runtimeBindingId', 'skillIds'],
   fields: {
@@ -191,7 +280,8 @@ export const PROPOSED_EXECUTION_SHAPE: ContractObjectShape = {
     skillIds: { kind: 'string_array', nullable: true },
     inputArtifactIds: { kind: 'string_array' },
     expectedOutputs: { kind: 'object_array', shape: OUTPUT_SPEC_SHAPE },
-    browserResearch: { kind: 'object', shape: BROWSER_RESEARCH_SHAPE, nullable: true }
+    browserResearch: { kind: 'object', shape: BROWSER_RESEARCH_SHAPE, nullable: true },
+    workflow: { kind: 'object', shape: WORKFLOW_SHAPE }
   }
 }
 
@@ -246,10 +336,17 @@ function contractFieldJsonSchema(field: ContractField): Record<string, unknown> 
       return { type: nullable ? ['number', 'null'] : 'number', minimum: field.min }
     case 'boolean':
       return { type: nullable ? ['boolean', 'null'] : 'boolean' }
+    case 'scalar':
+      return { type: nullable ? ['string', 'number', 'boolean', 'null'] : ['string', 'number', 'boolean'] }
     case 'string_array':
       return { type: nullable ? ['array', 'null'] : 'array', items: { type: 'string' } }
     case 'object':
       return contractJsonSchema(field.shape, { nullable })
+    case 'record':
+      return {
+        type: nullable ? ['object', 'null'] : 'object',
+        additionalProperties: contractFieldJsonSchema(field.value)
+      }
     case 'object_array':
       return {
         type: nullable ? ['array', 'null'] : 'array',
@@ -337,12 +434,22 @@ function parseContractField(value: unknown, field: ContractField, path: string):
         : [{ path, reason: `必须是不小于 ${field.min} 的数字` }]
     case 'boolean':
       return typeof value === 'boolean' ? [] : [{ path, reason: '必须是布尔值' }]
+    case 'scalar':
+      return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+        ? []
+        : [{ path, reason: '必须是字符串、数字或布尔值' }]
     case 'string_array':
       return Array.isArray(value) && value.every((item) => typeof item === 'string')
         ? []
         : [{ path, reason: '必须是字符串列表' }]
     case 'object':
       return parseContractObject(value, field.shape, path)
+    case 'record': {
+      if (!isPlainObject(value)) return [{ path, reason: '必须是对象' }]
+      return Object.entries(value).flatMap(([key, item]) =>
+        parseContractField(item, field.value, joinContractPath(path, key))
+      )
+    }
     case 'object_array': {
       if (!Array.isArray(value)) return [{ path, reason: '必须是列表' }]
       return value.flatMap((item, index) => parseContractObject(item, field.shape, joinContractPath(path, index)))
@@ -383,11 +490,17 @@ function contractFieldTypeText(field: ContractField): string {
     case 'boolean':
       text = 'boolean'
       break
+    case 'scalar':
+      text = 'string | number | boolean'
+      break
     case 'string_array':
       text = 'string[]'
       break
     case 'object':
       text = contractShapeTypeText(field.shape)
+      break
+    case 'record':
+      text = `Record<string, ${contractFieldTypeText(field.value)}>`
       break
     case 'object_array':
       text = `${contractShapeTypeText(field.shape)}[]`

@@ -20,12 +20,17 @@ import {
   OUTPUT_KINDS,
   RUNTIME_PROVIDER_IDS,
   PROPOSED_EXECUTION_SHAPE,
+  WORKFLOW_KIT_EXECUTOR_ID,
+  WORKFLOW_SHAPE,
   parseContractObject,
   type ContractIssue,
   type ExecutorId,
   type OutputKind,
   type OutputSpec,
-  type TaskExecution
+  type ProposedWorkflow,
+  type TaskExecution,
+  type WorkflowBinding,
+  type WorkflowMethod
 } from './execution-contract'
 import { normalizeBrowserInteractionTestOrigins, normalizeResearchOrigins } from './browser-harness'
 import {
@@ -382,6 +387,11 @@ export type ExecutionDispatch =
   | { kind: 'run'; executorId: ExecutorId; execution: TaskExecution }
   | { kind: 'human'; reason: string; execution: TaskExecution }
   | { kind: 'blocked'; reason: string; execution: TaskExecution | null }
+  /**
+   * 契约成立的工作流 Kit 任务（05D D1）。它不是可自动认领的 run：启动由工作流宿主负责，
+   * Loop 与通用执行器都不接手，也不会降级给 generic_agent。
+   */
+  | { kind: 'workflow'; executorId: typeof WORKFLOW_KIT_EXECUTOR_ID; execution: TaskExecution; workflow: ProposedWorkflow }
 
 export function humanExecution(skillIds: string[] = []): TaskExecution {
   return {
@@ -519,6 +529,233 @@ function parseOutput(value: unknown): OutputSpec | null {
   }
 }
 
+// ==================== 工作流 Kit 方法（05D D1） ====================
+
+const KIT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/
+const EXACT_KIT_VERSION_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
+
+/** 精确版本：主版本.次版本.修订号三个数字段；范围、通配、前缀与 latest 都算浮动版本。 */
+export function isExactKitVersion(version: string): boolean {
+  return EXACT_KIT_VERSION_PATTERN.test(version)
+}
+
+/** 从绑定派生的输入产物：产物绑定按出现顺序去重；字面量不产生输入产物。 */
+export function derivedWorkflowInputIds(workflow: ProposedWorkflow): string[] {
+  return [
+    ...new Set(
+      Object.values(workflow.bindings).flatMap((binding) =>
+        binding.from === 'asset' ? [binding.artifactId] : []
+      )
+    )
+  ]
+}
+
+function sameMembers(actual: readonly string[], expected: readonly string[]): boolean {
+  return actual.length === expected.length && actual.every((id) => expected.includes(id))
+}
+
+/** 工作流任务不接受的其他执行字段：Runtime、工具预算与浏览器研究都由 Kit 步骤与宿主决定。 */
+const WORKFLOW_EXCLUSIVE_FIELDS = [
+  'runtimeId',
+  'runtimeMode',
+  'maxToolTurns',
+  'maxActionsPerTurn',
+  'maxActionsPerRun',
+  'allowOptionalAttachments',
+  'browserResearch'
+] as const
+
+/**
+ * 形状已通过 WORKFLOW_SHAPE 严格解析的 workflow 对象 → 类型化。分支内多余的字段按路径报告
+ * （from=literal 不该带 artifactId 这类），分支缺配套字段也在这里报。
+ */
+function readWorkflowRecord(raw: Record<string, unknown>): {
+  workflow: ProposedWorkflow
+  issues: ContractIssue[]
+} {
+  const issues: ContractIssue[] = []
+  const rejectExtra = (record: Record<string, unknown>, allowed: readonly string[], path: string): void => {
+    for (const key of Object.keys(record)) {
+      if (allowed.includes(key)) continue
+      issues.push({
+        path: `${path}.${key}`,
+        reason: `与当前分支不匹配，这里只接受 ${allowed.join('、')}`
+      })
+    }
+  }
+  const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  const method = raw.method as Record<string, unknown>
+  let typedMethod: WorkflowMethod
+  if (method.source === 'kit') {
+    rejectExtra(method, ['source', 'kitId', 'version'], 'workflow.method')
+    typedMethod = { source: 'kit', kitId: text(method.kitId), version: text(method.version) }
+  } else {
+    rejectExtra(method, ['source', 'draftId', 'revision'], 'workflow.method')
+    typedMethod = {
+      source: 'draft',
+      draftId: text(method.draftId),
+      revision: typeof method.revision === 'number' ? method.revision : 0
+    }
+  }
+  const bindings: Record<string, WorkflowBinding> = {}
+  for (const [port, value] of Object.entries(raw.bindings as Record<string, unknown>)) {
+    const binding = value as Record<string, unknown>
+    const path = `workflow.bindings.${port}`
+    let allowed: readonly string[]
+    let typed: WorkflowBinding
+    if (binding.from === 'literal') {
+      allowed = ['from', 'value']
+      if (binding.value === undefined) {
+        issues.push({ path: `${path}.value`, reason: '字面量绑定必须提供 value' })
+      }
+      typed = { from: 'literal', value: binding.value as string | number | boolean }
+    } else if (binding.from === 'asset') {
+      allowed = ['from', 'artifactId', 'version']
+      if (binding.artifactId === undefined || binding.version === undefined) {
+        issues.push({ path, reason: '产物绑定必须同时提供 artifactId 与 version' })
+      }
+      typed = {
+        from: 'asset',
+        artifactId: text(binding.artifactId),
+        version: typeof binding.version === 'number' ? binding.version : 0
+      }
+    } else {
+      allowed = ['from', 'taskKey', 'outputKey']
+      if (binding.taskKey === undefined || binding.outputKey === undefined) {
+        issues.push({ path, reason: '任务绑定必须同时提供 taskKey 与 outputKey' })
+      }
+      typed = { from: 'task', taskKey: text(binding.taskKey), outputKey: text(binding.outputKey) }
+    }
+    rejectExtra(binding, allowed, path)
+    bindings[port] = typed
+  }
+  return {
+    workflow: { method: typedMethod, bindings, selectionReason: text(raw.selectionReason) },
+    issues
+  }
+}
+
+/**
+ * workflow 字段与执行器、模式的配套规则。提案与历史行共用同一份，结论只看契约本身、不看目录：
+ * 只跟 executorId=workflow_kit + mode=builtin 搭配；方法、绑定与选择依据必须完整，版本必须精确；
+ * 未启用的分支（草稿、任务绑定）按字段路径说明；输入产物必须与绑定一致，输出键不能重复。
+ * Kit 是否存在、是否可用、绑定与输出是否匹配由宿主在规划校验里按目录核对。
+ */
+export function workflowContractIssues(execution: TaskExecution): ContractIssue[] {
+  const issues: ContractIssue[] = []
+  const isWorkflowExecutor = execution.executorId === WORKFLOW_KIT_EXECUTOR_ID
+  const workflow = execution.workflow
+  if (!isWorkflowExecutor) {
+    if (workflow) {
+      issues.push({
+        path: 'workflow',
+        reason: `workflow 字段只用于 executorId=${WORKFLOW_KIT_EXECUTOR_ID} 的任务；当前执行器是 ${execution.executorId ?? '未指定'}，不会带着工作流方法按其他执行器运行`
+      })
+    }
+    return issues
+  }
+  if (execution.mode !== 'builtin') {
+    issues.push({ path: 'mode', reason: `workflow_kit 任务必须使用 builtin 模式，收到「${execution.mode}」` })
+  }
+  for (const field of WORKFLOW_EXCLUSIVE_FIELDS) {
+    if ((execution as unknown as Record<string, unknown>)[field] !== undefined) {
+      issues.push({
+        path: field,
+        reason: `工作流任务不接受 ${field}：Runtime、工具预算与浏览器研究由 Kit 步骤与宿主决定`
+      })
+    }
+  }
+  if (!workflow) {
+    issues.push({
+      path: 'workflow',
+      reason: 'workflow_kit 任务必须提供 workflow（method、bindings、selectionReason）'
+    })
+    return issues
+  }
+  const { method, bindings, selectionReason } = workflow
+  if (method.source === 'kit') {
+    if (!KIT_ID_PATTERN.test(method.kitId)) {
+      issues.push({
+        path: 'workflow.method.kitId',
+        reason: `Kit ID「${method.kitId}」不合法：以字母开头，只能包含字母、数字、_ 与 -`
+      })
+    }
+    if (!isExactKitVersion(method.version)) {
+      issues.push({
+        path: 'workflow.method.version',
+        reason: `Kit 版本「${method.version}」不是精确版本号（如 1.0.0）；范围、通配与前缀一律拒绝`
+      })
+    }
+  } else {
+    issues.push({
+      path: 'workflow.method.source',
+      reason: '草稿方法（source=draft）尚未启用（M1 开启）；当前只支持固定版本的 Kit（source=kit）'
+    })
+    if (!method.draftId) {
+      issues.push({ path: 'workflow.method.draftId', reason: '草稿 ID 不能为空' })
+    }
+  }
+  const ports = Object.keys(bindings)
+  if (ports.length === 0) {
+    issues.push({ path: 'workflow.bindings', reason: '至少为一个 Kit 输入提供绑定；空输入不能试算或启动' })
+  }
+  for (const port of ports) {
+    const binding = bindings[port]
+    const path = `workflow.bindings.${port}`
+    if (binding.from === 'literal') {
+      if (typeof binding.value === 'string' && !binding.value.trim()) {
+        issues.push({ path: `${path}.value`, reason: '字面量绑定不能是空白字符串；没有材料时不要提交这个输入' })
+      }
+    } else if (binding.from === 'asset') {
+      if (!binding.artifactId) {
+        issues.push({ path: `${path}.artifactId`, reason: '产物绑定必须写明 artifactId' })
+      }
+    } else {
+      issues.push({
+        path: `${path}.from`,
+        reason: '任务绑定（from=task）尚未启用（D5 开启）；当前只支持字面量（literal）与项目产物（asset）'
+      })
+      if (!binding.taskKey || !binding.outputKey) {
+        issues.push({ path, reason: '任务绑定必须写明 taskKey 与 outputKey' })
+      }
+    }
+  }
+  if (!selectionReason) {
+    issues.push({
+      path: 'workflow.selectionReason',
+      reason: '写明选择这个方法的依据；用户明确指定 Kit 或普通任务时如实记录'
+    })
+  }
+  const derived = derivedWorkflowInputIds(workflow)
+  if (!sameMembers(execution.inputArtifactIds, derived)) {
+    issues.push({
+      path: 'inputArtifactIds',
+      reason: `与 workflow 绑定不一致：按产物绑定派生的输入是 [${derived.join(', ')}]，宿主以绑定为准，不要另行填写`
+    })
+  }
+  if (!execution.expectedOutputs.some(({ required }) => required)) {
+    issues.push({ path: 'expectedOutputs', reason: '工作流任务至少声明一项必需输出（对应 Kit 的必需输出）' })
+  }
+  const keys = execution.expectedOutputs.map(({ key }) => key.toLowerCase())
+  if (new Set(keys).size !== keys.length) {
+    issues.push({ path: 'expectedOutputs', reason: '工作流任务的输出键重复（大小写不敏感）' })
+  }
+  for (const output of execution.expectedOutputs) {
+    const keyError = outputKeyRejectionReason(output.key)
+    if (keyError) issues.push({ path: 'expectedOutputs', reason: keyError })
+  }
+  return issues
+}
+
+/** 工作流任务在启动路径接入前保持待办的原因；Loop 的提示卡与执行器的拒绝共用这一句。 */
+export const WORKFLOW_START_PENDING_MARK = '工作流启动尚未接入'
+
+export function workflowPendingReason(workflow: ProposedWorkflow): string {
+  const method = workflow.method
+  const target = method.source === 'kit' ? `${method.kitId}@${method.version}` : `草稿 ${method.draftId}`
+  return `任务由工作流 Kit「${target}」执行；${WORKFLOW_START_PENDING_MARK}，任务保持待办，不会改交通用 Agent、视频复刻或带货。`
+}
+
 export function parseTaskExecution(
   raw: unknown
 ): { execution: ExecutionWithWorkspaceLimits } | { error: string } {
@@ -626,6 +863,21 @@ export function parseTaskExecution(
       ...(allowInteractionTest === true ? { allowInteractionTest: true } : {})
     }
   }
+  // workflow_kit 行必须有结构完整的 workflow；语义问题（未启用分支、输入不一致）留给 classifyExecution 判定。
+  // 其他执行器的行不带这个字段；没有 workflow 的历史任务读取结果不变。
+  let workflow: ProposedWorkflow | undefined
+  if (executorId === WORKFLOW_KIT_EXECUTOR_ID) {
+    if (typeof record.workflow !== 'object' || record.workflow === null || Array.isArray(record.workflow)) {
+      return { error: 'workflow_kit 任务的执行契约缺少 workflow 字段，不会改走其他执行器或按角色降级' }
+    }
+    const shapeIssues = parseContractObject(record.workflow, WORKFLOW_SHAPE)
+    if (shapeIssues.length > 0) {
+      return {
+        error: `执行契约的 workflow 不合法：${describeContractIssues(shapeIssues)}，不会改走其他执行器`
+      }
+    }
+    workflow = readWorkflowRecord(record.workflow as Record<string, unknown>).workflow
+  }
   return {
     execution: {
       mode: record.mode,
@@ -638,6 +890,7 @@ export function parseTaskExecution(
       expectedOutputs,
       ...(browserResearch ? { browserResearch } : {}),
       ...(record.allowOptionalAttachments === true ? { allowOptionalAttachments: true } : {}),
+      ...(workflow ? { workflow } : {}),
       ...workspaceLimits
     }
   }
@@ -764,6 +1017,29 @@ export function parseProposedExecution(
   if (limitError) {
     return { error: limitError, issues: [{ path: limitIssueField(limitError), reason: limitError }] }
   }
+  // workflow：先按分支整理成类型化对象（多余与缺失的配套字段按路径报），再做契约配套核对
+  let workflow: ProposedWorkflow | undefined
+  if (record.workflow != null) {
+    const read = readWorkflowRecord(record.workflow as Record<string, unknown>)
+    if (read.issues.length > 0) {
+      return { error: `执行契约的 workflow 不合法：${describeContractIssues(read.issues)}`, issues: read.issues }
+    }
+    workflow = read.workflow
+    execution.workflow = workflow
+  }
+  if (workflow) {
+    // 宿主从绑定派生 inputArtifactIds：模型留空就按派生结果补齐；另填了列表就必须与派生结果一致
+    const derived = derivedWorkflowInputIds(workflow)
+    if (execution.inputArtifactIds.length > 0 && !sameMembers(execution.inputArtifactIds, derived)) {
+      const reason = `执行契约的 inputArtifactIds 与 workflow 绑定不一致：按产物绑定派生的输入是 [${derived.join(', ')}]；不要另行填写，或改成与绑定一致`
+      return { error: reason, issues: [{ path: 'inputArtifactIds', reason }] }
+    }
+    execution.inputArtifactIds = derived
+  }
+  const workflowIssues = workflowContractIssues(execution)
+  if (workflowIssues.length > 0) {
+    return { error: `执行契约的 workflow 不成立：${describeContractIssues(workflowIssues)}`, issues: workflowIssues }
+  }
   return { execution, issues: [] }
 }
 
@@ -810,6 +1086,24 @@ export function classifyExecution(input: {
       : normalizeResearchOrigins(execution.browserResearch.allowedOrigins)
     if (normalizedOrigins.rejected.length > 0 || normalizedOrigins.origins.length === 0) {
       return { kind: 'blocked', execution, reason: '浏览器研究契约的 allowedOrigins 不合法或为空。' }
+    }
+  }
+  if (execution.executorId === WORKFLOW_KIT_EXECUTOR_ID || execution.workflow) {
+    // 工作流 Kit 是独立的一种分发：契约不成立按字段路径拒绝，成立也不是可认领的 run。
+    // 两种结果都不会落到下面的 agent / builtin 分支，因此不会降级给 generic_agent。
+    const problems = workflowContractIssues(execution)
+    if (problems.length > 0 || !execution.workflow) {
+      return {
+        kind: 'blocked',
+        execution,
+        reason: `工作流任务契约不成立：${describeContractIssues(problems)}。不会改交通用 Agent 或其他执行器。`
+      }
+    }
+    return {
+      kind: 'workflow',
+      executorId: WORKFLOW_KIT_EXECUTOR_ID,
+      execution,
+      workflow: execution.workflow
     }
   }
   if (execution.mode === 'human') {
@@ -905,6 +1199,7 @@ export function nonAutomaticReason(
   task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>
 ): string {
   const dispatch = classifyExecution(task)
+  if (dispatch.kind === 'workflow') return workflowPendingReason(dispatch.workflow)
   if (dispatch.kind === 'human' || dispatch.kind === 'blocked') return dispatch.reason
   return `角色 ${task.agentRole} ${MANUAL_STEP_MARK}，需要人工完成。`
 }
@@ -922,8 +1217,20 @@ export function executionBadge(execution: TaskExecution | null | undefined): str
           ? '视频复刻'
           : execution.executorId === 'video_compliance'
             ? '视频审片'
-            : execution.executorId === 'video_assembly' ? '视频拼接' : '未指定能力'
+            : execution.executorId === 'video_assembly'
+              ? '视频拼接'
+              : execution.executorId === WORKFLOW_KIT_EXECUTOR_ID && execution.workflow
+                ? workflowLabel(execution.workflow)
+                : '未指定能力'
   return `${mode} · ${executor}`
+}
+
+/** 徽标上的方法名：固定 Kit 写 id@精确版本；未启用的草稿只写草稿 ID。 */
+function workflowLabel(workflow: ProposedWorkflow): string {
+  const method = workflow.method
+  return method.source === 'kit'
+    ? `工作流 Kit ${method.kitId}@${method.version}`
+    : `工作流草稿 ${method.draftId}`
 }
 
 export function usesVideoResearch(item: PlanPreviewItem): boolean {

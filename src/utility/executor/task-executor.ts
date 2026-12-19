@@ -15,7 +15,11 @@ import type {
   Task,
   TaskStatus
 } from '../../shared/contracts'
-import { classifyExecution, executionRuntimeGapReason } from '../../shared/execution'
+import {
+  classifyExecution,
+  executionRuntimeGapReason,
+  workflowPendingReason
+} from '../../shared/execution'
 import { BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
 import { callMainRpc, isMainRpcAvailable } from '../browser/main-rpc'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
@@ -725,6 +729,11 @@ export async function runTaskExecutor(
   if (dispatch.kind === 'legacy_unsupported') {
     const cap = getExecutorCapability(task.agentRole)
     throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器：${cap.summary}`)
+  }
+  // 工作流 Kit 任务由工作流宿主启动（05D D2 接线）。通用执行器不接手：不建 Run、不改任务状态，
+  // 也不降级给 generic_agent；任务保持 todo，原因与 Loop 提示卡是同一句。
+  if (dispatch.kind === 'workflow') {
+    throw new Error(workflowPendingReason(dispatch.workflow))
   }
 
   if (task.status === 'cancelled') {

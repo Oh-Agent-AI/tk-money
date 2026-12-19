@@ -24,7 +24,10 @@ const WORKFLOW_FILES = [
   'authority.ts',
   'ade-execution-port.ts',
   'graph.ts',
-  'run.ts'
+  'run.ts',
+  // 05D D1 新增的通用层文件同样不带领域判断与 Runtime 名字
+  'kit-catalog.ts',
+  'output-checks.ts'
 ] as const
 
 describe('AT05 · 编译阶段逐项定位非法连接', () => {

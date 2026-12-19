@@ -49,6 +49,8 @@ import {
 import { getCostAuthorization } from '../db/cost-authorization'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { usesEcommerceBaseline } from '../business/profile'
+import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
+import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
 import { isExecutorSupported } from '../executor/task-executor'
 import {
   CHANNEL_ROLES,
@@ -205,6 +207,11 @@ export interface PlannerExecutionCapability {
   deliverableOutputs: Array<Record<string, unknown>>
   runtimeConstraints: string[]
   acceptsInputArtifactIds: boolean
+  /** 仅 workflow_kit：工作流 Kit 目录摘要（宿主开关关闭时 enabled=false 且不列 Kit） */
+  workflowKits?: {
+    readonly enabled: boolean
+    readonly kits: readonly WorkflowKitListing[]
+  }
 }
 
 /**
@@ -222,7 +229,9 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             note: `可声明多项输出，至少一项为必需；每项 key 为 1-${OUTPUT_KEY_MAX_LENGTH} 个 ASCII 字母、数字、下划线或短横线，大小写不敏感唯一，禁止 schema/output/stage/turn-*/.host 与 Windows 设备名`
           }]
         : executorId === 'video_assembly' ? [{ key: 'video', kind: 'video', required: true }]
-          : videoExecution(executorId).expectedOutputs.map(({ key, kind, required }) => ({ key, kind, required }))
+          : executorId === WORKFLOW_KIT_EXECUTOR_ID
+            ? [{ note: '输出键、必需性与种类必须与所选 Kit 的必需输出一致：string 端口对应 text，不声明 Kit 没有的输出' }]
+            : videoExecution(executorId).expectedOutputs.map(({ key, kind, required }) => ({ key, kind, required }))
     return {
       executorId,
       entryTool,
@@ -238,11 +247,20 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
             'image 仅允许在 workspace 内从显式声明的视频素材取帧，structured_data 可设 format=csv'
           ]
         : executorId === 'video_assembly' ? ['使用 builtin 模式和 local_builtin，按播放顺序引用项目视频']
-        : [
-            '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
-            '应用专用执行器只能声明固定交付契约中的唯一输出，且不接受 inputArtifactIds'
-          ],
-      acceptsInputArtifactIds: executorId === 'generic_agent' || executorId === 'video_assembly'
+          : executorId === WORKFLOW_KIT_EXECUTOR_ID
+            ? [
+                '使用 builtin 模式并提供 workflow：method 写目录中可用的精确版本 Kit，bindings 按 Kit 输入端口名给出 literal 或 asset，selectionReason 写选择依据',
+                '不使用角色的 Runtime 绑定；不填写 runtimeId、runtimeMode、工作区预算或 browserResearch',
+                '宿主未启用工作流 Kit 规划时不要选择它；用户明确要求普通任务时不要选 Kit，用户明确指定 Kit 而它不可用时如实说明，不要自行换成普通任务'
+              ]
+            : [
+                '若填写 runtimeId，必须等于该角色的当前 Runtime 绑定',
+                '应用专用执行器只能声明固定交付契约中的唯一输出，且不接受 inputArtifactIds'
+              ],
+      acceptsInputArtifactIds: executorId === 'generic_agent' || executorId === 'video_assembly',
+      ...(executorId === WORKFLOW_KIT_EXECUTOR_ID
+        ? { workflowKits: workflowKitCatalogListing() }
+        : {})
     }
   })
 }

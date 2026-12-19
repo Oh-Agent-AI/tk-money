@@ -61,8 +61,11 @@ export function normalizeManagerPlanItemForHost(
       validated.issues
     )
   }
+  // 宿主摘要由宿主盖章：模型提交的 workflowTrial、executorSupported 一律以校验结果为准
+  const { workflowTrial: modelTrial, ...modelItem } = item
+  void modelTrial
   return {
-    ...item,
+    ...modelItem,
     ...validated.item,
     humanConfirmNote: item.humanConfirmNote ?? null
   }

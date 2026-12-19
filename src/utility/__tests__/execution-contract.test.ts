@@ -282,6 +282,15 @@ describe('INT-12 执行契约同源生成', () => {
           : executorId === 'video_assembly'
             ? { mode: 'builtin', executorId, inputArtifactIds: ['clip-1'],
                 expectedOutputs: [{ key: 'video', kind: 'video', required: true, acceptanceCriteria: [] }] }
+            : executorId === 'workflow_kit'
+              // 05D D1：工作流 Kit 执行器的标准契约（集成规格 §3.3 的样例），同样要穿过三个入口
+              ? { mode: 'builtin', executorId, inputArtifactIds: [],
+                  expectedOutputs: [{ key: 'report', kind: 'text', required: true, acceptanceCriteria: [] }],
+                  workflow: {
+                    method: { source: 'kit', kitId: 'research-report', version: '1.0.0' },
+                    bindings: { source: { from: 'literal', value: '材料 A 第 1 页：样本组共 20 人。' } },
+                    selectionReason: '用户明确要求复用已验收的双步骤简报流程'
+                  } }
             : { mode: 'agent', executorId, inputArtifactIds: [], expectedOutputs: [fixed] }
       const zod = proposedExecutionZod().safeParse(canonical)
       expect(zod.success, `${executorId}: ${JSON.stringify(zod.success ? null : zod.error.issues)}`).toBe(true)
