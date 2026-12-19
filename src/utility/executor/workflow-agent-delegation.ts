@@ -14,7 +14,8 @@
  * 6. cancelAgent 停止在途执行并按 REL-10 分类：unconfirmed / in_flight 时落停止阻断，
  *    不报告已停止；同一归属 Task 在阻断解决前拒绝新的委派。调用发出之后没有正常收尾
  *    （取消、超时、驱动失败）同样先取停止处置，不留给下一个调用去猜；
- * 7. 打开会话要等外部握手，派发前再过一次费用闸门；会话用完即关，停止未确认的保留现场。
+ * 7. 打开会话要等外部握手，派发前把该成立的事再核一遍：运行没有取消、归属 Task 仍可派工、调用方的授权、
+ *    Runtime 的验证记录仍然新鲜、按量付费的预占仍然有效、费用决策没有变；会话用完即关，停止未确认的保留现场。
  *
  * 图内不得新建经营 Task；协调器怎么调用本端口（取消信号、拒绝后的账本处理）由宿主装配层负责。
  */
@@ -114,6 +115,20 @@ type CandidateCheck =
   | { readonly ok: true; readonly decision: AllowedCostDecision }
   | { readonly ok: false; readonly code: string; readonly reason: string; readonly projectLevel: boolean }
 
+/** 调用前拒绝的拒绝码与原因（不含 [CODE] 前缀）。 */
+interface RefusalProblem {
+  readonly code: string
+  readonly reason: string
+}
+
+/**
+ * 派发前核对的结论：通过，或者调用前拒绝。cancelled 表示这次是运行被取消而不是被拒——
+ * 运行行落 cancelled，与其它拒绝落 failed 区分。
+ */
+type PreDispatchVerdict =
+  | { readonly ok: true }
+  | ({ readonly ok: false } & RefusalProblem & { readonly cancelled?: boolean })
+
 /**
  * 归属 Task 的可执行状态口径：只接受「待开始」与「进行中」。todo 是计划确认后等待派发的
  * 已审批状态；running 是已被 Project Loop 认领。其余一律拒绝：needs_you / review / failed
@@ -211,43 +226,24 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       this.finalizeRun(runId, 'failed', message)
       throw refuse('SESSION_OPEN_FAILED', message)
     }
-    if (abortController.signal.aborted) {
+    // 会话已打开、提示词还没发出：派发前该成立的事在这里再核一遍（复审修正 WF-15）。等握手的那几秒里
+    // 运行可能被取消，归属 Task、授权、验证记录、预占、费用决策都可能变了。任何一项不通过都是调用前拒绝，
+    // 在这里统一清理：释放没用的预占、落运行终态、关会话
+    const verdict = this.validateBeforeDispatch(
+      request,
+      runtimeId,
+      decision,
+      reservationId,
+      runId,
+      opKey,
+      abortController.signal
+    )
+    if (!verdict.ok) {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
-      const message = '委派在调用发出之前已被取消，没有发生任何调用'
-      this.releaseUnboundReservation(reservationId, message)
-      this.finalizeRun(runId, 'cancelled', message)
+      this.releaseUnboundReservation(reservationId, verdict.reason)
+      this.finalizeRun(runId, verdict.cancelled ? 'cancelled' : 'failed', verdict.reason)
       this.closeSessionQuietly(session.id)
-      throw refuse('CANCELLED_BEFORE_DISPATCH', message)
-    }
-    // 会话已打开、提示词还没发出：调用方的最后一次前置核对（运行是否已取消、这一步的能力授权是否还有效）。
-    // 打开会话要等外部握手，调用方在进入端口之前做过的核对到这时可能已经过期；端口自己看不到那份授权清单，
-    // 所以由调用方在这最后一刻自己查。核对不通过就是调用前拒绝：释放预占、关闭会话、不发出提示词
-    if (request.beforeSend) {
-      let rejection: unknown = null
-      try {
-        request.beforeSend()
-      } catch (error) {
-        rejection = error
-      }
-      if (rejection !== null) {
-        if (signal) signal.removeEventListener('abort', onExternalAbort)
-        const message = `会话已打开，但派发前核对不再通过：${rejection instanceof Error ? rejection.message : String(rejection)}`
-        this.releaseUnboundReservation(reservationId, message)
-        this.finalizeRun(runId, 'failed', message)
-        this.closeSessionQuietly(session.id)
-        throw refuse('PRE_DISPATCH_REJECTED', message)
-      }
-    }
-    // 打开会话要等外部握手，这段时间里费用授权可能已被撤销。提示词还没发出，派发前再过一次闸门；
-    // 仍不通过就是明确的调用前拒绝（释放预占），不得带着过期的那次放行把提示词发出去
-    const recheck = this.recheckCostGate(request, runtimeId, decision, reservationId)
-    if (!recheck.ok) {
-      if (signal) signal.removeEventListener('abort', onExternalAbort)
-      const message = `会话已打开，但派发前费用闸门不再放行：[${recheck.code}] ${recheck.reason}`
-      this.releaseUnboundReservation(reservationId, message)
-      this.finalizeRun(runId, 'failed', message)
-      this.closeSessionQuietly(session.id)
-      throw refuse(recheck.code, message)
+      throw refuse(verdict.code, verdict.reason)
     }
     // 订阅计费按「今日调用次数」限额：调用一发出就该计数。等完成再记的话，并行的那几笔互相看不见，
     // 会越过每日上限。与管家调用同口径——调用前先记一笔未知金额的凭证（不带运行维度：账本不收
@@ -363,34 +359,164 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   // ==================== 归属 Task ====================
 
   private requireDispatchableTask(request: AgentDelegationRequest): Task {
+    const inspected = this.inspectDispatchableTask(request)
+    if (inspected.problem) throw refuse(inspected.problem.code, inspected.problem.reason)
+    return inspected.task
+  }
+
+  /**
+   * 归属 Task 现在能不能承载这次委派：能就带着它返回，否则给出调用前拒绝的拒绝码与原因。
+   * 进入端口时查一次，派发前再查一次（复审修正 WF-13）：等握手的那几秒里 Task 可能被取消、
+   * 提交验收，或者别的执行入口给它留下了未核实的停止。
+   */
+  private inspectDispatchableTask(
+    request: AgentDelegationRequest
+  ): { readonly task: Task; readonly problem: null } | { readonly task: null; readonly problem: RefusalProblem } {
     const task = this.store.getTask(request.taskId)
     if (!task) {
-      throw refuse(
-        'TASK_NOT_FOUND',
-        `归属 Task「${request.taskId}」不存在：委派必须有真实已审批的 Task 承载，图内不创建 Task`
-      )
+      return {
+        task: null,
+        problem: {
+          code: 'TASK_NOT_FOUND',
+          reason: `归属 Task「${request.taskId}」不存在：委派必须有真实已审批的 Task 承载，图内不创建 Task`
+        }
+      }
     }
     if (task.projectId !== request.projectId) {
-      throw refuse(
-        'TASK_PROJECT_MISMATCH',
-        `归属 Task「${task.id}」属于项目 ${task.projectId}，不能承载项目 ${request.projectId} 的委派`
-      )
+      return {
+        task: null,
+        problem: {
+          code: 'TASK_PROJECT_MISMATCH',
+          reason: `归属 Task「${task.id}」属于项目 ${task.projectId}，不能承载项目 ${request.projectId} 的委派`
+        }
+      }
     }
     if (!DELEGATION_DISPATCHABLE_TASK_STATUSES.has(task.status)) {
-      throw refuse(
-        'TASK_NOT_DISPATCHABLE',
-        `归属 Task「${task.id}」处于 ${task.status}，不在可执行状态（todo/running）；先经人工处理回到待开始再委派`
-      )
+      return {
+        task: null,
+        problem: {
+          code: 'TASK_NOT_DISPATCHABLE',
+          reason: `归属 Task「${task.id}」处于 ${task.status}，不在可执行状态（todo/running）；先经人工处理回到待开始再委派`
+        }
+      }
     }
     // 任务级的未核实停止阻断：任务自身的阻断文案与子运行上的阻断都算，口径与任务执行器的闸门一致
     const stopBlockReason = getTaskUnresolvedStopBlockReason(this.store, task)
     if (stopBlockReason) {
-      throw refuse(
-        'STOP_BLOCK_UNRESOLVED',
-        `归属 Task「${task.id}」存在未核实的停止结果（${stopBlockReason}），阻断新的委派；先人工核实执行已停止并解除阻断`
-      )
+      return {
+        task: null,
+        problem: {
+          code: 'STOP_BLOCK_UNRESOLVED',
+          reason: `归属 Task「${task.id}」存在未核实的停止结果（${stopBlockReason}），阻断新的委派；先人工核实执行已停止并解除阻断`
+        }
+      }
     }
-    return task
+    return { task, problem: null }
+  }
+
+  // ==================== 派发前核对 ====================
+
+  /**
+   * 会话打开之后、提示词发出之前的派发前核对（复审修正 WF-15）。WF-01 / 07 / 09 / 10 / 13 / 14
+   * 都出在同一个间隙上：openForRun 要等外部握手，那几秒里世界变了，而之前各自的核对都只做了一次。
+   * 这里按依赖顺序把派发前该成立的事逐项再核一遍，任何一项不通过都是调用前拒绝，由调用方统一清理。
+   * 只复用已有的判据，不另起管理层。
+   */
+  private validateBeforeDispatch(
+    request: AgentDelegationRequest,
+    runtimeId: string,
+    first: AllowedCostDecision,
+    reservationId: string | null,
+    runId: string,
+    opKey: string,
+    abortSignal: AbortSignal
+  ): PreDispatchVerdict {
+    // 运行已取消：这是取消而不是拒绝
+    if (abortSignal.aborted) {
+      return {
+        ok: false,
+        code: 'CANCELLED_BEFORE_DISPATCH',
+        reason: '委派在调用发出之前已被取消，没有发生任何调用',
+        cancelled: true
+      }
+    }
+    // 归属 Task 仍然可以承载这次委派（WF-13）
+    const task = this.inspectDispatchableTask(request)
+    if (task.problem) {
+      return {
+        ok: false,
+        code: task.problem.code,
+        reason: `会话已打开，但派发前核对归属 Task 不再通过：${task.problem.reason}`
+      }
+    }
+    // 调用方的最后一次前置核对（WF-10）：端口看不到协调器的能力授权清单，由调用方自己查。
+    // 不传 beforeSend 的调用方（04 的模拟端口）照旧执行
+    if (request.beforeSend) {
+      try {
+        request.beforeSend()
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'PRE_DISPATCH_REJECTED',
+          reason: `会话已打开，但派发前核对不再通过：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
+    }
+    // Runtime 的验证记录仍然新鲜且结论为已验证（AT16）：握手期间可能过了有效期，或者指纹变了
+    const verification = this.verificationProblem(runtimeId)
+    if (verification) {
+      return {
+        ok: false,
+        code: verification.code,
+        reason: `会话已打开，但派发前 Runtime 已不可用：${verification.reason}`
+      }
+    }
+    // 按量付费的预占仍然原样在手里（WF-14）。先核对它，下一步的费用闸门才从已占用里扣掉这一笔
+    const held = this.heldForDispatch(request, runtimeId, first, reservationId, runId, opKey, task.task)
+    if (!held.ok) {
+      return {
+        ok: false,
+        code: 'COST_RESERVATION_LOST',
+        reason: `会话已打开，但派发前按量付费的预占已不再有效：${held.reason}；委派未发出，请重新执行`
+      }
+    }
+    // 费用决策没有变（WF-09）：从已占用里只扣掉上面确认仍然有效的那一笔
+    return this.recheckCostGate(request, runtimeId, first, held.reserveUsd)
+  }
+
+  /**
+   * 派发前这一笔按量付费的预占必须仍然原样在手里（复审修正 WF-14）：存在、仍是 reserved、属于本项目
+   * 与本次执行、金额与原决策一致、没过有效期、没有绑定凭证。握手期间它可能被人工释放；释放之后
+   * 预占已经不在已占用里，再扣一次会低估别的调用的占用，让闸门误判为还有余量。
+   */
+  private heldForDispatch(
+    request: AgentDelegationRequest,
+    runtimeId: string,
+    first: AllowedCostDecision,
+    reservationId: string | null,
+    runId: string,
+    opKey: string,
+    task: Task
+  ): { readonly ok: true; readonly reserveUsd: number } | { readonly ok: false; readonly reason: string } {
+    if (first.mode !== 'pay_as_you_go') return { ok: true, reserveUsd: 0 }
+    if (!reservationId) return { ok: false, reason: '没有找到这笔委派的预占' }
+    // 读取时先让到期的预占落下：过期的不算仍然在手里
+    const reservation = getProductionReservation(this.store, reservationId)
+    if (!reservation) return { ok: false, reason: `预占 ${reservationId} 不存在` }
+    const problems: string[] = []
+    if (reservation.status !== 'reserved') problems.push(`状态是 ${reservation.status}（应为 reserved）`)
+    const expiresAt = reservation.expiresAt ? Date.parse(reservation.expiresAt) : Number.POSITIVE_INFINITY
+    if (!(expiresAt > this.now())) problems.push('已过期')
+    if (reservation.receiptId) problems.push('已绑定凭证')
+    if (reservation.projectId !== request.projectId) problems.push('不属于当前项目')
+    if (reservation.operationKey !== opKey) problems.push('不是本次业务操作')
+    if (reservation.provider !== runtimeId) problems.push('供应商不是本次 Runtime')
+    if (reservation.maxUsd !== first.reserveUsd) {
+      problems.push(`金额 $${reservation.maxUsd.toFixed(2)} 与原决策 $${first.reserveUsd.toFixed(2)} 不一致`)
+    }
+    if (reservation.runId !== runId || reservation.taskId !== task.id) problems.push('不属于本次执行')
+    if (problems.length > 0) return { ok: false, reason: `预占 ${reservationId} ${problems.join('、')}` }
+    return { ok: true, reserveUsd: reservation.maxUsd }
   }
 
   // ==================== Runtime 选择 ====================
@@ -446,6 +572,27 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   }
 
   private checkRuntimeCandidate(request: AgentDelegationRequest, runtimeId: string): CandidateCheck {
+    const verification = this.verificationProblem(runtimeId)
+    if (verification) return verification
+    const unsupported = request.requires.filter(
+      (capability) => capability !== AGENT_SESSION_EXECUTION_CAPABILITY
+    )
+    if (unsupported.length > 0) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_UNSUPPORTED',
+        reason: `能力 ${unsupported.join('、')} 没有任何本机验证记录能支撑（会话适配器验证只能证明 ${AGENT_SESSION_EXECUTION_CAPABILITY}）`,
+        projectLevel: false
+      }
+    }
+    return this.costGate(request, runtimeId)
+  }
+
+  /**
+   * Runtime 的适配器验证记录现在是否仍然新鲜且结论为已验证（REL-06）。
+   * 选择候选时与派发前复核共用同一个判据。
+   */
+  private verificationProblem(runtimeId: string): Extract<CandidateCheck, { ok: false }> | null {
     const fingerprint = this.sessions.sessionAdapterFingerprint(runtimeId)
     if (!fingerprint) {
       return {
@@ -464,18 +611,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         projectLevel: false
       }
     }
-    const unsupported = request.requires.filter(
-      (capability) => capability !== AGENT_SESSION_EXECUTION_CAPABILITY
-    )
-    if (unsupported.length > 0) {
-      return {
-        ok: false,
-        code: 'CAPABILITY_UNSUPPORTED',
-        reason: `能力 ${unsupported.join('、')} 没有任何本机验证记录能支撑（会话适配器验证只能证明 ${AGENT_SESSION_EXECUTION_CAPABILITY}）`,
-        projectLevel: false
-      }
-    }
-    return this.costGate(request, runtimeId)
+    return null
   }
 
   private costGate(request: AgentDelegationRequest, runtimeId: string): CandidateCheck {
@@ -493,14 +629,15 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
   }
 
   /**
-   * 派发前的第二次费用闸门。核对时把本次自己刚预占的金额从已占用里扣掉：预占已经占过一次上限，
-   * 不扣的话这次核对会被自己挤爆，报出一个并不存在的「上限不足」。
+   * 派发前的第二次费用闸门。核对时把本次自己手里那笔预占的金额从已占用里扣掉：预占已经占过一次上限，
+   * 不扣的话这次核对会被自己挤爆，报出一个并不存在的「上限不足」。扣的必须是派发前刚确认仍然有效的
+   * 那一笔（heldUsd，见 heldForDispatch）：预占已经被释放的话它不在已占用里，再扣一次会低估别的调用的占用。
    */
   private recheckCostGate(
     request: AgentDelegationRequest,
     runtimeId: string,
     first: AllowedCostDecision,
-    reservationId: string | null
+    heldUsd: number
   ): CandidateCheck {
     const authorization = getCostAuthorization(this.store, request.projectId)
     const spend = automationSpendSummary(this.store, request.projectId)
@@ -508,7 +645,7 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       authorization,
       runtimeId,
       currency: authorization.currency,
-      committedUsd: reservationId ? Math.max(0, spend.committedUsd - first.reserveUsd) : spend.committedUsd,
+      committedUsd: Math.max(0, spend.committedUsd - heldUsd),
       needsReconciliation: spend.expiredCount > 0,
       subscriptionCallsToday: spend.subscriptionCallsToday
     })
@@ -616,13 +753,19 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     )
   }
 
-  /** 只释放还没有绑定凭证的预占；已绑定凭证的只能按实际金额结算，这是账本的既有规则。 */
+  /**
+   * 只释放还没有绑定凭证的预占；已绑定凭证的只能按实际金额结算，这是账本的既有规则。
+   * 调用它的地方都停在「提示词还没有发出」：供应商没有被调用，过期的预占也按明确未扣费释放。
+   * 不释放的话，同一操作键不能再预占，整个项目的付费调用都会被这笔「待对账」挡住。
+   */
   private releaseUnboundReservation(reservationId: string | null, reason: string): void {
     if (!reservationId) return
     const reservation = getProductionReservation(this.store, reservationId)
     if (!reservation || reservation.receiptId) return
     try {
-      releaseReservation(this.store, reservationId, reason, WORKFLOW_DELEGATION_TRIGGERED_BY)
+      releaseReservation(this.store, reservationId, reason, WORKFLOW_DELEGATION_TRIGGERED_BY, {
+        confirmNotCharged: true
+      })
     } catch {
       // 释放失败不掩盖原始错误：预占留在待对账，等待人工核实
     }

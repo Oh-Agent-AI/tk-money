@@ -15,6 +15,7 @@ import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
+import { listProductionReservations, releaseReservation, setProductionBudget } from '../db/actual-costs'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { listWorkflowRuns } from '../db/workflow-runs'
 import { AdeStore } from '../db/store'
@@ -554,6 +555,116 @@ describe('V1.5-05 · 复审修正 WF-10 / WF-12（协调器 + 真实端口）', 
       }
       expect(caughtOnRestart).toBeInstanceOf(RequestConflictError)
       expect(listWorkflowRuns(fx.store, { taskId: thirdTaskId })).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/** 按量付费授权（单次上限 $1、额外支出上限 $5）加生产预算；Codex 的验证记录一并登记。 */
+function confirmPayAsYouGoCodex(fx: Fixture): void {
+  confirmCostAuthorization(fx.store, {
+    projectId: fx.projectId,
+    billingMode: 'pay_as_you_go',
+    allowedRuntimeIds: ['cli_codex'],
+    extraSpendCapUsd: 5,
+    perCallCapUsd: 1,
+    perCallCapEvidenceRef: 'evidence:test'
+  })
+  setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+  seedVerified(fx, 'cli_codex')
+}
+
+const reservationStatuses = (fx: Fixture): string[] =>
+  listProductionReservations(fx.store, fx.projectId).map((entry) => entry.status).sort()
+
+/** 握手这一刻端口刚做的那笔在途预占：项目里应当正好只有这一笔。 */
+function heldReservation(fx: Fixture) {
+  const held = listProductionReservations(fx.store, fx.projectId).filter((entry) => entry.status === 'reserved')
+  if (held.length !== 1) throw new Error(`夹具：应当正好有一笔在途预占，实际 ${held.length} 笔`)
+  return held[0]!
+}
+
+/** 第六轮复审修正 WF-13 / WF-14：握手期间归属 Task 或预占变了，协调器这边看到的是什么。 */
+describe('V1.5-05 · 复审修正 WF-13 / WF-14（协调器 + 真实端口）', () => {
+  it('WF-13：握手期间归属 Task 被取消——条目以 TASK_NOT_DISPATCHABLE 失败、意图当场了结、预占释放；Task 重新打开后重试只发一次', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGoCodex(fx)
+      let cancelOnOpen = true
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          if (cancelOnOpen) fx.store.transitionTask({ taskId: fx.taskId, toStatus: 'cancelled', actor: 'user' })
+        }),
+        fx.dataDir
+      )
+      const assembled = assemble(fx, port)
+      const assoc = assembled.start('wf13-task-cancelled-during-handshake')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      const status = assembled.coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('failed')
+      expect(status.items[0]!.state).toBe('failed')
+      expect(status.items[0]!.error).toContain('[TASK_NOT_DISPATCHABLE]')
+      // 调用发出之前被拒：这笔意图当场了结；提示词没有发出，预占释放
+      expect(status.items[0]!.unresolvedCalls).toEqual([])
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(reservationStatuses(fx)).toEqual(['released'])
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // Task 还是取消状态：重试在打开会话之前就被拒，不开新会话
+      cancelOnOpen = false
+      assembled.coordinator.retryItem(assoc.runId, 'only')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(assembled.coordinator.status(assoc.runId).items[0]!.state).toBe('failed')
+      expect(fx.drivers).toHaveLength(1)
+
+      // 人工把 Task 重新打开：重试完成，重新预占，提示词只发一次
+      fx.store.transitionTask({ taskId: fx.taskId, toStatus: 'todo', actor: 'user' })
+      assembled.coordinator.retryItem(assoc.runId, 'only')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(assembled.coordinator.status(assoc.runId).batchStatus).toBe('succeeded')
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+      expect(reservationStatuses(fx)).toEqual(['released', 'reserved'])
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-14：握手期间按量付费的预占被人工释放——条目以 COST_RESERVATION_LOST 失败，不产生凭证；重试重新预占、只发一次', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGoCodex(fx)
+      let releaseOnOpen = true
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          if (releaseOnOpen) releaseReservation(fx.store, heldReservation(fx).id, '费用管理里人工释放', 'user')
+        }),
+        fx.dataDir
+      )
+      const assembled = assemble(fx, port)
+      const assoc = assembled.start('wf14-reservation-released-during-handshake')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      const status = assembled.coordinator.status(assoc.runId)
+      expect(status.batchStatus).toBe('failed')
+      expect(status.items[0]!.error).toContain('[COST_RESERVATION_LOST]')
+      expect(status.items[0]!.unresolvedCalls).toEqual([])
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      // 这笔预占停在已释放：没有绑上金额未知的凭证、回到待对账
+      expect(
+        listProductionReservations(fx.store, fx.projectId).map((entry) => [entry.status, entry.receiptId])
+      ).toEqual([['released', null]])
+
+      releaseOnOpen = false
+      assembled.coordinator.retryItem(assoc.runId, 'only')
+      await assembled.coordinator.waitUntilQuiescent(assoc.runId)
+      expect(assembled.coordinator.status(assoc.runId).batchStatus).toBe('succeeded')
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+      expect(reservationStatuses(fx)).toEqual(['released', 'reserved'])
     } finally {
       fx.dispose()
     }

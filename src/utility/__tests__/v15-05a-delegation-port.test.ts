@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
+import { SESSION_ADAPTER_VERIFICATION_TTL_MS } from '../agent-session/session-adapter-verification'
 import { AgentSessionService } from '../agent-session/service'
 import type {
   AgentDriverEvent,
@@ -22,7 +23,7 @@ import type {
 } from '../agent-session/session-handle'
 import type { AgentStopResult } from '../agent-session/stop-result'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
-import { listActualCosts, listProductionReservations, setProductionBudget } from '../db/actual-costs'
+import { listActualCosts, listProductionReservations, releaseReservation, setProductionBudget } from '../db/actual-costs'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { recordActualCost } from '../db/actual-costs'
 import { AdeStore } from '../db/store'
@@ -1363,6 +1364,361 @@ describe('V1.5-05A · 复审修正 WF-09 / WF-10（打开会话的等待期间�
       }))
       expect(seen).toEqual([{ drivers: 1, prompts: 0 }])
       expect(fx.drivers[0]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+/** 按量付费授权（额外支出上限可调，单次上限 $1），并给项目设生产预算——预占要求有预算。 */
+function confirmPayAsYouGo(fx: Fixture, limits: { extraSpendCapUsd?: number } = {}): void {
+  seedVerified(fx, 'cli_codex')
+  confirmCostAuthorization(fx.store, {
+    projectId: fx.projectId,
+    billingMode: 'pay_as_you_go',
+    allowedRuntimeIds: ['cli_codex'],
+    extraSpendCapUsd: limits.extraSpendCapUsd ?? 5,
+    perCallCapUsd: 1,
+    perCallCapEvidenceRef: 'evidence:test'
+  })
+  setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+}
+
+/** 握手这一刻端口刚做的那笔在途预占：项目里应当正好只有这一笔。 */
+function heldReservation(fx: Fixture) {
+  const held = listProductionReservations(fx.store, fx.projectId).filter((entry) => entry.status === 'reserved')
+  if (held.length !== 1) throw new Error(`夹具：应当正好有一笔在途预占，实际 ${held.length} 笔`)
+  return held[0]!
+}
+
+async function refuseOnce(
+  port: WorkflowAgentDelegationPort,
+  request: AgentDelegationRequest
+): Promise<DelegationRefusedError> {
+  let caught: unknown
+  try {
+    await port.executeAgent(request)
+  } catch (error) {
+    caught = error
+  }
+  expect(caught).toBeInstanceOf(DelegationRefusedError)
+  return caught as DelegationRefusedError
+}
+
+const statusesOf = (fx: Fixture): string[] =>
+  listProductionReservations(fx.store, fx.projectId).map((entry) => entry.status).sort()
+
+/**
+ * 第六轮复审修正 WF-13 / WF-14 / WF-15：会话打开之后、提示词发出之前的核对收拢成一处。
+ * WF-01 / 07 / 09 / 10 / 13 / 14 都出在同一个间隙——等外部握手的那几秒里世界变了。
+ * 归属 Task 的状态与按量付费的预占在这之前都没有人复查。
+ */
+describe('V1.5-05A · 复审修正 WF-13 / WF-14 / WF-15（派发前核对）', () => {
+  it('WF-13：握手期间归属 Task 被取消——提示词不发出、预占释放；Task 重新打开后重试只发一次', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          fx.store.transitionTask({ taskId: fx.taskId, toStatus: 'cancelled', actor: 'user' })
+        }),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('TASK_NOT_DISPATCHABLE')
+      expect(refused.message).toContain('cancelled')
+      // 会话打开了，但提示词没有发出；按量付费的预占释放，没有凭证
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(statusesOf(fx)).toEqual(['released'])
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // Task 还是取消状态：重试在打开会话之前就被拒，不开第二个会话
+      const again = await refuseOnce(fx.port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(again.code).toBe('TASK_NOT_DISPATCHABLE')
+      expect(fx.drivers).toHaveLength(1)
+
+      // 人工把 Task 重新打开：同一个操作键重试，先预占再发，只发一次
+      fx.store.transitionTask({ taskId: fx.taskId, toStatus: 'todo', actor: 'user' })
+      const result = await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(fx.store.getAgentRun(result.executionRef)?.status).toBe('succeeded')
+      expect(statusesOf(fx)).toEqual(['released', 'reserved'])
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-13：握手期间归属 Task 进入待验收或等待人工——同样不发出提示词', async () => {
+    // 研究任务没有产物进不了待验收：待验收用一个 general 任务验，等待人工用夹具里的研究任务验
+    const cases = [
+      { title: '待验收', taskType: 'general' as const, toStatus: 'review' as const },
+      { title: '等待人工', taskType: 'research' as const, toStatus: 'needs_you' as const }
+    ]
+    for (const entry of cases) {
+      const fx = setup()
+      try {
+        confirmFreeAuth(fx, ['cli_codex'])
+        seedVerified(fx, 'cli_codex')
+        const owning =
+          entry.taskType === 'general'
+            ? fx.store.createTask({
+                projectId: fx.projectId,
+                taskType: 'general',
+                title: '待验收的归属 Task',
+                agentRole: 'coordinator'
+              })
+            : fx.store.getTask(fx.taskId)!
+        const port = new WorkflowAgentDelegationPort(
+          fx.store,
+          withHandshakeHook(fx, () => {
+            fx.store.transitionTask({
+              taskId: owning.id,
+              toStatus: entry.toStatus,
+              actor: 'user',
+              reason: '握手期间提交人工处理'
+            })
+          }),
+          fx.dataDir
+        )
+        const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex', taskId: owning.id }))
+        expect(refused.code, entry.title).toBe('TASK_NOT_DISPATCHABLE')
+        expect(refused.message, entry.title).toContain(entry.toStatus)
+        expect(fx.drivers[0]!.promptCalls, entry.title).toHaveLength(0)
+        expect(fx.drivers[0]!.isClosed, entry.title).toBe(true)
+        expect(fx.store.listAgentRuns(owning.id)[0]!.status, entry.title).toBe('failed')
+      } finally {
+        fx.dispose()
+      }
+    }
+  })
+
+  it('WF-13：握手期间归属 Task 新增了未核实的停止阻断——不发出提示词', async () => {
+    const fx = setup()
+    try {
+      confirmFreeAuth(fx, ['cli_codex'])
+      seedVerified(fx, 'cli_codex')
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          // 别的执行入口在握手期间留下了未核实的停止
+          fx.store.updateTask({ taskId: fx.taskId, blockedReason: '停止未确认（握手期间新增的阻断）' })
+        }),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('STOP_BLOCK_UNRESOLVED')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-14：握手期间这笔按量付费预占被人工释放——提示词不发出、不产生凭证；重新执行时重新预占、只发一次', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      let releaseOnOpen = true
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          if (releaseOnOpen) releaseReservation(fx.store, heldReservation(fx).id, '费用管理里人工释放', 'user')
+        }),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('COST_RESERVATION_LOST')
+      expect(refused.message).toContain('released')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      // 调用没有发出：这笔预占不会再绑上一张金额未知的凭证、回到待对账
+      const [reservation] = listProductionReservations(fx.store, fx.projectId)
+      expect(reservation!.status).toBe('released')
+      expect(reservation!.receiptId).toBeNull()
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // 重新执行（同一个操作键）：重新预占，提示词只发一次
+      releaseOnOpen = false
+      const result = await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(fx.store.getAgentRun(result.executionRef)?.status).toBe('succeeded')
+      expect(statusesOf(fx)).toEqual(['released', 'reserved'])
+      expect(fx.drivers).toHaveLength(2)
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-14：握手期间这笔预占过了有效期——提示词不发出；没发出去的调用明确未扣费，过期的预占释放而不是挂着待对账', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      let expireOnOpen = true
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          if (!expireOnOpen) return
+          fx.store.db
+            .prepare('UPDATE production_cost_reservations SET expires_at = ? WHERE id = ?')
+            .run(new Date(Date.now() - 60_000).toISOString(), heldReservation(fx).id)
+        }),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('COST_RESERVATION_LOST')
+      expect(refused.message).toContain('过期')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      const reservation = listProductionReservations(fx.store, fx.projectId)[0]!
+      expect(reservation.status).toBe('released')
+      expect(reservation.receiptId).toBeNull()
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+
+      // 过期的预占如果不释放，同一操作键不能再预占、整个项目的付费调用都会被「待对账」挡住；
+      // 这一笔没发出去，释放之后同一个操作键可以重走一遍
+      expireOnOpen = false
+      const result = await port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(fx.store.getAgentRun(result.executionRef)?.status).toBe('succeeded')
+      expect(statusesOf(fx)).toEqual(['released', 'reserved'])
+      expect(fx.drivers[1]!.promptCalls).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-14：在途的那笔预占必须就是这一笔——项目、操作键、供应商、金额、运行或 Task 任一对不上都不发出提示词', async () => {
+    // project_id / run_id / task_id 有外键：换成库里真实存在的另一行
+    const columns: Array<{ column: string; label: string; value: (fx: Fixture) => string }> = [
+      {
+        column: 'project_id',
+        label: '项目',
+        value: (fx) => fx.store.createProject({ name: '另一个项目', category: 'SaaS' }).id
+      },
+      { column: 'operation_key', label: '操作键', value: () => 'op:somebody_else' },
+      { column: 'provider', label: '供应商', value: () => 'cli_zcode' },
+      { column: 'max_usd', label: '金额', value: () => '0.5' },
+      {
+        column: 'run_id',
+        label: '运行',
+        value: (fx) =>
+          fx.store.createAgentRun({
+            taskId: fx.taskId,
+            projectId: fx.projectId,
+            agentRole: 'research',
+            runtimeId: 'cli_codex',
+            triggeredBy: 'test',
+            status: 'failed',
+            inputVersion: 'test'
+          }).id
+      },
+      {
+        column: 'task_id',
+        label: 'Task',
+        value: (fx) =>
+          fx.store.createTask({
+            projectId: fx.projectId,
+            taskType: 'research',
+            title: '同一个项目里的另一个 Task',
+            agentRole: 'research'
+          }).id
+      }
+    ]
+    for (const entry of columns) {
+      const fx = setup()
+      try {
+        confirmPayAsYouGo(fx)
+        const port = new WorkflowAgentDelegationPort(
+          fx.store,
+          withHandshakeHook(fx, () => {
+            fx.store.db
+              .prepare(`UPDATE production_cost_reservations SET ${entry.column} = ? WHERE id = ?`)
+              .run(entry.value(fx), heldReservation(fx).id)
+          }),
+          fx.dataDir
+        )
+        const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+        expect(refused.code, entry.label).toBe('COST_RESERVATION_LOST')
+        expect(fx.drivers[0]!.promptCalls, entry.label).toHaveLength(0)
+      } finally {
+        fx.dispose()
+      }
+    }
+  })
+
+  it('组合：握手期间 Task 被取消、预占同时被释放——按最先不通过的一项（归属 Task）拒绝，两样都清干净', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          releaseReservation(fx.store, heldReservation(fx).id, '人工释放', 'user')
+          fx.store.transitionTask({ taskId: fx.taskId, toStatus: 'cancelled', actor: 'user' })
+        }),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('TASK_NOT_DISPATCHABLE')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(statusesOf(fx)).toEqual(['released'])
+      expect(listActualCosts(fx.store, fx.projectId)).toHaveLength(0)
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('派发前核对的第一项：取消信号在握手期间才到——提示词不发出，运行落 cancelled（不是 failed），预占释放', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      const controller = new AbortController()
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => controller.abort()),
+        fx.dataDir
+      )
+      const refused = await refuseOnce(
+        port,
+        delegationRequest(fx, { runtime: 'cli_codex', signal: controller.signal })
+      )
+      expect(refused.code).toBe('CANCELLED_BEFORE_DISPATCH')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(statusesOf(fx)).toEqual(['released'])
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('cancelled')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('WF-15：握手期间 Runtime 的验证记录过了有效期——不发出提示词，预占释放', async () => {
+    const fx = setup()
+    try {
+      confirmPayAsYouGo(fx)
+      let clock = Date.now()
+      const port = new WorkflowAgentDelegationPort(
+        fx.store,
+        withHandshakeHook(fx, () => {
+          clock += SESSION_ADAPTER_VERIFICATION_TTL_MS + 1_000
+        }),
+        fx.dataDir,
+        { now: () => clock }
+      )
+      const refused = await refuseOnce(port, delegationRequest(fx, { runtime: 'cli_codex' }))
+      expect(refused.code).toBe('SESSION_ADAPTER_NOT_VERIFIED')
+      expect(fx.drivers[0]!.promptCalls).toHaveLength(0)
+      expect(fx.drivers[0]!.isClosed).toBe(true)
+      expect(statusesOf(fx)).toEqual(['released'])
+      expect(fx.store.listAgentRuns(fx.taskId)[0]!.status).toBe('failed')
     } finally {
       fx.dispose()
     }
