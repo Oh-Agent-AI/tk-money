@@ -516,6 +516,33 @@ rl.on('line', (line) => {
     expect(fx.statuses[0].attemptId).toBe(fx.statuses[1].attemptId)
   })
 
+  it('格式修复回合的状态记录带 repair 标记，普通回合不带（spec 5.3）', async () => {
+    const fx = setup({
+      prompt: async (_text, emit) => {
+        emit({ type: 'status', stage: 'thinking' })
+        emit({ type: 'status', stage: 'writing' })
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text: 'ok' }
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator',
+      surface: 'bot'
+    })
+    // 修复回合：send 带 repair，这一回合的所有状态记录都带 repair: true
+    await fx.service.send(session.id, 'q', { phase: 'interpret', repair: true })
+    expect(fx.statuses).toHaveLength(2)
+    expect(fx.statuses[0].repair).toBe(true)
+    expect(fx.statuses[1].repair).toBe(true)
+
+    // 同一条会话上的普通回合：不带这个字段（界面按缺省处理）
+    await fx.service.send(session.id, 'again', { phase: 'interpret' })
+    expect(fx.statuses).toHaveLength(4)
+    expect(fx.statuses[2].repair).toBeUndefined()
+    expect(fx.statuses[3].repair).toBeUndefined()
+  })
+
   it('keeps bot and panel sessions apart and reads pre-v11 records as panel', async () => {
     const fx = setup()
     const bot = await fx.service.open({

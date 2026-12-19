@@ -118,8 +118,8 @@ export function summarizeCliFailure(raw: string): string {
   return text.length > 120 ? `${text.slice(0, 120)}…` : text
 }
 
-/** 修复进行中的界面文案（spec 5.3）：只留常量接口，渲染层接线由负责人做 */
-export const REPAIRING_FORMAT_TEXT = '正在让 Agent 修正格式'
+/** 修复进行中的界面文案（spec 5.3）：常量与回合模式文案同住在共享模块 bot-turn-copy.ts，这里再导出 */
+export { REPAIRING_FORMAT_TEXT } from '../../shared/bot-turn-copy'
 
 /**
  * 失败原因短语：超时、未安装写成固定文案；格式失败说出第一处不合格的字段

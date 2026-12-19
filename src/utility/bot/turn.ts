@@ -36,6 +36,8 @@ export interface BotTurnSendOptions {
   onEvent?: (event: unknown) => void
   /** interpret = 理解消息，plan = 制定计划，summarize = 换会话前整理摘要；会话服务把它带给界面 */
   phase?: 'interpret' | 'plan' | 'summarize'
+  /** spec 5.3：这一次发送是同一条会话上对前一次的格式修复；会话服务用它标记界面状态 */
+  repair?: boolean
 }
 
 /** Bot 回合需要的会话服务能力；AgentSessionService 结构上满足它 */
@@ -382,11 +384,13 @@ async function runEnvelopeTurn<T>(
     throw new Error('Bot 回合缺少提示词：请传 prompt 或 buildPrompt')
   }
 
-  const doSend = (text: string): Promise<AgentSessionSendResult> =>
+  const doSend = (text: string, repair?: boolean): Promise<AgentSessionSendResult> =>
     input.sessions.send(session.id, text, {
       timeoutMs: input.timeoutMs,
       outputSchema: input.jsonSchema,
-      phase: input.phase
+      phase: input.phase,
+      // 修复那一次才带（spec 5.3）：会话服务据此在状态记录里标 repair，界面显示「正在让 Agent 修正格式」
+      ...(repair ? { repair: true } : {})
     })
 
   // spec 5.5：会话日志拿不到文件，交给可选的 logLine 钩子；没有就跳过
@@ -470,7 +474,7 @@ async function runEnvelopeTurn<T>(
     const repairPrompt = buildRepairPrompt(prompt, issues)
     let repairSend: AgentSessionSendResult
     try {
-      repairSend = await doSend(repairPrompt)
+      repairSend = await doSend(repairPrompt, true)
     } catch (err) {
       // 修复那一次自己的超时 / 报错照原样抛：格式修复不掩盖传输失败
       logTurn(false, issuePathsOf(issues), true, 'failed')

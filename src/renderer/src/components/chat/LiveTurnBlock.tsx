@@ -24,6 +24,7 @@ export function LiveTurnBlock({ turn }: { turn: LiveTurnState }) {
       data-testid="live-turn"
       data-stage={turn.stage}
       data-phase={turn.phase ?? ''}
+      data-repair={turn.repair ? 'true' : 'false'}
       className="space-y-1.5 pl-1 pt-0.5"
     >
       <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
@@ -45,11 +46,13 @@ export function LiveTurnBlock({ turn }: { turn: LiveTurnState }) {
           {turn.tools.map((tool) => (
             <div
               key={tool.id}
+              title={tool.label ? `原始标题：${tool.title}` : undefined}
               className="rounded-lg border border-border bg-surface px-3 py-2 text-xs flex items-start gap-2"
             >
               <Terminal className="w-3.5 h-3.5 text-info-fg mt-0.5 shrink-0" />
               <div className="min-w-0 flex items-center gap-2">
-                <span className="text-foreground truncate">{tool.title}</span>
+                {/* 宿主工具显示中文短标签；认不出工具名的照旧显示 Agent 报的原始标题 */}
+                <span className="text-foreground truncate">{tool.label ?? tool.title}</span>
                 {tool.status && (
                   <span className="text-[10px] font-mono text-fg-muted">{tool.status}</span>
                 )}

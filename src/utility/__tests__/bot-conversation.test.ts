@@ -24,6 +24,7 @@ import {
   summarizeCliFailure,
   type ConversationInterpreter
 } from '../bot/conversation'
+import { REPAIRING_FORMAT_TEXT as SHARED_REPAIRING_FORMAT_TEXT } from '../../shared/bot-turn-copy'
 import {
   buildConversationContext,
   renderContextAsText
@@ -702,6 +703,8 @@ describe('interpretWithRuntime 一次性调用路径的格式修复（spec 5.3 /
     expect(describeCliFailure(new StructuredCliJsonError('Failed to extract valid JSON'))).toBe(
       '返回的内容不是 JSON'
     )
+    // 常量住在共享模块 bot-turn-copy.ts，conversation.ts 只是再导出：两边必须同一份
+    expect(REPAIRING_FORMAT_TEXT).toBe(SHARED_REPAIRING_FORMAT_TEXT)
     expect(REPAIRING_FORMAT_TEXT).toBe('正在让 Agent 修正格式')
   })
 })

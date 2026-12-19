@@ -19,6 +19,11 @@ export interface AgentPromptOptions {
   onEvent?: (event: AgentDriverEvent) => void
   /** 驱动支持时下发给 Agent 的输出结构；不支持时忽略 */
   outputSchema?: Record<string, unknown>
+  /**
+   * 这一次发送是同一条会话上对前一次（不合格输出）的格式修复（spec 5.3）。
+   * 驱动目前不读它；会话服务用它标记回合记录，界面据此显示「正在让 Agent 修正格式」。
+   */
+  repair?: boolean
   /** 宿主分配的本次派发标识；驱动应把它回填到事件元数据里，便于过滤迟到事件 */
   attemptId?: string
 }

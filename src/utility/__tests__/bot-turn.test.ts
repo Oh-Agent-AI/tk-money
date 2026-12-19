@@ -542,6 +542,10 @@ describe('格式修复只发生一次（spec 5.3，runBotTurn 显式打开）', 
       // 修复那一次的超时与第一次相同
       expect(sends[1].options?.timeoutMs).toBe(sends[0].options?.timeoutMs)
       expect(sends[1].options?.phase).toBe('interpret')
+      // spec 5.3：修复那一次带 repair 标记（会话服务据此让界面显示「正在让 Agent 修正格式」），
+      // 第一次发送不带
+      expect(sends[1].options?.repair).toBe(true)
+      expect(sends[0].options?.repair).toBeUndefined()
       expect(onRepairStart).toHaveBeenCalledTimes(1)
       expect(result.data).toEqual({ intent: 'chat', reply: '第二次的回复' })
       expect(result.repair).toMatchObject({ attempts: 2 })

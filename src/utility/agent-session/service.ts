@@ -133,6 +133,11 @@ export interface AgentSendOptions {
   /** Bot 回合所处的阶段；面板会话不传 */
   phase?: AgentSessionPhase
   /**
+   * 这一次发送是同一条会话上对前一次（不合格输出）的格式修复（spec 5.3）。
+   * 记在回合记录上，pushStatus 推给界面时据此带 repair 标记。
+   */
+  repair?: boolean
+  /**
    * 业务 Run 上下文：由宿主绑定，服务会核对 Run 有效且当前拥有该会话。
    * 交互式会话不传；purpose=task_run 的会话必须传。
    */
@@ -226,6 +231,8 @@ interface TurnRecord {
   createdAt: number
   startedAt: number | null
   phase: AgentSessionPhase | null
+  /** 这是不是一次格式修复回合（send 时的 options.repair，spec 5.3）；pushStatus 据此带标记 */
+  repair: boolean
   usage: AgentTurnUsage | null
   thought: StreamBuffer
   text: StreamBuffer
@@ -968,6 +975,7 @@ export class AgentSessionService {
       createdAt: now,
       startedAt: null,
       phase: null,
+      repair: false,
       usage: null,
       thought: emptyBuffer(now),
       text: emptyBuffer(now),
@@ -1123,6 +1131,7 @@ export class AgentSessionService {
     turn.state = 'running'
     turn.startedAt = this.now()
     turn.phase = options.phase ?? null
+    turn.repair = options.repair === true
     turn.cancellable = sessionSupportsTurnCancel(
       session.supportsTurnCancel === true,
       this.capabilityPassports.get(sessionId) ?? session.capabilityPassport ?? null
@@ -1196,7 +1205,8 @@ export class AgentSessionService {
         outputSchema: options.outputSchema,
         onEvent: options.onEvent,
         signal: controller.signal,
-        attemptId: turn.attemptId
+        attemptId: turn.attemptId,
+        ...(turn.repair ? { repair: true } : {})
       }
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
@@ -2042,7 +2052,7 @@ export class AgentSessionService {
       driverOptions = codexOptions
     } else {
       let hostMcpServers: AcpMcpServer[] | undefined
-      if (this.mcpEnabled && sessionDriverSupportsAdeMcp(input.runtimeId)) {
+      if (this.hostToolsSupported(input.runtimeId)) {
         hostMcpServers = [await this.adeMcp.issueSessionConfig(input.mcpSessionId)]
       }
       hostToolsAttached = Boolean(hostMcpServers?.length)
@@ -2104,8 +2114,7 @@ export class AgentSessionService {
       adapterVersion: sessionAdapterVersion(runtimeId),
       os: process.platform,
       configDigest: sessionAdapterConfigDigest({
-        mcpToolNames:
-          this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
+        mcpToolNames: this.hostToolsSupported(runtimeId)
             ? [
                 ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
                 // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
@@ -2124,6 +2133,15 @@ export class AgentSessionService {
    */
   hostToolsAttached(sessionId: string): boolean {
     return this.hostToolsAttachedSessions.has(sessionId)
+  }
+
+  /**
+   * 宿主工具在这条运行时的协议通道上允不允许挂（spec 管家动作化 §6.5）：宿主 MCP
+   * 总开关没关，且描述表给这条通道安排了可挂载的会话。这是预测性的「允不允许」，
+   * 会话实际挂没挂上看 hostToolsAttached(sessionId)；界面据此标注回合模式。
+   */
+  hostToolsSupported(runtimeId: string): boolean {
+    return this.mcpEnabled && sessionDriverSupportsAdeMcp(runtimeId)
   }
 
   /**
@@ -2392,7 +2410,9 @@ export class AgentSessionService {
       turnId: turn?.turnId ?? null,
       attemptId: turn?.attemptId ?? null,
       runId: turn?.runId ?? null,
-      attribution: turn ? attribution : 'unknown'
+      attribution: turn ? attribution : 'unknown',
+      // 格式修复回合（spec 5.3）才带这个标记；普通回合不写，界面按缺省处理
+      ...(turn?.repair ? { repair: true } : {})
     }
     for (const listener of this.statusListeners) {
       try {

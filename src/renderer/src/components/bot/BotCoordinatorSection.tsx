@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, CircleAlert, Cpu, Loader2 } from 'lucide-react'
 import { getAgentEffortChoices } from '@shared/agent-model-catalog'
+import { BOT_TURN_MODE_LABELS } from '@shared/bot-turn-copy'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   bindingScopeBadge,
@@ -21,6 +22,11 @@ function runtimeOptionBadgeClass(label: string): string {
   }
   if (label === '实测失败') {
     return 'bg-danger-surface text-danger-fg border-danger-fg/30'
+  }
+  // 管家回合模式徽标（spec 管家动作化 §6.5）：动作模式用 info 色，信封 / 一次性调用
+  // 落到下面的中性色；文字常量取自共享模块，不在这里抄第二份
+  if (label === BOT_TURN_MODE_LABELS.action) {
+    return 'bg-info-surface text-info-fg border-indigo-500/30'
   }
   return 'bg-surface text-fg-muted border-border'
 }

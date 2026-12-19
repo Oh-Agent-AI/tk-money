@@ -110,6 +110,7 @@ import {
 } from './db/work-order-evidence'
 import { isBrainCliRuntime } from './bot/conversation'
 import { AgentSessionService } from './agent-session/service'
+import { predictBotTurnMode } from './bot/turn-mode'
 import { createBotRuntime } from './bot/runtime'
 import { runSchedulerTickForAllProjects } from './scheduler/service'
 import { appendBotMessage } from './bot/messages'
@@ -830,7 +831,13 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.RUNTIMES_DETECT: {
         // 不带参数时 params 是 undefined：可以用缓存；手动「重新探测」带 { force: true }
         const force = params != null && asRecord(params).force === true
-        return await detectInstalledRuntimes({ force })
+        // 管家回合模式是宿主给出的事实（spec 6.5）：探测只管「装没装」，
+        // 模式按会话服务对宿主工具通道的支持在这里预测，界面只显示、不推断
+        const runtimes = await detectInstalledRuntimes({ force })
+        return runtimes.map((info) => ({
+          ...info,
+          botTurnMode: predictBotTurnMode(info.id, agentSessions.hostToolsSupported(info.id))
+        }))
       }
 
       case IPC_CHANNELS.RUNTIMES_GET_BINDINGS: {

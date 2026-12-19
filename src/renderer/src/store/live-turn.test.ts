@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type {
   AgentSessionEvent,
   AgentSessionEventRecord,
+  AgentSessionPhase,
+  AgentSessionStage,
   AgentSessionStatusRecord
 } from '@shared/contracts'
-import { reduceLiveTurn, stageLabel, type LiveTurnState } from './live-turn'
+import { REPAIRING_FORMAT_TEXT } from '@shared/bot-turn-copy'
+import { reduceLiveTurn, stageLabel, stageText, type LiveTurnState } from './live-turn'
 
 function statusRecord(overrides: Partial<AgentSessionStatusRecord> = {}): AgentSessionStatusRecord {
   return {
@@ -51,7 +54,8 @@ describe('reduceLiveTurn 新建回合', () => {
       startedAt: 5000,
       promptStartedAt: 5000,
       thought: '',
-      tools: []
+      tools: [],
+      repair: false
     })
   })
 
@@ -63,6 +67,7 @@ describe('reduceLiveTurn 新建回合', () => {
     expect(next?.startedAt).toBe(7000)
     expect(next?.thought).toBe('')
     expect(next?.tools).toEqual([])
+    expect(next?.repair).toBe(false)
   })
 
   it('事件记录先于 status 到达时被忽略', () => {
@@ -90,7 +95,8 @@ describe('reduceLiveTurn 同会话新 prompt', () => {
       startedAt: 1000,
       promptStartedAt: 9000,
       thought: '',
-      tools: []
+      tools: [],
+      repair: false
     })
   })
 
@@ -108,6 +114,69 @@ describe('reduceLiveTurn 同会话新 prompt', () => {
     // 只有 submitted（新 prompt）才更新 promptStartedAt；thinking / writing 不动时间戳
     expect(state?.startedAt).toBe(1000)
     expect(state?.promptStartedAt).toBe(1000)
+  })
+})
+
+describe('reduceLiveTurn 修复回合（spec 5.3）', () => {
+  it('submitted 状态带 repair 时置真；随后的 thinking / writing 保持标记', () => {
+    let state = startedTurn()
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', repair: true, at: 6000 })) as LiveTurnState
+    expect(state?.repair).toBe(true)
+    state = reduceLiveTurn(state, statusRecord({ stage: 'thinking', repair: true, at: 6100 })) as LiveTurnState
+    expect(state?.repair).toBe(true)
+    state = reduceLiveTurn(state, statusRecord({ stage: 'writing', repair: true, at: 6200 })) as LiveTurnState
+    expect(state?.repair).toBe(true)
+  })
+
+  it('普通回合（不带 repair 字段）置假；修复回合结束后又是一条普通 prompt 时置回假', () => {
+    let state = startedTurn()
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', repair: true, at: 6000 })) as LiveTurnState
+    expect(state?.repair).toBe(true)
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', at: 7000 })) as LiveTurnState
+    expect(state?.repair).toBe(false)
+    // 新 prompt 的思考与工具行照旧清空，repair 之外的处理不变
+    expect(state?.thought).toBe('')
+    expect(state?.tools).toEqual([])
+    expect(state?.startedAt).toBe(1000)
+    expect(state?.promptStartedAt).toBe(7000)
+  })
+
+  it('换会话开启的新回合按记录里的 repair 判', () => {
+    const state = reduceLiveTurn(null, statusRecord({ sessionId: 's9', repair: true, at: 8000 }))
+    expect(state?.repair).toBe(true)
+  })
+
+  it('修复回合的状态文案是「正在让 Agent 修正格式」，summarize 相位的规则优先级不变', () => {
+    expect(REPAIRING_FORMAT_TEXT).toBe('正在让 Agent 修正格式')
+    // repair 标记只在 submitted 记录上设置：先提交一次修复 prompt，再推进到目标阶段
+    const repairTurn = (phase: AgentSessionPhase | null, stage: AgentSessionStage) =>
+      stageLabel(
+        reduceLiveTurn(
+          reduceLiveTurn(
+            startedTurn(),
+            statusRecord({ phase, stage: 'submitted', repair: true })
+          ),
+          statusRecord({ phase, stage, repair: true })
+        ) as LiveTurnState
+      )
+    expect(repairTurn('interpret', 'submitted')).toBe('正在让 Agent 修正格式')
+    expect(repairTurn('interpret', 'thinking')).toBe('正在让 Agent 修正格式')
+    expect(repairTurn('interpret', 'writing')).toBe('正在让 Agent 修正格式')
+    // summarize 相位：writing 仍然是「正在整理这段对话」
+    expect(repairTurn('summarize', 'writing')).toBe('正在整理这段对话')
+    // 不带 repair 时所有文案照旧
+    expect(stageLabel(startedTurn())).toBe('已提交')
+    expect(
+      stageLabel(reduceLiveTurn(startedTurn(), statusRecord({ stage: 'writing' })) as LiveTurnState)
+    ).toBe('正在回复')
+  })
+
+  it('stageText 的 repair 参数独立可用，缺省为普通回合', () => {
+    expect(stageText('submitted', 'interpret', true)).toBe('正在让 Agent 修正格式')
+    expect(stageText('submitted', 'interpret')).toBe('已提交')
+    expect(stageText('thinking', null, true)).toBe('正在让 Agent 修正格式')
+    expect(stageText('writing', 'plan', true)).toBe('正在让 Agent 修正格式')
+    expect(stageText('writing', 'plan')).toBe('正在制定计划')
   })
 })
 
@@ -197,12 +266,37 @@ describe('reduceLiveTurn 工具行', () => {
       state,
       eventRecord('tool', { id: 't1', title: '读文件', status: 'done' })
     )
-    expect(state?.tools).toEqual([{ id: 't1', title: '读文件', status: 'done' }])
+    expect(state?.tools).toEqual([{ id: 't1', title: '读文件', label: null, status: 'done' }])
   })
 
   it('title 缺省为「工具调用」，status 缺省为空串', () => {
     const state = reduceLiveTurn(startedTurn(), eventRecord('tool', { id: 't2' }))
-    expect(state?.tools).toEqual([{ id: 't2', title: '工具调用', status: '' }])
+    expect(state?.tools).toEqual([{ id: 't2', title: '工具调用', label: null, status: '' }])
+  })
+
+  it('标题里有宿主工具名时带中文标签，原始标题保留', () => {
+    const state = reduceLiveTurn(
+      startedTurn(),
+      eventRecord('tool', { id: 't3', title: 'mcp__tk-money-ade__ade_status_report', status: 'running' })
+    )
+    expect(state?.tools).toEqual([
+      { id: 't3', title: 'mcp__tk-money-ade__ade_status_report', label: '汇报进展', status: 'running' }
+    ])
+  })
+
+  it('认不出的标题 label 为 null；后续事件换成宿主工具标题时标签跟着更新', () => {
+    let state = reduceLiveTurn(
+      startedTurn(),
+      eventRecord('tool', { id: 't4', title: 'Ran command: npm run build', status: 'running' })
+    )
+    expect(state?.tools[0]?.label).toBeNull()
+    state = reduceLiveTurn(
+      state,
+      eventRecord('tool', { id: 't4', title: 'ade_project_read', status: 'done' })
+    )
+    expect(state?.tools).toEqual([
+      { id: 't4', title: 'ade_project_read', label: '读取项目', status: 'done' }
+    ])
   })
 
   it('缺 id 的事件不改状态', () => {
@@ -224,7 +318,7 @@ describe('reduceLiveTurn 工具行', () => {
       eventRecord('tool', { id: 't1', title: '工具1', status: 'done' })
     )
     expect(state?.tools).toHaveLength(12)
-    expect(state?.tools[11]).toEqual({ id: 't1', title: '工具1', status: 'done' })
+    expect(state?.tools[11]).toEqual({ id: 't1', title: '工具1', label: null, status: 'done' })
     expect(state?.tools[0]?.id).toBe('t4')
   })
 })

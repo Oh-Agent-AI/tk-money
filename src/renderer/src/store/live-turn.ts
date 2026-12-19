@@ -4,11 +4,16 @@ import type {
   AgentSessionStage,
   AgentSessionStatusRecord
 } from '@shared/contracts'
+import { hostToolLabelOf } from '@shared/ade-tool-labels'
+import { REPAIRING_FORMAT_TEXT } from '@shared/bot-turn-copy'
 
 /** 实时回合里的一条工具行；同一个 id 的后续事件只更新标题与状态 */
 export interface LiveTurnTool {
   id: string
+  /** Agent 实际报的原始标题；没有中文标签时直接显示它 */
   title: string
+  /** 宿主工具的中文短标签（shared/ade-tool-labels）；标题里认不出工具名时为 null */
+  label: string | null
   status: string
 }
 
@@ -31,6 +36,8 @@ export interface LiveTurnState {
   thought: string
   /** 当前 prompt 的工具行，最多保留最后几条 */
   tools: LiveTurnTool[]
+  /** 当前 prompt 是不是格式修复回合（spec 5.3）：状态文案与 data-repair 据此区分 */
+  repair: boolean
 }
 
 /** 思考文字的保留上限（字符数）：长回合的早期思考对界面没有价值，只留末尾 */
@@ -56,17 +63,22 @@ function applyThought(state: LiveTurnState, payload: unknown): LiveTurnState {
 }
 
 function applyTool(state: LiveTurnState, payload: unknown): LiveTurnState {
-  const tool = payload as { id?: unknown; title?: unknown; status?: unknown } | null
+  const tool = payload as { id?: unknown; title?: unknown; status?: unknown; kind?: unknown } | null
   const id = typeof tool?.id === 'string' ? tool.id : ''
   if (!id) return state
   const title = typeof tool?.title === 'string' ? tool.title : '工具调用'
   const status = typeof tool?.status === 'string' ? tool.status : ''
+  // 标签按标题里的宿主工具名匹配（各家 Agent 起的标题不一样）；认不出就显示原始标题
+  const label = hostToolLabelOf({
+    title: typeof tool?.title === 'string' ? tool.title : undefined,
+    kind: typeof tool?.kind === 'string' ? tool.kind : undefined
+  })
   const tools = [...state.tools]
   const index = tools.findIndex((item) => item.id === id)
   if (index >= 0) {
-    tools[index] = { ...tools[index], title, status }
+    tools[index] = { ...tools[index], title, label, status }
   } else {
-    tools.push({ id, title, status })
+    tools.push({ id, title, label, status })
   }
   return { ...state, tools: tools.length > TOOLS_LIMIT ? tools.slice(-TOOLS_LIMIT) : tools }
 }
@@ -92,7 +104,8 @@ export function reduceLiveTurn(
         startedAt: record.at,
         promptStartedAt: record.at,
         thought: '',
-        tools: []
+        tools: [],
+        repair: record.repair === true
       }
     }
     // 同一会话再次 submitted → 同一回合里的新 prompt：保留开始时间与项目，
@@ -104,7 +117,10 @@ export function reduceLiveTurn(
         stage: record.stage,
         promptStartedAt: record.at,
         thought: '',
-        tools: []
+        tools: [],
+        // 修复是同一回合里的又一个 prompt（spec 5.3）：thinking / 工具行照旧清空，
+        // 只有 submitted 才重判 repair 标记
+        repair: record.repair === true
       }
     }
     // thinking / writing 只推进相位与阶段
@@ -124,14 +140,23 @@ export function reduceLiveTurn(
   }
 }
 
-/** 阶段的界面文案；phase 为 null 按「回复」处理，summarize 是换会话前的整理（spec §5.4） */
-export function stageText(stage: AgentSessionStage, phase: AgentSessionPhase | null): string {
-  if (stage === 'submitted') return '已提交'
-  if (stage === 'thinking') return '思考中'
+/**
+ * 阶段的界面文案；phase 为 null 按「回复」处理，summarize 是换会话前的整理（spec §5.4）。
+ * repair 为真是 spec 5.3 的格式修复回合：submitted / thinking / writing 显示「正在让
+ * Agent 修正格式」，summarize 相位的规则优先级不变。
+ */
+export function stageText(
+  stage: AgentSessionStage,
+  phase: AgentSessionPhase | null,
+  repair = false
+): string {
+  if (stage === 'submitted') return repair ? REPAIRING_FORMAT_TEXT : '已提交'
+  if (stage === 'thinking') return repair ? REPAIRING_FORMAT_TEXT : '思考中'
   if (phase === 'summarize') return '正在整理这段对话'
+  if (stage === 'writing' && repair) return REPAIRING_FORMAT_TEXT
   return phase === 'plan' ? '正在制定计划' : '正在回复'
 }
 
 export function stageLabel(state: LiveTurnState): string {
-  return stageText(state.stage, state.phase)
+  return stageText(state.stage, state.phase, state.repair)
 }

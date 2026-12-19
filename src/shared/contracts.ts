@@ -1,6 +1,7 @@
 import type { GoalRef, ManagerKeyResultProposal, ObjectiveProposal } from './manager-contracts'
 import type { CostSource } from './cost-authorization'
 import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
+import type { BotTurnMode } from './bot-turn-copy'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
@@ -158,6 +159,11 @@ export interface RuntimeInfo {
    * 探测到已安装只说明命令存在，不等于能用，所以和 available 分开记录。
    */
   lastRealRun?: { ok: boolean; at: string; error: string | null } | null
+  /**
+   * 管家回合在这条运行时上预计走的模式（spec 管家动作化 §6.4/§8.4，宿主预测的事实，
+   * 见 utility/bot/turn-mode.ts）。缺省 = 旧探测记录没带，界面不显示模式徽标。
+   */
+  botTurnMode?: BotTurnMode
 }
 
 export interface RuntimeBinding {
@@ -969,6 +975,8 @@ export interface AgentSessionStatusRecord {
   attemptId?: string | null
   runId?: string | null
   attribution?: AgentTurnAttribution
+  /** 这是同一条会话上对前一次不合格输出的格式修复回合（spec 5.3）；普通回合不写这个字段 */
+  repair?: boolean
 }
 
 export interface ManualPublishReceipt {

@@ -6,6 +6,7 @@ import type {
   SetRuntimeBindingInput
 } from '@shared/contracts'
 import { getAgentModelChoices } from '@shared/agent-model-catalog'
+import { BOT_TURN_MODE_HINTS, BOT_TURN_MODE_LABELS } from '@shared/bot-turn-copy'
 
 // ==================== 总控 Agent 切换器（对话页） ====================
 //
@@ -176,6 +177,25 @@ export function runtimeUnavailableReason(
   return info.note || '未安装'
 }
 
+/**
+ * 管家回合模式徽标（spec 管家动作化 §6.5/§8.4）：事实来自宿主的 RuntimeInfo.botTurnMode，
+ * 渲染层不按运行时 id 推断。旧探测记录没有这个字段时不显示，绝不猜测。
+ * 文字与悬停说明都取自共享模块 bot-turn-copy；动作模式用 info 色（同「本项目自设」），
+ * 信封与一次性调用用中性色（同「沿用全局」）。
+ */
+export function runtimeTurnModeBadge(info: Pick<RuntimeInfo, 'botTurnMode'>): RuntimeBadge | null {
+  const mode = info.botTurnMode
+  if (!mode) return null
+  return {
+    label: BOT_TURN_MODE_LABELS[mode],
+    className:
+      mode === 'action'
+        ? 'bg-info-surface text-info-fg border-indigo-500/30'
+        : 'bg-surface text-fg-subtle border-slate-500/25',
+    title: BOT_TURN_MODE_HINTS[mode]
+  }
+}
+
 export interface AgentRuntimeOption {
   id: RuntimeProviderId
   name: string
@@ -197,13 +217,17 @@ export function buildRuntimeOptions(runtimes: readonly RuntimeInfo[]): AgentRunt
   const options: AgentRuntimeOption[] = []
   for (const rt of runtimes) {
     if (rt.category !== 'brain') continue
+    const badges = [...runtimeStatusBadges(rt)]
+    // 管家回合模式徽标排在状态徽标之后；宿主没给模式（旧记录）时不加
+    const turnMode = runtimeTurnModeBadge(rt)
+    if (turnMode) badges.push(turnMode)
     options.push({
       id: rt.id,
       name: RUNTIME_SHORT_NAME[rt.id] ?? rt.label,
       subtitle: rt.version ?? '',
       version: rt.version,
       available: rt.available,
-      badges: runtimeStatusBadges(rt),
+      badges,
       disabledReason: runtimeUnavailableReason(rt)
     })
   }

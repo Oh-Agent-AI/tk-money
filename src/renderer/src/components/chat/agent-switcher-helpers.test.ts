@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { RuntimeBinding, RuntimeInfo, RuntimeProviderId } from '@shared/contracts'
+import { BOT_TURN_MODE_HINTS, BOT_TURN_MODE_LABELS, type BotTurnMode } from '@shared/bot-turn-copy'
 import {
   SEED_MODEL_SUGGESTIONS,
   bindingScopeBadge,
@@ -11,6 +12,7 @@ import {
   getSeedModelSuggestions,
   runtimeSourceBadge,
   runtimeStatusBadges,
+  runtimeTurnModeBadge,
   runtimeUnavailableReason
 } from './agent-switcher-helpers'
 
@@ -192,6 +194,60 @@ describe('buildRuntimeOptions', () => {
     expect(claude?.available).toBe(false)
     expect(claude?.disabledReason).toBe('未检测到 claude CLI')
     expect(claude?.badges.map((b) => b.label)).toEqual(['未安装'])
+  })
+
+  it('宿主给了 botTurnMode 时在状态徽标之后追加模式徽标', () => {
+    const options = buildRuntimeOptions([
+      makeRuntimeInfo({ id: 'cli_codex', botTurnMode: 'action' }),
+      makeRuntimeInfo({ id: 'cli_gemini', botTurnMode: 'oneshot' })
+    ])
+    const codex = options.find((o) => o.id === 'cli_codex')
+    expect(codex?.badges.map((b) => b.label)).toEqual([
+      '已安装',
+      '未实测',
+      '鉴权就绪',
+      BOT_TURN_MODE_LABELS.action
+    ])
+    const gemini = options.find((o) => o.id === 'cli_gemini')
+    expect(gemini?.badges.map((b) => b.label)).toEqual([
+      '已安装',
+      '未实测',
+      '鉴权就绪',
+      BOT_TURN_MODE_LABELS.oneshot
+    ])
+  })
+
+  it('旧的探测记录没有 botTurnMode 时不加模式徽标', () => {
+    const options = buildRuntimeOptions([makeRuntimeInfo({ id: 'cli_codex' })])
+    expect(options[0].badges.some((b) => b.label === BOT_TURN_MODE_LABELS.action)).toBe(false)
+    expect(options[0].badges.some((b) => b.label === BOT_TURN_MODE_LABELS.envelope)).toBe(false)
+  })
+})
+
+describe('runtimeTurnModeBadge', () => {
+  it('标签与悬停说明都取自共享模块 bot-turn-copy（不抄第二份）', () => {
+    const modes: BotTurnMode[] = ['action', 'envelope', 'oneshot']
+    for (const mode of modes) {
+      const badge = runtimeTurnModeBadge({ botTurnMode: mode })
+      expect(badge?.label).toBe(BOT_TURN_MODE_LABELS[mode])
+      expect(badge?.title).toBe(BOT_TURN_MODE_HINTS[mode])
+    }
+  })
+
+  it('动作模式用 info 色（同「本项目自设」），信封与一次性调用用中性色（同「沿用全局」）', () => {
+    expect(runtimeTurnModeBadge({ botTurnMode: 'action' })?.className).toBe(
+      bindingScopeBadge('project').className
+    )
+    expect(runtimeTurnModeBadge({ botTurnMode: 'envelope' })?.className).toBe(
+      bindingScopeBadge(null).className
+    )
+    expect(runtimeTurnModeBadge({ botTurnMode: 'oneshot' })?.className).toBe(
+      bindingScopeBadge(null).className
+    )
+  })
+
+  it('没有 botTurnMode 字段（旧记录）时返回 null，绝不猜测', () => {
+    expect(runtimeTurnModeBadge({})).toBeNull()
   })
 })
 
