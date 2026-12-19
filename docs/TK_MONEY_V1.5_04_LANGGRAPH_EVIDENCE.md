@@ -46,6 +46,27 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 
 验证方式：把 `run.ts`、`graph.ts`、`confirmation.ts`、`receipts.ts` 临时换回首轮版本只跑新增的 7 个用例，**7 个全部失败**，同文件里原有的 5 个用例照常通过；换回修正版后 86 个全部通过。
 
+**审核修正（2026-12-19，dev `00fb951` 的第三方审核发现，分支 `fix/v1.5-review-p0`）**。上面那轮复核我自己漏掉了两处输入边界，都在 `run.ts` 里，审核方做了故障注入并复现，我在原代码上按同样方式重跑确认属实：
+
+1. **重复 itemId 让条目无声丢失（P0-02，违反 §5 第 4 步「缺项单列，禁止无声丢弃」）**。条目状态用 `Map` 按 itemId 登记，重复的标识互相覆盖：两本小说的清单里第二本沿用第一本的 itemId 时，启动成功、关联里只有 1 个条目，状态里却列出 2 个共用同一条线程、都报第一本完成，第二本整本丢失。→ 清单在试算（`planRun`）与启动（`startRun`）两个入口先过闸：空标识 `EmptyItemIdError`、重复标识 `DuplicateItemIdError`（列出重复的键与位置）；登记条目状态时核对登记数等于清单数；运行状态新增 `coverage`（声明数、登记数、各状态数量）。
+2. **同一 requestId 换内容会拿回旧运行（P0-03）**。去重只认（项目、requestId），不比对请求内容：用第一本书启动后，拿同一个 requestId 提交第二本书，返回 `deduplicated` 和第一本书的运行，连 `planHash` 都不是这次确认的那一份。→ 启动时计算请求内容摘要（模板、输入清单、模型配置、预算、目标五段与 planHash 同源，另含父运行关联），与已登记运行的摘要不一致时抛 `RequestConflictError`（`REQUEST_CONFLICT`），一致才返回原运行。
+
+~~~sh
+pnpm vitest run src/utility/__tests__/v15-04-request-boundaries.test.ts
+# 修正后：Test Files 1 passed; Tests 12 passed
+# 把 run.ts、confirmation.ts 临时换回 dev 00fb951 的版本：Tests 10 failed | 2 passed
+#   （通过的 2 条是既有正确行为的回归守卫：内容相同返回原运行、各项目的 requestId 空间互不相干）
+pnpm vitest run src/utility/__tests__/v15-0[34]-*.test.ts
+# Test Files 13 passed (13); Tests 98 passed (98)      ← 03 共 44 个、04 共 54 个（42 + 本次 12）
+pnpm run typecheck                                       # 0 错误
+pnpm test                                                # 全量，本机 PATH 带 ffmpeg / ffprobe
+# 修正分支：            Tests 2 failed | 1830 passed | 3 skipped (1835)
+# 同环境下干净的 dev 00fb951：Tests 2 failed | 1810 passed | 3 skipped (1815)
+#   两轮失败的是同样两条既有用例（r4-aa08-executor-wiring:243、rel-05-native-resources:444）；多出的 20 条全部通过
+~~~
+
+写测试时改过一次断言方式：最初用 `toThrow(错误类)`，而原版代码里这个类还不存在，`toThrow(undefined)` 等于「抛任何错都算」，原版抛的 planHash 失配也让两条用例空过。改成严格的 `instanceof` 断言，并给重复清单造一份「逐段相符」的确认快照（planHash 核对本来能通过），这样被拒只能归因于清单校验。
+
 ## 4. 验收编号 → 实现与测试
 
 ### AT05 · 非法连接在编译阶段逐项定位，无副作用
@@ -126,6 +147,28 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 - `返工后提交旧候选的审批被拒绝；同一新候选重复确认只推进一次`——修订 1 待审（旧候选摘要 D1）→ 修复后派生修订 2（停靠点摘要 D2 ≠ D1）→ 用 D1 提交被拒、运行仍停在同一点 → 用 D2 提交被接受、合成一次 → 再次提交 D2 返回 `duplicate`、drives 不再增加、compose 仍为 1 → 修订 1 快照未被覆盖。
 - `同一候选先后经过两个审批停靠点：第二个停靠点的决定不算重复，同一停靠点重复提交才是重复`——去重键含停靠点：同一份候选（摘要相同）先后停在 first-review 与 second-review，两次批准都被接受并各自推进；两个停靠点都过完再提交才返回 `duplicate`。
 
+### WK04 · 条目标识与批次覆盖（审核补充）
+
+实现：`confirmation.ts` 的 `assertValidItems` 在试算与启动两个入口拒绝空标识与重复标识（比较标识时去掉首尾空白）；`run.ts` 登记条目状态时核对登记数等于清单数；`RunStatus.coverage` 报告声明数、登记数与各状态数量。测试（`v15-04-request-boundaries.test.ts` WK04 组）：
+
+- `试算入口：重复 itemId 抛出 DuplicateItemIdError，并列出重复的键与位置`（`duplicates = [{ itemId: 'book-alpha', indexes: [0, 1] }]`，零委派）
+- `启动入口：重复 itemId 被拒绝，不登记运行，不发出任何委派`（确认快照与重复清单逐段相符，仍然被拒；换合法清单后两本各自完成、线程不同）
+- `清单校验先于去重：已存在的 requestId 下提交重复清单，按无效清单拒绝而不是返回原运行`
+- `空 itemId（空串、纯空白、非字符串）在试算与启动两个入口都被拒绝`
+- `两份条目只有首尾空白不同也算同一个键：试算与启动都拒绝`
+- `运行状态报告批次覆盖：冻结清单的每个条目都有归属，各状态数量之和等于清单数量`（小说一本待处理、一本完成 → `needs_review: 1, completed: 1`；视频运行取消后两个条目都计为 `cancelled`）
+
+### WK05 · requestId 绑定请求内容（审核补充）
+
+实现：`confirmation.ts` 的 `runRequestDigest` 取模板、输入清单、模型配置、预算、目标五段（与 planHash 同源）加父运行关联；`startRun` 在去重命中时比对已登记运行的内容摘要，不一致抛 `RequestConflictError`（`code = 'REQUEST_CONFLICT'`，带运行标识与两份摘要），一致才返回原运行。测试（同文件 WK05 组）：
+
+- `内容相同的重复请求返回原运行（对象可以不同），不启动第二份图`
+- `同一 requestId 换一份条目清单：报 REQUEST_CONFLICT，原运行不受影响`（原条目没被换掉、没有多发出委派；原内容再来一次仍然幂等）
+- `条目顺序、模型配置、预算、目标任一不同都算不同的请求`
+- `换一份 Kit 复用同一 requestId 也是冲突`
+- `父运行关联不同也是不同的请求：用父运行自己的 requestId 派生修订被拒绝`（换新 requestId 派生修订照常可以）
+- `别的项目各有各的 requestId 空间`
+
 ## 5. Agent 委派（增补要求）
 
 **端口**：`src/utility/workflow/ade-execution-port.ts` 定义唯一出口 `AdeExecutionPort.executeAgent(request)`。请求字段：projectId、taskId、workflowRunId、itemId、nodeId、goal、requires、runtime、skills、acceptance、inputs（端口解析后的值）、outputs（SchemaRef 声明）、budget、timeoutMs、revision；返回 executionRef（执行引用）、output、artifacts。字段与 `shared/execution-contract.ts` 的 TaskExecution 对应：skills ↔ skillIds、budget ↔ 费用上限（正数）、acceptance ↔ acceptanceCriteria、runtime ↔ runtimeId / preferred+fallback。运行层 `run.ts:invokeAgent` 组装请求并先核验能力授权；测试经 `helpers/workflow-run-fixture.ts` 的模拟端口委派 03 夹具的模拟 Agent，端口记录全部请求并可注入故障。
@@ -165,7 +208,7 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 6. 条目级增量重算：派生修订目前整支重跑条目图，只重做的效果依赖夹具执行器自身的去重语义（qc 对已通过镜头返回原结论）；「只重算受影响产物」的通用缓存复用机制留给 06（§5.6）。
 7. 桌面端到端（UI、IPC、看板）：不在本轮范围。
 8. workflow 子图步骤（type: 'workflow'）：编译计划保留其形状，执行时明确拒绝（`UnsupportedStepError`），子图展开规则未纳入本轮。
-9. 运行记录没有持久化：`runId` 与 operationKey 已可跨重启复现，回执存储也能跨实例共享，但协调器的运行登记（Kit、条目、确认快照）只在内存里；真实重启后要用相同的（项目、requestId）重新启动才能接上，旧运行的 `retryItem` / `status` 不可用。
+9. 运行记录没有持久化：`runId` 与 operationKey 已可跨重启复现，回执存储也能跨实例共享，但协调器的运行登记（Kit、条目、确认快照）只在内存里；真实重启后要用相同的（项目、requestId）重新启动才能接上，旧运行的 `retryItem` / `status` 不可用。**WK05 的冲突检测同样只在一个协调器实例内有效**：重启后拿同一个 requestId 提交不同内容会得到同一个 `runId`，新实例查不出冲突；运行登记落库（06A）时要把内容摘要一并持久化。
 10. 输出与 SchemaRef 的一致性校验：Schema 目前只是名称（如 `story.graph.v1`），运行层不校验步骤返回值是否符合声明的输出 Schema；下游只保证读到已完成步骤的输出，内容校验由各夹具里的显式校验步骤（质检、story.validate）承担。接 ADE 时需要复用现有产物校验入口。
 
 ## 8. 回退方式
@@ -184,3 +227,5 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 6. **runtime 的 preferred / fallback 是列表**：`{ preferred: [...], fallback: [...] }`，不接受单个字符串（`preferred: 'xxx'` 报 INVALID_FIELD）。用户的架构描述只写了 `{ preferred, fallback }`，没有定形状；列表是超集，冻结协议前需要确认。
 7. **运行标识的稳定性依赖 requestId**：`runId` 由（项目、Kit、请求、父运行）的摘要决定，同一个 requestId 重启后得到同一个运行；调用方需要保证一次逻辑启动只对应一个 requestId。
 8. **去重键含停靠点**：WK03 的「对同一新候选重复确认只能推进一次」落在「同一候选 × 同一停靠点 × 同一动作」上；同一候选之后经过另一个停靠点算新的决定。
+9. **itemId 就是业务键**：规格只定义了「稳定 itemId 对齐」，契约里没有第二个键字段，所以「重复业务键」按重复 itemId 拦截。标识不同、输入完全相同的两份条目**不拦**——「同一份输入出 N 个候选」是合法用法（标识带上候选序号即可）；要不要把它也当成重复提交拒绝，需要用户定。
+10. **首尾空白不同的标识算同一个键**：`'book-alpha'` 与 `' book-alpha'` 判为重复；单个带首尾空白的标识原样使用，不改写调用方给的值。
