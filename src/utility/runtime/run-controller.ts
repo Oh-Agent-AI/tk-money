@@ -214,12 +214,16 @@ function buildProcessTreeSnapshot(rootPid: number, table: ProcessTableRow[] | nu
   }
   // POSIX 上根进程死后后代被 reparent（ppid 变 1），按 ppid 链向下走会漏掉孤儿；
   // 但孤儿保留原进程组（pgid 等于组长 PID，CLI 以独立进程组启动时即根 PID），按组并集补回。
-  // Windows 行没有 pgid，这段是空操作，判定路径不变。
-  for (const row of table) {
-    if (row.pid === row.ppid || row.pgid !== rootPid) continue
-    if (!seen.has(row.pid)) {
-      seen.add(row.pid)
-      pids.push(row.pid)
+  // 根还活着却不是组长时（旧启动路径没有 detached）不并入：它的 PID 可能恰好等于某个无关进程组的 PGID，
+  // 并进去会让退出确认等不到头，终止名单还会向无关进程发信号。Windows 行没有 pgid，这段是空操作。
+  const rootRow = table.find((row) => row.pid === rootPid)
+  if (rootRow === undefined || rootRow.pgid === rootPid) {
+    for (const row of table) {
+      if (row.pid === row.ppid || row.pgid !== rootPid) continue
+      if (!seen.has(row.pid)) {
+        seen.add(row.pid)
+        pids.push(row.pid)
+      }
     }
   }
   return { rootPid, pids, complete: true }

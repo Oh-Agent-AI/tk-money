@@ -182,3 +182,46 @@ describe('mergeProcessTreeSnapshots', () => {
     expect(mergeProcessTreeSnapshots()).toBeNull()
   })
 })
+
+describe('按进程组把 reparent 后的孤儿归回进程树', () => {
+  it('根已经退出时，仍在原组的后代被并回进程树', async () => {
+    // 根 100 已死（表里没有它），孙进程 102 被 reparent 到 1，但进程组还是 100；200 是无关进程
+    const table: ProcessTableRow[] = [
+      { pid: 1, ppid: 1, pgid: 1 },
+      { pid: 102, ppid: 1, pgid: 100 },
+      { pid: 200, ppid: 1, pgid: 200 }
+    ]
+    expect(await captureProcessTreeAsync(100, { readTable: async () => table })).toEqual({
+      rootPid: 100,
+      pids: [100, 102],
+      complete: true
+    })
+  })
+
+  it('根还活着但不是组长时不并入：它的 PID 可能恰好是无关进程组的 PGID', async () => {
+    // 根 100 属于组 50（旧启动路径没有 detached）；无关进程组 100 恰好与根 PID 同号
+    const table: ProcessTableRow[] = [
+      { pid: 1, ppid: 1, pgid: 1 },
+      { pid: 50, ppid: 1, pgid: 50 },
+      { pid: 100, ppid: 50, pgid: 50 },
+      { pid: 200, ppid: 1, pgid: 100 }
+    ]
+    expect(await captureProcessTreeAsync(100, { readTable: async () => table })).toEqual({
+      rootPid: 100,
+      pids: [100],
+      complete: true
+    })
+  })
+
+  it('根是组长时，仍在原组的后代按父子关系本来就能找到，并入不会重复', async () => {
+    const table: ProcessTableRow[] = [
+      { pid: 100, ppid: 1, pgid: 100 },
+      { pid: 101, ppid: 1, pgid: 100 }
+    ]
+    expect(await captureProcessTreeAsync(100, { readTable: async () => table })).toEqual({
+      rootPid: 100,
+      pids: [100, 101],
+      complete: true
+    })
+  })
+})
