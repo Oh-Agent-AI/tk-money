@@ -11,6 +11,15 @@ interface Entry extends ManagedDshSession {
 }
 
 /**
+ * 驻留会话的默认空闲时限（2026-12-19 从 10 分钟放宽到 30 分钟；macOS x64 / codex-cli 0.178.0 实测）：
+ * 会话空闲 4 分钟后仍然全热（首字约 1 秒、提示词缓存几乎全中），而被回收后重建是冷回合
+ * （Codex 首字 4.3–5.6 秒；内置 DSH 仅握手就要 2.0–3.7 秒），临时线程回收即丢上下文；
+ * 常驻成本很低（空闲的 Codex app-server 约 83MB，内置 DSH ACP 约 130–220MB）。
+ * 与 Orca 的默认空闲停止、T3 Code 对不可续接运行时的档位一致。
+ */
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60_000
+
+/**
  * 按 key 复用会话（DSH 常驻 ACP 进程，或 zcode/mcode 的 resume 型适配器）。
  *
  * key 由调用方决定（建议 `projectId:agentRole:runtimeId`）。
@@ -23,7 +32,7 @@ export class DshSessionManager {
   private readonly creating = new Map<string, Promise<AgentSessionHandle>>()
 
   constructor(
-    private readonly idleTimeoutMs = 10 * 60_000,
+    private readonly idleTimeoutMs = DEFAULT_SESSION_IDLE_TIMEOUT_MS,
     private readonly now: () => number = Date.now,
     /** 返回 true 的 key 不闲收（2026-12-14 审查 P1）：回合进行中、等审批、起名旁路中的会话不能被收走 */
     private readonly isBusy: (key: string) => boolean = () => false

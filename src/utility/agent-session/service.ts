@@ -85,7 +85,7 @@ import {
   type SessionAdapterProbe,
   type SessionAdapterProbeStep
 } from './session-adapter-verification'
-import { DshSessionManager } from './session-manager'
+import { DEFAULT_SESSION_IDLE_TIMEOUT_MS, DshSessionManager } from './session-manager'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
 
 export type { OpenAgentSessionInput, AgentSessionEventRecord } from '../../shared/contracts'
@@ -358,9 +358,17 @@ export class AgentSessionService {
     private readonly store: AdeStore,
     private readonly options: AgentSessionServiceOptions
   ) {
-    this.manager = new DshSessionManager(options.idleTimeoutMs ?? 10 * 60_000, Date.now, (sessionId) =>
-      // 回合进行中、起名旁路中、有权限请求没答的会话都不闲收（2026-12-14 审查 P1）
-      this.hasActiveUserTurn(sessionId) || this.hasPendingPermission(sessionId)
+    this.manager = new DshSessionManager(
+      options.idleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+      Date.now,
+      (sessionId) =>
+        // 回合进行中、起名旁路中、有权限请求没答的会话都不闲收（2026-12-14 审查 P1）；
+        // 停止未确认而保留的句柄、排队或运行中的 Run 的根会话同样不收（2026-12-19）：
+        // 前者被收走会丢掉复核入口，后者在两回合之间被收走会让临时线程丢上下文
+        this.hasActiveUserTurn(sessionId) ||
+        this.hasPendingPermission(sessionId) ||
+        this.stopBlockedSessions.has(sessionId) ||
+        this.hasActiveRun(sessionId)
     )
     this.now = options.now ?? Date.now
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
@@ -827,6 +835,15 @@ export class AgentSessionService {
   private hasPendingPermission(sessionId: string): boolean {
     for (const key of this.permissionResolvers.keys()) {
       if (key.startsWith(`${sessionId}:`)) return true
+    }
+    return false
+  }
+
+  /** 这条会话是排队或运行中的 Run 的根会话（只认 Run 的当前状态，不靠历史链接） */
+  private hasActiveRun(sessionId: string): boolean {
+    for (const link of this.store.listAgentSessionRunLinks(sessionId)) {
+      const run = this.store.getAgentRun(link.runId)
+      if (run && (run.status === 'running' || run.status === 'queued')) return true
     }
     return false
   }

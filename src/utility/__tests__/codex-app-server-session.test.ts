@@ -1166,4 +1166,38 @@ rl.on('line', (line) => {
       await session.waitForExit()
     }
   }, 60_000)
+
+  it('spawn 参数携带 app-server 与裁剪覆盖（-c mcp_servers={} / features.apps=false）', async () => {
+    const dir = makeTempDir('codex-session-')
+    const script = join(dir, 'app-server.mjs')
+    const argvPath = join(dir, 'argv.json')
+    writeFileSync(
+      script,
+      `${PREAMBLE}
+import { writeFileSync as writeArgv } from 'node:fs'
+writeArgv(${JSON.stringify(argvPath)}, JSON.stringify(process.argv.slice(2)))
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') HANDSHAKE(msg)
+  else if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: THREAD_ID }, model: 'gpt-argv' } })
+})
+`,
+      'utf-8'
+    )
+
+    const session = new CodexAppServerSession({
+      workDir: dir,
+      logPath: join(dir, 'run.log'),
+      commandOverride: commandFor(script)
+    })
+    try {
+      await session.start()
+      const argv: string[] = JSON.parse(readFileSync(argvPath, 'utf8'))
+      expect(argv[0]).toBe('app-server')
+      expect(argv.slice(1)).toEqual(['-c', 'mcp_servers={}', '-c', 'features.apps=false'])
+    } finally {
+      session.close()
+      await session.waitForExit()
+    }
+  }, 30_000)
 })

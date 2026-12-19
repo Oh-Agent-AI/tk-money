@@ -75,7 +75,7 @@ P3 已经做出了会话内核，只是 Bot 对话没有用它：
 | 流式事件：文字、思考、工具、计划、用量、权限请求、回合结束 | `DshSessionEvent`，`dsh-acp-client.ts:75` |
 | 按项目、角色、运行时复用会话；原生会话 id 入库，重启后续接 | `AgentSessionService.open`，`src/utility/agent-session/service.ts:109` |
 | 事件落库后推给界面 | `service.ts:293` → `src/utility/index.ts:754` → `src/main/index.ts:42`（`ade:event:agentSession`） |
-| 空闲 10 分钟回收进程 | `src/utility/agent-session/session-manager.ts:24` |
+| 空闲 10 分钟回收进程（2026-12-19 起为 30 分钟，见 §4.11 第 9 条） | `src/utility/agent-session/session-manager.ts:24` |
 | 事件驱动的面板，带"思考"折叠块、工具行、权限卡 | `src/renderer/src/components/agent-session/AgentSessionPanel.tsx:85,361` |
 | 每条消息一个进程的适配器（ZCode、MiniMax Code） | `src/utility/agent-session/cli-resume-session.ts:57-82` |
 
@@ -322,6 +322,8 @@ schema v11：
 6. MiniMax Code 的启动超时是 90 秒，其余 30 秒：冷启动实测握手 10 秒加开会话 18 秒。
 7. 没有会话驱动的运行时（Claude、Gemini、Antigravity、ZCode）照旧每条消息一个进程，Bot 对话里显示原来的"Bot 正在回复…"。
 8. 验收时发现并改掉的三处：目标消息的理解回合结束后 `bot.send` 就返回了，计划在后台继续，实时块原本只跟"发送中"挂钩，计划阶段不显示；换模型或强度后旧会话一直被复用（第 3 条）；计划回合的"已提交"落在界面状态切换的空档里被丢掉。
+9. 空闲回收（2026-12-19）：默认空闲时限从 10 分钟放宽到 30 分钟。回收原来只看"回合进行中"和"待审批"，现在也不收停止未确认而保留的句柄（否则会丢掉复核入口），不收排队或运行中 Run 的根会话（临时线程回收即丢上下文，task_run 会话没有摘录兜底）。回收仍是直接关闭句柄，不走确认停止路径。依据见附录 B 的 2026-12-19 补测。
+10. 进程模型（2026-12-19 核对）：实现仍是每个 Codex 会话各一个 `codex app-server` 进程，§4.3 写的"所有会话共用一个进程、回收时卸载线程"没有实施。真机上可行性已验证（附录 B-8），但共享后停止一个会话会波及同进程的其它会话，且停止证据不再能靠进程树退出，需要单独立项。
 
 ## 5. 第二期：工具层（MCP）
 
@@ -471,6 +473,16 @@ schema v11：
 - **B-7** `turn/start` 的 `effort`、`summary` 是否按回合生效（驱动原样下发，单元测试覆盖了参数，生效与否没有验证）。线程默认不落盘，按理不会出现在 `codex resume` 的列表里，没有专门验证。
 - **B-8** 一个 `codex app-server` 进程同时服务多个线程在本机是否稳定，`thread_unload_delay_secs=0` 的效果。
 - **B-9** Antigravity 走 ACP，在需要推理的题目下是否流出思考文字。2026-12-13 测试时周额度为 0%，重置时间是 2026-12-18 22:12（北京时间），之后重测。重测时要把回复原文记下来，确认拿到的是答案而不是限额提示。
+
+补测（2026-12-19，macOS 15.8.4 x86_64，Codex CLI 0.178.0；协议层独立探测，驱动启动参数已含 MCP/apps 裁剪）：
+
+- **B-7 的线程可见性**：临时线程（`ephemeral: true`）不出现在 `thread/list`，持久线程会出现，重启进程后仍在。`effort`、`summary` 是否按回合生效仍未验证。
+- **B-8**：一个进程 4 个线程并发回合，4 个回复各自归属正确，进程正常退出。临时线程 `thread/unsubscribe` 之后 `thread/resume` 报 `no rollout found`，设不设 `thread_unload_delay_secs=0` 都一样，所以临时线程不能靠退订再接回。
+- **持久线程跨进程续接**：成立。`thread/resume` 118～295 毫秒，应答里 `thread.id` 与请求一致，模型能答出上一个进程里记下的内容。但续接后的首字是 3.9 秒，并不比新开线程快。`thread/archive` 之后的续接会报错，要先 `thread/unarchive`；`thread/delete` 能彻底删除。
+- **首回合耗时拆分**：会话已热时首字 1.0～1.3 秒（10 个样本里 9 个）；新会话第一条消息 4.3～5.6 秒，其中进程首次使用约占 2.3～2.9 秒，新线程另占约 1.4 秒。长回答约 57 token/秒。
+- **空闲后是否变凉**：不会。空闲 4 分钟后再发，首字 0.99 秒，提示词缓存几乎全中。
+- **常驻成本**：空闲的 `codex app-server` 约 83MB，内置 DSH 的 ACP 进程约 130～220MB；内置 DSH 冷启动握手 2.0～3.7 秒。
+- **裁剪自带 MCP 与 apps**：每次 `thread/start` 约 1.1 秒降到约 60 毫秒，每回合固定输入约 16.0k 降到约 13.4k token；冷回合首字不受影响。
 
 ## 附录 C：探测用的消息序列
 

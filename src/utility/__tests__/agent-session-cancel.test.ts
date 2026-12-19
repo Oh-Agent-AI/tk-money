@@ -185,7 +185,11 @@ interface Fixture {
 
 function setup(
   behavior: FakeBehavior = {},
-  options: { createCliSession?: AgentSessionServiceOptions['createCliSession'] } = {}
+  options: {
+    createCliSession?: AgentSessionServiceOptions['createCliSession']
+    /** 空闲回收用例注入更短的空闲时限（默认 30 分钟，测试里等不到） */
+    idleTimeoutMs?: number
+  } = {}
 ): Fixture {
   const dir = makeTempDir('agent-session-cancel-')
   const store = new AdeStore(':memory:')
@@ -200,7 +204,8 @@ function setup(
       drivers.push(driver)
       return driver
     },
-    ...(options.createCliSession ? { createCliSession: options.createCliSession } : {})
+    ...(options.createCliSession ? { createCliSession: options.createCliSession } : {}),
+    ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {})
   })
   service.onEvent((record) => events.push(record))
   let disposed = false
@@ -1207,6 +1212,51 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     expect(fx.service.listEvents(session.id).some((event) => event.type === 'user')).toBe(true)
   })
 
+  it('idle reclaim never drops a session whose stop is unconfirmed, so a later close can still re-verify it', async () => {
+    let mode: 'timeout' | 'stopped' = 'timeout'
+    const fx = setup(
+      {
+        closeSession: async (_options, driver) => {
+          if (mode === 'timeout') {
+            return {
+              outcome: 'timeout',
+              scope: 'session',
+              confirmed: false,
+              mechanism: 'session_close',
+              descendants: 'unknown',
+              processExited: false,
+              detail: 'session/close timed out after 50ms'
+            }
+          }
+          driver.close()
+          return {
+            outcome: 'stopped',
+            scope: 'session',
+            confirmed: true,
+            mechanism: 'session_close',
+            descendants: 'released',
+            processExited: true
+          }
+        }
+      },
+      { idleTimeoutMs: 40 }
+    )
+    const session = await fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator' })
+    const first = await fx.service.closeSession(session.id, { timeoutMs: 50 })
+    expect(first).toMatchObject({ outcome: 'timeout', confirmed: false })
+
+    // 等过好几个空闲周期：停止未确认而保留的句柄不能被空闲回收硬杀
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(fx.drivers).toHaveLength(1)
+    expect(fx.drivers[0]!.closeCalls).toBe(0)
+
+    // 后续确认关闭用的是保留下来的句柄（原生关闭），而不是「已无驻留句柄可复核」
+    mode = 'stopped'
+    const second = await fx.service.closeSession(session.id, { timeoutMs: 50 })
+    expect(second).toMatchObject({ outcome: 'stopped', confirmed: true, mechanism: 'session_close' })
+    expect(fx.drivers[0]!.closeCalls).toBe(1)
+  })
+
   it('consumes capabilityPassport for cancel.turn / cancel.descendants instead of trusting driver self-report', async () => {
     const dshLike = setup({
       capabilityPassport: createAgentDriverCapabilitySnapshot({
@@ -1254,6 +1304,29 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
     })
     expect(capabilities?.cancelTurn.state).toBe('unsupported')
     expect(capabilities?.cancelDescendants.verified).toBe(false)
+  })
+
+  it('idle reclaim keeps the root session of a queued or running run between turns, and reclaims it once the run ends', async () => {
+    const fx = setup({}, { idleTimeoutMs: 40 })
+    const { runId, workDir } = createLinkedRun(fx)
+    const session = await fx.service.openForRun({
+      runId,
+      inputVersion: 'input-v1',
+      configurationFingerprint: 'config-v1',
+      workDir
+    })
+    await fx.service.send(session.id, '第一回合', { runId })
+
+    // Run 仍在运行：两回合之间即使没有进行中的回合，根会话也不是空闲会话
+    // （临时线程被回收即丢上下文，task_run 会话没有摘录兜底）
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(fx.drivers).toHaveLength(1)
+    expect(fx.drivers[0]!.closeCalls).toBe(0)
+
+    // Run 结束后恢复普通的空闲回收
+    fx.store.updateAgentRun(runId, { status: 'succeeded' })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(fx.drivers[0]!.closeCalls).toBe(1)
   })
 
   it('Stop Run on zcode (no root cancel) stops the host-owned CLI process tree and confirms isolation', async () => {
