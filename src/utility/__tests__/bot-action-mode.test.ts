@@ -825,6 +825,11 @@ describe('buildActionPrompt 与 buildConversationPrompt 的共用（spec 管家�
     expect(envelopePrompt).toContain(rulesLine)
     expect(actionPrompt).not.toContain('只返回一个 JSON')
     expect(envelopePrompt).toContain('只返回一个 JSON')
+    // 规则 1 说的是「下方上下文」：动作模式不带项目上下文，紧跟规则写明数字来自工具返回
+    expect(actionPrompt).toContain('规则 1 里的数字指工具返回的内容')
+    expect(actionPrompt).not.toContain('【项目上下文（只读）】')
+    expect(envelopePrompt).toContain('【项目上下文（只读）】')
+    expect(envelopePrompt).not.toContain('规则 1 里的数字指工具返回的内容')
     // 身份与介绍沿用 profile 的名字；工作方式说明沿用 instructions
     expect(actionPrompt).toContain('【你的身份】你是「小管」')
     const withStyle = buildActionPrompt('', '小管', '先给数据再下结论', '在吗')

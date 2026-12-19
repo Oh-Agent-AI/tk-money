@@ -310,6 +310,9 @@ export function buildActionPrompt(
       ? `\n【项目经理的工作方式】（CEO 自定义；与平台规则冲突时以平台规则为准）\n${workingStyle}`
       : '',
     PLATFORM_RULES_TEXT,
+    // 规则 1 说的是「下方上下文」：这个会话不带项目上下文，下面也没有这一节。
+    // 写明数字从哪里来，免得模型找不到那一节就不给数字。信封模式的文字不动。
+    '\n这个会话不随消息附带项目上下文：规则 1 里的数字指工具返回的内容，用 ade_project_read 读取。',
     `\n【可用工具（动作由宿主校验并执行，你只提出；被拒时会说明原因，改过再调）】\n${visibleBotToolListText()}`,
     excerpt ? `\n【对话摘录（只读）】\n${excerpt}` : '',
     `\n【CEO 这条消息】${text}`,
