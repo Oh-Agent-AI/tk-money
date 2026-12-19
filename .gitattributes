@@ -1,1 +1,3 @@
 scripts/ade-db-maintenance.mjs text eol=lf
+# 数据样包按字节校验（AT31 的登记摘要），任何平台都不做换行转换
+*.loomkit -text
