@@ -5,7 +5,10 @@
  * 首版只用 TypeScript 类型加运行时校验器验证内部对象；JSON 形状、打包格式与公开 DSL 都没有冻结（§8），
  * 对外只承诺这里的类型与校验结果。步骤只有 agent、tool、workflow、review 四种，条件是白名单数据，不执行代码。
  * 约定与 execution-contract.ts 相同：只放类型、常量与纯函数，不依赖 node 内置模块，也不依赖 zod。
+ * agent 步骤携带的 Runtime 委派信息只做形状与登记校验；真正的选择、备用切换与授权核对由宿主在
+ * ADE 执行入口完成（V1.5-04 增补：agent 步骤是 Task 执行契约的精简版，字段与 TaskExecution 对应）。
  */
+import { RUNTIME_PROVIDER_IDS } from '../runtime-descriptors'
 
 // ==================== 基础引用 ====================
 
@@ -73,11 +76,27 @@ export interface KitToolStep extends KitStepBase {
   readonly use: string
 }
 
+/**
+ * agent 步骤的执行方式：字符串表示指定唯一的 Runtime；对象表示优先与备用列表。
+ * 只写 requires 而省略 runtime，表示由宿主按能力自动选择。具体选择与切换不在 Kit 层发生。
+ */
+export type KitAgentRuntime = string | { readonly preferred: readonly string[]; readonly fallback?: readonly string[] }
+
 export interface KitAgentStep extends KitStepBase {
   readonly type: 'agent'
   readonly goal: string
   /** 必需能力；无法核实时显示缺口，不凭运行时名称放行。 */
   readonly requires: readonly string[]
+  /** 指定或偏好执行本步骤的 Runtime；省略时按 requires 自动选择。 */
+  readonly runtime?: KitAgentRuntime
+  /** 对应 TaskExecution.skillIds。 */
+  readonly skills?: readonly string[]
+  /** 本步骤的费用上限，正数；单位由宿主决定，经 ADE 执行入口原样携带。 */
+  readonly budget?: number
+  /** 本步骤的超时上限，毫秒，正数。 */
+  readonly timeoutMs?: number
+  /** 验收条件列表，对应 OutputSpec.acceptanceCriteria。 */
+  readonly acceptance?: readonly string[]
 }
 
 export interface KitWorkflowStep extends KitStepBase {
@@ -135,6 +154,7 @@ export type KitIssueCode =
   | 'EXECUTOR_CONFLICT'
   | 'UNKNOWN_KIT'
   | 'RECURSIVE_WORKFLOW'
+  | 'RUNTIME_UNKNOWN'
 
 /** 定位到步骤与字段的诊断；路径写法与 ContractIssue 相同，例如 steps.2.in.graph。 */
 export interface KitIssue {
@@ -192,12 +212,17 @@ function scalarKind(schema: SchemaRef): 'string' | 'number' | 'boolean' | undefi
   return Object.prototype.hasOwnProperty.call(SCALAR_KIND, schema) ? SCALAR_KIND[schema] : undefined
 }
 
+/** 标量端口（字符串、数字、布尔）；执行结果的对应字段直接作为端口值。 */
+export function isScalarSchema(schema: SchemaRef): boolean {
+  return scalarKind(schema) !== undefined
+}
+
 const ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/
 const KIT_KEYS = ['id', 'version', 'description', 'inputs', 'steps', 'outputs', 'acceptance']
 const STEP_REQUIRED_KEYS = ['id', 'type', 'in', 'out']
 const STEP_KEYS_BY_TYPE: Record<KitStepType, readonly string[]> = {
   tool: ['id', 'type', 'in', 'out', 'when', 'use'],
-  agent: ['id', 'type', 'in', 'out', 'when', 'goal', 'requires'],
+  agent: ['id', 'type', 'in', 'out', 'when', 'goal', 'requires', 'runtime', 'skills', 'budget', 'timeoutMs', 'acceptance'],
   workflow: ['id', 'type', 'in', 'out', 'when', 'use'],
   review: ['id', 'type', 'in', 'out', 'when', 'candidate', 'actions']
 }
@@ -252,6 +277,59 @@ function checkConditionShape(raw: unknown, path: string, issues: KitIssue[]): vo
   }
 }
 
+function isRegisteredRuntime(id: string): boolean {
+  return (RUNTIME_PROVIDER_IDS as readonly string[]).includes(id)
+}
+
+/**
+ * Runtime 选择的三种写法：单个已登记的 Runtime ID；或 { preferred, fallback } 列表。
+ * 未登记的 ID 只报诊断，不会替换成其他 Runtime；选择与备用切换由宿主在执行入口完成。
+ */
+function checkRuntimeSelection(raw: unknown, path: string, issues: KitIssue[]): void {
+  const unknownId = (id: string, fieldPath: string): void => {
+    issues.push({
+      path: fieldPath,
+      code: 'RUNTIME_UNKNOWN',
+      message: `Runtime「${id}」未登记，不会改用其他 Runtime`
+    })
+  }
+  if (typeof raw === 'string') {
+    if (!isRegisteredRuntime(raw)) unknownId(raw, path)
+    return
+  }
+  if (!isRecord(raw)) {
+    issues.push({ path, code: 'INVALID_FIELD', message: 'runtime 必须是 Runtime ID 或 { preferred, fallback } 对象' })
+    return
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== 'preferred' && key !== 'fallback') {
+      issues.push({ path: joinPath(path, key), code: 'UNKNOWN_FIELD', message: '未知的字段，runtime 对象只有 preferred 与 fallback' })
+    }
+  }
+  const preferred = raw.preferred
+  if (!isTextList(preferred) || preferred.length === 0) {
+    issues.push({ path: `${path}.preferred`, code: 'INVALID_FIELD', message: 'preferred 必须是非空的 Runtime ID 列表' })
+  } else {
+    preferred.forEach((id, index) => {
+      if (!isRegisteredRuntime(id)) unknownId(id, `${path}.preferred.${index}`)
+    })
+  }
+  if (raw.fallback !== undefined) {
+    const fallback = raw.fallback
+    if (!isTextList(fallback) || fallback.length === 0) {
+      issues.push({ path: `${path}.fallback`, code: 'INVALID_FIELD', message: 'fallback 必须是非空的 Runtime ID 列表' })
+    } else {
+      fallback.forEach((id, index) => {
+        if (!isRegisteredRuntime(id)) unknownId(id, `${path}.fallback.${index}`)
+      })
+    }
+  }
+}
+
+function isPositiveNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
 function checkStepShape(raw: unknown, path: string, issues: KitIssue[]): void {
   if (!isRecord(raw)) {
     issues.push({ path, code: 'INVALID_FIELD', message: '步骤必须是对象' })
@@ -280,6 +358,19 @@ function checkStepShape(raw: unknown, path: string, issues: KitIssue[]): void {
     if (!isText(raw.goal)) issues.push({ path: joinPath(path, 'goal'), code: 'INVALID_FIELD', message: 'goal 必须是非空字符串' })
     if (!isTextList(raw.requires)) {
       issues.push({ path: joinPath(path, 'requires'), code: 'INVALID_FIELD', message: 'requires 必须是能力名列表' })
+    }
+    if (raw.runtime !== undefined) checkRuntimeSelection(raw.runtime, joinPath(path, 'runtime'), issues)
+    if (raw.skills !== undefined && !isTextList(raw.skills)) {
+      issues.push({ path: joinPath(path, 'skills'), code: 'INVALID_FIELD', message: 'skills 必须是 Skill ID 列表' })
+    }
+    if (raw.budget !== undefined && !isPositiveNumber(raw.budget)) {
+      issues.push({ path: joinPath(path, 'budget'), code: 'INVALID_FIELD', message: 'budget 必须是正数' })
+    }
+    if (raw.timeoutMs !== undefined && !isPositiveNumber(raw.timeoutMs)) {
+      issues.push({ path: joinPath(path, 'timeoutMs'), code: 'INVALID_FIELD', message: 'timeoutMs 必须是正数' })
+    }
+    if (raw.acceptance !== undefined && !isTextList(raw.acceptance)) {
+      issues.push({ path: joinPath(path, 'acceptance'), code: 'INVALID_FIELD', message: 'acceptance 必须是验收条件文本列表' })
     }
   }
   if (type === 'review') {
