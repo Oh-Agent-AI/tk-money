@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { AgentDelegationRequest, AgentDelegationResult, AdeExecutionPort } from '../workflow/ade-execution-port'
+import { AuthorityDeniedError, AuthorityGrant } from '../workflow/authority'
 import { ReceiptStore, UnresolvedCallsError, type CallIntent, type ReconcileResult } from '../workflow/receipts'
 import { WorkflowRunCoordinator } from '../workflow/run'
 import * as video from './fixtures/workflow-kit/ecommerce-video'
@@ -354,6 +355,199 @@ describe('停止与对账 · 对账等待期间的取消', () => {
     expect(store.lookup(intent.operationKey).status).toBe('intent_only')
     store.recordReceipt({ operationKey: intent.operationKey, output: { ok: true }, costUnknown: true, recordedAt: 3 })
     expect(store.lookup(intent.operationKey).status).toBe('recorded')
+  })
+})
+
+describe('停止与对账 · 对账等待期间的撤权', () => {
+  /** 真实的授权清单只能撤销、不能恢复；这一份可以恢复，用来核对「授权恢复之后可以重试」。 */
+  class SwitchableGrant extends AuthorityGrant {
+    private readonly switchedOff = new Set<string>()
+
+    constructor(projectId: string) {
+      super(projectId, {
+        executors: ['shot.plan@1.0.0', 'shot.qc@1.0.0', 'video.compose@1.0.0'],
+        capabilities: ['video_generation']
+      })
+    }
+
+    switchOff(key: string): void {
+      this.switchedOff.add(key)
+    }
+
+    switchOn(key: string): void {
+      this.switchedOff.delete(key)
+    }
+
+    override allowsExecutor(key: string) {
+      return this.switchedOff.has(key)
+        ? { allowed: false, denial: new AuthorityDeniedError('AUTHORITY_REVOKED', key, `[AUTHORITY_REVOKED] 执行器「${key}」的授权已被撤销`) }
+        : super.allowsExecutor(key)
+    }
+  }
+
+  /** 在给定协调器上启动：合成步骤的意图落定后崩溃一次，重试时对账钩子在「对账期间」执行 during。 */
+  function crashedComposeOn(
+    coordinator: WorkflowRunCoordinator,
+    fixture: ReturnType<typeof createRunFixture>,
+    requestId: string,
+    during: (intent: CallIntent) => ReconcileResult
+  ): ReturnType<typeof coordinator.startRun> {
+    let crashed = false
+    const { confirmed } = planAndConfirm(fixture.registry, videoKitAt(), [videoItems()[0]])
+    return coordinator.startRun({
+      projectId: fixture.projectId,
+      requestId,
+      kit: videoKitAt(),
+      confirmed,
+      items: [videoItems()[0]],
+      ...RUN_DEFAULTS,
+      candidateDigest: videoCandidateDigest,
+      faults: {
+        crashAfterIntent: (key) => {
+          if (!crashed && key.includes('video.compose')) {
+            crashed = true
+            return true
+          }
+          return false
+        }
+      },
+      reconciler: (intent) => during(intent)
+    })
+  }
+
+  /** 停在人工确认的条目批准通过，让计量合成步骤真正走到意图落定（作用于给定协调器）。 */
+  async function approveOn(coordinator: WorkflowRunCoordinator, runId: string): Promise<void> {
+    await waitQuiet(coordinator, runId)
+    const parked = coordinator.itemState(runId, 'A')
+    expect(coordinator.submitDecision(runId, 'A', videoApprove(parked.outputs?.verdicts as video.QcReport)).status).toBe('accepted')
+    await waitQuiet(coordinator, runId)
+  }
+
+  it('对账期间执行器的授权被撤销：确认外部未执行也不再调用，条目因撤权失败，这笔调用已了结', async () => {
+    const fixture = createRunFixture()
+    const assoc = crashedComposeOn(fixture.coordinator, fixture, 'revoke-during-reconcile', () => {
+      // 对账向外部核实期间，用户撤销了合成执行器的授权
+      fixture.grant.revokeExecutor('video.compose@1.0.0')
+      return { executed: false, note: '对账确认：外部没有执行这笔调用' }
+    })
+    await approveOn(fixture.coordinator, assoc.runId)
+    const key = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls[0]!
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    // 授权已撤销：对账说「可以重发」不等于「现在有权重发」，付费的合成没有发生
+    expect(item.state).toBe('failed')
+    expect(item.error).toContain('[AUTHORITY_REVOKED]')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    // 没有留下一笔从未发出的「未决调用」：对账结论已落账
+    expect(item.unresolvedCalls).toEqual([])
+    expect(fixture.receiptStore.lookup(key).status).toBe('not_executed')
+  })
+
+  it('对账确认外部已执行时授权已被撤销：回执照常入账，这一步不再继续', async () => {
+    const fixture = createRunFixture()
+    const externalRender: video.VideoRender = { productId: 'A', renderId: 'external-render', order: ['A-s1'] }
+    const assoc = crashedComposeOn(fixture.coordinator, fixture, 'revoke-during-reconcile-executed', (intent) => {
+      fixture.grant.revokeExecutor('video.compose@1.0.0')
+      return {
+        executed: true,
+        receipt: { operationKey: intent.operationKey, output: externalRender, costUnknown: true, recordedAt: intent.recordedAt },
+        note: '对账确认：外部渠道已执行并返回结果'
+      }
+    })
+    await approveOn(fixture.coordinator, assoc.runId)
+    const key = fixture.coordinator.itemState(assoc.runId, 'A').unresolvedCalls[0]!
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    // 与进入步骤时被撤权同一条规则：这一步不往下走。本地没有发生任何合成
+    expect(item.state).toBe('failed')
+    expect(item.error).toContain('[AUTHORITY_REVOKED]')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+    // 外部确实执行过：回执先入账再拒绝，这笔调用有据可查，不会一直算结果未明
+    expect(item.unresolvedCalls).toEqual([])
+    const stored = fixture.receiptStore.lookup(key)
+    expect(stored.status).toBe('recorded')
+    if (stored.status === 'recorded') expect(stored.receipt.output).toEqual(externalRender)
+  })
+
+  it('对账期间能力的授权被撤销：agent 委派同样不再发起，后续步骤也不开始', async () => {
+    const fixture = createRunFixture()
+    let crashed = false
+    const { assoc } = startConfirmedRun(fixture, videoKitAt(), [videoItems()[0]], 'revoke-during-reconcile-agent', {
+      candidateDigest: videoCandidateDigest,
+      faults: {
+        crashAfterIntent: (key) => {
+          if (!crashed && key.includes('generate')) {
+            crashed = true
+            return true
+          }
+          return false
+        }
+      },
+      reconciler: (): ReconcileResult => {
+        fixture.grant.revokeCapability('video_generation')
+        return { executed: false, note: '对账确认：外部没有执行这笔委派' }
+      }
+    })
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const failed = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(failed.error).toContain('crash_after_intent')
+    // 崩溃之前只有分镜规划执行过（一次），委派的意图落定后进程崩溃，没有任何委派发出
+    const plannedBefore = fixture.registry.invocations
+    expect(plannedBefore).toBe(1)
+    expect(fixture.mock.requests).toHaveLength(0)
+    const key = failed.unresolvedCalls[0]!
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture.coordinator, assoc.runId)
+    const item = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(item.state).toBe('failed')
+    expect(item.error).toContain('[AUTHORITY_REVOKED]')
+    // 没有新的委派，也没有新的执行器调用
+    expect(fixture.mock.requests).toHaveLength(0)
+    expect(fixture.registry.invocations).toBe(plannedBefore)
+    expect(item.unresolvedCalls).toEqual([])
+    expect(fixture.receiptStore.lookup(key).status).toBe('not_executed')
+  })
+
+  it('授权恢复之后重试：不再重复对账，合成恰好发生一次，结果已明', async () => {
+    const fixture = createRunFixture()
+    const grant = new SwitchableGrant(fixture.projectId)
+    const coordinator = new WorkflowRunCoordinator({
+      registry: fixture.registry,
+      grant,
+      port: fixture.mock.port,
+      artifacts: fixture.artifacts,
+      receiptStore: fixture.receiptStore
+    })
+    const reconciliations: ReconcileResult[] = []
+    const assoc = crashedComposeOn(coordinator, fixture, 'revoke-then-restore', () => {
+      grant.switchOff('video.compose@1.0.0')
+      const verdict: ReconcileResult = { executed: false, note: '对账确认：外部没有执行这笔调用' }
+      reconciliations.push(verdict)
+      return verdict
+    })
+    await approveOn(coordinator, assoc.runId)
+    expect(coordinator.itemState(assoc.runId, 'A').error).toContain('crash_after_intent')
+
+    // 授权仍被撤销：重试被拒，合成没有发生
+    coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(coordinator, assoc.runId)
+    expect(coordinator.itemState(assoc.runId, 'A').error).toContain('[AUTHORITY_REVOKED]')
+    expect(fixture.videoMocks.composeCalls()).toEqual({})
+
+    // 授权恢复：对账的结论还在，不再重复对账；这一次有权重发，合成恰好一次
+    grant.switchOn('video.compose@1.0.0')
+    coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(coordinator, assoc.runId)
+    const item = coordinator.itemState(assoc.runId, 'A')
+    expect(item.state).toBe('completed')
+    expect(fixture.videoMocks.composeCalls()).toEqual({ A: 1 })
+    expect(reconciliations).toHaveLength(1)
+    expect(item.unresolvedCalls).toEqual([])
   })
 })
 

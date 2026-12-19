@@ -1045,14 +1045,17 @@ export class WorkflowRunCoordinator {
 
   private invokeTool(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> {
     const ref = step.use as string
-    const allowed = this.options.grant.allowsExecutor(ref)
-    if (!allowed.allowed) throw allowed.denial
+    const assertAuthorized = (): void => {
+      const allowed = this.options.grant.allowsExecutor(ref)
+      if (!allowed.allowed) throw allowed.denial
+    }
+    assertAuthorized()
     this.assertNotCancelled(run)
     if (!step.metered) {
       return this.options.registry.invoke(ref, input, undefined).then((output) => ({ output }))
     }
     const requestDigest = requestDigestOf({ stepId: step.id, executorKey: ref, input })
-    return this.runMetered(run, item, step.id, ref, requestDigest, `invoke:${ref}`, async () => {
+    return this.runMetered(run, item, step.id, ref, requestDigest, `invoke:${ref}`, assertAuthorized, async () => {
       const output = await this.options.registry.invoke(ref, input, undefined)
       return { output }
     })
@@ -1061,6 +1064,7 @@ export class WorkflowRunCoordinator {
   /**
    * 付费调用（计量工具、agent 委派）的统一包装：先落意图、再调用、再写回执，图内只保存 operationKey 引用。
    * 恢复时回执已存在就直接读取（不重复付费）；只有意图说明结果未知，必须先对账。
+   * assertAuthorized 是调用方对这一步的授权核对：进入时查过一次，对账等待之后再查一次，两次用的是同一份授权清单。
    */
   private async runMetered(
     run: RunRecord,
@@ -1069,6 +1073,7 @@ export class WorkflowRunCoordinator {
     executorKey: string,
     requestDigest: string,
     operation: string,
+    assertAuthorized: () => void,
     call: () => Promise<{
       readonly output: unknown
       readonly executionRef?: string
@@ -1095,15 +1100,20 @@ export class WorkflowRunCoordinator {
         }
         // 对账拿到的回执落进账本：这笔调用有据可查，不再算结果未明
         this.receiptStore.recordReceipt(verdict.receipt)
+        // 外部已经执行过，没有新的调用要发。但授权若在等待期间被撤销，这一步与进入时被拒一样不再往下走。
+        // 先入账再拒绝：对账结论不因撤权丢失，这笔调用不会一直算未决。
+        assertAuthorized()
         return { output: verdict.receipt.output, receiptKey: key }
       }
       // 对账确认外部没有执行：未决调用有了结论。重发与否是另一个决定，见下方
       this.receiptStore.resolveIntent(key, { note: verdict.note, resolvedAt: Date.now() })
     }
-    // 对账要等外部答复，期间运行可能已被取消。未执行只说明可以重发，不说明现在应该重发：
-    // 取消之后不落新的意图、不发起新的调用。检查必须落在落意图之前——意图与调用之间没有等待，
-    // 这里查过之后就没有再被取消的间隙；若在落意图之后才拒绝，会留下一笔从未发出的「未决调用」。
+    // 对账要等外部答复，期间运行可能已被取消、授权也可能已被撤销。未执行只说明可以重发，不说明现在应该重发、
+    // 现在有权重发：取消之后不落新的意图、不发起新的调用；授权撤销之后同样不落新的意图、不发起新的调用。
+    // 两项检查都必须落在落意图之前——意图与调用之间没有等待，这里查过之后就没有再变的间隙；
+    // 若在落意图之后才拒绝，会留下一笔从未发出的「未决调用」。
     this.assertNotCancelled(run)
+    assertAuthorized()
     const intent: CallIntent = {
       operationKey: key,
       projectId: run.projectId,
@@ -1151,10 +1161,13 @@ export class WorkflowRunCoordinator {
     if (step.type !== 'agent' || step.goal === undefined) {
       throw new Error(`步骤「${step.id}」不是 agent 步骤，不能经执行端口委派`)
     }
-    for (const capability of step.requires ?? []) {
-      const allowed = this.options.grant.allowsCapability(capability)
-      if (!allowed.allowed) throw allowed.denial
+    const assertAuthorized = (): void => {
+      for (const capability of step.requires ?? []) {
+        const allowed = this.options.grant.allowsCapability(capability)
+        if (!allowed.allowed) throw allowed.denial
+      }
     }
+    assertAuthorized()
     this.assertNotCancelled(run)
     // 同一步骤、同一份请求内容是同一笔逻辑操作：重试复用同一个键，只有请求内容变了才是新的委派
     const requestDigest = requestDigestOf({
@@ -1195,7 +1208,7 @@ export class WorkflowRunCoordinator {
       operationKey: key,
       signal: run.abort.signal
     }
-    return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, async () => {
+    return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, assertAuthorized, async () => {
       const result = await this.options.port.executeAgent(request)
       return {
         output: result.output,

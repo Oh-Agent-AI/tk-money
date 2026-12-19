@@ -242,7 +242,8 @@ export interface ReleaseReservationOptions {
  * 已绑定真实凭证的预占（供应商已经回执，金额可能还未知）只能按实际金额结算，任何状态下都不能释放：
  * 释放等于宣称「未扣费」，同一业务键随后可以重新预占，供应商会被再调一次。
  * 过期的预占结果未知，默认不能释放；带 confirmNotCharged 的明确确认可以释放。
- * 释放不丢失对账路径：迟到的真实凭证仍可把已释放的预占补结算。
+ * 释放不丢失对账路径：迟到的真实凭证仍可把已释放的预占补结算；迟到的凭证金额未知时，
+ * 「已释放」的结论被推翻，预占撤回释放、回到待对账（见 recordActualCost）。
  */
 export function releaseReservation(
   store: AdeStore,
@@ -522,7 +523,11 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       const fresh = store.db.prepare('SELECT * FROM production_cost_reservations WHERE id = ?')
         .get(current.id) as unknown as ReservationRow
       if (fresh.receipt_id && fresh.receipt_id !== id) throw new Error('该预占已经绑定另一笔凭证')
-      const nextStatus: ProductionReservationStatus = amountUsd != null ? 'settled' : fresh.status
+      // 金额未知的凭证不结算预占，「已释放」是例外：释放是人工宣称「供应商未执行、未扣费」，迟到的凭证
+      // 推翻了这个结论（调用确实执行了，只是金额还不知道）。这样的预占撤回释放、回到待对账，
+      // 同一业务键不能据此重新预占（护栏拦的是活跃、过期与未结算的预占，放行的恰恰是「已释放」）。
+      const reopened = amountUsd == null && fresh.status === 'released'
+      const nextStatus: ProductionReservationStatus = amountUsd != null ? 'settled' : reopened ? 'expired' : fresh.status
       if (fresh.status === 'settled') {
         if (fresh.receipt_id !== id) throw new Error('该生产费用预占已结算，不能重复结算或绑定新凭证')
         if (nextStatus !== 'settled') throw new Error('已结算的生产费用预占不能改回未结算状态')
@@ -531,15 +536,17 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
       const statusChanged = nextStatus !== fresh.status
       if (!bindingChanged && !statusChanged) return null
       const now = nowIso()
+      // 结算与撤回释放记下这次转换的时间，其余情况保留原值
+      const stampResolvedAt = nextStatus === 'settled' || reopened ? 1 : 0
       const result = store.db.prepare(`
         UPDATE production_cost_reservations
            SET receipt_id = ?,
                status = ?,
-               resolved_at = CASE WHEN ? = 'settled' THEN ? ELSE resolved_at END,
+               resolved_at = CASE WHEN ? = 1 THEN ? ELSE resolved_at END,
                updated_at = ?,
                release_reason = release_reason
          WHERE id = ? AND (receipt_id IS NULL OR receipt_id = ?)
-      `).run(id, nextStatus, nextStatus, now, now, fresh.id, id)
+      `).run(id, nextStatus, stampResolvedAt, now, now, fresh.id, id)
       if (Number(result.changes) !== 1) throw new Error('生产费用预占绑定已变化')
       const late = fresh.status === 'released' || fresh.status === 'expired'
       if (nextStatus === 'settled') {
@@ -584,7 +591,7 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
           })
         }
       } else {
-        // 凭证金额仍未知：只绑定 receipt，不改变预占状态，继续留在待对账列表。
+        // 凭证金额仍未知：只绑定 receipt，继续留在待对账列表。已释放的预占在这里撤回释放（见上）。
         store.recordActivity({
           projectId: fresh.project_id,
           accountTrackId: fresh.account_track_id,
@@ -593,12 +600,16 @@ export function recordActualCost(store: AdeStore, raw: unknown): CostEntry {
           action: 'cost.reservation_receipt_pending',
           eventType: 'production_cost_reservation_receipt_pending',
           decision: 'allowed',
-          reason: '已绑定凭证但金额未知，保持待对账',
+          reason: reopened
+            ? '已释放的预占收到迟到的凭证但金额未知：撤回释放，重新待对账'
+            : '已绑定凭证但金额未知，保持待对账',
           before: { status: fresh.status, receiptId: fresh.receipt_id },
           after: { status: nextStatus, receiptId: id, reconciliationStatus: 'pending' },
           metadata: {
             reservationId: fresh.id, provider: fresh.provider, operationKey: fresh.operation_key,
-            maxUsd: fresh.max_usd, receiptId: id
+            maxUsd: fresh.max_usd, receiptId: id,
+            // 撤回释放：留下撤销前的状态与当时的释放说明，审计里能看出「未扣费」的结论被迟到的凭证推翻
+            ...(reopened ? { previousStatus: fresh.status, previousReleaseReason: fresh.release_reason, releaseRevoked: true } : {})
           }
         })
       }

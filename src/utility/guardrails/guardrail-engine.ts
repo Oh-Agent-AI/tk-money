@@ -170,6 +170,21 @@ export class GuardrailEngine {
         }, { reservationId: expired.id, reservationStatus: 'expired' })
       }
 
+      // 已释放不等于没执行：人工确认未扣费并释放之后，供应商迟到的凭证仍会挂回这笔预占。
+      // 同一业务键下只要有一笔已绑定凭证而未结算的预占，无论它现在是什么状态，都不得重新预占。
+      // 正常情况下这类预占已被上面两条拦下；这里兜住修复之前留下的「已释放却绑定了凭证」的旧记录。
+      const bound = keyRows.find((row) => row.receipt_id != null && row.status !== 'settled')
+      if (bound) {
+        return this.finalize(input, {
+          allowed: false,
+          requiresApproval: false,
+          reason: '该供应商操作的上一笔预占已绑定凭证但尚未结算，禁止重复提交；先按实际金额结算，需要新候选请用新的操作标识',
+          reservationId: bound.id,
+          reservationStatus: bound.status,
+          reservationReused: false
+        }, { reservationId: bound.id, reservationStatus: bound.status })
+      }
+
       const decision = this.check(input)
       if (!decision.allowed) return decision
       if (!capEvidenceRef) {
