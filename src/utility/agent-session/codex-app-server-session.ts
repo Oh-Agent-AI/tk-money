@@ -67,9 +67,14 @@ import {
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 const DEFAULT_START_TIMEOUT_MS = 30_000
-/** 线程建立后等宿主 MCP 就绪的总上限与单次轮询时限（不发提示词，2026-12-19 真机实测就绪约 0.2s） */
+/**
+ * 线程建立后等宿主 MCP 就绪的总上限与单次轮询时限（不发提示词）。
+ * 2026-12-19 真机实测（Codex 0.175.0，用户真实配置）：宿主服务约 0.2 秒就绪，
+ * 但同一线程里别的 MCP 服务也在启动，mcpServerStatus/list 要 1.1 秒左右才回——
+ * 单次轮询时限必须比它宽，否则工具数读不到；轮询时限再被总上限的剩余时间截短。
+ */
 const HOST_MCP_SETTLE_TIMEOUT_MS = 8_000
-const HOST_MCP_POLL_TIMEOUT_MS = 1_000
+const HOST_MCP_POLL_TIMEOUT_MS = 5_000
 const HOST_MCP_POLL_INTERVAL_MS = 100
 
 /** v2 的 thread/turn 协议从 0.175.0 起稳定；更老的版本握手字段对不上 */
@@ -917,9 +922,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
     this.hostMcpSettling = true
     try {
       while (Date.now() < deadline) {
-        // 通知已给定论（ready/failed）就直接收；否则轮询一次列表
+        // 通知已给定论（ready/failed）就直接收；否则轮询一次列表（不超过总上限的剩余时间）
         if (this.hostMcpStatusValue === 'ready' || this.hostMcpStatusValue === 'failed') break
-        const entry = await this.pollHostMcpStatus(threadId)
+        const entry = await this.pollHostMcpStatus(threadId, deadline - Date.now())
         if (entry) {
           toolsCount = codexMcpToolCountOf(entry.tools)
           const verdict = codexHostMcpVerdictOf(entry)
@@ -947,18 +952,21 @@ export class CodexAppServerSession implements AgentSessionHandle {
     )
   }
 
-  /** 轮询一次 `mcpServerStatus/list`；请求失败/超时按还没就绪处理（返回 null，不抛错） */
+  /**
+   * 轮询一次 `mcpServerStatus/list`；请求失败/超时按还没就绪处理（返回 null，不抛错）。
+   * timeoutMs 是这一次最多等多久（不超过总上限的剩余时间），缺省用单次轮询时限。
+   */
   private async pollHostMcpStatus(
-    threadId: string
+    threadId: string,
+    timeoutMs: number = HOST_MCP_POLL_TIMEOUT_MS
   ): Promise<ReturnType<typeof codexHostMcpStatusEntryOf>> {
+    const waitMs = Math.min(HOST_MCP_POLL_TIMEOUT_MS, timeoutMs)
+    if (!(waitMs > 0)) return null
     try {
       const answer = await Promise.race([
         this.request('mcpServerStatus/list', { threadId }),
         new Promise<never>((_, reject) => {
-          const timer = setTimeout(
-            () => reject(new Error('mcpServerStatus/list timed out')),
-            HOST_MCP_POLL_TIMEOUT_MS
-          )
+          const timer = setTimeout(() => reject(new Error('mcpServerStatus/list timed out')), waitMs)
           timer.unref()
         })
       ])
