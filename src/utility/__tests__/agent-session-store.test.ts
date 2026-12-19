@@ -154,7 +154,7 @@ describe('agent session store', () => {
   })
 
   it('upgrades a v10 database to v11 and reads legacy sessions as panel', () => {
-    expect(SCHEMA_VERSION).toBe(39)
+    expect(SCHEMA_VERSION).toBe(40)
     const dbPath = join(makeTempDir('agent-session-store-'), 'ade.db')
 
     const first = new AdeStore(dbPath)
