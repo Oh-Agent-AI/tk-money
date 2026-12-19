@@ -1,6 +1,6 @@
 # Spec：管家动作化与 Agent 通道
 
-> 版本 v0.1 · 2026-12-19 · 状态：设计稿，待 Bear 审阅，尚未实施（第 12 节第 1 步的止血已上线）
+> 版本 v0.2 · 2026-12-19 · 状态：第 12 节第 2–5 步的代码已落在 `fix/rel-audit-followups`（没有推送，真实运行一层还没做）；第 6、7 步没开始
 > 承接：[Agent 会话层落地与 ACP／MCP／CLI 分工设计 v0.2](agent-session-rollout-design.md)（§3 设计原则、§5 第二期工具层、§12 第 3 和第 6 条）· [Bot spec v0.4](spec-项目Bot.md)（§6.1 只有一条路径、§6.5 输出约定、§6.6 失败、§10 权限边界）· [管家记忆与项目目录 v0.3](spec-管家记忆与项目目录.md)（§5.1 第一回合）· [ADE 发布实施规格 V1.1](TK_MONEY_ADE_RELEASE_IMPLEMENTATION_SPEC_V1.1.md)（REL-04 MCP 宿主、REL-06 会话适配器验证）
 > 调研依据：Orca 源码（本机克隆 `C:\Users\gold3\Code\orca`，`52d6215c`，路径相对该目录）、T3 Code 源码（GitHub `pingdotgg/t3code`，2026-12-19 经 API 读 `apps/server/src/orchestration-v2/runOutput.ts` 等）、各家 CLI 在本机的 `--help`、本机实测。出处见附录 A，实测、读代码核对和未测项见附录 B。
 > 文中的「现状」按 2026-12-19 的代码核对：`dev` @ `45dd149`，核对时工作区没有未提交的源码改动。
@@ -292,15 +292,16 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 
 | 协议 | 挂法 | 现状 | 依据 |
 |---|---|---|---|
-| ACP | 开会话和续接的请求里带 `mcpServers` | DSH、mcode 已有 | REL-04；Orca 每次开会话都带 |
-| Codex app-server | `thread/start` 的线程配置：`mcp_servers.<名字>.url` 和 `.http_headers` | 未接 | Orca `src/main/bots/bot-tools-codex.ts`；T3 `apps/server/src/mcp/AgentMcpServers.ts` |
+| ACP | 开会话和续接的请求里带 `mcpServers` | DSH、mcode、Antigravity 已接，同一个 ACP 驱动。带上声明失败时去掉声明重试一次，会话照常建立，只是没有工具 | REL-04；Orca 每次开会话都带 |
+| Codex app-server | `thread/start` 和 `thread/resume` 的线程配置：`mcp_servers.<名字>.url` 和 `.http_headers` | 已接。开线程后读一次工具清单，读到宿主工具才算挂上 | Orca `src/main/bots/bot-tools-codex.ts`；T3 `apps/server/src/mcp/AgentMcpServers.ts` |
 | Claude Agent SDK | 启动选项里的 MCP 配置 | 没有驱动 | Orca `src/main/bots/bot-tools-claude.ts` |
 | ZCode app-server | 读协议之后定 | 没有驱动 | 未测 |
 | 一次性 CLI | 不挂 | — | 兜底 |
 
 ### 7.3 Codex 的两个细节
 
-- **令牌**：线程的请求头在开线程时定死，不像 ACP 可以每次续接重签。令牌有寿命上限（`6e685a4`），到上限时开一条新线程，按管家记忆 v0.3 §5.1 的规则算第一回合、带摘录。
+- **令牌**：`thread/resume` 同样接受线程配置，并且生效（12-19 实测：换一个令牌续接，宿主服务收到的是新令牌）。所以和 ACP 一样，每次打开线程都重签，不需要因为令牌的寿命上限（`6e685a4`）另开线程。v0.1 这里写的是「请求头在开线程时定死」，实测推翻。
+- **状态要读出来**：`thread/start` 返回时不代表宿主服务已经连上。开线程后轮询 `mcpServerStatus/list`，在限定时间里读到宿主工具才算挂上；读不到按没挂上处理，管家这一回合走信封模式。
 - **同名冲突**：用户的 Codex 配置里如果有同名的 stdio 服务，合并后会让所有线程起不来。宿主的工具遇到同名就退让，不挂。Orca 专门处理了这一条。
 
 ### 7.4 可见范围
@@ -425,11 +426,14 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 - **单元测试**（假驱动、假 Agent）：必填范围和同源校验；修复回合只发生一次、超时和文案；逐个动作的拒绝；模式选择；挂载规则；令牌不落盘。
 - **真实运行**（本机真实配置）：每一步列在退出标准里。真实运行会调用模型、在 Agent 自己的历史里留下会话，每次做之前先征得同意。探测不发提示词。
 
+进度（12-19）：第 2、3 步，第 4 步的单元测试一层，第 5 步的握手验证，已经落在 `fix/rel-audit-followups`，没有推送。真实运行一层一步都还没做。
+
 ## 13. 风险与对策
 
 | 风险 | 对策 |
 |---|---|
 | Agent 调错动作，或参数不对 | 逐个校验；拒绝原因给模型看，可以改；项目状态在调用时读；调用次数有上限 |
+| Agent 为宿主工具的每一次调用发自己的权限请求 | 没实测。会的话，CEO 每调一次都要点一次批准。对策：按方言认出指向宿主自己那台服务的请求并自动放行，因为宿主 MCP 服务已经按会话授权并把这一次调用记进审计；别的请求照旧走批准 |
 | 该调工具的时候没调（比如下目标时只回了一句话） | 对话照常，不出计划卡片；评测里单列这个场景；不加关键词兜底 |
 | 多步回合更慢、更贵 | 进度块显示每一步；回合超时；只有需要动作的消息才会多走几步 |
 | 令牌或请求头泄露 | 沿用 REL-04：令牌不进命令行、环境变量、日志；Codex 的线程配置不落日志；证据文件按 RG-05 的做法清除令牌 |
@@ -472,17 +476,18 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 - 没登录的隔离 DSH 只列出 `deepseek-official` 一个模型，默认模型的兜底在那里自动跳过（12-18，不发提示词）。
 - mcode 的 ACP 会话 id 是 `mvs_` 加 32 位十六进制（12-18，不发提示词）。
 - Antigravity 的 ACP 握手和一个回合（12-13）。
+- Codex 0.175.0 接受线程配置里的 MCP 服务，`thread/resume` 换令牌后续接用的是新令牌，`mcpServerStatus/list` 不发提示词就能读到工具清单（12-19，隔离的 `CODEX_HOME`，假的 MCP 服务）。经产品自己的驱动在真实配置上：宿主服务就绪，读到 6 个任务级工具，会话日志里没有令牌。
+- Antigravity 1.5.30 接受带宿主 `mcpServers` 的 `session/new`；经产品自己的驱动，握手、启动、关闭、进程退出都通过（12-19，不发提示词）。它的选项 id 是 `model`、`thought_level`、`mode`。
 
 读代码核对、没有运行的：
 
 - Orca、T3 Code 的全部做法。
-- Codex 经线程配置挂 MCP。
 
 没测过的：
 
-- Codex 0.175.0 在本机接不接受线程配置里的 MCP 服务。
-- Codex 调用宿主 MCP 工具时，会不会触发它自己的审批请求。
-- Antigravity 经 ACP 能不能挂 MCP 服务；它的思考文字有没有。
+- 模型在真实回合里会不会调用宿主工具，调了之后回合怎么收尾（DSH、mcode、Codex、Antigravity 都没测）。
+- Agent 调用宿主 MCP 工具时，会不会触发它自己的审批请求（Codex、Antigravity、DSH、mcode）。会的话现在由 CEO 逐次批准。
+- Antigravity 经 ACP 有没有思考文字。
 - Gemini 的 ACP（本机没登录）。
 - Claude 的 ACP 适配器在 Windows 上能不能跑，能不能带宿主工具；Claude Agent SDK 在本机的版本和行为。
 - ZCode app-server 的协议。
@@ -490,4 +495,5 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 
 ## 附录 C：修订记录
 
+- v0.2（2026-12-19）：按实测改了 7.2 的现状和 7.3 的令牌一条；补了「状态要读出来」、进度、一条风险，更新附录 B。单元测试一层做到第 12 节第 5 步。
 - v0.1（2026-12-19）：初稿。起因是 12-18 DSH 回合暴露的解析问题，以及随后关于「约束是否太死板」「做动作化能不能根治」「CLI 只做兜底」的讨论。
