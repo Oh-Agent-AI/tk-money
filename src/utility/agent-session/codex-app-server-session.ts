@@ -43,7 +43,7 @@ import {
  *
  * 协议事实（2026-12-13 本机 Codex CLI 0.175.0 实测，字段名可用
  * `codex app-server generate-json-schema` 导出核对）：
- * - 握手 `initialize`（带 clientInfo）→ 解析 userAgent 里的 CLI 版本做门槛 → 发 `initialized` 通知；
+ * - 握手 `initialize`（带 clientInfo 与能力声明）→ 解析 userAgent 里的 CLI 版本做门槛 → 发 `initialized` 通知；
  * - `thread/start`（ephemeral 不落盘）或 `thread/resume`（带 excludeTurns: true，失败退回新开）；
  * - 每条消息 `turn/start`，以 `turn/completed` 结束；取消用 `turn/interrupt`（带 id 的请求）。
  */
@@ -53,6 +53,17 @@ const DEFAULT_START_TIMEOUT_MS = 30_000
 
 /** v2 的 thread/turn 协议从 0.175.0 起稳定；更老的版本握手字段对不上 */
 const MIN_CODEX_CLI_VERSION = { major: 0, minor: 175, patch: 0 }
+
+/**
+ * 裁剪 Codex 自带的 MCP servers / apps（2026-12-19 本机 codex-cli 0.178.0 + darwin-x64 实测）：
+ * 不带这两个覆盖时每次 `thread/start` 约 1.1 秒（MCP/插件/应用注册），带上后约 60ms；
+ * 每回合固定输入 token 约 16.0k → 13.4k。本驱动只承载只读会话（approvalPolicy never +
+ * 只读沙箱），用不到这些；将来若接入需要 MCP/apps 的会话类型，须按会话类型关闭此裁剪。
+ */
+const CODEX_TRIM_BUNDLED_TOOLS_ARGS = ['-c', 'mcp_servers={}', '-c', 'features.apps=false']
+
+/** 握手时退订本驱动用不到的通知流（schema: ClientCapabilities.optOutNotificationMethods，T3 Code 同款做法） */
+const CODEX_OPT_OUT_NOTIFICATION_METHODS = ['turn/diff/updated']
 
 interface CodexVersion {
   major: number
@@ -290,7 +301,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
       `[${new Date().toISOString()}] [start] runtime=cli_codex transport=app-server exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'}\n`
     )
 
-    this.child = spawn(resolved.executable, [...resolved.prefixArgs, 'app-server'], {
+    this.child = spawn(resolved.executable, [...resolved.prefixArgs, 'app-server', ...CODEX_TRIM_BUNDLED_TOOLS_ARGS], {
       cwd: this.opts.workDir,
       shell: false,
       windowsHide: true,
@@ -335,7 +346,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
 
     try {
       const initResult = asRecord(
-        await this.request('initialize', { clientInfo: { name: 'tk-money', version: '1' } })
+        await this.request('initialize', {
+          clientInfo: { name: 'tk-money', version: '1' },
+          clientCapabilities: { optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATION_METHODS] }
+        })
       )
       const version = parseCodexVersionFromUserAgent(initResult?.userAgent)
       if (!version || !isCodexVersionAtLeast(version, MIN_CODEX_CLI_VERSION)) {
