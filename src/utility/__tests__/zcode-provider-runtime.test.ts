@@ -126,9 +126,12 @@ describe('buildZcodeProviderSpawnEnv', () => {
     const personalPath = env[ZCODE_PERSONAL_PROVIDER_CONFIG_FILE]!
     expect(personalPath).toBe(join(stateDir, 'zcode-provider-config.json'))
     expect(existsSync(personalPath)).toBe(true)
-    // 0600：owner 之外不可读写
-    const mode = statSync(personalPath).mode & 0o777
-    expect(mode).toBe(0o600)
+    // 0600：owner 之外不可读写。写入带 mode: 0o600（zcode-provider-runtime.ts）；
+    // Windows 不实现 POSIX 权限位，Node 对文件恒报 0o666，权限只在 POSIX 上断言
+    if (process.platform !== 'win32') {
+      const mode = statSync(personalPath).mode & 0o777
+      expect(mode).toBe(0o600)
+    }
     const parsed = JSON.parse(readFileSync(personalPath, 'utf-8'))
     expect(parsed.config.defaultModelSelection.modelId).toBe('GLM-5.4')
     expect(built!.personalProviderConfigPath).toBe(personalPath)
