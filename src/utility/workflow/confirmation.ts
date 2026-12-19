@@ -72,6 +72,8 @@ export function planRun(options: PlanRunOptions): TrialPlan {
     budget: digestOf(budget ?? null),
     goal: digestOf(goal ?? '')
   }
+  const delegations = plan.steps.filter((step) => step.type === 'agent').map((step) => step.id)
+  const meteredOps = [...plan.meteredStepIds, ...delegations]
   return {
     kitId: plan.kit.id,
     kitVersion: plan.kit.version,
@@ -81,12 +83,16 @@ export function planRun(options: PlanRunOptions): TrialPlan {
     maxExpansion: items.length,
     requiredCapabilities: [...plan.requiredCapabilities].sort(),
     executors: [...plan.executorKeys].sort(),
-    meteredOps: [...plan.meteredStepIds],
+    // 计量操作：声明为计量执行的工具步骤，加上全部 agent 委派（经模型执行，同样是付费调用）
+    meteredOps,
     humanDocks: plan.reviewStepIds.map((stepId) => ({
       stepId,
       actions: [...(plan.steps.find((step) => step.id === stepId)?.actions ?? [])]
     })),
-    unknowns: plan.meteredStepIds.map((stepId) => `步骤 ${stepId} 的费用未知，等待明确额度`)
+    unknowns: [
+      ...plan.meteredStepIds.map((stepId) => `步骤 ${stepId} 的费用未知，等待明确额度`),
+      ...delegations.map((stepId) => `agent 步骤 ${stepId} 的委派费用未知，等待明确额度`)
+    ]
   }
 }
 

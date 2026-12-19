@@ -3,10 +3,13 @@
  *
  * 三组跨领域夹具走同一个入口：校验 → 编译 → 试算 → 核对 planHash → 按（项目、requestId）去重启动。
  * 长图登记后立即返回运行关联，图线程在后台推进；宿主的调度槽在等待人工决定或等待结果时释放，
- * 其他就绪任务可以继续（AT32）。审批绑定当前候选摘要与修订号，旧决定不能重放到新候选，
- * 同一新候选的重复确认只推进一次（WK03）。试算之后撤销授权，运行时核验拒绝实际调用，
- * 不自动切换执行者（WK02）。计量调用先落意图、再写回执，图内只保存引用；
- * 恢复时已完成直接读取、未知先对账（AT33）。
+ * 其他就绪任务可以继续（AT32）。审批绑定当前候选摘要、修订号与停靠点，旧决定不能重放到新候选，
+ * 同一候选在同一停靠点的重复确认只推进一次（WK03）。试算之后撤销授权，运行时核验拒绝实际调用，
+ * 不自动切换执行者（WK02）。计量工具调用与 agent 委派都是付费调用：先落意图、再写回执，
+ * 图内只保存引用；恢复时已完成直接读取、未知先对账（AT33）。运行标识由（项目、请求、父运行）
+ * 决定，进程重启后 operationKey 不变，已付费的调用不会被重复发起。
+ * 取消先停止新的派工；在途调用照常写回执，结果未明的调用保持待对账，不自动重派，
+ * 未对账前也不能派生修订另起一笔（Workflow Kit V0.1 §5「停止与对账」）。
  *
  * 本文件是独立实验层：不接生产调度，不改任务执行器；检查点用内存实现。
  */
@@ -23,8 +26,10 @@ import type { RunItemSpec } from './confirmation'
 import {
   OutcomeUnknownError,
   ReceiptStore,
+  UnresolvedCallsError,
   operationKey,
   requestDigestOf,
+  type CallIntent,
   type Reconciler
 } from './receipts'
 import type { AuthorityGrant } from './authority'
@@ -59,6 +64,14 @@ export class SimulatedCrashError extends Error {
   ) {
     super(`模拟崩溃于 ${phase}（${opKey}）：验证恢复路径，不涉及真实进程退出`)
     this.name = 'SimulatedCrashError'
+  }
+}
+
+/** 运行已取消：取消之后不再开始任何新的工具调用或 agent 委派。 */
+export class RunCancelledError extends Error {
+  constructor(readonly runId: string) {
+    super(`运行 ${runId} 已取消，不再派发新的调用；在途调用会写完回执，结果未明的调用保持待对账`)
+    this.name = 'RunCancelledError'
   }
 }
 
@@ -109,9 +122,14 @@ export interface DecisionSubmission {
 export type DecisionOutcome =
   | { readonly status: 'accepted'; readonly applied: true }
   | { readonly status: 'duplicate'; readonly applied: false; readonly message: string }
-  | { readonly status: 'rejected'; readonly applied: false; readonly reason: 'no_pending_review' | 'stale_candidate'; readonly message: string }
+  | {
+      readonly status: 'rejected'
+      readonly applied: false
+      readonly reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled'
+      readonly message: string
+    }
 
-export type ItemRunState = 'running' | 'waiting_review' | 'needs_review' | 'completed' | 'failed'
+export type ItemRunState = 'running' | 'waiting_review' | 'needs_review' | 'completed' | 'failed' | 'cancelled'
 
 export interface RunItemStatus {
   readonly itemId: string
@@ -125,6 +143,11 @@ export interface RunItemStatus {
   /** 图内保存的回执引用（步骤 → operationKey）。 */
   readonly receiptRefs?: Readonly<Record<string, string>>
   readonly artifactRefs?: readonly ArtifactRef[]
+  /**
+   * 结果未明的调用（只有意图没有回执的 operationKey）。宿主据此保留费用风险占用：
+   * 这些键在对账出结果之前不会自行消失，重启、超时或跨日都不解除。
+   */
+  readonly unresolvedCalls: readonly string[]
   readonly drives: number
 }
 
@@ -135,6 +158,7 @@ export interface RunStatus {
   readonly kitVersion: string
   readonly revision: number
   readonly parentRunId?: string
+  readonly cancelled: boolean
   readonly items: readonly RunItemStatus[]
 }
 
@@ -182,6 +206,8 @@ interface RunRecord {
   readonly candidateDigest: (value: unknown) => string
   readonly reconciler?: Reconciler
   readonly faults?: RunFaults
+  /** 取消后置位：不再开始任何新的调用，在途调用照常写回执。 */
+  cancelled: boolean
   readonly itemStates: Map<string, ItemState>
 }
 
@@ -204,11 +230,13 @@ function frozenCopy<T>(value: T): T {
 export class WorkflowRunCoordinator {
   private readonly runs = new Map<string, RunRecord>()
   private readonly runsByRequest = new Map<string, string>()
-  private readonly appliedDecisions = new Map<string, string>()
+  /** 已应用的审批决定：键 = 运行、条目、停靠点、动作、候选摘要。 */
+  private readonly appliedDecisions = new Set<string>()
+  /** 每个条目已应用过的（动作、候选摘要）：没有待审停靠点时据此识别重复提交。 */
+  private readonly appliedActionsByItem = new Map<string, Set<string>>()
   private readonly receiptStore: ReceiptStore
   private readonly checkpointer: MemorySaver
   private readonly artifacts?: ProjectArtifactStore
-  private seq = 0
 
   constructor(private readonly options: CoordinatorOptions) {
     this.receiptStore = options.receiptStore ?? new ReceiptStore()
@@ -218,6 +246,18 @@ export class WorkflowRunCoordinator {
 
   /** 按（项目、requestId）去重：重复的启动请求返回原运行关联，不再启动第二份图。 */
   startRun(options: StartRunOptions): RunAssociation {
+    // 授权按项目发放：别的项目的授权清单不能用于本次运行
+    if (this.options.grant.projectId !== options.projectId) {
+      throw new Error(
+        `授权清单属于项目 ${this.options.grant.projectId}，不能用于项目 ${options.projectId} 的运行`
+      )
+    }
+    if (options.parent) {
+      // 父运行里还有结果未明的调用时，不允许用新修订绕过对账另起一笔
+      const parent = this.requireRun(options.parent.runId)
+      const unresolved = this.unresolvedCalls(parent)
+      if (unresolved.length > 0) throw new UnresolvedCallsError(parent.runId, unresolved)
+    }
     const dedupeKey = `${options.projectId}\u0000${options.requestId}`
     const existing = this.runsByRequest.get(dedupeKey)
     if (existing) {
@@ -235,8 +275,12 @@ export class WorkflowRunCoordinator {
     const trial = planRun({ plan: outcome.plan, items, modelConfig, budget, goal })
     const verification = verifyPlanHash(options.confirmed, trial)
     if (!verification.ok) throw new PlanHashMismatchError(verification)
-    this.seq += 1
-    const runId = `${options.projectId}:${kit.id}:${this.seq}`
+    // 运行标识由（项目、Kit、请求、父运行）决定，不用进程内序号：重启后用同一个请求重新启动
+    // 得到同一个标识，嵌在 operationKey 里的运行部分才稳定，已付费的调用不会被重复发起
+    const runId = `${options.projectId}:${kit.id}:${digestOf({
+      requestId: options.requestId,
+      parent: options.parent ?? null
+    }).slice(0, 16)}`
     const run: RunRecord = {
       runId,
       projectId: options.projectId,
@@ -254,6 +298,7 @@ export class WorkflowRunCoordinator {
       candidateDigest: options.candidateDigest ?? this.options.candidateDigest ?? ((value: unknown) => digestOf(value)),
       reconciler: options.reconciler,
       faults: options.faults,
+      cancelled: false,
       itemStates: new Map(
         items.map((item) => [
           item.itemId,
@@ -293,20 +338,35 @@ export class WorkflowRunCoordinator {
   }
 
   /**
-   * 单一推进者：只有等待决定的条目可以提交决定；同一决定重复提交只推进一次。
+   * 单一推进者：只有等待决定的条目可以提交决定；同一候选在同一停靠点的同一决定只推进一次。
    * 决定绑定当前候选摘要与修订号；旧候选的决定被拒绝，不重放。
    */
   submitDecision(runId: string, itemId: string, submission: DecisionSubmission): DecisionOutcome {
     const run = this.requireRun(runId)
     const item = run.itemStates.get(itemId)
     if (!item) throw new Error(`运行 ${runId} 中没有条目 ${itemId}`)
-    // 决定标识只含（运行、条目、动作、候选摘要）：同一候选的同一动作天然幂等
-    const decisionId = [runId, itemId, submission.action, submission.digest].join('\u0000')
-    if (this.appliedDecisions.has(decisionId)) {
-      return { status: 'duplicate', applied: false, message: '同一候选的同一决定已经应用过，不再推进' }
+    if (run.cancelled) {
+      return {
+        status: 'rejected',
+        applied: false,
+        reason: 'run_cancelled',
+        message: `运行 ${runId} 已取消，不再接受审批决定；需要继续请在对账后派生新的修订`
+      }
     }
+    // 决定标识含停靠点：同一候选在同一停靠点的同一动作只算一次；
+    // 同一候选之后经过另一个停靠点是新的决定，不能被误判成重复
+    const itemKey = `${runId}\u0000${itemId}`
+    const actionKey = `${submission.action}\u0000${submission.digest}`
     const pending = item.pendingReview
-    if (!pending) {
+    if (pending) {
+      if (this.appliedDecisions.has(`${itemKey}\u0000${pending.stepId}\u0000${actionKey}`)) {
+        return { status: 'duplicate', applied: false, message: '同一候选的同一决定已经应用过，不再推进' }
+      }
+    } else {
+      // 没有待审停靠点：这个决定之前应用过就是重复提交，否则没有可推进的审批
+      if (this.appliedActionsByItem.get(itemKey)?.has(actionKey)) {
+        return { status: 'duplicate', applied: false, message: '同一候选的同一决定已经应用过，不再推进' }
+      }
       return {
         status: 'rejected',
         applied: false,
@@ -322,10 +382,10 @@ export class WorkflowRunCoordinator {
         message: `决定指向的候选摘要 ${submission.digest} 与当前候选 ${pending.candidateDigest} 不一致；旧决定不能重放到新候选`
       }
     }
-    this.appliedDecisions.set(
-      decisionId,
-      [runId, itemId, pending.stepId, pending.candidateDigest, pending.revision].join('\u0000')
-    )
+    this.appliedDecisions.add(`${itemKey}\u0000${pending.stepId}\u0000${actionKey}`)
+    const appliedActions = this.appliedActionsByItem.get(itemKey) ?? new Set<string>()
+    appliedActions.add(actionKey)
+    this.appliedActionsByItem.set(itemKey, appliedActions)
     item.pendingReview = undefined
     item.state = 'running'
     item.idle = deferred()
@@ -338,9 +398,31 @@ export class WorkflowRunCoordinator {
     return { status: 'accepted', applied: true }
   }
 
+  /**
+   * 取消：先停止新的派工。停在审批的条目直接结束；在途的条目在下一个步骤被拒后停下，
+   * 已经开始的调用照常写回执。只有意图没有回执的调用保持待对账（status().unresolvedCalls），
+   * 宿主据此保留费用风险占用；这里不做任何重派。
+   */
+  cancelRun(runId: string): RunStatus {
+    const run = this.requireRun(runId)
+    if (!run.cancelled) {
+      run.cancelled = true
+      for (const item of run.itemStates.values()) {
+        if (item.state === 'waiting_review') {
+          item.state = 'cancelled'
+          item.pendingReview = undefined
+        }
+      }
+    }
+    return this.status(runId)
+  }
+
   /** 失败条目的恢复：重建图实例（等价于重启后从代码重建），同一检查点线程从上个落点继续。 */
   retryItem(runId: string, itemId: string): void {
     const run = this.requireRun(runId)
+    if (run.cancelled) {
+      throw new Error(`运行 ${runId} 已取消，不会重派条目 ${itemId}；需要继续请在对账后派生新的修订`)
+    }
     const item = run.itemStates.get(itemId)
     if (!item) throw new Error(`运行 ${runId} 中没有条目 ${itemId}`)
     if (item.state !== 'failed') throw new Error(`条目 ${itemId} 处于 ${item.state}，只有失败条目可以重试`)
@@ -365,6 +447,7 @@ export class WorkflowRunCoordinator {
       kitVersion: run.kit.version,
       revision: run.revision,
       parentRunId: run.parentRunId,
+      cancelled: run.cancelled,
       items: run.items.map(({ itemId }) => {
         const item = run.itemStates.get(itemId)
         if (!item) throw new Error(`运行 ${runId} 缺少条目状态：${itemId}`)
@@ -378,6 +461,7 @@ export class WorkflowRunCoordinator {
           error: item.error,
           receiptRefs: item.receiptRefs,
           artifactRefs: item.artifactRefs,
+          unresolvedCalls: this.unresolvedCalls(run, itemId),
           drives: item.drives
         }
       })
@@ -409,6 +493,19 @@ export class WorkflowRunCoordinator {
     return run
   }
 
+  /** 结果未明的调用：本运行（可限定到某个条目）里只有意图没有回执的 operationKey。 */
+  private unresolvedCalls(run: RunRecord, itemId?: string): string[] {
+    return this.receiptStore
+      .listIntents()
+      .filter((intent) => intent.runId === run.runId && (itemId === undefined || intent.itemId === itemId))
+      .filter((intent) => this.receiptStore.lookup(intent.operationKey).status === 'intent_only')
+      .map((intent) => intent.operationKey)
+  }
+
+  private assertNotCancelled(run: RunRecord): void {
+    if (run.cancelled) throw new RunCancelledError(run.runId)
+  }
+
   /** 推进一个条目线程到下一个停靠点（暂停、待处理、完成或失败）。 */
   private async drive(run: RunRecord, item: ItemState, input: object): Promise<void> {
     item.drives += 1
@@ -416,8 +513,14 @@ export class WorkflowRunCoordinator {
     const config = { configurable: { thread_id: item.threadId } }
     try {
       const result = (await graph.invoke(input, config)) as KitGraphValue & { '__interrupt__'?: Array<{ id: string; value: unknown }> }
+      // 图里保存的回执引用随每次停靠一起暴露：等待审批的条目也能追溯到已经付费的调用
+      item.receiptRefs = { ...result.receipts }
       const pending = result.__interrupt__ ?? []
-      if (pending.length > 0) {
+      if (run.cancelled) {
+        // 取消之后停在当前位置：不展示待审内容，也不登记产物
+        item.state = 'cancelled'
+        item.pendingReview = undefined
+      } else if (pending.length > 0) {
         const ask = pending[0].value as ReviewAsk
         item.state = 'waiting_review'
         item.pendingReview = {
@@ -437,11 +540,27 @@ export class WorkflowRunCoordinator {
         this.settle(run, item, result)
       }
     } catch (error) {
-      item.state = 'failed'
+      item.state = run.cancelled ? 'cancelled' : 'failed'
       item.pendingReview = undefined
       item.error = error instanceof Error ? error.message : String(error)
+      // 失败或取消时也带上已经落进检查点的回执引用：在途调用写完的回执可以追溯
+      item.receiptRefs = await this.checkpointReceipts(graph, config)
     } finally {
       item.idle.resolve()
+    }
+  }
+
+  /** 从检查点读出已落图的回执引用；读不到就当没有，不影响失败本身的处理。 */
+  private async checkpointReceipts(
+    graph: ReturnType<typeof buildKitGraph>,
+    config: { configurable: { thread_id: string } }
+  ): Promise<Record<string, string>> {
+    try {
+      const checkpointState = await graph.getState(config)
+      const receipts = (checkpointState.values as KitGraphValue | null)?.receipts
+      return receipts && typeof receipts === 'object' ? { ...receipts } : {}
+    } catch {
+      return {}
     }
   }
 
@@ -514,29 +633,35 @@ export class WorkflowRunCoordinator {
     const ref = step.use as string
     const allowed = this.options.grant.allowsExecutor(ref)
     if (!allowed.allowed) throw allowed.denial
+    this.assertNotCancelled(run)
     if (!step.metered) {
       return this.options.registry.invoke(ref, input, undefined).then((output) => ({ output }))
     }
-    return this.invokeMetered(run, item, step, input)
+    const requestDigest = requestDigestOf({ stepId: step.id, executorKey: ref, input })
+    return this.runMetered(run, item, step.id, ref, requestDigest, `invoke:${ref}`, async () => {
+      const output = await this.options.registry.invoke(ref, input, undefined)
+      return { output }
+    })
   }
 
   /**
-   * 计量调用：先落意图、再调用、再写回执，图内只保存 operationKey 引用。
+   * 付费调用（计量工具、agent 委派）的统一包装：先落意图、再调用、再写回执，图内只保存 operationKey 引用。
    * 恢复时回执已存在就直接读取（不重复付费）；只有意图说明结果未知，必须先对账。
    */
-  private async invokeMetered(
+  private async runMetered(
     run: RunRecord,
     item: ItemState,
-    step: CompiledStep,
-    input: Record<string, unknown>
+    stepId: string,
+    executorKey: string,
+    requestDigest: string,
+    operation: string,
+    call: () => Promise<{ readonly output: unknown; readonly executionRef?: string }>
   ): Promise<ToolOutcome> {
-    const ref = step.use as string
-    const digest = requestDigestOf({ stepId: step.id, executorKey: ref, input })
     const key = operationKey({
       projectId: run.projectId,
-      operation: `invoke:${ref}`,
-      target: `${run.runId}/${item.itemId}/${step.id}`,
-      requestDigest: digest
+      operation,
+      target: `${run.runId}/${item.itemId}/${stepId}`,
+      requestDigest
     })
     const existing = this.receiptStore.lookup(key)
     if (existing.status === 'recorded') {
@@ -550,25 +675,35 @@ export class WorkflowRunCoordinator {
         return { output: verdict.receipt.output, receiptKey: key }
       }
     }
-    this.receiptStore.recordIntent({
+    const intent: CallIntent = {
       operationKey: key,
       projectId: run.projectId,
       runId: run.runId,
       itemId: item.itemId,
-      stepId: step.id,
-      executorKey: ref,
-      requestDigest: digest,
+      stepId,
+      executorKey,
+      requestDigest,
+      recordedAt: Date.now()
+    }
+    this.receiptStore.recordIntent(intent)
+    if (run.faults?.crashAfterIntent?.(key)) throw new SimulatedCrashError('crash_after_intent', key)
+    const result = await call()
+    this.receiptStore.recordReceipt({
+      operationKey: key,
+      output: result.output,
+      ...(result.executionRef ? { executionRef: result.executionRef } : {}),
+      costUnknown: true,
       recordedAt: Date.now()
     })
-    if (run.faults?.crashAfterIntent?.(key)) throw new SimulatedCrashError('crash_after_intent', key)
-    const output = await this.options.registry.invoke(ref, input, undefined)
-    this.receiptStore.recordReceipt({ operationKey: key, output, costUnknown: true, recordedAt: Date.now() })
     if (run.faults?.crashAfterReceipt?.(key)) throw new SimulatedCrashError('crash_after_receipt', key)
-    return { output, receiptKey: key }
+    return { output: result.output, receiptKey: key }
   }
 
-  /** agent 步骤经 ADE 执行端口委派；能力必须在授权清单内，请求按 Task 契约的精简版组装。 */
-  private async invokeAgent(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<unknown> {
+  /**
+   * agent 步骤经 ADE 执行端口委派：能力必须在授权清单内，请求按 Task 契约的精简版组装。
+   * 委派要调用模型，是付费调用，和计量工具一样先落意图、再写回执；回执里保存执行引用。
+   */
+  private invokeAgent(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> {
     if (step.type !== 'agent' || step.goal === undefined) {
       throw new Error(`步骤「${step.id}」不是 agent 步骤，不能经执行端口委派`)
     }
@@ -576,6 +711,7 @@ export class WorkflowRunCoordinator {
       const allowed = this.options.grant.allowsCapability(capability)
       if (!allowed.allowed) throw allowed.denial
     }
+    this.assertNotCancelled(run)
     const request: AgentDelegationRequest = {
       projectId: run.projectId,
       taskId: run.taskId,
@@ -593,8 +729,23 @@ export class WorkflowRunCoordinator {
       timeoutMs: step.timeoutMs,
       revision: run.revision
     }
-    const result = await this.options.port.executeAgent(request)
-    return result.output
+    // 同一步骤、同一份请求内容是同一笔逻辑操作：重试复用同一个键，只有请求内容变了才是新的委派
+    const requestDigest = requestDigestOf({
+      stepId: step.id,
+      goal: step.goal,
+      requires: step.requires ?? [],
+      runtime: step.runtime ?? null,
+      skills: step.skills ?? [],
+      budget: step.budget ?? null,
+      timeoutMs: step.timeoutMs ?? null,
+      acceptance: step.acceptance ?? [],
+      revision: run.revision,
+      input
+    })
+    return this.runMetered(run, item, step.id, `agent:${step.id}`, requestDigest, `delegate:${step.id}`, async () => {
+      const result = await this.options.port.executeAgent(request)
+      return { output: result.output, ...(result.executionRef ? { executionRef: result.executionRef } : {}) }
+    })
   }
 }
 

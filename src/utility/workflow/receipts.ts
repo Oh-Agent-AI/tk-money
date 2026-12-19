@@ -47,6 +47,8 @@ export interface CallReceipt {
   readonly output: unknown
   /** 费用未知保持未知；模拟层统一记录为未知，不虚构数字。 */
   readonly costUnknown: boolean
+  /** 经 ADE 执行端口委派时的执行引用；图内与回执里都只保存引用，不复制执行细节。 */
+  readonly executionRef?: string
   readonly recordedAt: number
 }
 
@@ -122,5 +124,18 @@ export class OutcomeUnknownError extends Error {
       `调用 ${intent.operationKey} 只有意图没有回执，结果未知；必须先对账，不允许直接重发（未配置对账钩子）`
     )
     this.name = 'OutcomeUnknownError'
+  }
+}
+
+/** 父运行里还有结果未明的调用时，不允许派生修订绕过对账另起一笔。 */
+export class UnresolvedCallsError extends Error {
+  constructor(
+    readonly runId: string,
+    readonly operationKeys: readonly string[]
+  ) {
+    super(
+      `运行 ${runId} 有 ${operationKeys.length} 笔调用只有意图没有回执（${operationKeys.join('、')}），结果未知；先对账再派生修订，不能用新运行绕过`
+    )
+    this.name = 'UnresolvedCallsError'
   }
 }

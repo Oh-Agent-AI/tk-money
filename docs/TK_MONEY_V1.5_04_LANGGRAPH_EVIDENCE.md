@@ -30,11 +30,21 @@ pnpm add -D @langchain/langgraph                          # 首次失败（taoba
 pnpm add -D @langchain/core                               # 成功
 pnpm run typecheck                                        # 0 错误（node + web 两个工程）
 pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15-03-*.test.ts
-# Test Files 11 passed (11); Tests 79 passed (79)
-# 其 中 v15-03 共 44 个用例全部保持通过；v15-04 新增 35 个用例全部通过
+# Test Files 12 passed (12); Tests 86 passed (86)
+# 其 中 v15-03 共 44 个用例全部保持通过；v15-04 共 42 个用例（首轮 35 个 + 复核修正时新增 7 个）
 ~~~
 
 未跑全量 `pnpm test`（按任务书；本机全量约 15–20 分钟且有 13 个环境相关的既有失败文件）。
+
+**复核修正（2026-12-19，验收时发现并补上，提交见分支历史）**。首轮交付对照 V0.1 原文有五处偏差，已修正，并各有一条对原实现会失败的测试：
+
+1. 没有取消路径，§5「停止与对账」的第一句无法表达 → 新增 `cancelRun`。
+2. agent 委派不走意图与回执，端口返回的执行引用被丢弃 → 委派与计量工具共用同一个「意图 → 调用 → 回执」包装，执行引用写进回执。
+3. `runId` 用进程内自增序号，嵌进 operationKey 后重启即变，与「稳定 operationKey」相悖 → 改由（项目、Kit、请求、父运行）决定。
+4. 审批去重键不含停靠点：同一候选先后经过两个 review 步骤时，第二个会被误判成重复，条目卡死 → 去重键含停靠点。
+5. WK01 要求附三组输出摘要，原文只有描述 → 补实测摘要（见 §4 WK01）。
+
+验证方式：把 `run.ts`、`graph.ts`、`confirmation.ts`、`receipts.ts` 临时换回首轮版本只跑新增的 7 个用例，**7 个全部失败**，同文件里原有的 5 个用例照常通过；换回修正版后 86 个全部通过。
 
 ## 4. 验收编号 → 实现与测试
 
@@ -67,18 +77,40 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 
 ### AT33 · 回执重放与恢复
 
-实现：计量步骤（描述符 `effect: 'metered'`）先落意图（`recordIntent`，幂等）再调用再写回执；图状态只保存 operationKey 引用；恢复路径：已有回执直接读取；只有意图 → 必须先对账（`Reconciler`），确认已执行则采纳回执、未执行才重发；未配置对账钩子时拒绝盲目重发（`OutcomeUnknownError`）。测试（`v15-04-receipts.test.ts`）：
+实现：付费调用（描述符 `effect: 'metered'` 的工具步骤，以及全部 agent 委派）先落意图（`recordIntent`，幂等）再调用再写回执；图状态只保存 operationKey 引用；恢复路径：已有回执直接读取；只有意图 → 必须先对账（`Reconciler`），确认已执行则采纳回执、未执行才重发；未配置对账钩子时拒绝盲目重发（`OutcomeUnknownError`）。测试（`v15-04-receipts.test.ts`）：
 
 - `重启后重试同一线程：已完成的调用直接读取回执，合成只发生一次`（回执后崩溃 → retryItem → composeCalls 仍为 1、receiptRefs 指向同一 operationKey、产物 sha256 = digestOf(回执输出)）
 - `只有意图没有回执时先对账：外部未执行才重发，且只重发一次`
 - `对账确认外部已执行：采纳当时的回执，不再重新调用`（composeCalls 终值为 0）
 - `未配置对账钩子时保持未知：拒绝盲目重发，费用风险不被掩盖`
+- `agent 委派同样是付费调用：回执后崩溃，重试不重复委派，执行引用留在回执里`——委派（要调用模型）和计量工具共用同一个包装；回执里保存端口的 `executionRef`；重试后停在审批，端口只收到过一次请求。
+- `新的协调器实例用相同的（项目、请求）重新启动：运行标识不变，回执直接读取，不重复付费或委派`——协调器的内存状态全部丢失、只留宿主账本（回执存储）时，用同一个请求重新启动得到同一个 `runId`，新图线程里的委派与合成都从回执读取，端口请求与合成次数都不增加。
+
+**停止与对账（§5 第三个边界，`v15-04-cancel.test.ts`）**。协调器层面的语义已落地并用模拟端口验证：
+
+- `cancelRun`：停在审批的条目标记 `cancelled`、清掉待审；在途的条目在下一个步骤被 `RunCancelledError` 拒绝后停下；取消之后不再开始任何新的工具调用或 agent 委派。
+- 在途调用照常写回执；只有意图没有回执的调用通过 `status().items[].unresolvedCalls` 对外可见，宿主据此保留费用风险占用。
+- 取消后 `retryItem` 抛错、`submitDecision` 返回 `run_cancelled`，没有任何自动重派；需要继续由人派生新修订。
+- 父运行（任何运行，不限于已取消的）有结果未明的调用时，`deriveRun` 抛 `UnresolvedCallsError`：不能用新修订绕过对账另起一笔。
+- 回执引用随每次停靠暴露：等待审批、失败、取消的条目也能看到已付费调用的 operationKey（失败或取消时从检查点读出）。
+- 授权清单按项目发放：别的项目的 `AuthorityGrant` 启动即被拒。
 
 ### WK01 · 通用层不带领域判断
 
 - 运行部分（`v15-04-run.test.ts` WK01 组）：三组夹具（调研/小说/视频）与一个内联新领域（`hello-pipeline`：新工具 `text.compose@1.0.0` + 新能力 `polish` + 新模板 + 测试数据）走同一个 `WorkflowRunCoordinator.startRun`；新领域运行全程未改通用层。
-- 静态部分（`v15-04-compile.test.ts`）：`src/utility/workflow/` 全部源码不匹配 `/video\.|story\.|book\.|research\.|shot|小说|镜头|调研/`，也不匹配 `/codex|dsh|gemini|mcode|zcode|agy|claude/i`（后者为增补要求：LangGraph 相关代码不出现具体 Runtime 名字）。
+- 静态部分（`v15-04-compile.test.ts`）：`src/utility/workflow/` 全部源码不匹配 `/video\.|story\.|book\.|research\.|shot|小说|镜头|调研/`；Runtime 名单直接取自 `RUNTIME_PROVIDER_IDS`（去掉 `cli_` 前缀）加上 `minimax`，通用层源码里不得出现其中任何一个（增补要求：LangGraph 相关代码不出现具体 Runtime 名字；以后新增 Runtime 时检查自动跟上）。
 - 附代码差异：新增领域用例只在测试文件内新增执行器描述、能力实现、模板对象与条目数据；`git diff` 中通用层无任何领域分支。
+- **三组输出摘要（实测，2026-12-19）**。三组夹具各经 `startRun` 跑一遍，下表是真实的运行结果；输出以内容摘要的前 12 位表示，完整值是 `digestOf(输出)`：
+
+| 夹具 | 运行标识 / planHash | 条目 | 状态 | 输出（sha256 前 12 位） | 缺口 | 回执步骤 | 产物 |
+|---|---|---|---|---|---|---|---|
+| 市场调研 `market-research` | `p-demo:market-research:269f266715b4cf68` / `84aa53eaefdf` | batch-1 | completed | review `ecc9ce4741a4` | — | extract、review | review:research.review.v1 |
+| 互动小说 `fiction-preview` | `p-demo:fiction-preview:70e2cd9e8ff9f61a` / `0da2ab2c8a75` | book-alpha | needs_review | report `a6edcdce9e2e` | 必需输出「preview」缺失；步骤「pack」被跳过 | adapt | — |
+| 同上 | | book-beta | completed | preview `1d355d3d7469`、report `66c00ae00b88` | — | adapt | preview:story.package.v1、report:story.report.v1 |
+| 电商视频 `ecommerce-video` | `p-demo:ecommerce-video:aca3ce080fe2516e` / `da85df78bcf0` | A | completed | video `42dfb0c58751`、verdicts `d62b2c70febf` | — | generate、compose | video:video.render.v1、verdicts:video.qc.v1 |
+| 同上 | | B | completed | video `00e54ca56284`、verdicts `4c74bea6fa7b` | — | generate、compose | video:video.render.v1、verdicts:video.qc.v1 |
+
+调用证据：调研夹具工具调用 0 次、委派 2 次（extract 1、review 1），结论「复购率=pending_verification、新增来源=verified」；小说夹具工具调用 5 次、委派 2 次（adapt 2），book-alpha 的第一条问题是 `STORY_DEAD_END`（`book-alpha:ch2` 的分支 `b3` 指向不存在的场景），book-beta 的回放路径止于 `book-beta:end-good`；视频夹具工具调用 6 次、委派 2 次（generate 2），两款商品各停在审批、批准后各合成一次（`composeCalls = { A: 1, B: 1 }`），A 的成片顺序是 A-s1…A-s10。三个运行的 `unresolvedCalls` 都是 0。
 
 ### WK02 · 撤权
 
@@ -89,9 +121,10 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 
 ### WK03 · 审批绑定
 
-实现：审批停靠点以（候选摘要、修订号）绑定；`submitDecision` 先查幂等集（同一候选同一动作只推进一次），再核对候选摘要（旧候选拒绝 `stale_candidate`）；图节点恢复后就绪再核一次。测试（`v15-04-approval.test.ts`）：
+实现：审批停靠点以（候选摘要、修订号、停靠点）绑定；`submitDecision` 先查幂等集（同一候选在同一停靠点的同一动作只推进一次），再核对候选摘要（旧候选拒绝 `stale_candidate`）；图节点恢复后就绪再核一次。测试（`v15-04-approval.test.ts`）：
 
 - `返工后提交旧候选的审批被拒绝；同一新候选重复确认只推进一次`——修订 1 待审（旧候选摘要 D1）→ 修复后派生修订 2（停靠点摘要 D2 ≠ D1）→ 用 D1 提交被拒、运行仍停在同一点 → 用 D2 提交被接受、合成一次 → 再次提交 D2 返回 `duplicate`、drives 不再增加、compose 仍为 1 → 修订 1 快照未被覆盖。
+- `同一候选先后经过两个审批停靠点：第二个停靠点的决定不算重复，同一停靠点重复提交才是重复`——去重键含停靠点：同一份候选（摘要相同）先后停在 first-review 与 second-review，两次批准都被接受并各自推进；两个停靠点都过完再提交才返回 `duplicate`。
 
 ## 5. Agent 委派（增补要求）
 
@@ -103,7 +136,9 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 2. 省略 runtime、只写 requires：请求不带 runtime，由宿主按能力自动选择（调研夹具运行断言 `runtime === undefined` 且 `requires === ['evidence_citation']`）。
 3. `{ preferred, fallback }`：原样透传（断言 `request.runtime` deep-equal `{ preferred: [runtimeA], fallback: [runtimeB] }`）。
 
-**留给 05 的部分**：按能力实际可用性选择 Runtime；切换备用前先对账（上一次调用结果未知时不得直接切换）；嵌套委派的深度 / 并发 / 累计费用上限；把端口请求映射成真实 Task 契约与授权核对。04 内 Runtime ID 合法性已校验（`RUNTIME_PROVIDER_IDS` 白名单，未登记报 `RUNTIME_UNKNOWN`，不做替代）。
+**委派的回执与引用**：agent 委派是付费调用，经与计量工具相同的包装——operationKey 由项目、`delegate:<步骤>`、`<运行>/<条目>/<步骤>` 和请求摘要组成，请求摘要覆盖 goal、requires、runtime、skills、budget、timeoutMs、acceptance、修订号与解析后的输入；先落意图、再调用端口、再写回执，回执保存端口的 `executionRef`，图状态只保存 operationKey。重试或重启时回执已存在就直接读取，不再委派；只有意图时先对账。试算把全部 agent 步骤列进 `meteredOps` 与 `unknowns`（委派费用未知，等待明确额度）。
+
+**留给 05 的部分**：按能力实际可用性选择 Runtime；切换备用前先对账（上一次调用结果未知时不得直接切换；04 里未决调用已通过 `unresolvedCalls` 暴露、并阻断派生修订，备用切换可以接在同一处）；嵌套委派的深度 / 并发 / 累计费用上限；把端口请求映射成真实 Task 契约与授权核对。04 内 Runtime ID 合法性已校验（`RUNTIME_PROVIDER_IDS` 白名单，未登记报 `RUNTIME_UNKNOWN`，不做替代）。
 
 ## 6. 独立 thread：结论与证据
 
@@ -125,11 +160,13 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 1. SQLite/桌面检查点（`SqliteSaver` 类持久化）：未实现，按任务书允许留空；重启模拟用「新图实例 + 共享内存检查点器」代替，覆盖语义但不覆盖落盘、锁竞争与异常退出。
 2. 真实进程崩溃（kill -9、断电）：只注入了节点级异常（`SimulatedCrashError`）；进程级退出后的恢复属桌面验证。
 3. 真实模型、真实付费调用、发布：全部模拟（任务书禁止）。
-4. 停止语义的完整链路（后代进程退出未确认、外部调用在途时保留租约与费用风险占用、TTL/跨日不解除阻断）：协调器只在条目级实现了失败/重试；停止与对账的宿主裁决留给 05/06，未验证。
+4. 停止的宿主裁决链路：协调器层面已落地取消（停止新派工、在途写回执、未决调用对外可见、不重派、未对账不得派生修订，见 §4），但没有验证的部分仍在——后代进程退出未确认的判定、租约与费用风险占用的实际保留、应用重启 / TTL 到期 / 跨日不解除阻断，这些状态由宿主与 ADE 持有，留给 05/06。
 5. 并发配额与费用恢复（AT10–15、AT35）：属迭代 06。
 6. 条目级增量重算：派生修订目前整支重跑条目图，只重做的效果依赖夹具执行器自身的去重语义（qc 对已通过镜头返回原结论）；「只重算受影响产物」的通用缓存复用机制留给 06（§5.6）。
 7. 桌面端到端（UI、IPC、看板）：不在本轮范围。
 8. workflow 子图步骤（type: 'workflow'）：编译计划保留其形状，执行时明确拒绝（`UnsupportedStepError`），子图展开规则未纳入本轮。
+9. 运行记录没有持久化：`runId` 与 operationKey 已可跨重启复现，回执存储也能跨实例共享，但协调器的运行登记（Kit、条目、确认快照）只在内存里；真实重启后要用相同的（项目、requestId）重新启动才能接上，旧运行的 `retryItem` / `status` 不可用。
+10. 输出与 SchemaRef 的一致性校验：Schema 目前只是名称（如 `story.graph.v1`），运行层不校验步骤返回值是否符合声明的输出 Schema；下游只保证读到已完成步骤的输出，内容校验由各夹具里的显式校验步骤（质检、story.validate）承担。接 ADE 时需要复用现有产物校验入口。
 
 ## 8. 回退方式
 
@@ -143,4 +180,7 @@ pnpm vitest run src/utility/__tests__/v15-04-*.test.ts src/utility/__tests__/v15
 2. **budget 读作费用上限**（单个正数），TaskExecution 的工具轮次上限（maxToolTurns 等）视为宿主侧配置，未放进 Kit；若需要结构化预算对象，字段形状需在冻结协议前调整。
 3. **派生修订**目前整支重跑条目图（沿用同一确认快照与输入），增量性来自执行器语义；与 §5.6「只重算受影响的产物」的完整机制（缓存复用、失效定位）留待 06 落地。
 4. **调度演示**中的「调度槽」是测试内建的符号化模型（布尔 + 事件顺序），证明的是登记即返回、等待不阻塞派发；真实并发额度与租约属 05/06。
-5. **同一线程多审批**：当前 kits 每条目至多一个审批停靠点，协调器只取 `__interrupt__[0]`；多停靠点并行等待时的宿主交互形态未验证。
+5. **同一线程多审批**：审批停靠点可以先后出现多次（见 WK03 的两个停靠点用例），但同一超步里同时等待多个停靠点时协调器只取 `__interrupt__[0]`；并行等待的宿主交互形态未验证。
+6. **runtime 的 preferred / fallback 是列表**：`{ preferred: [...], fallback: [...] }`，不接受单个字符串（`preferred: 'xxx'` 报 INVALID_FIELD）。用户的架构描述只写了 `{ preferred, fallback }`，没有定形状；列表是超集，冻结协议前需要确认。
+7. **运行标识的稳定性依赖 requestId**：`runId` 由（项目、Kit、请求、父运行）的摘要决定，同一个 requestId 重启后得到同一个运行；调用方需要保证一次逻辑启动只对应一个 requestId。
+8. **去重键含停靠点**：WK03 的「对同一新候选重复确认只能推进一次」落在「同一候选 × 同一停靠点 × 同一动作」上；同一候选之后经过另一个停靠点算新的决定。

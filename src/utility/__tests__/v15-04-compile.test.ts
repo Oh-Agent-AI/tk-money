@@ -132,9 +132,14 @@ describe('WK01 · 通用执行层不带领域判断（静态部分）', () => {
   })
 
   it('LangGraph 相关代码不出现任何具体 Runtime 的名字', () => {
+    // 名单直接取自 Runtime 登记表（去掉 cli_ 前缀），再加上不在登记表里的客户端名；
+    // 以后新增 Runtime 时这条检查自动跟上，不靠人工维护正则
+    const names = [...RUNTIME_PROVIDER_IDS.map((id) => id.replace(/^cli_/, '')), 'minimax']
     for (const file of WORKFLOW_FILES) {
       const source = readFileSync(join(process.cwd(), 'src', 'utility', 'workflow', file), 'utf8')
-      expect(source, file).not.toMatch(/codex|dsh|gemini|mcode|zcode|agy|claude/i)
+      for (const name of names) {
+        expect(source, `${file} 里出现了具体 Runtime 的名字：${name}`).not.toMatch(new RegExp(name, 'i'))
+      }
     }
   })
 

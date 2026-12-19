@@ -4,6 +4,7 @@
  * （Workflow Kit V0.1 §5「等待与重放」、§7 WK03）。
  */
 import { describe, expect, it } from 'vitest'
+import type { ExecutorDescriptor, WorkflowKit } from '../../shared/workflow/kit-contract'
 import * as novel from './fixtures/workflow-kit/interactive-novel'
 import * as research from './fixtures/workflow-kit/market-research'
 import * as video from './fixtures/workflow-kit/ecommerce-video'
@@ -70,5 +71,66 @@ describe('WK03 · 审批绑定当前候选与修订号', () => {
     // 修订 1 的快照保持原样：没有因为修订 2 的推进而被覆盖
     expect(fixture.coordinator.itemState(assoc.runId, 'A').state).toBe('needs_review')
     expect(videoCandidateDigest(fixture.coordinator.itemState(assoc.runId, 'A').outputs?.verdicts)).toBe(oldDigest)
+  })
+
+  it('同一候选先后经过两个审批停靠点：第二个停靠点的决定不算重复，同一停靠点重复提交才是重复', async () => {
+    const fixture = createRunFixture({ extraGrant: { executors: ['text.echo@1.0.0'] } })
+    const echo: ExecutorDescriptor = {
+      id: 'text.echo',
+      version: '1.0.0',
+      inputs: { note: 'string' },
+      outputs: { text: 'string' },
+      effect: 'pure',
+      capabilities: ['text_echo'],
+      replay: 'safe'
+    }
+    expect(fixture.registry.register(echo, (input) => String((input as { note: string }).note))).toBe('registered')
+    const kit: WorkflowKit = {
+      id: 'two-docks',
+      version: '0.1.0',
+      inputs: { note: 'string' },
+      steps: [
+        { id: 'echo', type: 'tool', use: 'text.echo@1.0.0', in: { note: '$input.note' }, out: { text: 'string' } },
+        { id: 'first-review', type: 'review', candidate: 'echo.text', actions: ['approve', 'reject'], in: {}, out: { decision: 'review.decision.v1' } },
+        // 第二个停靠点把第一个的决定作为输入，保证两者先后发生，而不是同时等待
+        {
+          id: 'second-review',
+          type: 'review',
+          candidate: 'echo.text',
+          actions: ['approve', 'reject'],
+          in: { prior: 'first-review.decision' },
+          out: { decision: 'review.decision.v1' }
+        }
+      ],
+      outputs: { text: 'echo.text', first: 'first-review.decision', second: 'second-review.decision' },
+      acceptance: { required: ['text', 'first', 'second'], mustPass: [] }
+    }
+    const { assoc } = startConfirmedRun(fixture, kit, [{ itemId: 'doc-1', input: { note: '同一份候选内容' } }], 'wk03-two-docks')
+    await waitQuiet(fixture, assoc.runId)
+    const first = fixture.coordinator.itemState(assoc.runId, 'doc-1')
+    expect(first.state).toBe('waiting_review')
+    expect(first.pendingReview?.stepId).toBe('first-review')
+    const digest = first.pendingReview?.candidateDigest ?? ''
+    const approve = { action: 'approve', digest, payload: { action: 'approve' } }
+
+    expect(fixture.coordinator.submitDecision(assoc.runId, 'doc-1', approve)).toMatchObject({ status: 'accepted', applied: true })
+    await waitQuiet(fixture, assoc.runId)
+    const second = fixture.coordinator.itemState(assoc.runId, 'doc-1')
+    expect(second.state).toBe('waiting_review')
+    expect(second.pendingReview?.stepId).toBe('second-review')
+    // 候选没变，摘要相同：这是另一个停靠点的新决定，不能被第一个停靠点的去重记录挡住
+    expect(second.pendingReview?.candidateDigest).toBe(digest)
+    expect(fixture.coordinator.submitDecision(assoc.runId, 'doc-1', approve)).toMatchObject({ status: 'accepted', applied: true })
+    await waitQuiet(fixture, assoc.runId)
+    const done = fixture.coordinator.itemState(assoc.runId, 'doc-1')
+    expect(done.state).toBe('completed')
+    expect(done.outputs).toMatchObject({
+      text: '同一份候选内容',
+      first: { action: 'approve' },
+      second: { action: 'approve' }
+    })
+
+    // 两个停靠点都过完再提交：没有可推进的审批，也不重复应用
+    expect(fixture.coordinator.submitDecision(assoc.runId, 'doc-1', approve)).toMatchObject({ status: 'duplicate', applied: false })
   })
 })

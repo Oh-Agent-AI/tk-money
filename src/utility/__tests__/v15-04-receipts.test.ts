@@ -8,8 +8,10 @@
 import { describe, expect, it } from 'vitest'
 import { digestOf } from '../workflow/canonical'
 import type { ReconcileResult } from '../workflow/receipts'
+import { WorkflowRunCoordinator } from '../workflow/run'
 import * as video from './fixtures/workflow-kit/ecommerce-video'
 import {
+  RUN_DEFAULTS,
   createRunFixture,
   startConfirmedRun,
   videoApprove,
@@ -183,5 +185,86 @@ describe('AT33 · 回执落定后、图写回前崩溃：恢复不重复付费',
     expect(item.error).toContain('先对账')
     // 没有对账钩子就不允许重发：合成依旧没有发生
     expect(fixture.videoMocks.composeCalls()).toEqual({})
+  })
+})
+
+describe('AT33 · agent 委派与进程重启', () => {
+  it('agent 委派同样是付费调用：回执后崩溃，重试不重复委派，执行引用留在回执里', async () => {
+    const fixture = createRunFixture()
+    const { assoc } = startConfirmedRun(fixture, videoKitAt(), [videoItems()[0]], 'at33-delegate', {
+      candidateDigest: videoCandidateDigest,
+      faults: { crashAfterReceipt: (key) => key.includes('generate') }
+    })
+    await waitQuiet(fixture, assoc.runId)
+    // 生成步骤的委派已经执行并写了回执，图还没拿到结果就崩溃
+    const crashed = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(crashed.state).toBe('failed')
+    expect(crashed.error).toContain('crash_after_receipt')
+    expect(fixture.mock.requests).toHaveLength(1)
+    const intent = fixture.receiptStore.listIntents().find((entry) => entry.executorKey === 'agent:generate')
+    if (!intent) throw new Error('没有找到 agent 委派的调用意图')
+    const stored = fixture.receiptStore.lookup(intent.operationKey)
+    if (stored.status !== 'recorded') throw new Error('agent 委派的回执没有落定')
+    // 图里只保存引用；执行引用随回执保存在宿主账本里
+    expect(stored.receipt.executionRef).toMatch(/^mock-gen:/)
+
+    fixture.coordinator.retryItem(assoc.runId, 'A')
+    await waitQuiet(fixture, assoc.runId)
+    const waiting = fixture.coordinator.itemState(assoc.runId, 'A')
+    expect(waiting.state).toBe('waiting_review')
+    expect(waiting.receiptRefs?.generate).toBe(intent.operationKey)
+    expect(fixture.mock.requests).toHaveLength(1)
+  })
+
+  it('新的协调器实例用相同的（项目、请求）重新启动：运行标识不变，回执直接读取，不重复付费或委派', async () => {
+    const first = createRunFixture()
+    const { assoc, confirmed } = startConfirmedRun(first, videoKitAt(), [videoItems()[0]], 'at33-restart', {
+      candidateDigest: videoCandidateDigest,
+      faults: { crashAfterReceipt: (key) => key.includes('video.compose') }
+    })
+    await approveThroughScreen(first, assoc.runId)
+    await waitQuiet(first, assoc.runId)
+    expect(first.coordinator.itemState(assoc.runId, 'A').state).toBe('failed')
+    const delegations = first.mock.requests.length
+    expect(first.videoMocks.composeCalls()).toEqual({ A: 1 })
+
+    // 进程重启：协调器的内存状态全部丢失，只有宿主账本（回执存储）与产物库留存
+    const restarted = new WorkflowRunCoordinator({
+      registry: first.registry,
+      grant: first.grant,
+      port: first.mock.port,
+      artifacts: first.artifacts,
+      receiptStore: first.receiptStore
+    })
+    const again = restarted.startRun({
+      projectId: first.projectId,
+      requestId: 'at33-restart',
+      kit: videoKitAt(),
+      confirmed,
+      items: [videoItems()[0]],
+      modelConfig: RUN_DEFAULTS.modelConfig,
+      budget: RUN_DEFAULTS.budget,
+      goal: RUN_DEFAULTS.goal,
+      candidateDigest: videoCandidateDigest
+    })
+    // 运行标识由（项目、Kit、请求、父运行）决定：重启后不变，嵌在 operationKey 里的运行部分才稳定
+    expect(again.runId).toBe(assoc.runId)
+    expect(again.status).toBe('started')
+    await restarted.waitUntilQuiescent(again.runId)
+    const waiting = restarted.itemState(again.runId, 'A')
+    // 新线程里没有旧的审批决定，停在审批；生成委派从回执读取，没有第二次
+    expect(waiting.state).toBe('waiting_review')
+    expect(first.mock.requests).toHaveLength(delegations)
+
+    restarted.submitDecision(again.runId, 'A', videoApprove(waiting.outputs?.verdicts as video.QcReport))
+    await restarted.waitUntilQuiescent(again.runId)
+    const done = restarted.itemState(again.runId, 'A')
+    expect(done.state).toBe('completed')
+    // 合成同样从回执读取：整个生命周期里委派与合成都只发生过一次
+    expect(first.mock.requests).toHaveLength(delegations)
+    expect(first.videoMocks.composeCalls()).toEqual({ A: 1 })
+    const render = done.outputs?.video as video.VideoRender
+    const artifact = done.artifactRefs?.find((ref) => ref.schema === 'video.render.v1')
+    expect(artifact?.sha256).toBe(digestOf(render))
   })
 })

@@ -38,9 +38,13 @@ describe('AT06 · 试算与确认摘要', () => {
     expect(trial.maxExpansion).toBe(2)
     expect(trial.requiredCapabilities).toEqual(['video_generation'])
     expect(trial.executors).toEqual(['shot.plan@1.0.0', 'shot.qc@1.0.0', 'video.compose@1.0.0'])
-    expect(trial.meteredOps).toEqual(['compose'])
+    // 计量工具（合成）与 agent 委派（生成，要调用模型）都是付费操作，费用在模拟层都不可估算
+    expect(trial.meteredOps).toEqual(['compose', 'generate'])
     expect(trial.humanDocks).toEqual([{ stepId: 'screen', actions: ['approve', 'reject'] }])
-    expect(trial.unknowns).toEqual(['步骤 compose 的费用未知，等待明确额度'])
+    expect(trial.unknowns).toEqual([
+      '步骤 compose 的费用未知，等待明确额度',
+      'agent 步骤 generate 的委派费用未知，等待明确额度'
+    ])
     expect(fixture.registry.invocations).toBe(0)
     expect(fixture.mock.requests).toHaveLength(0)
   })

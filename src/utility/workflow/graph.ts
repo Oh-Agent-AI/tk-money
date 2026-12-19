@@ -42,8 +42,11 @@ export interface ReviewAsk {
 export interface KitGraphHandlers {
   /** tool 步骤：宿主完成授权核对与回执包装后调用注册表；返回输出值与回执引用（如有）。 */
   invokeTool(step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> | ToolOutcome
-  /** agent 步骤：经 ADE 执行端口委派。 */
-  invokeAgent(step: CompiledStep, input: Record<string, unknown>): Promise<unknown>
+  /**
+   * agent 步骤：经 ADE 执行端口委派。委派是付费调用，同样先落意图、再写回执；
+   * 返回输出值与回执引用，图内只保存引用。
+   */
+  invokeAgent(step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> | ToolOutcome
   /** review 步骤：内部调用 interrupt 暂停；恢复时返回决定信封。 */
   review(step: CompiledStep, binding: { candidateDigest: string; revision: number }): Promise<DecisionEnvelope>
   /** 候选摘要：默认由宿主提供领域函数；通用层只保证同一值得到同一摘要。 */
@@ -158,7 +161,9 @@ async function runStep(
       break
     }
     case 'agent': {
-      result = await handlers.invokeAgent(step, input)
+      const outcome = await handlers.invokeAgent(step, input)
+      result = outcome.output
+      receiptKey = outcome.receiptKey
       break
     }
     case 'review': {
