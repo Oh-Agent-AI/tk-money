@@ -33,6 +33,7 @@ import {
 import { StageFocusBar } from '@renderer/components/board/StageFocusBar'
 import { buildStageBoardModel, type FocusCategory } from '@renderer/components/board/board-stages'
 import { collaborationCardLine, type CollaborationLine } from '@renderer/components/board/board-collaboration'
+import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
@@ -287,8 +288,6 @@ export function GlobalPortfolioBoard() {
   const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
   const setBoardCollaboration = useUiShellStore((s) => s.setBoardCollaboration)
   const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
-  const taskCollaborationByTaskId = useAdeStore((s) => s.taskCollaborationByTaskId)
-  const loadTaskCollaboration = useAdeStore((s) => s.loadTaskCollaboration)
 
   const [filterProjectId, setFilterProjectId] = useState<string>('all')
   const [filterRole, setFilterRole] = useState<string>('all')
@@ -392,14 +391,8 @@ export function GlobalPortfolioBoard() {
     [boardStages, scopedTasks, allAssets]
   )
 
-  // V1.5-02：开关开启时按需补拉协作摘要（按 taskId 缓存去重）；关闭时不发请求
-  useEffect(() => {
-    if (!boardCollaboration) return
-    for (const task of scopedTasks) {
-      if (taskCollaborationByTaskId[task.id]) continue
-      void loadTaskCollaboration(task.id)
-    }
-  }, [boardCollaboration, scopedTasks, taskCollaborationByTaskId, loadTaskCollaboration])
+  // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
+  const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
 
   const focusFilteredIds = useMemo(() => {
     if (!stageModel || !focusFilter) return null

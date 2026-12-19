@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
+import { REVIEW_CANDIDATE_CHANGED_PREFIX } from '../../shared/contracts'
 import {
   MAX_OPTIONAL_ATTACHMENT_FILES,
   MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
@@ -283,6 +284,48 @@ function failedCheckRejectionReason(assets: Asset[]): string | null {
     .map((asset) => `${asset.id}（${asset.verificationStatus}）`)
     .join('、')
   return `检查未通过：当前候选产物 ${detail} 未通过检查，不能提交验收或直接完成任务；请返工产出通过检查的新版本`
+}
+
+/** 验收被拒的统一落点：审计记 task.review_blocked 后抛出原因，任务状态不变。 */
+function blockReview(
+  store: AdeStore,
+  task: Task,
+  actor: string,
+  reason: string,
+  after?: Record<string, unknown>
+): never {
+  store.recordActivity({
+    projectId: task.projectId,
+    accountTrackId: task.accountTrackId,
+    taskId: task.id,
+    actor,
+    action: 'task.review_blocked',
+    eventType: 'review_blocked',
+    decision: 'blocked',
+    reason,
+    ...(after ? { after } : {})
+  })
+  throw new Error(reason)
+}
+
+function describeCandidate(store: AdeStore, artifactId: string | null): string {
+  if (!artifactId) return '无'
+  const asset = store.getAsset(artifactId)
+  return asset ? `v${asset.versionNo}（${artifactId}）` : artifactId
+}
+
+/**
+ * V1.5-02 AT43：审批绑定候选版本。验收请求带上审批人所审阅的候选时，它必须仍是任务
+ * 当前绑定的候选：返工换了候选，旧审批不能签收新产物——即使新候选已通过检查，
+ * 也要由人看过当前版本后重新验收。不带候选的请求不做这项核对。
+ */
+function candidateBindingRejectionReason(
+  store: AdeStore,
+  approved: string | null,
+  current: string | null
+): string | null {
+  if (approved === current) return null
+  return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 ${describeCandidate(store, approved)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能签收返工后的新产物，请刷新后查看当前版本再验收`
 }
 
 function rejectTransition(
@@ -667,21 +710,26 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   }
 
   let acceptedAssets: Asset[] = []
-  // V1.5-02 AT43：人工签收同样只放行通过检查的当前候选。返工产生的新候选检查未通过时，
-  // 旧审批（提交验收时对旧候选的允许）不能签收它，必须先返工到通过检查。
+  // V1.5-02 AT43：审批绑定候选版本。渲染层的验收请求带上审批人所看的候选（卡片上的
+  // targetArtifactId）；返工换了候选，旧审批不能签收新产物，即使新候选已通过检查。
+  if (input.candidateArtifactId !== undefined) {
+    const bindingReason = candidateBindingRejectionReason(
+      store,
+      input.candidateArtifactId,
+      existing.targetArtifactId
+    )
+    if (bindingReason) {
+      blockReview(store, existing, actor, bindingReason, {
+        approvedCandidateArtifactId: input.candidateArtifactId,
+        currentCandidateArtifactId: existing.targetArtifactId
+      })
+    }
+  }
+  // V1.5-02 AT43：人工签收只放行通过检查的当前候选（任何任务类型），
+  // 必须先返工出通过检查的新版本。
   const approveCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
   if (approveCheckReason) {
-    store.recordActivity({
-      projectId: existing.projectId,
-      accountTrackId: existing.accountTrackId,
-      taskId: existing.id,
-      actor,
-      action: 'task.review_blocked',
-      eventType: 'review_blocked',
-      decision: 'blocked',
-      reason: approveCheckReason
-    })
-    throw new Error(approveCheckReason)
+    blockReview(store, existing, actor, approveCheckReason)
   }
   if (requiresHumanArtifactReview(store, existing) && actor !== 'user') {
     throw new Error('交付产物只允许用户确认验收')

@@ -566,7 +566,7 @@ describe('buildNeedsYouItems: actions', () => {
     const items = buildNeedsYouItems(
       makeInput(
         makeWorkbench({
-          reviewTasks: [makeTask({ id: 't-review', status: 'review' })]
+          reviewTasks: [makeTask({ id: 't-review', status: 'review', targetArtifactId: 'artifact-camp-v2' })]
         }),
         { calls }
       )
@@ -584,6 +584,7 @@ describe('buildNeedsYouItems: actions', () => {
     await approve.act()
     await reject.act('第 3 秒出现竞品 logo，退回重剪')
     void open.act()
+    // V1.5-02 AT43：验收通过带上列表项显示的候选版本，返工换了候选时宿主拒绝旧审批签收新产物
     expect(calls).toEqual([
       {
         fn: 'reviewTask',
@@ -592,13 +593,16 @@ describe('buildNeedsYouItems: actions', () => {
             taskId: 't-review',
             decision: 'approve',
             feedback: '画质与卖点均达标',
-            actor: 'user'
+            actor: 'user',
+            candidateArtifactId: 'artifact-camp-v2'
           }
         ]
       },
       {
         fn: 'reviewTask',
-        args: [{ taskId: 't-review', decision: 'approve', actor: 'user' }]
+        args: [
+          { taskId: 't-review', decision: 'approve', actor: 'user', candidateArtifactId: 'artifact-camp-v2' }
+        ]
       },
       {
         fn: 'reviewTask',

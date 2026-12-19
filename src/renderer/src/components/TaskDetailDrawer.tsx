@@ -38,6 +38,7 @@ import {
   type ProgressTone
 } from '@renderer/components/task-card/meta'
 import { workerFactLines } from '@renderer/components/board/board-collaboration'
+import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   running: { className: 'text-info-fg' },
@@ -74,8 +75,6 @@ export function TaskDetailDrawer() {
     executorCapabilities,
     taskRunsByTaskId,
     runningTaskIds,
-    taskCollaborationByTaskId,
-    loadTaskCollaboration,
     settingsOpen,
     setPrimaryView,
     selectBenchmark,
@@ -90,6 +89,10 @@ export function TaskDetailDrawer() {
     () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
     [tasks, selectedTaskId]
   )
+
+  // V1.5-02：开关开启且打开详情时取协作摘要（运行证据变了重读，详情里的活跃数才是当前值）
+  const summaryTasks = useMemo(() => (task ? [task] : []), [task])
+  const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, summaryTasks)
 
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [bannerFeedback, setBannerFeedback] = useState<InlineFeedback | null>(null)
@@ -168,15 +171,10 @@ export function TaskDetailDrawer() {
     void loadTaskRuns(selectedTaskId)
   }, [selectedTaskId, loadTaskRuns])
 
-  // V1.5-02：开关开启且打开详情时按需拉取协作摘要（缓存去重）
+  // V1.5-02：详情里的协作摘要取自共享缓存；何时重读见 useCollaborationSummaries
   const collaborationSummary = selectedTaskId
     ? taskCollaborationByTaskId[selectedTaskId] ?? null
     : null
-  useEffect(() => {
-    if (!boardCollaboration || !selectedTaskId) return
-    if (useAdeStore.getState().taskCollaborationByTaskId[selectedTaskId]) return
-    void loadTaskCollaboration(selectedTaskId)
-  }, [boardCollaboration, selectedTaskId, taskCollaborationByTaskId, loadTaskCollaboration])
 
   // Poll AgentRun list while execution is in progress so the card surface
   // (启动执行 / 取消执行 / 一句进度) stays current without user refresh.

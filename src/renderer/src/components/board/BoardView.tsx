@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { FolderKanban, MessageSquare } from 'lucide-react'
 import type { Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
@@ -15,6 +15,7 @@ import { BoardColumnShell } from './BoardColumnShell'
 import { StageFocusBar } from './StageFocusBar'
 import { buildStageBoardModel, type FocusCategory } from './board-stages'
 import { collaborationCardLine } from './board-collaboration'
+import { useCollaborationSummaries } from './useCollaborationSummaries'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -24,8 +25,6 @@ export function BoardView() {
   const skus = useAdeStore((s) => s.skus)
   const assets = useAdeStore((s) => s.assets)
   const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
-  const taskCollaborationByTaskId = useAdeStore((s) => s.taskCollaborationByTaskId)
-  const loadTaskCollaboration = useAdeStore((s) => s.loadTaskCollaboration)
   const setCenterView = useAdeStore((s) => s.setCenterView)
   const boardStages = useUiShellStore((s) => s.boardStages)
   const setBoardStages = useUiShellStore((s) => s.setBoardStages)
@@ -51,14 +50,8 @@ export function BoardView() {
     [tasks, filterAccountId, filterAssignee]
   )
 
-  // V1.5-02：开关开启时按需补拉协作摘要（按 taskId 缓存去重，不重复请求）；关闭时不发请求
-  useEffect(() => {
-    if (!boardCollaboration) return
-    for (const task of scopedTasks) {
-      if (taskCollaborationByTaskId[task.id]) continue
-      void loadTaskCollaboration(task.id)
-    }
-  }, [boardCollaboration, scopedTasks, taskCollaborationByTaskId, loadTaskCollaboration])
+  // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
+  const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
 
   // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
   const stageModel = useMemo(

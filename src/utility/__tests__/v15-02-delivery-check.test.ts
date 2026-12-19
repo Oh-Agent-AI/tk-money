@@ -3,7 +3,8 @@
  *
  * 只驱动宿主的两条签收入口（transitionTask 直接完成 / reviewTask 人工验收），不起真实执行器：
  * - 检查失败的候选不能直接完成（Gate A）、不能提交验收（Gate B）、不能被人工签收（Gate C）；
- * - 返工产生通过检查的新候选并重新绑定后，验收路径按当前候选重新核验并放行；
+ * - 返工换了候选后，针对旧候选的审批不能签收新候选，即使新候选已通过检查（审批绑定候选版本）；
+ * - 由人看过当前候选后验收，宿主对当前候选重新核验并放行；
  * - 验收退回记录被退回的候选版本。
  */
 import { createHash } from 'node:crypto'
@@ -46,7 +47,7 @@ function createContentProject(): CreatedProject {
 }
 
 describe('V1.5-02 AT43 检查失败不能签收，只有通过检查的版本能提交验收', () => {
-  it('检查失败后拖到完成被拒绝，返工出通过检查的新候选后才能签收', () => {
+  it('AT43：拖到完成被拒绝；返工换了候选后用旧审批签收再次被拒绝；对当前候选验收才通过', () => {
     const { projectId } = createContentProject()
     const task = store.createTask({
       projectId,
@@ -56,7 +57,7 @@ describe('V1.5-02 AT43 检查失败不能签收，只有通过检查的版本能
     })
     store.transitionTask({ taskId: task.id, toStatus: 'running' })
 
-    // 候选 v1 通过技术核验后提交验收（审批先落在 v1 上）
+    // 候选 v1 通过技术核验后提交验收：这次提交（审批）落在 v1 上
     const v1File = writeArtifactFile('camp_v1.mp4', 'camp-video-v1')
     const v1 = store.createAsset({
       projectId,
@@ -71,24 +72,20 @@ describe('V1.5-02 AT43 检查失败不能签收，只有通过检查的版本能
     store.updateTask({ taskId: task.id, targetArtifactId: v1.id, actor: 'creative' })
     store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'creative' })
 
-    // 检查随后失败（探测结论 unplayable）：未决失败不能被任何路径放行
+    // 检查随后失败（探测结论 unplayable）
     store.updateAssetVerificationStatus(v1.id, 'unplayable')
 
     // 第一次拒绝：检查失败后拖到完成（直接完成路径）
     expect(() =>
       store.transitionTask({ taskId: task.id, toStatus: 'done', actor: 'user' })
     ).toThrow(/检查未通过/)
-    // 第二次拒绝：用旧审批（仍停留在 v1 的验收状态）签收失败候选（人工验收路径）
+    // 检查失败的候选也不能被人工签收，哪怕审批针对的就是它
     expect(() =>
-      store.reviewTask({ taskId: task.id, decision: 'approve', feedback: '直接签收' })
+      store.reviewTask({ taskId: task.id, decision: 'approve', candidateArtifactId: v1.id })
     ).toThrow(/检查未通过/)
-    expect(task.status === 'review' || store.getTask(task.id)!.status === 'review').toBe(true)
+    expect(store.getTask(task.id)!.status).toBe('review')
 
-    const blockedLogs = store.listAuditLogs(projectId, 50, task.id)
-    expect(blockedLogs.some((log) => log.action === 'task.transition_blocked')).toBe(true)
-    expect(blockedLogs.some((log) => log.action === 'task.review_blocked')).toBe(true)
-
-    // 返工产出 v2 并通过检查，重新绑定当前候选后验收路径按新候选重新核验放行
+    // 返工产出 v2 并通过检查，当前候选换成 v2
     const v2File = writeArtifactFile('camp_v2.mp4', 'camp-video-v2')
     const v2 = store.createAsset({
       projectId,
@@ -101,13 +98,88 @@ describe('V1.5-02 AT43 检查失败不能签收，只有通过检查的版本能
       durationMs: 16_000
     })
     store.updateTask({ taskId: task.id, targetArtifactId: v2.id, actor: 'creative' })
+
+    // 第二次拒绝：用旧审批（针对 v1）签收。v2 已通过检查，拦住它的只可能是审批与候选的绑定
+    expect(() =>
+      store.reviewTask({
+        taskId: task.id,
+        decision: 'approve',
+        candidateArtifactId: v1.id,
+        feedback: '直接签收'
+      })
+    ).toThrow(/候选版本已变化.*旧审批不能签收/)
+    expect(store.getTask(task.id)!.status).toBe('review')
+    expect(store.getTask(task.id)!.targetArtifactId).toBe(v2.id)
+
+    const logs = store.listAuditLogs(projectId, 50, task.id)
+    expect(logs.some((log) => log.action === 'task.transition_blocked')).toBe(true)
+    const blocked = logs.filter((log) => log.action === 'task.review_blocked')
+    expect(blocked.some((log) => /检查未通过/.test(String(log.reason ?? '')))).toBe(true)
+    const stale = blocked.find((log) => /候选版本已变化/.test(String(log.reason ?? '')))
+    expect(stale).toBeTruthy()
+    // 两个候选都留在审计里：审批针对的 v1 与任务当前的 v2
+    expect(JSON.parse(String(stale?.afterJson ?? '{}'))).toMatchObject({
+      approvedCandidateArtifactId: v1.id,
+      currentCandidateArtifactId: v2.id
+    })
+
+    // 正确版本通过检查、由人看过当前候选后验收：通过
     const done = store.reviewTask({
       taskId: task.id,
       decision: 'approve',
+      candidateArtifactId: v2.id,
       feedback: '返工版本画面与节奏达标'
     })
     expect(done.status).toBe('done')
     expect(done.targetArtifactId).toBe(v2.id)
+  })
+
+  it('签收请求不带候选时沿用原有核验，带了就必须是当前候选', () => {
+    const { projectId } = createContentProject()
+    const task = store.createTask({
+      projectId,
+      taskType: 'content',
+      title: '候选绑定边界',
+      agentRole: 'creative'
+    })
+    store.transitionTask({ taskId: task.id, toStatus: 'running' })
+    const v1File = writeArtifactFile('bind_v1.mp4', 'bind-video-v1')
+    const v1 = store.createAsset({
+      projectId,
+      taskId: task.id,
+      versionNo: store.getNextAssetVersion(task.id),
+      kind: 'generated_video',
+      filePath: v1File,
+      sha256: sha256Of(v1File),
+      verificationStatus: 'verified',
+      durationMs: 15_000
+    })
+    store.updateTask({ taskId: task.id, targetArtifactId: v1.id, actor: 'creative' })
+    store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'creative' })
+
+    // 审批时任务没有绑定候选（null），而任务此刻已绑定：同样是旧审批，拒绝
+    expect(() =>
+      store.reviewTask({ taskId: task.id, decision: 'approve', candidateArtifactId: null })
+    ).toThrow(/候选版本已变化/)
+    expect(store.getTask(task.id)!.status).toBe('review')
+
+    // 不带候选的请求（程序化调用、旧客户端）沿用原有核验：对当前候选完整核验后通过
+    const done = store.reviewTask({ taskId: task.id, decision: 'approve' })
+    expect(done.status).toBe('done')
+    expect(done.targetArtifactId).toBe(v1.id)
+
+    // 任务和审批都没有候选（null 对 null）：不做绑定核对
+    const bare = store.createTask({
+      projectId,
+      taskType: 'general',
+      title: '没有产物绑定的任务',
+      agentRole: 'coordinator'
+    })
+    store.transitionTask({ taskId: bare.id, toStatus: 'running' })
+    store.transitionTask({ taskId: bare.id, toStatus: 'review' })
+    expect(
+      store.reviewTask({ taskId: bare.id, decision: 'approve', candidateArtifactId: null }).status
+    ).toBe('done')
   })
 
   it('检查失败的候选不能提交验收，通过检查的版本才能提交', () => {

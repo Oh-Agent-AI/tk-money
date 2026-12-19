@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentRun, Task } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
-import { collaborationCardLine, latestObservedRun } from './board-collaboration'
+import {
+  COLLABORATION_SUMMARY_REFRESH_MS,
+  CollaborationSummaryTracker,
+  collaborationCardLine,
+  collaborationEvidence,
+  hasActiveRun,
+  latestObservedRun
+} from './board-collaboration'
 
 let seq = 0
 
@@ -153,5 +160,74 @@ describe('latestObservedRun', () => {
       makeRun({ id: 'run-a', startedAt: '2026-12-19T02:00:00.000Z' })
     ]
     expect(latestObservedRun(sameTime)?.id).toBe('run-b')
+  })
+})
+
+describe('协作摘要何时重读（AT44：活跃数按实际证据更新）', () => {
+  const T0 = Date.parse('2026-12-19T03:00:00.000Z')
+  const fresh = makeSummary({ readAt: new Date(T0).toISOString() })
+
+  it('运行证据签名：事实不变则不变，任务状态、候选、执行标记或运行状态任一变化则不同', () => {
+    const task = makeTask({ id: 'task-ev', status: 'running' })
+    const runs = [makeRun({ id: 'run-1', status: 'running' })]
+    const base = collaborationEvidence(task, runs, true)
+    expect(collaborationEvidence({ ...task }, [makeRun({ id: 'run-1', status: 'running' })], true)).toBe(base)
+    expect(collaborationEvidence({ ...task, status: 'review' }, runs, true)).not.toBe(base)
+    expect(collaborationEvidence({ ...task, targetArtifactId: 'artifact-v2' }, runs, true)).not.toBe(base)
+    expect(collaborationEvidence(task, runs, false)).not.toBe(base)
+    // Worker 的运行从 running 变成 failed（转人工等待）：证据变了
+    expect(collaborationEvidence(task, [makeRun({ id: 'run-1', status: 'failed' })], true)).not.toBe(base)
+    // 运行清单多出一个运行也算证据变化
+    expect(
+      collaborationEvidence(
+        task,
+        [makeRun({ id: 'run-1', status: 'running' }), makeRun({ id: 'run-2', status: 'running' })],
+        true
+      )
+    ).not.toBe(base)
+  })
+
+  it('AT44：Worker 运行结束后证据变化，摘要重读，活跃数才会回落；空闲后证据不变则零请求', () => {
+    const tracker = new CollaborationSummaryTracker()
+    const task = makeTask({ id: 'task-at44', status: 'running' })
+    const working = collaborationEvidence(task, [makeRun({ id: 'run-w1', status: 'running' })], true)
+    // 没有缓存：读
+    expect(tracker.due(task.id, working, undefined, true, T0)).toBe(true)
+    tracker.markLoaded(task.id, working)
+    // 证据没变且缓存还新：不读
+    expect(tracker.due(task.id, working, fresh, true, T0 + 1_000)).toBe(false)
+
+    // Worker 运行结束、任务不再执行：证据变了，重读
+    const idle = collaborationEvidence(task, [makeRun({ id: 'run-w1', status: 'failed' })], false)
+    expect(tracker.due(task.id, idle, fresh, false, T0 + 1_000)).toBe(true)
+    tracker.markLoaded(task.id, idle)
+    // 空闲后证据不变：即使缓存很旧也不重读
+    expect(tracker.due(task.id, idle, fresh, false, T0 + 3_600_000)).toBe(false)
+  })
+
+  it('任务在跑时缓存过了刷新间隔就重读，活跃数不会停在第一次读取的值', () => {
+    const tracker = new CollaborationSummaryTracker()
+    tracker.markLoaded('task-live', 'same-evidence')
+    expect(tracker.due('task-live', 'same-evidence', fresh, true, T0 + COLLABORATION_SUMMARY_REFRESH_MS - 1)).toBe(false)
+    expect(tracker.due('task-live', 'same-evidence', fresh, true, T0 + COLLABORATION_SUMMARY_REFRESH_MS + 1)).toBe(true)
+    // 读取时间无法解析：按需要重读处理
+    expect(tracker.due('task-live', 'same-evidence', makeSummary({ readAt: 'not-a-date' }), true, T0)).toBe(true)
+  })
+
+  it('读取失败不会留下证据记录，下次仍会重读；缓存被清空后也重读', () => {
+    const tracker = new CollaborationSummaryTracker()
+    // 缓存里有值但本记录没有读取成功的证据（上次读取失败或缓存来自别处）：仍然要读
+    expect(tracker.due('task-x', 'e1', fresh, false, T0)).toBe(true)
+    tracker.markLoaded('task-x', 'e1')
+    expect(tracker.due('task-x', 'e1', fresh, false, T0)).toBe(false)
+    expect(tracker.due('task-x', 'e1', undefined, false, T0)).toBe(true)
+  })
+
+  it('有运行证据：任务自身在执行，或运行清单里有 running（含 Worker scope 的运行）', () => {
+    expect(hasActiveRun(undefined, undefined)).toBe(false)
+    expect(hasActiveRun([], false)).toBe(false)
+    expect(hasActiveRun(undefined, true)).toBe(true)
+    expect(hasActiveRun([makeRun({ status: 'succeeded' })], false)).toBe(false)
+    expect(hasActiveRun([makeRun({ status: 'running' })], false)).toBe(true)
   })
 })

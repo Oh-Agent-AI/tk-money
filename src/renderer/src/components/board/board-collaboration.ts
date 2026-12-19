@@ -85,3 +85,57 @@ export function workerFactLines(summary: TaskCollaborationSummaryView): WorkerFa
     messageCount: worker.messageCount
   }))
 }
+
+/** 有运行证据：任务自身在执行，或其运行清单里有 running 的运行（含 Worker scope 的 run） */
+export function hasActiveRun(runs: AgentRun[] | undefined, running: boolean | undefined): boolean {
+  return running === true || (runs ?? []).some((run) => run.status === 'running')
+}
+
+/**
+ * 运行证据签名：任务状态、更新时间、当前候选、是否在执行、各运行的状态。
+ * 协作摘要（活跃数、等待原因、各自产物）只随这些事实变化，变了就该重新读取。
+ */
+export function collaborationEvidence(
+  task: Pick<Task, 'status' | 'updatedAt' | 'targetArtifactId'>,
+  runs: AgentRun[] | undefined,
+  running: boolean | undefined
+): string {
+  return JSON.stringify([
+    task.status,
+    task.updatedAt,
+    task.targetArtifactId,
+    running === true,
+    (runs ?? []).map((run) => [run.id, run.status])
+  ])
+}
+
+/** 任务在跑时协作摘要的最短重读间隔：界面上的活跃数不会停在第一次读取的值 */
+export const COLLABORATION_SUMMARY_REFRESH_MS = 10_000
+
+/**
+ * 协作摘要的读取节流（AT44：活跃数按实际证据更新）。记住每个任务上次成功读取时的运行证据：
+ * - 没有缓存，或证据与上次读取时不同：读取——运行开始/结束、任务状态或候选变化后摘要跟着走；
+ * - 有运行在跑：缓存超过刷新间隔就重读；
+ * - 没有在跑且证据没变：不重读，空闲任务零请求。
+ */
+export class CollaborationSummaryTracker {
+  private readonly loadedEvidence = new Map<string, string>()
+
+  due(
+    taskId: string,
+    evidence: string,
+    cached: TaskCollaborationSummaryView | undefined,
+    active: boolean,
+    now: number
+  ): boolean {
+    if (!cached) return true
+    if (this.loadedEvidence.get(taskId) !== evidence) return true
+    if (!active) return false
+    const readAt = Date.parse(cached.readAt)
+    return Number.isNaN(readAt) || now - readAt > COLLABORATION_SUMMARY_REFRESH_MS
+  }
+
+  markLoaded(taskId: string, evidence: string): void {
+    this.loadedEvidence.set(taskId, evidence)
+  }
+}

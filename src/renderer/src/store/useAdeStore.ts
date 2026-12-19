@@ -38,6 +38,7 @@ import type {
   UpdateTaskInput,
   WorkbenchSummary
 } from '@shared/contracts'
+import { REVIEW_CANDIDATE_CHANGED_PREFIX } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
 
 // 中栏视图：对话（默认）、看板 或 待你处理
@@ -157,8 +158,14 @@ interface AdeState {
     runId: string
   ) => Promise<{ runId: string; log: string; logPath: string | null }>
   loadTaskRuns: (taskId: string) => Promise<AgentRun[]>
-  /** V1.5-02：拉取任务协作摘要并写缓存；失败返回 null 不打断看板渲染 */
-  loadTaskCollaboration: (taskId: string) => Promise<TaskCollaborationSummaryView | null>
+  /**
+   * V1.5-02：拉取任务协作摘要并写缓存；失败返回 null 不打断看板渲染。
+   * onLoaded 在写缓存之前调用，调用方据此记下这次读取对应的运行证据。
+   */
+  loadTaskCollaboration: (
+    taskId: string,
+    onLoaded?: (summary: TaskCollaborationSummaryView) => void
+  ) => Promise<TaskCollaborationSummaryView | null>
 
   // Runtime detection & binding actions
   /**
@@ -210,6 +217,9 @@ let bindingLoadSeq = 0
 // 在途的本机 CLI 探测计数：启动时的后台预热与手动「重新探测」共用，
 // 任一方在途都保持 detectingRuntimes 为 true，避免先完成的一方把标记提前翻回 false
 let runtimeDetectInFlight = 0
+
+// 在途的协作摘要请求：同一任务只发一次，多个看板/详情同时需要时共用同一个响应
+const collaborationInFlight = new Map<string, Promise<TaskCollaborationSummaryView | null>>()
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -768,7 +778,14 @@ export const useAdeStore = create<AdeState>((set, get) => {
         await syncProjectOperationalData(updated.projectId)
         return updated
       } catch (err) {
-        set({ error: extractErrorMessage(err) })
+        const message = extractErrorMessage(err)
+        set({ error: message })
+        // V1.5-02 AT43：签收因候选版本变化被拒时，卡片上显示的是旧候选——
+        // 刷新数据让用户看到当前版本，操作说明（error）保留
+        if (message.includes(REVIEW_CANDIDATE_CHANGED_PREFIX)) {
+          const origin = get().tasks.find((t) => t.id === input.taskId)
+          if (origin) await syncProjectOperationalData(origin.projectId)
+        }
         return null
       }
     },
@@ -901,16 +918,25 @@ export const useAdeStore = create<AdeState>((set, get) => {
     },
 
     // V1.5-02：协作摘要按需拉取并缓存；失败静默返回 null（看板卡片显示未确认即可，不弹全局错误）
-    loadTaskCollaboration: async (taskId: string) => {
-      try {
-        const summary = await window.ade.tasks.collaborationSummary(taskId)
-        set((s) => ({
-          taskCollaborationByTaskId: { ...s.taskCollaborationByTaskId, [taskId]: summary }
-        }))
-        return summary
-      } catch {
-        return null
-      }
+    loadTaskCollaboration: async (taskId, onLoaded) => {
+      const inFlight = collaborationInFlight.get(taskId)
+      if (inFlight) return inFlight
+      const request = (async () => {
+        try {
+          const summary = await window.ade.tasks.collaborationSummary(taskId)
+          onLoaded?.(summary)
+          set((s) => ({
+            taskCollaborationByTaskId: { ...s.taskCollaborationByTaskId, [taskId]: summary }
+          }))
+          return summary
+        } catch {
+          return null
+        } finally {
+          collaborationInFlight.delete(taskId)
+        }
+      })()
+      collaborationInFlight.set(taskId, request)
+      return request
     },
 
     detectRuntimes: async (options) => {

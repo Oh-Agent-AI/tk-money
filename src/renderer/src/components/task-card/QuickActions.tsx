@@ -167,7 +167,9 @@ export function QuickActions({
         taskId: task.id,
         decision,
         feedback: trimmed || undefined,
-        actor: 'user'
+        actor: 'user',
+        // V1.5-02 AT43：审批绑定候选版本——带上卡片上显示的候选，返工换了候选时宿主拒绝旧审批签收新产物
+        ...(decision === 'approve' ? { candidateArtifactId: task.targetArtifactId } : {})
       })
       const storeErr = useAdeStore.getState().error
       if (res === null || storeErr) {

@@ -633,7 +633,19 @@ export interface ReviewTaskInput {
   decision: 'approve' | 'reject'
   feedback?: string
   actor?: string
+  /**
+   * V1.5-02 AT43：审批人所审阅的候选版本，取卡片或详情上显示的任务 targetArtifactId；
+   * null 表示审批时任务没有绑定候选。验收通过时宿主核对它仍是当前候选——返工换了
+   * 候选，旧审批不能签收新产物。省略表示调用方没有可绑定的候选，沿用原有核验。
+   */
+  candidateArtifactId?: string | null
 }
+
+/**
+ * V1.5-02 AT43：宿主因「审批针对的候选已不是当前候选」拒绝验收时的原因前缀。
+ * 渲染层据此识别这类冲突：刷新数据让卡片显示当前候选，同时保留操作说明。
+ */
+export const REVIEW_CANDIDATE_CHANGED_PREFIX = '候选版本已变化：'
 
 export interface Sprint {
   id: string
