@@ -4,8 +4,9 @@
  * 工具全部经 workflow-host 的登记处操作本项目唯一的协调器；装配用 05A 的端到端写法：
  * 真实委派端口 + 真实 AgentSessionService + 假驱动。核对四件事：
  * - 输出如实：库里的投影写明「未知」，取消中写明「尚未停止」，停在审批列出等谁决定；
- * - 转达不代决：决定要带动作、候选摘要与决定人说明；stale_candidate / no_pending_review /
- *   run_cancelled 原样返回；duplicate 如实说已经应用过；审计落库；
+ * - 转达不代决（05D D4 复审修正 D4-01）：决定只转达确认卡上人的裁决——没有人工确认、人还没裁决、
+ *   卡对不上、绑的是旧候选都不推进；stale_candidate / no_pending_review / run_cancelled 原样返回；
+ *   duplicate 如实说已经应用过；审计落库；
  * - 越权拒绝：别的项目的 runId / requestId 一律「不存在于当前项目」，不泄露状态；
  * - 错误不吞掉：协调器的拒绝（含「不在本实例内存里」）原样映射成工具的失败输出。
  */
@@ -15,7 +16,13 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
-import type { RuntimeBinding } from '../../shared/contracts'
+import type { Approval, RuntimeBinding } from '../../shared/contracts'
+import { createApproval, resolveApproval } from '../db/approvals'
+import {
+  ensureWorkflowDecisionApproval,
+  resolveApprovalRequest,
+  WORKFLOW_DECISION_APPROVAL_KIND
+} from '../bot/workflow-decision-approval'
 import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
@@ -335,7 +342,7 @@ describe('Workflow 管家工具的定义与参数校验', () => {
     expect(decision.description).toContain('不代替人做决定')
   })
 
-  it('参数逐个校验：status 二选一、cancel 要 runId、decision 五个参数、retry 两个参数、多余键拒绝', () => {
+  it('参数逐个校验：status 二选一、cancel 要 runId、decision 三个参数且不接受模型给的动作 / 摘要 / 声明、retry 两个参数、多余键拒绝', () => {
     const both = validateAdeBotWorkflowToolArgs('ade_workflow_status', { runId: 'r', requestId: 'q' })
     expect(both.ok).toBe(false)
     if (!both.ok) expect(both.problems[0]!.message).toContain('二选一')
@@ -348,14 +355,20 @@ describe('Workflow 管家工具的定义与参数校验', () => {
     expect(blankRunId.ok).toBe(false)
     if (!blankRunId.ok) expect(blankRunId.problems[0]!.message).toContain('runId')
 
-    const missingNote = validateAdeBotWorkflowToolArgs('ade_workflow_decision', {
-      runId: 'r',
-      itemId: 'i',
-      action: 'approve',
-      digest: 'd'
-    })
-    expect(missingNote.ok).toBe(false)
-    if (!missingNote.ok) expect(missingNote.problems.some((p) => p.path === 'note')).toBe(true)
+    const missingCard = validateAdeBotWorkflowToolArgs('ade_workflow_decision', { runId: 'r', itemId: 'i' })
+    expect(missingCard.ok).toBe(false)
+    if (!missingCard.ok) expect(missingCard.problems.some((p) => p.path === 'approvalId')).toBe(true)
+
+    // 05D D4 复审修正 D4-01：模型自己给的 action / digest / note /「已确认」都不是授权——多余的键一律拒绝
+    for (const extra of [{ action: 'approve' }, { digest: 'd' }, { note: 'CEO 批准' }, { confirmed: true }]) {
+      const selfApproved = validateAdeBotWorkflowToolArgs('ade_workflow_decision', {
+        runId: 'r',
+        itemId: 'i',
+        approvalId: 'a',
+        ...extra
+      })
+      expect(selfApproved.ok, JSON.stringify(extra)).toBe(false)
+    }
 
     const extra = validateAdeBotWorkflowToolArgs('ade_workflow_retry', { runId: 'r', itemId: 'i', more: 1 })
     expect(extra.ok).toBe(false)
@@ -368,6 +381,10 @@ describe('Workflow 管家工具的定义与参数校验', () => {
     expect(validateAdeBotWorkflowToolArgs('ade_workflow_status', { requestId: 'q' })).toEqual({
       ok: true,
       args: { requestId: 'q' }
+    })
+    expect(validateAdeBotWorkflowToolArgs('ade_workflow_decision', { runId: 'r', itemId: 'i', approvalId: 'a' })).toEqual({
+      ok: true,
+      args: { runId: 'r', itemId: 'i', approvalId: 'a' }
     })
   })
 })
@@ -512,9 +529,7 @@ describe('取消工具的如实回带与审计', () => {
       const decisionOut = await fx.handlers.workflowDecision(fx.otherProjectId, {
         runId: assoc.runId,
         itemId: 'only',
-        action: 'approve',
-        digest: 'whatever',
-        note: '隔壁的决定'
+        approvalId: 'whatever'
       })
       const retryOut = await fx.handlers.workflowRetry(fx.otherProjectId, { runId: assoc.runId, itemId: 'only' })
       for (const [name, outcome] of [
@@ -552,55 +567,101 @@ describe('取消工具的如实回带与审计', () => {
   })
 })
 
-describe('决定工具：转达不代决', () => {
-  it('过期候选拒绝、正确候选接受、重复决定如实说已经应用过；被拒时也不派工；全程写审计', async () => {
+type DecisionOut = Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>
+
+/** 这次停靠的待审信息（协调器内存里的，带停靠点标识）。 */
+function pendingReviewOf(fx: Fixture, runId: string, itemId = 'only') {
+  const pending = fx.host.coordinator.status(runId).items.find((item) => item.itemId === itemId)?.pendingReview
+  if (!pending) throw new Error('条目没有停在审批')
+  return pending
+}
+
+/** 状态回写给停靠补的那张确认卡（直接调同一个函数）。 */
+function confirmCardOf(fx: Fixture, runId: string): Approval {
+  return ensureWorkflowDecisionApproval(fx.store, {
+    projectId: fx.projectId,
+    task: fx.store.getTask(fx.taskId)!,
+    run: fx.store.getWorkflowRun(runId)!,
+    itemId: 'only',
+    pending: pendingReviewOf(fx, runId)
+  })
+}
+
+/** 直接造一张卡（伪造 / 旧候选用）：负载按给定内容写，不经停靠。 */
+function craftedCard(
+  fx: Fixture,
+  payload: Record<string, unknown>,
+  status: 'pending' | 'approved' = 'pending'
+): Approval {
+  const card = createApproval(fx.store, {
+    projectId: fx.projectId,
+    taskId: fx.taskId,
+    kind: WORKFLOW_DECISION_APPROVAL_KIND,
+    title: '测试：手工构造的确认卡',
+    payloadJson: JSON.stringify(payload)
+  })
+  return status === 'pending' ? card : resolveApproval(fx.store, card.id, 'approved', '测试：人已批准')
+}
+
+describe('决定工具：只转达人已经做出的决定（05D D4 复审修正 D4-01）', () => {
+  it('没有人工确认不推进；人还没裁决不推进；旧候选拒绝；合法人工确认接受；重复转达如实说已经应用过；全程写审计', async () => {
     const fx = setup()
     try {
       const assoc = startViaHost(fx, pausingKit(), 'tools-decision-flow')
       await waitFor(() => fx.host.coordinator.status(assoc.runId).batchStatus === 'paused')
       expect(fx.drivers).toHaveLength(1)
-      const statusOut = (await fx.handlers.workflowStatus(fx.projectId, { runId: assoc.runId })) as Extract<
+      const relay = (approvalId: string) =>
+        fx.handlers.workflowDecision(fx.projectId, { runId: assoc.runId, itemId: 'only', approvalId })
+
+      // 没有任何人工确认：确认卡一张都没有——转达被拒，不派工
+      expect(fx.store.listApprovals(fx.projectId)).toHaveLength(0)
+      const unconfirmed = await relay('appr-not-exist')
+      expect(unconfirmed).toMatchObject({ status: 'error', reason: 'human_confirmation_unverified' })
+      expect(fx.drivers).toHaveLength(1)
+
+      // 状态回写补了确认卡，人还没裁决：不推进；同一次停靠只补一张
+      const card = confirmCardOf(fx, assoc.runId)
+      expect(card.status).toBe('pending')
+      expect(confirmCardOf(fx, assoc.runId).id).toBe(card.id)
+      const pendingOut = await relay(card.id)
+      expect(pendingOut).toMatchObject({ status: 'error', reason: 'human_confirmation_pending' })
+      expect(fx.drivers).toHaveLength(1)
+      // 状态查询如实给出确认卡与「等人裁决」
+      const withCard = (await fx.handlers.workflowStatus(fx.projectId, { runId: assoc.runId })) as Extract<
         Awaited<ReturnType<AdeBotToolHandlers['workflowStatus']>>,
         { status: 'found' }
       >
-      const digest = statusOut.waitingOn[0]!.pendingReview!.candidateDigest
+      expect(withCard.waitingOn[0]!.pendingReview).toMatchObject({ approvalId: card.id, approvalStatus: 'pending' })
+      expect(withCard.summary).toContain('等人裁决')
 
-      // 决定必须带动作、候选摘要与决定人说明：schema 已核对；这里核对候选摘要不对时原样拒绝
-      const stale = (await fx.handlers.workflowDecision(fx.projectId, {
-        runId: assoc.runId,
-        itemId: 'only',
-        action: 'approve',
-        digest: 'stale-digest',
-        note: 'CEO 看的是旧候选'
-      })) as Extract<Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>, { status: 'rejected' }>
-      expect(stale.status).toBe('rejected')
-      expect(stale.reason).toBe('stale_candidate')
-      expect(stale.summary).toContain('stale_candidate')
-      // 提交被拒也不派工
+      // 旧候选：另一张卡绑的是别的候选摘要（人看的是旧候选）——即使「已批准」也不重放
+      const real = JSON.parse(card.payloadJson) as Record<string, unknown>
+      const stale = craftedCard(
+        fx,
+        { ...real, candidateDigest: 'stale-digest-of-old-candidate', decidedAction: 'approve' },
+        'approved'
+      )
+      const staleOut = await relay(stale.id)
+      expect(staleOut).toMatchObject({ status: 'error', reason: 'stale_candidate' })
+      expect((staleOut as { summary?: string }).summary).toContain('旧候选')
       expect(fx.drivers).toHaveLength(1)
 
-      // 正确候选：决定被接受，第二步开始派工
-      const accepted = (await fx.handlers.workflowDecision(fx.projectId, {
-        runId: assoc.runId,
-        itemId: 'only',
-        action: 'approve',
-        digest,
-        note: 'CEO 批准当前候选'
-      })) as Extract<Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>, { status: 'accepted' }>
-      expect(accepted.status).toBe('accepted')
-      expect(accepted.batchStatus).toBe('running')
+      // 合法人工确认：人在卡上批准 → 宿主记录（状态、动作、人的审计）并立刻应用，第二步派工
+      const resolved = await resolveApprovalRequest(
+        { store: fx.store, workflowHandlers: fx.handlers },
+        { approvalId: card.id, status: 'approved', note: 'CEO 批准当前候选' }
+      )
+      expect(resolved.status).toBe('approved')
+      expect(JSON.parse(resolved.payloadJson)).toMatchObject({ decidedAction: 'approve', relay: { status: 'accepted' } })
       await waitFor(() => fx.drivers.length === 2)
 
-      // 同一候选的同一决定再提交一次：如实说已经应用过
-      const duplicate = (await fx.handlers.workflowDecision(fx.projectId, {
-        runId: assoc.runId,
-        itemId: 'only',
-        action: 'approve',
-        digest,
-        note: '重复提交的同一决定'
-      })) as Extract<Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>, { status: 'duplicate' }>
+      // 重复转达同一张卡：如实说已经应用过，第二步没有第二次派工
+      const secondStepCalls = fx.drivers[1]!.promptCalls.length
+      const duplicate = (await relay(card.id)) as Extract<DecisionOut, { status: 'duplicate' }>
       expect(duplicate.status).toBe('duplicate')
+      expect(duplicate.approvalId).toBe(card.id)
       expect(duplicate.summary).toContain('已经应用过')
+      expect(fx.drivers[1]!.promptCalls.length).toBe(secondStepCalls)
 
       await fx.host.coordinator.waitUntilQuiescent(assoc.runId)
       const final = (await fx.handlers.workflowStatus(fx.projectId, { runId: assoc.runId })) as Extract<
@@ -609,45 +670,69 @@ describe('决定工具：转达不代决', () => {
       >
       expect(final.batchStatus).toBe('succeeded')
 
-      // 审计：拒绝记 blocked，接受与重复记 allowed，决定人说明落在理由里
+      // 审计：三次没有推进的转达记 blocked，接受与重复记 allowed；每条都带运行，转达的带确认卡
+      // 审计列表新→旧：最新的是重复转达，最旧的是没有确认卡的那一次
       const decisionAudits = auditsOf(fx, 'workflow_decision')
-      expect(decisionAudits).toHaveLength(3)
-      expect(decisionAudits.filter((log) => log.decision === 'blocked')).toHaveLength(1)
-      expect(decisionAudits.some((log) => log.reason?.includes('CEO 批准当前候选'))).toBe(true)
+      expect(decisionAudits.map((log) => log.decision)).toEqual(['allowed', 'allowed', 'blocked', 'blocked', 'blocked'])
       expect(decisionAudits.every((log) => log.metadataJson.includes(assoc.runId))).toBe(true)
+      const acceptedAudit = decisionAudits[1]!
+      expect(acceptedAudit.metadataJson).toContain(card.id)
+      expect(acceptedAudit.metadataJson).toContain('workflow_decision_approval')
+      expect(acceptedAudit.reason).toContain('approved / approve')
+      // 人的裁决有记录：actor 是 user 的 approval.approved，带确认卡标识——这是唯一的授权来源
+      const humanDecision = fx.store
+        .listAuditLogs(fx.projectId, 300)
+        .find((log) => log.eventType === 'approval_approved' && log.metadataJson.includes(card.id))
+      expect(humanDecision?.actor).toBe('user')
     } finally {
       fx.dispose()
     }
   })
 
-  it('没有待审停靠点时原样返回 no_pending_review；运行已取消时原样返回 run_cancelled', async () => {
+  it('确认卡合法也绕不过协调器：没有待审停靠点原样返回 no_pending_review，运行已取消原样返回 run_cancelled', async () => {
     const fx = setup()
     try {
+      // 已完成的运行：给它的条目造一张「人已批准」的卡，转达 → 协调器按没有待审停靠点拒绝
       const assoc = startViaHost(fx, delegationKit(), 'tools-decision-none')
       await fx.host.coordinator.waitUntilQuiescent(assoc.runId)
-      const none = (await fx.handlers.workflowDecision(fx.projectId, {
+      const noneCard = craftedCard(
+        fx,
+        {
+          v: 1,
+          runId: assoc.runId,
+          itemId: 'only',
+          stepId: 'gate',
+          interruptId: 'int-none',
+          revision: 1,
+          candidateDigest: 'digest-none',
+          actions: ['approve', 'reject'],
+          decidedAction: 'approve'
+        },
+        'approved'
+      )
+      const none = await fx.handlers.workflowDecision(fx.projectId, {
         runId: assoc.runId,
         itemId: 'only',
-        action: 'approve',
-        digest: 'whatever',
-        note: '没有待审停靠点也要试一次'
-      })) as Extract<Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>, { status: 'rejected' }>
-      expect(none.status).toBe('rejected')
-      expect(none.reason).toBe('no_pending_review')
+        approvalId: noneCard.id
+      })
+      expect(none).toMatchObject({ status: 'rejected', reason: 'no_pending_review' })
 
-      // 已取消的运行不再接受决定：协调器的拒绝原样返回
-      const cancelled = startViaHost(fx, delegationKit(), 'tools-decision-cancelled')
-      fx.host.coordinator.cancelRun(cancelled.runId)
-      await fx.host.coordinator.waitUntilQuiescent(cancelled.runId)
-      const rejected = (await fx.handlers.workflowDecision(fx.projectId, {
-        runId: cancelled.runId,
+      // 停靠后人在卡上批准但还没有应用（没有执行器），运行随后被取消：转达 → run_cancelled
+      const parked = startViaHost(fx, pausingKit(), 'tools-decision-cancelled')
+      await waitFor(() => fx.host.coordinator.status(parked.runId).batchStatus === 'paused')
+      const card = confirmCardOf(fx, parked.runId)
+      await resolveApprovalRequest(
+        { store: fx.store, workflowHandlers: null },
+        { approvalId: card.id, status: 'approved' }
+      )
+      fx.host.coordinator.cancelRun(parked.runId)
+      await fx.host.coordinator.waitUntilQuiescent(parked.runId)
+      const rejected = await fx.handlers.workflowDecision(fx.projectId, {
+        runId: parked.runId,
         itemId: 'only',
-        action: 'approve',
-        digest: 'whatever',
-        note: '取消后的决定'
-      })) as Extract<Awaited<ReturnType<AdeBotToolHandlers['workflowDecision']>>, { status: 'rejected' }>
-      expect(rejected.status).toBe('rejected')
-      expect(rejected.reason).toBe('run_cancelled')
+        approvalId: card.id
+      })
+      expect(rejected).toMatchObject({ status: 'rejected', reason: 'run_cancelled' })
     } finally {
       fx.dispose()
     }
@@ -733,13 +818,29 @@ describe('重试工具与错误映射', () => {
       expect(statusOut.batchStatus).toBe('paused')
       expect(statusOut.items[0]!.state).toBe('waiting_review')
 
-      // 决定与重试：协调器明确拒绝，工具原样透出不吞掉
+      // 决定：没有合法的确认卡就不推进（别的实例的停靠，这里的回写补不了卡）
+      const unconfirmed = await fx.handlers.workflowDecision(fx.projectId, {
+        runId: assoc.runId,
+        itemId: 'only',
+        approvalId: 'appr-none'
+      })
+      expect(unconfirmed).toMatchObject({ status: 'error', reason: 'human_confirmation_unverified' })
+      // 即使有一张「人已批准」的卡：协调器明确拒绝（不在本实例内存里），工具原样透出不吞掉
+      const card = craftedCard(fx, {
+        v: 1,
+        runId: assoc.runId,
+        itemId: 'only',
+        stepId: 'gate',
+        interruptId: 'int-foreign',
+        revision: 1,
+        candidateDigest: 'digest-foreign',
+        actions: ['approve'],
+        decidedAction: 'approve'
+      }, 'approved')
       const decisionOut = await fx.handlers.workflowDecision(fx.projectId, {
         runId: assoc.runId,
         itemId: 'only',
-        action: 'approve',
-        digest: 'whatever',
-        note: '别的实例推进的运行'
+        approvalId: card.id
       })
       expect(decisionOut.status).toBe('error')
       if (decisionOut.status === 'error') expect(decisionOut.reason).toContain('不在本实例内存里')
@@ -764,9 +865,7 @@ describe('重试工具与错误映射', () => {
       const decisionOut = await handlers.workflowDecision(project.id, {
         runId: 'nope',
         itemId: 'i',
-        action: 'a',
-        digest: 'd',
-        note: 'n'
+        approvalId: 'a'
       })
       const retryOut = await handlers.workflowRetry(project.id, { runId: 'nope', itemId: 'i' })
       for (const outcome of [statusOut, cancelOut, decisionOut, retryOut]) {

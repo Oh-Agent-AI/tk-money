@@ -63,6 +63,44 @@ export function createApproval(store: AdeStore, input: CreateApprovalInput): App
   return getApproval(store, id)!
 }
 
+/** 宿主往审批卡的负载里补写键值（与已有负载合并）：工作流审批记下人选的动作与转达结果。 */
+export function mergeApprovalPayload(
+  store: AdeStore,
+  approvalId: string,
+  patch: Record<string, unknown>
+): Approval | null {
+  const existing = getApproval(store, approvalId)
+  if (!existing) return null
+  let payload: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(existing.payloadJson) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>
+    }
+  } catch {
+    // 负载不是对象时按空负载处理：补写的键照常写入
+  }
+  store.db
+    .prepare('UPDATE approvals SET payload_json = ? WHERE id = ?')
+    .run(JSON.stringify({ ...payload, ...patch }), approvalId)
+  return getApproval(store, approvalId)
+}
+
+/**
+ * 宿主让一张还在等人的审批卡失效（绑定内容或运行状态已经变了）。只动 pending 的卡，
+ * 不冒充人的裁决：写明失效原因，不写 decision_note。
+ */
+export function invalidateApproval(store: AdeStore, approvalId: string, reason: string): boolean {
+  const result = store.db
+    .prepare(
+      `UPDATE approvals
+       SET status = 'invalidated', invalidated_reason = ?, resolved_at = COALESCE(resolved_at, ?)
+       WHERE id = ? AND status = 'pending'`
+    )
+    .run(reason, nowIso(), approvalId)
+  return result.changes > 0
+}
+
 export function resolveApproval(
   store: AdeStore,
   approvalId: string,
@@ -74,8 +112,13 @@ export function resolveApproval(
     throw new Error(`Approval not found: ${approvalId}`)
   }
   if (existing.status === 'invalidated' && status === 'approved') {
+    // 工作流审批卡（05D D4）：新的停靠有自己的卡，人到任务详情里对当前的待审内容重新确认
+    const next =
+      existing.kind === 'workflow_decision'
+        ? '请到任务详情里对当前的待审内容重新确认'
+        : '请重新发起发布审批'
     throw new Error(
-      `该审批已失效（${existing.invalidatedReason ?? '绑定内容已变更'}），不能批准，请重新发起发布审批`
+      `该审批已失效（${existing.invalidatedReason ?? '绑定内容已变更'}），不能批准，${next}`
     )
   }
   // A decision is final: same-status repeats stay idempotent (no new

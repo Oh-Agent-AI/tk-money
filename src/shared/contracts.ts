@@ -91,6 +91,8 @@ export type ApprovalKind =
   | 'budget_override'
   | 'captcha_or_2fa'
   | 'first_spend'
+  /** 05D D4 复审修正 D4-01：工作流审批停靠点的人工确认卡（负载绑定运行、条目、停靠点与候选摘要）。 */
+  | 'workflow_decision'
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated'
 

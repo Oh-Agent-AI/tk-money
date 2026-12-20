@@ -10,7 +10,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { AgentRun, Task } from '../../shared/contracts'
+import type { AgentRun, Approval, Task } from '../../shared/contracts'
+import { createApproval, resolveApproval } from '../db/approvals'
 import { parseProposedExecution } from '../../shared/execution'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
 import { ExecutorRegistry } from '../../shared/workflow/executor-registry'
@@ -1152,14 +1153,14 @@ describe('05D D2 · 工作流任务的真实启动', () => {
         return after
       }) as typeof fx.store.transitionTask
 
-      // 条目并不在等决定：协调器拒绝。提交之前任务被放回进行中，拒绝之后停回原状
+      // 条目并不在等决定：协调器拒绝。提交之前任务被放回进行中，拒绝之后停回原状。
+      // 决定入口只转达确认卡上人的裁决（05D D4 复审修正 D4-01）：先给这个条目一张「人已批准」的卡
       const itemId = listWorkflowItems(fx.store, started.runId)[0]!.itemId
+      const card = approvedDecisionCard(fx, started.runId, itemId, task.id)
       const outcome = await bot.toolHandlers.workflowDecision(fx.projectId, {
         runId: started.runId,
         itemId,
-        action: 'approve',
-        digest: '测试：候选摘要',
-        note: '测试'
+        approvalId: card.id
       })
       expect(outcome.status).toBe('rejected')
       expect(seen).toEqual(['running', 'failed'])
@@ -1954,15 +1955,15 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04 / D2-05）', ()
       expect(allPrompts(fx)).toHaveLength(0)
       expect(fx.store.getTask(downstream.id)?.status).toBe('failed')
       expect(workflowRunBatchStatus(fx.store, first.runId)).toBe('failed')
-      // 决定入口同理
+      // 决定入口同理（带一张「人已批准」的确认卡：上游被重新打开时照样不派发）
+      const decisionCard = approvedDecisionCard(fx, first.runId, item.itemId, downstream.id)
       const decision = await bot.toolHandlers.workflowDecision(fx.projectId, {
         runId: first.runId,
         itemId: item.itemId,
-        action: 'approve',
-        digest: '测试：候选摘要',
-        note: '测试'
+        approvalId: decisionCard.id
       })
       expect(decision).toMatchObject({ status: 'error' })
+      if (decision.status === 'error') expect(decision.reason).toContain('等待上游任务')
       expect(allPrompts(fx)).toHaveLength(0)
     } finally {
       fx.dispose()
@@ -2595,4 +2596,31 @@ function runningTaskWithRun(fx: Fixture): Crafted & { readonly task: Task } {
   const crafted = craftStart(fx, task)
   fx.store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'bot', reason: '测试：已启动' })
   return { ...crafted, task }
+}
+
+/** 一张「人已批准」的工作流确认卡（05D D4 复审修正 D4-01：决定入口只转达卡上人的裁决）。 */
+function approvedDecisionCard(
+  fx: Pick<Fixture, 'store' | 'projectId'>,
+  runId: string,
+  itemId: string,
+  taskId: string
+): Approval {
+  const card = createApproval(fx.store, {
+    projectId: fx.projectId,
+    taskId,
+    kind: 'workflow_decision',
+    title: '测试：人已批准的确认卡',
+    payloadJson: JSON.stringify({
+      v: 1,
+      runId,
+      itemId,
+      stepId: 'gate',
+      interruptId: `int-${itemId}`,
+      revision: 1,
+      candidateDigest: '测试：候选摘要',
+      actions: ['approve', 'reject'],
+      decidedAction: 'approve'
+    })
+  })
+  return resolveApproval(fx.store, card.id, 'approved', '测试')
 }

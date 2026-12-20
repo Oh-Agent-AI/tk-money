@@ -46,9 +46,13 @@ import {
 } from './ade-mcp-credentials'
 import {
   ADE_BOT_TOOL_DEFINITIONS,
+  ADE_BOT_WORKFLOW_TOOL_DEFINITIONS,
   callAdeBotTool,
+  callAdeBotWorkflowTool,
   isAdeBotToolName,
+  isAdeBotWorkflowToolName,
   validateAdeBotToolArgs,
+  validateAdeBotWorkflowToolArgs,
   type AdeBotToolHandlers
 } from './bot-tools'
 import {
@@ -116,6 +120,12 @@ export interface AdeMcpHostOptions {
    * `setBotToolHandlers` 晚一点登记（每次 tools/list 与 tools/call 都重新读）。
    */
   botTools?: () => AdeBotToolHandlers | null
+  /**
+   * 05D D4：Workflow 管家工具的开关来源（生产装配按 ADE_WORKFLOW_KIT_TOOLS 读，
+   * 默认关闭）。返回 true 时四个工具才进管家对话的工具面；false 时不可见、调用即拒绝，
+   * 已有运行的只读查询与任务级取消走原有路径。与 botTools 一样每次裁决都重读。
+   */
+  workflowBotTools?: () => boolean
 }
 
 interface JsonRpcRequest {
@@ -215,6 +225,8 @@ export class AdeMcpHost {
   private readonly browserGrantsBySession = new Map<string, Set<string>>()
   /** 管家级工具执行器来源；未登记时管家级工具不可见也不可调用。 */
   private readonly getBotTools: () => AdeBotToolHandlers | null
+  /** 05D D4：Workflow 管家工具开关来源；关闭（默认）时四个工具不进工具面。 */
+  private readonly getWorkflowBotToolsRegistered: () => boolean
   /** sessionId → 当前回合的工具调用记账（spec 管家动作化 §5.3）；关闭/停止/吊销时清掉 */
   private readonly botTurnToolLedgers = new Map<string, BotTurnToolLedger>()
   private server: Server | null = null
@@ -228,6 +240,7 @@ export class AdeMcpHost {
     this.tokenTtlMs = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS
     this.tokenMaxLifetimeMs = options.tokenMaxLifetimeMs ?? TOKEN_MAX_LIFETIME_MS
     this.getBotTools = options.botTools ?? (() => null)
+    this.getWorkflowBotToolsRegistered = options.workflowBotTools ?? (() => false)
     this.leaseRegistry = new AdeMcpLeaseRegistry({
       ...(options.leaseTtlMs !== undefined ? { ttlMs: options.leaseTtlMs } : {}),
       ...(options.leaseMaxLifetimeMs !== undefined ? { maxLifetimeMs: options.leaseMaxLifetimeMs } : {})
@@ -514,14 +527,22 @@ export class AdeMcpHost {
   /**
    * 本会话可见的工具清单（spec 管家动作化 §7.4）：和 tools/call 走同一条可见范围规则
    * （adeMcpToolVisibility）。管家对话的会话看到只读的三个任务级工具加五个管家级工具
-   * （宿主登记了执行器才算真实可用，未登记不列出）；面板会话与任务运行的会话保持
+   * （宿主登记了执行器才算真实可用，未登记不列出）；Workflow 管家工具（05D D4）只在
+   * ADE_WORKFLOW_KIT_TOOLS 开关打开时并列出；面板会话与任务运行的会话保持
    * 原有六工具清单不变。
    */
   private visibleToolDefinitions(sessionId: string): readonly AdeMcpToolDefinition[] {
     const state = this.getSessionState(sessionId)
     const botToolsRegistered = Boolean(this.getBotTools())
-    return [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].filter((tool) =>
-      adeMcpToolVisibility({ toolName: tool.name, state, botToolsRegistered }).allowed
+    const workflowToolsRegistered = this.getWorkflowBotToolsRegistered()
+    return [
+      ...ADE_MCP_TOOL_DEFINITIONS,
+      ...ADE_BOT_TOOL_DEFINITIONS,
+      // 开关关闭时过滤规则会按同一句话拒绝，这里不列出；开关打开时也只有管家对话的会话能看到
+      ...ADE_BOT_WORKFLOW_TOOL_DEFINITIONS
+    ].filter((tool) =>
+      adeMcpToolVisibility({ toolName: tool.name, state, botToolsRegistered, workflowToolsRegistered })
+        .allowed
     )
   }
 
@@ -619,6 +640,7 @@ export class AdeMcpHost {
       action,
       toolName: name,
       botToolsRegistered: Boolean(this.getBotTools()),
+      workflowToolsRegistered: this.getWorkflowBotToolsRegistered(),
       ...(resources ? { resources } : {}),
       requestId,
       nowMs: this.now()
@@ -643,6 +665,11 @@ export class AdeMcpHost {
     try {
       if (isAdeBotToolName(definition.name)) {
         return await this.executeBotTool(definition, state, args, requestId)
+      }
+      // 05D D4：Workflow 管家工具与管家级工具同一口径（可见范围已在授权入口核对，
+      // 这里只做参数逐个校验与分派；项目身份取会话绑定的项目，参数选不了项目）。
+      if (isAdeBotWorkflowToolName(definition.name)) {
+        return await this.executeBotWorkflowTool(definition, state, args, requestId)
       }
       switch (definition.name) {
         case 'ade_work_order_read':
@@ -710,6 +737,47 @@ export class AdeMcpHost {
       )
     }
     const outcome = await callAdeBotTool(handlers, state.session.projectId, toolName, parsed.args)
+    return textResult({ tool: toolName, requestId, ...(outcome as Record<string, unknown>) })
+  }
+
+  /**
+   * Workflow 管家工具的宿主侧执行（05D D4）：与 executeBotTool 同一口径——可见范围与
+   * 授权已在上面完成，这里只做参数逐个校验与分派。参数不合格只拒绝这一次调用
+   * （invalid_argument 写给模型看）；执行器返回的 rejected / error 原样回给模型，
+   * 不改写成成功。项目身份取会话绑定的项目（state.session.projectId），
+   * 参数里没有也不接受 projectId / taskId——模型填了也会被 .strict() schema 拒掉。
+   */
+  private async executeBotWorkflowTool(
+    definition: AdeMcpToolDefinition,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const toolName = definition.name
+    const handlers = this.getBotTools()
+    if (!isAdeBotWorkflowToolName(toolName) || !handlers) {
+      // 可见范围入口在未登记/开关关闭时已拒绝；这里只兜真实不一致的情形，不假装可执行。
+      return this.deniedResult({
+        error: 'bot_tools_unavailable',
+        action: definition.action,
+        reason: '宿主没有登记管家级工具的执行器，不能执行这个动作。',
+        requestId
+      })
+    }
+    const parsed = validateAdeBotWorkflowToolArgs(toolName, args)
+    if (!parsed.ok) {
+      return textResult(
+        {
+          error: 'invalid_argument',
+          tool: toolName,
+          problems: parsed.problems,
+          hint: parsed.hint,
+          requestId
+        },
+        true
+      )
+    }
+    const outcome = await callAdeBotWorkflowTool(handlers, state.session.projectId, toolName, parsed.args)
     return textResult({ tool: toolName, requestId, ...(outcome as Record<string, unknown>) })
   }
 

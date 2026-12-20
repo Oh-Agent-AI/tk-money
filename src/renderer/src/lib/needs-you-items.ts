@@ -55,7 +55,8 @@ const APPROVAL_KIND_LABEL: Record<ApprovalKind, string> = {
   stage_transition: '账号阶段跃迁',
   budget_override: '预算超限放行',
   captcha_or_2fa: '验证码 / 二次验证',
-  first_spend: '首次投流放行'
+  first_spend: '首次投流放行',
+  workflow_decision: '工作流审批'
 }
 
 const AGENT_ROLE_LABEL: Record<AgentRole, string> = {

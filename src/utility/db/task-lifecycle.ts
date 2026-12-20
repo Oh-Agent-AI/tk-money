@@ -1,3 +1,4 @@
+import { listApprovals, invalidateApproval } from './approvals'
 import { existsSync, statSync } from 'node:fs'
 import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX } from '../../shared/contracts'
@@ -975,6 +976,19 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
            WHERE task_id = ? AND kind = 'publish_confirm' AND status IN ('pending', 'approved')`
         )
         .run(now, existing.id)
+
+      for (const approval of listApprovals(store, existing.projectId)) {
+        if (approval.taskId !== existing.id || approval.kind !== 'workflow_decision' || approval.status !== 'pending') continue
+        const reason = '任务已取消，工作流审批自动失效'
+        if (invalidateApproval(store, approval.id, reason)) {
+          store.recordActivity({
+            projectId: existing.projectId, taskId: existing.id, actor: 'system',
+            action: 'workflow.decision_approval_invalidated',
+            eventType: 'workflow_decision_approval_invalidated', decision: 'blocked',
+            reason, metadata: { approvalId: approval.id }
+          })
+        }
+      }
 
       // 05D D2：任务取消传导到它名下还没结束的工作流运行——先把取消意图落库（含暂停与旧修订），
       // 再让本进程里推进它们的协调器立刻停止。历史终态不动。

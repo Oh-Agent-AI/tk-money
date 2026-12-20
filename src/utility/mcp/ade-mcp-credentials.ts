@@ -1,7 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { ADE_MCP_ACTIONS } from '../../shared/execution-authorization'
-import { adeBotMcpToolDefinition, type AdeBotToolName } from './bot-tools'
+import {
+  adeBotMcpToolDefinition,
+  ADE_BOT_WORKFLOW_TOOL_DEFINITIONS,
+  type AdeBotToolName,
+  type AdeBotWorkflowToolName
+} from './bot-tools'
 
 /**
  * REL-04: host-issued, short-lived ADE MCP credentials.
@@ -20,6 +25,7 @@ export type AdeMcpToolName =
   | 'ade_workspace_write'
   | 'ade_browser_research'
   | AdeBotToolName
+  | AdeBotWorkflowToolName
 
 export interface AdeMcpToolDefinition {
   name: AdeMcpToolName
@@ -151,10 +157,16 @@ export const ADE_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
 export function adeMcpToolDefinition(name: string): AdeMcpToolDefinition | null {
   return (
     ADE_MCP_TOOL_DEFINITIONS.find((tool) => tool.name === name) ??
-    // 管家级工具（spec 管家动作化 §6.1）定义在 bot-tools.ts；这里只做统一查找，
-    // 可见范围与授权仍由宿主 MCP 服务按会话裁决。
-    adeBotMcpToolDefinition(name)
+    // 管家级工具（spec 管家动作化 §6.1）与 Workflow 管家工具（05D D4）定义都在 bot-tools.ts；
+    // 这里只做统一查找，可见范围与授权仍由宿主 MCP 服务按会话与开关裁决。
+    adeBotMcpToolDefinition(name) ??
+    adeBotWorkflowMcpToolDefinition(name)
   )
+}
+
+/** Workflow 管家工具的定义查找（05D D4）；没登记过这个名字返回 null。 */
+function adeBotWorkflowMcpToolDefinition(name: string): AdeMcpToolDefinition | null {
+  return ADE_BOT_WORKFLOW_TOOL_DEFINITIONS.find((tool) => tool.name === name) ?? null
 }
 
 export interface AdeMcpCredential {

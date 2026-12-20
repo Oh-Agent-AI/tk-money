@@ -10,7 +10,13 @@
  * 只管经启动路径登记的运行（有启动记录的）；别的路径登记的运行不在这里处理，待办中的任务也不碰。
  * 失败的原因只在本进程协调器的内存里，库里的投影不带原因：本进程推进的运行，卡片写明原因；
  * 只在库里的运行如实说原因查不到。成功不等于可签收：产物登记与验收在 D3，这里成功之后任务保持 running 并如实说明。
+ * 05D D4 复审修正 D4-01：运行停在审批时，这里给每次停靠补一张人工确认卡（approvals 里 kind =
+ * workflow_decision）；人裁决之后决定才可能推进，管家只能转达。运行结束或停靠点换了，旧的待确认卡作废。
  */
+import {
+  ensureWorkflowDecisionApproval,
+  invalidateWorkflowDecisionApprovals
+} from './workflow-decision-approval'
 import type { BotAction, Task, TaskStatus } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { WorkflowBatchStatus, WorkflowItemRow, WorkflowRunRow } from '../db/workflow-runs'
@@ -163,7 +169,7 @@ function mappingOf(
         reason: `工作流停在审批：有条目在等你的决定（运行 ${runRef}）`,
         card: {
           kind: 'needs_you',
-          text: `任务「${title}」的工作流停在审批：有条目在等你的决定（Kit ${kit}）。停着的时候不占调度槽，其他任务照常推进。`,
+          text: `任务「${title}」的工作流停在审批：有条目在等你的决定（Kit ${kit}）。请在「需要你处理」的确认卡或任务详情里批准或驳回；管家只能转达你的决定，不能替你决定。停着的时候不占调度槽，其他任务照常推进。`,
           actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
         },
         notifyFailure: false,
@@ -268,6 +274,60 @@ function settledKeyOf(
   return `${run.revision}|${batch}|${itemPart}${phasePart}`
 }
 
+/**
+ * 05D D4 复审修正 D4-01：维护这次运行的审批确认卡。运行已到终态：还在等人的卡一律作废；
+ * 运行在本进程推进：给当前每个待审停靠补卡（同一次停靠只补一张），停靠点已经换了的旧卡作废。
+ * 只在库里的运行不动它的卡（宿主没装配时不能把卡都作废）。卡片维护失败不影响状态回写——
+ * 没有卡时决定入口如实不给，管家的转达也会被拒。
+ */
+function maintainWorkflowDecisionCards(input: {
+  readonly store: AdeStore
+  readonly projectId: string
+  readonly task: Task
+  readonly run: WorkflowRunRow
+  readonly batchStatus: WorkflowBatchStatus
+  readonly local: boolean
+  readonly deps: WorkflowHostDeps | undefined
+}): void {
+  const { store, projectId, task, run, batchStatus, local, deps } = input
+  try {
+    if (workflowBatchTerminal(batchStatus)) {
+      invalidateWorkflowDecisionApprovals(
+        store,
+        projectId,
+        run.id,
+        null,
+        `运行已结束（批次状态 ${batchStatus}），审批不再等待决定`
+      )
+      return
+    }
+    if (!local || !deps) return
+    const status = getProjectWorkflowHost(store, projectId, deps).coordinator.status(run.id)
+    if (status.source !== 'memory') return
+    const liveDocks = status.items.flatMap((item) =>
+      item.pendingReview ? [{ itemId: item.itemId, pending: item.pendingReview }] : []
+    )
+    for (const dock of liveDocks) {
+      ensureWorkflowDecisionApproval(store, {
+        projectId,
+        task,
+        run,
+        itemId: dock.itemId,
+        pending: dock.pending
+      })
+    }
+    invalidateWorkflowDecisionApprovals(
+      store,
+      projectId,
+      run.id,
+      liveDocks,
+      '停靠点已经变化（候选、步骤或修订变了），这张确认卡不再对应当前的待审内容；新的停靠有自己的确认卡'
+    )
+  } catch {
+    // 卡片维护失败不影响回写
+  }
+}
+
 /** 「需要恢复或对账」已经提示过的记号：接在业务状态键的末尾。 */
 const RECOVERY_MARK = '|recovery'
 
@@ -310,6 +370,15 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
       }
       deliveryPhase = delivery.ok ? 'delivered' : 'pending'
     }
+    maintainWorkflowDecisionCards({
+      store,
+      projectId,
+      task,
+      run,
+      batchStatus: batch,
+      local,
+      deps: ctx.workflowHostDeps
+    })
     const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local), delivery)
     const key = settledKeyOf(run, batch, items, deliveryPhase)
     // 这个业务状态处理过没有：启动记录上的键等于它，或者等于它加上「恢复提示已发」的记号
