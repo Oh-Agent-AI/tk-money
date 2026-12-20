@@ -586,7 +586,7 @@ function describeCandidate(store: AdeStore, artifactId: string | null): string {
  *   旧窗口的决定不能作用于新产物——即使新候选已通过检查，也要由人看过当前版本后再决定；
  * - 退回在任务已有绑定候选（targetArtifactId 非空）时还必须显式携带非空 candidateArtifactId，
  *   避免漏传版本的旧调用绕过绑定；历史无候选任务（targetArtifactId 为 null）允许省略或传 null；
- * - 调用方带了 candidateVersionNo 时，还要与资产当前登记的 versionNo 一致。
+ * - 调用方带了 candidateVersionNo 时，即使省略 candidateArtifactId，也与任务当前绑定资产的 versionNo 核对。
  */
 function reviewCandidateBindingRejectionReason(
   store: AdeStore,
@@ -607,13 +607,60 @@ function reviewCandidateBindingRejectionReason(
   if (candidateId && !store.getAsset(candidateId)) {
     return `${REVIEW_CANDIDATE_CHANGED_PREFIX}候选 ${candidateId} 不存在或已删除，本次${input.decision === 'reject' ? '退回' : '验收'}未生效；请刷新后核对当前交付`
   }
-  if (input.candidateVersionNo !== undefined && input.candidateArtifactId != null) {
-    const asset = store.getAsset(input.candidateArtifactId)
+  if (input.candidateVersionNo !== undefined) {
+    if (!candidateId) {
+      return `${REVIEW_CANDIDATE_CHANGED_PREFIX}审批携带了 v${input.candidateVersionNo}，但任务当前没有绑定候选可核对；请刷新后重新提交`
+    }
+    const asset = store.getAsset(candidateId)
     if (asset && asset.versionNo !== input.candidateVersionNo) {
       return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 v${input.candidateVersionNo}，候选 ${describeCandidate(store, current)} 当前登记为 v${asset.versionNo}；请刷新后按当前版本重新${input.decision === 'reject' ? '退回' : '验收'}`
     }
   }
   return null
+}
+
+function validateReviewBeforeCommit(
+  store: AdeStore,
+  input: ReviewTaskInput,
+  current: Task,
+  actor: string
+): { candidateAssets: Asset[]; acceptedAssets: Asset[] } {
+  const operation = input.decision === 'reject' ? '退回' : '验收'
+  if (current.status !== 'review') {
+    throw new Error(`${REVIEW_CANDIDATE_CHANGED_PREFIX}${operation}提交时任务状态已变化，本次${operation}未生效，请刷新后重试`)
+  }
+
+  const stopBlockReason = getTaskUnresolvedStopBlockReason(store, current)
+  if (stopBlockReason) throw new Error(stopBlockTaskGateMessage('验收处理', stopBlockReason))
+
+  const candidateBindingReason = reviewCandidateBindingRejectionReason(store, input, current)
+  if (candidateBindingReason) throw new Error(candidateBindingReason)
+  if (input.decision === 'reject') return { candidateAssets: [], acceptedAssets: [] }
+
+  if (current.taskType === 'publish') {
+    const pubCountRow = store.db
+      .prepare('SELECT COUNT(*) AS cnt FROM publish_records WHERE task_id = ?')
+      .get(current.id) as SqlRow
+    if (Number(pubCountRow.cnt) === 0) {
+      throw new Error('发布任务必须通过发布审批并在平台发布后登记发布记录，不能通过内容验收直接完成')
+    }
+  }
+
+  const workflowReason = workflowAcceptanceRejectionReason(store, current)
+  if (workflowReason) throw new Error(workflowReason)
+  if (requiresHumanArtifactReview(store, current) && actor !== 'user') {
+    throw new Error('交付产物只允许用户确认验收')
+  }
+
+  const candidateAssets = currentCandidateAssets(store, current)
+  const checkReason = failedCheckRejectionReason(candidateAssets)
+  if (checkReason) throw new Error(checkReason)
+
+  let acceptedAssets: Asset[] = []
+  if (current.taskType === 'content' || current.taskType === 'research' || requiresHumanArtifactReview(store, current)) {
+    acceptedAssets = assertDeliveryAcceptable(store, current)
+  }
+  return { candidateAssets, acceptedAssets }
 }
 
 function rejectTransition(
@@ -1008,8 +1055,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     }
 
     if (toStatus === 'done' && (existing.taskType === 'research' || existing.taskType === 'content')) {
-      const linked = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
-      for (const asset of linked) {
+      const candidates = currentCandidateAssets(store, existing)
+      for (const asset of candidates) {
         if (
           asset.kind !== 'generated_video' &&
           asset.verificationStatus !== 'verified' &&
@@ -1108,11 +1155,8 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
     return withTransaction(store, () => {
       const current = store.getTask(existing.id)
-      if (!current || current.status !== 'review') {
-        throw new Error(`${REVIEW_CANDIDATE_CHANGED_PREFIX}退回提交时任务状态已变化，本次退回未生效，请刷新后重试`)
-      }
-      const currentBindingReason = reviewCandidateBindingRejectionReason(store, input, current)
-      if (currentBindingReason) throw new Error(currentBindingReason)
+      if (!current) throw new Error(`Task not found: ${existing.id}`)
+      validateReviewBeforeCommit(store, input, current, actor)
 
       // Back to todo, not a phantom `running` state. The caller decides whether a retry actually started.
       const rejected = store.db
@@ -1213,21 +1257,13 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
   try {
     return withTransaction(store, () => {
-      // R2：事务外检查只负责尽早反馈；最终签收前必须在同一事务内重读任务、候选及交付门禁。
+      // R3：所有最终门禁在同一个事务内复核；技术核验只写当前候选，不改写已退回历史版本。
       const current = store.getTask(existing.id)
-      if (!current || current.status !== 'review') {
-        throw new Error(`${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态已变化，本次验收未生效，请刷新后重试`)
-      }
-      const currentBindingReason = reviewCandidateBindingRejectionReason(store, input, current)
-      if (currentBindingReason) throw new Error(currentBindingReason)
-      const currentCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, current))
-      if (currentCheckReason) throw new Error(currentCheckReason)
-      if (current.taskType === 'content' || current.taskType === 'research' || requiresHumanArtifactReview(store, current)) {
-        acceptedAssets = assertDeliveryAcceptable(store, current)
-      }
+      if (!current) throw new Error(`Task not found: ${existing.id}`)
+      const finalValidation = validateReviewBeforeCommit(store, input, current, actor)
+      acceptedAssets = finalValidation.acceptedAssets
 
-      const linkedForVerification = getLinkedAssetsRaw(store, current.id, current.targetArtifactId)
-      const technicalAssets = linkedForVerification.filter(
+      const technicalAssets = finalValidation.candidateAssets.filter(
         (asset) =>
           asset.kind !== 'generated_video' &&
           (!requiresHumanArtifactReview(store, current) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
@@ -1245,25 +1281,15 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
       const approvedUpdate = store.db
         .prepare(
-          input.candidateArtifactId !== undefined
-            ? `UPDATE tasks
-               SET status = 'done',
-                   review_feedback = ?,
-                   blocked_reason = NULL,
-                   completed_at = ?,
-                   updated_at = ?
-               WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
-            : `UPDATE tasks
-               SET status = 'done',
-                   review_feedback = ?,
-                   blocked_reason = NULL,
-                   completed_at = ?,
-                   updated_at = ?
-               WHERE id = ? AND status = 'review'`
+          `UPDATE tasks
+           SET status = 'done',
+               review_feedback = ?,
+               blocked_reason = NULL,
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
         )
-      const approvedChanges = input.candidateArtifactId !== undefined
-        ? approvedUpdate.run(feedback, now, now, existing.id, input.candidateArtifactId).changes
-        : approvedUpdate.run(feedback, now, now, existing.id).changes
+      const approvedChanges = approvedUpdate.run(feedback, now, now, existing.id, current.targetArtifactId).changes
       if (Number(approvedChanges) !== 1) {
         throw new Error(
           `${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态或候选已变化，本次验收未生效，请刷新后重试`

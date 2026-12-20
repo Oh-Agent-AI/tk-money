@@ -451,6 +451,7 @@ export interface Asset {
   versionNo: number
   inputHash: string | null
   outputLabel: string | null
+  /** 文件技术核验状态；人工业务认可由任务验收记录表达，当前交付版本由 task.targetArtifactId 表达。 */
   verificationStatus: AssetVerificationStatus
   kind:
     | 'raw_footage'

@@ -28,7 +28,9 @@ import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import type { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
 import { runTaskExecutor } from '../executor/task-executor'
-import { loadArtifactInputs } from '../executor/artifact-input'
+import { ArtifactInputError, loadArtifactInputs } from '../executor/artifact-input'
+import { setAgentRunStopBlock } from '../db/agent-runs'
+import { STOP_BLOCK_TASK_GATE_PREFIX } from '../db/stop-block-guard'
 
 vi.mock('../executor/task-executor', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../executor/task-executor')>()
@@ -808,6 +810,8 @@ describe('AT-R02：双窗口验收绑定与事务内候选复核', () => {
       expect(approved.ok).toBe(true)
       expect(fx.store.getTask(producer.id)!.status).toBe('done')
       expect(fx.store.getAsset(assetB.id)!.verificationStatus).toBe('verified')
+      // R2-04：verified 是宿主对当前交付文件的技术核验结论，不是给已退回历史版本补记人工认可。
+      expect(fx.store.getAsset(assetA.id)!.verificationStatus).toBe('pending_verification')
       expect(fx.store.getAgentRun(runA.id)!.status).toBe('succeeded')
       expect(fx.store.getAgentRun(runB.id)!.status).toBe('succeeded')
 
@@ -823,7 +827,119 @@ describe('AT-R02：双窗口验收绑定与事务内候选复核', () => {
       const inputs = loadArtifactInputs(fx.store, downstream, downstreamExecution)
       expect(inputs.artifacts.map((asset) => asset.id)).toEqual([assetB.id])
       expect(inputs.artifacts[0]).toMatchObject({ version: assetB.versionNo, source: 'accepted_input' })
+
+      const staleInputExecution = agentTextExecution()
+      staleInputExecution.inputArtifactIds = [assetA.id]
+      const staleDownstream = fx.store.createTask({
+        projectId: fx.projectId,
+        title: '下游不得消费已退回 A',
+        taskType: 'general',
+        agentRole: 'research',
+        execution: staleInputExecution
+      })
+      expect(() => loadArtifactInputs(fx.store, staleDownstream, staleInputExecution)).toThrow(ArtifactInputError)
+      expect(() => loadArtifactInputs(fx.store, staleDownstream, staleInputExecution)).toThrow('INPUT_NOT_ACCEPTED')
       expect(mockRunTaskExecutor).not.toHaveBeenCalled()
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+
+describe('R3：事务最终一致性与版本证据', () => {
+  beforeEach(() => {
+    mockRunTaskExecutor.mockReset()
+    mockRunTaskExecutor.mockRejectedValue(new Error('测试未预期调用真实执行器'))
+  })
+
+  for (const decision of ['approve', 'reject'] as const) {
+    it(`R2-01 ${decision}：SAVEPOINT 前新增停止阻断时最终事务拒绝，不改任务、候选、反馈或共享`, () => {
+      const fx = setup()
+      try {
+        const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+          title: `R2-01 ${decision} 停止竞态`,
+          taskType: 'general',
+          execution: humanExecution()
+        })
+        const beforeTask = fx.store.getTask(taskId)!
+        const beforeAsset = fx.store.getAsset(assetA.id)!
+        let injected = false
+        let injectedRunId = ''
+        const originalExec = fx.store.db.exec.bind(fx.store.db)
+        const execSpy = vi.spyOn(fx.store.db, 'exec').mockImplementation((sql: string) => {
+          if (!injected && sql.startsWith('SAVEPOINT')) {
+            injected = true
+            const run = fx.store.createAgentRun({ taskId, status: 'failed' })
+            injectedRunId = run.id
+            setAgentRunStopBlock(fx.store, run.id, '停止未确认（事务边界注入）')
+          }
+          originalExec(sql)
+        })
+        try {
+          expect(() => fx.store.reviewTask({
+            taskId,
+            decision,
+            feedback: decision === 'reject' ? '停止竞态下退回' : undefined,
+            actor: 'user',
+            candidateArtifactId: assetA.id,
+            candidateVersionNo: assetA.versionNo
+          })).toThrow(STOP_BLOCK_TASK_GATE_PREFIX)
+        } finally {
+          execSpy.mockRestore()
+        }
+
+        expect(injected).toBe(true)
+        expect(fx.store.getTask(taskId)).toEqual(beforeTask)
+        expect(fx.store.getAsset(assetA.id)).toEqual(beforeAsset)
+        expect(fx.store.listAgentRuns(taskId).map((run) => run.id)).toEqual([injectedRunId])
+        expect(fx.store.getAgentRun(injectedRunId)?.stopBlockedReason).toContain('事务边界注入')
+        expect(Number((fx.store.db.prepare('SELECT COUNT(*) AS n FROM collab_artifact_shares').get() as { n: number }).n)).toBe(0)
+        const logs = fx.store.listAuditLogs(fx.projectId, 100, taskId)
+        expect(logs.some((log) => log.action === 'task.review_approved')).toBe(false)
+        expect(logs.some((log) => log.action === 'task.review_rejected')).toBe(false)
+        expect(mockRunTaskExecutor).not.toHaveBeenCalled()
+      } finally {
+        fx.dispose()
+      }
+    })
+  }
+
+  it('R2-03：真实 IPC 只提供旧 candidateVersionNo 时拒绝；只提供当前版本号仍兼容并可验收', async () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'R2-03 只带版本号',
+        taskType: 'general',
+        execution: humanExecution()
+      })
+      const assetB = addCandidate(fx.store, fx.dir, fx.store.getTask(taskId)!, 'B')
+      expect(assetA.versionNo).toBe(1)
+      expect(assetB.versionNo).toBe(2)
+
+      const stale = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId,
+        decision: 'approve',
+        actor: 'user',
+        candidateVersionNo: assetA.versionNo
+      })
+      expect(stale.ok).toBe(false)
+      expect(String(stale.error)).toContain(REVIEW_CANDIDATE_CHANGED_PREFIX)
+      expect(String(stale.error)).toContain('v1')
+      expect(fx.store.getTask(taskId)).toMatchObject({ status: 'review', targetArtifactId: assetB.id })
+      expect(fx.store.getAsset(assetA.id)!.verificationStatus).toBe('pending_verification')
+      expect(fx.store.getAsset(assetB.id)!.verificationStatus).toBe('pending_verification')
+
+      const current = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId,
+        decision: 'approve',
+        actor: 'user',
+        candidateVersionNo: assetB.versionNo
+      })
+      expect(current.ok).toBe(true)
+      expect(fx.store.getTask(taskId)!.status).toBe('done')
+      expect(fx.store.getAsset(assetA.id)!.verificationStatus).toBe('pending_verification')
+      expect(fx.store.getAsset(assetB.id)!.verificationStatus).toBe('verified')
     } finally {
       fx.dispose()
     }
