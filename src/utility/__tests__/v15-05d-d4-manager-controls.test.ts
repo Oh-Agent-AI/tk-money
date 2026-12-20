@@ -1088,6 +1088,23 @@ describe('05D D4 · 复审修正 D4-01：状态回写维护确认卡（经启动
       .listAuditLogs(fx.projectId, 500)
       .filter((log) => log.eventType === 'workflow_decision_approval_invalidated')
 
+  it('取消任务会作废待裁决的工作流审批并保留审计', async () => {
+    const fx = await setupControls()
+    try {
+      const { task } = await parkedTrackedRun(fx, 'd4-task-cancel')
+      sync(fx)
+      const card = fx.store.listApprovals(fx.projectId)[0]!
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'cancelled', actor: 'user' })
+      expect(fx.store.getApproval(card.id)).toMatchObject({
+        status: 'invalidated', invalidatedReason: expect.stringContaining('任务已取消')
+      })
+      expect(invalidationAudits(fx)).toHaveLength(1)
+      expect(() => resolveApproval(fx.store, card.id, 'approved')).toThrow('已失效')
+    } finally {
+      fx.dispose()
+    }
+  })
+
   it('停靠后补确认卡（同一次停靠只补一张）；取消运行后待确认卡作废并留审计，作废的卡不能批准也不能推进', async () => {
     const fx = await setupControls()
     try {

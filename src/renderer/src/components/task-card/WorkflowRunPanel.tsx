@@ -41,34 +41,21 @@ export function WorkflowRunPanel({
   const resolveWorkflowDecision = useAdeStore((s) => s.resolveWorkflowDecision)
   const [acting, setActing] = useState<string | null>(null)
 
-  // 自动刷新控制器：只建一次。重拉始终用当前的任务与拉取函数（经 ref 取最新的）
   const reloadRef = useRef<() => void>(() => undefined)
   reloadRef.current = () => void loadWorkflowStatus(taskId)
-  const [refresh] = useState(() =>
-    startWorkflowStatusRefresh({
+  const taskProjectId = useAdeStore((s) => s.tasks.find((task) => task.id === taskId)?.projectId ?? null)
+  const projectId = taskProjectId ?? view?.projectId ?? null
+  const polling = !view || shouldPollWorkflowStatus(view)
+  useEffect(() => {
+    const refresh = startWorkflowStatusRefresh({
       reload: () => reloadRef.current(),
       subscribe: (onStatus) => window.ade.agentSession.onStatus(onStatus)
     })
-  )
-  // 挂载时拉一次；卸载时取消订阅、清掉定时器
-  useEffect(() => {
+    refresh.setProject(projectId)
+    refresh.setPolling(polling)
     reloadRef.current()
     return () => refresh.stop()
-  }, [refresh])
-  // 换任务时立即重拉一次（订阅范围由下面的 effect 按视图的项目重新设定）
-  useEffect(() => {
-    reloadRef.current()
-  }, [taskId])
-  // 会话状态推送：只认视图所属的项目；还没有视图时不订阅
-  const projectId = view?.projectId ?? null
-  useEffect(() => {
-    refresh.setProject(projectId)
-  }, [refresh, projectId])
-  // 面板级轻量轮询：批次没到终态时才轮询
-  const polling = shouldPollWorkflowStatus(view)
-  useEffect(() => {
-    refresh.setPolling(polling)
-  }, [refresh, polling])
+  }, [taskId, projectId, polling])
 
   const refreshButton = (
     <button
