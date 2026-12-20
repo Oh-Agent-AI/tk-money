@@ -2,6 +2,7 @@ import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
 import { evaluateDependency } from './dependency-gate'
 import type { AdeStore } from '../db/store'
+import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { canAutoExecute, executionRuntimeGapReason } from '../../shared/execution'
 
@@ -71,6 +72,23 @@ export function pickReadyTask(store: AdeStore, projectId: string): Task | null {
     if (dependencySatisfied(store, task)) return task
   }
   return null
+}
+
+/**
+ * 05D D2：可以被工作流启动路径认领的任务：待开始、声明了工作流执行、依赖已满足。
+ * 能不能启动（开关、重新核对、就绪度）由启动路径判定并说明原因；这一轮已经试过的不再选。
+ */
+export function pickWorkflowStartTask(
+  store: AdeStore,
+  projectId: string,
+  skip: ReadonlySet<string> = new Set()
+): Task | null {
+  const candidates = sortByExecutionOrder(
+    store
+      .listTasks(projectId)
+      .filter((t) => t.status === 'todo' && !skip.has(t.id) && declaresWorkflowExecution(store, t))
+  )
+  return candidates.find((task) => dependencySatisfied(store, task)) ?? null
 }
 
 export function hasOpenHumanItems(store: AdeStore, projectId: string): boolean {

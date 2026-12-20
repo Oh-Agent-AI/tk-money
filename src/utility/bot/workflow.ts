@@ -5,11 +5,12 @@ import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-obser
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { declaresWorkflowExecution } from '../db/task-lifecycle'
+import type { WorkflowStartOutcome } from '../executor/workflow-start'
 import {
   classifyExecution,
   executionRuntimeGapReason,
-  nonAutomaticReason,
-  WORKFLOW_START_PENDING_MARK
+  nonAutomaticReason
 } from '../../shared/execution'
 import {
   appendBotMessage,
@@ -28,6 +29,7 @@ import {
   hasActiveDependents,
   automaticRunAllowed,
   pickReadyTask,
+  pickWorkflowStartTask,
   skipCancelledBranches,
   sortByExecutionOrder
 } from './task-selection'
@@ -43,6 +45,9 @@ export type BotTaskRunner = (options: {
 export const MAX_NEEDS_HUMAN_PER_RUN = 3
 const MAX_CONSECUTIVE_FAILURES = 2
 
+/** 05D D2：工作流任务没有启动、保持待办时提示卡里的标记；同一张卡靠它去重。 */
+const WORKFLOW_START_CARD_MARK = '工作流没有启动'
+
 export interface WorkflowLoopContext {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -52,6 +57,13 @@ export interface WorkflowLoopContext {
   isCancelled: () => boolean
   failureCounts: Map<string, number>
   onTaskStarted?: (taskId: string | null) => void
+  /**
+   * 05D D2：工作流任务的启动路径。宿主没有装配 Workflow 依赖时不传——循环只发一张说明卡，
+   * 已确认的工作流任务保持待办，不会被当成普通任务执行。
+   */
+  startWorkflow?: (taskId: string) => WorkflowStartOutcome
+  /** 05D D2：循环开始时把工作流运行的状态回写到任务，并补查认领后没登记完的启动。 */
+  syncWorkflow?: () => void
 }
 
 export interface WorkflowLoopResult {
@@ -61,6 +73,19 @@ export interface WorkflowLoopResult {
 
 function humanCardAllowed(humanItemCount: number): boolean {
   return humanItemCount < MAX_NEEDS_HUMAN_PER_RUN
+}
+
+/** 05D D2：工作流任务的「没有启动」说明卡还有没被处理过的，就不再发第二张。 */
+function startCardAlreadyPosted(store: AdeStore, projectId: string, taskId: string): boolean {
+  return store
+    .listBotMessages(projectId)
+    .some(
+      (m) =>
+        m.kind === 'needs_you' &&
+        m.taskId === taskId &&
+        m.actedAt === null &&
+        m.text.includes(WORKFLOW_START_CARD_MARK)
+    )
 }
 
 function postNeedsYouCard(
@@ -92,7 +117,7 @@ function taskNeedsHumanCard(
 const MANUAL_STEP_MARK = '尚未接入自动执行器'
 
 /** 管理事件采集失败不能影响确定性执行循环。 */
-function emitManagerEvent(
+export function emitManagerEvent(
   store: AdeStore,
   projectId: string,
   event: ManagerEvent,
@@ -117,16 +142,72 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
   const humanItems: string[] = []
   const waitingOnTasks: string[] = []
   const attemptedGates = new Set<string>()
+  // 05D D2：这一轮里已经试过启动的工作流任务
+  const attemptedStarts = new Set<string>()
   const pointedReviews = new Set<string>()
   let completedCount = 0
   let stoppedEarlyReason: string | undefined
   let waitingOnHuman = false
 
   skipCancelledBranches(store, projectId)
+  // 05D D2：先把工作流运行的状态回写到任务（重启后漏掉的停靠在这里补上），再开始这一轮的推进
+  ctx.syncWorkflow?.()
 
   while (true) {
     if (ctx.isCancelled()) {
       return { waitingOnHuman: true, completedCount }
+    }
+
+    // 05D D2：先启动就绪的工作流任务。登记之后立即返回、让出调度槽，这一轮继续推进别的任务；
+    // 同一张卡一轮只试一次，启动被拒不会在这里打转。
+    const workflowTask = pickWorkflowStartTask(store, projectId, attemptedStarts)
+    if (workflowTask) {
+      attemptedStarts.add(workflowTask.id)
+      const outcome = ctx.startWorkflow?.(workflowTask.id)
+      if (outcome?.kind === 'workflow_accepted') {
+        if (!outcome.deduplicated) {
+          appendBotMessage(store, {
+            projectId,
+            kind: 'progress',
+            text: `「${workflowTask.title}」的工作流已启动，在后台推进；它不占用调度，其他任务照常进行。`,
+            taskId: workflowTask.id,
+            runId: outcome.runId
+          })
+        }
+        continue
+      }
+      const reason = outcome?.kind === 'rejected' ? outcome.reason : '宿主没有装配 Workflow 执行依赖'
+      const resolution = outcome?.kind === 'rejected' ? outcome.resolution : '由宿主装配后重新执行'
+      const after = store.getTask(workflowTask.id) ?? workflowTask
+      // 启动路径已经把任务停在「需要你处理」并写明原因：这里补一张卡，等人工处理
+      if (after.status === 'needs_you' || after.status === 'failed') {
+        if (!humanCardAllowed(humanItems.length)) {
+          stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
+          waitingOnHuman = true
+          break
+        }
+        ctx.failureCounts.set(after.id, (ctx.failureCounts.get(after.id) ?? 0) + 1)
+        taskNeedsHumanCard(ctx, after, reason)
+        humanItems.push(`「${after.title}」工作流启动没有完成：${reason}`)
+        waitingOnHuman = true
+        continue
+      }
+      // 任务保持待办（开关未开、核对未通过、暂时不能启动）：同一张说明卡只发一次
+      if (!humanCardAllowed(humanItems.length)) {
+        stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
+        waitingOnHuman = true
+        break
+      }
+      if (!startCardAlreadyPosted(store, projectId, workflowTask.id)) {
+        appendNeedsYou(store, projectId, {
+          text: `任务「${workflowTask.title}」${WORKFLOW_START_CARD_MARK}：${reason}${resolution ? `。${resolution}` : ''}`,
+          actions: [openTaskAction(workflowTask.id), cancelTaskAction(workflowTask.id)],
+          taskId: workflowTask.id
+        })
+      }
+      humanItems.push(`「${workflowTask.title}」${WORKFLOW_START_CARD_MARK}：${reason}`)
+      waitingOnHuman = true
+      continue
     }
 
     const tasksNow = store.listTasks(projectId)
@@ -335,7 +416,10 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     waitingOnHuman = true
   }
 
-  for (const task of readyWithoutExecutor().filter((t) => !isPublishGateTask(t))) {
+  // 声明了工作流执行的任务在上面由启动路径处理（05D D2），不在这里按「角色没有执行器」再发一张卡。
+  for (const task of readyWithoutExecutor().filter(
+    (t) => !isPublishGateTask(t) && !declaresWorkflowExecution(store, t)
+  )) {
     if (!humanCardAllowed(humanItems.length)) {
       stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
       waitingOnHuman = true
@@ -350,8 +434,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           m.kind === 'needs_you' &&
           m.taskId === task.id &&
           m.actedAt === null &&
-          // 工作流任务（05D）在启动路径接入前同样是待办：同一张提示卡也只发一次
-          (m.text.includes(MANUAL_STEP_MARK) || m.text.includes(WORKFLOW_START_PENDING_MARK))
+          m.text.includes(MANUAL_STEP_MARK)
       )
     const reason = nonAutomaticReason(task)
     if (!alreadyPointed) {
@@ -361,11 +444,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         taskId: task.id
       })
     }
-    humanItems.push(
-      reason.includes(WORKFLOW_START_PENDING_MARK)
-        ? `「${task.title}」等待工作流启动接入，保持待办`
-        : `「${task.title}」需要人工完成：角色 ${task.agentRole} 没有自动执行器`
-    )
+    humanItems.push(`「${task.title}」需要人工完成：角色 ${task.agentRole} 没有自动执行器`)
     waitingOnHuman = true
   }
 

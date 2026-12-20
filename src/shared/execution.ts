@@ -747,13 +747,26 @@ export function workflowContractIssues(execution: TaskExecution): ContractIssue[
   return issues
 }
 
-/** 工作流任务在启动路径接入前保持待办的原因；Loop 的提示卡与执行器的拒绝共用这一句。 */
-export const WORKFLOW_START_PENDING_MARK = '工作流启动尚未接入'
-
-export function workflowPendingReason(workflow: ProposedWorkflow): string {
+/**
+ * 工作流任务不走通用执行器：它由 Project Loop 的工作流启动路径启动（05D D2）。
+ * 这句是通用执行器的拒绝理由，也是「为什么不自动认领」的说明；启动开关关闭时的提示卡另有一句。
+ */
+export function workflowExecutorRefusalReason(workflow: ProposedWorkflow): string {
   const method = workflow.method
   const target = method.source === 'kit' ? `${method.kitId}@${method.version}` : `草稿 ${method.draftId}`
-  return `任务由工作流 Kit「${target}」执行；${WORKFLOW_START_PENDING_MARK}，任务保持待办，不会改交通用 Agent、视频复刻或带货。`
+  return `任务由工作流 Kit「${target}」执行，只能由 Project Loop 的工作流启动路径启动；通用执行器不会为它创建 Agent Run，也不会改交通用 Agent、视频复刻或带货。`
+}
+
+/** 启动开关的环境变量名；策略的读取在 coordinator/workflow-kit-policy，这里只放名字供文案共用。 */
+export const WORKFLOW_KIT_START_ENV = 'ADE_WORKFLOW_KIT_START'
+
+/** 启动开关关闭时 Loop 的提示卡里的标记；同一张卡靠它去重。 */
+export const WORKFLOW_START_DISABLED_MARK = '工作流启动未启用'
+
+export function workflowStartDisabledReason(workflow: ProposedWorkflow): string {
+  const method = workflow.method
+  const target = method.source === 'kit' ? `${method.kitId}@${method.version}` : `草稿 ${method.draftId}`
+  return `任务由工作流 Kit「${target}」执行，但${WORKFLOW_START_DISABLED_MARK}（宿主开关 ${WORKFLOW_KIT_START_ENV}=1 才打开）；任务保持待办，不会改交通用 Agent、视频复刻或带货。`
 }
 
 export function parseTaskExecution(
@@ -1199,7 +1212,7 @@ export function nonAutomaticReason(
   task: Pick<Task, 'execution' | 'executionContractError' | 'agentRole'>
 ): string {
   const dispatch = classifyExecution(task)
-  if (dispatch.kind === 'workflow') return workflowPendingReason(dispatch.workflow)
+  if (dispatch.kind === 'workflow') return workflowExecutorRefusalReason(dispatch.workflow)
   if (dispatch.kind === 'human' || dispatch.kind === 'blocked') return dispatch.reason
   return `角色 ${task.agentRole} ${MANUAL_STEP_MARK}，需要人工完成。`
 }

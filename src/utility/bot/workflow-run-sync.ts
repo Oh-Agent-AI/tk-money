@@ -1,0 +1,308 @@
+/**
+ * 05D D2：工作流运行状态回写到 Task（05D 规格 §4.2「状态表」「补齐协调器停靠 / 终态通知」）。
+ *
+ * 读的是库里的投影：每轮循环开始补扫一遍（重启后漏掉的停靠在这里补上），运行停靠之后也会被立即调用一次。
+ * 任务该在哪个状态由「最近的一次运行」的批次状态决定；启动记录上的 settled_key 记住已经处理到哪个状态，
+ * 同一个状态不把卡片发第二遍，重复或迟到的停靠只补证据，不覆盖任务现态。
+ * 只管经启动路径登记的运行（有启动记录的）；别的路径登记的运行不在这里处理，待办中的任务也不碰。
+ * 失败的原因只在本进程协调器的内存里，库里的投影不带原因：本进程推进的运行，卡片写明原因；
+ * 只在库里的运行如实说原因查不到。成功不等于可签收：产物登记与验收在 D3，这里成功之后任务保持 running 并如实说明。
+ */
+import type { BotAction, Task, TaskStatus } from '../../shared/contracts'
+import type { ManagerEvent } from '../../shared/manager-contracts'
+import type { WorkflowBatchStatus, WorkflowItemRow, WorkflowRunRow } from '../db/workflow-runs'
+import {
+  listWorkflowItems,
+  listWorkflowRuns,
+  workflowBatchTerminal,
+  workflowRunBatchStatus
+} from '../db/workflow-runs'
+import { getWorkflowTaskStart, markWorkflowTaskStartSettled } from '../db/workflow-task-starts'
+import { declaresWorkflowExecution } from '../db/task-lifecycle'
+import type { AdeStore } from '../db/store'
+import { getProjectWorkflowHost, isWorkflowRunLocal, type WorkflowHostDeps } from '../executor/workflow-host'
+import {
+  appendBotMessage,
+  appendNeedsYou,
+  buildAction,
+  cancelTaskAction,
+  openTaskAction
+} from './messages'
+import { managerTaskStateVersion } from './manager-versions'
+
+export interface WorkflowRunSyncContext {
+  readonly store: AdeStore
+  readonly projectId: string
+  /** 没有装配时所有运行都按「只有库里的投影」处理。 */
+  readonly workflowHostDeps?: WorkflowHostDeps
+  /** 与执行循环同一套的 Manager 事件采集；采集失败不影响回写。 */
+  readonly emitManagerEvent?: (event: ManagerEvent, payload?: Record<string, unknown>) => void
+}
+
+export interface WorkflowRunSyncResult {
+  /** 看过并记下状态的运行数。 */
+  readonly settled: number
+  readonly transitions: number
+  readonly cards: number
+}
+
+/** 回写只动这几种状态的任务；待办归启动路径，验收与完成归签收路径，取消是终态。 */
+const MANAGED_STATUSES: ReadonlySet<TaskStatus> = new Set(['running', 'needs_you', 'failed'])
+
+interface Mapping {
+  readonly target: TaskStatus
+  /** 进入这个状态的原因，写进任务的阻塞原因或错误信息。 */
+  readonly reason: string | null
+  /** 第一次看到这个状态时发的卡片。 */
+  readonly card: {
+    readonly kind: 'needs_you' | 'progress'
+    readonly text: string
+    readonly actions: readonly BotAction[]
+  } | null
+  /** 失败类结果要通知 Manager。 */
+  readonly notifyFailure: boolean
+}
+
+/** 工作流任务的「重新执行」：上一次的运行已经结束，另起一次运行（不是在原运行上按条目重发）。 */
+function rerunWorkflowAction(taskId: string): BotAction {
+  return buildAction({ type: 'rerun_task', label: '重新执行', recommended: true, taskId })
+}
+
+function shortRunId(runId: string): string {
+  return runId.length > 28 ? `…${runId.slice(-20)}` : runId
+}
+
+/** 本进程推进的运行里，失败条目的原因与结果不明的调用数；库里的投影不带这些。 */
+interface FailureDetail {
+  readonly reasons: readonly string[]
+  readonly unresolvedCalls: number
+}
+
+function failureDetailOf(
+  ctx: WorkflowRunSyncContext,
+  run: WorkflowRunRow,
+  items: readonly WorkflowItemRow[],
+  local: boolean
+): FailureDetail | null {
+  if (!local || !ctx.workflowHostDeps) return null
+  try {
+    const live = getProjectWorkflowHost(ctx.store, ctx.projectId, ctx.workflowHostDeps).coordinator.status(run.id)
+    const reasons: string[] = []
+    let unresolvedCalls = 0
+    for (const item of items) {
+      if (item.state !== 'failed') continue
+      const entry = live.items.find((candidate) => candidate.itemId === item.itemId)
+      if (entry?.error) reasons.push(entry.error)
+      unresolvedCalls += entry?.unresolvedCalls?.length ?? 0
+    }
+    return { reasons, unresolvedCalls }
+  } catch {
+    // 协调器已经不认这个运行：按只有库里的投影处理
+    return null
+  }
+}
+
+const REASON_MAX_CHARS = 160
+
+function clip(text: string): string {
+  return text.length > REASON_MAX_CHARS ? `${text.slice(0, REASON_MAX_CHARS)}…` : text
+}
+
+const RERUN_WHOLE_TASK = '重新执行（另起一次运行）'
+
+/**
+ * 失败卡里「为什么、接下来怎么办」那一段：有原因就写原因。结果不明的调用要先对账才能按条目重发
+ * （现在没有配对账，只能整项重新执行）；别的失败可以让管家按条目重试。原因查不到（只在库里的投影）时如实说。
+ */
+function failureExplanation(detail: FailureDetail | null): string {
+  if (!detail) return `失败原因没有留在库里，应用重启之后查不到。可以让管家重试失败的条目，或${RERUN_WHOLE_TASK}。`
+  const why = detail.reasons.length > 0 ? `失败原因：${detail.reasons.map(clip).join('；')}。` : ''
+  const next =
+    detail.unresolvedCalls > 0
+      ? `有 ${detail.unresolvedCalls} 笔调用结果不明、费用也未知：按条目重发之前要先对账，现在只能${RERUN_WHOLE_TASK}。`
+      : `可以让管家重试失败的条目，或${RERUN_WHOLE_TASK}。`
+  return `${why}${next}`
+}
+
+/** 状态表是语义映射（05D 规格 §4.2）：图侧结果落到已有的任务状态，不把图状态字串写进任务枚举。 */
+function mappingOf(
+  task: Task,
+  run: WorkflowRunRow,
+  batch: WorkflowBatchStatus,
+  items: readonly WorkflowItemRow[],
+  failure: FailureDetail | null
+): Mapping {
+  const kit = `${run.kitId}@${run.kitVersion}`
+  const runRef = shortRunId(run.id)
+  const title = task.title
+  const completed = items.filter((item) => item.state === 'completed').length
+  const failed = items.filter((item) => item.state === 'failed').length
+  switch (batch) {
+    case 'paused':
+      return {
+        target: 'needs_you',
+        reason: `工作流停在审批：有条目在等你的决定（运行 ${runRef}）`,
+        card: {
+          kind: 'needs_you',
+          text: `任务「${title}」的工作流停在审批：有条目在等你的决定（Kit ${kit}）。停着的时候不占调度槽，其他任务照常推进。`,
+          actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
+        },
+        notifyFailure: false
+      }
+    case 'needs_review':
+      return {
+        target: 'needs_you',
+        reason: `工作流待处理：有条目缺必需产物（运行 ${runRef}）`,
+        card: {
+          kind: 'needs_you',
+          text: `任务「${title}」的工作流待处理：可运行的条目已经跑完，有条目缺必需产物，等人工处理（Kit ${kit}）。`,
+          actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
+        },
+        notifyFailure: false
+      }
+    case 'failed':
+      return {
+        target: 'failed',
+        reason: `工作流执行失败：${failed} 个条目失败、${completed} 个完成（运行 ${runRef}）`,
+        card: {
+          kind: 'needs_you',
+          text: `任务「${title}」的工作流执行失败：${failed} 个条目失败、${completed} 个完成（Kit ${kit}）。${failureExplanation(failure)}`,
+          actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
+        },
+        notifyFailure: true
+      }
+    case 'partial':
+      return {
+        target: 'failed',
+        reason: `工作流部分成功：${completed} 个完成、${failed} 个失败，不能整批签收（运行 ${runRef}）`,
+        card: {
+          kind: 'needs_you',
+          text: `任务「${title}」的工作流部分成功：${completed} 个完成、${failed} 个失败（Kit ${kit}）。部分成功的批次不能整批签收。${failureExplanation(failure)}`,
+          actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
+        },
+        notifyFailure: true
+      }
+    case 'cancelled':
+      return {
+        target: 'needs_you',
+        reason: `工作流已取消，保留了已发生的费用与产物（运行 ${runRef}）`,
+        card: {
+          kind: 'needs_you',
+          text: `任务「${title}」的工作流已取消，已发生的费用与产物保留，任务没有完成。需要继续请重新执行。`,
+          actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
+        },
+        notifyFailure: false
+      }
+    case 'succeeded':
+      return {
+        target: 'running',
+        reason: null,
+        card: {
+          kind: 'progress',
+          text: `任务「${title}」的工作流运行成功（Kit ${kit}）。成功只说明图跑完了：产物登记与验收在下一阶段接入，任务暂时保持进行中。`,
+          actions: []
+        },
+        notifyFailure: false
+      }
+    default:
+      // running、cancelling：运行还在推进，任务保持进行中，不发卡片
+      return { target: 'running', reason: null, card: null, notifyFailure: false }
+  }
+}
+
+/**
+ * 已经处理到哪个状态：批次状态加上每个条目的状态与更新时间。任何一个条目再停靠一次，键就变了；
+ * 同一个状态被重复扫到，键不变，卡片不会再发。
+ */
+function settledKeyOf(batch: WorkflowBatchStatus, items: readonly WorkflowItemRow[], local: boolean): string {
+  const itemPart = items.map((item) => `${item.itemId}:${item.state}:${item.updatedAt}`).join(';')
+  return `${batch}|${itemPart}${local ? '' : '|stored'}`
+}
+
+/**
+ * 把工作流运行的状态回写到任务。可以反复调用：同一个状态只处理一次。
+ * 返回这次看过、转换、发卡的数量。
+ */
+export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncResult {
+  const { store, projectId } = ctx
+  const result = { settled: 0, transitions: 0, cards: 0 }
+  for (const listed of store.listTasks(projectId)) {
+    let task = listed
+    if (!MANAGED_STATUSES.has(task.status) || !declaresWorkflowExecution(store, task)) continue
+    const run = listWorkflowRuns(store, { taskId: task.id }).at(-1)
+    if (!run) continue
+    // 只管经启动路径登记的运行；没有启动记录的运行不是这里登记的，不替别人回写
+    const record = getWorkflowTaskStart(store, run.requestId)
+    if (!record) continue
+    const items = listWorkflowItems(store, run.id)
+    const batch = workflowRunBatchStatus(store, run.id)
+    const terminal = workflowBatchTerminal(batch)
+    const local = ctx.workflowHostDeps
+      ? isWorkflowRunLocal(store, projectId, run.id)
+      : false
+    const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local))
+    const key = settledKeyOf(batch, items, local)
+    const first = record.settledKey !== key
+    result.settled += 1
+
+    // 进入「需要你处理」「失败」照常转换。回到进行中要看有没有人在推进：没人在推进的运行（重启之后、
+    // 别的进程登记的）不把任务从「需要你处理」拉回进行中——它不会继续，拉回去只会让任务看起来在跑。
+    const backToRunning = mapping.target === 'running'
+    if (task.status !== mapping.target && (!backToRunning || terminal || local)) {
+      const updated = store.transitionTask({
+        taskId: task.id,
+        toStatus: mapping.target,
+        actor: 'bot',
+        ...(mapping.reason ? { reason: mapping.reason, summary: mapping.reason } : {}),
+        // 从「需要你处理」回到进行中：阻塞原因就是上一条运行结果，运行已经继续，显式解除
+        ...(mapping.target === 'running' ? { bypassReason: '工作流继续推进' } : {})
+      })
+      result.transitions += 1
+      task = updated
+    }
+
+    if (first && mapping.card) {
+      if (mapping.card.kind === 'needs_you') {
+        appendNeedsYou(store, projectId, {
+          text: mapping.card.text,
+          actions: [...mapping.card.actions],
+          taskId: task.id,
+          runId: run.id
+        })
+      } else {
+        appendBotMessage(store, {
+          projectId,
+          kind: 'progress',
+          text: mapping.card.text,
+          taskId: task.id,
+          runId: run.id
+        })
+      }
+      result.cards += 1
+    }
+    // 重启之后没人推进的运行：如实说明需要恢复或对账，不自动重放付费调用（恢复属 06A）
+    if (first && !terminal && !local && mapping.card === null) {
+      appendNeedsYou(store, projectId, {
+        text: `任务「${task.title}」的工作流需要恢复或对账：这个运行不是当前进程在推进（应用重启后不会自动重放付费调用）。恢复接入之前任务保持进行中，不会重复发出调用。`,
+        actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
+        taskId: task.id,
+        runId: run.id
+      })
+      result.cards += 1
+    }
+    if (first && mapping.notifyFailure) {
+      ctx.emitManagerEvent?.(
+        {
+          eventId: `task_failed:${task.id}:${run.id}:${key}`,
+          type: 'task_failed',
+          ref: task.id,
+          occurredAt: new Date().toISOString(),
+          stateVersion: managerTaskStateVersion(task)
+        },
+        { title: task.title, status: task.status, reason: mapping.reason ?? run.kitId, runId: run.id }
+      )
+    }
+    if (first) markWorkflowTaskStartSettled(store, record.id, key)
+  }
+  return result
+}

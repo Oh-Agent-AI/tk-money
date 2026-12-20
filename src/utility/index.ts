@@ -75,7 +75,8 @@ import type {
   TransitionTaskInput,
   UpdateBotProfileInput,
   UpdateKeyResultInput,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WorkflowAcceptedResult
 } from '../shared/contracts'
 import { IPC_CHANNELS, type UtilityRpcRequest, type UtilityRpcResponse } from '../shared/ipc'
 import {
@@ -122,6 +123,10 @@ import {
   runTaskExecutor,
   stopTaskRun
 } from './executor/task-executor'
+import type { WorkflowHostDeps } from './executor/workflow-host'
+import { workflowAuthorityFor } from './executor/workflow-start'
+import { declaresWorkflowExecution } from './db/task-lifecycle'
+import { ExecutorRegistry } from '../shared/workflow/executor-registry'
 import { reconcileStopBlockedTask } from './db/worker-collaboration-wiring'
 import { GuardrailEngine } from './guardrails/guardrail-engine'
 import { applyReviewDecision } from './review/apply-review'
@@ -263,12 +268,23 @@ export function createUtilityRuntime(options?: {
   if (options?.onAgentSessionStatus) {
     agentSessions.onStatus(options.onAgentSessionStatus)
   }
+  // 05D D2：Workflow 宿主的真实依赖——Project Loop 的工作流启动路径、四个 Workflow 管家工具与宿主登记处
+  // 共用这一个对象。注册表里现在没有任何已登记的执行器：内置 Kit 只有 agent 步骤（经真实委派端口执行），
+  // 带工具步骤的 Kit 在目录层就判为不可用。授权清单取自项目里已确认的工作流任务：用户确认计划就是
+  // 对相应能力的批准，任务取消后随之收回；启动本身还要宿主开关 ADE_WORKFLOW_KIT_START=1。
+  const workflowHostDeps: WorkflowHostDeps = {
+    registry: new ExecutorRegistry(),
+    sessions: agentSessions,
+    dataDir,
+    authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
+  }
   const bot = createBotRuntime({
     store,
     guardrails,
     dataDir,
     sessions: agentSessions,
     agentSessions,
+    workflowHostDeps,
     getSkills: () => {
       skills = safeLoadSkills(skillsDir)
       return skills
@@ -276,6 +292,25 @@ export function createUtilityRuntime(options?: {
   })
   // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
   agentSessions.setBotToolHandlers(bot.toolHandlers)
+
+  /**
+   * 05D D2：手动启动工作流任务与 Project Loop 走同一条路由（规格 §4.2）。声明了工作流执行的任务经启动路径
+   * 登记后立即返回——不是 {task, run}，不伪造 AgentRun；被拒的原因与处理办法原样抛给调用方。
+   * 普通任务返回 null，交给通用执行器。
+   */
+  async function startWorkflowManually(params: unknown): Promise<WorkflowAcceptedResult | null> {
+    const rec = asRecord(params)
+    const taskId = Array.isArray(params)
+      ? String(params[0] ?? '')
+      : typeof params === 'string'
+        ? params
+        : String(rec.taskId ?? '')
+    const task = taskId ? store.getTask(taskId) : null
+    if (!task || !declaresWorkflowExecution(store, task)) return null
+    const outcome = await bot.startWorkflowTask(task.id)
+    if (outcome.kind === 'rejected') throw new Error(`${outcome.reason}。${outcome.resolution}`)
+    return outcome
+  }
 
   // 启动时先恢复上一次运行留下的 Manager 事件租约：处理中退出的回合不会再有人提交（INT-15）。
   // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。
@@ -722,6 +757,9 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.TASKS_RUN_EXECUTOR: {
         // 技能库随执行器调用一起传入：任务挂载的技能手册才能进模型提示词
         const executorSkills = safeLoadSkills(skillsDir)
+        // 05D D2：工作流任务走启动路径（登记后立即返回）；普通任务照旧交给通用执行器
+        const workflowStarted = await startWorkflowManually(params)
+        if (workflowStarted) return workflowStarted
         if (typeof params === 'string') {
           return await runTaskExecutor({
             store,

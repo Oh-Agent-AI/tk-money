@@ -29,8 +29,7 @@ import {
   nonAutomaticReason,
   parseProposedExecution,
   parseTaskExecution,
-  workflowContractIssues,
-  WORKFLOW_START_PENDING_MARK
+  workflowContractIssues
 } from '../../shared/execution'
 import { proposedExecutionZod } from '../contract-zod'
 
@@ -308,7 +307,7 @@ describe('分类：工作流任务是独立的一种分发，不可自动认领�
     expect(dispatch).toEqual({ kind: 'workflow', executorId: 'workflow_kit', execution, workflow: execution.workflow })
     expect(canAutoExecute(taskOf(execution))).toBe(false)
     expect(executionRuntimeGapReason(taskOf(execution), 'local_builtin')).toBeNull()
-    expect(nonAutomaticReason(taskOf(execution))).toContain(WORKFLOW_START_PENDING_MARK)
+    expect(nonAutomaticReason(taskOf(execution))).toContain('只能由 Project Loop 的工作流启动路径启动')
     expect(nonAutomaticReason(taskOf(execution))).toContain('research-report@1.0.0')
     expect(nonAutomaticReason(taskOf(execution))).toContain('不会改交通用 Agent')
     expect(executionBadge(execution)).toBe('内置 · 工作流 Kit research-report@1.0.0')

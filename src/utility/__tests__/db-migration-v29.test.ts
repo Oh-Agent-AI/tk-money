@@ -111,7 +111,7 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 40, name: 'workflow_run_records_v40' })
+      expect(rows.at(-1)).toEqual({ version: 41, name: 'workflow_task_starts_v41' })
       expect(rows.filter((row) => row.version >= 28)).toEqual([
         { version: 28, name: 'cost_authorization_v28' },
         { version: 29, name: 'plan_preview_persistence_v29' },
@@ -125,7 +125,8 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
         { version: 37, name: 'agent_session_run_links_v37' },
         { version: 38, name: 'worker_lease_stop_gate_v38' },
         { version: 39, name: 'run_stop_block_v39' },
-        { version: 40, name: 'workflow_run_records_v40' }
+        { version: 40, name: 'workflow_run_records_v40' },
+        { version: 41, name: 'workflow_task_starts_v41' }
       ])
       expect(tableColumns(upgraded, 'plan_previews')).toEqual(PLAN_PREVIEW_COLUMNS)
       expect(tableColumns(upgraded, 'plan_confirmations')).toEqual(PLAN_CONFIRMATION_COLUMNS)

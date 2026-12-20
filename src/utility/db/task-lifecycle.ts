@@ -19,7 +19,13 @@ import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './st
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
-import { workflowBatchStatus, type WorkflowBatchStatus, type WorkflowRunRow } from './workflow-runs'
+import {
+  cancelWorkflowRunsOfTask,
+  notifyWorkflowRunsCancelled,
+  workflowBatchStatus,
+  type WorkflowBatchStatus,
+  type WorkflowRunRow
+} from './workflow-runs'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 
@@ -738,6 +744,17 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
            WHERE task_id = ? AND kind = 'publish_confirm' AND status IN ('pending', 'approved')`
         )
         .run(now, existing.id)
+
+      // 05D D2：任务取消传导到它名下还没结束的工作流运行——先把取消意图落库（含暂停与旧修订），
+      // 再让本进程里推进它们的协调器立刻停止。历史终态不动。
+      if (declaresWorkflowExecution(store, existing)) {
+        const cancelledRuns = cancelWorkflowRunsOfTask(store, existing.id, { now })
+        notifyWorkflowRunsCancelled(
+          store,
+          existing.projectId,
+          cancelledRuns.map((run) => run.id)
+        )
+      }
     }
 
     if (toStatus === 'done' && (existing.taskType === 'research' || existing.taskType === 'content')) {
