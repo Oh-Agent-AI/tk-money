@@ -13,7 +13,8 @@ function resultOf(rework: ReviewTaskResult['receipt']['rework'], message: string
       rework,
       message,
       runId: rework === 'started' ? 'run-1' : null,
-      runStatus: rework === 'started' ? 'succeeded' : null
+      runStatus: rework === 'started' ? 'succeeded' : null,
+      workflowRunId: null
     }
   }
 }

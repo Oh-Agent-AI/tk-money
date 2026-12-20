@@ -40,7 +40,8 @@ function reviewReceipt(
   rework: ReviewTaskReceipt['rework'],
   message: string,
   runId: string | null = null,
-  runStatus: ReviewTaskReceipt['runStatus'] = null
+  runStatus: ReviewTaskReceipt['runStatus'] = null,
+  workflowRunId: string | null = null
 ): ReviewTaskReceipt {
   return {
     decision,
@@ -50,7 +51,8 @@ function reviewReceipt(
     rework,
     message,
     runId,
-    runStatus
+    runStatus,
+    workflowRunId
   }
 }
 
@@ -78,8 +80,12 @@ export async function applyReviewDecision(
     rework: ReviewTaskReceipt['rework'],
     message: string,
     runId: string | null = null,
-    runStatus: ReviewTaskReceipt['runStatus'] = null
-  ): ReviewTaskResult => ({ task, receipt: reviewReceipt(deps.store, task, 'reject', rework, message, runId, runStatus) })
+    runStatus: ReviewTaskReceipt['runStatus'] = null,
+    workflowRunId: string | null = null
+  ): ReviewTaskResult => ({
+    task,
+    receipt: reviewReceipt(deps.store, task, 'reject', rework, message, runId, runStatus, workflowRunId)
+  })
 
   const dispatch = classifyExecution(reviewed)
   if (dispatch.kind === 'workflow') {
@@ -112,13 +118,50 @@ export async function applyReviewDecision(
     if (!deps.requestWorkflowScheduling) return schedulingFailed('宿主未提供项目调度入口')
 
     try {
+      const priorRunIds = new Set(deps.store.listWorkflowRuns({ taskId: reviewed.id }).map((run) => run.id))
       const scheduling = deps.requestWorkflowScheduling(reviewed.projectId)
+      const latestTask = deps.store.getTask(reviewed.id) ?? reviewed
+      if (!scheduling.accepted && scheduling.blockedReason) {
+        return finish(
+          latestTask,
+          'pending_manual',
+          `已退回待修改（尚未自动执行）：${scheduling.blockedReason}`
+        )
+      }
       if (!scheduling.accepted) return schedulingFailed('项目执行循环没有确认接收')
+
+      const createdRun = deps.store.listWorkflowRuns({ taskId: reviewed.id })
+        .filter((run) => !priorRunIds.has(run.id))
+        .at(-1)
+      if (createdRun) {
+        const message = `已退回并登记新的 Workflow 返工运行 ${createdRun.id}（修订 r${createdRun.revision}）；运行由宿主在后台推进`
+        deps.store.recordActivity({
+          projectId: latestTask.projectId,
+          accountTrackId: latestTask.accountTrackId,
+          taskId: latestTask.id,
+          actor: input.actor ?? 'user',
+          action: 'task.review_rework_started',
+          eventType: 'review_rework_started',
+          decision: 'allowed',
+          reason: message,
+          metadata: { workflowRunId: createdRun.id, revision: createdRun.revision }
+        })
+        return finish(latestTask, 'started', message, null, null, createdRun.id)
+      }
+      if (latestTask.status === 'needs_you' || latestTask.status === 'failed' || latestTask.status === 'cancelled') {
+        return schedulingFailed(
+          latestTask.blockedReason ?? latestTask.errorMessage ?? `任务已变为 ${latestTask.status}，但没有登记新的 Workflow 运行`
+        )
+      }
+      if (latestTask.status !== 'todo') {
+        return schedulingFailed(`任务当前为 ${latestTask.status}，但没有登记新的 Workflow 运行`)
+      }
+
       const message = `已退回，Project Loop 已接收返工调度（${scheduling.alreadyRunning ? '项目循环正在运行' : '已唤醒项目循环'}）：任务等待启动，当前尚未登记新的 Workflow 运行`
       deps.store.recordActivity({
-        projectId: reviewed.projectId,
-        accountTrackId: reviewed.accountTrackId,
-        taskId: reviewed.id,
+        projectId: latestTask.projectId,
+        accountTrackId: latestTask.accountTrackId,
+        taskId: latestTask.id,
         actor: input.actor ?? 'user',
         action: 'task.review_rework_queued',
         eventType: 'review_rework_queued',
@@ -126,7 +169,7 @@ export async function applyReviewDecision(
         reason: message,
         metadata: { alreadyRunning: scheduling.alreadyRunning }
       })
-      return finish(reviewed, 'queued', message)
+      return finish(latestTask, 'queued', message)
     } catch (err) {
       return schedulingFailed(err instanceof Error ? err.message : String(err))
     }
