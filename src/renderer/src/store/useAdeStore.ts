@@ -41,6 +41,7 @@ import type {
 } from '@shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX, isWorkflowAcceptedResult } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
+import { workflowDecisionRelayNote } from '../lib/workflow-decision'
 import type {
   WorkflowTaskActionInput,
   WorkflowTaskStatusView
@@ -176,6 +177,15 @@ interface AdeState {
    */
   runWorkflowAction: (input: WorkflowTaskActionInput) => Promise<Record<string, unknown> | null>
   /**
+   * 05D D4 复审修正 D4-01：审批停靠点上的决定——裁决那张确认卡。宿主核对动作是停靠点给出的
+   * 动作之一，记录人的裁决并把它应用到运行；被拒时返回 null 并把原因写进 error。
+   */
+  resolveWorkflowDecision: (
+    approvalId: string,
+    action: string,
+    note?: string
+  ) => Promise<Approval | null>
+  /**
    * V1.5-02：拉取任务协作摘要并写缓存；失败返回 null 不打断看板渲染。
    * onLoaded 在写缓存之前调用，调用方据此记下这次读取对应的运行证据。
    */
@@ -237,6 +247,10 @@ let runtimeDetectInFlight = 0
 
 // 在途的协作摘要请求：同一任务只发一次，多个看板/详情同时需要时共用同一个响应
 const collaborationInFlight = new Map<string, Promise<TaskCollaborationSummaryView | null>>()
+
+// 05D D4 复审修正 D4-03：工作流状态视图的请求序号。同一个任务先后多次拉取（挂载、自动刷新、
+// 手动刷新、动作之后）时只让最后一次的结果落地——慢的旧请求回来得晚也不覆盖新状态。
+const workflowStatusRequests = new Map<string, number>()
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -403,6 +417,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
     loadProjectData: async (projectId: string) => {
       const seq = ++projectLoadSeq
       const isProjectSwitch = get().selectedProjectId !== projectId
+      // 换项目之后，上一个项目里还没回来的工作流状态请求不再落地
+      if (isProjectSwitch) workflowStatusRequests.clear()
 
       set({
         selectedProjectId: projectId,
@@ -947,17 +963,50 @@ export const useAdeStore = create<AdeState>((set, get) => {
     },
 
     // 05D D4：工作流状态视图按需拉取并缓存；失败静默返回 null（详情如实显示「查不到」，不弹全局错误）
+    // 05D D4 复审修正 D4-03：同一个任务只让最后一次请求的结果落地，旧请求回来得晚不覆盖新状态
     loadWorkflowStatus: async (taskId: string) => {
+      const seq = (workflowStatusRequests.get(taskId) ?? 0) + 1
+      workflowStatusRequests.set(taskId, seq)
+      const superseded = (): boolean => workflowStatusRequests.get(taskId) !== seq
       try {
         const view = await window.ade.tasks.workflowStatus(taskId)
-        set((s) => ({
-          workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: view }
-        }))
+        if (!superseded()) {
+          set((s) => ({
+            workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: view }
+          }))
+        }
         return view
       } catch (err) {
-        set((s) => ({
-          workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: null }
-        }))
+        if (!superseded()) {
+          set((s) => ({
+            workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: null }
+          }))
+          set({ error: extractErrorMessage(err) })
+        }
+        return null
+      }
+    },
+
+    // 05D D4 复审修正 D4-01：决定在确认卡上做。宿主核对动作、记录人的裁决并应用到运行；
+    // 提示里如实说有没有应用，不把「没应用」说成「已放行」
+    resolveWorkflowDecision: async (approvalId, action, note) => {
+      set({ error: null })
+      try {
+        const updated = await window.ade.approvals.resolve(
+          approvalId,
+          action === 'approve' ? 'approved' : 'rejected',
+          note,
+          action
+        )
+        await syncProjectOperationalData(updated.projectId)
+        set({
+          notice:
+            workflowDecisionRelayNote(updated)?.text ??
+            `决定已记录（${action}）；运行还没有应用它，稍后会由宿主或管家转达`
+        })
+        if (updated.taskId) await get().loadWorkflowStatus(updated.taskId)
+        return updated
+      } catch (err) {
         set({ error: extractErrorMessage(err) })
         return null
       }
@@ -1193,12 +1242,19 @@ export const useAdeStore = create<AdeState>((set, get) => {
       try {
         const updated = await window.ade.approvals.resolve(id, status, note)
         await syncProjectOperationalData(updated.projectId)
+        // 05D D4 复审修正 D4-01：工作流审批卡裁决后宿主立刻把人的决定应用到运行，提示里如实说应用结果
+        const relayNote = workflowDecisionRelayNote(updated)
         set({
           notice:
-            status === 'approved'
-              ? `审批「${updated.title}」已批准放行`
-              : status === 'invalidated' ? `审批「${updated.title}」已撤销` : `审批「${updated.title}」已驳回`
+            (updated.kind === 'workflow_decision' && relayNote
+              ? `审批「${updated.title}」：${relayNote.text}`
+              : status === 'approved'
+                ? `审批「${updated.title}」已批准放行`
+                : status === 'invalidated' ? `审批「${updated.title}」已撤销` : `审批「${updated.title}」已驳回`)
         })
+        if (updated.kind === 'workflow_decision' && updated.taskId) {
+          await get().loadWorkflowStatus(updated.taskId)
+        }
       } catch (err) {
         set({ error: extractErrorMessage(err) })
       }

@@ -125,7 +125,12 @@ import {
 } from './executor/task-executor'
 import type { WorkflowHostDeps } from './executor/workflow-host'
 import { workflowAuthorityFor } from './executor/workflow-start'
-import { buildWorkflowTaskStatusView } from './executor/workflow-task-view'
+import {
+  auditWorkflowActionRefusal,
+  buildWorkflowTaskStatusView,
+  workflowActionTargetRefusal
+} from './executor/workflow-task-view'
+import { resolveApprovalRequest } from './bot/workflow-decision-approval'
 import { declaresWorkflowExecution } from './db/task-lifecycle'
 import { ExecutorRegistry } from '../shared/workflow/executor-registry'
 import { reconcileStopBlockedTask } from './db/worker-collaboration-wiring'
@@ -840,6 +845,9 @@ export function createUtilityRuntime(options?: {
       // 05D D4：任务详情上的受控动作（取消 / 决定 / 重试）。项目身份从任务行取——
       // 界面传来的字段不是项目身份；校验、审计与幂等语义全部复用管家工具的宿主执行器，
       // 界面上能点出来的动作宿主还会再核对一遍（归属、候选摘要、取消与对账规则不变）。
+      // 05D D4 复审修正 D4-02：入口先核对运行登记在这个任务名下、修订一致、条目在清单里——
+      // 同项目里别的任务的运行不算；拒绝不碰目标运行，留审计。决定只转达确认卡上人的决定
+      // （复审修正 D4-01）：界面给的是 approvalId，不是动作与候选摘要。
       case IPC_CHANNELS.TASKS_WORKFLOW_ACTION: {
         const rec = asRecord(params)
         const actionTaskId = String(rec.taskId ?? '').trim()
@@ -847,24 +855,34 @@ export function createUtilityRuntime(options?: {
         if (!actionTask) throw new Error(`任务不存在：${actionTaskId}`)
         const actionProjectId = actionTask.projectId
         const kind = String(rec.kind ?? '')
+        if (kind !== 'cancel' && kind !== 'retry' && kind !== 'decision') {
+          throw new Error(`未知的工作流动作：${kind}`)
+        }
+        const actionTarget = {
+          kind,
+          runId: String(rec.runId ?? '').trim(),
+          itemId: kind === 'retry' || kind === 'decision' ? String(rec.itemId ?? '').trim() : null,
+          revision: rec.revision
+        }
+        const refusal = workflowActionTargetRefusal(store, actionTask, actionTarget)
+        if (refusal) {
+          auditWorkflowActionRefusal(store, actionTask, actionTarget, refusal)
+          throw new Error(refusal)
+        }
         if (kind === 'cancel') {
-          return await bot.toolHandlers.workflowCancel(actionProjectId, {
-            runId: String(rec.runId ?? '').trim()
-          })
+          return await bot.toolHandlers.workflowCancel(actionProjectId, { runId: actionTarget.runId })
         }
         if (kind === 'retry') {
           return await bot.toolHandlers.workflowRetry(actionProjectId, {
-            runId: String(rec.runId ?? '').trim(),
-            itemId: String(rec.itemId ?? '').trim()
+            runId: actionTarget.runId,
+            itemId: actionTarget.itemId!
           })
         }
         if (kind === 'decision') {
           return await bot.toolHandlers.workflowDecision(actionProjectId, {
-            runId: String(rec.runId ?? '').trim(),
-            itemId: String(rec.itemId ?? '').trim(),
-            action: String(rec.decisionAction ?? '').trim(),
-            digest: String(rec.digest ?? '').trim(),
-            note: String(rec.note ?? '').trim() || `CEO 在任务详情里做出决定：${String(rec.decisionAction ?? '')}`
+            runId: actionTarget.runId,
+            itemId: actionTarget.itemId!,
+            approvalId: String(rec.approvalId ?? '').trim()
           })
         }
         throw new Error(`未知的工作流动作：${kind}`)
@@ -1205,10 +1223,16 @@ export function createUtilityRuntime(options?: {
           )
         }
         const rec = asRecord(params)
-        return store.resolveApproval(
-          String(rec.approvalId),
-          resolveStatus,
-          rec.note as string | undefined
+        // 05D D4 复审修正 D4-01：工作流审批卡（kind = workflow_decision）裁决后立刻把人的决定应用到运行；
+        // 其它种类走原路径。动作与候选摘要由宿主从卡上取，界面只给 approvalId、裁决与可选的动作。
+        return resolveApprovalRequest(
+          { store, workflowHandlers: workflowHostDeps ? bot.toolHandlers : null },
+          {
+            approvalId: String(rec.approvalId),
+            status: resolveStatus,
+            note: rec.note as string | undefined,
+            ...(typeof rec.action === 'string' && rec.action.trim() ? { action: rec.action.trim() } : {})
+          }
         )
       }
 

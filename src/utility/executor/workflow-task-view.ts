@@ -3,11 +3,15 @@
  *
  * 数据只来自宿主自己的记录：运行行与冻结清单（分母）、条目状态投影（成功 / 阻塞）、
  * 运行交付表（D3 的候选与版本），以及运行在本进程推进时的协调器实时状态
- * （未决调用、推进次数、待审候选摘要——库里不带这些，如实标未知）。
+ * （未决调用、推进次数、待审停靠——库里不带这些，如实标未知）。
  * 身份从任务行取：projectId 由任务归属决定，调用方给不了也改不了项目身份。
  * 可执行动作按状态投影推导：终态批次不给取消；库里-only 的运行不给重试与决定
  * （推进它的实例才接得动，界面上放了也只会被宿主拒绝）。「提取为模板」属 M2，
  * 这里不出现；临时流程属 M1，同样不在这里。
+ * 05D D4 复审修正 D4-01：审批停靠点上的决定由人在确认卡（approvals 里 kind = workflow_decision）
+ * 上做出——条目停在审批且这次停靠有等人的确认卡时，界面给出去裁决那张卡的按钮；
+ * 候选摘要只留在宿主侧做身份与版本匹配，不经界面传递。
+ * 05D D4 复审修正 D4-02：动作入口先核对运行登记在这个任务名下、修订一致、条目在清单里。
  */
 import type { WorkflowTaskActionView, WorkflowTaskStatusView } from '../../shared/workflow-view-contracts'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
@@ -20,6 +24,7 @@ import {
   type WorkflowBatchStatus
 } from '../db/workflow-runs'
 import { getProjectWorkflowHost, isWorkflowRunLocal, type WorkflowHostDeps } from './workflow-host'
+import { workflowDecisionConfirmationView } from '../bot/workflow-decision-approval'
 import type { AdeStore } from '../db/store'
 
 /** 本进程推进时才看得到的实时细节；库里-only 的运行全部按未知（null）处理。 */
@@ -53,14 +58,20 @@ function liveItemDetailOf(
     const entry = getProjectWorkflowHost(store, projectId, deps).coordinator.status(runId).items
       .find((item) => item.itemId === itemId)
     if (!entry) return storedItemDetail
+    const review = entry.pendingReview
+    const confirmation = review
+      ? workflowDecisionConfirmationView(store, projectId, runId, itemId, review)
+      : null
     return {
       unresolvedCalls: entry.unresolvedCalls?.length ?? null,
       drives: entry.drives,
-      pendingDecision: entry.pendingReview
+      pendingDecision: review
         ? {
-            stepId: entry.pendingReview.stepId,
-            actions: entry.pendingReview.actions,
-            candidateDigest: entry.pendingReview.candidateDigest
+            stepId: review.stepId,
+            actions: review.actions,
+            candidateDigest: review.candidateDigest,
+            approvalId: confirmation!.approvalId,
+            approvalStatus: confirmation!.approvalStatus
           }
         : null,
       error: entry.error ?? null
@@ -94,16 +105,17 @@ function availableActionsOf(
     ) {
       actions.push({ kind: 'retry', runId, itemId: item.itemId, label: `重试条目 ${item.itemId}` })
     }
-    // 决定只转交与当前候选匹配的人工决定：候选摘要来自状态投影，库里-only 的运行给不出摘要
-    if (local && item.pendingDecision) {
-      for (const decision of item.pendingDecision.actions) {
+    // 决定在确认卡上做：条目停在审批、这次停靠有等人的卡时，卡上给出的每个动作一个按钮（点击 = 人去裁决那张卡）
+    const decision = item.pendingDecision
+    if (local && decision && decision.approvalId !== null && decision.approvalStatus === 'pending') {
+      for (const action of decision.actions) {
         actions.push({
           kind: 'decision',
           runId,
           itemId: item.itemId,
-          action: decision,
-          digest: item.pendingDecision.candidateDigest,
-          label: `${item.itemId}：${decision}`
+          action,
+          approvalId: decision.approvalId,
+          label: `${item.itemId}：${action}`
         })
       }
     }
@@ -150,6 +162,7 @@ export function buildWorkflowTaskStatusView(
   }))
   return {
     taskId: task.id,
+    projectId: task.projectId,
     runId: run.id,
     requestId: run.requestId,
     kitId: run.kitId,
@@ -167,4 +180,72 @@ export function buildWorkflowTaskStatusView(
     candidates,
     availableActions: availableActionsOf(run.id, batchStatus, items, local)
   }
+}
+
+/** 任务详情的动作入口拿到的标识（界面给的，不是宿主查出来的）。 */
+export interface WorkflowActionTargetInput {
+  readonly kind: string
+  readonly runId: string
+  /** 取消不针对条目；重试与决定必须带。 */
+  readonly itemId: string | null
+  /** 界面必须带上状态视图里的修订：状态变了就拒绝，不让旧界面上的按钮操作新的修订。 */
+  readonly revision: unknown
+}
+
+/**
+ * 05D D4 复审修正 D4-02：动作入口先核对「这个动作指向的是不是这个任务的运行」——
+ * 运行行存在于任务所属的项目、登记在这个任务名下（run.taskId === task.id）、修订与界面看到的
+ * 一致、条目在这次运行的冻结清单里。任何一项对不上都返回拒绝原因（调用方据此拒绝、留审计，
+ * 不碰目标运行）；全部对得上返回 null。别的项目的运行与查无是同一句话，不带出别的项目的状态。
+ */
+export function workflowActionTargetRefusal(
+  store: AdeStore,
+  task: { readonly id: string; readonly projectId: string },
+  input: WorkflowActionTargetInput
+): string | null {
+  if (!input.runId) return '缺少运行标识：动作必须带上状态视图里的运行标识'
+  const run = store.getWorkflowRun(input.runId)
+  if (!run || run.projectId !== task.projectId) {
+    return `运行 ${input.runId} 不存在于当前项目，不能执行工作流动作`
+  }
+  if (run.taskId !== task.id) {
+    return `运行 ${input.runId} 不属于任务 ${task.id}：它登记在${run.taskId ? `任务 ${run.taskId}` : '别的任务'}名下，不能从这个任务执行工作流动作`
+  }
+  if (typeof input.revision !== 'number' || !Number.isInteger(input.revision)) {
+    return '缺少修订号：动作必须带上状态视图里的修订'
+  }
+  if (input.revision !== run.revision) {
+    return `运行 ${input.runId} 的当前修订是 ${run.revision}，界面给的是 ${input.revision}：状态已经变化，请刷新后重试`
+  }
+  if (input.itemId !== null) {
+    if (!input.itemId) return '缺少条目标识：重试与决定必须带上条目'
+    if (!listWorkflowItems(store, run.id).some((item) => item.itemId === input.itemId)) {
+      return `条目 ${input.itemId} 不在运行 ${input.runId} 的清单里`
+    }
+  }
+  return null
+}
+
+/** 动作入口的拒绝留痕：记在任务自己的项目下，只带界面给的标识与拒绝原因，不带目标运行的状态。 */
+export function auditWorkflowActionRefusal(
+  store: AdeStore,
+  task: { readonly id: string; readonly projectId: string },
+  input: WorkflowActionTargetInput,
+  reason: string
+): void {
+  store.recordActivity({
+    projectId: task.projectId,
+    taskId: task.id,
+    actor: 'user',
+    action: 'workflow.action_refused',
+    eventType: 'workflow_action_refused',
+    decision: 'blocked',
+    reason,
+    metadata: {
+      kind: input.kind,
+      runId: input.runId,
+      ...(input.itemId ? { itemId: input.itemId } : {}),
+      ...(typeof input.revision === 'number' ? { revision: input.revision } : {})
+    }
+  })
 }

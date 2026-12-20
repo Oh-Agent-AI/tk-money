@@ -499,7 +499,9 @@ export interface AdeRendererApi {
     resolve(
       approvalId: string,
       status: 'approved' | 'rejected' | 'invalidated',
-      note?: string
+      note?: string,
+      /** 05D D4：工作流审批卡上人选的动作（停靠点给出的动作之一）；其它种类的审批卡不传。 */
+      action?: string
     ): Promise<Approval>
   }
   guardrails: {

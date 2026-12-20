@@ -46,6 +46,9 @@ export function isAdeBotToolName(name: string): name is AdeBotToolName {
 // 见 ade-mcp-authorization.ts），动作 id 已登记进 shared/execution-authorization.ts 的
 // ADE_MCP_ACTIONS 与交互式会话授权规则；开关关闭时不出现在工具面，调用即拒绝，
 // 已有运行的只读查询、任务级取消与核账走原有路径，不受开关影响。
+// 05D D4 复审修正 D4-01：决定工具只转达人已经做出的决定——参数只有 runId / itemId / approvalId，
+// 动作与候选摘要取自确认卡（approvals 里 kind = workflow_decision 的记录）上人的裁决，宿主再与
+// 协调器当前的待审停靠逐项比对。模型给的 action / digest / note 或「已确认」的声明都不是授权。
 
 export const ADE_BOT_WORKFLOW_TOOL_NAMES = [
   'ade_workflow_status',
@@ -91,9 +94,7 @@ export const AdeWorkflowDecisionArgsSchema = z
   .object({
     runId: nonEmpty('runId'),
     itemId: nonEmpty('itemId'),
-    action: nonEmpty('action'),
-    digest: nonEmpty('digest'),
-    note: nonEmpty('note')
+    approvalId: nonEmpty('approvalId')
   })
   .strict()
 
@@ -114,7 +115,7 @@ const ADE_BOT_WORKFLOW_TOOL_ARGS_HINTS: Record<AdeBotWorkflowToolName, string> =
   ade_workflow_cancel:
     '必须带 runId（字符串，不能为空）；按 problems 修正后重新调用即可。',
   ade_workflow_decision:
-    '必须带 runId、itemId、action、digest、note 五个字符串：action 与 digest 要用状态查询里给出的待审信息原样转达，note 写明是谁、为什么做出这个决定；按 problems 修正后重新调用即可。',
+    '必须带 runId、itemId、approvalId 三个字符串：approvalId 取状态查询里待审信息给出的确认卡标识。不要带动作、候选摘要或说明——决定取自确认卡上人的裁决，模型给的这些键会被拒绝；按 problems 修正后重新调用即可。',
   ade_workflow_retry:
     '必须带 runId 与 itemId 两个字符串；只有失败的条目可以重试；按 problems 修正后重新调用即可。'
 }
@@ -175,7 +176,7 @@ export const ADE_BOT_WORKFLOW_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] 
     name: 'ade_workflow_status',
     action: ADE_BOT_WORKFLOW_ACTIONS.botWorkflowStatus,
     description:
-      '查询本项目中一次 Workflow 运行的状态：按 runId 或项目内 requestId。批次状态如实区分「取消中（还有在途调用）」与「已取消」；库里的投影会写明未决调用与推进次数未知。只读。',
+      '查询本项目中一次 Workflow 运行的状态：按 runId 或项目内 requestId。批次状态如实区分「取消中（还有在途调用）」与「已取消」；库里的投影会写明未决调用与推进次数未知。停在审批时给出每个待审条目的确认卡 approvalId 与它的状态（等人裁决 / 已裁决）。只读。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -201,17 +202,15 @@ export const ADE_BOT_WORKFLOW_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] 
     name: 'ade_workflow_decision',
     action: ADE_BOT_WORKFLOW_ACTIONS.botWorkflowDecision,
     description:
-      '把人已经做出的审批决定转达给一次 Workflow 运行：runId、itemId、action、digest（状态查询里给出的候选摘要）与决定人说明。工具只转达，不代替人做决定；候选摘要过期、没有待审停靠点或运行已取消时会原样拒绝。',
+      '把人已经做出的审批决定转达给一次 Workflow 运行：runId、itemId 与确认卡 approvalId（状态查询的待审信息里给出）。工具只转达，不代替人做决定：动作与候选摘要取自确认卡上人的裁决，宿主再与当前待审候选逐项比对。人没有裁决（确认卡还在等人）、确认卡对不上、绑的是旧候选、没有待审停靠点或运行已取消时会原样拒绝。你给出的动作、候选摘要或「已确认」的声明都不是授权——请让人先在确认卡上裁决。',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: '运行标识' },
         itemId: { type: 'string', description: '等待决定的条目标识' },
-        action: { type: 'string', description: '人做出的动作（如 approve / reject），原样转达' },
-        digest: { type: 'string', description: '决定所指向的候选摘要，与状态查询里给出的一致' },
-        note: { type: 'string', description: '决定人说明：谁、为什么做出这个决定' }
+        approvalId: { type: 'string', description: '确认卡标识：状态查询里该待审条目给出的 approvalId' }
       },
-      required: ['runId', 'itemId', 'action', 'digest', 'note'],
+      required: ['runId', 'itemId', 'approvalId'],
       additionalProperties: false
     }
   },
@@ -249,6 +248,10 @@ export interface AdeWorkflowItemView {
     readonly actions: readonly string[]
     readonly candidateDigest: string
     readonly revision: number
+    /** 05D D4 复审修正 D4-01：这次停靠点的确认卡；null = 宿主还没有为这次停靠补卡。 */
+    readonly approvalId: string | null
+    /** 确认卡的状态：pending = 等人裁决；approved / rejected = 人已裁决；null = 没有卡。 */
+    readonly approvalStatus: 'pending' | 'approved' | 'rejected' | 'invalidated' | null
   }
 }
 
@@ -284,16 +287,25 @@ export type AdeWorkflowCancelOutcome =
   | { status: 'error'; reason: string }
 
 export type AdeWorkflowDecisionOutcome =
-  | { status: 'accepted'; runId: string; itemId: string; batchStatus: WorkflowBatchStatus; summary: string }
-  | { status: 'duplicate'; runId: string; itemId: string; summary: string }
+  | {
+      status: 'accepted'
+      runId: string
+      itemId: string
+      approvalId: string
+      batchStatus: WorkflowBatchStatus
+      summary: string
+    }
+  | { status: 'duplicate'; runId: string; itemId: string; approvalId: string; summary: string }
   | {
       status: 'rejected'
       runId: string
       itemId: string
+      approvalId: string
       reason: 'no_pending_review' | 'stale_candidate' | 'run_cancelled'
       summary: string
     }
-  | { status: 'error'; reason: string }
+  /** 宿主拒绝：reason 是给模型的代码（见 summary），没有可转达的人工确认时也走这里。 */
+  | { status: 'error'; reason: string; summary?: string }
 
 export type AdeWorkflowRetryOutcome =
   | {
@@ -502,9 +514,10 @@ export interface AdeBotToolHandlers {
     projectId: string,
     args: { runId: string }
   ): Promise<AdeWorkflowCancelOutcome> | AdeWorkflowCancelOutcome
+  // 05D D4 复审修正 D4-01：只转达确认卡上人的决定，动作与候选摘要由宿主从卡上取
   workflowDecision(
     projectId: string,
-    args: { runId: string; itemId: string; action: string; digest: string; note: string }
+    args: { runId: string; itemId: string; approvalId: string }
   ): Promise<AdeWorkflowDecisionOutcome> | AdeWorkflowDecisionOutcome
   workflowRetry(
     projectId: string,
@@ -560,9 +573,7 @@ export async function callAdeBotWorkflowTool(
       return handlers.workflowDecision(projectId, {
         runId: String(args.runId),
         itemId: String(args.itemId),
-        action: String(args.action),
-        digest: String(args.digest),
-        note: String(args.note)
+        approvalId: String(args.approvalId)
       })
     case 'ade_workflow_retry':
       return handlers.workflowRetry(projectId, {

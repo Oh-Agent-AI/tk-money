@@ -40,6 +40,8 @@ import type { TurnHandlerDeps } from '../bot/turns'
 import { createBotToolHandlers } from '../bot/tool-handlers'
 import { getProjectWorkflowHost, disposeProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
 import { buildWorkflowTaskStatusView } from '../executor/workflow-task-view'
+import { ensureWorkflowDecisionApproval } from '../bot/workflow-decision-approval'
+import { resolveApproval } from '../db/approvals'
 import { createFixtureRegistry, type FixtureRegistry } from './helpers/workflow-kit-fixture'
 import { planAndConfirm, RUN_DEFAULTS } from './helpers/workflow-run-fixture'
 
@@ -300,15 +302,16 @@ describe('05D D4 · buildWorkflowTaskStatusView（任务详情只读视图）', 
     }
   })
 
-  it('本地运行：分母 / 成功 / 阻塞计数如实，停在审批时给出决定动作与候选摘要', async () => {
+  it('本地运行：分母 / 成功 / 阻塞计数如实；停在审批时还没有确认卡就不给决定按钮，补卡之后每个动作一个按钮（指向确认卡，不带候选摘要）', async () => {
     const fx = setupView()
     try {
       const assoc = fx.startRun('view-paused')
       await waitFor(() => fx.host.coordinator.status(assoc.runId).batchStatus === 'paused')
-      const view = buildWorkflowTaskStatusView(fx.store, fx.task.id, fx.deps)
+      let view = buildWorkflowTaskStatusView(fx.store, fx.task.id, fx.deps)
       expect(view).not.toBeNull()
       if (!view) return
       expect(view.source).toBe('memory')
+      expect(view.projectId).toBe(fx.projectId)
       expect(view.runId).toBe(assoc.runId)
       expect(view.revision).toBe(assoc.revision)
       // 分母 = 冻结清单条目数
@@ -317,15 +320,33 @@ describe('05D D4 · buildWorkflowTaskStatusView（任务详情只读视图）', 
       expect(view.completedCount).toBe(0)
       expect(view.blockedCount).toBe(1)
       const waiting = view.items[0]!
-      expect(waiting.pendingDecision?.stepId).toBe('gate')
-      expect(waiting.pendingDecision?.candidateDigest.length).toBeGreaterThan(0)
-      // 本地运行 + 停在审批：取消与决定（approve / reject，带候选摘要）都在动作清单里；条目没失败所以没有重试
-      const kinds = view.availableActions.map((action) => action.kind)
-      expect(kinds).toContain('cancel')
-      const decisions = view.availableActions.filter((action) => action.kind === 'decision')
-      expect(decisions.map((action) => (action as { action: string }).action).sort()).toEqual(['approve', 'reject'])
-      expect(decisions.every((action) => (action as { digest: string }).digest === waiting.pendingDecision!.candidateDigest)).toBe(true)
-      expect(kinds).not.toContain('retry')
+      expect(waiting.pendingDecision).toMatchObject({ stepId: 'gate', approvalId: null, approvalStatus: null })
+      // 还没有确认卡（05D D4 复审修正 D4-01）：条目如实显示在等决定，但没有可裁决的入口；条目没失败所以没有重试
+      expect(view.availableActions.map((action) => action.kind)).toEqual(['cancel'])
+
+      // 状态回写给这次停靠补了卡：每个可选动作一个按钮，都指向这张卡；候选摘要不经界面传递
+      const pending = fx.host.coordinator.status(assoc.runId).items[0]!.pendingReview!
+      const card = ensureWorkflowDecisionApproval(fx.store, {
+        projectId: fx.projectId,
+        task: fx.task,
+        run: fx.store.getWorkflowRun(assoc.runId)!,
+        itemId: waiting.itemId,
+        pending
+      })
+      view = buildWorkflowTaskStatusView(fx.store, fx.task.id, fx.deps)!
+      expect(view.items[0]!.pendingDecision).toMatchObject({ approvalId: card.id, approvalStatus: 'pending' })
+      expect(view.availableActions).toEqual([
+        { kind: 'cancel', runId: assoc.runId, label: '取消运行' },
+        { kind: 'decision', runId: assoc.runId, itemId: waiting.itemId, action: 'approve', approvalId: card.id, label: `${waiting.itemId}：approve` },
+        { kind: 'decision', runId: assoc.runId, itemId: waiting.itemId, action: 'reject', approvalId: card.id, label: `${waiting.itemId}：reject` }
+      ])
+      expect(JSON.stringify(view.availableActions)).not.toContain(pending.candidateDigest)
+
+      // 人裁决之后卡不再等人：决定按钮消失（决定已经记录，由宿主应用）
+      resolveApproval(fx.store, card.id, 'approved', '测试：人已批准')
+      view = buildWorkflowTaskStatusView(fx.store, fx.task.id, fx.deps)!
+      expect(view.items[0]!.pendingDecision).toMatchObject({ approvalId: card.id, approvalStatus: 'approved' })
+      expect(view.availableActions.map((action) => action.kind)).toEqual(['cancel'])
     } finally {
       fx.dispose()
     }

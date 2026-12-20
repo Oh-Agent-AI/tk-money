@@ -6,7 +6,9 @@
  * （批次状态、条目状态不另造一套）；`unresolvedCalls` / `drives` 为 null 是「库里的投影，
  * 未知」，不是「没有」——界面必须如实把未知渲染成未知。
  * 可执行动作由宿主按状态投影给出：界面只显示这些动作，点击后宿主再校验一遍
- * （归属、修订、候选摘要、取消与对账规则都在宿主侧重新核对），界面不放行宿主会拒绝的动作。
+ * （归属、修订、条目、取消与对账规则都在宿主侧重新核对），界面不放行宿主会拒绝的动作。
+ * 05D D4 复审修正 D4-01：审批停靠点上的决定由人在确认卡（approvals 里 kind = workflow_decision
+ * 的记录）上做出；界面的决定按钮是去裁决那张卡，不给宿主传动作或候选摘要。
  */
 
 /** 批次状态词汇与协调器 / 库投影一致（05 规格 §7.1），宿主侧不另造一套。 */
@@ -36,11 +38,15 @@ export interface WorkflowTaskItemView {
   readonly unresolvedCalls: number | null
   /** 本进程推进时条目线程被推进的次数；null 的含义同 unresolvedCalls。 */
   readonly drives: number | null
-  /** 停在审批时等谁决定：待审步骤、可选动作与候选摘要（决定要带它，宿主才接受）。 */
+  /** 停在审批时等谁决定：待审步骤与可选动作；候选摘要只用于宿主侧的身份与版本匹配。 */
   readonly pendingDecision: {
     readonly stepId: string
     readonly actions: readonly string[]
     readonly candidateDigest: string
+    /** 这次停靠点的人工确认卡；null = 宿主还没有为这次停靠补卡（界面上没有可裁决的入口）。 */
+    readonly approvalId: string | null
+    /** 确认卡的状态：pending = 等人裁决；approved / rejected = 人已裁决；invalidated = 已失效；null = 没有卡。 */
+    readonly approvalStatus: 'pending' | 'approved' | 'rejected' | 'invalidated' | null
   } | null
   /** 失败条目的原因；只有本进程推进的运行能看到，库里的投影为 null（原因没留在库里）。 */
   readonly error: string | null
@@ -61,7 +67,7 @@ export interface WorkflowTaskCandidateView {
  * 当前可执行的动作。界面按这份清单渲染按钮：
  * - cancel：批次还没到终态（取消是幂等的控制意图）；
  * - retry：条目失败、运行在本进程推进且没有结果不明的调用（对账规则在宿主）；
- * - decision：条目停在审批且本进程能看到候选摘要（决定要原样带摘要，宿主比对）。
+ * - decision：条目停在审批、本进程推进、且这次停靠已经有等人的确认卡（点击 = 人去裁决那张卡）。
  * 只存在于库里的运行（重启后、别的进程登记的）只有 cancel 与查询，不给出重试与决定。
  */
 export type WorkflowTaskActionView =
@@ -72,12 +78,15 @@ export type WorkflowTaskActionView =
       readonly runId: string
       readonly itemId: string
       readonly action: string
-      readonly digest: string
+      /** 这次停靠的确认卡：决定在它上面做，宿主从卡上取动作与候选摘要。 */
+      readonly approvalId: string
       readonly label: string
     }
 
 export interface WorkflowTaskStatusView {
   readonly taskId: string
+  /** 任务所属的项目（取自任务行）：界面按它筛掉别的项目的会话状态推送。 */
+  readonly projectId: string
   readonly runId: string
   readonly requestId: string
   readonly kitId: string
@@ -99,24 +108,25 @@ export interface WorkflowTaskStatusView {
 }
 
 /**
- * 界面动作的入参。runId / itemId / digest 必须取自状态视图，宿主按任务归属重新解析
- * projectId 并按同一批规则再校验一遍；界面传来的字段不被当作项目身份。
- * 决定必须带决定人说明（note），落在审计里。
+ * 界面动作的入参。runId / itemId / revision 必须取自状态视图，宿主按任务归属重新解析 projectId，
+ * 先核对运行登记在这个任务名下、修订一致、条目在清单里（05D D4 复审修正 D4-02），再按同一批
+ * 规则校验一遍；界面传来的字段不被当作项目身份。
+ * decision 只转达人已经在确认卡上做出的决定（approvalId）；决定本身在审批卡（approvals.resolve）上做。
  */
 export type WorkflowTaskActionInput =
-  | { readonly kind: 'cancel'; readonly taskId: string; readonly runId: string }
+  | { readonly kind: 'cancel'; readonly taskId: string; readonly runId: string; readonly revision: number }
   | {
       readonly kind: 'retry'
       readonly taskId: string
       readonly runId: string
       readonly itemId: string
+      readonly revision: number
     }
   | {
       readonly kind: 'decision'
       readonly taskId: string
       readonly runId: string
       readonly itemId: string
-      readonly decisionAction: string
-      readonly digest: string
-      readonly note: string
+      readonly approvalId: string
+      readonly revision: number
     }

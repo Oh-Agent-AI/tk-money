@@ -12,11 +12,18 @@ import type {
   AdeWorkflowStatusOutcome
 } from '../mcp/bot-tools'
 import type { RunItemStatus, WorkflowBatchStatus, WorkflowHostDeps } from '../executor/workflow-host'
+import type { DecisionOutcome } from '../workflow/run'
 import { getProjectWorkflowHost } from '../executor/workflow-host'
 import { reopenWorkflowTaskForAdvance, workflowAdvanceDependencyReason } from '../executor/workflow-start'
 import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
+import {
+  recordWorkflowDecisionRelay,
+  verifyWorkflowDecisionConfirmation,
+  workflowDecisionConfirmationView,
+  type WorkflowDecisionConfirmationView
+} from './workflow-decision-approval'
 
 // ==================== 管家级工具的宿主执行器（spec 管家动作化 §6.1 / §6.2） ====================
 //
@@ -162,10 +169,13 @@ function boundedProjectContent(text: string): { content: string; truncated: bool
 // ==================== Workflow 管家工具（V1.5-05C） ====================
 //
 // 四个工具全部经 workflow-host 的登记处操作本项目唯一的协调器；项目身份由宿主从会话
-// 绑定后传入，参数里只有 runId / requestId。作用域先于一切操作：运行行不属于当前绑定
-// 的项目时按「不存在」拒绝，不返回任何状态（越权与查无是同一句话）。
+// 绑定后传入，参数里只有 runId / requestId / itemId / approvalId。作用域先于一切操作：运行行
+// 不属于当前绑定的项目时按「不存在」拒绝，不返回任何状态（越权与查无是同一句话）。
 // 输出如实：source === 'stored' 写明「库里的投影，未决调用与推进次数未知」，null 不渲染成
 // 「没有」；cancelling 写明「取消中，尚有在途调用」，不写成「已取消」。取消与决定写审计。
+// 05D D4 复审修正 D4-01：决定工具只转达人已经做出的决定——动作与候选摘要取自确认卡上人的
+// 裁决（bot/workflow-decision-approval.ts），宿主再与协调器当前的待审停靠逐项比对；
+// 模型给的 approvalId 只是指向那张卡的线索，没有卡、卡还在等人、卡对不上或绑的是旧候选都不推进。
 
 const WORKFLOW_HOST_DEPS_MISSING =
   '宿主还没有装配 Workflow 执行依赖（workflowHostDeps），Workflow 工具暂时不可用。'
@@ -192,8 +202,13 @@ function batchStatusText(batchStatus: WorkflowBatchStatus): string {
   }
 }
 
+const NO_CONFIRMATION: WorkflowDecisionConfirmationView = { approvalId: null, approvalStatus: null }
+
 /** 协调器的条目状态透出成工具视图：unresolvedCalls / drives 原样保留，null 就是未知。 */
-function itemViewOf(item: RunItemStatus): AdeWorkflowItemView {
+function itemViewOf(
+  item: RunItemStatus,
+  confirmation: WorkflowDecisionConfirmationView = NO_CONFIRMATION
+): AdeWorkflowItemView {
   return {
     itemId: item.itemId,
     state: item.state,
@@ -207,10 +222,28 @@ function itemViewOf(item: RunItemStatus): AdeWorkflowItemView {
             stepId: item.pendingReview.stepId,
             actions: item.pendingReview.actions,
             candidateDigest: item.pendingReview.candidateDigest,
-            revision: item.pendingReview.revision
+            revision: item.pendingReview.revision,
+            approvalId: confirmation.approvalId,
+            approvalStatus: confirmation.approvalStatus
           }
         }
       : {})
+  }
+}
+
+/** 确认卡的状态写给模型看：人裁决了没有。 */
+function confirmationNote(confirmation: WorkflowDecisionConfirmationView): string {
+  if (confirmation.approvalStatus === null) return '确认卡还没有生成'
+  const card = `确认卡 ${confirmation.approvalId}`
+  switch (confirmation.approvalStatus) {
+    case 'pending':
+      return `${card}：等人裁决`
+    case 'approved':
+      return `${card}：人已批准`
+    case 'rejected':
+      return `${card}：人已驳回`
+    default:
+      return `${card}：已失效`
   }
 }
 
@@ -394,7 +427,15 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
         }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         const status = host.coordinator.status(row.id)
-        const items = status.items.map(itemViewOf)
+        // 待审条目带上这次停靠的确认卡：人裁决了没有，决定能不能转达
+        const items = status.items.map((item) =>
+          itemViewOf(
+            item,
+            item.pendingReview
+              ? workflowDecisionConfirmationView(store, projectId, row.id, item.itemId, item.pendingReview)
+              : NO_CONFIRMATION
+          )
+        )
         const waitingOn = items.filter((item) => item.pendingReview !== undefined)
         const sourceNote =
           status.source === 'stored'
@@ -403,8 +444,8 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
         const waitingNote =
           waitingOn.length > 0
             ? `停在审批：等待决定 ${waitingOn.map((item) =>
-                `${item.itemId}（步骤 ${item.pendingReview!.stepId}，候选摘要 ${item.pendingReview!.candidateDigest.slice(0, 12)}，可选动作 ${item.pendingReview!.actions.join('/') || '无'}）`
-              ).join('；')}。`
+                `${item.itemId}（步骤 ${item.pendingReview!.stepId}，可选动作 ${item.pendingReview!.actions.join('/') || '无'}，${confirmationNote(item.pendingReview!)}）`
+              ).join('；')}。人没有在确认卡上裁决之前，审批节点不会推进；可以用确认卡标识转达人已经做出的决定。`
             : ''
         const summary = `${sourceNote}批次状态：${batchStatusText(status.batchStatus)}。${waitingNote}`
         return {
@@ -473,9 +514,49 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             action: 'workflow.decision', eventType: 'workflow_decision', runId: args.runId, verb: '转达决定'
           })
         }
+        const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
+        // 协调器当前的待审停靠：只有本实例在推进的运行才看得到（库里的投影不带停靠点与候选摘要）
+        const live = host.coordinator.status(row.id)
+        const pending =
+          live.source === 'memory'
+            ? (live.items.find((entry) => entry.itemId === args.itemId)?.pendingReview ?? null)
+            : null
+        // 05D D4 复审修正 D4-01：先核对人工确认——动作与候选摘要取自确认卡上人的裁决，
+        // 模型给的只有 approvalId。没有卡、卡还在等人、卡对不上、绑的是旧候选：都不推进，留审计
+        const confirmation = verifyWorkflowDecisionConfirmation(
+          store,
+          projectId,
+          row,
+          args.itemId,
+          args.approvalId,
+          pending
+        )
+        if (!confirmation.ok) {
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.decision',
+            eventType: 'workflow_decision',
+            decision: 'blocked',
+            reason: `${confirmation.code}：${confirmation.reason}`,
+            runId: row.id,
+            itemId: args.itemId,
+            extra: { approvalId: args.approvalId, confirmation: confirmation.code }
+          })
+          return { status: 'error', reason: confirmation.code, summary: confirmation.reason }
+        }
+        const { approval, payload } = confirmation
+        const relayNote = {
+          approvalId: approval.id,
+          decisionAction: confirmation.action,
+          candidateDigest: payload.candidateDigest,
+          confirmationSource: 'workflow_decision_approval'
+        }
+        const relayedAt = new Date().toISOString()
         // 05D D2 复审修正 D2-01：转达决定会让运行派出新的调用，上游被重新打开的不再按旧输入派发
         const upstream = workflowAdvanceDependencyReason(store, row)
         if (upstream) {
+          recordWorkflowDecisionRelay(store, approval.id, { status: 'error', reason: upstream, at: relayedAt })
           auditWorkflowAction(options, {
             projectId,
             taskId: row.taskId,
@@ -484,62 +565,76 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             decision: 'blocked',
             reason: upstream,
             runId: row.id,
-            itemId: args.itemId
+            itemId: args.itemId,
+            extra: relayNote
           })
           return { status: 'error', reason: upstream }
         }
-        const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；决定没被接受就停回原状
         const restoreParkedTask = reopenWorkflowTaskForAdvance(store, row)
-        // 工具只转达人已经做出的决定：action / digest 原样提交，note 留在审计里
-        const outcome = attemptWorkflowAdvance(restoreParkedTask, () =>
-          host.coordinator.submitDecision(row.id, args.itemId, {
-            action: args.action,
-            digest: args.digest
+        let outcome: DecisionOutcome
+        try {
+          outcome = attemptWorkflowAdvance(restoreParkedTask, () =>
+            host.coordinator.submitDecision(row.id, args.itemId, {
+              action: confirmation.action,
+              digest: payload.candidateDigest
+            })
+          )
+        } catch (error) {
+          // 「已登记在库，但不在本实例内存里」等协调器拒绝：人的裁决已经记录在案，应用失败如实写在卡上
+          const reason = error instanceof Error ? error.message : String(error)
+          recordWorkflowDecisionRelay(store, approval.id, { status: 'error', reason, at: relayedAt })
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.decision',
+            eventType: 'workflow_decision',
+            decision: 'blocked',
+            reason: `转达人工确认（${approval.status} / ${confirmation.action}，确认卡 ${approval.id}）：没有应用，${reason}`,
+            runId: row.id,
+            itemId: args.itemId,
+            extra: relayNote
           })
-        )
+          return { status: 'error', reason }
+        }
         if (outcome.status !== 'accepted') restoreParkedTask()
         const summary =
           outcome.status === 'accepted'
-            ? `决定已应用，条目 ${args.itemId} 继续推进。`
+            ? `人的决定（${confirmation.action}）已应用，条目 ${args.itemId} 继续推进。`
             : outcome.status === 'duplicate'
-              ? `这个决定已经应用过，没有再次推进。${outcome.message}`
-              : `决定被拒绝（${outcome.reason}）：${outcome.message}`
+              ? `人的这个决定（${confirmation.action}）已经应用过，没有再次推进。${outcome.message}`
+              : `人的决定（${confirmation.action}）被拒绝（${outcome.reason}）：${outcome.message}`
+        recordWorkflowDecisionRelay(store, approval.id, {
+          status: outcome.status,
+          reason: outcome.status === 'rejected' ? outcome.reason : null,
+          at: relayedAt
+        })
         auditWorkflowAction(options, {
           projectId,
           taskId: row.taskId,
           action: 'workflow.decision',
           eventType: 'workflow_decision',
           decision: outcome.status === 'rejected' ? 'blocked' : 'allowed',
-          reason: `决定转达（${outcome.status}）：${args.action}，说明：${args.note}`,
+          reason: `转达人工确认（${approval.status} / ${confirmation.action}，确认卡 ${approval.id}）：${outcome.status}`,
           runId: row.id,
           itemId: args.itemId,
           extra: {
-            decisionAction: args.action,
-            candidateDigest: args.digest,
+            ...relayNote,
             ...(outcome.status === 'rejected' ? { rejectReason: outcome.reason } : {})
           }
         })
+        const relayed = { runId: row.id, itemId: args.itemId, approvalId: approval.id }
         if (outcome.status === 'accepted') {
           options.onWorkflowAdvanced?.(projectId, row.id)
           return {
             status: 'accepted',
-            runId: row.id,
-            itemId: args.itemId,
+            ...relayed,
             batchStatus: host.coordinator.status(row.id).batchStatus,
             summary
           }
         }
-        if (outcome.status === 'duplicate') {
-          return { status: 'duplicate', runId: row.id, itemId: args.itemId, summary }
-        }
-        return {
-          status: 'rejected',
-          runId: row.id,
-          itemId: args.itemId,
-          reason: outcome.reason,
-          summary
-        }
+        if (outcome.status === 'duplicate') return { status: 'duplicate', ...relayed, summary }
+        return { status: 'rejected', ...relayed, reason: outcome.reason, summary }
       } catch (error) {
         // 「已登记在库，但不在本实例内存里」等协调器拒绝原样透出，不吞掉：
         // 只有登记这个运行的实例能推进它，别的实例（别的进程）的运行操作不了

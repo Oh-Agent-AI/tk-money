@@ -6,8 +6,11 @@
  * 不把 null（未知）渲染成「没有」。按钮集合等于宿主给的 availableActions——
  * 界面不放行宿主会拒绝的动作，点击后宿主还会再校验一遍。
  * 「提取为模板」属 M2、临时流程属 M1：这里都不出现。
+ * 05D D4 复审修正：审批停靠点上的决定在确认卡上做（D4-01）——面板如实显示卡的状态与人的决定
+ * 有没有应用到运行；批次没到终态时面板要跟着后台变化刷新（D4-03），这里给出轮询判定。
  */
 import type {
+  WorkflowTaskActionInput,
   WorkflowTaskActionView,
   WorkflowTaskStatusView
 } from '@shared/workflow-view-contracts'
@@ -68,7 +71,7 @@ export function workflowRunPanelViewOf(
 ): WorkflowRunPanelView {
   const itemLines = view.items.map((item) => {
     const decision = item.pendingDecision
-      ? `（等决定：步骤 ${item.pendingDecision.stepId}，可选动作 ${item.pendingDecision.actions.join('/')}）`
+      ? `（等决定：步骤 ${item.pendingDecision.stepId}，可选动作 ${item.pendingDecision.actions.join('/')}，${decisionConfirmationLabel(item.pendingDecision)}）`
       : ''
     const failure = item.error ? `（原因：${item.error}）` : ''
     return `${item.itemId}：${ITEM_STATE_LABEL[item.state]}${decision}${failure}`
@@ -101,5 +104,66 @@ export function workflowRunPanelViewOf(
     receiptLines,
     candidateLines,
     buttons: view.availableActions.map((action) => ({ action, label: action.label }))
+  }
+}
+
+/** 批次到了终态就不再变化：这些状态不再轮询。 */
+const TERMINAL_BATCH_STATUSES: ReadonlySet<WorkflowTaskStatusView['batchStatus']> = new Set([
+  'succeeded',
+  'partial',
+  'failed',
+  'cancelled'
+])
+
+/** 还没有视图就不轮询；批次没到终态（推进中、停在审批、取消中、待处理）才跟着后台变化刷新。 */
+export function shouldPollWorkflowStatus(view: WorkflowTaskStatusView | null | undefined): boolean {
+  return view !== null && view !== undefined && !TERMINAL_BATCH_STATUSES.has(view.batchStatus)
+}
+
+/** 面板轮询的间隔：轻量只读查询，比任务详情的运行列表轮询慢。 */
+export const WORKFLOW_STATUS_POLL_MS = 3000
+
+/** 连着来的会话状态推送合并成一次重拉。 */
+export const WORKFLOW_STATUS_EVENT_DEBOUNCE_MS = 300
+
+/** 待审条目的确认卡状态（05D D4 复审修正 D4-01）：人裁决了没有，如实写。 */
+export function decisionConfirmationLabel(
+  decision: WorkflowTaskStatusView['items'][number]['pendingDecision']
+): string {
+  if (!decision) return ''
+  if (decision.approvalId === null) return '确认卡还没有生成'
+  switch (decision.approvalStatus) {
+    case 'pending':
+      return `确认卡 ${decision.approvalId}：等你裁决`
+    case 'approved':
+      return `确认卡 ${decision.approvalId}：你已批准`
+    case 'rejected':
+      return `确认卡 ${decision.approvalId}：你已驳回`
+    case 'invalidated':
+      return `确认卡 ${decision.approvalId}：已失效（停靠点变了，按新的待审内容重新确认）`
+    default:
+      return ''
+  }
+}
+
+/** 按宿主给的动作视图组装入参；修订取自状态视图，宿主拒绝过期界面上的动作（复审修正 D4-02）。 */
+export function workflowActionInputOf(
+  taskId: string,
+  revision: number,
+  action: WorkflowTaskActionView
+): WorkflowTaskActionInput {
+  if (action.kind === 'cancel') {
+    return { kind: 'cancel', taskId, runId: action.runId, revision }
+  }
+  if (action.kind === 'retry') {
+    return { kind: 'retry', taskId, runId: action.runId, itemId: action.itemId, revision }
+  }
+  return {
+    kind: 'decision',
+    taskId,
+    runId: action.runId,
+    itemId: action.itemId,
+    approvalId: action.approvalId,
+    revision
   }
 }

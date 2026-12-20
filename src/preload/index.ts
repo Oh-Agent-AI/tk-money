@@ -254,8 +254,18 @@ const api: AdeRendererApi = {
 
   approvals: {
     list: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_LIST, { projectId }),
-    resolve: (approvalId: string, status: 'approved' | 'rejected' | 'invalidated', note?: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_RESOLVE, { approvalId, status, note })
+    resolve: (
+      approvalId: string,
+      status: 'approved' | 'rejected' | 'invalidated',
+      note?: string,
+      action?: string
+    ) =>
+      ipcRenderer.invoke(IPC_CHANNELS.APPROVALS_RESOLVE, {
+        approvalId,
+        status,
+        note,
+        ...(action ? { action } : {})
+      })
   },
 
   guardrails: {
