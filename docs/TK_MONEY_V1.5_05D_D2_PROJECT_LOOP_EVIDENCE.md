@@ -1,6 +1,6 @@
 # V1.5-05D · D2 Project Loop 真实启动 · 证据
 
-分支 `feat/v1.5-05d-d2-project-loop`（worktree `.worktrees/v1.5-05d-d2`），基于 dev `5887863`（D1 合并进 dev 之后的记录提交）；代码与用例一笔 `ae8e8d0`，文档单独一笔。**尚未合并、尚未推送**：是否推送与合并由用户决定。只做 D2，不含 D3–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §4、§9–§12。上游证据：[05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算、D1-01 签收闸门）、[05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)（协调器、委派端口、回执）。
+分支 `feat/v1.5-05d-d2-project-loop`（worktree `.worktrees/v1.5-05d-d2`），基于 dev `5887863`（D1 合并进 dev 之后的记录提交）；代码与用例一笔 `ae8e8d0`，文档在其后。**已推送到 origin 同名分支**（首推远端头 `1f535f4`，其后补了记录推送的这一笔）；**尚未合并进 dev**，是否合并由用户决定。只做 D2，不含 D3–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §4、§9–§12。上游证据：[05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算、D1-01 签收闸门）、[05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)（协调器、委派端口、回执）。
 
 本文把**实测**（有命令与用例）、**读代码**（只核对过代码，没有跑）和**推断**分开写；没有跑过的结论不登记成发现。
 
