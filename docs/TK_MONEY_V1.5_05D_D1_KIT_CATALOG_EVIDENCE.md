@@ -1,6 +1,6 @@
 # V1.5-05D · D1 Kit 注册、发现、契约、试算 · 证据
 
-分支 `feat/v1.5-05d-d1-kit-catalog`（worktree `.worktrees/v1.5-05d-d1`），基于 dev `4dade10`。首版 `723efb7` + `edae445` 已推送到 `origin` 同名分支；其后的审核修正 D1-01（`b092c8c`）、规格入库与本文更新在同一条分支上。**未合并进 dev**。只做 D1，不含 D2–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §3、§9–§12——已正式入库，入库时只更新了实施基线与 D0 / D1 的实施状态，设计内容未改。上游证据见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)。
+分支 `feat/v1.5-05d-d1-kit-catalog`（worktree `.worktrees/v1.5-05d-d1`），基于 dev `4dade10`。首版 `723efb7` + `edae445` 已推送到 `origin` 同名分支；其后的审核修正 D1-01（`b092c8c`）、规格入库与本文更新在同一条分支上。**已合并进 dev**：合并提交 `0ce8452`（`--no-ff`，父提交 `eb69c01` 与 `763305b`），合并后的复测见 §6 末尾。只做 D1，不含 D2–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §3、§9–§12——已正式入库，入库时只更新了实施基线与 D0 / D1 的实施状态，设计内容未改。上游证据见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)。
 
 ## 1. 基线、范围、开关与回退
 
@@ -199,6 +199,8 @@ D1 代码审核（2026-12-20，对象 `edae445`）判设计通过，但指出一
 与上一版（`edae445`：214 个文件，2 失败 / 2093 通过 / 3 跳过）对照：多出的 1 个文件、18 条用例全部是 `v15-05d-d1-01-unexecuted-acceptance`，失败清单不变。耗时从约 345 秒变成 438 秒——这一轮在后台跑的同时本机还在做别的只读工作，没有为耗时单独复测，不作为用例变慢的依据。
 
 与 dev 的关系：本分支基于 `4dade10`；入库时 dev 已前进到 `eb69c01`（`81d4c84`、`eb69c01` 两笔只动 `.gitattributes` 与一个测试文件的修正），与本分支改动的文件没有交集，`git merge-tree --write-tree` 模拟合并无冲突。
+
+合并：以 `--no-ff` 合进 dev，合并提交 `0ce8452`（父提交 `eb69c01`、`763305b`），合并后的树与分支末位只差 dev 自己的那两个测试文件。合并后在 dev `0ce8452` 上复测（同一环境，冻结期间没有改任何文件）：`pnpm run typecheck` 通过，`pnpm run build` 通过，`pnpm test` 215 个文件：2 失败 / 211 通过 / 2 跳过，2116 条：**2 失败 / 2111 通过 / 3 跳过**，433.6 秒；失败清单与本分支相同（`r4-aa08-executor-wiring.test.ts:243`、`rel-05-native-resources.test.ts:444`）。
 
 三处既有测试随契约同步，都是应该跟着变的：
 
