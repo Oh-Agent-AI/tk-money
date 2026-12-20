@@ -350,7 +350,9 @@ export function registerWorkflowDeliverables(
         }
         result.push(asset)
       }
-      // 单产物沿用 targetArtifactId：主交付取第一个必需输出的第一份候选（多产物时清单见运行交付表）
+      // 单产物沿用 targetArtifactId：主交付取第一个必需输出的第一份候选（多产物时清单见运行交付表）。
+      // 只有最新一次运行的登记才能改目标产物：旧运行的「幂等重试登记」（MW09 的中断重试）只是把
+      // 当年中断的资产行补齐，不许把已被新候选替换掉的旧资产又摆回目标产物上。
       const primaryOutput = task.execution?.expectedOutputs.find(({ required }) => required)
       const primary = primaryOutput
         ? result.find((asset) => {
@@ -358,7 +360,8 @@ export function registerWorkflowDeliverables(
             return metadata.outputKey === primaryOutput.key
           })
         : undefined
-      if (primary && task.targetArtifactId !== primary.id) {
+      const isLatestRun = store.listWorkflowRuns({ taskId: task.id }).at(-1)?.id === run.id
+      if (primary && isLatestRun && task.targetArtifactId !== primary.id) {
         store.updateTask({ taskId: task.id, targetArtifactId: primary.id, blockedReason: null, actor: 'bot' })
       }
       return result
