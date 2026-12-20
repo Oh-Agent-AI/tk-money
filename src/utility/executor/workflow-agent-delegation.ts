@@ -54,6 +54,7 @@ import type {
   AgentDelegationResult,
   AgentDelegationStopReport,
   AgentDelegationUsage,
+  AgentReworkContext,
   AdeExecutionPort
 } from '../workflow/ade-execution-port'
 import { DelegationRefusedError } from '../workflow/ade-execution-port'
@@ -924,7 +925,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       goal: request.goal,
       inputs: request.inputs,
       acceptance: [...request.acceptance],
-      revision: request.revision
+      revision: request.revision,
+      ...(request.rework ? { rework: request.rework } : {})
     })
   }
 
@@ -936,6 +938,8 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     const lines: string[] = [request.goal]
     const inputJson = JSON.stringify(request.inputs, null, 2)
     if (inputJson && inputJson !== '{}') lines.push(`\n输入值：\n${inputJson}`)
+    // 返工：点明上一版被退回、退回意见与上一版各输出的内容（05D D3 复审修正 D3-02）；首次执行没有这一节
+    if (request.rework) lines.push(reworkSection(request.rework))
     if (request.acceptance.length > 0) {
       lines.push('\n验收条件：')
       for (const item of request.acceptance) lines.push(`- ${item}`)
@@ -1005,6 +1009,24 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
       // 运行行收尾失败不掩盖原始错误
     }
   }
+}
+
+/** 返工这一节：先说这是返工，再给退回意见，最后列出上一版各输出的内容。 */
+function reworkSection(rework: AgentReworkContext): string {
+  const lines: string[] = [
+    `\n这是返工（第 ${rework.attempt} 次）：上一版交付已被验收退回。请针对下面的退回意见修改，不要重复上一版的问题。`,
+    `退回意见：${rework.feedback}`
+  ]
+  if (rework.previous.length === 0) {
+    lines.push('上一版没有可读取的交付内容。')
+  } else {
+    lines.push(`上一版交付${rework.previousRunId ? `（运行 ${rework.previousRunId}）` : ''}：`)
+    for (const delivery of rework.previous) {
+      lines.push(`- 输出「${delivery.outputKey}」（版本 ${delivery.versionNo}，资产 ${delivery.artifactId}）：`)
+      lines.push(delivery.content)
+    }
+  }
+  return lines.join('\n')
 }
 
 function refuse(code: string, message: string): DelegationRefusedError {

@@ -68,6 +68,7 @@ import {
   type ConfirmedPlan
 } from './confirmation'
 import type { RunItemSpec } from './confirmation'
+import type { AgentReworkContext } from './ade-execution-port'
 import {
   OutcomeUnknownError,
   ReceiptStore,
@@ -184,6 +185,11 @@ export interface StartRunOptions {
   readonly modelConfig?: unknown
   readonly budget?: unknown
   readonly goal?: string
+  /**
+   * 返工上下文（05D D3 复审修正 D3-02）：上一版交付被退回后重新执行时由启动方给出，随运行带给每一个
+   * agent 步骤的委派请求，并进请求摘要；首次执行省略。派生的修订沿用父运行的返工上下文。
+   */
+  readonly rework?: AgentReworkContext
   /**
    * 承载本次运行的已审批 Task。给了就必须是本项目真实存在的 Task，写入运行关联并用于
    * agent 委派请求；不给时沿用占位标识（下一轮由入口传真实 Task）。
@@ -343,6 +349,7 @@ interface RunRecord {
   readonly modelConfig: unknown
   readonly budget: unknown
   readonly goal: string
+  readonly rework?: AgentReworkContext
   readonly revision: number
   readonly parentRunId?: string
   readonly candidateDigest: (value: unknown) => string
@@ -435,7 +442,8 @@ export class WorkflowRunCoordinator {
       budget: options.budget,
       goal: options.goal,
       parent: options.parent ?? null,
-      taskId
+      taskId,
+      rework: options.rework ?? null
     })
     const dedupeKey = `${options.projectId}\u0000${options.requestId}`
     const existing = this.runsByRequest.get(dedupeKey)
@@ -469,6 +477,7 @@ export class WorkflowRunCoordinator {
     const modelConfig = frozenCopy(options.modelConfig ?? null)
     const budget = frozenCopy(options.budget ?? null)
     const goal = options.goal ?? ''
+    const rework = options.rework ? frozenCopy(options.rework) : undefined
     // 启动前按当前状态重算试算并逐段核对确认摘要（AT06）
     const trial = planRun({ plan: outcome.plan, items, modelConfig, budget, goal })
     const verification = verifyPlanHash(options.confirmed, trial)
@@ -493,6 +502,7 @@ export class WorkflowRunCoordinator {
       modelConfig,
       budget,
       goal,
+      ...(rework ? { rework } : {}),
       revision: (options.parent?.revision ?? 0) + 1,
       parentRunId: options.parent?.runId,
       candidateDigest: options.candidateDigest ?? this.options.candidateDigest ?? ((value: unknown) => digestOf(value)),
@@ -559,6 +569,7 @@ export class WorkflowRunCoordinator {
       modelConfig: parent.modelConfig,
       budget: parent.budget,
       goal: parent.goal,
+      ...(parent.rework ? { rework: parent.rework } : {}),
       parent: { runId, revision: parent.revision },
       candidateDigest: parent.candidateDigest,
       reconciler: parent.reconciler,
@@ -1212,6 +1223,8 @@ export class WorkflowRunCoordinator {
   /**
    * agent 步骤经 ADE 执行端口委派：能力必须在授权清单内，请求按 Task 契约的精简版组装。
    * 委派要调用模型，是付费调用，和计量工具一样先落意图、再写回执；回执里保存执行引用。
+   * 运行带返工上下文时（05D D3 复审修正 D3-02）每一次委派都带上它，它也是这笔调用的请求内容：
+   * 同一步骤换了退回意见就是另一笔调用。首次执行不带，请求与操作键与之前完全相同。
    */
   private invokeAgent(run: RunRecord, item: ItemState, step: CompiledStep, input: Record<string, unknown>): Promise<ToolOutcome> {
     if (step.type !== 'agent' || step.goal === undefined) {
@@ -1236,7 +1249,8 @@ export class WorkflowRunCoordinator {
       timeoutMs: step.timeoutMs ?? null,
       acceptance: step.acceptance ?? [],
       revision: run.revision,
-      input
+      input,
+      ...(run.rework ? { rework: run.rework } : {})
     })
     // 与下面 runMetered 里的回执是同一个键：端口按它做费用预占与对账，回执与预占可以互查
     const key = operationKey({
@@ -1262,6 +1276,7 @@ export class WorkflowRunCoordinator {
       timeoutMs: step.timeoutMs,
       revision: run.revision,
       operationKey: key,
+      ...(run.rework ? { rework: run.rework } : {}),
       signal: run.abort.signal,
       // 端口打开会话要等外部握手：这段时间里运行可能被取消、这一步的能力授权可能被撤销，而上面那次核对
       // 在进入端口之前就已经做完。提示词真正发出之前再核对一次（复审修正 WF-10）

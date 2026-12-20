@@ -15,7 +15,12 @@ import { WORKFLOW_KIT_START_ENV, workflowStartDisabledReason } from '../../share
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { evaluateDependency } from '../bot/dependency-gate'
 import { listProductionReservations } from '../db/actual-costs'
-import { declaresWorkflowExecution } from '../db/task-lifecycle'
+import {
+  countWorkflowReturns,
+  declaresWorkflowExecution,
+  latestWorkflowReviewDecision,
+  workflowPreviousDeliveries
+} from '../db/task-lifecycle'
 import {
   getWorkflowRun,
   getWorkflowRunByRequest,
@@ -36,6 +41,7 @@ import { newId } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import type { AuthorityGrantEntries } from '../workflow/authority'
 import { compileKit } from '../workflow/compile'
+import type { AgentReworkContext } from '../workflow/ade-execution-port'
 import { confirmPlan, runRequestDigest, type ConfirmedPlan } from '../workflow/confirmation'
 import { builtinKitCatalog } from '../kits'
 import {
@@ -87,6 +93,45 @@ export interface WorkflowStartOptions {
 
 /** 目标文字进 planHash 与请求摘要：取任务标题，截到固定长度，重试时保持一致。 */
 const GOAL_MAX_CHARS = 120
+/** 上一版每份交付交给 Agent 的内容上限；超出时只给前一段并注明总长，免得一次返工请求过大。 */
+const REWORK_CONTENT_MAX_CHARS = 12_000
+/** 返工运行的目标文字里退回意见的上限；全文在委派请求的返工上下文里。 */
+const REWORK_GOAL_FEEDBACK_MAX_CHARS = 300
+
+/**
+ * 这张任务这次启动是不是返工，是就给出返工上下文（05D D3 复审修正 D3-02）。事实取自验收决定与任务上的
+ * 退回意见：最近一次验收决定是退回、意见还在，就是返工——上一版是被退回的那次运行登记过的交付，
+ * 连同落库的内容一起交给 Agent。首次执行，以及退回之后已被再次验收通过的任务，不带返工上下文：
+ * 请求、摘要与操作键都与之前逐字相同。
+ */
+export function workflowReworkContext(store: AdeStore, task: Task): AgentReworkContext | null {
+  const decision = latestWorkflowReviewDecision(store, task.id)
+  if (!decision || decision.decision !== 'rejected') return null
+  const feedback = task.reviewFeedback?.trim() || decision.feedback || ''
+  if (!feedback) return null
+  const previous = workflowPreviousDeliveries(store, task)
+  return {
+    attempt: countWorkflowReturns(store, task.id),
+    feedback,
+    previousRunId: previous.runId,
+    previous: previous.deliveries.map((delivery) => ({
+      outputKey: delivery.outputKey,
+      artifactId: delivery.artifactId,
+      versionNo: delivery.versionNo,
+      content: delivery.content.length > REWORK_CONTENT_MAX_CHARS
+        ? `${delivery.content.slice(0, REWORK_CONTENT_MAX_CHARS)}\n…（上一版共 ${delivery.content.length} 字，这里只给出前 ${REWORK_CONTENT_MAX_CHARS} 字）`
+        : delivery.content
+    }))
+  }
+}
+
+/** 返工运行的目标文字里附上的一句：落在运行行与启动记录上，事后查得到这次运行是按什么意见返工的。 */
+function reworkGoalNote(rework: AgentReworkContext): string {
+  const feedback = rework.feedback.length > REWORK_GOAL_FEEDBACK_MAX_CHARS
+    ? `${rework.feedback.slice(0, REWORK_GOAL_FEEDBACK_MAX_CHARS)}…`
+    : rework.feedback
+  return `返工（第 ${rework.attempt} 次）：上一版交付已被验收退回，退回意见：${feedback}`
+}
 
 function reject(
   code: WorkflowStartRejectionCode,
@@ -123,6 +168,8 @@ interface PreparedStart {
   readonly confirmed: ConfirmedPlan
   readonly requestDigest: string
   readonly goal: string
+  /** 返工上下文；首次执行与已验收通过之后的启动为 null。 */
+  readonly rework: AgentReworkContext | null
 }
 
 type Prepared = { readonly ok: true; readonly prepared: PreparedStart } | {
@@ -180,7 +227,10 @@ function prepare(store: AdeStore, task: Task): Prepared {
       )
     }
   }
-  const goal = task.title.trim().slice(0, GOAL_MAX_CHARS)
+  // 返工：上一版被退回之后重新执行，退回意见进目标文字（随运行行与启动记录落库）、也进委派请求
+  const rework = workflowReworkContext(store, task)
+  const title = task.title.trim().slice(0, GOAL_MAX_CHARS)
+  const goal = rework ? `${title}\n\n${reworkGoalNote(rework)}` : title
   const plan = buildWorkflowRunPlan(store, task.projectId, execution, goal)
   const requestDigest = runRequestDigest({
     kit: plan.kit,
@@ -188,9 +238,10 @@ function prepare(store: AdeStore, task: Task): Prepared {
     modelConfig: null,
     budget: null,
     goal,
-    taskId: task.id
+    taskId: task.id,
+    rework
   })
-  return { ok: true, prepared: { plan, confirmed: confirmPlan(plan.trial), requestDigest, goal } }
+  return { ok: true, prepared: { plan, confirmed: confirmPlan(plan.trial), requestDigest, goal, rework } }
 }
 
 /** 结果不明的一笔调用：可能已经执行、费用也未知，核实或对账之前不能再发。 */
@@ -429,7 +480,8 @@ function registerRun(
       confirmed: record.confirmed,
       items: prepared.plan.items,
       goal: record.goal,
-      taskId: task.id
+      taskId: task.id,
+      ...(prepared.rework ? { rework: prepared.rework } : {})
     })
     markWorkflowTaskStartRegistered(store, record.id, association.runId)
     watchWorkflowRun(store, task.projectId, association.runId, deps, () => options.onSettled?.(association.runId))

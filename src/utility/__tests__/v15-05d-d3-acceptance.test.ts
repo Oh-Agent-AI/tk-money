@@ -337,15 +337,15 @@ describe('05D D3 · D3-4 验收入口的候选核对', () => {
     }
   })
 
-  it('MW09 的回写侧 · 完全没有落库输出的旧运行：按 D1-01 的旧判据拒绝，理由点名输出键', () => {
+  it('MW09 的回写侧 · 完全没有落库输出的运行：拒绝签收，不拿任务名下的旧资产顶替，理由点名运行', () => {
     const s = scene()
     try {
-      // 迁移 42 之前登记的运行没有运行交付行：沿用旧判据（本任务名下按输出键登记的产物）
-      const run = s.addRun({ tag: 'legacy' })
-      void run
+      // 运行成功了，却没有任何运行交付行（05D D3 复审修正 D3-03 之后不再按输出键找同名旧资产）
+      const run = s.addRun({ tag: 'unrecorded' })
       const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
-      expect(reason).toContain('缺少必需输出 report')
-      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('report')
+      expect(reason).toContain('没有任何运行交付记录')
+      expect(reason).toContain(run.runId)
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('没有任何运行交付记录')
     } finally {
       s.store.close()
     }
@@ -445,6 +445,219 @@ describe('05D D3 · D3-4 验收入口的候选核对', () => {
       expect(s.store.getAsset(latestOutcome.assets[0]!.id)!.versionNo).toBe(1)
       expect(s.store.getAsset(olderOutcome.assets[0]!.id)!.versionNo).toBe(2)
       expect(workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)).toBeNull()
+    } finally {
+      s.store.close()
+    }
+  })
+})
+
+describe('05D D3 · 复审修正（D3-01 / D3-03）', () => {
+  const FEEDBACK = '必须补充测试ABC777'
+
+  /** 走一遍「登记运行 → 落库输出 → 登记交付 → 进入待验收 → 退回」。 */
+  function returned(s: Scene, tag = 'first') {
+    const run = s.addRun({ tag })
+    s.addOutputs(run.runId, run.itemIds[0]!)
+    const outcome = s.register(run.runId)
+    if (!outcome.ok) throw new Error(outcome.reason ?? '登记被拒')
+    s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
+    const rejected = s.store.reviewTask({
+      taskId: s.task.id,
+      decision: 'reject',
+      actor: 'user',
+      feedback: FEEDBACK
+    })
+    return { run, outcome, rejected }
+  }
+
+  it('D3-01 · 候选被退回、没有新候选：不能再次进入待验收，也不能被签收；被退回的资产留在历史里', () => {
+    const s = scene()
+    try {
+      const { run, outcome, rejected } = returned(s)
+      expect(rejected.status).toBe('todo')
+      expect(rejected.reviewFeedback).toBe(FEEDBACK)
+
+      // 没有重新执行：闸门点名这一版已被退回
+      const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
+      expect(reason).toContain('已被验收退回')
+      expect(reason).toContain(FEEDBACK)
+      // 直接拖到完成、先进待验收再批准，两条路都拦
+      expect(attemptAccept(s.store, s.task.id, 'direct')).toContain('已被验收退回')
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('无法进入待验收')
+      expect(s.store.getTask(s.task.id)!.status).toBe('todo')
+      // 任务不在待验收：批准请求本身就到不了签收
+      expect(() =>
+        s.store.reviewTask({ taskId: s.task.id, decision: 'approve', actor: 'user', feedback: '看过' })
+      ).toThrow(/只有处于「待验收/)
+      // 历史保留：资产还在、没有被改成已核验，运行记录也还在
+      expect(s.store.getAsset(outcome.assets[0]!.id)).not.toBeNull()
+      expect(s.store.getAsset(outcome.assets[0]!.id)!.verificationStatus).not.toBe('verified')
+      expect(s.store.listWorkflowRuns({ taskId: s.task.id }).map((entry) => entry.id)).toEqual([run.runId])
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-01 · 退回之后的返工运行失败时照样不能签收；返工成功登记了新候选才可以，旧候选的审批不认', () => {
+    const s = scene()
+    try {
+      const { outcome: first } = returned(s)
+
+      // 返工的运行失败了：最新运行不成功，被退回的那一版不能顶上（既有规则）
+      const failed = s.addRun({ tag: 'second' })
+      s.store.db.prepare("UPDATE workflow_items SET state = 'failed' WHERE run_id = ?").run(failed.runId)
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('全部失败')
+
+      // 返工成功：另一次运行、新候选
+      const rework = s.addRun({ tag: 'third' })
+      s.addOutputs(rework.runId, rework.itemIds[0]!, '简报（返工版）：「样本组共 20 人」，出处见材料 A 第 1 页；补充了测试 ABC777。')
+      const third = s.register(rework.runId)
+      if (!third.ok) throw new Error(third.reason ?? '登记被拒')
+      expect(workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)).toBeNull()
+      s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
+      expect(attemptAccept(s.store, s.task.id, 'review', first.assets[0]!.id)).toContain('旧审批不能签收')
+      expect(s.store.getTask(s.task.id)!.status).toBe('review')
+      expect(attemptAccept(s.store, s.task.id, 'review', third.assets[0]!.id)).toBeNull()
+      expect(s.store.getTask(s.task.id)!.status).toBe('done')
+      // 被退回的那一版仍在历史里，没有被签收成已核验
+      expect(s.store.getAsset(first.assets[0]!.id)!.verificationStatus).not.toBe('verified')
+      expect(s.store.getAsset(third.assets[0]!.id)!.verificationStatus).toBe('verified')
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-01 · 同一毫秒：退回与返工运行的登记时间相同，按运行身份照样分得清', () => {
+    const s = scene()
+    try {
+      const { run } = returned(s)
+      // 返工运行的登记时间与被退回的那次相同；身份不同就是新候选
+      const sameMoment = s.store.getWorkflowRun(run.runId)!.createdAt
+      const rework = s.addRun({ tag: 'second', now: sameMoment })
+      s.addOutputs(rework.runId, rework.itemIds[0]!, '简报（返工版）：「样本组共 20 人」，出处见材料 A 第 1 页。')
+      const registered = s.register(rework.runId)
+      if (!registered.ok) throw new Error(registered.reason ?? '登记被拒')
+      expect(workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)).toBeNull()
+      expect(attemptAccept(s.store, s.task.id, 'review')).toBeNull()
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-01 · 退回记录里没有被退回的资产时按时间判断：退回之后登记的运行算新候选，之前的不算', () => {
+    const s = scene()
+    try {
+      const run = s.addRun({ tag: 'first' })
+      s.addOutputs(run.runId, run.itemIds[0]!)
+      if (!s.register(run.runId).ok) throw new Error('登记失败')
+      // 待验收时任务没有绑定目标产物（旧判据登记出来的候选可能这样）：退回记录里没有资产可认，只能按时间比
+      s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
+      s.store.db.prepare('UPDATE tasks SET target_artifact_id = NULL WHERE id = ?').run(s.task.id)
+      const rejected = s.store.reviewTask({
+        taskId: s.task.id,
+        decision: 'reject',
+        actor: 'user',
+        feedback: FEEDBACK
+      })
+      expect(rejected.status).toBe('todo')
+      const returnedAt = s.store
+        .listAuditLogs(s.task.projectId, 50, s.task.id)
+        .find((log) => log.action === 'task.review_rejected')!.createdAt
+
+      // 没有新运行：被退回的那次登记在退回之前
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('已被验收退回')
+
+      // 退回之后登记的运行算新候选
+      const later = new Date(Date.parse(returnedAt) + 60_000).toISOString()
+      const rework = s.addRun({ tag: 'second', now: later })
+      s.addOutputs(rework.runId, rework.itemIds[0]!, '简报（返工版）：「样本组共 20 人」，出处见材料 A 第 1 页。')
+      const registered = s.register(rework.runId)
+      if (!registered.ok) throw new Error(registered.reason ?? '登记被拒')
+      expect(workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)).toBeNull()
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-01 · 验收通过不是退回：返工后被签收的任务重新打开，同一批候选仍可再次验收', () => {
+    const s = scene()
+    try {
+      const run = s.addRun({ tag: 'first' })
+      s.addOutputs(run.runId, run.itemIds[0]!)
+      if (!s.register(run.runId).ok) throw new Error('登记失败')
+      s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
+      // 退回 → 新运行 → 新候选 → 验收通过：这一轮返工已经结束
+      s.store.reviewTask({ taskId: s.task.id, decision: 'reject', actor: 'user', feedback: FEEDBACK })
+      const second = s.addRun({ tag: 'second' })
+      s.addOutputs(second.runId, second.itemIds[0]!, '简报（返工版）：「样本组共 20 人」，出处见材料 A 第 1 页。')
+      const registered = s.register(second.runId)
+      if (!registered.ok) throw new Error(registered.reason ?? '登记失败')
+      s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
+      expect(s.store.reviewTask({ taskId: s.task.id, decision: 'approve', actor: 'user' }).status).toBe('done')
+
+      // 已完成的任务被重新打开（只可能来自改库）、没有新运行：最近一次验收决定是通过，不算被退回
+      s.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(s.task.id)
+      expect(workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)).toBeNull()
+      expect(attemptAccept(s.store, s.task.id, 'review')).toBeNull()
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-03 · 最新运行没有运行交付记录：不能拿任务名下同名的旧资产签收', () => {
+    const s = scene()
+    try {
+      const first = s.addRun({ tag: 'first' })
+      s.addOutputs(first.runId, first.itemIds[0]!)
+      const outcome = s.register(first.runId)
+      expect(outcome.ok).toBe(true)
+
+      // 第二次执行成功了，却没有任何落库输出（结算必落库，这种现场只可能来自迁移前的旧版本或改库）
+      s.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(s.task.id)
+      const second = s.addRun({ tag: 'second' })
+      // 任务名下仍有一份按输出键 report 登记过的旧资产
+      expect(s.store.getAsset(outcome.assets[0]!.id)!.taskId).toBe(s.task.id)
+
+      const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
+      expect(reason).toContain('没有任何运行交付记录')
+      expect(reason).toContain(second.runId)
+      // 这不是迁移前登记的运行：原因不往历史运行上推
+      expect(reason).not.toContain('历史运行')
+      expect(attemptAccept(s.store, s.task.id, 'direct')).toContain('没有任何运行交付记录')
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('没有任何运行交付记录')
+      expect(s.store.getTask(s.task.id)!.status).toBe('todo')
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-03 · 迁移之前登记的运行：原因点名它是历史运行，不按新运行的说法', () => {
+    const s = scene()
+    try {
+      const run = s.addRun({ tag: 'legacy', now: '2000-01-01T00:00:00.000Z' })
+      const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
+      expect(reason).toContain('历史运行')
+      expect(reason).not.toContain('不能证明候选属于这次运行')
+    } finally {
+      s.store.close()
+    }
+  })
+
+  it('D3-03 · 迁移 42 之前登记的历史运行没有交付记录：同样不能签收，原因说明这是历史运行', () => {
+    const s = scene()
+    try {
+      const run = s.addRun({ tag: 'legacy' })
+      s.addOutputs(run.runId, run.itemIds[0]!)
+      expect(s.register(run.runId).ok).toBe(true)
+      // 摆出迁移前的现场：运行登记得很早、没有任何运行交付行，任务名下留一份按输出键登记过的旧资产
+      s.store.db.prepare('DELETE FROM workflow_item_outputs WHERE run_id = ?').run(run.runId)
+      s.store.db.prepare('UPDATE workflow_runs SET created_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', run.runId)
+
+      const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
+      expect(reason).toContain('迁移')
+      expect(reason).toContain('历史运行')
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('历史运行')
+      expect(s.store.getTask(s.task.id)!.status).toBe('todo')
     } finally {
       s.store.close()
     }

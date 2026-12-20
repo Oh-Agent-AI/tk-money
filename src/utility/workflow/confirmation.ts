@@ -10,6 +10,7 @@
  */
 import type { CompiledPlan } from './compile'
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
+import type { AgentReworkContext } from './ade-execution-port'
 import { digestOf } from './canonical'
 
 export interface RunItemSpec {
@@ -147,7 +148,8 @@ function contentSections(
  * 启动请求的内容摘要（WK05）：模板、输入清单、模型配置、预算、目标五段与 planHash 同源，
  * 另含父运行关联与归属 Task。同一（项目、requestId）只有摘要相同才算同一份请求的重复提交。
  * 归属 Task 进摘要（复审修正 WF-12）：requestId 在项目内唯一，不挂 Task 的运行也各算各的——
- * 两个不同的 Task 用同一个 requestId 提交相同内容时，报冲突，不把先登记的那个 Task 的运行交出去。
+ * 两个不同的 Task 用同一个 requestId 提交相同内容时，报冲突，不把旧运行交出去。
+ * 返工上下文进摘要（05D D3 复审修正 D3-02）：带它的请求与不带的不算同一份；首次执行不带，摘要与之前逐字相同。
  */
 export function runRequestDigest(input: {
   readonly kit: WorkflowKit
@@ -158,12 +160,15 @@ export function runRequestDigest(input: {
   readonly parent?: { readonly runId: string; readonly revision: number } | null
   /** 本次运行挂载的 Task；不挂载时省略或为 null。 */
   readonly taskId?: string | null
+  /** 返工上下文；首次执行省略或为 null。 */
+  readonly rework?: AgentReworkContext | null
 }): string {
-  const { kit, items, modelConfig, budget, goal, parent, taskId } = input
+  const { kit, items, modelConfig, budget, goal, parent, taskId, rework } = input
   return digestOf({
     ...contentSections(kit, items, modelConfig, budget, goal ?? ''),
     parent: parent ? { runId: parent.runId, revision: parent.revision } : null,
-    task: taskId ?? null
+    task: taskId ?? null,
+    ...(rework ? { rework } : {})
   })
 }
 

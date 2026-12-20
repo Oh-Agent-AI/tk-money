@@ -11,6 +11,28 @@
  */
 import type { KitAgentRuntime, SchemaRef } from '../../shared/workflow/kit-contract'
 
+/**
+ * 返工上下文（05D D3 复审修正 D3-02）：上一版交付被验收退回之后重新执行时，由宿主附在每一次 agent 委派上。
+ * 首次执行不带；带上时它是请求内容的一部分——进请求摘要，端口把它写进发给 Agent 的请求。
+ */
+export interface AgentReworkContext {
+  /** 第几次返工，从 1 起。 */
+  readonly attempt: number
+  /** 退回意见原文。 */
+  readonly feedback: string
+  /** 被退回的那次运行的标识；认不出来时为 null。 */
+  readonly previousRunId: string | null
+  /** 上一版交付：按输出键列出登记过的候选与落库的内容（过长时已截断并注明）。 */
+  readonly previous: readonly ReworkPreviousDelivery[]
+}
+
+export interface ReworkPreviousDelivery {
+  readonly outputKey: string
+  readonly artifactId: string
+  readonly versionNo: number
+  readonly content: string
+}
+
 export interface AgentDelegationRequest {
   readonly projectId: string
   /** 承载本次运行的 Task 引用；必须是调用方项目下真实存在、处于可执行状态的已审批 Task。 */
@@ -54,6 +76,11 @@ export interface AgentDelegationRequest {
    * 是否还有效）到这时可能已经过期。不认这个字段的端口照旧执行。
    */
   readonly beforeSend?: () => void
+  /**
+   * 返工上下文（05D D3 复审修正 D3-02）：上一版被退回后重新执行时由协调器附上，首次执行省略。
+   * 不认这个字段的端口照旧执行。
+   */
+  readonly rework?: AgentReworkContext
 }
 
 /** 本次委派的用量与费用可知性（REL-07）：未知保持未知，costUsd 为 null，不得填 0。 */
