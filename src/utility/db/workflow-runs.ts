@@ -425,3 +425,143 @@ export function notifyWorkflowRunsCancelled(
     console.error(`[workflow] 取消信号没能发给本进程的协调器：${err instanceof Error ? err.message : String(err)}`)
   }
 }
+
+// ==================== 05D D3：条目输出的落库（05D 规格 §9「运行交付」） ====================
+
+/** 条目停靠结算时要落库的一份输出。命名保持宿主中立：协调器按它写入，不带任何领域判断。 */
+export interface WorkflowItemOutputInput {
+  /** Kit outputs 里声明的输出名。 */
+  readonly outputKey: string
+  /** 产出该端口的步骤声明的 Schema（如 string）。 */
+  readonly portSchema: string
+  /** 输出值的规范化内容摘要（与图内产物摘要同一算法）。 */
+  readonly sha256: string
+  /** 规范化 JSON 的字节数。 */
+  readonly byteLength: number
+  /** 输出值的规范化 JSON 文本；读取方按它还原值。 */
+  readonly valueJson: string
+}
+
+export interface WorkflowItemOutputRow extends WorkflowItemOutputInput {
+  readonly runId: string
+  readonly revision: number
+  readonly itemId: string
+  /** 宿主登记的真实资产；null 表示还没有登记（资产登记从这份落库数据幂等重试）。 */
+  readonly assetId: string | null
+  /** 登记的资产版本号；assetId 为 null 时也是 null。 */
+  readonly assetVersion: number | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+function rowToItemOutput(row: SqlRow): WorkflowItemOutputRow {
+  return {
+    runId: String(row.run_id),
+    revision: Number(row.revision),
+    itemId: String(row.item_id),
+    outputKey: String(row.output_key),
+    portSchema: String(row.port_schema),
+    sha256: String(row.sha256),
+    byteLength: Number(row.byte_length),
+    valueJson: String(row.value_json),
+    assetId: row.asset_id === null ? null : String(row.asset_id),
+    assetVersion: row.asset_version === null ? null : Number(row.asset_version),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+/**
+ * 条目输出的写穿：同一（运行、条目、输出键）只写一行——唯一约束就是「重放不重复建」的裁决者。
+ * 已有行且摘要一致时原样跳过（幂等，返回 unchanged）；同键不同摘要是冲突（05D 规格 §5 第 3 条），
+ * 抛错并定位到条目与输出键，由调用方决定怎么处置。资产回填走 linkWorkflowItemOutputAsset。
+ */
+export function persistWorkflowItemOutputs(
+  store: AdeStore,
+  runId: string,
+  revision: number,
+  itemId: string,
+  outputs: readonly WorkflowItemOutputInput[],
+  options: { now?: string } = {}
+): { written: string[]; unchanged: string[] } {
+  const now = options.now ?? nowIso()
+  const written: string[] = []
+  const unchanged: string[] = []
+  for (const output of outputs) {
+    const existing = store.db
+      .prepare('SELECT * FROM workflow_item_outputs WHERE run_id = ? AND item_id = ? AND output_key = ?')
+      .get(runId, itemId, output.outputKey) as SqlRow | undefined
+    if (existing) {
+      const row = rowToItemOutput(existing)
+      if (row.sha256 !== output.sha256 || row.byteLength !== output.byteLength || row.valueJson !== output.valueJson) {
+        throw new Error(
+          `条目输出的内容与已落库的候选不一致：运行 ${runId} 条目 ${itemId} 输出「${output.outputKey}」` +
+            `（已登记摘要 ${row.sha256.slice(0, 12)}，本次 ${output.sha256.slice(0, 12)}）；` +
+            '同一候选的内容必须一致，内容变化属于另一次运行或修订'
+        )
+      }
+      unchanged.push(output.outputKey)
+      continue
+    }
+    store.db
+      .prepare(
+        `INSERT INTO workflow_item_outputs (
+          run_id, revision, item_id, output_key, port_schema, sha256, byte_length, value_json,
+          asset_id, asset_version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
+      )
+      .run(
+        runId,
+        revision,
+        itemId,
+        output.outputKey,
+        output.portSchema,
+        output.sha256,
+        output.byteLength,
+        output.valueJson,
+        now,
+        now
+      )
+    written.push(output.outputKey)
+  }
+  return { written, unchanged }
+}
+
+/** 按运行列出已落库的条目输出（条目与输出都按写入先后）。 */
+export function listWorkflowItemOutputs(store: AdeStore, runId: string): WorkflowItemOutputRow[] {
+  const rows = store.db
+    .prepare('SELECT * FROM workflow_item_outputs WHERE run_id = ? ORDER BY rowid ASC')
+    .all(runId) as SqlRow[]
+  return rows.map(rowToItemOutput)
+}
+
+/** 按条目取已落库的输出；没有时返回空列表。 */
+export function listWorkflowItemOutputsOfItem(store: AdeStore, runId: string, itemId: string): WorkflowItemOutputRow[] {
+  const rows = store.db
+    .prepare('SELECT * FROM workflow_item_outputs WHERE run_id = ? AND item_id = ? ORDER BY rowid ASC')
+    .all(runId, itemId) as SqlRow[]
+  return rows.map(rowToItemOutput)
+}
+
+/**
+ * 宿主登记真实资产之后回填关联：按（run、item、outputKey）条件更新，只写还没有关联的行，
+ * 重复调用不覆盖已有的关联（重放不重复建资产）。返回是否写上了。
+ */
+export function linkWorkflowItemOutputAsset(
+  store: AdeStore,
+  runId: string,
+  itemId: string,
+  outputKey: string,
+  assetId: string,
+  assetVersion: number,
+  options: { now?: string } = {}
+): boolean {
+  const now = options.now ?? nowIso()
+  const changes = store.db
+    .prepare(
+      `UPDATE workflow_item_outputs SET asset_id = ?, asset_version = ?, updated_at = ?
+        WHERE run_id = ? AND item_id = ? AND output_key = ? AND asset_id IS NULL`
+    )
+    .run(assetId, assetVersion, now, runId, itemId, outputKey).changes
+  return Number(changes) === 1
+}

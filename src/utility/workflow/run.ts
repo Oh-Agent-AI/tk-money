@@ -40,6 +40,7 @@ import {
   getWorkflowRun,
   getWorkflowRunByRequest,
   listWorkflowItems,
+  persistWorkflowItemOutputs,
   recordWorkflowCancelIntent,
   registerWorkflowRun,
   updateWorkflowItemState,
@@ -47,10 +48,11 @@ import {
   workflowCancelRequested,
   workflowThreadId,
   type WorkflowBatchStatus,
+  type WorkflowItemOutputInput,
   type WorkflowItemState,
   type WorkflowRunRow
 } from '../db/workflow-runs'
-import { newId } from '../db/store-shared'
+import { newId, withTransaction } from '../db/store-shared'
 import type { CompiledPlan, CompiledStep, ExecutorCatalog } from './compile'
 import { compileKit } from './compile'
 import { canonicalJson, digestOf } from './canonical'
@@ -898,6 +900,46 @@ export class WorkflowRunCoordinator {
     }
   }
 
+  /**
+   * 条目停靠结算（05D D3）：结算产出的输出与条目状态在同一个事务里落库（05D 规格 §9「运行交付」）。
+   * 输出只存 Kit outputs 声明的那些；没有可落库的输出时与普通投影完全一致。
+   * 落库之后宿主才能从库里重建真实资产并幂等重试登记，不重跑已成功的付费节点。
+   * 任一半失败（比如输出与已落库的候选冲突、条目行不存在）整个事务回滚，条目按失败处置。
+   */
+  private projectItemSettlement(run: RunRecord, item: ItemState): void {
+    const outputs = this.settledOutputs(run, item)
+    withTransaction(this.options.store, () => {
+      if (outputs.length > 0) {
+        persistWorkflowItemOutputs(this.options.store, run.runId, run.revision, item.itemId, outputs)
+      }
+      const updated = updateWorkflowItemState(this.options.store, run.runId, item.itemId, item.state)
+      if (!updated) {
+        throw new Error(
+          `条目投影写不进去：运行 ${run.runId} 的条目 ${item.itemId} 在库里不存在（状态 ${item.state}）`
+        )
+      }
+    })
+  }
+
+  /** 结算时要落库的输出记录：只有结算写进条目的、Kit outputs 声明的输出才落库（暂停时的部分可见输出不落）。 */
+  private settledOutputs(run: RunRecord, item: ItemState): WorkflowItemOutputInput[] {
+    const outputs = item.outputs
+    if (!outputs) return []
+    const records: WorkflowItemOutputInput[] = []
+    for (const [name, ref] of Object.entries(run.kit.outputs)) {
+      const value = outputs[name]
+      if (value === undefined) continue
+      records.push({
+        outputKey: name,
+        portSchema: schemaOfPort(run.plan, ref),
+        sha256: digestOf(value),
+        byteLength: canonicalJson(value).length,
+        valueJson: canonicalJson(value)
+      })
+    }
+    return records
+  }
+
   /** 结果未明的调用：本运行（可限定到某个条目）里只有意图没有回执的 operationKey。 */
   private unresolvedCalls(run: RunRecord, itemId?: string): string[] {
     return this.receiptStore
@@ -953,6 +995,9 @@ export class WorkflowRunCoordinator {
         item.outputs = visible
       } else {
         this.settle(run, item, result)
+        // 结算的条目把输出与状态一起落库（05D D3）；失败或取消的条目照旧只写状态投影
+        this.projectItemSettlement(run, item)
+        return
       }
       this.projectItemState(run, item)
     } catch (error) {

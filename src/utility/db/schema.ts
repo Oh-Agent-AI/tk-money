@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 41
+export const SCHEMA_VERSION = 42
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2144,6 +2144,40 @@ const MIGRATIONS: MigrationSpec[] = [
           ON workflow_task_starts(project_id, state);
       `)
     }
+  },
+  {
+    version: 42,
+    name: 'workflow_item_outputs_v42',
+    up: (db) => {
+      // 05D D3：条目输出的落库（05D 规格 §9「运行交付」）。协调器结算条目时，把 Kit outputs
+      // 声明的输出（输出名、端口 Schema、内容摘要、规范化值、字节数）与条目状态在同一个事务里
+      // 写进来：输出内容不再只存在于推进实例的内存里，资产登记改从这份落库数据幂等重试，
+      // 不重跑已成功的付费节点。(run_id, item_id, output_key) 唯一：同一候选重放只写一次，
+      // 同键不同摘要在写入层报冲突；合法返工另起运行行，天然产生新的候选。
+      // asset_id / asset_version 由宿主登记真实资产后回填（WorkflowRunId 与 AgentRunId 是不同
+      // 标识，资产表的外键不混填；运行、修订、条目与输出键的对应关系记在这里）。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS workflow_item_outputs (
+          run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+          revision INTEGER NOT NULL,
+          item_id TEXT NOT NULL,
+          output_key TEXT NOT NULL,
+          port_schema TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          byte_length INTEGER NOT NULL,
+          value_json TEXT NOT NULL,
+          asset_id TEXT REFERENCES assets(id),
+          asset_version INTEGER,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (run_id, item_id, output_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_item_outputs_run
+          ON workflow_item_outputs(run_id, item_id);
+        CREATE INDEX IF NOT EXISTS idx_workflow_item_outputs_asset
+          ON workflow_item_outputs(asset_id);
+      `)
+    }
   }
 ]
 
@@ -2256,7 +2290,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v40 新增 Workflow 运行关联与条目清单表，升级前留一份可回退备份
       { exists: hasSchema, version: 40, suffix: 'workflow-run-records-v40' },
       // v41 新增工作流任务的启动记录表，升级前留一份可回退备份
-      { exists: hasSchema, version: 41, suffix: 'workflow-task-starts-v41' }
+      { exists: hasSchema, version: 41, suffix: 'workflow-task-starts-v41' },
+      // v42 新增工作流条目输出表（运行交付），升级前留一份可回退备份
+      { exists: hasSchema, version: 42, suffix: 'workflow-item-outputs-v42' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

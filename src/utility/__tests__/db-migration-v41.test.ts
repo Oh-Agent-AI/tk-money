@@ -121,7 +121,7 @@ function makeCurrentDatabase(): string {
 
 describe('数据库迁移 v41：工作流任务的启动记录表', () => {
   it('v40 升级到 v41：备份、表的列与索引齐全、旧数据保留、幂等、约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(41)
+    expect(SCHEMA_VERSION).toBe(42)
     const dbPath = makeCurrentDatabase()
 
     // 降回 v40：删掉 v41 的表与迁移记录，既有业务数据（含 v40 的运行记录）保留
@@ -145,7 +145,7 @@ describe('数据库迁移 v41：工作流任务的启动记录表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 41, name: 'workflow_task_starts_v41' })
+      expect(rows.at(-1)).toEqual({ version: 42, name: 'workflow_item_outputs_v42' })
 
       // 列：启动请求号、任务关联、内容摘要与次数、Kit 与确认快照、状态、运行关联、回写键、时间戳齐全
       expect(tableColumns(upgraded, 'workflow_task_starts')).toEqual([
@@ -308,18 +308,18 @@ describe('数据库迁移 v41：工作流任务的启动记录表', () => {
     } finally {
       store.close()
     }
-    // 模拟「DDL 已执行、迁移记录没落」就中断
+    // 模拟「DDL 已执行、迁移记录没落」就中断（库已到 v42：被删的是 v41 那一条记录，v42 在场）
     const raw = new DatabaseSync(dbPath)
     try {
       raw.exec('DELETE FROM schema_migrations WHERE version = 41;')
-      expect(migrationRows(raw).at(-1)?.version).toBe(40)
+      expect(migrationRows(raw).map((row) => row.version)).not.toContain(41)
     } finally {
       raw.close()
     }
 
     const reopened = openDatabase(dbPath)
     try {
-      expect(migrationRows(reopened).at(-1)).toEqual({ version: 41, name: 'workflow_task_starts_v41' })
+      expect(migrationRows(reopened).at(-1)).toEqual({ version: 42, name: 'workflow_item_outputs_v42' })
       expect(scalar(reopened, "SELECT COUNT(*) FROM workflow_task_starts WHERE id = 'wfstart-interrupted'")).toBe(1)
       expect(reopened.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     } finally {
