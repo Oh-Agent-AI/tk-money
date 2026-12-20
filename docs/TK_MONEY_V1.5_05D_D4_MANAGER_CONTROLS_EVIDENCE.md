@@ -161,7 +161,7 @@
 | `pnpm test execution-contract manager-task-contract cost-reservation fix-01 bot-tools ade-tool-labels db-migration`（规格 §11） | 25 个文件，143 条全过 |
 | `pnpm test src/renderer/src` | 32 个文件，345 条全过（任务详情面板的组件测试在别的过滤下，见 §6 与 §8） |
 | `pnpm test bot- workflow- task-lifecycle db- task-selection needs-you task-card rel-10` | 48 个文件，477 条全过 |
-| `pnpm test`（冻结后全量） | <<FULLD4>> |
+| `pnpm test`（冻结后全量） | **229 个文件（225 通过、2 失败、2 跳过），2264 条里 2 失败 / 2259 通过 / 3 跳过，352 秒**。两个失败是既有的两条 macOS 既有失败（`r4-aa08-executor-wiring.test.ts:243`、`rel-05-native-resources.test.ts:444`，临时目录符号链接）。基数是 D3 修复分支定稿树的 2235 条，本分支比它多 29 条：工人的 26 条加复核的 3 条，没有新失败。回归期间工作树没有动过（启动前后工作区 diff 的哈希一致）。 |
 
 ### 11.2 对 §10 各条保守解读的复核意见
 
