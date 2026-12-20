@@ -5,7 +5,7 @@
 
 ## 1. 基线、范围、开关与回退
 
-- 基线：`e759420`。本分支在其上有 2 个提交（见 §7）；未推送、未合并，没有合并 dev。
+- 基线：`e759420`。本分支在其上有工人的提交与集成复核的追加（见 §7 与 §11）；未推送、未合并，没有合并 dev。
 - 范围：只做规格 §6 表的前四行（workflow.status / cancel / decision / retry）的受控注册、指纹与界面最小交付（计划卡、任务详情）。list_kits / propose / save_kit 属 M1 / M2，没有实现。
 - 开关：`ADE_WORKFLOW_KIT_TOOLS`（`src/utility/coordinator/workflow-kit-policy.ts`），**默认关闭**（只有取值 `1` 打开）。只控制四个工具对管家对话的可见性；不受 `ADE_WORKFLOW_KIT_PLANNING` / `ADE_WORKFLOW_KIT_START` 影响，也不影响它们。
 - 回退：把开关关闭（或不设置）即回到 D4 之前的工具面；指纹随之回到旧值（有逐字相同的用例）。已产生的运行数据（workflow_runs / workflow_items / workflow_item_outputs / 审计）全部保留，没有删除表或列的回退路径。
@@ -116,7 +116,9 @@
 - `6aed8e4` feat(v1.5-05d-d4): register four workflow bot tools behind ADE_WORKFLOW_KIT_TOOLS and add plan card / task detail views
 - `b57c6ed` docs(v1.5-05d-d4): record manager controls evidence and mark D4 as developed in spec
 - `8c6e77d` test(v1.5-05d-d4): fix test fixture typing so pnpm typecheck passes
-- 本节之后对证据文档的数字校正随最后一个提交入库（见 git log）。
+- `feb1323` docs: verification numbers refreshed from the final-tree re-run
+- 复核追加见 §11（新 IPC 通道的宿主侧回归 + 变异重跑）。
+- 本节之后对证据文档的数字校正随最后的文档提交入库（见 git log）。
 
 ## 8. 未验证范围
 
@@ -141,3 +143,34 @@
 - **每回合工具上限**：`BOT_TURN_TOOL_CALL_LIMIT = 8` 对新工具同样生效（同一记账机制，没有为它们开豁免）。
 - **动作 id 归属**：四个动作 id 只加进交互式会话授权（与五个管家级工具同口径），任务运行的 Run 授权不含它们；若未来任务运行的会话需要调用这些工具，需要另开规格口径。
 - **工具名的类型归并**：`AdeMcpToolName` 联合并入了四个 Workflow 工具名（`AdeBotWorkflowToolName`），`AdeBotWorkflowToolDefinition` 接口随之删除（定义表直接用 `AdeMcpToolDefinition`）。它在本包之前没有被任何文件引用，属于纯类型整理。
+
+## 11. 集成复核（2026-12-20）
+
+工人交付后由集成方复核：读了注册、可见范围、指纹、任务视图、IPC 转发与四份工具侧测试，重跑了 §6.1 的全部变异，补了一处缺口。
+
+**缺口：两条新 IPC 通道（`TASKS_WORKFLOW_STATUS` / `TASKS_WORKFLOW_ACTION`）没有宿主侧回归。** 渲染层的用例只测视图模型纯函数；utility 侧「按任务归属取 projectId、复用管家工具的宿主执行器」这条新入口没有任何用例触达。补了 `v15-05d-d4-ipc-entry.test.ts`（3 条，经 `createUtilityRuntime` 的真实 IPC 入口）：普通任务 / 没有运行返回 null；有运行时投影与库里-only 的未知数如实；D3 候选按条目与输出键列出；取消落在库里的运行（取消意图落库；条目还在 running 时投影如实算 `cancelling`，要有实例读到意图才终局成已取消）；跨项目（任务在 A、运行在 B）按「不存在于当前项目」拒绝且 B 的运行不动；未知动作与不存在的任务报错。
+
+变异检查：§6.1 的 M1–M5 由复核方独立重跑（按当前代码重新取锚点），全部有用例失败；另加 M6——把动作入口的项目身份从「任务行」改成「从 runId 反查」，被新增的跨项目用例杀掉。六项全部还原（按字节核对）。
+
+### 11.1 复核后的验证（最终树：工人提交 + 复核追加，文档在其后）
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | 通过，0 个错误 |
+| `pnpm test v15-05d v15-05a v15-05b v15-05c v15-04 v15-02`（规格 §11） | 32 个文件，439 条全过（§6 的 436 + 复核 3 条） |
+| `pnpm test execution-contract manager-task-contract cost-reservation fix-01 bot-tools ade-tool-labels db-migration`（规格 §11） | 25 个文件，143 条全过 |
+| `pnpm test src/renderer/src` | 32 个文件，345 条全过（任务详情面板的组件测试在别的过滤下，见 §6 与 §8） |
+| `pnpm test bot- workflow- task-lifecycle db- task-selection needs-you task-card rel-10` | 48 个文件，477 条全过 |
+| `pnpm test`（冻结后全量） | <<FULLD4>> |
+
+### 11.2 对 §10 各条保守解读的复核意见
+
+- 开关只关 MCP 工具面对话可见性（宿主内部只读查询与任务级取消级联照常）：**同意**——这正是 §9「关闭后冻结新认领，保留查询、取消、核账」的字面意思。
+- 库里-only 的运行不给决定按钮：**同意**；重试按钮同样只在本进程推进时给出，与宿主能力一致。
+- 每回合工具上限对新工具生效：**同意**（同一记账机制，没有豁免是正确方向）。
+- 四个动作 id 只进交互式会话授权：**同意**；任务运行的 Run 授权不含它们，将来要开另立口径。
+
+### 11.3 复核没有重做的部分
+
+- 桌面真机点验、真实 CLI 会话里的 MCP `tools/list`：与 §8 相同，未执行。
+- 本节数字按最终树复跑；渲染层的文件数与 §6 一致（§6 的 32 文件 / 345 条即最终树口径）。
