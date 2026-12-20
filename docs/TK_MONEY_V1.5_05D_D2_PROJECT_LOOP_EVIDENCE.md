@@ -1,6 +1,6 @@
 # V1.5-05D · D2 Project Loop 真实启动 · 证据
 
-分支 `feat/v1.5-05d-d2-project-loop`（worktree `.worktrees/v1.5-05d-d2`），基于 dev `5887863`（D1 合并进 dev 之后的记录提交）；代码与用例一笔 `ae8e8d0`，文档在其后。已推送到 origin 同名分支（远端头 `ef57b05`）。**该分支经过两轮第三方代码复审：第一轮的四个问题与第二轮的 D2-05 都在 `fix/v1.5-05d-d2-review`（基于 `ef57b05`）上修正，见 §10**；**D2 尚未合并进 dev**，是否合并由用户决定。只做 D2，不含 D3–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §4、§9–§12。上游证据：[05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算、D1-01 签收闸门）、[05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)（协调器、委派端口、回执）。
+分支 `feat/v1.5-05d-d2-project-loop`（worktree `.worktrees/v1.5-05d-d2`），基于 dev `5887863`（D1 合并进 dev 之后的记录提交）；代码与用例一笔 `ae8e8d0`，文档在其后。已推送到 origin 同名分支（远端头 `ef57b05`）。**该分支经过两轮第三方代码复审：第一轮的四个问题与第二轮的 D2-05 都在 `fix/v1.5-05d-d2-review`（基于 `ef57b05`）上修正，见 §10**；**D2 已于 2026-12-20 合并进 dev（合并提交 `0068c21`，见 §10.6）**。只做 D2，不含 D3–D5、06、09。规格：《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》([TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)) §4、§9–§12。上游证据：[05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算、D1-01 签收闸门）、[05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)（协调器、委派端口、回执）。
 
 本文把**实测**（有命令与用例）、**读代码**（只核对过代码，没有跑）和**推断**分开写；没有跑过的结论不登记成发现。
 
@@ -280,3 +280,9 @@ Task → Run → Item 这一段用真实的 `AgentSessionService`、真实的委
 | 无人值守的订阅 Agent 批量生产 | 不允许 |
 | 自动付费视频生成 | 不允许 |
 | 自动发布、广告投放 | 不允许 |
+
+### 10.6 合并进 dev（2026-12-20）
+
+第三方最终复审的结论是 D2-01 至 D2-05 均可关闭、同意合并。合并前重新 fetch 核对：origin/dev 与本地 dev 同为 `5887863`，修正分支本地与远端同为 `db40630`，dev 是它的祖先（领先 8 个提交、落后 0 个）。以 `--no-ff` 合并，合并提交 `0068c21`（父提交 `5887863`、`db40630`），合并后的文件树与 `db40630` 完全一致，`SCHEMA_VERSION` 为 41。
+
+合并后在冻结的 dev 上验证：`pnpm run typecheck` 通过（Node 与 Web 类型 0 个错误）、`pnpm run build` 通过、`pnpm test` 全量 **217 个文件（213 通过、2 失败、2 跳过），2191 条里 2 失败 / 2186 通过 / 3 跳过，489 秒**——与修正分支上的数字（§10.5）相同，两个失败是已知的两条 macOS 既有失败。dev 已推送；本节的记录提交在其后，只改文档。
