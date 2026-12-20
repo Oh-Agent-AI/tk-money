@@ -2,7 +2,7 @@ import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTask
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
-import { requiresHumanArtifactReview } from './task-lifecycle'
+import { requiresHumanArtifactReview, workflowAcceptanceRejectionReason } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import type { AdeStore } from './store'
@@ -415,6 +415,12 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
     throw new Error(
       `任务已处于终态 ${existing.status}，不允许经 updateTaskStatus 改写；如需重开请使用状态流转`
     )
+  }
+
+  // 05D D1-01：原始写入同样过工作流签收闸门——声明了工作流的任务没有成功的运行与真实交付时不能变成 done
+  if (status === 'done' && existing.status !== 'done') {
+    const workflowReason = workflowAcceptanceRejectionReason(store, existing)
+    if (workflowReason) throw new Error(workflowReason)
   }
 
   if (status === 'done' && existing.status !== 'done' && requiresHumanArtifactReview(store, existing)) {
