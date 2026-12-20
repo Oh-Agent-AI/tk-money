@@ -21,7 +21,7 @@
 
 ## 实施状态（2026-12-20）
 
-编号与章节不变，只登记进度与证据位置。01–05 与 REL-06 / REL-10 已合并进 dev（`4dade10`）。05 的运行关联、控制入口与真实委派端口见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)；把已审批的 Task 接到固定 Kit 的产品集成（05D）按 D1–D5 推进，D1「Kit 目录、执行契约、静态试算」见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)。06 仍缺持久恢复与公平调度（AT08 崩溃恢复保持开放，WF-17 调用去重归 06A）；09 的模板复用（M1 / M2、AT39）尚未开始，目前只有显式选择固定 Kit 的规划入口。
+编号与章节不变，只登记进度与证据位置。01–05 与 REL-06 / REL-10 已合并进 dev（`4dade10`）。05 的运行关联、控制入口与真实委派端口见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)；把已审批的 Task 接到固定 Kit 的产品集成（05D）按 [《Manager 任务规划、Workflow 执行与产物集成》规格](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)分 D1–D5 推进，D1「Kit 目录、执行契约、静态试算」（含审核修正 D1-01）见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)。06 仍缺持久恢复与公平调度（AT08 崩溃恢复保持开放，WF-17 调用去重归 06A）；09 的模板复用（M1 / M2、AT39）尚未开始，目前只有显式选择固定 Kit 的规划入口。
 
 ## 最新代码影响
 
