@@ -20,7 +20,8 @@ import { sortBoardTasks } from './board-columns'
  * - 退回（status=todo）回到待分配/已分配列，被退回的旧候选只作历史说明，不再把卡片留在「检查排队中」；
  *   但 review 状态下当前候选检查失败仍留在待检查并标阻塞（不把 review 简单提到失败检查之前）。
  * - 责任人判定直接复用共享 taskCollaborationOwner；候选与检查优先消费宿主批量摘要，
- *   摘要未到达时才以共享 candidate-checks 和同 Run 资产作本地回退；
+ *   摘要未到达时才以共享 candidate-checks 和同 Run 资产作本地回退；目标资产或 Run 不匹配的旧摘要
+ *   不参与判断，卡片显示「候选检查待同步」；
  * - 停止风险优先采用宿主批量摘要（覆盖任意 Run.stopBlockedReason 与租约阻断），无摘要时回退 runs 证据；
  * - 取消任务默认归档，但仍有停止风险时保留 blocked 关注并在两个看板的对账风险区可见，不随归档隐藏；
  * - focus 与 reasons 均在单卡内去重，summarizeStageFocus 按 projectId+taskId 去重后计数。
@@ -98,6 +99,8 @@ export interface TaskStageEvidence {
   candidateAssets?: Asset[]
   /** 宿主按当前 Run 完整产物清单计算的检查摘要；提供时优先于本地候选回退 */
   candidateCheck?: CandidateCheckState
+  /** 缓存摘要的目标资产或 Run 已不匹配当前候选：忽略旧结论并显示待同步 */
+  candidateCheckStale?: boolean
   /** 本任务的运行记录（含停止证据） */
   runs?: AgentRun[]
   /** 宿主批量停止风险摘要；提供时优先于本地 runs 缓存判定 */
@@ -121,6 +124,8 @@ export interface TaskStageProjection {
   awaitingSubmit: boolean
   /** 旧版 assignee 与角色同名等歧义：展示原值并标记待核实；明确「未指派」不算歧义 */
   assigneeUnverified: boolean
+  /** 换版后的宿主检查摘要尚未同步；不沿用旧候选的失败或通过结论 */
+  candidateCheckStale: boolean
   /** 单卡内去重后的原因/状态说明列表 */
   reasons: string[]
   /** 卡片副标题：reasons 用「；」连接（无内容时为 null） */
@@ -236,6 +241,7 @@ export function projectTaskStage(
     blocked?: boolean
     stopUnverified?: boolean
     awaitingSubmit?: boolean
+    candidateCheckStale?: boolean
   }): TaskStageProjection => {
     const resolvedStop = input.stopUnverified ?? stopUnverified
     return {
@@ -248,6 +254,7 @@ export function projectTaskStage(
       dangerActionsBlocked: resolvedStop,
       awaitingSubmit: input.awaitingSubmit ?? false,
       assigneeUnverified,
+      candidateCheckStale: input.candidateCheckStale ?? false,
       reasons: input.parts,
       note: input.parts.length > 0 ? input.parts.join('；') : null
     }
@@ -283,7 +290,10 @@ export function projectTaskStage(
   }
 
   const candidateAssets = evidence.candidateAssets
-  const check = evidence.candidateCheck ?? candidateCheckSummary(candidateAssets)
+  const candidateCheckStale = evidence.candidateCheckStale === true
+  const check: CandidateCheckState = candidateCheckStale
+    ? { pending: false, failed: false, verified: false }
+    : evidence.candidateCheck ?? candidateCheckSummary(candidateAssets)
 
   if (task.status === 'review') {
     if (check.failed) {
@@ -297,12 +307,14 @@ export function projectTaskStage(
     const focusSet = baseFocus()
     focusSet.add('review')
     const parts = baseParts()
+    if (candidateCheckStale) pushUnique(parts, '候选检查待同步')
     if (check.pending) pushUnique(parts, '候选待人工核验')
     return result({
       stage: 'review',
       focusSet,
       parts,
-      blocked: nonStopBlockedReason !== null || stopUnverified
+      blocked: nonStopBlockedReason !== null || stopUnverified,
+      candidateCheckStale
     })
   }
 
@@ -313,6 +325,7 @@ export function projectTaskStage(
     const focusSet = baseFocus()
     focusSet.add(failed ? 'failed' : 'needs_you')
     const parts = baseParts()
+    if (candidateCheckStale) pushUnique(parts, '候选检查待同步')
     if (check.failed) {
       focusSet.add('blocked')
       pushUnique(parts, '检查未通过')
@@ -324,17 +337,19 @@ export function projectTaskStage(
       parts,
       attention: true,
       failed,
-      blocked: focusSet.has('blocked')
+      blocked: focusSet.has('blocked'),
+      candidateCheckStale
     })
   }
 
   if (task.status === 'running') {
     const focusSet = baseFocus()
     const parts = baseParts()
+    if (candidateCheckStale) pushUnique(parts, '候选检查待同步')
     if (check.failed) {
       focusSet.add('blocked')
       pushUnique(parts, '检查未通过，返工中')
-      return result({ stage: 'running', focusSet, parts, blocked: true })
+      return result({ stage: 'running', focusSet, parts, blocked: true, candidateCheckStale })
     }
     if (check.pending) {
       pushUnique(parts, '检查排队中')
@@ -352,13 +367,15 @@ export function projectTaskStage(
       focusSet,
       parts,
       awaitingSubmit,
-      blocked: focusSet.has('blocked')
+      blocked: focusSet.has('blocked'),
+      candidateCheckStale
     })
   }
 
   // todo：仅确有分配时进入已分配；被退回任务尚未重启时回到待执行列，旧候选只作历史说明
   const focusSet = baseFocus()
   const parts = baseParts()
+  if (candidateCheckStale) pushUnique(parts, '候选检查待同步')
   if (task.reviewFeedback?.trim()) pushUnique(parts, '已退回待返工')
   if (check.failed) pushUnique(parts, '上次候选检查未通过')
   if (assigneeUnverified) pushUnique(parts, '负责人待核实')
@@ -366,7 +383,8 @@ export function projectTaskStage(
     stage: allocated ? 'assigned' : 'backlog',
     focusSet,
     parts,
-    blocked: focusSet.has('blocked')
+    blocked: focusSet.has('blocked'),
+    candidateCheckStale
   })
 }
 
@@ -438,6 +456,18 @@ function lookupCandidateCheck(
   return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
 }
 
+function candidateCheckMatchesCurrent(
+  task: Task,
+  assets: readonly Asset[],
+  summary: TaskCandidateCheckSummaryView
+): boolean {
+  if (summary.targetArtifactId !== task.targetArtifactId) return false
+  const target = task.targetArtifactId
+    ? assets.find((asset) => asset.id === task.targetArtifactId && asset.taskId === task.id) ?? null
+    : null
+  return summary.candidateRunId === (target?.runId ?? null)
+}
+
 /**
  * §4.1 项目视图与全局组合视图共用的阶段计算与计数规则。
  * 同一输入在两处得到同一投影，保证 AT40 / AT42 的两处阶段与关注计数一致。
@@ -463,9 +493,13 @@ export function buildStageBoardModel(
     const runs = lookupRuns(runsByTaskId, task.id)
     const candidatePoolRuns = runs ?? (allRuns.length > 0 ? allRuns.filter((run) => run.taskId === task.id) : undefined)
     const candidateCheck = lookupCandidateCheck(candidateCheckByTaskId, task.id)
+    const candidateCheckStale = candidateCheck
+      ? !candidateCheckMatchesCurrent(task, assets, candidateCheck)
+      : false
     const projection = projectTaskStage(task, {
       candidateAssets: candidateCheck ? undefined : selectCandidateAssets(task, assets, candidatePoolRuns),
-      candidateCheck,
+      candidateCheck: candidateCheckStale ? undefined : candidateCheck,
+      candidateCheckStale,
       runs,
       stopSummary: lookupStopSummary(stopSummaryByTaskId, task.id)
     })

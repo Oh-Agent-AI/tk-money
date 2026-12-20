@@ -27,6 +27,7 @@ import {
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import type { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
+import { applyReviewDecision } from '../review/apply-review'
 import { runTaskExecutor } from '../executor/task-executor'
 import { ArtifactInputError, loadArtifactInputs } from '../executor/artifact-input'
 import { setAgentRunStopBlock } from '../db/agent-runs'
@@ -67,6 +68,7 @@ function setup() {
   let seq = 0
   return {
     store,
+    guardrails: runtime.guardrails,
     projectId: project.id,
     dir,
     call: async (method: string, params: unknown): Promise<RpcResult> =>
@@ -406,9 +408,10 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
     }
   })
 
-  it('Workflow 等待调度：START 开关关闭报 pending_manual；开启报 queued 且如实说明尚未启动运行、不伪造 AgentRun', async () => {
+  it('Workflow 退回：开关关闭提示先启用宿主门禁；开启且调度明确接收才报 queued，并写调度审计', async () => {
     const fx = setup()
     const prevEnv = process.env[START_ENV]
+    const requestWorkflowScheduling = vi.fn()
     try {
       const makeWf = (title: string) => {
         const task = fx.store.createTask({
@@ -422,36 +425,86 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
         putInReview(fx.store, task.id)
         return { taskId: task.id, assetId: asset.id }
       }
+      const review = (target: { taskId: string; assetId: string }, feedback: string) => applyReviewDecision(
+        {
+          store: fx.store,
+          guardrails: fx.guardrails,
+          dataDir: join(fx.dir, 'data'),
+          requestWorkflowScheduling
+        },
+        {
+          taskId: target.taskId,
+          decision: 'reject',
+          feedback,
+          actor: 'user',
+          candidateArtifactId: target.assetId
+        }
+      )
 
       delete process.env[START_ENV]
-      const off = makeWf('WF 开关关')
-      const offRes = (await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
-        taskId: off.taskId,
-        decision: 'reject',
-        feedback: '按意见返工',
-        actor: 'user',
-        candidateArtifactId: off.assetId
-      })).result as ReviewTaskResult
+      const offRes = await review(makeWf('WF 开关关'), '按意见返工')
       expect(offRes.receipt.rework).toBe('pending_manual')
       expect(offRes.receipt.runId).toBeNull()
-      expect(offRes.receipt.message).toContain('ADE_WORKFLOW_KIT_START')
+      expect(offRes.receipt.message).toContain('需要宿主开启 ADE_WORKFLOW_KIT_START=1')
+      expect(offRes.receipt.message).toContain('手动入口也受同一门禁限制')
+      expect(requestWorkflowScheduling).not.toHaveBeenCalled()
 
       process.env[START_ENV] = '1'
       const on = makeWf('WF 开关开')
-      const onRes = (await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
-        taskId: on.taskId,
-        decision: 'reject',
-        feedback: '排队返工',
-        actor: 'user',
-        candidateArtifactId: on.assetId
-      })).result as ReviewTaskResult
+      requestWorkflowScheduling.mockReturnValueOnce({ accepted: true, alreadyRunning: false })
+      const onRes = await review(on, '排队返工')
+      expect(requestWorkflowScheduling).toHaveBeenCalledWith(fx.projectId)
       expect(onRes.receipt.rework).toBe('queued')
       expect(onRes.receipt.runId).toBeNull()
-      expect(onRes.receipt.message).toContain('已进入队列')
-      expect(onRes.receipt.message).toContain('尚未启动运行')
+      expect(onRes.receipt.message).toContain('Project Loop 已接收返工调度')
+      expect(onRes.receipt.message).toContain('已唤醒项目循环')
+      expect(onRes.receipt.message).toContain('尚未登记新的 Workflow 运行')
       expect(fx.store.listAgentRuns(on.taskId)).toHaveLength(0)
       expect(fx.store.getTask(on.taskId)!.status).toBe('todo')
+      expect(fx.store.listAuditLogs(fx.projectId, 50, on.taskId).some(
+        (log) => log.action === 'task.review_rework_queued'
+      )).toBe(true)
       expect(mockRunTaskExecutor).not.toHaveBeenCalled()
+    } finally {
+      if (prevEnv === undefined) delete process.env[START_ENV]
+      else process.env[START_ENV] = prevEnv
+      fx.dispose()
+    }
+  })
+
+  it('Workflow 调度未确认接收：退回仍落 todo，但返回 start_failed，不显示已进入队列', async () => {
+    const fx = setup()
+    const prevEnv = process.env[START_ENV]
+    try {
+      process.env[START_ENV] = '1'
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'WF 调度拒收',
+        taskType: 'general',
+        execution: workflowExecution()
+      })
+      const result = await applyReviewDecision(
+        {
+          store: fx.store,
+          guardrails: fx.guardrails,
+          dataDir: join(fx.dir, 'data'),
+          requestWorkflowScheduling: vi.fn(() => ({ accepted: false, alreadyRunning: false }))
+        },
+        {
+          taskId,
+          decision: 'reject',
+          feedback: '调度边界退回',
+          actor: 'user',
+          candidateArtifactId: assetA.id
+        }
+      )
+      expect(result.task.status).toBe('todo')
+      expect(result.receipt.rework).toBe('start_failed')
+      expect(result.receipt.runId).toBeNull()
+      expect(result.receipt.message).toContain('未接收返工调度')
+      expect(result.receipt.message).not.toContain('已进入队列')
+      const logs = fx.store.listAuditLogs(fx.projectId, 50, taskId)
+      expect(logs.some((log) => log.action === 'task.review_rework_queued')).toBe(false)
+      expect(logs.some((log) => log.action === 'task.review_rework_failed')).toBe(true)
     } finally {
       if (prevEnv === undefined) delete process.env[START_ENV]
       else process.env[START_ENV] = prevEnv

@@ -658,7 +658,7 @@ export const REVIEW_CANDIDATE_CHANGED_PREFIX = '候选版本已变化：'
  * 审查 FIX-03：退回后的真实执行结果，不把一个 todo 状态描述成已重新执行。
  * - not_applicable：本次不是退回（验收通过）；
  * - pending_manual：已退回待修改，未自动启动（人工任务、不可自动执行、缺可用 Runtime、或工作流自动启动未开启）；
- * - queued：已进入队列，等待 Project Loop 调度（尚未启动运行）；
+ * - queued：Project Loop 已明确接收调度，等待启动（尚未登记新运行）；
  * - started：已启动返工，有真实运行回执（runId 非空）；
  * - start_failed：退回已生效，但返工未能启动或该次运行失败。
  */
@@ -668,6 +668,11 @@ export type ReviewReworkState =
   | 'queued'
   | 'started'
   | 'start_failed'
+
+export interface WorkflowScheduleReceipt {
+  readonly accepted: boolean
+  readonly alreadyRunning: boolean
+}
 
 export interface ReviewTaskReceipt {
   readonly decision: 'approve' | 'reject'
@@ -796,6 +801,8 @@ export interface CandidateCheckState {
 export interface TaskCandidateCheckSummaryView extends CandidateCheckState {
   readonly taskId: string
   readonly projectId: string
+  readonly targetArtifactId: string | null
+  readonly candidateRunId: string | null
   readonly candidateArtifactIds: readonly string[]
 }
 

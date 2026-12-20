@@ -5,7 +5,8 @@ import type {
   PlanPreview,
   PlanPreviewState,
   RuntimeBinding,
-  SkillMeta
+  SkillMeta,
+  WorkflowScheduleReceipt
 } from '../../shared/contracts'
 import { PROJECT_MEMORY_LIMITS } from '../../shared/contracts'
 import { previewPlanWithRuntime } from '../coordinator/planner'
@@ -249,6 +250,13 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return startWorkflowTask(store, taskId, workflowHostDeps, {
       onSettled: () => wakeWorkflow(projectId)
     })
+  }
+
+  function requestWorkflowScheduling(projectId: string): WorkflowScheduleReceipt {
+    const wf = ensureWorkflow(projectId)
+    if (wf.running) return { accepted: true, alreadyRunning: true }
+    startWorkflow(projectId)
+    return { accepted: wf.running, alreadyRunning: false }
   }
 
   function startWorkflow(projectId: string): void {
@@ -884,7 +892,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     /** 管家级工具的宿主执行器（spec 管家动作化 §6.1）；由组装点登记进会话服务 */
     toolHandlers,
     /** 05D D2：手动启动一项工作流任务——与 Project Loop 同一条启动路径（05D 规格 §4.2） */
-    startWorkflowTask: startWorkflowOnHost
+    startWorkflowTask: startWorkflowOnHost,
+    /** 退回返工只在项目循环明确接收后报告排队；不直接发起模型调用。 */
+    requestWorkflowScheduling
   }
 }
 

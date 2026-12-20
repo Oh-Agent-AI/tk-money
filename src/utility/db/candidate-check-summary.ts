@@ -19,10 +19,15 @@ function candidateSummaryOf(
   getRun: (runId: string) => Pick<AgentRun, 'taskId' | 'artifactIds'> | null
 ): TaskCandidateCheckSummaryView {
   const assets = selectCurrentCandidateAssets(task, candidatePool, getRun)
+  const target = task.targetArtifactId
+    ? candidatePool.find((asset) => asset.id === task.targetArtifactId && asset.taskId === task.id) ?? null
+    : null
   const localSummary = candidateCheckSummary(assets)
   return {
     taskId: task.id,
     projectId: task.projectId,
+    targetArtifactId: task.targetArtifactId,
+    candidateRunId: target?.runId ?? null,
     candidateArtifactIds: assets.map((asset) => asset.id),
     ...localSummary,
     failed: assets.some(candidateHasFailedCheck)

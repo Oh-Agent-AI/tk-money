@@ -78,7 +78,13 @@ describe('第三轮审查：宿主候选检查摘要覆盖完整 Run 交付清�
 
       const single = getTaskCandidateCheckSummary(store, store.getTask(task.id)!)
       expect(new Set(single.candidateArtifactIds)).toEqual(new Set([assetA.id, assetB.id]))
-      expect(single).toMatchObject({ pending: false, failed: true, verified: false })
+      expect(single).toMatchObject({
+        targetArtifactId: assetA.id,
+        candidateRunId: run.id,
+        pending: false,
+        failed: true,
+        verified: false
+      })
       expect(getTasksCandidateCheckSummary(store, [task.id, task.id, 'task-missing'])).toEqual([single])
       expect(() => store.reviewTask({
         taskId: task.id,
