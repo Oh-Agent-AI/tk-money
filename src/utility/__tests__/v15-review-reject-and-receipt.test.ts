@@ -451,7 +451,7 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
 
       process.env[START_ENV] = '1'
       const on = makeWf('WF 开关开')
-      requestWorkflowScheduling.mockReturnValueOnce({ accepted: true, alreadyRunning: false })
+      requestWorkflowScheduling.mockReturnValueOnce({ accepted: true, alreadyRunning: false, blockedReason: null })
       const onRes = await review(on, '排队返工')
       expect(requestWorkflowScheduling).toHaveBeenCalledWith(fx.projectId)
       expect(onRes.receipt.rework).toBe('queued')
@@ -487,7 +487,7 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
           store: fx.store,
           guardrails: fx.guardrails,
           dataDir: join(fx.dir, 'data'),
-          requestWorkflowScheduling: vi.fn(() => ({ accepted: false, alreadyRunning: false }))
+          requestWorkflowScheduling: vi.fn(() => ({ accepted: false, alreadyRunning: false, blockedReason: null }))
         },
         {
           taskId,
@@ -505,6 +505,72 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
       const logs = fx.store.listAuditLogs(fx.projectId, 50, taskId)
       expect(logs.some((log) => log.action === 'task.review_rework_queued')).toBe(false)
       expect(logs.some((log) => log.action === 'task.review_rework_failed')).toBe(true)
+    } finally {
+      if (prevEnv === undefined) delete process.env[START_ENV]
+      else process.env[START_ENV] = prevEnv
+      fx.dispose()
+    }
+  })
+
+  it('R5 项目暂停：保存退回并返回 pending_manual，不把暂停门禁误报为调度失败', async () => {
+    const fx = setup()
+    const prevEnv = process.env[START_ENV]
+    try {
+      process.env[START_ENV] = '1'
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'WF 暂停退回',
+        taskType: 'general',
+        execution: workflowExecution()
+      })
+      const result = await applyReviewDecision(
+        {
+          store: fx.store,
+          guardrails: fx.guardrails,
+          dataDir: join(fx.dir, 'data'),
+          requestWorkflowScheduling: vi.fn(() => ({
+            accepted: false,
+            alreadyRunning: false,
+            blockedReason: '项目已暂停，退回意见已保存；恢复执行后再调度'
+          }))
+        },
+        { taskId, decision: 'reject', feedback: '暂停期间退回', actor: 'user', candidateArtifactId: assetA.id }
+      )
+      expect(result.task.status).toBe('todo')
+      expect(result.task.reviewFeedback).toBe('暂停期间退回')
+      expect(result.receipt).toMatchObject({ rework: 'pending_manual', workflowRunId: null })
+      expect(result.receipt.message).toContain('项目已暂停')
+    } finally {
+      if (prevEnv === undefined) delete process.env[START_ENV]
+      else process.env[START_ENV] = prevEnv
+      fx.dispose()
+    }
+  })
+
+  it('R5 调度后启动被拒：任务已停 needs_you 且没有新运行时返回 start_failed 与宿主原因', async () => {
+    const fx = setup()
+    const prevEnv = process.env[START_ENV]
+    try {
+      process.env[START_ENV] = '1'
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'WF 启动门禁拒绝',
+        taskType: 'general',
+        execution: workflowExecution()
+      })
+      const result = await applyReviewDecision(
+        {
+          store: fx.store,
+          guardrails: fx.guardrails,
+          dataDir: join(fx.dir, 'data'),
+          requestWorkflowScheduling: vi.fn(() => {
+            fx.store.transitionTask({ taskId, toStatus: 'needs_you', actor: 'bot', reason: '模拟 Workflow 启动门禁拒绝' })
+            return { accepted: true, alreadyRunning: false, blockedReason: null }
+          })
+        },
+        { taskId, decision: 'reject', feedback: '触发启动门禁', actor: 'user', candidateArtifactId: assetA.id }
+      )
+      expect(result.receipt).toMatchObject({ rework: 'start_failed', workflowRunId: null })
+      expect(result.receipt.message).toContain('模拟 Workflow 启动门禁拒绝')
+      expect(result.task.status).toBe('needs_you')
     } finally {
       if (prevEnv === undefined) delete process.env[START_ENV]
       else process.env[START_ENV] = prevEnv

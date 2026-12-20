@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { AgentRun, Approval, Task } from '../../shared/contracts'
+import type { AgentRun, Approval, ReviewTaskResult, Task, WorkflowAcceptedResult } from '../../shared/contracts'
 import { createApproval, resolveApproval } from '../db/approvals'
 import { parseProposedExecution } from '../../shared/execution'
 import { HOST_SESSION_ADAPTER_VERIFICATION_SOURCE } from '../../shared/runtime-adapter-capability'
@@ -2624,3 +2624,101 @@ function approvedDecisionCard(
   })
   return resolveApproval(fx.store, card.id, 'approved', '测试')
 }
+
+
+describe('R5 · 真实 IPC → Project Loop → Workflow 返工回执', () => {
+  it('退回候选 A 后同步登记 B：IPC 返回 started 与独立 workflowRunId，后台完成后重新进入验收', async () => {
+    const previousStart = process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '1'
+    const dir = mkdtempSync(join(tmpdir(), 'tk-r5-review-ipc-'))
+    tempDirs.push(dir)
+    const drivers: FakeDriver[] = []
+    let service!: AgentSessionService
+    const runtime = createUtilityRuntime({
+      dataDir: dir,
+      dbPath: join(dir, 'r5.sqlite'),
+      skillsDir: join(dir, 'no-skills'),
+      createAgentSessions: (store) => {
+        service = new AgentSessionService(store, {
+          dataDir: dir,
+          createSession: (driverOptions) => {
+            const driver = new FakeDriver(driverOptions, stepReply)
+            drivers.push(driver)
+            return driver
+          }
+        })
+        return service
+      }
+    })
+    const store = runtime.store
+    const project = store.createProject({ name: 'R5 IPC 返工', category: 'SaaS' })
+    const sessionService = service
+    const fx: Fixture = {
+      store,
+      service: sessionService,
+      drivers,
+      dataDir: dir,
+      projectId: project.id,
+      deps: {
+        registry: new ExecutorRegistry(),
+        sessions: sessionService,
+        dataDir: dir,
+        authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
+      },
+      flags: { openFailures: 0 },
+      dispose: () => {
+        disposeProjectWorkflowHost(store)
+        sessionService.closeAll()
+        store.close()
+      }
+    }
+
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, 'R5 真实 IPC 返工')
+      const first = await runtime.handleRequest({
+        id: 'r5-start-a',
+        method: IPC_CHANNELS.TASKS_RUN_EXECUTOR,
+        params: { taskId: task.id }
+      })
+      expect(first.error).toBeUndefined()
+      expect(first.ok).toBe(true)
+      const runA = (first.result as WorkflowAcceptedResult).runId
+      await waitFor(() => workflowRunBatchStatus(store, runA) === 'succeeded')
+      await waitFor(() => store.getTask(task.id)?.status === 'review')
+      const candidateA = store.getTask(task.id)!.targetArtifactId
+      expect(candidateA).toBeTruthy()
+
+      const review = await runtime.handleRequest({
+        id: 'r5-reject-a',
+        method: IPC_CHANNELS.TASKS_REVIEW,
+        params: {
+          taskId: task.id,
+          decision: 'reject',
+          feedback: '请强化引用后返工',
+          actor: 'user',
+          candidateArtifactId: candidateA
+        }
+      })
+      expect(review.ok).toBe(true)
+      const result = review.result as ReviewTaskResult
+      expect(result.receipt.rework).toBe('started')
+      expect(result.receipt.runId).toBeNull()
+      expect(result.receipt.workflowRunId).toBeTruthy()
+      expect(result.receipt.workflowRunId).not.toBe(runA)
+      expect(result.receipt.message).toContain(result.receipt.workflowRunId)
+
+      const runB = result.receipt.workflowRunId!
+      expect(store.getWorkflowRun(runB)?.goal).toContain('请强化引用后返工')
+      await waitFor(() => workflowRunBatchStatus(store, runB) === 'succeeded')
+      await waitFor(() => store.getTask(task.id)?.status === 'review')
+      expect(store.getTask(task.id)?.targetArtifactId).not.toBe(candidateA)
+      expect(listWorkflowRuns(store, { taskId: task.id }).map((run) => run.id)).toEqual([runA, runB])
+      expect(allPrompts(fx)).toHaveLength(4)
+    } finally {
+      fx.dispose()
+      if (previousStart === undefined) delete process.env[WORKFLOW_KIT_START_ENV]
+      else process.env[WORKFLOW_KIT_START_ENV] = previousStart
+    }
+  })
+})

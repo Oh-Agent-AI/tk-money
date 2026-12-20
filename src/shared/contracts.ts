@@ -659,7 +659,7 @@ export const REVIEW_CANDIDATE_CHANGED_PREFIX = '候选版本已变化：'
  * - not_applicable：本次不是退回（验收通过）；
  * - pending_manual：已退回待修改，未自动启动（人工任务、不可自动执行、缺可用 Runtime、或工作流自动启动未开启）；
  * - queued：Project Loop 已明确接收调度，等待启动（尚未登记新运行）；
- * - started：已启动返工，有真实运行回执（runId 非空）；
+ * - started：已启动或登记返工，有真实运行回执（AgentRun 的 runId 或 Workflow 的 workflowRunId 非空）；
  * - start_failed：退回已生效，但返工未能启动或该次运行失败。
  */
 export type ReviewReworkState =
@@ -672,6 +672,7 @@ export type ReviewReworkState =
 export interface WorkflowScheduleReceipt {
   readonly accepted: boolean
   readonly alreadyRunning: boolean
+  readonly blockedReason: string | null
 }
 
 export interface ReviewTaskReceipt {
@@ -685,6 +686,8 @@ export interface ReviewTaskReceipt {
   /** 本次返工相关的 AgentRun id（有真实运行记录才非空） */
   readonly runId: string | null
   readonly runStatus: AgentRunStatus | null
+  /** Workflow 返工登记的运行 ID；与 AgentRun 分开，避免界面误打开普通运行历史 */
+  readonly workflowRunId: string | null
 }
 
 export interface ReviewTaskResult {

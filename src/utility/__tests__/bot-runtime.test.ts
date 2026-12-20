@@ -1713,8 +1713,37 @@ describe('R4 · Project Loop 调度接收回执', () => {
     const { projectId } = setupProject(store, { withAccount: false })
     const { bot } = makeRuntime(store)
     try {
-      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: false })
-      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: true })
+      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: false, blockedReason: null })
+      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: true, blockedReason: null })
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      store.close()
+    }
+  })
+})
+
+
+describe('R5 · 暂停与取消期间的调度门禁', () => {
+  it('持久化暂停和循环取消都拒绝自动唤醒，并返回可操作原因', async () => {
+    const store = new AdeStore(':memory:')
+    const { projectId } = setupProject(store, { withAccount: false })
+    const { bot } = makeRuntime(store)
+    try {
+      store.setBotPaused(projectId, true)
+      expect(bot.requestWorkflowScheduling(projectId)).toMatchObject({
+        accepted: false,
+        blockedReason: expect.stringContaining('项目已暂停')
+      })
+
+      store.setBotPaused(projectId, false)
+      expect(bot.requestWorkflowScheduling(projectId)).toMatchObject({ accepted: true, blockedReason: null })
+      bot.pause(projectId)
+      expect(bot.requestWorkflowScheduling(projectId).blockedReason).toContain('项目已暂停')
+      store.setBotPaused(projectId, false)
+      expect(bot.requestWorkflowScheduling(projectId)).toMatchObject({
+        accepted: false,
+        blockedReason: expect.stringContaining('正在停止')
+      })
     } finally {
       await new Promise<void>((resolve) => setImmediate(resolve))
       store.close()

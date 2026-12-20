@@ -245,6 +245,7 @@ export function createUtilityRuntime(options?: {
   dataDir?: string
   dbPath?: string
   skillsDir?: string
+  createAgentSessions?: (store: AdeStore, dataDir: string) => AgentSessionService
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
   onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
 }) {
@@ -266,7 +267,7 @@ export function createUtilityRuntime(options?: {
   // 会话服务要先于 Bot 建立：主 Agent 的运行时有常驻驱动时，Bot 的两次模型调用走它（设计 §4.5）
   // REL-04: 宿主生成并注入 ADE MCP 配置；ADE_DISABLE_ADE_MCP=1 为显式回退开关
   // （移除条件：真实 DSH 根/子代理与第二 Runtime 验收通过且无回归；责任人：发布负责人）。
-  const agentSessions = new AgentSessionService(store, {
+  const agentSessions = options?.createAgentSessions?.(store, dataDir) ?? new AgentSessionService(store, {
     dataDir,
     mcpEnabled: process.env.ADE_DISABLE_ADE_MCP !== '1'
   })

@@ -254,9 +254,15 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   function requestWorkflowScheduling(projectId: string): WorkflowScheduleReceipt {
     const wf = ensureWorkflow(projectId)
-    if (wf.running) return { accepted: true, alreadyRunning: true }
+    if (store.getBotState(projectId)?.paused) {
+      return { accepted: false, alreadyRunning: wf.running, blockedReason: '项目已暂停，退回意见已保存；恢复执行后再调度' }
+    }
+    if (wf.cancelRequested) {
+      return { accepted: false, alreadyRunning: wf.running, blockedReason: '项目正在停止当前执行，退回意见已保存；停止完成并恢复后再调度' }
+    }
+    if (wf.running) return { accepted: true, alreadyRunning: true, blockedReason: null }
     startWorkflow(projectId)
-    return { accepted: wf.running, alreadyRunning: false }
+    return { accepted: wf.running, alreadyRunning: false, blockedReason: null }
   }
 
   function startWorkflow(projectId: string): void {
