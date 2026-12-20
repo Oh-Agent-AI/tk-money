@@ -59,6 +59,8 @@ function kitItem(): PlanPreviewItem {
     execution: {
       mode: 'builtin',
       executorId: 'workflow_kit',
+      runtimeBindingId: null,
+      skillIds: [],
       inputArtifactIds: [],
       expectedOutputs: [{ key: 'report', kind: 'text', required: true, acceptanceCriteria: [] }],
       workflow: {
@@ -77,6 +79,8 @@ function draftItem(): PlanPreviewItem {
     execution: {
       mode: 'builtin',
       executorId: 'workflow_kit',
+      runtimeBindingId: null,
+      skillIds: [],
       inputArtifactIds: [],
       expectedOutputs: [{ key: 'report', kind: 'text', required: true, acceptanceCriteria: [] }],
       workflow: {

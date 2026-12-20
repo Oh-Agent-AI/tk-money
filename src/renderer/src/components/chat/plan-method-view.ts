@@ -7,7 +7,6 @@
  * 不在这里实现 M1；「提取为模板」属 M2，同样不出现在计划卡上。
  */
 import type { PlanPreviewItem } from '@shared/contracts'
-import type { WorkflowBinding } from '@shared/execution-contract'
 
 /** 执行方法三选一；与规格 §6 的措辞一致，不另造状态名。 */
 export type PlanMethodKind = '普通执行' | '已选模板' | '临时流程'
@@ -26,13 +25,6 @@ export interface PlanMethodView {
   readonly estimatedCostUsd: number
   /** 临时流程（M1）暂不可用的说明；其余为 null。 */
   readonly unavailableReason: string | null
-}
-
-/** 绑定的来源侧写：字面量写值，资产写版本引用；task 绑定属 D5，出现时如实写引用。 */
-function bindingSourceText(binding: WorkflowBinding): string {
-  if (binding.from === 'literal') return `字面量（${String(binding.value)}）`
-  if (binding.from === 'asset') return `资产 ${binding.artifactId} v${binding.version}`
-  return `任务 ${binding.taskKey} 的 ${binding.outputKey}`
 }
 
 /**
