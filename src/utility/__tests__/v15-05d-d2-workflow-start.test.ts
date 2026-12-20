@@ -2173,6 +2173,10 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
       expect(recoveryCards()).toHaveLength(1)
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      // 扫到第三、第四次仍是一张：「恢复提示已发」的记号不会被中间那次扫描冲掉
+      expect(recoveryCards()).toHaveLength(1)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
       expect(recoveryCards()).toHaveLength(1)
       expect(fx.store.getTask(task.id)?.status).toBe('running')
     } finally {
