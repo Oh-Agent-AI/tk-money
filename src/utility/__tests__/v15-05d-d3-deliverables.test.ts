@@ -25,7 +25,8 @@ import { AdeStore } from '../db/store'
 import {
   cleanupWorkflowOutputStaging,
   registerWorkflowDeliverables,
-  workflowOutputsDir
+  workflowOutputsDir,
+  workflowRunDirName
 } from '../executor/workflow-deliverables'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 
@@ -209,6 +210,59 @@ describe('05D D3 · D3-2 从落库输出登记真实资产', () => {
       const rows = rig1.store.db.prepare('SELECT COUNT(*) AS n FROM assets').get() as { n: number }
       expect(rows.n).toBe(1)
       expect(rig1.store.getTask(rig1.taskId)!.targetArtifactId).toBe(first.assets[0]!.id)
+    } finally {
+      rig1.store.close()
+    }
+  })
+
+  it('输出目录名是文件名安全的：运行编号里的冒号不进目录名，不同的运行得到不同的目录', () => {
+    const runId = 'proj_abc123:research-report:deadbeefcafe'
+    const first = workflowRunDirName(runId)
+    expect(first).toMatch(/^[A-Za-z0-9._-]+$/)
+    expect(first).not.toContain(':')
+    expect(workflowRunDirName(runId)).toBe(first)
+    expect(workflowRunDirName('proj_abc123:research-report:deadbeefcaf0')).not.toBe(first)
+    // 编号很长、清洗后截断的前缀相同时靠摘要区分
+    const longA = `proj:${'x'.repeat(200)}:a`
+    const longB = `proj:${'x'.repeat(200)}:b`
+    expect(workflowRunDirName(longA)).not.toBe(workflowRunDirName(longB))
+    // 只是拼路径，不建目录
+    expect(existsSync(workflowOutputsDir('/nonexistent', runId))).toBe(false)
+  })
+
+  it('输出名清洗后撞名：两份都不登记，原因点名两个输出名，不留下和磁盘对不上的资产', () => {
+    // 契约校验本来不允许输出键带路径分隔符；这里先合法建任务、再改库绕过校验，核对登记这一侧自己挡不挡
+    const rig1 = rig()
+    try {
+      const first = '斜杠那份'
+      const second = '下划线那份'
+      const execution = rig1.store.getTask(rig1.taskId)!.execution as unknown as Record<string, unknown>
+      rig1.store.db.prepare('UPDATE tasks SET execution_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          ...execution,
+          expectedOutputs: [
+            { key: 're/port', kind: 'text', required: true, acceptanceCriteria: [] },
+            { key: 're_port', kind: 'text', required: true, acceptanceCriteria: [] }
+          ]
+        }),
+        rig1.taskId
+      )
+      rig1.store.db.prepare('DELETE FROM workflow_item_outputs WHERE run_id = ?').run(rig1.runId)
+      persistWorkflowItemOutputs(rig1.store, rig1.runId, 1, rig1.itemId, [
+        { outputKey: 're/port', portSchema: 'string', sha256: digestOf(first), byteLength: canonicalJson(first).length, valueJson: canonicalJson(first) },
+        { outputKey: 're_port', portSchema: 'string', sha256: digestOf(second), byteLength: canonicalJson(second).length, valueJson: canonicalJson(second) }
+      ])
+      const outcome = rig1.register()
+      expect(outcome.ok).toBe(false)
+      if (!outcome.ok) {
+        expect(outcome.reason).toContain('re/port')
+        expect(outcome.reason).toContain('re_port')
+        expect(outcome.reason).toContain('同一个交付文件名')
+      }
+      // 一份资产都没建、一行都没回填，也没有写下任何文件
+      expect(listWorkflowItemOutputs(rig1.store, rig1.runId).every((row) => row.assetId === null)).toBe(true)
+      expect(rig1.store.db.prepare('SELECT COUNT(*) AS n FROM assets WHERE task_id = ?').get(rig1.taskId)).toEqual({ n: 0 })
+      expect(existsSync(rig1.outputsDir)).toBe(false)
     } finally {
       rig1.store.close()
     }

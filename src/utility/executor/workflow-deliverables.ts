@@ -4,7 +4,8 @@
  * 输入只来自 workflow_item_outputs（迁移 42）里已落库的输出——协调器结算条目时写穿的那份。
  * 登记因此与 Agent 调用完全解耦：资产登记失败可以幂等重试，已成功的付费节点不会重跑；
  * 同一候选重放只登记一次（唯一键 + 内容摘要），同键不同摘要报冲突，合法返工（新的运行或修订）
- * 另起新的候选版本。文本 / JSON 由宿主规范化写入受控目录（dataDir/runs/<runId>/outputs/），
+ * 另起新的候选版本。文本 / JSON 由宿主规范化写入受控目录（dataDir/runs/<运行目录名>/outputs/，
+ * 目录名由运行编号清洗而来、不带冒号），
  * 先写文件并核对非空与哈希，再把资产行、输出行的资产回填与任务的目标产物放进同一个事务：
  * 中途崩溃不留可签收的空资产，孤儿文件由 cleanupWorkflowOutputStaging 清理。
  * 候选判定与输出检查（output-checks.ts）在这里与签收闸门共用同一套判据，失败原因定位到
@@ -12,6 +13,7 @@
  * 运行、修订、条目与输出键记在运行交付表与资产 metadataJson 里，不混填。
  * 本文件不含 Kit 的领域内容；Kit 目录与检查清单都从登记的目录按运行行的 Kit 标识取。
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Asset, Task } from '../../shared/contracts'
@@ -50,9 +52,18 @@ interface CandidatePlan {
   readonly kind: Asset['kind']
 }
 
-/** 输出文件的受控目录：与委派端口的工作目录同源（dataDir/runs/<runId>/outputs/）。 */
+/**
+ * 运行的输出目录名。运行编号里带冒号（项目、Kit、请求摘要之间），冒号在 Windows 上不能做文件名，
+ * 所以目录名用清洗后的编号再接上编号的短摘要：不含路径分隔符，不同的运行也不会撞到同一个目录。
+ */
+export function workflowRunDirName(runId: string): string {
+  const digest = createHash('sha256').update(runId).digest('hex').slice(0, 16)
+  return `${safeNamePart(runId).slice(0, 64)}-${digest}`
+}
+
+/** 输出文件的受控目录：dataDir/runs/<运行目录名>/outputs/。 */
 export function workflowOutputsDir(dataDir: string, runId: string): string {
-  return join(dataDir, 'runs', runId, 'outputs')
+  return join(dataDir, 'runs', workflowRunDirName(runId), 'outputs')
 }
 
 /** itemId 与 outputKey 都来自宿主自己的生成器与契约校验；这里再挡一层，防止拼出路径分隔符。 */
@@ -302,10 +313,30 @@ export function registerWorkflowDeliverables(
   }
   const outputsDir = workflowOutputsDir(dataDir, run.id)
   try {
+    // 两个输出名清洗之后可能是同一个文件名（比如只差一个斜杠与一个下划线）：先算出全部文件名核对，
+    // 有重名就一份都不写——否则后写的会盖掉先写的，先登记的那份资产就和磁盘对不上了
+    const targets = planned.candidates.map((candidate) => ({
+      candidate,
+      fileName: `${safeNamePart(candidate.row.itemId)}--${safeNamePart(candidate.row.outputKey)}.${candidate.extension}`
+    }))
+    const named = new Map<string, string>()
+    for (const { candidate, fileName } of targets) {
+      const label = `条目 ${candidate.row.itemId} 的输出「${candidate.row.outputKey}」`
+      const clash = named.get(fileName)
+      if (clash !== undefined) {
+        return {
+          ok: false,
+          reason: `${label}与${clash}清洗后是同一个交付文件名（${fileName}）；不能登记候选，请把输出名区分开`,
+          assets: [],
+          registered: 0,
+          reused: 0
+        }
+      }
+      named.set(fileName, label)
+    }
     cleanupWorkflowOutputStaging(store, run, outputsDir)
     // 先写文件并逐份核对（非空、真实文件、哈希自洽），全部通过才进事务
-    const prepared = planned.candidates.map((candidate) => {
-      const fileName = `${safeNamePart(candidate.row.itemId)}--${safeNamePart(candidate.row.outputKey)}.${candidate.extension}`
+    const prepared = targets.map(({ candidate, fileName }) => {
       const filePath = join(outputsDir, fileName)
       mkdirSync(dirname(filePath), { recursive: true })
       writeFileSync(filePath, candidate.content, { encoding: 'utf8' })

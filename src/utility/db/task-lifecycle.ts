@@ -178,6 +178,14 @@ function resolveWorkflowDeliveries(
       missing.push(`${output.key}（冻结条目 ${declaredItems.join('、')} 都没有结算出这份输出）`)
       continue
     }
+    // 条目覆盖：每个冻结条目都要有这份输出的候选。只有一部分条目有的现场正常链路里登记会先拒绝；
+    // 这里是签收前的最后一道，不依赖上游一定拦住（05D 规格 §5 第 1、5 条）
+    const covered = new Set(outputRows.map((row) => row.itemId))
+    const uncovered = declaredItems.filter((itemId) => !covered.has(itemId))
+    if (uncovered.length > 0) {
+      missing.push(`${output.key}（冻结条目 ${uncovered.join('、')} 没有结算出这份输出）`)
+      continue
+    }
     for (const row of outputRows) {
       if (row.assetId === null) {
         problems.push(`输出「${output.key}」的候选还没有登记真实资产（条目 ${row.itemId}）；宿主会从落库输出幂等重试登记`)

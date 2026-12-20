@@ -319,7 +319,15 @@ describe('数据库迁移 v41：工作流任务的启动记录表', () => {
 
     const reopened = openDatabase(dbPath)
     try {
-      expect(migrationRows(reopened).at(-1)).toEqual({ version: 42, name: 'workflow_item_outputs_v42' })
+      // 中断的那条 v41 记录被补回来；在场的 v42 不受影响，也没有重复记录
+      const restored = migrationRows(reopened)
+      expect(restored.filter((row) => row.version === 41)).toEqual([
+        { version: 41, name: 'workflow_task_starts_v41' }
+      ])
+      expect(restored.filter((row) => row.version === 42)).toEqual([
+        { version: 42, name: 'workflow_item_outputs_v42' }
+      ])
+      expect(restored).toHaveLength(SCHEMA_VERSION)
       expect(scalar(reopened, "SELECT COUNT(*) FROM workflow_task_starts WHERE id = 'wfstart-interrupted'")).toBe(1)
       expect(reopened.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     } finally {

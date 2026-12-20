@@ -316,6 +316,27 @@ describe('05D D3 · D3-4 验收入口的候选核对', () => {
     }
   })
 
+  it('条目覆盖：两个冻结条目只有一个结算出必需输出时不能签收，原因点名缺的那个条目', () => {
+    const s = scene()
+    try {
+      const run = s.addRun({ itemIds: ['item-a-aaaaaaaaaaaaaaaa', 'item-b-aaaaaaaaaaaaaaaa'] })
+      for (const itemId of run.itemIds) s.addOutputs(run.runId, itemId)
+      expect(s.register(run.runId).ok).toBe(true)
+      // 改库抹掉一个条目的交付行。正常链路里登记会先拒绝这种现场；签收闸门是最后一道，自己也要看得出
+      s.store.db
+        .prepare('DELETE FROM workflow_item_outputs WHERE run_id = ? AND item_id = ?')
+        .run(run.runId, 'item-b-aaaaaaaaaaaaaaaa')
+      const reason = workflowAcceptanceRejectionReason(s.store, s.store.getTask(s.task.id)!)
+      expect(reason).toContain('item-b-aaaaaaaaaaaaaaaa')
+      expect(reason).toContain('report')
+      expect(attemptAccept(s.store, s.task.id, 'direct')).toContain('item-b-aaaaaaaaaaaaaaaa')
+      expect(attemptAccept(s.store, s.task.id, 'review')).toContain('item-b-aaaaaaaaaaaaaaaa')
+      expect(s.store.getTask(s.task.id)?.status).toBe('todo')
+    } finally {
+      s.store.close()
+    }
+  })
+
   it('MW09 的回写侧 · 完全没有落库输出的旧运行：按 D1-01 的旧判据拒绝，理由点名输出键', () => {
     const s = scene()
     try {
