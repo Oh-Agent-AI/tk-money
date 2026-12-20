@@ -21,7 +21,7 @@
 
 ## 实施状态（2026-12-20）
 
-编号与章节不变，只登记进度与证据位置。01–05 与 REL-06 / REL-10 已合并进 dev（`4dade10`）；05D 的 D1（Kit 目录、执行契约、固定 Kit、静态预览，含审核修正 D1-01）已合并进 dev（`0ce8452`）。05 的运行关联、控制入口与真实委派端口见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)；把已审批的 Task 接到固定 Kit 的产品集成（05D）按 [《Manager 任务规划、Workflow 执行与产物集成》规格](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)分 D1–D5 推进，D1「Kit 目录、执行契约、静态试算」（含审核修正 D1-01）已合并进 dev，见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)；D2「Project Loop 真实启动」（启动、一卡一运行、取消传导、状态回写、认领后中断的补查、手动启动同一路由）已在分支 `feat/v1.5-05d-d2-project-loop` 开发完成、未合并，开关 `ADE_WORKFLOW_KIT_START` 默认关闭，见 [05D D2 证据](TK_MONEY_V1.5_05D_D2_PROJECT_LOOP_EVIDENCE.md)。06 仍缺持久恢复与公平调度（AT08 崩溃恢复保持开放，WF-17 调用去重归 06A）；09 的模板复用（M1 / M2、AT39）尚未开始，目前只有显式选择固定 Kit 的规划入口。
+编号与章节不变，只登记进度与证据位置。01–05 与 REL-06 / REL-10 已合并进 dev（`4dade10`）；05D 的 D1（Kit 目录、执行契约、固定 Kit、静态预览，含审核修正 D1-01）已合并进 dev（`0ce8452`）。05 的运行关联、控制入口与真实委派端口见 [05 集成证据](TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)；把已审批的 Task 接到固定 Kit 的产品集成（05D）按 [《Manager 任务规划、Workflow 执行与产物集成》规格](TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)分 D1–D5 推进，D1「Kit 目录、执行契约、静态试算」（含审核修正 D1-01）已合并进 dev，见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)；D2「Project Loop 真实启动」（启动、一卡一运行、取消传导、状态回写、认领后中断的补查、手动启动同一路由）已在分支 `feat/v1.5-05d-d2-project-loop` 开发完成，复审修正（上游依赖、提示额度、重复发卡、重新执行绕过对账）在 `fix/v1.5-05d-d2-review`，未合并，开关 `ADE_WORKFLOW_KIT_START` 默认关闭，见 [05D D2 证据](TK_MONEY_V1.5_05D_D2_PROJECT_LOOP_EVIDENCE.md)。06 仍缺持久恢复与公平调度（AT08 崩溃恢复保持开放，WF-17 调用去重归 06A）；09 的模板复用（M1 / M2、AT39）尚未开始，目前只有显式选择固定 Kit 的规划入口。
 
 ## 最新代码影响
 
