@@ -13,6 +13,8 @@
 import type { Task, TaskStatus, WorkflowAcceptedResult } from '../../shared/contracts'
 import { WORKFLOW_KIT_START_ENV, workflowStartDisabledReason } from '../../shared/execution'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
+import { evaluateDependency } from '../bot/dependency-gate'
+import { listProductionReservations } from '../db/actual-costs'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import {
   getWorkflowRun,
@@ -58,6 +60,10 @@ export type WorkflowStartRejectionCode =
   | 'WORKFLOW_NOT_READY'
   /** 登记运行时被拒：请求冲突、确认快照失配、授权或阻塞。 */
   | 'WORKFLOW_START_REJECTED'
+  /** 上游任务还没有被验收（05D D2 复审修正 D2-01）：与 Project Loop 同一个依赖判定。 */
+  | 'WORKFLOW_UPSTREAM_PENDING'
+  /** 以前的运行里有结果不明的调用，核实或对账之前不另起运行（05D D2 复审修正 D2-04）。 */
+  | 'WORKFLOW_RECONCILIATION_REQUIRED'
 
 /** 启动被接受：登记后立即返回，运行在后台推进（05D 规格 §4.2 的区分返回值）。形状定义在共享契约里：Project Loop、手动启动（IPC）与界面同用。 */
 export type WorkflowStartAccepted = WorkflowAcceptedResult
@@ -126,6 +132,19 @@ type Prepared = { readonly ok: true; readonly prepared: PreparedStart } | {
 
 /** 重新核对并建出这次启动的试算：计划与运行是两次核对，确认过的任务启动前再核对一遍。全程只读。 */
 function prepare(store: AdeStore, task: Task): Prepared {
+  // 上游依赖与 Project Loop 挑任务用的是同一个判定：手动启动、重新执行、认领后中断的补查都经过这里，
+  // 任何入口都不能在上游没有被验收时启动（05D D2 复审修正 D2-01）
+  const dependency = evaluateDependency(store, task)
+  if (!dependency.satisfied) {
+    return {
+      ok: false,
+      rejection: reject(
+        'WORKFLOW_UPSTREAM_PENDING',
+        `上游还没完成：${dependency.detail ?? dependency.blockedReason ?? '依赖没有满足'}`,
+        '等上游任务被验收后再启动；宿主不会跳过依赖'
+      )
+    }
+  }
   const execution = task.execution
   const workflow = execution?.workflow
   if (!execution || !workflow) {
@@ -173,6 +192,86 @@ function prepare(store: AdeStore, task: Task): Prepared {
   })
   return { ok: true, prepared: { plan, confirmed: confirmPlan(plan.trial), requestDigest, goal } }
 }
+
+/** 结果不明的一笔调用：可能已经执行、费用也未知，核实或对账之前不能再发。 */
+export interface WorkflowUnknownCall {
+  /** 这笔调用所属的工作流运行；只从预占查到时不知道（预占上记的是执行记录的编号，不是工作流运行）。 */
+  readonly runId: string | null
+  /** 这笔调用的执行记录（Agent Run）编号；只有费用账本里有。 */
+  readonly agentRunId: string | null
+  readonly operationKey: string
+  /** intent：本进程账本里只有意图没有回执；reservation：按量付费的预占还没结清（落库的，宿主重建后仍看得到）。 */
+  readonly source: 'intent' | 'reservation'
+}
+
+/**
+ * 这张任务以前的运行里有没有结果不明的调用（05D D2 复审修正 D2-04）。复用已有记录，不另造一套：
+ * - 回执账本：只有意图没有回执的调用（协调器重试同一步骤时拦的正是这一种）；
+ * - 费用账本：这张任务名下还没有凭证的按量付费预占（reserved / expired 且没有挂上凭证）——账本只在内存里，
+ *   宿主重建之后靠它。调用有明确结局时端口会给预占挂上凭证（金额可能未知，但调用是回来了）；
+ *   没有凭证说明这笔调用没有回来。
+ * 同一笔调用在两个账本里各有一条记录，按操作号只算一次。
+ * 还在本进程里推进的运行，它的调用是「进行中」，不算结果不明——意图按所属的运行认，预占按同一笔调用的
+ * 操作号认（预占上的编号是执行记录的，对不上工作流运行）。调用发出之前就被拒的委派当场有了结论
+ * （not_executed）、预占按未扣费释放（或者根本还没有预占），不会出现在这里。
+ */
+export function workflowUnknownCalls(store: AdeStore, task: Task, deps: WorkflowHostDeps): WorkflowUnknownCall[] {
+  const runs = store.listWorkflowRuns({ taskId: task.id })
+  if (runs.length === 0) return []
+  const unknown = new Map<string, WorkflowUnknownCall>()
+  const inFlight = new Set<string>()
+  const inFlightCalls = new Set<string>()
+  let host: ProjectWorkflowHost | null = null
+  try {
+    host = getProjectWorkflowHost(store, task.projectId, deps)
+  } catch {
+    host = null
+  }
+  if (host) {
+    const runIds = new Set(runs.map((run) => run.id))
+    for (const runId of runIds) {
+      const status = host.coordinator.status(runId)
+      if (status.source === 'memory' && !workflowBatchTerminal(status.batchStatus)) inFlight.add(runId)
+    }
+    for (const intent of host.receiptStore.listIntents()) {
+      if (intent.projectId !== task.projectId || !runIds.has(intent.runId)) continue
+      if (inFlight.has(intent.runId)) {
+        inFlightCalls.add(intent.operationKey)
+        continue
+      }
+      if (host.receiptStore.lookup(intent.operationKey).status === 'intent_only') {
+        unknown.set(intent.operationKey, {
+          runId: intent.runId,
+          agentRunId: null,
+          operationKey: intent.operationKey,
+          source: 'intent'
+        })
+      }
+    }
+  }
+  for (const reservation of listProductionReservations(store, task.projectId, {
+    taskId: task.id,
+    status: ['reserved', 'expired']
+  })) {
+    if (reservation.receiptId !== null) continue
+    if (inFlightCalls.has(reservation.operationKey)) continue
+    const known = unknown.get(reservation.operationKey)
+    unknown.set(reservation.operationKey, {
+      runId: known?.runId ?? null,
+      agentRunId: reservation.runId ?? null,
+      operationKey: reservation.operationKey,
+      source: known?.source ?? 'reservation'
+    })
+  }
+  return [...unknown.values()]
+}
+
+function reconciliationReason(unknown: readonly WorkflowUnknownCall[]): string {
+  return `上一次运行有 ${unknown.length} 笔调用结果不明（可能已经执行，费用也未知）：核实或对账之前不能重新执行，也不会另起运行`
+}
+
+const RECONCILIATION_RESOLUTION =
+  '先核实这些调用：确认没有执行的，对账解除之后可以重试；对账能力接入之前，可以取消这张任务后重新规划'
 
 /** 这次启动记录对应的运行是否已经结束；还没登记运行时为 false。 */
 function startRunEnded(store: AdeStore, record: WorkflowTaskStartRow): boolean {
@@ -246,6 +345,19 @@ export function watchWorkflowRun(
     () => onSettled(),
     () => undefined
   )
+}
+
+/**
+ * 让停靠的运行重新推进（按条目重试、审批决定）会派出新的调用：上游在这期间被重新打开的，不能再按旧输入派发
+ * （05D D2 复审修正 D2-01）。用的是同一个依赖判定。依赖满足（或运行没有归属任务）时返回 null。
+ */
+export function workflowAdvanceDependencyReason(store: AdeStore, run: WorkflowRunRow): string | null {
+  if (!run.taskId) return null
+  const task = store.getTask(run.taskId)
+  if (!task) return null
+  const dependency = evaluateDependency(store, task)
+  if (dependency.satisfied) return null
+  return `上游还没完成：${dependency.detail ?? dependency.blockedReason ?? '依赖没有满足'}；核实上游之前不能重试或转达决定`
 }
 
 /** 停靠之后跟着运行停下的两种任务状态；别的状态（待办、已取消、人工在处理）不在这里放回去。 */
@@ -373,6 +485,17 @@ export function startWorkflowTask(
   const prepared = prepare(store, task)
   if (!prepared.ok) return prepared.rejection
 
+  // 要另起一次运行时（最近的一次启动已经结束，或者这是第一次）：以前的运行里如果有结果不明的调用，
+  // 换一个请求号再启动也绕不过对账——不建运行、不调用 Agent、不预占费用（05D D2 复审修正 D2-04）。
+  // 沿用在途的那一次启动不在这里拦：那只是拿回原运行的关联，不会发出新的调用。
+  const latest = latestWorkflowTaskStart(store, task.id)
+  if (!latest || startRunEnded(store, latest)) {
+    const unknown = workflowUnknownCalls(store, task, deps)
+    if (unknown.length > 0) {
+      return reject('WORKFLOW_RECONCILIATION_REQUIRED', reconciliationReason(unknown), RECONCILIATION_RESOLUTION)
+    }
+  }
+
   // 先落启动记录、再认领：两步之间崩溃时记录停在 claiming 而任务仍是 todo，下一次启动沿用同一行。
   // 认领被守卫拒绝时（未解除的停止阻断等）任务留在 todo，这一行也没有登记任何运行，同样可以沿用。
   let record: WorkflowTaskStartRow
@@ -433,6 +556,15 @@ export function resumeWorkflowTaskStarts(
     }
     if (prepared.prepared.requestDigest !== record.requestDigest) {
       const reason = '任务内容与认领时不一致，原来的启动记录不能再沿用'
+      markWorkflowTaskStartFailed(store, record.id, reason)
+      parkTask(store, task.id, `工作流启动没有完成：${reason}`)
+      result.failed += 1
+      continue
+    }
+    // 这次补登记会发出新的调用：以前的运行里有结果不明的调用时同样不派发（05D D2 复审修正 D2-04）
+    const unknown = workflowUnknownCalls(store, task, deps)
+    if (unknown.length > 0) {
+      const reason = reconciliationReason(unknown)
       markWorkflowTaskStartFailed(store, record.id, reason)
       parkTask(store, task.id, `工作流启动没有完成：${reason}`)
       result.failed += 1

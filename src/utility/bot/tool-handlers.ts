@@ -13,7 +13,7 @@ import type {
 } from '../mcp/bot-tools'
 import type { RunItemStatus, WorkflowBatchStatus, WorkflowHostDeps } from '../executor/workflow-host'
 import { getProjectWorkflowHost } from '../executor/workflow-host'
-import { reopenWorkflowTaskForAdvance } from '../executor/workflow-start'
+import { reopenWorkflowTaskForAdvance, workflowAdvanceDependencyReason } from '../executor/workflow-start'
 import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
@@ -473,6 +473,21 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             action: 'workflow.decision', eventType: 'workflow_decision', runId: args.runId, verb: '转达决定'
           })
         }
+        // 05D D2 复审修正 D2-01：转达决定会让运行派出新的调用，上游被重新打开的不再按旧输入派发
+        const upstream = workflowAdvanceDependencyReason(store, row)
+        if (upstream) {
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.decision',
+            eventType: 'workflow_decision',
+            decision: 'blocked',
+            reason: upstream,
+            runId: row.id,
+            itemId: args.itemId
+          })
+          return { status: 'error', reason: upstream }
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；决定没被接受就停回原状
         const restoreParkedTask = reopenWorkflowTaskForAdvance(store, row)
@@ -540,6 +555,21 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
           return refuseWorkflowTool(options, projectId, {
             action: 'workflow.retry', eventType: 'workflow_retry', runId: args.runId, verb: '重试'
           })
+        }
+        // 05D D2 复审修正 D2-01：重试会派出新的调用，上游被重新打开的不再按旧输入派发
+        const upstream = workflowAdvanceDependencyReason(store, row)
+        if (upstream) {
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.retry',
+            eventType: 'workflow_retry',
+            decision: 'blocked',
+            reason: upstream,
+            runId: row.id,
+            itemId: args.itemId
+          })
+          return { status: 'error', reason: upstream }
         }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；重试没被接受就停回原状

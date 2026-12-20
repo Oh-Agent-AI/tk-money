@@ -179,33 +179,29 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
       const reason = outcome?.kind === 'rejected' ? outcome.reason : '宿主没有装配 Workflow 执行依赖'
       const resolution = outcome?.kind === 'rejected' ? outcome.resolution : '由宿主装配后重新执行'
       const after = store.getTask(workflowTask.id) ?? workflowTask
+      // 人工提示卡有额度；额度用完只是不再发卡，不挡调度（复审修正 D2-02）：启动不了的工作流卡
+      // 在看板上等着就行，循环接着找能执行的任务。同一张卡这一轮只试一次（attemptedStarts），不会打转。
+      const cardAllowed = humanCardAllowed(humanItems.length)
       // 启动路径已经把任务停在「需要你处理」并写明原因：这里补一张卡，等人工处理
       if (after.status === 'needs_you' || after.status === 'failed') {
-        if (!humanCardAllowed(humanItems.length)) {
-          stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
-          waitingOnHuman = true
-          break
+        if (cardAllowed) {
+          ctx.failureCounts.set(after.id, (ctx.failureCounts.get(after.id) ?? 0) + 1)
+          taskNeedsHumanCard(ctx, after, reason)
+          humanItems.push(`「${after.title}」工作流启动没有完成：${reason}`)
         }
-        ctx.failureCounts.set(after.id, (ctx.failureCounts.get(after.id) ?? 0) + 1)
-        taskNeedsHumanCard(ctx, after, reason)
-        humanItems.push(`「${after.title}」工作流启动没有完成：${reason}`)
         waitingOnHuman = true
         continue
       }
-      // 任务保持待办（开关未开、核对未通过、暂时不能启动）：同一张说明卡只发一次
-      if (!humanCardAllowed(humanItems.length)) {
-        stoppedEarlyReason = `已有 ${MAX_NEEDS_HUMAN_PER_RUN} 项任务等待你处理，本轮暂停自动推进`
-        waitingOnHuman = true
-        break
-      }
-      if (!startCardAlreadyPosted(store, projectId, workflowTask.id)) {
+      // 任务保持待办（开关未开、核对未通过、暂时不能启动）：同一张说明卡只发一次；
+      // 已经提示过的不再占额度，这一轮的额度留给还没提示过的卡
+      if (cardAllowed && !startCardAlreadyPosted(store, projectId, workflowTask.id)) {
         appendNeedsYou(store, projectId, {
           text: `任务「${workflowTask.title}」${WORKFLOW_START_CARD_MARK}：${reason}${resolution ? `。${resolution}` : ''}`,
           actions: [openTaskAction(workflowTask.id), cancelTaskAction(workflowTask.id)],
           taskId: workflowTask.id
         })
+        humanItems.push(`「${workflowTask.title}」${WORKFLOW_START_CARD_MARK}：${reason}`)
       }
-      humanItems.push(`「${workflowTask.title}」${WORKFLOW_START_CARD_MARK}：${reason}`)
       waitingOnHuman = true
       continue
     }

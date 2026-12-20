@@ -4,6 +4,9 @@
  * 读的是库里的投影：每轮循环开始补扫一遍（重启后漏掉的停靠在这里补上），运行停靠之后也会被立即调用一次。
  * 任务该在哪个状态由「最近的一次运行」的批次状态决定；启动记录上的 settled_key 记住已经处理到哪个状态，
  * 同一个状态不把卡片发第二遍，重复或迟到的停靠只补证据，不覆盖任务现态。
+ * 去重键只看业务状态（修订、批次状态、条目状态），不看运行是不是在本进程内存里：宿主销毁、应用重启之后
+ * 同一个终态不会再发一遍失败卡、成功卡和管理事件（05D D2 复审修正 D2-03）。
+ * 「需要恢复或对账」是另一种提示——运行还在、却没人推进——单独记在去重键的末尾，同一个状态只提示一次。
  * 只管经启动路径登记的运行（有启动记录的）；别的路径登记的运行不在这里处理，待办中的任务也不碰。
  * 失败的原因只在本进程协调器的内存里，库里的投影不带原因：本进程推进的运行，卡片写明原因；
  * 只在库里的运行如实说原因查不到。成功不等于可签收：产物登记与验收在 D3，这里成功之后任务保持 running 并如实说明。
@@ -103,23 +106,30 @@ function failureDetailOf(
 }
 
 const REASON_MAX_CHARS = 160
+const REASON_TOKEN_MAX_CHARS = 48
 
+/** 失败原因放进卡片前压短：过长的片段（多半是操作键）只留结尾，原因本身的话要留全，再总体截断。 */
 function clip(text: string): string {
-  return text.length > REASON_MAX_CHARS ? `${text.slice(0, REASON_MAX_CHARS)}…` : text
+  const shortened = text
+    .split(/\s+/)
+    .map((token) => (token.length > REASON_TOKEN_MAX_CHARS ? `…${token.slice(-12)}` : token))
+    .join(' ')
+  return shortened.length > REASON_MAX_CHARS ? `${shortened.slice(0, REASON_MAX_CHARS)}…` : shortened
 }
 
 const RERUN_WHOLE_TASK = '重新执行（另起一次运行）'
 
 /**
- * 失败卡里「为什么、接下来怎么办」那一段：有原因就写原因。结果不明的调用要先对账才能按条目重发
- * （现在没有配对账，只能整项重新执行）；别的失败可以让管家按条目重试。原因查不到（只在库里的投影）时如实说。
+ * 失败卡里「为什么、接下来怎么办」那一段：有原因就写原因。结果不明的调用要先核实或对账——
+ * 按条目重发和整项重新执行都不会发起调用（05D D2 复审修正 D2-04）；别的失败可以让管家按条目重试或整项重新执行。
+ * 原因查不到（只在库里的投影）时如实说。
  */
 function failureExplanation(detail: FailureDetail | null): string {
   if (!detail) return `失败原因没有留在库里，应用重启之后查不到。可以让管家重试失败的条目，或${RERUN_WHOLE_TASK}。`
   const why = detail.reasons.length > 0 ? `失败原因：${detail.reasons.map(clip).join('；')}。` : ''
   const next =
     detail.unresolvedCalls > 0
-      ? `有 ${detail.unresolvedCalls} 笔调用结果不明、费用也未知：按条目重发之前要先对账，现在只能${RERUN_WHOLE_TASK}。`
+      ? `有 ${detail.unresolvedCalls} 笔调用结果不明、费用也未知：核实或对账之前，按条目重发和整项重新执行都不会发起调用。`
       : `可以让管家重试失败的条目，或${RERUN_WHOLE_TASK}。`
   return `${why}${next}`
 }
@@ -137,6 +147,11 @@ function mappingOf(
   const title = task.title
   const completed = items.filter((item) => item.state === 'completed').length
   const failed = items.filter((item) => item.state === 'failed').length
+  // 有结果不明的调用时，启动路径不会另起运行（D2-04）：卡上不给一个点了只会被拒的「重新执行」
+  const afterFailure =
+    failure && failure.unresolvedCalls > 0
+      ? [openTaskAction(task.id), cancelTaskAction(task.id)]
+      : [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
   switch (batch) {
     case 'paused':
       return {
@@ -167,7 +182,7 @@ function mappingOf(
         card: {
           kind: 'needs_you',
           text: `任务「${title}」的工作流执行失败：${failed} 个条目失败、${completed} 个完成（Kit ${kit}）。${failureExplanation(failure)}`,
-          actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
+          actions: afterFailure
         },
         notifyFailure: true
       }
@@ -178,7 +193,7 @@ function mappingOf(
         card: {
           kind: 'needs_you',
           text: `任务「${title}」的工作流部分成功：${completed} 个完成、${failed} 个失败（Kit ${kit}）。部分成功的批次不能整批签收。${failureExplanation(failure)}`,
-          actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
+          actions: afterFailure
         },
         notifyFailure: true
       }
@@ -211,13 +226,18 @@ function mappingOf(
 }
 
 /**
- * 已经处理到哪个状态：批次状态加上每个条目的状态与更新时间。任何一个条目再停靠一次，键就变了；
- * 同一个状态被重复扫到，键不变，卡片不会再发。
+ * 已经处理到哪个业务状态：修订、批次状态，加上每个条目的状态与更新时间。任何一个条目再停靠一次，键就变了；
+ * 同一个状态被重复扫到，键不变，卡片、状态转换与管理事件不会再发一遍。
+ * 键里不带「运行是否在本进程内存里」：那是宿主的内存状态，不是业务状态——它一变（宿主销毁、应用重启）
+ * 就重发一遍失败卡和 task_failed 事件，是复审修正 D2-03 要去掉的。
  */
-function settledKeyOf(batch: WorkflowBatchStatus, items: readonly WorkflowItemRow[], local: boolean): string {
+function settledKeyOf(run: WorkflowRunRow, batch: WorkflowBatchStatus, items: readonly WorkflowItemRow[]): string {
   const itemPart = items.map((item) => `${item.itemId}:${item.state}:${item.updatedAt}`).join(';')
-  return `${batch}|${itemPart}${local ? '' : '|stored'}`
+  return `${run.revision}|${batch}|${itemPart}`
 }
+
+/** 「需要恢复或对账」已经提示过的记号：接在业务状态键的末尾。 */
+const RECOVERY_MARK = '|recovery'
 
 /**
  * 把工作流运行的状态回写到任务。可以反复调用：同一个状态只处理一次。
@@ -241,8 +261,12 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
       ? isWorkflowRunLocal(store, projectId, run.id)
       : false
     const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local))
-    const key = settledKeyOf(batch, items, local)
-    const first = record.settledKey !== key
+    const key = settledKeyOf(run, batch, items)
+    // 这个业务状态处理过没有：启动记录上的键等于它，或者等于它加上「恢复提示已发」的记号
+    const first = record.settledKey !== key && record.settledKey !== `${key}${RECOVERY_MARK}`
+    const recoveryPosted = record.settledKey === `${key}${RECOVERY_MARK}`
+    // 没人推进的未结束运行要发恢复提示（业务状态变没变都要发，同一个状态只发一次）
+    const postRecovery = !terminal && !local && mapping.card === null && !recoveryPosted
     result.settled += 1
 
     // 进入「需要你处理」「失败」照常转换。回到进行中要看有没有人在推进：没人在推进的运行（重启之后、
@@ -280,8 +304,9 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
       }
       result.cards += 1
     }
-    // 重启之后没人推进的运行：如实说明需要恢复或对账，不自动重放付费调用（恢复属 06A）
-    if (first && !terminal && !local && mapping.card === null) {
+    // 重启之后没人推进的运行：如实说明需要恢复或对账，不自动重放付费调用（恢复属 06A）。
+    // 这是恢复提示，不是业务状态变化：单独去重——同一个未结束的状态只提示一次，之后再扫到不重复
+    if (postRecovery) {
       appendNeedsYou(store, projectId, {
         text: `任务「${task.title}」的工作流需要恢复或对账：这个运行不是当前进程在推进（应用重启后不会自动重放付费调用）。恢复接入之前任务保持进行中，不会重复发出调用。`,
         actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
@@ -302,7 +327,9 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
         { title: task.title, status: task.status, reason: mapping.reason ?? run.kitId, runId: run.id }
       )
     }
+    // 业务状态处理过之后记下它的键；同一轮里发了恢复提示的，再接上记号
     if (first) markWorkflowTaskStartSettled(store, record.id, key)
+    if (postRecovery) markWorkflowTaskStartSettled(store, record.id, `${key}${RECOVERY_MARK}`)
   }
   return result
 }

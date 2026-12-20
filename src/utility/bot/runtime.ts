@@ -236,8 +236,18 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         resolution: '由宿主装配后重新执行'
       }
     }
+    // 项目在启动时就定下来：运行停靠可能在很久之后（应用关库之后才会触发的等待不该再去读库）
+    const projectId = store.getTask(taskId)?.projectId
+    if (!projectId) {
+      return {
+        kind: 'rejected',
+        code: 'WORKFLOW_TASK_NOT_STARTABLE',
+        reason: `Task ${taskId} 不存在`,
+        resolution: '刷新任务列表后重试'
+      }
+    }
     return startWorkflowTask(store, taskId, workflowHostDeps, {
-      onSettled: () => wakeWorkflow(store.getTask(taskId)?.projectId ?? '')
+      onSettled: () => wakeWorkflow(projectId)
     })
   }
 
@@ -281,7 +291,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         wf.waiting = true
         wf.activeTaskId = null
         const errMsg = err instanceof Error ? err.message : String(err)
-        appendBotText(store, projectId, `执行循环异常终止：${errMsg}`)
+        console.error(`[workflow] 执行循环异常终止：${errMsg}`)
+        try {
+          appendBotText(store, projectId, `执行循环异常终止：${errMsg}`)
+        } catch {
+          // 库已经关了（应用退出之后才触发的唤醒）：对话里记不上，不留未处理的拒绝
+        }
       })
       .finally(() => {
         try {

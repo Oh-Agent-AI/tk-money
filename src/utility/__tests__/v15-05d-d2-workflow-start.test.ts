@@ -17,12 +17,13 @@ import { ExecutorRegistry } from '../../shared/workflow/executor-registry'
 import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
-import { appendBotText, resumeAction } from '../bot/messages'
+import { appendBotText, rerunTaskAction, resumeAction } from '../bot/messages'
 import { runWorkflowLoop, type WorkflowLoopContext } from '../bot/workflow'
 import { syncWorkflowRuns } from '../bot/workflow-run-sync'
 import { createBotRuntime } from '../bot/runtime'
 import { WORKFLOW_KIT_START_ENV } from '../coordinator/workflow-kit-policy'
 import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
+import { listProductionReservations, setProductionBudget } from '../db/actual-costs'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
 import {
   getWorkflowTaskStart,
@@ -45,7 +46,8 @@ import {
   reopenWorkflowTaskForAdvance,
   resumeWorkflowTaskStarts,
   startWorkflowTask,
-  workflowAuthorityFor
+  workflowAuthorityFor,
+  workflowUnknownCalls
 } from '../executor/workflow-start'
 import {
   disposeProjectWorkflowHost,
@@ -128,6 +130,8 @@ interface Fixture {
   readonly dataDir: string
   readonly projectId: string
   readonly deps: WorkflowHostDeps
+  /** 测试可以拨动的开关：openFailures 是接下来这么多次打开会话直接失败（提示词还没有发出）。 */
+  readonly flags: { openFailures: number }
   readonly dispose: () => void
 }
 
@@ -136,9 +140,14 @@ function setup(reply: Reply = stepReply): Fixture {
   tempDirs.push(dir)
   const store = new AdeStore(':memory:')
   const drivers: FakeDriver[] = []
+  const flags = { openFailures: 0 }
   const service = new AgentSessionService(store, {
     dataDir: dir,
     createSession: (driverOptions) => {
+      if (flags.openFailures > 0) {
+        flags.openFailures -= 1
+        throw new Error('模拟：会话打开失败')
+      }
       const driver = new FakeDriver(driverOptions, reply)
       drivers.push(driver)
       return driver
@@ -158,6 +167,7 @@ function setup(reply: Reply = stepReply): Fixture {
     dataDir: dir,
     projectId: project.id,
     deps,
+    flags,
     dispose: () => {
       disposeProjectWorkflowHost(store)
       service.closeAll()
@@ -932,14 +942,15 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     }
   })
 
-  it('调用发出后失败的条目不能直接重发：重试在派发时被拒并说明要先对账；卡上的「重新执行」另起一次运行并跑完', async () => {
-    let healthy = false
+  it('调用发出后失败的条目不能直接重发：重试在派发时被拒并说明要先对账；整项「重新执行」同样不另起运行', async () => {
+    let healthy = true
     const fx = setup((text) =>
       isExtractPrompt(text) && !healthy ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)
     )
     try {
       readyRuntime(fx)
       const task = workflowTask(fx, '重新执行')
+      healthy = false
       const bot = createBotRuntime({
         store: fx.store,
         guardrails: new GuardrailEngine(fx.store, getToolSpec),
@@ -953,41 +964,31 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       const firstRun = listWorkflowRuns(fx.store)[0]!
       await waitFor(() => workflowRunBatchStatus(fx.store, firstRun.id) === 'failed')
       await waitFor(() => fx.store.getTask(task.id)?.status === 'failed')
-      // 失败卡写明原因，并提醒这笔调用结果不明；不再写「可以按条目重试」
+      // 失败卡写明原因，并说明两种重试都不会发起调用；卡上不再给「重新执行」
       const failureCard = needsYouCards(fx, task.id).find(({ text }) => text.includes('工作流执行失败'))
       expect(failureCard?.text).toContain('不是可解析的 JSON')
       expect(failureCard?.text).toContain('结果不明')
       expect(failureCard?.text).not.toContain('按条目重试')
-      expect(failureCard?.actions.some((action) => action.type === 'rerun_task' && action.label === '重新执行')).toBe(true)
+      expect(failureCard?.actions.some((action) => action.type === 'rerun_task')).toBe(false)
 
       // 条目级重试：派发时被 05 基础层拒绝——这笔调用只有意图没有回执，要先对账；没有第二次 Agent 调用
       const failedItem = listWorkflowItems(fx.store, firstRun.id).find((item) => item.state === 'failed')
       if (!failedItem) throw new Error('应当有一个失败的条目')
       const retried = await bot.toolHandlers.workflowRetry(fx.projectId, { runId: firstRun.id, itemId: failedItem.itemId })
       expect(retried.status).toBe('retry_started')
-      await waitFor(() => listWorkflowItems(fx.store, firstRun.id).some((item) => item.state === 'failed'))
       await waitFor(() =>
         needsYouCards(fx, task.id).some(({ text }) => text.includes('工作流执行失败') && text.includes('先对账'))
       )
       expect(allPrompts(fx)).toHaveLength(1)
       expect(fx.store.getTask(task.id)?.status).toBe('failed')
 
-      // 卡上的「重新执行」：任务回到待办，另起一行启动记录、新的请求号、第二个运行
+      // 整项「重新执行」：换成新的请求号也绕不过对账——启动路径拒绝，不另起运行
       healthy = true
-      const rerunCard = fx.store
-        .listBotMessages(fx.projectId)
-        .filter(
-          (m) => m.kind === 'needs_you' && m.taskId === task.id && m.actions.some((action) => action.type === 'rerun_task')
-        )
-        .at(-1)
-      if (!rerunCard) throw new Error('失败卡上应当有「重新执行」')
-      await bot.act(fx.projectId, rerunCard.id, rerunCard.actions.find((action) => action.type === 'rerun_task')!.id)
-      await waitFor(() => listWorkflowRuns(fx.store).length === 2)
-      const second = listWorkflowRuns(fx.store).at(-1)!
-      expect(second.requestId).not.toBe(firstRun.requestId)
-      await waitFor(() => workflowRunBatchStatus(fx.store, second.id) === 'succeeded')
-      expect(getWorkflowTaskStart(fx.store, second.requestId)).toMatchObject({ state: 'registered', attempt: 2 })
-      expect(fx.store.getTask(task.id)?.status).toBe('running')
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = bot.startWorkflowTask(task.id)
+      expect(again).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(allPrompts(fx)).toHaveLength(1)
     } finally {
       fx.dispose()
     }
@@ -1727,6 +1728,764 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     } finally {
       delete process.env[WORKFLOW_KIT_START_ENV]
       store.close()
+    }
+  })
+})
+
+describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
+  beforeEach(() => {
+    process.env[WORKFLOW_KIT_START_ENV] = '1'
+  })
+
+  afterEach(() => {
+    delete process.env[WORKFLOW_KIT_START_ENV]
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
+    }
+  })
+
+  const startRecordCount = (fx: Fixture): number =>
+    Number((fx.store.db.prepare('SELECT COUNT(*) AS n FROM workflow_task_starts').get() as { n: number }).n)
+
+  /** 上游是一张没有自动执行器的人工步骤，下游是依赖它的工作流任务。 */
+  function upstreamAndDownstream(fx: Fixture): { upstream: Task; downstream: Task } {
+    const upstream = fx.store.createTask({
+      projectId: fx.projectId,
+      title: '上游：准备研究资料',
+      taskType: 'general',
+      agentRole: 'research'
+    })
+    const downstream = fx.store.createTask({
+      projectId: fx.projectId,
+      title: '下游：工作流生成报告',
+      taskType: 'general',
+      agentRole: 'research',
+      parentTaskId: upstream.id,
+      execution: workflowExecution()
+    })
+    return { upstream, downstream }
+  }
+
+  type BillingMode = 'free' | 'subscription' | 'pay_as_you_go'
+
+  /** 三种计费方式下的已验证 Runtime。 */
+  function confirmBilling(fx: Fixture, mode: BillingMode): void {
+    if (mode === 'free') {
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'free',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 0
+      })
+    } else if (mode === 'subscription') {
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'subscription',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 0,
+        subscriptionSource: 'seat-plan'
+      })
+    } else {
+      confirmCostAuthorization(fx.store, {
+        projectId: fx.projectId,
+        billingMode: 'pay_as_you_go',
+        allowedRuntimeIds: ['cli_codex'],
+        extraSpendCapUsd: 5,
+        perCallCapUsd: 1,
+        perCallCapEvidenceRef: 'evidence:test'
+      })
+      setProductionBudget(fx.store, { projectId: fx.projectId, dailyUsd: 50, monthlyUsd: 500 })
+    }
+    seedVerified(fx)
+  }
+
+  /** 跑出一次「调用已经发出、结果不明」的失败：驱动在调用之后返回不可解析的内容。 */
+  async function runIntoUnknownCall(fx: Fixture, title: string): Promise<{ task: Task; runId: string }> {
+    const task = workflowTask(fx, title)
+    const started = startWorkflowTask(fx.store, task.id, fx.deps)
+    if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+    await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'failed')
+    syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+    expect(fx.store.getTask(task.id)?.status).toBe('failed')
+    return { task, runId: started.runId }
+  }
+
+  it('D2-01 上游没完成时手动启动被拒：不建运行、不调用 Agent、不写启动记录；上游完成后同一条路径放行', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const { upstream, downstream } = upstreamAndDownstream(fx)
+      const bot = createBotRuntime({
+        store: fx.store,
+        guardrails: new GuardrailEngine(fx.store, getToolSpec),
+        dataDir: fx.dataDir,
+        getSkills: () => [],
+        workflowHostDeps: fx.deps
+      })
+
+      const refused = bot.startWorkflowTask(downstream.id)
+      expect(refused).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_UPSTREAM_PENDING' })
+      if (refused.kind === 'rejected') expect(refused.reason).toContain('等待上游任务')
+      expect(fx.store.getTask(downstream.id)?.status).toBe('todo')
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+      expect(startRecordCount(fx)).toBe(0)
+      expect(allPrompts(fx)).toHaveLength(0)
+
+      // 上游被人工确认完成之后：同一条路径放行
+      fx.store.transitionTask({ taskId: upstream.id, toStatus: 'done', actor: 'user', reason: '测试：人工完成' })
+      const accepted = bot.startWorkflowTask(downstream.id)
+      expect(accepted).toMatchObject({ kind: 'workflow_accepted', taskId: downstream.id })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      // 放行之后的运行在后台跑完，再结束用例
+      if (accepted.kind !== 'workflow_accepted') throw new Error('上游完成后应当放行')
+      await waitFor(() => workflowRunBatchStatus(fx.store, accepted.runId) === 'succeeded')
+    } finally {
+      fx.dispose()
+    }
+  }, 10_000)
+
+  it('D2-01 上游在运行失败之后又回到未完成：「重新执行」不得再启动', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const { upstream, downstream } = upstreamAndDownstream(fx)
+      fx.store.transitionTask({ taskId: upstream.id, toStatus: 'done', actor: 'user', reason: '测试：人工完成' })
+      const first = startWorkflowTask(fx.store, downstream.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'failed')
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(downstream.id)?.status).toBe('failed')
+
+      // 上游被重新打开（比如资料要改），下游这时点「重新执行」：任务回到待办，循环不启动它
+      fx.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(upstream.id)
+      fx.store.transitionTask({ taskId: downstream.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const ran: string[] = []
+      await runWorkflowLoop(
+        loopContext(fx, {
+          startWorkflow: (taskId) => {
+            ran.push(taskId)
+            return startWorkflowTask(fx.store, taskId, fx.deps)
+          }
+        })
+      )
+      expect(ran).toEqual([])
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(fx.store.getTask(downstream.id)?.status).toBe('todo')
+      // 即使有人绕过循环直接启动，也被同一条路径拒绝
+      const direct = startWorkflowTask(fx.store, downstream.id, fx.deps)
+      expect(direct).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_UPSTREAM_PENDING' })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(startRecordCount(fx)).toBe(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-01 补查要重新登记运行之前同样核对依赖：上游已回到未完成时标成失败、停下等人处理，不建运行', () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const { upstream, downstream } = upstreamAndDownstream(fx)
+      fx.store.transitionTask({ taskId: upstream.id, toStatus: 'done', actor: 'user', reason: '测试：人工完成' })
+      // 认领之后、登记之前中断；这期间上游被重新打开
+      const crafted = craftStart(fx, downstream, { registered: false })
+      fx.store.transitionTask({ taskId: downstream.id, toStatus: 'running', actor: 'bot', reason: '测试：认领后中断' })
+      fx.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(upstream.id)
+
+      const result = resumeWorkflowTaskStarts(fx.store, fx.projectId, fx.deps)
+      expect(result).toEqual({ registered: 0, retried: 0, failed: 1 })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+      expect(getWorkflowTaskStart(fx.store, crafted.recordId)).toMatchObject({
+        state: 'failed',
+        failureReason: expect.stringContaining('等待上游任务')
+      })
+      expect(fx.store.getTask(downstream.id)?.status).toBe('needs_you')
+      expect(allPrompts(fx)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-01 上游在运行失败之后被重新打开：按条目重试也不派出新的调用', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const { upstream, downstream } = upstreamAndDownstream(fx)
+      fx.store.transitionTask({ taskId: upstream.id, toStatus: 'done', actor: 'user', reason: '测试：人工完成' })
+      const first = startWorkflowTask(fx.store, downstream.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'failed')
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(downstream.id)?.status).toBe('failed')
+
+      // 上游被重新打开；授权恢复之后按条目重试这笔「调用前被拒」的失败：不派发
+      fx.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(upstream.id)
+      readyRuntime(fx)
+      const bot = createBotRuntime({
+        store: fx.store,
+        guardrails: new GuardrailEngine(fx.store, getToolSpec),
+        dataDir: fx.dataDir,
+        getSkills: () => [],
+        workflowHostDeps: fx.deps
+      })
+      const item = listWorkflowItems(fx.store, first.runId)[0]!
+      const refused = await bot.toolHandlers.workflowRetry(fx.projectId, { runId: first.runId, itemId: item.itemId })
+      expect(refused).toMatchObject({ status: 'error' })
+      if (refused.status === 'error') expect(refused.reason).toContain('等待上游任务')
+      expect(allPrompts(fx)).toHaveLength(0)
+      expect(fx.store.getTask(downstream.id)?.status).toBe('failed')
+      expect(workflowRunBatchStatus(fx.store, first.runId)).toBe('failed')
+      // 决定入口同理
+      const decision = await bot.toolHandlers.workflowDecision(fx.projectId, {
+        runId: first.runId,
+        itemId: item.itemId,
+        action: 'approve',
+        digest: '测试：候选摘要',
+        note: '测试'
+      })
+      expect(decision).toMatchObject({ status: 'error' })
+      expect(allPrompts(fx)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-02 四张启动不了的工作流卡不挡住普通任务：普通任务照常完成，说明卡按额度发、已提示过的不重复占额度', async () => {
+    delete process.env[WORKFLOW_KIT_START_ENV]
+    const fx = setup()
+    try {
+      for (const n of [1, 2, 3, 4]) workflowTask(fx, `工作流 ${n}`)
+      const plain = plainTask(fx, '普通任务')
+      const ran: string[] = []
+      const runTask = async ({ taskId }: { taskId: string }) => {
+        ran.push(taskId)
+        fx.store.transitionTask({ taskId, toStatus: 'done', actor: 'bot', reason: '测试：普通任务完成' })
+        return { task: fx.store.getTask(taskId)!, run: { id: 'agent-run-plain', status: 'done' } as unknown as AgentRun }
+      }
+      const ctx = loopContext(fx, { runTask })
+      const startCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('工作流没有启动'))
+
+      // 第一轮：普通任务照常跑完；说明卡只发前 3 张
+      await runWorkflowLoop(ctx)
+      expect(ran).toEqual([plain.id])
+      expect(fx.store.getTask(plain.id)?.status).toBe('done')
+      expect(startCards()).toHaveLength(3)
+      // 第二轮：前 3 张已经提示过、不重复占额度，第 4 张这时才提示
+      await runWorkflowLoop(ctx)
+      expect(startCards()).toHaveLength(4)
+      // 第三轮：不再增加，循环正常结束
+      await runWorkflowLoop(ctx)
+      expect(startCards()).toHaveLength(4)
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+      for (const task of fx.store.listTasks(fx.projectId).filter((t) => t.title.startsWith('工作流'))) {
+        expect(task.status).toBe('todo')
+      }
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-02 开关打开但 Runtime 没验证时同理：四张启动不了的工作流卡不挡住普通任务', async () => {
+    const fx = setup()
+    try {
+      // 没有确认费用授权、也没有验证过的 Runtime：启动不了
+      for (const n of [1, 2, 3, 4]) workflowTask(fx, `工作流 ${n}`)
+      const plain = plainTask(fx, '普通任务')
+      const ran: string[] = []
+      await runWorkflowLoop(
+        loopContext(fx, {
+          startWorkflow: (taskId) => startWorkflowTask(fx.store, taskId, fx.deps),
+          runTask: async ({ taskId }) => {
+            ran.push(taskId)
+            fx.store.transitionTask({ taskId, toStatus: 'done', actor: 'bot', reason: '测试：普通任务完成' })
+            return { task: fx.store.getTask(taskId)!, run: { id: 'agent-run-plain', status: 'done' } as unknown as AgentRun }
+          }
+        })
+      )
+      expect(ran).toEqual([plain.id])
+      expect(fx.store.getTask(plain.id)?.status).toBe('done')
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-02 连续恢复执行：四张启动不了的工作流卡不挡住普通任务（经 Bot 运行时）', async () => {
+    delete process.env[WORKFLOW_KIT_START_ENV]
+    const fx = setup()
+    try {
+      for (const n of [1, 2, 3, 4]) workflowTask(fx, `工作流 ${n}`)
+      const plain = plainTask(fx, '普通任务')
+      const bot = createBotRuntime({
+        store: fx.store,
+        guardrails: new GuardrailEngine(fx.store, getToolSpec),
+        dataDir: fx.dataDir,
+        getSkills: () => [],
+        workflowHostDeps: fx.deps,
+        runTask: async ({ taskId }) => {
+          fx.store.transitionTask({ taskId, toStatus: 'done', actor: 'bot', reason: '测试：普通任务完成' })
+          return { task: fx.store.getTask(taskId)!, run: { id: 'agent-run-plain', status: 'done' } as unknown as AgentRun }
+        }
+      })
+      const resume = async (): Promise<void> => {
+        const message = appendBotText(fx.store, fx.projectId, '继续推进任务', [resumeAction()])
+        await bot.act(fx.projectId, message.id, message.actions[0]!.id)
+      }
+      await resume()
+      // 第一次恢复：普通任务已经完成
+      expect(fx.store.getTask(plain.id)?.status).toBe('done')
+      const startCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('工作流没有启动'))
+      expect(startCards().length).toBeGreaterThanOrEqual(3)
+      await resume()
+      await resume()
+      expect(fx.store.getTask(plain.id)?.status).toBe('done')
+      // 四张卡都提示过，且不重复
+      expect(startCards()).toHaveLength(4)
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-02 启动被拒、任务停下等人处理的工作流卡也一样：四张停下之后普通任务照常执行，卡按额度发', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const parked: Task[] = []
+      for (const n of [1, 2, 3, 4]) {
+        const task = workflowTask(fx, `冲突 ${n}`)
+        // 上一次启动还在途，任务内容却变了：再启动按请求冲突被拒，任务停下等人处理
+        craftStart(fx, task)
+        fx.store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'bot', reason: '测试：已启动' })
+        fx.store.db
+          .prepare('UPDATE tasks SET execution_json = ? WHERE id = ?')
+          .run(
+            JSON.stringify({
+              ...task.execution,
+              workflow: { ...task.execution!.workflow!, bindings: { source: { from: 'literal', value: `换过的材料 ${n}` } } }
+            }),
+            task.id
+          )
+        fx.store.db.prepare("UPDATE tasks SET status = 'todo' WHERE id = ?").run(task.id)
+        parked.push(task)
+      }
+      const plain = plainTask(fx, '普通任务')
+      const ran: string[] = []
+      await runWorkflowLoop(
+        loopContext(fx, {
+          startWorkflow: (taskId) => startWorkflowTask(fx.store, taskId, fx.deps),
+          runTask: async ({ taskId }) => {
+            ran.push(taskId)
+            fx.store.transitionTask({ taskId, toStatus: 'done', actor: 'bot', reason: '测试：普通任务完成' })
+            return { task: fx.store.getTask(taskId)!, run: { id: 'agent-run-plain', status: 'done' } as unknown as AgentRun }
+          }
+        })
+      )
+      expect(ran).toEqual([plain.id])
+      expect(fx.store.getTask(plain.id)?.status).toBe('done')
+      for (const task of parked) expect(fx.store.getTask(task.id)?.status).toBe('needs_you')
+      // 这一轮只发 3 张「工作流启动被拒」的卡，第 4 张停下但没有卡
+      const parkedCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('工作流启动被拒'))
+      expect(parkedCards()).toHaveLength(3)
+      expect(allPrompts(fx)).toHaveLength(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-03 宿主销毁之后，同一个失败状态不重复发卡、不重复发 Manager 事件', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '失败之后宿主重建')
+      const started = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'failed')
+      const events: string[] = []
+      const context = () => ({
+        store: fx.store,
+        projectId: fx.projectId,
+        workflowHostDeps: fx.deps,
+        emitManagerEvent: (event: { eventId: string }) => events.push(event.eventId)
+      })
+      const failedCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('工作流执行失败'))
+
+      syncWorkflowRuns(context())
+      expect(failedCards()).toHaveLength(1)
+      expect(events).toHaveLength(1)
+
+      // 宿主销毁：没有装配时按「只有库里的投影」回写
+      disposeProjectWorkflowHost(fx.store)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      // 宿主重建：运行不在新协调器的内存里
+      syncWorkflowRuns(context())
+      expect(failedCards()).toHaveLength(1)
+      expect(events).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-03 宿主销毁之后，同一个成功状态不重复发成功卡', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '成功之后宿主重建')
+      const started = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'succeeded')
+      const successCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'progress' && m.text.includes('运行成功'))
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(successCards()).toHaveLength(1)
+
+      disposeProjectWorkflowHost(fx.store)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(successCards()).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-03 恢复提示单独去重：在途的运行变成没人推进时只发一张「需要恢复或对账」，之后不再重复', () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '在途时宿主重建')
+      const started = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      // 运行还在推进：不发恢复提示
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      const recoveryCards = () =>
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('需要恢复或对账'))
+      expect(recoveryCards()).toHaveLength(0)
+
+      // 宿主销毁之后这个运行没人推进：一张恢复提示；再扫不重复
+      disposeProjectWorkflowHost(fx.store)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      expect(recoveryCards()).toHaveLength(1)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      expect(recoveryCards()).toHaveLength(1)
+      expect(fx.store.getTask(task.id)?.status).toBe('running')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it.each<BillingMode>(['free', 'subscription', 'pay_as_you_go'])(
+    'D2-04 %s：调用发出后结果不明，整项「重新执行」也被拒——不另起运行、不再调用 Agent',
+    async (mode) => {
+      const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+      try {
+        confirmBilling(fx, mode)
+        const { task } = await runIntoUnknownCall(fx, `${mode}：结果不明`)
+        expect(allPrompts(fx)).toHaveLength(1)
+
+        // 失败卡如实说明：核实或对账之前两种重试都不会发起调用，卡上不再给「重新执行」
+        const card = fx.store
+          .listBotMessages(fx.projectId)
+          .find((m) => m.kind === 'needs_you' && m.taskId === task.id && m.text.includes('工作流执行失败'))
+        if (!card) throw new Error('应当有一张失败卡')
+        expect(card.text).toContain('结果不明')
+        expect(card.text).toContain('重新执行')
+        expect(card.actions.some((action) => action.type === 'rerun_task')).toBe(false)
+
+        // 用户仍把任务放回待办再启动（「重新执行」走的同一条路径）
+        fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+        const again = startWorkflowTask(fx.store, task.id, fx.deps)
+        expect(again).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+        if (again.kind === 'rejected') expect(again.reason).toContain('结果不明')
+        expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+        expect(startRecordCount(fx)).toBe(1)
+        expect(allPrompts(fx)).toHaveLength(1)
+        expect(fx.store.getTask(task.id)?.status).toBe('todo')
+        if (mode === 'pay_as_you_go') {
+          expect(listProductionReservations(fx.store, fx.projectId, { taskId: task.id })).toHaveLength(1)
+        }
+      } finally {
+        fx.dispose()
+      }
+    }
+  )
+
+  it('D2-04 「重新执行」按钮走的也是同一条路径：任务回到待办后循环不启动它，如实发一张说明卡', async () => {
+    const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+    try {
+      readyRuntime(fx)
+      const { task } = await runIntoUnknownCall(fx, '重新执行按钮')
+      const bot = createBotRuntime({
+        store: fx.store,
+        guardrails: new GuardrailEngine(fx.store, getToolSpec),
+        dataDir: fx.dataDir,
+        getSkills: () => [],
+        workflowHostDeps: fx.deps
+      })
+      const message = appendBotText(fx.store, fx.projectId, '重新执行', [rerunTaskAction(task.id)])
+      await bot.act(fx.projectId, message.id, message.actions[0]!.id)
+      expect(fx.store.getTask(task.id)?.status).toBe('todo')
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(startRecordCount(fx)).toBe(1)
+      expect(allPrompts(fx)).toHaveLength(1)
+      const card = fx.store
+        .listBotMessages(fx.projectId)
+        .find((m) => m.kind === 'needs_you' && m.taskId === task.id && m.text.includes('工作流没有启动'))
+      expect(card?.text).toContain('结果不明')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 明确没有发出的调用不算结果不明：调用前被拒的失败，授权恢复后「重新执行」照常放行', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '调用前被拒')
+      const first = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'failed')
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(task.id)?.status).toBe('failed')
+      expect(allPrompts(fx)).toHaveLength(0)
+
+      readyRuntime(fx)
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'workflow_accepted', deduplicated: false })
+      if (again.kind === 'workflow_accepted') {
+        expect(again.runId).not.toBe(first.runId)
+        await waitFor(() => workflowRunBatchStatus(fx.store, again.runId) === 'succeeded')
+      }
+      expect(listWorkflowRuns(fx.store)).toHaveLength(2)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 按量付费：调用发出之前被拒不会留下预占，「重新执行」照常放行', async () => {
+    const fx = setup()
+    try {
+      confirmBilling(fx, 'pay_as_you_go')
+      const task = workflowTask(fx, '按量付费：调用前被拒')
+      const first = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      revokeCostAuthorization(fx.store, fx.projectId, '测试撤权')
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'failed')
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(task.id)?.status).toBe('failed')
+      expect(allPrompts(fx)).toHaveLength(0)
+      expect(listProductionReservations(fx.store, fx.projectId, { taskId: task.id })).toHaveLength(0)
+
+      confirmBilling(fx, 'pay_as_you_go')
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'workflow_accepted', deduplicated: false })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(2)
+      if (again.kind === 'workflow_accepted') {
+        await waitFor(() => workflowRunBatchStatus(fx.store, again.runId) === 'succeeded')
+      }
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 按量付费：会话打开失败时预占建过又按「未扣费」释放——这笔调用明确没有发出，「重新执行」照常放行', async () => {
+    const fx = setup()
+    try {
+      confirmBilling(fx, 'pay_as_you_go')
+      fx.flags.openFailures = 1
+      const task = workflowTask(fx, '会话打开失败')
+      const first = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'failed')
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(task.id)?.status).toBe('failed')
+      expect(allPrompts(fx)).toHaveLength(0)
+      // 预占建过（费用闸门在会话之前），会话没打开、提示词没有发出：按明确未扣费释放，没有凭证
+      expect(
+        listProductionReservations(fx.store, fx.projectId, { taskId: task.id }).map((reservation) => [
+          reservation.status,
+          reservation.receiptId
+        ])
+      ).toEqual([['released', null]])
+      expect(workflowUnknownCalls(fx.store, fx.store.getTask(task.id)!, fx.deps)).toEqual([])
+
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'workflow_accepted', deduplicated: false })
+      if (again.kind === 'workflow_accepted') {
+        await waitFor(() => workflowRunBatchStatus(fx.store, again.runId) === 'succeeded')
+      }
+      expect(listWorkflowRuns(fx.store)).toHaveLength(2)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 按量付费：已经结清的预占不算结果不明——上一次运行成功之后重新执行照常放行', async () => {
+    const fx = setup()
+    try {
+      confirmBilling(fx, 'pay_as_you_go')
+      const task = workflowTask(fx, '按量付费：成功后重跑')
+      const first = startWorkflowTask(fx.store, task.id, fx.deps)
+      if (first.kind !== 'workflow_accepted') throw new Error(first.reason)
+      await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'succeeded')
+      // 回来了的调用：预占上挂着凭证（金额可能未知），不算结果不明
+      const settled = listProductionReservations(fx.store, fx.projectId, { taskId: task.id })
+      expect(settled.length).toBeGreaterThan(0)
+      expect(settled.every((reservation) => reservation.receiptId !== null)).toBe(true)
+
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'workflow_accepted', deduplicated: false })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(2)
+      if (again.kind === 'workflow_accepted') {
+        await waitFor(() => workflowRunBatchStatus(fx.store, again.runId) === 'succeeded')
+      }
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 按量付费：宿主重建之后内存里的意图没了，落库的预占（没有凭证）仍然拦住重新执行', async () => {
+    // 调用发出之后会话报错、没有回来：预占留着、没有凭证
+    const fx = setup(() => {
+      throw new Error('模拟：会话在调用之后报错')
+    })
+    try {
+      confirmBilling(fx, 'pay_as_you_go')
+      const { task } = await runIntoUnknownCall(fx, '按量付费：宿主重建')
+      expect(
+        listProductionReservations(fx.store, fx.projectId, { taskId: task.id }).map((reservation) => [reservation.status, reservation.receiptId])
+      ).toEqual([['reserved', null]])
+      disposeProjectWorkflowHost(fx.store)
+      expect(getProjectWorkflowHost(fx.store, fx.projectId, fx.deps).receiptStore.listIntents()).toHaveLength(0)
+      // 只从预占查到的调用：不知道所属的工作流运行，带着执行记录的编号
+      const seen = workflowUnknownCalls(fx.store, task, fx.deps)
+      expect(seen).toHaveLength(1)
+      expect(seen[0]).toMatchObject({ source: 'reservation', runId: null })
+      expect(seen[0]!.agentRunId).toMatch(/^run_/)
+
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(allPrompts(fx)).toHaveLength(1)
+      expect(listProductionReservations(fx.store, fx.projectId, { taskId: task.id })).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it.each<BillingMode>(['free', 'pay_as_you_go'])(
+    'D2-04 %s：进行中的调用不算结果不明；调用发出去之后没回来的才算',
+    async (mode) => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const fx = setup(async (text) => {
+        if (isExtractPrompt(text)) {
+          await gate
+          throw new Error('模拟：调用之后报错')
+        }
+        return stepReply(text)
+      })
+      try {
+        confirmBilling(fx, mode)
+        const task = workflowTask(fx, '进行中')
+        const started = startWorkflowTask(fx.store, task.id, fx.deps)
+        if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+        await waitFor(() => allPrompts(fx).length === 1)
+        // 调用进行中：意图已经落了、回执还没有（按量付费还有一笔没结清的预占）——这是在途，不是结果不明
+        expect(workflowUnknownCalls(fx.store, fx.store.getTask(task.id)!, fx.deps)).toEqual([])
+
+        release()
+        await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'failed')
+        const unknown = workflowUnknownCalls(fx.store, fx.store.getTask(task.id)!, fx.deps)
+        // 同一笔调用在回执账本和费用账本里各有一条记录：只算一次，两个账本的编号都带着
+        expect(unknown).toHaveLength(1)
+        expect(unknown[0]).toMatchObject({ source: 'intent', runId: started.runId })
+        expect(unknown[0]!.agentRunId === null).toBe(mode === 'free')
+      } finally {
+        release()
+        fx.dispose()
+      }
+    }
+  )
+
+  it('D2-04 补查要重新登记运行之前同样核对：以前的运行里有结果不明的调用时标成失败，不登记运行', () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '补查时发现结果不明')
+      // 以前的运行已经结束，账本里留着一笔只有意图没有回执的调用
+      const previous = craftStart(fx, task, { attempt: 1 })
+      for (const itemId of previous.itemIds) updateWorkflowItemState(fx.store, previous.runId, itemId, 'failed')
+      getProjectWorkflowHost(fx.store, fx.projectId, fx.deps).receiptStore.recordIntent({
+        operationKey: 'd2-review:unknown-call',
+        projectId: fx.projectId,
+        runId: previous.runId,
+        itemId: previous.itemIds[0]!,
+        stepId: 'extract',
+        executorKey: 'agent',
+        requestDigest: 'digest',
+        recordedAt: Date.now()
+      })
+      // 认领之后、登记之前中断
+      const claiming = craftStart(fx, task, { registered: false, attempt: 2, runTag: 'claiming' })
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'running', actor: 'bot', reason: '测试：认领后中断' })
+
+      const result = resumeWorkflowTaskStarts(fx.store, fx.projectId, fx.deps)
+      // 那次已经结束的运行只是补上关联；要重新登记的这一笔被拦下
+      expect(result).toEqual({ registered: 1, retried: 0, failed: 1 })
+      expect(getWorkflowTaskStart(fx.store, claiming.recordId)).toMatchObject({
+        state: 'failed',
+        failureReason: expect.stringContaining('结果不明')
+      })
+      expect(fx.store.getTask(task.id)?.status).toBe('needs_you')
+      expect(allPrompts(fx)).toHaveLength(0)
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-04 管家工具的条目重试与整项重新执行走的是同一道闸：两边都拒绝，Agent 只被调用过一次', async () => {
+    const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+    try {
+      readyRuntime(fx)
+      const { task, runId } = await runIntoUnknownCall(fx, '管家重试')
+      const bot = createBotRuntime({
+        store: fx.store,
+        guardrails: new GuardrailEngine(fx.store, getToolSpec),
+        dataDir: fx.dataDir,
+        getSkills: () => [],
+        workflowHostDeps: fx.deps
+      })
+      // 条目重试：协调器接受重试，派发时被拒（05 基础层）
+      const item = listWorkflowItems(fx.store, runId)[0]!
+      expect((await bot.toolHandlers.workflowRetry(fx.projectId, { runId, itemId: item.itemId })).status).toBe('retry_started')
+      // 条目重试在派发时被拒，运行再次失败；这期间即使有人点「重新执行」，也只拿回原运行的关联，不另起运行
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const duringRetry = bot.startWorkflowTask(task.id)
+      expect(duringRetry.kind === 'workflow_accepted' ? duringRetry.deduplicated : true).toBe(true)
+      await waitFor(() => workflowRunBatchStatus(fx.store, runId) === 'failed')
+      // 运行落定之后整项重新执行：启动路径拒绝
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      expect(bot.startWorkflowTask(task.id)).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+      expect(allPrompts(fx)).toHaveLength(1)
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+    } finally {
+      fx.dispose()
     }
   })
 })
