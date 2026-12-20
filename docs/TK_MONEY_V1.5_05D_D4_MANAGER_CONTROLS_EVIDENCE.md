@@ -81,17 +81,19 @@
 
 ## 6. 验证（全部实测）
 
-环境：macOS（darwin 24.6.0 x64）、Node v24.22.3、仓库锁定的 pnpm 依赖。命令与结果（按任务书顺序）：
+环境：macOS（darwin 24.6.0 x64）、Node v24.22.3、仓库锁定的 pnpm 依赖。命令与结果（按任务书顺序；数字是最终树上复跑的结果）：
 
 | 命令 | 文件数 | 通过 | 失败 | 跳过 | 耗时 |
 |---|---|---|---|---|---|
 | `pnpm run typecheck` | — | node + web 两个工程均无错误 | 0 | 0 | — |
-| `pnpm test v15-05d v15-05a v15-05b v15-05c v15-04 v15-02` | 31 | 436 用例 | 0 | 0 | 87.3s（tests 53.5s） |
-| `pnpm test execution-contract manager-task-contract cost-reservation fix-01 bot-tools ade-tool-labels db-migration` | 25 | 143 用例 | 0 | 0 | 32.6s |
-| `pnpm test src/renderer/src` | 32 | 345 用例 | 0 | 0 | 11.2s |
-| `pnpm test bot- workflow- task-lifecycle db- task-selection needs-you task-card rel-10` | 48 | 477 用例 | 0 | 0 | 77.7s |
+| `pnpm test v15-05d v15-05a v15-05b v15-05c v15-04 v15-02` | 31 | 436 用例 | 0 | 0 | 81.2s（tests 51.9s） |
+| `pnpm test execution-contract manager-task-contract cost-reservation fix-01 bot-tools ade-tool-labels db-migration` | 25 | 143 用例 | 0 | 0 | 31.7s |
+| `pnpm test src/renderer/src` | 32 | 345 用例 | 0 | 0 | 11.8s |
+| `pnpm test bot- workflow- task-lifecycle db- task-selection needs-you task-card rel-10` | 48 | 477 用例 | 0 | 0 | 75.7s |
 | `pnpm run build` | — | 主进程 / preload / renderer 构建成功 | — | — | — |
 | `git diff --check` | — | 干净 | — | — | — |
+
+如实记录一处中途修正：第一批测试写完后 `vitest` 全部通过，但 `pnpm run typecheck` 抓出三个夹具问题（`WorkflowKit` 从错误的模块导入、计划方法夹具缺宿主必填字段、一个变成死代码的辅助函数）——vitest 不做类型检查，类型检查抓到了；修正提交 `8c6e77d`，随后整套验证命令在最终树上复跑，上表数字即复跑结果。
 
 全量 `pnpm test` 没有跑（按任务书留给集成方）；以上口径内没有出现失败，也没有遇到任务书列出的两条既有基线失败（它们在 `r4-aa08-executor-wiring` 与 `rel-05-native-resources`，不在上述过滤范围内）。
 
@@ -112,7 +114,9 @@
 ## 7. 提交
 
 - `6aed8e4` feat(v1.5-05d-d4): register four workflow bot tools behind ADE_WORKFLOW_KIT_TOOLS and add plan card / task detail views
-- 本证据文档与规格 §10 更新（第二个提交，见 git log）。
+- `b57c6ed` docs(v1.5-05d-d4): record manager controls evidence and mark D4 as developed in spec
+- `8c6e77d` test(v1.5-05d-d4): fix test fixture typing so pnpm typecheck passes
+- 本节之后对证据文档的数字校正随最后一个提交入库（见 git log）。
 
 ## 8. 未验证范围
 
