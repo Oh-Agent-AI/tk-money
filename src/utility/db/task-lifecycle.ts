@@ -21,6 +21,7 @@ import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
 import {
   cancelWorkflowRunsOfTask,
+  listWorkflowItemOutputs,
   notifyWorkflowRunsCancelled,
   workflowBatchStatus,
   type WorkflowBatchStatus,
@@ -58,6 +59,10 @@ interface DeliveryAssetMetadata {
   outputKey?: string
   outputKind?: string
   optionalAttachment?: boolean
+  /** 工作流候选：落库输出的内容摘要与所属运行（workflow-deliverables 登记时写入）。 */
+  outputDigest?: string
+  workflowRunId?: string
+  itemId?: string
 }
 
 function deliveryMetadata(asset: Asset): DeliveryAssetMetadata {
@@ -92,6 +97,8 @@ function requiresImageDelivery(task: Task): boolean {
 }
 
 // ==================== 05D D1-01：声明了工作流执行的任务的签收 ====================
+// 05D D3 扩展：候选按最近一次运行的运行交付表（workflow_item_outputs，迁移 42）绑定；
+// 冻结条目集合、最新修订、落库摘要与文件可读性都在同一道闸门里核对（05D 规格 §5 第 5 条）。
 
 /**
  * 任务自己的执行契约声明了工作流（executorId=workflow_kit）。签收与下游放行都看这条声明，不看有没有运行记录：
@@ -120,29 +127,228 @@ export function declaresWorkflowExecution(
 const WORKFLOW_NOT_EXECUTED_REASON =
   '无法签收：任务声明了工作流执行（executorId=workflow_kit），但 Workflow 尚未执行，没有任何运行记录；运行成功并登记真实交付后才能验收'
 
+/** 输出落库的迁移名（迁移 42）：它生效之前登记的运行没有运行交付行。 */
+const WORKFLOW_ITEM_OUTPUTS_MIGRATION = 'workflow_item_outputs_v42'
+
+/** 最近一次验收决定，读 reviewTask 写的审计记录。 */
+export interface WorkflowReviewDecision {
+  readonly decision: 'rejected' | 'approved'
+  readonly decidedAt: string
+  /** 退回时写下的意见；没有时为 null。 */
+  readonly feedback: string | null
+  /** 退回时任务绑定的候选；任务当时没有绑定目标产物时为 null。 */
+  readonly rejectedArtifactId: string | null
+}
+
 /**
- * 工作流任务名下按输出键登记的真实交付：每个必需输出都要有一份本任务登记、类型相符的产物。
- * 一份都没有也算缺——运行成功只证明图完成，不能凭运行记录签收（05D 规格 §4.2）。
+ * 这张任务最近一次验收决定。复用 reviewTask 落的审计记录，不另建表：退回记录里有被退回的候选与时间，
+ * 签收闸门（被退回的候选不能再签收）与返工启动（把退回意见带给 Agent）都从这里取事实。
  */
-function workflowDeliveries(store: AdeStore, task: Task): { assets: Asset[]; missing: string[] } {
-  const required = task.execution?.expectedOutputs.filter(({ required }) => required) ?? []
-  const own = getLinkedAssetsRaw(store, task.id, task.targetArtifactId).filter((asset) => asset.taskId === task.id)
-  const assets = required.map((output) =>
-    own.find((asset) => deliveryMetadata(asset).outputKey === output.key && asset.kind === output.kind)
-  )
-  const missing = required.filter((_, index) => assets[index] === undefined).map(({ key }) => key)
-  return {
-    assets: assets.filter((asset): asset is Asset => asset !== undefined),
-    missing: own.length === 0 && missing.length === 0 ? ['（没有任何真实交付）'] : missing
+export function latestWorkflowReviewDecision(store: AdeStore, taskId: string): WorkflowReviewDecision | null {
+  const row = store.db
+    .prepare(
+      `SELECT action, after_json, created_at FROM audit_logs
+       WHERE task_id = ? AND action IN ('task.review_rejected', 'task.review_approved')
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`
+    )
+    .get(taskId) as SqlRow | undefined
+  if (!row) return null
+  let after: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(String(row.after_json ?? '{}')) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) after = parsed as Record<string, unknown>
+  } catch {
+    after = {}
   }
+  const rejected = row.action === 'task.review_rejected'
+  const feedback = typeof after.reviewFeedback === 'string' ? after.reviewFeedback.trim() : ''
+  return {
+    decision: rejected ? 'rejected' : 'approved',
+    decidedAt: String(row.created_at),
+    feedback: feedback || null,
+    rejectedArtifactId: rejected && typeof after.rejectedArtifactId === 'string' ? after.rejectedArtifactId : null
+  }
+}
+
+/** 这张任务被验收退回过几次。 */
+export function countWorkflowReturns(store: AdeStore, taskId: string): number {
+  const row = store.db
+    .prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE task_id = ? AND action = 'task.review_rejected'")
+    .get(taskId) as SqlRow
+  return Number(row.n)
+}
+
+/** 上一版的一份交付：候选资产与它落库的内容。 */
+export interface WorkflowPreviousDelivery {
+  readonly outputKey: string
+  readonly itemId: string
+  readonly artifactId: string
+  readonly versionNo: number
+  readonly content: string
+}
+
+function persistedOutputText(valueJson: string): string {
+  try {
+    const value = JSON.parse(valueJson) as unknown
+    return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+  } catch {
+    return valueJson
+  }
+}
+
+/**
+ * 被退回的那一版：最近一次登记过真实交付的运行，连同每个输出落库的内容（05D D3 复审修正 D3-02）。
+ * 返工启动时把这些交给 Agent。只认本任务名下、绑定在那次运行上的候选；上一版没有可读的落库内容时是空清单。
+ */
+export function workflowPreviousDeliveries(
+  store: AdeStore,
+  task: Pick<Task, 'id'>
+): { readonly runId: string | null; readonly deliveries: WorkflowPreviousDelivery[] } {
+  const runs = [...store.listWorkflowRuns({ taskId: task.id })].reverse()
+  for (const run of runs) {
+    const deliveries: WorkflowPreviousDelivery[] = []
+    for (const row of listWorkflowItemOutputs(store, run.id)) {
+      if (row.assetId === null) continue
+      const asset = store.getAsset(row.assetId)
+      if (!asset || asset.taskId !== task.id || deliveryMetadata(asset).workflowRunId !== run.id) continue
+      deliveries.push({
+        outputKey: row.outputKey,
+        itemId: row.itemId,
+        artifactId: asset.id,
+        versionNo: asset.versionNo,
+        content: persistedOutputText(row.valueJson)
+      })
+    }
+    if (deliveries.length > 0) return { runId: run.id, deliveries }
+  }
+  return { runId: null, deliveries: [] }
+}
+
+/**
+ * 被退回的候选不能再签收（05D D3 复审修正 D3-01）。退回只把任务放回待开始并记一条审计，候选本身还在；
+ * 退回之后没有另起运行时，同一批候选不能再次进入待验收或被批准。判定用现成的事实：退回记录里被退回的资产
+ * 记着它所属的运行——最近一次运行不是它，说明退回之后另起过运行（新候选）。资产认不出来时（退回时任务
+ * 没有绑定目标产物，或资产上没有运行绑定）退回按时间比：运行登记在退回之前就不算新候选。
+ * 最近一次验收决定是通过时不算被退回——那一轮返工已经验收完毕。
+ */
+function returnedCandidateReason(store: AdeStore, task: Task, latest: WorkflowRunRow): string | null {
+  const decision = latestWorkflowReviewDecision(store, task.id)
+  if (!decision || decision.decision !== 'rejected') return null
+  const rejectedAsset = decision.rejectedArtifactId ? store.getAsset(decision.rejectedArtifactId) : null
+  const rejectedRunId = rejectedAsset ? deliveryMetadata(rejectedAsset).workflowRunId : undefined
+  const superseded = rejectedRunId
+    ? latest.id !== rejectedRunId
+    : latest.createdAt > decision.decidedAt
+  if (superseded) return null
+  const feedback = decision.feedback ?? task.reviewFeedback?.trim() ?? ''
+  const note = feedback ? `，退回意见：${feedback}` : ''
+  return `无法签收：这一版候选已被验收退回（${decision.decidedAt}${note}），退回之后没有产生新的候选；重新执行工作流、登记新候选之后才能验收`
+}
+
+/**
+ * 最新一次运行没有任何运行交付记录时的拒绝原因（05D D3 复审修正 D3-03）。没有记录就不能证明任务名下的
+ * 产物属于这次运行，不再按输出键去找同名旧资产。输出落库的迁移生效之前登记的运行确实没有记录（那时还没有
+ * 输出落库）：单独点名它是历史运行，结论一样是要重新执行。
+ */
+function unrecordedDeliveryReason(store: AdeStore, run: WorkflowRunRow): string {
+  const row = store.db
+    .prepare('SELECT applied_at FROM schema_migrations WHERE name = ?')
+    .get(WORKFLOW_ITEM_OUTPUTS_MIGRATION) as SqlRow | undefined
+  const appliedAt = row ? String(row.applied_at) : ''
+  if (appliedAt && run.createdAt < appliedAt) {
+    return `无法签收：运行 ${run.id} 是输出落库上线（迁移 ${WORKFLOW_ITEM_OUTPUTS_MIGRATION}）之前登记的历史运行，没有任何运行交付记录，无法证明任务名下的旧资产属于这次运行；请重新执行工作流，登记新候选后再验收`
+  }
+  return `无法签收：运行 ${run.id} 没有任何运行交付记录，不能证明候选属于这次运行，也不能拿任务名下的旧资产代替；请重新执行工作流，或恢复登记之后再验收`
+}
+
+/**
+ * 工作流任务的真实交付解析（05D 规格 §5 第 1 条）：候选只按最近一次运行的运行交付表绑定——每个必需输出
+ * 都要有每个冻结条目结算出的、已回填真实资产的候选，摘要与 metadata 一致、文件可读。
+ * 没有运行交付记录就不认任何候选（05D D3 复审修正 D3-03）：迁移 42 之前登记的运行没有记录，
+ * 是因为那时的代码还不落库输出，同样不能用任务名下同名的旧资产顶替。problems 是候选存在但不能用的
+ * 具体原因，定位到条目与输出键；unrecorded 是整条运行没有交付记录时的拒绝原因。
+ */
+function resolveWorkflowDeliveries(
+  store: AdeStore,
+  task: Task
+): { assets: Asset[]; missing: string[]; problems: string[]; rowsBound: boolean; unrecorded: string | null } {
+  const required = task.execution?.expectedOutputs.filter(({ required }) => required) ?? []
+  const runs = store.listWorkflowRuns({ taskId: task.id })
+  const latest = runs.at(-1) ?? null
+  if (!latest) {
+    // 没有任何运行记录：无从核对候选属于哪次运行（声明了工作流的任务在闸门更早一层已被拦下，这里同口径兜底）
+    return { assets: [], missing: ['（没有任何运行记录）'], problems: [], rowsBound: false, unrecorded: null }
+  }
+  const rows = listWorkflowItemOutputs(store, latest.id)
+  if (rows.length === 0) {
+    return { assets: [], missing: [], problems: [], rowsBound: true, unrecorded: unrecordedDeliveryReason(store, latest) }
+  }
+  const declaredItems = latest.items.map((item) => item.itemId)
+  const assets: Asset[] = []
+  const missing: string[] = []
+  const problems: string[] = []
+  for (const output of required) {
+    const outputRows = rows.filter((row) => row.outputKey === output.key && declaredItems.includes(row.itemId))
+    if (outputRows.length === 0) {
+      missing.push(`${output.key}（冻结条目 ${declaredItems.join('、')} 都没有结算出这份输出）`)
+      continue
+    }
+    // 条目覆盖：每个冻结条目都要有这份输出的候选。只有一部分条目有的现场正常链路里登记会先拒绝；
+    // 这里是签收前的最后一道，不依赖上游一定拦住（05D 规格 §5 第 1、5 条）
+    const covered = new Set(outputRows.map((row) => row.itemId))
+    const uncovered = declaredItems.filter((itemId) => !covered.has(itemId))
+    if (uncovered.length > 0) {
+      missing.push(`${output.key}（冻结条目 ${uncovered.join('、')} 没有结算出这份输出）`)
+      continue
+    }
+    for (const row of outputRows) {
+      if (row.assetId === null) {
+        problems.push(`输出「${output.key}」的候选还没有登记真实资产（条目 ${row.itemId}）；宿主会从落库输出幂等重试登记`)
+        continue
+      }
+      const asset = store.getAsset(row.assetId)
+      if (!asset || asset.taskId !== task.id) {
+        problems.push(`输出「${output.key}」回填的资产 ${row.assetId} 不在任务名下（条目 ${row.itemId}）`)
+        continue
+      }
+      if (asset.kind !== output.kind) {
+        problems.push(`输出「${output.key}」的候选种类是 ${asset.kind}，任务声明的是 ${output.kind}（条目 ${row.itemId}）`)
+        continue
+      }
+      const metadata = deliveryMetadata(asset)
+      if (metadata.outputDigest !== row.sha256 || metadata.workflowRunId !== latest.id) {
+        problems.push(`输出「${output.key}」的资产摘要与落库候选不一致（条目 ${row.itemId}）：同键不同摘要报冲突，内容变化属于另一次运行或修订`)
+        continue
+      }
+      const fileReason = deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
+      if (fileReason) {
+        problems.push(`输出「${output.key}」的候选文件不可用（条目 ${row.itemId}，资产 ${asset.id}）：${fileReason}`)
+        continue
+      }
+      assets.push(asset)
+    }
+  }
+  return { assets, missing, problems, rowsBound: true, unrecorded: null }
+}
+
+/** 闸门与验收共用的同一份解析结果。 */
+function workflowDeliveries(store: AdeStore, task: Task): { assets: Asset[]; missing: string[] } {
+  const resolved = resolveWorkflowDeliveries(store, task)
+  return { assets: resolved.assets, missing: resolved.missing }
 }
 
 function workflowDeliveryRejectionReason(store: AdeStore, task: Task): string | null {
   if (!task.execution) return '无法签收：任务的执行契约读不出来，无法核对工作流的必需输出'
-  const { missing } = workflowDeliveries(store, task)
-  return missing.length === 0
+  const { missing, problems, unrecorded } = resolveWorkflowDeliveries(store, task)
+  if (unrecorded) return unrecorded
+  const parts: string[] = []
+  if (missing.length > 0) {
+    parts.push(`缺少必需输出 ${missing.join('、')}`)
+  }
+  parts.push(...problems)
+  return parts.length === 0
     ? null
-    : `无法签收：Workflow 运行已成功，但任务尚未登记真实交付（缺少必需输出 ${missing.join('、')}）；成功只证明图完成，真实产物登记后才能验收`
+    : `无法签收：Workflow 运行已成功，但任务尚未登记真实交付（${parts.join('；')}）；成功只证明图完成，真实产物登记后才能验收`
 }
 
 /**
@@ -458,17 +664,33 @@ interface WorkflowRunCoverage {
   readonly stored: number
   /** 已完成的条目数。 */
   readonly completed: number
+  /** 冻结清单与库里条目的标识集合是否完全一致（数量相同而 itemId 不同也是不一致，MW11）。 */
+  readonly itemIdsMatch: boolean
+  /** 集合不一致时的定位：哪边多了谁。 */
+  readonly itemIdDiff: string | null
 }
 
 function workflowRunCoverage(store: AdeStore, run: WorkflowRunRow): WorkflowRunCoverage {
   const items = store.listWorkflowItems(run.id)
+  const declaredIds = run.items.map((item) => item.itemId)
+  const storedIds = items.map((item) => item.itemId)
+  const declaredSet = new Set(declaredIds)
+  const storedSet = new Set(storedIds)
+  const missing = declaredIds.filter((itemId) => !storedSet.has(itemId))
+  const extra = storedIds.filter((itemId) => !declaredSet.has(itemId))
+  const itemIdsMatch = missing.length === 0 && extra.length === 0
+  const diffParts: string[] = []
+  if (missing.length > 0) diffParts.push(`冻结清单里有、库里没有：${missing.join('、')}`)
+  if (extra.length > 0) diffParts.push(`库里出现冻结清单之外的条目：${extra.join('、')}`)
   return {
     runId: run.id,
     revision: run.revision,
     batchStatus: workflowBatchStatus(run.cancelRequestedAt !== null, items.map((item) => item.state)),
     declared: run.items.length,
     stored: items.length,
-    completed: items.filter((item) => item.state === 'completed').length
+    completed: items.filter((item) => item.state === 'completed').length,
+    itemIdsMatch,
+    itemIdDiff: itemIdsMatch ? null : diffParts.join('；')
   }
 }
 
@@ -476,7 +698,10 @@ function workflowRunBlockingReason(run: WorkflowRunCoverage): string {
   if (run.batchStatus !== 'succeeded') {
     return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的批次状态是 ${run.batchStatus}（${workflowRunBlockingText(run.batchStatus)}）；只有批次状态 succeeded 的运行才生成候选交付，不能整批签收`
   }
-  return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的批次覆盖对不上：冻结清单 ${run.declared} 条，落库 ${run.stored} 条，已完成 ${run.completed} 条；有条目被丢掉或未完成，不能整批签收`
+  if (run.stored !== run.declared) {
+    return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的批次覆盖对不上：冻结清单 ${run.declared} 条，落库 ${run.stored} 条，已完成 ${run.completed} 条；有条目被丢掉或未完成，不能整批签收`
+  }
+  return `无法签收：Workflow 运行 ${run.runId}（修订 r${run.revision}）的条目集合与冻结清单不一致：${run.itemIdDiff ?? '条目标识对不上'}；签收核对的是冻结清单里的每一个条目，不能签收被换过的条目集合`
 }
 
 /**
@@ -491,22 +716,28 @@ function workflowRunBlockingReason(run: WorkflowRunCoverage): string {
  * （缺产物会停在 needs_review）。
  * 05D D1-01：任务类型不以运行记录为依据。执行契约声明了工作流的任务（executorId=workflow_kit），
  * 没有运行就是还没有执行，直接完成、人工验收、原始状态写入与下游放行一律不放行；运行成功之后
- * 还必须有登记在它名下的真实交付——成功只证明图完成。没有声明工作流的普通任务（包括只是承载了
+ * 还必须有登记在它名下的真实交付——成功只证明图完成；没有运行交付记录时不拿任务名下的旧资产顶替（D3-03），
+ * 被验收退回的候选在另起运行之前不能再签收（D3-01）。没有声明工作流的普通任务（包括只是承载了
  * 运行的 05 实验任务）行为与之前完全一致（无回归）。
  */
 export function workflowAcceptanceRejectionReason(store: AdeStore, task: Task): string | null {
   const declared = declaresWorkflowExecution(store, task)
-  // 登记时间升序：最后一条是这个 Task 上最近的一次运行
+  // 登记时间升序：最后一条是这个 Task 上最近的一次运行（同一毫秒按 rowid，WF-11）
   const runs = store.listWorkflowRuns({ taskId: task.id })
   if (runs.length === 0) return declared ? WORKFLOW_NOT_EXECUTED_REASON : null
   const coverage = runs.map((run) => workflowRunCoverage(store, run))
   const inFlight = coverage.find((run) => WORKFLOW_IN_FLIGHT_STATUSES.includes(run.batchStatus))
   if (inFlight) return workflowRunBlockingReason(inFlight)
   const latest = coverage[coverage.length - 1]!
-  if (latest.batchStatus !== 'succeeded' || latest.stored !== latest.declared) {
+  // 05D D3：最新登记的运行必须成功、批次覆盖对得上、条目标识集合与冻结清单完全一致
+  //（数量相同而 itemId 被换过也不放行）；更早的运行已被它取代，不单独拦
+  if (latest.batchStatus !== 'succeeded' || latest.stored !== latest.declared || !latest.itemIdsMatch) {
     return workflowRunBlockingReason(latest)
   }
-  return declared ? workflowDeliveryRejectionReason(store, task) : null
+  if (!declared) return null
+  const returned = returnedCandidateReason(store, task, runs[runs.length - 1]!)
+  if (returned) return returned
+  return workflowDeliveryRejectionReason(store, task)
 }
 
 // ==================== Task State Machine ====================

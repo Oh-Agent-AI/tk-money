@@ -99,7 +99,7 @@ function literalSchemaProblem(value: string | number | boolean, schema: SchemaRe
 }
 
 /** Kit 的输出端口映射到的任务输出种类：文本给 text，其余标量给 structured_data。 */
-function outputKindFor(schema: SchemaRef): string {
+export function outputKindFor(schema: SchemaRef): string {
   return schema === 'string' ? 'text' : 'structured_data'
 }
 

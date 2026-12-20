@@ -207,7 +207,12 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     }
 
     const tasksNow = store.listTasks(projectId)
-    const reviewTask = tasksNow.find((t) => t.status === 'review' && !pointedReviews.has(t.id)) ?? null
+    // 05D D3：工作流任务的「待验收」卡由运行状态回写发（运行停靠后立即发，不依赖循环这一轮跑到哪），
+    // 这里不再对它发第二张；普通任务的待验收指引照旧。
+    const reviewTask =
+      tasksNow.find(
+        (t) => t.status === 'review' && !pointedReviews.has(t.id) && !declaresWorkflowExecution(store, t)
+      ) ?? null
     if (reviewTask) {
       const reviewItem = `「${reviewTask.title}」待验收`
       // Review is a candidate, not an accepted delivery. Downstream stays blocked
@@ -245,9 +250,14 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     const ready = pickReadyTask(store, projectId)
     if (!ready) {
       // Keep looping while review tasks still need their pointer card.
+      // 05D D3：工作流任务的待验收卡由运行状态回发，不算「没指引过」的待验收——
+      // 否则它会一直留在这里让循环空转。
       const hasUnpointedReviews = store
         .listTasks(projectId)
-        .some((t) => t.status === 'review' && !pointedReviews.has(t.id))
+        .some(
+          (t) =>
+            t.status === 'review' && !pointedReviews.has(t.id) && !declaresWorkflowExecution(store, t)
+        )
       if (!hasUnpointedReviews) break
       continue
     }

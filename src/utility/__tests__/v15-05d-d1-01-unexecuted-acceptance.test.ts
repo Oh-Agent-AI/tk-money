@@ -10,6 +10,10 @@
  * 一次成功的运行和真实的交付证据，四条能把任务变成 done 的路径（状态流转、人工验收、原始状态写入、
  * 发布登记）与下游依赖都按这一条判定；这与规划开关无关——关掉开关后历史 Kit 任务同样不能空签收。
  * 普通任务保持原行为。
+ *
+ * 05D D3 复审修正 D3-03 之后，「真实产物已登记」只有一种形态：运行的输出落了库，候选从运行交付表登记
+ * （persistWorkflowItemOutputs → registerWorkflowDeliverables）。任务名下按输出键挂一份资产不再算数——
+ * 没有运行交付记录的运行不能签收，也不拿同名旧资产顶替。本文件里原先按旧判据摆出来的对照，都改成了新形态。
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -19,9 +23,16 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Asset, Task, TaskType } from '../../shared/contracts'
 import { parseProposedExecution } from '../../shared/execution'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
-import { registerWorkflowRun, updateWorkflowItemState } from '../db/workflow-runs'
+import {
+  linkWorkflowItemOutputAsset,
+  persistWorkflowItemOutputs,
+  registerWorkflowRun,
+  updateWorkflowItemState
+} from '../db/workflow-runs'
 import { workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
 import { AdeStore } from '../db/store'
+import { registerWorkflowDeliverables } from '../executor/workflow-deliverables'
+import { canonicalJson, digestOf } from '../workflow/canonical'
 import { evaluateDependency } from '../bot/dependency-gate'
 import { WORKFLOW_KIT_PLANNING_ENV } from '../coordinator/workflow-kit-policy'
 import { builtinKitCatalog } from '../kits'
@@ -47,7 +58,7 @@ function workflowExecution() {
     expectedOutputs: [{ key: 'report', kind: 'text', required: true, acceptanceCriteria: [] }],
     workflow: {
       method: { source: 'kit', kitId: 'research-report', version: '1.0.0' },
-      bindings: { source: { from: 'literal', value: '材料 A 第 1 页：样本组共 20 人。' } },
+      bindings: { source: { from: 'literal', value: SOURCE } },
       selectionReason: '用户明确要求复用双步骤简报流程'
     }
   }, { skillIds: [] })
@@ -86,7 +97,40 @@ function createPlainTask(store: AdeStore, overrides: Partial<Parameters<AdeStore
   })
 }
 
-/** 给一项任务挂一份可读的文本产物（当作真实交付）。 */
+const SOURCE = '材料 A 第 1 页：样本组共 20 人。'
+const REPORT = '简报：「样本组共 20 人」，出处见材料 A 第 1 页。'
+
+/** 一份落库的输出行（与 D3 交付登记用例同一份数据）。 */
+function reportRow(outputKey = 'report', content = REPORT) {
+  return {
+    outputKey,
+    portSchema: 'string',
+    sha256: digestOf(content),
+    byteLength: canonicalJson(content).length,
+    valueJson: canonicalJson(content)
+  }
+}
+
+/**
+ * 让一次成功的运行真正登记交付（D3 的形态）：输出落库，再从落库输出登记文件与资产。
+ * 返回登记出来的候选；只落库不登记时传 register: false。
+ */
+function deliverReport(
+  store: AdeStore,
+  task: Task,
+  runId: string,
+  options: { register?: boolean; itemId?: string; outputKey?: string } = {}
+): void {
+  const itemId = options.itemId ?? 'item-1'
+  persistWorkflowItemOutputs(store, runId, 1, itemId, [reportRow(options.outputKey)])
+  if (options.register === false) return
+  const outcome = registerWorkflowDeliverables(store, store.getTask(task.id)!, store.getWorkflowRun(runId)!, {
+    dataDir: tempDir
+  })
+  if (!outcome.ok) throw new Error(outcome.reason ?? '登记失败')
+}
+
+/** 给一项任务挂一份可读的文本产物。05D D3 复审修正 D3-03 之后这不再算真实交付：没有运行交付行的资产不参与签收。 */
 function attachText(store: AdeStore, task: Task, content: string, outputKey = 'report'): Asset {
   const path = join(tempDir, `${task.id}-${Math.random().toString(36).slice(2)}.txt`)
   writeFileSync(path, content, 'utf-8')
@@ -122,7 +166,7 @@ function registerSucceededRun(store: AdeStore, task: Task, itemIds: readonly str
   if (!compiled.ok) throw new Error('内置 Kit 应能编译')
   const kit = compiled.plan.kit
   const runId = `${task.projectId}:research-report:${task.id}:start-1`
-  const items: RunItemSpec[] = itemIds.map((itemId) => ({ itemId, input: { source: '材料' } }))
+  const items: RunItemSpec[] = itemIds.map((itemId) => ({ itemId, input: { source: SOURCE } }))
   const registered = registerWorkflowRun(store, {
     id: runId,
     projectId: task.projectId,
@@ -309,14 +353,23 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
     const store = setup()
     try {
       const task = createWorkflowTask(store, 'general')
-      registerSucceededRun(store, task)
+      const runId = registerSucceededRun(store, task)
       const before = footprint(store)
       for (const path of PATHS) {
-        expect(attemptAccept(store, task, path), path).toContain('尚未登记真实交付')
-        expect(attemptAccept(store, task, path), path).toContain('report')
+        // 运行成功了，但没有任何运行交付记录（05D D3 复审修正 D3-03）
+        expect(attemptAccept(store, task, path), path).toContain('没有任何运行交付记录')
+        expect(attemptAccept(store, task, path), path).toContain(runId)
+      }
+      // 任务名下按输出键挂一份资产也不再算数：没有运行交付行的资产不参与签收
+      attachText(store, task, '简报正文', 'report')
+      const withLooseAsset = footprint(store)
+      for (const path of PATHS) {
+        expect(attemptAccept(store, task, path), path).toContain('没有任何运行交付记录')
       }
       expect(store.getTask(task.id)!.status).toBe('todo')
-      expect(footprint(store)).toEqual(before)
+      // 被拒的签收没有留下任何写入（挂上去的那份资产原样留着，没有被签收成已核验）
+      expect(footprint(store)).toEqual(withLooseAsset)
+      expect(store.listTaskArtifacts(task.id)[0]!.verificationStatus).not.toBe('verified')
     } finally {
       store.close()
     }
@@ -337,7 +390,7 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
       expect(edited.execution?.executorId).toBe('workflow_kit')
       expect(edited.executionContractError).toBeNull()
       for (const path of PATHS) {
-        expect(attemptAccept(store, task, path), path).toContain('尚未登记真实交付')
+        expect(attemptAccept(store, task, path), path).toContain('没有任何运行交付记录')
       }
       expect(store.getTask(task.id)!.status).toBe('todo')
     } finally {
@@ -349,8 +402,7 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
     const store = setup()
     try {
       const task = createWorkflowTask(store, 'general')
-      registerSucceededRun(store, task)
-      attachText(store, task, '简报：样本组共 20 人（材料 A 第 1 页）。')
+      deliverReport(store, task, registerSucceededRun(store, task))
       expect(workflowAcceptanceRejectionReason(store, store.getTask(task.id)!)).toBeNull()
       // 工作流任务按声明的必需输出验收：必须经人工验收，不能直接完成，Manager 也不能代为验收
       expect(attemptAccept(store, task, 'direct')).toContain('人工验收')
@@ -368,23 +420,26 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
   it('对照：运行成功但缺了声明的必需输出（只有别的 key 或类型不符），进不了待验收', () => {
     const store = setup()
     try {
+      // 落库的只有别的输出键：声明的 report 没有结算出来
       const otherKey = createWorkflowTask(store, 'general', '缺必需输出：只有别的 key')
-      registerSucceededRun(store, otherKey)
-      attachText(store, otherKey, '别的东西', 'other')
+      deliverReport(store, otherKey, registerSucceededRun(store, otherKey), { register: false, outputKey: 'other' })
       expect(() => store.transitionTask({ taskId: otherKey.id, toStatus: 'review', actor: 'user' }))
         .toThrow(/缺少必需输出 report/)
 
+      // 回填到 report 这一行的是类型不符的资产（只可能来自改库）：候选在，但不能用
       const wrongKind = createWorkflowTask(store, 'general', '缺必需输出：类型不符')
-      registerSucceededRun(store, wrongKind)
+      const wrongRunId = registerSucceededRun(store, wrongKind)
       const path = join(tempDir, `${wrongKind.id}.md`)
       writeFileSync(path, '文档而不是文本', 'utf-8')
-      store.createAsset({
+      const wrongAsset = store.createAsset({
         projectId: wrongKind.projectId, kind: 'document', taskId: wrongKind.id, filePath: path,
         sha256: createHash('sha256').update('文档而不是文本').digest('hex'),
         metadataJson: JSON.stringify({ outputKey: 'report' })
       })
+      persistWorkflowItemOutputs(store, wrongRunId, 1, 'item-1', [reportRow()])
+      linkWorkflowItemOutputAsset(store, wrongRunId, 'item-1', 'report', wrongAsset.id, wrongAsset.versionNo)
       expect(() => store.transitionTask({ taskId: wrongKind.id, toStatus: 'review', actor: 'user' }))
-        .toThrow(/缺少必需输出 report/)
+        .toThrow(/输出「report」的候选种类是 document/)
     } finally {
       store.close()
     }
@@ -399,11 +454,12 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
       const task = createWorkflowTask(store, 'general', '绑了别人的产物')
       registerSucceededRun(store, task)
       store.updateTask({ taskId: task.id, targetArtifactId: foreign.id, actor: 'user' })
-      expect(attemptAccept(store, task, 'review')).toContain('尚未登记真实交付')
+      // 运行没有任何运行交付记录；绑成目标产物的别人的资产不参与签收
+      expect(attemptAccept(store, task, 'review')).toContain('没有任何运行交付记录')
 
       // 声明了必需输出 report 与可选输出 appendix：只有 report 时可以验收，可选的不强制
       const optional = createWorkflowTask(store, 'general', '带可选输出')
-      registerSucceededRun(store, optional)
+      const optionalRunId = registerSucceededRun(store, optional)
       store.db.prepare('UPDATE tasks SET execution_json = ? WHERE id = ?').run(JSON.stringify({
         ...workflowExecution(),
         expectedOutputs: [
@@ -411,7 +467,7 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
           { key: 'appendix', kind: 'text', required: false, acceptanceCriteria: [] }
         ]
       }), optional.id)
-      attachText(store, optional, '简报正文', 'report')
+      deliverReport(store, optional, optionalRunId)
       expect(workflowAcceptanceRejectionReason(store, store.getTask(optional.id)!)).toBeNull()
       store.transitionTask({ taskId: optional.id, toStatus: 'review', actor: 'user' })
       expect(store.reviewTask({ taskId: optional.id, decision: 'approve', actor: 'user' }).status).toBe('done')
@@ -430,15 +486,15 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
         dependsOnKey: null
       } as never)
       // 上游被硬写成 done 且运行成功，但还没有真实产物：下游照拦
-      registerSucceededRun(store, upstream)
+      const runId = registerSucceededRun(store, upstream)
       store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(upstream.id)
       const blocked = evaluateDependency(store, store.getTask(downstream.id)!)
       expect(blocked.satisfied).toBe(false)
-      expect(blocked.detail).toContain('尚未登记真实交付')
+      expect(blocked.detail).toContain('没有任何运行交付记录')
 
       // 登记真实产物并经人工签收：下游放行
       store.db.prepare("UPDATE tasks SET status = 'review' WHERE id = ?").run(upstream.id)
-      attachText(store, upstream, '简报：样本组共 20 人（材料 A 第 1 页）。')
+      deliverReport(store, upstream, runId)
       store.reviewTask({ taskId: upstream.id, decision: 'approve', actor: 'user', feedback: '看过' })
       const decision = evaluateDependency(store, store.getTask(downstream.id)!)
       expect(decision.satisfied).toBe(true)
