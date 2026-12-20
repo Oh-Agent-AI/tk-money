@@ -41,6 +41,7 @@ import {
 } from '../db/workflow-runs'
 import { AdeStore } from '../db/store'
 import { newId } from '../db/store-shared'
+import { persistWorkflowItemOutputs } from '../db/workflow-runs'
 import { buildWorkflowRunPlan } from '../executor/workflow-kit-service'
 import {
   reopenWorkflowTaskForAdvance,
@@ -61,6 +62,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { builtinKitCatalog } from '../kits'
 import { getToolSpec } from '../tools/tool-registry'
 import { confirmPlan, runRequestDigest } from '../workflow/confirmation'
+import { canonicalJson, digestOf } from '../workflow/canonical'
 
 const tempDirs: string[] = []
 
@@ -82,7 +84,9 @@ function isExtractPrompt(text: string): boolean {
 function stepReply(text: string): AgentPromptResult {
   const body = isExtractPrompt(text)
     ? { facts: '样本组共 20 人（材料 A 第 1 页）' }
-    : { report: '简报：样本组共 20 人（材料 A 第 1 页）' }
+    // D3 起 compose 的 report 在登记交付时执行 Kit 的输出检查（引用要在输入材料里找得到）：
+    // 假驱动的回话带上「样本组共 20 人」这处引用，材料里原样可找到
+    : { report: '简报：「样本组共 20 人」，出处见材料 A 第 1 页。' }
   return { stopReason: 'end_turn', text: JSON.stringify(body) }
 }
 
@@ -762,19 +766,28 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     }
   })
 
-  it('状态回写 · 成功：任务保持 running，一张进度卡如实说明产物登记在下一阶段，不进入待验收', () => {
+  it('状态回写 · 成功：交付登记齐了任务进待验收，发一张「待验收」卡（D3 起）', () => {
     const fx = setup()
     try {
       const task = runningTaskWithRun(fx)
       for (const itemId of task.itemIds) updateWorkflowItemState(fx.store, task.runId, itemId, 'completed')
-      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
-      expect(fx.store.getTask(task.task.id)?.status).toBe('running')
-      const progress = fx.store
-        .listBotMessages(fx.projectId)
-        .filter(({ kind, taskId }) => kind === 'progress' && taskId === task.task.id)
-      expect(progress).toHaveLength(1)
-      expect(progress[0]!.text).toContain('运行成功')
-      expect(progress[0]!.text).toContain('产物登记与验收在下一阶段')
+      // D3：条目结算时输出已与状态一起落库（迁移 42）；这里给摆好的运行补上落库输出
+      const report = '简报：「样本组共 20 人」，出处见材料 A 第 1 页。'
+      persistWorkflowItemOutputs(fx.store, task.runId, 1, task.itemIds[0]!, [
+        { outputKey: 'report', portSchema: 'string', sha256: digestOf(report), byteLength: canonicalJson(report).length, valueJson: canonicalJson(report) }
+      ])
+      // 登记要从落库输出写文件，需要宿主的 dataDir
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
+      expect(fx.store.getTask(task.task.id)?.status).toBe('review')
+      const cards = needsYouCards(fx, task.task.id)
+      expect(cards).toHaveLength(1)
+      expect(cards[0]!.text).toContain('运行成功')
+      expect(cards[0]!.text).toContain('待验收')
+      // 重放同一状态：不重复转换、不重复发卡
+      expect(syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })).toMatchObject({
+        transitions: 0,
+        cards: 0
+      })
     } finally {
       fx.dispose()
     }
@@ -932,10 +945,11 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       const retried = await bot.toolHandlers.workflowRetry(fx.projectId, { runId: first.runId, itemId: failedItem.itemId })
       expect(retried.status).toBe('retry_started')
       await waitFor(() => workflowRunBatchStatus(fx.store, first.runId) === 'succeeded')
+      // D3：跑完之后交付登记齐，任务进待验收并发「待验收」卡（不再是保持进行中的进度卡）
       await waitFor(() =>
-        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       )
-      expect(fx.store.getTask(task.id)?.status).toBe('running')
+      expect(fx.store.getTask(task.id)?.status).toBe('review')
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
     } finally {
       fx.dispose()
@@ -1368,16 +1382,16 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       const run = listWorkflowRuns(fx.store)[0]!
       await waitFor(() => workflowRunBatchStatus(fx.store, run.id) === 'succeeded')
       expect(run.taskId).toBe(task.id)
-      // 停靠之后循环被唤醒、状态回写：成功的进度卡发了，任务保持 running，没有第二次启动
+      // 停靠之后循环被唤醒、状态回写：交付登记齐了，任务进待验收并发「待验收」卡；没有第二次启动
       await waitFor(() =>
-        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       )
-      expect(fx.store.getTask(task.id)?.status).toBe('running')
+      expect(fx.store.getTask(task.id)?.status).toBe('review')
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
       expect(
-        fx.store.listBotMessages(fx.projectId).filter(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).filter(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       ).toHaveLength(1)
-      // 成功之后任务保持进行中，循环被唤醒时不会再把它当成待启动的任务
+      // 成功之后循环被唤醒时不会再把它当成待启动的任务，也不给待验收任务发第二张指引卡
       expect(fx.store.listBotMessages(fx.projectId).some(({ text }) => text.includes('工作流没有启动'))).toBe(false)
     } finally {
       fx.dispose()
@@ -1436,13 +1450,14 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       )
       expect(getWorkflowTaskStart(fx.store, crafted.recordId)?.state).toBe('registered')
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
-      expect(fx.store.getTask(interrupted.id)?.status).toBe('running')
+      // D3：补查的运行在后台跑完之后，交付登记齐，任务进待验收（不再是保持进行中）
+      await waitFor(() => fx.store.getTask(interrupted.id)?.status === 'review')
     } finally {
       fx.dispose()
     }
   })
 
-  it('运行在循环还忙着的时候停靠：状态立即回写，不等这一轮循环结束', async () => {
+  it('运行在循环还忙着的时候停靠：回写与「待验收」卡立即发生，不等这一轮循环结束（D3 起含交付登记）', async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
       release = resolve
@@ -1469,21 +1484,22 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       const message = appendBotText(fx.store, fx.projectId, '继续推进任务', [resumeAction()])
       acting = bot.act(fx.projectId, message.id, message.actions[0]!.id)
 
-      // 循环还卡在 B 上，工作流已经在后台停靠：成功这一刻状态就回写了
+      // 循环还卡在 B 上，工作流已经在后台停靠：停靠回写立即发生——交付登记、进待验收、发「待验收」卡
       await waitFor(() => listWorkflowRuns(fx.store).length === 1)
       const run = listWorkflowRuns(fx.store)[0]!
       await waitFor(() => workflowRunBatchStatus(fx.store, run.id) === 'succeeded')
       await waitFor(() =>
-        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       )
-      expect(fx.store.getTask(task.id)?.status).toBe('running')
-      expect(fx.store.getTask(task.id)?.status).toBe('running')
-      // 循环放开之后没有第二次启动，成功的进度卡只有一张
+      expect(fx.store.getTask(task.id)?.status).toBe('review')
+      // A 还在待验收、没人签收：不解锁下游；循环还被 B 占着（B 还没跑完，也没有别的新启动）
+      expect(fx.store.listTasks(fx.projectId).find(({ title }) => title.startsWith('B'))?.status).toBe('todo')
+      // 循环放开之后没有第二次启动，「待验收」卡只有一张
       release()
       await acting
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
       expect(
-        fx.store.listBotMessages(fx.projectId).filter(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).filter(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       ).toHaveLength(1)
     } finally {
       release()
@@ -1568,9 +1584,9 @@ describe('05D D2 · 工作流任务的真实启动', () => {
       const runId = started.kind === 'workflow_accepted' ? started.runId : ''
       expect(listWorkflowRuns(fx.store).map((run) => run.id)).toEqual([runId])
       expect(fx.store.getTask(task.id)?.status).toBe('running')
-      // 手动启动的运行停靠之后同样回写状态、唤醒循环
+      // 手动启动的运行停靠之后同样回写状态、唤醒循环：交付登记齐了进待验收
       await waitFor(() =>
-        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'progress' && text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).some(({ kind, text }) => kind === 'needs_you' && text.includes('待验收'))
       )
 
       // 任务不在待开始：再启动被拒，不另起运行
@@ -2141,8 +2157,9 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
       const started = startWorkflowTask(fx.store, task.id, fx.deps)
       if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
       await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'succeeded')
+      // D3 起「成功」的卡片是待验收卡（needs_you）：宿主销毁与重建之后同一状态不重复发
       const successCards = () =>
-        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'progress' && m.text.includes('运行成功'))
+        fx.store.listBotMessages(fx.projectId).filter((m) => m.kind === 'needs_you' && m.text.includes('待验收'))
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId, workflowHostDeps: fx.deps })
       expect(successCards()).toHaveLength(1)
 

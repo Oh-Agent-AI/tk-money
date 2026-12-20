@@ -23,6 +23,7 @@ import {
 import { getWorkflowTaskStart, markWorkflowTaskStartSettled } from '../db/workflow-task-starts'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import type { AdeStore } from '../db/store'
+import { registerWorkflowDeliverables, type WorkflowDeliveryOutcome } from '../executor/workflow-deliverables'
 import { getProjectWorkflowHost, isWorkflowRunLocal, type WorkflowHostDeps } from '../executor/workflow-host'
 import {
   appendBotMessage,
@@ -64,6 +65,8 @@ interface Mapping {
   } | null
   /** 失败类结果要通知 Manager。 */
   readonly notifyFailure: boolean
+  /** 05D D3：进入待验收时让 Manager 知道（沿用现有的 task_review_ready 事件入口）。 */
+  readonly notifyReviewReady: boolean
 }
 
 /** 工作流任务的「重新执行」：上一次的运行已经结束，另起一次运行（不是在原运行上按条目重发）。 */
@@ -140,7 +143,8 @@ function mappingOf(
   run: WorkflowRunRow,
   batch: WorkflowBatchStatus,
   items: readonly WorkflowItemRow[],
-  failure: FailureDetail | null
+  failure: FailureDetail | null,
+  delivery: WorkflowDeliveryOutcome | null
 ): Mapping {
   const kit = `${run.kitId}@${run.kitVersion}`
   const runRef = shortRunId(run.id)
@@ -162,7 +166,8 @@ function mappingOf(
           text: `任务「${title}」的工作流停在审批：有条目在等你的决定（Kit ${kit}）。停着的时候不占调度槽，其他任务照常推进。`,
           actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
         },
-        notifyFailure: false
+        notifyFailure: false,
+        notifyReviewReady: false
       }
     case 'needs_review':
       return {
@@ -173,7 +178,8 @@ function mappingOf(
           text: `任务「${title}」的工作流待处理：可运行的条目已经跑完，有条目缺必需产物，等人工处理（Kit ${kit}）。`,
           actions: [openTaskAction(task.id), cancelTaskAction(task.id)]
         },
-        notifyFailure: false
+        notifyFailure: false,
+        notifyReviewReady: false
       }
     case 'failed':
       return {
@@ -184,7 +190,8 @@ function mappingOf(
           text: `任务「${title}」的工作流执行失败：${failed} 个条目失败、${completed} 个完成（Kit ${kit}）。${failureExplanation(failure)}`,
           actions: afterFailure
         },
-        notifyFailure: true
+        notifyFailure: true,
+        notifyReviewReady: false
       }
     case 'partial':
       return {
@@ -195,7 +202,8 @@ function mappingOf(
           text: `任务「${title}」的工作流部分成功：${completed} 个完成、${failed} 个失败（Kit ${kit}）。部分成功的批次不能整批签收。${failureExplanation(failure)}`,
           actions: afterFailure
         },
-        notifyFailure: true
+        notifyFailure: true,
+        notifyReviewReady: false
       }
     case 'cancelled':
       return {
@@ -206,22 +214,38 @@ function mappingOf(
           text: `任务「${title}」的工作流已取消，已发生的费用与产物保留，任务没有完成。需要继续请重新执行。`,
           actions: [rerunWorkflowAction(task.id), openTaskAction(task.id), cancelTaskAction(task.id)]
         },
-        notifyFailure: false
+        notifyFailure: false,
+        notifyReviewReady: false
       }
     case 'succeeded':
+      // 05D D3：交付登记齐了才进待验收（§5 第 4 条）；登记幂等，失败原因带着下一步
+      if (delivery !== null && delivery.ok) {
+        return {
+          target: 'review',
+          reason: `工作流运行成功，真实交付已登记（${delivery.assets.length} 份候选，运行 ${runRef}），进入待验收`,
+          card: {
+            kind: 'needs_you',
+            text: `任务「${title}」的工作流运行成功，真实交付已登记（Kit ${kit}，${delivery.assets.length} 份候选），进入待验收。成功只说明图跑完了，内容是否可信由你验收后决定。`,
+            actions: [openTaskAction(task.id)]
+          },
+          notifyFailure: false,
+          notifyReviewReady: true
+        }
+      }
       return {
         target: 'running',
         reason: null,
         card: {
           kind: 'progress',
-          text: `任务「${title}」的工作流运行成功（Kit ${kit}）。成功只说明图跑完了：产物登记与验收在下一阶段接入，任务暂时保持进行中。`,
+          text: `任务「${title}」的工作流运行成功（Kit ${kit}），但真实交付还没有登记齐：${delivery?.reason ?? '登记没有完成'}。宿主会从已落库的输出幂等重试登记，不会重跑已成功的付费节点；任务保持进行中。`,
           actions: []
         },
-        notifyFailure: false
+        notifyFailure: false,
+        notifyReviewReady: false
       }
     default:
       // running、cancelling：运行还在推进，任务保持进行中，不发卡片
-      return { target: 'running', reason: null, card: null, notifyFailure: false }
+      return { target: 'running', reason: null, card: null, notifyFailure: false, notifyReviewReady: false }
   }
 }
 
@@ -230,10 +254,18 @@ function mappingOf(
  * 同一个状态被重复扫到，键不变，卡片、状态转换与管理事件不会再发一遍。
  * 键里不带「运行是否在本进程内存里」：那是宿主的内存状态，不是业务状态——它一变（宿主销毁、应用重启）
  * 就重发一遍失败卡和 task_failed 事件，是复审修正 D2-03 要去掉的。
+ * 05D D3：批次 succeeded 的键再带上交付阶段（pending / delivered）——登记没齐与登记齐了是两个业务状态，
+ * 先后各发一次卡、各转换一次（保持进行中 → 待验收）。
  */
-function settledKeyOf(run: WorkflowRunRow, batch: WorkflowBatchStatus, items: readonly WorkflowItemRow[]): string {
+function settledKeyOf(
+  run: WorkflowRunRow,
+  batch: WorkflowBatchStatus,
+  items: readonly WorkflowItemRow[],
+  deliveryPhase: 'pending' | 'delivered' | null
+): string {
   const itemPart = items.map((item) => `${item.itemId}:${item.state}:${item.updatedAt}`).join(';')
-  return `${run.revision}|${batch}|${itemPart}`
+  const phasePart = deliveryPhase === null ? '' : `|${deliveryPhase}`
+  return `${run.revision}|${batch}|${itemPart}${phasePart}`
 }
 
 /** 「需要恢复或对账」已经提示过的记号：接在业务状态键的末尾。 */
@@ -260,8 +292,26 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
     const local = ctx.workflowHostDeps
       ? isWorkflowRunLocal(store, projectId, run.id)
       : false
-    const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local))
-    const key = settledKeyOf(run, batch, items)
+    // 05D D3：批次 succeeded 时先从落库输出幂等登记真实交付（零 Agent 调用；失败不抛出，
+    // 按登记没齐处置）。登记与推进实例无关——重启之后只存在于库里的运行同样能登记完。
+    let delivery: WorkflowDeliveryOutcome | null = null
+    let deliveryPhase: 'pending' | 'delivered' | null = null
+    if (batch === 'succeeded') {
+      try {
+        delivery = registerWorkflowDeliverables(store, task, run, { dataDir: ctx.workflowHostDeps?.dataDir })
+      } catch (error) {
+        delivery = {
+          ok: false,
+          reason: error instanceof Error ? error.message : String(error),
+          assets: [],
+          registered: 0,
+          reused: 0
+        }
+      }
+      deliveryPhase = delivery.ok ? 'delivered' : 'pending'
+    }
+    const mapping = mappingOf(task, run, batch, items, failureDetailOf(ctx, run, items, local), delivery)
+    const key = settledKeyOf(run, batch, items, deliveryPhase)
     // 这个业务状态处理过没有：启动记录上的键等于它，或者等于它加上「恢复提示已发」的记号
     const first = record.settledKey !== key && record.settledKey !== `${key}${RECOVERY_MARK}`
     const recoveryPosted = record.settledKey === `${key}${RECOVERY_MARK}`
@@ -325,6 +375,19 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
           stateVersion: managerTaskStateVersion(task)
         },
         { title: task.title, status: task.status, reason: mapping.reason ?? run.kitId, runId: run.id }
+      )
+    }
+    // 05D D3：进入待验收时让 Manager 知道——沿用现有的 task_review_ready 事件，不另造一套
+    if (first && mapping.notifyReviewReady) {
+      ctx.emitManagerEvent?.(
+        {
+          eventId: `task_review_ready:${task.id}:${run.id}:${key}`,
+          type: 'task_review_ready',
+          ref: task.id,
+          occurredAt: new Date().toISOString(),
+          stateVersion: managerTaskStateVersion(task)
+        },
+        { title: task.title, status: task.status, runId: run.id, candidates: delivery?.assets.length ?? 0 }
       )
     }
     // 业务状态处理过之后记下它的键；同一轮里发了恢复提示的，再接上记号
