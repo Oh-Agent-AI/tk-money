@@ -282,6 +282,20 @@ function startRunEnded(store: AdeStore, record: WorkflowTaskStartRow): boolean {
 }
 
 /**
+ * 这张任务最近的一次启动有没有「已经登记、还没结束」的运行可以沿用。只有这种情况下再次启动才是拿回
+ * 原运行的关联、不发出新的调用。启动记录还没登记运行（认领之后中断、认领时被拒）时不算：沿着那一行
+ * 往下走会登记一个新的运行（05D D2 第二轮复审修正 D2-05）。
+ */
+function hasReusableRun(store: AdeStore, task: Task): boolean {
+  const latest = latestWorkflowTaskStart(store, task.id)
+  if (!latest) return false
+  const run = latest.runId
+    ? getWorkflowRun(store, latest.runId)
+    : getWorkflowRunByRequest(store, latest.projectId, latest.id)
+  return run !== null && !workflowBatchTerminal(workflowRunBatchStatus(store, run.id))
+}
+
+/**
  * 这次启动用哪一行记录：先看这张任务最近的一次启动（不分内容）——它还没结束（包括还没登记运行）就沿用
  * 同一行、同一个请求号：内容没变拿回原运行的关联，内容变了由协调器按请求冲突拒绝。一张任务同时只有一个运行。
  * 上一次已经结束（失败、取消、部分成功、成功后重新执行）才另起一行。
@@ -485,11 +499,11 @@ export function startWorkflowTask(
   const prepared = prepare(store, task)
   if (!prepared.ok) return prepared.rejection
 
-  // 要另起一次运行时（最近的一次启动已经结束，或者这是第一次）：以前的运行里如果有结果不明的调用，
-  // 换一个请求号再启动也绕不过对账——不建运行、不调用 Agent、不预占费用（05D D2 复审修正 D2-04）。
-  // 沿用在途的那一次启动不在这里拦：那只是拿回原运行的关联，不会发出新的调用。
-  const latest = latestWorkflowTaskStart(store, task.id)
-  if (!latest || startRunEnded(store, latest)) {
+  // 只有最近的一次启动已经登记了运行、而且还没结束时，再次启动才是拿回原运行的关联、不会发出新的调用。
+  // 其余每一种都会登记一个新的运行——第一次启动、上一次已经结束、启动记录还没登记运行（认领之后中断、
+  // 认领时被拒）——之前都先核对以前的运行里有没有结果不明的调用：有就不建运行、不调用 Agent、不预占费用，
+  // 换一个请求号再启动也绕不过对账（05D D2 复审修正 D2-04；第二轮复审修正 D2-05）。
+  if (!hasReusableRun(store, task)) {
     const unknown = workflowUnknownCalls(store, task, deps)
     if (unknown.length > 0) {
       return reject('WORKFLOW_RECONCILIATION_REQUIRED', reconciliationReason(unknown), RECONCILIATION_RESOLUTION)

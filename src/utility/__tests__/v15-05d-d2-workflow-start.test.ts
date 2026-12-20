@@ -28,7 +28,8 @@ import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observati
 import {
   getWorkflowTaskStart,
   insertWorkflowTaskStart,
-  listClaimingWorkflowTaskStarts
+  listClaimingWorkflowTaskStarts,
+  markWorkflowTaskStartFailed
 } from '../db/workflow-task-starts'
 import {
   getWorkflowRun,
@@ -1748,7 +1749,7 @@ describe('05D D2 · 工作流任务的真实启动', () => {
   })
 })
 
-describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
+describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04 / D2-05）', () => {
   beforeEach(() => {
     process.env[WORKFLOW_KIT_START_ENV] = '1'
   })
@@ -2190,6 +2191,10 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
       expect(recoveryCards()).toHaveLength(1)
       syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
+      // 扫到第三、第四次仍是一张：「恢复提示已发」的记号不会被中间那次扫描冲掉
+      expect(recoveryCards()).toHaveLength(1)
+      syncWorkflowRuns({ store: fx.store, projectId: fx.projectId })
       expect(recoveryCards()).toHaveLength(1)
       expect(fx.store.getTask(task.id)?.status).toBe('running')
     } finally {
@@ -2501,6 +2506,83 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04）', () => {
       expect(bot.startWorkflowTask(task.id)).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
       expect(allPrompts(fx)).toHaveLength(1)
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-05 启动记录已经落下、运行还没登记（认领之后中断）：以前的运行有结果不明的调用，照样不另起运行', async () => {
+    const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+    try {
+      readyRuntime(fx)
+      const { task } = await runIntoUnknownCall(fx, '认领之后中断')
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      // 第二次启动已经认领、还没登记运行就中断了：沿着这一行往下走会登记一个新的运行、发出新的调用
+      craftStart(fx, task, { registered: false, attempt: 2 })
+
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(startRecordCount(fx)).toBe(2)
+      expect(allPrompts(fx)).toHaveLength(1)
+      expect(fx.store.getTask(task.id)?.status).toBe('todo')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-05 启动记录已经标成失败、没有登记运行：这一条路上同样核对', async () => {
+    const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+    try {
+      readyRuntime(fx)
+      const { task } = await runIntoUnknownCall(fx, '认领时被拒')
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      const crafted = craftStart(fx, task, { registered: false, attempt: 2 })
+      markWorkflowTaskStartFailed(fx.store, crafted.recordId, '测试：认领时被拒，运行没有登记')
+
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'rejected', code: 'WORKFLOW_RECONCILIATION_REQUIRED' })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(allPrompts(fx)).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-05 没有结果不明的调用时，认领之后中断的启动照常补登记运行——沿用的是原来那一行', async () => {
+    const fx = setup()
+    try {
+      readyRuntime(fx)
+      const task = workflowTask(fx, '认领之后中断')
+      const crafted = craftStart(fx, task, { registered: false })
+
+      const started = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(started).toMatchObject({ kind: 'workflow_accepted', deduplicated: false })
+      if (started.kind === 'workflow_accepted') {
+        await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'succeeded')
+      }
+      expect(listWorkflowRuns(fx.store)).toHaveLength(1)
+      expect(startRecordCount(fx)).toBe(1)
+      expect(getWorkflowTaskStart(fx.store, crafted.recordId)?.state).toBe('registered')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('D2-05 最近的一次启动已经登记、还没结束：更早的运行有结果不明的调用时，重复启动也只是拿回原运行', async () => {
+    const fx = setup((text) => (isExtractPrompt(text) ? { stopReason: 'end_turn', text: '这不是结构化输出' } : stepReply(text)))
+    try {
+      readyRuntime(fx)
+      const { task } = await runIntoUnknownCall(fx, '第一次')
+      fx.store.transitionTask({ taskId: task.id, toStatus: 'todo', actor: 'bot', reason: 'CEO 指示重跑' })
+      // 摆出「第二次启动已经登记运行、还没结束」：库里有运行，这一行之后只会拿回它的关联
+      const crafted = craftStart(fx, task, { attempt: 2 })
+
+      const again = startWorkflowTask(fx.store, task.id, fx.deps)
+      expect(again).toMatchObject({ kind: 'workflow_accepted', deduplicated: true, runId: crafted.runId })
+      expect(listWorkflowRuns(fx.store)).toHaveLength(2)
+      expect(startRecordCount(fx)).toBe(2)
+      expect(allPrompts(fx)).toHaveLength(1)
     } finally {
       fx.dispose()
     }

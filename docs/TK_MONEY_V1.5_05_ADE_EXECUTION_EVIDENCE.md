@@ -25,7 +25,7 @@
 | `db37634` | 第七轮的证据文档（本文 §4.5 / §6 / §8 / §9） |
 | `4dade10` | 集成分支合并进 dev（`--no-ff`），已推送 `origin/dev`；合并后的全量回归与合并前一致（§6） |
 
-后续的产品集成（Kit 目录、执行契约、静态试算、Task 启动、产物与签收、管家工具与界面）另见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算）与 [05D D2 证据](TK_MONEY_V1.5_05D_D2_PROJECT_LOOP_EVIDENCE.md)（Project Loop 启动、取消传导、状态回写；已开发，未合并）。
+后续的产品集成（Kit 目录、执行契约、静态试算、Task 启动、产物与签收、管家工具与界面）另见 [05D D1 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)（Kit 目录、契约、静态试算）与 [05D D2 证据](TK_MONEY_V1.5_05D_D2_PROJECT_LOOP_EVIDENCE.md)（Project Loop 启动、取消传导、状态回写；已开发并经一轮复审修正，未合并）。
 
 ## 2. 现在能做什么
 
