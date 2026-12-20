@@ -298,3 +298,5 @@ AssertionError: expected 'accepted' not to be 'accepted'
 任务取消时作废所属任务仍待裁决的工作流审批，保留已裁决记录，并记录作废原因与审计。面板在每次 Effect 生命周期内创建和销毁刷新控制器，使用任务项目筛选推送，并在尚无运行视图时轮询。
 
 针对性的 Manager 控制与刷新控制器测试共 17 项通过，类型检查和生产构建通过。Electron 实机操作及真实 Agent 业务验收尚待执行。05D-E2E 准备记录见 [验收准备](TK_MONEY_V1.5_05D_E2E_PREPARATION.md)。
+
+全量回归结果为 2285 通过、1 失败、3 跳过。失败用例为 REL-10 CLI 超时后进程树退出确认，期望 processExited 为 true，实际为 false。单独复跑该文件仍有同一失败，另外 8 项通过。该问题待独立定位；不能将本次全量回归标记为通过。
