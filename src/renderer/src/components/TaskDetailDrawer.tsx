@@ -14,10 +14,12 @@ import {
 } from 'lucide-react'
 import type { Approval, Asset, ExecutorCapability } from '@shared/contracts'
 import { executionBadge } from '@shared/execution'
+import { WORKFLOW_KIT_EXECUTOR_ID } from '@shared/execution-contract'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { QuickActions } from '@renderer/components/task-card/QuickActions'
+import { WorkflowRunPanel } from '@renderer/components/task-card/WorkflowRunPanel'
 import { ArtifactCard, ArtifactEmptyState } from '@renderer/components/task-card/ArtifactCard'
 import { FeedbackBanner } from '@renderer/components/task-card/FeedbackBanner'
 import { BasicInfoEditor } from '@renderer/components/task-card/BasicInfoEditor'
@@ -370,6 +372,11 @@ export function TaskDetailDrawer() {
             onFeedback={setBannerFeedback}
             onChanged={handleActionChanged}
           />
+
+          {/* 05D D4：工作流任务的运行面板（修订 / 清单进度 / 回执 / 候选与当前可用动作） */}
+          {task.execution?.executorId === WORKFLOW_KIT_EXECUTOR_ID && (
+            <WorkflowRunPanel taskId={task.id} onFeedback={setBannerFeedback} />
+          )}
 
           {/* V1.5-02 扩展详情：主责人 / 实际 Runtime / 活跃协作者与授权范围内的证据（boardCollaboration 开启时显示） */}
           {boardCollaboration && (

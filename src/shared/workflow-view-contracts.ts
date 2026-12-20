@@ -1,0 +1,122 @@
+/**
+ * 05D D4：工作流任务详情的只读状态视图（规格 §6「界面最小交付」）。
+ *
+ * 这是 IPC 面向渲染层的契约：宿主从运行行、条目投影、运行交付表与（本进程在推进时的）
+ * 协调器实时状态组装，渲染层只渲染，不自行拼接运行数据。词汇与协调器一致
+ * （批次状态、条目状态不另造一套）；`unresolvedCalls` / `drives` 为 null 是「库里的投影，
+ * 未知」，不是「没有」——界面必须如实把未知渲染成未知。
+ * 可执行动作由宿主按状态投影给出：界面只显示这些动作，点击后宿主再校验一遍
+ * （归属、修订、候选摘要、取消与对账规则都在宿主侧重新核对），界面不放行宿主会拒绝的动作。
+ */
+
+/** 批次状态词汇与协调器 / 库投影一致（05 规格 §7.1），宿主侧不另造一套。 */
+export type WorkflowTaskBatchStatus =
+  | 'running'
+  | 'paused'
+  | 'cancelling'
+  | 'needs_review'
+  | 'succeeded'
+  | 'partial'
+  | 'failed'
+  | 'cancelled'
+
+/** 条目状态词汇与条目投影一致。 */
+export type WorkflowTaskItemState =
+  | 'running'
+  | 'waiting_review'
+  | 'needs_review'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export interface WorkflowTaskItemView {
+  readonly itemId: string
+  readonly state: WorkflowTaskItemState
+  /** 本进程推进时未决调用（只有意图没有回执）的笔数；null = 库里的投影，未知。 */
+  readonly unresolvedCalls: number | null
+  /** 本进程推进时条目线程被推进的次数；null 的含义同 unresolvedCalls。 */
+  readonly drives: number | null
+  /** 停在审批时等谁决定：待审步骤、可选动作与候选摘要（决定要带它，宿主才接受）。 */
+  readonly pendingDecision: {
+    readonly stepId: string
+    readonly actions: readonly string[]
+    readonly candidateDigest: string
+  } | null
+  /** 失败条目的原因；只有本进程推进的运行能看到，库里的投影为 null（原因没留在库里）。 */
+  readonly error: string | null
+}
+
+/** 运行交付表里已落库（或已登记资产）的候选：D3 的候选与版本按条目与输出键列出。 */
+export interface WorkflowTaskCandidateView {
+  readonly itemId: string
+  readonly outputKey: string
+  /** 宿主登记的真实资产；null 表示还没有登记（登记可从落库输出幂等重试）。 */
+  readonly assetId: string | null
+  readonly assetVersion: number | null
+  /** 规范化内容的摘要（与图内产物摘要同一算法）。 */
+  readonly sha256: string
+}
+
+/**
+ * 当前可执行的动作。界面按这份清单渲染按钮：
+ * - cancel：批次还没到终态（取消是幂等的控制意图）；
+ * - retry：条目失败、运行在本进程推进且没有结果不明的调用（对账规则在宿主）；
+ * - decision：条目停在审批且本进程能看到候选摘要（决定要原样带摘要，宿主比对）。
+ * 只存在于库里的运行（重启后、别的进程登记的）只有 cancel 与查询，不给出重试与决定。
+ */
+export type WorkflowTaskActionView =
+  | { readonly kind: 'cancel'; readonly runId: string; readonly label: string }
+  | { readonly kind: 'retry'; readonly runId: string; readonly itemId: string; readonly label: string }
+  | {
+      readonly kind: 'decision'
+      readonly runId: string
+      readonly itemId: string
+      readonly action: string
+      readonly digest: string
+      readonly label: string
+    }
+
+export interface WorkflowTaskStatusView {
+  readonly taskId: string
+  readonly runId: string
+  readonly requestId: string
+  readonly kitId: string
+  readonly kitVersion: string
+  /** 当前修订：重试 / 派生之后的修订号在这里。 */
+  readonly revision: number
+  readonly batchStatus: WorkflowTaskBatchStatus
+  readonly cancelled: boolean
+  /** memory = 本进程正在推进（实时）；stored = 库里的投影（未决调用与推进次数未知）。 */
+  readonly source: 'memory' | 'stored'
+  /** 分母 = 本清单的长度（冻结清单条目数）。 */
+  readonly items: readonly WorkflowTaskItemView[]
+  readonly completedCount: number
+  readonly failedCount: number
+  /** 阻塞项 = 停在审批与缺必需产物的条目数。 */
+  readonly blockedCount: number
+  readonly candidates: readonly WorkflowTaskCandidateView[]
+  readonly availableActions: readonly WorkflowTaskActionView[]
+}
+
+/**
+ * 界面动作的入参。runId / itemId / digest 必须取自状态视图，宿主按任务归属重新解析
+ * projectId 并按同一批规则再校验一遍；界面传来的字段不被当作项目身份。
+ * 决定必须带决定人说明（note），落在审计里。
+ */
+export type WorkflowTaskActionInput =
+  | { readonly kind: 'cancel'; readonly taskId: string; readonly runId: string }
+  | {
+      readonly kind: 'retry'
+      readonly taskId: string
+      readonly runId: string
+      readonly itemId: string
+    }
+  | {
+      readonly kind: 'decision'
+      readonly taskId: string
+      readonly runId: string
+      readonly itemId: string
+      readonly decisionAction: string
+      readonly digest: string
+      readonly note: string
+    }

@@ -1,0 +1,105 @@
+/**
+ * 05D D4：工作流任务详情面板的视图模型（规格 §6「界面最小交付」）。
+ *
+ * 纯函数：从宿主的只读状态视图（WorkflowTaskStatusView）推导面板上的汇总行、
+ * 条目行、回执行、候选行与按钮集合。词汇与宿主一致；「库里的投影」如实写未知，
+ * 不把 null（未知）渲染成「没有」。按钮集合等于宿主给的 availableActions——
+ * 界面不放行宿主会拒绝的动作，点击后宿主还会再校验一遍。
+ * 「提取为模板」属 M2、临时流程属 M1：这里都不出现。
+ */
+import type {
+  WorkflowTaskActionView,
+  WorkflowTaskStatusView
+} from '@shared/workflow-view-contracts'
+
+/** 批次状态的界面措辞；与管家工具输出的口径一致（取消中不是已取消）。 */
+export function workflowBatchStatusLabel(status: WorkflowTaskStatusView['batchStatus']): string {
+  switch (status) {
+    case 'running':
+      return '推进中'
+    case 'paused':
+      return '停在审批：等待决定，没有新的派工'
+    case 'cancelling':
+      return '取消中：还有在途调用，尚未停止'
+    case 'needs_review':
+      return '待处理：有条目缺必需产物，等人工处理'
+    case 'succeeded':
+      return '全部完成'
+    case 'partial':
+      return '部分成功（终态）'
+    case 'failed':
+      return '全部失败'
+    case 'cancelled':
+      return '已取消（保留成功项与费用）'
+  }
+}
+
+const ITEM_STATE_LABEL: Record<WorkflowTaskStatusView['items'][number]['state'], string> = {
+  running: '推进中',
+  waiting_review: '停在审批',
+  needs_review: '缺必需产物',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消'
+}
+
+/** 面板上的一个按钮：动作原样带着，点击时按它组装宿主入参。 */
+export interface WorkflowRunButtonView {
+  readonly action: WorkflowTaskActionView
+  readonly label: string
+}
+
+export interface WorkflowRunPanelView {
+  /** 汇总行：修订、分母、成功、失败、阻塞与批次状态。 */
+  readonly summaryLine: string
+  /** 数据来源的如实说明：实时投影 vs 库里的投影（未知不是没有）。 */
+  readonly sourceNote: string
+  /** 每个冻结条目一行：条目、状态、回执未知数。 */
+  readonly itemLines: readonly string[]
+  /** 回执区：未决调用（结果不明、费用未知）与推进次数；库里投影如实写未知。 */
+  readonly receiptLines: readonly string[]
+  /** 候选与版本（D3）：条目 × 输出键 → 资产版本与摘要。 */
+  readonly candidateLines: readonly string[]
+  readonly buttons: readonly WorkflowRunButtonView[]
+}
+
+export function workflowRunPanelViewOf(
+  view: WorkflowTaskStatusView
+): WorkflowRunPanelView {
+  const itemLines = view.items.map((item) => {
+    const decision = item.pendingDecision
+      ? `（等决定：步骤 ${item.pendingDecision.stepId}，可选动作 ${item.pendingDecision.actions.join('/')}）`
+      : ''
+    const failure = item.error ? `（原因：${item.error}）` : ''
+    return `${item.itemId}：${ITEM_STATE_LABEL[item.state]}${decision}${failure}`
+  })
+  const receiptLines = view.items.map((item) => {
+    // null 是「库里的投影，未知」，不是「没有」：如实写未知
+    const unresolved =
+      item.unresolvedCalls === null ? '未知（库里的投影）' : `${item.unresolvedCalls} 笔未决`
+    const drives = item.drives === null ? '未知' : `${item.drives} 次`
+    return `${item.itemId}：未决调用 ${unresolved}；推进 ${drives}`
+  })
+  const candidateLines = view.candidates.map((candidate) => {
+    const asset =
+      candidate.assetId !== null && candidate.assetVersion !== null
+        ? `${candidate.assetId}（v${candidate.assetVersion}）`
+        : '尚未登记资产（可幂等重试登记）'
+    return `${candidate.itemId} / ${candidate.outputKey} → ${asset} · 摘要 ${candidate.sha256.slice(0, 12)}`
+  })
+  return {
+    summaryLine:
+      `修订 ${view.revision} · 清单 ${view.items.length} 条 · ` +
+      `成功 ${view.completedCount} / 失败 ${view.failedCount} / 阻塞 ${view.blockedCount} · ` +
+      `${workflowBatchStatusLabel(view.batchStatus)}` +
+      (view.cancelled ? ' · 已登记取消意图' : ''),
+    sourceNote:
+      view.source === 'memory'
+        ? '本实例正在推进，回执与推进次数是实时数。'
+        : '这是库里的投影：本实例看不到它的图线程与回执账本，未决调用与推进次数未知。',
+    itemLines,
+    receiptLines,
+    candidateLines,
+    buttons: view.availableActions.map((action) => ({ action, label: action.label }))
+  }
+}

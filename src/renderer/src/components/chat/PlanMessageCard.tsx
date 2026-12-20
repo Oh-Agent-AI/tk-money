@@ -18,6 +18,7 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { formatUsd, metricScopeLabel, sortPreFlightIssues } from './chat-helpers'
 import { describePlanCard, formatPlanExpiry, type PlanCardStatus } from './plan-state'
+import { planMethodViewOf, type PlanMethodView } from './plan-method-view'
 
 const BADGE_CLASS = {
   confirm: 'bg-warning-surface text-warning-fg border-amber-500/35',
@@ -190,6 +191,8 @@ export function PlanMessageCard({
               </span>
             </div>
             <ItemBadges item={item} />
+            {/* 05D D4：执行方法一行（普通执行 / 已选模板 / 临时流程）+ 选择理由、输入、人工步骤 */}
+            <PlanMethodSection view={planMethodViewOf(item)} />
           </div>
         ))}
       </div>
@@ -392,6 +395,45 @@ function PlanStatusBadge({ status, label }: { status: PlanCardStatus; label: str
     <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${className}`}>
       {label}
     </span>
+  )
+}
+
+/** 执行方法的徽标配色：模板与普通执行用既有色板；临时流程（暂不可用）用警示色。 */
+const METHOD_BADGE_CLASS: Record<PlanMethodView['kind'], string> = {
+  普通执行: 'bg-surface text-fg-subtle border-border',
+  已选模板: 'bg-info-surface text-info-fg border-sky-500/30',
+  临时流程: 'bg-warning-surface text-warning-fg border-amber-500/35'
+}
+
+/**
+ * 05D D4：计划卡上的执行方法区（规格 §6「界面最小交付」）。数据来自 D1 盖章的静态试算，
+ * 这里只渲染：方法（普通执行 / 已选模板 / 临时流程）、选择理由、输入、人工步骤与
+ * 暂不可用说明；预计费用沿用条目右上角的既有金额，不重复显示。
+ */
+function PlanMethodSection({ view }: { view: PlanMethodView }) {
+  return (
+    <div className="space-y-1 text-[11px] leading-relaxed text-fg-subtle">
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <span className={`px-1.5 py-0.5 rounded-md border text-[10px] font-medium ${METHOD_BADGE_CLASS[view.kind]}`}>
+          {view.kind}
+        </span>
+        {view.kitRef && <span className="font-mono text-[10px]">{view.kitRef}</span>}
+        {view.unavailableReason && <span className="text-warning-fg">{view.unavailableReason}</span>}
+      </div>
+      {view.selectionReason && <div>选择理由：{view.selectionReason}</div>}
+      {view.inputLines.length > 0 && (
+        <div>
+          输入：
+          {view.inputLines.join('；')}
+        </div>
+      )}
+      {view.humanStepLines.length > 0 && (
+        <div>
+          人工步骤：
+          {view.humanStepLines.join('；')}
+        </div>
+      )}
+    </div>
   )
 }
 

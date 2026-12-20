@@ -14,7 +14,8 @@ import {
 } from '../guardrails/execution-authorization-context'
 import {
   ADE_BOT_EXCLUDED_TASK_TOOLS,
-  isAdeBotToolName
+  isAdeBotToolName,
+  isAdeBotWorkflowToolName
 } from './bot-tools'
 
 /**
@@ -44,6 +45,8 @@ export interface AdeMcpAuthorizationResult {
 /**
  * 管家动作化（spec §7.4）的工具可见范围：管家级工具只对管家对话的会话
  * （session.surface === 'bot'）开放，且宿主登记了执行器才算真实可用；
+ * Workflow 管家工具（05D D4）还要 ADE_WORKFLOW_KIT_TOOLS 开关打开（默认关闭），
+ * 开关只管这四个工具对管家对话的可见性，不改变任何旧工具的含义；
  * 写类的三个任务级工具不进管家对话。面板会话与任务运行的会话完全不变。
  * 拒绝理由写给模型看，并随裁决一起进审计。
  */
@@ -51,6 +54,8 @@ export function adeMcpToolVisibility(input: {
   toolName: string
   state: AdeMcpSessionRuntimeState | null
   botToolsRegistered: boolean
+  /** 05D D4：Workflow 管家工具的开关（ADE_WORKFLOW_KIT_TOOLS）当前是否打开 */
+  workflowToolsRegistered?: boolean
 }): { allowed: boolean; reason: string | null } {
   if (isAdeBotToolName(input.toolName)) {
     if (!input.state || input.state.session.surface !== 'bot') {
@@ -58,6 +63,29 @@ export function adeMcpToolVisibility(input: {
         allowed: false,
         reason:
           '管家级工具只在管家对话的会话里可用；当前会话不是管家对话，请改用该会话可见的任务级工具。'
+      }
+    }
+    if (!input.botToolsRegistered) {
+      return {
+        allowed: false,
+        reason: '宿主还没有登记管家级工具的执行器，这个动作暂时不可用。请改用其它工具或向 CEO 说明。'
+      }
+    }
+    return { allowed: true, reason: null }
+  }
+  if (isAdeBotWorkflowToolName(input.toolName)) {
+    if (!input.state || input.state.session.surface !== 'bot') {
+      return {
+        allowed: false,
+        reason:
+          'Workflow 管家工具只在管家对话的会话里可用；当前会话不是管家对话，请改用该会话可见的任务级工具。'
+      }
+    }
+    if (!input.workflowToolsRegistered) {
+      return {
+        allowed: false,
+        reason:
+          'Workflow 管家工具的开关（ADE_WORKFLOW_KIT_TOOLS）没有打开，这个动作暂时不在工具面。已有运行的进度可在任务详情里查看，或向 CEO 说明。'
       }
     }
     if (!input.botToolsRegistered) {
@@ -87,6 +115,8 @@ export function decideAdeMcpToolAuthorization(input: {
   toolName?: string
   /** 宿主是否登记了管家级工具执行器（决定管家级工具是否真实可用） */
   botToolsRegistered?: boolean
+  /** 05D D4：Workflow 管家工具开关（ADE_WORKFLOW_KIT_TOOLS）是否打开 */
+  workflowToolsRegistered?: boolean
   resources?: ExecutionActionRequest['resources']
   requestId?: string | number | null
   nowMs?: number
@@ -126,7 +156,8 @@ export function decideAdeMcpToolAuthorization(input: {
     ? adeMcpToolVisibility({
         toolName: input.toolName,
         state: input.state,
-        botToolsRegistered: input.botToolsRegistered ?? false
+        botToolsRegistered: input.botToolsRegistered ?? false,
+        workflowToolsRegistered: input.workflowToolsRegistered ?? false
       })
     : { allowed: true, reason: null }
   if (!visibility.allowed) {

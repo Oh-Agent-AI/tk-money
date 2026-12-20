@@ -117,6 +117,7 @@ import type {
   WorkOrderTransitionRequest,
   WorkOrderTransitionResult
 } from './work-order-action-contracts'
+import type { WorkflowTaskActionInput, WorkflowTaskStatusView } from './workflow-view-contracts'
 
 export interface BlockedManagerEvent {
   eventId: string
@@ -181,6 +182,9 @@ export const IPC_CHANNELS = {
   TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
   TASKS_LIST_RUNS: 'ade:tasks:listRuns',
   TASKS_COLLABORATION_SUMMARY: 'ade:tasks:collaborationSummary',
+  // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
+  TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
+  TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
   BROWSER_PAGE_LEASE_CLAIM: 'ade:browser:pageLeaseClaim',
   BROWSER_PAGE_LEASE_ASSERT: 'ade:browser:pageLeaseAssert',
   BROWSER_PAGE_LEASE_RELEASE: 'ade:browser:pageLeaseRelease',
@@ -428,6 +432,16 @@ export interface AdeRendererApi {
      * 宿主按任务读取 scope、run 与任务内消息并过滤授权，渲染层不自行拼接 Worker 数据。
      */
     collaborationSummary(taskId: string): Promise<TaskCollaborationSummaryView>
+    /**
+     * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
+     * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。
+     */
+    workflowStatus(taskId: string): Promise<WorkflowTaskStatusView | null>
+    /**
+     * 05D D4：工作流任务详情上的受控动作。宿主按任务归属取项目身份并按同一批规则
+     * 再校验一遍；宿主拒绝时返回原样原因（界面如实提示），不抛裸异常。
+     */
+    workflowAction(input: WorkflowTaskActionInput): Promise<Record<string, unknown>>
   }
   executor: {
     capabilities(): Promise<ExecutorCapability[]>

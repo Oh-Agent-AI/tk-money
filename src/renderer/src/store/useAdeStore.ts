@@ -41,6 +41,10 @@ import type {
 } from '@shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX, isWorkflowAcceptedResult } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
+import type {
+  WorkflowTaskActionInput,
+  WorkflowTaskStatusView
+} from '@shared/workflow-view-contracts'
 
 // 中栏视图：对话（默认）、看板 或 待你处理
 export type CenterView = 'chat' | 'agent-session' | 'board' | 'needs-you'
@@ -104,6 +108,8 @@ interface AdeState {
   runningTaskIds: Record<string, boolean>
   /** V1.5-02：任务协作只读摘要缓存（按 taskId 去重拉取，避免每张卡重复请求） */
   taskCollaborationByTaskId: Record<string, TaskCollaborationSummaryView>
+  /** 05D D4：工作流任务详情的只读状态视图缓存（taskId → 视图；null 表示没有运行） */
+  workflowStatusByTaskId: Record<string, WorkflowTaskStatusView | null>
 
   // UI feedback
   loading: boolean
@@ -159,6 +165,16 @@ interface AdeState {
     runId: string
   ) => Promise<{ runId: string; log: string; logPath: string | null }>
   loadTaskRuns: (taskId: string) => Promise<AgentRun[]>
+  /**
+   * 05D D4：拉取工作流任务详情的只读状态视图并写缓存；不是工作流任务 / 没有运行时缓存 null。
+   * 失败返回 null 不打断详情渲染。
+   */
+  loadWorkflowStatus: (taskId: string) => Promise<WorkflowTaskStatusView | null>
+  /**
+   * 05D D4：工作流任务详情上的受控动作（取消 / 决定 / 重试）。宿主拒绝时返回 null
+   * 并把原因写进 error，由界面如实提示。
+   */
+  runWorkflowAction: (input: WorkflowTaskActionInput) => Promise<Record<string, unknown> | null>
   /**
    * V1.5-02：拉取任务协作摘要并写缓存；失败返回 null 不打断看板渲染。
    * onLoaded 在写缓存之前调用，调用方据此记下这次读取对应的运行证据。
@@ -306,6 +322,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
     taskRunsByTaskId: {},
     runningTaskIds: {},
     taskCollaborationByTaskId: {},
+    workflowStatusByTaskId: {},
 
     loading: false,
     error: null,
@@ -408,7 +425,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
               auditLogs: [],
               browserState: null,
               taskRunsByTaskId: {},
-              taskCollaborationByTaskId: {}
+              taskCollaborationByTaskId: {},
+              workflowStatusByTaskId: {}
             }
           : {})
       })
@@ -925,6 +943,39 @@ export const useAdeStore = create<AdeState>((set, get) => {
       } catch (err) {
         set({ error: extractErrorMessage(err) })
         return []
+      }
+    },
+
+    // 05D D4：工作流状态视图按需拉取并缓存；失败静默返回 null（详情如实显示「查不到」，不弹全局错误）
+    loadWorkflowStatus: async (taskId: string) => {
+      try {
+        const view = await window.ade.tasks.workflowStatus(taskId)
+        set((s) => ({
+          workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: view }
+        }))
+        return view
+      } catch (err) {
+        set((s) => ({
+          workflowStatusByTaskId: { ...s.workflowStatusByTaskId, [taskId]: null }
+        }))
+        set({ error: extractErrorMessage(err) })
+        return null
+      }
+    },
+
+    // 05D D4：受控动作经宿主再校验；宿主拒绝的原因写进 error 由界面如实提示，不改写成成功
+    runWorkflowAction: async (input: WorkflowTaskActionInput) => {
+      try {
+        const outcome = (await window.ade.tasks.workflowAction(input)) as Record<string, unknown>
+        return outcome
+      } catch (err) {
+        set({ error: extractErrorMessage(err) })
+        return null
+      } finally {
+        // 动作之后状态可能已经变化：重拉一次视图（失败不影响动作结果的返回）
+        await get()
+          .loadWorkflowStatus(input.taskId)
+          .catch(() => undefined)
       }
     },
 

@@ -125,6 +125,7 @@ import {
 } from './executor/task-executor'
 import type { WorkflowHostDeps } from './executor/workflow-host'
 import { workflowAuthorityFor } from './executor/workflow-start'
+import { buildWorkflowTaskStatusView } from './executor/workflow-task-view'
 import { declaresWorkflowExecution } from './db/task-lifecycle'
 import { ExecutorRegistry } from '../shared/workflow/executor-registry'
 import { reconcileStopBlockedTask } from './db/worker-collaboration-wiring'
@@ -830,6 +831,44 @@ export function createUtilityRuntime(options?: {
       // V1.5-02：任务协作只读摘要（AT44）。宿主组装并过滤授权，渲染层不拉取原始日志。
       case IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY:
         return getTaskCollaborationSummary(store, resolveTaskIdParam(params))
+
+      // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
+      // 交付表组装；本进程在推进时附带协调器实时细节。不是工作流任务 / 没有运行返回 null。
+      case IPC_CHANNELS.TASKS_WORKFLOW_STATUS:
+        return buildWorkflowTaskStatusView(store, resolveTaskIdParam(params), workflowHostDeps)
+
+      // 05D D4：任务详情上的受控动作（取消 / 决定 / 重试）。项目身份从任务行取——
+      // 界面传来的字段不是项目身份；校验、审计与幂等语义全部复用管家工具的宿主执行器，
+      // 界面上能点出来的动作宿主还会再核对一遍（归属、候选摘要、取消与对账规则不变）。
+      case IPC_CHANNELS.TASKS_WORKFLOW_ACTION: {
+        const rec = asRecord(params)
+        const actionTaskId = String(rec.taskId ?? '').trim()
+        const actionTask = actionTaskId ? store.getTask(actionTaskId) : null
+        if (!actionTask) throw new Error(`任务不存在：${actionTaskId}`)
+        const actionProjectId = actionTask.projectId
+        const kind = String(rec.kind ?? '')
+        if (kind === 'cancel') {
+          return await bot.toolHandlers.workflowCancel(actionProjectId, {
+            runId: String(rec.runId ?? '').trim()
+          })
+        }
+        if (kind === 'retry') {
+          return await bot.toolHandlers.workflowRetry(actionProjectId, {
+            runId: String(rec.runId ?? '').trim(),
+            itemId: String(rec.itemId ?? '').trim()
+          })
+        }
+        if (kind === 'decision') {
+          return await bot.toolHandlers.workflowDecision(actionProjectId, {
+            runId: String(rec.runId ?? '').trim(),
+            itemId: String(rec.itemId ?? '').trim(),
+            action: String(rec.decisionAction ?? '').trim(),
+            digest: String(rec.digest ?? '').trim(),
+            note: String(rec.note ?? '').trim() || `CEO 在任务详情里做出决定：${String(rec.decisionAction ?? '')}`
+          })
+        }
+        throw new Error(`未知的工作流动作：${kind}`)
+      }
 
       case IPC_CHANNELS.BROWSER_PAGE_LEASE_CLAIM: {
         const rec = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>

@@ -64,6 +64,7 @@ import type {
 } from '@shared/work-order-action-contracts'
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
+import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -181,7 +182,12 @@ const api: AdeRendererApi = {
     getRunLog: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_GET_RUN_LOG, { runId }),
     listRuns: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.TASKS_LIST_RUNS, { taskId }),
     collaborationSummary: (taskId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY, { taskId })
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY, { taskId }),
+    // 05D D4：工作流任务详情的只读状态视图与受控动作（宿主按任务归属再校验一遍）
+    workflowStatus: (taskId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_STATUS, { taskId }),
+    workflowAction: (input: WorkflowTaskActionInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_ACTION, input)
   },
 
   executor: {

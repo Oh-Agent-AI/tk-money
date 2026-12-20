@@ -48,7 +48,8 @@ import {
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import { ADE_MCP_SERVER_NAME, ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
-import { ADE_BOT_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
+import { ADE_BOT_TOOL_NAMES, ADE_BOT_WORKFLOW_TOOL_NAMES, type AdeBotToolHandlers } from '../mcp/bot-tools'
+import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { readCodexHostToolsConflict } from './codex-host-tools'
 import type { CodexAppServerSessionOptions } from './codex-app-server-session'
 import type {
@@ -141,6 +142,13 @@ export interface AgentSessionServiceOptions {
    * 之后，组装点通常用 `setBotToolHandlers` 晚一点登记；未登记时管家级工具不可见。
    */
   botTools?: () => AdeBotToolHandlers | null
+  /**
+   * 05D D4：Workflow 管家工具（状态 / 取消 / 决定 / 重试）的开关来源。默认按
+   * ADE_WORKFLOW_KIT_TOOLS 读（默认关闭）；打开时四个工具进管家对话的工具面，
+   * 且会话适配器指纹的工具名单随之变化——已验证的 Runtime 记录按新指纹重新握手。
+   * 测试可注入替身，不必改动进程环境。
+   */
+  workflowTools?: () => boolean
 }
 
 export interface AgentSendOptions {
@@ -388,6 +396,11 @@ export class AgentSessionService {
   private readonly lastBotTurnToolStats = new Map<string, { calls: number; rejected: number }>()
   /** 管家动作化：管家级工具执行器；Bot 运行时建好后由组装点经 setBotToolHandlers 登记 */
   private botToolHandlers: AdeBotToolHandlers | null
+  /**
+   * 05D D4：Workflow 管家工具的开关来源。默认按 ADE_WORKFLOW_KIT_TOOLS 读（默认关闭）；
+   * 每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
+   */
+  private readonly workflowToolsRegistered: () => boolean
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
   private syntheticSeq = 0
 
@@ -411,11 +424,13 @@ export class AgentSessionService {
     this.autoNameTimeoutMs = options.autoNameTimeoutMs ?? AUTO_NAME_TIMEOUT_MS
     this.mcpEnabled = options.mcpEnabled ?? true
     this.botToolHandlers = options.botTools?.() ?? null
+    this.workflowToolsRegistered = options.workflowTools ?? (() => workflowKitPolicy().tools)
     this.adeMcp = new AdeMcpHost({
       store,
       now: this.now,
       ...(options.mcpTokenTtlMs !== undefined ? { tokenTtlMs: options.mcpTokenTtlMs } : {}),
       botTools: () => this.botToolHandlers,
+      workflowBotTools: () => this.workflowToolsRegistered(),
       getSessionState: (sessionId) => {
         const session = this.store.getAgentSession(sessionId) ?? this.sessionsById.get(sessionId) ?? null
         if (!session) return null
@@ -2178,7 +2193,11 @@ export class AgentSessionService {
                   ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
                   // 管家级工具挂在同一个宿主 MCP 服务上（spec 管家动作化 §7.1）：
                   // 工具面变了，指纹跟着变，已验证记录按新名单重新握手。
-                  ...ADE_BOT_TOOL_NAMES
+                  ...ADE_BOT_TOOL_NAMES,
+                  // 05D D4：Workflow 管家工具只在开关打开时进工具面。开关关闭时这份名单
+                  // 与从前逐字相同（指纹不变）；打开后多四个名字，configDigest 随之变化，
+                  // 已验证的 Runtime 记录要按新指纹重新握手（规格 §6）。
+                  ...(this.workflowToolsRegistered() ? ADE_BOT_WORKFLOW_TOOL_NAMES : [])
                 ]
               : null
         })
