@@ -757,7 +757,8 @@ export function createUtilityRuntime(options?: {
             guardrails,
             dataDir,
             skills: safeLoadSkills(skillsDir),
-            agentSessions
+            agentSessions,
+            requestWorkflowScheduling: bot.requestWorkflowScheduling
           },
           unwrapSingle<ReviewTaskInput>(params)
         )

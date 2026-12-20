@@ -3,7 +3,8 @@ import type {
   ReviewTaskReceipt,
   ReviewTaskResult,
   SkillMeta,
-  Task
+  Task,
+  WorkflowScheduleReceipt
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
@@ -24,6 +25,7 @@ export interface ApplyReviewDeps {
   dataDir: string
   skills?: SkillMeta[]
   agentSessions?: NativeAgentSessionPort
+  requestWorkflowScheduling?: (projectId: string) => WorkflowScheduleReceipt
 }
 
 function candidateVersionOf(store: AdeStore, task: Task): number | null {
@@ -56,7 +58,7 @@ function reviewReceipt(
  * 验收决定入口：先在宿主事务里完成版本绑定与状态校验（reviewTask），再按真实执行回执给出结果。
  * 退回只把任务放回 todo，绝不伪造 running：
  * - 人工 / 不可自动执行 / 缺 Runtime：返回 pending_manual（已退回待修改，附未自动启动原因）；
- * - Workflow：只有宿主启动开关开启、Project Loop 会认领时才报 queued（已进入队列等待调度），否则报 pending_manual；
+ * - Workflow：开关开启且 Project Loop 明确接收调度才报 queued；未开启报 pending_manual，接收失败报 start_failed；
  * - 直接执行：拿到真实 run 回执才报 started；启动抛错或运行失败报 start_failed（退回本身已生效，原因如实返回）。
  */
 export async function applyReviewDecision(
@@ -81,18 +83,53 @@ export async function applyReviewDecision(
 
   const dispatch = classifyExecution(reviewed)
   if (dispatch.kind === 'workflow') {
-    if (workflowKitPolicy().starting) {
+    if (!workflowKitPolicy().starting) {
       return finish(
         reviewed,
-        'queued',
-        '已退回，已进入队列：退回理由已记录，任务等待 Project Loop 调度返工，当前尚未启动运行'
+        'pending_manual',
+        '已退回待修改（尚未自动执行）：退回理由已记录；需要宿主开启 ADE_WORKFLOW_KIT_START=1 后再启动，当前详情中的手动入口也受同一门禁限制'
       )
     }
-    return finish(
-      reviewed,
-      'pending_manual',
-      '已退回待修改（尚未自动执行）：退回理由已记录，但工作流自动启动（ADE_WORKFLOW_KIT_START）未开启，任务保持待开始，可在详情中手动启动'
-    )
+
+    const schedulingFailed = (reason: string): ReviewTaskResult => {
+      const latestTask = deps.store.getTask(reviewed.id) ?? reviewed
+      deps.store.recordActivity({
+        projectId: latestTask.projectId,
+        accountTrackId: latestTask.accountTrackId,
+        taskId: latestTask.id,
+        actor: input.actor ?? 'user',
+        action: 'task.review_rework_failed',
+        eventType: 'review_rework_failed',
+        decision: 'blocked',
+        reason: `退回已记录，但 Project Loop 未接收返工调度：${reason}`
+      })
+      return finish(
+        latestTask,
+        'start_failed',
+        `退回理由已记录（任务已回到待开始），但 Project Loop 未接收返工调度：${reason}`
+      )
+    }
+    if (!deps.requestWorkflowScheduling) return schedulingFailed('宿主未提供项目调度入口')
+
+    try {
+      const scheduling = deps.requestWorkflowScheduling(reviewed.projectId)
+      if (!scheduling.accepted) return schedulingFailed('项目执行循环没有确认接收')
+      const message = `已退回，Project Loop 已接收返工调度（${scheduling.alreadyRunning ? '项目循环正在运行' : '已唤醒项目循环'}）：任务等待启动，当前尚未登记新的 Workflow 运行`
+      deps.store.recordActivity({
+        projectId: reviewed.projectId,
+        accountTrackId: reviewed.accountTrackId,
+        taskId: reviewed.id,
+        actor: input.actor ?? 'user',
+        action: 'task.review_rework_queued',
+        eventType: 'review_rework_queued',
+        decision: 'allowed',
+        reason: message,
+        metadata: { alreadyRunning: scheduling.alreadyRunning }
+      })
+      return finish(reviewed, 'queued', message)
+    } catch (err) {
+      return schedulingFailed(err instanceof Error ? err.message : String(err))
+    }
   }
 
   if (!canAutoExecute(reviewed)) {

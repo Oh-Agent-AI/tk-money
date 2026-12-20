@@ -363,6 +363,8 @@ describe('第三轮审查：多输出候选不依赖 Run 缓存', () => {
     const summary: TaskCandidateCheckSummaryView = {
       taskId: task.id,
       projectId: task.projectId,
+      targetArtifactId: 'candidate-a',
+      candidateRunId: 'run-shared',
       candidateArtifactIds: ['candidate-a', 'candidate-b'],
       pending: false,
       failed: true,
@@ -378,5 +380,49 @@ describe('第三轮审查：多输出候选不依赖 Run 缓存', () => {
     )
     expect(withoutRuns.projections.get(task.id)).toEqual(withRuns.projections.get(task.id))
     expect(withoutRuns.projections.get(task.id)?.stage).toBe('checking')
+  })
+})
+
+
+describe('R4：换版后的候选摘要身份匹配', () => {
+  it('旧候选 A 的失败摘要不能阻断新版 B；身份不匹配时显示待同步，匹配后使用新摘要', () => {
+    const task = makeTask({ status: 'review', targetArtifactId: 'candidate-b' })
+    const assets = [
+      makeAsset({ id: 'candidate-a', taskId: task.id, runId: 'run-a', verificationStatus: 'unplayable' }),
+      makeAsset({ id: 'candidate-b', taskId: task.id, runId: 'run-b', verificationStatus: 'verified' })
+    ]
+    const stale: TaskCandidateCheckSummaryView = {
+      taskId: task.id,
+      projectId: task.projectId,
+      targetArtifactId: 'candidate-a',
+      candidateRunId: 'run-a',
+      candidateArtifactIds: ['candidate-a'],
+      pending: false,
+      failed: true,
+      verified: false
+    }
+    const staleProjection = buildStageBoardModel(
+      [task], assets, undefined, undefined, { [task.id]: stale }
+    ).projections.get(task.id)!
+    expect(staleProjection.stage).toBe('review')
+    expect(staleProjection.candidateCheckStale).toBe(true)
+    expect(staleProjection.note).toContain('候选检查待同步')
+    expect(staleProjection.note).not.toContain('检查未通过')
+    expect(staleProjection.blocked).toBe(false)
+
+    const current: TaskCandidateCheckSummaryView = {
+      ...stale,
+      targetArtifactId: 'candidate-b',
+      candidateRunId: 'run-b',
+      candidateArtifactIds: ['candidate-b'],
+      failed: false,
+      verified: true
+    }
+    const currentProjection = buildStageBoardModel(
+      [task], assets, undefined, undefined, { [task.id]: current }
+    ).projections.get(task.id)!
+    expect(currentProjection.candidateCheckStale).toBe(false)
+    expect(currentProjection.stage).toBe('review')
+    expect(currentProjection.note).toBeNull()
   })
 })

@@ -1705,3 +1705,19 @@ describe('bot runtime OKR wiring', () => {
     await expect(bot.act(projectId, broken.id, broken.actions[0].id)).rejects.toThrow('不包含复盘报告')
   })
 })
+
+
+describe('R4 · Project Loop 调度接收回执', () => {
+  it('空闲项目同步返回已接收；同一轮尚未结束时第二个请求复用正在运行的循环', async () => {
+    const store = new AdeStore(':memory:')
+    const { projectId } = setupProject(store, { withAccount: false })
+    const { bot } = makeRuntime(store)
+    try {
+      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: false })
+      expect(bot.requestWorkflowScheduling(projectId)).toEqual({ accepted: true, alreadyRunning: true })
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      store.close()
+    }
+  })
+})
