@@ -369,7 +369,12 @@ describe('CORE-01 dependency gate (E04)', () => {
       expect(reviewBlocked.task.blockedReason).toBe('等待上游任务完成')
       expect(reviewBlocked.run.errorMessage).toContain('review')
 
-      store.reviewTask({ taskId: parent.id, decision: 'reject', feedback: '退回重做' })
+      store.reviewTask({
+        taskId: parent.id,
+        decision: 'reject',
+        feedback: '退回重做',
+        candidateArtifactId: store.getTask(parent.id)!.targetArtifactId
+      })
       expect(store.getTask(parent.id)?.status).toBe('todo')
       store.db.prepare(`UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?`).run(child.id)
       const rejectedBlocked = await runTaskExecutor({
@@ -420,11 +425,20 @@ describe('CORE-01 dependency gate (E04)', () => {
           guardrails: new GuardrailEngine(store, getToolSpec),
           dataDir: tempDir
         },
-        { taskId: task.id, decision: 'reject', feedback: '镜头不对，重做', actor: 'user' }
+        {
+          taskId: task.id,
+          decision: 'reject',
+          feedback: '镜头不对，重做',
+          actor: 'user',
+          candidateArtifactId: store.getTask(task.id)!.targetArtifactId
+        }
       )
-      expect(retried.status).toBe('needs_you')
-      expect(retried.blockedReason).toContain('分镜蓝图')
-      expect(retried.reviewFeedback).toContain('镜头不对')
+      expect(retried.task.status).toBe('needs_you')
+      expect(retried.task.blockedReason).toContain('分镜蓝图')
+      expect(retried.task.reviewFeedback).toContain('镜头不对')
+      expect(retried.receipt.rework).toBe('start_failed')
+      expect(retried.receipt.runStatus).toBe('failed')
+      expect(retried.receipt.runId).toBeTruthy()
       const runs = store.listAgentRuns(task.id)
       expect(runs.some((run) => run.status === 'running')).toBe(false)
       expect(runs.some((run) => run.status === 'failed')).toBe(true)

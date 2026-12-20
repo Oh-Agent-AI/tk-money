@@ -151,7 +151,12 @@ describe('CORE-07 prompt reference evidence', () => {
       ]))
       const partial = trace?.find((ref) => ref.id === 'long')
       expect(partial?.sentHash).toBe(promptContentHash(long.content.slice(0, partial?.sentChars)))
-      f.store.reviewTask({ taskId: task.id, decision: 'reject', feedback: '请改用新说明' })
+      f.store.reviewTask({
+        taskId: task.id,
+        decision: 'reject',
+        feedback: '请改用新说明',
+        candidateArtifactId: f.store.getTask(task.id)!.targetArtifactId
+      })
       f.store.setRuntimeBinding({ agentRole: 'creative', runtimeId: 'cli_agy' })
       const revised = { ...f.skill, version: '8', content: '第二版手册正文。' }
       const second = await runTaskExecutor({

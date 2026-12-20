@@ -60,6 +60,8 @@ import type {
   RegisterPublishInput,
   Retrospective,
   ReviewTaskInput,
+  ReviewTaskResult,
+  TaskStopSummaryView,
   ContentPackageInput,
   ContentPackageManifest,
   RunReplicationInput,
@@ -182,6 +184,7 @@ export const IPC_CHANNELS = {
   TASKS_GET_RUN_LOG: 'ade:tasks:getRunLog',
   TASKS_LIST_RUNS: 'ade:tasks:listRuns',
   TASKS_COLLABORATION_SUMMARY: 'ade:tasks:collaborationSummary',
+  TASKS_STOP_SUMMARIES: 'ade:tasks:stopSummaries',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -414,7 +417,7 @@ export interface AdeRendererApi {
     update(input: UpdateTaskInput): Promise<Task>
     updateStatus(taskId: string, status: TaskStatus, summary?: string): Promise<Task>
     transition(input: TransitionTaskInput): Promise<Task>
-    review(input: ReviewTaskInput): Promise<Task>
+    review(input: ReviewTaskInput): Promise<ReviewTaskResult>
     assembleContentPackage(input: ContentPackageInput): Promise<Asset>
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
     /** 普通任务返回 {task, run}；工作流任务走启动路径，登记后立即返回（05D D2）。 */
@@ -432,6 +435,8 @@ export interface AdeRendererApi {
      * 宿主按任务读取 scope、run 与任务内消息并过滤授权，渲染层不自行拼接 Worker 数据。
      */
     collaborationSummary(taskId: string): Promise<TaskCollaborationSummaryView>
+    /** 审查 FIX-05：批量返回一组任务的未解决停止风险摘要（项目与全局看板共用，避免逐卡请求）。 */
+    stopSummaries(taskIds: string[]): Promise<TaskStopSummaryView[]>
     /**
      * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
      * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。

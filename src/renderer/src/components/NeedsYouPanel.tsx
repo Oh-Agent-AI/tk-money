@@ -14,8 +14,11 @@ import type {
 import {
   NEEDS_YOU_KIND_LABEL,
   formatNeedsYouTime,
-  groupNeedsYouItems
+  groupNeedsYouItems,
+  reviewActionFeedbackOf
 } from '@renderer/lib/needs-you-items'
+import { InlineFeedbackBox } from '@renderer/components/task-card/FeedbackBanner'
+import type { InlineFeedback } from '@renderer/components/task-card/meta'
 import { useNeedsYouItems } from '@renderer/lib/useNeedsYouItems'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 
@@ -188,6 +191,7 @@ export function NeedsYouPanel() {
 
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [notice, setNotice] = useState<InlineFeedback | null>(null)
 
   const { urgent, normal } = groupNeedsYouItems(items)
   const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null
@@ -199,14 +203,32 @@ export function NeedsYouPanel() {
         ? drafts[item.id]
         : undefined
     setBusyKey(key)
-    void Promise.resolve(action.act(payload)).finally(() => {
-      setBusyKey((current) => (current === key ? null : current))
-      setDrafts((prev) => {
-        const next = { ...prev }
-        delete next[item.id]
-        return next
+    void Promise.resolve()
+      .then(() => action.act(payload))
+      .then((result) => {
+        if (item.kind === 'review') {
+          const feedback = reviewActionFeedbackOf(result, useAdeStore.getState().error)
+          setNotice({ tone: feedback.tone, text: feedback.text })
+          if (!feedback.applied) return
+        } else if (useAdeStore.getState().error) {
+          setNotice({ tone: 'error', text: useAdeStore.getState().error! })
+          return
+        }
+        setDrafts((prev) => {
+          const next = { ...prev }
+          delete next[item.id]
+          return next
+        })
       })
-    })
+      .catch((err) => {
+        setNotice({
+          tone: 'error',
+          text: err instanceof Error ? err.message : String(err)
+        })
+      })
+      .finally(() => {
+        setBusyKey((current) => (current === key ? null : current))
+      })
   }
 
   const renderGroup = (
@@ -294,6 +316,7 @@ export function NeedsYouPanel() {
       </div>
 
       <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+        {notice && <InlineFeedbackBox feedback={notice} />}
         {items.length === 0 ? (
           <div className="rounded-2xl border border-success-fg/25 bg-success-surface p-5 flex items-center gap-3">
             <CheckCircle2 className="w-6 h-6 text-success-fg shrink-0" />

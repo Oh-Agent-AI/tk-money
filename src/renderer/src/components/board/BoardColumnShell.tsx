@@ -25,16 +25,21 @@ export function BoardColumnShell({
   return (
     <section className="rounded-2xl border border-border bg-surface flex flex-col min-h-[380px]">
       <div
-        className={`px-3.5 py-2.5 border-b ${resolvedHeaderAccent} flex items-center justify-between shrink-0`}
+        className={`px-3.5 py-2.5 border-b ${resolvedHeaderAccent} shrink-0 space-y-1`}
+        title={hint}
       >
-        <div className="flex items-center gap-2">
-          <span className={`w-2 h-2 rounded-full ${dotClass}`} />
-          <h2 className="text-xs font-semibold text-foreground">{title}</h2>
-          {hint && <span className="text-[10px] text-fg-muted">{hint}</span>}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} />
+            <h2 className="text-xs font-semibold text-foreground whitespace-nowrap shrink-0">{title}</h2>
+          </div>
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-card text-fg-subtle border border-border shrink-0">
+            {tasks.length}
+          </span>
         </div>
-        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-card text-fg-subtle border border-border">
-          {tasks.length}
-        </span>
+        {hint && (
+          <p className="text-[10px] text-fg-muted leading-tight truncate">{hint}</p>
+        )}
       </div>
       <div className="p-2.5 space-y-2.5 flex-1 overflow-y-auto">
         {tasks.length === 0 ? (

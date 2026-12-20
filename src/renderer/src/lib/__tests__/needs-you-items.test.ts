@@ -611,7 +611,8 @@ describe('buildNeedsYouItems: actions', () => {
             taskId: 't-review',
             decision: 'reject',
             feedback: '第 3 秒出现竞品 logo，退回重剪',
-            actor: 'user'
+            actor: 'user',
+            candidateArtifactId: 'artifact-camp-v2'
           }
         ]
       },

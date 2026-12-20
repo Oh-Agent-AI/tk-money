@@ -205,6 +205,25 @@ export function isWorkflowRunLocal(store: AdeStore, projectId: string, runId: st
 }
 
 /**
+ * 审查 FIX-06：只读读取一次本进程协调器的运行状态快照（不创建宿主、不重复调用 status）。
+ * 运行不在本进程内存、没有已装配宿主或库不可读时返回 null，由调用方按库里投影处理。
+ */
+export function peekLocalWorkflowRunStatus(
+  store: AdeStore,
+  projectId: string,
+  runId: string
+): RunStatus | null {
+  const host = hostsByStore.get(store)?.get(projectId)
+  if (!host) return null
+  try {
+    const status = host.coordinator.status(runId)
+    return status.source === 'memory' && status.projectId === projectId ? status : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * 让本进程里推进这些运行的协调器立刻停止：取消意图先落库、再发中断信号（coordinator.cancelRun 的顺序）。
  * 不在本进程内存里的运行这里不碰——调用方已经把取消意图落了库，推进它的实例读到意图后停止派工。
  * 返回本进程实际发出停止信号的运行数。

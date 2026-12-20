@@ -31,7 +31,12 @@ import {
   sortBoardTasks
 } from '@renderer/components/board/board-columns'
 import { StageFocusBar } from '@renderer/components/board/StageFocusBar'
-import { buildStageBoardModel, type FocusCategory } from '@renderer/components/board/board-stages'
+import {
+  buildStageBoardModel,
+  selectStageReconcileTasks,
+  type FocusCategory
+} from '@renderer/components/board/board-stages'
+import { useTaskStopSummaries } from '@renderer/components/board/useTaskStopSummaries'
 import { collaborationCardLine, type CollaborationLine } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import {
@@ -95,6 +100,10 @@ interface PortfolioTaskCardProps {
   projectName: string
   accountName: string | null
   skuCode: string | null
+  /** 六阶段投影的卡片副标题（与项目看板同源） */
+  stageNote?: string | null
+  /** 恢复有效阶段后的关注标记 / 对账风险标记 */
+  attention?: boolean
   /** V1.5-02 扩展卡片协作行；boardCollaboration 开启时提供 */
   collaboration?: CollaborationLine | null
   onOpenTask: (task: Task) => void
@@ -105,6 +114,8 @@ function PortfolioTaskCard({
   projectName,
   accountName,
   skuCode,
+  stageNote,
+  attention,
   collaboration,
   onOpenTask
 }: PortfolioTaskCardProps) {
@@ -192,6 +203,15 @@ function PortfolioTaskCard({
         )}
       </div>
 
+      {(attention || stageNote) && (
+        <p className="text-[10px] leading-snug flex items-start gap-1 text-fg-muted">
+          {attention && (
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 mt-1" aria-label="需要关注" />
+          )}
+          {stageNote && <span className="min-w-0 truncate" title={stageNote}>{stageNote}</span>}
+        </p>
+      )}
+
       {isWaiting && (
         <div className="rounded-lg bg-warning-surface border border-border px-2 py-1.5 text-[11px] text-warning-fg flex items-start gap-1.5">
           <AlertTriangle
@@ -234,15 +254,17 @@ function PortfolioColumn({
 }: PortfolioColumnProps) {
   return (
     <section className="rounded-2xl border border-border bg-panel flex flex-col min-h-[340px] min-w-0">
-      <div className="px-3.5 py-2.5 border-b border-border flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} aria-hidden="true" />
-          <h3 className="text-xs font-semibold text-foreground truncate">{title}</h3>
-          {hint && <span className="text-[10px] text-fg-muted shrink-0">{hint}</span>}
+      <div className="px-3.5 py-2.5 border-b border-border shrink-0 space-y-1" title={hint}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} aria-hidden="true" />
+            <h3 className="text-xs font-semibold text-foreground whitespace-nowrap shrink-0">{title}</h3>
+          </div>
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-surface text-fg-subtle border border-border shrink-0">
+            {count}
+          </span>
         </div>
-        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-surface text-fg-subtle border border-border shrink-0">
-          {count}
-        </span>
+        {hint && <p className="text-[10px] text-fg-muted leading-tight truncate">{hint}</p>}
       </div>
       <div className="p-2.5 space-y-2.5 flex-1 min-h-0 overflow-y-auto">
         {count === 0 ? (
@@ -385,10 +407,14 @@ export function GlobalPortfolioBoard() {
     [allTasks, filterProjectId, filterRole]
   )
 
-  // 全局组合视图复用项目视图的阶段计算与计数规则（V1.5-01 §4.1）
+  // 全局组合视图复用项目视图的阶段计算与计数规则（V1.5-01 §4.1 + FIX-05 停止风险摘要）
+  const taskStopSummaryByTaskId = useTaskStopSummaries(boardStages, scopedTasks)
   const stageModel = useMemo(
-    () => (boardStages ? buildStageBoardModel(scopedTasks, allAssets) : null),
-    [boardStages, scopedTasks, allAssets]
+    () =>
+      boardStages
+        ? buildStageBoardModel(scopedTasks, allAssets, taskRunsByTaskId, taskStopSummaryByTaskId)
+        : null,
+    [boardStages, scopedTasks, allAssets, taskRunsByTaskId, taskStopSummaryByTaskId]
   )
 
   // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
@@ -402,6 +428,25 @@ export function GlobalPortfolioBoard() {
         .map(([taskId]) => taskId)
     )
   }, [stageModel, focusFilter])
+
+  const allReconcileTasks = useMemo(
+    () => (stageModel ? selectStageReconcileTasks(stageModel) : []),
+    [stageModel]
+  )
+  const reconcileIdSet = useMemo(
+    () => new Set(allReconcileTasks.map((task) => task.id)),
+    [allReconcileTasks]
+  )
+  const visibleReconcileTasks = useMemo(
+    () => (focusFilteredIds ? allReconcileTasks.filter((task) => focusFilteredIds.has(task.id)) : allReconcileTasks),
+    [allReconcileTasks, focusFilteredIds]
+  )
+  const visibleArchived = useMemo(() => {
+    if (!stageModel) return []
+    return stageModel.archived.filter(
+      (task) => !reconcileIdSet.has(task.id) && (!focusFilteredIds || focusFilteredIds.has(task.id))
+    )
+  }, [stageModel, reconcileIdSet, focusFilteredIds])
 
   const stageColumns = useMemo(() => {
     if (!stageModel) return []
@@ -445,7 +490,7 @@ export function GlobalPortfolioBoard() {
   const hiddenCount = showFailedCancelled
     ? 0
     : stageModel
-      ? stageModel.archived.length
+      ? Math.max(0, stageModel.archived.length - allReconcileTasks.length)
       : scopedTasks.length - visibleTasks.length
 
   const handleOpenProjectBoard = (projectId: string) => {
@@ -485,6 +530,8 @@ export function GlobalPortfolioBoard() {
           projectName={projectName}
           accountName={accountName}
           skuCode={skuCode}
+          stageNote={stageModel?.projections.get(task.id)?.note ?? null}
+          attention={stageModel?.projections.get(task.id)?.attention ?? false}
           collaboration={
             boardCollaboration
               ? collaborationCardLine(
@@ -800,25 +847,46 @@ export function GlobalPortfolioBoard() {
             </div>
           </div>
 
-          <div
-            className={
-              stageModel
-                ? 'grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-4 min-w-0'
-                : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 min-w-0'
-            }
-          >
-            {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
-              <PortfolioColumn
-                key={col.id}
-                title={col.title}
-                dotClass={col.dotClass}
-                emptyText={col.emptyText}
-                hint={col.hint}
-                count={colTasks.length}
-              >
-                {renderCards(colTasks)}
-              </PortfolioColumn>
-            ))}
+          {stageModel && visibleReconcileTasks.length > 0 && (
+            <div
+              data-testid="stage-reconcile-section"
+              className="rounded-2xl border border-danger-fg/40 bg-danger-surface/20 p-3 space-y-2.5"
+            >
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-danger-fg">
+                  停止风险待对账（{visibleReconcileTasks.length}）
+                </span>
+                <span className="text-[11px] text-fg-muted">
+                  已取消但停止结果未核实：禁止重派与转交，点击卡片进入项目任务进行人工核实
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3 min-w-0">
+                {renderCards(visibleReconcileTasks)}
+              </div>
+            </div>
+          )}
+
+          <div className={stageModel ? 'overflow-x-auto pb-1' : undefined}>
+            <div
+              className={
+                stageModel
+                  ? 'grid grid-flow-col auto-cols-[minmax(248px,1fr)] gap-4'
+                  : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 min-w-0'
+              }
+            >
+              {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
+                <PortfolioColumn
+                  key={col.id}
+                  title={col.title}
+                  dotClass={col.dotClass}
+                  emptyText={col.emptyText}
+                  hint={col.hint}
+                  count={colTasks.length}
+                >
+                  {renderCards(colTasks)}
+                </PortfolioColumn>
+              ))}
+            </div>
           </div>
 
           {showFailedCancelled && stageModel && (
@@ -827,9 +895,9 @@ export function GlobalPortfolioBoard() {
                 title={`${TASK_STATUS_META.cancelled.label}（已归档）`}
                 dotClass={TASK_STATUS_META.cancelled.dotClass}
                 emptyText="当前筛选条件下无已归档任务"
-                count={stageModel.archived.length}
+                count={visibleArchived.length}
               >
-                {renderCards(stageModel.archived)}
+                {renderCards(visibleArchived)}
               </PortfolioColumn>
             </div>
           )}

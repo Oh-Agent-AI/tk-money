@@ -183,7 +183,9 @@ export function WorkflowRunPanel({
       </div>
 
       <div className="space-y-0.5">
-        <div className="text-[10px] font-medium text-fg-muted">产物候选（待验收）</div>
+        <div className="text-[10px] font-medium text-fg-muted" data-testid="workflow-candidate-heading">
+          {panel.candidateHeading}
+        </div>
         {panel.candidateLines.length === 0 ? (
           <p className="text-[11px] text-fg-muted leading-relaxed">还没有已落库的候选输出。</p>
         ) : (

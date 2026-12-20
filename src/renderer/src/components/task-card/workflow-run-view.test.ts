@@ -48,6 +48,13 @@ function pausedView(): WorkflowTaskStatusView {
     completedCount: 0,
     failedCount: 0,
     blockedCount: 1,
+    declaredCount: 1,
+    storedCount: 1,
+    coverageOk: true,
+    missingItemIds: [],
+    extraItemIds: [],
+    taskStatus: 'review',
+    candidateStage: 'pending_review',
     candidates: [
       {
         itemId: 'only',
@@ -184,6 +191,8 @@ describe('任务详情工作流面板的视图模型', () => {
       completedCount: 1,
       failedCount: 1,
       blockedCount: 0,
+      declaredCount: 2,
+      storedCount: 2,
       availableActions: [
         { kind: 'retry', runId: 'run-1', itemId: 'only', label: '重试条目 only' }
       ]

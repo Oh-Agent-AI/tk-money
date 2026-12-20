@@ -118,7 +118,12 @@ describe('V1.5-05C AT38 · 普通任务（无 Workflow 运行）无回归', () =
       // 拒绝路径不受影响：退回待开始
       const other = store.createTask({ projectId, title: '普通任务：验收退回', agentRole: 'coordinator' })
       store.transitionTask({ taskId: other.id, toStatus: 'review', actor: 'user' })
-      const back = store.reviewTask({ taskId: other.id, decision: 'reject', feedback: '重做' })
+      const back = store.reviewTask({
+        taskId: other.id,
+        decision: 'reject',
+        feedback: '重做',
+        candidateArtifactId: store.getTask(other.id)!.targetArtifactId
+      })
       expect(back.status).toBe('todo')
     } finally {
       store.close()

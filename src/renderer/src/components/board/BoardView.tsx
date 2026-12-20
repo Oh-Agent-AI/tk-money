@@ -13,9 +13,14 @@ import {
 import { BoardCard } from './BoardCard'
 import { BoardColumnShell } from './BoardColumnShell'
 import { StageFocusBar } from './StageFocusBar'
-import { buildStageBoardModel, type FocusCategory } from './board-stages'
+import {
+  buildStageBoardModel,
+  selectStageReconcileTasks,
+  type FocusCategory
+} from './board-stages'
 import { collaborationCardLine } from './board-collaboration'
 import { useCollaborationSummaries } from './useCollaborationSummaries'
+import { useTaskStopSummaries } from './useTaskStopSummaries'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -52,11 +57,16 @@ export function BoardView() {
 
   // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
+  // FIX-05：六阶段开启时批量取宿主未解决停止摘要（一次 IPC 返回整批，不逐卡请求）
+  const taskStopSummaryByTaskId = useTaskStopSummaries(boardStages, scopedTasks)
 
   // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
   const stageModel = useMemo(
-    () => (boardStages ? buildStageBoardModel(scopedTasks, assets) : null),
-    [boardStages, scopedTasks, assets]
+    () =>
+      boardStages
+        ? buildStageBoardModel(scopedTasks, assets, taskRunsByTaskId, taskStopSummaryByTaskId)
+        : null,
+    [boardStages, scopedTasks, assets, taskRunsByTaskId, taskStopSummaryByTaskId]
   )
 
   const focusFilteredIds = useMemo(() => {
@@ -67,6 +77,25 @@ export function BoardView() {
         .map(([taskId]) => taskId)
     )
   }, [stageModel, focusFilter])
+
+  const allReconcileTasks = useMemo(
+    () => (stageModel ? selectStageReconcileTasks(stageModel) : []),
+    [stageModel]
+  )
+  const reconcileIdSet = useMemo(
+    () => new Set(allReconcileTasks.map((task) => task.id)),
+    [allReconcileTasks]
+  )
+  const visibleReconcileTasks = useMemo(
+    () => (focusFilteredIds ? allReconcileTasks.filter((task) => focusFilteredIds.has(task.id)) : allReconcileTasks),
+    [allReconcileTasks, focusFilteredIds]
+  )
+  const visibleArchived = useMemo(() => {
+    if (!stageModel) return []
+    return stageModel.archived.filter(
+      (task) => !reconcileIdSet.has(task.id) && (!focusFilteredIds || focusFilteredIds.has(task.id))
+    )
+  }, [stageModel, reconcileIdSet, focusFilteredIds])
 
   const stageColumns = useMemo(() => {
     if (!stageModel) return []
@@ -137,7 +166,7 @@ export function BoardView() {
   const hiddenCount = showFailedCancelled
     ? 0
     : stageModel
-      ? stageModel.archived.length
+      ? Math.max(0, stageModel.archived.length - allReconcileTasks.length)
       : scopedTasks.length - visibleTasks.length
   const summary = (stageModel ? stageColumns : columns)
     .map(({ col, tasks: colTasks }) => `${col.title} ${colTasks.length}`)
@@ -251,26 +280,47 @@ export function BoardView() {
           </div>
         ) : (
           <div className="flex flex-col gap-5 min-h-full">
-            <div
-              className={
-                stageModel
-                  ? 'grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-4'
-                  : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4'
-              }
-            >
-              {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
-                <BoardColumnShell
-                  key={col.id}
-                  title={col.title}
-                  dotClass={col.dotClass}
-                  headerAccent={col.headerAccent}
-                  emptyText={col.emptyText}
-                  hint={col.hint}
-                  tasks={colTasks}
-                >
-                  {renderCards(colTasks)}
-                </BoardColumnShell>
-              ))}
+            {stageModel && visibleReconcileTasks.length > 0 && (
+              <section
+                data-testid="stage-reconcile-section"
+                className="rounded-2xl border border-danger-fg/40 bg-danger-surface/20 p-3 space-y-2.5"
+              >
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-danger-fg">
+                    停止风险待对账（{visibleReconcileTasks.length}）
+                  </span>
+                  <span className="text-[11px] text-fg-muted">
+                    已取消但停止结果未核实：禁止重派与转交，点击卡片进行人工核实；同一任务只计一次关注
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-3">
+                  {renderCards(visibleReconcileTasks)}
+                </div>
+              </section>
+            )}
+
+            <div className={stageModel ? 'overflow-x-auto pb-1' : undefined}>
+              <div
+                className={
+                  stageModel
+                    ? 'grid grid-flow-col auto-cols-[minmax(248px,1fr)] gap-4'
+                    : 'grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4'
+                }
+              >
+                {(stageModel ? stageColumns : columns).map(({ col, tasks: colTasks }) => (
+                  <BoardColumnShell
+                    key={col.id}
+                    title={col.title}
+                    dotClass={col.dotClass}
+                    headerAccent={col.headerAccent}
+                    emptyText={col.emptyText}
+                    hint={col.hint}
+                    tasks={colTasks}
+                  >
+                    {renderCards(colTasks)}
+                  </BoardColumnShell>
+                ))}
+              </div>
             </div>
 
             {showFailedCancelled && stageModel && (
@@ -280,9 +330,9 @@ export function BoardView() {
                   dotClass={TASK_STATUS_META.cancelled.dotClass}
                   headerAccent="border-border"
                   emptyText="当前筛选条件下无已归档任务"
-                  tasks={stageModel.archived}
+                  tasks={visibleArchived}
                 >
-                  {renderCards(stageModel.archived)}
+                  {renderCards(visibleArchived)}
                 </BoardColumnShell>
               </div>
             )}

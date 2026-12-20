@@ -1,4 +1,4 @@
-import { listApprovals, invalidateApproval } from './approvals'
+import { invalidateMatchingWorkflowDecisionApprovals } from '../bot/workflow-decision-approval'
 import { existsSync, statSync } from 'node:fs'
 import type { Asset, ReviewTaskInput, Task, TaskStatus, TransitionTaskInput } from '../../shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX } from '../../shared/contracts'
@@ -16,6 +16,7 @@ import {
 } from '../acceptance/content-acceptance'
 import { checkAssetReadability, isPathReadable, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
+import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
@@ -526,19 +527,9 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
  * 返工后旧报告与旧版本只存历史，不再阻断新候选。
  */
 function currentCandidateAssets(store: AdeStore, task: Task): Asset[] {
-  const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
-  const taskOwned = linked.filter((asset) => asset.taskId === task.id)
-  const target = task.targetArtifactId
-    ? taskOwned.find((asset) => asset.id === task.targetArtifactId)
-    : null
-  if (!target) return taskOwned
-  if (!target.runId) return [target]
-  const run = store.getAgentRun(target.runId)
-  if (run && run.taskId === task.id) {
-    const runAssets = taskOwned.filter((asset) => run.artifactIds.includes(asset.id))
-    if (runAssets.length > 0) return runAssets
-  }
-  return [target]
+  return selectCurrentCandidateAssets(task, getLinkedAssetsRaw(store, task.id, task.targetArtifactId), (runId) =>
+    store.getAgentRun(runId)
+  )
 }
 
 /**
@@ -593,17 +584,35 @@ function describeCandidate(store: AdeStore, artifactId: string | null): string {
 }
 
 /**
- * V1.5-02 AT43：审批绑定候选版本。验收请求带上审批人所审阅的候选时，它必须仍是任务
- * 当前绑定的候选：返工换了候选，旧审批不能签收新产物——即使新候选已通过检查，
- * 也要由人看过当前版本后重新验收。不带候选的请求不做这项核对。
+ * V1.5-02 AT43 + 审查 FIX-01：验收通过与退回都绑定候选版本。
+ * - 两者只要带了 candidateArtifactId，就必须仍是任务当前绑定的候选：返工换了候选，
+ *   旧窗口的决定不能作用于新产物——即使新候选已通过检查，也要由人看过当前版本后再决定；
+ * - 退回在任务已有绑定候选（targetArtifactId 非空）时还必须显式携带非空 candidateArtifactId，
+ *   避免漏传版本的旧调用绕过绑定；历史无候选任务（targetArtifactId 为 null）允许省略或传 null；
+ * - 调用方带了 candidateVersionNo 时，还要与资产当前登记的 versionNo 一致。
  */
-function candidateBindingRejectionReason(
+function reviewCandidateBindingRejectionReason(
   store: AdeStore,
-  approved: string | null,
-  current: string | null
+  input: Pick<ReviewTaskInput, 'decision' | 'candidateArtifactId' | 'candidateVersionNo'>,
+  existing: Task
 ): string | null {
-  if (approved === current) return null
-  return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 ${describeCandidate(store, approved)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能签收返工后的新产物，请刷新后查看当前版本再验收`
+  const current = existing.targetArtifactId
+  if (input.decision === 'reject' && current && (input.candidateArtifactId === undefined || input.candidateArtifactId === null)) {
+    return `${REVIEW_CANDIDATE_CHANGED_PREFIX}退回未携带所审阅的候选版本，当前候选是 ${describeCandidate(store, current)}；请刷新确认当前版本后重新提交退回`
+  }
+  if (input.candidateArtifactId !== undefined && input.candidateArtifactId !== current) {
+    if (input.decision === 'reject') {
+      return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次退回针对的是 ${describeCandidate(store, input.candidateArtifactId)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能退回返工后的新产物，请刷新后查看当前版本再退回`
+    }
+    return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 ${describeCandidate(store, input.candidateArtifactId)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能签收返工后的新产物，请刷新后查看当前版本再验收`
+  }
+  if (input.candidateVersionNo !== undefined && input.candidateArtifactId != null) {
+    const asset = store.getAsset(input.candidateArtifactId)
+    if (asset && asset.versionNo !== input.candidateVersionNo) {
+      return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 v${input.candidateVersionNo}，候选 ${describeCandidate(store, current)} 当前登记为 v${asset.versionNo}；请刷新后按当前版本重新${input.decision === 'reject' ? '退回' : '验收'}`
+    }
+  }
+  return null
 }
 
 function rejectTransition(
@@ -977,18 +986,13 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         )
         .run(now, existing.id)
 
-      for (const approval of listApprovals(store, existing.projectId)) {
-        if (approval.taskId !== existing.id || approval.kind !== 'workflow_decision' || approval.status !== 'pending') continue
-        const reason = '任务已取消，工作流审批自动失效'
-        if (invalidateApproval(store, approval.id, reason)) {
-          store.recordActivity({
-            projectId: existing.projectId, taskId: existing.id, actor: 'system',
-            action: 'workflow.decision_approval_invalidated',
-            eventType: 'workflow_decision_approval_invalidated', decision: 'blocked',
-            reason, metadata: { approvalId: approval.id }
-          })
-        }
-      }
+      // FIX-06：与停靠点变化共用同一套失效与审计函数；选择范围仍是本任务名下的待裁决卡（actor 保持 system）
+      invalidateMatchingWorkflowDecisionApprovals(store, {
+        projectId: existing.projectId,
+        reason: '任务已取消，工作流审批自动失效',
+        actor: 'system',
+        shouldInvalidate: (approval) => approval.taskId === existing.id
+      })
 
       // 05D D2：任务取消传导到它名下还没结束的工作流运行——先把取消意图落库（含暂停与旧修订），
       // 再让本进程里推进它们的协调器立刻停止。历史终态不动。
@@ -1080,15 +1084,30 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
   const now = nowIso()
 
+  const rejectFeedback = input.feedback?.trim() ?? ''
+  if (input.decision === 'reject' && !rejectFeedback) {
+    throw new Error('验收退回必须填写具体退回理由 (feedback)')
+  }
+
+  const candidateBindingReason = reviewCandidateBindingRejectionReason(store, input, existing)
+  if (candidateBindingReason) {
+    blockReview(store, existing, actor, candidateBindingReason, {
+      decision: input.decision,
+      requestedCandidateArtifactId: input.candidateArtifactId ?? null,
+      ...(input.decision === 'reject'
+        ? { rejectedCandidateArtifactId: input.candidateArtifactId ?? null }
+        : { approvedCandidateArtifactId: input.candidateArtifactId ?? null }),
+      requestedCandidateVersionNo: input.candidateVersionNo ?? null,
+      currentCandidateArtifactId: existing.targetArtifactId
+    })
+  }
+
   if (input.decision === 'reject') {
-    const feedback = input.feedback?.trim() ?? ''
-    if (!feedback) {
-      throw new Error('验收退回必须填写具体退回理由 (feedback)')
-    }
+    const feedback = rejectFeedback
 
     return withTransaction(store, () => {
-      // Back to todo, not a phantom `running` state. The caller starts a real retry.
-      store.db
+      // Back to todo, not a phantom `running` state. The caller decides whether a retry actually started.
+      const rejected = store.db
         .prepare(
           `UPDATE tasks
            SET status = 'todo',
@@ -1096,9 +1115,14 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
                blocked_reason = NULL,
                completed_at = NULL,
                updated_at = ?
-           WHERE id = ?`
+           WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
         )
-        .run(feedback, now, existing.id)
+        .run(feedback, now, existing.id, input.candidateArtifactId ?? null)
+      if (Number(rejected.changes) !== 1) {
+        throw new Error(
+          `${REVIEW_CANDIDATE_CHANGED_PREFIX}退回提交时任务状态或候选已变化，本次退回未生效，请刷新后重试`
+        )
+      }
 
       const updated = store.getTask(existing.id)!
       // V1.5-02：退回时记录被退回的候选版本，旧报告只存历史；返工后的新候选须重新走检查与验收
@@ -1148,21 +1172,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   }
 
   let acceptedAssets: Asset[] = []
-  // V1.5-02 AT43：审批绑定候选版本。渲染层的验收请求带上审批人所看的候选（卡片上的
-  // targetArtifactId）；返工换了候选，旧审批不能签收新产物，即使新候选已通过检查。
-  if (input.candidateArtifactId !== undefined) {
-    const bindingReason = candidateBindingRejectionReason(
-      store,
-      input.candidateArtifactId,
-      existing.targetArtifactId
-    )
-    if (bindingReason) {
-      blockReview(store, existing, actor, bindingReason, {
-        approvedCandidateArtifactId: input.candidateArtifactId,
-        currentCandidateArtifactId: existing.targetArtifactId
-      })
-    }
-  }
+  // V1.5-02 AT43 + 审查 FIX-01：候选版本绑定（含退回必须显式携带版本）已在上方写库前统一核对并留审计。
   // V1.5-02 AT43：人工签收只放行通过检查的当前候选（任何任务类型），
   // 必须先返工出通过检查的新版本。
   const approveCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
@@ -1211,17 +1221,32 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         .run(asset.id)
     }
 
-    store.db
+    const approvedUpdate = store.db
       .prepare(
-        `UPDATE tasks
-         SET status = 'done',
-             review_feedback = ?,
-             blocked_reason = NULL,
-             completed_at = ?,
-             updated_at = ?
-         WHERE id = ?`
+        input.candidateArtifactId !== undefined
+          ? `UPDATE tasks
+             SET status = 'done',
+                 review_feedback = ?,
+                 blocked_reason = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
+          : `UPDATE tasks
+             SET status = 'done',
+                 review_feedback = ?,
+                 blocked_reason = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'review'`
       )
-      .run(feedback, now, now, existing.id)
+    const approvedChanges = input.candidateArtifactId !== undefined
+      ? approvedUpdate.run(feedback, now, now, existing.id, input.candidateArtifactId).changes
+      : approvedUpdate.run(feedback, now, now, existing.id).changes
+    if (Number(approvedChanges) !== 1) {
+      throw new Error(
+        `${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态或候选已变化，本次验收未生效，请刷新后重试`
+      )
+    }
 
     const updated = store.getTask(existing.id)!
     store.recordActivity({

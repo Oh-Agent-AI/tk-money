@@ -166,8 +166,47 @@ export function workflowDecisionConfirmationView(
   itemId: string,
   pending: PendingReview
 ): WorkflowDecisionConfirmationView {
-  const approval = workflowDecisionApprovalOfDock(store, projectId, runId, itemId, pending)
-  return approval ? { approvalId: approval.id, approvalStatus: approval.status } : { approvalId: null, approvalStatus: null }
+  return workflowDecisionConfirmationOf(
+    workflowDecisionApprovalOfDock(store, projectId, runId, itemId, pending)
+  )
+}
+
+export function workflowDecisionConfirmationOf(
+  approval: Approval | null | undefined
+): WorkflowDecisionConfirmationView {
+  return approval
+    ? { approvalId: approval.id, approvalStatus: approval.status }
+    : { approvalId: null, approvalStatus: null }
+}
+
+function dockApprovalKey(runId: string, itemId: string, interruptId: string): string {
+  return `${runId}\n${itemId}\n${interruptId}`
+}
+
+/**
+ * 审查 FIX-06：一次审批快照按停靠点建索引，返回按 (runId, itemId, interruptId) 的 O(1) 只读查询。
+ * 首次真正查询停靠时才读取/索引一次项目审批（没有待审条目时零审批读取）；
+ * 同一停靠有多张卡时取快照中第一张，与 listApprovals(...).find(...) 的顺序语义一致。
+ */
+export function createWorkflowDecisionConfirmationLookup(
+  store: AdeStore,
+  projectId: string,
+  approvalsSnapshot?: readonly Approval[]
+): (runId: string, itemId: string, pending: Pick<PendingReview, 'interruptId'>) => WorkflowDecisionConfirmationView {
+  let index: ReadonlyMap<string, Approval> | null = null
+  return (runId, itemId, pending) => {
+    if (!index) {
+      const map = new Map<string, Approval>()
+      for (const approval of approvalsSnapshot ?? listApprovals(store, projectId)) {
+        const payload = parseWorkflowDecisionApproval(approval)
+        if (!payload) continue
+        const key = dockApprovalKey(payload.runId, payload.itemId, payload.interruptId)
+        if (!map.has(key)) map.set(key, approval)
+      }
+      index = map
+    }
+    return workflowDecisionConfirmationOf(index.get(dockApprovalKey(runId, itemId, pending.interruptId)))
+  }
 }
 
 export type WorkflowDecisionConfirmation =
@@ -264,33 +303,39 @@ export function recordWorkflowDecisionRelay(
  * 让这次运行上不再等人的确认卡失效：运行已经结束（liveDocks 为 null，一律失效），或者卡绑定的停靠点
  * 已经不是当前这一次。只动还在等人的卡；人已经裁决过的卡是记录，不改写。返回失效的张数。
  */
-export function invalidateWorkflowDecisionApprovals(
+/**
+ * 审查 FIX-06：取消任务与停靠点变化共用同一套「作废待裁决工作流审批 + 统一审计」实现。
+ * 两者的选择范围（按 taskId 还是按 runId+停靠点存活集合）由调用方通过 shouldInvalidate 传入保留；
+ * 只动还在等人的卡，已裁决记录不改写；审计统一带运行、条目、步骤、候选摘要与审批 ID。
+ */
+export function invalidateMatchingWorkflowDecisionApprovals(
   store: AdeStore,
-  projectId: string,
-  runId: string,
-  liveDocks: ReadonlyArray<{ readonly itemId: string; readonly pending: PendingReview }> | null,
-  reason: string
+  input: {
+    readonly projectId: string
+    readonly reason: string
+    readonly actor: string
+    readonly shouldInvalidate: (approval: Approval, payload: WorkflowDecisionApprovalPayload) => boolean
+    readonly approvals?: readonly Approval[]
+  }
 ): number {
   let count = 0
-  for (const approval of listApprovals(store, projectId)) {
+  for (const approval of input.approvals ?? listApprovals(store, input.projectId)) {
+    if (approval.status !== 'pending') continue
     const payload = parseWorkflowDecisionApproval(approval)
-    if (!payload || payload.runId !== runId || approval.status !== 'pending') continue
-    const stillWaiting = liveDocks?.some(
-      (dock) => dock.itemId === payload.itemId && dock.pending.interruptId === payload.interruptId
-    )
-    if (stillWaiting) continue
-    if (!invalidateApproval(store, approval.id, reason)) continue
+    if (!payload || approval.projectId !== input.projectId) continue
+    if (!input.shouldInvalidate(approval, payload)) continue
+    if (!invalidateApproval(store, approval.id, input.reason)) continue
     store.recordActivity({
-      projectId,
+      projectId: input.projectId,
       taskId: approval.taskId,
-      actor: 'bot',
+      actor: input.actor,
       action: 'workflow.decision_approval_invalidated',
       eventType: 'workflow_decision_approval_invalidated',
       decision: 'blocked',
-      reason,
+      reason: input.reason,
       metadata: {
         approvalId: approval.id,
-        runId,
+        runId: payload.runId,
         itemId: payload.itemId,
         stepId: payload.stepId,
         candidateDigest: payload.candidateDigest
@@ -299,6 +344,27 @@ export function invalidateWorkflowDecisionApprovals(
     count += 1
   }
   return count
+}
+
+export function invalidateWorkflowDecisionApprovals(
+  store: AdeStore,
+  projectId: string,
+  runId: string,
+  liveDocks: ReadonlyArray<{ readonly itemId: string; readonly pending: PendingReview }> | null,
+  reason: string
+): number {
+  return invalidateMatchingWorkflowDecisionApprovals(store, {
+    projectId,
+    reason,
+    actor: 'bot',
+    shouldInvalidate: (_approval, payload) => {
+      if (payload.runId !== runId) return false
+      const stillWaiting = liveDocks?.some(
+        (dock) => dock.itemId === payload.itemId && dock.pending.interruptId === payload.interruptId
+      )
+      return !stillWaiting
+    }
+  })
 }
 
 export interface ApprovalResolveDeps {

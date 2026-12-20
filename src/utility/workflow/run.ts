@@ -737,6 +737,8 @@ export class WorkflowRunCoordinator {
 
   private statusOfMemoryRun(run: RunRecord): RunStatus {
     this.syncCancelIntent(run)
+    // 审查 FIX-06：一次 status() 只扫一遍意图与回执账并按条目分组，避免 N 个条目各扫一遍整批账本（O(N*M)）。
+    const unresolvedByItem = this.unresolvedCallsByItem(run)
     const items = run.items.map(({ itemId }) => {
       const item = run.itemStates.get(itemId)
       if (!item) throw new Error(`运行 ${run.runId} 缺少条目状态：${itemId}`)
@@ -750,7 +752,7 @@ export class WorkflowRunCoordinator {
         error: item.error,
         receiptRefs: item.receiptRefs,
         artifactRefs: item.artifactRefs,
-        unresolvedCalls: this.unresolvedCalls(run, itemId),
+        unresolvedCalls: unresolvedByItem.get(itemId) ?? [],
         drives: item.drives
       }
     })
@@ -952,6 +954,18 @@ export class WorkflowRunCoordinator {
   }
 
   /** 结果未明的调用：本运行（可限定到某个条目）里只有意图没有回执的 operationKey。 */
+  private unresolvedCallsByItem(run: RunRecord): Map<string, string[]> {
+    const byItem = new Map<string, string[]>()
+    for (const intent of this.receiptStore.listIntents()) {
+      if (intent.runId !== run.runId) continue
+      if (this.receiptStore.lookup(intent.operationKey).status !== 'intent_only') continue
+      const list = byItem.get(intent.itemId)
+      if (list) list.push(intent.operationKey)
+      else byItem.set(intent.itemId, [intent.operationKey])
+    }
+    return byItem
+  }
+
   private unresolvedCalls(run: RunRecord, itemId?: string): string[] {
     return this.receiptStore
       .listIntents()

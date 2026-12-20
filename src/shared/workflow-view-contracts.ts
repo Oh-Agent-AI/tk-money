@@ -11,6 +11,8 @@
  * 的记录）上做出；界面的决定按钮是去裁决那张卡，不给宿主传动作或候选摘要。
  */
 
+import type { TaskStatus } from './contracts'
+
 /** 批次状态词汇与协调器 / 库投影一致（05 规格 §7.1），宿主侧不另造一套。 */
 export type WorkflowTaskBatchStatus =
   | 'running'
@@ -22,7 +24,12 @@ export type WorkflowTaskBatchStatus =
   | 'failed'
   | 'cancelled'
 
-/** 条目状态词汇与条目投影一致。 */
+/**
+ * 条目状态词汇与条目投影一致。
+ * 审查 FIX-04：额外增加视图专用的 'missing'（仅出现在任务详情只读视图里）——
+ * 表示该条目在冻结清单中声明了、但库中缺少条目行；它与 completed / failed 都明确区分，
+ * 保证视图分母始终等于冻结清单条目数，缺失行不会被悄悄漏掉。
+ */
 export type WorkflowTaskItemState =
   | 'running'
   | 'waiting_review'
@@ -30,6 +37,7 @@ export type WorkflowTaskItemState =
   | 'completed'
   | 'failed'
   | 'cancelled'
+  | 'missing'
 
 export interface WorkflowTaskItemView {
   readonly itemId: string
@@ -97,11 +105,25 @@ export interface WorkflowTaskStatusView {
   readonly cancelled: boolean
   /** memory = 本进程正在推进（实时）；stored = 库里的投影（未决调用与推进次数未知）。 */
   readonly source: 'memory' | 'stored'
-  /** 分母 = 本清单的长度（冻结清单条目数）。 */
+  /** 冻结清单的每个条目一项（长度 === declaredCount）；库中缺行的条目 state 为 'missing'。 */
   readonly items: readonly WorkflowTaskItemView[]
+  /** 分母 = 冻结清单声明的条目数（run.items.length），不是可见落库行数。 */
+  readonly declaredCount: number
+  /** 库中实际落库的条目行数。 */
+  readonly storedCount: number
+  /** 冻结清单与库中条目的数量与标识集合完全一致（无缺失、无清单外 ID、无重复行）。 */
+  readonly coverageOk: boolean
+  /** 冻结清单里有、库里没有记录的条目 ID。 */
+  readonly missingItemIds: readonly string[]
+  /** 库里有但不在冻结清单里的条目 ID，或重复出现的条目 ID。 */
+  readonly extraItemIds: readonly string[]
+  /** 任务当前生命周期状态（与任务行一致）。 */
+  readonly taskStatus: TaskStatus
+  /** 产物候选区的验收阶段：决定标题是待验收、已签收、已退回还是尚未进入验收。 */
+  readonly candidateStage: 'pending_review' | 'accepted' | 'returned' | 'not_in_review'
   readonly completedCount: number
   readonly failedCount: number
-  /** 阻塞项 = 停在审批与缺必需产物的条目数。 */
+  /** 阻塞项 = 停在审批与缺必需产物的条目数（不含 missing，缺失项由 missingItemIds 单独列出）。 */
   readonly blockedCount: number
   readonly candidates: readonly WorkflowTaskCandidateView[]
   readonly availableActions: readonly WorkflowTaskActionView[]
