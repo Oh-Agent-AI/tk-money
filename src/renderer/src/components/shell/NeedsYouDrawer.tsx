@@ -16,6 +16,7 @@ import {
   formatNeedsYouTime,
   groupNeedsYouItems,
   reviewActionFeedbackOf,
+  shouldParseReviewActionFeedback,
   type NeedsYouAction,
   type NeedsYouItem
 } from '@renderer/lib/needs-you-items'
@@ -432,7 +433,7 @@ export function NeedsYouDrawer() {
     void Promise.resolve()
       .then(() => action.act(payload))
       .then((result) => {
-        if (entry.item.kind === 'review') {
+        if (entry.item.kind === 'review' && shouldParseReviewActionFeedback(result)) {
           const feedback = reviewActionFeedbackOf(result, useAdeStore.getState().error)
           setNotice({ tone: feedback.tone, text: feedback.text })
           if (!feedback.applied) return

@@ -6,8 +6,11 @@
 import { describe, expect, it } from 'vitest'
 import type { WorkflowTaskStatusView } from '@shared/workflow-view-contracts'
 import {
+  WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS,
+  WORKFLOW_STATUS_POLL_MS,
   shouldPollWorkflowStatus,
-  workflowRunPanelViewOf
+  workflowRunPanelViewOf,
+  workflowStatusPollIntervalMs
 } from './workflow-run-view'
 
 function baseView(overrides: Partial<WorkflowTaskStatusView>): WorkflowTaskStatusView {
@@ -58,8 +61,9 @@ describe('审查 FIX-04：workflowRunPanelViewOf 批次分母与候选标题', (
     expect(panel.summaryLine).toContain('缺少 1 项：item-b')
     expect(panel.itemLines[1]).toContain('item-b：记录缺失')
     expect(panel.receiptLines[1]).toContain('条目记录缺失')
-    // 覆盖未补齐前即使落库状态像终态也继续轻量轮询，避免停在错误快照
+    // 覆盖未补齐前保留异常展示与手动刷新，并只按低频间隔复查
     expect(shouldPollWorkflowStatus(view)).toBe(true)
+    expect(workflowStatusPollIntervalMs(view)).toBe(WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS)
   })
 
   it('同数量替换 ID 时把清单外/重复 ID 一并列出，不计入完成，也不报全部完成', () => {
@@ -109,5 +113,32 @@ describe('审查 FIX-04：workflowRunPanelViewOf 批次分母与候选标题', (
     expect(
       workflowRunPanelViewOf({ ...full, candidateStage: 'accepted', taskStatus: 'done' }).candidateHeading
     ).toContain('已签收')
+  })
+})
+
+
+describe('AT-R04：冻结清单永久缺行时的异常轮询策略', () => {
+  it('运行中维持正常轮询；终态覆盖异常降为低频；覆盖完整的终态停止轮询', () => {
+    const missingTerminal = baseView({ batchStatus: 'succeeded', coverageOk: false })
+    expect(workflowStatusPollIntervalMs({ ...missingTerminal, batchStatus: 'running' })).toBe(WORKFLOW_STATUS_POLL_MS)
+    expect(workflowStatusPollIntervalMs(missingTerminal)).toBe(WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS)
+    expect(WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS).toBeGreaterThan(WORKFLOW_STATUS_POLL_MS)
+    expect(workflowRunPanelViewOf(missingTerminal).summaryLine).toContain('覆盖不完整，不可整批签收')
+
+    const completeTerminal = baseView({
+      batchStatus: 'succeeded',
+      coverageOk: true,
+      missingItemIds: [],
+      storedCount: 2,
+      completedCount: 2,
+      items: [
+        { itemId: 'item-a', state: 'completed', unresolvedCalls: null, drives: null, pendingDecision: null, error: null },
+        { itemId: 'item-b', state: 'completed', unresolvedCalls: null, drives: null, pendingDecision: null, error: null }
+      ]
+    })
+    expect(workflowStatusPollIntervalMs(completeTerminal)).toBeNull()
+    expect(shouldPollWorkflowStatus(completeTerminal)).toBe(false)
+    expect(workflowStatusPollIntervalMs(null)).toBeNull()
+    expect(workflowStatusPollIntervalMs(undefined)).toBeNull()
   })
 })

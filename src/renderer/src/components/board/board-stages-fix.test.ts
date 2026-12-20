@@ -2,7 +2,14 @@
  * 审查 FIX-02 / FIX-05 回归：六阶段与真实验收/检查状态一致、停止风险与关注区去重及取消风险可见。
  */
 import { describe, expect, it } from 'vitest'
-import type { AgentRun, Asset, Task, TaskStatus, TaskStopSummaryView } from '@shared/contracts'
+import type {
+  AgentRun,
+  Asset,
+  Task,
+  TaskCandidateCheckSummaryView,
+  TaskStatus,
+  TaskStopSummaryView
+} from '@shared/contracts'
 import { taskCollaborationOwner } from '@shared/task-collaboration-view-contracts'
 import {
   buildStageBoardModel,
@@ -327,5 +334,49 @@ describe('审查 FIX-05：停止风险、归档风险可见与关注去重（AT4
     expect(p.note).toContain('停止')
     expect(p.dangerActionsBlocked).toBe(true)
     expect(p.stopUnverified).toBe(true)
+  })
+})
+
+
+describe('第三轮审查：多输出候选不依赖 Run 缓存', () => {
+  function multiOutputFixture() {
+    const task = makeTask({ status: 'review', targetArtifactId: 'candidate-a' })
+    const assetA = makeAsset({
+      id: 'candidate-a', taskId: task.id, runId: 'run-shared', verificationStatus: 'verified'
+    })
+    const assetB = makeAsset({
+      id: 'candidate-b', taskId: task.id, runId: 'run-shared', verificationStatus: 'unplayable'
+    })
+    return { task, assets: [assetA, assetB] }
+  }
+
+  it('Run 缓存未加载时回退到同 Run 资产，A 通过而 B 失败仍显示待检查', () => {
+    const { task, assets } = multiOutputFixture()
+    const projection = buildStageBoardModel([task], assets).projections.get(task.id)!
+    expect(projection.stage).toBe('checking')
+    expect(projection.blocked).toBe(true)
+    expect(projection.note).toContain('检查未通过')
+  })
+
+  it('宿主摘要提供时优先于本地候选回退；打开详情加载 Run 前后阶段不变', () => {
+    const { task, assets } = multiOutputFixture()
+    const summary: TaskCandidateCheckSummaryView = {
+      taskId: task.id,
+      projectId: task.projectId,
+      candidateArtifactIds: ['candidate-a', 'candidate-b'],
+      pending: false,
+      failed: true,
+      verified: false
+    }
+    const withoutRuns = buildStageBoardModel([task], assets, undefined, undefined, { [task.id]: summary })
+    const withRuns = buildStageBoardModel(
+      [task],
+      assets,
+      { [task.id]: [makeRun({ id: 'run-shared', taskId: task.id, artifactIds: ['candidate-a', 'candidate-b'] })] },
+      undefined,
+      { [task.id]: summary }
+    )
+    expect(withoutRuns.projections.get(task.id)).toEqual(withRuns.projections.get(task.id))
+    expect(withoutRuns.projections.get(task.id)?.stage).toBe('checking')
   })
 })

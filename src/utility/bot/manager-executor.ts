@@ -323,7 +323,8 @@ function performManagerAction(
         taskId: task.id,
         decision,
         feedback: action.payload.feedback,
-        actor: 'manager'
+        actor: 'manager',
+        candidateArtifactId: task.targetArtifactId
       })
       return decision === 'approve'
         ? applied(`已验收任务「${task.title}」`)

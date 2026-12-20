@@ -150,17 +150,21 @@ const TERMINAL_BATCH_STATUSES: ReadonlySet<WorkflowTaskStatusView['batchStatus']
   'cancelled'
 ])
 
-/** 还没有视图就不轮询；批次没到终态（推进中、停在审批、取消中、待处理）才跟着后台变化刷新。 */
-export function shouldPollWorkflowStatus(view: WorkflowTaskStatusView | null | undefined): boolean {
-  return (
-    view !== null &&
-    view !== undefined &&
-    (!TERMINAL_BATCH_STATUSES.has(view.batchStatus) || !view.coverageOk)
-  )
-}
-
 /** 面板轮询的间隔：轻量只读查询，比任务详情的运行列表轮询慢。 */
 export const WORKFLOW_STATUS_POLL_MS = 3000
+
+/** 终态但冻结清单覆盖异常时只低频复查；手动刷新不受这个间隔限制。 */
+export const WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS = 30_000
+
+export function workflowStatusPollIntervalMs(view: WorkflowTaskStatusView | null | undefined): number | null {
+  if (view === null || view === undefined) return null
+  if (!TERMINAL_BATCH_STATUSES.has(view.batchStatus)) return WORKFLOW_STATUS_POLL_MS
+  return view.coverageOk ? null : WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS
+}
+
+export function shouldPollWorkflowStatus(view: WorkflowTaskStatusView | null | undefined): boolean {
+  return workflowStatusPollIntervalMs(view) !== null
+}
 
 /** 连着来的会话状态推送合并成一次重拉。 */
 export const WORKFLOW_STATUS_EVENT_DEBOUNCE_MS = 300

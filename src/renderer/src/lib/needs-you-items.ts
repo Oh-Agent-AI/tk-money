@@ -282,6 +282,10 @@ function failedTaskToItem(
   }
 }
 
+export function shouldParseReviewActionFeedback(result: unknown): boolean {
+  return result !== undefined
+}
+
 /**
  * 审查 FIX-01 / FIX-03：关注区执行验收/退回后的反馈判定。
  * applied = 宿主已受理该验收决定（可清掉输入框草稿）；applied = false 表示宿主拒绝了本次决定

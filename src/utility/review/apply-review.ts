@@ -118,6 +118,7 @@ export async function applyReviewDecision(
   }
 
   const priorRunIds = new Set(deps.store.listAgentRuns(reviewed.id).map((run) => run.id))
+  let returnedRunId: string | null = null
   try {
     const result = await runTaskExecutor({
       store: deps.store,
@@ -129,11 +130,16 @@ export async function applyReviewDecision(
       ...(deps.agentSessions ? { agentSessions: deps.agentSessions } : {})
     })
 
-    const leaked = deps.store.listAgentRuns(reviewed.id).find((run) => run.status === 'running')
-    if (leaked) {
-      deps.store.updateAgentRun(leaked.id, {
+    returnedRunId = result.run.id
+    if (priorRunIds.has(result.run.id)) {
+      throw new Error(`返工执行器返回了返工前已存在的 Run（${result.run.id}），不能作为本次返工回执`)
+    }
+
+    const returnedRun = deps.store.getAgentRun(result.run.id) ?? result.run
+    if (returnedRun.status === 'running') {
+      deps.store.updateAgentRun(returnedRun.id, {
         status: 'failed',
-        errorMessage: leaked.errorMessage ?? '验收退回后的重试没有正常结束',
+        errorMessage: returnedRun.errorMessage ?? '验收退回后的重试没有正常结束',
         finishedAt: new Date().toISOString()
       })
     }
@@ -163,7 +169,12 @@ export async function applyReviewDecision(
     )
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err)
-    const createdRun = deps.store.listAgentRuns(reviewed.id).find((run) => !priorRunIds.has(run.id)) ?? null
+    const newRuns = deps.store.listAgentRuns(reviewed.id).filter((run) => !priorRunIds.has(run.id))
+    const createdRun = returnedRunId
+      ? newRuns.find((run) => run.id === returnedRunId) ?? null
+      : newRuns.length === 1
+        ? newRuns[0]!
+        : null
     const latestTask = deps.store.getTask(reviewed.id) ?? reviewed
     deps.store.recordActivity({
       projectId: latestTask.projectId,

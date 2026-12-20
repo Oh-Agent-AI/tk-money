@@ -245,7 +245,6 @@ export function QuickActions({
       if (!res || storeErr) {
         onFeedback({ tone: 'error', text: storeErr || '解除停止阻断失败，请重试' })
       } else {
-        void loadTaskStopSummaries([task.id])
         onFeedback({
           tone: 'success',
           text: '已记录核实结果并解除停止阻断；任务仍在待处理，可按需重新执行'

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ReviewTaskResult } from '@shared/contracts'
-import { reviewActionFeedbackOf } from '../needs-you-items'
+import { reviewActionFeedbackOf, shouldParseReviewActionFeedback } from '../needs-you-items'
 
 function resultOf(rework: ReviewTaskResult['receipt']['rework'], message: string, decision: 'approve' | 'reject' = 'reject'): ReviewTaskResult {
   return {
@@ -37,5 +37,14 @@ describe('审查 FIX-01 / FIX-03：关注区验收操作反馈', () => {
     expect(rejectedByHost.applied).toBe(false)
     expect(rejectedByHost.tone).toBe('error')
     expect(rejectedByHost.text).toContain('候选版本已变化')
+  })
+})
+
+
+describe('关注区导航与验收响应分流', () => {
+  it('打开处理返回 undefined 时不解析验收回执；null 拒绝与结构化决定仍进入反馈判定', () => {
+    expect(shouldParseReviewActionFeedback(undefined)).toBe(false)
+    expect(shouldParseReviewActionFeedback(null)).toBe(true)
+    expect(shouldParseReviewActionFeedback(resultOf('not_applicable', '验收通过', 'approve'))).toBe(true)
   })
 })

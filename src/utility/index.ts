@@ -100,6 +100,7 @@ import {
 } from './db/work-order-views'
 import { getTaskCollaborationSummary } from './db/task-collaboration-views'
 import { getTasksStopSummary } from './db/stop-block-guard'
+import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -844,6 +845,13 @@ export function createUtilityRuntime(options?: {
         const rawIds = Array.isArray(rec.taskIds) ? rec.taskIds : Array.isArray(params) ? params : []
         const ids = rawIds.filter((id): id is string => typeof id === 'string').slice(0, 5000)
         return getTasksStopSummary(store, ids)
+      }
+
+      case IPC_CHANNELS.TASKS_CANDIDATE_CHECK_SUMMARIES: {
+        const rec = asRecord(params)
+        const rawIds = Array.isArray(rec.taskIds) ? rec.taskIds : Array.isArray(params) ? params : []
+        const ids = rawIds.filter((id): id is string => typeof id === 'string').slice(0, 5000)
+        return getTasksCandidateCheckSummary(store, ids)
       }
 
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行

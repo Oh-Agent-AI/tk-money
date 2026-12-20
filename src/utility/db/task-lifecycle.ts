@@ -17,6 +17,7 @@ import {
 import { checkAssetReadability, isPathReadable, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
+import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
 import { getLinkedAssetsRaw } from './assets'
@@ -538,11 +539,7 @@ function currentCandidateAssets(store: AdeStore, task: Task): Asset[] {
  * 否则修复后无法重新提交验收；unplayable 是探测结论，只能靠返工产出新版本解除。
  */
 function failedCheckCandidates(assets: Asset[]): Asset[] {
-  return assets.filter((asset) => {
-    if (asset.verificationStatus === 'unplayable') return true
-    if (asset.verificationStatus === 'missing_source') return !isPathReadable(asset.filePath)
-    return false
-  })
+  return assets.filter(candidateHasFailedCheck)
 }
 
 function failedCheckRejectionReason(assets: Asset[]): string | null {
@@ -605,6 +602,10 @@ function reviewCandidateBindingRejectionReason(
       return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次退回针对的是 ${describeCandidate(store, input.candidateArtifactId)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能退回返工后的新产物，请刷新后查看当前版本再退回`
     }
     return `${REVIEW_CANDIDATE_CHANGED_PREFIX}这次审批针对的是 ${describeCandidate(store, input.candidateArtifactId)}，任务当前绑定的候选是 ${describeCandidate(store, current)}；旧审批不能签收返工后的新产物，请刷新后查看当前版本再验收`
+  }
+  const candidateId = input.candidateArtifactId ?? current
+  if (candidateId && !store.getAsset(candidateId)) {
+    return `${REVIEW_CANDIDATE_CHANGED_PREFIX}候选 ${candidateId} 不存在或已删除，本次${input.decision === 'reject' ? '退回' : '验收'}未生效；请刷新后核对当前交付`
   }
   if (input.candidateVersionNo !== undefined && input.candidateArtifactId != null) {
     const asset = store.getAsset(input.candidateArtifactId)
@@ -1106,6 +1107,13 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
     const feedback = rejectFeedback
 
     return withTransaction(store, () => {
+      const current = store.getTask(existing.id)
+      if (!current || current.status !== 'review') {
+        throw new Error(`${REVIEW_CANDIDATE_CHANGED_PREFIX}退回提交时任务状态已变化，本次退回未生效，请刷新后重试`)
+      }
+      const currentBindingReason = reviewCandidateBindingRejectionReason(store, input, current)
+      if (currentBindingReason) throw new Error(currentBindingReason)
+
       // Back to todo, not a phantom `running` state. The caller decides whether a retry actually started.
       const rejected = store.db
         .prepare(
@@ -1203,72 +1211,101 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
   const feedback = input.feedback?.trim() || null
 
-  const linkedForVerification = getLinkedAssetsRaw(store, existing.id, existing.targetArtifactId)
-  const technicalAssets = linkedForVerification.filter(
-    (asset) =>
-      asset.kind !== 'generated_video' &&
-      (!requiresHumanArtifactReview(store, existing) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
-      asset.verificationStatus !== 'verified' &&
-      deliveryRejectionReason(existing, asset, (id) => store.getAsset(id)) === null
-  )
-
-  return withTransaction(store, () => {
-    // Videos keep the status their technical probe already assigned.
-    // Readable non-video intermediates (drafts, reports, images) are accepted here.
-    for (const asset of technicalAssets) {
-      store.db
-        .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
-        .run(asset.id)
-    }
-
-    const approvedUpdate = store.db
-      .prepare(
-        input.candidateArtifactId !== undefined
-          ? `UPDATE tasks
-             SET status = 'done',
-                 review_feedback = ?,
-                 blocked_reason = NULL,
-                 completed_at = ?,
-                 updated_at = ?
-             WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
-          : `UPDATE tasks
-             SET status = 'done',
-                 review_feedback = ?,
-                 blocked_reason = NULL,
-                 completed_at = ?,
-                 updated_at = ?
-             WHERE id = ? AND status = 'review'`
-      )
-    const approvedChanges = input.candidateArtifactId !== undefined
-      ? approvedUpdate.run(feedback, now, now, existing.id, input.candidateArtifactId).changes
-      : approvedUpdate.run(feedback, now, now, existing.id).changes
-    if (Number(approvedChanges) !== 1) {
-      throw new Error(
-        `${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态或候选已变化，本次验收未生效，请刷新后重试`
-      )
-    }
-
-    const updated = store.getTask(existing.id)!
-    store.recordActivity({
-      projectId: updated.projectId,
-      accountTrackId: updated.accountTrackId,
-      taskId: updated.id,
-      actor,
-      action: 'task.review_approved',
-      eventType: 'review_approved',
-      decision: 'allowed',
-      reason: feedback ? `验收通过：${feedback}` : '验收通过',
-      before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
-      after: {
-        status: updated.status,
-        reviewFeedback: updated.reviewFeedback,
-        verifiedArtifactIds: acceptedAssets.map((a) => a.id)
+  try {
+    return withTransaction(store, () => {
+      // R2：事务外检查只负责尽早反馈；最终签收前必须在同一事务内重读任务、候选及交付门禁。
+      const current = store.getTask(existing.id)
+      if (!current || current.status !== 'review') {
+        throw new Error(`${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态已变化，本次验收未生效，请刷新后重试`)
       }
+      const currentBindingReason = reviewCandidateBindingRejectionReason(store, input, current)
+      if (currentBindingReason) throw new Error(currentBindingReason)
+      const currentCheckReason = failedCheckRejectionReason(currentCandidateAssets(store, current))
+      if (currentCheckReason) throw new Error(currentCheckReason)
+      if (current.taskType === 'content' || current.taskType === 'research' || requiresHumanArtifactReview(store, current)) {
+        acceptedAssets = assertDeliveryAcceptable(store, current)
+      }
+
+      const linkedForVerification = getLinkedAssetsRaw(store, current.id, current.targetArtifactId)
+      const technicalAssets = linkedForVerification.filter(
+        (asset) =>
+          asset.kind !== 'generated_video' &&
+          (!requiresHumanArtifactReview(store, current) || acceptedAssets.some((accepted) => accepted.id === asset.id)) &&
+          asset.verificationStatus !== 'verified' &&
+          deliveryRejectionReason(current, asset, (id) => store.getAsset(id)) === null
+      )
+
+      // Videos keep the status their technical probe already assigned.
+      // Readable non-video intermediates (drafts, reports, images) are accepted here.
+      for (const asset of technicalAssets) {
+        store.db
+          .prepare("UPDATE assets SET verification_status = 'verified' WHERE id = ?")
+          .run(asset.id)
+      }
+
+      const approvedUpdate = store.db
+        .prepare(
+          input.candidateArtifactId !== undefined
+            ? `UPDATE tasks
+               SET status = 'done',
+                   review_feedback = ?,
+                   blocked_reason = NULL,
+                   completed_at = ?,
+                   updated_at = ?
+               WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
+            : `UPDATE tasks
+               SET status = 'done',
+                   review_feedback = ?,
+                   blocked_reason = NULL,
+                   completed_at = ?,
+                   updated_at = ?
+               WHERE id = ? AND status = 'review'`
+        )
+      const approvedChanges = input.candidateArtifactId !== undefined
+        ? approvedUpdate.run(feedback, now, now, existing.id, input.candidateArtifactId).changes
+        : approvedUpdate.run(feedback, now, now, existing.id).changes
+      if (Number(approvedChanges) !== 1) {
+        throw new Error(
+          `${REVIEW_CANDIDATE_CHANGED_PREFIX}验收提交时任务状态或候选已变化，本次验收未生效，请刷新后重试`
+        )
+      }
+
+      const updated = store.getTask(existing.id)!
+      store.recordActivity({
+        projectId: updated.projectId,
+        accountTrackId: updated.accountTrackId,
+        taskId: updated.id,
+        actor,
+        action: 'task.review_approved',
+        eventType: 'review_approved',
+        decision: 'allowed',
+        reason: feedback ? `验收通过：${feedback}` : '验收通过',
+        before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
+        after: {
+          status: updated.status,
+          reviewFeedback: updated.reviewFeedback,
+          verifiedArtifactIds: acceptedAssets.map((a) => a.id)
+        }
+      })
+
+      // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
+      shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
+
+      return updated
     })
-
-    // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
-    shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
-
-    return updated
-  })
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    const current = store.getTask(existing.id) ?? existing
+    store.recordActivity({
+      projectId: current.projectId,
+      accountTrackId: current.accountTrackId,
+      taskId: current.id,
+      actor,
+      action: 'task.review_blocked',
+      eventType: 'review_blocked',
+      decision: 'blocked',
+      reason
+    })
+    throw err
+  }
 }

@@ -61,6 +61,7 @@ import type {
   Retrospective,
   ReviewTaskInput,
   ReviewTaskResult,
+  TaskCandidateCheckSummaryView,
   TaskStopSummaryView,
   ContentPackageInput,
   ContentPackageManifest,
@@ -185,6 +186,7 @@ export const IPC_CHANNELS = {
   TASKS_LIST_RUNS: 'ade:tasks:listRuns',
   TASKS_COLLABORATION_SUMMARY: 'ade:tasks:collaborationSummary',
   TASKS_STOP_SUMMARIES: 'ade:tasks:stopSummaries',
+  TASKS_CANDIDATE_CHECK_SUMMARIES: 'ade:tasks:candidateCheckSummaries',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -437,6 +439,8 @@ export interface AdeRendererApi {
     collaborationSummary(taskId: string): Promise<TaskCollaborationSummaryView>
     /** 审查 FIX-05：批量返回一组任务的未解决停止风险摘要（项目与全局看板共用，避免逐卡请求）。 */
     stopSummaries(taskIds: string[]): Promise<TaskStopSummaryView[]>
+    /** 宿主按当前候选及其 Run 产物清单批量计算检查状态，看板不依赖详情页 Run 缓存。 */
+    candidateCheckSummaries(taskIds: string[]): Promise<TaskCandidateCheckSummaryView[]>
     /**
      * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
      * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。

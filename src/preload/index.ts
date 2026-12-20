@@ -185,6 +185,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_COLLABORATION_SUMMARY, { taskId }),
     stopSummaries: (taskIds: string[]) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_STOP_SUMMARIES, { taskIds }),
+    candidateCheckSummaries: (taskIds: string[]) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_CANDIDATE_CHECK_SUMMARIES, { taskIds }),
     // 05D D4：工作流任务详情的只读状态视图与受控动作（宿主按任务归属再校验一遍）
     workflowStatus: (taskId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_STATUS, { taskId }),

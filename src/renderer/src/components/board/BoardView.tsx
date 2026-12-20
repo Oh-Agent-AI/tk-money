@@ -21,6 +21,7 @@ import {
 import { collaborationCardLine } from './board-collaboration'
 import { useCollaborationSummaries } from './useCollaborationSummaries'
 import { useTaskStopSummaries } from './useTaskStopSummaries'
+import { useTaskCandidateChecks } from './useTaskCandidateChecks'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -59,14 +60,21 @@ export function BoardView() {
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
   // FIX-05：六阶段开启时批量取宿主未解决停止摘要（一次 IPC 返回整批，不逐卡请求）
   const taskStopSummaryByTaskId = useTaskStopSummaries(boardStages, scopedTasks)
+  const taskCandidateCheckByTaskId = useTaskCandidateChecks(boardStages, scopedTasks, assets)
 
   // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
   const stageModel = useMemo(
     () =>
       boardStages
-        ? buildStageBoardModel(scopedTasks, assets, taskRunsByTaskId, taskStopSummaryByTaskId)
+        ? buildStageBoardModel(
+            scopedTasks,
+            assets,
+            taskRunsByTaskId,
+            taskStopSummaryByTaskId,
+            taskCandidateCheckByTaskId
+          )
         : null,
-    [boardStages, scopedTasks, assets, taskRunsByTaskId, taskStopSummaryByTaskId]
+    [boardStages, scopedTasks, assets, taskRunsByTaskId, taskStopSummaryByTaskId, taskCandidateCheckByTaskId]
   )
 
   const focusFilteredIds = useMemo(() => {

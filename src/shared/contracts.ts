@@ -786,6 +786,18 @@ export function isWorkflowAcceptedResult(result: RunTaskExecutorResult): result 
  * 审查 FIX-05：宿主批量返回的单任务未解决停止风险摘要（看板与对账入口共用）。
  * stopUnverified 覆盖宿主任务/运行停止门禁与 Worker 租约停止阻断；界面据此提示对账并禁用重试/转交。
  */
+export interface CandidateCheckState {
+  readonly pending: boolean
+  readonly failed: boolean
+  readonly verified: boolean
+}
+
+export interface TaskCandidateCheckSummaryView extends CandidateCheckState {
+  readonly taskId: string
+  readonly projectId: string
+  readonly candidateArtifactIds: readonly string[]
+}
+
 export interface TaskStopSummaryView {
   readonly taskId: string
   readonly projectId: string

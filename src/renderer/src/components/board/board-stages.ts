@@ -1,4 +1,11 @@
-import type { AgentRun, Asset, Task, TaskStopSummaryView } from '@shared/contracts'
+import type {
+  AgentRun,
+  Asset,
+  CandidateCheckState,
+  Task,
+  TaskCandidateCheckSummaryView,
+  TaskStopSummaryView
+} from '@shared/contracts'
 import { taskCollaborationOwner } from '@shared/task-collaboration-view-contracts'
 import { candidateCheckSummary, selectCurrentCandidateAssets } from '@shared/candidate-checks'
 import { isUnresolvedStopBlockReason } from '@shared/stop-reconciliation'
@@ -12,7 +19,8 @@ import { sortBoardTasks } from './board-columns'
  *   且当前候选无失败检查时进入待验收并计入 review 关注；只有未允许验收且候选仍在核验时才在待检查。
  * - 退回（status=todo）回到待分配/已分配列，被退回的旧候选只作历史说明，不再把卡片留在「检查排队中」；
  *   但 review 状态下当前候选检查失败仍留在待检查并标阻塞（不把 review 简单提到失败检查之前）。
- * - 责任人判定直接复用共享 taskCollaborationOwner；候选与检查判定复用共享 candidate-checks；
+ * - 责任人判定直接复用共享 taskCollaborationOwner；候选与检查优先消费宿主批量摘要，
+ *   摘要未到达时才以共享 candidate-checks 和同 Run 资产作本地回退；
  * - 停止风险优先采用宿主批量摘要（覆盖任意 Run.stopBlockedReason 与租约阻断），无摘要时回退 runs 证据；
  * - 取消任务默认归档，但仍有停止风险时保留 blocked 关注并在两个看板的对账风险区可见，不随归档隐藏；
  * - focus 与 reasons 均在单卡内去重，summarizeStageFocus 按 projectId+taskId 去重后计数。
@@ -86,8 +94,10 @@ export const BOARD_STAGE_COLUMNS: BoardStageColumn[] = [
 ]
 
 export interface TaskStageEvidence {
-  /** 本任务的当前候选产物（经 selectCandidateAssets 按共享规则选出） */
+  /** 本任务的当前候选产物（宿主摘要未到达时的本地回退） */
   candidateAssets?: Asset[]
+  /** 宿主按当前 Run 完整产物清单计算的检查摘要；提供时优先于本地候选回退 */
+  candidateCheck?: CandidateCheckState
   /** 本任务的运行记录（含停止证据） */
   runs?: AgentRun[]
   /** 宿主批量停止风险摘要；提供时优先于本地 runs 缓存判定 */
@@ -273,7 +283,7 @@ export function projectTaskStage(
   }
 
   const candidateAssets = evidence.candidateAssets
-  const check = candidateCheckSummary(candidateAssets)
+  const check = evidence.candidateCheck ?? candidateCheckSummary(candidateAssets)
 
   if (task.status === 'review') {
     if (check.failed) {
@@ -405,6 +415,7 @@ export interface StageBoardModel {
 
 type RunsLookup = Map<string, AgentRun[]> | Record<string, AgentRun[]>
 type StopLookup = Map<string, TaskStopSummaryView> | Record<string, TaskStopSummaryView>
+type CandidateCheckLookup = Map<string, TaskCandidateCheckSummaryView> | Record<string, TaskCandidateCheckSummaryView>
 
 function lookupRuns(lookup: RunsLookup | undefined, taskId: string): AgentRun[] | undefined {
   if (!lookup) return undefined
@@ -419,6 +430,14 @@ function lookupStopSummary(
   return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
 }
 
+function lookupCandidateCheck(
+  lookup: CandidateCheckLookup | undefined,
+  taskId: string
+): TaskCandidateCheckSummaryView | undefined {
+  if (!lookup) return undefined
+  return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
+}
+
 /**
  * §4.1 项目视图与全局组合视图共用的阶段计算与计数规则。
  * 同一输入在两处得到同一投影，保证 AT40 / AT42 的两处阶段与关注计数一致。
@@ -427,7 +446,8 @@ export function buildStageBoardModel(
   tasks: Task[],
   assets: Asset[],
   runsByTaskId?: RunsLookup,
-  stopSummaryByTaskId?: StopLookup
+  stopSummaryByTaskId?: StopLookup,
+  candidateCheckByTaskId?: CandidateCheckLookup
 ): StageBoardModel {
   const projections = new Map<string, TaskStageProjection>()
   const entries: Array<{ task: Task; projection: TaskStageProjection }> = []
@@ -442,8 +462,10 @@ export function buildStageBoardModel(
   for (const task of tasks) {
     const runs = lookupRuns(runsByTaskId, task.id)
     const candidatePoolRuns = runs ?? (allRuns.length > 0 ? allRuns.filter((run) => run.taskId === task.id) : undefined)
+    const candidateCheck = lookupCandidateCheck(candidateCheckByTaskId, task.id)
     const projection = projectTaskStage(task, {
-      candidateAssets: selectCandidateAssets(task, assets, candidatePoolRuns),
+      candidateAssets: candidateCheck ? undefined : selectCandidateAssets(task, assets, candidatePoolRuns),
+      candidateCheck,
       runs,
       stopSummary: lookupStopSummary(stopSummaryByTaskId, task.id)
     })

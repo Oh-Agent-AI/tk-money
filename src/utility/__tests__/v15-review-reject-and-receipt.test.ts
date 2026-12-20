@@ -8,7 +8,10 @@
  * - 退回回执区分：人工待修改（pending_manual）、缺 Runtime 未自动启动、Workflow 开关关闭待修改 /
  *   开关开启进入队列等待调度（queued，均不伪造 runId）、直接执行有运行回执才报 started、
  *   执行器抛错或运行失败报 start_failed（退回本身已落库并写审计，IPC 返回结构化回执而非笼统报错）。
+ * - R2：AT-R01 限定异常收口到本次新 Run；AT-R02 覆盖事务内状态复核、候选缺失、双窗口相反决定
+ *   与 A→B→下游输入的完整可信交付链。
  */
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,6 +28,7 @@ import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import type { AdeStore } from '../db/store'
 import { createUtilityRuntime } from '../index'
 import { runTaskExecutor } from '../executor/task-executor'
+import { loadArtifactInputs } from '../executor/artifact-input'
 
 vi.mock('../executor/task-executor', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../executor/task-executor')>()
@@ -125,21 +129,23 @@ function addCandidate(
   store: AdeStore,
   dir: string,
   task: Task,
-  tag: string
+  tag: string,
+  options: { runId?: string | null; outputKey?: string } = {}
 ) {
   assetSeq += 1
   const filePath = join(dir, `candidate-${task.id}-${tag}-${assetSeq}.txt`)
-  writeFileSync(filePath, `候选内容 ${tag} (${assetSeq})`, 'utf8')
+  const content = `候选内容 ${tag} (${assetSeq})`
+  writeFileSync(filePath, content, 'utf8')
   const asset = store.createAsset({
     projectId: task.projectId,
     taskId: task.id,
-    runId: null,
+    runId: options.runId ?? null,
     kind: 'document',
     filePath,
-    sha256: `sha-${assetSeq}`,
+    sha256: createHash('sha256').update(content).digest('hex'),
     versionNo: store.getNextAssetVersion(task.id),
     verificationStatus: 'pending_verification',
-    metadataJson: '{}'
+    metadataJson: JSON.stringify(options.outputKey ? { outputKey: options.outputKey } : {})
   })
   store.updateTask({ taskId: task.id, targetArtifactId: asset.id, blockedReason: null })
   return asset
@@ -516,6 +522,308 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
       const audits = fx.store.listAuditLogs(fx.projectId, 50, taskId)
       expect(audits.some((log) => log.action === 'task.review_rework_failed')).toBe(true)
       expect(audits.some((log) => log.action === 'task.review_rejected')).toBe(true)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+
+describe('AT-R01：返工只处理本次执行器返回的新 Run', () => {
+  beforeEach(() => {
+    mockRunTaskExecutor.mockReset()
+  })
+
+  it('历史 Run A 仍在 running、返工 Run B 已成功时，只返回 B 的回执，绝不修改 A', async () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R01 历史运行保留',
+        taskType: 'general'
+      })
+      const runA = fx.store.createAgentRun({ taskId, status: 'running', errorMessage: '历史状态待恢复' })
+      const beforeA = fx.store.getAgentRun(runA.id)!
+      mockRunTaskExecutor.mockImplementationOnce(async () => {
+        const runB = fx.store.createAgentRun({ taskId, status: 'succeeded', summary: 'B 已完成' })
+        return { task: fx.store.getTask(taskId)!, run: runB }
+      })
+
+      const response = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId,
+        decision: 'reject',
+        feedback: '生成 B',
+        actor: 'user',
+        candidateArtifactId: assetA.id
+      })
+
+      expect(response.ok).toBe(true)
+      const result = response.result as ReviewTaskResult
+      expect(result.receipt.rework).toBe('started')
+      expect(result.receipt.runStatus).toBe('succeeded')
+      expect(result.receipt.runId).not.toBe(runA.id)
+      expect(fx.store.getAgentRun(runA.id)).toEqual(beforeA)
+      expect(fx.store.getAgentRun(result.receipt.runId!)?.status).toBe('succeeded')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('执行器违反结束契约返回 running 的新 Run B 时，只收口 B；同任务 Run A 保持原样', async () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R01 新运行异常收口',
+        taskType: 'general'
+      })
+      const runA = fx.store.createAgentRun({ taskId, status: 'running' })
+      const beforeA = fx.store.getAgentRun(runA.id)!
+      let runBId = ''
+      mockRunTaskExecutor.mockImplementationOnce(async () => {
+        const runB = fx.store.createAgentRun({ taskId, status: 'running' })
+        runBId = runB.id
+        return { task: fx.store.getTask(taskId)!, run: runB }
+      })
+
+      const response = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId,
+        decision: 'reject',
+        feedback: '检查异常收口范围',
+        actor: 'user',
+        candidateArtifactId: assetA.id
+      })
+
+      expect(response.ok).toBe(true)
+      const result = response.result as ReviewTaskResult
+      expect(result.receipt.rework).toBe('start_failed')
+      expect(result.receipt.runId).toBe(runBId)
+      expect(fx.store.getAgentRun(runBId)).toMatchObject({
+        status: 'failed',
+        errorMessage: '验收退回后的重试没有正常结束'
+      })
+      expect(fx.store.getAgentRun(runA.id)).toEqual(beforeA)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('执行器返回返工前已存在的 Run 时不认作新回执，也不改写该历史 Run', async () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R01 旧回执拒绝',
+        taskType: 'general'
+      })
+      const runA = fx.store.createAgentRun({ taskId, status: 'running' })
+      const beforeA = fx.store.getAgentRun(runA.id)!
+      mockRunTaskExecutor.mockResolvedValueOnce({ task: fx.store.getTask(taskId)!, run: runA })
+
+      const response = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId,
+        decision: 'reject',
+        feedback: '拒绝旧回执',
+        actor: 'user',
+        candidateArtifactId: assetA.id
+      })
+
+      expect(response.ok).toBe(true)
+      const result = response.result as ReviewTaskResult
+      expect(result.receipt.rework).toBe('start_failed')
+      expect(result.receipt.runId).toBeNull()
+      expect(result.receipt.message).toContain('返工前已存在的 Run')
+      expect(fx.store.getAgentRun(runA.id)).toEqual(beforeA)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+describe('AT-R02：双窗口验收绑定与事务内候选复核', () => {
+  beforeEach(() => {
+    mockRunTaskExecutor.mockReset()
+    mockRunTaskExecutor.mockRejectedValue(new Error('测试未预期调用真实执行器'))
+  })
+
+  it('候选在事务前由 verified 变为 unplayable 时，事务内重读并拒绝，任务与候选都不能签收', () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R02 验证状态竞态',
+        taskType: 'general',
+        execution: humanExecution()
+      })
+      fx.store.updateAssetVerificationStatus(assetA.id, 'verified')
+
+      let injected = false
+      const originalExec = fx.store.db.exec.bind(fx.store.db)
+      const execSpy = vi.spyOn(fx.store.db, 'exec').mockImplementation((sql: string) => {
+        if (!injected && sql.startsWith('SAVEPOINT')) {
+          injected = true
+          fx.store.db.prepare("UPDATE assets SET verification_status = 'unplayable' WHERE id = ?").run(assetA.id)
+        }
+        originalExec(sql)
+      })
+      try {
+        expect(() => fx.store.reviewTask({
+          taskId,
+          decision: 'approve',
+          actor: 'user',
+          candidateArtifactId: assetA.id,
+          candidateVersionNo: assetA.versionNo
+        })).toThrow('检查未通过')
+      } finally {
+        execSpy.mockRestore()
+      }
+
+      expect(injected).toBe(true)
+      expect(fx.store.getTask(taskId)!.status).toBe('review')
+      expect(fx.store.getAsset(assetA.id)!.verificationStatus).toBe('unplayable')
+      const logs = fx.store.listAuditLogs(fx.projectId, 100, taskId)
+      expect(logs.some((log) => log.action === 'task.review_approved')).toBe(false)
+      expect(logs.some((log) => log.action === 'task.review_blocked' && String(log.reason).includes('检查未通过'))).toBe(true)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('任务绑定到不存在的候选时明确拒绝，不凭相同 ID 字符串签收', () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R02 候选不存在',
+        execution: humanExecution()
+      })
+      const missingId = 'asset-missing-in-review'
+      fx.store.db.exec('PRAGMA foreign_keys = OFF')
+      fx.store.db.prepare('UPDATE tasks SET target_artifact_id = ? WHERE id = ?').run(missingId, taskId)
+      fx.store.db.exec('PRAGMA foreign_keys = ON')
+
+      for (const decision of ['approve', 'reject'] as const) {
+        expect(() => fx.store.reviewTask({
+          taskId,
+          decision,
+          feedback: decision === 'reject' ? '候选已经不存在' : undefined,
+          actor: 'user',
+          candidateArtifactId: missingId
+        })).toThrow('不存在或已删除')
+        expect(fx.store.getTask(taskId)!.status).toBe('review')
+      }
+      expect(fx.store.getAsset(assetA.id)).not.toBeNull()
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('两个窗口同时提交同一候选的批准与退回时，只有第一个状态决定生效', async () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'AT-R02 双窗口相反决定',
+        taskType: 'general',
+        execution: humanExecution()
+      })
+      const [approve, reject] = await Promise.all([
+        fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+          taskId,
+          decision: 'approve',
+          actor: 'user',
+          candidateArtifactId: assetA.id,
+          candidateVersionNo: assetA.versionNo
+        }),
+        fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+          taskId,
+          decision: 'reject',
+          feedback: '旧窗口退回',
+          actor: 'user',
+          candidateArtifactId: assetA.id,
+          candidateVersionNo: assetA.versionNo
+        })
+      ])
+
+      expect(approve.ok).toBe(true)
+      expect(reject.ok).toBe(false)
+      expect(String(reject.error)).toContain('待验收')
+      expect(fx.store.getTask(taskId)!.status).toBe('done')
+      const logs = fx.store.listAuditLogs(fx.projectId, 100, taskId)
+      expect(logs.filter((log) => log.action === 'task.review_approved')).toHaveLength(1)
+      expect(logs.some((log) => log.action === 'task.review_rejected')).toBe(false)
+      expect(mockRunTaskExecutor).not.toHaveBeenCalled()
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('完整交付链路：Run A／候选 A 退回，Run B／候选 B 重新提交，旧决定失败，签收 B 后下游获得 B', async () => {
+    const fx = setup()
+    try {
+      const producerExecution = humanExecution()
+      producerExecution.expectedOutputs = [{ key: 'doc', kind: 'document', required: true, acceptanceCriteria: [] }]
+      const producer = fx.store.createTask({
+        projectId: fx.projectId,
+        title: 'AT-R02 完整可信交付链',
+        taskType: 'general',
+        agentRole: 'research',
+        execution: producerExecution
+      })
+      const runA = fx.store.createAgentRun({ taskId: producer.id, status: 'running' })
+      fx.store.updateAgentRun(runA.id, { status: 'succeeded', finishedAt: new Date().toISOString() })
+      const assetA = addCandidate(fx.store, fx.dir, producer, 'A', { runId: runA.id, outputKey: 'doc' })
+      putInReview(fx.store, producer.id)
+
+      const rejected = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId: producer.id,
+        decision: 'reject',
+        feedback: 'A 需要返工',
+        actor: 'user',
+        candidateArtifactId: assetA.id,
+        candidateVersionNo: assetA.versionNo
+      })
+      expect(rejected.ok).toBe(true)
+      expect((rejected.result as ReviewTaskResult).receipt.rework).toBe('pending_manual')
+
+      const runB = fx.store.createAgentRun({ taskId: producer.id, status: 'succeeded', retryOfRunId: runA.id })
+      const assetB = addCandidate(fx.store, fx.dir, fx.store.getTask(producer.id)!, 'B', {
+        runId: runB.id,
+        outputKey: 'doc'
+      })
+      putInReview(fx.store, producer.id)
+
+      const stale = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId: producer.id,
+        decision: 'approve',
+        actor: 'user',
+        candidateArtifactId: assetA.id,
+        candidateVersionNo: assetA.versionNo
+      })
+      expect(stale.ok).toBe(false)
+      expect(String(stale.error)).toContain(REVIEW_CANDIDATE_CHANGED_PREFIX)
+      expect(fx.store.getTask(producer.id)).toMatchObject({ status: 'review', targetArtifactId: assetB.id })
+
+      const approved = await fx.call(IPC_CHANNELS.TASKS_REVIEW, {
+        taskId: producer.id,
+        decision: 'approve',
+        actor: 'user',
+        candidateArtifactId: assetB.id,
+        candidateVersionNo: assetB.versionNo
+      })
+      expect(approved.ok).toBe(true)
+      expect(fx.store.getTask(producer.id)!.status).toBe('done')
+      expect(fx.store.getAsset(assetB.id)!.verificationStatus).toBe('verified')
+      expect(fx.store.getAgentRun(runA.id)!.status).toBe('succeeded')
+      expect(fx.store.getAgentRun(runB.id)!.status).toBe('succeeded')
+
+      const downstreamExecution = agentTextExecution()
+      downstreamExecution.inputArtifactIds = [assetB.id]
+      const downstream = fx.store.createTask({
+        projectId: fx.projectId,
+        title: '下游使用已验收 B',
+        taskType: 'general',
+        agentRole: 'research',
+        execution: downstreamExecution
+      })
+      const inputs = loadArtifactInputs(fx.store, downstream, downstreamExecution)
+      expect(inputs.artifacts.map((asset) => asset.id)).toEqual([assetB.id])
+      expect(inputs.artifacts[0]).toMatchObject({ version: assetB.versionNo, source: 'accepted_input' })
+      expect(mockRunTaskExecutor).not.toHaveBeenCalled()
     } finally {
       fx.dispose()
     }

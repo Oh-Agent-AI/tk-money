@@ -37,6 +37,7 @@ import {
   type FocusCategory
 } from '@renderer/components/board/board-stages'
 import { useTaskStopSummaries } from '@renderer/components/board/useTaskStopSummaries'
+import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
 import { collaborationCardLine, type CollaborationLine } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import {
@@ -409,12 +410,19 @@ export function GlobalPortfolioBoard() {
 
   // 全局组合视图复用项目视图的阶段计算与计数规则（V1.5-01 §4.1 + FIX-05 停止风险摘要）
   const taskStopSummaryByTaskId = useTaskStopSummaries(boardStages, scopedTasks)
+  const taskCandidateCheckByTaskId = useTaskCandidateChecks(boardStages, scopedTasks, allAssets)
   const stageModel = useMemo(
     () =>
       boardStages
-        ? buildStageBoardModel(scopedTasks, allAssets, taskRunsByTaskId, taskStopSummaryByTaskId)
+        ? buildStageBoardModel(
+            scopedTasks,
+            allAssets,
+            taskRunsByTaskId,
+            taskStopSummaryByTaskId,
+            taskCandidateCheckByTaskId
+          )
         : null,
-    [boardStages, scopedTasks, allAssets, taskRunsByTaskId, taskStopSummaryByTaskId]
+    [boardStages, scopedTasks, allAssets, taskRunsByTaskId, taskStopSummaryByTaskId, taskCandidateCheckByTaskId]
   )
 
   // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求

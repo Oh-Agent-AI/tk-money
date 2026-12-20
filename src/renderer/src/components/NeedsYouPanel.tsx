@@ -15,7 +15,8 @@ import {
   NEEDS_YOU_KIND_LABEL,
   formatNeedsYouTime,
   groupNeedsYouItems,
-  reviewActionFeedbackOf
+  reviewActionFeedbackOf,
+  shouldParseReviewActionFeedback
 } from '@renderer/lib/needs-you-items'
 import { InlineFeedbackBox } from '@renderer/components/task-card/FeedbackBanner'
 import type { InlineFeedback } from '@renderer/components/task-card/meta'
@@ -206,7 +207,7 @@ export function NeedsYouPanel() {
     void Promise.resolve()
       .then(() => action.act(payload))
       .then((result) => {
-        if (item.kind === 'review') {
+        if (item.kind === 'review' && shouldParseReviewActionFeedback(result)) {
           const feedback = reviewActionFeedbackOf(result, useAdeStore.getState().error)
           setNotice({ tone: feedback.tone, text: feedback.text })
           if (!feedback.applied) return

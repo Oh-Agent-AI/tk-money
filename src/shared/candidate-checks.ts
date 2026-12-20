@@ -1,4 +1,4 @@
-import type { AgentRun, Asset, Task } from './contracts'
+import type { AgentRun, Asset, CandidateCheckState, Task } from './contracts'
 
 /**
  * 当前候选产物与检查状态的共享纯判定：宿主签收门禁（task-lifecycle）与看板投影（board-stages）
@@ -22,7 +22,8 @@ export function selectCurrentCandidateAssets(
     const runAssets = taskOwned.filter((asset) => runAssetIds.has(asset.id))
     if (runAssets.length > 0) return runAssets
   }
-  return [target]
+  const sameRunAssets = taskOwned.filter((asset) => asset.runId === target.runId)
+  return sameRunAssets.length > 0 ? sameRunAssets : [target]
 }
 
 /**
@@ -32,11 +33,7 @@ export function selectCurrentCandidateAssets(
  *   只有宿主尚未允许验收（任务非 review）且候选仍在核验中时才对应检查阶段；
  * - verified：全部已核验通过。
  */
-export function candidateCheckSummary(assets: readonly Asset[] | undefined): {
-  pending: boolean
-  failed: boolean
-  verified: boolean
-} {
+export function candidateCheckSummary(assets: readonly Asset[] | undefined): CandidateCheckState {
   if (!assets || assets.length === 0) {
     return { pending: false, failed: false, verified: false }
   }
