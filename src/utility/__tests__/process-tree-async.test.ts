@@ -1,10 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
 import {
   captureProcessTree,
   captureProcessTreeAsync,
   isProcessTreeExited,
   type ProcessTableRow
 } from '../runtime/run-controller'
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) }
+})
 
 // 一张缩略进程表：100 → 101 → 102 是目标树，200 → 201 与之无关，另含自指行和重复行
 const table: ProcessTableRow[] = [
@@ -54,4 +60,29 @@ describe('captureProcessTreeAsync', () => {
     expect(snapshot.pids[0]).toBe(process.pid)
     expect(snapshot.pids).toContain(process.pid)
   }, 60_000)
+})
+
+describe.skipIf(process.platform !== 'linux')('Linux process exit confirmation', () => {
+  it('accepts a zombie descendant only with readable exit evidence and a complete snapshot', async () => {
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid) => {
+      if (pid === 102) return true
+      throw Object.assign(new Error('No such process'), { code: 'ESRCH' })
+    })
+    const readStat = vi.mocked(readFileSync)
+    try {
+      const snapshot = await captureProcessTreeAsync(100, { readTable: async () => table })
+      readStat.mockReturnValue('102 (child) name) Z 101 100 100 0')
+      expect(isProcessTreeExited(snapshot)).toBe(true)
+      expect(isProcessTreeExited({ ...snapshot, complete: false })).toBe(false)
+
+      readStat.mockReturnValue('102 (child) name) S 101 100 100 0')
+      expect(isProcessTreeExited(snapshot)).toBe(false)
+
+      readStat.mockImplementation(() => { throw new Error('Cannot read process state') })
+      expect(isProcessTreeExited(snapshot)).toBe(false)
+    } finally {
+      readStat.mockReset()
+      kill.mockRestore()
+    }
+  })
 })

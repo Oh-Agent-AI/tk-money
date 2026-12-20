@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 
 const activeRuns = new Map<string, AbortController>()
 
@@ -34,7 +35,7 @@ export function isRunActive(runId: string): boolean {
 
 /**
  * 进程树退出确认：close 事件只代表直属子进程关闭，不必然代表后代进程已退出。
- * 先在终止前快照 root 及其全部后代 PID，再逐个确认已不存在；无法枚举时 fail-closed。
+ * 先在终止前快照 root 及其全部后代 PID，再逐个确认已退出；无法枚举时 fail-closed。
  */
 export interface ProcessTreeSnapshot {
   rootPid: number
@@ -182,10 +183,24 @@ export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
-    return true
   } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+    return true
   }
+
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      // comm can contain closing parentheses and spaces. State follows its final delimiter.
+      const commEnd = stat.lastIndexOf(')')
+      if (stat.startsWith(`${pid} (`) && commEnd >= 0 && stat.startsWith(' Z ', commEnd + 1)) {
+        return false
+      }
+    } catch {
+      // The PID probe succeeded. Without a readable state, keep treating it as live.
+    }
+  }
+  return true
 }
 
 /** 以 rootPid 为根整理进程表；表读不到时只留根 PID 并标记 incomplete（fail-closed）。 */
