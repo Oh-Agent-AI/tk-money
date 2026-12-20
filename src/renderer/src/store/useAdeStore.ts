@@ -24,6 +24,9 @@ import type {
   PublishRecord,
   RegisterPublishInput,
   ReviewTaskInput,
+  ReviewTaskResult,
+  TaskCandidateCheckSummaryView,
+  TaskStopSummaryView,
   RunReplicationInput,
   RuntimeBinding,
   RuntimeInfo,
@@ -109,6 +112,10 @@ interface AdeState {
   runningTaskIds: Record<string, boolean>
   /** V1.5-02：任务协作只读摘要缓存（按 taskId 去重拉取，避免每张卡重复请求） */
   taskCollaborationByTaskId: Record<string, TaskCollaborationSummaryView>
+  /** 审查 FIX-05：宿主批量未解决停止风险摘要缓存（taskId → 摘要） */
+  taskStopSummaryByTaskId: Record<string, TaskStopSummaryView>
+  /** 宿主按当前候选 Run 产物清单计算的检查摘要，看板不依赖本地 Run 缓存 */
+  taskCandidateCheckByTaskId: Record<string, TaskCandidateCheckSummaryView>
   /** 05D D4：工作流任务详情的只读状态视图缓存（taskId → 视图；null 表示没有运行） */
   workflowStatusByTaskId: Record<string, WorkflowTaskStatusView | null>
 
@@ -151,7 +158,7 @@ interface AdeState {
   // Task, execution & review actions
   updateTask: (input: UpdateTaskInput) => Promise<Task | null>
   transitionTask: (input: TransitionTaskInput) => Promise<Task | null>
-  reviewTask: (input: ReviewTaskInput) => Promise<Task | null>
+  reviewTask: (input: ReviewTaskInput) => Promise<ReviewTaskResult | null>
   runTaskExecutor: (
     taskId: string,
     options?: { retryOfRunId?: string; triggeredBy?: string }
@@ -193,6 +200,9 @@ interface AdeState {
     taskId: string,
     onLoaded?: (summary: TaskCollaborationSummaryView) => void
   ) => Promise<TaskCollaborationSummaryView | null>
+  /** 审查 FIX-05：一次 IPC 批量读取一组任务的停止风险摘要并合并进缓存；失败静默返回缓存值 */
+  loadTaskStopSummaries: (taskIds: string[], options?: { force?: boolean }) => Promise<TaskStopSummaryView[]>
+  loadTaskCandidateChecks: (taskIds: string[]) => Promise<TaskCandidateCheckSummaryView[]>
 
   // Runtime detection & binding actions
   /**
@@ -247,6 +257,14 @@ let runtimeDetectInFlight = 0
 
 // 在途的协作摘要请求：同一任务只发一次，多个看板/详情同时需要时共用同一个响应
 const collaborationInFlight = new Map<string, Promise<TaskCollaborationSummaryView | null>>()
+const stopSummariesInFlight = new Map<string, Promise<TaskStopSummaryView[]>>()
+const stopSummaryRequestByKey = new Map<string, number>()
+const stopSummaryRequestByTaskId = new Map<string, number>()
+let stopSummaryRequestSeq = 0
+const candidateChecksInFlight = new Map<string, Promise<TaskCandidateCheckSummaryView[]>>()
+const candidateCheckRequestByKey = new Map<string, number>()
+const candidateCheckRequestByTaskId = new Map<string, number>()
+let candidateCheckRequestSeq = 0
 
 // 05D D4 复审修正 D4-03：工作流状态视图的请求序号。同一个任务先后多次拉取（挂载、自动刷新、
 // 手动刷新、动作之后）时只让最后一次的结果落地——慢的旧请求回来得晚也不覆盖新状态。
@@ -336,6 +354,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
     taskRunsByTaskId: {},
     runningTaskIds: {},
     taskCollaborationByTaskId: {},
+    taskStopSummaryByTaskId: {},
+    taskCandidateCheckByTaskId: {},
     workflowStatusByTaskId: {},
 
     loading: false,
@@ -442,6 +462,8 @@ export const useAdeStore = create<AdeState>((set, get) => {
               browserState: null,
               taskRunsByTaskId: {},
               taskCollaborationByTaskId: {},
+              taskStopSummaryByTaskId: {},
+    taskCandidateCheckByTaskId: {},
               workflowStatusByTaskId: {}
             }
           : {})
@@ -809,13 +831,13 @@ export const useAdeStore = create<AdeState>((set, get) => {
     reviewTask: async (input: ReviewTaskInput) => {
       set({ error: null })
       try {
-        const updated = await window.ade.tasks.review(input)
-        await syncProjectOperationalData(updated.projectId)
-        return updated
+        const result = await window.ade.tasks.review(input)
+        await syncProjectOperationalData(result.task.projectId)
+        return result
       } catch (err) {
         const message = extractErrorMessage(err)
         set({ error: message })
-        // V1.5-02 AT43：签收因候选版本变化被拒时，卡片上显示的是旧候选——
+        // V1.5-02 AT43 / FIX-01：签收或退回因候选版本变化被拒时，界面显示的是旧候选——
         // 刷新数据让用户看到当前版本，操作说明（error）保留
         if (message.includes(REVIEW_CANDIDATE_CHANGED_PREFIX)) {
           const origin = get().tasks.find((t) => t.id === input.taskId)
@@ -928,6 +950,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
       try {
         const task = await window.ade.tasks.reconcileStop(taskId, reason)
         await get().loadTaskRuns(taskId)
+        await get().loadTaskStopSummaries([taskId], { force: true })
         const projectId = get().selectedProjectId
         if (projectId) {
           await syncProjectOperationalData(projectId)
@@ -1047,6 +1070,80 @@ export const useAdeStore = create<AdeState>((set, get) => {
         }
       })()
       collaborationInFlight.set(taskId, request)
+      return request
+    },
+
+    loadTaskStopSummaries: async (taskIds: string[], options?: { force?: boolean }) => {
+      const uniqueIds = [...new Set(taskIds.map((id) => String(id ?? '').trim()).filter(Boolean))].sort()
+      if (uniqueIds.length === 0 || typeof window === 'undefined' || !window.ade) return []
+      const key = uniqueIds.join(',')
+      const inFlight = stopSummariesInFlight.get(key)
+      if (inFlight && !options?.force) return inFlight
+
+      const requestSeq = ++stopSummaryRequestSeq
+      stopSummaryRequestByKey.set(key, requestSeq)
+      for (const taskId of uniqueIds) stopSummaryRequestByTaskId.set(taskId, requestSeq)
+      const request: Promise<TaskStopSummaryView[]> = (async () => {
+        try {
+          const summaries = await window.ade.tasks.stopSummaries(uniqueIds)
+          set((s) => {
+            const next = { ...s.taskStopSummaryByTaskId }
+            for (const summary of summaries) {
+              if (stopSummaryRequestByTaskId.get(summary.taskId) === requestSeq) {
+                next[summary.taskId] = summary
+              }
+            }
+            return { taskStopSummaryByTaskId: next }
+          })
+          return summaries
+        } catch {
+          const current = get().taskStopSummaryByTaskId
+          return uniqueIds.flatMap((id) => (current[id] ? [current[id]] : []))
+        } finally {
+          if (stopSummaryRequestByKey.get(key) === requestSeq) {
+            stopSummariesInFlight.delete(key)
+            stopSummaryRequestByKey.delete(key)
+          }
+        }
+      })()
+      stopSummariesInFlight.set(key, request)
+      return request
+    },
+
+    loadTaskCandidateChecks: async (taskIds: string[]) => {
+      const uniqueIds = [...new Set(taskIds.map((id) => String(id ?? '').trim()).filter(Boolean))].sort()
+      if (uniqueIds.length === 0 || typeof window === 'undefined' || !window.ade) return []
+      const key = uniqueIds.join(',')
+      const inFlight = candidateChecksInFlight.get(key)
+      if (inFlight) return inFlight
+
+      const requestSeq = ++candidateCheckRequestSeq
+      candidateCheckRequestByKey.set(key, requestSeq)
+      for (const taskId of uniqueIds) candidateCheckRequestByTaskId.set(taskId, requestSeq)
+      const request: Promise<TaskCandidateCheckSummaryView[]> = (async () => {
+        try {
+          const summaries = await window.ade.tasks.candidateCheckSummaries(uniqueIds)
+          set((s) => {
+            const next = { ...s.taskCandidateCheckByTaskId }
+            for (const summary of summaries) {
+              if (candidateCheckRequestByTaskId.get(summary.taskId) === requestSeq) {
+                next[summary.taskId] = summary
+              }
+            }
+            return { taskCandidateCheckByTaskId: next }
+          })
+          return summaries
+        } catch {
+          const current = get().taskCandidateCheckByTaskId
+          return uniqueIds.flatMap((id) => (current[id] ? [current[id]] : []))
+        } finally {
+          if (candidateCheckRequestByKey.get(key) === requestSeq) {
+            candidateChecksInFlight.delete(key)
+            candidateCheckRequestByKey.delete(key)
+          }
+        }
+      })()
+      candidateChecksInFlight.set(key, request)
       return request
     },
 

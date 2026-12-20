@@ -1,12 +1,29 @@
-import { AGENT_ROLES, type AgentRun, type Asset, type Task } from '@shared/contracts'
+import type {
+  AgentRun,
+  Asset,
+  CandidateCheckState,
+  Task,
+  TaskCandidateCheckSummaryView,
+  TaskStopSummaryView
+} from '@shared/contracts'
+import { taskCollaborationOwner } from '@shared/task-collaboration-view-contracts'
+import { candidateCheckSummary, selectCurrentCandidateAssets } from '@shared/candidate-checks'
+import { isUnresolvedStopBlockReason } from '@shared/stop-reconciliation'
 import { sortBoardTasks } from './board-columns'
 
 /**
- * 六阶段看板投影（V1.5-01，SPEC §4.1–§4.3）。
+ * 六阶段看板投影（V1.5-01，SPEC §4.1–§4.3；审查 FIX-02 / FIX-05 修正）。
  *
- * 阶段是 TaskStatus 与检查证据的只读投影结果：首版保留七种 TaskStatus，
- * 不新增持久化 TaskStage。任何卡片只进入一个主列；cancelled 归档，
- * 由视图提供显式筛选。开关 boardStages 默认关闭，关闭后恢复四列。
+ * 阶段是 TaskStatus 与检查证据的只读投影结果：保留七种 TaskStatus，不新增持久化 TaskStage。
+ * - pending_verification 是资产「待核验」，不是自动检查排队：宿主已允许验收（status=review）
+ *   且当前候选无失败检查时进入待验收并计入 review 关注；只有未允许验收且候选仍在核验时才在待检查。
+ * - 退回（status=todo）回到待分配/已分配列，被退回的旧候选只作历史说明，不再把卡片留在「检查排队中」；
+ *   但 review 状态下当前候选检查失败仍留在待检查并标阻塞（不把 review 简单提到失败检查之前）。
+ * - 责任人判定直接复用共享 taskCollaborationOwner；候选与检查优先消费宿主批量摘要，
+ *   摘要未到达时才以共享 candidate-checks 和同 Run 资产作本地回退；
+ * - 停止风险优先采用宿主批量摘要（覆盖任意 Run.stopBlockedReason 与租约阻断），无摘要时回退 runs 证据；
+ * - 取消任务默认归档，但仍有停止风险时保留 blocked 关注并在两个看板的对账风险区可见，不随归档隐藏；
+ * - focus 与 reasons 均在单卡内去重，summarizeStageFocus 按 projectId+taskId 去重后计数。
  */
 
 export type BoardStageId =
@@ -77,15 +94,19 @@ export const BOARD_STAGE_COLUMNS: BoardStageColumn[] = [
 ]
 
 export interface TaskStageEvidence {
-  /** 本任务的候选产物（宿主已按 taskId / targetArtifactId 过滤） */
+  /** 本任务的当前候选产物（宿主摘要未到达时的本地回退） */
   candidateAssets?: Asset[]
-  /** 本任务的运行记录（仅缓存命中时提供；含停止证据） */
+  /** 宿主按当前 Run 完整产物清单计算的检查摘要；提供时优先于本地候选回退 */
+  candidateCheck?: CandidateCheckState
+  /** 本任务的运行记录（含停止证据） */
   runs?: AgentRun[]
+  /** 宿主批量停止风险摘要；提供时优先于本地 runs 缓存判定 */
+  stopSummary?: Pick<TaskStopSummaryView, 'stopUnverified' | 'reason'> | undefined
 }
 
 export interface TaskStageProjection {
   stage: BoardStageId
-  /** 关注类别：阻塞 / 需要你 / 失败 / 待验收，一个任务可命中多项 */
+  /** 关注类别：阻塞 / 需要你 / 失败 / 待验收；单卡内不重复 */
   focus: FocusCategory[]
   /** needs_you、failed 恢复有效阶段后仍保留的关注标记 */
   attention: boolean
@@ -94,22 +115,21 @@ export interface TaskStageProjection {
   blocked: boolean
   /** 停止请求未核实：禁用重试与资源转交，先对账 */
   stopUnverified: boolean
+  /** 危险动作（重派 / 转交）当前不可用：与 stopUnverified 同源，显式给卡片与测试消费 */
+  dangerActionsBlocked: boolean
   /** 检查已通过而宿主尚未提交 review：保持原阶段并显示等待提交 */
   awaitingSubmit: boolean
-  /** 旧版 assignee 与角色同名等歧义：展示原值并标记待核实 */
+  /** 旧版 assignee 与角色同名等歧义：展示原值并标记待核实；明确「未指派」不算歧义 */
   assigneeUnverified: boolean
-  /** 卡片副标题：排队 / 检查中 / 等待处理 / 对账提示等区分 */
+  /** 单卡内去重后的原因/状态说明列表 */
+  reasons: string[]
+  /** 卡片副标题：reasons 用「；」连接（无内容时为 null） */
   note: string | null
 }
 
-/** 派工默认值与角色名不能独立证明已分配（Manager 会把 agentRole 写入 assignee） */
-const UNASSIGNED_ASSIGNEE_LABEL = '未指派'
-
+/** 派工默认值与角色名不能独立证明已分配（与 taskCollaborationOwner 同一实现） */
 export function isAllocatedAssignee(assignee: string): boolean {
-  const name = typeof assignee === 'string' ? assignee.trim() : ''
-  if (!name || name === UNASSIGNED_ASSIGNEE_LABEL) return false
-  if ((AGENT_ROLES as readonly string[]).includes(name)) return false
-  return true
+  return taskCollaborationOwner(assignee).owner !== null
 }
 
 function normalizeNote(reason: string | null | undefined): string | null {
@@ -117,201 +137,237 @@ function normalizeNote(reason: string | null | undefined): string | null {
   return trimmed ? trimmed : null
 }
 
-/** 停止证据持久化在 Run 上；按最近一次运行判定是否仍未核实 */
-function findStopUnverified(runs: AgentRun[] | undefined): boolean {
-  if (!runs || runs.length === 0) return false
-  const ordered = [...runs].sort((a, b) =>
-    a.startedAt === b.startedAt ? a.id.localeCompare(b.id) : a.startedAt.localeCompare(b.startedAt)
-  )
-  const latest = ordered[ordered.length - 1]
-  return Boolean(latest.stopBlockedReason && latest.stopBlockedReason.trim())
+function pushUnique(list: string[], item: string | null | undefined): void {
+  if (item && !list.includes(item)) list.push(item)
 }
 
-/** 运行或任务已启动的证据（runs 仅缓存命中时提供，task.startedAt 兜底） */
+function latestLocalStopReason(runs: AgentRun[] | undefined): string | null {
+  if (!runs || runs.length === 0) return null
+  const withStop = runs.filter(
+    (run) => run.stopBlockedReason !== null && run.stopBlockedReason !== undefined
+  )
+  if (withStop.length === 0) return null
+  withStop.sort((a, b) =>
+    a.startedAt === b.startedAt ? a.id.localeCompare(b.id) : a.startedAt.localeCompare(b.startedAt)
+  )
+  const latest = withStop[withStop.length - 1]!
+  return normalizeNote(latest.stopBlockedReason)
+}
+
+function localRunsHaveStopBlock(runs: AgentRun[] | undefined): boolean {
+  return Boolean(runs?.some((run) => run.stopBlockedReason !== null && run.stopBlockedReason !== undefined))
+}
+
 function hasLaunchEvidence(task: Task, runs: AgentRun[] | undefined): boolean {
   if (runs && runs.length > 0) return true
   return Boolean(task.startedAt)
 }
 
-function candidateCheckState(
-  assets: Asset[] | undefined
-): { pending: boolean; failed: boolean; verified: boolean } {
-  if (!assets || assets.length === 0) {
-    return { pending: false, failed: false, verified: false }
-  }
-  const pending = assets.some((a) => a.verificationStatus === 'pending_verification')
-  const failed = assets.some(
-    (a) => a.verificationStatus === 'missing_source' || a.verificationStatus === 'unplayable'
+/** 当前候选版本：与宿主签收门禁 currentCandidateAssets 共用同一选择规则 */
+export function selectCandidateAssets(
+  task: Task,
+  assets: Asset[],
+  runs?: readonly AgentRun[]
+): Asset[] {
+  return selectCurrentCandidateAssets(task, assets, (runId) =>
+    runs?.find((run) => run.id === runId) ?? null
   )
-  const verified = assets.every((a) => a.verificationStatus === 'verified')
-  return { pending, failed, verified }
-}
-
-function joinNotes(parts: Array<string | null | undefined>): string | null {
-  const joined = parts
-    .map((part) => (typeof part === 'string' ? part.trim() : ''))
-    .filter(Boolean)
-    .join('；')
-  return joined || null
 }
 
 /**
- * §4.2 投影顺序（1→5）：
- * 1. cancelled 归档、done 完成（未结清费用或停止风险保留对账提示）；
- * 2. 仅匹配当前候选版本的检查记录：排队/进行中/失败未决/报告缺失留在待检查，失败标记阻塞；
- * 3. review 且满足检查前提进入待验收；未声明检查要求的历史任务沿用现有规则；
- * 4. needs_you、failed 恢复最近有效阶段（已启动 → 有效指派 → 待分配）并附关注标记；
- * 5. running 进入执行中；todo 仅在确有分配时进入已分配。
+ * §4.2 投影顺序：
+ * 1. cancelled 归档、done 完成（未结清费用或停止风险保留对账提示与 blocked 关注；取消任务有停止风险不归零）；
+ * 2. review 状态先核检查前提：当前候选失败检查留在待检查并标阻塞，否则进入待验收并计入 review 关注；
+ * 3. needs_you / failed 恢复最近有效阶段并附关注标记；
+ * 4. running 按当前候选状态进入执行中/待检查；todo 回到已分配或待分配（旧候选只留历史说明）。
  */
 export function projectTaskStage(
   task: Task,
   evidence: TaskStageEvidence = {}
 ): TaskStageProjection {
-  const base: TaskStageProjection = {
-    stage: 'backlog',
-    focus: [],
-    attention: false,
-    failed: false,
-    blocked: false,
-    stopUnverified: false,
-    awaitingSubmit: false,
-    assigneeUnverified: false,
-    note: null
+  const runs = evidence.runs
+  const owner = taskCollaborationOwner(task.assignee)
+  const allocated = owner.owner !== null
+  const assigneeUnverified = owner.unverified
+
+  const rawBlockedReason = normalizeNote(task.blockedReason)
+  const nonStopBlockedReason =
+    rawBlockedReason && !isUnresolvedStopBlockReason(rawBlockedReason) ? rawBlockedReason : null
+
+  let stopUnverified: boolean
+  let stopReason: string | null
+  if (evidence.stopSummary) {
+    stopUnverified = evidence.stopSummary.stopUnverified
+    stopReason = evidence.stopSummary.reason
+  } else {
+    const taskStopReason = rawBlockedReason && isUnresolvedStopBlockReason(rawBlockedReason) ? rawBlockedReason : null
+    stopUnverified = Boolean(taskStopReason) || localRunsHaveStopBlock(runs)
+    stopReason = taskStopReason ?? latestLocalStopReason(runs) ?? (stopUnverified ? 'Run 存在未核实的停止阻断' : null)
+  }
+
+  const stopParts = (): string[] => {
+    const parts: string[] = []
+    if (stopUnverified) {
+      pushUnique(parts, stopReason)
+      pushUnique(parts, '停止待核实（禁用重试与转交）')
+    }
+    return parts
+  }
+
+  const baseFocus = (): Set<FocusCategory> => {
+    const set = new Set<FocusCategory>()
+    if (nonStopBlockedReason || stopUnverified) set.add('blocked')
+    return set
+  }
+
+  const baseParts = (): string[] => {
+    const parts: string[] = []
+    pushUnique(parts, nonStopBlockedReason)
+    for (const part of stopParts()) pushUnique(parts, part)
+    return parts
+  }
+
+  const result = (input: {
+    stage: BoardStageId
+    focusSet: ReadonlySet<FocusCategory>
+    parts: string[]
+    attention?: boolean
+    failed?: boolean
+    blocked?: boolean
+    stopUnverified?: boolean
+    awaitingSubmit?: boolean
+  }): TaskStageProjection => {
+    const resolvedStop = input.stopUnverified ?? stopUnverified
+    return {
+      stage: input.stage,
+      focus: [...input.focusSet],
+      attention: input.attention ?? false,
+      failed: input.failed ?? false,
+      blocked: input.blocked ?? false,
+      stopUnverified: resolvedStop,
+      dangerActionsBlocked: resolvedStop,
+      awaitingSubmit: input.awaitingSubmit ?? false,
+      assigneeUnverified,
+      reasons: input.parts,
+      note: input.parts.length > 0 ? input.parts.join('；') : null
+    }
   }
 
   if (task.status === 'cancelled') {
-    return { ...base, stage: 'archived' }
+    // 干净取消保持归档且无关注；仍有停止风险时保留 blocked 关注与对账入口，由视图在对账风险区展示
+    if (!stopUnverified) {
+      return result({ stage: 'archived', focusSet: new Set(), parts: [], stopUnverified: false })
+    }
+    return result({
+      stage: 'archived',
+      focusSet: new Set<FocusCategory>(['blocked']),
+      parts: stopParts(),
+      attention: true,
+      blocked: true,
+      stopUnverified: true
+    })
   }
-
-  const runs = evidence.runs
-  const stopUnverified = findStopUnverified(runs)
-  const allocated = isAllocatedAssignee(task.assignee)
-  const trimmedAssignee = task.assignee?.trim() ?? ''
-  const assigneeUnverified = Boolean(trimmedAssignee) && !allocated
-  const blockedReason = normalizeNote(task.blockedReason)
-  const check = candidateCheckState(evidence.candidateAssets)
-  const focus: FocusCategory[] = []
-  if (blockedReason || stopUnverified || check.failed) focus.push('blocked')
 
   if (task.status === 'done') {
-    // 未结清费用：有费用记录但宿主未确认入账；停止风险：最近运行停止未核实
     const costUnclear = task.actualCostUsd > 0 && task.actualCostRecorded === false
-    const note = joinNotes([
-      costUnclear ? '费用待对账' : null,
-      stopUnverified ? '停止待核实' : null
-    ])
-    if (note) focus.push('blocked')
-    return {
-      ...base,
+    const parts = baseParts()
+    if (costUnclear) pushUnique(parts, '费用待对账')
+    const focusSet = baseFocus()
+    if (costUnclear) focusSet.add('blocked')
+    return result({
       stage: 'done',
-      blocked: Boolean(note),
-      stopUnverified,
-      focus,
-      note
-    }
+      focusSet,
+      parts,
+      blocked: costUnclear || nonStopBlockedReason !== null || stopUnverified
+    })
   }
 
-  // 规则 2：检查排队中或失败未决留在待检查；已启动返工则新运行回到执行中，旧报告只存历史
-  if (check.pending || check.failed) {
-    const reworkRunning = check.failed && task.status === 'running'
-    return {
-      ...base,
-      stage: reworkRunning ? 'running' : 'checking',
-      blocked: check.failed || Boolean(blockedReason) || stopUnverified,
-      stopUnverified,
-      assigneeUnverified,
-      focus,
-      note: joinNotes([
-        reworkRunning ? '检查未通过，返工中' : check.pending ? '检查排队中' : '检查未通过，等待处理',
-        blockedReason,
-        stopUnverified ? '停止待核实' : null
-      ])
-    }
-  }
+  const candidateAssets = evidence.candidateAssets
+  const check = evidence.candidateCheck ?? candidateCheckSummary(candidateAssets)
 
-  // 规则 3：宿主已允许验收（status review）；历史任务未声明检查要求时沿用现有规则
   if (task.status === 'review') {
-    if (!focus.includes('review')) focus.push('review')
-    return {
-      ...base,
-      stage: 'review',
-      blocked: Boolean(blockedReason) || stopUnverified,
-      stopUnverified,
-      assigneeUnverified,
-      focus,
-      note: joinNotes([blockedReason, stopUnverified ? '停止待核实' : null])
+    if (check.failed) {
+      // 不可把 review 简单提到所有失败检查之前：当前候选检查失败未决留在待检查并标阻塞
+      const focusSet = baseFocus()
+      focusSet.add('blocked')
+      const parts = baseParts()
+      pushUnique(parts, '检查未通过，等待处理')
+      return result({ stage: 'checking', focusSet, parts, blocked: true })
     }
+    const focusSet = baseFocus()
+    focusSet.add('review')
+    const parts = baseParts()
+    if (check.pending) pushUnique(parts, '候选待人工核验')
+    return result({
+      stage: 'review',
+      focusSet,
+      parts,
+      blocked: nonStopBlockedReason !== null || stopUnverified
+    })
   }
 
-  // 规则 4：needs_you、failed 恢复最近有效阶段并附关注标记
   if (task.status === 'needs_you' || task.status === 'failed') {
     const failed = task.status === 'failed'
     const started = hasLaunchEvidence(task, runs)
     const stage: BoardStageId = started ? 'running' : allocated ? 'assigned' : 'backlog'
-    if (failed) {
-      if (!focus.includes('failed')) focus.push('failed')
-    } else if (!focus.includes('needs_you')) {
-      focus.push('needs_you')
+    const focusSet = baseFocus()
+    focusSet.add(failed ? 'failed' : 'needs_you')
+    const parts = baseParts()
+    if (check.failed) {
+      focusSet.add('blocked')
+      pushUnique(parts, '检查未通过')
     }
-    return {
-      ...base,
+    if (check.verified) pushUnique(parts, '检查已通过，等待提交验收')
+    return result({
       stage,
+      focusSet,
+      parts,
       attention: true,
       failed,
-      blocked: Boolean(blockedReason) || stopUnverified || check.failed,
-      stopUnverified,
-      assigneeUnverified,
-      focus,
-      note: joinNotes([
-        blockedReason,
-        stopUnverified ? '停止待核实（禁用重试与转交）' : null,
-        check.verified ? '检查已通过，等待提交验收' : null
-      ])
-    }
+      blocked: focusSet.has('blocked')
+    })
   }
 
-  // 规则 5：running 进入执行中；报告通过而宿主尚未提交 review 时保持原阶段，显示等待提交
   if (task.status === 'running') {
-    const awaitingSubmit = check.verified
-    return {
-      ...base,
-      stage: 'running',
-      blocked: Boolean(blockedReason) || stopUnverified,
-      stopUnverified,
-      awaitingSubmit,
-      assigneeUnverified,
-      focus,
-      note: joinNotes([
-        blockedReason,
-        stopUnverified ? '停止待核实' : null,
-        awaitingSubmit ? '检查已通过，等待提交验收' : null
-      ])
+    const focusSet = baseFocus()
+    const parts = baseParts()
+    if (check.failed) {
+      focusSet.add('blocked')
+      pushUnique(parts, '检查未通过，返工中')
+      return result({ stage: 'running', focusSet, parts, blocked: true })
     }
+    if (check.pending) {
+      pushUnique(parts, '检查排队中')
+      return result({
+        stage: 'checking',
+        focusSet,
+        parts,
+        blocked: nonStopBlockedReason !== null || stopUnverified
+      })
+    }
+    const awaitingSubmit = check.verified
+    if (awaitingSubmit) pushUnique(parts, '检查已通过，等待提交验收')
+    return result({
+      stage: 'running',
+      focusSet,
+      parts,
+      awaitingSubmit,
+      blocked: focusSet.has('blocked')
+    })
   }
 
-  // todo：仅确有分配时进入已分配
-  return {
-    ...base,
+  // todo：仅确有分配时进入已分配；被退回任务尚未重启时回到待执行列，旧候选只作历史说明
+  const focusSet = baseFocus()
+  const parts = baseParts()
+  if (task.reviewFeedback?.trim()) pushUnique(parts, '已退回待返工')
+  if (check.failed) pushUnique(parts, '上次候选检查未通过')
+  if (assigneeUnverified) pushUnique(parts, '负责人待核实')
+  return result({
     stage: allocated ? 'assigned' : 'backlog',
-    blocked: Boolean(blockedReason) || stopUnverified,
-    stopUnverified,
-    assigneeUnverified,
-    focus,
-    note: joinNotes([
-      blockedReason,
-      stopUnverified ? '停止待核实' : null,
-      assigneeUnverified ? '负责人待核实' : null
-    ])
-  }
-}
-
-/** 当前候选版本：优先 targetArtifactId 精确匹配，历史任务回退到任务关联产物 */
-export function selectCandidateAssets(task: Task, assets: Asset[]): Asset[] {
-  if (task.targetArtifactId) {
-    const matched = assets.filter((a) => a.id === task.targetArtifactId)
-    if (matched.length > 0) return matched
-  }
-  return assets.filter((a) => a.taskId === task.id)
+    focusSet,
+    parts,
+    blocked: focusSet.has('blocked')
+  })
 }
 
 export interface StageFocusSummary {
@@ -323,49 +379,95 @@ export interface StageFocusSummary {
 export function summarizeStageFocus(
   entries: Array<{ task: Task; projection: TaskStageProjection }>
 ): StageFocusSummary {
+  const mergedByTask = new Map<string, Set<FocusCategory>>()
+  for (const { task, projection } of entries) {
+    const key = `${task.projectId}:${task.id}`
+    let categories = mergedByTask.get(key)
+    if (!categories) {
+      categories = new Set<FocusCategory>()
+      mergedByTask.set(key, categories)
+    }
+    for (const category of projection.focus) categories.add(category)
+  }
+
   const counts: Record<FocusCategory, number> = {
     blocked: 0,
     needs_you: 0,
     failed: 0,
     review: 0
   }
-  const distinct = new Set<string>()
-  for (const { task, projection } of entries) {
-    if (projection.focus.length === 0) continue
-    distinct.add(`${task.projectId}:${task.id}`)
-    for (const category of projection.focus) {
-      counts[category] += 1
-    }
+  let total = 0
+  for (const categories of mergedByTask.values()) {
+    if (categories.size === 0) continue
+    total += 1
+    for (const category of categories) counts[category] += 1
   }
-  return { counts, total: distinct.size }
+  return { counts, total }
 }
 
 export interface StageBoardModel {
   columns: Array<{ col: BoardStageColumn; tasks: Task[] }>
-  /** cancelled 归档：不占主列，由显式筛选展示 */
+  /** cancelled 归档：不占主列，由显式筛选展示；有停止风险的由对账风险区常驻展示 */
   archived: Task[]
   projections: Map<string, TaskStageProjection>
   focus: StageFocusSummary
 }
 
+type RunsLookup = Map<string, AgentRun[]> | Record<string, AgentRun[]>
+type StopLookup = Map<string, TaskStopSummaryView> | Record<string, TaskStopSummaryView>
+type CandidateCheckLookup = Map<string, TaskCandidateCheckSummaryView> | Record<string, TaskCandidateCheckSummaryView>
+
+function lookupRuns(lookup: RunsLookup | undefined, taskId: string): AgentRun[] | undefined {
+  if (!lookup) return undefined
+  return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
+}
+
+function lookupStopSummary(
+  lookup: StopLookup | undefined,
+  taskId: string
+): TaskStopSummaryView | undefined {
+  if (!lookup) return undefined
+  return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
+}
+
+function lookupCandidateCheck(
+  lookup: CandidateCheckLookup | undefined,
+  taskId: string
+): TaskCandidateCheckSummaryView | undefined {
+  if (!lookup) return undefined
+  return lookup instanceof Map ? lookup.get(taskId) : lookup[taskId]
+}
+
 /**
  * §4.1 项目视图与全局组合视图共用的阶段计算与计数规则。
- * 同一输入在两处得到同一投影，保证 AT40 的两处阶段一致。
+ * 同一输入在两处得到同一投影，保证 AT40 / AT42 的两处阶段与关注计数一致。
  */
 export function buildStageBoardModel(
   tasks: Task[],
   assets: Asset[],
-  runsByTaskId?: Map<string, AgentRun[]>
+  runsByTaskId?: RunsLookup,
+  stopSummaryByTaskId?: StopLookup,
+  candidateCheckByTaskId?: CandidateCheckLookup
 ): StageBoardModel {
   const projections = new Map<string, TaskStageProjection>()
   const entries: Array<{ task: Task; projection: TaskStageProjection }> = []
   const archived: Task[] = []
   const active: Task[] = []
+  const allRuns = runsByTaskId
+    ? runsByTaskId instanceof Map
+      ? [...runsByTaskId.values()].flat()
+      : Object.values(runsByTaskId).flat()
+    : []
 
   for (const task of tasks) {
+    const runs = lookupRuns(runsByTaskId, task.id)
+    const candidatePoolRuns = runs ?? (allRuns.length > 0 ? allRuns.filter((run) => run.taskId === task.id) : undefined)
+    const candidateCheck = lookupCandidateCheck(candidateCheckByTaskId, task.id)
     const projection = projectTaskStage(task, {
-      candidateAssets: selectCandidateAssets(task, assets),
-      runs: runsByTaskId?.get(task.id)
+      candidateAssets: candidateCheck ? undefined : selectCandidateAssets(task, assets, candidatePoolRuns),
+      candidateCheck,
+      runs,
+      stopSummary: lookupStopSummary(stopSummaryByTaskId, task.id)
     })
     projections.set(task.id, projection)
     entries.push({ task, projection })
@@ -382,4 +484,20 @@ export function buildStageBoardModel(
   }))
 
   return { columns, archived, projections, focus: summarizeStageFocus(entries) }
+}
+
+/**
+ * 归档后仍需人工对账的任务（取消但停止风险未解除）：在两个看板里默认展示在对账风险区，
+ * 不随「显示已取消」开关隐藏；可按当前关注筛选条件进一步过滤。
+ */
+export function selectStageReconcileTasks(
+  model: StageBoardModel,
+  focusTaskIds?: ReadonlySet<string> | null
+): Task[] {
+  return model.archived.filter((task) => {
+    const projection = model.projections.get(task.id)
+    if (!projection || (!projection.stopUnverified && !projection.attention)) return false
+    if (focusTaskIds && !focusTaskIds.has(task.id)) return false
+    return true
+  })
 }

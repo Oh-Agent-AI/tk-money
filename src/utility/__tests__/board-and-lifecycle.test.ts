@@ -271,7 +271,8 @@ describe('Board, Sprint, State Machine, Approval Binding & Legacy Migration (P0)
     const rejectedTask = store.reviewTask({
       taskId: contentTask.id,
       decision: 'reject',
-      feedback: '前 3 秒钩子画面节奏偏慢，需重新剪辑'
+      feedback: '前 3 秒钩子画面节奏偏慢，需重新剪辑',
+      candidateArtifactId: store.getTask(contentTask.id)!.targetArtifactId
     })
     expect(rejectedTask.status).toBe('todo')
     expect(store.listAgentRuns(contentTask.id).filter((run) => run.status === 'running')).toHaveLength(0)

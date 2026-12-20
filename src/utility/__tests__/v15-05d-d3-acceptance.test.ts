@@ -465,7 +465,8 @@ describe('05D D3 · 复审修正（D3-01 / D3-03）', () => {
       taskId: s.task.id,
       decision: 'reject',
       actor: 'user',
-      feedback: FEEDBACK
+      feedback: FEEDBACK,
+      candidateArtifactId: s.store.getTask(s.task.id)!.targetArtifactId
     })
     return { run, outcome, rejected }
   }
@@ -587,7 +588,13 @@ describe('05D D3 · 复审修正（D3-01 / D3-03）', () => {
       if (!s.register(run.runId).ok) throw new Error('登记失败')
       s.store.transitionTask({ taskId: s.task.id, toStatus: 'review', actor: 'user' })
       // 退回 → 新运行 → 新候选 → 验收通过：这一轮返工已经结束
-      s.store.reviewTask({ taskId: s.task.id, decision: 'reject', actor: 'user', feedback: FEEDBACK })
+      s.store.reviewTask({
+        taskId: s.task.id,
+        decision: 'reject',
+        actor: 'user',
+        feedback: FEEDBACK,
+        candidateArtifactId: s.store.getTask(s.task.id)!.targetArtifactId
+      })
       const second = s.addRun({ tag: 'second' })
       s.addOutputs(second.runId, second.itemIds[0]!, '简报（返工版）：「样本组共 20 人」，出处见材料 A 第 1 页。')
       const registered = s.register(second.runId)

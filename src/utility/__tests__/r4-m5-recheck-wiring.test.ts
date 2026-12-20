@@ -207,7 +207,13 @@ describe('M5-E 写入路径自动触发确定性 recheck', () => {
     store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'growth_analyst', reason: '交付待验收' })
     expect(recheckEvents(order.id)).toHaveLength(0)
 
-    store.reviewTask({ taskId: task.id, decision: 'reject', feedback: '来源不足，退回补做', actor: 'ceo-1' })
+    store.reviewTask({
+      taskId: task.id,
+      decision: 'reject',
+      feedback: '来源不足，退回补做',
+      actor: 'ceo-1',
+      candidateArtifactId: store.getTask(task.id)!.targetArtifactId
+    })
     const events = recheckEvents(order.id)
     expect(events).toHaveLength(1)
     const payload = recheckEventPayload(events[0])

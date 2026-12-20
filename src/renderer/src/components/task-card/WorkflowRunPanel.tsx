@@ -5,9 +5,10 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { workflowDecisionRelayNote } from '@renderer/lib/workflow-decision'
 import type { InlineFeedback } from './meta'
 import {
-  shouldPollWorkflowStatus,
+  WORKFLOW_STATUS_POLL_MS,
   workflowActionInputOf,
-  workflowRunPanelViewOf
+  workflowRunPanelViewOf,
+  workflowStatusPollIntervalMs
 } from './workflow-run-view'
 import { startWorkflowStatusRefresh } from './workflow-run-refresh'
 
@@ -23,8 +24,8 @@ import { startWorkflowStatusRefresh } from './workflow-run-refresh'
  * 05D D4 复审修正 D4-03：后台状态变化后自动刷新，逻辑在 workflow-run-refresh.ts：
  * - 复用会话状态推送（window.ade.agentSession.onStatus）：本项目里有 Agent 会话状态变化
  *   （工作流派出的调用开始 / 结束）就重拉一次，连着来的推送合并成一次；
- * - 面板级轻量轮询：批次没到终态时每 3 秒重拉，到终态就停——管家转达决定、取消传导这类
- *   不经过 Agent 会话的变化靠它；
+ * - 面板级轻量轮询：批次没到终态时每 3 秒重拉；终态且覆盖完整就停；终态但覆盖异常时每 30 秒
+ *   低频复查，数据损坏不会维持正常执行中的轮询频率；
  * - 手动刷新：头部按钮随时可点；
  * - 旧请求不覆盖新状态：同一个任务只让最后一次请求的结果落地（store 里的请求序号）。
  */
@@ -45,17 +46,18 @@ export function WorkflowRunPanel({
   reloadRef.current = () => void loadWorkflowStatus(taskId)
   const taskProjectId = useAdeStore((s) => s.tasks.find((task) => task.id === taskId)?.projectId ?? null)
   const projectId = taskProjectId ?? view?.projectId ?? null
-  const polling = !view || shouldPollWorkflowStatus(view)
+  const pollMs = !view ? WORKFLOW_STATUS_POLL_MS : workflowStatusPollIntervalMs(view)
   useEffect(() => {
     const refresh = startWorkflowStatusRefresh({
       reload: () => reloadRef.current(),
-      subscribe: (onStatus) => window.ade.agentSession.onStatus(onStatus)
+      subscribe: (onStatus) => window.ade.agentSession.onStatus(onStatus),
+      pollMs: pollMs ?? WORKFLOW_STATUS_POLL_MS
     })
     refresh.setProject(projectId)
-    refresh.setPolling(polling)
+    refresh.setPolling(pollMs !== null)
     reloadRef.current()
     return () => refresh.stop()
-  }, [taskId, projectId, polling])
+  }, [taskId, projectId, pollMs])
 
   const refreshButton = (
     <button
@@ -183,7 +185,9 @@ export function WorkflowRunPanel({
       </div>
 
       <div className="space-y-0.5">
-        <div className="text-[10px] font-medium text-fg-muted">产物候选（待验收）</div>
+        <div className="text-[10px] font-medium text-fg-muted" data-testid="workflow-candidate-heading">
+          {panel.candidateHeading}
+        </div>
         {panel.candidateLines.length === 0 ? (
           <p className="text-[11px] text-fg-muted leading-relaxed">还没有已落库的候选输出。</p>
         ) : (

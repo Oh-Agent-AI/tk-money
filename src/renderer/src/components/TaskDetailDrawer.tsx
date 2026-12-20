@@ -371,6 +371,12 @@ export function TaskDetailDrawer() {
             hasActiveApproval={hasActiveApproval}
             onFeedback={setBannerFeedback}
             onChanged={handleActionChanged}
+            onOpenRunHistory={() => {
+              setDetailsOpen(true)
+              requestAnimationFrame(() => {
+                document.getElementById('task-run-history')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              })
+            }}
           />
 
           {/* 05D D4：工作流任务的运行面板（修订 / 清单进度 / 回执 / 候选与当前可用动作） */}
@@ -492,14 +498,16 @@ export function TaskDetailDrawer() {
             {detailsOpen && (
               <div className="px-3 pb-3 pt-1 space-y-3 border-t border-border">
                 <BasicInfoEditor task={task} onFeedback={setBannerFeedback} onChanged={handleActionChanged} />
-                <RunHistoryList
-                  task={task}
-                  taskRuns={taskRuns}
-                  capability={capability}
-                  isRunning={hasActiveRun}
-                  onFeedback={setBannerFeedback}
-                  onChanged={handleActionChanged}
-                />
+                <div id="task-run-history">
+                  <RunHistoryList
+                    task={task}
+                    taskRuns={taskRuns}
+                    capability={capability}
+                    isRunning={hasActiveRun}
+                    onFeedback={setBannerFeedback}
+                    onChanged={handleActionChanged}
+                  />
+                </div>
                 <ArtifactVersionList
                   task={task}
                   linkedArtifacts={linkedArtifacts}

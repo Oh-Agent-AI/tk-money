@@ -263,7 +263,8 @@ describe('V1.5-02 AT43 检查失败不能签收，只有通过检查的版本能
     const rejected = store.reviewTask({
       taskId: task.id,
       decision: 'reject',
-      feedback: '清单缺少账号维度，退回补齐'
+      feedback: '清单缺少账号维度，退回补齐',
+      candidateArtifactId: store.getTask(task.id)!.targetArtifactId
     })
     expect(rejected.status).toBe('todo')
     const rejectLog = store

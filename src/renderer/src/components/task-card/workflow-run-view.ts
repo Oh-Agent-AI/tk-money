@@ -43,7 +43,15 @@ const ITEM_STATE_LABEL: Record<WorkflowTaskStatusView['items'][number]['state'],
   needs_review: '缺必需产物',
   completed: '已完成',
   failed: '失败',
-  cancelled: '已取消'
+  cancelled: '已取消',
+  missing: '记录缺失'
+}
+
+const CANDIDATE_HEADING: Record<WorkflowTaskStatusView['candidateStage'], string> = {
+  pending_review: '产物候选（待验收）',
+  accepted: '产物候选（已签收）',
+  returned: '产物候选（已退回，待返工更新）',
+  not_in_review: '产物候选（尚未进入验收）'
 }
 
 /** 面板上的一个按钮：动作原样带着，点击时按它组装宿主入参。 */
@@ -63,20 +71,33 @@ export interface WorkflowRunPanelView {
   readonly receiptLines: readonly string[]
   /** 候选与版本（D3）：条目 × 输出键 → 资产版本与摘要。 */
   readonly candidateLines: readonly string[]
+  /** 候选区标题：按任务真实验收状态变化（待验收 / 已签收 / 已退回 / 尚未进入验收），不固定写待验收。 */
+  readonly candidateHeading: string
   readonly buttons: readonly WorkflowRunButtonView[]
 }
 
 export function workflowRunPanelViewOf(
   view: WorkflowTaskStatusView
 ): WorkflowRunPanelView {
-  const itemLines = view.items.map((item) => {
-    const decision = item.pendingDecision
-      ? `（等决定：步骤 ${item.pendingDecision.stepId}，可选动作 ${item.pendingDecision.actions.join('/')}，${decisionConfirmationLabel(item.pendingDecision)}）`
-      : ''
-    const failure = item.error ? `（原因：${item.error}）` : ''
-    return `${item.itemId}：${ITEM_STATE_LABEL[item.state]}${decision}${failure}`
-  })
+  const missing = [...new Set(view.missingItemIds)]
+  const extra = [...new Set(view.extraItemIds)]
+  const itemLines = [
+    ...view.items.map((item) => {
+      if (item.state === 'missing') {
+        return `${item.itemId}：记录缺失（冻结清单内条目，库中无记录，不计入完成）`
+      }
+      const decision = item.pendingDecision
+        ? `（等决定：步骤 ${item.pendingDecision.stepId}，可选动作 ${item.pendingDecision.actions.join('/')}，${decisionConfirmationLabel(item.pendingDecision)}）`
+        : ''
+      const failure = item.error ? `（原因：${item.error}）` : ''
+      return `${item.itemId}：${ITEM_STATE_LABEL[item.state]}${decision}${failure}`
+    }),
+    ...extra.map(
+      (itemId) => `${itemId}：清单外/重复条目（不在冻结清单中或有重复记录，不计入完成）`
+    )
+  ]
   const receiptLines = view.items.map((item) => {
+    if (item.state === 'missing') return `${item.itemId}：条目记录缺失，回执状态未知`
     // null 是「库里的投影，未知」，不是「没有」：如实写未知
     const unresolved =
       item.unresolvedCalls === null ? '未知（库里的投影）' : `${item.unresolvedCalls} 笔未决`
@@ -90,12 +111,25 @@ export function workflowRunPanelViewOf(
         : '尚未登记资产（可幂等重试登记）'
     return `${candidate.itemId} / ${candidate.outputKey} → ${asset} · 摘要 ${candidate.sha256.slice(0, 12)}`
   })
-  return {
-    summaryLine:
-      `修订 ${view.revision} · 清单 ${view.items.length} 条 · ` +
+
+  // FIX-04：分母永远是冻结清单 declaredCount。覆盖不完整时绝不输出「全部完成」标签，列出缺失/多出 ID。
+  const summaryLine = view.coverageOk
+    ? `修订 ${view.revision} · 清单 ${view.declaredCount} 条 · ` +
       `成功 ${view.completedCount} / 失败 ${view.failedCount} / 阻塞 ${view.blockedCount} · ` +
       `${workflowBatchStatusLabel(view.batchStatus)}` +
-      (view.cancelled ? ' · 已登记取消意图' : ''),
+      (view.cancelled ? ' · 已登记取消意图' : '')
+    : [
+        `修订 ${view.revision}`,
+        `冻结清单 ${view.declaredCount} 条（落库 ${view.storedCount} 条）`,
+        `已完成 ${view.completedCount}/${view.declaredCount}（成功 ${view.completedCount} / 失败 ${view.failedCount} / 阻塞 ${view.blockedCount}）`,
+        missing.length > 0 ? `缺少 ${missing.length} 项：${missing.join('、')}` : '条目集合与冻结清单不一致',
+        ...(extra.length > 0 ? [`清单外/重复 ${extra.length} 项：${extra.join('、')}`] : []),
+        '覆盖不完整，不可整批签收',
+        ...(view.cancelled ? ['已登记取消意图'] : [])
+      ].join(' · ')
+
+  return {
+    summaryLine,
     sourceNote:
       view.source === 'memory'
         ? '本实例正在推进，回执与推进次数是实时数。'
@@ -103,6 +137,7 @@ export function workflowRunPanelViewOf(
     itemLines,
     receiptLines,
     candidateLines,
+    candidateHeading: CANDIDATE_HEADING[view.candidateStage],
     buttons: view.availableActions.map((action) => ({ action, label: action.label }))
   }
 }
@@ -115,13 +150,21 @@ const TERMINAL_BATCH_STATUSES: ReadonlySet<WorkflowTaskStatusView['batchStatus']
   'cancelled'
 ])
 
-/** 还没有视图就不轮询；批次没到终态（推进中、停在审批、取消中、待处理）才跟着后台变化刷新。 */
-export function shouldPollWorkflowStatus(view: WorkflowTaskStatusView | null | undefined): boolean {
-  return view !== null && view !== undefined && !TERMINAL_BATCH_STATUSES.has(view.batchStatus)
-}
-
 /** 面板轮询的间隔：轻量只读查询，比任务详情的运行列表轮询慢。 */
 export const WORKFLOW_STATUS_POLL_MS = 3000
+
+/** 终态但冻结清单覆盖异常时只低频复查；手动刷新不受这个间隔限制。 */
+export const WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS = 30_000
+
+export function workflowStatusPollIntervalMs(view: WorkflowTaskStatusView | null | undefined): number | null {
+  if (view === null || view === undefined) return null
+  if (!TERMINAL_BATCH_STATUSES.has(view.batchStatus)) return WORKFLOW_STATUS_POLL_MS
+  return view.coverageOk ? null : WORKFLOW_STATUS_COVERAGE_ERROR_POLL_MS
+}
+
+export function shouldPollWorkflowStatus(view: WorkflowTaskStatusView | null | undefined): boolean {
+  return workflowStatusPollIntervalMs(view) !== null
+}
 
 /** 连着来的会话状态推送合并成一次重拉。 */
 export const WORKFLOW_STATUS_EVENT_DEBOUNCE_MS = 300

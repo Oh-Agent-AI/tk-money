@@ -1,8 +1,9 @@
 import { PackageApprovalDetails } from './PackageApprovalDetails'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertCircle, Check, CheckCircle2, Loader2, Play, ShieldCheck, Square, X, XCircle } from 'lucide-react'
 import type { Approval, ExecutorCapability, Task, AgentRun } from '@shared/contracts'
 import { isWorkflowAcceptedResult } from '@shared/contracts'
+import { canAutoExecute } from '@shared/execution'
 import { isUnresolvedStopBlockReason } from '@shared/stop-reconciliation'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { ROLE_META, type InlineFeedback } from './meta'
@@ -15,7 +16,8 @@ export function QuickActions({
   pendingApproval,
   hasActiveApproval,
   onFeedback,
-  onChanged
+  onChanged,
+  onOpenRunHistory
 }: {
   task: Task
   capability: ExecutorCapability | null
@@ -25,6 +27,7 @@ export function QuickActions({
   hasActiveApproval: boolean
   onFeedback: (feedback: InlineFeedback) => void
   onChanged: () => void
+  onOpenRunHistory?: () => void
 }) {
   const {
     runTaskExecutor,
@@ -35,13 +38,33 @@ export function QuickActions({
     resolveApproval,
     reviewTask
   } = useAdeStore()
+  const assets = useAdeStore((s) => s.assets)
+
+  const loadTaskStopSummaries = useAdeStore((s) => s.loadTaskStopSummaries)
+  const stopSummary = useAdeStore((s) => s.taskStopSummaryByTaskId[task.id])
+  const cachedTaskRuns = useAdeStore((s) => s.taskRunsByTaskId[task.id])
+
+  useEffect(() => {
+    void loadTaskStopSummaries([task.id])
+  }, [task.id, task.updatedAt, loadTaskStopSummaries])
 
   const roleMeta = ROLE_META[task.agentRole]
   const canExecute = Boolean(capability?.supported)
+  // 退回只有自动执行角色才会尝试立即返工；人工/Workflow 任务的按钮如实叫「退回修改」
+  const autoExecuteTask = canAutoExecute(task)
   const canCancel = Boolean(capability?.supportsCancel)
   const showReviewActions = task.status === 'review'
-  // REL-10：停止未确认/在途未结算的任务在人工核实前不能重新派工，这里给出唯一的解除入口
-  const stopBlocked = isUnresolvedStopBlockReason(task.blockedReason)
+  // REL-10 + FIX-05：停止未确认/在途未结算可能只记在 Run.stopBlockedReason 或租约上，同样禁用重派并给解除入口
+  const runStopBlocked = (cachedTaskRuns ?? []).some(
+    (run) => run.stopBlockedReason !== null && run.stopBlockedReason !== undefined
+  )
+  const stopBlocked =
+    isUnresolvedStopBlockReason(task.blockedReason) ||
+    stopSummary?.stopUnverified === true ||
+    runStopBlocked
+  const stopReasonText = isUnresolvedStopBlockReason(task.blockedReason)
+    ? task.blockedReason
+    : stopSummary?.reason ?? activeRun?.stopBlockedReason ?? '该任务存在未核实的停止记录（Run 或资源租约），需先人工对账'
 
   const [startingRun, setStartingRun] = useState(false)
   const [cancellingRun, setCancellingRun] = useState(false)
@@ -51,6 +74,7 @@ export function QuickActions({
   const [reviewFeedback, setReviewFeedback] = useState('')
   const [reviewValidationError, setReviewValidationError] = useState<string | null>(null)
   const [reviewing, setReviewing] = useState(false)
+  const [reworkRunId, setReworkRunId] = useState<string | null>(null)
   const reviewTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [reconcileNote, setReconcileNote] = useState('')
   const [reconcileValidationError, setReconcileValidationError] = useState<string | null>(null)
@@ -166,23 +190,38 @@ export function QuickActions({
     }
     setReviewValidationError(null)
     setReviewing(true)
+    setReworkRunId(null)
     try {
-      const res: unknown = await reviewTask({
+      const candidateVersionNo = task.targetArtifactId
+        ? assets.find((asset) => asset.id === task.targetArtifactId)?.versionNo
+        : undefined
+      const res = await reviewTask({
         taskId: task.id,
         decision,
         feedback: trimmed || undefined,
         actor: 'user',
-        // V1.5-02 AT43：审批绑定候选版本——带上卡片上显示的候选，返工换了候选时宿主拒绝旧审批签收新产物
-        ...(decision === 'approve' ? { candidateArtifactId: task.targetArtifactId } : {})
+        // AT43 + FIX-01：批准与退回都带上界面看到的候选与版本，旧窗口迟到决定由宿主拒绝并刷新
+        candidateArtifactId: task.targetArtifactId ?? null,
+        ...(candidateVersionNo !== undefined ? { candidateVersionNo } : {})
       })
       const storeErr = useAdeStore.getState().error
       if (res === null || storeErr) {
         onFeedback({ tone: 'error', text: storeErr || '操作失败，请检查输入与状态约束后重试' })
       } else {
-        onFeedback({
-          tone: 'success',
-          text: decision === 'approve' ? '验收通过，任务状态已更新' : '已退回并重新执行，退回理由已记录'
-        })
+        const receipt = res.receipt
+        // FIX-03：只有确有运行回执（rework === 'started'）才用绿色成功提示已启动/已返工；
+        // 排队与待修改用警告色说明尚未执行，启动失败用错误色且说明退回本身已记录。
+        const tone =
+          receipt.decision === 'approve' || receipt.rework === 'started'
+            ? 'success'
+            : receipt.rework === 'start_failed'
+              ? 'error'
+              : 'warning'
+        onFeedback({ tone, text: receipt.message })
+        if (receipt.decision === 'reject') {
+          setReworkRunId(receipt.runId)
+          await loadTaskRuns(task.id)
+        }
         setReviewFeedback('')
         onChanged()
       }
@@ -221,7 +260,16 @@ export function QuickActions({
   // 停止未核实的任务在人工对账前不能重新派工：不给"启动执行"入口，避免点下去只得到一条阻断报错
   const showStart = canExecute && !isRunning && !stopBlocked
   const showCancel = canCancel && activeRun !== null
-  const showRequestApproval = !hasActiveApproval
+  // 发布审批只对 publish 任务有意义，且宿主 publish.ts / publish-binding.ts 强制要求账号轨道、目标产物与可发布状态
+  const publishTerminal = task.status === 'done' || task.status === 'cancelled' || task.status === 'failed'
+  const publishMissing: string[] = []
+  if (!task.accountTrackId) publishMissing.push('目标账号轨道')
+  if (!task.targetArtifactId) publishMissing.push('已绑定的目标产物')
+  if (publishTerminal) publishMissing.push('任务当前处于终态，需先重新打开')
+  const canRequestPublishApproval = task.taskType === 'publish' && publishMissing.length === 0
+  const showRequestApproval = !hasActiveApproval && canRequestPublishApproval && !showReviewActions
+  const showPublishMissingNote =
+    !hasActiveApproval && task.taskType === 'publish' && !canRequestPublishApproval && !showReviewActions
   const showPendingApproval = pendingApproval !== null
 
   return (
@@ -229,7 +277,7 @@ export function QuickActions({
       {stopBlocked && (
         <div className="space-y-2">
           <div className="text-[11px] font-medium text-foreground">停止待核实</div>
-          <p className="text-[11px] text-fg-subtle leading-relaxed break-words">{task.blockedReason}</p>
+          <p className="text-[11px] text-fg-subtle leading-relaxed break-words">{stopReasonText}</p>
           <p className="text-[11px] text-fg-muted leading-relaxed">
             确认前请先核实该任务的执行确实已经停止、没有仍在进行的操作。确认后会释放它占用的资源并允许重新执行；不会自动重新执行。
           </p>
@@ -304,9 +352,24 @@ export function QuickActions({
               className="px-3.5 py-1.5 rounded-lg bg-danger-surface hover:opacity-90 border border-danger-fg/30 disabled:opacity-45 text-danger-fg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <XCircle className="w-3.5 h-3.5" />
-              退回并重新执行
+              {autoExecuteTask ? '退回并重新执行' : '退回修改'}
             </button>
           </div>
+          {reworkRunId && (
+            <div className="flex items-center gap-2 text-[11px] text-fg-muted">
+              <span>本次返工运行：#{reworkRunId.slice(0, 12)}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void loadTaskRuns(task.id)
+                  onOpenRunHistory?.()
+                }}
+                className="text-primary hover:underline cursor-pointer font-medium"
+              >
+                查看运行记录
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -389,7 +452,7 @@ export function QuickActions({
         </div>
       )}
 
-      {showRequestApproval && !showReviewActions && (
+      {showRequestApproval && (
         <div className="flex items-center justify-end">
           <button
             type="button"
@@ -401,6 +464,11 @@ export function QuickActions({
             发起发布审批
           </button>
         </div>
+      )}
+      {showPublishMissingNote && (
+        <p className="text-[11px] text-fg-muted leading-relaxed text-right">
+          发起发布审批前请先补齐：{publishMissing.join('、')}
+        </p>
       )}
     </div>
   )

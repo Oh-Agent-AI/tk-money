@@ -14,17 +14,21 @@
  * 05D D4 复审修正 D4-02：动作入口先核对运行登记在这个任务名下、修订一致、条目在清单里。
  */
 import type { WorkflowTaskActionView, WorkflowTaskStatusView } from '../../shared/workflow-view-contracts'
-import { declaresWorkflowExecution } from '../db/task-lifecycle'
+import { declaresWorkflowExecution, latestWorkflowReviewDecision } from '../db/task-lifecycle'
 import {
   listWorkflowItemOutputs,
   listWorkflowItems,
   listWorkflowRuns,
+  workflowBatchStatus,
   workflowBatchTerminal,
-  workflowRunBatchStatus,
   type WorkflowBatchStatus
 } from '../db/workflow-runs'
-import { getProjectWorkflowHost, isWorkflowRunLocal, type WorkflowHostDeps } from './workflow-host'
-import { workflowDecisionConfirmationView } from '../bot/workflow-decision-approval'
+import {
+  peekLocalWorkflowRunStatus,
+  type RunItemStatus,
+  type WorkflowHostDeps
+} from './workflow-host'
+import { createWorkflowDecisionConfirmationLookup } from '../bot/workflow-decision-approval'
 import type { AdeStore } from '../db/store'
 
 /** 本进程推进时才看得到的实时细节；库里-only 的运行全部按未知（null）处理。 */
@@ -42,42 +46,32 @@ const storedItemDetail: LiveItemDetail = {
   error: null
 }
 
-/**
- * 本进程协调器里这个条目的实时细节。读不到（宿主没装配、运行不在本进程、库已关闭）
- * 一律按库里投影处理，不抛出——查询是只读路径，不能因为装配缺失而失败。
- */
+type ConfirmationLookup = ReturnType<typeof createWorkflowDecisionConfirmationLookup>
+
+/** 用每次视图刷新只取一次的协调器快照与审批索引组装单条实时细节（O(1) 查表，不再逐条 status / 扫审批）。 */
 function liveItemDetailOf(
-  store: AdeStore,
-  projectId: string,
   runId: string,
   itemId: string,
-  deps: WorkflowHostDeps | undefined
+  liveByItemId: ReadonlyMap<string, RunItemStatus>,
+  lookupConfirmation: ConfirmationLookup
 ): LiveItemDetail {
-  if (!deps || !isWorkflowRunLocal(store, projectId, runId)) return storedItemDetail
-  try {
-    const entry = getProjectWorkflowHost(store, projectId, deps).coordinator.status(runId).items
-      .find((item) => item.itemId === itemId)
-    if (!entry) return storedItemDetail
-    const review = entry.pendingReview
-    const confirmation = review
-      ? workflowDecisionConfirmationView(store, projectId, runId, itemId, review)
-      : null
-    return {
-      unresolvedCalls: entry.unresolvedCalls?.length ?? null,
-      drives: entry.drives,
-      pendingDecision: review
-        ? {
-            stepId: review.stepId,
-            actions: review.actions,
-            candidateDigest: review.candidateDigest,
-            approvalId: confirmation!.approvalId,
-            approvalStatus: confirmation!.approvalStatus
-          }
-        : null,
-      error: entry.error ?? null
-    }
-  } catch {
-    return storedItemDetail
+  const entry = liveByItemId.get(itemId)
+  if (!entry) return storedItemDetail
+  const review = entry.pendingReview
+  const confirmation = review ? lookupConfirmation(runId, itemId, review) : null
+  return {
+    unresolvedCalls: entry.unresolvedCalls?.length ?? null,
+    drives: entry.drives,
+    pendingDecision: review && confirmation
+      ? {
+          stepId: review.stepId,
+          actions: review.actions,
+          candidateDigest: review.candidateDigest,
+          approvalId: confirmation.approvalId,
+          approvalStatus: confirmation.approvalStatus
+        }
+      : null,
+    error: entry.error ?? null
   }
 }
 
@@ -139,11 +133,54 @@ export function buildWorkflowTaskStatusView(
     .filter((candidate) => candidate.projectId === task.projectId)
     .at(-1)
   if (!run) return null
-  const local = deps ? isWorkflowRunLocal(store, task.projectId, run.id) : false
+  // FIX-06：每次视图刷新只取一次协调器实时快照与一次审批索引（不逐条调 status()、不逐停靠扫全项目审批）
+  const liveStatus = deps ? peekLocalWorkflowRunStatus(store, task.projectId, run.id) : null
+  const local = liveStatus !== null
+  const liveByItemId = new Map((liveStatus?.items ?? []).map((item) => [item.itemId, item]))
+  const lookupConfirmation = createWorkflowDecisionConfirmationLookup(store, task.projectId)
+
+  // FIX-04：分母与条目行以冻结清单（run.items）为准；库里的行按 itemId 索引对齐，缺失行显式标 missing
   const rows = listWorkflowItems(store, run.id)
-  const batchStatus = workflowRunBatchStatus(store, run.id)
-  const items = rows.map((row) => {
-    const live = liveItemDetailOf(store, task.projectId, run.id, row.itemId, deps)
+  const rowsById = new Map<string, (typeof rows)[number]>()
+  const duplicateIds = new Set<string>()
+  for (const row of rows) {
+    if (rowsById.has(row.itemId)) {
+      duplicateIds.add(row.itemId)
+      continue
+    }
+    rowsById.set(row.itemId, row)
+  }
+  const declaredIds = run.items.map((item) => item.itemId)
+  const declaredSet = new Set(declaredIds)
+  const declaredUniqueCount = new Set(declaredIds).size
+  const missingItemIds = [...new Set(declaredIds)].filter((itemId) => !rowsById.has(itemId))
+  const extraIds: string[] = []
+  for (const row of rows) {
+    if (!declaredSet.has(row.itemId) && !extraIds.includes(row.itemId)) extraIds.push(row.itemId)
+  }
+  for (const itemId of duplicateIds) {
+    if (!extraIds.includes(itemId)) extraIds.push(itemId)
+  }
+  const coverageOk =
+    missingItemIds.length === 0 &&
+    extraIds.length === 0 &&
+    rows.length === declaredIds.length &&
+    declaredUniqueCount === declaredIds.length
+
+  const batchStatus = workflowBatchStatus(run.cancelRequestedAt !== null, rows.map((row) => row.state))
+  const items: WorkflowTaskStatusView['items'][number][] = run.items.map((spec) => {
+    const row = rowsById.get(spec.itemId)
+    if (!row) {
+      return {
+        itemId: spec.itemId,
+        state: 'missing',
+        unresolvedCalls: null,
+        drives: null,
+        pendingDecision: null,
+        error: '冻结清单内条目缺少落库记录'
+      }
+    }
+    const live = local ? liveItemDetailOf(run.id, row.itemId, liveByItemId, lookupConfirmation) : storedItemDetail
     return {
       itemId: row.itemId,
       state: row.state,
@@ -160,6 +197,16 @@ export function buildWorkflowTaskStatusView(
     assetVersion: row.assetVersion,
     sha256: row.sha256
   }))
+  const lastReview = latestWorkflowReviewDecision(store, task.id)
+  const candidateStage: WorkflowTaskStatusView['candidateStage'] =
+    task.status === 'review'
+      ? 'pending_review'
+      : task.status === 'done'
+        ? 'accepted'
+        : lastReview?.decision === 'rejected'
+          ? 'returned'
+          : 'not_in_review'
+
   return {
     taskId: task.id,
     projectId: task.projectId,
@@ -172,6 +219,13 @@ export function buildWorkflowTaskStatusView(
     cancelled: run.cancelRequestedAt !== null,
     source: local ? 'memory' : 'stored',
     items,
+    declaredCount: run.items.length,
+    storedCount: rows.length,
+    coverageOk,
+    missingItemIds,
+    extraItemIds: extraIds,
+    taskStatus: task.status,
+    candidateStage,
     completedCount: items.filter((item) => item.state === 'completed').length,
     failedCount: items.filter((item) => item.state === 'failed').length,
     blockedCount: items.filter(

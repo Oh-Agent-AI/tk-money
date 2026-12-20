@@ -451,6 +451,7 @@ export interface Asset {
   versionNo: number
   inputHash: string | null
   outputLabel: string | null
+  /** 文件技术核验状态；人工业务认可由任务验收记录表达，当前交付版本由 task.targetArtifactId 表达。 */
   verificationStatus: AssetVerificationStatus
   kind:
     | 'raw_footage'
@@ -636,11 +637,15 @@ export interface ReviewTaskInput {
   feedback?: string
   actor?: string
   /**
-   * V1.5-02 AT43：审批人所审阅的候选版本，取卡片或详情上显示的任务 targetArtifactId；
-   * null 表示审批时任务没有绑定候选。验收通过时宿主核对它仍是当前候选——返工换了
-   * 候选，旧审批不能签收新产物。省略表示调用方没有可绑定的候选，沿用原有核验。
+   * V1.5-02 AT43 / 审查 FIX-01：审批人所审阅的候选版本，取卡片或详情上显示的任务 targetArtifactId；
+   * null 表示审批时任务没有绑定候选。验收通过与退回都由宿主核对它仍是当前候选——返工换了
+   * 候选，旧窗口的决定不能作用于新产物。
+   * 验收通过在省略时沿用原有核验（兼容历史内部调用）；退回在任务已有绑定候选（targetArtifactId
+   * 非空）时必须携带非空 candidateArtifactId，只有历史无候选任务允许省略或传 null。
    */
   candidateArtifactId?: string | null
+  /** 调用方看到的候选产物版本号（asset.versionNo）；提供时宿主一并核对。 */
+  candidateVersionNo?: number
 }
 
 /**
@@ -648,6 +653,39 @@ export interface ReviewTaskInput {
  * 渲染层据此识别这类冲突：刷新数据让卡片显示当前候选，同时保留操作说明。
  */
 export const REVIEW_CANDIDATE_CHANGED_PREFIX = '候选版本已变化：'
+
+/**
+ * 审查 FIX-03：退回后的真实执行结果，不把一个 todo 状态描述成已重新执行。
+ * - not_applicable：本次不是退回（验收通过）；
+ * - pending_manual：已退回待修改，未自动启动（人工任务、不可自动执行、缺可用 Runtime、或工作流自动启动未开启）；
+ * - queued：已进入队列，等待 Project Loop 调度（尚未启动运行）；
+ * - started：已启动返工，有真实运行回执（runId 非空）；
+ * - start_failed：退回已生效，但返工未能启动或该次运行失败。
+ */
+export type ReviewReworkState =
+  | 'not_applicable'
+  | 'pending_manual'
+  | 'queued'
+  | 'started'
+  | 'start_failed'
+
+export interface ReviewTaskReceipt {
+  readonly decision: 'approve' | 'reject'
+  readonly taskStatus: TaskStatus
+  readonly candidateArtifactId: string | null
+  readonly candidateVersionNo: number | null
+  readonly rework: ReviewReworkState
+  /** 面向用户的如实说明：含未启动原因、排队状态、运行标识或失败原因 */
+  readonly message: string
+  /** 本次返工相关的 AgentRun id（有真实运行记录才非空） */
+  readonly runId: string | null
+  readonly runStatus: AgentRunStatus | null
+}
+
+export interface ReviewTaskResult {
+  readonly task: Task
+  readonly receipt: ReviewTaskReceipt
+}
 
 export interface Sprint {
   id: string
@@ -743,6 +781,29 @@ export type RunTaskExecutorResult = { task: Task; run: AgentRun } | WorkflowAcce
 /** 05D D2：区分「工作流已登记」与「通用执行器跑完」。 */
 export function isWorkflowAcceptedResult(result: RunTaskExecutorResult): result is WorkflowAcceptedResult {
   return 'kind' in result && result.kind === 'workflow_accepted'
+}
+
+/**
+ * 审查 FIX-05：宿主批量返回的单任务未解决停止风险摘要（看板与对账入口共用）。
+ * stopUnverified 覆盖宿主任务/运行停止门禁与 Worker 租约停止阻断；界面据此提示对账并禁用重试/转交。
+ */
+export interface CandidateCheckState {
+  readonly pending: boolean
+  readonly failed: boolean
+  readonly verified: boolean
+}
+
+export interface TaskCandidateCheckSummaryView extends CandidateCheckState {
+  readonly taskId: string
+  readonly projectId: string
+  readonly candidateArtifactIds: readonly string[]
+}
+
+export interface TaskStopSummaryView {
+  readonly taskId: string
+  readonly projectId: string
+  readonly stopUnverified: boolean
+  readonly reason: string | null
 }
 
 export interface AgentRun {

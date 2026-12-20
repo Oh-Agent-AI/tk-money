@@ -19,9 +19,9 @@ import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
 import {
+  createWorkflowDecisionConfirmationLookup,
   recordWorkflowDecisionRelay,
   verifyWorkflowDecisionConfirmation,
-  workflowDecisionConfirmationView,
   type WorkflowDecisionConfirmationView
 } from './workflow-decision-approval'
 
@@ -427,12 +427,13 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
         }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
         const status = host.coordinator.status(row.id)
-        // 待审条目带上这次停靠的确认卡：人裁决了没有，决定能不能转达
+        // 待审条目带上这次停靠的确认卡：人裁决了没有，决定能不能转达（FIX-06：一次快照索引，O(1) 查询）
+        const lookupConfirmation = createWorkflowDecisionConfirmationLookup(store, projectId)
         const items = status.items.map((item) =>
           itemViewOf(
             item,
             item.pendingReview
-              ? workflowDecisionConfirmationView(store, projectId, row.id, item.itemId, item.pendingReview)
+              ? lookupConfirmation(row.id, item.itemId, item.pendingReview)
               : NO_CONFIRMATION
           )
         )

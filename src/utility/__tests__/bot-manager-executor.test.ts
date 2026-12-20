@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -258,6 +258,20 @@ describe('Manager 管理动作真实执行器', () => {
       agentRole: 'coordinator',
       title: '需要返工'
     })
+    const candidatePath = join(tempDir, 'manager-rework-candidate.md')
+    writeFileSync(candidatePath, '# 已有候选\n', 'utf8')
+    const candidate = store.createAsset({
+      projectId,
+      taskId: reworkTask.id,
+      runId: null,
+      kind: 'document',
+      filePath: candidatePath,
+      sha256: 'manager-rework-candidate',
+      versionNo: 1,
+      verificationStatus: 'pending_verification',
+      metadataJson: '{}'
+    })
+    store.updateTask({ taskId: reworkTask.id, targetArtifactId: candidate.id })
     const inReview = store.transitionTask({ taskId: reworkTask.id, toStatus: 'review', actor: 'bot' })
     const reworkTool = createManagerActionTool({
       store,
@@ -278,6 +292,12 @@ describe('Manager 管理动作真实执行器', () => {
     expect(store.getTask(reworkTask.id)?.status).toBe('todo')
     expect(store.getTask(reworkTask.id)?.reviewFeedback).toContain('缺少引用来源')
     expect(restarts).toBe(1)
+    const reworkAudit = store.listAuditLogs(projectId, 50, reworkTask.id)
+      .find((log) => log.action === 'task.review_rejected')
+    expect(JSON.parse(String(reworkAudit?.afterJson ?? '{}'))).toMatchObject({
+      rejectedArtifactId: candidate.id,
+      rejectedArtifactVersionNo: 1
+    })
 
     const publishTask = store.createTask({
       projectId,

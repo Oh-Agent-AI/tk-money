@@ -8,7 +8,7 @@
  * partial / paused / running / cancelling / cancelled 各有具体的拒绝理由（§7.1）。
  * 普通任务一列以既有断言为准，另加明确的「无回归」对照。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { WorkflowKit } from '../../shared/workflow/kit-contract'
 import type { ConfirmedPlan, RunItemSpec } from '../workflow/confirmation'
 import { registerWorkflowRun, updateWorkflowItemState } from '../db/workflow-runs'
@@ -118,7 +118,12 @@ describe('V1.5-05C AT38 · 普通任务（无 Workflow 运行）无回归', () =
       // 拒绝路径不受影响：退回待开始
       const other = store.createTask({ projectId, title: '普通任务：验收退回', agentRole: 'coordinator' })
       store.transitionTask({ taskId: other.id, toStatus: 'review', actor: 'user' })
-      const back = store.reviewTask({ taskId: other.id, decision: 'reject', feedback: '重做' })
+      const back = store.reviewTask({
+        taskId: other.id,
+        decision: 'reject',
+        feedback: '重做',
+        candidateArtifactId: store.getTask(other.id)!.targetArtifactId
+      })
       expect(back.status).toBe('todo')
     } finally {
       store.close()
@@ -505,6 +510,54 @@ describe('V1.5-05C AT38 · 复审修正 WF-11（同一毫秒登记的运行按�
       ])
       store.transitionTask({ taskId: accepted.id, toStatus: 'review', actor: 'user' })
       expect(store.reviewTask({ taskId: accepted.id, decision: 'approve', feedback: '重跑成功，签收' }).status).toBe('done')
+    } finally {
+      store.close()
+    }
+  })
+})
+
+
+describe('R3 · Workflow 最终验收事务复核', () => {
+  it('R2-02：SAVEPOINT 前批次由 succeeded 变为 failed 时，事务内拒绝签收且 Task 保持 review', () => {
+    const store = setup()
+    try {
+      const projectId = store.listProjects()[0]!.id
+      const task = store.createTask({
+        projectId,
+        title: 'Workflow 事务边界状态变化',
+        taskType: 'general',
+        agentRole: 'coordinator'
+      })
+      const runId = registerRun(store, projectId, { requestId: 'r3-workflow-race', taskId: task.id })
+      shapeItems(store, runId, ['completed'])
+      store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'user' })
+      expect(workflowAcceptanceRejectionReason(store, store.getTask(task.id)!)).toBeNull()
+
+      let injected = false
+      const originalExec = store.db.exec.bind(store.db)
+      const execSpy = vi.spyOn(store.db, 'exec').mockImplementation((sql: string) => {
+        if (!injected && sql.startsWith('SAVEPOINT')) {
+          injected = true
+          store.db.prepare("UPDATE workflow_items SET state = 'failed' WHERE run_id = ? AND item_id = 'only'").run(runId)
+        }
+        originalExec(sql)
+      })
+      try {
+        expect(() => store.reviewTask({
+          taskId: task.id,
+          decision: 'approve',
+          actor: 'user',
+          feedback: '尝试签收'
+        })).toThrow('全部失败')
+      } finally {
+        execSpy.mockRestore()
+      }
+
+      expect(injected).toBe(true)
+      expect(store.getTask(task.id)!.status).toBe('review')
+      expect(store.getWorkflowItem(runId, 'only')?.state).toBe('failed')
+      expect(workflowAcceptanceRejectionReason(store, store.getTask(task.id)!)).toContain('全部失败')
+      expect(store.listAuditLogs(projectId, 100, task.id).some((log) => log.action === 'task.review_approved')).toBe(false)
     } finally {
       store.close()
     }

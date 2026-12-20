@@ -15,9 +15,13 @@ import {
   buildNeedsYouItems,
   formatNeedsYouTime,
   groupNeedsYouItems,
+  reviewActionFeedbackOf,
+  shouldParseReviewActionFeedback,
   type NeedsYouAction,
   type NeedsYouItem
 } from '@renderer/lib/needs-you-items'
+import { InlineFeedbackBox } from '@renderer/components/task-card/FeedbackBanner'
+import type { InlineFeedback } from '@renderer/components/task-card/meta'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   useGlobalPortfolioStore,
@@ -279,6 +283,7 @@ export function NeedsYouDrawer() {
   const [scopeFilter, setScopeFilter] = useState<'all' | 'current'>('all')
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [notice, setNotice] = useState<InlineFeedback | null>(null)
 
   useEffect(() => {
     if (!needsYouOpen) return
@@ -425,14 +430,32 @@ export function NeedsYouDrawer() {
         ? drafts[entryKey]
         : undefined
     setBusyKey(actionKey)
-    void Promise.resolve(action.act(payload)).finally(() => {
-      setBusyKey((current) => (current === actionKey ? null : current))
-      setDrafts((prev) => {
-        const next = { ...prev }
-        delete next[entryKey]
-        return next
+    void Promise.resolve()
+      .then(() => action.act(payload))
+      .then((result) => {
+        if (entry.item.kind === 'review' && shouldParseReviewActionFeedback(result)) {
+          const feedback = reviewActionFeedbackOf(result, useAdeStore.getState().error)
+          setNotice({ tone: feedback.tone, text: feedback.text })
+          if (!feedback.applied) return
+        } else if (useAdeStore.getState().error) {
+          setNotice({ tone: 'error', text: useAdeStore.getState().error! })
+          return
+        }
+        setDrafts((prev) => {
+          const next = { ...prev }
+          delete next[entryKey]
+          return next
+        })
       })
-    })
+      .catch((err) => {
+        setNotice({
+          tone: 'error',
+          text: err instanceof Error ? err.message : String(err)
+        })
+      })
+      .finally(() => {
+        setBusyKey((current) => (current === actionKey ? null : current))
+      })
   }
 
   const handleOpenTask = (entry: CrossProjectEntry) => {
@@ -545,6 +568,7 @@ export function NeedsYouDrawer() {
 
         {/* Scrollable Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
+          {notice && <InlineFeedbackBox feedback={notice} />}
           {filteredEntries.length === 0 ? (
             <div className="rounded-xl border border-border bg-success-surface/50 p-5 flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 text-success-fg shrink-0" aria-hidden="true" />

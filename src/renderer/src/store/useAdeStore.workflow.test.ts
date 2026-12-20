@@ -28,6 +28,13 @@ function view(revision: number, batchStatus: WorkflowTaskStatusView['batchStatus
     completedCount: 0,
     failedCount: 0,
     blockedCount: 0,
+    declaredCount: 0,
+    storedCount: 0,
+    coverageOk: true,
+    missingItemIds: [],
+    extraItemIds: [],
+    taskStatus: 'todo',
+    candidateStage: 'not_in_review',
     candidates: [],
     availableActions: []
   }

@@ -577,7 +577,13 @@ describe('05D D3 · 复审修正（D3-02）', () => {
       const firstOutput = listWorkflowItemOutputs(fx.store, first.runId)[0]!
 
       // 退回：意见落在任务上
-      const rejected = fx.store.reviewTask({ taskId: a.id, decision: 'reject', actor: 'user', feedback: FEEDBACK })
+      const rejected = fx.store.reviewTask({
+        taskId: a.id,
+        decision: 'reject',
+        actor: 'user',
+        feedback: FEEDBACK,
+        candidateArtifactId: fx.store.getTask(a.id)!.targetArtifactId
+      })
       expect(rejected.status).toBe('todo')
       expect(rejected.reviewFeedback).toBe(FEEDBACK)
 
@@ -708,7 +714,13 @@ describe('05D D3 · 复审修正（D3-02）', () => {
       expect(listWorkerArtifactShares(fx.store, { targetTaskId: b.id })).toHaveLength(0)
 
       // 退回：没有新候选之前不能回到待验收，第一版也不会被签收
-      fx.store.reviewTask({ taskId: a.id, decision: 'reject', actor: 'user', feedback: FEEDBACK })
+      fx.store.reviewTask({
+        taskId: a.id,
+        decision: 'reject',
+        actor: 'user',
+        feedback: FEEDBACK,
+        candidateArtifactId: fx.store.getTask(a.id)!.targetArtifactId
+      })
       expect(fx.store.getTask(a.id)?.status).toBe('todo')
       expect(() => fx.store.transitionTask({ taskId: a.id, toStatus: 'review', actor: 'user' })).toThrow(/已被验收退回/)
       expect(fx.store.getAsset(firstAssetId)!.verificationStatus).not.toBe('verified')

@@ -282,6 +282,39 @@ function failedTaskToItem(
   }
 }
 
+export function shouldParseReviewActionFeedback(result: unknown): boolean {
+  return result !== undefined
+}
+
+/**
+ * 审查 FIX-01 / FIX-03：关注区执行验收/退回后的反馈判定。
+ * applied = 宿主已受理该验收决定（可清掉输入框草稿）；applied = false 表示宿主拒绝了本次决定
+ * （例如旧窗口候选版本已变），调用方保留草稿让用户能针对新版本重新提交。
+ */
+export function reviewActionFeedbackOf(
+  result: unknown,
+  storeError?: string | null
+): { applied: boolean; tone: 'success' | 'warning' | 'error'; text: string } {
+  if (result && typeof result === 'object' && 'receipt' in result) {
+    const receipt = (result as { receipt?: unknown }).receipt
+    if (receipt && typeof receipt === 'object' && 'message' in receipt) {
+      const r = receipt as { rework?: string; decision?: string; message: string }
+      const tone =
+        r.decision === 'approve' || r.rework === 'started'
+          ? 'success'
+          : r.rework === 'start_failed'
+            ? 'error'
+            : 'warning'
+      return { applied: true, tone, text: r.message }
+    }
+  }
+  return {
+    applied: false,
+    tone: 'error',
+    text: storeError?.trim() || '操作未生效，候选版本或任务状态可能已变化，请刷新后重试'
+  }
+}
+
 function reviewTaskToItem(
   task: Task,
   accountLabelById: Map<string, string>,
@@ -331,7 +364,9 @@ function reviewTaskToItem(
             taskId: task.id,
             decision: 'reject',
             feedback: reason?.trim() || undefined,
-            actor: 'user'
+            actor: 'user',
+            // FIX-01：退回同样绑定列表项所见的候选版本；旧窗口针对 A 的迟到退回不得作用于 B
+            candidateArtifactId: task.targetArtifactId
           })
       },
       {
