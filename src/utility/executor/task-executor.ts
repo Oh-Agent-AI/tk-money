@@ -18,7 +18,7 @@ import type {
 import {
   classifyExecution,
   executionRuntimeGapReason,
-  workflowPendingReason
+  workflowExecutorRefusalReason
 } from '../../shared/execution'
 import { BROWSER_MAIN_RPC_METHODS } from '../../shared/browser-harness'
 import { callMainRpc, isMainRpcAvailable } from '../browser/main-rpc'
@@ -730,10 +730,10 @@ export async function runTaskExecutor(
     const cap = getExecutorCapability(task.agentRole)
     throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器：${cap.summary}`)
   }
-  // 工作流 Kit 任务由工作流宿主启动（05D D2 接线）。通用执行器不接手：不建 Run、不改任务状态，
-  // 也不降级给 generic_agent；任务保持 todo，原因与 Loop 提示卡是同一句。
+  // 工作流 Kit 任务只由 Project Loop 的工作流启动路径启动（05D D2）。通用执行器不接手：不建 Run、
+  // 不改任务状态，也不降级给 generic_agent。
   if (dispatch.kind === 'workflow') {
-    throw new Error(workflowPendingReason(dispatch.workflow))
+    throw new Error(workflowExecutorRefusalReason(dispatch.workflow))
   }
 
   if (task.status === 'cancelled') {

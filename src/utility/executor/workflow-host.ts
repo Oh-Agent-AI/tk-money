@@ -7,7 +7,9 @@
  * 记忆化键是（store 实例，projectId）：同一连接同一项目两次取到同一个协调器；
  * 不同项目各有各的回执账本与授权清单，互不影响。依赖（执行器注册表、会话服务、数据目录、
  * 按项目的授权清单）全部从参数进来，本模块不 import 任何生产单例——测试可以注入
- * 夹具注册表与假驱动，生产装配点把真实依赖传进来（Kit 来源与 Loop 启动入口属下一轮）。
+ * 夹具注册表与假驱动，生产装配点（createUtilityRuntime）把真实依赖传进来；
+ * Loop 的启动入口在 executor/workflow-start，管家工具在 bot/tool-handlers，都从这里取宿主。
+ * 授权清单每次核对时重读装配点的来源：项目授权变了，在途运行下一次核对就按新清单判。
  *
  * 生命周期：dispose 移除记忆化条目（之后 getProjectWorkflowHost 会建一个新的协调器，
  * 库里已有的运行在新实例里按既有约定只作投影，不续跑）；宿主数据库关闭后再取，
@@ -15,7 +17,11 @@
  * 协调器的状态词汇（batchStatus、source、ItemRunState）在这里原样透出，宿主侧不另造一套。
  */
 import type { ProjectArtifactStore } from '../../shared/workflow/artifact-scope'
-import { AuthorityGrant, type AuthorityGrantEntries } from '../workflow/authority'
+import {
+  AuthorityGrant,
+  type AuthorityDeniedError,
+  type AuthorityGrantEntries
+} from '../workflow/authority'
 import { ReceiptStore } from '../workflow/receipts'
 import type {
   DecisionOutcome,
@@ -89,6 +95,53 @@ function assertStoreUsable(store: AdeStore): void {
 }
 
 /**
+ * 授权清单随来源变化（05D 规格 §4.2「项目授权变更立即作用于在途检查」）：每次核对都重读装配点
+ * 给的清单，再叠加本宿主做过的撤销。装配点后来收回的能力，在途运行下一次核对就被拒——
+ * 不必为此销毁协调器，销毁会丢掉取消信号与回执。
+ */
+class LiveAuthorityGrant extends AuthorityGrant {
+  private readonly revokedByHost = {
+    executors: new Set<string>(),
+    capabilities: new Set<string>()
+  }
+
+  constructor(
+    projectId: string,
+    private readonly source: () => AuthorityGrantEntries
+  ) {
+    super(projectId, source())
+  }
+
+  override revokeExecutor(key: string): void {
+    this.revokedByHost.executors.add(key)
+  }
+
+  override revokeCapability(name: string): void {
+    this.revokedByHost.capabilities.add(name)
+  }
+
+  override get revoked(): readonly string[] {
+    return [...this.revokedByHost.executors].sort()
+  }
+
+  override allowsExecutor(key: string): { allowed: boolean; denial?: AuthorityDeniedError } {
+    return this.snapshot().allowsExecutor(key)
+  }
+
+  override allowsCapability(name: string): { allowed: boolean; denial?: AuthorityDeniedError } {
+    return this.snapshot().allowsCapability(name)
+  }
+
+  /** 当前有效的清单：来源此刻的清单，减去本宿主撤销过的。 */
+  private snapshot(): AuthorityGrant {
+    const grant = new AuthorityGrant(this.projectId, this.source())
+    for (const key of this.revokedByHost.executors) grant.revokeExecutor(key)
+    for (const name of this.revokedByHost.capabilities) grant.revokeCapability(name)
+    return grant
+  }
+}
+
+/**
  * 按（store 实例，projectId）取本项目唯一的 Workflow 宿主。
  * 依赖只在第一次创建时生效并被记住：同一个（store，项目）之后传不同的 deps 是装配错误，
  * 直接抛出，不静默沿用第一份——两份依赖（比如两个注册表）会让「同一个协调器」名不副实。
@@ -112,7 +165,7 @@ export function getProjectWorkflowHost(
   if (!store.getProject(projectId)) {
     throw new Error(`项目 ${projectId} 不存在：Workflow 宿主挂在真实项目上，不给不存在的项目建实例`)
   }
-  const grant = new AuthorityGrant(projectId, deps.authorityFor(projectId))
+  const grant = new LiveAuthorityGrant(projectId, () => deps.authorityFor(projectId))
   const port = new WorkflowAgentDelegationPort(store, deps.sessions, deps.dataDir)
   const receiptStore = new ReceiptStore()
   const coordinator = new WorkflowRunCoordinator({
@@ -138,6 +191,39 @@ export function getProjectWorkflowHost(
     hosts.set(projectId, host)
   }
   return host
+}
+
+/**
+ * 这个运行此刻是否由本进程的协调器推进。没有本项目 的宿主、或宿主里没有这个运行（重启之后、
+ * 别的进程登记的）都返回 false：它们在库里只有投影，不续跑。运行行不存在也返回 false。
+ */
+export function isWorkflowRunLocal(store: AdeStore, projectId: string, runId: string): boolean {
+  const host = hostsByStore.get(store)?.get(projectId)
+  if (!host) return false
+  if (!store.getWorkflowRun(runId)) return false
+  return host.coordinator.status(runId).source === 'memory'
+}
+
+/**
+ * 让本进程里推进这些运行的协调器立刻停止：取消意图先落库、再发中断信号（coordinator.cancelRun 的顺序）。
+ * 不在本进程内存里的运行这里不碰——调用方已经把取消意图落了库，推进它的实例读到意图后停止派工。
+ * 返回本进程实际发出停止信号的运行数。
+ */
+export function cancelLocalWorkflowRuns(
+  store: AdeStore,
+  projectId: string,
+  runIds: readonly string[]
+): number {
+  const host = hostsByStore.get(store)?.get(projectId)
+  if (!host) return 0
+  let stopped = 0
+  for (const runId of runIds) {
+    if (!store.getWorkflowRun(runId)) continue
+    if (host.coordinator.status(runId).source !== 'memory') continue
+    host.coordinator.cancelRun(runId)
+    stopped += 1
+  }
+  return stopped
 }
 
 /**

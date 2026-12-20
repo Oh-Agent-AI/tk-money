@@ -8,10 +8,14 @@
  */
 import type { TaskExecution, WorkflowTrialSummary } from '../../shared/contracts'
 import type { WorkflowBinding } from '../../shared/execution-contract'
-import { nativeSessionRuntimeCapability, WORKFLOW_START_PENDING_MARK } from '../../shared/execution'
+import {
+  nativeSessionRuntimeCapability,
+  WORKFLOW_KIT_START_ENV,
+  WORKFLOW_START_DISABLED_MARK
+} from '../../shared/execution'
 import { SESSION_DRIVER_RUNTIMES } from '../../shared/runtime-descriptors'
 import { compileKit, type CompiledPlan } from '../workflow/compile'
-import { planRun } from '../workflow/confirmation'
+import { planRun, type RunItemSpec, type TrialPlan } from '../workflow/confirmation'
 import { digestOf } from '../workflow/canonical'
 import { kitUnavailableReason, type KitCatalog, type KitLookup } from '../workflow/kit-catalog'
 import type { KitAgentRuntime, SchemaRef, WorkflowKit } from '../../shared/workflow/kit-contract'
@@ -397,16 +401,53 @@ export function workflowTaskItemId(
   return `item-${digestOf({ kit: `${kit.id}@${kit.version}`, inputs: identities }).slice(0, 24)}`
 }
 
+/** 一次启动的完整试算：Kit 原文、编译结果、冻结清单与试算结果（05D D2 的启动路径据此登记运行）。 */
+export interface WorkflowRunPlan {
+  readonly kit: WorkflowKit
+  readonly plan: CompiledPlan
+  readonly items: readonly RunItemSpec[]
+  readonly trial: TrialPlan
+}
+
 /**
- * 现在能否启动。05D D1 启动路径未接入，结论恒为未就绪，并如实列出还缺什么：
- * agent 步骤要求的能力是否有验证记录能支撑、候选 Runtime 有没有有效的会话适配器验证。
- * 只读登记记录，不做握手；真正派发前端口还会再核对一次。
+ * 按执行契约建出可直接登记的试算：与 checkWorkflowPlanItem 走同一条目录核对、编译与输入读取；
+ * 模型配置与预算这一轮都不带（null），目标文字进 planHash。调用前应先经 checkWorkflowPlanItem 确认没有问题，
+ * 这里遇到不一致按错误抛出，不带病启动。
+ */
+export function buildWorkflowRunPlan(
+  store: WorkflowPlanCheckInput['store'],
+  projectId: string,
+  execution: TaskExecution,
+  goal: string,
+  catalog?: KitCatalog
+): WorkflowRunPlan {
+  const workflow = execution.workflow
+  if (!workflow || workflow.method.source !== 'kit') {
+    throw new Error('只有固定版本的 Kit（source=kit）可以启动')
+  }
+  const lookup = (catalog ?? builtinKitCatalog()).lookup(workflow.method.kitId, workflow.method.version)
+  if (lookup.status !== 'ok') throw new Error(lookup.reason)
+  const kit = lookup.kit
+  const plan = compileAvailable(kit)
+  const inputs = resolveInputs(store, projectId, execution)
+  if (inputs.problem) throw new Error(inputs.problem)
+  const items: RunItemSpec[] = [{ itemId: workflowTaskItemId(kit, workflow.bindings), input: inputs.values }]
+  return { kit, plan, items, trial: planRun({ plan, items, modelConfig: null, budget: null, goal }) }
+}
+
+/**
+ * 现在能否启动。启动开关关闭时一律未就绪并说明怎么打开；打开后看两件事：agent 步骤要求的能力
+ * 有没有本机验证记录能支撑、候选 Runtime 有没有有效的会话适配器验证。只读登记记录，不做握手；
+ * 真正派发前端口还会再核对一次。
  */
 export function workflowExecutionReadiness(
   store: WorkflowPlanCheckInput['store'],
   plan: CompiledPlan
 ): { readonly ready: boolean; readonly reasons: readonly string[] } {
-  const reasons = [`宿主尚未把 Task 的启动接到工作流运行（${WORKFLOW_START_PENDING_MARK}，05D D2 接入）`]
+  const reasons: string[] = []
+  if (!workflowKitPolicy().starting) {
+    reasons.push(`${WORKFLOW_START_DISABLED_MARK}（宿主开关 ${WORKFLOW_KIT_START_ENV}=1 才打开）`)
+  }
   for (const step of plan.steps) {
     if (step.type !== 'agent') continue
     const unsupported = (step.requires ?? []).filter(
@@ -426,7 +467,7 @@ export function workflowExecutionReadiness(
       )
     }
   }
-  return { ready: false, reasons }
+  return { ready: reasons.length === 0, reasons }
 }
 
 export interface WorkflowKitListing {

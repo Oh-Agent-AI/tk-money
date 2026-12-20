@@ -64,11 +64,14 @@ describe('V1.5-05C C1 · 协调器登记处', () => {
       expect(second.receiptStore).toBe(first.receiptStore)
       expect(second.port).toBe(first.port)
       expect(second.grant.projectId).toBe(project.id)
+      // 创建时问一次授权清单来源；记忆化命中不再为「取宿主」重问
+      expect(askedFor).toEqual([project.id])
       // 授权清单确实来自注入的来源：清单内的执行器放行，清单外的按 NOT_GRANTED 拒绝
       expect(second.grant.allowsExecutor('shot.plan@1.0.0').allowed).toBe(true)
       expect(second.grant.allowsExecutor('other@9.9.9').denial?.code).toBe('NOT_GRANTED')
-      // 记忆化命中时不重新问授权清单来源；dispose 之后重建才再问一次
-      expect(askedFor).toEqual([project.id])
+      // 05D D2：每次授权核对都重读来源——装配点后来收回的能力，在途运行下一次核对就被拒，不必销毁协调器
+      expect(askedFor.length).toBe(3)
+      expect(new Set(askedFor)).toEqual(new Set([project.id]))
     } finally {
       store.close()
     }

@@ -721,6 +721,28 @@ export interface PromptReferenceTrace {
   nextOffset?: number
 }
 
+/**
+ * 05D D2：启动一项工作流任务的返回值（05D 规格 §4.2「手动启动和 Manager 自动推进必须走同一路由」）。
+ * 登记之后立即返回，运行在后台推进；不是 {task, run}，不为兼容伪造 AgentRun。Project Loop、
+ * 管家入口与 IPC 用同一个形状。
+ */
+export interface WorkflowAcceptedResult {
+  kind: 'workflow_accepted'
+  taskId: string
+  runId: string
+  revision: number
+  /** 同一次启动之前已经登记过：拿回的是原运行的关联，没有新建运行。 */
+  deduplicated: boolean
+}
+
+/** 手动启动任务的返回值：普通任务带 AgentRun，工作流任务只有启动关联。 */
+export type RunTaskExecutorResult = { task: Task; run: AgentRun } | WorkflowAcceptedResult
+
+/** 05D D2：区分「工作流已登记」与「通用执行器跑完」。 */
+export function isWorkflowAcceptedResult(result: RunTaskExecutorResult): result is WorkflowAcceptedResult {
+  return 'kind' in result && result.kind === 'workflow_accepted'
+}
+
 export interface AgentRun {
   id: string
   taskId: string

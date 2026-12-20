@@ -10,6 +10,14 @@ import type {
 import { PROJECT_MEMORY_LIMITS } from '../../shared/contracts'
 import { previewPlanWithRuntime } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
+import { registerWorkflowCancelNotifier } from '../db/workflow-runs'
+import {
+  resumeWorkflowTaskStarts,
+  startWorkflowTask,
+  watchWorkflowRun,
+  type WorkflowStartOutcome
+} from '../executor/workflow-start'
+import { cancelLocalWorkflowRuns, type WorkflowHostDeps } from '../executor/workflow-host'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { writeMemoryFile } from '../memory/memory-file'
@@ -41,7 +49,8 @@ import { hasOpenHumanItems } from './task-selection'
 import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
 import { createBotToolHandlers } from './tool-handlers'
-import { runWorkflowLoop, type BotTaskRunner } from './workflow'
+import { emitManagerEvent, runWorkflowLoop, type BotTaskRunner } from './workflow'
+import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
 import {
   claimManagerEvents,
@@ -92,6 +101,7 @@ interface ProjectWorkflowState {
   cancelRequested: boolean
   activeTaskId: string | null
   failureCounts: Map<string, number>
+  /** 05D D2：循环在跑的时候有工作流运行停靠了；这一轮结束后接着再跑一轮。 */
 }
 
 export interface BotRuntimeOptions {
@@ -112,11 +122,32 @@ export interface BotRuntimeOptions {
   sessions?: BotTurnSessionPort
   /** 原生 Session 任务执行（runtimeMode=native_session）；通常与 sessions 是同一个 AgentSessionService */
   agentSessions?: NativeAgentSessionPort
+  /**
+   * 05D D2：Workflow 宿主的装配依赖。传了才能启动已确认的工作流任务、四个 Workflow 管家工具才可用；
+   * 不传时这些任务保持待办、工具如实返回未装配。循环、工具与宿主登记处共用这一个对象。
+   */
+  workflowHostDeps?: WorkflowHostDeps
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
   const { store, guardrails, dataDir, getSkills } = options
   const runTask = options.runTask ?? createDefaultBotTaskRunner(getSkills, options.agentSessions)
+  // 05D D2：工作流任务的启动路径与状态回写。依赖对象只有一个——Loop、管家工具与宿主登记处必须用同一份，
+  // 否则同一个（数据库，项目）会被宿主登记处当成两套装配。
+  const workflowHostDeps = options.workflowHostDeps
+  function syncProjectWorkflow(projectId: string): void {
+    syncWorkflowRuns({
+      store,
+      projectId,
+      ...(workflowHostDeps ? { workflowHostDeps } : {}),
+      emitManagerEvent: (event, payload) => emitManagerEvent(store, projectId, event, payload)
+    })
+  }
+  if (workflowHostDeps) {
+    registerWorkflowCancelNotifier(store, (projectId, runIds) =>
+      cancelLocalWorkflowRuns(store, projectId, runIds)
+    )
+  }
   const interpret = options.interpretConversation ?? createDefaultConversationInterpreter({ dataDir })
   const planAsync =
     options.planAsync ??
@@ -179,6 +210,47 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return wf
   }
 
+  /**
+   * 05D D2：工作流运行停靠之后立即把状态回写到任务（循环正忙着也不等它这一轮结束），
+   * 循环空闲时再唤醒它推进一轮。循环正在跑时它每一轮都按库里的现态接着推进，不重复起一轮。
+   */
+  function wakeWorkflow(projectId: string): void {
+    try {
+      syncProjectWorkflow(projectId)
+    } catch (err) {
+      console.error(`[workflow] 运行停靠后的状态回写失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!ensureWorkflow(projectId).running) startWorkflow(projectId)
+  }
+
+  /**
+   * 05D D2：工作流任务的启动入口——Project Loop、手动启动（IPC）与管家都走这一条路由。运行停靠之后
+   * 回写状态并唤醒循环。宿主没有装配 Workflow 依赖时如实拒绝，不降级给通用执行器。
+   */
+  function startWorkflowOnHost(taskId: string): WorkflowStartOutcome {
+    if (!workflowHostDeps) {
+      return {
+        kind: 'rejected',
+        code: 'WORKFLOW_START_REJECTED',
+        reason: '宿主没有装配 Workflow 执行依赖',
+        resolution: '由宿主装配后重新执行'
+      }
+    }
+    // 项目在启动时就定下来：运行停靠可能在很久之后（应用关库之后才会触发的等待不该再去读库）
+    const projectId = store.getTask(taskId)?.projectId
+    if (!projectId) {
+      return {
+        kind: 'rejected',
+        code: 'WORKFLOW_TASK_NOT_STARTABLE',
+        reason: `Task ${taskId} 不存在`,
+        resolution: '刷新任务列表后重试'
+      }
+    }
+    return startWorkflowTask(store, taskId, workflowHostDeps, {
+      onSettled: () => wakeWorkflow(projectId)
+    })
+  }
+
   function startWorkflow(projectId: string): void {
     const wf = ensureWorkflow(projectId)
     if (wf.running) return
@@ -197,6 +269,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       failureCounts: wf.failureCounts,
       onTaskStarted: (taskId) => {
         wf.activeTaskId = taskId
+      },
+      // 05D D2：宿主装配了 Workflow 依赖才启动工作流任务（与手动启动同一个入口）
+      startWorkflow: workflowHostDeps ? startWorkflowOnHost : undefined,
+      syncWorkflow: () => {
+        if (workflowHostDeps) {
+          resumeWorkflowTaskStarts(store, projectId, workflowHostDeps, {
+            onSettled: () => wakeWorkflow(projectId)
+          })
+        }
+        syncProjectWorkflow(projectId)
       }
     })
       .then((result) => {
@@ -209,7 +291,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         wf.waiting = true
         wf.activeTaskId = null
         const errMsg = err instanceof Error ? err.message : String(err)
-        appendBotText(store, projectId, `执行循环异常终止：${errMsg}`)
+        console.error(`[workflow] 执行循环异常终止：${errMsg}`)
+        try {
+          appendBotText(store, projectId, `执行循环异常终止：${errMsg}`)
+        } catch {
+          // 库已经关了（应用退出之后才触发的唤醒）：对话里记不上，不留未处理的拒绝
+        }
       })
       .finally(() => {
         try {
@@ -420,7 +507,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   // 管家动作化（spec §6.1）：五个管家级工具的宿主执行器，复用同一份 turnDeps；
   // 组装点在建好 Bot 运行时后经 AgentSessionService.setBotToolHandlers 登记。
-  const toolHandlers = createBotToolHandlers({ store, turnDeps })
+  const toolHandlers = createBotToolHandlers({
+    store,
+    turnDeps,
+    ...(workflowHostDeps ? { workflowHostDeps } : {}),
+    // 05D D2：决定或重试让运行重新推进；再停靠时把状态回写到任务并唤醒循环
+    onWorkflowAdvanced: workflowHostDeps
+      ? (projectId, runId) =>
+          watchWorkflowRun(store, projectId, runId, workflowHostDeps, () => wakeWorkflow(projectId))
+      : undefined
+  })
 
   /** 「记住：」开头的消息只认这几个前缀（全角/半角冒号），后面的内容原样存为一条 CEO 记忆 */
   const REMEMBER_PREFIXES = ['记住：', '记住:'] as const
@@ -786,7 +882,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     regeneratePlan: regeneratePlanFromPrompt,
     retryPlanDispatch,
     /** 管家级工具的宿主执行器（spec 管家动作化 §6.1）；由组装点登记进会话服务 */
-    toolHandlers
+    toolHandlers,
+    /** 05D D2：手动启动一项工作流任务——与 Project Loop 同一条启动路径（05D 规格 §4.2） */
+    startWorkflowTask: startWorkflowOnHost
   }
 }
 

@@ -359,3 +359,69 @@ export function updateWorkflowItemState(
     .run(state, now, runId, itemId).changes
   return Number(changes) === 1
 }
+
+/** 批次状态按条目投影现算（05 规格 §7.1）；取消意图已落库时按取消后的口径算。运行行不存在时条目为空。 */
+export function workflowRunBatchStatus(store: AdeStore, runId: string): WorkflowBatchStatus {
+  const states = listWorkflowItems(store, runId).map((item) => item.state)
+  return workflowBatchStatus(workflowCancelRequested(store, runId), states)
+}
+
+const TERMINAL_BATCH_STATUSES: ReadonlySet<WorkflowBatchStatus> = new Set([
+  'succeeded',
+  'partial',
+  'failed',
+  'cancelled'
+])
+
+/** 终态批次不会再变化；仍在推进、停在审批、取消未确认的都不是终态。 */
+export function workflowBatchTerminal(status: WorkflowBatchStatus): boolean {
+  return TERMINAL_BATCH_STATUSES.has(status)
+}
+
+/**
+ * 任务取消时把取消意图落到它名下所有还没结束的运行上（含暂停与旧修订）；历史终态不改（05D 规格 §4.3）。
+ * 落意图的是数据库：谁取消任务都生效，推进中的实例在下一次派工、停靠或读状态之前读到它就停止派工。
+ * 返回这次落了意图的运行，供装配点让本进程里的协调器立刻发停止信号（registerWorkflowCancelNotifier）。
+ */
+export function cancelWorkflowRunsOfTask(
+  store: AdeStore,
+  taskId: string,
+  options: { now?: string } = {}
+): WorkflowRunRow[] {
+  const now = options.now ?? nowIso()
+  const affected: WorkflowRunRow[] = []
+  for (const run of listWorkflowRuns(store, { taskId })) {
+    if (workflowBatchTerminal(workflowRunBatchStatus(store, run.id))) continue
+    if (recordWorkflowCancelIntent(store, run.id, { now })) affected.push(run)
+    cancelWorkflowReviewItems(store, run.id, { now })
+  }
+  return affected
+}
+
+type WorkflowCancelNotifier = (projectId: string, runIds: readonly string[]) => void
+
+/** 每个库一份：装配点登记后，任务取消落了意图就通知它，让本进程里推进这些运行的协调器立刻停止。 */
+const cancelNotifiers = new WeakMap<AdeStore, WorkflowCancelNotifier>()
+
+export function registerWorkflowCancelNotifier(
+  store: AdeStore,
+  notifier: WorkflowCancelNotifier | null
+): void {
+  if (notifier) cancelNotifiers.set(store, notifier)
+  else cancelNotifiers.delete(store)
+}
+
+/** 通知只是加速：停止信号发不出去，已落库的取消意图仍然在下一个同步点生效。 */
+export function notifyWorkflowRunsCancelled(
+  store: AdeStore,
+  projectId: string,
+  runIds: readonly string[]
+): void {
+  const notifier = cancelNotifiers.get(store)
+  if (!notifier || runIds.length === 0) return
+  try {
+    notifier(projectId, runIds)
+  } catch (err) {
+    console.error(`[workflow] 取消信号没能发给本进程的协调器：${err instanceof Error ? err.message : String(err)}`)
+  }
+}

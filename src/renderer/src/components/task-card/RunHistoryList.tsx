@@ -11,6 +11,7 @@ import {
   Terminal
 } from 'lucide-react'
 import type { AgentRun, ExecutorCapability, Task } from '@shared/contracts'
+import { isWorkflowAcceptedResult } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   ROLE_META,
@@ -82,6 +83,9 @@ export function RunHistoryList({
       if (!res) {
         const storeErr = useAdeStore.getState().error
         onFeedback({ tone: 'error', text: storeErr || '重试执行失败，请查看运行记录' })
+      } else if (isWorkflowAcceptedResult(res)) {
+        // 05D D2：工作流任务登记后在后台推进，没有 AgentRun；状态在停靠之后自动回写
+        onFeedback({ tone: 'success', text: '工作流已启动，在后台推进；运行结束后任务状态会自动更新' })
       } else if (res.run.status === 'cancelled') {
         onFeedback({ tone: 'warning', text: '重试执行已取消，任务状态已安全回退' })
       } else if (res.run.status === 'failed') {

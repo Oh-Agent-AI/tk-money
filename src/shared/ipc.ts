@@ -4,6 +4,7 @@ import type {
   CostEntry,
   ProductionBudgetInput,
   AccountTrack,  AgentRun,
+  RunTaskExecutorResult,
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventRecord,
@@ -412,7 +413,8 @@ export interface AdeRendererApi {
     review(input: ReviewTaskInput): Promise<Task>
     assembleContentPackage(input: ContentPackageInput): Promise<Asset>
     readContentPackage(assetId: string): Promise<ContentPackageManifest>
-    runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<{ task: Task; run: AgentRun }>
+    /** 普通任务返回 {task, run}；工作流任务走启动路径，登记后立即返回（05D D2）。 */
+    runExecutor(taskId: string, options?: { retryOfRunId?: string; triggeredBy?: string }): Promise<RunTaskExecutorResult>
     cancelRun(runId: string): Promise<{ cancelled: boolean; run: AgentRun | null }>
     /**
      * REL-10：人工核实"停止未确认/在途未结算"的任务确实已停止后，释放被阻断的资源租约并解除重新派工的阻断。

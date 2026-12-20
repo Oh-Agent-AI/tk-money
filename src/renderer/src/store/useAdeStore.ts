@@ -7,6 +7,7 @@ import type {
   AccountTrack,
   AgentRole,
   AgentRun,
+  RunTaskExecutorResult,
   AnalyzeBenchmarkInput,
   Approval,
   Asset,
@@ -38,7 +39,7 @@ import type {
   UpdateTaskInput,
   WorkbenchSummary
 } from '@shared/contracts'
-import { REVIEW_CANDIDATE_CHANGED_PREFIX } from '@shared/contracts'
+import { REVIEW_CANDIDATE_CHANGED_PREFIX, isWorkflowAcceptedResult } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
 
 // 中栏视图：对话（默认）、看板 或 待你处理
@@ -147,7 +148,7 @@ interface AdeState {
   runTaskExecutor: (
     taskId: string,
     options?: { retryOfRunId?: string; triggeredBy?: string }
-  ) => Promise<{ task: Task; run: AgentRun } | null>
+  ) => Promise<RunTaskExecutorResult | null>
   cancelTaskRun: (
     runId: string,
     taskId: string
@@ -806,6 +807,16 @@ export const useAdeStore = create<AdeState>((set, get) => {
 
       try {
         const result = await window.ade.tasks.runExecutor(taskId, options)
+        // 05D D2：工作流任务经启动路径登记后立即返回，运行在后台推进；没有 AgentRun 可列
+        if (isWorkflowAcceptedResult(result)) {
+          if (originProjectId && get().selectedProjectId === originProjectId) {
+            await syncProjectOperationalData(originProjectId).catch(() => undefined)
+          }
+          set({
+            notice: `「${originProjectName}」任务的工作流${result.deduplicated ? '已在推进' : '已启动'}，在后台运行；停靠之后任务状态会自动更新。`
+          })
+          return result
+        }
         const runs = await window.ade.tasks.listRuns(taskId).catch(() => [result.run])
         const targetProjectId = result.task.projectId
 

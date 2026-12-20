@@ -13,6 +13,7 @@ import type {
 } from '../mcp/bot-tools'
 import type { RunItemStatus, WorkflowBatchStatus, WorkflowHostDeps } from '../executor/workflow-host'
 import { getProjectWorkflowHost } from '../executor/workflow-host'
+import { reopenWorkflowTaskForAdvance, workflowAdvanceDependencyReason } from '../executor/workflow-start'
 import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
@@ -41,6 +42,11 @@ export interface BotToolHandlerOptions {
    * 操作本项目唯一的协调器。未装配时工具如实返回不可用，不假装查询或操作。
    */
   workflowHostDeps?: WorkflowHostDeps
+  /**
+   * 05D D2：决定或重试让运行重新推进之后调用。运行再停靠时由它把状态回写到任务并唤醒循环；
+   * 不传时只操作运行，不回写（测试与未装配的宿主）。
+   */
+  onWorkflowAdvanced?: (projectId: string, runId: string) => void
 }
 
 interface HandledRun {
@@ -274,6 +280,16 @@ function refuseWorkflowTool(
   return { status: 'error', reason }
 }
 
+/** 05D D2：让停靠的运行重新推进；协调器拒绝时把任务停回原状，拒绝原样抛出。 */
+function attemptWorkflowAdvance<T>(restoreParkedTask: () => void, advance: () => T): T {
+  try {
+    return advance()
+  } catch (error) {
+    restoreParkedTask()
+    throw error
+  }
+}
+
 /**
  * 组装管家级工具的执行器。 Bot 的绑定在执行时取（getRuntimeBinding），取不到或
  * 不是外部 Agent 时如实返回错误，不兜底（不用内置规则顶替，也不猜默认绑定）。
@@ -434,6 +450,8 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
           reason: `管家转达取消意图：批次状态 ${result.batchStatus}`,
           runId: row.id
         })
+        // 05D D2：运行是经启动路径登记的，启动时已经挂了「停靠后回写」；在途调用返回、批次变成已取消时
+        // 那条等待会把状态回写到任务，这里不需要再挂一次
         return {
           status: 'cancel_requested',
           runId: result.runId,
@@ -455,12 +473,32 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             action: 'workflow.decision', eventType: 'workflow_decision', runId: args.runId, verb: '转达决定'
           })
         }
+        // 05D D2 复审修正 D2-01：转达决定会让运行派出新的调用，上游被重新打开的不再按旧输入派发
+        const upstream = workflowAdvanceDependencyReason(store, row)
+        if (upstream) {
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.decision',
+            eventType: 'workflow_decision',
+            decision: 'blocked',
+            reason: upstream,
+            runId: row.id,
+            itemId: args.itemId
+          })
+          return { status: 'error', reason: upstream }
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
+        // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；决定没被接受就停回原状
+        const restoreParkedTask = reopenWorkflowTaskForAdvance(store, row)
         // 工具只转达人已经做出的决定：action / digest 原样提交，note 留在审计里
-        const outcome = host.coordinator.submitDecision(row.id, args.itemId, {
-          action: args.action,
-          digest: args.digest
-        })
+        const outcome = attemptWorkflowAdvance(restoreParkedTask, () =>
+          host.coordinator.submitDecision(row.id, args.itemId, {
+            action: args.action,
+            digest: args.digest
+          })
+        )
+        if (outcome.status !== 'accepted') restoreParkedTask()
         const summary =
           outcome.status === 'accepted'
             ? `决定已应用，条目 ${args.itemId} 继续推进。`
@@ -483,6 +521,7 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
           }
         })
         if (outcome.status === 'accepted') {
+          options.onWorkflowAdvanced?.(projectId, row.id)
           return {
             status: 'accepted',
             runId: row.id,
@@ -517,9 +556,29 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
             action: 'workflow.retry', eventType: 'workflow_retry', runId: args.runId, verb: '重试'
           })
         }
+        // 05D D2 复审修正 D2-01：重试会派出新的调用，上游被重新打开的不再按旧输入派发
+        const upstream = workflowAdvanceDependencyReason(store, row)
+        if (upstream) {
+          auditWorkflowAction(options, {
+            projectId,
+            taskId: row.taskId,
+            action: 'workflow.retry',
+            eventType: 'workflow_retry',
+            decision: 'blocked',
+            reason: upstream,
+            runId: row.id,
+            itemId: args.itemId
+          })
+          return { status: 'error', reason: upstream }
+        }
         const host = getProjectWorkflowHost(store, projectId, options.workflowHostDeps)
-        // 条目不在这次运行里、条目没有失败、运行已取消：协调器自己会拒绝并说明原因，这里原样透出
-        host.coordinator.retryItem(row.id, args.itemId)
+        // 05D D2：运行重新推进之前把它归属的任务放回进行中（端口只给 todo/running 的任务派发）；重试没被接受就停回原状
+        const restoreParkedTask = reopenWorkflowTaskForAdvance(store, row)
+        attemptWorkflowAdvance(restoreParkedTask, () =>
+          // 条目不在这次运行里、条目没有失败、运行已取消：协调器自己会拒绝并说明原因，这里原样透出
+          host.coordinator.retryItem(row.id, args.itemId)
+        )
+        options.onWorkflowAdvanced?.(projectId, row.id)
         const status = host.coordinator.status(row.id)
         // 重试已被接受：条目一定在这份状态里。如实带条目的状态，不另给缺省值
         const item = status.items.find((entry) => entry.itemId === args.itemId)!

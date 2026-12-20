@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 40
+export const SCHEMA_VERSION = 41
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2105,6 +2105,45 @@ const MIGRATIONS: MigrationSpec[] = [
           ON workflow_items(run_id, position);
       `)
     }
+  },
+  {
+    version: 41,
+    name: 'workflow_task_starts_v41',
+    up: (db) => {
+      // 05D D2：工作流任务的启动记录（05D 规格 §4.2「任务认领与运行登记之间保留可恢复的启动记录」、
+      // §9「Task 方法快照」）。一行是一次启动：启动请求号、请求内容摘要、已批准的确认快照与目标。
+      // 请求号在 (project_id, id) 上唯一，与 workflow_runs 的 (project_id, request_id) 对齐；
+      // 同一任务同一内容按 attempt 区分——重试同一次启动复用同一行，上一次运行已经结束后的
+      // 重新执行另起一行。state 记录启动进行到哪一步：claiming 是已认领、还没登记运行——登记先于
+      // 任何外部效果，所以没有运行行就什么都没发生，可以安全重试；registered 是已登记；failed 是
+      // 确定性拒绝，不再自动重试。settled_key 是最近一次回写到 Task 的运行状态，状态回写靠它幂等。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS workflow_task_starts (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          request_digest TEXT NOT NULL,
+          attempt INTEGER NOT NULL DEFAULT 1,
+          kit_id TEXT NOT NULL,
+          kit_version TEXT NOT NULL,
+          plan_hash TEXT NOT NULL,
+          confirmed_json TEXT NOT NULL,
+          goal TEXT NOT NULL DEFAULT '',
+          state TEXT NOT NULL DEFAULT 'claiming'
+            CHECK (state IN ('claiming', 'registered', 'failed')),
+          run_id TEXT,
+          failure_reason TEXT,
+          settled_key TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (project_id, id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_task_starts_attempt
+          ON workflow_task_starts(task_id, request_digest, attempt);
+        CREATE INDEX IF NOT EXISTS idx_workflow_task_starts_project
+          ON workflow_task_starts(project_id, state);
+      `)
+    }
   }
 ]
 
@@ -2215,7 +2254,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v39 给 AgentRun 增加停止阻断事实并回填遗留阻断记录，升级前留一份可回退备份
       { exists: hasSchema, version: 39, suffix: 'run-stop-block-v39' },
       // v40 新增 Workflow 运行关联与条目清单表，升级前留一份可回退备份
-      { exists: hasSchema, version: 40, suffix: 'workflow-run-records-v40' }
+      { exists: hasSchema, version: 40, suffix: 'workflow-run-records-v40' },
+      // v41 新增工作流任务的启动记录表，升级前留一份可回退备份
+      { exists: hasSchema, version: 41, suffix: 'workflow-task-starts-v41' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

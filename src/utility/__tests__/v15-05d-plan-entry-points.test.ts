@@ -19,7 +19,7 @@ import {
   executionBadge,
   nonAutomaticReason,
   parseProposedExecution,
-  WORKFLOW_START_PENDING_MARK
+  WORKFLOW_START_DISABLED_MARK
 } from '../../shared/execution'
 import { bindManagerActionProposal, parseManagerTurn } from '../bot/manager-actions'
 import { createManagerActionTool } from '../bot/manager-executor'
@@ -464,7 +464,7 @@ describe('MW02 · 目录核对在四个入口一致，错误版本被拒，零�
 })
 
 describe('精确 Kit 可试算：静态预览', () => {
-  it('Manager 预览给工作流任务项盖上宿主试算；执行器未接入，任务不自动认领', () => {
+  it('Manager 预览给工作流任务项盖上宿主试算；启动开关未开时未就绪，任务不自动认领', () => {
     enablePlanning()
     const fixture = setup()
     const { store, projectId } = fixture
@@ -493,7 +493,7 @@ describe('精确 Kit 可试算：静态预览', () => {
         execution: { ready: false, reasons: expect.any(Array) }
       })
       expect(item.workflowTrial!.planHash).toMatch(/^[0-9a-f]{64}$/)
-      expect(item.workflowTrial!.execution.reasons[0]).toContain(WORKFLOW_START_PENDING_MARK)
+      expect(item.workflowTrial!.execution.reasons[0]).toContain(WORKFLOW_START_DISABLED_MARK)
       expect(item.workflowTrial!.execution.reasons.join('\n')).toContain('agent_session_execution')
     } finally {
       store.close()
@@ -600,7 +600,7 @@ describe('精确 Kit 可试算：静态预览', () => {
         expect(task.execution?.workflow).toEqual(kitWorkflow())
         expect(task.execution?.expectedOutputs[0]?.kind).toBe('text')
         expect(automaticRunAllowed(store, task)).toBe(false)
-        expect(nonAutomaticReason(task)).toContain(WORKFLOW_START_PENDING_MARK)
+        expect(nonAutomaticReason(task)).toContain('工作流启动路径')
       }
       const counts = footprint(store)
       expect(counts.agentRuns).toBe(0)
@@ -979,24 +979,24 @@ describe('MW18 · 关闭开关后：禁止新图启动，已有任务仍可读�
       } catch (error) {
         message = (error as Error).message
       }
-      expect(message).toContain(WORKFLOW_START_PENDING_MARK)
+      expect(message).toContain('只能由 Project Loop 的工作流启动路径启动')
       expect(message).toContain('research-report@1.0.0')
       expect(footprint(store)).toEqual(before)
       expect(store.getTask(task.id)?.status).toBe('todo')
       expect(store.listAgentRuns(task.id)).toHaveLength(0)
 
-      // 开关打开时也一样：启动路径没有开关，D2 接线之前一律不启动
+      // 启动开关打开时也一样：通用执行器永远不接手工作流任务，启动只走 Project Loop 的工作流启动路径
       enablePlanning()
       await expect(runTaskExecutor({
         store, guardrails: new GuardrailEngine(store, getToolSpec), dataDir: tempDir, taskId: task.id
-      })).rejects.toThrow(WORKFLOW_START_PENDING_MARK)
+      })).rejects.toThrow('只能由 Project Loop 的工作流启动路径启动')
       expect(footprint(store)).toEqual(before)
     } finally {
       store.close()
     }
   })
 
-  it('项目循环：工作流任务不被认领，只发一张说明卡且不重复；普通任务照常认领；Run 仍为零', async () => {
+  it('项目循环：宿主没有装配 Workflow 依赖时不启动工作流任务，只发一张说明卡且不重复；普通任务照常认领；Run 仍为零', async () => {
     const fixture = setup()
     const { store, projectId } = fixture
     try {
@@ -1038,7 +1038,8 @@ describe('MW18 · 关闭开关后：禁止新图启动，已有任务仍可读�
       expect(first).toMatchObject({ waitingOnHuman: true, completedCount: 0 })
       const cards = store.listBotMessages(projectId).filter(({ kind, taskId }) => kind === 'needs_you' && taskId === workflowTask.id)
       expect(cards).toHaveLength(1)
-      expect(cards[0]!.text).toContain(WORKFLOW_START_PENDING_MARK)
+      expect(cards[0]!.text).toContain('工作流没有启动')
+      expect(cards[0]!.text).toContain('宿主没有装配')
       // 第二轮：同一张提示卡不再重复发
       await runWorkflowLoop(ctx)
       expect(store.listBotMessages(projectId).filter(({ kind, taskId }) => kind === 'needs_you' && taskId === workflowTask.id))
