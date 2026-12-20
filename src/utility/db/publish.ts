@@ -10,6 +10,7 @@ import {
 import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBinding } from './publish-binding'
 import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
+import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from './task-lifecycle'
 
 function assertCurrentVideoVersion(store: AdeStore, asset: Asset): void {
   if (asset.kind !== 'generated_video' || !asset.taskId) return
@@ -217,6 +218,13 @@ export function registerPublish(
   }
 
   assertPublishAccount(task, account)
+
+  // 05D D1-01：声明了工作流执行的任务，运行成功并登记真实交付之前不能经发布登记变成 done——
+  // 与状态流转、人工验收、原始状态写入用的是同一道闸门。
+  if (declaresWorkflowExecution(store, task)) {
+    const workflowReason = workflowAcceptanceRejectionReason(store, task)
+    if (workflowReason) throw new Error(`登记发布失败：${workflowReason}`)
+  }
 
   // 4. Verify task has a valid (non-invalidated) approved publish_confirm approval matching
   //    current accountTrackId + the task's bound artifact version + copyHash.

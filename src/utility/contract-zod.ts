@@ -33,11 +33,18 @@ function fieldToZod(field: ContractField): z.ZodTypeAny {
     case 'boolean':
       schema = z.boolean()
       break
+    case 'scalar':
+      schema = z.union([z.string(), z.number(), z.boolean()])
+      break
     case 'string_array':
       schema = z.array(z.string())
       break
     case 'object':
       schema = objectToZod(field.shape)
+      break
+    case 'record':
+      // 键名（Kit 输入端口名）由宿主按目录核对；Zod 只确认值的结构
+      schema = z.record(z.string(), fieldToZod(field.value))
       break
     case 'object_array':
       schema = z.array(objectToZod(field.shape))

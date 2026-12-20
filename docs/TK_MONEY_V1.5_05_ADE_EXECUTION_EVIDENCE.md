@@ -1,6 +1,6 @@
 # V1.5-05 · ADE 执行与停止 · 集成证据
 
-分支 `feat/v1.5-05-ade-execution`（worktree `.worktrees/v1.5-05`），基于 `caffccb`（第二轮复审修正的末位），另合入了第三轮复审修正。第五轮复审修正 WF-09 … WF-12 在自主分支 `fix/v1.5-05-review-wf09-12`（worktree `.worktrees/fix-wf09-12`，基于 `871a8ef`），第六轮复审修正 WF-13 … WF-15 在自主分支 `fix/v1.5-05-review-wf13-15`（worktree `.worktrees/fix-wf13-15`，基于 `1106dc7`），第七轮复审修正 WF-16 在自主分支 `fix/v1.5-05-review-wf16`（worktree `.worktrees/fix-wf16`，基于 `55a5240`）。**都未合并进 dev。** 规格：`docs/TK_MONEY_V1.5_ITERATIONS_REV1.3/05_ADE 执行与停止.md`、`00_共用约束.md`、`docs/TK_MONEY_V1.5_WORKFLOW_KIT_SPEC_V0.1.md` §5。
+分支 `feat/v1.5-05-ade-execution`（worktree `.worktrees/v1.5-05`），基于 `caffccb`（第二轮复审修正的末位），另合入了第三轮复审修正。第五轮复审修正 WF-09 … WF-12 在自主分支 `fix/v1.5-05-review-wf09-12`（worktree `.worktrees/fix-wf09-12`，基于 `871a8ef`），第六轮复审修正 WF-13 … WF-15 在自主分支 `fix/v1.5-05-review-wf13-15`（worktree `.worktrees/fix-wf13-15`，基于 `1106dc7`），第七轮复审修正 WF-16 在自主分支 `fix/v1.5-05-review-wf16`（worktree `.worktrees/fix-wf16`，基于 `55a5240`）。**已合并进 dev**：集成分支末位 `db37634` 以 `--no-ff` 合并为 `4dade10`（父提交 `7486c95` 与 `db37634`），并已推送 `origin/dev`；第八轮复审通过，WF-01 … WF-16 全部关闭，新增的 WF-17（免费与订阅计费缺执行去重）归入 06A。规格：`docs/TK_MONEY_V1.5_ITERATIONS_REV1.3/05_ADE 执行与停止.md`、`00_共用约束.md`、`docs/TK_MONEY_V1.5_WORKFLOW_KIT_SPEC_V0.1.md` §5。
 
 分线证据（各自含工人的原始报告与主控的复审修正）：[05A 真实委派端口](TK_MONEY_V1.5_05A_DELEGATION_PORT_EVIDENCE.md)、[05B 运行关联落库](TK_MONEY_V1.5_05B_RUN_RECORDS_EVIDENCE.md)、[ZCode 通道](TK_MONEY_ZCODE_CHANNEL_EVIDENCE.md)、[05C 宿主入口](TK_MONEY_V1.5_05C_HOST_ENTRY_EVIDENCE.md)。
 
@@ -22,6 +22,10 @@
 | `e2be364` | 第六轮复审修正 WF-13 / WF-14 / WF-15，自主分支 `fix/v1.5-05-review-wf13-15`（基于 `1106dc7`，见 §4.4） |
 | `55a5240` | 第六轮的证据文档（本文 §4.4 / §6 / §8 / §9 第 9 条，05A §9） |
 | `39e4353` | 第七轮复审修正 WF-16，自主分支 `fix/v1.5-05-review-wf16`（基于 `55a5240`，见 §4.5） |
+| `db37634` | 第七轮的证据文档（本文 §4.5 / §6 / §8 / §9） |
+| `4dade10` | 集成分支合并进 dev（`--no-ff`），已推送 `origin/dev`；合并后的全量回归与合并前一致（§6） |
+
+后续的产品集成（Kit 目录、执行契约、静态试算、Task 启动、产物与签收、管家工具与界面）另见 [05D 证据](TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)。
 
 ## 2. 现在能做什么
 
@@ -163,7 +167,7 @@
 - **改成**（审核给的最小方案，两处）：
   1. `reserveProductionCost` 遇到 `reservationReused` 直接拒绝：`COST_RESERVATION_IN_USE`，在打开会话之前，不留会话。复用来的预占属于另一次运行——在途的，或者结果未知留着待对账的——本次运行不能拿它当自己的。
   2. `releaseReservation` 增加可选的 `expectedRunId`：在释放事务内、读完行之后核对归属，不一致就拒绝，什么也不改。端口的 `releaseUnboundReservation` 传入自己的 `runId`——只有创建并持有这笔预占的运行才能自动释放它。人工释放（费用面板、IPC、管家工具）不带它，行为不变；「已经释放」的短路放在归属核对前面，重复调用不报错也不改状态。
-- **比审核描述的触发面更宽的一点**：审核说正常产品入口不一定能触发。核对代码后，协调器的 `retryItem` 不看条目上结果未明的调用：在途调用被打断、预占留着待对账时，重试同一个步骤会走到端口，拿到的是上一次那笔预占。修复前这条路同样会释放上一次的预占并再发一次。修复后两处都堵上了；协调器层没有为此加检查（审核建议 05 不再扩大范围）。
+- **触发面的一处更正（2026-12-20）**：这一条原先写着「比审核描述的触发面更宽：协调器的 `retryItem` 不看结果未明的调用，重试同一步骤会走到端口，拿到上一次那笔预占」。那是我读代码得出的判断，没有实测，现撤回。WF-16 的协调器用例（`v15-05a-coordinator-integration.test.ts`）在同一个操作键上**直接调用 `fx.port.executeAgent()`**，没有经过 `retryItem()`。协调器自己的 `runMetered`（`src/utility/workflow/run.ts`）在派发前先按同一个键查回执账本：上一笔只有意图、没有回执时，没有对账器就抛 `OutcomeUnknownError`，到不了端口；有对账器则由对账结论决定。所以正常的协调器重试在同一状态下能否走到端口、修复前是否会触发同样的问题，都**没有验证**。不受影响的是端口层的两处修复与它们的用例；后续补一条经 `retryItem()` 的真实重试路径用例。
 
 **用例**（6 条；握手窗口与在途状态的摆法同 §4.4，在途用的是「回合停住直到测试放行」的假驱动）：
 

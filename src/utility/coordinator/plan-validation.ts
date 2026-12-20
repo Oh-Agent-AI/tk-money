@@ -18,7 +18,8 @@ import type {
   SkillMeta,
   Task,
   TaskExecution,
-  TaskType
+  TaskType,
+  WorkflowTrialSummary
 } from '../../shared/contracts'
 import {
   CHANNEL_ROLES,
@@ -27,6 +28,7 @@ import {
   parseProposedExecution,
   videoExecution
 } from '../../shared/execution'
+import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { resolveSkillApplicability } from '../../shared/skill-applicability'
@@ -36,6 +38,8 @@ import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authoriz
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
 import { hostNativeSessionPolicy } from './host-native-session-policy'
+import { WORKFLOW_KIT_PLANNING_ENV, workflowKitPolicy } from './workflow-kit-policy'
+import { checkWorkflowPlanItem, WORKFLOW_PLAN_ISSUE_CODES } from '../executor/workflow-kit-service'
 import type { AdeStore } from '../db/store'
 
 export { browserOriginsInRequest } from '../../shared/browser-source-authorization'
@@ -69,7 +73,9 @@ export const PLAN_ISSUE_CODES = {
   OUTPUT_COMBINATION_UNSUPPORTED: 'OUTPUT_COMBINATION_UNSUPPORTED',
   INPUTS_UNSUPPORTED_BY_EXECUTOR: 'INPUTS_UNSUPPORTED_BY_EXECUTOR',
   OUTPUT_KEY_DUPLICATE: 'OUTPUT_KEY_DUPLICATE',
-  CAPABILITY_UNREGISTERED: 'CAPABILITY_UNREGISTERED'
+  CAPABILITY_UNREGISTERED: 'CAPABILITY_UNREGISTERED',
+  // 工作流 Kit 任务（05D D1）：开关关闭、目录找不到、绑定与输出不匹配
+  ...WORKFLOW_PLAN_ISSUE_CODES
 } as const
 
 /**
@@ -82,7 +88,9 @@ export const USER_FIXABLE_ISSUE_CODES: ReadonlySet<string> = new Set([
   PLAN_ISSUE_CODES.BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER,
   INPUT_ERROR_CODES.notAccepted,
   INPUT_ERROR_CODES.fileUnreadable,
-  'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE'
+  'WORKSPACE_TOOL_ISOLATION_UNAVAILABLE',
+  // 打开宿主开关后，同一份提案原样重试就能通过
+  PLAN_ISSUE_CODES.WORKFLOW_KIT_DISABLED
 ])
 
 /** 不处于活跃阶段、不能承接新任务的账号阶段。 */
@@ -149,6 +157,8 @@ export interface NormalizedPlanItem {
   estimatedCostUsd: number
   requiresHumanConfirm: boolean
   execution: TaskExecution
+  /** 工作流 Kit 任务的静态试算；由宿主计算，只有契约与目录核对都通过时才有值。 */
+  workflowTrial?: WorkflowTrialSummary
 }
 
 export interface PlanItemValidation {
@@ -341,6 +351,21 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       }
     }
   }
+  // 工作流 Kit 任务（05D D1）：宿主开关关闭时一律拒绝，不改写成其他执行方式；
+  // 打开后按目录核对 Kit、绑定与输出，全部通过才做静态试算并把结果盖在任务项上。
+  let workflowTrial: WorkflowTrialSummary | undefined
+  if (execution.executorId === WORKFLOW_KIT_EXECUTOR_ID || execution.workflow) {
+    if (!workflowKitPolicy().planning) {
+      add(PLAN_ISSUE_CODES.WORKFLOW_KIT_DISABLED, 'execution.executorId',
+        `工作流 Kit 规划未启用（宿主开关 ${WORKFLOW_KIT_PLANNING_ENV}=1 才打开）；宿主不会把工作流任务改写成其他执行方式`,
+        '按普通任务重新提案（agent、builtin 或 human），并说明这个 Kit 当前不可用')
+    } else {
+      const checked = checkWorkflowPlanItem({ store, projectId, execution })
+      for (const issue of checked.issues) add(issue.code, issue.field, issue.reason, issue.resolution)
+      workflowTrial = checked.trial ?? undefined
+    }
+  }
+
   const dispatch = classifyExecution({ execution, executionContractError: null, agentRole })
   if ((isPublishTask || CHANNEL_ROLES.has(agentRole)) && execution.mode !== 'human') {
     add(PLAN_ISSUE_CODES.HUMAN_CHANNEL_REQUIRED, 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
@@ -380,7 +405,10 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     if (!outputs.some(({ required }) => required) || outputs.some(({ key: outputKey }) => !/^[a-zA-Z0-9_-]+$/.test(outputKey))) {
       add(PLAN_ISSUE_CODES.OUTPUT_COMBINATION_UNSUPPORTED, 'execution.expectedOutputs', '自动执行需要至少一项带有效 key 的必需产物',
         '声明必需交付，并用 ASCII 字母、数字、下划线或短横线命名输出键。')
-    } else if (dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly') {
+    } else if (
+      dispatch.executorId !== 'generic_agent' && dispatch.executorId !== 'video_assembly' &&
+      dispatch.executorId !== WORKFLOW_KIT_EXECUTOR_ID
+    ) {
       const [supported] = videoExecution(dispatch.executorId).expectedOutputs
       const [output] = outputs
       if (outputs.length !== 1 || output.kind !== supported.kind || output.key !== supported.key) {
@@ -390,7 +418,9 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
   }
 
+  // 工作流任务的输入产物由宿主按 asset 绑定派生（与绑定不一致的列表已在契约层拒绝）
   if (execution.inputArtifactIds.length > 0 &&
+      dispatch.kind !== 'workflow' &&
       !(dispatch.kind === 'run' && (dispatch.executorId === 'generic_agent' || dispatch.executorId === 'video_assembly'))) {
     add(PLAN_ISSUE_CODES.INPUTS_UNSUPPORTED_BY_EXECUTOR, 'execution.inputArtifactIds',
       '只有 generic_agent 和 video_assembly 执行器接受声明输入',
@@ -423,7 +453,8 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       skills: [...new Set(draft.skills ?? [])],
       estimatedCostUsd: Math.round(Math.max(0, draft.estimatedCostUsd) * 100) / 100,
       requiresHumanConfirm: draft.requiresHumanConfirm,
-      execution
+      execution,
+      ...(workflowTrial ? { workflowTrial } : {})
     }
   }
 }

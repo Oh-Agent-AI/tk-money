@@ -10,7 +10,8 @@ export const EXECUTOR_ENTRY_TOOLS: Readonly<Record<ExecutorId, string>> = {
   video_research: 'fast_clone_blueprint',
   video_replication: 'export_jianying_and_ffmpeg',
   video_assembly: 'assemble_local_video',
-  video_compliance: 'compliance_dedup_hash'
+  video_compliance: 'compliance_dedup_hash',
+  workflow_kit: 'workflow_kit_run'
 }
 
 const BUILTIN_TOOLS: readonly ToolSpec[] = [
@@ -279,6 +280,18 @@ const BUILTIN_TOOLS: readonly ToolSpec[] = [
 // lookups but are not part of the legacy 21-tool BUILDIN list (their
 // availability is resolved by the workspace registry and OutputSpec contract).
 const WORKSPACE_HOST_TOOLS: readonly ToolSpec[] = [
+  {
+    name: 'workflow_kit_run',
+    description:
+      'Run a confirmed Task through a fixed-version Workflow Kit from the host catalog. 05D D1 provides the catalog, the execution contract and a static trial only; the start path is not wired and such a task is never handed to another executor.',
+    riskLevel: 'read',
+    // 与通用文本交付同一组非渠道角色：渠道与发布任务只能人工执行
+    allowedRoles: ['coordinator', 'research', 'creative', 'compliance', 'growth_analyst'],
+    estimatedCostUsd: 0,
+    source: 'builtin',
+    // 05D D1：目录、契约与静态试算已接入；启动路径在 D2 接线前保持 planned，不执行
+    status: 'planned'
+  },
   {
     name: 'agent_read_delivery',
     description: 'Read a staged workspace delivery draft in bounded chunks by declared output key.',

@@ -44,13 +44,14 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
 
   // runtime: unsupported executors are human gates by design (publish approval etc.)
   for (const item of preview.items) {
-    if (!item.executorSupported) {
-      issues.push({
-        kind: 'runtime',
-        message: `任务「${item.title}」的角色 ${item.agentRole} 尚未接入自动执行器，需要人工完成。`,
-        blocking: false
-      })
-    }
+    if (item.executorSupported) continue
+    issues.push({
+      kind: 'runtime',
+      message: item.execution?.workflow
+        ? `任务「${item.title}」由工作流 Kit 执行；宿主尚未接入工作流启动，确认后任务保持待办，不会改交其他执行器。`
+        : `任务「${item.title}」的角色 ${item.agentRole} 尚未接入自动执行器，需要人工完成。`,
+      blocking: false
+    })
   }
 
   // runtime: 视频竞品拆解要靠外部推理 Agent 才能自动跑。通用文本任务另说，不把拆解提示套到文本上。

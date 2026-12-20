@@ -38,6 +38,7 @@ import {
   isImportedArtifact
 } from '../acceptance/accepted-artifact'
 import { plannerExecutionCapabilities, type PlannerExecutionCapability } from '../coordinator/planner'
+import { workflowKitCatalogListing, type WorkflowKitListing } from '../executor/workflow-kit-service'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
 import { scoreKeyResults } from '../okr/scoring'
@@ -288,6 +289,11 @@ export interface ManagementToolSummary {
 
 export interface ResourceLayer extends ManagementLayerBase {
   capabilities: PlannerExecutionCapability[]
+  /** 工作流 Kit 目录（05D D1）：宿主开关关闭时 enabled=false 且不列 Kit */
+  workflowKits: {
+    enabled: boolean
+    kits: readonly WorkflowKitListing[]
+  }
   tools: ManagementToolSummary[]
   runtimeBindings: Array<Pick<
     RuntimeBinding,
@@ -741,6 +747,7 @@ export function buildManagementContext(
     truncated: false,
     truncationNote: null,
     capabilities: plannerExecutionCapabilities(),
+    workflowKits: workflowKitCatalogListing(),
     tools: listBuiltinTools().map((tool) => ({
       name: tool.name,
       description: tool.description,
@@ -1092,6 +1099,23 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
     }
   } else {
     lines.push('- （暂无）')
+  }
+  // 工作流 Kit 目录（05D D1）：只列 Kit 自身的描述；开关关闭时明确告知不要提工作流任务
+  lines.push('工作流 Kit 目录：')
+  if (!ctx.resource.workflowKits.enabled) {
+    lines.push('- 未启用（宿主开关关闭）：不要提交 executorId=workflow_kit 的任务，按普通任务规划。')
+  } else if (ctx.resource.workflowKits.kits.length === 0) {
+    lines.push('- （无）：没有可用的 Kit，按普通任务规划。')
+  } else {
+    for (const kit of ctx.resource.workflowKits.kits) {
+      const ports = Object.entries(kit.inputs).map(([name, schema]) => `${name}:${schema}`).join('、')
+      const detail = `${kit.id}@${kit.version}：${kit.description || '（无描述）'}；输入 ${ports || '（无）'}；输出 ${kit.outputs.join('、') || '（无）'}；必需能力 ${kit.capabilities.join('、') || '（无）'}；审批点 ${kit.approvalPoints.join('、') || '（无）'}`
+      lines.push(
+        kit.available
+          ? `- ${detail}`
+          : `- ${detail}（不可用：${kit.unavailableReason ?? '未说明'}；不要选用，按普通任务规划）`
+      )
+    }
   }
   lines.push('工具注册表：')
   if (ctx.resource.tools.length > 0) {

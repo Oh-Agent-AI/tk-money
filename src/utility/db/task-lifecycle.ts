@@ -6,6 +6,7 @@ import {
   MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
   OPTIONAL_ATTACHMENT_KINDS
 } from '../../shared/execution'
+import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 import { assertPackagePlatform, readContentPackage } from '../acceptance/content-package'
 import {
   declaredVideoReplicationRequirements,
@@ -84,15 +85,78 @@ function requiresImageDelivery(task: Task): boolean {
     task.execution.expectedOutputs.some((output) => output.required && output.kind === 'image')
 }
 
+// ==================== 05D D1-01：声明了工作流执行的任务的签收 ====================
+
+/**
+ * 任务自己的执行契约声明了工作流（executorId=workflow_kit）。签收与下游放行都看这条声明，不看有没有运行记录：
+ * 声明了就必须有一次成功的运行和登记在它名下的真实交付。与规划开关无关——关掉开关只是不再接受新提案，
+ * 已确认的任务照样要跑完才能签收。契约读不出来的行（executionContractError）直接看存下来的原文里写的执行器。
+ */
+export function declaresWorkflowExecution(
+  store: AdeStore,
+  task: Pick<Task, 'id' | 'execution' | 'executionContractError'>
+): boolean {
+  if (task.execution) return task.execution.executorId === WORKFLOW_KIT_EXECUTOR_ID
+  if (!task.executionContractError) return false
+  const row = store.db
+    .prepare('SELECT execution_json AS json FROM tasks WHERE id = ?')
+    .get(task.id) as { json: string | null } | undefined
+  if (!row?.json) return false
+  try {
+    const raw = JSON.parse(row.json) as unknown
+    return typeof raw === 'object' && raw !== null &&
+      (raw as { executorId?: unknown }).executorId === WORKFLOW_KIT_EXECUTOR_ID
+  } catch {
+    return false
+  }
+}
+
+const WORKFLOW_NOT_EXECUTED_REASON =
+  '无法签收：任务声明了工作流执行（executorId=workflow_kit），但 Workflow 尚未执行，没有任何运行记录；运行成功并登记真实交付后才能验收'
+
+/**
+ * 工作流任务名下按输出键登记的真实交付：每个必需输出都要有一份本任务登记、类型相符的产物。
+ * 一份都没有也算缺——运行成功只证明图完成，不能凭运行记录签收（05D 规格 §4.2）。
+ */
+function workflowDeliveries(store: AdeStore, task: Task): { assets: Asset[]; missing: string[] } {
+  const required = task.execution?.expectedOutputs.filter(({ required }) => required) ?? []
+  const own = getLinkedAssetsRaw(store, task.id, task.targetArtifactId).filter((asset) => asset.taskId === task.id)
+  const assets = required.map((output) =>
+    own.find((asset) => deliveryMetadata(asset).outputKey === output.key && asset.kind === output.kind)
+  )
+  const missing = required.filter((_, index) => assets[index] === undefined).map(({ key }) => key)
+  return {
+    assets: assets.filter((asset): asset is Asset => asset !== undefined),
+    missing: own.length === 0 && missing.length === 0 ? ['（没有任何真实交付）'] : missing
+  }
+}
+
+function workflowDeliveryRejectionReason(store: AdeStore, task: Task): string | null {
+  if (!task.execution) return '无法签收：任务的执行契约读不出来，无法核对工作流的必需输出'
+  const { missing } = workflowDeliveries(store, task)
+  return missing.length === 0
+    ? null
+    : `无法签收：Workflow 运行已成功，但任务尚未登记真实交付（缺少必需输出 ${missing.join('、')}）；成功只证明图完成，真实产物登记后才能验收`
+}
+
+/**
+ * 工作流任务必须经人工验收：内容是否可信由人判断（05D 规格 §3.2），成功只证明图完成，
+ * 所以不能直接完成，Manager 也不能代为验收。
+ */
 export function requiresHumanArtifactReview(store: AdeStore, task: Task): boolean {
   const professional = declaredVideoReplicationRequirements(task.execution)
-  return professional.jianyingDraft || professional.productReplication ||
+  return declaresWorkflowExecution(store, task) || professional.jianyingDraft || professional.productReplication ||
     hasMultipleGenericOutputs(store, task) || requiresContentPackage(store, task) ||
     requiresStructuredDelivery(task) || requiresImageDelivery(task)
 }
 
 function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   const linked = getLinkedAssetsRaw(store, task.id, task.targetArtifactId)
+  // 05D D1-01：工作流任务只验收它按输出键登记的交付。完整性由签收闸门在进入这里之前核对
+  //（直接完成与人工验收都先过 workflowAcceptanceRejectionReason），这里负责随后逐份核对可读性。
+  if (declaresWorkflowExecution(store, task)) {
+    return workflowDeliveries(store, task).assets
+  }
   if (hasMultipleGenericOutputs(store, task)) {
     const target = linked.find((asset) => asset.id === task.targetArtifactId && asset.taskId === task.id)
     const run = target?.runId ? store.getAgentRun(target.runId) : null
@@ -419,17 +483,24 @@ function workflowRunBlockingReason(run: WorkflowRunCoverage): string {
  * 版本与必需产物按库里的投影核对：拒绝理由带修订号；批次覆盖（冻结清单、落库条目数、已完成数）
  * 对得上才说明条目没有被无声丢掉，全部条目 completed 才说明必需产物在停靠结算时都齐了
  * （缺产物会停在 needs_review）。
- * 普通任务没有关联运行：返回 null，两条入口的行为与改动前完全一致（无回归）。
+ * 05D D1-01：任务类型不以运行记录为依据。执行契约声明了工作流的任务（executorId=workflow_kit），
+ * 没有运行就是还没有执行，直接完成、人工验收、原始状态写入与下游放行一律不放行；运行成功之后
+ * 还必须有登记在它名下的真实交付——成功只证明图完成。没有声明工作流的普通任务（包括只是承载了
+ * 运行的 05 实验任务）行为与之前完全一致（无回归）。
  */
 export function workflowAcceptanceRejectionReason(store: AdeStore, task: Task): string | null {
+  const declared = declaresWorkflowExecution(store, task)
   // 登记时间升序：最后一条是这个 Task 上最近的一次运行
   const runs = store.listWorkflowRuns({ taskId: task.id })
-  if (runs.length === 0) return null
+  if (runs.length === 0) return declared ? WORKFLOW_NOT_EXECUTED_REASON : null
   const coverage = runs.map((run) => workflowRunCoverage(store, run))
   const inFlight = coverage.find((run) => WORKFLOW_IN_FLIGHT_STATUSES.includes(run.batchStatus))
   if (inFlight) return workflowRunBlockingReason(inFlight)
   const latest = coverage[coverage.length - 1]!
-  return latest.batchStatus === 'succeeded' && latest.stored === latest.declared ? null : workflowRunBlockingReason(latest)
+  if (latest.batchStatus !== 'succeeded' || latest.stored !== latest.declared) {
+    return workflowRunBlockingReason(latest)
+  }
+  return declared ? workflowDeliveryRejectionReason(store, task) : null
 }
 
 // ==================== Task State Machine ====================
@@ -495,6 +566,15 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     const checkReason = failedCheckRejectionReason(currentCandidateAssets(store, existing))
     if (checkReason) {
       rejectTransition(store, existing, toStatus, actor, checkReason)
+    }
+  }
+
+  // 05D D1-01：声明了工作流的任务，运行成功并登记真实交付之前不进入待验收
+  //（05D 规格 §4.2：succeeded 先落真实资产并生成候选，再进入 review）
+  if (toStatus === 'review' && declaresWorkflowExecution(store, existing)) {
+    const workflowReason = workflowAcceptanceRejectionReason(store, existing)
+    if (workflowReason) {
+      rejectTransition(store, existing, toStatus, actor, `无法进入待验收：${workflowReason}`)
     }
   }
 

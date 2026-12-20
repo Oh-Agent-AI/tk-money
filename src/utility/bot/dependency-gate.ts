@@ -2,6 +2,7 @@ import type { Task } from '../../shared/contracts'
 import { classifyExecution } from '../../shared/execution'
 import { placeholderShotIdsOf } from '../acceptance/content-acceptance'
 import type { AdeStore } from '../db/store'
+import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
 
 const DELIVERY_TASK_TYPES = new Set(['content', 'research', 'compliance'])
 
@@ -57,6 +58,19 @@ export function evaluateDependency(store: AdeStore, task: Task): DependencyDecis
       satisfied: false,
       blockedReason: '等待上游任务完成',
       detail: `等待上游任务验收：「${parent.title}」（当前状态：${parent.status}）`
+    }
+  }
+
+  // 05D D1-01：上游声明了工作流执行时，done 不足以证明交付——必须有一次成功的运行和登记在它名下的
+  // 真实产物。否则零运行、零产物的上游（历史异常状态或其他入口写成的 done）会把下游放行。
+  if (declaresWorkflowExecution(store, parent)) {
+    const reason = workflowAcceptanceRejectionReason(store, parent)
+    if (reason) {
+      return {
+        satisfied: false,
+        blockedReason: '上游交付版本不可用',
+        detail: `上游任务「${parent.title}」不能交给下游：${reason}`
+      }
     }
   }
 

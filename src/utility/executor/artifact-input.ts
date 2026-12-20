@@ -467,7 +467,8 @@ export function withWorkspaceReadRanges(
 
 export function loadArtifactInputs(
   store: AdeStore,
-  task: Task,
+  // 只用到项目与上游两个字段：尚无 Task 行的调用方（工作流试算）也能走同一条读取路径
+  task: Pick<Task, 'projectId' | 'parentTaskId'>,
   execution: TaskExecution
 ): {
   artifacts: InputArtifact[]

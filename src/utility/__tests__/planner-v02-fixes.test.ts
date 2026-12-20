@@ -620,8 +620,13 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
       expect(prompt).toContain('"entryToolStatus":"implemented"')
       expect(prompt).toContain('"acceptsInputArtifactIds":true')
       expect(prompt).toContain('local_builtin')
-      expect(prompt).toContain('"coordinator":["generic_agent","video_assembly"]')
-      expect(prompt).toContain('"growth_analyst":["generic_agent"]')
+      // 05D D1：workflow_kit 的入口工具对非渠道角色开放，所以这些角色各自多出这一个执行器；
+      // 渠道角色只能人工执行，不在这张表里
+      expect(prompt).toContain(
+        '"coordinator":["generic_agent","video_assembly","workflow_kit"]'
+      )
+      expect(prompt).toContain('"growth_analyst":["generic_agent","workflow_kit"]')
+      expect(prompt).not.toContain('"channel_tiktok":')
       expect(prompt).not.toContain('Coordinator 仅负责生成计划预览与任务编排确认')
       expect(prompt).not.toContain('首版暂未接入自动数据回流执行器')
     } finally {

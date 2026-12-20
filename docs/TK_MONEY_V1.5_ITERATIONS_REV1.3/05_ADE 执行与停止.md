@@ -1,12 +1,14 @@
 # V1.5 / 05　ADE 执行与停止
 
-P0 · CF-04 · dev 027bf46 · 待实施
+P0 · CF-04 · dev 027bf46 · 05A / 05B / 05C 与复审修正已合并进 dev（`4dade10`）；产品集成（05D）进行中
 
 **前置**　04，真实派工受基线风险约束
 
 **本轮交付**　接通一次 Task 到一次图运行，先只读工具，再验证两个 Runtime 交接。保留现有管家五工具的作用域，图启动走已审批任务。实现状态查询、取消和恢复入口。
 
 **回退**　冻结新认领，保留停止证据与对账通道，确认退出后才释放租约。
+
+**实施状态（2026-12-20）**　§3.3、§3.4、§7 的运行关联、状态投影、控制入口、真实委派端口与宿主入口已随 05A / 05B / 05C 合并进 dev，证据与七轮复审修正见 [05 集成证据](../TK_MONEY_V1.5_05_ADE_EXECUTION_EVIDENCE.md)。把已审批的 Task 接到固定 Kit 的产品集成（Kit 目录、执行契约、静态试算、Loop 启动、产物与签收、管家工具与界面）按《TK-Money V1.5｜Manager 任务规划、Workflow 执行与产物集成》（[规格](../TK_MONEY_V1.5_MANAGER_WORKFLOW_INTEGRATION_SPEC_V1.0.md)，已入库）分 D1–D5 推进：D1（含审核修正 D1-01：工作流未执行不得签收）见 [05D D1 证据](../TK_MONEY_V1.5_05D_D1_KIT_CATALOG_EVIDENCE.md)，D2–D5 与 06A（持久恢复、AT08、WF-17）尚未开始。
 
 **入口边界**　复用 bot/turn-mode.ts 与 mcp/bot-tools.ts。action、envelope、oneshot 只代表会话通道。检查 execution-contract.ts、execution.ts、planner.ts、plan-validation.ts 的输入与输出限制，打通 task-executor.ts 与 task-lifecycle.ts 两条验收入口。REL-06、REL-10 未定位前只启用已验证通道，停止不明不得转移资源。
 

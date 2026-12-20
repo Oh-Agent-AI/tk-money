@@ -1061,6 +1061,35 @@ export interface PlanPreviewItem {
   inputRefs?: string[]
   /** 规划时声明的执行能力要求（须在 plannerExecutionCapabilities 能力表中） */
   requiredCapabilities?: string[]
+  /** 工作流 Kit 任务的静态试算结果（05D D1）；由宿主计算并盖章，模型提交的同名一律丢弃 */
+  workflowTrial?: WorkflowTrialSummary
+}
+
+/**
+ * 工作流 Kit 任务的静态试算摘要：只用 Kit 原文、绑定与宿主登记记录推导，不调用任何执行器。
+ * planHash 与运行确认摘要同源，启动时按当前状态重算比对；输出检查列出宿主会执行的检查名。
+ */
+export interface WorkflowTrialSummary {
+  readonly kitId: string
+  readonly version: string
+  /** Kit 规范化内容的摘要，与试算的模板段一致 */
+  readonly contentHash: string
+  readonly planHash: string
+  /** 本次运行的条目数（05 一个输入一个条目） */
+  readonly maxExpansion: number
+  /** 条目标识由输入身份派生：重试不重排，输入换了就是另一个条目 */
+  readonly items: ReadonlyArray<{
+    readonly itemId: string
+    readonly inputs: ReadonlyArray<{ readonly port: string; readonly from: 'literal' | 'asset' }>
+  }>
+  readonly requiredCapabilities: readonly string[]
+  /** 调用前必须落意图、写回执的步骤（agent 委派与计量工具） */
+  readonly meteredOps: readonly string[]
+  readonly humanDocks: ReadonlyArray<{ readonly stepId: string; readonly actions: readonly string[] }>
+  readonly unknowns: readonly string[]
+  readonly outputChecks: ReadonlyArray<{ readonly output: string; readonly checks: readonly string[] }>
+  /** 现在能否启动；不能时列出原因。静态试算不要求有真实 Runtime，执行则必须就绪 */
+  readonly execution: { readonly ready: boolean; readonly reasons: readonly string[] }
 }
 
 export interface PlanLearning {

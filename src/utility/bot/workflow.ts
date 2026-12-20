@@ -5,7 +5,12 @@ import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-obser
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
-import { classifyExecution, executionRuntimeGapReason, nonAutomaticReason } from '../../shared/execution'
+import {
+  classifyExecution,
+  executionRuntimeGapReason,
+  nonAutomaticReason,
+  WORKFLOW_START_PENDING_MARK
+} from '../../shared/execution'
 import {
   appendBotMessage,
   appendNeedsYou,
@@ -345,17 +350,22 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           m.kind === 'needs_you' &&
           m.taskId === task.id &&
           m.actedAt === null &&
-          m.text.includes(MANUAL_STEP_MARK)
+          // 工作流任务（05D）在启动路径接入前同样是待办：同一张提示卡也只发一次
+          (m.text.includes(MANUAL_STEP_MARK) || m.text.includes(WORKFLOW_START_PENDING_MARK))
       )
+    const reason = nonAutomaticReason(task)
     if (!alreadyPointed) {
-      const reason = nonAutomaticReason(task)
       appendNeedsYou(store, projectId, {
         text: `任务「${task.title}」${reason}`,
         actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
         taskId: task.id
       })
     }
-    humanItems.push(`「${task.title}」需要人工完成：角色 ${task.agentRole} 没有自动执行器`)
+    humanItems.push(
+      reason.includes(WORKFLOW_START_PENDING_MARK)
+        ? `「${task.title}」等待工作流启动接入，保持待办`
+        : `「${task.title}」需要人工完成：角色 ${task.agentRole} 没有自动执行器`
+    )
     waitingOnHuman = true
   }
 
