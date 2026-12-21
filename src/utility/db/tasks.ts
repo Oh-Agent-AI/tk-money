@@ -1,4 +1,5 @@
 import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
+import { evaluateDependency } from '../bot/dependency-gate'
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -484,14 +485,29 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
   const completedAt =
     status === 'done' ? existing.completedAt ?? now : status !== existing.status ? null : existing.completedAt
 
-  store.db
-    .prepare(
-      `UPDATE tasks
-       SET status = ?, output_summary = ?, error_message = ?,
-           started_at = ?, completed_at = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(status, outputSummary, errorMessage, startedAt, completedAt, now, taskId)
+  return withTransaction(store, () => {
+    if (status === 'done') {
+      const current = getTask(store, taskId)
+      if (!current) throw new Error(`Task not found: ${taskId}`)
+      if (current.status !== 'done') {
+        const dependency = evaluateDependency(store, current)
+        if (!dependency.satisfied) {
+          throw new Error(
+            `无法完成任务：${dependency.detail ?? dependency.blockedReason ?? '等待上游任务完成'}`
+          )
+        }
+      }
+    }
 
-  return getTask(store, taskId)!
+    store.db
+      .prepare(
+        `UPDATE tasks
+         SET status = ?, output_summary = ?, error_message = ?,
+             started_at = ?, completed_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(status, outputSummary, errorMessage, startedAt, completedAt, now, taskId)
+
+    return getTask(store, taskId)!
+  })
 }

@@ -175,6 +175,7 @@ describe('CORE-05 manual publishing', () => {
         taskId: content.id, type: 'text', body: '标准链内容', assetIds: []
       })
       store.reviewTask({ taskId: content.id, decision: 'approve' })
+      store.updateTask({ taskId: compliance.id, targetArtifactId: asset.id })
       store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(compliance.id)
       bindUpstreamArtifact(store, store.getTask(publish.id)!)
       expect(store.getTask(publish.id)?.targetArtifactId).toBe(asset.id)

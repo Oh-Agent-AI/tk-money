@@ -591,6 +591,16 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             store: options.store,
             projectId: input.projectId,
             policy: settings.policy,
+            authorizationRevision: settings.revision,
+            liveAuthorization: () => {
+              const live = getManagerSettings(options.store, input.projectId)
+              return {
+                policy: live.policy,
+                enabled: live.enabled,
+                paused: input.paused === true || Boolean(options.store.getBotState(input.projectId)?.paused),
+                revision: live.revision
+              }
+            },
             text: input.text,
             ...(skills ? { skills } : {}),
             ...(input.turnId ? { turnId: input.turnId } : {}),

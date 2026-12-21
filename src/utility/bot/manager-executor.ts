@@ -67,10 +67,24 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_memory'
 ]
 
+export interface ManagerLiveAuthorization {
+  policy: ManagerPolicy
+  paused: boolean
+  revision: number
+  enabled: boolean
+}
+
 export interface ManagerActionToolOptions {
   store: AdeStore
   projectId: string
   policy: ManagerPolicy
+  /**
+   * 生产接线：在最终写入事务内重新读取当前持久化的 Manager 设置、项目暂停态与授权版本。
+   * 未提供时保留本回合快照（仅用于直接构造工具的单测）。
+   */
+  liveAuthorization?: () => ManagerLiveAuthorization
+  /** 本回合开始时的设置版本；事务内版本变化时拒绝旧授权下的提交。 */
+  authorizationRevision?: number
   /** 本回合的 CEO 消息（propose_plan 的 prompt 元数据） */
   text?: string
   /** 已加载的技能目录；提供后计划提案与补丁会按统一规则校验技能范围 */
@@ -371,7 +385,8 @@ function findLastTaskId(store: AdeStore, projectId: string, targetRef: string): 
  */
 function performManagerAction(
   options: ManagerActionToolOptions,
-  envelope: ManagerActionEnvelope
+  envelope: ManagerActionEnvelope,
+  authorizeForWrite: (envelope: ManagerActionEnvelope) => void
 ): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
   const { store, projectId } = options
   const action = envelope.action
@@ -410,6 +425,10 @@ function performManagerAction(
             ? { afterGraphValidation: options.afterPlanPatchGraphValidation }
             : {}),
           beforeWrite: () => {
+            if (options.liveAuthorization) {
+              authorizeForWrite(envelope)
+              return
+            }
             const freshDecision = authorizeManagerAction(
               options.policy,
               envelope,
@@ -557,6 +576,46 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
 } {
   const { store, projectId, policy } = options
   const host = createActionHost(options)
+
+  const authorizeForWrite = (envelope: ManagerActionEnvelope): void => {
+    const live = options.liveAuthorization?.()
+    if (!live) return
+    const tier = MANAGER_ACTION_TIER[envelope.action.kind] ?? 'host_gate'
+    if (live.paused && tier !== 'ceo_confirm') {
+      throw new ManagerActionAuthorizationError({
+        tier,
+        allowed: false,
+        outcome: 'approval_required',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: '项目已暂停，自动动作已停止；恢复执行后可重新提交'
+      })
+    }
+    if (!live.enabled && tier !== 'ceo_confirm') {
+      throw new ManagerActionAuthorizationError({
+        tier,
+        allowed: false,
+        outcome: 'approval_required',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: 'Manager 已关闭，自动动作已停止；启用后可重新提交'
+      })
+    }
+    const decision = authorizeManagerAction(
+      live.policy,
+      envelope,
+      buildManagerAuthorizationContext(store, projectId, envelope)
+    )
+    if (!decision.allowed) throw new ManagerActionAuthorizationError(decision)
+    if (options.authorizationRevision !== undefined && live.revision !== options.authorizationRevision) {
+      throw new ManagerActionAuthorizationError({
+        tier,
+        allowed: false,
+        outcome: 'denied',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: `Manager 授权已更新（v${options.authorizationRevision} -> v${live.revision}），本次动作未执行，请按最新授权重新提交`
+      })
+    }
+  }
+
   return {
     kinds: MANAGER_ACTION_KINDS,
     label: '管理动作（真实执行器）',
@@ -604,6 +663,8 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           if (replayReceipt) return replayReceipt
           const invalidCapability = invalidPlanPatchCapabilityReceipt(safeEnvelope)
           if (invalidCapability) return invalidCapability
+          // 最终写入前按当前持久化设置、暂停态、授权版本与剩余额度重新授权。
+          authorizeForWrite(safeEnvelope)
           // 二次版本校验：从 validate 到事务之间目标可能已经被改变；语义与 manager-actions 一致。
           const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
           if (freshVersion === null) {
@@ -626,7 +687,7 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
               )
             }
           }
-          const outcome = performManagerAction(options, safeEnvelope)
+          const outcome = performManagerAction(options, safeEnvelope, authorizeForWrite)
           wakeWorkflow = outcome.wakeWorkflow
           if (outcome.receipt.status === 'applied') {
             recordManagerActionApplied(

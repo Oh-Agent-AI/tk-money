@@ -1,5 +1,6 @@
 import type { Approval, Asset, ManualPublishReceipt, PublishRecord, RegisterPublishInput } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
+import { evaluateDependency } from '../bot/dependency-gate'
 import {
   computeCopyHash,
   newId,
@@ -11,6 +12,15 @@ import { assertPackageApprovalCurrent, assertPublishAccount, getPackagePublishBi
 import { rowToApproval, rowToPublishRecord } from './rows'
 import type { AdeStore } from './store'
 import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from './task-lifecycle'
+
+function assertPublishDependencySatisfied(store: AdeStore, task: { id: string }, prefix: string): void {
+  const current = store.getTask(task.id)
+  if (!current) throw new Error(`Task not found: ${task.id}`)
+  const dependency = evaluateDependency(store, current)
+  if (!dependency.satisfied) {
+    throw new Error(`${prefix}：${dependency.detail ?? dependency.blockedReason ?? '等待上游任务完成'}`)
+  }
+}
 
 function assertCurrentVideoVersion(store: AdeStore, asset: Asset): void {
   if (asset.kind !== 'generated_video' || !asset.taskId) return
@@ -67,10 +77,13 @@ export function requestPublishApproval(store: AdeStore, taskId: string, actor: s
     assertCurrentVideoVersion(store, targetAsset)
   }
 
+  assertPublishDependencySatisfied(store, task, '无法发起发布审批')
+
   const copyHash = computeCopyHash(task.publishCopy)
   const now = nowIso()
 
   return withTransaction(store, () => {
+    assertPublishDependencySatisfied(store, task, '无法发起发布审批')
     // Supersede older pending publish approvals for the same task
     store.db
       .prepare(
@@ -217,6 +230,7 @@ export function registerPublish(
     )
   }
 
+  assertPublishDependencySatisfied(store, task, '登记发布失败')
   assertPublishAccount(task, account)
 
   // 05D D1-01：声明了工作流执行的任务，运行成功并登记真实交付之前不能经发布登记变成 done——
@@ -332,6 +346,14 @@ export function registerPublish(
   const recordId = newId('pub')
 
   return withTransaction(store, () => {
+    const freshTask = store.getTask(task.id)
+    if (!freshTask) throw new Error(`Task not found: ${task.id}`)
+    if (freshTask.status !== 'needs_you') {
+      throw new Error(
+        `登记发布失败：任务当前状态为 ${freshTask.status}，只有处于「等待发布 (needs_you)」状态的任务才能登记发布`
+      )
+    }
+    assertPublishDependencySatisfied(store, freshTask, '登记发布失败')
     store.db
       .prepare(
         `INSERT INTO publish_records (

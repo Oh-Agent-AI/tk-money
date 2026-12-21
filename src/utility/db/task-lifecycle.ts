@@ -30,6 +30,7 @@ import {
   type WorkflowBatchStatus,
   type WorkflowRunRow
 } from './workflow-runs'
+import { evaluateDependency } from '../bot/dependency-gate'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import {
@@ -643,6 +644,11 @@ function validateReviewBeforeCommit(
   if (candidateBindingReason) throw new Error(candidateBindingReason)
   if (input.decision === 'reject') return { candidateAssets: [], acceptedAssets: [] }
 
+  const dependency = evaluateDependency(store, current)
+  if (!dependency.satisfied) {
+    throw new Error(`无法验收：${dependency.detail ?? dependency.blockedReason ?? '等待上游任务完成'}`)
+  }
+
   if (current.taskType === 'publish') {
     const pubCountRow = store.db
       .prepare('SELECT COUNT(*) AS cnt FROM publish_records WHERE task_id = ?')
@@ -1007,6 +1013,14 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       if (runningClaimSnapshot) {
         lockTaskForRunningClaim(store, existing.id, runningClaimSnapshot)
       }
+      if (toStatus === 'done') {
+        const current = store.getTask(existing.id)
+        if (!current) throw new Error(`Task not found: ${existing.id}`)
+        if (current.status !== 'done') {
+          const dependency = evaluateDependency(store, current)
+          if (!dependency.satisfied) throw new TaskDependencyBlockedError(dependency)
+        }
+      }
       store.db
         .prepare(
           `UPDATE tasks
@@ -1125,12 +1139,13 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     })
   } catch (error) {
     if (error instanceof TaskDependencyBlockedError) {
+      const prefix = toStatus === 'done' ? '无法完成任务' : '无法进入进行中'
       rejectTransition(
         store,
         existing,
         toStatus,
         actor,
-        `无法进入进行中：${error.decision.detail ?? error.decision.blockedReason ?? '等待上游任务完成'}`
+        `${prefix}：${error.decision.detail ?? error.decision.blockedReason ?? '等待上游任务完成'}`
       )
     }
     if (error instanceof TaskClaimConflictError) {
