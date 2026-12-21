@@ -40,6 +40,7 @@ import {
   type WorkOrderValidationIssue
 } from '../../shared/work-order-contracts'
 import { newId, nowIso, parseJsonArray, withTransaction, type SqlRow } from './store-shared'
+import { ensureArtifactBindingSharesForProject } from '../executor/artifact-binding-resolution'
 import type { AdeStore } from './store'
 import {
   closeOrderWithAcceptance,
@@ -1117,6 +1118,8 @@ export function linkTask(store: AdeStore, input: LinkTaskInput): WorkOrderTaskLi
         now,
         now
       )
+    // 动态追加的下游任务往往在 Plan Patch 之后再建立工单关联；此时补齐符合条件且未被撤销的共享授权。
+    ensureArtifactBindingSharesForProject(store, order.projectId)
     return getWorkOrderTaskLink(store, input.taskId) as WorkOrderTaskLink
   })
 }

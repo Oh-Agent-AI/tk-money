@@ -20,7 +20,7 @@ import { getPlanConfirmation, savePlanConfirmation } from '../db/analytics'
 import { getArtifactInputSnapshotByOwner } from '../db/artifact-input-snapshots'
 import { savePlanTaskKeys } from '../db/manager-state'
 import { AdeStore } from '../db/store'
-import { ensureArtifactBindingShares } from '../executor/artifact-binding-resolution'
+import { ensureArtifactBindingSharesForProject } from '../executor/artifact-binding-resolution'
 import { loadArtifactInputs, preflightArtifactInputs } from '../executor/artifact-input'
 import {
   confirmOrder,
@@ -28,7 +28,7 @@ import {
   linkTask,
   submitWorkOrderProposal
 } from '../db/work-orders'
-import { createWorkerScope, listWorkerArtifactShares, revokeWorkerArtifactShare } from '../db/worker-collaboration'
+import { createWorkerScope, listWorkerArtifactShares, revokeWorkerArtifactShare, shareWorkerArtifact } from '../db/worker-collaboration'
 import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -989,7 +989,6 @@ function addDownstream(fx: ReturnType<typeof setupPlanWithDoneUpstream>, key = '
   })
   const created = tasksByTitle(fx.store, fx.projectId).get(key)!
   linkTasksToOrder(fx.store, fx.projectId, fx.dir, [created], fx.orderId)
-  ensureArtifactBindingShares(fx.store, created.id)
   return created
 }
 
@@ -1162,6 +1161,215 @@ function setupPartialPatchPlanForShare(): {
   const asset = completeSimpleTask(store, dir, source, 'delivery')
   return { store, projectId, planId: preview.previewToken, target, sourceAssetId: asset.id }
 }
+
+describe('D5 A2 · A2-06 / A2-07 共享重新授权与动态任务补建', () => {
+  function addUnlinkedDownstream(fx: ReturnType<typeof setupPlanWithDoneUpstream>, key: string): Task {
+    const item: ManagerPlanItem = {
+      key,
+      title: key,
+      deliverable: '交付物',
+      description: '动态追加的下游消费任务',
+      taskType: 'general' as TaskType,
+      agentRole: 'coordinator',
+      accountTrackId: null,
+      accountName: null,
+      accountStage: null,
+      skuId: null,
+      skuCode: null,
+      skills: [],
+      estimatedCostUsd: 0,
+      requiresHumanConfirm: false,
+      humanConfirmNote: null,
+      dependsOnKey: null,
+      executorSupported: true,
+      execution: genericDocumentExecution(),
+      artifactBindings: {
+        deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' }
+      }
+    }
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: getPlanConfirmation(fx.store, fx.planId)!.version,
+      reason: `动态追加 ${key}`,
+      changes: [{ type: 'add_task', item }]
+    })
+    return tasksByTitle(fx.store, fx.projectId).get(key)!
+  }
+
+  it('A2-R13 共享撤销后重新授权，新运行使用新授权正常执行', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    const first = listWorkerArtifactShares(fx.store, { targetTaskId: join.id, artifactId: fx.v1Asset.id })
+      .find((share) => share.state === 'active')!
+    expect(first).toBeTruthy()
+    revokeWorkerArtifactShare(fx.store, { shareId: first.id, actor: 'ceo', reason: '先撤销' })
+    const regranted = shareWorkerArtifact(fx.store, {
+      sourceScopeId: first.sourceScopeId,
+      artifactId: fx.v1Asset.id,
+      targetTaskId: join.id
+    })
+    expect(regranted.created).toBe(true)
+    expect(regranted.share.id).not.toBe(first.id)
+    expect(regranted.share.state).toBe('active')
+    expect(evaluateDependency(fx.store, fx.store.getTask(join.id)!).satisfied).toBe(true)
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => textRunner('使用重新授权后的共享执行')(req)
+    })
+    expect(executed.run.status, executed.run.errorMessage ?? undefined).toBe('succeeded')
+    expect(executed.task.status).toBe('review')
+    const snapshot = getArtifactInputSnapshotByOwner(fx.store, 'agent_run', executed.run.id)
+    expect(snapshot?.items[0]?.shareId).toBe(regranted.share.id)
+  })
+
+  it('A2-R14 多次撤销和重新授权后只使用本次有效授权', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    let active = listWorkerArtifactShares(fx.store, { targetTaskId: join.id, artifactId: fx.v1Asset.id })
+      .find((share) => share.state === 'active')!
+    let latestId = active.id
+    for (let round = 0; round < 3; round += 1) {
+      revokeWorkerArtifactShare(fx.store, { shareId: active.id, actor: 'ceo', reason: `第 ${round + 1} 次撤销` })
+      const next = shareWorkerArtifact(fx.store, {
+        sourceScopeId: active.sourceScopeId,
+        artifactId: fx.v1Asset.id,
+        targetTaskId: join.id
+      })
+      expect(next.created).toBe(true)
+      latestId = next.share.id
+      active = next.share
+    }
+    const activeShares = listWorkerArtifactShares(fx.store, {
+      targetTaskId: join.id,
+      artifactId: fx.v1Asset.id
+    }).filter((share) => share.state === 'active')
+    expect(activeShares).toHaveLength(1)
+    expect(activeShares[0]?.id).toBe(latestId)
+    expect(evaluateDependency(fx.store, fx.store.getTask(join.id)!).satisfied).toBe(true)
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => textRunner('多轮重新授权后执行')(req)
+    })
+    expect(executed.run.status, executed.run.errorMessage ?? undefined).toBe('succeeded')
+    expect(getArtifactInputSnapshotByOwner(fx.store, 'agent_run', executed.run.id)?.items[0]?.shareId)
+      .toBe(latestId)
+  })
+
+  it('A2-R15 运行期间撤销原授权后重新授权，旧运行不能继承新授权', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    const first = listWorkerArtifactShares(fx.store, { targetTaskId: join.id, artifactId: fx.v1Asset.id })
+      .find((share) => share.state === 'active')!
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => {
+        revokeWorkerArtifactShare(fx.store, { shareId: first.id, actor: 'ceo', reason: '运行期间撤销' })
+        shareWorkerArtifact(fx.store, {
+          sourceScopeId: first.sourceScopeId,
+          artifactId: fx.v1Asset.id,
+          targetTaskId: join.id
+        })
+        return textRunner('旧运行不应继承新授权')(req)
+      }
+    })
+    expect(executed.run.status).toBe('failed')
+    expect(executed.run.errorMessage).toContain('INPUT_SHARE_DENIED')
+    expect(executed.run.errorMessage).toContain(first.id)
+  })
+
+  it('A2-R16 上游完成后动态追加下游并在之后建立工单关联，自动补齐合法共享', () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addUnlinkedDownstream(fx, 'join')
+    expect(listWorkerArtifactShares(fx.store, { targetTaskId: join.id })).toHaveLength(0)
+    const blocked = evaluateDependency(fx.store, fx.store.getTask(join.id)!)
+    expect(blocked.satisfied).toBe(false)
+    expect(blocked.detail).toContain('工单')
+    linkTask(fx.store, {
+      taskId: join.id,
+      orderId: fx.orderId,
+      purpose: 'direct',
+      criterionIds: ['report']
+    })
+    const active = listWorkerArtifactShares(fx.store, { targetTaskId: join.id, artifactId: fx.v1Asset.id })
+      .filter((share) => share.state === 'active')
+    expect(active).toHaveLength(1)
+    expect(evaluateDependency(fx.store, fx.store.getTask(join.id)!).satisfied).toBe(true)
+  })
+
+  it('A2-R17 动态追加多个消费任务，建立工单关联后各自获得正确共享', () => {
+    const fx = setupPlanWithDoneUpstream()
+    const first = addUnlinkedDownstream(fx, 'join-a')
+    const second = addUnlinkedDownstream(fx, 'join-b')
+    for (const task of [first, second]) {
+      linkTask(fx.store, {
+        taskId: task.id,
+        orderId: fx.orderId,
+        purpose: 'direct',
+        criterionIds: ['report']
+      })
+    }
+    const sharesA = listWorkerArtifactShares(fx.store, { targetTaskId: first.id })
+      .filter((share) => share.state === 'active')
+    const sharesB = listWorkerArtifactShares(fx.store, { targetTaskId: second.id })
+      .filter((share) => share.state === 'active')
+    expect(sharesA).toHaveLength(1)
+    expect(sharesB).toHaveLength(1)
+    expect(sharesA[0]?.artifactId).toBe(fx.v1Asset.id)
+    expect(sharesB[0]?.artifactId).toBe(fx.v1Asset.id)
+    expect(sharesA[0]?.id).not.toBe(sharesB[0]?.id)
+    expect(evaluateDependency(fx.store, fx.store.getTask(first.id)!).satisfied).toBe(true)
+    expect(evaluateDependency(fx.store, fx.store.getTask(second.id)!).satisfied).toBe(true)
+  })
+
+  it('A2-R18 已明确撤销的共享不会因再次触发工单关联检查而自动恢复', () => {
+    const fx = setupPlanWithDoneUpstream()
+    const revokedTarget = addUnlinkedDownstream(fx, 'join-revoked')
+    linkTask(fx.store, {
+      taskId: revokedTarget.id,
+      orderId: fx.orderId,
+      purpose: 'direct',
+      criterionIds: ['report']
+    })
+    const first = listWorkerArtifactShares(fx.store, { targetTaskId: revokedTarget.id })
+      .find((share) => share.state === 'active')!
+    revokeWorkerArtifactShare(fx.store, { shareId: first.id, actor: 'ceo', reason: '明确撤销' })
+    const other = addUnlinkedDownstream(fx, 'join-other')
+    linkTask(fx.store, {
+      taskId: other.id,
+      orderId: fx.orderId,
+      purpose: 'direct',
+      criterionIds: ['report']
+    })
+    ensureArtifactBindingSharesForProject(fx.store, fx.projectId)
+    const revokedShares = listWorkerArtifactShares(fx.store, { targetTaskId: revokedTarget.id })
+    expect(revokedShares).toHaveLength(1)
+    expect(revokedShares[0]?.state).toBe('revoked')
+    expect(listWorkerArtifactShares(fx.store, { targetTaskId: other.id })
+      .filter((share) => share.state === 'active')).toHaveLength(1)
+    expect(evaluateDependency(fx.store, fx.store.getTask(revokedTarget.id)!).satisfied).toBe(false)
+  })
+
+  it('A2-R19 重复触发共享补建不产生重复有效记录', () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    expect(listWorkerArtifactShares(fx.store, { targetTaskId: join.id })
+      .filter((share) => share.state === 'active')).toHaveLength(1)
+    ensureArtifactBindingSharesForProject(fx.store, fx.projectId)
+    ensureArtifactBindingSharesForProject(fx.store, fx.projectId)
+    ensureArtifactBindingSharesForProject(fx.store, fx.projectId)
+    expect(listWorkerArtifactShares(fx.store, { targetTaskId: join.id })
+      .filter((share) => share.state === 'active')).toHaveLength(1)
+  })
+})
 
 describe('D5 A2 · A10 上游换版时间点', () => {
   it('初始计划的上游先签收 v1，未领取前再换版：旧输入批准失效并阻塞', () => {

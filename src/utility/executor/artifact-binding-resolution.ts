@@ -7,7 +7,12 @@ import {
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { placeholderShotIdsOf } from '../acceptance/content-acceptance'
 import { getWorkOrderTaskLink } from '../db/work-orders'
-import { listWorkerArtifactShares, listWorkerScopes, shareWorkerArtifact } from '../db/worker-collaboration'
+import {
+  getWorkerArtifactShare,
+  listWorkerArtifactShares,
+  listWorkerScopes,
+  shareWorkerArtifact
+} from '../db/worker-collaboration'
 import { candidateRunArtifactInputSnapshot } from '../db/artifact-input-snapshots'
 import { nowIso } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
@@ -33,6 +38,8 @@ export interface ArtifactInputSnapshotItem {
   readonly version: number
   readonly schema: string
   readonly sha256: string
+  /** 领取时实际使用的 WorkerScope 产物共享授权；运行期间据此核对撤销/重新授权边界。 */
+  readonly shareId?: string
 }
 
 export interface ArtifactBindingResolutionFailure {
@@ -150,13 +157,13 @@ function formalShareLinkFailure(
 }
 
 /** 复用已有 WorkerArtifactShare 判据（撤销/版本/摘要/验收状态）核对正式产物交接授权。 */
-function shareAuthorizationFailure(
+function resolveBindingShare(
   store: AdeStore,
   target: Task,
   upstream: Task,
   asset: Asset,
   port: string
-): ArtifactBindingResolutionFailure | null {
+): { ok: true; shareId: string } | ArtifactBindingResolutionFailure {
   const linkFailure = formalShareLinkFailure(store, target, upstream, port)
   if (linkFailure) return linkFailure
   const sha = asset.sha256.trim().toLowerCase()
@@ -168,7 +175,7 @@ function shareAuthorizationFailure(
     )
   const active = shares.find((share) => share.state === 'active')
   if (!active) {
-    const latest = shares[0]
+    const latest = shares.find((share) => share.state === 'revoked') ?? shares.at(-1)
     const detail = latest?.stateReason ??
       (latest?.state === 'revoked' ? '共享已撤销' : '缺少有效的 WorkerScope 产物共享授权')
     return fail(
@@ -186,10 +193,10 @@ function shareAuthorizationFailure(
       port
     )
   }
-  return null
+  return { ok: true, shareId: active.id }
 }
 
-/** 已启动运行仍须确认共享未被撤销/来源 scope 未取消；上游新版本不会阻断旧快照运行本身。 */
+/** 已启动运行只认可领取快照记录的授权记录：撤销后即使重新授权，旧运行也不能自动继承新授权。 */
 export function frozenArtifactInputShareRejectionReason(
   store: AdeStore,
   task: Task,
@@ -199,16 +206,25 @@ export function frozenArtifactInputShareRejectionReason(
   if (!upstream) return `输入端口「${snapshot.port}」的来源任务不存在`
   const linkFailure = formalShareLinkFailure(store, task, upstream, snapshot.port)
   if (linkFailure) return linkFailure.reason
-  const shares = listWorkerArtifactShares(store, { targetTaskId: task.id, artifactId: snapshot.artifactId })
-    .filter((share) =>
-      share.sourceTaskId === snapshot.sourceTaskId &&
-      share.artifactVersionNo === snapshot.version &&
-      share.artifactSha256.trim().toLowerCase() === snapshot.sha256
-    )
-  const share = shares[0]
-  if (!share) return `输入端口「${snapshot.port}」缺少有效的 WorkerScope 产物共享授权`
+  const share = snapshot.shareId
+    ? getWorkerArtifactShare(store, snapshot.shareId)
+    : listWorkerArtifactShares(store, { targetTaskId: task.id, artifactId: snapshot.artifactId })
+        .find((candidate) =>
+          candidate.sourceTaskId === snapshot.sourceTaskId &&
+          candidate.artifactVersionNo === snapshot.version &&
+          candidate.artifactSha256.trim().toLowerCase() === snapshot.sha256 &&
+          candidate.status !== 'revoked'
+        ) ?? null
+  if (!share) {
+    return `输入端口「${snapshot.port}」领取时记录的共享授权不存在或已被移除`
+  }
+  if (share.sourceTaskId !== snapshot.sourceTaskId || share.artifactId !== snapshot.artifactId ||
+      share.artifactVersionNo !== snapshot.version ||
+      share.artifactSha256.trim().toLowerCase() !== snapshot.sha256) {
+    return `输入端口「${snapshot.port}」领取时记录的共享授权与输入版本不符`
+  }
   if (share.status === 'revoked' || share.state === 'revoked') {
-    return `输入端口「${snapshot.port}」的共享授权已在运行期间撤销：${share.stateReason ?? '共享已撤销'}`
+    return `输入端口「${snapshot.port}」的共享授权已在运行期间撤销（原授权 ${share.id} 不会被新授权替换）：${share.stateReason ?? '共享已撤销'}`
   }
   const sourceScope = listWorkerScopes(store, { taskId: snapshot.sourceTaskId })
     .find((scope) => scope.id === share.sourceScopeId)
@@ -270,8 +286,8 @@ export function resolveTaskArtifactBindings(
         )
       }
     }
-    const shareFailure = shareAuthorizationFailure(store, task, upstream, asset, binding.port)
-    if (shareFailure) return shareFailure
+    const share = resolveBindingShare(store, task, upstream, asset, binding.port)
+    if (!share.ok) return share
     snapshots.push({
       port: binding.port,
       projectId: task.projectId,
@@ -280,7 +296,8 @@ export function resolveTaskArtifactBindings(
       artifactId: asset.id,
       version: asset.versionNo,
       schema: asset.kind,
-      sha256: asset.sha256.trim().toLowerCase()
+      sha256: asset.sha256.trim().toLowerCase(),
+      shareId: share.shareId
     })
   }
   return { ok: true, bindings: stored, snapshots }
@@ -373,6 +390,16 @@ export function ensureArtifactBindingShares(store: AdeStore, taskId: string): st
     }
   }
   return shared
+}
+
+/** 工单关联或 WorkerScope 建立后，为项目里已具备条件的正式绑定补建共享；已撤销共享不会自动恢复。 */
+export function ensureArtifactBindingSharesForProject(store: AdeStore, projectId: string): string[] {
+  const created: string[] = []
+  for (const task of store.listTasks(projectId)) {
+    if (!task.execution?.artifactBindings?.length) continue
+    created.push(...ensureArtifactBindingShares(store, task.id))
+  }
+  return created
 }
 
 /** 运行领取后上游换版：保留旧快照与费用，但旧运行不能作为最新输入组合签收。 */

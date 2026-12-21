@@ -38,6 +38,7 @@ import {
 } from '../../shared/worker-collaboration-contracts'
 import { worstAgentUsageCoverage } from '../../shared/usage-ledger'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
+import { ensureArtifactBindingSharesForProject } from '../executor/artifact-binding-resolution'
 import type { AdeStore } from './store'
 import { nowIso, withTransaction } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
@@ -160,6 +161,7 @@ export function beginExecutorWorkerCollaboration(
     budget,
     now
   })
+  ensureArtifactBindingSharesForProject(store, task.projectId)
   store.recordActivity({
     projectId: task.projectId,
     accountTrackId: task.accountTrackId,
