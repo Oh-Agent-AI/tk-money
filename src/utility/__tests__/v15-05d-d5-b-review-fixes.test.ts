@@ -22,6 +22,8 @@ import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '
 import { createBotRuntime } from '../bot/runtime'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
+import { createUtilityRuntime } from '../index'
+import { IPC_CHANNELS } from '../../shared/ipc'
 import { AdeStore } from '../db/store'
 import { updateManagerSettings } from '../db/manager-policy'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
@@ -30,11 +32,14 @@ import { emitProjectIdleEventIfNeeded } from '../bot/project-idle'
 import { confirmCostAuthorization } from '../db/cost-authorization'
 import { setProductionBudget } from '../db/actual-costs'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
-import { clearAgentRunStopBlock } from '../db/agent-runs'
+import { clearAgentRunStopBlock, setAgentRunStopBlock } from '../db/agent-runs'
 import { reconcileStopBlockedTask } from '../db/worker-collaboration-wiring'
 import { listWorkflowRuns, workflowRunBatchStatus } from '../db/workflow-runs'
 import { WORKFLOW_KIT_START_ENV } from '../coordinator/workflow-kit-policy'
 import { workflowAuthorityFor } from '../executor/workflow-start'
+import { builtinKitCatalog } from '../kits'
+import { compileKit } from '../workflow/compile'
+import { confirmPlan, planRun } from '../workflow/confirmation'
 import { disposeProjectWorkflowHost, getProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
 
 let tempDir: string
@@ -926,6 +931,221 @@ describe('D5-B 第三轮复审修复：project_idle 消费前复核（B-R14 / B-
       expect(idleEventCount(store, projectId)).toBe(1)
     } finally {
       store.close()
+    }
+  })
+})
+
+
+describe('D5-B 第四轮复审修复：暂停后取消（B-R17 / B-R18 / B-R19）', () => {
+  let previousStart: string | undefined
+
+  beforeEach(() => {
+    previousStart = process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '1'
+  })
+
+  afterEach(() => {
+    restoreStartEnv(previousStart)
+  })
+
+  it('B-R17 / B-R18 步骤边界暂停后取消：进入 cancelled，恢复项目也不重新派工', async () => {
+    let releasePrompt!: () => void
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    let gated = false
+    const fx = setupWorkflow(async (text) => {
+      if (isExtractPrompt(text) && !gated) {
+        gated = true
+        await promptGate
+      }
+      return stepReply(text)
+    })
+    try {
+      const task = fx.workflowTask('暂停后取消的工作流')
+      const started = await fx.bot.startWorkflowTask(task.id)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      const runId = started.runId
+      await waitFor(() => fx.drivers.some((driver) => driver.promptCalls.length > 0))
+      await fx.bot.pause(fx.projectId)
+      releasePrompt()
+      const host = getProjectWorkflowHost(fx.store, fx.projectId, fx.deps)
+      await host.coordinator.waitUntilQuiescent(runId)
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(1)
+
+      const cancelled = host.coordinator.cancelRun(runId)
+      expect(cancelled.batchStatus).toBe('cancelled')
+      expect(cancelled.items.map((item) => item.state)).toEqual(['cancelled'])
+      expect(workflowRunBatchStatus(fx.store, runId)).toBe('cancelled')
+
+      const resume = findResumeCard(fx.store, fx.projectId)
+      expect(resume).not.toBeNull()
+      await fx.bot.act(fx.projectId, resume!.message.id, resume!.action.id)
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      expect(workflowRunBatchStatus(fx.store, runId)).toBe('cancelled')
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(1)
+      expect(listWorkflowRuns(fx.store, { taskId: task.id })).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('B-R19 多条目部分暂停、部分在途时取消：暂停项直接结束，在途项停止后进入 cancelled', async () => {
+    let releaseA!: () => void
+    let releaseB!: () => void
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve
+    })
+    const gateB = new Promise<void>((resolve) => {
+      releaseB = resolve
+    })
+    const fx = setupWorkflow(async (text) => {
+      if (isExtractPrompt(text) && text.includes('材料 A')) await gateA
+      if (isExtractPrompt(text) && text.includes('材料 B')) await gateB
+      return stepReply(text)
+    })
+    try {
+      const task = fx.workflowTask('多条目取消工作流')
+      const lookup = builtinKitCatalog().lookup('research-report', '1.0.0')
+      if (lookup.status !== 'ok') throw new Error('research-report 不可用')
+      const kit = lookup.kit
+      const items = [
+        { itemId: 'A', input: { source: '材料 A：样本组共 20 人。' } },
+        { itemId: 'B', input: { source: '材料 B：样本组共 20 人。' } }
+      ]
+      const compiled = compileKit(kit, new ExecutorRegistry())
+      if (!compiled.ok) throw new Error('Kit 编译失败')
+      const trial = planRun({ plan: compiled.plan, items, modelConfig: null, budget: null, goal: '多条目暂停取消' })
+      const host = getProjectWorkflowHost(fx.store, fx.projectId, fx.deps)
+      const association = host.coordinator.startRun({
+        projectId: fx.projectId,
+        requestId: 'b-r19-multi-item',
+        kit,
+        confirmed: confirmPlan(trial),
+        items,
+        goal: '多条目暂停取消',
+        taskId: task.id
+      })
+      const runId = association.runId
+      await waitFor(() => fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0) >= 2)
+
+      await fx.bot.pause(fx.projectId)
+      releaseA()
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      const cancelling = host.coordinator.cancelRun(runId)
+      expect(cancelling.batchStatus).toBe('cancelling')
+      const pausedItem = cancelling.items.find((item) => item.itemId === 'A')!
+      const inflightItem = cancelling.items.find((item) => item.itemId === 'B')!
+      expect(pausedItem.state).toBe('cancelled')
+      expect(inflightItem.state).toBe('running')
+
+      releaseB()
+      await host.coordinator.waitUntilQuiescent(runId)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      expect(host.coordinator.status(runId).items.map((item) => item.state)).toEqual(['cancelled', 'cancelled'])
+      expect(workflowRunBatchStatus(fx.store, runId)).toBe('cancelled')
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(2)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+describe('D5-B 第四轮复审修复：手动入口统一停止阻断（B-R20 / B-R21 / B-R22）', () => {
+  let previousStart: string | undefined
+
+  beforeEach(() => {
+    previousStart = process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '1'
+  })
+
+  afterEach(() => {
+    restoreStartEnv(previousStart)
+  })
+
+  function addStopBlock(fx: ReturnType<typeof setupWorkflow>, taskId: string, agentRole: import('../../shared/contracts').AgentRole) {
+    const run = fx.store.createAgentRun({
+      taskId,
+      projectId: fx.projectId,
+      agentRole,
+      status: 'failed'
+    })
+    setAgentRunStopBlock(fx.store, run.id, '停止未确认（测试阻断）')
+    return run.id
+  }
+
+  it('B-R20 存在停止阻断时手动启动 Workflow：拒绝，零新增运行、零 Agent 调用', async () => {
+    const fx = setupWorkflow(stepReply)
+    try {
+      const task = fx.workflowTask('停止阻断下手动启动')
+      addStopBlock(fx, task.id, task.agentRole)
+      const outcome = await fx.bot.startWorkflowTask(task.id)
+      if (outcome.kind !== 'rejected') throw new Error('停止阻断下不应接受启动')
+      expect(outcome.code).toBe('WORKFLOW_NOT_READY')
+      expect(outcome.reason).toContain('未核实的停止结果')
+      expect(listWorkflowRuns(fx.store)).toHaveLength(0)
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(0)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('B-R21 通过 IPC 手动启动被停止阻断的项目：明确拒绝且不建运行', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ade-d5-b-ipc-stop-'))
+    const runtime = createUtilityRuntime({
+      dataDir: join(dir, 'data'),
+      dbPath: join(dir, 'ade.sqlite'),
+      skillsDir: join(dir, 'no-skills')
+    })
+    const store = runtime.store
+    try {
+      const project = store.createProject({ name: 'D5-B IPC 停止阻断', category: 'SaaS' })
+      const task = store.createTask({
+        projectId: project.id,
+        title: 'IPC 手动启动工作流',
+        taskType: 'general',
+        agentRole: 'research',
+        execution: workflowExecution()
+      })
+      const run = store.createAgentRun({
+        taskId: task.id,
+        projectId: project.id,
+        agentRole: task.agentRole,
+        status: 'failed'
+      })
+      setAgentRunStopBlock(store, run.id, '停止未确认（IPC 阻断）')
+      const result = await runtime.handleRequest({
+        id: 'b-r21',
+        method: IPC_CHANNELS.TASKS_RUN_EXECUTOR,
+        params: { taskId: task.id }
+      })
+      expect(result.ok).toBe(false)
+      expect(String(result.error)).toContain('未核实的停止结果')
+      expect(listWorkflowRuns(store, { projectId: project.id })).toHaveLength(0)
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
+    }
+  })
+
+  it('B-R22 完成人工对账后手动启动：允许执行且只执行一次', async () => {
+    const fx = setupWorkflow(stepReply)
+    try {
+      const task = fx.workflowTask('对账后恢复手动启动')
+      addStopBlock(fx, task.id, task.agentRole)
+      expect((await fx.bot.startWorkflowTask(task.id)).kind).toBe('rejected')
+      reconcileStopBlockedTask(fx.store, {
+        taskId: task.id,
+        actor: 'user',
+        reason: '人工确认执行已停止'
+      })
+      const started = await fx.bot.startWorkflowTask(task.id)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      await waitFor(() => workflowRunBatchStatus(fx.store, started.runId) === 'succeeded')
+      expect(listWorkflowRuns(fx.store, { taskId: task.id })).toHaveLength(1)
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(2)
+    } finally {
+      fx.dispose()
     }
   })
 })

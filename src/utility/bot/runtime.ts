@@ -251,6 +251,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return Boolean(lease)
   }
 
+  /** 暂停或未核实停止阻断的共用判定；只阻止新派工，不影响已发生结果的状态回写。 */
+  function dispatchStopBlockReason(projectId: string): string | null {
+    if (store.getBotState(projectId)?.paused) {
+      return '项目已暂停，暂停期间不启动新的工作流'
+    }
+    if (projectHasUnresolvedStopBlock(projectId)) {
+      return '项目存在未核实的停止结果，已保持阻塞；请先人工核实并完成对账后再启动'
+    }
+    return null
+  }
+
   /**
    * 05D D2：工作流任务的启动入口——Project Loop、手动启动（IPC）与管家都走这一条路由。运行停靠之后
    * 回写状态并唤醒循环。宿主没有装配 Workflow 依赖时如实拒绝，不降级给通用执行器。
@@ -274,12 +285,13 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         resolution: '刷新任务列表后重试'
       }
     }
-    if (store.getBotState(projectId)?.paused) {
+    const dispatchBlock = dispatchStopBlockReason(projectId)
+    if (dispatchBlock) {
       return {
         kind: 'rejected',
         code: 'WORKFLOW_NOT_READY',
-        reason: '项目已暂停，暂停期间不启动新的工作流',
-        resolution: '恢复项目后再启动工作流'
+        reason: dispatchBlock,
+        resolution: '恢复项目或完成人工对账后再启动工作流'
       }
     }
     return startWorkflowTask(store, taskId, workflowHostDeps, {
@@ -318,9 +330,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   function startWorkflow(projectId: string): void {
     const wf = ensureWorkflow(projectId)
     if (wf.running) return
-    // 最终启动入口再次复核暂停状态：暂停期间只能回写既成结果，不能新建运行。
+    // 最终启动入口再次复核暂停与未核实停止阻断：只能回写既成结果，不能新建运行。
     try {
-      if (store.getBotState(projectId)?.paused) return
+      if (dispatchStopBlockReason(projectId)) return
     } catch {
       return
     }

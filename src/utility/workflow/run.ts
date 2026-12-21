@@ -694,8 +694,11 @@ export class WorkflowRunCoordinator {
     run.cancelled = true
     // 先发中断信号：执行端口据此停掉在途调用并落 REL-10 的停止处置（只发一次）
     run.abort.abort()
-    const parked = [...run.itemStates.values()].filter((item) => item.state === 'waiting_review')
+    const parked = [...run.itemStates.values()].filter(
+      (item) => item.state === 'waiting_review' || item.paused === true
+    )
     for (const item of parked) {
+      item.paused = false
       item.state = 'cancelled'
       item.pendingReview = undefined
     }

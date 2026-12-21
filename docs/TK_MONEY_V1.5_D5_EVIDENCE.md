@@ -125,3 +125,14 @@
 | 定向回归 | D5 / Manager / Workflow / Delegation / REL-10 / Scheduler 18 文件 | 379/379 通过 |
 | 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
 | 全量回归 | `vitest run` | 2489 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |
+
+### B 第四轮复审修复（D5-B-07 / 08）
+
+| 编号 | 修复 | 证据 |
+|---|---|---|
+| D5-B-07 | `applyCancelIntent` 把步骤边界暂停条目与 `waiting_review` 一起收口：`item.paused` 清除并转 `cancelled`，保留检查点与费用记录；恢复逻辑继续跳过已取消运行，取消后不重派 | B-R17 暂停后取消正常 cancelled；B-R18 恢复后不重新派工；B-R19 多条目暂停项直接结束、在途项停止后进入 cancelled |
+| D5-B-08 | `dispatchStopBlockReason` 统一暂停与未核实停止阻断判定：`startWorkflowOnHost` 手动 Workflow 启动、`startWorkflow` 最终启动入口与自动调度一致，均拒绝零运行/零 Agent 调用；对账解除后允许执行一次 | B-R20 手动启动拒绝且零调用；B-R21 IPC 手动启动拒绝且不建运行；B-R22 对账后手动启动执行一次 |
+| 专项测试 | `v15-05d-d5-b-review-fixes.test.ts`（19 项，覆盖 B-R01～B-R22） | 通过 |
+| 定向回归 | D5 / Manager / Workflow / Delegation / Cancel / REL-10 / Scheduler 19 文件 | 397/397 通过 |
+| 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
+| 全量回归 | `vitest run` | 2494 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |
