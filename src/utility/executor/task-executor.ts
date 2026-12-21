@@ -2486,11 +2486,16 @@ async function executeComplianceTask(ctx: {
     return { task: blockedTask, run: failedRun }
   }
 
-  // Link primary artifact if compliance task didn't already reference one directly
-  if (!task.targetArtifactId && videoArtifacts.length > 0) {
+  // Link the reviewed artifact if the compliance task didn't already reference one directly.
+  // Video stays first for existing video flows; non-video packages (content_package/text/etc.)
+  // also bind so downstream dependency gates can verify the accepted upstream version.
+  const primaryArtifact = videoArtifacts[0] ??
+    artifacts.find((artifact) => artifact.kind === 'content_package') ??
+    artifacts[0]
+  if (!task.targetArtifactId && primaryArtifact) {
     store.updateTask({
       taskId: task.id,
-      targetArtifactId: videoArtifacts[0].id,
+      targetArtifactId: primaryArtifact.id,
       blockedReason: null,
       actor: 'compliance'
     })

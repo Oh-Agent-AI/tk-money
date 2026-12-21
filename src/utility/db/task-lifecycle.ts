@@ -55,6 +55,8 @@ function isGenericTextContent(task: Task): boolean {
 }
 
 export function requiresContentPackage(store: AdeStore, task: Task): boolean {
+  // 合规任务绑定的是被复核的上游产物（供下游依赖/发布核对），不是它自己生成的内容包交付。
+  if (task.taskType === 'compliance') return false
   return Boolean(task.execution?.expectedOutputs.some((output) => output.required && output.kind === 'content_package') ||
     (task.targetArtifactId && store.getAsset(task.targetArtifactId)?.kind === 'content_package'))
 }

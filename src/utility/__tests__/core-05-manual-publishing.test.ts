@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest'
 import { assembleContentPackage } from '../acceptance/assemble-content-package'
 import { bindUpstreamArtifact } from '../bot/task-selection'
 import { AdeStore } from '../db/store'
+import { runTaskExecutor } from '../executor/task-executor'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { getToolSpec } from '../tools/tool-registry'
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'ade-core-05-'))
@@ -149,6 +152,54 @@ describe('CORE-05 manual publishing', () => {
       expect(f.store.listPublishRecords(f.projectId)).toHaveLength(2)
     } finally {
       f.close()
+    }
+  })
+
+  it('binds the accepted content package through the real compliance executor for publish approval', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ade-core-05-real-compliance-'))
+    const store = new AdeStore(':memory:')
+    try {
+      const projectId = store.createProject({ name: '真实合规内容包链', category: '推广' }).id
+      const account = store.createAccountTrack({
+        projectId, name: '运营号', platform: 'x', accountKind: 'x_profile', stage: 'warmup'
+      })
+      const content = store.createTask({
+        projectId, title: '内容', taskType: 'general', agentRole: 'coordinator', accountTrackId: account.id
+      })
+      const asset = await assembleContentPackage(store, dir, {
+        taskId: content.id, type: 'text', body: '经过合规复核的内容包', assetIds: []
+      })
+      store.reviewTask({ taskId: content.id, decision: 'approve' })
+      const compliance = store.createTask({
+        projectId, title: '合规复核', taskType: 'compliance', agentRole: 'compliance',
+        parentTaskId: content.id, accountTrackId: account.id
+      })
+      store.setRuntimeBinding({ agentRole: 'compliance', runtimeId: 'local_builtin', projectId })
+      const executed = await runTaskExecutor({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: dir,
+        taskId: compliance.id
+      })
+      expect(executed.run.status, executed.run.errorMessage ?? undefined).toBe('succeeded')
+      expect(executed.task.status).toBe('review')
+      expect(store.getTask(compliance.id)?.targetArtifactId).toBe(asset.id)
+
+      store.reviewTask({
+        taskId: compliance.id, decision: 'approve', actor: 'user', feedback: '合规复核通过'
+      })
+      expect(store.getTask(compliance.id)?.status).toBe('done')
+      const publish = store.createTask({
+        projectId, title: '发布', taskType: 'publish', agentRole: 'channel_x',
+        parentTaskId: compliance.id, accountTrackId: account.id
+      })
+      bindUpstreamArtifact(store, store.getTask(publish.id)!)
+      expect(store.getTask(publish.id)?.targetArtifactId).toBe(asset.id)
+      const approval = store.requestPublishApproval(publish.id)
+      expect(approval.artifactId).toBe(asset.id)
+    } finally {
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 
