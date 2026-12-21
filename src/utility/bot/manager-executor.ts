@@ -575,7 +575,7 @@ function performManagerAction(
         candidateArtifactId: task.targetArtifactId
       })
       return decision === 'approve'
-        ? applied(`已验收任务「${task.title}」`)
+        ? applied(`已验收任务「${task.title}」`, true)
         : applied(`已退回任务「${task.title}」返工：${action.payload.feedback}`, true)
     }
 

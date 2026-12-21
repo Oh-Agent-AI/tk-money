@@ -5,6 +5,7 @@ import {
   taskInputSnapshotStalenessReason
 } from '../executor/artifact-binding-resolution'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
+import { emitTaskAcceptedEvent } from './manager-event-emit'
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -518,6 +519,8 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
     if (status === 'done' && existing.status !== 'done') {
       shareAcceptedTaskArtifactsWithDownstream(store, taskId, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, taskId)
+      const accepted = getTask(store, taskId)
+      if (accepted) emitTaskAcceptedEvent(store, accepted)
     }
     return getTask(store, taskId)!
   })

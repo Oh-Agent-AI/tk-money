@@ -1,8 +1,8 @@
 # TK-Money V1.5 D5 动态任务图实施证据
 
 > 依据：`docs/TK_MONEY_V1.5_D5_DYNAMIC_TASK_GRAPH_SPEC_V1.0.md`
-> 分支：`feature/v1.5-d5-a1`（A1）、`feature/v1.5-d5-a2`（A2）
-> 当前 A2 为工作树实现，尚未提交/推送/合并 dev。
+> 分支：`feature/v1.5-d5-a1`（A1）、`feature/v1.5-d5-a2`（A2）、`feature/v1.5-d5-b`（B）
+> 当前 B 分支已包含 A2 第二轮修复与 R4/R5 修复，已推送待复审，尚未合并 dev。
 
 ## A1 · 多依赖任务图
 
@@ -70,3 +70,34 @@
 - A2 未接入桌面端端口差异展示与 R4/R5 分支整合联合回归。
 - 真实双 Runtime、付费生产、外部发布均未在本批运行。
 - 未执行真实桌面业务 E2E（E1–E5、MW19）。
+
+## B · 持续规划与唤醒
+
+状态：已推送 `feature/v1.5-d5-b`，离线专项测试通过，待独立复审与合并决策。
+
+| 项目 | 证据 |
+|---|---|
+| 事件契约 | `ManagerEventType` 新增 `task_accepted`、`project_idle`；`db/manager-events.ts` 白名单与 renderer 事件标签同步 |
+| 签收事件 | `db/manager-event-emit.ts`：Manager 启用时按项目/任务/签收版本（目标产物 ID + 版本号；无产物用完成时间）去重投递 `task_accepted`；Manager 关闭或投递失败不影响已提交签收 |
+| 签收唤醒 | 人工验收（`applyReviewDecision` approve）在事务提交后调用 `requestWorkflowScheduling`，被暂停/取消门禁拒绝时写审计但不回滚签收；Manager `review_delivery` 同意返回 `wakeWorkflow`；`transitionTask` / `updateTaskStatus` 直达 done 与 `PUBLISH_REGISTER` 经 IPC 触发 Project Loop 调度 |
+| 唤醒可靠性 | `runtime.ts` 增加 `rescanRequested`：循环运行中收到调度请求只记录一次待重扫，退出释放锁后合并消费一次；暂停/取消期间拒绝并抑制重扫；Manager 动作改走带暂停/取消/重扫语义的 `scheduleFromManagerAction` |
+| 退回语义 | 沿用 R4/R5 `requestWorkflowScheduling` 回执：暂停/取消返回拒绝原因，调度后复读运行记录，已登记新 Workflow Run 报 `started + workflowRunId`，未登记才报 `queued`，启动被拒报 `start_failed` |
+| 遗漏评估 | `bot/project-idle.ts`：Manager 启用、项目未暂停且未归档、存在未由 KR 证据证明达成的 active objective、无运行/待验收/等待人工/失败任务、无未核实停止阻断、无未结束 Workflow/Agent 运行、无未对账生产费用或活动预占、无依赖已满足的待办任务时，按稳定状态摘要生成 `project_idle`；相同状态最多一次有效事件 |
+| 周期与重启 | `processManagerEventsForAllProjects` 在定时检查与启动检查中从持久状态重新评估 `project_idle`；稳定状态 eventId 相同，重复定时检查与重启不重复调用模型；KR 证据或任务/计划/阻塞摘要变化后产生新事件 |
+| Manager 指引 | `manager-runtime.ts` 增加事件决策指引：核对目标/版本/已签收交付/待办/阻塞；先读回执再宣称生效；异步回合不阻塞普通 Project Loop；`project_idle` 不得虚报目标完成 |
+| 专项测试 | `v15-05d-d5-b01-b05-manager-loop.test.ts`（10 项）：B01 人工/Manager/Workflow 最终签收/真实 IPC 直接完成与退回不释放下游、`task_accepted` 去重；B02 连发合并重扫、暂停/取消零派工与恢复；B03 Manager 关闭/重排关闭/额度耗尽/旧版本确认零提交与普通流程继续；B04 定时检查与重启去重、状态变化再评估；B05 遗漏卡、KR 证据达成、等待人工/付费未知/后台运行/暂停/依赖缺口 |
+
+### B 验证命令与结果
+
+| 命令 | 结果 |
+|---|---|
+| `tsc --noEmit -p tsconfig.node.json` / `tsconfig.web.json` | 通过 |
+| `electron-vite build` | 通过 |
+| `vitest run v15-05d-d5-b01-b05-manager-loop.test.ts` | 10/10 通过 |
+| D5 + Manager + Workflow + Review 定向回归（14 文件） | 272/272 通过 |
+| 全量 `vitest run` | 2475 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |
+
+### B 未完成 / 边界
+
+- 真实双 Runtime、付费生产、外部发布与桌面业务 E2E 未在本批运行。
+- `project_idle` / `task_accepted` 的桌面展示与人工验收联调未单独截图验收。

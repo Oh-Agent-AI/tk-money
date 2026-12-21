@@ -544,6 +544,8 @@ export const MANAGER_EVENT_TYPE_LABEL: Record<ManagerEventType, string> = {
   ceo_request: 'CEO 对话请求',
   task_failed: '任务失败',
   task_review_ready: '待验收交付',
+  task_accepted: '任务已签收',
+  project_idle: '项目待规划',
   metric_updated: '指标更新',
   work_order_recheck: '工单复查',
   scheduled_check: '定时检查'

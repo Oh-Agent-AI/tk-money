@@ -794,7 +794,9 @@ describe('INT-15 完成判定与部分完成', () => {
       // 工具计数达到上限时模型还没读到最后的回执，下一回合只收尾。
       clock += 15 * MINUTE
       const final = await dispatcher.drain(projectId, { nowMs: clock })
-      expect(final).toMatchObject({ status: 'processed', eventIds: ['partial'] })
+      expect(final).toMatchObject({ status: 'processed' })
+      expect(final.eventIds?.[0]).toBe('partial')
+      expect(final.eventIds?.slice(1).every((id) => id.startsWith('task_accepted:'))).toBe(true)
       expect(getManagerEvent(store, 'partial')).toMatchObject({ status: 'processed', attemptCount: 4 })
       // 每个动作在账本里只有一条
       const ledger = store.db

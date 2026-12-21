@@ -51,6 +51,7 @@ import type { BotTurnSessionPort } from './turn'
 import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from './turns'
 import { createBotToolHandlers } from './tool-handlers'
 import { emitManagerEvent, runWorkflowLoop, type BotTaskRunner } from './workflow'
+import { emitProjectIdleEventIfNeeded } from './project-idle'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -100,6 +101,8 @@ interface ProjectWorkflowState {
   // A CLI-backed plan is still being drafted: nothing is executing yet.
   planning: boolean
   cancelRequested: boolean
+  /** 循环运行期间收到新的调度请求；退出释放锁后合并消费一次。 */
+  rescanRequested: boolean
   activeTaskId: string | null
   failureCounts: Map<string, number>
   /** 05D D2：循环在跑的时候有工作流运行停靠了；这一轮结束后接着再跑一轮。 */
@@ -203,6 +206,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         waiting: false,
         planning: false,
         cancelRequested: false,
+        rescanRequested: false,
         activeTaskId: null,
         failureCounts: new Map()
       }
@@ -260,9 +264,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (wf.cancelRequested) {
       return { accepted: false, alreadyRunning: wf.running, blockedReason: '项目正在停止当前执行，退回意见已保存；停止完成并恢复后再调度' }
     }
-    if (wf.running) return { accepted: true, alreadyRunning: true, blockedReason: null }
+    if (wf.running) {
+      wf.rescanRequested = true
+      return { accepted: true, alreadyRunning: true, blockedReason: null }
+    }
     startWorkflow(projectId)
     return { accepted: wf.running, alreadyRunning: false, blockedReason: null }
+  }
+
+  function scheduleFromManagerAction(projectId: string): void {
+    requestWorkflowScheduling(projectId)
   }
 
   function startWorkflow(projectId: string): void {
@@ -271,6 +282,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     wf.running = true
     wf.cancelRequested = false
     wf.waiting = false
+    wf.rescanRequested = false
     wf.activeTaskId = null
 
     void runWorkflowLoop({
@@ -313,12 +325,28 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         }
       })
       .finally(() => {
+        let managerEnabled = false
         try {
-          if (!getManagerSettings(store, projectId).enabled) return
+          managerEnabled = getManagerSettings(store, projectId).enabled
         } catch {
           // store 可能已随测试/进程退出关闭；静默结束，不让事件唤醒泄漏成未处理拒绝。
           return
         }
+        try {
+          emitProjectIdleEventIfNeeded(store, projectId, { waitingOnHuman: wf.waiting })
+        } catch {
+          // 管理增强事件失败不影响执行循环收尾。
+        }
+        try {
+          const pendingRescan = wf.rescanRequested
+          wf.rescanRequested = false
+          if (pendingRescan && !store.getBotState(projectId)?.paused && !wf.cancelRequested) {
+            startWorkflow(projectId)
+          }
+        } catch {
+          // 库已关闭时不再重扫。
+        }
+        if (!managerEnabled) return
         void processManagerEvents(projectId).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err)
           console.error(`[manager] 事件唤醒失败：${msg}`)
@@ -348,7 +376,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         cliRunnerOverride: options.cliRunnerOverride,
         // Manager 的计划提案与补丁和 Coordinator 用同一份技能范围校验（INT-13）
         getSkills: options.getSkills,
-        startWorkflow,
+        startWorkflow: scheduleFromManagerAction,
         resetTaskFailures: (taskId) => {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
         }
@@ -415,6 +443,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const results: Array<{ projectId: string; result: ManagerEventDrainResult }> = []
     for (const project of store.listProjects()) {
       if (!getManagerSettings(store, project.id).enabled) continue
+      try {
+        const wf = workflows.get(project.id)
+        if (!wf?.running) {
+          emitProjectIdleEventIfNeeded(store, project.id, { waitingOnHuman: wf?.waiting ?? false })
+        }
+      } catch {
+        // idle 评估失败不影响事件处理。
+      }
       try {
         results.push({ projectId: project.id, result: await processManagerEvents(project.id) })
       } catch (err) {
@@ -617,7 +653,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
           getSkills: options.getSkills,
-          startWorkflow,
+          startWorkflow: scheduleFromManagerAction,
           resetTaskFailures: (taskId) => {
             ensureWorkflow(projectId).failureCounts.delete(taskId)
           }

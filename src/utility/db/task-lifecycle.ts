@@ -37,6 +37,7 @@ import {
 } from '../executor/artifact-binding-resolution'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
+import { emitTaskAcceptedEvent } from './manager-event-emit'
 import {
   captureTaskClaimSnapshot,
   lockTaskForRunningClaim,
@@ -1144,6 +1145,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     if (toStatus === 'done' && existing.status !== 'done') {
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
+      emitTaskAcceptedEvent(store, updated)
     }
 
       return updated
@@ -1375,6 +1377,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
       // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
+      emitTaskAcceptedEvent(store, updated)
 
       return updated
     })

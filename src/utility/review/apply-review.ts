@@ -69,6 +69,35 @@ export async function applyReviewDecision(
 ): Promise<ReviewTaskResult> {
   const reviewed = deps.store.reviewTask(input)
   if (input.decision !== 'reject') {
+    // 签收事务已提交后再唤醒项目调度：暂停/取消门禁由调度入口统一检查。
+    if (deps.requestWorkflowScheduling) {
+      try {
+        const scheduling = deps.requestWorkflowScheduling(reviewed.projectId)
+        if (!scheduling.accepted && scheduling.blockedReason) {
+          deps.store.recordActivity({
+            projectId: reviewed.projectId,
+            accountTrackId: reviewed.accountTrackId,
+            taskId: reviewed.id,
+            actor: input.actor ?? 'user',
+            action: 'task.acceptance_scheduling_blocked',
+            eventType: 'acceptance_scheduling_blocked',
+            decision: 'blocked',
+            reason: `验收已通过，但项目调度未启动：${scheduling.blockedReason}`
+          })
+        }
+      } catch (err) {
+        deps.store.recordActivity({
+          projectId: reviewed.projectId,
+          accountTrackId: reviewed.accountTrackId,
+          taskId: reviewed.id,
+          actor: input.actor ?? 'user',
+          action: 'task.acceptance_scheduling_blocked',
+          eventType: 'acceptance_scheduling_blocked',
+          decision: 'blocked',
+          reason: `验收已通过，但唤醒项目调度失败：${err instanceof Error ? err.message : String(err)}`
+        })
+      }
+    }
     return {
       task: reviewed,
       receipt: reviewReceipt(deps.store, reviewed, 'approve', 'not_applicable', '验收通过，任务状态已更新')

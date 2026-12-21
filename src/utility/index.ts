@@ -302,6 +302,11 @@ export function createUtilityRuntime(options?: {
   // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
   agentSessions.setBotToolHandlers(bot.toolHandlers)
 
+  function scheduleAfterTaskCompletion(taskId: string): void {
+    const task = store.getTask(taskId)
+    if (task?.status === 'done') bot.requestWorkflowScheduling(task.projectId)
+  }
+
   /**
    * 05D D2：手动启动工作流任务与 Project Loop 走同一条路由（规格 §4.2）。声明了工作流执行的任务经启动路径
    * 登记后立即返回——不是 {task, run}，不伪造 AgentRun；被拒的原因与处理办法原样抛给调用方。
@@ -723,22 +728,29 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TASKS_UPDATE_STATUS: {
         if (Array.isArray(params)) {
-          return store.updateTaskStatus(
+          const task = store.updateTaskStatus(
             String(params[0]),
             params[1] as TaskStatus,
             params[2] as string | undefined
           )
+          scheduleAfterTaskCompletion(task.id)
+          return task
         }
         const rec = asRecord(params)
-        return store.updateTaskStatus(
+        const task = store.updateTaskStatus(
           String(rec.taskId),
           rec.status as TaskStatus,
           rec.summary as string | undefined
         )
+        scheduleAfterTaskCompletion(task.id)
+        return task
       }
 
-      case IPC_CHANNELS.TASKS_TRANSITION:
-        return store.transitionTask(unwrapSingle<TransitionTaskInput>(params))
+      case IPC_CHANNELS.TASKS_TRANSITION: {
+        const task = store.transitionTask(unwrapSingle<TransitionTaskInput>(params))
+        scheduleAfterTaskCompletion(task.id)
+        return task
+      }
 
       case IPC_CHANNELS.TASKS_ASSEMBLE_CONTENT_PACKAGE:
         return await assembleContentPackage(store, dataDir, unwrapSingle<unknown>(params))
@@ -1157,8 +1169,12 @@ export function createUtilityRuntime(options?: {
         )
       }
 
-      case IPC_CHANNELS.PUBLISH_REGISTER:
-        return store.registerPublish(unwrapSingle<RegisterPublishInput>(params))
+      case IPC_CHANNELS.PUBLISH_REGISTER: {
+        const input = unwrapSingle<RegisterPublishInput>(params)
+        const registered = store.registerPublish(input)
+        scheduleAfterTaskCompletion(input.taskId)
+        return registered
+      }
 
       case IPC_CHANNELS.WORKBENCH_SUMMARY:
         return store.getWorkbenchSummary(resolveProjectIdParam(params))
