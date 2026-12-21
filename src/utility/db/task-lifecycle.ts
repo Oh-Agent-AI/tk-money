@@ -31,6 +31,10 @@ import {
   type WorkflowRunRow
 } from './workflow-runs'
 import { evaluateDependency } from '../bot/dependency-gate'
+import {
+  freezeAcceptedArtifactBindingsForPendingDownstream,
+  taskInputSnapshotStalenessReason
+} from '../executor/artifact-binding-resolution'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import {
@@ -650,6 +654,8 @@ function validateReviewBeforeCommit(
   if (!dependency.satisfied) {
     throw new Error(`无法验收：${dependency.detail ?? dependency.blockedReason ?? '等待上游任务完成'}`)
   }
+  const snapshotStale = taskInputSnapshotStalenessReason(store, current)
+  if (snapshotStale) throw new Error(`无法验收：${snapshotStale}`)
 
   if (current.taskType === 'publish') {
     const pubCountRow = store.db
@@ -1021,6 +1027,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         if (current.status !== 'done') {
           const dependency = evaluateDependency(store, current)
           if (!dependency.satisfied) throw new TaskDependencyBlockedError(dependency)
+          const snapshotStale = taskInputSnapshotStalenessReason(store, current)
+          if (snapshotStale) throw new Error(snapshotStale)
         }
       }
       store.db
@@ -1135,6 +1143,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     // AA-08-X：任务验收通过后，把已验收产物共享给同工单同基线里显式引用它的下游任务。
     if (toStatus === 'done' && existing.status !== 'done') {
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
+      freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
     }
 
       return updated
@@ -1151,6 +1160,9 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       )
     }
     if (error instanceof TaskClaimConflictError) {
+      rejectTransition(store, existing, toStatus, actor, error.message)
+    }
+    if (error instanceof Error && /^(INPUT_VERSION_STALE|INPUT_SHARE_DENIED|INPUT_ARTIFACT_MISSING|ARTIFACT_BINDING_INVALID|ARTIFACT_BINDING_UNAVAILABLE|ARTIFACT_BINDING_AMBIGUOUS)：/.test(error.message)) {
       rejectTransition(store, existing, toStatus, actor, error.message)
     }
     throw error
@@ -1362,6 +1374,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
 
       // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
+      freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)
 
       return updated
     })

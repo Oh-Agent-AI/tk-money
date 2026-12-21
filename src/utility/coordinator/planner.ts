@@ -28,10 +28,13 @@ import type {
 import { AGENT_ROLES, TASK_TYPES } from '../../shared/contracts'
 import { contractJsonSchema, contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import {
+  artifactBindingDependencyKeys,
   mergedDependencyKeys,
   normalizeDependencyKeys,
   workflowInputDependencyKeys
 } from '../../shared/dependency-keys'
+import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
+import { workflowTaskPlanBindings } from '../../shared/artifact-bindings'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { isResumableCliRuntime } from '../../shared/runtime-descriptors'
 import {
@@ -118,6 +121,7 @@ import {
   CONFIRM_SKIPPABLE_ISSUE_CODES,
   type PlanIssue,
   type PlanValidationScope,
+  validateArtifactTaskBindings,
   validatePlanItem,
   validateWorkflowTaskBindings
 } from './plan-validation'
@@ -822,6 +826,14 @@ export const CoordinatorPlanCliSchema = z.object({
         humanConfirmNote: z.string().nullable(),
         dependsOnKey: z.string().nullable(),
         dependsOnKeys: z.array(z.string()).optional(),
+        artifactBindings: z.record(
+          z.string(),
+          z.object({
+            from: z.literal('task'),
+            taskKey: z.string().min(1),
+            outputKey: z.string().min(1)
+          }).strict()
+        ).optional(),
         // 与 Manager 共用同一份 execution 形状（INT-12），不再各自手写
         execution: proposedExecutionZod().nullish()
       })
@@ -882,6 +894,19 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
           humanConfirmNote: { type: ['string', 'null'] },
           dependsOnKey: { type: ['string', 'null'] },
           dependsOnKeys: { type: 'array', items: { type: 'string' } },
+          artifactBindings: {
+            type: 'object',
+            additionalProperties: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['from', 'taskKey', 'outputKey'],
+              properties: {
+                from: { type: 'string', enum: ['task'] },
+                taskKey: { type: 'string' },
+                outputKey: { type: 'string' }
+              }
+            }
+          },
           // execution 的输出 Schema 由 execution-contract.ts 生成，与 Zod、宿主校验同源（INT-12）
           execution: contractJsonSchema(PROPOSED_EXECUTION_SHAPE, { nullable: true })
         }
@@ -1257,7 +1282,7 @@ export async function previewPlanWithRuntime(
           taskId: authorization.taskId
         }))
     )}`,
-    '4. 任务间依赖优先用 dependsOnKeys 按顺序列出计划内上游 key，可前向引用；旧 dependsOnKey 可单独使用或填 null。两者同时提供且旧值非空时，新数组去重后必须恰为该同一项，否则拒绝。显式依赖与 execution.workflow.bindings 中所有 from=task 边按首次出现合并，重复上游只等待一次；端口绑定必须原样保留。禁止重复任务 key、缺失/跨计划引用、自环与多跳环。from=task 当前只建计划图，不开放执行交接。',
+    '4. 任务间依赖优先用 dependsOnKeys 按顺序列出计划内上游 key，可前向引用；旧 dependsOnKey 可单独使用或填 null。两者同时提供且旧值非空时，新数组去重后必须恰为该同一项，否则拒绝。显式依赖与所有 from=task 输入绑定按首次出现合并，重复上游只等待一次；端口绑定必须原样保留。禁止重复任务 key、缺失/跨计划引用、自环与多跳环。普通任务用 artifactBindings 逐端口绑定上游输出（{ 端口: { from: "task", taskKey, outputKey } }，与 execution.inputArtifactIds 不能同时声明）；Workflow 任务使用 execution.workflow.bindings，不能同时写 artifactBindings。端口顺序按声明保留，上游输出键与类型必须兼容；执行交接会按签收的确切版本快照解析，上游换版后需要重新确认。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
     // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
@@ -1408,7 +1433,10 @@ export async function previewPlanWithRuntime(
     }
 
     validatePlanGraph(stampedItems)
-    const bindingIssues = validateWorkflowTaskBindings(stampedItems)
+    const bindingIssues = [
+      ...validateWorkflowTaskBindings(stampedItems),
+      ...validateArtifactTaskBindings(stampedItems)
+    ]
     if (bindingIssues.length > 0) throw new PlanProposalError(bindingIssues)
     const plannedItems = stampedItems.map((item) => ({
       ...item,
@@ -1819,7 +1847,10 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
 
   // Illegal graphs and open selections fail before any task or confirmation row is written.
   validatePlanGraph(preview.items)
-  const previewBindingIssues = validateWorkflowTaskBindings(preview.items)
+  const previewBindingIssues = [
+    ...validateWorkflowTaskBindings(preview.items),
+    ...validateArtifactTaskBindings(preview.items)
+  ]
   if (previewBindingIssues.length > 0) throw new PlanConfirmError(previewBindingIssues)
   assertSelectionClosed(preview.items, input.selectedKeys)
 
@@ -1883,6 +1914,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         skills: item.skills,
         estimatedCostUsd: item.estimatedCostUsd,
         requiresHumanConfirm: item.requiresHumanConfirm,
+        ...(item.artifactBindings ? { artifactBindings: item.artifactBindings } : {}),
         // Historical and manual previews may still need the original fallback.
         execution: item.execution ?? executionForPlanItem(item, ecommerceProject)
       }
@@ -2000,18 +2032,43 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       const row = prepared.get(key)
       if (!row || row.skipReason) continue
       const explicitDependencyKeys = normalizeDependencyKeys(row.item)
-      const inputDependencyKeys = workflowInputDependencyKeys(row.item.execution)
+      const inputDependencyKeys = [
+        ...workflowInputDependencyKeys(row.item.execution),
+        ...artifactBindingDependencyKeys(row.item.artifactBindings, row.item.execution)
+      ]
       const createdTaskId = (upstreamKey: string): string => {
         const upstream = createdByKey.get(upstreamKey)
         if (!upstream) throw new Error(`任务「${row.item.title}」的上游「${upstreamKey}」未创建，已中止确认以避免孤儿任务`)
         return upstream.id
       }
       const explicitTaskIds = explicitDependencyKeys.map(createdTaskId)
-      const inputTaskIds = inputDependencyKeys.map(createdTaskId)
+      const inputTaskIds = [...new Set(inputDependencyKeys)].map(createdTaskId)
       const dependsOnTaskIds = [...new Set([...explicitTaskIds, ...inputTaskIds])]
       const parentTaskId = dependsOnTaskIds.length === 1 ? dependsOnTaskIds[0]! : null
 
-      const execution = row.item.execution ?? executionForPlanItem(row.item, ecommerceProject)
+      let execution = row.item.execution ?? executionForPlanItem(row.item, ecommerceProject)
+      const confirmationPlanBindings = row.item.artifactBindings ??
+        workflowTaskPlanBindings(row.item.execution?.workflow?.bindings)
+      if (confirmationPlanBindings && Object.keys(confirmationPlanBindings).length > 0) {
+        const resolved = resolvePlanArtifactBindingsForConfirmation(
+          store,
+          input.projectId,
+          confirmationPlanBindings,
+          new Map([...createdByKey.entries()].map(([key, task]) => [key, task.id]))
+        )
+        if (!resolved.ok) {
+          throw new PlanConfirmError([{
+            code: resolved.code,
+            severity: 'block',
+            field: 'artifactBindings',
+            taskKey: row.item.key,
+            reason: resolved.reason,
+            resolution: '修正输入端口绑定，或先签收上游任务后再确认。',
+            retryable: false
+          }])
+        }
+        execution = { ...execution, artifactBindings: resolved.bindings }
+      }
       const contributesTo = resolveGoalRefsForConfirmedTask(
         row.item.contributesTo,
         keyResultIdByKey
@@ -2061,6 +2118,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       createdByKey.set(row.item.key, created)
       createdTasks.push(created)
     }
+    for (const createdTask of createdTasks) ensureArtifactBindingShares(store, createdTask.id)
 
     const createdTaskIds = createdTasks.map((t) => t.id)
     const objectiveId = createdObjective?.id ?? preparedObjective.activeObjectiveId ?? null

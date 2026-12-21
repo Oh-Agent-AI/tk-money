@@ -85,6 +85,13 @@ import {
   type RunCheckpointLease
 } from '../db/run-checkpoints'
 import { withTransaction } from '../db/store-shared'
+import { getWorkOrderTaskLink } from '../db/work-orders'
+import {
+  getArtifactInputSnapshotByOwner,
+  latestTaskArtifactInputSnapshot,
+  type ArtifactInputSnapshotRecord
+} from '../db/artifact-input-snapshots'
+import { resolveTaskArtifactBindings } from './artifact-binding-resolution'
 import { clearAgentRunStopBlock, setAgentRunStopBlock } from '../db/agent-runs'
 import { getTaskUnresolvedStopBlockReason, taskHasUnresolvedStopBlock } from '../db/stop-block-guard'
 import {
@@ -925,7 +932,17 @@ export async function runTaskExecutor(
       }
     }
     const execution = dispatch.execution
-    const facts = genericAgentCheckpointFacts({ store, task, execution, binding, skills })
+    const resumeSnapshot = latestTaskArtifactInputSnapshot(store, task.id)?.items
+    const facts = genericAgentCheckpointFacts({
+      store,
+      task,
+      execution,
+      binding,
+      skills,
+      ...(task.execution?.artifactBindings?.length && resumeSnapshot
+        ? { artifactInputSnapshot: resumeSnapshot }
+        : {})
+    })
     const prepared = prepareWorkerCheckpointResume(store, {
       projectId: task.projectId,
       taskId: task.id,
@@ -949,7 +966,13 @@ export async function runTaskExecutor(
       })
     }
     const stateResult = inspectGenericAgentCheckpointResumeState({
-      store, task, execution, checkpoint: prepared.checkpoint
+      store,
+      task,
+      execution,
+      checkpoint: prepared.checkpoint,
+      ...(task.execution?.artifactBindings?.length && resumeSnapshot
+        ? { artifactInputSnapshot: resumeSnapshot }
+        : {})
     })
     if (!stateResult.ok) {
       finishRunCheckpoint(store, prepared.lease, 'waiting', {
@@ -989,6 +1012,26 @@ export async function runTaskExecutor(
         triggeredBy,
         retryOfRunId: retryOfRunId ?? null
       },
+      ...(task.execution?.artifactBindings?.length
+        ? {
+            artifactInputSnapshot: (current: Task) => {
+              if (!current.execution?.artifactBindings?.length) {
+                throw new Error('ARTIFACT_BINDING_INVALID：任务输入端口绑定在领取时已变化')
+              }
+              const resolved = resolveTaskArtifactBindings(store, current, current.execution)
+              if (!resolved.ok) throw new Error(`[${resolved.code}] ${resolved.reason}`)
+              const dependencyDigest = store.listTaskDependencies(current.id)
+                .map((dependency) => `${dependency.ordinal}:${dependency.sourceMask}:${dependency.upstreamTaskId}`)
+                .join('|')
+              return {
+                executionRevision: current.updatedAt,
+                dependencyDigest,
+                baselineVersion: getWorkOrderTaskLink(store, current.id)?.baselineVersion ?? null,
+                items: resolved.snapshots
+              }
+            }
+          }
+        : {}),
       ...(options.beforeClaim ? { beforeClaim: options.beforeClaim } : {})
     })
   } catch (error) {
@@ -1019,6 +1062,8 @@ export async function runTaskExecutor(
   )
 
   const run = store.updateAgentRun(initialRun.id, { logPath })
+  const artifactInputSnapshot: ArtifactInputSnapshotRecord | null =
+    getArtifactInputSnapshotByOwner(store, 'agent_run', run.id)
   const controller = registerActiveRun(run.id)
   const isNativeSessionRun =
     dispatch.kind === 'run' && dispatch.execution.runtimeMode === 'native_session'
@@ -1192,7 +1237,14 @@ export async function runTaskExecutor(
           `[checkpoint] resume checkpoint=${preparation.checkpoint.id} seq=${preparation.checkpoint.seq} leaseVersion=${activeResumeLease.leaseVersion} attemptTurns=${attemptLimits.maxToolTurns ?? 'n/a'}`
         )
       } else if (options.attemptBudget) {
-        const factsForLimits = genericAgentCheckpointFacts({ store, task, execution, binding, skills })
+        const factsForLimits = genericAgentCheckpointFacts({
+          store,
+          task,
+          execution,
+          binding,
+          skills,
+          ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {})
+        })
         attemptLimits = capWorkerAttemptLimits(attemptLimitsFromBudget(factsForLimits.budget), options.attemptBudget)
         appendExecutorLog(
           logPath,
@@ -1215,11 +1267,19 @@ export async function runTaskExecutor(
         ...(attemptLimits ? { attemptLimits } : {}),
         ...(checkpointResume ? { checkpointResume } : {}),
         ...(collaborationGuard ? { collaborationGuard } : {}),
+        ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {}),
         ...(options.agentSessions ? { agentSessions: options.agentSessions } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({
-        store, guardrails, task, run, execution: dispatch.execution, runWorkDir, signal: controller.signal
+        store,
+        guardrails,
+        task,
+        run,
+        execution: dispatch.execution,
+        runWorkDir,
+        signal: controller.signal,
+        ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {})
       })
     } else if (executorId === 'video_research') {
       result = await executeResearchTask({

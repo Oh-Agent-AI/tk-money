@@ -138,6 +138,14 @@ const ManagerPlanItemSchema = z
     humanConfirmNote: z.string().nullable(),
     dependsOnKey: z.string().nullable(),
     dependsOnKeys: z.array(z.string().min(1)).optional(),
+    artifactBindings: z.record(
+      z.string(),
+      z.object({
+        from: z.literal('task'),
+        taskKey: z.string().min(1),
+        outputKey: z.string().min(1)
+      }).strict()
+    ).optional(),
     executorSupported: z.boolean().default(false),
     execution: TaskExecutionSchema.optional(),
     // ManagerPlanItem 扩展字段
@@ -194,6 +202,20 @@ const PlanChangeSchema = z.discriminatedUnion('type', [
       type: z.literal('update_dependencies'),
       taskKey: z.string().min(1),
       dependsOnKeys: z.array(z.string().min(1))
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('update_bindings'),
+      taskKey: z.string().min(1),
+      artifactBindings: z.record(
+        z.string(),
+        z.object({
+          from: z.literal('task'),
+          taskKey: z.string().min(1),
+          outputKey: z.string().min(1)
+        }).strict()
+      )
     })
     .strict(),
   z

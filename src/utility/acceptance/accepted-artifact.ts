@@ -76,6 +76,29 @@ export function acceptedArtifactRejectionReason(
   }
 
   const execution = producer.execution
+  if (execution?.executorId === 'workflow_kit') {
+    const outputKey = outputKeyFromMetadata(asset.metadataJson)
+    const expected = outputKey
+      ? execution.expectedOutputs.find((output) => output.key === outputKey)
+      : undefined
+    if (!expected) return ACCEPTED_ARTIFACT_REJECTION.expectedOutputMissing
+    if (!expected.required) return ACCEPTED_ARTIFACT_REJECTION.expectedOutputOptional
+    if (expected.kind !== asset.kind) return ACCEPTED_ARTIFACT_REJECTION.outputKindMismatch
+    const linked = store.db.prepare(
+      `SELECT 1 AS ok
+         FROM workflow_item_outputs io
+         JOIN workflow_runs wr ON wr.id = io.run_id
+        WHERE io.asset_id = ?
+          AND wr.task_id = ?
+          AND wr.id = (
+            SELECT id FROM workflow_runs
+             WHERE task_id = ?
+             ORDER BY created_at DESC, rowid DESC LIMIT 1
+          )
+        LIMIT 1`
+    ).get(asset.id, producer.id, producer.id) as { ok?: number } | undefined
+    return linked?.ok ? null : ACCEPTED_ARTIFACT_REJECTION.notCurrentTarget
+  }
   if (!execution || execution.executorId !== 'generic_agent' || execution.expectedOutputs.length <= 1) {
     return ACCEPTED_ARTIFACT_REJECTION.notCurrentTarget
   }

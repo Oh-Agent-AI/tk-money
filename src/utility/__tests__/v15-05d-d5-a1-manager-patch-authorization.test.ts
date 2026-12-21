@@ -152,10 +152,10 @@ describe('D5 A1 · Manager 自动计划补丁授权', () => {
       }] as PlanPatch['changes']
     },
     {
-      name: '新增正成本任务',
+      name: '新增超出预算的正成本任务',
       changes: [{
         type: 'add_task',
-        item: planItem({ key: 'paid-check', title: '付费检查', estimatedCostUsd: 1 })
+        item: planItem({ key: 'paid-check', title: '付费检查', estimatedCostUsd: 100 })
       }] as PlanPatch['changes']
     },
     {
@@ -219,6 +219,39 @@ describe('D5 A1 · Manager 自动计划补丁授权', () => {
       '覆盖全部场景',
       '检查结论明确'
     ])
+  })
+
+  it('项目预算内新增正成本任务与已授权能力不重复要求人工确认', async () => {
+    fx.store.createTask({
+      projectId: fx.projectId,
+      title: '已有工作区任务',
+      agentRole: 'coordinator',
+      execution: {
+        ...genericDocumentExecution(),
+        runtimeMode: 'workspace'
+      }
+    })
+    let starts = 0
+    const tool = createManagerActionTool({
+      store: fx.store,
+      projectId: fx.projectId,
+      policy: AUTO_REPRIORITIZE,
+      startWorkflow: () => {
+        starts += 1
+      }
+    })
+    const receipt = await tool.execute(envelope(fx, 'within-budget-authorized-capability', [{
+      type: 'add_task',
+      item: planItem({
+        key: 'budget-check',
+        title: '预算内已授权检查',
+        estimatedCostUsd: 1,
+        requiredCapabilities: ['agent_read_input']
+      })
+    }]))
+    expect(receipt.status, receipt.reason).toBe('applied')
+    expect(starts).toBe(1)
+    expect(fx.store.listTasks(fx.projectId).some((task) => task.title === '预算内已授权检查')).toBe(true)
   })
 
   it('默认全关时仍拒绝自动补丁', async () => {

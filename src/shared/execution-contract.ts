@@ -14,6 +14,7 @@
  */
 
 // ==================== 取值集合 ====================
+import type { ResolvedArtifactBinding } from './artifact-bindings'
 
 export const EXECUTION_MODES = ['agent', 'builtin', 'human'] as const
 export type ExecutionMode = (typeof EXECUTION_MODES)[number]
@@ -118,6 +119,11 @@ export interface TaskExecution {
    * Only generic_agent + runtimeMode=workspace accepts this field (see classifyExecution).
    */
   browserResearch?: { allowedOrigins: string[]; allowInteractionTest?: boolean }
+  /**
+   * 已确认任务按端口解析后的上游产物绑定（D5 A2）。只由宿主在计划确认/补丁写入；
+   * 模型提案的 execution 形状不包含该字段。
+   */
+  artifactBindings?: ResolvedArtifactBinding[]
   /**
    * 工作流 Kit 的方法与输入绑定（05D D1）。只与 executorId=workflow_kit + mode=builtin 同时出现；
    * 模型不得借它提交运行 ID、授权、回执、宿主摘要或审批结果。

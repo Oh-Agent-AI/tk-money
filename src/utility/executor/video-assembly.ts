@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgentRun, Task, TaskExecution } from '../../shared/contracts'
 import { preflightArtifactInputs } from './artifact-input'
+import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { evaluateDependency } from '../bot/dependency-gate'
 import type { AdeStore } from '../db/store'
@@ -21,6 +22,7 @@ export async function executeVideoAssembly(input: {
   execution: TaskExecution
   runWorkDir: string
   signal: AbortSignal
+  artifactInputSnapshot?: readonly ArtifactInputSnapshotItem[]
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, run, execution, runWorkDir, signal } = input
   const allowed = guardrails.check({
@@ -35,7 +37,9 @@ export async function executeVideoAssembly(input: {
   const clips: Array<{ assetId: string; version: number; sha256: string; path: string }> = []
   const parent = task.parentTaskId ? store.getTask(task.parentTaskId) : null
   let remaining = MAX_SOURCE_BYTES
-  const preflight = preflightArtifactInputs(store, task, execution)
+  const preflight = preflightArtifactInputs(store, task, execution, {
+    ...(input.artifactInputSnapshot ? { frozenArtifactInputs: input.artifactInputSnapshot } : {})
+  })
   if (preflight.issues.length > 0) throw new Error(preflight.issues[0].reason)
   for (const asset of preflight.videos) {
     const assetId = asset.id

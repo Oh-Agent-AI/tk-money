@@ -7,6 +7,8 @@ import {
   withTransaction,
   type CreateAgentRunInput
 } from '../db/store-shared'
+import { recordArtifactInputSnapshot } from '../db/artifact-input-snapshots'
+import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 
 export interface TaskClaimSnapshot {
   readonly status: Task['status']
@@ -138,6 +140,13 @@ export interface ClaimTaskRunInput {
   readonly reason: string
   readonly run: Omit<CreateAgentRunInput, 'taskId' | 'status'>
   readonly beforeClaim?: () => void
+  /** 领取事务内保存本次运行的有序输入快照；失败会整体回滚，不创建运行也不改任务状态。 */
+  readonly artifactInputSnapshot?: (current: Task) => {
+    executionRevision: string
+    dependencyDigest: string
+    baselineVersion: number | null
+    items: readonly ArtifactInputSnapshotItem[]
+  }
 }
 
 export function claimTaskRun(store: AdeStore, input: ClaimTaskRunInput): ClaimedTask<AgentRun> {
@@ -152,7 +161,21 @@ export function claimTaskRun(store: AdeStore, input: ClaimTaskRunInput): Claimed
       if (running) {
         throw new Error(`该任务已有执行中的 Run（${running.id}），请等待其完成或先取消后再执行`)
       }
-      return store.createAgentRun({ ...input.run, taskId: current.id, status: 'running' })
+      const run = store.createAgentRun({ ...input.run, taskId: current.id, status: 'running' })
+      if (input.artifactInputSnapshot) {
+        const snapshot = input.artifactInputSnapshot(current)
+        recordArtifactInputSnapshot(store, {
+          projectId: current.projectId,
+          taskId: current.id,
+          ownerKind: 'agent_run',
+          ownerId: run.id,
+          executionRevision: snapshot.executionRevision,
+          dependencyDigest: snapshot.dependencyDigest,
+          baselineVersion: snapshot.baselineVersion,
+          items: snapshot.items
+        })
+      }
+      return run
     },
     beforeTransition: (current) => {
       if (current.blockedReason !== null) {

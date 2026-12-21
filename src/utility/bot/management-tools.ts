@@ -416,6 +416,14 @@ const MANAGER_PLAN_ITEM_SCHEMA = z
     humanConfirmNote: z.string().nullable().default(null),
     dependsOnKey: z.string().nullable().default(null),
     dependsOnKeys: z.array(z.string().trim().min(1)).optional(),
+    artifactBindings: z.record(
+      z.string(),
+      z.object({
+        from: z.literal('task'),
+        taskKey: z.string().trim().min(1),
+        outputKey: z.string().trim().min(1)
+      }).strict()
+    ).optional(),
     executorSupported: z.boolean().default(false),
     execution: z.unknown().optional(),
     objective: z.string().max(1000).optional(),

@@ -10,8 +10,12 @@
  * 可恢复：认领与登记之间崩溃，启动记录停在 claiming——登记先于任何外部效果，没有运行行就可以安全重试。
  * 本文件不含 Kit 的领域内容，也不启动任何未经确认的任务。
  */
-import type { Task, TaskStatus, WorkflowAcceptedResult } from '../../shared/contracts'
+import type { Task, TaskExecution, TaskStatus, WorkflowAcceptedResult } from '../../shared/contracts'
+import type { WorkflowBinding } from '../../shared/execution-contract'
 import { WORKFLOW_KIT_START_ENV, workflowStartDisabledReason } from '../../shared/execution'
+import { resolveTaskArtifactBindings, type ArtifactInputSnapshotItem } from './artifact-binding-resolution'
+import { recordArtifactInputSnapshot } from '../db/artifact-input-snapshots'
+import { getWorkOrderTaskLink } from '../db/work-orders'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { evaluateDependency } from '../bot/dependency-gate'
 import {
@@ -178,6 +182,7 @@ interface PreparedStart {
   readonly goal: string
   /** 返工上下文；首次执行与已验收通过之后的启动为 null。 */
   readonly rework: AgentReworkContext | null
+  readonly artifactSnapshot?: readonly ArtifactInputSnapshotItem[]
 }
 
 type Prepared = { readonly ok: true; readonly prepared: PreparedStart } | {
@@ -193,6 +198,72 @@ class WorkflowClaimPreparationError extends Error {
 }
 
 /** 重新核对并建出这次启动的试算：计划与运行是两次核对，确认过的任务启动前再核对一遍。全程只读。 */
+function materializeWorkflowExecution(
+  store: AdeStore,
+  task: Task
+): { ok: true; execution: TaskExecution; artifactSnapshot?: readonly ArtifactInputSnapshotItem[] } | {
+  ok: false
+  rejection: WorkflowStartRejected
+} {
+  const execution = task.execution
+  const workflow = execution?.workflow
+  if (!execution || !workflow) {
+    return {
+      ok: false,
+      rejection: reject(
+        'WORKFLOW_TASK_NOT_STARTABLE',
+        '任务的执行契约读不出来，无法启动工作流',
+        '重新确认这张任务的执行方式'
+      )
+    }
+  }
+  const hasTaskBindings = Object.values(workflow.bindings).some((binding) => binding.from === 'task')
+  if (!hasTaskBindings) return { ok: true, execution }
+  const resolved = resolveTaskArtifactBindings(store, task, execution)
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      rejection: reject(
+        'WORKFLOW_PLAN_CHANGED',
+        `启动前核对输入端口失败：[${resolved.code}] ${resolved.reason}`,
+        '重新确认上游输入版本或共享授权后再启动；宿主不会悄悄改用最新版本'
+      )
+    }
+  }
+  const snapshotByPort = new Map(resolved.snapshots.map((item) => [item.port, item]))
+  const bindings: Record<string, WorkflowBinding> = {}
+  for (const [port, binding] of Object.entries(workflow.bindings)) {
+    if (binding.from !== 'task') {
+      bindings[port] = binding
+      continue
+    }
+    const snapshot = snapshotByPort.get(port)
+    if (!snapshot) {
+      return {
+        ok: false,
+        rejection: reject(
+          'WORKFLOW_PLAN_CHANGED',
+          `启动前核对输入端口失败：端口「${port}」缺少已冻结的输入快照`,
+          '重新确认输入端口绑定后再启动'
+        )
+      }
+    }
+    bindings[port] = { from: 'asset', artifactId: snapshot.artifactId, version: snapshot.version }
+  }
+  const derivedIds: string[] = []
+  for (const binding of Object.values(bindings)) {
+    if (binding.from === 'asset' && !derivedIds.includes(binding.artifactId)) derivedIds.push(binding.artifactId)
+  }
+  const { artifactBindings: _resolvedBindings, ...restExecution } = execution
+  void _resolvedBindings
+  const effectiveExecution: TaskExecution = {
+    ...restExecution,
+    inputArtifactIds: derivedIds,
+    workflow: { ...workflow, bindings }
+  }
+  return { ok: true, execution: effectiveExecution, artifactSnapshot: resolved.snapshots }
+}
+
 function prepare(store: AdeStore, task: Task): Prepared {
   // 上游依赖与 Project Loop 挑任务用的是同一个判定：手动启动、重新执行、认领后中断的补查都经过这里，
   // 任何入口都不能在上游没有被验收时启动（05D D2 复审修正 D2-01）
@@ -207,8 +278,10 @@ function prepare(store: AdeStore, task: Task): Prepared {
       )
     }
   }
-  const execution = task.execution
-  const workflow = execution?.workflow
+  const materialized = materializeWorkflowExecution(store, task)
+  if (!materialized.ok) return { ok: false, rejection: materialized.rejection }
+  const execution = materialized.execution
+  const workflow = execution.workflow
   if (!execution || !workflow) {
     return {
       ok: false,
@@ -256,7 +329,17 @@ function prepare(store: AdeStore, task: Task): Prepared {
     taskId: task.id,
     rework
   })
-  return { ok: true, prepared: { plan, confirmed: confirmPlan(plan.trial), requestDigest, goal, rework } }
+  return {
+    ok: true,
+    prepared: {
+      plan,
+      confirmed: confirmPlan(plan.trial),
+      requestDigest,
+      goal,
+      rework,
+      ...(materialized.artifactSnapshot ? { artifactSnapshot: materialized.artifactSnapshot } : {})
+    }
+  }
 }
 
 /** 结果不明的一笔调用：可能已经执行、费用也未知，核实或对账之前不能再发。 */
@@ -593,10 +676,22 @@ export function startWorkflowTask(
       createFence: (current) => {
         const locked = prepare(store, current)
         if (!locked.ok) throw new WorkflowClaimPreparationError(locked.rejection)
-        return {
-          record: chooseStartRecord(store, current, locked.prepared),
-          prepared: locked.prepared
+        const record = chooseStartRecord(store, current, locked.prepared)
+        if (locked.prepared.artifactSnapshot && locked.prepared.artifactSnapshot.length > 0) {
+          recordArtifactInputSnapshot(store, {
+            projectId: current.projectId,
+            taskId: current.id,
+            ownerKind: 'workflow_start',
+            ownerId: record.id,
+            executionRevision: current.updatedAt,
+            dependencyDigest: store.listTaskDependencies(current.id)
+              .map((dependency) => `${dependency.ordinal}:${dependency.sourceMask}:${dependency.upstreamTaskId}`)
+              .join('|'),
+            baselineVersion: getWorkOrderTaskLink(store, current.id)?.baselineVersion ?? null,
+            items: locked.prepared.artifactSnapshot
+          })
         }
+        return { record, prepared: locked.prepared }
       }
     })
     record = claimed.fence.record

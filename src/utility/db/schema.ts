@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 43
+export const SCHEMA_VERSION = 44
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2245,6 +2245,32 @@ const MIGRATIONS: MigrationSpec[] = [
            )
       `).run(reason, reason, reason)
     }
+  },
+  {
+    version: 44,
+    name: 'artifact_input_snapshots_v44',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS artifact_input_snapshots (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          owner_kind TEXT NOT NULL CHECK (owner_kind IN ('agent_run', 'workflow_start', 'workflow_run')),
+          owner_id TEXT NOT NULL,
+          execution_revision TEXT NOT NULL,
+          dependency_digest TEXT NOT NULL,
+          baseline_version INTEGER,
+          snapshot_json TEXT NOT NULL,
+          snapshot_sha256 TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE (owner_kind, owner_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_artifact_input_snapshots_task
+          ON artifact_input_snapshots(task_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_artifact_input_snapshots_project
+          ON artifact_input_snapshots(project_id, created_at);
+      `)
+    }
   }
 ]
 
@@ -2361,7 +2387,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v42 新增工作流条目输出表（运行交付），升级前留一份可回退备份
       { exists: hasSchema, version: 42, suffix: 'workflow-item-outputs-v42' },
       // v43 回填任务依赖并保留异常旧父，升级前留一份可回退备份
-      { exists: hasSchema, version: 43, suffix: 'task-dependencies-v43' }
+      { exists: hasSchema, version: 43, suffix: 'task-dependencies-v43' },
+      // v44 新增任务输入端口快照表，升级前留一份可回退备份
+      { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

@@ -49,6 +49,7 @@ import {
   withWorkspaceReadRanges,
   type WorkspaceInputReadRange
 } from './artifact-input'
+import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
 import {
@@ -366,11 +367,14 @@ export function genericAgentCheckpointFacts(input: {
   execution: TaskExecution
   binding: RuntimeBinding
   skills?: SkillMeta[]
+  artifactInputSnapshot?: readonly ArtifactInputSnapshotItem[]
 }): GenericAgentCheckpointFacts {
   const { store, task, execution, binding, skills } = input
   const workspace = execution.runtimeMode === 'workspace'
   outputsFor(execution)
-  const artifactInputs = loadArtifactInputs(store, task, execution)
+  const artifactInputs = loadArtifactInputs(store, task, execution, {
+    ...(input.artifactInputSnapshot ? { frozenArtifactInputs: input.artifactInputSnapshot } : {})
+  })
   const { videos } = artifactInputs
   for (const { id, versionNo, sha256 } of videos) {
     artifactInputs.references.push({
@@ -417,9 +421,12 @@ export function inspectGenericAgentCheckpointResumeState(input: {
   task: Task
   execution: TaskExecution
   checkpoint: RunCheckpoint
+  artifactInputSnapshot?: readonly ArtifactInputSnapshotItem[]
 }): WorkerWorkspaceResumeStateLoad {
   const outputs = outputsFor(input.execution)
-  const artifactInputs = loadArtifactInputs(input.store, input.task, input.execution)
+  const artifactInputs = loadArtifactInputs(input.store, input.task, input.execution, {
+    ...(input.artifactInputSnapshot ? { frozenArtifactInputs: input.artifactInputSnapshot } : {})
+  })
   return loadWorkerWorkspaceResumeState({
     store: input.store,
     checkpoint: input.checkpoint,
@@ -494,6 +501,8 @@ export async function executeGenericAgentTask(ctx: {
   collaborationGuard?: GenericAgentCollaborationGuard
   /** runtimeMode=native_session 时由 TaskExecutor 注入的统一 Agent Session 服务 */
   agentSessions?: NativeAgentSessionPort
+  /** 领取事务冻结的有序输入快照；存在时只允许读取快照内的精确版本。 */
+  artifactInputSnapshot?: readonly ArtifactInputSnapshotItem[]
 }): Promise<{ task: Task; run: AgentRun }> {
   const { store, guardrails, task, execution, run, binding, runWorkDir, logPath, signal, cliRunner, skills } =
     ctx
@@ -540,7 +549,9 @@ export async function executeGenericAgentTask(ctx: {
 
   const workspace = execution.runtimeMode === 'workspace'
   const outputs = outputsFor(execution)
-  const artifactInputs = loadArtifactInputs(store, task, execution)
+  const artifactInputs = loadArtifactInputs(store, task, execution, {
+    ...(ctx.artifactInputSnapshot ? { frozenArtifactInputs: ctx.artifactInputSnapshot } : {})
+  })
   const { videos } = artifactInputs
   for (const { id, versionNo, sha256 } of videos) {
     artifactInputs.references.push({

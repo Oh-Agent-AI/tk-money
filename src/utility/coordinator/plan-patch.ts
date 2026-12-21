@@ -6,6 +6,7 @@
  * 新增任务沿用统一计划校验，补丁本身不能扩大浏览器来源授权。
  */
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
+import type { WorkflowBinding } from '../../shared/execution-contract'
 import type {
   CreateTaskInput,
   SkillMeta,
@@ -14,6 +15,14 @@ import type {
 } from '../../shared/contracts'
 import { stampPreviewItem } from '../../shared/execution'
 import { normalizeDependencyKeys, workflowInputDependencyKeys } from '../../shared/dependency-keys'
+import {
+  normalizePlanArtifactBindings,
+  planArtifactBindingTaskKeys,
+  workflowTaskPlanBindings,
+  type PlanArtifactBindings
+} from '../../shared/artifact-bindings'
+import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
+import { nowIso } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { withDeferredWorkOrderRechecks } from '../db/work-order-recheck-wiring'
@@ -32,7 +41,7 @@ import {
 import { normalizeManagerPlanItemForHost, projectPlanScope } from './manager-plan-preview'
 import { PlanValidationError, validatePlanGraph, type PlanGraphNode } from './plan-graph'
 import { planAcceptanceCriteria } from './planner'
-import { formatPlanIssues, validateWorkflowTaskBindings, type PlanIssue } from './plan-validation'
+import { formatPlanIssues, validateArtifactTaskBindings, validateWorkflowTaskBindings, type PlanIssue } from './plan-validation'
 
 export class PlanPatchError extends Error {
   readonly issues: readonly PlanIssue[]
@@ -66,6 +75,7 @@ export interface ApplyPlanPatchOptions {
 interface PendingAddition {
   key: string
   input: CreateTaskInput
+  artifactBindings?: PlanArtifactBindings
   explicitKeys: string[]
   implicitKeys: string[]
 }
@@ -108,7 +118,7 @@ function prepareTaskFromPatchItem(
   projectId: string,
   item: ManagerPlanItem,
   options: { skills?: readonly SkillMeta[] }
-): CreateTaskInput {
+): { input: CreateTaskInput; artifactBindings?: PlanArtifactBindings } {
   const normalized = normalizeManagerPlanItemForHost(store, projectId, item, projectPlanScope({
     ...(options.skills ? { skills: options.skills } : {})
   }), { allowTaskBindings: true })
@@ -141,25 +151,28 @@ function prepareTaskFromPatchItem(
   const criteria = planAcceptanceCriteria(stamped, execution, account?.stage === 'warmup')
   const activeSprint = store.getActiveSprint(projectId)
   return {
-    projectId,
-    accountTrackId: item.accountTrackId,
-    skuId: item.skuId,
-    parentTaskId: null,
-    sprintId: activeSprint?.id ?? null,
-    taskType: item.taskType,
-    title: item.title.trim(),
-    deliverable: item.deliverable,
-    description: item.description,
-    assignee: item.agentRole,
-    priority: item.priority,
-    acceptanceCriteria: criteria,
-    agentRole: item.agentRole,
-    skills: item.skills,
-    execution,
-    objectiveId,
-    contributesTo,
-    inputRefs: item.inputRefs,
-    estimatedCostUsd: item.estimatedCostUsd
+    input: {
+      projectId,
+      accountTrackId: item.accountTrackId,
+      skuId: item.skuId,
+      parentTaskId: null,
+      sprintId: activeSprint?.id ?? null,
+      taskType: item.taskType,
+      title: item.title.trim(),
+      deliverable: item.deliverable,
+      description: item.description,
+      assignee: item.agentRole,
+      priority: item.priority,
+      acceptanceCriteria: criteria,
+      agentRole: item.agentRole,
+      skills: item.skills,
+      execution,
+      objectiveId,
+      contributesTo,
+      inputRefs: item.inputRefs,
+      estimatedCostUsd: item.estimatedCostUsd
+    },
+    ...(stamped.artifactBindings ? { artifactBindings: stamped.artifactBindings } : {})
   }
 }
 
@@ -174,15 +187,35 @@ function normalizedDependencyKeys(item: ManagerPlanItem): string[] {
   }
 }
 
-function normalizedWorkflowDependencyKeys(item: ManagerPlanItem, input: CreateTaskInput): string[] {
+function normalizedWorkflowDependencyKeys(
+  item: ManagerPlanItem,
+  input: CreateTaskInput,
+  artifactBindings?: PlanArtifactBindings
+): string[] {
   try {
-    return workflowInputDependencyKeys(input.execution)
+    const keys = workflowInputDependencyKeys(input.execution)
+    for (const key of planArtifactBindingTaskKeys(artifactBindings)) {
+      if (!keys.includes(key)) keys.push(key)
+    }
+    return keys
   } catch (error) {
     throw new PlanValidationError(
       `新增任务「${item.title}」的输入依赖无效：${error instanceof Error ? error.message : String(error)}`,
       item.key
     )
   }
+}
+
+function updatedArtifactBindings(taskKey: string, input: unknown): PlanArtifactBindings {
+  const parsed = normalizePlanArtifactBindings(input)
+  if (parsed.issues.length > 0 || !parsed.value) {
+    throw new PlanValidationError(
+      `任务「${taskKey}」的 artifactBindings 无效：${parsed.issues.map((issue) => issue.reason).join('；')}`,
+      taskKey,
+      'artifactBindings'
+    )
+  }
+  return parsed.value
 }
 
 function updatedDependencyKeys(taskKey: string, input: unknown): string[] {
@@ -284,6 +317,9 @@ export function applyPlanPatch(
       for (const taskId of taskIds) keyMap.set(taskId, taskId)
       const additions = new Map<string, PendingAddition>()
       const dependencyOverrides = new Map<string, string[]>()
+      const bindingOverrides = new Map<string, PlanArtifactBindings>()
+      const workflowBindingOverrides = new Map<string, Record<string, WorkflowBinding>>()
+      const changedBindingPorts = new Map<string, Set<string>>()
       const taskUpdates: UpdateTaskInput[] = []
       const cancellations: Array<{ task: Task; reason: string }> = []
       const changedTaskIds: string[] = []
@@ -309,12 +345,14 @@ export function applyPlanPatch(
             if (keyMap.has(item.key) || additions.has(item.key)) {
               reject('PLAN_PATCH_TASK_INVALID', `新增任务的 key「${item.key}」与计划已有任务重复`)
             }
-            const input = prepareTaskFromPatchItem(store, projectId, item, options)
+            const prepared = prepareTaskFromPatchItem(store, projectId, item, options)
+            const normalizedInput = prepared.input
             additions.set(item.key, {
               key: item.key,
-              input,
+              input: normalizedInput,
+              ...(prepared.artifactBindings ? { artifactBindings: prepared.artifactBindings } : {}),
               explicitKeys: normalizedDependencyKeys(item),
-              implicitKeys: normalizedWorkflowDependencyKeys(item, input)
+              implicitKeys: normalizedWorkflowDependencyKeys(item, normalizedInput, prepared.artifactBindings)
             })
             keyMap.set(item.key, item.key)
             break
@@ -358,6 +396,33 @@ export function applyPlanPatch(
             changedTaskIds.push(task.id)
             break
           }
+          case 'update_bindings': {
+            const task = resolvePlanTask(change.taskKey)
+            if (!task.execution) {
+              reject('PLAN_PATCH_TASK_INVALID', `任务「${task.title}」缺少执行契约，不能更新输入端口绑定`)
+            }
+            const normalized = updatedArtifactBindings(change.taskKey, change.artifactBindings)
+            if (task.execution.workflow) {
+              const nextBindings = { ...task.execution.workflow.bindings }
+              for (const [port, binding] of Object.entries(normalized)) {
+                const current = nextBindings[port]
+                if (!current || current.from !== 'task') {
+                  reject(
+                    'PLAN_PATCH_TASK_INVALID',
+                    `工作流任务「${task.title}」只能重新确认已有的 from=task 端口；端口「${port}」不是任务输入绑定`
+                  )
+                }
+                nextBindings[port] = { from: 'task', taskKey: binding.taskKey, outputKey: binding.outputKey }
+              }
+              workflowBindingOverrides.set(task.id, nextBindings)
+              changedBindingPorts.set(task.id, new Set(Object.keys(normalized)))
+            } else {
+              bindingOverrides.set(task.id, normalized)
+              changedBindingPorts.set(task.id, new Set(Object.keys(normalized)))
+            }
+            changedTaskIds.push(task.id)
+            break
+          }
           case 'cancel_pending_task': {
             const task = resolvePlanTask(change.taskKey)
             cancellations.push({ task, reason: `Manager 变更计划：${change.reason || patch.reason}` })
@@ -395,15 +460,30 @@ export function applyPlanPatch(
           : stored
               .filter((dependency) => (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_EXPLICIT) !== 0)
               .map((dependency) => graphKey(dependency.upstreamTaskId))
-        const implicit = stored
-          .filter((dependency) => (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_INPUT) !== 0)
-          .map((dependency) => graphKey(dependency.upstreamTaskId))
+        const bindingOverride = bindingOverrides.get(task.id)
+        const workflowOverride = workflowBindingOverrides.get(task.id)
+        const implicit = workflowOverride
+          ? [...new Set(
+              Object.values(workflowOverride)
+                .filter((binding) => binding.from === 'task')
+                .map((binding) => binding.taskKey)
+            )].map((key) => resolveDependency(graphKey(task.id), key))
+          : bindingOverride
+            ? planArtifactBindingTaskKeys(bindingOverride).map((key) =>
+                resolveDependency(graphKey(task.id), key)
+              )
+            : stored
+                .filter((dependency) => (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_INPUT) !== 0)
+                .map((dependency) => graphKey(dependency.upstreamTaskId))
+        const execution = workflowOverride && task.execution?.workflow
+          ? { ...task.execution, workflow: { ...task.execution.workflow, bindings: workflowOverride } }
+          : task.execution ?? undefined
         return {
           key: graphKey(task.id),
           title: task.title,
           dependsOnKey: null,
           dependsOnKeys: [...new Set([...explicit, ...implicit])],
-          execution: task.execution ?? undefined
+          execution
         }
       })
       for (const addition of additions.values()) {
@@ -415,17 +495,41 @@ export function applyPlanPatch(
             ...addition.explicitKeys.map((key) => resolveDependency(addition.key, key)),
             ...addition.implicitKeys.map((key) => resolveDependency(addition.key, key))
           ])],
+          artifactBindings: addition.artifactBindings,
           execution: addition.input.execution
         })
       }
       const topologicalOrder = validatePlanGraph(graph)
-      const bindingIssues = validateWorkflowTaskBindings(graph.map((item) => ({
-        key: item.key,
-        title: item.title,
-        dependsOnKey: item.dependsOnKey,
-        ...(item.dependsOnKeys ? { dependsOnKeys: [...item.dependsOnKeys] } : {}),
-        execution: item.execution ?? undefined
-      })))
+      const graphValidationItems = [
+        ...currentTasks.map((task) => {
+          const workflowOverride = workflowBindingOverrides.get(task.id)
+          return {
+            key: graphKey(task.id),
+            title: task.title,
+            execution: workflowOverride && task.execution?.workflow
+              ? { ...task.execution, workflow: { ...task.execution.workflow, bindings: workflowOverride } }
+              : task.execution ?? undefined,
+            ...(bindingOverrides.has(task.id) ? { artifactBindings: bindingOverrides.get(task.id) } : {})
+          }
+        }),
+        ...[...additions.values()].map((addition) => ({
+          key: addition.key,
+          title: addition.input.title,
+          execution: addition.input.execution ?? undefined,
+          ...(addition.artifactBindings ? { artifactBindings: addition.artifactBindings } : {})
+        }))
+      ]
+      const bindingIssues = [
+        ...validateWorkflowTaskBindings(graph.map((item) => ({
+          key: item.key,
+          title: item.title,
+          dependsOnKey: item.dependsOnKey,
+          ...(item.dependsOnKeys ? { dependsOnKeys: [...item.dependsOnKeys] } : {}),
+          ...(item.artifactBindings ? { artifactBindings: item.artifactBindings } : {}),
+          execution: item.execution ?? undefined
+        }))),
+        ...validateArtifactTaskBindings(graphValidationItems)
+      ]
       if (bindingIssues.length > 0) {
         throw new PlanPatchError(bindingIssues[0]!.code, formatPlanIssues(bindingIssues), bindingIssues)
       }
@@ -466,8 +570,24 @@ export function applyPlanPatch(
         })
         const implicitTaskIds = addition.implicitKeys.map((dependencyKey) => finalTaskIds.get(dependencyKey)!)
         const allTaskIds = [...new Set([...explicitTaskIds, ...implicitTaskIds])]
+        let input = addition.input
+        const confirmationBindings = addition.artifactBindings ??
+          workflowTaskPlanBindings(addition.input.execution?.workflow?.bindings)
+        if (confirmationBindings && Object.keys(confirmationBindings).length > 0) {
+          const resolved = resolvePlanArtifactBindingsForConfirmation(
+            store,
+            projectId,
+            confirmationBindings,
+            finalTaskIds
+          )
+          if (!resolved.ok) {
+            throw new PlanPatchError(resolved.code, resolved.reason)
+          }
+          if (!input.execution) reject('PLAN_PATCH_TASK_INVALID', `新增任务「${addition.key}」缺少执行契约`)
+          input = { ...input, execution: { ...input.execution, artifactBindings: resolved.bindings } }
+        }
         const created = store.createTask({
-          ...addition.input,
+          ...input,
           dependsOnTaskIds: allTaskIds
         })
         store.replaceTaskDependencies({
@@ -498,6 +618,90 @@ export function applyPlanPatch(
           dependencies: dependencyInputs(explicitTaskIds, implicitTaskIds)
         })
       }
+
+      for (const [taskId, bindings] of bindingOverrides) {
+        const task = store.getTask(taskId)
+        if (!task?.execution) reject('PLAN_PATCH_TASK_INVALID', `任务 ${taskId} 缺少执行契约，不能更新输入端口绑定`)
+        const resolved = resolvePlanArtifactBindingsForConfirmation(store, projectId, bindings, finalTaskIds)
+        if (!resolved.ok) throw new PlanPatchError(resolved.code, resolved.reason)
+        const nextExecution = { ...task.execution!, artifactBindings: resolved.bindings }
+        store.db
+          .prepare('UPDATE tasks SET execution_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextExecution), nowIso(), taskId)
+        const explicitTaskIds = store.listTaskDependencies(taskId)
+          .filter((dependency) => (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_EXPLICIT) !== 0)
+          .map((dependency) => dependency.upstreamTaskId)
+        const implicitTaskIds = [...new Set([
+          ...workflowInputDependencyKeys(nextExecution),
+          ...planArtifactBindingTaskKeys(bindings)
+        ])].map((key) => {
+          const resolvedTaskId = finalTaskIds.get(key)
+          if (!resolvedTaskId) reject('PLAN_PATCH_TASK_NOT_IN_PLAN', `绑定任务尚未创建：${key}`)
+          return resolvedTaskId
+        })
+        store.replaceTaskDependencies({
+          projectId,
+          taskId,
+          dependencies: dependencyInputs(explicitTaskIds, implicitTaskIds)
+        })
+        ensureArtifactBindingShares(store, taskId)
+      }
+      for (const [taskId, workflowBindings] of workflowBindingOverrides) {
+        const task = store.getTask(taskId)
+        if (!task?.execution?.workflow) {
+          reject('PLAN_PATCH_TASK_INVALID', `任务 ${taskId} 缺少工作流执行契约，不能更新输入端口绑定`)
+        }
+        const confirmationBindings = workflowTaskPlanBindings(workflowBindings)
+        const resolved = resolvePlanArtifactBindingsForConfirmation(
+          store,
+          projectId,
+          confirmationBindings,
+          finalTaskIds
+        )
+        if (!resolved.ok) throw new PlanPatchError(resolved.code, resolved.reason)
+        const changedPorts = changedBindingPorts.get(taskId) ?? new Set<string>()
+        const oldByPort = new Map((task.execution.artifactBindings ?? []).map((binding) => [binding.port, binding]))
+        const preservedBindings = resolved.bindings.map((binding) => {
+          if (changedPorts.has(binding.port)) return binding
+          const old = oldByPort.get(binding.port)
+          if (!old || !old.approvedArtifactId ||
+              old.upstreamTaskId !== binding.upstreamTaskId || old.outputKey !== binding.outputKey) {
+            return binding
+          }
+          return {
+            ...binding,
+            approvedArtifactId: old.approvedArtifactId,
+            ...(old.approvedVersion !== undefined ? { approvedVersion: old.approvedVersion } : {}),
+            ...(old.approvedSha256 ? { approvedSha256: old.approvedSha256 } : {})
+          }
+        })
+        const nextExecution = {
+          ...task.execution,
+          workflow: { ...task.execution.workflow, bindings: workflowBindings },
+          artifactBindings: preservedBindings
+        }
+        store.db
+          .prepare('UPDATE tasks SET execution_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextExecution), nowIso(), taskId)
+        const explicitTaskIds = store.listTaskDependencies(taskId)
+          .filter((dependency) => (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_EXPLICIT) !== 0)
+          .map((dependency) => dependency.upstreamTaskId)
+        const implicitTaskIds = [...new Set([
+          ...workflowInputDependencyKeys(nextExecution),
+          ...planArtifactBindingTaskKeys(confirmationBindings)
+        ])].map((key) => {
+          const resolvedTaskId = finalTaskIds.get(key)
+          if (!resolvedTaskId) reject('PLAN_PATCH_TASK_NOT_IN_PLAN', `绑定任务尚未创建：${key}`)
+          return resolvedTaskId
+        })
+        store.replaceTaskDependencies({
+          projectId,
+          taskId,
+          dependencies: dependencyInputs(explicitTaskIds, implicitTaskIds)
+        })
+        ensureArtifactBindingShares(store, taskId)
+      }
+      for (const addedTaskId of addedTaskIds) ensureArtifactBindingShares(store, addedTaskId)
 
       const version = bumpPlanConfirmation(store, patch.planId, projectId, taskIds, patch.expectedVersion)
       if (version === null) {

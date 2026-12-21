@@ -385,7 +385,12 @@ function buildWorkerInputSnapshot(
   order: NonNullable<ReturnType<typeof getWorkOrder>>,
   task: NonNullable<ReturnType<AdeStore['getTask']>>
 ): { manifest: WorkerInputManifest; hash: string } {
-  const ids = task.execution?.inputArtifactIds ?? []
+  const ids = [
+    ...(task.execution?.inputArtifactIds ?? []),
+    ...(task.execution?.artifactBindings ?? [])
+      .map((binding) => binding.approvedArtifactId)
+      .filter((artifactId): artifactId is string => Boolean(artifactId))
+  ]
   const seen = new Set<string>()
   const artifacts: WorkerInputManifest['artifacts'] = []
   for (const artifactId of ids) {

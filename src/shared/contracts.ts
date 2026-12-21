@@ -1138,6 +1138,8 @@ export interface PlanPreviewItem {
   dependsOnKey: string | null
   /** 计划内全部显式上游 key；与 dependsOnKey 同传时去重后必须恰为同一项。 */
   dependsOnKeys?: string[]
+  /** D5 A2：普通任务按输入端口声明的上游输出绑定（workflow_kit 使用 execution.workflow.bindings）。 */
+  artifactBindings?: Readonly<Record<string, { from: 'task'; taskKey: string; outputKey: string }>>
   executorSupported: boolean
   /** Verified by the host, optionally proposed by the planner. */
   execution?: TaskExecution

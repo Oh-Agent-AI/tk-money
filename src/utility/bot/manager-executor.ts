@@ -56,6 +56,7 @@ import {
   type ManagerActionHost
 } from './manager-actions'
 import { automaticRunAllowed, dependencySatisfied } from './task-selection'
+import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_plan',
@@ -136,6 +137,30 @@ function authorizationReceipt(
   }
 }
 
+const WORKSPACE_CAPABILITY_IDS = [
+  'agent_read_input',
+  'agent_capture_frame',
+  'agent_write_delivery',
+  'agent_read_delivery',
+  'generic_text_delivery'
+] as const
+
+/** 项目里已经通过既有任务契约或浏览器研究授权使用过的能力；重复声明这些能力不算扩大范围。 */
+function projectAuthorizedCapabilityIds(store: AdeStore, projectId: string): Set<string> {
+  const authorized = new Set<string>()
+  for (const task of store.listTasks(projectId)) {
+    if (task.status === 'cancelled' || !task.execution) continue
+    if (task.execution.executorId) authorized.add(task.execution.executorId)
+    if (task.execution.runtimeMode === 'workspace' || task.execution.runtimeMode === 'native_session') {
+      for (const capability of WORKSPACE_CAPABILITY_IDS) authorized.add(capability)
+    }
+    if (task.execution.browserResearch) {
+      for (const tool of BROWSER_TOOL_NAMES) authorized.add(tool)
+    }
+  }
+  return authorized
+}
+
 function managerPlanPatchApprovalReason(
   store: AdeStore,
   projectId: string,
@@ -143,6 +168,13 @@ function managerPlanPatchApprovalReason(
 ): string | undefined {
   const plan = getPlanConfirmation(store, patch.planId)
   if (!plan || plan.projectId !== projectId) return undefined
+  const project = store.getProject(projectId)
+  const authorizedCapabilities = projectAuthorizedCapabilityIds(store, projectId)
+  const monthlySpend = store.getMonthlySpend({ projectId })
+  const existingPlannedCost = store.listTasks(projectId)
+    .filter((task) => task.status !== 'cancelled')
+    .reduce((sum, task) => sum + Math.max(0, task.estimatedCostUsd), 0)
+  let addedCost = 0
 
   const resolveTask = (taskKey: string): Task | null => {
     const taskId = resolvePlanTaskKey(store, patch.planId, taskKey, plan.taskIds)
@@ -156,11 +188,11 @@ function managerPlanPatchApprovalReason(
 
   for (const change of patch.changes) {
     if (change.type === 'add_task') {
-      if (change.item.estimatedCostUsd > 0) {
-        reasons.push(`新增任务「${change.item.title}」会扩大预计成本范围`)
-      }
-      if ((change.item.requiredCapabilities?.length ?? 0) > 0) {
-        reasons.push(`新增任务「${change.item.title}」声明了新的能力范围`)
+      addedCost += Math.max(0, change.item.estimatedCostUsd)
+      const newCapabilities = (change.item.requiredCapabilities ?? [])
+        .filter((capability) => !authorizedCapabilities.has(capability))
+      if (newCapabilities.length > 0) {
+        reasons.push(`新增任务「${change.item.title}」声明了新的能力范围：${newCapabilities.join('、')}`)
       }
       continue
     }
@@ -170,11 +202,25 @@ function managerPlanPatchApprovalReason(
       cancellations.set(task.id, task)
     } else if (change.type === 'update_dependencies') {
       finalDependencies.set(task.id, change.dependsOnKeys)
+    } else if (change.type === 'update_bindings') {
+      reasons.push(`任务「${task.title}」会修改输入端口绑定`)
     } else if (change.type === 'update_pending_task' && change.patch.acceptanceCriteria !== undefined) {
       finalAcceptanceCriteria.set(task.id, change.patch.acceptanceCriteria)
     }
   }
 
+  if (addedCost > 0 && project) {
+    const remainingMonthly = project.budgetMonthlyUsd - monthlySpend - existingPlannedCost
+    const exceedsMonthly = project.budgetMonthlyUsd <= 0 || addedCost > remainingMonthly
+    const exceedsDaily = project.budgetDailyUsd > 0 && addedCost > project.budgetDailyUsd
+    if (exceedsMonthly || exceedsDaily) {
+      reasons.push(
+        `新增任务预估费用 $${addedCost.toFixed(2)} 超出项目已授权预算范围` +
+        `（日预算 $${project.budgetDailyUsd.toFixed(2)}，月预算 $${project.budgetMonthlyUsd.toFixed(2)}，` +
+        `本月已记花费 $${monthlySpend.toFixed(2)}，现有任务预估 $${existingPlannedCost.toFixed(2)}）`
+      )
+    }
+  }
   for (const task of cancellations.values()) {
     reasons.push(`取消任务「${task.title}」可能移除发布门禁或必需环节`)
   }

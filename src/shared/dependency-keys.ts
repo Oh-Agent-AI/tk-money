@@ -1,8 +1,10 @@
 import type { TaskExecution } from './contracts'
+import { planArtifactBindingTaskKeys, type PlanArtifactBindings } from './artifact-bindings'
 
 export interface DependencyKeyInput {
   readonly dependsOnKey?: string | null
   readonly dependsOnKeys?: readonly string[]
+  readonly artifactBindings?: PlanArtifactBindings
 }
 
 export function normalizeDependencyKeys(input: DependencyKeyInput): string[] {
@@ -35,12 +37,26 @@ export function workflowInputDependencyKeys(execution: TaskExecution | null | un
   return keys
 }
 
+export function artifactBindingDependencyKeys(
+  bindings: PlanArtifactBindings | undefined,
+  execution?: TaskExecution | null
+): string[] {
+  const keys = planArtifactBindingTaskKeys(bindings)
+  for (const upstreamTaskId of execution?.artifactBindings ?? []) {
+    if (!keys.includes(upstreamTaskId.upstreamTaskId)) keys.push(upstreamTaskId.upstreamTaskId)
+  }
+  return keys
+}
+
 export function mergedDependencyKeys(
   input: DependencyKeyInput,
   execution?: TaskExecution | null
 ): string[] {
   const merged = normalizeDependencyKeys(input)
   for (const key of workflowInputDependencyKeys(execution)) {
+    if (!merged.includes(key)) merged.push(key)
+  }
+  for (const key of planArtifactBindingTaskKeys(input.artifactBindings)) {
     if (!merged.includes(key)) merged.push(key)
   }
   return merged

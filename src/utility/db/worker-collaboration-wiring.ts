@@ -696,6 +696,18 @@ function downstreamReferencesArtifactSeries(
   if (references.length === 0 && candidate.parentTaskId === sourceTask.id) {
     if (sourceTask.targetArtifactId) references.push(sourceTask.targetArtifactId)
   }
+  let assetOutputKey: string | null = null
+  try {
+    const metadata = JSON.parse(asset.metadataJson || '{}') as { outputKey?: unknown }
+    assetOutputKey = typeof metadata.outputKey === 'string' ? metadata.outputKey : null
+  } catch {
+    assetOutputKey = null
+  }
+  if ((candidate.execution?.artifactBindings ?? []).some((binding) =>
+    binding.upstreamTaskId === sourceTask.id && binding.outputKey === assetOutputKey
+  )) {
+    references.push(asset.id)
+  }
   if (references.includes(asset.id)) return true
   // 下游显式引用的是同系列的旧版本时，新版本验收后继续共享到同一目标。
   const label = typeof asset.outputLabel === 'string' ? asset.outputLabel.trim() : ''

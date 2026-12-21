@@ -3,6 +3,7 @@ import { classifyExecution } from '../../shared/execution'
 import { placeholderShotIdsOf } from '../acceptance/content-acceptance'
 import type { AdeStore } from '../db/store'
 import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
+import { ARTIFACT_BINDING_ERRORS, resolveTaskArtifactBindings } from '../executor/artifact-binding-resolution'
 
 const DELIVERY_TASK_TYPES = new Set(['content', 'research', 'compliance'])
 
@@ -160,6 +161,26 @@ export function evaluateDependency(store: AdeStore, task: Task): DependencyDecis
   const blockers = dependencies
     .map((dependency) => evaluateUpstream(store, task, dependency, legacySingleParent, multiUpstream))
     .filter((blocker): blocker is DependencyBlocker => blocker !== null)
+  if (task.execution?.artifactBindings?.length) {
+    const bindingResolution = resolveTaskArtifactBindings(store, task, task.execution)
+    if (!bindingResolution.ok) {
+      const bound = bindingResolution.port
+        ? task.execution.artifactBindings.find((binding) => binding.port === bindingResolution.port)
+        : undefined
+      const upstreamTaskId = bound?.upstreamTaskId ?? task.execution.artifactBindings[0]!.upstreamTaskId
+      const blockedReason = bindingResolution.code === ARTIFACT_BINDING_ERRORS.stale
+        ? '输入已换版'
+        : bindingResolution.code === ARTIFACT_BINDING_ERRORS.shareDenied
+          ? '输入共享授权不足'
+          : '上游交付版本不可用'
+      blockers.push({
+        upstreamTaskId,
+        sourceMask: null,
+        blockedReason,
+        detail: bindingResolution.reason
+      })
+    }
+  }
   const first = blockers[0] ?? null
   return {
     satisfied: blockers.length === 0,

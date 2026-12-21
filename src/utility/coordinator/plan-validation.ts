@@ -29,11 +29,12 @@ import {
   parseProposedExecution,
   videoExecution
 } from '../../shared/execution'
+import { isValidArtifactPort, normalizePlanArtifactBindings, orderedPlanArtifactBindings, type PlanArtifactBindings } from '../../shared/artifact-bindings'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
 import { channelRoleForPlatform, getPlatformProfile } from '../../shared/platform-registry'
 import { isWarmupSkuExternalPromotion } from '../../shared/warmup-policy'
 import { resolveSkillApplicability } from '../../shared/skill-applicability'
-import { INPUT_ERROR_CODES, preflightArtifactInputs } from '../executor/artifact-input'
+import { INPUT_ERROR_CODES, TEXT_INPUT_KINDS, preflightArtifactInputs } from '../executor/artifact-input'
 import { EXECUTOR_ENTRY_TOOLS, getToolSpec, listBuiltinTools } from '../tools/tool-registry'
 import { browserSourceOriginsAuthorizedFor } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
@@ -74,6 +75,7 @@ export const PLAN_ISSUE_CODES = {
   PLATFORM_OUTPUT_UNSUPPORTED: 'PLATFORM_OUTPUT_UNSUPPORTED',
   OUTPUT_COMBINATION_UNSUPPORTED: 'OUTPUT_COMBINATION_UNSUPPORTED',
   INPUTS_UNSUPPORTED_BY_EXECUTOR: 'INPUTS_UNSUPPORTED_BY_EXECUTOR',
+  ARTIFACT_BINDING_INVALID: 'ARTIFACT_BINDING_INVALID',
   OUTPUT_KEY_DUPLICATE: 'OUTPUT_KEY_DUPLICATE',
   CAPABILITY_UNREGISTERED: 'CAPABILITY_UNREGISTERED',
   // 工作流 Kit 任务（05D D1）：开关关闭、目录找不到、绑定与输出不匹配
@@ -143,6 +145,7 @@ export interface PlanItemDraft {
   estimatedCostUsd: number
   requiresHumanConfirm: boolean
   execution?: unknown
+  artifactBindings?: unknown
   requiredCapabilities?: string[]
 }
 
@@ -161,6 +164,8 @@ export interface NormalizedPlanItem {
   estimatedCostUsd: number
   requiresHumanConfirm: boolean
   execution: TaskExecution
+  /** 普通任务按端口声明的上游产物绑定（D5 A2）；确认时再解析为真实任务 ID。 */
+  artifactBindings?: PlanArtifactBindings
   /** 工作流 Kit 任务的静态试算；由宿主计算，只有契约与目录核对都通过时才有值。 */
   workflowTrial?: WorkflowTrialSummary
 }
@@ -376,7 +381,41 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
   }
 
-  const dispatch = classifyExecution({ execution, executionContractError: null, agentRole })
+  const parsedBindings = normalizePlanArtifactBindings(draft.artifactBindings)
+  for (const issue of parsedBindings.issues) {
+    add(PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID, issue.path, issue.reason,
+      '按 { 端口名: { from: "task", taskKey, outputKey } } 声明普通任务输入端口；工作流任务使用 execution.workflow.bindings。')
+  }
+  const artifactBindings = parsedBindings.value
+  if (artifactBindings && Object.keys(artifactBindings).length > 0) {
+    if (execution.executorId === WORKFLOW_KIT_EXECUTOR_ID) {
+      add(PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID, 'artifactBindings',
+        '工作流任务（executorId=workflow_kit）使用 execution.workflow.bindings，不能再声明 artifactBindings',
+        '把端口绑定写入 execution.workflow.bindings，并删除 artifactBindings。')
+    } else if (execution.executorId !== 'generic_agent' && execution.executorId !== 'video_assembly') {
+      add(PLAN_ISSUE_CODES.INPUTS_UNSUPPORTED_BY_EXECUTOR, 'artifactBindings',
+        `执行器 ${execution.executorId ?? '未指定'} 没有声明多输入产物交接能力`,
+        '改用支持多输入的 generic_agent 或 video_assembly，或把这部分拆成独立任务。')
+    }
+    if (execution.inputArtifactIds.length > 0) {
+      add(PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID, 'artifactBindings',
+        'artifactBindings 与 execution.inputArtifactIds 不能同时声明，避免同一任务出现两个可独立编辑的输入来源',
+        '删除 inputArtifactIds，只保留按端口声明的 artifactBindings。')
+    }
+  }
+
+  const planExecutionForDispatch = artifactBindings && Object.keys(artifactBindings).length > 0
+    ? {
+        ...execution,
+        artifactBindings: orderedPlanArtifactBindings(artifactBindings).map(({ port, binding }) => ({
+          port,
+          upstreamTaskId: binding.taskKey,
+          outputKey: binding.outputKey,
+          expectedKind: execution.executorId === 'video_assembly' ? ('video' as const) : ('document' as const)
+        }))
+      }
+    : execution
+  const dispatch = classifyExecution({ execution: planExecutionForDispatch, executionContractError: null, agentRole })
   if ((isPublishTask || CHANNEL_ROLES.has(agentRole)) && execution.mode !== 'human') {
     add(PLAN_ISSUE_CODES.HUMAN_CHANNEL_REQUIRED, 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
   }
@@ -440,10 +479,15 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       '移除 inputArtifactIds，或改用 generic_agent 执行器。')
   }
   // 与执行器同一套 preflight：验收状态、类型、可读性、重复与数量 / 大小上限，附可修复的说明。
-  const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
-  for (const inputIssue of inputPreflight.issues) {
-    add(inputIssue.code, 'execution.inputArtifactIds', inputIssue.reason,
-      inputIssue.remediation ?? '仅引用当前项目中已验收的文本类产物，并遵守输入数量与大小上限。')
+  // 绑定输入此时只有计划 key 还没有已签收资产，由 validateArtifactTaskBindings 核对输出键/类型，
+  // 确认和真实执行阶段再按解析后的确切资产做完整 preflight。
+  const hasPlanArtifactBindings = artifactBindings !== undefined && Object.keys(artifactBindings).length > 0
+  if (!hasPlanArtifactBindings) {
+    const inputPreflight = preflightArtifactInputs(store, { projectId }, execution)
+    for (const inputIssue of inputPreflight.issues) {
+      add(inputIssue.code, 'execution.inputArtifactIds', inputIssue.reason,
+        inputIssue.remediation ?? '仅引用当前项目中已验收的文本类产物，并遵守输入数量与大小上限。')
+    }
   }
   if (execution.expectedOutputs.length > 1 &&
       new Set(execution.expectedOutputs.map(({ key: outputKey }) => outputKey)).size !== execution.expectedOutputs.length) {
@@ -467,6 +511,7 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       estimatedCostUsd: Math.round(Math.max(0, draft.estimatedCostUsd) * 100) / 100,
       requiresHumanConfirm: draft.requiresHumanConfirm,
       execution,
+      ...(artifactBindings && Object.keys(artifactBindings).length > 0 ? { artifactBindings } : {}),
       ...(workflowTrial ? { workflowTrial } : {})
     }
   }
@@ -474,8 +519,126 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
 
 export type WorkflowDependencyPlanItem = Pick<
   PlanPreviewItem,
-  'key' | 'title' | 'dependsOnKey' | 'dependsOnKeys' | 'execution'
+  'key' | 'title' | 'dependsOnKey' | 'dependsOnKeys' | 'execution' | 'artifactBindings'
 >
+
+/** D5 A2：普通任务 artifactBindings 的来源、输出键与类型兼容校验（与执行器输入能力同口径）。 */
+export function validateArtifactTaskBindings(
+  items: readonly Pick<PlanPreviewItem, 'key' | 'title' | 'execution' | 'artifactBindings'>[]
+): PlanIssue[] {
+  const issues: PlanIssue[] = []
+  const byKey = new Map(items.map((item) => [item.key.trim(), item]))
+  for (const item of items) {
+    if (!item.artifactBindings) continue
+    const taskKey = item.key.trim()
+    const executorId = item.execution?.executorId
+    if (executorId === WORKFLOW_KIT_EXECUTOR_ID) {
+      issues.push({
+        code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+        severity: 'block',
+        field: 'artifactBindings',
+        taskKey,
+        reason: '工作流任务使用 execution.workflow.bindings，不能再声明 artifactBindings',
+        resolution: '把端口绑定写入 execution.workflow.bindings，并删除 artifactBindings。',
+        retryable: false
+      })
+      continue
+    }
+    if (executorId !== 'generic_agent' && executorId !== 'video_assembly') {
+      issues.push({
+        code: PLAN_ISSUE_CODES.INPUTS_UNSUPPORTED_BY_EXECUTOR,
+        severity: 'block',
+        field: 'artifactBindings',
+        taskKey,
+        reason: `执行器 ${executorId ?? '未指定'} 没有声明多输入产物交接能力`,
+        resolution: '改用支持多输入的 generic_agent 或 video_assembly，或拆分任务。',
+        retryable: false
+      })
+      continue
+    }
+    if ((item.execution?.inputArtifactIds?.length ?? 0) > 0) {
+      issues.push({
+        code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+        severity: 'block',
+        field: 'artifactBindings',
+        taskKey,
+        reason: 'artifactBindings 与 execution.inputArtifactIds 不能同时存在，避免两个可独立编辑的输入来源',
+        resolution: '移除 inputArtifactIds，只保留按端口声明的 artifactBindings。',
+        retryable: false
+      })
+    }
+    const entries = orderedPlanArtifactBindings(item.artifactBindings)
+    if (executorId === 'video_assembly' && (entries.length < 1 || entries.length > 5)) {
+      issues.push({
+        code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+        severity: 'block',
+        field: 'artifactBindings',
+        taskKey,
+        reason: `本地视频拼接需要 1–5 个视频输入端口，当前 ${entries.length} 个`,
+        resolution: '按播放顺序声明 1–5 个视频输入端口。',
+        retryable: false
+      })
+    }
+    const allowedKinds: ReadonlySet<string> = executorId === 'video_assembly'
+      ? new Set(['video'])
+      : TEXT_INPUT_KINDS
+    for (const { port, binding } of entries) {
+      const path = `artifactBindings.${port}`
+      if (!isValidArtifactPort(port)) {
+        issues.push({
+          code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+          severity: 'block',
+          field: path,
+          taskKey,
+          reason: '输入端口名不合法',
+          resolution: '端口名以字母开头，只能包含字母、数字、下划线或短横线（最多 64 个字符）。',
+          retryable: false
+        })
+        continue
+      }
+      const upstream = byKey.get(binding.taskKey)
+      if (!upstream) {
+        issues.push({
+          code: PLAN_ISSUE_CODES.INVALID_DEPENDENCY_GRAPH,
+          severity: 'block',
+          field: `${path}.taskKey`,
+          taskKey,
+          reason: `输入端口「${port}」引用的上游任务「${binding.taskKey}」不在计划中`,
+          resolution: '只绑定同一计划内已声明的任务 key。',
+          retryable: false
+        })
+        continue
+      }
+      const output = upstream.execution?.expectedOutputs.find((candidate) => candidate.key === binding.outputKey)
+      if (!output) {
+        issues.push({
+          code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+          severity: 'block',
+          field: `${path}.outputKey`,
+          taskKey,
+          reason: `上游任务「${binding.taskKey}」没有声明输出「${binding.outputKey}」`,
+          resolution: '绑定上游 execution.expectedOutputs 中已声明的输出键。',
+          retryable: false
+        })
+        continue
+      }
+      if (!allowedKinds.has(output.kind)) {
+        issues.push({
+          code: PLAN_ISSUE_CODES.ARTIFACT_BINDING_INVALID,
+          severity: 'block',
+          field: `${path}.outputKey`,
+          taskKey,
+          reason: `输入端口「${port}」类型不兼容：执行器 ${executorId} 不接受 ${output.kind} 输出「${binding.outputKey}」`,
+          resolution: executorId === 'video_assembly'
+            ? '视频拼接只接受视频类上游输出。'
+            : '通用任务只接受文档、文本、结构化数据或内容包类型输出。',
+          retryable: false
+        })
+      }
+    }
+  }
+  return issues
+}
 
 /** A1 只核对计划期可判定的任务绑定；实际输入快照、文件交接与执行仍属于 A2。 */
 export function validateWorkflowTaskBindings(items: readonly WorkflowDependencyPlanItem[]): PlanIssue[] {

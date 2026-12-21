@@ -1,5 +1,10 @@
 import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTaskInput } from '../../shared/contracts'
 import { evaluateDependency } from '../bot/dependency-gate'
+import {
+  freezeAcceptedArtifactBindingsForPendingDownstream,
+  taskInputSnapshotStalenessReason
+} from '../executor/artifact-binding-resolution'
+import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -496,6 +501,8 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
             `无法完成任务：${dependency.detail ?? dependency.blockedReason ?? '等待上游任务完成'}`
           )
         }
+        const snapshotStale = taskInputSnapshotStalenessReason(store, current)
+        if (snapshotStale) throw new Error(`无法完成任务：${snapshotStale}`)
       }
     }
 
@@ -508,6 +515,10 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
       )
       .run(status, outputSummary, errorMessage, startedAt, completedAt, now, taskId)
 
+    if (status === 'done' && existing.status !== 'done') {
+      shareAcceptedTaskArtifactsWithDownstream(store, taskId, { now })
+      freezeAcceptedArtifactBindingsForPendingDownstream(store, taskId)
+    }
     return getTask(store, taskId)!
   })
 }

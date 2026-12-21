@@ -1,4 +1,5 @@
 import type { TaskExecution } from '../../shared/contracts'
+import type { PlanArtifactBindings } from '../../shared/artifact-bindings'
 import { mergedDependencyKeys } from '../../shared/dependency-keys'
 import type { PlanIssue } from './plan-validation'
 
@@ -25,6 +26,7 @@ export interface PlanGraphNode {
   title: string
   dependsOnKey: string | null
   dependsOnKeys?: readonly string[]
+  artifactBindings?: PlanArtifactBindings
   execution?: TaskExecution | null
 }
 

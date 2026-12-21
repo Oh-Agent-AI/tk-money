@@ -20,6 +20,7 @@ import { rememberPlanPreview } from './planner'
 import {
   PLAN_ISSUE_CODES,
   formatPlanIssues,
+  validateArtifactTaskBindings,
   validatePlanItem,
   validateWorkflowTaskBindings,
   type PlanValidationScope
@@ -125,7 +126,10 @@ export function buildPlanPreviewFromManagerProposal(
   }
   const stamped = items.map((item) => stampPreviewItem(item, false))
   validatePlanGraph(stamped)
-  const bindingIssues = validateWorkflowTaskBindings(stamped)
+  const bindingIssues = [
+    ...validateWorkflowTaskBindings(stamped),
+    ...validateArtifactTaskBindings(stamped)
+  ]
   if (bindingIssues.length > 0) {
     throw new PlanInputError(bindingIssues[0]!.code, formatPlanIssues(bindingIssues), bindingIssues)
   }

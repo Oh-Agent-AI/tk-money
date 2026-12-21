@@ -33,6 +33,7 @@ import {
   type WorkflowMethod
 } from './execution-contract'
 import { normalizeBrowserInteractionTestOrigins, normalizeResearchOrigins } from './browser-harness'
+import { isValidArtifactPort, type ResolvedArtifactBinding } from './artifact-bindings'
 import {
   agentCapabilitySnapshotFromAdapterRecord,
   isAgentCapabilityVerified,
@@ -896,6 +897,52 @@ export function parseTaskExecution(
     }
     workflow = readWorkflowRecord(record.workflow as Record<string, unknown>).workflow
   }
+  let artifactBindings: ResolvedArtifactBinding[] | undefined
+  if (record.artifactBindings != null) {
+    if (!Array.isArray(record.artifactBindings)) {
+      return { error: '执行契约的 artifactBindings 必须是数组，不会按角色改走其他业务' }
+    }
+    const parsedBindings: ResolvedArtifactBinding[] = []
+    const ports = new Set<string>()
+    for (const rawBinding of record.artifactBindings as unknown[]) {
+      if (!rawBinding || typeof rawBinding !== 'object' || Array.isArray(rawBinding)) {
+        return { error: '执行契约的 artifactBindings 条目不是对象' }
+      }
+      const binding = rawBinding as Record<string, unknown>
+      const port = typeof binding.port === 'string' ? binding.port.trim() : ''
+      const upstreamTaskId = typeof binding.upstreamTaskId === 'string' ? binding.upstreamTaskId.trim() : ''
+      const outputKey = typeof binding.outputKey === 'string' ? binding.outputKey.trim() : ''
+      if (!isValidArtifactPort(port) || !upstreamTaskId || !outputKey) {
+        return { error: '执行契约的 artifactBindings 条目缺少合法的 port、upstreamTaskId 或 outputKey' }
+      }
+      if (ports.has(port)) {
+        return { error: `执行契约的 artifactBindings 端口「${port}」重复声明` }
+      }
+      if (typeof binding.expectedKind !== 'string' || !OUTPUT_KIND_SET.has(binding.expectedKind)) {
+        return { error: `执行契约的 artifactBindings 端口「${port}」缺少合法的 expectedKind` }
+      }
+      const approvedArtifactId = typeof binding.approvedArtifactId === 'string' && binding.approvedArtifactId.trim()
+        ? binding.approvedArtifactId.trim()
+        : undefined
+      const approvedVersion = typeof binding.approvedVersion === 'number' && Number.isInteger(binding.approvedVersion) && binding.approvedVersion > 0
+        ? binding.approvedVersion
+        : undefined
+      const approvedSha256 = typeof binding.approvedSha256 === 'string' && binding.approvedSha256.trim()
+        ? binding.approvedSha256.trim().toLowerCase()
+        : undefined
+      ports.add(port)
+      parsedBindings.push({
+        port,
+        upstreamTaskId,
+        outputKey,
+        expectedKind: binding.expectedKind as OutputKind,
+        ...(approvedArtifactId ? { approvedArtifactId } : {}),
+        ...(approvedVersion ? { approvedVersion } : {}),
+        ...(approvedSha256 ? { approvedSha256 } : {})
+      })
+    }
+    artifactBindings = parsedBindings
+  }
   return {
     execution: {
       mode: record.mode,
@@ -909,6 +956,7 @@ export function parseTaskExecution(
       ...(browserResearch ? { browserResearch } : {}),
       ...(record.allowOptionalAttachments === true ? { allowOptionalAttachments: true } : {}),
       ...(workflow ? { workflow } : {}),
+      ...(artifactBindings ? { artifactBindings } : {}),
       ...workspaceLimits
     }
   }
@@ -1110,7 +1158,12 @@ export function classifyExecution(input: {
   if (execution.executorId === WORKFLOW_KIT_EXECUTOR_ID || execution.workflow) {
     // 工作流 Kit 是独立的一种分发：契约不成立按字段路径拒绝，成立也不是可认领的 run。
     // 两种结果都不会落到下面的 agent / builtin 分支，因此不会降级给 generic_agent。
-    const problems = workflowContractIssues(execution)
+    const storedBindingPorts = new Set(execution.artifactBindings?.map((binding) => binding.port) ?? [])
+    const taskPorts = Object.entries(execution.workflow?.bindings ?? {})
+      .filter(([, binding]) => binding.from === 'task')
+      .map(([port]) => port)
+    const hostResolvedTaskBindings = taskPorts.length > 0 && taskPorts.every((port) => storedBindingPorts.has(port))
+    const problems = workflowContractIssues(execution, { allowTaskBindings: hostResolvedTaskBindings })
     if (problems.length > 0 || !execution.workflow) {
       return {
         kind: 'blocked',
@@ -1130,10 +1183,13 @@ export function classifyExecution(input: {
   }
   if (execution.executorId === 'video_assembly') {
     const [output] = execution.expectedOutputs
+    const boundPorts = execution.artifactBindings?.filter((binding) => binding.expectedKind === 'video') ?? []
+    const usesBindings = boundPorts.length > 0 && execution.inputArtifactIds.length === 0
+    const inputCount = usesBindings ? boundPorts.length : execution.inputArtifactIds.length
     if (execution.mode !== 'builtin' || execution.runtimeMode ||
         (execution.runtimeId && execution.runtimeId !== 'local_builtin') ||
         execution.expectedOutputs.length !== 1 || output?.kind !== 'video' || output.key !== 'video' || !output.required ||
-        execution.inputArtifactIds.length === 0 || execution.inputArtifactIds.length > MAX_VIDEO_ASSEMBLY_INPUTS ||
+        inputCount === 0 || inputCount > MAX_VIDEO_ASSEMBLY_INPUTS ||
         execution.inputArtifactIds.some((id) => !id.trim()) ||
         new Set(execution.inputArtifactIds).size !== execution.inputArtifactIds.length) {
       return {

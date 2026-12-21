@@ -7,6 +7,7 @@ import { parseContentPackage } from '../acceptance/content-package'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { assertStructuredCsv, parseStructuredDelivery } from '../acceptance/structured-data'
 import type { AdeStore } from '../db/store'
+import { resolveTaskArtifactBindings, type ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 
 export const TEXT_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set([
   'document',
@@ -82,6 +83,12 @@ export interface InputArtifactPreflightIssue {
     | typeof INPUT_ERROR_CODES.fileUnreadable
     | typeof INPUT_ERROR_CODES.limitExceeded
     | typeof INPUT_ERROR_CODES.contentInvalid
+    | 'INPUT_VERSION_STALE'
+    | 'INPUT_SHARE_DENIED'
+    | 'ARTIFACT_BINDING_INVALID'
+    | 'INPUT_ARTIFACT_MISSING'
+    | 'ARTIFACT_BINDING_UNAVAILABLE'
+    | 'ARTIFACT_BINDING_AMBIGUOUS'
   artifactId?: string
   reason: string
   remediation?: string
@@ -271,7 +278,8 @@ function sourceForAsset(asset: Asset, parentTargetId: string | null): InputArtif
 export function preflightArtifactInputs(
   store: AdeStore,
   scope: { projectId: string; parentTaskId?: string | null; taskId?: string | null },
-  execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'> & Partial<Pick<TaskExecution, 'executorId' | 'expectedOutputs'>>
+  execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'> & Partial<Pick<TaskExecution, 'executorId' | 'expectedOutputs' | 'artifactBindings'>>,
+  options: { frozenArtifactInputs?: readonly ArtifactInputSnapshotItem[] } = {}
 ): {
   issues: InputArtifactPreflightIssue[]
   selected: InputArtifactDescriptor[]
@@ -305,10 +313,67 @@ export function preflightArtifactInputs(
     ? store.getTask(scope.parentTaskId)
     : null
   const parentTargetId = parent?.projectId === scope.projectId ? (parent.targetArtifactId ?? null) : null
-  const candidates: Array<{ id: string; explicit: boolean }> = []
+  const candidates: Array<{ id: string; explicit: boolean; frozen?: boolean }> = []
   const seen = new Set<string>()
 
-  if (execution.inputArtifactIds.length > 0) {
+  if (execution.artifactBindings && execution.artifactBindings.length > 0) {
+    const scopedTask = scope.taskId ? store.getTask(scope.taskId) : null
+    if (!scopedTask) {
+      issues.push({
+        code: 'ARTIFACT_BINDING_INVALID',
+        reason: '端口绑定需要在已持久化的任务上解析上游已签收输出',
+        remediation: '重新确认任务和输入端口绑定。'
+      })
+    } else {
+      const frozen = options.frozenArtifactInputs
+      if (frozen) {
+        // 已启动运行只认可领取时冻结的精确版本：上游后来换版不回写旧运行，但旧快照仍可读完，
+        // 是否允许作为新组合签收由验收阶段的 taskInputSnapshotStalenessReason 决定。
+        for (const snapshot of frozen) {
+          const asset = store.getAsset(snapshot.artifactId)
+          if (!asset || asset.projectId !== scope.projectId || asset.taskId !== snapshot.sourceTaskId ||
+              asset.versionNo !== snapshot.version ||
+              asset.sha256.trim().toLowerCase() !== snapshot.sha256 ||
+              asset.kind !== snapshot.schema) {
+            issues.push({
+              code: 'INPUT_VERSION_STALE',
+              artifactId: snapshot.artifactId,
+              reason: `输入端口「${snapshot.port}」冻结的产物 ${snapshot.artifactId} v${snapshot.version} 与登记记录不一致，旧运行不能继续混用`,
+              remediation: '重新执行该任务并按最新确认的输入重新冻结快照。'
+            })
+            continue
+          }
+          if (asset.verificationStatus === 'unplayable') {
+            issues.push({
+              code: INPUT_ERROR_CODES.unsupportedKind,
+              artifactId: asset.id,
+              reason: `输入端口「${snapshot.port}」的冻结产物 ${asset.id} 不可用（unplayable）`,
+              remediation: '重新生成或重新选择可用输入。'
+            })
+            continue
+          }
+          candidates.push({ id: snapshot.artifactId, explicit: true, frozen: true })
+        }
+      } else {
+        const resolved = resolveTaskArtifactBindings(store, scopedTask, execution as TaskExecution)
+        if (!resolved.ok) {
+          const bound = resolved.port
+            ? execution.artifactBindings.find((binding) => binding.port === resolved.port)
+            : undefined
+          issues.push({
+            code: resolved.code,
+            ...(bound ? { artifactId: bound.upstreamTaskId } : {}),
+            reason: resolved.reason,
+            remediation: '重新确认输入版本或补齐共享授权后再执行；宿主不会悄悄改用最新版本。'
+          })
+        } else {
+          for (const snapshot of resolved.snapshots) {
+            candidates.push({ id: snapshot.artifactId, explicit: true })
+          }
+        }
+      }
+    }
+  } else if (execution.inputArtifactIds.length > 0) {
     for (const id of execution.inputArtifactIds) {
       if (seen.has(id)) {
         issues.push({
@@ -338,16 +403,18 @@ export function preflightArtifactInputs(
       })
       continue
     }
-    const rejection = acceptedArtifactRejectionReason(store, scope.projectId, asset)
-    if (rejection) {
-      issues.push({
-        code: INPUT_ERROR_CODES.notAccepted,
-        artifactId: candidate.id,
-        reason: `输入产物 ${candidate.id} 不是可引用的已验收输入（${rejection}）`,
-        remediation:
-          '仅引用当前项目中已验收且仍为产生任务当前 target 的产物；导入素材可显式引用，但会标记为 imported_asset，不是已验收上游。'
-      })
-      continue
+    if (!candidate.frozen) {
+      const rejection = acceptedArtifactRejectionReason(store, scope.projectId, asset)
+      if (rejection) {
+        issues.push({
+          code: INPUT_ERROR_CODES.notAccepted,
+          artifactId: candidate.id,
+          reason: `输入产物 ${candidate.id} 不是可引用的已验收输入（${rejection}）`,
+          remediation:
+            '仅引用当前项目中已验收且仍为产生任务当前 target 的产物；导入素材可显式引用，但会标记为 imported_asset，不是已验收上游。'
+        })
+        continue
+      }
     }
     if ((assembly || capture) && candidate.explicit && VIDEO_ASSEMBLY_INPUT_KINDS.has(asset.kind)) {
       videos.push(asset)
@@ -472,7 +539,8 @@ export function loadArtifactInputs(
   store: AdeStore,
   // 只用到项目与上游两个字段：尚无 Task 行的调用方（工作流试算）也能走同一条读取路径
   task: Pick<Task, 'projectId' | 'parentTaskId'> & Partial<Pick<Task, 'id'>>,
-  execution: TaskExecution
+  execution: TaskExecution,
+  options: { frozenArtifactInputs?: readonly ArtifactInputSnapshotItem[] } = {}
 ): {
   artifacts: InputArtifact[]
   videos: Asset[]
@@ -485,7 +553,8 @@ export function loadArtifactInputs(
   const preflight = preflightArtifactInputs(
     store,
     { projectId: task.projectId, parentTaskId: task.parentTaskId, taskId: task.id ?? null },
-    execution
+    execution,
+    options
   )
   const firstIssue = preflight.issues[0]
   if (firstIssue) {
@@ -496,6 +565,7 @@ export function loadArtifactInputs(
   }
   const workspace = preflight.mode === 'workspace'
   const descriptors = preflight.selected
+  const frozenIds = new Set((options.frozenArtifactInputs ?? []).map((item) => item.artifactId))
   const descriptorById = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
   const assets = new Map(preflight.videos.map((asset) => [asset.id, asset]))
   for (const descriptor of descriptors) {
@@ -597,13 +667,15 @@ export function loadArtifactInputs(
         artifactId: id
       })
     }
-    const rejection = acceptedArtifactRejectionReason(store, task.projectId, current)
-    if (rejection) {
-      throw new ArtifactInputError(
-        INPUT_ERROR_CODES.notAccepted,
-        `输入产物 ${id} 的验收状态已发生变化（${rejection}），请重新规划`,
-        { artifactId: id, remediation: '重新确认上游验收状态与输入版本后再执行。' }
-      )
+    if (!frozenIds.has(id)) {
+      const rejection = acceptedArtifactRejectionReason(store, task.projectId, current)
+      if (rejection) {
+        throw new ArtifactInputError(
+          INPUT_ERROR_CODES.notAccepted,
+          `输入产物 ${id} 的验收状态已发生变化（${rejection}），请重新规划`,
+          { artifactId: id, remediation: '重新确认上游验收状态与输入版本后再执行。' }
+        )
+      }
     }
     if (current.versionNo !== existing.versionNo || current.sha256 !== existing.sha256 ||
         current.filePath !== existing.filePath) {
