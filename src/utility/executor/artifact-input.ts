@@ -7,7 +7,11 @@ import { parseContentPackage } from '../acceptance/content-package'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { assertStructuredCsv, parseStructuredDelivery } from '../acceptance/structured-data'
 import type { AdeStore } from '../db/store'
-import { resolveTaskArtifactBindings, type ArtifactInputSnapshotItem } from './artifact-binding-resolution'
+import {
+  frozenArtifactInputShareRejectionReason,
+  resolveTaskArtifactBindings,
+  type ArtifactInputSnapshotItem
+} from './artifact-binding-resolution'
 
 export const TEXT_INPUT_KINDS: ReadonlySet<Asset['kind']> = new Set([
   'document',
@@ -352,6 +356,16 @@ export function preflightArtifactInputs(
             })
             continue
           }
+          const shareFailure = frozenArtifactInputShareRejectionReason(store, scopedTask, snapshot)
+          if (shareFailure) {
+            issues.push({
+              code: 'INPUT_SHARE_DENIED',
+              artifactId: snapshot.artifactId,
+              reason: shareFailure,
+              remediation: '停止本次读取并重新申请共享授权，或由 CEO 重新确认输入交接。'
+            })
+            continue
+          }
           candidates.push({ id: snapshot.artifactId, explicit: true, frozen: true })
         }
       } else {
@@ -566,6 +580,7 @@ export function loadArtifactInputs(
   const workspace = preflight.mode === 'workspace'
   const descriptors = preflight.selected
   const frozenIds = new Set((options.frozenArtifactInputs ?? []).map((item) => item.artifactId))
+  const frozenByArtifactId = new Map((options.frozenArtifactInputs ?? []).map((item) => [item.artifactId, item]))
   const descriptorById = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
   const assets = new Map(preflight.videos.map((asset) => [asset.id, asset]))
   for (const descriptor of descriptors) {
@@ -675,6 +690,18 @@ export function loadArtifactInputs(
           `输入产物 ${id} 的验收状态已发生变化（${rejection}），请重新规划`,
           { artifactId: id, remediation: '重新确认上游验收状态与输入版本后再执行。' }
         )
+      }
+    } else {
+      const frozen = frozenByArtifactId.get(id)
+      const fullTask = task.id ? store.getTask(task.id) : null
+      if (frozen && fullTask) {
+        const shareFailure = frozenArtifactInputShareRejectionReason(store, fullTask, frozen)
+        if (shareFailure) {
+          throw new ArtifactInputError('INPUT_SHARE_DENIED', shareFailure, {
+            artifactId: id,
+            remediation: '停止本次读取并重新申请共享授权，或由 CEO 重新确认输入交接。'
+          })
+        }
       }
     }
     if (current.versionNo !== existing.versionNo || current.sha256 !== existing.sha256 ||

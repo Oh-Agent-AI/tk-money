@@ -302,7 +302,8 @@ export type PlanChange =
   | {
       type: 'update_bindings'
       taskKey: string
-      artifactBindings: NonNullable<ManagerPlanItem['artifactBindings']>
+      artifactBindings?: NonNullable<ManagerPlanItem['artifactBindings']>
+      removePorts?: string[]
     }
   | { type: 'cancel_pending_task'; taskKey: string; reason: string }
 

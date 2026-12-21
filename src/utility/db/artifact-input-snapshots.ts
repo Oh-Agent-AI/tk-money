@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { Task } from '../../shared/contracts'
 import type { ArtifactInputSnapshotItem } from '../executor/artifact-binding-resolution'
 import { newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
@@ -138,4 +139,31 @@ export function latestTaskArtifactInputSnapshot(
     .prepare('SELECT * FROM artifact_input_snapshots WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
     .get(taskId) as SqlRow | undefined
   return row ? rowToSnapshot(row) : null
+}
+
+/** 当前候选交付物所属运行的输入快照：普通运行按候选资产的 runId，Workflow 按候选资产的 workflowRunId 找启动记录。 */
+export function candidateRunArtifactInputSnapshot(
+  store: AdeStore,
+  task: Pick<Task, 'id' | 'targetArtifactId'>
+): ArtifactInputSnapshotRecord | null {
+  if (!task.targetArtifactId) return null
+  const asset = store.getAsset(task.targetArtifactId)
+  if (!asset) return null
+  if (asset.runId) return getArtifactInputSnapshotByOwner(store, 'agent_run', asset.runId)
+  let workflowRunId: string | null = null
+  try {
+    const metadata = JSON.parse(asset.metadataJson || '{}') as { workflowRunId?: unknown }
+    workflowRunId = typeof metadata.workflowRunId === 'string' ? metadata.workflowRunId : null
+  } catch {
+    workflowRunId = null
+  }
+  if (!workflowRunId) return null
+  const start = store.db
+    .prepare(
+      `SELECT id FROM workflow_task_starts
+        WHERE task_id = ? AND run_id = ?
+        ORDER BY created_at DESC, rowid DESC LIMIT 1`
+    )
+    .get(task.id, workflowRunId) as { id?: string } | undefined
+  return start?.id ? getArtifactInputSnapshotByOwner(store, 'workflow_start', start.id) : null
 }

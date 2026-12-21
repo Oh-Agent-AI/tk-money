@@ -9,8 +9,10 @@ import {
 } from '../../shared/manager-contracts'
 import { createManagerActionTool } from '../bot/manager-executor'
 import { getPlanConfirmation, savePlanConfirmation } from '../db/analytics'
+import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { listManagerActionLedger, savePlanTaskKeys } from '../db/manager-state'
 import { AdeStore } from '../db/store'
+import { seedVerifiedCodexObservation } from './helpers/runtime-adapter-observation-fixtures'
 
 interface Fixture {
   store: AdeStore
@@ -221,16 +223,43 @@ describe('D5 A1 · Manager 自动计划补丁授权', () => {
     ])
   })
 
-  it('项目预算内新增正成本任务与已授权能力不重复要求人工确认', async () => {
+  it('A2-R01 已有任务声明能力但无真实授权记录时，不自动认定为已授权', async () => {
     fx.store.createTask({
       projectId: fx.projectId,
-      title: '已有工作区任务',
+      title: '仅声明 workspace 的任务',
       agentRole: 'coordinator',
       execution: {
         ...genericDocumentExecution(),
         runtimeMode: 'workspace'
       }
     })
+    const tool = createManagerActionTool({
+      store: fx.store,
+      projectId: fx.projectId,
+      policy: AUTO_REPRIORITIZE
+    })
+    const before = snapshot(fx)
+    const receipt = await tool.execute(envelope(fx, 'declared-not-authorized', [{
+      type: 'add_task',
+      item: planItem({
+        key: 'declared-check',
+        title: '需要真实授权的检查',
+        requiredCapabilities: ['agent_read_input']
+      })
+    }]))
+    expect(receipt.status).toBe('approval_required')
+    expect(receipt.reason).toContain('新的能力范围')
+    expect(snapshot(fx)).toEqual(before)
+  })
+
+  it('A2-R02 真实有效授权范围内追加任务无需重复确认（预算内 + 已验证工作区能力）', async () => {
+    confirmCostAuthorization(fx.store, {
+      projectId: fx.projectId,
+      billingMode: 'free',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0
+    })
+    seedVerifiedCodexObservation(fx.store)
     let starts = 0
     const tool = createManagerActionTool({
       store: fx.store,
@@ -252,6 +281,102 @@ describe('D5 A1 · Manager 自动计划补丁授权', () => {
     expect(receipt.status, receipt.reason).toBe('applied')
     expect(starts).toBe(1)
     expect(fx.store.listTasks(fx.projectId).some((task) => task.title === '预算内已授权检查')).toBe(true)
+  })
+
+  it('A2-R03 项目能力授权撤销后重新要求人工确认', async () => {
+    confirmCostAuthorization(fx.store, {
+      projectId: fx.projectId,
+      billingMode: 'free',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0
+    })
+    seedVerifiedCodexObservation(fx.store)
+    revokeCostAuthorization(fx.store, fx.projectId, 'CEO 撤销自动化授权')
+    const tool = createManagerActionTool({
+      store: fx.store,
+      projectId: fx.projectId,
+      policy: AUTO_REPRIORITIZE
+    })
+    const before = snapshot(fx)
+    const receipt = await tool.execute(envelope(fx, 'capability-revoked', [{
+      type: 'add_task',
+      item: planItem({
+        key: 'revoked-check',
+        title: '撤销后需确认的检查',
+        requiredCapabilities: ['agent_read_input']
+      })
+    }]))
+    expect(receipt.status).toBe('approval_required')
+    expect(receipt.reason).toContain('新的能力范围')
+    expect(snapshot(fx)).toEqual(before)
+  })
+
+  it('A2-R09 已结算费用与待执行估价不重复扣减可规划预算', async () => {
+    fx.store.db.prepare('UPDATE projects SET budget_daily_usd = 100, budget_monthly_usd = 100 WHERE id = ?')
+      .run(fx.projectId)
+    fx.store.recordCost({
+      projectId: fx.projectId,
+      provider: 'test-provider',
+      model: 'test-model',
+      amountUsd: 40
+    })
+    const completed = fx.store.createTask({
+      projectId: fx.projectId,
+      title: '已完成历史任务',
+      agentRole: 'coordinator',
+      estimatedCostUsd: 40,
+      execution: genericDocumentExecution()
+    })
+    fx.store.transitionTask({ taskId: completed.id, toStatus: 'done', actor: 'user', reason: '历史完成' })
+    fx.store.createTask({
+      projectId: fx.projectId,
+      title: '待执行任务',
+      agentRole: 'coordinator',
+      estimatedCostUsd: 10,
+      execution: genericDocumentExecution()
+    })
+    const tool = createManagerActionTool({
+      store: fx.store,
+      projectId: fx.projectId,
+      policy: AUTO_REPRIORITIZE
+    })
+    const receipt = await tool.execute(envelope(fx, 'budget-not-double-counted', [{
+      type: 'add_task',
+      item: planItem({
+        key: 'budget-ok',
+        title: '可规划余额内任务',
+        estimatedCostUsd: 40
+      })
+    }]))
+    expect(receipt.status, receipt.reason).toBe('applied')
+  })
+
+  it('A2-R10 当日预算已接近耗尽时新增任务会被正确拒绝为待确认', async () => {
+    fx.store.db.prepare('UPDATE projects SET budget_daily_usd = 20, budget_monthly_usd = 1000 WHERE id = ?')
+      .run(fx.projectId)
+    fx.store.recordCost({
+      projectId: fx.projectId,
+      provider: 'test-provider',
+      model: 'test-model',
+      amountUsd: 15
+    })
+    const tool = createManagerActionTool({
+      store: fx.store,
+      projectId: fx.projectId,
+      policy: AUTO_REPRIORITIZE
+    })
+    const before = snapshot(fx)
+    const receipt = await tool.execute(envelope(fx, 'daily-budget-exhausted', [{
+      type: 'add_task',
+      item: planItem({
+        key: 'daily-over',
+        title: '超出当日剩余预算任务',
+        estimatedCostUsd: 6
+      })
+    }]))
+    expect(receipt.status).toBe('approval_required')
+    expect(receipt.reason).toContain('预算范围')
+    expect(snapshot(fx)).toEqual(before)
   })
 
   it('默认全关时仍拒绝自动补丁', async () => {

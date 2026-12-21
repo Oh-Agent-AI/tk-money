@@ -215,7 +215,8 @@ const PlanChangeSchema = z.discriminatedUnion('type', [
           taskKey: z.string().min(1),
           outputKey: z.string().min(1)
         }).strict()
-      )
+      ).optional(),
+      removePorts: z.array(z.string().min(1)).optional()
     })
     .strict(),
   z

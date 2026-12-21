@@ -31,8 +31,11 @@
 | 运行隔离 | 运行使用冻结快照读取精确资产版本；上游换版时运行中旧快照保留但禁止作为新组合签收 |
 | 换版时间点 | 计划/补丁确认时记录已可见 upstream approved 快照；上游签收时冻结未启动下游批准；领取前/握手/启动后/已签收分别验证 |
 | 集成产物 | 下游仍走原有 `generic_agent`/`video_assembly` 输出与人工验收；发布链继续要求签收后的确切版本 |
-| 灵活性边界 | Task Graph 只约束显式依赖/交接；普通任务可不声明 `artifactBindings`/Workflow 独立执行；`inputRefs` 保留参考语义，不形成等待依赖；不限制 Worker 内部规划或 Subagent；Manager 追加任务比较项目已授权能力与预算范围，避免对已授权能力重复确认 |
-| 专项测试 | `v15-05d-d5-a08-a10-artifact-handoff.test.ts`（16 项）、`db-migration-v44.test.ts`（2 项）、Manager 授权专项 10 项 |
+| 灵活性边界 | Task Graph 只约束显式依赖/交接；普通任务可不声明 `artifactBindings`/Workflow 独立执行；`inputRefs` 保留参考语义，不形成等待依赖；不限制 Worker 内部规划或 Subagent；Manager 追加任务只从真实 active 授权记录推导已授权能力（声明不算授权），并按账本已结算/预占与待办预估判断预算范围 |
+| 正式交接 | `artifactBindings` 要求同工单同基线与有效 WorkerScope 共享；复用现有 `WorkerArtifactShare` 有效性判据；运行期间撤销共享后后续读取拒绝；已撤销共享不会被补建流程自动恢复 |
+| 快照验收 | 有正式绑定的任务验收必须绑定当前候选运行（agent_run 或 workflow_start）的输入快照；缺失、错配或与当前版本不一致均阻止签收 |
+| 端口更新 | 普通任务与 Workflow 统一为增量 update_bindings：默认只改显式端口，未改端口保留绑定、依赖与 approved 快照；删除端口需显式 `removePorts` |
+| 专项测试 | `v15-05d-d5-a08-a10-artifact-handoff.test.ts`（22 项）、`db-migration-v44.test.ts`（2 项）、Manager 授权专项 14 项 |
 
 ### A2 验收用例对照
 
@@ -51,10 +54,10 @@
 | `tsc --noEmit -p tsconfig.node.json` | 通过 |
 | `tsc --noEmit -p tsconfig.web.json` | 通过 |
 | `electron-vite build` | 通过 |
-| `vitest run v15-05d-d5-a08-a10-artifact-handoff.test.ts` | 16/16 通过 |
+| `vitest run v15-05d-d5-a08-a10-artifact-handoff.test.ts` | 22/22 通过（含 A2-R01～R12 复审回归） |
 | `vitest run db-migration-v44.test.ts` | 2/2 通过 |
-| D5 + Manager + 执行器定向回归 | 全部通过（Manager 授权 10 项、D5 与执行器 100+ 项） |
-| 全量 `vitest run` | 2441 通过 / 4 跳过 / 2 失败（2 项均为已知基线失败） |
+| D5 + Manager + 执行器定向回归（18 文件） | 233/233 通过 |
+| 全量 `vitest run` | 2451 通过 / 4 跳过 / 2 失败（2 项均为已知基线失败） |
 
 ### 已知基线失败（与 A2 无关）
 

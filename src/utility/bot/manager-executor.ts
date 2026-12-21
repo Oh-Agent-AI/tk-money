@@ -57,6 +57,10 @@ import {
 } from './manager-actions'
 import { automaticRunAllowed, dependencySatisfied } from './task-selection'
 import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
+import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
+import { getCostAuthorization } from '../db/cost-authorization'
+import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
+import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_plan',
@@ -145,18 +149,41 @@ const WORKSPACE_CAPABILITY_IDS = [
   'generic_text_delivery'
 ] as const
 
-/** 项目里已经通过既有任务契约或浏览器研究授权使用过的能力；重复声明这些能力不算扩大范围。 */
-function projectAuthorizedCapabilityIds(store: AdeStore, projectId: string): Set<string> {
+/**
+ * 只从真实持久授权记录推导可自动复用的能力，不把任务声明当成授权：
+ * - 费用授权必须处于 active，只有名单内运行时及其已验证工作区适配器才算授权；
+ * - 浏览器工具必须同时有当前有效的项目级浏览器来源授权（过期/撤销不算）；
+ * - 撤销或待确认的费用授权下不自动复用任何能力。
+ */
+function projectAuthorizedCapabilityIds(
+  store: AdeStore,
+  projectId: string,
+  now: Date = new Date()
+): Set<string> {
   const authorized = new Set<string>()
-  for (const task of store.listTasks(projectId)) {
-    if (task.status === 'cancelled' || !task.execution) continue
-    if (task.execution.executorId) authorized.add(task.execution.executorId)
-    if (task.execution.runtimeMode === 'workspace' || task.execution.runtimeMode === 'native_session') {
-      for (const capability of WORKSPACE_CAPABILITY_IDS) authorized.add(capability)
+  const cost = getCostAuthorization(store, projectId)
+  if (cost.status !== 'active') return authorized
+  const allowedRuntimes = new Set(cost.allowedRuntimeIds)
+  for (const runtimeId of allowedRuntimes) authorized.add(runtimeId)
+  let workspaceAuthorized = false
+  for (const binding of store.listRuntimeBindings(projectId)) {
+    if (!allowedRuntimes.has(binding.runtimeId)) continue
+    if (isUsableAgentRuntime(binding.runtimeId)) authorized.add('generic_agent')
+    const capability = workspaceRuntimeCapability(
+      binding.runtimeId,
+      hostRuntimeAdapterCapabilityOptions(store, binding.runtimeId)
+    )
+    if (capability.supportsWorkspace && capability.nativeToolIsolation === 'allowlist') {
+      workspaceAuthorized = true
     }
-    if (task.execution.browserResearch) {
-      for (const tool of BROWSER_TOOL_NAMES) authorized.add(tool)
-    }
+  }
+  if (workspaceAuthorized) {
+    for (const capability of WORKSPACE_CAPABILITY_IDS) authorized.add(capability)
+  }
+  const activeBrowserAuthorizations = listActiveBrowserSourceAuthorizations(store, projectId, now)
+    .filter((authorization) => authorization.taskId === null && authorization.origins.length > 0)
+  if (activeBrowserAuthorizations.length > 0) {
+    for (const tool of BROWSER_TOOL_NAMES) authorized.add(tool)
   }
   return authorized
 }
@@ -170,9 +197,13 @@ function managerPlanPatchApprovalReason(
   if (!plan || plan.projectId !== projectId) return undefined
   const project = store.getProject(projectId)
   const authorizedCapabilities = projectAuthorizedCapabilityIds(store, projectId)
-  const monthlySpend = store.getMonthlySpend({ projectId })
-  const existingPlannedCost = store.listTasks(projectId)
-    .filter((task) => task.status !== 'cancelled')
+  const dailySpent = store.getDailySpend({ projectId }) +
+    store.pendingProductionUsd({ projectId }, 'day')
+  const monthlySpent = store.getMonthlySpend({ projectId }) +
+    store.pendingProductionUsd({ projectId }, 'month')
+  // 只统计尚未执行的 todo 任务预计费用；已完成/已执行任务的实际费用只来自费用账本，避免重复扣减。
+  const pendingPlannedCost = store.listTasks(projectId)
+    .filter((task) => task.status === 'todo')
     .reduce((sum, task) => sum + Math.max(0, task.estimatedCostUsd), 0)
   let addedCost = 0
 
@@ -210,14 +241,15 @@ function managerPlanPatchApprovalReason(
   }
 
   if (addedCost > 0 && project) {
-    const remainingMonthly = project.budgetMonthlyUsd - monthlySpend - existingPlannedCost
+    const remainingDaily = project.budgetDailyUsd - dailySpent - pendingPlannedCost
+    const remainingMonthly = project.budgetMonthlyUsd - monthlySpent - pendingPlannedCost
     const exceedsMonthly = project.budgetMonthlyUsd <= 0 || addedCost > remainingMonthly
-    const exceedsDaily = project.budgetDailyUsd > 0 && addedCost > project.budgetDailyUsd
+    const exceedsDaily = project.budgetDailyUsd > 0 && addedCost > remainingDaily
     if (exceedsMonthly || exceedsDaily) {
       reasons.push(
         `新增任务预估费用 $${addedCost.toFixed(2)} 超出项目已授权预算范围` +
-        `（日预算 $${project.budgetDailyUsd.toFixed(2)}，月预算 $${project.budgetMonthlyUsd.toFixed(2)}，` +
-        `本月已记花费 $${monthlySpend.toFixed(2)}，现有任务预估 $${existingPlannedCost.toFixed(2)}）`
+        `（日预算 $${project.budgetDailyUsd.toFixed(2)}，当月已结算/预占 $${monthlySpent.toFixed(2)}；` +
+        `月预算 $${project.budgetMonthlyUsd.toFixed(2)}，待执行任务预估 $${pendingPlannedCost.toFixed(2)}）`
       )
     }
   }

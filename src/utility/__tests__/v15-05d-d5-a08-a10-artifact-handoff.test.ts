@@ -20,7 +20,16 @@ import { getPlanConfirmation, savePlanConfirmation } from '../db/analytics'
 import { getArtifactInputSnapshotByOwner } from '../db/artifact-input-snapshots'
 import { savePlanTaskKeys } from '../db/manager-state'
 import { AdeStore } from '../db/store'
+import { ensureArtifactBindingShares } from '../executor/artifact-binding-resolution'
 import { loadArtifactInputs, preflightArtifactInputs } from '../executor/artifact-input'
+import {
+  confirmOrder,
+  createWorkOrderProposal,
+  linkTask,
+  submitWorkOrderProposal
+} from '../db/work-orders'
+import { createWorkerScope, listWorkerArtifactShares, revokeWorkerArtifactShare } from '../db/worker-collaboration'
+import type { WorkOrderProposalContent } from '../../shared/work-order-contracts'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import type { runStructuredCli } from '../runtime/cli-runner'
@@ -181,6 +190,18 @@ function completeMultiOutputTask(store: AdeStore, dir: string, task: Task, outpu
     })
   })
   store.updateAgentRun(run.id, { status: 'succeeded', artifactIds: assets.map((asset) => asset.id) })
+  const link = store.db
+    .prepare('SELECT order_id, baseline_version FROM work_order_task_links WHERE task_id = ?')
+    .get(task.id) as { order_id: string; baseline_version: number } | undefined
+  if (link) {
+    createWorkerScope(store, {
+      orderId: link.order_id,
+      taskId: task.id,
+      runId: run.id,
+      workerId: `worker-run-${task.id}-${run.id}`,
+      workspaceDir: join(dir, 'workers', `${task.id}-${run.id}`)
+    })
+  }
   store.updateTask({ taskId: task.id, targetArtifactId: assets[0]!.id, actor: 'test' })
   store.transitionTask({ taskId: task.id, toStatus: 'review', actor: 'user', reason: '提交待验收' })
   store.reviewTask({
@@ -195,6 +216,78 @@ function completeMultiOutputTask(store: AdeStore, dir: string, task: Task, outpu
 
 function tasksByTitle(store: AdeStore, projectId: string): Map<string, Task> {
   return new Map(store.listTasks(projectId).map((task) => [task.title, task]))
+}
+
+function orderContent(title: string): WorkOrderProposalContent {
+  return {
+    title,
+    ownerId: 'manager-1',
+    planId: null,
+    originalRef: { quote: '多输入正式产物交接。' },
+    intent: { summary: 'A2 交接验证', expectedOutcome: '下游读到精确版本输入' },
+    constraints: [],
+    criteria: [{
+      id: 'report',
+      statement: '输入输出可核验',
+      required: true,
+      method: '本地研究与写作',
+      scope: '本项目本工单',
+      source: '任务交付',
+      target: { kind: 'artifact', deliverable: 'report.md' },
+      window: null,
+      verifier: 'ceo'
+    }],
+    deadline: null,
+    timezone: null,
+    pendingAuthorizations: [],
+    notes: null
+  }
+}
+
+let orderSequence = 0
+
+function linkTasksToOrder(
+  store: AdeStore,
+  projectId: string,
+  dir: string,
+  tasks: readonly Task[],
+  orderId?: string
+): string {
+  let id = orderId
+  if (!id) {
+    const created = createWorkOrderProposal(store, {
+      projectId,
+      content: orderContent(`D5 A2 工单 ${++orderSequence}`)
+    })
+    const submitted = submitWorkOrderProposal(store, {
+      proposalId: created.proposal.id,
+      expectedRevision: created.order.revision
+    })
+    confirmOrder(store, {
+      proposalId: created.proposal.id,
+      expectedRevision: submitted.order.revision,
+      requestId: `d5-a2-order-${orderSequence}`
+    })
+    id = created.order.id
+  }
+  for (const task of tasks) {
+    linkTask(store, {
+      taskId: task.id,
+      orderId: id,
+      purpose: 'direct',
+      criterionIds: ['report']
+    })
+    // 只有需要产出/共享的源任务需要预建 WorkerScope；下游消费任务保留未领取状态，允许后续 PlanPatch。
+    if (!task.execution?.artifactBindings?.length) {
+      createWorkerScope(store, {
+        orderId: id,
+        taskId: task.id,
+        workerId: `worker-${task.id}`,
+        workspaceDir: join(dir, 'workers', task.id)
+      })
+    }
+  }
+  return id
 }
 
 function permutations<T>(items: readonly T[]): T[][] {
@@ -225,6 +318,7 @@ describe('D5 A2 · A08 三来源乱序汇合与端口顺序快照', () => {
         })
       ])
       const confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId })
+      linkTasksToOrder(store, projectId, dir, confirmed.createdTasks)
       const tasks = tasksByTitle(store, projectId)
       const integrate = tasks.get('integrate')!
       expect(integrate.execution?.artifactBindings?.map((binding) => binding.port)).toEqual([
@@ -370,6 +464,7 @@ describe('D5 A2 · A08 三来源乱序汇合与端口顺序快照', () => {
       const tasks = tasksByTitle(store, projectId)
       const story = tasks.get('story')!
       const report = tasks.get('report')!
+      linkTasksToOrder(store, projectId, dir, [story, report])
       expect(report.execution?.artifactBindings?.[0]).toMatchObject({
         port: 'source',
         upstreamTaskId: story.id,
@@ -600,6 +695,7 @@ describe('D5 A2 · A09 同上游多端口与异常交接', () => {
     const tasks = tasksByTitle(store, projectId)
     const source = tasks.get('source')!
     const join = tasks.get('join')!
+    linkTasksToOrder(store, projectId, dir, [source, join])
     const assets = completeMultiOutputTask(store, dir, source, ['first', 'second'])
     const assetByKey = { first: assets[0]!, second: assets[1]! }
 
@@ -645,6 +741,7 @@ describe('D5 A2 · A09 同上游多端口与异常交接', () => {
     const tasks = tasksByTitle(store, projectId)
     const source = tasks.get('source')!
     const join = tasks.get('join')!
+    linkTasksToOrder(store, projectId, dir, [source, join])
     const asset = completeSimpleTask(store, dir, source, 'delivery')
     store.db
       .prepare('UPDATE assets SET metadata_json = ? WHERE id = ?')
@@ -668,6 +765,7 @@ describe('D5 A2 · A09 同上游多端口与异常交接', () => {
     const tasks = tasksByTitle(store, projectId)
     const source = tasks.get('source')!
     const join = tasks.get('join')!
+    linkTasksToOrder(store, projectId, dir, [source, join])
     const asset = createDocumentAsset(store, dir, source, 'delivery')
     store.updateTask({ taskId: source.id, targetArtifactId: asset.id, actor: 'user' })
     store.updateTaskStatus(source.id, 'done')
@@ -689,6 +787,7 @@ describe('D5 A2 · A09 同上游多端口与异常交接', () => {
     const tasks = tasksByTitle(store, projectId)
     const source = tasks.get('source')!
     const join = tasks.get('join')!
+    linkTasksToOrder(store, projectId, dir, [source, join])
     const asset = completeSimpleTask(store, dir, source, 'delivery')
     store.db.prepare("UPDATE assets SET verification_status = 'unplayable' WHERE id = ?").run(asset.id)
     const decision = evaluateDependency(store, store.getTask(join.id)!)
@@ -711,84 +810,360 @@ describe('D5 A2 · A09 同上游多端口与异常交接', () => {
   })
 })
 
-describe('D5 A2 · A10 上游换版时间点', () => {
-  function setupPlanWithDoneUpstream(): {
-    store: AdeStore
-    projectId: string
-    dir: string
-    planId: string
-    upstream: Task
-    v1Asset: Asset
-  } {
+describe('D5 A2 · A2-03 输入端口增量更新', () => {
+  function setupPartialPatchPlan() {
     const { store, projectId, dir } = setup()
-    const upstream = store.createTask({
-      projectId,
-      title: 'upstream',
-      taskType: 'general',
-      agentRole: 'coordinator',
-      execution: genericDocumentExecution()
-    })
-    const v1Asset = completeSimpleTask(store, dir, upstream, 'delivery')
-    const planId = 'd5-a2-versioning'
-    savePlanConfirmation(store, planId, projectId, [upstream.id])
-    savePlanTaskKeys(store, planId, [{ taskKey: 'upstream', taskId: upstream.id }])
-    return { store, projectId, dir, planId, upstream, v1Asset }
-  }
-
-  function addDownstream(fx: ReturnType<typeof setupPlanWithDoneUpstream>, key = 'join'): Task {
-    const item: ManagerPlanItem = {
-      key,
-      title: key,
-      deliverable: '交付物',
-      description: '消费上游输出',
-      taskType: 'general' as TaskType,
-      agentRole: 'coordinator',
-      accountTrackId: null,
-      accountName: null,
-      accountStage: null,
-      skuId: null,
-      skuCode: null,
-      skills: [],
-      estimatedCostUsd: 0,
-      requiresHumanConfirm: false,
-      humanConfirmNote: null,
-      dependsOnKey: null,
-      executorSupported: true,
-      execution: genericDocumentExecution(),
-      artifactBindings: {
-        deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' }
-      }
+    const preview = buildPreview(store, projectId, [
+      planItem('A'),
+      planItem('B'),
+      planItem('C'),
+      planItem('B2'),
+      planItem('C2'),
+      planItem('D', {
+        artifactBindings: {
+          story: { from: 'task', taskKey: 'A', outputKey: 'delivery' },
+          cover: { from: 'task', taskKey: 'B', outputKey: 'delivery' },
+          website: { from: 'task', taskKey: 'C', outputKey: 'delivery' }
+        }
+      })
+    ])
+    confirmPlan(store, { previewToken: preview.previewToken, projectId })
+    const tasks = tasksByTitle(store, projectId)
+    linkTasksToOrder(store, projectId, dir, [...tasks.values()])
+    for (const key of ['A', 'B', 'C', 'B2', 'C2']) {
+      completeSimpleTask(store, dir, tasks.get(key)!, 'delivery')
     }
-    const version = getPlanConfirmation(fx.store, fx.planId)?.version ?? 1
-    applyPlanPatch(fx.store, fx.projectId, {
-      planId: fx.planId,
-      expectedVersion: version,
-      reason: '新增消费卡',
-      changes: [{ type: 'add_task', item }]
-    })
-    return tasksByTitle(fx.store, fx.projectId).get(key)!
+    return { store, projectId, dir, planId: preview.previewToken, tasks, D: tasks.get('D')! }
   }
 
-  function bumpUpstreamVersion(fx: ReturnType<typeof setupPlanWithDoneUpstream>, versionNo: number): Asset {
+  it('A2-R06/R07 只修改一个端口时其他端口、依赖与旧批准完整保留；其他端口已换版不会被自动批准', () => {
+    const fx = setupPartialPatchPlan()
+    const initial = fx.store.getTask(fx.D.id)!
+    expect(initial.execution?.artifactBindings?.map((binding) => binding.port)).toEqual(['story', 'cover', 'website'])
+    const storyApprovedBefore = initial.execution?.artifactBindings?.find((binding) => binding.port === 'story')
+    expect(storyApprovedBefore?.approvedArtifactId).toBeTruthy()
+
+    // 另一个未修改端口的上游已经换版：本次只改 cover，不能顺带批准 story 的新版本。
     const run = fx.store.createAgentRun({
-      taskId: fx.upstream.id,
+      taskId: fx.tasks.get('A')!.id,
       projectId: fx.projectId,
-      agentRole: fx.upstream.agentRole,
+      agentRole: 'coordinator',
       runtimeId: 'cli_codex',
       triggeredBy: 'user',
       status: 'running'
     })
-    const asset = createDocumentAsset(fx.store, fx.dir, fx.upstream, 'delivery', {
-      versionNo,
+    const aV2 = createDocumentAsset(fx.store, fx.dir, fx.tasks.get('A')!, 'delivery', {
+      versionNo: 2,
       runId: run.id,
-      name: `v${versionNo}`,
-      content: `内容 v${versionNo}`
+      name: 'a-v2',
+      content: 'A v2'
     })
-    fx.store.updateAgentRun(run.id, { status: 'succeeded', artifactIds: [asset.id] })
-    fx.store.updateTask({ taskId: fx.upstream.id, targetArtifactId: asset.id, actor: 'user' })
-    return asset
-  }
+    fx.store.updateAgentRun(run.id, { status: 'succeeded', artifactIds: [aV2.id] })
+    fx.store.updateTask({ taskId: fx.tasks.get('A')!.id, targetArtifactId: aV2.id, actor: 'user' })
 
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: getPlanConfirmation(fx.store, fx.planId)!.version,
+      reason: '只替换封面来源',
+      changes: [{
+        type: 'update_bindings',
+        taskKey: 'D',
+        artifactBindings: { cover: { from: 'task', taskKey: 'B2', outputKey: 'delivery' } }
+      }]
+    })
+    const updated = fx.store.getTask(fx.D.id)!
+    expect(updated.execution?.artifactBindings?.map((binding) => binding.port)).toEqual(['story', 'cover', 'website'])
+    const byPort = new Map(updated.execution!.artifactBindings!.map((binding) => [binding.port, binding]))
+    expect(byPort.get('cover')?.upstreamTaskId).toBe(fx.tasks.get('B2')!.id)
+    expect(byPort.get('website')?.upstreamTaskId).toBe(fx.tasks.get('C')!.id)
+    expect(byPort.get('story')?.upstreamTaskId).toBe(fx.tasks.get('A')!.id)
+    expect(byPort.get('story')?.approvedArtifactId).toBe(storyApprovedBefore?.approvedArtifactId)
+    const depIds = fx.store.listTaskDependencies(fx.D.id)
+      .filter((dep) => (dep.sourceMask & 2) !== 0)
+      .map((dep) => dep.upstreamTaskId)
+    expect(depIds).toEqual(expect.arrayContaining([
+      fx.tasks.get('A')!.id,
+      fx.tasks.get('B2')!.id,
+      fx.tasks.get('C')!.id
+    ]))
+    expect(depIds).not.toContain(fx.tasks.get('B')!.id)
+    const decision = evaluateDependency(fx.store, updated)
+    expect(decision.satisfied).toBe(false)
+    expect(decision.detail).toContain('已换版')
+  })
+
+  it('A2-R08 同一补丁连续多次 update_bindings 修改不同端口时全部生效，删除端口需显式声明', () => {
+    const fx = setupPartialPatchPlan()
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: getPlanConfirmation(fx.store, fx.planId)!.version,
+      reason: '同一补丁更新两个端口',
+      changes: [
+        {
+          type: 'update_bindings',
+          taskKey: 'D',
+          artifactBindings: { cover: { from: 'task', taskKey: 'B2', outputKey: 'delivery' } }
+        },
+        {
+          type: 'update_bindings',
+          taskKey: 'D',
+          artifactBindings: { website: { from: 'task', taskKey: 'C2', outputKey: 'delivery' } }
+        }
+      ]
+    })
+    const updated = fx.store.getTask(fx.D.id)!
+    const byPort = new Map(updated.execution!.artifactBindings!.map((binding) => [binding.port, binding]))
+    expect(byPort.get('cover')?.upstreamTaskId).toBe(fx.tasks.get('B2')!.id)
+    expect(byPort.get('website')?.upstreamTaskId).toBe(fx.tasks.get('C2')!.id)
+    expect(byPort.get('story')?.upstreamTaskId).toBe(fx.tasks.get('A')!.id)
+
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: getPlanConfirmation(fx.store, fx.planId)!.version,
+      reason: '显式删除封面端口',
+      changes: [{ type: 'update_bindings', taskKey: 'D', removePorts: ['cover'] }]
+    })
+    const afterRemove = fx.store.getTask(fx.D.id)!
+    expect(afterRemove.execution?.artifactBindings?.map((binding) => binding.port)).toEqual(['story', 'website'])
+    expect(fx.store.listTaskDependencies(fx.D.id)
+      .filter((dep) => (dep.sourceMask & 2) !== 0)
+      .map((dep) => dep.upstreamTaskId)).not.toContain(fx.tasks.get('B2')!.id)
+  })
+})
+
+function setupPlanWithDoneUpstream(): {
+  store: AdeStore
+  projectId: string
+  dir: string
+  planId: string
+  orderId: string
+  upstream: Task
+  v1Asset: Asset
+} {
+  const { store, projectId, dir } = setup()
+  const upstream = store.createTask({
+    projectId,
+    title: 'upstream',
+    taskType: 'general',
+    agentRole: 'coordinator',
+    execution: genericDocumentExecution()
+  })
+  const orderId = linkTasksToOrder(store, projectId, dir, [upstream])
+  const v1Asset = completeSimpleTask(store, dir, upstream, 'delivery')
+  const planId = 'd5-a2-versioning'
+  savePlanConfirmation(store, planId, projectId, [upstream.id])
+  savePlanTaskKeys(store, planId, [{ taskKey: 'upstream', taskId: upstream.id }])
+  return { store, projectId, dir, planId, orderId, upstream, v1Asset }
+}
+
+function addDownstream(fx: ReturnType<typeof setupPlanWithDoneUpstream>, key = 'join'): Task {
+  const item: ManagerPlanItem = {
+    key,
+    title: key,
+    deliverable: '交付物',
+    description: '消费上游输出',
+    taskType: 'general' as TaskType,
+    agentRole: 'coordinator',
+    accountTrackId: null,
+    accountName: null,
+    accountStage: null,
+    skuId: null,
+    skuCode: null,
+    skills: [],
+    estimatedCostUsd: 0,
+    requiresHumanConfirm: false,
+    humanConfirmNote: null,
+    dependsOnKey: null,
+    executorSupported: true,
+    execution: genericDocumentExecution(),
+    artifactBindings: {
+      deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' }
+    }
+  }
+  const version = getPlanConfirmation(fx.store, fx.planId)?.version ?? 1
+  applyPlanPatch(fx.store, fx.projectId, {
+    planId: fx.planId,
+    expectedVersion: version,
+    reason: '新增消费卡',
+    changes: [{ type: 'add_task', item }]
+  })
+  const created = tasksByTitle(fx.store, fx.projectId).get(key)!
+  linkTasksToOrder(fx.store, fx.projectId, fx.dir, [created], fx.orderId)
+  ensureArtifactBindingShares(fx.store, created.id)
+  return created
+}
+
+function bumpUpstreamVersion(fx: ReturnType<typeof setupPlanWithDoneUpstream>, versionNo: number): Asset {
+  const run = fx.store.createAgentRun({
+    taskId: fx.upstream.id,
+    projectId: fx.projectId,
+    agentRole: fx.upstream.agentRole,
+    runtimeId: 'cli_codex',
+    triggeredBy: 'user',
+    status: 'running'
+  })
+  const asset = createDocumentAsset(fx.store, fx.dir, fx.upstream, 'delivery', {
+    versionNo,
+    runId: run.id,
+    name: `v${versionNo}`,
+    content: `内容 v${versionNo}`
+  })
+  fx.store.updateAgentRun(run.id, { status: 'succeeded', artifactIds: [asset.id] })
+  fx.store.updateTask({ taskId: fx.upstream.id, targetArtifactId: asset.id, actor: 'user' })
+  return asset
+}
+
+
+describe('D5 A2 · A2-02 / A2-05 快照与共享撤权', () => {
+  it('A2-R04 有正式绑定但当前候选运行快照缺失时阻止签收', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    const version = getPlanConfirmation(fx.store, fx.planId)!.version
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: version,
+      reason: '确认 v1',
+      changes: [{
+        type: 'update_bindings',
+        taskKey: 'join',
+        artifactBindings: { deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' } }
+      }]
+    })
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => textRunner('绑定任务交付')(req)
+    })
+    expect(executed.run.status).toBe('succeeded')
+    fx.store.db.prepare('DELETE FROM artifact_input_snapshots WHERE owner_kind = ? AND owner_id = ?')
+      .run('agent_run', executed.run.id)
+    expect(() => fx.store.reviewTask({
+      taskId: join.id,
+      decision: 'approve',
+      actor: 'user',
+      feedback: '缺少快照'
+    })).toThrow(/INPUT_SNAPSHOT_MISSING|快照/)
+    expect(fx.store.getTask(join.id)?.status).toBe('review')
+  })
+
+  it('A2-R05 快照属于其他运行时不能替代当前候选运行快照', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    const version = getPlanConfirmation(fx.store, fx.planId)!.version
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: version,
+      reason: '确认 v1',
+      changes: [{
+        type: 'update_bindings',
+        taskKey: 'join',
+        artifactBindings: { deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' } }
+      }]
+    })
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => textRunner('绑定任务交付')(req)
+    })
+    fx.store.db.prepare('UPDATE artifact_input_snapshots SET owner_id = ? WHERE owner_kind = ? AND owner_id = ?')
+      .run('run-other', 'agent_run', executed.run.id)
+    expect(() => fx.store.reviewTask({
+      taskId: join.id,
+      decision: 'approve',
+      actor: 'user',
+      feedback: '快照错配'
+    })).toThrow(/INPUT_SNAPSHOT_MISSING|快照/)
+    expect(fx.store.getTask(join.id)?.status).toBe('review')
+  })
+
+  it('A2-R11 共享记录仍为 active 但版本依据已失效时阻止交接', () => {
+    const fx = setupPartialPatchPlanForShare()
+    const target = fx.target
+    const execution = target.execution!
+    const cleared = {
+      ...execution,
+      artifactBindings: execution.artifactBindings!.map((binding) => ({
+        port: binding.port,
+        upstreamTaskId: binding.upstreamTaskId,
+        outputKey: binding.outputKey,
+        expectedKind: binding.expectedKind
+      }))
+    }
+    fx.store.db.prepare('UPDATE tasks SET execution_json = ? WHERE id = ?')
+      .run(JSON.stringify(cleared), target.id)
+    const asset = fx.store.getAsset(fx.sourceAssetId)!
+    fx.store.db.prepare('UPDATE assets SET sha256 = ? WHERE id = ?').run('b'.repeat(64), asset.id)
+    const decision = evaluateDependency(fx.store, fx.store.getTask(target.id)!)
+    expect(decision.satisfied).toBe(false)
+    expect(decision.blockedReason).toBe('输入共享授权不足')
+    expect(decision.detail).toContain('共享')
+  })
+
+  it('A2-R12 运行期间撤销共享授权后，后续读取被拒绝', async () => {
+    const fx = setupPlanWithDoneUpstream()
+    const join = addDownstream(fx)
+    const version = getPlanConfirmation(fx.store, fx.planId)!.version
+    applyPlanPatch(fx.store, fx.projectId, {
+      planId: fx.planId,
+      expectedVersion: version,
+      reason: '确认 v1',
+      changes: [{
+        type: 'update_bindings',
+        taskKey: 'join',
+        artifactBindings: { deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' } }
+      }]
+    })
+    const share = listWorkerArtifactShares(fx.store, { targetTaskId: join.id, artifactId: fx.v1Asset.id })
+      .find((entry) => entry.state === 'active')
+    expect(share).toBeTruthy()
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => {
+        revokeWorkerArtifactShare(fx.store, {
+          shareId: share!.id,
+          actor: 'ceo',
+          reason: '运行期间撤销共享'
+        })
+        return textRunner('共享已撤销后的读取')(req)
+      }
+    })
+    expect(executed.run.status).toBe('failed')
+    expect(executed.run.errorMessage).toContain('INPUT_SHARE_DENIED')
+    expect(fx.store.getTask(join.id)?.status).not.toBe('review')
+  })
+})
+
+function setupPartialPatchPlanForShare(): {
+  store: AdeStore
+  projectId: string
+  planId: string
+  target: Task
+  sourceAssetId: string
+} {
+  const { store, projectId, dir } = setup()
+  const preview = buildPreview(store, projectId, [
+    planItem('source'),
+    planItem('target', {
+      artifactBindings: { p: { from: 'task', taskKey: 'source', outputKey: 'delivery' } }
+    })
+  ])
+  confirmPlan(store, { previewToken: preview.previewToken, projectId })
+  const tasks = tasksByTitle(store, projectId)
+  const source = tasks.get('source')!
+  const target = tasks.get('target')!
+  linkTasksToOrder(store, projectId, dir, [source, target])
+  const asset = completeSimpleTask(store, dir, source, 'delivery')
+  return { store, projectId, planId: preview.previewToken, target, sourceAssetId: asset.id }
+}
+
+describe('D5 A2 · A10 上游换版时间点', () => {
   it('初始计划的上游先签收 v1，未领取前再换版：旧输入批准失效并阻塞', () => {
     const { store, projectId, dir } = setup()
     const preview = buildPreview(store, projectId, [
@@ -801,6 +1176,7 @@ describe('D5 A2 · A10 上游换版时间点', () => {
     const tasks = tasksByTitle(store, projectId)
     const story = tasks.get('story')!
     const join = tasks.get('join')!
+    linkTasksToOrder(store, projectId, dir, [story, join])
     expect(join.execution?.artifactBindings?.[0]?.approvedArtifactId).toBeUndefined()
     const v1 = completeSimpleTask(store, dir, story, 'delivery')
     expect(store.getTask(join.id)?.execution?.artifactBindings?.[0]).toMatchObject({
@@ -985,7 +1361,7 @@ describe('D5 A2 · A10 上游换版时间点', () => {
     expect(fx.store.getTask(join.id)?.status).toBe('review')
   })
 
-  it('已签收后上游换版：保留历史签收且无自动重跑，新修订可引用新版本', () => {
+  it('已签收后上游换版：保留历史签收且无自动重跑，新修订可引用新版本', async () => {
     const fx = setupPlanWithDoneUpstream()
     const join = addDownstream(fx)
     const acceptedVersion = getPlanConfirmation(fx.store, fx.planId)!.version
@@ -999,12 +1375,25 @@ describe('D5 A2 · A10 上游换版时间点', () => {
         artifactBindings: { deliverablePort: { from: 'task', taskKey: 'upstream', outputKey: 'delivery' } }
       }]
     })
-    // 直接模拟旧版签收完成（保留历史）
-    fx.store.transitionTask({ taskId: join.id, toStatus: 'done', actor: 'user', reason: '旧组合签收' })
+    const executed = await runTaskExecutor({
+      store: fx.store,
+      guardrails: new GuardrailEngine(fx.store, getToolSpec),
+      dataDir: fx.dir,
+      taskId: join.id,
+      cliRunnerOverride: async (req) => textRunner('基于 v1 的组合交付')(req)
+    })
+    expect(executed.run.status).toBe('succeeded')
+    fx.store.reviewTask({
+      taskId: join.id,
+      decision: 'approve',
+      actor: 'user',
+      feedback: 'v1 组合签收'
+    })
     expect(fx.store.getTask(join.id)?.status).toBe('done')
+    const runsBefore = fx.store.listAgentRuns(join.id).length
     const v2 = bumpUpstreamVersion(fx, 2)
     expect(fx.store.getTask(join.id)?.status).toBe('done')
-    expect(fx.store.listAgentRuns(join.id)).toHaveLength(0)
+    expect(fx.store.listAgentRuns(join.id)).toHaveLength(runsBefore)
     const revision = addDownstream(fx, 'join-revision')
     expect(revision.status).toBe('todo')
     expect(revision.execution?.artifactBindings?.[0]).toMatchObject({

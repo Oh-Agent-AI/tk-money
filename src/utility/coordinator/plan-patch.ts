@@ -16,9 +16,11 @@ import type {
 import { stampPreviewItem } from '../../shared/execution'
 import { normalizeDependencyKeys, workflowInputDependencyKeys } from '../../shared/dependency-keys'
 import {
+  isValidArtifactPort,
   normalizePlanArtifactBindings,
   planArtifactBindingTaskKeys,
   workflowTaskPlanBindings,
+  type PlanArtifactBinding,
   type PlanArtifactBindings
 } from '../../shared/artifact-bindings'
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
@@ -207,6 +209,7 @@ function normalizedWorkflowDependencyKeys(
 }
 
 function updatedArtifactBindings(taskKey: string, input: unknown): PlanArtifactBindings {
+  if (input === undefined) return {}
   const parsed = normalizePlanArtifactBindings(input)
   if (parsed.issues.length > 0 || !parsed.value) {
     throw new PlanValidationError(
@@ -216,6 +219,25 @@ function updatedArtifactBindings(taskKey: string, input: unknown): PlanArtifactB
     )
   }
   return parsed.value
+}
+
+function normalizedRemovePorts(taskKey: string, input: unknown): string[] {
+  if (input === undefined) return []
+  if (!Array.isArray(input)) {
+    throw new PlanValidationError(`任务「${taskKey}」的 removePorts 必须是数组`, taskKey, 'removePorts')
+  }
+  const result: string[] = []
+  for (const raw of input) {
+    if (typeof raw !== 'string' || raw !== raw.trim() || !isValidArtifactPort(raw)) {
+      throw new PlanValidationError(
+        `任务「${taskKey}」的 removePorts 含非法端口名：${String(raw)}`,
+        taskKey,
+        'removePorts'
+      )
+    }
+    if (!result.includes(raw)) result.push(raw)
+  }
+  return result
 }
 
 function updatedDependencyKeys(taskKey: string, input: unknown): string[] {
@@ -402,8 +424,18 @@ export function applyPlanPatch(
               reject('PLAN_PATCH_TASK_INVALID', `任务「${task.title}」缺少执行契约，不能更新输入端口绑定`)
             }
             const normalized = updatedArtifactBindings(change.taskKey, change.artifactBindings)
+            const removePorts = normalizedRemovePorts(change.taskKey, change.removePorts)
+            if (Object.keys(normalized).length === 0 && removePorts.length === 0) {
+              reject('PLAN_PATCH_CHANGE_INVALID', `任务「${task.title}」的 update_bindings 没有指定要修改或删除的端口`)
+            }
+            const changedPorts = new Set(changedBindingPorts.get(task.id) ?? [])
             if (task.execution.workflow) {
-              const nextBindings = { ...task.execution.workflow.bindings }
+              if (removePorts.length > 0) {
+                reject('PLAN_PATCH_TASK_INVALID', `工作流任务「${task.title}」的 Kit 输入端口不能删除，只能重新绑定`)
+              }
+              const nextBindings = {
+                ...(workflowBindingOverrides.get(task.id) ?? task.execution.workflow.bindings)
+              }
               for (const [port, binding] of Object.entries(normalized)) {
                 const current = nextBindings[port]
                 if (!current || current.from !== 'task') {
@@ -413,13 +445,37 @@ export function applyPlanPatch(
                   )
                 }
                 nextBindings[port] = { from: 'task', taskKey: binding.taskKey, outputKey: binding.outputKey }
+                changedPorts.add(port)
               }
               workflowBindingOverrides.set(task.id, nextBindings)
-              changedBindingPorts.set(task.id, new Set(Object.keys(normalized)))
             } else {
-              bindingOverrides.set(task.id, normalized)
-              changedBindingPorts.set(task.id, new Set(Object.keys(normalized)))
+              const base: Record<string, PlanArtifactBinding> = {
+                ...(bindingOverrides.get(task.id) ?? (() => {
+                  const current: Record<string, PlanArtifactBinding> = {}
+                  for (const binding of task.execution?.artifactBindings ?? []) {
+                    current[binding.port] = {
+                      from: 'task',
+                      taskKey: keyByTaskId.get(binding.upstreamTaskId) ?? binding.upstreamTaskId,
+                      outputKey: binding.outputKey
+                    }
+                  }
+                  return current
+                })())
+              }
+              for (const [port, binding] of Object.entries(normalized)) {
+                base[port] = binding
+                changedPorts.add(port)
+              }
+              for (const port of removePorts) {
+                if (!base[port]) {
+                  reject('PLAN_PATCH_TASK_INVALID', `任务「${task.title}」没有可删除的输入端口「${port}」`)
+                }
+                delete base[port]
+                changedPorts.add(port)
+              }
+              bindingOverrides.set(task.id, base)
             }
+            changedBindingPorts.set(task.id, changedPorts)
             changedTaskIds.push(task.id)
             break
           }
@@ -624,7 +680,30 @@ export function applyPlanPatch(
         if (!task?.execution) reject('PLAN_PATCH_TASK_INVALID', `任务 ${taskId} 缺少执行契约，不能更新输入端口绑定`)
         const resolved = resolvePlanArtifactBindingsForConfirmation(store, projectId, bindings, finalTaskIds)
         if (!resolved.ok) throw new PlanPatchError(resolved.code, resolved.reason)
-        const nextExecution = { ...task.execution!, artifactBindings: resolved.bindings }
+        const changedPorts = changedBindingPorts.get(taskId) ?? new Set(Object.keys(bindings))
+        const oldByPort = new Map((task.execution.artifactBindings ?? []).map((binding) => [binding.port, binding]))
+        const preservedBindings = resolved.bindings.map((binding) => {
+          if (changedPorts.has(binding.port)) return binding
+          const old = oldByPort.get(binding.port)
+          if (!old || !old.approvedArtifactId ||
+              old.upstreamTaskId !== binding.upstreamTaskId || old.outputKey !== binding.outputKey) {
+            return binding
+          }
+          return {
+            ...binding,
+            approvedArtifactId: old.approvedArtifactId,
+            ...(old.approvedVersion !== undefined ? { approvedVersion: old.approvedVersion } : {}),
+            ...(old.approvedSha256 ? { approvedSha256: old.approvedSha256 } : {})
+          }
+        })
+        let nextExecution: NonNullable<typeof task.execution>
+        if (preservedBindings.length > 0) {
+          nextExecution = { ...task.execution, artifactBindings: preservedBindings }
+        } else {
+          const { artifactBindings: _removed, ...rest } = task.execution
+          void _removed
+          nextExecution = rest
+        }
         store.db
           .prepare('UPDATE tasks SET execution_json = ?, updated_at = ? WHERE id = ?')
           .run(JSON.stringify(nextExecution), nowIso(), taskId)
