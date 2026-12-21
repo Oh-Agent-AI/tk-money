@@ -41,6 +41,21 @@ function recoveryAttemptCount(envelope: ManagerActionEnvelope): number {
   return envelope.action.kind === 'resolve_blocker' ? 1 : 0
 }
 
+function toManagerActionAppliedRecord(row: SqlRow): ManagerActionAppliedRecord {
+  return {
+    projectId: String(row.project_id),
+    actionId: String(row.action_id),
+    actionKind: String(row.action_kind),
+    targetRef: String(row.target_ref),
+    envelope: JSON.parse(String(row.envelope_json)) as ManagerActionEnvelope,
+    receipt: JSON.parse(String(row.receipt_json)) as ManagerActionReceipt,
+    recoveryAttempts: Number(row.recovery_attempts),
+    addedTasks: Number(row.added_tasks),
+    turnId: row.turn_id == null ? null : String(row.turn_id),
+    createdAt: String(row.created_at)
+  }
+}
+
 /** 某项目已经成功应用过的管理动作（幂等/依赖判断的唯一真源）。 */
 export function isManagerActionRecorded(
   store: AdeStore,
@@ -51,6 +66,18 @@ export function isManagerActionRecorded(
     .prepare('SELECT 1 AS ok FROM manager_action_ledger WHERE project_id = ? AND action_id = ?')
     .get(projectId, actionId) as SqlRow | undefined
   return Boolean(row)
+}
+
+/** 读取当前项目与 actionId 对应的首次已应用动作及原回执。 */
+export function findManagerActionRecord(
+  store: AdeStore,
+  projectId: string,
+  actionId: string
+): ManagerActionAppliedRecord | null {
+  const row = store.db
+    .prepare('SELECT * FROM manager_action_ledger WHERE project_id = ? AND action_id = ?')
+    .get(projectId, actionId) as SqlRow | undefined
+  return row ? toManagerActionAppliedRecord(row) : null
 }
 
 /** 跨回合累计的自动恢复次数 / 新增任务数（用于 ManagerPolicy 上限）。 */
@@ -77,18 +104,7 @@ export function listManagerActionLedger(
       'SELECT * FROM manager_action_ledger WHERE project_id = ? ORDER BY created_at ASC, rowid ASC'
     )
     .all(projectId) as SqlRow[]
-  return rows.map((row) => ({
-    projectId: String(row.project_id),
-    actionId: String(row.action_id),
-    actionKind: String(row.action_kind),
-    targetRef: String(row.target_ref),
-    envelope: JSON.parse(String(row.envelope_json)) as ManagerActionEnvelope,
-    receipt: JSON.parse(String(row.receipt_json)) as ManagerActionReceipt,
-    recoveryAttempts: Number(row.recovery_attempts),
-    addedTasks: Number(row.added_tasks),
-    turnId: row.turn_id == null ? null : String(row.turn_id),
-    createdAt: String(row.created_at)
-  }))
+  return rows.map(toManagerActionAppliedRecord)
 }
 
 /** 某几个回合已经应用的动作：事件重试前先核对这些回执，只继续未完成的部分。 */
@@ -107,18 +123,7 @@ export function listManagerActionsByTurns(
         ORDER BY created_at ASC, rowid ASC`
     )
     .all(projectId, ...wanted) as SqlRow[]
-  return rows.map((row) => ({
-    projectId: String(row.project_id),
-    actionId: String(row.action_id),
-    actionKind: String(row.action_kind),
-    targetRef: String(row.target_ref),
-    envelope: JSON.parse(String(row.envelope_json)) as ManagerActionEnvelope,
-    receipt: JSON.parse(String(row.receipt_json)) as ManagerActionReceipt,
-    recoveryAttempts: Number(row.recovery_attempts),
-    addedTasks: Number(row.added_tasks),
-    turnId: row.turn_id == null ? null : String(row.turn_id),
-    createdAt: String(row.created_at)
-  }))
+  return rows.map(toManagerActionAppliedRecord)
 }
 
 /**

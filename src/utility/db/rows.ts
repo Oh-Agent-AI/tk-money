@@ -43,6 +43,7 @@ import type { GoalRef } from '../../shared/manager-contracts'
 import { readBusinessProfile } from '../business/profile'
 import { readStoredExecution } from '../../shared/execution'
 import { parseJsonArray, type SqlRow } from './store-shared'
+import type { TaskDependencyRecord } from './task-dependencies'
 
 // ==================== Manager 任务契约字段（SPEC V1.1 §7.3） ====================
 
@@ -278,6 +279,16 @@ export function rowToTask(row: SqlRow): Task {
     completedAt: row.completed_at == null ? null : String(row.completed_at),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at)
+  }
+}
+
+export function rowToTaskDependency(row: SqlRow): TaskDependencyRecord {
+  return {
+    projectId: String(row.project_id),
+    taskId: String(row.task_id),
+    upstreamTaskId: String(row.upstream_task_id),
+    ordinal: Number(row.ordinal),
+    sourceMask: Number(row.source_mask)
   }
 }
 

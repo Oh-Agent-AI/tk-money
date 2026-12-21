@@ -13,7 +13,8 @@ import {
   parseManagerTurn,
   validateManagerActionForHost,
   type ManagerActionExecutor,
-  type ManagerActionHost
+  type ManagerActionHost,
+  type ManagerActionRecorded
 } from '../bot/manager-actions'
 import type { ManagerAuthorizationDecision } from '../bot/manager-policy'
 import { genericDocumentExecution } from '../../shared/execution'
@@ -48,6 +49,12 @@ interface HarnessOptions {
 
 function createHarness(options: HarnessOptions = {}) {
   const recorded = new Set<string>(options.recorded ?? [])
+  const records = new Map<string, ManagerActionRecorded>(
+    [...recorded].map((actionId) => [actionId, {
+      envelope: { ...dispatchProposal(actionId), projectId: HOST_PROJECT },
+      receipt: { actionId, status: 'applied' as const, reason: '首次保存的回执' }
+    }])
+  )
   const dependenciesDone = new Set<string>(options.dependenciesDone ?? [])
   const executed: ManagerActionEnvelope[] = []
   const recordedActions: string[] = []
@@ -68,12 +75,15 @@ function createHarness(options: HarnessOptions = {}) {
       options.targetProject === undefined ? HOST_PROJECT : options.targetProject,
     resolveCurrentVersion: () =>
       options.currentVersion === undefined ? 1 : options.currentVersion,
-    isActionRecorded: (actionId) => recorded.has(actionId),
-    isDependencySatisfied: (actionId) => dependenciesDone.has(actionId),
+    findActionRecord: (actionId) => records.get(actionId) ?? null,
+    ...(options.dependenciesDone !== undefined
+      ? { isDependencySatisfied: (actionId: string) => dependenciesDone.has(actionId) }
+      : {}),
     ...(executor ? { executor } : {}),
-    recordAction: (actionId) => {
+    recordAction: (actionId, envelope, receipt) => {
       recordedActions.push(actionId)
       recorded.add(actionId)
+      records.set(actionId, { envelope, receipt })
     }
   }
 
@@ -240,25 +250,37 @@ describe('applyManagerAction 宿主校验与回执', () => {
     expect(harness.executed[0].projectId).toBe(HOST_PROJECT)
   })
 
-  it('actionId 幂等：重复提交返回 duplicate（rejected + ACTION_DUPLICATE），不重复执行', async () => {
+  it('actionId 同内容重投返回首次原回执，不重复执行或记账', async () => {
     const harness = createHarness({ recorded: ['act-1'] })
+    const original = harness.host.findActionRecord('act-1')!.receipt
     const check = validateManagerActionForHost(HOST_PROJECT, dispatchProposal(), harness.host)
-    expect(check.ok).toBe(false)
-    if (!check.ok) {
-      expect(check.duplicate).toBe(true)
-      expect(check.code).toBe(MANAGER_ERROR_CODES.ACTION_DUPLICATE)
-      expect(check.reason).toContain('duplicate')
-    }
+    expect(check).toMatchObject({ ok: true, replayReceipt: original })
 
     const receipt = await applyManagerAction({
       projectId: HOST_PROJECT,
       proposal: dispatchProposal(),
       host: harness.host
     })
-    expect(receipt.status).toBe('rejected')
-    expect(receipt.reason).toContain('duplicate')
+    expect(receipt).toEqual(original)
+    expect(harness.executed).toHaveLength(0)
+    expect(harness.recordedActions).toEqual([])
+  })
+
+  it('actionId 异内容重投返回 conflict 和明确原因，不执行或覆盖原记录', async () => {
+    const harness = createHarness({ recorded: ['act-1'] })
+    const original = harness.host.findActionRecord('act-1')
+    const proposal = { ...dispatchProposal(), reason: '不同内容' }
+    const receipt = await applyManagerAction({
+      projectId: HOST_PROJECT,
+      proposal,
+      host: harness.host
+    })
+    expect(receipt.status).toBe('conflict')
+    expect(receipt.reason).toContain('内容冲突')
     expect(receipt.reason).toContain(MANAGER_ERROR_CODES.ACTION_DUPLICATE)
     expect(harness.executed).toHaveLength(0)
+    expect(harness.recordedActions).toEqual([])
+    expect(harness.host.findActionRecord('act-1')).toEqual(original)
   })
 
   it('targetRef 不属于当前项目（或不存在）时拒绝 ACTION_TARGET_INVALID', async () => {
@@ -324,7 +346,7 @@ describe('applyManagerAction 宿主校验与回执', () => {
     expect(rejected.reason).toContain('act-0')
     expect(unmet.executed).toHaveLength(0)
 
-    const done = createHarness({ dependenciesDone: ['act-0'] })
+    const done = createHarness({ recorded: ['act-0'] })
     const applied = await applyManagerAction({
       projectId: HOST_PROJECT,
       proposal,

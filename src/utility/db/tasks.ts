@@ -2,10 +2,15 @@ import type { AgentRole, CreateTaskInput, Task, TaskStatus, TaskType, UpdateTask
 import { parseTaskExecution } from '../../shared/execution'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
-import { requiresHumanArtifactReview, workflowAcceptanceRejectionReason } from './task-lifecycle'
+import { requiresHumanArtifactReview, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import type { AdeStore } from './store'
+import {
+  replaceTaskDependencies,
+  TASK_DEPENDENCY_SOURCE_EXPLICIT,
+  type TaskDependencyInput
+} from './task-dependencies'
 
 export function defaultTaskTypeForRole(role: AgentRole): TaskType {
   switch (role) {
@@ -71,6 +76,21 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
   const objectiveId = input.objectiveId ?? null
   const contributesToJson = serializeTaskGoalRefs(input.contributesTo)
   const inputRefsJson = serializeTaskInputRefs(input.inputRefs)
+  const dependsOnTaskIds = (input as CreateTaskInput & { dependsOnTaskIds?: string[] }).dependsOnTaskIds
+  const dependencies: TaskDependencyInput[] = dependsOnTaskIds === undefined
+    ? input.parentTaskId == null
+      ? []
+      : [{ upstreamTaskId: input.parentTaskId, sourceMask: TASK_DEPENDENCY_SOURCE_EXPLICIT }]
+    : dependsOnTaskIds.map((upstreamTaskId) => ({
+        upstreamTaskId,
+        sourceMask: TASK_DEPENDENCY_SOURCE_EXPLICIT
+      }))
+  if (input.parentTaskId != null && dependsOnTaskIds !== undefined) {
+    const uniqueDependencies = new Set(dependsOnTaskIds)
+    if (uniqueDependencies.size !== 1 || !uniqueDependencies.has(input.parentTaskId)) {
+      throw new Error('parentTaskId 与 dependsOnTaskIds 不一致')
+    }
+  }
 
   let addedInSprint = 0
   if (input.sprintId) {
@@ -115,7 +135,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         input.accountTrackId ?? null,
         input.skuId ?? null,
         input.benchmarkId ?? null,
-        input.parentTaskId ?? null,
+        null,
         input.sprintId ?? null,
         addedInSprint,
         taskType,
@@ -140,6 +160,11 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         now
       )
 
+    replaceTaskDependencies(store, {
+      projectId: input.projectId,
+      taskId: id,
+      dependencies
+    })
     const created = getTask(store, id)!
     store.recordActivity({
       projectId: created.projectId,
@@ -425,6 +450,16 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
 
   if (status === 'done' && existing.status !== 'done' && requiresHumanArtifactReview(store, existing)) {
     throw new Error('交付产物须通过人工验收才能完成任务')
+  }
+
+  if (status === 'running' && existing.status !== 'running') {
+    return transitionTask(store, {
+      taskId,
+      toStatus: 'running',
+      actor: 'user',
+      reason: '经原始状态入口请求开始执行',
+      ...(summary !== undefined ? { summary } : {})
+    })
   }
 
   // Content/research completion is gated by reviewTask — a raw todo→done

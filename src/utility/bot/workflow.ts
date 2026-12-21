@@ -495,13 +495,16 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
 
   for (const t of store.listTasks(projectId)) {
     if (t.status !== 'todo') continue
-    if (t.parentTaskId && !dependencySatisfied(store, t)) {
-      const parent = store.getTask(t.parentTaskId)
-      waitingOnTasks.push(
-        parent
-          ? `「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`
-          : `「${t.title}」的上游任务不存在，已阻塞`
-      )
+    const dependencies = store.listTaskDependencies(t.id)
+    if (dependencies.length > 0 && !dependencySatisfied(store, t)) {
+      for (const dependency of dependencies) {
+        const parent = store.getTask(dependency.upstreamTaskId)
+        waitingOnTasks.push(
+          parent
+            ? `「${t.title}」等待上游任务「${parent.title}」（当前 ${parent.status}）`
+            : `「${t.title}」的上游任务 ${dependency.upstreamTaskId} 不存在，已阻塞`
+        )
+      }
     }
   }
 

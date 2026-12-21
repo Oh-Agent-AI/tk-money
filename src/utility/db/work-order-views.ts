@@ -201,6 +201,7 @@ export function getWorkOrderDetailView(
       .filter((link) => link.projectId === pid && link.orderId === oid)
       .map((link) => {
         const task = store.getTask(link.taskId)
+        const dependencies = task ? store.listTaskDependencies(task.id) : []
         const safeTask =
           task && task.projectId === pid
             ? {
@@ -208,7 +209,7 @@ export function getWorkOrderDetailView(
                 title: task.title,
                 status: task.status,
                 assignee: task.assignee,
-                parentTaskId: task.parentTaskId,
+                parentTaskId: dependencies.length === 1 ? dependencies[0]!.upstreamTaskId : null,
                 blockedReason: task.blockedReason
               }
             : null

@@ -298,6 +298,7 @@ export type PlanChange =
   | { type: 'add_task'; item: ManagerPlanItem }
   | { type: 'update_pending_task'; taskKey: string; patch: PendingTaskPatch }
   | { type: 'update_priority'; taskKey: string; priority: TaskPriority }
+  | { type: 'update_dependencies'; taskKey: string; dependsOnKeys: string[] }
   | { type: 'cancel_pending_task'; taskKey: string; reason: string }
 
 export interface PlanPatch {

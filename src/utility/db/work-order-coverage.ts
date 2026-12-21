@@ -49,7 +49,16 @@ function buildCoverageStateInput(
     deadline: baseline?.deadline ?? null,
     criteria,
     taskLinks,
-    tasks: listWorkOrderProjectTasks(store, order.projectId),
+    tasks: listWorkOrderProjectTasks(store, order.projectId).map((task) => {
+      const dependencies = store.listTaskDependencies(task.id)
+      return {
+        ...task,
+        dependencyCount: dependencies.length,
+        dependsOnTaskIds: dependencies.map((dependency) => dependency.upstreamTaskId),
+        hasInputDependencies: dependencies.some((dependency) => (dependency.sourceMask & 2) !== 0),
+        parentTaskId: dependencies.length === 1 ? dependencies[0]!.upstreamTaskId : null
+      }
+    }),
     evidence: options.evidence ? [...options.evidence] : [],
     now: options.now ?? nowIso(),
     revision: order.revision,
@@ -132,9 +141,11 @@ export function applyWorkOrderPatch(
         case 'skip_task':
           break
         case 'set_dependency': {
-          store.db
-            .prepare('UPDATE tasks SET parent_task_id = ?, updated_at = ? WHERE id = ?')
-            .run(operation.parentTaskId, at, operation.taskId)
+          store.replaceTaskDependencies({
+            projectId: input.projectId,
+            taskId: operation.taskId,
+            dependencies: operation.parentTaskId ? [{ upstreamTaskId: operation.parentTaskId }] : []
+          })
           break
         }
         case 'replace_task': {

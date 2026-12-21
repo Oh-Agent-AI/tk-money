@@ -338,7 +338,7 @@ describe('INT-15 三处终止点：重启后事件可追踪，已成功动作只
         windowMs: 0,
         leaseMs: LEASE,
         runTurn: realTurn(store, [
-          acceptTurn([{ actionId: 'review-3', taskId: tasks[0]!.id, version: managerTaskStateVersion(store.getTask(tasks[0]!.id)!) }]),
+          acceptTurn([{ actionId: 'review-3', taskId: tasks[0]!.id, version: managerTaskStateVersion(tasks[0]!) }]),
           DONE
         ], prompts)
       })
@@ -348,7 +348,7 @@ describe('INT-15 三处终止点：重启后事件可追踪，已成功动作只
       expect(prompts[0]).toContain('review-3（review_delivery → ' + tasks[0]!.id + '）：已验收任务「待验收交付 1」')
       expect(prompts[0]).toContain('【重试】')
       expect(retried.result?.receipts).toEqual([
-        expect.objectContaining({ actionId: 'review-3', status: 'rejected', reason: expect.stringContaining('duplicate:') })
+        expect.objectContaining({ actionId: 'review-3', status: 'applied', reason: '已验收任务「待验收交付 1」' })
       ])
       // 动作只生效一次：任务仍是 done，账本只有一条
       expect(store.getTask(tasks[0]!.id)?.status).toBe('done')
@@ -715,7 +715,7 @@ describe('INT-15 完成判定与部分完成', () => {
       ...base,
       receipts: [
         { actionId: 'a-1', status: 'applied' as const },
-        { actionId: 'a-2', status: 'rejected' as const, reason: 'duplicate: 动作 a-2 已应用过（MANAGER_ACTION_DUPLICATE）' },
+        { actionId: 'a-2', status: 'rejected' as const, reason: '业务状态不允许，未执行' },
         { actionId: 'a-3', status: 'approval_required' as const }
       ]
     })).toEqual({ kind: 'completed' })
@@ -770,11 +770,11 @@ describe('INT-15 完成判定与部分完成', () => {
       expect(prompts[secondStart]).not.toContain('review-y（review_delivery')
       // 重复提交的 review-x 不占工具预算：这一回合仅有的 1 次工具动作用在了 review-y 上
       expect(receiptStatuses(second)).toEqual([
-        ['review-x', 'rejected'],
+        ['review-x', 'applied'],
         ['review-y', 'applied'],
         ['review-z', 'rejected']
       ])
-      expect(second.result?.receipts[0]?.reason).toContain('duplicate:')
+      expect(second.result?.receipts[0]?.reason).toContain('已验收任务')
       expect(second.result?.budgetState.toolActions).toBe(1)
       expect(taskStatuses()).toEqual(['done', 'done', 'review'])
 
@@ -786,8 +786,8 @@ describe('INT-15 完成判定与部分完成', () => {
       expect(prompts[thirdStart]).toContain('review-y（review_delivery')
       expect(prompts[thirdStart]).not.toContain('review-z（review_delivery')
       expect(receiptStatuses(third)).toEqual([
-        ['review-x', 'rejected'],
-        ['review-y', 'rejected'],
+        ['review-x', 'applied'],
+        ['review-y', 'applied'],
         ['review-z', 'applied']
       ])
       expect(taskStatuses()).toEqual(['done', 'done', 'done'])

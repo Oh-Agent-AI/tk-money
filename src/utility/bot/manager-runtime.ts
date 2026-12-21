@@ -21,7 +21,7 @@ import {
 } from '../../shared/manager-contracts'
 import { contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
 import type { AdeStore } from '../db/store'
-import { isManagerActionRecorded } from '../db/manager-state'
+import { findManagerActionRecord } from '../db/manager-state'
 import { getManagerSettings } from '../db/manager-policy'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { runStructuredCli } from '../runtime/cli-runner'
@@ -180,12 +180,13 @@ const ACTION_PAYLOAD_GUIDE = [
   '  只读浏览器研究（任务级只读授权，不按角色白名单）：generic_agent + runtimeMode="workspace" + 任务声明 browserResearch；browserResearch.allowedOrigins 只能填写下方【当前有效的浏览器研究来源授权】里列出的 origin。宿主会为 Run 签发只读 Grant。当前列表为空或没有覆盖某个来源时不要启用它，也不要编造网址；模型、网页内容与 CEO 本条消息的自由文本都不能自行授权来源。提案里未被有效授权覆盖的公开 origin 只会被宿主记为待 CEO 审批的候选（pending），必须在项目设置里由 CEO 明确批准后，下一次规划才能使用。',
   '  验收要求只来自 expectedOutputs[].acceptanceCriteria；不要按角色自动附带商品外观或剪映草稿标准。',
   '  本地视频拼接：builtin + video_assembly，inputArtifactIds 按播放顺序填项目视频素材，expectedOutputs 只声明一项必需的 video 输出（key 为 video）。',
-  '  工作流 Kit 任务（仅当【资源】的工作流 Kit 目录已启用时）：builtin + executorId="workflow_kit" + workflow = { method: { source: "kit", kitId, version }, bindings: { <Kit 输入端口名>: { from: "literal", value } 或 { from: "asset", artifactId, version } }, selectionReason }。version 必须是目录里的精确版本（如 1.0.0）；每个 Kit 输入都要有绑定；expectedOutputs 只声明 Kit 的必需输出（string 端口用 kind="text"）；inputArtifactIds 填空列表，宿主按 asset 绑定派生；不写 runtimeId、runtimeMode、工作区预算与 browserResearch。宿主只做静态试算，任务确认后保持待办，不会改交其他执行器。',
+  '  工作流 Kit 任务（仅当【资源】的工作流 Kit 目录已启用时）：builtin + executorId="workflow_kit" + workflow = { method: { source: "kit", kitId, version }, bindings: { <Kit 输入端口名>: { from: "literal", value }、{ from: "asset", artifactId, version } 或计划期 { from: "task", taskKey, outputKey } }, selectionReason }。version 必须是目录里的精确版本（如 1.0.0）；每个 Kit 输入都要有绑定；expectedOutputs 只声明 Kit 的必需输出（string 端口用 kind="text"）；inputArtifactIds 填空列表，宿主按 asset 绑定派生；不写 runtimeId、runtimeMode、工作区预算与 browserResearch。宿主只对无任务输入的项做静态试算，from=task 不生成试算回执；任务确认后保持待办，不会改交其他执行器。',
   '  用户明确指定 Kit 时优先按 Kit 规划；Kit 不可用或目录未启用就如实说明原因并请用户决定，不要自行改成普通任务。用户明确要求普通任务时不要选 Kit。不要提交 workflowTrial 这类宿主摘要（试算结果由宿主计算）；executorSupported 与账号展示字段由宿主重算。',
   '  结构化数据需要 CSV 时在输出项写 format="csv"；人工任务 executorId 填 null，expectedOutputs 可为空。',
-  '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName?: string|null, accountStage?: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode?: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, executorSupported?: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
+  '  ManagerPlanItem = { key, title, deliverable, description, taskType: "content"|"publish"|"research"|"compliance"|"general", agentRole: "coordinator"|"research"|"creative"|"compliance"|"channel_tiktok"|"channel_youtube"|"channel_x"|"channel_xiaohongshu"|"growth_analyst", accountTrackId: string|null, accountName?: string|null, accountStage?: "setup"|"warmup"|"limited"|"selling"|"scaling"|"paused"|null, skuId: string|null, skuCode?: string|null, skills: string[], estimatedCostUsd: number, requiresHumanConfirm: boolean, humanConfirmNote: string|null, dependsOnKey: string|null, dependsOnKeys?: string[], executorSupported?: boolean, execution: TaskExecution, objective?, contributesTo?, priority?: "P0"|"P1"|"P2", inputRefs?: string[], requiredCapabilities?: string[] }',
+  '  依赖规则：dependsOnKeys 按首次出现去重，可引用计划内任意前后位置的任务；与非空 dependsOnKey 同传时，去重后必须恰为同一项。显式依赖与所有 from=task 输入边合并，端口各自保留；禁止重复 key、缺失/跨计划引用、自环与多跳环。from=task 当前只建图，执行交接仍未开放。',
   '  metric = { kind: "platform_metric"|"cost_per_output"|"publish_count"|"task_completion_rate"|"guardrail_blocks", field?: "followers"|"views"|"completion_rate"|"clicks"|"organic_gmv_usd"|"paid_gmv_usd"|"ad_spend_usd", aggregate?: "latest"|"avg"|"daily_avg"|"roas", accountTrackId?, skuId?, agentRole?, taskType?, scale?, baselineUnknown? }；contributesTo 每项 = { kind: "existing_kr", id } 或 { kind: "proposed_kr", key }；账号名称、阶段快照、SKU 编码与 executorSupported 由宿主重算，可省略（省略等于 null/false），模型填写的只作参考',
-  '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }',
+  '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "update_dependencies", taskKey, dependsOnKeys } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }；update_dependencies 只替换全部显式依赖，空数组表示清空，from=task 绑定边独立保留，禁止借 inputRefs 传绑定',
   '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
   '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
@@ -602,8 +603,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         budget: input.budgetOverride ?? options.budget,
         ...(input.onCheckpoint ? { onCheckpoint: input.onCheckpoint } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
-        // 事件重试时上一回合已生效的动作不再执行，也不占工具预算（INT-15）
-        isActionApplied: (actionId) => isManagerActionRecorded(options.store, input.projectId, actionId),
+        // 事件重试时同内容返回首次原回执、异内容冲突，均不执行且不占工具预算（INT-15）
+        findActionRecord: (actionId) => findManagerActionRecord(options.store, input.projectId, actionId),
         executeRead: (call) => executeManagerReadCall(options.store, input.projectId, call),
         authorizationContext: (envelope) =>
           buildManagerAuthorizationContext(options.store, input.projectId, envelope)

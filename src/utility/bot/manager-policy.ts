@@ -106,6 +106,8 @@ export interface ManagerAuthorizationContext {
   protectedOperations?: ManagerProtectedOperation[]
   /** 单数便捷字段，与 protectedOperations 合并 */
   protectedOperation?: ManagerProtectedOperation
+  /** 宿主比较补丁与当前任务后给出的约束削弱、成本或能力范围扩大原因 */
+  planPatchApprovalReason?: string
 }
 
 export type ManagerAuthorizationOutcome = 'allowed' | 'approval_required' | 'denied'
@@ -225,16 +227,25 @@ export function authorizeManagerActionForTier(
 
   if (tier === 'pre_authorized') {
     const denial = preAuthorizedDenial(policy, envelope, ctx)
-    if (denial === null) {
-      return { tier, allowed: true, outcome: 'allowed' }
+    if (denial !== null) {
+      return {
+        tier,
+        allowed: false,
+        outcome: 'denied',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: denial
+      }
     }
-    return {
-      tier,
-      allowed: false,
-      outcome: 'denied',
-      code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
-      reason: denial
+    if (envelope.action.kind === 'propose_plan_patch' && ctx.planPatchApprovalReason) {
+      return {
+        tier,
+        allowed: false,
+        outcome: 'approval_required',
+        code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
+        reason: ctx.planPatchApprovalReason
+      }
     }
+    return { tier, allowed: true, outcome: 'allowed' }
   }
 
   // 未知档位按最严格处理

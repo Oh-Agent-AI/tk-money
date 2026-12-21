@@ -638,10 +638,13 @@ function readWorkflowRecord(raw: Record<string, unknown>): {
 /**
  * workflow 字段与执行器、模式的配套规则。提案与历史行共用同一份，结论只看契约本身、不看目录：
  * 只跟 executorId=workflow_kit + mode=builtin 搭配；方法、绑定与选择依据必须完整，版本必须精确；
- * 未启用的分支（草稿、任务绑定）按字段路径说明；输入产物必须与绑定一致，输出键不能重复。
+ * 未启用的分支按字段路径说明；任务绑定只在计划图校验中显式放开，执行分类保持拒绝。输入产物必须与绑定一致，输出键不能重复。
  * Kit 是否存在、是否可用、绑定与输出是否匹配由宿主在规划校验里按目录核对。
  */
-export function workflowContractIssues(execution: TaskExecution): ContractIssue[] {
+export function workflowContractIssues(
+  execution: TaskExecution,
+  options: { allowTaskBindings?: boolean } = {}
+): ContractIssue[] {
   const issues: ContractIssue[] = []
   const isWorkflowExecutor = execution.executorId === WORKFLOW_KIT_EXECUTOR_ID
   const workflow = execution.workflow
@@ -711,10 +714,12 @@ export function workflowContractIssues(execution: TaskExecution): ContractIssue[
         issues.push({ path: `${path}.artifactId`, reason: '产物绑定必须写明 artifactId' })
       }
     } else {
-      issues.push({
-        path: `${path}.from`,
-        reason: '任务绑定（from=task）尚未启用（D5 开启）；当前只支持字面量（literal）与项目产物（asset）'
-      })
+      if (options.allowTaskBindings !== true) {
+        issues.push({
+          path: `${path}.from`,
+          reason: '任务绑定（from=task）尚未开放执行交接；A1 只在计划图中识别依赖，当前执行只支持字面量（literal）与项目产物（asset）'
+        })
+      }
       if (!binding.taskKey || !binding.outputKey) {
         issues.push({ path, reason: '任务绑定必须写明 taskKey 与 outputKey' })
       }
@@ -965,7 +970,8 @@ function limitIssueField(message: string): string {
  */
 export function parseProposedExecution(
   raw: unknown,
-  host: ProposedExecutionHost
+  host: ProposedExecutionHost,
+  options: { allowTaskBindings?: boolean } = {}
 ): ProposedExecutionParseResult {
   const issues = parseContractObject(raw, PROPOSED_EXECUTION_SHAPE)
   if (issues.length > 0) return { error: describeContractIssues(issues), issues }
@@ -1049,7 +1055,7 @@ export function parseProposedExecution(
     }
     execution.inputArtifactIds = derived
   }
-  const workflowIssues = workflowContractIssues(execution)
+  const workflowIssues = workflowContractIssues(execution, options)
   if (workflowIssues.length > 0) {
     return { error: `执行契约的 workflow 不成立：${describeContractIssues(workflowIssues)}`, issues: workflowIssues }
   }

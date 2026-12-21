@@ -32,6 +32,12 @@ import {
 } from './workflow-runs'
 import { triggerWorkOrderRecheckForTask } from './work-order-recheck-wiring'
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
+import {
+  captureTaskClaimSnapshot,
+  lockTaskForRunningClaim,
+  TaskClaimConflictError,
+  TaskDependencyBlockedError
+} from '../executor/task-claim'
 
 const TEXT_DELIVERY_KINDS = new Set<Asset['kind']>(['document', 'text'])
 
@@ -813,6 +819,10 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     return existing
   }
 
+  const runningClaimSnapshot = toStatus === 'running'
+    ? captureTaskClaimSnapshot(store, existing)
+    : null
+
   // REL-10：任务存在未核实的停止阻断时，任何路径（含 bypassReason）都不得重新进入 todo/running 或重开派工。
   const stopBlockReason = getTaskUnresolvedStopBlockReason(store, existing)
   if (stopBlockReason && (toStatus === 'todo' || toStatus === 'running')) {
@@ -992,10 +1002,14 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       ? (input.reason ?? input.summary ?? existing.errorMessage)
       : existing.errorMessage
 
-  return withTransaction(store, () => {
-    store.db
-      .prepare(
-        `UPDATE tasks
+  try {
+    return withTransaction(store, () => {
+      if (runningClaimSnapshot) {
+        lockTaskForRunningClaim(store, existing.id, runningClaimSnapshot)
+      }
+      store.db
+        .prepare(
+          `UPDATE tasks
          SET status = ?,
              blocked_reason = ?,
              output_summary = ?,
@@ -1107,8 +1121,23 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
     }
 
-    return updated
-  })
+      return updated
+    })
+  } catch (error) {
+    if (error instanceof TaskDependencyBlockedError) {
+      rejectTransition(
+        store,
+        existing,
+        toStatus,
+        actor,
+        `无法进入进行中：${error.decision.detail ?? error.decision.blockedReason ?? '等待上游任务完成'}`
+      )
+    }
+    if (error instanceof TaskClaimConflictError) {
+      rejectTransition(store, existing, toStatus, actor, error.message)
+    }
+    throw error
+  }
 }
 
 export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {

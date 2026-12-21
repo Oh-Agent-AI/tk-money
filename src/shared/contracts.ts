@@ -579,6 +579,8 @@ export interface CreateTaskInput {
   skuId?: string | null
   benchmarkId?: string | null
   parentTaskId?: string | null
+  /** 内部创建参数：由 DB Agent 在同一事务写入全部任务依赖关系。 */
+  dependsOnTaskIds?: string[]
   sprintId?: string | null
   taskType?: TaskType
   title: string
@@ -1134,6 +1136,8 @@ export interface PlanPreviewItem {
   requiresHumanConfirm: boolean
   humanConfirmNote: string | null
   dependsOnKey: string | null
+  /** 计划内全部显式上游 key；与 dependsOnKey 同传时去重后必须恰为同一项。 */
+  dependsOnKeys?: string[]
   executorSupported: boolean
   /** Verified by the host, optionally proposed by the planner. */
   execution?: TaskExecution

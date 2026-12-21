@@ -39,6 +39,10 @@ import {
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
 export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
+import {
+  captureTaskClaimSnapshot,
+  claimTaskRun
+} from './task-claim'
 import type { AdeStore } from '../db/store'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -130,6 +134,8 @@ export interface RunTaskExecutorOptions {
   collaboration?: RunTaskExecutorCollaborationOptions
   /** runtimeMode=native_session 的根会话入口；不提供时该模式在创建 Run 前拒绝，不会退回一次性 CLI */
   agentSessions?: NativeAgentSessionPort
+  /** 同步竞争测试钩子：在最终原子领取前执行，不得返回 Promise。 */
+  beforeClaim?: () => void
 }
 
 export interface RunTaskExecutorCollaborationOptions {
@@ -718,14 +724,15 @@ export async function runTaskExecutor(
     skills
   } = options
 
-  const task = store.getTask(taskId)
+  let task = store.getTask(taskId)
   if (!task) {
     throw new Error(`任务不存在: ${taskId}`)
   }
+  const claimSnapshot = captureTaskClaimSnapshot(store, task)
 
   // Historical rows still dispatch by role. An explicit contract never falls
   // through to a different business when its capability is missing.
-  const dispatch = classifyExecution(task)
+  let dispatch = classifyExecution(task)
   if (dispatch.kind === 'legacy_unsupported') {
     const cap = getExecutorCapability(task.agentRole)
     throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器：${cap.summary}`)
@@ -847,7 +854,7 @@ export async function runTaskExecutor(
     throw new Error(reason)
   }
 
-  const executorId = dispatch.executorId
+  let executorId = dispatch.executorId
 
   // 2. Same dependency gate as the scheduler: missing, review, rejected and
   //    version-mismatched parents do not start a run that is left active.
@@ -967,18 +974,40 @@ export async function runTaskExecutor(
       priorStatus === 'review'
   )
 
-  // 3. Create real AgentRun, allocate run workspace/log & register active AbortController
-  const initialRun = store.createAgentRun({
-    taskId: task.id,
-    projectId: task.projectId,
-    agentRole: task.agentRole,
-    runtimeId: binding.runtimeId,
-    modelUsed: binding.modelOverride,
-    triggeredBy,
-    status: 'running',
-    retryOfRunId: retryOfRunId ?? null
-  })
+  let claimed: ReturnType<typeof claimTaskRun>
+  try {
+    claimed = claimTaskRun(store, {
+      task,
+      snapshot: claimSnapshot,
+      actor: task.agentRole,
+      reason: retryOfRunId ? `重试执行（原记录 ${retryOfRunId}）` : '启动真实执行器',
+      run: {
+        projectId: task.projectId,
+        agentRole: task.agentRole,
+        runtimeId: binding.runtimeId,
+        modelUsed: binding.modelOverride,
+        triggeredBy,
+        retryOfRunId: retryOfRunId ?? null
+      },
+      ...(options.beforeClaim ? { beforeClaim: options.beforeClaim } : {})
+    })
+  } catch (error) {
+    if (resumeGate) {
+      finishRunCheckpoint(store, resumeGate.preparation.lease, 'waiting', {
+        reason: error instanceof Error ? error.message : String(error)
+      })
+    }
+    throw error
+  }
+  task = claimed.task
+  dispatch = classifyExecution(task)
+  if (dispatch.kind === 'legacy_unsupported' || dispatch.kind === 'human' || dispatch.kind === 'blocked') {
+    throw new Error(`该 Agent (${task.agentRole}) 尚未接入真实执行器`)
+  }
+  executorId = dispatch.executorId
+  const initialRun = claimed.fence
 
+  // Allocate run workspace/log & register active AbortController only after the atomic claim.
   const runWorkDir = join(dataDir, 'runs', initialRun.id)
   const logPath = join(runWorkDir, 'run.log')
   mkdirSync(runWorkDir, { recursive: true })
@@ -1040,17 +1069,6 @@ export async function runTaskExecutor(
   }
 
   try {
-    if (task.blockedReason !== null) {
-      store.updateTask({
-        taskId: task.id,
-        blockedReason: null,
-        actor: task.agentRole
-      })
-    }
-    store.db
-      .prepare('UPDATE tasks SET error_message = NULL, updated_at = ? WHERE id = ?')
-      .run(nowIso(), task.id)
-
     if (controller.signal.aborted) {
       throw createAbortError('Run cancelled before execution started')
     }
@@ -1108,15 +1126,6 @@ export async function runTaskExecutor(
     } else if (collaborationStart.reason !== 'not_generic_agent') {
       appendExecutorLog(logPath, `[collab] skipped: ${collaborationStart.reason}`)
     }
-
-    // Inside try: if this transition races a concurrent cancel it must still
-    // converge the run record instead of leaking the active-run entry.
-    store.transitionTask({
-      taskId: task.id,
-      toStatus: 'running',
-      actor: task.agentRole,
-      reason: retryOfRunId ? `重试执行（原记录 ${retryOfRunId}）` : '启动真实执行器'
-    })
 
     if (controller.signal.aborted) {
       throw createAbortError('Run cancelled before execution started')

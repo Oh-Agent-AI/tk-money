@@ -203,8 +203,8 @@ describe('Manager 管理动作真实执行器', () => {
     expect(listManagerActionLedger(store, projectId)).toHaveLength(1)
 
     const duplicate = await tool.execute(action)
-    expect(duplicate.status).toBe('rejected')
-    expect(duplicate.reason).toContain('duplicate:')
+    expect(duplicate).toEqual(applied)
+    expect(listManagerActionLedger(store, projectId)).toHaveLength(1)
     expect(starts).toBe(1)
 
     const stale = envelope(

@@ -1,6 +1,6 @@
 import type { Task, TaskPriority } from '../../shared/contracts'
 import { deliveryRejectionReason } from '../acceptance/content-acceptance'
-import { evaluateDependency } from './dependency-gate'
+import { evaluateDependency, resolveTaskDependencies } from './dependency-gate'
 import type { AdeStore } from '../db/store'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
@@ -20,7 +20,6 @@ export function sortByExecutionOrder(tasks: Task[]): Task[] {
 
 export { evaluateDependency } from './dependency-gate'
 
-// A task with no parent may start. An explicit parent must already be accepted.
 export function dependencySatisfied(store: AdeStore, task: Task): boolean {
   return evaluateDependency(store, task).satisfied
 }
@@ -33,8 +32,10 @@ export function skipCancelledBranches(store: AdeStore, projectId: string): Task[
     const tasks = store.listTasks(projectId)
     const byId = new Map(tasks.map((t) => [t.id, t]))
     for (const task of tasks) {
-      if (task.status !== 'todo' || !task.parentTaskId) continue
-      const parent = byId.get(task.parentTaskId)
+      if (task.status !== 'todo') continue
+      const dependencies = resolveTaskDependencies(store, task)
+      if (dependencies.length !== 1) continue
+      const parent = byId.get(dependencies[0].upstreamTaskId)
       if (parent && parent.status === 'cancelled') {
         store.transitionTask({
           taskId: task.id,
@@ -100,16 +101,22 @@ export function hasOpenHumanItems(store: AdeStore, projectId: string): boolean {
 export function hasActiveDependents(store: AdeStore, projectId: string, taskId: string): boolean {
   return store
     .listTasks(projectId)
-    .some((t) => t.parentTaskId === taskId && t.status !== 'cancelled' && t.status !== 'done')
+    .some((task) =>
+      task.status !== 'cancelled' &&
+      task.status !== 'done' &&
+      resolveTaskDependencies(store, task).some((dependency) => dependency.upstreamTaskId === taskId)
+    )
 }
 
 // Bind the publish gate to the upstream task's accepted artifact only.
 // Do not scan the project or pick an older generated_video.
 export function bindUpstreamArtifact(store: AdeStore, gate: Task): void {
   if (gate.targetArtifactId) return
-  if (!gate.parentTaskId) return
+  const dependencies = resolveTaskDependencies(store, gate)
+  // 多前置发布必须显式绑定组合产物；不能遍历 self 哨兵或任选首条上游。
+  if (dependencies.length !== 1) return
   const seen = new Set<string>()
-  let parentId: string | null = gate.parentTaskId
+  let parentId: string | null = dependencies[0]!.upstreamTaskId
   let direct = true
   while (parentId && !seen.has(parentId)) {
     seen.add(parentId)

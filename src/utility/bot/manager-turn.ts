@@ -34,8 +34,9 @@ import type { AdeStore } from '../db/store'
 import type { RunCheckpointExternalRequest } from '../db/run-checkpoints'
 import {
   bindManagerActionProposal,
-  duplicateActionReceipt,
-  parseManagerTurn
+  managerActionReplayReceipt,
+  parseManagerTurn,
+  type ManagerActionRecorded
 } from './manager-actions'
 import {
   authorizeManagerAction,
@@ -190,10 +191,10 @@ export interface RunManagerTurnInput {
    */
   authorizationContext?: (envelope: ManagerActionEnvelope) => ManagerAuthorizationContext
   /**
-   * 幂等账本查询（INT-15）：账本里已经生效的 actionId 直接回 duplicate，不占工具动作预算。
+   * 幂等账本查询（INT-15）：同内容重投返回首次原回执，异内容返回冲突，均不占工具动作预算。
    * 事件重试时模型常把上一回合已生效的动作再提交一遍，不能让它们挤掉还没做的动作。
    */
-  isActionApplied?: (actionId: string) => boolean
+  findActionRecord?: (actionId: string) => ManagerActionRecorded | null
 }
 
 // ==================== 辅助 ====================
@@ -540,12 +541,15 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
     const actions = turn.actions ?? []
 
     for (let index = 0; index < actions.length; index += 1) {
-      // 已生效的动作原样回执，不算工具动作、不受预算影响（INT-15）
+      // 重投共用宿主判定：同内容返回首次原回执，异内容冲突；均不算工具动作、不受预算影响。
       const proposed = bindManagerActionProposal(input.projectId, actions[index])
-      if (input.isActionApplied?.(proposed.actionId)) {
-        const duplicate = duplicateActionReceipt(proposed.actionId)
-        stepReceipts.push(duplicate)
-        receipts.push(duplicate)
+      const replayReceipt = managerActionReplayReceipt(
+        proposed,
+        input.findActionRecord?.(proposed.actionId) ?? null
+      )
+      if (replayReceipt) {
+        stepReceipts.push(replayReceipt)
+        receipts.push(replayReceipt)
         continue
       }
       // 预算耗尽时剩余动作全部以拒绝回执返回，并记入继续建议，不静默丢弃

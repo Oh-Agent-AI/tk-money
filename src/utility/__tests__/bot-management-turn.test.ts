@@ -225,6 +225,62 @@ describe('runManagerTurn 有界循环与计数', () => {
   })
 })
 
+describe('D5 A05 · Manager 回合动作重投', () => {
+  it('提前路径对同内容返回原回执、异内容返回冲突，均不执行工具或占用动作预算', async () => {
+    const calls: ToolCall[] = []
+    const originalProposal = memoryProposal('replay-1')
+    const originalEnvelope: ManagerActionEnvelope = { ...originalProposal, projectId }
+    const originalReceipt: ManagerActionReceipt = {
+      actionId: 'replay-1',
+      status: 'applied',
+      reason: '首次已保存的原回执'
+    }
+    const reorderedProposal: ManagerActionProposal = {
+      action: originalProposal.action,
+      reason: originalProposal.reason,
+      expectedVersion: originalProposal.expectedVersion,
+      targetRef: originalProposal.targetRef,
+      actionId: originalProposal.actionId
+    }
+    const callModel: ManagerCallModel = (input) => {
+      if (input.iteration === 1) {
+        return {
+          output: {
+            reply: '重投已记录动作',
+            actions: [
+              reorderedProposal,
+              { ...originalProposal, reason: '相同 actionId 的不同内容' }
+            ]
+          },
+          costUsd: 0
+        }
+      }
+      return { output: { reply: '重投处理完成' }, costUsd: 0 }
+    }
+
+    const result = await runManagerTurn({
+      store,
+      projectId,
+      text: '继续处理',
+      callModel,
+      tools: createTools(calls),
+      findActionRecord: (actionId) => actionId === originalEnvelope.actionId
+        ? { envelope: originalEnvelope, receipt: originalReceipt }
+        : null,
+      budget: makeBudget({ maxToolActions: 1 })
+    })
+
+    expect(result.receipts).toHaveLength(2)
+    expect(result.receipts[0]).toEqual(originalReceipt)
+    expect(result.receipts[1]).toMatchObject({ actionId: 'replay-1', status: 'conflict' })
+    expect(result.receipts[1].reason).toContain('内容冲突')
+    expect(result.receipts[1].reason).toContain(MANAGER_ERROR_CODES.ACTION_DUPLICATE)
+    expect(calls).toHaveLength(0)
+    expect(result.budgetState.toolActions).toBe(0)
+    expect(result.complete).toBe(true)
+  })
+})
+
 describe('预算耗尽：返回已得结论 + 未完成问题 + 继续建议', () => {
   it('模型调用次数耗尽时保留回复、回执与数字声明', async () => {
     const calls: ToolCall[] = []

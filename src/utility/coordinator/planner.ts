@@ -27,6 +27,11 @@ import type {
 } from '../../shared/contracts'
 import { AGENT_ROLES, TASK_TYPES } from '../../shared/contracts'
 import { contractJsonSchema, contractShapeTypeText, PROPOSED_EXECUTION_SHAPE } from '../../shared/execution-contract'
+import {
+  mergedDependencyKeys,
+  normalizeDependencyKeys,
+  workflowInputDependencyKeys
+} from '../../shared/dependency-keys'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { isResumableCliRuntime } from '../../shared/runtime-descriptors'
 import {
@@ -38,6 +43,10 @@ import { runBotTurn, type BotTurnSessionPort } from '../bot/turn'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { savePlanTaskKeys } from '../db/manager-state'
+import {
+  TASK_DEPENDENCY_SOURCE_EXPLICIT,
+  TASK_DEPENDENCY_SOURCE_INPUT
+} from '../db/task-dependencies'
 import {
   checkPlanPreviewInputVersions,
   getPlanPreview,
@@ -109,7 +118,8 @@ import {
   CONFIRM_SKIPPABLE_ISSUE_CODES,
   type PlanIssue,
   type PlanValidationScope,
-  validatePlanItem
+  validatePlanItem,
+  validateWorkflowTaskBindings
 } from './plan-validation'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { proposeBrowserSourceCandidatesFromPlan } from './browser-source-discovery'
@@ -249,7 +259,7 @@ export function plannerExecutionCapabilities(): PlannerExecutionCapability[] {
         : executorId === 'video_assembly' ? ['使用 builtin 模式和 local_builtin，按播放顺序引用项目视频']
           : executorId === WORKFLOW_KIT_EXECUTOR_ID
             ? [
-                '使用 builtin 模式并提供 workflow：method 写目录中可用的精确版本 Kit，bindings 按 Kit 输入端口名给出 literal 或 asset，selectionReason 写选择依据',
+                '使用 builtin 模式并提供 workflow：method 写目录中可用的精确版本 Kit，bindings 按 Kit 输入端口名给出 literal、asset 或计划期 task 引用，selectionReason 写选择依据；from=task 只参与 A1 建图，执行交接仍关闭',
                 '不使用角色的 Runtime 绑定；不填写 runtimeId、runtimeMode、工作区预算或 browserResearch',
                 '宿主未启用工作流 Kit 规划时不要选择它；用户明确要求普通任务时不要选 Kit，用户明确指定 Kit 而它不可用时如实说明，不要自行换成普通任务'
               ]
@@ -811,6 +821,7 @@ export const CoordinatorPlanCliSchema = z.object({
         requiresHumanConfirm: z.boolean(),
         humanConfirmNote: z.string().nullable(),
         dependsOnKey: z.string().nullable(),
+        dependsOnKeys: z.array(z.string()).optional(),
         // 与 Manager 共用同一份 execution 形状（INT-12），不再各自手写
         execution: proposedExecutionZod().nullish()
       })
@@ -870,6 +881,7 @@ const COORDINATOR_PLAN_JSON_SCHEMA: Record<string, unknown> = {
           requiresHumanConfirm: { type: 'boolean' },
           humanConfirmNote: { type: ['string', 'null'] },
           dependsOnKey: { type: ['string', 'null'] },
+          dependsOnKeys: { type: 'array', items: { type: 'string' } },
           // execution 的输出 Schema 由 execution-contract.ts 生成，与 Zod、宿主校验同源（INT-12）
           execution: contractJsonSchema(PROPOSED_EXECUTION_SHAPE, { nullable: true })
         }
@@ -1245,7 +1257,7 @@ export async function previewPlanWithRuntime(
           taskId: authorization.taskId
         }))
     )}`,
-    '4. 任务间依赖用 dependsOnKey 引用前序任务的 key（如 compliance 依赖 creative，publish 依赖 compliance）。',
+    '4. 任务间依赖优先用 dependsOnKeys 按顺序列出计划内上游 key，可前向引用；旧 dependsOnKey 可单独使用或填 null。两者同时提供且旧值非空时，新数组去重后必须恰为该同一项，否则拒绝。显式依赖与 execution.workflow.bindings 中所有 from=task 边按首次出现合并，重复上游只等待一次；端口绑定必须原样保留。禁止重复任务 key、缺失/跨计划引用、自环与多跳环。from=task 当前只建计划图，不开放执行交接。',
     // 项目 Bot 的工作方式说明：排在硬约束之后，与硬约束冲突时以硬约束为准（spec §4.5）
     ...buildPlannerWorkingStyleSection(store, projectId),
     // 项目记忆显式进计划提示词（2026-12-14 审查 P1）：与对话提示词同一段渲染。
@@ -1329,6 +1341,7 @@ export async function previewPlanWithRuntime(
         accountTrackId: item.accountTrackId,
         skuId: item.skuId,
         dependsOnKey: item.dependsOnKey,
+        dependsOnKeys: item.dependsOnKeys,
         executionMode: item.execution?.mode ?? null,
         executorId: item.execution?.executorId ?? null
       }))
@@ -1346,7 +1359,7 @@ export async function previewPlanWithRuntime(
       // 与 Manager / Plan Patch / 手工创建共用同一份规则（INT-13）；范围是本次规划的活跃账号、
       // SKU 与技能；浏览器来源只命中已登记且有效的结构化授权。
       const validated = validatePlanItem(
-        { store, projectId, stage: 'proposal', scope: validationScope },
+        { store, projectId, stage: 'proposal', scope: validationScope, allowTaskBindings: true },
         { ...rawItem, execution: rawItem.execution ?? undefined }
       )
       issues.push(...validated.issues)
@@ -1363,6 +1376,7 @@ export async function previewPlanWithRuntime(
         description: rawItem.description.trim(),
         humanConfirmNote,
         dependsOnKey: rawItem.dependsOnKey?.trim() || null,
+        ...(rawItem.dependsOnKeys !== undefined ? { dependsOnKeys: [...rawItem.dependsOnKeys] } : {}),
         executorSupported: isExecutorSupported(validated.item.agentRole)
       })
     }
@@ -1384,16 +1398,23 @@ export async function previewPlanWithRuntime(
       throw new PlanProposalError(issues)
     }
 
-    const plannedItems = stampPreviewItems(sanitizedItems, false)
+    const stampedItems = stampPreviewItems(sanitizedItems, false)
 
-    if (plannedItems.length === 0) {
+    if (stampedItems.length === 0) {
       throw new PlanProposalError([{
         code: 'EMPTY_PLAN', severity: 'block', retryable: false, field: 'items',
         reason: 'Agent 未提供任何任务', resolution: '提交至少一个可核验的任务。'
       }])
     }
 
-    validatePlanGraph(plannedItems)
+    validatePlanGraph(stampedItems)
+    const bindingIssues = validateWorkflowTaskBindings(stampedItems)
+    if (bindingIssues.length > 0) throw new PlanProposalError(bindingIssues)
+    const plannedItems = stampedItems.map((item) => ({
+      ...item,
+      dependsOnKey: item.dependsOnKey?.trim() || null,
+      ...(item.dependsOnKeys !== undefined ? { dependsOnKeys: normalizeDependencyKeys(item) } : {})
+    }))
 
     const totalEstimatedCostUsd =
       Math.round(plannedItems.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
@@ -1798,6 +1819,8 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
 
   // Illegal graphs and open selections fail before any task or confirmation row is written.
   validatePlanGraph(preview.items)
+  const previewBindingIssues = validateWorkflowTaskBindings(preview.items)
+  if (previewBindingIssues.length > 0) throw new PlanConfirmError(previewBindingIssues)
   assertSelectionClosed(preview.items, input.selectedKeys)
 
   const selectedSet =
@@ -1849,7 +1872,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   const skippedIssues = new Map<string, PlanIssue[]>()
   for (const item of candidateItems) {
     const validated = validatePlanItem(
-      { store, projectId: input.projectId, stage: 'confirm', scope: confirmScope },
+      { store, projectId: input.projectId, stage: 'confirm', scope: confirmScope, allowTaskBindings: true },
       {
         key: item.key,
         title: item.title,
@@ -1909,27 +1932,28 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     })
   }
 
-  // A skipped upstream must not leave its downstream as an orphan with a null parent.
+  // 任一上游未创建都阻止下游；拓扑遍历会把跳过状态传播到所有后续节点。
   for (const key of createOrder) {
     const row = prepared.get(key)
     if (!row || row.skipReason) continue
-    const parentKey = row.item.dependsOnKey
-    if (!parentKey) continue
-    const parent = prepared.get(parentKey)
-    if (!parent || parent.skipReason) {
-      const parentTitle = itemByKey.get(parentKey)?.title ?? parentKey
-      row.skipReason = `已跳过任务「${row.item.title}」：上游「${parentTitle}」未创建，不能脱离依赖单独开工。`
-      const downstreamIssue: PlanIssue = {
-        code: 'UPSTREAM_SKIPPED',
-        severity: 'block',
-        field: 'dependsOnKey',
-        taskKey: key,
-        reason: row.skipReason,
-        resolution: '先修复上游任务，再重新确认计划。',
-        retryable: true
-      }
-      skippedIssues.set(key, [...(skippedIssues.get(key) ?? []), downstreamIssue])
-    }
+    const dependencyKeys = mergedDependencyKeys(row.item, row.item.execution)
+    const skippedUpstream = dependencyKeys.filter((upstreamKey) => {
+      const upstream = prepared.get(upstreamKey)
+      return !upstream || Boolean(upstream.skipReason)
+    })
+    if (skippedUpstream.length === 0) continue
+    const upstreamTitles = skippedUpstream.map((upstreamKey) => itemByKey.get(upstreamKey)?.title ?? upstreamKey)
+    row.skipReason = `已跳过任务「${row.item.title}」：上游「${upstreamTitles.join('」、「')}」未创建，不能脱离依赖单独开工。`
+    const downstreamIssues = skippedUpstream.map((upstreamKey): PlanIssue => ({
+      code: 'UPSTREAM_SKIPPED',
+      severity: 'block',
+      field: row.item.dependsOnKeys !== undefined ? 'dependsOnKeys' : 'dependsOnKey',
+      taskKey: key,
+      reason: `上游「${itemByKey.get(upstreamKey)?.title ?? upstreamKey}」未创建。`,
+      resolution: '先修复全部上游任务，再重新确认计划。',
+      retryable: true
+    }))
+    skippedIssues.set(key, [...(skippedIssues.get(key) ?? []), ...downstreamIssues])
   }
   for (const row of prepared.values()) {
     if (row.skipReason) warnings.push(row.skipReason)
@@ -1975,12 +1999,17 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     for (const key of createOrder) {
       const row = prepared.get(key)
       if (!row || row.skipReason) continue
-      const parentTaskId = row.item.dependsOnKey
-        ? (createdByKey.get(row.item.dependsOnKey)?.id ?? null)
-        : null
-      if (row.item.dependsOnKey && !parentTaskId) {
-        throw new Error(`任务「${row.item.title}」的上游未创建，已中止确认以避免孤儿任务`)
+      const explicitDependencyKeys = normalizeDependencyKeys(row.item)
+      const inputDependencyKeys = workflowInputDependencyKeys(row.item.execution)
+      const createdTaskId = (upstreamKey: string): string => {
+        const upstream = createdByKey.get(upstreamKey)
+        if (!upstream) throw new Error(`任务「${row.item.title}」的上游「${upstreamKey}」未创建，已中止确认以避免孤儿任务`)
+        return upstream.id
       }
+      const explicitTaskIds = explicitDependencyKeys.map(createdTaskId)
+      const inputTaskIds = inputDependencyKeys.map(createdTaskId)
+      const dependsOnTaskIds = [...new Set([...explicitTaskIds, ...inputTaskIds])]
+      const parentTaskId = dependsOnTaskIds.length === 1 ? dependsOnTaskIds[0]! : null
 
       const execution = row.item.execution ?? executionForPlanItem(row.item, ecommerceProject)
       const contributesTo = resolveGoalRefsForConfirmedTask(
@@ -1997,6 +2026,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         accountTrackId: row.item.accountTrackId,
         skuId: row.item.skuId,
         parentTaskId,
+        dependsOnTaskIds,
         sprintId: targetSprintId,
         taskType: row.item.taskType,
         title: row.item.title,
@@ -2012,6 +2042,20 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         contributesTo,
         inputRefs: row.item.inputRefs,
         estimatedCostUsd: row.item.estimatedCostUsd
+      })
+      store.replaceTaskDependencies({
+        projectId: input.projectId,
+        taskId: created.id,
+        dependencies: [
+          ...explicitTaskIds.map((upstreamTaskId) => ({
+            upstreamTaskId,
+            sourceMask: TASK_DEPENDENCY_SOURCE_EXPLICIT
+          })),
+          ...inputTaskIds.map((upstreamTaskId) => ({
+            upstreamTaskId,
+            sourceMask: TASK_DEPENDENCY_SOURCE_INPUT
+          }))
+        ]
       })
 
       createdByKey.set(row.item.key, created)

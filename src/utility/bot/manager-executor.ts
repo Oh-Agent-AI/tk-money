@@ -15,7 +15,8 @@ import {
   type ManagerActionEnvelope,
   type ManagerActionKind,
   type ManagerActionReceipt,
-  type ManagerPolicy
+  type ManagerPolicy,
+  type PlanPatch
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
@@ -23,26 +24,34 @@ import { nowIso, withTransaction } from '../db/store-shared'
 import { getPlanConfirmation } from '../db/analytics'
 import {
   findConfirmedPlanForTask,
+  findManagerActionRecord,
   isManagerActionRecorded,
   readManagerActionUsage,
-  recordManagerActionApplied
+  recordManagerActionApplied,
+  resolvePlanTaskKey
 } from '../db/manager-state'
+import { TASK_DEPENDENCY_SOURCE_EXPLICIT } from '../db/task-dependencies'
 import { requiresHumanArtifactReview } from '../db/task-lifecycle'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { applyPlanPatch, PlanPatchError } from '../coordinator/plan-patch'
 import { PlanInputError } from '../coordinator/plan-errors'
 import { PlanValidationError } from '../coordinator/plan-graph'
-import { formatPlanIssues, type PlanIssue } from '../coordinator/plan-validation'
+import {
+  formatPlanIssues,
+  unregisteredCapabilityReason,
+  type PlanIssue
+} from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
 import {
   authorizeManagerAction,
   type ManagerAuthorizationContext,
+  type ManagerAuthorizationDecision,
   type ManagerProtectedOperation
 } from './manager-policy'
 import {
-  duplicateActionReceipt,
+  managerActionReplayReceipt,
   validateManagerActionForHost,
   type ManagerActionHost
 } from './manager-actions'
@@ -72,6 +81,10 @@ export interface ManagerActionToolOptions {
   resetTaskFailures?: (taskId: string) => void
   /** 项目已暂停（INT-11A）：非 ceo_confirm 档位的动作一律不执行，回执为 approval_required */
   paused?: boolean
+  /** 同步竞态测试钩子：首次授权通过后、写事务开始前 */
+  afterPlanPatchAuthorization?: () => void
+  /** 同步竞态测试钩子：最终图校验后、首次条件写取得锁之前 */
+  afterPlanPatchGraphValidation?: () => void
 }
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
@@ -80,6 +93,100 @@ function actionTaskId(envelope: ManagerActionEnvelope): string | null {
     return action.payload.taskId
   }
   return null
+}
+
+class ManagerActionAuthorizationError extends Error {
+  constructor(readonly decision: ManagerAuthorizationDecision) {
+    super(decision.reason ?? '动作未获授权')
+  }
+}
+
+function authorizationReceipt(
+  actionId: string,
+  decision: ManagerAuthorizationDecision
+): ManagerActionReceipt {
+  if (decision.outcome === 'approval_required') {
+    return {
+      actionId,
+      status: 'approval_required',
+      ...(decision.reason ? { reason: decision.reason } : {})
+    }
+  }
+  return {
+    actionId,
+    status: 'rejected',
+    reason: withCode(
+      decision.reason ?? '动作未获授权',
+      decision.code ?? MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED
+    )
+  }
+}
+
+function managerPlanPatchApprovalReason(
+  store: AdeStore,
+  projectId: string,
+  patch: PlanPatch
+): string | undefined {
+  const plan = getPlanConfirmation(store, patch.planId)
+  if (!plan || plan.projectId !== projectId) return undefined
+
+  const resolveTask = (taskKey: string): Task | null => {
+    const taskId = resolvePlanTaskKey(store, patch.planId, taskKey, plan.taskIds)
+    const task = taskId ? store.getTask(taskId) : null
+    return task && task.projectId === projectId ? task : null
+  }
+  const cancellations = new Map<string, Task>()
+  const finalDependencies = new Map<string, string[]>()
+  const finalAcceptanceCriteria = new Map<string, string[]>()
+  const reasons: string[] = []
+
+  for (const change of patch.changes) {
+    if (change.type === 'add_task') {
+      if (change.item.estimatedCostUsd > 0) {
+        reasons.push(`新增任务「${change.item.title}」会扩大预计成本范围`)
+      }
+      if ((change.item.requiredCapabilities?.length ?? 0) > 0) {
+        reasons.push(`新增任务「${change.item.title}」声明了新的能力范围`)
+      }
+      continue
+    }
+    const task = resolveTask(change.taskKey)
+    if (!task) continue
+    if (change.type === 'cancel_pending_task') {
+      cancellations.set(task.id, task)
+    } else if (change.type === 'update_dependencies') {
+      finalDependencies.set(task.id, change.dependsOnKeys)
+    } else if (change.type === 'update_pending_task' && change.patch.acceptanceCriteria !== undefined) {
+      finalAcceptanceCriteria.set(task.id, change.patch.acceptanceCriteria)
+    }
+  }
+
+  for (const task of cancellations.values()) {
+    reasons.push(`取消任务「${task.title}」可能移除发布门禁或必需环节`)
+  }
+  for (const [taskId, dependencyKeys] of finalDependencies) {
+    const task = store.getTask(taskId)
+    if (!task) continue
+    const finalIds = new Set(dependencyKeys.map((key) =>
+      resolvePlanTaskKey(store, patch.planId, key, plan.taskIds) ?? `new:${key}`
+    ))
+    const removed = store.listTaskDependencies(taskId).filter((dependency) =>
+      (dependency.sourceMask & TASK_DEPENDENCY_SOURCE_EXPLICIT) !== 0 && !finalIds.has(dependency.upstreamTaskId)
+    )
+    if (removed.length > 0) {
+      reasons.push(`任务「${task.title}」会删除 ${removed.length} 项既有依赖`)
+    }
+  }
+  for (const [taskId, criteria] of finalAcceptanceCriteria) {
+    const task = store.getTask(taskId)
+    if (!task) continue
+    const finalCriteria = new Set(criteria)
+    const removed = task.acceptanceCriteria.filter((criterion) => !finalCriteria.has(criterion))
+    if (removed.length > 0) {
+      reasons.push(`任务「${task.title}」会删除或改写 ${removed.length} 项既有验收标准`)
+    }
+  }
+  return reasons.length > 0 ? `计划补丁${reasons.join('；')}，需要人工确认` : undefined
 }
 
 /**
@@ -101,15 +208,46 @@ export function buildManagerAuthorizationContext(
       protectedOperations.push('publish')
     }
   }
+  const planPatchApprovalReason = action.kind === 'propose_plan_patch'
+    ? managerPlanPatchApprovalReason(store, projectId, action.payload)
+    : undefined
   return {
     ...usage,
-    ...(protectedOperations.length > 0 ? { protectedOperations } : {})
+    ...(protectedOperations.length > 0 ? { protectedOperations } : {}),
+    ...(planPatchApprovalReason ? { planPatchApprovalReason } : {})
   }
 }
 
 function withCode(reason: string, code?: string): string {
   if (!code) return reason
   return reason.includes(code) ? reason : `${reason}（${code}）`
+}
+
+function invalidPlanPatchCapabilityReceipt(
+  envelope: ManagerActionEnvelope
+): ManagerActionReceipt | null {
+  if (envelope.action.kind !== 'propose_plan_patch') return null
+  for (const change of envelope.action.payload.changes) {
+    if (change.type !== 'add_task') continue
+    for (const capabilityId of change.item.requiredCapabilities ?? []) {
+      const reason = unregisteredCapabilityReason(capabilityId)
+      if (reason) {
+        return {
+          actionId: envelope.actionId,
+          status: 'rejected',
+          reason: withCode(reason, 'CAPABILITY_UNREGISTERED'),
+          issues: [{
+            code: 'CAPABILITY_UNREGISTERED',
+            field: 'requiredCapabilities',
+            reason,
+            resolution: '只声明已登记的执行器或工具；需要新增合法能力时再走人工确认。',
+            retryable: false
+          }]
+        }
+      }
+    }
+  }
+  return null
 }
 
 /** 宿主校验拒绝的回执：错误码 + 逐字段的问题与修复建议；没有字段级问题时退回原始说明。 */
@@ -216,7 +354,7 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return null
       }
     },
-    isActionRecorded: (actionId) => isManagerActionRecorded(store, projectId, actionId),
+    findActionRecord: (actionId) => findManagerActionRecord(store, projectId, actionId),
     isDependencySatisfied: (actionId) => isManagerActionRecorded(store, projectId, actionId)
   }
 }
@@ -267,10 +405,23 @@ function performManagerAction(
       let result
       try {
         result = applyPlanPatch(store, projectId, action.payload, {
-          ...(options.skills ? { skills: options.skills } : {})
+          ...(options.skills ? { skills: options.skills } : {}),
+          ...(options.afterPlanPatchGraphValidation
+            ? { afterGraphValidation: options.afterPlanPatchGraphValidation }
+            : {}),
+          beforeWrite: () => {
+            const freshDecision = authorizeManagerAction(
+              options.policy,
+              envelope,
+              buildManagerAuthorizationContext(store, projectId, envelope)
+            )
+            if (!freshDecision.allowed) throw new ManagerActionAuthorizationError(freshDecision)
+          }
         })
       } catch (err) {
-        if (err instanceof PlanPatchError && err.code === 'PLAN_PATCH_STALE_VERSION') {
+        if (err instanceof PlanPatchError && (
+          err.code === 'PLAN_PATCH_STALE_VERSION' || err.code === 'PLAN_PATCH_TASK_SNAPSHOT_CONFLICT'
+        )) {
           const receipt: ManagerActionReceipt = {
             actionId: envelope.actionId,
             status: 'conflict',
@@ -422,6 +573,9 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         }
       }
       const safeEnvelope = validated.envelope
+      if (validated.replayReceipt) return validated.replayReceipt
+      const invalidCapability = invalidPlanPatchCapabilityReceipt(safeEnvelope)
+      if (invalidCapability) return invalidCapability
       if (options.paused === true && MANAGER_ACTION_TIER[safeEnvelope.action.kind] !== 'ceo_confirm') {
         return {
           actionId: safeEnvelope.actionId,
@@ -434,31 +588,22 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         safeEnvelope,
         buildManagerAuthorizationContext(store, projectId, safeEnvelope)
       )
-      if (!decision.allowed) {
-        if (decision.outcome === 'approval_required') {
-          return {
-            actionId: safeEnvelope.actionId,
-            status: 'approval_required',
-            ...(decision.reason ? { reason: decision.reason } : {})
-          }
-        }
-        return {
-          actionId: safeEnvelope.actionId,
-          status: 'rejected',
-          reason: withCode(
-            decision.reason ?? '动作未获授权',
-            decision.code ?? MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED
-          )
-        }
+      if (!decision.allowed) return authorizationReceipt(safeEnvelope.actionId, decision)
+      if (safeEnvelope.action.kind === 'propose_plan_patch') {
+        options.afterPlanPatchAuthorization?.()
       }
 
       try {
         let wakeWorkflow = false
         const receipt = withTransaction(store, (): ManagerActionReceipt => {
-          // 事务内再检查一次幂等：防止同回合并发/重入时漏账。
-          if (isManagerActionRecorded(store, projectId, safeEnvelope.actionId)) {
-            return duplicateActionReceipt(safeEnvelope.actionId)
-          }
+          // 事务内用同一判定再读首次记录：防止同回合并发/重入时重复执行或覆盖账本。
+          const replayReceipt = managerActionReplayReceipt(
+            safeEnvelope,
+            findManagerActionRecord(store, projectId, safeEnvelope.actionId)
+          )
+          if (replayReceipt) return replayReceipt
+          const invalidCapability = invalidPlanPatchCapabilityReceipt(safeEnvelope)
+          if (invalidCapability) return invalidCapability
           // 二次版本校验：从 validate 到事务之间目标可能已经被改变；语义与 manager-actions 一致。
           const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
           if (freshVersion === null) {
@@ -519,6 +664,9 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         }
         return receipt
       } catch (err) {
+        if (err instanceof ManagerActionAuthorizationError) {
+          return authorizationReceipt(safeEnvelope.actionId, err.decision)
+        }
         // 宿主校验拒绝不是执行故障：回执带错误码与每个字段的问题，模型据此修正后用新的 actionId 重新提交
         if (err instanceof PlanInputError || err instanceof PlanPatchError || err instanceof PlanValidationError) {
           return rejectedByHost(safeEnvelope.actionId, err.issues[0]?.code ?? 'PLAN_PROPOSAL_INVALID', err.message, err.issues)

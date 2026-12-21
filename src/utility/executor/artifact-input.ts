@@ -270,7 +270,7 @@ function sourceForAsset(asset: Asset, parentTargetId: string | null): InputArtif
  */
 export function preflightArtifactInputs(
   store: AdeStore,
-  scope: { projectId: string; parentTaskId?: string | null },
+  scope: { projectId: string; parentTaskId?: string | null; taskId?: string | null },
   execution: Pick<TaskExecution, 'inputArtifactIds' | 'runtimeMode'> & Partial<Pick<TaskExecution, 'executorId' | 'expectedOutputs'>>
 ): {
   issues: InputArtifactPreflightIssue[]
@@ -300,7 +300,10 @@ export function preflightArtifactInputs(
     byteLength: number | null
   }> = []
   const mode = execution.runtimeMode === 'workspace' ? 'workspace' : 'inference'
-  const parent = scope.parentTaskId ? store.getTask(scope.parentTaskId) : null
+  const dependencyCount = scope.taskId ? store.listTaskDependencies(scope.taskId).length : 0
+  const parent = dependencyCount <= 1 && scope.parentTaskId && scope.parentTaskId !== scope.taskId
+    ? store.getTask(scope.parentTaskId)
+    : null
   const parentTargetId = parent?.projectId === scope.projectId ? (parent.targetArtifactId ?? null) : null
   const candidates: Array<{ id: string; explicit: boolean }> = []
   const seen = new Set<string>()
@@ -468,7 +471,7 @@ export function withWorkspaceReadRanges(
 export function loadArtifactInputs(
   store: AdeStore,
   // 只用到项目与上游两个字段：尚无 Task 行的调用方（工作流试算）也能走同一条读取路径
-  task: Pick<Task, 'projectId' | 'parentTaskId'>,
+  task: Pick<Task, 'projectId' | 'parentTaskId'> & Partial<Pick<Task, 'id'>>,
   execution: TaskExecution
 ): {
   artifacts: InputArtifact[]
@@ -481,7 +484,7 @@ export function loadArtifactInputs(
 } {
   const preflight = preflightArtifactInputs(
     store,
-    { projectId: task.projectId, parentTaskId: task.parentTaskId },
+    { projectId: task.projectId, parentTaskId: task.parentTaskId, taskId: task.id ?? null },
     execution
   )
   const firstIssue = preflight.issues[0]

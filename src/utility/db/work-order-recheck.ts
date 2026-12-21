@@ -103,12 +103,14 @@ export function collectWorkOrderRecheckState(
   const tasks = listWorkOrderProjectTasks(store, order.projectId).map((task) => {
     // Keep the historical key for the first failure, then identify each subsequent transition.
     const failures = linkedIds.has(task.id) && task.status === 'failed' ? recentFailures.all(task.id) : []
+    const dependencies = store.listTaskDependencies(task.id)
     return {
       failureTransitionId: failures.length > 1 ? String(failures[0].id) : undefined,
       id: task.id,
       title: task.title,
       status: task.status,
-      parentTaskId: task.parentTaskId,
+      parentTaskId: dependencies.length === 1 ? dependencies[0]!.upstreamTaskId : null,
+      dependsOnTaskIds: dependencies.map((dependency) => dependency.upstreamTaskId),
       assignee: task.assignee,
       estimatedCostUsd: task.estimatedCostUsd,
       actualCostUsd: task.actualCostUsd,

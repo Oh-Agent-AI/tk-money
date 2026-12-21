@@ -156,6 +156,13 @@ import {
   updateAccountStage
 } from './account-tracks'
 import { createTask, getTask, listTasks, updateTask, updateTaskStatus } from './tasks'
+import {
+  listTaskDependencies,
+  listTaskDependents,
+  replaceTaskDependencies,
+  type ReplaceTaskDependenciesInput,
+  type TaskDependencyRecord
+} from './task-dependencies'
 import { reviewTask, transitionTask } from './task-lifecycle'
 import {
   clearProjectRuntimeBinding,
@@ -250,6 +257,15 @@ export type {
 } from './store-shared'
 export type { CreateBotMessageInput } from './bot-messages'
 export type { BotStateRecord } from './bot-state'
+export type {
+  ReplaceTaskDependenciesInput,
+  TaskDependencyInput,
+  TaskDependencyRecord
+} from './task-dependencies'
+export {
+  TASK_DEPENDENCY_SOURCE_EXPLICIT,
+  TASK_DEPENDENCY_SOURCE_INPUT
+} from './task-dependencies'
 export type {
   CreateKeyResultInput,
   CreateObjectiveInput,
@@ -468,6 +484,18 @@ export class AdeStore {
 
   createTask(input: CreateTaskInput): Task {
     return createTask(this, input)
+  }
+
+  listTaskDependencies(taskId: string): TaskDependencyRecord[] {
+    return listTaskDependencies(this, taskId)
+  }
+
+  listTaskDependents(projectId: string, upstreamTaskId: string): TaskDependencyRecord[] {
+    return listTaskDependents(this, projectId, upstreamTaskId)
+  }
+
+  replaceTaskDependencies(input: ReplaceTaskDependenciesInput): TaskDependencyRecord[] {
+    return replaceTaskDependencies(this, input)
   }
 
   updateTask(input: UpdateTaskInput): Task {

@@ -18,6 +18,7 @@ import {
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../okr/service'
 import { appendBotText, appendNeedsYou, openTaskAction } from './messages'
+import { resolveTaskDependencies } from './dependency-gate'
 import type { BotTaskRunner } from './workflow'
 
 export interface BotActionContext {
@@ -58,10 +59,12 @@ function cancelTaskBranch(ctx: BotActionContext, rootTaskId: string, note?: stri
   const allTasks = project ? ctx.store.listTasks(project) : []
   const childrenByParent = new Map<string, string[]>()
   for (const task of allTasks) {
-    if (!task.parentTaskId) continue
-    const siblings = childrenByParent.get(task.parentTaskId) ?? []
+    const dependencies = resolveTaskDependencies(ctx.store, task)
+    if (dependencies.length !== 1) continue
+    const parentId = dependencies[0].upstreamTaskId
+    const siblings = childrenByParent.get(parentId) ?? []
     siblings.push(task.id)
-    childrenByParent.set(task.parentTaskId, siblings)
+    childrenByParent.set(parentId, siblings)
   }
 
   const cancelled: string[] = []

@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import type { AccountStage, PlanPreview, PlanPreviewItem, Project, SkillMeta } from '../../shared/contracts'
 import type { ManagerPlanItem, ManagerPlanProposal } from '../../shared/manager-contracts'
 import { stampPreviewItem } from '../../shared/execution'
+import { normalizeDependencyKeys } from '../../shared/dependency-keys'
 import type { AdeStore } from '../db/store'
 import { proposeBrowserSourceCandidatesFromPlan } from './browser-source-discovery'
 import { preparePlanObjective } from './objective-proposal'
@@ -20,6 +21,7 @@ import {
   PLAN_ISSUE_CODES,
   formatPlanIssues,
   validatePlanItem,
+  validateWorkflowTaskBindings,
   type PlanValidationScope
 } from './plan-validation'
 
@@ -44,10 +46,11 @@ export function normalizeManagerPlanItemForHost(
   store: AdeStore,
   projectId: string,
   item: ManagerPlanItem,
-  scope: PlanValidationScope = projectPlanScope()
+  scope: PlanValidationScope = projectPlanScope(),
+  options: { allowTaskBindings?: boolean } = {}
 ): PlanPreviewItem {
   const validated = validatePlanItem(
-    { store, projectId, stage: 'preview', scope },
+    { store, projectId, stage: 'preview', scope, allowTaskBindings: options.allowTaskBindings === true },
     {
       ...item,
       execution: item.execution ?? undefined,
@@ -97,7 +100,9 @@ export function buildPlanPreviewFromManagerProposal(
   })
   let items: PlanPreviewItem[]
   try {
-    items = proposal.items.map((item) => normalizeManagerPlanItemForHost(store, projectId, item, scope))
+    items = proposal.items.map((item) =>
+      normalizeManagerPlanItemForHost(store, projectId, item, scope, { allowTaskBindings: true })
+    )
   } catch (error) {
     // HC-08：自由文本与模型提案里的网址不能直接当授权。校验失败时只把未授权来源记为
     // 待 CEO 审批的候选（pending）；这份计划仍被拒绝，直到 CEO 明确批准后重新规划。
@@ -120,16 +125,25 @@ export function buildPlanPreviewFromManagerProposal(
   }
   const stamped = items.map((item) => stampPreviewItem(item, false))
   validatePlanGraph(stamped)
+  const bindingIssues = validateWorkflowTaskBindings(stamped)
+  if (bindingIssues.length > 0) {
+    throw new PlanInputError(bindingIssues[0]!.code, formatPlanIssues(bindingIssues), bindingIssues)
+  }
+  const normalized = stamped.map((item) => ({
+    ...item,
+    dependsOnKey: item.dependsOnKey?.trim() || null,
+    ...(item.dependsOnKeys !== undefined ? { dependsOnKeys: normalizeDependencyKeys(item) } : {})
+  }))
 
   const accountStageSnapshot: Record<string, AccountStage> = {}
-  for (const item of stamped) {
+  for (const item of normalized) {
     if (!item.accountTrackId) continue
     const account = store.getAccountTrack(item.accountTrackId)
     if (account) accountStageSnapshot[item.accountTrackId] = account.stage
   }
 
   const totalEstimatedCostUsd =
-    Math.round(stamped.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
+    Math.round(normalized.reduce((sum, item) => sum + item.estimatedCostUsd, 0) * 100) / 100
   const prompt = input.prompt?.trim() || proposal.summary.trim() || 'Manager 计划提案'
   const preview: PlanPreview = {
     previewToken: `plan_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -138,7 +152,7 @@ export function buildPlanPreviewFromManagerProposal(
     prompt,
     scope: {},
     summary: proposal.summary.trim() || 'Manager 计划提案',
-    items: stamped,
+    items: normalized,
     totalEstimatedCostUsd,
     accountStageSnapshot,
     warnings: [],
@@ -154,7 +168,7 @@ export function buildPlanPreviewFromManagerProposal(
 
   // 目标已确认的提案在展示前就校验局部 KR 引用；待确认提案仍会成卡，但确认时被宿主拒绝。
   if (preview.objectiveProposal?.needsConfirmation !== true) {
-    preparePlanObjective({ store, projectId, preview, items: stamped })
+    preparePlanObjective({ store, projectId, preview, items: normalized })
   }
   rememberPlanPreview(preview, store, 'manager')
   return preview

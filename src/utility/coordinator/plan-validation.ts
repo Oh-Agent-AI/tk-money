@@ -15,6 +15,7 @@ import type {
   AccountStage,
   AccountTrack,
   AgentRole,
+  PlanPreviewItem,
   SkillMeta,
   Task,
   TaskExecution,
@@ -39,7 +40,8 @@ import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-obser
 import { selectHostExecutionRuntimeMode } from '../../shared/execution-routing'
 import { hostNativeSessionPolicy } from './host-native-session-policy'
 import { WORKFLOW_KIT_PLANNING_ENV, workflowKitPolicy } from './workflow-kit-policy'
-import { checkWorkflowPlanItem, WORKFLOW_PLAN_ISSUE_CODES } from '../executor/workflow-kit-service'
+import { checkWorkflowPlanItem, outputKindFor, WORKFLOW_PLAN_ISSUE_CODES } from '../executor/workflow-kit-service'
+import { builtinKitCatalog } from '../kits'
 import type { AdeStore } from '../db/store'
 
 export { browserOriginsInRequest } from '../../shared/browser-source-authorization'
@@ -123,6 +125,8 @@ export interface PlanValidationContext {
   projectId: string
   stage: PlanValidationStage
   scope: PlanValidationScope
+  /** A1 初始计划/预览/确认：允许识别 from=task 图边；直接创建与执行入口保持禁用。 */
+  allowTaskBindings?: boolean
   /** 测试可注入的当前时间，用于核对授权期限。 */
   now?: Date
 }
@@ -287,7 +291,11 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       '明确选择执行方式和预期交付；交由人工处理的任务选择 human。')
     return { issues, item: null }
   }
-  const parsed = parseProposedExecution(draft.execution, { skillIds: draft.skills ?? [] })
+  const parsed = parseProposedExecution(
+    draft.execution,
+    { skillIds: draft.skills ?? [] },
+    { allowTaskBindings: ctx.allowTaskBindings === true }
+  )
   if ('error' in parsed) {
     for (const contractIssue of parsed.issues) {
       add(PLAN_ISSUE_CODES.EXECUTION_CONTRACT_INVALID,
@@ -352,8 +360,9 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     }
   }
   // 工作流 Kit 任务（05D D1）：宿主开关关闭时一律拒绝，不改写成其他执行方式；
-  // 打开后按目录核对 Kit、绑定与输出，全部通过才做静态试算并把结果盖在任务项上。
+  // 打开后按目录核对 Kit、绑定与输出；无任务输入的合法项才生成静态试算并盖在任务项上。
   let workflowTrial: WorkflowTrialSummary | undefined
+  const hasTaskBindings = Object.values(execution.workflow?.bindings ?? {}).some((binding) => binding.from === 'task')
   if (execution.executorId === WORKFLOW_KIT_EXECUTOR_ID || execution.workflow) {
     if (!workflowKitPolicy().planning) {
       add(PLAN_ISSUE_CODES.WORKFLOW_KIT_DISABLED, 'execution.executorId',
@@ -362,7 +371,8 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     } else {
       const checked = checkWorkflowPlanItem({ store, projectId, execution })
       for (const issue of checked.issues) add(issue.code, issue.field, issue.reason, issue.resolution)
-      workflowTrial = checked.trial ?? undefined
+      // A1 不生成无法解析任务输入的试算回执；Kit、端口与输出检查仍走上面的既有工作流校验。
+      workflowTrial = hasTaskBindings ? undefined : (checked.trial ?? undefined)
     }
   }
 
@@ -371,8 +381,11 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
     add(PLAN_ISSUE_CODES.HUMAN_CHANNEL_REQUIRED, 'execution.mode', '渠道与发布任务需要人工执行', '将执行方式设为 human。')
   }
   if (dispatch.kind === 'blocked') {
-    add(PLAN_ISSUE_CODES.EXECUTION_UNSUPPORTED, 'execution', dispatch.reason,
-      '选择支持该交付的执行器，或把不同交付拆成独立任务。')
+    const planningOnlyTaskHandoff = ctx.allowTaskBindings === true && hasTaskBindings && dispatch.reason.includes('from=task')
+    if (!planningOnlyTaskHandoff) {
+      add(PLAN_ISSUE_CODES.EXECUTION_UNSUPPORTED, 'execution', dispatch.reason,
+        '选择支持该交付的执行器，或把不同交付拆成独立任务。')
+    }
   } else if (dispatch.kind === 'human') {
     if (isPublishTask && execution.expectedOutputs.length > 0) {
       add(PLAN_ISSUE_CODES.PUBLISH_OUTPUT_UNSUPPORTED, 'execution.expectedOutputs', '发布回执通过发布登记验收',
@@ -457,6 +470,58 @@ export function validatePlanItem(ctx: PlanValidationContext, draft: PlanItemDraf
       ...(workflowTrial ? { workflowTrial } : {})
     }
   }
+}
+
+export type WorkflowDependencyPlanItem = Pick<
+  PlanPreviewItem,
+  'key' | 'title' | 'dependsOnKey' | 'dependsOnKeys' | 'execution'
+>
+
+/** A1 只核对计划期可判定的任务绑定；实际输入快照、文件交接与执行仍属于 A2。 */
+export function validateWorkflowTaskBindings(items: readonly WorkflowDependencyPlanItem[]): PlanIssue[] {
+  const issues: PlanIssue[] = []
+  const byKey = new Map(items.map((item) => [item.key.trim(), item]))
+  for (const item of items) {
+    const workflow = item.execution?.workflow
+    if (!workflow || workflow.method.source !== 'kit') continue
+    const lookup = builtinKitCatalog().lookup(workflow.method.kitId, workflow.method.version)
+    if (lookup.status !== 'ok') continue
+    for (const [port, binding] of Object.entries(workflow.bindings)) {
+      if (binding.from !== 'task') continue
+      const taskKey = item.key.trim()
+      const field = `execution.workflow.bindings.${port}.outputKey`
+      const upstream = byKey.get(binding.taskKey.trim())
+      if (!upstream) continue
+      const output = upstream.execution?.expectedOutputs.find((candidate) => candidate.key === binding.outputKey.trim())
+      if (!output) {
+        issues.push({
+          code: WORKFLOW_PLAN_ISSUE_CODES.WORKFLOW_BINDING_INVALID,
+          severity: 'block',
+          field,
+          taskKey,
+          reason: `上游任务「${binding.taskKey.trim()}」没有声明输出「${binding.outputKey.trim()}」`,
+          resolution: '在上游 execution.expectedOutputs 声明该输出，或改用已声明的输出 key。',
+          retryable: false
+        })
+        continue
+      }
+      const inputSchema = lookup.summary.inputs[port]
+      if (inputSchema === undefined) continue
+      const expectedKind = outputKindFor(inputSchema)
+      if (output.kind !== expectedKind) {
+        issues.push({
+          code: WORKFLOW_PLAN_ISSUE_CODES.WORKFLOW_BINDING_INVALID,
+          severity: 'block',
+          field,
+          taskKey,
+          reason: `输入端口「${port}」类型不符：需要 ${expectedKind}，上游输出「${output.key}」是 ${output.kind}`,
+          resolution: `改用种类为 ${expectedKind} 的上游输出，或调整 Kit 输入绑定。`,
+          retryable: false
+        })
+      }
+    }
+  }
+  return issues
 }
 
 /**

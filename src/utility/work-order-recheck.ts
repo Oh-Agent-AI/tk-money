@@ -56,10 +56,12 @@ function shortHash(value: string): string {
 function descendantsOf(tasks: readonly WorkOrderRecheckTaskState[], taskId: string): string[] {
   const children = new Map<string, string[]>()
   for (const task of tasks) {
-    if (!task.parentTaskId) continue
-    const list = children.get(task.parentTaskId) ?? []
-    list.push(task.id)
-    children.set(task.parentTaskId, list)
+    const parents = task.dependsOnTaskIds ?? (task.parentTaskId ? [task.parentTaskId] : [])
+    for (const parentId of parents) {
+      const list = children.get(parentId) ?? []
+      list.push(task.id)
+      children.set(parentId, list)
+    }
   }
   const out: string[] = []
   const queue = [taskId]

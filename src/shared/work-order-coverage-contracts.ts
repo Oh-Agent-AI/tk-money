@@ -47,6 +47,12 @@ export interface WorkOrderCoverageTask {
   title: string
   status: TaskStatus
   parentTaskId: string | null
+  /** D5 的完整有序上游；旧数据省略时按 parentTaskId 单链读取。 */
+  dependsOnTaskIds?: string[]
+  /** 含输入隐含边时旧单父写入口必须拒绝，不能借改父项删除输入约束。 */
+  hasInputDependencies?: boolean
+  /** 多前置由 D5 关系图管理；旧单父补丁入口据此拒绝覆盖整张依赖集合。 */
+  dependencyCount?: number
   assignee?: string | null
   estimatedCostUsd?: number | null
   actualCostUsd?: number | null
@@ -170,6 +176,7 @@ export interface WorkOrderTaskAvailabilityEntry {
   title: string
   status: TaskStatus
   parentTaskId: string | null
+  dependsOnTaskIds?: string[]
   availability: WorkOrderTaskAvailability
   reason: string | null
   /** 导致阻塞（cancelled/failed/缺失）的依赖祖先。 */

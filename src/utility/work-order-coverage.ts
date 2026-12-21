@@ -88,6 +88,10 @@ function stateReason(state: WorkOrderCoveragePathState, entry: WorkOrderTaskAvai
   return '任务已完成，但没有合格证据不算 verified'
 }
 
+function dependencyTaskIdsOf(task: WorkOrderCoverageTask): string[] {
+  return task.dependsOnTaskIds ?? (task.parentTaskId ? [task.parentTaskId] : [])
+}
+
 function computeTaskAvailability(
   task: WorkOrderCoverageTask,
   tasksById: Map<string, WorkOrderCoverageTask>,
@@ -96,52 +100,57 @@ function computeTaskAvailability(
   const dependencyChain: string[] = []
   const blockedBy: string[] = []
   const waitingOn: string[] = []
+  const directDependencies = dependencyTaskIdsOf(task)
   const base = {
     taskId: task.id,
     title: task.title,
     status: task.status,
-    parentTaskId: task.parentTaskId
+    parentTaskId: task.parentTaskId,
+    dependsOnTaskIds: directDependencies
   }
   if (task.status === 'cancelled' || task.status === 'failed' || task.status === 'done') {
     return { ...base, availability: task.status, reason: null, blockedByTaskIds: [], waitingOnTaskIds: [], dependencyChain }
   }
-  const seen = new Set<string>([task.id])
-  let cursor: WorkOrderCoverageTask = task
+  const visiting = new Set<string>([task.id])
   let blockedReason: string | null = null
-  while (cursor.parentTaskId) {
-    const parentId = cursor.parentTaskId
-    dependencyChain.push(parentId)
-    if (seen.has(parentId)) {
-      blockedReason = '任务依赖形成环路: ' + dependencyChain.join(' -> ')
-      blockedBy.push(parentId)
-      break
+  const visit = (cursor: WorkOrderCoverageTask, chain: string[]): void => {
+    for (const parentId of dependencyTaskIdsOf(cursor)) {
+      if (!dependencyChain.includes(parentId)) dependencyChain.push(parentId)
+      if (visiting.has(parentId)) {
+        blockedReason = '任务依赖形成环路: ' + [...chain, parentId].join(' -> ')
+        blockedBy.push(parentId)
+        return
+      }
+      const parent = tasksById.get(parentId)
+      if (!parent) {
+        blockedReason = '上游任务不存在: ' + parentId
+        blockedBy.push(parentId)
+        return
+      }
+      if (parent.projectId !== projectId) {
+        blockedReason = '上游任务不属于当前项目: ' + parentId
+        blockedBy.push(parentId)
+        return
+      }
+      if (parent.status === 'cancelled') {
+        blockedReason = '上游任务已取消: ' + parent.title
+        blockedBy.push(parentId)
+        return
+      }
+      if (parent.status === 'failed') {
+        blockedReason = '上游任务失败: ' + parent.title
+        blockedBy.push(parentId)
+        return
+      }
+      if (parent.status === 'done') continue
+      if (!waitingOn.includes(parentId)) waitingOn.push(parentId)
+      visiting.add(parentId)
+      visit(parent, [...chain, parentId])
+      visiting.delete(parentId)
+      if (blockedReason !== null) return
     }
-    seen.add(parentId)
-    const parent = tasksById.get(parentId)
-    if (!parent) {
-      blockedReason = '上游任务不存在: ' + parentId
-      blockedBy.push(parentId)
-      break
-    }
-    if (parent.projectId !== projectId) {
-      blockedReason = '上游任务不属于当前项目: ' + parentId
-      blockedBy.push(parentId)
-      break
-    }
-    if (parent.status === 'cancelled') {
-      blockedReason = '上游任务已取消: ' + parent.title
-      blockedBy.push(parentId)
-      break
-    }
-    if (parent.status === 'failed') {
-      blockedReason = '上游任务失败: ' + parent.title
-      blockedBy.push(parentId)
-      break
-    }
-    if (parent.status === 'done') break
-    waitingOn.push(parentId)
-    cursor = parent
   }
+  visit(task, [task.id])
   if (blockedReason !== null) {
     return { ...base, availability: 'blocked', reason: blockedReason, blockedByTaskIds: blockedBy, waitingOnTaskIds: [], dependencyChain }
   }
@@ -707,10 +716,12 @@ export function computeWorkOrderCoverage(
   }
   const childrenByParent = new Map<string, string[]>()
   for (const task of tasksById.values()) {
-    if (!task.parentTaskId || (reportTaskIds && !reportTaskIds.has(task.id))) continue
-    const list = childrenByParent.get(task.parentTaskId) ?? []
-    list.push(task.id)
-    childrenByParent.set(task.parentTaskId, list)
+    if (reportTaskIds && !reportTaskIds.has(task.id)) continue
+    for (const parentId of dependencyTaskIdsOf(task)) {
+      const list = childrenByParent.get(parentId) ?? []
+      list.push(task.id)
+      childrenByParent.set(parentId, list)
+    }
   }
   const affectedQueue = [...affectedTaskSet]
   while (affectedQueue.length > 0) {
@@ -786,12 +797,14 @@ function isAncestorOf(
   candidateAncestorId: string
 ): boolean {
   const seen = new Set<string>()
-  let cursor: WorkOrderCoverageTask | undefined = tasksById.get(taskId)
-  while (cursor?.parentTaskId) {
-    if (cursor.parentTaskId === candidateAncestorId) return true
-    if (seen.has(cursor.parentTaskId)) return false
-    seen.add(cursor.parentTaskId)
-    cursor = tasksById.get(cursor.parentTaskId)
+  const pending = [...(tasksById.get(taskId) ? dependencyTaskIdsOf(tasksById.get(taskId)!) : [])]
+  while (pending.length > 0) {
+    const parentId = pending.shift()!
+    if (parentId === candidateAncestorId) return true
+    if (seen.has(parentId)) continue
+    seen.add(parentId)
+    const parent = tasksById.get(parentId)
+    if (parent) pending.push(...dependencyTaskIdsOf(parent))
   }
   return false
 }
@@ -854,7 +867,9 @@ export function simulateWorkOrderPatch(
     while (queue.length > 0) {
       const parentId = queue.shift() as string
       for (const child of simTasks.values()) {
-        if (child.parentTaskId !== parentId) continue
+        const childDependencies = dependencyTaskIdsOf(child)
+        if (!childDependencies.includes(parentId)) continue
+        if (childDependencies.length > 1) continue
         if (child.status !== 'todo') continue
         const childFrom = child.status
         child.status = 'cancelled'
@@ -934,6 +949,9 @@ export function simulateWorkOrderPatch(
       }
       case 'set_dependency': {
         const task = requireTask(operation.taskId)
+        if ((task.dependencyCount ?? (task.parentTaskId ? 1 : 0)) > 1 || task.hasInputDependencies) {
+          failCoverage(C.PATCH_INVALID, '多前置或含输入绑定的任务不能通过旧单父 set_dependency 覆盖依赖；请使用 PlanPatch.update_dependencies')
+        }
         if (!LIVE_STATUSES.includes(task.status)) {
           failCoverage(C.PATCH_TASK_STATE_INVALID, '只能修改尚未结束任务的依赖，当前状态: ' + task.status)
         }
@@ -943,23 +961,18 @@ export function simulateWorkOrderPatch(
           const parent = simTasks.get(newParentId)
           if (!parent) failCoverage(C.PATCH_TASK_NOT_FOUND, '依赖任务不存在: ' + newParentId, { taskId: newParentId })
           if (parent.projectId !== input.projectId) failCoverage(C.PATCH_INVALID, '依赖任务不属于当前项目')
-          const seen = new Set<string>()
-          let cursor: WorkOrderCoverageTask | undefined = parent
-          while (cursor) {
-            if (cursor.id === task.id) {
-              failCoverage(C.PATCH_DEPENDENCY_CYCLE, '设置依赖会形成环路', {
-                taskId: task.id,
-                parentTaskId: newParentId
-              })
-            }
-            if (seen.has(cursor.id)) break
-            seen.add(cursor.id)
-            cursor = cursor.parentTaskId ? simTasks.get(cursor.parentTaskId) : undefined
+          if (isAncestorOf(simTasks, newParentId, task.id)) {
+            failCoverage(C.PATCH_DEPENDENCY_CYCLE, '设置依赖会形成环路', {
+              taskId: task.id,
+              parentTaskId: newParentId
+            })
           }
         }
         if (task.parentTaskId !== newParentId) {
           const fromParentTaskId = task.parentTaskId
           task.parentTaskId = newParentId
+          task.dependsOnTaskIds = newParentId ? [newParentId] : []
+          task.dependencyCount = newParentId ? 1 : 0
           taskChanges.push({
             operationIndex: currentOperationIndex,
             taskId: task.id,
@@ -1066,10 +1079,11 @@ export function simulateWorkOrderPatch(
   addCriterionPaths(before.criteria.filter((item) => closedGapCriterionIds.includes(item.criterionId)))
   const childrenByParent = new Map<string, string[]>()
   for (const task of simTasks.values()) {
-    if (!task.parentTaskId) continue
-    const list = childrenByParent.get(task.parentTaskId) ?? []
-    list.push(task.id)
-    childrenByParent.set(task.parentTaskId, list)
+    for (const parentId of dependencyTaskIdsOf(task)) {
+      const list = childrenByParent.get(parentId) ?? []
+      list.push(task.id)
+      childrenByParent.set(parentId, list)
+    }
   }
   const affectedQueue = [...affectedTaskSet]
   while (affectedQueue.length > 0) {

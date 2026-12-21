@@ -348,3 +348,33 @@ describe('accepted artifact and artifact input handoff', () => {
     }
   })
 })
+
+
+describe('D5-A1 multi-parent compatibility', () => {
+  it('does not interpret the fail-closed parent sentinel as an implicit input', () => {
+    const { store, project } = setup()
+    try {
+      const producer = createMultiOutputProducer(store, project.id)
+      const second = store.createTask({
+        projectId: project.id,
+        title: '第二上游',
+        agentRole: 'coordinator',
+        execution: genericDocumentExecution()
+      })
+      markTaskDone(store, second.id)
+      const child = store.createTask({
+        projectId: project.id,
+        title: '多前置下游未声明输入端口',
+        agentRole: 'coordinator',
+        dependsOnTaskIds: [producer.task.id, second.id],
+        execution: genericDocumentExecution([])
+      })
+      expect(child.parentTaskId).toBe(child.id)
+      const loaded = loadArtifactInputs(store, child, child.execution!)
+      expect(loaded.artifacts).toEqual([])
+      expect(loaded.references).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+})

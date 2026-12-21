@@ -12,6 +12,7 @@ import {
 import type { BotMessage, OkrDraft, PlanPreviewItem, PlanPreviewState } from '@shared/contracts'
 import type { ManagerKeyResultProposal, ObjectiveProposal } from '@shared/manager-contracts'
 import { executionBadge } from '@shared/execution'
+import { mergedDependencyKeys } from '@shared/dependency-keys'
 import { ROLE_META } from '@renderer/components/task-card/meta'
 import { formatMetricValue } from '@renderer/components/okr/okr-helpers'
 import { useAdeStore } from '@renderer/store/useAdeStore'
@@ -27,6 +28,7 @@ const BADGE_CLASS = {
 }
 
 function ItemBadges({ item }: { item: PlanPreviewItem }) {
+  const dependencyKeys = mergedDependencyKeys(item, item.execution)
   return (
     <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
       <span className={`px-1.5 py-0.5 rounded-md border ${ROLE_META[item.agentRole].className}`}>
@@ -49,9 +51,12 @@ function ItemBadges({ item }: { item: PlanPreviewItem }) {
       {!item.executorSupported && (
         <span className={`px-1.5 py-0.5 rounded-md border ${BADGE_CLASS.executor}`}>执行器未接入</span>
       )}
-      {item.dependsOnKey && (
-        <span className={`px-1.5 py-0.5 rounded-md border ${BADGE_CLASS.depends}`} title={item.dependsOnKey}>
-          依赖 {item.dependsOnKey}
+      {dependencyKeys.length > 0 && (
+        <span
+          className={`px-1.5 py-0.5 rounded-md border ${BADGE_CLASS.depends}`}
+          title={dependencyKeys.join('、')}
+        >
+          依赖 {dependencyKeys.join('、')}
         </span>
       )}
     </div>

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 42
+export const SCHEMA_VERSION = 43
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2178,6 +2178,73 @@ const MIGRATIONS: MigrationSpec[] = [
           ON workflow_item_outputs(asset_id);
       `)
     }
+  },
+  {
+    version: 43,
+    name: 'task_dependencies_v43',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          upstream_task_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+          source_mask INTEGER NOT NULL CHECK (source_mask > 0),
+          UNIQUE (project_id, task_id, upstream_task_id),
+          UNIQUE (project_id, task_id, ordinal)
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_dependencies_task
+          ON task_dependencies(project_id, task_id, ordinal);
+        CREATE INDEX IF NOT EXISTS idx_task_dependencies_upstream
+          ON task_dependencies(project_id, upstream_task_id, task_id);
+      `)
+      db.prepare(`
+        INSERT INTO task_dependencies (project_id, task_id, upstream_task_id, ordinal, source_mask)
+        SELECT project_id, id, parent_task_id, 0, 1
+          FROM tasks
+         WHERE parent_task_id IS NOT NULL
+        ON CONFLICT(project_id, task_id, upstream_task_id)
+        DO UPDATE SET source_mask = task_dependencies.source_mask | excluded.source_mask
+      `).run()
+      db.prepare(`
+        UPDATE tasks
+           SET parent_task_id = tasks.id
+         WHERE (SELECT COUNT(*) FROM task_dependencies d WHERE d.task_id = tasks.id) > 1
+      `).run()
+
+      const reason = '历史任务依赖异常：上游缺失、跨项目或依赖成环；请修复 task_dependencies 中的关系后重试'
+      db.prepare(`
+        WITH RECURSIVE dependency_walk(root_task_id, task_id, upstream_task_id, path) AS (
+          SELECT task_id, task_id, upstream_task_id, ',' || task_id || ','
+            FROM task_dependencies
+          UNION ALL
+          SELECT walk.root_task_id, next.task_id, next.upstream_task_id,
+                 walk.path || next.task_id || ','
+            FROM dependency_walk walk
+            JOIN task_dependencies next ON next.task_id = walk.upstream_task_id
+           WHERE instr(walk.path, ',' || next.task_id || ',') = 0
+        )
+        UPDATE tasks
+           SET blocked_reason = CASE
+             WHEN blocked_reason IS NULL OR trim(blocked_reason) = '' THEN ?
+             WHEN instr(blocked_reason, ?) > 0 THEN blocked_reason
+             ELSE blocked_reason || '；' || ?
+           END
+         WHERE status NOT IN ('done', 'cancelled')
+           AND (
+             EXISTS (
+               SELECT 1
+                 FROM task_dependencies dependency
+                 LEFT JOIN tasks upstream ON upstream.id = dependency.upstream_task_id
+                WHERE dependency.task_id = tasks.id
+                  AND (upstream.id IS NULL OR upstream.project_id <> tasks.project_id)
+             )
+             OR id IN (
+               SELECT root_task_id FROM dependency_walk WHERE upstream_task_id = root_task_id
+             )
+           )
+      `).run(reason, reason, reason)
+    }
   }
 ]
 
@@ -2292,7 +2359,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v41 新增工作流任务的启动记录表，升级前留一份可回退备份
       { exists: hasSchema, version: 41, suffix: 'workflow-task-starts-v41' },
       // v42 新增工作流条目输出表（运行交付），升级前留一份可回退备份
-      { exists: hasSchema, version: 42, suffix: 'workflow-item-outputs-v42' }
+      { exists: hasSchema, version: 42, suffix: 'workflow-item-outputs-v42' },
+      // v43 回填任务依赖并保留异常旧父，升级前留一份可回退备份
+      { exists: hasSchema, version: 43, suffix: 'task-dependencies-v43' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

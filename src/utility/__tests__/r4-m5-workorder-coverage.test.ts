@@ -539,6 +539,26 @@ describe('M5-B 取消与级联模拟（PM-08）', () => {
     )
     expect(cycle.code).toBe('WORK_ORDER_PATCH_DEPENDENCY_CYCLE')
   })
+
+  it('D5：set_dependency 沿完整多前置图拒绝穿过多链节点的环，关系与版本不变', () => {
+    const order = makeActiveOrder([registeredCriterion()])
+    const q = makeTask('Q')
+    const t = makeTask('T')
+    const m = makeTask('M：多前置', { dependsOnTaskIds: [q.id, t.id] })
+    const p = makeTask('P：依赖 M', { parentTaskId: m.id })
+    const before = getWorkOrder(store, order.id)!.revision
+    const patch: WorkOrderPatch = {
+      orderId: order.id,
+      expectedRevision: before,
+      reason: '制造 T → P → M → T 的多链环',
+      operations: [{ type: 'set_dependency', taskId: t.id, parentTaskId: p.id }]
+    }
+
+    const error = expectCoverageError(() => applyWorkOrderPatch(store, patch, { now: NOW }))
+    expect(error.code).toBe('WORK_ORDER_PATCH_DEPENDENCY_CYCLE')
+    expect(store.listTaskDependencies(t.id)).toEqual([])
+    expect(getWorkOrder(store, order.id)!.revision).toBe(before)
+  })
 })
 
 describe('M5-B 版本门槛与输入完整性', () => {

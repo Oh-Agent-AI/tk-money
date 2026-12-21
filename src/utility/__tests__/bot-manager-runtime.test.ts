@@ -206,15 +206,13 @@ describe('Manager 回合运行器', () => {
     expect(isManagerActionRecorded(store, projectId, 'a1')).toBe(true)
     expect(store.getTask(task.id)?.status).toBe('todo')
 
-    // 新回合重复提交同一个 actionId：命中跨回合幂等账本，不再调用执行循环
+    // 新回合重投同一份动作：命中跨回合幂等账本并返回首次原回执，不再调用执行循环
     const second = await runner.run({ projectId, text: '继续推进', binding: BINDING })
-    expect(second.result.receipts).toHaveLength(1)
-    expect(second.result.receipts[0].status).toBe('rejected')
-    expect(second.result.receipts[0].reason).toContain('duplicate:')
+    expect(second.result.receipts).toEqual(result.receipts)
     expect(starts).toBe(1)
   })
 
-  it('同一回合内重复提交的 actionId 只生效一次，其余按重复拒绝', async () => {
+  it('同一回合内重复提交的 actionId 只生效一次，重投返回首次原回执', async () => {
     const { store, projectId } = setup()
     updateManagerSettings(store, projectId, {
       enabled: true,
@@ -245,8 +243,8 @@ describe('Manager 回合运行器', () => {
 
     expect(result.receipts).toHaveLength(2)
     expect(result.receipts[0].status).toBe('applied')
-    expect(result.receipts[1].status).toBe('rejected')
-    expect(result.receipts[1].reason).toContain('duplicate:')
+    expect(result.receipts[1]).toEqual(result.receipts[0])
+    expect(result.budgetState.toolActions).toBe(1)
     expect(starts).toBe(1)
     expect(readManagerActionUsage(store, projectId)).toEqual({
       recoveryAttemptsUsed: 0,

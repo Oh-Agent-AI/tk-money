@@ -1,8 +1,8 @@
 /**
  * 05D D2：工作流任务的启动路径（05D 规格 §4「计划与运行是两次核对」「启动和调度」）。
  *
- * Project Loop 对一项已确认的工作流任务调用这里：重新核对（目录、绑定、输出、就绪度）→ 落启动记录、
- * 认领任务 → 经本项目宿主的协调器登记运行 → 返回关联。登记之后协调器在后台推进，调用方立即拿到结果、
+ * Project Loop 对一项已确认的工作流任务调用这里：重新核对（目录、绑定、输出、就绪度）→ 在同一同步事务
+ * 落启动记录并认领任务 → 经本项目宿主的协调器登记运行 → 返回关联。登记之后协调器在后台推进，调用方立即拿到结果、
  * 让出调度槽；这里不在任何数据库事务里等待 Agent。
  *
  * 幂等：同一任务同一内容的启动复用同一行启动记录（同一个请求号）；并发由协调器与数据库的唯一约束裁决，
@@ -14,6 +14,12 @@ import type { Task, TaskStatus, WorkflowAcceptedResult } from '../../shared/cont
 import { WORKFLOW_KIT_START_ENV, workflowStartDisabledReason } from '../../shared/execution'
 import { workflowKitPolicy } from '../coordinator/workflow-kit-policy'
 import { evaluateDependency } from '../bot/dependency-gate'
+import {
+  captureTaskClaimSnapshot,
+  claimTaskWithFence,
+  revalidateTaskClaim,
+  TaskDependencyBlockedError
+} from './task-claim'
 import { listProductionReservations } from '../db/actual-costs'
 import {
   countWorkflowReturns,
@@ -84,6 +90,8 @@ export interface WorkflowStartRejected {
 export type WorkflowStartOutcome = WorkflowStartAccepted | WorkflowStartRejected
 
 export interface WorkflowStartOptions {
+  /** 同步竞争测试钩子：在最终原子领取或恢复复核前执行，不得返回 Promise。 */
+  readonly beforeClaim?: () => void
   /**
    * 运行停靠之后调用（全部条目不再推进：结束、失败或停下等人决定）。调用方据此把运行状态回写到任务。
    * 只有本次确实在这个进程里启动的运行才会调用；拿回原运行关联的那一方不负责观察它。
@@ -175,6 +183,13 @@ interface PreparedStart {
 type Prepared = { readonly ok: true; readonly prepared: PreparedStart } | {
   readonly ok: false
   readonly rejection: WorkflowStartRejected
+}
+
+class WorkflowClaimPreparationError extends Error {
+  constructor(readonly rejection: WorkflowStartRejected) {
+    super(rejection.reason)
+    this.name = 'WorkflowClaimPreparationError'
+  }
 }
 
 /** 重新核对并建出这次启动的试算：计划与运行是两次核对，确认过的任务启动前再核对一遍。全程只读。 */
@@ -548,6 +563,7 @@ export function startWorkflowTask(
       '按普通任务执行'
     )
   }
+  const claimSnapshot = captureTaskClaimSnapshot(store, task)
   const prepared = prepare(store, task)
   if (!prepared.ok) return prepared.rejection
 
@@ -562,24 +578,43 @@ export function startWorkflowTask(
     }
   }
 
-  // 先落启动记录、再认领：两步之间崩溃时记录停在 claiming 而任务仍是 todo，下一次启动沿用同一行。
-  // 认领被守卫拒绝时（未解除的停止阻断等）任务留在 todo，这一行也没有登记任何运行，同样可以沿用。
+  // 启动记录与 running 认领在同一事务提交；任何拒绝都同时回滚。提交后、登记前崩溃才留下
+  // claiming + running 的可恢复现场；历史两步写入留下的 claiming + todo 记录仍可按原约定沿用。
   let record: WorkflowTaskStartRow
+  let lockedPrepared: PreparedStart
+  let claimedTask: Task
   try {
-    record = chooseStartRecord(store, task, prepared.prepared)
-    if (store.getTask(task.id)?.status === 'todo') {
-      store.transitionTask({
-        taskId: task.id,
-        toStatus: 'running',
-        actor: 'bot',
-        reason: `工作流任务已确认，启动 ${prepared.prepared.plan.kit.id}@${prepared.prepared.plan.kit.version}`
-      })
-    }
+    const claimed = claimTaskWithFence(store, {
+      task,
+      snapshot: claimSnapshot,
+      actor: 'bot',
+      reason: `工作流任务已确认，启动 ${prepared.prepared.plan.kit.id}@${prepared.prepared.plan.kit.version}`,
+      ...(options.beforeClaim ? { beforeClaim: options.beforeClaim } : {}),
+      createFence: (current) => {
+        const locked = prepare(store, current)
+        if (!locked.ok) throw new WorkflowClaimPreparationError(locked.rejection)
+        return {
+          record: chooseStartRecord(store, current, locked.prepared),
+          prepared: locked.prepared
+        }
+      }
+    })
+    record = claimed.fence.record
+    lockedPrepared = claimed.fence.prepared
+    claimedTask = claimed.task
   } catch (error) {
+    if (error instanceof WorkflowClaimPreparationError) return error.rejection
     const reason = error instanceof Error ? error.message : String(error)
-    return reject('WORKFLOW_START_REJECTED', `认领任务时被拒：${reason}`, '解除阻塞后重新执行')
+    if (error instanceof TaskDependencyBlockedError) {
+      return reject(
+        'WORKFLOW_UPSTREAM_PENDING',
+        `上游还没完成：${reason}`,
+        '等上游任务被验收后再启动；宿主不会跳过依赖'
+      )
+    }
+    return reject('WORKFLOW_START_REJECTED', `认领任务时被拒：${reason}`, '按最新计划与任务状态重新执行')
   }
-  return registerRun(store, store.getTask(task.id) ?? task, record, prepared.prepared, deps, options)
+  return registerRun(store, claimedTask, record, lockedPrepared, deps, options)
 }
 
 /**
@@ -613,6 +648,7 @@ export function resumeWorkflowTaskStarts(
     }
     // 任务已回到别的状态（被人工处理、人工重新执行）：不自动重启，留给下一次显式启动
     if (task.status !== 'running') continue
+    const claimSnapshot = captureTaskClaimSnapshot(store, task)
     const prepared = prepare(store, task)
     if (!prepared.ok) {
       markWorkflowTaskStartFailed(store, record.id, prepared.rejection.reason)
@@ -636,7 +672,31 @@ export function resumeWorkflowTaskStarts(
       result.failed += 1
       continue
     }
-    const outcome = registerRun(store, task, record, prepared.prepared, deps, options)
+    let current: Task
+    try {
+      current = revalidateTaskClaim(store, task, claimSnapshot, options.beforeClaim)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      markWorkflowTaskStartFailed(store, record.id, reason)
+      parkTask(store, task.id, `工作流启动没有完成：${reason}`)
+      result.failed += 1
+      continue
+    }
+    const lockedPrepared = prepare(store, current)
+    if (!lockedPrepared.ok) {
+      markWorkflowTaskStartFailed(store, record.id, lockedPrepared.rejection.reason)
+      parkTask(store, current.id, `工作流启动没有完成：${lockedPrepared.rejection.reason}`)
+      result.failed += 1
+      continue
+    }
+    if (lockedPrepared.prepared.requestDigest !== record.requestDigest) {
+      const reason = '任务内容与认领时不一致，原来的启动记录不能再沿用'
+      markWorkflowTaskStartFailed(store, record.id, reason)
+      parkTask(store, current.id, `工作流启动没有完成：${reason}`)
+      result.failed += 1
+      continue
+    }
+    const outcome = registerRun(store, current, record, lockedPrepared.prepared, deps, options)
     if (outcome.kind === 'workflow_accepted') result.retried += 1
     else result.failed += 1
   }

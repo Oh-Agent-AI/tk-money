@@ -340,6 +340,7 @@ describe('CORE-01 dependency gate (E04)', () => {
         agentRole: 'compliance',
         parentTaskId: parent.id
       })
+      store.db.prepare('UPDATE task_dependencies SET upstream_task_id = ? WHERE task_id = ?').run('task_missing', child.id)
       store.db.exec('PRAGMA foreign_keys = OFF')
       store.db.prepare(`UPDATE tasks SET parent_task_id = ? WHERE id = ?`).run('task_missing', child.id)
       store.db.exec('PRAGMA foreign_keys = ON')
@@ -355,10 +356,12 @@ describe('CORE-01 dependency gate (E04)', () => {
       expect(missingRun.run.status).toBe('failed')
       expect(store.listAgentRuns(child.id).some((run) => run.status === 'running')).toBe(false)
 
-      store.db.prepare(`UPDATE tasks SET parent_task_id = ?, status = 'todo', blocked_reason = NULL WHERE id = ?`).run(
-        parent.id,
-        child.id
-      )
+      store.replaceTaskDependencies({
+        projectId: project.id,
+        taskId: child.id,
+        dependencies: [{ upstreamTaskId: parent.id }]
+      })
+      store.db.prepare(`UPDATE tasks SET status = 'todo', blocked_reason = NULL WHERE id = ?`).run(child.id)
       store.db.prepare(`UPDATE tasks SET status = 'review' WHERE id = ?`).run(parent.id)
       const reviewBlocked = await runTaskExecutor({
         store,

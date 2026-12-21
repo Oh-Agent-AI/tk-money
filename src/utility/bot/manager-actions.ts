@@ -137,6 +137,7 @@ const ManagerPlanItemSchema = z
     requiresHumanConfirm: z.boolean(),
     humanConfirmNote: z.string().nullable(),
     dependsOnKey: z.string().nullable(),
+    dependsOnKeys: z.array(z.string().min(1)).optional(),
     executorSupported: z.boolean().default(false),
     execution: TaskExecutionSchema.optional(),
     // ManagerPlanItem 扩展字段
@@ -186,6 +187,13 @@ const PlanChangeSchema = z.discriminatedUnion('type', [
       type: z.literal('update_priority'),
       taskKey: z.string().min(1),
       priority: TaskPrioritySchema
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('update_dependencies'),
+      taskKey: z.string().min(1),
+      dependsOnKeys: z.array(z.string().min(1))
     })
     .strict(),
   z
@@ -518,6 +526,11 @@ export interface ManagerActionExecutor {
   ): Promise<ManagerActionExecutorOutcome> | ManagerActionExecutorOutcome
 }
 
+export interface ManagerActionRecorded {
+  envelope: ManagerActionEnvelope
+  receipt: ManagerActionReceipt
+}
+
 export interface ManagerActionHost {
   /** 授权判定；通常由 manager-policy.authorizeManagerAction 提供 */
   authorize(envelope: ManagerActionEnvelope): ManagerAuthorizationDecision
@@ -525,9 +538,9 @@ export interface ManagerActionHost {
   resolveTargetProjectId(targetRef: string, action: ManagerAction): string | null
   /** 读取宿主注入的当前状态版本；不存在/无法读取返回 null（任务用状态摘要，计划用持久版本计数） */
   resolveCurrentVersion(targetRef: string, action: ManagerAction): number | null
-  /** actionId 是否已成功应用过（跨回合幂等账本由宿主落库，见 db/manager-state.ts） */
-  isActionRecorded(actionId: string): boolean
-  /** 依赖是否已完成；缺省按 isActionRecorded 判断 */
+  /** 按当前项目与 actionId 读取首次已应用的 envelope 和原回执；不存在返回 null */
+  findActionRecord(actionId: string): ManagerActionRecorded | null
+  /** 依赖是否已完成；缺省按当前项目与 actionId 是否有已应用记录判断 */
   isDependencySatisfied?(actionId: string): boolean
   /** 业务执行器；未注入时返回 CAPABILITY_UNAVAILABLE */
   executor?: ManagerActionExecutor
@@ -544,19 +557,46 @@ export interface ApplyManagerActionInput {
 }
 
 export type ManagerActionHostValidation =
-  | { ok: true; envelope: ManagerActionEnvelope }
-  | { ok: false; duplicate?: boolean; code: ManagerErrorCode; reason: string }
+  | { ok: true; envelope: ManagerActionEnvelope; replayReceipt?: ManagerActionReceipt }
+  | { ok: false; code: ManagerErrorCode; reason: string }
+
+function stableJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableJsonValue)
+  if (!isRecord(value)) return value
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, stableJsonValue(value[key])])
+  )
+}
+
+function normalizedEnvelopeJson(envelope: ManagerActionEnvelope): string {
+  const parsed = parseManagerActionProposal(envelope)
+  const normalized = parsed.ok
+    ? bindManagerActionProposal(envelope.projectId, parsed.value)
+    : envelope
+  return JSON.stringify(stableJsonValue(normalized))
+}
 
 /**
- * 账本里已经生效的 actionId 的回执：不会再执行。回合循环与执行器事务内的幂等检查共用这一份文案。
+ * 重投判定唯一入口：同项目、同 actionId 且规范化 envelope 相同则返回首次原回执；
+ * 内容不同返回 conflict。没有已应用记录时返回 null。对象字段顺序不影响判定。
  */
-export function duplicateActionReceipt(actionId: string): ManagerActionReceipt {
+export function managerActionReplayReceipt(
+  envelope: ManagerActionEnvelope,
+  recorded: ManagerActionRecorded | null
+): ManagerActionReceipt | null {
+  if (!recorded) return null
+  if (normalizedEnvelopeJson(envelope) === normalizedEnvelopeJson(recorded.envelope)) {
+    return recorded.receipt
+  }
   return {
-    actionId,
-    status: 'rejected',
+    actionId: envelope.actionId,
+    status: 'conflict',
     reason:
-      'duplicate: 动作 ' + actionId + ' 已应用过，不会重复执行' +
-      '（' + MANAGER_ERROR_CODES.ACTION_DUPLICATE + '）'
+      'actionId 内容冲突：动作 ' + envelope.actionId +
+      ' 已以不同内容应用过；请使用新的 actionId，首次账本保持不变（' +
+      MANAGER_ERROR_CODES.ACTION_DUPLICATE + '）'
   }
 }
 
@@ -584,17 +624,9 @@ export function validateManagerActionForHost(
     }
   }
 
-  // 幂等：重复提交同一 actionId 直接返回 duplicate，不重复执行
-  if (host.isActionRecorded(proposal.actionId)) {
-    return {
-      ok: false,
-      duplicate: true,
-      code: MANAGER_ERROR_CODES.ACTION_DUPLICATE,
-      reason: 'duplicate: 动作 ' + proposal.actionId + ' 已提交过，不会重复执行'
-    }
-  }
-
   const envelope = bindManagerActionProposal(normalizedProjectId, proposal)
+  const replayReceipt = managerActionReplayReceipt(envelope, host.findActionRecord(envelope.actionId))
+  if (replayReceipt) return { ok: true, envelope, replayReceipt }
 
   // 目标必须存在且属于宿主绑定的当前项目
   const targetProject = host.resolveTargetProjectId(envelope.targetRef, envelope.action)
@@ -616,7 +648,7 @@ export function validateManagerActionForHost(
 
   // 依赖未完成则整条拒绝（含自依赖）
   const dependencies = envelope.dependencies ?? []
-  const dependencyDone = host.isDependencySatisfied ?? host.isActionRecorded
+  const dependencyDone = host.isDependencySatisfied ?? ((actionId) => host.findActionRecord(actionId) !== null)
   const unmet = dependencies.filter(
     (dependencyId) => dependencyId === envelope.actionId || !dependencyDone(dependencyId)
   )
@@ -660,8 +692,8 @@ function actionIdOfRaw(raw: unknown): string {
 
 /**
  * 应用一条管理动作：宿主校验 → 授权 → 注入的 executor → 真实回执。
- * 状态语义：applied / approval_required / rejected / conflict（版本过期）。
- * 重复提交（幂等命中）返回 rejected，原因以 duplicate 开头并带 ACTION_DUPLICATE。
+ * 状态语义：applied / approval_required / rejected / conflict（版本过期或 actionId 内容冲突）。
+ * 同内容重投返回首次保存的原回执；异内容重投不覆盖首次账本。
  */
 export async function applyManagerAction(
   input: ApplyManagerActionInput
@@ -681,6 +713,7 @@ export async function applyManagerAction(
   }
 
   const envelope = validated.envelope
+  if (validated.replayReceipt) return validated.replayReceipt
 
   let decision: ManagerAuthorizationDecision
   try {

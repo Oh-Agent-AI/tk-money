@@ -214,6 +214,7 @@ export interface WorkOrderRecheckTaskState {
   title: string
   status: TaskStatus
   parentTaskId: string | null
+  dependsOnTaskIds?: string[]
   assignee?: string | null
   estimatedCostUsd?: number | null
   actualCostUsd?: number | null

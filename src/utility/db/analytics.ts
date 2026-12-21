@@ -86,18 +86,35 @@ export function getLatestPlanConfirmation(
 
 /**
  * 成功应用一次 PlanPatch 后递增计划版本，并可同步计划覆盖的任务清单。
- * 返回递增后的版本号；计划不存在或不属于项目时抛错。
+ * 提供 expectedVersion 时使用条件写，未命中返回 null；计划不存在或不属于项目时抛错。
  */
 export function bumpPlanConfirmation(
   store: AdeStore,
   previewToken: string,
   projectId: string,
-  nextTaskIds?: string[]
-): number {
+  nextTaskIds?: string[],
+  expectedVersion?: number
+): number | null {
   return withTransaction(store, () => {
     const current = getPlanConfirmation(store, previewToken)
     if (!current || current.projectId !== projectId) {
       throw new Error(`计划不存在或不属于当前项目: ${previewToken}`)
+    }
+    if (expectedVersion !== undefined) {
+      const result = store.db
+        .prepare(
+          `UPDATE plan_confirmations
+              SET version = ?, task_ids_json = ?
+            WHERE preview_token = ? AND project_id = ? AND version = ?`
+        )
+        .run(
+          expectedVersion + 1,
+          JSON.stringify(nextTaskIds ?? current.taskIds),
+          previewToken,
+          projectId,
+          expectedVersion
+        )
+      return Number(result.changes) === 1 ? expectedVersion + 1 : null
     }
     const nextVersion = current.version + 1
     if (nextTaskIds) {
