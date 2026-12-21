@@ -17,7 +17,7 @@ import {
 } from '../db/plan-previews'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../okr/service'
-import { appendBotText, appendNeedsYou, openTaskAction } from './messages'
+import { appendBotText, appendNeedsYou, openTaskAction, resumeAction } from './messages'
 import { resolveTaskDependencies } from './dependency-gate'
 import type { BotTaskRunner } from './workflow'
 
@@ -27,6 +27,8 @@ export interface BotActionContext {
   dataDir: string
   runTask: BotTaskRunner
   startWorkflow: (projectId: string) => void
+  /** 恢复执行：区分已启动 / 等待停止确认 / 停止结果未核实仍然阻塞。 */
+  resumeWorkflow?: (projectId: string) => 'started' | 'pending' | 'blocked'
   resetTaskFailures: (taskId: string) => void
 }
 
@@ -443,9 +445,21 @@ export async function applyBotAction(
 
     case 'resume': {
       store.setBotPaused(projectId, false)
-      const confirmation = appendBotText(store, projectId, '已恢复执行，继续推进任务。')
-      ctx.startWorkflow(projectId)
-      return [confirmation]
+      const outcome = ctx.resumeWorkflow
+        ? ctx.resumeWorkflow(projectId)
+        : (ctx.startWorkflow(projectId), 'started' as const)
+      if (outcome === 'pending') {
+        return [appendBotText(store, projectId, '已恢复执行，当前执行确认停止后会继续推进任务。')]
+      }
+      if (outcome === 'blocked') {
+        return [appendBotText(
+          store,
+          projectId,
+          '已恢复执行，但检测到未核实的停止结果，暂不重新派工；请先核实停止结果后再恢复执行。',
+          [resumeAction()]
+        )]
+      }
+      return [appendBotText(store, projectId, '已恢复执行，继续推进任务。')]
     }
 
     case 'approve_retro': {

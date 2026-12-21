@@ -101,3 +101,15 @@
 
 - 真实双 Runtime、付费生产、外部发布与桌面业务 E2E 未在本批运行。
 - `project_idle` / `task_accepted` 的桌面展示与人工验收联调未单独截图验收。
+
+### B 联合复审修复（D5-B-01 / 02 / 03）
+
+| 编号 | 修复 | 证据 |
+|---|---|---|
+| D5-B-01 | `wakeWorkflow` 改为统一走 `requestWorkflowScheduling`；`startWorkflow` 最终入口复核持久化暂停位；`startWorkflowOnHost` 暂停期间拒绝新 Workflow | 暂停后后台 Workflow 成功/失败停靠只回写状态，不启动第二个任务（B-R01 / B-R02） |
+| D5-B-02 | `ProjectWorkflowState` 增加 `resumeRequested`；暂停/恢复动作、`resumeProject` 与 IPC/按钮 `resume` 共用 `resumeWorkflowAfterPause`；停止中恢复保留意图，再次暂停撤销，循环退出并确认无未核实停止阻断后只重新调度一次；恢复调度前复核项目级任务/Run/租约停止阻断 | 停止中立即恢复、暂停-恢复-再暂停、停止结果未核实与人工对账后恢复（B-R03 / B-R04 / B-R05） |
+| D5-B-03 | `project-idle.ts` 增加持久化人工等待检查：pending approvals（预算/首付费/发布/工作流裁决等）、待确认计划令牌与有效 pending 计划预览；等待期间不触发 `project_idle` | 待预算审批不触发、审批完成后目标未达成可再评估；待确认计划在应用启动/重启检查时不重复规划（B-R06 / B-R07 / B-R08） |
+| 专项测试 | `v15-05d-d5-b-review-fixes.test.ts`（7 项，覆盖 B-R01～B-R08 八个场景） | 通过 |
+| 定向回归 | D5 / Manager / Workflow / Review / REL-10 / Scheduler 16 文件 | 323/323 通过 |
+| 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
+| 全量回归 | `vitest run` | 2482 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |

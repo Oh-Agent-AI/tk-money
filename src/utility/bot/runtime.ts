@@ -52,6 +52,7 @@ import { handleInterpreted, type GoalPlanOptions, type TurnHandlerDeps } from '.
 import { createBotToolHandlers } from './tool-handlers'
 import { emitManagerEvent, runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { emitProjectIdleEventIfNeeded } from './project-idle'
+import { getTasksStopSummary } from '../db/stop-block-guard'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -103,6 +104,8 @@ interface ProjectWorkflowState {
   cancelRequested: boolean
   /** 循环运行期间收到新的调度请求；退出释放锁后合并消费一次。 */
   rescanRequested: boolean
+  /** 停止尚未确认时用户点击恢复：等当前循环退出并确认停止后重新调度一次。 */
+  resumeRequested: boolean
   activeTaskId: string | null
   failureCounts: Map<string, number>
   /** 05D D2：循环在跑的时候有工作流运行停靠了；这一轮结束后接着再跑一轮。 */
@@ -207,6 +210,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         planning: false,
         cancelRequested: false,
         rescanRequested: false,
+        resumeRequested: false,
         activeTaskId: null,
         failureCounts: new Map()
       }
@@ -225,7 +229,26 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     } catch (err) {
       console.error(`[workflow] 运行停靠后的状态回写失败：${err instanceof Error ? err.message : String(err)}`)
     }
-    if (!ensureWorkflow(projectId).running) startWorkflow(projectId)
+    // 后台运行停靠只回写结果；是否重新派工统一经过暂停/取消/重扫门禁。
+    requestWorkflowScheduling(projectId)
+  }
+
+  /** 项目里是否仍有未核实的停止结果（任务、Run 或 Worker 租约）；恢复调度前必须保持阻塞。 */
+  function projectHasUnresolvedStopBlock(projectId: string): boolean {
+    const tasks = store.listTasks(projectId)
+    if (tasks.length > 0 && getTasksStopSummary(store, tasks.map((task) => task.id)).some((item) => item.stopUnverified)) {
+      return true
+    }
+    const run = store.db
+      .prepare("SELECT 1 AS present FROM agent_runs WHERE project_id = ? AND stop_blocked_reason IS NOT NULL LIMIT 1")
+      .get(projectId)
+    if (run) return true
+    const lease = store.db
+      .prepare(
+        "SELECT 1 AS present FROM collab_resource_leases l JOIN collab_worker_scopes s ON s.id = l.scope_id WHERE s.project_id = ? AND l.status = 'held' AND l.release_blocked_reason IS NOT NULL LIMIT 1"
+      )
+      .get(projectId)
+    return Boolean(lease)
   }
 
   /**
@@ -249,6 +272,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         code: 'WORKFLOW_TASK_NOT_STARTABLE',
         reason: `Task ${taskId} 不存在`,
         resolution: '刷新任务列表后重试'
+      }
+    }
+    if (store.getBotState(projectId)?.paused) {
+      return {
+        kind: 'rejected',
+        code: 'WORKFLOW_NOT_READY',
+        reason: '项目已暂停，暂停期间不启动新的工作流',
+        resolution: '恢复项目后再启动工作流'
       }
     }
     return startWorkflowTask(store, taskId, workflowHostDeps, {
@@ -279,10 +310,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   function startWorkflow(projectId: string): void {
     const wf = ensureWorkflow(projectId)
     if (wf.running) return
+    // 最终启动入口再次复核暂停状态：暂停期间只能回写既成结果，不能新建运行。
+    try {
+      if (store.getBotState(projectId)?.paused) return
+    } catch {
+      return
+    }
     wf.running = true
     wf.cancelRequested = false
     wf.waiting = false
     wf.rescanRequested = false
+    wf.resumeRequested = false
     wf.activeTaskId = null
 
     void runWorkflowLoop({
@@ -338,10 +376,27 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           // 管理增强事件失败不影响执行循环收尾。
         }
         try {
+          const paused = Boolean(store.getBotState(projectId)?.paused)
           const pendingRescan = wf.rescanRequested
+          const pendingResume = wf.resumeRequested
           wf.rescanRequested = false
-          if (pendingRescan && !store.getBotState(projectId)?.paused && !wf.cancelRequested) {
-            startWorkflow(projectId)
+          wf.resumeRequested = false
+          if (!paused) {
+            if (pendingResume) {
+              // 原循环已经退出；只有确认没有未核实的停止结果才重新派工一次。
+              if (!projectHasUnresolvedStopBlock(projectId)) {
+                startWorkflow(projectId)
+              } else {
+                wf.waiting = true
+                try {
+                  appendBotText(store, projectId, '检测到未核实的停止结果，已保持阻塞；请先核实停止结果后再恢复执行。', [resumeAction()])
+                } catch {
+                  // 记录提示失败不改变保持阻塞的决定。
+                }
+              }
+            } else if (pendingRescan && !wf.cancelRequested) {
+              startWorkflow(projectId)
+            }
           }
         } catch {
           // 库已关闭时不再重扫。
@@ -483,6 +538,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   /** 暂停项目：取消正在跑的任务、置暂停位、发带「恢复执行」按钮的消息（spec §6.2 的 control=pause） */
   function pauseProject(projectId: string): BotMessage {
     const wf = ensureWorkflow(projectId)
+    wf.resumeRequested = false
     if (wf.running) {
       wf.cancelRequested = true
       if (wf.activeTaskId) {
@@ -503,12 +559,45 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     )
   }
 
+  /**
+   * 恢复执行的状态迁移：取消暂停位，停止尚未确认时保留恢复意图，停止结果未核实时保持阻塞；
+   * 确认停止后才重新调度一次，不重复派工。
+   */
+  function resumeWorkflowAfterPause(projectId: string): 'started' | 'pending' | 'blocked' {
+    store.setBotPaused(projectId, false)
+    const wf = ensureWorkflow(projectId)
+    if (wf.running && wf.cancelRequested) {
+      wf.resumeRequested = true
+      return 'pending'
+    }
+    if (wf.running) {
+      wf.resumeRequested = false
+      return 'started'
+    }
+    if (projectHasUnresolvedStopBlock(projectId)) {
+      wf.resumeRequested = false
+      return 'blocked'
+    }
+    wf.resumeRequested = false
+    startWorkflow(projectId)
+    return 'started'
+  }
+
   /** 恢复执行：取消暂停位、发确认并启动执行循环（spec §6.2 的 control=resume） */
   function resumeProject(projectId: string): BotMessage {
-    store.setBotPaused(projectId, false)
-    const confirmation = appendBotText(store, projectId, '已恢复执行，继续推进任务。')
-    startWorkflow(projectId)
-    return confirmation
+    const outcome = resumeWorkflowAfterPause(projectId)
+    if (outcome === 'pending') {
+      return appendBotText(store, projectId, '已恢复执行，当前执行确认停止后会继续推进任务。')
+    }
+    if (outcome === 'blocked') {
+      return appendBotText(
+        store,
+        projectId,
+        '已恢复执行，但检测到未核实的停止结果，暂不重新派工；请先核实停止结果后再恢复执行。',
+        [resumeAction()]
+      )
+    }
+    return appendBotText(store, projectId, '已恢复执行，继续推进任务。')
   }
 
   /**
@@ -841,6 +930,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       dataDir,
       runTask,
       startWorkflow,
+      resumeWorkflow: resumeWorkflowAfterPause,
       resetTaskFailures: (taskId) => {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }
