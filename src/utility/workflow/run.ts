@@ -122,6 +122,14 @@ export class RunCancelledError extends Error {
   }
 }
 
+/** 项目已暂停：在途调用可以正常写回结果，但不再派发新的步骤；恢复后从检查点继续。 */
+export class RunPausedError extends Error {
+  constructor(readonly runId: string) {
+    super(`运行 ${runId} 所属项目已暂停，暂停期间不派发新的步骤；恢复后继续未完成步骤`)
+    this.name = 'RunPausedError'
+  }
+}
+
 /**
  * 同一（项目、requestId）已经绑定了另一份请求内容（WK05）。不把旧运行交回去：
  * 原样重发才返回原运行，内容不同必须换一个新的 requestId。
@@ -326,6 +334,8 @@ interface ItemState {
   error?: string
   receiptRefs?: Record<string, string>
   artifactRefs?: ArtifactRef[]
+  /** 暂停在步骤边界：条目没有失败，恢复后从检查点继续（内存态，不写业务失败）。 */
+  paused?: boolean
   idle: Deferred
   drives: number
 }
@@ -719,6 +729,33 @@ export class WorkflowRunCoordinator {
     void this.drive(run, item, {})
   }
 
+  /**
+   * 项目恢复后继续被暂停在步骤边界的条目：从各自检查点继续，不重放已经成功的步骤。
+   * 暂停状态是内存态；项目本身仍暂停时不做任何事。
+   */
+  resumePausedRuns(projectId: string): string[] {
+    if (this.projectPaused(projectId)) return []
+    const resumed: string[] = []
+    for (const run of this.runs.values()) {
+      if (run.projectId !== projectId) continue
+      this.syncCancelIntent(run)
+      if (run.cancelled) continue
+      let resumedThisRun = false
+      for (const item of run.itemStates.values()) {
+        if (!item.paused) continue
+        item.paused = false
+        item.error = undefined
+        item.idle = deferred()
+        item.state = 'running'
+        this.projectItemState(run, item)
+        void this.drive(run, item, {})
+        resumedThisRun = true
+      }
+      if (resumedThisRun) resumed.push(run.runId)
+    }
+    return resumed
+  }
+
   /** 等到所有条目线程不再推进（等待决定、待处理、完成或失败），供宿主安排后续派工。 */
   async waitUntilQuiescent(runId: string): Promise<void> {
     const run = this.requireLocalRun(runId)
@@ -981,6 +1018,24 @@ export class WorkflowRunCoordinator {
     if (run.cancelled) throw new RunCancelledError(run.runId)
   }
 
+  private projectPaused(projectId: string): boolean {
+    try {
+      return Boolean(this.options.store.getBotState(projectId)?.paused)
+    } catch {
+      return false
+    }
+  }
+
+  private isPauseStop(error: unknown): boolean {
+    return error instanceof RunPausedError ||
+      (error instanceof DelegationRefusedError && error.code === 'PROJECT_PAUSED')
+  }
+
+  /** 暂停只拦住新步骤派发；已经发出的调用照常返回、保存结果与费用。 */
+  private assertNotPaused(run: RunRecord): void {
+    if (this.projectPaused(run.projectId)) throw new RunPausedError(run.runId)
+  }
+
   /**
    * 推进一个条目线程到下一个停靠点（暂停、待处理、完成或失败）。
    * 每次停靠都把条目状态投影写穿到库里：别的实例读 status() 时看到的是同一份状态
@@ -1026,6 +1081,20 @@ export class WorkflowRunCoordinator {
       }
       this.projectItemState(run, item)
     } catch (error) {
+      if (!run.cancelled && this.isPauseStop(error)) {
+        // 暂停不是业务失败：停在步骤边界，保留已完成步骤的检查点，恢复后从下一个步骤继续
+        item.paused = true
+        item.state = 'running'
+        item.pendingReview = undefined
+        item.error = undefined
+        try {
+          this.projectItemState(run, item)
+        } catch {
+          // 投影写不进去不影响内存里的暂停状态；恢复时会重试
+        }
+        item.receiptRefs = await this.checkpointReceipts(graph, config)
+        return
+      }
       item.state = run.cancelled ? 'cancelled' : 'failed'
       item.pendingReview = undefined
       item.error = error instanceof Error ? error.message : String(error)
@@ -1112,8 +1181,9 @@ export class WorkflowRunCoordinator {
       invokeTool: (step, input) => this.invokeTool(run, item, step, input),
       invokeAgent: (step, input) => this.invokeAgent(run, item, step, input),
       // review 步骤只做暂停与读取决定；恢复值由宿主按绑定核对后下发
-      review: (step, binding) =>
-        Promise.resolve(
+      review: (step, binding) => {
+        this.assertNotPaused(run)
+        return Promise.resolve(
           interrupt({
             stepId: step.id,
             actions: step.actions ?? [],
@@ -1121,6 +1191,7 @@ export class WorkflowRunCoordinator {
             revision: binding.revision
           }) as unknown as DecisionEnvelope
         )
+      }
     }
   }
 
@@ -1132,6 +1203,7 @@ export class WorkflowRunCoordinator {
     }
     assertAuthorized()
     this.assertNotCancelled(run)
+    this.assertNotPaused(run)
     if (!step.metered) {
       return this.options.registry.invoke(ref, input, undefined).then((output) => ({ output }))
     }
@@ -1194,6 +1266,7 @@ export class WorkflowRunCoordinator {
     // 两项检查都必须落在落意图之前——意图与调用之间没有等待，这里查过之后就没有再变的间隙；
     // 若在落意图之后才拒绝，会留下一笔从未发出的「未决调用」。
     this.assertNotCancelled(run)
+    this.assertNotPaused(run)
     assertAuthorized()
     const intent: CallIntent = {
       operationKey: key,
@@ -1252,6 +1325,7 @@ export class WorkflowRunCoordinator {
     }
     assertAuthorized()
     this.assertNotCancelled(run)
+    this.assertNotPaused(run)
     // 同一步骤、同一份请求内容是同一笔逻辑操作：重试复用同一个键，只有请求内容变了才是新的委派
     const requestDigest = requestDigestOf({
       stepId: step.id,

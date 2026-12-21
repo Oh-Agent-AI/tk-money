@@ -32,9 +32,11 @@ import {
 import {
   getManagerEvent,
   enqueueManagerEvent,
+  discardPendingManagerEvent,
   withdrawPendingManagerEvent,
   type ManagerEventRecord
 } from '../db/manager-events'
+import { evaluateProjectIdle } from '../bot/project-idle'
 import { getWorkOrder } from '../db/work-orders'
 import { previewDueOccurrences, previewNextRun, occurrenceWindow } from './preview-next-run'
 import { evaluateSchedulerCheckGate, evaluateWorkOrderRecheckGate } from './gate'
@@ -542,7 +544,32 @@ export function admitWorkOrderRecheckEvent(
   return { allowed: false, code: decision.code, reason: decision.reason }
 }
 
-/** 领取前 admission 的统一入口：scheduled_check 走调度门禁，work_order_recheck 走 M5-E 门禁。 */
+/**
+ * project_idle 消费前复核：排队期间可能新增人工审批、就绪任务、运行中任务，目标也可能已经达成，
+ * 或者计划/阻塞状态已经变化。失效事件直接丢弃（不标记 processed，避免同一稳定状态被永久去重挡住），
+ * 审批解除或状态再次成立时可以重新评估。
+ */
+export function admitProjectIdleEvent(
+  store: AdeStore,
+  event: ManagerEventRecord,
+  nowMs: number = Date.now()
+): SchedulerEventAdmission {
+  if (event.type !== 'project_idle') return { allowed: true }
+  const at = new Date(nowMs).toISOString()
+  const current = evaluateProjectIdle(store, event.projectId)
+  if (!current.idle) {
+    discardPendingManagerEvent(store, event.projectId, event.eventId, `${current.code}: ${current.reason}`, at)
+    return { allowed: false, code: 'PROJECT_IDLE_STALE', reason: `${current.code}: ${current.reason}` }
+  }
+  if (event.stateVersion !== current.stateVersion) {
+    const reason = `项目状态已变化（事件 v${event.stateVersion} -> 当前 v${current.stateVersion}），旧事件失效`
+    discardPendingManagerEvent(store, event.projectId, event.eventId, reason, at)
+    return { allowed: false, code: 'PROJECT_IDLE_STALE', reason }
+  }
+  return { allowed: true }
+}
+
+/** 领取前 admission 的统一入口：scheduled_check 走调度门禁，work_order_recheck 走 M5-E 门禁，project_idle 消费前复核。 */
 export function admitManagerEventForDispatch(
   store: AdeStore,
   event: ManagerEventRecord,
@@ -550,6 +577,7 @@ export function admitManagerEventForDispatch(
 ): SchedulerEventAdmission {
   if (event.type === 'scheduled_check') return admitScheduledCheckEvent(store, event, nowMs)
   if (event.type === 'work_order_recheck') return admitWorkOrderRecheckEvent(store, event, nowMs)
+  if (event.type === 'project_idle') return admitProjectIdleEvent(store, event, nowMs)
   return { allowed: true }
 }
 

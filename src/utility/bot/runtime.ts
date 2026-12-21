@@ -18,7 +18,7 @@ import {
   watchWorkflowRun,
   type WorkflowStartOutcome
 } from '../executor/workflow-start'
-import { cancelLocalWorkflowRuns, type WorkflowHostDeps } from '../executor/workflow-host'
+import { cancelLocalWorkflowRuns, getProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
 import { cancelTaskRun, runTaskExecutor } from '../executor/task-executor'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { writeMemoryFile } from '../memory/memory-file'
@@ -299,6 +299,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       wf.rescanRequested = true
       return { accepted: true, alreadyRunning: true, blockedReason: null }
     }
+    // 停止结果未核实是持久化事实：重建 Runtime 后同样保持阻塞，人工对账解除后才允许重新调度
+    if (projectHasUnresolvedStopBlock(projectId)) {
+      return {
+        accepted: false,
+        alreadyRunning: false,
+        blockedReason: '项目存在未核实的停止结果，已保持阻塞；请先人工核实并完成对账后再调度'
+      }
+    }
     startWorkflow(projectId)
     return { accepted: wf.running, alreadyRunning: false, blockedReason: null }
   }
@@ -322,6 +330,17 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     wf.rescanRequested = false
     wf.resumeRequested = false
     wf.activeTaskId = null
+    // 项目恢复后继续被暂停在步骤边界的 Workflow 条目：从检查点继续，不重放已成功步骤
+    if (workflowHostDeps) {
+      try {
+        const host = getProjectWorkflowHost(store, projectId, workflowHostDeps)
+        for (const runId of host.coordinator.resumePausedRuns(projectId)) {
+          watchWorkflowRun(store, projectId, runId, workflowHostDeps, () => wakeWorkflow(projectId))
+        }
+      } catch {
+        // 宿主未装配或库已关闭时由 Project Loop 照常处理
+      }
+    }
 
     void runWorkflowLoop({
       store,

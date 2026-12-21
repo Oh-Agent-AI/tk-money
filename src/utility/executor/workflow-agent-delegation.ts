@@ -392,6 +392,15 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         }
       }
     }
+    if (this.store.getBotState(request.projectId)?.paused) {
+      return {
+        task: null,
+        problem: {
+          code: 'PROJECT_PAUSED',
+          reason: `项目 ${request.projectId} 已暂停，暂停期间不派发新的 Agent 调用或付费步骤`
+        }
+      }
+    }
     if (!DELEGATION_DISPATCHABLE_TASK_STATUSES.has(task.status)) {
       return {
         task: null,
@@ -439,6 +448,14 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
         code: 'CANCELLED_BEFORE_DISPATCH',
         reason: '委派在调用发出之前已被取消，没有发生任何调用',
         cancelled: true
+      }
+    }
+    // 项目在握手期间暂停：不发出新的 Agent 调用（已发出的调用照常返回）
+    if (this.store.getBotState(request.projectId)?.paused) {
+      return {
+        ok: false,
+        code: 'PROJECT_PAUSED',
+        reason: '会话已打开，但项目已暂停：暂停期间不派发新的 Agent 调用；恢复后再继续未完成步骤'
       }
     }
     // 归属 Task 仍然可以承载这次委派（WF-13）

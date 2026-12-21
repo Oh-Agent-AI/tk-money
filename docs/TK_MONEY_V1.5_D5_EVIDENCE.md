@@ -113,3 +113,15 @@
 | 定向回归 | D5 / Manager / Workflow / Review / REL-10 / Scheduler 16 文件 | 323/323 通过 |
 | 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
 | 全量回归 | `vitest run` | 2482 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |
+
+### B 第三轮复审修复（D5-B-04 / 05 / 06）
+
+| 编号 | 修复 | 证据 |
+|---|---|---|
+| D5-B-04 | 暂停传递到 Workflow 内部：`WorkflowAgentDelegationPort` 在入口与派发前复核持久化暂停位，拒绝新的 Agent/付费步骤；Coordinator 在 agent/工具/审批步骤边界检查暂停，暂停条目保留在步骤边界（不记业务失败）；项目恢复时 `resumePausedRuns` 从检查点继续未完成步骤，不重放已成功步骤，并重新挂上运行停靠观察 | B-R09 步骤中暂停不再发第二次 Agent 请求；B-R10 付费步骤暂停零新增预占/委派；B-R11 恢复多步骤 Workflow 成功步骤只执行一次 |
+| D5-B-05 | 停止结果未核实的恢复阻断以持久化事实为准：`requestWorkflowScheduling` 在重建 Runtime 后同样先检查项目级任务/Run/租约停止阻断，对账解除前拒绝调度；人工对账后允许恢复且只派工一次 | B-R12 重建 Runtime 不绕过阻断；B-R13 对账后恢复只派工一次 |
+| D5-B-06 | `project-idle.ts` 抽出纯评估 `evaluateProjectIdle`，事件生成与消费前复核共用；`admitManagerEventForDispatch` 接入 `project_idle`，消费前复核空闲状态、人工审批、就绪任务、运行任务、KR 达成、计划与阻塞状态摘要；失效事件丢弃（不永久占用 eventId），审批解除或状态再次成立时可重新评估 | B-R14 入队后新增预算审批零 Manager 调用；B-R15 入队后就绪任务/目标达成旧事件失效；B-R16 审批解除后重新评估且只调用一次 |
+| 专项测试 | `v15-05d-d5-b-review-fixes.test.ts`（14 项，覆盖 B-R01～B-R16） | 通过 |
+| 定向回归 | D5 / Manager / Workflow / Delegation / REL-10 / Scheduler 18 文件 | 379/379 通过 |
+| 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
+| 全量回归 | `vitest run` | 2489 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |

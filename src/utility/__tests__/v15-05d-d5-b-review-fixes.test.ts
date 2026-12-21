@@ -26,14 +26,16 @@ import { AdeStore } from '../db/store'
 import { updateManagerSettings } from '../db/manager-policy'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { createApproval, resolveApproval } from '../db/approvals'
+import { emitProjectIdleEventIfNeeded } from '../bot/project-idle'
 import { confirmCostAuthorization } from '../db/cost-authorization'
+import { setProductionBudget } from '../db/actual-costs'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
 import { clearAgentRunStopBlock } from '../db/agent-runs'
 import { reconcileStopBlockedTask } from '../db/worker-collaboration-wiring'
 import { listWorkflowRuns, workflowRunBatchStatus } from '../db/workflow-runs'
 import { WORKFLOW_KIT_START_ENV } from '../coordinator/workflow-kit-policy'
 import { workflowAuthorityFor } from '../executor/workflow-start'
-import { disposeProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
+import { disposeProjectWorkflowHost, getProjectWorkflowHost, type WorkflowHostDeps } from '../executor/workflow-host'
 
 let tempDir: string
 
@@ -117,7 +119,7 @@ function createObjectiveWithKr(store: AdeStore, projectId: string) {
     cycleEnd: '2026-12-30',
     source: 'ceo'
   })
-  store.createKeyResult({
+  const kr = store.createKeyResult({
     objectiveId: objective.id,
     projectId,
     title: '完成发布',
@@ -130,7 +132,7 @@ function createObjectiveWithKr(store: AdeStore, projectId: string) {
     weight: 1,
     sortOrder: 1
   })
-  return objective
+  return { objective, kr }
 }
 
 function cliTurns(turns: ManagerTurn[], prompts: string[] = []): typeof runStructuredCli {
@@ -222,7 +224,7 @@ function workflowExecution(): TaskExecution {
   return parsed.execution
 }
 
-function setupWorkflow(reply: Reply) {
+function setupWorkflow(reply: Reply, options: { paid?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ade-d5-b-wf-'))
   const store = new AdeStore(':memory:')
   const drivers: FakeDriver[] = []
@@ -241,12 +243,27 @@ function setupWorkflow(reply: Reply) {
     dataDir: dir,
     authorityFor: (pid) => workflowAuthorityFor(store, pid)
   }
-  confirmCostAuthorization(store, {
-    projectId,
-    billingMode: 'free',
-    allowedRuntimeIds: ['cli_codex'],
-    extraSpendCapUsd: 0
-  })
+  if (options.paid) {
+    setProductionBudget(store, { projectId, dailyUsd: 50, monthlyUsd: 500 })
+  }
+  confirmCostAuthorization(
+    store,
+    options.paid
+      ? {
+          projectId,
+          billingMode: 'pay_as_you_go',
+          allowedRuntimeIds: ['cli_codex'],
+          extraSpendCapUsd: 10,
+          perCallCapUsd: 1,
+          perCallCapEvidenceRef: '测试单次上限依据'
+        }
+      : {
+          projectId,
+          billingMode: 'free',
+          allowedRuntimeIds: ['cli_codex'],
+          extraSpendCapUsd: 0
+        }
+  )
   const fingerprint = service.sessionAdapterFingerprint('cli_codex')
   if (!fingerprint) throw new Error('cli_codex 不是会话驱动')
   recordRuntimeAdapterObservation(store, {
@@ -357,7 +374,7 @@ describe('D5-B 复审修复：暂停后后台 Workflow 停靠（B-R01 / B-R02）
     restoreStartEnv(previousStart)
   })
 
-  it('B-R01 项目暂停后后台 Workflow 成功停靠：只回写状态，不启动第二个任务', async () => {
+  it('B-R01 / B-R09 项目暂停后后台 Workflow 停在步骤边界：不再发起下一次 Agent 调用或启动第二个任务', async () => {
     let releasePrompt!: () => void
     const promptGate = new Promise<void>((resolve) => {
       releasePrompt = resolve
@@ -380,9 +397,12 @@ describe('D5-B 复审修复：暂停后后台 Workflow 停靠（B-R01 / B-R02）
 
       await fx.bot.pause(fx.projectId)
       releasePrompt()
-
-      await waitFor(() => workflowRunBatchStatus(fx.store, runA) === 'succeeded')
+      const host = getProjectWorkflowHost(fx.store, fx.projectId, fx.deps)
+      await host.coordinator.waitUntilQuiescent(runA)
       await new Promise((resolve) => setTimeout(resolve, 60))
+
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(1)
+      expect(workflowRunBatchStatus(fx.store, runA)).not.toBe('failed')
       expect(listWorkflowRuns(fx.store)).toHaveLength(1)
       expect(fx.store.getTask(secondTask.id)?.status).toBe('todo')
       expect(fx.store.getBotState(fx.projectId)?.paused).toBe(true)
@@ -392,7 +412,14 @@ describe('D5-B 复审修复：暂停后后台 Workflow 停靠（B-R01 / B-R02）
   })
 
   it('B-R02 项目暂停后后台 Workflow 失败停靠：仅回写失败状态，不重新派工', async () => {
+    let releasePrompt!: () => void
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    let startedPrompt = false
     const fx = setupWorkflow(async () => {
+      startedPrompt = true
+      await promptGate
       throw new Error('模拟工作流执行失败')
     })
     try {
@@ -400,7 +427,9 @@ describe('D5-B 复审修复：暂停后后台 Workflow 停靠（B-R01 / B-R02）
       const secondTask = fx.workflowTask('失败后不应启动的工作流')
       const started = await fx.bot.startWorkflowTask(firstTask.id)
       if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      await waitFor(() => startedPrompt)
       await fx.bot.pause(fx.projectId)
+      releasePrompt()
 
       await waitFor(() => {
         const status = fx.store.getTask(firstTask.id)?.status
@@ -587,6 +616,314 @@ describe('D5-B 复审修复：等待人工期间抑制 project_idle（B-R06 / B-
         .get(projectId) as { count: number }
       expect(count.count).toBe(0)
       expect(store.getBotState(projectId)?.pendingPlanToken).toBe('plan_preview_pending_restart')
+    } finally {
+      store.close()
+    }
+  })
+})
+
+
+describe('D5-B 第三轮复审修复：Workflow 暂停步进恢复（B-R09 / B-R10 / B-R11）', () => {
+  let previousStart: string | undefined
+
+  beforeEach(() => {
+    previousStart = process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '1'
+  })
+
+  afterEach(() => {
+    restoreStartEnv(previousStart)
+  })
+
+  it('B-R10 下一步骤为付费 Agent 调用时暂停：零新增付费调用与派工', async () => {
+    let releasePrompt!: () => void
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    let gated = false
+    const fx = setupWorkflow(async (text) => {
+      if (isExtractPrompt(text) && !gated) {
+        gated = true
+        await promptGate
+      }
+      return stepReply(text)
+    }, { paid: true })
+    try {
+      const task = fx.workflowTask('付费多步骤工作流')
+      const started = await fx.bot.startWorkflowTask(task.id)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      const runId = started.runId
+      await waitFor(() => fx.drivers.some((driver) => driver.promptCalls.length > 0))
+
+      const reservationsBefore = fx.store.db
+        .prepare('SELECT COUNT(*) AS count FROM production_cost_reservations WHERE project_id = ?')
+        .get(fx.projectId) as { count: number }
+      const delegationRunsBefore = fx.store.db
+        .prepare("SELECT COUNT(*) AS count FROM agent_runs WHERE project_id = ? AND triggered_by = 'workflow_delegation'")
+        .get(fx.projectId) as { count: number }
+
+      await fx.bot.pause(fx.projectId)
+      releasePrompt()
+      const host = getProjectWorkflowHost(fx.store, fx.projectId, fx.deps)
+      await host.coordinator.waitUntilQuiescent(runId)
+      await new Promise((resolve) => setTimeout(resolve, 60))
+
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(1)
+      const reservationsAfter = fx.store.db
+        .prepare('SELECT COUNT(*) AS count FROM production_cost_reservations WHERE project_id = ?')
+        .get(fx.projectId) as { count: number }
+      const delegationRunsAfter = fx.store.db
+        .prepare("SELECT COUNT(*) AS count FROM agent_runs WHERE project_id = ? AND triggered_by = 'workflow_delegation'")
+        .get(fx.projectId) as { count: number }
+      expect(reservationsAfter.count).toBe(reservationsBefore.count)
+      expect(delegationRunsAfter.count).toBe(delegationRunsBefore.count)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('B-R11 暂停后恢复多步骤 Workflow：已成功步骤不重放，从下一步继续', async () => {
+    let releasePrompt!: () => void
+    const promptGate = new Promise<void>((resolve) => {
+      releasePrompt = resolve
+    })
+    let gated = false
+    const fx = setupWorkflow(async (text) => {
+      if (isExtractPrompt(text) && !gated) {
+        gated = true
+        await promptGate
+      }
+      return stepReply(text)
+    })
+    try {
+      const task = fx.workflowTask('可恢复的多步骤工作流')
+      const started = await fx.bot.startWorkflowTask(task.id)
+      if (started.kind !== 'workflow_accepted') throw new Error(started.reason)
+      const runId = started.runId
+      await waitFor(() => fx.drivers.some((driver) => driver.promptCalls.length > 0))
+      await fx.bot.pause(fx.projectId)
+      releasePrompt()
+      const host = getProjectWorkflowHost(fx.store, fx.projectId, fx.deps)
+      await host.coordinator.waitUntilQuiescent(runId)
+      expect(fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0)).toBe(1)
+
+      const resume = findResumeCard(fx.store, fx.projectId)
+      expect(resume).not.toBeNull()
+      await fx.bot.act(fx.projectId, resume!.message.id, resume!.action.id)
+      await waitFor(() => workflowRunBatchStatus(fx.store, runId) === 'succeeded')
+      await waitFor(() => fx.drivers.reduce((total, driver) => total + driver.promptCalls.length, 0) === 2)
+
+      const prompts = fx.drivers.flatMap((driver) => driver.promptCalls)
+      expect(prompts.filter((call) => isExtractPrompt(call.text))).toHaveLength(1)
+      expect(prompts.filter((call) => !isExtractPrompt(call.text))).toHaveLength(1)
+      expect(listWorkflowRuns(fx.store, { taskId: task.id })).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+})
+
+describe('D5-B 第三轮复审修复：停止阻断跨 Runtime 持久化（B-R12 / B-R13）', () => {
+  function restartedBot(store: AdeStore, projectId: string) {
+    const calls: string[] = []
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: tempDir,
+      getSkills: () => [],
+      runTask: async ({ store: s, taskId }) => {
+        calls.push(taskId)
+        const task = s.updateTaskStatus(taskId, 'done', '重启后完成')
+        return { task, run: fakeRun(s, task) }
+      }
+    })
+    return { bot, calls, projectId }
+  }
+
+  async function enterUnknownStop() {
+    const fx = setupStoppingScenario({ keepStopBlock: true })
+    expect(fx.bot.requestWorkflowScheduling(fx.projectId)).toMatchObject({ accepted: true })
+    await waitFor(() => fx.calls.includes(fx.first.id) && fx.getFirstRunId() !== null)
+    await fx.bot.pause(fx.projectId)
+    const resume = findResumeCard(fx.store, fx.projectId)
+    await fx.bot.act(fx.projectId, resume!.message.id, resume!.action.id)
+    fx.releaseFirst()
+    await waitFor(() => fx.store.getTask(fx.first.id)?.status === 'failed')
+    await waitFor(() => fx.bot.status(fx.projectId).state !== 'running')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    return fx
+  }
+
+  it('B-R12 停止未核实后重建 Runtime：请求重新调度仍被持久化阻断拦住', async () => {
+    const fx = await enterUnknownStop()
+    try {
+      const restarted = restartedBot(fx.store, fx.projectId)
+      const receipt = restarted.bot.requestWorkflowScheduling(fx.projectId)
+      expect(receipt).toMatchObject({ accepted: false, alreadyRunning: false })
+      expect(receipt.blockedReason).toContain('未核实的停止结果')
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      expect(fx.store.getTask(fx.second.id)?.status).toBe('todo')
+      expect(restarted.calls).toEqual([])
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      fx.store.close()
+    }
+  })
+
+  it('B-R13 重建 Runtime 后完成人工对账：正常恢复且只派工一次', async () => {
+    const fx = await enterUnknownStop()
+    try {
+      const restarted = restartedBot(fx.store, fx.projectId)
+      expect(restarted.bot.requestWorkflowScheduling(fx.projectId)).toMatchObject({ accepted: false })
+      reconcileStopBlockedTask(fx.store, {
+        taskId: fx.first.id,
+        actor: 'user',
+        reason: '人工确认执行已停止'
+      })
+      expect(restarted.bot.requestWorkflowScheduling(fx.projectId)).toMatchObject({
+        accepted: true,
+        alreadyRunning: false,
+        blockedReason: null
+      })
+      await waitFor(() => fx.store.getTask(fx.second.id)?.status === 'done')
+      expect(restarted.calls.filter((id) => id === fx.second.id)).toHaveLength(1)
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      fx.store.close()
+    }
+  })
+})
+
+describe('D5-B 第三轮复审修复：project_idle 消费前复核（B-R14 / B-R15 / B-R16）', () => {
+  const doneTurn: ManagerTurn = { reply: '没有新的可执行事项，先等待人工决定。', actions: [] }
+
+  function setupIdleProject(name: string) {
+    const store = new AdeStore(':memory:')
+    const projectId = makeProject(store, name)
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    allowFreeManagerRuntime(store, projectId, 'cli_codex')
+    createObjectiveWithKr(store, projectId)
+    updateManagerSettings(store, projectId, { enabled: true })
+    return { store, projectId }
+  }
+
+  function idleEventCount(store: AdeStore, projectId: string): number {
+    const row = store.db
+      .prepare("SELECT COUNT(*) AS count FROM manager_events WHERE project_id = ? AND type = 'project_idle'")
+      .get(projectId) as { count: number }
+    return row.count
+  }
+
+  it('B-R14 idle 入队后新增预算审批：消费前复核丢弃旧事件，零 Manager 调用', async () => {
+    const { store, projectId } = setupIdleProject('D5-B 入队后审批')
+    try {
+      expect(emitProjectIdleEventIfNeeded(store, projectId)).toBe(true)
+      expect(idleEventCount(store, projectId)).toBe(1)
+      createApproval(store, {
+        projectId,
+        kind: 'budget_override',
+        title: '预算熔断恢复审批',
+        detail: '排队后新增，等待 CEO 决定'
+      })
+      const prompts: string[] = []
+      const bot = createBotRuntime({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliTurns([doneTurn], prompts)
+      })
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toEqual([])
+      expect(idleEventCount(store, projectId)).toBe(0)
+      expect(store.listAuditLogs(projectId, 50).some((log) => log.action === 'manager.event_discarded')).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('B-R15 idle 入队后新增就绪任务或目标已达成：旧事件失效，零 Manager 调用', async () => {
+    const ready = setupIdleProject('D5-B 入队后就绪任务')
+    try {
+      expect(emitProjectIdleEventIfNeeded(ready.store, ready.projectId)).toBe(true)
+      agentTask(ready.store, ready.projectId, '排队后新增的待办')
+      const prompts: string[] = []
+      const bot = createBotRuntime({
+        store: ready.store,
+        guardrails: new GuardrailEngine(ready.store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliTurns([doneTurn], prompts)
+      })
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toEqual([])
+      expect(idleEventCount(ready.store, ready.projectId)).toBe(0)
+    } finally {
+      ready.store.close()
+    }
+
+    const achieved = setupIdleProject('D5-B 入队后目标达成')
+    try {
+      expect(emitProjectIdleEventIfNeeded(achieved.store, achieved.projectId)).toBe(true)
+      const objective = achieved.store.getActiveObjective(achieved.projectId)!
+      const kr = achieved.store.listKeyResults(objective.id)[0]!
+      achieved.store.createKrEvaluation({
+        keyResultId: kr.id,
+        objectiveId: objective.id,
+        projectId: achieved.projectId,
+        kind: 'weekly',
+        actual: 1,
+        score: 1,
+        evidence: { recomputable: true, inputs: {}, note: '已达成' }
+      })
+      const prompts: string[] = []
+      const bot = createBotRuntime({
+        store: achieved.store,
+        guardrails: new GuardrailEngine(achieved.store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliTurns([doneTurn], prompts)
+      })
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toEqual([])
+      expect(idleEventCount(achieved.store, achieved.projectId)).toBe(0)
+    } finally {
+      achieved.store.close()
+    }
+  })
+
+  it('B-R16 idle 被审批抑制后解除审批：允许重新评估且只调用一次', async () => {
+    const { store, projectId } = setupIdleProject('D5-B 审批解除再评估')
+    try {
+      expect(emitProjectIdleEventIfNeeded(store, projectId)).toBe(true)
+      const approval = createApproval(store, {
+        projectId,
+        kind: 'budget_override',
+        title: '预算审批',
+        detail: '等待 CEO 决定'
+      })
+      const prompts: string[] = []
+      const bot = createBotRuntime({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: tempDir,
+        getSkills: () => [],
+        cliRunnerOverride: cliTurns([doneTurn], prompts)
+      })
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toEqual([])
+      expect(idleEventCount(store, projectId)).toBe(0)
+
+      resolveApproval(store, approval.id, 'approved', '同意继续')
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toContain('"type":"project_idle"')
+      expect(idleEventCount(store, projectId)).toBe(1)
+
+      // 同一稳定状态不重复调用
+      await bot.processManagerEventsForAllProjects()
+      expect(prompts).toHaveLength(1)
+      expect(idleEventCount(store, projectId)).toBe(1)
     } finally {
       store.close()
     }

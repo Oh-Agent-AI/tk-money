@@ -612,6 +612,38 @@ export function retryManagerEvent(
  * 仅用于宿主复核后的作废：只改 pending，不覆盖别人已领取的状态；
  * 尝试历史不新增（没有发生领取），last_error 留原因供审计。
  */
+/**
+ * 丢弃一条尚未领取、但消费前复核已经不再有效的 pending 事件（例如 project_idle 排队的审批或任务状态变了）。
+ * 与 withdraw 不同：事件被删除而不是标记 processed，后续同一稳定状态再次成立时可以重新生成并评估。
+ */
+export function discardPendingManagerEvent(
+  store: AdeStore,
+  projectId: string,
+  eventId: string,
+  reason: string,
+  at: string = nowIso()
+): boolean {
+  const changes = Number(
+    store.db
+      .prepare(
+        `DELETE FROM manager_events
+          WHERE project_id = ? AND event_id = ? AND status = 'pending'`
+      )
+      .run(projectId, eventId).changes
+  )
+  if (changes !== 1) return false
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.event_discarded',
+    eventType: 'manager_event',
+    decision: 'blocked',
+    reason: '消费前复核未通过，丢弃已失效的 pending 事件：' + reason,
+    metadataJson: JSON.stringify({ eventId, reason, at })
+  })
+  return true
+}
+
 export function withdrawPendingManagerEvent(
   store: AdeStore,
   projectId: string,
