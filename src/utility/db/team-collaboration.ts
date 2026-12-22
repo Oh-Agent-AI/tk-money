@@ -20,8 +20,9 @@ import {
   TEAM_TEXT_MAX_CHARS,
   TEAM_TIMELINE_PAGE_SIZE
 } from '../../shared/team-contracts'
-import type { WorkerMessageArtifactRef } from '../../shared/worker-collaboration-contracts'
+import type { WorkerArtifactShare, WorkerMessageArtifactRef, WorkerScope } from '../../shared/worker-collaboration-contracts'
 import { getWorkOrderTaskLink } from './work-orders'
+import { getWorkerArtifactShare, getWorkerScope, listWorkerArtifactShares, listWorkerScopes } from './worker-collaboration'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -296,6 +297,390 @@ function isRestrictedTask(store: AdeStore, taskId: string | null | undefined): b
   return Boolean(getWorkOrderTaskLink(store, taskId))
 }
 
+const PUBLISH_RESTRICTED_REASON = 'PUBLISH_RESTRICTED_CONTENT'
+const TEAM_SYNC_DISABLED_REASON = 'TEAM_SYNC_DISABLED'
+const ARTIFACT_FORBIDDEN_REASON = 'TEAM_ARTIFACT_FORBIDDEN'
+const TEAM_PUBLISH_AUDIT_ACTION = 'team.publish_reference'
+
+interface ActorContext {
+  principalId: string
+  scope: WorkerScope | null
+  hasScopeIdentity: boolean
+  memberActive: boolean | null
+}
+
+function blockedReceipt(reasonCode: string): TeamReceipt {
+  return {
+    messageId: '',
+    seq: 0,
+    status: 'blocked',
+    displaySurface: 'task',
+    deliveryIds: [],
+    reasonCode
+  }
+}
+
+function resolveActorContext(
+  store: AdeStore,
+  projectId: string,
+  principalId: string,
+  runId: string | null = null,
+  authorMemberId: string | null = null
+): ActorContext {
+  const memberRow = store.db.prepare('SELECT kind, status, runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
+    .get(principalId, projectId) as SqlRow | undefined
+  const memberActive = memberRow ? String(memberRow.status) === 'active' : null
+  let scope: WorkerScope | null = null
+  let hasScopeIdentity = false
+
+  const bindScope = (candidate: WorkerScope | null | undefined): boolean => {
+    hasScopeIdentity = true
+    if (!candidate || candidate.projectId !== projectId) {
+      scope = null
+      return false
+    }
+    scope = candidate
+    return true
+  }
+
+  const bindingRef = memberRow?.runtime_binding_ref != null && String(memberRow.runtime_binding_ref).trim() !== ''
+    ? String(memberRow.runtime_binding_ref)
+    : null
+  if (bindingRef) {
+    bindScope(getWorkerScope(store, bindingRef))
+  } else {
+    if (!memberRow || String(memberRow.kind) !== 'user') {
+      const direct = getWorkerScope(store, principalId)
+      if (direct) bindScope(direct)
+    }
+    if (!scope && !hasScopeIdentity && runId) {
+      const matches = listWorkerScopes(store, { projectId }).filter((item) => item.runId === runId)
+      if (matches.length > 0) bindScope(matches.find((item) => item.status === 'active') ?? matches[0])
+    }
+    if (!scope && !hasScopeIdentity && !memberRow) {
+      const matches = listWorkerScopes(store, { projectId }).filter((item) => item.workerId === principalId)
+      if (matches.length > 0) bindScope(matches.find((item) => item.status === 'active') ?? matches[0])
+    }
+    if (!scope && !hasScopeIdentity && authorMemberId) {
+      const author = store.db.prepare('SELECT runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
+        .get(authorMemberId, projectId) as SqlRow | undefined
+      if (author?.runtime_binding_ref != null && String(author.runtime_binding_ref).trim() !== '') {
+        bindScope(getWorkerScope(store, String(author.runtime_binding_ref)))
+      }
+    }
+  }
+  return { principalId, scope, hasScopeIdentity, memberActive }
+}
+
+function taskAudienceActorContext(principalId: string): ActorContext {
+  return { principalId, scope: null, hasScopeIdentity: false, memberActive: true }
+}
+
+function actorCanUseProject(actor: ActorContext, projectId: string): boolean {
+  if (actor.hasScopeIdentity) {
+    return Boolean(actor.scope && actor.scope.projectId === projectId && actor.scope.status === 'active')
+  }
+  return actor.memberActive === true
+}
+
+interface ArtifactAudienceResult {
+  taskAllowed: boolean
+  projectAllowed: boolean
+  taskReasonCode: string
+}
+
+function activeShareForTask(
+  store: AdeStore,
+  projectId: string,
+  taskId: string,
+  artifactId: string,
+  orderId?: string
+): WorkerArtifactShare | null {
+  const shares = listWorkerArtifactShares(store, { projectId, targetTaskId: taskId, artifactId, state: 'active' })
+    .filter((share) => share.state === 'active' && (orderId === undefined || share.orderId === orderId))
+  return shares[0] ?? null
+}
+
+function evaluateArtifactAudience(
+  store: AdeStore,
+  input: {
+    projectId: string
+    taskId: string | null
+    ref: WorkerMessageArtifactRef
+    actor: ActorContext
+    checkActorScope: boolean
+  }
+): ArtifactAudienceResult {
+  const { projectId, taskId, ref, actor } = input
+  const asset = store.getAsset(ref.artifactId)
+  if (!asset || asset.projectId !== projectId) {
+    return { taskAllowed: false, projectAllowed: false, taskReasonCode: 'TEAM_ARTIFACT_INVALID' }
+  }
+  const snapshotMatches =
+    asset.versionNo === ref.versionNo && asset.sha256.trim().toLowerCase() === ref.sha256.trim().toLowerCase()
+  const sourceRestricted = isRestrictedTask(store, asset.taskId)
+  const scope = actor.hasScopeIdentity ? actor.scope : null
+
+  if (ref.shareId !== null) {
+    const share = getWorkerArtifactShare(store, ref.shareId)
+    if (
+      !share ||
+      share.projectId !== projectId ||
+      share.artifactId !== ref.artifactId ||
+      share.artifactVersionNo !== ref.versionNo ||
+      share.artifactSha256.trim().toLowerCase() !== ref.sha256.trim().toLowerCase()
+    ) {
+      return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+    }
+    if (share.state !== 'active') {
+      return { taskAllowed: false, projectAllowed: false, taskReasonCode: share.stateCode || ARTIFACT_FORBIDDEN_REASON }
+    }
+    if (!taskId || share.targetTaskId !== taskId) {
+      return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+    }
+    if (input.checkActorScope && scope) {
+      if (scope.status !== 'active' || scope.taskId !== share.targetTaskId || scope.orderId !== share.orderId) {
+        return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+      }
+    }
+  } else {
+    const isOwnTaskAsset = asset.taskId !== null && asset.taskId === taskId
+    const isImported = asset.taskId === null
+    if (!isOwnTaskAsset && !isImported) {
+      if (input.checkActorScope && scope && scope.status !== 'active') {
+        return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+      }
+      const needsTaskShare = sourceRestricted || scope !== null
+      const coveringShare = taskId
+        ? activeShareForTask(store, projectId, taskId, asset.id, scope && needsTaskShare ? scope.orderId : undefined)
+        : null
+      if (needsTaskShare && !coveringShare) {
+        return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+      }
+      if (input.checkActorScope && scope && (!taskId || scope.taskId !== taskId)) {
+        return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+      }
+      if (input.checkActorScope && scope && asset.taskId !== scope.taskId) {
+        const inManifest = scope.inputManifest.artifacts.some((entry) => entry.artifactId === asset.id)
+        if (!inManifest) {
+          const scopeShare = activeShareForTask(store, projectId, scope.taskId, asset.id, scope.orderId)
+          if (!scopeShare) {
+            return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+          }
+        }
+      }
+    } else if (input.checkActorScope && scope && asset.taskId !== null && asset.taskId !== scope.taskId) {
+      return { taskAllowed: false, projectAllowed: false, taskReasonCode: ARTIFACT_FORBIDDEN_REASON }
+    }
+  }
+
+  const projectAllowed =
+    !sourceRestricted &&
+    snapshotMatches &&
+    (!input.checkActorScope || actorCanUseProject(actor, projectId))
+  return { taskAllowed: true, projectAllowed, taskReasonCode: 'OK' }
+}
+
+function parseRowArtifactRefs(row: SqlRow): WorkerMessageArtifactRef[] {
+  const refs = parseJson<WorkerMessageArtifactRef[]>(row.artifact_refs_json, [])
+  return Array.isArray(refs) ? refs : []
+}
+
+interface EffectiveVisibilityResult {
+  visibility: TeamVisibility
+  projectAllowed: boolean
+  canProjectNow: boolean
+  taskAllowed: boolean
+  reasonCode: string | null
+}
+
+/**
+ * 发送、二次公开与项目群读取共用的唯一可见范围计算：任务/工单限制、父消息链（含公开投影与来源）、
+ * 产物/Share 权限、当前 actor 授权与项目同步设置都在同一处收敛。
+ */
+function resolveEffectiveMessageVisibility(
+  store: AdeStore,
+  input: {
+    projectId: string
+    taskId: string | null
+    replyToId: string | null
+    artifactRefs: WorkerMessageArtifactRef[]
+    actor: ActorContext
+    checkActor: boolean
+    publishToProject: boolean | undefined
+    checkSync: boolean
+    rowId?: string
+    visited?: Set<string>
+  }
+): EffectiveVisibilityResult {
+  const visited = input.visited ?? new Set<string>()
+  if (input.rowId && visited.has(input.rowId)) {
+    return {
+      visibility: 'restricted',
+      projectAllowed: false,
+      canProjectNow: false,
+      taskAllowed: true,
+      reasonCode: PUBLISH_RESTRICTED_REASON
+    }
+  }
+  const nextVisited = new Set(visited)
+  if (input.rowId) nextVisited.add(input.rowId)
+
+  const taskRestricted = isRestrictedTask(store, input.taskId)
+  const task = input.taskId ? store.getTask(input.taskId) : null
+  const taskInvalid = Boolean(input.taskId && (!task || task.projectId !== input.projectId))
+  const taskOnlyVisibility: TeamVisibility = taskRestricted || taskInvalid ? 'restricted' : 'task'
+
+  const scopeMismatch = Boolean(
+    input.actor.hasScopeIdentity && input.actor.scope && input.taskId && input.actor.scope.taskId !== input.taskId
+  )
+  const actorOk = !input.checkActor || (actorCanUseProject(input.actor, input.projectId) && !scopeMismatch)
+
+  let parentProjectOk = true
+  let parentCeiling: TeamVisibility = 'project'
+  if (input.replyToId) {
+    const parent = store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(input.replyToId, input.projectId) as SqlRow | undefined
+    const parentTaskId = parent?.task_id == null ? null : String(parent.task_id)
+    const crossTask = Boolean(parentTaskId && input.taskId && parentTaskId !== input.taskId)
+    if (!parent || crossTask) {
+      parentProjectOk = false
+      parentCeiling = 'restricted'
+    } else {
+      const parentResolution = resolveEffectiveMessageVisibility(store, {
+        projectId: input.projectId,
+        taskId: parentTaskId,
+        replyToId: parent.reply_to_id == null ? null : String(parent.reply_to_id),
+        artifactRefs: parseRowArtifactRefs(parent),
+        actor: taskAudienceActorContext(String(parent.principal_id ?? '')),
+        checkActor: false,
+        publishToProject: true,
+        checkSync: false,
+        rowId: String(parent.id),
+        visited: nextVisited
+      })
+      parentProjectOk =
+        String(parent.visibility) === 'project' &&
+        parent.published_to_project_at != null &&
+        parentResolution.projectAllowed
+      parentCeiling = parentProjectOk
+        ? 'project'
+        : minimumVisibility(String(parent.visibility) as TeamVisibility, parentResolution.visibility === 'restricted' ? 'restricted' : 'task')
+    }
+  }
+
+  const refChecks = input.artifactRefs.map((ref) =>
+    evaluateArtifactAudience(store, {
+      projectId: input.projectId,
+      taskId: input.taskId,
+      ref,
+      actor: input.actor,
+      checkActorScope: input.checkActor
+    })
+  )
+  const taskAllowed = refChecks.every((check) => check.taskAllowed)
+  const refsProjectAllowed = refChecks.every((check) => check.taskAllowed && check.projectAllowed)
+
+  const projectAllowed =
+    !taskRestricted && !taskInvalid && actorOk && refsProjectAllowed && parentProjectOk
+  const syncOk = !input.checkSync || isTeamSyncEnabled(store, input.projectId)
+  const canProjectNow = projectAllowed && syncOk
+  const reasonCode = !projectAllowed
+    ? PUBLISH_RESTRICTED_REASON
+    : (!syncOk ? TEAM_SYNC_DISABLED_REASON : null)
+  const fallbackVisibility = minimumVisibility(
+    taskOnlyVisibility,
+    minimumVisibility(parentCeiling, refsProjectAllowed ? 'project' : 'task')
+  )
+  const visibility: TeamVisibility = canProjectNow && input.publishToProject !== false ? 'project' : fallbackVisibility
+
+  return { visibility, projectAllowed, canProjectNow, taskAllowed, reasonCode }
+}
+
+function rowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {
+  if (String(row.visibility) !== 'project' || row.published_to_project_at == null) return false
+  const result = resolveEffectiveMessageVisibility(store, {
+    projectId: String(row.project_id),
+    taskId: row.task_id == null ? null : String(row.task_id),
+    replyToId: row.reply_to_id == null ? null : String(row.reply_to_id),
+    artifactRefs: parseRowArtifactRefs(row),
+    actor: taskAudienceActorContext(String(row.principal_id ?? '')),
+    checkActor: false,
+    publishToProject: true,
+    checkSync: false,
+    rowId: String(row.id)
+  })
+  return result.canProjectNow
+}
+
+function rowToTaskAudienceView(store: AdeStore, row: SqlRow): TeamMessageView {
+  const view = rowToMessageView(store, row)
+  const taskId = view.taskId
+  const actor = taskAudienceActorContext(String(row.principal_id ?? ''))
+  return {
+    ...view,
+    artifactRefs: view.artifactRefs.filter(
+      (ref) =>
+        evaluateArtifactAudience(store, {
+          projectId: view.projectId,
+          taskId,
+          ref,
+          actor,
+          checkActorScope: false
+        }).taskAllowed
+    )
+  }
+}
+
+interface PublishLedgerRecord {
+  kind: 'team_publish_reference'
+  projectId: string
+  operationKind: 'publish'
+  principalId: string
+  clientRequestId: string
+  messageId: string
+  taskId: string
+  receipt: TeamReceipt
+}
+
+function publishLedgerId(projectId: string, principalId: string, clientRequestId: string): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([projectId, 'publish', principalId, clientRequestId]))
+    .digest('hex')
+  return `tpub_${digest}`
+}
+
+function readPublishLedger(
+  store: AdeStore,
+  projectId: string,
+  principalId: string,
+  clientRequestId: string
+): PublishLedgerRecord | null {
+  const id = publishLedgerId(projectId, principalId, clientRequestId)
+  const row = store.db.prepare('SELECT metadata_json FROM audit_logs WHERE id = ? AND action = ?')
+    .get(id, TEAM_PUBLISH_AUDIT_ACTION) as { metadata_json?: string } | undefined
+  if (!row) return null
+  const record = parseJson<PublishLedgerRecord | null>(row.metadata_json, null)
+  if (!record || record.kind !== 'team_publish_reference') return null
+  return record
+}
+
+function writePublishLedger(store: AdeStore, record: PublishLedgerRecord): void {
+  const id = publishLedgerId(record.projectId, record.principalId, record.clientRequestId)
+  store.db.prepare(`
+    INSERT INTO audit_logs (id, project_id, task_id, actor, action, decision, reason, metadata_json, created_at)
+    VALUES (?, ?, NULL, ?, ?, 'allowed', ?, ?, ?)
+  `).run(
+    id,
+    record.projectId,
+    record.principalId,
+    TEAM_PUBLISH_AUDIT_ACTION,
+    '任务消息公开到项目群的幂等回执',
+    JSON.stringify(record),
+    nowIso()
+  )
+}
+
 function nextSeq(store: AdeStore, table: 'team_messages' | 'team_changes', column: 'seq' | 'change_seq', projectId: string): number {
   const row = store.db
     .prepare(`SELECT COALESCE(MAX(${column}), 0) + 1 AS next FROM ${table} WHERE project_id = ?`)
@@ -460,7 +845,7 @@ export function getTeamMessageById(store: AdeStore, projectId: string, messageId
   const row = store.db
     .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
     .get(messageId, projectId) as SqlRow | undefined
-  return row ? rowToMessageView(store, row) : null
+  return row ? rowToTaskAudienceView(store, row) : null
 }
 
 export interface SendTeamMessageInput {
@@ -496,32 +881,9 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
   }
 
   const payloadHash = normalizedPayloadHash(send)
-  const restrictedTask = isRestrictedTask(store, send.taskId)
   const parentRow = send.replyToId
-    ? store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(send.replyToId) as SqlRow | undefined
+    ? store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?').get(send.replyToId, send.projectId) as SqlRow | undefined
     : undefined
-
-  if (send.publishToProject === true && restrictedTask) {
-    return {
-      messageId: '',
-      seq: 0,
-      status: 'blocked',
-      displaySurface: 'task',
-      deliveryIds: [],
-      reasonCode: 'PUBLISH_RESTRICTED_CONTENT'
-    }
-  }
-  const syncEnabled = isTeamSyncEnabled(store, send.projectId)
-  if (send.publishToProject === true && !syncEnabled) {
-    return {
-      messageId: '',
-      seq: 0,
-      status: 'blocked',
-      displaySurface: 'task',
-      deliveryIds: [],
-      reasonCode: 'TEAM_SYNC_DISABLED'
-    }
-  }
   if (parentRow) {
     const parentTaskId = parentRow.task_id == null ? null : String(parentRow.task_id)
     if (parentTaskId && send.taskId && parentTaskId !== send.taskId) {
@@ -529,18 +891,26 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
     }
     if (parentTaskId && !send.taskId) send.taskId = parentTaskId
   }
+
   const effectiveTaskId = send.taskId ?? null
-  const taskRestricted = isRestrictedTask(store, effectiveTaskId)
-  let visibility: TeamVisibility = taskRestricted
-    ? 'restricted'
-    : effectiveTaskId
-      ? (syncEnabled && send.publishToProject !== false ? 'project' : 'task')
-      : (syncEnabled && send.publishToProject !== false ? 'project' : 'task')
-  if (parentRow) {
-    const parentVisibility = String(parentRow.visibility) as TeamVisibility
-    visibility = minimumVisibility(visibility, parentVisibility)
-    if (parentVisibility === 'restricted') visibility = 'restricted'
+  const actor = resolveActorContext(store, send.projectId, principalId, send.runId ?? null, authorMemberId)
+  const resolution = resolveEffectiveMessageVisibility(store, {
+    projectId: send.projectId,
+    taskId: effectiveTaskId,
+    replyToId: send.replyToId ?? null,
+    artifactRefs: send.artifactRefs ?? [],
+    actor,
+    checkActor: true,
+    publishToProject: send.publishToProject,
+    checkSync: true
+  })
+  if (send.publishToProject === true && !resolution.canProjectNow) {
+    return blockedReceipt(resolution.reasonCode ?? PUBLISH_RESTRICTED_REASON)
   }
+  if (!resolution.taskAllowed) {
+    return blockedReceipt(ARTIFACT_FORBIDDEN_REASON)
+  }
+  const visibility = resolution.visibility
   const publishedAt = visibility === 'project' ? nowIso() : null
 
   return withTransaction(store, () => {
@@ -597,9 +967,14 @@ function decodeCursor(cursor: string | null | undefined): number {
   return value
 }
 
-function pageRows(store: AdeStore, rows: SqlRow[], limit: number): { items: TeamMessageView[]; nextCursor?: string; hasMore: boolean } {
+function pageRows(
+  store: AdeStore,
+  rows: SqlRow[],
+  limit: number,
+  toView: (store: AdeStore, row: SqlRow) => TeamMessageView = rowToMessageView
+): { items: TeamMessageView[]; nextCursor?: string; hasMore: boolean } {
   const hasMore = rows.length > limit
-  const visible = rows.slice(0, limit).map((row) => rowToMessageView(store, row))
+  const visible = rows.slice(0, limit).map((row) => toView(store, row))
   return {
     items: visible,
     ...(hasMore && visible.length > 0 ? { nextCursor: String(visible[visible.length - 1]!.seq) } : {}),
@@ -624,7 +999,7 @@ export function listTaskMessages(
      ORDER BY seq ASC
      LIMIT ?
   `).all(projectId, taskId, after, limit + 1) as SqlRow[]
-  return pageRows(store, rows, limit)
+  return pageRows(store, rows, limit, rowToTaskAudienceView)
 }
 
 export function listProjectMessages(
@@ -634,13 +1009,25 @@ export function listProjectMessages(
 ): TeamPage {
   requireProject(store, projectId)
   const limit = Math.max(1, Math.min(TEAM_PAGE_SIZE, Math.floor(options.limit ?? TEAM_PAGE_SIZE)))
-  const after = decodeCursor(options.cursor)
-  const rows = store.db.prepare(`
-    SELECT * FROM team_messages
-     WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq > ?
-     ORDER BY seq ASC
-     LIMIT ?
-  `).all(projectId, after, limit + 1) as SqlRow[]
+  let cursorSeq = decodeCursor(options.cursor)
+  const rows: SqlRow[] = []
+  const batchSize = Math.max(100, (limit + 1) * 4)
+  while (rows.length < limit + 1) {
+    const batch = store.db.prepare(`
+      SELECT * FROM team_messages
+       WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq > ?
+       ORDER BY seq ASC
+       LIMIT ?
+    `).all(projectId, cursorSeq, batchSize) as SqlRow[]
+    if (batch.length === 0) break
+    for (const row of batch) {
+      if (!rowAllowedInProjectAudience(store, row)) continue
+      rows.push(row)
+      if (rows.length >= limit + 1) break
+    }
+    cursorSeq = Number(batch[batch.length - 1]!.seq)
+    if (batch.length < batchSize) break
+  }
   return pageRows(store, rows, limit)
 }
 
@@ -676,44 +1063,72 @@ export function publishTeamMessageReference(store: AdeStore, input: {
   messageId: string
   clientRequestId: string
   operationKind: 'publish'
+  principalId?: string
 }): TeamReceipt {
   const projectId = cleanString(input.projectId, 'projectId')
   requireProject(store, projectId)
   const taskId = cleanString(input.taskId, 'taskId')
   const messageId = cleanString(input.messageId, 'messageId')
-  cleanString(input.clientRequestId, 'clientRequestId', 256)
+  const clientRequestId = cleanString(input.clientRequestId, 'clientRequestId', 256)
   if (input.operationKind !== 'publish') fail('TEAM_INVALID', 'operationKind 必须是 publish')
   const task = store.getTask(taskId)
   if (!task || task.projectId !== projectId) fail('TEAM_TASK_INVALID', `任务不存在或不属于当前项目：${taskId}`)
+  const principalId = input.principalId !== undefined
+    ? cleanString(input.principalId, 'principalId', 256)
+    : getDefaultTeamPrincipal(store, projectId).id
+
   return withTransaction(store, () => {
+    const ledger = readPublishLedger(store, projectId, principalId, clientRequestId)
+    if (ledger) {
+      if (
+        ledger.messageId !== messageId ||
+        ledger.taskId !== taskId ||
+        ledger.operationKind !== input.operationKind ||
+        ledger.principalId !== principalId ||
+        ledger.projectId !== projectId
+      ) {
+        fail('REQUEST_CONFLICT', '同一 publish clientRequestId 被用于不同的消息、任务或身份')
+      }
+      return ledger.receipt
+    }
+
     const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
       .get(messageId, projectId) as SqlRow | undefined
     if (!row) fail('TEAM_MESSAGE_NOT_FOUND', `消息不存在：${messageId}`)
     if (String(row.task_id ?? '') !== taskId) fail('TEAM_TASK_INVALID', '消息不属于指定任务')
     if (String(row.source_kind) !== 'message') fail('TEAM_PUBLISH_INVALID', '系统事件不能作为评论重新公开')
+
+    const publisherActor = resolveActorContext(store, projectId, principalId)
+    const resolution = resolveEffectiveMessageVisibility(store, {
+      projectId,
+      taskId,
+      replyToId: row.reply_to_id == null ? null : String(row.reply_to_id),
+      artifactRefs: parseRowArtifactRefs(row),
+      actor: publisherActor,
+      checkActor: true,
+      publishToProject: true,
+      checkSync: true,
+      rowId: String(row.id)
+    })
+    if (!resolution.canProjectNow) {
+      return blockedReceipt(resolution.reasonCode ?? PUBLISH_RESTRICTED_REASON)
+    }
+
     if (row.published_to_project_at != null && String(row.visibility) === 'project') {
-      return receiptFromRow(row)
+      const receipt = receiptFromRow(row)
+      writePublishLedger(store, {
+        kind: 'team_publish_reference',
+        projectId,
+        operationKind: 'publish',
+        principalId,
+        clientRequestId,
+        messageId,
+        taskId,
+        receipt
+      })
+      return receipt
     }
-    if (isRestrictedTask(store, taskId)) {
-      return {
-        messageId: '',
-        seq: 0,
-        status: 'blocked',
-        displaySurface: 'task',
-        deliveryIds: [],
-        reasonCode: 'PUBLISH_RESTRICTED_CONTENT'
-      }
-    }
-    if (!isTeamSyncEnabled(store, projectId)) {
-      return {
-        messageId: '',
-        seq: 0,
-        status: 'blocked',
-        displaySurface: 'task',
-        deliveryIds: [],
-        reasonCode: 'TEAM_SYNC_DISABLED'
-      }
-    }
+
     const now = nowIso()
     const revision = Number(row.revision) + 1
     store.db.prepare(`
@@ -722,7 +1137,19 @@ export function publishTeamMessageReference(store: AdeStore, input: {
        WHERE id = ? AND project_id = ?
     `).run(now, revision, now, messageId, projectId)
     appendTeamChange(store, { projectId, messageId, revision, op: 'upsert', taskId })
-    return receiptFromRow(store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(messageId) as SqlRow)
+    const updated = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(messageId) as SqlRow
+    const receipt = receiptFromRow(updated)
+    writePublishLedger(store, {
+      kind: 'team_publish_reference',
+      projectId,
+      operationKind: 'publish',
+      principalId,
+      clientRequestId,
+      messageId,
+      taskId,
+      receipt
+    })
+    return receipt
   })
 }
 
