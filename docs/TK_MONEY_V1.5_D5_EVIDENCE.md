@@ -266,9 +266,9 @@
 
 ## D5-D · 动态任务看板、任务评论与工作交接
 
-状态：已开始实施。本批完成 D-A 只读看板与 D-B 质检/计划差异的离线实现；D-C 评论、D-D 交接与 D-E 联合验收尚未开始（等待 DE-Base/E1 共享消息入口）。
+状态：离线实现 D-A 只读看板、D-B 质检/计划差异、DE-Base 共享消息基础、D-C 任务评论与 D-D 工作交接；D-E 联合验收、真实投递与跨 Agent 接力仍待 D5-E（E2/E4/E7）落地。
 
-基线：`dev` `87d6451`，`SCHEMA_VERSION=45`（v45 为 D5-C `task_quality_reviews_v45`）；D5-D 本批未新增迁移。
+基线：`dev` `b18d4a9`（含 D5-C 至 C-12），`SCHEMA_VERSION=47`；v47 `team_discussion_and_handoff_v47` 新增共享成员/消息/变更序列/项目同步设置与交接快照表。
 
 | 项目 | 证据 |
 |---|---|
@@ -307,6 +307,55 @@
 
 ### D5-D 未完成 / 边界
 
-- D-C 任务评论/回复/引用/时间线、D-D 工作交接与 D-E 联合验收未实施；共享消息表与 DE-Base 仍待按 D5-E §3 落地。
 - 计划改图预览差异尚未提供独立预览入口，当前仅从成功回执投影前后差异与历史；被拒/过期提议不进入历史。
 - 桌面实际操作（HD1–HD5）与真实 Runtime 接力尚未执行；本批未产生真实调用费用。
+
+
+## D5-D 后续批次（DE-Base / D-C / D-D）
+
+分支：`feature/v1.5-d5-d`，基线 `b18d4a9`；迁移 `SCHEMA_VERSION=47`（`team_discussion_and_handoff_v47`）。
+
+| 项目 | 证据 |
+|---|---|
+| DE-Base 共享基础 | `team_members`（每项目唯一 user/manager）、`team_messages`（唯一正文、`seq` 唯一约束）、`team_changes`（`changeSeq` 变更序列）、`team_project_settings`（新项目默认同步，老项目默认任务内且启用后不追溯）；`team_messages` 幂等键含 `operationKind + principalId + clientRequestId`，同请求同内容返回原回执、异内容 `REQUEST_CONFLICT` |
+| D-C 评论与时间线 | `sendTeamMessage` 严格拒绝额外字段（作者、角色、系统署名、审批结果等）与跨项目任务/运行/成员/产物；评论/回复/引用统一落 `team_messages`，回复继承父消息与任务交集可见性；受限工单强制留原受众，显式公开返回 `PUBLISH_RESTRICTED_CONTENT` 且不落第二份；`listTaskMessages` / `listProjectMessages` 分页游标稳定；`TASKS_TIMELINE` 合并消息与审计系统事件，系统事件不计讨论数 |
+| D-D 交接 | `buildTaskHandoff` 从 Task/Run/Checkpoint/资产/质检/预占/租约/评论事实只读重建，不调用模型；`recordTaskHandoff` 以 `taskId + runId + assignmentVersion + eventId` 去重并保留旧交接为历史；`TASKS_HANDOFF` 返回当前与历史；验收退回事务内生成交接 |
+| 看板与界面 | 看板摘要读取真实讨论数与交接标志；任务详情新增「讨论与动态」「交接与证据」面板，评论失败保留草稿与同一请求 ID，无 E4 不提供请求 Agent 回复 |
+| IPC/宿主 | 新增 `TEAM_MEMBERS`、`TEAM_LIST`、`TEAM_SEND`、`TEAM_CHANGES`、`TEAM_PUBLISH_REFERENCE`、`TASKS_TIMELINE`、`TASKS_HANDOFF`，贯穿 shared/preload/main/utility；作者与身份由宿主派生 |
+
+### 后续批次验收用例对照
+
+| ID | 覆盖 |
+|---|---|
+| BD11 | 新旧项目默认成员/消息/变更实体唯一；重复初始化无重复成员、消息或投递；索引齐全 |
+| BD12 | 受限工单评论不公开、显式公开被拒；老项目默认任务内，启用同步不追溯旧评论 |
+| BD13 | 双击/重试同回执；同请求 ID 改正文 `REQUEST_CONFLICT` |
+| BD14 | @文本、代码块、审批 JSON 只增评论；任务状态、Bot 消息、审批、运行、审计、费用计数不变 |
+| BD15 | 回复继承范围；分页不重不漏；同毫秒稳定；系统事件去重且不计讨论数 |
+| BD16 | 伪造作者/额外字段、跨项目任务/运行/成员/产物被拒且零落库 |
+| BD17 | 受限评论公开被拒且无重复副本；任务视图仍见原消息 |
+| BD18 | 重启后按 `afterChangeSeq` 补拉，无重复正文/推理/运行 |
+| BD19 | 同卡多 Run 消息不重复；时间线与看板讨论数只计一次，来源 key 可追 |
+| BD20 | 中断/未知外部请求/预占/停止阻断进入交接，只读打开零新增业务记录，正式下一步优先停止对账 |
+| BD21 | 换版/新分派后旧交接标历史并给失效原因，当前交接使用最新版本 |
+| BD22 | 重启后从存量事实重建交接，未知不编造，零 LLM、零新增运行/交接/Bot 消息 |
+| BD23 | 同来源重放不重复交接；退回新反馈不被旧交接覆盖，旧交接保留为历史 |
+
+### 后续批次验证命令与结果
+
+环境：macOS，Node `v24.22.3`，PATH 含 `/tmp/tk-review-bin`。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | 通过 |
+| `pnpm run build` | 通过 |
+| `pnpm test v15-05d-d5-d-team-handoff` | 13/13 通过 |
+| `pnpm test v15-05d-d5` | 20 文件 212/212 通过 |
+| `pnpm test db-migration src/renderer/src` | 58 文件 421/421 通过 |
+| 全量 `pnpm test` | 258 文件通过 / 2 跳过 / 3 失败，2564 通过 / 4 跳过 / 2 失败；2 项为既有基线失败（`r4-aa08-executor-wiring` macOS `/var` 路径断言、`rel-05-native-resources` 固定时钟租约断言）；1 个文件因临时盘满 `ENOSPC`，清理后单跑 `cost-reservation-rpc` 2/2 通过；修正测试迁移号后单跑 `runtime-executor-integration` 6/6 通过 |
+
+### 后续批次未完成 / E 依赖
+
+- BD24–28、HD3–HD5 与 BD29–33 需要 D5-E E2/E4/E7（投递、原生会话续接、团队记忆/简报）才能验收；本批只完成本地共享消息、任务/项目投影与交接，不宣称 Agent 已收到/已读、群内投递或跨 Agent 原生续接。
+- 请求 Agent 回复在没有 E4 时返回 `E4_NOT_AVAILABLE` 并在界面隐藏；未实现 `team_deliveries` 投递执行器与消费游标。
+- 计划改图预览差异仍仅有成功回执历史；桌面 HD1–HD6 与真实 Runtime 接力未执行。

@@ -65,6 +65,7 @@ import type {
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
+import type { TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -193,11 +194,26 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORK_CONTEXT, { projectId, taskId, runId }),
     planChangeHistory: (projectId: string, options?: { taskId?: string | null; planId?: string | null }) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_PLAN_CHANGE_HISTORY, { projectId, ...options }),
+    timeline: (projectId: string, taskId: string, options?: { filter?: TaskTimelineFilter; cursor?: string | null; limit?: number }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_TIMELINE, { projectId, taskId, ...options }),
+    handoff: (projectId: string, taskId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_HANDOFF, { projectId, taskId }),
     // 05D D4：工作流任务详情的只读状态视图与受控动作（宿主按任务归属再校验一遍）
     workflowStatus: (taskId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_STATUS, { taskId }),
     workflowAction: (input: WorkflowTaskActionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_ACTION, input)
+  },
+
+  team: {
+    members: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBERS, { projectId }),
+    list: (input: { projectId: string; taskId?: string | null; cursor?: string | null; limit?: number }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
+    send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
+    changes: (projectId: string, afterChangeSeq?: number, limit?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_CHANGES, { projectId, afterChangeSeq, limit }),
+    publishReference: (input: TeamPublishReferenceInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_PUBLISH_REFERENCE, input)
   },
 
   executor: {

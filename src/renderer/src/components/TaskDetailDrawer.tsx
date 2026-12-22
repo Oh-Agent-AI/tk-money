@@ -43,6 +43,7 @@ import { workerFactLines } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
 import { useTaskWorkContext } from '@renderer/components/board/useTaskWorkContext'
+import { TaskDiscussionPanel } from '@renderer/components/task-card/TaskDiscussionPanel'
 import { inputPortVersionLine } from '@renderer/components/board/board-work-copy'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
@@ -450,6 +451,8 @@ export function TaskDetailDrawer() {
               )}
             </section>
           )}
+
+          {boardD5D && <TaskDiscussionPanel task={task} />}
 
           {quality && quality.checks.length > 0 && (
             <section aria-label="质量检查" className="rounded-xl bg-surface border border-border p-3 space-y-2">

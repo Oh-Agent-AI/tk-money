@@ -109,6 +109,17 @@ import type {
   TaskBoardSummaryView,
   TaskWorkContextView
 } from './d5d-board-contracts'
+import type {
+  TeamChangeView,
+  TeamMemberView,
+  TeamPage,
+  TeamPublishReferenceInput,
+  TeamReceipt,
+  TeamSend,
+  TaskTimelineFilter,
+  TaskTimelinePageView
+} from './team-contracts'
+import type { TaskHandoffResultView } from './d5d-handoff-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
   WorkOrderAcceptanceView,
@@ -196,6 +207,15 @@ export const IPC_CHANNELS = {
   TASKS_BOARD_SUMMARIES: 'ade:tasks:boardSummaries',
   TASKS_WORK_CONTEXT: 'ade:tasks:workContext',
   TASKS_PLAN_CHANGE_HISTORY: 'ade:tasks:planChangeHistory',
+  // D5-D D-C / D-D：任务时间线与工作交接（只读事实重建）
+  TASKS_TIMELINE: 'ade:tasks:timeline',
+  TASKS_HANDOFF: 'ade:tasks:handoff',
+  // D5-D DE-Base / D5-E E1：统一项目群与任务评论入口
+  TEAM_MEMBERS: 'ade:team:members',
+  TEAM_LIST: 'ade:team:list',
+  TEAM_SEND: 'ade:team:send',
+  TEAM_CHANGES: 'ade:team:changes',
+  TEAM_PUBLISH_REFERENCE: 'ade:team:publishReference',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -456,6 +476,10 @@ export interface AdeRendererApi {
     workContext(projectId: string, taskId: string, runId?: string | null): Promise<TaskWorkContextView | null>
     /** D5-D：只从成功回执投影的计划变更历史；旧记录标「历史未记录」。 */
     planChangeHistory(projectId: string, options?: { taskId?: string | null; planId?: string | null }): Promise<PlanPatchHistoryEntryView[]>
+    /** D5-D：任务时间线（消息 + 系统记录，按时间与 sourceKey 稳定排序）。 */
+    timeline(projectId: string, taskId: string, options?: { filter?: TaskTimelineFilter; cursor?: string | null; limit?: number }): Promise<TaskTimelinePageView>
+    /** D5-D：当前工作交接与历史；只读事实重建，零模型调用。 */
+    handoff(projectId: string, taskId: string): Promise<TaskHandoffResultView>
     /**
      * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
      * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。
@@ -466,6 +490,13 @@ export interface AdeRendererApi {
      * 再校验一遍；宿主拒绝时返回原样原因（界面如实提示），不抛裸异常。
      */
     workflowAction(input: WorkflowTaskActionInput): Promise<Record<string, unknown>>
+  }
+  team: {
+    members(projectId: string): Promise<TeamMemberView[]>
+    list(input: { projectId: string; taskId?: string | null; cursor?: string | null; limit?: number }): Promise<TeamPage>
+    send(input: TeamSend): Promise<TeamReceipt>
+    changes(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamChangeView[]>
+    publishReference(input: TeamPublishReferenceInput): Promise<TeamReceipt>
   }
   executor: {
     capabilities(): Promise<ExecutorCapability[]>

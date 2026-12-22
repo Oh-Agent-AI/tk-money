@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 46
+export const SCHEMA_VERSION = 47
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2326,6 +2326,112 @@ const MIGRATIONS: MigrationSpec[] = [
         db.exec('ALTER TABLE task_review_instances ADD COLUMN evidence_json TEXT')
       }
     }
+  },
+  {
+    version: 47,
+    name: 'team_discussion_and_handoff_v47',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS team_members (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('user', 'manager', 'agent')),
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT '',
+          runtime_binding_ref TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_single_principal
+          ON team_members(project_id, kind) WHERE kind IN ('user', 'manager');
+        CREATE INDEX IF NOT EXISTS idx_team_members_project
+          ON team_members(project_id, status);
+
+        CREATE TABLE IF NOT EXISTS team_project_settings (
+          project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+          sync_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sync_enabled IN (0, 1)),
+          enabled_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_messages (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL CHECK (seq >= 1),
+          author_member_id TEXT REFERENCES team_members(id) ON DELETE SET NULL,
+          principal_id TEXT NOT NULL,
+          origin_surface TEXT NOT NULL CHECK (origin_surface IN ('task', 'project', 'system')),
+          source_kind TEXT NOT NULL DEFAULT 'message',
+          source_id TEXT,
+          revision INTEGER NOT NULL DEFAULT 1,
+          mode TEXT NOT NULL DEFAULT 'discuss' CHECK (mode IN ('discuss', 'ask', 'notice')),
+          visibility TEXT NOT NULL DEFAULT 'project' CHECK (visibility IN ('project', 'task', 'restricted')),
+          body TEXT,
+          reply_to_id TEXT REFERENCES team_messages(id) ON DELETE SET NULL,
+          mention_ids_json TEXT NOT NULL DEFAULT '[]',
+          task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+          published_to_project_at TEXT,
+          client_request_id TEXT,
+          operation_kind TEXT NOT NULL DEFAULT 'message',
+          payload_hash TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (project_id, seq)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_messages_idempotency
+          ON team_messages(project_id, operation_kind, principal_id, client_request_id)
+          WHERE client_request_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_messages_source
+          ON team_messages(project_id, source_kind, source_id, revision)
+          WHERE source_kind <> 'message' AND source_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_team_messages_project_seq
+          ON team_messages(project_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_team_messages_task
+          ON team_messages(project_id, task_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_team_messages_published
+          ON team_messages(project_id, published_to_project_at, seq);
+        CREATE INDEX IF NOT EXISTS idx_team_messages_reply
+          ON team_messages(reply_to_id);
+
+        CREATE TABLE IF NOT EXISTS team_changes (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          change_seq INTEGER NOT NULL CHECK (change_seq >= 1),
+          message_id TEXT NOT NULL REFERENCES team_messages(id) ON DELETE CASCADE,
+          revision INTEGER NOT NULL,
+          op TEXT NOT NULL CHECK (op IN ('upsert', 'remove')),
+          task_id TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE (project_id, change_seq),
+          UNIQUE (project_id, message_id, revision, op)
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_changes_project_seq
+          ON team_changes(project_id, change_seq);
+
+        CREATE TABLE IF NOT EXISTS task_handoffs (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          dedup_key TEXT NOT NULL,
+          assignment_version INTEGER NOT NULL,
+          run_id TEXT,
+          event_id TEXT NOT NULL,
+          plan_version INTEGER,
+          candidate_artifact_id TEXT,
+          snapshot_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'superseded')),
+          invalid_reason TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE (task_id, dedup_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_handoffs_task
+          ON task_handoffs(project_id, task_id, created_at);
+      `)
+    }
   }
 ]
 
@@ -2446,7 +2552,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v44 新增任务输入端口快照表，升级前留一份可回退备份
       { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' },
       { exists: hasSchema, version: 45, suffix: 'task-quality-reviews-v45' },
-      { exists: hasSchema, version: 46, suffix: 'task-quality-report-evidence-v46' }
+      { exists: hasSchema, version: 46, suffix: 'task-quality-report-evidence-v46' },
+      { exists: hasSchema, version: 47, suffix: 'team-discussion-and-handoff-v47' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

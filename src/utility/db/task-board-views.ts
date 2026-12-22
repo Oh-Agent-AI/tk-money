@@ -21,6 +21,8 @@ import {
 import { listTaskDependents } from './task-dependencies'
 import { taskQualitySummary } from './task-quality'
 import { getTasksStopSummary } from './stop-block-guard'
+import { countTaskDiscussions } from './team-collaboration'
+import { hasTaskHandoff } from './task-handoffs'
 import { nowIso } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -426,8 +428,8 @@ function buildSummary(
       inputPorts,
       quality,
       primaryReason,
-      discussionCount: 0,
-      handoffAvailable: false,
+      discussionCount: countTaskDiscussions(store, task.projectId, task.id),
+      handoffAvailable: hasTaskHandoff(store, task.projectId, task.id) || task.retryCount > 0 || Boolean(task.reviewFeedback?.trim()),
       checkedAt: nowIso()
     },
     decisionDetail: decision.satisfied ? null : decision.detail

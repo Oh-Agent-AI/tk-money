@@ -6,6 +6,7 @@ import type { CreateProjectInput, CreateSkuInput, Project, Sku } from '../../sha
 import { businessProfileFromInput, serializeBusinessProfile } from '../business/profile'
 import { writeMemoryFileSync } from '../memory/memory-file'
 import { createAccountTrack } from './account-tracks'
+import { initializeTeamProject } from './team-collaboration'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { rowToProject, rowToSku } from './rows'
 import type { AdeStore } from './store'
@@ -183,6 +184,8 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
         now,
         now
       )
+
+    initializeTeamProject(store, id)
 
     if (input.initialAccount) {
       createAccountTrack(store, { ...input.initialAccount, projectId: id })

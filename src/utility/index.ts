@@ -103,6 +103,16 @@ import { getTasksStopSummary } from './db/stop-block-guard'
 import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
 import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-views'
 import { getPlanPatchHistory } from './db/plan-change-history'
+import { getTaskTimeline } from './db/task-timeline'
+import { getTaskHandoff } from './db/task-handoffs'
+import {
+  listProjectMessages,
+  listTaskMessages,
+  listTeamChanges,
+  listTeamMembers,
+  publishTeamMessageReference,
+  sendTeamMessage
+} from './db/team-collaboration'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -893,6 +903,68 @@ export function createUtilityRuntime(options?: {
         return getPlanPatchHistory(store, projectId, {
           taskId: typeof rec.taskId === 'string' ? rec.taskId : null,
           planId: typeof rec.planId === 'string' ? rec.planId : null
+        })
+      }
+
+      case IPC_CHANNELS.TASKS_TIMELINE: {
+        const rec = asRecord(params)
+        return getTaskTimeline(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.taskId ?? '').trim(),
+          {
+            filter: typeof rec.filter === 'string' ? rec.filter as never : 'all',
+            cursor: typeof rec.cursor === 'string' ? rec.cursor : null,
+            limit: typeof rec.limit === 'number' ? rec.limit : undefined
+          }
+        )
+      }
+
+      case IPC_CHANNELS.TASKS_HANDOFF: {
+        const rec = asRecord(params)
+        return getTaskHandoff(store, String(rec.projectId ?? '').trim(), String(rec.taskId ?? '').trim())
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBERS: {
+        const rec = asRecord(params)
+        return listTeamMembers(store, String(rec.projectId ?? '').trim())
+      }
+
+      case IPC_CHANNELS.TEAM_LIST: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const taskId = typeof rec.taskId === 'string' && rec.taskId.trim() ? rec.taskId.trim() : null
+        const options = {
+          cursor: typeof rec.cursor === 'string' ? rec.cursor : null,
+          limit: typeof rec.limit === 'number' ? rec.limit : undefined
+        }
+        return taskId
+          ? listTaskMessages(store, projectId, taskId, options)
+          : listProjectMessages(store, projectId, options)
+      }
+
+      case IPC_CHANNELS.TEAM_SEND:
+        // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
+        return sendTeamMessage(store, { send: params })
+
+      case IPC_CHANNELS.TEAM_CHANGES: {
+        const rec = asRecord(params)
+        return listTeamChanges(
+          store,
+          String(rec.projectId ?? '').trim(),
+          typeof rec.afterChangeSeq === 'number' ? rec.afterChangeSeq : 0,
+          typeof rec.limit === 'number' ? rec.limit : 100
+        )
+      }
+
+      case IPC_CHANNELS.TEAM_PUBLISH_REFERENCE: {
+        const rec = asRecord(params)
+        return publishTeamMessageReference(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          taskId: String(rec.taskId ?? '').trim(),
+          messageId: String(rec.messageId ?? '').trim(),
+          clientRequestId: String(rec.clientRequestId ?? '').trim(),
+          operationKind: 'publish'
         })
       }
 

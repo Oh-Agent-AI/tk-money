@@ -32,13 +32,13 @@ function v45Database() {
 
 describe('数据库迁移 v46 task_quality_report_evidence_v46', () => {
   it('V45 旧库升级前备份、新增冻结字段、旧数据保留、重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(46)
+    expect(SCHEMA_VERSION).toBe(47)
     const { dbPath, backupPath } = v45Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(46)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(47)
       const columns = (upgraded.prepare('PRAGMA table_info(task_review_instances)').all() as Array<Record<string, unknown>>).map((row) => String(row.name))
       expect(columns).toEqual(expect.arrayContaining(['report_sha256', 'evidence_json']))
       expect((upgraded.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number }).n).toBe(1)
@@ -48,7 +48,7 @@ describe('数据库迁移 v46 task_quality_report_evidence_v46', () => {
     }
     const reopened = new AdeStore(dbPath)
     try {
-      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 46 })
+      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 47 })
     } finally {
       reopened.close()
     }

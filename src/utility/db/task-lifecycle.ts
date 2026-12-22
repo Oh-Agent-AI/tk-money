@@ -19,6 +19,7 @@ import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
 import { REVIEW_REPORT_OUTPUT_KEY } from '../../shared/review-quality'
 import { bindTaskReviewCandidates, registerDeliveredTaskReviewReport, taskQualityAcceptanceBlockers } from './task-quality'
+import { recordTaskHandoff } from './task-handoffs'
 import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -1285,7 +1286,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
       const rejectedCandidate = existing.targetArtifactId
         ? store.getAsset(existing.targetArtifactId)
         : null
-      store.recordActivity({
+      const rejectionActivity = store.recordActivity({
         projectId: updated.projectId,
         accountTrackId: updated.accountTrackId,
         taskId: updated.id,
@@ -1301,6 +1302,12 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
           rejectedArtifactId: existing.targetArtifactId,
           rejectedArtifactVersionNo: rejectedCandidate?.versionNo ?? null
         }
+      })
+      // D5-D：退回后保留可核实工作交接；同一退回事件重放不重复交接。
+      recordTaskHandoff(store, {
+        projectId: updated.projectId,
+        taskId: updated.id,
+        eventId: `review_rejected:${rejectionActivity.id}`
       })
 
       // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。

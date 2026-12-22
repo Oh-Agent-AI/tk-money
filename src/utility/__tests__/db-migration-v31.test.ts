@@ -88,7 +88,7 @@ describe('数据库迁移 v31：长程检查点表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 46, name: 'task_quality_report_evidence_v46' })
+      expect(rows.at(-1)).toEqual({ version: 47, name: 'team_discussion_and_handoff_v47' })
       expect(tableColumns(upgraded, 'run_checkpoints')).toEqual(CHECKPOINT_COLUMNS)
       expect(indexNames(upgraded, 'run_checkpoints')).toEqual([
         'idx_run_checkpoints_project',
