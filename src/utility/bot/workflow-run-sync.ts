@@ -28,6 +28,7 @@ import {
 } from '../db/workflow-runs'
 import { getWorkflowTaskStart, markWorkflowTaskStartSettled } from '../db/workflow-task-starts'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
+import { bindTaskReviewCandidates, reviewCandidateReference } from '../db/task-quality'
 import type { AdeStore } from '../db/store'
 import { registerWorkflowDeliverables, type WorkflowDeliveryOutcome } from '../executor/workflow-deliverables'
 import { getProjectWorkflowHost, isWorkflowRunLocal, type WorkflowHostDeps } from '../executor/workflow-host'
@@ -448,6 +449,7 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
     }
     // 05D D3：进入待验收时让 Manager 知道——沿用现有的 task_review_ready 事件，不另造一套
     if (first && mapping.notifyReviewReady) {
+      bindTaskReviewCandidates(store, task.id)
       ctx.emitManagerEvent?.(
         {
           eventId: `task_review_ready:${task.id}:${run.id}:${key}`,
@@ -456,7 +458,7 @@ export function syncWorkflowRuns(ctx: WorkflowRunSyncContext): WorkflowRunSyncRe
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(task)
         },
-        { title: task.title, status: task.status, runId: run.id, candidates: delivery?.assets.length ?? 0 }
+        { title: task.title, status: task.status, runId: run.id, candidates: delivery?.assets.length ?? 0, candidateRef: reviewCandidateReference(store, task.id) }
       )
     }
     // 业务状态处理过之后记下它的键；同一轮里发了恢复提示的，再接上记号

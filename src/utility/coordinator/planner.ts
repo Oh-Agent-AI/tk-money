@@ -2087,6 +2087,12 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         sprintId: targetSprintId,
         taskType: row.item.taskType,
         title: row.item.title,
+        ...(row.item.reviewTarget ? {
+          reviewTarget: {
+            ...row.item.reviewTarget,
+            targetTaskId: createdTaskId(row.item.reviewTarget.taskKey!)
+          }
+        } : {}),
         deliverable: row.item.deliverable,
         description: row.item.description,
         assignee: row.item.agentRole,

@@ -41,6 +41,7 @@ import {
 } from '@renderer/components/task-card/meta'
 import { workerFactLines } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
+import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   running: { className: 'text-info-fg' },
@@ -95,6 +96,8 @@ export function TaskDetailDrawer() {
   // V1.5-02：开关开启且打开详情时取协作摘要（运行证据变了重读，详情里的活跃数才是当前值）
   const summaryTasks = useMemo(() => (task ? [task] : []), [task])
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, summaryTasks)
+  const candidateCheckByTaskId = useTaskCandidateChecks(Boolean(task), summaryTasks, assets)
+  const quality = selectedTaskId ? candidateCheckByTaskId[selectedTaskId]?.quality : undefined
 
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [bannerFeedback, setBannerFeedback] = useState<InlineFeedback | null>(null)
@@ -328,6 +331,34 @@ export function TaskDetailDrawer() {
             <ProgressIcon tone={progress.tone} />
             <span className="break-words min-w-0">{progress.text}</span>
           </div>
+
+          {quality && quality.checks.length > 0 && (
+            <section aria-label="质量检查" className="rounded-xl bg-surface border border-border p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">质量检查</h3>
+                {quality.requiredTotal > 0 && (
+                  <span className="text-[11px] text-fg-subtle">必需 {quality.requiredPassed}/{quality.requiredTotal}</span>
+                )}
+              </div>
+              {quality.checks.map((check) => (
+                <div key={check.reviewTaskId} className="rounded-lg border border-border p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-foreground">{check.title}</span>
+                    <span className="text-fg-subtle">{check.verdict ?? check.status}</span>
+                  </div>
+                  {check.reason && <p className="text-[11px] text-warning-fg leading-snug">{check.reason}</p>}
+                  <div className="flex items-center gap-3 text-[10px]">
+                    <button type="button" className="text-info-fg cursor-pointer" onClick={() => selectTask(check.reviewTaskId)}>
+                      查看质检任务
+                    </button>
+                    {check.reportArtifactId && (
+                      <span className="text-fg-muted font-mono">报告 {check.reportArtifactId}</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
 
           <section className="rounded-xl bg-surface border border-border p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">

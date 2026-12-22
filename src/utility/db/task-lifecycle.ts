@@ -17,6 +17,7 @@ import {
 import { checkAssetReadability, isPathReadable, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
+import { bindTaskReviewCandidates, registerDeliveredTaskReviewReport, taskQualityAcceptanceBlockers } from './task-quality'
 import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
@@ -588,6 +589,24 @@ function blockReview(
   throw new Error(reason)
 }
 
+function registerQualityReport(store: AdeStore, task: Task, actor: string): void {
+  if (!task.reviewTarget) return
+  try {
+    registerDeliveredTaskReviewReport(store, task.id)
+  } catch (error) {
+    store.recordActivity({
+      projectId: task.projectId,
+      taskId: task.id,
+      actor,
+      action: 'task.quality_report_rejected',
+      eventType: 'quality_report_rejected',
+      decision: 'blocked',
+      reason: error instanceof Error ? error.message : String(error),
+      after: { targetArtifactId: task.targetArtifactId }
+    })
+  }
+}
+
 function describeCandidate(store: AdeStore, artifactId: string | null): string {
   if (!artifactId) return '无'
   const asset = store.getAsset(artifactId)
@@ -657,6 +676,8 @@ function validateReviewBeforeCommit(
   }
   const snapshotStale = taskInputSnapshotStalenessReason(store, current)
   if (snapshotStale) throw new Error(`无法验收：${snapshotStale}`)
+  const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id)[0]
+  if (qualityBlocker) throw new Error(`${qualityBlocker.code}：${qualityBlocker.reason}`)
 
   if (current.taskType === 'publish') {
     const pubCountRow = store.db
@@ -940,6 +961,11 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
+    const qualityBlocker = taskQualityAcceptanceBlockers(store, existing.id)[0]
+    if (qualityBlocker) {
+      rejectTransition(store, existing, toStatus, actor, `${qualityBlocker.code}：${qualityBlocker.reason}`)
+    }
+
     // V1.5-05C AT38：承载 Workflow 运行的 Task，直接完成这条入口同样核对其运行的批次状态、
     // 修订与批次覆盖；普通任务没有关联运行，这里直接放行
     const workflowReason = workflowAcceptanceRejectionReason(store, existing)
@@ -1030,6 +1056,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
           if (!dependency.satisfied) throw new TaskDependencyBlockedError(dependency)
           const snapshotStale = taskInputSnapshotStalenessReason(store, current)
           if (snapshotStale) throw new Error(snapshotStale)
+          const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id)[0]
+          if (qualityBlocker) throw new Error(`${qualityBlocker.code}：${qualityBlocker.reason}`)
         }
       }
       store.db
@@ -1109,6 +1137,8 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     }
 
     const updated = store.getTask(existing.id)!
+    if (toStatus === 'review') bindTaskReviewCandidates(store, updated.id)
+    if (toStatus === 'review' || toStatus === 'done') registerQualityReport(store, updated, actor)
     store.recordActivity({
       projectId: updated.projectId,
       accountTrackId: updated.accountTrackId,
@@ -1374,6 +1404,7 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
         }
       })
 
+      registerQualityReport(store, updated, actor)
       // AA-08-X：验收通过（task.status 变 done）后登记到 collab_artifact_shares。
       shareAcceptedTaskArtifactsWithDownstream(store, updated.id, { now })
       freezeAcceptedArtifactBindingsForPendingDownstream(store, updated.id)

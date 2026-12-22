@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 44
+export const SCHEMA_VERSION = 45
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2271,6 +2271,47 @@ const MIGRATIONS: MigrationSpec[] = [
           ON artifact_input_snapshots(project_id, created_at);
       `)
     }
+  },
+  {
+    version: 45,
+    name: 'task_quality_reviews_v45',
+    up: (db) => {
+      const taskColumns = db.prepare('PRAGMA table_info(tasks)').all() as Array<Record<string, unknown>>
+      if (!taskColumns.some((column) => String(column.name) === 'review_target_json')) {
+        db.exec('ALTER TABLE tasks ADD COLUMN review_target_json TEXT')
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS task_review_instances (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          review_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          target_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          candidate_ref TEXT NOT NULL,
+          candidate_key TEXT NOT NULL,
+          target_run_id TEXT,
+          target_revision INTEGER NOT NULL,
+          candidate_artifact_id TEXT NOT NULL,
+          candidate_version_no INTEGER NOT NULL,
+          artifacts_json TEXT NOT NULL,
+          artifacts_sha256 TEXT NOT NULL,
+          attempt INTEGER NOT NULL CHECK (attempt >= 1),
+          status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'cancelled')),
+          reviewer_run_id TEXT,
+          reviewer_session_id TEXT,
+          report_artifact_id TEXT,
+          verdict TEXT CHECK (verdict IN ('pass', 'changes_required', 'inconclusive')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (review_task_id, candidate_key, attempt)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_task_review_active
+          ON task_review_instances(review_task_id) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS idx_task_review_target
+          ON task_review_instances(target_task_id, status, attempt);
+        CREATE INDEX IF NOT EXISTS idx_task_review_project
+          ON task_review_instances(project_id, created_at);
+      `)
+    }
   }
 ]
 
@@ -2389,7 +2430,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       // v43 回填任务依赖并保留异常旧父，升级前留一份可回退备份
       { exists: hasSchema, version: 43, suffix: 'task-dependencies-v43' },
       // v44 新增任务输入端口快照表，升级前留一份可回退备份
-      { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' }
+      { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' },
+      { exists: hasSchema, version: 45, suffix: 'task-quality-reviews-v45' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

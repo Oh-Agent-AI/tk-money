@@ -7,6 +7,7 @@
  */
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
 import type { WorkflowBinding } from '../../shared/execution-contract'
+import type { ReviewTarget } from '../../shared/review-quality'
 import type {
   CreateTaskInput,
   SkillMeta,
@@ -24,6 +25,7 @@ import {
   type PlanArtifactBindings
 } from '../../shared/artifact-bindings'
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
+import { bindTaskReviewCandidates, reviewCandidateReference } from '../db/task-quality'
 import { nowIso } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
@@ -80,6 +82,7 @@ interface PendingAddition {
   artifactBindings?: PlanArtifactBindings
   explicitKeys: string[]
   implicitKeys: string[]
+  reviewTarget?: ReviewTarget
 }
 
 function reject(code: string, message: string): never {
@@ -374,7 +377,8 @@ export function applyPlanPatch(
               input: normalizedInput,
               ...(prepared.artifactBindings ? { artifactBindings: prepared.artifactBindings } : {}),
               explicitKeys: normalizedDependencyKeys(item),
-              implicitKeys: normalizedWorkflowDependencyKeys(item, normalizedInput, prepared.artifactBindings)
+              implicitKeys: normalizedWorkflowDependencyKeys(item, normalizedInput, prepared.artifactBindings),
+              ...(item.reviewTarget ? { reviewTarget: item.reviewTarget } : {})
             })
             keyMap.set(item.key, item.key)
             break
@@ -481,6 +485,9 @@ export function applyPlanPatch(
           }
           case 'cancel_pending_task': {
             const task = resolvePlanTask(change.taskKey)
+            if (task.reviewTarget?.required) {
+              reject('REVIEW_REQUIRED', `必需质检「${task.title}」不能由 Manager 单方面取消；如需调整请保留检查要求并请求人工处理`)
+            }
             cancellations.push({ task, reason: `Manager 变更计划：${change.reason || patch.reason}` })
             changedTaskIds.push(task.id)
             break
@@ -539,7 +546,13 @@ export function applyPlanPatch(
           title: task.title,
           dependsOnKey: null,
           dependsOnKeys: [...new Set([...explicit, ...implicit])],
-          execution
+          execution,
+          ...(task.reviewTarget ? {
+            reviewTarget: {
+              ...task.reviewTarget,
+              taskKey: graphKey(task.reviewTarget.targetTaskId!)
+            }
+          } : {})
         }
       })
       for (const addition of additions.values()) {
@@ -552,7 +565,8 @@ export function applyPlanPatch(
             ...addition.implicitKeys.map((key) => resolveDependency(addition.key, key))
           ])],
           artifactBindings: addition.artifactBindings,
-          execution: addition.input.execution
+          execution: addition.input.execution,
+          ...(addition.reviewTarget ? { reviewTarget: addition.reviewTarget } : {})
         })
       }
       const topologicalOrder = validatePlanGraph(graph)
@@ -597,6 +611,29 @@ export function applyPlanPatch(
             'PLAN_PATCH_TASK_SNAPSHOT_CONFLICT',
             `任务「${task.title}」（${task.id}）的内容或依赖已变化，请刷新后重新提交计划补丁`
           )
+        }
+      }
+      for (const addition of additions.values()) {
+        const review = addition.reviewTarget
+        if (!review) continue
+        const targetId = keyMap.get(review.taskKey!)
+        const target = targetId ? store.getTask(targetId) : null
+        if (!target || target.projectId !== projectId) {
+          reject('REVIEW_TARGET_INVALID', `质检任务「${addition.key}」的目标不存在或不属于当前项目`)
+        }
+        if (target.status === 'done' && review.required) {
+          reject('REVIEW_TARGET_ALREADY_ACCEPTED', `目标「${target.title}」已签收，不能追加未决的必需质检；可追加建议性抽检`)
+        }
+        if (target.status === 'cancelled') {
+          reject('REVIEW_TARGET_INVALID', `质检目标「${target.title}」已取消`)
+        }
+        if (target.status === 'review' || target.status === 'done') {
+          const currentRef = reviewCandidateReference(store, target.id)
+          if (!review.candidateRef || review.candidateRef !== currentRef) {
+            reject('REVIEW_TARGET_STALE', `质检任务「${addition.key}」必须携带宿主针对当前候选发出的 candidateRef，不能静默改绑最新版本`)
+          }
+        } else if (review.candidateRef) {
+          reject('REVIEW_TARGET_STALE', `目标「${target.title}」尚未产生候选，预排质检不能携带候选引用`)
         }
       }
       options.beforeWrite?.()
@@ -644,6 +681,12 @@ export function applyPlanPatch(
         }
         const created = store.createTask({
           ...input,
+          ...(addition.reviewTarget ? {
+            reviewTarget: {
+              ...addition.reviewTarget,
+              targetTaskId: finalTaskIds.get(addition.reviewTarget.taskKey!)
+            }
+          } : {}),
           dependsOnTaskIds: allTaskIds
         })
         store.replaceTaskDependencies({
@@ -780,7 +823,11 @@ export function applyPlanPatch(
         })
         ensureArtifactBindingShares(store, taskId)
       }
-      for (const addedTaskId of addedTaskIds) ensureArtifactBindingShares(store, addedTaskId)
+      for (const addedTaskId of addedTaskIds) {
+        ensureArtifactBindingShares(store, addedTaskId)
+        const targetTaskId = store.getTask(addedTaskId)?.reviewTarget?.targetTaskId
+        if (targetTaskId) bindTaskReviewCandidates(store, targetTaskId)
+      }
 
       const version = bumpPlanConfirmation(store, patch.planId, projectId, taskIds, patch.expectedVersion)
       if (version === null) {

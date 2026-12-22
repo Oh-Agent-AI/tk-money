@@ -42,6 +42,7 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { qualityReworkLimitReason } from '../db/task-quality'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
 import {
@@ -567,6 +568,24 @@ function performManagerAction(
         throw new Error('该交付需要 CEO 人工验收，Manager 不得自动验收')
       }
       const decision = action.payload.decision === 'accept' ? 'approve' : 'reject'
+      const reworkLimit = decision === 'reject'
+        ? qualityReworkLimitReason(store, task.id, options.policy.maxRecoveryAttempts)
+        : null
+      if (reworkLimit) {
+        const blocked = store.transitionTask({
+          taskId: task.id,
+          toStatus: 'needs_you',
+          actor: 'manager',
+          reason: reworkLimit,
+          summary: reworkLimit
+        })
+        appendNeedsYou(store, projectId, {
+          text: `${reworkLimit}。请查看质检报告，决定人工返工、调整验收标准或停止项目。`,
+          actions: [openTaskAction(task.id)],
+          taskId: task.id
+        })
+        return applied(`已停止任务「${blocked.title}」的自动返工并升级人工：${reworkLimit}`)
+      }
       store.reviewTask({
         taskId: task.id,
         decision,

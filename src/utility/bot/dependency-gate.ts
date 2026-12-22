@@ -2,6 +2,7 @@ import type { Task } from '../../shared/contracts'
 import { classifyExecution } from '../../shared/execution'
 import { placeholderShotIdsOf } from '../acceptance/content-acceptance'
 import type { AdeStore } from '../db/store'
+import { reviewCandidateBlockReason } from '../db/task-quality'
 import { declaresWorkflowExecution, workflowAcceptanceRejectionReason } from '../db/task-lifecycle'
 import { ARTIFACT_BINDING_ERRORS, resolveTaskArtifactBindings } from '../executor/artifact-binding-resolution'
 
@@ -155,6 +156,20 @@ function evaluateUpstream(
 
 /** Shared by task selection and every execution entry that rechecks the current graph. */
 export function evaluateDependency(store: AdeStore, task: Task): DependencyDecision {
+  const reviewBlock = reviewCandidateBlockReason(store, task)
+  if (reviewBlock) {
+    return {
+      satisfied: false,
+      blockedReason: reviewBlock.startsWith('等待候选') ? '等待候选' : '质检候选不可用',
+      detail: reviewBlock,
+      blockers: [{
+        upstreamTaskId: task.reviewTarget?.targetTaskId ?? task.id,
+        sourceMask: null,
+        blockedReason: reviewBlock.startsWith('等待候选') ? '等待候选' : '质检候选不可用',
+        detail: reviewBlock
+      }]
+    }
+  }
   const dependencies = resolveTaskDependencies(store, task)
   const legacySingleParent = dependencies.length === 1
   const multiUpstream = dependencies.length > 1

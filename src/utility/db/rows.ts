@@ -42,6 +42,7 @@ import {
 import type { GoalRef } from '../../shared/manager-contracts'
 import { readBusinessProfile } from '../business/profile'
 import { readStoredExecution } from '../../shared/execution'
+import { parseReviewTarget } from '../../shared/review-quality'
 import { parseJsonArray, type SqlRow } from './store-shared'
 import type { TaskDependencyRecord } from './task-dependencies'
 
@@ -260,6 +261,7 @@ export function rowToTask(row: SqlRow): Task {
     reviewFeedback: row.review_feedback == null ? null : String(row.review_feedback),
     publishCopy: row.publish_copy == null ? null : String(row.publish_copy),
     targetArtifactId: row.target_artifact_id == null ? null : String(row.target_artifact_id),
+    reviewTarget: row.review_target_json == null ? null : parseReviewTarget(String(row.review_target_json)),
     agentRole: String(row.agent_role) as Task['agentRole'],
     skills: parseJsonArray<string>(row.skills_json),
     ...readStoredExecution(row.execution_json),

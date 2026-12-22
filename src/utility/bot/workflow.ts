@@ -1,6 +1,7 @@
 import type { AgentRun, BotAction, Task } from '../../shared/contracts'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
+import { reviewCandidateReference } from '../db/task-quality'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
@@ -233,7 +234,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
           occurredAt: new Date().toISOString(),
           stateVersion: managerTaskStateVersion(reviewTask)
         },
-        { title: reviewTask.title, status: reviewTask.status }
+        { title: reviewTask.title, status: reviewTask.status, candidateRef: reviewCandidateReference(store, reviewTask.id) }
       )
       const blocksDownstream = hasActiveDependents(store, projectId, reviewTask.id)
       appendNeedsYou(store, projectId, {

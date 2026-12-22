@@ -8,6 +8,7 @@ import {
   type CreateAgentRunInput
 } from '../db/store-shared'
 import { recordArtifactInputSnapshot } from '../db/artifact-input-snapshots'
+import { bindTaskReviewExecution } from '../db/task-quality'
 import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 
 export interface TaskClaimSnapshot {
@@ -162,6 +163,7 @@ export function claimTaskRun(store: AdeStore, input: ClaimTaskRunInput): Claimed
         throw new Error(`该任务已有执行中的 Run（${running.id}），请等待其完成或先取消后再执行`)
       }
       const run = store.createAgentRun({ ...input.run, taskId: current.id, status: 'running' })
+      bindTaskReviewExecution(store, { reviewTaskId: current.id, runId: run.id })
       if (input.artifactInputSnapshot) {
         const snapshot = input.artifactInputSnapshot(current)
         recordArtifactInputSnapshot(store, {

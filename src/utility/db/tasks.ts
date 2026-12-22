@@ -7,6 +7,7 @@ import {
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import { emitTaskAcceptedEvent } from './manager-event-emit'
 import { parseTaskExecution } from '../../shared/execution'
+import { parseReviewTarget } from '../../shared/review-quality'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
@@ -83,6 +84,19 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
   const objectiveId = input.objectiveId ?? null
   const contributesToJson = serializeTaskGoalRefs(input.contributesTo)
   const inputRefsJson = serializeTaskInputRefs(input.inputRefs)
+  const reviewTarget = input.reviewTarget ? parseReviewTarget(input.reviewTarget) : null
+  if (reviewTarget) {
+    if (input.execution?.executorId === 'workflow_kit' || input.execution?.mode === 'human') {
+      throw new Error('REVIEWER_IDENTITY_INVALID：质检任务需要可核验的普通 Agent Run')
+    }
+    const target = reviewTarget.targetTaskId ? getTask(store, reviewTarget.targetTaskId) : null
+    if (!target || target.projectId !== input.projectId) {
+      throw new Error('REVIEW_TARGET_INVALID：质检目标必须属于当前项目且已经存在')
+    }
+    if (target.reviewTarget?.required) {
+      throw new Error('INVALID_DEPENDENCY_GRAPH：首版不允许必需质检任务再挂必需质检')
+    }
+  }
   const dependsOnTaskIds = (input as CreateTaskInput & { dependsOnTaskIds?: string[] }).dependsOnTaskIds
   const dependencies: TaskDependencyInput[] = dependsOnTaskIds === undefined
     ? input.parentTaskId == null
@@ -172,6 +186,10 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
       taskId: id,
       dependencies
     })
+    if (reviewTarget) {
+      store.db.prepare('UPDATE tasks SET review_target_json = ? WHERE id = ?')
+        .run(JSON.stringify(reviewTarget), id)
+    }
     const created = getTask(store, id)!
     store.recordActivity({
       projectId: created.projectId,

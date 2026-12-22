@@ -1,5 +1,6 @@
 import type { TaskExecution } from '../../shared/contracts'
 import type { PlanArtifactBindings } from '../../shared/artifact-bindings'
+import type { ReviewTarget } from '../../shared/review-quality'
 import { mergedDependencyKeys } from '../../shared/dependency-keys'
 import type { PlanIssue } from './plan-validation'
 
@@ -28,6 +29,7 @@ export interface PlanGraphNode {
   dependsOnKeys?: readonly string[]
   artifactBindings?: PlanArtifactBindings
   execution?: TaskExecution | null
+  reviewTarget?: ReviewTarget | null
 }
 
 interface NormalizedGraph {
@@ -78,6 +80,43 @@ function normalizeGraph(items: PlanGraphNode[]): NormalizedGraph {
     }
     dependencies.set(key, ordered)
   }
+
+  const reachable = (from: string, target: string): boolean => {
+    const visited = new Set<string>()
+    const pending = [...(dependencies.get(from) ?? [])]
+    while (pending.length > 0) {
+      const current = pending.shift()!
+      if (current === target) return true
+      if (visited.has(current)) continue
+      visited.add(current)
+      pending.push(...(dependencies.get(current) ?? []))
+    }
+    return false
+  }
+  for (const [key, item] of byKey) {
+    const review = item.reviewTarget
+    if (!review) continue
+    if (item.execution?.executorId === 'workflow_kit' || item.execution?.mode === 'human') {
+      throw new PlanValidationError('质检任务需要可核验的普通 Agent Run；首版不使用 Workflow Kit 或人工执行契约承载质检', key, 'execution')
+    }
+    const targetKey = review.taskKey?.trim()
+    if (!targetKey || !byKey.has(targetKey)) {
+      throw new PlanValidationError(`质检任务「${item.title}」（${key}）的 reviewTarget 不在计划中`, key, 'reviewTarget.taskKey')
+    }
+    if (targetKey === key) {
+      throw new PlanValidationError(`质检任务「${item.title}」（${key}）不能检查自己`, key, 'reviewTarget.taskKey')
+    }
+    if (byKey.get(targetKey)?.reviewTarget?.required) {
+      throw new PlanValidationError('首版不允许必需质检任务再挂必需质检，避免递归签收死锁', key, 'reviewTarget.taskKey')
+    }
+    if (reachable(key, targetKey) || (review.required && reachable(targetKey, key))) {
+      throw new PlanValidationError(
+        `质检任务「${item.title}」（${key}）与目标「${targetKey}」形成候选/签收循环：reviewTarget 不推导目标 done → 质检`,
+        key,
+        'reviewTarget.taskKey'
+      )
+    }
+  }
   return { byKey, dependencies }
 }
 
@@ -119,8 +158,10 @@ export function validatePlanGraph(items: PlanGraphNode[]): string[] {
     children.set(key, [])
   }
   for (const [key, ordered] of dependencies) {
-    indegree.set(key, ordered.length)
-    for (const upstream of ordered) children.get(upstream)!.push(key)
+    const reviewTarget = byKey.get(key)?.reviewTarget?.taskKey?.trim()
+    const ordering = reviewTarget && !ordered.includes(reviewTarget) ? [...ordered, reviewTarget] : ordered
+    indegree.set(key, ordering.length)
+    for (const upstream of ordering) children.get(upstream)!.push(key)
   }
 
   const originalIndex = new Map([...byKey.keys()].map((key, index) => [key, index]))

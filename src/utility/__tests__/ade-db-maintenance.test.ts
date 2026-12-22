@@ -131,7 +131,7 @@ describe('REL-09 数据库维护：备份、校验、安全恢复', () => {
 
     const verifiedBackup = maint.verifyDatabase(backupPath)
     expect(verifiedBackup.ok).toBe(true)
-    expect(verifiedBackup.schemaVersion).toBe(44)
+    expect(verifiedBackup.schemaVersion).toBe(45)
     expect(verifiedBackup.foreignKeyViolations).toEqual([])
 
     // 备份之后继续写入数据
@@ -149,7 +149,7 @@ describe('REL-09 数据库维护：备份、校验、安全恢复', () => {
       now: new Date('2026-12-18T10:00:00.000Z')
     })
     expect(restored.verified.ok).toBe(true)
-    expect(restored.verified.schemaVersion).toBe(44)
+    expect(restored.verified.schemaVersion).toBe(45)
     expect(restored.safetyBackupPath).toBeTruthy()
     expect(existsSync(restored.safetyBackupPath as string)).toBe(true)
     const safetyCheck = maint.verifyDatabase(restored.safetyBackupPath as string)
@@ -216,7 +216,7 @@ describe('REL-09 数据库维护：备份、校验、安全恢复', () => {
       upgraded.close()
     }
     expect(existsSync(`${dbPath}.before-agent-session-links-v37.sqlite`)).toBe(true)
-    expect(maint.verifyDatabase(dbPath).schemaVersion).toBe(44)
+    expect(maint.verifyDatabase(dbPath).schemaVersion).toBe(45)
 
     // 用升级前快照回滚到 v36
     const rolledBack = maint.restoreDatabase({
@@ -227,7 +227,7 @@ describe('REL-09 数据库维护：备份、校验、安全恢复', () => {
     expect(rolledBack.verified.ok).toBe(true)
     expect(rolledBack.verified.schemaVersion).toBe(36)
     expect(rolledBack.safetyBackupPath).toBeTruthy()
-    expect(maint.verifyDatabase(rolledBack.safetyBackupPath as string).schemaVersion).toBe(44)
+    expect(maint.verifyDatabase(rolledBack.safetyBackupPath as string).schemaVersion).toBe(45)
 
     // 回滚后的 v36 库再次打开仍可正常升级到 v37，旧会话数据保留
     const reUpgraded = openDatabase(dbPath)
@@ -236,7 +236,7 @@ describe('REL-09 数据库维护：备份、校验、安全恢复', () => {
     } finally {
       reUpgraded.close()
     }
-    expect(maint.verifyDatabase(dbPath).schemaVersion).toBe(44)
+    expect(maint.verifyDatabase(dbPath).schemaVersion).toBe(45)
   })
 
   it('CLI：restore 未带 --yes 拒绝执行；verify 对合法库 exit 0', async () => {

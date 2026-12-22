@@ -1,8 +1,8 @@
 # TK-Money V1.5 D5 动态任务图实施证据
 
 > 依据：`docs/TK_MONEY_V1.5_D5_DYNAMIC_TASK_GRAPH_SPEC_V1.0.md`
-> 分支：`feature/v1.5-d5-a1`（A1）、`feature/v1.5-d5-a2`（A2）、`feature/v1.5-d5-b`（B）
-> 当前 B 分支已包含 A2 第二轮修复与 R4/R5 修复，已推送待复审，尚未合并 dev。
+> 分支：`feature/v1.5-d5-a1`（A1）、`feature/v1.5-d5-a2`（A2）、`feature/v1.5-d5-b`（B）、`feature/v1.5-d5-c`（C）
+> A1/A2/B 与 R4/R5 已通过 fast-forward 合并并推送到 `dev`（`536870d`）；C 在同一基线上分批实施，尚未推送或合并。
 
 ## A1 · 多依赖任务图
 
@@ -19,7 +19,7 @@
 
 ## A2 · 多输入交接与最终集成
 
-状态：已编码，离线专项测试通过，待独立复审与合并决策。
+状态：离线专项测试通过，已随 D5-B 基线合并到 `dev`（`536870d`）。
 
 | 项目 | 证据 |
 |---|---|
@@ -73,7 +73,7 @@
 
 ## B · 持续规划与唤醒
 
-状态：已推送 `feature/v1.5-d5-b`，离线专项测试通过，待独立复审与合并决策。
+状态：离线专项测试通过，已合并并推送到 `dev`（`536870d`）。
 
 | 项目 | 证据 |
 |---|---|
@@ -136,3 +136,57 @@
 | 定向回归 | D5 / Manager / Workflow / Delegation / Cancel / REL-10 / Scheduler 19 文件 | 397/397 通过 |
 | 构建 | `tsc --noEmit`（node/web）与 `electron-vite build` | 通过 |
 | 全量回归 | `vitest run` | 2494 通过 / 4 跳过 / 2 失败（2 项均为既有基线失败） |
+
+
+## C · 普通 Task 独立质检
+
+状态：C1 / C2 / C3 已完成离线实现与定向验证，功能分支 `feature/v1.5-d5-c` 尚未推送或合并。
+
+| 项目 | 证据 |
+|---|---|
+| C1 质检关系 | `PlanPreviewItem.reviewTarget` 与 `Task.reviewTarget`；Manager 两套真实工具 Schema 和提示词同步；`validatePlanGraph` 拒绝直接或间接等待目标 done 的隐藏环、质检自审及必需质检递归 |
+| 候选实例 | `SCHEMA_VERSION=45`，`task_quality_reviews_v45`；任务定义与候选实例分离，保存目标 Run、修订、候选版本、完整产物集合及摘要、attempt、reviewer Run/Session、报告与 verdict |
+| 候选绑定 | `bindTaskReviewCandidates` 只在目标 review（或已签收后的建议性抽检）绑定候选；重复事件幂等，换版保留 superseded 历史；普通下游仍等待目标正式签收；Workflow 从 `workflow_item_outputs` 还原 Run、revision 与完整批次资产 |
+| 动态追加 | Plan Patch 对已有候选要求宿主 `candidateRef`，写锁内复核目标状态；先加必需 Q 则 D 验收被阻止，先签收则追加返回 `REVIEW_TARGET_ALREADY_ACCEPTED`；Manager 不得取消已确认必需 Q |
+| 独立执行 | 领取事务绑定 reviewer Run；原生会话发送前复核生产/质检 Session；同一 Runtime 的不同独立 Run 可用，复用生产 Run/Session 拒绝；候选只读权限限定当前实例的精确资产，换版、越界与撤权拒绝读取；首版要求普通 Agent Run，Workflow Kit/人工执行契约在计划阶段明确拒绝 |
+| 报告 | 普通 Artifact 使用 `review-report/v1`；校验当前实例和 Run、完整检查项、证据归属与可读性、verdict 一致性；`changes_required` 允许 Q 正常交付但不满足 D 签收；迟到、缺项、矛盾及伪造证据不通过 |
+| 自动登记 | Q 进入 review / done 或人工验收时，从当前 Run 的交付中发现并登记报告；无效报告写 `task.quality_report_rejected` 审计，不阻止 Q 交付，也不放行 D |
+| 签收联动 | `validateReviewBeforeCommit` 与 `transitionTask(done)` 共用 `taskQualityAcceptanceBlockers`；必需 Q 未执行、报告待签收、未通过、取消或身份不独立均阻止 D；合法退回不被锁死，原人工与发布门禁保留 |
+| 返工与费用 | Q 复用普通 Task 的执行、预算、暂停、取消、停止阻断与费用授权；含必需 Q 的目标达到 `maxRecoveryAttempts` 后，Manager 转 `needs_you`，不再自动退回循环；追加任务仍受 `maxAdditionalTasks` 限制 |
+| 看板与详情 | 复用候选摘要 IPC 返回质量检查进度、结论、报告 ID 和阻塞原因；目标仍在待验收列并显示“必需检查 x/y”；Q 显示等待候选/检查中；详情可跳转质检任务查看报告；旧候选摘要不用于新版；批量摘要按项目复用任务列表，避免逐卡全表扫描 |
+
+### C 验收用例对照
+
+| ID | 覆盖 |
+|---|---|
+| C01 / C10 | 真实计划预览与确认预排 Q；候选可检查、普通下游不可提前读；重复绑定不重复建卡；真实 Plan Patch 动态追加；真实 Workflow 输出表验证 Run、revision 与完整批次资产绑定 |
+| C02 | 直接和间接 `D.done → Q` 隐藏环拒绝，合法独立 Q 可执行 |
+| C03 | 两种提交顺序均只允许一种结果，目标不会处于已签收且挂未决必需 Q 的状态 |
+| C04 / C11 | 报告缺项、伪造证据、`changes_required` 与取消 Q 均不放行 D；Q 可完成，D 可合法退回；同候选重试新建 attempt，进行中 Run 防重，历史 pass 不择优继承 |
+| C05 | 目标换版创建新实例，旧报告迟到拒绝，完整产物集合摘要变化使旧引用失效 |
+| C06 | 同生产 Session 拒绝；候选外读取和撤权后读取拒绝；独立 Run/Session 可用 |
+| C07 | 直接 done、人工 `reviewTask`、Manager 验收共用必需检查判据；原人工/发布门禁保留 |
+| C08 | 真实 SQLite 关闭重开后关系与实例保留，重复绑定无重复记录 |
+| C09 / C13 / C15 | 无质检旧任务保持原行为；Manager 关闭不删除持久化必需检查；V44 旧库升级保留数据，普通任务 `reviewTarget=NULL` |
+| C12 | 达到项目返工上限后 Manager 转人工，不自动退回产生下一版 |
+| C14 | 候选就绪的 Q 暂停期间零派工，恢复后一次执行，重复调度不重复执行 |
+
+### C 验证命令与结果
+
+环境：macOS，Node `v24.22.3`，工作树本地 `node_modules` 二进制；`/tmp/tk-review-bin` 提供 ffmpeg/ffprobe。
+
+| 命令 | 结果 |
+|---|---|
+| `tsc --noEmit -p tsconfig.node.json` / `tsconfig.web.json` | 通过 |
+| `electron-vite build` | 通过 |
+| `vitest run v15-05d-d5-c01-candidate-binding.test.ts v15-05d-d5-c02-independent-report.test.ts v15-05d-d5-c03-acceptance-recovery.test.ts` | 15/15 通过 |
+| `vitest run db-migration-v45.test.ts` | 1/1 通过 |
+| `vitest run board-stages-fix.test.ts`（含其他既有用例） | 14/14 通过，其中 D5-C 看板专项 2 项 |
+| D5 + V42/V44/V45 定向回归（19 文件） | 165/165 通过；追加 C12/C14、Workflow 完整批次与同候选重试后 D5 合计 169 项 |
+| 全量 `vitest run` | 2512 通过 / 4 跳过 / 2 失败，509.09 秒；2 项均为上述既有基线失败（macOS `/var` 路径断言、固定时钟租约断言） |
+
+### C 未完成 / 边界
+
+- 尚未执行真实双 Runtime、付费生产、外部发布、桌面 E1–E5 或 MW19；本批没有调用真实 Agent 或产生费用。
+- 跨连接两种提交顺序已由真实事务入口验证；进程级高并发压力测试、100 条视频的真实性能基准未执行。
+- 质检重试/返工额度沿用项目 Manager Policy；连续相同缺陷的语义聚类未新增，避免在执行引擎中另造一套质量策略。

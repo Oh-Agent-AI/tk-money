@@ -28,6 +28,7 @@ import {
 } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
+import { assertTaskReviewSessionIndependent } from '../db/task-quality'
 import type { RunCheckpoint, RunCheckpointBudget, RunCheckpointLease } from '../db/run-checkpoints'
 import { RunCheckpointLeaseFenceError } from '../db/run-checkpoints'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -881,6 +882,7 @@ export async function executeGenericAgentTask(ctx: {
           configurationFingerprint: workerCheckpointConfigFingerprint(binding, execution),
           workDir: runWorkDir
         })
+        assertTaskReviewSessionIndependent(store, run.id, session.id)
         if (signal.aborted) {
           throw createAbortError('Native agent session run cancelled before send')
         }

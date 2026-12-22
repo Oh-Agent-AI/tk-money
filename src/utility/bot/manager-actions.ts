@@ -138,6 +138,14 @@ const ManagerPlanItemSchema = z
     humanConfirmNote: z.string().nullable(),
     dependsOnKey: z.string().nullable(),
     dependsOnKeys: z.array(z.string().min(1)).optional(),
+    reviewTarget: z.object({
+      taskKey: z.string().min(1),
+      required: z.boolean(),
+      independentReviewer: z.boolean(),
+      checkDefinitionId: z.string().min(1).optional(),
+      checkIds: z.array(z.string().min(1)).optional(),
+      candidateRef: z.string().min(1).optional()
+    }).strict().optional(),
     artifactBindings: z.record(
       z.string(),
       z.object({

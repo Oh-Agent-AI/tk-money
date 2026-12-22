@@ -2,6 +2,7 @@ import type { GoalRef, ManagerKeyResultProposal, ObjectiveProposal } from './man
 import type { CostSource } from './cost-authorization'
 import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
 import type { BotTurnMode } from './bot-turn-copy'
+import type { ReviewTarget } from './review-quality'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
@@ -546,6 +547,7 @@ export interface Task {
   reviewFeedback: string | null
   publishCopy: string | null
   targetArtifactId: string | null
+  reviewTarget?: ReviewTarget | null
   agentRole: AgentRole
   skills: string[]
   /** Null on historical tasks: dispatch still follows the role. */
@@ -592,6 +594,7 @@ export interface CreateTaskInput {
   acceptanceCriteria?: string[]
   publishCopy?: string | null
   targetArtifactId?: string | null
+  reviewTarget?: ReviewTarget | null
   agentRole: AgentRole
   skills?: string[]
   /** Omit for historical-style rows. New plans pass an explicit contract. */
@@ -803,12 +806,30 @@ export interface CandidateCheckState {
   readonly verified: boolean
 }
 
+export interface TaskQualityCheckView {
+  readonly reviewTaskId: string
+  readonly title: string
+  readonly required: boolean
+  readonly status: TaskStatus
+  readonly verdict: 'pass' | 'changes_required' | 'inconclusive' | null
+  readonly reportArtifactId: string | null
+  readonly reason: string | null
+}
+
+export interface TaskQualitySummaryView {
+  readonly requiredTotal: number
+  readonly requiredPassed: number
+  readonly checks: readonly TaskQualityCheckView[]
+  readonly blockers: readonly { reviewTaskId: string; code: string; reason: string }[]
+}
+
 export interface TaskCandidateCheckSummaryView extends CandidateCheckState {
   readonly taskId: string
   readonly projectId: string
   readonly targetArtifactId: string | null
   readonly candidateRunId: string | null
   readonly candidateArtifactIds: readonly string[]
+  readonly quality?: TaskQualitySummaryView
 }
 
 export interface TaskStopSummaryView {
@@ -1150,6 +1171,7 @@ export interface PlanPreviewItem {
   dependsOnKeys?: string[]
   /** D5 A2：普通任务按输入端口声明的上游输出绑定（workflow_kit 使用 execution.workflow.bindings）。 */
   artifactBindings?: Readonly<Record<string, { from: 'task'; taskKey: string; outputKey: string }>>
+  reviewTarget?: ReviewTarget
   executorSupported: boolean
   /** Verified by the host, optionally proposed by the planner. */
   execution?: TaskExecution

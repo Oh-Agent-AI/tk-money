@@ -4,6 +4,7 @@ import { getLinkedAssetsRaw } from './assets'
 import { rowToAgentRun, rowToAsset, rowToTask } from './rows'
 import { isPathReadable, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+import { taskQualitySummary } from './task-quality'
 
 const CANDIDATE_SUMMARY_CHUNK_SIZE = 500
 
@@ -38,11 +39,14 @@ export function getTaskCandidateCheckSummary(
   store: AdeStore,
   task: Task
 ): TaskCandidateCheckSummaryView {
-  return candidateSummaryOf(
-    task,
-    getLinkedAssetsRaw(store, task.id, task.targetArtifactId),
-    (runId) => store.getAgentRun(runId)
-  )
+  return {
+    ...candidateSummaryOf(
+      task,
+      getLinkedAssetsRaw(store, task.id, task.targetArtifactId),
+      (runId) => store.getAgentRun(runId)
+    ),
+    quality: taskQualitySummary(store, task)
+  }
 }
 
 export function getTasksCandidateCheckSummary(
@@ -60,6 +64,10 @@ export function getTasksCandidateCheckSummary(
       .all(...chunk) as SqlRow[]
     if (taskRows.length === 0) continue
     const tasks = taskRows.map(rowToTask)
+    const projectTasks = new Map<string, Task[]>()
+    for (const projectId of new Set(tasks.map((task) => task.projectId))) {
+      projectTasks.set(projectId, store.listTasks(projectId))
+    }
     const presentIds = tasks.map((task) => task.id)
     const presentPlaceholders = presentIds.map(() => '?').join(', ')
 
@@ -97,10 +105,10 @@ export function getTasksCandidateCheckSummary(
     }
 
     for (const task of tasks) {
-      byId.set(
-        task.id,
-        candidateSummaryOf(task, assetsByTaskId.get(task.id) ?? [], (runId) => runsById.get(runId) ?? null)
-      )
+      byId.set(task.id, {
+        ...candidateSummaryOf(task, assetsByTaskId.get(task.id) ?? [], (runId) => runsById.get(runId) ?? null),
+        quality: taskQualitySummary(store, task, projectTasks.get(task.projectId))
+      })
     }
   }
 

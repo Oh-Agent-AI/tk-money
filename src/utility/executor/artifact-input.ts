@@ -7,6 +7,7 @@ import { parseContentPackage } from '../acceptance/content-package'
 import { acceptedArtifactRejectionReason } from '../acceptance/accepted-artifact'
 import { assertStructuredCsv, parseStructuredDelivery } from '../acceptance/structured-data'
 import type { AdeStore } from '../db/store'
+import { assertReviewCandidateReadAllowed, reviewInputAssets } from '../db/task-quality'
 import {
   frozenArtifactInputShareRejectionReason,
   resolveTaskArtifactBindings,
@@ -40,7 +41,7 @@ export const INPUT_ERROR_CODES = {
   readBudgetExceeded: 'INPUT_READ_BUDGET_EXCEEDED'
 } as const
 
-export type InputArtifactSource = 'accepted_parent' | 'accepted_input' | 'imported_asset'
+export type InputArtifactSource = 'accepted_parent' | 'accepted_input' | 'imported_asset' | 'review_candidate'
 
 export interface WorkspaceInputReadRange {
   offset: number
@@ -578,11 +579,36 @@ export function loadArtifactInputs(
     })
   }
   const workspace = preflight.mode === 'workspace'
-  const descriptors = preflight.selected
+  const descriptors = [...preflight.selected]
+  const reviewAssets = task.id ? reviewInputAssets(store, task.id) : []
+  if (task.id && store.getTask(task.id)?.reviewTarget && reviewAssets.length === 0) {
+    throw new ArtifactInputError('INPUT_SHARE_DENIED', '当前质检实例没有可用的候选读取授权，停止派发')
+  }
+  const reviewIds = new Set(reviewAssets.map((asset) => asset.id))
+  for (const asset of reviewAssets) {
+    if (descriptors.some((descriptor) => descriptor.id === asset.id)) {
+      throw new ArtifactInputError('INPUT_SHARE_DENIED', `候选 ${asset.id} 不能同时冒充已验收下游输入与质检候选`)
+    }
+    if (!workspace && !TEXT_INPUT_KINDS.has(asset.kind)) {
+      throw new ArtifactInputError(INPUT_ERROR_CODES.unsupportedKind, `推理模式不能读取候选 ${asset.id} 的 ${asset.kind} 内容，请使用受控工作区`)
+    }
+    descriptors.push({
+      id: asset.id,
+      kind: asset.kind,
+      version: asset.versionNo,
+      sha256: asset.sha256,
+      byteLength: statSync(asset.filePath).size,
+      source: 'review_candidate'
+    })
+  }
+  if (descriptors.length > MAX_INPUT_FILES) {
+    throw new ArtifactInputError(INPUT_ERROR_CODES.limitExceeded, `质检候选与普通输入合计 ${descriptors.length} 个，超过 ${MAX_INPUT_FILES} 个上限`)
+  }
   const frozenIds = new Set((options.frozenArtifactInputs ?? []).map((item) => item.artifactId))
   const frozenByArtifactId = new Map((options.frozenArtifactInputs ?? []).map((item) => [item.artifactId, item]))
   const descriptorById = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]))
   const assets = new Map(preflight.videos.map((asset) => [asset.id, asset]))
+  for (const asset of reviewAssets) assets.set(asset.id, asset)
   for (const descriptor of descriptors) {
     const asset = store.getAsset(descriptor.id)
     if (!asset) {
@@ -682,7 +708,9 @@ export function loadArtifactInputs(
         artifactId: id
       })
     }
-    if (!frozenIds.has(id)) {
+    if (reviewIds.has(id)) {
+      assertReviewCandidateReadAllowed(store, task.id!, id)
+    } else if (!frozenIds.has(id)) {
       const rejection = acceptedArtifactRejectionReason(store, task.projectId, current)
       if (rejection) {
         throw new ArtifactInputError(

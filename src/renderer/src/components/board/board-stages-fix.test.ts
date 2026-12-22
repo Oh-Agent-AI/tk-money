@@ -426,3 +426,49 @@ describe('R4：换版后的候选摘要身份匹配', () => {
     expect(currentProjection.note).toBeNull()
   })
 })
+
+
+describe('D5-C：必需质检进度与候选等待可见', () => {
+  it('目标保持待验收，同时显示必需检查进度、失败原因和报告引用；旧摘要可整体失效', () => {
+    const task = makeTask({ status: 'review', targetArtifactId: 'candidate-v2' })
+    const projection = projectTaskStage(task, {
+      quality: {
+        requiredTotal: 3,
+        requiredPassed: 2,
+        checks: [{
+          reviewTaskId: 'review-mobile', title: '移动端交互测试', required: true,
+          status: 'done', verdict: 'changes_required', reportArtifactId: 'report-3',
+          reason: '第三个剧情选择按钮无法进入下一章节'
+        }],
+        blockers: [{
+          reviewTaskId: 'review-mobile', code: 'REVIEW_CHANGES_REQUIRED',
+          reason: '第三个剧情选择按钮无法进入下一章节'
+        }]
+      }
+    })
+    expect(projection.stage).toBe('review')
+    expect(projection.blocked).toBe(true)
+    expect(projection.focus).toEqual(expect.arrayContaining(['review', 'blocked']))
+    expect(projection.note).toContain('必需检查 2/3')
+    expect(projection.note).toContain('第三个剧情选择按钮无法进入下一章节')
+  })
+
+  it('质检卡等待候选与检查中使用派生说明，不新增任务状态', () => {
+    const waiting = makeTask({ status: 'todo', reviewTarget: { targetTaskId: 'target', required: true, independentReviewer: true } })
+    const waitingProjection = projectTaskStage(waiting, {
+      quality: {
+        requiredTotal: 0, requiredPassed: 0, blockers: [],
+        checks: [{
+          reviewTaskId: waiting.id, title: waiting.title, required: true, status: 'todo',
+          verdict: null, reportArtifactId: null, reason: '等待候选：目标尚未进入待验收'
+        }]
+      }
+    })
+    expect(waitingProjection.note).toContain('等待候选')
+
+    const running = makeTask({ status: 'running', reviewTarget: { targetTaskId: 'target', required: true, independentReviewer: true } })
+    expect(projectTaskStage(running, {
+      quality: { requiredTotal: 0, requiredPassed: 0, blockers: [], checks: [] }
+    }).note).toContain('检查中')
+  })
+})

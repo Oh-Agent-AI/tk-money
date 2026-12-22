@@ -4,6 +4,7 @@ import type {
   CandidateCheckState,
   Task,
   TaskCandidateCheckSummaryView,
+  TaskQualitySummaryView,
   TaskStopSummaryView
 } from '@shared/contracts'
 import { taskCollaborationOwner } from '@shared/task-collaboration-view-contracts'
@@ -105,6 +106,7 @@ export interface TaskStageEvidence {
   runs?: AgentRun[]
   /** 宿主批量停止风险摘要；提供时优先于本地 runs 缓存判定 */
   stopSummary?: Pick<TaskStopSummaryView, 'stopUnverified' | 'reason'> | undefined
+  quality?: TaskQualitySummaryView
 }
 
 export interface TaskStageProjection {
@@ -219,9 +221,10 @@ export function projectTaskStage(
     return parts
   }
 
+  const quality = evidence.quality
   const baseFocus = (): Set<FocusCategory> => {
     const set = new Set<FocusCategory>()
-    if (nonStopBlockedReason || stopUnverified) set.add('blocked')
+    if (nonStopBlockedReason || stopUnverified || (quality?.blockers.length ?? 0) > 0) set.add('blocked')
     return set
   }
 
@@ -229,6 +232,12 @@ export function projectTaskStage(
     const parts: string[] = []
     pushUnique(parts, nonStopBlockedReason)
     for (const part of stopParts()) pushUnique(parts, part)
+    if (quality && quality.requiredTotal > 0) {
+      pushUnique(parts, `必需检查 ${quality.requiredPassed}/${quality.requiredTotal}`)
+      for (const blocker of quality.blockers) pushUnique(parts, blocker.reason)
+    } else if (task.reviewTarget) {
+      pushUnique(parts, quality?.checks[0]?.reason ?? (task.status === 'running' ? '检查中' : null))
+    }
     return parts
   }
 
@@ -313,7 +322,7 @@ export function projectTaskStage(
       stage: 'review',
       focusSet,
       parts,
-      blocked: nonStopBlockedReason !== null || stopUnverified,
+      blocked: nonStopBlockedReason !== null || stopUnverified || (quality?.blockers.length ?? 0) > 0,
       candidateCheckStale
     })
   }
@@ -501,7 +510,8 @@ export function buildStageBoardModel(
       candidateCheck: candidateCheckStale ? undefined : candidateCheck,
       candidateCheckStale,
       runs,
-      stopSummary: lookupStopSummary(stopSummaryByTaskId, task.id)
+      stopSummary: lookupStopSummary(stopSummaryByTaskId, task.id),
+      quality: candidateCheckStale ? undefined : candidateCheck?.quality
     })
     projections.set(task.id, projection)
     entries.push({ task, projection })

@@ -1,0 +1,544 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import type { Asset, Task, TaskQualitySummaryView } from '../../shared/contracts'
+import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
+import { REVIEW_REPORT_SCHEMA, type ReviewReportPayload, type ReviewVerdict } from '../../shared/review-quality'
+import { getLinkedAssetsRaw } from './assets'
+import { isPathReadable, newId, nowIso, type SqlRow } from './store-shared'
+import type { AdeStore } from './store'
+
+export interface ReviewCandidateArtifact {
+  artifactId: string
+  versionNo: number
+  sha256: string
+}
+
+export interface TaskReviewInstance {
+  id: string
+  projectId: string
+  reviewTaskId: string
+  targetTaskId: string
+  candidateRef: string
+  candidateKey: string
+  targetRunId: string | null
+  targetRevision: number
+  candidateArtifactId: string
+  candidateVersionNo: number
+  artifacts: ReviewCandidateArtifact[]
+  artifactsSha256: string
+  attempt: number
+  status: 'active' | 'superseded' | 'cancelled'
+  reviewerRunId: string | null
+  reviewerSessionId: string | null
+  reportArtifactId: string | null
+  verdict: ReviewVerdict | null
+  createdAt: string
+  updatedAt: string
+}
+
+interface CandidateSnapshot {
+  key: string
+  ref: string
+  targetRunId: string | null
+  targetRevision: number
+  candidateArtifactId: string
+  candidateVersionNo: number
+  artifacts: ReviewCandidateArtifact[]
+}
+
+function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+function candidateSnapshot(store: AdeStore, target: Task): CandidateSnapshot | null {
+  if ((target.status !== 'review' && target.status !== 'done') || !target.targetArtifactId) return null
+  const selected = selectCurrentCandidateAssets(
+    target,
+    getLinkedAssetsRaw(store, target.id, target.targetArtifactId),
+    (runId) => store.getAgentRun(runId)
+  )
+  const targetAsset = selected.find((asset) => asset.id === target.targetArtifactId) ?? store.getAsset(target.targetArtifactId)
+  if (!targetAsset || targetAsset.taskId !== target.id || targetAsset.projectId !== target.projectId) return null
+  const workflow = store.db.prepare(`
+    SELECT output.run_id, run.revision FROM workflow_item_outputs output
+    JOIN workflow_runs run ON run.id = output.run_id
+    WHERE output.asset_id = ? ORDER BY output.rowid DESC LIMIT 1
+  `).get(targetAsset.id) as SqlRow | undefined
+  const workflowAssets = workflow
+    ? (store.db.prepare('SELECT asset_id FROM workflow_item_outputs WHERE run_id = ? AND asset_id IS NOT NULL ORDER BY rowid ASC')
+        .all(String(workflow.run_id)) as SqlRow[])
+        .map((row) => store.getAsset(String(row.asset_id)))
+        .filter((asset): asset is Asset => Boolean(asset && asset.taskId === target.id && asset.projectId === target.projectId))
+    : []
+  const assets = workflowAssets.length > 0 ? workflowAssets : selected.length > 0 ? selected : [targetAsset]
+  const artifacts = assets
+    .map((asset: Asset) => ({ artifactId: asset.id, versionNo: asset.versionNo, sha256: asset.sha256 }))
+    .sort((a, b) => a.artifactId.localeCompare(b.artifactId))
+  const targetRunId = targetAsset.runId ?? (workflow ? String(workflow.run_id) : null) ?? assets.find((asset) => asset.runId)?.runId ?? null
+  const identity = {
+    targetTaskId: target.id,
+    targetRunId,
+    targetRevision: workflow ? Number(workflow.revision) : Math.max(...artifacts.map((asset) => asset.versionNo), targetAsset.versionNo),
+    candidateArtifactId: targetAsset.id,
+    candidateVersionNo: targetAsset.versionNo,
+    artifacts
+  }
+  const key = digest(identity)
+  return { ...identity, key, ref: `rcand_${key.slice(0, 32)}` }
+}
+
+function rowToInstance(row: SqlRow): TaskReviewInstance {
+  return {
+    id: String(row.id),
+    projectId: String(row.project_id),
+    reviewTaskId: String(row.review_task_id),
+    targetTaskId: String(row.target_task_id),
+    candidateRef: String(row.candidate_ref),
+    candidateKey: String(row.candidate_key),
+    targetRunId: row.target_run_id == null ? null : String(row.target_run_id),
+    targetRevision: Number(row.target_revision),
+    candidateArtifactId: String(row.candidate_artifact_id),
+    candidateVersionNo: Number(row.candidate_version_no),
+    artifacts: JSON.parse(String(row.artifacts_json)) as ReviewCandidateArtifact[],
+    artifactsSha256: String(row.artifacts_sha256),
+    attempt: Number(row.attempt),
+    status: String(row.status) as TaskReviewInstance['status'],
+    reviewerRunId: row.reviewer_run_id == null ? null : String(row.reviewer_run_id),
+    reviewerSessionId: row.reviewer_session_id == null ? null : String(row.reviewer_session_id),
+    reportArtifactId: row.report_artifact_id == null ? null : String(row.report_artifact_id),
+    verdict: row.verdict == null ? null : String(row.verdict) as ReviewVerdict,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at)
+  }
+}
+
+export function listTaskReviewInstances(
+  store: AdeStore,
+  filter: { reviewTaskId?: string; targetTaskId?: string; activeOnly?: boolean } = {}
+): TaskReviewInstance[] {
+  const where: string[] = []
+  const params: string[] = []
+  if (filter.reviewTaskId) { where.push('review_task_id = ?'); params.push(filter.reviewTaskId) }
+  if (filter.targetTaskId) { where.push('target_task_id = ?'); params.push(filter.targetTaskId) }
+  if (filter.activeOnly) where.push("status = 'active'")
+  const rows = store.db.prepare(`
+    SELECT * FROM task_review_instances
+    ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+    ORDER BY attempt DESC, created_at DESC, rowid DESC
+  `).all(...params) as SqlRow[]
+  return rows.map(rowToInstance)
+}
+
+export function getTaskReviewInstance(store: AdeStore, instanceId: string): TaskReviewInstance | null {
+  const row = store.db.prepare('SELECT * FROM task_review_instances WHERE id = ?').get(instanceId) as SqlRow | undefined
+  return row ? rowToInstance(row) : null
+}
+
+export function reviewCandidateReference(store: AdeStore, targetTaskId: string): string | null {
+  const target = store.getTask(targetTaskId)
+  return target ? candidateSnapshot(store, target)?.ref ?? null : null
+}
+
+function reopenReviewerForCandidate(store: AdeStore, reviewTask: Task, now: string): void {
+  if (reviewTask.status !== 'done' && reviewTask.status !== 'review') return
+  store.db.prepare(`
+    UPDATE tasks SET status = 'todo', target_artifact_id = NULL, completed_at = NULL,
+      review_feedback = NULL, blocked_reason = NULL, updated_at = ?
+    WHERE id = ?
+  `).run(now, reviewTask.id)
+  store.recordActivity({
+    projectId: reviewTask.projectId,
+    taskId: reviewTask.id,
+    actor: 'host',
+    action: 'task.quality_review_reopened',
+    eventType: 'quality_review_reopened',
+    decision: 'allowed',
+    reason: '被检查任务产生了新候选，旧报告保留为历史，质检任务按原检查定义重新检查'
+  })
+}
+
+/** Bind every declared review exactly once to the current complete candidate set. */
+export function bindTaskReviewCandidates(
+  store: AdeStore,
+  targetTaskId: string,
+  projectTasks?: readonly Task[]
+): TaskReviewInstance[] {
+  const target = store.getTask(targetTaskId)
+  if (!target) return []
+  const snapshot = candidateSnapshot(store, target)
+  if (!snapshot) return []
+  const reviewers = (projectTasks ?? store.listTasks(target.projectId)).filter((task) => task.reviewTarget?.targetTaskId === target.id)
+  const bound: TaskReviewInstance[] = []
+  for (const reviewer of reviewers) {
+    const existing = listTaskReviewInstances(store, { reviewTaskId: reviewer.id })
+    const latest = existing[0]
+    if (latest?.status === 'active' && latest.candidateKey === snapshot.key) {
+      bound.push(latest)
+      continue
+    }
+    if (latest?.status === 'cancelled' && latest.candidateKey === snapshot.key) continue
+    const now = nowIso()
+    store.db.prepare("UPDATE task_review_instances SET status = 'superseded', updated_at = ? WHERE review_task_id = ? AND status = 'active'")
+      .run(now, reviewer.id)
+    const attempt = Math.max(0, ...existing.map((instance) => instance.attempt)) + 1
+    const id = newId('review')
+    store.db.prepare(`
+      INSERT INTO task_review_instances (
+        id, project_id, review_task_id, target_task_id, candidate_ref, candidate_key,
+        target_run_id, target_revision, candidate_artifact_id, candidate_version_no,
+        artifacts_json, artifacts_sha256, attempt, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+    `).run(
+      id, target.projectId, reviewer.id, target.id, snapshot.ref, snapshot.key,
+      snapshot.targetRunId, snapshot.targetRevision, snapshot.candidateArtifactId,
+      snapshot.candidateVersionNo, JSON.stringify(snapshot.artifacts), digest(snapshot.artifacts),
+      attempt, now, now
+    )
+    reopenReviewerForCandidate(store, reviewer, now)
+    bound.push(getTaskReviewInstance(store, id)!)
+  }
+  return bound
+}
+
+export function reviewCandidateBlockReason(
+  store: AdeStore,
+  reviewTask: Task,
+  projectTasks?: readonly Task[]
+): string | null {
+  const review = reviewTask.reviewTarget
+  if (!review) return null
+  const target = review.targetTaskId ? store.getTask(review.targetTaskId) : null
+  if (!target || target.projectId !== reviewTask.projectId) return '质检目标不存在或不属于当前项目'
+  if (target.status === 'cancelled') return '质检目标已取消，不能继续读取或派发检查'
+  if (target.status === 'done' && review.required) return 'REVIEW_TARGET_STALE：目标已签收，必需质检不能追溯追加'
+  if (target.status !== 'review' && target.status !== 'done') return `等待候选：目标「${target.title}」当前状态为 ${target.status}`
+  const active = bindTaskReviewCandidates(store, target.id, projectTasks).find((instance) => instance.reviewTaskId === reviewTask.id)
+  if (!active) {
+    const latest = listTaskReviewInstances(store, { reviewTaskId: reviewTask.id })[0]
+    if (latest?.status === 'cancelled') return 'INPUT_SHARE_DENIED：当前候选的质检读取授权已撤销，需要人工重新授权'
+    return '等待候选：当前候选无法形成完整、唯一的质检绑定'
+  }
+  const currentRef = reviewCandidateReference(store, target.id)
+  if (currentRef !== active.candidateRef) return 'REVIEW_TARGET_STALE：目标候选已换版，请按新实例检查'
+  return null
+}
+
+export function activeReviewInstanceForRun(store: AdeStore, reviewTaskId: string, runId: string): TaskReviewInstance | null {
+  return listTaskReviewInstances(store, { reviewTaskId, activeOnly: true })
+    .find((instance) => instance.reviewerRunId === runId) ?? null
+}
+
+
+export function bindTaskReviewExecution(
+  store: AdeStore,
+  input: { reviewTaskId: string; runId: string }
+): TaskReviewInstance | null {
+  const reviewer = store.getTask(input.reviewTaskId)
+  if (!reviewer?.reviewTarget) return null
+  const run = store.getAgentRun(input.runId)
+  if (!run || run.taskId !== reviewer.id || run.projectId !== reviewer.projectId) {
+    throw new Error('REVIEWER_IDENTITY_INVALID：质检 Run 与质检任务归属不一致')
+  }
+  const block = reviewCandidateBlockReason(store, reviewer)
+  if (block) throw new Error(block)
+  let instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
+  if (!instance) throw new Error('REVIEW_TARGET_STALE：没有可执行的当前质检实例')
+  if (instance.reviewerRunId && instance.reviewerRunId !== run.id) {
+    const previous = store.getAgentRun(instance.reviewerRunId)
+    if (!previous || previous.status === 'running') {
+      throw new Error('REVIEWER_IDENTITY_INVALID：当前质检实例已有进行中的 Run，禁止重复派工')
+    }
+    const now = nowIso()
+    store.db.prepare("UPDATE task_review_instances SET status = 'superseded', updated_at = ? WHERE id = ?")
+      .run(now, instance.id)
+    const retryId = newId('review')
+    store.db.prepare(`
+      INSERT INTO task_review_instances (
+        id, project_id, review_task_id, target_task_id, candidate_ref, candidate_key,
+        target_run_id, target_revision, candidate_artifact_id, candidate_version_no,
+        artifacts_json, artifacts_sha256, attempt, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+    `).run(
+      retryId, instance.projectId, instance.reviewTaskId, instance.targetTaskId,
+      instance.candidateRef, instance.candidateKey, instance.targetRunId, instance.targetRevision,
+      instance.candidateArtifactId, instance.candidateVersionNo, JSON.stringify(instance.artifacts),
+      instance.artifactsSha256, instance.attempt + 1, now, now
+    )
+    instance = getTaskReviewInstance(store, retryId)!
+  }
+  if (instance.targetRunId === run.id) throw new Error('REVIEWER_NOT_INDEPENDENT：生产 Run 不能检查自己的候选')
+  const producerSession = instance.targetRunId ? store.getAgentSessionRunLink(instance.targetRunId) : null
+  const reviewerSession = store.getAgentSessionRunLink(run.id)
+  if (reviewer.reviewTarget.independentReviewer && producerSession && reviewerSession &&
+      producerSession.sessionId === reviewerSession.sessionId) {
+    throw new Error('REVIEWER_NOT_INDEPENDENT：独立质检不能复用生产 Worker 会话')
+  }
+  store.db.prepare('UPDATE task_review_instances SET reviewer_run_id = ?, reviewer_session_id = ?, updated_at = ? WHERE id = ?')
+    .run(run.id, reviewerSession?.sessionId ?? null, nowIso(), instance.id)
+  return getTaskReviewInstance(store, instance.id)
+}
+
+export function assertTaskReviewSessionIndependent(store: AdeStore, runId: string, sessionId: string): void {
+  const bound = listTaskReviewInstances(store).find((item) => item.reviewerRunId === runId)
+  if (!bound) return
+  const reviewer = store.getTask(bound.reviewTaskId)!
+  if (!reviewer.reviewTarget) return
+  if (bound.status !== 'active') throw new Error('INPUT_SHARE_DENIED：候选读取授权已撤销，停止本次质检派发')
+  const instance = bound
+  if (instance.targetRunId) {
+    const producerSession = store.getAgentSessionRunLink(instance.targetRunId)
+    if (reviewer.reviewTarget?.independentReviewer && producerSession?.sessionId === sessionId) {
+      throw new Error('REVIEWER_NOT_INDEPENDENT：独立质检不能复用生产 Worker 会话')
+    }
+  }
+  const currentRef = reviewCandidateReference(store, instance.targetTaskId)
+  if (currentRef !== instance.candidateRef) throw new Error('REVIEW_TARGET_STALE：候选已换版，停止本次质检派发')
+  store.db.prepare('UPDATE task_review_instances SET reviewer_session_id = ?, updated_at = ? WHERE id = ?')
+    .run(sessionId, nowIso(), instance.id)
+}
+
+export function reviewInputAssets(store: AdeStore, reviewTaskId: string): Asset[] {
+  const instance = listTaskReviewInstances(store, { reviewTaskId, activeOnly: true })[0]
+  if (!instance?.reviewerRunId) return []
+  const assets: Asset[] = []
+  for (const item of instance.artifacts) {
+    assertReviewCandidateReadAllowed(store, reviewTaskId, item.artifactId)
+    const asset = store.getAsset(item.artifactId)
+    if (asset) assets.push(asset)
+  }
+  return assets
+}
+
+export function assertReviewCandidateReadAllowed(store: AdeStore, reviewTaskId: string, artifactId: string): void {
+  const instance = listTaskReviewInstances(store, { reviewTaskId, activeOnly: true })[0]
+  if (!instance || !instance.artifacts.some((item) => item.artifactId === artifactId)) {
+    throw new Error('INPUT_SHARE_DENIED：该产物不在当前质检实例的只读候选清单中')
+  }
+  if (reviewCandidateReference(store, instance.targetTaskId) !== instance.candidateRef) {
+    throw new Error('REVIEW_TARGET_STALE：目标已换版，旧候选读取授权已失效')
+  }
+  const asset = store.getAsset(artifactId)
+  const frozen = instance.artifacts.find((item) => item.artifactId === artifactId)!
+  if (!asset || asset.taskId !== instance.targetTaskId || asset.projectId !== instance.projectId ||
+      asset.versionNo !== frozen.versionNo || asset.sha256 !== frozen.sha256) {
+    throw new Error('REVIEW_TARGET_STALE：候选内容或归属已变化，旧读取授权已失效')
+  }
+}
+
+export function revokeTaskReviewCandidateAccess(store: AdeStore, instanceId: string): void {
+  store.db.prepare("UPDATE task_review_instances SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'")
+    .run(nowIso(), instanceId)
+}
+
+function parseReport(asset: Asset): ReviewReportPayload {
+  const metadata = JSON.parse(asset.metadataJson) as { reviewReport?: unknown } & Record<string, unknown>
+  const body = (metadata.reviewReport ?? metadata) as Record<string, unknown>
+  const value = (body.schema === REVIEW_REPORT_SCHEMA
+    ? body
+    : JSON.parse(readFileSync(asset.filePath, 'utf8')) as unknown) as ReviewReportPayload
+  if (value.schema !== REVIEW_REPORT_SCHEMA || !['pass', 'changes_required', 'inconclusive'].includes(value.verdict) ||
+      !Array.isArray(value.checks)) {
+    throw new Error('REVIEW_REPORT_INVALID：质检报告必须是 review-report/v1，并包含有效 verdict 与 checks')
+  }
+  return value
+}
+
+export function registerTaskReviewReport(
+  store: AdeStore,
+  input: { reviewTaskId: string; runId: string; reportArtifactId: string }
+): TaskReviewInstance {
+  const instance = activeReviewInstanceForRun(store, input.reviewTaskId, input.runId)
+  if (!instance) throw new Error('REVIEW_TARGET_STALE：报告不属于当前有效质检实例与运行')
+  if (reviewCandidateReference(store, instance.targetTaskId) !== instance.candidateRef) {
+    throw new Error('REVIEW_TARGET_STALE：迟到报告不能作用于新候选')
+  }
+  const reviewer = store.getTask(input.reviewTaskId)!
+  const report = store.getAsset(input.reportArtifactId)
+  if (!report || report.projectId !== reviewer.projectId || report.taskId !== reviewer.id || report.runId !== input.runId) {
+    throw new Error('REVIEW_REPORT_INVALID：报告产物必须属于当前质检任务与 Run')
+  }
+  const payload = parseReport(report)
+  const expected = reviewer.reviewTarget?.checkIds?.length ? reviewer.reviewTarget.checkIds : ['delivery']
+  const actual = payload.checks.map((check) => check.id)
+  if (new Set(actual).size !== actual.length || actual.length !== expected.length ||
+      expected.some((id) => !actual.includes(id))) {
+    throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项必须完整覆盖 ${expected.join('、')}，且不能重复`)
+  }
+  const evidenceIds = new Set<string>()
+  for (const check of payload.checks) {
+    if (!['pass', 'fail', 'inconclusive'].includes(check.result) || !Array.isArray(check.evidenceRefs) || check.evidenceRefs.length === 0) {
+      throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项 ${check.id} 缺少有效结论或可打开证据`)
+    }
+    for (const evidenceId of check.evidenceRefs) {
+      const evidence = store.getAsset(evidenceId)
+      if (!evidence || evidence.projectId !== reviewer.projectId || evidence.taskId !== reviewer.id ||
+          evidence.runId !== input.runId || !isPathReadable(evidence.filePath)) {
+        throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${evidenceId} 不属于本次质检 Run 或不可读`)
+      }
+      evidenceIds.add(evidenceId)
+    }
+  }
+  if (payload.verdict === 'pass' && payload.checks.some((check) => check.result !== 'pass')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：pass 报告不能包含失败或未判定检查项')
+  }
+  if (payload.verdict === 'changes_required' && !payload.checks.some((check) => check.result === 'fail')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：changes_required 至少需要一个失败检查项')
+  }
+  if (payload.verdict === 'inconclusive' && !payload.checks.some((check) => check.result === 'inconclusive')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：inconclusive 至少需要一个未判定检查项')
+  }
+  store.db.prepare('UPDATE task_review_instances SET report_artifact_id = ?, verdict = ?, updated_at = ? WHERE id = ?')
+    .run(report.id, payload.verdict, nowIso(), instance.id)
+  return getTaskReviewInstance(store, instance.id)!
+}
+
+export function qualityReworkLimitReason(store: AdeStore, targetTaskId: string, maxRecoveryAttempts: number): string | null {
+  const target = store.getTask(targetTaskId)
+  if (!target) return null
+  const hasRequiredReview = store.listTasks(target.projectId).some((task) =>
+    task.reviewTarget?.targetTaskId === target.id && task.reviewTarget.required
+  )
+  if (!hasRequiredReview || target.retryCount < maxRecoveryAttempts) return null
+  return `含必需质检的任务「${target.title}」已达到项目自动返工上限 ${maxRecoveryAttempts} 次，停止自动循环并请求人工决策`
+}
+
+export interface TaskQualityBlocker {
+  reviewTaskId: string
+  instanceId: string | null
+  code: 'REVIEW_REQUIRED' | 'REVIEW_CHANGES_REQUIRED' | 'REVIEWER_NOT_INDEPENDENT' | 'REVIEW_TARGET_STALE'
+  reason: string
+}
+
+export function taskQualityAcceptanceBlockers(
+  store: AdeStore,
+  targetTaskId: string,
+  projectTasks?: readonly Task[]
+): TaskQualityBlocker[] {
+  const target = store.getTask(targetTaskId)
+  if (!target) return []
+  const reviewers = (projectTasks ?? store.listTasks(target.projectId)).filter((task) =>
+    task.reviewTarget?.targetTaskId === target.id && task.reviewTarget.required
+  )
+  if (reviewers.length === 0) return []
+  bindTaskReviewCandidates(store, target.id, projectTasks)
+  const currentRef = reviewCandidateReference(store, target.id)
+  const blockers: TaskQualityBlocker[] = []
+  for (const reviewer of reviewers) {
+    const instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
+    if (!instance || instance.candidateRef !== currentRef) {
+      blockers.push({
+        reviewTaskId: reviewer.id,
+        instanceId: instance?.id ?? null,
+        code: 'REVIEW_TARGET_STALE',
+        reason: `必需质检「${reviewer.title}」尚未绑定当前候选`
+      })
+      continue
+    }
+    if (reviewer.status === 'cancelled') {
+      blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEW_REQUIRED', reason: `必需质检「${reviewer.title}」已取消，取消不能绕过质量门禁` })
+      continue
+    }
+    if (!instance.reviewerRunId) {
+      blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEW_REQUIRED', reason: `必需质检「${reviewer.title}」尚未执行` })
+      continue
+    }
+    const reviewerRun = store.getAgentRun(instance.reviewerRunId)
+    const producerSession = instance.targetRunId ? store.getAgentSessionRunLink(instance.targetRunId) : null
+    if (!reviewerRun || reviewerRun.taskId !== reviewer.id || instance.targetRunId === instance.reviewerRunId ||
+        (reviewer.reviewTarget?.independentReviewer && producerSession && producerSession.sessionId === instance.reviewerSessionId)) {
+      blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEWER_NOT_INDEPENDENT', reason: `必需质检「${reviewer.title}」缺少可验证的独立执行身份` })
+      continue
+    }
+    if (!instance.reportArtifactId || reviewer.status !== 'done') {
+      blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEW_REQUIRED', reason: `必需质检「${reviewer.title}」的报告尚未交付并签收（当前 ${reviewer.status}）` })
+      continue
+    }
+    if (instance.verdict !== 'pass') {
+      blockers.push({
+        reviewTaskId: reviewer.id,
+        instanceId: instance.id,
+        code: instance.verdict === 'changes_required' ? 'REVIEW_CHANGES_REQUIRED' : 'REVIEW_REQUIRED',
+        reason: instance.verdict === 'changes_required'
+          ? `必需质检「${reviewer.title}」要求修改，请查看报告 ${instance.reportArtifactId} 并退回目标`
+          : `必需质检「${reviewer.title}」未形成通过结论`
+      })
+    }
+  }
+  return blockers
+}
+
+
+export function taskQualitySummary(
+  store: AdeStore,
+  task: Task,
+  projectTasks?: readonly Task[]
+): TaskQualitySummaryView | undefined {
+  if (task.reviewTarget) {
+    const reason = reviewCandidateBlockReason(store, task, projectTasks)
+    const instance = listTaskReviewInstances(store, { reviewTaskId: task.id, activeOnly: true })[0]
+    return {
+      requiredTotal: 0,
+      requiredPassed: 0,
+      checks: [{
+        reviewTaskId: task.id,
+        title: task.title,
+        required: task.reviewTarget.required,
+        status: task.status,
+        verdict: instance?.verdict ?? null,
+        reportArtifactId: instance?.reportArtifactId ?? null,
+        reason
+      }],
+      blockers: []
+    }
+  }
+  const reviewers = (projectTasks ?? store.listTasks(task.projectId)).filter((candidate) => candidate.reviewTarget?.targetTaskId === task.id)
+  if (reviewers.length === 0) return undefined
+  const blockers = taskQualityAcceptanceBlockers(store, task.id, projectTasks)
+  const blockerByReview = new Map(blockers.map((blocker) => [blocker.reviewTaskId, blocker]))
+  const checks = reviewers.map((reviewer) => {
+    const instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
+    return {
+      reviewTaskId: reviewer.id,
+      title: reviewer.title,
+      required: reviewer.reviewTarget?.required === true,
+      status: reviewer.status,
+      verdict: instance?.verdict ?? null,
+      reportArtifactId: instance?.reportArtifactId ?? null,
+      reason: blockerByReview.get(reviewer.id)?.reason ?? null
+    }
+  })
+  const required = checks.filter((check) => check.required)
+  return {
+    requiredTotal: required.length,
+    requiredPassed: required.filter((check) => check.verdict === 'pass' && check.status === 'done' && !blockerByReview.has(check.reviewTaskId)).length,
+    checks,
+    blockers: blockers.map((blocker) => ({ reviewTaskId: blocker.reviewTaskId, code: blocker.code, reason: blocker.reason }))
+  }
+}
+
+
+export function registerDeliveredTaskReviewReport(store: AdeStore, reviewTaskId: string): TaskReviewInstance | null {
+  const reviewer = store.getTask(reviewTaskId)
+  if (!reviewer?.reviewTarget) return null
+  const instance = listTaskReviewInstances(store, { reviewTaskId, activeOnly: true })[0]
+  if (!instance?.reviewerRunId) return null
+  const candidates = selectCurrentCandidateAssets(
+    reviewer,
+    getLinkedAssetsRaw(store, reviewer.id, reviewer.targetArtifactId),
+    (runId) => store.getAgentRun(runId)
+  ).filter((asset) => asset.runId === instance.reviewerRunId)
+  const ordered = candidates.sort((a, b) => Number(b.id === reviewer.targetArtifactId) - Number(a.id === reviewer.targetArtifactId))
+  for (const candidate of ordered) {
+    try {
+      parseReport(candidate)
+      return registerTaskReviewReport(store, {
+        reviewTaskId,
+        runId: instance.reviewerRunId,
+        reportArtifactId: candidate.id
+      })
+    } catch (error) {
+      if (candidate.id === reviewer.targetArtifactId) throw error
+    }
+  }
+  return null
+}
