@@ -24,6 +24,8 @@ export interface UtilityBridgeOptions {
   onAgentSessionEvent?: (record: unknown) => void
   /** Utility 主动推送的 Agent 会话阶段变化（不落库） */
   onAgentSessionStatus?: (record: unknown) => void
+  /** D5-E：Utility 主动推送的团队变更提示（仅 projectId/changeSeq/提示，不含正文） */
+  onTeamChanged?: (hint: unknown) => void
   /** Utility -> Main request/response (browser harness grant/tool calls). */
   onMainRpc?: (method: string, params: unknown) => Promise<unknown> | unknown
 }
@@ -49,6 +51,7 @@ export class UtilityBridge {
   private readonly onStatusChange?: (status: UtilityStatusEvent) => void
   private readonly onAgentSessionEvent?: (record: unknown) => void
   private readonly onAgentSessionStatus?: (record: unknown) => void
+  private readonly onTeamChanged?: (hint: unknown) => void
   private readonly onMainRpc?: (method: string, params: unknown) => Promise<unknown> | unknown
 
   private child: UtilityProcess | null = null
@@ -68,6 +71,7 @@ export class UtilityBridge {
     this.onStatusChange = options.onStatusChange
     this.onAgentSessionEvent = options.onAgentSessionEvent
     this.onAgentSessionStatus = options.onAgentSessionStatus
+    this.onTeamChanged = options.onTeamChanged
     this.onMainRpc = options.onMainRpc
   }
 
@@ -240,6 +244,10 @@ export class UtilityBridge {
     // Utility 主动推送：会话阶段变化
     if ('type' in raw && (raw as { type?: unknown }).type === 'agent-session-status') {
       this.onAgentSessionStatus?.((raw as { record?: unknown }).record)
+      return
+    }
+    if ('type' in raw && (raw as { type?: unknown }).type === 'team-changed') {
+      this.onTeamChanged?.((raw as { hint?: unknown }).hint)
       return
     }
     if ('type' in raw && (raw as { type?: unknown }).type === 'main-rpc-request') {

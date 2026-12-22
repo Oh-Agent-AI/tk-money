@@ -65,7 +65,7 @@ import type {
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
-import type { TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
+import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -213,7 +213,31 @@ const api: AdeRendererApi = {
     changes: (projectId: string, afterChangeSeq?: number, limit?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_CHANGES, { projectId, afterChangeSeq, limit }),
     publishReference: (input: TeamPublishReferenceInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.TEAM_PUBLISH_REFERENCE, input)
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_PUBLISH_REFERENCE, input),
+    deliveries: (input: { projectId: string; memberId?: string; messageId?: string; contextKey?: string; states?: TeamDeliveryState[] }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES, input),
+    pumpDeliveries: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES_PUMP, { projectId }),
+    recoverDeliveries: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES_RECOVER, { projectId }),
+    reconcileDelivery: (input: {
+      deliveryId: string
+      outcome: 'processed' | 'retry' | 'failed' | 'cancelled'
+      turnRef?: string
+      replyText?: string
+      reasonCode?: string
+      lastError?: string
+    }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERY_RECONCILE, input),
+    managerPending: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_PENDING, { projectId }),
+    inviteMember: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_INVITE, input),
+    deactivateMember: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE, input),
+    onChanged: (listener: (hint: TeamChangedHint) => void) => {
+      const handler = (_event: IpcRendererEvent, hint: TeamChangedHint): void => listener(hint)
+      ipcRenderer.on(IPC_CHANNELS.TEAM_CHANGED, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.TEAM_CHANGED, handler)
+      }
+    }
   },
 
   executor: {

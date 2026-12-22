@@ -111,7 +111,11 @@ import type {
 } from './d5d-board-contracts'
 import type {
   TeamChangeView,
+  TeamChangedHint,
+  TeamDeliveryState,
+  TeamDeliveryView,
   TeamMemberView,
+  TeamMessageView,
   TeamPage,
   TeamPublishReferenceInput,
   TeamReceipt,
@@ -216,6 +220,14 @@ export const IPC_CHANNELS = {
   TEAM_SEND: 'ade:team:send',
   TEAM_CHANGES: 'ade:team:changes',
   TEAM_PUBLISH_REFERENCE: 'ade:team:publishReference',
+  TEAM_DELIVERIES: 'ade:team:deliveries',
+  TEAM_DELIVERIES_PUMP: 'ade:team:pumpDeliveries',
+  TEAM_DELIVERIES_RECOVER: 'ade:team:recoverDeliveries',
+  TEAM_DELIVERY_RECONCILE: 'ade:team:reconcileDelivery',
+  TEAM_MEMBER_PENDING: 'ade:team:managerPending',
+  TEAM_MEMBER_INVITE: 'ade:team:memberInvite',
+  TEAM_MEMBER_DEACTIVATE: 'ade:team:memberDeactivate',
+  TEAM_CHANGED: 'ade:team:changed',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -497,6 +509,38 @@ export interface AdeRendererApi {
     send(input: TeamSend): Promise<TeamReceipt>
     changes(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamChangeView[]>
     publishReference(input: TeamPublishReferenceInput): Promise<TeamReceipt>
+    deliveries(input: {
+      projectId: string
+      memberId?: string
+      messageId?: string
+      contextKey?: string
+      states?: TeamDeliveryState[]
+    }): Promise<TeamDeliveryView[]>
+    pumpDeliveries(projectId?: string): Promise<{
+      processedIds: string[]
+      deferredIds: string[]
+      blockedIds: string[]
+      cancelledIds: string[]
+      uncertainIds: string[]
+      skippedCount: number
+    }>
+    recoverDeliveries(projectId?: string): Promise<{
+      requeuedIds: string[]
+      uncertainIds: string[]
+      finalizedIds: string[]
+    }>
+    reconcileDelivery(input: {
+      deliveryId: string
+      outcome: 'processed' | 'retry' | 'failed' | 'cancelled'
+      turnRef?: string
+      replyText?: string
+      reasonCode?: string
+      lastError?: string
+    }): Promise<TeamDeliveryView>
+    managerPending(projectId: string): Promise<TeamMessageView[]>
+    inviteMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
+    deactivateMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
+    onChanged(listener: (hint: TeamChangedHint) => void): () => void
   }
   executor: {
     capabilities(): Promise<ExecutorCapability[]>

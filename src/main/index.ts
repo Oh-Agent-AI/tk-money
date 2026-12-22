@@ -88,6 +88,13 @@ function sendAgentSessionStatus(record: unknown): void {
   mainWindow.webContents.send(IPC_CHANNELS.EVENT_AGENT_SESSION_STATUS, record)
 }
 
+function sendTeamChanged(hint: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(IPC_CHANNELS.TEAM_CHANGED, hint)
+}
+
 // Only the app's own origin may navigate the main window. The preload re-runs
 // on every navigation, so a stray navigation to remote content would hand the
 // full `window.ade` privileged IPC surface to that page.
@@ -351,6 +358,13 @@ function registerIpcHandlers(
     IPC_CHANNELS.TEAM_SEND,
     IPC_CHANNELS.TEAM_CHANGES,
     IPC_CHANNELS.TEAM_PUBLISH_REFERENCE,
+    IPC_CHANNELS.TEAM_DELIVERIES,
+    IPC_CHANNELS.TEAM_DELIVERIES_PUMP,
+    IPC_CHANNELS.TEAM_DELIVERIES_RECOVER,
+    IPC_CHANNELS.TEAM_DELIVERY_RECONCILE,
+    IPC_CHANNELS.TEAM_MEMBER_INVITE,
+    IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE,
+    IPC_CHANNELS.TEAM_MEMBER_PENDING,
     IPC_CHANNELS.TASKS_WORKFLOW_STATUS,
     IPC_CHANNELS.TASKS_WORKFLOW_ACTION,
     IPC_CHANNELS.EXECUTOR_CAPABILITIES,
@@ -1084,6 +1098,9 @@ void app.whenReady().then(() => {
     },
     onAgentSessionStatus: (record) => {
       sendAgentSessionStatus(record)
+    },
+    onTeamChanged: (hint) => {
+      sendTeamChanged(hint)
     },
     onMainRpc: (method, params) => handleBrowserMainRpc(method, params)
   })

@@ -103,16 +103,28 @@ import { getTasksStopSummary } from './db/stop-block-guard'
 import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
 import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-views'
 import { getPlanPatchHistory } from './db/plan-change-history'
+import { respondToTeamPlanningText } from './db/team-decisions'
+import { inspectTeamTextForExecution } from './bot/messages'
+import { deactivateTeamMember, inviteTeamMember } from './db/team-member-lifecycle'
 import { getTaskTimeline } from './db/task-timeline'
 import { getTaskHandoff } from './db/task-handoffs'
 import {
+  getTeamMessageById,
+  getTeamWelcome,
   listProjectMessages,
   listTaskMessages,
   listTeamChanges,
   listTeamMembers,
   publishTeamMessageReference,
-  sendTeamMessage
+  routeTeamSend
 } from './db/team-collaboration'
+import {
+  TeamDeliveryEngine,
+  createSessionTeamDeliveryDriver,
+  listTeamDeliveries,
+  subscribeTeamChangedHints,
+  type TeamDeliveryReconcileInput
+} from './db/team-deliveries'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -260,6 +272,7 @@ export function createUtilityRuntime(options?: {
   createAgentSessions?: (store: AdeStore, dataDir: string) => AgentSessionService
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
   onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
+  onTeamChanged?: (hint: import('../shared/team-contracts').TeamChangedHint) => void
 }) {
   const dataDir = options?.dataDir ?? process.env.ADE_DATA_DIR ?? join(process.cwd(), '.ade-data')
   const dbPath = options?.dbPath ?? process.env.ADE_DB_PATH ?? join(dataDir, 'ade.sqlite')
@@ -313,6 +326,15 @@ export function createUtilityRuntime(options?: {
   })
   // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
   agentSessions.setBotToolHandlers(bot.toolHandlers)
+
+  // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send；默认只排队由宿主显式 pump）
+  const teamDeliveryEngine = new TeamDeliveryEngine(store, {
+    driver: createSessionTeamDeliveryDriver(agentSessions)
+  })
+  const unsubscribeTeamHints = options?.onTeamChanged
+    ? subscribeTeamChangedHints(options.onTeamChanged)
+    : null
+  void unsubscribeTeamHints
 
   function scheduleAfterTaskCompletion(taskId: string): void {
     const task = store.getTask(taskId)
@@ -938,14 +960,32 @@ export function createUtilityRuntime(options?: {
           cursor: typeof rec.cursor === 'string' ? rec.cursor : null,
           limit: typeof rec.limit === 'number' ? rec.limit : undefined
         }
-        return taskId
-          ? listTaskMessages(store, projectId, taskId, options)
-          : listProjectMessages(store, projectId, options)
+        if (taskId) return listTaskMessages(store, projectId, taskId, options)
+        const page = listProjectMessages(store, projectId, options)
+        const welcome = getTeamWelcome(store, projectId)
+        const firstPage = !options.cursor || Number(options.cursor) <= 0
+        return {
+          ...page,
+          ...(firstPage ? { items: [welcome, ...page.items] } : {}),
+          welcome
+        }
       }
 
       case IPC_CHANNELS.TEAM_SEND:
         // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
-        return sendTeamMessage(store, { send: params })
+        // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
+        return await routeTeamSend(store, bot, params, {
+          beforeBotSend: (messageId, send) => {
+            const inspection = inspectTeamTextForExecution(send.text)
+            if (inspection.kind === 'suggestion_or_discussion') return null
+            const outcome = respondToTeamPlanningText(store, { projectId: send.projectId, messageId })
+            return {
+              intercepted: true,
+              reasonCode: outcome.outcome.toUpperCase(),
+              guidance: outcome.guidance
+            }
+          }
+        })
 
       case IPC_CHANNELS.TEAM_CHANGES: {
         const rec = asRecord(params)
@@ -968,8 +1008,97 @@ export function createUtilityRuntime(options?: {
         })
       }
 
+      case IPC_CHANNELS.TEAM_DELIVERIES: {
+        const rec = asRecord(params)
+        const states = Array.isArray(rec.states)
+          ? (rec.states.filter((s): s is import('../shared/team-contracts').TeamDeliveryState => typeof s === 'string') as import('../shared/team-contracts').TeamDeliveryState[])
+          : undefined
+        return listTeamDeliveries(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          ...(typeof rec.memberId === 'string' && rec.memberId ? { recipientMemberId: rec.memberId } : {}),
+          ...(typeof rec.messageId === 'string' && rec.messageId ? { messageId: rec.messageId } : {}),
+          ...(typeof rec.contextKey === 'string' && rec.contextKey ? { contextKey: rec.contextKey } : {}),
+          ...(states ? { states } : {})
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERIES_PUMP: {
+        const rec = asRecord(params)
+        const pid = typeof rec.projectId === 'string' && rec.projectId.trim() ? rec.projectId.trim() : undefined
+        return await teamDeliveryEngine.pump(pid)
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERIES_RECOVER: {
+        const rec = asRecord(params)
+        const pid = typeof rec.projectId === 'string' && rec.projectId.trim() ? rec.projectId.trim() : undefined
+        return await teamDeliveryEngine.recover(pid)
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERY_RECONCILE: {
+        const rec = asRecord(params)
+        const deliveryId = String(rec.deliveryId ?? '').trim()
+        const outcome = String(rec.outcome ?? '') as TeamDeliveryReconcileInput['outcome']
+        if (!deliveryId || !['processed', 'retry', 'failed', 'cancelled'].includes(outcome)) {
+          throw new Error('reconcileDelivery 需要合法 deliveryId 与 outcome（processed/retry/failed/cancelled）')
+        }
+        return await teamDeliveryEngine.reconcile(deliveryId, {
+          outcome,
+          ...(typeof rec.turnRef === 'string' ? { turnRef: rec.turnRef } : {}),
+          ...(typeof rec.replyText === 'string' ? { replyText: rec.replyText } : {}),
+          ...(typeof rec.reasonCode === 'string' ? { reasonCode: rec.reasonCode } : {}),
+          ...(typeof rec.lastError === 'string' ? { lastError: rec.lastError } : {}),
+          actor: 'user'
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBER_PENDING: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const rows = store.db.prepare(`
+          SELECT id FROM team_messages
+           WHERE project_id = ? AND manager_pending_reason IS NOT NULL
+           ORDER BY seq ASC
+        `).all(projectId) as Array<{ id: string }>
+        return rows
+          .map((r) => getTeamMessageById(store, projectId, r.id))
+          .filter((m): m is NonNullable<typeof m> => m !== null)
+      }
+
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
       // 交付表组装；本进程在推进时附带协调器实时细节。不是工作流任务 / 没有运行返回 null。
+      case IPC_CHANNELS.TEAM_MEMBER_INVITE: {
+        const rec = asRecord(params)
+        return inviteTeamMember(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          displayName: String(rec.displayName ?? '').trim(),
+          ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
+          ...(typeof rec.responsibility === 'string' ? { responsibility: rec.responsibility } : {}),
+          ...(typeof rec.runtimeId === 'string' ? { runtimeId: rec.runtimeId } : {}),
+          ...(typeof rec.scope === 'string' ? { scope: rec.scope } : {}),
+          ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+          ...(typeof rec.mode === 'string' ? { mode: rec.mode as never } : {}),
+          ...(rec.discussOnly === true ? { discussOnly: true } : {}),
+          ...(rec.reuseExisting === false ? { reuseExisting: false } : {}),
+          ...(rec.separateIdentity === true ? { separateIdentity: true } : {}),
+          ...(typeof rec.parallelReason === 'string' ? { parallelReason: rec.parallelReason } : {}),
+          ...(typeof rec.requestId === 'string' ? { requestId: rec.requestId } : {}),
+          ...(Array.isArray(rec.tools) ? { tools: rec.tools.filter((t): t is string => typeof t === 'string') } : {}),
+          ...(typeof rec.estimatedCostUsd === 'number' ? { estimatedCostUsd: rec.estimatedCostUsd } : {})
+        }, { actor: 'user', origin: 'manual' })
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE: {
+        const rec = asRecord(params)
+        return deactivateTeamMember(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          memberId: String(rec.memberId ?? '').trim(),
+          strategy: String(rec.strategy ?? 'wait') as never,
+          ...(typeof rec.handoffToMemberId === 'string' ? { handoffToMemberId: rec.handoffToMemberId } : {}),
+          ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+          ...(typeof rec.requestId === 'string' ? { requestId: rec.requestId } : {})
+        }, { actor: 'user' })
+      }
+
       case IPC_CHANNELS.TASKS_WORKFLOW_STATUS:
         return buildWorkflowTaskStatusView(store, resolveTaskIdParam(params), workflowHostDeps)
 
@@ -1554,7 +1683,7 @@ export function createUtilityRuntime(options?: {
     }
   }
 
-  return { store, guardrails, handleRequest }
+  return { store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest }
 }
 
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
@@ -1565,7 +1694,8 @@ if (parentPort) {
     onAgentSessionEvent: (record) =>
       parentPort.postMessage({ type: 'agent-session-event', record }),
     onAgentSessionStatus: (record) =>
-      parentPort.postMessage({ type: 'agent-session-status', record })
+      parentPort.postMessage({ type: 'agent-session-status', record }),
+    onTeamChanged: (hint) => parentPort.postMessage({ type: 'team-changed', hint })
   })
 
   parentPort.on('message', (event) => {

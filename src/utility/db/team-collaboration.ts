@@ -3,8 +3,11 @@
  * 不另建 task_comments 表；任务评论与项目群消息是同一 team_messages 行的不同投影。
  */
 import { createHash } from 'node:crypto'
+import type { BotMessage } from '../../shared/contracts'
 import type {
   TeamChangeView,
+  TeamIncrementalItem,
+  TeamIncrementalPage,
   TeamMemberView,
   TeamMessageView,
   TeamMode,
@@ -22,6 +25,12 @@ import {
 } from '../../shared/team-contracts'
 import type { WorkerMessageArtifactRef } from '../../shared/worker-collaboration-contracts'
 import { getWorkOrderTaskLink } from './work-orders'
+import {
+  canMemberSeeMessageRow,
+  createTeamDeliveriesForMessage,
+  emitTeamChangedHint,
+  teamReceiptForRow
+} from './team-deliveries'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -84,46 +93,143 @@ export function isTeamSyncEnabled(store: AdeStore, projectId: string): boolean {
 
 export function setTeamSyncEnabled(store: AdeStore, projectId: string, enabled: boolean): void {
   requireProject(store, projectId)
-  const now = nowIso()
-  store.db.prepare(`
-    INSERT INTO team_project_settings (project_id, sync_enabled, enabled_at, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(project_id) DO UPDATE SET
-      sync_enabled = excluded.sync_enabled,
-      enabled_at = CASE WHEN excluded.sync_enabled = 1 THEN COALESCE(team_project_settings.enabled_at, excluded.enabled_at) ELSE team_project_settings.enabled_at END,
-      updated_at = excluded.updated_at
-  `).run(projectId, enabled ? 1 : 0, enabled ? now : null, now, now)
+  withTransaction(store, () => {
+    const now = nowIso()
+    store.db.prepare(`
+      INSERT INTO team_project_settings (project_id, sync_enabled, enabled_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(project_id) DO UPDATE SET
+        sync_enabled = excluded.sync_enabled,
+        enabled_at = CASE WHEN excluded.sync_enabled = 1 THEN COALESCE(team_project_settings.enabled_at, excluded.enabled_at) ELSE team_project_settings.enabled_at END,
+        updated_at = excluded.updated_at
+    `).run(projectId, enabled ? 1 : 0, enabled ? now : null, now, now)
+    if (!enabled) {
+      const publishedTasks = store.db.prepare(`
+        SELECT * FROM team_messages
+         WHERE project_id = ? AND origin_surface = 'task' AND visibility = 'project' AND published_to_project_at IS NOT NULL
+      `).all(projectId) as SqlRow[]
+      for (const row of publishedTasks) {
+        retractRowFromProject(store, row, now)
+      }
+    }
+  })
 }
 
-/** 每个项目一个默认用户成员与一个默认管家成员；重复调用幂等。 */
+/** 权限收紧/切回仅任务内：群投影撤下并写无正文的 remove 变更供缓存失效，原任务内记录保留。 */
+function retractRowFromProject(store: AdeStore, row: SqlRow, now: string): void {
+  const id = String(row.id)
+  const projectId = String(row.project_id)
+  const revision = Number(row.revision) + 1
+  store.db.prepare(`
+    UPDATE team_messages
+       SET visibility = 'task', published_to_project_at = NULL, revision = ?, updated_at = ?
+     WHERE id = ? AND project_id = ?
+  `).run(revision, now, id, projectId)
+  appendTeamChange(store, {
+    projectId,
+    messageId: id,
+    revision,
+    op: 'remove',
+    taskId: row.task_id == null ? null : String(row.task_id)
+  })
+  store.db.prepare(`
+    UPDATE team_deliveries
+       SET state = 'cancelled', reason_code = 'MESSAGE_RETRACTED', lease_until = NULL, updated_at = ?
+     WHERE message_id = ? AND state IN ('queued', 'deferred')
+  `).run(now, id)
+}
+
+export function unpublishTeamMessageReference(store: AdeStore, input: {
+  projectId: string
+  messageId: string
+}): TeamReceipt {
+  const projectId = cleanString(input.projectId, 'projectId')
+  const messageId = cleanString(input.messageId, 'messageId')
+  requireProject(store, projectId)
+  const receipt = withTransaction(store, () => {
+    const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(messageId, projectId) as SqlRow | undefined
+    if (!row) fail('TEAM_MESSAGE_NOT_FOUND', `消息不存在：${messageId}`)
+    if (row.published_to_project_at == null || String(row.visibility) !== 'project') {
+      return receiptFromRow(store, row)
+    }
+    retractRowFromProject(store, row, nowIso())
+    return receiptFromRow(store, store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(messageId) as SqlRow)
+  })
+  emitTeamChangedHint(store, projectId, 'team:retract')
+  return receipt
+}
+
+/** 每个项目一个默认用户成员与一个默认管家成员；重复或并发调用幂等。 */
 export function ensureDefaultTeam(store: AdeStore, projectId: string): { user: TeamMemberView; manager: TeamMemberView } {
   requireProject(store, projectId)
   return withTransaction(store, () => {
-    const existing = listTeamMembersRaw(store, projectId)
-    const now = nowIso()
     const ensure = (kind: 'user' | 'manager', displayName: string, role: string): TeamMemberView => {
-      const found = existing.find((member) => member.kind === kind)
+      const find = (): TeamMemberView | undefined => {
+        const row = store.db.prepare(
+          'SELECT * FROM team_members WHERE project_id = ? AND kind = ? ORDER BY created_at ASC, rowid ASC LIMIT 1'
+        ).get(projectId, kind) as SqlRow | undefined
+        return row ? rowToMember(row) : undefined
+      }
+      const found = find()
       if (found) return found
       const id = newId('tmm')
-      store.db.prepare(`
-        INSERT INTO team_members (id, project_id, kind, display_name, role, runtime_binding_ref, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, ?)
-      `).run(id, projectId, kind, displayName, role, now, now)
-      return {
-        id,
-        projectId,
-        kind,
-        displayName,
-        role,
-        runtimeBindingRef: null,
-        status: 'active',
-        createdAt: now
+      const now = nowIso()
+      try {
+        store.db.prepare(`
+          INSERT INTO team_members (id, project_id, kind, display_name, role, runtime_binding_ref, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, ?)
+        `).run(id, projectId, kind, displayName, role, now, now)
+        return {
+          id,
+          projectId,
+          kind,
+          displayName,
+          role,
+          runtimeBindingRef: null,
+          status: 'active',
+          createdAt: now
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const winner = message.includes('UNIQUE') ? find() : undefined
+        if (winner) return winner
+        throw error
       }
     }
     const user = ensure('user', '用户', 'user')
     const manager = ensure('manager', '管家', 'manager')
     return { user, manager }
   })
+}
+
+/** 每项目唯一、可跨重启确定性恢复的欢迎消息；不占 team_messages 行也不产生第二份业务正文。 */
+export function getTeamWelcome(store: AdeStore, projectId: string): TeamMessageView {
+  const project = store.getProject(projectId)
+  if (!project) fail('PROJECT_NOT_FOUND', `项目不存在：${projectId}`)
+  const team = ensureDefaultTeam(store, projectId)
+  return {
+    id: `twelcome_${projectId}`,
+    projectId,
+    seq: 0,
+    authorMemberId: team.manager.id,
+    authorKind: 'manager',
+    authorName: team.manager.displayName,
+    originSurface: 'system',
+    sourceKind: 'team_welcome',
+    sourceId: projectId,
+    revision: 1,
+    mode: 'notice',
+    visibility: 'project',
+    body: `欢迎来到「${project.name}」项目工作群。在这里直接告诉我目标、预算或范围，我会沿用原计划预览与确认流程推进；也可以点进任务卡讨论具体任务。`,
+    replyToId: null,
+    mentionIds: [],
+    taskId: null,
+    runId: null,
+    artifactRefs: [],
+    publishedToProjectAt: team.manager.createdAt,
+    createdAt: team.manager.createdAt
+  }
 }
 
 function rowToMember(row: SqlRow): TeamMemberView {
@@ -358,6 +464,7 @@ function insertTeamMessage(
     clientRequestId: string | null
     operationKind: string
     payloadHash: string | null
+    requestReply: boolean
     now: string
   }
 ): SqlRow {
@@ -370,8 +477,8 @@ function insertTeamMessage(
           id, project_id, seq, author_member_id, principal_id, origin_surface,
           source_kind, source_id, revision, mode, visibility, body, reply_to_id,
           mention_ids_json, task_id, run_id, artifact_refs_json, published_to_project_at,
-          client_request_id, operation_kind, payload_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          client_request_id, operation_kind, payload_hash, request_reply, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.id,
         input.projectId,
@@ -394,6 +501,7 @@ function insertTeamMessage(
         input.clientRequestId,
         input.operationKind,
         input.payloadHash,
+        input.requestReply ? 1 : 0,
         input.now,
         input.now
       )
@@ -420,16 +528,17 @@ function authorInfo(store: AdeStore, authorMemberId: string | null): { kind: Tea
 }
 
 function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
+  const sourceKind = String(row.source_kind)
   const author = authorInfo(store, row.author_member_id == null ? null : String(row.author_member_id))
-  return {
+  const base: TeamMessageView = {
     id: String(row.id),
     projectId: String(row.project_id),
     seq: Number(row.seq),
     authorMemberId: row.author_member_id == null ? null : String(row.author_member_id),
-    authorKind: String(row.source_kind) !== 'message' ? 'system' : author.kind,
-    authorName: String(row.source_kind) !== 'message' ? '系统' : author.name,
+    authorKind: sourceKind !== 'message' ? 'system' : author.kind,
+    authorName: sourceKind !== 'message' ? '系统' : author.name,
     originSurface: String(row.origin_surface) as TeamMessageView['originSurface'],
-    sourceKind: String(row.source_kind),
+    sourceKind,
     sourceId: row.source_id == null ? null : String(row.source_id),
     revision: Number(row.revision),
     mode: String(row.mode) as TeamMode,
@@ -443,17 +552,32 @@ function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
     publishedToProjectAt: row.published_to_project_at == null ? null : String(row.published_to_project_at),
     createdAt: String(row.created_at)
   }
+  if (sourceKind === 'message') {
+    if (base.sourceId) base.botMessageId = base.sourceId
+    return base
+  }
+  if (sourceKind !== 'bot_message' || !base.sourceId) return base
+  const botMessage = store.getBotMessage(base.sourceId)
+  if (!botMessage || botMessage.projectId !== base.projectId) {
+    return { ...base, body: null, botMessageId: base.sourceId }
+  }
+  const isUser = botMessage.role === 'user'
+  return {
+    ...base,
+    authorKind: isUser ? 'user' : 'manager',
+    authorName: author.name && author.name !== '未知成员' ? author.name : (isUser ? '用户' : '管家'),
+    body: botMessage.text,
+    botMessageId: botMessage.id,
+    botKind: botMessage.kind,
+    plan: botMessage.plan,
+    preFlight: botMessage.preFlight,
+    actions: botMessage.actions,
+    actedAt: botMessage.actedAt
+  }
 }
 
-function receiptFromRow(row: SqlRow, status: TeamReceipt['status'] = 'stored'): TeamReceipt {
-  const visibility = String(row.visibility)
-  return {
-    messageId: String(row.id),
-    seq: Number(row.seq),
-    status,
-    displaySurface: visibility === 'project' && row.published_to_project_at != null ? 'task_and_project' : 'task',
-    deliveryIds: []
-  }
+function receiptFromRow(store: AdeStore, row: SqlRow): TeamReceipt {
+  return teamReceiptForRow(store, row)
 }
 
 export function getTeamMessageById(store: AdeStore, projectId: string, messageId: string): TeamMessageView | null {
@@ -483,17 +607,6 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
     }
   }
   const principalId = input.principalId ?? authorMemberId ?? 'user'
-
-  // 没有完整 E4 投递能力时，请求 Agent 回复只返回阻止原因，不假装已投递或已读。
-  if (send.requestReply === true || send.mode === 'ask') {
-    return {
-      messageId: '',
-      seq: 0,
-      status: 'blocked',
-      deliveryIds: [],
-      reasonCode: 'E4_NOT_AVAILABLE'
-    }
-  }
 
   const payloadHash = normalizedPayloadHash(send)
   const restrictedTask = isRestrictedTask(store, send.taskId)
@@ -543,7 +656,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
   }
   const publishedAt = visibility === 'project' ? nowIso() : null
 
-  return withTransaction(store, () => {
+  const receipt = withTransaction(store, () => {
     const existing = store.db.prepare(`
       SELECT * FROM team_messages
        WHERE project_id = ? AND operation_kind = ? AND principal_id = ? AND client_request_id = ?
@@ -552,11 +665,12 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       if (String(existing.payload_hash ?? '') !== payloadHash) {
         fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
       }
-      return receiptFromRow(existing)
+      return receiptFromRow(store, existing)
     }
     const now = nowIso()
     const id = newId('tmsg')
-    const inserted = insertTeamMessage(store, {
+    const mode = send.mode ?? 'discuss'
+    insertTeamMessage(store, {
       id,
       projectId: send.projectId,
       authorMemberId,
@@ -565,7 +679,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       sourceKind: 'message',
       sourceId: null,
       revision: 1,
-      mode: send.mode ?? 'discuss',
+      mode,
       visibility,
       body: send.text,
       replyToId: send.replyToId ?? null,
@@ -577,6 +691,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       clientRequestId: send.clientRequestId,
       operationKind: send.operationKind,
       payloadHash,
+      requestReply: send.requestReply === true,
       now
     })
     appendTeamChange(store, {
@@ -586,8 +701,28 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       op: 'upsert',
       taskId: effectiveTaskId
     })
-    return receiptFromRow(inserted)
+    let authorKind = 'system'
+    if (authorMemberId !== null) {
+      const authorRow = store.db.prepare('SELECT kind FROM team_members WHERE id = ?').get(authorMemberId) as { kind?: string } | undefined
+      authorKind = authorRow?.kind ? String(authorRow.kind) : 'system'
+    }
+    createTeamDeliveriesForMessage(store, {
+      messageId: id,
+      projectId: send.projectId,
+      mentionIds: send.mentionIds ?? [],
+      mode,
+      requestReply: send.requestReply === true,
+      authorMemberId,
+      authorKind,
+      taskId: effectiveTaskId,
+      runId: send.runId ?? null,
+      replyToId: send.replyToId ?? null,
+      revision: 1
+    })
+    return receiptFromRow(store, store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(id) as SqlRow)
   })
+  emitTeamChangedHint(store, send.projectId, 'team:message')
+  return receipt
 }
 
 function decodeCursor(cursor: string | null | undefined): number {
@@ -638,6 +773,7 @@ export function listProjectMessages(
   const rows = store.db.prepare(`
     SELECT * FROM team_messages
      WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq > ?
+       AND (task_id IS NULL OR task_id NOT IN (SELECT task_id FROM work_order_task_links))
      ORDER BY seq ASC
      LIMIT ?
   `).all(projectId, after, limit + 1) as SqlRow[]
@@ -692,7 +828,7 @@ export function publishTeamMessageReference(store: AdeStore, input: {
     if (String(row.task_id ?? '') !== taskId) fail('TEAM_TASK_INVALID', '消息不属于指定任务')
     if (String(row.source_kind) !== 'message') fail('TEAM_PUBLISH_INVALID', '系统事件不能作为评论重新公开')
     if (row.published_to_project_at != null && String(row.visibility) === 'project') {
-      return receiptFromRow(row)
+      return receiptFromRow(store, row)
     }
     if (isRestrictedTask(store, taskId)) {
       return {
@@ -722,8 +858,95 @@ export function publishTeamMessageReference(store: AdeStore, input: {
        WHERE id = ? AND project_id = ?
     `).run(now, revision, now, messageId, projectId)
     appendTeamChange(store, { projectId, messageId, revision, op: 'upsert', taskId })
-    return receiptFromRow(store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(messageId) as SqlRow)
+    return receiptFromRow(store, store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(messageId) as SqlRow)
   })
+}
+
+/**
+ * E4 afterChangeSeq 增量补齐：同一 messageId 只取本窗口最后一次变更（同批折叠旧版），
+ * remove 或当前已不可见只返回原 messageId 的无正文失效项，不产生幽灵卡也不泄露撤回正文。
+ * 纯只读：不推进任何 team_contexts 消费游标。
+ */
+export function listTeamIncrementalMessages(
+  store: AdeStore,
+  input: {
+    projectId: string
+    afterChangeSeq?: number
+    limit?: number
+    viewerMemberId?: string
+    grantedTaskIds?: readonly string[]
+    grantedRestrictedTaskIds?: readonly string[]
+  }
+): TeamIncrementalPage {
+  requireProject(store, input.projectId)
+  const after = Number.isFinite(input.afterChangeSeq) ? Math.max(0, Math.floor(input.afterChangeSeq!)) : 0
+  const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 100)))
+  const scanLimit = limit * 4
+  const rows = store.db.prepare(`
+    SELECT * FROM team_changes
+     WHERE project_id = ? AND change_seq > ?
+     ORDER BY change_seq ASC
+     LIMIT ?
+  `).all(input.projectId, after, scanLimit + 1) as SqlRow[]
+
+  const hasMore = rows.length > scanLimit
+  const scanned = rows.slice(0, scanLimit)
+  const latestByMessage = new Map<string, SqlRow>()
+  for (const row of scanned) {
+    const messageId = String(row.message_id)
+    latestByMessage.set(messageId, row)
+  }
+  const grouped = [...latestByMessage.values()].sort((a, b) => Number(a.change_seq) - Number(b.change_seq))
+  const items: TeamIncrementalItem[] = []
+  const removedMessageIds: string[] = []
+  const viewerGranted = input.grantedTaskIds
+    ? [...input.grantedTaskIds]
+    : input.viewerMemberId
+      ? store.db.prepare('SELECT task_id FROM team_contexts WHERE project_id = ? AND member_id = ? AND task_id IS NOT NULL')
+          .all(input.projectId, input.viewerMemberId).map((r) => String((r as { task_id: string }).task_id))
+      : []
+
+  for (const change of grouped) {
+    const messageId = String(change.message_id)
+    const changeSeq = Number(change.change_seq)
+    const op = String(change.op) === 'remove' ? 'remove' : 'upsert'
+    if (op === 'remove') {
+      items.push({ messageId, changeSeq, revision: Number(change.revision), op: 'remove', message: null })
+      removedMessageIds.push(messageId)
+      continue
+    }
+    const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(messageId, input.projectId) as SqlRow | undefined
+    if (!row || Number(row.revision) < Number(change.revision)) {
+      items.push({ messageId, changeSeq, revision: Number(change.revision), op: 'remove', message: null })
+      removedMessageIds.push(messageId)
+      continue
+    }
+    if (input.viewerMemberId) {
+      const grantedRestricted = input.grantedRestrictedTaskIds ?? []
+      if (!canMemberSeeMessageRow(store, row, input.viewerMemberId, viewerGranted, grantedRestricted)) {
+        items.push({ messageId, changeSeq, revision: Number(change.revision), op: 'remove', message: null })
+        removedMessageIds.push(messageId)
+        continue
+      }
+    } else if (String(row.visibility) !== 'project' || row.published_to_project_at == null || isRestrictedTask(store, row.task_id == null ? null : String(row.task_id))) {
+      continue
+    }
+    items.push({
+      messageId,
+      changeSeq,
+      revision: Number(row.revision),
+      op: 'upsert',
+      message: rowToMessageView(store, row)
+    })
+  }
+  const lastChangeSeq = grouped.length > 0 ? Number(grouped[grouped.length - 1]!.change_seq) : after
+  return {
+    items,
+    removedMessageIds: [...new Set(removedMessageIds)],
+    nextAfterChangeSeq: hasMore ? (items.length > 0 ? Math.max(...items.map((i) => i.changeSeq)) : after) : lastChangeSeq,
+    hasMore
+  }
 }
 
 export function recordTeamSystemEvent(store: AdeStore, input: {
@@ -779,6 +1002,7 @@ export function recordTeamSystemEvent(store: AdeStore, input: {
       clientRequestId: null,
       operationKind: 'system',
       payloadHash: null,
+      requestReply: false,
       now
     })
     appendTeamChange(store, { projectId, messageId: id, revision, op: 'upsert', taskId })
@@ -800,4 +1024,279 @@ export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: 
      WHERE project_id = ? AND task_id = ?
      ORDER BY created_at ASC, seq ASC
   `).all(projectId, taskId) as SqlRow[]
+}
+
+/**
+ * Bot 消息投影到项目群：只在 team_messages 建 sourceKind='bot_message' + sourceId + revision 关联行，
+ * body 保持 NULL，正文、计划卡、actions、actedAt 读取时从 bot_messages 原行实时投影，不复制第二份业务正文。
+ */
+export function projectBotMessagesToTeam(
+  store: AdeStore,
+  projectId: string,
+  botMessages: readonly BotMessage[]
+): TeamMessageView[] {
+  requireProject(store, projectId)
+  const team = ensureDefaultTeam(store, projectId)
+  return withTransaction(store, () => {
+    const linkedIds: string[] = []
+    for (const botMessage of botMessages) {
+      if (botMessage.projectId !== projectId || botMessage.kind === 'summary') continue
+      const existing = store.db.prepare(`
+        SELECT id FROM team_messages
+         WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? AND revision = 1
+      `).get(projectId, botMessage.id) as { id?: string } | undefined
+      if (existing?.id) {
+        linkedIds.push(String(existing.id))
+        continue
+      }
+      const authorMemberId = botMessage.role === 'user' ? team.user.id : team.manager.id
+      const now = nowIso()
+      const id = newId('tmsg')
+      try {
+        insertTeamMessage(store, {
+          id,
+          projectId,
+          authorMemberId,
+          principalId: 'host',
+          originSurface: 'project',
+          sourceKind: 'bot_message',
+          sourceId: botMessage.id,
+          revision: 1,
+          mode: botMessage.role === 'user' ? 'discuss' : 'notice',
+          visibility: 'project',
+          body: null,
+          replyToId: null,
+          mentionIds: [],
+          taskId: null,
+          runId: null,
+          artifactRefs: [],
+          publishedToProjectAt: botMessage.createdAt || now,
+          clientRequestId: null,
+          operationKind: 'message',
+          payloadHash: null,
+          requestReply: false,
+          now
+        })
+        appendTeamChange(store, { projectId, messageId: id, revision: 1, op: 'upsert', taskId: null })
+        linkedIds.push(id)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const winner = message.includes('UNIQUE')
+          ? store.db.prepare(`
+              SELECT id FROM team_messages
+               WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? AND revision = 1
+            `).get(projectId, botMessage.id) as { id?: string } | undefined
+          : undefined
+        if (!winner?.id) throw error
+        linkedIds.push(String(winner.id))
+      }
+    }
+    return linkedIds
+      .map((id) => store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(id) as SqlRow)
+      .map((row) => rowToMessageView(store, row))
+  })
+}
+
+/** 原 Bot 卡片按钮状态变化后，递增群投影 revision 并发变更提示，让 UI 刷新按钮而不重跑规划。 */
+export function touchBotMessageTeamProjection(store: AdeStore, botMessageId: string): void {
+  const affected = new Set<string>()
+  withTransaction(store, () => {
+    const rows = store.db.prepare(`
+      SELECT * FROM team_messages
+       WHERE source_kind = 'bot_message' AND source_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+    `).all(botMessageId) as SqlRow[]
+    for (const row of rows) {
+      affected.add(String(row.project_id))
+      const revision = Number(row.revision) + 1
+      const now = nowIso()
+      store.db.prepare('UPDATE team_messages SET revision = ?, updated_at = ? WHERE id = ?')
+        .run(revision, now, String(row.id))
+      appendTeamChange(store, {
+        projectId: String(row.project_id),
+        messageId: String(row.id),
+        revision,
+        op: 'upsert',
+        taskId: row.task_id == null ? null : String(row.task_id)
+      })
+    }
+  })
+  for (const pid of affected) emitTeamChangedHint(store, pid, 'team:bot_card_updated')
+}
+
+export interface TeamBotSendPort {
+  send(
+    projectId: string,
+    text: string,
+    options?: { teamOrigin?: boolean }
+  ): Promise<BotMessage[]>
+}
+
+const inFlightGroupSends = new Map<string, { hash: string; promise: Promise<TeamReceipt> }>()
+
+/**
+ * E1 TEAM_SEND 薄路由封装（不改写 sendTeamMessage 语义）：
+ * - 任务内评论/回复、显式 requestReply / ask、非默认用户作者：原样走 sendTeamMessage，零管家调用；
+ * - 群里用户普通发言：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.send 适配器路由给管家一次；
+ *   重复/并发/重启后同 clientRequestId 直接返回原回执不重复调用 bot.send，同 ID 不同 payload 抛 REQUEST_CONFLICT；
+ *   落库后与 bot.send 产生的 Bot 输入/回复用 sourceKind/sourceId/revision 稳定关联，不二次转发 BOT_SEND。
+ */
+export async function routeTeamSend(
+  store: AdeStore,
+  bot: TeamBotSendPort,
+  rawSend: unknown,
+  options: {
+    authorMemberId?: string | null
+    principalId?: string
+    beforeBotSend?: (messageId: string, send: ReturnType<typeof validateTeamSend>) => { intercepted: boolean; reasonCode?: string; guidance?: string } | null
+  } = {}
+): Promise<TeamReceipt> {
+  const send = validateTeamSend(store, rawSend)
+  const team = ensureDefaultTeam(store, send.projectId)
+  const authorMemberId = options.authorMemberId === undefined ? team.user.id : options.authorMemberId
+  const principalId = options.principalId ?? authorMemberId ?? team.user.id
+
+  let inheritedTaskId = send.taskId ?? null
+  if (send.replyToId) {
+    const parent = store.db.prepare('SELECT task_id FROM team_messages WHERE id = ?')
+      .get(send.replyToId) as { task_id?: string | null } | undefined
+    const parentTaskId = parent?.task_id ? String(parent.task_id) : null
+    if (parentTaskId && send.taskId && parentTaskId !== send.taskId) {
+      fail('TEAM_REPLY_INVALID', '回复不能跨任务扩大可见范围')
+    }
+    if (!inheritedTaskId) inheritedTaskId = parentTaskId
+  }
+  const mentionsOnlyManagerOrNone = (send.mentionIds ?? []).every((id) => id === team.manager.id)
+  const isGroupUserUtterance = !inheritedTaskId
+    && send.mode !== 'ask'
+    && send.mode !== 'notice'
+    && send.requestReply !== true
+    && mentionsOnlyManagerOrNone
+    && (authorMemberId === null || authorMemberId === team.user.id)
+
+  if (!isGroupUserUtterance) {
+    return sendTeamMessage(store, {
+      send,
+      ...(options.authorMemberId !== undefined ? { authorMemberId: options.authorMemberId } : {}),
+      ...(options.principalId !== undefined ? { principalId: options.principalId } : {})
+    })
+  }
+  if (authorMemberId !== null) {
+    const author = store.db.prepare('SELECT project_id, status FROM team_members WHERE id = ?')
+      .get(authorMemberId) as SqlRow | undefined
+    if (!author || String(author.project_id) !== send.projectId || String(author.status) !== 'active') {
+      fail('TEAM_AUTHOR_INVALID', '作者成员不存在、已停用或不属于当前项目')
+    }
+  }
+
+  const payloadHash = normalizedPayloadHash(send)
+  const flightKey = JSON.stringify([send.projectId, principalId, send.clientRequestId])
+  const inFlight = inFlightGroupSends.get(flightKey)
+  if (inFlight) {
+    if (inFlight.hash !== payloadHash) {
+      fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
+    }
+    return inFlight.promise
+  }
+
+  const lookup = withTransaction(store, () => {
+    const findExisting = (): SqlRow | undefined => store.db.prepare(`
+      SELECT * FROM team_messages
+       WHERE project_id = ? AND operation_kind = ? AND principal_id = ? AND client_request_id = ?
+    `).get(send.projectId, send.operationKind, principalId, send.clientRequestId) as SqlRow | undefined
+    const existing = findExisting()
+    if (existing) {
+      if (String(existing.payload_hash ?? '') !== payloadHash) {
+        fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
+      }
+      return { row: existing, reserved: false }
+    }
+    const now = nowIso()
+    const id = newId('tmsg')
+    try {
+      const inserted = insertTeamMessage(store, {
+        id,
+        projectId: send.projectId,
+        authorMemberId,
+        principalId,
+        originSurface: 'project',
+        sourceKind: 'message',
+        sourceId: null,
+        revision: 1,
+        mode: send.mode ?? 'discuss',
+        visibility: 'project',
+        body: send.text,
+        replyToId: send.replyToId ?? null,
+        mentionIds: send.mentionIds ?? [],
+        taskId: null,
+        runId: send.runId ?? null,
+        artifactRefs: send.artifactRefs ?? [],
+        publishedToProjectAt: now,
+        clientRequestId: send.clientRequestId,
+        operationKind: send.operationKind,
+        payloadHash,
+        requestReply: send.requestReply === true,
+        now
+      })
+      appendTeamChange(store, { projectId: send.projectId, messageId: id, revision: 1, op: 'upsert', taskId: null })
+      return { row: inserted, reserved: true }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const winner = message.includes('UNIQUE') ? findExisting() : undefined
+      if (!winner) throw error
+      if (String(winner.payload_hash ?? '') !== payloadHash) {
+        fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
+      }
+      return { row: winner, reserved: false }
+    }
+  })
+
+  if (!lookup.reserved) return receiptFromRow(store, lookup.row)
+
+  const placeholderId = String(lookup.row.id)
+  const execution = (async (): Promise<TeamReceipt> => {
+    try {
+      if (options.beforeBotSend) {
+        const intercepted = options.beforeBotSend(placeholderId, send)
+        if (intercepted?.intercepted) {
+          if (intercepted.guidance) {
+            try {
+              recordTeamSystemEvent(store, {
+                projectId: send.projectId,
+                sourceKind: 'team_decision_guidance',
+                sourceId: placeholderId,
+                revision: 1,
+                body: intercepted.guidance
+              })
+            } catch {
+              // 提示写入失败不影响消息落库回执
+            }
+          }
+          const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(placeholderId) as SqlRow
+          return { ...receiptFromRow(store, row), ...(intercepted.reasonCode ? { reasonCode: intercepted.reasonCode } : {}) }
+        }
+      }
+      const botMessages = await Promise.resolve().then(() =>
+        bot.send(send.projectId, send.text, { teamOrigin: true })
+      )
+      const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null
+      const replyBots = botMessages.filter((m) => m.role === 'bot' && m.projectId === send.projectId)
+      const linkedRow = withTransaction(store, () => {
+        if (userBot) {
+          store.db.prepare(`
+            UPDATE team_messages
+               SET source_id = ?, updated_at = ?
+             WHERE id = ? AND project_id = ? AND source_kind = 'message' AND (source_id IS NULL OR source_id = ?)
+          `).run(userBot.id, nowIso(), placeholderId, send.projectId, userBot.id)
+        }
+        return store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(placeholderId) as SqlRow
+      })
+      projectBotMessagesToTeam(store, send.projectId, replyBots)
+      emitTeamChangedHint(store, send.projectId, 'team:bot_reply')
+      return receiptFromRow(store, linkedRow)
+    } finally {
+      inFlightGroupSends.delete(flightKey)
+    }
+  })()
+  inFlightGroupSends.set(flightKey, { hash: payloadHash, promise: execution })
+  return execution
 }

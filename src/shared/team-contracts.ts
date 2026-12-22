@@ -1,3 +1,4 @@
+import type { BotAction, BotMessageKind, BotPreFlightIssue, PlanPreview } from './contracts'
 import type { WorkerMessageArtifactRef } from './worker-collaboration-contracts'
 
 /** D5-E V1.2 §4.1 唯一共享消息契约；D5-D 只映射，不另建评论表或第二套正文。 */
@@ -83,12 +84,23 @@ export interface TeamMessageView {
   artifactRefs: WorkerMessageArtifactRef[]
   publishedToProjectAt: string | null
   createdAt: string
+  /** 关联的原 bot_messages.id；bot_message 投影的正文、计划卡与按钮状态均只读投影原行 */
+  botMessageId?: string | null
+  botKind?: BotMessageKind | null
+  plan?: PlanPreview | null
+  preFlight?: BotPreFlightIssue[]
+  actions?: BotAction[]
+  actedAt?: string | null
 }
 
 export interface TeamPage {
   items: TeamMessageView[]
   nextCursor?: string
   hasMore: boolean
+}
+
+export interface TeamGroupPage extends TeamPage {
+  welcome: TeamMessageView
 }
 
 export interface TeamChangeView {
@@ -99,6 +111,72 @@ export interface TeamChangeView {
   op: 'upsert' | 'remove'
   taskId: string | null
   createdAt: string
+}
+
+export const TEAM_DELIVERY_STATES = [
+  'queued',
+  'processing',
+  'deferred',
+  'processed',
+  'blocked',
+  'cancelled',
+  'uncertain'
+] as const
+
+export type TeamDeliveryState = (typeof TEAM_DELIVERY_STATES)[number]
+
+/** 成员自动互答的默认最大往返轮数（超过后转管家待处理，不递归唤醒）。 */
+export const TEAM_AUTO_ROUND_TRIP_LIMIT = 2
+
+export interface TeamDeliveryView {
+  id: string
+  projectId: string
+  messageId: string
+  recipientMemberId: string
+  contextKey: string
+  state: TeamDeliveryState
+  reasonCode: string | null
+  attempt: number
+  leaseUntil: string | null
+  dispatchIntent: string | null
+  dispatchedAt: string | null
+  receiptReceivedAt: string | null
+  turnRef: string | null
+  adeSessionId: string | null
+  nativeSessionId: string | null
+  replyMessageId: string | null
+  rootMessageId: string
+  autoRound: number
+  messageRevision: number
+  lastError: string | null
+  processedAt: string | null
+  reconciledAt: string | null
+  reconcileCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+/** 宿主 → UI 的 TEAM_CHANGED 提示：只含 projectId 与最新变更提示，不含正文也不推进消费游标。 */
+export interface TeamChangedHint {
+  projectId: string
+  changeSeq: number
+  hint: string
+  at: string
+}
+
+export interface TeamIncrementalItem {
+  messageId: string
+  changeSeq: number
+  revision: number
+  op: 'upsert' | 'remove'
+  message: TeamMessageView | null
+}
+
+export interface TeamIncrementalPage {
+  items: TeamIncrementalItem[]
+  removedMessageIds: string[]
+  nextAfterChangeSeq: number
+  hasMore: boolean
 }
 
 export interface TeamPublishReferenceInput {
@@ -131,4 +209,152 @@ export interface TaskTimelinePageView {
   items: TaskTimelineItemView[]
   nextCursor?: string
   hasMore: boolean
+}
+
+export type TeamDecisionKind = 'plan_confirmation' | 'plan_patch' | 'action_receipt' | 'business_event' | 'suggestion'
+export type TeamDecisionStatus = 'proposed' | 'effective' | 'superseded'
+
+export interface TeamDecisionSource {
+  kind: 'plan_confirmation' | 'plan_patch' | 'action_receipt' | 'business_event' | 'message'
+  refId: string
+  messageId?: string | null
+  previewToken?: string | null
+  actionId?: string | null
+  cardBotMessageId?: string | null
+  revision?: number | null
+}
+
+export interface TeamDecisionScope {
+  taskIds: string[]
+  selectedKeys?: string[] | null
+  sprintId?: string | null
+  objectiveId?: string | null
+  estimatedCostUsd?: number | null
+  summary?: string | null
+}
+
+export interface TeamDecisionManualEntry {
+  label: string
+  taskId: string | null
+}
+
+export interface TeamDecisionRecord {
+  id: string
+  projectId: string
+  kind: TeamDecisionKind
+  status: TeamDecisionStatus
+  title: string
+  content: string
+  source: TeamDecisionSource
+  sourceMessageId: string | null
+  confirmedBy: string | null
+  confirmerMemberId: string | null
+  scope: TeamDecisionScope
+  planId: string | null
+  previewVersion: number | null
+  previousVersion?: number | null
+  effectiveVersion: number | null
+  currentPlanVersion?: number | null
+  supersededByDecisionId?: string | null
+  dedupeKey: string | null
+  originSurface?: string | null
+  businessEventType?: string | null
+  manualEntry?: TeamDecisionManualEntry | null
+  result?: Record<string, unknown> | null
+  createdAt: string
+}
+
+export type TeamGroupFeedFilter = 'all' | 'important' | 'relevant'
+export type TeamFeedItemCategory =
+  | 'decision'
+  | 'progress'
+  | 'exception'
+  | 'approval_pending'
+  | 'delivery'
+  | 'handoff'
+  | 'discussion'
+
+export interface TeamProgressWriteback {
+  projectId: string
+  workflowRunId: string
+  revision: number
+  updateVersion: number
+  progressText: string
+  doneCount: number
+  totalCount: number
+  isException?: boolean
+  manualEntry?: TeamDecisionManualEntry | null
+  mentionMemberIds?: string[]
+  ownerMemberIds?: string[]
+  dependencyMemberIds?: string[]
+  sourceMessageId?: string | null
+  occurredAt: string
+}
+
+export interface TeamProgressCardView {
+  batchKey: string
+  projectId: string
+  workflowRunId: string
+  revision: number
+  updateVersion: number
+  progressText: string
+  doneCount: number
+  totalCount: number
+  hasException: boolean
+  manualEntry: TeamDecisionManualEntry | null
+  mentionMemberIds: string[]
+  ownerMemberIds: string[]
+  dependencyMemberIds: string[]
+  writebackCount: number
+  latestAt: string
+  sourceMessageId: string | null
+}
+
+export interface TeamFeedItemView {
+  key: string
+  category: TeamFeedItemCategory
+  timestamp: string
+  body: string
+  messageId: string | null
+  decisionId: string | null
+  taskId: string | null
+  mentionMemberIds: string[]
+  ownerMemberIds: string[]
+  dependencyMemberIds: string[]
+  manualEntry: TeamDecisionManualEntry | null
+  progress?: TeamProgressCardView
+}
+
+export interface TeamFeedViewerContext {
+  memberId: string | null
+  ownedTaskIds?: readonly string[]
+  dependencyTaskIds?: readonly string[]
+}
+
+export interface TeamQualityCheckVerification {
+  checkId: string
+  status: 'verified' | 'failed' | 'unverified'
+  reason: string | null
+}
+
+export interface TeamQualityReviewerVerification {
+  reviewTaskId: string
+  reviewerTitle: string
+  required: boolean
+  independent: boolean
+  candidateRef: string | null
+  currentCandidateRef: string | null
+  reportArtifactId: string | null
+  verdict: string | null
+  verified: boolean
+  checks: TeamQualityCheckVerification[]
+  blockers: string[]
+}
+
+export interface TeamQualityEvidenceView {
+  targetTaskId: string
+  currentCandidateRef: string | null
+  verified: boolean
+  reviewers: TeamQualityReviewerVerification[]
+  unverifiedCheckIds: string[]
 }

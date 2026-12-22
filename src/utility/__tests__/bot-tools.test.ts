@@ -320,6 +320,10 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_goal_propose',
       'ade_project_read',
       'ade_status_report',
+      'ade_team_list_members',
+      'ade_team_read_messages',
+      'ade_team_send_message',
+      'ade_work_get_progress',
       'ade_work_order_read',
       'ade_workspace_read'
     ])
@@ -394,7 +398,15 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
     const sessionId = await openBotSession(fx)
     await fx.service.send(sessionId, '调用管家工具')
 
-    expect(list).toEqual(['ade_artifact_read', 'ade_work_order_read', 'ade_workspace_read'])
+    expect(list).toEqual([
+      'ade_artifact_read',
+      'ade_team_list_members',
+      'ade_team_read_messages',
+      'ade_team_send_message',
+      'ade_work_get_progress',
+      'ade_work_order_read',
+      'ade_workspace_read'
+    ])
     expect(call!.isError).toBe(true)
     expect(call!.payload.error).toBe('authorization_denied')
     expect(call!.payload.reason).toContain('没有登记')

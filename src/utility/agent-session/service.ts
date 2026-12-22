@@ -91,11 +91,39 @@ import {
 } from '../guardrails/execution-authorization-context'
 import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from './session-capabilities'
 import {
+  freshSessionAdapterVerification,
   sessionAdapterConfigDigest,
   type SessionAdapterFingerprint,
   type SessionAdapterProbe,
   type SessionAdapterProbeStep
 } from './session-adapter-verification'
+import {
+  ensureTeamContext,
+  findTeamContextBySession,
+  getAgentSessionMemberBinding,
+  getTeamContext,
+  isTeamWorkMemoryEnabled,
+  listSessionMemberBindings,
+  normalizeTeamContextKey,
+  recordTeamContinuity,
+  setAgentSessionMemberBinding
+} from '../db/team-contexts'
+import {
+  buildMemberWorkSummaryFromFacts,
+  buildTeamContext,
+  resolveTeamWorkTarget
+} from '../db/team-work-context'
+import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
+import type {
+  MemberRunInquiryInput,
+  OpenMemberContextSessionInput,
+  TeamContextBundle,
+  TeamContextEvidenceRef,
+  TeamContinuityMode,
+  TeamContinuityRecord,
+  TeamWorkCandidate
+} from '../../shared/team-context-contracts'
+import type { RuntimeProviderId } from '../../shared/runtime-descriptors'
 import { DEFAULT_SESSION_IDLE_TIMEOUT_MS, DshSessionManager } from './session-manager'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
 
@@ -169,6 +197,40 @@ export interface AgentSendOptions {
   runId?: string
   /** 宿主侧取消信号：排队中或运行中的本回合收到 abort 后不再 dispatch / 取消当前回合 */
   signal?: AbortSignal
+}
+
+export interface MemberContextSessionResult {
+  session: AgentSession | null
+  continuity: TeamContinuityRecord
+  summaryRef: string | null
+  summaryText: string | null
+}
+
+export interface MemberRunInquiryResult {
+  status: 'evidence_only' | 'needs_selection' | 'blocked' | 'not_found' | 'continued'
+  answer: string | null
+  candidates: TeamWorkCandidate[]
+  session: AgentSession | null
+  continuity: TeamContinuityRecord
+  evidenceRefs: TeamContextEvidenceRef[]
+  runsCreated: number
+}
+
+interface SessionStartInfo {
+  createdNew: boolean
+  previousNativeId: string | null
+  startedNativeId: string
+  noticeRecorded: boolean
+}
+
+function errorSessionNativeStartFailed(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { sessionNativeStartFailed?: boolean }).sessionNativeStartFailed === true)
+}
+
+function markSessionNativeStartFailed(error: unknown): void {
+  if (error && typeof error === 'object') {
+    (error as { sessionNativeStartFailed?: boolean }).sessionNativeStartFailed = true
+  }
 }
 
 const PERMISSION_TIMEOUT_MS = 5 * 60_000
@@ -360,6 +422,8 @@ export class AgentSessionService {
   private readonly turnsById = new Map<string, TurnRecord>()
   /** runId → 同一 Run 的 openForRun 串行链，防止并发创建重复根会话 */
   private readonly runOpenChains = new Map<string, Promise<AgentSession>>()
+  /** sessionId → 最近一次 ensureSession 的真实启动结果，用于区分 live / resumed / rebuilt */
+  private readonly sessionStartInfo = new Map<string, SessionStartInfo>()
   /** sessionId → 停止未确认的会话：保留历史但禁止继续派工或转交资源 */
   private readonly stopBlockedSessions = new Set<string>()
   /** runId → 最近一次 Stop Run 诊断结果（持久状态仍由 Run/Checkpoint/Task 表达） */
@@ -612,20 +676,53 @@ export class AgentSessionService {
       )
     }
     const surface = input.surface ?? 'panel'
-    // 复用判定要带上 surface：同一个项目、角色、运行时，bot 和 panel 是两个原生会话，
-    // 否则 Bot 的 JSON 回合和面板的自由对话会混进同一个会话（设计 §4.6）
-    let existing = this.store
-      .listAgentSessions(input.projectId)
-      .find(
-        (session) =>
-          session.agentRole === input.agentRole &&
-          session.runtimeId === runtimeId &&
-          session.surface === surface &&
-          session.purpose === 'interactive' &&
-          session.status === 'active'
-      )
-    // 新建：同引擎已经在线的会话先结束（它仍留在列表里，之后可以续接），否则下面会直接复用它。
-    // 那个会话还在回合中时拒绝新建：明说要新会话，就不能悄悄把话送进另一段对话。
+    const memberId = input.memberId?.trim() || undefined
+    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
+    if (memberId) {
+      this.assertMemberActiveInProject(input.projectId, memberId)
+    }
+    const bindings = listSessionMemberBindings(this.store, input.projectId)
+    const listActiveMatches = (): AgentSession[] =>
+      this.store
+        .listAgentSessions(input.projectId)
+        .filter((session) => {
+          const binding = bindings.get(session.id)
+          const baseMatch =
+            session.agentRole === input.agentRole &&
+            session.runtimeId === runtimeId &&
+            session.surface === surface &&
+            session.purpose === 'interactive' &&
+            session.status === 'active'
+          if (!baseMatch) return false
+          return memberId
+            ? binding?.memberId === memberId && binding?.contextKey === contextKey
+            : binding?.memberId == null
+        })
+
+    let existing: AgentSession | undefined
+    if (memberId && contextKey) {
+      const ctx = getTeamContext(this.store, input.projectId, memberId, contextKey)
+      const boundSession = ctx?.adeSessionId ? this.store.getAgentSession(ctx.adeSessionId) : null
+      if (
+        boundSession &&
+        boundSession.projectId === input.projectId &&
+        boundSession.agentRole === input.agentRole &&
+        boundSession.runtimeId === runtimeId &&
+        boundSession.surface === surface &&
+        boundSession.purpose === 'interactive' &&
+        (boundSession.status === 'active' || boundSession.status === 'closed') &&
+        bindings.get(boundSession.id)?.memberId === memberId &&
+        bindings.get(boundSession.id)?.contextKey === contextKey
+      ) {
+        existing = boundSession
+      } else {
+        existing = listActiveMatches()[0]
+      }
+    } else {
+      existing = listActiveMatches()[0]
+    }
+
+    // 新建：同成员同上下文（或旧面板）已有在线会话先结束，不影响其他成员或其他上下文。
     if (existing && input.fresh) {
       if (this.hasActiveUserTurn(existing.id)) {
         throw new Error(`${runtimeId} 的会话「${existing.id}」还在回合中：等它结束再新建，或换一个引擎`)
@@ -633,14 +730,12 @@ export class AgentSessionService {
       this.close(existing.id)
       existing = undefined
     }
-    // 绑定的模型或强度变了：常驻驱动在启动时就定下了这两项，继续复用会一直用旧值。
-    // 关掉旧会话、下面新开一个（回合的上下文每次都重建，不丢事实）；回合进行中不动它。
     if (existing && !this.hasActiveUserTurn(existing.id) && this.hasBindingChanged(existing, input)) {
       this.close(existing.id)
       existing = undefined
     }
 
-    const record =
+    let record =
       existing ??
       this.store.createAgentSession({
         projectId: input.projectId,
@@ -650,6 +745,19 @@ export class AgentSessionService {
         effort: input.effort ?? null,
         surface
       })
+
+    if (memberId && contextKey) {
+      setAgentSessionMemberBinding(this.store, record.id, memberId, contextKey)
+      ensureTeamContext(this.store, {
+        projectId: input.projectId,
+        memberId,
+        contextKey,
+        adeSessionId: record.id,
+        ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        ...(input.runId !== undefined ? { runId: input.runId } : {})
+      })
+      record = this.store.getAgentSession(record.id)!
+    }
 
     await this.ensureSession(
       record,
@@ -703,6 +811,34 @@ export class AgentSessionService {
     if (!this.store.getTask(run.taskId)) {
       throw new Error(`Task not found for agent run: ${run.taskId}`)
     }
+    const memberId = input.memberId?.trim() || undefined
+    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
+    if (memberId) {
+      this.assertMemberActiveInProject(run.projectId, memberId)
+    }
+    const assertSessionMemberMatch = (session: AgentSession): void => {
+      if (!memberId) return
+      const binding = getAgentSessionMemberBinding(this.store, session.id)
+      if (binding?.memberId && binding.memberId !== memberId) {
+        throw new Error(`会话 ${session.id} 属于另一个成员，不能跨成员复用`)
+      }
+      const boundContext = findTeamContextBySession(this.store, session.id)
+      if (boundContext && (boundContext.memberId !== memberId || boundContext.contextKey !== contextKey)) {
+        throw new Error(`会话 ${session.id} 已绑定到另一工作上下文，不能跨上下文复用`)
+      }
+    }
+    const syncMemberBinding = (session: AgentSession): void => {
+      if (!memberId || !contextKey) return
+      setAgentSessionMemberBinding(this.store, session.id, memberId, contextKey)
+      ensureTeamContext(this.store, {
+        projectId: run.projectId,
+        memberId,
+        contextKey,
+        taskId: run.taskId,
+        runId: run.id,
+        adeSessionId: session.id
+      })
+    }
 
     const existingLink = this.store.getAgentSessionRunLink(run.id)
     if (existingLink) {
@@ -738,6 +874,8 @@ export class AgentSessionService {
       }
       this.assertSessionNotStopBlocked(session.id)
       this.assertRunSessionOwner(session, run)
+      assertSessionMemberMatch(session)
+      syncMemberBinding(session)
       const modelOverride =
         input.modelOverride === undefined ? session.modelOverride : input.modelOverride
       const effort = input.effort === undefined ? session.effort : input.effort
@@ -771,6 +909,7 @@ export class AgentSessionService {
       }
       this.assertSessionNotStopBlocked(target.id)
       this.assertRunSessionOwner(target, run)
+      assertSessionMemberMatch(target)
       if (!snapshot.inputVersion || !snapshot.configurationFingerprint || !snapshot.workDir) {
         throw new Error(
           '复用已有 Run 会话必须提供完整的 inputVersion、configurationFingerprint 与 workDir 快照'
@@ -841,6 +980,8 @@ export class AgentSessionService {
       }
     }
 
+    syncMemberBinding(session)
+    session = this.store.getAgentSession(session.id) ?? session
     this.sessionsById.set(session.id, session)
     const modelOverride =
       input.modelOverride === undefined ? session.modelOverride : input.modelOverride
@@ -849,6 +990,18 @@ export class AgentSessionService {
     const fresh = this.store.getAgentSession(session.id)!
     this.sessionsById.set(fresh.id, fresh)
     return fresh
+  }
+
+  private assertMemberActiveInProject(projectId: string, memberId: string): void {
+    const row = this.store.db
+      .prepare('SELECT project_id, status FROM team_members WHERE id = ?')
+      .get(memberId) as { project_id?: string; status?: string } | undefined
+    if (!row || row.project_id !== projectId) {
+      throw new Error(`成员 ${memberId} 不存在或不属于项目 ${projectId}`)
+    }
+    if (row.status !== 'active') {
+      throw new Error(`成员 ${memberId} 已停用，不能新开或续接工作会话`)
+    }
   }
 
   /** task_run 会话只能属于同一 project / role / runtime 的 Run；交互式会话不能改归属 */
@@ -869,6 +1022,462 @@ export class AgentSessionService {
   getRunSession(runId: string): AgentSession | null {
     const link = this.store.getAgentSessionRunLink(runId)
     return link ? this.store.getAgentSession(link.sessionId) : null
+  }
+
+  private deriveStartContinuity(info: SessionStartInfo): { mode: TeamContinuityMode; reason: string } {
+    if (!info.createdNew) return { mode: 'live', reason: 'resident_thread_reused' }
+    if (info.previousNativeId && info.startedNativeId && info.startedNativeId === info.previousNativeId) {
+      return { mode: 'resumed', reason: 'native_resume_id_verified' }
+    }
+    if (info.previousNativeId && info.startedNativeId !== info.previousNativeId) {
+      return { mode: 'rebuilt', reason: 'driver_returned_new_native_id' }
+    }
+    return { mode: 'rebuilt', reason: 'initial_new_thread' }
+  }
+
+  private formatTeamBriefing(bundle: TeamContextBundle): string {
+    const lines: string[] = [
+      `项目「${bundle.constraints.project.name}」计划版本=${bundle.constraints.goal.planVersion}，预算授权=${bundle.constraints.budget.authorizationStatus}`
+    ]
+    if (bundle.myWork.task) {
+      lines.push(`任务「${bundle.myWork.task.title}」(${bundle.myWork.task.id}) 当前状态=${bundle.myWork.task.status}`)
+    }
+    for (const r of bundle.myWork.runs.slice(0, 5)) {
+      lines.push(`Run ${r.id} 状态=${r.status}${r.summary ? `，摘要=${r.summary}` : ''}${r.errorMessage ? `，错误=${r.errorMessage}` : ''}`)
+    }
+    if (bundle.myWork.lastCheckpoint?.nextAction) {
+      lines.push(`检查点下一步：${bundle.myWork.lastCheckpoint.nextAction}`)
+    }
+    if (bundle.myWork.artifacts.length > 0) {
+      lines.push(
+        `产物引用：${bundle.myWork.artifacts.slice(0, 10).map((a) => `${a.id} v${a.versionNo}`).join(', ')}`
+      )
+    }
+    return lines.join('\n')
+  }
+
+  /**
+   * D5-E E2 成员工作上下文会话入口（§5.1、§5.2）：
+   * - 按宿主验证的 memberId + contextKey 隔离 open/openForRun/缓存；
+   * - 权限、暂停、停止未核实、快照、占用、项目归属不符一律 blocked，绝不另开线程规避；
+   * - 续接只在驱动实际返回相同原生 ID 时标 resumed；返回新 ID 或原生启动失败标 rebuilt 并补来源摘要。
+   */
+  async openMemberContext(input: OpenMemberContextSessionInput): Promise<MemberContextSessionResult> {
+    const projectId = input.projectId
+    const memberId = input.memberId.trim()
+    const contextKey = normalizeTeamContextKey(input.contextKey)
+    const blocked = (
+      reason: string,
+      nextAction: string,
+      evidenceRefs: TeamContextEvidenceRef[] = []
+    ): MemberContextSessionResult => {
+      const ctx = getTeamContext(this.store, projectId, memberId, contextKey)
+      const continuity = recordTeamContinuity(this.store, {
+        projectId,
+        memberId,
+        contextKey,
+        continuityMode: 'blocked',
+        reason,
+        adeSessionId: ctx?.adeSessionId ?? null,
+        lastAppliedChangeSeq: ctx?.lastAppliedChangeSeq ?? 0,
+        evidenceRefs,
+        nextAction
+      })
+      return { session: null, continuity, summaryRef: null, summaryText: null }
+    }
+
+    const project = this.store.getProject(projectId)
+    if (!project) return blocked('PROJECT_NOT_FOUND', '确认项目存在后再打开成员会话')
+    try {
+      this.assertMemberActiveInProject(projectId, memberId)
+    } catch {
+      return blocked('MEMBER_INVALID_OR_INACTIVE', '确认成员属于该项目且处于 active 状态后再续接')
+    }
+    if (project.status === 'archived') return blocked('PROJECT_ARCHIVED', '项目已归档，仅可只读查询历史')
+    if (this.store.getBotState(projectId)?.paused) {
+      return blocked('PROJECT_PAUSED', '项目处于暂停状态：可查询事实或取消，恢复并重新核对授权后再打开会话')
+    }
+
+    const run = input.runId ? this.store.getAgentRun(input.runId) : null
+    if (input.runId && !run) return blocked('RUN_NOT_FOUND', '核对 Run ID', [{ kind: 'run', id: input.runId }])
+    if (run && run.projectId !== projectId) return blocked('RUN_PROJECT_MISMATCH', 'Run 不属于当前项目，拒绝跨项目路由')
+    if (run?.stopBlockedReason) return blocked('RUN_STOP_UNVERIFIED', '先对账并解除 Run 的停止未核实阻断，再续接', [{ kind: 'run', id: run.id }])
+    const task = input.taskId ? this.store.getTask(input.taskId) : (run ? this.store.getTask(run.taskId) : null)
+    if (input.taskId && !task) return blocked('TASK_NOT_FOUND', '核对任务 ID', [{ kind: 'task', id: input.taskId }])
+    if (task && task.projectId !== projectId) return blocked('TASK_PROJECT_MISMATCH', '任务不属于当前项目，拒绝跨项目路由')
+    if (run && input.taskId && run.taskId !== input.taskId) {
+      return blocked('RUN_TASK_MISMATCH', '指定 Run 与任务不匹配', [{ kind: 'run', id: run.id }])
+    }
+    if (task) {
+      const stopReason = getTaskUnresolvedStopBlockReason(this.store, task)
+      if (stopReason) return blocked('TASK_STOP_UNVERIFIED', `任务存在未核实停止：${stopReason.slice(0, 160)}`, [{ kind: 'task', id: task.id }])
+    }
+    if (run && run.status !== 'running' && run.status !== 'queued') {
+      return blocked(
+        'RUN_ENDED',
+        '已结束 Run 请使用 inquireMemberRun 做 evidence_only 查询；继续修改必须先获得合法新 Run 后传 newRunId',
+        [{ kind: 'run', id: run.id }]
+      )
+    }
+
+    const ctxBefore = getTeamContext(this.store, projectId, memberId, contextKey)
+    const boundBefore = ctxBefore?.adeSessionId ? this.store.getAgentSession(ctxBefore.adeSessionId) : null
+    if (input.workDir && input.workDir.trim()) {
+      const requestedDir = input.workDir.trim()
+      if (!isExistingDir(requestedDir)) return blocked('WORK_DIR_NOT_FOUND', `工作目录不存在：${requestedDir}`)
+      const projectDir = project.projectDir?.trim() ?? ''
+      if (projectDir && requestedDir !== projectDir && boundBefore?.workDir !== requestedDir) {
+        return blocked('WORK_DIR_MISMATCH', `工作目录 ${requestedDir} 与项目目录/上下文目录不一致，拒绝换目录串线程`)
+      }
+    }
+    if (input.inputVersion && run?.inputVersion && input.inputVersion !== run.inputVersion) {
+      return blocked('INPUT_VERSION_MISMATCH', '输入版本与目标 Run 不一致，拒绝续接旧线程')
+    }
+    if (boundBefore && getAgentSessionMemberBinding(this.store, boundBefore.id)?.memberId !== memberId && ctxBefore?.adeSessionId) {
+      return blocked('SESSION_MEMBER_MISMATCH', '上下文绑定会话的成员归属异常，拒绝复用')
+    }
+
+    const baseEvidence: TeamContextEvidenceRef[] = [
+      ...(task ? [{ kind: 'task', id: task.id } as TeamContextEvidenceRef] : []),
+      ...(run ? [{ kind: 'run', id: run.id } as TeamContextEvidenceRef] : [])
+    ]
+    const role = input.agentRole ?? task?.agentRole ?? 'coordinator'
+    const runtimeId: RuntimeProviderId = input.runtimeId ?? run?.runtimeId ?? 'cli_dsh'
+    const surface = input.surface ?? 'panel'
+
+    let session: AgentSession
+    let rebuildBeforeOverride: string | null = null
+    let rebuildFailureReason: string | null = null
+
+    const attemptEnsureRebuild = async (sessionId: string, modelOverride: string | null, effort: string | null): Promise<AgentSession> => {
+      const failedRecord = this.store.getAgentSession(sessionId)
+      rebuildBeforeOverride = failedRecord?.nativeSessionId ?? null
+      this.store.updateAgentSession(sessionId, { nativeSessionId: null, status: 'active' })
+      const resetRecord = this.store.getAgentSession(sessionId)!
+      await this.ensureSession(resetRecord, modelOverride, effort)
+      return this.store.getAgentSession(sessionId)!
+    }
+
+    if (run) {
+      try {
+        session = await this.openForRun({
+          runId: run.id,
+          memberId,
+          contextKey,
+          ...(input.modelOverride !== undefined ? { modelOverride: input.modelOverride } : {}),
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(input.inputVersion !== undefined ? { inputVersion: input.inputVersion } : {}),
+          ...(input.configurationFingerprint !== undefined ? { configurationFingerprint: input.configurationFingerprint } : {}),
+          ...(input.workDir !== undefined ? { workDir: input.workDir } : {})
+        })
+      } catch (error) {
+        const msg = errorText(error)
+        if (!errorSessionNativeStartFailed(error)) {
+          return blocked(`OPEN_FOR_RUN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理快照/占用/归属问题，不自动新开线程规避拒绝', baseEvidence)
+        }
+        const failedSession = this.store.getAgentSession(this.store.getAgentSessionRunLink(run.id)?.sessionId ?? ctxBefore?.adeSessionId ?? '')
+        const targetId = failedSession?.id ?? null
+        if (!targetId) return blocked(`NATIVE_START_FAILED_NO_SESSION: ${msg.slice(0, 240)}`, '检查 Runtime 与目录配置后再试', baseEvidence)
+        try {
+          session = await attemptEnsureRebuild(
+            targetId,
+            input.modelOverride === undefined ? failedSession?.modelOverride ?? null : input.modelOverride,
+            input.effort === undefined ? failedSession?.effort ?? null : input.effort
+          )
+          rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
+        } catch (retryError) {
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+        }
+      }
+    } else {
+      try {
+        session = await this.open({
+          projectId,
+          agentRole: role,
+          runtimeId,
+          surface,
+          memberId,
+          contextKey,
+          fresh: input.fresh ?? false,
+          ...(input.modelOverride !== undefined ? { modelOverride: input.modelOverride } : {}),
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(input.taskId !== undefined ? { taskId: input.taskId } : {})
+        })
+      } catch (error) {
+        const msg = errorText(error)
+        if (!errorSessionNativeStartFailed(error)) {
+          return blocked(`OPEN_REJECTED: ${msg.slice(0, 300)}`, '按拒绝原因处理，不以新会话规避拒绝', baseEvidence)
+        }
+        const failedId = getTeamContext(this.store, projectId, memberId, contextKey)?.adeSessionId
+        if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence)
+        try {
+          session = await attemptEnsureRebuild(failedId, input.modelOverride ?? null, input.effort ?? null)
+          rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
+        } catch (retryError) {
+          return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
+        }
+      }
+    }
+
+    const info = this.sessionStartInfo.get(session.id) ?? {
+      createdNew: true,
+      previousNativeId: null,
+      startedNativeId: session.nativeSessionId ?? '',
+      noticeRecorded: false
+    }
+    const derived = rebuildFailureReason
+      ? { mode: 'rebuilt' as const, reason: rebuildFailureReason }
+      : this.deriveStartContinuity(info)
+    const beforeNativeId = rebuildBeforeOverride ?? info.previousNativeId
+    const afterNativeId = info.startedNativeId || session.nativeSessionId || ''
+
+    let summaryRef: string | null = null
+    let summaryText: string | null = null
+    if (derived.mode === 'rebuilt') {
+      const built = buildMemberWorkSummaryFromFacts(this.store, { projectId, memberId, contextKey })
+      summaryRef = built.summaryRef
+      summaryText = this.formatTeamBriefing(built.bundle)
+      if (rebuildFailureReason || !info.noticeRecorded) {
+        const notice: AgentSessionNotice = { kind: 'native_session_replaced' }
+        this.recordEvent(session.id, 'notice', notice)
+      }
+      this.pendingGuide.add(session.id)
+    } else {
+      summaryRef = getTeamContext(this.store, projectId, memberId, contextKey)?.summaryRef ?? null
+    }
+
+    const freshCtx = getTeamContext(this.store, projectId, memberId, contextKey)
+    const evidenceRefs: TeamContextEvidenceRef[] = [
+      ...(freshCtx ? [{ kind: 'context', id: freshCtx.id } as TeamContextEvidenceRef] : []),
+      ...baseEvidence,
+      ...(summaryRef ? [{ kind: 'digest' as const, id: summaryRef }] : [])
+    ]
+    const continuity = recordTeamContinuity(this.store, {
+      projectId,
+      memberId,
+      contextKey,
+      continuityMode: derived.mode,
+      reason: derived.reason,
+      adeSessionId: session.id,
+      beforeNativeSessionId: beforeNativeId,
+      afterNativeSessionId: afterNativeId,
+      lastAppliedChangeSeq: freshCtx?.lastAppliedChangeSeq ?? 0,
+      evidenceRefs,
+      summaryRef,
+      summaryIncluded: derived.mode === 'rebuilt' && Boolean(summaryText),
+      nextAction: derived.mode === 'rebuilt' ? '新线程未继承原原生历史；已附当前来源摘要，请核对后回答' : null
+    })
+    const freshSession = this.store.getAgentSession(session.id) ?? session
+    return { session: freshSession, continuity, summaryRef, summaryText }
+  }
+
+  /**
+   * 成员追问入口（§5.1、§5.2）：
+   * - 先明确 Run/Task，再回复链与上下文绑定，再唯一匹配工作；多候选返回选择，不猜最近线程；
+   * - 查询默认 evidence_only：纯宿主事实，零模型调用、零新 Run、零派工、不推进消费游标；
+   * - 修改必须宿主授权且传入已创建的合法新 Run（newRunId），否则 blocked，绝不沿旧 Run 执行。
+   */
+  async inquireMemberRun(input: MemberRunInquiryInput): Promise<MemberRunInquiryResult> {
+    const projectId = input.projectId
+    const memberId = input.memberId.trim()
+    const isModify = input.intent === 'modify'
+    const ctxKeyForRecord = normalizeTeamContextKey(input.contextKey)
+
+    const makeRecord = (params: {
+      mode: TeamContinuityMode
+      reason: string
+      contextKey: string
+      nextAction?: string | null
+      evidenceRefs?: TeamContextEvidenceRef[]
+      summaryRef?: string | null
+      beforeNativeSessionId?: string | null
+      adeSessionId?: string | null
+    }): TeamContinuityRecord => {
+      const ctx = getTeamContext(this.store, projectId, memberId, params.contextKey)
+      return recordTeamContinuity(this.store, {
+        projectId,
+        memberId,
+        contextKey: params.contextKey,
+        continuityMode: params.mode,
+        reason: params.reason,
+        adeSessionId: params.adeSessionId !== undefined ? params.adeSessionId : (ctx?.adeSessionId ?? null),
+        beforeNativeSessionId: params.beforeNativeSessionId ?? null,
+        afterNativeSessionId: null,
+        lastAppliedChangeSeq: ctx?.lastAppliedChangeSeq ?? 0,
+        evidenceRefs: params.evidenceRefs ?? [],
+        summaryRef: params.summaryRef ?? null,
+        summaryIncluded: false,
+        nextAction: params.nextAction ?? null
+      })
+    }
+
+    if (!this.store.getProject(projectId)) {
+      const continuity = makeRecord({ mode: 'blocked', reason: 'PROJECT_NOT_FOUND', contextKey: ctxKeyForRecord, nextAction: '核对项目 ID' })
+      return { status: 'blocked', answer: null, candidates: [], session: null, continuity, evidenceRefs: [], runsCreated: 0 }
+    }
+    try {
+      this.assertMemberActiveInProject(projectId, memberId)
+    } catch {
+      const continuity = makeRecord({ mode: 'blocked', reason: 'MEMBER_INVALID_OR_INACTIVE', contextKey: ctxKeyForRecord, nextAction: '核对成员状态' })
+      return { status: 'blocked', answer: null, candidates: [], session: null, continuity, evidenceRefs: [], runsCreated: 0 }
+    }
+
+    const resolution = resolveTeamWorkTarget(this.store, {
+      projectId,
+      memberId,
+      ...(input.contextKey !== undefined ? { contextKey: input.contextKey } : {}),
+      ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+      ...(input.replyToId !== undefined ? { replyToId: input.replyToId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.runId !== undefined ? { runId: input.runId } : {}),
+      ...(input.question !== undefined ? { text: input.question } : {})
+    })
+
+    if (resolution.status === 'needs_selection') {
+      const continuity = makeRecord({
+        mode: 'blocked',
+        reason: resolution.reason,
+        contextKey: ctxKeyForRecord,
+        nextAction: '请从候选任务中明确选择一个任务或 Run 后再追问',
+        evidenceRefs: resolution.candidates.map((c) => ({ kind: 'task' as const, id: c.taskId }))
+      })
+      return {
+        status: 'needs_selection',
+        answer: '当前成员有多项匹配工作，请先明确选择任务或 Run（未自动猜测最近线程）',
+        candidates: resolution.candidates,
+        session: null,
+        continuity,
+        evidenceRefs: [],
+        runsCreated: 0
+      }
+    }
+    if (resolution.status === 'forbidden') {
+      const continuity = makeRecord({
+        mode: 'blocked',
+        reason: resolution.reason,
+        contextKey: resolution.contextKey ?? ctxKeyForRecord,
+        nextAction: '拒绝跨项目或无权限引用；不沿用其他线程'
+      })
+      return { status: 'blocked', answer: null, candidates: [], session: null, continuity, evidenceRefs: [], runsCreated: 0 }
+    }
+    if (resolution.status === 'not_found') {
+      const continuity = makeRecord({
+        mode: isModify ? 'blocked' : 'evidence_only',
+        reason: resolution.reason,
+        contextKey: resolution.contextKey ?? ctxKeyForRecord,
+        nextAction: isModify ? '先明确要修改的任务与新 Run' : undefined
+      })
+      return { status: 'not_found', answer: '未找到对应的工作记录', candidates: [], session: null, continuity, evidenceRefs: [], runsCreated: 0 }
+    }
+
+    const resolved = resolution as Extract<typeof resolution, { status: 'resolved' }>
+    const effContextKey: string = resolved.contextKey
+    const bundle = buildTeamContext(this.store, {
+      member: memberId,
+      contextKey: effContextKey,
+      workRef: { taskId: resolved.taskId, runId: resolved.runId }
+    })
+    const targetRun = resolved.runId
+      ? this.store.getAgentRun(resolved.runId)
+      : (bundle.myWork.runs[0] ? this.store.getAgentRun(bundle.myWork.runs[0].id) : null)
+    const evidenceRefs: TeamContextEvidenceRef[] = [
+      ...(resolved.taskId ? [{ kind: 'task' as const, id: resolved.taskId }] : []),
+      ...bundle.myWork.runs.map((r) => ({ kind: 'run' as const, id: r.id })),
+      ...(bundle.myWork.lastCheckpoint ? [{ kind: 'checkpoint' as const, id: bundle.myWork.lastCheckpoint.id }] : []),
+      ...bundle.myWork.artifacts.map((a) => ({ kind: 'artifact' as const, id: a.id, version: a.versionNo }))
+    ]
+
+    if (!isModify) {
+      const lines: string[] = ['以下仅依据宿主保存的事实记录（未重开原 Agent 原生会话，也不声称原 Agent 记得对话细节）：']
+      if (bundle.myWork.task) {
+        const t = bundle.myWork.task
+        lines.push(`任务「${t.title}」(${t.id}) 当前状态=${t.status}`)
+        if (t.reviewFeedback) lines.push(`最近验收/复核反馈：${t.reviewFeedback}`)
+      }
+      if (bundle.myWork.runs.length === 0) lines.push('该任务/上下文下未找到 Agent Run 记录')
+      for (const r of bundle.myWork.runs.slice(0, 3)) {
+        lines.push(`Run ${r.id} 状态=${r.status}，开始=${r.startedAt}，结束=${r.finishedAt ?? '未结束'}`)
+        if (r.summary) lines.push(`该 Run 记录摘要：${r.summary}`)
+        if (r.errorMessage) lines.push(`该 Run 错误：${r.errorMessage}`)
+        if (r.stopBlockedReason) lines.push(`停止未核实原因：${r.stopBlockedReason}`)
+      }
+      if (bundle.myWork.artifacts.length > 0) {
+        lines.push(`当时产物版本：${bundle.myWork.artifacts.map((a) => `${a.id} v${a.versionNo}（${a.verificationStatus}）`).join('、')}`)
+      }
+      if (bundle.myWork.lastCheckpoint?.nextAction) {
+        lines.push(`最后检查点下一步：${bundle.myWork.lastCheckpoint.nextAction}`)
+      }
+      const ctx = getTeamContext(this.store, projectId, memberId, effContextKey)
+      const boundSession = ctx?.adeSessionId ? this.store.getAgentSession(ctx.adeSessionId) : null
+      const continuity = makeRecord({
+        mode: 'evidence_only',
+        reason: targetRun && targetRun.status !== 'running' && targetRun.status !== 'queued' ? 'ended_run_evidence_only' : 'host_fact_evidence_only',
+        contextKey: effContextKey,
+        beforeNativeSessionId: boundSession?.nativeSessionId ?? null,
+        evidenceRefs,
+        summaryRef: bundle.myWork.digest?.id ?? ctx?.summaryRef ?? null
+      })
+      return { status: 'evidence_only', answer: lines.join('\n'), candidates: resolution.candidates, session: null, continuity, evidenceRefs, runsCreated: 0 }
+    }
+
+    const blockModify = (reason: string, nextAction: string): MemberRunInquiryResult => {
+      const continuity = makeRecord({ mode: 'blocked', reason, contextKey: effContextKey, nextAction, evidenceRefs })
+      return { status: 'blocked', answer: null, candidates: [], session: null, continuity, evidenceRefs, runsCreated: 0 }
+    }
+    if (input.canModify !== true) {
+      return blockModify('MODIFY_NOT_AUTHORIZED', '修改必须经宿主授权并通过原创建/返工流程；未授权不执行')
+    }
+    if (this.store.getBotState(projectId)?.paused) {
+      return blockModify('PROJECT_PAUSED', '项目暂停期间不派工；恢复并重新核对授权后再执行')
+    }
+    if (!input.newRunId) {
+      return blockModify('NEW_RUN_REQUIRED', '继续修改必须先通过原创建/返工得到合法新 Run 并传入 newRunId，不能复用已结束 Run')
+    }
+    if (targetRun && input.newRunId === targetRun.id) {
+      return blockModify('NEW_RUN_REQUIRED', 'newRunId 不能指向同一个已结束 Run')
+    }
+    const newRun = this.store.getAgentRun(input.newRunId)
+    if (!newRun || newRun.projectId !== projectId) {
+      return blockModify('NEW_RUN_INVALID_OR_CROSS_PROJECT', '新 Run 不存在或不属于当前项目')
+    }
+    if (resolution.taskId && newRun.taskId !== resolution.taskId) {
+      return blockModify('NEW_RUN_TASK_MISMATCH', '新 Run 必须属于正在修改的任务')
+    }
+    if (newRun.status !== 'running' && newRun.status !== 'queued') {
+      return blockModify('NEW_RUN_NOT_ACTIVE', `新 Run 当前状态 ${newRun.status} 不可执行，需先合法派发`)
+    }
+    if (newRun.stopBlockedReason) {
+      return blockModify('RUN_STOP_UNVERIFIED', '新 Run 存在停止未核实阻断，先对账再执行')
+    }
+    const newTask = this.store.getTask(newRun.taskId)
+    if (newTask && getTaskUnresolvedStopBlockReason(this.store, newTask)) {
+      return blockModify('TASK_STOP_UNVERIFIED', '任务存在未核实停止阻断，先完成停止核实再执行')
+    }
+
+    const opened = await this.openMemberContext({
+      projectId,
+      memberId,
+      contextKey: effContextKey,
+      runId: newRun.id,
+      taskId: newRun.taskId,
+      agentRole: newRun.agentRole,
+      runtimeId: newRun.runtimeId,
+      ...(input.inputVersion !== undefined ? { inputVersion: input.inputVersion } : {}),
+      ...(input.configurationFingerprint !== undefined ? { configurationFingerprint: input.configurationFingerprint } : {}),
+      ...(input.workDir !== undefined ? { workDir: input.workDir } : {})
+    })
+    if (!opened.session) {
+      return { status: 'blocked', answer: null, candidates: [], session: null, continuity: opened.continuity, evidenceRefs, runsCreated: 0 }
+    }
+    return {
+      status: 'continued',
+      answer: '已在合法新 Run 上打开成员工作会话；执行仍由宿主 Run/Grant/Checkpoint 约束',
+      candidates: [],
+      session: opened.session,
+      continuity: opened.continuity,
+      evidenceRefs: opened.continuity.evidenceRefs,
+      runsCreated: 0
+    }
   }
 
   /** 调用方指定了模型或强度，且和会话记录里的不一样（空串和 null 都算「用默认」） */
@@ -1958,7 +2567,12 @@ export class AgentSessionService {
     modelOverride: string | null = record.modelOverride,
     effort: string | null = record.effort
   ): Promise<AgentSessionHandle> {
-    return this.manager.acquire(record.id, async () => {
+    let createdNew = false
+    let startedNativeIdForInfo = ''
+    let previousNativeIdForInfo: string | null = null
+    let noticeRecordedForInfo = false
+    const handle = await this.manager.acquire(record.id, async () => {
+      createdNew = true
       // 删除进行中不再重建进程：进程会变成没人管的孤儿（2026-12-14 审查 P1 的启动/删除竞态）
       if (this.removing.has(record.id)) {
         throw new Error('会话正在被删除，不能继续发送')
@@ -1994,6 +2608,7 @@ export class AgentSessionService {
             modelOverride,
             effort,
             resumeSessionId: current.nativeSessionId,
+            threadPersistence: this.resolveCodexThreadPersistence(current),
             mcpSessionId: current.id,
             onEvent,
             onPermission
@@ -2039,6 +2654,8 @@ export class AgentSessionService {
         this.sessionWorkspaces.set(current.id, workDir)
         const started = await session.start()
         const previousNativeId = current.nativeSessionId?.trim() ?? ''
+        startedNativeIdForInfo = started.sessionId
+        previousNativeIdForInfo = previousNativeId
         // 驱动启动时报告的模型记下来，作为 send 返回值里 modelUsed 的来源
         this.models.set(current.id, started.modelUsed ?? null)
         // 挂载结果以启动之后的真实状态为准（Codex 驱动核实过宿主 MCP 才算 ready）；
@@ -2065,12 +2682,14 @@ export class AgentSessionService {
           } else if (started.sessionId && started.sessionId !== previousNativeId) {
             const notice: AgentSessionNotice = { kind: 'native_session_replaced' }
             this.recordEvent(current.id, 'notice', notice)
+            noticeRecordedForInfo = true
             this.pendingGuide.add(current.id)
             this.pendingExcerpt.add(current.id)
           }
         }
         return session
       } catch (error) {
+        markSessionNativeStartFailed(error)
         this.capabilityPassports.delete(current.id)
         this.adeMcp.revokeSession(current.id)
         this.hostToolsAttachedSessions.delete(current.id)
@@ -2081,6 +2700,28 @@ export class AgentSessionService {
         throw error
       }
     })
+    this.sessionStartInfo.set(record.id, {
+      createdNew,
+      previousNativeId: previousNativeIdForInfo,
+      startedNativeId: startedNativeIdForInfo || handle.sessionId,
+      noticeRecorded: noticeRecordedForInfo
+    })
+    return handle
+  }
+
+  /**
+   * Codex persistent 门控（§5.2）：仅用户在该项目开启工作记忆、宿主会话适配器验证通过，
+   * 且是长期交互线程时返回 persistent；task_run、探测、未验证与未开启项目一律 ephemeral。
+   */
+  private resolveCodexThreadPersistence(record: AgentSession): 'ephemeral' | 'persistent' {
+    if (record.runtimeId !== 'cli_codex') return 'ephemeral'
+    if (record.purpose !== 'interactive') return 'ephemeral'
+    if (!isTeamWorkMemoryEnabled(this.store, record.projectId)) return 'ephemeral'
+    const fingerprint = this.sessionAdapterFingerprint('cli_codex')
+    if (!fingerprint) return 'ephemeral'
+    const verified = freshSessionAdapterVerification(this.store, fingerprint, this.now())
+    if (!verified || verified.result !== 'verified') return 'ephemeral'
+    return 'persistent'
   }
 
   /**
@@ -2097,6 +2738,8 @@ export class AgentSessionService {
     modelOverride: string | null
     effort: string | null
     resumeSessionId: string | null | undefined
+    /** Codex 线程持久化；默认 ephemeral，仅 resolveCodexThreadPersistence 允许 persistent */
+    threadPersistence?: 'ephemeral' | 'persistent'
     /** MCP 凭据按它签发与撤销：业务会话 id，或探测用的临时 id */
     mcpSessionId: string
     onEvent: (event: AgentDriverEvent) => void
@@ -2121,7 +2764,10 @@ export class AgentSessionService {
     let hostToolsAttached: boolean
     let driverOptions: SessionDriverOptions
     if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
-      const codexOptions: CodexAppServerSessionOptions = { ...base }
+      const codexOptions: CodexAppServerSessionOptions = {
+        ...base,
+        threadPersistence: input.threadPersistence ?? 'ephemeral'
+      }
       hostToolsAttached = await this.attachCodexHostTools(input, codexOptions)
       driverOptions = codexOptions
     } else {

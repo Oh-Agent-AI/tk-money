@@ -1014,6 +1014,12 @@ export interface OpenAgentSessionInput {
   surface?: AgentSessionSurface
   /** 新建：同一个引擎已经有在线会话也先把它结束、另开一个（旧会话仍在列表里，可以续接） */
   fresh?: boolean
+  /** D5-E E2：宿主验证过的团队成员 ID；提供后按 memberId + contextKey 隔离会话与缓存 */
+  memberId?: string
+  /** D5-E E2：成员内工作线键；默认 TEAM_DEFAULT_CONTEXT_KEY */
+  contextKey?: string
+  taskId?: string | null
+  runId?: string | null
 }
 
 /** 业务 Run 的原生根会话入口：runId 指向宿主已登记的 AgentRun，归属由 Run/Task 推导 */
@@ -1029,6 +1035,9 @@ export interface OpenRunAgentSessionInput {
   inputVersion?: string | null
   configurationFingerprint?: string | null
   workDir?: string | null
+  /** D5-E E2：宿主验证过的团队成员 ID 与上下文键 */
+  memberId?: string
+  contextKey?: string
 }
 
 /** Run ↔ Session 的显式归属：一个 Run 一条根会话链接；同一 Session 可被多个 Run 顺序复用（须校验快照） */

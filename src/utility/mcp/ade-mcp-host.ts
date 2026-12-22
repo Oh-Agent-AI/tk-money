@@ -60,6 +60,7 @@ import {
   decideAdeMcpToolAuthorization,
   type AdeMcpSessionRuntimeState
 } from './ade-mcp-authorization'
+import { TEAM_MCP_TOOL_DEFINITIONS, executeTeamMcpTool, isTeamMcpToolName } from './team-tools'
 
 const DEFAULT_TOKEN_TTL_MS = 30 * 60_000
 /** 凭据在被使用时按 TTL 滑动续期；从签发起最长存活这么久，之后必须由宿主重新签发。 */
@@ -537,12 +538,19 @@ export class AdeMcpHost {
     const workflowToolsRegistered = this.getWorkflowBotToolsRegistered()
     return [
       ...ADE_MCP_TOOL_DEFINITIONS,
+      ...TEAM_MCP_TOOL_DEFINITIONS,
       ...ADE_BOT_TOOL_DEFINITIONS,
       // 开关关闭时过滤规则会按同一句话拒绝，这里不列出；开关打开时也只有管家对话的会话能看到
       ...ADE_BOT_WORKFLOW_TOOL_DEFINITIONS
     ].filter((tool) =>
-      adeMcpToolVisibility({ toolName: tool.name, state, botToolsRegistered, workflowToolsRegistered })
-        .allowed
+      adeMcpToolVisibility({
+        toolName: tool.name,
+        state,
+        botToolsRegistered,
+        workflowToolsRegistered,
+        store: this.store,
+        sessionId
+      }).allowed
     )
   }
 
@@ -663,6 +671,16 @@ export class AdeMcpHost {
       })
     }
     try {
+      if (isTeamMcpToolName(definition.name)) {
+        return await executeTeamMcpTool({
+          store: this.store,
+          sessionId,
+          state,
+          toolName: definition.name,
+          args,
+          requestId
+        })
+      }
       if (isAdeBotToolName(definition.name)) {
         return await this.executeBotTool(definition, state, args, requestId)
       }

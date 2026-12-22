@@ -9,8 +9,8 @@ export type MainWorkspaceView =
   | 'project-board'
   | 'agent-session'
 
-/** 项目看板的页签：任务看板、本周期目标与考核、工单总览/详情（R4 M6-A）、CEO 收件箱（R4 M6-C）、项目设置 */
-export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
+/** 项目看板的页签：默认工作群（D5-E）、任务看板、本周期目标与考核、工单总览/详情（R4 M6-A）、CEO 收件箱（R4 M6-C）、项目设置 */
+export type ProjectBoardTab = 'team' | 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
 
@@ -186,7 +186,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     agentMenuOpen: false,
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
-    projectBoardTab: 'board',
+    projectBoardTab: 'team',
     boardStages: initialPrefs.boardStages,
     boardCollaboration: initialPrefs.boardCollaboration,
     boardD5D: initialPrefs.boardD5D,
@@ -323,7 +323,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         agentMenuOpen: false,
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
-        projectBoardTab: 'board',
+        projectBoardTab: 'team',
         boardStages: false,
         boardCollaboration: false,
         boardD5D: false

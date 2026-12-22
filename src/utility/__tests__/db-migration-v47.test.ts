@@ -27,7 +27,7 @@ function v46Database() {
     raw.exec('DROP TABLE IF EXISTS team_messages;')
     raw.exec('DROP TABLE IF EXISTS team_project_settings;')
     raw.exec('DROP TABLE IF EXISTS team_members;')
-    raw.exec('DELETE FROM schema_migrations WHERE version = 47;')
+    raw.exec('DROP TABLE IF EXISTS team_memory_digests; DROP TABLE IF EXISTS team_contexts; DROP TABLE IF EXISTS team_continuity_records; DROP TABLE IF EXISTS team_context_consumptions; DELETE FROM schema_migrations WHERE version >= 47;')
     raw.exec('PRAGMA foreign_keys = ON;')
   } finally {
     raw.close()
@@ -37,13 +37,13 @@ function v46Database() {
 
 describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
   it('V46 旧库升级前备份、创建共享成员消息与交接表、旧数据保留、重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(47)
+    expect(SCHEMA_VERSION).toBe(50)
     const { dbPath, backupPath } = v46Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(47)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(50)
       const tables = (upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((row) => row.name)
       expect(tables).toEqual(expect.arrayContaining([
         'team_members', 'team_project_settings', 'team_messages', 'team_changes', 'task_handoffs'
@@ -63,7 +63,7 @@ describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
     }
     const reopened = new AdeStore(dbPath)
     try {
-      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 47 })
+      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 50 })
     } finally {
       reopened.close()
     }

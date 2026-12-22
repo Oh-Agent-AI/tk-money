@@ -28,8 +28,9 @@ export const GLOBAL_SCOPE_LABEL = '全局总控'
 /** 顶栏作用域下拉里的分组标题，与左栏的小节标题是同一句 */
 export const PROJECT_SPACE_LABEL = '项目空间'
 
-/** 项目看板里的页签：本周期目标与考核并进了看板；项目设置（Manager / 运行环境 / 费用授权 / 待人工恢复事件）也在看板里，不新增左栏入口 */
+/** 项目看板里的页签：默认工作群（D5-E）；任务看板、本周期目标与考核、项目设置保留原页签 */
 export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
+  { id: 'team', label: '工作群' },
   { id: 'board', label: '任务看板' },
   { id: 'okr', label: '目标与考核' },
   { id: 'work-orders', label: '工单' },

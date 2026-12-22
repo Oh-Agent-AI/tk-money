@@ -11,7 +11,7 @@
  * 这些是确定性接线证据，不是真实并行计时或 72h 长跑，不能当作 AT-40 / AT-46 已通过。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -146,7 +146,9 @@ function workspaceExecution(maxToolTurns = 3, maxActionsPerRun = 6) {
 }
 
 function pathInside(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate)
+  const canonicalRoot = realpathSync.native(root)
+  const canonicalCandidate = realpathSync.native(candidate)
+  const rel = relative(canonicalRoot, canonicalCandidate)
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }
 

@@ -48,6 +48,7 @@ describe('workspace view labels', () => {
 
   it('names the project board tabs, including the R4 work-order view (settings lives here, not in the sidebar)', () => {
     expect(PROJECT_BOARD_TABS.map((tab) => tab.id)).toEqual([
+      'team',
       'board',
       'okr',
       'work-orders',
@@ -55,12 +56,14 @@ describe('workspace view labels', () => {
       'settings'
     ])
     expect(PROJECT_BOARD_TABS.map((tab) => tab.label)).toEqual([
+      '工作群',
       '任务看板',
       '目标与考核',
       '工单',
       '收件箱',
       '项目设置'
     ])
+    expect(getProjectBoardTabLabel('team')).toBe('工作群')
     expect(getProjectBoardTabLabel('board')).toBe('任务看板')
     expect(getProjectBoardTabLabel('okr')).toBe('目标与考核')
     expect(getProjectBoardTabLabel('work-orders')).toBe('工单')

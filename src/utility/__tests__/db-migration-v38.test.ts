@@ -155,7 +155,7 @@ function seedV37ThenDowngrade(): {
 
 describe('数据库迁移 v38：停止未核实时的租约释放阻断列', () => {
   it('v37 升级到 v38：备份、新增列、既有租约保留；删 v38 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(47)
+    expect(SCHEMA_VERSION).toBe(50)
     const { dbPath, leaseId, leaseToken, scopeId } = seedV37ThenDowngrade()
     const backupPath = dbPath + '.before-worker-lease-stop-gate-v38.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -164,7 +164,7 @@ describe('数据库迁移 v38：停止未核实时的租约释放阻断列', () 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 47, name: 'team_discussion_and_handoff_v47' })
+      expect(rows.at(-1)).toEqual({ version: 50, name: 'team_deliveries_v50' })
       const columns = tableColumns(upgraded, 'collab_resource_leases')
       expect(columns).toContain('release_blocked_reason')
       expect(columns).toContain('release_blocked_at')

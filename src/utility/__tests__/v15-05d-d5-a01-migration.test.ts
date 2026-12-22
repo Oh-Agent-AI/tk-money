@@ -116,7 +116,7 @@ function makeTaskInput(
 
 describe('D5 A01：v43 任务依赖迁移与 Store 读写', () => {
   it('旧库保留零父、单父和异常父，备份、重复迁移及重开均不丢边', () => {
-    expect(SCHEMA_VERSION).toBe(47)
+    expect(SCHEMA_VERSION).toBe(50)
     const dbPath = makeLegacyDatabase()
     const backupPath = `${dbPath}.before-task-dependencies-v43.sqlite`
     expect(existsSync(backupPath)).toBe(false)
@@ -126,7 +126,7 @@ describe('D5 A01：v43 任务依赖迁移与 Store 读写', () => {
     let expectedReasons: Array<Record<string, unknown>>
     try {
       expect(upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get())
-        .toMatchObject({ version: 47 })
+        .toMatchObject({ version: 50 })
       expect(upgraded.prepare("SELECT name FROM schema_migrations WHERE version = 43").get())
         .toMatchObject({ name: 'task_dependencies_v43' })
       expect(

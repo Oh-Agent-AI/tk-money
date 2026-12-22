@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 47
+export const SCHEMA_VERSION = 50
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2432,6 +2432,181 @@ const MIGRATIONS: MigrationSpec[] = [
           ON task_handoffs(project_id, task_id, created_at);
       `)
     }
+  },
+  {
+    version: 48,
+    name: 'team_memory_index_v48',
+    up: (db) => {
+      // E7-01：只新增团队摘要索引表；不改动 project_memory、retrospectives、team_messages 或磁盘 MEMORY.md。
+      // subject_member_id 存逻辑键归一化主体（空主体用稳定常量），故不加 team_members 外键。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS team_memory_digests (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('member_work', 'chat', 'memory_candidate')),
+          subject_member_id TEXT NOT NULL,
+          context_key TEXT NOT NULL,
+          audience_ref TEXT NOT NULL,
+          audience_member_ids_json TEXT NOT NULL DEFAULT '[]',
+          topic TEXT NOT NULL,
+          logical_key TEXT NOT NULL,
+          source_refs_json TEXT NOT NULL,
+          source_tokens_json TEXT NOT NULL,
+          input_hash TEXT NOT NULL,
+          policy_version TEXT NOT NULL,
+          extraction_template_version TEXT NOT NULL DEFAULT 'v1',
+          plan_version INTEGER,
+          covered_seq_from INTEGER,
+          covered_seq_through INTEGER,
+          origin TEXT NOT NULL CHECK (origin IN ('host', 'model', 'user')),
+          state TEXT NOT NULL CHECK (state IN ('proposed', 'current', 'stale', 'superseded', 'forgotten')),
+          payload_json TEXT NOT NULL,
+          revision INTEGER NOT NULL CHECK (revision >= 1),
+          authorization_version TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (logical_key, revision),
+          CHECK (covered_seq_from IS NULL OR covered_seq_through IS NULL OR covered_seq_from <= covered_seq_through)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_memory_digests_single_current
+          ON team_memory_digests(logical_key) WHERE state = 'current';
+        CREATE INDEX IF NOT EXISTS idx_team_memory_digests_project_state
+          ON team_memory_digests(project_id, state, kind, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_team_memory_digests_context
+          ON team_memory_digests(project_id, context_key, subject_member_id, state);
+        CREATE INDEX IF NOT EXISTS idx_team_memory_digests_project_topic
+          ON team_memory_digests(project_id, topic, state);
+      `)
+    }
+  },
+  {
+    version: 49,
+    name: 'team_contexts_v49',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS team_contexts (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          member_id TEXT NOT NULL REFERENCES team_members(id) ON DELETE CASCADE,
+          context_key TEXT NOT NULL,
+          task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+          run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+          ade_session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+          last_applied_change_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_applied_change_seq >= 0),
+          plan_version INTEGER NOT NULL DEFAULT 0 CHECK (plan_version >= 0),
+          summary_ref TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (project_id, member_id, context_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_contexts_project_member
+          ON team_contexts(project_id, member_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_team_contexts_task
+          ON team_contexts(project_id, task_id);
+        CREATE INDEX IF NOT EXISTS idx_team_contexts_run
+          ON team_contexts(project_id, run_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_contexts_session
+          ON team_contexts(ade_session_id) WHERE ade_session_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS team_continuity_records (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          member_id TEXT NOT NULL,
+          context_key TEXT NOT NULL,
+          continuity_mode TEXT NOT NULL CHECK (continuity_mode IN ('live', 'resumed', 'rebuilt', 'evidence_only', 'blocked')),
+          reason TEXT NOT NULL,
+          ade_session_id TEXT,
+          before_native_fingerprint TEXT,
+          after_native_fingerprint TEXT,
+          last_applied_change_seq INTEGER NOT NULL DEFAULT 0,
+          evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+          summary_ref TEXT,
+          summary_included INTEGER NOT NULL DEFAULT 0 CHECK (summary_included IN (0, 1)),
+          next_action TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_continuity_context
+          ON team_continuity_records(project_id, member_id, context_key, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_team_continuity_session
+          ON team_continuity_records(project_id, ade_session_id);
+
+        CREATE TABLE IF NOT EXISTS team_context_consumptions (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          member_id TEXT NOT NULL,
+          context_key TEXT NOT NULL,
+          from_change_seq INTEGER NOT NULL,
+          through_change_seq INTEGER NOT NULL,
+          receipt_key TEXT NOT NULL,
+          processed_message_ids_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          UNIQUE (project_id, receipt_key),
+          CHECK (from_change_seq <= through_change_seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_context_consumptions_context
+          ON team_context_consumptions(project_id, member_id, context_key, created_at ASC);
+      `)
+      addColumnIfMissing(db, 'team_project_settings', 'work_memory_enabled', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'agent_sessions', 'member_id', 'TEXT')
+      addColumnIfMissing(db, 'agent_sessions', 'context_key', 'TEXT')
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_member_context
+          ON agent_sessions(project_id, member_id, context_key, status);
+      `)
+    }
+  },
+  {
+    version: 50,
+    name: 'team_deliveries_v50',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS team_deliveries (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          message_id TEXT NOT NULL REFERENCES team_messages(id) ON DELETE CASCADE,
+          recipient_member_id TEXT NOT NULL REFERENCES team_members(id) ON DELETE CASCADE,
+          context_key TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('queued', 'processing', 'deferred', 'processed', 'blocked', 'cancelled', 'uncertain')),
+          reason_code TEXT,
+          attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+          lease_until TEXT,
+          dispatch_intent TEXT,
+          dispatched_at TEXT,
+          receipt_received_at TEXT,
+          receipt_reply_text TEXT,
+          turn_ref TEXT,
+          ade_session_id TEXT,
+          native_session_id TEXT,
+          reply_message_id TEXT,
+          root_message_id TEXT NOT NULL,
+          auto_round INTEGER NOT NULL DEFAULT 0 CHECK (auto_round >= 0),
+          message_revision INTEGER NOT NULL DEFAULT 1,
+          last_error TEXT,
+          processed_at TEXT,
+          reconciled_at TEXT,
+          reconcile_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (message_id, recipient_member_id, context_key)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_deliveries_dispatch_intent
+          ON team_deliveries(dispatch_intent) WHERE dispatch_intent IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_deliveries_reply_message
+          ON team_deliveries(reply_message_id) WHERE reply_message_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_team_deliveries_project_state
+          ON team_deliveries(project_id, state, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_team_deliveries_recipient
+          ON team_deliveries(project_id, recipient_member_id, context_key, state);
+        CREATE INDEX IF NOT EXISTS idx_team_deliveries_message
+          ON team_deliveries(message_id);
+        CREATE INDEX IF NOT EXISTS idx_team_deliveries_native_state
+          ON team_deliveries(native_session_id, state);
+        CREATE INDEX IF NOT EXISTS idx_team_deliveries_root
+          ON team_deliveries(root_message_id);
+      `)
+      addColumnIfMissing(db, 'team_messages', 'request_reply', 'INTEGER NOT NULL DEFAULT 0')
+      addColumnIfMissing(db, 'team_messages', 'manager_pending_reason', 'TEXT')
+    }
   }
 ]
 
@@ -2553,7 +2728,10 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' },
       { exists: hasSchema, version: 45, suffix: 'task-quality-reviews-v45' },
       { exists: hasSchema, version: 46, suffix: 'task-quality-report-evidence-v46' },
-      { exists: hasSchema, version: 47, suffix: 'team-discussion-and-handoff-v47' }
+      { exists: hasSchema, version: 47, suffix: 'team-discussion-and-handoff-v47' },
+      { exists: hasSchema, version: 48, suffix: 'team-memory-index-v48' },
+      { exists: hasSchema, version: 49, suffix: 'team-contexts-v49' },
+      { exists: hasSchema, version: 50, suffix: 'team-deliveries-v50' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

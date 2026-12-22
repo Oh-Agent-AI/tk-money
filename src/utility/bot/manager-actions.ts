@@ -248,6 +248,35 @@ const PlanPatchSchema = z
 
 const TaskIdPayloadSchema = z.object({ taskId: z.string().min(1) }).strict()
 
+const TeamMemberInvitePayloadSchema = z
+  .object({
+    displayName: z.string().min(1).max(80),
+    role: z.string().min(1).max(80).optional(),
+    responsibility: z.string().min(1).max(120).optional(),
+    runtimeId: z.string().min(1).max(80).optional(),
+    scope: z.string().max(256).optional(),
+    reason: z.string().max(500).optional(),
+    mode: z.enum(['discuss', 'work']).optional(),
+    discussOnly: z.boolean().optional(),
+    reuseExisting: z.boolean().optional(),
+    separateIdentity: z.boolean().optional(),
+    parallelReason: z.string().max(256).optional(),
+    requestId: z.string().min(1).max(128).optional(),
+    tools: z.array(z.string().min(1).max(80)).max(20).optional(),
+    estimatedCostUsd: z.number().finite().nonnegative().optional()
+  })
+  .strict()
+
+const TeamMemberDeactivatePayloadSchema = z
+  .object({
+    memberId: z.string().min(1),
+    strategy: z.enum(['wait', 'handoff', 'cancel']),
+    handoffToMemberId: z.string().min(1).optional(),
+    reason: z.string().max(500).optional(),
+    requestId: z.string().min(1).max(128).optional()
+  })
+  .strict()
+
 // 省略展示字段时由 Zod default 在输出中补齐；输入类型比 ManagerAction 宽，沿用 contract-zod 的显式断言。
 export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('propose_plan'), payload: ManagerPlanProposalSchema }).strict(),
@@ -286,6 +315,18 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
     .object({
       kind: z.literal('propose_memory'),
       payload: z.object({ content: z.string().min(1), rationale: z.string() }).strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('team_member_invite'),
+      payload: TeamMemberInvitePayloadSchema
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('team_member_deactivate'),
+      payload: TeamMemberDeactivatePayloadSchema
     })
     .strict()
 ]) as unknown as z.ZodType<ManagerAction>

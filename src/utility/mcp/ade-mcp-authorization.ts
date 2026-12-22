@@ -17,6 +17,7 @@ import {
   isAdeBotToolName,
   isAdeBotWorkflowToolName
 } from './bot-tools'
+import { isTeamMcpToolName, resolveMcpTeamPrincipal } from './team-tools'
 
 /**
  * REL-04: every ADE MCP tool call is decided by the single REL-03 entry
@@ -56,7 +57,18 @@ export function adeMcpToolVisibility(input: {
   botToolsRegistered: boolean
   /** 05D D4：Workflow 管家工具的开关（ADE_WORKFLOW_KIT_TOOLS）当前是否打开 */
   workflowToolsRegistered?: boolean
+  /** E4 团队工具可见范围需要核对会话成员归属与状态 */
+  store?: AdeStore
+  sessionId?: string
 }): { allowed: boolean; reason: string | null } {
+  if (isTeamMcpToolName(input.toolName)) {
+    if (!input.store || !input.sessionId) {
+      return { allowed: false, reason: '团队工具缺少宿主 store 或 sessionId，无法核对成员归属。' }
+    }
+    const principal = resolveMcpTeamPrincipal(input.store, input.sessionId, input.state)
+    if (!principal.ok) return { allowed: false, reason: principal.reason }
+    return { allowed: true, reason: null }
+  }
   if (isAdeBotToolName(input.toolName)) {
     if (!input.state || input.state.session.surface !== 'bot') {
       return {
@@ -157,7 +169,9 @@ export function decideAdeMcpToolAuthorization(input: {
         toolName: input.toolName,
         state: input.state,
         botToolsRegistered: input.botToolsRegistered ?? false,
-        workflowToolsRegistered: input.workflowToolsRegistered ?? false
+        workflowToolsRegistered: input.workflowToolsRegistered ?? false,
+        store: input.store,
+        sessionId: input.sessionId
       })
     : { allowed: true, reason: null }
   if (!visibility.allowed) {
@@ -192,6 +206,16 @@ export function decideAdeMcpToolAuthorization(input: {
   }
   if (grant && revokedReason) {
     grant = { ...grant, status: 'revoked', revokedReason }
+  }
+  if (grant && input.toolName && isTeamMcpToolName(input.toolName)) {
+    // E4 团队工具规则由宿主 MCP 授权模块按会话绑定成员注入；仍统一交给 REL-03 decideExecutionAuthorization 裁决。
+    grant = {
+      ...grant,
+      rules: [
+        ...grant.rules.filter((rule) => rule.action !== input.action),
+        { action: input.action, decision: 'allow' }
+      ]
+    }
   }
   const decision = decideExecutionAuthorization({
     context: bundle.context,

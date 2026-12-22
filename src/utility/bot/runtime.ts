@@ -53,6 +53,8 @@ import { createBotToolHandlers } from './tool-handlers'
 import { emitManagerEvent, runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { emitProjectIdleEventIfNeeded } from './project-idle'
 import { getTasksStopSummary } from '../db/stop-block-guard'
+import { projectBotMessagesToTeam, touchBotMessageTeamProjection } from '../db/team-collaboration'
+import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -582,6 +584,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       }
     }
     store.setBotPaused(projectId, true)
+    emitTeamChangedHint(store, projectId, 'bot:paused')
     return appendBotText(
       store,
       projectId,
@@ -596,6 +599,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
    */
   function resumeWorkflowAfterPause(projectId: string): 'started' | 'pending' | 'blocked' {
     store.setBotPaused(projectId, false)
+    emitTeamChangedHint(store, projectId, 'bot:resume_requested')
     const wf = ensureWorkflow(projectId)
     if (wf.running && wf.cancelRequested) {
       wf.resumeRequested = true
@@ -643,15 +647,18 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     planOptions?: GoalPlanOptions
   ): BotMessage[] {
     const wf = ensureWorkflow(projectId)
+    const teamOrigin = (planOptions as (GoalPlanOptions & { teamOrigin?: boolean }) | undefined)?.teamOrigin === true
     const thinking = appendBotText(store, projectId, '收到目标，正在制定计划，请稍候…')
     const planGeneratedBy = runtimeDisplayName(binding.runtimeId, binding.modelOverride)
     wf.planning = true
     void planAsync(projectId, goalText, planOptions)
       .then((preview) => {
-        postPlanMessage(projectId, preview, planGeneratedBy)
+        const card = postPlanMessage(projectId, preview, planGeneratedBy)
+        if (teamOrigin) projectBotMessagesToTeam(store, projectId, [card])
       })
       .catch((err) => {
-        appendBotText(store, projectId, buildPlanFailureMessage(err))
+        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err))
+        if (teamOrigin) projectBotMessagesToTeam(store, projectId, [failure])
       })
       .finally(() => {
         wf.planning = false
@@ -726,7 +733,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   async function send(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions
+    planOptions?: GoalPlanOptions & { teamOrigin?: boolean }
   ): Promise<BotMessage[]> {
     const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
     store.ensureBotState(projectId)
@@ -968,7 +975,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     }
     const outcome = await applyBotActionWithOutcome(ctx, { projectId, message, action, note })
     // 确认被校验拒绝且仍可重试时不把消息标成已执行；是否成功以确认记录/回执为准。
-    if (outcome.markActed !== false) store.markBotMessageActed(messageId)
+    if (outcome.markActed !== false) {
+      store.markBotMessageActed(messageId)
+      touchBotMessageTeamProjection(store, messageId)
+    }
     return outcome.messages
   }
 

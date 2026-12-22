@@ -69,7 +69,10 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
         ? defaults.autoRecoverFailedTasks
         : override.autoRecoverFailedTasks === true,
     maxRecoveryAttempts: normalizeLimit(override?.maxRecoveryAttempts, defaults.maxRecoveryAttempts),
-    maxAdditionalTasks: normalizeLimit(override?.maxAdditionalTasks, defaults.maxAdditionalTasks)
+    maxAdditionalTasks: normalizeLimit(override?.maxAdditionalTasks, defaults.maxAdditionalTasks),
+    ...(override?.autoTeamMemberLifecycle === undefined
+      ? {}
+      : { autoTeamMemberLifecycle: override.autoTeamMemberLifecycle === true })
   }
 }
 
@@ -178,6 +181,14 @@ function preAuthorizedDenial(
       }
       return null
     }
+    case 'team_member_invite':
+      return policy.autoTeamMemberLifecycle === true
+        ? null
+        : '未授权 Manager 自动组队增员（autoTeamMemberLifecycle 关闭）；禁止自动扩员，用户仍可手工增员与群内讨论'
+    case 'team_member_deactivate':
+      return policy.autoTeamMemberLifecycle === true
+        ? null
+        : '未授权 Manager 自动停用成员（autoTeamMemberLifecycle 关闭），请由用户手工处理成员状态'
     default:
       return null
   }

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -133,7 +133,7 @@ interface Fixture {
 }
 
 function setup(behavior?: FakeBehavior): Fixture {
-  const dir = mkdtempSync(join(tmpdir(), 'rel-05-mcp-'))
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'rel-05-mcp-')))
   tempDirs.push(dir)
   const workDir = join(dir, 'work')
   mkdirSync(workDir, { recursive: true })
