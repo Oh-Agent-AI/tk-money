@@ -1,10 +1,12 @@
-import { useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 import type { Task } from '@shared/contracts'
 import type {
   PlanPatchHistoryEntryView,
   TaskWorkContextView
 } from '@shared/d5d-board-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+
+import { BOARD_SUMMARY_POLL_MS } from './useTaskBoardSummaries'
 
 const EMPTY_HISTORY: PlanPatchHistoryEntryView[] = []
 
@@ -13,6 +15,8 @@ export function useTaskWorkContext(
   task: Task | null,
   runId?: string | null
 ): {
+  stale: boolean
+  refresh: () => void
   context: TaskWorkContextView | null
   planHistory: PlanPatchHistoryEntryView[]
 } {
@@ -21,16 +25,27 @@ export function useTaskWorkContext(
   const loadTaskWorkContext = useAdeStore((s) => s.loadTaskWorkContext)
   const loadTaskPlanChangeHistory = useAdeStore((s) => s.loadTaskPlanChangeHistory)
 
-  const taskEvidence = useMemo(
-    () => (task ? `${task.id}:${task.status}:${task.updatedAt}:${task.targetArtifactId ?? ''}:${task.blockedReason ?? ''}` : ''),
-    [task]
-  )
+  const tasks = useAdeStore((s) => s.tasks)
+  const id = task?.id
+  const projectId = task?.projectId
+  const stale = useAdeStore((s) => Boolean(id && (s.contextReadFailed[id] || s.historyReadFailed[id])))
+  const evidence = useMemo(() => tasks
+    .filter((item) => item.projectId === projectId)
+    .map((item) => [item.id, item.updatedAt, item.status, item.targetArtifactId, item.blockedReason].join(':'))
+    .join('|'), [tasks, projectId])
 
+  const refresh = useCallback(() => {
+    if (!enabled || !id || !projectId) return
+    void loadTaskWorkContext(projectId, id, runId)
+    void loadTaskPlanChangeHistory(projectId, id)
+  }, [enabled, id, projectId, runId, loadTaskWorkContext, loadTaskPlanChangeHistory])
+
+  useEffect(refresh, [refresh, evidence])
   useEffect(() => {
-    if (!enabled || !task) return
-    void loadTaskWorkContext(task.projectId, task.id, runId ?? null)
-    void loadTaskPlanChangeHistory(task.projectId, task.id)
-  }, [enabled, task?.id, task?.projectId, runId, taskEvidence, loadTaskWorkContext, loadTaskPlanChangeHistory])
+    if (!enabled || !id) return
+    const timer = setInterval(refresh, BOARD_SUMMARY_POLL_MS)
+    return () => clearInterval(timer)
+  }, [enabled, id, refresh])
 
-  return { context, planHistory }
+  return { context, planHistory, stale, refresh }
 }

@@ -39,7 +39,10 @@ export function BoardCard({
 }: BoardCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
   const isWaiting = task.status === 'needs_you' || Boolean(task.blockedReason)
-  const workReason = boardWorkReasonText(workSummary)
+  const stale = useAdeStore((s) => s.boardReadFailed[task.id])
+  const workReason = stale && workSummary !== undefined
+    ? '无法同步 · ' + (boardWorkReasonText(workSummary) ?? '待刷新')
+    : boardWorkReasonText(workSummary)
   const workCount = boardWorkCountText(workSummary)
 
   const openTask = (): void => {
@@ -116,11 +119,11 @@ export function BoardCard({
         </p>
       )}
 
-      {workSummary && (workReason || workCount) && (
+      {(workReason || workCount) && (
         <div className="space-y-0.5 text-[10px] leading-snug" data-testid={`board-work-${task.id}`}>
           {workReason && (
             <p
-              className={`min-w-0 truncate ${workSummary.primaryReason.kind === 'ready' ? 'text-fg-muted' : 'text-warning-fg'}`}
+              className={`min-w-0 truncate ${!stale && workSummary?.primaryReason.kind === 'ready' ? 'text-fg-muted' : 'text-warning-fg'}`}
               title={workReason}
             >
               {workReason}

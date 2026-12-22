@@ -101,7 +101,7 @@ export function TaskDetailDrawer() {
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, summaryTasks)
   const candidateCheckByTaskId = useTaskCandidateChecks(Boolean(task), summaryTasks, assets)
   const quality = selectedTaskId ? candidateCheckByTaskId[selectedTaskId]?.quality : undefined
-  const { context: workContext, planHistory } = useTaskWorkContext(boardD5D, task, null)
+  const { context: workContext, planHistory, stale, refresh } = useTaskWorkContext(boardD5D, task, null)
 
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [bannerFeedback, setBannerFeedback] = useState<InlineFeedback | null>(null)
@@ -336,6 +336,14 @@ export function TaskDetailDrawer() {
             <span className="break-words min-w-0">{progress.text}</span>
           </div>
 
+          {boardD5D && (
+            <div className="flex items-center justify-between text-xs">
+              <span role="status" className="text-warning-fg">
+                {stale ? '工作上下文或历史无法同步，已有数据可能过期' : !workContext ? '工作上下文待同步' : ''}
+              </span>
+              <button type="button" className="text-info-fg" onClick={refresh}>刷新工作上下文</button>
+            </div>
+          )}
           {boardD5D && workContext && (
             <section aria-label="任务工作上下文" className="rounded-xl bg-surface border border-border p-3 space-y-2" data-testid="d5d-work-context">
               <div className="flex items-center justify-between gap-2">
@@ -392,22 +400,31 @@ export function TaskDetailDrawer() {
               )}
               {workContext.availableActions.length > 0 && (
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  {workContext.availableActions.map((action) => (
-                    <button
-                      key={`${action.kind}-${action.targetId ?? ''}`}
-                      type="button"
-                      disabled={action.targetKind === 'artifact' && !action.targetId}
-                      onClick={() => {
-                        if (action.targetKind === 'task' && action.targetId) selectTask(action.targetId)
-                        if (action.targetKind === 'project') {
-                          useUiShellStore.getState().setMainView('chat')
-                        }
-                      }}
-                      className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-fg-subtle cursor-pointer"
-                    >
-                      {action.label}
-                    </button>
-                  ))}
+                  {workContext.availableActions.map((action) => {
+                    const report = action.targetKind === 'artifact'
+                      ? assets.find((asset) => asset.id === action.targetId && asset.projectId === task.projectId)
+                      : null
+                    const linkedTask = action.targetKind === 'task' && action.targetId !== task.id &&
+                      tasks.find((item) => item.id === action.targetId && item.projectId === task.projectId)
+                    const disabled = stale || (!report && !linkedTask)
+                    return (
+                      <button
+                        key={action.kind + '-' + action.targetId}
+                        type="button"
+                        disabled={disabled}
+                        title={disabled ? '当前无法直接操作' : action.label}
+                        onClick={() => {
+                          if (linkedTask) selectTask(linkedTask.id)
+                          if (report) void window.ade.shell.openPath(report.filePath).catch(() =>
+                            setBannerFeedback({ tone: 'error', text: '无法打开检查报告，请核实文件是否存在' })
+                          )
+                        }}
+                        className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-fg-subtle cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {action.label}{disabled ? '（暂不可用）' : ''}
+                      </button>
+                    )
+                  })}
                 </div>
               )}
               {planHistory.length > 0 && (

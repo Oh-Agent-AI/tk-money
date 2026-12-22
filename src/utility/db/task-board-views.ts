@@ -107,13 +107,6 @@ function inputPortViews(
   const bindings = task.execution?.artifactBindings ?? []
   if (bindings.length === 0) return []
 
-  const failureByPort = new Map<string, { code: string; reason: string }>()
-  if (task.execution) {
-    const resolution = resolveTaskArtifactBindings(store, task, task.execution)
-    if (!resolution.ok && resolution.port) {
-      failureByPort.set(resolution.port, { code: resolution.code, reason: resolution.reason })
-    }
-  }
   const snapshot = snapshotForRun(store, task.id, runId)
 
   return bindings.map((binding) => {
@@ -138,7 +131,12 @@ function inputPortViews(
       : null
     const upstreamTitle = upstream?.title ?? null
 
-    const failure = failureByPort.get(binding.port)
+    // 逐端口复用执行器的授权与版本判据，保留所有失败原因。
+    const resolution = resolveTaskArtifactBindings(store, task, {
+      ...task.execution!,
+      artifactBindings: [binding]
+    })
+    const failure = resolution.ok ? null : resolution
     if (failure) {
       const state = failure.code === ARTIFACT_BINDING_ERRORS.stale
         ? 'changed'
@@ -238,6 +236,12 @@ function inputPortViews(
   })
 }
 
+function firstBrokenUpstream(dependency: TaskBoardSummaryView['dependency']) {
+  return dependency.upstreams.find((item) =>
+    !item.satisfied && (item.status === 'failed' || item.status === 'cancelled')
+  )
+}
+
 function primaryReasonOf(input: {
   task: Task
   stopUnverified: boolean
@@ -281,8 +285,8 @@ function primaryReasonOf(input: {
     return { kind: 'failed', label: '执行失败', detail: task.errorMessage ?? task.blockedReason }
   }
 
-  const failedUpstream = dependency.upstreams.find((upstream) => !upstream.satisfied)
-  if (failedUpstream && (failedUpstream.status === 'failed' || failedUpstream.status === 'cancelled')) {
+  const failedUpstream = firstBrokenUpstream(dependency)
+  if (failedUpstream) {
     return {
       kind: 'upstream_failed',
       label: failedUpstream.status === 'cancelled' ? '上游已取消' : '上游失败',
@@ -293,7 +297,7 @@ function primaryReasonOf(input: {
     return {
       kind: 'waiting_upstream',
       label: `等待上游签收 ${dependency.satisfied}/${dependency.total}`,
-      detail: input.decisionDetail ?? failedUpstream?.reason ?? null
+      detail: input.decisionDetail ?? dependency.upstreams.find((item) => !item.satisfied)?.reason ?? null
     }
   }
   if (task.reviewTarget) {
@@ -346,6 +350,11 @@ function availableActionsOf(
     case 'input_missing': {
       const port = summary.inputPorts.find((item) => item.state === 'missing')
       push({ kind: 'open_upstream', label: '查看上游任务', targetKind: 'task', targetId: port?.upstreamTaskId ?? null })
+      break
+    }
+    case 'upstream_failed': {
+      const broken = firstBrokenUpstream(summary.dependency)
+      if (broken) push({ kind: 'open_upstream', label: '查看异常上游', targetKind: 'task', targetId: broken.taskId })
       break
     }
     case 'waiting_upstream': {

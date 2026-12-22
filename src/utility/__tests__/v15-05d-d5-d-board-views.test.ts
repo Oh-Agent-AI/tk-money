@@ -248,6 +248,29 @@ describe('D5-D D-A · BD02 同上游多端口与旧单父', () => {
 })
 
 describe('D5-D D-A · BD03 等待、失败、取消与撤权原因', () => {
+  it('每个端口独立验证共享权限', () => {
+    const upstream = makeTask('来源')
+    const asset = createOutputAsset(upstream)
+    setStatus(upstream.id, 'done')
+    const execution = outputExecution('script', upstream, asset)
+    execution.artifactBindings.push({ ...execution.artifactBindings[0]!, port: 'voice' })
+    const consumer = makeTask('双端口', { execution })
+    const view = getTaskWorkContext(store, projectId, consumer.id)!
+    expect(view.inputPorts.map((port) => port.state)).toEqual(['denied', 'denied'])
+  })
+
+  it.each(['failed', 'cancelled'] as const)('异常上游 %s 优先于等待且动作指向异常任务', (status) => {
+    const pending = makeTask('等待')
+    const broken = makeTask('异常', {}, status)
+    const downstream = makeTask('合成')
+    for (const inputs of [[pending, broken], [broken, pending]]) {
+      relate(downstream, ...inputs)
+      const view = getTaskWorkContext(store, projectId, downstream.id)!
+      expect(view.primaryReason.kind).toBe('upstream_failed')
+      expect(view.availableActions[0]?.targetId).toBe(broken.id)
+    }
+  })
+
   it('普通等待、上游失败/取消与无权输入分别给出原因和恢复入口，停止未核实优先', () => {
     const waitingUpstream = makeTask('等待上游', {}, 'review')
     const downstream = makeTask('下游')
@@ -388,8 +411,8 @@ describe('D5-D D-B · BD07 必需检查与建议检查', () => {
       filePath: join(dir, 'report.json'), sha256: 'report-sha', verificationStatus: 'verified'
     })
     store.db.prepare(`
-      UPDATE task_review_instances SET reviewer_run_id = ?, report_artifact_id = ?, verdict = 'changes_required' WHERE id = ?
-    `).run(run.id, report.id, requiredInstance.id)
+      UPDATE task_review_instances SET reviewer_run_id = ?, report_artifact_id = ?, report_sha256 = ?, evidence_json = ?, verdict = 'changes_required' WHERE id = ?
+    `).run(run.id, report.id, report.sha256, JSON.stringify([{ artifactId: asset.id, sha256: asset.sha256 }]), requiredInstance.id)
 
     const quality = taskQualitySummary(store, store.getTask(target.id)!)!
     expect(quality.requiredTotal).toBe(1)

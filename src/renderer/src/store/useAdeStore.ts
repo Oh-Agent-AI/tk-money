@@ -122,6 +122,9 @@ interface AdeState {
   /** 宿主按当前候选 Run 产物清单计算的检查摘要，看板不依赖本地 Run 缓存 */
   taskCandidateCheckByTaskId: Record<string, TaskCandidateCheckSummaryView>
   /** D5-D：看板只读摘要、任务工作上下文与计划变更历史缓存 */
+  boardReadFailed: Record<string, boolean>
+  contextReadFailed: Record<string, boolean>
+  historyReadFailed: Record<string, boolean>
   taskBoardSummaryByTaskId: Record<string, TaskBoardSummaryView>
   taskWorkContextByTaskId: Record<string, TaskWorkContextView>
   taskPlanChangeHistoryByTaskId: Record<string, PlanPatchHistoryEntryView[]>
@@ -386,6 +389,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
     taskCollaborationByTaskId: {},
     taskStopSummaryByTaskId: {},
     taskCandidateCheckByTaskId: {},
+    boardReadFailed: {},
+    contextReadFailed: {},
+    historyReadFailed: {},
     taskBoardSummaryByTaskId: {},
     taskWorkContextByTaskId: {},
     taskPlanChangeHistoryByTaskId: {},
@@ -497,6 +503,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
               taskCollaborationByTaskId: {},
               taskStopSummaryByTaskId: {},
     taskCandidateCheckByTaskId: {},
+              boardReadFailed: {},
+              contextReadFailed: {},
+              historyReadFailed: {},
               taskBoardSummaryByTaskId: {},
               taskWorkContextByTaskId: {},
               taskPlanChangeHistoryByTaskId: {},
@@ -1201,15 +1210,27 @@ export const useAdeStore = create<AdeState>((set, get) => {
           const summaries = responses.flat()
           set((s) => {
             const next = { ...s.taskBoardSummaryByTaskId }
+            const boardReadFailed = { ...s.boardReadFailed }
+            const received = new Set(summaries.map((item) => item.taskId))
+            for (const id of uniqueIds) {
+              if (boardSummaryRequestByTaskId.get(id) === requestSeq) boardReadFailed[id] = !received.has(id)
+            }
             for (const summary of summaries) {
               if (boardSummaryRequestByTaskId.get(summary.taskId) === requestSeq) {
                 next[summary.taskId] = summary
               }
             }
-            return { taskBoardSummaryByTaskId: next }
+            return { taskBoardSummaryByTaskId: next, boardReadFailed }
           })
           return summaries
         } catch {
+          set((s) => {
+            const boardReadFailed = { ...s.boardReadFailed }
+            for (const id of uniqueIds) {
+              if (boardSummaryRequestByTaskId.get(id) === requestSeq) boardReadFailed[id] = true
+            }
+            return { boardReadFailed }
+          })
           const current = get().taskBoardSummaryByTaskId
           return uniqueIds.flatMap((id) => (current[id] ? [current[id]] : []))
         } finally {
@@ -1225,13 +1246,15 @@ export const useAdeStore = create<AdeState>((set, get) => {
 
     loadTaskWorkContext: async (projectId: string, taskId: string, runId?: string | null) => {
       if (!projectId || !taskId || typeof window === 'undefined' || !window.ade) return null
-      const key = `${projectId}:${taskId}:${runId ?? ''}`
+      const key = `${projectId}:${taskId}`
       const requestSeq = ++workContextRequestSeq
       workContextRequests.set(key, requestSeq)
       try {
         const context = await window.ade.tasks.workContext(projectId, taskId, runId)
+        if (!context) throw new Error("任务上下文不可用")
         if (workContextRequests.get(key) === requestSeq && context) {
           set((s) => ({
+            contextReadFailed: { ...s.contextReadFailed, [taskId]: false },
             taskWorkContextByTaskId: {
               ...s.taskWorkContextByTaskId,
               [taskId]: context
@@ -1240,6 +1263,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
         }
         return context
       } catch {
+        if (workContextRequests.get(key) === requestSeq) {
+          set((s) => ({ contextReadFailed: { ...s.contextReadFailed, [taskId]: true } }))
+        }
         return null
       }
     },
@@ -1253,6 +1279,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
         const history = await window.ade.tasks.planChangeHistory(projectId, { taskId })
         if (planChangeHistoryRequests.get(key) === requestSeq) {
           set((s) => ({
+            historyReadFailed: { ...s.historyReadFailed, [taskId]: false },
             taskPlanChangeHistoryByTaskId: {
               ...s.taskPlanChangeHistoryByTaskId,
               [taskId]: history
@@ -1261,6 +1288,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
         }
         return history
       } catch {
+        if (planChangeHistoryRequests.get(key) === requestSeq) {
+          set((s) => ({ historyReadFailed: { ...s.historyReadFailed, [taskId]: true } }))
+        }
         return []
       }
     },

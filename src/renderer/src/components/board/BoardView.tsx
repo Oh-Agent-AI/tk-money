@@ -170,7 +170,7 @@ export function BoardView() {
                 )
               : null
           }
-          workSummary={boardD5D ? taskBoardSummaryByTaskId[task.id] ?? null : null}
+          workSummary={boardD5D ? taskBoardSummaryByTaskId[task.id] ?? null : undefined}
         />
       )
     })

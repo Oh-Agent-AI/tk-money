@@ -75,3 +75,17 @@ describe('D5-D BD06 · 看板摘要批量分页与乱序保护', () => {
     expect(useAdeStore.getState().taskBoardSummaryByTaskId['task-2']?.primaryReason.label).toBe('等待上游签收 0/3')
   })
 })
+
+it('保留上次看板数据并标明失败，成功刷新后恢复', async () => {
+  const read = vi.fn().mockResolvedValueOnce([summary('task', 2, '等待')])
+    .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([summary('task', 3, '已就绪')])
+  installAdeMock(read)
+  const refresh = () => useAdeStore.getState().loadTaskBoardSummaries('proj-1', ['task'])
+  await refresh()
+  await refresh()
+  expect(useAdeStore.getState().boardReadFailed.task).toBe(true)
+  expect(useAdeStore.getState().taskBoardSummaryByTaskId.task?.dependency.satisfied).toBe(2)
+  await refresh()
+  expect(useAdeStore.getState().boardReadFailed.task).toBe(false)
+  expect(useAdeStore.getState().taskBoardSummaryByTaskId.task?.dependency.satisfied).toBe(3)
+})
