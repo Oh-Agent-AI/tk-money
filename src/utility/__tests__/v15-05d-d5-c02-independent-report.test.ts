@@ -53,7 +53,11 @@ function setup() {
   store.updateAgentRun(producerRun.id, { artifactIds: [candidate.id] })
   store.db.prepare("UPDATE tasks SET status = 'review', target_artifact_id = ? WHERE id = ?").run(candidate.id, target.id)
   bindTaskReviewCandidates(store, target.id)
-  const reviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'running' })
+  const reviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'succeeded' })
+  const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+  const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+  store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: producerSession.id })
+  store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: reviewerSession.id })
   bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id })
   return { store, projectId, target, reviewer, producerRun, candidate, reviewerRun }
 }
@@ -87,10 +91,12 @@ describe('D5-C2 · 独立执行、候选读取与报告', () => {
     expect(() => assertReviewCandidateReadAllowed(store, reviewer.id, candidate.id)).not.toThrow()
     expect(() => assertReviewCandidateReadAllowed(store, reviewer.id, 'ast_other')).toThrow(/INPUT_SHARE_DENIED/)
 
-    const shared = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
-    store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: shared.id })
-    store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: shared.id })
+    const sharedSessionId = store.getAgentSessionRunLink(producerRun.id)!.sessionId
+    store.db.prepare('UPDATE agent_session_run_links SET session_id = ? WHERE run_id = ?').run(sharedSessionId, reviewerRun.id)
+    store.updateAgentRun(reviewerRun.id, { status: 'running' })
     const otherReviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'running' })
+    const otherSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    store.createAgentSessionRunLink({ runId: otherReviewerRun.id, sessionId: otherSession.id })
     expect(() => bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: otherReviewerRun.id })).toThrow(/进行中的 Run|已经绑定另一个 Run/)
     const current = listTaskReviewInstances(store, { reviewTaskId: reviewer.id })[0]!
     store.db.prepare('UPDATE task_review_instances SET reviewer_run_id = NULL WHERE id = ?').run(current.id)
@@ -160,6 +166,9 @@ describe('D5-C2 · 同候选质检重试', () => {
     const passing = report(store, reviewer, reviewerRun.id, 'pass')
     registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: passing.id })
     const retry = store.createAgentRun({ taskId: reviewer.id, projectId: reviewer.projectId, runtimeId: 'cli_codex', status: 'running' })
+    store.updateAgentRun(reviewerRun.id, { status: 'running' })
+    const retrySession = store.createAgentSession({ projectId: reviewer.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    store.createAgentSessionRunLink({ runId: retry.id, sessionId: retrySession.id })
     expect(() => bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: retry.id }))
       .toThrow(/进行中的 Run/)
 

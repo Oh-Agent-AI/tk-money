@@ -1,4 +1,8 @@
+import type { TaskExecution } from './execution-contract'
+
 export const REVIEW_REPORT_SCHEMA = 'review-report/v1' as const
+export const REVIEW_REPORT_OUTPUT_KEY = 'review_report'
+export const REVIEW_EVIDENCE_OUTPUT_KEY = 'review_evidence'
 
 export type ReviewVerdict = 'pass' | 'changes_required' | 'inconclusive'
 
@@ -55,4 +59,26 @@ export function parseReviewTarget(value: unknown): ReviewTarget | null {
     ...(checkIds ? { checkIds: [...checkIds] } : {}),
     ...(record.candidateRef ? { candidateRef: String(record.candidateRef) } : {})
   }
+}
+
+
+export function withReviewReportExecution(execution: TaskExecution): TaskExecution {
+  const expectedOutputs = [...execution.expectedOutputs]
+  if (!expectedOutputs.some((output) => output.key === REVIEW_EVIDENCE_OUTPUT_KEY)) {
+    expectedOutputs.push({
+      key: REVIEW_EVIDENCE_OUTPUT_KEY,
+      kind: 'document',
+      required: true,
+      acceptanceCriteria: ['记录实际检查观察，不得仅复述候选或结论']
+    })
+  }
+  if (!expectedOutputs.some((output) => output.key === REVIEW_REPORT_OUTPUT_KEY)) {
+    expectedOutputs.push({
+      key: REVIEW_REPORT_OUTPUT_KEY,
+      kind: 'structured_data',
+      required: true,
+      acceptanceCriteria: ['使用 review-report/v1，覆盖宿主声明的全部检查项并引用本次交付证据键']
+    })
+  }
+  return { ...execution, expectedOutputs }
 }

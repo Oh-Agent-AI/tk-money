@@ -17,6 +17,7 @@ import {
 import { checkAssetReadability, isPathReadable, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { isUnresolvedStopBlockReason } from '../agent-session/stop-result'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
+import { REVIEW_REPORT_OUTPUT_KEY } from '../../shared/review-quality'
 import { bindTaskReviewCandidates, registerDeliveredTaskReviewReport, taskQualityAcceptanceBlockers } from './task-quality'
 import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
@@ -492,6 +493,15 @@ function deliveryAssetsForAcceptance(store: AdeStore, task: Task): Asset[] {
   return linked
 }
 
+function isReviewReportAsset(task: Task, asset: Asset): boolean {
+  if (!task.reviewTarget) return false
+  try {
+    return (JSON.parse(asset.metadataJson) as { outputKey?: unknown }).outputKey === REVIEW_REPORT_OUTPUT_KEY
+  } catch {
+    return false
+  }
+}
+
 function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
   const assets = deliveryAssetsForAcceptance(store, task)
   if ((task.taskType === 'content' || task.taskType === 'research') && assets.length === 0) {
@@ -503,7 +513,9 @@ function assertDeliveryAcceptable(store: AdeStore, task: Task): Asset[] {
         .prepare("UPDATE assets SET verification_status = 'missing_source' WHERE id = ?")
         .run(asset.id)
     }
-    const reason = deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
+    const reason = isReviewReportAsset(task, asset)
+      ? null
+      : deliveryRejectionReason(task, asset, (id) => store.getAsset(id))
     if (reason) throw new Error(reason)
     if (asset.kind === 'content_package' && task.accountTrackId) {
       const account = store.getAccountTrack(task.accountTrackId)
@@ -592,7 +604,8 @@ function blockReview(
 function registerQualityReport(store: AdeStore, task: Task, actor: string): void {
   if (!task.reviewTarget) return
   try {
-    registerDeliveredTaskReviewReport(store, task.id)
+    const registered = registerDeliveredTaskReviewReport(store, task.id)
+    if (!registered) throw new Error('REVIEW_REPORT_INVALID：缺少当前 Run 的 review-report/v1 质检报告，不能完成质检任务')
   } catch (error) {
     store.recordActivity({
       projectId: task.projectId,
@@ -604,6 +617,7 @@ function registerQualityReport(store: AdeStore, task: Task, actor: string): void
       reason: error instanceof Error ? error.message : String(error),
       after: { targetArtifactId: task.targetArtifactId }
     })
+    throw error
   }
 }
 
@@ -676,7 +690,7 @@ function validateReviewBeforeCommit(
   }
   const snapshotStale = taskInputSnapshotStalenessReason(store, current)
   if (snapshotStale) throw new Error(`无法验收：${snapshotStale}`)
-  const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id)[0]
+  const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id, undefined, { verifyFiles: true })[0]
   if (qualityBlocker) throw new Error(`${qualityBlocker.code}：${qualityBlocker.reason}`)
 
   if (current.taskType === 'publish') {
@@ -961,7 +975,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
 
   // Guard: entering 'done'
   if (toStatus === 'done') {
-    const qualityBlocker = taskQualityAcceptanceBlockers(store, existing.id)[0]
+    const qualityBlocker = taskQualityAcceptanceBlockers(store, existing.id, undefined, { verifyFiles: true })[0]
     if (qualityBlocker) {
       rejectTransition(store, existing, toStatus, actor, `${qualityBlocker.code}：${qualityBlocker.reason}`)
     }
@@ -1056,7 +1070,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
           if (!dependency.satisfied) throw new TaskDependencyBlockedError(dependency)
           const snapshotStale = taskInputSnapshotStalenessReason(store, current)
           if (snapshotStale) throw new Error(snapshotStale)
-          const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id)[0]
+          const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id, undefined, { verifyFiles: true })[0]
           if (qualityBlocker) throw new Error(`${qualityBlocker.code}：${qualityBlocker.reason}`)
         }
       }

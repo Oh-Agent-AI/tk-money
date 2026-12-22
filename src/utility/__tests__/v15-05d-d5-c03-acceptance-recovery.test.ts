@@ -215,8 +215,8 @@ describe('D5-C12/C14 · 返工额度与暂停恢复', () => {
       getSkills: () => [],
       runTask: async ({ store: current, taskId }) => {
         calls += 1
-        const task = current.updateTaskStatus(taskId, 'done', '质检执行完成')
-        const run = current.createAgentRun({ taskId, projectId, status: 'succeeded' })
+        const task = current.transitionTask({ taskId, toStatus: 'running', actor: 'coordinator', reason: '质检执行中' })
+        const run = current.createAgentRun({ taskId, projectId, status: 'running' })
         return { task, run }
       }
     })
@@ -229,7 +229,7 @@ describe('D5-C12/C14 · 返工额度与暂停恢复', () => {
       await new Promise((resolve) => setTimeout(resolve, 5))
     }
     expect(calls).toBe(1)
-    expect(store.getTask(reviewer.id)!.status).toBe('done')
+    expect(store.getTask(reviewer.id)!.status).toBe('running')
     bot.requestWorkflowScheduling(projectId)
     expect(calls).toBe(1)
     for (let index = 0; index < 100 && bot.status(projectId).state === 'running'; index += 1) {

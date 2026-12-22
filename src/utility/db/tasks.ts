@@ -7,10 +7,11 @@ import {
 import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration-wiring'
 import { emitTaskAcceptedEvent } from './manager-event-emit'
 import { parseTaskExecution } from '../../shared/execution'
-import { parseReviewTarget } from '../../shared/review-quality'
+import { parseReviewTarget, withReviewReportExecution } from '../../shared/review-quality'
+import { taskQualityAcceptanceBlockers } from './task-quality'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
-import { requiresHumanArtifactReview, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
+import { requiresHumanArtifactReview, reviewTask, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import type { AdeStore } from './store'
@@ -95,6 +96,11 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
     }
     if (target.reviewTarget?.required) {
       throw new Error('INVALID_DEPENDENCY_GRAPH：首版不允许必需质检任务再挂必需质检')
+    }
+    if (input.execution) {
+      const parsed = parseTaskExecution(input.execution)
+      if ('error' in parsed) throw new Error(parsed.error)
+      executionJson = JSON.stringify(withReviewReportExecution(parsed.execution))
     }
   }
   const dependsOnTaskIds = (input as CreateTaskInput & { dependsOnTaskIds?: string[] }).dependsOnTaskIds
@@ -467,6 +473,16 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
     )
   }
 
+  if (status === 'done' && existing.status !== 'done' && existing.reviewTarget) {
+    return reviewTask(store, {
+      taskId,
+      decision: 'approve',
+      actor: 'user',
+      candidateArtifactId: existing.targetArtifactId,
+      ...(summary !== undefined ? { feedback: summary } : {})
+    })
+  }
+
   // 05D D1-01：原始写入同样过工作流签收闸门——声明了工作流的任务没有成功的运行与真实交付时不能变成 done
   if (status === 'done' && existing.status !== 'done') {
     const workflowReason = workflowAcceptanceRejectionReason(store, existing)
@@ -522,6 +538,8 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
         }
         const snapshotStale = taskInputSnapshotStalenessReason(store, current)
         if (snapshotStale) throw new Error(`无法完成任务：${snapshotStale}`)
+        const qualityBlocker = taskQualityAcceptanceBlockers(store, current.id, undefined, { verifyFiles: true })[0]
+        if (qualityBlocker) throw new Error(`${qualityBlocker.code}：${qualityBlocker.reason}`)
       }
     }
 

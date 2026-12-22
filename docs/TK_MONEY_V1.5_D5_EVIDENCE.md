@@ -190,3 +190,22 @@
 - 尚未执行真实双 Runtime、付费生产、外部发布、桌面 E1–E5 或 MW19；本批没有调用真实 Agent 或产生费用。
 - 跨连接两种提交顺序已由真实事务入口验证；进程级高并发压力测试、100 条视频的真实性能基准未执行。
 - 质检重试/返工额度沿用项目 Manager Policy；连续相同缺陷的语义聚类未新增，避免在执行引擎中另造一套质量策略。
+
+
+### C 第一轮独立复审修复（C-01～C-05）
+
+| 编号 | 修复 | 实测证据 |
+|---|---|---|
+| C-01 | `updateTaskStatus(done)` 在同一事务内复用必需质检判据；质检 Q 的原始完成请求进入正式 `reviewTask` | 有候选/无候选两种绕过均拒绝，任务状态不变，产物共享、下游冻结与 `task_accepted` 事件均无新增 |
+| C-02 | 独立性统一核验生产/质检 Run 归属及隔离证据：双方独立原生 Session，或不同 `workerId` + 工作区且 active/completed 的 WorkerScope；Session 允许领取后建立，但发送前必须核验 | 同 Runtime 不同 Run、无隔离证据拒绝；两个独立 Codex 原生 Session 通过；最终签收再次复核身份 |
+| C-03 | 报告登记和最终目标签收复用 `fileSha256Sync` 分块计算真实文件摘要；核对完整候选、报告、证据、成功 Run、当前检查定义与绑定；看板摘要不做文件哈希 | 删除证据、替换报告、修改候选三种情况均拒绝；未篡改基线仍可签收 |
+| C-04 | 报告发现扫描当前 Run 全部交付；`review_report` 使用专用协议，不套用普通表格交付校验；缺失/损坏/证据无效在 Q 的正式签收事务中拒绝 | 普通文本报告不能经人工或原始入口完成 Q；合法 pass / changes_required / inconclusive 仍按各自语义交付 |
+| C-05 | 宿主为 Q 补齐 `review_evidence` 和 `review_report` 必需输出；真实 Prompt 注入检查定义、候选引用和报告协议；证据先引用交付键，登记后解析为真实 Artifact | 两个原生 Session 经真实 `runTaskExecutor` 生成候选、证据和报告，再依次完成 Q、D 验收；未手工构造最终报告 Artifact |
+
+| 命令 | 结果 |
+|---|---|
+| `tsc --noEmit -p tsconfig.node.json` / `tsconfig.web.json` | 通过 |
+| `electron-vite build` | 通过 |
+| D5 + 原生执行器 + 普通通用执行器/契约定向回归（23 文件） | 269/269 通过 |
+| 第一轮复审专项 `v15-05d-d5-c-review-fixes.test.ts` | 9/9 通过，含 C-05 真实执行器集成链路 |
+| 全量 `vitest run` | 2521 通过 / 4 跳过 / 2 失败，501.21 秒；2 项均为既有 macOS 路径与固定时钟基线失败 |

@@ -17,6 +17,7 @@ import type {
   TaskExecution
 } from '../../shared/contracts'
 import { enrichAgentTurnUsage } from '../../shared/usage-ledger'
+import { REVIEW_EVIDENCE_OUTPUT_KEY, REVIEW_REPORT_OUTPUT_KEY, REVIEW_REPORT_SCHEMA } from '../../shared/review-quality'
 import {
   genericExecutionContractError,
   MAX_OPTIONAL_ATTACHMENT_FILES,
@@ -28,7 +29,7 @@ import {
 } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
-import { assertTaskReviewSessionIndependent } from '../db/task-quality'
+import { assertTaskReviewSessionIndependent, listTaskReviewInstances } from '../db/task-quality'
 import type { RunCheckpoint, RunCheckpointBudget, RunCheckpointLease } from '../db/run-checkpoints'
 import { RunCheckpointLeaseFenceError } from '../db/run-checkpoints'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -145,7 +146,7 @@ const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
 type GenericOutput = OutputSpec & { kind: GenericOutputKind }
 
 export interface GenericPromptContext {
-  task: Pick<Task, 'title' | 'deliverable' | 'description' | 'acceptanceCriteria' | 'reviewFeedback'>
+  task: Pick<Task, 'title' | 'deliverable' | 'description' | 'acceptanceCriteria' | 'reviewFeedback' | 'reviewTarget'>
   outputs: readonly GenericOutput[]
   workspace: boolean
   acceptanceCriteria: readonly string[]
@@ -153,6 +154,7 @@ export interface GenericPromptContext {
   referencesText: string
   inputArtifacts?: readonly unknown[]
   omittedInputIds?: readonly string[]
+  reviewCandidateRef?: string
 }
 
 /**
@@ -164,7 +166,7 @@ export interface GenericPromptContext {
 export function buildGenericAgentPrompt(input: GenericPromptContext): string {
   const { task, outputs, workspace, acceptanceCriteria, project, referencesText } = input
   const multi = outputs.length > 1
-  const hasStructuredData = outputs.some(({ kind }) => kind === 'structured_data')
+  const hasStructuredData = outputs.some(({ kind, key }) => kind === 'structured_data' && key !== REVIEW_REPORT_OUTPUT_KEY)
   const lines = [
     workspace
       ? '你是通用任务执行代理，在受控工作区中按本次执行契约完成交付。'
@@ -180,6 +182,9 @@ export function buildGenericAgentPrompt(input: GenericPromptContext): string {
       ? `验收标准：${acceptanceCriteria.join('；')}`
       : '验收标准：正文非空，并与任务目标一致',
     task.reviewFeedback ? `上次退回意见：${task.reviewFeedback}` : '',
+    task.reviewTarget
+      ? `【独立质检协议】只检查本次宿主授权的候选${input.reviewCandidateRef ? `（${input.reviewCandidateRef}）` : ''}，不得读取其他候选或把角色名称当作独立身份。检查定义：${task.reviewTarget.checkDefinitionId ?? '未命名'}；必须逐项覆盖：${(task.reviewTarget.checkIds?.length ? task.reviewTarget.checkIds : ['delivery']).join('、')}。先交付 ${REVIEW_EVIDENCE_OUTPUT_KEY} 记录真实检查观察，再交付 ${REVIEW_REPORT_OUTPUT_KEY}，其 body 是 ${REVIEW_REPORT_SCHEMA} JSON：verdict 只能是 pass/changes_required/inconclusive；checks 每项包含 id、result、evidenceRefs；evidenceRefs 使用本次实际交付的产物 key（例如 ${REVIEW_EVIDENCE_OUTPUT_KEY}），宿主登记后解析为真实 Artifact ID。pass 必须全部通过；发现问题用 changes_required；环境不足用 inconclusive，不得编造证据。`
+      : '',
     project
       ? `项目：${project.name}；领域：${project.businessProfile.domain}；目标：${project.businessProfile.goal ?? '待确认'}`
       : '',
@@ -597,6 +602,9 @@ export async function executeGenericAgentTask(ctx: {
     ...(!multi ? firstOutput.acceptanceCriteria : [])
   ])]
   const omittedInputs = artifactInputs.references.filter(({ status }) => status === 'omitted')
+  const reviewCandidateRef = task.reviewTarget
+    ? listTaskReviewInstances(store, { reviewTaskId: task.id, activeOnly: true })[0]?.candidateRef
+    : undefined
   const prompt = buildGenericAgentPrompt({
     task,
     outputs,
@@ -605,7 +613,8 @@ export async function executeGenericAgentTask(ctx: {
     project,
     referencesText: references.text,
     inputArtifacts: artifactInputs.artifacts,
-    omittedInputIds: omittedInputs.map(({ id }) => id)
+    omittedInputIds: omittedInputs.map(({ id }) => id),
+    ...(reviewCandidateRef ? { reviewCandidateRef } : {})
   })
 
   const request = {
@@ -1008,18 +1017,21 @@ export async function executeGenericAgentTask(ctx: {
     }
     const { body } = delivery
     const manifest = kind === 'content_package' ? buildTextContentPackage(task.title, body) : null
-    const structured = kind === 'structured_data' ? parseStructuredDelivery(body) : null
+    const reviewReport = key === REVIEW_REPORT_OUTPUT_KEY && task.reviewTarget
+      ? JSON.parse(body) as unknown
+      : null
+    const structured = kind === 'structured_data' && !reviewReport ? parseStructuredDelivery(body) : null
     const csv = structured && format === 'csv' ? structuredDeliveryToCsv(structured) : null
-    const json = manifest ?? structured
+    const json = manifest ?? reviewReport ?? structured
     const extension = csv !== null ? 'csv' : json ? 'json' : kind === 'text' ? 'txt' : 'md'
     return {
       key, kind, required, filePath: join(runWorkDir, `${key}.${extension}`),
       text: csv ?? (json ? `${JSON.stringify(json)}\n` : `${body}\n`),
       frame: null,
-      dataMetadata: structured ? {
+      dataMetadata: reviewReport ? { reviewReport } : structured ? {
         structuredOutputFormat: format ?? 'json', source: structured.source, scope: structured.scope
       } : null,
-      outputLabel: manifest ? '文本内容包' : csv !== null ? 'CSV 数据' :
+      outputLabel: manifest ? '文本内容包' : csv !== null ? 'CSV 数据' : reviewReport ? '独立质检报告' :
         structured ? '结构化数据' : kind === 'text' ? '文本交付' : '文档交付',
       optionalAttachment
     }
