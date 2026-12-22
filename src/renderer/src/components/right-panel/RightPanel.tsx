@@ -6,13 +6,15 @@ import {
   Maximize2,
   Minimize2,
   Package,
-  PanelRightClose
+  PanelRightClose,
+  Users
 } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useUiShellStore, type InspectorTab } from '@renderer/store/useUiShellStore'
 import { BrowserWorkspaceView } from '@renderer/components/BrowserWorkspaceView'
 import { ReplicationStudio } from '@renderer/components/ReplicationStudio'
 import { BotSettingsPanel } from '@renderer/components/bot/BotSettingsPanel'
+import { ProjectGroupPanel } from '@renderer/components/board/ProjectGroupInfo'
 import { ProjectAssetsPanel } from './ProjectAssetsPanel'
 
 export interface RightPanelProps {
@@ -25,6 +27,10 @@ const BASE_TABS: { id: InspectorTab; label: string; icon: typeof Globe }[] = [
   { id: 'assets', label: '选品与资产', icon: Package },
   { id: 'bot', label: '管家配置', icon: Bot }
 ]
+
+const GROUP_TAB: { id: InspectorTab; label: string; icon: typeof Globe } = {
+  id: 'group', label: '群信息', icon: Users
+}
 
 const BLUEPRINT_TAB: { id: InspectorTab; label: string; icon: typeof Globe } = {
   id: 'blueprint',
@@ -43,16 +49,18 @@ export function RightPanel({
   const openRightPanel = useUiShellStore((s) => s.openRightPanel)
   const toggleRightPanelExpanded = useUiShellStore((s) => s.toggleRightPanelExpanded)
 
+  const groupInspector = useUiShellStore((s) => s.groupInspector)
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const benchmarks = useAdeStore((s) => s.benchmarks)
   const settingsOpen = useAdeStore((s) => s.settingsOpen)
   const closeRightPanel = useAdeStore((s) => s.closeRightPanel)
 
   if (!rightPanelOpen) return null
 
-  const tabs =
-    rightPanelTab === 'blueprint' || benchmarks.length > 0
-      ? [...BASE_TABS, BLUEPRINT_TAB]
-      : BASE_TABS
+  const tabs = [...BASE_TABS]
+  if (selectedProjectId && rightPanelTab === 'group') tabs.push(GROUP_TAB)
+  if (rightPanelTab === 'blueprint' || benchmarks.length > 0) tabs.push(BLUEPRINT_TAB)
+  const groupTarget = groupInspector?.projectId === selectedProjectId ? groupInspector : null
 
   return (
     <aside
@@ -74,8 +82,14 @@ export function RightPanel({
                 key={id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
-                onClick={() => openRightPanel(id)}
-                className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                onClick={() => {
+                  if (id === 'group' && selectedProjectId) {
+                    useUiShellStore.getState().openGroupInspector(selectedProjectId)
+                  } else openRightPanel(id)
+                }}
+                className={`py-1 rounded-md text-xs font-medium flex items-center transition-colors cursor-pointer shrink-0 ${
+                  tabs.length > 3 ? 'px-1.5 gap-1' : 'px-2 gap-1.5'
+                } ${
                   active
                     ? 'bg-selected text-foreground'
                     : 'text-fg-subtle hover:text-foreground hover:bg-hover'
@@ -123,6 +137,10 @@ export function RightPanel({
           <ProjectAssetsPanel />
         ) : rightPanelTab === 'bot' ? (
           <BotSettingsPanel />
+        ) : rightPanelTab === 'group' ? (
+          selectedProjectId
+            ? <ProjectGroupPanel key={selectedProjectId} projectId={selectedProjectId} target={groupTarget} />
+            : <p className="p-4 text-xs text-fg-muted">请先选择项目</p>
         ) : rightPanelTab === 'blueprint' ? (
           <ReplicationStudio />
         ) : (

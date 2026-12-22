@@ -58,7 +58,7 @@ describe('useUiShellStore', () => {
   })
 
   it('opens the project board on the requested tab and otherwise keeps the last tab', () => {
-    expect(useUiShellStore.getState().projectBoardTab).toBe('team')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
 
     // 目标与考核并进了看板：旧入口落到它的页签上
     useUiShellStore.getState().openProjectBoard('okr')
@@ -73,8 +73,8 @@ describe('useUiShellStore', () => {
 
     useUiShellStore.getState().setProjectBoardTab('board')
     expect(useUiShellStore.getState().projectBoardTab).toBe('board')
-    useUiShellStore.getState().openProjectBoard('team')
-    expect(useUiShellStore.getState().mainView).toBe('project-board')
-    expect(useUiShellStore.getState().projectBoardTab).toBe('team')
+    useUiShellStore.getState().setMainView('project-team')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
   })
 })

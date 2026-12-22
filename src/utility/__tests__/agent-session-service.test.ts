@@ -892,6 +892,13 @@ it('project group edits stay scoped; bound interactive sessions read live instru
   const result = editProjectGroup(store, { kind: 'group', projectId, title: '增长组', description: '调研' })
   expect(store.getProject(projectId)?.name).toBe(originalName)
   expect(readProjectGroup(store, projectId).title).toBe('增长组')
+  const savedManager = store.updateBotProfile({
+    projectId, name: '增长管家', tagline: '推进增长计划', instructions: '沿用项目管家设置'
+  })
+  const groupWithManager = readProjectGroup(store, projectId)
+  expect(groupWithManager.members.find(m => m.kind === 'manager')).toMatchObject({
+    displayName: savedManager.name, responsibility: savedManager.tagline
+  })
   expect(result.members.find(m => m.memberId === other.memberId)?.systemPrompt).toBe('')
   expect(JSON.stringify(listTeamMemberDirectory(store, projectId))).not.toContain('private-instruction')
   const session = await service.open({

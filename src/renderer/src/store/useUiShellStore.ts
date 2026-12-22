@@ -7,12 +7,13 @@ export type MainWorkspaceView =
   | 'asset-library'
   | 'chat'
   | 'project-board'
+  | 'project-team'
   | 'agent-session'
 
-/** 项目看板的页签：默认工作群（D5-E）、任务看板、本周期目标与考核、工单总览/详情（R4 M6-A）、CEO 收件箱（R4 M6-C）、项目设置 */
-export type ProjectBoardTab = 'team' | 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
+/** 项目看板内的任务、目标、工单、收件箱与项目设置页签。 */
+export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
 
-export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
+export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
 
@@ -112,6 +113,7 @@ export interface UiShellState {
   leftSidebarWidth: number
   rightPanelOpen: boolean
   rightPanelTab: InspectorTab
+  groupInspector: { projectId: string; memberId: string | null } | null
   rightPanelWidth: number
   rightPanelExpanded: boolean
   needsYouOpen: boolean
@@ -137,6 +139,7 @@ export interface UiShellState {
   toggleLeftSidebar: () => void
   setLeftSidebarWidth: (width: number) => void
   openRightPanel: (tab: InspectorTab) => void
+  openGroupInspector: (projectId: string, memberId?: string) => void
   closeRightPanel: () => void
   toggleRightPanel: () => void
   setRightPanelWidth: (width: number) => void
@@ -179,6 +182,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     leftSidebarWidth: initialPrefs.leftSidebarWidth,
     rightPanelOpen: false,
     rightPanelTab: 'assets',
+    groupInspector: null,
     rightPanelWidth: initialPrefs.rightPanelWidth,
     rightPanelExpanded: false,
     needsYouOpen: false,
@@ -188,7 +192,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
     memberChat: null,
-    projectBoardTab: 'team',
+    projectBoardTab: 'board',
     boardStages: initialPrefs.boardStages,
     boardCollaboration: initialPrefs.boardCollaboration,
     boardD5D: initialPrefs.boardD5D,
@@ -250,6 +254,13 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         persistCurrent({ rightPanelWidth: nextWidth })
       }
     },
+
+    openGroupInspector: (projectId, memberId) => set({
+      rightPanelOpen: true,
+      rightPanelTab: 'group',
+      rightPanelExpanded: false,
+      groupInspector: { projectId, memberId: memberId ?? null }
+    }),
 
     closeRightPanel: () =>
       set({
@@ -318,6 +329,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
         rightPanelOpen: false,
         rightPanelTab: 'assets',
+        groupInspector: null,
         rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH,
         rightPanelExpanded: false,
         needsYouOpen: false,
@@ -326,7 +338,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         agentMenuOpen: false,
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
-        projectBoardTab: 'team',
+        projectBoardTab: 'board',
         boardStages: false,
         boardCollaboration: false,
         boardD5D: false

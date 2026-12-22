@@ -1,7 +1,8 @@
-import { ProjectGroupInfo } from './ProjectGroupInfo'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AtSign,
+  ChevronRight,
+  Users,
   CircleAlert,
   CornerDownLeft,
   FolderKanban,
@@ -56,6 +57,7 @@ export interface TeamMessageRowProps {
   highlighted?: boolean
   onJumpToMessage?: (messageId: string) => void
   onReply?: (messageId: string) => void
+  onOpenMember?: (memberId: string) => void
   onOpenTask?: (taskId: string) => void
 }
 
@@ -65,6 +67,9 @@ export function TeamMessageRow(props: TeamMessageRowProps) {
 
   const botMessage = props.botMessage ?? resolveBotMessageForRow(message, {})
   const author = resolveTeamAuthor(message, props.members, props.botName, botMessage)
+  const member = props.members.find(m =>
+    m.projectId === projectId && m.id === message.authorMemberId && m.kind === author.kind
+  )
   const task = message.taskId
     ? props.tasks.find((t) => t.id === message.taskId && t.projectId === projectId) ?? null
     : null
@@ -87,6 +92,17 @@ export function TeamMessageRow(props: TeamMessageRowProps) {
       }`}
     >
       <div className="flex items-center gap-2 flex-wrap text-xs">
+        {member && member.kind !== 'user' && props.onOpenMember && (
+          <button
+            type="button"
+            aria-label={`查看 ${author.label} 的成员资料`}
+            title={member.shortId ? `${author.label} · #${member.shortId}` : author.label}
+            onClick={() => props.onOpenMember?.(member.id)}
+            className="grid size-7 shrink-0 place-items-center rounded-full bg-selected text-foreground cursor-pointer hover:bg-hover focus-visible:outline-2"
+          >
+            {Array.from(author.label)[0]}
+          </button>
+        )}
         <span className="font-semibold text-foreground" data-testid={`team-author-${message.id}`}>
           {author.label}
         </span>
@@ -205,7 +221,14 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const botActing = useBotStore((s) => s.acting)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
 
-  const members = useTeamStore((s) => s.members)
+  const groupTitle = useTeamStore(s => s.projectId === projectId ? s.groupTitle : null)
+  const teamMembers = useTeamStore((s) => s.members)
+  const members = useMemo(() => {
+    if (!botProfile || botProfile.projectId !== projectId) return teamMembers
+    return teamMembers.map(member => member.kind === 'manager' && member.projectId === projectId
+      ? { ...member, displayName: botProfile.name }
+      : member)
+  }, [botProfile, projectId, teamMembers])
   const messages = useTeamStore((s) => s.messages)
   const teamBotMessagesById = useTeamStore((s) => s.botMessagesById)
   const hasMore = useTeamStore((s) => s.hasMore)
@@ -319,7 +342,17 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     <div className="flex-1 min-h-0 flex flex-col bg-background text-foreground" data-testid="project-team-chat">
       <header className="px-4 py-2.5 border-b border-border bg-panel/70 space-y-2 shrink-0" data-testid="team-chat-header">
         <div className="flex items-center gap-3 flex-wrap">
-          <ProjectGroupInfo key={projectId} projectId={projectId} name={project?.name ?? '项目'} count={activeMembers.length} />
+          <button
+            type="button"
+            aria-label="群信息与设置"
+            className="flex items-center gap-2 min-w-0 max-w-full rounded-md px-2 py-1 hover:bg-hover cursor-pointer"
+            onClick={() => useUiShellStore.getState().openGroupInspector(projectId)}
+          >
+            <Users className="size-4 shrink-0 text-info-fg" aria-hidden="true" />
+            <strong className="truncate text-sm">{groupTitle ?? `${project?.name ?? '项目'} · 工作群`}</strong>
+            <span className="text-xs text-fg-muted shrink-0">成员 {activeMembers.length}</span>
+            <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+          </button>
 
           <div className="ml-auto flex items-center gap-1.5 flex-wrap">
             <button
@@ -465,6 +498,15 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                   onReply={(id) => {
                     useTeamStore.getState().setReplyTo(id)
                     textareaRef.current?.focus()
+                  }}
+                  onOpenMember={id => {
+                    const shell = useUiShellStore.getState()
+                    if (members.some(member => member.id === id && member.kind === 'manager')) {
+                      shell.setRightPanelExpanded(false)
+                      shell.openRightPanel('bot')
+                    } else {
+                      shell.openGroupInspector(projectId, id)
+                    }
                   }}
                   onOpenTask={openTeamTaskOnBoard}
                 />

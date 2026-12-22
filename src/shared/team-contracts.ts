@@ -362,10 +362,15 @@ export interface TeamQualityEvidenceView {
   unverifiedCheckIds: string[]
 }
 
+export type TeamMemberPresence = 'online' | 'busy' | 'blocked' | 'offline'
+
 export type GroupMember = import('./manager-contracts').TeamMemberSummary & {
   kind: TeamMemberView['kind']
   systemPrompt: string
+  presence: TeamMemberPresence
 }
+export const TEAM_AGENT_PROFILE_LIMITS = { name: 80, tagline: 120, instructions: 4000 } as const
+
 export interface ProjectGroup {
   title: string
   description: string

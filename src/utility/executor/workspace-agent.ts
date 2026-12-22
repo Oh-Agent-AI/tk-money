@@ -1,3 +1,4 @@
+import { withMemberInstructions } from '../db/team-member-lifecycle'
 import { createHash } from 'node:crypto'
 import { constants, copyFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -308,6 +309,7 @@ export async function runWorkspaceAgent(input: {
   resumeState?: WorkerWorkspaceResumeState
   beforeUsage?: (usage: { modelCalls: number; toolActions: number; wallClockMs: number }) => void
   /** AA-05-R：每轮模型调用前检查租约仍属于本尝试（围栏）。 */
+  readMemberInstructions?: () => string
   beforeTurn?: () => void
   /** AA-08-X：每个动作执行前核对协作租约仍有效（过期/被接管后不得继续写）。 */
   beforeAction?: () => void
@@ -912,7 +914,9 @@ export async function runWorkspaceAgent(input: {
           receipts: entry.receipts.map(stripLargePayload)
         })))}`)
       }
-      const prompt = [basePrompt, stateLines.join('\n')].join('\n')
+      const prompt = withMemberInstructions(
+        [basePrompt, stateLines.join('\n')].join('\n'), input.readMemberInstructions?.() ?? ''
+      )
 
       const responseSchema = z.union([
         z.object({ actions: z.array(actionSchema).min(1).max(limits.maxActionsPerTurn) }).strict(),

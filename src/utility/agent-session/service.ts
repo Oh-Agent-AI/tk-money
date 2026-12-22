@@ -1,4 +1,4 @@
-import { memberInstructions } from '../db/team-member-lifecycle'
+import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
@@ -822,11 +822,12 @@ export class AgentSessionService {
         `运行时 ${run.runtimeId} 暂不支持常驻 Agent 会话；当前支持：${AGENT_SESSION_RUNTIMES.join(', ')}`
       )
     }
-    if (!this.store.getTask(run.taskId)) {
+    const task = this.store.getTask(run.taskId)
+    if (!task) {
       throw new Error(`Task not found for agent run: ${run.taskId}`)
     }
-    const memberId = input.memberId?.trim() || undefined
-    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
+    const memberId = input.memberId?.trim() || resolveTaskAgentMember(this.store, task)?.id
+    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey ?? (input.memberId ? undefined : `task:${task.id}`)) : null
     if (memberId) {
       this.assertMemberActiveInProject(run.projectId, memberId)
     }
@@ -1537,6 +1538,13 @@ export class AgentSessionService {
     return input.effort !== undefined && (input.effort || null) !== (record.effort || null)
   }
 
+  sessionPresence(sessionId: string): import('../../shared/team-contracts').TeamMemberPresence {
+    const session = this.manager.get(sessionId)
+    if (!session || session.isClosed) return 'offline'
+    if (this.hasPendingPermission(sessionId)) return 'blocked'
+    return this.hasActiveUserTurn(sessionId) ? 'busy' : 'online'
+  }
+
   private hasActiveUserTurn(sessionId: string): boolean {
     return (this.pendingUserTurns.get(sessionId) ?? 0) > 0
   }
@@ -1937,14 +1945,12 @@ export class AgentSessionService {
         attemptId: turn.attemptId,
         ...(turn.repair ? { repair: true } : {})
       }
-      // Recheck after queueing. Keep instructions separate from the persisted user event.
+      // Recheck after queueing, including changes made while waiting for the host gate.
+      if (options.beforePrompt) await options.beforePrompt()
       const recipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
       if (recipient) {
-        const identity = memberInstructions(this.store, fresh.projectId, recipient)
-        if (identity && fresh.purpose === 'interactive') promptText = identity + '\n\n' + promptText
+        promptText = withMemberInstructions(promptText, memberInstructions(this.store, fresh.projectId, recipient))
       }
-      // 握手/排队窗口里宿主状态可能已变（暂停、停用、撤权）：Prompt 发出前由宿主最后复核一次
-      if (options.beforePrompt) await options.beforePrompt()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
       const nativeSessionId = session.sessionId

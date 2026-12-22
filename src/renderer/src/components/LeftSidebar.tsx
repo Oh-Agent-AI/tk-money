@@ -92,7 +92,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
 
   const theme = useUiShellStore((s) => s.theme)
   const toggleTheme = useUiShellStore((s) => s.toggleTheme)
-  const tab = useUiShellStore(s => s.projectBoardTab)
   const mainView = useUiShellStore((s) => s.mainView)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
@@ -165,7 +164,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const handleSelectProject = (projectId: string) => {
     void selectProject(projectId)
     if (mainView === 'global-board' || mainView === 'asset-library') {
-      useUiShellStore.getState().openProjectBoard('team')
+      setMainView('project-team')
     }
   }
 
@@ -344,7 +343,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     type="button"
                     onClick={() => {
                       if (mainView === 'global-board' || mainView === 'asset-library') {
-                        useUiShellStore.getState().openProjectBoard('team')
+                        setMainView('project-team')
                       }
                     }}
                     className="w-full h-[34px] px-2 rounded-lg text-left flex items-center justify-between gap-1.5 text-xs font-semibold text-foreground bg-surface hover:bg-hover transition-colors cursor-pointer"
@@ -413,14 +412,14 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     <button
                       type="button"
                       data-testid="nav-project-group"
-                      onClick={() => useUiShellStore.getState().openProjectBoard('team')}
+                      onClick={() => setMainView('project-team')}
                       className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded-md cursor-pointer ${
-                        mainView === 'project-board' && tab === 'team'
+                        mainView === 'project-team'
                           ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
                       }`}
                     >
                       <Users className="w-3.5 h-3.5 shrink-0" />
-                      项目群
+                      {getViewLabel('project-team')}
                     </button>
 
                     {/* 2. 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
@@ -430,7 +429,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       title="查看本项目任务看板、本周期目标与考核"
                       data-testid="nav-project-board"
                       className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'project-board' && tab !== 'team'
+                        mainView === 'project-board'
                           ? 'bg-selected text-foreground font-medium'
                           : 'text-fg-subtle hover:text-foreground hover:bg-hover'
                       }`}

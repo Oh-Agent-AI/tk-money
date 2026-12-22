@@ -1225,9 +1225,9 @@ export function createUtilityRuntime(options?: {
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
       // 交付表组装；本进程在推进时附带协调器实时细节。不是工作流任务 / 没有运行返回 null。
       case IPC_CHANNELS.GROUP_READ:
-        return readProjectGroup(store, String(asRecord(params).projectId ?? ''))
+        return readProjectGroup(store, String(asRecord(params).projectId ?? ''), id => agentSessions.sessionPresence(id))
       case IPC_CHANNELS.GROUP_EDIT:
-        return editProjectGroup(store, unwrapSingle<import('../shared/team-contracts').GroupEdit>(params))
+        return editProjectGroup(store, unwrapSingle<import('../shared/team-contracts').GroupEdit>(params), id => agentSessions.sessionPresence(id))
 
       case IPC_CHANNELS.TEAM_MEMBER_INVITE: {
         const rec = asRecord(params)

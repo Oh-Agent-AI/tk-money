@@ -1,3 +1,4 @@
+import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -617,6 +618,9 @@ export async function executeGenericAgentTask(ctx: {
     ...(reviewCandidateRef ? { reviewCandidateRef } : {})
   })
 
+  const member = resolveTaskAgentMember(store, task, ctx.collaborationGuard?.browserWorker?.workerId)
+  const readIdentity = () => member ? memberInstructions(store, task.projectId, member.id) : ''
+
   const request = {
     runtimeId: binding.runtimeId,
     prompt,
@@ -802,6 +806,7 @@ export async function executeGenericAgentTask(ctx: {
       const result = await runWorkspaceAgent({
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
         skillDocuments: references.skillDocuments,
+        readMemberInstructions: readIdentity,
         onCheckpoint: recordWorkerCheckpoint,
         beforeUsage: ctx.collaborationGuard?.onUsage,
         ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
@@ -814,6 +819,7 @@ export async function executeGenericAgentTask(ctx: {
         beforeAction: () => {
           if (signal.aborted) throw createAbortError('Generic run stopped before the next action')
           ctx.collaborationGuard?.beforeStep()
+          if (member) memberInstructions(store, task.projectId, member.id)
         },
         recordInputReads: (ranges) => {
           readRanges.clear()
@@ -885,6 +891,7 @@ export async function executeGenericAgentTask(ctx: {
         const sessions = ctx.agentSessions!
         const session = await sessions.openForRun({
           runId: run.id,
+          ...(member ? { memberId: member.id, contextKey: `task:${task.id}` } : {}),
           modelOverride: request.modelOverride,
           effort: request.effort,
           inputVersion,
@@ -953,7 +960,7 @@ export async function executeGenericAgentTask(ctx: {
       } else {
         // CLEANUP-03：multi 与单项一次性 CLI 只差交付 schema 对，调用与解析收尾共用；
         // 差异只在传输层（jsonSchema 文件 + stdout 提取由 runStructuredCli 完成）。
-        const result = await runGenericDeliveryCli(cliRunner, request, multi)
+        const result = await runGenericDeliveryCli(cliRunner, { ...request, prompt: withMemberInstructions(prompt, readIdentity()) }, multi)
         ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
           multi,
           data: result.data,

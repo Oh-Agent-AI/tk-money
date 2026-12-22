@@ -8,11 +8,13 @@ import { Pencil } from 'lucide-react'
 export function BotNameField({
   value,
   onCommit,
-  error
+  error,
+  maxLength = 24
 }: {
   value: string
   onCommit: (name: string) => void
   error: string | null
+  maxLength?: number
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
@@ -31,13 +33,14 @@ export function BotNameField({
 
   return (
     <div className="space-y-1">
-      <div className="text-[10px] text-fg-muted">名字（点一下就能改，最多 24 个字符）</div>
+      <div className="text-[10px] text-fg-muted">名字（点一下就能改，最多 {maxLength} 个字符）</div>
       {editing ? (
         <input
           ref={inputRef}
           type="text"
           value={draft}
-          maxLength={40}
+          maxLength={Math.max(40, maxLength)}
+          aria-label="名字"
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => {

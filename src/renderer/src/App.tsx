@@ -6,6 +6,7 @@ import { useOkrStore } from '@renderer/store/useOkrStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { LeftSidebar } from './components/LeftSidebar'
+import { ProjectTeamChatPanel } from './components/board/ProjectTeamChatPanel'
 import { ProjectBoardView } from './components/board/ProjectBoardView'
 import { GlobalPortfolioBoard } from './components/board/GlobalPortfolioBoard'
 import { ChatStream } from './components/chat/ChatStream'
@@ -30,6 +31,8 @@ function MainCanvas({ view }: { view: MainWorkspaceView }) {
       return <GlobalAssetLibrary />
     case 'chat':
       return <ChatStream />
+    case 'project-team':
+      return <ProjectTeamChatPanel />
     case 'project-board':
       return <ProjectBoardView />
     case 'agent-session':

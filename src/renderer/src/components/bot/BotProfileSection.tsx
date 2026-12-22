@@ -2,15 +2,16 @@ import { useEffect, useState } from 'react'
 import { Check, CircleAlert, Loader2, Save, Sparkles } from 'lucide-react'
 import type { BotProfile } from '@shared/contracts'
 import type { BotProfileTemplate } from '@shared/bot-profile'
-import { BOT_INSTRUCTIONS_MAX_LENGTH, BOT_PROFILE_TEMPLATES, BOT_TAGLINE_MAX_LENGTH } from '@shared/bot-profile'
+import { BOT_PROFILE_TEMPLATES } from '@shared/bot-profile'
 import { useBotStore } from '@renderer/store/useBotStore'
 import {
+  BOT_PROFILE_FIELD_LIMITS,
   firstProfileValidationError,
   needsTemplateConfirm,
   validateBotProfileDraft,
   type BotProfileDraft
 } from './bot-profile-helpers'
-import { BotNameField } from './BotNameField'
+import { AgentProfileFields } from './AgentProfileFields'
 
 const FLASH_AUTO_DISMISS_MS = 3000
 const TEMPLATE_CONFIRM_RESET_MS = 4000
@@ -96,64 +97,14 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
     <section className="rounded-xl border border-border bg-card p-3.5 space-y-3">
       <div className="text-xs font-semibold text-foreground">介绍</div>
 
-      {/* 名字：点一下就地编辑，提交到草稿，落库由「保存」统一完成 */}
-      <BotNameField
-        value={draft.name}
-        onCommit={(name) => setDraft((d) => ({ ...d, name }))}
-        error={validation.name}
+      <AgentProfileFields
+        draft={draft}
+        onChange={setDraft}
+        validation={validation}
+        limits={BOT_PROFILE_FIELD_LIMITS}
+        taglineLabel="一句话定位"
+        instructionsLabel="工作方式说明（绑定外部 Agent 时进入提示词）"
       />
-
-      {/* 一句话定位 */}
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor="bot-tagline" className="text-[10px] text-fg-subtle">
-            一句话定位
-          </label>
-          <span
-            className={`text-[10px] font-mono ${
-              validation.tagline ? 'text-danger-fg' : 'text-fg-muted'
-            }`}
-          >
-            {draft.tagline.length} / {BOT_TAGLINE_MAX_LENGTH}
-          </span>
-        </div>
-        <input
-          id="bot-tagline"
-          type="text"
-          value={draft.tagline}
-          onChange={(e) => setDraft((d) => ({ ...d, tagline: e.target.value }))}
-          placeholder="这个项目的 AI 项目经理：把目标拆成任务，派给执行 Agent，盯住进度和结果。"
-          className="w-full rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none"
-        />
-        {validation.tagline && <p className="text-[11px] text-danger-fg">{validation.tagline}</p>}
-      </div>
-
-      {/* 工作方式说明 */}
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor="bot-instructions" className="text-[10px] text-fg-subtle">
-            工作方式说明（绑定外部 Agent 时进入提示词）
-          </label>
-          <span
-            className={`text-[10px] font-mono ${
-              validation.instructions ? 'text-danger-fg' : 'text-fg-muted'
-            }`}
-          >
-            {draft.instructions.length} / {BOT_INSTRUCTIONS_MAX_LENGTH}
-          </span>
-        </div>
-        <textarea
-          id="bot-instructions"
-          rows={6}
-          value={draft.instructions}
-          onChange={(e) => setDraft((d) => ({ ...d, instructions: e.target.value }))}
-          placeholder="告诉 Bot 它是谁、按什么流程工作、怎么向你汇报…"
-          className="w-full resize-y rounded-lg bg-input border border-border focus:border-border-hover px-2.5 py-1.5 text-xs text-foreground placeholder:text-fg-muted focus:outline-none leading-relaxed"
-        />
-        {validation.instructions && (
-          <p className="text-[11px] text-danger-fg">{validation.instructions}</p>
-        )}
-      </div>
 
       {/* 用模板填充：只预填定位和工作方式，覆盖前先二次确认 */}
       <div className="flex items-center gap-1.5 flex-wrap">
@@ -204,7 +155,7 @@ export function BotProfileSection({ profile }: { profile: BotProfile | null }) {
       <div className="flex justify-end">
         <button
           type="button"
-          disabled={saving || !dirty || Boolean(validationError)}
+          disabled={!profile || saving || !dirty || Boolean(validationError)}
           onClick={() => void handleSave()}
           className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-opacity cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
             dirty && !validationError

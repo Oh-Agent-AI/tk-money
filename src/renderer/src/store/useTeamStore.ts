@@ -250,6 +250,7 @@ function botMessagesMap(messages: readonly BotMessage[]): Record<string, BotMess
 
 interface TeamStoreState extends TeamDraftSession {
   projectId: string | null
+  groupTitle: string | null
   members: TeamMemberView[]
   messages: TeamMessageView[]
   botMessagesById: Record<string, BotMessage>
@@ -282,6 +283,7 @@ interface TeamStoreState extends TeamDraftSession {
 
 const initialState = {
   projectId: null as string | null,
+  groupTitle: null as string | null,
   members: [] as TeamMemberView[],
   messages: [] as TeamMessageView[],
   botMessagesById: {} as Record<string, BotMessage>,
@@ -386,6 +388,11 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         set({ loading: false, error: '宿主团队接口不可用' })
         return
       }
+      // Group metadata is optional for the chat shell. It must not delay message loading.
+      void window.ade.team.group?.({ projectId }).then(({ title }) => {
+        if (isCurrent(gen, projectId) && get().groupTitle === null) set({ groupTitle: title })
+      }).catch(() => {})
+
       try {
         const membersPromise = window.ade.team.members(projectId).catch(() => [])
         const botPromise = loadBotMessages(projectId, gen, false)

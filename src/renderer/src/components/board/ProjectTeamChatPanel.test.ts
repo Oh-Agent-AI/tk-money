@@ -353,16 +353,19 @@ describe('ProjectTeamChatPanel 界面与计划卡', () => {
     expect(useUiShellStore.getState().mainView).toBe('chat')
   })
 
-  it('ProjectBoardView 默认工作群页签渲染工作群面板，原任务看板页签保留', () => {
+  it('项目看板保留任务页签，群聊单独渲染', () => {
     Object.assign(useUiShellStore.getInitialState(), {
       mainView: 'project-board',
-      projectBoardTab: 'team'
+      projectBoardTab: 'board'
     })
-    useUiShellStore.setState({ mainView: 'project-board', projectBoardTab: 'team' })
+    useUiShellStore.setState({ mainView: 'project-board', projectBoardTab: 'board' })
     const html = renderToStaticMarkup(createElement(ProjectBoardView))
-    expect(html).toContain('data-testid="project-board-tab-team"')
+    expect(html).not.toContain('data-testid="project-board-tab-team"')
     expect(html).toContain('data-testid="project-board-tab-board"')
-    expect(html).toContain('data-testid="project-team-chat"')
+    expect(html).not.toContain('data-testid="project-team-chat"')
+    const chat = renderToStaticMarkup(createElement(ProjectTeamChatPanel))
+    expect(chat).toContain('data-testid="project-team-chat"')
+    expect(chat).not.toContain('data-testid="project-board-tab-board"')
   })
 
   it('#2 / #9：选中 @成员后显示请求回复开关，仅任务内回执展示打开任务卡入口', () => {

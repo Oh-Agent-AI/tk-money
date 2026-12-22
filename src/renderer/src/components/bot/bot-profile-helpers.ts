@@ -23,25 +23,35 @@ export interface BotProfileDraftValidation {
 }
 
 /** 单字段校验提示；null 表示该字段没有问题。上限与规则来自契约常量与 spec §4.2 */
-export function validateBotProfileDraft(draft: BotProfileDraft): BotProfileDraftValidation {
+export type ProfileFieldLimits = Record<keyof BotProfileDraft, number>
+
+export const BOT_PROFILE_FIELD_LIMITS: ProfileFieldLimits = {
+  name: BOT_NAME_MAX_LENGTH,
+  tagline: BOT_TAGLINE_MAX_LENGTH,
+  instructions: BOT_INSTRUCTIONS_MAX_LENGTH
+}
+
+export function validateBotProfileDraft(
+  draft: BotProfileDraft, limits: ProfileFieldLimits = BOT_PROFILE_FIELD_LIMITS
+): BotProfileDraftValidation {
   const name = draft.name.trim()
   let nameError: string | null = null
   if (!name) {
     nameError = '名字不能为空'
-  } else if (name.length > BOT_NAME_MAX_LENGTH) {
-    nameError = `名字最多 ${BOT_NAME_MAX_LENGTH} 个字符`
+  } else if (name.length > limits.name) {
+    nameError = `名字最多 ${limits.name} 个字符`
   } else if (/\r|\n/.test(draft.name)) {
     nameError = '名字不能换行'
   }
 
   const taglineError =
-    draft.tagline.trim().length > BOT_TAGLINE_MAX_LENGTH
-      ? `一句话定位最多 ${BOT_TAGLINE_MAX_LENGTH} 个字符`
+    draft.tagline.trim().length > limits.tagline
+      ? `一句话定位最多 ${limits.tagline} 个字符`
       : null
 
   const instructionsError =
-    draft.instructions.trim().length > BOT_INSTRUCTIONS_MAX_LENGTH
-      ? `工作方式说明最多 ${BOT_INSTRUCTIONS_MAX_LENGTH} 个字符`
+    draft.instructions.trim().length > limits.instructions
+      ? `工作方式说明最多 ${limits.instructions} 个字符`
       : null
 
   return { name: nameError, tagline: taglineError, instructions: instructionsError }

@@ -12,13 +12,14 @@ export const DEFAULT_BOT_NAME = '项目管家'
 export const VIEW_EMOJI: Record<MainWorkspaceView, string> = {
   chat: '💬',
   'project-board': '📋',
+  'project-team': '👥',
   'agent-session': '🧪',
   'global-board': '📊',
   'asset-library': '🗂️'
 }
 
 /** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列 */
-export const PROJECT_VIEWS: MainWorkspaceView[] = ['chat', 'project-board', 'agent-session']
+export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board', 'agent-session', 'chat']
 
 /** 项目外的全局工作面 */
 export const GLOBAL_VIEWS: MainWorkspaceView[] = ['global-board', 'asset-library']
@@ -28,9 +29,8 @@ export const GLOBAL_SCOPE_LABEL = '全局总控'
 /** 顶栏作用域下拉里的分组标题，与左栏的小节标题是同一句 */
 export const PROJECT_SPACE_LABEL = '项目空间'
 
-/** 项目看板里的页签：默认工作群（D5-E）；任务看板、本周期目标与考核、项目设置保留原页签 */
+/** 项目看板的业务页签。 */
 export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
-  { id: 'team', label: '工作群' },
   { id: 'board', label: '任务看板' },
   { id: 'okr', label: '目标与考核' },
   { id: 'work-orders', label: '工单' },
@@ -47,6 +47,8 @@ export function getViewLabel(view: MainWorkspaceView, botName?: string | null): 
   switch (view) {
     case 'chat':
       return botName?.trim() || DEFAULT_BOT_NAME
+    case 'project-team':
+      return '项目群'
     case 'project-board':
       return '项目看板'
     case 'agent-session':

@@ -1,3 +1,4 @@
+import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -1716,6 +1717,11 @@ export function resolveCreativeBenchmark(
   }
 }
 
+function specialistPrompt(store: AdeStore, task: Task, prompt: string): string {
+  const member = resolveTaskAgentMember(store, task)
+  return member ? withMemberInstructions(prompt, memberInstructions(store, task.projectId, member.id)) : prompt
+}
+
 async function executeResearchTask(ctx: {
   store: AdeStore
   guardrails: GuardrailEngine
@@ -1856,7 +1862,7 @@ async function executeResearchTask(ctx: {
     store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
-      prompt: researchPromptLines.join('\n'),
+      prompt: specialistPrompt(store, task, researchPromptLines.join('\n')),
       jsonSchema: STORYBOARD_ENRICHMENT_JSON_SCHEMA,
       zodSchema: StoryboardEnrichmentSchema,
       workDir: runWorkDir,
@@ -2151,7 +2157,7 @@ async function executeCreativeTask(ctx: {
     store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
-      prompt: creativePrompt,
+      prompt: specialistPrompt(store, task, creativePrompt),
       jsonSchema: CREATIVE_SCRIPT_POLISH_JSON_SCHEMA,
       zodSchema: CreativeScriptPolishSchema,
       workDir: runWorkDir,
@@ -2478,7 +2484,7 @@ async function executeComplianceTask(ctx: {
     store.updateAgentRun(run.id, { promptReferences: references.references })
     const cliRes = await cliRunner({
       runtimeId: binding.runtimeId,
-      prompt: compliancePrompt,
+      prompt: specialistPrompt(store, task, compliancePrompt),
       jsonSchema: COMPLIANCE_AUDIT_JSON_SCHEMA,
       zodSchema: ComplianceAuditSchema,
       workDir: runWorkDir,
