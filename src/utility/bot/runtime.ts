@@ -53,8 +53,15 @@ import { createBotToolHandlers } from './tool-handlers'
 import { emitManagerEvent, runWorkflowLoop, type BotTaskRunner } from './workflow'
 import { emitProjectIdleEventIfNeeded } from './project-idle'
 import { getTasksStopSummary } from '../db/stop-block-guard'
-import { projectBotMessagesToTeam, touchBotMessageTeamProjection } from '../db/team-collaboration'
+import {
+  getTeamMessageById,
+  isRowAllowedInProjectAudience,
+  projectBotMessagesToTeam,
+  touchBotMessageTeamProjection,
+  type TeamBotSendOptions
+} from '../db/team-collaboration'
 import { emitTeamChangedHint } from '../db/team-deliveries'
+import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -733,10 +740,40 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return appendBotText(store, projectId, '已记住')
   }
 
+  function composeBotPromptWithTeamContext(
+    projectId: string,
+    text: string,
+    planOptions?: GoalPlanOptions & TeamBotSendOptions
+  ): string {
+    if (!planOptions?.teamOrigin) return text
+    const lines: string[] = []
+    if (planOptions.replyToId) {
+      const parentRow = store.db
+        .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+        .get(planOptions.replyToId, projectId) as Record<string, unknown> | undefined
+      if (parentRow && isRowAllowedInProjectAudience(store, parentRow)) {
+        const parentView = getTeamMessageById(store, projectId, planOptions.replyToId)
+        const excerpt = String(parentView?.body ?? '').trim().slice(0, 300)
+        if (excerpt) {
+          lines.push(`【回复群消息 ${planOptions.replyToId}】${excerpt}`)
+        }
+      }
+    }
+    if (planOptions.artifactRefs && planOptions.artifactRefs.length > 0) {
+      const refsLabel = planOptions.artifactRefs
+        .slice(0, 10)
+        .map((r) => `${r.artifactId}@v${r.versionNo}${r.shareId ? `(share:${r.shareId})` : ''}`)
+        .join(', ')
+      lines.push(`【引用产物】${refsLabel}`)
+    }
+    if (lines.length === 0) return text
+    return `${lines.join('\n')}\n\n${text}`
+  }
+
   async function send(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions & { teamOrigin?: boolean }
+    planOptions?: GoalPlanOptions & TeamBotSendOptions
   ): Promise<BotMessage[]> {
     const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
     store.ensureBotState(projectId)
@@ -757,6 +794,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       return created
     }
 
+    const promptText = composeBotPromptWithTeamContext(projectId, text, planOptions)
+
     // 项目显式开启 Manager 后，这条消息改走有界管理回合（SPEC V1.1 §3.3）；
     // 默认关闭，既有四意图分类路径完全不变。
     if (getManagerSettings(store, projectId).enabled) {
@@ -769,7 +808,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ref: userMessage.id,
         occurredAt: userMessage.createdAt,
         stateVersion: 0
-      }, { text })
+      }, { text: promptText })
       // 与后台事件同一套领取与完成判定（INT-15）：带上租约，处理中退出后由启动检查恢复
       const [claim] = claimManagerEvents(store, projectId, [eventId], turnId)
       if (!claim) {
@@ -794,10 +833,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () =>
             runner.run({
               projectId,
-              text,
+              text: promptText,
               binding,
               turnId,
-              paused: Boolean(store.getBotState(projectId)?.paused)
+              paused: Boolean(store.getBotState(projectId)?.paused),
+              ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
             })
           )
         )
@@ -819,7 +859,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
     let interpreted: InterpretResult
     try {
-      interpreted = await interpret({ store, projectId, text, binding, sessions: options.sessions })
+      interpreted = await interpret({ store, projectId, text: promptText, binding, sessions: options.sessions })
       assertUsableInterpretation(interpreted)
     } catch (err) {
       created.push(
@@ -838,7 +878,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       return created
     }
 
-    created.push(...handleInterpreted(turnDeps, projectId, text, interpreted, binding, planOptions))
+    created.push(...handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions))
     return created
   }
 
@@ -1014,6 +1054,13 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (outcome.markActed !== false) {
       store.markBotMessageActed(messageId)
       touchBotMessageTeamProjection(store, messageId)
+      if (action.type === 'confirm_plan') {
+        try {
+          syncTeamMemoryTrigger(store, { projectId, trigger: 'formal_confirm' })
+        } catch {
+          // 记忆同步投影失败不回滚正式计划确认
+        }
+      }
     }
     if (projectedInTeam && outcome.messages.length > 0) {
       projectBotMessagesToTeam(store, projectId, outcome.messages)

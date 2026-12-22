@@ -124,6 +124,13 @@ import type {
   TaskTimelineFilter,
   TaskTimelinePageView
 } from './team-contracts'
+import type { TeamMemorySettings } from './team-memory-contracts'
+
+export interface TeamMemorySettingsView {
+  projectId: string
+  workMemoryEnabled: boolean
+  settings: TeamMemorySettings
+}
 import type { TaskHandoffResultView } from './d5d-handoff-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
@@ -231,6 +238,8 @@ export const IPC_CHANNELS = {
   GROUP_EDIT: 'ade:team:groupEdit',
   TEAM_MEMBER_INVITE: 'ade:team:memberInvite',
   TEAM_MEMBER_DEACTIVATE: 'ade:team:memberDeactivate',
+  TEAM_MEMORY_SETTINGS_GET: 'ade:team:memorySettings:get',
+  TEAM_MEMORY_SETTINGS_UPDATE: 'ade:team:memorySettings:update',
   TEAM_CHANGED: 'ade:team:changed',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
@@ -554,6 +563,12 @@ export interface AdeRendererApi {
     editGroup(input: import('./team-contracts').GroupEdit): Promise<import('./team-contracts').ProjectGroup>
     inviteMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
     deactivateMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
+    getMemorySettings(projectId: string): Promise<TeamMemorySettingsView>
+    updateMemorySettings(input: {
+      projectId: string
+      workMemoryEnabled?: boolean
+      settings?: Partial<TeamMemorySettings>
+    }): Promise<TeamMemorySettingsView>
     onChanged(listener: (hint: TeamChangedHint) => void): () => void
   }
   executor: {

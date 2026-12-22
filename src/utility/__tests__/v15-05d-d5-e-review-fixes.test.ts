@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,13 +17,23 @@ import {
   sendTeamMessage
 } from '../db/team-collaboration'
 import {
+  TeamDeliveryDispatchError,
   TeamDeliveryEngine,
+  createSessionTeamDeliveryDriver,
   getTeamDelivery,
   reconcileTeamDelivery,
   subscribeTeamChangedHints,
   type TeamDeliveryDispatchInput,
   type TeamDeliveryDispatchReceipt
 } from '../db/team-deliveries'
+import { confirmCostAuthorization } from '../db/cost-authorization'
+import { createWorkerScope, revokeWorkerArtifactShare } from '../db/worker-collaboration'
+import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
+import { getTeamMemoryJobStats } from '../db/team-memory-jobs'
+import { listTeamDecisions } from '../db/team-decisions'
+import { updateManagerSettings } from '../db/manager-policy'
+import { genericDocumentExecution } from '../../shared/execution'
+import type { TeamMemorySettingsView } from '../../shared/ipc'
 import { ensureTeamContext, getTeamContext, setAgentSessionMemberBinding } from '../db/team-contexts'
 import { buildTeamContext } from '../db/team-work-context'
 import { assignTeamMemberTask, inviteTeamMember } from '../db/team-member-lifecycle'
@@ -710,5 +721,440 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     const settled = reconcileTeamDelivery(store, dId, { outcome: 'processed', turnRef: 'real-turn-1', replyText: '对账确认回复' })
     expect(settled.state).toBe('processed')
     expect(settled.turnRef).toBe('real-turn-1')
+  })
+})
+
+describe('D5-E 独立审计复现缺陷回归（P0 撤权/费用闭环、P1 Run 绑定/忙时续跑/上下文留痕/记忆入口）', () => {
+  it('审计 P0-1：撤销产物 Share 后，成员增量、MCP ade_team_read_messages 与 buildTeamContext 均隐藏正文并发 remove', async () => {
+    const dir = makeTempDir('audit-p0-share-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: '撤权共享项目', category: 'SaaS', projectDir: dir }).id
+    initializeTeamProject(store, pid)
+    const outsider = createAgentMember(store, pid, '其他成员')
+
+    const orderId = makeRestrictedOrder(store, pid, '共享撤权工单')
+    const hostSource = store.createTask({ projectId: pid, title: '工单承载任务', taskType: 'general', agentRole: 'research' })
+    const normalSource = store.createTask({ projectId: pid, title: '非受限来源任务', taskType: 'general', agentRole: 'research' })
+    const readerTask = store.createTask({ projectId: pid, title: '接收任务', taskType: 'general', agentRole: 'research' })
+    linkTask(store, {
+      orderId,
+      taskId: hostSource.id,
+      purpose: 'exploration',
+      question: '调研',
+      stopCondition: '完成'
+    })
+    const hostScope = createWorkerScope(store, {
+      orderId,
+      taskId: hostSource.id,
+      workerId: 'worker-source',
+      workspaceDir: join(dir, 'ws-src')
+    })
+    const sharedFile = join(dir, 'shared.md')
+    const sharedContent = '共享产物内容'
+    writeFileSync(sharedFile, sharedContent, 'utf8')
+    const asset = store.createAsset({
+      projectId: pid,
+      taskId: normalSource.id,
+      kind: 'document',
+      filePath: sharedFile,
+      sha256: createHash('sha256').update(sharedContent).digest('hex'),
+      versionNo: 1,
+      outputLabel: 'shared-doc',
+      verificationStatus: 'verified'
+    })
+    store.updateTask({ taskId: normalSource.id, targetArtifactId: asset.id })
+    store.updateTaskStatus(normalSource.id, 'done')
+    const shareId = 'wshare-audit-p0'
+    const now = new Date().toISOString()
+    store.db.prepare(`
+      INSERT INTO collab_artifact_shares (
+        id, project_id, order_id, source_scope_id, source_task_id, target_task_id,
+        artifact_id, artifact_version_no, artifact_sha256, series_key, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+    `).run(shareId, pid, orderId, hostScope.id, normalSource.id, readerTask.id, asset.id, asset.versionNo, asset.sha256, `artifact:${asset.id}`, now)
+
+    const secretText = 'REVOKED_SHARE_BODY_CANARY_42'
+    const sent = sendTeamMessage(store, {
+      send: {
+        projectId: pid,
+        clientRequestId: 'audit-p0-share-msg',
+        operationKind: 'message',
+        taskId: readerTask.id,
+        publishToProject: true,
+        text: secretText,
+        artifactRefs: [{ artifactId: asset.id, versionNo: asset.versionNo, sha256: asset.sha256, shareId }]
+      }
+    })
+    expect(sent.status).toBe('stored')
+    const beforeRevoke = listTeamIncrementalMessages(store, { projectId: pid, afterChangeSeq: 0, viewerMemberId: outsider.id })
+    expect(beforeRevoke.items.some((i) => i.message?.id === sent.messageId)).toBe(true)
+    const cursorBeforeRevoke = beforeRevoke.nextAfterChangeSeq
+
+    // 撤销 Share
+    revokeWorkerArtifactShare(store, { shareId, actor: 'ceo', reason: '收回外发权限' })
+
+    // 1) 从 0 拉取成员增量：不再返回正文，返回 remove
+    const fromZero = listTeamIncrementalMessages(store, { projectId: pid, afterChangeSeq: 0, viewerMemberId: outsider.id })
+    expect(fromZero.removedMessageIds).toContain(sent.messageId)
+    expect(JSON.stringify(fromZero.items)).not.toContain(secretText)
+
+    // 2) 从撤销前游标续拉：也能收到无正文 remove 失效事件
+    const deltaAfter = listTeamIncrementalMessages(store, { projectId: pid, afterChangeSeq: cursorBeforeRevoke, viewerMemberId: outsider.id })
+    expect(deltaAfter.removedMessageIds).toContain(sent.messageId)
+    expect(JSON.stringify(deltaAfter.items)).not.toContain(secretText)
+
+    // 3) buildTeamContext 也不泄露正文
+    const ctxBundle = buildTeamContext(store, { member: outsider.id, contextKey: 'default' })
+    expect(JSON.stringify(ctxBundle.teamDelta)).not.toContain(secretText)
+
+    // 4) 真实 MCP ade_team_read_messages 同样不返回正文
+    const session = store.createAgentSession({ projectId: pid, agentRole: 'research', runtimeId: 'cli_codex', nativeSessionId: 'nat-audit-p0' })
+    setAgentSessionMemberBinding(store, session.id, outsider.id, 'default')
+    const mcp = new AdeMcpHost({
+      store,
+      getSessionState: (sid) => {
+        const s = store.getAgentSession(sid)
+        return s ? { session: s, activeTurn: { runId: null, aborted: false, turnId: 't-p0' }, capabilityPassport: null, workspaceRoot: dir, stopBlocked: false } : null
+      }
+    })
+    cleanups.push(() => mcp.close())
+    const srv = await mcp.issueSessionConfig(session.id)
+    const token = srv.headers.find((h) => h.name.toLowerCase() === 'authorization')!.value.slice('Bearer '.length)
+    const resp = await fetch(srv.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ade_team_read_messages', arguments: { afterChangeSeq: 0 } } })
+    })
+    const body = await resp.json() as { result: { content: Array<{ text: string }> } }
+    expect(body.result.content[0]!.text).not.toContain(secretText)
+  })
+
+  it('审计 P0-2：定向投递并发调用经原子预占与订阅扣次闭环，不重复消费同一余额，before_send 失败释放预占', async () => {
+    const dir = makeTempDir('audit-p0-cost-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: '并发费用闭环', category: 'SaaS' }).id
+    initializeTeamProject(store, pid)
+    const mA = createAgentMember(store, pid, '成员甲', 'research', 'cli_codex')
+    const mB = createAgentMember(store, pid, '成员乙', 'research', 'cli_codex')
+
+    // 1) 按量付费：总额度 $1，单次上限 $1 → 并发两位成员只能有一位获准预占并调用
+    confirmCostAuthorization(store, {
+      projectId: pid,
+      billingMode: 'pay_as_you_go',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 1,
+      perCallCapUsd: 1,
+      perCallCapEvidenceRef: 'audit-p0-cap-evidence'
+    })
+    const msg = sendTeamMessage(store, {
+      send: {
+        projectId: pid,
+        clientRequestId: 'audit-p0-payg',
+        operationKind: 'message',
+        text: '请两位同时核对',
+        mentionIds: [mA.id, mB.id],
+        requestReply: true
+      }
+    })
+    expect(msg.deliveryIds).toHaveLength(2)
+
+    const dispatchedMembers: string[] = []
+    const engine = new TeamDeliveryEngine(store, {
+      driver: {
+        async dispatch(input) {
+          dispatchedMembers.push(input.memberId)
+          return { turnRef: `turn-${input.memberId}`, replyText: 'ok' }
+        }
+      },
+      authorizeSpend: (input) => {
+        const res = authorizeTeamDeliveryCall(store, input)
+        return res.ok ? { ok: true, handle: res.spend } : { ok: false, reasonCode: res.reasonCode, reason: res.reason }
+      },
+      settleSpend: (handle, outcome, err) => {
+        recordTeamDeliveryCallResult(store, handle as ManagerCallSpend, { outcome, ...(err ? { error: err } : {}) })
+      }
+    })
+
+    const summary = await engine.pump(pid)
+    expect(dispatchedMembers).toHaveLength(1)
+    expect(summary.processedIds).toHaveLength(1)
+    expect(summary.blockedIds).toHaveLength(1)
+    expect(getTeamDelivery(store, summary.blockedIds[0]!)?.reasonCode).toBe('COST_CAP_EXCEEDED')
+    const reservedCount = Number((store.db.prepare(
+      "SELECT COUNT(*) AS n FROM production_cost_reservations WHERE project_id = ? AND tool_name = 'team_delivery_dispatch' AND status = 'reserved'"
+    ).get(pid) as { n: number }).n)
+    expect(reservedCount).toBe(1)
+
+    // 2) 订阅模式：日上限 1 次，before_send 失败撤销扣次，重试成功后再并发第二人应被限流
+    const pid2 = store.createProject({ name: '订阅限流闭环', category: 'SaaS' }).id
+    initializeTeamProject(store, pid2)
+    const sA = createAgentMember(store, pid2, '订阅甲', 'research', 'cli_codex')
+    const sB = createAgentMember(store, pid2, '订阅乙', 'research', 'cli_codex')
+    confirmCostAuthorization(store, {
+      projectId: pid2,
+      billingMode: 'subscription',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0,
+      subscriptionSource: 'codex-pro',
+      subscriptionDailyCallLimit: 1
+    })
+    const mSub1 = sendTeamMessage(store, {
+      send: { projectId: pid2, clientRequestId: 'audit-sub-1', operationKind: 'message', text: '第一次失败再重试', mentionIds: [sA.id], requestReply: true }
+    })
+    let failFirst = true
+    const subEngine = new TeamDeliveryEngine(store, {
+      driver: {
+        async dispatch(input) {
+          if (failFirst) {
+            failFirst = false
+            throw new TeamDeliveryDispatchError('before_send', '本地会话未启动', 'SESSION_START_FAILED')
+          }
+          return { turnRef: `turn-sub-${input.memberId}`, replyText: '订阅答复' }
+        }
+      },
+      authorizeSpend: (input) => {
+        const res = authorizeTeamDeliveryCall(store, input)
+        return res.ok ? { ok: true, handle: res.spend } : { ok: false, reasonCode: res.reasonCode, reason: res.reason }
+      },
+      settleSpend: (handle, outcome, err) => {
+        recordTeamDeliveryCallResult(store, handle as ManagerCallSpend, { outcome, ...(err ? { error: err } : {}) })
+      }
+    })
+    await subEngine.pump(pid2)
+    expect(getTeamDelivery(store, mSub1.deliveryIds[0]!)?.state).toBe('queued')
+    // before_send 失败后未占日限额，重排可正常完成
+    await subEngine.pump(pid2)
+    expect(getTeamDelivery(store, mSub1.deliveryIds[0]!)?.state).toBe('processed')
+    // 第二人再调用应触发 SUBSCRIPTION_CALL_LIMIT_EXCEEDED
+    const mSub2 = sendTeamMessage(store, {
+      send: { projectId: pid2, clientRequestId: 'audit-sub-2', operationKind: 'message', text: '超日限额', mentionIds: [sB.id], requestReply: true }
+    })
+    await subEngine.pump(pid2)
+    expect(getTeamDelivery(store, mSub2.deliveryIds[0]!)).toMatchObject({ state: 'blocked', reasonCode: 'COST_SUBSCRIPTION_QUOTA_EXHAUSTED' })
+  })
+
+  it('审计 P1-1：绑定 Run 的 task_run 追问透传 runId 成功发出，且忙时排队在首条完成后自动续跑', async () => {
+    const dir = makeTempDir('audit-p1-run-queue-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: 'Run与队列项目', category: 'SaaS', projectDir: dir }).id
+    initializeTeamProject(store, pid)
+    const member = createAgentMember(store, pid, '执行员', 'research', 'cli_codex')
+    const task = store.createTask({ projectId: pid, title: '绑定Run任务', taskType: 'general', agentRole: 'research' })
+    assignTeamMemberTask(store, { projectId: pid, taskId: task.id, memberId: member.id })
+    const run = store.createAgentRun({ projectId: pid, taskId: task.id, agentRole: 'research', runtimeId: 'cli_codex', status: 'running' })
+
+    const promptsReceived: string[] = []
+    const sessions = new AgentSessionService(store, {
+      dataDir: dir,
+      mcpEnabled: false,
+      createSession: () => {
+        const handle: AgentSessionHandle = {
+          sessionId: 'native-run-1',
+          isClosed: false,
+          capabilities: { streams: false, structuredOutput: false },
+          start: async () => ({ sessionId: 'native-run-1' }),
+          prompt: async (text) => {
+            promptsReceived.push(text)
+            return { stopReason: 'end_turn', text: '已结合 Run 回复' }
+          },
+          close: () => undefined,
+          waitForExit: async () => undefined
+        }
+        return handle
+      }
+    })
+    cleanups.push(() => { void sessions.closeAllAndWait(200) })
+
+    // 1) 绑定 Run 的定向追问：createSessionTeamDeliveryDriver 透传 runId 给 sessions.send，不再被 task_run 校验拒绝
+    const runMsg = sendTeamMessage(store, {
+      send: {
+        projectId: pid,
+        clientRequestId: 'audit-p1-run-msg',
+        operationKind: 'message',
+        taskId: task.id,
+        runId: run.id,
+        text: '请汇报该 Run 当前进展',
+        mentionIds: [member.id],
+        requestReply: true
+      }
+    })
+    const runEngine = new TeamDeliveryEngine(store, {
+      driver: createSessionTeamDeliveryDriver(sessions)
+    })
+    await runEngine.pump(pid)
+    expect(getTeamDelivery(store, runMsg.deliveryIds[0]!)?.state).toBe('processed')
+    expect(promptsReceived).toHaveLength(1)
+
+    // 2) 忙时排队自动续跑：首条处理中时第二条被 skip，首条完成后自动唤醒执行第二条
+    const firstStarted = deferred<void>()
+    const releaseFirst = deferred<void>()
+    const handledMessageIds: string[] = []
+    const queueEngine = new TeamDeliveryEngine(store, {
+      driver: {
+        async dispatch(input) {
+          handledMessageIds.push(input.messageId)
+          if (handledMessageIds.length === 1) {
+            firstStarted.resolve()
+            await releaseFirst.promise
+          }
+          return { turnRef: `turn-q-${handledMessageIds.length}`, replyText: `答复-${handledMessageIds.length}` }
+        }
+      }
+    })
+    const q1 = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'audit-q1', operationKind: 'message', text: '第一条忙时消息', mentionIds: [member.id], requestReply: true }
+    })
+    const pFirst = queueEngine.pump(pid)
+    await firstStarted.promise
+
+    const q2 = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'audit-q2', operationKind: 'message', text: '第二条排队消息', mentionIds: [member.id], requestReply: true }
+    })
+    const busy = await queueEngine.pump(pid)
+    expect(busy.skippedCount).toBeGreaterThanOrEqual(1)
+    expect(getTeamDelivery(store, q2.deliveryIds[0]!)?.state).toBe('queued')
+
+    releaseFirst.resolve()
+    await pFirst
+
+    // 不再手动调第二遍 pump，q2 应自动被续跑完成
+    await vi.waitFor(() => {
+      expect(getTeamDelivery(store, q2.deliveryIds[0]!)?.state).toBe('processed')
+    })
+    expect(handledMessageIds).toEqual([q1.messageId, q2.messageId])
+  })
+
+  it('审计 P1-2：群发言向管家透传来源 ID/回复/产物引用；投递装入增量且不跳过截断变更；团队记忆触发与设置 IPC 可用', async () => {
+    const dir = makeTempDir('audit-p1-ctx-mem-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: '上下文与记忆项目', category: 'SaaS' }).id
+    initializeTeamProject(store, pid)
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: pid })
+    confirmCostAuthorization(store, {
+      projectId: pid,
+      billingMode: 'free',
+      allowedRuntimeIds: ['cli_codex'],
+      extraSpendCapUsd: 0
+    })
+    updateManagerSettings(store, pid, {
+      enabled: true,
+      policy: { autoDispatchApprovedTasks: true }
+    })
+
+    const task = store.createTask({
+      projectId: pid,
+      title: '可派发任务',
+      taskType: 'general',
+      agentRole: 'research',
+      execution: genericDocumentExecution()
+    })
+    const asset = store.createAsset({
+      projectId: pid,
+      taskId: task.id,
+      kind: 'document',
+      filePath: join(dir, 'brief.md'),
+      sha256: '11'.repeat(32)
+    })
+    const parent = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'audit-parent', operationKind: 'message', text: '前置需求：优先做移动端方案' }
+    })
+
+    const capturedPrompts: string[] = []
+    let callCount = 0
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      cliRunnerOverride: (async (args: { prompt: string }) => {
+        capturedPrompts.push(args.prompt)
+        callCount += 1
+        if (callCount === 1) {
+          return {
+            data: {
+              reply: '同意派发',
+              actions: [{
+                actionId: 'audit-dispatch-1',
+                targetRef: task.id,
+                expectedVersion: 1,
+                reason: '按群内回复推进',
+                action: { kind: 'dispatch_task', payload: { taskId: task.id } }
+              }]
+            },
+            raw: '{}',
+            stderr: ''
+          }
+        }
+        return { data: { reply: '已记录回执', actions: [] }, raw: '{}', stderr: '' }
+      }) as never
+    })
+
+    const routed = await routeTeamSend(store, bot, {
+      projectId: pid,
+      clientRequestId: 'audit-group-reply',
+      operationKind: 'message',
+      text: '按这条前置需求推进任务',
+      replyToId: parent.messageId,
+      artifactRefs: [{ artifactId: asset.id, versionNo: asset.versionNo, sha256: asset.sha256 }]
+    })
+    expect(routed.status).toBe('stored')
+    expect(capturedPrompts[0]).toContain('前置需求：优先做移动端方案')
+    expect(capturedPrompts[0]).toContain(`${asset.id}@v${asset.versionNo}`)
+    const decisions = listTeamDecisions(store, pid)
+    expect(decisions.some((d) => d.sourceMessageId === routed.messageId)).toBe(true)
+
+    // 投递装入未读上下文，且在超过 12 条上限截断时只推进到实际装入的 changeSeq
+    const member = createAgentMember(store, pid, '上下文成员')
+    for (let i = 1; i <= 15; i += 1) {
+      sendTeamMessage(store, {
+        send: { projectId: pid, clientRequestId: `delta-${i}`, operationKind: 'message', text: `增量讨论条目-${i}` }
+      })
+    }
+    const askAfterBurst = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'delta-ask', operationKind: 'message', text: '请总结最新进展', mentionIds: [member.id], requestReply: true }
+    })
+    const burstPrompts: string[] = []
+    const burstEngine = new TeamDeliveryEngine(store, {
+      driver: {
+        async dispatch(input) {
+          burstPrompts.push(input.prompt)
+          return { turnRef: 'turn-burst', replyText: '收到' }
+        }
+      }
+    })
+    await burstEngine.pump(pid)
+    expect(burstPrompts[0]).toContain('<team-context')
+    const maxSeqBeforeReply = Number((store.db.prepare(
+      'SELECT MAX(change_seq) AS m FROM team_changes WHERE project_id = ? AND message_id = ?'
+    ).get(pid, askAfterBurst.messageId) as { m: number }).m)
+    const appliedAfterBurst = getTeamContext(store, pid, member.id, 'default')!.lastAppliedChangeSeq
+    // 因 15 条超过单次 12 条装入上限，游标绝不越过截断点跳到第 16 条
+    expect(appliedAfterBurst).toBeLessThan(maxSeqBeforeReply)
+
+    // 团队记忆设置 IPC + TEAM_SEND 触发宿主零模型投影
+    const util = createUtilityRuntime({ dbPath: join(dir, 'mem-ipc.sqlite'), dataDir: dir, skillsDir: join(process.cwd(), 'skills') })
+    cleanups.push(() => { try { util.store.close() } catch { /* ignore */ } })
+    const mpid = util.store.createProject({ name: '记忆设置项目', category: 'SaaS' }).id
+    const get1 = (await util.handleRequest({
+      id: 'm1', method: IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET, params: { projectId: mpid }
+    })).result as TeamMemorySettingsView
+    expect(get1.workMemoryEnabled).toBe(false)
+    expect(get1.settings.generateLearnedMemory).toBe(false)
+
+    const upd = (await util.handleRequest({
+      id: 'm2',
+      method: IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE,
+      params: { projectId: mpid, workMemoryEnabled: true, settings: { useLearnedMemory: false, paused: true } }
+    })).result as TeamMemorySettingsView
+    expect(upd.workMemoryEnabled).toBe(true)
+    expect(upd.settings.useLearnedMemory).toBe(false)
+    expect(upd.settings.paused).toBe(true)
+
+    await util.handleRequest({
+      id: 'm3',
+      method: IPC_CHANNELS.TEAM_SEND,
+      params: { projectId: mpid, clientRequestId: 'mem-trig-1', operationKind: 'message', text: '同步触发记忆计数' }
+    })
+    expect(getTeamMemoryJobStats(util.store, mpid).hostProjectionCount).toBeGreaterThanOrEqual(1)
   })
 })

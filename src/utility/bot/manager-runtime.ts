@@ -404,6 +404,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     budgetOverride?: ManagerTurnBudget
     /** AA-05：步骤级检查点回调，由事件分发器落库 */
     onCheckpoint?: (snapshot: ManagerTurnCheckpointSnapshot) => void
+    /** D5-E E5：群发言触发 Manager 回合时的来源 team_messages.id，供正式决策留痕关联 */
+    teamSourceMessageId?: string | null
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -614,6 +616,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         policy: settings.policy,
         budget: input.budgetOverride ?? options.budget,
         ...(input.onCheckpoint ? { onCheckpoint: input.onCheckpoint } : {}),
+        ...(input.teamSourceMessageId ? { teamSourceMessageId: input.teamSourceMessageId } : {}),
         ...(options.now !== undefined ? { now: options.now } : {}),
         // 事件重试时同内容返回首次原回执、异内容冲突，均不执行且不占工具预算（INT-15）
         findActionRecord: (actionId) => findManagerActionRecord(options.store, input.projectId, actionId),

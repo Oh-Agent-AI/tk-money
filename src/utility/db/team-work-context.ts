@@ -30,7 +30,7 @@ import type {
   UnifiedTeamMemoryContext,
   UnifiedTeamMemorySection
 } from '../../shared/team-memory-contracts'
-import { listTeamChanges, getTeamMessageById } from './team-collaboration'
+import { listTeamChanges, getTeamMessageById, isRowAllowedForMemberAudience } from './team-collaboration'
 import { getMemberWorkDigest, getTeamBrief, getTeamDigest, listMemoryIndex, saveTeamDigest } from './team-memory'
 import { getTeamMemorySettings } from './team-memory-settings'
 import { isApprovedRetroMemory, selectMemoryForPrompt } from '../memory/prompt-memory'
@@ -185,27 +185,7 @@ function canSeeMessageRow(
   grantedRestrictedTaskIds: readonly string[]
 ): boolean {
   if (String(row.project_id) !== projectId) return false
-  const visibility = String(row.visibility)
-  const taskId = row.task_id == null ? null : String(row.task_id)
-  const mentions = parseJsonArray<string>(row.mention_ids_json)
-  if (visibility === 'project' && row.published_to_project_at != null) {
-    if (isRestrictedTask(store, taskId)) return taskId !== null && grantedRestrictedTaskIds.includes(taskId)
-    return true
-  }
-  if (visibility === 'restricted') {
-    return taskId !== null && grantedRestrictedTaskIds.includes(taskId)
-  }
-  if (visibility === 'task') {
-    if (isRestrictedTask(store, taskId)) return taskId !== null && grantedRestrictedTaskIds.includes(taskId)
-    return (
-      (taskId !== null && grantedTaskIds.includes(taskId)) ||
-      (taskId !== null && taskId === boundTaskId) ||
-      mentions.includes(memberId) ||
-      String(row.author_member_id ?? '') === memberId ||
-      String(row.principal_id) === memberId
-    )
-  }
-  return false
+  return isRowAllowedForMemberAudience(store, row, memberId, grantedTaskIds, grantedRestrictedTaskIds, boundTaskId)
 }
 
 function canSeeView(
@@ -216,7 +196,7 @@ function canSeeView(
   grantedTaskIds: readonly string[],
   grantedRestrictedTaskIds: readonly string[]
 ): boolean {
-  const row = store.db.prepare('SELECT project_id, visibility, task_id, mention_ids_json, published_to_project_at, author_member_id, principal_id FROM team_messages WHERE id = ? AND project_id = ?')
+  const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
     .get(msg.id, msg.projectId) as SqlRow | undefined
   if (!row) return false
   return canSeeMessageRow(store, row, msg.projectId, memberId, boundTaskId, grantedTaskIds, grantedRestrictedTaskIds)

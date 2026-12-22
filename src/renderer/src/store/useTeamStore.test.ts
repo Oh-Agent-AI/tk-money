@@ -500,4 +500,59 @@ describe('team message pure helpers', () => {
     expect(useTeamStore.getState().lastSentTaskId).toBe('task-restricted-1')
     expect(describeTeamReceipt(useTeamStore.getState().lastReceipt)).toContain('关联任务讨论区')
   })
+
+  it('审计 UI-1 & UI-2：首屏以 latestChangeSeq 建游标不拉旧历史，切项目往返或改选任务时旧回执不清空新 taskId', async () => {
+    const m51 = makeMessage({ id: 'm51', projectId: 'proj-a', seq: 51, body: '最新页第一条' })
+    const m100 = makeMessage({ id: 'm100', projectId: 'proj-a', seq: 100, body: '最新一条' })
+    const sendA = deferred<TeamReceipt>()
+    const incremental = vi.fn(async (_pid: string, afterSeq = 0) => ({
+      items: [],
+      removedMessageIds: [],
+      nextAfterChangeSeq: afterSeq,
+      hasMore: false
+    }))
+    vi.stubGlobal('window', {
+      ade: {
+        team: {
+          members: vi.fn(async (pid: string) => [makeMember({ projectId: pid })]),
+          list: vi.fn(async (input: { projectId: string }) => ({
+            items: input.projectId === 'proj-a' ? [m51, m100] : [],
+            nextCursor: input.projectId === 'proj-a' ? 'before:51' : undefined,
+            hasMore: input.projectId === 'proj-a',
+            latestChangeSeq: input.projectId === 'proj-a' ? 100 : 0
+          })),
+          send: vi.fn((input: TeamSend) =>
+            input.projectId === 'proj-a' ? sendA.promise : Promise.resolve(makeReceipt())
+          ),
+          changes: vi.fn(async () => []),
+          incremental
+        },
+        bot: { listMessages: vi.fn(async () => []) }
+      }
+    })
+
+    // UI-2：首次进入 proj-a，lastChangeSeq 直接从 page.latestChangeSeq=100 起步，不会从 0 拉回 1..50 旧历史
+    await useTeamStore.getState().openProject('proj-a')
+    expect(useTeamStore.getState().messages.map((m) => m.id)).toEqual(['m51', 'm100'])
+    expect(useTeamStore.getState().hasMore).toBe(true)
+    expect(useTeamStore.getState().lastChangeSeq).toBe(100)
+    expect(incremental).toHaveBeenCalledWith('proj-a', 100, expect.any(Number))
+
+    // UI-1：在 proj-a 关联 task-old 发起发送，期间切去 proj-b 再切回 proj-a 并改选 task-new，旧回执不得清空 task-new
+    useTeamStore.getState().setTaskContext('task-old')
+    useTeamStore.getState().setDraft('A 旧消息')
+    const inFlight = useTeamStore.getState().send()
+
+    await useTeamStore.getState().openProject('proj-b')
+    await useTeamStore.getState().openProject('proj-a')
+    useTeamStore.getState().setTaskContext('task-new')
+    useTeamStore.getState().setDraft('A 新草稿')
+
+    sendA.resolve(makeReceipt({ messageId: 'a-old-sent' }))
+    await inFlight
+
+    expect(useTeamStore.getState().projectId).toBe('proj-a')
+    expect(useTeamStore.getState().taskId).toBe('task-new')
+    expect(useTeamStore.getState().draft).toBe('A 新草稿')
+  })
 })

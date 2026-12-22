@@ -241,6 +241,10 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_INVITE, input),
     deactivateMember: (input: Record<string, unknown>) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE, input),
+    getMemorySettings: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET, { projectId }),
+    updateMemorySettings: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE, input),
     onChanged: (listener: (hint: TeamChangedHint) => void) => {
       const handler = (_event: IpcRendererEvent, hint: TeamChangedHint): void => listener(hint)
       ipcRenderer.on(IPC_CHANNELS.TEAM_CHANGED, handler)

@@ -98,6 +98,8 @@ export interface TeamPage {
   items: TeamMessageView[]
   nextCursor?: string
   hasMore: boolean
+  /** 本次分页快照时刻的项目最新 team_changes 序号，供前端首屏初始化增量游标，避免重扫旧历史 */
+  latestChangeSeq?: number
 }
 
 export interface TeamGroupPage extends TeamPage {

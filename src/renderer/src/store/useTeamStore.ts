@@ -397,11 +397,16 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         const [members, page] = await Promise.all([membersPromise, latestPagePromise, botPromise])
         if (!isCurrent(gen, projectId)) return
         const nextCursor = page?.nextCursor ?? null
+        const initialChangeSeq =
+          typeof page?.latestChangeSeq === 'number' && Number.isFinite(page.latestChangeSeq)
+            ? Math.max(0, Math.floor(page.latestChangeSeq))
+            : null
         set({
           members,
           messages: mergeTeamMessages([], page?.items ?? [], projectId),
           cursor: nextCursor,
           hasMore: Boolean(page?.hasMore && nextCursor),
+          ...(initialChangeSeq !== null ? { lastChangeSeq: initialChangeSeq } : {}),
           loading: false,
           initialized: true
         })
@@ -598,6 +603,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       const text = get().draft.trim()
       if (!projectId || !text || get().sending || !window.ade?.team) return null
 
+      const gen = openGeneration
       const normalizedMentionIds = resolveExplicitMentionIds(
         get().selectedMentionIds,
         get().members
@@ -608,6 +614,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       }
       const draftSnapshot = get().draft
       const sentTaskId = get().taskId
+      const sentReplyToId = get().replyToId
+      const sentMentionsKey = JSON.stringify(normalizedMentionIds)
       const requestReply = get().requestReply
       const buildPayload = (requestId: string): TeamSend =>
         buildTeamSendInput({
@@ -617,7 +625,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           mentionIds: normalizedMentionIds,
           members: get().members,
           requestReply,
-          replyToId: get().replyToId,
+          replyToId: sentReplyToId,
           taskId: sentTaskId
         })
       const { clientRequestId: _omit, ...rest } = buildPayload('fingerprint')
@@ -632,11 +640,29 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
 
       set({ sending: true, sendError: null })
       const placeholderTimer = setTimeout(() => {
-        if (get().projectId === projectId) void get().syncChanges()
+        if (isCurrent(gen, projectId)) void get().syncChanges()
       }, 150)
       try {
         const receipt = await window.ade.team.send(payload)
-        if (get().projectId !== projectId) return receipt
+        if (!isCurrent(gen, projectId)) {
+          // 切项目期间旧发送若已成功，仅当该旧项目缓存草稿仍与发送前快照完全一致时清理，不触碰当前项目状态
+          if (receipt.status !== 'blocked') {
+            const saved = draftSessions.get(projectId)
+            if (saved && saved.draft === draftSnapshot) {
+              draftSessions.set(projectId, {
+                ...saved,
+                draft: '',
+                lastFailedAttempt: null,
+                ...(saved.taskId === sentTaskId ? { taskId: null } : {}),
+                ...(saved.replyToId === sentReplyToId ? { replyToId: null } : {}),
+                ...(JSON.stringify(saved.selectedMentionIds) === sentMentionsKey
+                  ? { selectedMentionIds: [], requestReply: false }
+                  : {})
+              })
+            }
+          }
+          return receipt
+        }
         if (receipt.status === 'blocked') {
           set({
             sending: false,
@@ -647,21 +673,30 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           })
           return receipt
         }
-        const draftUnchanged = get().draft === draftSnapshot
+        const currentState = get()
+        const draftUnchanged = currentState.draft === draftSnapshot
+        const taskUnchanged = currentState.taskId === sentTaskId
+        const replyUnchanged = currentState.replyToId === sentReplyToId
+        const mentionsUnchanged =
+          JSON.stringify(resolveExplicitMentionIds(currentState.selectedMentionIds, currentState.members)) ===
+          sentMentionsKey
         set({
           sending: false,
           sendError: null,
           lastReceipt: receipt,
           lastSentTaskId: sentTaskId,
           lastFailedAttempt: null,
-          ...(draftUnchanged
-            ? { draft: '', selectedMentionIds: [], requestReply: false, replyToId: null, taskId: null }
+          ...(draftUnchanged ? { draft: '' } : {}),
+          ...(draftUnchanged && taskUnchanged ? { taskId: null } : {}),
+          ...(draftUnchanged && replyUnchanged ? { replyToId: null } : {}),
+          ...(draftUnchanged && mentionsUnchanged
+            ? { selectedMentionIds: [], requestReply: false }
             : {})
         })
         await get().syncChanges()
         return receipt
       } catch (err) {
-        if (get().projectId === projectId) {
+        if (isCurrent(gen, projectId)) {
           set({
             sending: false,
             sendError: `${extractErrorMessage(err)}（草稿已保留，重试沿用同一请求 ID）`,

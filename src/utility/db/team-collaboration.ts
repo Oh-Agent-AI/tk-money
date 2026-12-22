@@ -723,6 +723,58 @@ function rowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {
   return result.canProjectNow
 }
 
+export function isRowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {
+  return rowAllowedInProjectAudience(store, row)
+}
+
+/**
+ * 成员视角的消息行可见性统一判定：
+ * - 若消息带有 shareId 产物引用且任一 share 已撤销/失效，立即拒绝返回（含项目公开与任务内）；
+ * - 若消息标为 project 但不再满足项目公开受众（如任务转受限、父消息撤回、产物 share 撤销），
+ *   仅允许对所属任务具备直接任务级授权且产物引用仍有效的成员可见，否则一律拒读并触发 remove。
+ */
+export function isRowAllowedForMemberAudience(
+  store: AdeStore,
+  row: SqlRow,
+  memberId: string,
+  grantedTaskIds: readonly string[],
+  grantedRestrictedTaskIds: readonly string[],
+  boundTaskId: string | null = null
+): boolean {
+  if (!canMemberSeeMessageRow(store, row, memberId, grantedTaskIds, grantedRestrictedTaskIds, boundTaskId)) {
+    return false
+  }
+  const refs = parseRowArtifactRefs(row)
+  const taskId = row.task_id == null ? null : String(row.task_id)
+  if (refs.length > 0) {
+    const actor = taskAudienceActorContext(String(row.principal_id ?? ''))
+    const allRefsTaskAllowed = refs.every((ref) =>
+      evaluateArtifactAudience(store, {
+        projectId: String(row.project_id),
+        taskId,
+        ref,
+        actor,
+        checkActorScope: false
+      }).taskAllowed
+    )
+    if (!allRefsTaskAllowed) return false
+  }
+  if (String(row.visibility) === 'project' && row.published_to_project_at != null) {
+    if (rowAllowedInProjectAudience(store, row)) return true
+    if (taskId === null) return false
+    if (isRestrictedTask(store, taskId)) return grantedRestrictedTaskIds.includes(taskId)
+    return grantedTaskIds.includes(taskId) || taskId === boundTaskId
+  }
+  return true
+}
+
+export function latestProjectChangeSeq(store: AdeStore, projectId: string): number {
+  const row = store.db
+    .prepare('SELECT COALESCE(MAX(change_seq), 0) AS m FROM team_changes WHERE project_id = ?')
+    .get(projectId) as { m?: number | bigint } | undefined
+  return Number(row?.m ?? 0)
+}
+
 function rowToTaskAudienceView(store: AdeStore, row: SqlRow): TeamMessageView {
   const view = rowToMessageView(store, row)
   const taskId = view.taskId
@@ -1204,7 +1256,8 @@ export function listProjectMessages(
     return {
       items: visible,
       ...(hasMore && visible.length > 0 ? { nextCursor: `before:${visible[0]!.seq}` } : {}),
-      hasMore
+      hasMore,
+      latestChangeSeq: latestProjectChangeSeq(store, projectId)
     }
   }
 
@@ -1226,7 +1279,10 @@ export function listProjectMessages(
     cursorSeq = Number(batch[batch.length - 1]!.seq)
     if (batch.length < batchSize) break
   }
-  return pageRows(store, rows, limit, rowToTaskAudienceView)
+  return {
+    ...pageRows(store, rows, limit, rowToTaskAudienceView),
+    latestChangeSeq: latestProjectChangeSeq(store, projectId)
+  }
 }
 
 export function listTeamChanges(
@@ -1417,7 +1473,7 @@ export function listTeamIncrementalMessages(
     }
     if (input.viewerMemberId) {
       const grantedRestricted = input.grantedRestrictedTaskIds ?? []
-      if (!canMemberSeeMessageRow(store, row, input.viewerMemberId, viewerGranted, grantedRestricted)) {
+      if (!isRowAllowedForMemberAudience(store, row, input.viewerMemberId, viewerGranted, grantedRestricted)) {
         items.push({ messageId, changeSeq, revision: Number(change.revision), op: 'remove', message: null })
         removedMessageIds.push(messageId)
         continue
@@ -1624,11 +1680,18 @@ export function touchBotMessageTeamProjection(store: AdeStore, botMessageId: str
   for (const pid of affected) emitTeamChangedHint(store, pid, 'team:bot_card_updated')
 }
 
+export interface TeamBotSendOptions {
+  teamOrigin?: boolean
+  teamSourceMessageId?: string
+  replyToId?: string | null
+  artifactRefs?: readonly WorkerMessageArtifactRef[]
+}
+
 export interface TeamBotSendPort {
   send(
     projectId: string,
     text: string,
-    options?: { teamOrigin?: boolean }
+    options?: TeamBotSendOptions
   ): Promise<BotMessage[]>
 }
 
@@ -1806,7 +1869,12 @@ export async function routeTeamSend(
         }
       }
       const botMessages = await Promise.resolve().then(() =>
-        bot.send(send.projectId, send.text, { teamOrigin: true })
+        bot.send(send.projectId, send.text, {
+          teamOrigin: true,
+          teamSourceMessageId: placeholderId,
+          replyToId: send.replyToId ?? null,
+          artifactRefs: send.artifactRefs ?? []
+        })
       )
       const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null
       const replyBots = botMessages.filter((m) => m.role === 'bot' && m.projectId === send.projectId)

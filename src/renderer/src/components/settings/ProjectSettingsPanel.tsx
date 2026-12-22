@@ -11,6 +11,7 @@ import { ManagerRuntimeSection } from './ManagerRuntimeSection'
 import { ManagerEventsSection } from './ManagerEventsSection'
 import { CostAuthorizationSection } from './CostAuthorizationSection'
 import { BrowserSourceAuthorizationSection } from './BrowserSourceAuthorizationSection'
+import { TeamMemorySettingsSection } from './TeamMemorySettingsSection'
 
 const secondaryButton =
   'rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer'
@@ -138,6 +139,7 @@ export function ProjectSettingsPanel() {
           />
         )}
         <BrowserSourceAuthorizationSection />
+        <TeamMemorySettingsSection projectId={selectedProjectId} />
         <ManagerEventsSection />
       </div>
     </div>

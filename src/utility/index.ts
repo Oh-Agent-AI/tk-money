@@ -103,6 +103,14 @@ import { getTasksStopSummary } from './db/stop-block-guard'
 import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
 import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-views'
 import { getPlanPatchHistory } from './db/plan-change-history'
+import {
+  authorizeTeamDeliveryCall,
+  recordTeamDeliveryCallResult,
+  type ManagerCallSpend
+} from './bot/manager-cost-gate'
+import { isTeamWorkMemoryEnabled, setTeamWorkMemoryEnabled } from './db/team-contexts'
+import { getTeamMemorySettings, setTeamMemorySettings } from './db/team-memory-settings'
+import { syncTeamMemoryTrigger } from './db/team-memory-jobs'
 import { respondToTeamPlanningText } from './db/team-decisions'
 import { inspectTeamTextForExecution } from './bot/messages'
 import {
@@ -379,6 +387,32 @@ export function createUtilityRuntime(options?: {
         retryable: false
       }
     },
+    authorizeSpend: ({ projectId, deliveryId, attempt, memberId, runtimeId, taskId, runId }) => {
+      const auth = authorizeTeamDeliveryCall(store, {
+        projectId,
+        deliveryId,
+        attempt,
+        memberId,
+        runtimeId,
+        taskId,
+        runId
+      })
+      if (!auth.ok) {
+        return {
+          ok: false,
+          reasonCode: auth.reasonCode,
+          reason: `${auth.reason}；${auth.resolution}`,
+          retryable: false
+        }
+      }
+      return { ok: true, handle: auth.spend }
+    },
+    settleSpend: (handle, outcome, error) => {
+      recordTeamDeliveryCallResult(store, handle as ManagerCallSpend, {
+        outcome,
+        ...(error ? { error } : {})
+      })
+    },
     scopeCheck: ({ projectId, memberId, taskId, runId }) => {
       if (!taskId && !runId) return { ok: true }
       const activeScopes = listWorkerScopes(store, { projectId, status: 'active' }).filter(
@@ -421,10 +455,17 @@ export function createUtilityRuntime(options?: {
     return outcome
   }
 
-  // 启动时先恢复上一次运行留下的 Manager 事件租约与团队投递未决行：处理中退出的回合不会再有人提交（INT-15 / T16）。
+  // 启动时先恢复上一次运行留下的 Manager 事件租约、团队投递未决行与团队记忆未决意图（INT-15 / T16 / E7）。
   // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。
   bot.recoverManagerEvents()
   void teamDeliveryEngine.recover().catch(() => undefined)
+  try {
+    for (const p of store.listProjects()) {
+      syncTeamMemoryTrigger(store, { projectId: p.id, trigger: 'restart' })
+    }
+  } catch {
+    // 记忆恢复失败不影响主进程启动
+  }
 
   // 定时唤醒（调整文档 §4.1 的缺口）：每 10 分钟做一次周报 / 周期结束检查，
   // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
@@ -1052,8 +1093,15 @@ export function createUtilityRuntime(options?: {
             }
           }
         })
+        const projectId = String(asRecord(params).projectId ?? '').trim()
+        if (projectId && receipt.status !== 'blocked' && receipt.displaySurface === 'task_and_project') {
+          try {
+            syncTeamMemoryTrigger(store, { projectId, trigger: 'chat_threshold', audienceRef: 'project' })
+          } catch {
+            // 记忆同步投影失败不回滚群发送
+          }
+        }
         if (receipt.status === 'queued' && receipt.deliveryIds.length > 0) {
-          const projectId = String(asRecord(params).projectId ?? '').trim()
           if (projectId) triggerAutoTeamPump(projectId)
         }
         return receipt
@@ -1143,6 +1191,35 @@ export function createUtilityRuntime(options?: {
         return rows
           .map((r) => getTeamMessageById(store, projectId, r.id))
           .filter((m): m is NonNullable<typeof m> => m !== null)
+      }
+
+      case IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        return {
+          projectId,
+          workMemoryEnabled: isTeamWorkMemoryEnabled(store, projectId),
+          settings: getTeamMemorySettings(store, projectId)
+        }
+      }
+
+      case IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        if (typeof rec.workMemoryEnabled === 'boolean') {
+          setTeamWorkMemoryEnabled(store, projectId, rec.workMemoryEnabled)
+        }
+        const patch = rec.settings && typeof rec.settings === 'object' && !Array.isArray(rec.settings)
+          ? (rec.settings as Partial<import('../shared/team-memory-contracts').TeamMemorySettings>)
+          : null
+        const settings = patch
+          ? setTeamMemorySettings(store, projectId, patch)
+          : getTeamMemorySettings(store, projectId)
+        return {
+          projectId,
+          workMemoryEnabled: isTeamWorkMemoryEnabled(store, projectId),
+          settings
+        }
       }
 
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
