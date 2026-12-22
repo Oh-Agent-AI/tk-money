@@ -471,15 +471,36 @@ function allowedEvidenceOutput(asset: Asset): boolean {
   return assetOutputKey(asset) === REVIEW_EVIDENCE_OUTPUT_KEY
 }
 
-function evidenceIsReportCopy(evidence: Asset, report: Asset): boolean {
-  if (evidence.sha256.trim().toLowerCase() === report.sha256.trim().toLowerCase()) return true
-  if (!['document', 'text', 'structured_data'].includes(evidence.kind)) return false
+export const MAX_REVIEW_EVIDENCE_TEXT_BYTES = 1024 * 1024
+
+function assertEvidenceNotReportCopy(evidence: Asset, report: Asset): void {
+  if (evidence.sha256.trim().toLowerCase() === report.sha256.trim().toLowerCase()) {
+    throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
+  }
+  if (!['document', 'text', 'structured_data'].includes(evidence.kind)) return
+  let size: number
   try {
-    if (statSync(evidence.filePath).size > 1024 * 1024) return false
-    const parsed = JSON.parse(readFileSync(evidence.filePath, 'utf8')) as { schema?: unknown }
-    return parsed?.schema === REVIEW_REPORT_SCHEMA
+    size = statSync(evidence.filePath).size
   } catch {
-    return false
+    throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：质检证据 ${evidence.id} 无法读取复核（文件缺失或无权限）`)
+  }
+  if (size > MAX_REVIEW_EVIDENCE_TEXT_BYTES) {
+    throw new Error(`REVIEW_REPORT_EVIDENCE_TOO_LARGE：文本质检证据 ${evidence.id} 为 ${size} 字节，超过 ${MAX_REVIEW_EVIDENCE_TEXT_BYTES} 字节验证上限`)
+  }
+  let raw: string
+  try {
+    raw = readFileSync(evidence.filePath, 'utf8')
+  } catch {
+    throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：质检证据 ${evidence.id} 无法读取复核（文件缺失或无权限）`)
+  }
+  let parsed: { schema?: unknown } | null
+  try {
+    parsed = JSON.parse(raw) as { schema?: unknown }
+  } catch {
+    return
+  }
+  if (parsed?.schema === REVIEW_REPORT_SCHEMA) {
+    throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
   }
 }
 
@@ -538,9 +559,7 @@ function validateTaskReviewReport(
             evidence.sha256.trim().toLowerCase() !== saved.sha256.trim().toLowerCase()) {
           throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：冻结证据 ${reference} 的归属、版本或摘要已变化`)
         }
-        if (evidenceIsReportCopy(evidence, report)) {
-          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
-        }
+        assertEvidenceNotReportCopy(evidence, report)
         const integrity = assetFileIntegrityReason(evidence, saved.sha256, '质检证据')
         if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
         bindings.set(reference, saved)
@@ -551,9 +570,7 @@ function validateTaskReviewReport(
             !isPathReadable(evidence.filePath)) {
           throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${reference} 不是本次 Run 的合法检查证据`)
         }
-        if (evidenceIsReportCopy(evidence, report)) {
-          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
-        }
+        assertEvidenceNotReportCopy(evidence, report)
         const integrity = assetFileIntegrityReason(evidence, evidence.sha256, '质检证据')
         if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
         bindings.set(reference, {

@@ -203,7 +203,7 @@ describe('D5-C R2 · C-07/C-08 强约束', () => {
     store.updateAgentRun(reviewerRun.id, { artifactIds: [replacement.id, report.id] })
     expect(() => store.reviewTask({
       taskId: target.id, decision: 'approve', actor: 'user', candidateArtifactId: store.getTask(target.id)!.targetArtifactId
-    })).toThrow(/冻结证据|不存在|不可读/)
+    })).toThrow(/冻结证据|不存在|不可读|无法读取|REVIEW_REPORT_EVIDENCE_INVALID/)
   })
 })
 
@@ -303,5 +303,48 @@ describe('D5-C-11 · 历史实例冻结字段与看板一致', () => {
     expect(store.reviewTask({
       taskId: target.id, decision: 'approve', actor: 'user', candidateArtifactId: store.getTask(target.id)!.targetArtifactId
     }).status).toBe('done')
+  })
+})
+
+
+describe('D5-C-12 · 文本证据验证上限', () => {
+  it('恰好 1 MiB 的合法普通文本证据可以通过', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'a'.repeat(1024 * 1024))
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    expect(registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toMatchObject({ reportArtifactId: report.id, verdict: 'pass' })
+  })
+
+  it('超过 1 MiB 的报告格式化副本明确拒绝', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = {
+      schema: 'review-report/v1', verdict: 'pass',
+      checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }],
+      findings: [{ severity: 'low', description: 'x'.repeat(1024 * 1024) }]
+    }
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', JSON.stringify(payload, null, 2))
+    expect(evidence.filePath).not.toBe(report.filePath)
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_TOO_LARGE|REVIEW_REPORT_EVIDENCE_INVALID/)
+  })
+
+  it('超过 1 MiB 的普通文本证据提示大小上限，删除证据不视为通过', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const tooLarge = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'b'.repeat(1024 * 1024 + 1))
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [tooLarge.id, report.id] })
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_TOO_LARGE/)
+
+    const missing = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'will be missing')
+    rmSync(missing.filePath)
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_INVALID/)
   })
 })
