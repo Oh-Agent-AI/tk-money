@@ -55,7 +55,8 @@ function snapshotList(value: unknown): PlanTaskSnapshotView[] {
 function describeChange(
   change: PlanChange,
   before: readonly PlanTaskSnapshotView[],
-  after: readonly PlanTaskSnapshotView[]
+  after: readonly PlanTaskSnapshotView[],
+  taskTitles: ReadonlyMap<string, string>
 ): PlanChangeDiffView {
   const byKey = (key: string | null): { before: PlanTaskSnapshotView | null; after: PlanTaskSnapshotView | null; taskId: string | null } => {
     const beforeTask = before.find((item) => item.key === key) ?? null
@@ -64,7 +65,7 @@ function describeChange(
   }
   const titleOfTaskId = (id: string): string => {
     const found = [...before, ...after].find((item) => item.taskId === id)
-    return found?.title ?? id
+    return found?.title ?? taskTitles.get(id) ?? id
   }
   switch (change.type) {
     case 'add_task': {
@@ -102,7 +103,7 @@ function describeChange(
       const beforeDeps = (target.before?.dependsOnTaskIds ?? []).map(titleOfTaskId)
       const afterDeps = (target.after?.dependsOnTaskIds ?? change.dependsOnKeys).map((entry) => {
         const resolved = after.find((item) => item.key === entry || item.taskId === entry)
-        return resolved?.title ?? entry
+        return resolved?.title ?? taskTitles.get(entry) ?? entry
       })
       return {
         type: change.type,
@@ -134,7 +135,7 @@ function describeChange(
   }
 }
 
-function parseHistoryEntry(row: SqlRow): {
+function parseHistoryEntry(row: SqlRow, taskTitles: ReadonlyMap<string, string>): {
   entry: PlanPatchHistoryEntryView
   planId: string | null
   affectedTaskIds: string[]
@@ -150,7 +151,7 @@ function parseHistoryEntry(row: SqlRow): {
   const rawChanges = Array.isArray(metadata.changes) ? metadata.changes as PlanChange[] : null
   const structuredDiff = Boolean(rawChanges && rawChanges.length > 0 && before.length > 0 && after.length > 0)
   const changes = structuredDiff
-    ? rawChanges!.map((change) => describeChange(change, before, after))
+    ? rawChanges!.map((change) => describeChange(change, before, after, taskTitles))
     : []
   const reason = stringOrNull(metadata.patchReason)
   const affectedTaskIds = [
@@ -202,9 +203,10 @@ export function getPlanPatchHistory(
     .all(project) as SqlRow[]
   const taskId = options.taskId ? String(options.taskId).trim() : null
   const planId = options.planId ? String(options.planId).trim() : null
+  const taskTitles = new Map(store.listTasks(project).map((task) => [task.id, task.title]))
   const entries: PlanPatchHistoryEntryView[] = []
   for (const row of rows) {
-    const parsed = parseHistoryEntry(row)
+    const parsed = parseHistoryEntry(row, taskTitles)
     if (planId && parsed.planId !== planId) continue
     if (taskId && !parsed.affectedTaskIds.includes(taskId)) continue
     entries.push(parsed.entry)

@@ -240,7 +240,7 @@ function buildHandoffCore(
   if (task.reviewFeedback?.trim()) {
     nextSteps.push({
       kind: 'formal',
-      label: '按退回意见返工后重新提交验收',
+      label: stop.stopUnverified ? '停止核实解除阻断后再按退回意见返工' : '按退回意见返工后重新提交验收',
       sourceRef: `task:${task.id}:reviewFeedback`
     })
   }

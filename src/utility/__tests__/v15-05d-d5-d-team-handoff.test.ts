@@ -363,8 +363,8 @@ describe('D5-D D-D · BD20 中断且外部结果未知', () => {
       projectId, taskId: task.id, kind: 'document', filePath,
       sha256: createHash('sha256').update('candidate').digest('hex'), verificationStatus: 'verified'
     })
-    store.db.prepare("UPDATE tasks SET target_artifact_id = ?, blocked_reason = ?, status = 'failed' WHERE id = ?")
-      .run(asset.id, '停止未确认（外部请求未回执）', task.id)
+    store.db.prepare("UPDATE tasks SET target_artifact_id = ?, blocked_reason = ?, review_feedback = ?, status = 'failed' WHERE id = ?")
+      .run(asset.id, '停止未确认（外部请求未回执）', '补充外部请求凭据后重新提交', task.id)
     store.db.prepare(`
       INSERT INTO run_checkpoints (
         id, project_id, task_id, scope, scope_key, seq, attempt_key, status,
@@ -393,6 +393,12 @@ describe('D5-D D-D · BD20 中断且外部结果未知', () => {
     )
     expect(result.current.nextSteps[0]).toMatchObject({ kind: 'formal' })
     expect(result.current.nextSteps[0]?.label).toContain('核实停止')
+    expect(result.current.nextSteps[1]).toMatchObject({
+      kind: 'formal',
+      label: '停止核实解除阻断后再按退回意见返工',
+      sourceRef: `task:${task.id}:reviewFeedback`
+    })
+    expect(result.current.nextSteps.some((item) => item.sourceRef === `task:${task.id}:status`)).toBe(false)
     expect(result.current.nextSteps.some((item) => item.kind === 'suggestion')).toBe(true)
   })
 })

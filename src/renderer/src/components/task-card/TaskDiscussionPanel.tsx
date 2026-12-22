@@ -7,6 +7,7 @@ import type {
 } from '@shared/team-contracts'
 import type { TaskHandoffResultView } from '@shared/d5d-handoff-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { formatDateTime } from './meta'
 
 const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -23,7 +24,7 @@ function newRequestId(): string {
   return `d5d-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-function TimelineRow({ item }: { item: TaskTimelineItemView }) {
+export function TimelineRow({ item }: { item: TaskTimelineItemView }) {
   const kindLabel: Record<TaskTimelineItemView['kind'], string> = {
     comment: '评论',
     reply: '回复',
@@ -38,7 +39,7 @@ function TimelineRow({ item }: { item: TaskTimelineItemView }) {
       <div className="flex items-center gap-1.5 text-[10px] text-fg-muted">
         <span className="px-1 py-0.5 rounded bg-surface border border-border">{kindLabel[item.kind]}</span>
         <span className="truncate max-w-[120px]">{item.authorLabel}</span>
-        <span className="font-mono ml-auto shrink-0">{item.timestamp.slice(0, 19).replace('T', ' ')}</span>
+        <span className="font-mono ml-auto shrink-0">{formatDateTime(item.timestamp)}</span>
       </div>
       <p className="text-[11px] text-foreground leading-snug whitespace-pre-wrap break-words">{item.body}</p>
       {item.replyToId && <p className="text-[10px] text-fg-muted">回复 {item.replyToId}</p>}
@@ -251,7 +252,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
               <p className="text-[10px] text-fg-subtle">下一步</p>
               {currentHandoff.nextSteps.map((item, index) => (
                 <p key={`${item.sourceRef}-${index}`} className="text-[10px] text-fg-muted leading-snug">
-                  {item.kind === 'formal' ? '正式要求' : '前任建议'}：{item.label}
+                  {index + 1}. {item.kind === 'formal' ? '正式要求' : '前任建议'}：{item.label}
                 </p>
               ))}
             </div>
@@ -261,7 +262,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
               <p className="text-[10px] text-fg-subtle">历史交接（{history.length}）</p>
               {history.slice(0, 4).map((record) => (
                 <p key={record.id} className="text-[10px] text-fg-muted leading-snug">
-                  {record.createdAt.slice(0, 19).replace('T', ' ')} · {record.status === 'current' ? '当前' : '历史'}
+                  {formatDateTime(record.createdAt)} · {record.status === 'current' ? '当前' : '历史'}
                   {record.invalidReason ? ` · ${record.invalidReason}` : ''}
                 </p>
               ))}

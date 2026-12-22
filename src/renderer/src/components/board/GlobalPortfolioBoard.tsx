@@ -114,7 +114,7 @@ interface PortfolioTaskCardProps {
   onOpenTask: (task: Task) => void
 }
 
-function PortfolioTaskCard({
+export function PortfolioTaskCard({
   task,
   projectName,
   accountName,
@@ -214,7 +214,7 @@ function PortfolioTaskCard({
         )}
       </div>
 
-      {(attention || stageNote) && (
+      {(!workSummary || !workReason) && (attention || stageNote) && (
         <p className="text-[10px] leading-snug flex items-start gap-1 text-fg-muted">
           {attention && (
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 mt-1" aria-label="需要关注" />
