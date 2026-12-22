@@ -416,6 +416,7 @@ function registerIpcHandlers(
     IPC_CHANNELS.BOT_PROFILE_UPDATE,
     IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING,
     IPC_CHANNELS.AGENT_SESSION_OPEN,
+    IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT,
     IPC_CHANNELS.AGENT_SESSION_SEND,
     IPC_CHANNELS.AGENT_SESSION_CANCEL_TURN,
     IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION,
@@ -449,9 +450,12 @@ function registerIpcHandlers(
     [IPC_CHANNELS.AGENT_SESSION_SEND]: 190_000,
     // 续接旧会话要把常驻进程重新拉起来（MiniMax Code 冷启动最慢，上限 90 秒）
     [IPC_CHANNELS.AGENT_SESSION_RESUME]: 120_000,
+    // openMemberContext 可能冷启动或重建原生会话，沿用 RESUME 的冷启动超时预算
+    [IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT]: 200_000,
     // Bot 一条消息最多两个回合（理解 45 秒 + 计划 180 秒），再加常驻会话的首次启动
     // （MiniMax Code 冷启动最慢，上限 90 秒）
-    [IPC_CHANNELS.BOT_SEND]: 330_000
+    [IPC_CHANNELS.BOT_SEND]: 330_000,
+    [IPC_CHANNELS.TEAM_SEND]: 340_000
   }
 
   for (const channel of forwardedChannels) {

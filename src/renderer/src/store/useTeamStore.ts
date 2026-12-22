@@ -277,7 +277,7 @@ interface TeamStoreState extends TeamDraftSession {
   setReplyTo: (replyToId: string | null) => void
   setTaskContext: (taskId: string | null) => void
   clearSendFeedback: () => void
-  send: () => Promise<TeamReceipt | null>
+  send: (reconcile?: boolean) => Promise<TeamReceipt | null>
   reset: () => void
 }
 
@@ -578,7 +578,13 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       }
     },
 
-    setDraft: (draft) => set({ draft }),
+    setDraft: (draft) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      set({
+        draft,
+        ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {})
+      })
+    },
 
     toggleMention: (memberId) => {
       const member = get().members.find((m) => m.id === memberId)
@@ -594,19 +600,34 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           : !removing && member?.kind === 'agent'
             ? true
             : get().requestReply
-      set({ selectedMentionIds: next, requestReply: nextRequestReply })
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      set({
+        selectedMentionIds: next,
+        requestReply: nextRequestReply,
+        ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {})
+      })
     },
 
-    setRequestReply: (requestReply) => set({ requestReply }),
+    setRequestReply: (requestReply) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      set({ requestReply, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+    },
 
-    setReplyTo: (replyToId) => set({ replyToId }),
+    setReplyTo: (replyToId) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      set({ replyToId, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+    },
 
-    setTaskContext: (taskId) => set({ taskId }),
+    setTaskContext: (taskId) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      set({ taskId, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+    },
 
     clearSendFeedback: () => set({ sendError: null, lastReceipt: null, lastSentTaskId: null }),
 
-    send: async () => {
+    send: async (reconcile = false) => {
       const projectId = get().projectId
+      if (get().lastReceipt?.sendState === 'uncertain' && !reconcile) return get().lastReceipt
       const text = get().draft.trim()
       if (!projectId || !text || get().sending || !window.ade?.team) return null
 
@@ -639,6 +660,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       void _omit
       const fingerprint = JSON.stringify(rest)
       const failed = get().lastFailedAttempt
+      if (reconcile && (!failed || failed.fingerprint !== fingerprint)) {
+        set({ sendError: '当前正文或目标已变化，不能作为原请求核对；请明确作为新消息发送' })
+        return get().lastReceipt
+      }
       const clientRequestId =
         failed && failed.fingerprint === fingerprint
           ? failed.clientRequestId
@@ -653,7 +678,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         const receipt = await window.ade.team.send(payload)
         if (!isCurrent(gen, projectId)) {
           // 切项目期间旧发送若已成功，仅当该旧项目缓存草稿仍与发送前快照完全一致时清理，不触碰当前项目状态
-          if (receipt.status !== 'blocked') {
+          if (receipt.status !== 'blocked' && receipt.sendState !== 'uncertain') {
             const saved = draftSessions.get(projectId)
             if (saved && saved.draft === draftSnapshot) {
               draftSessions.set(projectId, {
@@ -668,6 +693,17 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
               })
             }
           }
+          return receipt
+        }
+        if (receipt.sendState === 'uncertain') {
+          set({
+            sending: false,
+            lastReceipt: receipt,
+            lastSentTaskId: sentTaskId,
+            sendError: '请求已发出但回执未确认，请先核对结果，不要直接重发',
+            lastFailedAttempt: { clientRequestId, fingerprint }
+          })
+          await get().syncChanges()
           return receipt
         }
         if (receipt.status === 'blocked') {
@@ -706,7 +742,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         if (isCurrent(gen, projectId)) {
           set({
             sending: false,
-            sendError: `${extractErrorMessage(err)}（草稿已保留，重试沿用同一请求 ID）`,
+            sendError: `${extractErrorMessage(err)}（草稿已保留；重试会先核对原请求）`,
             lastFailedAttempt: { clientRequestId, fingerprint }
           })
         }

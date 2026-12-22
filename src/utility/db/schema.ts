@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 50
+export const SCHEMA_VERSION = 51
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2607,6 +2607,36 @@ const MIGRATIONS: MigrationSpec[] = [
       addColumnIfMissing(db, 'team_messages', 'request_reply', 'INTEGER NOT NULL DEFAULT 0')
       addColumnIfMissing(db, 'team_messages', 'manager_pending_reason', 'TEXT')
     }
+  },
+  {
+    version: 51,
+    name: 'chat_send_requests_v51',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_send_requests (
+          id TEXT PRIMARY KEY,
+          channel TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          client_request_id TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending', 'dispatched', 'completed', 'failed', 'uncertain')),
+          dispatched_at TEXT,
+          turn_id TEXT,
+          user_ref_id TEXT,
+          result_json TEXT,
+          error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          UNIQUE (channel, scope, project_id, client_request_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_send_requests_channel_state
+          ON chat_send_requests(channel, state, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_chat_send_requests_turn
+          ON chat_send_requests(turn_id) WHERE turn_id IS NOT NULL;
+      `)
+    }
   }
 ]
 
@@ -2731,7 +2761,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 47, suffix: 'team-discussion-and-handoff-v47' },
       { exists: hasSchema, version: 48, suffix: 'team-memory-index-v48' },
       { exists: hasSchema, version: 49, suffix: 'team-contexts-v49' },
-      { exists: hasSchema, version: 50, suffix: 'team-deliveries-v50' }
+      { exists: hasSchema, version: 50, suffix: 'team-deliveries-v50' },
+      { exists: hasSchema, version: 51, suffix: 'chat-send-requests-v51' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

@@ -370,8 +370,8 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     cleanups.push(() => { try { util.store.close() } catch { /* ignore */ } })
     const pid = util.store.createProject({ name: '技术问答项目', category: 'SaaS' }).id
     let botCalls = 0
-    const origSend = util.bot.send
-    util.bot.send = async (...args) => {
+    const origSend = util.bot.sendIdempotent
+    util.bot.sendIdempotent = async (...args) => {
       botCalls += 1
       return origSend(...args)
     }

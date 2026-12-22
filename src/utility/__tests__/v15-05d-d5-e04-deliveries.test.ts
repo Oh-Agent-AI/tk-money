@@ -1192,3 +1192,49 @@ describe('D5-E E4 · IPC 端到端投递回执', () => {
     expect((noticeRes.result as { deliveryIds: string[] }).deliveryIds).toEqual([])
   })
 })
+
+
+describe('D5-E direct 私聊上下文与团队投递 fallback 隔离', () => {
+  it('无任务/Run 的群定向投递 fallback 排除 direct：仅有 direct 时回退 default，有其他工作上下文时不选 direct', () => {
+    const dir = makeTempDir('e4-direct-fallback-')
+    const store = new AdeStore(join(dir, 'store.sqlite'))
+    cleanups.push(() => {
+      try { store.close() } catch { /* ignore */ }
+    })
+    const pid = store.createProject({ name: 'direct fallback 项目', category: '解压玩具' }).id
+    initializeTeamProject(store, pid)
+    ensureDefaultTeam(store, pid)
+    const a = createAgentMember(store, pid, '私聊隔离甲')
+    const b = createAgentMember(store, pid, '私聊隔离乙')
+
+    ensureTeamContext(store, { projectId: pid, memberId: a.id, contextKey: 'direct' })
+    ensureTeamContext(store, { projectId: pid, memberId: b.id, contextKey: 'direct' })
+    ensureTeamContext(store, { projectId: pid, memberId: b.id, contextKey: 'work-general' })
+
+    const onlyDirect = sendTeamMessage(store, {
+      send: {
+        projectId: pid,
+        clientRequestId: 'direct-fallback-a',
+        operationKind: 'message',
+        text: '群里请甲回复',
+        mentionIds: [a.id],
+        requestReply: true
+      }
+    })
+    const withWorkContext = sendTeamMessage(store, {
+      send: {
+        projectId: pid,
+        clientRequestId: 'direct-fallback-b',
+        operationKind: 'message',
+        text: '群里请乙回复',
+        mentionIds: [b.id],
+        requestReply: true
+      }
+    })
+
+    expect(onlyDirect.deliveryIds).toHaveLength(1)
+    expect(withWorkContext.deliveryIds).toHaveLength(1)
+    expect(getTeamDelivery(store, onlyDirect.deliveryIds[0]!)?.contextKey).toBe('default')
+    expect(getTeamDelivery(store, withWorkContext.deliveryIds[0]!)?.contextKey).toBe('work-general')
+  })
+})

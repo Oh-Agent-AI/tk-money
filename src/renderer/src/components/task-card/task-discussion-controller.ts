@@ -25,6 +25,7 @@ export interface TaskDiscussionState {
   requestId: string
   syncToProject: boolean
   sending: boolean
+  sendUncertain: boolean
   loading: boolean
   loadingMore: boolean
   error: string | null
@@ -85,6 +86,7 @@ export class TaskDiscussionController {
       requestId: this.createRequestId(),
       syncToProject: true,
       sending: false,
+      sendUncertain: false,
       loading: false,
       loadingMore: false,
       error: null
@@ -134,6 +136,7 @@ export class TaskDiscussionController {
       requestId: this.createRequestId(),
       syncToProject: true,
       sending: false,
+      sendUncertain: false,
       loading: false,
       loadingMore: false,
       error: null
@@ -155,7 +158,7 @@ export class TaskDiscussionController {
   }
 
   setDraft(draft: string): void {
-    this.patch({ draft, requestId: this.createRequestId() })
+    this.patch({ draft, requestId: this.createRequestId(), sendUncertain: false })
   }
 
   setSyncToProject(syncToProject: boolean): void {
@@ -244,7 +247,8 @@ export class TaskDiscussionController {
     }
   }
 
-  async send(): Promise<void> {
+  async send(reconcile = false): Promise<void> {
+    if (this.state.sendUncertain && !reconcile) return
     const snapshot = {
       projectId: this.projectId,
       taskId: this.taskId,
@@ -276,6 +280,15 @@ export class TaskDiscussionController {
         publishToProject: snapshot.syncToProject
       })
       if (!isCurrent()) return
+      if (receipt.sendState === 'uncertain') {
+        this.patch({
+          sending: false,
+          sendUncertain: true,
+          error: '请求已发出但回执未确认，请先核对结果，不要直接重发'
+        })
+        if (reconcile) void this.reload()
+        return
+      }
       if (receipt.status === 'blocked') {
         this.patch({
           sending: false,
@@ -287,6 +300,7 @@ export class TaskDiscussionController {
       const draftUnchanged = this.state.draft === snapshot.draft
       this.patch({
         sending: false,
+        sendUncertain: false,
         ...(draftUnchanged ? { draft: '', requestId: this.createRequestId() } : {})
       })
       if (isCurrent()) {
@@ -295,7 +309,7 @@ export class TaskDiscussionController {
       }
     } catch (err) {
       if (!isCurrent()) return
-      this.patch({ sending: false, error: errorMessage(err) })
+      this.patch({ sending: false, sendUncertain: false, error: errorMessage(err) })
     }
   }
 

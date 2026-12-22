@@ -6,7 +6,6 @@ import type {
   AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionPhase,
-  AgentSessionSendResult,
   AgentSessionStatusRecord,
   AgentSessionSummary,
   AgentSessionSurface,
@@ -364,8 +363,8 @@ const api: AdeRendererApi = {
   },
 
   bot: {
-    send: (projectId: string, text: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text }),
+    send: (projectId: string, text: string, clientRequestId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text, clientRequestId }),
     act: (projectId: string, messageId: string, actionId: string, note?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_ACT, { projectId, messageId, actionId, note }),
     regeneratePlan: (projectId: string, prompt: string) =>
@@ -391,10 +390,16 @@ const api: AdeRendererApi = {
   agentSession: {
     open: (input: OpenAgentSessionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),
+    openMemberContext: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT, input),
     send: (
       sessionId: string,
       text: string,
-      options?: {
+      options: {
+        clientRequestId: string
+        expectedProjectId?: string
+        expectedMemberId?: string | null
+        direct?: boolean
         timeoutMs?: number
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase

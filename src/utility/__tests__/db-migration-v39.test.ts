@@ -43,7 +43,7 @@ function migrationRows(db: DatabaseSync): Array<{ version: number; name: string 
 
 describe('数据库迁移 v39：AgentRun 停止阻断事实与遗留 active scope 回填', () => {
   it('v38 升级到 v39：备份、新列、回填各场景、runId=null 遗留不阻断、幂等', () => {
-    expect(SCHEMA_VERSION).toBe(50)
+    expect(SCHEMA_VERSION).toBe(51)
     const fx = createStopGateFixture()
     const t0 = '2026-12-18T01:00:00.000Z'
 
@@ -150,7 +150,7 @@ describe('数据库迁移 v39：AgentRun 停止阻断事实与遗留 active scop
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 50, name: 'team_deliveries_v50' })
+      expect(rows.at(-1)).toEqual({ version: 51, name: 'chat_send_requests_v51' })
       const columns = tableColumns(upgraded, 'agent_runs')
       expect(columns).toContain('stop_blocked_reason')
       expect(columns).toContain('stop_blocked_at')

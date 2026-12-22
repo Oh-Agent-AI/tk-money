@@ -556,3 +556,63 @@ describe('team message pure helpers', () => {
     expect(useTeamStore.getState().draft).toBe('A 新草稿')
   })
 })
+
+
+describe('TEAM_SEND uncertain 回执', () => {
+  it('保留草稿并以同一请求 ID 核对，完成后才清空', async () => {
+    const payloads: TeamSend[] = []
+    installTeamMock({
+      send: async (input) => {
+        payloads.push(input)
+        if (payloads.length === 1) {
+          return makeReceipt({
+            status: 'stored',
+            sendState: 'uncertain',
+            clientRequestId: input.clientRequestId,
+            reasonCode: 'DISPATCH_RECEIPT_UNKNOWN'
+          })
+        }
+        return makeReceipt({ status: 'stored' })
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('核对这条消息')
+    const first = await useTeamStore.getState().send()
+    expect(first?.sendState).toBe('uncertain')
+    expect(useTeamStore.getState().draft).toBe('核对这条消息')
+    expect(useTeamStore.getState().lastFailedAttempt).not.toBeNull()
+    await useTeamStore.getState().send()
+    expect(payloads).toHaveLength(1)
+
+    await useTeamStore.getState().send(true)
+    expect(payloads[1]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
+    expect(useTeamStore.getState().draft).toBe('')
+    expect(useTeamStore.getState().lastFailedAttempt).toBeNull()
+  })
+})
+
+
+describe('TEAM_SEND 核对目标变化防护', () => {
+  it('目标变化后核对不会铸新请求，显式新发送才轮换 ID', async () => {
+    const payloads: TeamSend[] = []
+    installTeamMock({
+      send: async (input) => {
+        payloads.push(input)
+        return payloads.length === 1
+          ? makeReceipt({ status: 'stored', sendState: 'uncertain', clientRequestId: input.clientRequestId })
+          : makeReceipt({ status: 'stored' })
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('same text')
+    await useTeamStore.getState().send()
+    useTeamStore.getState().setTaskContext('task-new')
+    await useTeamStore.getState().send(true)
+    expect(payloads).toHaveLength(1)
+    expect(useTeamStore.getState().sendError).toContain('不能作为原请求核对')
+
+    await useTeamStore.getState().send()
+    expect(payloads).toHaveLength(2)
+    expect(payloads[1]!.clientRequestId).not.toBe(payloads[0]!.clientRequestId)
+  })
+})

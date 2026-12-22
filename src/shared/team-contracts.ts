@@ -50,6 +50,9 @@ export interface TeamReceipt {
   displaySurface?: 'task' | 'task_and_project'
   deliveryIds: string[]
   reasonCode?: string
+  /** 群默认管家路径已派发但回执未确认时为 'uncertain'；普通完成回执保持原形状不带此字段 */
+  sendState?: 'completed' | 'uncertain'
+  clientRequestId?: string
 }
 
 export interface TeamMemberView {

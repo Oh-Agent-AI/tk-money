@@ -473,3 +473,31 @@ describe('TaskDiscussionController 异步竞态', () => {
     expect(controller.getState().loading).toBe(false)
   })
 })
+
+
+describe('任务讨论 uncertain 回执', () => {
+  it('普通发送被拦截，显式核对复用请求 ID', async () => {
+    const { controller, sendCalls, resolveReload } = setup()
+    controller.setDraft('task comment')
+    const first = controller.send()
+    const requestId = sendCalls[0]!.input.clientRequestId
+    sendCalls[0]!.d.resolve({
+      ...receipt(),
+      sendState: 'uncertain',
+      clientRequestId: requestId,
+      reasonCode: 'DISPATCH_RECEIPT_UNKNOWN'
+    })
+    await first
+    expect(controller.getState()).toMatchObject({ sendUncertain: true, draft: 'task comment' })
+
+    await controller.send()
+    expect(sendCalls).toHaveLength(1)
+    const reconciling = controller.send(true)
+    expect(sendCalls[1]!.input.clientRequestId).toBe(requestId)
+    sendCalls[1]!.d.resolve(receipt())
+    await flush()
+    await resolveReload(0, [])
+    await reconciling
+    expect(controller.getState()).toMatchObject({ sendUncertain: false, draft: '' })
+  })
+})

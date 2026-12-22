@@ -9,7 +9,6 @@ import type {
   AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionPhase,
-  AgentSessionSendResult,
   AgentSessionStatusRecord,
   AgentSessionSummary,
   AgentSessionSurface,
@@ -87,6 +86,9 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type { OpenMemberContextSessionInput } from './team-context-contracts'
+import type { MemberContextSessionView } from './chat/contracts'
+import type { AgentSessionSendResponse, BotSendResponse } from './chat/send-contract'
 import type {
   BrowserSourceApproveInput,
   BrowserSourceAuthorization,
@@ -292,6 +294,7 @@ export const IPC_CHANNELS = {
   BOT_PROFILE_UPDATE: 'ade:bot:profile:update',
   RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
   AGENT_SESSION_OPEN: 'ade:agentSession:open',
+  AGENT_SESSION_OPEN_MEMBER_CONTEXT: 'ade:agentSession:openMemberContext',
   AGENT_SESSION_SEND: 'ade:agentSession:send',
   AGENT_SESSION_CANCEL_TURN: 'ade:agentSession:cancelTurn',
   AGENT_SESSION_ANSWER_PERMISSION: 'ade:agentSession:answerPermission',
@@ -654,7 +657,7 @@ export interface AdeRendererApi {
     retryDispatch(projectId: string, previewToken: string): Promise<PlanPreviewState>
   }
   bot: {
-    send(projectId: string, text: string): Promise<BotMessage[]>
+    send(projectId: string, text: string, clientRequestId: string): Promise<BotSendResponse>
     act(projectId: string, messageId: string, actionId: string, note?: string): Promise<BotMessage[]>
     /** 「基于原需求重新生成」：用卡片里的原话重新走预览，不自动确认 */
     regeneratePlan(projectId: string, prompt: string): Promise<BotMessage[]>
@@ -667,15 +670,20 @@ export interface AdeRendererApi {
   }
   agentSession: {
     open(input: OpenAgentSessionInput): Promise<AgentSession>
+    openMemberContext(input: OpenMemberContextSessionInput): Promise<MemberContextSessionView>
     send(
       sessionId: string,
       text: string,
-      options?: {
+      options: {
+        clientRequestId: string
+        expectedProjectId?: string
+        expectedMemberId?: string | null
+        direct?: boolean
         timeoutMs?: number
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
       }
-    ): Promise<AgentSessionSendResult>
+    ): Promise<AgentSessionSendResponse>
     /** 取消这条会话当前正在运行的根回合；没有活动回合或驱动不支持（zcode）时返回 false；不关闭会话 */
     cancelTurn(sessionId: string): Promise<boolean>
     answerPermission(

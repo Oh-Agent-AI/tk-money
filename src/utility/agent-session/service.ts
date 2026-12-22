@@ -1,4 +1,6 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
+import type { UncertainSendReceipt } from '../../shared/chat/send-contract'
+import { ChatSendIdempotencyError, executeChatSendIdempotent } from '../chat/send-idempotency'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
@@ -211,7 +213,19 @@ export interface AgentSendOptions {
    * 抛错表示本回合不再发出 Prompt（错误原样向调用方传播，驱动不会被调用）。
    */
   beforePrompt?: () => void | Promise<void>
+  /** 提供时按持久账本幂等发送并返回带 sendState 的结果或 UncertainSendReceipt */
+  clientRequestId?: string
+  /** 幂等回合的固定 turnId；缺省由账本生成并在重试间复用 */
+  turnId?: string
+  /** 发送前核验：会话项目归属、成员绑定与 direct 上下文 */
+  expectedProjectId?: string
+  expectedMemberId?: string | null
+  direct?: boolean
 }
+
+export type AgentSessionIdempotentSendResult =
+  | (AgentSessionSendResult & { sendState: 'completed' })
+  | UncertainSendReceipt
 
 export interface MemberContextSessionResult {
   session: AgentSession | null
@@ -336,6 +350,11 @@ interface StreamBuffer {
  * - turnId/attemptId 由宿主生成，attemptId 传给驱动并回填事件，用于过滤迟到事件；
  * - sessionId 标明归属会话，取消路径只命中当前活动/排队回合。
  */
+interface RunTurnHooks {
+  beforeModelDispatch?: () => void
+  onUserEvent?: (eventId: string) => void
+}
+
 interface TurnRecord {
   sessionId: string
   runId: string | null
@@ -1586,12 +1605,96 @@ export class AgentSessionService {
   async send(
     sessionId: string,
     text: string,
+    options: AgentSendOptions & { clientRequestId: string }
+  ): Promise<AgentSessionIdempotentSendResult>
+  async send(
+    sessionId: string,
+    text: string,
+    options?: AgentSendOptions
+  ): Promise<AgentSessionSendResult>
+  async send(
+    sessionId: string,
+    text: string,
     options: AgentSendOptions = {}
+  ): Promise<AgentSessionSendResult | AgentSessionIdempotentSendResult> {
+    const clientRequestId = options.clientRequestId?.trim()
+    if (!clientRequestId) {
+      return this.sendOnce(sessionId, text, options)
+    }
+    const record = this.store.getAgentSession(sessionId)
+    if (!record) {
+      throw new Error(`Agent session not found: ${sessionId}`)
+    }
+    const outcome = await executeChatSendIdempotent<AgentSessionSendResult>({
+      db: this.store.db,
+      channel: 'agent_session',
+      scope: sessionId,
+      projectId: record.projectId,
+      clientRequestId,
+      payload: {
+        sessionId,
+        text,
+        runId: options.runId ?? null,
+        outputSchema: options.outputSchema ?? null,
+        phase: options.phase ?? null
+      },
+      turnId: options.turnId ?? null,
+      uncertainReason: (result) =>
+        result.stopReason === 'unknown' || result.stopReason === 'error' || result.stopReason === 'timeout'
+          ? `Agent 回合结果未确认（stopReason=${result.stopReason}）`
+          : null,
+      execute: (ctx) =>
+        this.sendOnce(
+          sessionId,
+          text,
+          { ...options, clientRequestId, turnId: ctx.turnId ?? options.turnId },
+          {
+            beforeModelDispatch: () => ctx.markDispatched(),
+            onUserEvent: (eventId) => ctx.setUserRefId(eventId)
+          }
+        )
+    })
+    if (outcome.status === 'uncertain') return outcome.receipt
+    return { ...outcome.result, sendState: 'completed' }
+  }
+
+  private assertSendTargetMatches(record: AgentSession, options: AgentSendOptions): void {
+    if (options.expectedProjectId !== undefined && record.projectId !== options.expectedProjectId) {
+      throw new ChatSendIdempotencyError(
+        'AGENT_SESSION_TARGET_MISMATCH',
+        `会话 ${record.id} 不属于期望项目 ${options.expectedProjectId}`
+      )
+    }
+    const binding = getAgentSessionMemberBinding(this.store, record.id)
+    const actualMemberId = binding?.memberId ?? null
+    if (options.expectedMemberId !== undefined && actualMemberId !== options.expectedMemberId) {
+      throw new ChatSendIdempotencyError(
+        'AGENT_SESSION_TARGET_MISMATCH',
+        `会话 ${record.id} 的成员绑定与 expectedMemberId 不符`
+      )
+    }
+    if (options.direct !== undefined) {
+      const isDirect = binding?.contextKey === 'direct'
+      if (isDirect !== options.direct) {
+        throw new ChatSendIdempotencyError(
+          'AGENT_SESSION_TARGET_MISMATCH',
+          `会话 ${record.id} 的 direct 上下文与请求不符`
+        )
+      }
+    }
+  }
+
+  private async sendOnce(
+    sessionId: string,
+    text: string,
+    options: AgentSendOptions = {},
+    turnHooks?: RunTurnHooks
   ): Promise<AgentSessionSendResult> {
     const record = this.store.getAgentSession(sessionId)
     if (!record) {
       throw new Error(`Agent session not found: ${sessionId}`)
     }
+    this.assertSendTargetMatches(record, options)
     // 删除进行中（收进程、删目录）不能往里发：进程可能被重建出来变成没人管的孤儿
     if (this.removing.has(sessionId)) {
       throw new Error('会话正在被删除，不能继续发送')
@@ -1602,7 +1705,7 @@ export class AgentSessionService {
     const trustedRunId = this.validateSendRunBinding(record, options.runId)
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
-    const turn = this.createTurnRecord(sessionId, trustedRunId)
+    const turn = this.createTurnRecord(sessionId, trustedRunId, options.turnId)
     if (options.signal) {
       const source = options.signal
       const onAbort = (): void => {
@@ -1622,7 +1725,7 @@ export class AgentSessionService {
     const previous = this.sendQueues.get(sessionId) ?? Promise.resolve()
     const result = previous
       .catch(() => undefined) // 前一回合失败不能卡住后面的排队
-      .then(() => this.runTurn(record, session, text, options, turn))
+      .then(() => this.runTurn(record, session, text, options, turn, turnHooks))
     const tail = result.then(
       async (turnResult) => {
         this.decrementPendingUserTurns(sessionId)
@@ -1693,7 +1796,7 @@ export class AgentSessionService {
     }
   }
 
-  private createTurnRecord(sessionId: string, runId: string | null): TurnRecord {
+  private createTurnRecord(sessionId: string, runId: string | null, turnId?: string): TurnRecord {
     const now = this.now()
     let resolveSettled!: () => void
     const settled = new Promise<void>((resolve) => {
@@ -1702,7 +1805,7 @@ export class AgentSessionService {
     return {
       sessionId,
       runId,
-      turnId: `turn_${randomUUID()}`,
+      turnId: turnId ?? `turn_${randomUUID()}`,
       attemptId: `attempt_${randomUUID()}`,
       driverTurnId: null,
       state: 'queued',
@@ -1859,7 +1962,8 @@ export class AgentSessionService {
     session: AgentSessionHandle,
     text: string,
     options: AgentSendOptions,
-    turn: TurnRecord
+    turn: TurnRecord,
+    hooks?: RunTurnHooks
   ): Promise<AgentSessionSendResult> {
     const sessionId = record.id
     const fresh = this.store.getAgentSession(sessionId) ?? record
@@ -1889,10 +1993,30 @@ export class AgentSessionService {
         : ''
       promptText = composeSessionPrompt({ guideLine, excerpt, userText: text })
     }
-    // G6：用户自己说的话也进事件流，面板重开后能看到自己发过什么（只存 CEO 原话）
-    this.recordEvent(sessionId, 'user', { text })
     const controller = turn.controller
     try {
+      // G6：用户自己说的话也进事件流，面板重开后能看到自己发过什么（只存 CEO 原话）
+      if (options.clientRequestId) {
+        const existingUserEvent = this.store.listAgentSessionEvents(sessionId).find(
+          (event) =>
+            event.type === 'user' &&
+            event.payload !== null &&
+            typeof event.payload === 'object' &&
+            (event.payload as { clientRequestId?: unknown }).clientRequestId === options.clientRequestId
+        )
+        if (existingUserEvent) {
+          hooks?.onUserEvent?.(existingUserEvent.id)
+        } else {
+          const userEvent = this.recordEvent(sessionId, 'user', {
+            text,
+            clientRequestId: options.clientRequestId,
+            turnId: turn.turnId
+          })
+          hooks?.onUserEvent?.(userEvent.id)
+        }
+      } else {
+        this.recordEvent(sessionId, 'user', { text })
+      }
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {
         this.recordCancelledTurnEnd(
@@ -1951,6 +2075,7 @@ export class AgentSessionService {
       if (recipient) {
         promptText = withMemberInstructions(promptText, memberInstructions(this.store, fresh.projectId, recipient))
       }
+      hooks?.beforeModelDispatch?.()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
       const nativeSessionId = session.sessionId
@@ -3442,7 +3567,7 @@ export class AgentSessionService {
     payload: unknown,
     attribution?: AgentTurnAttribution,
     turnOverride?: TurnRecord | null
-  ): void {
+  ): AgentSessionEvent {
     const active =
       turnOverride === undefined ? (this.turns.get(sessionId) ?? null) : turnOverride
     const event = this.store.appendAgentSessionEvent(sessionId, type, payload)
@@ -3456,6 +3581,7 @@ export class AgentSessionService {
         attribution ?? (active ? 'known' : 'unknown')
       )
     }
+    return event
   }
 
   private notify(

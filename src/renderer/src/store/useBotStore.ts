@@ -11,8 +11,11 @@ import {
   settlePendingUserMessages
 } from './pending-message'
 import { reduceLiveTurn, type LiveTurnState } from './live-turn'
+import type { SendState } from '@shared/chat/send-contract'
+import { ChatSendAttemptRegistry } from './chat-send-attempts'
 
 const MESSAGE_LIMIT = 200
+const sendAttempts = new ChatSendAttemptRegistry()
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let pollProjectId: string | null = null
@@ -39,6 +42,7 @@ interface BotStoreState {
   profileError: string | null
   loading: boolean
   sending: boolean
+  sendState: SendState
   acting: boolean
   error: string | null
   actedMessageIds: string[]
@@ -50,7 +54,12 @@ interface BotStoreState {
   loadProfile: (projectId: string) => Promise<void>
   /** 保存介绍（名字 / 定位 / 工作方式）；成功后更新 profile，失败置 profileError */
   saveProfile: (input: UpdateBotProfileInput) => Promise<BotProfile | null>
-  send: (projectId: string, text: string) => Promise<void>
+  send: (
+    projectId: string,
+    text: string,
+    reconcile?: boolean
+  ) => Promise<{ state: SendState; submittedText: string }>
+  noteDraftEdit: () => void
   act: (projectId: string, messageId: string, actionId: string, note?: string) => Promise<void>
   /** 基于卡片里的原需求重新生成预览（不自动确认） */
   regeneratePlan: (projectId: string, prompt: string) => Promise<void>
@@ -208,6 +217,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     profileError: null,
     loading: false,
     sending: false,
+    sendState: 'draft',
     acting: false,
     error: null,
     actedMessageIds: [],
@@ -227,6 +237,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         loading: true,
         error: null,
         sending: false,
+        sendState: 'draft',
         acting: false,
         liveTurn: null,
         messages: removePendingUserMessages(s.messages)
@@ -275,40 +286,63 @@ export const useBotStore = create<BotStoreState>((set, get) => {
       }
     },
 
-    send: async (projectId, text) => {
-      const trimmed = text.trim()
-      if (!trimmed || get().sending) return
+    send: async (projectId, text, reconcile = false) => {
+      const existingAttempt = reconcile ? sendAttempts.get(projectId) : null
+      const submittedText = existingAttempt?.fingerprint ?? text.trim()
+      if (reconcile && !existingAttempt) return { state: get().sendState, submittedText }
+      if (!submittedText || get().sending) return { state: get().sendState, submittedText }
+      if (get().sendState === 'uncertain' && !reconcile) {
+        return { state: 'uncertain', submittedText }
+      }
+      const trimmed = submittedText
       const seq = requestSeq
       const token = ++sendToken
-      // 先放一条临时用户消息，让用户立刻看到自己的话（外部 Agent 最长 45 秒才返回）
+      const attempt = existingAttempt ?? sendAttempts.resolve(projectId, trimmed, 'bot')
       const pending = createPendingUserMessage(projectId, trimmed)
       set((s) => ({
         sending: true,
+        sendState: 'sending',
         error: null,
         messages: appendPendingUserMessage(s.messages, pending)
       }))
       try {
-        const created = await window.ade.bot.send(projectId, trimmed)
+        const response = await window.ade.bot.send(projectId, trimmed, attempt.clientRequestId)
         if (seq !== requestSeq) {
-          // 期间切换了项目：结果丢弃，只复位属于自己的在途标记
           if (token === sendToken) set({ sending: false, liveTurn: null })
-          return
+          return { state: response.sendState, submittedText }
         }
-        // 成功：移除临时消息，合并后端返回的真实消息（含本轮用户消息与回复）。
-        // 实时块先留着：目标消息的计划回合紧接着开始，等 settle 拿到最新状态后
-        // 再由 closeLiveTurnIfNotPlanning 决定收不收（不在制定计划就收）
+        if (response.sendState === 'uncertain') {
+          set((s) => ({
+            messages: removePendingUserMessages(s.messages),
+            sending: false,
+            sendState: 'uncertain',
+            error: response.message,
+            liveTurn: null
+          }))
+          await settle(projectId, seq)
+          return { state: 'uncertain', submittedText }
+        }
+        const created = response.messages
+        sendAttempts.complete(projectId, attempt.clientRequestId)
         set((s) => ({
           messages: settlePendingUserMessages(s.messages, created),
-          sending: false
+          sending: false,
+          sendState: 'completed'
         }))
         await settle(projectId, seq)
-        // settle 没能刷新状态时兜底：不在制定计划就把实时块收掉
         if (seq === requestSeq && get().status?.state !== 'planning') set({ liveTurn: null })
+        return { state: 'completed', submittedText }
       } catch (err) {
-        // 失败：移除临时消息并显示错误
         set((s) => ({ messages: removePendingUserMessages(s.messages) }))
-        if (token === sendToken) set({ sending: false, liveTurn: null })
+        if (token === sendToken) set({ sending: false, sendState: 'failed', liveTurn: null })
         if (seq === requestSeq) set({ error: extractErrorMessage(err) })
+        return { state: 'failed', submittedText }
+      }
+    },
+
+    noteDraftEdit: () => {
+      if (get().sendState === 'uncertain' || get().sendState === 'completed') {
+        set({ sendState: 'draft', error: null })
       }
     },
 
@@ -405,6 +439,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         profileError: null,
         loading: false,
         sending: false,
+        sendState: 'draft',
         acting: false,
         error: null,
         actedMessageIds: [],

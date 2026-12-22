@@ -6,7 +6,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { AGENT_ROLES } from '@shared/contracts'
 import type { GroupMember, ProjectGroup, TeamMemberPresence } from '@shared/team-contracts'
 import { TEAM_SYNC_POLL_MS, useTeamStore } from '@renderer/store/useTeamStore'
-import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { useUiShellStore, type MemberChatTarget } from '@renderer/store/useUiShellStore'
 import { AGENT_SESSION_RUNTIME_OPTIONS } from '../agent-session/runtime-options'
 
 const field = 'block w-full mt-1 border border-border rounded-lg px-3 py-2 bg-input text-foreground'
@@ -47,6 +47,27 @@ function MemberProfileFields({ member }: { member: GroupMember | null }) {
     taglineLabel="介绍与职责"
     instructionsLabel="身份提示词"
   />
+}
+
+export function groupMemberChatAction(
+  projectId: string,
+  member: Pick<GroupMember, 'kind' | 'memberId' | 'displayName' | 'role' | 'runtimeId'>
+):
+  | { kind: 'bot_chat' }
+  | { kind: 'agent_direct'; target: MemberChatTarget }
+  | null {
+  if (member.kind === 'manager') return { kind: 'bot_chat' }
+  if (member.kind !== 'agent') return null
+  return {
+    kind: 'agent_direct',
+    target: {
+      projectId,
+      memberId: member.memberId,
+      displayName: member.displayName,
+      role: member.role,
+      runtimeId: member.runtimeId
+    }
+  }
 }
 
 export function ProjectGroupPanel({ projectId, target }: {
@@ -183,13 +204,15 @@ export function ProjectGroupPanel({ projectId, target }: {
   }
 
   function chat(m: GroupMember) {
+    const action = groupMemberChatAction(projectId, m)
+    if (!action) return
     const shell = useUiShellStore.getState()
     shell.closeRightPanel()
-    if (m.kind === 'manager') return shell.setMainView('chat')
-    useUiShellStore.setState({
-      mainView: 'agent-session', needsYouOpen: false, rightPanelExpanded: false,
-      memberChat: { projectId, memberId: m.memberId, displayName: m.displayName, role: m.role, runtimeId: m.runtimeId }
-    })
+    if (action.kind === 'bot_chat') {
+      shell.setMainView('chat')
+      return
+    }
+    shell.openMemberChat(action.target)
   }
 
   return (

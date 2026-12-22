@@ -17,6 +17,14 @@ export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
 
+export interface MemberChatTarget {
+  projectId: string
+  memberId: string
+  displayName: string
+  role: string
+  runtimeId: string
+}
+
 export const UI_SHELL_STORAGE_KEY = 'tk-money:ui-shell:v1'
 
 export const LEFT_SIDEBAR_MIN_WIDTH = 210
@@ -123,7 +131,7 @@ export interface UiShellState {
   /** 顶栏面包屑下拉菜单是否展开：右栏浏览器铺满主区时，菜单会被原生视图盖住，需借它屏蔽原生视图 */
   shellMenuOpen: boolean
   assetLibraryProjectFilter: string
-  memberChat: { projectId: string; memberId: string; displayName: string; role: string; runtimeId: string } | null
+  memberChat: MemberChatTarget | null
   projectBoardTab: ProjectBoardTab
   boardStages: boolean
   boardCollaboration: boolean
@@ -152,6 +160,8 @@ export interface UiShellState {
   setAgentMenuOpen: (open: boolean) => void
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
+  openMemberChat: (target: MemberChatTarget) => void
+  clearMemberChat: () => void
   setBoardStages: (enabled: boolean) => void
   setBoardCollaboration: (enabled: boolean) => void
   setBoardD5D: (enabled: boolean) => void
@@ -305,6 +315,16 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     setAssetLibraryProjectFilter: (projectIdOrAll) =>
       set({ assetLibraryProjectFilter: projectIdOrAll }),
 
+    openMemberChat: (target) =>
+      set({
+        mainView: 'agent-session',
+        needsYouOpen: false,
+        rightPanelExpanded: false,
+        memberChat: { ...target }
+      }),
+
+    clearMemberChat: () => set({ memberChat: null }),
+
     setBoardStages: (enabled) => {
       set({ boardStages: enabled })
       persistCurrent({ boardStages: enabled })
@@ -338,6 +358,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         agentMenuOpen: false,
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
+        memberChat: null,
         projectBoardTab: 'board',
         boardStages: false,
         boardCollaboration: false,

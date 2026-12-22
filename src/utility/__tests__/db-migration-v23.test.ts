@@ -158,7 +158,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 47, name: 'team_discussion_and_handoff_v47' },
         { version: 48, name: 'team_memory_index_v48' },
         { version: 49, name: 'team_contexts_v49' },
-        { version: 50, name: 'team_deliveries_v50' }
+        { version: 50, name: 'team_deliveries_v50' },
+        { version: 51, name: 'chat_send_requests_v51' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

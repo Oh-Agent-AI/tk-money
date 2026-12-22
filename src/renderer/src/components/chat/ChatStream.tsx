@@ -35,6 +35,7 @@ export function ChatStream() {
   const profile = useBotStore((s) => s.profile)
   const loading = useBotStore((s) => s.loading)
   const sending = useBotStore((s) => s.sending)
+  const sendState = useBotStore((s) => s.sendState)
   const acting = useBotStore((s) => s.acting)
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
@@ -66,13 +67,16 @@ export function ChatStream() {
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
   }
 
-  const handleSend = async (): Promise<void> => {
+  const handleSend = async (reconcile = false): Promise<void> => {
     const text = draft.trim()
     if (!text || sending || !selectedProjectId) return
-    await useBotStore.getState().send(selectedProjectId, text)
-    if (!useBotStore.getState().error) {
-      setDraft('')
-      resetComposerHeight()
+    const visibleDraft = draft
+    const outcome = await useBotStore.getState().send(selectedProjectId, text, reconcile)
+    if (outcome.state === 'completed') {
+      if (!reconcile || visibleDraft.trim() === outcome.submittedText) {
+        setDraft('')
+        resetComposerHeight()
+      }
     }
   }
 
@@ -83,7 +87,7 @@ export function ChatStream() {
     accountName: accounts[0]?.name ?? null,
     skuName: skus.find((sku) => sku.tier === 'S')?.name ?? null
   })
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId)
+  const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId) && sendState !== 'uncertain'
   // 每条消息都交给绑定的 Agent 理解：没绑 Agent 时发送只会得到一条系统提示，不算等待回复
   const hasAgent = coordinatorHasAgent(runtimeBindings)
   const waitingForModelReply = sending && hasAgent
@@ -193,13 +197,25 @@ export function ChatStream() {
         <div className="max-w-[780px] mx-auto w-full px-4 pb-1.5 text-[11px] text-danger-fg flex items-center gap-1.5 shrink-0">
           <CircleAlert className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">{error}</span>
+          {sendState === 'uncertain' && (
+            <button
+              type="button"
+              onClick={() => void handleSend(true)}
+              className="shrink-0 underline cursor-pointer"
+            >
+              核对结果
+            </button>
+          )}
         </div>
       )}
 
       <div className="px-4 pb-3.5 pt-1.5 shrink-0">
         <ConversationComposer
           draft={draft}
-          onDraftChange={setDraft}
+          onDraftChange={(value) => {
+            setDraft(value)
+            useBotStore.getState().noteDraftEdit()
+          }}
           onSend={() => void handleSend()}
           onPause={
             selectedProjectId

@@ -335,7 +335,8 @@ function resolveDeliveryContextKey(
   taskId: string | null,
   runId: string | null
 ): string {
-  const contexts = listTeamContexts(store, projectId, memberId)
+  // 群任务/定向投递绝不回退进成员私聊 'direct' 上下文（避免把群消息与私聊会话混用）
+  const contexts = listTeamContexts(store, projectId, memberId).filter((c) => c.contextKey !== 'direct')
   if (runId) {
     const byRun = contexts.find((c) => c.runId === runId)
     if (byRun) return normalizeTeamContextKey(byRun.contextKey)

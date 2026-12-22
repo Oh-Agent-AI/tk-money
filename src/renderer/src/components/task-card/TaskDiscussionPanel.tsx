@@ -62,6 +62,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
     draft,
     syncToProject,
     sending,
+    sendUncertain,
     loading,
     loadingMore,
     error
@@ -118,14 +119,23 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
             </label>
             <button
               type="button"
-              disabled={!draft.trim() || sending}
+              disabled={!draft.trim() || sending || sendUncertain}
               onClick={() => void controller.send()}
               className="px-2.5 py-1 rounded-lg bg-primary text-primary-fg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               {sending ? '发送中…' : '发送评论'}
             </button>
           </div>
-          {error && <p className="text-[10px] text-danger-fg leading-snug">{error}</p>}
+          {error && (
+            <p className="text-[10px] text-danger-fg leading-snug">
+              {error}
+              {sendUncertain && (
+                <button type="button" onClick={() => void controller.send(true)} className="ml-2 underline cursor-pointer">
+                  核对结果
+                </button>
+              )}
+            </p>
+          )}
           <p className="text-[10px] text-fg-muted leading-snug">
             留言只保存为讨论；没有投递能力时不表示 Agent 已收到或已读。
           </p>

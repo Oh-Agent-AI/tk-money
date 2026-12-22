@@ -43,6 +43,7 @@ function makeV49Database() {
   const raw = new DatabaseSync(dbPath)
   raw.exec('PRAGMA foreign_keys = OFF;')
   raw.exec(`
+    DROP TABLE IF EXISTS chat_send_requests;
     DROP TABLE IF EXISTS team_deliveries;
     ALTER TABLE team_messages DROP COLUMN manager_pending_reason;
     ALTER TABLE team_messages DROP COLUMN request_reply;
@@ -57,7 +58,7 @@ function makeV49Database() {
 
 describe('数据库迁移 v50 team_deliveries_v50（E4 定向投递）', () => {
   it('v49 旧库升级两次保留消息与 team_contexts 不重建，备份停在 v49，投递唯一与约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(50)
+    expect(SCHEMA_VERSION).toBe(51)
     const ctx = makeV49Database()
     const backupPath = `${ctx.dbPath}.before-team-deliveries-v50.sqlite`
     expect(existsSync(backupPath)).toBe(false)
@@ -65,7 +66,7 @@ describe('数据库迁移 v50 team_deliveries_v50（E4 定向投递）', () => {
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(ctx.dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 50 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: SCHEMA_VERSION })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 50').get())
           .toEqual({ name: 'team_deliveries_v50' })
         expect(store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()).toMatchObject({ n: SCHEMA_VERSION })

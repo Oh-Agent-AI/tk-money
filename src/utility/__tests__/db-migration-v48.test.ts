@@ -76,7 +76,7 @@ function snapshotLegacyTables(db: DatabaseSync) {
 
 describe('数据库迁移 v48 team_memory_index_v48（E7-01 / T25）', () => {
   it('v47 升级两次保留批准/编辑复盘与哈希、不覆盖自建 MEMORY.md、零模型副作用', () => {
-    expect(SCHEMA_VERSION).toBe(50)
+    expect(SCHEMA_VERSION).toBe(51)
     const ctx = makeV47Database()
     const beforeDb = new DatabaseSync(ctx.dbPath)
     const beforeLegacy = snapshotLegacyTables(beforeDb)
@@ -90,7 +90,7 @@ describe('数据库迁移 v48 team_memory_index_v48（E7-01 / T25）', () => {
         expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: SCHEMA_VERSION })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 48').get())
           .toEqual({ name: 'team_memory_index_v48' })
-        expect(store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()).toMatchObject({ n: 50 })
+        expect(store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()).toMatchObject({ n: 51 })
         expect(snapshotLegacyTables(store.db)).toEqual(beforeLegacy)
         expect(store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
         expect(Number((store.db.prepare('SELECT COUNT(*) AS n FROM agent_runs').get() as { n: number }).n))

@@ -53,7 +53,7 @@ afterEach(() => {
 
 describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
   it('v11 升级到 v14：新列新表到位，旧行 title / work_dir 保持为空且幂等', () => {
-    expect(SCHEMA_VERSION).toBe(50)
+    expect(SCHEMA_VERSION).toBe(51)
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
 
@@ -128,7 +128,8 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [47, 'team_discussion_and_handoff_v47'],
         [48, 'team_memory_index_v48'],
         [49, 'team_contexts_v49'],
-        [50, 'team_deliveries_v50']
+        [50, 'team_deliveries_v50'],
+        [51, 'chat_send_requests_v51']
       ])
 
       const sessionColumns = (

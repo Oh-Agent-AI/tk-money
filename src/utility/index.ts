@@ -79,6 +79,7 @@ import type {
   WorkflowAcceptedResult
 } from '../shared/contracts'
 import { IPC_CHANNELS, type UtilityRpcRequest, type UtilityRpcResponse } from '../shared/ipc'
+import type { OpenMemberContextSessionInput } from '../shared/team-context-contracts'
 import {
   confirmPlan,
   planTasksFromPrompt,
@@ -1393,9 +1394,26 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.AGENT_SESSION_OPEN:
         return await agentSessions.open(unwrapSingle<OpenAgentSessionInput>(params))
 
+      case IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT: {
+        const input = unwrapSingle<OpenMemberContextSessionInput>(params)
+        return await agentSessions.openMemberContext({
+          ...input,
+          projectId: String(input?.projectId ?? ''),
+          memberId: String(input?.memberId ?? '')
+        })
+      }
+
       case IPC_CHANNELS.AGENT_SESSION_SEND: {
         const rec = asRecord(params)
+        const clientRequestId = String(rec.clientRequestId ?? '').trim()
+        if (!clientRequestId) throw new Error('CHAT_SEND_REQUEST_ID_REQUIRED: clientRequestId 不能为空')
         return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
+          clientRequestId,
+          ...(rec.expectedProjectId != null ? { expectedProjectId: String(rec.expectedProjectId) } : {}),
+          ...(rec.expectedMemberId !== undefined
+            ? { expectedMemberId: rec.expectedMemberId == null ? null : String(rec.expectedMemberId) }
+            : {}),
+          ...(typeof rec.direct === 'boolean' ? { direct: rec.direct } : {}),
           ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {}),
           // 结构化输出约定（JSON Schema 对象）；只有支持它的驱动会真正下发
           ...(isPlainObject(rec.outputSchema) ? { outputSchema: rec.outputSchema } : {}),
@@ -1760,7 +1778,9 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
-        return await bot.send(String(rec.projectId ?? ''), String(rec.text ?? ''))
+        return await bot.sendIdempotent(String(rec.projectId ?? ''), String(rec.text ?? ''), {
+          clientRequestId: String(rec.clientRequestId ?? '').trim()
+        })
       }
 
       case IPC_CHANNELS.BOT_ACT: {

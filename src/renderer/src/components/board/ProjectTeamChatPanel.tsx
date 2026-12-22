@@ -316,7 +316,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       ? botStatus.pendingPlanPreviewToken
       : null
   const replyParent = replyToId ? messageById.get(replyToId) ?? null : null
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId)
+  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId) && lastReceipt?.sendState !== 'uncertain'
   const overLimit = draft.length > TEAM_TEXT_MAX_CHARS
 
   const handleOpenBoard = (): void => {
@@ -690,12 +690,12 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void useTeamStore.getState().send()}
+                      onClick={() => void useTeamStore.getState().send(lastReceipt?.sendState === 'uncertain')}
                       disabled={sending}
                       data-testid="team-retry-send"
                       className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
                     >
-                      重试
+                      {lastReceipt?.sendState === 'uncertain' ? '核对结果' : '重试'}
                     </button>
                     <button
                       type="button"

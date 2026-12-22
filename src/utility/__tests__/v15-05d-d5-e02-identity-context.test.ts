@@ -434,6 +434,100 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     expect(persisted.filter((c) => c.continuityMode === 'rebuilt').length).toBeGreaterThanOrEqual(2)
   })
 
+  it('U03：成员名下同时有 task_run、历史 default 会话与 direct 私聊时，默认只恢复 direct 且不被 task_run 劫持', async () => {
+    const f = makeFixture()
+    const fleet = createFleet()
+    const service = makeService(f.store, f.dataDir, fleet)
+    const member = addAgentMember(f.store, f.projectId, '三会话成员')
+    const task = makeTask(f.store, f.projectId, 'T-U03 并行任务')
+    const run = f.store.createAgentRun({ taskId: task.id, runtimeId: 'cli_codex', status: 'running' })
+
+    const taskRun = await service.openMemberContext({
+      projectId: f.projectId,
+      memberId: member.id,
+      contextKey: `task:${task.id}`,
+      taskId: task.id,
+      runId: run.id
+    })
+    expect(taskRun.session?.purpose).toBe('task_run')
+    const oldDefault = await service.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'default' })
+    expect(oldDefault.session).not.toBeNull()
+    const direct = await service.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct' })
+    expect(direct.session).not.toBeNull()
+    expect(direct.session?.purpose).toBe('interactive')
+    expect(direct.session?.id).not.toBe(taskRun.session?.id)
+    expect(direct.session?.id).not.toBe(oldDefault.session?.id)
+
+    const countAfterThree = f.store.listAgentSessions(f.projectId).length
+    // 点击「发消息」默认恢复：不传 fresh、不传 taskId/runId
+    const restored = await service.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct' })
+    expect(restored.session?.id).toBe(direct.session?.id)
+    expect(restored.session?.purpose).toBe('interactive')
+    expect(restored.continuity.continuityMode).toBe('live')
+    expect(getTeamContext(f.store, f.projectId, member.id, 'direct')?.adeSessionId).toBe(direct.session?.id)
+    expect(getTeamContext(f.store, f.projectId, member.id, 'default')?.adeSessionId).toBe(oldDefault.session?.id)
+    expect(f.store.listAgentSessions(f.projectId)).toHaveLength(countAfterThree)
+    expect(fleet.promptCount).toBe(0)
+
+    // 即使遗留 direct 指针异常指向 task_run 会话（先释放原上下文占用以满足 UNIQUE 约束），也不返回 task_run 线程
+    f.store.db
+      .prepare('UPDATE team_contexts SET ade_session_id = NULL WHERE project_id = ? AND member_id = ? AND context_key = ?')
+      .run(f.projectId, member.id, `task:${task.id}`)
+    f.store.db
+      .prepare("UPDATE team_contexts SET ade_session_id = ? WHERE project_id = ? AND member_id = ? AND context_key = 'direct'")
+      .run(taskRun.session!.id, f.projectId, member.id)
+    const healed = await service.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct' })
+    expect(healed.session?.purpose).toBe('interactive')
+    expect(healed.session?.id).toBe(direct.session?.id)
+    expect(getTeamContext(f.store, f.projectId, member.id, 'direct')?.adeSessionId).toBe(direct.session?.id)
+  })
+
+  it('U18：复用 T07 续接夹具覆盖 contextKey=direct——重启后 resumed，原生不可续接时诚实 rebuilt 并附摘要', async () => {
+    const f = makeFixture()
+    const member = addAgentMember(f.store, f.projectId, '私聊续接员')
+    // 纯讨论私聊无任务/Run 时，摘要以来源可见消息为锚点（buildMemberWorkSummaryFromFacts 规则）
+    insertTeamMessageFixture(f.store, {
+      projectId: f.projectId,
+      body: '成员此前在群里同步过私聊相关背景',
+      authorMemberId: f.user.id,
+      mentionIds: [member.id],
+      visibility: 'project'
+    })
+    const fleet1 = createFleet()
+    const s1 = makeService(f.store, f.dataDir, fleet1)
+    const r0 = await s1.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct', runtimeId: 'cli_codex' })
+    expect(r0.session).not.toBeNull()
+    const rawNative = 'native-direct-ChatResume-20261222'
+    fleet1.drivers[0]!.nativeId = rawNative
+    f.store.db.prepare('UPDATE agent_sessions SET native_session_id = ? WHERE id = ?').run(rawNative, r0.session!.id)
+
+    // 模拟应用重启：新 Service 无驻留句柄，原生 resume 返回同一原生 ID → resumed
+    const fleet2 = createFleet()
+    const s2 = makeService(f.store, f.dataDir, fleet2)
+    const r1 = await s2.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct' })
+    expect(r1.session?.id).toBe(r0.session!.id)
+    expect(r1.continuity.continuityMode).toBe('resumed')
+    expect(r1.continuity.reason).toBe('native_resume_id_verified')
+    expect(fleet2.drivers[0]!.opts).toMatchObject({ resumeSessionId: rawNative })
+    expect(fleet2.promptCount).toBe(0)
+    expect(getTeamContext(f.store, f.projectId, member.id, 'direct')?.adeSessionId).toBe(r0.session!.id)
+
+    // 再重启：原生驱动返回了新原生 ID → rebuilt，不伪称 resumed，附摘要并落替换 notice
+    const fleet3 = createFleet()
+    fleet3.onStart = () => 'native-direct-NewFallback-987654'
+    const s3 = makeService(f.store, f.dataDir, fleet3)
+    const r2 = await s3.openMemberContext({ projectId: f.projectId, memberId: member.id, contextKey: 'direct' })
+    expect(r2.session?.id).toBe(r0.session!.id)
+    expect(r2.continuity.continuityMode).toBe('rebuilt')
+    expect(r2.continuity.reason).toBe('driver_returned_new_native_id')
+    expect(r2.continuity.summaryIncluded).toBe(true)
+    expect(r2.summaryRef).toBeTruthy()
+    expect(r2.summaryText).toBeTruthy()
+    expect(fleet3.promptCount).toBe(0)
+    expect(s3.listEvents(r2.session!.id).some((e) => e.type === 'notice')).toBe(true)
+    expect(getTeamContext(f.store, f.projectId, member.id, 'direct')?.adeSessionId).toBe(r0.session!.id)
+  })
+
   it('T08：已结束 Run 查询零写调用 evidence_only；修改必须授权与新合法 Run，拒绝时不执行', async () => {
     const f = makeFixture()
     const fleet = createFleet()

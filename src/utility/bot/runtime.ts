@@ -9,6 +9,8 @@ import type {
   WorkflowScheduleReceipt
 } from '../../shared/contracts'
 import { PROJECT_MEMORY_LIMITS } from '../../shared/contracts'
+import type { BotSendResponse } from '../../shared/chat/send-contract'
+import { executeChatSendIdempotent } from '../chat/send-idempotency'
 import { previewPlanWithRuntime } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { registerWorkflowCancelNotifier } from '../db/workflow-runs'
@@ -145,6 +147,18 @@ export interface BotRuntimeOptions {
   workflowHostDeps?: WorkflowHostDeps
   /** 项目从暂停恢复并允许重新推进时触发（用于唤醒队列中的定向团队投递）。 */
   onProjectResumed?: (projectId: string) => void
+}
+
+export type BotSendRequestOptions = GoalPlanOptions & TeamBotSendOptions & {
+  clientRequestId?: string
+}
+
+interface BotSendCoreHooks {
+  userRefId?: string | null
+  onUserMessage?: (messageId: string) => void
+  beforeModelDispatch?: () => void
+  propagateModelErrors?: boolean
+  noAutoRetryOnFailure?: boolean
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
@@ -770,12 +784,19 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return `${lines.join('\n')}\n\n${text}`
   }
 
-  async function send(
+  async function sendCore(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions & TeamBotSendOptions
+    planOptions?: GoalPlanOptions & TeamBotSendOptions,
+    coreHooks?: BotSendCoreHooks
   ): Promise<BotMessage[]> {
-    const created: BotMessage[] = [appendUserMessage(store, projectId, text)]
+    const reusedUser = coreHooks?.userRefId ? store.getBotMessage(coreHooks.userRefId) : null
+    const userMessage =
+      reusedUser && reusedUser.projectId === projectId && reusedUser.role === 'user'
+        ? reusedUser
+        : appendUserMessage(store, projectId, text)
+    const created: BotMessage[] = [userMessage]
+    coreHooks?.onUserMessage?.(userMessage.id)
     store.ensureBotState(projectId)
 
     // Bot 只经主 Agent 理解消息（spec §6.1）：没有可用的 Agent 就直说，不猜意图、不出计划
@@ -830,8 +851,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         // 与事件唤醒共用同项目闸门：同一项目同一时刻只有一个 Manager 回合。
         // 回合期间持有租约并续期，跑得比默认租约久也不会被定时检查当成过期收回。
         const { message, result } = await managerTurnGate.run(projectId, () =>
-          holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () =>
-            runner.run({
+          holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () => {
+            coreHooks?.beforeModelDispatch?.()
+            return runner.run({
               projectId,
               text: promptText,
               binding,
@@ -839,19 +861,29 @@ export function createBotRuntime(options: BotRuntimeOptions) {
               paused: Boolean(store.getBotState(projectId)?.paused),
               ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
             })
-          )
+          })
         )
         const outcome = managerTurnOutcome(result)
         if (outcome.kind === 'completed') {
           completeManagerEvents(store, projectId, [claim])
         } else {
-          commitFailedManagerTurn(store, projectId, [claim], outcome, { turnId })
+          commitFailedManagerTurn(store, projectId, [claim], outcome, {
+            turnId,
+            ...(coreHooks?.noAutoRetryOnFailure ? { maxAttempts: 1 } : {})
+          })
+          if (coreHooks?.propagateModelErrors) {
+            throw new Error(`MANAGER_TURN_INCOMPLETE: ${outcome.reason}`)
+          }
         }
         created.push(message)
         return created
       } catch (err) {
         // 回合抛出（运行时未绑定、CLI 启动失败等）：按原因分类记入事件，之后由事件检查重试或交人工
-        commitFailedManagerTurn(store, projectId, [claim], thrownManagerTurnOutcome(err), { turnId })
+        // 幂等 BOT_SEND 在已派发后不交给后台事件自动重跑，由发送账本统一标记 uncertain。
+        commitFailedManagerTurn(store, projectId, [claim], thrownManagerTurnOutcome(err), {
+          turnId,
+          ...(coreHooks?.noAutoRetryOnFailure ? { maxAttempts: 1 } : {})
+        })
         throw err
       }
     }
@@ -859,9 +891,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
     let interpreted: InterpretResult
     try {
+      coreHooks?.beforeModelDispatch?.()
       interpreted = await interpret({ store, projectId, text: promptText, binding, sessions: options.sessions })
       assertUsableInterpretation(interpreted)
     } catch (err) {
+      if (coreHooks?.propagateModelErrors) throw err
       created.push(
         appendBotText(store, projectId, buildAgentFailureMessage(binding.runtimeId, err))
       )
@@ -880,6 +914,46 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
     created.push(...handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions))
     return created
+  }
+
+  function send(
+    projectId: string,
+    text: string,
+    planOptions?: GoalPlanOptions & TeamBotSendOptions
+  ): Promise<BotMessage[]> {
+    return sendCore(projectId, text, planOptions)
+  }
+
+  async function sendIdempotent(
+    projectId: string,
+    text: string,
+    options: Omit<BotSendRequestOptions, 'clientRequestId'> & { clientRequestId: string }
+  ): Promise<BotSendResponse> {
+    const clientRequestId = options.clientRequestId.trim()
+    const outcome = await executeChatSendIdempotent<BotMessage[]>({
+      db: store.db,
+      channel: 'bot',
+      scope: projectId,
+      projectId,
+      clientRequestId,
+      payload: {
+        projectId,
+        text,
+        teamOrigin: options.teamOrigin === true,
+        replyToId: options.replyToId ?? null,
+        artifactRefs: options.artifactRefs ?? null
+      },
+      execute: (ctx) =>
+        sendCore(projectId, text, options, {
+          userRefId: ctx.userRefId,
+          onUserMessage: (messageId) => ctx.setUserRefId(messageId),
+          beforeModelDispatch: () => ctx.markDispatched(),
+          propagateModelErrors: true,
+          noAutoRetryOnFailure: true
+        })
+    })
+    if (outcome.status === 'uncertain') return outcome.receipt
+    return { sendState: 'completed', messages: outcome.result }
   }
 
   /** 显式规划入口（供确定性代码/测试调用）：把 learningRequired 等显式选项原样交给 planner。 */
@@ -1132,6 +1206,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
   return {
     send,
+    sendIdempotent,
     act,
     listMessages,
     status,

@@ -1,5 +1,4 @@
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
-import { AGENT_ROLES } from '@shared/contracts'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Bot,
@@ -24,6 +23,8 @@ import type {
   RuntimeProviderId
 } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { ChatSendAttemptRegistry } from '@renderer/store/chat-send-attempts'
+import type { SendState } from '@shared/chat/send-contract'
 import { stageText } from '@renderer/store/live-turn'
 import { getViewLabel } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
@@ -41,6 +42,13 @@ import {
   type TurnTracks
 } from './turn-tracks'
 import { SessionRuntimePicker } from './SessionRuntimePicker'
+import {
+  DirectChatSessionController,
+  createInitialDirectChatState,
+  directContinuityLabel,
+  resolveDirectTarget,
+  type DirectChatState
+} from './direct-binding'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
   resolveSessionModel,
@@ -285,10 +293,12 @@ export function AgentSessionPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   /** null = 新会话：还没创建，发出第一条消息时才创建 */
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [session, setSession] = useState<AgentSession | null>(null)
+  const [panelSelectedId, setSelectedId] = useState<string | null>(null)
+  const [panelSession, setSession] = useState<AgentSession | null>(null)
   const [items, setItems] = useState<TimelineItem[]>([])
   const [draft, setDraft] = useState('')
+  const [sendState, setSendState] = useState<SendState>('draft')
+  const sendAttemptsRef = useRef(new ChatSendAttemptRegistry())
   /** 在途的那一次建立按发起的那一屏记：别的屏在续接，不影响这一屏发消息 */
   const [pendings, setPendings] = useState<PendingStarts>({})
   /** 正在跑回合的会话按 id 记：两条会话的回合可以并行，谁结束只清谁（replay 之外的另一半串扰） */
@@ -317,12 +327,8 @@ export function AgentSessionPanel() {
   /** 正在等待 cancelTurn IPC 回复的会话 id */
   const [cancellingId, setCancellingId] = useState<string | null>(null)
   /** 每条在途回合的最新阶段：按会话记，切到别的会话再看回来还在 */
-  const [member, setMember] = useState(() => useUiShellStore.getState().memberChat)
-  const direct = member?.projectId === selectedProjectId ? member : null
-  useEffect(() => {
-    useUiShellStore.setState({ memberChat: null })
-    setMember(current => current?.projectId === selectedProjectId ? current : null)
-  }, [selectedProjectId])
+  const memberChat = useUiShellStore((s) => s.memberChat)
+  const direct = resolveDirectTarget(memberChat, selectedProjectId)
   const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(() =>
     AGENT_SESSION_RUNTIME_OPTIONS.find(option => option.id === direct?.runtimeId)?.id ?? readPreferredRuntime()
   )
@@ -339,7 +345,6 @@ export function AgentSessionPanel() {
     id: null,
     session: null
   })
-  liveRef.current = { id: selectedId, session }
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -362,6 +367,70 @@ export function AgentSessionPanel() {
       if (mySeq === refreshSeqRef.current) setError(errorMessage(err))
     }
   }, [selectedProjectId])
+  const refreshListRef = useRef(refreshList)
+  refreshListRef.current = refreshList
+
+  /** direct 私聊绑定控制器：恢复 contextKey='direct' 会话并统一做 generation 校验 */
+  const controllerRef = useRef<DirectChatSessionController | null>(null)
+  if (!controllerRef.current) {
+    controllerRef.current = new DirectChatSessionController({
+      openMemberContext: (input) => window.ade.agentSession.openMemberContext(input),
+      events: (sessionId) => window.ade.agentSession.events(sessionId),
+      send: (sessionId, text, sendContext) => window.ade.agentSession.send(sessionId, text, {
+        clientRequestId: sendContext.clientRequestId,
+        expectedProjectId: sendContext.projectId,
+        expectedMemberId: sendContext.memberId,
+        direct: true
+      }),
+      onTranscriptReset: () => {
+        setItems([])
+        setError(null)
+        setCancelNotice(null)
+        setEditingTitle(false)
+      },
+      onHistory: (sessionId, history) => {
+        if (controllerRef.current?.getState().session?.id !== sessionId) return
+        const merged = replayWithLive(history, takeLiveBuffer(liveBufferRef.current, sessionId))
+        let next: TimelineItem[] = []
+        for (const event of merged) next = applyEvent(next, event)
+        setItems(next)
+        requestAnimationFrame(scrollToBottom)
+      },
+      onSendPhase: (sessionId, phase) => {
+        if (phase === 'start') {
+          turnStartedAtRef.current[sessionId] = Date.now()
+          setTurnStages((prev) => beginTurn(prev, sessionId))
+        } else {
+          setTurnStages((prev) => endTurn(prev, sessionId))
+          delete turnStartedAtRef.current[sessionId]
+        }
+        void refreshListRef.current()
+      }
+    })
+  }
+  const directController = controllerRef.current
+  const [directState, setDirectState] = useState<DirectChatState>(() => directController.getState())
+  useEffect(() => {
+    const unsubscribe = directController.subscribe(setDirectState)
+    return () => {
+      unsubscribe()
+    }
+  }, [directController])
+
+  // 当前展示会话：direct 模式下由 directState 决定，普通面板模式用列表选择状态
+  const selectedId = direct ? (directState.session?.id ?? null) : panelSelectedId
+  const session = direct ? directState.session : panelSession
+  liveRef.current = { id: selectedId, session }
+
+  // 订阅 store 里的 memberChat（不在挂载时消费清空）：点击成员或面板已挂载时切换成员都会恢复对应 direct 会话
+  useEffect(() => {
+    if (direct) {
+      void directController.open(direct)
+      void refreshListRef.current()
+    } else {
+      directController.reset()
+    }
+  }, [direct, directController])
 
   // 进入项目：列出这个项目的会话；不自动打开任何一条，停在「新建会话」等用户点
   useEffect(() => {
@@ -432,7 +501,9 @@ export function AgentSessionPanel() {
   /** 点列表里的一条：立刻显示历史；进程不在这时就等用户发消息再续接，读历史不花启动时间 */
   const openSession = useCallback(
     async (summary: AgentSessionSummary) => {
-      setMember(null)
+      useUiShellStore.getState().clearMemberChat()
+      directController.reset()
+      setSendState('draft')
       setSelectedId(summary.id)
       setSession(summary)
       liveRef.current = { id: summary.id, session: summary }
@@ -458,11 +529,13 @@ export function AgentSessionPanel() {
         if (liveRef.current.id === summary.id && openSeqRef.current === mySeq) setError(errorMessage(err))
       }
     },
-    [scrollToBottom]
+    [scrollToBottom, directController]
   )
 
   const handleNew = () => {
-    setMember(null)
+    useUiShellStore.getState().clearMemberChat()
+    directController.reset()
+    setSendState('draft')
     setSelectedId(null)
     setSession(null)
     liveRef.current = { id: null, session: null }
@@ -483,15 +556,22 @@ export function AgentSessionPanel() {
     }
   }
 
-  const handleSend = async (): Promise<void> => {
-    const text = draft.trim()
+  const handleSend = async (reconcile = false): Promise<void> => {
+    // direct 私聊只向 openMemberContext 恢复的当前 direct 会话发送，绝不走 fresh:true 或旧成员会话
+    if (direct) {
+      await directController.send(reconcile)
+      return
+    }
+    const existingAttempt = reconcile && selectedId ? sendAttemptsRef.current.get(selectedId) : null
+    const text = existingAttempt?.fingerprint ?? draft.trim()
     // 在途判定只看这一屏自己：别的会话在启动或跑回合，这里照常能发
     const viewKey = selectedId ?? 'new'
     const busyHere = pendingCount(pendings, viewKey) > 0 || (selectedId !== null && hasTurn(turnStages, selectedId))
-    if (!text || !selectedProjectId || busyHere) {
+    if (!text || !selectedProjectId || busyHere || (sendState === 'uncertain' && !reconcile) || (reconcile && (!session || !existingAttempt))) {
       return
     }
-    setDraft('')
+    if (!reconcile) setDraft('')
+    setSendState('sending')
     setError(null)
     setCancelNotice(null)
     // 启动期间用户可能点了别的会话：话照样送到目标会话，但不把界面拽回来
@@ -504,13 +584,12 @@ export function AgentSessionPanel() {
         // 应用重启或「结束会话」之后记录是 closed：先按原生会话 id 把进程续接起来。
         // 状态以列表为准：续接失败、闲置被收走进程，都是服务端先知道
         const status = sessions.find((item) => item.id === session.id)?.status ?? session.status
-        target = status === 'active' ? session : await window.ade.agentSession.resume(session.id)
+        target = status === 'active' || reconcile ? session : await window.ade.agentSession.resume(session.id)
       } else {
         // 新会话：发出第一条消息才创建；同引擎已在线的旧会话先结束，它仍留在列表里可以续接
         target = await window.ade.agentSession.open({
           projectId: selectedProjectId,
-          agentRole: AGENT_ROLES.find(role => role === direct?.role) ?? 'coordinator',
-          ...(direct ? { memberId: direct.memberId, contextKey: 'direct' } : {}),
+          agentRole: 'coordinator',
           runtimeId,
           surface: 'panel',
           fresh: true,
@@ -522,7 +601,8 @@ export function AgentSessionPanel() {
       // 会话没建立起来：把话还给输入框，不用重打（用户已换到别的会话时，错误只记在日志里不打扰）
       setPendings((prev) => endPending(prev, viewKey))
       if (liveRef.current.id === originId) {
-        setDraft(text)
+        if (!reconcile) setDraft((current) => current.trim() ? `${text}\n${current}` : text)
+        setSendState('failed')
         // 已有会话续接失败时，服务端把原因记进了这条会话的事件流（时间线里会有一条）：不再叠一条横幅
         const recorded = lastErrorEventRef.current
         const shownInTimeline =
@@ -542,10 +622,51 @@ export function AgentSessionPanel() {
     }
     void refreshList()
 
+    const attempt = existingAttempt?.clientRequestId && target.id === selectedId
+      ? existingAttempt
+      : sendAttemptsRef.current.resolve(target.id, text, 'agent')
     try {
-      await window.ade.agentSession.send(target.id, text)
+      const response = await window.ade.agentSession.send(target.id, text, {
+        clientRequestId: attempt.clientRequestId,
+        expectedProjectId: target.projectId
+      })
+      if (response.sendState === 'uncertain') {
+        if (liveRef.current.id === target.id) {
+          if (!reconcile) setDraft((current) => current.trim() ? `${text}\n${current}` : text)
+          setSendState('uncertain')
+          setError(response.message)
+        }
+        try {
+          const history = await window.ade.agentSession.events(target.id)
+          if (liveRef.current.id === target.id) {
+            let next: TimelineItem[] = []
+            for (const event of replayWithLive(history, takeLiveBuffer(liveBufferRef.current, target.id))) {
+              next = applyEvent(next, event)
+            }
+            setItems(next)
+          }
+        } catch {
+          // 保留原请求 uncertain；历史刷新失败不触发新回合。
+        }
+        return
+      }
+      sendAttemptsRef.current.complete(target.id, attempt.clientRequestId)
+      if (liveRef.current.id === target.id) {
+        if (reconcile) {
+          setDraft((current) => current.trim() === text
+            ? ''
+            : current.startsWith(text)
+              ? current.slice(text.length).replace(/^\n/, '')
+              : current)
+        }
+        setSendState('completed')
+      }
     } catch (err) {
-      if (liveRef.current.id === target.id) setError(errorMessage(err))
+      if (liveRef.current.id === target.id) {
+        if (!reconcile) setDraft((current) => current.trim() ? `${text}\n${current}` : text)
+        setSendState('failed')
+        setError(errorMessage(err))
+      }
     } finally {
       // 这条会话的回合结束了：只清它自己的条目，别的会话的舞台行不动
       setTurnStages((prev) => endTurn(prev, target.id))
@@ -583,8 +704,10 @@ export function AgentSessionPanel() {
   const handleClose = async (): Promise<void> => {
     if (!session) return
     const target = session
-    setSession({ ...target, status: 'closed' })
-    liveRef.current = { id: target.id, session: { ...target, status: 'closed' } }
+    const closedSession = { ...target, status: 'closed' as const }
+    setSession(closedSession)
+    if (direct) directController.updateSession(closedSession)
+    liveRef.current = { id: target.id, session: closedSession }
     try {
       await window.ade.agentSession.close(target.id)
     } catch {
@@ -627,6 +750,7 @@ export function AgentSessionPanel() {
     if (!trimmed || trimmed === currentTitle) return
     try {
       const renamed = await window.ade.agentSession.rename(target.id, trimmed)
+      if (direct) directController.updateSession(renamed)
       setSession(renamed)
       if (liveRef.current.id === renamed.id) {
         liveRef.current = { id: renamed.id, session: renamed }
@@ -663,9 +787,9 @@ export function AgentSessionPanel() {
   const state = sessionStatus ? sessionStateLabel(sessionStatus, selected?.resident ?? false) : null
   // 启动中 / 回合中只作用于对应的那一屏：别的会话照常能发消息。
   // 切走的会话回合没停：点回来舞台行还在（阶段表按会话记）
-  const viewKey = selectedId ?? 'new'
-  const starting = pendingCount(pendings, viewKey) > 0
-  const sending = selectedId !== null && hasTurn(turnStages, selectedId)
+  const viewKey = selectedId ?? (direct ? (directState.targetKey ?? 'direct') : 'new')
+  const starting = direct ? directState.status === 'opening' : pendingCount(pendings, viewKey) > 0
+  const sending = selectedId !== null && (hasTurn(turnStages, selectedId) || (direct ? directState.sending : false))
   const viewedStage = selectedId !== null ? turnStages[selectedId] ?? null : null
   const listOpen = listOverride ?? viewWidth >= LIST_EXPANDED_MIN_WIDTH_PX
   const iconButtonClass =
@@ -820,9 +944,43 @@ export function AgentSessionPanel() {
 
       {/* 会话内容：与管家对话同一种文档流，底部是同一个悬浮输入舱 */}
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
-        {direct && <div className="px-4 py-2 text-sm bg-panel border-b border-border">
-          与 {direct.displayName} 单独会话 · {direct.role} · 消息不会发到项目群
-        </div>}
+        {direct && (
+          <div className="px-4 py-2.5 bg-panel border-b border-border space-y-1.5 shrink-0">
+            <div className="flex items-center gap-2 text-sm text-foreground">
+              <span className="font-medium truncate">与 {direct.displayName} 单独会话</span>
+              <span className="text-[11px] text-fg-muted truncate">
+                {direct.role} · 消息不会发到项目群
+              </span>
+              <span className="ml-auto text-[11px] text-fg-muted shrink-0" data-testid="direct-continuity-label">
+                {directContinuityLabel(directState.continuity, directState.status)}
+              </span>
+              <button
+                type="button"
+                data-testid="direct-new-session"
+                disabled={directState.status === 'opening'}
+                onClick={() => void directController.open(direct, { fresh: true })}
+                className="text-[11px] px-2 py-0.5 rounded-md border border-border text-fg-subtle hover:text-foreground hover:bg-hover cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                新建私聊
+              </button>
+            </div>
+            {directState.notice && (
+              <p role="status" data-testid="direct-continuity-notice" className="text-[11px] text-info-fg leading-relaxed">
+                {directState.notice}
+              </p>
+            )}
+            {directState.error && (
+              <div className="text-[11px] text-danger-fg leading-relaxed break-words" role="alert" data-testid="direct-blocked-notice">
+                <span>{directState.error}</span>
+                {directState.sendState === 'uncertain' && (
+                  <button type="button" onClick={() => void directController.send(true)} className="ml-2 underline cursor-pointer">
+                    核对结果
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {session && (
           <header className="px-6 pt-3 pb-1 shrink-0 flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -904,7 +1062,7 @@ export function AgentSessionPanel() {
 
         <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
           <div className="max-w-[780px] mx-auto px-6 py-5 space-y-4">
-            {!session && (
+            {!session && !direct && (
               <div className="pt-10 pb-2 max-w-[520px]">
                 <div className="w-9 h-9 rounded-xl bg-surface border border-border flex items-center justify-center">
                   <Bot className="w-4 h-4 text-fg-subtle" aria-hidden="true" />
@@ -1076,6 +1234,11 @@ export function AgentSessionPanel() {
               <div className="rounded-lg border border-danger-fg/40 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">
                 <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                 <span className="break-words">{error}</span>
+                {!direct && sendState === 'uncertain' && (
+                  <button type="button" onClick={() => void handleSend(true)} className="ml-auto shrink-0 underline cursor-pointer">
+                    核对结果
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1083,23 +1246,29 @@ export function AgentSessionPanel() {
 
         <div className="px-4 pb-3.5 pt-1.5 shrink-0">
           <ConversationComposer
-            draft={draft}
-            onDraftChange={setDraft}
+            draft={direct ? directState.draft : draft}
+            onDraftChange={direct ? (value) => directController.setDraft(value) : (value) => {
+              setDraft(value)
+              if (sendState === 'uncertain' || sendState === 'completed') {
+                setSendState('draft')
+                setError(null)
+              }
+            }}
             onSend={() => void handleSend()}
-            canSend={draft.trim().length > 0 && !sending && !starting}
+            canSend={(direct ? directState.draft : draft).trim().length > 0 && !sending && !starting && (!direct || directState.status === 'ready') && (direct ? directState.sendState : sendState) !== 'uncertain'}
             sending={sending || starting}
             isRunning={false}
             showAssetButton={false}
             agentSwitcher={
               <SessionRuntimePicker
                 locked={Boolean(session)}
-                runtimeId={session ? session.runtimeId : runtimeId}
-                model={session ? session.modelOverride ?? '' : model}
+                runtimeId={session ? session.runtimeId : (AGENT_SESSION_RUNTIME_OPTIONS.find(option => option.id === direct?.runtimeId)?.id ?? runtimeId)}
+                model={session ? session.modelOverride ?? '' : (direct ? '' : model)}
                 onRuntimeChange={handleRuntimeChange}
                 onModelChange={setModel}
               />
             }
-            placeholder="给 Agent 发消息（Enter 发送，Shift+Enter 换行）"
+            placeholder={direct ? `私聊 ${direct.displayName}（Enter 发送，消息只进此私聊）` : '给 Agent 发消息（Enter 发送，Shift+Enter 换行）'}
           />
         </div>
       </section>

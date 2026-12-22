@@ -14,6 +14,7 @@ import type { GoalPlanOptions } from '../bot/turns'
 import type { BotTaskRunner } from '../bot/workflow'
 import { previewPlan } from '../coordinator/planner'
 import { getPlanPreviewState } from '../db/plan-previews'
+import { getChatSendRequest } from '../db/chat-send-requests'
 import { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -401,7 +402,7 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
 })
 
 describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
-  it('同 clientRequestId 顺序/并发重试只一消息一管家回合；不同正文 REQUEST_CONFLICT；崩溃式占位后不补打管家', async () => {
+  it('同 clientRequestId 顺序/并发重试只一消息一管家回合；不同正文 REQUEST_CONFLICT；未派发占位同 ID 安全续跑', async () => {
     const dir = tempDir('e1-t03-')
     const store = openTracked(join(dir, 't03.sqlite'))
     const pid = store.createProject({ name: '幂等项目', category: '解压玩具' }).id
@@ -442,21 +443,42 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
     expect(nativeUser.revision).toBe(1)
     expect(nativeUser.authorKind).toBe('user')
 
-    // 模拟第一次调用在 bot.send 之前抛错后留下占位行：重启后重试不再触发第二次管家调用
+    // 未进入 bot.send 就中断留下的占位行：同 ID 重试安全续跑一次管家，而不是直接返回 source_id=null 的 stored 占位
     const crashBot = {
       send: async () => { throw new Error('进程崩溃中断') }
     }
     await expect(routeTeamSend(store, crashBot, groupSend(pid, 't03-crash', '会中断的一句'))).rejects.toThrow('进程崩溃中断')
+    const placeholderBefore = store.db.prepare(
+      'SELECT id, source_id FROM team_messages WHERE project_id = ? AND client_request_id = ?'
+    ).get(pid, 't03-crash') as { id: string; source_id: string | null }
+    expect(placeholderBefore.source_id).toBeNull()
+
     const recoveryCount = counts().interpret
     const recovered = await routeTeamSend(store, bot, groupSend(pid, 't03-crash', '会中断的一句'))
     expect(recovered.status).toBe('stored')
-    expect(counts().interpret).toBe(recoveryCount)
+    expect(recovered.sendState).toBeUndefined()
+    expect(recovered.messageId).toBe(placeholderBefore.id)
+    expect(counts().interpret).toBe(recoveryCount + 1)
+    expect(await routeTeamSend(store, bot, groupSend(pid, 't03-crash', '会中断的一句'))).toEqual(recovered)
+    expect(counts().interpret).toBe(recoveryCount + 1)
+
+    const placeholderAfter = store.db.prepare(
+      'SELECT source_id FROM team_messages WHERE id = ?'
+    ).get(placeholderBefore.id) as { source_id: string | null }
+    const crashBotUsers = store.listBotMessages(pid).filter((m) => m.role === 'user' && m.text === '会中断的一句')
+    expect(crashBotUsers).toHaveLength(1)
+    expect(placeholderAfter.source_id).toBe(crashBotUsers[0]!.id)
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND client_request_id = ?')
+      .get(pid, 't03-crash')).toMatchObject({ n: 1 })
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE message_id = ?')
+      .get(placeholderBefore.id)).toMatchObject({ n: 1 })
+
     // Bot 最近上下文窗口也没有因群链接重复拼入同源用户消息
     const ctx = buildConversationContext(store, pid)
     expect(ctx.recentMessages.filter((m) => m.role === 'user' && m.text === input.text)).toHaveLength(1)
   })
 
-  it('真实 TEAM_SEND IPC 只经 bot.send 一次，不二次转 BOT_SEND；原 BOT_SEND 私聊仍独立可用', async () => {
+  it('真实 TEAM_SEND IPC 只经 bot.sendIdempotent 一次，不二次转 BOT_SEND；原 BOT_SEND 私聊仍独立可用', async () => {
     const dir = tempDir('e1-t03-rpc-')
     const dbPath = join(dir, 'rpc.sqlite')
     const seed = new AdeStore(dbPath)
@@ -466,10 +488,10 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
     const util = createUtilityRuntime({ dbPath, dataDir: dir, skillsDir: join(process.cwd(), 'skills') })
     openStores.push({ close: () => { try { util.store.close() } catch { /* ignore */ } } })
     let botSendCalls = 0
-    const originalSend = util.bot.send
-    util.bot.send = async (...args) => {
+    const originalSendIdempotent = util.bot.sendIdempotent
+    util.bot.sendIdempotent = async (...args) => {
       botSendCalls += 1
-      return originalSend(...args)
+      return originalSendIdempotent(...args)
     }
 
     const payload = groupSend(pid, 'rpc-req-1', '群里默认管家发言，无 Runtime')
@@ -504,7 +526,7 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
     const privateRes = await util.handleRequest({
       id: '5',
       method: IPC_CHANNELS.BOT_SEND,
-      params: { projectId: pid, text: '私聊面板单独说的事' }
+      params: { projectId: pid, text: '私聊面板单独说的事', clientRequestId: 'rpc-private-req-1' }
     })
     expect(privateRes.ok).toBe(true)
     expect(botSendCalls).toBe(2)
@@ -676,7 +698,7 @@ describe('D5-E E1 · T37 看板普通评论与群原生消息路由分离', () =
     const task = createTask(store, pid, '第三章文案')
     bindCli(store, pid)
     const { bot, counts } = makeCountingBot(store, dir)
-    const botSendSpy = vi.spyOn(bot, 'send')
+    const botSendSpy = vi.spyOn(bot, 'sendIdempotent')
 
     // 看板评论经 routeTeamSend / sendTeamMessage 均默认同步项目群（同一 messageId 原文投影）
     const rComment = await routeTeamSend(store, bot, groupSend(pid, 'c-1', '普通项目可见评论', { taskId: task.id }))
@@ -855,5 +877,180 @@ describe('D5-E E1 · 不实现 E4 投递与已读伪造', () => {
     expect(blocked).toMatchObject({ status: 'needs_target', reasonCode: 'NEEDS_TARGET', deliveryIds: [] })
     expect(tableCount(store, 'agent_runs', pid)).toBe(0)
     expect(existsSync(join(dir, 'no-deliv.sqlite'))).toBe(true)
+  })
+})
+
+describe('TEAM_SEND 群默认管家路径幂等续跑与 uncertain（Batch 1 U04）', () => {
+  it('生产 sendIdempotent 未派发失败可用同 ID 安全续跑：team_message、bot user 消息与 team_changes 均不重复', async () => {
+    const dir = tempDir('e1-u04-before-send-')
+    const store = openTracked(join(dir, 'before-send.sqlite'))
+    const pid = store.createProject({ name: '群续跑项目', category: '解压玩具' }).id
+    bindCli(store, pid)
+    const { bot, counts } = makeCountingBot(store, dir)
+
+    const originalEnsure = store.ensureBotState.bind(store)
+    let failAfterUserBotOnce = true
+    store.ensureBotState = (projectId: string) => {
+      const state = originalEnsure(projectId)
+      if (failAfterUserBotOnce) {
+        failAfterUserBotOnce = false
+        throw new Error('BOT_STATE_TEMPORARY_BUSY')
+      }
+      return state
+    }
+
+    const input = groupSend(pid, 'u04-team-before-1', '派发前本地故障的一句')
+    await expect(routeTeamSend(store, bot, input)).rejects.toThrow('BOT_STATE_TEMPORARY_BUSY')
+    expect(counts().interpret).toBe(0)
+
+    const failedBotUsers = store.listBotMessages(pid).filter((m) => m.role === 'user' && m.text === input.text)
+    expect(failedBotUsers).toHaveLength(1)
+    const placeholder = store.db.prepare(
+      'SELECT id, source_id FROM team_messages WHERE project_id = ? AND client_request_id = ?'
+    ).get(pid, input.clientRequestId) as { id: string; source_id: string | null }
+    expect(placeholder.source_id).toBeNull()
+
+    const outerFailed = getChatSendRequest(store.db, {
+      channel: 'team', scope: `message:${ensureDefaultTeam(store, pid).user.id}`, projectId: pid, clientRequestId: input.clientRequestId
+    })
+    expect(outerFailed).toMatchObject({ state: 'failed', dispatchedAt: null })
+    const innerFailed = getChatSendRequest(store.db, {
+      channel: 'bot', scope: pid, projectId: pid, clientRequestId: `team:${ensureDefaultTeam(store, pid).user.id}:${input.clientRequestId}`
+    })
+    expect(innerFailed).toMatchObject({ state: 'failed', dispatchedAt: null, userRefId: failedBotUsers[0]!.id })
+
+    const recovered = await routeTeamSend(store, bot, input)
+    expect(recovered.status).toBe('stored')
+    expect(recovered.sendState).toBeUndefined()
+    expect(recovered.messageId).toBe(placeholder.id)
+    expect(counts().interpret).toBe(1)
+    expect(store.listBotMessages(pid).filter((m) => m.role === 'user' && m.text === input.text)).toHaveLength(1)
+    expect(store.listBotMessages(pid).find((m) => m.id === failedBotUsers[0]!.id)?.id).toBe(failedBotUsers[0]!.id)
+
+    const linked = store.db.prepare('SELECT source_id FROM team_messages WHERE id = ?').get(placeholder.id) as { source_id: string | null }
+    expect(linked.source_id).toBe(failedBotUsers[0]!.id)
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND client_request_id = ?')
+      .get(pid, input.clientRequestId)).toMatchObject({ n: 1 })
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE message_id = ?')
+      .get(placeholder.id)).toMatchObject({ n: 1 })
+
+    const changesAfter = (store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE project_id = ?').get(pid) as { n: number }).n
+    expect(await routeTeamSend(store, bot, input)).toEqual(recovered)
+    expect(counts().interpret).toBe(1)
+    expect((store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE project_id = ?').get(pid) as { n: number }).n)
+      .toBe(changesAfter)
+    expect(getChatSendRequest(store.db, {
+      channel: 'team', scope: outerFailed!.scope, projectId: pid, clientRequestId: input.clientRequestId
+    })).toMatchObject({ state: 'completed', resultJson: expect.any(String) })
+  })
+
+  it('派发后模型回执未知返回 TeamReceipt uncertain + DISPATCH_RECEIPT_UNKNOWN，重试不重复调模型', async () => {
+    const dir = tempDir('e1-u04-uncertain-')
+    const store = openTracked(join(dir, 'uncertain.sqlite'))
+    const pid = store.createProject({ name: '群 uncertain 项目', category: '解压玩具' }).id
+    bindCli(store, pid)
+    const { bot, counts } = makeCountingBot(store, dir, {
+      interpret: async () => {
+        throw new Error('模型连接中断且回执未知')
+      }
+    })
+
+    const input = groupSend(pid, 'u04-team-uncertain-1', '这条模型回执会丢失')
+    const first = await routeTeamSend(store, bot, input)
+    expect(first).toMatchObject({
+      status: 'stored',
+      sendState: 'uncertain',
+      clientRequestId: input.clientRequestId,
+      reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
+      deliveryIds: []
+    })
+    expect(counts().interpret).toBe(1)
+
+    const principalId = ensureDefaultTeam(store, pid).user.id
+    expect(getChatSendRequest(store.db, {
+      channel: 'team', scope: `message:${principalId}`, projectId: pid, clientRequestId: input.clientRequestId
+    })).toMatchObject({ state: 'uncertain', dispatchedAt: expect.any(String) })
+
+    const replay = await routeTeamSend(store, bot, input)
+    expect(replay).toEqual(first)
+    expect(counts().interpret).toBe(1)
+
+    // 新 bot runtime 实例（驻留状态清空）重试同样只读账本，不再调模型
+    const fresh = makeCountingBot(store, dir)
+    const freshReplay = await routeTeamSend(store, fresh.bot, input)
+    expect(freshReplay).toEqual(first)
+    expect(fresh.counts().interpret).toBe(0)
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND client_request_id = ?')
+      .get(pid, input.clientRequestId)).toMatchObject({ n: 1 })
+    expect(store.listBotMessages(pid).filter((m) => m.role === 'user' && m.text === input.text)).toHaveLength(1)
+  })
+
+  it('beforeBotSend 拦截路径只执行一次判定与一次通知，重试返回含原 reasonCode 的原回执', async () => {
+    const dir = tempDir('e1-u04-intercept-')
+    const store = openTracked(join(dir, 'intercept.sqlite'))
+    const pid = store.createProject({ name: '群拦截项目', category: '解压玩具' }).id
+    bindCli(store, pid)
+    const { bot, counts } = makeCountingBot(store, dir)
+
+    let interceptorCalls = 0
+    const beforeBotSend = (): { intercepted: boolean; reasonCode: string; guidance: string } => {
+      interceptorCalls += 1
+      return { intercepted: true, reasonCode: 'PLAN_GUIDANCE_ONLY', guidance: '请先确认目标约束后再执行' }
+    }
+
+    const input = groupSend(pid, 'u04-team-intercept-1', '确认这个方案')
+    const first = await routeTeamSend(store, bot, input, { beforeBotSend })
+    expect(first).toMatchObject({ status: 'stored', reasonCode: 'PLAN_GUIDANCE_ONLY' })
+    expect(first.sendState).toBeUndefined()
+    expect(interceptorCalls).toBe(1)
+    expect(counts().interpret).toBe(0)
+
+    const guidanceCount = (): number => (store.db.prepare(
+      "SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND source_kind = 'team_decision_guidance' AND source_id = ?"
+    ).get(pid, first.messageId) as { n: number }).n
+    expect(guidanceCount()).toBe(1)
+    const guidanceRow = store.db.prepare(
+      "SELECT id FROM team_messages WHERE project_id = ? AND source_kind = 'team_decision_guidance' AND source_id = ?"
+    ).get(pid, first.messageId) as { id: string }
+    const totalChanges = (): number => (store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE project_id = ?').get(pid) as { n: number }).n
+    const changesAfterFirst = totalChanges()
+
+    const second = await routeTeamSend(store, bot, input, { beforeBotSend })
+    expect(second).toEqual(first)
+    expect(interceptorCalls).toBe(1)
+    expect(guidanceCount()).toBe(1)
+    expect(totalChanges()).toBe(changesAfterFirst)
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_changes WHERE message_id = ?').get(guidanceRow.id))
+      .toMatchObject({ n: 1 })
+    expect(counts().interpret).toBe(0)
+  })
+})
+
+
+describe('TEAM_SEND 外层 uncertain 对账', () => {
+  it('内层已完成时只读回放并收尾外层，不再次调用模型', async () => {
+    const dir = tempDir('e1-u04-outer-reconcile-')
+    const store = openTracked(join(dir, 'outer-reconcile.sqlite'))
+    const pid = store.createProject({ name: '群对账项目', category: '解压玩具' }).id
+    bindCli(store, pid)
+    const { bot, counts } = makeCountingBot(store, dir)
+    const input = groupSend(pid, 'u04-team-outer-reconcile', '原请求已经完成')
+    const first = await routeTeamSend(store, bot, input)
+    expect(counts().interpret).toBe(1)
+
+    const principalId = ensureDefaultTeam(store, pid).user.id
+    const key = {
+      channel: 'team', scope: `message:${principalId}`, projectId: pid, clientRequestId: input.clientRequestId
+    }
+    const outer = getChatSendRequest(store.db, key)!
+    store.db.prepare("UPDATE chat_send_requests SET state = 'uncertain', dispatched_at = COALESCE(dispatched_at, ?), result_json = NULL WHERE id = ?")
+      .run(new Date().toISOString(), outer.id)
+    store.db.prepare('UPDATE team_messages SET source_id = NULL WHERE id = ?').run(first.messageId)
+
+    const reconciled = await routeTeamSend(store, bot, input)
+    expect(reconciled.status).toBe('stored')
+    expect(reconciled.sendState).toBeUndefined()
+    expect(counts().interpret).toBe(1)
+    expect(getChatSendRequest(store.db, key)).toMatchObject({ state: 'completed', resultJson: expect.any(String) })
   })
 })

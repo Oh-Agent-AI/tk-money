@@ -33,6 +33,18 @@ import {
 } from './team-deliveries'
 import { getWorkerArtifactShare, getWorkerScope, listWorkerArtifactShares, listWorkerScopes } from './worker-collaboration'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
+import { isUncertainSendReceipt, type BotSendResponse } from '../../shared/chat/send-contract'
+import {
+  completeChatSendRequest,
+  failChatSendRequestBeforeDispatch,
+  getChatSendRequest,
+  getChatSendRequestById,
+  insertChatSendRequest,
+  markChatSendRequestDispatched,
+  markChatSendRequestUncertain,
+  resetChatSendRequestForRetry,
+  type ChatSendRequestRecord
+} from './chat-send-requests'
 import type { AdeStore } from './store'
 
 export class TeamCollaborationError extends Error {
@@ -1693,16 +1705,36 @@ export interface TeamBotSendPort {
     text: string,
     options?: TeamBotSendOptions
   ): Promise<BotMessage[]>
+  sendIdempotent?(
+    projectId: string,
+    text: string,
+    options: TeamBotSendOptions & { clientRequestId: string }
+  ): Promise<BotSendResponse>
 }
 
 const inFlightGroupSends = new Map<string, { hash: string; promise: Promise<TeamReceipt> }>()
 
+function uncertainGroupTeamReceipt(
+  store: AdeStore,
+  placeholderRow: SqlRow,
+  clientRequestId: string
+): TeamReceipt {
+  return {
+    ...receiptFromRow(store, placeholderRow),
+    sendState: 'uncertain',
+    clientRequestId,
+    reasonCode: 'DISPATCH_RECEIPT_UNKNOWN'
+  }
+}
+
 /**
  * E1 TEAM_SEND 薄路由封装（不改写 sendTeamMessage 语义）：
  * - 任务内评论/回复、显式 requestReply / ask、非默认用户作者：原样走 sendTeamMessage，零管家调用；
- * - 群里用户普通发言：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.send 适配器路由给管家一次；
- *   重复/并发/重启后同 clientRequestId 直接返回原回执不重复调用 bot.send，同 ID 不同 payload 抛 REQUEST_CONFLICT；
- *   落库后与 bot.send 产生的 Bot 输入/回复用 sourceKind/sourceId/revision 稳定关联，不二次转发 BOT_SEND。
+ * - 群里用户普通发言：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
+ *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；
+ * - 路由账本记录在 chat_send_requests(channel='team')：已完成返回原回执；未越过模型派发边界的失败可用同 clientRequestId
+ *   安全继续（team_message、bot user 消息与 team_changes 均不重复）；已派发后回执未知返回 sendState='uncertain' +
+ *   reasonCode='DISPATCH_RECEIPT_UNKNOWN' 且不再调用模型；同 ID 异 payload 仍抛 REQUEST_CONFLICT。
  */
 export async function routeTeamSend(
   store: AdeStore,
@@ -1790,17 +1822,44 @@ export async function routeTeamSend(
     return inFlight.promise
   }
 
+  const ledgerKey = {
+    channel: 'team',
+    scope: `${send.operationKind}:${principalId}`,
+    projectId: send.projectId,
+    clientRequestId: send.clientRequestId
+  }
+
   const lookup = withTransaction(store, () => {
     const findExisting = (): SqlRow | undefined => store.db.prepare(`
       SELECT * FROM team_messages
        WHERE project_id = ? AND operation_kind = ? AND principal_id = ? AND client_request_id = ?
     `).get(send.projectId, send.operationKind, principalId, send.clientRequestId) as SqlRow | undefined
+    const findLedger = (): ChatSendRequestRecord => {
+      const found = getChatSendRequest(store.db, ledgerKey)
+      if (found) {
+        if (found.payloadHash !== payloadHash) {
+          fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
+        }
+        return found
+      }
+      try {
+        return insertChatSendRequest(store.db, { ...ledgerKey, payloadHash })
+      } catch (error) {
+        const winner = getChatSendRequest(store.db, ledgerKey)
+        if (!winner) throw error
+        if (winner.payloadHash !== payloadHash) {
+          fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
+        }
+        return winner
+      }
+    }
+    const ledger = findLedger()
     const existing = findExisting()
     if (existing) {
       if (String(existing.payload_hash ?? '') !== payloadHash) {
         fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
       }
-      return { row: existing, reserved: false }
+      return { row: existing, ledger }
     }
     const now = nowIso()
     const id = newId('tmsg')
@@ -1826,12 +1885,12 @@ export async function routeTeamSend(
         clientRequestId: send.clientRequestId,
         operationKind: send.operationKind,
         payloadHash,
-        // 已由宿主直接路由给项目管家（bot.send），不再走成员定向投递队列，也不返回 needs_target
+        // 已由宿主直接路由给项目管家，不再走成员定向投递队列，也不返回 needs_target
         requestReply: false,
         now
       })
       appendTeamChange(store, { projectId: send.projectId, messageId: id, revision: 1, op: 'upsert', taskId: null })
-      return { row: inserted, reserved: true }
+      return { row: inserted, ledger }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const winner = message.includes('UNIQUE') ? findExisting() : undefined
@@ -1839,18 +1898,90 @@ export async function routeTeamSend(
       if (String(winner.payload_hash ?? '') !== payloadHash) {
         fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
       }
-      return { row: winner, reserved: false }
+      return { row: winner, ledger }
     }
   })
 
-  if (!lookup.reserved) return receiptFromRow(store, lookup.row)
-
   const placeholderId = String(lookup.row.id)
-  const execution = (async (): Promise<TeamReceipt> => {
+  let execution!: Promise<TeamReceipt>
+  execution = (async (): Promise<TeamReceipt> => {
     try {
+      const readPlaceholder = (): SqlRow =>
+        store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(placeholderId) as SqlRow
+      const completeWithReceipt = (receipt: TeamReceipt): TeamReceipt => {
+        completeChatSendRequest(store.db, lookup.ledger.id, JSON.stringify(receipt))
+        return receipt
+      }
+
+      const linkAndCompleteBotResult = (botMessages: BotMessage[]): TeamReceipt => {
+        const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null
+        const replyBots = botMessages.filter((m) => m.role === 'bot' && m.projectId === send.projectId)
+        const linkedRow = withTransaction(store, () => {
+          if (userBot) {
+            store.db.prepare(`
+              UPDATE team_messages
+                 SET source_id = ?, updated_at = ?
+               WHERE id = ? AND project_id = ? AND source_kind = 'message' AND (source_id IS NULL OR source_id = ?)
+            `).run(userBot.id, nowIso(), placeholderId, send.projectId, userBot.id)
+          }
+          return readPlaceholder()
+        })
+        projectBotMessagesToTeam(store, send.projectId, replyBots)
+        emitTeamChangedHint(store, send.projectId, 'team:bot_reply')
+        return completeWithReceipt(receiptFromRow(store, linkedRow))
+      }
+
+      const currentLedger = getChatSendRequestById(store.db, lookup.ledger.id) ?? lookup.ledger
+      if (currentLedger.state === 'completed') {
+        if (currentLedger.resultJson) {
+          try {
+            return JSON.parse(currentLedger.resultJson) as TeamReceipt
+          } catch {
+            // result_json 损坏时回退按占位行构造 stored 回执，不重调模型
+          }
+        }
+        return receiptFromRow(store, readPlaceholder())
+      }
+
+      if (
+        currentLedger.dispatchedAt !== null ||
+        currentLedger.state === 'dispatched' ||
+        currentLedger.state === 'uncertain'
+      ) {
+        if (bot.sendIdempotent) {
+          try {
+            const replayed = await bot.sendIdempotent(send.projectId, send.text, {
+              teamOrigin: true,
+              teamSourceMessageId: placeholderId,
+              replyToId: send.replyToId ?? null,
+              artifactRefs: send.artifactRefs ?? [],
+              clientRequestId: `team:${principalId}:${send.clientRequestId}`
+            })
+            if (!isUncertainSendReceipt(replayed)) return linkAndCompleteBotResult(replayed.messages)
+          } catch {
+            // 外层已经越过派发边界；对账失败只保留 uncertain，不按 before-send 重试。
+          }
+        }
+        markChatSendRequestUncertain(
+          store.db,
+          currentLedger.id,
+          currentLedger.error || '群管家请求已越过派发边界但回执未确认'
+        )
+        return uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+      }
+
+      resetChatSendRequestForRetry(store.db, currentLedger.id)
+
+      const initialRow = readPlaceholder()
+      if (initialRow.source_id != null) {
+        return completeWithReceipt(receiptFromRow(store, initialRow))
+      }
+
       if (options.beforeBotSend) {
-        const intercepted = options.beforeBotSend(placeholderId, send)
-        if (intercepted?.intercepted) {
+        // 拦截判定、提示写入与账本 completed 同事务提交：重试不会重复执行拦截或重复写通知
+        const interceptedReceipt = withTransaction(store, () => {
+          const intercepted = options.beforeBotSend!(placeholderId, send)
+          if (!intercepted?.intercepted) return null
           if (intercepted.guidance) {
             try {
               recordTeamSystemEvent(store, {
@@ -1864,35 +1995,69 @@ export async function routeTeamSend(
               // 提示写入失败不影响消息落库回执
             }
           }
-          const row = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(placeholderId) as SqlRow
-          return { ...receiptFromRow(store, row), ...(intercepted.reasonCode ? { reasonCode: intercepted.reasonCode } : {}) }
-        }
+          const row = readPlaceholder()
+          return completeWithReceipt({
+            ...receiptFromRow(store, row),
+            ...(intercepted.reasonCode ? { reasonCode: intercepted.reasonCode } : {})
+          })
+        })
+        if (interceptedReceipt) return interceptedReceipt
       }
-      const botMessages = await Promise.resolve().then(() =>
-        bot.send(send.projectId, send.text, {
+
+      const failBeforeBotDispatch = (error: unknown): never => {
+        failChatSendRequestBeforeDispatch(
+          store.db,
+          currentLedger.id,
+          error instanceof Error ? error.message : String(error)
+        )
+        throw error
+      }
+
+      if (bot.sendIdempotent) {
+        let botResponse: BotSendResponse
+        try {
+          botResponse = await bot.sendIdempotent(send.projectId, send.text, {
+            teamOrigin: true,
+            teamSourceMessageId: placeholderId,
+            replyToId: send.replyToId ?? null,
+            artifactRefs: send.artifactRefs ?? [],
+            clientRequestId: `team:${principalId}:${send.clientRequestId}`
+          })
+        } catch (error) {
+          return failBeforeBotDispatch(error)
+        }
+        if (isUncertainSendReceipt(botResponse)) {
+          const detail = isUncertainSendReceipt(botResponse) ? botResponse.message : 'bot 返回 uncertain'
+          markChatSendRequestDispatched(store.db, currentLedger.id)
+          markChatSendRequestUncertain(store.db, currentLedger.id, detail)
+          return uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+        }
+        return linkAndCompleteBotResult(botResponse.messages)
+      }
+
+      // 兼容仅实现 legacy send 的测试 fake：抛错按未派发失败处理（生产 BotRuntime 始终走上面的 sendIdempotent）
+      try {
+        const botMessages = await bot.send(send.projectId, send.text, {
           teamOrigin: true,
           teamSourceMessageId: placeholderId,
           replyToId: send.replyToId ?? null,
           artifactRefs: send.artifactRefs ?? []
         })
+        return linkAndCompleteBotResult(botMessages)
+      } catch (error) {
+        return failBeforeBotDispatch(error)
+      }
+    } catch (error) {
+      failChatSendRequestBeforeDispatch(
+        store.db,
+        lookup.ledger.id,
+        error instanceof Error ? error.message : String(error)
       )
-      const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null
-      const replyBots = botMessages.filter((m) => m.role === 'bot' && m.projectId === send.projectId)
-      const linkedRow = withTransaction(store, () => {
-        if (userBot) {
-          store.db.prepare(`
-            UPDATE team_messages
-               SET source_id = ?, updated_at = ?
-             WHERE id = ? AND project_id = ? AND source_kind = 'message' AND (source_id IS NULL OR source_id = ?)
-          `).run(userBot.id, nowIso(), placeholderId, send.projectId, userBot.id)
-        }
-        return store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(placeholderId) as SqlRow
-      })
-      projectBotMessagesToTeam(store, send.projectId, replyBots)
-      emitTeamChangedHint(store, send.projectId, 'team:bot_reply')
-      return receiptFromRow(store, linkedRow)
+      throw error
     } finally {
-      inFlightGroupSends.delete(flightKey)
+      if (inFlightGroupSends.get(flightKey)?.promise === execution) {
+        inFlightGroupSends.delete(flightKey)
+      }
     }
   })()
   inFlightGroupSends.set(flightKey, { hash: payloadHash, promise: execution })
