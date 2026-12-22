@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import type { Asset, Task, TaskQualitySummaryView } from '../../shared/contracts'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
 import {
@@ -467,11 +467,20 @@ function reportEvidenceAsset(store: AdeStore, reviewer: Task, runId: string, ref
   return runOutputAssets(store, reviewer, runId).find((asset) => assetOutputKey(asset) === reference) ?? null
 }
 
-function allowedEvidenceOutput(asset: Asset, reviewer: Task): boolean {
-  const key = assetOutputKey(asset)
-  if (!key || key === REVIEW_REPORT_OUTPUT_KEY || key === 'delivery') return false
-  if (key === REVIEW_EVIDENCE_OUTPUT_KEY) return true
-  return reviewer.execution?.expectedOutputs.some((output) => output.key === key) === true
+function allowedEvidenceOutput(asset: Asset): boolean {
+  return assetOutputKey(asset) === REVIEW_EVIDENCE_OUTPUT_KEY
+}
+
+function evidenceIsReportCopy(evidence: Asset, report: Asset): boolean {
+  if (evidence.sha256.trim().toLowerCase() === report.sha256.trim().toLowerCase()) return true
+  if (!['document', 'text', 'structured_data'].includes(evidence.kind)) return false
+  try {
+    if (statSync(evidence.filePath).size > 1024 * 1024) return false
+    const parsed = JSON.parse(readFileSync(evidence.filePath, 'utf8')) as { schema?: unknown }
+    return parsed?.schema === REVIEW_REPORT_SCHEMA
+  } catch {
+    return false
+  }
 }
 
 function validateTaskReviewReport(
@@ -524,10 +533,13 @@ function validateTaskReviewReport(
         if (!saved) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${reference} 未在登记时冻结`)
         const evidence = store.getAsset(saved.artifactId)
         if (!evidence || evidence.id === report.id || evidence.projectId !== reviewer.projectId ||
-            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence, reviewer) ||
+            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence) ||
             evidence.versionNo !== saved.versionNo ||
             evidence.sha256.trim().toLowerCase() !== saved.sha256.trim().toLowerCase()) {
           throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：冻结证据 ${reference} 的归属、版本或摘要已变化`)
+        }
+        if (evidenceIsReportCopy(evidence, report)) {
+          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
         }
         const integrity = assetFileIntegrityReason(evidence, saved.sha256, '质检证据')
         if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
@@ -535,12 +547,12 @@ function validateTaskReviewReport(
       } else {
         const evidence = reportEvidenceAsset(store, reviewer, runId, reference)
         if (!evidence || evidence.id === report.id || evidence.projectId !== reviewer.projectId ||
-            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence, reviewer) ||
+            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence) ||
             !isPathReadable(evidence.filePath)) {
           throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${reference} 不是本次 Run 的合法检查证据`)
         }
-        if (assetOutputKey(evidence) === REVIEW_REPORT_OUTPUT_KEY) {
-          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或另一份报告不能作为检查证据')
+        if (evidenceIsReportCopy(evidence, report)) {
+          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或报告副本不能作为检查证据')
         }
         const integrity = assetFileIntegrityReason(evidence, evidence.sha256, '质检证据')
         if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
@@ -668,6 +680,15 @@ export function taskQualityAcceptanceBlockers(
     }
     if (!instance.reportArtifactId || reviewer.status !== 'done') {
       blockers.push({ reviewTaskId: reviewer.id, instanceId: instance.id, code: 'REVIEW_REQUIRED', reason: `必需质检「${reviewer.title}」的报告尚未交付并签收（当前 ${reviewer.status}）` })
+      continue
+    }
+    if (!instance.reportSha256 || !instance.evidence) {
+      blockers.push({
+        reviewTaskId: reviewer.id,
+        instanceId: instance.id,
+        code: 'REVIEW_TARGET_STALE',
+        reason: `必需质检「${reviewer.title}」的历史报告缺少冻结摘要与证据清单，必须重新登记并签收`
+      })
       continue
     }
     if (options.verifyFiles) {

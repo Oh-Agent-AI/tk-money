@@ -12,7 +12,8 @@ import {
   bindTaskReviewExecution,
   listTaskReviewInstances,
   registerDeliveredTaskReviewReport,
-  registerTaskReviewReport
+  registerTaskReviewReport,
+  taskQualityAcceptanceBlockers
 } from '../db/task-quality'
 import { AdeStore } from '../db/store'
 
@@ -203,5 +204,104 @@ describe('D5-C R2 · C-07/C-08 强约束', () => {
     expect(() => store.reviewTask({
       taskId: target.id, decision: 'approve', actor: 'user', candidateArtifactId: store.getTask(target.id)!.targetArtifactId
     })).toThrow(/冻结证据|不存在|不可读/)
+  })
+})
+
+
+function reviewFixture() {
+  const { store, projectId, target, reviewer } = setup()
+  candidate(store, target)
+  bindTaskReviewCandidates(store, target.id)
+  const { reviewerRun } = bindRuns(store, projectId, target, reviewer, ['native-r10-a', 'native-r10-b'])
+  bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id })
+  return { store, projectId, target, reviewer, reviewerRun }
+}
+
+describe('D5-C-10 · 证据真实性边界', () => {
+  it('C-R10-01 报告原样复制为 review_evidence 时拒绝', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const body = JSON.stringify(payload)
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', body, { reviewReport: payload })
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', body)
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_INVALID/)
+  })
+
+  it('C-R10-02 报告换格式后作为 review_evidence 仍拒绝', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', JSON.stringify(payload, null, 2))
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_INVALID/)
+  })
+
+  it('C-R10-03 已声明普通 notes 输出不能充当证据', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const execution = store.getTask(reviewer.id)!.execution!
+    store.db.prepare('UPDATE tasks SET execution_json = ? WHERE id = ?').run(JSON.stringify({
+      ...execution,
+      expectedOutputs: [...execution.expectedOutputs, { key: 'notes', kind: 'document', required: false, acceptanceCriteria: [] }]
+    }), reviewer.id)
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['notes'] }] }
+    const notes = outputAsset(store, reviewer, reviewerRun.id, 'notes', 'ordinary notes')
+    outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'real independent evidence')
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [notes.id, report.id] })
+    expect(() => registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toThrow(/REVIEW_REPORT_EVIDENCE_INVALID/)
+  })
+
+  it('C-R10-04 独立 review_evidence 正常登记', () => {
+    const { store, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'observed candidate interaction')
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    expect(registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id }))
+      .toMatchObject({ reportArtifactId: report.id, verdict: 'pass' })
+  })
+})
+
+describe('D5-C-11 · 历史实例冻结字段与看板一致', () => {
+  it('C-R11-01/02/03 缺冻结摘要时看板显示阻塞且查询只读，重新登记后恢复签收', () => {
+    const { store, target, reviewer, reviewerRun } = reviewFixture()
+    const payload = { schema: 'review-report/v1', verdict: 'pass', checks: [{ id: 'delivery', result: 'pass', evidenceRefs: ['review_evidence'] }] }
+    const evidence = outputAsset(store, reviewer, reviewerRun.id, 'review_evidence', 'observed candidate interaction')
+    const report = outputAsset(store, reviewer, reviewerRun.id, 'review_report', JSON.stringify(payload), { reviewReport: payload })
+    store.updateAgentRun(reviewerRun.id, { artifactIds: [evidence.id, report.id] })
+    registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id })
+    store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(reviewer.id)
+    store.db.prepare('UPDATE task_review_instances SET report_sha256 = NULL, evidence_json = NULL WHERE review_task_id = ?').run(reviewer.id)
+
+    const before = (store.db.prepare(`
+      SELECT (SELECT COUNT(*) FROM task_review_instances) AS instances,
+             (SELECT COUNT(*) FROM audit_logs) AS audits,
+             (SELECT status FROM tasks WHERE id = ?) AS reviewerStatus
+    `).get(reviewer.id) as { instances: number; audits: number; reviewerStatus: string })
+    const summary = getTasksCandidateCheckSummary(store, [target.id, reviewer.id])
+    const targetSummary = summary.find((item) => item.taskId === target.id)!
+    expect(targetSummary.quality).toMatchObject({ requiredTotal: 1, requiredPassed: 0 })
+    expect(targetSummary.quality?.blockers[0]?.code).toBe('REVIEW_TARGET_STALE')
+    expect(targetSummary.quality?.blockers[0]?.reason).toContain('冻结摘要')
+    expect(taskQualityAcceptanceBlockers(store, target.id)[0]?.code).toBe('REVIEW_TARGET_STALE')
+    expect(store.db.prepare(`
+      SELECT (SELECT COUNT(*) FROM task_review_instances) AS instances,
+             (SELECT COUNT(*) FROM audit_logs) AS audits,
+             (SELECT status FROM tasks WHERE id = ?) AS reviewerStatus
+    `).get(reviewer.id)).toEqual(before)
+
+    expect(() => store.reviewTask({
+      taskId: target.id, decision: 'approve', actor: 'user', candidateArtifactId: store.getTask(target.id)!.targetArtifactId
+    })).toThrow(/冻结摘要/)
+
+    registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id })
+    expect(taskQualityAcceptanceBlockers(store, target.id)).toEqual([])
+    expect(store.reviewTask({
+      taskId: target.id, decision: 'approve', actor: 'user', candidateArtifactId: store.getTask(target.id)!.targetArtifactId
+    }).status).toBe('done')
   })
 })
