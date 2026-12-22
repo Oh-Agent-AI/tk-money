@@ -153,7 +153,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 42, name: 'workflow_item_outputs_v42' },
         { version: 43, name: 'task_dependencies_v43' },
         { version: 44, name: 'artifact_input_snapshots_v44' },
-        { version: 45, name: 'task_quality_reviews_v45' }
+        { version: 45, name: 'task_quality_reviews_v45' },
+        { version: 46, name: 'task_quality_report_evidence_v46' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

@@ -8,7 +8,7 @@ import { shareAcceptedTaskArtifactsWithDownstream } from './worker-collaboration
 import { emitTaskAcceptedEvent } from './manager-event-emit'
 import { parseTaskExecution } from '../../shared/execution'
 import { parseReviewTarget, withReviewReportExecution } from '../../shared/review-quality'
-import { taskQualityAcceptanceBlockers } from './task-quality'
+import { bindTaskReviewCandidates, taskQualityAcceptanceBlockers } from './task-quality'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
 import { requiresHumanArtifactReview, reviewTask, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
@@ -551,6 +551,10 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
          WHERE id = ?`
       )
       .run(status, outputSummary, errorMessage, startedAt, completedAt, now, taskId)
+
+    if (status === 'review' && existing.status !== 'review') {
+      bindTaskReviewCandidates(store, taskId)
+    }
 
     if (status === 'done' && existing.status !== 'done') {
       shareAcceptedTaskArtifactsWithDownstream(store, taskId, { now })
