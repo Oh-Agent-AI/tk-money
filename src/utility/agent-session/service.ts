@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
-import type {
-  AgentRun,
+import {
+  AGENT_ROLES,
+  type AgentRole,
+  type AgentRun,
   AgentSession,
   AgentSessionEvent,
   AgentSessionEventType,
@@ -125,7 +127,13 @@ import type {
 } from '../../shared/team-context-contracts'
 import type { RuntimeProviderId } from '../../shared/runtime-descriptors'
 import { DEFAULT_SESSION_IDLE_TIMEOUT_MS, DshSessionManager } from './session-manager'
-import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
+import type {
+  AgentPromptOptions,
+  AgentPromptResult,
+  AgentSessionHandle,
+  HostMcpAttachState,
+  SessionPersistenceMode
+} from './session-handle'
 
 export type { OpenAgentSessionInput, AgentSessionEventRecord } from '../../shared/contracts'
 
@@ -1141,8 +1149,43 @@ export class AgentSessionService {
       ...(task ? [{ kind: 'task', id: task.id } as TeamContextEvidenceRef] : []),
       ...(run ? [{ kind: 'run', id: run.id } as TeamContextEvidenceRef] : [])
     ]
-    const role = input.agentRole ?? task?.agentRole ?? 'coordinator'
-    const runtimeId: RuntimeProviderId = input.runtimeId ?? run?.runtimeId ?? 'cli_dsh'
+    const memberRow = this.store.db
+      .prepare('SELECT role, runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
+      .get(memberId, projectId) as { role?: string; runtime_binding_ref?: string | null } | undefined
+    let profileRuntimeId: string | null = null
+    try {
+      const profileRow = this.store.db
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .get(`team_member_profile:${projectId}:${memberId}`) as { value?: string } | undefined
+      if (profileRow?.value) {
+        const parsed = JSON.parse(profileRow.value) as { runtimeId?: unknown }
+        if (typeof parsed.runtimeId === 'string' && parsed.runtimeId.trim()) {
+          profileRuntimeId = parsed.runtimeId.trim()
+        }
+      }
+    } catch {
+      profileRuntimeId = null
+    }
+    const memberRole = memberRow?.role && (AGENT_ROLES as readonly string[]).includes(memberRow.role)
+      ? (memberRow.role as AgentRole)
+      : null
+    const role: AgentRole = input.agentRole ?? task?.agentRole ?? memberRole ?? 'coordinator'
+    const isSessionCapable = (id: string | null | undefined): id is RuntimeProviderId =>
+      typeof id === 'string' && (isSessionDriverRuntime(id) || isResumableCliRuntime(id))
+    let roleBindingRuntime: RuntimeProviderId | null = null
+    try {
+      const bound = this.store.getRuntimeBinding(role, projectId).runtimeId
+      if (isSessionCapable(bound)) roleBindingRuntime = bound
+    } catch {
+      roleBindingRuntime = null
+    }
+    const runtimeId: RuntimeProviderId =
+      input.runtimeId
+      ?? run?.runtimeId
+      ?? (isSessionCapable(profileRuntimeId) ? profileRuntimeId : null)
+      ?? (isSessionCapable(memberRow?.runtime_binding_ref) ? memberRow!.runtime_binding_ref : null)
+      ?? roleBindingRuntime
+      ?? 'cli_dsh'
     const surface = input.surface ?? 'panel'
 
     let session: AgentSession
@@ -2598,8 +2641,9 @@ export class AgentSessionService {
 
       let session: AgentSessionHandle
       let builtHostToolsAttached = false
+      const sessionPersistence = this.resolveSessionPersistence(current)
       if (isSessionDriverRuntime(current.runtimeId)) {
-        // 常驻驱动：dsh/mcode/agy 走 ACP，codex 走 app-server，归哪种驱动只在 factory 决定
+        // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server 等）
         try {
           const built = await this.buildSessionDriver({
             runtimeId: current.runtimeId,
@@ -2608,7 +2652,7 @@ export class AgentSessionService {
             modelOverride,
             effort,
             resumeSessionId: current.nativeSessionId,
-            threadPersistence: this.resolveCodexThreadPersistence(current),
+            sessionPersistence,
             mcpSessionId: current.id,
             onEvent,
             onPermission
@@ -2627,6 +2671,7 @@ export class AgentSessionService {
           runtimeId: current.runtimeId as CliResumeRuntimeId,
           workDir,
           resumeSessionId: current.nativeSessionId,
+          sessionPersistence,
           logPath,
           onEvent,
           // cli_zcode：宿主可配置的模型选择走 Provider Config 环境变量；其他 resumable
@@ -2710,14 +2755,18 @@ export class AgentSessionService {
   }
 
   /**
-   * Codex persistent 门控（§5.2）：仅用户在该项目开启工作记忆、宿主会话适配器验证通过，
-   * 且是长期交互线程时返回 persistent；task_run、探测、未验证与未开启项目一律 ephemeral。
+   * 通用原生会话持久化策略（D5-E §5.2，不绑定单一 Runtime）：
+   * 对所有支持会话的 Runtime（Codex / ACP(DSH/MiniMax Code/Antigravity) / ZCode 等）统一按
+   * 同一门控裁决——仅当用户在该项目开启工作记忆、当前 Runtime 适配器指纹验证通过、且是长期
+   * 交互线程（interactive）时返回 persistent；task_run、探测、未验证与未开启项目一律 ephemeral。
    */
-  private resolveCodexThreadPersistence(record: AgentSession): 'ephemeral' | 'persistent' {
-    if (record.runtimeId !== 'cli_codex') return 'ephemeral'
+  resolveSessionPersistence(record: Pick<AgentSession, 'projectId' | 'runtimeId' | 'purpose'>): SessionPersistenceMode {
+    if (!isSessionDriverRuntime(record.runtimeId) && !isResumableCliRuntime(record.runtimeId)) {
+      return 'ephemeral'
+    }
     if (record.purpose !== 'interactive') return 'ephemeral'
     if (!isTeamWorkMemoryEnabled(this.store, record.projectId)) return 'ephemeral'
-    const fingerprint = this.sessionAdapterFingerprint('cli_codex')
+    const fingerprint = this.sessionAdapterFingerprint(record.runtimeId)
     if (!fingerprint) return 'ephemeral'
     const verified = freshSessionAdapterVerification(this.store, fingerprint, this.now())
     if (!verified || verified.result !== 'verified') return 'ephemeral'
@@ -2738,8 +2787,8 @@ export class AgentSessionService {
     modelOverride: string | null
     effort: string | null
     resumeSessionId: string | null | undefined
-    /** Codex 线程持久化；默认 ephemeral，仅 resolveCodexThreadPersistence 允许 persistent */
-    threadPersistence?: 'ephemeral' | 'persistent'
+    /** 通用宿主持久化策略；默认 ephemeral，仅 resolveSessionPersistence 允许 persistent */
+    sessionPersistence?: SessionPersistenceMode
     /** MCP 凭据按它签发与撤销：业务会话 id，或探测用的临时 id */
     mcpSessionId: string
     onEvent: (event: AgentDriverEvent) => void
@@ -2747,11 +2796,13 @@ export class AgentSessionService {
       request: DshPermissionRequest
     ) => Promise<DshPermissionDecision> | DshPermissionDecision
   }): Promise<{ driver: AgentSessionHandle; hostToolsAttached: boolean }> {
+    const persistence: SessionPersistenceMode = input.sessionPersistence ?? 'ephemeral'
     const base = {
       workDir: input.workDir,
       modelOverride: input.modelOverride,
       effort: input.effort,
       resumeSessionId: input.resumeSessionId,
+      sessionPersistence: persistence,
       logPath: input.logPath,
       onEvent: input.onEvent,
       onPermission: input.onPermission
@@ -2766,7 +2817,8 @@ export class AgentSessionService {
     if (runtimeToolChannel(input.runtimeId) === 'thread_config') {
       const codexOptions: CodexAppServerSessionOptions = {
         ...base,
-        threadPersistence: input.threadPersistence ?? 'ephemeral'
+        sessionPersistence: persistence,
+        threadPersistence: persistence
       }
       hostToolsAttached = await this.attachCodexHostTools(input, codexOptions)
       driverOptions = codexOptions

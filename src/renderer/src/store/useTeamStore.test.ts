@@ -436,4 +436,68 @@ describe('team message pure helpers', () => {
       mode: 'discuss'
     })
   })
+
+  it('#2 / #8 / #9：选 Agent 成员自动开启请求回复、incremental 增量同步不重拉全表、仅任务内回执提示与 taskId 记录', async () => {
+    const agent = makeMember({ id: 'm-agent', kind: 'agent', displayName: '成员甲', role: '调研' })
+    const m1 = makeMessage({ id: 'm1', seq: 10, body: '最新页首条' })
+    const m2 = makeMessage({ id: 'm2', seq: 11, body: '增量新消息' })
+    const payloads: TeamSend[] = []
+    const list = vi.fn(async () => ({ items: [m1], nextCursor: 'before:10', hasMore: true }))
+    const incremental = vi.fn(async (_pid: string, afterSeq = 0) => {
+      if (afterSeq === 0) {
+        return { items: [], removedMessageIds: [], nextAfterChangeSeq: 20, hasMore: false }
+      }
+      return {
+        items: [
+          { messageId: 'm2', changeSeq: 21, revision: 1, op: 'upsert' as const, message: m2 },
+          { messageId: 'm1', changeSeq: 22, revision: 2, op: 'remove' as const, message: null }
+        ],
+        removedMessageIds: ['m1'],
+        nextAfterChangeSeq: 22,
+        hasMore: false
+      }
+    })
+    const send = vi.fn(async (input: TeamSend) => {
+      payloads.push(input)
+      return makeReceipt({ status: 'stored', displaySurface: input.taskId ? 'task' : 'task_and_project' })
+    })
+    vi.stubGlobal('window', {
+      ade: {
+        team: { members: vi.fn(async () => [makeMember(), agent]), list, send, changes: vi.fn(async () => []), incremental },
+        bot: { listMessages: vi.fn(async () => []) }
+      }
+    })
+
+    await useTeamStore.getState().openProject('p1')
+    expect(list).toHaveBeenCalledWith({ projectId: 'p1', latest: true, limit: expect.any(Number) })
+    expect(useTeamStore.getState().lastChangeSeq).toBe(20)
+
+    // syncChanges 走 incremental，不再重调 list
+    const listCallsBeforeSync = list.mock.calls.length
+    await useTeamStore.getState().syncChanges()
+    expect(list.mock.calls.length).toBe(listCallsBeforeSync)
+    expect(useTeamStore.getState().messages.map((m) => m.id)).toEqual(['m2'])
+    expect(useTeamStore.getState().lastChangeSeq).toBe(22)
+
+    // 选 Agent 自动开 requestReply，可手动关闭
+    useTeamStore.getState().toggleMention(agent.id)
+    expect(useTeamStore.getState().requestReply).toBe(true)
+    useTeamStore.getState().setDraft('请回复')
+    await useTeamStore.getState().send()
+    expect(payloads[0]).toMatchObject({ mentionIds: [agent.id], requestReply: true })
+
+    useTeamStore.getState().toggleMention(agent.id)
+    useTeamStore.getState().setRequestReply(false)
+    useTeamStore.getState().setDraft('只通知不回复')
+    await useTeamStore.getState().send()
+    expect(payloads[1]!.mentionIds).toEqual([agent.id])
+    expect('requestReply' in payloads[1]!).toBe(false)
+
+    // #9 仅任务内回执给出明确提示并保留 lastSentTaskId
+    useTeamStore.getState().setTaskContext('task-restricted-1')
+    useTeamStore.getState().setDraft('关联受限任务发言')
+    await useTeamStore.getState().send()
+    expect(useTeamStore.getState().lastSentTaskId).toBe('task-restricted-1')
+    expect(describeTeamReceipt(useTeamStore.getState().lastReceipt)).toContain('关联任务讨论区')
+  })
 })

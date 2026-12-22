@@ -136,6 +136,8 @@ export interface BotRuntimeOptions {
    * 不传时这些任务保持待办、工具如实返回未装配。循环、工具与宿主登记处共用这一个对象。
    */
   workflowHostDeps?: WorkflowHostDeps
+  /** 项目从暂停恢复并允许重新推进时触发（用于唤醒队列中的定向团队投递）。 */
+  onProjectResumed?: (projectId: string) => void
 }
 
 export function createBotRuntime(options: BotRuntimeOptions) {
@@ -615,6 +617,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     }
     wf.resumeRequested = false
     startWorkflow(projectId)
+    options.onProjectResumed?.(projectId)
     return 'started'
   }
 
@@ -880,11 +883,35 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     }
   }
 
+  function hasProjectedPlanForPrompt(projectId: string, promptText: string): boolean {
+    const rows = store.db.prepare(`
+      SELECT bm.plan_json
+        FROM team_messages tm
+        JOIN bot_messages bm ON bm.id = tm.source_id
+       WHERE tm.project_id = ? AND tm.source_kind = 'bot_message' AND bm.kind = 'plan' AND bm.plan_json IS NOT NULL
+       ORDER BY tm.seq DESC
+       LIMIT 20
+    `).all(projectId) as Array<{ plan_json?: string }>
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.plan_json)) as { prompt?: string }
+        if (parsed.prompt?.trim() === promptText) return true
+      } catch {
+        // 忽略非法 JSON
+      }
+    }
+    return false
+  }
+
   /**
    * 「基于原需求重新生成」入口（INT-14 / UX-02）：用旧卡片里的原话重新走预览，
    * 只生成新的待确认计划卡片，不自动确认，也不复用任何旧的临时授权。
    */
-  function regeneratePlanFromPrompt(projectId: string, promptText: string): BotMessage[] {
+  function regeneratePlanFromPrompt(
+    projectId: string,
+    promptText: string,
+    regenerateOptions?: { teamOrigin?: boolean }
+  ): BotMessage[] {
     const text = promptText.trim()
     if (!text) throw new Error('原需求为空，无法重新生成计划')
     if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
@@ -897,6 +924,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     }
     const busyReason = turnDeps.busyReason(projectId)
     if (busyReason) throw new Error(busyReason)
+    const shouldProjectToTeam = regenerateOptions?.teamOrigin === true || hasProjectedPlanForPrompt(projectId, text)
     const wf = ensureWorkflow(projectId)
     wf.planning = true
     const thinking = appendBotText(
@@ -904,12 +932,15 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       projectId,
       '收到，基于原需求重新制定计划（仅生成新的待确认预览，不会自动确认）…'
     )
+    if (shouldProjectToTeam) projectBotMessagesToTeam(store, projectId, [thinking])
     void planAsync(projectId, text)
       .then((preview) => {
-        postPlanMessage(projectId, preview, runtimeDisplayName(binding.runtimeId, binding.modelOverride))
+        const card = postPlanMessage(projectId, preview, runtimeDisplayName(binding.runtimeId, binding.modelOverride))
+        if (shouldProjectToTeam) projectBotMessagesToTeam(store, projectId, [card])
       })
       .catch((err) => {
-        appendBotText(store, projectId, buildPlanFailureMessage(err))
+        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err))
+        if (shouldProjectToTeam) projectBotMessagesToTeam(store, projectId, [failure])
       })
       .finally(() => {
         wf.planning = false
@@ -973,11 +1004,19 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }
     }
+    const projectedInTeam = Boolean(
+      store.db.prepare(
+        "SELECT 1 FROM team_messages WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? LIMIT 1"
+      ).get(projectId, messageId)
+    )
     const outcome = await applyBotActionWithOutcome(ctx, { projectId, message, action, note })
     // 确认被校验拒绝且仍可重试时不把消息标成已执行；是否成功以确认记录/回执为准。
     if (outcome.markActed !== false) {
       store.markBotMessageActed(messageId)
       touchBotMessageTeamProjection(store, messageId)
+    }
+    if (projectedInTeam && outcome.messages.length > 0) {
+      projectBotMessagesToTeam(store, projectId, outcome.messages)
     }
     return outcome.messages
   }

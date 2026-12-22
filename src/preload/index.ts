@@ -207,11 +207,19 @@ const api: AdeRendererApi = {
 
   team: {
     members: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBERS, { projectId }),
-    list: (input: { projectId: string; taskId?: string | null; cursor?: string | null; limit?: number }) =>
-      ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
+    list: (input: {
+      projectId: string
+      taskId?: string | null
+      cursor?: string | null
+      beforeSeq?: number | null
+      latest?: boolean
+      limit?: number
+    }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
     send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
     changes: (projectId: string, afterChangeSeq?: number, limit?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_CHANGES, { projectId, afterChangeSeq, limit }),
+    incremental: (projectId: string, afterChangeSeq?: number, limit?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_INCREMENTAL, { projectId, afterChangeSeq, limit }),
     publishReference: (input: TeamPublishReferenceInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_PUBLISH_REFERENCE, input),
     deliveries: (input: { projectId: string; memberId?: string; messageId?: string; contextKey?: string; states?: TeamDeliveryState[] }) =>

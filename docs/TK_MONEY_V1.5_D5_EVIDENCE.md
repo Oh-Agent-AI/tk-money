@@ -359,3 +359,35 @@
 - BD24–28、HD3–HD5 与 BD29–33 需要 D5-E E2/E4/E7（投递、原生会话续接、团队记忆/简报）才能验收；本批只完成本地共享消息、任务/项目投影与交接，不宣称 Agent 已收到/已读、群内投递或跨 Agent 原生续接。
 - 请求 Agent 回复在没有 E4 时返回 `E4_NOT_AVAILABLE` 并在界面隐藏；未实现 `team_deliveries` 投递执行器与消费游标。
 - 计划改图预览差异仍仅有成功回执历史；桌面 HD1–HD6 与真实 Runtime 接力未执行。
+
+
+## D5-D 第二轮代码复审修复（D5D-06～D5D-09）
+
+基线：`feature/v1.5-d5-d` 提交 `c7a4f3e`；修复在未提交工作区完成，未改 `SCHEMA_VERSION`（仍为 47）。
+
+| 编号 | 根因与修复 | 回归证据 |
+|---|---|---|
+| D5D-06 | 原 `validateArtifactRefs` 只校验项目、版本和摘要，公开路径只看当前任务是否挂工单。现复用 `getWorkerArtifactShare` / `listWorkerArtifactShares` 与 WorkerScope 状态，核对来源任务、版本摘要、share 目标与 active 状态、引用任务及当前身份；受限来源或授权不明时显式公开整次返回 `PUBLISH_RESTRICTED_CONTENT`，任务内无权限引用不写入。项目群读取按当前来源与授权重新过滤，撤权后来源变化不会经缓存列表继续暴露；任务内列表、`getTeamMessageById` 与任务时间线剥离失效 `artifactRefs` 并保留合法正文 | 新增受限来源无 share、有效 share、错误目标任务、错误 Scope、撤权、分页游标、来源后转受限等回归；Electron 真实 `TEAM_SEND`/`TEAM_LIST` 验证群列表不含受限 ID、正文或摘要 |
+| D5D-07 | 原发送与 `publishTeamMessageReference` 各自判断可见性，二次公开只看当前任务与同步开关。现统一由 `resolveEffectiveMessageVisibility` 计算任务、父消息链、产物/Share、同步设置和当前 actor；`send` 显式公开、二次公开与项目群读取共用。父任务内或父链受限时显式公开返回 `blocked` 且不写消息/变更；非显式回复仍继承父范围，父公开后同一回复可公开且保持同 `messageId` | `team-handoff` 24 项通过；Electron 验证父仅任务内时显式回复与二次公开均被拒，父公开后回复以原 ID 入群且群列表只有一条 |
+| D5D-08 | 原二次公开未使用 `clientRequestId`。现以 `(projectId, 'publish', principalId, clientRequestId)` 为独立命名空间，在 `audit_logs` 保存确定性幂等回执账本，与原 `team_messages` 的 `message` 幂等键隔离。账本与原消息 revision、`team_changes` 更新在同一事务提交；同请求同内容返回原回执，异内容抛 `REQUEST_CONFLICT`，新请求重复公开不产生新 revision/变更，账本断线重启后保留 | 单测覆盖关闭并重开 SQLite 重放、原 TaskSend 重放不冲突、异正文冲突；Electron 应用关闭重启后原请求返回原回执且 `team_changes` 数不增 |
+| D5D-09 | 原面板无任务 key、加载与分页直接写当前 state，旧请求与旧发送回执可覆盖新任务或清新草稿。现抽屉按 `projectId:task.id` 重挂载，并新增 `TaskDiscussionController`：`generation/refreshSeq/moreSeq/sendSeq` 与任务/筛选核对覆盖首次加载、筛选、属性刷新、发送后刷新、分页、错误和草稿继续输入；组件卸载才 `dispose()`，普通任务状态刷新不误取消发送 | 新增 15 个可控 Promise 乱序测试；Electron 主进程临时包装真实 `TASKS_TIMELINE`/`TASKS_HANDOFF` handler，捕获 A 两条响应并延迟，切换到 B 显示后再释放，B 的评论与返工交接保持正确 |
+
+### 第二轮验证命令与结果
+
+环境：macOS，Node `v24.22.3`，测试 PATH 含 `/tmp/tk-review-bin`。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | Node、Web 通过 |
+| 定向合并测试（team-handoff、board-views、V47 迁移、review-reject、讨论控制器、讨论面板、抽屉、卡片文案、board store） | 9 文件 89/89 通过 |
+| `pnpm test v15-05d-d5-d board-stages board-collaboration v15-02-collaboration-card r4-aa08-collaboration db-migration` | 27 文件 125/125 通过 |
+| 全量 `pnpm test`（独立 TMPDIR，含 ffmpeg） | 267 文件中 262 通过、2 跳过、3 失败；测试 2604 通过 / 4 跳过 / 3 失败。2 项为既有基线失败（`r4-aa08-executor-wiring` macOS 路径断言、`rel-05-native-resources` 固定时钟租约断言）；第 3 项 `codex-app-server-session` 的 MCP ready 时序断言在随后三文件独立复跑时 18/18 通过，独立复跑全组仅剩上述 2 项基线失败 |
+| `pnpm run build` 与 `pnpm run package:darwin` | 通过；生成 `dist/TK-Money-ADE-0.1.0-darwin-x64/TK-Money-ADE.app`（ad-hoc 签名） |
+| 新包 Electron 二轮业务与竞态脚本 `/tmp/d5d-round2-e2e.mjs` | 11/11 检查通过，含真实 IPC、应用重启重放和主进程 IPC 延迟下的 A→B 切换；`pageErrors=[]`、`consoleErrors=[]`。报告 `/tmp/d5d-round2-e2e/report.json` |
+| 新包原视觉脚本 `/tmp/d5d-visual-review.mjs` | 8/8 检查通过，`pageErrors=[]`、`consoleErrors=[]`，1080 宽度横向溢出 0；截图 `/tmp/d5d-visual-review/` |
+
+### 第二轮后剩余边界
+
+- D5D-05 的部分恢复/重新授权动作仍以定位既有入口为主；改图预览独立入口仍未实现（P2）。
+- 未启动 D5-E：@Agent 投递、消费游标、原生 Session 续接、跨 Agent 记忆摘要与真实群聊接力仍未实现，无 E4 的 Agent 回复请求继续返回 `E4_NOT_AVAILABLE`。
+- 本轮 Electron 验收未调用真实外部模型、未产生模型费用。

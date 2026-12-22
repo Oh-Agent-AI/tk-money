@@ -16,6 +16,7 @@ export const TEAM_MAX_PAGE_ROUNDS = 20
 export interface TeamDraftSession {
   draft: string
   selectedMentionIds: string[]
+  requestReply: boolean
   replyToId: string | null
   taskId: string | null
   lastFailedAttempt: { clientRequestId: string; fingerprint: string } | null
@@ -88,6 +89,7 @@ export function buildTeamSendInput(input: {
   text: string
   mentionIds?: readonly string[]
   members: readonly TeamMemberView[]
+  requestReply?: boolean
   replyToId?: string | null
   taskId?: string | null
 }): TeamSend {
@@ -101,6 +103,7 @@ export function buildTeamSendInput(input: {
     text: input.text.trim(),
     mode: 'discuss',
     ...(mentionIds.length > 0 ? { mentionIds } : {}),
+    ...(mentionIds.length > 0 && input.requestReply === true ? { requestReply: true } : {}),
     ...(replyToId ? { replyToId } : {}),
     ...(taskId ? { taskId } : {})
   }
@@ -184,6 +187,9 @@ export function describeTeamReceipt(receipt: TeamReceipt | null): string | null 
   if (!receipt) return null
   switch (receipt.status) {
     case 'stored':
+      if (receipt.displaySurface === 'task') {
+        return '已保存到关联任务讨论区（当前未公开到项目群，可在该任务卡查看）'
+      }
       return '已保存到群消息（仅表示落库，不代表成员已消费或已执行）'
     case 'queued':
       return '已排队等待宿主处理（尚未执行）'
@@ -198,6 +204,7 @@ function emptyDraftSession(): TeamDraftSession {
   return {
     draft: '',
     selectedMentionIds: [],
+    requestReply: false,
     replyToId: null,
     taskId: null,
     lastFailedAttempt: null
@@ -257,6 +264,7 @@ interface TeamStoreState extends TeamDraftSession {
   error: string | null
   sendError: string | null
   lastReceipt: TeamReceipt | null
+  lastSentTaskId: string | null
 
   openProject: (projectId: string | null) => Promise<void>
   loadMore: () => Promise<void>
@@ -264,6 +272,7 @@ interface TeamStoreState extends TeamDraftSession {
   refresh: () => Promise<void>
   setDraft: (draft: string) => void
   toggleMention: (memberId: string) => void
+  setRequestReply: (requestReply: boolean) => void
   setReplyTo: (replyToId: string | null) => void
   setTaskContext: (taskId: string | null) => void
   clearSendFeedback: () => void
@@ -287,6 +296,7 @@ const initialState = {
   error: null as string | null,
   sendError: null as string | null,
   lastReceipt: null as TeamReceipt | null,
+  lastSentTaskId: null as string | null,
   ...emptyDraftSession()
 }
 
@@ -353,6 +363,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         draftSessions.set(previousId, {
           draft: s.draft,
           selectedMentionIds: s.selectedMentionIds,
+          requestReply: s.requestReply,
           replyToId: s.replyToId,
           taskId: s.taskId,
           lastFailedAttempt: s.lastFailedAttempt
@@ -378,14 +389,19 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       try {
         const membersPromise = window.ade.team.members(projectId).catch(() => [])
         const botPromise = loadBotMessages(projectId, gen, false)
-        const pagesPromise = fetchPagesFromStart(projectId, gen, TEAM_MAX_PAGE_ROUNDS)
-        const [members, pages] = await Promise.all([membersPromise, pagesPromise, botPromise])
+        const latestPagePromise = window.ade.team.list({
+          projectId,
+          latest: true,
+          limit: TEAM_PAGE_SIZE
+        })
+        const [members, page] = await Promise.all([membersPromise, latestPagePromise, botPromise])
         if (!isCurrent(gen, projectId)) return
+        const nextCursor = page?.nextCursor ?? null
         set({
           members,
-          messages: pages?.items ?? [],
-          cursor: pages?.cursor ?? null,
-          hasMore: pages?.hasMore ?? false,
+          messages: mergeTeamMessages([], page?.items ?? [], projectId),
+          cursor: nextCursor,
+          hasMore: Boolean(page?.hasMore && nextCursor),
           loading: false,
           initialized: true
         })
@@ -432,46 +448,84 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       try {
         let afterChangeSeq = get().lastChangeSeq
         let targetChangeSeq = afterChangeSeq
-        let needsFetch = false
-        const removedIds = new Set<string>()
-        let knownById = new Map(get().messages.map((m) => [m.id, m]))
 
-        for (let batch = 0; batch < TEAM_MAX_PAGE_ROUNDS; batch += 1) {
-          const changes = await window.ade.team.changes(
-            projectId,
-            afterChangeSeq,
-            TEAM_CHANGE_PAGE_LIMIT
-          )
-          if (!isCurrent(gen, projectId)) return
-          const valid = (changes ?? []).filter((c) => c.projectId === projectId)
-          if (valid.length === 0) break
-          for (const change of valid) {
-            if (change.changeSeq > targetChangeSeq) targetChangeSeq = change.changeSeq
-            if (change.op === 'remove') {
-              removedIds.add(change.messageId)
-              knownById.delete(change.messageId)
-            } else {
-              const local = knownById.get(change.messageId)
-              if (!local || change.revision > local.revision) needsFetch = true
-            }
-          }
-          afterChangeSeq = targetChangeSeq
-          if (valid.length < TEAM_CHANGE_PAGE_LIMIT) break
-        }
-
-        if (needsFetch) {
-          const pages = await fetchPagesFromStart(projectId, gen, TEAM_MAX_PAGE_ROUNDS)
-          if (!isCurrent(gen, projectId) || !pages) return
-          set((s) => {
-            const merged = mergeTeamMessages(s.messages, pages.items, projectId).filter(
-              (m) => !removedIds.has(m.id)
+        if (typeof window.ade.team.incremental === 'function') {
+          const upserts: TeamMessageView[] = []
+          const removedIds = new Set<string>()
+          for (let batch = 0; batch < TEAM_MAX_PAGE_ROUNDS; batch += 1) {
+            const page = await window.ade.team.incremental(
+              projectId,
+              afterChangeSeq,
+              TEAM_CHANGE_PAGE_LIMIT
             )
-            return { messages: merged }
-          })
-        } else if (removedIds.size > 0) {
-          set((s) => ({
-            messages: s.messages.filter((m) => !removedIds.has(m.id))
-          }))
+            if (!isCurrent(gen, projectId)) return
+            for (const removedId of page.removedMessageIds ?? []) {
+              removedIds.add(removedId)
+            }
+            for (const item of page.items ?? []) {
+              if (item.changeSeq > targetChangeSeq) targetChangeSeq = item.changeSeq
+              if (item.op === 'remove' || !item.message) {
+                removedIds.add(item.messageId)
+              } else {
+                removedIds.delete(item.messageId)
+                upserts.push(item.message)
+              }
+            }
+            if (page.nextAfterChangeSeq > targetChangeSeq) {
+              targetChangeSeq = page.nextAfterChangeSeq
+            }
+            if (!page.hasMore || page.nextAfterChangeSeq <= afterChangeSeq) break
+            afterChangeSeq = page.nextAfterChangeSeq
+          }
+          if (upserts.length > 0 || removedIds.size > 0) {
+            set((s) => ({
+              messages: mergeTeamMessages(s.messages, upserts, projectId).filter(
+                (m) => !removedIds.has(m.id)
+              )
+            }))
+          }
+        } else {
+          let needsFetch = false
+          const removedIds = new Set<string>()
+          const knownById = new Map(get().messages.map((m) => [m.id, m]))
+
+          for (let batch = 0; batch < TEAM_MAX_PAGE_ROUNDS; batch += 1) {
+            const changes = await window.ade.team.changes(
+              projectId,
+              afterChangeSeq,
+              TEAM_CHANGE_PAGE_LIMIT
+            )
+            if (!isCurrent(gen, projectId)) return
+            const valid = (changes ?? []).filter((c) => c.projectId === projectId)
+            if (valid.length === 0) break
+            for (const change of valid) {
+              if (change.changeSeq > targetChangeSeq) targetChangeSeq = change.changeSeq
+              if (change.op === 'remove') {
+                removedIds.add(change.messageId)
+                knownById.delete(change.messageId)
+              } else {
+                const local = knownById.get(change.messageId)
+                if (!local || change.revision > local.revision) needsFetch = true
+              }
+            }
+            afterChangeSeq = targetChangeSeq
+            if (valid.length < TEAM_CHANGE_PAGE_LIMIT) break
+          }
+
+          if (needsFetch) {
+            const pages = await fetchPagesFromStart(projectId, gen, TEAM_MAX_PAGE_ROUNDS)
+            if (!isCurrent(gen, projectId) || !pages) return
+            set((s) => {
+              const merged = mergeTeamMessages(s.messages, pages.items, projectId).filter(
+                (m) => !removedIds.has(m.id)
+              )
+              return { messages: merged }
+            })
+          } else if (removedIds.size > 0) {
+            set((s) => ({
+              messages: s.messages.filter((m) => !removedIds.has(m.id))
+            }))
+          }
         }
 
         set((s) => ({
@@ -518,17 +572,26 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       const member = get().members.find((m) => m.id === memberId)
       if (!member || member.status !== 'active') return
       const current = get().selectedMentionIds
-      const next = current.includes(memberId)
+      const removing = current.includes(memberId)
+      const next = removing
         ? current.filter((id) => id !== memberId)
         : resolveExplicitMentionIds([...current, memberId], get().members)
-      set({ selectedMentionIds: next })
+      const nextRequestReply =
+        next.length === 0
+          ? false
+          : !removing && member.kind === 'agent'
+            ? true
+            : get().requestReply
+      set({ selectedMentionIds: next, requestReply: nextRequestReply })
     },
+
+    setRequestReply: (requestReply) => set({ requestReply }),
 
     setReplyTo: (replyToId) => set({ replyToId }),
 
     setTaskContext: (taskId) => set({ taskId }),
 
-    clearSendFeedback: () => set({ sendError: null, lastReceipt: null }),
+    clearSendFeedback: () => set({ sendError: null, lastReceipt: null, lastSentTaskId: null }),
 
     send: async () => {
       const projectId = get().projectId
@@ -540,6 +603,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         get().members
       )
       const draftSnapshot = get().draft
+      const sentTaskId = get().taskId
+      const requestReply = get().requestReply
       const buildPayload = (requestId: string): TeamSend =>
         buildTeamSendInput({
           projectId,
@@ -547,8 +612,9 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           text,
           mentionIds: normalizedMentionIds,
           members: get().members,
+          requestReply,
           replyToId: get().replyToId,
-          taskId: get().taskId
+          taskId: sentTaskId
         })
       const { clientRequestId: _omit, ...rest } = buildPayload('fingerprint')
       void _omit
@@ -571,6 +637,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           set({
             sending: false,
             lastReceipt: receipt,
+            lastSentTaskId: sentTaskId,
             sendError: describeTeamReceipt(receipt) ?? '发送被阻止',
             lastFailedAttempt: { clientRequestId, fingerprint }
           })
@@ -581,9 +648,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           sending: false,
           sendError: null,
           lastReceipt: receipt,
+          lastSentTaskId: sentTaskId,
           lastFailedAttempt: null,
           ...(draftUnchanged
-            ? { draft: '', selectedMentionIds: [], replyToId: null, taskId: null }
+            ? { draft: '', selectedMentionIds: [], requestReply: false, replyToId: null, taskId: null }
             : {})
         })
         await get().syncChanges()

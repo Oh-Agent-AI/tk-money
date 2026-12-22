@@ -113,6 +113,7 @@ import type {
   TeamChangeView,
   TeamChangedHint,
   TeamDeliveryState,
+  TeamIncrementalPage,
   TeamDeliveryView,
   TeamMemberView,
   TeamMessageView,
@@ -219,6 +220,7 @@ export const IPC_CHANNELS = {
   TEAM_LIST: 'ade:team:list',
   TEAM_SEND: 'ade:team:send',
   TEAM_CHANGES: 'ade:team:changes',
+  TEAM_INCREMENTAL: 'ade:team:incremental',
   TEAM_PUBLISH_REFERENCE: 'ade:team:publishReference',
   TEAM_DELIVERIES: 'ade:team:deliveries',
   TEAM_DELIVERIES_PUMP: 'ade:team:pumpDeliveries',
@@ -505,9 +507,17 @@ export interface AdeRendererApi {
   }
   team: {
     members(projectId: string): Promise<TeamMemberView[]>
-    list(input: { projectId: string; taskId?: string | null; cursor?: string | null; limit?: number }): Promise<TeamPage>
+    list(input: {
+      projectId: string
+      taskId?: string | null
+      cursor?: string | null
+      beforeSeq?: number | null
+      latest?: boolean
+      limit?: number
+    }): Promise<TeamPage>
     send(input: TeamSend): Promise<TeamReceipt>
     changes(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamChangeView[]>
+    incremental(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamIncrementalPage>
     publishReference(input: TeamPublishReferenceInput): Promise<TeamReceipt>
     deliveries(input: {
       projectId: string

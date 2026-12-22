@@ -11,6 +11,7 @@ import {
 import type { AgentSessionHandle } from './session-handle'
 import {
   isSessionDriverRuntime,
+  RUNTIME_DESCRIPTORS,
   runtimeToolChannel,
   SESSION_DRIVER_RUNTIMES,
   type SessionDriverRuntime
@@ -59,16 +60,23 @@ export function createSessionDriver(
   runtimeId: SessionDriverRuntime,
   options: SessionDriverOptions
 ): AgentSessionHandle {
-  if (runtimeId === 'cli_codex') {
+  const driverKind = RUNTIME_DESCRIPTORS[runtimeId].driverKind
+  const persistence =
+    options.sessionPersistence ??
+    (options as CodexAppServerSessionOptions).threadPersistence ??
+    'ephemeral'
+  if (driverKind === 'codex_app_server') {
     return new CodexAppServerSession({
       ...options,
-      threadPersistence: (options as CodexAppServerSessionOptions).threadPersistence ?? 'ephemeral'
+      sessionPersistence: persistence,
+      threadPersistence: persistence
     })
   }
   // DSH、MiniMax Code 与 Antigravity 共用 ACP 驱动；显式传运行时，启动参数与模型/强度下发按它区分
   return new DshAcpSession({
     ...(options as DshAcpSessionOptions),
-    runtimeId
+    sessionPersistence: persistence,
+    runtimeId: runtimeId as Exclude<SessionDriverRuntime, 'cli_codex'>
   })
 }
 
@@ -79,7 +87,7 @@ export function createSessionDriver(
  * contract; bump the driver constant when its behavior changes.
  */
 export function sessionAdapterVersion(runtimeId: SessionDriverRuntime): string {
-  return runtimeId === 'cli_codex'
+  return RUNTIME_DESCRIPTORS[runtimeId].driverKind === 'codex_app_server'
     ? CODEX_APP_SERVER_SESSION_ADAPTER_VERSION
     : DSH_ACP_SESSION_ADAPTER_VERSION
 }

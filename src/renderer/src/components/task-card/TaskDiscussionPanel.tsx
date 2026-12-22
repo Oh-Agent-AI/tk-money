@@ -1,13 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { Task } from '@shared/contracts'
-import type {
-  TaskTimelineFilter,
-  TaskTimelineItemView,
-  TaskTimelinePageView
-} from '@shared/team-contracts'
-import type { TaskHandoffResultView } from '@shared/d5d-handoff-contracts'
+import type { TaskTimelineFilter, TaskTimelineItemView } from '@shared/team-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { formatDateTime } from './meta'
+import { TaskDiscussionController } from './task-discussion-controller'
 
 const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -16,13 +12,6 @@ const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'quality', label: '质检' },
   { id: 'handoff', label: '交接' }
 ]
-
-function newRequestId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `d5d-${crypto.randomUUID()}`
-  }
-  return `d5d-${Date.now()}-${Math.random().toString(36).slice(2)}`
-}
 
 export function TimelineRow({ item }: { item: TaskTimelineItemView }) {
   const kindLabel: Record<TaskTimelineItemView['kind'], string> = {
@@ -53,69 +42,36 @@ export function TimelineRow({ item }: { item: TaskTimelineItemView }) {
 }
 
 export function TaskDiscussionPanel({ task }: { task: Task }) {
-  const [filter, setFilter] = useState<TaskTimelineFilter>('all')
-  const [timeline, setTimeline] = useState<TaskTimelinePageView>({ items: [], hasMore: false })
-  const [handoff, setHandoff] = useState<TaskHandoffResultView | null>(null)
-  const [draft, setDraft] = useState('')
-  const [requestId, setRequestId] = useState(newRequestId)
-  const [syncToProject, setSyncToProject] = useState(true)
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [refreshTick, setRefreshTick] = useState(0)
-
-  const load = useCallback(async () => {
-    if (typeof window === 'undefined' || !window.ade?.team) return
-    try {
-      const [page, handoffResult] = await Promise.all([
-        window.ade.tasks.timeline(task.projectId, task.id, { filter, limit: 30 }),
-        window.ade.tasks.handoff(task.projectId, task.id)
-      ])
-      setTimeline(page)
-      setHandoff(handoffResult)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [task.projectId, task.id, filter])
-
-  useEffect(() => {
-    setDraft('')
-    setRequestId(newRequestId())
-    setError(null)
-  }, [task.id])
-
-  useEffect(() => {
-    void load()
-  }, [load, task.status, task.updatedAt, task.targetArtifactId, refreshTick])
-
-  const send = async (): Promise<void> => {
-    const text = draft.trim()
-    if (!text || sending || typeof window === 'undefined' || !window.ade?.team) return
-    setSending(true)
-    setError(null)
-    try {
-      const receipt = await window.ade.team.send({
-        projectId: task.projectId,
-        clientRequestId: requestId,
-        operationKind: 'message',
-        text,
-        taskId: task.id,
-        mode: 'discuss',
-        publishToProject: syncToProject
+  const [controller] = useState(
+    () =>
+      new TaskDiscussionController(task.projectId, task.id, {
+        timeline: (projectId, taskId, options) =>
+          window.ade.tasks.timeline(projectId, taskId, options),
+        handoff: (projectId, taskId) => window.ade.tasks.handoff(projectId, taskId),
+        send: (input) => window.ade.team.send(input),
+        refreshBoardSummary: (projectId, taskIds) => {
+          void useAdeStore.getState().loadTaskBoardSummaries(projectId, taskIds)
+        },
+        isAvailable: () => typeof window !== 'undefined' && Boolean(window.ade?.team)
       })
-      if (receipt.status === 'blocked') {
-        setError(`留言未发送：${receipt.reasonCode ?? '被宿主阻止'}`)
-        return
-      }
-      setDraft('')
-      setRequestId(newRequestId())
-      setRefreshTick((tick) => tick + 1)
-      void useAdeStore.getState().loadTaskBoardSummaries(task.projectId, [task.id])
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSending(false)
-    }
-  }
+  )
+  const {
+    filter,
+    timeline,
+    handoff,
+    draft,
+    syncToProject,
+    sending,
+    loading,
+    loadingMore,
+    error
+  } = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
+
+  useEffect(() => {
+    void controller.mountOrSync(task.projectId, task.id)
+  }, [controller, task.projectId, task.id, task.status, task.updatedAt, task.targetArtifactId])
+
+  useEffect(() => () => controller.dispose(), [controller])
 
   const currentHandoff = handoff?.current ?? null
   const history = useMemo(() => handoff?.history ?? [], [handoff])
@@ -130,7 +86,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setFilter(item.id)}
+                onClick={() => void controller.setFilter(item.id)}
                 className={`px-1.5 py-0.5 rounded-md border text-[10px] cursor-pointer ${
                   filter === item.id ? 'bg-selected text-foreground border-border-hover' : 'bg-panel text-fg-subtle border-border'
                 }`}
@@ -143,10 +99,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
         <div className="rounded-lg border border-border bg-panel p-2 space-y-2">
           <textarea
             value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value)
-              setRequestId(newRequestId())
-            }}
+            onChange={(e) => controller.setDraft(e.target.value)}
             rows={2}
             maxLength={8192}
             placeholder="写下评论或问题；留言只产生讨论，不会自动返工或派工"
@@ -158,7 +111,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
               <input
                 type="checkbox"
                 checked={syncToProject}
-                onChange={(e) => setSyncToProject(e.target.checked)}
+                onChange={(e) => controller.setSyncToProject(e.target.checked)}
                 className="accent-primary cursor-pointer"
               />
               <span>同步到项目群</span>
@@ -166,7 +119,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
             <button
               type="button"
               disabled={!draft.trim() || sending}
-              onClick={() => void send()}
+              onClick={() => void controller.send()}
               className="px-2.5 py-1 rounded-lg bg-primary text-primary-fg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               {sending ? '发送中…' : '发送评论'}
@@ -177,8 +130,11 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
             留言只保存为讨论；没有投递能力时不表示 Agent 已收到或已读。
           </p>
         </div>
+        {loading && (
+          <p className="text-[10px] text-fg-muted" role="status">正在加载动态…</p>
+        )}
         {timeline.items.length === 0 ? (
-          <p className="text-[10px] text-fg-muted">暂无讨论或动态。</p>
+          !loading && <p className="text-[10px] text-fg-muted">暂无讨论或动态。</p>
         ) : (
           <div className="space-y-1.5">
             {timeline.items.map((item) => (
@@ -189,16 +145,11 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
         {timeline.hasMore && (
           <button
             type="button"
-            onClick={() => {
-              if (!timeline.nextCursor) return
-              void window.ade.tasks
-                .timeline(task.projectId, task.id, { filter, cursor: timeline.nextCursor, limit: 30 })
-                .then((page) => setTimeline((current) => ({ ...page, items: [...current.items, ...page.items] })))
-                .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
-            }}
-            className="text-[10px] text-info-fg cursor-pointer"
+            disabled={loading || loadingMore}
+            onClick={() => void controller.loadMore()}
+            className="text-[10px] text-info-fg cursor-pointer disabled:opacity-50"
           >
-            加载更早动态
+            {loadingMore ? '加载中…' : '加载更早动态'}
           </button>
         )}
       </section>

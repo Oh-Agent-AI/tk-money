@@ -228,12 +228,17 @@ function insertTeamMessageFixture(store: AdeStore, input: {
   return { id, seq, changeSeq }
 }
 
-function markCodexVerified(store: AdeStore, service: AgentSessionService, result: 'verified' | 'failed' = 'verified'): void {
-  const fp = service.sessionAdapterFingerprint('cli_codex')
+function markRuntimeVerified(
+  store: AdeStore,
+  service: AgentSessionService,
+  runtimeId: string,
+  result: 'verified' | 'failed' = 'verified'
+): void {
+  const fp = service.sessionAdapterFingerprint(runtimeId)
   expect(fp).not.toBeNull()
   replaceRuntimeAdapterObservations(
     store,
-    'cli_codex',
+    runtimeId,
     [{
       runtime: fp!.runtime,
       adapterVersion: fp!.adapterVersion,
@@ -246,6 +251,10 @@ function markCodexVerified(store: AdeStore, service: AgentSessionService, result
     }],
     { onlySource: SESSION_ADAPTER_VERIFICATION_SOURCE }
   )
+}
+
+function markCodexVerified(store: AdeStore, service: AgentSessionService, result: 'verified' | 'failed' = 'verified'): void {
+  markRuntimeVerified(store, service, 'cli_codex', result)
 }
 
 describe('D5-E E2 身份会话与工作上下文', () => {
@@ -859,6 +868,54 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     const task = makeTask(f.store, f.projectId, '临时执行任务')
     const run = f.store.createAgentRun({ taskId: task.id, runtimeId: 'cli_codex', status: 'running' })
     await s1.openForRun({ runId: run.id, memberId: m3.id, contextKey: 'task-run-ctx' })
-    expect((fleet1.drivers.at(-1)!.opts as { threadPersistence?: string }).threadPersistence).toBe('ephemeral')
+    expect((fleet1.drivers.at(-1)!.opts as { threadPersistence?: string; sessionPersistence?: string }).threadPersistence).toBe('ephemeral')
+    expect((fleet1.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('ephemeral')
+  })
+
+  it('通用 resolveSessionPersistence 统一覆盖 ACP（DSH/MiniMax Code/Antigravity）、Codex 与 ZCode，task_run 与未验证均保持 ephemeral', async () => {
+    const f = makeFixture()
+    const fleet = createFleet()
+    const cliResumeOptions: Array<{ runtimeId: string; sessionPersistence?: string }> = []
+    const service = new AgentSessionService(f.store, {
+      dataDir: f.dataDir,
+      mcpEnabled: false,
+      createSession: (options) => new FakeDriver(options, fleet),
+      createCliSession: (options) => {
+        cliResumeOptions.push({ runtimeId: options.runtimeId, sessionPersistence: options.sessionPersistence })
+        return new FakeDriver(options as unknown as SessionDriverOptions, fleet) as unknown as import('../agent-session/cli-resume-session').CliResumeSession
+      }
+    })
+    openServices.push(service)
+
+    const allSessionRuntimes = ['cli_codex', 'cli_dsh', 'cli_mcode', 'cli_agy', 'cli_zcode'] as const
+    // 未开启工作记忆时，全部 Runtime 即使已验证也是 ephemeral
+    for (const rt of allSessionRuntimes) {
+      markRuntimeVerified(f.store, service, rt, 'verified')
+      expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: rt, purpose: 'interactive' })).toBe('ephemeral')
+    }
+    // 开启工作记忆 + 已验证 → 全部 session-capable Runtime 的 interactive 线程升级为 persistent，task_run 仍为 ephemeral
+    setTeamWorkMemoryEnabled(f.store, f.projectId, true)
+    for (const rt of allSessionRuntimes) {
+      expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: rt, purpose: 'interactive' })).toBe('persistent')
+      expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: rt, purpose: 'task_run' })).toBe('ephemeral')
+    }
+    // 未接入会话驱动的 structured_cli（如 cli_claude / cli_gemini）恒为 ephemeral
+    expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: 'cli_claude', purpose: 'interactive' })).toBe('ephemeral')
+
+    // 实际透传验证：ACP（cli_agy / cli_mcode / cli_dsh）与 ZCode（cli_zcode）均收到 sessionPersistence='persistent'
+    const member = addAgentMember(f.store, f.projectId, '多Runtime成员')
+    await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_agy', memberId: member.id, contextKey: 'ctx-agy' })
+    expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
+
+    await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_mcode', memberId: member.id, contextKey: 'ctx-mcode' })
+    expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
+
+    await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_zcode', memberId: member.id, contextKey: 'ctx-zcode' })
+    expect(cliResumeOptions.at(-1)).toEqual({ runtimeId: 'cli_zcode', sessionPersistence: 'persistent' })
+
+    // 单个 Runtime 验证失效只降级该 Runtime，不影响其他已验证 Runtime
+    markRuntimeVerified(f.store, service, 'cli_agy', 'failed')
+    expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: 'cli_agy', purpose: 'interactive' })).toBe('ephemeral')
+    expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: 'cli_mcode', purpose: 'interactive' })).toBe('persistent')
   })
 })

@@ -217,8 +217,10 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const error = useTeamStore((s) => s.error)
   const sendError = useTeamStore((s) => s.sendError)
   const lastReceipt = useTeamStore((s) => s.lastReceipt)
+  const lastSentTaskId = useTeamStore((s) => s.lastSentTaskId)
   const draft = useTeamStore((s) => s.draft)
   const selectedMentionIds = useTeamStore((s) => s.selectedMentionIds)
+  const requestReply = useTeamStore((s) => s.requestReply)
   const replyToId = useTeamStore((s) => s.replyToId)
   const taskContextId = useTeamStore((s) => s.taskId)
 
@@ -235,10 +237,18 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   useEffect(() => {
     if (!projectId) return
+    const unsubscribe = window.ade?.team?.onChanged?.((hint) => {
+      if (hint.projectId === projectId) {
+        void useTeamStore.getState().syncChanges()
+      }
+    })
     const timer = setInterval(() => {
       void useTeamStore.getState().refresh()
     }, TEAM_SYNC_POLL_MS)
-    return () => clearInterval(timer)
+    return () => {
+      unsubscribe?.()
+      clearInterval(timer)
+    }
   }, [projectId])
 
   const botName =
@@ -557,6 +567,20 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                 </span>
               )
             })}
+            {selectedMentionIds.length > 0 && (
+              <label
+                data-testid="team-request-reply-toggle"
+                className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md border border-border bg-surface text-fg-subtle cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  checked={requestReply}
+                  onChange={(e) => useTeamStore.getState().setRequestReply(e.target.checked)}
+                  className="accent-info-fg cursor-pointer"
+                />
+                请求回复
+              </label>
+            )}
             <select
               value={taskContextId ?? ''}
               onChange={(e) => useTeamStore.getState().setTaskContext(e.target.value || null)}
@@ -680,16 +704,29 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                 </div>
               )}
               {!sendError && lastReceipt && (
-                <div className="flex items-center justify-between text-[11px] text-fg-muted" data-testid="team-receipt">
-                  <span>{describeTeamReceipt(lastReceipt)}</span>
-                  <button
-                    type="button"
-                    onClick={() => useTeamStore.getState().clearSendFeedback()}
-                    aria-label="关闭回执提示"
-                    className="cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted" data-testid="team-receipt">
+                  <span className="min-w-0 break-words">{describeTeamReceipt(lastReceipt)}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {lastReceipt.displaySurface === 'task' && lastSentTaskId && (
+                      <button
+                        type="button"
+                        onClick={() => openTeamTaskOnBoard(lastSentTaskId)}
+                        data-testid="team-receipt-open-task"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-info-fg hover:underline cursor-pointer"
+                      >
+                        <Kanban className="w-3 h-3" />
+                        打开该任务卡
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => useTeamStore.getState().clearSendFeedback()}
+                      aria-label="关闭回执提示"
+                      className="cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

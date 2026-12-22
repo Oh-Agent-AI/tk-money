@@ -105,7 +105,13 @@ import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-view
 import { getPlanPatchHistory } from './db/plan-change-history'
 import { respondToTeamPlanningText } from './db/team-decisions'
 import { inspectTeamTextForExecution } from './bot/messages'
-import { deactivateTeamMember, inviteTeamMember } from './db/team-member-lifecycle'
+import {
+  deactivateTeamMember,
+  evaluateTeamMemberBudgetAvailability,
+  evaluateTeamMemberRuntimeAvailability,
+  inviteTeamMember
+} from './db/team-member-lifecycle'
+import { listWorkerScopes } from './db/worker-collaboration'
 import { getTaskTimeline } from './db/task-timeline'
 import { getTaskHandoff } from './db/task-handoffs'
 import {
@@ -114,6 +120,7 @@ import {
   listProjectMessages,
   listTaskMessages,
   listTeamChanges,
+  listTeamIncrementalMessages,
   listTeamMembers,
   publishTeamMessageReference,
   routeTeamSend
@@ -312,6 +319,13 @@ export function createUtilityRuntime(options?: {
     dataDir,
     authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
   }
+  const autoPumpTeamDeliveries = process.env.ADE_DISABLE_AUTO_TEAM_DELIVERY !== '1'
+  let teamDeliveryEngineRef: TeamDeliveryEngine | null = null
+  function triggerAutoTeamPump(projectId: string): void {
+    if (!autoPumpTeamDeliveries || !teamDeliveryEngineRef) return
+    void teamDeliveryEngineRef.pump(projectId).catch(() => undefined)
+  }
+
   const bot = createBotRuntime({
     store,
     guardrails,
@@ -319,6 +333,9 @@ export function createUtilityRuntime(options?: {
     sessions: agentSessions,
     agentSessions,
     workflowHostDeps,
+    onProjectResumed: (projectId) => {
+      triggerAutoTeamPump(projectId)
+    },
     getSkills: () => {
       skills = safeLoadSkills(skillsDir)
       return skills
@@ -327,10 +344,53 @@ export function createUtilityRuntime(options?: {
   // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
   agentSessions.setBotToolHandlers(bot.toolHandlers)
 
-  // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send；默认只排队由宿主显式 pump）
+  // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send，装配 Runtime/预算/Scope 门禁）
   const teamDeliveryEngine = new TeamDeliveryEngine(store, {
-    driver: createSessionTeamDeliveryDriver(agentSessions)
+    driver: createSessionTeamDeliveryDriver(agentSessions),
+    runtimeCheck: ({ projectId, runtimeId }) => {
+      if (!runtimeId) {
+        return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: '成员尚未配置可用 Runtime', retryable: true }
+      }
+      const avail = evaluateTeamMemberRuntimeAvailability(runtimeId, projectId)
+      return avail.available
+        ? { ok: true }
+        : { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', ...(avail.reason ? { reason: avail.reason } : {}), retryable: true }
+    },
+    budgetCheck: ({ projectId, memberId }) => {
+      const memberRow = store.db
+        .prepare('SELECT role, runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
+        .get(memberId, projectId) as { role?: string; runtime_binding_ref?: string | null } | undefined
+      const role = memberRow?.role || 'coordinator'
+      let runtimeId = memberRow?.runtime_binding_ref || ''
+      if (!runtimeId) {
+        try {
+          runtimeId = store.getRuntimeBinding(role as AgentRole, projectId).runtimeId
+        } catch {
+          runtimeId = 'builtin_mock'
+        }
+      }
+      const budget = evaluateTeamMemberBudgetAvailability(store, projectId, runtimeId, 0)
+      if (budget.status === 'ok') return { ok: true }
+      return {
+        ok: false,
+        reasonCode: budget.reasonCode ?? 'BUDGET_DENIED',
+        ...(budget.reason ? { reason: budget.reason } : {}),
+        retryable: false
+      }
+    },
+    scopeCheck: ({ projectId, memberId, taskId, runId }) => {
+      if (!taskId && !runId) return { ok: true }
+      const activeScopes = listWorkerScopes(store, { projectId, status: 'active' }).filter(
+        (s) => s.workerId === memberId
+      )
+      if (activeScopes.length === 0) return { ok: true }
+      const matches = activeScopes.some(
+        (s) => (taskId ? s.taskId === taskId : true) && (runId && s.runId ? s.runId === runId : true)
+      )
+      return matches ? { ok: true } : { ok: false, reasonCode: 'SCOPE_DENIED' }
+    }
   })
+  teamDeliveryEngineRef = teamDeliveryEngine
   const unsubscribeTeamHints = options?.onTeamChanged
     ? subscribeTeamChangedHints(options.onTeamChanged)
     : null
@@ -360,9 +420,10 @@ export function createUtilityRuntime(options?: {
     return outcome
   }
 
-  // 启动时先恢复上一次运行留下的 Manager 事件租约：处理中退出的回合不会再有人提交（INT-15）。
+  // 启动时先恢复上一次运行留下的 Manager 事件租约与团队投递未决行：处理中退出的回合不会再有人提交（INT-15 / T16）。
   // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。
   bot.recoverManagerEvents()
+  void teamDeliveryEngine.recover().catch(() => undefined)
 
   // 定时唤醒（调整文档 §4.1 的缺口）：每 10 分钟做一次周报 / 周期结束检查，
   // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
@@ -956,25 +1017,28 @@ export function createUtilityRuntime(options?: {
         const rec = asRecord(params)
         const projectId = String(rec.projectId ?? '').trim()
         const taskId = typeof rec.taskId === 'string' && rec.taskId.trim() ? rec.taskId.trim() : null
-        const options = {
-          cursor: typeof rec.cursor === 'string' ? rec.cursor : null,
-          limit: typeof rec.limit === 'number' ? rec.limit : undefined
-        }
-        if (taskId) return listTaskMessages(store, projectId, taskId, options)
-        const page = listProjectMessages(store, projectId, options)
+        const cursor = typeof rec.cursor === 'string' ? rec.cursor : null
+        const beforeSeq = typeof rec.beforeSeq === 'number' ? rec.beforeSeq : null
+        const latest = rec.latest === true
+        const limit = typeof rec.limit === 'number' ? rec.limit : undefined
+        if (taskId) return listTaskMessages(store, projectId, taskId, { cursor, limit })
+        const page = listProjectMessages(store, projectId, { cursor, beforeSeq, latest, limit })
         const welcome = getTeamWelcome(store, projectId)
-        const firstPage = !options.cursor || Number(options.cursor) <= 0
+        const isBackward = latest || beforeSeq !== null || (cursor !== null && cursor.startsWith('before:'))
+        const includeWelcome = isBackward
+          ? !page.hasMore
+          : !cursor || Number(cursor) <= 0
         return {
           ...page,
-          ...(firstPage ? { items: [welcome, ...page.items] } : {}),
+          ...(includeWelcome ? { items: [welcome, ...page.items] } : {}),
           welcome
         }
       }
 
-      case IPC_CHANNELS.TEAM_SEND:
+      case IPC_CHANNELS.TEAM_SEND: {
         // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
         // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
-        return await routeTeamSend(store, bot, params, {
+        const receipt = await routeTeamSend(store, bot, params, {
           beforeBotSend: (messageId, send) => {
             const inspection = inspectTeamTextForExecution(send.text)
             if (inspection.kind === 'suggestion_or_discussion') return null
@@ -986,6 +1050,12 @@ export function createUtilityRuntime(options?: {
             }
           }
         })
+        if (receipt.status === 'queued' && receipt.deliveryIds.length > 0) {
+          const projectId = String(asRecord(params).projectId ?? '').trim()
+          if (projectId) triggerAutoTeamPump(projectId)
+        }
+        return receipt
+      }
 
       case IPC_CHANNELS.TEAM_CHANGES: {
         const rec = asRecord(params)
@@ -995,6 +1065,15 @@ export function createUtilityRuntime(options?: {
           typeof rec.afterChangeSeq === 'number' ? rec.afterChangeSeq : 0,
           typeof rec.limit === 'number' ? rec.limit : 100
         )
+      }
+
+      case IPC_CHANNELS.TEAM_INCREMENTAL: {
+        const rec = asRecord(params)
+        return listTeamIncrementalMessages(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          afterChangeSeq: typeof rec.afterChangeSeq === 'number' ? rec.afterChangeSeq : 0,
+          limit: typeof rec.limit === 'number' ? rec.limit : 100
+        })
       }
 
       case IPC_CHANNELS.TEAM_PUBLISH_REFERENCE: {

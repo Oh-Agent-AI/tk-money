@@ -364,4 +364,32 @@ describe('ProjectTeamChatPanel 界面与计划卡', () => {
     expect(html).toContain('data-testid="project-board-tab-board"')
     expect(html).toContain('data-testid="project-team-chat"')
   })
+
+  it('#2 / #9：选中 @成员后显示请求回复开关，仅任务内回执展示打开任务卡入口', () => {
+    const agent = member({ id: 'm-agent-1', kind: 'agent', displayName: '研究员小李', role: '调研' })
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member(), agent],
+      selectedMentionIds: [agent.id],
+      requestReply: true,
+      lastReceipt: {
+        messageId: 'tm-task-only',
+        seq: 12,
+        status: 'stored' as const,
+        displaySurface: 'task' as const,
+        deliveryIds: []
+      },
+      lastSentTaskId: 'task-secret-9'
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('data-testid="team-request-reply-toggle"')
+    expect(html).toContain('请求回复')
+    expect(html).toContain('data-testid="team-receipt-open-task"')
+    expect(html).toContain('打开该任务卡')
+    expect(html).toContain('关联任务讨论区')
+  })
 })

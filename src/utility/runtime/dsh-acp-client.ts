@@ -30,7 +30,7 @@ import type {
   DshPermissionOption,
   DshPermissionRequest
 } from '../agent-session/driver-events'
-import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState } from '../agent-session/session-handle'
+import type { AgentPromptOptions, AgentPromptResult, HostMcpAttachState, SessionPersistenceMode } from '../agent-session/session-handle'
 import {
   attachLocalProcessStopEvidence,
   createStopTimeoutError,
@@ -276,8 +276,10 @@ export interface DshAcpSessionOptions {
    */
   fallbackModel?: string | null
   effort?: string | null
-  /** 已落库的 DSH sessionId；有则先 session/resume，失败再新开 */
+  /** 已落库的原生 sessionId；有则先 session/resume，失败再新开 */
   resumeSessionId?: string | null
+  /** 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
   logPath: string
   /**
    * 调用方构造的 ACP MCP 服务器声明；不传等价于 []。
@@ -1017,6 +1019,9 @@ export class DshAcpSession {
         throw new Error('DSH ACP session/new did not return a sessionId')
       }
       this.sessionIdValue = sessionId
+      this.log(
+        `[${new Date().toISOString()}] [session] runtime=${this.runtimeId} id=${sessionId} resumed=${resumed} persistence=${this.opts.sessionPersistence ?? 'ephemeral'}\n`
+      )
 
       const configOptions = Array.isArray(session?.configOptions)
         ? (session.configOptions as AcpConfigOption[])

@@ -268,8 +268,57 @@ export function resolveMcpTeamPrincipal(
   const binding = getAgentSessionMemberBinding(store, sessionId)
   const ctxBySession = findTeamContextBySession(store, sessionId)
   let memberId = binding?.memberId ?? ctxBySession?.memberId ?? null
+  let derivedContextKey = binding?.contextKey ?? ctxBySession?.contextKey ?? null
   if (!memberId && state.session.surface === 'bot') {
     memberId = ensureDefaultTeam(store, projectId).manager.id
+  }
+  if (!memberId && state.session.purpose === 'task_run') {
+    const activeRunId = state.activeTurn?.runId ?? null
+    const run = activeRunId ? store.getAgentRun(activeRunId) : null
+    if (run && run.projectId === projectId) {
+      const ctxByRun = store.db
+        .prepare(`
+          SELECT tc.member_id, tc.context_key
+            FROM team_contexts tc
+            JOIN team_members tm ON tm.id = tc.member_id
+           WHERE tc.project_id = ? AND tc.run_id = ? AND tm.project_id = ? AND tm.status = 'active' AND tm.kind = 'agent'
+        `)
+        .all(projectId, run.id, projectId) as Array<{ member_id?: string; context_key?: string }>
+      const distinctRunMembers = new Set(ctxByRun.map((r) => String(r.member_id ?? '')).filter(Boolean))
+      if (distinctRunMembers.size === 1) {
+        memberId = [...distinctRunMembers][0]!
+        derivedContextKey = ctxByRun[0]?.context_key ? String(ctxByRun[0].context_key) : null
+      } else {
+        const ctxByTask = store.db
+          .prepare(`
+            SELECT tc.member_id, tc.context_key
+              FROM team_contexts tc
+              JOIN team_members tm ON tm.id = tc.member_id
+             WHERE tc.project_id = ? AND tc.task_id = ? AND tm.project_id = ? AND tm.status = 'active' AND tm.kind = 'agent'
+          `)
+          .all(projectId, run.taskId, projectId) as Array<{ member_id?: string; context_key?: string }>
+        const distinctTaskMembers = new Set(ctxByTask.map((r) => String(r.member_id ?? '')).filter(Boolean))
+        if (distinctTaskMembers.size === 1) {
+          memberId = [...distinctTaskMembers][0]!
+          derivedContextKey = ctxByTask[0]?.context_key ? String(ctxByTask[0].context_key) : null
+        } else {
+          const task = store.getTask(run.taskId)
+          const assignee = task?.assignee?.trim() ?? ''
+          if (assignee) {
+            const matched = store.db
+              .prepare(`
+                SELECT id FROM team_members
+                 WHERE project_id = ? AND status = 'active' AND kind = 'agent'
+                   AND (id = ? OR display_name = ?)
+              `)
+              .all(projectId, assignee, assignee) as Array<{ id?: string }>
+            if (matched.length === 1 && matched[0]?.id) {
+              memberId = String(matched[0].id)
+            }
+          }
+        }
+      }
+    }
   }
   if (!memberId) {
     return { ok: false, code: 'TEAM_MEMBER_UNBOUND', reason: '当前会话未绑定项目团队成员身份' }
@@ -287,7 +336,7 @@ export function resolveMcpTeamPrincipal(
     ok: true,
     projectId,
     memberId,
-    contextKey: normalizeTeamContextKey(binding?.contextKey ?? ctxBySession?.contextKey ?? TEAM_DEFAULT_CONTEXT_KEY),
+    contextKey: normalizeTeamContextKey(derivedContextKey ?? TEAM_DEFAULT_CONTEXT_KEY),
     memberKind: String(row.kind ?? 'agent')
   }
 }
@@ -577,21 +626,48 @@ export async function executeTeamMcpTool(input: {
         return jsonResult({ error: 'authorization_denied', code: scope.code, reason: scope.reason }, true)
       }
       const limit = (v.limit as number | undefined) ?? 10
+      const isPrivileged = principal.memberKind === 'manager' || principal.memberKind === 'user'
       const allowedTasks = new Set(
         [...getMemberAuthorizedTaskIds(store, principal.projectId, principal.memberId)]
           .filter((id) => memberCanAccessTask(store, principal.projectId, principal.memberId, id))
       )
+      if (!isPrivileged && taskId && !allowedTasks.has(taskId)) {
+        auditDenial(
+          store,
+          sessionId,
+          projectId,
+          definition.action,
+          'TEAM_TASK_FORBIDDEN',
+          '目标任务不在当前成员授权范围内',
+          requestId
+        )
+        return jsonResult({ error: 'authorization_denied', code: 'TEAM_TASK_FORBIDDEN', reason: '目标任务不在当前成员授权范围内' }, true)
+      }
       let runs: ReturnType<AdeStore['listAgentRuns']> = []
       if (runId) {
         const targetRun = store.getAgentRun(runId)!
+        if (!isPrivileged && !allowedTasks.has(targetRun.taskId)) {
+          auditDenial(
+            store,
+            sessionId,
+            projectId,
+            definition.action,
+            'TEAM_RUN_FORBIDDEN',
+            '目标运行所属任务不在当前成员授权范围内',
+            requestId
+          )
+          return jsonResult({ error: 'authorization_denied', code: 'TEAM_RUN_FORBIDDEN', reason: '目标运行所属任务不在当前成员授权范围内' }, true)
+        }
         runs = [targetRun]
       } else if (taskId) {
-        runs = allowedTasks.has(taskId) ? store.listAgentRuns(taskId) : []
+        runs = store.listAgentRuns(taskId)
+      } else if (isPrivileged) {
+        for (const task of store.listTasks(principal.projectId)) runs.push(...store.listAgentRuns(task.id))
       } else {
         for (const tid of allowedTasks) runs.push(...store.listAgentRuns(tid))
       }
       runs = runs
-        .filter((r) => r.projectId === principal.projectId && (allowedTasks.has(r.taskId) || r.id === runId))
+        .filter((r) => r.projectId === principal.projectId && (isPrivileged || allowedTasks.has(r.taskId)))
         .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id))
         .slice(0, limit)
 

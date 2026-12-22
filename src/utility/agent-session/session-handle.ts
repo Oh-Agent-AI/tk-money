@@ -54,6 +54,14 @@ export interface AgentSessionCapabilities {
  */
 export type HostMcpAttachState = 'pending' | 'ready' | 'failed'
 
+/**
+ * 宿主统一的原生会话持久化策略（与具体 Agent 协议解耦）：
+ * - `ephemeral`：临时/隔离模式（默认，适用于未开启工作记忆、未验证适配器、task_run、探测）；
+ * - `persistent`：允许长期持久化原生线程（需项目开启工作记忆、交互线程且适配器指纹验证通过）。
+ * 各协议驱动自行映射到其原生参数（如 Codex `thread/start` 的 `ephemeral` 字段，ACP/CLI 的持久化与续接记录）。
+ */
+export type SessionPersistenceMode = 'ephemeral' | 'persistent'
+
 export interface AgentSessionHandle {
   /** 常驻型在此 spawn+握手；resume 型只确认初始会话 id（可能为空串） */
   start(): Promise<{ sessionId: string; modelUsed?: string | null }>
