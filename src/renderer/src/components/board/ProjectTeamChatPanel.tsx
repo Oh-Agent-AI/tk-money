@@ -1,3 +1,4 @@
+import { ProjectGroupInfo } from './ProjectGroupInfo'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AtSign,
@@ -7,10 +8,8 @@ import {
   Gauge,
   Kanban,
   Loader2,
-  MessageSquare,
   Send,
   Settings2,
-  Users,
   X
 } from 'lucide-react'
 import type { BotMessage, Task } from '@shared/contracts'
@@ -320,44 +319,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     <div className="flex-1 min-h-0 flex flex-col bg-background text-foreground" data-testid="project-team-chat">
       <header className="px-4 py-2.5 border-b border-border bg-panel/70 space-y-2 shrink-0" data-testid="team-chat-header">
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-2 min-w-0">
-            <MessageSquare className="w-4 h-4 text-info-fg shrink-0" />
-            <span className="text-sm font-semibold text-foreground truncate">
-              {project?.name ?? '项目'} · 工作群
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[11px] text-fg-subtle flex-wrap min-w-0">
-            <Users className="w-3.5 h-3.5 text-fg-muted shrink-0" />
-            <span className="shrink-0">成员 {activeMembers.length}</span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {members.slice(0, 6).map((m) => {
-                const tag =
-                  m.kind === 'user'
-                    ? '用户'
-                    : m.kind === 'manager'
-                      ? hasAgent
-                        ? '管家'
-                        : '管家·待配置'
-                      : m.status === 'active'
-                        ? m.role || '成员'
-                        : '已停用'
-                return (
-                  <span
-                    key={m.id}
-                    title={`${m.displayName} · ${tag}（状态来自成员与绑定记录）`}
-                    className={`px-1.5 py-0.5 rounded-md border text-[10px] ${
-                      m.status !== 'active'
-                        ? 'border-border text-fg-muted bg-surface opacity-60'
-                        : 'border-border bg-surface text-fg-subtle'
-                    }`}
-                  >
-                    {m.displayName}（{tag}）
-                  </span>
-                )
-              })}
-            </div>
-          </div>
+          <ProjectGroupInfo key={projectId} projectId={projectId} name={project?.name ?? '项目'} count={activeMembers.length} />
 
           <div className="ml-auto flex items-center gap-1.5 flex-wrap">
             <button
@@ -549,17 +511,17 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             </button>
             {selectedMentionIds.map((id) => {
               const m = members.find((member) => member.id === id)
-              if (!m) return null
+              const label = m ? m.displayName + (m.shortId ? " #" + m.shortId : "") : "已失效成员"
               return (
                 <span
                   key={id}
                   className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30"
                 >
-                  {m.displayName}
+                  {label}
                   <button
                     type="button"
                     onClick={() => useTeamStore.getState().toggleMention(id)}
-                    aria-label={`移除提及 ${m.displayName}`}
+                    aria-label={`移除提及 ${label}`}
                     className="cursor-pointer"
                   >
                     <X className="w-2.5 h-2.5" />
@@ -598,7 +560,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             {mentionMenuOpen && (
               <div
                 data-testid="team-mention-menu"
-                className="absolute left-0 bottom-7 z-20 w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
+                className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
               >
                 <div className="flex items-center justify-between text-[11px] text-fg-muted px-1">
                   <span>仅点选成员才产生定向提及（最多 {TEAM_MAX_MENTIONS} 人）</span>
@@ -628,6 +590,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                         <span className="truncate">
                           {m.displayName}（{m.kind === 'manager' ? '管家' : m.role || '成员'}）
                         </span>
+                        {m.shortId && <span className="shrink-0 text-fg-muted">#{m.shortId}</span>}
                         {selected && <span className="text-[10px]">已选</span>}
                       </button>
                     )

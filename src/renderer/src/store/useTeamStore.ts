@@ -570,16 +570,16 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
 
     toggleMention: (memberId) => {
       const member = get().members.find((m) => m.id === memberId)
-      if (!member || member.status !== 'active') return
       const current = get().selectedMentionIds
       const removing = current.includes(memberId)
+      if (!removing && member?.status !== 'active') return
       const next = removing
         ? current.filter((id) => id !== memberId)
         : resolveExplicitMentionIds([...current, memberId], get().members)
       const nextRequestReply =
         next.length === 0
           ? false
-          : !removing && member.kind === 'agent'
+          : !removing && member?.kind === 'agent'
             ? true
             : get().requestReply
       set({ selectedMentionIds: next, requestReply: nextRequestReply })
@@ -602,6 +602,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         get().selectedMentionIds,
         get().members
       )
+      if (normalizedMentionIds.length !== get().selectedMentionIds.length) {
+        set({ sendError: '所选成员已不可用，请移除后重新选择' })
+        return null
+      }
       const draftSnapshot = get().draft
       const sentTaskId = get().taskId
       const requestReply = get().requestReply

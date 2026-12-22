@@ -227,6 +227,8 @@ export const IPC_CHANNELS = {
   TEAM_DELIVERIES_RECOVER: 'ade:team:recoverDeliveries',
   TEAM_DELIVERY_RECONCILE: 'ade:team:reconcileDelivery',
   TEAM_MEMBER_PENDING: 'ade:team:managerPending',
+  GROUP_READ: 'ade:team:groupRead',
+  GROUP_EDIT: 'ade:team:groupEdit',
   TEAM_MEMBER_INVITE: 'ade:team:memberInvite',
   TEAM_MEMBER_DEACTIVATE: 'ade:team:memberDeactivate',
   TEAM_CHANGED: 'ade:team:changed',
@@ -548,6 +550,8 @@ export interface AdeRendererApi {
       lastError?: string
     }): Promise<TeamDeliveryView>
     managerPending(projectId: string): Promise<TeamMessageView[]>
+    group(input: { projectId: string }): Promise<import('./team-contracts').ProjectGroup>
+    editGroup(input: import('./team-contracts').GroupEdit): Promise<import('./team-contracts').ProjectGroup>
     inviteMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
     deactivateMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
     onChanged(listener: (hint: TeamChangedHint) => void): () => void

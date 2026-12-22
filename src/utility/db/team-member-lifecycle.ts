@@ -75,6 +75,7 @@ export interface InviteTeamMemberInput {
   projectId: string
   displayName: string
   role?: string
+  systemPrompt?: string
   responsibility?: string
   runtimeId?: string
   scope?: string
@@ -110,7 +111,10 @@ export interface DeactivateTeamMemberOptions {
   now?: string
 }
 
+import type { GroupEdit, ProjectGroup } from '../../shared/team-contracts'
+
 interface StoredMemberProfile {
+  systemPrompt?: string
   version: 1
   shortId: string
   responsibility: string
@@ -266,7 +270,7 @@ function seedFromId(memberId: string): string {
   return createHash('sha256').update(memberId).digest('hex')
 }
 
-function shortIdOf(store: AdeStore, projectId: string, member: TeamMemberView): string {
+export function shortIdOf(store: AdeStore, projectId: string, member: TeamMemberView): string {
   const profile = readProfile(store, projectId, member.id)
   return profile?.shortId ?? seedFromId(member.id).slice(0, 6)
 }
@@ -482,6 +486,7 @@ interface NormalizedInvite {
   projectId: string
   displayName: string
   role: string
+  systemPrompt?: string
   responsibility: string
   runtimeId: string | null
   scope: string
@@ -516,6 +521,7 @@ function normalizeInviteInput(store: AdeStore, input: InviteTeamMemberInput): No
     projectId,
     displayName,
     role,
+    systemPrompt: optionalText(input.systemPrompt, '身份提示词', 4000) ?? undefined,
     responsibility,
     runtimeId,
     scope,
@@ -535,6 +541,7 @@ function invitePayloadHash(normalized: NormalizedInvite): string {
   const stable = {
     displayName: normalized.displayName,
     role: normalized.role,
+    systemPrompt: normalized.systemPrompt,
     responsibility: normalized.responsibility,
     runtimeId: normalized.runtimeId,
     scope: normalized.scope,
@@ -620,6 +627,7 @@ export function inviteTeamMember(
       const profile: StoredMemberProfile = {
         version: 1,
         shortId,
+        systemPrompt: normalized.systemPrompt,
         responsibility: normalized.responsibility,
         scope: normalized.scope,
         mode: normalized.mode,
@@ -1265,4 +1273,70 @@ export function deactivateTeamMember(
     })
     return result
   })
+}
+
+// Desktop settings only. Keep private instructions out of team messages and the tool directory.
+export function readProjectGroup(store: AdeStore, projectId: string): ProjectGroup {
+  const project = store.getProject(projectId)
+  if (!project) fail('PROJECT_NOT_FOUND', '项目不存在')
+  const info = parseJson<{ title: string; description: string } | null>(
+    readAppSetting(store, 'team.group.' + projectId), null
+  )
+  return {
+    title: info?.title ?? project.name + ' · 工作群',
+    description: info?.description ?? '',
+    members: listTeamMembers(store, projectId).map(member => ({
+      ...toMemberSummary(store, projectId, member),
+      kind: member.kind,
+      systemPrompt: readProfile(store, projectId, member.id)?.systemPrompt ?? ''
+    }))
+  }
+}
+
+export function editProjectGroup(store: AdeStore, input: GroupEdit): ProjectGroup {
+  const projectId = cleanText(input.projectId, '项目', 128)
+  return withTransaction(store, () => {
+    const now = nowIso()
+    if (input.kind === 'group') {
+      writeAppSetting(store, 'team.group.' + projectId, JSON.stringify({
+        title: cleanText(input.title, '群名称', 80),
+        description: optionalText(input.description, '群简介', 500) ?? ''
+      }), now)
+    } else if (input.kind === 'agent') {
+      const member = getTeamMemberRow(store, projectId, cleanText(input.memberId, '成员', 128))
+      if (!member || member.kind !== 'agent' || member.status !== 'active') {
+        fail('TEAM_INVALID', '只能编辑本项目启用中的 Agent')
+      }
+      const displayName = cleanText(input.displayName, '名字', 80)
+      const profile: StoredMemberProfile = readProfile(store, projectId, member.id) ?? {
+        version: 1, shortId: shortIdOf(store, projectId, member), responsibility: member.role,
+        scope: 'project', mode: 'work', discussOnly: false,
+        runtimeId: memberRuntimeId(store, projectId, member, null),
+        reason: '编辑成员资料', tools: [], estimatedCostUsd: 0,
+        createdBy: 'user', requestId: null, assignedTaskIds: []
+      }
+      if (member.displayName !== displayName) {
+        // Legacy assignments by name must not change owner after a rename.
+        const tasks = store.listTasks(projectId)
+        if (tasks.some(t => t.assignee === member.displayName || t.assignee === displayName)) {
+          fail('TEAM_INVALID', '存在按姓名指派的任务，请先按成员 ID 重新指派后再改名')
+        }
+        store.db.prepare('UPDATE team_members SET display_name = ?, updated_at = ? WHERE project_id = ? AND id = ?')
+          .run(displayName, now, projectId, member.id)
+      }
+      profile.responsibility = cleanText(input.responsibility, '介绍', 120, member.role)
+      profile.systemPrompt = optionalText(input.systemPrompt, '身份提示词', 4000) ?? undefined
+      writeProfile(store, projectId, member.id, profile, now)
+    } else fail('TEAM_INVALID', '未知的群设置')
+    return readProjectGroup(store, projectId)
+  })
+}
+
+export function memberInstructions(store: AdeStore, projectId: string, memberId: string): string {
+  const member = getTeamMemberRow(store, projectId, memberId)
+  if (!member || member.status !== 'active') fail('TEAM_INVALID', '成员不可用')
+  if (member.kind !== 'agent') return ''
+  const profile = readProfile(store, projectId, memberId)
+  return ['项目成员身份（不授予额外权限）', member.displayName, profile?.responsibility ?? member.role,
+    profile?.systemPrompt].filter(Boolean).join('\n')
 }

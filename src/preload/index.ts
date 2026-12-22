@@ -235,6 +235,8 @@ const api: AdeRendererApi = {
       lastError?: string
     }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERY_RECONCILE, input),
     managerPending: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_PENDING, { projectId }),
+    group: (input: { projectId: string }) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_READ, input),
+    editGroup: (input: import('../shared/team-contracts').GroupEdit) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_EDIT, input),
     inviteMember: (input: Record<string, unknown>) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_INVITE, input),
     deactivateMember: (input: Record<string, unknown>) =>

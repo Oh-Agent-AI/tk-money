@@ -53,6 +53,7 @@ export interface TeamReceipt {
 }
 
 export interface TeamMemberView {
+  shortId?: string
   id: string
   projectId: string
   kind: 'user' | 'manager' | 'agent'
@@ -358,3 +359,16 @@ export interface TeamQualityEvidenceView {
   reviewers: TeamQualityReviewerVerification[]
   unverifiedCheckIds: string[]
 }
+
+export type GroupMember = import('./manager-contracts').TeamMemberSummary & {
+  kind: TeamMemberView['kind']
+  systemPrompt: string
+}
+export interface ProjectGroup {
+  title: string
+  description: string
+  members: GroupMember[]
+}
+export type GroupEdit =
+  | { kind: 'group'; projectId: string; title: string; description: string }
+  | { kind: 'agent'; projectId: string; memberId: string; displayName: string; responsibility: string; systemPrompt: string }

@@ -121,6 +121,7 @@ export interface UiShellState {
   /** 顶栏面包屑下拉菜单是否展开：右栏浏览器铺满主区时，菜单会被原生视图盖住，需借它屏蔽原生视图 */
   shellMenuOpen: boolean
   assetLibraryProjectFilter: string
+  memberChat: { projectId: string; memberId: string; displayName: string; role: string; runtimeId: string } | null
   projectBoardTab: ProjectBoardTab
   boardStages: boolean
   boardCollaboration: boolean
@@ -186,6 +187,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     agentMenuOpen: false,
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
+    memberChat: null,
     projectBoardTab: 'team',
     boardStages: initialPrefs.boardStages,
     boardCollaboration: initialPrefs.boardCollaboration,
@@ -205,6 +207,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     setMainView: (view) =>
       set({
         mainView: view,
+        memberChat: null,
         needsYouOpen: false,
         // Exit full-view side pane if user explicitly switches main canvas view
         rightPanelExpanded: false

@@ -1,3 +1,5 @@
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { AGENT_ROLES } from '@shared/contracts'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Bot,
@@ -315,7 +317,15 @@ export function AgentSessionPanel() {
   /** 正在等待 cancelTurn IPC 回复的会话 id */
   const [cancellingId, setCancellingId] = useState<string | null>(null)
   /** 每条在途回合的最新阶段：按会话记，切到别的会话再看回来还在 */
-  const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(readPreferredRuntime)
+  const [member, setMember] = useState(() => useUiShellStore.getState().memberChat)
+  const direct = member?.projectId === selectedProjectId ? member : null
+  useEffect(() => {
+    useUiShellStore.setState({ memberChat: null })
+    setMember(current => current?.projectId === selectedProjectId ? current : null)
+  }, [selectedProjectId])
+  const [runtimeId, setRuntimeId] = useState<RuntimeProviderId>(() =>
+    AGENT_SESSION_RUNTIME_OPTIONS.find(option => option.id === direct?.runtimeId)?.id ?? readPreferredRuntime()
+  )
   const [model, setModel] = useState('')
   const turnStartedAtRef = useRef<Record<string, number>>({})
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -422,6 +432,7 @@ export function AgentSessionPanel() {
   /** 点列表里的一条：立刻显示历史；进程不在这时就等用户发消息再续接，读历史不花启动时间 */
   const openSession = useCallback(
     async (summary: AgentSessionSummary) => {
+      setMember(null)
       setSelectedId(summary.id)
       setSession(summary)
       liveRef.current = { id: summary.id, session: summary }
@@ -451,6 +462,7 @@ export function AgentSessionPanel() {
   )
 
   const handleNew = () => {
+    setMember(null)
     setSelectedId(null)
     setSession(null)
     liveRef.current = { id: null, session: null }
@@ -497,7 +509,8 @@ export function AgentSessionPanel() {
         // 新会话：发出第一条消息才创建；同引擎已在线的旧会话先结束，它仍留在列表里可以续接
         target = await window.ade.agentSession.open({
           projectId: selectedProjectId,
-          agentRole: 'coordinator',
+          agentRole: AGENT_ROLES.find(role => role === direct?.role) ?? 'coordinator',
+          ...(direct ? { memberId: direct.memberId, contextKey: 'direct' } : {}),
           runtimeId,
           surface: 'panel',
           fresh: true,
@@ -807,6 +820,9 @@ export function AgentSessionPanel() {
 
       {/* 会话内容：与管家对话同一种文档流，底部是同一个悬浮输入舱 */}
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
+        {direct && <div className="px-4 py-2 text-sm bg-panel border-b border-border">
+          与 {direct.displayName} 单独会话 · {direct.role} · 消息不会发到项目群
+        </div>}
         {session && (
           <header className="px-6 pt-3 pb-1 shrink-0 flex items-start justify-between gap-3">
             <div className="min-w-0">

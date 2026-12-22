@@ -106,6 +106,7 @@ import { getPlanPatchHistory } from './db/plan-change-history'
 import { respondToTeamPlanningText } from './db/team-decisions'
 import { inspectTeamTextForExecution } from './bot/messages'
 import {
+  readProjectGroup, editProjectGroup, shortIdOf,
   deactivateTeamMember,
   evaluateTeamMemberBudgetAvailability,
   evaluateTeamMemberRuntimeAvailability,
@@ -1010,7 +1011,8 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.TEAM_MEMBERS: {
         const rec = asRecord(params)
-        return listTeamMembers(store, String(rec.projectId ?? '').trim())
+        const projectId = String(rec.projectId ?? '').trim()
+        return listTeamMembers(store, projectId).map(m => ({ ...m, shortId: shortIdOf(store, projectId, m) }))
       }
 
       case IPC_CHANNELS.TEAM_LIST: {
@@ -1145,12 +1147,18 @@ export function createUtilityRuntime(options?: {
 
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
       // 交付表组装；本进程在推进时附带协调器实时细节。不是工作流任务 / 没有运行返回 null。
+      case IPC_CHANNELS.GROUP_READ:
+        return readProjectGroup(store, String(asRecord(params).projectId ?? ''))
+      case IPC_CHANNELS.GROUP_EDIT:
+        return editProjectGroup(store, unwrapSingle<import('../shared/team-contracts').GroupEdit>(params))
+
       case IPC_CHANNELS.TEAM_MEMBER_INVITE: {
         const rec = asRecord(params)
         return inviteTeamMember(store, {
           projectId: String(rec.projectId ?? '').trim(),
           displayName: String(rec.displayName ?? '').trim(),
           ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
+          ...(typeof rec.systemPrompt === 'string' ? { systemPrompt: rec.systemPrompt } : {}),
           ...(typeof rec.responsibility === 'string' ? { responsibility: rec.responsibility } : {}),
           ...(typeof rec.runtimeId === 'string' ? { runtimeId: rec.runtimeId } : {}),
           ...(typeof rec.scope === 'string' ? { scope: rec.scope } : {}),

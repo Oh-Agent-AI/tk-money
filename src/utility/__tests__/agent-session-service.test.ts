@@ -1,3 +1,4 @@
+import { inviteTeamMember, editProjectGroup, deactivateTeamMember, listTeamMemberDirectory, readProjectGroup } from '../db/team-member-lifecycle'
 import {
   existsSync,
   mkdirSync,
@@ -879,4 +880,37 @@ describe('deriveAgentSessionTitle', () => {
     expect(title).toBe(`${'一'.repeat(40)}…`)
     expect(Array.from(title)).toHaveLength(41)
   })
+})
+
+it('project group edits stay scoped; bound interactive sessions read live instructions and reject inactive members', async () => {
+  const fx = setup({ nativeSessionId: 'native-group' })
+  const { projectId, store, service } = fx
+  const originalName = store.getProject(projectId)!.name
+  const invite = { projectId, displayName: '小研', role: 'research', runtimeId: 'cli_codex', separateIdentity: true }
+  const { memberId } = inviteTeamMember(store, { ...invite, systemPrompt: 'private-instruction-a' })
+  const other = inviteTeamMember(store, invite)
+  const result = editProjectGroup(store, { kind: 'group', projectId, title: '增长组', description: '调研' })
+  expect(store.getProject(projectId)?.name).toBe(originalName)
+  expect(readProjectGroup(store, projectId).title).toBe('增长组')
+  expect(result.members.find(m => m.memberId === other.memberId)?.systemPrompt).toBe('')
+  expect(JSON.stringify(listTeamMemberDirectory(store, projectId))).not.toContain('private-instruction')
+  const session = await service.open({
+    projectId, memberId, contextKey: 'direct', agentRole: 'research', runtimeId: 'cli_codex', surface: 'panel'
+  })
+  await service.send(session.id, 'hello')
+  expect(fx.drivers[0].promptCalls[0].text).toContain('private-instruction-a')
+  const change = {
+    kind: 'agent' as const, projectId, memberId, displayName: '研究员', responsibility: '调研',
+    systemPrompt: 'private-instruction-b'
+  }
+  expect(() => editProjectGroup(store, { ...change, projectId: 'another-project' })).toThrow()
+  expect(() => editProjectGroup(store, { ...change, memberId: result.members.find(m => m.kind === 'manager')!.memberId })).toThrow()
+  editProjectGroup(store, change)
+  await service.send(session.id, 'again')
+  expect(fx.drivers[0].promptCalls[1].text).toContain('private-instruction-b')
+  expect(fx.drivers[0].promptCalls[1].text).not.toContain('private-instruction-a')
+  deactivateTeamMember(store, { projectId, memberId, strategy: 'wait' })
+  await expect(service.send(session.id, 'blocked')).rejects.toThrow()
+  expect(fx.drivers[0].promptCalls).toHaveLength(2)
+  expect(() => editProjectGroup(store, change)).toThrow()
 })

@@ -1,3 +1,4 @@
+import { memberInstructions } from '../db/team-member-lifecycle'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
@@ -1583,6 +1584,8 @@ export class AgentSessionService {
       throw new Error('会话正在被删除，不能继续发送')
     }
     this.assertSessionNotStopBlocked(sessionId)
+    const recipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
+    if (recipient) this.assertMemberActiveInProject(record.projectId, recipient)
     const trustedRunId = this.validateSendRunBinding(record, options.runId)
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
@@ -1928,6 +1931,12 @@ export class AgentSessionService {
         signal: controller.signal,
         attemptId: turn.attemptId,
         ...(turn.repair ? { repair: true } : {})
+      }
+      // Recheck after queueing. Keep instructions separate from the persisted user event.
+      const recipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
+      if (recipient) {
+        const identity = memberInstructions(this.store, fresh.projectId, recipient)
+        if (identity && fresh.purpose === 'interactive') promptText = identity + '\n\n' + promptText
       }
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
