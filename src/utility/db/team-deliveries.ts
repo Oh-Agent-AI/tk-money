@@ -695,6 +695,11 @@ export interface TeamDeliveryDispatchInput {
   adeSessionId: string | null
   nativeSessionId: string | null
   frozenThroughChangeSeq?: number
+  /**
+   * 宿主提供的 Prompt 发出前最后复核（成员有效、暂停/归档、授权、Run、停止未核实等）。
+   * driver 在会话握手结束后、真正发送前必须调用；返回失败时不得再发 Prompt。
+   */
+  recheckGate?: () => TeamDeliveryGateFailure | null
 }
 
 export interface TeamDeliveryDispatchReceipt {
@@ -702,6 +707,8 @@ export interface TeamDeliveryDispatchReceipt {
   replyText?: string | null
   adeSessionId?: string | null
   nativeSessionId?: string | null
+  /** 驱动报告的回合结束原因；缺省视为正常结束。cancelled / error / timeout / unknown 不会被登记为成功消费。 */
+  stopReason?: string | null
 }
 
 export interface TeamDeliveryDriver {
@@ -759,7 +766,9 @@ export class TeamDeliveryDispatchError extends Error {
   constructor(
     readonly phase: 'before_send' | 'after_send' | 'unknown',
     message: string,
-    readonly reasonCode?: string
+    readonly reasonCode?: string,
+    /** 由宿主门禁复核触发的拒绝：按原门禁规则延后/阻断/取消，而不是普通重试 */
+    readonly gateOutcome?: 'defer' | 'block' | 'cancel'
   ) {
     super(message)
     this.name = 'TeamDeliveryDispatchError'
@@ -821,7 +830,8 @@ function hasStopUnverifiedForDelivery(
 function evaluatePreDispatchGates(
   store: AdeStore,
   delivery: TeamDeliveryView,
-  options: TeamDeliveryEngineOptions
+  options: TeamDeliveryEngineOptions,
+  gateOptions: { skipBudgetCheck?: boolean } = {}
 ): TeamDeliveryGateFailure | null {
   const member = store.db
     .prepare('SELECT kind, status, role, runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
@@ -896,7 +906,8 @@ function evaluatePreDispatchGates(
     }
   }
 
-  if (options.budgetCheck) {
+  // Prompt 发出前的复核已持有原子费用预占，只读余额检查会把自己的预占算作占用而误拒
+  if (options.budgetCheck && !gateOptions.skipBudgetCheck) {
     const res = options.budgetCheck({ projectId: delivery.projectId, memberId: delivery.recipientMemberId, taskId, runId })
     const ok = typeof res === 'boolean' ? res : res.ok
     if (!ok) {
@@ -1327,6 +1338,31 @@ export class TeamDeliveryEngine {
     return summary
   }
 
+  private markDeliveryUncertain(
+    before: TeamDeliveryView,
+    dispatchIntent: string,
+    lastError: string,
+    auditReason: string
+  ): TeamDeliveryState {
+    this.store.db.prepare(`
+      UPDATE team_deliveries
+         SET state = 'uncertain', reason_code = 'DISPATCH_RECEIPT_UNKNOWN', lease_until = NULL,
+             last_error = ?, updated_at = ?
+       WHERE id = ? AND state = 'processing' AND receipt_received_at IS NULL
+    `).run(lastError, this.nowIso(), before.id)
+    this.store.recordAudit({
+      projectId: before.projectId,
+      actor: 'team_delivery',
+      action: 'team_delivery.uncertain',
+      eventType: 'team_delivery',
+      decision: 'needs_you',
+      reason: auditReason,
+      metadataJson: JSON.stringify({ deliveryId: before.id, dispatchIntent, attempt: before.attempt })
+    })
+    emitTeamChangedHint(this.store, before.projectId, 'delivery:uncertain')
+    return 'uncertain'
+  }
+
   private claimOne(deliveryId: string): TeamDeliveryView | null {
     return withTransaction(this.store, () => {
       const row = this.store.db.prepare('SELECT * FROM team_deliveries WHERE id = ?').get(deliveryId) as SqlRow | undefined
@@ -1485,7 +1521,12 @@ export class TeamDeliveryEngine {
       runId: effectiveRunId,
       adeSessionId: session?.id ?? null,
       nativeSessionId,
-      frozenThroughChangeSeq
+      frozenThroughChangeSeq,
+      recheckGate: () => {
+        const current = getTeamDelivery(store, deliveryId)
+        if (!current) return asGateFailure('cancel', 'MESSAGE_NOT_FOUND')
+        return evaluatePreDispatchGates(store, current, this.options, { skipBudgetCheck: true })
+      }
     }
 
     let receipt: TeamDeliveryDispatchReceipt
@@ -1496,6 +1537,20 @@ export class TeamDeliveryEngine {
       if (phase === 'before_send') {
         if (spendHandle !== null) {
           try { this.options.settleSpend?.(spendHandle, 'not_charged', shortErrorText(error)) } catch { /* ignore */ }
+        }
+        if (error instanceof TeamDeliveryDispatchError && error.gateOutcome) {
+          // Prompt 没有发出：按原门禁规则延后/阻断/取消，费用已释放，消费游标不推进
+          const gateState: TeamDeliveryState =
+            error.gateOutcome === 'defer' ? 'deferred' : error.gateOutcome === 'block' ? 'blocked' : 'cancelled'
+          store.db.prepare(`
+            UPDATE team_deliveries
+               SET state = ?, reason_code = ?, lease_until = NULL, dispatch_intent = NULL, dispatched_at = NULL,
+                   last_error = ?, updated_at = ?
+             WHERE id = ? AND state = 'processing' AND receipt_received_at IS NULL
+          `).run(gateState, error.reasonCode ?? 'GATE_RECHECK_FAILED', shortErrorText(error), this.nowIso(), deliveryId)
+          clearDeliveryFrozenChangeSeq(store, deliveryId)
+          emitTeamChangedHint(store, before.projectId, `delivery:${error.reasonCode ?? 'GATE_RECHECK_FAILED'}`)
+          return gateState
         }
         const maxAttempts = this.options.maxAttempts ?? 3
         const state: TeamDeliveryState = before.attempt >= maxAttempts ? 'deferred' : 'queued'
@@ -1512,23 +1567,56 @@ export class TeamDeliveryEngine {
       if (spendHandle !== null) {
         try { this.options.settleSpend?.(spendHandle, 'unknown', shortErrorText(error)) } catch { /* ignore */ }
       }
+      return this.markDeliveryUncertain(before, dispatchInput.dispatchIntent, shortErrorText(error), 'driver 调用结果未知，进入 uncertain 待对账，不自动重发')
+    }
+
+    // 回合结束原因决定投递结果：只有正常结束才算有效处理回执、才能发布回复并推进消费游标
+    const stopReason = receipt.stopReason == null ? null : String(receipt.stopReason)
+    if (stopReason === 'cancelled') {
+      // Prompt 已发出且明确取消：调用按已发出计；部分输出仅作中断记录保留，不发布为正式回复，游标不推进
+      if (spendHandle !== null) {
+        try { this.options.settleSpend?.(spendHandle, 'returned') } catch { /* ignore */ }
+      }
+      const partial = (receipt.replyText ?? '').trim()
       store.db.prepare(`
         UPDATE team_deliveries
-           SET state = 'uncertain', reason_code = 'DISPATCH_RECEIPT_UNKNOWN', lease_until = NULL,
+           SET state = 'cancelled', reason_code = 'TURN_CANCELLED', turn_ref = ?, lease_until = NULL,
+               native_session_id = COALESCE(?, native_session_id),
+               ade_session_id = COALESCE(?, ade_session_id),
                last_error = ?, updated_at = ?
          WHERE id = ? AND state = 'processing' AND receipt_received_at IS NULL
-      `).run(shortErrorText(error), this.nowIso(), deliveryId)
+      `).run(
+        receipt.turnRef,
+        receipt.nativeSessionId ?? null,
+        receipt.adeSessionId ?? null,
+        partial ? `回合被取消，已保留部分输出摘录：${partial.slice(0, 200)}` : '回合被取消',
+        this.nowIso(),
+        deliveryId
+      )
+      clearDeliveryFrozenChangeSeq(store, deliveryId)
       store.recordAudit({
         projectId: before.projectId,
         actor: 'team_delivery',
-        action: 'team_delivery.uncertain',
+        action: 'team_delivery.turn_cancelled',
         eventType: 'team_delivery',
         decision: 'needs_you',
-        reason: 'driver 调用结果未知，进入 uncertain 待对账，不自动重发',
-        metadataJson: JSON.stringify({ deliveryId, dispatchIntent: dispatchInput.dispatchIntent, attempt: before.attempt })
+        reason: 'Agent 回合被取消，原消息未完整处理，消费游标未推进',
+        metadataJson: JSON.stringify({
+          deliveryId,
+          turnRef: receipt.turnRef,
+          attempt: before.attempt,
+          partialOutputExcerpt: partial ? partial.slice(0, 500) : null
+        })
       })
-      emitTeamChangedHint(store, before.projectId, 'delivery:uncertain')
-      return 'uncertain'
+      emitTeamChangedHint(store, before.projectId, 'delivery:cancelled')
+      return 'cancelled'
+    }
+    if (stopReason === 'error' || stopReason === 'timeout' || stopReason === 'unknown') {
+      // 结果未确认（驱动出错/超时/停止无法核对）：费用保持未知，进入 uncertain 对账，不自动重发
+      if (spendHandle !== null) {
+        try { this.options.settleSpend?.(spendHandle, 'unknown', `stopReason=${stopReason}`) } catch { /* ignore */ }
+      }
+      return this.markDeliveryUncertain(before, dispatchInput.dispatchIntent, `回合未正常结束（stopReason=${stopReason}）`, 'Agent 回合结果未确认，进入 uncertain 待对账，不自动重发')
     }
     if (spendHandle !== null) {
       try { this.options.settleSpend?.(spendHandle, 'returned') } catch { /* ignore */ }
@@ -1697,6 +1785,19 @@ export function createSessionTeamDeliveryDriver(
           opened.continuity.reason === 'PROJECT_PAUSED' ? 'PROJECT_PAUSED' : 'DELIVERY_SESSION_BLOCKED'
         )
       }
+      // 会话握手是异步窗口：打开后先复核一次，发送前（驱动排队/延迟握手后）在服务内再复核一次
+      const assertGate = (): void => {
+        const failure = input.recheckGate?.() ?? null
+        if (failure) {
+          throw new TeamDeliveryDispatchError(
+            'before_send',
+            failure.lastError ?? `发送前门禁复核未通过：${failure.reasonCode}`,
+            failure.reasonCode,
+            failure.outcome
+          )
+        }
+      }
+      assertGate()
       const prefix = opened.continuity.continuityMode === 'rebuilt' && opened.summaryText ? `${opened.summaryText}\n\n` : ''
       const boundRunId =
         input.runId ??
@@ -1706,12 +1807,13 @@ export function createSessionTeamDeliveryDriver(
       const result = await sessions.send(
         opened.session.id,
         `${prefix}${input.prompt}`,
-        boundRunId ? { runId: boundRunId } : undefined
+        { ...(boundRunId ? { runId: boundRunId } : {}), beforePrompt: assertGate }
       )
       const sessionRow = (sessions as unknown as { store?: AdeStore }).store?.getAgentSession(opened.session.id) ?? opened.session
       return {
         turnRef: `${opened.session.id}:${randomUUID().slice(0, 8)}`,
         replyText: result.text,
+        stopReason: result.stopReason,
         adeSessionId: opened.session.id,
         nativeSessionId: sessionRow.nativeSessionId ?? null
       }

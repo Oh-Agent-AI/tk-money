@@ -206,6 +206,11 @@ export interface AgentSendOptions {
   runId?: string
   /** 宿主侧取消信号：排队中或运行中的本回合收到 abort 后不再 dispatch / 取消当前回合 */
   signal?: AbortSignal
+  /**
+   * 宿主门禁复核：会话握手、排队等待都结束后、真正调用驱动 prompt 之前执行。
+   * 抛错表示本回合不再发出 Prompt（错误原样向调用方传播，驱动不会被调用）。
+   */
+  beforePrompt?: () => void | Promise<void>
 }
 
 export interface MemberContextSessionResult {
@@ -1938,6 +1943,8 @@ export class AgentSessionService {
         const identity = memberInstructions(this.store, fresh.projectId, recipient)
         if (identity && fresh.purpose === 'interactive') promptText = identity + '\n\n' + promptText
       }
+      // 握手/排队窗口里宿主状态可能已变（暂停、停用、撤权）：Prompt 发出前由宿主最后复核一次
+      if (options.beforePrompt) await options.beforePrompt()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)
       // resume 型适配器在首条消息后才知道原生会话 id，落库供下次 resume
       const nativeSessionId = session.sessionId

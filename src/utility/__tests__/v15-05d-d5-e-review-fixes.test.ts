@@ -1158,3 +1158,95 @@ describe('D5-E 独立审计复现缺陷回归（P0 撤权/费用闭环、P1 Run 
     expect(getTeamMemoryJobStats(util.store, mpid).hostProjectionCount).toBeGreaterThanOrEqual(1)
   })
 })
+
+describe('D5-E 第三轮审查：R02 发送前门禁复核 / R03 回合结束原因', () => {
+  function buildSessions(
+    store: AdeStore,
+    dir: string,
+    options: { onStart?: () => void; prompt: (text: string) => Promise<{ stopReason: string; text: string }> }
+  ): { sessions: AgentSessionService; promptCalls: string[] } {
+    const promptCalls: string[] = []
+    const sessions = new AgentSessionService(store, {
+      dataDir: dir,
+      mcpEnabled: false,
+      createSession: () => {
+        const handle: AgentSessionHandle = {
+          sessionId: 'native-r23',
+          isClosed: false,
+          capabilities: { streams: false, structuredOutput: false },
+          start: async () => {
+            options.onStart?.()
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            return { sessionId: 'native-r23' }
+          },
+          prompt: async (text) => {
+            promptCalls.push(text)
+            return options.prompt(text)
+          },
+          close: () => undefined,
+          waitForExit: async () => undefined
+        }
+        return handle
+      }
+    })
+    cleanups.push(() => { void sessions.closeAllAndWait(200) })
+    return { sessions, promptCalls }
+  }
+
+  it('R02：会话握手期间暂停项目，不再发出 Prompt，投递延后为 PROJECT_PAUSED 且游标不推进', async () => {
+    const dir = makeTempDir('r02-pause-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: 'R02暂停', category: 'SaaS', projectDir: dir }).id
+    initializeTeamProject(store, pid)
+    const member = createAgentMember(store, pid, '握手成员', 'research', 'cli_codex')
+    const { sessions, promptCalls } = buildSessions(store, dir, {
+      onStart: () => store.setBotPaused(pid, true),
+      prompt: async () => ({ stopReason: 'end_turn', text: '不应发出' })
+    })
+    const msg = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'r02-1', operationKind: 'message', text: '请汇报', mentionIds: [member.id], requestReply: true }
+    })
+    const engine = new TeamDeliveryEngine(store, { driver: createSessionTeamDeliveryDriver(sessions) })
+    await engine.pump(pid)
+    expect(promptCalls).toHaveLength(0)
+    expect(getTeamDelivery(store, msg.deliveryIds[0]!)).toMatchObject({ state: 'deferred', reasonCode: 'PROJECT_PAUSED' })
+
+    // 解除暂停后恢复，至多发出一次
+    store.setBotPaused(pid, false)
+    await engine.pump(pid)
+    expect(promptCalls).toHaveLength(1)
+    expect(getTeamDelivery(store, msg.deliveryIds[0]!)?.state).toBe('processed')
+  })
+
+  it('R03：cancelled 回合不登记成功消费、不发布回复、不推进游标；error 进入 uncertain', async () => {
+    const dir = makeTempDir('r03-cancel-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: 'R03取消', category: 'SaaS', projectDir: dir }).id
+    initializeTeamProject(store, pid)
+    const member = createAgentMember(store, pid, '取消成员', 'research', 'cli_codex')
+    let stopReason = 'cancelled'
+    const { sessions } = buildSessions(store, dir, {
+      prompt: async () => ({ stopReason, text: '取消前的部分输出' })
+    })
+    const m1 = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'r03-1', operationKind: 'message', text: '请处理', mentionIds: [member.id], requestReply: true }
+    })
+    const engine = new TeamDeliveryEngine(store, { driver: createSessionTeamDeliveryDriver(sessions) })
+    await engine.pump(pid)
+    const cancelled = getTeamDelivery(store, m1.deliveryIds[0]!)
+    expect(cancelled).toMatchObject({ state: 'cancelled', reasonCode: 'TURN_CANCELLED' })
+    expect(cancelled?.lastError ?? '').toContain('取消前的部分输出')
+    const replies = store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE reply_to_id = ?').get(m1.messageId) as { n: number }
+    expect(Number(replies.n)).toBe(0)
+    expect(getTeamContext(store, pid, member.id, 'default')?.lastAppliedChangeSeq ?? 0).toBe(0)
+
+    stopReason = 'error'
+    const m2 = sendTeamMessage(store, {
+      send: { projectId: pid, clientRequestId: 'r03-2', operationKind: 'message', text: '再处理', mentionIds: [member.id], requestReply: true }
+    })
+    await engine.pump(pid)
+    expect(getTeamDelivery(store, m2.deliveryIds[0]!)).toMatchObject({ state: 'uncertain', reasonCode: 'DISPATCH_RECEIPT_UNKNOWN' })
+    const replies2 = store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE reply_to_id = ?').get(m2.messageId) as { n: number }
+    expect(Number(replies2.n)).toBe(0)
+  })
+})
