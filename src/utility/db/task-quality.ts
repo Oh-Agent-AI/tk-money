@@ -2,13 +2,26 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { Asset, Task, TaskQualitySummaryView } from '../../shared/contracts'
 import { selectCurrentCandidateAssets } from '../../shared/candidate-checks'
-import { REVIEW_REPORT_SCHEMA, type ReviewReportPayload, type ReviewVerdict } from '../../shared/review-quality'
+import {
+  REVIEW_EVIDENCE_OUTPUT_KEY,
+  REVIEW_REPORT_OUTPUT_KEY,
+  REVIEW_REPORT_SCHEMA,
+  type ReviewReportPayload,
+  type ReviewVerdict
+} from '../../shared/review-quality'
 import { getLinkedAssetsRaw } from './assets'
 import { fileSha256Sync } from '../acceptance/content-acceptance'
 import { isPathReadable, newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
 export interface ReviewCandidateArtifact {
+  artifactId: string
+  versionNo: number
+  sha256: string
+}
+
+export interface ReviewEvidenceBinding {
+  reference: string
   artifactId: string
   versionNo: number
   sha256: string
@@ -32,6 +45,8 @@ export interface TaskReviewInstance {
   reviewerRunId: string | null
   reviewerSessionId: string | null
   reportArtifactId: string | null
+  reportSha256: string | null
+  evidence: ReviewEvidenceBinding[] | null
   verdict: ReviewVerdict | null
   createdAt: string
   updatedAt: string
@@ -107,6 +122,8 @@ function rowToInstance(row: SqlRow): TaskReviewInstance {
     reviewerRunId: row.reviewer_run_id == null ? null : String(row.reviewer_run_id),
     reviewerSessionId: row.reviewer_session_id == null ? null : String(row.reviewer_session_id),
     reportArtifactId: row.report_artifact_id == null ? null : String(row.report_artifact_id),
+    reportSha256: row.report_sha256 == null ? null : String(row.report_sha256),
+    evidence: row.evidence_json == null ? null : JSON.parse(String(row.evidence_json)) as ReviewEvidenceBinding[],
     verdict: row.verdict == null ? null : String(row.verdict) as ReviewVerdict,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at)
@@ -213,11 +230,15 @@ export function reviewCandidateBlockReason(
   if (target.status === 'cancelled') return '质检目标已取消，不能继续读取或派发检查'
   if (target.status === 'done' && review.required) return 'REVIEW_TARGET_STALE：目标已签收，必需质检不能追溯追加'
   if (target.status !== 'review' && target.status !== 'done') return `等待候选：目标「${target.title}」当前状态为 ${target.status}`
-  const active = bindTaskReviewCandidates(store, target.id, projectTasks).find((instance) => instance.reviewTaskId === reviewTask.id)
+  const snapshot = candidateSnapshot(store, target)
+  const active = listTaskReviewInstances(store, { reviewTaskId: reviewTask.id, activeOnly: true })
+    .find((instance) => instance.candidateKey === snapshot?.key)
   if (!active) {
     const latest = listTaskReviewInstances(store, { reviewTaskId: reviewTask.id })[0]
-    if (latest?.status === 'cancelled') return 'INPUT_SHARE_DENIED：当前候选的质检读取授权已撤销，需要人工重新授权'
-    return '等待候选：当前候选无法形成完整、唯一的质检绑定'
+    if (latest?.status === 'cancelled' && latest.candidateKey === snapshot?.key) {
+      return 'INPUT_SHARE_DENIED：当前候选的质检读取授权已撤销，需要人工重新授权'
+    }
+    return '等待重新绑定：当前候选缺少有效质检实例'
   }
   const currentRef = reviewCandidateReference(store, target.id)
   if (currentRef !== active.candidateRef) return 'REVIEW_TARGET_STALE：目标候选已换版，请按新实例检查'
@@ -240,8 +261,12 @@ function trustedRunIdentity(store: AdeStore, runId: string): TrustedRunIdentity 
   const sessionLink = store.getAgentSessionRunLink(runId)
   if (sessionLink) {
     const session = store.getAgentSession(sessionLink.sessionId)
-    if (!session || session.status === 'failed') return null
-    return { kind: 'session', id: session.id, workspaceDir: session.workDir }
+    if (!session || session.status === 'failed' || !session.nativeSessionId?.trim()) return null
+    return {
+      kind: 'session',
+      id: `${session.runtimeId}:${session.nativeSessionId.trim()}`,
+      workspaceDir: session.workDir
+    }
   }
   const scope = store.db.prepare(`
     SELECT * FROM collab_worker_scopes WHERE run_id = ?
@@ -394,16 +419,36 @@ function assetFileIntegrityReason(asset: Asset, expectedSha256: string, label: s
   }
 }
 
+function assetOutputKey(asset: Asset): string | null {
+  try {
+    const value = (JSON.parse(asset.metadataJson) as { outputKey?: unknown }).outputKey
+    return typeof value === 'string' ? value : null
+  } catch {
+    return null
+  }
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => [key, canonicalValue(item)])
+  )
+}
+
 function parseReport(asset: Asset): ReviewReportPayload {
   try {
     const metadata = JSON.parse(asset.metadataJson) as { reviewReport?: unknown } & Record<string, unknown>
-    const body = (metadata.reviewReport ?? metadata) as Record<string, unknown>
-    const value = (body.schema === REVIEW_REPORT_SCHEMA
-      ? body
-      : JSON.parse(readFileSync(asset.filePath, 'utf8')) as unknown) as ReviewReportPayload
-    if (value.schema !== REVIEW_REPORT_SCHEMA || !['pass', 'changes_required', 'inconclusive'].includes(value.verdict) ||
-        !Array.isArray(value.checks)) {
+    const value = JSON.parse(readFileSync(asset.filePath, 'utf8')) as ReviewReportPayload
+    if (!value || typeof value !== 'object' || value.schema !== REVIEW_REPORT_SCHEMA ||
+        !['pass', 'changes_required', 'inconclusive'].includes(value.verdict) || !Array.isArray(value.checks)) {
       throw new Error('REVIEW_REPORT_INVALID：质检报告必须是 review-report/v1，并包含有效 verdict 与 checks')
+    }
+    if (metadata.reviewReport !== undefined &&
+        JSON.stringify(canonicalValue(metadata.reviewReport)) !== JSON.stringify(canonicalValue(value))) {
+      throw new Error('REVIEW_REPORT_INVALID：报告文件内容与登记元数据不一致')
     }
     return value
   } catch (error) {
@@ -412,19 +457,115 @@ function parseReport(asset: Asset): ReviewReportPayload {
   }
 }
 
+function runOutputAssets(store: AdeStore, reviewer: Task, runId: string): Asset[] {
+  return store.listTaskArtifacts(reviewer.id).filter((asset) => asset.runId === runId)
+}
+
 function reportEvidenceAsset(store: AdeStore, reviewer: Task, runId: string, reference: string): Asset | null {
   const direct = store.getAsset(reference)
   if (direct) return direct
-  for (const asset of store.listTaskArtifacts(reviewer.id)) {
-    if (asset.runId !== runId) continue
-    try {
-      const metadata = JSON.parse(asset.metadataJson) as { outputKey?: unknown }
-      if (metadata.outputKey === reference) return asset
-    } catch {
-      return null
+  return runOutputAssets(store, reviewer, runId).find((asset) => assetOutputKey(asset) === reference) ?? null
+}
+
+function allowedEvidenceOutput(asset: Asset, reviewer: Task): boolean {
+  const key = assetOutputKey(asset)
+  if (!key || key === REVIEW_REPORT_OUTPUT_KEY || key === 'delivery') return false
+  if (key === REVIEW_EVIDENCE_OUTPUT_KEY) return true
+  return reviewer.execution?.expectedOutputs.some((output) => output.key === key) === true
+}
+
+function validateTaskReviewReport(
+  store: AdeStore,
+  reviewer: Task,
+  runId: string,
+  report: Asset,
+  frozen?: TaskReviewInstance
+): { payload: ReviewReportPayload; bindings: ReviewEvidenceBinding[]; reportSha256: string } {
+  if (report.projectId !== reviewer.projectId || report.taskId !== reviewer.id || report.runId !== runId) {
+    throw new Error('REVIEW_REPORT_INVALID：报告产物必须属于当前质检任务与 Run')
+  }
+  if (assetOutputKey(report) !== REVIEW_REPORT_OUTPUT_KEY) {
+    throw new Error('REVIEW_REPORT_INVALID：正式质检报告必须来自 review_report 输出键')
+  }
+  if (!reviewer.execution?.expectedOutputs.some((output) =>
+    output.key === REVIEW_REPORT_OUTPUT_KEY && output.kind === 'structured_data' && output.required)) {
+    throw new Error('REVIEW_REPORT_INVALID：当前执行契约未声明必需的 review_report 结构化输出')
+  }
+  const frozenEvidence = frozen ? frozen.evidence : null
+  if (frozen) {
+    if (!frozen.reportSha256 || !frozenEvidence || frozen.reportArtifactId !== report.id) {
+      throw new Error('REVIEW_TARGET_STALE：历史报告缺少冻结摘要，必须重新登记并签收')
+    }
+    if (report.sha256.trim().toLowerCase() !== frozen.reportSha256.trim().toLowerCase()) {
+      throw new Error('REVIEW_REPORT_INVALID：报告产物摘要与登记冻结值不一致')
     }
   }
-  return null
+  const reportIntegrity = assetFileIntegrityReason(report, frozen?.reportSha256 ?? report.sha256, '质检报告')
+  if (reportIntegrity) throw new Error(`REVIEW_REPORT_INVALID：${reportIntegrity}`)
+  const payload = parseReport(report)
+  const expected = reviewer.reviewTarget?.checkIds?.length ? reviewer.reviewTarget.checkIds : ['delivery']
+  const actual = payload.checks.map((check) => check.id)
+  if (new Set(actual).size !== actual.length || actual.length !== expected.length ||
+      expected.some((id) => !actual.includes(id))) {
+    throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项必须完整覆盖 ${expected.join('、')}，且不能重复`)
+  }
+  const bindings = new Map<string, ReviewEvidenceBinding>()
+  for (const check of payload.checks) {
+    if (!['pass', 'fail', 'inconclusive'].includes(check.result) || !Array.isArray(check.evidenceRefs) || check.evidenceRefs.length === 0) {
+      throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项 ${check.id} 缺少有效结论或可打开证据`)
+    }
+    for (const reference of check.evidenceRefs) {
+      if (typeof reference !== 'string' || !reference.trim()) {
+        throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：证据引用必须是 Artifact ID 或本次交付键')
+      }
+      if (bindings.has(reference)) continue
+      if (frozen) {
+        const saved = (frozenEvidence ?? []).find((item) => item.reference === reference)
+        if (!saved) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${reference} 未在登记时冻结`)
+        const evidence = store.getAsset(saved.artifactId)
+        if (!evidence || evidence.id === report.id || evidence.projectId !== reviewer.projectId ||
+            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence, reviewer) ||
+            evidence.versionNo !== saved.versionNo ||
+            evidence.sha256.trim().toLowerCase() !== saved.sha256.trim().toLowerCase()) {
+          throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：冻结证据 ${reference} 的归属、版本或摘要已变化`)
+        }
+        const integrity = assetFileIntegrityReason(evidence, saved.sha256, '质检证据')
+        if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
+        bindings.set(reference, saved)
+      } else {
+        const evidence = reportEvidenceAsset(store, reviewer, runId, reference)
+        if (!evidence || evidence.id === report.id || evidence.projectId !== reviewer.projectId ||
+            evidence.taskId !== reviewer.id || evidence.runId !== runId || !allowedEvidenceOutput(evidence, reviewer) ||
+            !isPathReadable(evidence.filePath)) {
+          throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${reference} 不是本次 Run 的合法检查证据`)
+        }
+        if (assetOutputKey(evidence) === REVIEW_REPORT_OUTPUT_KEY) {
+          throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：报告或另一份报告不能作为检查证据')
+        }
+        const integrity = assetFileIntegrityReason(evidence, evidence.sha256, '质检证据')
+        if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
+        bindings.set(reference, {
+          reference,
+          artifactId: evidence.id,
+          versionNo: evidence.versionNo,
+          sha256: evidence.sha256.trim().toLowerCase()
+        })
+      }
+    }
+  }
+  if (frozen && bindings.size !== (frozenEvidence ?? []).length) {
+    throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：当前报告的证据集合与登记冻结值不一致')
+  }
+  if (payload.verdict === 'pass' && payload.checks.some((check) => check.result !== 'pass')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：pass 报告不能包含失败或未判定检查项')
+  }
+  if (payload.verdict === 'changes_required' && !payload.checks.some((check) => check.result === 'fail')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：changes_required 至少需要一个失败检查项')
+  }
+  if (payload.verdict === 'inconclusive' && !payload.checks.some((check) => check.result === 'inconclusive')) {
+    throw new Error('REVIEW_REPORT_CONTRADICTORY：inconclusive 至少需要一个未判定检查项')
+  }
+  return { payload, bindings: [...bindings.values()], reportSha256: report.sha256.trim().toLowerCase() }
 }
 
 export function registerTaskReviewReport(
@@ -438,52 +579,20 @@ export function registerTaskReviewReport(
   }
   const reviewer = store.getTask(input.reviewTaskId)!
   const report = store.getAsset(input.reportArtifactId)
-  if (!report || report.projectId !== reviewer.projectId || report.taskId !== reviewer.id || report.runId !== input.runId) {
-    throw new Error('REVIEW_REPORT_INVALID：报告产物必须属于当前质检任务与 Run')
-  }
-  const reportIntegrity = assetFileIntegrityReason(report, report.sha256, '质检报告')
-  if (reportIntegrity) throw new Error(`REVIEW_REPORT_INVALID：${reportIntegrity}`)
-  let payload: ReviewReportPayload
-  try {
-    payload = parseReport(report)
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('REVIEW_REPORT_')) throw error
-    throw new Error(`REVIEW_REPORT_INVALID：报告不是合法 review-report/v1 JSON（${error instanceof Error ? error.message : String(error)}）`)
-  }
-  const expected = reviewer.reviewTarget?.checkIds?.length ? reviewer.reviewTarget.checkIds : ['delivery']
-  const actual = payload.checks.map((check) => check.id)
-  if (new Set(actual).size !== actual.length || actual.length !== expected.length ||
-      expected.some((id) => !actual.includes(id))) {
-    throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项必须完整覆盖 ${expected.join('、')}，且不能重复`)
-  }
-  const evidenceIds = new Set<string>()
-  for (const check of payload.checks) {
-    if (!['pass', 'fail', 'inconclusive'].includes(check.result) || !Array.isArray(check.evidenceRefs) || check.evidenceRefs.length === 0) {
-      throw new Error(`REVIEW_REPORT_INCOMPLETE：检查项 ${check.id} 缺少有效结论或可打开证据`)
-    }
-    for (const evidenceId of check.evidenceRefs) {
-      if (typeof evidenceId !== 'string') throw new Error('REVIEW_REPORT_EVIDENCE_INVALID：证据引用必须是 Artifact ID 或本次交付键')
-      const evidence = reportEvidenceAsset(store, reviewer, input.runId, evidenceId)
-      if (!evidence || evidence.projectId !== reviewer.projectId || evidence.taskId !== reviewer.id ||
-          evidence.runId !== input.runId || !isPathReadable(evidence.filePath)) {
-        throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：证据 ${evidenceId} 不属于本次质检 Run 或不可读`)
-      }
-      const integrity = assetFileIntegrityReason(evidence, evidence.sha256, '质检证据')
-      if (integrity) throw new Error(`REVIEW_REPORT_EVIDENCE_INVALID：${integrity}`)
-      evidenceIds.add(evidenceId)
-    }
-  }
-  if (payload.verdict === 'pass' && payload.checks.some((check) => check.result !== 'pass')) {
-    throw new Error('REVIEW_REPORT_CONTRADICTORY：pass 报告不能包含失败或未判定检查项')
-  }
-  if (payload.verdict === 'changes_required' && !payload.checks.some((check) => check.result === 'fail')) {
-    throw new Error('REVIEW_REPORT_CONTRADICTORY：changes_required 至少需要一个失败检查项')
-  }
-  if (payload.verdict === 'inconclusive' && !payload.checks.some((check) => check.result === 'inconclusive')) {
-    throw new Error('REVIEW_REPORT_CONTRADICTORY：inconclusive 至少需要一个未判定检查项')
-  }
-  store.db.prepare('UPDATE task_review_instances SET report_artifact_id = ?, verdict = ?, updated_at = ? WHERE id = ?')
-    .run(report.id, payload.verdict, nowIso(), instance.id)
+  if (!report) throw new Error('REVIEW_REPORT_INVALID：报告产物不存在')
+  const validated = validateTaskReviewReport(store, reviewer, input.runId, report)
+  store.db.prepare(`
+    UPDATE task_review_instances
+       SET report_artifact_id = ?, report_sha256 = ?, evidence_json = ?, verdict = ?, updated_at = ?
+     WHERE id = ?
+  `).run(
+    report.id,
+    validated.reportSha256,
+    JSON.stringify(validated.bindings),
+    validated.payload.verdict,
+    nowIso(),
+    instance.id
+  )
   return getTaskReviewInstance(store, instance.id)!
 }
 
@@ -516,7 +625,6 @@ export function taskQualityAcceptanceBlockers(
     task.reviewTarget?.targetTaskId === target.id && task.reviewTarget.required
   )
   if (reviewers.length === 0) return []
-  bindTaskReviewCandidates(store, target.id, projectTasks)
   const currentRef = reviewCandidateReference(store, target.id)
   const blockers: TaskQualityBlocker[] = []
   for (const reviewer of reviewers) {
@@ -564,11 +672,9 @@ export function taskQualityAcceptanceBlockers(
     }
     if (options.verifyFiles) {
       try {
-        registerTaskReviewReport(store, {
-          reviewTaskId: reviewer.id,
-          runId: instance.reviewerRunId,
-          reportArtifactId: instance.reportArtifactId
-        })
+        const report = store.getAsset(instance.reportArtifactId)
+        if (!report) throw new Error('REVIEW_REPORT_INVALID：登记的报告产物不存在')
+        validateTaskReviewReport(store, reviewer, instance.reviewerRunId, report, instance)
       } catch (error) {
         blockers.push({
           reviewTaskId: reviewer.id,
@@ -648,26 +754,15 @@ export function registerDeliveredTaskReviewReport(store: AdeStore, reviewTaskId:
   if (!reviewer?.reviewTarget) return null
   const instance = listTaskReviewInstances(store, { reviewTaskId, activeOnly: true })[0]
   if (!instance?.reviewerRunId) return null
-  const candidates = selectCurrentCandidateAssets(
-    reviewer,
-    getLinkedAssetsRaw(store, reviewer.id, reviewer.targetArtifactId),
-    (runId) => store.getAgentRun(runId)
-  ).filter((asset) => asset.runId === instance.reviewerRunId)
-  const ordered = candidates.sort((a, b) => Number(b.id === reviewer.targetArtifactId) - Number(a.id === reviewer.targetArtifactId))
-  let firstParseError: unknown = null
-  for (const candidate of ordered) {
-    try {
-      parseReport(candidate)
-    } catch (error) {
-      firstParseError ??= error
-      continue
-    }
-    return registerTaskReviewReport(store, {
-      reviewTaskId,
-      runId: instance.reviewerRunId,
-      reportArtifactId: candidate.id
-    })
+  const reports = runOutputAssets(store, reviewer, instance.reviewerRunId)
+    .filter((asset) => assetOutputKey(asset) === REVIEW_REPORT_OUTPUT_KEY)
+  if (reports.length > 1) {
+    throw new Error('REVIEW_REPORT_INVALID：同一质检 Run 只允许一份正式 review_report 交付')
   }
-  if (firstParseError) throw firstParseError
-  return null
+  if (reports.length === 0) return null
+  return registerTaskReviewReport(store, {
+    reviewTaskId,
+    runId: instance.reviewerRunId,
+    reportArtifactId: reports[0]!.id
+  })
 }

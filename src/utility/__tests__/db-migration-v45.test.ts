@@ -25,7 +25,7 @@ function v44Database() {
   try {
     raw.exec('DROP TABLE task_review_instances;')
     raw.exec('ALTER TABLE tasks DROP COLUMN review_target_json;')
-    raw.exec('DELETE FROM schema_migrations WHERE version = 45;')
+    raw.exec('DELETE FROM schema_migrations WHERE version IN (45, 46);')
   } finally {
     raw.close()
   }
@@ -34,13 +34,13 @@ function v44Database() {
 
 describe('数据库迁移 v45 task_quality_reviews_v45', () => {
   it('V44 旧库升级前备份、字段和索引完整、普通任务无质检定义，重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(45)
+    expect(SCHEMA_VERSION).toBe(46)
     const { dbPath, projectId, backupPath } = v44Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(45)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(46)
       const taskColumns = (upgraded.prepare('PRAGMA table_info(tasks)').all() as Array<Record<string, unknown>>).map((row) => String(row.name))
       expect(taskColumns).toContain('review_target_json')
       const reviewColumns = (upgraded.prepare('PRAGMA table_info(task_review_instances)').all() as Array<Record<string, unknown>>).map((row) => String(row.name))

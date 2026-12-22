@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 45
+export const SCHEMA_VERSION = 46
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2312,6 +2312,20 @@ const MIGRATIONS: MigrationSpec[] = [
           ON task_review_instances(project_id, created_at);
       `)
     }
+  },
+  {
+    version: 46,
+    name: 'task_quality_report_evidence_v46',
+    up: (db) => {
+      const columns = (db.prepare('PRAGMA table_info(task_review_instances)').all() as Array<Record<string, unknown>>)
+        .map((column) => String(column.name))
+      if (!columns.includes('report_sha256')) {
+        db.exec('ALTER TABLE task_review_instances ADD COLUMN report_sha256 TEXT')
+      }
+      if (!columns.includes('evidence_json')) {
+        db.exec('ALTER TABLE task_review_instances ADD COLUMN evidence_json TEXT')
+      }
+    }
   }
 ]
 
@@ -2431,7 +2445,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 43, suffix: 'task-dependencies-v43' },
       // v44 新增任务输入端口快照表，升级前留一份可回退备份
       { exists: hasSchema, version: 44, suffix: 'artifact-input-snapshots-v44' },
-      { exists: hasSchema, version: 45, suffix: 'task-quality-reviews-v45' }
+      { exists: hasSchema, version: 45, suffix: 'task-quality-reviews-v45' },
+      { exists: hasSchema, version: 46, suffix: 'task-quality-report-evidence-v46' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

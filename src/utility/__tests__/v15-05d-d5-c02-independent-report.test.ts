@@ -54,8 +54,8 @@ function setup() {
   store.db.prepare("UPDATE tasks SET status = 'review', target_artifact_id = ? WHERE id = ?").run(candidate.id, target.id)
   bindTaskReviewCandidates(store, target.id)
   const reviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'succeeded' })
-  const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
-  const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+  const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-producer', purpose: 'task_run' })
+  const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-reviewer', purpose: 'task_run' })
   store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: producerSession.id })
   store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: reviewerSession.id })
   bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id })
@@ -66,7 +66,8 @@ function report(store: AdeStore, reviewer: Task, runId: string, verdict: 'pass' 
   const evidenceFile = file(`evidence-${Date.now()}-${Math.random()}.txt`, 'observed interaction')
   const evidence = store.createAsset({
     projectId: reviewer.projectId, taskId: reviewer.id, runId, kind: 'document', filePath: evidenceFile.path,
-    sha256: evidenceFile.sha256, verificationStatus: 'verified'
+    sha256: evidenceFile.sha256, verificationStatus: 'verified',
+    metadataJson: JSON.stringify({ outputKey: 'review_evidence', outputKind: 'document' })
   })
   const checks = [
     { id: 'build', result: 'pass' as const, evidenceRefs: [evidence.id] },
@@ -76,12 +77,12 @@ function report(store: AdeStore, reviewer: Task, runId: string, verdict: 'pass' 
       evidenceRefs: [options.foreignEvidence ? 'ast_foreign' : evidence.id]
     }])
   ]
-  const body = JSON.stringify({ verdict, checks })
+  const body = JSON.stringify({ schema: 'review-report/v1', verdict, checks })
   const reportFile = file(`report-${Date.now()}-${Math.random()}.json`, body)
   return store.createAsset({
     projectId: reviewer.projectId, taskId: reviewer.id, runId, kind: 'structured_data', filePath: reportFile.path,
     sha256: reportFile.sha256, verificationStatus: 'pending_verification',
-    metadataJson: JSON.stringify({ reviewReport: { schema: 'review-report/v1', verdict, checks } })
+    metadataJson: JSON.stringify({ outputKey: 'review_report', reviewReport: { schema: 'review-report/v1', verdict, checks } })
   })
 }
 
@@ -95,7 +96,7 @@ describe('D5-C2 · 独立执行、候选读取与报告', () => {
     store.db.prepare('UPDATE agent_session_run_links SET session_id = ? WHERE run_id = ?').run(sharedSessionId, reviewerRun.id)
     store.updateAgentRun(reviewerRun.id, { status: 'running' })
     const otherReviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'running' })
-    const otherSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    const otherSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-other-reviewer', purpose: 'task_run' })
     store.createAgentSessionRunLink({ runId: otherReviewerRun.id, sessionId: otherSession.id })
     expect(() => bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: otherReviewerRun.id })).toThrow(/进行中的 Run|已经绑定另一个 Run/)
     const current = listTaskReviewInstances(store, { reviewTaskId: reviewer.id })[0]!
@@ -167,7 +168,7 @@ describe('D5-C2 · 同候选质检重试', () => {
     registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: passing.id })
     const retry = store.createAgentRun({ taskId: reviewer.id, projectId: reviewer.projectId, runtimeId: 'cli_codex', status: 'running' })
     store.updateAgentRun(reviewerRun.id, { status: 'running' })
-    const retrySession = store.createAgentSession({ projectId: reviewer.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    const retrySession = store.createAgentSession({ projectId: reviewer.projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-reviewer-retry', purpose: 'task_run' })
     store.createAgentSessionRunLink({ runId: retry.id, sessionId: retrySession.id })
     expect(() => bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: retry.id }))
       .toThrow(/进行中的 Run/)

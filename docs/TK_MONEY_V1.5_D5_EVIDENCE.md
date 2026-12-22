@@ -209,3 +209,26 @@
 | D5 + 原生执行器 + 普通通用执行器/契约定向回归（23 文件） | 269/269 通过 |
 | 第一轮复审专项 `v15-05d-d5-c-review-fixes.test.ts` | 9/9 通过，含 C-05 真实执行器集成链路 |
 | 全量 `vitest run` | 2521 通过 / 4 跳过 / 2 失败，501.21 秒；2 项均为既有 macOS 路径与固定时钟基线失败 |
+
+
+### C 第二轮独立复审修复（C-06～C-09 / DOC-01）
+
+分支：`fix/v1.5-d5-c-review-r2`，基于已合并的 `dev` `87d6451`。
+
+| 编号 | 修复 | 实测证据 |
+|---|---|---|
+| C-06 | 原生 Session 身份改用 `runtimeId + nativeSessionId`；无原生 ID 的 ADE Session 不能证明独立；WorkerScope 路径保留 | 不同 ADE 记录但相同原生线程拒绝；不同原生 ID 通过；双方原生 ID 为空拒绝 |
+| C-07 | 正式报告发现只接受当前质检 Run 中 `outputKey=review_report` 的交付，要求必需结构化输出契约；文件 JSON 为权威并与元数据规范化比对；重复报告拒绝 | `delivery` 中合法 pass JSON 不再被采用；正式 `changes_required` 被登记并阻止 D；两份正式报告拒绝 |
+| C-08 | 报告禁止引用自身或另一报告；首版证据仅接受 `review_evidence` 或明确声明证据输出；V46 冻存 `report_sha256` 与每项证据的 reference/Artifact/versionNo/sha256，最终签收按冻结值复核 | 自引报告拒绝；删除原证据后新增同输出键文件不能替代；最终报告文件/证据/候选篡改继续拒绝 |
+| C-09 | `reviewCandidateBlockReason`、`taskQualityAcceptanceBlockers`、`taskQualitySummary` 只读现有实例；实例创建仅保留在候选形成、合法换版/原始 review 写入、显式恢复/重试入口 | 换版后查询批量摘要与 `evaluateDependency`，实例数、Q 状态和审计计数全部不变；摘要显示等待重新绑定 |
+| DOC-01 | D5-D 补回 BD29–BD33 / HD6，并映射到 D5-E T37–T44、H6–H9 和 H8/H9 同一证据记录；两份规格基线更新至 dev `87d6451` | 不复制测试实现，不重复计数；E 未部署时映射项保持未测 |
+
+| 命令 | 结果 |
+|---|---|
+| `tsc --noEmit -p tsconfig.node.json` / `tsconfig.web.json` | 通过 |
+| `electron-vite build` | 通过 |
+| D5-C + V40–V46 迁移 + 原生执行器 + 契约/交付定向回归（13 文件） | 53/53 通过 |
+| 第二轮专项 `v15-05d-d5-c-review-r2.test.ts` | 7/7 通过 |
+| 全量 `vitest run` | 2529 通过 / 4 跳过 / 2 失败，522.09 秒；2 项均为既有 macOS 路径与固定时钟基线失败 |
+
+未执行：真实外部 Agent、真实双 Runtime、付费生产、外部发布与桌面业务 E2E。V46 只增加默认值列，旧实例无冻结摘要时在最终签收显示必须重新登记，不自动采信旧报告。

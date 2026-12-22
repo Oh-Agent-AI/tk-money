@@ -60,8 +60,8 @@ function readyForApproval() {
   const { store, projectId, target, reviewer } = fixture
   const { run: producerRun, asset } = candidate(store, target)
   const reviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'succeeded' })
-  const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
-  const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+  const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-fixture-producer', purpose: 'task_run' })
+  const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-fixture-reviewer', purpose: 'task_run' })
   store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: producerSession.id })
   store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: reviewerSession.id })
   bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id })
@@ -69,7 +69,8 @@ function readyForApproval() {
   writeFileSync(evidencePath, 'observed evidence')
   const evidence = store.createAsset({
     projectId, taskId: reviewer.id, runId: reviewerRun.id, kind: 'document', filePath: evidencePath,
-    sha256: createHash('sha256').update('observed evidence').digest('hex'), verificationStatus: 'verified'
+    sha256: createHash('sha256').update('observed evidence').digest('hex'), verificationStatus: 'verified',
+    metadataJson: JSON.stringify({ outputKey: 'review_evidence', outputKind: 'document' })
   })
   const payload = {
     schema: 'review-report/v1', verdict: 'pass',
@@ -80,7 +81,7 @@ function readyForApproval() {
   const report = store.createAsset({
     projectId, taskId: reviewer.id, runId: reviewerRun.id, kind: 'structured_data', filePath: reportPath,
     sha256: createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
-    metadataJson: JSON.stringify({ reviewReport: payload }), verificationStatus: 'verified'
+    metadataJson: JSON.stringify({ outputKey: 'review_report', reviewReport: payload }), verificationStatus: 'verified'
   })
   registerTaskReviewReport(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id, reportArtifactId: report.id })
   store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(reviewer.id)
@@ -123,8 +124,8 @@ describe('D5-C-02 · 独立执行身份', () => {
     expect(() => bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id }))
       .toThrow(/REVIEWER_NOT_INDEPENDENT/)
 
-    const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
-    const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-c02-producer', purpose: 'task_run' })
+    const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-c02-reviewer', purpose: 'task_run' })
     store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: producerSession.id })
     store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: reviewerSession.id })
     expect(bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id }))
@@ -169,8 +170,8 @@ describe('D5-C-04 · 质检报告自身签收', () => {
     const { store, projectId, target, reviewer } = setup()
     const { run: producerRun } = candidate(store, target)
     const reviewerRun = store.createAgentRun({ taskId: reviewer.id, projectId, runtimeId: 'cli_codex', status: 'succeeded' })
-    const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
-    const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', purpose: 'task_run' })
+    const producerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-c02-producer', purpose: 'task_run' })
+    const reviewerSession = store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', nativeSessionId: 'native-c02-reviewer', purpose: 'task_run' })
     store.createAgentSessionRunLink({ runId: producerRun.id, sessionId: producerSession.id })
     store.createAgentSessionRunLink({ runId: reviewerRun.id, sessionId: reviewerSession.id })
     bindTaskReviewExecution(store, { reviewTaskId: reviewer.id, runId: reviewerRun.id })

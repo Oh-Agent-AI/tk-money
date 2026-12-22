@@ -29,7 +29,7 @@ function makeLegacyV43Database(): { dbPath: string; backupPath: string } {
     raw.exec('DROP TABLE task_review_instances;')
     raw.exec('ALTER TABLE tasks DROP COLUMN review_target_json;')
     raw.exec('DROP TABLE artifact_input_snapshots;')
-    raw.exec('DELETE FROM schema_migrations WHERE version IN (44, 45);')
+    raw.exec('DELETE FROM schema_migrations WHERE version IN (44, 45, 46);')
   } finally {
     raw.close()
   }
@@ -38,14 +38,14 @@ function makeLegacyV43Database(): { dbPath: string; backupPath: string } {
 
 describe('数据库迁移 v44 artifact_input_snapshots_v44', () => {
   it('v43 旧库升级前备份、建表与索引齐全、旧任务保留，重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(45)
+    expect(SCHEMA_VERSION).toBe(46)
     const { dbPath, backupPath } = makeLegacyV43Database()
     expect(existsSync(backupPath)).toBe(false)
 
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(45)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(46)
       expect((upgraded.prepare("SELECT name FROM schema_migrations WHERE version = 44").get() as { name: string }).name)
         .toBe('artifact_input_snapshots_v44')
       const columns = (upgraded.prepare('PRAGMA table_info(artifact_input_snapshots)').all() as Array<Record<string, unknown>>)
@@ -68,7 +68,7 @@ describe('数据库迁移 v44 artifact_input_snapshots_v44', () => {
 
     const reopened = openDatabase(dbPath)
     try {
-      expect((reopened.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(45)
+      expect((reopened.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(46)
       expect((reopened.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n).toBe(1)
     } finally {
       reopened.close()
