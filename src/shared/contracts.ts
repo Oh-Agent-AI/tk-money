@@ -814,6 +814,10 @@ export interface TaskQualityCheckView {
   readonly verdict: 'pass' | 'changes_required' | 'inconclusive' | null
   readonly reportArtifactId: string | null
   readonly reason: string | null
+  /** D5-D：当前质检实例绑定的候选版本、尝试次数与报告是否已登记（只读投影）。 */
+  readonly candidateVersionNo?: number | null
+  readonly attempt?: number | null
+  readonly reportRegistered?: boolean
 }
 
 export interface TaskQualitySummaryView {

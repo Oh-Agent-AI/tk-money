@@ -42,6 +42,8 @@ import {
 import { workerFactLines } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
+import { useTaskWorkContext } from '@renderer/components/board/useTaskWorkContext'
+import { inputPortVersionLine } from '@renderer/components/board/board-work-copy'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   running: { className: 'text-info-fg' },
@@ -87,6 +89,7 @@ export function TaskDetailDrawer() {
 
   // V1.5-02：扩展卡片协作详情，与看板卡片共用同一个独立开关（默认关闭）
   const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
+  const boardD5D = useUiShellStore((s) => s.boardD5D)
 
   const task = useMemo(
     () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
@@ -98,6 +101,7 @@ export function TaskDetailDrawer() {
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, summaryTasks)
   const candidateCheckByTaskId = useTaskCandidateChecks(Boolean(task), summaryTasks, assets)
   const quality = selectedTaskId ? candidateCheckByTaskId[selectedTaskId]?.quality : undefined
+  const { context: workContext, planHistory } = useTaskWorkContext(boardD5D, task, null)
 
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [bannerFeedback, setBannerFeedback] = useState<InlineFeedback | null>(null)
@@ -332,6 +336,104 @@ export function TaskDetailDrawer() {
             <span className="break-words min-w-0">{progress.text}</span>
           </div>
 
+          {boardD5D && workContext && (
+            <section aria-label="任务工作上下文" className="rounded-xl bg-surface border border-border p-3 space-y-2" data-testid="d5d-work-context">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">工作上下文</h3>
+                <span className="text-[10px] text-fg-subtle">{workContext.primaryReason.label}</span>
+              </div>
+              {workContext.primaryReason.detail && (
+                <p className="text-[11px] text-warning-fg leading-snug">{workContext.primaryReason.detail}</p>
+              )}
+              {workContext.dependency.total > 0 && (
+                <div className="space-y-1">
+                  <p className="text-[11px] text-fg-subtle">
+                    上游签收 {workContext.dependency.satisfied}/{workContext.dependency.total}
+                  </p>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {workContext.dependency.upstreams.map((upstream) => (
+                      <button
+                        key={upstream.taskId}
+                        type="button"
+                        onClick={() => selectTask(upstream.taskId)}
+                        className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-info-fg cursor-pointer max-w-full truncate"
+                        title={upstream.reason ?? upstream.title}
+                      >
+                        {upstream.title} · {upstream.status ?? '不存在'}{upstream.satisfied ? ' ✓' : ' 待签收'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {workContext.inputPorts.length > 0 && (
+                <div className="space-y-1">
+                  <p className="text-[11px] text-fg-subtle">输入端口版本</p>
+                  {workContext.inputPorts.map((port) => (
+                    <p key={port.port} className="text-[10px] text-fg-muted leading-snug break-words">
+                      {inputPortVersionLine(port)}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {workContext.downstream.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] text-fg-subtle">下游</span>
+                  {workContext.downstream.map((downstream) => (
+                    <button
+                      key={downstream.taskId}
+                      type="button"
+                      onClick={() => selectTask(downstream.taskId)}
+                      className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-info-fg cursor-pointer max-w-full truncate"
+                    >
+                      {downstream.title} · {downstream.status}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {workContext.availableActions.length > 0 && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {workContext.availableActions.map((action) => (
+                    <button
+                      key={`${action.kind}-${action.targetId ?? ''}`}
+                      type="button"
+                      disabled={action.targetKind === 'artifact' && !action.targetId}
+                      onClick={() => {
+                        if (action.targetKind === 'task' && action.targetId) selectTask(action.targetId)
+                        if (action.targetKind === 'project') {
+                          useUiShellStore.getState().setMainView('chat')
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-fg-subtle cursor-pointer"
+                    >
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {planHistory.length > 0 && (
+                <div className="space-y-1 border-t border-border pt-2">
+                  <p className="text-[11px] text-fg-subtle">计划变更历史</p>
+                  {planHistory.slice(0, 5).map((entry) => (
+                    <div key={entry.id} className="rounded-lg border border-border p-1.5 space-y-0.5">
+                      <p className="text-[10px] text-fg-muted">
+                        v{entry.previousVersion ?? '?'} → v{entry.version ?? '?'} · {entry.reason ?? '未记录原因'}
+                      </p>
+                      {entry.structuredDiff ? (
+                        entry.changes.map((change, index) => (
+                          <p key={`${entry.id}-${index}`} className="text-[10px] text-fg-subtle leading-snug">
+                            {change.summary}
+                          </p>
+                        ))
+                      ) : (
+                        <p className="text-[10px] text-fg-muted">{entry.note ?? '历史未记录'}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
           {quality && quality.checks.length > 0 && (
             <section aria-label="质量检查" className="rounded-xl bg-surface border border-border p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -343,9 +445,18 @@ export function TaskDetailDrawer() {
               {quality.checks.map((check) => (
                 <div key={check.reviewTaskId} className="rounded-lg border border-border p-2 space-y-1">
                   <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="text-foreground">{check.title}</span>
+                    <span className="text-foreground">
+                      {check.title}
+                      {check.required ? '（必需）' : '（建议）'}
+                    </span>
                     <span className="text-fg-subtle">{check.verdict ?? check.status}</span>
                   </div>
+                  <p className="text-[10px] text-fg-muted">
+                    候选 {check.candidateVersionNo != null ? `v${check.candidateVersionNo}` : '未绑定'}
+                    {check.attempt != null ? ` · 第 ${check.attempt} 次` : ''}
+                    {' · '}
+                    {check.reportRegistered ? '报告已登记' : '报告未登记'}
+                  </p>
                   {check.reason && <p className="text-[11px] text-warning-fg leading-snug">{check.reason}</p>}
                   <div className="flex items-center gap-3 text-[10px]">
                     <button type="button" className="text-info-fg cursor-pointer" onClick={() => selectTask(check.reviewTaskId)}>

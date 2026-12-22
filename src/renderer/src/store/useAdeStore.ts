@@ -44,6 +44,11 @@ import type {
 } from '@shared/contracts'
 import { REVIEW_CANDIDATE_CHANGED_PREFIX, isWorkflowAcceptedResult } from '@shared/contracts'
 import type { TaskCollaborationSummaryView } from '@shared/task-collaboration-view-contracts'
+import type {
+  PlanPatchHistoryEntryView,
+  TaskBoardSummaryView,
+  TaskWorkContextView
+} from '@shared/d5d-board-contracts'
 import { workflowDecisionRelayNote } from '../lib/workflow-decision'
 import type {
   WorkflowTaskActionInput,
@@ -116,6 +121,10 @@ interface AdeState {
   taskStopSummaryByTaskId: Record<string, TaskStopSummaryView>
   /** 宿主按当前候选 Run 产物清单计算的检查摘要，看板不依赖本地 Run 缓存 */
   taskCandidateCheckByTaskId: Record<string, TaskCandidateCheckSummaryView>
+  /** D5-D：看板只读摘要、任务工作上下文与计划变更历史缓存 */
+  taskBoardSummaryByTaskId: Record<string, TaskBoardSummaryView>
+  taskWorkContextByTaskId: Record<string, TaskWorkContextView>
+  taskPlanChangeHistoryByTaskId: Record<string, PlanPatchHistoryEntryView[]>
   /** 05D D4：工作流任务详情的只读状态视图缓存（taskId → 视图；null 表示没有运行） */
   workflowStatusByTaskId: Record<string, WorkflowTaskStatusView | null>
 
@@ -203,6 +212,9 @@ interface AdeState {
   /** 审查 FIX-05：一次 IPC 批量读取一组任务的停止风险摘要并合并进缓存；失败静默返回缓存值 */
   loadTaskStopSummaries: (taskIds: string[], options?: { force?: boolean }) => Promise<TaskStopSummaryView[]>
   loadTaskCandidateChecks: (taskIds: string[]) => Promise<TaskCandidateCheckSummaryView[]>
+  loadTaskBoardSummaries: (projectId: string, taskIds: string[]) => Promise<TaskBoardSummaryView[]>
+  loadTaskWorkContext: (projectId: string, taskId: string, runId?: string | null) => Promise<TaskWorkContextView | null>
+  loadTaskPlanChangeHistory: (projectId: string, taskId: string) => Promise<PlanPatchHistoryEntryView[]>
 
   // Runtime detection & binding actions
   /**
@@ -265,6 +277,24 @@ const candidateChecksInFlight = new Map<string, Promise<TaskCandidateCheckSummar
 const candidateCheckRequestByKey = new Map<string, number>()
 const candidateCheckRequestByTaskId = new Map<string, number>()
 let candidateCheckRequestSeq = 0
+const boardSummariesInFlight = new Map<string, Promise<TaskBoardSummaryView[]>>()
+const boardSummaryRequestByKey = new Map<string, number>()
+const boardSummaryRequestByTaskId = new Map<string, number>()
+let boardSummaryRequestSeq = 0
+const workContextRequests = new Map<string, number>()
+let workContextRequestSeq = 0
+const planChangeHistoryRequests = new Map<string, number>()
+let planChangeHistoryRequestSeq = 0
+
+/** D5-D：批量卡片摘要每批最多 100 张，随看板可见卡片增长按批请求。 */
+export function chunkTaskIds(taskIds: readonly string[], size = 100): string[][] {
+  const unique = [...new Set(taskIds.map((id) => String(id ?? '').trim()).filter(Boolean))].sort()
+  const chunks: string[][] = []
+  for (let start = 0; start < unique.length; start += Math.max(1, size)) {
+    chunks.push(unique.slice(start, start + Math.max(1, size)))
+  }
+  return chunks
+}
 
 // 05D D4 复审修正 D4-03：工作流状态视图的请求序号。同一个任务先后多次拉取（挂载、自动刷新、
 // 手动刷新、动作之后）时只让最后一次的结果落地——慢的旧请求回来得晚也不覆盖新状态。
@@ -356,6 +386,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
     taskCollaborationByTaskId: {},
     taskStopSummaryByTaskId: {},
     taskCandidateCheckByTaskId: {},
+    taskBoardSummaryByTaskId: {},
+    taskWorkContextByTaskId: {},
+    taskPlanChangeHistoryByTaskId: {},
     workflowStatusByTaskId: {},
 
     loading: false,
@@ -464,6 +497,9 @@ export const useAdeStore = create<AdeState>((set, get) => {
               taskCollaborationByTaskId: {},
               taskStopSummaryByTaskId: {},
     taskCandidateCheckByTaskId: {},
+              taskBoardSummaryByTaskId: {},
+              taskWorkContextByTaskId: {},
+              taskPlanChangeHistoryByTaskId: {},
               workflowStatusByTaskId: {}
             }
           : {})
@@ -1145,6 +1181,88 @@ export const useAdeStore = create<AdeState>((set, get) => {
       })()
       candidateChecksInFlight.set(key, request)
       return request
+    },
+
+    loadTaskBoardSummaries: async (projectId: string, taskIds: string[]) => {
+      const chunks = chunkTaskIds(taskIds, 100)
+      const uniqueIds = chunks.flat()
+      if (!projectId || uniqueIds.length === 0 || typeof window === 'undefined' || !window.ade) return []
+      const key = `${projectId}:${uniqueIds.join(',')}`
+      const inFlight = boardSummariesInFlight.get(key)
+      if (inFlight) return inFlight
+      const requestSeq = ++boardSummaryRequestSeq
+      boardSummaryRequestByKey.set(key, requestSeq)
+      for (const taskId of uniqueIds) boardSummaryRequestByTaskId.set(taskId, requestSeq)
+      const request = (async (): Promise<TaskBoardSummaryView[]> => {
+        try {
+          const responses = await Promise.all(
+            chunks.map((chunk) => window.ade.tasks.boardSummaries(projectId, chunk))
+          )
+          const summaries = responses.flat()
+          set((s) => {
+            const next = { ...s.taskBoardSummaryByTaskId }
+            for (const summary of summaries) {
+              if (boardSummaryRequestByTaskId.get(summary.taskId) === requestSeq) {
+                next[summary.taskId] = summary
+              }
+            }
+            return { taskBoardSummaryByTaskId: next }
+          })
+          return summaries
+        } catch {
+          const current = get().taskBoardSummaryByTaskId
+          return uniqueIds.flatMap((id) => (current[id] ? [current[id]] : []))
+        } finally {
+          if (boardSummaryRequestByKey.get(key) === requestSeq) {
+            boardSummariesInFlight.delete(key)
+            boardSummaryRequestByKey.delete(key)
+          }
+        }
+      })()
+      boardSummariesInFlight.set(key, request)
+      return request
+    },
+
+    loadTaskWorkContext: async (projectId: string, taskId: string, runId?: string | null) => {
+      if (!projectId || !taskId || typeof window === 'undefined' || !window.ade) return null
+      const key = `${projectId}:${taskId}:${runId ?? ''}`
+      const requestSeq = ++workContextRequestSeq
+      workContextRequests.set(key, requestSeq)
+      try {
+        const context = await window.ade.tasks.workContext(projectId, taskId, runId)
+        if (workContextRequests.get(key) === requestSeq && context) {
+          set((s) => ({
+            taskWorkContextByTaskId: {
+              ...s.taskWorkContextByTaskId,
+              [taskId]: context
+            }
+          }))
+        }
+        return context
+      } catch {
+        return null
+      }
+    },
+
+    loadTaskPlanChangeHistory: async (projectId: string, taskId: string) => {
+      if (!projectId || !taskId || typeof window === 'undefined' || !window.ade) return []
+      const key = `${projectId}:${taskId}`
+      const requestSeq = ++planChangeHistoryRequestSeq
+      planChangeHistoryRequests.set(key, requestSeq)
+      try {
+        const history = await window.ade.tasks.planChangeHistory(projectId, { taskId })
+        if (planChangeHistoryRequests.get(key) === requestSeq) {
+          set((s) => ({
+            taskPlanChangeHistoryByTaskId: {
+              ...s.taskPlanChangeHistoryByTaskId,
+              [taskId]: history
+            }
+          }))
+        }
+        return history
+      } catch {
+        return []
+      }
     },
 
     detectRuntimes: async (options) => {

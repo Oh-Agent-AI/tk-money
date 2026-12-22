@@ -101,6 +101,8 @@ import {
 import { getTaskCollaborationSummary } from './db/task-collaboration-views'
 import { getTasksStopSummary } from './db/stop-block-guard'
 import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
+import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-views'
+import { getPlanPatchHistory } from './db/plan-change-history'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -866,6 +868,32 @@ export function createUtilityRuntime(options?: {
         const rawIds = Array.isArray(rec.taskIds) ? rec.taskIds : Array.isArray(params) ? params : []
         const ids = rawIds.filter((id): id is string => typeof id === 'string').slice(0, 5000)
         return getTasksCandidateCheckSummary(store, ids)
+      }
+
+      // D5-D：看板只读投影、工作上下文与计划变更历史（查询只读，不创建质检实例、不写审计）
+      case IPC_CHANNELS.TASKS_BOARD_SUMMARIES: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const rawIds = Array.isArray(rec.taskIds) ? rec.taskIds : []
+        const ids = rawIds.filter((id): id is string => typeof id === 'string').slice(0, 500)
+        return getTasksBoardSummaries(store, projectId, ids)
+      }
+
+      case IPC_CHANNELS.TASKS_WORK_CONTEXT: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const taskId = String(rec.taskId ?? '').trim()
+        const runId = typeof rec.runId === 'string' && rec.runId.trim() ? rec.runId.trim() : null
+        return getTaskWorkContext(store, projectId, taskId, runId)
+      }
+
+      case IPC_CHANNELS.TASKS_PLAN_CHANGE_HISTORY: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        return getPlanPatchHistory(store, projectId, {
+          taskId: typeof rec.taskId === 'string' ? rec.taskId : null,
+          planId: typeof rec.planId === 'string' ? rec.planId : null
+        })
       }
 
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行

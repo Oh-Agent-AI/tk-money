@@ -154,9 +154,20 @@ function evaluateUpstream(
   return null
 }
 
+export interface EvaluateDependencyOptions {
+  /** 看板只读投影传 false：缺质检实例时返回等待绑定，不创建实例、不重开质检任务。 */
+  bindReviewCandidates?: boolean
+}
+
 /** Shared by task selection and every execution entry that rechecks the current graph. */
-export function evaluateDependency(store: AdeStore, task: Task): DependencyDecision {
-  const reviewBlock = reviewCandidateBlockReason(store, task)
+export function evaluateDependency(
+  store: AdeStore,
+  task: Task,
+  options: EvaluateDependencyOptions = {}
+): DependencyDecision {
+  const reviewBlock = reviewCandidateBlockReason(store, task, undefined, {
+    bind: options.bindReviewCandidates !== false
+  })
   if (reviewBlock) {
     return {
       satisfied: false,

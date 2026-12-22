@@ -22,6 +22,7 @@ import { collaborationCardLine } from './board-collaboration'
 import { useCollaborationSummaries } from './useCollaborationSummaries'
 import { useTaskStopSummaries } from './useTaskStopSummaries'
 import { useTaskCandidateChecks } from './useTaskCandidateChecks'
+import { useTaskBoardSummaries } from './useTaskBoardSummaries'
 
 const EMPTY_PROJECT_TEXT = '还没有任务。在对话里告诉 Bot 这周的目标，它会拆出任务。'
 
@@ -37,6 +38,8 @@ export function BoardView() {
   // V1.5-02：扩展卡片协作行，独立开关默认关闭，与 boardStages 并列
   const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
   const setBoardCollaboration = useUiShellStore((s) => s.setBoardCollaboration)
+  const boardD5D = useUiShellStore((s) => s.boardD5D)
+  const setBoardD5D = useUiShellStore((s) => s.setBoardD5D)
 
   const [filterAccountId, setFilterAccountId] = useState('all')
   const [filterAssignee, setFilterAssignee] = useState('all')
@@ -61,6 +64,7 @@ export function BoardView() {
   // FIX-05：六阶段开启时批量取宿主未解决停止摘要（一次 IPC 返回整批，不逐卡请求）
   const taskStopSummaryByTaskId = useTaskStopSummaries(boardStages, scopedTasks)
   const taskCandidateCheckByTaskId = useTaskCandidateChecks(boardStages, scopedTasks, assets)
+  const taskBoardSummaryByTaskId = useTaskBoardSummaries(boardD5D, scopedTasks)
 
   // 六阶段投影（V1.5-01）：boardStages 开启时替代四列。阶段是只读投影，不写回 TaskStatus
   const stageModel = useMemo(
@@ -166,6 +170,7 @@ export function BoardView() {
                 )
               : null
           }
+          workSummary={boardD5D ? taskBoardSummaryByTaskId[task.id] ?? null : null}
         />
       )
     })
@@ -255,6 +260,16 @@ export function BoardView() {
             className="accent-primary cursor-pointer"
           />
           <span>协作卡片</span>
+        </label>
+
+        <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover transition-colors">
+          <input
+            type="checkbox"
+            checked={boardD5D}
+            onChange={(e) => setBoardD5D(e.target.checked)}
+            className="accent-primary cursor-pointer"
+          />
+          <span>就绪与版本</span>
         </label>
 
         {stageModel && (

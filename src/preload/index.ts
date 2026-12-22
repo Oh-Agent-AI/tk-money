@@ -187,6 +187,12 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_STOP_SUMMARIES, { taskIds }),
     candidateCheckSummaries: (taskIds: string[]) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_CANDIDATE_CHECK_SUMMARIES, { taskIds }),
+    boardSummaries: (projectId: string, taskIds: string[]) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_BOARD_SUMMARIES, { projectId, taskIds }),
+    workContext: (projectId: string, taskId: string, runId?: string | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORK_CONTEXT, { projectId, taskId, runId }),
+    planChangeHistory: (projectId: string, options?: { taskId?: string | null; planId?: string | null }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_PLAN_CHANGE_HISTORY, { projectId, ...options }),
     // 05D D4：工作流任务详情的只读状态视图与受控动作（宿主按任务归属再校验一遍）
     workflowStatus: (taskId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_STATUS, { taskId }),

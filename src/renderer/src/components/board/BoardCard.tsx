@@ -5,6 +5,8 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { ROLE_META, TASK_TYPE_LABEL } from '@renderer/components/task-card/meta'
 import { formatShortTime } from './board-columns'
 import type { CollaborationLine } from './board-collaboration'
+import type { TaskBoardSummaryView } from '@shared/d5d-board-contracts'
+import { boardWorkCountText, boardWorkReasonText } from './board-work-copy'
 
 const CARD_PRIORITY_BADGE: Record<TaskPriority, string> = {
   P0: 'bg-danger-surface text-danger-fg border-danger-fg/30',
@@ -22,6 +24,8 @@ interface BoardCardProps {
   attention?: boolean
   /** V1.5-02 扩展卡片协作行（主责人 / 实际 Runtime / 活跃协作者数）；boardCollaboration 开启时提供 */
   collaboration?: CollaborationLine | null
+  /** D5-D 只读看板摘要：关键原因与依赖/输入/检查计数 */
+  workSummary?: TaskBoardSummaryView | null
 }
 
 export function BoardCard({
@@ -30,10 +34,13 @@ export function BoardCard({
   skuCode,
   stageNote,
   attention,
-  collaboration
+  collaboration,
+  workSummary
 }: BoardCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
   const isWaiting = task.status === 'needs_you' || Boolean(task.blockedReason)
+  const workReason = boardWorkReasonText(workSummary)
+  const workCount = boardWorkCountText(workSummary)
 
   const openTask = (): void => {
     useAdeStore.getState().selectTask(task.id)
@@ -107,6 +114,20 @@ export function BoardCard({
           )}
           {stageNote && <span className="min-w-0 truncate">{stageNote}</span>}
         </p>
+      )}
+
+      {workSummary && (workReason || workCount) && (
+        <div className="space-y-0.5 text-[10px] leading-snug" data-testid={`board-work-${task.id}`}>
+          {workReason && (
+            <p
+              className={`min-w-0 truncate ${workSummary.primaryReason.kind === 'ready' ? 'text-fg-muted' : 'text-warning-fg'}`}
+              title={workReason}
+            >
+              {workReason}
+            </p>
+          )}
+          {workCount && <p className="min-w-0 truncate text-fg-subtle" title={workCount}>{workCount}</p>}
+        </div>
       )}
 
       <div className="flex items-center gap-1.5 flex-wrap text-[10px]">

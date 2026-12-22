@@ -104,6 +104,11 @@ import type {
 } from './manager-contracts'
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from './work-order-view-contracts'
 import type { TaskCollaborationSummaryView } from './task-collaboration-view-contracts'
+import type {
+  PlanPatchHistoryEntryView,
+  TaskBoardSummaryView,
+  TaskWorkContextView
+} from './d5d-board-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
   WorkOrderAcceptanceView,
@@ -187,6 +192,10 @@ export const IPC_CHANNELS = {
   TASKS_COLLABORATION_SUMMARY: 'ade:tasks:collaborationSummary',
   TASKS_STOP_SUMMARIES: 'ade:tasks:stopSummaries',
   TASKS_CANDIDATE_CHECK_SUMMARIES: 'ade:tasks:candidateCheckSummaries',
+  // D5-D：动态任务看板只读投影、工作上下文与计划变更历史（不创建质检实例、不写库）
+  TASKS_BOARD_SUMMARIES: 'ade:tasks:boardSummaries',
+  TASKS_WORK_CONTEXT: 'ade:tasks:workContext',
+  TASKS_PLAN_CHANGE_HISTORY: 'ade:tasks:planChangeHistory',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -441,6 +450,12 @@ export interface AdeRendererApi {
     stopSummaries(taskIds: string[]): Promise<TaskStopSummaryView[]>
     /** 宿主按当前候选及其 Run 产物清单批量计算检查状态，看板不依赖详情页 Run 缓存。 */
     candidateCheckSummaries(taskIds: string[]): Promise<TaskCandidateCheckSummaryView[]>
+    /** D5-D：批量只读看板摘要（依赖计数、首要原因、输入端口、质检计数；不写库）。 */
+    boardSummaries(projectId: string, taskIds: string[]): Promise<TaskBoardSummaryView[]>
+    /** D5-D：任务工作上下文（上下游、输入版本、质检与可用动作）。 */
+    workContext(projectId: string, taskId: string, runId?: string | null): Promise<TaskWorkContextView | null>
+    /** D5-D：只从成功回执投影的计划变更历史；旧记录标「历史未记录」。 */
+    planChangeHistory(projectId: string, options?: { taskId?: string | null; planId?: string | null }): Promise<PlanPatchHistoryEntryView[]>
     /**
      * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
      * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。

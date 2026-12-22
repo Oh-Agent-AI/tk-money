@@ -209,3 +209,51 @@
 | D5 + 原生执行器 + 普通通用执行器/契约定向回归（23 文件） | 269/269 通过 |
 | 第一轮复审专项 `v15-05d-d5-c-review-fixes.test.ts` | 9/9 通过，含 C-05 真实执行器集成链路 |
 | 全量 `vitest run` | 2521 通过 / 4 跳过 / 2 失败，501.21 秒；2 项均为既有 macOS 路径与固定时钟基线失败 |
+
+
+## D5-D · 动态任务看板、任务评论与工作交接
+
+状态：已开始实施。本批完成 D-A 只读看板与 D-B 质检/计划差异的离线实现；D-C 评论、D-D 交接与 D-E 联合验收尚未开始（等待 DE-Base/E1 共享消息入口）。
+
+基线：`dev` `87d6451`，`SCHEMA_VERSION=45`（v45 为 D5-C `task_quality_reviews_v45`）；D5-D 本批未新增迁移。
+
+| 项目 | 证据 |
+|---|---|
+| 纯读拆分 | `reviewCandidateBlockReason` 增加只读模式，缺实例返回「等待绑定」；`taskQualityAcceptanceBlockers` 增加 `bind:false`；`taskQualitySummary` 的质检链路不再创建实例、重开 Q 或写审计；写入口仍由状态流转、Plan Patch 与 Workflow 同步按原事务绑定 |
+| 看板摘要 | `getTasksBoardSummaries` 按项目批量投影依赖 x/y（唯一上游计数）、主要理由与优先级、输入端口版本（计划/实际快照/上游当前）、质检计数、讨论与交接占位；`TASKS_BOARD_SUMMARIES` 每批 100 张，渲染层按 taskId 防乱序覆盖 |
+| 工作上下文 | `getTaskWorkContext` 返回上下游、输入端口、质检检查（必需性/候选版本/attempt/报告是否登记）、可用动作与交接占位；`TASKS_WORK_CONTEXT` |
+| 看板卡片与详情 | 项目看板与全局看板新增「就绪与版本」开关，共用 `useTaskBoardSummaries` 与卡片关键原因/计数字段；任务详情新增工作上下文与计划变更历史区域 |
+| 计划变更历史 | `applyPlanPatch` 成功审计补充最小前后任务快照与 patch 原因；`getPlanPatchHistory` 仅从 `manager.plan_patch_applied` 成功回执投影，旧记录无结构化差异时标记「历史未记录」；`TASKS_PLAN_CHANGE_HISTORY` |
+
+### D5-D 验收用例对照（本批）
+
+| ID | 覆盖 |
+|---|---|
+| BD01 | 三个上游按签收顺序投影 0/3、1/3、2/3、3/3，与 `evaluateDependency` 资格一致 |
+| BD02 | 同上游双端口只计一次上游、端口分列；旧 `parentTaskId` 单父仍可见 |
+| BD03 | 普通等待不算故障，上游失败/取消与无权输入给出原因和恢复入口，停止未核实优先 |
+| BD04 | 看板摘要、工作上下文与候选摘要判据一致；连续查询业务表计数零变化 |
+| BD05 | 计划 v2 / 实际快照 v2 / 上游当前 v3 显示换版；无快照显示未知，不用当前版本补写 |
+| BD06 | 250 张卡按 100/100/50 分批请求；旧请求迟到不覆盖同一任务新结果，仍写入其他任务 |
+| BD07 | Q done + changes_required 不放行；建议性检查不进入必需分母；质检视图显示必需性、候选版本与报告登记 |
+| BD08 | 目标换版后旧实例 pass 不显示为当前通过，给出 `REVIEW_TARGET_STALE` 与重新绑定原因 |
+| BD09 | 缺实例与旧实例连续查询三处视图：实例、任务、审计、运行、费用零变化 |
+| BD10 | 成功改图生成结构化前后差异；旧版本迟到补丁被拒且不写历史；旧记录标「历史未记录」 |
+
+### D5-D 本批验证命令与结果
+
+环境：macOS，Node `v24.22.3`。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | 通过 |
+| `pnpm run build` | 通过 |
+| `pnpm test v15-05d-d5-d-board-views d5d-board-store` | 2 文件 11/11 通过 |
+| `pnpm test v15-05d-d5 v15-02-collaboration-card board-stages board-collaboration` | 22 文件 218/218 通过 |
+| 全量 `pnpm test` | 2497 通过 / 32 跳过 / 9 失败（520.53 秒）：7 项为 PATH 未包含 `/tmp/tk-review-bin/ffmpeg`；补齐 PATH 后相关 9 个文件 117/117 通过（1 跳过）。余下 2 项为既有基线失败：macOS `/var` 路径断言（`r4-aa08-executor-wiring`）与固定时钟租约断言（`rel-05-native-resources`） |
+
+### D5-D 未完成 / 边界
+
+- D-C 任务评论/回复/引用/时间线、D-D 工作交接与 D-E 联合验收未实施；共享消息表与 DE-Base 仍待按 D5-E §3 落地。
+- 计划改图预览差异尚未提供独立预览入口，当前仅从成功回执投影前后差异与历史；被拒/过期提议不进入历史。
+- 桌面实际操作（HD1–HD5）与真实 Runtime 接力尚未执行；本批未产生真实调用费用。

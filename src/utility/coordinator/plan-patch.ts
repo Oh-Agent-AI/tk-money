@@ -8,6 +8,7 @@
 import type { PlanPatch, GoalRef, ManagerPlanItem } from '../../shared/manager-contracts'
 import type { WorkflowBinding } from '../../shared/execution-contract'
 import type { ReviewTarget } from '../../shared/review-quality'
+import type { PlanTaskSnapshotView } from '../../shared/d5d-board-contracts'
 import type {
   CreateTaskInput,
   SkillMeta,
@@ -300,6 +301,35 @@ function lockPlanForPatch(store: AdeStore, projectId: string, patch: PlanPatch):
     }
     throw error
   }
+}
+
+function minimalPlanTaskSnapshots(
+  store: AdeStore,
+  projectId: string,
+  taskIds: readonly string[],
+  keyByTaskId: ReadonlyMap<string, string>
+): PlanTaskSnapshotView[] {
+  const projectTasks = store.listTasks(projectId)
+  const snapshots: PlanTaskSnapshotView[] = []
+  for (const taskId of [...new Set(taskIds)]) {
+    const task = store.getTask(taskId)
+    if (!task || task.projectId !== projectId) continue
+    snapshots.push({
+      taskId: task.id,
+      key: keyByTaskId.get(task.id) ?? null,
+      title: task.title,
+      status: task.status,
+      priority: task.priority,
+      dependsOnTaskIds: store.listTaskDependencies(task.id).map((dependency) => dependency.upstreamTaskId),
+      inputPorts: (task.execution?.artifactBindings ?? []).map((binding) => binding.port).sort(),
+      requiredCheckTaskIds: projectTasks
+        .filter((candidate) => candidate.reviewTarget?.targetTaskId === task.id && candidate.reviewTarget.required)
+        .map((candidate) => candidate.id)
+        .sort(),
+      estimatedCostUsd: task.estimatedCostUsd
+    })
+  }
+  return snapshots
 }
 
 const PENDING_PATCH_KEYS = new Set([
@@ -637,6 +667,7 @@ export function applyPlanPatch(
         }
       }
       options.beforeWrite?.()
+      const beforeSnapshot = minimalPlanTaskSnapshots(store, projectId, plan.taskIds, keyByTaskId)
 
       for (const update of taskUpdates) store.updateTask(update)
       for (const cancellation of cancellations) {
@@ -837,6 +868,9 @@ export function applyPlanPatch(
         )
       }
       if (newKeyEntries.length > 0) savePlanTaskKeys(store, patch.planId, newKeyEntries)
+      const finalKeyByTaskId = new Map(keyByTaskId)
+      for (const [key, taskId] of keyMap) finalKeyByTaskId.set(taskId, key)
+      const afterSnapshot = minimalPlanTaskSnapshots(store, projectId, taskIds, finalKeyByTaskId)
       store.recordAudit({
         projectId,
         actor: 'manager',
@@ -848,9 +882,13 @@ export function applyPlanPatch(
           planId: patch.planId,
           previousVersion: plan.version,
           version,
+          patchReason: patch.reason,
           changes: patch.changes,
           addedTaskIds,
-          changedTaskIds
+          changedTaskIds,
+          affectedTaskIds: [...new Set([...addedTaskIds, ...changedTaskIds])],
+          before: beforeSnapshot,
+          after: afterSnapshot
         })
       })
       return {

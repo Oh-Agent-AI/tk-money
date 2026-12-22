@@ -40,6 +40,9 @@ import { useTaskStopSummaries } from '@renderer/components/board/useTaskStopSumm
 import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
 import { collaborationCardLine, type CollaborationLine } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
+import { useTaskBoardSummaries } from '@renderer/components/board/useTaskBoardSummaries'
+import type { TaskBoardSummaryView } from '@shared/d5d-board-contracts'
+import { boardWorkCountText, boardWorkReasonText } from '@renderer/components/board/board-work-copy'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
@@ -107,6 +110,7 @@ interface PortfolioTaskCardProps {
   attention?: boolean
   /** V1.5-02 扩展卡片协作行；boardCollaboration 开启时提供 */
   collaboration?: CollaborationLine | null
+  workSummary?: TaskBoardSummaryView | null
   onOpenTask: (task: Task) => void
 }
 
@@ -118,10 +122,13 @@ function PortfolioTaskCard({
   stageNote,
   attention,
   collaboration,
+  workSummary,
   onOpenTask
 }: PortfolioTaskCardProps) {
   const roleMeta = ROLE_META[task.agentRole]
   const isWaiting = task.status === 'needs_you' || Boolean(task.blockedReason)
+  const workReason = boardWorkReasonText(workSummary)
+  const workCount = boardWorkCountText(workSummary)
 
   const handleKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
@@ -211,6 +218,20 @@ function PortfolioTaskCard({
           )}
           {stageNote && <span className="min-w-0 truncate" title={stageNote}>{stageNote}</span>}
         </p>
+      )}
+
+      {workSummary && (workReason || workCount) && (
+        <div className="space-y-0.5 text-[10px] leading-snug" data-testid={`board-work-${task.id}`}>
+          {workReason && (
+            <p
+              className={`min-w-0 truncate ${workSummary.primaryReason.kind === 'ready' ? 'text-fg-muted' : 'text-warning-fg'}`}
+              title={workReason}
+            >
+              {workReason}
+            </p>
+          )}
+          {workCount && <p className="min-w-0 truncate text-fg-subtle" title={workCount}>{workCount}</p>}
+        </div>
       )}
 
       {isWaiting && (
@@ -310,6 +331,8 @@ export function GlobalPortfolioBoard() {
   // V1.5-02：扩展卡片协作行，独立开关默认关闭，与 boardStages 并列
   const boardCollaboration = useUiShellStore((s) => s.boardCollaboration)
   const setBoardCollaboration = useUiShellStore((s) => s.setBoardCollaboration)
+  const boardD5D = useUiShellStore((s) => s.boardD5D)
+  const setBoardD5D = useUiShellStore((s) => s.setBoardD5D)
   const taskRunsByTaskId = useAdeStore((s) => s.taskRunsByTaskId)
 
   const [filterProjectId, setFilterProjectId] = useState<string>('all')
@@ -427,6 +450,7 @@ export function GlobalPortfolioBoard() {
 
   // V1.5-02：开关开启时取协作摘要（缺的补上，运行证据变了重读）；关闭时不发请求
   const taskCollaborationByTaskId = useCollaborationSummaries(boardCollaboration, scopedTasks)
+  const taskBoardSummaryByTaskId = useTaskBoardSummaries(boardD5D, scopedTasks)
 
   const focusFilteredIds = useMemo(() => {
     if (!stageModel || !focusFilter) return null
@@ -549,6 +573,7 @@ export function GlobalPortfolioBoard() {
                 )
               : null
           }
+          workSummary={boardD5D ? taskBoardSummaryByTaskId[task.id] ?? null : null}
           onOpenTask={handleOpenTask}
         />
       )
@@ -841,6 +866,16 @@ export function GlobalPortfolioBoard() {
                   className="cursor-pointer"
                 />
                 <span>协作卡片</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-fg-subtle cursor-pointer select-none px-2 py-1 rounded-lg hover:bg-hover">
+                <input
+                  type="checkbox"
+                  checked={boardD5D}
+                  onChange={(e) => setBoardD5D(e.target.checked)}
+                  className="cursor-pointer"
+                />
+                <span>就绪与版本</span>
               </label>
 
               {stageModel && (

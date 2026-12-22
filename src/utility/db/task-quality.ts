@@ -204,7 +204,8 @@ export function bindTaskReviewCandidates(
 export function reviewCandidateBlockReason(
   store: AdeStore,
   reviewTask: Task,
-  projectTasks?: readonly Task[]
+  projectTasks?: readonly Task[],
+  options: { bind?: boolean } = {}
 ): string | null {
   const review = reviewTask.reviewTarget
   if (!review) return null
@@ -213,13 +214,21 @@ export function reviewCandidateBlockReason(
   if (target.status === 'cancelled') return '质检目标已取消，不能继续读取或派发检查'
   if (target.status === 'done' && review.required) return 'REVIEW_TARGET_STALE：目标已签收，必需质检不能追溯追加'
   if (target.status !== 'review' && target.status !== 'done') return `等待候选：目标「${target.title}」当前状态为 ${target.status}`
-  const active = bindTaskReviewCandidates(store, target.id, projectTasks).find((instance) => instance.reviewTaskId === reviewTask.id)
+  const currentRef = reviewCandidateReference(store, target.id)
+  let active: TaskReviewInstance | undefined
+  if (options.bind === false) {
+    const snapshot = candidateSnapshot(store, target)
+    const existing = listTaskReviewInstances(store, { reviewTaskId: reviewTask.id, activeOnly: true })[0]
+    active = existing && snapshot && existing.candidateRef === snapshot.ref ? existing : undefined
+  } else {
+    active = bindTaskReviewCandidates(store, target.id, projectTasks).find((instance) => instance.reviewTaskId === reviewTask.id)
+  }
   if (!active) {
     const latest = listTaskReviewInstances(store, { reviewTaskId: reviewTask.id })[0]
     if (latest?.status === 'cancelled') return 'INPUT_SHARE_DENIED：当前候选的质检读取授权已撤销，需要人工重新授权'
+    if (options.bind === false) return '等待绑定：当前候选尚未绑定质检实例'
     return '等待候选：当前候选无法形成完整、唯一的质检绑定'
   }
-  const currentRef = reviewCandidateReference(store, target.id)
   if (currentRef !== active.candidateRef) return 'REVIEW_TARGET_STALE：目标候选已换版，请按新实例检查'
   return null
 }
@@ -508,7 +517,7 @@ export function taskQualityAcceptanceBlockers(
   store: AdeStore,
   targetTaskId: string,
   projectTasks?: readonly Task[],
-  options: { verifyFiles?: boolean } = {}
+  options: { verifyFiles?: boolean; bind?: boolean } = {}
 ): TaskQualityBlocker[] {
   const target = store.getTask(targetTaskId)
   if (!target) return []
@@ -516,7 +525,7 @@ export function taskQualityAcceptanceBlockers(
     task.reviewTarget?.targetTaskId === target.id && task.reviewTarget.required
   )
   if (reviewers.length === 0) return []
-  bindTaskReviewCandidates(store, target.id, projectTasks)
+  if (options.bind !== false) bindTaskReviewCandidates(store, target.id, projectTasks)
   const currentRef = reviewCandidateReference(store, target.id)
   const blockers: TaskQualityBlocker[] = []
   for (const reviewer of reviewers) {
@@ -600,7 +609,7 @@ export function taskQualitySummary(
   projectTasks?: readonly Task[]
 ): TaskQualitySummaryView | undefined {
   if (task.reviewTarget) {
-    const reason = reviewCandidateBlockReason(store, task, projectTasks)
+    const reason = reviewCandidateBlockReason(store, task, projectTasks, { bind: false })
     const instance = listTaskReviewInstances(store, { reviewTaskId: task.id, activeOnly: true })[0]
     return {
       requiredTotal: 0,
@@ -612,6 +621,9 @@ export function taskQualitySummary(
         status: task.status,
         verdict: instance?.verdict ?? null,
         reportArtifactId: instance?.reportArtifactId ?? null,
+        candidateVersionNo: instance?.candidateVersionNo ?? null,
+        attempt: instance?.attempt ?? null,
+        reportRegistered: Boolean(instance?.reportArtifactId),
         reason
       }],
       blockers: []
@@ -619,7 +631,7 @@ export function taskQualitySummary(
   }
   const reviewers = (projectTasks ?? store.listTasks(task.projectId)).filter((candidate) => candidate.reviewTarget?.targetTaskId === task.id)
   if (reviewers.length === 0) return undefined
-  const blockers = taskQualityAcceptanceBlockers(store, task.id, projectTasks)
+  const blockers = taskQualityAcceptanceBlockers(store, task.id, projectTasks, { bind: false })
   const blockerByReview = new Map(blockers.map((blocker) => [blocker.reviewTaskId, blocker]))
   const checks = reviewers.map((reviewer) => {
     const instance = listTaskReviewInstances(store, { reviewTaskId: reviewer.id, activeOnly: true })[0]
@@ -630,6 +642,9 @@ export function taskQualitySummary(
       status: reviewer.status,
       verdict: instance?.verdict ?? null,
       reportArtifactId: instance?.reportArtifactId ?? null,
+      candidateVersionNo: instance?.candidateVersionNo ?? null,
+      attempt: instance?.attempt ?? null,
+      reportRegistered: Boolean(instance?.reportArtifactId),
       reason: blockerByReview.get(reviewer.id)?.reason ?? null
     }
   })
