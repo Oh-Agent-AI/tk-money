@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type { RuntimeSource } from '../../shared/contracts'
 import { DSH_PROVISIONED_CREDENTIAL_KEYS } from '../../shared/dsh-credentials'
@@ -25,6 +34,10 @@ export type DshSourcePreference = 'auto' | 'bundled' | 'external'
 export const DSH_SOURCE_ENV = 'TK_MONEY_DSH_SOURCE'
 /** 主进程/测试注入的内置 runtime 暂存根目录；未设置时按 resourcesPath / cwd 约定推断。 */
 export const DSH_BUNDLED_DIR_ENV = 'ADE_DSH_RUNTIME_DIR'
+/** 宿主注入 ADE 共享 Node 可执行文件绝对路径的环境变量（manifest nodeSource='shared' 时使用）。 */
+export const DSH_SHARED_NODE_EXECUTABLE_ENV = 'ADE_DSH_NODE_EXECUTABLE'
+/** 共享 Node 在 manifest 中的固定标记：nodeSource='shared' 且 nodeExecutable='shared'。 */
+export const BUNDLED_DSH_NODE_SOURCE_SHARED = 'shared'
 
 export const BUNDLED_DSH_DIR_NAME = 'dsh-runtime'
 export const BUNDLED_DSH_MANIFEST_FILENAME = 'manifest.json'
@@ -68,8 +81,13 @@ export interface BundledDshManifest {
   platform: string
   /** 相对内置根目录的 DSH CLI JS 入口（@deepseek-ai/dsh/lib/bin.js）。 */
   entry: string
-  /** 相对内置根目录的独立 Node 可执行文件。 */
+  /**
+   * 旧版私有 Node：相对内置根目录的独立 Node 可执行文件（nodeSource 省略）。
+   * 共享 Node：固定字符串 'shared'，且必须同时声明 nodeSource='shared'。
+   */
   nodeExecutable: string
+  /** 省略或 'private' 表示 runtime 内私有 Node；'shared' 表示使用宿主注入的 ADE 共享 Node。 */
+  nodeSource?: typeof BUNDLED_DSH_NODE_SOURCE_SHARED | 'private'
 }
 
 export interface BundledDshInspection {
@@ -116,6 +134,14 @@ export interface ResolveDshRuntimeOptions {
   dataDir?: string
   /** 外部 DSH 查找（桌面版 / PATH / npm），由 cli-detector 注入以免循环依赖。 */
   findExternal: () => ResolvedCommand | null
+  /** 宿主提供的共享 Node 绝对路径（优先于 env.ADE_DSH_NODE_EXECUTABLE）。 */
+  sharedNodeExecutable?: string
+}
+
+export interface InspectBundledDshOptions {
+  env?: NodeJS.ProcessEnv
+  /** 宿主提供的共享 Node 绝对路径（优先于 env.ADE_DSH_NODE_EXECUTABLE）。 */
+  sharedNodeExecutable?: string
 }
 
 export function dshPlatformKey(
@@ -348,13 +374,51 @@ function resolveInsideRoot(root: string, relativePath: string): string | null {
 }
 
 /**
+ * 校验宿主注入的共享 Node 路径。版本与哈希由 staging/packaging 层固定；
+ * 运行时这里只接受显式提供的绝对路径，并核对普通文件存在与 POSIX 执行权限。
+ */
+function resolveSharedNodePath(
+  platform: NodeJS.Platform,
+  options: InspectBundledDshOptions
+): { path: string | null; error: string | null } {
+  const env = options.env ?? process.env
+  const raw =
+    options.sharedNodeExecutable !== undefined
+      ? options.sharedNodeExecutable
+      : env[DSH_SHARED_NODE_EXECUTABLE_ENV]
+  const candidate = typeof raw === 'string' ? raw.trim() : ''
+  if (!candidate) {
+    return {
+      path: null,
+      error: `TK-Money 内置 DSH 声明共享 Node（nodeSource=shared），但宿主未提供共享 Node 可执行文件（请通过 sharedNodeExecutable 或环境变量 ${DSH_SHARED_NODE_EXECUTABLE_ENV} 提供绝对路径）`
+    }
+  }
+  if (!isAbsolute(candidate)) {
+    return { path: null, error: `共享 Node 可执行文件必须是绝对路径，拒绝相对路径：${candidate}` }
+  }
+  const nodePath = resolve(candidate)
+  if (!isFile(nodePath)) {
+    return { path: null, error: `共享 Node 可执行文件不存在或不是普通文件：${nodePath}` }
+  }
+  if (platform !== 'win32') {
+    try {
+      accessSync(nodePath, constants.X_OK)
+    } catch {
+      return { path: null, error: `共享 Node 可执行文件不可执行（缺少执行权限）：${nodePath}` }
+    }
+  }
+  return { path: nodePath, error: null }
+}
+
+/**
  * 校验一个暂存的内置 DSH 候选。纯读取，不启动任何进程、不改目录。
  * 任一必需字段/文件不满足都返回 ok:false；调用方必须把它当作 fail-closed。
  */
 export function inspectBundledDsh(
   root: string,
   platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch
+  arch: string = process.arch,
+  options: InspectBundledDshOptions = {}
 ): BundledDshInspection {
   const manifestPath = join(root, BUNDLED_DSH_MANIFEST_FILENAME)
   const fail = (error: string, version: string | null = null): BundledDshInspection => ({
@@ -419,21 +483,47 @@ export function inspectBundledDsh(
   const entryRaw = typeof manifest.entry === 'string' ? manifest.entry.trim() : ''
   const nodeRaw = typeof manifest.nodeExecutable === 'string' ? manifest.nodeExecutable.trim() : ''
   const entry = resolveInsideRoot(root, entryRaw)
-  const nodeExecutable = resolveInsideRoot(root, nodeRaw)
   if (!entry) {
     return fail(`TK-Money 内置 DSH manifest entry 无效（必须是根目录内的相对路径）：${entryRaw || '缺失'}`, version)
-  }
-  if (!nodeExecutable) {
-    return fail(
-      `TK-Money 内置 DSH manifest nodeExecutable 无效（必须是根目录内的相对路径）：${nodeRaw || '缺失'}`,
-      version
-    )
   }
   if (!isFile(entry)) {
     return fail(`TK-Money 内置 DSH 入口不存在：${entry}`, version)
   }
-  if (!isFile(nodeExecutable)) {
-    return fail(`TK-Money 内置 DSH 的 Node 可执行文件不存在：${nodeExecutable}`, version)
+
+  let nodeExecutable: string | null = null
+  if (manifest.nodeSource === BUNDLED_DSH_NODE_SOURCE_SHARED) {
+    if (nodeRaw !== BUNDLED_DSH_NODE_SOURCE_SHARED) {
+      return fail(
+        `TK-Money 内置 DSH manifest nodeSource=${BUNDLED_DSH_NODE_SOURCE_SHARED} 时 nodeExecutable 必须固定为 '${BUNDLED_DSH_NODE_SOURCE_SHARED}'：${nodeRaw || '缺失'}`,
+        version
+      )
+    }
+    const shared = resolveSharedNodePath(platform, options)
+    if (!shared.path) return fail(shared.error ?? '共享 Node 路径校验失败', version)
+    nodeExecutable = shared.path
+  } else {
+    if (manifest.nodeSource !== undefined && manifest.nodeSource !== 'private') {
+      return fail(
+        `TK-Money 内置 DSH manifest nodeSource 无效（只能是省略、'private' 或 '${BUNDLED_DSH_NODE_SOURCE_SHARED}'）：${String(manifest.nodeSource)}`,
+        version
+      )
+    }
+    if (nodeRaw === BUNDLED_DSH_NODE_SOURCE_SHARED) {
+      return fail(
+        `TK-Money 内置 DSH manifest nodeExecutable='${BUNDLED_DSH_NODE_SOURCE_SHARED}' 必须同时声明 nodeSource='${BUNDLED_DSH_NODE_SOURCE_SHARED}'`,
+        version
+      )
+    }
+    nodeExecutable = resolveInsideRoot(root, nodeRaw)
+    if (!nodeExecutable) {
+      return fail(
+        `TK-Money 内置 DSH manifest nodeExecutable 无效（必须是根目录内的相对路径）：${nodeRaw || '缺失'}`,
+        version
+      )
+    }
+    if (!isFile(nodeExecutable)) {
+      return fail(`TK-Money 内置 DSH 的 Node 可执行文件不存在：${nodeExecutable}`, version)
+    }
   }
 
   return { ok: true, root, manifestPath, version, entry, nodeExecutable, error: null }
@@ -489,7 +579,10 @@ export function resolveDshRuntime(options: ResolveDshRuntimeOptions): DshRuntime
 
   if (preference === 'bundled' || preference === 'auto') {
     if (existsSync(bundledRoot)) {
-      const inspected = inspectBundledDsh(bundledRoot, platform, arch)
+      const inspected = inspectBundledDsh(bundledRoot, platform, arch, {
+        env,
+        sharedNodeExecutable: options.sharedNodeExecutable
+      })
       if (!inspected.ok || !inspected.entry || !inspected.nodeExecutable) {
         const message = `${inspected.error ?? 'TK-Money 内置 DSH 候选校验失败'}；不会回退到外部 DSH`
         return {
@@ -624,7 +717,7 @@ const WINDOWS_ENV_ALLOWLIST = new Set([
   'dsh_telemetry_disabled'
 ])
 
-/** 用白名单宿主环境 + 受控覆盖项构造内置 DSH 的子进程环境。 */
+/** 用白名单宿主环境 + 受控覆盖项构造内置 DSH 的子进程环境（不自动注入 ELECTRON_RUN_AS_NODE）。 */
 export function buildBundledDshEnv(
   overrides: Readonly<Record<string, string>>,
   hostEnv: NodeJS.ProcessEnv = process.env,
@@ -637,6 +730,9 @@ export function buildBundledDshEnv(
     const normalized = platform === 'win32' ? key.toLowerCase() : key
     if (allowlist.has(normalized)) out[key] = value
   }
-  for (const [key, value] of Object.entries(overrides)) out[key] = value
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key.toLowerCase() === 'electron_run_as_node') continue
+    out[key] = value
+  }
   return out
 }

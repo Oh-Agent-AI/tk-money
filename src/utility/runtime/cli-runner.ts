@@ -19,6 +19,11 @@ import type { z } from 'zod'
 import type { RuntimeProviderId } from '../../shared/contracts'
 import { resolveCliCommand, toSpawnableCommand, type ResolvedCommand } from './cli-detector'
 import { runDshAcp } from './dsh-acp-client'
+import { runZcodeAppServer } from '../agent-session/zcode-app-server-session'
+import {
+  buildZcodeProviderSpawnEnv,
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION
+} from './zcode-provider-runtime'
 import {
   captureProcessTreeAsync,
   createAbortError,
@@ -309,6 +314,9 @@ export function buildCliInvocation(opts: BuildCliInvocationOptions): BuiltCliInv
         ...imagePaths.flatMap((p) => ['--attach', p])
       ]
       break
+
+    case 'cli_kimi':
+      throw new StructuredCliNotStartedError('cli_kimi runs over ACP, not CLI arguments')
   }
 
   return {
@@ -413,7 +421,7 @@ function extractBalancedJsonSlices(text: string): string[] {
 /** 从模型输出里提取 JSON 值；bot/turn.ts 的会话回合复用同一套约定（导出共用，行为不变） */
 export class StructuredCliJsonError extends Error {}
 
-/** Only thrown by host checks before starting the CLI. */
+/** 未触达模型的失败：宿主前置检查，或 CLI 明确在模型调用前拒绝。 */
 export class StructuredCliNotStartedError extends Error {}
 
 export interface StructuredCliErrorDiagnostics {
@@ -1194,8 +1202,8 @@ async function executeStructuredCli<T>(
   const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000))
 
-  // DSH 没有「一次 prompt 出结构化结果」的 CLI 入口：交给 ACP 会话，答案仍按同一套 Zod 校验。
-  if (req.runtimeId === 'cli_dsh') {
+  // DSH / Kimi Code 没有「一次 prompt 出结构化结果」的 CLI 入口：交给 ACP 会话，答案仍按同一套 Zod 校验。
+  if (req.runtimeId === 'cli_dsh' || req.runtimeId === 'cli_kimi') {
     const dshPrompt = [
       req.prompt,
       '',
@@ -1207,6 +1215,7 @@ async function executeStructuredCli<T>(
       const dsh = await runDshAcp({
         prompt: dshPrompt,
         workDir: req.workDir,
+        runtimeId: req.runtimeId,
         modelOverride: req.modelOverride ?? null,
         effort: req.effort ?? null,
         timeoutMs,
@@ -1225,7 +1234,7 @@ async function executeStructuredCli<T>(
       }
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [done] runtime=cli_dsh transport=acp durationMs=${dsh.durationMs} chars=${dsh.text.length}\n`
+        `\n[${new Date().toISOString()}] [done] runtime=${req.runtimeId} transport=acp durationMs=${dsh.durationMs} chars=${dsh.text.length}\n`
       )
       return {
         data: validated,
@@ -1237,8 +1246,64 @@ async function executeStructuredCli<T>(
       const msg = err instanceof Error ? err.message : String(err)
       safeAppendLog(
         req.logPath,
-        `\n[${new Date().toISOString()}] [failed] runtime=cli_dsh transport=acp ${msg}\n`
+        `\n[${new Date().toISOString()}] [failed] runtime=${req.runtimeId} transport=acp ${msg}\n`
       )
+      throw err
+    }
+  }
+
+  if (req.runtimeId === 'cli_zcode' && process.env.ADE_ZCODE_TRANSPORT !== 'cli') {
+    const zcodePrompt = [
+      augmentPromptWithImages(req.runtimeId, req.prompt, (req.imagePaths ?? []).map((p) => p.trim()).filter(Boolean)),
+      '',
+      '[OUTPUT CONTRACT]',
+      '只输出一个 JSON 对象（不要 Markdown 代码块、不要解释），必须符合以下 JSON Schema：',
+      schemaJsonCompact
+    ].join('\n')
+    try {
+      const zcode = await runZcodeAppServer({
+        prompt: zcodePrompt,
+        workDir: req.workDir,
+        logPath: req.logPath,
+        timeoutMs,
+        signal: req.signal,
+        commandOverride: resolved,
+        modelSelection: DEFAULT_CLI_ZCODE_MODEL_SELECTION
+      })
+      let validated: T
+      try {
+        validated = req.zodSchema.parse(extractJsonValue(zcode.text))
+      } catch (err) {
+        if (err instanceof Error) {
+          attachStructuredCliDiagnostics(err, zcode.rawOutput)
+        }
+        throw err
+      }
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [done] runtime=cli_zcode transport=app-server durationMs=${zcode.durationMs} chars=${zcode.text.length}\n`
+      )
+      return {
+        data: validated,
+        rawOutput: zcode.rawOutput,
+        modelUsed: zcode.modelUsed,
+        durationMs: zcode.durationMs
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      safeAppendLog(
+        req.logPath,
+        `\n[${new Date().toISOString()}] [failed] runtime=cli_zcode transport=app-server ${msg}\n`
+      )
+      if (
+        msg.includes('Select a model') ||
+        msg.includes('Provider Registry') ||
+        msg.includes('没有可用模型')
+      ) {
+        throw new StructuredCliNotStartedError(
+          `${msg}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
+        )
+      }
       throw err
     }
   }
@@ -1272,7 +1337,11 @@ async function executeStructuredCli<T>(
     `[${new Date().toISOString()}] [start] runtime=${req.runtimeId} exec=${invocation.executable} timeoutMs=${timeoutMs}\n`
   )
 
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(resolved.env ?? {}) }
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, ...(resolved.env ?? {}) }
+  const zcodeProviderEnv = req.runtimeId === 'cli_zcode'
+    ? buildZcodeProviderSpawnEnv(dirname(req.logPath), DEFAULT_CLI_ZCODE_MODEL_SELECTION, baseEnv)
+    : null
+  const env: NodeJS.ProcessEnv = { ...baseEnv, ...(zcodeProviderEnv?.env ?? {}) }
   if (process.versions.electron && invocation.executable === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1'
   }
@@ -1547,9 +1616,20 @@ async function executeStructuredCli<T>(
       req.logPath,
       `\n[${new Date().toISOString()}] [failed] exitCode=${exitCode ?? 'null'} signal=${exitSignal ?? 'null'}\n`
     )
-    throw new Error(
-      `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
-    )
+    const baseMessage = `CLI runtime "${req.runtimeId}" exited with code ${exitCode ?? 'null'}: ${detail}`
+    if (req.runtimeId === 'cli_zcode' && detail.includes('Select a model before sending a message')) {
+      throw new StructuredCliNotStartedError(
+        `${baseMessage}\n请先在终端运行 zcode login bigmodel 完成一次独立 CLI 登录，或在成员资料中改用其他已配置引擎。`
+      )
+    }
+    if (
+      req.runtimeId === 'cli_zcode' &&
+      (detail.includes('无法定位 CLI ZCode Built-in Provider Config') ||
+        detail.includes('ZCode Built-in 与 Personal Provider Config 路径必须同时提供'))
+    ) {
+      throw new StructuredCliNotStartedError(baseMessage)
+    }
+    throw new Error(baseMessage)
   }
 
   let extracted: { payload: unknown; rawOutput: string; modelUsed: string | null }

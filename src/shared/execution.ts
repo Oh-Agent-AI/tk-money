@@ -1242,7 +1242,7 @@ export function isUsableAgentRuntime(runtimeId: string): boolean {
 }
 
 /**
- * Explicit runtime constraints are checked against the task role's current binding.
+ * Explicit runtime constraints are checked against the resolved execution Runtime.
  * Generic execution also requires an Agent runtime when no provider is pinned.
  */
 export function executionRuntimeGapReason(

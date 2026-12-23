@@ -1479,6 +1479,50 @@ export function revokeWorkerArtifactShare(
           "UPDATE collab_artifact_shares SET status = 'revoked', revoked_at = ?, revoked_by = ?, revoke_reason = ? WHERE id = ? AND status = 'active'"
         )
         .run(now, actor, reason, record.id)
+      // 若团队消息表存在，为引用该 shareId 的消息追加无正文 remove 变更，确保增量与 MCP 读者即时失效缓存
+      const hasTeamTables = Boolean(
+        store.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_messages' LIMIT 1")
+          .get()
+      ) && Boolean(
+        store.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_changes' LIMIT 1")
+          .get()
+      )
+      if (hasTeamTables) {
+        const affected = store.db
+          .prepare('SELECT id, revision, task_id, artifact_refs_json FROM team_messages WHERE project_id = ?')
+          .all(record.projectId) as Array<{ id?: string; revision?: number; task_id?: string | null; artifact_refs_json?: string | null }>
+        for (const msg of affected) {
+          const refsRaw = typeof msg.artifact_refs_json === 'string' ? msg.artifact_refs_json : ''
+          if (!refsRaw || !refsRaw.includes(record.id)) continue
+          let matchesShare = false
+          try {
+            const parsed = JSON.parse(refsRaw) as Array<{ shareId?: unknown }>
+            matchesShare = Array.isArray(parsed) && parsed.some((r) => r && r.shareId === record.id)
+          } catch {
+            matchesShare = false
+          }
+          if (!matchesShare || !msg.id) continue
+          const nextRow = store.db
+            .prepare('SELECT COALESCE(MAX(change_seq), 0) + 1 AS next FROM team_changes WHERE project_id = ?')
+            .get(record.projectId) as { next?: number }
+          store.db
+            .prepare(
+              `INSERT INTO team_changes (id, project_id, change_seq, message_id, revision, op, task_id, created_at)
+               VALUES (?, ?, ?, ?, ?, 'remove', ?, ?)`
+            )
+            .run(
+              newId('tchg'),
+              record.projectId,
+              Number(nextRow?.next ?? 1),
+              String(msg.id),
+              Number(msg.revision ?? 1),
+              msg.task_id == null ? null : String(msg.task_id),
+              now
+            )
+        }
+      }
     }
     return getWorkerArtifactShare(store, record.id)!
   })

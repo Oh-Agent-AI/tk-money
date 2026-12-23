@@ -1087,7 +1087,7 @@ describe('working style enters the CLI planner prompt after the hard constraints
       const sessions = {
         sessionAdapterFingerprint: (runtimeId: string) =>
           runtimeId === 'cli_zcode'
-            ? { runtime: 'cli_zcode', adapterVersion: 'cli-resume-session/v1', os: 'darwin', configDigest: 'digest-zcode' }
+            ? { runtime: 'cli_zcode', adapterVersion: 'zcode-app-server-session/v1', os: 'darwin', configDigest: 'digest-zcode' }
             : null,
         verifyAdapter: async (runtimeId: string) => {
           verified.push(runtimeId)
@@ -1263,7 +1263,7 @@ describe('attribution labels and system messages', () => {
 
   it('builds the no-Agent and failure messages with the bot or agent name and a clear reason', () => {
     expect(buildNoAgentMessage('闭环验收管家')).toBe(
-      '「闭环验收管家」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。'
+      '「闭环验收管家」尚未配置 AI 引擎，暂时无法理解消息。请点击右下角引擎选择器或前往成员资料完成配置。'
     )
 
     const timeoutMessage = buildAgentFailureMessage(

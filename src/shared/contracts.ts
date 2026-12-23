@@ -178,6 +178,7 @@ export interface RuntimeBinding {
    * null = 交给 Agent 自己的默认；不支持 effort 的运行时始终为 null。
    */
   effort?: string | null
+  endpointId?: string | null
   mediaRuntimeId: RuntimeProviderId | null
   enableAiMediaGen: boolean
   /** 这份绑定从哪来：项目自己的覆盖，还是全局默认 */
@@ -541,6 +542,8 @@ export interface Task {
   deliverable: string
   description: string
   assignee: string
+  /** v52 稳定任务归属成员 ID（权威）；assignee 保留为兼容显示文本。 */
+  assigneeMemberId?: string | null
   priority: TaskPriority
   blockedReason: string | null
   acceptanceCriteria: string[]
@@ -589,6 +592,7 @@ export interface CreateTaskInput {
   deliverable?: string
   description?: string
   assignee?: string
+  assigneeMemberId?: string | null
   priority?: TaskPriority
   blockedReason?: string | null
   acceptanceCriteria?: string[]
@@ -612,6 +616,7 @@ export interface UpdateTaskInput {
   deliverable?: string
   description?: string
   assignee?: string
+  assigneeMemberId?: string | null
   priority?: TaskPriority
   accountTrackId?: string | null
   skuId?: string | null
@@ -958,6 +963,7 @@ export interface AgentSession {
   nativeSessionId: string | null
   modelOverride: string | null
   effort: string | null
+  endpointId?: string | null
   status: AgentSessionStatus
   /** 会话保存的标题（为空时在列表里按首条用户消息现算） */
   title: string | null
@@ -981,6 +987,7 @@ export interface CreateAgentSessionInput {
   nativeSessionId?: string | null
   modelOverride?: string | null
   effort?: string | null
+  endpointId?: string | null
   status?: AgentSessionStatus
   surface?: AgentSessionSurface
   /** 默认 interactive */
@@ -1010,10 +1017,17 @@ export interface OpenAgentSessionInput {
   runtimeId?: RuntimeProviderId
   modelOverride?: string | null
   effort?: string | null
+  endpointId?: string | null
   /** 默认 panel */
   surface?: AgentSessionSurface
   /** 新建：同一个引擎已经有在线会话也先把它结束、另开一个（旧会话仍在列表里，可以续接） */
   fresh?: boolean
+  /** D5-E E2：宿主验证过的团队成员 ID；提供后按 memberId + contextKey 隔离会话与缓存 */
+  memberId?: string
+  /** D5-E E2：成员内工作线键；默认 TEAM_DEFAULT_CONTEXT_KEY */
+  contextKey?: string
+  taskId?: string | null
+  runId?: string | null
 }
 
 /** 业务 Run 的原生根会话入口：runId 指向宿主已登记的 AgentRun，归属由 Run/Task 推导 */
@@ -1026,9 +1040,13 @@ export interface OpenRunAgentSessionInput {
   sessionId?: string
   modelOverride?: string | null
   effort?: string | null
+  endpointId?: string | null
   inputVersion?: string | null
   configurationFingerprint?: string | null
   workDir?: string | null
+  /** D5-E E2：宿主验证过的团队成员 ID 与上下文键 */
+  memberId?: string
+  contextKey?: string
 }
 
 /** Run ↔ Session 的显式归属：一个 Run 一条根会话链接；同一 Session 可被多个 Run 顺序复用（须校验快照） */

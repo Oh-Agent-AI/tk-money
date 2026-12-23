@@ -1,9 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react'
-import type { WorkOrderAcceptanceVerdict } from '@shared/work-order-contracts'
-import type {
-  WorkOrderCeoTransitionAction
-} from '@shared/work-order-action-contracts'
 import type { WorkOrderDetailView } from '@shared/work-order-view-contracts'
 import {
   WORK_ORDER_STATE_LABEL,

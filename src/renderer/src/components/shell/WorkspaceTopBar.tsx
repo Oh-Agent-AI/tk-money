@@ -14,6 +14,7 @@ import {
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import {
   DEFAULT_BOT_NAME,
   GLOBAL_SCOPE_LABEL,
@@ -21,21 +22,12 @@ import {
   PROJECT_SPACE_LABEL,
   PROJECT_VIEWS,
   VIEW_EMOJI,
-  getViewLabel
+  getViewLabel,
+  resolveGroupNavLabel
 } from '@renderer/lib/workspace-views'
-import { useUiShellStore, type InspectorTab, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
+import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { DesktopWindowControls } from './DesktopWindowControls'
 import { countWorkbenchNeedsYou, toPortfolioWorkbenchSummary } from './NeedsYouDrawer'
-
-const INSPECTOR_QUICK_TABS: {
-  tab: Extract<InspectorTab, 'browser' | 'assets' | 'bot'>
-  label: string
-  icon: typeof Globe
-}[] = [
-  { tab: 'browser', label: '账号隔离浏览器', icon: Globe },
-  { tab: 'assets', label: '本项目选品与资产', icon: Package },
-  { tab: 'bot', label: '管家配置', icon: Bot }
-]
 
 /**
  * 38px Orca/ZCode-inspired top workspace bar featuring smart dual-dropdown
@@ -50,8 +42,6 @@ export function WorkspaceTopBar() {
   const needsYouOpen = useUiShellStore((s) => s.needsYouOpen)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const toggleLeftSidebar = useUiShellStore((s) => s.toggleLeftSidebar)
-  const openRightPanel = useUiShellStore((s) => s.openRightPanel)
-  const closeRightPanel = useUiShellStore((s) => s.closeRightPanel)
   const toggleRightPanel = useUiShellStore((s) => s.toggleRightPanel)
   const toggleNeedsYouOpen = useUiShellStore((s) => s.toggleNeedsYouOpen)
   const setShellMenuOpen = useUiShellStore((s) => s.setShellMenuOpen)
@@ -74,10 +64,20 @@ export function WorkspaceTopBar() {
   )
 
   // 面包屑与下拉菜单的文案取自 lib/workspace-views，和左栏导航是同一份
-  const botName = botProfile?.name?.trim() || DEFAULT_BOT_NAME
+  const directoryManagerName = useMemberDirectoryStore((s) =>
+    selectedProjectId
+      ? s.summariesByProject[selectedProjectId]?.find((m) => m.kind === 'manager')?.displayName?.trim() || null
+      : null
+  )
+  const directoryGroupTitle = useMemberDirectoryStore((s) =>
+    selectedProjectId ? s.groupMetaByProject[selectedProjectId]?.title ?? null : null
+  )
+  const rawBotName = directoryManagerName || botProfile?.name?.trim() || DEFAULT_BOT_NAME
+  const botName = rawBotName === '项目 Bot' ? DEFAULT_BOT_NAME : rawBotName
+  const groupNavLabel = resolveGroupNavLabel(directoryGroupTitle, selectedProject?.name ?? null)
   const viewOption = (id: MainWorkspaceView) => ({
     id,
-    label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName)}`
+    label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName, groupNavLabel)}`
   })
   const projectViewOptions = PROJECT_VIEWS.map(viewOption)
   const globalViewOptions = GLOBAL_VIEWS.map(viewOption)
@@ -132,23 +132,13 @@ export function WorkspaceTopBar() {
     setOpenMenu(null)
     void selectProject(projectId)
     if (isGlobalScope) {
-      setMainView('chat')
+      setMainView('project-team')
     }
   }
 
   const handleSelectView = (view: MainWorkspaceView) => {
     setMainView(view)
     setOpenMenu(null)
-  }
-
-  const handleInspectorTabClick = (
-    tab: Extract<InspectorTab, 'browser' | 'assets' | 'bot'>
-  ) => {
-    if (rightPanelOpen && rightPanelTab === tab) {
-      closeRightPanel()
-    } else {
-      openRightPanel(tab)
-    }
   }
 
   return (
@@ -290,7 +280,7 @@ export function WorkspaceTopBar() {
               className="h-7 px-2 rounded-md text-xs font-medium text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer max-w-[220px]"
             >
               <span className="truncate">
-                {VIEW_EMOJI[mainView]} {getViewLabel(mainView, botName)}
+                {VIEW_EMOJI[mainView]} {getViewLabel(mainView, botName, groupNavLabel)}
               </span>
               <ChevronDown
                 className="w-3.5 h-3.5 text-fg-muted shrink-0"
@@ -407,30 +397,6 @@ export function WorkspaceTopBar() {
             </span>
           )}
         </button>
-
-        <span className="h-3.5 w-px bg-border mx-0.5" aria-hidden="true" />
-
-        {/* Right Inspector Quick-Tab Buttons */}
-        {INSPECTOR_QUICK_TABS.map(({ tab, label, icon: Icon }) => {
-          const active = rightPanelOpen && rightPanelTab === tab
-          return (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => handleInspectorTabClick(tab)}
-              title={label}
-              aria-label={label}
-              aria-pressed={active}
-              className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
-                active
-                  ? 'bg-selected text-foreground'
-                  : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )
-        })}
 
         {/* Right Panel Toggle */}
         <button

@@ -258,7 +258,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
   it(
     'upgrades a v3 SQLite DB incrementally to the latest schema, preserving legacy agent_runs with runtimeId=local_builtin and creating runtime_bindings',
     () => {
-    expect(SCHEMA_VERSION).toBe(46)
+    expect(SCHEMA_VERSION).toBe(53)
 
       const v3DbPath = join(tempRoot, 'legacy_v3.sqlite')
       buildV3Database(v3DbPath)
@@ -272,7 +272,7 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
           .prepare('SELECT version FROM schema_migrations ORDER BY version ASC')
           .all() as Array<Record<string, unknown>>
       ).map((r) => Number(r.version))
-      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53])
       const v23Migration = rawDb
         .prepare('SELECT name FROM schema_migrations WHERE version = 23')
         .get() as Record<string, unknown> | undefined
@@ -1164,13 +1164,13 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
       expect(setBindingRes.ok).toBe(true)
       expect((setBindingRes.result as RuntimeBinding).runtimeId).toBe('cli_agy')
 
-      const testBuiltinRes = await runtime.handleRequest({
+      const setupListRes = await runtime.handleRequest({
         id: 'r3',
-        method: IPC_CHANNELS.RUNTIMES_TEST,
-        params: { runtimeId: 'local_builtin' }
+        method: IPC_CHANNELS.RUNTIMES_SETUP_LIST,
+        params: { refresh: false }
       })
-      expect(testBuiltinRes.ok).toBe(true)
-      expect((testBuiltinRes.result as RuntimeTestResult).ok).toBe(true)
+      expect(setupListRes.ok).toBe(true)
+      expect(Array.isArray(setupListRes.result)).toBe(true)
 
       // Reset research to local_builtin and execute a quick task to verify TASKS_GET_RUN_LOG & TASKS_CANCEL_RUN
       await runtime.handleRequest({

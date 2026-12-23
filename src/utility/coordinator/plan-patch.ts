@@ -32,6 +32,7 @@ import type { AdeStore } from '../db/store'
 import { withTransaction } from '../db/store-shared'
 import { withDeferredWorkOrderRechecks } from '../db/work-order-recheck-wiring'
 import { bumpPlanConfirmation, getPlanConfirmation } from '../db/analytics'
+import { recordPlanPatchDecisionAudit } from '../db/plan-change-history'
 import {
   TASK_DEPENDENCY_SOURCE_EXPLICIT,
   TASK_DEPENDENCY_SOURCE_INPUT,
@@ -75,6 +76,10 @@ export interface ApplyPlanPatchOptions {
   afterGraphValidation?: () => void
   /** 取得计划写锁并复核任务快照后、任何业务写入前同步执行 */
   beforeWrite?: () => void
+  /** E5 留痕：来源群消息只记录 messageId，可控时钟与确认主体由宿主传入 */
+  sourceMessageId?: string | null
+  actor?: string
+  now?: Date | string
 }
 
 interface PendingAddition {
@@ -890,6 +895,23 @@ export function applyPlanPatch(
           before: beforeSnapshot,
           after: afterSnapshot
         })
+      })
+      recordPlanPatchDecisionAudit(store, {
+        projectId,
+        planId: patch.planId,
+        previousVersion: plan.version,
+        version,
+        reason: patch.reason,
+        taskIds,
+        addedTaskIds,
+        changedTaskIds,
+        actor: options.actor ?? 'manager',
+        sourceMessageId: options.sourceMessageId ?? null,
+        createdAt: options.now instanceof Date
+          ? options.now.toISOString()
+          : typeof options.now === 'string'
+            ? options.now
+            : nowIso()
       })
       return {
         planId: patch.planId,

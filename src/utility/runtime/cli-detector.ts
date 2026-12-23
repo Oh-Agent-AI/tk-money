@@ -1,9 +1,13 @@
 import { execFile, spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { basename, delimiter, dirname, extname, join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
 import { z } from 'zod'
 import type { RuntimeInfo, RuntimeProviderId, RuntimeTestResult } from '../../shared/contracts'
+import {
+  getRuntimeCliDescriptor,
+  type RuntimeCliId
+} from '../../shared/runtime-cli-descriptors'
 import { getRuntimeRealRuns, runStructuredCli } from './cli-runner'
 import {
   BUNDLED_DSH_VERSION,
@@ -61,7 +65,162 @@ const CLI_BINARY_NAMES: Record<Exclude<RuntimeProviderId, 'local_builtin'>, stri
   cli_dsh: 'dsh',
   cli_mcode: 'mcode',
   cli_zcode: 'zcode',
+  cli_kimi: 'kimi',
   cli_mmx: 'mmx'
+}
+
+export type RuntimeCliResolutionSource =
+  | 'override'
+  | 'path'
+  | 'default_dir'
+  | 'bundled'
+  | 'none'
+
+export interface RuntimeCliResolution {
+  runtimeId: RuntimeProviderId
+  command: ResolvedCommand | null
+  source: RuntimeCliResolutionSource
+  error: string | null
+}
+
+export interface RuntimeCliResolverConfig {
+  overrides?: Partial<Record<RuntimeCliId, string>>
+  includeDefaultDirs?: boolean
+  homeDir?: string
+}
+
+const defaultDirsEnabledByRuntime =
+  Boolean(process.versions.electron) || process.env.ADE_RUNTIME_DEFAULT_DIRS === '1'
+
+let runtimeCliOverrides: Partial<Record<RuntimeCliId, string>> = {}
+let includeDefaultSearchDirs = defaultDirsEnabledByRuntime
+let resolverHomeDir = homedir()
+let resolverGeneration = 0
+
+export function configureRuntimeCliResolver(config: RuntimeCliResolverConfig = {}): void {
+  runtimeCliOverrides = { ...(config.overrides ?? {}) }
+  includeDefaultSearchDirs = config.includeDefaultDirs ?? defaultDirsEnabledByRuntime
+  resolverHomeDir = config.homeDir ?? homedir()
+  resolverGeneration += 1
+  invalidateRuntimeDetectionCache()
+}
+
+export function updateRuntimeCliOverrides(
+  overrides: Partial<Record<RuntimeCliId, string>>
+): void {
+  runtimeCliOverrides = { ...overrides }
+  resolverGeneration += 1
+  invalidateRuntimeDetectionCache()
+}
+
+export function resetRuntimeCliResolverForTests(): void {
+  configureRuntimeCliResolver({
+    overrides: {},
+    includeDefaultDirs: defaultDirsEnabledByRuntime,
+    homeDir: homedir()
+  })
+}
+
+export function getConfiguredRuntimeCliOverride(runtimeId: RuntimeCliId): string | null {
+  return runtimeCliOverrides[runtimeId] ?? null
+}
+
+export function getRuntimeCliResolverGeneration(): number {
+  return resolverGeneration
+}
+
+function expandConfiguredDir(rawDir: string): string {
+  let expanded = rawDir.trim()
+  if (expanded === '~') {
+    expanded = resolverHomeDir
+  } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+    expanded = join(resolverHomeDir, expanded.slice(2))
+  }
+  expanded = expanded.replace(/%([^%]+)%/g, (match, name: string) => process.env[name] ?? match)
+  return expanded
+}
+
+function defaultSearchDirsFor(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[] {
+  if (!includeDefaultSearchDirs) return []
+  const descriptor = getRuntimeCliDescriptor(id)
+  const dirs = [...(descriptor.defaultInstallDirs[process.platform] ?? [])]
+  if (process.platform === 'darwin') {
+    dirs.push(join(resolverHomeDir, 'Library', 'pnpm'))
+  } else if (process.platform === 'linux') {
+    dirs.push(join(resolverHomeDir, '.local', 'share', 'pnpm'))
+  }
+  return dirs.map(expandConfiguredDir).filter(Boolean)
+}
+
+let loginShellPathLoaded = false
+let loginShellRefreshInFlight: Promise<void> | null = null
+
+function shouldRefreshLoginShellPath(force: boolean): boolean {
+  if (process.platform === 'win32') return false
+  if (force) return true
+  return (
+    loginShellPathLoaded === false &&
+    (Boolean(process.versions.electron) || process.env.ADE_RUNTIME_FORCE_LOGIN_SHELL === '1')
+  )
+}
+
+/** Bounded login-shell PATH refresh. Only PATH is imported; profile output is discarded. */
+export async function refreshRuntimeSearchEnvironment(
+  options: { force?: boolean; timeoutMs?: number; shell?: string } = {}
+): Promise<{ refreshed: boolean; detail: string | null }> {
+  if (!shouldRefreshLoginShellPath(options.force === true)) {
+    return { refreshed: false, detail: null }
+  }
+  if (loginShellRefreshInFlight) {
+    await loginShellRefreshInFlight
+    return { refreshed: true, detail: null }
+  }
+  const shell =
+    options.shell ??
+    (process.env.SHELL && process.env.SHELL.startsWith('/') ? process.env.SHELL : '/bin/zsh')
+  const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 10_000, 30_000))
+  loginShellRefreshInFlight = new Promise<void>((done) => {
+    execFile(
+      shell,
+      ['-ilc', 'printf "__TK_MONEY_PATH__%s\\n" "$PATH"'],
+      { timeout: timeoutMs, maxBuffer: 64 * 1024, encoding: 'utf-8', windowsHide: true },
+      (error, stdout) => {
+        loginShellPathLoaded = true
+        loginShellRefreshInFlight = null
+        if (error) {
+          done()
+          return
+        }
+        const line = String(stdout)
+          .split(/\r?\n/)
+          .find((item) => item.startsWith('__TK_MONEY_PATH__'))
+        if (!line) {
+          done()
+          return
+        }
+        const shellDirs = line
+          .slice('__TK_MONEY_PATH__'.length)
+          .split(delimiter)
+          .map((dir) => dir.trim())
+          .filter((dir) => dir && !/[\0\r\n]/.test(dir))
+          .slice(0, 128)
+        const merged: string[] = []
+        const seen = new Set<string>()
+        for (const dir of [...pathEnvDirs(), ...shellDirs]) {
+          const key = process.platform === 'win32' ? dir.toLowerCase() : dir
+          if (!seen.has(key)) {
+            seen.add(key)
+            merged.push(dir)
+          }
+        }
+        process.env.PATH = merged.join(delimiter)
+        resolverGeneration += 1
+        done()
+      }
+    )
+  })
+  await loginShellRefreshInFlight
+  return { refreshed: true, detail: null }
 }
 
 function isExistingFile(filePath: string): boolean {
@@ -231,25 +390,73 @@ function pathEnvDirs(): string[] {
     .filter(Boolean)
 }
 
-function getSearchDirs(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[] {
-  const rawDirs = pathEnvDirs()
+interface SearchDirEntry {
+  dir: string
+  source: 'path' | 'default_dir'
+}
 
-  if (process.platform === 'win32') {
-    if (id !== 'cli_agy' && process.env.APPDATA) {
-      rawDirs.push(join(process.env.APPDATA, 'npm'))
-    }
+function getSearchDirEntries(id: Exclude<RuntimeProviderId, 'local_builtin'>): SearchDirEntry[] {
+  const rawEntries: SearchDirEntry[] = pathEnvDirs().map((dir) => ({ dir, source: 'path' }))
+
+  if (process.platform === 'win32' && id !== 'cli_agy' && process.env.APPDATA) {
+    rawEntries.push({ dir: join(process.env.APPDATA, 'npm'), source: 'default_dir' })
+  }
+  for (const dir of defaultSearchDirsFor(id)) {
+    rawEntries.push({ dir, source: 'default_dir' })
   }
 
   const seen = new Set<string>()
-  const unique: string[] = []
-  for (const dir of rawDirs) {
-    const key = process.platform === 'win32' ? dir.toLowerCase() : dir
+  const unique: SearchDirEntry[] = []
+  for (const entry of rawEntries) {
+    const key = process.platform === 'win32' ? entry.dir.toLowerCase() : entry.dir
     if (!seen.has(key)) {
       seen.add(key)
-      unique.push(dir)
+      unique.push(entry)
     }
   }
-    return unique
+  return unique
+}
+
+function getSearchDirs(id: Exclude<RuntimeProviderId, 'local_builtin'>): string[] {
+  return getSearchDirEntries(id).map((entry) => entry.dir)
+}
+
+function resolveExplicitBinary(rawPath: string): ResolvedCommand | null {
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.length > 4_096 || /[\0\r\n]/.test(trimmed)) return null
+
+  let expanded = trimmed
+  if (expanded === '~') {
+    expanded = resolverHomeDir
+  } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+    expanded = join(resolverHomeDir, expanded.slice(2))
+  }
+
+  const looksLikePath =
+    isAbsolute(expanded) ||
+    expanded.includes('/') ||
+    expanded.includes('\\') ||
+    expanded.startsWith('.')
+  if (!looksLikePath) {
+    return null
+  }
+
+  const absolute = resolve(expanded)
+  const ext = extname(absolute).toLowerCase()
+  if (process.platform === 'win32') {
+    if (ext === '.exe') {
+      return isExistingFile(absolute)
+        ? { executable: absolute, prefixArgs: [], resolvedPath: absolute }
+        : null
+    }
+    if (ext === '.cmd' || ext === '.bat' || ext === '.ps1' || ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      return isExistingFile(absolute) ? resolveWindowsNpmShim(absolute) : null
+    }
+  }
+  if (isExecutableFilePosix(absolute)) {
+    return { executable: absolute, prefixArgs: [], resolvedPath: absolute }
+  }
+  return null
 }
 
 // ==================== 脚本型 CLI 用哪个 Node 启动 ====================
@@ -453,22 +660,64 @@ export function resolveCliDshRuntime(
   return resolveDshRuntime({ ...options, findExternal: resolveExternalDshCommand })
 }
 
-export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null {
+function resolveBareBinary(
+  binaryName: string,
+  dirs: readonly SearchDirEntry[]
+): { command: ResolvedCommand; source: RuntimeCliResolutionSource } | null {
+  if (!binaryName || binaryName.length > 128 || /[\0\r\n/\\\s]/.test(binaryName)) return null
+  for (const entry of dirs) {
+    const found = resolveBinaryInDir(entry.dir, binaryName)
+    if (found) return { command: found, source: entry.source }
+  }
+  return null
+}
+
+export function resolveRuntimeCliDetailed(id: RuntimeProviderId): RuntimeCliResolution {
   if (id === 'local_builtin') {
-    return null
+    return { runtimeId: id, command: null, source: 'none', error: null }
+  }
+
+  const override = runtimeCliOverrides[id]
+  if (override) {
+    const explicit = resolveExplicitBinary(override)
+    if (explicit) {
+      return { runtimeId: id, command: explicit, source: 'override', error: null }
+    }
+    if (!override.includes('/') && !override.includes('\\') && !isAbsolute(override)) {
+      const bare = resolveBareBinary(override.trim(), getSearchDirEntries(id))
+      if (bare) {
+        return { runtimeId: id, command: bare.command, source: 'override', error: null }
+      }
+    }
+    return {
+      runtimeId: id,
+      command: null,
+      source: 'override',
+      error: '自定义 Binary Path 不存在、不可执行或格式无效。'
+    }
   }
 
   if (id === 'cli_dsh') {
-    return resolveCliDshRuntime().command
+    const resolution = resolveCliDshRuntime()
+    return {
+      runtimeId: id,
+      command: resolution.command,
+      source: resolution.command
+        ? resolution.source === 'bundled'
+          ? 'bundled'
+          : 'path'
+        : 'none',
+      error: resolution.error
+    }
   }
 
-  const binaryName = CLI_BINARY_NAMES[id]
-  const dirs = getSearchDirs(id)
-
-  for (const dir of dirs) {
-    const found = resolveBinaryInDir(dir, binaryName)
-    if (found) {
-      return found
+  const entries = getSearchDirEntries(id)
+  for (const entry of entries) {
+    for (const binaryName of getRuntimeCliDescriptor(id).binaryNames) {
+      const found = resolveBinaryInDir(entry.dir, binaryName)
+      if (found) {
+        return { runtimeId: id, command: found, source: entry.source, error: null }
+      }
     }
   }
 
@@ -479,15 +728,30 @@ export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null
       if (isExistingFile(fallbackAgyExe)) {
         const resolvedExe = resolve(fallbackAgyExe)
         return {
-          executable: resolvedExe,
-          prefixArgs: [],
-          resolvedPath: resolvedExe
+          runtimeId: id,
+          command: {
+            executable: resolvedExe,
+            prefixArgs: [],
+            resolvedPath: resolvedExe
+          },
+          source: 'default_dir',
+          error: null
         }
       }
     }
   }
 
-  return null
+  const descriptor = getRuntimeCliDescriptor(id)
+  return {
+    runtimeId: id,
+    command: null,
+    source: 'none',
+    error: `未找到 ${descriptor.binaryNames.join(' / ')} 可执行文件。`
+  }
+}
+
+export function resolveCliCommand(id: RuntimeProviderId): ResolvedCommand | null {
+  return resolveRuntimeCliDetailed(id).command
 }
 
 /**
@@ -746,6 +1010,17 @@ const CLI_RUNTIME_META: readonly RuntimeStaticMeta[] = [
     missingNote: '未检测到 zcode CLI（安装 ZCode 桌面版，或 npm i -g @zcode/cli）'
   },
   {
+    id: 'cli_kimi',
+    label: 'Kimi Code CLI (kimi)',
+    category: 'brain',
+    supportsNativeVideo: false,
+    supportsStructuredSchema: false,
+    supportsMediaGen: false,
+    supportsCancel: true,
+    readyNote: '通过 ACP（kimi acp）对话；模型与权限由 Kimi Code 管理，结构化结果由底座 Zod 校验',
+    missingNote: '未检测到 kimi CLI（安装 Kimi Code CLI，或 npm i -g @moonshot-ai/kimi-code）'
+  },
+  {
     id: 'cli_dsh',
     label: 'DeepSeek Harness (dsh)',
     category: 'brain',
@@ -785,7 +1060,22 @@ function normalizeDshVersionLine(line: string | null): string | null {
  * 外部来源保持原有语义，但 note 会标明这是 external（auto 回退时也说明未暂存内置）。
  */
 export async function probeDshRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo> {
-  const resolution = resolveCliDshRuntime()
+  let resolution = resolveCliDshRuntime()
+  if (getConfiguredRuntimeCliOverride('cli_dsh')) {
+    const detailed = resolveRuntimeCliDetailed('cli_dsh')
+    resolution = {
+      ...resolution,
+      preference: null,
+      source: detailed.command ? 'external' : null,
+      version: null,
+      command: detailed.command,
+      error: detailed.error,
+      note: detailed.command
+        ? '使用用户配置的自定义 DSH Binary Path'
+        : '自定义 DSH Binary Path 不可用，不回退到内置或其他来源',
+      autoFallbackToExternal: false
+    }
+  }
   const base = {
     id: meta.id,
     label: meta.label,
@@ -889,7 +1179,8 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
   if (meta.id === 'cli_dsh') {
     return probeDshRuntime(meta)
   }
-  const resolved = await toSpawnableCommand(resolveCliCommand(meta.id))
+  const resolution = resolveRuntimeCliDetailed(meta.id)
+  const resolved = await toSpawnableCommand(resolution.command)
   if (!resolved) {
     return {
       id: meta.id,
@@ -903,7 +1194,7 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
       supportsMediaGen: meta.supportsMediaGen,
       supportsCancel: meta.supportsCancel,
       authStatus: 'unknown',
-      note: meta.missingNote,
+      note: resolution.error ?? meta.missingNote,
       lastRealRun: lastRealRunFor(meta.id)
     }
   }
@@ -944,6 +1235,17 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
     }
   }
 
+  let authStatus: RuntimeInfo['authStatus'] = 'unknown'
+  if (meta.id === 'cli_codex') {
+    const authProbe = await runProbeCommand(resolved, ['login', 'status'], DEFAULT_PROBE_TIMEOUT_MS)
+    const authText = `${authProbe.stdout}\n${authProbe.stderr}`.toLowerCase()
+    if (authProbe.ok && /logged in|authenticated/.test(authText)) {
+      authStatus = 'ready'
+    } else if (/not logged in|login required|not authenticated|unauthorized/.test(authText)) {
+      authStatus = 'missing_auth'
+    }
+  }
+
   const probeTimeoutMs = probeTimeoutMsFor(meta.id)
   let versionProbe = await runProbeCommand(resolved, ['--version'], probeTimeoutMs)
   if (versionProbe.timedOut) {
@@ -976,7 +1278,7 @@ async function probeSingleRuntime(meta: RuntimeStaticMeta): Promise<RuntimeInfo>
     supportsStructuredSchema: meta.supportsStructuredSchema,
     supportsMediaGen: meta.supportsMediaGen,
     supportsCancel: meta.supportsCancel,
-    authStatus: 'unknown',
+    authStatus,
     note,
     lastRealRun: lastRealRunFor(meta.id)
   }
@@ -1039,6 +1341,8 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
   detect(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]>
   /** 只读最近一次成功探测的缓存（含探测时间），不触发探测 */
   peek(): { at: number; runtimes: RuntimeInfo[] } | null
+  /** 丢弃缓存；在途轮次自然结束后仍可写入，调用方随后 force 探测会共用该轮 */
+  invalidate(): void
 } {
   const now = deps.now ?? Date.now
   const ttlMs = deps.ttlMs ?? DEFAULT_DETECT_TTL_MS
@@ -1047,12 +1351,14 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
 
   let cache: { at: number; runtimes: RuntimeInfo[] } | null = null
   let inFlight: Promise<RuntimeInfo[]> | null = null
+  let roundSequence = 0
 
   // 返回值永远是新建的副本（含 lastRealRun 现填），调用方改动不会污染缓存
   const decorate = (runtimes: readonly RuntimeInfo[]): RuntimeInfo[] =>
     runtimes.map((info) => ({ ...info, lastRealRun: fillLastRealRun(info.id) }))
 
   function startRound(): Promise<RuntimeInfo[]> {
+    const round = ++roundSequence
     let hadProbeError = false
     const results = new Array<RuntimeInfo>(deps.metas.length)
     let nextIndex = 0
@@ -1097,14 +1403,14 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
     )
       .then(() => {
         const runtimes = [...results]
-        if (!hadProbeError) {
+        if (!hadProbeError && round === roundSequence) {
           cache = { at: now(), runtimes }
         }
         return runtimes
       })
       // 整轮失败（理论上不会发生，runOne 已兜底）也不写缓存，并清掉在途标记
       .finally(() => {
-        inFlight = null
+        if (round === roundSequence) inFlight = null
       })
   }
 
@@ -1120,9 +1426,16 @@ export function createRuntimeDetector(deps: RuntimeDetectorDeps): {
     return inFlight.then(decorate)
   }
 
+  function invalidate(): void {
+    roundSequence += 1
+    cache = null
+    inFlight = null
+  }
+
   return {
     detect,
-    peek: () => (cache ? { at: cache.at, runtimes: decorate(cache.runtimes) } : null)
+    peek: () => (cache ? { at: cache.at, runtimes: decorate(cache.runtimes) } : null),
+    invalidate
   }
 }
 
@@ -1130,6 +1443,10 @@ const runtimeDetector = createRuntimeDetector({
   probe: probeSingleRuntime,
   metas: CLI_RUNTIME_META
 })
+
+export function invalidateRuntimeDetectionCache(): void {
+  runtimeDetector.invalidate()
+}
 
 export async function detectInstalledRuntimes(options?: DetectRuntimesOptions): Promise<RuntimeInfo[]> {
   const cliRuntimes = await runtimeDetector.detect(options)

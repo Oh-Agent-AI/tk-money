@@ -298,7 +298,7 @@ describe('bot conversation goes through the main agent only', () => {
       expect(created).toHaveLength(2)
       expect(created[1].kind).toBe('text')
       expect(created[1].text).toBe(
-        '「项目 Bot」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。'
+        '「项目 Bot」尚未配置 AI 引擎，暂时无法理解消息。请点击右下角引擎选择器或前往成员资料完成配置。'
       )
       expect(created[1].actions).toEqual([])
       expect(created[1].plan).toBeNull()
@@ -321,7 +321,7 @@ describe('bot conversation goes through the main agent only', () => {
         const { bot } = makeRuntime(store, [], { bindAgent: false })
 
         const created = await bot.send(projectId, '你好')
-        expect(created[1].text).toContain('还没有接入 Agent')
+        expect(created[1].text).toContain('尚未配置 AI 引擎')
         expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
       } finally {
         store.close()

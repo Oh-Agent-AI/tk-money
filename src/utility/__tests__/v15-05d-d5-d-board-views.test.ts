@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CreateTaskInput, Task, TaskStatus } from '../../shared/contracts'
 import { genericDocumentExecution } from '../../shared/execution'
 import type { PlanPatch } from '../../shared/manager-contracts'
@@ -34,6 +34,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   store.close()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -553,5 +554,63 @@ describe('D5-D D-B · BD10 计划变更历史只投影成功回执', () => {
     expect(legacy.structuredDiff).toBe(false)
     expect(legacy.changes).toEqual([])
     expect(legacy.note).toContain('历史未记录')
+  })
+
+  it('计划外依赖用本项目标题补全，单批只读一次任务且不泄露其他项目标题', () => {
+    const target = makeTask('依赖变更任务')
+    const upstream = makeTask('计划外上游')
+    const otherProject = store.createProject({ name: '其他项目', category: 'SaaS' }).id
+    const foreign = store.createTask({
+      projectId: otherProject,
+      title: '其他项目机密标题',
+      taskType: 'general',
+      agentRole: 'coordinator'
+    })
+    const snapshot = (dependsOnTaskIds: string[]) => ({
+      taskId: target.id,
+      key: 'root',
+      title: target.title,
+      status: 'todo',
+      priority: 'P1',
+      dependsOnTaskIds,
+      inputPorts: [],
+      requiredCheckTaskIds: [],
+      estimatedCostUsd: 0
+    })
+    const metadata = JSON.stringify({
+      planId: 'legacy-plan-outside-deps',
+      previousVersion: 1,
+      version: 2,
+      patchReason: '补充计划外依赖',
+      changes: [{
+        type: 'update_dependencies',
+        taskKey: 'root',
+        dependsOnKeys: [upstream.id, foreign.id]
+      }],
+      affectedTaskIds: [target.id],
+      before: [snapshot([])],
+      after: [snapshot([upstream.id, foreign.id])]
+    })
+    for (const [id, createdAt] of [
+      ['legacy-deps-1', '2026-01-01T00:00:00.000Z'],
+      ['legacy-deps-2', '2026-01-02T00:00:00.000Z']
+    ] as const) {
+      store.db.prepare(`
+        INSERT INTO audit_logs (id, project_id, actor, action, decision, reason, metadata_json, created_at)
+        VALUES (?, ?, 'manager', 'manager.plan_patch_applied', 'allowed', '补充计划外依赖', ?, ?)
+      `).run(id, projectId, metadata, createdAt)
+    }
+
+    const listTasks = vi.spyOn(store, 'listTasks')
+    const history = getPlanPatchHistory(store, projectId)
+    expect(listTasks).toHaveBeenCalledTimes(1)
+    expect(listTasks).toHaveBeenCalledWith(projectId)
+    expect(history).toHaveLength(2)
+    for (const entry of history) {
+      expect(entry.structuredDiff).toBe(true)
+      expect(entry.changes[0]?.summary).toContain(`无 → 计划外上游、${foreign.id}`)
+      expect(entry.changes[0]?.summary).not.toContain('其他项目机密标题')
+      expect(entry.changes[0]?.summary).not.toContain(`无 → ${upstream.id}`)
+    }
   })
 })

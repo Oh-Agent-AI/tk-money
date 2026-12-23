@@ -20,9 +20,8 @@ import { CeoInboxPanel } from '../work-orders/CeoInboxPanel'
 const GOAL_BAR_KR_LIMIT = 6
 
 /**
- * 项目看板：顶部一条本周期目标，下面三个页签——任务看板、并进来的目标与考核、项目设置。
- * 目标与考核原来是左栏的独立入口；并进来以后看任务时就能看到目标走到哪了，
- * 录入数据、评分和复盘仍在它自己的页签里。
+ * 项目看板：页签包含任务看板、本周期目标与考核、工单、收件箱、项目设置。
+ * 原任务看板与目标页签通过显式 tab 参数继续直达（openProjectBoard('board' | 'okr')）。
  */
 export function ProjectBoardView() {
   const tab = useUiShellStore((s) => s.projectBoardTab)

@@ -24,9 +24,8 @@ export function rowToBotMessage(row: SqlRow): BotMessage {
     createdAt: String(row.created_at),
     actedAt: row.acted_at == null ? null : String(row.acted_at),
     retrospectiveId: row.retro_id == null ? null : String(row.retro_id),
-    // 由外部 Agent 生成时记下“Agent · 模型”；内置规则生成的消息为 null
     generatedBy: row.generated_by == null ? null : String(row.generated_by)
-  }
+  } satisfies BotMessage
 }
 
 function parsePlanJson(raw: unknown): PlanPreview | null {

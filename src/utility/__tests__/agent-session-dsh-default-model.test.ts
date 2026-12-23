@@ -25,6 +25,7 @@ const DSH_MODEL_OPTION = {
       group: 'deepseek-official',
       name: 'DeepSeek',
       options: [
+        { value: '["deepseek-official","deepseek-flash"]', name: 'deepseek-flash' },
         { value: '["deepseek-official","deepseek-v4-flash"]', name: 'deepseek-v4-flash' },
         { value: '["deepseek-official","deepseek-v4-pro"]', name: 'deepseek-v4-pro' }
       ]
@@ -39,7 +40,7 @@ const DSH_MODEL_OPTION = {
     }
   ]
 }
-const ACCOUNT_ROUTE = '["deepseek-account","deepseek-flash"]'
+const OFFICIAL_ROUTE = '["deepseek-official","deepseek-flash"]'
 
 const tempDirs: string[] = []
 
@@ -98,7 +99,7 @@ function modelRequests(capture: string) {
 }
 
 describe('DSH 会话在没人指定模型时的默认模型', () => {
-  it('Bot 绑定的模型留空时下发账号路由，并把它记为本回合的 modelUsed', async () => {
+  it('Bot 绑定的模型留空时下发 API Key 路由，并把它记为本回合的 modelUsed', async () => {
     const dir = makeTempDir('dsh-default-model-')
     const capture = join(dir, 'requests.jsonl')
     const store = new AdeStore(':memory:')
@@ -117,10 +118,10 @@ describe('DSH 会话在没人指定模型时的默认模型', () => {
       const result = await service.send(session.id, '只回复：ok')
 
       expect(result.text).toBe('ok')
-      expect(result.modelUsed).toBe('deepseek-account/deepseek-flash')
+      expect(result.modelUsed).toBe('deepseek-official/deepseek-flash')
       expect(modelRequests(capture)).toContainEqual({
         method: 'session/set_config_option',
-        params: { sessionId: 'native-new', configId: 'model', value: ACCOUNT_ROUTE }
+        params: { sessionId: 'native-new', configId: 'model', value: OFFICIAL_ROUTE }
       })
       // 记录仍是「留空」：兜底按每次会话实际列出的选项决定，不改写用户的绑定
       expect(store.getAgentSession(session.id)!.modelOverride).toBeNull()
@@ -130,7 +131,7 @@ describe('DSH 会话在没人指定模型时的默认模型', () => {
     }
   }, 30_000)
 
-  it('升级前留下、模型为空的旧会话续接时同样恢复到账号路由', async () => {
+  it('升级前留下、模型为空的旧会话续接时同样恢复到 API Key 路由', async () => {
     const dir = makeTempDir('dsh-default-model-resume-')
     const capture = join(dir, 'requests.jsonl')
     const store = new AdeStore(':memory:')
@@ -151,10 +152,10 @@ describe('DSH 会话在没人指定模型时的默认模型', () => {
 
       expect(resumed.nativeSessionId).toBe('native-old')
       const result = await service.send(resumed.id, '只回复：ok')
-      expect(result.modelUsed).toBe('deepseek-account/deepseek-flash')
+      expect(result.modelUsed).toBe('deepseek-official/deepseek-flash')
       expect(modelRequests(capture)).toContainEqual({
         method: 'session/set_config_option',
-        params: { sessionId: 'native-old', configId: 'model', value: ACCOUNT_ROUTE }
+        params: { sessionId: 'native-old', configId: 'model', value: OFFICIAL_ROUTE }
       })
       // 续接的还是原来那条原生会话，没有另开新会话
       expect(readCapturedRequests(capture).map((request) => request.method)).not.toContain(

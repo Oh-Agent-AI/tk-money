@@ -14,7 +14,7 @@ import {
   dshAcpSessionCapabilitySnapshot,
   type AcpMcpServer
 } from '../runtime/dsh-acp-client'
-import { CLI_RESUME_SESSION_ADAPTER_VERSION } from '../agent-session/cli-resume-session'
+import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/zcode-app-server-session'
 import { DEFAULT_CLI_ZCODE_MODEL_SELECTION } from '../runtime/zcode-provider-runtime'
 import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-verification'
 import {
@@ -362,7 +362,7 @@ describe('Antigravity session adapter fingerprint', () => {
       // 对照：zcode 走 resumable CLI 通道有自己的指纹（模型选择参与摘要）；claude 无会话
       const zcode = service.sessionAdapterFingerprint('cli_zcode')
       expect(zcode).not.toBeNull()
-      expect(zcode!.adapterVersion).toBe(CLI_RESUME_SESSION_ADAPTER_VERSION)
+      expect(zcode!.adapterVersion).toBe(ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION)
       expect(zcode!.configDigest).toBe(
         sessionAdapterConfigDigest({
           mcpToolNames: null,

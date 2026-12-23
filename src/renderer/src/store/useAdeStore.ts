@@ -31,7 +31,6 @@ import type {
   RuntimeBinding,
   RuntimeInfo,
   RuntimeProviderId,
-  RuntimeTestResult,
   SetRuntimeBindingInput,
   SkillMeta,
   Sku,
@@ -104,8 +103,6 @@ interface AdeState {
   detectingRuntimes: boolean
   /** 最近一次成功探测本机 CLI 的时间戳；切换器用它判断列表是否过期（探测只跑 --version，不触发模型调用） */
   runtimesDetectedAt: number | null
-  testingRuntimeId: RuntimeProviderId | null
-  runtimeTestResults: Record<string, RuntimeTestResult>
   skills: SkillMeta[]
   tools: ToolSpec[]
   auditLogs: AuditLog[]
@@ -242,7 +239,6 @@ interface AdeState {
     projectId: string,
     agentRole: AgentRole
   ) => Promise<RuntimeBinding | null>
-  testRuntime: (runtimeId: RuntimeProviderId) => Promise<RuntimeTestResult | null>
 
   // Publish & approval actions
   requestPublishApproval: (taskId: string, actor?: string) => Promise<Approval | null>
@@ -376,8 +372,6 @@ export const useAdeStore = create<AdeState>((set, get) => {
     globalRuntimeBindings: [],
     detectingRuntimes: false,
     runtimesDetectedAt: null,
-    testingRuntimeId: null,
-    runtimeTestResults: {},
     skills: [],
     tools: [],
     auditLogs: [],
@@ -1386,7 +1380,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
           await get().loadRuntimeBindings(get().selectedProjectId ?? undefined)
         }
 
-        set((s) => ({
+        set(() => ({
           ...(executorCapabilities ? { executorCapabilities } : {}),
           ...(options?.quiet ? {} : { notice: '已更新执行引擎绑定' })
         }))
@@ -1409,42 +1403,6 @@ export const useAdeStore = create<AdeState>((set, get) => {
       } catch (err) {
         set({ error: extractErrorMessage(err) })
         return null
-      }
-    },
-
-    testRuntime: async (runtimeId: RuntimeProviderId) => {
-      set({ testingRuntimeId: runtimeId, error: null })
-      try {
-        const result = await window.ade.runtimes.test(runtimeId)
-        set((s) => ({
-          runtimeTestResults: {
-            ...s.runtimeTestResults,
-            [runtimeId]: result
-          }
-        }))
-        return result
-      } catch (err) {
-        const message = extractErrorMessage(err)
-        const failedResult: RuntimeTestResult = {
-          runtimeId,
-          ok: false,
-          durationMs: 0,
-          version: null,
-          output: '',
-          error: message
-        }
-        set((s) => ({
-          error: message,
-          runtimeTestResults: {
-            ...s.runtimeTestResults,
-            [runtimeId]: failedResult
-          }
-        }))
-        return failedResult
-      } finally {
-        if (get().testingRuntimeId === runtimeId) {
-          set({ testingRuntimeId: null })
-        }
       }
     },
 

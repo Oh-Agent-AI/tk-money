@@ -9,7 +9,6 @@ import type {
   AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionPhase,
-  AgentSessionSendResult,
   AgentSessionStatusRecord,
   AgentSessionSummary,
   AgentSessionSurface,
@@ -87,6 +86,9 @@ import type {
   WorkbenchSummary
 } from './contracts'
 import type { ConfirmCostAuthorizationInput, CostAuthorization } from './cost-authorization'
+import type { OpenMemberContextSessionInput } from './team-context-contracts'
+import type { MemberContextSessionView } from './chat/contracts'
+import type { AgentSessionSendResponse, BotSendResponse } from './chat/send-contract'
 import type {
   BrowserSourceApproveInput,
   BrowserSourceAuthorization,
@@ -95,6 +97,15 @@ import type {
   BrowserSourceRejectInput,
   BrowserSourceRevokeInput
 } from './browser-source-authorization'
+import type {
+  RuntimeAuthState,
+  RuntimeInstallLogs,
+  RuntimeInstallPlan,
+  RuntimeInstallState,
+  RuntimeOnboardingStartInput,
+  RuntimeOnboardingState,
+  RuntimeSetupView
+} from './runtime-setup-contracts'
 import type {
   ManagerEventRetryInput,
   ManagerEventRetryResult,
@@ -109,6 +120,42 @@ import type {
   TaskBoardSummaryView,
   TaskWorkContextView
 } from './d5d-board-contracts'
+import type {
+  TeamChangeView,
+  TeamChangedHint,
+  TeamDeliveryState,
+  TeamIncrementalPage,
+  TeamDeliveryView,
+  TeamMemberView,
+  TeamMessageView,
+  TeamPage,
+  TeamPublishReferenceInput,
+  TeamReceipt,
+  TeamSend,
+  TaskTimelineFilter,
+  TaskTimelinePageView
+} from './team-contracts'
+import type {
+  MemberProfileDetail,
+  MemberRouteReceipt,
+  MemberSummary,
+  SaveMemberProfileInput,
+  SaveMemberRuntimePreferenceInput
+} from './member-contracts'
+import type { TeamMemorySettings } from './team-memory-contracts'
+import type {
+  ConversationPageResult,
+  ConversationReadOptions,
+  ConversationRef,
+  QuotedMessageRef
+} from './chat/contracts'
+
+export interface TeamMemorySettingsView {
+  projectId: string
+  workMemoryEnabled: boolean
+  settings: TeamMemorySettings
+}
+import type { TaskHandoffResultView } from './d5d-handoff-contracts'
 import type { CeoInboxMarkReadRequest, CeoInboxView } from './work-order-inbox-contracts'
 import type {
   WorkOrderAcceptanceView,
@@ -196,6 +243,33 @@ export const IPC_CHANNELS = {
   TASKS_BOARD_SUMMARIES: 'ade:tasks:boardSummaries',
   TASKS_WORK_CONTEXT: 'ade:tasks:workContext',
   TASKS_PLAN_CHANGE_HISTORY: 'ade:tasks:planChangeHistory',
+  // D5-D D-C / D-D：任务时间线与工作交接（只读事实重建）
+  TASKS_TIMELINE: 'ade:tasks:timeline',
+  TASKS_HANDOFF: 'ade:tasks:handoff',
+  // D5-D DE-Base / D5-E E1：统一项目群与任务评论入口
+  TEAM_MEMBERS: 'ade:team:members',
+  TEAM_LIST: 'ade:team:list',
+  TEAM_SEND: 'ade:team:send',
+  TEAM_CHANGES: 'ade:team:changes',
+  TEAM_INCREMENTAL: 'ade:team:incremental',
+  TEAM_PUBLISH_REFERENCE: 'ade:team:publishReference',
+  TEAM_DELIVERIES: 'ade:team:deliveries',
+  TEAM_DELIVERIES_PUMP: 'ade:team:pumpDeliveries',
+  TEAM_DELIVERIES_RECOVER: 'ade:team:recoverDeliveries',
+  TEAM_DELIVERY_RECONCILE: 'ade:team:reconcileDelivery',
+  TEAM_MEMBER_PENDING: 'ade:team:managerPending',
+  GROUP_READ: 'ade:team:groupRead',
+  GROUP_EDIT: 'ade:team:groupEdit',
+  TEAM_MEMBER_INVITE: 'ade:team:memberInvite',
+  TEAM_MEMBER_DEACTIVATE: 'ade:team:memberDeactivate',
+  MEMBER_PROFILE_LIST: 'ade:member:profileList',
+  MEMBER_PROFILE_GET: 'ade:member:profileGet',
+  MEMBER_PROFILE_SAVE: 'ade:member:saveProfile',
+  MEMBER_RUNTIME_SAVE: 'ade:member:saveRuntimePreference',
+  TEAM_MESSAGE_MEMBER_RECEIPTS: 'ade:team:messageMemberReceipts',
+  TEAM_MEMORY_SETTINGS_GET: 'ade:team:memorySettings:get',
+  TEAM_MEMORY_SETTINGS_UPDATE: 'ade:team:memorySettings:update',
+  TEAM_CHANGED: 'ade:team:changed',
   // 05D D4：工作流任务详情的只读状态视图与受控动作（取消 / 决定 / 重试走宿主同一批校验）
   TASKS_WORKFLOW_STATUS: 'ade:tasks:workflowStatus',
   TASKS_WORKFLOW_ACTION: 'ade:tasks:workflowAction',
@@ -207,7 +281,26 @@ export const IPC_CHANNELS = {
   RUNTIMES_DETECT: 'ade:runtimes:detect',
   RUNTIMES_GET_BINDINGS: 'ade:runtimes:getBindings',
   RUNTIMES_SET_BINDING: 'ade:runtimes:setBinding',
-  RUNTIMES_TEST: 'ade:runtimes:test',
+  RUNTIMES_SETUP_LIST: 'ade:runtimes:setup:list',
+  RUNTIMES_SETUP_GET: 'ade:runtimes:setup:get',
+  RUNTIMES_SETUP_REFRESH: 'ade:runtimes:setup:refresh',
+  RUNTIMES_SETUP_SET_BINARY_PATH: 'ade:runtimes:setup:setBinaryPath',
+  RUNTIMES_SETUP_PREPARE_INSTALL: 'ade:runtimes:setup:prepareInstall',
+  RUNTIMES_SETUP_START_INSTALL: 'ade:runtimes:setup:startInstall',
+  RUNTIMES_SETUP_CANCEL_INSTALL: 'ade:runtimes:setup:cancelInstall',
+  RUNTIMES_SETUP_INSTALL_STATE: 'ade:runtimes:setup:installState',
+  RUNTIMES_SETUP_INSTALL_LOGS: 'ade:runtimes:setup:installLogs',
+  RUNTIMES_SETUP_VERIFY: 'ade:runtimes:setup:verify',
+  RUNTIMES_SETUP_REAL_PROBE: 'ade:runtimes:setup:realProbe',
+  RUNTIMES_SETUP_AUTH_PREPARE: 'ade:runtimes:setup:authPrepare',
+  RUNTIMES_SETUP_AUTH_RESPOND: 'ade:runtimes:setup:authRespond',
+  RUNTIMES_SETUP_AUTH_VERIFY: 'ade:runtimes:setup:authVerify',
+  RUNTIMES_SETUP_AUTH_CANCEL: 'ade:runtimes:setup:authCancel',
+  RUNTIMES_ONBOARDING_GET: 'ade:runtimes:onboarding:get',
+  RUNTIMES_ONBOARDING_START: 'ade:runtimes:onboarding:start',
+  RUNTIMES_ONBOARDING_SKIP: 'ade:runtimes:onboarding:skip',
+  RUNTIMES_ONBOARDING_RESUME: 'ade:runtimes:onboarding:resume',
+  RUNTIMES_ONBOARDING_COMPLETE: 'ade:runtimes:onboarding:complete',
   SPRINTS_LIST: 'ade:sprints:list',
   SPRINTS_CREATE: 'ade:sprints:create',
   SPRINTS_CLOSE: 'ade:sprints:close',
@@ -246,7 +339,9 @@ export const IPC_CHANNELS = {
   BOT_PROFILE_GET: 'ade:bot:profile:get',
   BOT_PROFILE_UPDATE: 'ade:bot:profile:update',
   RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
+  CONVERSATION_READ: 'ade:conversation:read',
   AGENT_SESSION_OPEN: 'ade:agentSession:open',
+  AGENT_SESSION_OPEN_MEMBER_CONTEXT: 'ade:agentSession:openMemberContext',
   AGENT_SESSION_SEND: 'ade:agentSession:send',
   AGENT_SESSION_CANCEL_TURN: 'ade:agentSession:cancelTurn',
   AGENT_SESSION_ANSWER_PERMISSION: 'ade:agentSession:answerPermission',
@@ -294,6 +389,10 @@ export const IPC_CHANNELS = {
   SECRETS_DELETE: 'ade:secrets:delete',
   SECRETS_LIST_KEYS: 'ade:secrets:listKeys',
 
+  // DSH DeepSeek 路由配置（Base URL 非密钥，单独读写；Key 仍走 secrets）
+  DSH_PROVIDER_CONFIG_GET: 'ade:dsh:providerConfig:get',
+  DSH_PROVIDER_CONFIG_UPDATE: 'ade:dsh:providerConfig:update',
+
   // Main-owned window chrome controls
   WINDOW_MINIMIZE: 'ade:window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'ade:window:toggleMaximize',
@@ -311,6 +410,13 @@ export const IPC_CHANNELS = {
 export interface WindowChromeState {
   isMaximized: boolean
   platform: string
+}
+
+export interface DshProviderConfig {
+  /** 已保存的自定义 Base URL；空字符串表示使用官方默认地址。 */
+  baseUrl: string
+  /** DSH 官方默认地址，供界面提示与恢复默认使用。 */
+  defaultBaseUrl: string
 }
 
 export interface UtilityRpcRequest {
@@ -456,6 +562,10 @@ export interface AdeRendererApi {
     workContext(projectId: string, taskId: string, runId?: string | null): Promise<TaskWorkContextView | null>
     /** D5-D：只从成功回执投影的计划变更历史；旧记录标「历史未记录」。 */
     planChangeHistory(projectId: string, options?: { taskId?: string | null; planId?: string | null }): Promise<PlanPatchHistoryEntryView[]>
+    /** D5-D：任务时间线（消息 + 系统记录，按时间与 sourceKey 稳定排序）。 */
+    timeline(projectId: string, taskId: string, options?: { filter?: TaskTimelineFilter; cursor?: string | null; limit?: number }): Promise<TaskTimelinePageView>
+    /** D5-D：当前工作交接与历史；只读事实重建，零模型调用。 */
+    handoff(projectId: string, taskId: string): Promise<TaskHandoffResultView>
     /**
      * 05D D4：工作流任务详情的只读状态视图（当前修订、分母、成功 / 阻塞、回执未知数、
      * 候选与版本、当前可执行动作）。任务不是工作流任务或还没有运行时返回 null。
@@ -466,6 +576,68 @@ export interface AdeRendererApi {
      * 再校验一遍；宿主拒绝时返回原样原因（界面如实提示），不抛裸异常。
      */
     workflowAction(input: WorkflowTaskActionInput): Promise<Record<string, unknown>>
+  }
+  team: {
+    members(projectId: string): Promise<TeamMemberView[]>
+    list(input: {
+      projectId: string
+      taskId?: string | null
+      cursor?: string | null
+      beforeSeq?: number | null
+      latest?: boolean
+      limit?: number
+    }): Promise<TeamPage>
+    send(input: TeamSend): Promise<TeamReceipt>
+    changes(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamChangeView[]>
+    incremental(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamIncrementalPage>
+    publishReference(input: TeamPublishReferenceInput): Promise<TeamReceipt>
+    deliveries(input: {
+      projectId: string
+      memberId?: string
+      messageId?: string
+      contextKey?: string
+      states?: TeamDeliveryState[]
+    }): Promise<TeamDeliveryView[]>
+    pumpDeliveries(projectId?: string): Promise<{
+      processedIds: string[]
+      deferredIds: string[]
+      blockedIds: string[]
+      cancelledIds: string[]
+      uncertainIds: string[]
+      skippedCount: number
+    }>
+    recoverDeliveries(projectId?: string): Promise<{
+      requeuedIds: string[]
+      uncertainIds: string[]
+      finalizedIds: string[]
+    }>
+    reconcileDelivery(input: {
+      deliveryId: string
+      outcome: 'processed' | 'retry' | 'failed' | 'cancelled'
+      turnRef?: string
+      replyText?: string
+      reasonCode?: string
+      lastError?: string
+    }): Promise<TeamDeliveryView>
+    managerPending(projectId: string): Promise<TeamMessageView[]>
+    messageMemberReceipts(input: { projectId: string; messageId: string }): Promise<MemberRouteReceipt[]>
+    group(input: { projectId: string }): Promise<import('./team-contracts').ProjectGroup>
+    editGroup(input: import('./team-contracts').GroupEdit): Promise<import('./team-contracts').ProjectGroup>
+    inviteMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
+    deactivateMember(input: Record<string, unknown>): Promise<Record<string, unknown>>
+    getMemorySettings(projectId: string): Promise<TeamMemorySettingsView>
+    updateMemorySettings(input: {
+      projectId: string
+      workMemoryEnabled?: boolean
+      settings?: Partial<TeamMemorySettings>
+    }): Promise<TeamMemorySettingsView>
+    onChanged(listener: (hint: TeamChangedHint) => void): () => void
+  }
+  member: {
+    list(projectId: string): Promise<MemberSummary[]>
+    getDetail(input: { projectId: string; memberId: string }): Promise<MemberProfileDetail | null>
+    saveProfile(input: SaveMemberProfileInput): Promise<MemberProfileDetail>
+    saveRuntimePreference(input: SaveMemberRuntimePreferenceInput): Promise<MemberProfileDetail>
   }
   executor: {
     capabilities(): Promise<ExecutorCapability[]>
@@ -479,7 +651,26 @@ export interface AdeRendererApi {
     setBinding(input: SetRuntimeBindingInput): Promise<RuntimeBinding>
     /** 删除某项目的覆盖，回到沿用全局默认，返回删除后生效的绑定 */
     clearProjectBinding(projectId: string, agentRole: AgentRole): Promise<RuntimeBinding>
-    test(runtimeId: RuntimeProviderId): Promise<RuntimeTestResult>
+    setupList(options?: { refresh?: boolean }): Promise<RuntimeSetupView[]>
+    getSetup(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    refreshSetup(input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }): Promise<RuntimeSetupView[]>
+    setBinaryPath(input: { runtimeId: RuntimeProviderId; binaryPath: string | null }): Promise<RuntimeSetupView>
+    prepareInstall(runtimeId: RuntimeProviderId): Promise<RuntimeInstallPlan>
+    startInstall(input: { planId: string; planHash: string }): Promise<RuntimeInstallState>
+    cancelInstall(operationId: string): Promise<RuntimeInstallState>
+    getInstallState(operationId: string): Promise<RuntimeInstallState>
+    getInstallLogs(operationId: string): Promise<RuntimeInstallLogs>
+    verify(runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol'): Promise<RuntimeSetupView>
+    runRealProbe(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
+    authPrepare(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>
+    authRespond(input: { operationId: string; response: string }): Promise<RuntimeAuthState>
+    authVerify(runtimeId: RuntimeProviderId): Promise<RuntimeAuthState>
+    authCancel(operationId: string): Promise<RuntimeAuthState>
+    getOnboarding(): Promise<RuntimeOnboardingState>
+    startOnboarding(input: RuntimeOnboardingStartInput): Promise<RuntimeOnboardingState>
+    skipOnboarding(projectId: string): Promise<RuntimeOnboardingState>
+    resumeOnboarding(projectId: string): Promise<RuntimeOnboardingState>
+    completeOnboarding(input: { projectId: string; runtimeId: RuntimeProviderId }): Promise<RuntimeOnboardingState>
   }
   sprints: {
     list(projectId: string): Promise<Sprint[]>
@@ -550,7 +741,12 @@ export interface AdeRendererApi {
     retryDispatch(projectId: string, previewToken: string): Promise<PlanPreviewState>
   }
   bot: {
-    send(projectId: string, text: string): Promise<BotMessage[]>
+    send(
+      projectId: string,
+      text: string,
+      clientRequestId: string,
+      quotedMessageRef?: QuotedMessageRef | null
+    ): Promise<BotSendResponse>
     act(projectId: string, messageId: string, actionId: string, note?: string): Promise<BotMessage[]>
     /** 「基于原需求重新生成」：用卡片里的原话重新走预览，不自动确认 */
     regeneratePlan(projectId: string, prompt: string): Promise<BotMessage[]>
@@ -561,17 +757,29 @@ export interface AdeRendererApi {
     getProfile(projectId: string): Promise<BotProfile>
     updateProfile(input: UpdateBotProfileInput): Promise<BotProfile>
   }
+  conversation: {
+    read(input: {
+      conversation: ConversationRef
+      options?: ConversationReadOptions
+    }): Promise<ConversationPageResult>
+  }
   agentSession: {
     open(input: OpenAgentSessionInput): Promise<AgentSession>
+    openMemberContext(input: OpenMemberContextSessionInput): Promise<MemberContextSessionView>
     send(
       sessionId: string,
       text: string,
-      options?: {
+      options: {
+        clientRequestId: string
+        expectedProjectId?: string
+        expectedMemberId?: string | null
+        direct?: boolean
         timeoutMs?: number
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
+        quotedMessageRef?: QuotedMessageRef | null
       }
-    ): Promise<AgentSessionSendResult>
+    ): Promise<AgentSessionSendResponse>
     /** 取消这条会话当前正在运行的根回合；没有活动回合或驱动不支持（zcode）时返回 false；不关闭会话 */
     cancelTurn(sessionId: string): Promise<boolean>
     answerPermission(
@@ -632,6 +840,10 @@ export interface AdeRendererApi {
     has(key: string): Promise<boolean>
     delete(key: string): Promise<void>
     listKeys(): Promise<string[]>
+  }
+  dsh: {
+    getProviderConfig(): Promise<DshProviderConfig>
+    updateProviderConfig(input: { baseUrl: string }): Promise<DshProviderConfig>
   }
   window?: {
     minimize(): Promise<void>

@@ -23,7 +23,7 @@ import {
   createAgentDriverCapabilitySnapshot,
   type AgentCapabilitySnapshot
 } from '../../shared/agent-capabilities'
-import type { AgentPromptOptions, AgentSessionHandle } from './session-handle'
+import type { AgentPromptOptions, AgentSessionHandle, SessionPersistenceMode } from './session-handle'
 import { createStopTimeoutError, type AgentStopResult } from './stop-result'
 
 /**
@@ -97,6 +97,8 @@ export interface CliResumeSessionOptions {
   workDir: string
   /** 已落库的原生会话 id（zcode sess_...）；有则按消息续接 */
   resumeSessionId?: string | null
+  /** 通用宿主持久化策略（由 AgentSessionService.resolveSessionPersistence 统一裁决）；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
   logPath: string
   onEvent?: (event: DshSessionEvent) => void
   /**
@@ -466,7 +468,7 @@ export class CliResumeSession implements AgentSessionHandle {
     const selectionLabel = `${this.modelSelection.providerId}/${this.modelSelection.modelId}${this.modelSelection.reasoningLevel ? `@${this.modelSelection.reasoningLevel}` : ''}`
     safeAppendLog(
       this.opts.logPath,
-      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} timeoutMs=${timeoutMs} model=${selectionLabel} providerEnv=${providerEnv?.personalProviderConfigPath ?? 'none'}\n`
+      `[${new Date().toISOString()}] [start] runtime=${this.opts.runtimeId} resume=${this.currentSessionId ?? 'none'} persistence=${this.opts.sessionPersistence ?? 'ephemeral'} timeoutMs=${timeoutMs} model=${selectionLabel} providerEnv=${providerEnv?.personalProviderConfigPath ?? 'none'}\n`
     )
 
     let procRef: CliTrackedProcess | null = null

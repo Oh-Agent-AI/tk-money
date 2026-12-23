@@ -152,11 +152,15 @@ export function beginExecutorWorkerCollaboration(
     maxToolActions: limits.maxActionsPerRun,
     maxWallClockMs: input.timeoutMs ?? null
   }
+  const boundRow = store.db.prepare('SELECT assignee_member_id FROM tasks WHERE id = ?').get(task.id) as
+    | { assignee_member_id?: string | null }
+    | undefined
+  const boundMemberId = task.assigneeMemberId ?? (boundRow?.assignee_member_id != null ? String(boundRow.assignee_member_id) : null)
   const scope = createWorkerScope(store, {
     orderId: link.orderId,
     taskId: task.id,
     runId: run.id,
-    workerId: 'worker:' + task.agentRole + ':' + run.id,
+    workerId: boundMemberId ?? 'worker:' + task.agentRole + ':' + run.id,
     workspaceDir: input.workspaceDir,
     budget,
     now

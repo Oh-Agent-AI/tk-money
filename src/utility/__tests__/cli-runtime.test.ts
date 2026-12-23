@@ -14,6 +14,7 @@ import {
 } from '../runtime/cli-detector'
 import {
   StructuredCliJsonError,
+  StructuredCliNotStartedError,
   buildCliInvocation,
   checkCodexWorkspaceIsolation,
   getRuntimeRealRuns,
@@ -633,6 +634,178 @@ process.stdin.on('end', () => {
       expect(logTail).toContain('[start] runtime=cli_codex')
       expect(logTail).toContain('analyzing prompt')
       expect(logTail).toContain('[done] runtime=cli_codex')
+    })
+
+    it('injects paired ZCode provider config env for one-shot structured calls', async () => {
+      const workDir = join(tempRoot, 'e2e-zcode-provider-env')
+      const logPath = join(workDir, 'run.log')
+      const builtinPath = join(tempRoot, 'fake-zcode-builtin.json')
+      const envOut = join(tempRoot, 'zcode-spawn-env.json')
+      const mockScript = join(tempRoot, 'mock-zcode-provider-env.cjs')
+      writeFileSync(builtinPath, '{"schemaVersion":1}', 'utf-8')
+      writeFileSync(
+        mockScript,
+        `
+process.stdin.resume();
+process.stdin.on('end', () => {
+  require('node:fs').writeFileSync(process.env.ENV_OUT, JSON.stringify({
+    builtin: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ?? null,
+    personal: process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? null
+  }), 'utf8');
+  console.log(JSON.stringify({
+    result: { hook: 'zcode provider hook', score: 90, echoPromptSnippet: 'ok' }
+  }));
+});
+`,
+        'utf-8'
+      )
+      const previousBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+      const previousPersonal = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+      const previousTransport = process.env.ADE_ZCODE_TRANSPORT
+      process.env.ADE_ZCODE_TRANSPORT = 'cli'
+      process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtinPath
+      delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+      try {
+        const res = await runStructuredCli({
+          runtimeId: 'cli_zcode',
+          prompt: 'Analyze project progress',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath,
+          commandOverride: {
+            executable: process.execPath,
+            prefixArgs: [mockScript],
+            resolvedPath: mockScript,
+            env: { ENV_OUT: envOut }
+          }
+        })
+        expect(res.data.hook).toBe('zcode provider hook')
+        const spawnedEnv = JSON.parse(readFileSync(envOut, 'utf-8')) as {
+          builtin: string | null
+          personal: string | null
+        }
+        expect(spawnedEnv.builtin).toBe(builtinPath)
+        expect(spawnedEnv.personal).toBe(join(workDir, 'zcode-provider-config.json'))
+        const personal = JSON.parse(readFileSync(spawnedEnv.personal!, 'utf-8')) as {
+          config?: { defaultModelSelection?: { modelId?: string } }
+        }
+        expect(personal.config?.defaultModelSelection?.modelId).toBe('GLM-5.4')
+      } finally {
+        if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
+        else process.env.ADE_ZCODE_TRANSPORT = previousTransport
+        if (previousBuiltin === undefined) delete process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+        else process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = previousBuiltin
+        if (previousPersonal === undefined) delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE
+        else process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = previousPersonal
+      }
+    })
+
+    it('adds an actionable login hint when ZCode has no usable model selection', async () => {
+      const workDir = join(tempRoot, 'e2e-zcode-model-missing')
+      const mockScript = join(tempRoot, 'mock-zcode-model-missing.cjs')
+      writeFileSync(
+        mockScript,
+        `process.stderr.write('Error: Select a model before sending a message\\n'); process.exit(1);\n`,
+        'utf-8'
+      )
+      const previousTransport = process.env.ADE_ZCODE_TRANSPORT
+      process.env.ADE_ZCODE_TRANSPORT = 'cli'
+      let error: unknown
+      try {
+        error = await runStructuredCli({
+          runtimeId: 'cli_zcode',
+          prompt: 'Analyze project progress',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath: join(workDir, 'run.log'),
+          commandOverride: {
+            executable: process.execPath,
+            prefixArgs: [mockScript],
+            resolvedPath: mockScript
+          }
+        }).catch((err) => err)
+      } finally {
+        if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
+        else process.env.ADE_ZCODE_TRANSPORT = previousTransport
+      }
+      expect(error).toBeInstanceOf(StructuredCliNotStartedError)
+      expect((error as Error).message).toContain('zcode login bigmodel')
+    })
+
+    it('uses the ZCode app-server protocol for structured calls by default', async () => {
+      const workDir = join(tempRoot, 'e2e-zcode-app-server')
+      const mockScript = join(tempRoot, 'mock-zcode-app-server.cjs')
+      writeFileSync(
+        mockScript,
+        `
+let buffer = '';
+function send(message) { process.stdout.write(JSON.stringify(message) + '\\n'); }
+function handle(message) {
+  if (message.method === 'session/create') {
+    send({ id: 'server-pref', method: 'session/requestRuntimePreferences', params: { sessionId: 'sess-app' } });
+    send({ id: message.id, result: {
+      session: { sessionId: 'sess-app' },
+      settings: { model: { available: [{ modelId: 'GLM-5.4' }] } }
+    } });
+    return;
+  }
+  if (message.method === 'session/send') {
+    send({ id: message.id, result: { accepted: true, sessionId: message.params.sessionId } });
+    send({ method: 'computer-use/operation-event', params: { kind: 'turn-completed', turnId: 'turn-app' } });
+    return;
+  }
+  if (message.method === 'session/messages') {
+    send({ id: message.id, result: { messages: [{ role: 'assistant', content: [{
+      type: 'text', text: '{"hook":"app-server hook","score":93,"echoPromptSnippet":"ok"}'
+    }] }] } });
+    return;
+  }
+  if (message.method === 'session/close') {
+    send({ id: message.id, result: { closed: true } });
+    process.exit(0);
+  }
+}
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf('\\n')) >= 0) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    if (line.trim()) handle(JSON.parse(line));
+  }
+});
+`,
+        'utf-8'
+      )
+      const previousTransport = process.env.ADE_ZCODE_TRANSPORT
+      delete process.env.ADE_ZCODE_TRANSPORT
+      try {
+        const res = await runStructuredCli({
+          runtimeId: 'cli_zcode',
+          prompt: 'Analyze project progress',
+          jsonSchema: OutputJsonSchema,
+          zodSchema: OutputSchema,
+          workDir,
+          logPath: join(workDir, 'run.log'),
+          commandOverride: {
+            executable: process.execPath,
+            prefixArgs: [mockScript],
+            resolvedPath: mockScript
+          }
+        })
+        expect(res.data).toEqual({
+          hook: 'app-server hook',
+          score: 93,
+          echoPromptSnippet: 'ok'
+        })
+        expect(res.modelUsed).toBe('GLM-5.4')
+      } finally {
+        if (previousTransport === undefined) delete process.env.ADE_ZCODE_TRANSPORT
+        else process.env.ADE_ZCODE_TRANSPORT = previousTransport
+      }
     })
 
     it('parses real agy stream-json events (agy 1.5.29), claude structured_output, and fenced gemini response', async () => {
@@ -1520,12 +1693,12 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
 
   describe('detectInstalledRuntimes & testRuntimeConnectivity', () => {
     it(
-      'returns all 9 runtime entries with accurate capability flags and local_builtin available',
+      'returns all 10 runtime entries with accurate capability flags and local_builtin available',
       async () => {
         expect(resolveCliCommand('local_builtin')).toBeNull()
 
         const runtimes = await detectInstalledRuntimes()
-        expect(runtimes).toHaveLength(9)
+        expect(runtimes).toHaveLength(10)
 
         const byId = new Map(runtimes.map((r) => [r.id, r]))
         expect(Array.from(byId.keys())).toEqual([
@@ -1535,6 +1708,7 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
           'cli_gemini',
           'cli_mcode',
           'cli_zcode',
+          'cli_kimi',
           'cli_dsh',
           'cli_mmx',
           'local_builtin'
@@ -1586,6 +1760,10 @@ if (args[0] === 'speech' && args[1] === 'synthesize') {
         const zcode = byId.get('cli_zcode')!
         expect(zcode.category).toBe('brain')
         expect(zcode.supportsStructuredSchema).toBe(false)
+
+        const kimi = byId.get('cli_kimi')!
+        expect(kimi.category).toBe('brain')
+        expect(kimi.supportsStructuredSchema).toBe(false)
 
         const builtin = byId.get('local_builtin')!
         expect(builtin.category).toBe('builtin')

@@ -12,13 +12,14 @@ export const DEFAULT_BOT_NAME = '项目管家'
 export const VIEW_EMOJI: Record<MainWorkspaceView, string> = {
   chat: '💬',
   'project-board': '📋',
+  'project-team': '👥',
   'agent-session': '🧪',
   'global-board': '📊',
   'asset-library': '🗂️'
 }
 
 /** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列 */
-export const PROJECT_VIEWS: MainWorkspaceView[] = ['chat', 'project-board', 'agent-session']
+export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board', 'agent-session', 'chat']
 
 /** 项目外的全局工作面 */
 export const GLOBAL_VIEWS: MainWorkspaceView[] = ['global-board', 'asset-library']
@@ -28,7 +29,7 @@ export const GLOBAL_SCOPE_LABEL = '全局总控'
 /** 顶栏作用域下拉里的分组标题，与左栏的小节标题是同一句 */
 export const PROJECT_SPACE_LABEL = '项目空间'
 
-/** 项目看板里的页签：本周期目标与考核并进了看板；项目设置（Manager / 运行环境 / 费用授权 / 待人工恢复事件）也在看板里，不新增左栏入口 */
+/** 项目看板的业务页签。 */
 export const PROJECT_BOARD_TABS: Array<{ id: ProjectBoardTab; label: string }> = [
   { id: 'board', label: '任务看板' },
   { id: 'okr', label: '目标与考核' },
@@ -41,11 +42,36 @@ export function getProjectBoardTabLabel(tab: ProjectBoardTab): string {
   return PROJECT_BOARD_TABS.find((item) => item.id === tab)?.label ?? tab
 }
 
-/** 管家对话显示 Bot 自己的名字（与左栏那一行相同），其余工作面为固定名称 */
-export function getViewLabel(view: MainWorkspaceView, botName?: string | null): string {
+/** 群工作面的回落名称：项目群未自定义名称时使用 */
+export const DEFAULT_GROUP_NAME = '项目群'
+
+/**
+ * 解析项目群在左栏/顶栏的展示名：
+ * - 未设置或仍为系统默认「<项目名> · 工作群」时返回「项目群」；
+ * - 用户自定义改名后返回改后的群名称。
+ */
+export function resolveGroupNavLabel(
+  groupTitle?: string | null,
+  projectName?: string | null
+): string {
+  const trimmed = groupTitle?.trim() ?? ''
+  if (!trimmed) return DEFAULT_GROUP_NAME
+  const defaultGenerated = projectName?.trim() ? `${projectName.trim()} · 工作群` : null
+  if (defaultGenerated && trimmed === defaultGenerated) return DEFAULT_GROUP_NAME
+  return trimmed
+}
+
+/** 管家对话显示管家名称、项目群显示自定义群名（回落「项目群」），其余工作面为固定名称 */
+export function getViewLabel(
+  view: MainWorkspaceView,
+  botName?: string | null,
+  groupName?: string | null
+): string {
   switch (view) {
     case 'chat':
       return botName?.trim() || DEFAULT_BOT_NAME
+    case 'project-team':
+      return groupName?.trim() || DEFAULT_GROUP_NAME
     case 'project-board':
       return '项目看板'
     case 'agent-session':

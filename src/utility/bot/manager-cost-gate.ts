@@ -334,9 +334,207 @@ export function recordManagerModelCallResult(
 }
 
 /**
- * CLI 调用失败时，哪些失败可以确认「没有扣费」：运行时根本没装上、配置就不对——
- * 请求没有发出去。超时、非零退出、输出不合规都算结果不明：请求可能已经到了对方那里。
+ * CLI 调用失败时，哪些失败可以确认「没有扣费」：运行时根本没装上、配置就不对，
+ * 或 CLI 明确在模型调用前拒绝（StructuredCliNotStartedError）——请求没有发出去。
+ * 其他超时、非零退出、输出不合规都算结果不明：请求可能已经到了对方那里。
  */
 export function cliFailureWasNotCharged(error: unknown): boolean {
   return error instanceof StructuredCliNotStartedError
+}
+
+/** 团队定向投递在预占表里的工具名：与 Manager 模型调用共享原子预占、订阅计数与对账规则。 */
+export const TEAM_DELIVERY_CALL_TOOL_NAME = 'team_delivery_dispatch'
+
+export interface AuthorizeTeamDeliveryCallInput {
+  projectId: string
+  deliveryId: string
+  attempt: number
+  memberId: string
+  runtimeId: string
+  taskId?: string | null
+  runId?: string | null
+}
+
+export type AuthorizeTeamDeliveryCallResult =
+  | { ok: true; spend: ManagerCallSpend }
+  | { ok: false; reasonCode: CostGateCode; reason: string; resolution: string }
+
+/**
+ * 团队定向投递调用前的原子费用门禁与记账：
+ * - 在同一 SQLite 事务内核对余额/订阅日限额并立即落库预占或调用凭证，避免并发成员重复通过余额检查；
+ * - 同一 (deliveryId, attempt) 重放复用已有记录，不重复扣减。
+ */
+export function authorizeTeamDeliveryCall(
+  store: AdeStore,
+  input: AuthorizeTeamDeliveryCallInput
+): AuthorizeTeamDeliveryCallResult {
+  const operationKey = `${TEAM_DELIVERY_CALL_TOOL_NAME}:${input.deliveryId}:attempt:${input.attempt}`
+  const outcome = withTransaction(
+    store,
+    ():
+      | { denied: Extract<CostGateDecision, { allowed: false }>; runtimeId: string; authorizationId: string; committedUsd: number }
+      | { spend: ManagerCallSpend } => {
+      const authorization = getCostAuthorization(store, input.projectId)
+      const spend = automationSpendSummary(store, input.projectId)
+      const runtimeId = input.runtimeId.trim()
+      const decision = decideAutomationCost({
+        authorization,
+        runtimeId,
+        currency: authorization.currency,
+        committedUsd: spend.committedUsd,
+        needsReconciliation: spend.expiredCount > 0,
+        subscriptionCallsToday: spend.subscriptionCallsToday
+      })
+      if (!decision.allowed) {
+        return {
+          denied: decision,
+          runtimeId,
+          authorizationId: authorization.authorizationId,
+          committedUsd: spend.committedUsd
+        }
+      }
+
+      const prior = store.db
+        .prepare(
+          `SELECT entry.occurred_at, entry.cost_source, entry.authorization_id,
+                  reservation.id AS reservation_id, reservation.max_usd AS reservation_max_usd
+             FROM cost_entries entry
+             LEFT JOIN production_cost_reservations reservation ON reservation.receipt_id = entry.id
+            WHERE entry.project_id = ? AND entry.source = 'automation' AND entry.evidence_ref = ?`
+        )
+        .get(input.projectId, operationKey) as SqlRow | undefined
+      if (prior) {
+        return {
+          spend: {
+            projectId: input.projectId,
+            runtimeId,
+            mode: String(prior.cost_source) as CostBillingMode,
+            authorizationId: String(prior.authorization_id ?? decision.authorizationId),
+            operationKey,
+            reservationId: prior.reservation_id == null ? null : String(prior.reservation_id),
+            reserveUsd: prior.reservation_max_usd == null ? 0 : Number(prior.reservation_max_usd),
+            authorizedAt: String(prior.occurred_at)
+          }
+        }
+      }
+
+      const authorizedAt = nowIso()
+      let reservationId: string | null = null
+      if (decision.mode === 'pay_as_you_go') {
+        reservationId = newId('reserve')
+        store.db
+          .prepare(
+            `INSERT INTO production_cost_reservations (
+               id, project_id, task_id, run_id, account_track_id, sku_id, tool_name,
+               provider, operation_key, max_usd, estimate_usd, cap_evidence_ref, created_at,
+               status, expires_at, updated_at, authorization_id
+             ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, ?, 'reserved', ?, ?, ?)`
+          )
+          .run(
+            reservationId,
+            input.projectId,
+            input.taskId ?? null,
+            input.runId ?? null,
+            TEAM_DELIVERY_CALL_TOOL_NAME,
+            runtimeId,
+            operationKey,
+            decision.reserveUsd,
+            `authorization:${decision.authorizationId}:per_call_cap`,
+            authorizedAt,
+            new Date(Date.now() + DEFAULT_PRODUCTION_RESERVATION_TTL_MS).toISOString(),
+            authorizedAt,
+            decision.authorizationId
+          )
+      }
+
+      recordActualCost(store, {
+        projectId: input.projectId,
+        ...(input.taskId ? { taskId: input.taskId } : {}),
+        ...(input.runId ? { runId: input.runId } : {}),
+        provider: runtimeId,
+        category: 'production',
+        occurredAt: authorizedAt,
+        source: 'automation',
+        evidenceRef: operationKey,
+        ...(reservationId ? { reservationId } : {}),
+        amount: decision.mode === 'free' ? 0 : null,
+        ...(decision.mode === 'free' ? { currency: 'USD' } : {}),
+        reason: CALL_REASONS[decision.mode],
+        costSource: decision.mode,
+        authorizationId: decision.authorizationId
+      })
+      store.recordActivity({
+        projectId: input.projectId,
+        actor: 'team_delivery',
+        action: 'cost.team_delivery_allowed',
+        eventType: 'team_delivery_cost_allowed',
+        decision: 'allowed',
+        reason: `定向投递计费方式 ${decision.mode}，操作键 ${operationKey}`,
+        metadata: {
+          deliveryId: input.deliveryId,
+          memberId: input.memberId,
+          operationKey,
+          runtimeId,
+          authorizationId: decision.authorizationId,
+          reservationId,
+          committedUsd: spend.committedUsd
+        }
+      })
+      return {
+        spend: {
+          projectId: input.projectId,
+          runtimeId,
+          mode: decision.mode,
+          authorizationId: decision.authorizationId,
+          operationKey,
+          reservationId,
+          reserveUsd: decision.reserveUsd,
+          authorizedAt
+        }
+      }
+    }
+  )
+
+  if ('denied' in outcome) {
+    store.recordActivity({
+      projectId: input.projectId,
+      actor: 'team_delivery',
+      action: 'cost.team_delivery_denied',
+      eventType: 'team_delivery_cost_denied',
+      decision: 'blocked',
+      reason: `${outcome.denied.reason}（${outcome.denied.code}）`,
+      metadata: {
+        deliveryId: input.deliveryId,
+        memberId: input.memberId,
+        operationKey,
+        runtimeId: outcome.runtimeId,
+        authorizationId: outcome.authorizationId,
+        committedUsd: outcome.committedUsd
+      }
+    })
+    return {
+      ok: false,
+      reasonCode: outcome.denied.code,
+      reason: outcome.denied.reason,
+      resolution: outcome.denied.resolution
+    }
+  }
+  return { ok: true, spend: outcome.spend }
+}
+
+/** 团队定向投递调用后的费用回执结算：确认未发出时按 0 释放按量预占并撤销未发生的订阅扣次。 */
+export function recordTeamDeliveryCallResult(
+  store: AdeStore,
+  spend: ManagerCallSpend,
+  result: { outcome: ManagerCallOutcome; error?: string }
+): ManagerCallCost {
+  if (result.outcome === 'not_charged' && spend.mode === 'subscription') {
+    store.db
+      .prepare(
+        `DELETE FROM cost_entries
+          WHERE project_id = ? AND source = 'automation' AND evidence_ref = ? AND cost_source = 'subscription'`
+      )
+      .run(spend.projectId, spend.operationKey)
+  }
+  return recordManagerModelCallResult(store, spend, result)
 }

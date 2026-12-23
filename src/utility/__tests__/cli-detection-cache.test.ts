@@ -16,6 +16,7 @@ const CLI_IDS: readonly CliId[] = [
   'cli_gemini',
   'cli_mcode',
   'cli_zcode',
+  'cli_kimi',
   'cli_dsh',
   'cli_mmx'
 ]

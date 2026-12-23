@@ -41,7 +41,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
   it('keeps historical projects on the ecommerce baseline and allows more than one account', () => {
     const store = new AdeStore(':memory:')
     try {
-    expect(SCHEMA_VERSION).toBe(46)
+    expect(SCHEMA_VERSION).toBe(53)
       const columns = store.db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>
       expect(columns.map((column) => column.name)).toEqual(
         expect.arrayContaining(['business_profile_json', 'single_account'])
@@ -490,7 +490,7 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
     }
   })
 
-  it('validates and persists explicit execution, refusing unknown executors and stale Runtime bindings', async () => {
+  it('validates and persists explicit execution, refusing unknown executors and keeping the confirmed Runtime contract authoritative', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'ade-planner-contract-'))
     const store = new AdeStore(':memory:')
     try {
@@ -542,14 +542,15 @@ describe('CORE-02 business profile, platforms, planner and KR', () => {
       const [task] = confirmPlan(store, confirmation).createdTasks
       expect(task.execution).toEqual(preview.items[0].execution)
       store.setRuntimeBinding({ projectId: project.id, agentRole: 'creative', runtimeId: 'cli_codex' })
-      await expect(runTaskExecutor({
+      const executed = await runTaskExecutor({
         store,
         guardrails: new GuardrailEngine(store, getToolSpec),
         dataDir: tempDir,
         taskId: task.id,
         cliRunnerOverride: async () => { throw new Error('Unexpected model call') }
-      })).rejects.toThrow(/要求 Runtime cli_claude/)
-      expect(store.listAgentRuns(task.id)).toEqual([])
+      })
+      expect(executed.run.runtimeId).toBe('cli_claude')
+      expect(executed.run.errorMessage).toContain('INPUT_CONTENT_INVALID')
     } finally {
       store.close()
     }

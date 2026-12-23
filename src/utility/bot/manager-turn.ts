@@ -44,6 +44,7 @@ import {
   type ManagerAuthorizationContext
 } from './manager-policy'
 import { readManagerFailureFacts } from './manager-failure-facts'
+import { recordActionReceiptDecisionAudit } from '../db/plan-change-history'
 
 // ==================== 注入接口 ====================
 
@@ -195,6 +196,8 @@ export interface RunManagerTurnInput {
    * 事件重试时模型常把上一回合已生效的动作再提交一遍，不能让它们挤掉还没做的动作。
    */
   findActionRecord?: (actionId: string) => ManagerActionRecorded | null
+  /** E5 群内规划：触发本回合的来源群消息 ID，只写入回执留痕，不改变动作载荷 */
+  teamSourceMessageId?: string | null
 }
 
 // ==================== 辅助 ====================
@@ -640,6 +643,23 @@ export async function runManagerTurn(input: RunManagerTurnInput): Promise<Manage
       }
       stepReceipts.push(receipt)
       receipts.push(receipt)
+
+      // E5 动作回执留痕：applied 的 PlanPatch 已由 applyPlanPatch 写入权威版本决策，避免同一变更双记。
+      if (input.store.db && !(envelope.action.kind === 'propose_plan_patch' && receipt.status === 'applied')) {
+        recordActionReceiptDecisionAudit(input.store, {
+          projectId: input.projectId,
+          dedupeRef: envelope.actionId,
+          actionId: envelope.actionId,
+          actionKind: envelope.action.kind,
+          receiptStatus: receipt.status,
+          reason: receipt.reason ?? null,
+          data: receipt.data,
+          confirmedBy: 'manager',
+          sourceMessageId: input.teamSourceMessageId ?? null,
+          originSurface: 'manager',
+          createdAt: new Date(clock()).toISOString()
+        })
+      }
 
       if (receipt.status === 'applied') {
         if (envelope.action.kind === 'resolve_blocker') {

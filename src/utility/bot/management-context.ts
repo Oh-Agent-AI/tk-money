@@ -27,6 +27,7 @@ import type {
   AgentRole
 } from '../../shared/contracts'
 import { getPlatformProfile, listOpenedPlatforms } from '../../shared/platform-registry'
+import { getManagerAuthorityBotProfile } from '../members/identity'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
 import type { PlanConfirmationRecord } from '../db/store-shared'
@@ -599,7 +600,7 @@ export function buildManagementContext(
   }
 
   // ---------- business ----------
-  const profile = store.getBotProfile(projectId)
+  const profile = getManagerAuthorityBotProfile(store, projectId)
   const accountTracks = store.listAccountTracks(projectId)
   const skus = store.listSkus(projectId)
   const accountsIndex = buildIndex(

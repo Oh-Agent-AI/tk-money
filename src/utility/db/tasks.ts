@@ -67,6 +67,50 @@ export function getTask(store: AdeStore, taskId: string): Task | null {
   return row ? rowToTask(row) : null
 }
 
+function resolveAssigneeForWrite(
+  store: AdeStore,
+  projectId: string,
+  inputAssignee: string | undefined,
+  inputMemberId: string | null | undefined,
+  currentAssignee: string,
+  currentMemberId: string | null
+): { assignee: string; assigneeMemberId: string | null } {
+  if (inputMemberId !== undefined) {
+    if (inputMemberId === null) {
+      return { assignee: inputAssignee ?? currentAssignee, assigneeMemberId: null }
+    }
+    const member = store.db
+      .prepare('SELECT id, display_name FROM team_members WHERE id = ? AND project_id = ?')
+      .get(inputMemberId, projectId) as { id?: string; display_name?: string } | undefined
+    if (!member?.id) throw new Error(`Assignee member not found in project: ${inputMemberId}`)
+    return {
+      assignee: inputAssignee !== undefined && inputAssignee !== inputMemberId ? inputAssignee : String(member.display_name ?? inputAssignee),
+      assigneeMemberId: String(member.id)
+    }
+  }
+  if (inputAssignee !== undefined && inputAssignee !== currentAssignee) {
+    const resolved = resolveUniqueAssigneeMember(store, projectId, inputAssignee)
+    return { assignee: inputAssignee, assigneeMemberId: resolved }
+  }
+  if (inputAssignee !== undefined && inputAssignee === currentAssignee && !currentMemberId) {
+    return { assignee: inputAssignee, assigneeMemberId: resolveUniqueAssigneeMember(store, projectId, inputAssignee) }
+  }
+  return { assignee: inputAssignee ?? currentAssignee, assigneeMemberId: currentMemberId }
+}
+
+function resolveUniqueAssigneeMember(store: AdeStore, projectId: string, assigneeText: string): string | null {
+  const trimmed = assigneeText.trim()
+  if (!trimmed || trimmed === '未指派') return null
+  const byId = store.db
+    .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'agent' AND id = ?")
+    .get(projectId, trimmed) as { id?: string } | undefined
+  if (byId?.id) return String(byId.id)
+  const matches = store.db
+    .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'agent' AND display_name = ?")
+    .all(projectId, trimmed) as Array<{ id: string }>
+  return matches.length === 1 ? String(matches[0]!.id) : null
+}
+
 export function createTask(store: AdeStore, input: CreateTaskInput): Task {
   const id = newId('task')
   const now = nowIso()
@@ -131,13 +175,22 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
     addedInSprint = 1
   }
 
+  const initialAssignee = resolveAssigneeForWrite(
+    store,
+    input.projectId,
+    input.assignee,
+    input.assigneeMemberId,
+    '未指派',
+    null
+  )
+
   return withTransaction(store, () => {
     store.db
       .prepare(
         `INSERT INTO tasks (
           id, project_id, account_track_id, sku_id, benchmark_id, parent_task_id,
           sprint_id, added_in_sprint, task_type, title, deliverable, description,
-          assignee, priority, blocked_reason, acceptance_criteria_json,
+          assignee, assignee_member_id, priority, blocked_reason, acceptance_criteria_json,
           review_feedback, publish_copy, target_artifact_id,
           objective_id, contributes_to, input_refs,
           agent_role, skills_json, execution_json, status, step_cursor,
@@ -147,7 +200,7 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           NULL, ?, ?,
           ?, ?, ?,
           ?, ?, ?, 'todo', NULL,
@@ -169,7 +222,8 @@ export function createTask(store: AdeStore, input: CreateTaskInput): Task {
         input.title,
         input.deliverable ?? '',
         input.description ?? '',
-        input.assignee ?? '未指派',
+        initialAssignee.assignee,
+        initialAssignee.assigneeMemberId,
         input.priority ?? 'P1',
         input.blockedReason ?? null,
         JSON.stringify(input.acceptanceCriteria ?? []),
@@ -241,7 +295,18 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
   const nextTitle = input.title !== undefined ? input.title : existing.title
   const nextDeliverable = input.deliverable !== undefined ? input.deliverable : existing.deliverable
   const nextDescription = input.description !== undefined ? input.description : existing.description
-  const nextAssignee = input.assignee !== undefined ? input.assignee : existing.assignee
+  const existingMemberRow = store.db
+    .prepare('SELECT assignee_member_id FROM tasks WHERE id = ?')
+    .get(existing.id) as { assignee_member_id?: string | null } | undefined
+  const resolvedAssignee = resolveAssigneeForWrite(
+    store,
+    existing.projectId,
+    input.assignee,
+    input.assigneeMemberId,
+    existing.assignee,
+    existingMemberRow?.assignee_member_id != null ? String(existingMemberRow.assignee_member_id) : (existing.assigneeMemberId ?? null)
+  )
+  const nextAssignee = resolvedAssignee.assignee
   const nextPriority = input.priority !== undefined ? input.priority : existing.priority
   const nextAccountTrackId =
     input.accountTrackId !== undefined ? input.accountTrackId : existing.accountTrackId
@@ -303,6 +368,7 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
              deliverable = ?,
              description = ?,
              assignee = ?,
+             assignee_member_id = ?,
              priority = ?,
              account_track_id = ?,
              sku_id = ?,
@@ -324,6 +390,7 @@ export function updateTask(store: AdeStore, input: UpdateTaskInput): Task {
         nextDeliverable,
         nextDescription,
         nextAssignee,
+        resolvedAssignee.assigneeMemberId,
         nextPriority,
         nextAccountTrackId,
         nextSkuId,
