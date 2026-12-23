@@ -5,7 +5,8 @@ import {
   BOT_TAGLINE_MAX_LENGTH,
   DEFAULT_BOT_INSTRUCTIONS,
   DEFAULT_BOT_NAME,
-  DEFAULT_BOT_TAGLINE
+  DEFAULT_BOT_TAGLINE,
+  displayManagerName
 } from '../../shared/bot-profile'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import {
@@ -177,7 +178,7 @@ export function getOrchestratorConfig(store: AdeStore, projectId: string): Orche
   return {
     projectId,
     configVersion,
-    name: seeded?.displayName ?? DEFAULT_BOT_NAME,
+    name: displayManagerName(seeded?.displayName ?? DEFAULT_BOT_NAME),
     tagline: seeded?.tagline ?? DEFAULT_BOT_TAGLINE,
     instructions: seeded?.instructions ?? DEFAULT_BOT_INSTRUCTIONS,
     runtimeId: binding?.runtimeId ?? null,
@@ -309,7 +310,11 @@ export function updateOrchestratorConfig(
         }
         const runtimeChanged = !before || before.runtimeId !== runtimeId
         const modelOverride =
-          input.modelOverride !== undefined ? cleanStr(input.modelOverride) : (before?.modelOverride ?? null)
+          input.modelOverride !== undefined
+            ? cleanStr(input.modelOverride)
+            : runtimeChanged
+              ? null
+              : (before?.modelOverride ?? null)
         let effort: string | null
         if (input.effort !== undefined) effort = cleanStr(input.effort)
         else if (runtimeChanged) effort = null

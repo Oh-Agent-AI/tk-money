@@ -51,9 +51,12 @@ import {
   resolveDirectTarget,
   type DirectChatState
 } from './direct-binding'
+import { findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '@renderer/components/chat/agent-switcher-helpers'
+import { displayManagerName } from '@shared/bot-profile'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
-  resolveSessionModel
+  resolveSessionModel,
+  sessionRuntimeLabel
 } from './runtime-options'
 import {
   LIST_EXPANDED_MIN_WIDTH_PX,
@@ -64,6 +67,7 @@ import {
 
 export function AgentSessionPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
   const memberChat = useUiShellStore((s) => s.memberChat)
   const direct = resolveDirectTarget(memberChat, selectedProjectId)
 
@@ -71,6 +75,10 @@ export function AgentSessionPanel() {
   const [panelSelectedId, setSelectedId] = useState<string | null>(null)
   const [panelSession, setSession] = useState<AgentSession | null>(null)
   const { members: directoryMembers } = useProjectMemberDirectory(selectedProjectId)
+  const directoryManagerName = directoryMembers.find((member) => member.kind === 'manager')?.displayName.trim()
+  const managerName = directoryManagerName ? displayManagerName(directoryManagerName) : undefined
+  const coordinatorBinding = findCoordinatorBinding(runtimeBindings)
+  const managerEngineLabel = formatManagerEngineLabel(coordinatorBinding?.runtimeId, sessionRuntimeLabel)
   const [draft, setDraft] = useState('')
   const [sendState, setSendState] = useState<SendState>('draft')
   const sendAttemptsRef = useRef(new ChatSendAttemptRegistry())
@@ -616,6 +624,8 @@ export function AgentSessionPanel() {
         onConfirmDeleteChange={setConfirmDeleteId}
         onDelete={(id) => void handleDelete(id)}
         onOpenLegacyArchive={() => setLegacyArchiveOpen(true)}
+        managerName={managerName}
+        managerEngineLabel={managerEngineLabel}
       />
       {selectedProjectId && (
         <LegacyPrivateChatArchive

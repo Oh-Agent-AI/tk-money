@@ -248,7 +248,7 @@ describe('MemberProfilePanel 五段式与完整能力保留', () => {
     expect(html).toContain('data-testid="member-section-runtime"')
     expect(html).toContain('data-testid="member-section-work"')
     expect(html).toContain('data-testid="member-section-capabilities"')
-    expect(html).not.toContain('data-testid="member-save-bar"')
+    expect(html).toContain('data-testid="member-save-bar"')
 
     expect(html).toContain('已安装')
     expect(html).toContain('未安装')
@@ -268,9 +268,11 @@ describe('MemberProfilePanel 五段式与完整能力保留', () => {
       createElement(MemberProfilePanel, { projectId: 'p1', memberId: 'm-manager' })
     )
     expect(managerHtml).toContain('通用项目经理')
+    expect(managerHtml).toContain('data-testid="member-manager-engine"')
     expect(managerHtml).toContain('data-testid="member-link-manager-policy"')
     expect(managerHtml).toContain('data-testid="member-link-project-directory-memory"')
     expect(managerHtml).toContain('data-testid="member-link-global-engine"')
+    expect(managerHtml).toContain('data-testid="member-save-bar"')
     expect(managerHtml).not.toContain('data-testid="member-deactivate-button"')
   })
 

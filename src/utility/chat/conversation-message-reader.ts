@@ -1,3 +1,4 @@
+import { displayManagerName } from '../../shared/bot-profile'
 import type { AgentSessionEvent, BotMessage } from '../../shared/contracts'
 import type {
   ChatMessage,
@@ -483,7 +484,9 @@ export class ConversationMessageReader {
     for (const row of rows) {
       map[String(row.id)] = {
         kind: String(row.kind) as ProjectorMemberInfo['kind'],
-        displayName: String(row.display_name ?? ''),
+        displayName: String(row.kind) === 'manager'
+          ? displayManagerName(String(row.display_name ?? ''))
+          : String(row.display_name ?? ''),
         status: row.status == null ? undefined : String(row.status)
       }
     }

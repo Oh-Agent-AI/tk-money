@@ -1,5 +1,5 @@
 import type { RuntimeProviderId } from '@shared/contracts'
-import { BOT_PROFILE_TEMPLATES } from '@shared/bot-profile'
+import { BOT_PROFILE_TEMPLATES, displayManagerName } from '@shared/bot-profile'
 import {
   validateMemberProfileDraft,
   type MemberProfileDraft,
@@ -75,7 +75,7 @@ export function applyMemberTemplate(
 
 export function draftFromDetail(detail: MemberProfileDetail): MemberProfileDraft {
   return {
-    displayName: detail.displayName,
+    displayName: detail.kind === 'manager' ? displayManagerName(detail.displayName) : detail.displayName,
     tagline: detail.tagline,
     instructions: detail.instructions
   }

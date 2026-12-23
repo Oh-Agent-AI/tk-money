@@ -33,6 +33,7 @@ import {
   pickDefaultQuoteTargetMemberId,
   useConversationQuoteStore
 } from '@renderer/store/conversation-quote'
+import { displayManagerName } from '@shared/bot-profile'
 import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '../chat/ConversationComposer'
 import { Transcript } from '../chat/Transcript'
@@ -40,7 +41,7 @@ import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
 import { MemberRouteReceiptList, formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
-import { coordinatorHasAgent, findCoordinatorBinding } from '../chat/agent-switcher-helpers'
+import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '../chat/agent-switcher-helpers'
 import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
@@ -231,7 +232,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     (botProfile && botProfile.projectId === projectId && botProfile.name.trim()
       ? botProfile.name.trim()
       : DEFAULT_BOT_NAME)
-  const displayBotName = botName === '项目 Bot' ? '项目管家' : botName
+  const displayBotName = displayManagerName(botName)
   const hasAgent = coordinatorHasAgent(runtimeBindings)
 
   const projectTasks = useMemo(
@@ -244,9 +245,10 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const agentDirectCandidates = activeMembers.filter((m) => m.kind === 'agent')
   const managerMember = members.find((m) => m.kind === 'manager') ?? null
   const coordinatorBinding = findCoordinatorBinding(runtimeBindings)
-  const managerEngineLabel = coordinatorBinding
-    ? sessionRuntimeLabel(coordinatorBinding.runtimeId)
-    : '待配置'
+  const managerEngineLabel = formatManagerEngineLabel(
+    coordinatorBinding?.runtimeId,
+    sessionRuntimeLabel
+  )
   const visibleMessages = useMemo(
     () => filterProjectGroupMessages(messages, messageFilter),
     [messages, messageFilter]
@@ -429,9 +431,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         >
           仅 Manager 可见
         </button>
-        <span data-testid="team-audience-label" className="text-fg-subtle">
-          {composerAudienceLabel(composerAudience)}
-        </span>
       </div>
       {composerAudience === 'private' && (
         <p data-testid="team-private-hint" className="text-[11px] text-fg-muted px-0.5">

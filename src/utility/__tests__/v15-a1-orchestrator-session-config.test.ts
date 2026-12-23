@@ -232,6 +232,8 @@ describe('V1.5 A1 orchestrator sessions and Manager config', () => {
     const repo = createMemberProfileRepository(store)
     expect(repo.getSummary(projectId, managerId)?.capabilities.canStartDirectChat).toBe(false)
     expect(repo.getSummary(projectId, managerId)?.capabilities.canDeactivate).toBe(false)
+    expect(repo.getSummary(projectId, managerId)?.displayName).toBe('项目管家')
+    expect(getOrchestratorConfig(store, projectId).name).toBe('项目管家')
 
     repo.saveProfile({
       projectId,
@@ -239,7 +241,7 @@ describe('V1.5 A1 orchestrator sessions and Manager config', () => {
       displayName: '项目主持',
       tagline: '主持项目聊天',
       instructions: '用同一份配置',
-      expectedRevision: 0
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
     })
     const afterName = getOrchestratorConfig(store, projectId)
     expect(afterName.name).toBe('项目主持')
@@ -272,6 +274,78 @@ describe('V1.5 A1 orchestrator sessions and Manager config', () => {
     const globalBefore = getOrchestratorConfig(store, projectId).configVersion
     store.setRuntimeBinding({ agentRole: 'research', runtimeId: 'cli_dsh' })
     expect(getOrchestratorConfig(store, projectId).configVersion).toBe(globalBefore)
+  })
+
+  it('rejects a stale Manager member save so an older page cannot overwrite a newer name', () => {
+    const { store, projectId, managerId } = makeStore()
+    const repo = createMemberProfileRepository(store)
+    const stale = repo.getDetail(projectId, managerId)!
+    repo.saveProfile({
+      projectId,
+      memberId: managerId,
+      displayName: '先保存的管家',
+      tagline: stale.tagline,
+      instructions: stale.instructions,
+      expectedRevision: stale.profileRevision
+    })
+    expect(() => repo.saveProfile({
+      projectId,
+      memberId: managerId,
+      displayName: '过期页面的管家',
+      tagline: stale.tagline,
+      instructions: stale.instructions,
+      expectedRevision: stale.profileRevision
+    })).toThrowError(expect.objectContaining({ code: 'MEMBER_REVISION_CONFLICT' }))
+    expect(getOrchestratorConfig(store, projectId).name).toBe('先保存的管家')
+    expect(repo.getDetail(projectId, managerId)?.displayName).toBe('先保存的管家')
+    expect(repo.getDetail(projectId, managerId)?.profileRevision).toBe(getOrchestratorConfig(store, projectId).configVersion)
+
+    const staleRuntime = repo.getDetail(projectId, managerId)!
+    repo.saveRuntimePreference({
+      projectId,
+      memberId: managerId,
+      runtimeId: 'cli_codex',
+      modelOverride: 'gpt-new',
+      effort: 'high',
+      endpointId: null,
+      expectedRevision: staleRuntime.profileRevision
+    })
+    expect(() => repo.saveRuntimePreference({
+      projectId,
+      memberId: managerId,
+      runtimeId: 'cli_dsh',
+      modelOverride: 'dsh-stale',
+      effort: 'low',
+      endpointId: null,
+      expectedRevision: staleRuntime.profileRevision
+    })).toThrowError(expect.objectContaining({ code: 'MEMBER_REVISION_CONFLICT' }))
+    expect(getOrchestratorConfig(store, projectId).runtimeId).toBe('cli_codex')
+    expect(getOrchestratorConfig(store, projectId).modelOverride).toBe('gpt-new')
+  })
+
+  it('clears the previous model when only the Manager runtime changes', () => {
+    const { store, projectId } = makeStore()
+    const current = getOrchestratorConfig(store, projectId)
+    const first = updateOrchestratorConfig(store, {
+      projectId,
+      expectedConfigVersion: current.configVersion,
+      runtimeId: 'cli_dsh',
+      modelOverride: 'dsh-model',
+      effort: 'high'
+    })
+    expect(first.ok).toBe(true)
+    expect(first.config.modelOverride).toBe('dsh-model')
+
+    const switched = updateOrchestratorConfig(store, {
+      projectId,
+      expectedConfigVersion: first.config.configVersion,
+      runtimeId: 'cli_codex'
+    })
+    expect(switched.ok).toBe(true)
+    expect(switched.config.runtimeId).toBe('cli_codex')
+    expect(switched.config.modelOverride).toBeNull()
+    expect(switched.config.effort).toBeNull()
+    expect(getOrchestratorConfig(store, projectId).modelOverride).toBeNull()
   })
 
   it('rejects a non-empty endpoint when the runtime cannot apply it', () => {

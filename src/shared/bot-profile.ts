@@ -8,6 +8,14 @@ export const BOT_TAGLINE_MAX_LENGTH = 80
 export const BOT_INSTRUCTIONS_MAX_LENGTH = 2000
 
 export const DEFAULT_BOT_NAME = '项目 Bot'
+/** 界面统一展示的默认管家名。旧库里的「项目 Bot」按这个名字显示。 */
+export const DISPLAY_MANAGER_NAME = '项目管家'
+
+export function displayManagerName(name: string | null | undefined): string {
+  const trimmed = (name ?? '').trim()
+  if (!trimmed || trimmed === DEFAULT_BOT_NAME || trimmed === '管家') return DISPLAY_MANAGER_NAME
+  return trimmed
+}
 export const DEFAULT_BOT_TAGLINE =
   '这个项目的 AI 项目经理：把目标拆成任务，派给执行 Agent，盯住进度和结果。'
 

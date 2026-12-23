@@ -1,3 +1,4 @@
+import { displayManagerName } from '../../shared/bot-profile'
 import type { AgentSessionEvent, BotMessage, BotMessageKind } from '../../shared/contracts'
 import {
   assertNever,
@@ -156,8 +157,8 @@ export class ChatMessageProjector {
             return {
               kind: 'manager' as const,
               memberId: m ? managerId : null,
-              displayName: m?.displayName || '管家',
-              currentDisplayName: m?.displayName ?? null,
+              displayName: displayManagerName(m?.displayName),
+              currentDisplayName: m ? displayManagerName(m.displayName) : null,
               canInspectProfile: Boolean(managerId && m)
             }
           })()
@@ -588,18 +589,22 @@ export class ChatMessageProjector {
     let kind: 'user' | 'manager' | 'agent' = snapshotKind(fact.authorKindSnapshot) ?? member?.kind ?? 'agent'
     if (bot) kind = bot.role === 'user' ? 'user' : 'manager'
     const fallbackName = kind === 'user' ? '用户' : kind === 'manager' ? '管家' : '已移除成员'
-    const displayName =
+    const rawDisplayName =
       nonEmptyString(fact.authorNameSnapshot) ||
       (bot && member ? member.displayName : null) ||
       member?.displayName ||
       (bot && bot.role === 'user' ? '用户' : bot ? '管家' : null) ||
       fallbackName
+    const displayName = kind === 'manager' ? displayManagerName(rawDisplayName) : rawDisplayName
+    const currentDisplayName = member
+      ? (member.kind === 'manager' ? displayManagerName(member.displayName) : member.displayName)
+      : null
 
     return {
       kind,
       memberId: member ? fact.authorMemberId : null,
       displayName: member && displayName === '已移除成员' ? member.displayName : displayName,
-      currentDisplayName: member?.displayName ?? null,
+      currentDisplayName,
       canInspectProfile: Boolean(fact.authorMemberId && member)
     }
   }

@@ -194,7 +194,8 @@ describe('Batch5 · Manager coordinator 与 runtime prefs 单源、全读者同�
     const repo = createMemberProfileRepository(store)
 
     const saved = repo.saveRuntimePreference({
-      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high', endpointId: null
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high', endpointId: null,
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
     })
     expect(saved.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high' })
     expect(store.getRuntimeBinding('coordinator', projectId)).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high', scope: 'project' })

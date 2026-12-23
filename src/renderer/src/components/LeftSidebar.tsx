@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { displayManagerName } from '@shared/bot-profile'
 import { PROJECT_SPACE_LABEL, getViewLabel } from '@renderer/lib/workspace-views'
 import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
@@ -103,7 +104,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   )
   const profileManagerName = useBotStore((s) => s.profile?.name?.trim() || '项目管家')
   const rawManagerName = directoryManagerName || profileManagerName
-  const managerName = rawManagerName === '项目 Bot' ? '项目管家' : rawManagerName
+  const managerName = displayManagerName(rawManagerName)
   const managerStatus = useBotStore((s) => s.status)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
@@ -496,9 +497,15 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     {/* Manager 状态锚点：可见、可回到项目聊天，但不打开私聊 */}
                     <button
                       type="button"
+                      data-testid="nav-manager-anchor"
                       onClick={() => setMainView('project-team')}
                       title={`${managerName}：打开项目聊天`}
-                      className="w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
+                      aria-current={mainView === 'project-team' ? 'page' : undefined}
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+                        mainView === 'project-team'
+                          ? 'bg-selected text-foreground font-medium'
+                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
+                      }`}
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
                         <BotIcon className="w-3.5 h-3.5 shrink-0" />

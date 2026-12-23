@@ -302,11 +302,13 @@ describe('复审阻断6/7/8/9：Manager Runtime 单源、私聊作者、Run endp
     const { store, projectId, managerId } = makeStore('fx-sync-coord-')
     const repo = createMemberProfileRepository(store)
     expect(() => repo.saveRuntimePreference({
-      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: 'ep-mgr-1'
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: 'ep-mgr-1',
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
     })).toThrow(/还不能真正使用绑定 endpoint/)
 
     const initial = repo.saveRuntimePreference({
-      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: null
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: null,
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
     })
     expect(initial.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'mgr-model', endpointId: null })
     expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()

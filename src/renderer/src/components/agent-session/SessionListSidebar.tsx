@@ -21,6 +21,8 @@ export interface SessionListSidebarProps {
   onConfirmDeleteChange: (id: string | null) => void
   onDelete: (id: string) => void
   onOpenLegacyArchive?: () => void
+  managerName?: string
+  managerEngineLabel?: string
 }
 
 export function SessionListSidebar(props: SessionListSidebarProps) {
@@ -46,8 +48,8 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           type="button"
           data-testid="manager-main-session"
           onClick={() => openManagerMainSession()}
-          title={MANAGER_MAIN_SESSION_LABEL}
-          aria-label={MANAGER_MAIN_SESSION_LABEL}
+          title={props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
+          aria-label={props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
           className={iconButtonClass}
         >
           <Bot className="w-4 h-4" aria-hidden="true" />
@@ -109,7 +111,14 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
         >
           <Bot className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>{MANAGER_MAIN_SESSION_LABEL}</span>
+          <span className="min-w-0 flex-1 truncate">
+            {props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
+          </span>
+          {props.managerEngineLabel && (
+            <span data-testid="manager-session-engine" className="text-[10px] text-fg-muted shrink-0">
+              {props.managerEngineLabel}
+            </span>
+          )}
         </button>
         <button
           type="button"
