@@ -7,6 +7,7 @@ import {
   Gauge,
   Kanban,
   Loader2,
+  MoreHorizontal,
   X
 } from 'lucide-react'
 import type { ConversationRef, ChatMessage } from '@shared/chat/contracts'
@@ -46,6 +47,7 @@ import {
   type ProjectGroupMessageFilter
 } from '@shared/chat/group-filter'
 import { memberKindLabel, memberRoleLabel } from '../member/member-profile-helpers'
+import { LegacyPrivateChatArchive } from '../legacy-archive/LegacyPrivateChatArchive'
 
 const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -127,6 +129,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [legacyArchiveOpen, setLegacyArchiveOpen] = useState(false)
   const [receiptsById, setReceiptsById] = useState<Record<string, MemberRouteReceipt[]>>({})
   const receiptsGenRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -781,6 +785,40 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
               预算未授权
             </button>
           )}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="team-more-menu"
+              aria-label="更多"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={() => setMoreMenuOpen((open) => !open)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              更多
+            </button>
+            {moreMenuOpen && (
+              <div
+                role="menu"
+                data-testid="team-more-menu-panel"
+                className="absolute right-0 top-full z-30 mt-1 min-w-[9.5rem] rounded-lg border border-border bg-panel p-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="team-legacy-archive-open"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setLegacyArchiveOpen(true)
+                  }}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:text-foreground hover:bg-hover cursor-pointer"
+                >
+                  旧私聊归档
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -877,6 +915,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           />
         </div>
       </div>
+      {projectId && (
+        <LegacyPrivateChatArchive
+          projectId={projectId}
+          open={legacyArchiveOpen}
+          onClose={() => setLegacyArchiveOpen(false)}
+        />
+      )}
     </div>
   )
 }

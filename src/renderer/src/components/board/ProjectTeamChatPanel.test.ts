@@ -309,6 +309,8 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('data-testid="team-manager-name"')
     expect(html).toContain('项目管家')
     expect(html).toContain('data-testid="team-manager-config"')
+    expect(html).toContain('data-testid="team-more-menu"')
+    expect(html).toContain('aria-label="更多"')
     expect(html.split('<textarea').length - 1).toBe(1)
     expect(html).not.toContain('bg-user-bubble')
     expect(html).not.toContain('project-board-tab-board')
