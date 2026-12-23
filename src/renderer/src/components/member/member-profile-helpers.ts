@@ -1,7 +1,6 @@
 import type { RuntimeProviderId } from '@shared/contracts'
 import { BOT_PROFILE_TEMPLATES } from '@shared/bot-profile'
 import {
-  MEMBER_PROFILE_LIMITS,
   validateMemberProfileDraft,
   type MemberProfileDraft,
   type MemberProfileDraftValidationResult,

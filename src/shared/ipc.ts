@@ -281,7 +281,6 @@ export const IPC_CHANNELS = {
   RUNTIMES_DETECT: 'ade:runtimes:detect',
   RUNTIMES_GET_BINDINGS: 'ade:runtimes:getBindings',
   RUNTIMES_SET_BINDING: 'ade:runtimes:setBinding',
-  RUNTIMES_TEST: 'ade:runtimes:test',
   RUNTIMES_SETUP_LIST: 'ade:runtimes:setup:list',
   RUNTIMES_SETUP_GET: 'ade:runtimes:setup:get',
   RUNTIMES_SETUP_REFRESH: 'ade:runtimes:setup:refresh',
@@ -652,7 +651,6 @@ export interface AdeRendererApi {
     setBinding(input: SetRuntimeBindingInput): Promise<RuntimeBinding>
     /** 删除某项目的覆盖，回到沿用全局默认，返回删除后生效的绑定 */
     clearProjectBinding(projectId: string, agentRole: AgentRole): Promise<RuntimeBinding>
-    test(runtimeId: RuntimeProviderId): Promise<RuntimeTestResult>
     setupList(options?: { refresh?: boolean }): Promise<RuntimeSetupView[]>
     getSetup(runtimeId: RuntimeProviderId): Promise<RuntimeSetupView>
     refreshSetup(input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }): Promise<RuntimeSetupView[]>

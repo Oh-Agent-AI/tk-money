@@ -1164,13 +1164,13 @@ describe('Schema v4, Runtime Bindings, CLI-Augmented Executor, Cancellation & Pl
       expect(setBindingRes.ok).toBe(true)
       expect((setBindingRes.result as RuntimeBinding).runtimeId).toBe('cli_agy')
 
-      const testBuiltinRes = await runtime.handleRequest({
+      const setupListRes = await runtime.handleRequest({
         id: 'r3',
-        method: IPC_CHANNELS.RUNTIMES_TEST,
-        params: { runtimeId: 'local_builtin' }
+        method: IPC_CHANNELS.RUNTIMES_SETUP_LIST,
+        params: { refresh: false }
       })
-      expect(testBuiltinRes.ok).toBe(true)
-      expect((testBuiltinRes.result as RuntimeTestResult).ok).toBe(true)
+      expect(setupListRes.ok).toBe(true)
+      expect(Array.isArray(setupListRes.result)).toBe(true)
 
       // Reset research to local_builtin and execute a quick task to verify TASKS_GET_RUN_LOG & TASKS_CANCEL_RUN
       await runtime.handleRequest({

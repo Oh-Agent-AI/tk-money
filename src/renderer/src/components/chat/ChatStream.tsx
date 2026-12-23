@@ -7,11 +7,7 @@ import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { DEFAULT_BOT_NAME } from '@shared/bot-profile'
-import {
-  MANAGER_MODE_DETAIL,
-  MANAGER_MODE_LABEL,
-  deriveManagerMode
-} from '@renderer/lib/manager-settings-helpers'
+import { deriveManagerMode } from '@renderer/lib/manager-settings-helpers'
 import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
@@ -27,9 +23,6 @@ import { BotResumeActionButton } from '../bot/BotResumeActionButton'
 
 export function ChatStream() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
-  const selectedProjectName = useAdeStore(
-    (s) => s.projects.find((project) => project.id === s.selectedProjectId)?.name ?? null
-  )
   const tasks = useAdeStore((s) => s.tasks)
   const accounts = useAdeStore((s) => s.accounts)
   const skus = useAdeStore((s) => s.skus)

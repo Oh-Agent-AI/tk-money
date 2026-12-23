@@ -25,19 +25,9 @@ import {
   getViewLabel,
   resolveGroupNavLabel
 } from '@renderer/lib/workspace-views'
-import { useUiShellStore, type InspectorTab, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
+import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { DesktopWindowControls } from './DesktopWindowControls'
 import { countWorkbenchNeedsYou, toPortfolioWorkbenchSummary } from './NeedsYouDrawer'
-
-const INSPECTOR_QUICK_TABS: {
-  tab: Extract<InspectorTab, 'browser' | 'assets' | 'bot'>
-  label: string
-  icon: typeof Globe
-}[] = [
-  { tab: 'browser', label: '账号隔离浏览器', icon: Globe },
-  { tab: 'assets', label: '本项目选品与资产', icon: Package },
-  { tab: 'bot', label: '管家配置', icon: Bot }
-]
 
 /**
  * 38px Orca/ZCode-inspired top workspace bar featuring smart dual-dropdown
@@ -52,8 +42,6 @@ export function WorkspaceTopBar() {
   const needsYouOpen = useUiShellStore((s) => s.needsYouOpen)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const toggleLeftSidebar = useUiShellStore((s) => s.toggleLeftSidebar)
-  const openRightPanel = useUiShellStore((s) => s.openRightPanel)
-  const closeRightPanel = useUiShellStore((s) => s.closeRightPanel)
   const toggleRightPanel = useUiShellStore((s) => s.toggleRightPanel)
   const toggleNeedsYouOpen = useUiShellStore((s) => s.toggleNeedsYouOpen)
   const setShellMenuOpen = useUiShellStore((s) => s.setShellMenuOpen)
@@ -151,16 +139,6 @@ export function WorkspaceTopBar() {
   const handleSelectView = (view: MainWorkspaceView) => {
     setMainView(view)
     setOpenMenu(null)
-  }
-
-  const handleInspectorTabClick = (
-    tab: Extract<InspectorTab, 'browser' | 'assets' | 'bot'>
-  ) => {
-    if (rightPanelOpen && rightPanelTab === tab) {
-      closeRightPanel()
-    } else {
-      openRightPanel(tab)
-    }
   }
 
   return (

@@ -27,7 +27,6 @@ import {
 } from '../../shared/manager-contracts'
 import { TEAM_AGENT_PROFILE_LIMITS } from '../../shared/team-contracts'
 import type { GroupEdit, ProjectGroup, TeamMemberPresence, TeamMemberView } from '../../shared/team-contracts'
-import type { RuntimeProviderId } from '../../shared/runtime-descriptors'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import { updateAgentRun } from './agent-runs'
 import { getCostAuthorization } from './cost-authorization'
@@ -48,8 +47,6 @@ import { getManagerAuthorityBotProfile, getMemberPromptIdentity } from '../membe
 import {
   defaultShortIdForMember,
   listMemberGrantTaskIds,
-  readMemberLifecycleRow,
-  readMemberProfileTableRow,
   readMemberRuntimePrefRow,
   readMemberStoredBundle,
   runtimePrefFromRow,

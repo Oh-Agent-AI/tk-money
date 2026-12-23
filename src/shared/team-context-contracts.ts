@@ -1,6 +1,5 @@
 import type { AgentRole, AgentSessionSurface, RuntimeProviderId } from './contracts'
 import type { TeamMessageView, TeamMemberView } from './team-contracts'
-import type { TeamSourceRef } from './team-memory-contracts'
 
 export const TEAM_DEFAULT_CONTEXT_KEY = 'default'
 export const TEAM_CONTEXT_SUMMARY_TOPIC = 'member-work'

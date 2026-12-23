@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Bot, ClipboardCheck, Hourglass, MessageSquare } from 'lucide-react'
+import { ClipboardCheck, Hourglass, MessageSquare } from 'lucide-react'
 
 // ChatMessage 的可拆小件：消息类型徽标、头像与归属标注的渲染。
 
@@ -27,14 +27,6 @@ export function RetroChip() {
       <ClipboardCheck className="w-3 h-3" />
       周期复盘
     </span>
-  )
-}
-
-export function BotAvatar() {
-  return (
-    <div className="w-6 h-6 rounded-lg bg-surface border border-border flex items-center justify-center shrink-0">
-      <Bot className="w-3.5 h-3.5 text-fg-subtle" />
-    </div>
   )
 }
 

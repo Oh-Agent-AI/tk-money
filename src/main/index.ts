@@ -13,7 +13,7 @@ import type {
   Task
 } from '@shared/contracts'
 import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
-import { AccountBrowserManager, parseAndValidateProxy } from './browser/account-browser-manager'
+import { AccountBrowserManager } from './browser/account-browser-manager'
 import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
 import {
   assertBrowserPageLease,
@@ -385,7 +385,6 @@ function registerIpcHandlers(
     IPC_CHANNELS.RUNTIMES_DETECT,
     IPC_CHANNELS.RUNTIMES_GET_BINDINGS,
     IPC_CHANNELS.RUNTIMES_SET_BINDING,
-    IPC_CHANNELS.RUNTIMES_TEST,
     IPC_CHANNELS.RUNTIMES_SETUP_LIST,
     IPC_CHANNELS.RUNTIMES_SETUP_GET,
     IPC_CHANNELS.RUNTIMES_SETUP_REFRESH,

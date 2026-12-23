@@ -580,13 +580,6 @@ function deliveryFrozenSeqKey(deliveryId: string): string {
   return `${DELIVERY_FROZEN_CHANGE_SEQ_PREFIX}${deliveryId}`
 }
 
-function currentMaxChangeSeq(store: AdeStore, projectId: string): number {
-  const row = store.db
-    .prepare('SELECT COALESCE(MAX(change_seq), 0) AS m FROM team_changes WHERE project_id = ?')
-    .get(projectId) as { m?: number | bigint } | undefined
-  return Number(row?.m ?? 0)
-}
-
 function saveDeliveryFrozenChangeSeq(store: AdeStore, deliveryId: string, changeSeq: number): void {
   const safe = Number.isFinite(changeSeq) ? Math.max(0, Math.floor(changeSeq)) : 0
   store.db.prepare(`

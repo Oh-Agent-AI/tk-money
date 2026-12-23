@@ -197,8 +197,7 @@ import { runFastCloneReplication } from './replication/four-a-bridge'
 import {
   configureRuntimeCliResolver,
   detectInstalledRuntimes,
-  refreshRuntimeSearchEnvironment,
-  testRuntimeConnectivity
+  refreshRuntimeSearchEnvironment
 } from './runtime/cli-detector'
 import { getRuntimeCliOverrides } from './db/runtime-setup'
 import { readRunLogTail } from './runtime/cli-runner'
@@ -1456,9 +1455,6 @@ export function createUtilityRuntime(options?: {
           String(rec.agentRole ?? '') as AgentRole
         )
       }
-
-      case IPC_CHANNELS.RUNTIMES_TEST:
-        return await testRuntimeConnectivity(resolveRuntimeIdParam(params))
 
       case IPC_CHANNELS.RUNTIMES_SETUP_LIST: {
         const input = asRecord(Array.isArray(params) ? params[0] : params)

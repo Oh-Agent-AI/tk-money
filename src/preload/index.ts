@@ -2,17 +2,13 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AccountStage,
   AgentRole,
-  AgentSession,
-  AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionPhase,
   AgentSessionStatusRecord,
-  AgentSessionSummary,
   AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   AppSettings,
-  BotProfile,
   BrowserBounds,
   BrowserViewState,
   CloseSprintInput,
@@ -278,8 +274,6 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SET_BINDING, input),
     clearProjectBinding: (projectId: string, agentRole: AgentRole) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
-    test: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_TEST, { runtimeId }),
     setupList: (options?: { refresh?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_LIST, options),
     getSetup: (runtimeId: RuntimeProviderId) =>

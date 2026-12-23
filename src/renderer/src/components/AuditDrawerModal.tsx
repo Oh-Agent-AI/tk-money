@@ -1,33 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AlertCircle,
   ArrowRight,
   BookOpen,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
   Loader2,
-  Play,
   RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
-  Terminal,
   Wrench
 } from 'lucide-react'
 import type {
   AgentRole,
   AuditLog,
-  RuntimeInfo,
   RuntimeProviderId,
   ToolRiskLevel,
   ToolSpec
 } from '@shared/contracts'
 import { platformDisplayLabel } from '@shared/platform-registry'
 import { useAdeStore } from '@renderer/store/useAdeStore'
-import { runtimeRealRunBadge, runtimeSourceBadge } from './chat/agent-switcher-helpers'
 import { AgentSessionSettingsSection } from './settings/AgentSessionSettingsSection'
 import { BrowserDiagnostics } from './settings/BrowserDiagnostics'
 import { RuntimeSetupPanel } from './settings/RuntimeSetupPanel'
@@ -38,30 +32,6 @@ const BINDABLE_ROLES: { role: AgentRole; hint: string }[] = [
   { role: 'creative', hint: '分镜编导、槽位替换与双导出编排' },
   { role: 'compliance', hint: '平台规则、防同质与 AI 披露预检' }
 ]
-
-const RUNTIME_CATEGORY_LABEL: Record<RuntimeInfo['category'], string> = {
-  brain: '推理 CLI',
-  media: '媒体 CLI',
-  builtin: '内置兜底'
-}
-
-const AUTH_STATUS_BADGE: Record<
-  RuntimeInfo['authStatus'],
-  { label: string; className: string }
-> = {
-  ready: {
-    label: '鉴权就绪',
-    className: 'bg-success-surface text-success-fg border-success-fg/30'
-  },
-  missing_auth: {
-    label: '缺少鉴权',
-    className: 'bg-warning-surface text-warning-fg border-warning-fg/30'
-  },
-  unknown: {
-    label: '鉴权未知',
-    className: 'bg-surface text-fg-subtle border-border'
-  }
-}
 
 const RUNTIME_FALLBACK_LABEL: Record<RuntimeProviderId, string> = {
   cli_agy: 'Antigravity agy',
@@ -162,12 +132,9 @@ export function EngineSettingsContent() {
     runtimes,
     globalRuntimeBindings,
     detectingRuntimes,
-    testingRuntimeId,
-    runtimeTestResults,
     detectRuntimes,
     loadGlobalRuntimeBindings,
-    setRuntimeBinding,
-    testRuntime
+    setRuntimeBinding
   } = useAdeStore()
 
   const [bindingDrafts, setBindingDrafts] = useState<Record<string, RoleBindingDraft>>({})
@@ -211,11 +178,6 @@ export function EngineSettingsContent() {
     setBindingDrafts(next)
   }, [globalRuntimeBindings])
 
-  const availableExternalCliCount = useMemo(
-    () => runtimes.filter((r) => r.id !== 'local_builtin' && r.available).length,
-    [runtimes]
-  )
-
   const selectableBrainOptions = useMemo(() => {
     const opts: { id: RuntimeProviderId; label: string }[] = []
     for (const rt of runtimes) {
@@ -234,12 +196,6 @@ export function EngineSettingsContent() {
     [runtimes]
   )
   const mmxAvailable = Boolean(mmxRuntime?.available)
-
-  const handleRedetectRuntimes = async () => {
-    // 手动「重新探测」：绕过后端缓存，真的再探测一遍
-    await detectRuntimes({ force: true })
-    await loadGlobalRuntimeBindings()
-  }
 
   const updateDraft = (role: AgentRole, patch: Partial<RoleBindingDraft>) => {
     setBindingDrafts((prev) => {

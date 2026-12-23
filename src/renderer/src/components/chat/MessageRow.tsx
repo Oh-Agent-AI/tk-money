@@ -58,7 +58,6 @@ export function MessageRow(props: MessageRowProps) {
   const timeLabel = props.timeLabel ?? formatMessageTime(message.createdAt)
   const fullTimestamp = props.fullTimestamp ?? message.createdAt
   const isUser = message.author.kind === 'user'
-  const hasUserBubble = message.blocks.some((b) => getBlockPresentation(message.author, b) === 'user_bubble')
   const showAuthorHeader =
     !isUser &&
     message.author.kind !== 'system' &&

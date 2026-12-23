@@ -459,17 +459,6 @@ function resolveExplicitBinary(rawPath: string): ResolvedCommand | null {
   return null
 }
 
-function candidatePathsFor(
-  id: Exclude<RuntimeProviderId, 'local_builtin'>,
-  dirs: readonly SearchDirEntry[]
-): string[] {
-  const names =
-    id === 'cli_agy' && process.platform !== 'win32'
-      ? getRuntimeCliDescriptor(id).binaryNames
-      : [CLI_BINARY_NAMES[id]]
-  return dirs.flatMap((entry) => names.map((name) => join(entry.dir, name)))
-}
-
 // ==================== 脚本型 CLI 用哪个 Node 启动 ====================
 //
 // npm 的 .cmd shim 解析后是「Node + 脚本」。在 Electron 里 process.execPath 是 electron.exe：
