@@ -9,14 +9,16 @@
 import type {
   WorkOrder,
   WorkOrderAcceptanceChecks,
-  WorkOrderAcceptanceVerdict
+  WorkOrderAcceptanceVerdict,
+  WorkOrderProposalContent
 } from '../../shared/work-order-contracts'
-import { WORK_ORDER_ACCEPTANCE_VERDICTS } from '../../shared/work-order-contracts'
+import { WORK_ORDER_ACCEPTANCE_VERDICTS, validateWorkOrderProposalContent } from '../../shared/work-order-contracts'
 import {
   WORK_ORDER_CEO_TRANSITION_ACTIONS,
   type WorkOrderCeoTransitionAction,
   type WorkOrderCloseResult,
   type WorkOrderConfirmResult,
+  type WorkOrderCreateResult,
   type WorkOrderResolveBlockerResult,
   type WorkOrderTransitionResult
 } from '../../shared/work-order-action-contracts'
@@ -24,7 +26,16 @@ import {
   WORK_ORDER_BLOCKER_RESOLUTION_KINDS,
   type WorkOrderBlockerResolutionKind
 } from '../../shared/work-order-blockers-contracts'
-import { closeOrder, confirmOrder, getWorkOrder, getWorkOrderProposal, transitionWorkOrder } from './work-orders'
+import {
+  closeOrder,
+  confirmOrder,
+  createWorkOrderProposal,
+  getWorkOrder,
+  getWorkOrderProposal,
+  submitWorkOrderProposal,
+  transitionWorkOrder
+} from './work-orders'
+import { ensureDefaultTeam } from './team-collaboration'
 import { getWorkOrderDetailView, requireWorkOrderViewId } from './work-order-views'
 import { closeWorkOrderBlocker, getWorkOrderBlocker } from './work-order-blockers'
 import { withTransaction } from './store-shared'
@@ -85,6 +96,55 @@ function requireOwnedOrder(store: AdeStore, projectId: string, orderId: string):
     throw new Error('工单不存在或不属于该项目: ' + orderId)
   }
   return order
+}
+
+/** 创建提案并提交确认。创建后停在 pending_confirmation，确认仍走 confirm。 */
+export function createWorkOrderAction(store: AdeStore, raw: unknown): WorkOrderCreateResult {
+  const rec = asInputRecord(raw)
+  const projectId = requireWorkOrderViewId(rec.projectId, 'projectId')
+  const actor = optionalText(rec.actor, 'actor')
+  if (typeof rec.content !== 'object' || rec.content === null || Array.isArray(rec.content)) {
+    throw new Error('content 必须是对象')
+  }
+  return withTransaction(store, () => {
+    if (!store.getProject(projectId)) throw new Error('项目不存在: ' + projectId)
+    const team = ensureDefaultTeam(store, projectId)
+    const incoming = rec.content as WorkOrderProposalContent
+    const ownerId = typeof incoming.ownerId === 'string' && incoming.ownerId.trim()
+      ? incoming.ownerId.trim()
+      : team.manager.id
+    const content: WorkOrderProposalContent = {
+      title: typeof incoming.title === 'string' ? incoming.title : '',
+      ownerId,
+      planId: incoming.planId ?? null,
+      originalRef: {
+        quote: incoming.originalRef?.quote ?? '',
+        sourceKind: incoming.originalRef?.sourceKind ?? 'chat',
+        sourceId: incoming.originalRef?.sourceId ?? null,
+        capturedAt: incoming.originalRef?.capturedAt ?? null
+      },
+      intent: {
+        summary: incoming.intent?.summary ?? '',
+        expectedOutcome: incoming.intent?.expectedOutcome ?? ''
+      },
+      constraints: Array.isArray(incoming.constraints) ? incoming.constraints : [],
+      criteria: Array.isArray(incoming.criteria) ? incoming.criteria : [],
+      deadline: incoming.deadline ?? null,
+      timezone: incoming.timezone ?? null,
+      pendingAuthorizations: Array.isArray(incoming.pendingAuthorizations) ? incoming.pendingAuthorizations : [],
+      notes: incoming.notes ?? null
+    }
+    const issues = validateWorkOrderProposalContent(content)
+    if (issues.length > 0) throw new Error(issues.map((issue) => issue.message).join('；'))
+    const created = createWorkOrderProposal(store, { projectId, content })
+    const submitted = submitWorkOrderProposal(store, {
+      proposalId: created.proposal.id,
+      expectedRevision: created.order.revision,
+      ...(actor ? { actor } : { actor: team.user.id })
+    })
+    const detail = getWorkOrderDetailView(store, projectId, submitted.order.id)
+    return { order: submitted.order, proposalId: submitted.proposal.id, detail }
+  })
 }
 
 /** 确认待确认提案（初始确认或 active 上的基线改版确认）。requestId 幂等由 confirmOrder 负责。 */

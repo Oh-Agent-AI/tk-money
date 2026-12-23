@@ -24,6 +24,7 @@ export interface BuildActionInput {
   recommended?: boolean
   taskId?: string | null
   approvalId?: string | null
+  orderId?: string | null
 }
 
 export function buildAction(input: BuildActionInput): BotAction {
@@ -33,7 +34,8 @@ export function buildAction(input: BuildActionInput): BotAction {
     recommended: input.recommended ?? false,
     type: input.type,
     taskId: input.taskId ?? null,
-    approvalId: input.approvalId ?? null
+    approvalId: input.approvalId ?? null,
+    ...(input.orderId ? { orderId: input.orderId } : {})
   }
 }
 

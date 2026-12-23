@@ -164,8 +164,8 @@ const OUTPUT_CONTRACT = [
   '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory',
-  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
+  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | propose_work_order | record_metrics',
+  '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
   '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
   '- claims 每项：{ kind, label, value:number, unit?, sourceRef?, formula?, basis?, pendingConfirmation? }；value 必须是 JSON number（如 1200 或 0.25），不能写成带单位的描述字符串；kind 只能是 observed | derived | estimated | assumption | target',
@@ -195,7 +195,9 @@ const ACTION_PAYLOAD_GUIDE = [
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
   '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_approval: { subject, detail }',
-  '- propose_memory: { content, rationale }'
+  '- propose_memory: { content, rationale }',
+  '- propose_work_order: { content } 或直接给 title / originalRef.quote / intent / criteria。工单停在 pending_confirmation，不要确认自己的提案。写入后用 query_metrics 或再读项目状态，按库里的值回复。',
+  '- record_metrics: { csvText } 或 { rows } 或 { observation } 三选一。不要传 source。空字段保持未知。写入后必须再 query_metrics，用库里的数字回复，不要复述刚提交的草稿。'
 ].join('\n')
 
 const READ_TOOL_GUIDE = [

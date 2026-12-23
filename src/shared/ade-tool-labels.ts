@@ -14,6 +14,8 @@ export const ADE_TOOL_LABELS: Record<string, string> = {
   ade_execution_pause: '暂停执行',
   ade_execution_resume: '恢复执行',
   ade_project_read: '读取项目',
+  ade_work_order_propose: '起草工单',
+  ade_metrics_record: '记录指标',
   ade_work_order_read: '读取工单',
   ade_artifact_read: '读取产物',
   ade_workspace_read: '读取文件',

@@ -116,6 +116,31 @@ export type ManagerAction =
   | { kind: 'propose_memory'; payload: { content: string; rationale: string } }
   | { kind: 'team_member_invite'; payload: TeamMemberInvitePayload }
   | { kind: 'team_member_deactivate'; payload: TeamMemberDeactivatePayload }
+  | { kind: 'propose_work_order'; payload: ProposeWorkOrderPayload }
+  | { kind: 'record_metrics'; payload: RecordMetricsPayload }
+
+export interface ProposeWorkOrderPayload {
+  content?: Record<string, unknown>
+  title?: string
+  ownerId?: string
+  planId?: string | null
+  originalRef?: Record<string, unknown>
+  intent?: Record<string, unknown>
+  constraints?: unknown[]
+  criteria?: unknown[]
+  deadline?: string | null
+  timezone?: string | null
+  pendingAuthorizations?: string[]
+  notes?: string | null
+}
+
+export interface RecordMetricsPayload {
+  csvText?: string
+  fileName?: string
+  timezone?: string
+  observation?: Record<string, unknown>
+  rows?: Record<string, unknown>[]
+}
 
 export type TeamMemberInviteMode = 'discuss' | 'work'
 export type TeamMemberDeactivationStrategy = 'wait' | 'handoff' | 'cancel'
@@ -373,7 +398,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   request_approval: 'auto',
   propose_memory: 'auto',
   team_member_invite: 'pre_authorized',
-  team_member_deactivate: 'pre_authorized'
+  team_member_deactivate: 'pre_authorized',
+  propose_work_order: 'auto',
+  record_metrics: 'auto'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================

@@ -72,7 +72,8 @@ describe('ChatMessageProjector', () => {
       { kind: 'progress', blockKind: 'progress' },
       { kind: 'report', blockKind: 'report' },
       { kind: 'retro', blockKind: 'retrospective' },
-      { kind: 'summary', blockKind: 'summary' }
+      { kind: 'summary', blockKind: 'summary' },
+      { kind: 'work_order', blockKind: 'work_order' }
     ]
     for (const entry of kinds) {
       const message = bot(entry.kind, `bm_${entry.kind}`)

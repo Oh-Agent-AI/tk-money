@@ -328,6 +328,41 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
       kind: z.literal('team_member_deactivate'),
       payload: TeamMemberDeactivatePayloadSchema
     })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('propose_work_order'),
+      payload: z
+        .object({
+          content: z.record(z.unknown()).optional(),
+          title: z.string().optional(),
+          ownerId: z.string().optional(),
+          planId: z.string().nullable().optional(),
+          originalRef: z.record(z.unknown()).optional(),
+          intent: z.record(z.unknown()).optional(),
+          constraints: z.array(z.unknown()).optional(),
+          criteria: z.array(z.unknown()).optional(),
+          deadline: z.string().nullable().optional(),
+          timezone: z.string().nullable().optional(),
+          pendingAuthorizations: z.array(z.string()).optional(),
+          notes: z.string().nullable().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('record_metrics'),
+      payload: z
+        .object({
+          csvText: z.string().optional(),
+          fileName: z.string().optional(),
+          timezone: z.string().optional(),
+          observation: z.record(z.unknown()).optional(),
+          rows: z.array(z.record(z.unknown())).optional()
+        })
+        .strict()
+    })
     .strict()
 ]) as unknown as z.ZodType<ManagerAction>
 

@@ -17,7 +17,11 @@ import { MessageAuthorRow } from './MessageAuthorRow'
 vi.stubGlobal('window', {
   localStorage: { getItem: () => null, setItem: () => {} },
   ade: {
-    coordinator: { previewState: async () => null }
+    coordinator: { previewState: async () => null },
+    workOrders: {
+      detail: async () => null,
+      confirm: async () => null
+    }
   }
 })
 
@@ -122,10 +126,24 @@ describe('RuntimePermissionCard 与卡片组件', () => {
     }
   })
 
-  it('MessageBlockRenderer 对 15 种 ChatBlock 穷尽分发且不抛错', () => {
+  it('MessageBlockRenderer 对全部 ChatBlock 穷尽分发且不抛错', () => {
     const bots: Record<string, BotMessage> = {
       plan: bot('plan'),
       approval: bot('needs_you'),
+      'bot-work-order': bot('work_order', {
+        id: 'bot-work-order',
+        actions: [
+          {
+            id: 'confirm-wo',
+            type: 'confirm_work_order',
+            label: '确认工单基线',
+            recommended: true,
+            taskId: null,
+            approvalId: null,
+            orderId: 'wo-1'
+          }
+        ]
+      }),
       progress: bot('progress'),
       report: bot('report'),
       retrospective: bot('retro'),
@@ -162,6 +180,7 @@ describe('RuntimePermissionCard 与卡片组件', () => {
       thought: { kind: 'thought', text: '思考内容', collapsedByDefault: true },
       plan: { kind: 'plan', sourceMessageId: 'bot-plan' },
       approval: { kind: 'approval', sourceMessageId: 'bot-approval' },
+      work_order: { kind: 'work_order', sourceMessageId: 'bot-work-order' },
       runtime_permission: {
         kind: 'runtime_permission',
         sessionId: 's1',

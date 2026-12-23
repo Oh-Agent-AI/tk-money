@@ -97,7 +97,8 @@ const BOT_CARD_FALLBACK_TEXT: Record<Exclude<BotMessageKind, 'text'>, string> = 
   needs_you: '待确认卡片原记录不存在或当前不可见',
   report: '报告原记录不存在或当前不可见',
   retro: '复盘原记录不存在或当前不可见',
-  summary: '摘要原记录不存在或当前不可见'
+  summary: '摘要原记录不存在或当前不可见',
+  work_order: '工单确认卡原记录不存在或当前不可见'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -562,6 +563,8 @@ export class ChatMessageProjector {
         return [{ kind: 'plan', sourceMessageId }]
       case 'needs_you':
         return [{ kind: 'approval', sourceMessageId }]
+      case 'work_order':
+        return [{ kind: 'work_order', sourceMessageId }]
       case 'progress':
         return [{ kind: 'progress', sourceMessageId }]
       case 'report':
