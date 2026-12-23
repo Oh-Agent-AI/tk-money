@@ -355,6 +355,11 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_RESUME: 'ade:agentSession:resume',
   AGENT_SESSION_REMOVE: 'ade:agentSession:remove',
   AGENT_SESSION_RENAME: 'ade:agentSession:rename',
+  SESSION_ASSOCIATION_LIST: 'ade:sessionAssociation:list',
+  SESSION_ASSOCIATION_CREATE: 'ade:sessionAssociation:create',
+  SESSION_ASSOCIATION_REVOKE: 'ade:sessionAssociation:revoke',
+  SESSION_ASSOCIATION_READ: 'ade:sessionAssociation:read',
+  SESSION_ASSOCIATION_EXPORT: 'ade:sessionAssociation:export',
   MEMORY_LIST: 'ade:memory:list',
   MEMORY_ADD: 'ade:memory:add',
   MEMORY_UPDATE: 'ade:memory:update',
@@ -808,6 +813,11 @@ export interface AdeRendererApi {
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
     /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */
     onStatus(listener: (record: AgentSessionStatusRecord) => void): () => void
+    listAssociations(projectId: string): Promise<import('./session-associations').SessionAssociationView[]>
+    createAssociation(input: import('./session-associations').CreateSessionAssociationInput): Promise<import('./session-associations').SessionAssociationView>
+    revokeAssociation(projectId: string, associationId: string): Promise<import('./session-associations').SessionAssociationView>
+    readAssociation(projectId: string, associationId: string): Promise<import('./session-associations').SessionAssociationReadView | null>
+    exportAssociations(projectId: string): Promise<string>
   }
   okr: {
     overview(projectId: string): Promise<OkrOverview>

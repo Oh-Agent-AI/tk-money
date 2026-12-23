@@ -91,6 +91,24 @@ export function runtimeDraftFromDetail(detail: MemberProfileDetail): MemberRunti
   }
 }
 
+export function memberProfileContentEqual(a: MemberProfileDetail, b: MemberProfileDetail): boolean {
+  if (
+    a.kind !== b.kind ||
+    a.status !== b.status ||
+    a.displayName !== b.displayName ||
+    a.tagline !== b.tagline ||
+    a.instructions !== b.instructions
+  ) return false
+  const left = runtimeDraftFromDetail(a)
+  const right = runtimeDraftFromDetail(b)
+  return (
+    left.runtimeId === right.runtimeId &&
+    left.modelOverride === right.modelOverride &&
+    left.effort === right.effort &&
+    left.endpointId === right.endpointId
+  )
+}
+
 function cleanNullable(value: string | null | undefined): string | null {
   const trimmed = value?.trim() ?? ''
   return trimmed ? trimmed : null

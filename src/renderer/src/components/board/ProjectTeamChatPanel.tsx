@@ -205,6 +205,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     const timer = setInterval(() => {
       void reloadTranscriptRef.current()
       void refreshMemberReceipts(projectId, collectReceiptIds())
+      void useAdeStore.getState().loadRuntimeBindings(projectId)
     }, TEAM_SYNC_POLL_MS)
     return () => {
       unsubscribe?.()

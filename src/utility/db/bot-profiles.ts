@@ -12,10 +12,9 @@ import type { AdeStore } from './store'
 import {
   ensureManagerAuthorityProfile,
   hasMemberAuthorityTables,
-  readMemberProfileTableRow,
-  syncBotProfileProjection,
-  upsertMemberProfileFields
+  syncBotProfileProjection
 } from '../members/member-storage'
+import { getOrchestratorConfig, updateOrchestratorConfig } from './orchestrator-config'
 
 // 项目 Bot 资料的兼容入口：薄委托到 team_members + team_member_profiles 权威存储，
 // bot_profiles 仅作为同事务维护的兼容投影，保留原校验上限与返回契约。
@@ -75,55 +74,16 @@ export function updateBotProfile(store: AdeStore, input: UpdateBotProfileInput):
     return legacyUpdateBotProfile(store, input)
   }
   return withTransaction(store, () => {
-    const current = getBotProfile(store, input.projectId)
-    const name = input.name !== undefined ? input.name.trim() : current.name
-    const tagline = input.tagline !== undefined ? input.tagline.trim() : current.tagline
-    const instructions = input.instructions !== undefined ? input.instructions.trim() : current.instructions
-
-    if (name.length === 0) throw new Error('Bot 名字不能为空，请填写 1 到 24 个字符。')
-    if (charLength(name) > BOT_NAME_MAX_LENGTH) {
-      throw new Error(`Bot 名字过长（${charLength(name)} 个字符），最多 ${BOT_NAME_MAX_LENGTH} 个字符。`)
-    }
-    if (/\r|\n/.test(name)) throw new Error('Bot 名字不能包含换行，请写成一行。')
-    if (hasControlChar(name)) throw new Error('Bot 名字不能包含换行或其他控制字符，请改成普通文字。')
-    if (charLength(tagline) > BOT_TAGLINE_MAX_LENGTH) {
-      throw new Error(`一句话定位过长（${charLength(tagline)} 个字符），最多 ${BOT_TAGLINE_MAX_LENGTH} 个字符。`)
-    }
-    if (charLength(instructions) > BOT_INSTRUCTIONS_MAX_LENGTH) {
-      throw new Error(`工作方式说明过长（${charLength(instructions)} 个字符），最多 ${BOT_INSTRUCTIONS_MAX_LENGTH} 个字符。`)
-    }
-
-    const seeded = ensureManagerAuthorityProfile(store, input.projectId)!
-    const profileRow = readMemberProfileTableRow(store, input.projectId, seeded.memberId)
-    const nextRevision = Number(profileRow?.revision ?? 0) + 1
-    const now = nowIso()
-    store.db
-      .prepare('UPDATE team_members SET display_name = ?, updated_at = ? WHERE id = ? AND project_id = ?')
-      .run(name, now, seeded.memberId, input.projectId)
-    upsertMemberProfileFields(store, {
+    const current = getOrchestratorConfig(store, input.projectId)
+    const result = updateOrchestratorConfig(store, {
       projectId: input.projectId,
-      memberId: seeded.memberId,
-      tagline,
-      instructions,
-      revision: nextRevision,
-      updatedAt: now
+      expectedConfigVersion: current.configVersion,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.tagline !== undefined ? { tagline: input.tagline } : {}),
+      ...(input.instructions !== undefined ? { instructions: input.instructions } : {})
     })
-    store.db
-      .prepare('UPDATE team_member_runtime_prefs SET revision = ? WHERE project_id = ? AND member_id = ?')
-      .run(nextRevision, input.projectId, seeded.memberId)
-    syncBotProfileProjection(store, input.projectId, { name, tagline, instructions, updatedAt: now })
-
-    store.recordAudit({
-      projectId: input.projectId,
-      actor: 'user',
-      action: 'member.profile_saved',
-      eventType: 'member_profile',
-      decision: 'allowed',
-      reason: `通过兼容入口更新管家资料「${name}」（版本 ${nextRevision}）`,
-      metadataJson: JSON.stringify({ memberId: seeded.memberId, profileRevision: nextRevision, legacyIpc: 'updateBotProfile' })
-    })
-
-    return { projectId: input.projectId, name, tagline, instructions, updatedAt: now }
+    if (!result.ok) throw new Error(result.reason ?? 'Manager 配置版本冲突')
+    return getBotProfile(store, input.projectId)
   })
 }
 

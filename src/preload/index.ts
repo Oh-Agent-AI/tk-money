@@ -489,6 +489,16 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_REMOVE, { sessionId }),
     rename: (sessionId: string, title: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RENAME, { sessionId, title }),
+    listAssociations: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_LIST, { projectId }),
+    createAssociation: (input: import('../shared/session-associations').CreateSessionAssociationInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_CREATE, input),
+    revokeAssociation: (projectId: string, associationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_REVOKE, { projectId, associationId }),
+    readAssociation: (projectId: string, associationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_READ, { projectId, associationId }),
+    exportAssociations: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_EXPORT, { projectId }),
     onEvent: (listener: (record: AgentSessionEventRecord) => void) => {
       const handler = (_event: IpcRendererEvent, record: AgentSessionEventRecord): void => {
         listener(record)

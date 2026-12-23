@@ -276,6 +276,57 @@ describe('V1.5 A1 orchestrator sessions and Manager config', () => {
     expect(getOrchestratorConfig(store, projectId).configVersion).toBe(globalBefore)
   })
 
+  it('legacy Bot profile writes advance configVersion so stale Manager pages cannot overwrite them', () => {
+    const { store, projectId, managerId } = makeStore()
+    const repo = createMemberProfileRepository(store)
+    const stale = repo.getDetail(projectId, managerId)!
+    store.updateBotProfile({
+      projectId,
+      name: '旧入口的新名字',
+      tagline: stale.tagline,
+      instructions: stale.instructions
+    })
+    expect(repo.getDetail(projectId, managerId)?.profileRevision).toBeGreaterThan(stale.profileRevision)
+    expect(() => repo.saveProfile({
+      projectId,
+      memberId: managerId,
+      displayName: '过期页面覆盖',
+      tagline: stale.tagline,
+      instructions: stale.instructions,
+      expectedRevision: stale.profileRevision
+    })).toThrowError(expect.objectContaining({ code: 'MEMBER_REVISION_CONFLICT' }))
+    expect(repo.getDetail(projectId, managerId)?.displayName).toBe('旧入口的新名字')
+  })
+
+  it('keeps optional runtime expectedRevision compatible while still checking supplied versions', () => {
+    const { store, projectId, managerId } = makeStore()
+    const repo = createMemberProfileRepository(store)
+    const saved = repo.saveRuntimePreference({
+      projectId,
+      memberId: managerId,
+      runtimeId: 'cli_codex',
+      modelOverride: null,
+      effort: null
+    })
+    expect(saved.runtimePreference?.runtimeId).toBe('cli_codex')
+    expect(getOrchestratorConfig(store, projectId).configVersion).toBe(2)
+  })
+
+  it('treats an active bot session as running only while its latest user turn has no turn-end', () => {
+    const { store, projectId } = makeStore()
+    const session = store.createAgentSession({
+      projectId,
+      agentRole: 'coordinator',
+      runtimeId: 'cli_codex',
+      surface: 'bot'
+    })
+    expect(getOrchestratorConfig(store, projectId).appliesFromNextTurn).toBe(false)
+    store.appendAgentSessionEvent(session.id, 'user', { text: '进行中的回合' })
+    expect(getOrchestratorConfig(store, projectId).appliesFromNextTurn).toBe(true)
+    store.appendAgentSessionEvent(session.id, 'turn-end', { stopReason: 'end_turn' })
+    expect(getOrchestratorConfig(store, projectId).appliesFromNextTurn).toBe(false)
+  })
+
   it('rejects a stale Manager member save so an older page cannot overwrite a newer name', () => {
     const { store, projectId, managerId } = makeStore()
     const repo = createMemberProfileRepository(store)

@@ -162,8 +162,24 @@ function turnInProgress(store: AdeStore, projectId: string): boolean {
   if (event) return true
   const session = store.db
     .prepare(
-      `SELECT 1 FROM agent_sessions
-        WHERE project_id = ? AND surface = 'bot' AND status = 'active' AND member_id IS NULL
+      `SELECT 1 FROM agent_sessions s
+        WHERE s.project_id = ? AND s.surface = 'bot' AND s.status = 'active' AND s.member_id IS NULL
+          AND EXISTS (
+            SELECT 1 FROM agent_session_events u
+             WHERE u.session_id = s.id AND u.type = 'user'
+               AND u.seq = (
+                 SELECT MAX(u2.seq) FROM agent_session_events u2
+                  WHERE u2.session_id = s.id AND u2.type = 'user'
+               )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_session_events t
+             WHERE t.session_id = s.id AND t.type = 'turn-end'
+               AND t.seq > (
+                 SELECT MAX(u3.seq) FROM agent_session_events u3
+                  WHERE u3.session_id = s.id AND u3.type = 'user'
+               )
+          )
         LIMIT 1`
     )
     .get(projectId)

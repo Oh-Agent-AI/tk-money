@@ -979,7 +979,12 @@ export interface AgentSession {
   surface: AgentSessionSurface
   /** 这个会话用来做什么（v37 起必填；旧记录在迁移里补成 interactive） */
   purpose: AgentSessionPurpose
+  /** v55 起宿主维护的会话归属；旧调用方可不传，读取时由迁移与绑定写入补齐 */
+  ownerKind?: AgentSessionOwnerKind
+  ownerRef?: string
 }
+
+export type AgentSessionOwnerKind = 'manager' | 'member' | 'run' | 'legacy'
 
 export interface CreateAgentSessionInput {
   projectId: string
@@ -993,6 +998,8 @@ export interface CreateAgentSessionInput {
   surface?: AgentSessionSurface
   /** 默认 interactive */
   purpose?: AgentSessionPurpose
+  ownerKind?: AgentSessionOwnerKind
+  ownerRef?: string
 }
 
 export interface UpdateAgentSessionInput {
@@ -1048,6 +1055,9 @@ export interface OpenRunAgentSessionInput {
   /** D5-E E2：宿主验证过的团队成员 ID 与上下文键 */
   memberId?: string
   contextKey?: string
+  /** 阶段 D：宿主声明父子归属；二选一，来源不能由模型自报 */
+  parentSessionId?: string | null
+  parentTurnId?: string | null
 }
 
 /** Run ↔ Session 的显式归属：一个 Run 一条根会话链接；同一 Session 可被多个 Run 顺序复用（须校验快照） */

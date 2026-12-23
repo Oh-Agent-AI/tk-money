@@ -263,6 +263,8 @@ describe('MemberProfilePanel 五段式与完整能力保留', () => {
     expect(html).toContain('data-testid="member-assign-task-link"')
     expect(html).toContain('data-testid="member-deactivate-button"')
     expect(html).toContain('data-testid="member-chat-action"')
+    expect(html).toContain('data-testid="member-session-associations"')
+    expect(html).toContain('只读关联 Agent 会话')
 
     const managerHtml = renderWithStores(
       createElement(MemberProfilePanel, { projectId: 'p1', memberId: 'm-manager' })
@@ -274,6 +276,7 @@ describe('MemberProfilePanel 五段式与完整能力保留', () => {
     expect(managerHtml).toContain('data-testid="member-link-global-engine"')
     expect(managerHtml).toContain('data-testid="member-save-bar"')
     expect(managerHtml).not.toContain('data-testid="member-deactivate-button"')
+    expect(managerHtml).not.toContain('data-testid="member-session-associations"')
   })
 
   it('保留停用规则：停用成员只读、禁发消息；user 不显示 Runtime 表单与保存栏', () => {

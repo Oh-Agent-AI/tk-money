@@ -59,6 +59,7 @@ import {
 } from '../../shared/runtime-descriptors'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  resolveZcodeModelSelection,
   type ZcodeModelSelection
 } from '../runtime/zcode-provider-runtime'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
@@ -124,6 +125,7 @@ import {
   recordTeamContinuity,
   setAgentSessionMemberBinding
 } from '../db/team-contexts'
+import { recordChildSessionLineage } from '../db/session-lineage'
 import {
   buildMemberWorkSummaryFromFacts,
   buildTeamContext,
@@ -977,6 +979,14 @@ export class AgentSessionService {
       this.assertRunSessionOwner(session, run)
       assertSessionMemberMatch(session)
       syncMemberBinding(session)
+      if (input.parentSessionId || input.parentTurnId) {
+        recordChildSessionLineage(this.store, {
+          projectId: run.projectId,
+          childSessionId: session.id,
+          ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+          ...(input.parentTurnId ? { parentTurnId: input.parentTurnId } : {})
+        })
+      }
       if (input.endpointId !== undefined && (session.endpointId ?? null) !== (input.endpointId || null)) {
         throw new Error('会话与本次请求的原生端点绑定不一致，拒绝跨端点复用 nativeSessionId')
       }
@@ -1089,6 +1099,14 @@ export class AgentSessionService {
     }
 
     syncMemberBinding(session)
+    if (input.parentSessionId || input.parentTurnId) {
+      recordChildSessionLineage(this.store, {
+        projectId: run.projectId,
+        childSessionId: session.id,
+        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+        ...(input.parentTurnId ? { parentTurnId: input.parentTurnId } : {})
+      })
+    }
     session = this.store.getAgentSession(session.id) ?? session
     this.sessionsById.set(session.id, session)
     const modelOverride =
@@ -3019,8 +3037,14 @@ export class AgentSessionService {
           onEvent,
           // cli_zcode：宿主可配置的模型选择走 Provider Config 环境变量；其他 resumable
           // CLI（今天没有）不注入，保持各自 CLI 的默认行为
-          ...(current.runtimeId === 'cli_zcode' && this.options.cliResumeModelSelection
-            ? { modelSelection: this.options.cliResumeModelSelection }
+          ...(current.runtimeId === 'cli_zcode'
+            ? {
+                modelSelection: resolveZcodeModelSelection(
+                  this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+                  modelOverride,
+                  effort
+                )
+              }
             : {})
         })
       }

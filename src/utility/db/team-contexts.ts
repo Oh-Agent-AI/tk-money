@@ -152,9 +152,28 @@ export function setAgentSessionMemberBinding(
   memberId: string | null,
   contextKey: string | null
 ): void {
+  const session = store.db
+    .prepare('SELECT project_id, purpose FROM agent_sessions WHERE id = ?')
+    .get(sessionId) as { project_id?: string; purpose?: string } | undefined
+  if (!session?.project_id) {
+    store.db
+      .prepare('UPDATE agent_sessions SET member_id = ?, context_key = ? WHERE id = ?')
+      .run(memberId, contextKey, sessionId)
+    return
+  }
+  if (session.purpose === 'task_run') {
+    store.db
+      .prepare('UPDATE agent_sessions SET member_id = ?, context_key = ? WHERE id = ?')
+      .run(memberId, contextKey, sessionId)
+    return
+  }
+  const ownerKind = memberId ? 'member' : contextKey ? 'manager' : 'legacy'
+  const ownerRef = memberId ?? (contextKey ? String(session.project_id) : sessionId)
   store.db
-    .prepare('UPDATE agent_sessions SET member_id = ?, context_key = ? WHERE id = ?')
-    .run(memberId, contextKey, sessionId)
+    .prepare(
+      'UPDATE agent_sessions SET member_id = ?, context_key = ?, owner_kind = ?, owner_ref = ? WHERE id = ?'
+    )
+    .run(memberId, contextKey, ownerKind, ownerRef, sessionId)
 }
 
 export function getAgentSessionMemberBinding(

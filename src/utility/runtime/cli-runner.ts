@@ -22,7 +22,8 @@ import { runDshAcp } from './dsh-acp-client'
 import { runZcodeAppServer } from '../agent-session/zcode-app-server-session'
 import {
   buildZcodeProviderSpawnEnv,
-  DEFAULT_CLI_ZCODE_MODEL_SELECTION
+  DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  resolveZcodeModelSelection
 } from './zcode-provider-runtime'
 import {
   captureProcessTreeAsync,
@@ -1268,7 +1269,11 @@ async function executeStructuredCli<T>(
         timeoutMs,
         signal: req.signal,
         commandOverride: resolved,
-        modelSelection: DEFAULT_CLI_ZCODE_MODEL_SELECTION
+        modelSelection: resolveZcodeModelSelection(
+          DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+          req.modelOverride,
+          req.effort
+        )
       })
       let validated: T
       try {
@@ -1339,7 +1344,11 @@ async function executeStructuredCli<T>(
 
   const baseEnv: NodeJS.ProcessEnv = { ...process.env, ...(resolved.env ?? {}) }
   const zcodeProviderEnv = req.runtimeId === 'cli_zcode'
-    ? buildZcodeProviderSpawnEnv(dirname(req.logPath), DEFAULT_CLI_ZCODE_MODEL_SELECTION, baseEnv)
+    ? buildZcodeProviderSpawnEnv(
+        dirname(req.logPath),
+        resolveZcodeModelSelection(DEFAULT_CLI_ZCODE_MODEL_SELECTION, req.modelOverride, req.effort),
+        baseEnv
+      )
     : null
   const env: NodeJS.ProcessEnv = { ...baseEnv, ...(zcodeProviderEnv?.env ?? {}) }
   if (process.versions.electron && invocation.executable === process.execPath) {

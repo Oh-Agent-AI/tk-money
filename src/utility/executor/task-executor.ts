@@ -38,6 +38,7 @@ import {
       type NativeAgentSessionPort
 } from './generic-agent'
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
+import { buildChildSessionContext } from '../db/session-lineage'
 import { resolveMemberRuntime, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { ResolvedMemberRuntime } from '../../shared/member-contracts'
 export type { NativeAgentSessionPort } from './generic-agent'
@@ -146,6 +147,9 @@ export interface RunTaskExecutorOptions {
   agentSessions?: NativeAgentSessionPort
   /** 同步竞争测试钩子：在最终原子领取前执行，不得返回 Promise。 */
   beforeClaim?: () => void
+  /** 阶段 D：宿主声明的父子归属，二选一；模型不能自报 */
+  parentSessionId?: string
+  parentTurnId?: string
 }
 
 export interface RunTaskExecutorCollaborationOptions {
@@ -936,6 +940,15 @@ export async function runTaskExecutor(
 
   let executorId = dispatch.executorId
 
+  const childContext = options.parentSessionId || options.parentTurnId
+    ? buildChildSessionContext(store, {
+        projectId: task.projectId,
+        taskId: task.id,
+        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+        ...(options.parentTurnId ? { parentTurnId: options.parentTurnId } : {})
+      })
+    : null
+
   // 2. Same dependency gate as the scheduler: missing, review, rejected and
   //    version-mismatched parents do not start a run that is left active.
   const dependency = evaluateDependency(store, task)
@@ -1341,7 +1354,10 @@ export async function runTaskExecutor(
         ...(checkpointResume ? { checkpointResume } : {}),
         ...(collaborationGuard ? { collaborationGuard } : {}),
         ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {}),
-        ...(options.agentSessions ? { agentSessions: options.agentSessions } : {})
+        ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
+        ...(childContext ? { childContextText: childContext.promptText } : {}),
+        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+        ...(options.parentTurnId ? { parentTurnId: options.parentTurnId } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({

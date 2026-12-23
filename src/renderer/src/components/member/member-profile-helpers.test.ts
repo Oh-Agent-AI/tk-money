@@ -14,6 +14,7 @@ import {
   isRuntimeDraftDirty,
   memberContinuityLabel,
   memberProfileChatAction,
+  memberProfileContentEqual,
   memberTemplatesForKind,
   runtimeDraftFromDetail,
   saveMemberChanges,
@@ -228,6 +229,17 @@ describe('D5D 权限/停用规则、私聊动作与连续性文案', () => {
     expect(
       memberProfileChatAction('p1', detail({ capabilities: caps({ canStartDirectChat: false }) }))
     ).toBeNull()
+  })
+
+  it('同版本但全局引擎变化仍被识别为内容变化，非编辑字段变化不触发刷新', () => {
+    const before = detail({ profileRevision: 3 })
+    expect(memberProfileContentEqual(before, { ...before })).toBe(true)
+    expect(memberProfileContentEqual(before, { ...before, presence: 'busy' })).toBe(true)
+    expect(memberProfileContentEqual(before, {
+      ...before,
+      runtimePreference: { ...before.runtimePreference!, runtimeId: 'cli_dsh', modelOverride: null }
+    })).toBe(false)
+    expect(memberProfileContentEqual(before, { ...before, tagline: '新的定位' })).toBe(false)
   })
 
   it('会话连续性诚实展示：null / evidence_only 绝不伪装成已续接', () => {

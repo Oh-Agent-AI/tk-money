@@ -32,6 +32,7 @@ import { MemberAvatar } from './MemberAvatar'
 import { MemberCapabilitySections } from './MemberCapabilitySections'
 import { MemberProfileFields } from './MemberProfileFields'
 import { MemberRuntimeSection } from './MemberRuntimeSection'
+import { SessionAssociationsSection } from './SessionAssociationsSection'
 import { MemberWorkSection } from './MemberWorkSection'
 import {
   MEMBER_PRESENCE_VIEW,
@@ -41,6 +42,7 @@ import {
   isRuntimeDraftDirty,
   memberKindLabel,
   memberProfileChatAction,
+  memberProfileContentEqual,
   memberTemplatesForKind,
   runtimeDraftFromDetail,
   saveMemberChanges,
@@ -250,7 +252,9 @@ function MemberProfileEditor({
   const dirty = profileDirty || runtimeDirty
 
   useEffect(() => {
-    if (initialDetail.profileRevision <= detail.profileRevision) return
+    const revisionAdvanced = initialDetail.profileRevision > detail.profileRevision
+    const contentChanged = !memberProfileContentEqual(initialDetail, detail)
+    if (!revisionAdvanced && !contentChanged) return
     if (dirty) {
       setConflict(true)
       setError(
@@ -429,6 +433,8 @@ function MemberProfileEditor({
           </p>
         </section>
       )}
+
+      {detail.kind === 'agent' && <SessionAssociationsSection projectId={detail.projectId} />}
 
       <section
         id="member-section-runtime"
