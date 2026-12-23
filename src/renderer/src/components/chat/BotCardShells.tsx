@@ -93,7 +93,7 @@ export function BusinessApprovalCard({
     <WithAttribution note={message.generatedBy}>
       <article
         data-testid="business-approval-card"
-        className="rounded-xl border border-amber-500/35 bg-warning-surface px-3.5 py-2.5 space-y-2"
+        className="rounded-xl border border-border border-l-[3px] border-l-amber-400 bg-card px-3.5 py-2.5 space-y-2"
       >
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="需要你决策" />

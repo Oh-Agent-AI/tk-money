@@ -19,6 +19,7 @@ import {
   resolveTeamAuthor,
   useTeamStore
 } from './useTeamStore'
+import { useBotStore } from './useBotStore'
 
 function makeMember(overrides: Partial<TeamMemberView> = {}): TeamMemberView {
   return {
@@ -116,6 +117,17 @@ function installTeamMock(overrides: TeamMockOverrides = {}) {
   })
   return { members, list, send, changes, botList }
 }
+
+beforeEach(() => {
+  useTeamStore.getState().reset()
+  useBotStore.getState().reset()
+})
+
+afterEach(() => {
+  useTeamStore.getState().reset()
+  useBotStore.getState().reset()
+  vi.unstubAllGlobals()
+})
 
 describe('useTeamStore', () => {
   beforeEach(() => {
@@ -389,13 +401,13 @@ describe('useTeamStore', () => {
     })
     await useTeamStore.getState().openProject('p1')
     expect(useTeamStore.getState().audience).toBe('team')
-    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('团队可读')
+    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('团队可见')
     useTeamStore.getState().setDraft('公开提问')
     await useTeamStore.getState().send()
     expect(payloads[0]!.audience).toBe('team')
 
     useTeamStore.getState().setAudience('private')
-    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('仅 Manager 可见')
+    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('私密 · 仅你与管家可见')
     useTeamStore.getState().setDraft('私下问预算')
     await useTeamStore.getState().send()
     expect(payloads[1]!.audience).toBe('private')
@@ -410,8 +422,8 @@ describe('useTeamStore', () => {
     useTeamStore.getState().setDraft('回复私密消息')
     await useTeamStore.getState().send()
     expect(payloads[2]).toMatchObject({ audience: 'private', replyToId: 'msg-private' })
-    expect(messageAudienceLabel('private')).toBe('仅 Manager 可见')
-    expect(messageAudienceLabel('control')).toBe('管理可见')
+    expect(messageAudienceLabel('private')).toBe('私密 · 仅你与管家可见')
+    expect(messageAudienceLabel('control')).toBe('管理 · 仅你与管家可见')
     expect(isVisibleProjectMessage(privateParent)).toBe(true)
   })
 })
@@ -684,8 +696,8 @@ describe('TEAM_SEND uncertain 回执', () => {
 })
 
 
-describe('TEAM_SEND 核对目标变化防护', () => {
-  it('目标变化后核对不会铸新请求，显式新发送才轮换 ID', async () => {
+describe('TEAM_SEND 核对使用原始请求快照', () => {
+  it('当前草稿或关联任务已变化时，仍按原始 payload 和同一请求 ID 核对', async () => {
     const payloads: TeamSend[] = []
     installTeamMock({
       send: async (input) => {
@@ -699,12 +711,132 @@ describe('TEAM_SEND 核对目标变化防护', () => {
     useTeamStore.getState().setDraft('same text')
     await useTeamStore.getState().send()
     useTeamStore.getState().setTaskContext('task-new')
+    useTeamStore.getState().setDraft('new draft')
     await useTeamStore.getState().send(true)
-    expect(payloads).toHaveLength(1)
-    expect(useTeamStore.getState().sendError).toContain('不能作为原请求核对')
-
-    await useTeamStore.getState().send()
     expect(payloads).toHaveLength(2)
-    expect(payloads[1]!.clientRequestId).not.toBe(payloads[0]!.clientRequestId)
+    expect(payloads[1]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
+    expect(payloads[1]!.taskId).toBeUndefined()
+    expect(payloads[1]!.text).toBe('same text')
+    expect(useTeamStore.getState().draft).toBe('new draft')
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(0)
+  })
+})
+
+describe('消息落库即释放输入框', () => {
+  it('模型回执尚未返回时，同步到已落库用户消息后立即清空草稿并复位发送状态', async () => {
+    const pending = deferred<TeamReceipt>()
+    installTeamMock({ send: () => pending.promise })
+    const sentAt = new Date().toISOString()
+    const incremental = vi.fn(async () => ({
+      items: [{
+        messageId: 'm-user-persisted',
+        changeSeq: 1,
+        revision: 1,
+        op: 'upsert' as const,
+        message: makeMessage({
+          id: 'm-user-persisted',
+          seq: 1,
+          body: '可以',
+          createdAt: sentAt
+        })
+      }],
+      removedMessageIds: [],
+      nextAfterChangeSeq: 1,
+      hasMore: false
+    }))
+    ;(window as unknown as { ade: { team: { incremental: typeof incremental } } }).ade.team.incremental = incremental
+
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('可以')
+    const sending = useTeamStore.getState().send()
+    await new Promise((resolve) => setTimeout(resolve, 260))
+
+    expect(incremental).toHaveBeenCalled()
+    expect(useTeamStore.getState().draft).toBe('')
+    expect(useTeamStore.getState().sending).toBe(false)
+    expect(useTeamStore.getState().messages.some((m) => m.id === 'm-user-persisted')).toBe(true)
+    // 输入框释放后 Manager 回合仍开着，实时阶段/思考事件继续被接收。
+    expect(useBotStore.getState().teamTurnCount).toBe(1)
+
+    pending.resolve(makeReceipt({ messageId: 'm-user-persisted' }))
+    await sending
+    expect(useBotStore.getState().teamTurnCount).toBe(0)
+  })
+
+  it('uncertain 未决期间切换受众不会清掉核对提示', async () => {
+    installTeamMock({
+      send: async (input) => makeReceipt({
+        status: 'stored',
+        sendState: 'uncertain',
+        clientRequestId: input.clientRequestId
+      })
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('待核对')
+    await useTeamStore.getState().send()
+    const pending = useTeamStore.getState().lastReceipt
+    expect(pending?.sendState).toBe('uncertain')
+
+    useTeamStore.getState().setAudience('private')
+    expect(useTeamStore.getState().lastReceipt).toBe(pending)
+    expect(useTeamStore.getState().sendError).toContain('请求已发出但回执未确认')
+  })
+})
+
+describe('并发发送的迟到未决回执', () => {
+  it('第二条发送开始后，第一条迟到 uncertain 仍保留并可独立核对', async () => {
+    const first = deferred<TeamReceipt>()
+    const second = deferred<TeamReceipt>()
+    const payloads: TeamSend[] = []
+    installTeamMock({
+      send: async (input) => {
+        payloads.push(input)
+        if (payloads.length === 1) return first.promise
+        if (payloads.length === 2) return second.promise
+        return makeReceipt({ messageId: 'msg-reconciled' })
+      }
+    })
+    const incremental = vi.fn(async () => ({
+      items: [{
+        messageId: 'm-first',
+        changeSeq: 1,
+        revision: 1,
+        op: 'upsert' as const,
+        message: makeMessage({ id: 'm-first', body: '第一条', createdAt: new Date().toISOString() })
+      }],
+      removedMessageIds: [],
+      nextAfterChangeSeq: 1,
+      hasMore: false
+    }))
+    ;(window as unknown as { ade: { team: { incremental: typeof incremental } } }).ade.team.incremental = incremental
+
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('第一条')
+    const firstSend = useTeamStore.getState().send()
+    await new Promise((resolve) => setTimeout(resolve, 260))
+
+    useTeamStore.getState().setDraft('第二条')
+    const secondSend = useTeamStore.getState().send()
+
+    first.resolve(makeReceipt({
+      status: 'stored',
+      sendState: 'uncertain',
+      clientRequestId: payloads[0]!.clientRequestId
+    }))
+    await firstSend
+    expect(useTeamStore.getState().sending).toBe(true)
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(1)
+    expect(useTeamStore.getState().sendError).toContain('请求已发出但回执未确认')
+
+    second.resolve(makeReceipt({ messageId: 'm-second' }))
+    await secondSend
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(1)
+    expect(useTeamStore.getState().lastFailedAttempt?.clientRequestId).toBe(payloads[0]!.clientRequestId)
+    expect(useTeamStore.getState().sendError).toContain('仍有 1 条请求回执未确认')
+
+    await useTeamStore.getState().send(true)
+    expect(payloads[2]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
+    expect(payloads[2]!.text).toBe('第一条')
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(0)
   })
 })

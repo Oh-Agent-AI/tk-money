@@ -34,6 +34,7 @@ import { type SqlRow } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { getWorkOrderTaskLink } from '../db/work-orders'
 import { parseMessageAudience } from '../../shared/orchestrator-audience'
+import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 
 const GROUP_TIMELINE_SQL = `(
   (visibility = 'project' AND published_to_project_at IS NOT NULL)
@@ -257,22 +258,6 @@ function extractTeamHandoffId(row: SqlRow): string | null {
     return metadata.handoffId.trim()
   }
   return null
-}
-
-function taskKindFromAudit(action: string): TaskTimelineItemView['kind'] {
-  if (action.includes('quality') || action.includes('review')) return 'quality'
-  if (action.includes('handoff')) return 'handoff'
-  if (action.includes('plan_patch') || action.includes('dependencies') || action.includes('plan')) return 'change'
-  return 'system'
-}
-
-function matchesTaskFilter(kind: TaskTimelineItemView['kind'], filter: TaskTimelineFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'discuss') return kind === 'comment' || kind === 'reply' || kind === 'ask'
-  if (filter === 'changes') return kind === 'change'
-  if (filter === 'quality') return kind === 'quality'
-  if (filter === 'handoff') return kind === 'handoff'
-  return true
 }
 
 function teamTimelineKind(row: SqlRow): TaskTimelineItemView['kind'] {
@@ -642,6 +627,7 @@ export class ConversationMessageReader {
       authorMemberId: row.author_member_id == null ? null : String(row.author_member_id),
       authorKindSnapshot: row.author_kind == null ? null : String(row.author_kind),
       authorNameSnapshot: row.author_name_snapshot == null ? null : String(row.author_name_snapshot),
+      audience: parseMessageAudience(row.audience, 'team'),
       replyToId: row.reply_to_id == null ? null : String(row.reply_to_id),
       mentionIds: parseStringArray(row.mention_ids_json),
       taskId: row.task_id == null ? null : String(row.task_id),
@@ -1383,7 +1369,7 @@ export class ConversationMessageReader {
       .all(env.projectId, ref.taskId) as SqlRow[]
     for (const row of teamRows) {
       if (!this.isRowVisibleToIdentity(env, row, env.viewer)) continue
-      if (!matchesTaskFilter(teamTimelineKind(row), filter)) continue
+      if (!matchesTaskTimelineFilter(teamTimelineKind(row), filter)) continue
       const createdAt = String(row.created_at)
       const seq = Number(row.seq)
       candidates.push({
@@ -1404,8 +1390,8 @@ export class ConversationMessageReader {
     if (viewerCanSeeTaskAudit) {
       for (const audit of auditRows) {
         const action = String(audit.action)
-        const kind = taskKindFromAudit(action)
-        if (!matchesTaskFilter(kind, filter)) continue
+        const kind = taskAuditKind(action)
+        if (!matchesTaskTimelineFilter(kind, filter)) continue
         const timestamp = String(audit.created_at)
         const sourceKey = `audit:${String(audit.id)}`
         const body = (audit.reason == null ? '' : String(audit.reason).trim()) || action

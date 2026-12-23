@@ -1,4 +1,5 @@
 import type {
+  BotAction,
   BotMessage,
   BotStatus,
   BotWorkflowState,
@@ -16,6 +17,7 @@ import { parseQuotedMessageRef } from '../chat/chat-message-projector'
 import { getBotMessageQuotedRef, saveBotMessageQuotedRef } from '../db/bot-message-quotes'
 import type { QuotedMessageRef } from '../../shared/chat/contracts'
 import { previewPlanWithRuntime } from '../coordinator/planner'
+import { persistPlanFailureDiagnostic } from './plan-diagnostics'
 import type { AdeStore } from '../db/store'
 import { registerWorkflowCancelNotifier } from '../db/workflow-runs'
 import {
@@ -691,6 +693,18 @@ export function createBotRuntime(options: BotRuntimeOptions) {
    * 计划出来后再发计划卡片。调用方已确认绑定的是可用的 Agent。
    * 制定失败不降级成模板计划：模板不是对目标的理解，如实告诉 CEO。
    */
+  function planRetryAction(prompt: string): BotAction {
+    return {
+      id: 'retry-plan',
+      label: '重试规划',
+      recommended: true,
+      type: 'regenerate_plan',
+      taskId: null,
+      approvalId: null,
+      prompt
+    }
+  }
+
   function startGoalPlan(
     projectId: string,
     goalText: string,
@@ -701,6 +715,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const teamOrigin = (planOptions as (GoalPlanOptions & { teamOrigin?: boolean }) | undefined)?.teamOrigin === true
     const thinking = appendBotText(store, projectId, '收到目标，正在制定计划，请稍候…')
     const planGeneratedBy = runtimeDisplayName(binding.runtimeId, binding.modelOverride)
+    const startedAt = Date.now()
     wf.planning = true
     void planAsync(projectId, goalText, planOptions)
       .then((preview) => {
@@ -708,7 +723,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         if (teamOrigin) projectBotMessagesToTeam(store, projectId, [card])
       })
       .catch((err) => {
-        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err))
+        persistPlanFailureDiagnostic(store, { projectId, prompt: goalText, binding, startedAt, error: err }, dataDir)
+        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err), [planRetryAction(goalText)])
         if (teamOrigin) projectBotMessagesToTeam(store, projectId, [failure])
       })
       .finally(() => {
@@ -1319,6 +1335,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const shouldProjectToTeam = regenerateOptions?.teamOrigin === true || hasProjectedPlanForPrompt(projectId, text)
     const wf = ensureWorkflow(projectId)
     wf.planning = true
+    const startedAt = Date.now()
     const thinking = appendBotText(
       store,
       projectId,
@@ -1331,7 +1348,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         if (shouldProjectToTeam) projectBotMessagesToTeam(store, projectId, [card])
       })
       .catch((err) => {
-        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err))
+        persistPlanFailureDiagnostic(store, { projectId, prompt: text, binding, startedAt, error: err }, dataDir)
+        const failure = appendBotText(store, projectId, buildPlanFailureMessage(err), [planRetryAction(text)])
         if (shouldProjectToTeam) projectBotMessagesToTeam(store, projectId, [failure])
       })
       .finally(() => {
@@ -1384,6 +1402,22 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (!action) {
       throw new Error(`消息中不存在该操作: ${actionId}`)
     }
+    const projectedInTeam = Boolean(
+      store.db.prepare(
+        "SELECT 1 FROM team_messages WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? LIMIT 1"
+      ).get(projectId, messageId)
+    )
+    if (action.type === 'regenerate_plan') {
+      if (!action.prompt?.trim()) throw new Error('原目标缺失，无法重试规划')
+      const retried = regeneratePlanFromPrompt(
+        projectId,
+        action.prompt,
+        projectedInTeam ? { teamOrigin: true } : undefined
+      )
+      store.markBotMessageActed(messageId)
+      touchBotMessageTeamProjection(store, messageId)
+      return retried
+    }
 
     const ctx: BotActionContext = {
       store,
@@ -1396,11 +1430,6 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ensureWorkflow(projectId).failureCounts.delete(taskId)
       }
     }
-    const projectedInTeam = Boolean(
-      store.db.prepare(
-        "SELECT 1 FROM team_messages WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? LIMIT 1"
-      ).get(projectId, messageId)
-    )
     const outcome = await applyBotActionWithOutcome(ctx, { projectId, message, action, note })
     // 确认被校验拒绝且仍可重试时不把消息标成已执行；是否成功以确认记录/回执为准。
     if (outcome.markActed !== false) {

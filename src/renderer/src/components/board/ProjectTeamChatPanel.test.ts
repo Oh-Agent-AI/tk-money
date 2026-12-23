@@ -256,12 +256,12 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
         messages: items,
         messageMetaById: {
           'tm-control': { audienceLabel: '管理可见', queueLabel: '已排队' },
-          'tm-private': { audienceLabel: '仅 Manager 可见' }
+          'tm-private': { audienceLabel: '私密 · 仅你与管家可见' }
         }
       })
     )
     expect(html).toContain('管理可见')
-    expect(html).toContain('仅 Manager 可见')
+    expect(html).toContain('私密 · 仅你与管家可见')
     expect(html).toContain('已排队')
     expect(html).toContain('data-testid="message-audience-tm-control"')
     expect(html).toContain('data-testid="message-queue-tm-control"')
@@ -305,7 +305,7 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('team-runtime-unconfigured')
     expect(html).toContain('team-default-target')
     expect(html).not.toContain('data-testid="team-audience-label"')
-    expect(html).toContain('团队可读')
+    expect(html).toContain('团队可见')
     expect(html).toContain('data-testid="team-manager-name"')
     expect(html).toContain('项目管家')
     expect(html).toContain('data-testid="team-manager-engine"')
@@ -368,8 +368,8 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
     expect(html).toContain('data-testid="team-request-reply-toggle"')
     expect(html).toContain('请求回复')
-    expect(html).toContain('data-testid="team-receipt-open-task"')
-    expect(html).toContain('打开该任务卡')
+    expect(html).not.toContain('data-testid="team-receipt-open-task"')
+    expect(html).not.toContain('已保存到群消息，目标成员均已回复')
   })
 
   it('成员已完成回复后不再显示过时的排队静态回执', () => {
@@ -400,7 +400,7 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     Object.assign(useTeamStore.getInitialState(), teamSeed)
     useTeamStore.setState(teamSeed)
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
-    expect(html).toContain('已保存到群消息，目标成员均已回复')
+    expect(html).not.toContain('已保存到群消息，目标成员均已回复')
     expect(html).not.toContain('已排队等待宿主处理')
   })
 
@@ -420,7 +420,7 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     Object.assign(useTeamStore.getInitialState(), teamSeed)
     useTeamStore.setState(teamSeed)
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
-    expect(html).toContain('仅 Manager 可见')
+    expect(html).toContain('私密 · 仅你与管家可见')
     expect(html).toContain(PRIVATE_COMPOSER_HINT)
     expect(html).toContain('data-testid="team-private-hint"')
     expect(html).not.toContain('data-testid="quote-target-m-mgr"')
@@ -464,7 +464,7 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     useTeamStore.setState(teamSeed)
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
     expect(html).toContain('data-testid="team-audience-lock"')
-    expect(html).toContain('输入框已锁定为仅 Manager 可见')
-    expect(html).toContain('仅 Manager 可见')
+    expect(html).toContain('输入框已锁定为私密 · 仅你与管家可见')
+    expect(html).toContain('私密 · 仅你与管家可见')
   })
 })

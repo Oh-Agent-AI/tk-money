@@ -1152,7 +1152,8 @@ export class AgentSessionService {
 
   private deriveStartContinuity(info: SessionStartInfo): { mode: TeamContinuityMode; reason: string } {
     if (!info.createdNew) return { mode: 'live', reason: 'resident_thread_reused' }
-    if (info.previousNativeId && info.startedNativeId && info.startedNativeId === info.previousNativeId) {
+    if (!info.previousNativeId) return { mode: 'live', reason: 'initial_new_thread' }
+    if (info.startedNativeId && info.startedNativeId === info.previousNativeId) {
       return { mode: 'resumed', reason: 'native_resume_id_verified' }
     }
     if (info.previousNativeId && info.startedNativeId !== info.previousNativeId) {
@@ -1403,6 +1404,9 @@ export class AgentSessionService {
       }
     }
 
+    if (!rebuildFailureReason && (endpointChangedOnBound || runtimeExplicitlyChangedOnBound)) {
+      rebuildFailureReason = 'runtime_or_endpoint_changed'
+    }
     const info = this.sessionStartInfo.get(session.id) ?? {
       createdNew: true,
       previousNativeId: null,
@@ -3707,7 +3711,7 @@ export class AgentSessionService {
     if (event.type === 'thought' || event.type === 'text') {
       if (!active) {
         // 没有回合上下文（迟到的旧碎片）：标 unknown 落库，不归属任何新回合
-        this.recordEvent(sessionId, type, event, 'unknown', null)
+        this.recordEvent(sessionId, type, { ...event, attribution: 'unknown' }, 'unknown', null)
         return
       }
       // 界面要实时显示：推给订阅者仍然逐片；落库走合并缓冲（设计 §4.6）
@@ -3888,7 +3892,17 @@ export class AgentSessionService {
     if (!text) return
     buffer.pending = ''
     // seq 由 appendAgentSessionEvent 在事务里按会话递增；这里都是同步写，顺序不会乱
-    this.store.appendAgentSessionEvent(sessionId, kind, { text })
+    this.store.appendAgentSessionEvent(sessionId, kind, {
+      text,
+      ...(turn
+        ? {
+            turnId: turn.turnId,
+            attemptId: turn.attemptId,
+            attribution: turn.attribution,
+            ...(turn.driverTurnId ? { protocolTurnId: turn.driverTurnId } : {})
+          }
+        : {})
+    })
   }
 
   /**

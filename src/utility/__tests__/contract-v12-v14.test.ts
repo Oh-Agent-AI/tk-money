@@ -291,6 +291,7 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
       expect(summaries).toHaveLength(1)
       expect(summaries[0].title).toBe('帮我分析东南亚童鞋爆款视频结构')
       expect(summaries[0].titleSource).toBeNull()
+      expect(summaries[0].lastMessagePreview).toBe('帮我分析东南亚童鞋爆款视频结构')
 
       // Agent 起名：列表显示保存的标题，来源 model
       store.updateAgentSessionTitle(session.id, '东南亚童鞋爆款结构分析', 'model')

@@ -1,5 +1,6 @@
 import type { BotPreFlightIssue, PlanPreview } from '../../shared/contracts'
 import { requiresSkuFootage, usesVideoResearch } from '../../shared/execution'
+import { agentRoleLabel } from '../../shared/agent-role-label'
 import type { AdeStore } from '../db/store'
 
 function formatUsd(amount: number): string {
@@ -49,7 +50,7 @@ export function computePreFlightIssues(store: AdeStore, preview: PlanPreview): B
       kind: 'runtime',
       message: item.execution?.workflow
         ? `任务「${item.title}」由工作流 Kit 执行；宿主尚未接入工作流启动，确认后任务保持待办，不会改交其他执行器。`
-        : `任务「${item.title}」的角色 ${item.agentRole} 尚未接入自动执行器，需要人工完成。`,
+        : `任务「${item.title}」的角色 ${agentRoleLabel(item.agentRole)} 尚未接入自动执行器，需要人工完成。`,
       blocking: false
     })
   }

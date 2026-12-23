@@ -559,6 +559,16 @@ export function AgentSessionPanel() {
     }
     return out
   }, [directoryMembers])
+  const memberMetadataForList = useMemo(() => {
+    const out: Record<string, { displayName: string; detail?: string }> = {}
+    for (const m of directoryMembers) {
+      out[m.memberId] = {
+        displayName: m.displayName,
+        ...(m.role ? { detail: m.role } : {})
+      }
+    }
+    return out
+  }, [directoryMembers])
 
   if (!selectedProjectId) {
     return (
@@ -626,6 +636,7 @@ export function AgentSessionPanel() {
         onOpenLegacyArchive={() => setLegacyArchiveOpen(true)}
         managerName={managerName}
         managerEngineLabel={managerEngineLabel}
+        memberMetadata={memberMetadataForList}
       />
       {selectedProjectId && (
         <LegacyPrivateChatArchive
@@ -642,10 +653,14 @@ export function AgentSessionPanel() {
             state={directState}
             onNewSession={() => void directController.open(direct, { fresh: true })}
             onReconcile={() => void handleSend(true)}
+            onOpenMemberSession={(() => {
+              const conflict = sessions.find((item) => item.memberId === direct.memberId)
+              return conflict ? () => openSession(conflict) : undefined
+            })()}
           />
         )}
 
-        {session && (
+        {session && !direct && (
           <SessionDetailHeader
             session={session}
             summary={selected}

@@ -167,21 +167,13 @@ export function ArtifactCard({
   )
 }
 
-export function ArtifactEmptyState({ onOpenStudio }: { onOpenStudio: () => void }) {
+export function ArtifactEmptyState(_props: { onOpenStudio: () => void }) {
   return (
     <div className="rounded-lg border border-dashed border-border p-4 text-center space-y-2">
       <div className="text-xs text-fg-subtle">该任务尚未关联产物版本</div>
       <p className="text-[11px] text-fg-muted">
-        可在素材工坊中选择本任务作为「关联交付任务」并导出，系统会自动生成独立版本并关联至此。
+        可点击右上角「前往素材工坊」，选择本任务作为「关联交付任务」并导出，系统会自动生成独立版本并关联至此。
       </p>
-      <button
-        type="button"
-        onClick={onOpenStudio}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-fg-subtle hover:text-foreground text-xs font-medium transition-colors cursor-pointer"
-      >
-        <Clapperboard className="w-3.5 h-3.5" />
-        在素材工坊中生产产物
-      </button>
     </div>
   )
 }

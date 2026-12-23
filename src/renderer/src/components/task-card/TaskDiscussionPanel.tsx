@@ -231,7 +231,7 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
                     onChange={(e) => controller.setSyncToProject(e.target.checked)}
                     className="accent-primary cursor-pointer"
                   />
-                  <span>同步到项目群</span>
+                  <span>同步到项目聊天</span>
                 </label>
               }
               footerSlot={

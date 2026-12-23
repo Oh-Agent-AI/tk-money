@@ -434,6 +434,16 @@ rl.on('line', (line) => {
       'd'
     ])
     expect((rows[4].payload as { stopReason: string }).stopReason).toBe('end_turn')
+    const bufferedPayloads = rows.slice(1, 4).map((event) => event.payload as {
+      turnId?: string
+      attemptId?: string
+      attribution?: string
+    })
+    expect(bufferedPayloads.every((payload) => (
+      typeof payload.turnId === 'string' &&
+      typeof payload.attemptId === 'string' &&
+      typeof payload.attribution === 'string'
+    ))).toBe(true)
 
     // 订阅者仍然逐片即时收到（4 片 thought + 2 片 text，payload 是单片内容）
     const pushedThoughts = fx.events

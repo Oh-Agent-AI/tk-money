@@ -37,8 +37,9 @@ import { displayManagerName } from '@shared/bot-profile'
 import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '../chat/ConversationComposer'
 import { Transcript } from '../chat/Transcript'
+import { LiveTurnBlock } from '../chat/LiveTurnBlock'
 import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
-import { MemberRouteReceiptList, formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
+import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
 import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '../chat/agent-switcher-helpers'
@@ -79,6 +80,9 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   const botProfile = useBotStore((s) => s.profile)
   const botStatus = useBotStore((s) => s.status)
+  const botMessages = useBotStore((s) => s.messages)
+  const liveTurn = useBotStore((s) => s.liveTurn)
+  const teamTurnCount = useBotStore((s) => s.teamTurnCount)
   const botActing = useBotStore((s) => s.acting)
   const botPlanNonce = useBotStore((s) => s.planStateNonce)
   const botError = useBotStore((s) => s.error)
@@ -116,6 +120,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const error = useTeamStore((s) => s.error)
   const sendError = useTeamStore((s) => s.sendError)
   const lastReceipt = useTeamStore((s) => s.lastReceipt)
+  const uncertainAttempts = useTeamStore((s) => s.uncertainAttempts)
+  const hasUncertain = lastReceipt?.sendState === 'uncertain' || uncertainAttempts.length > 0
   const lastSentTaskId = useTeamStore((s) => s.lastSentTaskId)
   const draft = useTeamStore((s) => s.draft)
   const selectedMentionIds = useTeamStore((s) => s.selectedMentionIds)
@@ -127,6 +133,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const teamMessages = useTeamStore((s) => s.messages)
 
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
+  const [taskPickerOpen, setTaskPickerOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
@@ -261,7 +268,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       ? botStatus.pendingPlanPreviewToken
       : null)
   const overLimit = draft.length > TEAM_TEXT_MAX_CHARS
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId) && lastReceipt?.sendState !== 'uncertain'
+  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId) && !hasUncertain
 
   const messageById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages])
   const replyParent = replyToId ? messageById.get(replyToId) ?? null : null
@@ -292,16 +299,15 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     const out: Record<string, { audienceLabel?: string | null; queueLabel?: string | null }> = {}
     for (const m of messages) {
       const team = teamMessageById.get(m.id) ?? teamMessageById.get(m.source.id)
-      const audience = team ? parseMessageAudience(team.audience, 'team') : null
+      const audience = team ? parseMessageAudience(team.audience, 'team') : m.audience ?? null
       const audienceLabel = messageAudienceLabel(audience)
       let queueLabel: string | null = null
       const receipts = receiptsById[m.id] ?? []
       if (receipts.some((item) => item.status === 'queued' || item.status === 'processing' || item.status === 'stored')) {
         queueLabel = '排队中'
       }
-      if (lastReceipt?.messageId === m.id) {
-        if (lastReceipt.status === 'queued') queueLabel = '已排队'
-        else if (lastReceipt.reasonCode) queueLabel = lastReceipt.reasonCode
+      if (lastReceipt?.messageId === m.id && lastReceipt.status === 'queued') {
+        queueLabel = '已排队'
       }
       if (audienceLabel || queueLabel) out[m.id] = { audienceLabel, queueLabel }
     }
@@ -342,6 +348,25 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const handleOpenBoard = (): void => {
     useUiShellStore.getState().openProjectBoard('board')
   }
+
+  const linkedBotMessages = useMemo(() => {
+    const out: Record<string, (typeof botMessages)[number]> = {
+      ...(transcript.page.linkedBotMessages ?? {})
+    }
+    for (const bot of botMessages) {
+      if (bot.projectId === projectId) out[bot.id] = bot
+    }
+    return out
+  }, [botMessages, projectId, transcript.page.linkedBotMessages])
+
+  const liveTurnSlot = liveTurn ? (
+    <LiveTurnBlock turn={liveTurn} />
+  ) : botStatus?.state === 'planning' || teamTurnCount > 0 || sending ? (
+    <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-fg-muted" data-testid="team-manager-progress">
+      <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+      {botStatus?.state === 'planning' ? '管家正在制定计划，可能需要几分钟…' : '消息已落库，管家处理中…'}
+    </div>
+  ) : null
 
   const openQuoteInDirect = (message: ChatMessage, targetMemberId: string): void => {
     if (!projectId) return
@@ -418,7 +443,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
               : 'border-border bg-surface text-fg-subtle'
           }`}
         >
-          团队可读
+          {composerAudienceLabel('team')}
         </button>
         <button
           type="button"
@@ -430,7 +455,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
               : 'border-border bg-surface text-fg-subtle'
           }`}
         >
-          仅 Manager 可见
+          {composerAudienceLabel('private')}
         </button>
       </div>
       {composerAudience === 'private' && (
@@ -578,19 +603,34 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           请求回复
         </label>
       )}
-      <select
-        value={taskContextId ?? ''}
-        onChange={(e) => useTeamStore.getState().setTaskContext(e.target.value || null)}
-        aria-label="关联任务（可选）"
-        className="text-[11px] rounded-md bg-surface border border-border px-2 py-1 text-fg-subtle"
-      >
-        <option value="">不关联任务</option>
-        {projectTasks.map((t) => (
-          <option key={t.id} value={t.id}>
-            关联：{t.title.slice(0, 24)}
-          </option>
-        ))}
-      </select>
+      {taskContextId || taskPickerOpen ? (
+        <select
+          value={taskContextId ?? ''}
+          onChange={(e) => {
+            const next = e.target.value || null
+            useTeamStore.getState().setTaskContext(next)
+            if (!next) setTaskPickerOpen(false)
+          }}
+          aria-label="关联任务（可选）"
+          className="text-[11px] rounded-md bg-surface border border-border px-2 py-1 text-fg-subtle"
+        >
+          <option value="">不关联任务</option>
+          {projectTasks.map((t) => (
+            <option key={t.id} value={t.id}>
+              关联：{t.title.slice(0, 24)}
+            </option>
+          ))}
+        </select>
+      ) : projectTasks.length > 0 ? (
+        <button
+          type="button"
+          onClick={() => setTaskPickerOpen(true)}
+          data-testid="team-task-picker-open"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+        >
+          + 关联任务
+        </button>
+      ) : null}
 
       {mentionMenuOpen && (
         <div
@@ -640,12 +680,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   const composerFooterSlot = (
     <div className="max-w-[780px] mx-auto w-full space-y-1.5">
-      {lastMemberReceipts.length > 0 && (
-        <div className="px-2.5 py-1.5 rounded-lg bg-surface border border-border">
-          <MemberRouteReceiptList receipts={lastMemberReceipts} compact />
-        </div>
-      )}
-      {(sendError || lastReceipt) && (
+      {sendError && (
         <div className="space-y-1">
           {sendError ? (
             <div
@@ -660,21 +695,27 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void handleSend(lastReceipt?.sendState === 'uncertain')}
+                  onClick={() => void handleSend(hasUncertain)}
                   disabled={sending}
                   data-testid="team-retry-send"
                   className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
                 >
-                  {lastReceipt?.sendState === 'uncertain' ? '核对结果' : '重试'}
+                  {hasUncertain
+                    ? uncertainAttempts.length > 1
+                      ? `核对结果（${uncertainAttempts.length}）`
+                      : '核对结果'
+                    : '重试'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => useTeamStore.getState().clearSendFeedback()}
-                  aria-label="关闭发送错误"
-                  className="cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                {!hasUncertain && (
+                  <button
+                    type="button"
+                    onClick={() => useTeamStore.getState().clearSendFeedback()}
+                    aria-label="关闭发送错误"
+                    className="cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             </div>
           ) : lastReceipt ? (
@@ -754,14 +795,14 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             }
             useUiShellStore.getState().openGroupInspector(projectId)
           }}
-          className="inline-flex items-center gap-1.5 min-w-0 max-w-[16rem] rounded-md px-2 py-1 hover:bg-hover cursor-pointer text-xs"
+          className="ml-auto inline-flex items-center gap-1.5 min-w-0 max-w-[16rem] rounded-md px-2 py-1 hover:bg-hover cursor-pointer text-xs"
         >
           <span data-testid="team-manager-name" className="truncate">{displayBotName}</span>
           <span data-testid="team-manager-engine" className="text-fg-muted shrink-0">{managerEngineLabel}</span>
           <span className="text-info-fg shrink-0">配置</span>
         </button>
 
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
           {runningCount > 0 && (
             <button
               type="button"
@@ -854,7 +895,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         <Transcript
           projectId={projectId}
           messages={visibleMessages}
-          linkedBotMessages={transcript.page.linkedBotMessages}
+          linkedBotMessages={linkedBotMessages}
           linkedHandoffs={transcript.page.linkedHandoffs}
           pendingToken={pendingToken}
           tasks={projectTasks}
@@ -868,6 +909,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           replyPreviewsById={replyPreviewsById}
           memberReceiptsById={receiptsById}
           messageMetaById={messageMetaById}
+          liveTurnSlot={liveTurnSlot}
           onReply={(msg) => {
             useTeamStore.getState().setReplyTo(msg.id)
             lockAudienceFromMessage(msg)
@@ -905,13 +947,14 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             isRunning={false}
             maxLength={TEAM_TEXT_MAX_CHARS}
             sendTestId="team-send-button"
+            privateAudience={composerAudience === 'private'}
             showAssetButton={false}
             agentSwitcher={null}
             textareaRef={textareaRef}
             contextSlot={composerContextSlot}
             toolbarSlot={composerToolbarSlot}
             footerSlot={composerFooterSlot}
-            placeholder="在群里发消息（默认由管家跟进，可 @ 指定成员）"
+            placeholder="发消息到项目聊天（Enter 发送，Shift+Enter 换行）"
           />
         </div>
       </div>

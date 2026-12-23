@@ -4,7 +4,7 @@ import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
 import { buildTranscriptDisplayRows, toGroupableMessage } from '@shared/chat/grouping'
-import { Loader2, ArrowDown } from 'lucide-react'
+import { Loader2, ArrowDown, Lock } from 'lucide-react'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { MessageRow } from './MessageRow'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
@@ -201,7 +201,10 @@ export function Transcript(props: TranscriptProps) {
                       data-testid={`message-meta-${m.id}`}
                     >
                       {meta.audienceLabel && (
-                        <span data-testid={`message-audience-${m.id}`}>{meta.audienceLabel}</span>
+                        <span className="inline-flex items-center gap-1" data-testid={`message-audience-${m.id}`}>
+                          {m.audience === 'private' && <Lock className="h-2.5 w-2.5" aria-hidden="true" />}
+                          {meta.audienceLabel}
+                        </span>
                       )}
                       {meta.queueLabel && (
                         <span data-testid={`message-queue-${m.id}`}>{meta.queueLabel}</span>

@@ -126,10 +126,7 @@ export function buildWorkflowReport(
     lines.push(`- 提前停止：${summary.stoppedEarlyReason}`)
   }
   if (summary.humanItems.length > 0) {
-    lines.push('- 等你处理：')
-    for (const item of summary.humanItems) {
-      lines.push(`  - ${item}`)
-    }
+    lines.push(`- 已在项目聊天生成 ${summary.humanItems.length} 张待处理卡片，请直接处理。`)
   }
   if (summary.waitingOnTasks.length > 0) {
     lines.push('- 等待前置条件：')

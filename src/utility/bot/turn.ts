@@ -13,6 +13,7 @@ import {
 } from '../../shared/orchestrator-audience'
 import { extractJsonValue, type StructuredCliResult } from '../runtime/cli-runner'
 import { summarizeBeforeRotate } from './summary'
+import type { BotTurnObservation } from './plan-diagnostics'
 import {
   attachRepairTrail,
   buildRepairPrompt,
@@ -392,14 +393,50 @@ async function runEnvelopeTurn<T>(
     throw new Error('Bot 回合缺少提示词：请传 prompt 或 buildPrompt')
   }
 
-  const doSend = (text: string, repair?: boolean): Promise<AgentSessionSendResult> =>
-    input.sessions.send(session.id, text, {
-      timeoutMs: input.timeoutMs,
-      outputSchema: input.jsonSchema,
-      phase: input.phase,
-      // 修复那一次才带（spec 5.3）：会话服务据此在状态记录里标 repair，界面显示「正在让 Agent 修正格式」
-      ...(repair ? { repair: true } : {})
-    })
+  const observation: BotTurnObservation = {
+    toolEvents: 0,
+    permissionEvents: 0,
+    textChars: 0,
+    thoughtChars: 0,
+    lastEventType: null,
+    lastToolTitle: null,
+    textTail: ''
+  }
+  const observeEvent = (event: unknown): void => {
+    if (!event || typeof event !== 'object') return
+    const value = event as { type?: unknown; text?: unknown; title?: unknown }
+    const type = typeof value.type === 'string' ? value.type : null
+    if (type) observation.lastEventType = type
+    if (type === 'tool') {
+      observation.toolEvents += 1
+      if (typeof value.title === 'string' && value.title.trim()) {
+        observation.lastToolTitle = value.title.trim().slice(0, 120)
+      }
+    } else if (type === 'permission') {
+      observation.permissionEvents += 1
+    } else if (type === 'text' && typeof value.text === 'string') {
+      observation.textChars += value.text.length
+      observation.textTail = `${observation.textTail}${value.text}`.slice(-500)
+    } else if (type === 'thought' && typeof value.text === 'string') {
+      observation.thoughtChars += value.text.length
+    }
+  }
+
+  const doSend = async (text: string, repair?: boolean): Promise<AgentSessionSendResult> => {
+    try {
+      return await input.sessions.send(session.id, text, {
+        timeoutMs: input.timeoutMs,
+        outputSchema: input.jsonSchema,
+        phase: input.phase,
+        // 修复那一次才带（spec 5.3）：会话服务据此在状态记录里标 repair，界面显示「正在让 Agent 修正格式」
+        ...(repair ? { repair: true } : {}),
+        onEvent: observeEvent
+      })
+    } catch (error) {
+      attachTurnObservation(error, observation)
+      throw error
+    }
+  }
 
   // spec 5.5：会话日志拿不到文件，交给可选的 logLine 钩子；没有就跳过
   const logTurn = (
@@ -461,6 +498,7 @@ async function runEnvelopeTurn<T>(
       logTurn(false, issuePaths, false, 'failed')
       if (error instanceof CheckFailedError) throw error.inner
       attachTurnDiagnostics(error, firstSend.text)
+      attachTurnObservation(error, observation)
       throw error
     }
     if (!(isFormatRepairableError(error) || error instanceof CheckFailedError)) {
@@ -523,6 +561,16 @@ async function runEnvelopeTurn<T>(
 
 /** FIX-04.1: 与 runStructuredCli 一致，JSON 提取 / Zod 校验失败时让原错误带上
  * 受限原始输出（≤12000 字符）与结构化 issues，供 Planner 保留坏提案并修复。 */
+function attachTurnObservation(error: unknown, observation: BotTurnObservation): void {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return
+  try {
+    const target = error as { turnObservation?: BotTurnObservation }
+    if (!target.turnObservation) target.turnObservation = { ...observation }
+  } catch {
+    // 不可扩展的错误对象保持原样向上抛
+  }
+}
+
 function attachTurnDiagnostics(error: unknown, rawOutput: string): void {
   if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
     const target = error as Record<string, unknown>

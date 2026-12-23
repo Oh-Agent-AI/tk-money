@@ -125,6 +125,8 @@ export interface ChatMessage {
   author: MessageAuthor
   createdAt: string
   replyToId: string | null
+  /** 宿主判定后的实际受众；旧投影未提供时由 team store 兜底。 */
+  audience?: import('../orchestrator-audience').MessageAudience
   quotedRef: QuotedMessageRefView | null
   mentionIds: string[]
   taskId: string | null

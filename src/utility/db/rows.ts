@@ -551,6 +551,8 @@ export function rowToAgentSession(row: SqlRow): AgentSession {
     purpose: (row.purpose == null ? 'interactive' : String(row.purpose)) as AgentSessionPurpose,
     ownerKind: (row.owner_kind == null ? 'legacy' : String(row.owner_kind)) as AgentSession['ownerKind'],
     ownerRef: row.owner_ref == null ? '' : String(row.owner_ref),
+    memberId: row.member_id == null ? null : String(row.member_id),
+    contextKey: row.context_key == null ? null : String(row.context_key),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     lastActiveAt: String(row.last_active_at)

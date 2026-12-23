@@ -982,6 +982,9 @@ export interface AgentSession {
   /** v55 起宿主维护的会话归属；旧调用方可不传，读取时由迁移与绑定写入补齐 */
   ownerKind?: AgentSessionOwnerKind
   ownerRef?: string
+  /** 成员工作上下文会话归属；普通 Bot/面板会话为 null */
+  memberId?: string | null
+  contextKey?: string | null
 }
 
 export type AgentSessionOwnerKind = 'manager' | 'member' | 'run' | 'legacy'
@@ -1088,6 +1091,8 @@ export interface AgentSessionSummary extends AgentSession {
   titleSource: AgentSessionTitleSource | null
   /** 用户在这个会话里发过的消息条数 */
   messageCount: number
+  /** 最后一条用户或 Agent 正文，列表副标题用；可能为空 */
+  lastMessagePreview?: string
   /** 常驻进程此刻在本应用里；为 false 时（例如重启之后）发消息会按原生会话 id 续接 */
   resident: boolean
 }
@@ -1647,6 +1652,7 @@ export type BotActionType =
   | 'open_task'
   | 'approve_retro'
   | 'reject_retro'
+  | 'regenerate_plan'
 
 export interface BotAction {
   id: string
@@ -1655,6 +1661,8 @@ export interface BotAction {
   type: BotActionType
   taskId: string | null
   approvalId: string | null
+  /** regenerate_plan 使用：保存原目标，重试时走显式规划入口而非猜测最近消息 */
+  prompt?: string
 }
 
 export interface BotMessage {

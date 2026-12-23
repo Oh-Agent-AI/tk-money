@@ -399,6 +399,8 @@ describe('Batch5 · U18 重启恢复、切换 Runtime/端点诚实 rebuilt、跨
     expect(first.session).not.toBeNull()
     const firstNative = first.session!.nativeSessionId!
     expect(firstNative).toBeTruthy()
+    expect(first.continuity.continuityMode).toBe('live')
+    expect(first.continuity.reason).toBe('initial_new_thread')
 
     await service1.closeAll()
 

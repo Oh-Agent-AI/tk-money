@@ -7,17 +7,19 @@ export function DirectSessionBanner({
   direct,
   state,
   onNewSession,
-  onReconcile
+  onReconcile,
+  onOpenMemberSession
 }: {
   direct: DirectMemberTarget
   state: DirectChatState
   onNewSession: () => void
   onReconcile: () => void
+  onOpenMemberSession?: () => void
 }) {
   return (
     <div className="px-4 py-2.5 bg-panel border-b border-border space-y-1.5 shrink-0">
       <div className="flex items-center gap-2 text-sm text-foreground">
-        <span className="font-medium truncate">与 {direct.displayName} 单独会话</span>
+        <span className="font-medium truncate">{direct.displayName} · 私聊</span>
         <span className="text-[11px] text-fg-muted truncate">
           {memberRoleLabel(direct.role)}
         </span>
@@ -35,9 +37,10 @@ export function DirectSessionBanner({
         </button>
       </div>
       {state.notice && (
-        <p role="status" data-testid="direct-continuity-notice" className="text-[11px] text-info-fg leading-relaxed">
-          {state.notice}
-        </p>
+        <details role="status" data-testid="direct-continuity-notice" className="text-[11px] text-info-fg leading-relaxed">
+          <summary className="cursor-pointer select-none">上下文已重建，查看说明</summary>
+          <p className="mt-1">{state.notice}</p>
+        </details>
       )}
       {state.error && (
         <div className="text-[11px] text-danger-fg leading-relaxed break-words" role="alert" data-testid="direct-blocked-notice">
@@ -45,6 +48,16 @@ export function DirectSessionBanner({
           {state.sendState === 'uncertain' && (
             <button type="button" onClick={onReconcile} className="ml-2 underline cursor-pointer">
               核对结果
+            </button>
+          )}
+          {onOpenMemberSession && state.error.startsWith('无法打开') && (
+            <button
+              type="button"
+              data-testid="direct-open-member-session"
+              onClick={onOpenMemberSession}
+              className="ml-2 underline cursor-pointer"
+            >
+              查看该成员会话
             </button>
           )}
         </div>

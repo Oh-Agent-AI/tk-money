@@ -58,6 +58,7 @@ export interface TeamMessageFact {
   authorMemberId: string | null
   authorKindSnapshot?: string | null
   authorNameSnapshot?: string | null
+  audience?: import('../../shared/orchestrator-audience').MessageAudience
   replyToId: string | null
   mentionIds: string[]
   taskId: string | null
@@ -182,6 +183,7 @@ export class ChatMessageProjector {
       author,
       createdAt: message.createdAt,
       replyToId: null,
+      audience: message.audience,
       quotedRef: quotedView,
       mentionIds: [],
       taskId: message.taskId,
@@ -246,6 +248,7 @@ export class ChatMessageProjector {
       author,
       createdAt: fact.createdAt,
       replyToId: fact.replyToId,
+      audience: fact.audience,
       quotedRef: quoteView,
       mentionIds: [...fact.mentionIds],
       taskId: fact.taskId,
@@ -409,7 +412,25 @@ export class ChatMessageProjector {
     }
 
     const projected: ChatMessage[] = []
+    let previousThought: { event: AgentSessionEvent; message: ChatMessage } | null = null
+    const turnKeyOf = (event: AgentSessionEvent): string | null => {
+      if (!isRecord(event.payload)) return null
+      if (typeof event.payload.attemptId === 'string' && event.payload.attemptId) {
+        return `attempt:${event.payload.attemptId}`
+      }
+      if (typeof event.payload.turnId === 'string' && event.payload.turnId) {
+        return `turn:${event.payload.turnId}`
+      }
+      return null
+    }
+    const explicitUnknown = (event: AgentSessionEvent): boolean =>
+      isRecord(event.payload) && event.payload.attribution === 'unknown'
     for (const event of events) {
+      if (event.type === 'thought' && explicitUnknown(event)) {
+        // 显式 unknown 的迟到思考只留库诊断，不挤进当前回合正文。
+        previousThought = null
+        continue
+      }
       if (event.type === 'permission-answer') {
         const payload = isRecord(event.payload) ? event.payload : {}
         if (payload.requestId !== undefined && payload.requestId !== null) {
@@ -421,7 +442,37 @@ export class ChatMessageProjector {
         }
       }
       const item = this.projectAgentSessionEvent(event, context)
-      if (item) projected.push(item)
+      if (!item) continue
+      const isThought = event.type === 'thought' && item.blocks.length === 1 && item.blocks[0]?.kind === 'thought'
+      if (!isThought) {
+        previousThought = null
+        projected.push(item)
+        continue
+      }
+      const previousKey = previousThought ? turnKeyOf(previousThought.event) : null
+      const currentKey = turnKeyOf(event)
+      const sameTurn =
+        previousKey === null || currentKey === null ? previousKey === currentKey : previousKey === currentKey
+      const previousBlock = previousThought?.message.blocks[0]
+      const currentBlock = item.blocks[0]
+      if (
+        previousThought &&
+        previousBlock?.kind === 'thought' &&
+        currentBlock?.kind === 'thought' &&
+        sameTurn &&
+        ('memberId' in previousThought.message.author ? previousThought.message.author.memberId : null) ===
+          ('memberId' in item.author ? item.author.memberId : null)
+      ) {
+        previousThought.message.blocks = [{
+          kind: 'thought',
+          text: `${previousBlock.text}\n${currentBlock.text}`.trim(),
+          collapsedByDefault: true
+        }]
+        previousThought.event = event
+        continue
+      }
+      projected.push(item)
+      previousThought = { event, message: item }
     }
     return projected
   }

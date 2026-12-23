@@ -65,11 +65,18 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       if (presentation === 'compact_status') {
         return <SystemNoticeLine text={block.text} />
       }
-      return block.format === 'plain' ? (
-        <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap break-words">{block.text}</p>
-      ) : (
-        <div className="text-sm text-foreground leading-relaxed">
-          <BotTextBody text={block.text} />
+      const planFailure = author.kind !== 'user' && block.text.startsWith('计划制定失败')
+      return (
+        <div className={`max-w-[88%] rounded-xl border px-3.5 py-2 text-sm leading-relaxed ${
+          planFailure
+            ? 'border-danger-fg/40 bg-danger-surface text-danger-fg'
+            : 'border-border bg-surface text-foreground'
+        }`} role={planFailure ? 'alert' : undefined}>
+          {block.format === 'plain' ? (
+            <p className="whitespace-pre-wrap break-words">{block.text}</p>
+          ) : (
+            <BotTextBody text={block.text} />
+          )}
         </div>
       )
     }

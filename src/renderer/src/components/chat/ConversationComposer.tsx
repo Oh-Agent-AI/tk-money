@@ -44,6 +44,7 @@ export interface ConversationComposerProps {
   maxLength?: number
   sendTestId?: string
   variant?: 'default' | 'compact'
+  privateAudience?: boolean
 }
 
 export function ConversationComposer({
@@ -65,7 +66,8 @@ export function ConversationComposer({
   onKeyDown,
   maxLength,
   sendTestId,
-  variant = 'default'
+  variant = 'default',
+  privateAudience = false
 }: ConversationComposerProps) {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const setMainView = useUiShellStore((s) => s.setMainView)
@@ -119,7 +121,7 @@ export function ConversationComposer({
         </div>
       )}
       <div
-        className={`rounded-2xl bg-input border border-border focus-within:border-border-hover composer-shadow transition-colors w-full mx-auto ${
+        className={`rounded-2xl bg-input border transition-colors w-full mx-auto composer-shadow ${privateAudience ? 'border-info-fg/45 ring-1 ring-info-fg/20' : 'border-border'} focus-within:border-border-hover ${
           compact ? 'px-2.5 pt-2 pb-1.5 max-w-none' : 'px-3.5 pt-2.5 pb-2 max-w-[780px]'
         }`}
       >

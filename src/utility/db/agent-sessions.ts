@@ -120,7 +120,10 @@ export function listAgentSessionSummaries(
         (SELECT e.payload_json FROM agent_session_events e
           WHERE e.session_id = s.id AND e.type = 'user' ORDER BY e.seq ASC LIMIT 1) AS first_user_payload,
         (SELECT COUNT(*) FROM agent_session_events e
-          WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count
+          WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count,
+        (SELECT e.payload_json FROM agent_session_events e
+          WHERE e.session_id = s.id AND e.type IN ('user', 'text')
+          ORDER BY e.seq DESC LIMIT 1) AS last_message_payload
        FROM agent_sessions s
        WHERE s.project_id = ? AND s.surface = ?
          AND s.purpose = 'interactive'
@@ -132,11 +135,15 @@ export function listAgentSessionSummaries(
   return rows.map((row) => {
     const session = rowToAgentSession(row)
     const storedTitle = session.title?.trim() ?? ''
+    const lastPayload = row.last_message_payload
     return {
       ...session,
       title: storedTitle || deriveAgentSessionTitle(firstUserMessageText(row.first_user_payload)),
       titleSource: storedTitle ? session.titleSource : null,
-      messageCount: Number(row.user_message_count ?? 0)
+      messageCount: Number(row.user_message_count ?? 0),
+      lastMessagePreview: lastPayload == null
+        ? ''
+        : (firstUserMessageText(lastPayload) ?? '').slice(0, 160)
     }
   })
 }
