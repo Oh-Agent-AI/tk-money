@@ -160,6 +160,7 @@ import {
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
+  createWorkOrderAction,
   resolveWorkOrderBlockerAction,
   transitionWorkOrderAction
 } from './db/work-order-actions'
@@ -1809,6 +1810,9 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.WORKBENCH_SUMMARY:
         return store.getWorkbenchSummary(resolveProjectIdParam(params))
 
+      case IPC_CHANNELS.WORK_ORDERS_CREATE:
+        return createWorkOrderAction(store, params)
+
       case IPC_CHANNELS.WORK_ORDERS_LIST: {
         const rec = asRecord(params)
         return listWorkOrderOverviews(store, requireWorkOrderViewId(rec.projectId, 'projectId'))
@@ -2063,6 +2067,21 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.OKR_RECORD_METRIC:
         return okr.recordMetric(unwrapSingle<RecordMetricInput>(params))
+
+      case IPC_CHANNELS.OKR_IMPORT_METRICS_CSV: {
+        const rec = asRecord(params)
+        const result = okr.importMetricsCsv({
+          projectId: String(rec.projectId ?? ''),
+          csvText: String(rec.csvText ?? ''),
+          fileName: typeof rec.fileName === 'string' ? rec.fileName : undefined,
+          timezone: typeof rec.timezone === 'string' ? rec.timezone : undefined
+        })
+        const overview = okr.getOverview(String(rec.projectId ?? ''))
+        if (overview.objective?.status === 'active' && result.imported > 0) {
+          okr.evaluate(overview.objective.id)
+        }
+        return result
+      }
 
       case IPC_CHANNELS.OKR_EVALUATE: {
         const kind = asRecord(params)?.kind

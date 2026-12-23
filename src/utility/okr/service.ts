@@ -6,6 +6,7 @@ import type {
   Objective,
   OkrDraft,
   OkrOverview,
+  MetricSource,
   RecordMetricInput,
   Retrospective,
   UpdateKeyResultInput
@@ -27,6 +28,8 @@ import { buildRetrospective } from './retro'
 import { approveRetroById, buildRetroSummary, rejectRetroById } from './review'
 import { scoreKeyResult, scoreKeyResults } from './scoring'
 import type { OkrDueCheckResult, OkrPostMessage, OkrRuntimeOptions } from './types'
+import { parseMetricCsv } from './metric-csv'
+import type { MetricCsvImportRequest, MetricCsvImportResult } from '../../shared/metric-csv'
 
 // ==================== OKR 运行时：目标、评分、周报、复盘 ====================
 
@@ -122,7 +125,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
     return createObjectiveFromDraft(store, projectId, draft, source, now())
   }
 
-  function recordMetric(input: RecordMetricInput): MetricSnapshot {
+  function recordMetric(input: RecordMetricInput, source: Exclude<MetricSource, 'legacy_unknown'> = 'manual'): MetricSnapshot {
     const account = store.getAccountTrack(input.accountTrackId)
     if (!account) {
       throw new Error(`账号轨道不存在: ${input.accountTrackId}`)
@@ -156,7 +159,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       ...input,
       platformVideoId,
       completionRate,
-      source: 'manual',
+      source,
       capturedAt: input.capturedAt ?? now().toISOString()
     })
     if (getManagerSettings(store, input.projectId).enabled) {
@@ -184,6 +187,27 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       }
     }
     return snapshot
+  }
+
+  function importMetricsCsv(request: MetricCsvImportRequest): MetricCsvImportResult {
+    const parsed = parseMetricCsv(store, request.projectId, request.csvText, {
+      timezone: request.timezone,
+      fileName: request.fileName
+    })
+    const snapshotIds: string[] = []
+    const failed = [...parsed.failed]
+    for (const row of parsed.rows) {
+      try {
+        const snapshot = recordMetric(row.input, 'csv')
+        snapshotIds.push(snapshot.id)
+      } catch (error) {
+        failed.push({
+          row: row.row,
+          message: error instanceof Error ? error.message : String(error)
+        })
+      }
+    }
+    return { imported: snapshotIds.length, failed, snapshotIds }
   }
 
   function evaluate(objectiveId: string, kind: KrEvaluationKind = 'manual'): KrEvaluation[] {
@@ -314,6 +338,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
     getOverview,
     setObjective,
     recordMetric,
+    importMetricsCsv,
     evaluate,
     updateKeyResult,
     closeCycle,

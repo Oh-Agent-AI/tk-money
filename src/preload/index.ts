@@ -54,9 +54,11 @@ import type {
 import type {
   WorkOrderCloseRequest,
   WorkOrderConfirmRequest,
+  WorkOrderCreateRequest,
   WorkOrderResolveBlockerRequest,
   WorkOrderTransitionRequest
 } from '@shared/work-order-action-contracts'
+import type { MetricCsvImportRequest } from '@shared/metric-csv'
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
@@ -344,6 +346,8 @@ const api: AdeRendererApi = {
   },
 
   workOrders: {
+    create: (input: WorkOrderCreateRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_CREATE, input),
     list: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.WORK_ORDERS_LIST, { projectId }),
     detail: (projectId: string, orderId: string) =>
@@ -515,6 +519,8 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.OKR_SET_OBJECTIVE, { projectId, draft }),
     recordMetric: (input: RecordMetricInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.OKR_RECORD_METRIC, input),
+    importMetricsCsv: (input: MetricCsvImportRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.OKR_IMPORT_METRICS_CSV, input),
     evaluate: (objectiveId: string) => ipcRenderer.invoke(IPC_CHANNELS.OKR_EVALUATE, { objectiveId }),
     updateKeyResult: (input: UpdateKeyResultInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.OKR_UPDATE_KR, input),

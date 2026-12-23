@@ -167,11 +167,14 @@ import type {
   WorkOrderCloseResult,
   WorkOrderConfirmRequest,
   WorkOrderConfirmResult,
+  WorkOrderCreateRequest,
+  WorkOrderCreateResult,
   WorkOrderResolveBlockerRequest,
   WorkOrderResolveBlockerResult,
   WorkOrderTransitionRequest,
   WorkOrderTransitionResult
 } from './work-order-action-contracts'
+import type { MetricCsvImportRequest, MetricCsvImportResult } from './metric-csv'
 import type { WorkflowTaskActionInput, WorkflowTaskStatusView } from './workflow-view-contracts'
 
 export interface BlockedManagerEvent {
@@ -312,6 +315,7 @@ export const IPC_CHANNELS = {
   PUBLISH_REQUEST_APPROVAL: 'ade:publish:requestApproval',
   PUBLISH_REGISTER: 'ade:publish:register',
   WORKBENCH_SUMMARY: 'ade:workbench:summary',
+  WORK_ORDERS_CREATE: 'ade:workOrders:create',
   WORK_ORDERS_LIST: 'ade:workOrders:list',
   WORK_ORDERS_DETAIL: 'ade:workOrders:detail',
   WORK_ORDERS_ACCEPTANCE: 'ade:workOrders:acceptance',
@@ -365,6 +369,7 @@ export const IPC_CHANNELS = {
   OKR_OVERVIEW: 'ade:okr:overview',
   OKR_SET_OBJECTIVE: 'ade:okr:setObjective',
   OKR_RECORD_METRIC: 'ade:okr:recordMetric',
+  OKR_IMPORT_METRICS_CSV: 'ade:okr:importMetricsCsv',
   OKR_EVALUATE: 'ade:okr:evaluate',
   OKR_UPDATE_KR: 'ade:okr:updateKeyResult',
   OKR_CLOSE_CYCLE: 'ade:okr:closeCycle',
@@ -694,6 +699,8 @@ export interface AdeRendererApi {
   }
   /** R4 M6-A 工单总览 / 详情（只读）；只按 projectId / orderId 归属读取，不跨项目。 */
   workOrders: {
+    /** CEO 创建工单提案并提交确认。不会直接把工单标为 active。 */
+    create(input: WorkOrderCreateRequest): Promise<WorkOrderCreateResult>
     /** 项目内工单总览（生命周期、评估结果、覆盖缺口、待决策/风险线索）。 */
     list(projectId: string): Promise<WorkOrderOverviewItem[]>
     /** 同一张工单的详情：原始承诺、版本、逐条件状态、证据来源、任务链接、覆盖与验收状态。 */
@@ -814,6 +821,8 @@ export interface AdeRendererApi {
     /** 用一份草案直接开启新周期（CEO 自己写 OKR，或采用复盘里的下一周期草案） */
     setObjective(projectId: string, draft: OkrDraft): Promise<Objective>
     recordMetric(input: RecordMetricInput): Promise<MetricSnapshot>
+    /** 从 CSV 导入平台指标。空单元格保持未知，来源由宿主记为 csv。 */
+    importMetricsCsv(input: MetricCsvImportRequest): Promise<MetricCsvImportResult>
     /** 立即按当前数据重新评分，返回本次每条 KR 的评分 */
     evaluate(objectiveId: string): Promise<KrEvaluation[]>
     updateKeyResult(input: UpdateKeyResultInput): Promise<KeyResult>

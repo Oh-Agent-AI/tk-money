@@ -10,7 +10,8 @@ import type {
   WorkOrderAcceptanceChecks,
   WorkOrderAcceptanceReceipt,
   WorkOrderAcceptanceVerdict,
-  WorkOrderConfirmationReceipt
+  WorkOrderConfirmationReceipt,
+  WorkOrderProposalContent
 } from './work-order-contracts'
 import type { WorkOrderDetailView } from './work-order-view-contracts'
 import type {
@@ -36,6 +37,19 @@ export const WORK_ORDER_REASON_REQUIRED_TRANSITION_ACTIONS: readonly WorkOrderCe
   'reopen',
   'return_for_rework'
 ]
+
+/** CEO 在工单页创建提案并提交确认。创建后仍须走既有确认动作，不会直接变成 active。 */
+export interface WorkOrderCreateRequest {
+  projectId: string
+  content: WorkOrderProposalContent
+  actor?: string
+}
+
+export interface WorkOrderCreateResult {
+  order: WorkOrder
+  proposalId: string
+  detail: WorkOrderDetailView
+}
 
 /** 确认待确认提案（初始确认或 active 上的基线改版确认）。requestId 是幂等键。 */
 export interface WorkOrderConfirmRequest {

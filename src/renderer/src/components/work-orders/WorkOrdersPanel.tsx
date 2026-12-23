@@ -3,6 +3,7 @@ import { AlertCircle, ClipboardList, Loader2, RefreshCw } from 'lucide-react'
 import type { WorkOrderDetailView, WorkOrderOverviewItem } from '@shared/work-order-view-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { WorkOrderDetail } from './WorkOrderDetail'
+import { WorkOrderCreateForm } from './WorkOrderCreateForm'
 import {
   WORK_ORDER_LOAD_ERROR_TITLE,
   WORK_ORDER_OUTCOME_LABEL,
@@ -161,6 +162,7 @@ export function WorkOrdersPanel() {
   const [listReload, setListReload] = useState(0)
 
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [awaitingCreatedOrderId, setAwaitingCreatedOrderId] = useState<string | null>(null)
   const [detail, setDetail] = useState<WorkOrderDetailView | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState<string | null>(null)
@@ -180,6 +182,7 @@ export function WorkOrdersPanel() {
     setListError(null)
     setListLoading(false)
     setSelectedOrderId(null)
+    setAwaitingCreatedOrderId(null)
     setDetail(null)
     setDetailError(null)
     setDetailLoading(false)
@@ -209,14 +212,23 @@ export function WorkOrdersPanel() {
   }, [projectId, listReload])
 
   // 列表刷新后如果选中的工单已不在列表里，取消选中（避免展示过期的详情）。
+  // 刚创建的工单在列表刷新完成前不在旧快照里，这时不能清选中。
   useEffect(() => {
+    if (listLoading) return
     if (!listLoadedProject || listLoadedProject !== projectId) return
-    if (selectedOrderId && !items.some((item) => item.orderId === selectedOrderId)) {
+    if (awaitingCreatedOrderId && items.some((item) => item.orderId === awaitingCreatedOrderId)) {
+      setAwaitingCreatedOrderId(null)
+    }
+    if (
+      selectedOrderId &&
+      selectedOrderId !== awaitingCreatedOrderId &&
+      !items.some((item) => item.orderId === selectedOrderId)
+    ) {
       setSelectedOrderId(null)
       setDetail(null)
       setDetailError(null)
     }
-  }, [items, listLoadedProject, projectId, selectedOrderId])
+  }, [awaitingCreatedOrderId, items, listLoadedProject, listLoading, projectId, selectedOrderId])
 
   useEffect(() => {
     if (!projectId || !selectedOrderId) {
@@ -282,6 +294,18 @@ export function WorkOrdersPanel() {
                 项目：{projectName ?? projectId} · 总览
               </p>
             </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+            <WorkOrderCreateForm
+              projectId={projectId}
+              onCreated={(result) => {
+                setSelectedOrderId(result.order.id)
+                setAwaitingCreatedOrderId(result.order.id)
+                setDetail(result.detail)
+                setDetailError(null)
+                setListReload((value) => value + 1)
+                setDetailReload((value) => value + 1)
+              }}
+            />
             <button
               type="button"
               data-testid="work-order-list-refresh"
@@ -292,6 +316,7 @@ export function WorkOrdersPanel() {
               <RefreshCw className={`h-3.5 w-3.5 ${listLoading ? 'animate-spin' : ''}`} />
               {listLoading ? '刷新中…' : '刷新'}
             </button>
+            </div>
           </div>
           <p className="text-[10px] leading-relaxed text-fg-subtle">
             缺证据显示为未知 / 缺证据，不会当成 0 或已达成；任务完成率不代替结果。
@@ -329,15 +354,8 @@ export function WorkOrdersPanel() {
               <ClipboardList className="mx-auto h-6 w-6 text-fg-muted" />
               <p className="text-xs text-fg-muted">这个项目还没有工单。</p>
               <p className="text-[11px] leading-relaxed text-fg-subtle">
-                工单必须来自已确认的需求与承诺；总览不会在这里自动创建。可在对话中提出需求并确认后，再回这里查看。
+                可以在这里新建工单。创建后进入待确认，确认基线后才会开始执行。
               </p>
-              <button
-                type="button"
-                onClick={() => useAdeStore.getState().setCenterView('chat')}
-                className="cursor-pointer rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-hover"
-              >
-                去对话提出需求
-              </button>
             </div>
           )}
 

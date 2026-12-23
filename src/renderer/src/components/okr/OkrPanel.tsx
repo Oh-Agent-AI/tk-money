@@ -9,6 +9,7 @@ import { CycleActions, CycleHeader } from './OkrCycleHeader'
 import { KeyResultList } from './KeyResultList'
 import { ProjectCostPanel } from './ProjectCostPanel'
 import { OkrMetricForm } from './OkrMetricForm'
+import { OkrMetricCsvImport } from './OkrMetricCsvImport'
 import { RetroList } from './RetroList'
 
 const FLASH_AUTO_DISMISS_MS = 4000
@@ -84,6 +85,7 @@ export function OkrPanel() {
             去对话下目标
           </button>
         </div>
+        <OkrMetricCsvImport projectId={selectedProjectId} onFeedback={() => undefined} />
         {costPanel}
       </div>
     )
@@ -132,6 +134,8 @@ export function OkrPanel() {
             onFeedback={setFlash}
           />
         )}
+
+        <OkrMetricCsvImport projectId={selectedProjectId} onFeedback={setFlash} />
 
         {costPanel}
 
