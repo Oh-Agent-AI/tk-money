@@ -1,0 +1,373 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BotMessage, PlanPreview, Project } from '@shared/contracts'
+import type { ChatMessage } from '@shared/chat/contracts'
+import type { TeamMemberView } from '@shared/team-contracts'
+import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useTeamStore } from '@renderer/store/useTeamStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import {
+  ProjectTeamChatPanel,
+  openTeamTaskOnBoard
+} from './ProjectTeamChatPanel'
+import { ProjectBoardView } from './ProjectBoardView'
+import { Transcript } from '../chat/Transcript'
+import { filterProjectGroupMessages } from '@shared/chat/group-filter'
+import { MessageRow } from '../chat/MessageRow'
+
+function member(overrides: Partial<TeamMemberView> = {}): TeamMemberView {
+  return {
+    id: 'm-user',
+    projectId: 'p1',
+    kind: 'user',
+    displayName: '我',
+    role: 'CEO',
+    runtimeBindingRef: null,
+    status: 'active',
+    createdAt: '2026-12-22T00:00:00.000Z',
+    ...overrides
+  }
+}
+
+function planBotMessage(): BotMessage {
+  const plan: PlanPreview = {
+    previewToken: 'tok-team-1',
+    projectId: 'p1',
+    prompt: '制定本季度跨境电商扩张计划',
+    scope: {},
+    summary: '先上架 3 个核心 SKU 并测试素材',
+    totalEstimatedCostUsd: 12.5,
+    accountStageSnapshot: {},
+    warnings: [],
+    createdAt: '2026-12-22T00:00:00.000Z',
+    okrDraft: null,
+    items: [
+      {
+        key: 'k1',
+        title: '首批素材制作',
+        deliverable: '3 条短视频',
+        description: '按选定方向制作素材',
+        taskType: 'general',
+        agentRole: 'creative',
+        accountTrackId: null,
+        accountName: null,
+        accountStage: null,
+        skuId: null,
+        skuCode: null,
+        skills: [],
+        estimatedCostUsd: 12.5,
+        requiresHumanConfirm: false,
+        humanConfirmNote: null,
+        dependsOnKey: null,
+        executorSupported: true
+      }
+    ]
+  }
+  return {
+    id: 'bot-msg-1',
+    projectId: 'p1',
+    role: 'bot',
+    kind: 'plan',
+    text: '我给出一份计划草案',
+    plan,
+    preFlight: [],
+    actions: [{ id: 'act-confirm', type: 'confirm_plan', label: '确认并开始执行', style: 'primary' } as never],
+    taskId: null,
+    runId: null,
+    createdAt: '2026-12-22T00:00:00.000Z',
+    actedAt: null,
+    retrospectiveId: null,
+    generatedBy: 'Codex'
+  }
+}
+
+function chatMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id: 'chat-1',
+    projectId: 'p1',
+    conversationId: 'group:p1',
+    seq: 1,
+    orderKey: '2026-12-22T00:00:00.000Z|seq:000000000001',
+    revision: 1,
+    author: { kind: 'manager', memberId: 'm-mgr', displayName: '经营管家', canInspectProfile: true },
+    createdAt: '2026-12-22T00:00:00.000Z',
+    replyToId: null,
+    quotedRef: null,
+    mentionIds: [],
+    taskId: null,
+    runId: null,
+    blocks: [{ kind: 'text', text: '群里的普通发言', format: 'markdown' }],
+    source: { kind: 'team_message', id: 'tm-1' },
+    ...overrides
+  }
+}
+
+describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
+  beforeEach(() => {
+    const adeSeed = {
+      selectedProjectId: 'p1',
+      selectedTaskId: null,
+      projects: [
+        {
+          id: 'p1',
+          name: '北美饰品项目',
+          budgetDailyUsd: 80,
+          budgetMonthlyUsd: 2000,
+          productionBudgetConfirmed: true
+        } as Project
+      ],
+      runtimeBindings: [],
+      tasks: [],
+      taskRunsByTaskId: {}
+    }
+    useTeamStore.getState().reset()
+    Object.assign(useTeamStore.getInitialState(), { projectId: null, members: [], messages: [], botMessagesById: {} })
+    useUiShellStore.getState().resetForTests()
+    Object.assign(useAdeStore.getInitialState(), adeSeed)
+    useAdeStore.setState(adeSeed)
+    vi.stubGlobal('window', {
+      ade: {
+        coordinator: { previewState: vi.fn(async () => null) },
+        conversation: { read: vi.fn(async () => ({ items: [], linkedBotMessages: {}, linkedHandoffs: {}, hasMore: false })) },
+        team: { members: vi.fn(async () => []), list: vi.fn(async () => ({ items: [], hasMore: false })), changes: vi.fn(async () => []) },
+        bot: { listMessages: vi.fn(async () => []), status: vi.fn() }
+      }
+    })
+  })
+
+  afterEach(() => {
+    useTeamStore.getState().reset()
+    useUiShellStore.getState().resetForTests()
+    useAdeStore.setState({ selectedProjectId: null, selectedTaskId: null, projects: [], runtimeBindings: [], tasks: [] })
+    vi.unstubAllGlobals()
+  })
+
+  it('计划块从 linkedBotMessages 复用 PlanMessageCard，外层不再套通用群卡片或重复身份头', () => {
+    const botMsg = planBotMessage()
+    const msg = chatMessage({
+      id: 'tm-plan',
+      source: { kind: 'team_message', id: 'tm-plan' },
+      blocks: [{ kind: 'plan', sourceMessageId: botMsg.id }]
+    })
+    const html = renderToStaticMarkup(
+      createElement(MessageRow, {
+        message: msg,
+        linkedBotMessages: { [botMsg.id]: botMsg }
+      })
+    )
+    expect(html).toContain('id="plan-card-tok-team-1"')
+    expect(html).toContain('执行计划')
+    expect(html).toContain('制定本季度跨境电商扩张计划')
+    expect(html).not.toContain('data-testid="message-author-row"')
+    expect(html).not.toContain('rounded-xl border px-3.5 py-2.5')
+  })
+
+  it('缺少关联原卡时降级为不可操作的紧凑状态行', () => {
+    const msg = chatMessage({
+      blocks: [{ kind: 'approval', sourceMessageId: 'missing-bot' }]
+    })
+    const html = renderToStaticMarkup(createElement(MessageRow, { message: msg }))
+    expect(html).toContain('审批卡片原记录不存在或当前不可见')
+    expect(html).not.toContain('data-testid="bot-card-actions"')
+  })
+
+  it('Transcript 统一渲染用户气泡、普通正文与系统状态行，用户气泡全列表唯一实现', () => {
+    const items: ChatMessage[] = [
+      chatMessage({
+        id: 'u1-msg',
+        author: { kind: 'user', memberId: 'u1', displayName: '林老板', canInspectProfile: false },
+        blocks: [{ kind: 'text', text: '用户发言', format: 'plain' }]
+      }),
+      chatMessage({
+        id: 'a1-msg',
+        author: { kind: 'agent', memberId: 'a1', displayName: '投放阿杰', canInspectProfile: true },
+        blocks: [{ kind: 'text', text: '今日消耗已复盘', format: 'markdown' }]
+      }),
+      chatMessage({
+        id: 's1-msg',
+        author: { kind: 'system', displayName: '系统' },
+        blocks: [{ kind: 'status', text: '系统状态已更新' }]
+      })
+    ]
+    const html = renderToStaticMarkup(
+      createElement(Transcript, { projectId: 'p1', messages: items })
+    )
+    expect(html).toContain('林老板')
+    expect(html).toContain('用户')
+    expect(html).toContain('投放阿杰')
+    expect(html).toContain('今日消耗已复盘')
+    expect(html).toContain('系统状态已更新')
+    expect(html.split('bg-user-bubble').length - 1).toBe(1)
+  })
+
+  it('群 transcript 首条为 team_welcome 时“全部”筛选渲染欢迎而非“还没有群消息”空态', () => {
+    const welcome = chatMessage({
+      id: 'twelcome_p1',
+      seq: 0,
+      orderKey: '2026-12-22T00:00:00.000Z|seq:000000000000|twelcome_p1',
+      author: { kind: 'manager', memberId: 'm-mgr', displayName: '经营管家', canInspectProfile: true },
+      blocks: [{ kind: 'status', text: '欢迎来到「北美饰品项目」项目工作群。在这里直接告诉我目标、预算或范围。' }]
+    })
+    const visible = filterProjectGroupMessages([welcome], 'all')
+    expect(visible).toHaveLength(1)
+    const html = renderToStaticMarkup(
+      createElement(Transcript, {
+        projectId: 'p1',
+        messages: visible,
+        emptyState: createElement('p', null, '还没有群消息。可直接在下方输入目标或问题，默认发给管家。')
+      })
+    )
+    expect(html).toContain('欢迎来到「北美饰品项目」')
+    expect(html).not.toContain('还没有群消息')
+
+    const emptyHtml = renderToStaticMarkup(
+      createElement(Transcript, {
+        projectId: 'p1',
+        messages: [],
+        emptyState: createElement('p', null, '还没有群消息')
+      })
+    )
+    expect(emptyHtml).toContain('还没有群消息')
+  })
+
+  it('回复原文不可见时不输出原文 ID 或标题，也不把普通回复误标为通知', () => {
+    const row = chatMessage({
+      id: 'tm-reply',
+      replyToId: 'secret-parent-id-999',
+      blocks: [{ kind: 'text', text: '回复内容本身', format: 'markdown' }]
+    })
+    const html = renderToStaticMarkup(createElement(MessageRow, { message: row }))
+    expect(html).toContain('原文不在当前可见范围')
+    expect(html).not.toContain('secret-parent-id-999')
+    expect(html).not.toContain('>通知<')
+  })
+
+  it('群消息支持转到私聊操作与任务定位入口', () => {
+    const row = chatMessage({ taskId: 'task-9' })
+    const html = renderToStaticMarkup(
+      createElement(MessageRow, {
+        message: row,
+        onDiscussInDirect: () => undefined,
+        onOpenTask: () => undefined,
+        onReply: () => undefined
+      })
+    )
+    expect(html).toContain('转到私聊继续讨论')
+    expect(html).toContain('定位任务')
+    expect(html).toContain('回复')
+  })
+
+  it('默认展示待配置 Runtime 提示与顶部入口，唯一聊天 textarea 在共享 Composer 内', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member(), member({ id: 'm-mgr', kind: 'manager', displayName: '项目管家' })]
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('北美饰品项目')
+    expect(html).toContain('工作群')
+    expect(html).not.toContain('team-runs-entry')
+    expect(html).not.toContain('team-board-entry')
+    expect(html).not.toContain('team-legacy-chat-entry')
+    expect(html).not.toContain('默认收件人：')
+    expect(html).toContain('team-message-filters')
+    expect(html).toContain('讨论')
+    expect(html).toContain('正式卡片')
+    expect(html).toContain('任务动态')
+    expect(html).toContain('team-runtime-unconfigured')
+    expect(html).toContain('team-default-target')
+    expect(html.split('<textarea').length - 1).toBe(1)
+    expect(html).not.toContain('bg-user-bubble')
+    expect(html).not.toContain('project-board-tab-board')
+  })
+
+  it('支持返回看板并定位同 taskId，同时保留旧看板/管家对话深链接', () => {
+    openTeamTaskOnBoard('task-77')
+    expect(useUiShellStore.getState().mainView).toBe('project-board')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
+    expect(useAdeStore.getState().selectedTaskId).toBe('task-77')
+
+    useUiShellStore.getState().openProjectBoard('okr')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('okr')
+    useUiShellStore.getState().setMainView('chat')
+    expect(useUiShellStore.getState().mainView).toBe('chat')
+  })
+
+  it('项目看板保留任务页签，群聊单独渲染', () => {
+    Object.assign(useUiShellStore.getInitialState(), {
+      mainView: 'project-board',
+      projectBoardTab: 'board'
+    })
+    useUiShellStore.setState({ mainView: 'project-board', projectBoardTab: 'board' })
+    const html = renderToStaticMarkup(createElement(ProjectBoardView))
+    expect(html).not.toContain('data-testid="project-board-tab-team"')
+    expect(html).toContain('data-testid="project-board-tab-board"')
+    expect(html).not.toContain('data-testid="project-team-chat"')
+    const chat = renderToStaticMarkup(createElement(ProjectTeamChatPanel))
+    expect(chat).toContain('data-testid="project-team-chat"')
+    expect(chat).not.toContain('data-testid="project-board-tab-board"')
+  })
+
+  it('#2 / #9：选中 @成员后显示请求回复开关，仅任务内回执展示打开任务卡入口', () => {
+    const agent = member({ id: 'm-agent-1', kind: 'agent', displayName: '研究员小李', role: '调研' })
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member(), agent],
+      selectedMentionIds: [agent.id],
+      requestReply: true,
+      lastReceipt: {
+        messageId: 'tm-task-only',
+        seq: 12,
+        status: 'stored' as const,
+        displaySurface: 'task' as const,
+        deliveryIds: []
+      },
+      lastSentTaskId: 'task-secret-9'
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('data-testid="team-request-reply-toggle"')
+    expect(html).toContain('请求回复')
+    expect(html).toContain('data-testid="team-receipt-open-task"')
+    expect(html).toContain('打开该任务卡')
+  })
+
+  it('成员已完成回复后不再显示过时的排队静态回执', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      lastReceipt: {
+        messageId: 'tm-done',
+        seq: 13,
+        status: 'queued' as const,
+        deliveryIds: [],
+        memberReceipts: [{
+          memberId: 'm-agent-1',
+          kind: 'agent' as const,
+          displayName: '研究员小李',
+          route: 'team_delivery' as const,
+          status: 'completed' as const,
+          deliveryId: 'del-1',
+          reasonCode: null,
+          reason: null,
+          replyMessageId: 'tmsg-2'
+        }]
+      },
+      lastSentTaskId: null
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('已保存到群消息，目标成员均已回复')
+    expect(html).not.toContain('已排队等待宿主处理')
+  })
+})

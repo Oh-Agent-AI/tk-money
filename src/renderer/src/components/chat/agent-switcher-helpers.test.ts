@@ -253,7 +253,7 @@ describe('runtimeTurnModeBadge', () => {
 
 describe('formatSwitcherLabel', () => {
   it('reports 未选择 Agent without a binding', () => {
-    expect(formatSwitcherLabel({ binding: null, runtimeInfo: null })).toBe('总控：未选择 Agent')
+    expect(formatSwitcherLabel({ binding: null, runtimeInfo: null })).toBe('管家引擎：未配置')
   })
 
   it('reports 未选择 Agent for local_builtin and cli_mmx regardless of model override', () => {
@@ -262,13 +262,13 @@ describe('formatSwitcherLabel', () => {
         binding: { runtimeId: 'local_builtin', modelOverride: 'weird' },
         runtimeInfo: null
       })
-    ).toBe('总控：未选择 Agent')
+    ).toBe('管家引擎：未配置')
     expect(
       formatSwitcherLabel({
         binding: { runtimeId: 'cli_mmx', modelOverride: 'speech-1' },
         runtimeInfo: null
       })
-    ).toBe('总控：未选择 Agent')
+    ).toBe('管家引擎：未配置')
   })
 
   it('appends the model when one is set and 默认模型 otherwise', () => {
@@ -277,19 +277,19 @@ describe('formatSwitcherLabel', () => {
         binding: { runtimeId: 'cli_codex', modelOverride: 'gpt-5.5' },
         runtimeInfo: makeRuntimeInfo({ id: 'cli_codex' })
       })
-    ).toBe('总控：Codex · gpt-5.5')
+    ).toBe('管家引擎：Codex · gpt-5.5')
     expect(
       formatSwitcherLabel({
         binding: { runtimeId: 'cli_codex', modelOverride: null },
         runtimeInfo: makeRuntimeInfo({ id: 'cli_codex' })
       })
-    ).toBe('总控：Codex · 默认模型')
+    ).toBe('管家引擎：Codex · 默认模型')
     expect(
       formatSwitcherLabel({
         binding: { runtimeId: 'cli_codex', modelOverride: '   ' },
         runtimeInfo: makeRuntimeInfo({ id: 'cli_codex' })
       })
-    ).toBe('总控：Codex · 默认模型')
+    ).toBe('管家引擎：Codex · 默认模型')
   })
 
   it('marks the label when the bound runtime is not installed locally', () => {
@@ -298,7 +298,7 @@ describe('formatSwitcherLabel', () => {
         binding: { runtimeId: 'cli_gemini', modelOverride: 'gemini-2.5-pro' },
         runtimeInfo: makeRuntimeInfo({ id: 'cli_gemini', available: false })
       })
-    ).toBe('总控：Gemini · gemini-2.5-pro（未安装）')
+    ).toBe('管家引擎：Gemini · gemini-2.5-pro（未安装）')
   })
 
   it('does not mark 未安装 when the runtime info is missing or for another runtime', () => {
@@ -307,13 +307,13 @@ describe('formatSwitcherLabel', () => {
         binding: { runtimeId: 'cli_agy', modelOverride: null },
         runtimeInfo: null
       })
-    ).toBe('总控：Antigravity · 默认模型')
+    ).toBe('管家引擎：Antigravity · 默认模型')
     expect(
       formatSwitcherLabel({
         binding: { runtimeId: 'cli_codex', modelOverride: null },
         runtimeInfo: makeRuntimeInfo({ id: 'cli_codex', available: true })
       })
-    ).toBe('总控：Codex · 默认模型')
+    ).toBe('管家引擎：Codex · 默认模型')
   })
 })
 

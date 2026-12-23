@@ -1,6 +1,8 @@
+import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, type Stats } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type {
   AgentCostStatus,
@@ -345,6 +347,32 @@ function pathInsideRoot(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
+function lstatIfPresent(filePath: string): Stats | null {
+  try {
+    return lstatSync(filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function matchesPrewrittenContent(
+  content: string,
+  expected: { body: string; text: string; json: unknown; csv: string | null }
+): boolean {
+  if (!content.trim()) return false
+  if (content === expected.text) return true
+  if (expected.csv !== null) return false
+  if (expected.json !== null) {
+    try {
+      return isDeepStrictEqual(JSON.parse(content), expected.json)
+    } catch {
+      return false
+    }
+  }
+  return content === expected.body
+}
+
 export function outputsFor(execution: TaskExecution): GenericOutput[] {
   const contractError = genericExecutionContractError(execution as ExecutionWithWorkspaceLimits)
   if (contractError) throw new Error(`执行契约无效：${contractError}`)
@@ -617,6 +645,9 @@ export async function executeGenericAgentTask(ctx: {
     ...(reviewCandidateRef ? { reviewCandidateRef } : {})
   })
 
+  const member = resolveTaskAgentMember(store, task, ctx.collaborationGuard?.browserWorker?.workerId)
+  const readIdentity = () => member ? memberInstructions(store, task.projectId, member.id) : ''
+
   const request = {
     runtimeId: binding.runtimeId,
     prompt,
@@ -802,6 +833,7 @@ export async function executeGenericAgentTask(ctx: {
       const result = await runWorkspaceAgent({
         store, task, runId: run.id, guardrails, request, cliRunner, outputs, execution, artifactInputs, videos,
         skillDocuments: references.skillDocuments,
+        readMemberInstructions: readIdentity,
         onCheckpoint: recordWorkerCheckpoint,
         beforeUsage: ctx.collaborationGuard?.onUsage,
         ...(ctx.attemptLimits ? { attemptLimits: ctx.attemptLimits } : {}),
@@ -814,6 +846,7 @@ export async function executeGenericAgentTask(ctx: {
         beforeAction: () => {
           if (signal.aborted) throw createAbortError('Generic run stopped before the next action')
           ctx.collaborationGuard?.beforeStep()
+          if (member) memberInstructions(store, task.projectId, member.id)
         },
         recordInputReads: (ranges) => {
           readRanges.clear()
@@ -885,8 +918,10 @@ export async function executeGenericAgentTask(ctx: {
         const sessions = ctx.agentSessions!
         const session = await sessions.openForRun({
           runId: run.id,
+          ...(member ? { memberId: member.id, contextKey: `task:${task.id}` } : {}),
           modelOverride: request.modelOverride,
           effort: request.effort,
+          endpointId: binding.endpointId ?? null,
           inputVersion,
           configurationFingerprint: workerCheckpointConfigFingerprint(binding, execution),
           workDir: runWorkDir
@@ -953,7 +988,7 @@ export async function executeGenericAgentTask(ctx: {
       } else {
         // CLEANUP-03：multi 与单项一次性 CLI 只差交付 schema 对，调用与解析收尾共用；
         // 差异只在传输层（jsonSchema 文件 + stdout 提取由 runStructuredCli 完成）。
-        const result = await runGenericDeliveryCli(cliRunner, request, multi)
+        const result = await runGenericDeliveryCli(cliRunner, { ...request, prompt: withMemberInstructions(prompt, readIdentity()) }, multi)
         ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
           multi,
           data: result.data,
@@ -1012,6 +1047,7 @@ export async function executeGenericAgentTask(ctx: {
     if ('frame' in delivery) {
       return {
         key, kind, required, filePath: delivery.frame.filePath, text: null,
+        body: null, json: null, csv: null,
         outputLabel: '视频取帧图片', frame: delivery.frame, dataMetadata: null
       }
     }
@@ -1027,6 +1063,7 @@ export async function executeGenericAgentTask(ctx: {
     return {
       key, kind, required, filePath: join(runWorkDir, `${key}.${extension}`),
       text: csv ?? (json ? `${JSON.stringify(json)}\n` : `${body}\n`),
+      body, json, csv,
       frame: null,
       dataMetadata: reviewReport ? { reviewReport } : structured ? {
         structuredOutputFormat: format ?? 'json', source: structured.source, scope: structured.scope
@@ -1036,11 +1073,26 @@ export async function executeGenericAgentTask(ctx: {
       optionalAttachment
     }
   })
-  for (const { filePath, text } of files) {
-    if (text !== null) writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' })
+  for (const file of files) {
+    const { filePath, text } = file
+    if (text !== null) {
+      const existing = lstatIfPresent(filePath)
+      if (existing) {
+        if (!nativeSession) throw new Error(`交付文件已存在，拒绝覆盖（${filePath}）`)
+        if (existing.isSymbolicLink() || !existing.isFile()) {
+          throw new Error(`预写交付路径不是普通文件或为符号链接（${file.key}），不登记可信结果`)
+        }
+        const content = readFileSync(filePath, 'utf8')
+        if (!matchesPrewrittenContent(content, { body: file.body!, text, json: file.json, csv: file.csv })) {
+          throw new Error(`预写交付文件内容与本轮交付不一致（${file.key}），不覆盖也不登记可信结果`)
+        }
+      } else {
+        writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' })
+      }
+    }
     if (!pathInsideRoot(runWorkDir, filePath)) throw new Error('交付文件没有留在本次 Run 目录内，不登记可信结果')
-    const stat = statSync(filePath)
-    if (!stat.isFile() || stat.size <= 0) throw new Error('Agent 自报完成但交付文件为空，不登记可信结果')
+    const stat = lstatSync(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) throw new Error('Agent 自报完成但交付文件为空，不登记可信结果')
   }
   const digests = await Promise.all(files.map(async ({ filePath, frame }) => {
     const sha256 = await computeFileSha256(filePath)

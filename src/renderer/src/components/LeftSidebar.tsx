@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import {
-  Bot,
+  Bot as BotIcon,
+  Users,
   ChevronDown,
   ChevronRight,
   FlaskConical,
@@ -19,11 +20,12 @@ import {
 } from 'lucide-react'
 import type { BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
-import { useBotStore } from '@renderer/store/useBotStore'
-import { PROJECT_SPACE_LABEL, getViewLabel } from '@renderer/lib/workspace-views'
+import { PROJECT_SPACE_LABEL, getViewLabel, resolveGroupNavLabel } from '@renderer/lib/workspace-views'
+import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { useBotStore } from '@renderer/store/useBotStore'
 import {
   objectiveScoreBadge,
   objectiveScoreFromOverview,
@@ -87,8 +89,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const selectProject = useAdeStore((s) => s.selectProject)
   const setSettingsOpen = useAdeStore((s) => s.setSettingsOpen)
 
-  const botStatus = useBotStore((s) => s.status)
-  const botProfile = useBotStore((s) => s.profile)
   const okrOverview = useOkrStore((s) => s.overview)
 
   const byProjectId = useGlobalPortfolioStore((s) => s.byProjectId)
@@ -96,9 +96,20 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const theme = useUiShellStore((s) => s.theme)
   const toggleTheme = useUiShellStore((s) => s.toggleTheme)
   const mainView = useUiShellStore((s) => s.mainView)
+  const directoryManagerName = useMemberDirectoryStore((s) =>
+    selectedProjectId
+      ? s.summariesByProject[selectedProjectId]?.find((m) => m.kind === 'manager')?.displayName?.trim() || null
+      : null
+  )
+  const directoryGroupTitle = useMemberDirectoryStore((s) =>
+    selectedProjectId ? s.groupMetaByProject[selectedProjectId]?.title ?? null : null
+  )
+  const profileManagerName = useBotStore((s) => s.profile?.name?.trim() || '项目管家')
+  const rawManagerName = directoryManagerName || profileManagerName
+  const managerName = rawManagerName === '项目 Bot' ? '项目管家' : rawManagerName
+  const managerStatus = useBotStore((s) => s.status)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
-  const openRightPanel = useUiShellStore((s) => s.openRightPanel)
   const openCreateModal = useUiShellStore((s) => s.openCreateModal)
   const setAssetLibraryProjectFilter = useUiShellStore((s) => s.setAssetLibraryProjectFilter)
 
@@ -147,6 +158,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
     })
   }, [projects, normalizedQuery, selectedProjectId, accounts, byProjectId])
 
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
   const selectedProject = projects.find((p) => p.id === selectedProjectId) ?? null
   const isEmptyProject =
     Boolean(selectedProject) && !loading && accounts.length === 0 && skus.length === 0
@@ -160,9 +172,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const okrScore = objectiveScoreFromOverview(okrOverview)
   const okrBadge = okrObjective ? (objectiveScoreBadge(okrScore) ?? verdictBadge(null)) : null
 
-  const botMeta = botStatus ? BOT_STATE_META[botStatus.state] : null
-  const botName = getViewLabel('chat', botProfile?.name)
-  const botTagline = botProfile?.tagline?.trim() || ''
 
   const externalCliCount = runtimes.filter(
     (r) => r.id !== 'local_builtin' && r.available
@@ -171,7 +180,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
   const handleSelectProject = (projectId: string) => {
     void selectProject(projectId)
     if (mainView === 'global-board' || mainView === 'asset-library') {
-      setMainView('chat')
+      setMainView('project-team')
     }
   }
 
@@ -350,7 +359,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     type="button"
                     onClick={() => {
                       if (mainView === 'global-board' || mainView === 'asset-library') {
-                        setMainView('chat')
+                        setMainView('project-team')
                       }
                     }}
                     className="w-full h-[34px] px-2 rounded-lg text-left flex items-center justify-between gap-1.5 text-xs font-semibold text-foreground bg-surface hover:bg-hover transition-colors cursor-pointer"
@@ -375,14 +384,21 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
 
                   {/* Empty Project Onboarding Card */}
                   {isEmptyProject && (
-                    <div className="ml-3 rounded-xl border border-border bg-card p-2.5 space-y-1.5">
-                      <div className="text-[11px] font-semibold text-foreground">
-                        新项目准备清单
-                      </div>
-                      <p className="text-[11px] text-fg-muted leading-relaxed">
+                    <div className="ml-3 rounded-xl border border-border bg-card p-2 space-y-1.5">
+                      <button
+                        type="button"
+                        data-testid="project-onboarding-toggle"
+                        aria-expanded={onboardingOpen}
+                        onClick={() => setOnboardingOpen(open => !open)}
+                        className="w-full text-left text-[11px] font-semibold text-foreground cursor-pointer flex items-center justify-between"
+                      >
+                        <span>新项目准备清单 (0/3)</span>
+                        <span aria-hidden="true">{onboardingOpen ? '▾' : '▸'}</span>
+                      </button>
+                      {onboardingOpen && <p className="text-[11px] text-fg-muted leading-relaxed">
                         先配置账号、核心 SKU 与实拍素材，即可开始推进。
-                      </p>
-                      <div className="space-y-1 pt-0.5">
+                      </p>}
+                      {onboardingOpen && <div className="space-y-1 pt-0.5">
                         <button
                           type="button"
                           onClick={() => openCreateModal('account')}
@@ -410,60 +426,60 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                           <FolderArchive className="w-3 h-3 text-info-fg shrink-0" />
                           <span className="truncate">3. 打开资料库导入素材</span>
                         </button>
-                      </div>
+                      </div>}
                     </div>
                   )}
 
                   {/* Management Triad */}
                   <div className="pl-3 space-y-0.5">
-                    {/* 1. Bot Chat */}
-                    <div
-                      role="button"
-                      tabIndex={0}
+                    <button
+                      type="button"
+                      data-testid="nav-project-group"
+                      title={resolveGroupNavLabel(directoryGroupTitle, project.name)}
+                      onClick={() => setMainView('project-team')}
+                      className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded-md cursor-pointer ${
+                        mainView === 'project-team'
+                          ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
+                      }`}
+                    >
+                      <Users className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {getViewLabel('project-team', managerName, resolveGroupNavLabel(directoryGroupTitle, project.name))}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="nav-project-manager"
                       onClick={() => setMainView('chat')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          setMainView('chat')
-                        }
-                      }}
-                      title={botTagline ? `${botName}：${botTagline}` : '与项目管家对话'}
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer focus:outline-none ${
+                      title={`打开${managerName}私聊`}
+                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
                         mainView === 'chat'
                           ? 'bg-selected text-foreground font-medium'
                           : 'text-fg-subtle hover:text-foreground hover:bg-hover'
                       }`}
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
-                        <Bot className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{botName}</span>
+                        <BotIcon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{managerName}</span>
                       </span>
-                      <span className="flex items-center gap-1 shrink-0">
-                        {botMeta && (
-                          <span className="flex items-center gap-1 text-[10px] text-fg-muted">
-                            <span className={`w-1.5 h-1.5 rounded-full ${botMeta.dotClass}`} />
-                            <span>{botMeta.label}</span>
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          title="管家配置"
-                          aria-label="打开管家配置"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openRightPanel('bot')
-                          }}
-                          className="p-0.5 rounded-md text-fg-muted hover:text-foreground hover:bg-hover transition-colors cursor-pointer"
-                        >
-                          <Settings className="w-3 h-3" />
-                        </button>
-                      </span>
-                    </div>
+                      <span
+                        aria-label={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
+                        title={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
+                        className={`size-2 rounded-full shrink-0 ${
+                          managerStatus?.state === 'paused'
+                            ? 'bg-warning-fg'
+                            : managerStatus?.state === 'running'
+                              ? 'bg-info-fg'
+                              : 'bg-success-fg'
+                        }`}
+                      />
+                    </button>
 
                     {/* 2. 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
                     <button
                       type="button"
-                      onClick={() => setMainView('project-board')}
+                      onClick={() => useUiShellStore.getState().openProjectBoard('board')}
                       title="查看本项目任务看板、本周期目标与考核"
                       data-testid="nav-project-board"
                       className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
@@ -497,6 +513,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       type="button"
                       onClick={() => setMainView('agent-session')}
                       title="打开常驻 Agent 会话"
+                      data-testid="nav-agent-session"
                       className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
                         mainView === 'agent-session'
                           ? 'bg-selected text-foreground font-medium'

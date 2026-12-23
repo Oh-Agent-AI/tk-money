@@ -323,6 +323,8 @@ export const BROWSER_MAIN_RPC_METHODS = {
   CLOSE_CONTEXT: 'browser.harness.closeContext'
 } as const
 
+export type BrowserInteractionMode = 'local_test' | 'project_approved'
+
 export interface CreateBrowserGrantRequest {
   projectId: string
   taskId: string
@@ -335,6 +337,12 @@ export interface CreateBrowserGrantRequest {
   workerId?: string
   scopeId?: string
   contextAllowedOrigins?: string[]
+  /**
+   * 交互能力（click/fill/wait）的授权模式：
+   * - local_test：默认的旧本地测试模式，只允许显式开启的环回/私网来源；
+   * - project_approved：宿主已核对项目级 CEO 批准的来源授权后使用，允许在已批准来源上交互。
+   */
+  interactionMode?: BrowserInteractionMode
 }
 
 export interface BrowserHarnessRequest {

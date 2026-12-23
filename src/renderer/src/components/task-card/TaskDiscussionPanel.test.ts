@@ -1,0 +1,55 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Task } from '@shared/contracts'
+import type { ChatMessage } from '@shared/chat/contracts'
+import { TaskDiscussionPanel } from './TaskDiscussionPanel'
+import { MessageRow } from '../chat/MessageRow'
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
+
+describe('TaskDiscussionPanel 时间线（统一 MessageRow）', () => {
+  it('使用本地紧凑时间与完整 ISO 时间属性，不直接截断 UTC 文本', () => {
+    vi.stubEnv('TZ', 'Asia/Shanghai')
+    const timestamp = '2026-12-22T05:27:24.127Z'
+    const message: ChatMessage = {
+      id: 'team:message-1:r1',
+      projectId: 'project-1',
+      conversationId: 'task:project-1:task-1',
+      seq: 1,
+      orderKey: `${timestamp}|seq:000000000001`,
+      revision: 1,
+      author: { kind: 'agent', memberId: 'm-a', displayName: '研发', canInspectProfile: false },
+      createdAt: timestamp,
+      replyToId: null,
+      quotedRef: null,
+      mentionIds: [],
+      taskId: 'task-1',
+      runId: null,
+      blocks: [{ kind: 'text', text: '讨论时间', format: 'markdown' }],
+      source: { kind: 'team_message', id: 'message-1' }
+    }
+    const html = renderToStaticMarkup(createElement(MessageRow, { message, compact: true }))
+    expect(html).toContain('13:27')
+    expect(html).toContain(timestamp)
+    expect(html).toContain('讨论时间')
+  })
+})
+
+describe('TaskDiscussionPanel 挂载初始渲染', () => {
+  it('使用共享 Transcript 与唯一 ConversationComposer 静态渲染，无平行输入框或用户气泡', () => {
+    const html = renderToStaticMarkup(
+      createElement(TaskDiscussionPanel, {
+        task: { id: 'task-1', projectId: 'project-1' } as Task
+      })
+    )
+    expect(html).toContain('data-testid="d5d-discussion"')
+    expect(html).toContain('讨论与动态')
+    expect(html).toContain('aria-label="聊天消息输入"')
+    expect(html.split('<textarea').length - 1).toBe(1)
+    expect(html).not.toContain('bg-user-bubble')
+    expect(html).toContain('同步到项目群')
+  })
+})

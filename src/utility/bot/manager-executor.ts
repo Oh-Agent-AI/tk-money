@@ -16,7 +16,8 @@ import {
   type ManagerActionKind,
   type ManagerActionReceipt,
   type ManagerPolicy,
-  type PlanPatch
+  type PlanPatch,
+  type TeamMemberInviteResult
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
 import type { AdeStore } from '../db/store'
@@ -60,8 +61,23 @@ import { automaticRunAllowed, dependencySatisfied } from './task-selection'
 import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { getManagerSettings } from '../db/manager-policy'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
+import {
+  TeamMemberLifecycleError,
+  buildTeamMemberManualRoutes,
+  deactivateTeamMember,
+  evaluateTeamMemberBudgetAvailability,
+  evaluateTeamMemberRuntimeAvailability,
+  getTeamMemberById,
+  getTeamMemberRow,
+  inviteTeamMember,
+  resolveTeamMemberInviteRuntimeId,
+  teamMemberVersion,
+  validateTeamMemberTools,
+  type TeamMemberLifecyclePorts
+} from '../db/team-member-lifecycle'
 
 export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'propose_plan',
@@ -70,7 +86,9 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'review_delivery',
   'resolve_blocker',
   'request_approval',
-  'propose_memory'
+  'propose_memory',
+  'team_member_invite',
+  'team_member_deactivate'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -105,6 +123,8 @@ export interface ManagerActionToolOptions {
   afterPlanPatchAuthorization?: () => void
   /** 同步竞态测试钩子：最终图校验后、首次条件写取得锁之前 */
   afterPlanPatchGraphValidation?: () => void
+  /** D5-E E3：组队生命周期 Runtime/预算只读预检端口（生产默认走真实 Runtime 探测缓存与费用授权） */
+  teamMemberLifecyclePorts?: TeamMemberLifecyclePorts
 }
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
@@ -416,6 +436,12 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         }
         case 'propose_plan':
           return targetRef === projectId ? projectId : null
+        case 'team_member_invite':
+          return targetRef === projectId ? projectId : null
+        case 'team_member_deactivate': {
+          if (targetRef !== action.payload.memberId) return null
+          return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
+        }
         case 'request_approval':
         case 'propose_memory': {
           if (targetRef === projectId) return projectId
@@ -437,6 +463,14 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return getPlanConfirmation(store, action.payload.planId)?.version ?? null
         case 'propose_plan':
           return targetRef === projectId ? 0 : null
+        case 'team_member_invite':
+          return targetRef === projectId ? 0 : null
+        case 'team_member_deactivate': {
+          const member = getTeamMemberById(store, action.payload.memberId)
+          return member && member.projectId === projectId && targetRef === member.id
+            ? teamMemberVersion(member)
+            : null
+        }
         case 'request_approval':
         case 'propose_memory': {
           if (targetRef === projectId) return 0
@@ -456,6 +490,241 @@ function findLastTaskId(store: AdeStore, projectId: string, targetRef: string): 
   if (targetRef === projectId) return null
   const task = store.getTask(targetRef)
   return task && task.projectId === projectId ? task.id : null
+}
+
+function inviteResultSummaryText(result: TeamMemberInviteResult): string {
+  return (
+    `成员「${result.displayName}」（#${result.shortId}，ID ${result.memberId}）：` +
+    `disposition=${result.disposition}，Runtime=${result.runtimeId}，职责=${result.responsibility}，` +
+    `范围=${result.scope}，原因=${result.reason}；费用可能=${result.costPossibility}；` +
+    `readiness=${result.readiness}（${result.readinessReason}）`
+  )
+}
+
+function recordTeamActionBlockedAudit(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  status: 'approval_required' | 'rejected',
+  code: string,
+  reason: string,
+  data: Record<string, unknown>
+): ManagerActionReceipt {
+  const receipt: ManagerActionReceipt = {
+    actionId: envelope.actionId,
+    status,
+    reason: withCode(reason, code),
+    data: { code, reasonCode: code, ...data }
+  }
+  options.store.recordAudit({
+    projectId: envelope.projectId,
+    actor: 'manager',
+    action: `manager.action.${envelope.action.kind}.blocked`,
+    eventType: envelope.action.kind,
+    decision: status === 'approval_required' ? 'needs_you' : 'blocked',
+    reason: receipt.reason ?? reason,
+    metadataJson: JSON.stringify({ actionId: envelope.actionId, targetRef: envelope.targetRef, ...data })
+  })
+  return receipt
+}
+
+function performTeamMemberInvite(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'team_member_invite' }>['payload']
+): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+  const { store, projectId } = options
+  const ports = options.teamMemberLifecyclePorts
+  const runtimeId = resolveTeamMemberInviteRuntimeId(store, projectId, payload.role ?? 'general', payload.runtimeId)
+  const runtimeCheck = evaluateTeamMemberRuntimeAvailability(runtimeId, projectId, ports)
+  const budget = evaluateTeamMemberBudgetAvailability(store, projectId, runtimeId, payload.estimatedCostUsd ?? 0, ports)
+  const managerEnabled = getManagerSettings(store, projectId).enabled
+  const manualRoutes = buildTeamMemberManualRoutes({
+    managerEnabled,
+    runtimeStatus: runtimeCheck.available ? 'ready' : 'unavailable',
+    budgetStatus: budget.status
+  })
+  const readinessData = {
+    runtimeId,
+    runtimeStatus: runtimeCheck.available ? 'ready' : 'unavailable',
+    runtimeReason: runtimeCheck.reason ?? null,
+    budgetStatus: budget.status,
+    budgetReasonCode: budget.reasonCode,
+    budgetReason: budget.reason,
+    managerEnabled,
+    manualRoutes
+  }
+
+  try {
+    validateTeamMemberTools(payload.tools)
+  } catch (err) {
+    if (err instanceof TeamMemberLifecycleError) {
+      return {
+        receipt: recordTeamActionBlockedAudit(
+          options,
+          envelope,
+          'rejected',
+          err.code,
+          `超授权工具被拒绝，未创建成员：${err.message}。用户仍可手工增员或群内讨论。`,
+          { ...readinessData, manualRoutes }
+        ),
+        wakeWorkflow: false
+      }
+    }
+    throw err
+  }
+
+  if (!managerEnabled) {
+    return {
+      receipt: recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'approval_required',
+        'TEAM_MANAGER_AUTO_DISABLED',
+        'Manager 自动执行已关闭：禁止自动扩员与后台推理，未创建成员。用户仍可手工增员、群内讨论或确认计划。' +
+          (runtimeCheck.available ? '' : `另需注意 Runtime 待配置：${runtimeCheck.reason ?? ''}`) +
+          (budget.status !== 'ok' ? `另需注意预算/额度：${budget.reason ?? ''}` : ''),
+        readinessData
+      ),
+      wakeWorkflow: false
+    }
+  }
+  if (!runtimeCheck.available) {
+    return {
+      receipt: recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'approval_required',
+        'TEAM_RUNTIME_UNAVAILABLE',
+        `Runtime 待配置：${runtimeCheck.reason ?? `Runtime ${runtimeId} 不可用`}。未自动扩员或启动推理；用户仍可手工增员或群内讨论。`,
+        readinessData
+      ),
+      wakeWorkflow: false
+    }
+  }
+  if (budget.status !== 'ok') {
+    const code = budget.reasonCode ?? 'BUDGET_INSUFFICIENT'
+    return {
+      receipt: recordTeamActionBlockedAudit(
+        options,
+        envelope,
+        'approval_required',
+        code,
+        `预算/额度待批准或计费授权待确认：${budget.reason ?? '预算不足'}。未自动扩员或启动推理；用户仍可手工增员或群内讨论。`,
+        readinessData
+      ),
+      wakeWorkflow: false
+    }
+  }
+
+  const result = inviteTeamMember(
+    store,
+    {
+      projectId,
+      displayName: payload.displayName,
+      ...(payload.role !== undefined ? { role: payload.role } : {}),
+      ...(payload.responsibility !== undefined ? { responsibility: payload.responsibility } : {}),
+      runtimeId,
+      ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
+      reason: payload.reason?.trim() || envelope.reason,
+      ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
+      ...(payload.discussOnly !== undefined ? { discussOnly: payload.discussOnly } : {}),
+      ...(payload.reuseExisting !== undefined ? { reuseExisting: payload.reuseExisting } : {}),
+      ...(payload.separateIdentity !== undefined ? { separateIdentity: payload.separateIdentity } : {}),
+      ...(payload.parallelReason !== undefined ? { parallelReason: payload.parallelReason } : {}),
+      requestId: payload.requestId ?? envelope.actionId,
+      ...(payload.tools !== undefined ? { tools: payload.tools } : {}),
+      ...(payload.estimatedCostUsd !== undefined ? { estimatedCostUsd: payload.estimatedCostUsd } : {})
+    },
+    {
+      actor: 'manager',
+      origin: 'manager_action',
+      ...(ports ? { ports } : {})
+    }
+  )
+  return {
+    receipt: {
+      actionId: envelope.actionId,
+      status: 'applied',
+      reason: inviteResultSummaryText(result),
+      data: result
+    },
+    wakeWorkflow: false
+  }
+}
+
+function performTeamMemberDeactivate(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: Extract<ManagerActionEnvelope['action'], { kind: 'team_member_deactivate' }>['payload']
+): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
+  const { store, projectId } = options
+  const member = getTeamMemberRow(store, projectId, payload.memberId)
+  if (!member || envelope.targetRef !== payload.memberId) {
+    return {
+      receipt: {
+        actionId: envelope.actionId,
+        status: 'rejected',
+        reason: withCode('停用目标成员不存在或不属于当前项目', MANAGER_ERROR_CODES.ACTION_TARGET_INVALID),
+        data: { reasonCode: MANAGER_ERROR_CODES.ACTION_TARGET_INVALID }
+      },
+      wakeWorkflow: false
+    }
+  }
+  const currentVersion = teamMemberVersion(member)
+  if (currentVersion !== envelope.expectedVersion) {
+    return {
+      receipt: {
+        actionId: envelope.actionId,
+        status: 'conflict',
+        reason: withCode(
+          `成员状态版本冲突：预期 ${envelope.expectedVersion}，当前 ${currentVersion}`,
+          MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+        )
+      },
+      wakeWorkflow: false
+    }
+  }
+
+  try {
+    const result = deactivateTeamMember(
+      store,
+      {
+        projectId,
+        memberId: member.id,
+        strategy: payload.strategy,
+        ...(payload.handoffToMemberId !== undefined ? { handoffToMemberId: payload.handoffToMemberId } : {}),
+        reason: payload.reason?.trim() || envelope.reason,
+        requestId: payload.requestId ?? envelope.actionId
+      },
+      { actor: 'manager' }
+    )
+    return {
+      receipt: {
+        actionId: envelope.actionId,
+        status: 'applied',
+        reason:
+          `成员「${result.displayName}」（#${result.shortId}，ID ${result.memberId}）停用处理=${result.outcome}，` +
+          `当前 status=${result.status}，策略=${result.strategy}：${result.strategyReason}`,
+        data: result
+      },
+      wakeWorkflow: false
+    }
+  } catch (err) {
+    if (err instanceof TeamMemberLifecycleError) {
+      return {
+        receipt: recordTeamActionBlockedAudit(
+          options,
+          envelope,
+          'rejected',
+          err.code,
+          err.message,
+          { memberId: member.id, strategy: payload.strategy }
+        ),
+        wakeWorkflow: false
+      }
+    }
+    throw err
+  }
 }
 
 /**
@@ -654,6 +923,12 @@ function performManagerAction(
       return applied('已登记记忆提案，等待 CEO 确认')
     }
 
+    case 'team_member_invite':
+      return performTeamMemberInvite(options, envelope, action.payload)
+
+    case 'team_member_deactivate':
+      return performTeamMemberDeactivate(options, envelope, action.payload)
+
     default: {
       const exhaustive: never = action
       throw new Error(`未知的管理动作类型：${JSON.stringify(exhaustive)}`)
@@ -713,11 +988,40 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
     }
   }
 
+  const authDeniedReceipt = (receipt: ManagerActionReceipt, envelope: ManagerActionEnvelope): ManagerActionReceipt => {
+    if (envelope.action.kind !== 'team_member_invite') return receipt
+    const managerEnabled = getManagerSettings(store, projectId).enabled
+    const code = managerEnabled ? 'TEAM_MEMBER_POLICY_DENIED' : 'TEAM_MANAGER_AUTO_DISABLED'
+    const hint = '用户仍可手工增员、群内讨论或确认计划；自动组队未被启用或授权。'
+    const reason = `${receipt.reason ? `${receipt.reason}；` : ''}${hint}`
+    const data = {
+      reasonCode: code,
+      manualRoutes: buildTeamMemberManualRoutes({
+        managerEnabled,
+        runtimeStatus: 'ready',
+        budgetStatus: 'ok'
+      }),
+      hint
+    }
+    store.recordAudit({
+      projectId,
+      actor: 'manager',
+      action: `manager.action.${envelope.action.kind}.blocked`,
+      eventType: envelope.action.kind,
+      decision: receipt.status === 'approval_required' ? 'needs_you' : 'blocked',
+      reason,
+      metadataJson: JSON.stringify({ actionId: envelope.actionId, ...data })
+    })
+    return { ...receipt, reason: withCode(reason, code), data: { ...data, code } }
+  }
+
   return {
     kinds: MANAGER_ACTION_KINDS,
     label: '管理动作（真实执行器）',
     description:
-      '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账。',
+      '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账；' +
+      'team_member_invite 受控邀请/复用成员（只写成员记录，不分配浏览器 Tab、不建 scope/租约、不启动推理），' +
+      'team_member_deactivate 按 wait/handoff/cancel 处理在途后停用成员。',
     execute(envelope) {
       const validated = validateManagerActionForHost(projectId, envelope, host)
       if (!validated.ok) {
@@ -744,7 +1048,9 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         safeEnvelope,
         buildManagerAuthorizationContext(store, projectId, safeEnvelope)
       )
-      if (!decision.allowed) return authorizationReceipt(safeEnvelope.actionId, decision)
+      if (!decision.allowed) {
+        return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, decision), safeEnvelope)
+      }
       if (safeEnvelope.action.kind === 'propose_plan_patch') {
         options.afterPlanPatchAuthorization?.()
       }
@@ -823,7 +1129,7 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         return receipt
       } catch (err) {
         if (err instanceof ManagerActionAuthorizationError) {
-          return authorizationReceipt(safeEnvelope.actionId, err.decision)
+          return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)
         }
         // 宿主校验拒绝不是执行故障：回执带错误码与每个字段的问题，模型据此修正后用新的 actionId 重新提交
         if (err instanceof PlanInputError || err instanceof PlanPatchError || err instanceof PlanValidationError) {

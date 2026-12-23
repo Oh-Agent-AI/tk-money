@@ -20,8 +20,11 @@
  *   tool names).
  *
  * A verified row only says `native_session`: the adapter starts and ends a native
- * session under the production configuration. It never verifies MCP inheritance,
- * tree stop, usage or isolation; those stay unverified in the passport.
+ * session under the production configuration. When that configuration declares the
+ * ADE MCP surface (mcpToolNames in configDigest), verified also requires the MCP
+ * server to actually be attached and ready after start (no silent fallback to a
+ * session without MCP). It never verifies MCP inheritance, tree stop, usage or
+ * isolation beyond the probe's own process exit; those stay unverified in the passport.
  *
  * Trust boundary: host code only (planner preflight, task executor, tests). Not an
  * IPC handler, model tool or renderer API; nothing here is read from task text,
@@ -64,7 +67,7 @@ export interface SessionAdapterFingerprint {
 }
 
 export interface SessionAdapterProbeStep {
-  step: 'passport' | 'start' | 'respond' | 'plan_mode_readonly' | 'close' | 'process_exit'
+  step: 'passport' | 'start' | 'mcp_attach' | 'respond' | 'plan_mode_readonly' | 'close' | 'process_exit'
   outcome: 'passed' | 'failed'
   detail: string
 }
@@ -74,12 +77,17 @@ export interface SessionAdapterProbe {
   runtimeId: string
   /** Adapter version read from the driver's own passport; null when it declared none. */
   adapterVersion: string | null
-  /** Whether the host ADE MCP declaration was attached, i.e. the production config was probed. */
+  /**
+   * Whether host ADE MCP is actually attached after start. When the fingerprint/config
+   * enables ADE MCP, verified requires this to be true together with hostMcpStatus='ready'
+   * (a new/resume retry that fell back to no MCP is failed, never verified).
+   */
   mcpAttached: boolean
   /**
    * Driver-reported host MCP attach state after start (Codex verifies via the
    * startup notification / mcpServerStatus/list poll, no prompt); omitted when the
-   * driver does not implement the read-only field (ACP and other drivers).
+   * driver does not implement the read-only field. Required to be 'ready' for verified
+   * whenever the fingerprint/config enables ADE MCP.
    */
   hostMcpStatus?: 'pending' | 'ready' | 'failed' | null
   sessionId: string | null

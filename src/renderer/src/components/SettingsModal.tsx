@@ -5,7 +5,6 @@ import {
   KeyRound,
   ScrollText,
   Settings as SettingsIcon,
-  ShieldCheck,
   X
 } from 'lucide-react'
 import { useAdeStore, type SettingsTab } from '@renderer/store/useAdeStore'

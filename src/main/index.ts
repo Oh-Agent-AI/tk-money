@@ -13,7 +13,7 @@ import type {
   Task
 } from '@shared/contracts'
 import { IPC_CHANNELS, type FilePickerOptions, type WindowChromeState } from '@shared/ipc'
-import { AccountBrowserManager, parseAndValidateProxy } from './browser/account-browser-manager'
+import { AccountBrowserManager } from './browser/account-browser-manager'
 import { BrowserHarness, BrowserHarnessError } from './browser/browser-harness'
 import {
   assertBrowserPageLease,
@@ -44,7 +44,11 @@ import {
   setAllowedMediaRoots,
   validateShellOpenPath
 } from './media-protocol'
-import { DSH_CREDENTIAL_RPC_METHOD } from '@shared/dsh-credentials'
+import {
+  DEEPSEEK_DEFAULT_BASE_URL,
+  DSH_CREDENTIAL_RPC_METHOD,
+  normalizeDshBaseUrl
+} from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
 import { SecretsStore } from './secrets'
 import { UtilityBridge, type UtilityStatusEvent } from './utility-bridge'
@@ -86,6 +90,13 @@ function sendAgentSessionStatus(record: unknown): void {
     return
   }
   mainWindow.webContents.send(IPC_CHANNELS.EVENT_AGENT_SESSION_STATUS, record)
+}
+
+function sendTeamChanged(hint: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return
+  }
+  mainWindow.webContents.send(IPC_CHANNELS.TEAM_CHANGED, hint)
 }
 
 // Only the app's own origin may navigate the main window. The preload re-runs
@@ -344,13 +355,56 @@ function registerIpcHandlers(
     IPC_CHANNELS.TASKS_BOARD_SUMMARIES,
     IPC_CHANNELS.TASKS_WORK_CONTEXT,
     IPC_CHANNELS.TASKS_PLAN_CHANGE_HISTORY,
+    IPC_CHANNELS.TASKS_TIMELINE,
+    IPC_CHANNELS.TASKS_HANDOFF,
+    IPC_CHANNELS.TEAM_MEMBERS,
+    IPC_CHANNELS.TEAM_LIST,
+    IPC_CHANNELS.TEAM_SEND,
+    IPC_CHANNELS.TEAM_CHANGES,
+    IPC_CHANNELS.TEAM_INCREMENTAL,
+    IPC_CHANNELS.TEAM_PUBLISH_REFERENCE,
+    IPC_CHANNELS.TEAM_DELIVERIES,
+    IPC_CHANNELS.TEAM_DELIVERIES_PUMP,
+    IPC_CHANNELS.TEAM_DELIVERIES_RECOVER,
+    IPC_CHANNELS.TEAM_DELIVERY_RECONCILE,
+    IPC_CHANNELS.GROUP_READ,
+    IPC_CHANNELS.GROUP_EDIT,
+    IPC_CHANNELS.TEAM_MEMBER_INVITE,
+    IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE,
+    IPC_CHANNELS.MEMBER_PROFILE_LIST,
+    IPC_CHANNELS.MEMBER_PROFILE_GET,
+    IPC_CHANNELS.MEMBER_PROFILE_SAVE,
+    IPC_CHANNELS.MEMBER_RUNTIME_SAVE,
+    IPC_CHANNELS.TEAM_MESSAGE_MEMBER_RECEIPTS,
+    IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET,
+    IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE,
+    IPC_CHANNELS.TEAM_MEMBER_PENDING,
     IPC_CHANNELS.TASKS_WORKFLOW_STATUS,
     IPC_CHANNELS.TASKS_WORKFLOW_ACTION,
     IPC_CHANNELS.EXECUTOR_CAPABILITIES,
     IPC_CHANNELS.RUNTIMES_DETECT,
     IPC_CHANNELS.RUNTIMES_GET_BINDINGS,
     IPC_CHANNELS.RUNTIMES_SET_BINDING,
-    IPC_CHANNELS.RUNTIMES_TEST,
+    IPC_CHANNELS.RUNTIMES_SETUP_LIST,
+    IPC_CHANNELS.RUNTIMES_SETUP_GET,
+    IPC_CHANNELS.RUNTIMES_SETUP_REFRESH,
+    IPC_CHANNELS.RUNTIMES_SETUP_SET_BINARY_PATH,
+    IPC_CHANNELS.RUNTIMES_SETUP_PREPARE_INSTALL,
+    IPC_CHANNELS.RUNTIMES_SETUP_START_INSTALL,
+    IPC_CHANNELS.RUNTIMES_SETUP_CANCEL_INSTALL,
+    IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_STATE,
+    IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS,
+    IPC_CHANNELS.RUNTIMES_SETUP_VERIFY,
+    IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE,
+    IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE,
+    IPC_CHANNELS.RUNTIMES_SETUP_AUTH_RESPOND,
+    IPC_CHANNELS.RUNTIMES_SETUP_AUTH_VERIFY,
+    IPC_CHANNELS.RUNTIMES_SETUP_AUTH_CANCEL,
+    IPC_CHANNELS.RUNTIMES_ONBOARDING_GET,
+    IPC_CHANNELS.RUNTIMES_ONBOARDING_START,
+    IPC_CHANNELS.RUNTIMES_ONBOARDING_SKIP,
+    IPC_CHANNELS.RUNTIMES_ONBOARDING_RESUME,
+    IPC_CHANNELS.RUNTIMES_ONBOARDING_COMPLETE,
     IPC_CHANNELS.SPRINTS_LIST,
     IPC_CHANNELS.SPRINTS_CREATE,
     IPC_CHANNELS.SPRINTS_CLOSE,
@@ -389,7 +443,9 @@ function registerIpcHandlers(
     IPC_CHANNELS.BOT_PROFILE_GET,
     IPC_CHANNELS.BOT_PROFILE_UPDATE,
     IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING,
+    IPC_CHANNELS.CONVERSATION_READ,
     IPC_CHANNELS.AGENT_SESSION_OPEN,
+    IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT,
     IPC_CHANNELS.AGENT_SESSION_SEND,
     IPC_CHANNELS.AGENT_SESSION_CANCEL_TURN,
     IPC_CHANNELS.AGENT_SESSION_ANSWER_PERMISSION,
@@ -423,9 +479,12 @@ function registerIpcHandlers(
     [IPC_CHANNELS.AGENT_SESSION_SEND]: 190_000,
     // 续接旧会话要把常驻进程重新拉起来（MiniMax Code 冷启动最慢，上限 90 秒）
     [IPC_CHANNELS.AGENT_SESSION_RESUME]: 120_000,
+    // openMemberContext 可能冷启动或重建原生会话，沿用 RESUME 的冷启动超时预算
+    [IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT]: 200_000,
     // Bot 一条消息最多两个回合（理解 45 秒 + 计划 180 秒），再加常驻会话的首次启动
     // （MiniMax Code 冷启动最慢，上限 90 秒）
-    [IPC_CHANNELS.BOT_SEND]: 330_000
+    [IPC_CHANNELS.BOT_SEND]: 330_000,
+    [IPC_CHANNELS.TEAM_SEND]: 340_000
   }
 
   for (const channel of forwardedChannels) {
@@ -679,6 +738,33 @@ function registerIpcHandlers(
   handleIpc(IPC_CHANNELS.SECRETS_LIST_KEYS, () => {
     return secrets.listKeys()
   })
+
+  const readDshProviderConfig = () => {
+    const raw = secrets.has('DEEPSEEK_BASE_URL')
+      ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? ''
+      : ''
+    const normalized = normalizeDshBaseUrl(raw)
+    return {
+      baseUrl: normalized.ok ? normalized.value : '',
+      defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL
+    }
+  }
+
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
+
+  handleIpc(
+    IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE,
+    (_event, payload: { baseUrl?: string }) => {
+      const normalized = normalizeDshBaseUrl(payload?.baseUrl ?? '')
+      if (!normalized.ok) throw new Error(normalized.error)
+      if (normalized.value && normalized.value !== DEEPSEEK_DEFAULT_BASE_URL) {
+        secrets.set('DEEPSEEK_BASE_URL', normalized.value)
+      } else {
+        secrets.delete('DEEPSEEK_BASE_URL')
+      }
+      return readDshProviderConfig()
+    }
+  )
 
   // 5. Main-owned frameless window controls
   handleIpc(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
@@ -1028,11 +1114,13 @@ void app.whenReady().then(() => {
   const dataDir = join(app.getPath('userData'), 'ade-data')
   const utilityPath = join(__dirname, 'utility.js')
   const skillsDir = join(app.getAppPath(), 'skills')
-  // DSH-01：内置 DSH 的暂存/打包位置约定。开发时读仓库 resources/dsh-runtime；
-  // 打包后读 process.resourcesPath/dsh-runtime（当前仓库还没有安装器把它放进去）。
-  const dshRuntimeDir = app.isPackaged
-    ? join(process.resourcesPath, 'dsh-runtime')
-    : join(app.getAppPath(), 'resources', 'dsh-runtime')
+  const resourcesDir = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources')
+  const dshRuntimeDir = join(resourcesDir, 'dsh-runtime')
+  const dshNodeExecutable = join(
+    resourcesDir,
+    'node',
+    ...(process.platform === 'win32' ? ['bin', 'node.exe'] : ['bin', 'node'])
+  )
 
   setAllowedMediaRoots([dataDir])
   installMediaProtocolHandler()
@@ -1069,6 +1157,7 @@ void app.whenReady().then(() => {
     dataDir,
     skillsDir,
     dshRuntimeDir,
+    dshNodeExecutable,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },
@@ -1077,6 +1166,9 @@ void app.whenReady().then(() => {
     },
     onAgentSessionStatus: (record) => {
       sendAgentSessionStatus(record)
+    },
+    onTeamChanged: (hint) => {
+      sendTeamChanged(hint)
     },
     onMainRpc: (method, params) => handleBrowserMainRpc(method, params)
   })

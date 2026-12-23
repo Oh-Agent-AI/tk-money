@@ -34,8 +34,8 @@ export function createAgentSession(
     .prepare(
       `INSERT INTO agent_sessions (
         id, project_id, agent_role, runtime_id, native_session_id,
-        model_override, effort, surface, purpose, status, created_at, updated_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        model_override, effort, endpoint_id, surface, purpose, status, created_at, updated_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -45,6 +45,7 @@ export function createAgentSession(
       input.nativeSessionId ?? null,
       input.modelOverride ?? null,
       input.effort ?? null,
+      input.endpointId ?? null,
       input.surface ?? 'panel',
       input.purpose ?? 'interactive',
       input.status ?? 'active',

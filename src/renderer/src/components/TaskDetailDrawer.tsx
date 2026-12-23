@@ -12,7 +12,8 @@ import {
   Users,
   X
 } from 'lucide-react'
-import type { Approval, Asset, ExecutorCapability } from '@shared/contracts'
+import type { Approval, Asset, ExecutorCapability, Task } from '@shared/contracts'
+import type { TaskWorkActionView } from '@shared/d5d-board-contracts'
 import { executionBadge } from '@shared/execution'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '@shared/execution-contract'
 import { platformDisplayLabel } from '@shared/platform-registry'
@@ -43,7 +44,12 @@ import { workerFactLines } from '@renderer/components/board/board-collaboration'
 import { useCollaborationSummaries } from '@renderer/components/board/useCollaborationSummaries'
 import { useTaskCandidateChecks } from '@renderer/components/board/useTaskCandidateChecks'
 import { useTaskWorkContext } from '@renderer/components/board/useTaskWorkContext'
-import { inputPortVersionLine } from '@renderer/components/board/board-work-copy'
+import { TaskDiscussionPanel } from '@renderer/components/task-card/TaskDiscussionPanel'
+import {
+  boardTaskStatusText,
+  boardWorkReasonDetailText,
+  inputPortVersionLine
+} from '@renderer/components/board/board-work-copy'
 
 const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   running: { className: 'text-info-fg' },
@@ -52,6 +58,35 @@ const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
   waiting: { className: 'text-violet-300 [.theme-light_&]:text-violet-700' },
   success: { className: 'text-success-fg' },
   idle: { className: 'text-fg-subtle' }
+}
+
+export function openTaskWorkProjectChat(): void {
+  useUiShellStore.getState().setMainView('chat')
+  useAdeStore.getState().selectTask(null)
+}
+
+export function resolveTaskWorkAction(
+  action: TaskWorkActionView,
+  task: Pick<Task, 'id' | 'projectId'>,
+  tasks: readonly Task[],
+  assets: readonly Asset[],
+  stale: boolean
+) {
+  const report = action.targetKind === 'artifact'
+    ? assets.find((asset) => asset.id === action.targetId && asset.projectId === task.projectId) ?? null
+    : null
+  const linkedTask = action.targetKind === 'task' && action.targetId !== task.id
+    ? tasks.find((item) => item.id === action.targetId && item.projectId === task.projectId) ?? null
+    : null
+  const isSelfTask = action.targetKind === 'task' && action.targetId === task.id
+  const isProjectAction = action.targetKind === 'project' && action.targetId === task.projectId
+  return {
+    report,
+    linkedTask,
+    isSelfTask,
+    isProjectAction,
+    disabled: stale || (!report && !linkedTask && !isSelfTask && !isProjectAction)
+  }
 }
 
 function ProgressIcon({ tone }: { tone: ProgressTone }) {
@@ -351,7 +386,9 @@ export function TaskDetailDrawer() {
                 <span className="text-[10px] text-fg-subtle">{workContext.primaryReason.label}</span>
               </div>
               {workContext.primaryReason.detail && (
-                <p className="text-[11px] text-warning-fg leading-snug">{workContext.primaryReason.detail}</p>
+                <p className="text-[11px] text-warning-fg leading-snug">
+                  {boardWorkReasonDetailText(workContext.primaryReason.detail)}
+                </p>
               )}
               {workContext.dependency.total > 0 && (
                 <div className="space-y-1">
@@ -365,16 +402,16 @@ export function TaskDetailDrawer() {
                         type="button"
                         onClick={() => selectTask(upstream.taskId)}
                         className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-info-fg cursor-pointer max-w-full truncate"
-                        title={upstream.reason ?? upstream.title}
+                        title={boardWorkReasonDetailText(upstream.reason) ?? upstream.title}
                       >
-                        {upstream.title} · {upstream.status ?? '不存在'}{upstream.satisfied ? ' ✓' : ' 待签收'}
+                        {upstream.title} · {boardTaskStatusText(upstream.status)}{upstream.satisfied ? ' ✓' : ''}
                       </button>
                     ))}
                   </div>
                 </div>
               )}
               {workContext.inputPorts.length > 0 && (
-                <div className="space-y-1">
+                <div id="d5d-input-ports" className="space-y-1">
                   <p className="text-[11px] text-fg-subtle">输入端口版本</p>
                   {workContext.inputPorts.map((port) => (
                     <p key={port.port} className="text-[10px] text-fg-muted leading-snug break-words">
@@ -393,7 +430,7 @@ export function TaskDetailDrawer() {
                       onClick={() => selectTask(downstream.taskId)}
                       className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-info-fg cursor-pointer max-w-full truncate"
                     >
-                      {downstream.title} · {downstream.status}
+                      {downstream.title} · {boardTaskStatusText(downstream.status)}
                     </button>
                   ))}
                 </div>
@@ -401,12 +438,13 @@ export function TaskDetailDrawer() {
               {workContext.availableActions.length > 0 && (
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {workContext.availableActions.map((action) => {
-                    const report = action.targetKind === 'artifact'
-                      ? assets.find((asset) => asset.id === action.targetId && asset.projectId === task.projectId)
-                      : null
-                    const linkedTask = action.targetKind === 'task' && action.targetId !== task.id &&
-                      tasks.find((item) => item.id === action.targetId && item.projectId === task.projectId)
-                    const disabled = stale || (!report && !linkedTask)
+                    const { report, linkedTask, isProjectAction, disabled } = resolveTaskWorkAction(
+                      action,
+                      task,
+                      tasks,
+                      assets,
+                      stale
+                    )
                     return (
                       <button
                         key={action.kind + '-' + action.targetId}
@@ -418,6 +456,16 @@ export function TaskDetailDrawer() {
                           if (report) void window.ade.shell.openPath(report.filePath).catch(() =>
                             setBannerFeedback({ tone: 'error', text: '无法打开检查报告，请核实文件是否存在' })
                           )
+                          if (action.kind === 'reconcile_stop') {
+                            document.getElementById('task-quick-actions')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                            window.setTimeout(() => {
+                              document.querySelector<HTMLTextAreaElement>('#task-quick-actions textarea[placeholder^="核实说明"]')?.focus()
+                            }, 350)
+                          }
+                          if (action.kind === 'reauthorize_input') {
+                            document.getElementById('d5d-input-ports')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                          }
+                          if (isProjectAction) openTaskWorkProjectChat()
                         }}
                         className="px-2 py-0.5 rounded-md border border-border bg-panel text-[10px] text-fg-subtle cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
@@ -450,6 +498,8 @@ export function TaskDetailDrawer() {
               )}
             </section>
           )}
+
+          <TaskDiscussionPanel key={`${task.projectId}:${task.id}`} task={task} />
 
           {quality && quality.checks.length > 0 && (
             <section aria-label="质量检查" className="rounded-xl bg-surface border border-border p-3 space-y-2">
@@ -521,6 +571,7 @@ export function TaskDetailDrawer() {
             )}
           </section>
 
+          <div id="task-quick-actions">
           <QuickActions
             task={task}
             capability={capability}
@@ -537,6 +588,7 @@ export function TaskDetailDrawer() {
               })
             }}
           />
+          </div>
 
           {/* 05D D4：工作流任务的运行面板（修订 / 清单进度 / 回执 / 候选与当前可用动作） */}
           {task.execution?.executorId === WORKFLOW_KIT_EXECUTOR_ID && (

@@ -4,24 +4,26 @@
  *
  * 产出：一个便携目录（dist/TK-Money-ADE-<version>-win32-x64），包含
  *   - Electron 官方运行时（来自本仓 node_modules/electron/dist）
- *   - resources/app/：构建产物 out/ + 精简后的生产依赖 + package.json
- *   - resources/dsh-runtime/：经 stage-dsh-runtime.mjs 固定的内置 DSH + 独立 Node 24
- *   - BUILD-INFO.json：本次打包的输入来源与校验值
+ *   - resources/app/：构建产物 out/ + package.json dependencies 的实际生产闭包
+ *   - resources/node/bin/node.exe：默认 shared 契约下全应用唯一一份共享 Node 24.22.3（win32-x64，固定 SHA256）
+ *   - resources/dsh-runtime/：经 stage-dsh-runtime.mjs 固定的内置 DSH（默认 nodeSource=shared，仅 JS 依赖）
+ *   - BUILD-INFO.json：本次打包的输入来源、共享 Node 路径/哈希与校验值（shared 模式不哈希 dsh-runtime/node）
  *
  * 明确边界：
  *   - 这是**便携目录**（可选 --zip 生成 zip），不是 NSIS/MSI 安装器，也不做自动更新/签名。
- *   - 只允许 Windows x64；其它平台需先固定来源并单独验收。
- *   - 缺构建产物 out/、Electron 运行时或未通过校验的内置 DSH 时一律失败，不生成半成品。
+ *   - 打包只支持 Windows x64（未在 Windows 真机完成本版打包验收）；shared 契约校验函数跨平台可测。
+ *   - 缺构建产物 out/、Electron 运行时、共享 Node 或未通过校验的内置 DSH 时一律失败，不生成半成品。
  *   - 不改写仓库 package.json，不安装新依赖。
  *
  * 用法：
- *   node scripts/package-windows.mjs --check [--dsh-runtime <dir>] [--allow-missing-provenance]
- *   node scripts/package-windows.mjs [--out <dir>] [--dsh-runtime <dir>] [--allow-missing-provenance] [--zip]
+ *   node scripts/package-windows.mjs --check [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance]
+ *   node scripts/package-windows.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip]
  */
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -59,12 +61,54 @@ function isInside(parent, child) {
   return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
-function parseArgs(argv) {
+export function resolveSharedNodeBinaryPath(options = {}) {
+  if (options.sharedNode) return resolve(options.sharedNode)
+  const dir = resolve(options.sharedNodeDir ?? join(REPO_ROOT, 'resources', 'node'))
+  return join(dir, 'bin', 'node.exe')
+}
+
+export function buildDshNodeBuildInfo({ runtimeTarget, manifest, sharedNodeTargetPath }) {
+  if (manifest?.nodeSource === 'shared') {
+    const sharedSha = sha256File(sharedNodeTargetPath)
+    return {
+      sharedNode: {
+        path: 'resources/node/bin/node.exe',
+        relativeToResources: 'node/bin/node.exe',
+        version: manifest.node ?? null,
+        sha256: sharedSha,
+        bytes: statSync(sharedNodeTargetPath).size
+      },
+      dshRuntimeNode: {
+        nodeSource: 'shared',
+        nodeExecutable: 'shared',
+        nodeExeSha256: sharedSha,
+        sharedNodeSha256: sharedSha
+      }
+    }
+  }
+  const relExe = String(manifest?.nodeExecutable ?? 'node.exe')
+  if (isAbsolute(relExe) || relExe.split(/[\\/]/).includes('..')) {
+    throw new Error(`非法私有 nodeExecutable 相对路径：${relExe}`)
+  }
+  const privateExe = join(runtimeTarget, ...relExe.split(/[\\/]/))
+  return {
+    sharedNode: null,
+    dshRuntimeNode: {
+      nodeSource: manifest?.nodeSource ?? 'private',
+      nodeExecutable: relExe,
+      nodeExeSha256: sha256File(privateExe)
+    }
+  }
+}
+
+export function parseArgs(argv) {
   const options = {
     check: false,
     zip: false,
     out: null,
     dshRuntime: join(REPO_ROOT, 'resources', 'dsh-runtime'),
+    sharedNodeDir: join(REPO_ROOT, 'resources', 'node'),
+    sharedNode: null,
     allowMissingProvenance: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -82,12 +126,26 @@ function parseArgs(argv) {
       if (!value) fail('--dsh-runtime 需要目录参数')
       options.dshRuntime = resolve(REPO_ROOT, value)
       i += 1
+    } else if (arg === '--shared-node-dir') {
+      const value = argv[i + 1]
+      if (!value) fail('--shared-node-dir 需要目录参数')
+      options.sharedNodeDir = resolve(REPO_ROOT, value)
+      i += 1
+    } else if (arg === '--shared-node') {
+      const value = argv[i + 1]
+      if (!value) fail('--shared-node 需要文件路径')
+      options.sharedNode = resolve(REPO_ROOT, value)
+      i += 1
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         [
           '用法:',
-          '  node scripts/package-windows.mjs --check [--dsh-runtime <dir>] [--allow-missing-provenance]',
-          '  node scripts/package-windows.mjs [--out <dir>] [--dsh-runtime <dir>] [--allow-missing-provenance] [--zip]'
+          '  node scripts/package-windows.mjs --check [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance]',
+          '  node scripts/package-windows.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip]',
+          '说明:',
+          '  默认 shared 契约：共享 Node 位于 resources/node/bin/node.exe（由 --shared-node-dir/bin/node.exe 或 --shared-node 提供），',
+          '  dsh-runtime manifest 为 nodeSource="shared"、nodeExecutable="shared"，宿主经 ADE_DSH_NODE_EXECUTABLE / options.sharedNodeExecutable 注入路径。',
+          '  BUILD-INFO 记录共享 Node 路径与固定 SHA256，不再对 dsh-runtime/node 求哈希；旧私有 Node manifest 仍向后兼容。'
         ].join('\n')
       )
       process.exit(0)
@@ -148,13 +206,21 @@ function preflight(options) {
   facts.electronVersion = electronVersion
 
   const runtimeDir = resolve(options.dshRuntime)
+  const sharedNodeSource = resolveSharedNodeBinaryPath(options)
   const runtimeCheck = verifyStagedRuntime(runtimeDir, {
-    allowMissingProvenance: options.allowMissingProvenance
+    allowMissingProvenance: options.allowMissingProvenance,
+    sharedNodeExecutable: sharedNodeSource
   })
   for (const problem of runtimeCheck.problems) problems.push(`内置 DSH 暂存件校验失败：${problem}`)
   facts.dshRuntimeDir = runtimeDir
   facts.dshRuntimeManifest = runtimeCheck.manifest
   facts.dshRuntimeWarnings = runtimeCheck.warnings
+  facts.dshRuntimeIsShared = runtimeCheck.nodeSource === 'shared'
+  facts.sharedNodeSource = sharedNodeSource
+  facts.sharedNodeDir = resolve(options.sharedNodeDir ?? join(REPO_ROOT, 'resources', 'node'))
+  if (facts.dshRuntimeIsShared && isInside(runtimeDir, sharedNodeSource)) {
+    problems.push(`共享 Node 不能放在 dsh-runtime 目录内：${sharedNodeSource}`)
+  }
 
   return { problems, facts }
 }
@@ -320,11 +386,22 @@ function assemble(options, facts) {
     copyDir(dep.sourceDir, target)
   }
 
-  info('3/4 复制并核对 resources/dsh-runtime')
+  info('3/4 复制共享 Node 与 resources/dsh-runtime 并核对')
+  const sharedNodeTarget = join(outDir, 'resources', 'node', 'bin', 'node.exe')
+  if (facts.dshRuntimeIsShared) {
+    mkdirSync(dirname(sharedNodeTarget), { recursive: true })
+    copyFileSync(facts.sharedNodeSource, sharedNodeTarget)
+    if (process.platform !== 'win32') chmodSync(sharedNodeTarget, 0o755)
+    const nodeLicenseSrc = join(facts.sharedNodeDir, 'LICENSE')
+    if (existsSync(nodeLicenseSrc)) copyFileSync(nodeLicenseSrc, join(outDir, 'resources', 'node', 'LICENSE'))
+    const nodeProvSrc = join(facts.sharedNodeDir, 'node-provenance.json')
+    if (existsSync(nodeProvSrc)) copyFileSync(nodeProvSrc, join(outDir, 'resources', 'node', 'node-provenance.json'))
+  }
   const runtimeTarget = join(outDir, 'resources', 'dsh-runtime')
   copyRuntimeWithProgress(facts.dshRuntimeDir, runtimeTarget)
   const copiedRuntime = verifyStagedRuntime(runtimeTarget, {
-    allowMissingProvenance: options.allowMissingProvenance
+    allowMissingProvenance: options.allowMissingProvenance,
+    sharedNodeExecutable: facts.dshRuntimeIsShared ? sharedNodeTarget : undefined
   })
   if (!copiedRuntime.ok) {
     fail(`复制后的内置 DSH 校验失败：\n${copiedRuntime.problems.join('\n')}`)
@@ -333,11 +410,16 @@ function assemble(options, facts) {
   info('4/4 写入 BUILD-INFO.json')
   const manifestSha = sha256File(join(runtimeTarget, 'manifest.json'))
   const provenancePath = join(runtimeTarget, 'provenance.json')
+  const nodeBuildInfo = buildDshNodeBuildInfo({
+    runtimeTarget,
+    manifest: copiedRuntime.manifest,
+    sharedNodeTargetPath: sharedNodeTarget
+  })
   const buildInfo = {
     schemaVersion: 1,
     artifactKind: 'windows-x64-portable-directory',
     installer: false,
-    note: '最小便携发行目录（非 NSIS/MSI 安装器、无签名与自动更新）；干净 Windows 机器验收另计。',
+    note: '最小便携发行目录（非 NSIS/MSI 安装器、无签名与自动更新）；默认共享一份 Node（resources/node/bin/node.exe），宿主通过 ADE_DSH_NODE_EXECUTABLE 或 options.sharedNodeExecutable 注入；干净 Windows 机器验收另计。',
     packagedAt: new Date().toISOString(),
     packageName: repoPkg.name,
     version: repoPkg.version,
@@ -353,6 +435,7 @@ function assemble(options, facts) {
       }))
     },
     productionDependencies: closure.map((dep) => ({ name: dep.name, version: dep.version })),
+    sharedNode: nodeBuildInfo.sharedNode,
     dshRuntime: {
       manifest: copiedRuntime.manifest,
       manifestSha256: manifestSha,
@@ -360,9 +443,7 @@ function assemble(options, facts) {
       entrySha256: sha256File(
         join(runtimeTarget, String(copiedRuntime.manifest?.entry ?? 'node_modules/@deepseek-ai/dsh/lib/bin.js'))
       ),
-      nodeExeSha256: sha256File(
-        join(runtimeTarget, String(copiedRuntime.manifest?.nodeExecutable ?? 'node.exe'))
-      )
+      ...nodeBuildInfo.dshRuntimeNode
     }
   }
   writeFileSync(join(outDir, 'BUILD-INFO.json'), JSON.stringify(buildInfo, null, 2) + '\n', 'utf8')
@@ -385,7 +466,8 @@ function assemble(options, facts) {
     join(outDir, 'resources', 'app', 'out', 'main', 'index.js'),
     join(outDir, 'resources', 'app', 'out', 'main', 'utility.js'),
     join(outDir, 'resources', 'dsh-runtime', 'manifest.json'),
-    join(outDir, 'BUILD-INFO.json')
+    join(outDir, 'BUILD-INFO.json'),
+    ...(copiedRuntime.nodeSource === 'shared' ? [sharedNodeTarget] : [])
   ]
   const missing = expected.filter((file) => !existsSync(file))
   if (missing.length > 0) fail(`打包自检失败，缺少：${missing.join(', ')}`)
@@ -409,7 +491,7 @@ function main() {
       process.exit(1)
     }
     info(
-      `预检通过：Electron ${facts.electronVersion ?? '未知'}；内置 DSH ${facts.dshRuntimeManifest?.package}@${facts.dshRuntimeManifest?.version}（Node ${facts.dshRuntimeManifest?.node} / ${facts.dshRuntimeManifest?.platform}）`
+      `预检通过：Electron ${facts.electronVersion ?? '未知'}；内置 DSH ${facts.dshRuntimeManifest?.package}@${facts.dshRuntimeManifest?.version}（Node ${facts.dshRuntimeManifest?.node} / ${facts.dshRuntimeManifest?.platform} / ${facts.dshRuntimeIsShared ? `shared ${facts.sharedNodeSource}` : 'private runtime 内 Node'}）`
     )
     return
   }
@@ -420,6 +502,6 @@ function main() {
   assemble(options, facts)
 }
 
-if (process.argv[1]?.endsWith(SCRIPT) || process.argv[1]?.endsWith('package-windows.mjs')) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main()
 }

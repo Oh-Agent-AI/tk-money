@@ -266,9 +266,9 @@
 
 ## D5-D · 动态任务看板、任务评论与工作交接
 
-状态：已开始实施。本批完成 D-A 只读看板与 D-B 质检/计划差异的离线实现；D-C 评论、D-D 交接与 D-E 联合验收尚未开始（等待 DE-Base/E1 共享消息入口）。
+状态：离线实现 D-A 只读看板、D-B 质检/计划差异、DE-Base 共享消息基础、D-C 任务评论与 D-D 工作交接；D-E 联合验收、真实投递与跨 Agent 接力仍待 D5-E（E2/E4/E7）落地。
 
-基线：`dev` `87d6451`，`SCHEMA_VERSION=45`（v45 为 D5-C `task_quality_reviews_v45`）；D5-D 本批未新增迁移。
+基线：`dev` `b18d4a9`（含 D5-C 至 C-12），`SCHEMA_VERSION=47`；v47 `team_discussion_and_handoff_v47` 新增共享成员/消息/变更序列/项目同步设置与交接快照表。
 
 | 项目 | 证据 |
 |---|---|
@@ -307,6 +307,87 @@
 
 ### D5-D 未完成 / 边界
 
-- D-C 任务评论/回复/引用/时间线、D-D 工作交接与 D-E 联合验收未实施；共享消息表与 DE-Base 仍待按 D5-E §3 落地。
 - 计划改图预览差异尚未提供独立预览入口，当前仅从成功回执投影前后差异与历史；被拒/过期提议不进入历史。
 - 桌面实际操作（HD1–HD5）与真实 Runtime 接力尚未执行；本批未产生真实调用费用。
+
+
+## D5-D 后续批次（DE-Base / D-C / D-D）
+
+分支：`feature/v1.5-d5-d`，基线 `b18d4a9`；迁移 `SCHEMA_VERSION=47`（`team_discussion_and_handoff_v47`）。
+
+| 项目 | 证据 |
+|---|---|
+| DE-Base 共享基础 | `team_members`（每项目唯一 user/manager）、`team_messages`（唯一正文、`seq` 唯一约束）、`team_changes`（`changeSeq` 变更序列）、`team_project_settings`（新项目默认同步，老项目默认任务内且启用后不追溯）；`team_messages` 幂等键含 `operationKind + principalId + clientRequestId`，同请求同内容返回原回执、异内容 `REQUEST_CONFLICT` |
+| D-C 评论与时间线 | `sendTeamMessage` 严格拒绝额外字段（作者、角色、系统署名、审批结果等）与跨项目任务/运行/成员/产物；评论/回复/引用统一落 `team_messages`，回复继承父消息与任务交集可见性；受限工单强制留原受众，显式公开返回 `PUBLISH_RESTRICTED_CONTENT` 且不落第二份；`listTaskMessages` / `listProjectMessages` 分页游标稳定；`TASKS_TIMELINE` 合并消息与审计系统事件，系统事件不计讨论数 |
+| D-D 交接 | `buildTaskHandoff` 从 Task/Run/Checkpoint/资产/质检/预占/租约/评论事实只读重建，不调用模型；`recordTaskHandoff` 以 `taskId + runId + assignmentVersion + eventId` 去重并保留旧交接为历史；`TASKS_HANDOFF` 返回当前与历史；验收退回事务内生成交接 |
+| 看板与界面 | 看板摘要读取真实讨论数与交接标志；任务详情新增「讨论与动态」「交接与证据」面板，评论失败保留草稿与同一请求 ID，无 E4 不提供请求 Agent 回复 |
+| IPC/宿主 | 新增 `TEAM_MEMBERS`、`TEAM_LIST`、`TEAM_SEND`、`TEAM_CHANGES`、`TEAM_PUBLISH_REFERENCE`、`TASKS_TIMELINE`、`TASKS_HANDOFF`，贯穿 shared/preload/main/utility；作者与身份由宿主派生 |
+
+### 后续批次验收用例对照
+
+| ID | 覆盖 |
+|---|---|
+| BD11 | 新旧项目默认成员/消息/变更实体唯一；重复初始化无重复成员、消息或投递；索引齐全 |
+| BD12 | 受限工单评论不公开、显式公开被拒；老项目默认任务内，启用同步不追溯旧评论 |
+| BD13 | 双击/重试同回执；同请求 ID 改正文 `REQUEST_CONFLICT` |
+| BD14 | @文本、代码块、审批 JSON 只增评论；任务状态、Bot 消息、审批、运行、审计、费用计数不变 |
+| BD15 | 回复继承范围；分页不重不漏；同毫秒稳定；系统事件去重且不计讨论数 |
+| BD16 | 伪造作者/额外字段、跨项目任务/运行/成员/产物被拒且零落库 |
+| BD17 | 受限评论公开被拒且无重复副本；任务视图仍见原消息 |
+| BD18 | 重启后按 `afterChangeSeq` 补拉，无重复正文/推理/运行 |
+| BD19 | 同卡多 Run 消息不重复；时间线与看板讨论数只计一次，来源 key 可追 |
+| BD20 | 中断/未知外部请求/预占/停止阻断进入交接，只读打开零新增业务记录，正式下一步优先停止对账 |
+| BD21 | 换版/新分派后旧交接标历史并给失效原因，当前交接使用最新版本 |
+| BD22 | 重启后从存量事实重建交接，未知不编造，零 LLM、零新增运行/交接/Bot 消息 |
+| BD23 | 同来源重放不重复交接；退回新反馈不被旧交接覆盖，旧交接保留为历史 |
+
+### 后续批次验证命令与结果
+
+环境：macOS，Node `v24.22.3`，PATH 含 `/tmp/tk-review-bin`。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | 通过 |
+| `pnpm run build` | 通过 |
+| `pnpm test v15-05d-d5-d-team-handoff` | 13/13 通过 |
+| `pnpm test v15-05d-d5` | 20 文件 212/212 通过 |
+| `pnpm test db-migration src/renderer/src` | 58 文件 421/421 通过 |
+| 全量 `pnpm test` | 258 文件通过 / 2 跳过 / 3 失败，2564 通过 / 4 跳过 / 2 失败；2 项为既有基线失败（`r4-aa08-executor-wiring` macOS `/var` 路径断言、`rel-05-native-resources` 固定时钟租约断言）；1 个文件因临时盘满 `ENOSPC`，清理后单跑 `cost-reservation-rpc` 2/2 通过；修正测试迁移号后单跑 `runtime-executor-integration` 6/6 通过 |
+
+### 后续批次未完成 / E 依赖
+
+- BD24–28、HD3–HD5 与 BD29–33 需要 D5-E E2/E4/E7（投递、原生会话续接、团队记忆/简报）才能验收；本批只完成本地共享消息、任务/项目投影与交接，不宣称 Agent 已收到/已读、群内投递或跨 Agent 原生续接。
+- 请求 Agent 回复在没有 E4 时返回 `E4_NOT_AVAILABLE` 并在界面隐藏；未实现 `team_deliveries` 投递执行器与消费游标。
+- 计划改图预览差异仍仅有成功回执历史；桌面 HD1–HD6 与真实 Runtime 接力未执行。
+
+
+## D5-D 第二轮代码复审修复（D5D-06～D5D-09）
+
+基线：`feature/v1.5-d5-d` 提交 `c7a4f3e`；修复在未提交工作区完成，未改 `SCHEMA_VERSION`（仍为 47）。
+
+| 编号 | 根因与修复 | 回归证据 |
+|---|---|---|
+| D5D-06 | 原 `validateArtifactRefs` 只校验项目、版本和摘要，公开路径只看当前任务是否挂工单。现复用 `getWorkerArtifactShare` / `listWorkerArtifactShares` 与 WorkerScope 状态，核对来源任务、版本摘要、share 目标与 active 状态、引用任务及当前身份；受限来源或授权不明时显式公开整次返回 `PUBLISH_RESTRICTED_CONTENT`，任务内无权限引用不写入。项目群读取按当前来源与授权重新过滤，撤权后来源变化不会经缓存列表继续暴露；任务内列表、`getTeamMessageById` 与任务时间线剥离失效 `artifactRefs` 并保留合法正文 | 新增受限来源无 share、有效 share、错误目标任务、错误 Scope、撤权、分页游标、来源后转受限等回归；Electron 真实 `TEAM_SEND`/`TEAM_LIST` 验证群列表不含受限 ID、正文或摘要 |
+| D5D-07 | 原发送与 `publishTeamMessageReference` 各自判断可见性，二次公开只看当前任务与同步开关。现统一由 `resolveEffectiveMessageVisibility` 计算任务、父消息链、产物/Share、同步设置和当前 actor；`send` 显式公开、二次公开与项目群读取共用。父任务内或父链受限时显式公开返回 `blocked` 且不写消息/变更；非显式回复仍继承父范围，父公开后同一回复可公开且保持同 `messageId` | `team-handoff` 24 项通过；Electron 验证父仅任务内时显式回复与二次公开均被拒，父公开后回复以原 ID 入群且群列表只有一条 |
+| D5D-08 | 原二次公开未使用 `clientRequestId`。现以 `(projectId, 'publish', principalId, clientRequestId)` 为独立命名空间，在 `audit_logs` 保存确定性幂等回执账本，与原 `team_messages` 的 `message` 幂等键隔离。账本与原消息 revision、`team_changes` 更新在同一事务提交；同请求同内容返回原回执，异内容抛 `REQUEST_CONFLICT`，新请求重复公开不产生新 revision/变更，账本断线重启后保留 | 单测覆盖关闭并重开 SQLite 重放、原 TaskSend 重放不冲突、异正文冲突；Electron 应用关闭重启后原请求返回原回执且 `team_changes` 数不增 |
+| D5D-09 | 原面板无任务 key、加载与分页直接写当前 state，旧请求与旧发送回执可覆盖新任务或清新草稿。现抽屉按 `projectId:task.id` 重挂载，并新增 `TaskDiscussionController`：`generation/refreshSeq/moreSeq/sendSeq` 与任务/筛选核对覆盖首次加载、筛选、属性刷新、发送后刷新、分页、错误和草稿继续输入；组件卸载才 `dispose()`，普通任务状态刷新不误取消发送 | 新增 15 个可控 Promise 乱序测试；Electron 主进程临时包装真实 `TASKS_TIMELINE`/`TASKS_HANDOFF` handler，捕获 A 两条响应并延迟，切换到 B 显示后再释放，B 的评论与返工交接保持正确 |
+
+### 第二轮验证命令与结果
+
+环境：macOS，Node `v24.22.3`，测试 PATH 含 `/tmp/tk-review-bin`。
+
+| 命令 | 结果 |
+|---|---|
+| `pnpm run typecheck` | Node、Web 通过 |
+| 定向合并测试（team-handoff、board-views、V47 迁移、review-reject、讨论控制器、讨论面板、抽屉、卡片文案、board store） | 9 文件 89/89 通过 |
+| `pnpm test v15-05d-d5-d board-stages board-collaboration v15-02-collaboration-card r4-aa08-collaboration db-migration` | 27 文件 125/125 通过 |
+| 全量 `pnpm test`（独立 TMPDIR，含 ffmpeg） | 267 文件中 262 通过、2 跳过、3 失败；测试 2604 通过 / 4 跳过 / 3 失败。2 项为既有基线失败（`r4-aa08-executor-wiring` macOS 路径断言、`rel-05-native-resources` 固定时钟租约断言）；第 3 项 `codex-app-server-session` 的 MCP ready 时序断言在随后三文件独立复跑时 18/18 通过，独立复跑全组仅剩上述 2 项基线失败 |
+| `pnpm run build` 与 `pnpm run package:darwin` | 通过；生成 `dist/TK-Money-ADE-0.1.0-darwin-x64/TK-Money-ADE.app`（ad-hoc 签名） |
+| 新包 Electron 二轮业务与竞态脚本 `/tmp/d5d-round2-e2e.mjs` | 11/11 检查通过，含真实 IPC、应用重启重放和主进程 IPC 延迟下的 A→B 切换；`pageErrors=[]`、`consoleErrors=[]`。报告 `/tmp/d5d-round2-e2e/report.json` |
+| 新包原视觉脚本 `/tmp/d5d-visual-review.mjs` | 8/8 检查通过，`pageErrors=[]`、`consoleErrors=[]`，1080 宽度横向溢出 0；截图 `/tmp/d5d-visual-review/` |
+
+### 第二轮后剩余边界
+
+- D5D-05 的部分恢复/重新授权动作仍以定位既有入口为主；改图预览独立入口仍未实现（P2）。
+- 未启动 D5-E：@Agent 投递、消费游标、原生 Session 续接、跨 Agent 记忆摘要与真实群聊接力仍未实现，无 E4 的 Agent 回复请求继续返回 `E4_NOT_AVAILABLE`。
+- 本轮 Electron 验收未调用真实外部模型、未产生模型费用。

@@ -24,7 +24,7 @@ interface BoardCardProps {
   attention?: boolean
   /** V1.5-02 扩展卡片协作行（主责人 / 实际 Runtime / 活跃协作者数）；boardCollaboration 开启时提供 */
   collaboration?: CollaborationLine | null
-  /** D5-D 只读看板摘要：关键原因与依赖/输入/检查计数 */
+  /** D5-D 只读看板摘要：关键原因与讨论/交接计数 */
   workSummary?: TaskBoardSummaryView | null
 }
 
@@ -107,7 +107,7 @@ export function BoardCard({
         </div>
       )}
 
-      {(attention || stageNote) && (
+      {(!workSummary || !workReason) && (attention || stageNote) && (
         <p className="text-[10px] leading-snug flex items-start gap-1 text-fg-muted">
           {attention && (
             <span

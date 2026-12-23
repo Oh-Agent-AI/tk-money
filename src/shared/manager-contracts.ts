@@ -9,7 +9,7 @@
  */
 import type { OkrDraftKr, PlanLearning, PlanPreviewItem, TaskPriority } from './contracts'
 import type { AgentRole, RuntimeBinding, RuntimeInfo } from './contracts'
-import type { CostAuthorization } from './cost-authorization'
+import type { CostAuthorization, CostBillingMode } from './cost-authorization'
 
 // ==================== §7.1 数字分类 ====================
 
@@ -114,6 +114,139 @@ export type ManagerAction =
     }
   | { kind: 'request_approval'; payload: { subject: string; detail: string } }
   | { kind: 'propose_memory'; payload: { content: string; rationale: string } }
+  | { kind: 'team_member_invite'; payload: TeamMemberInvitePayload }
+  | { kind: 'team_member_deactivate'; payload: TeamMemberDeactivatePayload }
+
+export type TeamMemberInviteMode = 'discuss' | 'work'
+export type TeamMemberDeactivationStrategy = 'wait' | 'handoff' | 'cancel'
+
+/** D5-E E3 组队邀请载荷（模型提案不含 projectId，宿主绑定后由 projectId 限定项目）。 */
+export interface TeamMemberInvitePayload {
+  displayName: string
+  role?: string
+  responsibility?: string
+  runtimeId?: string
+  scope?: string
+  reason?: string
+  mode?: TeamMemberInviteMode
+  discussOnly?: boolean
+  reuseExisting?: boolean
+  separateIdentity?: boolean
+  parallelReason?: string
+  requestId?: string
+  tools?: string[]
+  estimatedCostUsd?: number
+}
+
+export interface TeamMemberDeactivatePayload {
+  memberId: string
+  strategy: TeamMemberDeactivationStrategy
+  handoffToMemberId?: string
+  reason?: string
+  requestId?: string
+}
+
+export type TeamMemberManualRouteAction =
+  | 'manual_invite'
+  | 'team_discussion'
+  | 'confirm_plan'
+  | 'configure_runtime'
+  | 'approve_budget'
+  | 'manual_assign'
+
+export interface TeamMemberManualRoute {
+  action: TeamMemberManualRouteAction
+  label: string
+  detail: string
+}
+
+export interface TeamMemberSummary {
+  memberId: string
+  shortId: string
+  displayName: string
+  role: string
+  responsibility: string
+  runtimeId: string
+  scope: string
+  status: 'active' | 'inactive'
+  mentionLabel: string
+}
+
+export interface TeamMemberInviteResult {
+  kind: 'team_member_invite'
+  memberId: string
+  shortId: string
+  displayName: string
+  role: string
+  responsibility: string
+  runtimeId: string
+  scope: string
+  /** 邀请或复用的原因 */
+  reason: string
+  estimatedCostUsd: number
+  costPossibility: string
+  billingMode: CostBillingMode | null
+  disposition: 'created' | 'reused' | 'replayed'
+  created: boolean
+  reused: boolean
+  replayed: boolean
+  status: 'active' | 'inactive'
+  mode: TeamMemberInviteMode
+  discussOnly: boolean
+  tools: string[]
+  readiness: 'ready' | 'discussion_only' | 'pending_runtime' | 'pending_budget'
+  readinessReason: string
+  runtimeStatus: 'ready' | 'unavailable'
+  budgetStatus: 'ok' | 'unconfirmed' | 'insufficient'
+  managerEnabled: boolean
+  autoExecutionAllowed: boolean
+  reasonCode: string | null
+  notices: string[]
+  manualRoutes: TeamMemberManualRoute[]
+  mentionLabel: string
+  sameNameMembers: TeamMemberSummary[]
+  effects: {
+    inferenceCalls: number
+    processesStarted: number
+    scopesCreated: number
+    leasesAcquired: number
+    browserTabsAssigned: number
+  }
+  createdAt: string
+}
+
+export interface TeamMemberDeactivationResult {
+  kind: 'team_member_deactivate'
+  memberId: string
+  shortId: string
+  displayName: string
+  responsibility: string
+  strategy: TeamMemberDeactivationStrategy
+  outcome: 'deactivated' | 'waiting' | 'already_inactive'
+  status: 'active' | 'inactive'
+  alreadyInactive: boolean
+  deactivated: boolean
+  handoffToMemberId: string | null
+  reason: string
+  strategyReason: string
+  inFlight: {
+    tasks: Array<{ taskId: string; title: string; status: string }>
+    runs: Array<{ runId: string; taskId: string; status: string }>
+    scopeIds: string[]
+    leaseIds: string[]
+  }
+  resolved: {
+    cancelledTaskIds: string[]
+    reassignedTaskIds: string[]
+    cancelledRunIds: string[]
+    closedScopeIds: string[]
+    releasedLeaseIds: string[]
+    remainingHeldLeaseIds: string[]
+  }
+  historicalMessagesPreserved: boolean
+  mentionLabel: string
+  createdAt: string
+}
 
 export type ManagerActionKind = ManagerAction['kind']
 
@@ -161,6 +294,8 @@ export interface ManagerActionReceipt {
   reason?: string
   /** 因宿主校验被拒绝时的字段级问题；其余情况省略 */
   issues?: ManagerActionIssue[]
+  /** 宿主执行器返回的结构化结果（如组队/停用回执），随账本持久化并在重放时原样返回 */
+  data?: unknown
 }
 
 /** 只读查询可调用的工具（宿主执行；与有副作用的 ManagerAction 分开） */
@@ -209,6 +344,8 @@ export interface ManagerPolicy {
   autoRecoverFailedTasks: boolean
   maxRecoveryAttempts: number
   maxAdditionalTasks: number
+  /** D5-E E3：是否允许受控 Manager 自动组队/停用成员；可选字段兼容旧设置，缺省视为关闭 */
+  autoTeamMemberLifecycle?: boolean
 }
 
 /** 未配置时默认全关：Manager 退回「只提案」模式（最小权限） */
@@ -234,7 +371,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   review_delivery: 'pre_authorized',
   resolve_blocker: 'pre_authorized',
   request_approval: 'auto',
-  propose_memory: 'auto'
+  propose_memory: 'auto',
+  team_member_invite: 'pre_authorized',
+  team_member_deactivate: 'pre_authorized'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================

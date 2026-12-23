@@ -14,7 +14,8 @@ describe('session runtime options', () => {
       'cli_codex',
       'cli_zcode',
       'cli_mcode',
-      'cli_agy'
+      'cli_agy',
+      'cli_kimi'
     ])
     for (const option of AGENT_SESSION_RUNTIME_OPTIONS) {
       expect(option.label.trim()).not.toBe('')
@@ -26,16 +27,17 @@ describe('session runtime options', () => {
   })
 
   it('names a model by its catalog label and falls back to the raw id', () => {
-    expect(sessionModelLabel('cli_dsh', 'deepseek-account/deepseek-flash')).toBe('DeepSeek V4.1 Flash')
+    expect(sessionModelLabel('cli_dsh', 'deepseek-account/deepseek-flash')).toBe('DeepSeek V4.1 Flash（账号）')
+    expect(sessionModelLabel('cli_dsh', 'deepseek-official/deepseek-flash')).toBe('DeepSeek V4.1 Flash')
     expect(sessionModelLabel('cli_codex', 'some/custom-model')).toBe('some/custom-model')
     expect(sessionModelLabel('cli_codex', '  ')).toBe('默认模型')
     expect(sessionModelLabel('cli_zcode', null)).toBe('模型在 ZCode 内选')
   })
 
   it('binds the catalog default when the model is left empty', () => {
-    // DSH 不带模型会落到要 API Key 的路由：留空必须是账号路由的默认模型
+    // DSH 默认走 API Key 路由（deepseek-official），对应密钥设置里的 API Key 与 Base URL
     const dshDefault = getAgentModelChoices('cli_dsh').find((choice) => choice.isDefault)
-    expect(dshDefault?.id).toBeTruthy()
+    expect(dshDefault?.id).toBe('deepseek-official/deepseek-flash')
     expect(resolveSessionModel('cli_dsh', '')).toBe(dshDefault?.id ?? null)
     expect(resolveSessionModel('cli_dsh', '   ')).toBe(dshDefault?.id ?? null)
     expect(resolveSessionModel('cli_dsh', null)).toBe(dshDefault?.id ?? null)

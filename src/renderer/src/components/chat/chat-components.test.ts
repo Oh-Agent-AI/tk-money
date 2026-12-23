@@ -1,0 +1,234 @@
+import { createElement, type ReactNode } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import type { BotMessage } from '@shared/contracts'
+import type { ChatBlock, MessageAuthor } from '@shared/chat/contracts'
+import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
+import { blockMeta } from '@shared/chat/presentation'
+import {
+  ConversationComposer,
+  resolveComposerEnterAction
+} from './ConversationComposer'
+import { RuntimePermissionCard } from './RuntimePermissionCard'
+import { MessageBlockRenderer } from './MessageBlockRenderer'
+import { SummaryDividerRow } from './SummaryDividerRow'
+import { MessageAuthorRow } from './MessageAuthorRow'
+
+vi.stubGlobal('window', {
+  localStorage: { getItem: () => null, setItem: () => {} },
+  ade: {
+    coordinator: { previewState: async () => null }
+  }
+})
+
+function bot(kind: BotMessage['kind'], overrides: Partial<BotMessage> = {}): BotMessage {
+  return {
+    id: `bot-${kind}`,
+    projectId: 'p1',
+    role: 'bot',
+    kind,
+    text: `正文-${kind}`,
+    plan:
+      kind === 'plan'
+        ? {
+            previewToken: 'tok-b4b',
+            projectId: 'p1',
+            prompt: '计划需求原文',
+            scope: {},
+            summary: '计划摘要',
+            totalEstimatedCostUsd: 1,
+            accountStageSnapshot: {},
+            warnings: [],
+            createdAt: '2026-12-23T00:00:00.000Z',
+            okrDraft: null,
+            items: []
+          }
+        : null,
+    preFlight: [],
+    actions: kind === 'needs_you' ? [{ id: 'a1', type: 'approve_publish', label: '批准', style: 'primary' }] as never : [],
+    taskId: null,
+    runId: null,
+    createdAt: '2026-12-23T00:00:00.000Z',
+    actedAt: null,
+    retrospectiveId: null,
+    generatedBy: 'Codex',
+    ...overrides
+  } as BotMessage
+}
+
+describe('ConversationComposer slots、键盘透传与字数提示', () => {
+  it('渲染 context/toolbar/footer slots，超限显示计数与明确提示而非静默置灰', () => {
+    const html = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        draft: '123456',
+        onDraftChange: () => undefined,
+        onSend: () => undefined,
+        canSend: true,
+        sending: false,
+        isRunning: false,
+        maxLength: 5,
+        contextSlot: createElement('div', { 'data-testid': 'ctx' }, '引用预览'),
+        toolbarSlot: createElement('div', { 'data-testid': 'tb' }, '工具栏'),
+        footerSlot: createElement('div', { 'data-testid': 'ft' }, '底栏')
+      })
+    )
+    expect(html).toContain('data-testid="ctx"')
+    expect(html).toContain('data-testid="tb"')
+    expect(html).toContain('data-testid="ft"')
+    expect(html).toContain('data-testid="composer-char-count"')
+    expect(html).toContain('6/5')
+    expect(html).toContain('已超出字数上限')
+    expect(html.split('<textarea').length - 1).toBe(1)
+  })
+
+  it('外部 onKeyDown 先消费 defaultPrevented 后不再发送；IME/Shift+Enter/在途均安全处理', () => {
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: false, defaultPrevented: true }, true, false)).toEqual({
+      preventDefault: false,
+      send: false
+    })
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: false, isComposing: true }, true, false).send).toBe(false)
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: true }, true, false).send).toBe(false)
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: false }, true, true).send).toBe(false)
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: false }, true, false)).toEqual({
+      preventDefault: true,
+      send: true
+    })
+  })
+})
+
+describe('RuntimePermissionCard 与卡片组件', () => {
+  it('pending 渲染绑定 sessionId+requestId 的选项与拒绝按钮；answered/expired 不再可点击', () => {
+    const base = {
+      kind: 'runtime_permission' as const,
+      sessionId: 'sess-42',
+      requestId: 'req-42',
+      title: '允许执行命令？',
+      summary: null,
+      options: [{ optionId: 'allow', name: '允许' }]
+    }
+    const pendingHtml = renderToStaticMarkup(
+      createElement(RuntimePermissionCard, { block: { ...base, state: 'pending' }, onAnswer: async () => undefined })
+    )
+    expect(pendingHtml).toContain('data-session-id="sess-42"')
+    expect(pendingHtml).toContain('data-state="pending"')
+    expect(pendingHtml).toContain('允许')
+    expect(pendingHtml).toContain('拒绝')
+
+    for (const state of ['answered', 'expired', 'cancelled'] as const) {
+      const html = renderToStaticMarkup(
+        createElement(RuntimePermissionCard, { block: { ...base, state }, onAnswer: async () => undefined })
+      )
+      expect(html).not.toContain('<button')
+    }
+  })
+
+  it('MessageBlockRenderer 对 15 种 ChatBlock 穷尽分发且不抛错', () => {
+    const bots: Record<string, BotMessage> = {
+      plan: bot('plan'),
+      approval: bot('needs_you'),
+      progress: bot('progress'),
+      report: bot('report'),
+      retrospective: bot('retro'),
+      summary: bot('summary')
+    }
+    const handoff: TaskHandoffRecordView = {
+      id: 'h1',
+      eventId: 'ev1',
+      taskId: 't1',
+      projectId: 'p1',
+      assignmentVersion: 1,
+      planVersion: 1,
+      previousAssignee: '旧成员',
+      previousRunId: null,
+      candidateArtifactId: null,
+      candidateVersionNo: null,
+      status: 'current',
+      invalidReason: null,
+      stopBlocked: false,
+      generatedAt: '2026-12-23T00:00:00.000Z',
+      dedupKey: 'k',
+      completed: [],
+      unknownInFlight: [],
+      remaining: [],
+      nextSteps: [],
+      sourceRefs: [],
+      zeroLlm: true,
+      storedStatus: 'current',
+      storedInvalidReason: null,
+      createdAt: '2026-12-23T00:00:00.000Z'
+    }
+    const samples: Record<ChatBlock['kind'], ChatBlock> = {
+      text: { kind: 'text', text: '文本正文', format: 'markdown' },
+      thought: { kind: 'thought', text: '思考内容', collapsedByDefault: true },
+      plan: { kind: 'plan', sourceMessageId: 'bot-plan' },
+      approval: { kind: 'approval', sourceMessageId: 'bot-approval' },
+      runtime_permission: {
+        kind: 'runtime_permission',
+        sessionId: 's1',
+        requestId: 'r1',
+        title: '权限',
+        summary: null,
+        state: 'pending'
+      },
+      progress: { kind: 'progress', sourceMessageId: 'bot-progress' },
+      report: { kind: 'report', sourceMessageId: 'bot-report' },
+      retrospective: { kind: 'retrospective', sourceMessageId: 'bot-retrospective' },
+      summary: { kind: 'summary', sourceMessageId: 'bot-summary' },
+      artifact_refs: {
+        kind: 'artifact_refs',
+        refs: [{ artifactId: 'art1', versionNo: 1, sha256: 'abc', shareId: null }]
+      },
+      handoff: { kind: 'handoff', handoffId: 'h1' },
+      tool_activity: {
+        kind: 'tool_activity',
+        sourceKind: 'agent_session',
+        sourceId: 'e1',
+        toolId: 'tc1',
+        label: '读取文件',
+        status: 'ok'
+      },
+      timeline_event: { kind: 'timeline_event', eventKind: 'change', sourceKey: 'k1', summary: '计划变更' },
+      quoted_message: {
+        kind: 'quoted_message',
+        quote: { messageId: 'm1', authorized: true, authorLabel: '作者', excerpt: '摘要', taskId: null }
+      },
+      status: { kind: 'status', text: '普通状态' }
+    }
+    expect(Object.keys(samples).sort()).toEqual(Object.keys(blockMeta).sort())
+    const assistant: MessageAuthor = { kind: 'agent', memberId: 'a1', displayName: '成员', canInspectProfile: false }
+    for (const kind of Object.keys(samples) as Array<ChatBlock['kind']>) {
+      const block = samples[kind]
+      const html = renderToStaticMarkup(
+        createElement(MessageBlockRenderer, {
+          author: kind === 'text' ? assistant : assistant,
+          block,
+          projectId: 'p1',
+          linkedBotMessages: bots,
+          linkedHandoffs: { h1: handoff },
+          onAnswerPermission: async () => undefined
+        })
+      )
+      expect(html.length, kind).toBeGreaterThan(0)
+    }
+  })
+
+  it('SummaryDividerRow 保留 generatedBy 展开与未生成原因两种形态', () => {
+    expect(renderToStaticMarkup(createElement(SummaryDividerRow, { message: bot('summary') }))).toContain('data-ok="true"')
+    expect(
+      renderToStaticMarkup(createElement(SummaryDividerRow, { message: bot('summary', { generatedBy: null }) }))
+    ).toContain('data-ok="false"')
+  })
+})
+
+describe('U09 MessageAuthorRow 孤儿作者', () => {
+  it('孤儿作者保留署名与 agent 身份但禁用打开资料按钮', () => {
+    const html = renderToStaticMarkup(
+      createElement(MessageAuthorRow, {
+        author: { kind: 'agent', memberId: null, displayName: '已删除成员快照名', canInspectProfile: false },
+        onOpenMember: vi.fn()
+      })
+    )
+    expect(html).not.toContain('<button')
+    expect(html).toContain('已删除成员快照名')
+  })
+})

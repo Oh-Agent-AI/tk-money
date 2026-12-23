@@ -2,18 +2,13 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type {
   AccountStage,
   AgentRole,
-  AgentSession,
-  AgentSessionEvent,
   AgentSessionEventRecord,
   AgentSessionPhase,
-  AgentSessionSendResult,
   AgentSessionStatusRecord,
-  AgentSessionSummary,
   AgentSessionSurface,
   AnalyzeBenchmarkInput,
   OpenAgentSessionInput,
   AppSettings,
-  BotProfile,
   BrowserBounds,
   BrowserViewState,
   CloseSprintInput,
@@ -65,6 +60,7 @@ import type {
 import type { CeoInboxMarkReadRequest } from '@shared/work-order-inbox-contracts'
 import type { WorkOrderSubmitEvidenceRequest } from '@shared/work-order-evidence-contracts'
 import type { WorkflowTaskActionInput } from '@shared/workflow-view-contracts'
+import type { TeamChangedHint, TeamDeliveryState, TeamPublishReferenceInput, TeamSend, TaskTimelineFilter } from '@shared/team-contracts'
 
 const api: AdeRendererApi = {
   projects: {
@@ -193,11 +189,76 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORK_CONTEXT, { projectId, taskId, runId }),
     planChangeHistory: (projectId: string, options?: { taskId?: string | null; planId?: string | null }) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_PLAN_CHANGE_HISTORY, { projectId, ...options }),
+    timeline: (projectId: string, taskId: string, options?: { filter?: TaskTimelineFilter; cursor?: string | null; limit?: number }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_TIMELINE, { projectId, taskId, ...options }),
+    handoff: (projectId: string, taskId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TASKS_HANDOFF, { projectId, taskId }),
     // 05D D4：工作流任务详情的只读状态视图与受控动作（宿主按任务归属再校验一遍）
     workflowStatus: (taskId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_STATUS, { taskId }),
     workflowAction: (input: WorkflowTaskActionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.TASKS_WORKFLOW_ACTION, input)
+  },
+
+  team: {
+    members: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBERS, { projectId }),
+    list: (input: {
+      projectId: string
+      taskId?: string | null
+      cursor?: string | null
+      beforeSeq?: number | null
+      latest?: boolean
+      limit?: number
+    }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
+    send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
+    changes: (projectId: string, afterChangeSeq?: number, limit?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_CHANGES, { projectId, afterChangeSeq, limit }),
+    incremental: (projectId: string, afterChangeSeq?: number, limit?: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_INCREMENTAL, { projectId, afterChangeSeq, limit }),
+    publishReference: (input: TeamPublishReferenceInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_PUBLISH_REFERENCE, input),
+    deliveries: (input: { projectId: string; memberId?: string; messageId?: string; contextKey?: string; states?: TeamDeliveryState[] }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES, input),
+    pumpDeliveries: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES_PUMP, { projectId }),
+    recoverDeliveries: (projectId?: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERIES_RECOVER, { projectId }),
+    reconcileDelivery: (input: {
+      deliveryId: string
+      outcome: 'processed' | 'retry' | 'failed' | 'cancelled'
+      turnRef?: string
+      replyText?: string
+      reasonCode?: string
+      lastError?: string
+    }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERY_RECONCILE, input),
+    managerPending: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_PENDING, { projectId }),
+    messageMemberReceipts: (input: { projectId: string; messageId: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MESSAGE_MEMBER_RECEIPTS, input),
+    group: (input: { projectId: string }) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_READ, input),
+    editGroup: (input: import('../shared/team-contracts').GroupEdit) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_EDIT, input),
+    inviteMember: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_INVITE, input),
+    deactivateMember: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE, input),
+    getMemorySettings: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET, { projectId }),
+    updateMemorySettings: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE, input),
+    onChanged: (listener: (hint: TeamChangedHint) => void) => {
+      const handler = (_event: IpcRendererEvent, hint: TeamChangedHint): void => listener(hint)
+      ipcRenderer.on(IPC_CHANNELS.TEAM_CHANGED, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.TEAM_CHANGED, handler)
+      }
+    }
+  },
+
+  member: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_LIST, { projectId }),
+    getDetail: (input: { projectId: string; memberId: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_GET, input),
+    saveProfile: (input: import('../shared/member-contracts').SaveMemberProfileInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_SAVE, input),
+    saveRuntimePreference: (input: import('../shared/member-contracts').SaveMemberRuntimePreferenceInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_RUNTIME_SAVE, input)
   },
 
   executor: {
@@ -213,8 +274,45 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SET_BINDING, input),
     clearProjectBinding: (projectId: string, agentRole: AgentRole) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
-    test: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_TEST, { runtimeId })
+    setupList: (options?: { refresh?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_LIST, options),
+    getSetup: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId }),
+    refreshSetup: (input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REFRESH, input),
+    setBinaryPath: (input: { runtimeId: RuntimeProviderId; binaryPath: string | null }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_SET_BINARY_PATH, input),
+    prepareInstall: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_PREPARE_INSTALL, { runtimeId }),
+    startInstall: (input: { planId: string; planHash: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_START_INSTALL, input),
+    cancelInstall: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_CANCEL_INSTALL, { operationId }),
+    getInstallState: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_STATE, { operationId }),
+    getInstallLogs: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS, { operationId }),
+    verify: (runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol') =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_VERIFY, { runtimeId, level }),
+    runRealProbe: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true }),
+    authPrepare: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE, { runtimeId }),
+    authRespond: (input: { operationId: string; response: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_RESPOND, input),
+    authVerify: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_VERIFY, { runtimeId }),
+    authCancel: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_CANCEL, { operationId }),
+    getOnboarding: () => ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_GET),
+    startOnboarding: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_START, input),
+    skipOnboarding: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_SKIP, { projectId }),
+    resumeOnboarding: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_RESUME, { projectId }),
+    completeOnboarding: (input: { projectId: string; runtimeId: RuntimeProviderId }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_COMPLETE, input)
   },
 
   sprints: {
@@ -310,8 +408,13 @@ const api: AdeRendererApi = {
   },
 
   bot: {
-    send: (projectId: string, text: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text }),
+    send: (projectId: string, text: string, clientRequestId: string, quotedMessageRef?: import('../shared/chat/contracts').QuotedMessageRef | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, {
+        projectId,
+        text,
+        clientRequestId,
+        ...(quotedMessageRef ? { quotedMessageRef } : {})
+      }),
     act: (projectId: string, messageId: string, actionId: string, note?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_ACT, { projectId, messageId, actionId, note }),
     regeneratePlan: (projectId: string, prompt: string) =>
@@ -334,16 +437,27 @@ const api: AdeRendererApi = {
     retryEvent: (input) => ipcRenderer.invoke(IPC_CHANNELS.MANAGER_EVENT_RETRY, input)
   },
 
+  conversation: {
+    read: (input) => ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_READ, input)
+  },
+
   agentSession: {
     open: (input: OpenAgentSessionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),
+    openMemberContext: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT, input),
     send: (
       sessionId: string,
       text: string,
-      options?: {
+      options: {
+        clientRequestId: string
+        expectedProjectId?: string
+        expectedMemberId?: string | null
+        direct?: boolean
         timeoutMs?: number
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
+        quotedMessageRef?: import('@shared/chat/contracts').QuotedMessageRef | null
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
     /** 只取消这条会话当前正在运行的根回合；返回 false 表示没有活动回合或引擎不支持，不关闭会话 */
@@ -450,6 +564,12 @@ const api: AdeRendererApi = {
     has: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_HAS, { key }),
     delete: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_DELETE, { key }),
     listKeys: () => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_LIST_KEYS)
+  },
+
+  dsh: {
+    getProviderConfig: () => ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET),
+    updateProviderConfig: (input: { baseUrl: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, input)
   },
 
   window: {

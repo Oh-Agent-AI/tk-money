@@ -5,7 +5,7 @@
  * 任何一步不过都写 failed/unverified 并带原因。验证记录与同一 Runtime 上的 Codex workspace
  * 探测记录分属两条通道，互不冲掉。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -25,7 +25,8 @@ import { VERIFIED_CODEX_WORKSPACE_ADAPTERS } from '../../shared/runtime-adapter-
 import type { SessionDriverOptions, SessionDriverRuntime } from '../agent-session/driver-factory'
 import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { CODEX_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/codex-app-server-session'
-import { CLI_RESUME_SESSION_ADAPTER_VERSION, type CliResumeSessionOptions } from '../agent-session/cli-resume-session'
+import type { CliResumeSessionOptions } from '../agent-session/cli-resume-session'
+import { ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION } from '../agent-session/zcode-app-server-session'
 import type { CliResumeSession } from '../agent-session/cli-resume-session'
 import type { ZcodeModelSelection } from '../runtime/zcode-provider-runtime'
 import { AgentSessionService } from '../agent-session/service'
@@ -39,7 +40,7 @@ import {
   SESSION_ADAPTER_VERIFICATION_TTL_MS,
   sessionAdapterConfigDigest
 } from '../agent-session/session-adapter-verification'
-import { DSH_ACP_SESSION_ADAPTER_VERSION } from '../runtime/dsh-acp-client'
+import { DSH_ACP_SESSION_ADAPTER_VERSION, DshAcpSession } from '../runtime/dsh-acp-client'
 import {
   CODEX_WORKSPACE_ADAPTER_SOURCE,
   verifyAndRecordCodexWorkspaceAdapter
@@ -106,6 +107,12 @@ interface ProbeBehavior {
   exitConfirmed?: boolean
   /** 像 Codex app-server 一样没有显式原生关闭，只有宿主进程树回收 */
   noExplicitClose?: boolean
+  /**
+   * 模拟驱动启动后上报的宿主 MCP 状态：默认按构建时是否拿到声明回报 ready/null；
+   * 传 null/'failed'/'pending' 模拟带 MCP 失败后退挂无 MCP 或未就绪；
+   * 'unsupported' 模拟驱动根本不实现 hostMcpStatus 字段（probe.hostMcpStatus 省略）。
+   */
+  hostMcpStatus?: 'pending' | 'ready' | 'failed' | null | 'unsupported'
 }
 
 class ProbeDriver implements AgentSessionHandle {
@@ -175,6 +182,16 @@ class ProbeDriver implements AgentSessionHandle {
       descendants: 'isolated',
       processExited: true
     }
+  }
+
+  get hostMcpStatus(): 'pending' | 'ready' | 'failed' | null | undefined {
+    if (this.behavior.hostMcpStatus !== undefined) {
+      return this.behavior.hostMcpStatus === 'unsupported' ? undefined : this.behavior.hostMcpStatus
+    }
+    const hasDeclaration =
+      this.mcpServerCount > 0 ||
+      Boolean((this.driverOptions as { hostMcpServer?: unknown }).hostMcpServer)
+    return hasDeclaration ? 'ready' : null
   }
 
   /** 宿主是否给这次握手注入了 ADE MCP 声明 */
@@ -416,7 +433,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     expect(sessionRows(processAlive.store, 'cli_mcode')[0]).toMatchObject({ result: 'failed' })
   })
 
-  it('启用 ADE MCP 时按生产配置探测：驱动拿到宿主签发的 MCP 声明，配置摘要随之不同', async () => {
+  it('启用 ADE MCP 时按生产配置探测：驱动拿到宿主签发的 MCP 声明且 ready 才 verified，配置摘要随之不同', async () => {
     usePolicy('when_verified')
     const withoutMcp = setup({}, { mcpEnabled: false })
     const withMcp = setup({}, { mcpEnabled: true })
@@ -429,6 +446,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
 
     expect(verification.status).toBe('verified')
     expect(verification.probe?.mcpAttached).toBe(true)
+    expect(verification.probe?.hostMcpStatus).toBe('ready')
     expect(withMcp.drivers[0]!.mcpServerCount).toBe(1)
     expect(withMcp.service.sessionAdapterFingerprint('cli_dsh')!.configDigest).not.toBe(
       withoutMcp.service.sessionAdapterFingerprint('cli_dsh')!.configDigest
@@ -453,6 +471,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     // Codex 走 thread_config 通道：探测拿到的是宿主签发的线程配置声明，不是 mcpServers
     expect(drivers[0]!.mcpServerCount).toBe(0)
     expect(verification.probe?.mcpAttached).toBe(true)
+    expect(verification.probe?.hostMcpStatus).toBe('ready')
     const codexOptions = drivers[0]!.driverOptions as { hostMcpServer?: { url: string } }
     expect(codexOptions.hostMcpServer?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
     expect(nativeSessionRuntimeCapability('cli_codex', hostRuntimeAdapterCapabilityOptions(store, 'cli_codex')).supportsNativeSession).toBe(true)
@@ -472,6 +491,228 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     const zcodeFingerprint = service.sessionAdapterFingerprint('cli_zcode')
     expect(zcodeFingerprint).not.toBeNull()
     expect(listRuntimeAdapterObservations(store)).toHaveLength(0)
+  })
+})
+
+describe('REL-06 ADE MCP 就绪门禁（指纹 mcpEnabled=true 时不许退挂无 MCP 还写 verified）', () => {
+  function callMcpTokens(call: { params: Record<string, unknown> } | undefined): string[] {
+    return ((call?.params.mcpServers as Array<{ headers?: Array<{ name: string; value: string }> }> | undefined) ?? [])
+      .flatMap((server) => server.headers ?? [])
+      .filter((header) => header.name.toLowerCase() === 'authorization')
+      .map((header) => header.value)
+  }
+
+  function setupRealAcp(
+    options: { failMcpNew?: boolean; failMcpResume?: boolean; failPlainNew?: boolean },
+    serviceOptions: { mcpEnabled?: boolean } = {}
+  ): { store: AdeStore; service: AgentSessionService; script: string; callsFile: string; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'session-adapter-real-acp-'))
+    tempDirs.push(dir)
+    const script = join(dir, 'fake-acp.mjs')
+    const callsFile = join(dir, 'calls.jsonl')
+    writeFileSync(
+      script,
+      `import { appendFileSync } from 'node:fs'
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method) appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+  } else if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    const hasMcp = Array.isArray(msg.params?.mcpServers) && msg.params.mcpServers.length > 0
+    if ((hasMcp && ${options.failMcpNew ? 'true' : 'false'} && msg.method === 'session/new') ||
+        (hasMcp && ${options.failMcpResume ? 'true' : 'false'} && msg.method === 'session/resume') ||
+        (!hasMcp && ${options.failPlainNew ? 'true' : 'false'} && msg.method === 'session/new')) {
+      send({ id: msg.id, error: { code: -32603, message: 'fake MCP attach rejected' } })
+    } else {
+      send({ id: msg.id, result: { sessionId: msg.method === 'session/new' ? 'native-new-1' : (msg.params?.sessionId || 'native-resume-1'), configOptions: [] } })
+    }
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} })
+  } else if (msg.id !== undefined) {
+    send({ id: msg.id, result: {} })
+  }
+})
+`,
+      'utf-8'
+    )
+    const store = new AdeStore(':memory:')
+    const service = new AgentSessionService(store, {
+      dataDir: dir,
+      ...serviceOptions,
+      createSession: (driverOptions) =>
+        new DshAcpSession({
+          ...driverOptions,
+          commandOverride: { executable: process.execPath, prefixArgs: [script], resolvedPath: script }
+        })
+    })
+    disposers.push(async () => {
+      await service.closeAllAndWait()
+      store.close()
+    })
+    return { store, service, script, callsFile, dir }
+  }
+
+  function readCalls(callsFile: string): Array<{ method: string; params: Record<string, unknown> }> {
+    try {
+      return readFileSync(callsFile, 'utf-8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+    } catch {
+      return []
+    }
+  }
+
+  it('指纹 mcpEnabled=true 但启动后 mcpAttached=false / hostMcpStatus=null（退挂无 MCP）：probe 与落库都是 failed，重试窗口内 blocked', async () => {
+    usePolicy('when_verified')
+    const { store, service, drivers } = setup({ hostMcpStatus: null })
+    expect(service.sessionAdapterFingerprint('cli_dsh')!.configDigest).toBeTruthy()
+
+    const direct = await service.verifyAdapter('cli_dsh')
+    expect(direct).toMatchObject({
+      ok: false,
+      outcome: 'failed',
+      mcpAttached: false,
+      hostMcpStatus: null,
+      started: true,
+      closed: true,
+      processExited: true
+    })
+    expect(direct.reason).toContain('ADE MCP')
+    expect(direct.reason).toContain('mcpAttached=false')
+    expect(direct.steps).toContainEqual(expect.objectContaining({ step: 'mcp_attach', outcome: 'failed' }))
+    expect(direct.steps.map((step) => step.step)).toContain('process_exit')
+
+    const verification = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh' })
+    expect(verification.status).toBe('failed')
+    expect(verification.result).toBe('failed')
+    expect(verification.reason).toContain('退挂无 MCP')
+    expect(verification.probe?.ok).toBe(false)
+    const rows = sessionRows(store, 'cli_dsh')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ result: 'failed' })
+    expect(rows[0]!.reason).toContain('hostMcpStatus=null')
+    expect(nativeSessionRuntimeCapability('cli_dsh', hostRuntimeAdapterCapabilityOptions(store, 'cli_dsh')).supportsNativeSession).toBe(false)
+
+    const countAfterFailure = drivers.length
+    const blocked = await ensureSessionAdapterVerified({ service, store, runtimeId: 'cli_dsh' })
+    expect(blocked.status).toBe('blocked')
+    expect(blocked.result).toBe('failed')
+    expect(blocked.reason).toContain('ADE MCP')
+    expect(drivers.length).toBe(countAfterFailure)
+    expect(sessionRows(store, 'cli_dsh').every((row) => row.result !== 'verified')).toBe(true)
+  })
+
+  it('指纹 mcpEnabled=true 时 hostMcpStatus=failed/pending/未实现字段都不算 verified', async () => {
+    usePolicy('when_verified')
+    for (const hostMcpStatus of ['failed', 'pending', 'unsupported'] as const) {
+      const fx = setup({ hostMcpStatus })
+      const probe = await fx.service.verifyAdapter('cli_dsh')
+      expect(probe.ok).toBe(false)
+      expect(probe.outcome).toBe('failed')
+      if (hostMcpStatus === 'unsupported') {
+        expect(probe.hostMcpStatus).toBeUndefined()
+      } else {
+        expect(probe.mcpAttached).toBe(false)
+      }
+      const verification = await ensureSessionAdapterVerified({ service: fx.service, store: fx.store, runtimeId: 'cli_dsh', force: true })
+      expect(verification.status).toBe('failed')
+      expect(verification.result).not.toBe('verified')
+      expect(sessionRows(fx.store, 'cli_dsh').every((row) => row.result !== 'verified')).toBe(true)
+    }
+  })
+
+  it('MCP 已 ready 但 close 未确认或 process_exit 未确认：仍按既有条件判 failed', async () => {
+    usePolicy('when_verified')
+    const closeBad = setup({
+      hostMcpStatus: 'ready',
+      closeSession: async () => ({
+        outcome: 'timeout',
+        scope: 'session',
+        confirmed: false,
+        mechanism: 'session_close',
+        descendants: 'unknown'
+      })
+    })
+    const closeProbe = await closeBad.service.verifyAdapter('cli_dsh')
+    expect(closeProbe).toMatchObject({ ok: false, outcome: 'failed', mcpAttached: true, hostMcpStatus: 'ready', closed: false })
+    expect(closeProbe.reason).toContain('关闭未获确认')
+
+    const exitBad = setup({ hostMcpStatus: 'ready', exitConfirmed: false })
+    const exitVerification = await ensureSessionAdapterVerified({ service: exitBad.service, store: exitBad.store, runtimeId: 'cli_dsh' })
+    expect(exitVerification.status).toBe('failed')
+    expect(exitVerification.probe).toMatchObject({ mcpAttached: true, hostMcpStatus: 'ready', closed: true, processExited: false })
+    expect(exitVerification.reason).toContain('未确认退出')
+    expect(sessionRows(exitBad.store, 'cli_dsh')[0]!.result).toBe('failed')
+  })
+
+  it('不支持/未启用 MCP 的配置：即使 mcpAttached=false 或驱动无 hostMcpStatus 字段，握手与收尾通过仍可 verified', async () => {
+    usePolicy('when_verified')
+    const explicitNull = setup({ hostMcpStatus: null }, { mcpEnabled: false })
+    const a = await ensureSessionAdapterVerified({ service: explicitNull.service, store: explicitNull.store, runtimeId: 'cli_dsh' })
+    expect(a.status).toBe('verified')
+    expect(a.probe).toMatchObject({ ok: true, mcpAttached: false, hostMcpStatus: null })
+
+    const unsupported = setup({ hostMcpStatus: 'unsupported' }, { mcpEnabled: false })
+    const b = await ensureSessionAdapterVerified({ service: unsupported.service, store: unsupported.store, runtimeId: 'cli_dsh' })
+    expect(b.status).toBe('verified')
+    expect(b.probe?.mcpAttached).toBe(false)
+  })
+
+  it('真实 DshAcpSession：session/new 带 MCP 失败后退挂无 MCP 成功，verifyAdapter 判 failed；MCP 正常时才 verified', async () => {
+    usePolicy('when_verified')
+    const fallback = setupRealAcp({ failMcpNew: true }, { mcpEnabled: true })
+    const failed = await ensureSessionAdapterVerified({ service: fallback.service, store: fallback.store, runtimeId: 'cli_dsh' })
+    expect(failed.status).toBe('failed')
+    expect(failed.result).toBe('failed')
+    expect(failed.probe).toMatchObject({
+      ok: false,
+      outcome: 'failed',
+      mcpAttached: false,
+      hostMcpStatus: null,
+      started: true,
+      closed: true,
+      processExited: true
+    })
+    expect(failed.reason).toContain('退挂无 MCP')
+    const newCalls = readCalls(fallback.callsFile).filter((call) => call.method === 'session/new')
+    expect(newCalls).toHaveLength(2)
+    expect((newCalls[0]!.params.mcpServers as unknown[]).length).toBe(1)
+    expect(newCalls[1]!.params.mcpServers).toEqual([])
+    expect(sessionRows(fallback.store, 'cli_dsh')[0]!.result).toBe('failed')
+    expect(nativeSessionRuntimeCapability('cli_dsh', hostRuntimeAdapterCapabilityOptions(fallback.store, 'cli_dsh')).supportsNativeSession).toBe(false)
+
+    const healthy = setupRealAcp({}, { mcpEnabled: true })
+    const verified = await ensureSessionAdapterVerified({ service: healthy.service, store: healthy.store, runtimeId: 'cli_dsh' })
+    expect(verified.status).toBe('verified')
+    expect(verified.probe).toMatchObject({ ok: true, outcome: 'verified', mcpAttached: true, hostMcpStatus: 'ready', closed: true, processExited: true })
+    expect(sessionRows(healthy.store, 'cli_dsh')[0]!.result).toBe('verified')
+    const healthyNew = readCalls(healthy.callsFile).find((call) => call.method === 'session/new')
+    expect(callMcpTokens(healthyNew)[0]).toMatch(/^Bearer /)
+  })
+
+  it('真实 DshAcpSession：session/resume 带 MCP 失败退挂无 MCP 时 hostMcpStatus 为 null，与 new 退挂同态（不满足 verified 门禁）', async () => {
+    usePolicy('when_verified')
+    const fx = setupRealAcp({ failMcpResume: true }, { mcpEnabled: true })
+    const projectId = fx.store.createProject({ name: 'resume 退挂验证', category: 'SaaS' }).id
+    const seeded = fx.store.createAgentSession({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', surface: 'bot', nativeSessionId: 'native-resume-seed' })
+    fx.store.updateAgentSession(seeded.id, { status: 'closed', nativeSessionId: 'native-resume-seed' })
+
+    const resumed = await fx.service.open({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', surface: 'bot' })
+    expect(resumed.id).toBe(seeded.id)
+    expect(resumed.status).toBe('active')
+    // 业务会话按 spec §8.4 退信封模式继续；但驱动如实报告 MCP 未挂载，适配器探测不会把这种状态当 verified
+    expect(fx.service.hostToolsAttached(resumed.id)).toBe(false)
+    const resumeCalls = readCalls(fx.callsFile).filter((call) => call.method === 'session/resume')
+    expect(resumeCalls.length).toBeGreaterThanOrEqual(2)
+    expect((resumeCalls[0]!.params.mcpServers as unknown[]).length).toBe(1)
+    expect(resumeCalls[1]!.params.mcpServers).toEqual([])
+    expect(resumeCalls[0]!.params.sessionId).toBe('native-resume-seed')
   })
 })
 
@@ -551,7 +792,7 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     get capabilityPassport(): AgentCapabilitySnapshot {
       return createAgentDriverCapabilitySnapshot({
         runtimeId: 'cli_zcode',
-        adapterVersion: this.behavior.adapterVersion ?? CLI_RESUME_SESSION_ADAPTER_VERSION,
+        adapterVersion: this.behavior.adapterVersion ?? ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
         claims: [
           { key: 'native_session', state: 'unverified' },
           { key: 'session.resume', state: 'unverified' }
@@ -641,7 +882,7 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
       started: true,
       closed: true,
       processExited: true,
-      adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+      adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
       sessionId: 'sess-cli-probe-1'
     })
     expect(verification.probe?.steps.map((step) => step.step)).toEqual([
@@ -651,7 +892,7 @@ describe('REL-06 resumable CLI 适配器的宿主验证（cli_zcode）', () => {
     expect(sessionRows(store, 'cli_zcode')).toHaveLength(1)
     expect(sessionRows(store, 'cli_zcode')[0]).toMatchObject({
       runtime: 'cli_zcode',
-      adapterVersion: CLI_RESUME_SESSION_ADAPTER_VERSION,
+      adapterVersion: ZCODE_APP_SERVER_SESSION_ADAPTER_VERSION,
       os: process.platform,
       configDigest: expected.configDigest,
       result: 'verified',

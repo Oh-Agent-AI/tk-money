@@ -399,12 +399,22 @@ export class BrowserHarness {
       throw new BrowserHarnessError('BROWSER_GRANT_INVALID', 'Grant 未包含任何浏览器能力')
     }
     if (capabilities.some((capacity) => capacity === 'click' || capacity === 'fill' || capacity === 'wait')) {
-      if (!this.allowPrivateOrigins ||
-          normalized.origins.some((origin) => !isPrivateBrowserHost(new URL(origin).hostname))) {
+      const interactionMode = request.interactionMode ?? 'local_test'
+      if (interactionMode === 'project_approved') {
+        // 管家交互路径：Utility 已核对项目级 CEO 来源授权后才签发；这里只要求来源合法。
+      } else if (interactionMode === 'local_test') {
+        if (!this.allowPrivateOrigins ||
+            normalized.origins.some((origin) => !isPrivateBrowserHost(new URL(origin).hostname))) {
+          throw new BrowserHarnessError(
+            'BROWSER_INTERACTION_TEST_ORIGINS_ONLY',
+            '浏览器交互能力只允许在显式开启的环回/私网测试环境中签发',
+            '由宿主设置 ADE_BROWSER_RESEARCH_ALLOW_PRIVATE=1 并使用本地测试站点；不要对公开或生产站点授权交互'
+          )
+        }
+      } else {
         throw new BrowserHarnessError(
-          'BROWSER_INTERACTION_TEST_ORIGINS_ONLY',
-          '浏览器交互能力只允许在显式开启的环回/私网测试环境中签发',
-          '由宿主设置 ADE_BROWSER_RESEARCH_ALLOW_PRIVATE=1 并使用本地测试站点；不要对公开或生产站点授权交互'
+          'BROWSER_INTERACTION_MODE_INVALID',
+          '浏览器交互授权模式无效'
         )
       }
     }

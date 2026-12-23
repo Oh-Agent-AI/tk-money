@@ -13,6 +13,7 @@ import {
   type StructuredCliResult
 } from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText, renderRecentAsText } from './context'
+import { cliFailureWasNotCharged } from './manager-cost-gate'
 import { runBotActionTurn, ACTION_TURN_SILENT_TEXT, type BotTurnSessionPort } from './turn'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_VISIBLE_TASK_TOOLS } from '../mcp/bot-tools'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
@@ -55,6 +56,7 @@ const RUNTIME_DISPLAY_NAMES: Record<RuntimeProviderId, string> = {
   cli_dsh: 'DSH',
   cli_mcode: 'MiniMax Code',
   cli_zcode: 'ZCode',
+  cli_kimi: 'Kimi Code',
   cli_mmx: 'MiniMax',
   local_builtin: '内置规则'
 }
@@ -154,7 +156,7 @@ export function describeCliFailure(err: unknown, timeoutMs = CONVERSATION_TIMEOU
 
 /** 没有可用的主 Agent 时 Bot 的唯一回复：说清缺什么、去哪里选 */
 export function buildNoAgentMessage(botName: string): string {
-  return `「${botName}」还没有接入 Agent，没法理解你的消息。请在对话上方的 Agent 选择器里选一个已安装的 Agent。`
+  return `「${botName}」尚未配置 AI 引擎，暂时无法理解消息。请点击右下角引擎选择器或前往成员资料完成配置。`
 }
 
 /** 主 Agent 这次没有给出可用结果：说清是哪个 Agent、什么原因，以及这条消息没有被动过 */
@@ -330,6 +332,25 @@ export interface InterpretConversationOptions {
   sessions?: BotTurnSessionPort
   /** 修复调用之前调一次（spec 5.3：界面上显示「正在让 Agent 修正格式」；渲染层接线由负责人做） */
   onRepairStart?: () => void
+  /** 通过前置检查、即将调用 runStructuredCli 或 sessions.send 时触发（UCR-FIX-01） */
+  beforeModelDispatch?: () => void
+  /** 确认 CLI 子进程未启动且此前未触达模型时触发 */
+  onModelNotStarted?: () => void
+}
+
+/**
+ * 仅识别能确定「未触达模型」的失败（未安装 / spawn ENOENT / 明确的模型调用前拒绝），
+ * 其他超时、非零退出、输出不合规等一律不在此列，避免伪造未派发安全。
+ */
+export function isCliProcessNotStartedError(error: unknown): boolean {
+  if (cliFailureWasNotCharged(error)) return true
+  if (error === null || typeof error !== 'object') return false
+  const { code, syscall } = error as { code?: unknown; syscall?: unknown }
+  return (
+    (code === 'ENOENT' || code === 'EACCES') &&
+    typeof syscall === 'string' &&
+    syscall.includes('spawn')
+  )
 }
 
 type ParsedConversation = z.infer<typeof ConversationCliSchema>
@@ -429,6 +450,7 @@ export async function interpretWithRuntime(
   const logPath = join(workDir, 'run.log')
   const cliRunner = options?.cliRunnerOverride ?? runStructuredCli
   const timeoutMs = options?.timeoutMs ?? CONVERSATION_TIMEOUT_MS
+  let modelReached = false
 
   // 一次性调用照旧每回合带最近 20 条（spec 5.1：只有常驻会话改成第一回合带摘录）
   const buildOneShotPrompt = (): string => {
@@ -447,16 +469,26 @@ export async function interpretWithRuntime(
     callWorkDir: string,
     callLogPath: string
   ): Promise<{ result: InterpretResult; raw: StructuredCliResult<ParsedConversation> }> => {
-    const res = await cliRunner({
-      runtimeId,
-      prompt: promptForCall,
-      jsonSchema: CONVERSATION_JSON_SCHEMA,
-      zodSchema: ConversationCliSchema,
-      workDir: callWorkDir,
-      modelOverride: binding.modelOverride,
-      logPath: callLogPath,
-      timeoutMs
-    })
+    options?.beforeModelDispatch?.()
+    let res: StructuredCliResult<ParsedConversation>
+    try {
+      res = await cliRunner({
+        runtimeId,
+        prompt: promptForCall,
+        jsonSchema: CONVERSATION_JSON_SCHEMA,
+        zodSchema: ConversationCliSchema,
+        workDir: callWorkDir,
+        modelOverride: binding.modelOverride,
+        logPath: callLogPath,
+        timeoutMs
+      })
+    } catch (err) {
+      const notStarted = isCliProcessNotStartedError(err)
+      if (!notStarted) modelReached = true
+      if (notStarted && !modelReached) options?.onModelNotStarted?.()
+      throw err
+    }
+    modelReached = true
     const result = buildInterpretation(res.data, text, res.modelUsed ?? binding.modelOverride ?? null)
     try {
       assertUsableInterpretation(result)
@@ -496,9 +528,37 @@ export async function interpretWithRuntime(
     !options.cliRunnerOverride &&
     isSessionDriverRuntime(binding.runtimeId)
   ) {
+    const baseSessions = options.sessions
+    const sessionPort: BotTurnSessionPort =
+      options.beforeModelDispatch || options.onModelNotStarted
+        ? new Proxy(baseSessions, {
+            get(target, prop) {
+              if (prop !== 'send') {
+                const value = Reflect.get(target, prop, target)
+                return typeof value === 'function' ? value.bind(target) : value
+              }
+              return (...args: Parameters<BotTurnSessionPort['send']>) =>
+                (async () => {
+                  options.beforeModelDispatch?.()
+                  try {
+                    const res = await Reflect.apply(target.send, target, args) as Awaited<
+                      ReturnType<BotTurnSessionPort['send']>
+                    >
+                    modelReached = true
+                    return res
+                  } catch (err) {
+                    const notStarted = isCliProcessNotStartedError(err)
+                    if (!notStarted) modelReached = true
+                    if (notStarted && !modelReached) options.onModelNotStarted?.()
+                    throw err
+                  }
+                })()
+            }
+          })
+        : baseSessions
     const turnResult = await runBotActionTurn({
       store,
-      sessions: options.sessions,
+      sessions: sessionPort,
       projectId,
       binding,
       // 先开会话、判出是不是第一回合，再按 5.1 装配：第一回合带摘录和项目记忆，
@@ -631,6 +691,9 @@ export interface ConversationInterpreterInput {
   binding: RuntimeBinding
   /** 常驻会话服务；默认实现原样交给 interpretWithRuntime（见 InterpretConversationOptions） */
   sessions?: BotTurnSessionPort
+  /** 默认实现在真实模型调用点触发；自定义实现若不调用则由 runtime 在调用前兜底触发 */
+  beforeModelDispatch?: () => void
+  onModelNotStarted?: () => void
 }
 
 /** createBotRuntime 可注入的理解函数类型；默认实现走真实 CLI */
@@ -641,6 +704,11 @@ export type ConversationInterpreter = (
 export function createDefaultConversationInterpreter(
   options?: InterpretConversationOptions
 ): ConversationInterpreter {
-  return async ({ store, projectId, text, binding, sessions }) =>
-    interpretWithRuntime(store, projectId, binding, text, { ...options, sessions })
+  return async ({ store, projectId, text, binding, sessions, beforeModelDispatch, onModelNotStarted }) =>
+    interpretWithRuntime(store, projectId, binding, text, {
+      ...options,
+      sessions,
+      beforeModelDispatch,
+      onModelNotStarted
+    })
 }

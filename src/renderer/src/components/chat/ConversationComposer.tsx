@@ -13,6 +13,17 @@ import { BotPauseButton } from '../bot/BotPauseButton'
 
 const COMPOSER_MAX_HEIGHT_PX = 132
 
+export function resolveComposerEnterAction(
+  event: { key: string; shiftKey: boolean; isComposing?: boolean; defaultPrevented?: boolean },
+  canSend: boolean,
+  sending: boolean
+): { preventDefault: boolean; send: boolean } {
+  if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey || event.isComposing) {
+    return { preventDefault: false, send: false }
+  }
+  return { preventDefault: true, send: canSend && !sending }
+}
+
 export interface ConversationComposerProps {
   draft: string
   onDraftChange: (value: string) => void
@@ -24,13 +35,15 @@ export interface ConversationComposerProps {
   isRunning: boolean
   placeholder?: string
   textareaRef?: RefObject<HTMLTextAreaElement | null>
-  /** 左下角的素材入口；不涉及素材的对话（Agent 会话）关掉它 */
   showAssetButton?: boolean
-  /**
-   * 右下角的 Agent 选择器。不传时是项目 Bot 的选择器；别的对话可以换成自己的，
-   * 传 null 则不放——输入舱因此是全应用唯一的那一个（Orca 也是这么做的）
-   */
   agentSwitcher?: ReactNode
+  contextSlot?: ReactNode
+  toolbarSlot?: ReactNode
+  footerSlot?: ReactNode
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => void
+  maxLength?: number
+  sendTestId?: string
+  variant?: 'default' | 'compact'
 }
 
 export function ConversationComposer({
@@ -45,11 +58,21 @@ export function ConversationComposer({
   placeholder = '向项目管家下达目标或提问（Enter 发送，Shift+Enter 换行）',
   textareaRef,
   showAssetButton = true,
-  agentSwitcher
+  agentSwitcher,
+  contextSlot,
+  toolbarSlot,
+  footerSlot,
+  onKeyDown,
+  maxLength,
+  sendTestId,
+  variant = 'default'
 }: ConversationComposerProps) {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const setAssetLibraryProjectFilter = useUiShellStore((s) => s.setAssetLibraryProjectFilter)
+  const compact = variant === 'compact'
+  const overLimit = maxLength !== undefined && draft.length > maxLength
+  const effectiveCanSend = canSend && !overLimit
 
   useEffect(() => {
     const el = textareaRef?.current
@@ -68,12 +91,19 @@ export function ConversationComposer({
   }
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
-    if (e.key !== 'Enter' || e.shiftKey) return
-    if (e.nativeEvent.isComposing) return
-    e.preventDefault()
-    if (canSend) {
-      onSend()
-    }
+    onKeyDown?.(e)
+    const action = resolveComposerEnterAction(
+      {
+        key: e.key,
+        shiftKey: e.shiftKey,
+        isComposing: e.nativeEvent.isComposing || e.keyCode === 229,
+        defaultPrevented: e.defaultPrevented
+      },
+      effectiveCanSend,
+      sending
+    )
+    if (action.preventDefault) e.preventDefault()
+    if (action.send) onSend()
   }
 
   const handleOpenAssetLibrary = () => {
@@ -82,56 +112,82 @@ export function ConversationComposer({
   }
 
   return (
-    <div className="rounded-2xl bg-input border border-border focus-within:border-border-hover composer-shadow px-3.5 pt-2.5 pb-2 transition-colors max-w-[780px] mx-auto w-full">
-      <textarea
-        ref={textareaRef}
-        rows={1}
-        value={draft}
-        onChange={handleChange}
-        onKeyDown={handleKeyDown}
-        disabled={disabled}
-        placeholder={placeholder}
-        className="bg-transparent border-0 focus:outline-none text-sm text-foreground placeholder:text-fg-muted w-full resize-none leading-relaxed max-h-[132px]"
-      />
+    <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
+      {contextSlot && (
+        <div data-testid="composer-context-slot" className={compact ? 'w-full' : 'max-w-[780px] mx-auto w-full'}>
+          {contextSlot}
+        </div>
+      )}
+      <div
+        className={`rounded-2xl bg-input border border-border focus-within:border-border-hover composer-shadow transition-colors w-full mx-auto ${
+          compact ? 'px-2.5 pt-2 pb-1.5 max-w-none' : 'px-3.5 pt-2.5 pb-2 max-w-[780px]'
+        }`}
+      >
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={draft}
+          onChange={handleChange}
+          onKeyDown={handleKeyDown}
+          disabled={disabled}
+          placeholder={placeholder}
+          aria-label="聊天消息输入"
+          className={`bg-transparent border-0 focus:outline-none text-foreground placeholder:text-fg-muted w-full resize-none leading-relaxed max-h-[132px] ${
+            compact ? 'text-xs' : 'text-sm'
+          }`}
+        />
 
-      <div className="flex items-center justify-between gap-2 pt-1.5">
-        {showAssetButton && (
-          <div className="flex items-center gap-1 min-w-0">
+        <div className="flex items-center justify-between gap-2 pt-1.5 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            {showAssetButton && (
+              <button
+                type="button"
+                onClick={handleOpenAssetLibrary}
+                title="打开素材与资料库 / 导入实拍"
+                aria-label="打开素材与资料库 / 导入实拍"
+                className="w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            )}
+            {toolbarSlot}
+          </div>
+
+          <div className="flex items-center gap-1.5 min-w-0 ml-auto">
+            {maxLength !== undefined && (overLimit || draft.length >= Math.floor(maxLength * 0.8)) && (
+              <span
+                data-testid="composer-char-count"
+                className={`text-[10px] font-mono ${overLimit ? 'text-danger-fg font-semibold' : 'text-fg-muted'}`}
+              >
+                {draft.length}/{maxLength}
+              </span>
+            )}
+            {agentSwitcher === undefined ? <AgentSwitcher placement="composer" /> : agentSwitcher}
+            {isRunning && onPause && <BotPauseButton onPause={onPause} />}
             <button
               type="button"
-              onClick={handleOpenAssetLibrary}
-              title="打开素材与资料库 / 导入实拍"
-              aria-label="打开素材与资料库 / 导入实拍"
-              className="w-7 h-7 rounded-lg text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              data-testid={sendTestId}
+              onClick={onSend}
+              disabled={!effectiveCanSend || sending}
+              title="发送消息"
+              aria-label="发送消息"
+              className="w-7 h-7 rounded-full bg-primary text-primary-fg disabled:bg-surface disabled:text-fg-muted flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
             >
-              <Plus className="w-4 h-4" />
+              {sending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ArrowUp className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
-        )}
-
-        {/* Agent 选择器与发送钮同属一组，贴在输入舱右下（ZCode 的提交控件组）；窄栏时先截断选择器文字。
-            ml-auto：左下角没有素材入口的对话里，这一组仍然靠右 */}
-        <div className="flex items-center gap-1.5 min-w-0 ml-auto">
-          {agentSwitcher === undefined ? <AgentSwitcher placement="composer" /> : agentSwitcher}
-
-          {isRunning && onPause && <BotPauseButton onPause={onPause} />}
-
-          <button
-            type="button"
-            onClick={onSend}
-            disabled={!canSend}
-            title="发送消息"
-            aria-label="发送消息"
-            className="w-7 h-7 rounded-full bg-primary text-primary-fg disabled:bg-surface disabled:text-fg-muted flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
-          >
-            {sending ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <ArrowUp className="w-3.5 h-3.5" />
-            )}
-          </button>
         </div>
+        {overLimit && maxLength !== undefined && (
+          <p data-testid="composer-over-limit" role="alert" className="pt-1 text-[11px] text-danger-fg">
+            已超出字数上限（{draft.length}/{maxLength}，超 {draft.length - maxLength} 字），请删减后再发送
+          </p>
+        )}
       </div>
+      {footerSlot && <div data-testid="composer-footer-slot">{footerSlot}</div>}
     </div>
   )
 }

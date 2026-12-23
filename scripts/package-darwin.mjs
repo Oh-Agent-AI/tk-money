@@ -5,24 +5,29 @@
  * 产出（dist/TK-Money-ADE-<version>-darwin-x64/）：
  *   - TK-Money-ADE.app：由本仓 node_modules/electron/dist 的官方 Electron.app 组装
  *     （Contents/Resources/app/：构建产物 out/ + 生产依赖闭包 + skills + package.json；
- *      Contents/Resources/dsh-runtime/：经 stage-dsh-runtime-darwin.mjs 固定的内置 DSH + 独立 Node 24 darwin-x64）
- *   - BUILD-INFO.json：本次打包的输入来源、校验值与签名方式
+ *      Contents/Resources/node/bin/node：全应用唯一一份官方 Node 24.22.3（darwin-x64，固定 SHA256 校验）；
+ *      Contents/Resources/dsh-runtime/：经 stage-dsh-runtime-darwin.mjs 固定的内置 DSH（默认仅 JS 依赖，nodeSource=shared，
+ *      可由 prune-dsh-runtime.mjs 瘦身后通过 --dsh-runtime 指定副本））
+ *   - BUILD-INFO.json：本次打包的输入来源、共享 Node 路径/哈希、校验值与签名方式
  *   - 可选 --zip（ditto 保留执行位/symlink）与 --dmg（hdiutil UDZO，含 /Applications 拖装链接）
  *
  * 明确边界：
  *   - 只允许 macOS x64（darwin-x64）；其它平台需先固定来源并单独验收（D-08）。
  *   - 仅 ad-hoc 签名（codesign -），无 Developer ID 签名/公证/自动更新/卸载器；
  *     本机构建运行不受 Gatekeeper 拦截，分发给他人时需右键打开或 `xattr -cr`。
- *   - 缺构建产物 out/、Electron.app 或未通过校验的内置 DSH 时一律失败，不生成半成品。
- *   - 不改写仓库 package.json，不安装新依赖。
+ *   - 缺构建产物 out/、Electron.app、共享 Node 或 未通过校验的内置 DSH 时一律失败，不生成半成品。
+ *     shared 模式下 BUILD-INFO 只对共享 Node（Contents/Resources/node/bin/node）求哈希，绝不对 dsh-runtime/node 求哈希；
+ *     旧私有 Node runtime（无 nodeSource=shared）仍按旧路径兼容校验与打包。
+ *   - 不改写仓库 package.json，不安装新依赖；宿主只复制 package.json dependencies 的实际生产闭包。
  *
  * 用法：
- *   node scripts/package-darwin.mjs --check [--dsh-runtime <dir>] [--allow-missing-provenance]
- *   node scripts/package-darwin.mjs [--out <dir>] [--dsh-runtime <dir>] [--allow-missing-provenance] [--zip] [--dmg]
+ *   node scripts/package-darwin.mjs --check [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance]
+ *   node scripts/package-darwin.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip] [--dmg]
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -66,13 +71,61 @@ function isInside(parent, child) {
   return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
-function parseArgs(argv) {
+export function resolveSharedNodeBinaryPath(options = {}) {
+  if (options.sharedNode) return resolve(options.sharedNode)
+  const dir = resolve(options.sharedNodeDir ?? join(REPO_ROOT, 'resources', 'node'))
+  return join(dir, 'bin', 'node')
+}
+
+export function buildDshNodeBuildInfo({
+  runtimeTarget,
+  manifest,
+  sharedNodeTargetPath,
+  appSharedNodeRelativePath = 'Contents/Resources/node/bin/node',
+  resourcesSharedNodeRelativePath = 'node/bin/node'
+}) {
+  if (manifest?.nodeSource === 'shared') {
+    const sharedSha = sha256File(sharedNodeTargetPath)
+    return {
+      sharedNode: {
+        path: appSharedNodeRelativePath,
+        relativeToResources: resourcesSharedNodeRelativePath,
+        version: manifest.node ?? null,
+        sha256: sharedSha,
+        bytes: statSync(sharedNodeTargetPath).size
+      },
+      dshRuntimeNode: {
+        nodeSource: 'shared',
+        nodeExecutable: 'shared',
+        nodeExeSha256: sharedSha,
+        sharedNodeSha256: sharedSha
+      }
+    }
+  }
+  const relExe = String(manifest?.nodeExecutable ?? 'node')
+  if (isAbsolute(relExe) || relExe.split(/[\\/]/).includes('..')) {
+    throw new Error(`非法私有 nodeExecutable 相对路径：${relExe}`)
+  }
+  const privateExe = join(runtimeTarget, ...relExe.split(/[\\/]/))
+  return {
+    sharedNode: null,
+    dshRuntimeNode: {
+      nodeSource: manifest?.nodeSource ?? 'private',
+      nodeExecutable: relExe,
+      nodeExeSha256: sha256File(privateExe)
+    }
+  }
+}
+
+export function parseArgs(argv) {
   const options = {
     check: false,
     zip: false,
     dmg: false,
     out: null,
     dshRuntime: join(REPO_ROOT, 'resources', 'dsh-runtime'),
+    sharedNodeDir: join(REPO_ROOT, 'resources', 'node'),
+    sharedNode: null,
     allowMissingProvenance: false
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -91,12 +144,26 @@ function parseArgs(argv) {
       if (!value) fail('--dsh-runtime 需要目录参数')
       options.dshRuntime = resolve(REPO_ROOT, value)
       i += 1
+    } else if (arg === '--shared-node-dir') {
+      const value = argv[i + 1]
+      if (!value) fail('--shared-node-dir 需要目录参数')
+      options.sharedNodeDir = resolve(REPO_ROOT, value)
+      i += 1
+    } else if (arg === '--shared-node') {
+      const value = argv[i + 1]
+      if (!value) fail('--shared-node 需要文件路径')
+      options.sharedNode = resolve(REPO_ROOT, value)
+      i += 1
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         [
           '用法:',
-          '  node scripts/package-darwin.mjs --check [--dsh-runtime <dir>] [--allow-missing-provenance]',
-          '  node scripts/package-darwin.mjs [--out <dir>] [--dsh-runtime <dir>] [--allow-missing-provenance] [--zip] [--dmg]'
+          '  node scripts/package-darwin.mjs --check [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance]',
+          '  node scripts/package-darwin.mjs [--out <dir>] [--dsh-runtime <dir>] [--shared-node-dir <dir>] [--shared-node <path>] [--allow-missing-provenance] [--zip] [--dmg]',
+          '说明:',
+          '  默认 shared 契约：全应用唯一一份 Node 写入 Contents/Resources/node/bin/node（由 --shared-node-dir/bin/node 或 --shared-node 提供），',
+          '  dsh-runtime 只含 JS 依赖与 manifest（nodeSource=shared, nodeExecutable=shared）；BUILD-INFO 记录共享 Node 路径与 SHA256，不哈希 dsh-runtime/node。',
+          '  --dsh-runtime 可指向经 prune-dsh-runtime.mjs 瘦身的副本目录；校验共享 Node 时固定 SHA256 必须匹配官方 darwin-x64 Node 24.22.3。'
         ].join('\n')
       )
       process.exit(0)
@@ -175,13 +242,21 @@ function preflight(options) {
   }
 
   const runtimeDir = resolve(options.dshRuntime)
+  const sharedNodeSource = resolveSharedNodeBinaryPath(options)
   const runtimeCheck = verifyDshRuntimeDarwin(runtimeDir, {
-    allowMissingProvenance: options.allowMissingProvenance
+    allowMissingProvenance: options.allowMissingProvenance,
+    sharedNodeExecutable: sharedNodeSource
   })
   for (const problem of runtimeCheck.problems) problems.push(`内置 DSH 暂存件校验失败：${problem}`)
   facts.dshRuntimeDir = runtimeDir
   facts.dshRuntimeManifest = runtimeCheck.manifest
   facts.dshRuntimeWarnings = runtimeCheck.warnings
+  facts.dshRuntimeIsShared = runtimeCheck.nodeSource === 'shared'
+  facts.sharedNodeSource = sharedNodeSource
+  facts.sharedNodeDir = resolve(options.sharedNodeDir ?? join(REPO_ROOT, 'resources', 'node'))
+  if (facts.dshRuntimeIsShared && isInside(runtimeDir, sharedNodeSource)) {
+    problems.push(`共享 Node 不能放在 dsh-runtime 目录内：${sharedNodeSource}`)
+  }
 
   const skillsDir = join(REPO_ROOT, 'skills')
   if (!existsSync(skillsDir)) problems.push(`缺少 skills 目录：${skillsDir}`)
@@ -279,14 +354,28 @@ function assemble(options, facts) {
   }
   copyTreeSkippingLinks(facts.skillsDir, join(appDir, 'skills'))
 
-  info('4/6 复制并核对 Resources/dsh-runtime')
+  info('4/6 复制共享 Node 与 Resources/dsh-runtime 并核对')
+  const sharedNodeTarget = join(resourcesDir, 'node', 'bin', 'node')
+  if (facts.dshRuntimeIsShared) {
+    mkdirSync(dirname(sharedNodeTarget), { recursive: true })
+    copyFileSync(facts.sharedNodeSource, sharedNodeTarget)
+    chmodSync(sharedNodeTarget, 0o755)
+    const nodeLicenseSrc = join(facts.sharedNodeDir, 'LICENSE')
+    if (existsSync(nodeLicenseSrc)) copyFileSync(nodeLicenseSrc, join(resourcesDir, 'node', 'LICENSE'))
+    const nodeProvSrc = join(facts.sharedNodeDir, 'node-provenance.json')
+    if (existsSync(nodeProvSrc)) copyFileSync(nodeProvSrc, join(resourcesDir, 'node', 'node-provenance.json'))
+  }
   const runtimeTarget = join(resourcesDir, 'dsh-runtime')
   copyRuntime(facts.dshRuntimeDir, runtimeTarget)
   const copiedRuntime = verifyDshRuntimeDarwin(runtimeTarget, {
-    allowMissingProvenance: options.allowMissingProvenance
+    allowMissingProvenance: options.allowMissingProvenance,
+    sharedNodeExecutable: facts.dshRuntimeIsShared ? sharedNodeTarget : undefined
   })
   if (!copiedRuntime.ok) {
     fail(`复制后的内置 DSH 校验失败：\n${copiedRuntime.problems.join('\n')}`)
+  }
+  if (copiedRuntime.nodeSource === 'shared' && (existsSync(join(runtimeTarget, 'node')) || existsSync(join(runtimeTarget, 'node.exe')))) {
+    fail('shared runtime 内出现了私有 node 文件，拒绝打包')
   }
 
   info('5/6 ad-hoc 签名（codesign -；无 Developer ID 与公证）')
@@ -296,11 +385,18 @@ function assemble(options, facts) {
   info('6/6 写入 BUILD-INFO.json')
   const manifestSha = sha256File(join(runtimeTarget, 'manifest.json'))
   const provenancePath = join(runtimeTarget, 'provenance.json')
+  const nodeBuildInfo = buildDshNodeBuildInfo({
+    runtimeTarget,
+    manifest: copiedRuntime.manifest,
+    sharedNodeTargetPath: sharedNodeTarget,
+    appSharedNodeRelativePath: 'Contents/Resources/node/bin/node',
+    resourcesSharedNodeRelativePath: 'node/bin/node'
+  })
   const buildInfo = {
     schemaVersion: 1,
     artifactKind: 'darwin-x64-portable-app-bundle',
     installer: false,
-    note: '最小便携发行（.app 便携目录，可 --zip/--dmg 生成归档）；仅 ad-hoc 签名、无 Developer ID/公证/自动更新；分发给他人需右键打开或 xattr -cr。干净 macOS 机器验收另计。',
+    note: '最小便携发行（.app 便携目录，可 --zip/--dmg 生成归档）；仅 ad-hoc 签名、无 Developer ID/公证/自动更新；分发给他人需右键打开或 xattr -cr。干净 macOS 机器验收另计。默认共享一份 Node 24.22.3（Contents/Resources/node/bin/node），宿主通过 ADE_DSH_NODE_EXECUTABLE 或 options.sharedNodeExecutable 注入 DSH。',
     packagedAt: new Date().toISOString(),
     packageName: repoPkg.name,
     version: repoPkg.version,
@@ -319,6 +415,7 @@ function assemble(options, facts) {
       skillsDir: true
     },
     productionDependencies: closure.map((dep) => ({ name: dep.name, version: dep.version })),
+    sharedNode: nodeBuildInfo.sharedNode,
     dshRuntime: {
       manifest: copiedRuntime.manifest,
       manifestSha256: manifestSha,
@@ -326,9 +423,7 @@ function assemble(options, facts) {
       entrySha256: sha256File(
         join(runtimeTarget, String(copiedRuntime.manifest?.entry ?? 'node_modules/@deepseek-ai/dsh/lib/bin.js'))
       ),
-      nodeExeSha256: sha256File(
-        join(runtimeTarget, String(copiedRuntime.manifest?.nodeExecutable ?? 'node'))
-      )
+      ...nodeBuildInfo.dshRuntimeNode
     }
   }
   writeFileSync(join(outDir, 'BUILD-INFO.json'), JSON.stringify(buildInfo, null, 2) + '\n', 'utf8')
@@ -340,12 +435,20 @@ function assemble(options, facts) {
     join(resourcesDir, 'app', 'out', 'main', 'utility.js'),
     join(resourcesDir, 'app', 'skills'),
     join(runtimeTarget, 'manifest.json'),
-    join(outDir, 'BUILD-INFO.json')
+    join(outDir, 'BUILD-INFO.json'),
+    ...(copiedRuntime.nodeSource === 'shared' ? [sharedNodeTarget] : [])
   ]
   const missing = expected.filter((file) => !existsSync(file))
   if (missing.length > 0) fail(`打包自检失败，缺少：${missing.join(', ')}`)
   const exeMode = statSync(join(contentsDir, 'MacOS', EXE_NAME)).mode & 0o111
   if (!exeMode) fail(`可执行文件缺少执行位：${join(contentsDir, 'MacOS', EXE_NAME)}`)
+  if (copiedRuntime.nodeSource === 'shared') {
+    if (!(statSync(sharedNodeTarget).mode & 0o111)) fail(`共享 Node 缺少执行位：${sharedNodeTarget}`)
+    const countedNodeBins = [sharedNodeTarget].filter((p) => existsSync(p))
+    if (countedNodeBins.length !== 1 || sha256File(sharedNodeTarget) !== nodeBuildInfo.sharedNode.sha256) {
+      fail('共享 Node 自检哈希不一致')
+    }
+  }
   const plistChecks = [
     ['CFBundleExecutable', EXE_NAME],
     ['CFBundleIdentifier', BUNDLE_ID],
@@ -398,7 +501,7 @@ function main() {
       process.exit(1)
     }
     info(
-      `预检通过：Electron ${facts.electronVersion ?? '未知'}；内置 DSH ${facts.dshRuntimeManifest?.package}@${facts.dshRuntimeManifest?.version}（Node ${facts.dshRuntimeManifest?.node} / ${facts.dshRuntimeManifest?.platform}）`
+      `预检通过：Electron ${facts.electronVersion ?? '未知'}；内置 DSH ${facts.dshRuntimeManifest?.package}@${facts.dshRuntimeManifest?.version}（Node ${facts.dshRuntimeManifest?.node} / ${facts.dshRuntimeManifest?.platform} / ${facts.dshRuntimeIsShared ? `shared ${facts.sharedNodeSource}` : 'private runtime 内 Node'}）`
     )
     return
   }
@@ -409,6 +512,6 @@ function main() {
   assemble(options, facts)
 }
 
-if (process.argv[1]?.endsWith(SCRIPT)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main()
 }

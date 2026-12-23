@@ -64,7 +64,7 @@ export function AgentSwitcherMenu({
   return (
     <div
       role="listbox"
-      aria-label="总控 Agent 切换"
+      aria-label="管家引擎切换"
       className={`absolute z-30 w-[340px] rounded-xl border border-border bg-popover text-foreground shadow-xl p-3 space-y-2.5 ${
         menuPlacement === 'up' ? 'right-0 bottom-full mb-2' : 'right-0 top-full mt-1.5'
       } ${saving ? 'pointer-events-none opacity-60' : ''}`}
@@ -73,7 +73,7 @@ export function AgentSwitcherMenu({
       <div className="space-y-0.5">
         <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
           <Cpu className="w-3.5 h-3.5 text-fg-subtle" />
-          总控 Agent
+          管家引擎
           <span
             className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${scopeBadge.className}`}
             title={

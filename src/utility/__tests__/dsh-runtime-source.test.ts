@@ -1,4 +1,13 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,15 +21,18 @@ import {
 } from '../runtime/cli-detector'
 import {
   BUNDLED_DSH_COLD_START_TIMEOUT_MS,
+  BUNDLED_DSH_NODE_SOURCE_SHARED,
   BUNDLED_DSH_NODE_VERSION,
   BUNDLED_DSH_PACKAGE,
   BUNDLED_DSH_VERSION,
   DSH_BUNDLED_DIR_ENV,
+  DSH_SHARED_NODE_EXECUTABLE_ENV,
   DSH_SOURCE_ENV,
   buildBundledDshEnv,
   bundledDshWarmMarkerPath,
   defaultBundledDshRoot,
   dshPlatformKey,
+  inspectBundledDsh,
   isBundledDshWarmMarkerValid,
   markBundledDshWarmed,
   mergeProvisionedDshCredentials,
@@ -83,6 +95,36 @@ function makeBundledRoot(
     platform: dshPlatformKey(),
     entry: 'runtime/dsh/lib/bin.js',
     nodeExecutable: 'runtime/node/node.exe',
+    ...overrides
+  }
+  writeFileSync(join(root, 'manifest.json'), JSON.stringify(manifest))
+  return root
+}
+
+function makeExecutableNodeStub(name = 'node'): string {
+  const dir = tempDir('tk-dsh-shared-node-')
+  const nodePath = join(dir, name)
+  writeFileSync(nodePath, '#!/bin/sh\nexit 0\n')
+  chmodSync(nodePath, 0o755)
+  return nodePath
+}
+
+function makeSharedBundledRoot(
+  overrides: Record<string, unknown> = {},
+  options: { writeEntry?: boolean } = {}
+): string {
+  const root = tempDir('tk-dsh-shared-root-')
+  mkdirSync(join(root, 'runtime', 'dsh', 'lib'), { recursive: true })
+  if (options.writeEntry !== false) writeFileSync(join(root, 'runtime', 'dsh', 'lib', 'bin.js'), '')
+  const manifest = {
+    schemaVersion: 1,
+    package: BUNDLED_DSH_PACKAGE,
+    version: BUNDLED_DSH_VERSION,
+    node: BUNDLED_DSH_NODE_VERSION,
+    platform: dshPlatformKey(),
+    entry: 'runtime/dsh/lib/bin.js',
+    nodeSource: BUNDLED_DSH_NODE_SOURCE_SHARED,
+    nodeExecutable: BUNDLED_DSH_NODE_SOURCE_SHARED,
     ...overrides
   }
   writeFileSync(join(root, 'manifest.json'), JSON.stringify(manifest))
@@ -447,15 +489,206 @@ describe('bundled DSH cold-start timeout policy and warm marker', () => {
   })
 })
 
+describe('bundled DSH shared Node mode (nodeSource=shared)', () => {
+  it('keeps legacy root-private node working with 3-arg inspectBundledDsh and without shared node env', () => {
+    const root = makeBundledRoot()
+    const inspected = inspectBundledDsh(root)
+    expect(inspected.ok).toBe(true)
+    expect(inspected.nodeExecutable).toBe(join(root, 'runtime', 'node', 'node.exe'))
+  })
+
+  it('accepts an explicit private nodeSource while keeping the executable inside the runtime', () => {
+    const root = makeBundledRoot()
+    const manifestPath = join(root, 'manifest.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, nodeSource: 'private' }))
+
+    expect(inspectBundledDsh(root)).toMatchObject({
+      ok: true,
+      nodeExecutable: join(root, 'runtime', 'node', 'node.exe')
+    })
+  })
+
+  it('resolves shared node from options (priority over env) or ADE_DSH_NODE_EXECUTABLE env in inspectBundledDsh', () => {
+    const root = makeSharedBundledRoot()
+    const optionNode = makeExecutableNodeStub('node-option')
+    const envNode = makeExecutableNodeStub('node-env')
+
+    const fromOption = inspectBundledDsh(root, process.platform, process.arch, {
+      sharedNodeExecutable: `  ${optionNode}  `,
+      env: { [DSH_SHARED_NODE_EXECUTABLE_ENV]: envNode }
+    })
+    expect(fromOption).toMatchObject({ ok: true, nodeExecutable: optionNode, error: null })
+
+    const fromEnv = inspectBundledDsh(root, process.platform, process.arch, {
+      env: { [DSH_SHARED_NODE_EXECUTABLE_ENV]: envNode }
+    })
+    expect(fromEnv).toMatchObject({ ok: true, nodeExecutable: envNode, error: null })
+
+    expect(existsSync(join(root, 'node'))).toBe(false)
+    expect(existsSync(join(root, 'runtime', 'node'))).toBe(false)
+  })
+
+  it('fails closed on missing, relative, nonexistent or directory shared node paths, and non-executable on POSIX', () => {
+    const root = makeSharedBundledRoot()
+    const fileNode = makeExecutableNodeStub()
+    const cases: Array<[string, NodeJS.ProcessEnv, string | undefined, RegExp]> = [
+      ['missing option and env', {}, undefined, /宿主未提供共享 Node/],
+      [
+        'blank option does not silently fall back to env',
+        { [DSH_SHARED_NODE_EXECUTABLE_ENV]: fileNode },
+        '   ',
+        /宿主未提供共享 Node/
+      ],
+      [
+        'relative path inside root',
+        { [DSH_SHARED_NODE_EXECUTABLE_ENV]: 'runtime/dsh/lib/bin.js' },
+        undefined,
+        /必须是绝对路径/
+      ],
+      ['parent traversal relative path', {}, '../outside-node', /必须是绝对路径/],
+      ['bare shared string as path', {}, 'shared', /必须是绝对路径/],
+      [
+        'nonexistent absolute path',
+        {},
+        join(tempDir('tk-dsh-missing-node-'), 'node'),
+        /不存在或不是普通文件/
+      ],
+      ['directory instead of file', {}, tempDir('tk-dsh-node-dir-'), /不存在或不是普通文件/]
+    ]
+    for (const [name, env, sharedNodeExecutable, pattern] of cases) {
+      const inspected = inspectBundledDsh(root, process.platform, process.arch, {
+        env,
+        sharedNodeExecutable
+      })
+      expect(inspected.ok, name).toBe(false)
+      expect(inspected.nodeExecutable, name).toBeNull()
+      expect(inspected.error, name).toMatch(pattern)
+    }
+
+    if (process.platform !== 'win32') {
+      const nonExec = join(tempDir('tk-dsh-nonexec-'), 'node')
+      writeFileSync(nonExec, '#!/bin/sh\n')
+      chmodSync(nonExec, 0o644)
+      const inspected = inspectBundledDsh(root, process.platform, process.arch, {
+        sharedNodeExecutable: nonExec
+      })
+      expect(inspected.ok).toBe(false)
+      expect(inspected.error).toMatch(/不可执行/)
+    }
+  })
+
+  it('enforces the fixed shared manifest pair and rejects unknown nodeSource values', () => {
+    const sharedNode = makeExecutableNodeStub()
+    const badCases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ nodeSource: 'shared', nodeExecutable: 'runtime/node/node' }, /nodeExecutable 必须固定为 'shared'/],
+      [{ nodeSource: 'shared', nodeExecutable: sharedNode }, /nodeExecutable 必须固定为 'shared'/],
+      [{ nodeSource: undefined, nodeExecutable: 'shared' }, /必须同时声明 nodeSource='shared'/],
+      [{ nodeSource: 'external', nodeExecutable: sharedNode }, /nodeSource 无效/]
+    ]
+    for (const [overrides, pattern] of badCases) {
+      const root = makeSharedBundledRoot(overrides)
+      const inspected = inspectBundledDsh(root, process.platform, process.arch, {
+        sharedNodeExecutable: sharedNode
+      })
+      expect(inspected.ok).toBe(false)
+      expect(inspected.error).toMatch(pattern)
+
+      const findExternal = vi.fn(() => externalCommand())
+      const result = resolveDshRuntime({
+        bundledRoot: root,
+        sharedNodeExecutable: sharedNode,
+        findExternal
+      })
+      expect(result.command).toBeNull()
+      expect(result.source).toBe('bundled')
+      expect(result.error).toMatch(pattern)
+      expect(findExternal).not.toHaveBeenCalled()
+    }
+  })
+
+  it('resolveDshRuntime returns shared node executable, [entry] prefixArgs and isolated env without ELECTRON_RUN_AS_NODE', () => {
+    const root = makeSharedBundledRoot()
+    const sharedNode = makeExecutableNodeStub('node24')
+    const dataDir = tempDir('tk-dsh-data-')
+    const findExternal = vi.fn(() => externalCommand())
+
+    const fromOption = resolveDshRuntime({
+      bundledRoot: root,
+      dataDir,
+      sharedNodeExecutable: sharedNode,
+      findExternal
+    })
+    expect(findExternal).not.toHaveBeenCalled()
+    expect(fromOption.source).toBe('bundled')
+    expect(fromOption.version).toBe(BUNDLED_DSH_VERSION)
+    expect(fromOption.command).toMatchObject({
+      executable: sharedNode,
+      prefixArgs: [join(root, 'runtime', 'dsh', 'lib', 'bin.js')],
+      resolvedPath: join(root, 'runtime', 'dsh', 'lib', 'bin.js'),
+      envPolicy: 'isolated',
+      dshSource: 'bundled',
+      dshVersion: BUNDLED_DSH_VERSION,
+      env: {
+        DSH_HOME: join(dataDir, 'dsh', 'home'),
+        DSH_AGENTS_HOME: join(dataDir, 'dsh', 'agents')
+      }
+    })
+    expect(fromOption.command?.env).not.toHaveProperty('ELECTRON_RUN_AS_NODE')
+
+    const fromEnv = resolveDshRuntime({
+      bundledRoot: root,
+      dataDir,
+      env: {
+        [DSH_SHARED_NODE_EXECUTABLE_ENV]: sharedNode,
+        ELECTRON_RUN_AS_NODE: '1',
+        DEEPSEEK_API_KEY: 'host-secret'
+      },
+      findExternal
+    })
+    expect(fromEnv.error).toBeNull()
+    expect(fromEnv.command?.executable).toBe(sharedNode)
+    expect(fromEnv.command?.env).toEqual({
+      DSH_HOME: join(dataDir, 'dsh', 'home'),
+      DSH_AGENTS_HOME: join(dataDir, 'dsh', 'agents')
+    })
+  })
+
+  it('auto and bundled fail closed without falling back to external when shared node is missing or invalid', () => {
+    for (const preference of ['auto', 'bundled'] as const) {
+      for (const env of [{}, { [DSH_SHARED_NODE_EXECUTABLE_ENV]: 'relative/node' }]) {
+        const findExternal = vi.fn(() => externalCommand())
+        const result = resolveDshRuntime({
+          preference,
+          bundledRoot: makeSharedBundledRoot(),
+          env,
+          findExternal
+        })
+        expect(result.command).toBeNull()
+        expect(result.source).toBe('bundled')
+        expect(result.error).toMatch(/共享 Node/)
+        expect(result.note).toContain('不会回退')
+        expect(result.autoFallbackToExternal).toBe(false)
+        expect(findExternal).not.toHaveBeenCalled()
+      }
+    }
+  })
+})
+
 describe('provisioned DSH credential env merge', () => {
-  it('allowlists only DEEPSEEK_API_KEY, ignores blank/unknown keys and does not mutate the base env', () => {
+  it('allowlists DEEPSEEK_API_KEY and DEEPSEEK_BASE_URL, ignores blank/unknown keys and does not mutate the base env', () => {
     const base: NodeJS.ProcessEnv = { Path: 'C:\\Windows', DEEPSEEK_API_KEY: 'host-key' }
     const merged = mergeProvisionedDshCredentials(base, {
       DEEPSEEK_API_KEY: '  provisioned-key  ',
+      DEEPSEEK_BASE_URL: '  https://gateway.example.com/anthropic  ',
       OPENAI_API_KEY: 'must-not-pass',
       GEMINI_API_KEY: ''
     })
-    expect(merged).toMatchObject({ Path: 'C:\\Windows', DEEPSEEK_API_KEY: 'provisioned-key' })
+    expect(merged).toMatchObject({
+      Path: 'C:\\Windows',
+      DEEPSEEK_API_KEY: 'provisioned-key',
+      DEEPSEEK_BASE_URL: 'https://gateway.example.com/anthropic'
+    })
     expect(merged.OPENAI_API_KEY).toBeUndefined()
     expect(merged.GEMINI_API_KEY).toBeUndefined()
     expect(base.DEEPSEEK_API_KEY).toBe('host-key')
@@ -489,6 +722,7 @@ describe('bundled DSH environment isolation', () => {
       HTTPS_PROXY: 'http://127.0.0.1:7890',
       DSH_TELEMETRY_DISABLED: '1',
       DEEPSEEK_API_KEY: 'secret-deepseek',
+      DEEPSEEK_BASE_URL: 'https://host-env.example.com',
       OPENAI_API_KEY: 'secret-openai',
       ADE_DATA_DIR: 'C:\\app\\data',
       DATABASE_URL: 'sqlite:C:\\app\\data\\app.db',
@@ -514,6 +748,7 @@ describe('bundled DSH environment isolation', () => {
     })
     for (const leaked of [
       'DEEPSEEK_API_KEY',
+      'DEEPSEEK_BASE_URL',
       'OPENAI_API_KEY',
       'ADE_DATA_DIR',
       'DATABASE_URL',
@@ -579,4 +814,71 @@ describe('bundled DSH environment isolation', () => {
     expect(built.DEEPSEEK_API_KEY).toBeUndefined()
     expect(built[process.platform === 'win32' ? 'SystemRoot' : 'HOME']).toBe('host-root')
   })
+
+  it('never injects ELECTRON_RUN_AS_NODE and never leaks ADE_DSH_NODE_EXECUTABLE into the isolated env', () => {
+    const env = buildBundledDshEnv(
+      { DSH_HOME: '/isolated/home', ELECTRON_RUN_AS_NODE: '1' },
+      {
+        PATH: '/usr/bin',
+        ELECTRON_RUN_AS_NODE: '1',
+        [DSH_SHARED_NODE_EXECUTABLE_ENV]: '/opt/ade/node',
+        NODE_OPTIONS: '--require evil.js'
+      },
+      'linux'
+    )
+    expect(env).toEqual({ PATH: '/usr/bin', DSH_HOME: '/isolated/home' })
+    expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(env[DSH_SHARED_NODE_EXECUTABLE_ENV]).toBeUndefined()
+
+    const builtFromCommand = buildCliSpawnEnv(
+      {
+        executable: '/opt/ade/node',
+        prefixArgs: ['/bundled/bin.js'],
+        resolvedPath: '/bundled/bin.js',
+        envPolicy: 'isolated',
+        env: { DSH_HOME: '/isolated/home' }
+      },
+      { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' }
+    )
+    expect(builtFromCommand.ELECTRON_RUN_AS_NODE).toBeUndefined()
+  })
+
+  it('runs a shared manifest end-to-end with an external shared Node binary via ADE_DSH_NODE_EXECUTABLE', async () => {
+    const root = tempDir('tk-dsh-shared-runnable-')
+    mkdirSync(join(root, 'runtime', 'dsh'), { recursive: true })
+    const sharedNode = join(tempDir('tk-dsh-shared-exe-'), process.platform === 'win32' ? 'node.exe' : 'node')
+    copyFileSync(process.execPath, sharedNode)
+    if (process.platform !== 'win32') chmodSync(sharedNode, 0o755)
+    writeFileSync(join(root, 'runtime', 'dsh', 'bin.js'), `console.log(${JSON.stringify(BUNDLED_DSH_VERSION)})\n`)
+    writeFileSync(
+      join(root, 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        package: BUNDLED_DSH_PACKAGE,
+        version: BUNDLED_DSH_VERSION,
+        node: BUNDLED_DSH_NODE_VERSION,
+        platform: dshPlatformKey(),
+        entry: 'runtime/dsh/bin.js',
+        nodeSource: BUNDLED_DSH_NODE_SOURCE_SHARED,
+        nodeExecutable: BUNDLED_DSH_NODE_SOURCE_SHARED
+      } satisfies BundledDshManifest)
+    )
+    vi.stubEnv(DSH_BUNDLED_DIR_ENV, root)
+    vi.stubEnv(DSH_SOURCE_ENV, 'auto')
+    vi.stubEnv(DSH_SHARED_NODE_EXECUTABLE_ENV, sharedNode)
+    vi.stubEnv('ADE_DATA_DIR', join(root, 'app-data'))
+
+    const command = resolveCliCommand('cli_dsh')
+    expect(command).toMatchObject({
+      executable: sharedNode,
+      prefixArgs: [join(root, 'runtime', 'dsh', 'bin.js')],
+      dshSource: 'bundled',
+      envPolicy: 'isolated'
+    })
+
+    const dsh = await probeDshRuntime(DSH_META)
+    expect(dsh.source).toBe('bundled')
+    expect(dsh.available).toBe(true)
+    expect(dsh.version).toBe(BUNDLED_DSH_VERSION)
+  }, 60_000)
 })

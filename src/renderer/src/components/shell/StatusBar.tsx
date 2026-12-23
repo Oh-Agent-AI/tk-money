@@ -4,6 +4,7 @@ import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { coordinatorHasAgent } from '@renderer/components/chat/agent-switcher-helpers'
 
 const BOT_STATE_LABEL: Record<BotWorkflowState, string> = {
   idle: '管家空闲',
@@ -30,6 +31,7 @@ export function StatusBar() {
 
   const utilityHealth = useAdeStore((s) => s.utilityHealth)
   const runtimes = useAdeStore((s) => s.runtimes)
+  const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
   const projects = useAdeStore((s) => s.projects)
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const accounts = useAdeStore((s) => s.accounts)
@@ -111,6 +113,7 @@ export function StatusBar() {
     botStatus && botStatus.projectId === selectedProjectId
       ? botStatus.state
       : null
+  const hasManagerEngine = coordinatorHasAgent(runtimeBindings)
 
   const healthTitle = utilityHealth
     ? `Agent 引擎运行中 (PID ${utilityHealth.pid}) · 已加载 ${utilityHealth.skillsCount} 个 Skills`
@@ -167,9 +170,17 @@ export function StatusBar() {
                 <span className="inline-flex items-center gap-1.5 shrink-0">
                   <span
                     aria-hidden="true"
-                    className={`w-1.5 h-1.5 rounded-full ${BOT_DOT_CLASS[currentBotState]}`}
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      !hasManagerEngine && currentBotState === 'idle'
+                        ? 'bg-amber-400'
+                        : BOT_DOT_CLASS[currentBotState]
+                    }`}
                   />
-                  <span>{BOT_STATE_LABEL[currentBotState]}</span>
+                  <span>
+                    {!hasManagerEngine && currentBotState === 'idle'
+                      ? '管家待配置'
+                      : BOT_STATE_LABEL[currentBotState]}
+                  </span>
                 </span>
               </>
             )}

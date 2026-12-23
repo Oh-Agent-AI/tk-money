@@ -135,3 +135,56 @@ export function appendNeedsYou(
     runId: input.runId ?? null
   })
 }
+
+export type TeamTextActionIntent =
+  | 'affirmation'
+  | 'confirm_keyword'
+  | 'pasted_action_json'
+  | 'suggestion_or_discussion'
+
+export interface TeamTextActionInspection {
+  kind: TeamTextActionIntent
+  /** 群文本永不直接触发确认/审批/付款/发布/验收；正式执行只走可信卡片按钮 */
+  executesAction: false
+  containsActionJson: boolean
+  normalizedText: string
+}
+
+const AFFIRMATION_TEXT = /^(可以|行|好的?|嗯+|没问题|同意|ok(?:ay)?|yes)[!！。.,，\s]*$/i
+const CONFIRM_KEYWORD_TEXT = /^(确认|确认计划|确认执行|确认并开始执行|按计划执行|开始执行吧?)[!！。.,，\s]*$/i
+// 仅命中明确带审批/计划确认动作语义的 JSON 片段，避免误拦包含 { type: 'video' } / { action: 'play' } 等普通技术描述
+const STRICT_ACTION_JSON_KEY_PATTERN =
+  /["'](actionId|action_id|previewToken|preview_token|approvalId|approval_id|confirmPlan|confirm_plan)["']\s*:/i
+const APPROVAL_BOOL_JSON_PATTERN =
+  /["'](approve|approved|confirmed|confirm)["']\s*:\s*(true|false|1|"true"|"yes")/i
+const ACTION_VERB_JSON_PATTERN =
+  /["'](type|action|decision)["']\s*:\s*["'](confirm_plan|approve_publish|approve_budget|approve_cost|approve|approved|confirm|confirmed|reject|rejected|cancel_plan|execute_plan|apply_patch)["']/i
+
+/** E5 §6.2：只分类与提示，不解析执行消息内 JSON，也不把“可以”当成确认回执。 */
+export function inspectTeamTextForExecution(text: string): TeamTextActionInspection {
+  const normalizedText = String(text ?? '').trim()
+  const braceMatch = normalizedText.match(/\{[\s\S]*\}/)
+  const jsonCandidate = braceMatch?.[0] ?? (normalizedText.startsWith('{') || normalizedText.startsWith('[') ? normalizedText : '')
+  const containsActionJson = Boolean(
+    jsonCandidate && (
+      STRICT_ACTION_JSON_KEY_PATTERN.test(jsonCandidate) ||
+      APPROVAL_BOOL_JSON_PATTERN.test(jsonCandidate) ||
+      ACTION_VERB_JSON_PATTERN.test(jsonCandidate)
+    )
+  )
+  if (containsActionJson) {
+    return { kind: 'pasted_action_json', executesAction: false, containsActionJson: true, normalizedText }
+  }
+  if (AFFIRMATION_TEXT.test(normalizedText)) {
+    return { kind: 'affirmation', executesAction: false, containsActionJson: false, normalizedText }
+  }
+  if (CONFIRM_KEYWORD_TEXT.test(normalizedText)) {
+    return { kind: 'confirm_keyword', executesAction: false, containsActionJson: false, normalizedText }
+  }
+  return {
+    kind: 'suggestion_or_discussion',
+    executesAction: false,
+    containsActionJson: false,
+    normalizedText
+  }
+}

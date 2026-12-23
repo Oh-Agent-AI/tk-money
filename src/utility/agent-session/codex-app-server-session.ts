@@ -26,7 +26,7 @@ import {
 import { ADE_MCP_SERVER_NAME } from '../mcp/ade-mcp-credentials'
 import type { AgentDriverEvent, DshPermissionDecision, DshPermissionOption, DshPermissionRequest } from './driver-events'
 import { driverPermissionBindingFromCodexApproval } from './permission-binding'
-import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState } from './session-handle'
+import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle, HostMcpAttachState, SessionPersistenceMode } from './session-handle'
 import {
   codexHostMcpStateOf,
   codexHostMcpStatusEntryOf,
@@ -133,8 +133,8 @@ function isCodexVersionAtLeast(version: CodexVersion, min: CodexVersion): boolea
   return version.patch >= min.patch
 }
 
-/** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接 */
-export type CodexThreadPersistence = 'ephemeral' | 'persistent'
+/** 线程要不要写进用户自己的 Codex 会话目录；不写就不能续接（通用 SessionPersistenceMode 的别名） */
+export type CodexThreadPersistence = SessionPersistenceMode
 
 /**
  * 宿主适配器契约版本（不是 Codex CLI 的 semver）。
@@ -195,7 +195,9 @@ export interface CodexAppServerSessionOptions {
   ) => Promise<DshPermissionDecision> | DshPermissionDecision
   /** 测试注入：跳过 resolveCliCommand */
   commandOverride?: ResolvedCommand
-  /** 默认 ephemeral */
+  /** 通用宿主持久化策略；默认 ephemeral */
+  sessionPersistence?: SessionPersistenceMode
+  /** 兼容别名（优先读取 sessionPersistence）；默认 ephemeral */
   threadPersistence?: CodexThreadPersistence
   /**
    * 宿主签发的 HTTP MCP 声明（规格 §7.2）：thread/start 和 thread/resume 都写进线程配置
@@ -422,7 +424,9 @@ export class CodexAppServerSession implements AgentSessionHandle {
       }
       this.write({ method: 'initialized' })
 
-      const ephemeral = this.opts.threadPersistence !== 'persistent'
+      const persistence: SessionPersistenceMode =
+        this.opts.sessionPersistence ?? this.opts.threadPersistence ?? 'ephemeral'
+      const ephemeral = persistence !== 'persistent'
       // 2026-12-19 真机实测：thread/resume 带 config 会生效（MCP 服务收到新令牌），
       // 所以新建和续接都带同一份本次签发的声明；续接失败退回新开也用它。
       const hostMcpServer: AcpMcpHttpServer | null = this.opts.hostMcpServer ?? null

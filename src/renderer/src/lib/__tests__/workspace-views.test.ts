@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest'
 import type { MainWorkspaceView } from '../../store/useUiShellStore'
 import {
   DEFAULT_BOT_NAME,
+  DEFAULT_GROUP_NAME,
   GLOBAL_VIEWS,
   PROJECT_BOARD_TABS,
   PROJECT_VIEWS,
   VIEW_EMOJI,
   getProjectBoardTabLabel,
-  getViewLabel
+  getViewLabel,
+  resolveGroupNavLabel
 } from '../workspace-views'
 
 describe('workspace view labels', () => {
@@ -18,6 +20,7 @@ describe('workspace view labels', () => {
       'asset-library',
       'chat',
       'project-board',
+      'project-team',
       'agent-session'
     ]
     expect(new Set(all)).toEqual(new Set(everyView))
@@ -61,6 +64,11 @@ describe('workspace view labels', () => {
       '收件箱',
       '项目设置'
     ])
+    expect(getViewLabel('project-team')).toBe(DEFAULT_GROUP_NAME)
+    expect(getViewLabel('project-team', null, '东南亚增长作战群')).toBe('东南亚增长作战群')
+    expect(resolveGroupNavLabel(null, '东南亚项目')).toBe(DEFAULT_GROUP_NAME)
+    expect(resolveGroupNavLabel('东南亚项目 · 工作群', '东南亚项目')).toBe(DEFAULT_GROUP_NAME)
+    expect(resolveGroupNavLabel('东南亚增长作战群', '东南亚项目')).toBe('东南亚增长作战群')
     expect(getProjectBoardTabLabel('board')).toBe('任务看板')
     expect(getProjectBoardTabLabel('okr')).toBe('目标与考核')
     expect(getProjectBoardTabLabel('work-orders')).toBe('工单')

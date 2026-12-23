@@ -243,6 +243,30 @@ describe('BrowserHarness grants', () => {
     }
   })
 
+  it('allows host-approved public interaction only with project_approved mode; legacy local_test stays private-only', () => {
+    const harness = makeHarness()
+    try {
+      expect(() =>
+        harness.createResearchGrant({
+          projectId: 'p', taskId: 't', runId: 'r',
+          allowedOrigins: ['https://example.com'],
+          allowedCapabilities: ['open', 'navigate', 'click', 'fill', 'wait']
+        })
+      ).toThrowError(expect.objectContaining({ code: 'BROWSER_INTERACTION_TEST_ORIGINS_ONLY' }))
+
+      const grant = harness.createResearchGrant({
+        projectId: 'p', taskId: 't', runId: 'r',
+        allowedOrigins: ['https://example.com'],
+        allowedCapabilities: ['open', 'navigate', 'click', 'fill', 'wait'],
+        interactionMode: 'project_approved'
+      })
+      expect(grant.allowedOrigins).toEqual(['https://example.com'])
+      expect(grant.allowedCapabilities).toEqual(['open', 'navigate', 'click', 'fill', 'wait'])
+    } finally {
+      harness.dispose()
+    }
+  })
+
   it('revokes a grant, closes its session and denies later calls', async () => {
     const harness = makeHarness()
     const grant = makeGrant(harness)

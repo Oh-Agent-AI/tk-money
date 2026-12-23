@@ -79,6 +79,7 @@ import type {
   WorkflowAcceptedResult
 } from '../shared/contracts'
 import { IPC_CHANNELS, type UtilityRpcRequest, type UtilityRpcResponse } from '../shared/ipc'
+import type { OpenMemberContextSessionInput } from '../shared/team-context-contracts'
 import {
   confirmPlan,
   planTasksFromPrompt,
@@ -103,6 +104,54 @@ import { getTasksStopSummary } from './db/stop-block-guard'
 import { getTasksCandidateCheckSummary } from './db/candidate-check-summary'
 import { getTasksBoardSummaries, getTaskWorkContext } from './db/task-board-views'
 import { getPlanPatchHistory } from './db/plan-change-history'
+import {
+  authorizeTeamDeliveryCall,
+  recordTeamDeliveryCallResult,
+  type ManagerCallSpend
+} from './bot/manager-cost-gate'
+import { isTeamWorkMemoryEnabled, setTeamWorkMemoryEnabled } from './db/team-contexts'
+import { getTeamMemorySettings, setTeamMemorySettings } from './db/team-memory-settings'
+import { syncTeamMemoryTrigger } from './db/team-memory-jobs'
+import { respondToTeamPlanningText } from './db/team-decisions'
+import { inspectTeamTextForExecution } from './bot/messages'
+import {
+  readProjectGroup, editProjectGroup, shortIdOf,
+  deactivateTeamMember,
+  evaluateTeamMemberBudgetAvailability,
+  evaluateTeamMemberRuntimeAvailability,
+  inviteTeamMember
+} from './db/team-member-lifecycle'
+import { listWorkerScopes } from './db/worker-collaboration'
+import { createMemberProfileRepository } from './members/member-profile-repository'
+import { ConversationMessageReader } from './chat/conversation-message-reader'
+import { parseConversationReadIpcInput } from './chat/conversation-ipc'
+import { parseQuotedMessageRef } from './chat/chat-message-projector'
+import { listMemberRouteReceipts } from './members/group-receipts'
+import { resolveMemberRuntimeForMember } from './members/runtime-resolver'
+import type {
+  SaveMemberProfileInput,
+  SaveMemberRuntimePreferenceInput
+} from '../shared/member-contracts'
+import { getTaskTimeline } from './db/task-timeline'
+import { getTaskHandoff } from './db/task-handoffs'
+import {
+  getTeamMessageById,
+  getTeamWelcome,
+  listProjectMessages,
+  listTaskMessages,
+  listTeamChanges,
+  listTeamIncrementalMessages,
+  listTeamMembers,
+  publishTeamMessageReference,
+  routeTeamSend
+} from './db/team-collaboration'
+import {
+  TeamDeliveryEngine,
+  createSessionTeamDeliveryDriver,
+  listTeamDeliveries,
+  subscribeTeamChangedHints,
+  type TeamDeliveryReconcileInput
+} from './db/team-deliveries'
 import {
   closeWorkOrderAction,
   confirmWorkOrderAction,
@@ -145,8 +194,15 @@ import { regenerateMemoryFiles, writeMemoryFile } from './memory/memory-file'
 import { memoryOverview } from './memory/memory-overview'
 import { analyzeCompetitorVideo } from './replication/fast-clone-analyzer'
 import { runFastCloneReplication } from './replication/four-a-bridge'
-import { detectInstalledRuntimes, testRuntimeConnectivity } from './runtime/cli-detector'
+import {
+  configureRuntimeCliResolver,
+  detectInstalledRuntimes,
+  refreshRuntimeSearchEnvironment
+} from './runtime/cli-detector'
+import { getRuntimeCliOverrides } from './db/runtime-setup'
 import { readRunLogTail } from './runtime/cli-runner'
+import { RuntimeSetupService } from './runtime/runtime-setup-service'
+import { verifyAndRecordSessionAdapter } from './agent-session/session-adapter-verification'
 import { loadSkillsFromDir } from './skills/skill-loader'
 import { getToolSpec, listBuiltinTools } from './tools/tool-registry'
 import { attachMainRpcClient, callMainRpc, isMainRpcAvailable } from './browser/main-rpc'
@@ -250,13 +306,24 @@ export function createUtilityRuntime(options?: {
   createAgentSessions?: (store: AdeStore, dataDir: string) => AgentSessionService
   onAgentSessionEvent?: (record: AgentSessionEventRecord) => void
   onAgentSessionStatus?: (record: AgentSessionStatusRecord) => void
+  onTeamChanged?: (hint: import('../shared/team-contracts').TeamChangedHint) => void
 }) {
   const dataDir = options?.dataDir ?? process.env.ADE_DATA_DIR ?? join(process.cwd(), '.ade-data')
   const dbPath = options?.dbPath ?? process.env.ADE_DB_PATH ?? join(dataDir, 'ade.sqlite')
   const skillsDir = options?.skillsDir ?? process.env.ADE_SKILLS_DIR ?? join(process.cwd(), 'skills')
 
   const store = new AdeStore(dbPath, dataDir)
-  store.seedDemoProjectIfEmpty()
+  configureRuntimeCliResolver({
+    overrides: getRuntimeCliOverrides(store),
+    includeDefaultDirs:
+      Boolean(process.versions.electron) || process.env.ADE_RUNTIME_DEFAULT_DIRS === '1'
+  })
+  void refreshRuntimeSearchEnvironment().catch(() => undefined)
+  const seedDemoOnStart =
+    process.env.ADE_SEED_DEMO === '1' ||
+    (process.env.ADE_SEED_DEMO !== '0' &&
+      (!process.versions.electron || process.env.NODE_ENV === 'development'))
+  if (seedDemoOnStart) store.seedDemoProjectIfEmpty()
 
   // 启动时按记忆列表重写所有活跃的非演示项目 MEMORY.md（内容未变时不写盘；升级后首次启动会替换旧模板）
   void regenerateMemoryFiles(store).catch((err) => {
@@ -289,6 +356,35 @@ export function createUtilityRuntime(options?: {
     dataDir,
     authorityFor: (projectId) => workflowAuthorityFor(store, projectId)
   }
+  const memberProfileRepository = createMemberProfileRepository(store, {
+    sessionPresence: (sessionId) => agentSessions.sessionPresence(sessionId)
+  })
+  const conversationReader = new ConversationMessageReader(store)
+  const runtimeSetup = new RuntimeSetupService({
+    store,
+    dataDir,
+    verifyProtocol: async (runtimeId) => {
+      const verification = await verifyAndRecordSessionAdapter(
+        agentSessions,
+        store,
+        runtimeId
+      )
+      return {
+        ok: verification.result === 'verified',
+        detail:
+          verification.result === 'verified'
+            ? '零提示词协议握手通过。'
+            : verification.reason ?? '协议握手未通过。'
+      }
+    }
+  })
+  const autoPumpTeamDeliveries = process.env.ADE_DISABLE_AUTO_TEAM_DELIVERY !== '1'
+  let teamDeliveryEngineRef: TeamDeliveryEngine | null = null
+  function triggerAutoTeamPump(projectId: string): void {
+    if (!autoPumpTeamDeliveries || !teamDeliveryEngineRef) return
+    void teamDeliveryEngineRef.pump(projectId).catch(() => undefined)
+  }
+
   const bot = createBotRuntime({
     store,
     guardrails,
@@ -296,6 +392,9 @@ export function createUtilityRuntime(options?: {
     sessions: agentSessions,
     agentSessions,
     workflowHostDeps,
+    onProjectResumed: (projectId) => {
+      triggerAutoTeamPump(projectId)
+    },
     getSkills: () => {
       skills = safeLoadSkills(skillsDir)
       return skills
@@ -303,6 +402,77 @@ export function createUtilityRuntime(options?: {
   })
   // 管家动作化（spec §7.1）：Bot 运行时建在会话服务之后，这里把五个管家级工具的执行器登记进宿主
   agentSessions.setBotToolHandlers(bot.toolHandlers)
+
+  // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send，装配 Runtime/预算/Scope 门禁）
+  const teamDeliveryEngine = new TeamDeliveryEngine(store, {
+    driver: createSessionTeamDeliveryDriver(agentSessions),
+    runtimeCheck: ({ projectId, runtimeId }) => {
+      if (!runtimeId) {
+        return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: '成员尚未配置可用 Runtime', retryable: true }
+      }
+      const avail = evaluateTeamMemberRuntimeAvailability(runtimeId, projectId)
+      return avail.available
+        ? { ok: true }
+        : { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', ...(avail.reason ? { reason: avail.reason } : {}), retryable: true }
+    },
+    budgetCheck: ({ projectId, memberId }) => {
+      const runtimeId = resolveMemberRuntimeForMember(store, {
+        projectId,
+        memberId,
+        isRuntimeAvailable: () => true
+      }).runtimeId || 'builtin_mock'
+      const budget = evaluateTeamMemberBudgetAvailability(store, projectId, runtimeId, 0)
+      if (budget.status === 'ok') return { ok: true }
+      return {
+        ok: false,
+        reasonCode: budget.reasonCode ?? 'BUDGET_DENIED',
+        ...(budget.reason ? { reason: budget.reason } : {}),
+        retryable: false
+      }
+    },
+    authorizeSpend: ({ projectId, deliveryId, attempt, memberId, runtimeId, taskId, runId }) => {
+      const auth = authorizeTeamDeliveryCall(store, {
+        projectId,
+        deliveryId,
+        attempt,
+        memberId,
+        runtimeId,
+        taskId,
+        runId
+      })
+      if (!auth.ok) {
+        return {
+          ok: false,
+          reasonCode: auth.reasonCode,
+          reason: `${auth.reason}；${auth.resolution}`,
+          retryable: false
+        }
+      }
+      return { ok: true, handle: auth.spend }
+    },
+    settleSpend: (handle, outcome, error) => {
+      recordTeamDeliveryCallResult(store, handle as ManagerCallSpend, {
+        outcome,
+        ...(error ? { error } : {})
+      })
+    },
+    scopeCheck: ({ projectId, memberId, taskId, runId }) => {
+      if (!taskId && !runId) return { ok: true }
+      const activeScopes = listWorkerScopes(store, { projectId, status: 'active' }).filter(
+        (s) => s.workerId === memberId
+      )
+      if (activeScopes.length === 0) return { ok: true }
+      const matches = activeScopes.some(
+        (s) => (taskId ? s.taskId === taskId : true) && (runId && s.runId ? s.runId === runId : true)
+      )
+      return matches ? { ok: true } : { ok: false, reasonCode: 'SCOPE_DENIED' }
+    }
+  })
+  teamDeliveryEngineRef = teamDeliveryEngine
+  const unsubscribeTeamHints = options?.onTeamChanged
+    ? subscribeTeamChangedHints(options.onTeamChanged)
+    : null
+  void unsubscribeTeamHints
 
   function scheduleAfterTaskCompletion(taskId: string): void {
     const task = store.getTask(taskId)
@@ -328,9 +498,17 @@ export function createUtilityRuntime(options?: {
     return outcome
   }
 
-  // 启动时先恢复上一次运行留下的 Manager 事件租约：处理中退出的回合不会再有人提交（INT-15）。
+  // 启动时先恢复上一次运行留下的 Manager 事件租约、团队投递未决行与团队记忆未决意图（INT-15 / T16 / E7）。
   // 之后的定时检查在 processManagerEventsForAllProjects 里每次先做同样的事。
   bot.recoverManagerEvents()
+  void teamDeliveryEngine.recover().catch(() => undefined)
+  try {
+    for (const p of store.listProjects()) {
+      syncTeamMemoryTrigger(store, { projectId: p.id, trigger: 'restart' })
+    }
+  } catch {
+    // 记忆恢复失败不影响主进程启动
+  }
 
   // 定时唤醒（调整文档 §4.1 的缺口）：每 10 分钟做一次周报 / 周期结束检查，
   // 启动约 30 秒后先跑一次。执行循环占用中的项目会被跳过；出错只记录不抛出。
@@ -896,8 +1074,264 @@ export function createUtilityRuntime(options?: {
         })
       }
 
+      case IPC_CHANNELS.TASKS_TIMELINE: {
+        const rec = asRecord(params)
+        return getTaskTimeline(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.taskId ?? '').trim(),
+          {
+            filter: typeof rec.filter === 'string' ? rec.filter as never : 'all',
+            cursor: typeof rec.cursor === 'string' ? rec.cursor : null,
+            limit: typeof rec.limit === 'number' ? rec.limit : undefined
+          }
+        )
+      }
+
+      case IPC_CHANNELS.TASKS_HANDOFF: {
+        const rec = asRecord(params)
+        return getTaskHandoff(store, String(rec.projectId ?? '').trim(), String(rec.taskId ?? '').trim())
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBERS: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        return listTeamMembers(store, projectId).map(m => ({ ...m, shortId: shortIdOf(store, projectId, m) }))
+      }
+
+      case IPC_CHANNELS.TEAM_LIST: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const taskId = typeof rec.taskId === 'string' && rec.taskId.trim() ? rec.taskId.trim() : null
+        const cursor = typeof rec.cursor === 'string' ? rec.cursor : null
+        const beforeSeq = typeof rec.beforeSeq === 'number' ? rec.beforeSeq : null
+        const latest = rec.latest === true
+        const limit = typeof rec.limit === 'number' ? rec.limit : undefined
+        if (taskId) return listTaskMessages(store, projectId, taskId, { cursor, limit })
+        const page = listProjectMessages(store, projectId, { cursor, beforeSeq, latest, limit })
+        const welcome = getTeamWelcome(store, projectId)
+        const isBackward = latest || beforeSeq !== null || (cursor !== null && cursor.startsWith('before:'))
+        const includeWelcome = isBackward
+          ? !page.hasMore
+          : !cursor || Number(cursor) <= 0
+        return {
+          ...page,
+          ...(includeWelcome ? { items: [welcome, ...page.items] } : {}),
+          welcome
+        }
+      }
+
+      case IPC_CHANNELS.TEAM_SEND: {
+        // 宿主派生作者与身份；TeamSend 严格拒绝作者、角色、系统署名等额外字段。
+        // 群普通发言由 routeTeamSend 经 bot.send 适配器路由一次；任务评论仍走原 sendTeamMessage。
+        const receipt = await routeTeamSend(store, bot, params, {
+          beforeBotSend: (messageId, send) => {
+            const inspection = inspectTeamTextForExecution(send.text)
+            if (inspection.kind === 'suggestion_or_discussion') return null
+            const outcome = respondToTeamPlanningText(store, { projectId: send.projectId, messageId })
+            return {
+              intercepted: true,
+              reasonCode: outcome.outcome.toUpperCase(),
+              guidance: outcome.guidance
+            }
+          }
+        })
+        const projectId = String(asRecord(params).projectId ?? '').trim()
+        if (projectId && receipt.status !== 'blocked' && receipt.displaySurface === 'task_and_project') {
+          try {
+            syncTeamMemoryTrigger(store, { projectId, trigger: 'chat_threshold', audienceRef: 'project' })
+          } catch {
+            // 记忆同步投影失败不回滚群发送
+          }
+        }
+        if (receipt.status === 'queued' && receipt.deliveryIds.length > 0) {
+          if (projectId) triggerAutoTeamPump(projectId)
+        }
+        return receipt
+      }
+
+      case IPC_CHANNELS.TEAM_CHANGES: {
+        const rec = asRecord(params)
+        return listTeamChanges(
+          store,
+          String(rec.projectId ?? '').trim(),
+          typeof rec.afterChangeSeq === 'number' ? rec.afterChangeSeq : 0,
+          typeof rec.limit === 'number' ? rec.limit : 100
+        )
+      }
+
+      case IPC_CHANNELS.TEAM_INCREMENTAL: {
+        const rec = asRecord(params)
+        return listTeamIncrementalMessages(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          afterChangeSeq: typeof rec.afterChangeSeq === 'number' ? rec.afterChangeSeq : 0,
+          limit: typeof rec.limit === 'number' ? rec.limit : 100
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_PUBLISH_REFERENCE: {
+        const rec = asRecord(params)
+        return publishTeamMessageReference(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          taskId: String(rec.taskId ?? '').trim(),
+          messageId: String(rec.messageId ?? '').trim(),
+          clientRequestId: String(rec.clientRequestId ?? '').trim(),
+          operationKind: 'publish'
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERIES: {
+        const rec = asRecord(params)
+        const states = Array.isArray(rec.states)
+          ? (rec.states.filter((s): s is import('../shared/team-contracts').TeamDeliveryState => typeof s === 'string') as import('../shared/team-contracts').TeamDeliveryState[])
+          : undefined
+        return listTeamDeliveries(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          ...(typeof rec.memberId === 'string' && rec.memberId ? { recipientMemberId: rec.memberId } : {}),
+          ...(typeof rec.messageId === 'string' && rec.messageId ? { messageId: rec.messageId } : {}),
+          ...(typeof rec.contextKey === 'string' && rec.contextKey ? { contextKey: rec.contextKey } : {}),
+          ...(states ? { states } : {})
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERIES_PUMP: {
+        const rec = asRecord(params)
+        const pid = typeof rec.projectId === 'string' && rec.projectId.trim() ? rec.projectId.trim() : undefined
+        return await teamDeliveryEngine.pump(pid)
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERIES_RECOVER: {
+        const rec = asRecord(params)
+        const pid = typeof rec.projectId === 'string' && rec.projectId.trim() ? rec.projectId.trim() : undefined
+        return await teamDeliveryEngine.recover(pid)
+      }
+
+      case IPC_CHANNELS.TEAM_DELIVERY_RECONCILE: {
+        const rec = asRecord(params)
+        const deliveryId = String(rec.deliveryId ?? '').trim()
+        const outcome = String(rec.outcome ?? '') as TeamDeliveryReconcileInput['outcome']
+        if (!deliveryId || !['processed', 'retry', 'failed', 'cancelled'].includes(outcome)) {
+          throw new Error('reconcileDelivery 需要合法 deliveryId 与 outcome（processed/retry/failed/cancelled）')
+        }
+        return await teamDeliveryEngine.reconcile(deliveryId, {
+          outcome,
+          ...(typeof rec.turnRef === 'string' ? { turnRef: rec.turnRef } : {}),
+          ...(typeof rec.replyText === 'string' ? { replyText: rec.replyText } : {}),
+          ...(typeof rec.reasonCode === 'string' ? { reasonCode: rec.reasonCode } : {}),
+          ...(typeof rec.lastError === 'string' ? { lastError: rec.lastError } : {}),
+          actor: 'user'
+        })
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBER_PENDING: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        const rows = store.db.prepare(`
+          SELECT id FROM team_messages
+           WHERE project_id = ? AND manager_pending_reason IS NOT NULL
+           ORDER BY seq ASC
+        `).all(projectId) as Array<{ id: string }>
+        return rows
+          .map((r) => getTeamMessageById(store, projectId, r.id))
+          .filter((m): m is NonNullable<typeof m> => m !== null)
+      }
+
+      case IPC_CHANNELS.TEAM_MEMORY_SETTINGS_GET: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        return {
+          projectId,
+          workMemoryEnabled: isTeamWorkMemoryEnabled(store, projectId),
+          settings: getTeamMemorySettings(store, projectId)
+        }
+      }
+
+      case IPC_CHANNELS.TEAM_MEMORY_SETTINGS_UPDATE: {
+        const rec = asRecord(params)
+        const projectId = String(rec.projectId ?? '').trim()
+        if (typeof rec.workMemoryEnabled === 'boolean') {
+          setTeamWorkMemoryEnabled(store, projectId, rec.workMemoryEnabled)
+        }
+        const patch = rec.settings && typeof rec.settings === 'object' && !Array.isArray(rec.settings)
+          ? (rec.settings as Partial<import('../shared/team-memory-contracts').TeamMemorySettings>)
+          : null
+        const settings = patch
+          ? setTeamMemorySettings(store, projectId, patch)
+          : getTeamMemorySettings(store, projectId)
+        return {
+          projectId,
+          workMemoryEnabled: isTeamWorkMemoryEnabled(store, projectId),
+          settings
+        }
+      }
+
       // 05D D4：工作流任务详情的只读状态视图。数据全部由宿主从运行行、条目投影与运行
       // 交付表组装；本进程在推进时附带协调器实时细节。不是工作流任务 / 没有运行返回 null。
+      case IPC_CHANNELS.MEMBER_PROFILE_LIST:
+        return memberProfileRepository.listSummaries(String(asRecord(params).projectId ?? '').trim())
+
+      case IPC_CHANNELS.MEMBER_PROFILE_GET: {
+        const rec = asRecord(params)
+        return memberProfileRepository.getDetail(
+          String(rec.projectId ?? '').trim(),
+          String(rec.memberId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.MEMBER_PROFILE_SAVE:
+        return memberProfileRepository.saveProfile(unwrapSingle<SaveMemberProfileInput>(params))
+
+      case IPC_CHANNELS.MEMBER_RUNTIME_SAVE:
+        return memberProfileRepository.saveRuntimePreference(unwrapSingle<SaveMemberRuntimePreferenceInput>(params))
+
+      case IPC_CHANNELS.TEAM_MESSAGE_MEMBER_RECEIPTS: {
+        const rec = asRecord(params)
+        return listMemberRouteReceipts(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.messageId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.GROUP_READ:
+        return readProjectGroup(store, String(asRecord(params).projectId ?? ''), id => agentSessions.sessionPresence(id))
+      case IPC_CHANNELS.GROUP_EDIT:
+        return editProjectGroup(store, unwrapSingle<import('../shared/team-contracts').GroupEdit>(params), id => agentSessions.sessionPresence(id))
+
+      case IPC_CHANNELS.TEAM_MEMBER_INVITE: {
+        const rec = asRecord(params)
+        return inviteTeamMember(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          displayName: String(rec.displayName ?? '').trim(),
+          ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
+          ...(typeof rec.systemPrompt === 'string' ? { systemPrompt: rec.systemPrompt } : {}),
+          ...(typeof rec.responsibility === 'string' ? { responsibility: rec.responsibility } : {}),
+          ...(typeof rec.runtimeId === 'string' ? { runtimeId: rec.runtimeId } : {}),
+          ...(typeof rec.scope === 'string' ? { scope: rec.scope } : {}),
+          ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+          ...(typeof rec.mode === 'string' ? { mode: rec.mode as never } : {}),
+          ...(rec.discussOnly === true ? { discussOnly: true } : {}),
+          ...(rec.reuseExisting === false ? { reuseExisting: false } : {}),
+          ...(rec.separateIdentity === true ? { separateIdentity: true } : {}),
+          ...(typeof rec.parallelReason === 'string' ? { parallelReason: rec.parallelReason } : {}),
+          ...(typeof rec.requestId === 'string' ? { requestId: rec.requestId } : {}),
+          ...(Array.isArray(rec.tools) ? { tools: rec.tools.filter((t): t is string => typeof t === 'string') } : {}),
+          ...(typeof rec.estimatedCostUsd === 'number' ? { estimatedCostUsd: rec.estimatedCostUsd } : {})
+        }, { actor: 'user', origin: 'manual' })
+      }
+
+      case IPC_CHANNELS.TEAM_MEMBER_DEACTIVATE: {
+        const rec = asRecord(params)
+        return deactivateTeamMember(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          memberId: String(rec.memberId ?? '').trim(),
+          strategy: String(rec.strategy ?? 'wait') as never,
+          ...(typeof rec.handoffToMemberId === 'string' ? { handoffToMemberId: rec.handoffToMemberId } : {}),
+          ...(typeof rec.reason === 'string' ? { reason: rec.reason } : {}),
+          ...(typeof rec.requestId === 'string' ? { requestId: rec.requestId } : {})
+        }, { actor: 'user' })
+      }
+
       case IPC_CHANNELS.TASKS_WORKFLOW_STATUS:
         return buildWorkflowTaskStatusView(store, resolveTaskIdParam(params), workflowHostDeps)
 
@@ -1022,15 +1456,150 @@ export function createUtilityRuntime(options?: {
         )
       }
 
-      case IPC_CHANNELS.RUNTIMES_TEST:
-        return await testRuntimeConnectivity(resolveRuntimeIdParam(params))
+      case IPC_CHANNELS.RUNTIMES_SETUP_LIST: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return await runtimeSetup.listStates({ refresh: input.refresh !== false })
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_GET:
+        return await runtimeSetup.getState(resolveRuntimeIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_REFRESH: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        const runtimeId = input.runtimeId != null ? resolveRuntimeIdParam(input) : undefined
+        return await runtimeSetup.refresh({
+          ...(runtimeId ? { runtimeId } : {}),
+          forceShell: input.forceShell === true
+        })
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_SET_BINARY_PATH: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return await runtimeSetup.setBinaryPath({
+          runtimeId: resolveRuntimeIdParam(input),
+          binaryPath: typeof input.binaryPath === 'string' ? input.binaryPath : null
+        })
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_PREPARE_INSTALL:
+        return runtimeSetup.prepareInstall(resolveRuntimeIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_START_INSTALL: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return await runtimeSetup.startInstall({
+          planId: String(input.planId ?? ''),
+          planHash: String(input.planHash ?? '')
+        })
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_CANCEL_INSTALL: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.cancelInstall(String(input.operationId ?? ''))
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_STATE: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.getInstallState(String(input.operationId ?? ''))
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.getInstallLogs(String(input.operationId ?? ''))
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_VERIFY: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        const level = String(input.level ?? '')
+        if (level !== 'binary' && level !== 'auth' && level !== 'protocol') {
+          throw new Error('验证级别无效。')
+        }
+        return await runtimeSetup.verify(resolveRuntimeIdParam(input), level)
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        if (input.approved !== true) throw new Error('真实调用需要用户明确确认。')
+        return await runtimeSetup.runRealProbe(resolveRuntimeIdParam(input), true)
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE:
+        return runtimeSetup.prepareAuth(resolveRuntimeIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_AUTH_RESPOND: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.respondAuth({
+          operationId: String(input.operationId ?? ''),
+          response: String(input.response ?? '')
+        })
+      }
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_AUTH_VERIFY:
+        return await runtimeSetup.verifyAuthResult(resolveRuntimeIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_SETUP_AUTH_CANCEL: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.cancelAuth(String(input.operationId ?? ''))
+      }
+
+      case IPC_CHANNELS.RUNTIMES_ONBOARDING_GET:
+        return runtimeSetup.getOnboarding()
+
+      case IPC_CHANNELS.RUNTIMES_ONBOARDING_START: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return runtimeSetup.startOnboarding(
+          String(input.projectId ?? ''),
+          input.origin as import('../shared/runtime-setup-contracts').RuntimeOnboardingOrigin
+        )
+      }
+
+      case IPC_CHANNELS.RUNTIMES_ONBOARDING_SKIP:
+        return runtimeSetup.skipOnboarding(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_ONBOARDING_RESUME:
+        return runtimeSetup.resumeOnboarding(resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.RUNTIMES_ONBOARDING_COMPLETE: {
+        const input = asRecord(Array.isArray(params) ? params[0] : params)
+        return await runtimeSetup.completeOnboarding(
+          String(input.projectId ?? ''),
+          resolveRuntimeIdParam(input)
+        )
+      }
+
+      case IPC_CHANNELS.CONVERSATION_READ: {
+        const { conversation, options } = parseConversationReadIpcInput(
+          Array.isArray(params) ? params[0] : params
+        )
+        return conversationReader.read(conversation, options)
+      }
 
       case IPC_CHANNELS.AGENT_SESSION_OPEN:
         return await agentSessions.open(unwrapSingle<OpenAgentSessionInput>(params))
 
+      case IPC_CHANNELS.AGENT_SESSION_OPEN_MEMBER_CONTEXT: {
+        const input = unwrapSingle<OpenMemberContextSessionInput>(params)
+        return await agentSessions.openMemberContext({
+          ...input,
+          projectId: String(input?.projectId ?? ''),
+          memberId: String(input?.memberId ?? '')
+        })
+      }
+
       case IPC_CHANNELS.AGENT_SESSION_SEND: {
         const rec = asRecord(params)
+        const clientRequestId = String(rec.clientRequestId ?? '').trim()
+        if (!clientRequestId) throw new Error('CHAT_SEND_REQUEST_ID_REQUIRED: clientRequestId 不能为空')
+        if (rec.quotedMessageRef != null && !parseQuotedMessageRef(rec.quotedMessageRef)) {
+          throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效')
+        }
         return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
+          clientRequestId,
+          ...(rec.quotedMessageRef != null ? { quotedMessageRef: parseQuotedMessageRef(rec.quotedMessageRef) } : {}),
+          ...(rec.expectedProjectId != null ? { expectedProjectId: String(rec.expectedProjectId) } : {}),
+          ...(rec.expectedMemberId !== undefined
+            ? { expectedMemberId: rec.expectedMemberId == null ? null : String(rec.expectedMemberId) }
+            : {}),
+          ...(typeof rec.direct === 'boolean' ? { direct: rec.direct } : {}),
           ...(typeof rec.timeoutMs === 'number' ? { timeoutMs: rec.timeoutMs } : {}),
           // 结构化输出约定（JSON Schema 对象）；只有支持它的驱动会真正下发
           ...(isPlainObject(rec.outputSchema) ? { outputSchema: rec.outputSchema } : {}),
@@ -1395,7 +1964,16 @@ export function createUtilityRuntime(options?: {
 
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
-        return await bot.send(String(rec.projectId ?? ''), String(rec.text ?? ''))
+        if (rec.quotedMessageRef != null) {
+          const ref = parseQuotedMessageRef(rec.quotedMessageRef)
+          if (!ref || ref.projectId !== String(rec.projectId ?? '')) {
+            throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效或不属于当前项目')
+          }
+        }
+        return await bot.sendIdempotent(String(rec.projectId ?? ''), String(rec.text ?? ''), {
+          clientRequestId: String(rec.clientRequestId ?? '').trim(),
+          ...(rec.quotedMessageRef != null ? { quotedMessageRef: parseQuotedMessageRef(rec.quotedMessageRef)! } : {})
+        })
       }
 
       case IPC_CHANNELS.BOT_ACT: {
@@ -1482,7 +2060,7 @@ export function createUtilityRuntime(options?: {
     }
   }
 
-  return { store, guardrails, handleRequest }
+  return { store, guardrails, bot, teamDeliveries: teamDeliveryEngine, handleRequest }
 }
 
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort
@@ -1493,7 +2071,8 @@ if (parentPort) {
     onAgentSessionEvent: (record) =>
       parentPort.postMessage({ type: 'agent-session-event', record }),
     onAgentSessionStatus: (record) =>
-      parentPort.postMessage({ type: 'agent-session-status', record })
+      parentPort.postMessage({ type: 'agent-session-status', record }),
+    onTeamChanged: (hint) => parentPort.postMessage({ type: 'team-changed', hint })
   })
 
   parentPort.on('message', (event) => {

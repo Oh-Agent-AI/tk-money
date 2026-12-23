@@ -379,6 +379,9 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
             updated_at = excluded.updated_at`
         )
         .run(project.id, input.agentRole, input.runtimeId, modelOverride, effort, now)
+      if (input.agentRole === 'coordinator') {
+        syncCoordinatorMemberRuntimePref(store, project.id, input.runtimeId, modelOverride, effort)
+      }
 
       const updated = store.getRuntimeBinding(input.agentRole, project.id)
       store.recordActivity({
@@ -464,6 +467,38 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
 }
 
 /** 删除某项目的执行引擎覆盖，回到沿用全局默认；返回删除后实际生效的绑定 */
+function syncCoordinatorMemberRuntimePref(
+  store: AdeStore,
+  projectId: string,
+  runtimeId: string | null,
+  modelOverride: string | null,
+  effort: string | null
+): void {
+  const hasTable = Boolean(
+    store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_member_runtime_prefs'").get()
+  )
+  if (!hasTable) return
+  const manager = store.db
+    .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+    .get(projectId) as { id?: string } | undefined
+  if (!manager?.id) return
+  store.db
+    .prepare(
+      `INSERT INTO team_member_runtime_prefs (
+         member_id, project_id, runtime_id, model_override, effort, endpoint_id, revision, updated_at
+       ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?)
+       ON CONFLICT(member_id) DO UPDATE SET
+         project_id = excluded.project_id,
+         runtime_id = excluded.runtime_id,
+         model_override = excluded.model_override,
+         effort = excluded.effort,
+         endpoint_id = NULL,
+         revision = team_member_runtime_prefs.revision + 1,
+         updated_at = excluded.updated_at`
+    )
+    .run(manager.id, projectId, runtimeId, modelOverride, effort, nowIso())
+}
+
 export function clearProjectRuntimeBinding(
   store: AdeStore,
   projectId: string,
@@ -478,6 +513,9 @@ export function clearProjectRuntimeBinding(
     store.db
       .prepare('DELETE FROM project_runtime_bindings WHERE project_id = ? AND agent_role = ?')
       .run(projectId, agentRole)
+    if (agentRole === 'coordinator') {
+      syncCoordinatorMemberRuntimePref(store, projectId, null, null, null)
+    }
     const after = store.getRuntimeBinding(agentRole, projectId)
 
     if (before.scope === 'project') {

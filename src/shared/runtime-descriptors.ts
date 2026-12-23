@@ -68,6 +68,12 @@ export const RUNTIME_DESCRIPTORS = Object.freeze({
     sessionOrder: 4,
     toolChannel: 'none'
   },
+  cli_kimi: {
+    sessionAttachment: 'persistent',
+    driverKind: 'acp',
+    sessionOrder: 6,
+    toolChannel: 'session'
+  },
   cli_mmx: { sessionAttachment: 'none', driverKind: 'builtin', toolChannel: 'none' },
   local_builtin: { sessionAttachment: 'none', driverKind: 'builtin', toolChannel: 'none' }
 } as const satisfies Record<string, RuntimeDescriptor>)

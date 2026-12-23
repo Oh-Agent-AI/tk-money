@@ -7,8 +7,43 @@
  * 内置与外置 DSH 共用同一份供给规则（同一来源、同一覆盖方式）。
  */
 
+/** 官方 DeepSeek Messages API 默认地址；未保存 Base URL 时 DSH 使用该值。 */
+export const DEEPSEEK_DEFAULT_BASE_URL = 'https://api.deepseek.com/anthropic'
+
 /** 允许从 TK-Money 安全配置供给 DSH 子进程的凭据键（白名单，不随调用方扩展）。 */
-export const DSH_PROVISIONED_CREDENTIAL_KEYS = ['DEEPSEEK_API_KEY'] as const
+export const DSH_PROVISIONED_CREDENTIAL_KEYS = [
+  'DEEPSEEK_API_KEY',
+  'DEEPSEEK_BASE_URL'
+] as const
+
+export type DshBaseUrlValidation =
+  | { ok: true; value: string }
+  | { ok: false; error: string }
+
+/**
+ * 校验并归一化 DeepSeek API Base URL。
+ * 空值表示使用官方默认地址；仅允许不带凭据、查询串或片段的 HTTP(S) 地址。
+ */
+export function normalizeDshBaseUrl(raw: string): DshBaseUrlValidation {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return { ok: true, value: '' }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, error: 'Base URL 必须是完整的 http(s):// 地址。' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Base URL 只支持 http:// 或 https:// 地址。' }
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: 'Base URL 不能包含用户名、密码、查询参数或片段。'
+    }
+  }
+  return { ok: true, value: trimmed.replace(/\/+$/u, '') }
+}
 
 export type DshProvisionedCredentialKey = (typeof DSH_PROVISIONED_CREDENTIAL_KEYS)[number]
 

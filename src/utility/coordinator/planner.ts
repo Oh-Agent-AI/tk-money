@@ -1,3 +1,4 @@
+import { getManagerAuthorityBotProfile } from '../members/identity'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -59,6 +60,7 @@ import {
   savePlanPreview
 } from '../db/plan-previews'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { recordPlanConfirmationDecisionAudit } from '../db/plan-change-history'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import { usesEcommerceBaseline } from '../business/profile'
 import { WORKFLOW_KIT_EXECUTOR_ID } from '../../shared/execution-contract'
@@ -926,7 +928,7 @@ function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliR
  */
 function buildPlannerWorkingStyleSection(store: AdeStore, projectId: string): string[] {
   try {
-    const instructions = store.getBotProfile(projectId).instructions.trim()
+    const instructions = getManagerAuthorityBotProfile(store, projectId).instructions.trim()
     if (!instructions) {
       return []
     }
@@ -1750,7 +1752,38 @@ function confirmationResult(
   }
 }
 
-export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPlanResult {
+type ConfirmPlanHostOptions = ConfirmPlanInput & { now?: Date; sourceMessageId?: string | null }
+
+function ensurePlanConfirmationDecisionTrace(
+  store: AdeStore,
+  confirmation: NonNullable<ReturnType<AdeStore['getPlanConfirmation']>>,
+  input: ConfirmPlanHostOptions,
+  createdAt: string
+): void {
+  let stored: ReturnType<typeof getPlanPreview> = null
+  try {
+    stored = getPlanPreview(store, confirmation.previewToken, input.now ? { now: input.now } : {})
+  } catch {
+    stored = null
+  }
+  recordPlanConfirmationDecisionAudit(store, {
+    projectId: confirmation.projectId,
+    previewToken: confirmation.previewToken,
+    previewVersion: stored?.version ?? null,
+    version: confirmation.version,
+    taskIds: confirmation.taskIds,
+    actor: input.actor ?? 'user',
+    sourceMessageId: input.sourceMessageId ?? null,
+    sprintId: stored?.preview.scope?.sprintId ?? null,
+    summary: stored?.preview.summary ?? null,
+    estimatedCostUsd: stored?.preview.totalEstimatedCostUsd ?? null,
+    outcome: stored?.lastAttempt?.outcome,
+    createdAt
+  })
+}
+
+export function confirmPlan(store: AdeStore, input: ConfirmPlanHostOptions): ConfirmPlanResult {
+  const controlledAt = (input.now ?? new Date()).toISOString()
   // 1. Idempotency check via SQLite plan_confirmations (preview_token 仍是唯一幂等键)
   const existingConfirmation = store.getPlanConfirmation(input.previewToken)
   if (existingConfirmation) {
@@ -1761,6 +1794,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         '在当前项目重新生成计划预览后再确认。'
       )
     }
+    ensurePlanConfirmationDecisionTrace(store, existingConfirmation, input, existingConfirmation.createdAt)
     return confirmationResult(store, existingConfirmation)
   }
 
@@ -1768,7 +1802,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
   // 旧测试夹具用不传 store 的 rememberPlanPreview 只写缓存，这里仍兼容。
   let stored: ReturnType<typeof getPlanPreview> = null
   try {
-    stored = getPlanPreview(store, input.previewToken)
+    stored = getPlanPreview(store, input.previewToken, input.now ? { now: input.now } : {})
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     throw planPreviewRejection(
@@ -2010,7 +2044,10 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
     // 同一事务内再查一次确认记录：不同窗口/并发请求在进入事务前若已经有人提交，
     // 后到者直接拿到已生效的确认结果，不进入创建流程。
     const raced = store.getPlanConfirmation(input.previewToken)
-    if (raced) return confirmationResult(store, raced)
+    if (raced) {
+      ensurePlanConfirmationDecisionTrace(store, raced, input, raced.createdAt)
+      return confirmationResult(store, raced)
+    }
     const createdByKey = new Map<string, Task>()
     const createdTasks: Task[] = []
     let createdObjective: Objective | undefined
@@ -2150,7 +2187,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
         issues: skippedIssueViews,
         warnings: [...warnings],
         deduplicated: false,
-        at: new Date().toISOString(),
+        at: controlledAt,
         dispatch: null
       }
       if (!markPlanPreviewConfirmed(store, input.previewToken, attempt)) {
@@ -2201,6 +2238,14 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       }
     })
 
+    const confirmedVersion = store.getPlanConfirmation(input.previewToken)?.version ?? 1
+    ensurePlanConfirmationDecisionTrace(
+      store,
+      { ...store.getPlanConfirmation(input.previewToken)!, version: confirmedVersion },
+      input,
+      controlledAt
+    )
+
     return {
       createdTasks,
       createdTaskIds,
@@ -2208,7 +2253,7 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanInput): ConfirmPl
       warnings,
       projectId: input.projectId,
       previewToken: input.previewToken,
-      version: store.getPlanConfirmation(input.previewToken)?.version ?? 1,
+      version: confirmedVersion,
       outcome,
       skipped,
       objectiveId,

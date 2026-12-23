@@ -1,11 +1,13 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { AlertCircle, CheckCircle2, X } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
+import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import { LeftSidebar } from './components/LeftSidebar'
+import { ProjectTeamChatPanel } from './components/board/ProjectTeamChatPanel'
 import { ProjectBoardView } from './components/board/ProjectBoardView'
 import { GlobalPortfolioBoard } from './components/board/GlobalPortfolioBoard'
 import { ChatStream } from './components/chat/ChatStream'
@@ -20,9 +22,11 @@ import { WorkspaceTopBar } from './components/shell/WorkspaceTopBar'
 import { TaskDetailDrawer } from './components/TaskDetailDrawer'
 import { SettingsModal } from './components/SettingsModal'
 import { ProjectSwitchGuardModal } from './components/settings/ProjectSwitchGuardModal'
+import { RuntimeOnboardingWizard } from './components/settings/RuntimeOnboardingWizard'
+import { useRuntimeSetupStore } from './store/useRuntimeSetupStore'
 
-/** 中栏主画布：项目外看全局，项目内看管家、看板（含目标与考核）和 Agent 会话 */
-function MainCanvas({ view }: { view: MainWorkspaceView }) {
+/** 中栏主画布：项目外看全局，项目内看管家、独立项目群、看板（含目标与考核）和 Agent 会话 */
+export function MainCanvas({ view }: { view: MainWorkspaceView }) {
   switch (view) {
     case 'global-board':
       return <GlobalPortfolioBoard />
@@ -30,6 +34,8 @@ function MainCanvas({ view }: { view: MainWorkspaceView }) {
       return <GlobalAssetLibrary />
     case 'chat':
       return <ChatStream />
+    case 'project-team':
+      return <ProjectTeamChatPanel />
     case 'project-board':
       return <ProjectBoardView />
     case 'agent-session':
@@ -39,6 +45,8 @@ function MainCanvas({ view }: { view: MainWorkspaceView }) {
 
 export function App() {
   const utilityHealth = useAdeStore((s) => s.utilityHealth)
+  const projects = useAdeStore((s) => s.projects)
+  const loading = useAdeStore((s) => s.loading)
   const error = useAdeStore((s) => s.error)
   const notice = useAdeStore((s) => s.notice)
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
@@ -50,6 +58,7 @@ export function App() {
   const clearNotice = useAdeStore((s) => s.clearNotice)
   const setSettingsOpen = useAdeStore((s) => s.setSettingsOpen)
   const setSettingsTab = useAdeStore((s) => s.setSettingsTab)
+  const onboarding = useRuntimeSetupStore((s) => s.onboarding)
 
   const mainView = useUiShellStore((s) => s.mainView)
   const leftSidebarOpen = useUiShellStore((s) => s.leftSidebarOpen)
@@ -65,10 +74,48 @@ export function App() {
   const shellMenuOpen = useUiShellStore((s) => s.shellMenuOpen)
 
   const utilityReady = Boolean(utilityHealth?.ok)
+  const autoCollapsed = useRef(false)
+
+  useEffect(() => {
+    const syncNarrowLayout = (): void => {
+      const shell = useUiShellStore.getState()
+      if (window.innerWidth < 960) {
+        if (shell.leftSidebarOpen) {
+          autoCollapsed.current = true
+          shell.setLeftSidebarOpen(false)
+        }
+      } else if (autoCollapsed.current) {
+        autoCollapsed.current = false
+        shell.setLeftSidebarOpen(true)
+      }
+    }
+    syncNarrowLayout()
+    window.addEventListener('resize', syncNarrowLayout)
+    return () => window.removeEventListener('resize', syncNarrowLayout)
+  }, [])
 
   useEffect(() => {
     void bootstrap()
   }, [bootstrap])
+
+  useEffect(() => {
+    if (!utilityReady || loading) return
+    void useRuntimeSetupStore.getState().loadOnboarding()
+  }, [utilityReady, loading])
+
+  useEffect(() => {
+    if (!onboarding) return
+    const store = useRuntimeSetupStore.getState()
+    if (onboarding.status === 'not_started' && projects.length === 0) {
+      store.setWizardOpen(true)
+    } else if (
+      onboarding.status === 'in_progress' &&
+      onboarding.projectId &&
+      onboarding.projectId === selectedProjectId
+    ) {
+      store.setWizardOpen(true)
+    }
+  }, [onboarding, projects.length, selectedProjectId])
 
   // Bot 状态与介绍同时驱动侧栏状态点、状态栏、对话页和 Bot 设置面板，所以跟随项目在外壳加载，
   // 而不是只在对话页挂载时加载（否则停在看板页切换项目会显示上一个项目的状态）。
@@ -85,6 +132,12 @@ export function App() {
   useEffect(() => {
     if (selectedProjectId) void useManagerSettingsStore.getState().openProject(selectedProjectId)
     else useManagerSettingsStore.getState().reset()
+  }, [selectedProjectId, utilityReady])
+
+  // 项目成员目录单缓存：跟随所选项目订阅 TEAM_CHANGED 与统一轮询，供右栏、@ 与资料页共用。
+  useEffect(() => {
+    if (!selectedProjectId || !utilityReady) return
+    return useMemberDirectoryStore.getState().ensureProject(selectedProjectId)
   }, [selectedProjectId, utilityReady])
 
   // OKR 概览同样跟随所选项目加载（侧栏「目标与考核」入口行也读这份数据）；
@@ -221,6 +274,7 @@ export function App() {
         onOpenChange={setSettingsOpen}
         onTabChange={setSettingsTab}
       />
+      <RuntimeOnboardingWizard />
       <ProjectSwitchGuardModal />
     </div>
   )

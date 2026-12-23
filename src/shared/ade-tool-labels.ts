@@ -19,7 +19,8 @@ export const ADE_TOOL_LABELS: Record<string, string> = {
   ade_workspace_read: '读取文件',
   ade_workspace_write: '写入文件',
   ade_delivery_submit: '提交交付',
-  ade_browser_research: '浏览器调研'
+  ade_browser_research: '浏览器调研',
+  ade_browser_use: '浏览器操作'
 }
 
 /** 名字字符：字母与数字（工具名前不允许紧贴；名字后连下划线也不允许紧贴） */

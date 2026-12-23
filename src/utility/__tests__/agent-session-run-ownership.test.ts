@@ -1,3 +1,4 @@
+import { assignTeamMemberTask, inviteTeamMember, readProjectGroup } from '../db/team-member-lifecycle'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -621,4 +622,27 @@ describe('Run ↔ Session explicit ownership', () => {
       .filter((session) => session.purpose === 'task_run' && session.id !== first.id)
     expect(run2Sessions).toHaveLength(1)
   })
+})
+
+it('uses the assigned identity for native tasks and never substitutes another same-name Agent', async () => {
+  const fx = setup()
+  const invite = { projectId: fx.projectId, displayName: '同名', role: 'research', separateIdentity: true }
+  const first = inviteTeamMember(fx.store, { ...invite, systemPrompt: 'first-member-instructions' })
+  const second = inviteTeamMember(fx.store, { ...invite, systemPrompt: 'second-member-instructions' })
+  assignTeamMemberTask(fx.store, { projectId: fx.projectId, taskId: fx.task.id, memberId: first.memberId })
+  assignTeamMemberTask(fx.store, { projectId: fx.projectId, taskId: fx.task.id, memberId: second.memberId })
+  const run = createRun(fx)
+  const session = await fx.service.openForRun({ runId: run.id, ...snapshotOf(fx) })
+  await fx.service.send(session.id, '任务请求', { runId: run.id })
+  expect(fx.drivers[0].promptCalls[0].text).toContain('second-member-instructions')
+  expect(fx.drivers[0].promptCalls[0].text).not.toContain('first-member-instructions')
+  const readPresence = () => readProjectGroup(fx.store, fx.projectId, id => fx.service.sessionPresence(id))
+    .members.find(m => m.memberId === second.memberId)?.presence
+  expect(readPresence()).toBe('online')
+  fx.service.close(session.id)
+  expect(readPresence()).toBe('offline')
+  fx.store.transitionTask({ taskId: fx.task.id, toStatus: 'running', actor: 'user' })
+  expect(readPresence()).toBe('busy')
+  fx.store.transitionTask({ taskId: fx.task.id, toStatus: 'needs_you', actor: 'user' })
+  expect(readPresence()).toBe('blocked')
 })

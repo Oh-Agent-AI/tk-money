@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { directConversationId, useConversationQuoteStore } from './conversation-quote'
 
 export type ThemeMode = 'dark' | 'light'
 
@@ -7,14 +8,37 @@ export type MainWorkspaceView =
   | 'asset-library'
   | 'chat'
   | 'project-board'
+  | 'project-team'
   | 'agent-session'
 
-/** 项目看板的页签：任务看板、本周期目标与考核、工单总览/详情（R4 M6-A）、CEO 收件箱（R4 M6-C）、项目设置 */
+/** 项目看板内的任务、目标、工单、收件箱与项目设置页签。 */
 export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'settings'
 
-export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint'
+export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
+
+export interface MemberChatTarget {
+  projectId: string
+  memberId: string
+  displayName: string
+  role: string
+  runtimeId: string
+}
+
+export interface MemberInspectorOptions {
+  returnToGroup?: boolean
+  section?: string
+}
+
+export interface GroupInspectorTarget {
+  projectId: string
+  memberId: string | null
+  view?: 'group' | 'create'
+  section?: string | null
+  returnToGroup?: boolean
+  groupListScrollTop?: number
+}
 
 export const UI_SHELL_STORAGE_KEY = 'tk-money:ui-shell:v1'
 
@@ -112,6 +136,7 @@ export interface UiShellState {
   leftSidebarWidth: number
   rightPanelOpen: boolean
   rightPanelTab: InspectorTab
+  groupInspector: GroupInspectorTarget | null
   rightPanelWidth: number
   rightPanelExpanded: boolean
   needsYouOpen: boolean
@@ -121,6 +146,7 @@ export interface UiShellState {
   /** 顶栏面包屑下拉菜单是否展开：右栏浏览器铺满主区时，菜单会被原生视图盖住，需借它屏蔽原生视图 */
   shellMenuOpen: boolean
   assetLibraryProjectFilter: string
+  memberChat: MemberChatTarget | null
   projectBoardTab: ProjectBoardTab
   boardStages: boolean
   boardCollaboration: boolean
@@ -136,6 +162,15 @@ export interface UiShellState {
   toggleLeftSidebar: () => void
   setLeftSidebarWidth: (width: number) => void
   openRightPanel: (tab: InspectorTab) => void
+  openGroupInspector: (projectId: string, memberId?: string) => void
+  openMemberInspector: (
+    projectId: string,
+    memberId: string,
+    options?: MemberInspectorOptions
+  ) => void
+  openGroupCreateAgent: (projectId: string) => void
+  backToGroupInfo: () => void
+  setGroupInspectorScrollTop: (scrollTop: number) => void
   closeRightPanel: () => void
   toggleRightPanel: () => void
   setRightPanelWidth: (width: number) => void
@@ -148,6 +183,8 @@ export interface UiShellState {
   setAgentMenuOpen: (open: boolean) => void
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
+  openMemberChat: (target: MemberChatTarget) => void
+  clearMemberChat: () => void
   setBoardStages: (enabled: boolean) => void
   setBoardCollaboration: (enabled: boolean) => void
   setBoardD5D: (enabled: boolean) => void
@@ -178,6 +215,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     leftSidebarWidth: initialPrefs.leftSidebarWidth,
     rightPanelOpen: false,
     rightPanelTab: 'assets',
+    groupInspector: null,
     rightPanelWidth: initialPrefs.rightPanelWidth,
     rightPanelExpanded: false,
     needsYouOpen: false,
@@ -186,6 +224,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     agentMenuOpen: false,
     shellMenuOpen: false,
     assetLibraryProjectFilter: 'all',
+    memberChat: null,
     projectBoardTab: 'board',
     boardStages: initialPrefs.boardStages,
     boardCollaboration: initialPrefs.boardCollaboration,
@@ -205,6 +244,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     setMainView: (view) =>
       set({
         mainView: view,
+        memberChat: null,
         needsYouOpen: false,
         // Exit full-view side pane if user explicitly switches main canvas view
         rightPanelExpanded: false
@@ -247,6 +287,91 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         persistCurrent({ rightPanelWidth: nextWidth })
       }
     },
+
+    openGroupInspector: (projectId, memberId) => {
+      if (memberId) {
+        get().openMemberInspector(projectId, memberId)
+        return
+      }
+      set({
+        rightPanelOpen: true,
+        rightPanelTab: 'group',
+        rightPanelExpanded: false,
+        groupInspector: {
+          projectId,
+          memberId: null,
+          view: 'group',
+          section: null,
+          returnToGroup: true,
+          groupListScrollTop: 0
+        }
+      })
+    },
+
+    openMemberInspector: (projectId, memberId, options) => {
+      if (!projectId || !memberId) return
+      const current = get().groupInspector
+      const sameProject = current?.projectId === projectId
+      const nextReturnToGroup =
+        options?.returnToGroup ??
+        (sameProject && current?.memberId ? current.returnToGroup : undefined) ??
+        true
+      set({
+        rightPanelOpen: true,
+        rightPanelTab: 'group',
+        groupInspector: {
+          projectId,
+          memberId,
+          view: 'group',
+          section: options?.section ?? (sameProject && current?.memberId === memberId ? current.section : null) ?? null,
+          returnToGroup: nextReturnToGroup,
+          groupListScrollTop: sameProject ? current?.groupListScrollTop ?? 0 : 0
+        }
+      })
+    },
+
+    openGroupCreateAgent: (projectId) => {
+      if (!projectId) return
+      const current = get().groupInspector
+      const sameProject = current?.projectId === projectId
+      set({
+        rightPanelOpen: true,
+        rightPanelTab: 'group',
+        groupInspector: {
+          projectId,
+          memberId: null,
+          view: 'create',
+          section: null,
+          returnToGroup: true,
+          groupListScrollTop: sameProject ? current?.groupListScrollTop ?? 0 : 0
+        }
+      })
+    },
+
+    backToGroupInfo: () => {
+      const current = get().groupInspector
+      if (!current) return
+      set({
+        rightPanelOpen: true,
+        rightPanelTab: 'group',
+        groupInspector: {
+          projectId: current.projectId,
+          memberId: null,
+          view: 'group',
+          section: null,
+          returnToGroup: true,
+          groupListScrollTop: current.groupListScrollTop ?? 0
+        }
+      })
+    },
+
+    setGroupInspectorScrollTop: (scrollTop) =>
+      set((s) => {
+        if (!s.groupInspector || s.groupInspector.groupListScrollTop === scrollTop) return s
+        return {
+          groupInspector: { ...s.groupInspector, groupListScrollTop: scrollTop }
+        }
+      }),
 
     closeRightPanel: () =>
       set({
@@ -291,6 +416,20 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     setAssetLibraryProjectFilter: (projectIdOrAll) =>
       set({ assetLibraryProjectFilter: projectIdOrAll }),
 
+    openMemberChat: (target) => {
+      useConversationQuoteStore
+        .getState()
+        .clear(directConversationId(target.projectId, target.memberId))
+      set({
+        mainView: 'agent-session',
+        needsYouOpen: false,
+        rightPanelExpanded: false,
+        memberChat: { ...target }
+      })
+    },
+
+    clearMemberChat: () => set({ memberChat: null }),
+
     setBoardStages: (enabled) => {
       set({ boardStages: enabled })
       persistCurrent({ boardStages: enabled })
@@ -315,6 +454,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
         rightPanelOpen: false,
         rightPanelTab: 'assets',
+        groupInspector: null,
         rightPanelWidth: RIGHT_PANEL_DEFAULT_WIDTH,
         rightPanelExpanded: false,
         needsYouOpen: false,
@@ -323,6 +463,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         agentMenuOpen: false,
         shellMenuOpen: false,
         assetLibraryProjectFilter: 'all',
+        memberChat: null,
         projectBoardTab: 'board',
         boardStages: false,
         boardCollaboration: false,
@@ -331,3 +472,12 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
     }
   }
 })
+
+/** 聊天头像、@、列表行等外部入口统一调用的成员资料右栏 action。 */
+export function openMemberInspector(
+  projectId: string,
+  memberId: string,
+  options?: MemberInspectorOptions
+): void {
+  useUiShellStore.getState().openMemberInspector(projectId, memberId, options)
+}

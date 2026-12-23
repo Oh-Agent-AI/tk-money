@@ -73,5 +73,8 @@ describe('useUiShellStore', () => {
 
     useUiShellStore.getState().setProjectBoardTab('board')
     expect(useUiShellStore.getState().projectBoardTab).toBe('board')
+    useUiShellStore.getState().setMainView('project-team')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    expect(useUiShellStore.getState().projectBoardTab).toBe('board')
   })
 })

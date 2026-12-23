@@ -1,0 +1,756 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AtSign,
+  ChevronRight,
+  Users,
+  CircleAlert,
+  Gauge,
+  Kanban,
+  Loader2,
+  X
+} from 'lucide-react'
+import type { ConversationRef, ChatMessage } from '@shared/chat/contracts'
+import type { MemberRouteReceipt } from '@shared/member-contracts'
+import { TEAM_MAX_MENTIONS, TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts'
+import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useBotStore } from '@renderer/store/useBotStore'
+import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { useRuntimeSetupStore } from '@renderer/store/useRuntimeSetupStore'
+import { TEAM_SYNC_POLL_MS, describeTeamReceipt, useTeamStore } from '@renderer/store/useTeamStore'
+import {
+  buildMemberChatTargetFromMember,
+  buildStagedConversationQuote,
+  pickDefaultQuoteTargetMemberId,
+  useConversationQuoteStore
+} from '@renderer/store/conversation-quote'
+import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
+import { ConversationComposer } from '../chat/ConversationComposer'
+import { Transcript } from '../chat/Transcript'
+import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
+import { MemberRouteReceiptList, formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
+import { useConversationTranscript } from '../chat/useConversationTranscript'
+import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
+import { coordinatorHasAgent } from '../chat/agent-switcher-helpers'
+import {
+  filterProjectGroupMessages,
+  type ProjectGroupMessageFilter
+} from '@shared/chat/group-filter'
+import { memberKindLabel, memberRoleLabel } from '../member/member-profile-helpers'
+
+const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'discuss', label: '讨论' },
+  { id: 'cards', label: '正式卡片' },
+  { id: 'updates', label: '任务动态' }
+]
+
+export function openTeamTaskOnBoard(taskId: string): void {
+  useUiShellStore.getState().openProjectBoard('board')
+  useAdeStore.getState().selectTask(taskId)
+}
+
+export function openTeamBudgetSettings(): void {
+  useUiShellStore.getState().openProjectBoard('settings')
+}
+
+export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { projectId?: string }) {
+  const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const projectId = explicitProjectId !== undefined ? explicitProjectId : selectedProjectId
+  const project = useAdeStore((s) => s.projects.find((p) => p.id === projectId) ?? null)
+  const tasks = useAdeStore((s) => s.tasks)
+  const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
+
+  const botProfile = useBotStore((s) => s.profile)
+  const botStatus = useBotStore((s) => s.status)
+  const botActing = useBotStore((s) => s.acting)
+  const botPlanNonce = useBotStore((s) => s.planStateNonce)
+  const botError = useBotStore((s) => s.error)
+  const actedMessageIds = useBotStore((s) => s.actedMessageIds)
+
+  const { members: directoryMembers, groupMeta } = useProjectMemberDirectory(projectId)
+  const fallbackTeamMembers = useTeamStore((s) => s.members)
+  const storeGroupTitle = useTeamStore((s) => (s.projectId === projectId ? s.groupTitle : null))
+  const groupTitle = groupMeta?.title ?? storeGroupTitle
+  const members = useMemo<TeamMemberView[]>(() => {
+    if (directoryMembers.length > 0) {
+      return directoryMembers.map((summary) => ({
+        id: summary.memberId,
+        projectId: summary.projectId,
+        kind: summary.kind,
+        displayName: summary.displayName,
+        role: summary.role,
+        runtimeBindingRef:
+          runtimeBindings.find(
+            (b) => b.agentRole === (summary.kind === 'manager' ? 'coordinator' : summary.role)
+          )?.runtimeId ?? null,
+        status: summary.status,
+        createdAt: ''
+      }))
+    }
+    if (!botProfile || botProfile.projectId !== projectId) return fallbackTeamMembers
+    return fallbackTeamMembers.map((member) =>
+      member.kind === 'manager' && member.projectId === projectId
+        ? { ...member, displayName: botProfile.name }
+        : member
+    )
+  }, [botProfile, directoryMembers, fallbackTeamMembers, projectId, runtimeBindings])
+  const syncing = useTeamStore((s) => s.syncing)
+  const sending = useTeamStore((s) => s.sending)
+  const error = useTeamStore((s) => s.error)
+  const sendError = useTeamStore((s) => s.sendError)
+  const lastReceipt = useTeamStore((s) => s.lastReceipt)
+  const lastSentTaskId = useTeamStore((s) => s.lastSentTaskId)
+  const draft = useTeamStore((s) => s.draft)
+  const selectedMentionIds = useTeamStore((s) => s.selectedMentionIds)
+  const requestReply = useTeamStore((s) => s.requestReply)
+  const replyToId = useTeamStore((s) => s.replyToId)
+  const taskContextId = useTeamStore((s) => s.taskId)
+
+  const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
+  const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
+  const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
+  const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
+  const [receiptsById, setReceiptsById] = useState<Record<string, MemberRouteReceipt[]>>({})
+  const receiptsGenRef = useRef(0)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const conversation: ConversationRef | null = projectId
+    ? { kind: 'project_group', projectId, conversationId: `group:${projectId}` }
+    : null
+  const transcript = useConversationTranscript(conversation, { limit: 50 })
+  const reloadTranscriptRef = useRef(transcript.reload)
+  reloadTranscriptRef.current = transcript.reload
+  useEffect(() => {
+    if (!projectId) return
+    void reloadTranscriptRef.current()
+  }, [projectId, botActing, botPlanNonce])
+
+  const refreshMemberReceipts = useCallback(async (projectIdArg: string, messageIds: string[]) => {
+    const api = typeof window !== 'undefined' ? window.ade?.team?.messageMemberReceipts : undefined
+    if (!api || messageIds.length === 0) return
+    const gen = ++receiptsGenRef.current
+    const pairs = await Promise.all(
+      messageIds.map(async (messageId) => {
+        try {
+          const receipts = await api({ projectId: projectIdArg, messageId })
+          return [messageId, receipts] as const
+        } catch {
+          return [messageId, null] as const
+        }
+      })
+    )
+    if (gen !== receiptsGenRef.current) return
+    setReceiptsById((prev) => {
+      const next = { ...prev }
+      for (const [id, receipts] of pairs) {
+        if (receipts) next[id] = receipts
+      }
+      return next
+    })
+  }, [])
+
+  useEffect(() => {
+    receiptsGenRef.current += 1
+    setReceiptsById({})
+    setQuotePickerMessage(null)
+    setMessageFilter('all')
+    setEngineNoticeDismissed(false)
+    void useTeamStore.getState().openProject(projectId ?? null)
+    if (projectId) void useAdeStore.getState().loadRuntimeBindings(projectId)
+  }, [projectId])
+
+  const messages = transcript.page.items
+  const messagesRef = useRef(messages)
+  messagesRef.current = messages
+  const lastReceiptId = lastReceipt?.messageId ?? null
+
+  useEffect(() => {
+    if (!projectId) return
+    const collectReceiptIds = () => {
+      const ids = messagesRef.current
+        .filter((m) => m.mentionIds.length > 0)
+        .slice(-15)
+        .map((m) => m.id)
+      if (lastReceiptId && !ids.includes(lastReceiptId)) ids.push(lastReceiptId)
+      return ids
+    }
+    const unsubscribe = window.ade?.team?.onChanged?.((hint) => {
+      if (hint.projectId !== projectId) return
+      void useTeamStore.getState().syncChanges()
+      void reloadTranscriptRef.current()
+      void refreshMemberReceipts(projectId, collectReceiptIds())
+    })
+    const timer = setInterval(() => {
+      void reloadTranscriptRef.current()
+      void refreshMemberReceipts(projectId, collectReceiptIds())
+    }, TEAM_SYNC_POLL_MS)
+    return () => {
+      unsubscribe?.()
+      clearInterval(timer)
+    }
+  }, [projectId, lastReceiptId, refreshMemberReceipts])
+
+  const receiptTargetKey = useMemo(() => {
+    const ids = messages
+      .filter((m) => m.mentionIds.length > 0)
+      .slice(-15)
+      .map((m) => m.id)
+    if (lastReceiptId && !ids.includes(lastReceiptId)) ids.push(lastReceiptId)
+    return ids.sort().join(',')
+  }, [messages, lastReceiptId])
+
+  useEffect(() => {
+    if (!projectId || !receiptTargetKey) return
+    void refreshMemberReceipts(projectId, receiptTargetKey.split(',').filter(Boolean))
+  }, [projectId, receiptTargetKey, refreshMemberReceipts])
+
+  const directoryManagerName = directoryMembers.find((m) => m.kind === 'manager')?.displayName.trim()
+  const botName =
+    directoryManagerName ||
+    (botProfile && botProfile.projectId === projectId && botProfile.name.trim()
+      ? botProfile.name.trim()
+      : DEFAULT_BOT_NAME)
+  const displayBotName = botName === '项目 Bot' ? '项目管家' : botName
+  const hasAgent = coordinatorHasAgent(runtimeBindings)
+
+  const projectTasks = useMemo(
+    () => (projectId ? tasks.filter((t) => t.projectId === projectId) : []),
+    [tasks, projectId]
+  )
+  const runningCount = projectTasks.filter((t) => t.status === 'running').length
+  const activeMembers = members.filter((m) => m.status === 'active')
+  const mentionCandidates = activeMembers.filter((m) => m.kind !== 'user')
+  const agentDirectCandidates = activeMembers.filter((m) => m.kind === 'agent' || m.kind === 'manager')
+  const visibleMessages = useMemo(
+    () => filterProjectGroupMessages(messages, messageFilter),
+    [messages, messageFilter]
+  )
+
+  const pendingToken =
+    transcript.page.pendingPlanPreviewToken ??
+    (botStatus && projectId && botStatus.projectId === projectId
+      ? botStatus.pendingPlanPreviewToken
+      : null)
+  const overLimit = draft.length > TEAM_TEXT_MAX_CHARS
+  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId) && lastReceipt?.sendState !== 'uncertain'
+
+  const messageById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages])
+  const replyParent = replyToId ? messageById.get(replyToId) ?? null : null
+  const replyDraftSummary = replyParent
+    ? `${replyParent.author.displayName}：${replyParent.blocks
+        .flatMap((b) => (b.kind === 'text' ? [b.text] : []))
+        .join(' ')
+        .trim()
+        .slice(0, 60) || '所选消息'}`
+    : null
+  const replyPreviewsById = useMemo(() => {
+    const out: Record<string, ReplyPreviewView> = {}
+    for (const m of messages) {
+      if (!m.replyToId) continue
+      const parent = messageById.get(m.replyToId)
+      if (!parent) continue
+      const text = parent.blocks
+        .flatMap((b) => (b.kind === 'text' ? [b.text] : []))
+        .join(' ')
+        .trim()
+      out[m.id] = { label: parent.author.displayName, text: text.slice(0, 40) || '查看消息' }
+    }
+    return out
+  }, [messages, messageById])
+
+  const memberMetaById = useMemo(() => {
+    const out: Record<string, TranscriptMemberMeta> = {}
+    for (const m of members) {
+      const duplicateName = members.filter(item => item.displayName === m.displayName).length > 1
+      out[m.id] = {
+        ...(duplicateName && m.shortId ? { shortId: m.shortId } : {}),
+        ...(m.kind === 'agent' && m.role ? { roleLabel: memberRoleLabel(m.role) } : {})
+      }
+    }
+    return out
+  }, [members])
+
+  const lastMemberReceipts = lastReceipt
+    ? (receiptsById[lastReceipt.messageId] ?? lastReceipt.memberReceipts ?? [])
+    : []
+  const receiptSummaryText = useMemo(() => {
+    if (!lastReceipt) return null
+    if (lastMemberReceipts.length > 0) {
+      if (lastMemberReceipts.every((item) => item.status === 'completed')) {
+        return '已保存到群消息，目标成员均已回复'
+      }
+      const stillPending = lastMemberReceipts.some(
+        (item) => item.status === 'queued' || item.status === 'processing' || item.status === 'stored'
+      )
+      if (!stillPending) {
+        return lastMemberReceipts.map(formatMemberRouteReceipt).join('；')
+      }
+    }
+    return describeTeamReceipt(lastReceipt)
+  }, [lastMemberReceipts, lastReceipt])
+
+  const handleOpenBoard = (): void => {
+    useUiShellStore.getState().openProjectBoard('board')
+  }
+
+  const openQuoteInDirect = (message: ChatMessage, targetMemberId: string): void => {
+    if (!projectId) return
+    const staged = buildStagedConversationQuote({ message, targetMemberId })
+    const member = members.find(
+      (m) => m.id === targetMemberId && (m.kind === 'agent' || m.kind === 'manager') && m.status === 'active'
+    )
+    if (!staged || !member) return
+    if (member.kind === 'manager') {
+      useUiShellStore.getState().setMainView('chat')
+    } else {
+      useUiShellStore.getState().openMemberChat(buildMemberChatTargetFromMember(member))
+    }
+    useConversationQuoteStore.getState().stage(staged)
+  }
+
+  const handleDiscussInDirect = (message: ChatMessage): void => {
+    const defaultTargetId = pickDefaultQuoteTargetMemberId(message, members)
+    if ((message.author.kind === 'agent' || message.author.kind === 'manager') && defaultTargetId) {
+      openQuoteInDirect(message, defaultTargetId)
+      return
+    }
+    setQuotePickerMessage(message)
+  }
+
+  const handleSend = async (reconcile = false): Promise<void> => {
+    await useTeamStore.getState().send(reconcile)
+    await reloadTranscriptRef.current()
+    if (projectId) {
+      const receiptId = useTeamStore.getState().lastReceipt?.messageId
+      if (receiptId) void refreshMemberReceipts(projectId, [receiptId])
+    }
+  }
+
+  if (!projectId) {
+    return (
+      <div className="flex-1 flex items-center justify-center text-sm text-fg-muted bg-background">
+        请先在左侧选择或创建项目以进入工作群
+      </div>
+    )
+  }
+
+  const composerContextSlot = (
+    <>
+      {!hasAgent && !engineNoticeDismissed && (
+        <div
+          data-testid="team-runtime-unconfigured"
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-warning-fg/30 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg"
+        >
+          <CircleAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1">管家尚未配置 AI 引擎，发言会先保存在群里。</span>
+          <button
+            type="button"
+            onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
+            className="underline cursor-pointer shrink-0"
+          >
+            继续配置
+          </button>
+          <button
+            type="button"
+            onClick={() => setEngineNoticeDismissed(true)}
+            aria-label="关闭引擎配置提示"
+            className="cursor-pointer shrink-0"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+      {replyToId && (
+        <div className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-surface border border-border text-fg-subtle">
+          <span className="truncate">
+            {replyDraftSummary ? `回复 ${replyDraftSummary}` : '回复所选消息（原消息不在当前可见范围）'}
+          </span>
+          <button
+            type="button"
+            onClick={() => useTeamStore.getState().setReplyTo(null)}
+            aria-label="取消回复"
+            className="p-0.5 rounded hover:bg-hover cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {quotePickerMessage && (
+        <div
+          data-testid="quote-target-picker"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs"
+        >
+          <span className="text-fg-subtle">选择成员或管家继续讨论这条消息：</span>
+          {agentDirectCandidates.map((m) => {
+            const defaultId = pickDefaultQuoteTargetMemberId(quotePickerMessage, members)
+            return (
+              <button
+                key={m.id}
+                type="button"
+                data-testid={`quote-target-${m.id}`}
+                onClick={() => {
+                  openQuoteInDirect(quotePickerMessage, m.id)
+                  setQuotePickerMessage(null)
+                }}
+                className={`px-2 py-1 rounded-md border cursor-pointer ${
+                  defaultId === m.id
+                    ? 'border-info-fg/50 bg-info-surface text-info-fg'
+                    : 'border-border bg-panel text-foreground hover:bg-hover'
+                }`}
+              >
+                {m.displayName}{defaultId === m.id ? '（默认）' : ''}
+              </button>
+            )
+          })}
+          {agentDirectCandidates.length === 0 && (
+            <span className="text-[11px] text-fg-muted">暂无可私聊的成员</span>
+          )}
+          <button
+            type="button"
+            onClick={() => setQuotePickerMessage(null)}
+            aria-label="取消选择私聊成员"
+            className="ml-auto p-0.5 text-fg-muted hover:text-foreground cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </>
+  )
+
+  const composerToolbarSlot = (
+    <div className="relative flex items-center gap-1.5 flex-wrap min-w-0">
+      <button
+        type="button"
+        onClick={() => setMentionMenuOpen((open) => !open)}
+        data-testid="team-mention-trigger"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+      >
+        <AtSign className="w-3 h-3" />
+        <span data-testid="team-default-target">
+          {selectedMentionIds.length === 0 ? `发给：${displayBotName}` : `已选 ${selectedMentionIds.length} 人`}
+        </span>
+        <span aria-hidden="true">▾</span>
+      </button>
+      {selectedMentionIds.map((id) => {
+        const m = members.find((member) => member.id === id)
+        const label = m ? m.displayName + (m.shortId ? ' #' + m.shortId : '') : '已失效成员'
+        return (
+          <span
+            key={id}
+            className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md bg-info-surface text-info-fg border border-info-fg/30"
+          >
+            {label}
+            <button
+              type="button"
+              onClick={() => useTeamStore.getState().toggleMention(id)}
+              aria-label={`移除提及 ${label}`}
+              className="cursor-pointer"
+            >
+              <X className="w-2.5 h-2.5" />
+            </button>
+          </span>
+        )
+      })}
+      {selectedMentionIds.length > 0 && (
+        <label
+          data-testid="team-request-reply-toggle"
+          className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md border border-border bg-surface text-fg-subtle cursor-pointer select-none"
+        >
+          <input
+            type="checkbox"
+            checked={requestReply}
+            onChange={(e) => useTeamStore.getState().setRequestReply(e.target.checked)}
+            className="accent-info-fg cursor-pointer"
+          />
+          请求回复
+        </label>
+      )}
+      <select
+        value={taskContextId ?? ''}
+        onChange={(e) => useTeamStore.getState().setTaskContext(e.target.value || null)}
+        aria-label="关联任务（可选）"
+        className="text-[11px] rounded-md bg-surface border border-border px-2 py-1 text-fg-subtle"
+      >
+        <option value="">不关联任务</option>
+        {projectTasks.map((t) => (
+          <option key={t.id} value={t.id}>
+            关联：{t.title.slice(0, 24)}
+          </option>
+        ))}
+      </select>
+
+      {mentionMenuOpen && (
+        <div
+          data-testid="team-mention-menu"
+          className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
+        >
+          <div className="flex items-center justify-between text-[11px] text-fg-muted px-1">
+            <span>选择收件人（最多 {TEAM_MAX_MENTIONS} 人）</span>
+            <button
+              type="button"
+              onClick={() => setMentionMenuOpen(false)}
+              aria-label="关闭成员选择"
+              className="cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+          {mentionCandidates.length === 0 ? (
+            <p className="text-[11px] text-fg-muted px-1 py-1">暂无可选择的成员</p>
+          ) : (
+            mentionCandidates.map((m) => {
+              const selected = selectedMentionIds.includes(m.id)
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => useTeamStore.getState().toggleMention(m.id)}
+                  className={`w-full flex items-center justify-between text-left text-xs px-2 py-1 rounded-md cursor-pointer ${
+                    selected ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
+                  }`}
+                >
+                  <span className="truncate">
+                    {m.displayName}（{memberKindLabel(m)}）
+                  </span>
+                  {members.filter(item => item.displayName === m.displayName).length > 1 && m.shortId && (
+                    <span className="shrink-0 text-fg-muted">#{m.shortId}</span>
+                  )}
+                  {selected && <span className="text-[10px]">已选</span>}
+                </button>
+              )
+            })
+          )}
+        </div>
+      )}
+    </div>
+  )
+
+  const composerFooterSlot = (
+    <div className="max-w-[780px] mx-auto w-full space-y-1.5">
+      {lastMemberReceipts.length > 0 && (
+        <div className="px-2.5 py-1.5 rounded-lg bg-surface border border-border">
+          <MemberRouteReceiptList receipts={lastMemberReceipts} compact />
+        </div>
+      )}
+      {(sendError || lastReceipt) && (
+        <div className="space-y-1">
+          {sendError ? (
+            <div
+              role="alert"
+              data-testid="team-send-error"
+              className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-danger-surface text-danger-fg border border-danger-fg/30"
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <CircleAlert className="w-3.5 h-3.5 shrink-0" />
+                <span className="break-words">{sendError}</span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleSend(lastReceipt?.sendState === 'uncertain')}
+                  disabled={sending}
+                  data-testid="team-retry-send"
+                  className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
+                >
+                  {lastReceipt?.sendState === 'uncertain' ? '核对结果' : '重试'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => useTeamStore.getState().clearSendFeedback()}
+                  aria-label="关闭发送错误"
+                  className="cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          ) : lastReceipt ? (
+            <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted" data-testid="team-receipt">
+              <span className="min-w-0 break-words">{receiptSummaryText}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                {lastReceipt.displaySurface === 'task' && lastSentTaskId && (
+                  <button
+                    type="button"
+                    onClick={() => openTeamTaskOnBoard(lastSentTaskId)}
+                    data-testid="team-receipt-open-task"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-info-fg hover:underline cursor-pointer"
+                  >
+                    <Kanban className="w-3 h-3" />
+                    打开该任务卡
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => useTeamStore.getState().clearSendFeedback()}
+                  aria-label="关闭回执提示"
+                  className="cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-background text-foreground" data-testid="project-team-chat">
+      <header className="min-h-11 px-4 py-1.5 border-b border-border bg-panel/70 flex items-center gap-2 flex-wrap shrink-0" data-testid="team-chat-header">
+        <button
+          type="button"
+          aria-label="群信息与设置"
+          className="flex items-center gap-2 min-w-0 max-w-full rounded-md px-2 py-1 hover:bg-hover cursor-pointer"
+          onClick={() => useUiShellStore.getState().openGroupInspector(projectId)}
+        >
+          <Users className="size-4 shrink-0 text-info-fg" aria-hidden="true" />
+          <strong className="truncate text-sm">{groupTitle ?? `${project?.name ?? '项目'} · 工作群`}</strong>
+          <span className="text-xs text-fg-muted shrink-0">{activeMembers.length} 人</span>
+          <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+          {syncing && <Loader2 className="w-3 h-3 animate-spin text-fg-muted" aria-label="同步中" />}
+        </button>
+
+        <div data-testid="team-message-filters" className="inline-flex items-center gap-0.5 rounded-lg bg-surface p-0.5" role="group" aria-label="群消息筛选">
+          {PROJECT_GROUP_FILTERS.map(filter => (
+            <button
+              key={filter.id}
+              type="button"
+              data-testid={`team-filter-${filter.id}`}
+              aria-pressed={messageFilter === filter.id}
+              onClick={() => setMessageFilter(filter.id)}
+              className={`px-2 py-1 rounded-md text-[11px] cursor-pointer ${
+                messageFilter === filter.id
+                  ? 'bg-selected text-foreground'
+                  : 'text-fg-muted hover:text-foreground hover:bg-hover'
+              }`}
+            >
+              {filter.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="ml-auto flex items-center gap-1.5">
+          {runningCount > 0 && (
+            <button
+              type="button"
+              onClick={handleOpenBoard}
+              data-testid="team-runs-entry"
+              title="查看运行中的任务"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+            >
+              <Gauge className="w-3 h-3" />
+              运行 {runningCount}
+            </button>
+          )}
+          {project && !project.productionBudgetConfirmed && (
+            <button
+              type="button"
+              onClick={openTeamBudgetSettings}
+              data-testid="team-budget-entry"
+              title="生产预算尚未授权"
+              className="px-2 py-1 rounded-full border border-warning-fg/35 bg-warning-surface text-[11px] text-warning-fg cursor-pointer"
+            >
+              预算未授权
+            </button>
+          )}
+        </div>
+      </header>
+
+      {(botError || error || transcript.error) && (
+        <div
+          role="alert"
+          data-testid="team-chat-error-banner"
+          className="px-4 py-1.5 border-b border-border bg-danger-surface text-[11px] text-danger-fg flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="break-words">{botError || error || transcript.error}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {botError && (
+              <button
+                type="button"
+                onClick={() => useBotStore.setState({ error: null })}
+                className="underline cursor-pointer"
+              >
+                关闭
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void useTeamStore.getState().refresh()}
+              className="underline cursor-pointer"
+            >
+              重试同步
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ConversationErrorBoundary>
+        <Transcript
+          projectId={projectId}
+          messages={visibleMessages}
+          linkedBotMessages={transcript.page.linkedBotMessages}
+          linkedHandoffs={transcript.page.linkedHandoffs}
+          pendingToken={pendingToken}
+          tasks={projectTasks}
+          acting={botActing}
+          actedMessageIds={actedMessageIds}
+          loading={transcript.loading}
+          loadingMore={transcript.loadingMore}
+          hasMore={transcript.page.hasMore}
+          onLoadMore={() => void transcript.loadMore()}
+          memberMetaById={memberMetaById}
+          replyPreviewsById={replyPreviewsById}
+          memberReceiptsById={receiptsById}
+          onReply={(msg) => {
+            useTeamStore.getState().setReplyTo(msg.id)
+            textareaRef.current?.focus()
+          }}
+          onDiscussInDirect={handleDiscussInDirect}
+          onOpenMember={(memberId) => {
+            useUiShellStore.getState().openGroupInspector(projectId, memberId)
+          }}
+          onOpenTask={openTeamTaskOnBoard}
+          emptyState={messageFilter === 'all' ? (
+            <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
+              <p>还没有群消息。可直接在下方输入目标或问题，默认发给管家。</p>
+              {!hasAgent && <p className="text-warning-fg">当前管家 Runtime 待配置，消息会先保存，不会假装已有回复。</p>}
+            </div>
+          ) : (
+            <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
+              <p>当前筛选没有匹配消息。</p>
+              <button type="button" onClick={() => setMessageFilter('all')} className="underline cursor-pointer">
+                查看全部消息
+              </button>
+            </div>
+          )}
+        />
+      </ConversationErrorBoundary>
+
+      <div className="px-4 pb-3 pt-1.5 border-t border-border bg-panel/50 shrink-0">
+        <div className="max-w-[780px] mx-auto w-full">
+          <ConversationComposer
+            draft={draft}
+            onDraftChange={(value) => useTeamStore.getState().setDraft(value)}
+            onSend={() => void handleSend()}
+            canSend={canSend && !overLimit}
+            sending={sending}
+            isRunning={false}
+            maxLength={TEAM_TEXT_MAX_CHARS}
+            sendTestId="team-send-button"
+            showAssetButton={false}
+            agentSwitcher={null}
+            textareaRef={textareaRef}
+            contextSlot={composerContextSlot}
+            toolbarSlot={composerToolbarSlot}
+            footerSlot={composerFooterSlot}
+            placeholder="在群里发消息（默认由管家跟进，可 @ 指定成员）"
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
