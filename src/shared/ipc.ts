@@ -390,6 +390,10 @@ export const IPC_CHANNELS = {
   SECRETS_DELETE: 'ade:secrets:delete',
   SECRETS_LIST_KEYS: 'ade:secrets:listKeys',
 
+  // DSH DeepSeek 路由配置（Base URL 非密钥，单独读写；Key 仍走 secrets）
+  DSH_PROVIDER_CONFIG_GET: 'ade:dsh:providerConfig:get',
+  DSH_PROVIDER_CONFIG_UPDATE: 'ade:dsh:providerConfig:update',
+
   // Main-owned window chrome controls
   WINDOW_MINIMIZE: 'ade:window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'ade:window:toggleMaximize',
@@ -407,6 +411,13 @@ export const IPC_CHANNELS = {
 export interface WindowChromeState {
   isMaximized: boolean
   platform: string
+}
+
+export interface DshProviderConfig {
+  /** 已保存的自定义 Base URL；空字符串表示使用官方默认地址。 */
+  baseUrl: string
+  /** DSH 官方默认地址，供界面提示与恢复默认使用。 */
+  defaultBaseUrl: string
 }
 
 export interface UtilityRpcRequest {
@@ -831,6 +842,10 @@ export interface AdeRendererApi {
     has(key: string): Promise<boolean>
     delete(key: string): Promise<void>
     listKeys(): Promise<string[]>
+  }
+  dsh: {
+    getProviderConfig(): Promise<DshProviderConfig>
+    updateProviderConfig(input: { baseUrl: string }): Promise<DshProviderConfig>
   }
   window?: {
     minimize(): Promise<void>

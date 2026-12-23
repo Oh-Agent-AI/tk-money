@@ -21,6 +21,8 @@ import { AgentSessionService } from '../agent-session/service'
 import { createBotRuntime } from '../bot/runtime'
 import { ADE_BOT_TOOL_DEFINITIONS, validateAdeBotToolArgs } from '../mcp/bot-tools'
 import { AdeStore } from '../db/store'
+import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
+import { setBrowserMainRpcTransportForTest } from '../browser/browser-client'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
 
@@ -33,6 +35,7 @@ const tempDirs: string[] = []
 const cleanups: Array<() => void> = []
 
 afterEach(() => {
+  setBrowserMainRpcTransportForTest(null)
   for (const cleanup of cleanups.splice(0)) cleanup()
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })
@@ -315,6 +318,7 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
     const botConfig = latestConfig(fx)
     expect(await listTools(botConfig, tokenOf(botConfig))).toEqual([
       'ade_artifact_read',
+      'ade_browser_use',
       'ade_execution_pause',
       'ade_execution_resume',
       'ade_goal_propose',
@@ -400,6 +404,7 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
 
     expect(list).toEqual([
       'ade_artifact_read',
+      'ade_browser_use',
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',
@@ -749,6 +754,108 @@ describe('授权规则与验证指纹', () => {
     expect(decision.reason).toContain('未包含在当前有效授权中')
   })
 
+  it('按 ZCode Browser Use 方式向管家开放受控浏览器交互：来源必须 CEO 批准，ref 只来自快照，Grant 带交互能力', async () => {
+    const rpcCalls: Array<{ method: string; params: any }> = []
+    setBrowserMainRpcTransportForTest(async (method, params: any) => {
+      rpcCalls.push({ method, params })
+      if (method === 'browser.harness.createGrant') {
+        return {
+          id: 'bgr_bot_1',
+          kind: 'research',
+          projectId: params.projectId,
+          taskId: params.taskId,
+          runId: params.runId,
+          sessionId: 'brs_bot_1',
+          allowedOrigins: params.allowedOrigins,
+          allowedCapabilities: params.allowedCapabilities,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          policyVersion: 'test'
+        }
+      }
+      if (method === 'browser.harness.tool') {
+        const { tool, args } = params
+        if (tool === 'browser_open') {
+          return { ok: true, result: { lease: { leaseId: 'ble_bot_1', grantId: 'bgr_bot_1', sessionId: 'brs_bot_1', state: 'active' } } }
+        }
+        if (tool === 'browser_navigate') {
+          expect(args.url).toBe('https://example.com/docs')
+          return { ok: true, result: { receipt: { requestId: 'bnav_1', sessionId: 'brs_bot_1', leaseId: 'ble_bot_1', status: 'loaded', requestedUrl: args.url, finalUrl: args.url, pageRevision: 'rev-1', capturedAt: new Date().toISOString() } } }
+        }
+        if (tool === 'browser_snapshot') {
+          return { ok: true, result: { snapshot: { leaseId: 'ble_bot_1', sessionId: 'brs_bot_1', pageRevision: 'rev-1', url: 'https://example.com/docs', title: 'Docs', capturedAt: new Date().toISOString(), text: 'page', offset: 0, totalChars: 4, nextOffset: null, truncated: false, links: [], headings: [], source: 'host_dom', semantic: { pageRevision: 'rev-1', url: 'https://example.com/docs', title: 'Docs', ariaTree: '- button "提交"', elements: [{ ref: 'bref_1', role: 'button', name: '提交' }], truncated: false, iframesOmitted: 0, source: 'zcode_playwright_aria' } } } }
+        }
+        if (tool === 'browser_click') {
+          expect(args).toEqual({ leaseId: 'ble_bot_1', ref: 'bref_1', expectedRevision: 'rev-1' })
+          return { ok: true, result: { receipt: { operationId: 'bact_1', kind: 'click', status: 'applied', beforeRevision: 'rev-1', afterRevision: 'rev-2', targetRef: 'bref_1' } } }
+        }
+        if (tool === 'browser_fill') {
+          expect(args).toEqual({ leaseId: 'ble_bot_1', ref: 'bref_1', value: 'hello', expectedRevision: 'rev-1' })
+          return { ok: true, result: { receipt: { operationId: 'bact_2', kind: 'fill', status: 'applied', beforeRevision: 'rev-1', afterRevision: 'rev-2', targetRef: 'bref_1' } } }
+        }
+        if (tool === 'browser_wait') {
+          expect(args).toMatchObject({ leaseId: 'ble_bot_1', ref: 'bref_1', condition: 'visible' })
+          return { ok: true, result: { receipt: { operationId: 'bact_3', kind: 'wait', status: 'applied', beforeRevision: 'rev-1', afterRevision: 'rev-1', targetRef: 'bref_1' } } }
+        }
+      }
+      if (method === 'browser.harness.revokeGrant') {
+        return { grantId: params.grantId, revoked: true, releasedLeases: 1 }
+      }
+      throw new Error('unexpected RPC ' + method)
+    })
+
+    const seen: Record<string, { isError: boolean; payload: any }> = {}
+    const fx = setup({
+      prompt: async ({ driver, emit }) => {
+        const config = mcpConfigOf(driver)
+        const token = tokenOf(config)
+        // 未批准来源时拒绝，不产生 Grant
+        seen.denied = await callTool(config, token, 'ade_browser_use', { operation: 'open' }, 1)
+        grantBrowserSourceAuthorization(fx.store, {
+          projectId: fx.projectId,
+          origins: ['https://example.com'],
+          purpose: '管家浏览器交互测试'
+        })
+        seen.open = await callTool(config, token, 'ade_browser_use', { operation: 'open' }, 2)
+        seen.navigate = await callTool(config, token, 'ade_browser_use', {
+          operation: 'navigate', leaseId: 'ble_bot_1', url: 'https://example.com/docs'
+        }, 3)
+        seen.snapshot = await callTool(config, token, 'ade_browser_use', { operation: 'snapshot', leaseId: 'ble_bot_1' }, 4)
+        seen.click = await callTool(config, token, 'ade_browser_use', {
+          operation: 'click', leaseId: 'ble_bot_1', ref: 'bref_1', expectedRevision: 'rev-1'
+        }, 5)
+        seen.fill = await callTool(config, token, 'ade_browser_use', {
+          operation: 'fill', leaseId: 'ble_bot_1', ref: 'bref_1', value: 'hello', expectedRevision: 'rev-1'
+        }, 6)
+        seen.wait = await callTool(config, token, 'ade_browser_use', {
+          operation: 'wait', leaseId: 'ble_bot_1', ref: 'bref_1', condition: 'visible'
+        }, 7)
+        emit({ type: 'text', text: 'done' })
+        emit({ type: 'turn-end', stopReason: 'end_turn' })
+        return { stopReason: 'end_turn', text: 'done' }
+      }
+    })
+    const sessionId = await openBotSession(fx)
+    await fx.service.send(sessionId, '用浏览器查看文档并点击提交按钮')
+    // 搜索阶段尚未授权来源：拒绝并返回明确指引
+    expect(seen.denied.isError).toBe(true)
+    expect(seen.denied.payload.code).toBe('origins_not_authorized')
+    for (const key of ['open', 'navigate', 'snapshot', 'click', 'fill', 'wait']) {
+      expect(seen[key].isError, key).toBe(false)
+    }
+    const create = rpcCalls.find((call) => call.method === 'browser.harness.createGrant')!
+    expect(create.params).toMatchObject({
+      projectId: fx.projectId,
+      allowedOrigins: ['https://example.com'],
+      interactionMode: 'project_approved'
+    })
+    expect(create.params.allowedCapabilities).toEqual(expect.arrayContaining(['click', 'fill', 'wait']))
+    expect(create.params.taskId).toContain('bot-session:')
+    expect(rpcCalls.filter((call) => call.method === 'browser.harness.tool').map((call) => call.params.tool))
+      .toEqual(['browser_open', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_fill', 'browser_wait'])
+    // 回合结束 Grant 被撤销
+    expect(rpcCalls.some((call) => call.method === 'browser.harness.revokeGrant')).toBe(true)
+  })
+
   it('sessionAdapterFingerprint 的工具名单包含五个新名字，指纹与改动前不同', () => {
     const fx = setup()
     const fingerprint = fx.service.sessionAdapterFingerprint('cli_dsh')!
@@ -772,6 +879,7 @@ describe('授权规则与验证指纹', () => {
         'ade_workspace_read',
         'ade_workspace_write',
         'ade_browser_research',
+        'ade_browser_use',
         ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name)
       ]
     })

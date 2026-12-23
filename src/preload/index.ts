@@ -572,6 +572,12 @@ const api: AdeRendererApi = {
     listKeys: () => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_LIST_KEYS)
   },
 
+  dsh: {
+    getProviderConfig: () => ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET),
+    updateProviderConfig: (input: { baseUrl: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE, input)
+  },
+
   window: {
     minimize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_MINIMIZE),
     toggleMaximize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE),

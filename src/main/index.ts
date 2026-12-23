@@ -44,7 +44,11 @@ import {
   setAllowedMediaRoots,
   validateShellOpenPath
 } from './media-protocol'
-import { DSH_CREDENTIAL_RPC_METHOD } from '@shared/dsh-credentials'
+import {
+  DEEPSEEK_DEFAULT_BASE_URL,
+  DSH_CREDENTIAL_RPC_METHOD,
+  normalizeDshBaseUrl
+} from '@shared/dsh-credentials'
 import { collectDshProvisionedCredentials } from './dsh-credentials'
 import { SecretsStore } from './secrets'
 import { UtilityBridge, type UtilityStatusEvent } from './utility-bridge'
@@ -736,6 +740,33 @@ function registerIpcHandlers(
     return secrets.listKeys()
   })
 
+  const readDshProviderConfig = () => {
+    const raw = secrets.has('DEEPSEEK_BASE_URL')
+      ? secrets.getPlaintext('DEEPSEEK_BASE_URL') ?? ''
+      : ''
+    const normalized = normalizeDshBaseUrl(raw)
+    return {
+      baseUrl: normalized.ok ? normalized.value : '',
+      defaultBaseUrl: DEEPSEEK_DEFAULT_BASE_URL
+    }
+  }
+
+  handleIpc(IPC_CHANNELS.DSH_PROVIDER_CONFIG_GET, () => readDshProviderConfig())
+
+  handleIpc(
+    IPC_CHANNELS.DSH_PROVIDER_CONFIG_UPDATE,
+    (_event, payload: { baseUrl?: string }) => {
+      const normalized = normalizeDshBaseUrl(payload?.baseUrl ?? '')
+      if (!normalized.ok) throw new Error(normalized.error)
+      if (normalized.value && normalized.value !== DEEPSEEK_DEFAULT_BASE_URL) {
+        secrets.set('DEEPSEEK_BASE_URL', normalized.value)
+      } else {
+        secrets.delete('DEEPSEEK_BASE_URL')
+      }
+      return readDshProviderConfig()
+    }
+  )
+
   // 5. Main-owned frameless window controls
   handleIpc(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1084,11 +1115,13 @@ void app.whenReady().then(() => {
   const dataDir = join(app.getPath('userData'), 'ade-data')
   const utilityPath = join(__dirname, 'utility.js')
   const skillsDir = join(app.getAppPath(), 'skills')
-  // DSH-01：内置 DSH 的暂存/打包位置约定。开发时读仓库 resources/dsh-runtime；
-  // 打包后读 process.resourcesPath/dsh-runtime（当前仓库还没有安装器把它放进去）。
-  const dshRuntimeDir = app.isPackaged
-    ? join(process.resourcesPath, 'dsh-runtime')
-    : join(app.getAppPath(), 'resources', 'dsh-runtime')
+  const resourcesDir = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources')
+  const dshRuntimeDir = join(resourcesDir, 'dsh-runtime')
+  const dshNodeExecutable = join(
+    resourcesDir,
+    'node',
+    ...(process.platform === 'win32' ? ['bin', 'node.exe'] : ['bin', 'node'])
+  )
 
   setAllowedMediaRoots([dataDir])
   installMediaProtocolHandler()
@@ -1125,6 +1158,7 @@ void app.whenReady().then(() => {
     dataDir,
     skillsDir,
     dshRuntimeDir,
+    dshNodeExecutable,
     onStatusChange: (status) => {
       sendUtilityStatus(status)
     },

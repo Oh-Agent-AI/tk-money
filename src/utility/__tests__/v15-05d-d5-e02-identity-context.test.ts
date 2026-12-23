@@ -981,7 +981,7 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     })
     openServices.push(service)
 
-    const allSessionRuntimes = ['cli_codex', 'cli_dsh', 'cli_mcode', 'cli_agy', 'cli_zcode'] as const
+    const allSessionRuntimes = ['cli_codex', 'cli_dsh', 'cli_mcode', 'cli_agy', 'cli_kimi', 'cli_zcode'] as const
     // 未开启工作记忆时，全部 Runtime 即使已验证也是 ephemeral
     for (const rt of allSessionRuntimes) {
       markRuntimeVerified(f.store, service, rt, 'verified')
@@ -996,12 +996,15 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     // 未接入会话驱动的 structured_cli（如 cli_claude / cli_gemini）恒为 ephemeral
     expect(service.resolveSessionPersistence({ projectId: f.projectId, runtimeId: 'cli_claude', purpose: 'interactive' })).toBe('ephemeral')
 
-    // 实际透传验证：ACP（cli_agy / cli_mcode / cli_dsh）与 ZCode（cli_zcode）均收到 sessionPersistence='persistent'
+    // 实际透传验证：ACP（cli_agy / cli_mcode / cli_kimi / cli_dsh）与 ZCode（cli_zcode）均收到 sessionPersistence='persistent'
     const member = addAgentMember(f.store, f.projectId, '多Runtime成员')
     await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_agy', memberId: member.id, contextKey: 'ctx-agy' })
     expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
 
     await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_mcode', memberId: member.id, contextKey: 'ctx-mcode' })
+    expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
+
+    await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_kimi', memberId: member.id, contextKey: 'ctx-kimi' })
     expect((fleet.drivers.at(-1)!.opts as { sessionPersistence?: string }).sessionPersistence).toBe('persistent')
 
     await service.open({ projectId: f.projectId, agentRole: 'research', runtimeId: 'cli_zcode', memberId: member.id, contextKey: 'ctx-zcode' })

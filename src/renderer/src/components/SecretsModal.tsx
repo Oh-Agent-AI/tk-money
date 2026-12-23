@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Lock, Trash2 } from 'lucide-react'
+import { DEEPSEEK_DEFAULT_BASE_URL, normalizeDshBaseUrl } from '@shared/dsh-credentials'
 
 interface SecretDef {
   key: string
@@ -11,7 +12,7 @@ const KNOWN_SECRETS: SecretDef[] = [
   {
     key: 'DEEPSEEK_API_KEY',
     label: 'DeepSeek API Key',
-    hint: '供 TK-Money 内置 / 外置 DSH 的 deepseek-official 路由使用（经安全存储注入 DSH 子进程环境，不写入日志）'
+    hint: '供 TK-Money 内置 / 外置 DSH 的 deepseek-official 路由使用；按下方 Base URL 所在源发送，不写入日志'
   },
   {
     key: 'OPENAI_API_KEY',
@@ -40,6 +41,69 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
   const [draftValues, setDraftValues] = useState<Record<string, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<string | null>(null)
+  const [providerConfig, setProviderConfig] = useState<{
+    baseUrl: string
+    defaultBaseUrl: string
+  } | null>(null)
+  const [baseUrlDraft, setBaseUrlDraft] = useState(DEEPSEEK_DEFAULT_BASE_URL)
+  const [baseUrlBusy, setBaseUrlBusy] = useState(false)
+  const [baseUrlError, setBaseUrlError] = useState<string | null>(null)
+  const [baseUrlNotice, setBaseUrlNotice] = useState<string | null>(null)
+
+  const loadProviderConfig = async () => {
+    const api = window.ade?.dsh
+    if (!api) return
+    try {
+      const config = await api.getProviderConfig()
+      setProviderConfig(config)
+      setBaseUrlDraft(config.baseUrl || config.defaultBaseUrl)
+      setBaseUrlError(null)
+    } catch (err) {
+      setBaseUrlError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleSaveBaseUrl = async () => {
+    const api = window.ade?.dsh
+    if (!api) return
+    const normalized = normalizeDshBaseUrl(baseUrlDraft)
+    if (!normalized.ok) {
+      setBaseUrlError(normalized.error)
+      setBaseUrlNotice(null)
+      return
+    }
+    setBaseUrlBusy(true)
+    setBaseUrlError(null)
+    setBaseUrlNotice(null)
+    try {
+      const next = await api.updateProviderConfig({ baseUrl: normalized.value })
+      setProviderConfig(next)
+      setBaseUrlDraft(next.baseUrl || next.defaultBaseUrl)
+      setBaseUrlNotice(next.baseUrl ? '已保存自定义 Base URL' : '已恢复官方默认 Base URL')
+    } catch (err) {
+      setBaseUrlError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBaseUrlBusy(false)
+    }
+  }
+
+  const handleResetBaseUrl = async () => {
+    const api = window.ade?.dsh
+    if (!api) return
+    setBaseUrlBusy(true)
+    setBaseUrlError(null)
+    setBaseUrlNotice(null)
+    try {
+      const next = await api.updateProviderConfig({ baseUrl: '' })
+      setProviderConfig(next)
+      setBaseUrlDraft(next.defaultBaseUrl)
+      setBaseUrlNotice('已恢复官方默认 Base URL')
+    } catch (err) {
+      setBaseUrlError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBaseUrlBusy(false)
+    }
+  }
 
   const refreshStatus = async () => {
     const entries = await Promise.all(
@@ -55,6 +119,7 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
     setFeedback(null)
     setDraftValues({})
     void refreshStatus()
+    void loadProviderConfig()
   }, [])
 
   const handleSave = async (key: string) => {
@@ -96,6 +161,70 @@ export function SecretsSettingsContent({ standalone = false }: { standalone?: bo
           {feedback}
         </div>
       )}
+
+      <div
+        data-testid="dsh-base-url-card"
+        className="rounded-xl p-3.5 bg-surface border border-border space-y-2"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-foreground flex items-center gap-2">
+              DeepSeek API Base URL
+              <span className="text-[10px] font-mono text-fg-muted">DEEPSEEK_BASE_URL</span>
+            </div>
+            <div className="text-[11px] text-fg-muted mt-0.5">
+              默认使用官方地址；可改成第三方兼容端点。API Key 会按此地址所在源注入 DSH，留空或恢复默认即可回到官方地址。
+            </div>
+          </div>
+          <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface text-fg-subtle border border-border shrink-0">
+            {providerConfig?.baseUrl ? '自定义' : '官方默认'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            data-testid="dsh-base-url-input"
+            type="text"
+            spellCheck={false}
+            autoComplete="off"
+            value={baseUrlDraft}
+            onChange={(e) => setBaseUrlDraft(e.target.value)}
+            placeholder={providerConfig?.defaultBaseUrl ?? DEEPSEEK_DEFAULT_BASE_URL}
+            className="flex-1 bg-input border border-border focus:border-border-hover rounded-lg px-3 py-1.5 text-xs text-foreground placeholder:text-fg-muted font-mono focus:outline-none"
+          />
+          <button
+            type="button"
+            data-testid="dsh-base-url-save"
+            disabled={baseUrlBusy || !baseUrlDraft.trim()}
+            onClick={() => void handleSaveBaseUrl()}
+            className="px-3 py-1.5 rounded-lg bg-primary text-primary-fg hover:opacity-90 disabled:bg-surface disabled:text-fg-muted disabled:cursor-not-allowed text-xs font-medium transition-opacity cursor-pointer shrink-0"
+          >
+            {baseUrlBusy ? '保存中…' : '保存地址'}
+          </button>
+          {providerConfig?.baseUrl && (
+            <button
+              type="button"
+              data-testid="dsh-base-url-reset"
+              disabled={baseUrlBusy}
+              onClick={() => void handleResetBaseUrl()}
+              className="px-2.5 py-1.5 rounded-lg bg-card border border-border hover:bg-hover text-xs text-fg-subtle hover:text-foreground disabled:opacity-60 cursor-pointer shrink-0"
+            >
+              恢复官方
+            </button>
+          )}
+        </div>
+
+        {baseUrlError && (
+          <p role="alert" className="text-[11px] text-danger-fg break-words">
+            {baseUrlError}
+          </p>
+        )}
+        {baseUrlNotice && (
+          <p role="status" className="text-[11px] text-success-fg">
+            {baseUrlNotice}
+          </p>
+        )}
+      </div>
 
       {KNOWN_SECRETS.map((def) => {
         const isStored = Boolean(storedMap[def.key])

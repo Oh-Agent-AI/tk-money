@@ -28,7 +28,7 @@ import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
 import { ConversationComposer } from '../chat/ConversationComposer'
 import { Transcript } from '../chat/Transcript'
 import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
-import { MemberRouteReceiptList } from '../chat/MemberRouteReceiptList'
+import { MemberRouteReceiptList, formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
 import { coordinatorHasAgent } from '../chat/agent-switcher-helpers'
@@ -274,6 +274,21 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const lastMemberReceipts = lastReceipt
     ? (receiptsById[lastReceipt.messageId] ?? lastReceipt.memberReceipts ?? [])
     : []
+  const receiptSummaryText = useMemo(() => {
+    if (!lastReceipt) return null
+    if (lastMemberReceipts.length > 0) {
+      if (lastMemberReceipts.every((item) => item.status === 'completed')) {
+        return '已保存到群消息，目标成员均已回复'
+      }
+      const stillPending = lastMemberReceipts.some(
+        (item) => item.status === 'queued' || item.status === 'processing' || item.status === 'stored'
+      )
+      if (!stillPending) {
+        return lastMemberReceipts.map(formatMemberRouteReceipt).join('；')
+      }
+    }
+    return describeTeamReceipt(lastReceipt)
+  }, [lastMemberReceipts, lastReceipt])
 
   const handleOpenBoard = (): void => {
     useUiShellStore.getState().openProjectBoard('board')
@@ -554,7 +569,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             </div>
           ) : lastReceipt ? (
             <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted" data-testid="team-receipt">
-              <span className="min-w-0 break-words">{describeTeamReceipt(lastReceipt)}</span>
+              <span className="min-w-0 break-words">{receiptSummaryText}</span>
               <div className="flex items-center gap-2 shrink-0">
                 {lastReceipt.displaySurface === 'task' && lastSentTaskId && (
                   <button

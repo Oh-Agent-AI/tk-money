@@ -61,6 +61,15 @@ export function adeMcpToolVisibility(input: {
   store?: AdeStore
   sessionId?: string
 }): { allowed: boolean; reason: string | null } {
+  if (input.toolName === 'ade_browser_use') {
+    if (!input.state || input.state.session.surface !== 'bot') {
+      return {
+        allowed: false,
+        reason: 'ade_browser_use 只在管家对话的会话里可用；任务运行请使用 ade_browser_research。'
+      }
+    }
+    return { allowed: true, reason: null }
+  }
   if (isTeamMcpToolName(input.toolName)) {
     if (!input.store || !input.sessionId) {
       return { allowed: false, reason: '团队工具缺少宿主 store 或 sessionId，无法核对成员归属。' }

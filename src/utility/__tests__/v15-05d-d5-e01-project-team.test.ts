@@ -964,6 +964,13 @@ describe('TEAM_SEND 群默认管家路径幂等续跑与 uncertain（Batch 1 U04
       reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
       deliveryIds: []
     })
+    expect(first.memberReceipts).toHaveLength(1)
+    expect(first.memberReceipts?.[0]).toMatchObject({
+      route: 'manager_bot',
+      status: 'uncertain',
+      reasonCode: 'DISPATCH_RECEIPT_UNKNOWN'
+    })
+    expect(first.memberReceipts?.[0]?.reason).toContain('模型连接中断且回执未知')
     expect(counts().interpret).toBe(1)
 
     const principalId = ensureDefaultTeam(store, pid).user.id

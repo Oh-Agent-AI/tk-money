@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -92,7 +93,10 @@ class FakeDriver implements AgentSessionHandle {
   async waitForExit(): Promise<void> {}
 }
 
-function setup(behavior: FakeBehavior = {}) {
+function setup(
+  behavior: FakeBehavior = {},
+  expectedOutputs?: ReturnType<typeof genericDocumentExecution>['expectedOutputs']
+) {
   const dir = mkdtempSync(join(tmpdir(), 'tk-native-session-exec-'))
   tempDirs.push(dir)
   const store = new AdeStore(':memory:')
@@ -116,7 +120,11 @@ function setup(behavior: FakeBehavior = {}) {
     title: '写一份原生会话报告',
     description: '用原生 Agent Session 完成一份简短报告。',
     agentRole: 'creative',
-    execution: { ...genericDocumentExecution([]), runtimeMode: 'native_session' }
+    execution: {
+      ...genericDocumentExecution([]),
+      ...(expectedOutputs ? { expectedOutputs } : {}),
+      runtimeMode: 'native_session'
+    }
   })
   let disposed = false
   const dispose = (): void => {
@@ -213,6 +221,158 @@ describe('TaskExecutor runtimeMode=native_session 最小原生委派', () => {
       expect(readFileSync(log!, 'utf-8')).toContain('[native-session] session=')
     } finally {
       fx.dispose()
+    }
+  })
+
+  it('reuses a model-prewritten delivery file when its real content matches the turn delivery, keeping review gate and file sha256', async () => {
+    const body = '这是模型先写入的正文'
+    const behavior: FakeBehavior = {}
+    const fx = setup(behavior)
+    behavior.prompt = async () => {
+      const run = fx.store.listAgentRuns(fx.task.id).find((item) => item.status === 'running')!
+      writeFileSync(join(fx.dir, 'runs', run.id, 'delivery.md'), body, 'utf8')
+      return { stopReason: 'end_turn', text: JSON.stringify({ summary: '原生会话完成', body, outputs: [] }) }
+    }
+    try {
+      const result = await runTaskExecutor({
+        store: fx.store,
+        guardrails: fx.guardrails,
+        dataDir: fx.dir,
+        taskId: fx.task.id,
+        agentSessions: fx.service
+      })
+      expect(result.run.status, result.run.errorMessage ?? '').toBe('succeeded')
+      expect(result.task.status).toBe('review')
+      const assets = fx.store.listTaskArtifacts(fx.task.id)
+      expect(assets).toHaveLength(1)
+      expect(assets[0].verificationStatus).toBe('pending_verification')
+      expect(readFileSync(assets[0].filePath, 'utf8')).toBe(body)
+      expect(assets[0].sha256).toBe(createHash('sha256').update(body, 'utf8').digest('hex'))
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('reuses model-prewritten structured JSON with identical structure and rejects mismatched structure', async () => {
+    const structured = { schemaVersion: 1, source: '订单明细', scope: '全部有效订单', rows: [{ orderId: 'A-1', amount: 12.5 }] }
+    const body = JSON.stringify(structured)
+    const outputs = [{ key: 'orders', kind: 'structured_data' as const, required: true, acceptanceCriteria: [] }]
+
+    const sameBehavior: FakeBehavior = {}
+    const same = setup(sameBehavior, outputs)
+    sameBehavior.prompt = async () => {
+      const run = same.store.listAgentRuns(same.task.id).find((item) => item.status === 'running')!
+      const pretty = JSON.stringify(structured, null, 2)
+      writeFileSync(join(same.dir, 'runs', run.id, 'orders.json'), pretty, 'utf8')
+      return { stopReason: 'end_turn', text: JSON.stringify({ summary: '完成', body }) }
+    }
+    try {
+      const result = await runTaskExecutor({
+        store: same.store,
+        guardrails: same.guardrails,
+        dataDir: same.dir,
+        taskId: same.task.id,
+        agentSessions: same.service
+      })
+      expect(result.run.status, result.run.errorMessage ?? '').toBe('succeeded')
+      expect(result.task.status).toBe('review')
+      const assets = same.store.listTaskArtifacts(same.task.id)
+      expect(assets).toHaveLength(1)
+      expect(readFileSync(assets[0].filePath, 'utf8')).toBe(JSON.stringify(structured, null, 2))
+      expect(assets[0].sha256).toBe(
+        createHash('sha256').update(JSON.stringify(structured, null, 2), 'utf8').digest('hex')
+      )
+    } finally {
+      same.dispose()
+    }
+
+    const diffBehavior: FakeBehavior = {}
+    const diff = setup(diffBehavior, outputs)
+    const wrongContent = JSON.stringify({ ...structured, rows: [{ orderId: 'B-2', amount: 99 }] })
+    diffBehavior.prompt = async () => {
+      const run = diff.store.listAgentRuns(diff.task.id).find((item) => item.status === 'running')!
+      writeFileSync(join(diff.dir, 'runs', run.id, 'orders.json'), wrongContent, 'utf8')
+      return { stopReason: 'end_turn', text: JSON.stringify({ summary: '完成', body }) }
+    }
+    try {
+      const result = await runTaskExecutor({
+        store: diff.store,
+        guardrails: diff.guardrails,
+        dataDir: diff.dir,
+        taskId: diff.task.id,
+        agentSessions: diff.service
+      })
+      expect(result.run.status).toBe('failed')
+      expect(result.task.status).not.toBe('review')
+      expect(diff.store.listTaskArtifacts(diff.task.id)).toEqual([])
+      const runDir = join(diff.dir, 'runs', result.run.id)
+      expect(readFileSync(join(runDir, 'orders.json'), 'utf8')).toBe(wrongContent)
+    } finally {
+      diff.dispose()
+    }
+  })
+
+  it('rejects pre-written delivery with different content without overwriting it or registering artifacts', async () => {
+    const behavior: FakeBehavior = {}
+    const fx = setup(behavior)
+    const prewritten = '模型预写的其它内容'
+    behavior.prompt = async () => {
+      const run = fx.store.listAgentRuns(fx.task.id).find((item) => item.status === 'running')!
+      writeFileSync(join(fx.dir, 'runs', run.id, 'delivery.md'), prewritten, 'utf8')
+      return { stopReason: 'end_turn', text: NATIVE_DELIVERY }
+    }
+    try {
+      const result = await runTaskExecutor({
+        store: fx.store,
+        guardrails: fx.guardrails,
+        dataDir: fx.dir,
+        taskId: fx.task.id,
+        agentSessions: fx.service
+      })
+      expect(result.run.status).toBe('failed')
+      expect(result.run.errorMessage ?? '').toContain('预写交付文件内容与本轮交付不一致')
+      expect(result.task.status).not.toBe('review')
+      expect(fx.store.listTaskArtifacts(fx.task.id)).toEqual([])
+      expect(readFileSync(join(fx.dir, 'runs', result.run.id, 'delivery.md'), 'utf8')).toBe(prewritten)
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('fails closed on symlink (including broken or in-root) and directory at the pre-written delivery path', async () => {
+    for (const mode of ['outside_symlink', 'broken_symlink', 'inside_symlink', 'directory'] as const) {
+      const behavior: FakeBehavior = {}
+      const fx = setup(behavior)
+      const body = '这是原生会话执行的正文'
+      const outsideFile = join(fx.dir, `outside-${mode}.txt`)
+      writeFileSync(outsideFile, body, 'utf8')
+      behavior.prompt = async () => {
+        const run = fx.store.listAgentRuns(fx.task.id).find((item) => item.status === 'running')!
+        const target = join(fx.dir, 'runs', run.id, 'delivery.md')
+        if (mode === 'outside_symlink') symlinkSync(outsideFile, target)
+        else if (mode === 'broken_symlink') symlinkSync(join(fx.dir, 'missing-target'), target)
+        else if (mode === 'inside_symlink') {
+          const other = join(fx.dir, 'runs', run.id, 'other.md')
+          writeFileSync(other, body, 'utf8')
+          symlinkSync(other, target)
+        } else mkdirSync(target)
+        return { stopReason: 'end_turn', text: NATIVE_DELIVERY }
+      }
+      try {
+        const result = await runTaskExecutor({
+          store: fx.store,
+          guardrails: fx.guardrails,
+          dataDir: fx.dir,
+          taskId: fx.task.id,
+          agentSessions: fx.service
+        })
+        expect(result.run.status, mode).toBe('failed')
+        expect(result.task.status, mode).not.toBe('review')
+        expect(fx.store.listTaskArtifacts(fx.task.id), mode).toEqual([])
+        expect(readFileSync(outsideFile, 'utf8')).toBe(body)
+      } finally {
+        fx.dispose()
+      }
     }
   })
 

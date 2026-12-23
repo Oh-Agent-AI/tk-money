@@ -284,6 +284,20 @@ describe('useTeamStore', () => {
     expect(useTeamStore.getState().lastFailedAttempt).toBeNull()
   })
 
+  it('发送错误清理 Electron IPC 前缀，保留底层可读原因', async () => {
+    installTeamMock({
+      send: async () => {
+        throw new Error("Error invoking remote method 'ade:team:send': Error: CLI runtime \"cli_zcode\" exited with code 1: Select a model")
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('分析项目进度')
+    await useTeamStore.getState().send()
+    expect(useTeamStore.getState().sendError).not.toContain('Error invoking remote method')
+    expect(useTeamStore.getState().sendError).toContain('CLI runtime "cli_zcode"')
+    expect(useTeamStore.getState().sendError).toContain('Select a model')
+  })
+
   it('宿主返回 blocked 回执也保留草稿；修改正文后换用新请求 ID 避免 REQUEST_CONFLICT', async () => {
     const payloads: TeamSend[] = []
     installTeamMock({
@@ -588,6 +602,33 @@ describe('TEAM_SEND uncertain 回执', () => {
     expect(payloads[1]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
     expect(useTeamStore.getState().draft).toBe('')
     expect(useTeamStore.getState().lastFailedAttempt).toBeNull()
+  })
+
+  it('uncertain 错误展示管家账本中的底层原因', async () => {
+    installTeamMock({
+      send: async (input) => makeReceipt({
+        status: 'stored',
+        sendState: 'uncertain',
+        clientRequestId: input.clientRequestId,
+        memberReceipts: [{
+          route: 'manager_bot',
+          status: 'uncertain',
+          memberId: 'm-manager',
+          kind: 'manager',
+          displayName: '项目管家',
+          deliveryId: null,
+          reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
+          reason: '请求已发出但回执未确认，请先刷新或核对会话结果，不要直接重发（CLI runtime "cli_zcode" exited with code 1: 无法定位 CLI ZCode Built-in Provider Config）',
+          replyMessageId: null
+        }]
+      })
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('分析项目进度')
+    await useTeamStore.getState().send()
+    expect(useTeamStore.getState().sendError).toContain('请求已发出但回执未确认')
+    expect(useTeamStore.getState().sendError).toContain('CLI runtime "cli_zcode"')
+    expect(useTeamStore.getState().sendError).toContain('Built-in Provider Config')
   })
 })
 

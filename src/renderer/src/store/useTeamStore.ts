@@ -31,7 +31,8 @@ export interface TeamAuthorDisplay {
 }
 
 function extractErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  const text = err instanceof Error ? err.message : String(err)
+  return text.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '') || '操作失败'
 }
 
 export function newTeamClientRequestId(): string {
@@ -181,6 +182,21 @@ export function resolveTeamAuthor(
     }
   }
   return { kind: 'system', label: message.authorName || '系统', badge: '系统' }
+}
+
+const TEAM_UNCERTAIN_SEND_ERROR = '请求已发出但回执未确认，请先核对结果，不要直接重发'
+const BOT_UNCERTAIN_MESSAGE_PREFIX = '请求已发出但回执未确认，请先刷新或核对会话结果，不要直接重发'
+
+export function teamUncertainSendError(receipt: TeamReceipt): string {
+  const reason = receipt.memberReceipts
+    ?.find((item) => item.route === 'manager_bot')
+    ?.reason?.trim()
+  if (!reason) return TEAM_UNCERTAIN_SEND_ERROR
+  const wrappedPrefix = `${BOT_UNCERTAIN_MESSAGE_PREFIX}（`
+  const detail = reason.startsWith(wrappedPrefix) && reason.endsWith('）')
+    ? reason.slice(wrappedPrefix.length, -1)
+    : reason
+  return `${TEAM_UNCERTAIN_SEND_ERROR}。原因：${detail}`
 }
 
 export function describeTeamReceipt(receipt: TeamReceipt | null): string | null {
@@ -700,7 +716,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
             sending: false,
             lastReceipt: receipt,
             lastSentTaskId: sentTaskId,
-            sendError: '请求已发出但回执未确认，请先核对结果，不要直接重发',
+            sendError: teamUncertainSendError(receipt),
             lastFailedAttempt: { clientRequestId, fingerprint }
           })
           await get().syncChanges()

@@ -13,7 +13,7 @@ export const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
     id: 'cli_dsh',
     label: 'DSH',
     mode: '常驻',
-    hint: 'DSH 常驻进程；留空用账号内置路由的默认模型'
+    hint: 'DSH 常驻进程；留空用 API Key 路由默认模型，可在密钥设置里配置 Base URL'
   },
   {
     id: 'cli_codex',
@@ -38,6 +38,12 @@ export const AGENT_SESSION_RUNTIME_OPTIONS: Array<{
     label: 'Antigravity',
     mode: '常驻',
     hint: 'Antigravity 常驻进程（agy acp）；模型留空走它自己的默认模型'
+  },
+  {
+    id: 'cli_kimi',
+    label: 'Kimi Code',
+    mode: '常驻',
+    hint: 'Kimi Code 常驻进程（kimi acp）；模型、登录与权限由 Kimi Code 管理'
   }
 ]
 
@@ -54,7 +60,7 @@ export function sessionModelLabel(runtimeId: RuntimeProviderId, model: string | 
 
 /**
  * 新会话实际绑定的模型：输入框留空就用目录里标了默认的那一个。
- * DSH 不带模型会落到要 API Key 的路由（deepseek-official），账号登录的机器上回合直接失败；
+ * DSH 默认走 API Key 路由（deepseek-official），可在密钥设置中配置 Base URL；
  * ZCode headless 不接受模型参数。
  */
 export function resolveSessionModel(

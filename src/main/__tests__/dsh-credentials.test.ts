@@ -15,17 +15,32 @@ describe('collectDshProvisionedCredentials', () => {
   it('returns only allowlisted configured DSH credentials and never arbitrary secrets', () => {
     const secrets = reader({
       DEEPSEEK_API_KEY: '  deepseek-test-key  ',
+      DEEPSEEK_BASE_URL: '  https://gateway.example.com/v1/  ',
       OPENAI_API_KEY: 'openai-secret',
       ADE_PROXY_SECRET: 'proxy-secret'
     })
     expect(collectDshProvisionedCredentials(secrets)).toEqual({
-      DEEPSEEK_API_KEY: 'deepseek-test-key'
+      DEEPSEEK_API_KEY: 'deepseek-test-key',
+      DEEPSEEK_BASE_URL: 'https://gateway.example.com/v1'
     })
   })
 
-  it('omits missing or blank DEEPSEEK_API_KEY', () => {
+  it('omits missing, blank or invalid DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL', () => {
     expect(collectDshProvisionedCredentials(reader({}))).toEqual({})
     expect(collectDshProvisionedCredentials(reader({ DEEPSEEK_API_KEY: '   ' }))).toEqual({})
+    const warn = vi.fn()
+    expect(
+      collectDshProvisionedCredentials(
+        reader({
+          DEEPSEEK_BASE_URL: 'ftp://gateway.example.com',
+          DEEPSEEK_API_KEY: 'deepseek-test-key'
+        }),
+        warn
+      )
+    ).toEqual({ DEEPSEEK_API_KEY: 'deepseek-test-key' })
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0][0]).toContain('DEEPSEEK_BASE_URL')
+    expect(warn.mock.calls[0][0]).not.toContain('gateway.example.com')
   })
 
   it('fails closed on decrypt error and logs only the key name and error class', () => {

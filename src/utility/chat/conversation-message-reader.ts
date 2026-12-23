@@ -18,6 +18,7 @@ import { listBotMessageQuotedRefs } from '../db/bot-message-quotes'
 import { rowToAgentSessionEvent } from '../db/rows'
 import {
   evaluateArtifactAudience,
+  getTeamWelcome,
   isRowAllowedForMemberAudience,
   isRowAllowedInProjectAudience,
   latestProjectChangeSeq
@@ -749,7 +750,10 @@ export class ConversationMessageReader {
         if (rows.length < batchSize) break
       }
       const hasMore = selectedAsc.length > limit
-      const pageRows = selectedAsc.slice(0, limit)
+      const welcomeRow = startAfter <= 0 ? this.groupWelcomeRow(env) : null
+      const pageRows = welcomeRow
+        ? [welcomeRow, ...selectedAsc.slice(0, limit)]
+        : selectedAsc.slice(0, limit)
       const projected = this.projectTeamRowsBatch(
         env, pageRows, ref.conversationId, null, 'project_group', this.groupSummaryWindow(env.projectId, pageRows)
       )
@@ -792,7 +796,9 @@ export class ConversationMessageReader {
     }
 
     const hasMore = selectedDesc.length > limit
-    const pageRows = selectedDesc.slice(0, limit).reverse()
+    const basePageRows = selectedDesc.slice(0, limit).reverse()
+    const welcomeRow = !hasMore ? this.groupWelcomeRow(env) : null
+    const pageRows = welcomeRow ? [welcomeRow, ...basePageRows] : basePageRows
     const projected = this.projectTeamRowsBatch(
       env, pageRows, ref.conversationId, null, 'project_group', this.groupSummaryWindow(env.projectId, pageRows)
     )
@@ -804,13 +810,42 @@ export class ConversationMessageReader {
       pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
       latestChangeSeq,
       hasMore,
-      ...(hasMore && pageRows.length > 0 ? { nextCursor: `before:${Number(pageRows[0]!.seq)}` } : {})
+      ...(hasMore && basePageRows.length > 0 ? { nextCursor: `before:${Number(basePageRows[0]!.seq)}` } : {})
     }
   }
 
   private groupRowAllowed(env: ReadEnv, row: SqlRow): boolean {
     if (!isRowAllowedInProjectAudience(this.store, row)) return false
     return this.isRowVisibleToIdentity(env, row, env.viewer)
+  }
+
+  private groupWelcomeRow(env: ReadEnv): SqlRow | null {
+    const welcome = getTeamWelcome(this.store, env.projectId)
+    const row: SqlRow = {
+      id: welcome.id,
+      project_id: welcome.projectId,
+      seq: welcome.seq,
+      revision: welcome.revision,
+      created_at: welcome.createdAt,
+      updated_at: welcome.createdAt,
+      body: welcome.body,
+      source_kind: welcome.sourceKind,
+      source_id: welcome.sourceId,
+      mode: welcome.mode,
+      origin_surface: welcome.originSurface,
+      author_member_id: welcome.authorMemberId,
+      author_kind: welcome.authorKind,
+      author_name_snapshot: welcome.authorName,
+      reply_to_id: welcome.replyToId,
+      mention_ids_json: JSON.stringify(welcome.mentionIds),
+      task_id: welcome.taskId,
+      run_id: welcome.runId,
+      artifact_refs_json: JSON.stringify(welcome.artifactRefs),
+      visibility: welcome.visibility,
+      published_to_project_at: welcome.publishedToProjectAt,
+      principal_id: welcome.authorMemberId ?? ''
+    }
+    return this.groupRowAllowed(env, row) ? row : null
   }
 
   /**

@@ -119,7 +119,7 @@ describe('HC-09 DSH 工作区隔离门槛', () => {
       nativeToolIsolation: 'allowlist'
     })
     expect(workspaceRuntimeGapReason('cli_codex')).toBeNull()
-    for (const runtimeId of ['cli_agy', 'cli_claude', 'cli_gemini', 'cli_mcode', 'cli_zcode', 'unknown_runtime']) {
+    for (const runtimeId of ['cli_agy', 'cli_claude', 'cli_gemini', 'cli_mcode', 'cli_zcode', 'cli_kimi', 'unknown_runtime']) {
       expect(workspaceRuntimeCapability(runtimeId)).toMatchObject({
         supportsWorkspace: false,
         nativeToolIsolation: 'unverified'

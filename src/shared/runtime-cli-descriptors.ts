@@ -214,6 +214,48 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
     },
     supportsManagedRuntime: false
   },
+  cli_kimi: {
+    runtimeId: 'cli_kimi',
+    label: 'Kimi Code CLI (kimi)',
+    kind: 'agent',
+    driverKind: 'acp',
+    binaryNames: ['kimi'],
+    defaultInstallDirs: {
+      ...DEFAULT_INSTALL_DIRS,
+      darwin: [...(DEFAULT_INSTALL_DIRS.darwin ?? []), '~/.kimi-code/bin', '~/.local/bin'],
+      linux: [...(DEFAULT_INSTALL_DIRS.linux ?? []), '~/.kimi-code/bin', '~/.local/bin']
+    },
+    installer: {
+      strategy: 'official_script',
+      posixUrl: 'https://code.kimi.ai/kimi-code/install.sh',
+      windowsUrl: 'https://code.kimi.ai/kimi-code/install.ps1',
+      documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html',
+      timeoutMs: 900_000
+    },
+    manualInstall: {
+      commands: {
+        darwin: [
+          'curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash',
+          'npm install -g @moonshot-ai/kimi-code'
+        ],
+        linux: [
+          'curl -fsSL https://code.kimi.ai/kimi-code/install.sh | bash',
+          'npm install -g @moonshot-ai/kimi-code'
+        ],
+        win32: [
+          'irm https://code.kimi.ai/kimi-code/install.ps1 | iex',
+          'npm install -g @moonshot-ai/kimi-code'
+        ]
+      },
+      documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html'
+    },
+    version: { args: ['--version'] },
+    auth: {
+      methods: ['deviceCode', 'credentials'],
+      documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html'
+    },
+    supportsManagedRuntime: false
+  },
   cli_mmx: {
     runtimeId: 'cli_mmx',
     label: 'MiniMax CLI (mmx)',

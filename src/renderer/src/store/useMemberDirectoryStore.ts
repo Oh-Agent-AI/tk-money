@@ -209,8 +209,33 @@ export const useMemberDirectoryStore = create<MemberDirectoryState>((set, get) =
           loadingSummariesByProject: { ...s.loadingSummariesByProject, [projectId]: false },
           summariesErrorByProject: { ...s.summariesErrorByProject, [projectId]: null }
         }))
-        if (group && useTeamStore.getState().projectId === projectId) {
+        const teamState = useTeamStore.getState()
+        if (group && teamState.projectId === projectId) {
           useTeamStore.setState({ groupTitle: group.title })
+        }
+        if (teamState.projectId === projectId) {
+          const existingById = new Map(teamState.members.map((member) => [member.id, member]))
+          const nextMembers = merged.map((summary) => {
+            const existing = existingById.get(summary.memberId)
+            return existing
+              ? {
+                  ...existing,
+                  displayName: summary.displayName,
+                  role: summary.role,
+                  status: summary.status
+                }
+              : {
+                  id: summary.memberId,
+                  projectId: summary.projectId,
+                  kind: summary.kind,
+                  displayName: summary.displayName,
+                  role: summary.role,
+                  runtimeBindingRef: null,
+                  status: summary.status,
+                  createdAt: ''
+                }
+          })
+          useTeamStore.setState({ members: nextMembers })
         }
         return merged
       } catch (err) {

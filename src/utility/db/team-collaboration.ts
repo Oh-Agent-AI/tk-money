@@ -2021,14 +2021,16 @@ export async function routeTeamSend(
         return { ...base, memberReceipts: [managerItem, ...agentItems] }
       }
 
-      const uncertainMixedReceipt = (reason?: string): TeamReceipt => withMixedReceipts(
-        uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId),
-        buildManagerRouteReceiptItem(store, send.projectId, {
+      const uncertainMixedReceipt = (reason?: string): TeamReceipt => {
+        const base = uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+        const managerItem = buildManagerRouteReceiptItem(store, send.projectId, {
           status: 'uncertain',
           reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
           reason: reason ?? '群管家请求已越过派发边界但回执未确认'
         })
-      )
+        if (!isMixedManagerAgentRoute) return { ...base, memberReceipts: [managerItem] }
+        return withMixedReceipts(base, managerItem)
+      }
 
       const linkAndCompleteBotResult = (botMessages: BotMessage[]): TeamReceipt => {
         const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null

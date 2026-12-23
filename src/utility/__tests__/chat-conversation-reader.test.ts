@@ -262,6 +262,95 @@ describe('ConversationMessageReader · 真实 SQLite 投影', () => {
     expect(incremental.items.map((i) => i.id)).toEqual([extra.messageId])
   })
 
+  it('项目群 project_group 首条合成欢迎消息（team_welcome/seq=0/mode=notice）进入 items 且不落 team_messages 行', () => {
+    const { store, projectId, userId, managerId, reader } = setup()
+    const welcomeId = `twelcome_${projectId}`
+
+    const emptyGroup = reader.read(groupRef(projectId), { limit: 50 })
+    expect(emptyGroup.items).toHaveLength(1)
+    expect(emptyGroup.items[0]).toMatchObject({
+      id: welcomeId,
+      seq: 0,
+      revision: 1,
+      author: { kind: 'manager', memberId: managerId }
+    })
+    expect(JSON.stringify(emptyGroup.items[0]!.blocks)).toContain('欢迎来到「童鞋跨境站」')
+    expect(emptyGroup.hasMore).toBe(false)
+    expect(emptyGroup.nextCursor).toBeUndefined()
+
+    // 与 getTeamWelcome 一致：合成读取不写入 team_messages，重复读取幂等且只有一条
+    const countRows = () =>
+      (store.db.prepare('SELECT COUNT(*) AS c FROM team_messages WHERE project_id = ?').get(projectId) as { c: number }).c
+    expect(countRows()).toBe(0)
+    expect(reader.read(groupRef(projectId), { limit: 50 }).items.map((i) => i.id)).toEqual([welcomeId])
+
+    // 普通 mode=notice 消息不被过滤，与欢迎消息同时可见且欢迎排在最前
+    const notice = sendTeamMessage(store, {
+      send: teamSend(projectId, '普通通知模式消息仍可见', { mode: 'notice' }),
+      authorMemberId: userId
+    })
+    const withNotice = reader.read(groupRef(projectId), { limit: 50 })
+    expect(withNotice.items[0]?.id).toBe(welcomeId)
+    expect(withNotice.items.some((i) => i.id === notice.messageId)).toBe(true)
+    expect(countRows()).toBe(1)
+
+    // 从头正向读取包含欢迎；增量 sinceSeq>=1 与 before:1 语义不泄漏或重复
+    expect(reader.read(groupRef(projectId), { latest: false }).items[0]?.id).toBe(welcomeId)
+    expect(reader.read(groupRef(projectId), { cursor: 'after:0' }).items[0]?.id).toBe(welcomeId)
+    expect(reader.read(groupRef(projectId), { sinceSeq: 0 }).items[0]?.id).toBe(welcomeId)
+    expect(reader.read(groupRef(projectId), { sinceSeq: 1 }).items).toEqual([])
+    const beforeFirst = reader.read(groupRef(projectId), { cursor: 'before:1' })
+    expect(beforeFirst.items.map((i) => i.id)).toEqual([welcomeId])
+    expect(beforeFirst.hasMore).toBe(false)
+  })
+
+  it('项目群分页：latest/before 翻到末页才带 team_welcome，正向翻页只在起点带欢迎且游标不重复', () => {
+    const { store, projectId, userId, reader } = setup()
+    const welcomeId = `twelcome_${projectId}`
+    for (let i = 1; i <= 25; i += 1) {
+      sendTeamMessage(store, {
+        send: teamSend(projectId, `消息-${i}`),
+        authorMemberId: userId
+      })
+    }
+
+    const p1 = reader.read(groupRef(projectId), { latest: true, limit: 10 })
+    expect(p1.items.map((i) => i.seq)).toEqual([16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+    expect(p1.hasMore).toBe(true)
+    expect(p1.nextCursor).toBe('before:16')
+
+    const p2 = reader.read(groupRef(projectId), { cursor: p1.nextCursor, limit: 10 })
+    expect(p2.items.map((i) => i.seq)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    expect(p2.hasMore).toBe(true)
+    expect(p2.nextCursor).toBe('before:6')
+
+    const p3 = reader.read(groupRef(projectId), { cursor: p2.nextCursor, limit: 10 })
+    expect(p3.hasMore).toBe(false)
+    expect(p3.nextCursor).toBeUndefined()
+    expect(p3.items[0]?.id).toBe(welcomeId)
+    expect(p3.items.slice(1).map((i) => i.seq)).toEqual([1, 2, 3, 4, 5])
+
+    const allBackwardIds = [...p1.items, ...p2.items, ...p3.items].map((i) => i.id)
+    expect(new Set(allBackwardIds).size).toBe(26)
+    expect(allBackwardIds.filter((id) => id === welcomeId)).toHaveLength(1)
+
+    const f1 = reader.read(groupRef(projectId), { latest: false, limit: 10 })
+    expect(f1.items[0]?.id).toBe(welcomeId)
+    expect(f1.items.slice(1).map((i) => i.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    expect(f1.hasMore).toBe(true)
+    expect(f1.nextCursor).toBe('after:10')
+
+    const f2 = reader.read(groupRef(projectId), { cursor: f1.nextCursor, limit: 10 })
+    expect(f2.items.map((i) => i.seq)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+    expect(f2.hasMore).toBe(true)
+    expect(f2.nextCursor).toBe('after:20')
+
+    const f3 = reader.read(groupRef(projectId), { cursor: f2.nextCursor, limit: 10 })
+    expect(f3.items.map((i) => i.seq)).toEqual([21, 22, 23, 24, 25])
+    expect(f3.hasMore).toBe(false)
+    expect(f3.items.some((i) => i.id === welcomeId)).toBe(false)
+  })
+
   it('U07：任务受限内容与未公开任务评论不进入项目群；历史脏公开标记同样被过滤', () => {
     const { store, projectId, userId, reader } = setup()
     const task = store.createTask({ projectId, title: '普通任务', agentRole: 'creative' })

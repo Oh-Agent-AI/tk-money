@@ -17,6 +17,8 @@ export interface UtilityBridgeOptions {
   skillsDir: string
   /** TK-Money 内置 DSH 的暂存根目录（dev 为项目 resources/dsh-runtime，打包后为 resources/dsh-runtime） */
   dshRuntimeDir?: string
+  /** ADE 统一提供的 Node 24；共享模式的 DSH runtime 不再携带私有 Node。 */
+  dshNodeExecutable?: string
   requestTimeoutMs?: number
   maxRestarts?: number
   onStatusChange?: (status: UtilityStatusEvent) => void
@@ -46,6 +48,7 @@ export class UtilityBridge {
   private readonly dataDir: string
   private readonly skillsDir: string
   private readonly dshRuntimeDir?: string
+  private readonly dshNodeExecutable?: string
   private readonly requestTimeoutMs: number
   private readonly maxRestarts: number
   private readonly onStatusChange?: (status: UtilityStatusEvent) => void
@@ -66,6 +69,7 @@ export class UtilityBridge {
     this.dataDir = options.dataDir
     this.skillsDir = options.skillsDir
     this.dshRuntimeDir = options.dshRuntimeDir
+    this.dshNodeExecutable = options.dshNodeExecutable
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS
     this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS
     this.onStatusChange = options.onStatusChange
@@ -96,7 +100,8 @@ export class UtilityBridge {
         ...process.env,
         ADE_DATA_DIR: this.dataDir,
         ADE_SKILLS_DIR: this.skillsDir,
-        ...(this.dshRuntimeDir ? { ADE_DSH_RUNTIME_DIR: this.dshRuntimeDir } : {})
+        ...(this.dshRuntimeDir ? { ADE_DSH_RUNTIME_DIR: this.dshRuntimeDir } : {}),
+        ...(this.dshNodeExecutable ? { ADE_DSH_NODE_EXECUTABLE: this.dshNodeExecutable } : {})
       },
       serviceName: 'tk-money-utility'
     })

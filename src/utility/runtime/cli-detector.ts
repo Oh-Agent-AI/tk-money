@@ -65,6 +65,7 @@ const CLI_BINARY_NAMES: Record<Exclude<RuntimeProviderId, 'local_builtin'>, stri
   cli_dsh: 'dsh',
   cli_mcode: 'mcode',
   cli_zcode: 'zcode',
+  cli_kimi: 'kimi',
   cli_mmx: 'mmx'
 }
 
@@ -1018,6 +1019,17 @@ const CLI_RUNTIME_META: readonly RuntimeStaticMeta[] = [
     supportsCancel: true,
     readyNote: 'headless -p/--json，--mode plan 只读；结构化结果由底座 Zod 校验',
     missingNote: '未检测到 zcode CLI（安装 ZCode 桌面版，或 npm i -g @zcode/cli）'
+  },
+  {
+    id: 'cli_kimi',
+    label: 'Kimi Code CLI (kimi)',
+    category: 'brain',
+    supportsNativeVideo: false,
+    supportsStructuredSchema: false,
+    supportsMediaGen: false,
+    supportsCancel: true,
+    readyNote: '通过 ACP（kimi acp）对话；模型与权限由 Kimi Code 管理，结构化结果由底座 Zod 校验',
+    missingNote: '未检测到 kimi CLI（安装 Kimi Code CLI，或 npm i -g @moonshot-ai/kimi-code）'
   },
   {
     id: 'cli_dsh',

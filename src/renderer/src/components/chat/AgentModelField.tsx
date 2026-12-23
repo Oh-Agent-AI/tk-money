@@ -264,7 +264,7 @@ export function AgentModelField({
       <p className="text-[10px] text-fg-muted leading-relaxed">
         {hint ??
           (currentRuntimeId === 'cli_dsh'
-            ? `留空用默认模型「${choices.find((choice) => choice.isDefault)?.label ?? '账号路由'}」（账号登录，无需 API Key）；用 API Key 时选 deepseek-official/…，也可手填 provider/model。`
+            ? `留空用默认模型「${choices.find((choice) => choice.isDefault)?.label ?? 'API Key 路由'}」（API Key 路由，可在密钥设置里配置 Base URL）；需要账号路由时选 deepseek-account/…，也可手填 provider/model。`
             : currentRuntimeId === 'cli_mcode'
               ? 'MiniMax Code 用 provider/model 写模型（如 minimax/M2）；留空使用它的默认模型。'
               : currentRuntimeId === 'cli_zcode'

@@ -75,24 +75,36 @@ export const AGENT_MODEL_CATALOG: Partial<
     { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' }
   ],
-  // 实测（DSH ACP session/new）列出的账号路由；deepseek-official 需要另配 DEEPSEEK_API_KEY，
-  // 账号登录默认走 deepseek-account。其它机器可能不同，模型栏仍可手填 provider/model。
+  // 内置 DSH 默认走 API Key 路由（deepseek-official），可用密钥设置里的 Base URL 指向官方或第三方；
+  // 已登录官方 DSH 账号的环境仍可手选 deepseek-account 路由。模型栏也支持手填 provider/model。
   cli_dsh: [
     {
-      id: 'deepseek-account/deepseek-flash',
+      id: 'deepseek-official/deepseek-flash',
       label: 'DeepSeek V4.1 Flash',
-      description: '账号内置路由，无需额外 API Key；日常任务够用',
+      description: 'API Key 路由；使用已配置的 API Key 与 Base URL，日常任务够用',
       isDefault: true,
       effortCeiling: 'max'
     },
     {
-      id: 'deepseek-account/deepseek-v4-pro',
+      id: 'deepseek-official/deepseek-v4-pro',
       label: 'DeepSeek V4 Pro',
-      description: '更强的复杂推理与编码，成本更高',
+      description: 'API Key 路由；更强的复杂推理与编码，成本更高',
+      effortCeiling: 'max'
+    },
+    {
+      id: 'deepseek-account/deepseek-flash',
+      label: 'DeepSeek V4.1 Flash（账号）',
+      description: '官方 DSH 账号登录路由；需要已有账号登录态',
+      effortCeiling: 'max'
+    },
+    {
+      id: 'deepseek-account/deepseek-v4-pro',
+      label: 'DeepSeek V4 Pro（账号）',
+      description: '官方 DSH 账号登录路由；需要已有账号登录态',
       effortCeiling: 'max'
     }
   ]
-  // cli_agy / cli_mmx / local_builtin：模型由账号或媒体任务决定，不提供种子
+  // cli_agy / cli_kimi / cli_mmx / local_builtin：模型由账号、CLI 配置或媒体任务决定，不提供种子
 }
 
 /** 某个运行时的可选模型；没有目录的返回空数组（界面只显示自由输入） */

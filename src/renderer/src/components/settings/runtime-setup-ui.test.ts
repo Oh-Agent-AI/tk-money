@@ -95,6 +95,57 @@ describe('Runtime lifecycle UI', () => {
     expect(html).not.toContain('本机 CLI 探测矩阵')
   })
 
+  it('renders Kimi Code through the unified CLI install/auth/protocol flow', () => {
+    const base = view()
+    seedRuntimeState({
+      views: [view({
+        runtimeId: 'cli_kimi',
+        label: 'Kimi Code CLI (kimi)',
+        driverKind: 'acp',
+        connection: 'ACP 常驻',
+        binary: {
+          ...base.binary,
+          status: 'not_installed',
+          resolvedPath: null,
+          version: null,
+          reason: '未找到 kimi 可执行文件。'
+        },
+        auth: {
+          status: 'unknown',
+          detail: null,
+          methods: ['deviceCode', 'credentials'],
+          documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html'
+        },
+        protocol: {
+          ...base.protocol,
+          status: 'unverified',
+          detail: '尚未执行零提示词协议握手。',
+          verifiedAt: null,
+          binaryPath: null,
+          version: null
+        },
+        status: 'not_installed',
+        install: {
+          available: true,
+          sourceUrl: 'https://code.kimi.ai/kimi-code/install.sh',
+          documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html',
+          reason: null
+        },
+        manualInstall: {
+          commands: ['npm install -g @moonshot-ai/kimi-code'],
+          documentationUrl: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html'
+        }
+      })],
+      loading: false
+    })
+    const html = renderToStaticMarkup(createElement(RuntimeSetupPanel))
+    expect(html).toContain('data-testid="runtime-setup-card-cli_kimi"')
+    expect(html).toContain('Kimi Code CLI (kimi)')
+    expect(html).toContain('未安装')
+    expect(html).toContain('未验证')
+    expect(html).toContain('待验证')
+  })
+
   it('shows the fresh-start three-step welcome without requiring a CLI', () => {
     seedRuntimeState({
       wizardOpen: true,

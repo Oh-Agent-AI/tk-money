@@ -71,6 +71,7 @@ const RUNTIME_FALLBACK_LABEL: Record<RuntimeProviderId, string> = {
   cli_dsh: 'DeepSeek Harness',
   cli_mcode: 'MiniMax Code',
   cli_zcode: 'ZCode CLI',
+  cli_kimi: 'Kimi Code CLI',
   cli_mmx: 'MiniMax mmx',
   local_builtin: '内置本地引擎'
 }

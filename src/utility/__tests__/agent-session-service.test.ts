@@ -664,7 +664,7 @@ rl.on('line', (line) => {
     const fx = setup()
     await expect(
       fx.service.open({ projectId: fx.projectId, agentRole: 'coordinator', runtimeId: 'cli_claude' })
-    ).rejects.toThrow('cli_dsh, cli_mcode, cli_codex, cli_agy, cli_zcode')
+    ).rejects.toThrow('cli_dsh, cli_mcode, cli_codex, cli_agy, cli_kimi, cli_zcode')
     // 一个驱动都没建
     expect(fx.drivers).toHaveLength(0)
 

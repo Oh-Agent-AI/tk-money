@@ -79,20 +79,64 @@
 - Manager 与 Agent 共用五段式 `MemberProfilePanel`；群信息 Tab、返回滚动、独立项目群导航、成员目录单缓存与 revision 冲突已覆盖。
 - 群转 Agent/Manager 私聊只提交结构化引用指针，宿主在发送与历史读取时双向鉴权；撤权后正文与模型摘要同步脱敏。
 
-最终工程验证：`pnpm run typecheck`、`pnpm run build` 与 `pnpm run package:darwin` 通过；复审修复后的最终全量 `pnpm test` 为 **309 个文件通过 / 3 个跳过，2914 条通过 / 6 条跳过 / 0 失败**（785.38 秒）。跳过项为真实 D5-E Runtime 验收与既有真实机器外部依赖探针。
+最终工程验证：`pnpm run typecheck`、`pnpm run build` 与 `pnpm run package:darwin` 通过；当前工作树 HEAD `c426c8c`（包含 D5-E UI 收口与 runtime CLI 修复）的全量 `pnpm test` 为 **314 个文件通过 / 3 个跳过，2939 条通过 / 6 条跳过 / 0 失败**（645.01 秒）。跳过项为真实 D5-E Runtime 验收与既有真实机器外部依赖探针。
 
 桌面离线验收（2026-12-23）：使用真实 Electron、隔离用户目录和 SQLite，未调用外部模型。覆盖 1440/1100/800 三宽度、Manager/Agent 成员面板、Manager 引用预览与发送、项目暂停时 direct 历史读取、@成员菜单、群信息、计划/审批卡和任务讨论。12 项检查通过，pageerror 与 console error 均为 0；12 张截图和报告在 `/tmp/d5-e-unified-visual/`。
 
-UI/UX 视觉走查结论：消息层级、单层结构化卡、统一输入舱、成员面板与三宽度布局通过；完整 UX 暂不签收。群“全部 / 重要动态 / 与我相关”筛选尚未实现；群头部“运行”和“看板”仍指向同一入口，“原管家对话”命名与统一管家私聊不一致；成员列表英文角色、短 ID 与较长辅助文字仍增加阅读密度。上述问题需单独收口后再做最终 UX 签收。
+UI/UX 收口（2026-12-23）：按 `TK_MONEY_V1.5_D5E_UI_SIMPLIFICATION_SPEC_V1.0.md` 完成 UIS-01～09 主体。左栏恢复「项目群 / 管家 / 项目看板 / Agent 会话」四个一级入口，项目群头部收敛为单行并改用 `全部 / 讨论 / 正式卡片 / 任务动态` 筛选；消息操作改为悬停浮现，结构化卡片不再叠加文本操作链；`MemberProfilePanel` 角色中文化、工作与能力折叠、保存栏按需出现；窄窗 `<960px` 自动收起左栏、准备清单默认折叠。入口审计补齐三项：`openRightPanel('bot')` 旧深链接高亮并跳到默认管家的「群与成员」资料 Runtime 区；项目目录与项目共享记忆管理归口到「项目看板 → 项目设置」。仍保留已知缺口：D5-D 改图差异历史预览与任务关系/项目风险图无独立 UI；团队记忆来源查看/修改/忘记仍待补齐；D5-D 讨论与交接区依赖「就绪与版本」开关（默认关闭）。
 
 桌面包：`dist/TK-Money-ADE-0.1.0-darwin-x64`。打包后的 `.app` 使用独立数据目录完成创建项目、打开项目群、schema 53 升级与零页面错误冒烟；报告为 `/tmp/d5-e-packaged-smoke-report.json`。
 
 真实 Runtime 实测（2026-12-23）：
 
 - **Codex `0.178.0`**：真实 app-server 握手通过，`tk-money-ade` MCP 为 `ready`，关闭与进程树退出均确认；全程未发提示词。通过生产 `ensureSessionAdapterVerified(force)` 写入验证记录后，工作记忆启用时 direct 会话确认为 `persistent`。真实暗号回合被账户用量上限拒绝，宿主返回 `uncertain` 且未自动重试；跨重启暗号回读因此仍待额度可用后完成。
-- **ZCode `0.18.4`**：真实进程可启动；首个只读短回合被 CLI 以 `Select a model before sending a message` 拒绝，账本为 `uncertain`，未盲目重发。需先核对当前账户模型选择及宿主 Provider Config，再完成回环/交接。
+- **Kimi Code CLI**：按官方 `kimi acp` 接入为常驻 ACP Runtime（`cli_kimi`，适配器 `dsh-acp-session/v1`），复用现有 CLI 安装/登录/协议验证/实测 UI；共享 Runtime 描述表、检测元数据、ACP 启动配置、成员引擎选择与执行器结构化调用均已登记。官方安装入口为 `https://code.kimi.ai/kimi-code/install.sh`，登录使用 `kimi login`（device-code）或 API Key。真机安装 Kimi Code CLI `2.10.2` 后：协议握手通过、项目群管家真实回复 `OK`、群内 `@Agent` 定向回复与分项回执通过、Agent 私聊真实回合通过、关闭应用后同 profile 重启确认真实 `session/resume`（`resumed`，native session id 不变）并可继续回复。真机验收发现并修复两处 UI 缺陷：新建 Agent 后目录刷新未同步 @ 候选成员；成员已回复后底部仍显示过时“排队”静态回执。两处修复均经真机复验与单测通过；无残留 `kimi acp` 进程。
+- **ZCode `0.18.4`**：现默认使用 `zcode app-server`（`session/create` + `session/send`），`ADE_ZCODE_TRANSPORT=cli` 保留一次性 `-p` 回退。真实 Electron 复验确认 Provider Config 成对注入、app-server 进程可回收，Built-in 定位错误消失；适配器指纹独立为 `zcode-app-server-session/v1`。本机缺少独立 CLI 的 `account-provider:*` 登录记录，`settings.model.available=[]`，默认 `account:bigmodel-individual-coding-plan/GLM-5.4` 不进入 Provider Registry，真实回复仍需先执行 `zcode login bigmodel`。该启动前失败归类为 `failed + dispatched_at=NULL`，不误记 `uncertain`；同一请求可安全重试且不重复落库，错误中显示登录指引并清理 Electron IPC 前缀。
 - **Antigravity**：已定位 `/Applications/Antigravity.app`，但宿主 ACP 驱动需要的 `agy` CLI 未在 PATH 或既有安装位置解析到；未发起 ACP 或模型调用。
 
 复审修复（2026-12-23）：UCR-FIX-01～05 已实施。Manager 与普通 interpret 只在真实模型调用前标记派发；已生成业务回复的 Manager manual/retryable 回合正常落账；Bot/Agent 只读对账可从已落库回复或 turn-end 收敛；会话归属校验先于账本重放；公开群引用与 Share 撤权按目标受众重新判定；direct opening/blocked 时底栏 Runtime 锁定。专项 56/56、D5 系列 327/327、Renderer 508/508 通过，真实 Electron 三宽度与补充交互场景 12 项复验通过。
 
 仍待真实外部 Runtime 验收：H1–H9 完整业务链、Codex 跨重启暗号回读、真实多 Agent 接力、外部发布与按量/订阅费用对账。上述失败均保持明确阻断，不将 CLI 已安装等同于模型调用或续接验收通过。
+
+## 内置 DSH 完整方案实施（2026-12-23）
+
+实施分支：`feature/v1.5-runtime-cli-lifecycle`。方案：`docs/TK_MONEY_V1.5_EMBEDDED_DSH_SOLUTION_V1.0.md`。本轮由多个子 Agent 并行实现，主 Agent 完成集成与验收。
+
+### 运行时与共享 Node
+
+- DSH staging 默认生成 `nodeSource=shared`、`nodeExecutable='shared'`，共享 Node 固定在 `Resources/node/bin/node`（Windows 为 `bin/node.exe`）；旧私有 Node manifest 保持兼容。Main → Utility 通过 `ADE_DSH_NODE_EXECUTABLE` 注入，DSH 隔离环境不透传该路径或 `ELECTRON_RUN_AS_NODE`。
+- 新增 `scripts/prune-dsh-runtime.mjs`：默认 dry-run，Level 1 清理 map/d.ts/docs/非当前平台 node-pty，Level 2 按显式白名单与保留闭包裁剪；重建 notices/provenance，清理失效 `.bin` 链接。阶段 3 的 OpenAI/Anthropic/Google SDK 与 sharp 保留。
+- 宿主生产复制闭包仅为 `playwright-core@1.59.1`、`zod@3.25.76`；`lucide-react`、`zustand` 移到 devDependencies，锁文件 frozen/offline 校验通过。
+- 新增 `scripts/dsh-headless-acceptance.mjs`：支持动态包加载 trace、真实模型/工具回合、跨进程 resume、分级超时、进程树清理、JSONL 脱敏审计。
+
+### 复审修复
+
+- 修复 DSH 启动 RPC/配置失败时子进程未登记且泄漏的问题；启动失败保留原错误并有界回收进程树。`session_close` 只有在 OS 进程实际退出后才确认资源释放。
+- 修复 ADE MCP 退挂后仍写 `verified`：声明 MCP 的 Runtime 必须 `mcpAttached=true` 且 `hostMcpStatus=ready`。
+- 默认管家跨重启复用同项目、同 Runtime、非成员绑定的 closed 会话，实际走 `session/resume` 并签发新 MCP token；不改变 panel/task_run/direct 的选择边界。
+- native_session 可复用模型预写且内容完全一致的交付文件；不一致、空文件、目录、symlink 均拒绝且不覆盖、不登记产物。
+- 修复共享 `conversation.read` 漏合并确定性 `team_welcome` 的问题；欢迎消息仍不写第二份表记录，正反向分页与增量游标不重复。
+
+### 最终工程验证
+
+- `pnpm run typecheck`：Node/Web 通过。
+- `pnpm run build`：通过。
+- `node --test scripts/__tests__/dsh-shared-node.test.mjs scripts/__tests__/prune-dsh-runtime.test.mjs`：14/14 通过。
+- 最终 `pnpm test`：**320 个文件通过 / 3 跳过，3006 条通过 / 6 跳过 / 0 失败**，743.29 秒。跳过项为既有真实机器/真实业务门控。
+- `pnpm run verify:dsh-runtime-darwin`：旧私有运行时兼容校验通过；最终 shared 暂存件单独校验通过。
+
+### 最终裁剪与真实 ACP
+
+最终 staging 从固定官方 Node/DSH 来源重新生成。Level 2 后运行时逻辑字节为 **173,179,718 B（约 165.2MiB）**，删除 107 个白名单包目录；verify 通过。`scripts/dsh-headless-acceptance.mjs --runtime-dir /tmp/tk-dsh-final-runtime --node /tmp/tk-dsh-final-node/bin/node --resume` 实测 **7 项通过 / 0 失败 / 3 项模型相关跳过**，动态加载集合为 230 个包。证据：`/tmp/dsh-headless-acceptance-evidence/final-l2-shared/`。
+
+最终包：`dist/TK-Money-ADE-0.1.0-darwin-x64`；ZIP `227,689,403 B`，DMG `309,169,824 B`，`.app` 分配占用约 609M。ad-hoc codesign 严格校验通过；包内仅一份 Node 24.22.3，`dsh-runtime/node` 不存在；BUILD-INFO 的四项构建输入哈希与最终 `out/` 一致。
+
+### 打包桌面验收
+
+使用真实打包 Electron、独立 `--user-data-dir` 和 SQLite，无演示数据。项目创建、默认群/成员/欢迎消息、自定义 Base URL 保存及恢复官方、内置 DSH 检测均通过；最终 7 项检查全部 true，pageerror/console error 为 0。截图与报告：`/tmp/dsh-final-desktop/project-group-final.png`、`/tmp/dsh-final-desktop/final-report.json`。
+
+打包内纯 `protocol` 验证为 `verified` / Runtime `ready`。审计 `agent.session_adapter_verified` 记录 `mcpAttached=true`，`session_close` 和实际进程树退出均通过；证据：`/tmp/dsh-final-desktop/protocol-evidence.json`。该路径不发送模型提示词。另一次 `runRealProbe` 在隔离环境无 Key 时于模型调用前明确报 `no API key`，未记为模型验收通过。
+
+### 仍待外部条件验收
+
+真实 DeepSeek 正文/工具回合与外部扣费、真实模型主动调用 ADE MCP、带历史暗号的跨重启回读、真实 BrowserHarness 模型链、多子代理实际费用对账仍需有效 Key 和对应业务场景。`native_session` 内部工具额度、DSH `workspace` 宿主探测、提权请求完整动作载荷及全树费用仍是方案中明确的限制，不把当前未知记为 0 或已验证。Windows 仅完成契约/单测，未做真机 staging 与打包。

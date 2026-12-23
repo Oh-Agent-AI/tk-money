@@ -26,6 +26,7 @@ export const RUNTIME_SHORT_NAME: Record<RuntimeProviderId, string> = {
   cli_dsh: 'DSH',
   cli_mcode: 'MiniMax Code',
   cli_zcode: 'ZCode',
+  cli_kimi: 'Kimi Code',
   cli_mmx: 'MiniMax',
   local_builtin: '内置规则'
 }
@@ -55,6 +56,7 @@ export const SEED_MODEL_SUGGESTIONS: Record<RuntimeProviderId, readonly string[]
   cli_dsh: seedIds('cli_dsh'),
   cli_mcode: seedIds('cli_mcode'),
   cli_zcode: seedIds('cli_zcode'),
+  cli_kimi: seedIds('cli_kimi'),
   cli_agy: seedIds('cli_agy'),
   cli_mmx: seedIds('cli_mmx'),
   local_builtin: seedIds('local_builtin')

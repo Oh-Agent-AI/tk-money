@@ -79,7 +79,7 @@ const REMOTE_TURN_SETTLE_WAIT_MS = 10_000
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
-export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy'
+export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
 
 /** 宿主适配器契约版本（不是 Agent CLI 的 semver），供能力护照指纹/验证记录对齐。 */
 export const DSH_ACP_SESSION_ADAPTER_VERSION = 'dsh-acp-session/v1'
@@ -172,6 +172,13 @@ export const ACP_LAUNCH_PROFILES: Record<DshAcpRuntimeId, AcpLaunchProfile> = {
       'Antigravity CLI (agy) is not installed or could not be resolved; looked on PATH and %LOCALAPPDATA%\\agy\\bin',
     // 90 秒按冷启动体量给的、未实测：agy.exe 接近 300 MB，与 mcode 同一档；
     // 2026-12-13 真机握手 1.3–2.5 秒只是单次记录，未在冷启动/满载下复测
+    startTimeoutMs: 90_000
+  },
+  cli_kimi: {
+    resolveId: 'cli_kimi',
+    extraArgs: ['acp'],
+    label: 'Kimi Code',
+    missingMessage: 'Kimi Code CLI (kimi) is not installed or could not be resolved',
     startTimeoutMs: 90_000
   }
 }
@@ -312,6 +319,7 @@ export type DshAcpPromptResult = AgentPromptResult
 export interface DshAcpRunOptions {
   prompt: string
   workDir: string
+  runtimeId?: DshAcpRuntimeId
   modelOverride?: string | null
   effort?: string | null
   timeoutMs?: number
@@ -860,67 +868,68 @@ export class DshAcpSession {
       `[${new Date().toISOString()}] [start] runtime=${this.runtimeId}${provenance}${pinnedVersion} transport=acp exec=${resolved.executable} model=${this.opts.modelOverride ?? 'default'} effort=${this.opts.effort ?? 'default'} coldStart=${startupPolicy.coldStart} timeoutMs=${startupPolicy.timeoutMs} credentialKeys=${credentialKeys} dataDir=${this.opts.dataDir ?? 'env'}\n`
     )
 
-    this.child = spawn(resolved.executable, [...resolved.prefixArgs, ...profile.extraArgs], {
-      cwd: this.opts.workDir,
-      shell: false,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      // 内置 DSH 只带白名单宿主环境 + 受控 DSH_HOME/DSH_AGENTS_HOME；外部 DSH 仍继承旧环境。
-      // 用户在主进程安全配置里保存的 DSH 凭据（白名单）在两种来源上同等显式覆盖。
-      env: spawnEnv
-    })
-    this.log(
-      `[${new Date().toISOString()}] [start-phase] spawned pid=${this.child.pid ?? 'unknown'} elapsedMs=${Date.now() - startedAt}\n`
-    )
-
-    this.child.on('error', (err) => {
-      this.log(`\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
-      this.fail(err)
-    })
-
-    // 子进程退出中途若仍有旁路写入（如关闭时刚发出起名请求），吞掉管道 EPIPE 避免未捕获异常
-    this.child.stdin?.on('error', () => {
-      // close 事件会接管状态收尾
-    })
-
-    this.child.stderr?.on('data', (chunk: Buffer | string) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
-      this.stderrTail = (this.stderrTail + text).slice(-4000)
-      this.log(text)
-    })
-
-    this.rl = createInterface({ input: this.child.stdout })
-    this.rl.on('line', (line) => this.handleLine(line))
-
-    this.child.on('close', (code, signal) => {
-      if (this.closed) return
-      const detail = this.stderrTail.trim().split(/\r?\n/).slice(-3).join(' / ')
-      this.fail(
-        new Error(
-          `${profile.label} ACP closed early (code=${code ?? 'null'} signal=${signal ?? 'null'})${detail ? `: ${detail}` : ''}`
-        )
-      )
-    })
-
-    const timeoutMs = startupPolicy.timeoutMs
-    const timer = setTimeout(() => {
-      const elapsedMs = Date.now() - startedAt
-      const lastStderr = this.stderrTail
-        .trim()
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .slice(-1)[0]
-        ?.slice(0, 300)
-      this.fail(
-        new Error(
-          `${profile.label} ACP start timed out after ${timeoutMs}ms (elapsed=${elapsedMs}ms coldStart=${startupPolicy.coldStart} source=${resolved.dshSource ?? 'unknown'})${lastStderr ? `: ${lastStderr}` : ''}`
-        )
-      )
-      this.killChild()
-    }, timeoutMs)
-    timer.unref()
-
+    let timer: NodeJS.Timeout | null = null
     try {
+      this.child = spawn(resolved.executable, [...resolved.prefixArgs, ...profile.extraArgs], {
+        cwd: this.opts.workDir,
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // 内置 DSH 只带白名单宿主环境 + 受控 DSH_HOME/DSH_AGENTS_HOME；外部 DSH 仍继承旧环境。
+        // 用户在主进程安全配置里保存的 DSH 凭据（白名单）在两种来源上同等显式覆盖。
+        env: spawnEnv
+      })
+      this.log(
+        `[${new Date().toISOString()}] [start-phase] spawned pid=${this.child.pid ?? 'unknown'} elapsedMs=${Date.now() - startedAt}\n`
+      )
+
+      this.child.on('error', (err) => {
+        this.log(`\n[${new Date().toISOString()}] [spawn-error] ${err.message}\n`)
+        this.fail(err)
+      })
+
+      // 子进程退出中途若仍有旁路写入（如关闭时刚发出起名请求），吞掉管道 EPIPE 避免未捕获异常
+      this.child.stdin?.on('error', () => {
+        // close 事件会接管状态收尾
+      })
+
+      this.child.stderr?.on('data', (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+        this.stderrTail = (this.stderrTail + text).slice(-4000)
+        this.log(text)
+      })
+
+      this.rl = createInterface({ input: this.child.stdout })
+      this.rl.on('line', (line) => this.handleLine(line))
+
+      this.child.on('close', (code, signal) => {
+        if (this.closed) return
+        const detail = this.stderrTail.trim().split(/\r?\n/).slice(-3).join(' / ')
+        this.fail(
+          new Error(
+            `${profile.label} ACP closed early (code=${code ?? 'null'} signal=${signal ?? 'null'})${detail ? `: ${detail}` : ''}`
+          )
+        )
+      })
+
+      const timeoutMs = startupPolicy.timeoutMs
+      timer = setTimeout(() => {
+        const elapsedMs = Date.now() - startedAt
+        const lastStderr = this.stderrTail
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .slice(-1)[0]
+          ?.slice(0, 300)
+        this.fail(
+          new Error(
+            `${profile.label} ACP start timed out after ${timeoutMs}ms (elapsed=${elapsedMs}ms coldStart=${startupPolicy.coldStart} source=${resolved.dshSource ?? 'unknown'})${lastStderr ? `: ${lastStderr}` : ''}`
+          )
+        )
+        this.killChild()
+      }, timeoutMs)
+      timer.unref()
+
       await this.request('initialize', {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: {
@@ -1149,8 +1158,106 @@ export class DshAcpSession {
         }
       }
       return { sessionId, modelUsed: this.modelUsedValue }
+    } catch (error) {
+      if (timer) clearTimeout(timer)
+      await this.cleanupAfterFailedStart()
+      throw error
     } finally {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  /**
+   * start() 在 spawn 之后任意失败：常驻管理器尚未登记句柄，必须在这里有界回收自有进程树并关闭本地句柄。
+   * 清理异常只写日志，绝不抛给调用方覆盖原始启动错误。
+   */
+  private async cleanupAfterFailedStart(): Promise<void> {
+    const child = this.child
+    if (!child) {
+      this.close()
+      for (const entry of this.pending.values()) {
+        entry.reject(new Error('DSH ACP session closed after failed start'))
+      }
+      this.pending.clear()
+      return
+    }
+    try {
+      await this.prepareStopTreeSnapshot({ timeoutMs: 1_000 })
+    } catch (error) {
+      this.log(
+        `[${new Date().toISOString()}] [start-cleanup] snapshot failed: ${error instanceof Error ? error.message : String(error)}\n`
+      )
+    }
+    try {
+      this.close()
+    } catch (error) {
+      this.log(
+        `[${new Date().toISOString()}] [start-cleanup] close failed: ${error instanceof Error ? error.message : String(error)}\n`
+      )
+    }
+    try {
+      // fail() 已提前置 closed=true 时 close() 会直接返回，这里补齐管道与进程树收尾
+      this.closed = true
+      try {
+        child.stdin?.end()
+      } catch {
+        // ignore
+      }
+      try {
+        this.rl?.close()
+      } catch {
+        // ignore
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        for (const pid of this.stopTreeSnapshot?.pids ?? []) {
+          if (pid > 0) {
+            try {
+              process.kill(pid, 'SIGTERM')
+            } catch {
+              // 进程可能已退出
+            }
+          }
+        }
+        if (child.pid) {
+          try {
+            killProcessTree(child.pid)
+          } catch (error) {
+            this.log(
+              `[${new Date().toISOString()}] [start-cleanup] killProcessTree failed: ${error instanceof Error ? error.message : String(error)}\n`
+            )
+          }
+        }
+      }
+      for (const entry of this.pending.values()) {
+        entry.reject(new Error('DSH ACP session closed after failed start'))
+      }
+      this.pending.clear()
+      this.releaseRemoteTurnWaiters()
+      if (await this.waitForExitConfirmed(3_000)) return
+      for (const pid of this.stopTreeSnapshot?.pids ?? [child.pid ?? 0]) {
+        if (pid > 0) {
+          try {
+            process.kill(pid, 'SIGKILL')
+          } catch {
+            // 进程可能已退出
+          }
+        }
+      }
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+      const exited = await this.waitForExitConfirmed(2_000)
+      if (!exited) {
+        this.log(
+          `[${new Date().toISOString()}] [start-cleanup] process tree exit still unconfirmed after SIGKILL\n`
+        )
+      }
+    } catch (error) {
+      this.log(
+        `[${new Date().toISOString()}] [start-cleanup] cleanup failed: ${error instanceof Error ? error.message : String(error)}\n`
+      )
     }
   }
 
@@ -1440,7 +1547,8 @@ export class DshAcpSession {
 
   /**
    * 显式关闭原生会话：发送 ACP session/close 并等待对端确认，随后才回收本地进程。
-   * 不允许用 kill/EOF 冒充原生 session/close；协议未确认时如实返回 timeout/failed/unknown。
+   * 只有协议确认与本地进程树实际退出同时满足才返回 confirmed/released；
+   * 协议未确认或进程未退出时如实返回 timeout/failed/unknown 且 confirmed=false。
    */
   async closeSession(options: { timeoutMs?: number } = {}): Promise<AgentStopResult> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
@@ -1449,15 +1557,25 @@ export class DshAcpSession {
       if (!this.closed) this.close()
       const processExited = await this.waitForExitConfirmed(2_000)
       if (this.nativeCloseConfirmed) {
-        const result: AgentStopResult = {
-          outcome: 'stopped',
-          scope: 'session',
-          confirmed: true,
-          mechanism: 'session_close',
-          descendants: 'released',
-          processExited,
-          ...(processExited ? {} : { detail: 'session/close previously confirmed; local process exit still unconfirmed' })
-        }
+        const result: AgentStopResult = processExited
+          ? {
+              outcome: 'stopped',
+              scope: 'session',
+              confirmed: true,
+              mechanism: 'session_close',
+              descendants: 'released',
+              processExited: true
+            }
+          : {
+              outcome: 'timeout',
+              scope: 'session',
+              confirmed: false,
+              mechanism: 'session_close',
+              descendants: 'unknown',
+              processExited: false,
+              detail:
+                'session/close previously confirmed by peer, but local OS process exit is still unconfirmed'
+            }
         this.lastStopDiagnostic = result
         return result
       }
@@ -1522,15 +1640,25 @@ export class DshAcpSession {
     const processExited = await this.waitForExitConfirmed(2_000)
     if (nativeConfirmed) {
       this.nativeCloseConfirmed = true
-      const result: AgentStopResult = {
-        outcome: 'stopped',
-        scope: 'session',
-        confirmed: true,
-        mechanism: 'session_close',
-        descendants: 'released',
-        processExited,
-        ...(processExited ? {} : { detail: 'session/close confirmed; local process exit not confirmed' })
-      }
+      const result: AgentStopResult = processExited
+        ? {
+            outcome: 'stopped',
+            scope: 'session',
+            confirmed: true,
+            mechanism: 'session_close',
+            descendants: 'released',
+            processExited: true
+          }
+        : {
+            outcome: 'timeout',
+            scope: 'session',
+            confirmed: false,
+            mechanism: 'session_close',
+            descendants: 'unknown',
+            processExited: false,
+            detail:
+              'session/close confirmed by peer, but local OS process tree exit is not confirmed'
+          }
       this.lastStopDiagnostic = result
       return result
     }
@@ -1667,6 +1795,7 @@ export async function runDshAcp(opts: DshAcpRunOptions): Promise<DshAcpRunResult
 
   const session = new DshAcpSession({
     workDir: opts.workDir,
+    runtimeId: opts.runtimeId,
     modelOverride: opts.modelOverride,
     effort: opts.effort,
     logPath: opts.logPath,

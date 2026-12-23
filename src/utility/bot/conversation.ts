@@ -56,6 +56,7 @@ const RUNTIME_DISPLAY_NAMES: Record<RuntimeProviderId, string> = {
   cli_dsh: 'DSH',
   cli_mcode: 'MiniMax Code',
   cli_zcode: 'ZCode',
+  cli_kimi: 'Kimi Code',
   cli_mmx: 'MiniMax',
   local_builtin: '内置规则'
 }
@@ -338,8 +339,8 @@ export interface InterpretConversationOptions {
 }
 
 /**
- * 仅识别能确定「子进程根本没有启动」的失败（未安装 / spawn ENOENT），
- * 超时、非零退出、输出不合规等一律不在此列，避免伪造未派发安全。
+ * 仅识别能确定「未触达模型」的失败（未安装 / spawn ENOENT / 明确的模型调用前拒绝），
+ * 其他超时、非零退出、输出不合规等一律不在此列，避免伪造未派发安全。
  */
 export function isCliProcessNotStartedError(error: unknown): boolean {
   if (cliFailureWasNotCharged(error)) return true

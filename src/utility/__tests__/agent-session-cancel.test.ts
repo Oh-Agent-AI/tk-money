@@ -1290,6 +1290,19 @@ describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semant
           { key: 'cancel.descendants', state: 'unsupported' }
         ]
       })
+    }, {
+      createCliSession: (driverOptions) =>
+        new FakeDriver(driverOptions as unknown as SessionDriverOptions, {
+          supportsTurnCancel: false,
+          capabilityPassport: createAgentDriverCapabilitySnapshot({
+            runtimeId: 'cli_zcode',
+            adapterVersion: 'test-v1',
+            claims: [
+              { key: 'cancel.turn', state: 'unsupported' },
+              { key: 'cancel.descendants', state: 'unsupported' }
+            ]
+          })
+        }, 0)
     })
     const zcodeSession = await zcodeLike.service.open({
       projectId: zcodeLike.projectId,

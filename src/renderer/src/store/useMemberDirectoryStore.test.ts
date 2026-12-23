@@ -112,6 +112,7 @@ describe('统一成员目录单缓存', () => {
         groupMember('m-agent', 'blocked', 'inactive')
       ]
     }))
+    useTeamStore.setState({ projectId: 'p1', members: [] })
     ;(globalThis as { window?: unknown }).window = {
       ade: {
         member: { list: listMock },
@@ -123,6 +124,7 @@ describe('统一成员目录单缓存', () => {
     expect(result).toHaveLength(2)
     expect(result[0]).toMatchObject({ memberId: 'm-mgr', presence: 'busy' })
     expect(result[1]).toMatchObject({ memberId: 'm-agent', presence: 'offline', status: 'inactive' })
+    expect(useTeamStore.getState().members.map((member) => member.id)).toEqual(['m-mgr', 'm-agent'])
     expect('instructions' in result[0]).toBe(false)
     expect('instructions' in summaryFromDetail(detail())).toBe(false)
     expect(useMemberDirectoryStore.getState().groupMetaByProject.p1).toEqual({

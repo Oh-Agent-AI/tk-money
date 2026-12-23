@@ -20,7 +20,7 @@ import {
 /**
  * 常驻会话的驱动分派：某个运行时归哪种驱动，只在这里决定。
  * CLEANUP-02：常驻 Runtime 列表来自共享描述表（src/shared/runtime-descriptors.ts），
- * 不再各自手写；不在常驻列表里的会话型运行时（zcode）走每条消息一个进程的 resume 适配器。
+ * 不再各自手写；zcode 使用独立的 ZCode Protocol app-server 会话适配器。
  */
 export { isSessionDriverRuntime, SESSION_DRIVER_RUNTIMES, type SessionDriverRuntime }
 

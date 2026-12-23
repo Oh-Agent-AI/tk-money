@@ -19,11 +19,13 @@ import type { AcpMcpHttpServer } from '../runtime/dsh-acp-client'
 import { pathWithinWorkspaceRoot } from '../../shared/execution-authorization'
 import type { WorkspaceTaskAuthorization } from '../../shared/workspace-task-authorization'
 import {
+  BROWSER_INTERACTION_CAPABILITIES,
   RESEARCH_BROWSER_CAPABILITIES,
   browserGrantTaskExecutionAllowed,
   normalizeResearchOrigins
 } from '../../shared/browser-harness'
 import type { AdeStore } from '../db/store'
+import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { listWorkOrderOverviews, getWorkOrderDetailView } from '../db/work-order-views'
 import { submitWorkOrderEvidenceAction } from '../db/work-order-evidence'
 import { getWorkerScopeStopBlockReason, listWorkerArtifactShares } from '../db/worker-collaboration'
@@ -70,6 +72,8 @@ const TOKEN_MAX_LIFETIME_MS = 7 * 24 * 60 * 60_000
  * 原因写给模型。只对管家对话的会话（surface === 'bot'）生效，任务运行的会话不设限。
  */
 export const BOT_TURN_TOOL_CALL_LIMIT = 8
+/** 管家浏览器交互需要 open/navigate/snapshot/click 多步，允许更高但仍有限的单回合预算。 */
+export const BOT_TURN_BROWSER_TOOL_CALL_LIMIT = 24
 /** 同一个工具连续被拒多少次后，这一回合再调它直接拒绝（中间有一次成功就重新数） */
 export const BOT_TURN_TOOL_CONSECUTIVE_REJECT_LIMIT = 2
 const BOT_TURN_CALL_LIMIT_REASON = '本回合的工具调用次数已用完，请直接用文字回复 CEO。'
@@ -90,6 +94,12 @@ const BROWSER_RESEARCH_OPERATIONS = new Set([
   'attach',
   'release',
   'close'
+])
+const BROWSER_BOT_USE_OPERATIONS = new Set([
+  ...BROWSER_RESEARCH_OPERATIONS,
+  'click',
+  'fill',
+  'wait'
 ])
 const ASSET_KINDS = new Set([
   'raw_footage',
@@ -581,7 +591,9 @@ export class AdeMcpHost {
 
   /** 每回合上限与同一工具连续被拒的上限（spec 管家动作化 §5.3）；没超返回 null */
   private botTurnToolLimitReason(ledger: BotTurnToolLedger, toolName: string): string | null {
-    if (ledger.calls >= BOT_TURN_TOOL_CALL_LIMIT) {
+    const callLimit =
+      toolName === 'ade_browser_use' ? BOT_TURN_BROWSER_TOOL_CALL_LIMIT : BOT_TURN_TOOL_CALL_LIMIT
+    if (ledger.calls >= callLimit) {
       return BOT_TURN_CALL_LIMIT_REASON
     }
     if ((ledger.consecutiveRejects.get(toolName) ?? 0) >= BOT_TURN_TOOL_CONSECUTIVE_REJECT_LIMIT) {
@@ -708,6 +720,8 @@ export class AdeMcpHost {
           return await this.writeWorkspace(sessionId, state, args, requestId)
         case 'ade_browser_research':
           return await this.browserResearch(sessionId, state, args, requestId)
+        case 'ade_browser_use':
+          return await this.browserUse(sessionId, state, args, requestId)
       }
     } catch (error) {
       return this.deniedResult({
@@ -1161,6 +1175,242 @@ export class AdeMcpHost {
       })
     }
     return textResult({ operation, grantId: grantId.grantId, ...(envelope.result as Record<string, unknown>) })
+  }
+
+  /**
+   * 管家浏览器交互（ZCode Browser Use 风格）：
+   * - 只对 surface=bot 的管家对话开放；
+   * - 允许来源只能来自 CEO 在项目设置里批准的项目级浏览器来源授权；
+   * - 模型只传宿主快照签发的一次性 ref 与 expectedRevision，不传 selector/CDP/JS；
+   * - Grant 在本回合内复用，回合结束由 AgentSessionService 统一撤销。
+   */
+  private async browserUse(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    args: Record<string, unknown>,
+    requestId: string | number | null
+  ): Promise<McpToolResult> {
+    const operation = optionalText(args.operation)
+    if (!operation || !BROWSER_BOT_USE_OPERATIONS.has(operation)) {
+      return this.deniedResult({
+        error: 'browser_operation_denied',
+        code: 'operation_not_allowed',
+        reason:
+          '仅支持受控浏览器操作：open/list_tabs/navigate/snapshot/screenshot/attach/release/close/click/fill/wait',
+        requestId
+      })
+    }
+    if (state.session.surface !== 'bot') {
+      return this.deniedResult({
+        error: 'authorization_denied',
+        code: 'revoked',
+        reason: 'ade_browser_use 只在管家对话的会话里可用',
+        requestId
+      })
+    }
+    if (!state.activeTurn || state.activeTurn.aborted) {
+      return this.deniedResult({
+        error: 'authorization_denied',
+        code: 'revoked',
+        reason: '浏览器交互只允许在活动的管家回合内调用',
+        requestId
+      })
+    }
+    const authorizedOrigins = listActiveBrowserSourceAuthorizations(
+      this.store,
+      state.session.projectId,
+      new Date(this.now())
+    )
+      .filter((authorization) => authorization.taskId === null)
+      .flatMap((authorization) => authorization.origins)
+    const normalized = normalizeResearchOrigins(authorizedOrigins)
+    if (normalized.rejected.length > 0 || normalized.origins.length === 0) {
+      this.revokeBrowserGrants(sessionId)
+      return this.deniedResult({
+        error: 'browser_grant_denied',
+        code: 'origins_not_authorized',
+        reason: '项目没有有效的项目级浏览器来源授权；请先在 项目设置 → 浏览器来源授权 中由 CEO 批准来源',
+        requestId
+      })
+    }
+    if (operation === 'navigate') {
+      const rawUrl = optionalText(args.url)
+      if (!rawUrl) {
+        return this.deniedResult({ error: 'invalid_input', code: 'url_required', reason: 'navigate 需要 url', requestId })
+      }
+      let origin: string
+      try {
+        origin = new URL(rawUrl).origin
+      } catch {
+        return this.deniedResult({ error: 'invalid_input', code: 'url_invalid', reason: 'navigate 的 URL 不合法', requestId })
+      }
+      if (!normalized.origins.includes(origin)) {
+        return this.deniedResult({
+          error: 'browser_grant_denied',
+          code: 'origin_not_authorized',
+          reason: '目标来源不在项目级浏览器来源授权内：' + origin,
+          requestId
+        })
+      }
+    }
+
+    const grantId = await this.ensureBotBrowserGrant(sessionId, state, normalized.origins)
+    if (!grantId.ok) return this.deniedResult(grantId.payload)
+
+    const leaseId = optionalText(args.leaseId)
+    let toolName: string
+    let toolArgs: Record<string, unknown>
+    switch (operation) {
+      case 'open':
+        toolName = 'browser_open'
+        toolArgs = { grantId: grantId.grantId }
+        break
+      case 'list_tabs':
+        toolName = 'browser_list_tabs'
+        toolArgs = { grantId: grantId.grantId }
+        break
+      case 'attach': {
+        const tabId = optionalText(args.tabId)
+        if (!tabId) {
+          return this.deniedResult({ error: 'invalid_input', code: 'tab_id_required', reason: 'attach 需要 tabId', requestId })
+        }
+        toolName = 'browser_attach'
+        toolArgs = { grantId: grantId.grantId, tabId }
+        break
+      }
+      case 'navigate':
+      case 'snapshot':
+      case 'screenshot':
+      case 'release':
+      case 'close': {
+        if (!leaseId) {
+          return this.deniedResult({ error: 'invalid_input', code: 'lease_id_required', reason: operation + ' 需要 leaseId', requestId })
+        }
+        toolName = 'browser_' + operation
+        toolArgs = {
+          leaseId,
+          ...(operation === 'navigate' ? { url: optionalText(args.url) } : {}),
+          ...(operation === 'snapshot' && typeof args.offset === 'number' ? { offset: args.offset } : {}),
+          ...(operation === 'snapshot' && typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
+          ...((operation === 'snapshot' || operation === 'screenshot') && optionalText(args.expectedRevision)
+            ? { expectedRevision: optionalText(args.expectedRevision) }
+            : {}),
+          ...((operation === 'release' || operation === 'close') && optionalText(args.reason)
+            ? { reason: optionalText(args.reason) }
+            : {})
+        }
+        break
+      }
+      case 'click': {
+        const ref = optionalText(args.ref)
+        const expectedRevision = optionalText(args.expectedRevision)
+        if (!leaseId || !ref || !expectedRevision) {
+          return this.deniedResult({
+            error: 'invalid_input',
+            code: 'click_input_required',
+            reason: 'click 需要 leaseId、ref 和 expectedRevision',
+            requestId
+          })
+        }
+        toolName = 'browser_click'
+        toolArgs = { leaseId, ref, expectedRevision }
+        break
+      }
+      case 'fill': {
+        const ref = optionalText(args.ref)
+        const expectedRevision = optionalText(args.expectedRevision)
+        if (!leaseId || !ref || !expectedRevision || typeof args.value !== 'string') {
+          return this.deniedResult({
+            error: 'invalid_input',
+            code: 'fill_input_required',
+            reason: 'fill 需要 leaseId、ref、value 和 expectedRevision',
+            requestId
+          })
+        }
+        toolName = 'browser_fill'
+        toolArgs = { leaseId, ref, value: args.value, expectedRevision }
+        break
+      }
+      case 'wait': {
+        const ref = optionalText(args.ref)
+        const condition = optionalText(args.condition)
+        if (!leaseId || !ref || (condition !== 'visible' && condition !== 'hidden')) {
+          return this.deniedResult({
+            error: 'invalid_input',
+            code: 'wait_input_required',
+            reason: 'wait 需要 leaseId、ref 和 condition（visible/hidden）',
+            requestId
+          })
+        }
+        toolName = 'browser_wait'
+        toolArgs = {
+          leaseId,
+          ref,
+          condition,
+          ...(typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+            ? { timeoutMs: args.timeoutMs }
+            : {}),
+          ...(optionalText(args.expectedRevision) ? { expectedRevision: optionalText(args.expectedRevision) } : {})
+        }
+        break
+      }
+      default:
+        return this.deniedResult({ error: 'browser_operation_denied', code: 'operation_not_allowed', reason: '不支持的浏览器操作', requestId })
+    }
+
+    const envelope = await callBrowserTool(toolName as Parameters<typeof callBrowserTool>[0], toolArgs)
+    if (!envelope.ok) {
+      if (envelope.code === 'BROWSER_GRANT_REVOKED') this.dropBrowserGrant(sessionId, grantId.grantId)
+      return this.deniedResult({
+        error: 'browser_tool_denied',
+        code: envelope.code,
+        reason: envelope.message,
+        ...(envelope.remediation ? { remediation: envelope.remediation } : {}),
+        operation,
+        requestId
+      })
+    }
+    return textResult({ operation, grantId: grantId.grantId, ...(envelope.result as Record<string, unknown>) })
+  }
+
+  private async ensureBotBrowserGrant(
+    sessionId: string,
+    state: AdeMcpSessionRuntimeState,
+    allowedOrigins: readonly string[]
+  ): Promise<{ ok: true; grantId: string } | { ok: false; payload: Record<string, unknown> }> {
+    const existing = this.browserGrantsBySession.get(sessionId)
+    if (existing && existing.size > 0) {
+      const last = [...existing][existing.size - 1]
+      if (last) return { ok: true, grantId: last }
+    }
+    try {
+      const turnId = state.activeTurn?.turnId ?? state.session.id
+      const grant = await createBrowserResearchGrant({
+        projectId: state.session.projectId,
+        taskId: `bot-session:${state.session.id}`,
+        runId: `bot-turn:${turnId}`,
+        allowedOrigins: [...allowedOrigins],
+        allowedCapabilities: [
+          ...RESEARCH_BROWSER_CAPABILITIES,
+          ...BROWSER_INTERACTION_CAPABILITIES
+        ],
+        interactionMode: 'project_approved',
+        ttlMs: BROWSER_GRANT_TTL_MS
+      })
+      const set = this.browserGrantsBySession.get(sessionId) ?? new Set<string>()
+      set.add(grant.id)
+      this.browserGrantsBySession.set(sessionId, set)
+      return { ok: true, grantId: grant.id }
+    } catch (error) {
+      return {
+        ok: false,
+        payload: {
+          error: 'browser_grant_denied',
+          code: 'browser_grant_failed',
+          reason: error instanceof Error ? error.message : String(error)
+        }
+      }
+    }
   }
 
   private async ensureBrowserGrant(

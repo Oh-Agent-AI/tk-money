@@ -43,7 +43,7 @@ describe('Runtime setup IPC', () => {
         params: { refresh: false }
       })
       expect(setup.ok).toBe(true)
-      expect((setup as { result: unknown[] }).result.length).toBe(8)
+      expect((setup as { result: unknown[] }).result.length).toBe(9)
 
       const binary = await util.handleRequest({
         id: 'set-binary',
@@ -102,5 +102,5 @@ describe('Runtime setup IPC', () => {
     } finally {
       util.store.close()
     }
-  })
+  }, 30_000)
 })

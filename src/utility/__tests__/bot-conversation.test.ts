@@ -1087,7 +1087,7 @@ describe('working style enters the CLI planner prompt after the hard constraints
       const sessions = {
         sessionAdapterFingerprint: (runtimeId: string) =>
           runtimeId === 'cli_zcode'
-            ? { runtime: 'cli_zcode', adapterVersion: 'cli-resume-session/v1', os: 'darwin', configDigest: 'digest-zcode' }
+            ? { runtime: 'cli_zcode', adapterVersion: 'zcode-app-server-session/v1', os: 'darwin', configDigest: 'digest-zcode' }
             : null,
         verifyAdapter: async (runtimeId: string) => {
           verified.push(runtimeId)

@@ -25,6 +25,7 @@ export type AdeMcpToolName =
   | 'ade_workspace_read'
   | 'ade_workspace_write'
   | 'ade_browser_research'
+  | 'ade_browser_use'
   | AdeBotToolName
   | AdeBotWorkflowToolName
   | TeamMcpToolName
@@ -148,6 +149,34 @@ export const ADE_MCP_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
         offset: { type: 'number' },
         maxChars: { type: 'number' },
         expectedRevision: { type: 'string' },
+        reason: { type: 'string' }
+      },
+      required: ['operation'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_browser_use',
+    action: ADE_MCP_ACTIONS.botBrowserUse,
+    description:
+      'Controlled interactive browser use for the project manager, modeled on ZCode Browser Use. Supports open, list_tabs, navigate, snapshot, screenshot, attach, release, close, click, fill, wait. The model only sees host-issued opaque snapshot refs and must pass the snapshot revision; it never passes selectors, CDP, or JavaScript. Allowed origins come only from active project-level browser source authorizations approved by the CEO.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        operation: {
+          type: 'string',
+          enum: ['open', 'list_tabs', 'navigate', 'snapshot', 'screenshot', 'attach', 'release', 'close', 'click', 'fill', 'wait']
+        },
+        leaseId: { type: 'string', description: 'Browser Lease id returned by open or attach.' },
+        tabId: { type: 'string', description: 'Tab id to attach after list_tabs.' },
+        url: { type: 'string', description: 'URL to navigate (origin checked against CEO-approved project sources).' },
+        ref: { type: 'string', description: 'Opaque snapshot ref such as bref_... from the latest browser_snapshot.' },
+        value: { type: 'string', description: 'Value for fill; bounded by the host.' },
+        expectedRevision: { type: 'string', description: 'pageRevision from the latest snapshot.' },
+        condition: { type: 'string', enum: ['visible', 'hidden'] },
+        timeoutMs: { type: 'number' },
+        offset: { type: 'number' },
+        maxChars: { type: 'number' },
         reason: { type: 'string' }
       },
       required: ['operation'],

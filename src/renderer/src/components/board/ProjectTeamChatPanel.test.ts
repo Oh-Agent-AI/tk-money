@@ -13,6 +13,7 @@ import {
 } from './ProjectTeamChatPanel'
 import { ProjectBoardView } from './ProjectBoardView'
 import { Transcript } from '../chat/Transcript'
+import { filterProjectGroupMessages } from '@shared/chat/group-filter'
 import { MessageRow } from '../chat/MessageRow'
 
 function member(overrides: Partial<TeamMemberView> = {}): TeamMemberView {
@@ -200,6 +201,36 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html.split('bg-user-bubble').length - 1).toBe(1)
   })
 
+  it('群 transcript 首条为 team_welcome 时“全部”筛选渲染欢迎而非“还没有群消息”空态', () => {
+    const welcome = chatMessage({
+      id: 'twelcome_p1',
+      seq: 0,
+      orderKey: '2026-12-22T00:00:00.000Z|seq:000000000000|twelcome_p1',
+      author: { kind: 'manager', memberId: 'm-mgr', displayName: '经营管家', canInspectProfile: true },
+      blocks: [{ kind: 'status', text: '欢迎来到「北美饰品项目」项目工作群。在这里直接告诉我目标、预算或范围。' }]
+    })
+    const visible = filterProjectGroupMessages([welcome], 'all')
+    expect(visible).toHaveLength(1)
+    const html = renderToStaticMarkup(
+      createElement(Transcript, {
+        projectId: 'p1',
+        messages: visible,
+        emptyState: createElement('p', null, '还没有群消息。可直接在下方输入目标或问题，默认发给管家。')
+      })
+    )
+    expect(html).toContain('欢迎来到「北美饰品项目」')
+    expect(html).not.toContain('还没有群消息')
+
+    const emptyHtml = renderToStaticMarkup(
+      createElement(Transcript, {
+        projectId: 'p1',
+        messages: [],
+        emptyState: createElement('p', null, '还没有群消息')
+      })
+    )
+    expect(emptyHtml).toContain('还没有群消息')
+  })
+
   it('回复原文不可见时不输出原文 ID 或标题，也不把普通回复误标为通知', () => {
     const row = chatMessage({
       id: 'tm-reply',
@@ -306,5 +337,37 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('请求回复')
     expect(html).toContain('data-testid="team-receipt-open-task"')
     expect(html).toContain('打开该任务卡')
+  })
+
+  it('成员已完成回复后不再显示过时的排队静态回执', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      lastReceipt: {
+        messageId: 'tm-done',
+        seq: 13,
+        status: 'queued' as const,
+        deliveryIds: [],
+        memberReceipts: [{
+          memberId: 'm-agent-1',
+          kind: 'agent' as const,
+          displayName: '研究员小李',
+          route: 'team_delivery' as const,
+          status: 'completed' as const,
+          deliveryId: 'del-1',
+          reasonCode: null,
+          reason: null,
+          replyMessageId: 'tmsg-2'
+        }]
+      },
+      lastSentTaskId: null
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('已保存到群消息，目标成员均已回复')
+    expect(html).not.toContain('已排队等待宿主处理')
   })
 })

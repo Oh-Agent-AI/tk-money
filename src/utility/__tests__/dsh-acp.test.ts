@@ -32,6 +32,7 @@ const MODEL_OPTION = {
       group: 'deepseek-official',
       name: 'DeepSeek',
       options: [
+        { value: '["deepseek-official","deepseek-flash"]', name: 'deepseek-flash' },
         { value: '["deepseek-official","deepseek-v4-flash"]', name: 'deepseek-v4-flash' },
         { value: '["deepseek-official","deepseek-v4-pro"]', name: 'deepseek-v4-pro' }
       ]
@@ -155,14 +156,14 @@ process.on('SIGTERM', () => process.exit(0))
     const { session, capture } = await startWith({})
     try {
       const started = await session.start()
-      // 账号路由被下发，并记为实际使用的模型
-      expect(started.modelUsed).toBe('deepseek-account/deepseek-flash')
+      // API Key 路由被下发，并记为实际使用的模型
+      expect(started.modelUsed).toBe('deepseek-official/deepseek-flash')
       expect(modelRequests(capture)).toContainEqual({
         method: 'session/set_config_option',
         params: {
           sessionId: 'sess-fallback',
           configId: 'model',
-          value: '["deepseek-account","deepseek-flash"]'
+          value: '["deepseek-official","deepseek-flash"]'
         }
       })
     } finally {
@@ -172,13 +173,23 @@ process.on('SIGTERM', () => process.exit(0))
   }, 30_000)
 
   it('keeps the CLI default when the session does not list the fallback model', async () => {
-    const { session, capture, logPath } = await startWith({}, MODEL_OPTION)
+    const accountOnlyModelOption = {
+      ...MODEL_OPTION,
+      options: [
+        {
+          group: 'deepseek-account',
+          name: 'DeepSeek Account',
+          options: [{ value: '["deepseek-account","deepseek-flash"]', name: 'deepseek-flash' }]
+        }
+      ]
+    }
+    const { session, capture, logPath } = await startWith({}, accountOnlyModelOption)
     try {
       const started = await session.start()
       expect(started.modelUsed).toBeNull()
       expect(modelRequests(capture)).toEqual([])
       expect(readFileSync(logPath, 'utf-8')).toContain(
-        'does not list the fallback model deepseek-account/deepseek-flash'
+        'does not list the fallback model deepseek-official/deepseek-flash'
       )
     } finally {
       session.close()

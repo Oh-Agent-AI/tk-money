@@ -334,8 +334,9 @@ export function recordManagerModelCallResult(
 }
 
 /**
- * CLI 调用失败时，哪些失败可以确认「没有扣费」：运行时根本没装上、配置就不对——
- * 请求没有发出去。超时、非零退出、输出不合规都算结果不明：请求可能已经到了对方那里。
+ * CLI 调用失败时，哪些失败可以确认「没有扣费」：运行时根本没装上、配置就不对，
+ * 或 CLI 明确在模型调用前拒绝（StructuredCliNotStartedError）——请求没有发出去。
+ * 其他超时、非零退出、输出不合规都算结果不明：请求可能已经到了对方那里。
  */
 export function cliFailureWasNotCharged(error: unknown): boolean {
   return error instanceof StructuredCliNotStartedError
