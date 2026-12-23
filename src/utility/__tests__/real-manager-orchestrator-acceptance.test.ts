@@ -14,6 +14,7 @@ import { getToolSpec } from '../tools/tool-registry'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 
 const target = process.env.ADE_REAL_MANAGER_ACCEPTANCE
+const RUNTIME_BY_TARGET: Record<string, 'cli_agy' | 'cli_kimi'> = { agy: 'cli_agy', kimi: 'cli_kimi' }
 const cleanups: Array<() => void | Promise<void>> = []
 
 afterEach(async () => {
@@ -22,9 +23,12 @@ afterEach(async () => {
   }
 })
 
-describe.skipIf(target !== 'agy')('PC-23 / PC-24 真实 Antigravity Manager 回合', () => {
+describe.skipIf(!RUNTIME_BY_TARGET[target ?? ''])(`PC-23 / PC-24 真实 ${target} Manager 回合`, () => {
   it('Manager 关闭走项目聊天主会话，Manager 开启走管理闸门且不新建 Bot 原生会话', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tk-real-manager-agy-'))
+    const runtimeId = RUNTIME_BY_TARGET[target!]!
+    const runtimeLabel = target === 'kimi' ? 'Kimi Code' : 'Antigravity'
+    const command = target === 'kimi' ? 'kimi' : 'agy'
+    const dir = mkdtempSync(join(tmpdir(), `tk-real-manager-${target}-`))
     cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
     const store = new AdeStore(join(dir, 'ade.sqlite'), dir)
     cleanups.push(() => store.close())
@@ -33,8 +37,8 @@ describe.skipIf(target !== 'agy')('PC-23 / PC-24 真实 Antigravity Manager 回�
       name: '真实 Manager 验收', category: '软件', projectDir
     }).id
     ensureDefaultTeam(store, projectId)
-    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_agy' })
-    allowFreeManagerRuntime(store, projectId, 'cli_agy')
+    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId })
+    allowFreeManagerRuntime(store, projectId, runtimeId)
     updateManagerSettings(store, projectId, { enabled: false })
 
     const sessions = new AgentSessionService(store, { dataDir: join(dir, 'sessions'), mcpEnabled: true })
@@ -48,7 +52,7 @@ describe.skipIf(target !== 'agy')('PC-23 / PC-24 真实 Antigravity Manager 回�
       sessions,
       agentSessions: sessions
     })
-    const version = execFileSync('agy', ['--version'], { encoding: 'utf-8' }).trim()
+    const version = execFileSync(command, ['--version'], { encoding: 'utf-8' }).trim()
     const offToken = `PC23_${Date.now().toString(36).toUpperCase()}`
     const offMessages = await bot.send(
       projectId,
@@ -80,8 +84,8 @@ describe.skipIf(target !== 'agy')('PC-23 / PC-24 真实 Antigravity Manager 回�
     expect(botSessionCountAfterOn).toBe(botSessionCountBeforeOn)
     expect(store.listAuditLogs(projectId, 100).some((log) => log.action.includes('manager'))).toBe(true)
     console.log(JSON.stringify({
-      runtime: `Antigravity ${version}`,
-      authorization: '免费订阅路径（Google AI Pro，0 美元额外额度上限）',
+      runtime: `${runtimeLabel} ${version}`,
+      authorization: target === 'kimi' ? 'Kimi Code 订阅路径（0 美元额外额度上限）' : '免费订阅路径（Google AI Pro，0 美元额外额度上限）',
       pc23: { offTokenFound: true, mainSessionContextKey: 'orchestrator:main_chat' },
       pc24: { onTokenFound: true, botNativeSessionsUnchanged: botSessionCountAfterOn === botSessionCountBeforeOn }
     }))
