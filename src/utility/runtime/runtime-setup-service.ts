@@ -208,7 +208,8 @@ function defaultInstallRunner(input: RuntimeInstallRunInput): Promise<RuntimeIns
       shell: false,
       detached: process.platform !== 'win32',
       windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env }
     })
     const onAbort = () => {
       if (child.pid) killProcessTree(child.pid)
@@ -561,8 +562,40 @@ export class RuntimeSetupService {
     return states.find((state) => state.runtimeId === id)!
   }
 
+  private reconcileUncertainOperations(
+    infos: readonly RuntimeInfo[],
+    targetId?: RuntimeCliId
+  ): void {
+    let changed = false
+    for (const id of targetId ? [targetId] : RUNTIME_CLI_IDS) {
+      const latest = this.latestOperationFor(id)
+      if (!latest || latest.status !== 'uncertain') continue
+      const info = infos.find((item) => item.id === id)
+      const binary = this.binaryState(id, info)
+      if (binary.status === 'installed' || binary.status === 'version_unknown') {
+        latest.status = 'succeeded'
+        latest.error = null
+        latest.finishedAt = latest.finishedAt ?? this.isoNow()
+      } else {
+        latest.status = 'failed'
+        latest.error = '重新检测后仍未发现可执行文件，请重试安装或填写自定义 Binary Path。'
+        latest.finishedAt = latest.finishedAt ?? this.isoNow()
+      }
+      changed = true
+      this.audit('runtime.install_reconciled', id, {
+        operationId: latest.operationId,
+        reconciledStatus: latest.status
+      })
+    }
+    if (changed) this.persistOperations()
+  }
+
   async refresh(input: { runtimeId?: RuntimeProviderId; forceShell?: boolean } = {}): Promise<RuntimeSetupView[]> {
-    const states = await this.listStates({ refresh: true, forceShell: input.forceShell })
+    await refreshRuntimeSearchEnvironment({ force: input.forceShell === true })
+    const infos = await detectInstalledRuntimes({ force: true })
+    const targetId = input.runtimeId ? runtimeForId(input.runtimeId) ?? undefined : undefined
+    this.reconcileUncertainOperations(infos, targetId)
+    const states = RUNTIME_CLI_IDS.map((id) => this.toView(id, infos))
     return input.runtimeId ? states.filter((state) => state.runtimeId === input.runtimeId) : states
   }
 
@@ -588,8 +621,8 @@ export class RuntimeSetupService {
     this.audit(raw ? 'runtime.binary_path_set' : 'runtime.binary_path_cleared', id, {
       binaryPath: raw || null
     })
-    const states = await this.listStates({ refresh: true })
-    return states.find((state) => state.runtimeId === id)!
+    const states = await this.refresh({ runtimeId: id })
+    return states[0]!
   }
 
   prepareInstall(runtimeId: RuntimeProviderId): RuntimeInstallPlan {
@@ -630,7 +663,7 @@ export class RuntimeSetupService {
       createdAt: createdAt.toISOString(),
       expiresAt: expiresAt.toISOString()
     }
-    const plan: RuntimeInstallPlan = { ...base, planHash: planHashFor(base) }
+    const plan = InstallPlanSchema.parse({ ...base, planHash: planHashFor(base) }) as RuntimeInstallPlan
     this.plans.set(plan.planId, plan)
     this.audit('runtime.install_plan_prepared', id, {
       planId: plan.planId,
@@ -910,6 +943,13 @@ export class RuntimeSetupService {
     if (state.auth.status === 'ready') {
       existing.phase = 'succeeded'
       existing.interaction = null
+      existing.error = null
+      existing.finishedAt = this.isoNow()
+    } else if (state.auth.status === 'unknown') {
+      // 该 CLI 不支持只读登录状态探测：按用户确认放行，后续由协议握手或实际运行核验凭据
+      existing.phase = 'succeeded'
+      existing.interaction = null
+      existing.error = null
       existing.finishedAt = this.isoNow()
     } else {
       existing.phase = 'failed'
@@ -1074,6 +1114,9 @@ export class RuntimeSetupService {
   ): Promise<RuntimeOnboardingState> {
     const id = runtimeForId(runtimeId)
     if (!id) throw new Error(`不支持的 Runtime：${runtimeId}`)
+    if (getRuntimeCliDescriptor(id).kind !== 'agent') {
+      throw new Error('媒体 CLI 不能作为项目管家 Runtime，请选择 Agent Runtime。')
+    }
     const project = this.store.getProject(projectId)
     if (!project) throw new Error('项目不存在。')
     const existing = getRuntimeOnboardingState(this.store)

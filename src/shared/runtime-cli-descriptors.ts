@@ -82,12 +82,6 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
     driverKind: 'codex_app_server',
     binaryNames: ['codex'],
     defaultInstallDirs: DEFAULT_INSTALL_DIRS,
-    installer: {
-      strategy: 'official_script',
-      posixUrl: 'https://chatgpt.com/codex/install.sh',
-      documentationUrl: 'https://developers.openai.com/codex/cli/',
-      timeoutMs: 900_000
-    },
     manualInstall: {
       commands: {
         darwin: ['npm i -g @openai/codex'],
@@ -119,8 +113,9 @@ export const RUNTIME_CLI_DESCRIPTORS = Object.freeze({
     },
     manualInstall: {
       commands: {
-        darwin: ['curl -fsSL https://claude.ai/install.sh | bash'],
-        linux: ['curl -fsSL https://claude.ai/install.sh | bash']
+        darwin: ['curl -fsSL https://claude.ai/install.sh | bash', 'npm i -g @anthropic-ai/claude-code'],
+        linux: ['curl -fsSL https://claude.ai/install.sh | bash', 'npm i -g @anthropic-ai/claude-code'],
+        win32: ['npm i -g @anthropic-ai/claude-code']
       },
       documentationUrl: 'https://docs.anthropic.com/en/docs/claude-code/setup'
     },

@@ -206,9 +206,10 @@ export const useRuntimeSetupStore = create<RuntimeSetupStoreState>((set, get) =>
   cancelAuth: async (operationId) => {
     set({ error: null })
     try {
-      const actor = get().selectedRuntimeId
       const state = await window.ade.runtimes.authCancel(operationId)
-      if (actor) set({ authStates: { ...get().authStates, [actor]: state } })
+      if (state?.runtimeId) {
+        set({ authStates: { ...get().authStates, [state.runtimeId]: state } })
+      }
     } catch (error) {
       set({ error: cleanError(error) })
     }

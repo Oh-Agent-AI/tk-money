@@ -519,7 +519,7 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
       "SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND source_kind = 'bot_message' AND body IS NOT NULL"
     ).get(pid) as { n: number }
     expect(Number(noAgentRows.n)).toBe(0)
-    expect(JSON.stringify(groupItems)).toContain('还没有接入 Agent')
+    expect(JSON.stringify(groupItems)).toContain('尚未配置 AI 引擎')
     expect(tableCount(util.store, 'agent_runs', pid)).toBe(0)
 
     // 原 BOT_SEND 私聊入口不变，其私聊输入不自动公开到群

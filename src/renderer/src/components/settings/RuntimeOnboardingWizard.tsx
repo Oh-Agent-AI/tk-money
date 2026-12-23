@@ -65,7 +65,6 @@ export function RuntimeOnboardingWizard() {
     loadOnboarding
   } = useRuntimeSetupStore()
   const projects = useAdeStore((state) => state.projects)
-  const selectedProjectId = useAdeStore((state) => state.selectedProjectId)
   const runtimeBindings = useAdeStore((state) => state.runtimeBindings)
   const [bindManager, setBindManager] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
@@ -77,7 +76,7 @@ export function RuntimeOnboardingWizard() {
     () => projects.find((item) => item.id === projectId) ?? null,
     [projects, projectId]
   )
-  const selectedView = views.find((view) => view.runtimeId === selectedRuntimeId) ?? null
+  const selectedView = views.find((view) => view.runtimeId === selectedRuntimeId && view.kind === 'agent') ?? null
   const existingManagerBinding = runtimeBindings.find(
     (item) => item.agentRole === 'coordinator' && item.scope === 'project'
   )
@@ -87,21 +86,26 @@ export function RuntimeOnboardingWizard() {
 
   useEffect(() => {
     if (!wizardOpen) return
+    setCompleted(false)
+    setBindingSaved(false)
     void load({ refresh: true })
     void loadOnboarding()
-  }, [wizardOpen, load, loadOnboarding])
+  }, [wizardOpen, projectId, load, loadOnboarding])
 
   useEffect(() => {
-    if (!wizardOpen || !selectedProjectId || selectedProjectId === projectId) return
-    void useAdeStore.getState().loadRuntimeBindings(selectedProjectId)
-  }, [wizardOpen, selectedProjectId, projectId])
+    if (!wizardOpen || !projectId) return
+    void useAdeStore.getState().loadRuntimeBindings(projectId)
+  }, [wizardOpen, projectId])
 
   useEffect(() => {
-    if (!selectedRuntimeId) return
+    if (!selectedRuntimeId) {
+      setBindingSaved(false)
+      return
+    }
     const binding = runtimeBindings.find(
       (item) => item.agentRole === 'coordinator' && item.scope === 'project' && item.runtimeId === selectedRuntimeId
     )
-    if (binding) setBindingSaved(true)
+    setBindingSaved(Boolean(binding))
   }, [runtimeBindings, selectedRuntimeId])
 
   if (!wizardOpen) return null
@@ -258,6 +262,7 @@ export function RuntimeOnboardingWizard() {
               />
 
               <RuntimeSetupPanel
+                agentOnly
                 selectedRuntimeId={selectedRuntimeId}
                 onSelectRuntime={(runtimeId: RuntimeProviderId) => {
                   selectRuntime(runtimeId)

@@ -152,4 +152,32 @@ describe('Runtime lifecycle UI', () => {
     expect(html).toContain('runtime-setup-panel')
     expect(html).toContain('未安装')
   })
+
+  it('renders uncertain recovery banner without activeInstall and excludes media CLI in agentOnly onboarding mode', () => {
+    const mediaView = view({
+      runtimeId: 'cli_mmx',
+      label: 'MiniMax CLI (mmx)',
+      kind: 'media',
+      status: 'ready'
+    })
+    const uncertainView = view({
+      runtimeId: 'cli_claude',
+      label: 'Claude Code (claude)',
+      kind: 'agent',
+      status: 'uncertain',
+      activeInstall: null
+    })
+    seedRuntimeState({ views: [mediaView, uncertainView], loading: false })
+
+    const settingsHtml = renderToStaticMarkup(createElement(RuntimeSetupPanel))
+    expect(settingsHtml).toContain('安装结果未明，先重新检测以核对二进制状态')
+    expect(settingsHtml).toContain('媒体依赖（独立工具，不作为项目管家）')
+    expect(settingsHtml).toContain('MiniMax CLI (mmx)')
+
+    const wizardPanelHtml = renderToStaticMarkup(
+      createElement(RuntimeSetupPanel, { agentOnly: true, onSelectRuntime: () => undefined })
+    )
+    expect(wizardPanelHtml).toContain('Claude Code (claude)')
+    expect(wizardPanelHtml).not.toContain('MiniMax CLI (mmx)')
+  })
 })

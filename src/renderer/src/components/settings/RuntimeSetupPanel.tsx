@@ -202,9 +202,9 @@ function RuntimeCard({
         <p className="text-[10px] text-fg-muted leading-relaxed">{view.protocol.detail}</p>
       ) : null}
 
-      {view.status === 'uncertain' && view.activeInstall ? (
+      {view.status === 'uncertain' ? (
         <div className="rounded-lg border border-danger-fg/30 bg-danger-surface px-2.5 py-2 text-[11px] text-danger-fg flex items-center justify-between gap-2">
-          <span>安装结果未明，先重新检测，不自动重复执行安装器。</span>
+          <span>安装结果未明，先重新检测以核对二进制状态，不自动重复执行安装器。</span>
           <button
             type="button"
             className={button}
@@ -399,7 +399,7 @@ function RuntimeCard({
             验证连接
           </button>
         ) : null}
-        {onSelect ? (
+        {onSelect && view.kind === 'agent' ? (
           <button
             type="button"
             className={`${button} ${selected ? 'border-primary text-primary' : ''}`}
@@ -461,11 +461,13 @@ function RuntimeCard({
 
 export function RuntimeSetupPanel({
   onSelectRuntime,
-  selectedRuntimeId
+  selectedRuntimeId,
+  agentOnly = false
 }: {
   onSelectRuntime?: (runtimeId: RuntimeProviderId) => void
   selectedRuntimeId?: RuntimeProviderId | null
-} = {}) {
+  agentOnly?: boolean
+}) {
   const { views, loading, refreshing, error, setError, load, refresh, prepareInstall } = useRuntimeSetupStore()
   const [plans, setPlans] = useState<Record<string, RuntimeInstallPlan>>({})
   const attempted = useRef(false)
@@ -476,10 +478,14 @@ export function RuntimeSetupPanel({
     void load({ refresh: false })
   }, [load])
 
-  const sorted = useMemo(
-    () => [...views].sort((a, b) => a.label.localeCompare(b.label)),
-    [views]
-  )
+  const { agentViews, mediaViews } = useMemo(() => {
+    const sorted = [...views].sort((a, b) => a.label.localeCompare(b.label))
+    return {
+      agentViews: sorted.filter((view) => view.kind === 'agent'),
+      mediaViews: agentOnly ? [] : sorted.filter((view) => view.kind === 'media')
+    }
+  }, [views, agentOnly])
+  const hasAny = agentViews.length > 0 || mediaViews.length > 0
 
   const prepare = (runtimeId: RuntimeProviderId): void => {
     void (async () => {
@@ -521,12 +527,12 @@ export function RuntimeSetupPanel({
         </div>
       ) : null}
 
-      {loading && sorted.length === 0 ? (
+      {loading && !hasAny ? (
         <div className="rounded-xl border border-dashed border-border p-6 flex items-center justify-center gap-2 text-xs text-fg-muted">
           <Loader2 className="w-4 h-4 animate-spin" />
           正在读取 Runtime 状态…
         </div>
-      ) : sorted.length === 0 ? (
+      ) : !hasAny ? (
         <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-fg-muted">
           <AlertCircle className="w-4 h-4 mx-auto mb-1" />
           尚无 Runtime 探测结果。
@@ -535,24 +541,57 @@ export function RuntimeSetupPanel({
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {sorted.map((view) => (
-            <RuntimeCard
-              key={view.runtimeId}
-              view={view}
-              plans={plans}
-              onPrepareInstall={prepare}
-              selected={selectedRuntimeId === view.runtimeId}
-              onSelect={onSelectRuntime}
-              onCancelPlan={(runtimeId) => {
-                setPlans((current) => {
-                  const next = { ...current }
-                  delete next[runtimeId]
-                  return next
-                })
-              }}
-            />
-          ))}
+        <div className="space-y-4">
+          {agentViews.length > 0 ? (
+            <div className="space-y-2">
+              {mediaViews.length > 0 ? (
+                <div className="text-[11px] font-medium text-fg-subtle">Agent Runtime</div>
+              ) : null}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {agentViews.map((view) => (
+                  <RuntimeCard
+                    key={view.runtimeId}
+                    view={view}
+                    plans={plans}
+                    onPrepareInstall={prepare}
+                    selected={selectedRuntimeId === view.runtimeId}
+                    onSelect={onSelectRuntime}
+                    onCancelPlan={(runtimeId) => {
+                      setPlans((current) => {
+                        const next = { ...current }
+                        delete next[runtimeId]
+                        return next
+                      })
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {mediaViews.length > 0 ? (
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-fg-subtle">媒体依赖（独立工具，不作为项目管家）</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {mediaViews.map((view) => (
+                  <RuntimeCard
+                    key={view.runtimeId}
+                    view={view}
+                    plans={plans}
+                    onPrepareInstall={prepare}
+                    selected={selectedRuntimeId === view.runtimeId}
+                    onSelect={onSelectRuntime}
+                    onCancelPlan={(runtimeId) => {
+                      setPlans((current) => {
+                        const next = { ...current }
+                        delete next[runtimeId]
+                        return next
+                      })
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
     </section>

@@ -55,6 +55,38 @@ const ProtocolObservationsSchema = z.object({
   updatedAt: z.string()
 })
 
+const OnboardingOriginSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('global_board') }),
+  z.object({ kind: z.literal('project_team'), projectId: z.string().min(1) }),
+  z.object({ kind: z.literal('project_manager_settings'), projectId: z.string().min(1) }),
+  z.object({
+    kind: z.literal('task_runtime_gate'),
+    projectId: z.string().min(1),
+    taskId: z.string().min(1)
+  })
+])
+
+const OnboardingStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  status: z.enum(['not_started', 'in_progress', 'skipped', 'completed']),
+  projectId: z.string().nullable(),
+  activeRuntimeId: z.union([RuntimeCliIdSchema, z.literal('local_builtin')]).nullable(),
+  step: z.enum([
+    'create_project',
+    'discover',
+    'choose_source',
+    'install',
+    'authenticate',
+    'verify',
+    'bind_manager',
+    'complete'
+  ]),
+  origin: OnboardingOriginSchema,
+  updatedAt: z.string(),
+  skippedAt: z.string().nullable(),
+  completedAt: z.string().nullable()
+})
+
 function readJson(store: AdeStore, key: string): unknown {
   const row = store.db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
@@ -102,7 +134,8 @@ export function setRuntimeCliOverride(
 }
 
 export function getRuntimeOnboardingState(store: AdeStore): RuntimeOnboardingState | null {
-  return (readJson(store, RUNTIME_ONBOARDING_KEY) as RuntimeOnboardingState | null) ?? null
+  const parsed = OnboardingStateSchema.safeParse(readJson(store, RUNTIME_ONBOARDING_KEY))
+  return parsed.success ? parsed.data : null
 }
 
 export function saveRuntimeOnboardingState(

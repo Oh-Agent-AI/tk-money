@@ -376,5 +376,47 @@ describe('Runtime CLI lifecycle', () => {
     if (existsSync(logsPath)) {
       expect(readFileSync(logsPath, 'utf-8').length).toBeLessThanOrEqual(64 * 1024 * 2)
     }
+
+    // 重新检测后，uncertain 状态必须能根据最新二进制探测结果收敛，而不是永久卡死
+    writeFakeCli(join(home, '.local', 'bin'), 'claude', '1.5.0')
+    const [reconciledView] = await restarted.refresh({ runtimeId: 'cli_claude' })
+    expect(reconciledView?.status).toBe('ready')
+    expect(restarted.getInstallState(operation.operationId).status).toBe('succeeded')
+  })
+
+  it('rejects media CLI as project manager during onboarding completion', async () => {
+    const home = tempDir('tk-runtime-home-')
+    configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
+    const store = new AdeStore(':memory:')
+    const project = store.createProject({ name: '媒体拒绝项目', category: '测试' })
+    const service = new RuntimeSetupService({ store, dataDir: home, homeDir: home })
+    service.startOnboarding(project.id, { kind: 'project_team', projectId: project.id })
+    store.setRuntimeBinding({ projectId: project.id, agentRole: 'coordinator', runtimeId: 'cli_mmx' })
+    await expect(service.completeOnboarding(project.id, 'cli_mmx')).rejects.toThrow(/媒体 CLI 不能作为项目管家/)
+  })
+
+  it('allows user-confirmed auth for CLIs without read-only login probe while still failing explicit missing_auth', async () => {
+    const home = tempDir('tk-runtime-home-')
+    writeFakeCli(join(home, '.local', 'bin'), 'claude', '1.0.0')
+    configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
+    const store = new AdeStore(':memory:')
+    const service = new RuntimeSetupService({ store, dataDir: home, homeDir: home })
+    const prepared = service.prepareAuth('cli_claude')
+    expect(prepared.phase).toBe('waiting_user')
+    service.respondAuth({ operationId: prepared.operationId!, response: '' })
+    const verified = await service.verifyAuthResult('cli_claude')
+    expect(verified.phase).toBe('succeeded')
+    expect(verified.error).toBeNull()
+  })
+
+  it('falls back safely when persisted onboarding JSON is malformed', () => {
+    const home = tempDir('tk-runtime-home-')
+    configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
+    const store = new AdeStore(':memory:')
+    store.db
+      .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .run('runtime_onboarding_v1', JSON.stringify({ schemaVersion: 1, status: 'bogus' }), new Date().toISOString())
+    const service = new RuntimeSetupService({ store, dataDir: home, homeDir: home })
+    expect(service.getOnboarding().status).toBe('not_started')
   })
 })
