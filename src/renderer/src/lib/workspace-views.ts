@@ -8,18 +8,21 @@ import type { MainWorkspaceView, ProjectBoardTab } from '@renderer/store/useUiSh
 /** 管家对话这一面的回落名称：项目没有给 Bot 起名字时使用 */
 export const DEFAULT_BOT_NAME = '项目管家'
 
+/** 项目聊天入口的固定名称 */
+export const DEFAULT_PROJECT_CHAT_NAME = '项目聊天'
+
 /** 顶栏面包屑与下拉菜单沿用的表情前缀；左栏用线性图标，两边文字部分完全相同 */
 export const VIEW_EMOJI: Record<MainWorkspaceView, string> = {
   chat: '💬',
   'project-board': '📋',
-  'project-team': '👥',
+  'project-team': '💬',
   'agent-session': '🧪',
   'global-board': '📊',
   'asset-library': '🗂️'
 }
 
-/** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列 */
-export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board', 'agent-session', 'chat']
+/** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列。旧 chat 视图不再作为入口。 */
+export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board', 'agent-session']
 
 /** 项目外的全局工作面 */
 export const GLOBAL_VIEWS: MainWorkspaceView[] = ['global-board', 'asset-library']
@@ -42,13 +45,12 @@ export function getProjectBoardTabLabel(tab: ProjectBoardTab): string {
   return PROJECT_BOARD_TABS.find((item) => item.id === tab)?.label ?? tab
 }
 
-/** 群工作面的回落名称：项目群未自定义名称时使用 */
-export const DEFAULT_GROUP_NAME = '项目群'
+/** 群工作面的回落名称：项目聊天入口固定显示「项目聊天」 */
+export const DEFAULT_GROUP_NAME = DEFAULT_PROJECT_CHAT_NAME
 
 /**
- * 解析项目群在左栏/顶栏的展示名：
- * - 未设置或仍为系统默认「<项目名> · 工作群」时返回「项目群」；
- * - 用户自定义改名后返回改后的群名称。
+ * 解析项目群标题：未设置或仍为系统默认「<项目名> · 工作群」时回落到「项目聊天」。
+ * 用户自定义改名后仍返回改后的群名称，供群信息等非导航处使用。
  */
 export function resolveGroupNavLabel(
   groupTitle?: string | null,
@@ -61,17 +63,16 @@ export function resolveGroupNavLabel(
   return trimmed
 }
 
-/** 管家对话显示管家名称、项目群显示自定义群名（回落「项目群」），其余工作面为固定名称 */
+/** 项目聊天与旧 chat 视图都显示「项目聊天」，其余工作面为固定名称 */
 export function getViewLabel(
   view: MainWorkspaceView,
-  botName?: string | null,
-  groupName?: string | null
+  _botName?: string | null,
+  _groupName?: string | null
 ): string {
   switch (view) {
     case 'chat':
-      return botName?.trim() || DEFAULT_BOT_NAME
     case 'project-team':
-      return groupName?.trim() || DEFAULT_GROUP_NAME
+      return DEFAULT_PROJECT_CHAT_NAME
     case 'project-board':
       return '项目看板'
     case 'agent-session':

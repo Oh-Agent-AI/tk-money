@@ -77,6 +77,12 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
     getManagerEnabled: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET, { projectId }),
     setManagerEnabled: (projectId, enabled) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET, { projectId, enabled }),
+    getOrchestratorConfig: (projectId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_GET, { projectId }),
+    updateOrchestratorConfig: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_UPDATE, input),
+    resetOrchestratorConfig: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_RESET, input),
     listBlockedManagerEvents: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED, { projectId }),
     retryManagerEvent: (projectId, eventId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY, { projectId, eventId }),
     getCostAuthorization: (projectId) =>

@@ -7,6 +7,10 @@ import type {
   RuntimeBinding
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
+import {
+  orchestratorContextKey,
+  type MessageAudience
+} from '../../shared/orchestrator-audience'
 import { extractJsonValue, type StructuredCliResult } from '../runtime/cli-runner'
 import { summarizeBeforeRotate } from './summary'
 import {
@@ -143,6 +147,8 @@ export interface BotTurnInput<T> {
    * 没有 JSON 提取），否则照旧信封回合。只有对话解释回合给；计划预览不给，行为不变。
    */
   action?: BotActionTurnOptions
+  /** 本回合受众；未传时按 team，对应 orchestrator:main_chat */
+  turnAudience?: MessageAudience
 }
 
 /** 一个会话到目前的占用：驱动报了用量就用量，没报就按累计发进去的提示词字符估 */
@@ -224,7 +230,9 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     runtimeId: input.binding.runtimeId,
     modelOverride: input.binding.modelOverride,
     effort: input.binding.effort ?? null,
-    surface: 'bot'
+    endpointId: input.binding.endpointId ?? null,
+    surface: 'bot',
+    contextKey: orchestratorContextKey(input.turnAudience ?? 'team')
   }
 
   let session = await input.sessions.open(openInput)

@@ -915,7 +915,14 @@ describe('D5-E E4 · T18 撤权隔离与历史费用、T40 增量游标与 UI �
     const flash = sendTeamMessage(store, {
       send: { projectId: pid, clientRequestId: 't41-flash', operationKind: 'message', text: '离线窗口内先分享后撤回', taskId: task.id, publishToProject: false }
     })
-    const botMsg = store.createBotMessage({ projectId: pid, role: 'bot', kind: 'progress', text: '高频进度卡 v1' })
+    const botMsg = store.createBotMessage({
+      projectId: pid,
+      role: 'bot',
+      kind: 'progress',
+      text: '高频进度卡 v1',
+      audience: 'team',
+      conversationKey: `group:${pid}`
+    })
     const projection = projectBotMessagesToTeam(store, pid, [botMsg])[0]!
 
     const cursorBefore = listTeamChangesMax(store, pid)

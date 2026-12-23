@@ -1,8 +1,13 @@
-import { Bot, PanelLeftClose, PanelLeftOpen, Plus, Trash2 } from 'lucide-react'
+import { Archive, Bot, PanelLeftClose, PanelLeftOpen, Plus, Trash2 } from 'lucide-react'
 import type { AgentSessionSummary } from '@shared/contracts'
 import { getViewLabel } from '@renderer/lib/workspace-views'
 import { sessionRuntimeLabel } from './runtime-options'
-import { formatSessionTime, sessionStateLabel } from './session-list-helpers'
+import {
+  formatSessionTime,
+  MANAGER_MAIN_SESSION_LABEL,
+  openManagerMainSession,
+  sessionStateLabel
+} from './session-list-helpers'
 
 export interface SessionListSidebarProps {
   sessions: readonly AgentSessionSummary[]
@@ -15,6 +20,7 @@ export interface SessionListSidebarProps {
   onSelect: (summary: AgentSessionSummary) => void
   onConfirmDeleteChange: (id: string | null) => void
   onDelete: (id: string) => void
+  onOpenLegacyArchive?: () => void
 }
 
 export function SessionListSidebar(props: SessionListSidebarProps) {
@@ -38,6 +44,16 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
         </button>
         <button
           type="button"
+          data-testid="manager-main-session"
+          onClick={() => openManagerMainSession()}
+          title={MANAGER_MAIN_SESSION_LABEL}
+          aria-label={MANAGER_MAIN_SESSION_LABEL}
+          className={iconButtonClass}
+        >
+          <Bot className="w-4 h-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
           onClick={props.onNew}
           title="新建会话"
           aria-label="新建会话"
@@ -46,6 +62,18 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
         >
           <Plus className="w-4 h-4" aria-hidden="true" />
         </button>
+        {props.onOpenLegacyArchive && (
+          <button
+            type="button"
+            data-testid="legacy-archive-open"
+            onClick={props.onOpenLegacyArchive}
+            title="旧私聊归档"
+            aria-label="旧私聊归档"
+            className={iconButtonClass}
+          >
+            <Archive className="w-4 h-4" aria-hidden="true" />
+          </button>
+        )}
       </aside>
     )
   }
@@ -73,7 +101,16 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           常驻会话 · DSH/Codex/mcode/zcode
         </div>
       </div>
-      <div className="px-2 pb-2 shrink-0">
+      <div className="px-2 pb-2 shrink-0 space-y-0.5">
+        <button
+          type="button"
+          data-testid="manager-main-session"
+          onClick={() => openManagerMainSession()}
+          className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
+        >
+          <Bot className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>{MANAGER_MAIN_SESSION_LABEL}</span>
+        </button>
         <button
           type="button"
           onClick={props.onNew}
@@ -87,6 +124,17 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           <span>新建会话</span>
         </button>
+        {props.onOpenLegacyArchive && (
+          <button
+            type="button"
+            data-testid="legacy-archive-open"
+            onClick={props.onOpenLegacyArchive}
+            className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
+          >
+            <Archive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>旧私聊归档</span>
+          </button>
+        )}
       </div>
       <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-0.5">
         {props.sessions.length === 0 && (

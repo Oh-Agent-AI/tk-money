@@ -12,6 +12,11 @@ export interface ReplyPreviewView {
   text: string
 }
 
+export interface TranscriptMessageMeta {
+  audienceLabel?: string | null
+  queueLabel?: string | null
+}
+
 export type OpenTaskHandler = (taskId: string) => void
 export type AnswerPermissionHandler = (
   sessionId: string,

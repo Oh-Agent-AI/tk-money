@@ -267,6 +267,10 @@ function inspectSource(
     const published = row.published_to_project_at != null
     const taskId = row.task_id == null ? null : String(row.task_id)
     const mentions = parseJsonArray(row.mention_ids_json).filter((m): m is string => typeof m === 'string')
+    const audience = String(row.audience ?? 'team')
+    if (audience === 'control' || audience === 'private') {
+      return { ok: false, reason: 'source_forbidden' }
+    }
     let scope: TeamSourceScope
     let allowed = true
     if (visibility === 'project' && published) {
@@ -1972,7 +1976,7 @@ function buildBriefUnanswered(
       seq: Number(row.seq),
       revision: Number(row.revision),
       authorMemberId: row.author_member_id == null ? null : String(row.author_member_id),
-      body: String(row.body ?? ''),
+      body: String(row.audience) === 'control' || String(row.audience) === 'private' ? '' : String(row.body ?? ''),
       taskId: row.task_id == null ? null : String(row.task_id),
       deliveryState
     })

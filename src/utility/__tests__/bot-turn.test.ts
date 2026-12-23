@@ -392,7 +392,9 @@ describe('runBotTurn（假会话端口）', () => {
         runtimeId: 'cli_codex',
         modelOverride: 'gpt-5.5',
         effort: null,
-        surface: 'bot'
+        endpointId: null,
+        surface: 'bot',
+        contextKey: 'orchestrator:main_chat'
       })
 
       // 绑定里的 effort 一并带给 open

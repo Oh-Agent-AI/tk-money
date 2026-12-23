@@ -535,7 +535,7 @@ export function GlobalPortfolioBoard() {
 
   const handleOpenProjectChat = (projectId: string) => {
     void selectProject(projectId)
-    setMainView('chat')
+    setMainView('project-team')
   }
 
   const handleOpenTask = (task: Task) => {
@@ -733,7 +733,7 @@ export function GlobalPortfolioBoard() {
                             e.stopPropagation()
                             handleOpenProjectChat(project.id)
                           }}
-                          title="进入该项目管家对话"
+                          title="进入该项目聊天"
                           className="px-2 py-1 rounded-md bg-surface hover:bg-selected border border-border text-[11px] font-medium text-foreground flex items-center gap-1 transition-colors cursor-pointer"
                         >
                           <MessageSquare className="w-3 h-3" aria-hidden="true" />

@@ -12,7 +12,8 @@ import type {
   AnswerPermissionHandler,
   OpenTaskHandler,
   ReplyPreviewView,
-  TranscriptMemberMeta
+  TranscriptMemberMeta,
+  TranscriptMessageMeta
 } from './transcript-types'
 
 const NEAR_BOTTOM_PX = 80
@@ -39,6 +40,7 @@ export interface TranscriptProps {
   memberMetaById?: Readonly<Record<string, TranscriptMemberMeta>>
   replyPreviewsById?: Readonly<Record<string, ReplyPreviewView>>
   memberReceiptsById?: Readonly<Record<string, readonly MemberRouteReceipt[]>>
+  messageMetaById?: Readonly<Record<string, TranscriptMessageMeta>>
   onReply?: (message: ChatMessage) => void
   onDiscussInDirect?: (message: ChatMessage) => void
   onOpenMember?: (memberId: string) => void
@@ -47,6 +49,7 @@ export interface TranscriptProps {
   currentTaskId?: string | null
   className?: string
   maxHeightPx?: number
+  renderMessageFooter?: (message: ChatMessage) => ReactNode
 }
 
 export function Transcript(props: TranscriptProps) {
@@ -189,9 +192,23 @@ export function Transcript(props: TranscriptProps) {
                 )
               }
               const m = row.message
+              const meta = props.messageMetaById?.[m.id]
               return (
+                <div key={m.id}>
+                  {(meta?.audienceLabel || meta?.queueLabel) && (
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 px-1 text-[10px] text-fg-muted"
+                      data-testid={`message-meta-${m.id}`}
+                    >
+                      {meta.audienceLabel && (
+                        <span data-testid={`message-audience-${m.id}`}>{meta.audienceLabel}</span>
+                      )}
+                      {meta.queueLabel && (
+                        <span data-testid={`message-queue-${m.id}`}>{meta.queueLabel}</span>
+                      )}
+                    </div>
+                  )}
                 <MessageRow
-                  key={m.id}
                   message={m}
                   continuedSender={row.continuedSender}
                   timeLabel={row.timeLabel}
@@ -213,7 +230,9 @@ export function Transcript(props: TranscriptProps) {
                   onOpenTask={props.onOpenTask}
                   onAnswerPermission={props.onAnswerPermission}
                   currentTaskId={props.currentTaskId}
+                  extraFooter={props.renderMessageFooter?.(m)}
                 />
+                </div>
               )
             })
           )}

@@ -463,6 +463,7 @@ export function rowToRuntimeBinding(row: SqlRow): RuntimeBinding {
     runtimeId: (row.runtime_id ? String(row.runtime_id) : 'local_builtin') as RuntimeProviderId,
     modelOverride: row.model_override == null ? null : String(row.model_override),
     effort: row.effort == null || String(row.effort).trim() === '' ? null : String(row.effort),
+    endpointId: row.endpoint_id == null || String(row.endpoint_id).trim() === '' ? null : String(row.endpoint_id),
     mediaRuntimeId:
       row.media_runtime_id == null ? null : (String(row.media_runtime_id) as RuntimeProviderId),
     enableAiMediaGen: Boolean(row.enable_ai_media_gen),

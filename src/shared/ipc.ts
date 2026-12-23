@@ -191,6 +191,9 @@ export const IPC_CHANNELS = {
   PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
   PROJECT_COSTS_RESERVATION_RELEASE: 'ade:projects:costs:reservations:release',
   PROJECT_COSTS_RESERVATION_SETTLE: 'ade:projects:costs:reservations:settle',
+  PROJECT_ORCHESTRATOR_CONFIG_GET: 'ade:project:orchestratorConfigGet',
+  PROJECT_ORCHESTRATOR_CONFIG_UPDATE: 'ade:project:orchestratorConfigUpdate',
+  PROJECT_ORCHESTRATOR_CONFIG_RESET: 'ade:project:orchestratorConfigReset',
   PROJECT_MANAGER_ENABLED_GET: 'ade:projects:manager:enabled:get',
   PROJECT_MANAGER_ENABLED_SET: 'ade:projects:manager:enabled:set',
   PROJECT_MANAGER_EVENTS_BLOCKED: 'ade:projects:manager:events:blocked',
@@ -460,6 +463,9 @@ export interface AdeRendererApi {
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
     getManagerEnabled(projectId: string): Promise<boolean>
     setManagerEnabled(projectId: string, enabled: boolean): Promise<boolean>
+    getOrchestratorConfig(projectId: string): Promise<unknown>
+    updateOrchestratorConfig(input: Record<string, unknown>): Promise<unknown>
+    resetOrchestratorConfig(input: { projectId: string; expectedConfigVersion: number }): Promise<unknown>
     listBlockedManagerEvents(projectId: string): Promise<BlockedManagerEvent[]>
     retryManagerEvent(projectId: string, eventId: string): Promise<boolean>
     /** 项目的自动化费用授权（INT-16）；还没有记录时返回「待确认」，不推断付费同意 */

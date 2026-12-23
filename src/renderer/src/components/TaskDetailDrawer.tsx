@@ -61,7 +61,7 @@ const PROGRESS_TONE_META: Record<ProgressTone, { className: string }> = {
 }
 
 export function openTaskWorkProjectChat(): void {
-  useUiShellStore.getState().setMainView('chat')
+  useUiShellStore.getState().setMainView('project-team')
   useAdeStore.getState().selectTask(null)
 }
 

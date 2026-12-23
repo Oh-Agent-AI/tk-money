@@ -366,7 +366,7 @@ describe('Batch2 · saveRuntimePreference 与 Manager coordinator 同源', () =>
       projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high', endpointId: null
     })
     expect(saved.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high' })
-    expect(saved.effectiveRuntimeSource).toBe('member')
+    expect(saved.effectiveRuntimeSource).toBe('project_role')
     expect(store.getRuntimeBinding('coordinator', projectId)).toMatchObject({
       runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high', scope: 'project'
     })
@@ -381,8 +381,8 @@ describe('Batch2 · saveRuntimePreference 与 Manager coordinator 同源', () =>
       projectId, memberId: managerId, runtimeId: null, modelOverride: null, effort: null, endpointId: null,
       expectedRevision: synced.profileRevision
     })
-    expect(cleared.runtimePreference).toBeNull()
     expect(store.getRuntimeBinding('coordinator', projectId).scope).not.toBe('project')
+    expect(cleared.runtimePreference?.runtimeId ?? null).toBeNull()
   })
 
   it('Agent 运行偏好保存 runtimeId/modelOverride/effort/endpointId，非法 runtimeId 拒绝', () => {

@@ -16,6 +16,11 @@ export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'setti
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
+/** 旧管家私聊视图一律落到项目聊天，避免再打开第二套输入框。 */
+export function resolveMainView(view: MainWorkspaceView): MainWorkspaceView {
+  return view === 'chat' ? 'project-team' : view
+}
+
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
 
 export interface MemberChatTarget {
@@ -210,7 +215,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
 
   return {
     theme: initialPrefs.theme,
-    mainView: 'chat',
+    mainView: 'project-team',
     leftSidebarOpen: initialPrefs.leftSidebarOpen,
     leftSidebarWidth: initialPrefs.leftSidebarWidth,
     rightPanelOpen: false,
@@ -243,7 +248,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
 
     setMainView: (view) =>
       set({
-        mainView: view,
+        mainView: resolveMainView(view),
         memberChat: null,
         needsYouOpen: false,
         // Exit full-view side pane if user explicitly switches main canvas view
@@ -449,7 +454,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       applyDocumentTheme('dark')
       set({
         theme: 'dark',
-        mainView: 'chat',
+        mainView: 'project-team',
         leftSidebarOpen: true,
         leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
         rightPanelOpen: false,

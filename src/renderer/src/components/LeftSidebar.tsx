@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import {
   Bot as BotIcon,
-  Users,
+  MessageSquare,
   ChevronDown,
   ChevronRight,
   FlaskConical,
@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import type { BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
-import { PROJECT_SPACE_LABEL, getViewLabel, resolveGroupNavLabel } from '@renderer/lib/workspace-views'
+import { PROJECT_SPACE_LABEL, getViewLabel } from '@renderer/lib/workspace-views'
 import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
@@ -100,9 +100,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
     selectedProjectId
       ? s.summariesByProject[selectedProjectId]?.find((m) => m.kind === 'manager')?.displayName?.trim() || null
       : null
-  )
-  const directoryGroupTitle = useMemberDirectoryStore((s) =>
-    selectedProjectId ? s.groupMetaByProject[selectedProjectId]?.title ?? null : null
   )
   const profileManagerName = useBotStore((s) => s.profile?.name?.trim() || '项目管家')
   const rawManagerName = directoryManagerName || profileManagerName
@@ -430,53 +427,23 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     </div>
                   )}
 
-                  {/* Management Triad */}
+                  {/* 项目入口：项目聊天、项目看板、Agent 会话 */}
                   <div className="pl-3 space-y-0.5">
                     <button
                       type="button"
                       data-testid="nav-project-group"
-                      title={resolveGroupNavLabel(directoryGroupTitle, project.name)}
+                      title={getViewLabel('project-team')}
                       onClick={() => setMainView('project-team')}
                       className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded-md cursor-pointer ${
-                        mainView === 'project-team'
+                        mainView === 'project-team' || mainView === 'chat'
                           ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
                       }`}
                     >
-                      <Users className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">
-                        {getViewLabel('project-team', managerName, resolveGroupNavLabel(directoryGroupTitle, project.name))}
-                      </span>
+                      <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{getViewLabel('project-team')}</span>
                     </button>
 
-                    <button
-                      type="button"
-                      data-testid="nav-project-manager"
-                      onClick={() => setMainView('chat')}
-                      title={`打开${managerName}私聊`}
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'chat'
-                          ? 'bg-selected text-foreground font-medium'
-                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <BotIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{managerName}</span>
-                      </span>
-                      <span
-                        aria-label={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
-                        title={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
-                        className={`size-2 rounded-full shrink-0 ${
-                          managerStatus?.state === 'paused'
-                            ? 'bg-warning-fg'
-                            : managerStatus?.state === 'running'
-                              ? 'bg-info-fg'
-                              : 'bg-success-fg'
-                        }`}
-                      />
-                    </button>
-
-                    {/* 2. 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
+                    {/* 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
                     <button
                       type="button"
                       onClick={() => useUiShellStore.getState().openProjectBoard('board')}
@@ -508,7 +475,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       </span>
                     </button>
 
-                    {/* 3. Agent Session（与顶栏视图菜单是同一个入口） */}
+                    {/* Agent Session（与顶栏视图菜单是同一个入口） */}
                     <button
                       type="button"
                       onClick={() => setMainView('agent-session')}
@@ -524,6 +491,30 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                         <FlaskConical className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">{getViewLabel('agent-session')}</span>
                       </span>
+                    </button>
+
+                    {/* Manager 状态锚点：可见、可回到项目聊天，但不打开私聊 */}
+                    <button
+                      type="button"
+                      onClick={() => setMainView('project-team')}
+                      title={`${managerName}：打开项目聊天`}
+                      className="w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <BotIcon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{managerName}</span>
+                      </span>
+                      <span
+                        aria-label={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
+                        title={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
+                        className={`size-2 rounded-full shrink-0 ${
+                          managerStatus?.state === 'paused'
+                            ? 'bg-warning-fg'
+                            : managerStatus?.state === 'running'
+                              ? 'bg-info-fg'
+                              : 'bg-success-fg'
+                        }`}
+                      />
                     </button>
                   </div>
 

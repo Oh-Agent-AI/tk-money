@@ -119,7 +119,7 @@ export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed'
 const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
   /quota|额度|计费|billing|余额不足/i,
   /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
-  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent/i
+  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent|尚未配置 Manager 引擎|不能用于推理回合/i
 ]
 
 /**
@@ -728,6 +728,17 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
             kind: 'manual',
             reason: '长程检查点等待人工（' + longRunBlocked.code + '）：' + longRunBlocked.reason
           }
+        } else if (!managerEventClaimsStillHeld(
+          store,
+          projectId,
+          claims,
+          new Date(drainOptions.nowMs ?? clock()).toISOString()
+        )) {
+          auditStaleManagerTurnLease(store, projectId, turnId)
+          failure = {
+            kind: 'manual',
+            reason: '租约已失效，本回合不调用模型'
+          }
         } else {
           try {
             turn = await options.runTurn({
@@ -954,6 +965,64 @@ export async function holdManagerEventLeases<T>(
   } finally {
     clearInterval(renewTimer)
   }
+}
+
+/** 领取后、调用模型前：租约版本仍属于这次领取且尚未过期。 */
+export function managerEventClaimsStillHeld(
+  store: AdeStore,
+  projectId: string,
+  claims: readonly Pick<ManagerEventClaim, 'eventId' | 'leaseVersion'>[],
+  nowIsoValue: string = new Date().toISOString()
+): boolean {
+  if (claims.length === 0) return false
+  for (const claim of claims) {
+    const row = store.db
+      .prepare(
+        `SELECT status, lease_version, lease_expires_at
+           FROM manager_events
+          WHERE project_id = ? AND event_id = ?`
+      )
+      .get(projectId, claim.eventId) as
+      | { status?: string; lease_version?: number; lease_expires_at?: string | null }
+      | undefined
+    if (!row || row.status !== 'processing') return false
+    if (Number(row.lease_version) !== claim.leaseVersion) return false
+    if (row.lease_expires_at && row.lease_expires_at <= nowIsoValue) return false
+  }
+  return true
+}
+
+export function managerTurnLeaseHeld(
+  store: AdeStore,
+  projectId: string,
+  turnId: string,
+  nowIsoValue: string = new Date().toISOString()
+): boolean {
+  const rows = store.db
+    .prepare(
+      `SELECT status, lease_expires_at
+         FROM manager_events
+        WHERE project_id = ? AND turn_id = ?`
+    )
+    .all(projectId, turnId) as Array<{ status?: string; lease_expires_at?: string | null }>
+  if (rows.length === 0) return true
+  return rows.every(
+    (row) =>
+      row.status === 'processing' &&
+      (!row.lease_expires_at || row.lease_expires_at > nowIsoValue)
+  )
+}
+
+export function auditStaleManagerTurnLease(store: AdeStore, projectId: string, turnId: string): void {
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.lease_stale_skip_model',
+    eventType: 'manager_event',
+    decision: 'blocked',
+    reason: '租约已失效，跳过模型调用',
+    metadataJson: JSON.stringify({ turnId })
+  })
 }
 
 /** 迟到的回执：租约版本已变，说明这条事件已被恢复并重新领取；只留审计，不生效。 */

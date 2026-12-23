@@ -22,8 +22,7 @@ import {
   PROJECT_SPACE_LABEL,
   PROJECT_VIEWS,
   VIEW_EMOJI,
-  getViewLabel,
-  resolveGroupNavLabel
+  getViewLabel
 } from '@renderer/lib/workspace-views'
 import { useUiShellStore, type MainWorkspaceView } from '@renderer/store/useUiShellStore'
 import { DesktopWindowControls } from './DesktopWindowControls'
@@ -69,15 +68,11 @@ export function WorkspaceTopBar() {
       ? s.summariesByProject[selectedProjectId]?.find((m) => m.kind === 'manager')?.displayName?.trim() || null
       : null
   )
-  const directoryGroupTitle = useMemberDirectoryStore((s) =>
-    selectedProjectId ? s.groupMetaByProject[selectedProjectId]?.title ?? null : null
-  )
   const rawBotName = directoryManagerName || botProfile?.name?.trim() || DEFAULT_BOT_NAME
   const botName = rawBotName === '项目 Bot' ? DEFAULT_BOT_NAME : rawBotName
-  const groupNavLabel = resolveGroupNavLabel(directoryGroupTitle, selectedProject?.name ?? null)
   const viewOption = (id: MainWorkspaceView) => ({
     id,
-    label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName, groupNavLabel)}`
+    label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName)}`
   })
   const projectViewOptions = PROJECT_VIEWS.map(viewOption)
   const globalViewOptions = GLOBAL_VIEWS.map(viewOption)
@@ -280,7 +275,7 @@ export function WorkspaceTopBar() {
               className="h-7 px-2 rounded-md text-xs font-medium text-foreground hover:bg-hover flex items-center gap-1.5 transition-colors cursor-pointer max-w-[220px]"
             >
               <span className="truncate">
-                {VIEW_EMOJI[mainView]} {getViewLabel(mainView, botName, groupNavLabel)}
+                {VIEW_EMOJI[mainView]} {getViewLabel(mainView, botName)}
               </span>
               <ChevronDown
                 className="w-3.5 h-3.5 text-fg-muted shrink-0"

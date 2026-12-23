@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { BotMessage, Task } from '@shared/contracts'
 import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
@@ -43,6 +44,7 @@ export interface MessageRowProps {
   onOpenTask?: OpenTaskHandler
   onAnswerPermission?: AnswerPermissionHandler
   currentTaskId?: string | null
+  extraFooter?: ReactNode
 }
 
 export function messagePlainText(message: Pick<ChatMessage, 'blocks'>): string {
@@ -136,6 +138,8 @@ export function MessageRow(props: MessageRowProps) {
           <MemberRouteReceiptList receipts={props.memberReceipts} compact />
         </div>
       )}
+
+      {props.extraFooter}
 
       {(showReply || showDiscuss || showTask || plainText) && (
         <div className={`mt-1 flex items-center gap-3 flex-wrap text-[11px] text-fg-muted opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto ${isUser ? 'justify-end' : ''}`}>

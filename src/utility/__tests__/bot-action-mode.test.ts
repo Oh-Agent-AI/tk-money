@@ -629,7 +629,8 @@ async function openBotSession(fx: ServiceFixture): Promise<string> {
     projectId: fx.projectId,
     agentRole: 'coordinator',
     runtimeId: 'cli_dsh',
-    surface: 'bot'
+    surface: 'bot',
+    contextKey: 'orchestrator:private'
   })
   return session.id
 }

@@ -518,13 +518,17 @@ describe('interpretWithRuntime postprocessing (cliRunnerOverride)', () => {
         projectId,
         role: 'user',
         kind: 'text',
-        text: '把解压玩具做成爆款'
+        text: '把解压玩具做成爆款',
+        audience: 'team',
+        conversationKey: `group:${projectId}`
       })
       store.createBotMessage({
         projectId,
         role: 'bot',
         kind: 'text',
-        text: buildAgentFailureMessage('cli_codex', new Error('CLI 未安装'))
+        text: buildAgentFailureMessage('cli_codex', new Error('CLI 未安装')),
+        audience: 'team',
+        conversationKey: `group:${projectId}`
       })
 
       const ctx = buildConversationContext(store, projectId)

@@ -164,7 +164,7 @@ export function MemberProfileHeader({
             className="inline-flex items-center gap-1 rounded-lg bg-primary text-primary-fg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 cursor-pointer shrink-0"
           >
             <MessageSquare className="w-3 h-3" />
-            发消息
+            {detail.kind === 'manager' ? '打开项目聊天' : '发消息'}
           </button>
         )}
       </div>
@@ -315,7 +315,7 @@ function MemberProfileEditor({
       useConversationQuoteStore
         .getState()
         .clear(directConversationId(detail.projectId, detail.memberId))
-      shell.setMainView('chat')
+      shell.setMainView('project-team')
     } else {
       shell.openMemberChat(action.target)
     }

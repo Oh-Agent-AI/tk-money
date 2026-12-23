@@ -92,21 +92,17 @@ describe('群转私聊结构化引用与分项回执', () => {
     expect(pickDefaultQuoteTargetMemberId(userMsg, [member({ status: 'inactive' })])).toBeNull()
   })
 
-  it('复审1：候选与默认目标支持 Manager（作者 Manager 或显式指定 Manager），排除 inactive/user', () => {
+  it('引用 Manager 消息时不把 Manager 当作私聊目标，显式指定 Manager 也不进入私聊', () => {
     const mgr = member({ id: 'm-mgr', kind: 'manager', displayName: '项目管家' })
     const agent = member({ id: 'm-agent', kind: 'agent' })
     const user = member({ id: 'm-user', kind: 'user' })
     const managerMsg = groupChatMessage({
       author: { kind: 'manager', memberId: 'm-mgr', displayName: '项目管家', canInspectProfile: true }
     })
-    expect(pickDefaultQuoteTargetMemberId(managerMsg, [user, mgr, agent])).toBe('m-mgr')
-    expect(pickDefaultQuoteTargetMemberId(userMsgOf(), [user, mgr, agent], 'm-mgr')).toBe('m-mgr')
+    expect(pickDefaultQuoteTargetMemberId(managerMsg, [user, mgr, agent])).toBe('m-agent')
+    expect(pickDefaultQuoteTargetMemberId(userMsgOf(), [user, mgr, agent], 'm-mgr')).toBe('m-agent')
     expect(pickDefaultQuoteTargetMemberId(userMsgOf(), [user, mgr, agent])).toBe('m-agent')
     expect(pickDefaultQuoteTargetMemberId(userMsgOf(), [{ ...mgr, status: 'inactive' }])).toBeNull()
-
-    const staged = buildStagedConversationQuote({ message: managerMsg, targetMemberId: 'm-mgr' })!
-    expect(staged.conversationId).toBe('direct:p1:m-mgr')
-    expect(staged.pointer).toEqual({ sourceKind: 'team_message', projectId: 'p1', messageId: 'tm-group-1' })
   })
 
   it('多成员分项回执按各成员真实状态独立展示，不被单一整体状态覆盖', () => {

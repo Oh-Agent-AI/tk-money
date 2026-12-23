@@ -89,6 +89,11 @@ import {
 import { createManualTask } from './coordinator/manual-task'
 import { getPlanPreviewState } from './db/plan-previews'
 import {
+  getOrchestratorConfig,
+  resetOrchestratorConfig,
+  updateOrchestratorConfig
+} from './db/orchestrator-config'
+import {
     assertBrowserPageResourceLease,
     claimBrowserPageResourceLease,
     releaseBrowserPageResourceLease,
@@ -1443,6 +1448,34 @@ export function createUtilityRuntime(options?: {
         const rec = asRecord(params)
         const projectId = rec.projectId != null && String(rec.projectId) ? String(rec.projectId) : undefined
         return store.listRuntimeBindings(projectId)
+      }
+
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_GET: {
+        const rec = asRecord(params)
+        return getOrchestratorConfig(store, String(rec.projectId ?? '').trim())
+      }
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_UPDATE: {
+        const rec = asRecord(unwrapSingle(params) ?? params)
+        return updateOrchestratorConfig(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          expectedConfigVersion: Number(rec.expectedConfigVersion),
+          ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+          ...(typeof rec.tagline === 'string' ? { tagline: rec.tagline } : {}),
+          ...(typeof rec.instructions === 'string' ? { instructions: rec.instructions } : {}),
+          ...(rec.runtimeId !== undefined ? { runtimeId: rec.runtimeId as never } : {}),
+          ...(rec.modelOverride !== undefined ? { modelOverride: rec.modelOverride as string | null } : {}),
+          ...(rec.effort !== undefined ? { effort: rec.effort as string | null } : {}),
+          ...(rec.endpointId !== undefined ? { endpointId: rec.endpointId as string | null } : {}),
+          ...(rec.clearProjectRuntime === true ? { clearProjectRuntime: true } : {})
+        })
+      }
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_RESET: {
+        const rec = asRecord(unwrapSingle(params) ?? params)
+        return resetOrchestratorConfig(
+          store,
+          String(rec.projectId ?? '').trim(),
+          Number(rec.expectedConfigVersion)
+        )
       }
 
       case IPC_CHANNELS.RUNTIMES_SET_BINDING:

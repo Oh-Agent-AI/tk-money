@@ -175,7 +175,7 @@ describe('「记住：」不保存的情形', () => {
       const { bot, interpretCalls } = makeBot(store, { bindAgent: false })
 
       const created = await bot.send(projectId, '记住：没有 Agent 时不生效')
-      expect(created[1].text).toContain('尚未配置 AI 引擎')
+      expect(created[1].text).toContain('尚未配置 Manager 引擎')
       expect(memories(store, projectId)).toHaveLength(0)
       expect(interpretCalls()).toBe(0)
     } finally {

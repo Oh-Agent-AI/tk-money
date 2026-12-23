@@ -85,26 +85,19 @@ export function pickDefaultQuoteTargetMemberId(
   members: readonly Pick<TeamMemberView, 'id' | 'kind' | 'status'>[],
   explicitTargetMemberId?: string
 ): string | null {
-  const activeTargets = members.filter(
-    (m) => (m.kind === 'agent' || m.kind === 'manager') && m.status === 'active'
-  )
-  const activeAgents = activeTargets.filter((m) => m.kind === 'agent')
+  const activeAgents = members.filter((m) => m.kind === 'agent' && m.status === 'active')
   if (explicitTargetMemberId) {
-    const explicit = activeTargets.find((m) => m.id === explicitTargetMemberId)
+    const explicit = activeAgents.find((m) => m.id === explicitTargetMemberId)
     if (explicit) return explicit.id
   }
-  if (message.author.kind === 'agent' || message.author.kind === 'manager') {
+  if (message.author.kind === 'agent') {
     const authorMemberId = message.author.memberId
     if (authorMemberId) {
-      const author = activeTargets.find((m) => m.id === authorMemberId)
+      const author = activeAgents.find((m) => m.id === authorMemberId)
       if (author) return author.id
     }
-    if (message.author.kind === 'manager') {
-      const manager = activeTargets.find((m) => m.kind === 'manager')
-      if (manager) return manager.id
-    }
   }
-  return activeAgents[0]?.id ?? activeTargets[0]?.id ?? null
+  return activeAgents[0]?.id ?? null
 }
 
 export function buildMemberChatTargetFromMember(member: TeamMemberView) {

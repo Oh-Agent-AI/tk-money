@@ -11,6 +11,7 @@ import type { AgentSession } from '../../shared/contracts'
 import type { ExecutionAuthorizationDecision } from '../../shared/execution-authorization'
 import { TEAM_PAGE_SIZE, TEAM_TEXT_MAX_CHARS, type TeamMessageView } from '../../shared/team-contracts'
 import { TEAM_DEFAULT_CONTEXT_KEY } from '../../shared/team-context-contracts'
+import { isOrchestratorContextKey } from '../../shared/orchestrator-audience'
 import type { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -270,6 +271,10 @@ export function resolveMcpTeamPrincipal(
   let memberId = binding?.memberId ?? ctxBySession?.memberId ?? null
   let derivedContextKey = binding?.contextKey ?? ctxBySession?.contextKey ?? null
   if (!memberId && state.session.surface === 'bot') {
+    // 总控会话以 orchestrator context_key 识别。空成员 id 本身不能提权。
+    if (!isOrchestratorContextKey(derivedContextKey)) {
+      return { ok: false, code: 'TEAM_MEMBER_UNBOUND', reason: '未绑定成员的 bot 会话不能调用团队 MCP 工具' }
+    }
     memberId = ensureDefaultTeam(store, projectId).manager.id
   }
   if (!memberId && state.session.purpose === 'task_run') {
@@ -541,7 +546,7 @@ export async function executeTeamMcpTool(input: {
         const raw = store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(r.id) as Record<string, unknown>
         if (!canMemberSeeMessageRow(store, raw, principal.memberId, grantedTaskIds, grantedRestricted, boundTaskId)) continue
         const view = getTeamMessageById(store, principal.projectId, r.id)
-        if (view) {
+        if (view && view.audience !== 'control' && view.audience !== 'private') {
           views.push(toSafeMcpMessage(view))
           lastSeq = view.seq
         }

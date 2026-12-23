@@ -47,6 +47,16 @@ describe('useUiShellStore', () => {
     expect(useUiShellStore.getState().rightPanelWidth).toBe(RIGHT_PANEL_WIDE_DEFAULT_WIDTH)
   })
 
+  it('defaults to project chat and remaps the legacy chat view', () => {
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    useUiShellStore.getState().setMainView('chat')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    useUiShellStore.setState({ mainView: 'chat' })
+    expect(useUiShellStore.getState().mainView).toBe('chat')
+    useUiShellStore.getState().resetForTests()
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+  })
+
   it('closes needs-you drawer and exits full-view side pane when switching main view', () => {
     useUiShellStore.getState().setNeedsYouOpen(true)
     useUiShellStore.getState().setRightPanelExpanded(true)
