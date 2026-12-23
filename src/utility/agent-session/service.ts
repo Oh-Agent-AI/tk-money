@@ -724,7 +724,16 @@ export class AgentSessionService {
     const endpointMatches = (session: AgentSession): boolean =>
       input.endpointId === undefined || (session.endpointId ?? null) === (input.endpointId || null)
     const memberId = input.memberId?.trim() || undefined
-    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
+    const requestedContextKey =
+      typeof input.contextKey === 'string' && input.contextKey.trim() ? input.contextKey.trim() : null
+    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : requestedContextKey
+    const matchesMemberContext = (
+      binding: { memberId: string | null; contextKey: string | null } | undefined
+    ): boolean => {
+      if (memberId) return binding?.memberId === memberId && binding?.contextKey === contextKey
+      if (contextKey) return binding?.memberId == null && (binding?.contextKey ?? null) === contextKey
+      return binding?.memberId == null
+    }
     if (memberId) {
       this.assertMemberActiveInProject(input.projectId, memberId)
     }
@@ -742,9 +751,7 @@ export class AgentSessionService {
             session.purpose === 'interactive' &&
             session.status === 'active'
           if (!baseMatch) return false
-          return memberId
-            ? binding?.memberId === memberId && binding?.contextKey === contextKey
-            : binding?.memberId == null
+          return matchesMemberContext(binding)
         })
 
     let existing: AgentSession | undefined
@@ -786,7 +793,7 @@ export class AgentSessionService {
               session.purpose === 'interactive' &&
               session.status === 'closed' &&
               Boolean(session.nativeSessionId?.trim()) &&
-              binding?.memberId == null
+              matchesMemberContext(binding)
             )
           })[0]
       }
@@ -803,6 +810,25 @@ export class AgentSessionService {
     if (existing && !this.hasActiveUserTurn(existing.id) && this.hasBindingChanged(existing, input)) {
       this.close(existing.id)
       existing = undefined
+    }
+
+    // Runtime 变化时旧会话不在 runtimeId 过滤结果里，仍须关掉同 context_key 的旧总控会话。
+    if (!memberId && contextKey && surface === 'bot' && !input.fresh) {
+      for (const session of this.store.listAgentSessions(input.projectId)) {
+        if (existing && session.id === existing.id) continue
+        const binding = bindings.get(session.id)
+        if (
+          session.agentRole === input.agentRole &&
+          session.surface === 'bot' &&
+          session.purpose === 'interactive' &&
+          session.status === 'active' &&
+          matchesMemberContext(binding) &&
+          (session.runtimeId !== runtimeId || this.hasBindingChanged(session, input))
+        ) {
+          if (this.hasActiveUserTurn(session.id)) continue
+          this.close(session.id)
+        }
+      }
     }
 
     let record =
@@ -827,6 +853,9 @@ export class AgentSessionService {
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
         ...(input.runId !== undefined ? { runId: input.runId } : {})
       })
+      record = this.store.getAgentSession(record.id)!
+    } else if (!memberId && contextKey) {
+      setAgentSessionMemberBinding(this.store, record.id, null, contextKey)
       record = this.store.getAgentSession(record.id)!
     }
 

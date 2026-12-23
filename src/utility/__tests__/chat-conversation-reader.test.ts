@@ -202,7 +202,15 @@ describe('ConversationMessageReader · 真实 SQLite 投影', () => {
       { kind: 'text', extra: {} }
     ]
     const bots = kinds.map(({ kind, extra }) =>
-      store.createBotMessage({ projectId, role: kind === 'text' ? 'user' : 'bot', kind, text: `原卡正文-${kind}`, ...extra })
+      store.createBotMessage({
+        projectId,
+        role: kind === 'text' ? 'user' : 'bot',
+        kind,
+        text: `原卡正文-${kind}`,
+        audience: 'team',
+        conversationKey: `group:${projectId}`,
+        ...extra
+      })
     )
     projectBotMessagesToTeam(store, projectId, bots)
 
@@ -930,6 +938,8 @@ describe('ConversationMessageReader · 真实 SQLite 投影', () => {
       role: 'bot',
       kind: 'needs_you',
       text: '请审批发布',
+      audience: 'team',
+      conversationKey: `group:${projectId}`,
       actions: [{ id: 'reject-1', label: '驳回', recommended: false, type: 'reject_publish', taskId: null, approvalId: approval.id }]
     })
     projectBotMessagesToTeam(store, projectId, [card])

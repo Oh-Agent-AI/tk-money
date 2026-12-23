@@ -31,16 +31,13 @@ import { writeMemoryFile } from '../memory/memory-file'
 import { countMemoryChars } from '../memory/prompt-memory'
 import { createOkrRuntime, type OkrDueCheckResult, type OkrPostMessage } from '../okr/service'
 import { buildOkrDraft } from '../okr/draft'
-import { getManagerAuthorityBotProfile } from '../members/identity'
 import { applyBotActionWithOutcome, type BotActionContext } from './actions'
 import { getPlanPreviewState, markPlanPreviewDispatch } from '../db/plan-previews'
 import {
   assertUsableInterpretation,
   buildAgentFailureMessage,
-  buildNoAgentMessage,
   buildPlanFailureMessage,
   createDefaultConversationInterpreter,
-  isBrainCliRuntime,
   runtimeDisplayName,
   type ConversationInterpreter,
   type InterpretResult
@@ -67,6 +64,16 @@ import {
   touchBotMessageTeamProjection,
   type TeamBotSendOptions
 } from '../db/team-collaboration'
+import {
+  audienceReadableInTurn,
+  DEFAULT_USER_MESSAGE_AUDIENCE,
+  parseMessageAudience,
+  projectConversationKey,
+  readableAudiences,
+  type MessageAudience
+} from '../../shared/orchestrator-audience'
+import { currentTurnAudience, runWithTurnAudience } from './turn-audience'
+import { collectRecentWindowBotIds } from './context'
 import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
 import { syncWorkflowRuns } from './workflow-run-sync'
@@ -87,9 +94,12 @@ import {
   managerTurnOutcome,
   recoverManagerEvents as recoverExpiredEventLeases,
   thrownManagerTurnOutcome,
+  auditStaleManagerTurnLease,
+  managerEventClaimsStillHeld,
   type ManagerEventDrainResult
 } from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
+import { resolveManagerRuntimeBinding } from '../db/orchestrator-config'
 import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
 import { admitManagerEventForDispatch } from '../scheduler/service'
 import { DEFAULT_MANAGER_TURN_BUDGET } from '../../shared/manager-contracts'
@@ -492,10 +502,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       attemptBudget: DEFAULT_MANAGER_TURN_BUDGET
     },
     runTurn: async ({ projectId: targetProjectId, text: eventText, events, turnId, longRun }) => {
-      const binding = store.getRuntimeBinding('coordinator', targetProjectId)
-      if (!isBrainCliRuntime(binding.runtimeId)) {
-        throw new Error('Manager 事件唤醒需要可用的主 Agent 绑定')
+      const resolvedBinding = resolveManagerRuntimeBinding(store, targetProjectId)
+      if (!resolvedBinding.ok) {
+        throw new Error(resolvedBinding.reason)
       }
+      const binding = resolvedBinding.binding
       const runner = createManagerTurnRunner({
         store,
         dataDir,
@@ -770,6 +781,42 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     return appendBotText(store, projectId, '已记住')
   }
 
+  function resolveComposeTurnAudience(projectId: string, planOptions?: BotPromptSendOptions): MessageAudience {
+    return planOptions?.audience ?? currentTurnAudience(projectId) ?? 'team'
+  }
+
+  function teamRowReadableInTurn(row: Record<string, unknown>, turnAudience: MessageAudience): boolean {
+    const audience = parseMessageAudience(row.audience, 'team')
+    if (!audienceReadableInTurn(audience, turnAudience)) return false
+    if (audience === 'team') return isRowAllowedInProjectAudience(store, row)
+    return (
+      String(row.visibility) === 'restricted' &&
+      row.task_id == null &&
+      (audience === 'control' || audience === 'private')
+    )
+  }
+
+  function restoreTeamRowBody(
+    projectId: string,
+    row: Record<string, unknown>,
+    turnAudience: MessageAudience,
+    recentBotIds: ReadonlySet<string>
+  ): string | null {
+    const sourceKind = String(row.source_kind ?? '')
+    const sourceId = row.source_id == null ? null : String(row.source_id)
+    if (sourceKind === 'bot_message' && sourceId) {
+      if (recentBotIds.has(sourceId)) return null
+      const bot = store.getBotMessage(sourceId)
+      if (!bot || bot.projectId !== projectId) return null
+      if (bot.conversationKey !== projectConversationKey(projectId)) return null
+      if (!audienceReadableInTurn(parseMessageAudience(bot.audience, 'private'), turnAudience)) return null
+      const restored = bot.text.replace(/\s+/g, ' ').trim()
+      return restored || null
+    }
+    const body = String(row.body ?? '').replace(/\s+/g, ' ').trim()
+    return body || null
+  }
+
   function composeBotPromptWithTeamContext(
     projectId: string,
     text: string,
@@ -777,8 +824,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   ): string {
     if (!planOptions?.teamOrigin) return text
     const lines: string[] = []
+    const turnAudience = resolveComposeTurnAudience(projectId, planOptions)
+    const recentBotIds = collectRecentWindowBotIds(store, projectId, turnAudience)
+    const readable = readableAudiences(turnAudience)
+    const audiencePlaceholders = readable.map(() => '?').join(', ')
 
-    // 附带最近 2~3 轮公开可见群聊窗口（覆盖用户与 Agent 刚聊完的轮次，严格经过项目群受众与撤权门禁）
+    // 附带最近 2~3 轮本回合可读群聊窗口（指针行还原 bot_messages 正文，并按受众过滤）
     const MAX_RECENT_GROUP_ITEMS = 6
     const MAX_RECENT_GROUP_CHARS = 1800
     const sourceMsgId = planOptions.teamSourceMessageId ?? null
@@ -790,23 +841,29 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const sourceSeq = sourceSeqRow?.seq != null && Number.isFinite(Number(sourceSeqRow.seq))
       ? Number(sourceSeqRow.seq)
       : null
+    const visibilitySql = `(
+                (visibility = 'project' AND published_to_project_at IS NOT NULL)
+                OR (visibility = 'restricted' AND task_id IS NULL AND audience IN ('control', 'private'))
+              )`
     const recentCandidates = (
       sourceSeq !== null
         ? store.db
             .prepare(
               `SELECT * FROM team_messages
-                WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+                WHERE project_id = ? AND ${visibilitySql}
+                  AND audience IN (${audiencePlaceholders})
                   AND seq < ? AND id != ?
                 ORDER BY seq DESC LIMIT 24`
             )
-            .all(projectId, sourceSeq, sourceMsgId)
+            .all(projectId, ...readable, sourceSeq, sourceMsgId)
         : store.db
             .prepare(
               `SELECT * FROM team_messages
-                WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+                WHERE project_id = ? AND ${visibilitySql}
+                  AND audience IN (${audiencePlaceholders})
                 ORDER BY seq DESC LIMIT 24`
             )
-            .all(projectId)
+            .all(projectId, ...readable)
     ) as Array<Record<string, unknown>>
 
     const memberNameCache = new Map<string, string>()
@@ -827,8 +884,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       if (recentSelected.length >= MAX_RECENT_GROUP_ITEMS) break
       const rowId = String(row.id ?? '')
       if (!rowId || rowId === planOptions.replyToId) continue
-      if (!isRowAllowedInProjectAudience(store, row)) continue
-      const excerpt = String(row.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      if (!teamRowReadableInTurn(row, turnAudience)) continue
+      const excerpt = restoreTeamRowBody(projectId, row, turnAudience, recentBotIds)?.slice(0, 300) ?? ''
       if (!excerpt) continue
       const snapshotName = String(row.author_name_snapshot ?? '').trim()
       const authorId = row.author_member_id == null ? null : String(row.author_member_id)
@@ -865,9 +922,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       const parentRow = store.db
         .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
         .get(planOptions.replyToId, projectId) as Record<string, unknown> | undefined
-      if (parentRow && isRowAllowedInProjectAudience(store, parentRow)) {
-        const parentView = getTeamMessageById(store, projectId, planOptions.replyToId)
-        const excerpt = String(parentView?.body ?? '').trim().slice(0, 300)
+      if (parentRow && teamRowReadableInTurn(parentRow, turnAudience)) {
+        const restored = restoreTeamRowBody(projectId, parentRow, turnAudience, new Set())
+        const excerpt = (restored ?? String(getTeamMessageById(store, projectId, planOptions.replyToId)?.body ?? ''))
+          .trim()
+          .slice(0, 300)
         if (excerpt) {
           lines.push(`【回复群消息 ${planOptions.replyToId}】${excerpt}`)
         }
@@ -890,6 +949,21 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     planOptions?: BotPromptSendOptions,
     coreHooks?: BotSendCoreHooks
   ): Promise<BotMessage[]> {
+    const turnAudience: MessageAudience = planOptions?.teamOrigin
+      ? (planOptions.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE)
+      : 'private'
+    return runWithTurnAudience(projectId, turnAudience, () =>
+      sendCoreInTurn(projectId, text, planOptions, coreHooks, turnAudience)
+    )
+  }
+
+  async function sendCoreInTurn(
+    projectId: string,
+    text: string,
+    planOptions: BotPromptSendOptions | undefined,
+    coreHooks: BotSendCoreHooks | undefined,
+    turnAudience: MessageAudience
+  ): Promise<BotMessage[]> {
     const requestedQuoteRef =
       coreHooks?.quotedMessageRef !== undefined
         ? coreHooks.quotedMessageRef
@@ -906,7 +980,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const userMessage =
       reusedUser && reusedUser.projectId === projectId && reusedUser.role === 'user'
         ? reusedUser
-        : appendUserMessage(store, projectId, text)
+        : appendUserMessage(store, projectId, text, turnAudience)
+    if (!planOptions?.teamOrigin && userMessage.role === 'user') {
+      projectBotMessagesToTeam(store, projectId, [userMessage])
+    }
     if (parsedQuoteRef && !planOptions?.teamOrigin) {
       saveBotMessageQuotedRef(store, {
         botMessageId: userMessage.id,
@@ -935,13 +1012,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     store.ensureBotState(projectId)
 
     // Bot 只经主 Agent 理解消息（spec §6.1）：没有可用的 Agent 就直说，不猜意图、不出计划
-    const binding = store.getRuntimeBinding('coordinator', projectId)
-    if (!isBrainCliRuntime(binding.runtimeId)) {
-      created.push(
-        appendBotText(store, projectId, buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
-      )
+    const resolvedBinding = resolveManagerRuntimeBinding(store, projectId)
+    if (!resolvedBinding.ok) {
+      created.push(appendBotText(store, projectId, resolvedBinding.reason))
       return created
     }
+    const binding = resolvedBinding.binding
 
     // 「记住：」放在绑定检查之后、调用 Agent 之前（spec 6.4）：没有可用的 Agent 时不生效
     const remembered = await handleRememberCommand(projectId, text)
@@ -983,21 +1059,35 @@ export function createBotRuntime(options: BotRuntimeOptions) {
             ensureWorkflow(projectId).failureCounts.delete(taskId)
           }
         })
-        // 与事件唤醒共用同项目闸门：同一项目同一时刻只有一个 Manager 回合。
-        // 回合期间持有租约并续期，跑得比默认租约久也不会被定时检查当成过期收回。
-        const { message, result } = await managerTurnGate.run(projectId, () =>
-          holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () => {
-            return runner.run({
-              projectId,
-              text: buildPromptText(),
-              binding,
-              turnId,
-              paused: Boolean(store.getBotState(projectId)?.paused),
-              beforeModelDispatch: coreHooks?.beforeModelDispatch,
-              onModelNotStarted: coreHooks?.onModelNotStarted,
-              ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
+        // 领取后立即续期，覆盖排队等待和执行。不要改成进闸门后才领取。
+        const { message, result } = await holdManagerEventLeases(
+          store,
+          projectId,
+          [claim],
+          { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS },
+          () =>
+            managerTurnGate.run(projectId, () => {
+              if (!managerEventClaimsStillHeld(store, projectId, [claim])) {
+                auditStaleManagerTurnLease(store, projectId, turnId)
+                throw new Error('MANAGER_LEASE_STALE')
+              }
+              return runner.run({
+                projectId,
+                text: buildPromptText(),
+                binding,
+                turnId,
+                paused: Boolean(store.getBotState(projectId)?.paused),
+                beforeModelDispatch: () => {
+                  if (!managerEventClaimsStillHeld(store, projectId, [claim])) {
+                    auditStaleManagerTurnLease(store, projectId, turnId)
+                    throw new Error('MANAGER_LEASE_STALE')
+                  }
+                  coreHooks?.beforeModelDispatch?.()
+                },
+                onModelNotStarted: coreHooks?.onModelNotStarted,
+                ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
+              })
             })
-          })
         )
         const outcome = managerTurnOutcome(result)
         if (outcome.kind === 'completed') {
@@ -1011,6 +1101,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         created.push(message)
         return created
       } catch (err) {
+        if (err instanceof Error && err.message === 'MANAGER_LEASE_STALE') {
+          return created
+        }
         // 回合抛出（运行时未绑定、CLI 启动失败等）：按原因分类记入事件，之后由事件检查重试或交人工
         // 幂等 BOT_SEND 在已派发后不交给后台事件自动重跑，由发送账本统一标记 uncertain。
         commitFailedManagerTurn(store, projectId, [claim], thrownManagerTurnOutcome(err), {
@@ -1145,9 +1238,9 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     goalText: string,
     planOptions?: GoalPlanOptions
   ): Promise<PlanPreview> {
-    const binding = store.getRuntimeBinding('coordinator', projectId)
-    if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
+    const resolvedBinding = resolveManagerRuntimeBinding(store, projectId)
+    if (!resolvedBinding.ok) {
+      throw new Error(resolvedBinding.reason)
     }
     return planAsync(projectId, goalText, planOptions)
   }
@@ -1160,10 +1253,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     projectId: string,
     goalText: string
   ): Promise<PlanPreview> {
-    const binding = store.getRuntimeBinding('coordinator', projectId)
-    if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
+    const resolvedBinding = resolveManagerRuntimeBinding(store, projectId)
+    if (!resolvedBinding.ok) {
+      throw new Error(resolvedBinding.reason)
     }
+    const binding = resolvedBinding.binding
     if (store.getBotState(projectId)?.paused) {
       throw new Error('项目已暂停，请先恢复执行后再基于已确认复盘规划下一轮。')
     }
@@ -1212,10 +1306,11 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const text = promptText.trim()
     if (!text) throw new Error('原需求为空，无法重新生成计划')
     if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
-    const binding = store.getRuntimeBinding('coordinator', projectId)
-    if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
+    const resolvedBinding = resolveManagerRuntimeBinding(store, projectId)
+    if (!resolvedBinding.ok) {
+      throw new Error(resolvedBinding.reason)
     }
+    const binding = resolvedBinding.binding
     if (store.getBotState(projectId)?.paused) {
       throw new Error('项目已暂停，请先恢复执行后再重新生成计划。')
     }

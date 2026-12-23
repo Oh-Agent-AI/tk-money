@@ -189,7 +189,7 @@ describe('Batch5 · U09 停用与孤儿作者', () => {
 })
 
 describe('Batch5 · Manager coordinator 与 runtime prefs 单源、全读者同源', () => {
-  it('team_member_runtime_prefs 为成员偏好权威并与 coordinator 项目绑定同事务同步，旧读取端全部兼容', () => {
+  it('Manager 引擎以 coordinator 项目绑定为权威，不再读写 manager 偏好', () => {
     const { store, projectId, managerId } = makeTempStore('b5-mgr-single-')
     const repo = createMemberProfileRepository(store)
 
@@ -199,18 +199,17 @@ describe('Batch5 · Manager coordinator 与 runtime prefs 单源、全读者同�
     expect(saved.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high' })
     expect(store.getRuntimeBinding('coordinator', projectId)).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-m', effort: 'high', scope: 'project' })
     expect(resolveMemberRuntimeForMember(store, { projectId, memberId: managerId })).toMatchObject({
-      priority: 3, runtimeId: 'cli_codex', modelOverride: 'gpt-m'
+      priority: 4, runtimeId: 'cli_codex', modelOverride: 'gpt-m'
     })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
 
-    // 反向：旧 coordinator 项目绑定入口写入 -> 成员 prefs 权威表与仓储详情同步
     store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', modelOverride: 'dsh-m', effort: 'low' })
-    expect(store.db.prepare('SELECT runtime_id, model_override, effort FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId))
-      .toEqual({ runtime_id: 'cli_dsh', model_override: 'dsh-m', effort: 'low' })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
     expect(repo.getDetail(projectId, managerId)?.runtimePreference).toMatchObject({ runtimeId: 'cli_dsh', modelOverride: 'dsh-m' })
 
     store.clearProjectRuntimeBinding(projectId, 'coordinator')
-    expect(repo.getDetail(projectId, managerId)?.runtimePreference).toBeNull()
     expect(store.getRuntimeBinding('coordinator', projectId).scope).not.toBe('project')
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference?.runtimeId ?? null).toBeNull()
   })
 
   it('Manager 与 Agent 资料在 Repository/Bot上下文/Planner/team group/MCP目录 读取完全一致', async () => {

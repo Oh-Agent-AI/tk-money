@@ -245,9 +245,11 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
 
   it('13.9 UI 精简后入口保留：项目目录与共享记忆归口项目设置，管家配置旧入口映射到成员资料', () => {
     const sidebar = readSrc('src/renderer/src/components/LeftSidebar.tsx')
-    for (const id of ['nav-project-group', 'nav-project-manager', 'nav-project-board', 'nav-agent-session']) {
+    for (const id of ['nav-project-group', 'nav-project-board', 'nav-agent-session']) {
       expect(sidebar, id).toContain(`data-testid="${id}"`)
     }
+    expect(sidebar).not.toContain('data-testid="nav-project-manager"')
+    expect(sidebar).toContain("setMainView('project-team')")
     const projectSettings = readSrc('src/renderer/src/components/settings/ProjectSettingsPanel.tsx')
     expect(projectSettings).toContain('ProjectDirectorySettingsSection')
     expect(projectSettings).toContain('ProjectMemorySettingsSection')

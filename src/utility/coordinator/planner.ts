@@ -37,6 +37,7 @@ import {
 import { ensureArtifactBindingShares, resolvePlanArtifactBindingsForConfirmation } from '../executor/artifact-binding-resolution'
 import { workflowTaskPlanBindings } from '../../shared/artifact-bindings'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
+import { currentTurnAudience } from '../bot/turn-audience'
 import { isResumableCliRuntime } from '../../shared/runtime-descriptors'
 import {
   ensureSessionAdapterVerified,
@@ -1526,7 +1527,8 @@ export async function previewPlanWithRuntime(
             jsonSchema: COORDINATOR_PLAN_JSON_SCHEMA,
             zodSchema: CoordinatorPlanCliSchema,
             timeoutMs: DEFAULT_TIMEOUT_MS,
-            phase: 'plan'
+            phase: 'plan',
+            turnAudience: currentTurnAudience(projectId) ?? 'team'
           })
         : await cliRunner({
             runtimeId: binding.runtimeId,

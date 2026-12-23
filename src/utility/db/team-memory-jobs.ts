@@ -257,6 +257,8 @@ function collectChatBatch(
     const taskId = row.task_id == null ? null : String(row.task_id)
     const visibility = String(row.visibility)
     const published = row.published_to_project_at != null
+    const audience = String(row.audience ?? 'team')
+    if (audience === 'control' || audience === 'private') continue
     let allowed = false
     if (audienceRef === 'project') {
       allowed = visibility === 'project' && published && !isRestrictedTask(store, taskId)
@@ -390,9 +392,10 @@ function collectMemberBatch(
     } else if (ref.kind === 'artifact') {
       text = `产物 ${ref.id} v${ref.version} 已登记版本`
     } else if (ref.kind === 'message') {
-      const m = store.db.prepare('SELECT body, visibility, published_to_project_at FROM team_messages WHERE id = ?').get(ref.id) as SqlRow | undefined
-      const visOk = m && (String(m.visibility) === 'project' && m.published_to_project_at != null || String(m.visibility) === 'task')
-      text = visOk ? `讨论消息：${String(m.body ?? '').slice(0, 240)}` : `可见消息引用 ${ref.id}`
+      const m = store.db.prepare('SELECT body, visibility, published_to_project_at, audience FROM team_messages WHERE id = ?').get(ref.id) as SqlRow | undefined
+      const audienceOk = m && String(m.audience ?? 'team') !== 'control' && String(m.audience ?? 'team') !== 'private'
+      const visOk = Boolean(audienceOk && m && (String(m.visibility) === 'project' && m.published_to_project_at != null || String(m.visibility) === 'task'))
+      text = visOk ? `讨论消息：${String(m!.body ?? '').slice(0, 240)}` : `可见消息引用 ${ref.id}`
     }
     promptSources.push({ ref, text })
   })

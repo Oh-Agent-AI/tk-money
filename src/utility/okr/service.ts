@@ -10,7 +10,7 @@ import type {
   Retrospective,
   UpdateKeyResultInput
 } from '../../shared/contracts'
-import { approveRetroAction, rejectRetroAction } from '../bot/messages'
+import { appendManagerMessage, approveRetroAction, rejectRetroAction } from '../bot/messages'
 import type { AdeStore } from '../db/store'
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
@@ -40,13 +40,13 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
   const postMessage: OkrPostMessage =
     options.postMessage ??
     ((input) =>
-      store.createBotMessage({
+      appendManagerMessage(store, {
         projectId: input.projectId,
-        role: 'bot',
         kind: input.kind,
         text: input.text,
         actions: input.actions ?? [],
-        retrospectiveId: input.retrospectiveId ?? null
+        retrospectiveId: input.retrospectiveId ?? null,
+        audience: 'team'
       }))
 
   function evaluationWindow(objective: Objective, kind: KrEvaluationKind): MetricWindow {

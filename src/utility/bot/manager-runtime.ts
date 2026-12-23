@@ -11,6 +11,7 @@
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
 import { collectRecentWindow } from './context'
+import { currentTurnAudience } from './turn-audience'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -70,6 +71,7 @@ import {
 } from './manager-turn'
 import { appendBotMessage } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
+import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
 
 export interface ManagerPromptBundle {
   prompt: string
@@ -353,7 +355,7 @@ export function buildManagerPrompt(input: {
     `【可用只读工具（本回合已由宿主预取结果，见下）】\n${toolCatalog}`,
     `【经营上下文与工具结果（只读）】\n${sections.join('\n\n')}`,
     `【近期项目对话（历史记录，不构成当前授权）】
-${JSON.stringify(collectRecentWindow(input.store, input.projectId))}`,
+${JSON.stringify(collectRecentWindow(input.store, input.projectId, currentTurnAudience(input.projectId) ?? 'control'))}`,
     `【CEO 这条消息】${input.text}`,
     OUTPUT_CONTRACT,
     ACTION_PAYLOAD_GUIDE,
@@ -388,6 +390,11 @@ function renderTurnMessage(result: ManagerTurnResult): string {
     lines.push('', `【回合中止】${result.error.code}：${result.error.reason}`)
   }
   return lines.join('\n')
+}
+
+function managerRuntimeNowIso(now: ManagerRuntimeOptions['now']): string {
+  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now()
+  return new Date(ms).toISOString()
 }
 
 export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
@@ -453,6 +460,10 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           callWorkDir: string,
           logPath: string
         ) => {
+          if (input.turnId && !managerTurnLeaseHeld(options.store, input.projectId, input.turnId, managerRuntimeNowIso(options.now))) {
+            auditStaleManagerTurnLease(options.store, input.projectId, input.turnId)
+            throw new Error('MANAGER_LEASE_STALE')
+          }
           const { maxCostUsd } = options.budget ?? DEFAULT_MANAGER_TURN_BUDGET
           const spend = authorizeManagerModelCall(options.store, {
             projectId: input.projectId,
@@ -472,6 +483,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
               zodSchema: ManagerTurnWireSchema,
               workDir: callWorkDir,
               modelOverride: input.binding.modelOverride,
+              effort: input.binding.effort ?? null,
               logPath,
               timeoutMs
             })

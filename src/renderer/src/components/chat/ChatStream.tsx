@@ -142,7 +142,10 @@ export function ChatStream() {
         <span className="ml-auto flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => useUiShellStore.getState().openRightPanel('bot')}
+            onClick={() => {
+              useUiShellStore.getState().setMainView('project-team')
+              useUiShellStore.getState().openRightPanel('bot')
+            }}
             className="px-2 py-0.5 rounded-md border border-border bg-surface text-fg-subtle hover:text-foreground cursor-pointer"
           >
             资料与引擎

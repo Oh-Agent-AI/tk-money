@@ -106,7 +106,7 @@ describe('D5-D 任务工作上下文快捷动作', () => {
 
     openTaskWorkProjectChat()
 
-    expect(useUiShellStore.getState().mainView).toBe('chat')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
     expect(useAdeStore.getState().selectedTaskId).toBeNull()
   })
 })

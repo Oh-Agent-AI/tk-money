@@ -10,9 +10,11 @@ import type {
 } from '@shared/team-contracts'
 import {
   buildTeamSendInput,
+  composerAudienceLabel,
   describeTeamReceipt,
   isVisibleProjectMessage,
   mergeTeamMessages,
+  messageAudienceLabel,
   resolveExplicitMentionIds,
   resolveTeamAuthor,
   useTeamStore
@@ -46,6 +48,7 @@ function makeMessage(overrides: Partial<TeamMessageView> = {}): TeamMessageView 
     revision: 1,
     mode: 'discuss',
     visibility: 'project',
+    audience: 'team',
     body: '正常讨论内容',
     replyToId: null,
     mentionIds: [],
@@ -363,6 +366,53 @@ describe('useTeamStore', () => {
     expect(
       resolveExplicitMentionIds([agentA.id, agentB.id, agentA.id, inactive.id, 'missing'], members)
     ).toEqual([agentA.id, agentB.id])
+    useTeamStore.getState().toggleMention('m-mgr')
+    expect(useTeamStore.getState().selectedMentionIds).toEqual([])
+  })
+
+  it('默认发送受众为 team，切到 private 后 payload 带 private；回复更窄消息时锁定受众', async () => {
+    const payloads: TeamSend[] = []
+    const privateParent = makeMessage({
+      id: 'msg-private',
+      seq: 2,
+      audience: 'private',
+      visibility: 'restricted',
+      publishedToProjectAt: null,
+      body: '仅 Manager 可见的提问'
+    })
+    installTeamMock({
+      list: async () => ({ items: [privateParent], hasMore: false }),
+      send: async (input) => {
+        payloads.push(input)
+        return makeReceipt()
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    expect(useTeamStore.getState().audience).toBe('team')
+    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('团队可读')
+    useTeamStore.getState().setDraft('公开提问')
+    await useTeamStore.getState().send()
+    expect(payloads[0]!.audience).toBe('team')
+
+    useTeamStore.getState().setAudience('private')
+    expect(composerAudienceLabel(useTeamStore.getState().audience)).toBe('仅 Manager 可见')
+    useTeamStore.getState().setDraft('私下问预算')
+    await useTeamStore.getState().send()
+    expect(payloads[1]!.audience).toBe('private')
+
+    expect(useTeamStore.getState().messages.map((m) => m.id)).toContain('msg-private')
+    useTeamStore.getState().setAudience('team')
+    useTeamStore.getState().setReplyTo('msg-private')
+    expect(useTeamStore.getState().audience).toBe('private')
+    expect(useTeamStore.getState().audienceFloor).toBe('private')
+    useTeamStore.getState().setAudience('team')
+    expect(useTeamStore.getState().audience).toBe('private')
+    useTeamStore.getState().setDraft('回复私密消息')
+    await useTeamStore.getState().send()
+    expect(payloads[2]).toMatchObject({ audience: 'private', replyToId: 'msg-private' })
+    expect(messageAudienceLabel('private')).toBe('仅 Manager 可见')
+    expect(messageAudienceLabel('control')).toBe('管理可见')
+    expect(isVisibleProjectMessage(privateParent)).toBe(true)
   })
 })
 
@@ -447,7 +497,8 @@ describe('team message pure helpers', () => {
       clientRequestId: 'r1',
       operationKind: 'message',
       text: '内容',
-      mode: 'discuss'
+      mode: 'discuss',
+      audience: 'team'
     })
   })
 

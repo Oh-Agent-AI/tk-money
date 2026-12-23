@@ -7,17 +7,26 @@ import {
   Gauge,
   Kanban,
   Loader2,
+  MoreHorizontal,
   X
 } from 'lucide-react'
 import type { ConversationRef, ChatMessage } from '@shared/chat/contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
 import { TEAM_MAX_MENTIONS, TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts'
+import { parseMessageAudience } from '@shared/orchestrator-audience'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useRuntimeSetupStore } from '@renderer/store/useRuntimeSetupStore'
-import { TEAM_SYNC_POLL_MS, describeTeamReceipt, useTeamStore } from '@renderer/store/useTeamStore'
+import {
+  TEAM_SYNC_POLL_MS,
+  PRIVATE_COMPOSER_HINT,
+  composerAudienceLabel,
+  describeTeamReceipt,
+  messageAudienceLabel,
+  useTeamStore
+} from '@renderer/store/useTeamStore'
 import {
   buildMemberChatTargetFromMember,
   buildStagedConversationQuote,
@@ -31,12 +40,14 @@ import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
 import { MemberRouteReceiptList, formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
-import { coordinatorHasAgent } from '../chat/agent-switcher-helpers'
+import { coordinatorHasAgent, findCoordinatorBinding } from '../chat/agent-switcher-helpers'
+import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
   type ProjectGroupMessageFilter
 } from '@shared/chat/group-filter'
 import { memberKindLabel, memberRoleLabel } from '../member/member-profile-helpers'
+import { LegacyPrivateChatArchive } from '../legacy-archive/LegacyPrivateChatArchive'
 
 const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -44,6 +55,10 @@ const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: strin
   { id: 'cards', label: '正式卡片' },
   { id: 'updates', label: '任务动态' }
 ]
+
+export function projectChatMentionCandidates(members: readonly TeamMemberView[]): TeamMemberView[] {
+  return members.filter((m) => m.status === 'active' && m.kind === 'agent')
+}
 
 export function openTeamTaskOnBoard(taskId: string): void {
   useUiShellStore.getState().openProjectBoard('board')
@@ -106,11 +121,16 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const requestReply = useTeamStore((s) => s.requestReply)
   const replyToId = useTeamStore((s) => s.replyToId)
   const taskContextId = useTeamStore((s) => s.taskId)
+  const composerAudience = useTeamStore((s) => s.audience)
+  const audienceFloor = useTeamStore((s) => s.audienceFloor)
+  const teamMessages = useTeamStore((s) => s.messages)
 
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [legacyArchiveOpen, setLegacyArchiveOpen] = useState(false)
   const [receiptsById, setReceiptsById] = useState<Record<string, MemberRouteReceipt[]>>({})
   const receiptsGenRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -220,8 +240,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   )
   const runningCount = projectTasks.filter((t) => t.status === 'running').length
   const activeMembers = members.filter((m) => m.status === 'active')
-  const mentionCandidates = activeMembers.filter((m) => m.kind !== 'user')
-  const agentDirectCandidates = activeMembers.filter((m) => m.kind === 'agent' || m.kind === 'manager')
+  const mentionCandidates = projectChatMentionCandidates(activeMembers)
+  const agentDirectCandidates = activeMembers.filter((m) => m.kind === 'agent')
+  const managerMember = members.find((m) => m.kind === 'manager') ?? null
+  const coordinatorBinding = findCoordinatorBinding(runtimeBindings)
+  const managerEngineLabel = coordinatorBinding
+    ? sessionRuntimeLabel(coordinatorBinding.runtimeId)
+    : '待配置'
   const visibleMessages = useMemo(
     () => filterProjectGroupMessages(messages, messageFilter),
     [messages, messageFilter]
@@ -258,6 +283,27 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     }
     return out
   }, [messages, messageById])
+
+  const teamMessageById = useMemo(() => new Map(teamMessages.map((m) => [m.id, m])), [teamMessages])
+  const messageMetaById = useMemo(() => {
+    const out: Record<string, { audienceLabel?: string | null; queueLabel?: string | null }> = {}
+    for (const m of messages) {
+      const team = teamMessageById.get(m.id) ?? teamMessageById.get(m.source.id)
+      const audience = team ? parseMessageAudience(team.audience, 'team') : null
+      const audienceLabel = messageAudienceLabel(audience)
+      let queueLabel: string | null = null
+      const receipts = receiptsById[m.id] ?? []
+      if (receipts.some((item) => item.status === 'queued' || item.status === 'processing' || item.status === 'stored')) {
+        queueLabel = '排队中'
+      }
+      if (lastReceipt?.messageId === m.id) {
+        if (lastReceipt.status === 'queued') queueLabel = '已排队'
+        else if (lastReceipt.reasonCode) queueLabel = lastReceipt.reasonCode
+      }
+      if (audienceLabel || queueLabel) out[m.id] = { audienceLabel, queueLabel }
+    }
+    return out
+  }, [lastReceipt, messages, receiptsById, teamMessageById])
 
   const memberMetaById = useMemo(() => {
     const out: Record<string, TranscriptMemberMeta> = {}
@@ -302,16 +348,34 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     )
     if (!staged || !member) return
     if (member.kind === 'manager') {
-      useUiShellStore.getState().setMainView('chat')
-    } else {
-      useUiShellStore.getState().openMemberChat(buildMemberChatTargetFromMember(member))
+      useTeamStore.getState().setReplyTo(message.id)
+      useTeamStore.getState().setQuoteAudienceFloor(
+        parseMessageAudience(teamMessageById.get(message.id)?.audience, 'team')
+      )
+      textareaRef.current?.focus()
+      return
     }
+    useUiShellStore.getState().openMemberChat(buildMemberChatTargetFromMember(member))
     useConversationQuoteStore.getState().stage(staged)
   }
 
+  const lockAudienceFromMessage = (message: ChatMessage): void => {
+    const team = teamMessageById.get(message.id) ?? teamMessageById.get(message.source.id)
+    const quotedId = message.quotedRef?.messageId
+    const quoted = quotedId ? teamMessageById.get(quotedId) : null
+    const floor = parseMessageAudience(team?.audience ?? quoted?.audience, 'team')
+    useTeamStore.getState().setQuoteAudienceFloor(floor)
+  }
+
   const handleDiscussInDirect = (message: ChatMessage): void => {
+    if (message.author.kind === 'manager') {
+      useTeamStore.getState().setReplyTo(message.id)
+      lockAudienceFromMessage(message)
+      textareaRef.current?.focus()
+      return
+    }
     const defaultTargetId = pickDefaultQuoteTargetMemberId(message, members)
-    if ((message.author.kind === 'agent' || message.author.kind === 'manager') && defaultTargetId) {
+    if (message.author.kind === 'agent' && defaultTargetId) {
       openQuoteInDirect(message, defaultTargetId)
       return
     }
@@ -335,8 +399,50 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     )
   }
 
+  const teamAudienceLocked = audienceFloor !== 'team'
   const composerContextSlot = (
     <>
+      <div className="flex flex-wrap items-center gap-2 text-[11px]" data-testid="team-audience-control">
+        <span className="text-fg-muted">当前受众</span>
+        <button
+          type="button"
+          data-testid="team-audience-team"
+          disabled={teamAudienceLocked}
+          onClick={() => useTeamStore.getState().setAudience('team')}
+          className={`px-2 py-0.5 rounded-md border cursor-pointer disabled:opacity-50 ${
+            composerAudience === 'team'
+              ? 'border-info-fg/50 bg-info-surface text-info-fg'
+              : 'border-border bg-surface text-fg-subtle'
+          }`}
+        >
+          团队可读
+        </button>
+        <button
+          type="button"
+          data-testid="team-audience-private"
+          onClick={() => useTeamStore.getState().setAudience('private')}
+          className={`px-2 py-0.5 rounded-md border cursor-pointer ${
+            composerAudience === 'private'
+              ? 'border-info-fg/50 bg-info-surface text-info-fg'
+              : 'border-border bg-surface text-fg-subtle'
+          }`}
+        >
+          仅 Manager 可见
+        </button>
+        <span data-testid="team-audience-label" className="text-fg-subtle">
+          {composerAudienceLabel(composerAudience)}
+        </span>
+      </div>
+      {composerAudience === 'private' && (
+        <p data-testid="team-private-hint" className="text-[11px] text-fg-muted px-0.5">
+          {PRIVATE_COMPOSER_HINT}
+        </p>
+      )}
+      {teamAudienceLocked && (
+        <p data-testid="team-audience-lock" className="text-[11px] text-fg-muted px-0.5">
+          回复或引用的消息受众更窄，输入框已锁定为{composerAudienceLabel(audienceFloor)}。
+        </p>
+      )}
       {!hasAgent && !engineNoticeDismissed && (
         <div
           data-testid="team-runtime-unconfigured"
@@ -382,7 +488,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           data-testid="quote-target-picker"
           className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs"
         >
-          <span className="text-fg-subtle">选择成员或管家继续讨论这条消息：</span>
+          <span className="text-fg-subtle">选择成员继续讨论这条消息：</span>
           {agentDirectCandidates.map((m) => {
             const defaultId = pickDefaultQuoteTargetMemberId(quotePickerMessage, members)
             return (
@@ -405,7 +511,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             )
           })}
           {agentDirectCandidates.length === 0 && (
-            <span className="text-[11px] text-fg-muted">暂无可私聊的成员</span>
+            <span className="text-[11px] text-fg-muted">暂无可选的 Agent</span>
           )}
           <button
             type="button"
@@ -424,9 +530,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     <div className="relative flex items-center gap-1.5 flex-wrap min-w-0">
       <button
         type="button"
-        onClick={() => setMentionMenuOpen((open) => !open)}
+        onClick={() => {
+          if (composerAudience === 'private') return
+          setMentionMenuOpen((open) => !open)
+        }}
+        disabled={composerAudience === 'private'}
         data-testid="team-mention-trigger"
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer disabled:opacity-50"
       >
         <AtSign className="w-3 h-3" />
         <span data-testid="team-default-target">
@@ -633,6 +743,24 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           ))}
         </div>
 
+        <button
+          type="button"
+          data-testid="team-manager-config"
+          aria-label="打开 Manager 配置"
+          onClick={() => {
+            if (managerMember) {
+              useUiShellStore.getState().openMemberInspector(projectId, managerMember.id)
+              return
+            }
+            useUiShellStore.getState().openGroupInspector(projectId)
+          }}
+          className="inline-flex items-center gap-1.5 min-w-0 max-w-[16rem] rounded-md px-2 py-1 hover:bg-hover cursor-pointer text-xs"
+        >
+          <span data-testid="team-manager-name" className="truncate">{displayBotName}</span>
+          <span data-testid="team-manager-engine" className="text-fg-muted shrink-0">{managerEngineLabel}</span>
+          <span className="text-info-fg shrink-0">配置</span>
+        </button>
+
         <div className="ml-auto flex items-center gap-1.5">
           {runningCount > 0 && (
             <button
@@ -657,6 +785,40 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
               预算未授权
             </button>
           )}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="team-more-menu"
+              aria-label="更多"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={() => setMoreMenuOpen((open) => !open)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              更多
+            </button>
+            {moreMenuOpen && (
+              <div
+                role="menu"
+                data-testid="team-more-menu-panel"
+                className="absolute right-0 top-full z-30 mt-1 min-w-[9.5rem] rounded-lg border border-border bg-panel p-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="team-legacy-archive-open"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setLegacyArchiveOpen(true)
+                  }}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:text-foreground hover:bg-hover cursor-pointer"
+                >
+                  旧私聊归档
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -705,13 +867,15 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           memberMetaById={memberMetaById}
           replyPreviewsById={replyPreviewsById}
           memberReceiptsById={receiptsById}
+          messageMetaById={messageMetaById}
           onReply={(msg) => {
             useTeamStore.getState().setReplyTo(msg.id)
+            lockAudienceFromMessage(msg)
             textareaRef.current?.focus()
           }}
           onDiscussInDirect={handleDiscussInDirect}
           onOpenMember={(memberId) => {
-            useUiShellStore.getState().openGroupInspector(projectId, memberId)
+            useUiShellStore.getState().openMemberInspector(projectId, memberId)
           }}
           onOpenTask={openTeamTaskOnBoard}
           emptyState={messageFilter === 'all' ? (
@@ -751,6 +915,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           />
         </div>
       </div>
+      {projectId && (
+        <LegacyPrivateChatArchive
+          projectId={projectId}
+          open={legacyArchiveOpen}
+          onClose={() => setLegacyArchiveOpen(false)}
+        />
+      )}
     </div>
   )
 }

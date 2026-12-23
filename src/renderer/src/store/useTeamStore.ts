@@ -1,6 +1,12 @@
 import { create } from 'zustand'
 import type { BotMessage } from '@shared/contracts'
 import {
+  audienceAtLeast,
+  DEFAULT_USER_MESSAGE_AUDIENCE,
+  parseMessageAudience,
+  type MessageAudience
+} from '@shared/orchestrator-audience'
+import {
   TEAM_MAX_MENTIONS,
   TEAM_PAGE_SIZE,
   type TeamMemberView,
@@ -19,7 +25,35 @@ export interface TeamDraftSession {
   requestReply: boolean
   replyToId: string | null
   taskId: string | null
+  audience: MessageAudience
+  audienceFloor: MessageAudience
   lastFailedAttempt: { clientRequestId: string; fingerprint: string } | null
+}
+
+export const PRIVATE_COMPOSER_HINT =
+  'Agent 看不到；公开回合不会参考；确认计划后，任务内容会对执行成员可见。'
+
+export function composerAudienceLabel(audience: MessageAudience): string {
+  if (audience === 'private') return '仅 Manager 可见'
+  if (audience === 'control') return '管理可见'
+  return '团队可读'
+}
+
+export function messageAudienceLabel(audience: MessageAudience | null | undefined): string | null {
+  if (audience === 'private') return '仅 Manager 可见'
+  if (audience === 'control') return '管理可见'
+  return null
+}
+
+export function isUserProjectChatMessage(message: TeamMessageView, projectId?: string | null): boolean {
+  if (projectId != null && message.projectId !== projectId) return false
+  if (message.visibility === 'project' && message.publishedToProjectAt !== null) return true
+  const audience = parseMessageAudience(message.audience, 'team')
+  return (
+    (audience === 'control' || audience === 'private') &&
+    message.visibility === 'restricted' &&
+    message.taskId == null
+  )
 }
 
 export type TeamAuthorKind = 'user' | 'manager' | 'agent' | 'system'
@@ -46,8 +80,7 @@ export function isVisibleProjectMessage(
   message: TeamMessageView,
   projectId?: string | null
 ): boolean {
-  if (projectId != null && message.projectId !== projectId) return false
-  return message.visibility === 'project' && message.publishedToProjectAt !== null
+  return isUserProjectChatMessage(message, projectId)
 }
 
 export function mergeTeamMessages(
@@ -74,7 +107,7 @@ export function resolveExplicitMentionIds(
   members: readonly TeamMemberView[]
 ): string[] {
   const activeIds = new Set(
-    members.filter((m) => m.status === 'active').map((m) => m.id)
+    members.filter((m) => m.status === 'active' && m.kind === 'agent').map((m) => m.id)
   )
   const unique: string[] = []
   for (const id of selectedMentionIds) {
@@ -93,16 +126,23 @@ export function buildTeamSendInput(input: {
   requestReply?: boolean
   replyToId?: string | null
   taskId?: string | null
+  audience?: MessageAudience
+  replyAudience?: MessageAudience | null
 }): TeamSend {
   const mentionIds = resolveExplicitMentionIds(input.mentionIds ?? [], input.members)
   const replyToId = input.replyToId?.trim() || null
   const taskId = input.taskId?.trim() || null
+  const requested = input.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE
+  const audience = input.replyAudience
+    ? audienceAtLeast(requested, input.replyAudience)
+    : requested
   return {
     projectId: input.projectId,
     clientRequestId: input.clientRequestId,
     operationKind: 'message',
     text: input.text.trim(),
     mode: 'discuss',
+    audience,
     ...(mentionIds.length > 0 ? { mentionIds } : {}),
     ...(mentionIds.length > 0 && input.requestReply === true ? { requestReply: true } : {}),
     ...(replyToId ? { replyToId } : {}),
@@ -223,6 +263,8 @@ function emptyDraftSession(): TeamDraftSession {
     requestReply: false,
     replyToId: null,
     taskId: null,
+    audience: DEFAULT_USER_MESSAGE_AUDIENCE,
+    audienceFloor: 'team',
     lastFailedAttempt: null
   }
 }
@@ -291,6 +333,8 @@ interface TeamStoreState extends TeamDraftSession {
   toggleMention: (memberId: string) => void
   setRequestReply: (requestReply: boolean) => void
   setReplyTo: (replyToId: string | null) => void
+  setAudience: (audience: MessageAudience) => void
+  setQuoteAudienceFloor: (audience: MessageAudience | null) => void
   setTaskContext: (taskId: string | null) => void
   clearSendFeedback: () => void
   send: (reconcile?: boolean) => Promise<TeamReceipt | null>
@@ -384,6 +428,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           requestReply: s.requestReply,
           replyToId: s.replyToId,
           taskId: s.taskId,
+          audience: s.audience,
+          audienceFloor: s.audienceFloor,
           lastFailedAttempt: s.lastFailedAttempt
         })
       }
@@ -392,7 +438,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         set({ ...initialState, botMessagesById: {} })
         return
       }
-      const restored = draftSessions.get(projectId) ?? emptyDraftSession()
+      const restored = {
+        ...emptyDraftSession(),
+        ...(draftSessions.get(projectId) ?? {})
+      }
       set({
         ...initialState,
         projectId,
@@ -606,7 +655,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       const member = get().members.find((m) => m.id === memberId)
       const current = get().selectedMentionIds
       const removing = current.includes(memberId)
-      if (!removing && member?.status !== 'active') return
+      if (!removing && (member?.status !== 'active' || member.kind !== 'agent')) return
+      if (!removing && get().audience === 'private') return
       const next = removing
         ? current.filter((id) => id !== memberId)
         : resolveExplicitMentionIds([...current, memberId], get().members)
@@ -631,7 +681,38 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
 
     setReplyTo: (replyToId) => {
       const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
-      set({ replyToId, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+      const parent = replyToId ? get().messages.find((m) => m.id === replyToId) : null
+      const floor = parent ? parseMessageAudience(parent.audience, 'team') : 'team'
+      const nextAudience = audienceAtLeast(get().audience, floor)
+      set({
+        replyToId,
+        audienceFloor: floor,
+        audience: nextAudience,
+        ...(nextAudience === 'private' ? { selectedMentionIds: [], requestReply: false } : {}),
+        ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {})
+      })
+    },
+
+    setAudience: (audience) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      const next = audienceAtLeast(audience, get().audienceFloor)
+      set({
+        audience: next,
+        ...(next === 'private' ? { selectedMentionIds: [], requestReply: false } : {}),
+        ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {})
+      })
+    },
+
+    setQuoteAudienceFloor: (audience) => {
+      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
+      const floor = audience ?? 'team'
+      const nextAudience = audienceAtLeast(get().audience, floor)
+      set({
+        audienceFloor: get().replyToId ? audienceAtLeast(get().audienceFloor, floor) : floor,
+        audience: nextAudience,
+        ...(nextAudience === 'private' ? { selectedMentionIds: [], requestReply: false } : {}),
+        ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {})
+      })
     },
 
     setTaskContext: (taskId) => {
@@ -661,6 +742,15 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       const sentReplyToId = get().replyToId
       const sentMentionsKey = JSON.stringify(normalizedMentionIds)
       const requestReply = get().requestReply
+      const parent = sentReplyToId ? get().messages.find((m) => m.id === sentReplyToId) : null
+      const replyAudience = parent
+        ? parseMessageAudience(parent.audience, 'team')
+        : get().audienceFloor
+      const sentAudience = audienceAtLeast(get().audience, replyAudience)
+      if (sentAudience === 'private' && normalizedMentionIds.length > 0) {
+        set({ sendError: '仅 Manager 可见的消息不能同时 @Agent' })
+        return null
+      }
       const buildPayload = (requestId: string): TeamSend =>
         buildTeamSendInput({
           projectId,
@@ -670,7 +760,9 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           members: get().members,
           requestReply,
           replyToId: sentReplyToId,
-          taskId: sentTaskId
+          taskId: sentTaskId,
+          audience: sentAudience,
+          replyAudience
         })
       const { clientRequestId: _omit, ...rest } = buildPayload('fingerprint')
       void _omit
@@ -750,6 +842,9 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           ...(draftUnchanged && replyUnchanged ? { replyToId: null } : {}),
           ...(draftUnchanged && mentionsUnchanged
             ? { selectedMentionIds: [], requestReply: false }
+            : {}),
+          ...(draftUnchanged && replyUnchanged
+            ? { audience: DEFAULT_USER_MESSAGE_AUDIENCE, audienceFloor: 'team' as const }
             : {})
         })
         await get().syncChanges()

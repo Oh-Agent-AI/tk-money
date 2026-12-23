@@ -37,6 +37,7 @@ import { DirectSessionBanner } from './DirectSessionBanner'
 import { SessionListSidebar } from './SessionListSidebar'
 import { SessionDetailHeader } from './SessionDetailHeader'
 import { SessionLiveTurnSlot } from './SessionLiveTurnSlot'
+import { LegacyPrivateChatArchive } from '@renderer/components/legacy-archive/LegacyPrivateChatArchive'
 import {
   appendLiveStreamDelta,
   clearSessionLiveStream,
@@ -87,6 +88,7 @@ export function AgentSessionPanel() {
   const [model, setModel] = useState('')
   const turnStartedAtRef = useRef<Record<string, number>>({})
   const [listOverride, setListOverride] = useState<boolean | null>(null)
+  const [legacyArchiveOpen, setLegacyArchiveOpen] = useState(false)
   const [viewWidth, setViewWidth] = useState(0)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [liveStreams, setLiveStreams] = useState<Record<string, SessionLiveStreamText>>({})
@@ -613,7 +615,15 @@ export function AgentSessionPanel() {
         onSelect={openSession}
         onConfirmDeleteChange={setConfirmDeleteId}
         onDelete={(id) => void handleDelete(id)}
+        onOpenLegacyArchive={() => setLegacyArchiveOpen(true)}
       />
+      {selectedProjectId && (
+        <LegacyPrivateChatArchive
+          projectId={selectedProjectId}
+          open={legacyArchiveOpen}
+          onClose={() => setLegacyArchiveOpen(false)}
+        />
+      )}
 
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
         {direct && liveDirect && (

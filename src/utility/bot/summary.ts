@@ -5,6 +5,8 @@ import { extractJsonValue } from '../runtime/cli-runner'
 import { runtimeDisplayName } from './conversation'
 import { appendBotMessage } from './messages'
 import type { BotTurnSessionPort } from './turn'
+import { currentTurnAudience } from './turn-audience'
+import type { MessageAudience } from '../../shared/orchestrator-audience'
 
 // ==================== 换会话前让 Agent 写摘要（spec 5.4） ====================
 //
@@ -75,6 +77,8 @@ export interface SummarizeBeforeRotateInput {
   /** 旧会话（即将被关闭的那条） */
   sessionId: string
   binding: RuntimeBinding
+  /** 摘要受众等于本会话上限；缺省按宿主回合，再缺省 team。 */
+  turnAudience?: MessageAudience
 }
 
 /**
@@ -84,6 +88,7 @@ export interface SummarizeBeforeRotateInput {
  */
 export async function summarizeBeforeRotate(input: SummarizeBeforeRotateInput): Promise<void> {
   const { store, sessions, projectId, sessionId, binding } = input
+  const audience = input.turnAudience ?? currentTurnAudience(projectId) ?? 'team'
   try {
     if (!store.getAppSettings().botSummarize) {
       return
@@ -113,7 +118,8 @@ export async function summarizeBeforeRotate(input: SummarizeBeforeRotateInput): 
         projectId,
         kind: 'summary',
         text: `这一段没有生成摘要（${summarizeFailureReason(err)}）`,
-        generatedBy: null
+        generatedBy: null,
+        audience
       })
     } catch {
       // 摘要行写不进库也不能挡换会话
@@ -129,7 +135,8 @@ export async function summarizeBeforeRotate(input: SummarizeBeforeRotateInput): 
       generatedBy: runtimeDisplayName(
         binding.runtimeId,
         sendResult?.modelUsed ?? binding.modelOverride
-      )
+      ),
+      audience
     })
   } catch {
     // 摘要行写不进库也不能挡换会话

@@ -298,29 +298,36 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
 })
 
 describe('复审阻断6/7/8/9：Manager Runtime 单源、私聊作者、Run endpointId 与群 summary', () => {
-  it('syncCoordinatorMemberRuntimePref 只在 coordinator 调用；外部 coordinator 变更清 endpointId 并增 revision，research/creative 不影响 Manager', () => {
+  it('Manager 引擎写入 coordinator 绑定；未使用的 endpoint 被拒绝，research/creative 不影响 Manager', () => {
     const { store, projectId, managerId } = makeStore('fx-sync-coord-')
     const repo = createMemberProfileRepository(store)
-    const initial = repo.saveRuntimePreference({
+    expect(() => repo.saveRuntimePreference({
       projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: 'ep-mgr-1'
-    })
-    const prefRow = () => store.db.prepare('SELECT runtime_id, model_override, effort, endpoint_id, revision FROM team_member_runtime_prefs WHERE member_id = ?')
-      .get(managerId) as { runtime_id: string; endpoint_id: string | null; revision: number }
+    })).toThrow(/还不能真正使用绑定 endpoint/)
 
-    const revBefore = prefRow().revision
+    const initial = repo.saveRuntimePreference({
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: null
+    })
+    expect(initial.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'mgr-model', endpointId: null })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
+
+    store.db.prepare(
+      "UPDATE project_runtime_bindings SET endpoint_id = 'ep-kept' WHERE project_id = ? AND agent_role = 'coordinator'"
+    ).run(projectId)
     store.setRuntimeBinding({ projectId, agentRole: 'research', runtimeId: 'cli_dsh', modelOverride: 'r-model' })
     store.setRuntimeBinding({ projectId, agentRole: 'creative', runtimeId: 'cli_claude' })
-    expect(prefRow()).toMatchObject({ runtime_id: 'cli_codex', endpoint_id: 'ep-mgr-1', revision: revBefore })
-    expect(initial.runtimePreference?.endpointId).toBe('ep-mgr-1')
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference).toMatchObject({
+      runtimeId: 'cli_codex', modelOverride: 'mgr-model', endpointId: 'ep-kept'
+    })
 
-    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', modelOverride: 'ext-model', effort: 'low' })
-    const afterExternal = prefRow()
-    expect(afterExternal).toMatchObject({ runtime_id: 'cli_dsh', model_override: 'ext-model', effort: 'low', endpoint_id: null })
-    expect(afterExternal.revision).toBe(revBefore + 1)
-    expect(repo.getDetail(projectId, managerId)?.runtimePreference?.endpointId).toBeNull()
+    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', modelOverride: 'ext-model', effort: 'low' })
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference).toMatchObject({
+      runtimeId: 'cli_codex', modelOverride: 'ext-model', effort: 'low', endpointId: 'ep-kept'
+    })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
 
     store.clearProjectRuntimeBinding(projectId, 'research')
-    expect(prefRow().runtime_id).toBe('cli_dsh')
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference?.runtimeId).toBe('cli_codex')
   })
 
   it('Manager bot direct 作者使用真实 manager memberId/displayName 且可打开资料；无成员上下文不伪造', () => {

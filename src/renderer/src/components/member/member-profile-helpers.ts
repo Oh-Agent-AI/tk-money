@@ -374,8 +374,9 @@ export function memberProfileChatAction(
   | { kind: 'bot_chat' }
   | { kind: 'agent_direct'; target: MemberChatTarget }
   | null {
-  if (detail.status !== 'active' || !detail.capabilities.canStartDirectChat) return null
+  if (detail.status !== 'active') return null
   if (detail.kind === 'manager') return { kind: 'bot_chat' }
+  if (!detail.capabilities.canStartDirectChat) return null
   if (detail.kind !== 'agent') return null
   return {
     kind: 'agent_direct',

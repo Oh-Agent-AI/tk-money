@@ -10,7 +10,6 @@ import { LeftSidebar } from './components/LeftSidebar'
 import { ProjectTeamChatPanel } from './components/board/ProjectTeamChatPanel'
 import { ProjectBoardView } from './components/board/ProjectBoardView'
 import { GlobalPortfolioBoard } from './components/board/GlobalPortfolioBoard'
-import { ChatStream } from './components/chat/ChatStream'
 import { AgentSessionPanel } from './components/agent-session/AgentSessionPanel'
 import { GlobalAssetLibrary } from './components/library/GlobalAssetLibrary'
 import { RightPanel } from './components/right-panel/RightPanel'
@@ -25,7 +24,7 @@ import { ProjectSwitchGuardModal } from './components/settings/ProjectSwitchGuar
 import { RuntimeOnboardingWizard } from './components/settings/RuntimeOnboardingWizard'
 import { useRuntimeSetupStore } from './store/useRuntimeSetupStore'
 
-/** 中栏主画布：项目外看全局，项目内看管家、独立项目群、看板（含目标与考核）和 Agent 会话 */
+/** 中栏主画布：项目外看全局，项目内看项目聊天、看板（含目标与考核）和 Agent 会话 */
 export function MainCanvas({ view }: { view: MainWorkspaceView }) {
   switch (view) {
     case 'global-board':
@@ -33,7 +32,7 @@ export function MainCanvas({ view }: { view: MainWorkspaceView }) {
     case 'asset-library':
       return <GlobalAssetLibrary />
     case 'chat':
-      return <ChatStream />
+      return <ProjectTeamChatPanel />
     case 'project-team':
       return <ProjectTeamChatPanel />
     case 'project-board':
@@ -97,6 +96,13 @@ export function App() {
   useEffect(() => {
     void bootstrap()
   }, [bootstrap])
+
+  useEffect(() => {
+    const shell = useUiShellStore.getState()
+    if (shell.mainView === 'chat') {
+      shell.setMainView('project-team')
+    }
+  }, [])
 
   useEffect(() => {
     if (!utilityReady || loading) return

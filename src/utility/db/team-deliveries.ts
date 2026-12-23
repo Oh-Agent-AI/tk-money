@@ -29,6 +29,7 @@ import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { getWorkerScopeStopBlockReason, listWorkerScopes } from './worker-collaboration'
 import { getWorkOrderTaskLink } from './work-orders'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { parseMessageAudience } from '../../shared/orchestrator-audience'
 
 export const TEAM_AUTO_ROUND_LIMIT_REASON = 'AUTO_ROUND_LIMIT'
 export const TEAM_DEFAULT_CONTEXT_FALLBACK = TEAM_DEFAULT_CONTEXT_KEY
@@ -300,6 +301,19 @@ export function memberCanAccessTask(
   return true
 }
 
+/** Agent 可读正文：control/private 永不还原；指针行从 bot_messages 取团队可读正文。 */
+export function agentReadableTeamBody(store: AdeStore, row: SqlRow): string {
+  const audience = parseMessageAudience(row.audience, 'team')
+  if (audience === 'control' || audience === 'private') return ''
+  if (row.body != null && String(row.body).trim() !== '') return String(row.body)
+  if (String(row.source_kind) === 'bot_message' && row.source_id != null) {
+    const bot = store.getBotMessage(String(row.source_id))
+    if (!bot || bot.audience !== 'team' || bot.conversationKey == null) return ''
+    return bot.text
+  }
+  return row.body == null ? '' : String(row.body)
+}
+
 /** 与 team-work-context 同一可见性口径的消息行可见性判定。 */
 export function canMemberSeeMessageRow(
   store: AdeStore,
@@ -314,6 +328,9 @@ export function canMemberSeeMessageRow(
   const mentions = parseJsonArray<string>(row.mention_ids_json)
   const authorId = row.author_member_id == null ? null : String(row.author_member_id)
   const principalId = String(row.principal_id ?? '')
+  const audience = parseMessageAudience(row.audience, 'team')
+  // Agent 读不到 control/private。受限任务授权也不能靠旧规则打开这些主会话行。
+  if (audience === 'control' || audience === 'private') return false
   if (visibility === 'project' && row.published_to_project_at != null) {
     if (isRestrictedTaskRow(store, taskId)) {
       return taskId !== null && grantedRestrictedTaskIds.includes(taskId)
@@ -373,8 +390,15 @@ function resolveDeliveryContextKey(
     if (byTask) return normalizeTeamContextKey(byTask.contextKey)
     return normalizeTeamContextKey(`task:${taskId}`)
   }
-  const preferred = contexts.find((c) => c.contextKey === TEAM_DEFAULT_CONTEXT_KEY) ?? contexts[0]
-  return normalizeTeamContextKey(preferred?.contextKey ?? TEAM_DEFAULT_CONTEXT_FALLBACK)
+  const preferred = contexts.find((c) => c.contextKey === TEAM_DEFAULT_CONTEXT_KEY)
+  if (preferred) return normalizeTeamContextKey(preferred.contextKey)
+  // 缺少 default 时不取 contexts[0]，避免群投递落入任务会话。
+  // 仅当唯一剩余上下文是非任务的工作上下文时沿用它。
+  const workContexts = contexts.filter(
+    (c) => c.taskId == null && !c.contextKey.startsWith('task:')
+  )
+  if (workContexts.length === 1) return normalizeTeamContextKey(workContexts[0]!.contextKey)
+  return normalizeTeamContextKey(TEAM_DEFAULT_CONTEXT_FALLBACK)
 }
 
 /**
@@ -1690,7 +1714,7 @@ export class TeamDeliveryEngine {
       ? store.db.prepare('SELECT display_name, kind FROM team_members WHERE id = ?').get(authorId) as { display_name?: string; kind?: string } | undefined
       : undefined
     const authorName = authorRow?.display_name ?? '成员'
-    const body = message.body == null ? '' : String(message.body)
+    const body = agentReadableTeamBody(store, message)
 
     let parentSection = ''
     if (message.reply_to_id != null) {
@@ -1705,7 +1729,7 @@ export class TeamDeliveryEngine {
           const pName = pAuthor
             ? (store.db.prepare('SELECT display_name FROM team_members WHERE id = ?').get(pAuthor) as { display_name?: string } | undefined)?.display_name ?? '成员'
             : '系统'
-          parentSection = `\n<parent-message id="${String(parent.id)}">\n${escapeXml(pName)}：${escapeXml(String(parent.body ?? '').slice(0, 1000))}\n</parent-message>`
+          parentSection = `\n<parent-message id="${String(parent.id)}">\n${escapeXml(pName)}：${escapeXml(agentReadableTeamBody(store, parent).slice(0, 1000))}\n</parent-message>`
         }
       }
     }
@@ -1742,9 +1766,16 @@ export class TeamDeliveryEngine {
       }
 
       const buildCandidateEntry = (item: (typeof deltaItems)[number], index: number) => {
+        let sourceText = String(item.text ?? '')
+        if (item.kind !== 'invalidated' && item.messageId && sourceText.trim() === '') {
+          const pointer = store.db
+            .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+            .get(item.messageId, delivery.projectId) as SqlRow | undefined
+          if (pointer) sourceText = agentReadableTeamBody(store, pointer)
+        }
         const rawText = item.kind === 'invalidated'
           ? '[原消息已撤回或超出可见范围]'
-          : String(item.text ?? '').slice(0, 300)
+          : sourceText.slice(0, 300)
         const speaker = item.authorName?.trim()
           || (item.authorMemberId ? resolveMemberName(item.authorMemberId) : '系统')
         let mentionSuffix = ''

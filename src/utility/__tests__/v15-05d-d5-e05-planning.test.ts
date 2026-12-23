@@ -158,7 +158,9 @@ function postPlanCard(store: AdeStore, preview: PlanPreview): { botMessage: BotM
     kind: 'plan',
     text: preview.summary,
     plan: preview,
-    actions: [confirmPlanAction()]
+    actions: [confirmPlanAction()],
+    audience: 'team',
+    conversationKey: `group:${preview.projectId}`
   })
   store.setBotPendingPlanToken(preview.projectId, preview.previewToken)
   const projected = projectBotMessagesToTeam(store, preview.projectId, [botMessage])[0]!
@@ -235,7 +237,9 @@ describe('D5-E E5 群内规划与正式决策留痕（T19–T24、T43–T44）',
       role: 'bot',
       kind: 'needs_you',
       text: '请审批发布',
-      actions: [approvalAction]
+      actions: [approvalAction],
+      audience: 'team',
+      conversationKey: `group:${projectId}`
     })
     projectBotMessagesToTeam(store, projectId, [approvalCard])
 

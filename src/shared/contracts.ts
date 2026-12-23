@@ -192,6 +192,7 @@ export interface SetRuntimeBindingInput {
   modelOverride?: string | null
   /** 不传 = 保留现有值（切换运行时时会清空）；传 null/'' = 显式用默认 */
   effort?: string | null
+  endpointId?: string | null
   mediaRuntimeId?: RuntimeProviderId | null
   enableAiMediaGen?: boolean
   /** 传入则写入该项目的覆盖；不传则改全局默认 */
@@ -876,7 +877,7 @@ export interface AgentRun {
 
 // ==================== Agent Sessions（常驻会话） ====================
 
-export type AgentSessionStatus = 'active' | 'closed' | 'failed'
+export type AgentSessionStatus = 'active' | 'closed' | 'failed' | 'retired_legacy'
 
 export type AgentSessionEventType =
   | 'text'
@@ -1664,6 +1665,9 @@ export interface BotMessage {
   retrospectiveId: string | null
   // 由外部 Agent 生成时记下“Agent · 模型”；内置规则生成的消息为 null
   generatedBy: string | null
+  /** 项目聊天会话键；NULL 表示旧私聊归档，模型不读。读库时总会填上。 */
+  conversationKey?: string | null
+  audience?: import('./orchestrator-audience').MessageAudience
 }
 
 export interface BotStatus {

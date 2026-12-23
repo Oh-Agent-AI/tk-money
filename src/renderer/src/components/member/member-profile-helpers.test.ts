@@ -209,8 +209,8 @@ describe('D5D 权限/停用规则、私聊动作与连续性文案', () => {
     })
   })
 
-  it('Manager 走管家私聊、Agent 恢复 direct 私聊、停用/负责人无发消息入口', () => {
-    const mgr = detail({ kind: 'manager', capabilities: caps({ canDeactivate: false }) })
+  it('Manager 回到项目聊天、Agent 恢复 direct 私聊、停用/负责人无发消息入口', () => {
+    const mgr = detail({ kind: 'manager', capabilities: caps({ canDeactivate: false, canStartDirectChat: false }) })
     expect(memberProfileChatAction('p1', mgr)).toEqual({ kind: 'bot_chat' })
     const agent = detail({ kind: 'agent' })
     expect(memberProfileChatAction('p1', agent)).toEqual({

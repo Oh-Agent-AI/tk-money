@@ -792,7 +792,7 @@ export const useAdeStore = create<AdeState>((set, get) => {
       set({ centerView: view })
       const shell = useUiShellStore.getState()
       if (view === 'chat') {
-        shell.setMainView('chat')
+        shell.setMainView('project-team')
       } else if (view === 'agent-session') {
         shell.setMainView('agent-session')
       } else if (view === 'board') {

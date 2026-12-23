@@ -320,7 +320,8 @@ describe('U16 · 项目群保持独立 mainView=project-team，不嵌回看板�
 
     const sidebarHtml = renderWithStores(createElement(LeftSidebar))
     expect(sidebarHtml).toContain('data-testid="nav-project-group"')
-    expect(sidebarHtml).toContain('项目群')
+    expect(sidebarHtml).toContain('项目聊天')
+    expect(sidebarHtml).not.toContain('data-testid="nav-project-manager"')
 
     useUiShellStore.getState().setMainView('project-team')
     expect(useUiShellStore.getState().mainView).toBe('project-team')

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { Task } from '@shared/contracts'
 import type { ConversationRef } from '@shared/chat/contracts'
-import type { TaskTimelineFilter } from '@shared/team-contracts'
+import type { TaskTimelineFilter, TeamMessageView } from '@shared/team-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { formatDateTime } from './meta'
 import { TaskDiscussionController } from './task-discussion-controller'
@@ -10,6 +10,13 @@ import { ConversationComposer } from '../chat/ConversationComposer'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { memberRoleLabel } from '../member/member-profile-helpers'
+import {
+  PUBLISH_TO_PROJECT_LABEL,
+  canPublishTaskDiscussionMessage,
+  loadTaskDiscussionMessageIndex,
+  publishTargetMessageId,
+  publishTaskDiscussionMessage
+} from './task-discussion-publish'
 
 const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -69,10 +76,31 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
   }, [directoryMembers])
   const reloadTranscriptRef = useRef(transcript.reload)
   reloadTranscriptRef.current = transcript.reload
+  const [publishIndex, setPublishIndex] = useState<Record<string, TeamMessageView>>({})
+  const [publishingId, setPublishingId] = useState<string | null>(null)
+  const [publishError, setPublishError] = useState<string | null>(null)
+
+  const reloadPublishIndex = async (): Promise<void> => {
+    if (typeof window === 'undefined' || !window.ade?.team?.list) {
+      setPublishIndex({})
+      return
+    }
+    try {
+      const index = await loadTaskDiscussionMessageIndex(
+        (input) => window.ade.team.list(input),
+        task.projectId,
+        task.id
+      )
+      setPublishIndex(index)
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : '读取任务讨论公开状态失败')
+    }
+  }
 
   useEffect(() => {
     void controller.mountOrSync(task.projectId, task.id)
     void reloadTranscriptRef.current()
+    void reloadPublishIndex()
   }, [controller, task.projectId, task.id, task.status, task.updatedAt, task.targetArtifactId])
 
   useEffect(() => () => controller.dispose(), [controller])
@@ -83,6 +111,29 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
   const handleSend = async (reconcile = false): Promise<void> => {
     await controller.send(reconcile)
     await reloadTranscriptRef.current()
+    await reloadPublishIndex()
+  }
+
+  const handlePublish = async (messageId: string): Promise<void> => {
+    if (!window.ade?.team?.publishReference) {
+      setPublishError('公开到项目聊天接口不可用')
+      return
+    }
+    setPublishingId(messageId)
+    setPublishError(null)
+    const result = await publishTaskDiscussionMessage({
+      projectId: task.projectId,
+      taskId: task.id,
+      messageId,
+      publish: (input) => window.ade.team.publishReference(input)
+    })
+    setPublishingId(null)
+    if (!result.ok) {
+      setPublishError(result.error)
+      return
+    }
+    await reloadTranscriptRef.current()
+    await reloadPublishIndex()
   }
 
   return (
@@ -126,6 +177,25 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
               currentTaskId={task.id}
               memberMetaById={memberMetaById}
               onOpenTask={(taskId) => useAdeStore.getState().selectTask(taskId)}
+              renderMessageFooter={(message) => {
+                const messageId = publishTargetMessageId(message)
+                if (!messageId || !canPublishTaskDiscussionMessage(publishIndex[messageId], task.id)) {
+                  return null
+                }
+                return (
+                  <div className="mt-1">
+                    <button
+                      type="button"
+                      data-testid={`task-publish-${messageId}`}
+                      disabled={publishingId === messageId}
+                      onClick={() => void handlePublish(messageId)}
+                      className="text-[10px] text-info-fg hover:underline cursor-pointer disabled:opacity-60"
+                    >
+                      {publishingId === messageId ? '公开中…' : PUBLISH_TO_PROJECT_LABEL}
+                    </button>
+                  </div>
+                )
+              }}
               emptyState={
                 !transcript.loading ? (
                   <p className="text-[10px] text-fg-muted py-2 text-center">暂无讨论或动态。</p>
@@ -134,6 +204,11 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
             />
           {transcript.error && (
             <p className="px-2 py-1 text-[10px] text-danger-fg border-t border-border">{transcript.error}</p>
+          )}
+          {publishError && (
+            <p className="px-2 py-1 text-[10px] text-danger-fg border-t border-border" data-testid="task-publish-error">
+              {publishError}
+            </p>
           )}
           <div className="p-2 border-t border-border">
             <ConversationComposer

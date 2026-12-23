@@ -17,6 +17,7 @@ import { getProjectWorkflowHost } from '../executor/workflow-host'
 import { reopenWorkflowTaskForAdvance, workflowAdvanceDependencyReason } from '../executor/workflow-start'
 import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
+import { currentTurnAudience } from './turn-audience'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
 import {
   createWorkflowDecisionConfirmationLookup,
@@ -404,7 +405,10 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
       }
       const section = args.section ?? 'all'
       const rendered = renderContextAsText(
-        buildConversationContext(store, projectId, { recent: 'none' })
+        buildConversationContext(store, projectId, {
+          recent: 'none',
+          turnAudience: currentTurnAudience(projectId) ?? 'team'
+        })
       )
       const content =
         section === 'all' ? rendered.trim() : renderProjectSection(rendered, section)

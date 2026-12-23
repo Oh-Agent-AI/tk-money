@@ -19,7 +19,8 @@ export const TEAM_SEND_ALLOWED_KEYS = [
   'artifactRefs',
   'publishToProject',
   'requestReply',
-  'mode'
+  'mode',
+  'audience'
 ] as const
 
 export type TeamMode = 'discuss' | 'ask' | 'notice'
@@ -39,6 +40,8 @@ export interface TeamSend {
   publishToProject?: boolean
   requestReply?: boolean
   mode?: TeamMode
+  /** 用户选择的受众。缺省由宿主使用 DEFAULT_USER_MESSAGE_AUDIENCE。模型不能自报。 */
+  audience?: import('./orchestrator-audience').MessageAudience
 }
 
 export type TeamReceiptStatus = 'stored' | 'queued' | 'needs_target' | 'blocked'
@@ -82,6 +85,7 @@ export interface TeamMessageView {
   revision: number
   mode: TeamMode
   visibility: TeamVisibility
+  audience?: import('./orchestrator-audience').MessageAudience
   body: string | null
   replyToId: string | null
   mentionIds: string[]
