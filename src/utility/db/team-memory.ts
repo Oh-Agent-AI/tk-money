@@ -1853,8 +1853,8 @@ function buildBriefMembers(
     const taskIds = new Set<string>()
     for (const c of contexts) if (c.task_id != null) taskIds.add(String(c.task_id))
     const assignedRows = store.db
-      .prepare('SELECT id, status, title, error_message, blocked_reason FROM tasks WHERE project_id = ? AND assignee = ?')
-      .all(projectId, memberId) as SqlRow[]
+      .prepare('SELECT id, status, title, error_message, blocked_reason FROM tasks WHERE project_id = ? AND (assignee_member_id = ? OR (assignee_member_id IS NULL AND assignee = ?))')
+      .all(projectId, memberId, memberId) as SqlRow[]
     for (const t of assignedRows) {
       if (taskSourceAccess(store, String(t.id), viewer).allowed) taskIds.add(String(t.id))
     }
@@ -1884,8 +1884,8 @@ function buildBriefMembers(
     })
     const digests = digestsPage.deniedReason ? [] : digestsPage.items
     const hasRuns = Boolean(store.db
-      .prepare('SELECT 1 FROM agent_runs WHERE project_id = ? AND task_id IN (SELECT id FROM tasks WHERE project_id = ? AND assignee = ?) LIMIT 1')
-      .get(projectId, projectId, memberId))
+      .prepare('SELECT 1 FROM agent_runs WHERE project_id = ? AND task_id IN (SELECT id FROM tasks WHERE project_id = ? AND (assignee_member_id = ? OR (assignee_member_id IS NULL AND assignee = ?))) LIMIT 1')
+      .get(projectId, projectId, memberId, memberId))
     const activeSession = Boolean(store.db
       .prepare("SELECT 1 FROM agent_sessions WHERE project_id = ? AND member_id = ? AND status = 'active' LIMIT 1")
       .get(projectId, memberId))

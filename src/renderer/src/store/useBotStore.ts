@@ -13,9 +13,12 @@ import {
 import { reduceLiveTurn, type LiveTurnState } from './live-turn'
 import type { SendState } from '@shared/chat/send-contract'
 import { ChatSendAttemptRegistry } from './chat-send-attempts'
+import type { QuotedMessageRef } from '@shared/chat/contracts'
 
 const MESSAGE_LIMIT = 200
 const sendAttempts = new ChatSendAttemptRegistry()
+const sendTextsByProject = new Map<string, string>()
+const sendQuotesByProject = new Map<string, QuotedMessageRef | null>()
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let pollProjectId: string | null = null
@@ -57,7 +60,8 @@ interface BotStoreState {
   send: (
     projectId: string,
     text: string,
-    reconcile?: boolean
+    reconcile?: boolean,
+    quotedMessageRef?: QuotedMessageRef | null
   ) => Promise<{ state: SendState; submittedText: string }>
   noteDraftEdit: () => void
   act: (projectId: string, messageId: string, actionId: string, note?: string) => Promise<void>
@@ -286,18 +290,47 @@ export const useBotStore = create<BotStoreState>((set, get) => {
       }
     },
 
-    send: async (projectId, text, reconcile = false) => {
+    send: async (projectId, text, reconcile = false, quotedMessageRef = null) => {
       const existingAttempt = reconcile ? sendAttempts.get(projectId) : null
-      const submittedText = existingAttempt?.fingerprint ?? text.trim()
-      if (reconcile && !existingAttempt) return { state: get().sendState, submittedText }
-      if (!submittedText || get().sending) return { state: get().sendState, submittedText }
-      if (get().sendState === 'uncertain' && !reconcile) {
-        return { state: 'uncertain', submittedText }
+      if (reconcile && !existingAttempt) {
+        // 渲染进程刷新丢失本地 attempt：只安全降级刷新消息并解锁，绝不自动重发
+        const seq = requestSeq
+        const token = sendToken
+        sendAttempts.clear(projectId)
+        sendTextsByProject.delete(projectId)
+        sendQuotesByProject.delete(projectId)
+        set((s) => ({ messages: removePendingUserMessages(s.messages) }))
+        try {
+          await fetchMessages(projectId, seq)
+        } catch {
+          // 拉取失败仍复位本地发送态，后续轮询或手动刷新补齐
+        }
+        if (seq === requestSeq && token === sendToken) {
+          set({ sending: false, sendState: 'draft', error: null, liveTurn: null })
+        }
+        return { state: get().sendState, submittedText: text.trim() }
       }
-      const trimmed = submittedText
+      const trimmed = existingAttempt
+        ? (sendTextsByProject.get(projectId) ?? text.trim())
+        : text.trim()
+      const activeQuote = existingAttempt
+        ? (sendQuotesByProject.get(projectId) ?? null)
+        : quotedMessageRef
+      if (!trimmed || get().sending) return { state: get().sendState, submittedText: trimmed }
+      if (get().sendState === 'uncertain' && !reconcile) {
+        return { state: 'uncertain', submittedText: trimmed }
+      }
+      const fingerprint = activeQuote
+        ? JSON.stringify({ text: trimmed, quotedMessageRef: activeQuote })
+        : trimmed
       const seq = requestSeq
       const token = ++sendToken
-      const attempt = existingAttempt ?? sendAttempts.resolve(projectId, trimmed, 'bot')
+      const attempt = existingAttempt ?? sendAttempts.resolve(projectId, fingerprint, 'bot')
+      if (!existingAttempt) {
+        sendTextsByProject.set(projectId, trimmed)
+        sendQuotesByProject.set(projectId, activeQuote)
+      }
+      const submittedText = trimmed
       const pending = createPendingUserMessage(projectId, trimmed)
       set((s) => ({
         sending: true,
@@ -306,7 +339,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         messages: appendPendingUserMessage(s.messages, pending)
       }))
       try {
-        const response = await window.ade.bot.send(projectId, trimmed, attempt.clientRequestId)
+        const response = await window.ade.bot.send(projectId, trimmed, attempt.clientRequestId, activeQuote)
         if (seq !== requestSeq) {
           if (token === sendToken) set({ sending: false, liveTurn: null })
           return { state: response.sendState, submittedText }
@@ -324,6 +357,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         }
         const created = response.messages
         sendAttempts.complete(projectId, attempt.clientRequestId)
+        sendTextsByProject.delete(projectId)
+        sendQuotesByProject.delete(projectId)
         set((s) => ({
           messages: settlePendingUserMessages(s.messages, created),
           sending: false,

@@ -53,6 +53,8 @@ export interface TeamReceipt {
   /** 群默认管家路径已派发但回执未确认时为 'uncertain'；普通完成回执保持原形状不带此字段 */
   sendState?: 'completed' | 'uncertain'
   clientRequestId?: string
+  /** 多成员请求时的初始分项回执快照；实时分项状态通过独立查询接口读取 */
+  memberReceipts?: import('./member-contracts').MemberRouteReceipt[]
 }
 
 export interface TeamMemberView {

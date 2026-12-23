@@ -251,8 +251,8 @@ export function resolveTeamWorkTarget(store: AdeStore, input: ResolveTeamWorkInp
     candidates.push({ contextKey: ctx.contextKey, taskId: task.id, runId: ctx.runId, title: task.title })
   }
   const assignedTasks = store.db
-    .prepare('SELECT id, title FROM tasks WHERE project_id = ? AND assignee = ? ORDER BY created_at DESC')
-    .all(input.projectId, input.memberId) as SqlRow[]
+    .prepare('SELECT id, title FROM tasks WHERE project_id = ? AND (assignee_member_id = ? OR (assignee_member_id IS NULL AND assignee = ?)) ORDER BY created_at DESC')
+    .all(input.projectId, input.memberId, input.memberId) as SqlRow[]
   for (const t of assignedTasks) {
     const id = String(t.id)
     if (seenTasks.has(id)) continue

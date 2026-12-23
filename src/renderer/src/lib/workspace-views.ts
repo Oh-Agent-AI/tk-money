@@ -42,13 +42,36 @@ export function getProjectBoardTabLabel(tab: ProjectBoardTab): string {
   return PROJECT_BOARD_TABS.find((item) => item.id === tab)?.label ?? tab
 }
 
-/** 管家对话显示 Bot 自己的名字（与左栏那一行相同），其余工作面为固定名称 */
-export function getViewLabel(view: MainWorkspaceView, botName?: string | null): string {
+/** 群工作面的回落名称：项目群未自定义名称时使用 */
+export const DEFAULT_GROUP_NAME = '项目群'
+
+/**
+ * 解析项目群在左栏/顶栏的展示名：
+ * - 未设置或仍为系统默认「<项目名> · 工作群」时返回「项目群」；
+ * - 用户自定义改名后返回改后的群名称。
+ */
+export function resolveGroupNavLabel(
+  groupTitle?: string | null,
+  projectName?: string | null
+): string {
+  const trimmed = groupTitle?.trim() ?? ''
+  if (!trimmed) return DEFAULT_GROUP_NAME
+  const defaultGenerated = projectName?.trim() ? `${projectName.trim()} · 工作群` : null
+  if (defaultGenerated && trimmed === defaultGenerated) return DEFAULT_GROUP_NAME
+  return trimmed
+}
+
+/** 管家对话显示管家名称、项目群显示自定义群名（回落「项目群」），其余工作面为固定名称 */
+export function getViewLabel(
+  view: MainWorkspaceView,
+  botName?: string | null,
+  groupName?: string | null
+): string {
   switch (view) {
     case 'chat':
       return botName?.trim() || DEFAULT_BOT_NAME
     case 'project-team':
-      return '项目群'
+      return groupName?.trim() || DEFAULT_GROUP_NAME
     case 'project-board':
       return '项目看板'
     case 'agent-session':

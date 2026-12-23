@@ -1,9 +1,16 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { Task } from '@shared/contracts'
-import type { TaskTimelineFilter, TaskTimelineItemView } from '@shared/team-contracts'
+import type { ConversationRef } from '@shared/chat/contracts'
+import type { TaskTimelineFilter } from '@shared/team-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { formatDateTime } from './meta'
 import { TaskDiscussionController } from './task-discussion-controller'
+import { Transcript } from '../chat/Transcript'
+import { ConversationComposer } from '../chat/ConversationComposer'
+import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
+import { useConversationTranscript } from '../chat/useConversationTranscript'
+import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
+import { memberRoleLabel } from '../member/member-profile-helpers'
 
 const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'all', label: '全部' },
@@ -13,38 +20,11 @@ const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'handoff', label: '交接' }
 ]
 
-export function TimelineRow({ item }: { item: TaskTimelineItemView }) {
-  const kindLabel: Record<TaskTimelineItemView['kind'], string> = {
-    comment: '评论',
-    reply: '回复',
-    ask: '提问',
-    system: '系统',
-    change: '变更',
-    quality: '质检',
-    handoff: '交接'
-  }
-  return (
-    <div className="rounded-lg border border-border bg-panel px-2 py-1.5 space-y-0.5" data-testid={`timeline-${item.sourceKey}`}>
-      <div className="flex items-center gap-1.5 text-[10px] text-fg-muted">
-        <span className="px-1 py-0.5 rounded bg-surface border border-border">{kindLabel[item.kind]}</span>
-        <span className="truncate max-w-[120px]">{item.authorLabel}</span>
-        <span className="font-mono ml-auto shrink-0">{formatDateTime(item.timestamp)}</span>
-      </div>
-      <p className="text-[11px] text-foreground leading-snug whitespace-pre-wrap break-words">{item.body}</p>
-      {item.replyToId && <p className="text-[10px] text-fg-muted">回复 {item.replyToId}</p>}
-      {item.artifactRefs.length > 0 && (
-        <p className="text-[10px] text-fg-subtle font-mono truncate">
-          引用：{item.artifactRefs.map((ref) => `${ref.artifactId} v${ref.versionNo}`).join('、')}
-        </p>
-      )}
-    </div>
-  )
-}
-
 export function TaskDiscussionPanel({ task }: { task: Task }) {
   const [controller] = useState(
     () =>
       new TaskDiscussionController(task.projectId, task.id, {
+        loadTimeline: false,
         timeline: (projectId, taskId, options) =>
           window.ade.tasks.timeline(projectId, taskId, options),
         handoff: (projectId, taskId) => window.ade.tasks.handoff(projectId, taskId),
@@ -57,19 +37,43 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
   )
   const {
     filter,
-    timeline,
-    handoff,
     draft,
     syncToProject,
     sending,
     sendUncertain,
-    loading,
-    loadingMore,
+    handoff,
     error
   } = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
 
+  const conversation: ConversationRef = useMemo(
+    () => ({
+      kind: 'task_discussion',
+      projectId: task.projectId,
+      taskId: task.id,
+      conversationId: `task:${task.projectId}:${task.id}`
+    }),
+    [task.projectId, task.id]
+  )
+  const transcript = useConversationTranscript(conversation, { taskFilter: filter, limit: 30 })
+  const { members: directoryMembers } = useProjectMemberDirectory(task.projectId)
+  const memberMetaById = useMemo(() => {
+    const meta: Record<string, { shortId?: string; roleLabel?: string }> = {}
+    for (const member of directoryMembers) {
+      if (member.kind !== 'agent') continue
+      const duplicate = directoryMembers.filter(item => item.displayName === member.displayName).length > 1
+      meta[member.memberId] = {
+        ...(duplicate && member.shortId ? { shortId: member.shortId } : {}),
+        roleLabel: memberRoleLabel(member.role)
+      }
+    }
+    return meta
+  }, [directoryMembers])
+  const reloadTranscriptRef = useRef(transcript.reload)
+  reloadTranscriptRef.current = transcript.reload
+
   useEffect(() => {
     void controller.mountOrSync(task.projectId, task.id)
+    void reloadTranscriptRef.current()
   }, [controller, task.projectId, task.id, task.status, task.updatedAt, task.targetArtifactId])
 
   useEffect(() => () => controller.dispose(), [controller])
@@ -77,17 +81,24 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
   const currentHandoff = handoff?.current ?? null
   const history = useMemo(() => handoff?.history ?? [], [handoff])
 
+  const handleSend = async (reconcile = false): Promise<void> => {
+    await controller.send(reconcile)
+    await reloadTranscriptRef.current()
+  }
+
   return (
     <div className="space-y-3">
       <section aria-label="讨论与动态" className="rounded-xl bg-surface border border-border p-3 space-y-2" data-testid="d5d-discussion">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <h3 className="text-xs font-semibold text-foreground">讨论与动态</h3>
           <div className="flex items-center gap-1 flex-wrap">
             {FILTERS.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => void controller.setFilter(item.id)}
+                onClick={() => {
+                  void controller.setFilter(item.id)
+                }}
                 className={`px-1.5 py-0.5 rounded-md border text-[10px] cursor-pointer ${
                   filter === item.id ? 'bg-selected text-foreground border-border-hover' : 'bg-panel text-fg-subtle border-border'
                 }`}
@@ -97,71 +108,78 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
             ))}
           </div>
         </div>
-        <div className="rounded-lg border border-border bg-panel p-2 space-y-2">
-          <textarea
-            value={draft}
-            onChange={(e) => controller.setDraft(e.target.value)}
-            rows={2}
-            maxLength={8192}
-            placeholder="写下评论或问题；留言只产生讨论，不会自动返工或派工"
-            className="w-full bg-input border border-border rounded-lg px-2 py-1.5 text-[11px] text-foreground resize-y focus:outline-none focus:border-border-hover"
-            aria-label="任务评论输入"
-          />
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <label className="inline-flex items-center gap-1 text-[10px] text-fg-subtle cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={syncToProject}
-                onChange={(e) => controller.setSyncToProject(e.target.checked)}
-                className="accent-primary cursor-pointer"
-              />
-              <span>同步到项目群</span>
-            </label>
-            <button
-              type="button"
-              disabled={!draft.trim() || sending || sendUncertain}
-              onClick={() => void controller.send()}
-              className="px-2.5 py-1 rounded-lg bg-primary text-primary-fg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-            >
-              {sending ? '发送中…' : '发送评论'}
-            </button>
-          </div>
-          {error && (
-            <p className="text-[10px] text-danger-fg leading-snug">
-              {error}
-              {sendUncertain && (
-                <button type="button" onClick={() => void controller.send(true)} className="ml-2 underline cursor-pointer">
-                  核对结果
-                </button>
-              )}
-            </p>
+
+        <div className="rounded-lg border border-border bg-panel overflow-hidden">
+          <Transcript
+              compact
+              maxHeightPx={300}
+              projectId={task.projectId}
+              messages={transcript.page.items}
+              linkedBotMessages={transcript.page.linkedBotMessages}
+              linkedHandoffs={transcript.page.linkedHandoffs}
+              pendingToken={transcript.page.pendingPlanPreviewToken ?? null}
+              tasks={[task]}
+              loading={transcript.loading}
+              loadingMore={transcript.loadingMore}
+              hasMore={transcript.page.hasMore}
+              onLoadMore={() => void transcript.loadMore()}
+              loadMoreLabel="加载更早动态"
+              currentTaskId={task.id}
+              memberMetaById={memberMetaById}
+              onOpenTask={(taskId) => useAdeStore.getState().selectTask(taskId)}
+              emptyState={
+                !transcript.loading ? (
+                  <p className="text-[10px] text-fg-muted py-2 text-center">暂无讨论或动态。</p>
+                ) : undefined
+              }
+            />
+          {transcript.error && (
+            <p className="px-2 py-1 text-[10px] text-danger-fg border-t border-border">{transcript.error}</p>
           )}
-          <p className="text-[10px] text-fg-muted leading-snug">
-            留言只保存为讨论；没有投递能力时不表示 Agent 已收到或已读。
-          </p>
-        </div>
-        {loading && (
-          <p className="text-[10px] text-fg-muted" role="status">正在加载动态…</p>
-        )}
-        {timeline.items.length === 0 ? (
-          !loading && <p className="text-[10px] text-fg-muted">暂无讨论或动态。</p>
-        ) : (
-          <div className="space-y-1.5">
-            {timeline.items.map((item) => (
-              <TimelineRow key={item.sourceKey} item={item} />
-            ))}
+          <div className="p-2 border-t border-border">
+            <ConversationComposer
+              variant="compact"
+              draft={draft}
+              onDraftChange={(value) => controller.setDraft(value)}
+              onSend={() => void handleSend()}
+              canSend={Boolean(draft.trim()) && !sending && !sendUncertain}
+              sending={sending}
+              isRunning={false}
+              maxLength={8192}
+              showAssetButton={false}
+              agentSwitcher={null}
+              placeholder="写下评论或问题（Enter 发送）"
+              toolbarSlot={
+                <label className="inline-flex items-center gap-1 text-[10px] text-fg-subtle cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={syncToProject}
+                    onChange={(e) => controller.setSyncToProject(e.target.checked)}
+                    className="accent-primary cursor-pointer"
+                  />
+                  <span>同步到项目群</span>
+                </label>
+              }
+              footerSlot={
+                <div className="space-y-1">
+                  {error && (
+                    <p className="text-[10px] text-danger-fg leading-snug">
+                      {error}
+                      {sendUncertain && (
+                        <button type="button" onClick={() => void handleSend(true)} className="ml-2 underline cursor-pointer">
+                          核对结果
+                        </button>
+                      )}
+                    </p>
+                  )}
+                  <p className="text-[10px] text-fg-muted leading-snug">
+                    留言保存为讨论，不表示 Agent 已收到或已读。
+                  </p>
+                </div>
+              }
+            />
           </div>
-        )}
-        {timeline.hasMore && (
-          <button
-            type="button"
-            disabled={loading || loadingMore}
-            onClick={() => void controller.loadMore()}
-            className="text-[10px] text-info-fg cursor-pointer disabled:opacity-50"
-          >
-            {loadingMore ? '加载中…' : '加载更早动态'}
-          </button>
-        )}
+        </div>
       </section>
 
       {currentHandoff && (

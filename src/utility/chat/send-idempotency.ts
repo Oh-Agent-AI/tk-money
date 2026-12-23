@@ -45,8 +45,14 @@ export interface ChatSendExecutionContext {
   readonly userRefId: string | null
   isDispatched(): boolean
   markDispatched(): void
+  resetDispatched(): void
   setUserRefId(userRefId: string): void
 }
+
+export type ChatSendReconcileResult<T> =
+  | { status: 'completed'; result: T }
+  | { status: 'not_executed' }
+  | { status: 'uncertain'; reason?: string }
 
 export type ChatSendExecutionResult<T> =
   | {
@@ -74,6 +80,8 @@ export interface ExecuteChatSendIdempotentOptions<T> {
   execute: (context: ChatSendExecutionContext) => Promise<T>
   /** 返回非空字符串表示结果虽正常 resolve 但回执/终态未确认，应记为 uncertain。 */
   uncertainReason?: (result: T) => string | null
+  /** 只读对账钩子：命中 dispatched/uncertain 且本进程无在途请求时调用，绝不重新调用模型。 */
+  reconcileDispatched?: (record: ChatSendRequestRecord) => Promise<ChatSendReconcileResult<T>>
 }
 
 const inFlightByDb = new WeakMap<
@@ -178,8 +186,45 @@ export function executeChatSendIdempotent<T>(
         record.state === 'dispatched' ||
         record.state === 'uncertain'
       ) {
+        let reconcileReason: string | undefined
+        if (options.reconcileDispatched) {
+          const reconciled = await options.reconcileDispatched(record)
+          if (reconciled.status === 'completed') {
+            try {
+              completeChatSendRequest(db, record.id, JSON.stringify(reconciled.result ?? null))
+            } catch (error) {
+              const fresh = getChatSendRequestById(db, record.id)
+              if (fresh?.state !== 'completed') throw error
+            }
+            const fresh = getChatSendRequestById(db, record.id)
+            return {
+              status: 'completed',
+              result:
+                fresh?.state === 'completed' && fresh.resultJson !== null
+                  ? (JSON.parse(fresh.resultJson) as T)
+                  : reconciled.result,
+              replayed: true,
+              turnId: fresh?.turnId ?? record.turnId,
+              userRefId: fresh?.userRefId ?? record.userRefId
+            }
+          }
+          if (reconciled.status === 'not_executed') {
+            const now = new Date().toISOString()
+            db.prepare(
+              `UPDATE chat_send_requests
+               SET state = 'failed', dispatched_at = NULL, error = ?, updated_at = ?
+               WHERE id = ? AND state != 'completed'`
+            ).run('对账确认请求未执行（未自动重调模型）', now, record.id)
+            throw new ChatSendIdempotencyError(
+              'CHAT_SEND_NOT_EXECUTED',
+              '已核对确认该请求未执行（未自动重调模型），可重新发送'
+            )
+          }
+          reconcileReason = reconciled.reason
+        }
         const detail =
           record.error ||
+          reconcileReason ||
           '重启恢复时发现已越过派发边界但未完成的请求，不自动重调模型'
         if (record.state !== 'uncertain') {
           try {
@@ -228,6 +273,19 @@ export function executeChatSendIdempotent<T>(
             throw new Error('CHAT_SEND_DISPATCH_MARK_FAILED: 无法持久化派发边界，拒绝调用模型')
           }
           dispatched = true
+        },
+        resetDispatched: () => {
+          if (!dispatched) return
+          const now = new Date().toISOString()
+          db.prepare(
+            `UPDATE chat_send_requests
+             SET state = 'pending', dispatched_at = NULL, updated_at = ?
+             WHERE id = ? AND state IN ('pending', 'failed', 'dispatched') AND result_json IS NULL`
+          ).run(now, requestId)
+          const fresh = getChatSendRequestById(db, requestId)
+          if (fresh && fresh.dispatchedAt === null && fresh.state !== 'completed') {
+            dispatched = false
+          }
         },
         setUserRefId: (refId: string) => {
           setChatSendRequestUserRef(db, requestId, refId)

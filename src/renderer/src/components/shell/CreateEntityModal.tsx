@@ -18,6 +18,7 @@ import {
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useUiShellStore, type CreateModalKind } from '@renderer/store/useUiShellStore'
+import { useRuntimeSetupStore } from '@renderer/store/useRuntimeSetupStore'
 
 const MODAL_META: Record<
   Exclude<CreateModalKind, null>,
@@ -175,6 +176,10 @@ export function CreateEntityModal() {
             : undefined
       })
       if (created) {
+        await useRuntimeSetupStore.getState().startOnboarding(created.id, {
+          kind: 'project_team',
+          projectId: created.id
+        })
         setProjName('')
         setProjCategory('')
         setProjMarket('US')

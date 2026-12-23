@@ -42,6 +42,8 @@ export interface TaskDiscussionDeps {
   refreshBoardSummary?: (projectId: string, taskIds: string[]) => void
   createRequestId?: () => string
   isAvailable?: () => boolean
+  /** 为 false 时列表完全交给统一 ConversationTranscript 读取，控制器只维护交接卡，避免 timeline 双查询。 */
+  loadTimeline?: boolean
 }
 
 function taskKeyOf(projectId: string, taskId: string): string {
@@ -154,7 +156,7 @@ export class TaskDiscussionController {
       loadingMore: false,
       error: null
     })
-    return this.reload()
+    return this.deps.loadTimeline === false ? undefined : this.reload()
   }
 
   setDraft(draft: string): void {
@@ -189,13 +191,14 @@ export class TaskDiscussionController {
       this.state.filter === filter
 
     try {
+      const loadTimeline = this.deps.loadTimeline !== false
       const [page, handoffResult] = await Promise.all([
-        this.deps.timeline(projectId, taskId, { filter, limit: TASK_DISCUSSION_PAGE_SIZE }),
+        loadTimeline ? this.deps.timeline(projectId, taskId, { filter, limit: TASK_DISCUSSION_PAGE_SIZE }) : Promise.resolve(null),
         this.deps.handoff(projectId, taskId)
       ])
       if (!isCurrent()) return
       this.patch({
-        timeline: page,
+        ...(page ? { timeline: page } : {}),
         handoff: handoffResult,
         loading: false,
         loadingMore: false,
@@ -208,6 +211,7 @@ export class TaskDiscussionController {
   }
 
   async loadMore(): Promise<void> {
+    if (this.deps.loadTimeline === false) return
     if (this.disposed || this.state.loading || this.state.loadingMore) return
     if (!this.state.timeline.hasMore || !this.state.timeline.nextCursor || !this.isAvailable()) return
 
@@ -304,7 +308,7 @@ export class TaskDiscussionController {
         ...(draftUnchanged ? { draft: '', requestId: this.createRequestId() } : {})
       })
       if (isCurrent()) {
-        void this.reload()
+        if (this.deps.loadTimeline !== false) void this.reload()
         this.deps.refreshBoardSummary?.(snapshot.projectId, [snapshot.taskId])
       }
     } catch (err) {

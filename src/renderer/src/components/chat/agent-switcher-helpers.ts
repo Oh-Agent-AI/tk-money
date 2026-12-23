@@ -239,11 +239,11 @@ export interface SwitcherLabelInput {
   runtimeInfo: Pick<RuntimeInfo, 'id' | 'available'> | null
 }
 
-/** 触发按钮文案：没有可用 Agent 时「总控：未选择 Agent」；否则如「总控：Codex · gpt-5.5」「总控：Codex · 默认模型（未安装）」 */
+/** 触发按钮文案：没有可用引擎时「管家引擎：未配置」；否则如「管家引擎：Codex · gpt-5.5」「管家引擎：Codex · 默认模型（未安装）」 */
 export function formatSwitcherLabel(input: SwitcherLabelInput): string {
   const runtimeId = input.binding?.runtimeId ?? null
   if (runtimeId === null || !isUsableAgentRuntime(runtimeId)) {
-    return '总控：未选择 Agent'
+    return '管家引擎：未配置'
   }
   const name = RUNTIME_SHORT_NAME[runtimeId] ?? runtimeId
   const model = input.binding?.modelOverride?.trim()
@@ -252,7 +252,7 @@ export function formatSwitcherLabel(input: SwitcherLabelInput): string {
     input.runtimeInfo && input.runtimeInfo.id === runtimeId && !input.runtimeInfo.available
       ? '（未安装）'
       : ''
-  return `总控：${name}${modelSuffix}${unavailableSuffix}`
+  return `管家引擎：${name}${modelSuffix}${unavailableSuffix}`
 }
 
 /**

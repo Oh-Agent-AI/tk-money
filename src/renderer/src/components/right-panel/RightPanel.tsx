@@ -15,7 +15,43 @@ import { BrowserWorkspaceView } from '@renderer/components/BrowserWorkspaceView'
 import { ReplicationStudio } from '@renderer/components/ReplicationStudio'
 import { BotSettingsPanel } from '@renderer/components/bot/BotSettingsPanel'
 import { ProjectGroupPanel } from '@renderer/components/board/ProjectGroupInfo'
+import { MemberProfilePanel } from '@renderer/components/member/MemberProfilePanel'
 import { ProjectAssetsPanel } from './ProjectAssetsPanel'
+
+export function GroupMemberInspector({ projectId }: { projectId: string }) {
+  const groupInspector = useUiShellStore((s) => s.groupInspector)
+  const openMemberInspector = useUiShellStore((s) => s.openMemberInspector)
+  const openGroupCreateAgent = useUiShellStore((s) => s.openGroupCreateAgent)
+  const backToGroupInfo = useUiShellStore((s) => s.backToGroupInfo)
+
+  const current = groupInspector?.projectId === projectId ? groupInspector : null
+
+  if (current?.memberId) {
+    return (
+      <MemberProfilePanel
+        key={`${projectId}:${current.memberId}`}
+        projectId={projectId}
+        memberId={current.memberId}
+        section={current.section ?? null}
+        onBack={current.returnToGroup !== false ? backToGroupInfo : undefined}
+      />
+    )
+  }
+
+  return (
+    <ProjectGroupPanel
+      key={projectId}
+      projectId={projectId}
+      target={null}
+      view={current?.view === 'create' ? 'create' : 'group'}
+      onSelectMember={(memberId) =>
+        openMemberInspector(projectId, memberId, { returnToGroup: true })
+      }
+      onCreateAgent={() => openGroupCreateAgent(projectId)}
+      onBack={backToGroupInfo}
+    />
+  )
+}
 
 export interface RightPanelProps {
   nativeViewSuppressed?: boolean
@@ -24,12 +60,11 @@ export interface RightPanelProps {
 
 const BASE_TABS: { id: InspectorTab; label: string; icon: typeof Globe }[] = [
   { id: 'browser', label: '浏览器', icon: Globe },
-  { id: 'assets', label: '选品与资产', icon: Package },
-  { id: 'bot', label: '管家配置', icon: Bot }
+  { id: 'assets', label: '选品与资产', icon: Package }
 ]
 
 const GROUP_TAB: { id: InspectorTab; label: string; icon: typeof Globe } = {
-  id: 'group', label: '群信息', icon: Users
+  id: 'group', label: '群与成员', icon: Users
 }
 
 const BLUEPRINT_TAB: { id: InspectorTab; label: string; icon: typeof Globe } = {
@@ -49,7 +84,6 @@ export function RightPanel({
   const openRightPanel = useUiShellStore((s) => s.openRightPanel)
   const toggleRightPanelExpanded = useUiShellStore((s) => s.toggleRightPanelExpanded)
 
-  const groupInspector = useUiShellStore((s) => s.groupInspector)
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const benchmarks = useAdeStore((s) => s.benchmarks)
   const settingsOpen = useAdeStore((s) => s.settingsOpen)
@@ -58,9 +92,9 @@ export function RightPanel({
   if (!rightPanelOpen) return null
 
   const tabs = [...BASE_TABS]
-  if (selectedProjectId && rightPanelTab === 'group') tabs.push(GROUP_TAB)
+  if (selectedProjectId || rightPanelTab === 'group') tabs.push(GROUP_TAB)
   if (rightPanelTab === 'blueprint' || benchmarks.length > 0) tabs.push(BLUEPRINT_TAB)
-  const groupTarget = groupInspector?.projectId === selectedProjectId ? groupInspector : null
+  const activeTab = rightPanelTab === 'bot' ? 'group' : rightPanelTab
 
   return (
     <aside
@@ -76,7 +110,7 @@ export function RightPanel({
           className="flex items-center gap-0.5 min-w-0 overflow-x-auto app-no-drag"
         >
           {tabs.map(({ id, label, icon: Icon }) => {
-            const active = rightPanelTab === id
+            const active = activeTab === id
             return (
               <button
                 key={id}
@@ -139,7 +173,7 @@ export function RightPanel({
           <BotSettingsPanel />
         ) : rightPanelTab === 'group' ? (
           selectedProjectId
-            ? <ProjectGroupPanel key={selectedProjectId} projectId={selectedProjectId} target={groupTarget} />
+            ? <GroupMemberInspector projectId={selectedProjectId} />
             : <p className="p-4 text-xs text-fg-muted">请先选择项目</p>
         ) : rightPanelTab === 'blueprint' ? (
           <ReplicationStudio />

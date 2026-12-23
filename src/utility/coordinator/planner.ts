@@ -1,3 +1,4 @@
+import { getManagerAuthorityBotProfile } from '../members/identity'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -927,7 +928,7 @@ function isBrainCliRuntime(runtimeId: RuntimeProviderId): runtimeId is BrainCliR
  */
 function buildPlannerWorkingStyleSection(store: AdeStore, projectId: string): string[] {
   try {
-    const instructions = store.getBotProfile(projectId).instructions.trim()
+    const instructions = getManagerAuthorityBotProfile(store, projectId).instructions.trim()
     if (!instructions) {
       return []
     }

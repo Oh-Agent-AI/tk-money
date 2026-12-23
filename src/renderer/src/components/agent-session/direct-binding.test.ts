@@ -354,8 +354,9 @@ describe('U01/U02/U03 私聊会话绑定与代际竞态', () => {
     await h2.controller.open(target('mA'))
     expect(h2.controller.getState().status).toBe('blocked')
     expect(h2.controller.getState().session).toBeNull()
-    expect(h2.controller.getState().error).toContain('PROJECT_PAUSED')
-    expect(h2.controller.getState().error).toContain('恢复项目后再打开会话')
+    expect(h2.controller.getState().error).toContain('项目已暂停')
+    expect(h2.controller.getState().error).not.toContain('PROJECT_PAUSED')
+    expect(h2.controller.getState().error).toContain('恢复项目后可继续对话')
     expect(h2.sendCalls).toHaveLength(0)
 
     const rebuiltView: MemberContextSessionView = {

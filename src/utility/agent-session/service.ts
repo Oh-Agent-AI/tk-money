@@ -1,6 +1,15 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
+import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { UncertainSendReceipt } from '../../shared/chat/send-contract'
-import { ChatSendIdempotencyError, executeChatSendIdempotent } from '../chat/send-idempotency'
+import type { QuotedMessageRef } from '../../shared/chat/contracts'
+import {
+  ChatSendIdempotencyError,
+  executeChatSendIdempotent,
+  type ChatSendReconcileResult
+} from '../chat/send-idempotency'
+import type { ChatSendRequestRecord } from '../db/chat-send-requests'
+import { ConversationMessageReader } from '../chat/conversation-message-reader'
+import { parseQuotedMessageRef } from '../chat/chat-message-projector'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
@@ -221,6 +230,7 @@ export interface AgentSendOptions {
   expectedProjectId?: string
   expectedMemberId?: string | null
   direct?: boolean
+  quotedMessageRef?: QuotedMessageRef | null
 }
 
 export type AgentSessionIdempotentSendResult =
@@ -709,6 +719,8 @@ export class AgentSessionService {
       )
     }
     const surface = input.surface ?? 'panel'
+    const endpointMatches = (session: AgentSession): boolean =>
+      input.endpointId === undefined || (session.endpointId ?? null) === (input.endpointId || null)
     const memberId = input.memberId?.trim() || undefined
     const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
     if (memberId) {
@@ -723,6 +735,7 @@ export class AgentSessionService {
           const baseMatch =
             session.agentRole === input.agentRole &&
             session.runtimeId === runtimeId &&
+            endpointMatches(session) &&
             session.surface === surface &&
             session.purpose === 'interactive' &&
             session.status === 'active'
@@ -741,6 +754,7 @@ export class AgentSessionService {
         boundSession.projectId === input.projectId &&
         boundSession.agentRole === input.agentRole &&
         boundSession.runtimeId === runtimeId &&
+        endpointMatches(boundSession) &&
         boundSession.surface === surface &&
         boundSession.purpose === 'interactive' &&
         (boundSession.status === 'active' || boundSession.status === 'closed') &&
@@ -776,6 +790,7 @@ export class AgentSessionService {
         runtimeId,
         modelOverride: input.modelOverride ?? null,
         effort: input.effort ?? null,
+        endpointId: input.endpointId ?? null,
         surface
       })
 
@@ -910,6 +925,9 @@ export class AgentSessionService {
       this.assertRunSessionOwner(session, run)
       assertSessionMemberMatch(session)
       syncMemberBinding(session)
+      if (input.endpointId !== undefined && (session.endpointId ?? null) !== (input.endpointId || null)) {
+        throw new Error('会话与本次请求的原生端点绑定不一致，拒绝跨端点复用 nativeSessionId')
+      }
       const modelOverride =
         input.modelOverride === undefined ? session.modelOverride : input.modelOverride
       const effort = input.effort === undefined ? session.effort : input.effort
@@ -943,6 +961,9 @@ export class AgentSessionService {
       }
       this.assertSessionNotStopBlocked(target.id)
       this.assertRunSessionOwner(target, run)
+      if (input.endpointId !== undefined && (target.endpointId ?? null) !== (input.endpointId || null)) {
+        throw new Error('目标会话与本次请求的原生端点不一致，拒绝跨端点续接')
+      }
       assertSessionMemberMatch(target)
       if (!snapshot.inputVersion || !snapshot.configurationFingerprint || !snapshot.workDir) {
         throw new Error(
@@ -984,6 +1005,7 @@ export class AgentSessionService {
         runtimeId: run.runtimeId,
         modelOverride: input.modelOverride ?? null,
         effort: input.effort ?? null,
+        endpointId: input.endpointId ?? null,
         // 用途是 task_run（不是聊天界面）；仅用于列表/归属与 open() 复用隔离（CLEANUP-01：权限路径不再按 purpose 分叉）
         surface: 'panel',
         purpose: 'task_run'
@@ -1178,40 +1200,61 @@ export class AgentSessionService {
     const memberRow = this.store.db
       .prepare('SELECT role, runtime_binding_ref FROM team_members WHERE id = ? AND project_id = ?')
       .get(memberId, projectId) as { role?: string; runtime_binding_ref?: string | null } | undefined
-    let profileRuntimeId: string | null = null
-    try {
-      const profileRow = this.store.db
-        .prepare('SELECT value FROM app_settings WHERE key = ?')
-        .get(`team_member_profile:${projectId}:${memberId}`) as { value?: string } | undefined
-      if (profileRow?.value) {
-        const parsed = JSON.parse(profileRow.value) as { runtimeId?: unknown }
-        if (typeof parsed.runtimeId === 'string' && parsed.runtimeId.trim()) {
-          profileRuntimeId = parsed.runtimeId.trim()
-        }
-      }
-    } catch {
-      profileRuntimeId = null
-    }
     const memberRole = memberRow?.role && (AGENT_ROLES as readonly string[]).includes(memberRow.role)
       ? (memberRow.role as AgentRole)
       : null
     const role: AgentRole = input.agentRole ?? task?.agentRole ?? memberRole ?? 'coordinator'
     const isSessionCapable = (id: string | null | undefined): id is RuntimeProviderId =>
       typeof id === 'string' && (isSessionDriverRuntime(id) || isResumableCliRuntime(id))
-    let roleBindingRuntime: RuntimeProviderId | null = null
-    try {
-      const bound = this.store.getRuntimeBinding(role, projectId).runtimeId
-      if (isSessionCapable(bound)) roleBindingRuntime = bound
-    } catch {
-      roleBindingRuntime = null
-    }
-    const runtimeId: RuntimeProviderId =
-      input.runtimeId
-      ?? run?.runtimeId
-      ?? (isSessionCapable(profileRuntimeId) ? profileRuntimeId : null)
-      ?? (isSessionCapable(memberRow?.runtime_binding_ref) ? memberRow!.runtime_binding_ref : null)
-      ?? roleBindingRuntime
-      ?? 'cli_dsh'
+
+    const memberPrefRow = this.store.db
+      .prepare('SELECT endpoint_id FROM team_member_runtime_prefs WHERE project_id = ? AND member_id = ?')
+      .get(projectId, memberId) as { endpoint_id?: string | null } | undefined
+    const desiredEndpointId = input.endpointId !== undefined
+      ? input.endpointId
+      : memberPrefRow
+        ? (memberPrefRow.endpoint_id ?? null)
+        : undefined
+    const endpointChangedOnBound = Boolean(
+      boundBefore &&
+      desiredEndpointId !== undefined &&
+      (desiredEndpointId || null) !== (boundBefore.endpointId ?? null)
+    )
+    const runtimeExplicitlyChangedOnBound = Boolean(
+      boundBefore && input.runtimeId && input.runtimeId !== boundBefore.runtimeId
+    )
+    const boundSessionSnapshot =
+      !run && !input.fresh && !endpointChangedOnBound && !runtimeExplicitlyChangedOnBound && boundBefore &&
+      (boundBefore.status === 'active' || boundBefore.status === 'closed')
+        ? {
+            runtimeId: boundBefore.runtimeId,
+            modelOverride: boundBefore.modelOverride,
+            effort: boundBefore.effort,
+            endpointId: boundBefore.endpointId ?? null,
+            nativeSessionId: boundBefore.nativeSessionId
+          }
+        : null
+    const sessionRuntimeResolution = resolveMemberRuntimeForMember(this.store, {
+      projectId,
+      memberId,
+      snapshot: boundSessionSnapshot,
+      taskExplicit: !run && input.runtimeId
+        ? { runtimeId: input.runtimeId, modelOverride: input.modelOverride ?? null, effort: input.effort ?? null, endpointId: desiredEndpointId ?? null }
+        : null
+    })
+    const usesExplicitOrMemberRuntime = sessionRuntimeResolution.priority >= 1 && sessionRuntimeResolution.priority <= 3
+    const runtimeId: RuntimeProviderId = usesExplicitOrMemberRuntime
+      ? (sessionRuntimeResolution.runtimeId as RuntimeProviderId)
+      : (isSessionCapable(sessionRuntimeResolution.runtimeId) ? sessionRuntimeResolution.runtimeId : 'cli_dsh')
+    const resolvedModelOverride = input.modelOverride !== undefined
+      ? input.modelOverride
+      : sessionRuntimeResolution.modelOverride
+    const resolvedEffort = input.effort !== undefined
+      ? input.effort
+      : sessionRuntimeResolution.effort
+    const resolvedEndpointId = desiredEndpointId !== undefined
+      ? desiredEndpointId
+      : sessionRuntimeResolution.endpointId
     const surface = input.surface ?? 'panel'
 
     let session: AgentSession
@@ -1235,6 +1278,7 @@ export class AgentSessionService {
           contextKey,
           ...(input.modelOverride !== undefined ? { modelOverride: input.modelOverride } : {}),
           ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(resolvedEndpointId !== undefined ? { endpointId: resolvedEndpointId } : {}),
           ...(input.inputVersion !== undefined ? { inputVersion: input.inputVersion } : {}),
           ...(input.configurationFingerprint !== undefined ? { configurationFingerprint: input.configurationFingerprint } : {}),
           ...(input.workDir !== undefined ? { workDir: input.workDir } : {})
@@ -1268,8 +1312,9 @@ export class AgentSessionService {
           memberId,
           contextKey,
           fresh: input.fresh ?? false,
-          ...(input.modelOverride !== undefined ? { modelOverride: input.modelOverride } : {}),
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(resolvedModelOverride !== null && resolvedModelOverride !== undefined ? { modelOverride: resolvedModelOverride } : { modelOverride: null }),
+          ...(resolvedEffort !== null && resolvedEffort !== undefined ? { effort: resolvedEffort } : { effort: null }),
+          ...(resolvedEndpointId !== undefined ? { endpointId: resolvedEndpointId } : {}),
           ...(input.taskId !== undefined ? { taskId: input.taskId } : {})
         })
       } catch (error) {
@@ -1280,7 +1325,7 @@ export class AgentSessionService {
         const failedId = getTeamContext(this.store, projectId, memberId, contextKey)?.adeSessionId
         if (!failedId) return blocked(`NATIVE_START_FAILED: ${msg.slice(0, 240)}`, '检查 Runtime 可用性', baseEvidence)
         try {
-          session = await attemptEnsureRebuild(failedId, input.modelOverride ?? null, input.effort ?? null)
+          session = await attemptEnsureRebuild(failedId, resolvedModelOverride, resolvedEffort)
           rebuildFailureReason = `native_resume_failed_rebuilt: ${msg.slice(0, 240)}`
         } catch (retryError) {
           return blocked(`NATIVE_REBUILD_FAILED: ${errorText(retryError).slice(0, 240)}`, '原生线程启动与重建均失败，检查 Runtime 可用性', baseEvidence)
@@ -1554,6 +1599,9 @@ export class AgentSessionService {
     if (input.modelOverride !== undefined && (input.modelOverride || null) !== (record.modelOverride || null)) {
       return true
     }
+    if (input.endpointId !== undefined && (input.endpointId || null) !== (record.endpointId || null)) {
+      return true
+    }
     return input.effort !== undefined && (input.effort || null) !== (record.effort || null)
   }
 
@@ -1617,14 +1665,22 @@ export class AgentSessionService {
     text: string,
     options: AgentSendOptions = {}
   ): Promise<AgentSessionSendResult | AgentSessionIdempotentSendResult> {
+    const quotedMessageRef = options.quotedMessageRef == null
+      ? null
+      : parseQuotedMessageRef(options.quotedMessageRef)
+    if (options.quotedMessageRef != null && !quotedMessageRef) {
+      throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效')
+    }
+    const normalizedOptions: AgentSendOptions = { ...options, quotedMessageRef }
     const clientRequestId = options.clientRequestId?.trim()
     if (!clientRequestId) {
-      return this.sendOnce(sessionId, text, options)
+      return this.sendOnce(sessionId, text, normalizedOptions)
     }
     const record = this.store.getAgentSession(sessionId)
     if (!record) {
       throw new Error(`Agent session not found: ${sessionId}`)
     }
+    this.assertSendTargetMatches(record, normalizedOptions)
     const outcome = await executeChatSendIdempotent<AgentSessionSendResult>({
       db: this.store.db,
       channel: 'agent_session',
@@ -1636,18 +1692,23 @@ export class AgentSessionService {
         text,
         runId: options.runId ?? null,
         outputSchema: options.outputSchema ?? null,
-        phase: options.phase ?? null
+        phase: options.phase ?? null,
+        quotedMessageRef,
+        expectedProjectId: options.expectedProjectId ?? null,
+        expectedMemberId: options.expectedMemberId ?? null,
+        direct: options.direct ?? null
       },
       turnId: options.turnId ?? null,
       uncertainReason: (result) =>
         result.stopReason === 'unknown' || result.stopReason === 'error' || result.stopReason === 'timeout'
           ? `Agent 回合结果未确认（stopReason=${result.stopReason}）`
           : null,
+      reconcileDispatched: (ledgerRecord) => this.reconcileDispatchedSend(sessionId, ledgerRecord),
       execute: (ctx) =>
         this.sendOnce(
           sessionId,
           text,
-          { ...options, clientRequestId, turnId: ctx.turnId ?? options.turnId },
+          { ...normalizedOptions, clientRequestId, turnId: ctx.turnId ?? options.turnId },
           {
             beforeModelDispatch: () => ctx.markDispatched(),
             onUserEvent: (eventId) => ctx.setUserRefId(eventId)
@@ -1656,6 +1717,73 @@ export class AgentSessionService {
     })
     if (outcome.status === 'uncertain') return outcome.receipt
     return { ...outcome.result, sendState: 'completed' }
+  }
+
+  /**
+   * UCR-FIX-03：对账 dispatched/uncertain 的会话回合，只读核对已落库事件，绝不重新调用模型。
+   * - 有 turn-end 且非 unknown/error/timeout：从 text 事件还原正文，收敛为 completed；
+   *   cancelled 的返回形状与同步取消一致（sendState=completed + stopReason=cancelled），前端据此刷新并解锁。
+   * - 仍在当前进程执行/排队、或缺少 turn-end 证据：保持 uncertain。
+   */
+  private async reconcileDispatchedSend(
+    sessionId: string,
+    ledger: ChatSendRequestRecord
+  ): Promise<ChatSendReconcileResult<AgentSessionSendResult>> {
+    const turnId = ledger.turnId
+    if (!turnId) {
+      return { status: 'uncertain', reason: '账本缺少回合 turnId，无法定位会话回合' }
+    }
+    if (
+      this.turns.get(sessionId)?.turnId === turnId ||
+      this.turnsById.has(turnId) ||
+      (this.queuedTurns.get(sessionId) ?? []).some((turn) => turn.turnId === turnId)
+    ) {
+      return { status: 'uncertain', reason: '该回合仍在当前进程内执行或排队中' }
+    }
+    const events = this.store.listAgentSessionEvents(sessionId)
+    const userEvent =
+      (ledger.userRefId
+        ? events.find((event) => event.type === 'user' && event.id === ledger.userRefId)
+        : undefined) ??
+      events.find(
+        (event) =>
+          event.type === 'user' &&
+          event.payload !== null &&
+          typeof event.payload === 'object' &&
+          (event.payload as { turnId?: unknown }).turnId === turnId
+      )
+    if (!userEvent) {
+      return { status: 'uncertain', reason: '未找到该请求对应的 user 事件落库记录' }
+    }
+    const nextUser = events.find((event) => event.type === 'user' && event.seq > userEvent.seq)
+    const windowEvents = events.filter(
+      (event) => event.seq > userEvent.seq && (!nextUser || event.seq < nextUser.seq)
+    )
+    const turnEnd = windowEvents.find((event) => event.type === 'turn-end')
+    if (!turnEnd) {
+      return { status: 'uncertain', reason: '该回合的 turn-end 事件尚未落库，无完成对账证据' }
+    }
+    const text = windowEvents
+      .filter((event) => event.type === 'text' && event.seq < turnEnd.seq)
+      .map((event) => {
+        const payload = event.payload as { text?: unknown } | null
+        return typeof payload?.text === 'string' ? payload.text : ''
+      })
+      .join('')
+    const rawStopReason = (turnEnd.payload as { stopReason?: unknown } | null)?.stopReason
+    const stopReason = typeof rawStopReason === 'string' && rawStopReason ? rawStopReason : 'unknown'
+    if (stopReason === 'unknown' || stopReason === 'error' || stopReason === 'timeout') {
+      return { status: 'uncertain', reason: `回合终态为 ${stopReason}，结果未确认` }
+    }
+    return {
+      status: 'completed',
+      result: {
+        stopReason,
+        text,
+        usage: null,
+        modelUsed: this.models.get(sessionId) ?? null
+      }
+    }
   }
 
   private assertSendTargetMatches(record: AgentSession, options: AgentSendOptions): void {
@@ -2010,12 +2138,16 @@ export class AgentSessionService {
           const userEvent = this.recordEvent(sessionId, 'user', {
             text,
             clientRequestId: options.clientRequestId,
-            turnId: turn.turnId
+            turnId: turn.turnId,
+            ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
           })
           hooks?.onUserEvent?.(userEvent.id)
         }
       } else {
-        this.recordEvent(sessionId, 'user', { text })
+        this.recordEvent(sessionId, 'user', {
+          text,
+          ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
+        })
       }
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {
@@ -2074,6 +2206,18 @@ export class AgentSessionService {
       const recipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
       if (recipient) {
         promptText = withMemberInstructions(promptText, memberInstructions(this.store, fresh.projectId, recipient))
+      }
+      if (options.quotedMessageRef) {
+        const targetMemberId = recipient ?? options.expectedMemberId ?? null
+        if (targetMemberId && options.quotedMessageRef.projectId === fresh.projectId) {
+          const quoteExcerpt = new ConversationMessageReader(this.store).buildQuotedMessagePromptExcerpt({
+            projectId: fresh.projectId,
+            quotedMessageRef: options.quotedMessageRef,
+            targetMemberId,
+            viewer: { memberId: null }
+          })
+          if (quoteExcerpt) promptText = `${promptText}\n\n${quoteExcerpt}`
+        }
       }
       hooks?.beforeModelDispatch?.()
       const result: AgentPromptResult = await session.prompt(promptText, promptOptions)

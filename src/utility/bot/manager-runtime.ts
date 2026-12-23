@@ -69,7 +69,7 @@ import {
   type ManagerTurnStep
 } from './manager-turn'
 import { appendBotMessage } from './messages'
-import { isBrainCliRuntime, runtimeDisplayName } from './conversation'
+import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 
 export interface ManagerPromptBundle {
   prompt: string
@@ -406,6 +406,10 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
     onCheckpoint?: (snapshot: ManagerTurnCheckpointSnapshot) => void
     /** D5-E E5：群发言触发 Manager 回合时的来源 team_messages.id，供正式决策留痕关联 */
     teamSourceMessageId?: string | null
+    /** 费用门禁通过、即将调用 cliRunner 时触发（UCR-FIX-01） */
+    beforeModelDispatch?: () => void
+    /** cliRunner 确认子进程未启动且本回合此前未触达模型时触发，用于回退派发标记 */
+    onModelNotStarted?: () => void
   }): Promise<{ result: ManagerTurnResult; message: BotMessage }>
 } {
   const cliRunner = options.cliRunnerOverride ?? runStructuredCli
@@ -418,6 +422,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         throw new Error(`运行时 ${input.binding.runtimeId} 不是外部推理 CLI，无法执行管理回合`)
       }
       const runtimeId = input.binding.runtimeId
+      let modelReached = false
       const settings = getManagerSettings(options.store, input.projectId)
       const skills = options.getSkills?.()
       const bundle = buildManagerPrompt({
@@ -458,6 +463,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
               remainingTurnCostUsd: maxCostUsd - (call.budgetState.costUsd ?? 0) - (call.budgetState.reservedCostUsd ?? 0)
             } : {})
           })
+          input.beforeModelDispatch?.()
           try {
             const cliRes = await cliRunner({
               runtimeId,
@@ -469,16 +475,20 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
               logPath,
               timeoutMs
             })
+            modelReached = true
             const cost = recordManagerModelCallResult(options.store, spend, {
               outcome: 'returned',
               modelUsed: cliRes.modelUsed
             })
             return { cliRes, cost, spend }
           } catch (err) {
+            const notStarted = isCliProcessNotStartedError(err)
+            if (!notStarted) modelReached = true
             failedCallCost = recordManagerModelCallResult(options.store, spend, {
               outcome: cliFailureWasNotCharged(err) ? 'not_charged' : 'unknown',
               error: err instanceof Error ? err.message : String(err)
             })
+            if (notStarted && !modelReached) input.onModelNotStarted?.()
             throw err
           }
         }

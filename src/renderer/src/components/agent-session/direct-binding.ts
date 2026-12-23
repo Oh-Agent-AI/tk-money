@@ -1,6 +1,6 @@
 import type { AgentSession, AgentSessionEvent } from '@shared/contracts'
 import type { OpenMemberContextSessionInput, TeamContinuityMode } from '@shared/team-context-contracts'
-import type { MemberContextSessionView } from '@shared/chat/contracts'
+import type { ConversationRef, MemberContextSessionView, QuotedMessageRef } from '@shared/chat/contracts'
 import type { AgentSessionSendResponse, SendState } from '@shared/chat/send-contract'
 import { ChatSendAttemptRegistry } from '@renderer/store/chat-send-attempts'
 
@@ -38,6 +38,7 @@ export interface DirectSendContext {
   targetKey: string
   generation: number
   clientRequestId: string
+  quotedMessageRef?: QuotedMessageRef | null
 }
 
 export interface DirectChatControllerDeps {
@@ -60,6 +61,20 @@ export type DirectSendResult =
 export function directTargetKey(target: { projectId: string; memberId: string } | null | undefined): string | null {
   if (!target || !target.projectId || !target.memberId) return null
   return `direct:${target.projectId}:${target.memberId}`
+}
+
+export function buildDirectPanelConversation(
+  target: DirectMemberTarget | null,
+  session: AgentSession | null
+): ConversationRef | null {
+  if (!target) return null
+  return {
+    kind: 'member_direct',
+    projectId: target.projectId,
+    memberId: target.memberId,
+    conversationId: `direct:${target.projectId}:${target.memberId}`,
+    ...(session ? { explicitSessionId: session.id } : {})
+  }
 }
 
 export function resolveDirectTarget(
@@ -88,13 +103,15 @@ export function interpretDirectOpenResult(
   target: DirectMemberTarget
 ): DirectOpenResolution {
   if (result.continuity.continuityMode === 'blocked' || !result.session) {
-    const reason = result.continuity.reason || 'UNKNOWN'
-    const nextAction = result.continuity.nextAction
-    return {
-      ok: false,
-      continuity: 'blocked',
-      error: `无法打开与 ${target.displayName} 的私聊：${reason}${nextAction ? `（${nextAction}）` : ''}`
-    }
+    const reason = result.continuity.reason || ''
+    const message = reason === 'PROJECT_PAUSED'
+      ? '项目已暂停，历史记录仍可查阅，恢复项目后可继续对话'
+      : reason === 'PROJECT_ARCHIVED'
+        ? '项目已归档，仅可查阅历史记录'
+        : reason === 'MEMBER_INVALID_OR_INACTIVE'
+          ? '该成员已停用或不可用，仅可查阅历史记录'
+          : result.continuity.nextAction || '当前暂时无法继续该私聊'
+    return { ok: false, continuity: 'blocked', error: `无法打开与 ${target.displayName} 的私聊：${message}` }
   }
   const session = result.session
   if (session.projectId !== target.projectId || session.purpose !== 'interactive') {
@@ -168,6 +185,7 @@ export class DirectChatSessionController {
   private generationSeq = 0
   private readonly drafts = new Map<string, string>()
   private readonly sendAttempts = new ChatSendAttemptRegistry()
+  private lastAttemptPayload: { text: string; quotedMessageRef: QuotedMessageRef | null } | null = null
   private readonly listeners = new Set<(state: DirectChatState) => void>()
   private disposed = false
 
@@ -312,7 +330,7 @@ export class DirectChatSessionController {
     }
   }
 
-  async send(reconcile = false): Promise<DirectSendResult> {
+  async send(reconcile = false, quotedMessageRef?: QuotedMessageRef | null): Promise<DirectSendResult> {
     const state = this.state
     const target = state.target
     const session = state.session
@@ -328,13 +346,16 @@ export class DirectChatSessionController {
       return { sent: false, reason: 'target_mismatch' }
     }
     const existingAttempt = reconcile ? this.sendAttempts.get(key) : null
-    if (reconcile && (!existingAttempt || state.sendState !== 'uncertain')) {
+    if (reconcile && (!existingAttempt || !this.lastAttemptPayload || state.sendState !== 'uncertain')) {
       return { sent: false, reason: 'failed', error: '没有可核对的未确认请求' }
     }
-    const text = existingAttempt?.fingerprint ?? state.draft.trim()
+    const activeQuote = existingAttempt ? (this.lastAttemptPayload?.quotedMessageRef ?? null) : (quotedMessageRef ?? null)
+    const text = existingAttempt ? (this.lastAttemptPayload?.text ?? '') : state.draft.trim()
     if (!text) return { sent: false, reason: 'empty' }
 
-    const attempt = existingAttempt ?? this.sendAttempts.resolve(key, text, 'agent')
+    const fingerprint = JSON.stringify({ text, quotedMessageRef: activeQuote })
+    const attempt = existingAttempt ?? this.sendAttempts.resolve(key, fingerprint, 'agent')
+    if (!existingAttempt) this.lastAttemptPayload = { text, quotedMessageRef: activeQuote }
     if (!reconcile) {
       this.drafts.set(key, '')
       this.patch({ draft: '', sending: true, sendState: 'sending', error: null })
@@ -347,7 +368,8 @@ export class DirectChatSessionController {
       sessionId: session.id,
       targetKey: key,
       generation,
-      clientRequestId: attempt.clientRequestId
+      clientRequestId: attempt.clientRequestId,
+      ...(activeQuote ? { quotedMessageRef: activeQuote } : {})
     }
     const restoreDraft = (error: string, sendState: SendState): void => {
       if (reconcile) {

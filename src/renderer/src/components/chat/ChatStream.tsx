@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { CircleAlert, Loader2 } from 'lucide-react'
+import type { ConversationRef } from '@shared/chat/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
+import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { DEFAULT_BOT_NAME } from '@shared/bot-profile'
 import {
   MANAGER_MODE_DETAIL,
@@ -12,13 +15,15 @@ import {
 import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
-import { ChatMessageItem } from './ChatMessage'
 import { LiveTurnBlock } from './LiveTurnBlock'
 import { ConversationComposer } from './ConversationComposer'
+import { Transcript } from './Transcript'
+import { ConversationErrorBoundary } from './ConversationErrorBoundary'
+import { QuotedMessagePreviewBar } from './QuotedMessagePreviewBar'
+import { directConversationId, useConversationQuoteStore } from '@renderer/store/conversation-quote'
+import { useConversationTranscript } from './useConversationTranscript'
 import { BotPauseButton } from '../bot/BotPauseButton'
 import { BotResumeActionButton } from '../bot/BotResumeActionButton'
-
-const NEAR_BOTTOM_THRESHOLD_PX = 80
 
 export function ChatStream() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
@@ -30,54 +35,65 @@ export function ChatStream() {
   const skus = useAdeStore((s) => s.skus)
   const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
 
-  const messages = useBotStore((s) => s.messages)
+  const botMessages = useBotStore((s) => s.messages)
   const status = useBotStore((s) => s.status)
   const profile = useBotStore((s) => s.profile)
-  const loading = useBotStore((s) => s.loading)
   const sending = useBotStore((s) => s.sending)
   const sendState = useBotStore((s) => s.sendState)
   const acting = useBotStore((s) => s.acting)
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const planStateNonce = useBotStore((s) => s.planStateNonce)
   const managerView = useManagerSettingsStore((s) =>
     s.view && s.view.projectId === s.projectId ? s.view : null
   )
 
+  const { members: directoryMembers, loading: directoryLoading } = useProjectMemberDirectory(selectedProjectId)
+  const managerMemberId = directoryMembers.find((m) => m.kind === 'manager')?.memberId ?? null
   const [draft, setDraft] = useState('')
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-  const stickToBottomRef = useRef(true)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
-  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : ''
-  // 实时块每次更新（阶段变化、思考增长、工具行增减）都是新对象，跟着触发跟随滚动
+  const conversation: ConversationRef | null = selectedProjectId && managerMemberId
+    ? {
+        kind: 'member_direct',
+        projectId: selectedProjectId,
+        conversationId: directConversationId(selectedProjectId, managerMemberId),
+        memberId: managerMemberId
+      }
+    : null
+
+  const transcript = useConversationTranscript(conversation, { limit: 100 })
+  const stagedQuoteKey = conversation?.conversationId ?? null
+  const stagedQuote = useConversationQuoteStore((s) =>
+    stagedQuoteKey ? (s.byConversationId[stagedQuoteKey] ?? null) : null
+  )
+
+  const reloadRef = useRef(transcript.reload)
+  reloadRef.current = transcript.reload
   useEffect(() => {
-    const el = scrollRef.current
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight
-  }, [lastMessageId, loading, liveTurn])
-
-  const handleScroll = (): void => {
-    const el = scrollRef.current
-    if (!el) return
-    stickToBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_THRESHOLD_PX
-  }
-
-  const resetComposerHeight = (): void => {
-    if (textareaRef.current) textareaRef.current.style.height = 'auto'
-  }
+    if (!selectedProjectId || !managerMemberId) return
+    void reloadRef.current()
+  }, [botMessages, acting, planStateNonce, selectedProjectId, managerMemberId])
 
   const handleSend = async (reconcile = false): Promise<void> => {
     const text = draft.trim()
-    if (!text || sending || !selectedProjectId) return
+    if ((!text && !reconcile) || sending || !selectedProjectId) return
     const visibleDraft = draft
-    const outcome = await useBotStore.getState().send(selectedProjectId, text, reconcile)
+    const quoteRef = stagedQuote?.pointer ?? null
+    const outcome = await useBotStore.getState().send(selectedProjectId, text, reconcile, quoteRef)
     if (outcome.state === 'completed') {
+      if (stagedQuote) {
+        useConversationQuoteStore
+          .getState()
+          .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+      }
       if (!reconcile || visibleDraft.trim() === outcome.submittedText) {
         setDraft('')
-        resetComposerHeight()
+        if (textareaRef.current) textareaRef.current.style.height = 'auto'
       }
     }
+    await reloadRef.current()
   }
 
   const activeTask = status?.activeTaskId
@@ -88,14 +104,22 @@ export function ChatStream() {
     skuName: skus.find((sku) => sku.tier === 'S')?.name ?? null
   })
   const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId) && sendState !== 'uncertain'
-  // 每条消息都交给绑定的 Agent 理解：没绑 Agent 时发送只会得到一条系统提示，不算等待回复
   const hasAgent = coordinatorHasAgent(runtimeBindings)
   const waitingForModelReply = sending && hasAgent
-  // 没选中项目时谈不上「有没有接入 Agent」：空状态保持原样，不出接入提示
   const emptyStateHasAgent = !selectedProjectId || hasAgent
-  const botName = profile?.name?.trim() || DEFAULT_BOT_NAME
+  const directoryManagerName = directoryMembers.find((m) => m.kind === 'manager')?.displayName?.trim() || null
+  const rawBotName = directoryManagerName || profile?.name?.trim() || DEFAULT_BOT_NAME
+  const botName = rawBotName === '项目 Bot' ? '项目管家' : rawBotName
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
+  const liveTurnSlot = liveTurn ? (
+    <LiveTurnBlock turn={liveTurn} />
+  ) : waitingForModelReply ? (
+    <div className="flex items-center gap-1.5 text-[11px] text-fg-muted pt-0.5">
+      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+      {botName} 正在回复…
+    </div>
+  ) : null
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
@@ -114,89 +138,71 @@ export function ChatStream() {
         </div>
       )}
 
-      {/* 对话页的模式与暂停状态：只读 store 快照，暂停/恢复复用现有控件与 resume 动作 */}
       <div
         data-testid="chat-manager-status"
-        className="px-4 py-1.5 border-b border-border bg-panel/60 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0"
+        className="px-4 py-1.5 border-b border-border bg-panel/60 text-[11px] flex items-center gap-2 shrink-0"
       >
-        <span className="text-fg-muted shrink-0">
-          当前项目：<span className="text-foreground font-medium">{selectedProjectName ?? '—'}</span>
+        <span className="text-foreground font-medium truncate">{botName}</span>
+        <span data-testid="chat-manager-mode" className="px-1.5 py-0.5 rounded bg-surface text-fg-subtle">
+          {paused ? '已暂停' : status?.state === 'running' ? '执行中' : mode === 'enabled' ? '自动推进：已开启' : '自动推进：未开启'}
         </span>
-        <span className="text-fg-muted shrink-0">
-          管理模式：
-          <span data-testid="chat-manager-mode" className="text-foreground font-medium">
-            {MANAGER_MODE_LABEL[mode]}
-          </span>
+        <span className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => useUiShellStore.getState().openRightPanel('bot')}
+            className="px-2 py-0.5 rounded-md border border-border bg-surface text-fg-subtle hover:text-foreground cursor-pointer"
+          >
+            资料与引擎
+          </button>
+          {selectedProjectId && managerView?.settings.enabled && !paused && (
+            <BotPauseButton
+              label="暂停"
+              title="暂停自动动作"
+              onPause={() => void useBotStore.getState().pause(selectedProjectId)}
+            />
+          )}
+          {selectedProjectId && paused && <BotResumeActionButton projectId={selectedProjectId} />}
         </span>
-        <span className="text-fg-muted shrink-0">
-          暂停状态：<span className="text-foreground">{paused ? '已暂停' : '未暂停'}</span>
-        </span>
-        <span className="text-fg-subtle min-w-0 flex-1 truncate" title={MANAGER_MODE_DETAIL[mode]}>
-          {MANAGER_MODE_DETAIL[mode]}
-        </span>
-        {selectedProjectId && managerView?.settings.enabled && !paused && (
-          <BotPauseButton
-            label="暂停自动动作"
-            title="暂停自动动作（与对话输入舱的暂停控件相同）"
-            onPause={() => void useBotStore.getState().pause(selectedProjectId)}
-          />
-        )}
-        {selectedProjectId && paused && <BotResumeActionButton projectId={selectedProjectId} />}
       </div>
 
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
-      >
-        {loading && messages.length === 0 ? (
-          <div className="h-full flex items-center justify-center gap-2 text-sm text-fg-muted">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            对话加载中…
-          </div>
-        ) : messages.length === 0 ? (
-          <ChatEmptyState
-            profile={profile}
-            hasAgent={emptyStateHasAgent}
-            examples={examples}
-            onPick={(text) => {
-              setDraft(text)
-              textareaRef.current?.focus()
-            }}
-          />
-        ) : (
-          <div className="max-w-[780px] mx-auto w-full space-y-5 py-1">
-            {messages.map((message) => (
-              <ChatMessageItem
-                key={message.id}
-                message={message}
-                projectId={selectedProjectId ?? ''}
-                tasks={tasks}
-                acted={message.actedAt !== null || actedMessageIds.includes(message.id)}
-                acting={acting}
-                pendingToken={status?.pendingPlanPreviewToken ?? null}
-                botName={botName}
+      <ConversationErrorBoundary>
+        <Transcript
+          projectId={selectedProjectId ?? ''}
+          messages={transcript.page.items}
+          linkedBotMessages={transcript.page.linkedBotMessages}
+          linkedHandoffs={transcript.page.linkedHandoffs}
+          pendingToken={transcript.page.pendingPlanPreviewToken ?? status?.pendingPlanPreviewToken ?? null}
+          tasks={tasks}
+          acting={acting}
+          actedMessageIds={actedMessageIds}
+          loading={transcript.loading || (Boolean(selectedProjectId) && !managerMemberId && directoryLoading)}
+          loadingMore={transcript.loadingMore}
+          hasMore={transcript.page.hasMore}
+          onLoadMore={() => void transcript.loadMore()}
+          liveTurnSlot={liveTurnSlot}
+          onOpenTask={(taskId) => useAdeStore.getState().selectTask(taskId)}
+          emptyState={
+            selectedProjectId ? (
+              <ChatEmptyState
+                profile={profile}
+                hasAgent={emptyStateHasAgent}
+                examples={examples}
+                onPick={(text) => {
+                  setDraft(text)
+                  textareaRef.current?.focus()
+                }}
               />
-            ))}
-            {/* 有会话驱动的实时回合就展示阶段 / 思考 / 工具行；还没有事件时保留原来的等待行 */}
-            {liveTurn ? (
-              <LiveTurnBlock turn={liveTurn} />
             ) : (
-              waitingForModelReply && (
-                <div className="flex items-center gap-1.5 text-[11px] text-fg-muted pt-0.5">
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                  {botName} 正在回复…
-                </div>
-              )
-            )}
-          </div>
-        )}
-      </div>
+              <p className="text-center text-xs text-fg-muted">请先在左侧选择或创建项目</p>
+            )
+          }
+        />
+      </ConversationErrorBoundary>
 
-      {error && (
+      {(error || transcript.error) && (
         <div className="max-w-[780px] mx-auto w-full px-4 pb-1.5 text-[11px] text-danger-fg flex items-center gap-1.5 shrink-0">
           <CircleAlert className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{error}</span>
+          <span className="truncate">{error || transcript.error}</span>
           {sendState === 'uncertain' && (
             <button
               type="button"
@@ -232,6 +238,14 @@ export function ChatStream() {
               : '请先在左侧选择或创建项目'
           }
           textareaRef={textareaRef}
+          contextSlot={
+            stagedQuote ? (
+              <QuotedMessagePreviewBar
+                preview={stagedQuote.preview}
+                onClear={() => useConversationQuoteStore.getState().clear(stagedQuote.conversationId)}
+              />
+            ) : undefined
+          }
         />
       </div>
     </div>

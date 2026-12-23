@@ -13,6 +13,7 @@ import type {
   Task
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
+import { getManagerAuthorityBotProfile } from '../members/identity'
 import { scoreKeyResults } from '../okr/scoring'
 import { renderMemoryPromptSection, selectMemoryForPrompt, withMemoryApproval } from '../memory/prompt-memory'
 
@@ -179,7 +180,7 @@ export function buildConversationContext(
     throw new Error(`Project not found: ${projectId}`)
   }
 
-  const profile = store.getBotProfile(projectId)
+  const profile = getManagerAuthorityBotProfile(store, projectId)
   const objective = store.getActiveObjective(projectId)
   const keyResults = objective ? store.listKeyResults(objective.id) : []
   const latestEvaluations = objective ? store.getLatestKrEvaluations(objective.id) : []

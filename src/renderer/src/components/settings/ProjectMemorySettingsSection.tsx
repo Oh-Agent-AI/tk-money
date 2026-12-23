@@ -10,7 +10,7 @@ import {
   memoryEntrySourceLabel,
   memorySummaryLine,
   sortMemoryEntries
-} from './bot-memory-helpers'
+} from '../bot/bot-memory-helpers'
 
 /** 给人看的错误文案：去掉 Electron 给 IPC 错误外面套的那层（同 Agent 会话面板） */
 function errorMessage(err: unknown): string {
@@ -19,11 +19,11 @@ function errorMessage(err: unknown): string {
 }
 
 /**
- * Bot 设置面板的「记忆」一节（spec §6.5）：列表、新增、就地编辑、删除（删前确认）。
+ * 项目设置里的「项目共享记忆」一节（spec §6.5）：列表、新增、就地编辑、删除（删前确认）。
  * 一节顶部写明带进提示词的条数与字数，超出上限的条目置灰并写明；
  * 记忆文件写不出来时在这里显示原因，不挡增改删。
  */
-export function BotMemorySection({ projectId }: { projectId: string }) {
+export function ProjectMemorySettingsSection({ projectId }: { projectId: string }) {
   const [overview, setOverview] = useState<ProjectMemoryOverview | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -169,10 +169,10 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
 
   return (
     <section
-      data-testid="bot-memory-section"
-      className="rounded-xl border border-border bg-card p-3.5 space-y-2.5"
+      data-testid="project-memory-section"
+      className="rounded-2xl border border-border bg-card p-4 space-y-2.5"
     >
-      <div className="text-xs font-semibold text-foreground">记忆</div>
+      <div className="text-sm font-semibold text-foreground">项目共享记忆</div>
 
       {loadError ? (
         <div className="text-[11px] text-danger-fg flex items-start gap-1.5">
@@ -188,7 +188,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
         <>
           {/* 一节顶部的一行：带进提示词的条数与字数（spec §6.5 的原话） */}
           <p
-            data-testid="bot-memory-summary"
+            data-testid="project-memory-summary"
             className="text-[10px] text-fg-muted leading-relaxed"
           >
             {memorySummaryLine(overview)}
@@ -197,7 +197,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
           {/* 记忆文件写不出来不挡保存：在这里如实说明（spec §6.2） */}
           {fileError && (
             <p
-              data-testid="bot-memory-file-error"
+              data-testid="project-memory-file-error"
               className="text-[11px] text-danger-fg flex items-start gap-1.5"
             >
               <CircleAlert className="w-3 h-3 shrink-0 mt-px" />
@@ -215,7 +215,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
           >
             <div className="flex items-center gap-1.5">
               <input
-                data-testid="bot-memory-add-input"
+                data-testid="project-memory-add-input"
                 type="text"
                 value={addDraft}
                 maxLength={PROJECT_MEMORY_LIMITS.entryChars}
@@ -225,7 +225,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
               />
               <button
                 type="submit"
-                data-testid="bot-memory-add-submit"
+                data-testid="project-memory-add-submit"
                 disabled={adding || !addDraft.trim()}
                 className="px-2.5 py-1.5 rounded-lg bg-surface border border-border text-xs text-foreground hover:border-border-hover flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
               >
@@ -285,7 +285,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                     >
                       <input
                         ref={editInputRef}
-                        data-testid="bot-memory-entry-input"
+                        data-testid="project-memory-entry-input"
                         type="text"
                         value={editDraft}
                         maxLength={PROJECT_MEMORY_LIMITS.entryChars}
@@ -308,7 +308,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         </span>
                         <button
                           type="button"
-                          data-testid="bot-memory-entry-save"
+                          data-testid="project-memory-entry-save"
                           disabled={savingId === entry.id || !editDraft.trim()}
                           onClick={() => void saveEdit()}
                           className="px-2 py-0.5 rounded-md bg-primary text-primary-fg text-[10px] font-medium flex items-center gap-1 transition-opacity cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
@@ -324,7 +324,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                 return (
                   <div
                     key={entry.id}
-                    data-testid="bot-memory-entry"
+                    data-testid="project-memory-entry"
                     data-in-prompt={String(carried)}
                     data-id={entry.id}
                     className={`group rounded-lg border border-border bg-surface px-2.5 py-2 space-y-1 ${
@@ -349,7 +349,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         {entry.source === 'retro' && !entry.approvedContentHash && (
                           <button
                             type="button"
-                            data-testid="bot-memory-entry-reconfirm"
+                            data-testid="project-memory-entry-reconfirm"
                             title="确认此修改为新版本"
                             onClick={() => {
                               cancelEdit()
@@ -364,7 +364,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         )}
                         <button
                           type="button"
-                          data-testid="bot-memory-entry-edit"
+                          data-testid="project-memory-entry-edit"
                           title="编辑这条记忆"
                           onClick={() => startEdit(entry)}
                           className="w-5 h-5 rounded-md text-fg-subtle hover:text-foreground hover:bg-hover flex items-center justify-center cursor-pointer"
@@ -373,7 +373,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         </button>
                         <button
                           type="button"
-                          data-testid="bot-memory-entry-delete"
+                          data-testid="project-memory-entry-delete"
                           title="删除这条记忆"
                           onClick={() => {
                             cancelEdit()
@@ -388,7 +388,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                     {reconfirmId === entry.id && (
                       <div className="flex items-center gap-1.5 pt-1">
                         <input
-                          data-testid="bot-memory-reconfirm-note"
+                          data-testid="project-memory-reconfirm-note"
                           type="text"
                           value={reconfirmNote}
                           onChange={(e) => setReconfirmNote(e.target.value)}
@@ -397,7 +397,7 @@ export function BotMemorySection({ projectId }: { projectId: string }) {
                         />
                         <button
                           type="button"
-                          data-testid="bot-memory-reconfirm-submit"
+                          data-testid="project-memory-reconfirm-submit"
                           disabled={reconfirming || !reconfirmNote.trim()}
                           onClick={() => void handleReconfirm(entry.id)}
                           className="px-2 py-1 rounded-md bg-primary text-primary-fg text-[10px] font-medium disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"

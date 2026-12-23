@@ -4,7 +4,7 @@
 > 分支：`feature/v1.5-d5-e`
 > 基线：`c7a4f3e`（D5-D 已含共享团队消息、讨论时间线与交接）；工作树：`.worktrees/v1.5-d5-e`
 
-状态：D5-E E1–E5 与 E7-01～E7-09 已完成离线实现、集成与定向验证；schema 50。真实 Runtime/桌面 H1–H9 与 E6 真机验收未执行。各批次只记录实际运行过的验证，不把待实施用例写成已通过。
+状态：D5-E E1–E5 与 E7-01～E7-09 已完成离线实现、集成与定向验证。聊天与项目成员统一重构已完成 Batch 1–6 工程实现，schema 53；统一成员资料、任务授权 ID、结构化引用、共享 Transcript/Composer 和成员面板已接入。真实外部 Runtime H1–H9、跨重启原生 resume、跨 Agent 交接与费用对账仍未执行，保持待验。各批次只记录实际运行过的验证。
 
 ## E1 · 项目工作群
 
@@ -27,7 +27,7 @@
 
 ## E3 · 管家组队与成员生命周期
 
-范围：邀请/复用/同名独立成员、稳定 shortId、停用 wait/handoff/cancel、停止未核实阻断、Manager 动作与手工路线；邀请零进程/零 scope/零租约/零推理。IPC/UI 由主 Agent 集成。
+范围：邀请/复用/同名独立成员、稳定 shortId、停用 wait/handoff/cancel、停止未核实阻断、Manager 动作与手工路线；邀请零进程/零 scope/零租约/零推理。统一 MemberProfilePanel、成员目录缓存、邀请/停用按钮与右栏导航已接入。
 
 验收：E3 11 例通过，覆盖 T11/T12、Manager 动作幂等与回执；`manager-task-contract`、`bot-manager-actions` 等相邻回归通过。
 
@@ -54,7 +54,7 @@
 
 范围：同主题合并/冲突/迟到版本保护、成员事实摘要、无模型简报、额度与费用未知对账、纠正/忘记防重放、统一三入口加载去重、生成/学习/外发/后台开关默认关闭。模型摘要保持 proposed，需宿主核实后才成为 current。
 
-验收：E7 作业 12 例通过，覆盖 T27–T35；E7-01 索引 12 例与 V48/V49 迁移回归通过；未接设置页 UI 与真实外部模型。
+验收：E7 作业 12 例通过，覆盖 T27–T35；E7-01 索引 12 例与 V48/V49 迁移回归通过；项目设置中的团队记忆查看与开关已接入，真实外部模型提炼与费用对账未执行。
 
 ## 集成验证结果
 
@@ -69,10 +69,30 @@
 | `pnpm test rel-04-ade-mcp r4-aa08-collaboration bot-runtime manager-task-contract` | 4 文件 77/77 通过 |
 | 全量 `pnpm test`（最终复跑） | 277 文件通过 / 2 跳过，2680 通过 / 4 跳过 / 0 失败（715.06 秒）；已修复旧断言 4 项与 macOS `/var`→`/private/var` 测试路径别名 2 项 |
 
-## E6 未完成 / 边界
+## E6 统一重构与桌面验收
 
-- 真实 Electron 桌面 H1–H9、真实 Codex persistent 跨进程 resume 比对、真实外部 Agent 交接与付费调用尚未执行，均保持待验，不宣称真机通过与零费用。
-- E3 仅完成宿主动作、生命周期与 IPC；项目群 @ 选择器已显示成员，邀请/停用管理按钮与设置页开关未接入 UI。
-- E7 设置页查看/纠正/忘记/暂停 UI 与 MCP 团队记忆查询未接入；当前提供宿主 API 与测试。
-- 群原生发言经 `bot.send` 的失败重放沿用原幂等回执，不自动二次调用管家，避免未知回合重复计费；需要人工确认后发新消息继续。
-- D5-D 历史遗留的独立改图预览入口仍未新增，仅保留成功回执历史。
+实施分支：`feature/v1.5-d5-e-unification`。Batch 1 提交为 `e0c4e16`，后续 Batch 2–6 在同一工作树实施。
+
+- 私聊固定 `team_contexts('direct')`，默认不 `fresh`；跨成员代际隔离与三条发送链持久化 `clientRequestId` 已覆盖 U01–U05。
+- v51 为 `chat_send_requests`；v52 为成员资料、Runtime 偏好、生命周期、任务授权 ID 与作者快照；v53 仅保存 Manager 私聊结构化引用指针。真实旧库双次升级与授权集合不变性测试通过。
+- `ChatMessage + ChatBlock[]`、单次关联原卡字典、共享 `Transcript + ConversationComposer` 已接入项目群、管家私聊、Agent 私聊和任务讨论；保留 `liveTurnSlot`、原审批与运行时权限通道。
+- Manager 与 Agent 共用五段式 `MemberProfilePanel`；群信息 Tab、返回滚动、独立项目群导航、成员目录单缓存与 revision 冲突已覆盖。
+- 群转 Agent/Manager 私聊只提交结构化引用指针，宿主在发送与历史读取时双向鉴权；撤权后正文与模型摘要同步脱敏。
+
+最终工程验证：`pnpm run typecheck`、`pnpm run build` 与 `pnpm run package:darwin` 通过；复审修复后的最终全量 `pnpm test` 为 **309 个文件通过 / 3 个跳过，2914 条通过 / 6 条跳过 / 0 失败**（785.38 秒）。跳过项为真实 D5-E Runtime 验收与既有真实机器外部依赖探针。
+
+桌面离线验收（2026-12-23）：使用真实 Electron、隔离用户目录和 SQLite，未调用外部模型。覆盖 1440/1100/800 三宽度、Manager/Agent 成员面板、Manager 引用预览与发送、项目暂停时 direct 历史读取、@成员菜单、群信息、计划/审批卡和任务讨论。12 项检查通过，pageerror 与 console error 均为 0；12 张截图和报告在 `/tmp/d5-e-unified-visual/`。
+
+UI/UX 视觉走查结论：消息层级、单层结构化卡、统一输入舱、成员面板与三宽度布局通过；完整 UX 暂不签收。群“全部 / 重要动态 / 与我相关”筛选尚未实现；群头部“运行”和“看板”仍指向同一入口，“原管家对话”命名与统一管家私聊不一致；成员列表英文角色、短 ID 与较长辅助文字仍增加阅读密度。上述问题需单独收口后再做最终 UX 签收。
+
+桌面包：`dist/TK-Money-ADE-0.1.0-darwin-x64`。打包后的 `.app` 使用独立数据目录完成创建项目、打开项目群、schema 53 升级与零页面错误冒烟；报告为 `/tmp/d5-e-packaged-smoke-report.json`。
+
+真实 Runtime 实测（2026-12-23）：
+
+- **Codex `0.178.0`**：真实 app-server 握手通过，`tk-money-ade` MCP 为 `ready`，关闭与进程树退出均确认；全程未发提示词。通过生产 `ensureSessionAdapterVerified(force)` 写入验证记录后，工作记忆启用时 direct 会话确认为 `persistent`。真实暗号回合被账户用量上限拒绝，宿主返回 `uncertain` 且未自动重试；跨重启暗号回读因此仍待额度可用后完成。
+- **ZCode `0.18.4`**：真实进程可启动；首个只读短回合被 CLI 以 `Select a model before sending a message` 拒绝，账本为 `uncertain`，未盲目重发。需先核对当前账户模型选择及宿主 Provider Config，再完成回环/交接。
+- **Antigravity**：已定位 `/Applications/Antigravity.app`，但宿主 ACP 驱动需要的 `agy` CLI 未在 PATH 或既有安装位置解析到；未发起 ACP 或模型调用。
+
+复审修复（2026-12-23）：UCR-FIX-01～05 已实施。Manager 与普通 interpret 只在真实模型调用前标记派发；已生成业务回复的 Manager manual/retryable 回合正常落账；Bot/Agent 只读对账可从已落库回复或 turn-end 收敛；会话归属校验先于账本重放；公开群引用与 Share 撤权按目标受众重新判定；direct opening/blocked 时底栏 Runtime 锁定。专项 56/56、D5 系列 327/327、Renderer 508/508 通过，真实 Electron 三宽度与补充交互场景 12 项复验通过。
+
+仍待真实外部 Runtime 验收：H1–H9 完整业务链、Codex 跨重启暗号回读、真实多 Agent 接力、外部发布与按量/订阅费用对账。上述失败均保持明确阻断，不将 CLI 已安装等同于模型调用或续接验收通过。

@@ -894,6 +894,7 @@ export async function executeGenericAgentTask(ctx: {
           ...(member ? { memberId: member.id, contextKey: `task:${task.id}` } : {}),
           modelOverride: request.modelOverride,
           effort: request.effort,
+          endpointId: binding.endpointId ?? null,
           inputVersion,
           configurationFingerprint: workerCheckpointConfigFingerprint(binding, execution),
           workDir: runWorkDir

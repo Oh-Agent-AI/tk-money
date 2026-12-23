@@ -126,7 +126,7 @@ function seedV36ThenDowngrade(): {
 
 describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
   it('v36 升级到 v37：backup、purpose 回填 interactive、链接表/索引/外键正确，旧数据保留；重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(51)
+    expect(SCHEMA_VERSION).toBe(53)
     const { dbPath, projectId, taskId, runId, sessionId } = seedV36ThenDowngrade()
     const backupPath = dbPath + '.before-agent-session-links-v37.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -135,7 +135,7 @@ describe('数据库迁移 v37：Run ↔ Session 显式归属', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 51, name: 'chat_send_requests_v51' })
+      expect(rows.at(-1)).toEqual({ version: 53, name: 'bot_message_quoted_refs_v53' })
       expect(tableColumns(upgraded, 'agent_sessions')).toContain('purpose')
       expect(tableColumns(upgraded, 'agent_session_run_links')).toEqual([
         'run_id',

@@ -234,6 +234,8 @@ const api: AdeRendererApi = {
       lastError?: string
     }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_DELIVERY_RECONCILE, input),
     managerPending: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_MEMBER_PENDING, { projectId }),
+    messageMemberReceipts: (input: { projectId: string; messageId: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_MESSAGE_MEMBER_RECEIPTS, input),
     group: (input: { projectId: string }) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_READ, input),
     editGroup: (input: import('../shared/team-contracts').GroupEdit) => ipcRenderer.invoke(IPC_CHANNELS.GROUP_EDIT, input),
     inviteMember: (input: Record<string, unknown>) =>
@@ -253,6 +255,16 @@ const api: AdeRendererApi = {
     }
   },
 
+  member: {
+    list: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_LIST, { projectId }),
+    getDetail: (input: { projectId: string; memberId: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_GET, input),
+    saveProfile: (input: import('../shared/member-contracts').SaveMemberProfileInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_PROFILE_SAVE, input),
+    saveRuntimePreference: (input: import('../shared/member-contracts').SaveMemberRuntimePreferenceInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMBER_RUNTIME_SAVE, input)
+  },
+
   executor: {
     capabilities: () => ipcRenderer.invoke(IPC_CHANNELS.EXECUTOR_CAPABILITIES)
   },
@@ -267,7 +279,46 @@ const api: AdeRendererApi = {
     clearProjectBinding: (projectId: string, agentRole: AgentRole) =>
       ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_CLEAR_PROJECT_BINDING, { projectId, agentRole }),
     test: (runtimeId: RuntimeProviderId) =>
-      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_TEST, { runtimeId })
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_TEST, { runtimeId }),
+    setupList: (options?: { refresh?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_LIST, options),
+    getSetup: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_GET, { runtimeId }),
+    refreshSetup: (input?: { runtimeId?: RuntimeProviderId; forceShell?: boolean }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REFRESH, input),
+    setBinaryPath: (input: { runtimeId: RuntimeProviderId; binaryPath: string | null }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_SET_BINARY_PATH, input),
+    prepareInstall: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_PREPARE_INSTALL, { runtimeId }),
+    startInstall: (input: { planId: string; planHash: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_START_INSTALL, input),
+    cancelInstall: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_CANCEL_INSTALL, { operationId }),
+    getInstallState: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_STATE, { operationId }),
+    getInstallLogs: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_INSTALL_LOGS, { operationId }),
+    verify: (runtimeId: RuntimeProviderId, level: 'binary' | 'auth' | 'protocol') =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_VERIFY, { runtimeId, level }),
+    runRealProbe: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_REAL_PROBE, { runtimeId, approved: true }),
+    authPrepare: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_PREPARE, { runtimeId }),
+    authRespond: (input: { operationId: string; response: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_RESPOND, input),
+    authVerify: (runtimeId: RuntimeProviderId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_VERIFY, { runtimeId }),
+    authCancel: (operationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_SETUP_AUTH_CANCEL, { operationId }),
+    getOnboarding: () => ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_GET),
+    startOnboarding: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_START, input),
+    skipOnboarding: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_SKIP, { projectId }),
+    resumeOnboarding: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_RESUME, { projectId }),
+    completeOnboarding: (input: { projectId: string; runtimeId: RuntimeProviderId }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.RUNTIMES_ONBOARDING_COMPLETE, input)
   },
 
   sprints: {
@@ -363,8 +414,13 @@ const api: AdeRendererApi = {
   },
 
   bot: {
-    send: (projectId: string, text: string, clientRequestId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, { projectId, text, clientRequestId }),
+    send: (projectId: string, text: string, clientRequestId: string, quotedMessageRef?: import('../shared/chat/contracts').QuotedMessageRef | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_SEND, {
+        projectId,
+        text,
+        clientRequestId,
+        ...(quotedMessageRef ? { quotedMessageRef } : {})
+      }),
     act: (projectId: string, messageId: string, actionId: string, note?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BOT_ACT, { projectId, messageId, actionId, note }),
     regeneratePlan: (projectId: string, prompt: string) =>
@@ -387,6 +443,10 @@ const api: AdeRendererApi = {
     retryEvent: (input) => ipcRenderer.invoke(IPC_CHANNELS.MANAGER_EVENT_RETRY, input)
   },
 
+  conversation: {
+    read: (input) => ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_READ, input)
+  },
+
   agentSession: {
     open: (input: OpenAgentSessionInput) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_OPEN, input),
@@ -403,6 +463,7 @@ const api: AdeRendererApi = {
         timeoutMs?: number
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
+        quotedMessageRef?: import('@shared/chat/contracts').QuotedMessageRef | null
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
     /** 只取消这条会话当前正在运行的根回合；返回 false 表示没有活动回合或引擎不支持，不关闭会话 */

@@ -71,7 +71,7 @@ const items: RunItemSpec[] = [
 
 describe('数据库迁移 v40：Workflow 运行关联与条目清单表', () => {
   it('v39 升级到 v40：备份、两张表的列与约束齐全、旧数据保留、幂等、约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(51)
+    expect(SCHEMA_VERSION).toBe(53)
     const dbPath = join(makeTempDir(), 'store.sqlite')
 
     // 先建一个 v40 库并写入既有业务数据，再降回 v39 造出「升级前」的状态
@@ -128,7 +128,7 @@ describe('数据库迁移 v40：Workflow 运行关联与条目清单表', () => 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 51, name: 'chat_send_requests_v51' })
+      expect(rows.at(-1)).toEqual({ version: 53, name: 'bot_message_quoted_refs_v53' })
 
       // 列：运行表的任务关联、请求幂等、租约、控制意图、启动快照、时间戳齐全
       const runColumns = tableColumns(upgraded, 'workflow_runs')

@@ -24,6 +24,8 @@ import {
   TEAM_TIMELINE_PAGE_SIZE
 } from '../../shared/team-contracts'
 import type { WorkerArtifactShare, WorkerMessageArtifactRef, WorkerScope } from '../../shared/worker-collaboration-contracts'
+import type { MemberRouteReceipt } from '../../shared/member-contracts'
+import { buildManagerRouteReceiptItem, listMemberRouteReceipts } from '../members/group-receipts'
 import { getWorkOrderTaskLink } from './work-orders'
 import {
   canMemberSeeMessageRow,
@@ -395,7 +397,7 @@ function normalizedPayloadHash(send: TeamSend): string {
       shareId: ref.shareId ?? null
     })),
     publishToProject: send.publishToProject ?? null,
-    requestReply: send.requestReply === true
+    requestReply: send.requestReply ?? null
   }
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
 }
@@ -519,7 +521,7 @@ function activeShareForTask(
   return shares[0] ?? null
 }
 
-function evaluateArtifactAudience(
+export function evaluateArtifactAudience(
   store: AdeStore,
   input: {
     projectId: string
@@ -900,6 +902,8 @@ function insertTeamMessage(
     id: string
     projectId: string
     authorMemberId: string | null
+    authorKind?: string | null
+    authorNameSnapshot?: string | null
     principalId: string
     originSurface: 'task' | 'project' | 'system'
     sourceKind: string
@@ -921,22 +925,25 @@ function insertTeamMessage(
     now: string
   }
 ): SqlRow {
+  const snapshot = resolveInsertAuthorSnapshot(store, input)
   let lastError: unknown = null
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const seq = nextSeq(store, 'team_messages', 'seq', input.projectId)
     try {
       store.db.prepare(`
         INSERT INTO team_messages (
-          id, project_id, seq, author_member_id, principal_id, origin_surface,
+          id, project_id, seq, author_member_id, author_kind, author_name_snapshot, principal_id, origin_surface,
           source_kind, source_id, revision, mode, visibility, body, reply_to_id,
           mention_ids_json, task_id, run_id, artifact_refs_json, published_to_project_at,
           client_request_id, operation_kind, payload_hash, request_reply, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.id,
         input.projectId,
         seq,
         input.authorMemberId,
+        snapshot.kind,
+        snapshot.name,
         input.principalId,
         input.originSurface,
         input.sourceKind,
@@ -968,28 +975,74 @@ function insertTeamMessage(
   throw lastError instanceof Error ? lastError : new Error('无法分配消息序号')
 }
 
-function authorInfo(store: AdeStore, authorMemberId: string | null): { kind: TeamMessageView['authorKind']; name: string } {
-  if (!authorMemberId) return { kind: 'system', name: '系统' }
-  const row = store.db.prepare('SELECT kind, display_name FROM team_members WHERE id = ?').get(authorMemberId) as
-    | { kind?: string; display_name?: string }
-    | undefined
-  if (!row) return { kind: 'system', name: '未知成员' }
+function isAuthorMemberKind(value: unknown): value is 'user' | 'manager' | 'agent' {
+  return value === 'user' || value === 'manager' || value === 'agent'
+}
+
+function resolveInsertAuthorSnapshot(
+  store: AdeStore,
+  input: { authorMemberId: string | null; authorKind?: string | null; authorNameSnapshot?: string | null; sourceKind: string; originSurface: string; operationKind: string; principalId: string }
+): { kind: 'user' | 'manager' | 'agent' | 'system'; name: string } {
+  const member = input.authorMemberId
+    ? (store.db.prepare('SELECT kind, display_name FROM team_members WHERE id = ?').get(input.authorMemberId) as { kind?: string; display_name?: string } | undefined)
+    : undefined
+  if (member && isAuthorMemberKind(member.kind)) {
+    return { kind: member.kind, name: String(member.display_name ?? '') || '成员' }
+  }
+  const explicitKind = isAuthorMemberKind(input.authorKind) ? input.authorKind : null
+  const explicitName = typeof input.authorNameSnapshot === 'string' && input.authorNameSnapshot.trim()
+    ? input.authorNameSnapshot.trim()
+    : null
+  const isSystemEvent =
+    input.operationKind === 'system' ||
+    (input.originSurface === 'system' && !['message', 'bot_message', 'quote', 'handoff'].includes(input.sourceKind)) ||
+    (input.authorMemberId === null && !['message', 'bot_message', 'quote', 'handoff'].includes(input.sourceKind) && (input.principalId === 'host' || input.principalId === 'system'))
+  if (isSystemEvent) return { kind: 'system', name: explicitName || '系统' }
+  if (input.sourceKind === 'bot_message' && !explicitKind) {
+    return { kind: 'manager', name: explicitName || '管家' }
+  }
+  const kind: 'user' | 'manager' | 'agent' = explicitKind
+    ? explicitKind
+    : (input.principalId === 'user' ? 'user' : 'agent')
+  return { kind, name: explicitName || (kind === 'user' ? '用户' : kind === 'manager' ? '管家' : '已移除成员') }
+}
+
+function authorInfo(store: AdeStore, row: SqlRow): { kind: TeamMessageView['authorKind']; name: string } {
+  const authorMemberId = row.author_member_id == null ? null : String(row.author_member_id)
+  const member = authorMemberId
+    ? (store.db.prepare('SELECT kind, display_name FROM team_members WHERE id = ?').get(authorMemberId) as { kind?: string; display_name?: string } | undefined)
+    : undefined
+  const snapshotKind = row.author_kind
+  const kind: TeamMessageView['authorKind'] =
+    snapshotKind === 'user' || snapshotKind === 'manager' || snapshotKind === 'agent' || snapshotKind === 'system'
+      ? snapshotKind
+      : member && isAuthorMemberKind(member.kind)
+        ? member.kind
+        : String(row.source_kind) === 'bot_message'
+          ? 'manager'
+          : String(row.source_kind) !== 'message'
+            ? 'system'
+            : 'agent'
+  const snapName = typeof row.author_name_snapshot === 'string' && row.author_name_snapshot.trim()
+    ? row.author_name_snapshot
+    : ''
+  const fallback = kind === 'system' ? '系统' : kind === 'user' ? '用户' : kind === 'manager' ? '管家' : '已移除成员'
   return {
-    kind: String(row.kind) as TeamMessageView['authorKind'],
-    name: String(row.display_name ?? '')
+    kind,
+    name: snapName || (member?.display_name ? String(member.display_name) : fallback)
   }
 }
 
 function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
   const sourceKind = String(row.source_kind)
-  const author = authorInfo(store, row.author_member_id == null ? null : String(row.author_member_id))
+  const author = authorInfo(store, row)
   const base: TeamMessageView = {
     id: String(row.id),
     projectId: String(row.project_id),
     seq: Number(row.seq),
     authorMemberId: row.author_member_id == null ? null : String(row.author_member_id),
-    authorKind: sourceKind !== 'message' ? 'system' : author.kind,
-    authorName: sourceKind !== 'message' ? '系统' : author.name,
+    authorKind: author.kind,
+    authorName: author.name,
     originSurface: String(row.origin_surface) as TeamMessageView['originSurface'],
     sourceKind,
     sourceId: row.source_id == null ? null : String(row.source_id),
@@ -1018,7 +1071,7 @@ function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
   return {
     ...base,
     authorKind: isUser ? 'user' : 'manager',
-    authorName: author.name && author.name !== '未知成员' ? author.name : (isUser ? '用户' : '管家'),
+    authorName: base.authorName && base.authorName !== '已移除成员' ? base.authorName : (isUser ? '用户' : '管家'),
     body: botMessage.text,
     botMessageId: botMessage.id,
     botKind: botMessage.kind,
@@ -1094,6 +1147,14 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
   const visibility = resolution.visibility
   const publishedAt = visibility === 'project' ? nowIso() : null
 
+  const toReceipt = (row: SqlRow): TeamReceipt => {
+    const r = receiptFromRow(store, row)
+    if (send.requestReply === false && r.status === 'needs_target') {
+      const { reasonCode: _ignored, ...rest } = r
+      return { ...rest, status: 'stored' }
+    }
+    return r
+  }
   const receipt = withTransaction(store, () => {
     const existing = store.db.prepare(`
       SELECT * FROM team_messages
@@ -1103,7 +1164,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       if (String(existing.payload_hash ?? '') !== payloadHash) {
         fail('REQUEST_CONFLICT', '同一 clientRequestId 被用于不同正文、目标或公开请求')
       }
-      return receiptFromRow(store, existing)
+      return toReceipt(existing)
     }
     const now = nowIso()
     const id = newId('tmsg')
@@ -1149,7 +1210,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       projectId: send.projectId,
       mentionIds: send.mentionIds ?? [],
       mode,
-      requestReply: send.requestReply === true,
+      requestReply: send.requestReply,
       authorMemberId,
       authorKind,
       taskId: effectiveTaskId,
@@ -1157,7 +1218,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       replyToId: send.replyToId ?? null,
       revision: 1
     })
-    return receiptFromRow(store, store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(id) as SqlRow)
+    return toReceipt(store.db.prepare('SELECT * FROM team_messages WHERE id = ?').get(id) as SqlRow)
   })
   emitTeamChangedHint(store, send.projectId, 'team:message')
   return receipt
@@ -1761,18 +1822,40 @@ export async function routeTeamSend(
     }
     if (!inheritedTaskId) inheritedTaskId = parentTaskId
   }
-  const mentionsOnlyManagerOrNone = (send.mentionIds ?? []).every((id) => id === team.manager.id)
-  const mentionsManagerExplicitly = (send.mentionIds ?? []).includes(team.manager.id)
+  const mentionIds = send.mentionIds ?? []
+  const mentionsOnlyManagerOrNone = mentionIds.every((id) => id === team.manager.id)
+  const mentionsManagerExplicitly = mentionIds.includes(team.manager.id)
+  const requestReplyExplicitlyOff = send.requestReply === false && mentionIds.length > 0
+  const isUserAuthor = authorMemberId === null || authorMemberId === team.user.id
   const isGroupUserUtterance = !inheritedTaskId
     && send.mode !== 'notice'
     && mentionsOnlyManagerOrNone
-    && (authorMemberId === null || authorMemberId === team.user.id)
+    && isUserAuthor
+    && !requestReplyExplicitlyOff
     && (
       (send.mode !== 'ask' && send.requestReply !== true)
-      || mentionsManagerExplicitly
+      || (mentionsManagerExplicitly && send.requestReply !== false)
     )
 
-  if (!isGroupUserUtterance) {
+  const dedupedMentions = [...new Set(mentionIds)]
+  const mixedAgentTargetIds = dedupedMentions.filter((id) => {
+    if (id === team.manager.id || id === authorMemberId) return false
+    const row = store.db
+      .prepare('SELECT kind, status, project_id FROM team_members WHERE id = ?')
+      .get(id) as { kind?: string; status?: string; project_id?: string } | undefined
+    return Boolean(row && row.project_id === send.projectId && row.kind === 'agent' && row.status === 'active')
+  })
+  const wantsDirectedReply = send.requestReply === true || send.mode === 'ask'
+  const isMixedManagerAgentRoute = !inheritedTaskId
+    && send.mode !== 'notice'
+    && isUserAuthor
+    && mentionsManagerExplicitly
+    && !requestReplyExplicitlyOff
+    && wantsDirectedReply
+    && mixedAgentTargetIds.length > 0
+  const usesBotGroupRoute = isGroupUserUtterance || isMixedManagerAgentRoute
+
+  if (!usesBotGroupRoute) {
     return sendTeamMessage(store, {
       send,
       ...(options.authorMemberId !== undefined ? { authorMemberId: options.authorMemberId } : {}),
@@ -1885,11 +1968,26 @@ export async function routeTeamSend(
         clientRequestId: send.clientRequestId,
         operationKind: send.operationKind,
         payloadHash,
-        // 已由宿主直接路由给项目管家，不再走成员定向投递队列，也不返回 needs_target
-        requestReply: false,
+        // 仅管家路径由宿主直接路由给项目管家，不返回 needs_target；混合路径保留 requestReply 标记并只为 Agent 建投递
+        requestReply: isMixedManagerAgentRoute ? send.requestReply === true : false,
         now
       })
       appendTeamChange(store, { projectId: send.projectId, messageId: id, revision: 1, op: 'upsert', taskId: null })
+      if (isMixedManagerAgentRoute) {
+        createTeamDeliveriesForMessage(store, {
+          messageId: id,
+          projectId: send.projectId,
+          mentionIds: mixedAgentTargetIds,
+          mode: send.mode ?? 'discuss',
+          requestReply: true,
+          authorMemberId,
+          authorKind: 'user',
+          taskId: null,
+          runId: send.runId ?? null,
+          replyToId: send.replyToId ?? null,
+          revision: 1
+        })
+      }
       return { row: inserted, ledger }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -1913,6 +2011,25 @@ export async function routeTeamSend(
         return receipt
       }
 
+      const withMixedReceipts = (
+        base: TeamReceipt,
+        managerItem: MemberRouteReceipt
+      ): TeamReceipt => {
+        if (!isMixedManagerAgentRoute) return base
+        const agentItems = listMemberRouteReceipts(store, send.projectId, base.messageId)
+          .filter((item) => item.route === 'team_delivery')
+        return { ...base, memberReceipts: [managerItem, ...agentItems] }
+      }
+
+      const uncertainMixedReceipt = (reason?: string): TeamReceipt => withMixedReceipts(
+        uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId),
+        buildManagerRouteReceiptItem(store, send.projectId, {
+          status: 'uncertain',
+          reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
+          reason: reason ?? '群管家请求已越过派发边界但回执未确认'
+        })
+      )
+
       const linkAndCompleteBotResult = (botMessages: BotMessage[]): TeamReceipt => {
         const userBot = botMessages.find((m) => m.role === 'user' && m.projectId === send.projectId) ?? null
         const replyBots = botMessages.filter((m) => m.role === 'bot' && m.projectId === send.projectId)
@@ -1928,7 +2045,11 @@ export async function routeTeamSend(
         })
         projectBotMessagesToTeam(store, send.projectId, replyBots)
         emitTeamChangedHint(store, send.projectId, 'team:bot_reply')
-        return completeWithReceipt(receiptFromRow(store, linkedRow))
+        const baseReceipt = receiptFromRow(store, linkedRow)
+        return completeWithReceipt(withMixedReceipts(
+          baseReceipt,
+          buildManagerRouteReceiptItem(store, send.projectId, { status: 'completed' })
+        ))
       }
 
       const currentLedger = getChatSendRequestById(store.db, lookup.ledger.id) ?? lookup.ledger
@@ -1967,14 +2088,17 @@ export async function routeTeamSend(
           currentLedger.id,
           currentLedger.error || '群管家请求已越过派发边界但回执未确认'
         )
-        return uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+        return uncertainMixedReceipt(currentLedger.error || undefined)
       }
 
       resetChatSendRequestForRetry(store.db, currentLedger.id)
 
       const initialRow = readPlaceholder()
       if (initialRow.source_id != null) {
-        return completeWithReceipt(receiptFromRow(store, initialRow))
+        return completeWithReceipt(withMixedReceipts(
+          receiptFromRow(store, initialRow),
+          buildManagerRouteReceiptItem(store, send.projectId, { status: 'completed' })
+        ))
       }
 
       if (options.beforeBotSend) {
@@ -1996,15 +2120,21 @@ export async function routeTeamSend(
             }
           }
           const row = readPlaceholder()
-          return completeWithReceipt({
+          return completeWithReceipt(withMixedReceipts({
             ...receiptFromRow(store, row),
             ...(intercepted.reasonCode ? { reasonCode: intercepted.reasonCode } : {})
-          })
+          }, buildManagerRouteReceiptItem(store, send.projectId, {
+            status: 'completed',
+            ...(intercepted.reasonCode ? { reasonCode: intercepted.reasonCode } : {}),
+            reason: intercepted.guidance ?? null
+          })))
         })
         if (interceptedReceipt) return interceptedReceipt
       }
 
       const failBeforeBotDispatch = (error: unknown): never => {
+        // pre-dispatch 失败（含混合路由）：账本保持未派发 failed 而非 completed，
+        // 同 clientRequestId 重试复用占位行与既有 Agent delivery，不重复建投递。
         failChatSendRequestBeforeDispatch(
           store.db,
           currentLedger.id,
@@ -2030,7 +2160,7 @@ export async function routeTeamSend(
           const detail = isUncertainSendReceipt(botResponse) ? botResponse.message : 'bot 返回 uncertain'
           markChatSendRequestDispatched(store.db, currentLedger.id)
           markChatSendRequestUncertain(store.db, currentLedger.id, detail)
-          return uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+          return uncertainMixedReceipt(detail)
         }
         return linkAndCompleteBotResult(botResponse.messages)
       }

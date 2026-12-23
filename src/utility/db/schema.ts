@@ -1,10 +1,16 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  DEFAULT_BOT_INSTRUCTIONS,
+  DEFAULT_BOT_NAME,
+  DEFAULT_BOT_TAGLINE
+} from '../../shared/bot-profile'
+import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 51
+export const SCHEMA_VERSION = 53
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -2637,8 +2643,481 @@ const MIGRATIONS: MigrationSpec[] = [
           ON chat_send_requests(turn_id) WHERE turn_id IS NOT NULL;
       `)
     }
+  },
+  {
+    version: 52,
+    name: 'team_member_authority_v52',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS team_member_profiles (
+          member_id TEXT PRIMARY KEY REFERENCES team_members(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          tagline TEXT NOT NULL DEFAULT '',
+          instructions TEXT NOT NULL DEFAULT '',
+          revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_member_profiles_project
+          ON team_member_profiles(project_id);
+
+        CREATE TABLE IF NOT EXISTS team_member_runtime_prefs (
+          member_id TEXT PRIMARY KEY REFERENCES team_members(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          runtime_id TEXT CHECK (runtime_id IS NULL OR runtime_id IN (
+            ${RUNTIME_PROVIDER_IDS.map((id) => `'${id}'`).join(', ')}
+          )),
+          model_override TEXT,
+          effort TEXT,
+          endpoint_id TEXT,
+          revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_member_runtime_prefs_project
+          ON team_member_runtime_prefs(project_id, runtime_id);
+
+        CREATE TABLE IF NOT EXISTS team_member_lifecycle (
+          member_id TEXT PRIMARY KEY REFERENCES team_members(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          short_id TEXT,
+          scope TEXT NOT NULL DEFAULT 'project',
+          mode TEXT NOT NULL DEFAULT 'work' CHECK (mode IN ('discuss', 'work')),
+          discuss_only INTEGER NOT NULL DEFAULT 0 CHECK (discuss_only IN (0, 1)),
+          tools_json TEXT NOT NULL DEFAULT '[]',
+          estimated_cost_usd REAL NOT NULL DEFAULT 0 CHECK (estimated_cost_usd >= 0),
+          created_by TEXT NOT NULL DEFAULT 'user',
+          request_id TEXT,
+          deactivation_json TEXT,
+          reason TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_member_lifecycle_project_short_id
+          ON team_member_lifecycle(project_id, short_id);
+
+        CREATE TABLE IF NOT EXISTS team_member_task_grants (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          member_id TEXT NOT NULL REFERENCES team_members(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+          granted_by TEXT NOT NULL DEFAULT 'user',
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, member_id, task_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_team_member_task_grants_task
+          ON team_member_task_grants(task_id);
+        CREATE INDEX IF NOT EXISTS idx_team_member_task_grants_project_task
+          ON team_member_task_grants(project_id, task_id);
+      `)
+      addColumnIfMissing(db, 'tasks', 'assignee_member_id', 'TEXT REFERENCES team_members(id) ON DELETE SET NULL')
+      addColumnIfMissing(
+        db,
+        'team_messages',
+        'author_kind',
+        "TEXT CHECK (author_kind IS NULL OR author_kind IN ('user', 'manager', 'agent', 'system'))"
+      )
+      addColumnIfMissing(db, 'team_messages', 'author_name_snapshot', 'TEXT')
+      addColumnIfMissing(db, 'agent_sessions', 'endpoint_id', 'TEXT')
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_tasks_assignee_member
+          ON tasks(project_id, assignee_member_id);
+      `)
+
+      const now = new Date().toISOString()
+      type LegacyParsed = {
+        hadRaw: boolean
+        corrupt: boolean
+        obj: Record<string, unknown> | null
+        assignedTaskIds: string[]
+      }
+      const legacyByMember = new Map<string, LegacyParsed>()
+      const sanitizeTagline = (raw: unknown): { value: string; changed: boolean } => {
+        if (typeof raw !== 'string') return { value: '', changed: raw !== undefined && raw !== null }
+        // eslint-disable-next-line no-control-regex
+        const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+        const points = [...cleaned]
+        const value = points.length > 120 ? points.slice(0, 120).join('') : cleaned
+        return { value, changed: value !== raw }
+      }
+      const cleanOptional = (raw: unknown, max: number): string | null => {
+        if (typeof raw !== 'string') return null
+        const trimmed = raw.trim()
+        return trimmed && [...trimmed].length <= max ? trimmed : null
+      }
+      const validRuntime = (raw: unknown): string | null =>
+        typeof raw === 'string' && (RUNTIME_PROVIDER_IDS as readonly string[]).includes(raw.trim())
+          ? raw.trim()
+          : null
+      const defaultShort = (memberId: string): string =>
+        createHash('sha256').update(memberId).digest('hex').slice(0, 6)
+      const writeAudit = (
+        projectId: string,
+        action: string,
+        reason: string,
+        metadata: Record<string, unknown>
+      ): void => {
+        db.prepare(
+          `INSERT INTO audit_logs (
+             id, project_id, actor, action, event_type, decision, reason, metadata_json, created_at
+           ) VALUES (?, ?, 'system', ?, 'member_migration', 'allowed', ?, ?, ?)`
+        ).run(
+          `aud_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+          projectId,
+          action,
+          reason,
+          JSON.stringify(metadata),
+          now
+        )
+      }
+
+      // 1. 补齐默认 user / manager 成员行，并按矩阵确定 Manager 显示名。
+      const projects = db.prepare('SELECT id FROM projects ORDER BY created_at ASC, id ASC').all() as Array<{ id: string }>
+      for (const project of projects) {
+        const pid = String(project.id)
+        for (const [kind, fallbackName, role] of [
+          ['user', '用户', 'user'],
+          ['manager', '管家', 'manager']
+        ] as const) {
+          const found = db
+            .prepare('SELECT id FROM team_members WHERE project_id = ? AND kind = ? ORDER BY created_at ASC, rowid ASC LIMIT 1')
+            .get(pid, kind) as { id?: string } | undefined
+          if (!found?.id) {
+            const id = `tmm_${createHash('sha256').update(`${pid}:${kind}`).digest('hex').slice(0, 24)}`
+            db.prepare(
+              `INSERT INTO team_members (id, project_id, kind, display_name, role, runtime_binding_ref, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, ?)`
+            ).run(id, pid, kind, fallbackName, role, now, now)
+          }
+        }
+        const botRow = db.prepare('SELECT * FROM bot_profiles WHERE project_id = ?').get(pid) as
+          | Record<string, unknown>
+          | undefined
+        const manager = db
+          .prepare("SELECT id, display_name FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+          .get(pid) as { id: string; display_name: string }
+        const botName = botRow && typeof botRow.name === 'string' ? botRow.name.trim() : ''
+        const existingMgr = String(manager.display_name ?? '').trim()
+        const mgrName =
+          botName && botName !== DEFAULT_BOT_NAME
+            ? botName
+            : existingMgr && existingMgr !== '管家' && existingMgr !== DEFAULT_BOT_NAME
+              ? existingMgr
+              : DEFAULT_BOT_NAME
+        if (manager.display_name !== mgrName) {
+          db.prepare('UPDATE team_members SET display_name = ?, updated_at = ? WHERE id = ?')
+            .run(mgrName, now, manager.id)
+        }
+      }
+
+      // 2. 资料、运行偏好、生命周期与授权 JSON 迁移。
+      const memberRows = db.prepare('SELECT * FROM team_members ORDER BY project_id, created_at, rowid').all() as Array<Record<string, unknown>>
+      const legacySettingStmt = db.prepare('SELECT value FROM app_settings WHERE key = ?')
+      for (const member of memberRows) {
+        const mid = String(member.id)
+        const pid = String(member.project_id)
+        const kind = String(member.kind)
+        const rawKey = `team_member_profile:${pid}:${mid}`
+        const settingRow = legacySettingStmt.get(rawKey) as { value?: unknown } | undefined
+        const rawValue = settingRow && typeof settingRow.value === 'string' ? settingRow.value : null
+        let obj: Record<string, unknown> | null = null
+        let corrupt = false
+        if (rawValue !== null) {
+          try {
+            const parsed: unknown = JSON.parse(rawValue)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              obj = parsed as Record<string, unknown>
+            } else {
+              corrupt = true
+            }
+          } catch {
+            corrupt = true
+          }
+        }
+        const assignedTaskIds = obj && Array.isArray(obj.assignedTaskIds)
+          ? obj.assignedTaskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : []
+        legacyByMember.set(mid, { hadRaw: rawValue !== null, corrupt, obj, assignedTaskIds })
+
+        if (corrupt) {
+          writeAudit(pid, 'member.migration_profile_json_corrupt', '成员历史资料 JSON 损坏，已安全降级为空资料且不迁移任何额外权限', {
+            memberId: mid,
+            key: rawKey
+          })
+        }
+
+        let tagline = ''
+        let instructions = ''
+        let runtimeId: string | null = null
+        let modelOverride: string | null = null
+        let effort: string | null = null
+        let endpointId: string | null = null
+        let shortId = defaultShort(mid)
+        let scope = 'project'
+        let mode = 'work'
+        let discussOnly = 0
+        let toolsJson = '[]'
+        let estimatedCost = 0
+        let createdBy = 'user'
+        let requestId: string | null = null
+        let deactivationJson: string | null = null
+        let lifecycleReason = ''
+        let revision = 0
+
+        if (kind === 'manager') {
+          const botRow = db.prepare('SELECT * FROM bot_profiles WHERE project_id = ?').get(pid) as
+            | Record<string, unknown>
+            | undefined
+          const tag = sanitizeTagline(botRow ? botRow.tagline : DEFAULT_BOT_TAGLINE)
+          tagline = tag.value
+          instructions = String(botRow ? botRow.instructions ?? '' : DEFAULT_BOT_INSTRUCTIONS).replace(/\u0000/g, '')
+          const coord = db
+            .prepare("SELECT * FROM project_runtime_bindings WHERE project_id = ? AND agent_role = 'coordinator'")
+            .get(pid) as Record<string, unknown> | undefined
+          runtimeId = validRuntime(coord?.runtime_id)
+          modelOverride = coord?.model_override == null ? null : String(coord.model_override)
+          effort = coord?.effort == null ? null : String(coord.effort)
+          if (obj) {
+            endpointId = cleanOptional(obj.endpointId, 128)
+            if (typeof obj.shortId === 'string' && obj.shortId.trim()) shortId = obj.shortId.trim().slice(0, 64)
+          }
+        } else {
+          const tag = sanitizeTagline(obj ? obj.responsibility : '')
+          tagline = tag.value
+          if (tag.changed && obj) {
+            writeAudit(pid, 'member.migration_tagline_sanitized', '成员历史 tagline 超长或含控制字符，已截断/清洗', {
+              memberId: mid
+            })
+          }
+          instructions = typeof obj?.systemPrompt === 'string' ? obj.systemPrompt.replace(/\u0000/g, '') : ''
+          runtimeId = validRuntime(obj?.runtimeId)
+          if (!runtimeId && !obj && !corrupt) {
+            runtimeId = validRuntime(member.runtime_binding_ref)
+          }
+          modelOverride = cleanOptional(obj?.modelOverride, 200)
+          effort = cleanOptional(obj?.effort, 80)
+          endpointId = cleanOptional(obj?.endpointId, 128)
+          if (obj && typeof obj.shortId === 'string' && obj.shortId.trim()) shortId = obj.shortId.trim().slice(0, 64)
+          if (obj && typeof obj.scope === 'string' && obj.scope.trim()) scope = obj.scope.trim().slice(0, 128)
+          if (obj && (obj.mode === 'discuss' || obj.mode === 'work')) mode = obj.mode
+          discussOnly = obj && obj.discussOnly === true ? 1 : 0
+          if (obj && Array.isArray(obj.tools)) {
+            const cleanTools = obj.tools.filter((tool): tool is string => typeof tool === 'string').slice(0, 128)
+            toolsJson = JSON.stringify(cleanTools)
+          }
+          if (obj && typeof obj.estimatedCostUsd === 'number' && Number.isFinite(obj.estimatedCostUsd) && obj.estimatedCostUsd >= 0) {
+            estimatedCost = obj.estimatedCostUsd
+          }
+          if (obj && typeof obj.createdBy === 'string' && obj.createdBy.trim()) createdBy = obj.createdBy.trim()
+          requestId = cleanOptional(obj?.requestId, 200)
+          lifecycleReason = typeof obj?.reason === 'string' ? obj.reason : ''
+          if (obj && obj.deactivation && typeof obj.deactivation === 'object' && !Array.isArray(obj.deactivation)) {
+            const d = obj.deactivation as Record<string, unknown>
+            if (d.strategy === 'wait' || d.strategy === 'handoff' || d.strategy === 'cancel') {
+              deactivationJson = JSON.stringify({
+                strategy: d.strategy,
+                reason: typeof d.reason === 'string' ? d.reason : '',
+                at: typeof d.at === 'string' ? d.at : '',
+                outcome: typeof d.outcome === 'string' ? d.outcome : '',
+                handoffToMemberId: typeof d.handoffToMemberId === 'string' && d.handoffToMemberId ? d.handoffToMemberId : null
+              })
+            }
+          }
+          if (obj && typeof obj.profileRevision === 'number' && Number.isInteger(obj.profileRevision) && obj.profileRevision >= 0) {
+            revision = obj.profileRevision
+          }
+        }
+
+        db.prepare(
+          `INSERT INTO team_member_profiles (member_id, project_id, tagline, instructions, revision, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(member_id) DO NOTHING`
+        ).run(mid, pid, tagline, instructions, revision, now)
+        db.prepare(
+          `INSERT INTO team_member_runtime_prefs (
+             member_id, project_id, runtime_id, model_override, effort, endpoint_id, revision, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(member_id) DO NOTHING`
+        ).run(mid, pid, runtimeId, modelOverride, effort, endpointId, revision, now)
+        db.prepare(
+          `INSERT INTO team_member_lifecycle (
+             member_id, project_id, short_id, scope, mode, discuss_only, tools_json,
+             estimated_cost_usd, created_by, request_id, deactivation_json, reason, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(member_id) DO NOTHING`
+        ).run(
+          mid, pid, shortId, scope, mode, discussOnly, toolsJson, estimatedCost,
+          createdBy, requestId, deactivationJson, lifecycleReason, now
+        )
+      }
+
+      // 3. 授权无损迁移：把每个成员迁移前的实际授权任务全集写入显式 grants，
+      //    再回填唯一确定的 assignee_member_id，数学上保证前后集合严格相等。
+      const tasks = db.prepare('SELECT id, project_id, assignee FROM tasks').all() as Array<Record<string, unknown>>
+      const taskIdsByProject = new Map<string, Set<string>>()
+      for (const t of tasks) {
+        const pid = String(t.project_id)
+        if (!taskIdsByProject.has(pid)) taskIdsByProject.set(pid, new Set())
+        taskIdsByProject.get(pid)!.add(String(t.id))
+      }
+      const contexts = db.prepare('SELECT project_id, member_id, task_id FROM team_contexts WHERE task_id IS NOT NULL').all() as Array<Record<string, unknown>>
+      const contextTasksByMember = new Map<string, string[]>()
+      for (const ctx of contexts) {
+        const key = String(ctx.member_id)
+        const list = contextTasksByMember.get(key) ?? []
+        list.push(String(ctx.task_id))
+        contextTasksByMember.set(key, list)
+      }
+      const activeScopes = db.prepare("SELECT project_id, worker_id, task_id FROM collab_worker_scopes WHERE status = 'active'").all() as Array<Record<string, unknown>>
+      const scopeTasksByMember = new Map<string, string[]>()
+      for (const s of activeScopes) {
+        const key = String(s.worker_id)
+        const list = scopeTasksByMember.get(key) ?? []
+        list.push(String(s.task_id))
+        scopeTasksByMember.set(key, list)
+      }
+
+      const agentsByProject = new Map<string, Array<{ id: string; display_name: string }>>()
+      for (const m of memberRows) {
+        if (String(m.kind) !== 'agent') continue
+        const pid = String(m.project_id)
+        const list = agentsByProject.get(pid) ?? []
+        list.push({ id: String(m.id), display_name: String(m.display_name) })
+        agentsByProject.set(pid, list)
+      }
+
+      const insertGrant = db.prepare(
+        `INSERT OR IGNORE INTO team_member_task_grants (project_id, member_id, task_id, granted_by, created_at)
+         VALUES (?, ?, ?, 'migration', ?)`
+      )
+      for (const member of memberRows) {
+        const mid = String(member.id)
+        const pid = String(member.project_id)
+        const mname = String(member.display_name)
+        const projectTaskIds = taskIdsByProject.get(pid) ?? new Set<string>()
+        const agents = agentsByProject.get(pid) ?? []
+        const sameNameCount = agents.filter((a) => a.display_name === mname).length
+        const preSet = new Set<string>()
+        for (const id of legacyByMember.get(mid)?.assignedTaskIds ?? []) {
+          if (projectTaskIds.has(id)) preSet.add(id)
+        }
+        for (const id of contextTasksByMember.get(mid) ?? []) {
+          if (projectTaskIds.has(id)) preSet.add(id)
+        }
+        for (const t of tasks) {
+          if (String(t.project_id) !== pid) continue
+          const assignee = String(t.assignee ?? '')
+          if (assignee === mid || (sameNameCount === 1 && assignee === mname)) {
+            preSet.add(String(t.id))
+          }
+        }
+        for (const id of scopeTasksByMember.get(mid) ?? []) {
+          if (projectTaskIds.has(id)) preSet.add(id)
+        }
+        for (const taskId of preSet) insertGrant.run(pid, mid, taskId, now)
+      }
+
+      for (const t of tasks) {
+        const pid = String(t.project_id)
+        const tid = String(t.id)
+        const assignee = String(t.assignee ?? '')
+        const agents = agentsByProject.get(pid) ?? []
+        const byId = agents.find((a) => a.id === assignee)
+        const byName = assignee ? agents.filter((a) => a.display_name === assignee) : []
+        const target = byId ?? (byName.length === 1 ? byName[0] : null)
+        if (target) {
+          db.prepare('UPDATE tasks SET assignee_member_id = ? WHERE id = ? AND assignee_member_id IS NULL')
+            .run(target.id, tid)
+        }
+      }
+
+      // 4. 历史 team_messages 作者快照回填（孤儿不伪装成 system）。
+      const defaultNamesByProject = new Map<string, { user: string; manager: string }>()
+      for (const p of projects) {
+        const pid = String(p.id)
+        const u = db.prepare("SELECT display_name FROM team_members WHERE project_id = ? AND kind = 'user' ORDER BY created_at ASC LIMIT 1").get(pid) as { display_name?: string } | undefined
+        const m = db.prepare("SELECT display_name FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC LIMIT 1").get(pid) as { display_name?: string } | undefined
+        defaultNamesByProject.set(pid, {
+          user: u?.display_name || '用户',
+          manager: m?.display_name || '管家'
+        })
+      }
+      const msgRows = db.prepare('SELECT * FROM team_messages').all() as Array<Record<string, unknown>>
+      const updateMsgStmt = db.prepare('UPDATE team_messages SET author_kind = ?, author_name_snapshot = ? WHERE id = ?')
+      const memberByIdStmt = db.prepare('SELECT kind, display_name FROM team_members WHERE id = ?')
+      for (const row of msgRows) {
+        const pid = String(row.project_id)
+        const sourceKind = String(row.source_kind ?? 'message')
+        const originSurface = String(row.origin_surface ?? '')
+        const operationKind = String(row.operation_kind ?? 'message')
+        const principalId = String(row.principal_id ?? '')
+        const existingKind = typeof row.author_kind === 'string' ? row.author_kind : ''
+        const existingSnap = typeof row.author_name_snapshot === 'string' ? row.author_name_snapshot : ''
+        let kind: 'user' | 'manager' | 'agent' | 'system' = 'agent'
+        let name = '成员'
+        const memberRow = row.author_member_id == null
+          ? undefined
+          : (memberByIdStmt.get(String(row.author_member_id)) as { kind?: string; display_name?: string } | undefined)
+        if (memberRow?.kind && (memberRow.kind === 'user' || memberRow.kind === 'manager' || memberRow.kind === 'agent')) {
+          kind = memberRow.kind
+          name = String(memberRow.display_name || '')
+        } else if (sourceKind === 'bot_message') {
+          let role: string | null = null
+          if (row.source_id != null) {
+            const bot = db.prepare('SELECT role FROM bot_messages WHERE id = ?').get(String(row.source_id)) as { role?: string } | undefined
+            role = bot?.role ?? null
+          }
+          if (role === 'user' || role === 'assistant' || role === 'bot') {
+            kind = role === 'user' ? 'user' : 'manager'
+          } else {
+            kind = existingKind === 'user' || existingKind === 'manager' || existingKind === 'agent'
+              ? existingKind
+              : 'manager'
+          }
+          name = existingSnap || (kind === 'user' ? (defaultNamesByProject.get(pid)?.user ?? '用户') : (defaultNamesByProject.get(pid)?.manager ?? '管家'))
+        } else if (
+          operationKind === 'system' ||
+          (originSurface === 'system' && !['message', 'bot_message', 'quote', 'handoff'].includes(sourceKind)) ||
+          (row.author_member_id === null && !['message', 'bot_message', 'quote', 'handoff'].includes(sourceKind) && (principalId === 'host' || principalId === 'system'))
+        ) {
+          kind = 'system'
+          name = existingSnap || '系统'
+        } else {
+          const userPrincipal = row.author_member_id === null && (principalId === 'user' || principalId === defaultUserId(db, pid))
+          kind = existingKind === 'user' || existingKind === 'manager' || existingKind === 'agent'
+            ? existingKind
+            : userPrincipal
+              ? 'user'
+              : 'agent'
+          name = existingSnap || (kind === 'user' ? '用户' : kind === 'manager' ? '管家' : '已移除成员')
+        }
+        updateMsgStmt.run(kind, name, String(row.id))
+      }
+
+      // 5. 已迁移的半截资料 JSON 清除，杜绝后续双源回读与二次启动覆盖。
+      db.prepare("DELETE FROM app_settings WHERE key GLOB 'team_member_profile:*'").run()
+    }
+  },
+  {
+    version: 53,
+    name: 'bot_message_quoted_refs_v53',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_message_quoted_refs (
+          bot_message_id TEXT PRIMARY KEY REFERENCES bot_messages(id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          quoted_message_id TEXT NOT NULL,
+          quoted_project_id TEXT NOT NULL,
+          target_member_id TEXT REFERENCES team_members(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_message_quoted_refs_project_quote
+          ON bot_message_quoted_refs(project_id, quoted_message_id);
+      `)
+    }
   }
 ]
+
+function defaultUserId(db: DatabaseSync, projectId: string): string | null {
+  const row = db
+    .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'user' ORDER BY created_at ASC LIMIT 1")
+    .get(projectId) as { id?: string } | undefined
+  return row?.id ? String(row.id) : null
+}
 
 export function applyMigrations(db: DatabaseSync): void {
   db.exec(`
@@ -2762,7 +3241,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 48, suffix: 'team-memory-index-v48' },
       { exists: hasSchema, version: 49, suffix: 'team-contexts-v49' },
       { exists: hasSchema, version: 50, suffix: 'team-deliveries-v50' },
-      { exists: hasSchema, version: 51, suffix: 'chat-send-requests-v51' }
+      { exists: hasSchema, version: 51, suffix: 'chat-send-requests-v51' },
+      { exists: hasSchema, version: 52, suffix: 'team-member-authority-v52' },
+      { exists: hasSchema, version: 53, suffix: 'bot-message-quotes-v53' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

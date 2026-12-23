@@ -12,6 +12,8 @@ import { ManagerEventsSection } from './ManagerEventsSection'
 import { CostAuthorizationSection } from './CostAuthorizationSection'
 import { BrowserSourceAuthorizationSection } from './BrowserSourceAuthorizationSection'
 import { TeamMemorySettingsSection } from './TeamMemorySettingsSection'
+import { ProjectDirectorySettingsSection } from './ProjectDirectorySettingsSection'
+import { ProjectMemorySettingsSection } from './ProjectMemorySettingsSection'
 
 const secondaryButton =
   'rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer'
@@ -22,9 +24,10 @@ const secondaryButton =
  */
 export function ProjectSettingsPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
-  const projectName = useAdeStore(
-    (s) => s.projects.find((project) => project.id === s.selectedProjectId)?.name ?? null
+  const selectedProject = useAdeStore(
+    (s) => s.projects.find((project) => project.id === s.selectedProjectId) ?? null
   )
+  const projectName = selectedProject?.name ?? null
   const view = useManagerSettingsStore((s) => s.view)
   const loading = useManagerSettingsStore((s) => s.loading)
   const loadError = useManagerSettingsStore((s) => s.loadError)
@@ -139,6 +142,8 @@ export function ProjectSettingsPanel() {
           />
         )}
         <BrowserSourceAuthorizationSection />
+        <ProjectDirectorySettingsSection project={selectedProject} />
+        <ProjectMemorySettingsSection projectId={selectedProjectId} />
         <TeamMemorySettingsSection projectId={selectedProjectId} />
         <ManagerEventsSection />
       </div>

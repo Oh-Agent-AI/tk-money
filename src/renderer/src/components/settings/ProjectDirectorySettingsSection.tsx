@@ -10,11 +10,11 @@ function errorMessage(err: unknown): string {
 }
 
 /**
- * Bot 设置面板的「项目目录」一行（spec §9.3）：路径、「打开」、「更换」。
+ * 项目设置里的「项目目录」一行（spec §9.3）：路径、「打开」、「更换」。
  * 目录被删掉或移走时整行标红并提示（spec §9.3：提示而不重建）；
  * 更换成功后刷新项目列表，不搬文件；失败把原因显示出来。
  */
-export function ProjectDirectorySection({ project }: { project: Project | null }) {
+export function ProjectDirectorySettingsSection({ project }: { project: Project | null }) {
   const [changing, setChanging] = useState(false)
   const [error, setError] = useState<string | null>(null)
 

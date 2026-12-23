@@ -303,17 +303,25 @@ export function resolveMcpTeamPrincipal(
           derivedContextKey = ctxByTask[0]?.context_key ? String(ctxByTask[0].context_key) : null
         } else {
           const task = store.getTask(run.taskId)
-          const assignee = task?.assignee?.trim() ?? ''
-          if (assignee) {
+          const assigneeMemberId = task?.assigneeMemberId ?? null
+          if (assigneeMemberId) {
             const matched = store.db
-              .prepare(`
-                SELECT id FROM team_members
-                 WHERE project_id = ? AND status = 'active' AND kind = 'agent'
-                   AND (id = ? OR display_name = ?)
-              `)
-              .all(projectId, assignee, assignee) as Array<{ id?: string }>
-            if (matched.length === 1 && matched[0]?.id) {
-              memberId = String(matched[0].id)
+              .prepare("SELECT id FROM team_members WHERE project_id = ? AND status = 'active' AND kind = 'agent' AND id = ?")
+              .get(projectId, assigneeMemberId) as { id?: string } | undefined
+            if (matched?.id) memberId = String(matched.id)
+          } else {
+            const assignee = task?.assignee?.trim() ?? ''
+            if (assignee) {
+              const matched = store.db
+                .prepare(`
+                  SELECT id FROM team_members
+                   WHERE project_id = ? AND status = 'active' AND kind = 'agent'
+                     AND (id = ? OR display_name = ?)
+                `)
+                .all(projectId, assignee, assignee) as Array<{ id?: string }>
+              if (matched.length === 1 && matched[0]?.id) {
+                memberId = String(matched[0].id)
+              }
             }
           }
         }

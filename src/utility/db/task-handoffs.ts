@@ -304,6 +304,10 @@ export function buildTaskHandoff(
   return buildHandoffCore(store, projectId, taskId, options)
 }
 
+export function rowToTaskHandoffRecord(store: AdeStore, row: SqlRow): TaskHandoffRecordView {
+  return rowToRecord(store, row)
+}
+
 function rowToRecord(store: AdeStore, row: SqlRow): TaskHandoffRecordView {
   const snapshot = parseJson<TaskHandoffView | null>(row.snapshot_json, null)
   if (!snapshot) throw new Error(`交接快照损坏：${String(row.id)}`)

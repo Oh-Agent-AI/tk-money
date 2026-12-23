@@ -1,5 +1,6 @@
 import type { AgentSession, BotMessage } from '../contracts'
 import type { TaskHandoffRecordView } from '../d5d-handoff-contracts'
+import type { TaskTimelineFilter } from '../team-contracts'
 import type { TeamContinuityRecord } from '../team-context-contracts'
 import type { WorkerMessageArtifactRef } from '../worker-collaboration-contracts'
 
@@ -88,6 +89,7 @@ export type ChatBlock =
       summary: string | null
       state: 'pending' | 'answered' | 'expired' | 'cancelled'
       decision?: string | null
+      options?: Array<{ optionId: string; name: string }>
     }
   | { kind: 'progress'; sourceMessageId: string }
   | { kind: 'report'; sourceMessageId: string }
@@ -134,10 +136,33 @@ export interface ChatMessage {
   }
 }
 
+export interface ChatViewerContext {
+  /** 查看者成员 ID；null 表示宿主人类操作者（项目群/任务/私聊面板的默认查看者）。 */
+  memberId: string | null
+  /** 查看者绑定任务（例如受限工单 scope）；仅用于成员视角的行可见性判定。 */
+  boundTaskId?: string | null
+}
+
+export interface ConversationReadOptions {
+  cursor?: string | null
+  limit?: number
+  /** 无游标时是否取最新一页（默认 true，返回顺序始终按时间正序）。 */
+  latest?: boolean
+  /** 增量游标：只返回持久化 seq > sinceSeq 的记录，流式 seq<0 永不返回。 */
+  sinceSeq?: number | null
+  viewer?: ChatViewerContext
+  /** task_discussion 的时间线筛选，缺省 'all'。 */
+  taskFilter?: TaskTimelineFilter
+  /** member_direct 下显式回看某条项目内会话（仅宿主人类操作者可用；作者归属取会话自身绑定成员）。 */
+  sessionId?: string | null
+}
+
 export interface ConversationPageResult {
   items: ChatMessage[]
   linkedBotMessages: Record<string, BotMessage>
   linkedHandoffs: Record<string, TaskHandoffRecordView>
+  /** 当前项目的待确认计划 previewToken（原 PlanMessageCard 需要的宿主状态，单次随页附带）。 */
+  pendingPlanPreviewToken?: string | null
   nextCursor?: string
   latestChangeSeq?: number
   hasMore: boolean

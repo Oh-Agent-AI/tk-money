@@ -38,6 +38,8 @@ import {
       type NativeAgentSessionPort
 } from './generic-agent'
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
+import { resolveMemberRuntime, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import type { ResolvedMemberRuntime } from '../../shared/member-contracts'
 export type { NativeAgentSessionPort } from './generic-agent'
 import { evaluateDependency } from '../bot/dependency-gate'
 import {
@@ -776,11 +778,64 @@ export async function runTaskExecutor(
     throw new Error(`该任务已有执行中的 Run（${runningRun.id}），请等待其完成或先取消后再执行`)
   }
 
-  // 执行 Agent 的绑定同样按项目解析：项目自设 > 全局默认（界面第 1 波暂不做项目级入口）
   const roleBinding = store.getRuntimeBinding(task.agentRole, task.projectId)
-  const binding: RuntimeBinding = dispatch.kind === 'run' && dispatch.executorId === 'video_assembly'
-    ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null }
-    : roleBinding
+  const globalRoleBinding = store.getRuntimeBinding(task.agentRole)
+  const isVideoAssembly = dispatch.kind === 'run' && dispatch.executorId === 'video_assembly'
+  let taskRuntimeResolution: ResolvedMemberRuntime | null = null
+  if (!isVideoAssembly && dispatch.kind !== 'human' && dispatch.kind !== 'blocked') {
+    // 每次新创建的 AgentRun 在领取时冻结自身 Runtime 快照（Run snapshot）；retryOfRunId 只是关联原 Run，
+    // 不把旧失败 Run 的引擎快照强制套到新 Run 上。已存在 Run 的执行中快照由会话/执行分支单独保持。
+    const explicitRuntimeId = task.execution?.runtimeId
+    const taskExplicit = explicitRuntimeId
+      ? {
+          runtimeId: explicitRuntimeId,
+          modelOverride: explicitRuntimeId === roleBinding.runtimeId ? roleBinding.modelOverride : null,
+          effort: explicitRuntimeId === roleBinding.runtimeId ? (roleBinding.effort ?? null) : null
+        }
+      : null
+    const member = resolveTaskAgentMember(store, task)
+    if (member) {
+      taskRuntimeResolution = resolveMemberRuntimeForMember(store, {
+        projectId: task.projectId,
+        memberId: member.id,
+        snapshot: null,
+        taskExplicit
+      })
+    } else {
+      taskRuntimeResolution = resolveMemberRuntime({
+        snapshot: null,
+        taskExplicit,
+        projectRoleBinding: {
+          runtimeId: roleBinding.runtimeId,
+          modelOverride: roleBinding.modelOverride,
+          effort: roleBinding.effort ?? null
+        },
+        globalDefault: {
+          runtimeId: globalRoleBinding.runtimeId,
+          modelOverride: globalRoleBinding.modelOverride,
+          effort: globalRoleBinding.effort ?? null
+        }
+      })
+    }
+  }
+  const resolvedHighPriorityRuntime =
+    taskRuntimeResolution &&
+    taskRuntimeResolution.priority >= 1 &&
+    taskRuntimeResolution.priority <= 3 &&
+    taskRuntimeResolution.runtimeId
+      ? taskRuntimeResolution
+      : null
+  const binding: RuntimeBinding = isVideoAssembly
+    ? { ...roleBinding, runtimeId: 'local_builtin', modelOverride: null, endpointId: null }
+    : !resolvedHighPriorityRuntime
+      ? roleBinding
+      : {
+          ...roleBinding,
+          runtimeId: resolvedHighPriorityRuntime.runtimeId as RuntimeProviderId,
+          modelOverride: resolvedHighPriorityRuntime.modelOverride,
+          effort: resolvedHighPriorityRuntime.effort,
+          endpointId: resolvedHighPriorityRuntime.endpointId
+        }
   const cliRunner = cliRunnerOverride ?? runStructuredCli
 
   if (dispatch.kind === 'human') {
@@ -828,8 +883,25 @@ export async function runTaskExecutor(
     }
   }
 
-  // The role binding is the runtime. local_builtin is the default and is not an
-  // agent, so generic text stops here: no run, no failed task, no video path.
+  if (
+    taskRuntimeResolution &&
+    taskRuntimeResolution.priority >= 1 &&
+    taskRuntimeResolution.priority <= 3 &&
+    !taskRuntimeResolution.available
+  ) {
+    const reason = `RUNTIME_UNAVAILABLE：${taskRuntimeResolution.reason ?? `所选 Runtime ${binding.runtimeId} 当前不可用`}（来源 ${taskRuntimeResolution.source}，拒绝静默降级到其他引擎）`
+    store.transitionTask({
+      taskId: task.id,
+      toStatus: 'needs_you',
+      actor: task.agentRole,
+      reason,
+      summary: reason
+    })
+    throw new Error(reason)
+  }
+
+  // The resolved runtime still passes capability passport, workspace and session gates below;
+  // any gap blocks execution rather than switching to another engine.
   const runtimeGap = executionRuntimeGapReason(
     task,
     binding.runtimeId,

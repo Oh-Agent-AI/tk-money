@@ -499,7 +499,7 @@ export function TaskDetailDrawer() {
             </section>
           )}
 
-          {boardD5D && <TaskDiscussionPanel key={`${task.projectId}:${task.id}`} task={task} />}
+          <TaskDiscussionPanel key={`${task.projectId}:${task.id}`} task={task} />
 
           {quality && quality.checks.length > 0 && (
             <section aria-label="质量检查" className="rounded-xl bg-surface border border-border p-3 space-y-2">

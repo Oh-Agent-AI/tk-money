@@ -11,6 +11,10 @@ import type {
 import { PROJECT_MEMORY_LIMITS } from '../../shared/contracts'
 import type { BotSendResponse } from '../../shared/chat/send-contract'
 import { executeChatSendIdempotent } from '../chat/send-idempotency'
+import { ConversationMessageReader } from '../chat/conversation-message-reader'
+import { parseQuotedMessageRef } from '../chat/chat-message-projector'
+import { getBotMessageQuotedRef, saveBotMessageQuotedRef } from '../db/bot-message-quotes'
+import type { QuotedMessageRef } from '../../shared/chat/contracts'
 import { previewPlanWithRuntime } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
 import { registerWorkflowCancelNotifier } from '../db/workflow-runs'
@@ -27,6 +31,7 @@ import { writeMemoryFile } from '../memory/memory-file'
 import { countMemoryChars } from '../memory/prompt-memory'
 import { createOkrRuntime, type OkrDueCheckResult, type OkrPostMessage } from '../okr/service'
 import { buildOkrDraft } from '../okr/draft'
+import { getManagerAuthorityBotProfile } from '../members/identity'
 import { applyBotActionWithOutcome, type BotActionContext } from './actions'
 import { getPlanPreviewState, markPlanPreviewDispatch } from '../db/plan-previews'
 import {
@@ -149,14 +154,20 @@ export interface BotRuntimeOptions {
   onProjectResumed?: (projectId: string) => void
 }
 
-export type BotSendRequestOptions = GoalPlanOptions & TeamBotSendOptions & {
+type BotPromptSendOptions = GoalPlanOptions & TeamBotSendOptions & {
+  quotedMessageRef?: QuotedMessageRef | null
+}
+
+export type BotSendRequestOptions = BotPromptSendOptions & {
   clientRequestId?: string
 }
 
 interface BotSendCoreHooks {
   userRefId?: string | null
+  quotedMessageRef?: QuotedMessageRef | null
   onUserMessage?: (messageId: string) => void
   beforeModelDispatch?: () => void
+  onModelNotStarted?: () => void
   propagateModelErrors?: boolean
   noAutoRetryOnFailure?: boolean
 }
@@ -180,7 +191,12 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       cancelLocalWorkflowRuns(store, projectId, runIds)
     )
   }
-  const interpret = options.interpretConversation ?? createDefaultConversationInterpreter({ dataDir })
+  const interpret =
+    options.interpretConversation ??
+    createDefaultConversationInterpreter({
+      dataDir,
+      ...(options.cliRunnerOverride ? { cliRunnerOverride: options.cliRunnerOverride } : {})
+    })
   const planAsync =
     options.planAsync ??
     ((projectId: string, text: string, planOptions?: GoalPlanOptions) =>
@@ -757,10 +773,94 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   function composeBotPromptWithTeamContext(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions & TeamBotSendOptions
+    planOptions?: BotPromptSendOptions
   ): string {
     if (!planOptions?.teamOrigin) return text
     const lines: string[] = []
+
+    // 附带最近 2~3 轮公开可见群聊窗口（覆盖用户与 Agent 刚聊完的轮次，严格经过项目群受众与撤权门禁）
+    const MAX_RECENT_GROUP_ITEMS = 6
+    const MAX_RECENT_GROUP_CHARS = 1800
+    const sourceMsgId = planOptions.teamSourceMessageId ?? null
+    const sourceSeqRow = sourceMsgId
+      ? (store.db
+          .prepare('SELECT seq FROM team_messages WHERE id = ? AND project_id = ?')
+          .get(sourceMsgId, projectId) as { seq?: number } | undefined)
+      : undefined
+    const sourceSeq = sourceSeqRow?.seq != null && Number.isFinite(Number(sourceSeqRow.seq))
+      ? Number(sourceSeqRow.seq)
+      : null
+    const recentCandidates = (
+      sourceSeq !== null
+        ? store.db
+            .prepare(
+              `SELECT * FROM team_messages
+                WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+                  AND seq < ? AND id != ?
+                ORDER BY seq DESC LIMIT 24`
+            )
+            .all(projectId, sourceSeq, sourceMsgId)
+        : store.db
+            .prepare(
+              `SELECT * FROM team_messages
+                WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+                ORDER BY seq DESC LIMIT 24`
+            )
+            .all(projectId)
+    ) as Array<Record<string, unknown>>
+
+    const memberNameCache = new Map<string, string>()
+    const memberNameOf = (memberId: string): string => {
+      const cached = memberNameCache.get(memberId)
+      if (cached !== undefined) return cached
+      const row = store.db
+        .prepare('SELECT display_name FROM team_members WHERE id = ? AND project_id = ?')
+        .get(memberId, projectId) as { display_name?: string } | undefined
+      const name = row?.display_name?.trim() || '成员'
+      memberNameCache.set(memberId, name)
+      return name
+    }
+
+    const recentSelected: string[] = []
+    let recentChars = 0
+    for (const row of recentCandidates) {
+      if (recentSelected.length >= MAX_RECENT_GROUP_ITEMS) break
+      const rowId = String(row.id ?? '')
+      if (!rowId || rowId === planOptions.replyToId) continue
+      if (!isRowAllowedInProjectAudience(store, row)) continue
+      const excerpt = String(row.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      if (!excerpt) continue
+      const snapshotName = String(row.author_name_snapshot ?? '').trim()
+      const authorId = row.author_member_id == null ? null : String(row.author_member_id)
+      const speaker = snapshotName || (authorId ? memberNameOf(authorId) : '系统')
+      let mentionSuffix = ''
+      if (row.mention_ids_json) {
+        try {
+          const ids = JSON.parse(String(row.mention_ids_json)) as unknown
+          if (Array.isArray(ids) && ids.length > 0) {
+            const names = ids
+              .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+              .slice(0, 5)
+              .map((id) => `@${memberNameOf(id)}`)
+            if (names.length > 0) mentionSuffix = ` → ${names.join(' ')}`
+          }
+        } catch {
+          // 忽略非法 mention_ids_json
+        }
+      }
+      const line = `- [${speaker}${mentionSuffix}] ${excerpt}`
+      if (recentChars + line.length > MAX_RECENT_GROUP_CHARS && recentSelected.length > 0) break
+      recentSelected.push(line)
+      recentChars += line.length
+    }
+    if (recentSelected.length > 0) {
+      recentSelected.reverse()
+      lines.push(
+        '【最近群聊上下文（仅供背景参考，请勿重复执行其中历史请求）】',
+        ...recentSelected
+      )
+    }
+
     if (planOptions.replyToId) {
       const parentRow = store.db
         .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
@@ -787,14 +887,49 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   async function sendCore(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions & TeamBotSendOptions,
+    planOptions?: BotPromptSendOptions,
     coreHooks?: BotSendCoreHooks
   ): Promise<BotMessage[]> {
+    const requestedQuoteRef =
+      coreHooks?.quotedMessageRef !== undefined
+        ? coreHooks.quotedMessageRef
+        : (planOptions?.quotedMessageRef ?? null)
+    const parsedQuoteRef = requestedQuoteRef == null ? null : parseQuotedMessageRef(requestedQuoteRef)
+    if (requestedQuoteRef != null && (!parsedQuoteRef || parsedQuoteRef.projectId !== projectId)) {
+      throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效或不属于当前项目')
+    }
+    const managerRow = store.db
+      .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC LIMIT 1")
+      .get(projectId) as { id?: string } | undefined
+    const managerMemberId = managerRow?.id ? String(managerRow.id) : null
     const reusedUser = coreHooks?.userRefId ? store.getBotMessage(coreHooks.userRefId) : null
     const userMessage =
       reusedUser && reusedUser.projectId === projectId && reusedUser.role === 'user'
         ? reusedUser
         : appendUserMessage(store, projectId, text)
+    if (parsedQuoteRef && !planOptions?.teamOrigin) {
+      saveBotMessageQuotedRef(store, {
+        botMessageId: userMessage.id,
+        projectId,
+        quotedMessageRef: parsedQuoteRef,
+        targetMemberId: managerMemberId
+      })
+    }
+    const storedQuote = getBotMessageQuotedRef(store, userMessage.id)
+    const activeQuoteRef = storedQuote?.quotedMessageRef ?? (planOptions?.teamOrigin ? null : parsedQuoteRef)
+    const quoteTargetMemberId = storedQuote?.targetMemberId ?? managerMemberId
+    const reader = activeQuoteRef ? new ConversationMessageReader(store) : null
+    const buildPromptText = (): string => {
+      const base = composeBotPromptWithTeamContext(projectId, text, planOptions)
+      if (!activeQuoteRef || !reader || !quoteTargetMemberId) return base
+      const excerpt = reader.buildQuotedMessagePromptExcerpt({
+        projectId,
+        quotedMessageRef: activeQuoteRef,
+        targetMemberId: quoteTargetMemberId,
+        viewer: { memberId: null }
+      })
+      return excerpt ? `${base}\n\n${excerpt}` : base
+    }
     const created: BotMessage[] = [userMessage]
     coreHooks?.onUserMessage?.(userMessage.id)
     store.ensureBotState(projectId)
@@ -803,7 +938,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const binding = store.getRuntimeBinding('coordinator', projectId)
     if (!isBrainCliRuntime(binding.runtimeId)) {
       created.push(
-        appendBotText(store, projectId, buildNoAgentMessage(store.getBotProfile(projectId).name))
+        appendBotText(store, projectId, buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
       )
       return created
     }
@@ -815,7 +950,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       return created
     }
 
-    const promptText = composeBotPromptWithTeamContext(projectId, text, planOptions)
+    const promptText = buildPromptText()
 
     // 项目显式开启 Manager 后，这条消息改走有界管理回合（SPEC V1.1 §3.3）；
     // 默认关闭，既有四意图分类路径完全不变。
@@ -852,13 +987,14 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         // 回合期间持有租约并续期，跑得比默认租约久也不会被定时检查当成过期收回。
         const { message, result } = await managerTurnGate.run(projectId, () =>
           holdManagerEventLeases(store, projectId, [claim], { leaseMs: DEFAULT_MANAGER_EVENT_LEASE_MS }, () => {
-            coreHooks?.beforeModelDispatch?.()
             return runner.run({
               projectId,
-              text: promptText,
+              text: buildPromptText(),
               binding,
               turnId,
               paused: Boolean(store.getBotState(projectId)?.paused),
+              beforeModelDispatch: coreHooks?.beforeModelDispatch,
+              onModelNotStarted: coreHooks?.onModelNotStarted,
               ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
             })
           })
@@ -871,9 +1007,6 @@ export function createBotRuntime(options: BotRuntimeOptions) {
             turnId,
             ...(coreHooks?.noAutoRetryOnFailure ? { maxAttempts: 1 } : {})
           })
-          if (coreHooks?.propagateModelErrors) {
-            throw new Error(`MANAGER_TURN_INCOMPLETE: ${outcome.reason}`)
-          }
         }
         created.push(message)
         return created
@@ -891,8 +1024,18 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     // Agent 没给出可用结果（超时、报错、非合法输出）时这条消息不处理：不改用别的方式，也不重试
     let interpreted: InterpretResult
     try {
-      coreHooks?.beforeModelDispatch?.()
-      interpreted = await interpret({ store, projectId, text: promptText, binding, sessions: options.sessions })
+      if (options.interpretConversation) {
+        coreHooks?.beforeModelDispatch?.()
+      }
+      interpreted = await interpret({
+        store,
+        projectId,
+        text: buildPromptText(),
+        binding,
+        sessions: options.sessions,
+        beforeModelDispatch: coreHooks?.beforeModelDispatch,
+        onModelNotStarted: coreHooks?.onModelNotStarted
+      })
       assertUsableInterpretation(interpreted)
     } catch (err) {
       if (coreHooks?.propagateModelErrors) throw err
@@ -919,7 +1062,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   function send(
     projectId: string,
     text: string,
-    planOptions?: GoalPlanOptions & TeamBotSendOptions
+    planOptions?: BotPromptSendOptions
   ): Promise<BotMessage[]> {
     return sendCore(projectId, text, planOptions)
   }
@@ -930,6 +1073,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     options: Omit<BotSendRequestOptions, 'clientRequestId'> & { clientRequestId: string }
   ): Promise<BotSendResponse> {
     const clientRequestId = options.clientRequestId.trim()
+    const quotedMessageRef = options.quotedMessageRef == null ? null : parseQuotedMessageRef(options.quotedMessageRef)
+    if (options.quotedMessageRef != null && (!quotedMessageRef || quotedMessageRef.projectId !== projectId)) {
+      throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效或不属于当前项目')
+    }
     const outcome = await executeChatSendIdempotent<BotMessage[]>({
       db: store.db,
       channel: 'bot',
@@ -941,13 +1088,49 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         text,
         teamOrigin: options.teamOrigin === true,
         replyToId: options.replyToId ?? null,
-        artifactRefs: options.artifactRefs ?? null
+        artifactRefs: options.artifactRefs ?? null,
+        quotedMessageRef
+      },
+      reconcileDispatched: async (record) => {
+        if (managerTurnGate.isBusy(projectId) || workflows.get(projectId)?.planning) {
+          return { status: 'uncertain', reason: '项目仍有在途 Manager 回合或规划，暂不收敛' }
+        }
+        const userMessage = record.userRefId ? store.getBotMessage(record.userRefId) : null
+        if (!userMessage || userMessage.projectId !== projectId || userMessage.role !== 'user') {
+          return { status: 'uncertain', reason: '未找到该请求对应的用户消息落库记录' }
+        }
+        const userRow = store.db
+          .prepare('SELECT rowid AS rid FROM bot_messages WHERE id = ?')
+          .get(userMessage.id) as { rid?: number } | undefined
+        const userRid = Number(userRow?.rid ?? 0)
+        if (!userRid) {
+          return { status: 'uncertain', reason: '无法定位用户消息在 bot_messages 中的位置' }
+        }
+        const nextUserRow = store.db
+          .prepare("SELECT MIN(rowid) AS rid FROM bot_messages WHERE project_id = ? AND role = 'user' AND rowid > ?")
+          .get(projectId, userRid) as { rid?: number | null } | undefined
+        const nextUserRid = nextUserRow?.rid != null ? Number(nextUserRow.rid) : Number.MAX_SAFE_INTEGER
+        const replyRows = store.db
+          .prepare(
+            `SELECT id FROM bot_messages
+             WHERE project_id = ? AND role = 'bot' AND rowid > ? AND rowid < ?
+             ORDER BY rowid ASC`
+          )
+          .all(projectId, userRid, nextUserRid) as Array<{ id: string }>
+        const replies = replyRows
+          .map((row) => store.getBotMessage(row.id))
+          .filter((message): message is BotMessage => message !== null)
+        if (replies.length === 0) {
+          return { status: 'uncertain', reason: '未检索到该请求之后的已落库管家回复，不自动重调模型' }
+        }
+        return { status: 'completed', result: [userMessage, ...replies] }
       },
       execute: (ctx) =>
         sendCore(projectId, text, options, {
           userRefId: ctx.userRefId,
           onUserMessage: (messageId) => ctx.setUserRefId(messageId),
           beforeModelDispatch: () => ctx.markDispatched(),
+          onModelNotStarted: () => ctx.resetDispatched(),
           propagateModelErrors: true,
           noAutoRetryOnFailure: true
         })
@@ -964,7 +1147,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   ): Promise<PlanPreview> {
     const binding = store.getRuntimeBinding('coordinator', projectId)
     if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
     }
     return planAsync(projectId, goalText, planOptions)
   }
@@ -979,7 +1162,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   ): Promise<PlanPreview> {
     const binding = store.getRuntimeBinding('coordinator', projectId)
     if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
     }
     if (store.getBotState(projectId)?.paused) {
       throw new Error('项目已暂停，请先恢复执行后再基于已确认复盘规划下一轮。')
@@ -1031,7 +1214,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (!store.getProject(projectId)) throw new Error(`项目不存在：${projectId}`)
     const binding = store.getRuntimeBinding('coordinator', projectId)
     if (!isBrainCliRuntime(binding.runtimeId)) {
-      throw new Error(buildNoAgentMessage(store.getBotProfile(projectId).name))
+      throw new Error(buildNoAgentMessage(getManagerAuthorityBotProfile(store, projectId).name))
     }
     if (store.getBotState(projectId)?.paused) {
       throw new Error('项目已暂停，请先恢复执行后再重新生成计划。')

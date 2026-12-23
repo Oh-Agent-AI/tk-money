@@ -285,6 +285,7 @@ export interface OpenMemberContextSessionInput {
   runtimeId?: RuntimeProviderId
   modelOverride?: string | null
   effort?: string | null
+  endpointId?: string | null
   surface?: AgentSessionSurface
   taskId?: string | null
   runId?: string | null

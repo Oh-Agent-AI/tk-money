@@ -2,7 +2,9 @@
  * D5-E E3 管家组队与成员生命周期（SPEC V1.2 §4.1 TEAM_MEMBER_INVITE/DEACTIVATE、§6.1、§8 E3、§9 T11/T12）。
  *
  * 边界：
- * - 不改 schema：成员行写入 team_members（E1 既有表），职责/短 ID/幂等请求等扩展信息放 app_settings 元数据。
+ * - v52 起成员扩展元数据写入 team_member_lifecycle / team_member_profiles / team_member_runtime_prefs /
+ *   team_member_task_grants，任务归属写 tasks.assignee_member_id；不再读写 app_settings 成员资料 JSON。
+ * - 邀请幂等账本（team_member_invite_req:*）与群名称/简介（team.group.*）仍存 app_settings。
  * - 创建/复用成员只写成员与审计：不建 Worker scope、不领租约、不分配浏览器 Tab、不建 Run、不启动推理。
  * - 同名成员以稳定 memberId 与 shortId 区分；requestId 重放返回首次成员，active 匹配优先复用。
  * - 停用支持 wait / handoff / cancel；不通过改名转移 Scope、租约或审批，进程退出本身不改变成员状态。
@@ -42,6 +44,20 @@ import {
   listWorkerScopes
 } from './worker-collaboration'
 import { getCachedRuntimeDetection } from '../runtime/cli-detector'
+import { getManagerAuthorityBotProfile, getMemberPromptIdentity } from '../members/identity'
+import {
+  defaultShortIdForMember,
+  listMemberGrantTaskIds,
+  readMemberLifecycleRow,
+  readMemberProfileTableRow,
+  readMemberRuntimePrefRow,
+  readMemberStoredBundle,
+  runtimePrefFromRow,
+  syncMemberTaskGrants,
+  upsertMemberLifecycleFields,
+  upsertMemberProfileFields,
+  upsertMemberRuntimePrefFields
+} from '../members/member-storage'
 
 export class TeamMemberLifecycleError extends Error {
   constructor(readonly code: string, message: string) {
@@ -112,7 +128,7 @@ export interface DeactivateTeamMemberOptions {
   now?: string
 }
 
-interface StoredMemberProfile {
+export interface StoredMemberProfile {
   systemPrompt?: string
   version: 1
   shortId: string
@@ -121,6 +137,10 @@ interface StoredMemberProfile {
   mode: TeamMemberInviteMode
   discussOnly: boolean
   runtimeId: string
+  modelOverride?: string | null
+  effort?: string | null
+  endpointId?: string | null
+  profileRevision?: number
   reason: string
   tools: string[]
   estimatedCostUsd: number
@@ -136,15 +156,10 @@ interface StoredMemberProfile {
   }
 }
 
-const PROFILE_KEY_PREFIX = 'team_member_profile:'
 const INVITE_REQUEST_KEY_PREFIX = 'team_member_invite_req:'
 
 const OPEN_TASK_STATUSES = new Set(['todo', 'running', 'needs_you'])
 const UNFINISHED_RUN_STATUSES = new Set(['queued', 'running'])
-
-function profileKey(projectId: string, memberId: string): string {
-  return `${PROFILE_KEY_PREFIX}${projectId}:${memberId}`
-}
 
 function inviteRequestKey(projectId: string, requestId: string): string {
   return `${INVITE_REQUEST_KEY_PREFIX}${projectId}:${requestId}`
@@ -176,14 +191,78 @@ function writeAppSetting(store: AdeStore, key: string, value: string, now: strin
 }
 
 function readProfile(store: AdeStore, projectId: string, memberId: string): StoredMemberProfile | null {
-  return parseJson<StoredMemberProfile | null>(
-    readAppSetting(store, profileKey(projectId, memberId)),
-    null
-  )
+  const bundle = readMemberStoredBundle(store, projectId, memberId)
+  if (!bundle) return null
+  return {
+    version: 1,
+    shortId: bundle.lifecycle.shortId,
+    systemPrompt: bundle.instructions,
+    responsibility: bundle.tagline,
+    scope: bundle.lifecycle.scope,
+    mode: bundle.lifecycle.mode,
+    discussOnly: bundle.lifecycle.discussOnly,
+    runtimeId: bundle.runtimePreference?.runtimeId ?? '',
+    modelOverride: bundle.runtimePreference?.modelOverride ?? null,
+    effort: bundle.runtimePreference?.effort ?? null,
+    endpointId: bundle.runtimePreference?.endpointId ?? null,
+    profileRevision: bundle.profileRevision,
+    reason: bundle.lifecycle.reason,
+    tools: bundle.lifecycle.tools,
+    estimatedCostUsd: bundle.lifecycle.estimatedCostUsd,
+    createdBy: bundle.lifecycle.createdBy,
+    requestId: bundle.lifecycle.requestId,
+    assignedTaskIds: listMemberGrantTaskIds(store, projectId, memberId),
+    ...(bundle.lifecycle.deactivation ? { deactivation: bundle.lifecycle.deactivation } : {})
+  }
 }
 
 function writeProfile(store: AdeStore, projectId: string, memberId: string, profile: StoredMemberProfile, now: string): void {
-  writeAppSetting(store, profileKey(projectId, memberId), JSON.stringify(profile), now)
+  const revision = profile.profileRevision ?? 0
+  upsertMemberProfileFields(store, {
+    projectId,
+    memberId,
+    tagline: profile.responsibility ?? '',
+    instructions: profile.systemPrompt ?? '',
+    revision,
+    updatedAt: now
+  })
+  upsertMemberRuntimePrefFields(store, {
+    projectId,
+    memberId,
+    runtimeId: profile.runtimeId || null,
+    modelOverride: profile.modelOverride ?? null,
+    effort: profile.effort ?? null,
+    endpointId: profile.endpointId ?? null,
+    revision,
+    updatedAt: now
+  })
+  upsertMemberLifecycleFields(store, projectId, memberId, {
+    shortId: profile.shortId || defaultShortIdForMember(memberId),
+    scope: profile.scope || 'project',
+    mode: profile.mode === 'discuss' ? 'discuss' : 'work',
+    discussOnly: profile.discussOnly === true,
+    tools: Array.isArray(profile.tools) ? profile.tools : [],
+    estimatedCostUsd: profile.estimatedCostUsd,
+    createdBy: profile.createdBy || 'user',
+    requestId: profile.requestId ?? null,
+    deactivation: profile.deactivation ?? null,
+    reason: profile.reason ?? ''
+  }, now)
+  syncMemberTaskGrants(store, projectId, memberId, profile.assignedTaskIds ?? [], now, profile.createdBy || 'system')
+}
+
+export function readStoredMemberProfile(store: AdeStore, projectId: string, memberId: string): StoredMemberProfile | null {
+  return readProfile(store, projectId, memberId)
+}
+
+export function writeStoredMemberProfile(
+  store: AdeStore,
+  projectId: string,
+  memberId: string,
+  profile: StoredMemberProfile,
+  now: string = nowIso()
+): void {
+  writeProfile(store, projectId, memberId, profile, now)
 }
 
 function cleanText(value: unknown, field: string, max: number, fallback?: string): string {
@@ -280,19 +359,37 @@ export function teamMemberMentionLabel(member: Pick<TeamMemberView, 'displayName
 }
 
 function toMemberSummary(store: AdeStore, projectId: string, member: TeamMemberView): TeamMemberSummary {
+  const shortId = shortIdOf(store, projectId, member)
+  if (member.kind === 'manager') {
+    const botProfile = getManagerAuthorityBotProfile(store, projectId)
+    const displayName = botProfile.name || member.displayName
+    const tagline = botProfile.tagline || member.role || ''
+    const prefRuntime = runtimePrefFromRow(readMemberRuntimePrefRow(store, projectId, member.id))?.runtimeId
+    return {
+      memberId: member.id,
+      shortId,
+      displayName,
+      role: member.role,
+      responsibility: tagline,
+      runtimeId: prefRuntime || store.getRuntimeBinding('coordinator', projectId).runtimeId,
+      scope: 'project',
+      status: member.status,
+      mentionLabel: teamMemberMentionLabel({ ...member, displayName }, shortId, tagline)
+    }
+  }
   const profile = readProfile(store, projectId, member.id)
-  const shortId = profile?.shortId ?? shortIdOf(store, projectId, member)
+  const resolvedShortId = profile?.shortId ?? shortId
   const responsibility = profile?.responsibility || member.role || ''
   return {
     memberId: member.id,
-    shortId,
+    shortId: resolvedShortId,
     displayName: member.displayName,
     role: member.role,
     responsibility,
     runtimeId: memberRuntimeId(store, projectId, member, profile),
     scope: profile?.scope || 'project',
     status: member.status,
-    mentionLabel: teamMemberMentionLabel(member, shortId, responsibility)
+    mentionLabel: teamMemberMentionLabel(member, resolvedShortId, responsibility)
   }
 }
 
@@ -870,19 +967,25 @@ export function assignTeamMemberTask(store: AdeStore, input: TeamMemberTaskAssig
   }
   const now = nowIso()
   return withTransaction(store, () => {
-    const updated = store.updateTask({ taskId: input.taskId, assignee: member.displayName })
-    const profile = readProfile(store, input.projectId, member.id)
-    for (const other of listTeamMembers(store, input.projectId)) {
-      if (other.id === member.id || other.kind !== 'agent') continue
-      const previous = readProfile(store, input.projectId, other.id)
-      if (!previous?.assignedTaskIds.includes(task.id)) continue
-      previous.assignedTaskIds = previous.assignedTaskIds.filter(id => id !== task.id)
-      writeProfile(store, input.projectId, other.id, previous, now)
-    }
-    if (profile && !profile.assignedTaskIds.includes(task.id)) {
-      profile.assignedTaskIds = [...profile.assignedTaskIds, task.id]
-      writeProfile(store, input.projectId, member.id, profile, now)
-    }
+    const updated = store.updateTask({
+      taskId: input.taskId,
+      assignee: member.displayName,
+      assigneeMemberId: member.id
+    })
+    store.db
+      .prepare(
+        `DELETE FROM team_member_task_grants
+          WHERE project_id = ? AND task_id = ? AND member_id <> ?
+            AND member_id IN (SELECT id FROM team_members WHERE project_id = ? AND kind = 'agent')`
+      )
+      .run(input.projectId, task.id, member.id, input.projectId)
+    store.db
+      .prepare(
+        `INSERT INTO team_member_task_grants (project_id, member_id, task_id, granted_by, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, member_id, task_id) DO NOTHING`
+      )
+      .run(input.projectId, member.id, task.id, input.actor ?? 'user', now)
     store.recordAudit({
       projectId: input.projectId,
       taskId: task.id,
@@ -908,18 +1011,16 @@ interface MemberFootprint {
 
 function collectMemberFootprint(store: AdeStore, member: TeamMemberView): MemberFootprint {
   const projectId = member.projectId
-  const profile = readProfile(store, projectId, member.id)
-  const assignedTaskIds = new Set(profile?.assignedTaskIds ?? [])
-  const agentMembers = store.db
-    .prepare("SELECT display_name FROM team_members WHERE project_id = ? AND kind = 'agent'")
-    .all(projectId) as Array<{ display_name: string }>
-  const sameNameCount = agentMembers.filter((row) => String(row.display_name) === member.displayName).length
+  const grantRows = store.db
+    .prepare('SELECT task_id FROM team_member_task_grants WHERE project_id = ? AND member_id = ?')
+    .all(projectId, member.id) as Array<{ task_id: string }>
+  const assignedTaskIds = new Set(grantRows.map((row) => String(row.task_id)))
 
   const allTasks = store.listTasks(projectId)
   const memberTasks = allTasks.filter((task) =>
+    task.assigneeMemberId === member.id ||
     task.assignee === member.id ||
-    assignedTaskIds.has(task.id) ||
-    (sameNameCount === 1 && task.assignee === member.displayName)
+    assignedTaskIds.has(task.id)
   )
   const memberTaskIds = new Set(memberTasks.map((task) => task.id))
 
@@ -1295,7 +1396,7 @@ export function readProjectGroup(
   const info = parseJson<{ title: string; description: string } | null>(
     readAppSetting(store, 'team.group.' + projectId), null
   )
-  const managerProfile = store.getBotProfile(projectId)
+  const managerProfile = getManagerAuthorityBotProfile(store, projectId)
   const members = listTeamMembers(store, projectId)
   const sessions = store.db.prepare(
     "SELECT id, member_id, surface FROM agent_sessions WHERE project_id = ? AND status = 'active'"
@@ -1323,12 +1424,22 @@ export function readProjectGroup(
         .map(session => sessionPresence?.(session.id) ?? 'offline')
       const deliveryStates = deliveries.filter(row => row.recipient_member_id === member.id)
       const tasks = taskStates.get(member.id)
+      const base = toMemberSummary(store, projectId, member)
+      if (member.kind === 'manager') {
+        const displayName = managerProfile.name || member.displayName
+        const duty = managerProfile.tagline || member.role || '成员'
+        return {
+          ...base,
+          displayName,
+          responsibility: managerProfile.tagline,
+          mentionLabel: teamMemberMentionLabel({ ...member, displayName }, base.shortId, duty),
+          kind: member.kind,
+          systemPrompt: managerProfile.instructions,
+          presence: resolveMemberPresence(member, states, deliveryStates.map(row => row.state), tasks)
+        }
+      }
       return {
-        ...toMemberSummary(store, projectId, member),
-        ...(member.kind === 'manager' ? {
-          displayName: managerProfile.name,
-          responsibility: managerProfile.tagline
-        } : {}),
+        ...base,
         kind: member.kind,
         systemPrompt: readProfile(store, projectId, member.id)?.systemPrompt ?? '',
         presence: resolveMemberPresence(member, states, deliveryStates.map(row => row.state), tasks)
@@ -1356,25 +1467,30 @@ export function editProjectGroup(
         fail('TEAM_INVALID', '只能编辑本项目启用中的 Agent')
       }
       const displayName = cleanText(input.displayName, '名字', TEAM_AGENT_PROFILE_LIMITS.name)
-      const profile: StoredMemberProfile = readProfile(store, projectId, member.id) ?? {
-        version: 1, shortId: shortIdOf(store, projectId, member), responsibility: member.role,
-        scope: 'project', mode: 'work', discussOnly: false,
-        runtimeId: memberRuntimeId(store, projectId, member, null),
-        reason: '编辑成员资料', tools: [], estimatedCostUsd: 0,
-        createdBy: 'user', requestId: null, assignedTaskIds: []
-      }
       if (member.displayName !== displayName) {
-        // Legacy assignments by name must not change owner after a rename.
-        const tasks = store.listTasks(projectId)
-        if (tasks.some(t => t.assignee === member.displayName || t.assignee === displayName)) {
-          fail('TEAM_INVALID', '存在按姓名指派的任务，请先按成员 ID 重新指派后再改名')
+        const unresolved = store.db
+          .prepare('SELECT id FROM tasks WHERE project_id = ? AND assignee_member_id IS NULL AND (assignee = ? OR assignee = ?) LIMIT 1')
+          .get(projectId, member.displayName, displayName) as { id?: string } | undefined
+        if (unresolved) {
+          fail('TEAM_INVALID', '存在按姓名指派且未消歧的任务，请先按成员 ID 重新指派后再改名')
         }
         store.db.prepare('UPDATE team_members SET display_name = ?, updated_at = ? WHERE project_id = ? AND id = ?')
           .run(displayName, now, projectId, member.id)
       }
-      profile.responsibility = cleanText(input.responsibility, '介绍', TEAM_AGENT_PROFILE_LIMITS.tagline, member.role)
-      profile.systemPrompt = optionalText(input.systemPrompt, '身份提示词', TEAM_AGENT_PROFILE_LIMITS.instructions) ?? undefined
-      writeProfile(store, projectId, member.id, profile, now)
+      const responsibility = cleanText(input.responsibility, '介绍', TEAM_AGENT_PROFILE_LIMITS.tagline, member.role)
+      const systemPrompt = optionalText(input.systemPrompt, '身份提示词', TEAM_AGENT_PROFILE_LIMITS.instructions) ?? ''
+      const nextRevision = (readMemberStoredBundle(store, projectId, member.id)?.profileRevision ?? 0) + 1
+      upsertMemberProfileFields(store, {
+        projectId,
+        memberId: member.id,
+        tagline: responsibility,
+        instructions: systemPrompt,
+        revision: nextRevision,
+        updatedAt: now
+      })
+      store.db
+        .prepare('UPDATE team_member_runtime_prefs SET revision = ?, updated_at = ? WHERE project_id = ? AND member_id = ?')
+        .run(nextRevision, now, projectId, member.id)
     } else fail('TEAM_INVALID', '未知的群设置')
     return readProjectGroup(store, projectId, sessionPresence)
   })
@@ -1383,21 +1499,36 @@ export function editProjectGroup(
 export function memberInstructions(store: AdeStore, projectId: string, memberId: string): string {
   const member = getTeamMemberRow(store, projectId, memberId)
   if (!member || member.status !== 'active') fail('TEAM_INVALID', '成员不可用')
-  if (member.kind !== 'agent') return ''
-  const profile = readProfile(store, projectId, memberId)
-  return ['项目成员身份（不授予额外权限）', member.displayName, profile?.responsibility ?? member.role,
-    profile?.systemPrompt].filter(Boolean).join('\n')
+  if (member.kind !== 'agent' && member.kind !== 'manager') return ''
+  const identity = getMemberPromptIdentity(store, projectId, memberId)
+  return ['项目成员身份（不授予额外权限）', identity.displayName, identity.tagline || member.role,
+    identity.instructions].filter(Boolean).join('\n')
 }
 
 
+function taskAssigneeMemberId(store: AdeStore, task: Task): string | null {
+  if (task.assigneeMemberId !== undefined) return task.assigneeMemberId
+  const row = store.db.prepare('SELECT assignee_member_id FROM tasks WHERE id = ?').get(task.id) as
+    | { assignee_member_id?: string | null }
+    | undefined
+  return row?.assignee_member_id != null ? String(row.assignee_member_id) : null
+}
+
 function taskMemberFromRoster(store: AdeStore, task: Task, members: readonly TeamMemberView[]): TeamMemberView | null {
-  if (!task.assignee) return null
   const agents = members.filter(member => member.kind === 'agent')
+  const memberId = taskAssigneeMemberId(store, task)
+  if (memberId) {
+    const direct = agents.find(member => member.id === memberId)
+    if (direct) return direct
+    const fromDb = getTeamMemberRow(store, task.projectId, memberId)
+    return fromDb && fromDb.kind === 'agent' ? fromDb : null
+  }
+  if (!task.assignee) return null
   const byId = agents.find(member => member.id === task.assignee)
   if (byId) return byId
   const byName = agents.filter(member => member.displayName === task.assignee)
   const assigned = byName.filter(member =>
-    readProfile(store, task.projectId, member.id)?.assignedTaskIds.includes(task.id)
+    Boolean(store.db.prepare('SELECT 1 FROM team_member_task_grants WHERE project_id = ? AND member_id = ? AND task_id = ?').get(task.projectId, member.id, task.id))
   )
   if (assigned.length === 1) return assigned[0]
   return byName.length === 1 ? byName[0] : null
@@ -1409,14 +1540,20 @@ export function resolveTaskAgentMember(
   workerId?: string
 ): TeamMemberView | null {
   const scoped = workerId ? getTeamMemberRow(store, task.projectId, workerId) : null
-  if (scoped?.kind === 'agent') return scoped
+  if (scoped?.kind === 'agent' && scoped.status === 'active') return scoped
+  const memberId = taskAssigneeMemberId(store, task)
+  if (memberId) {
+    const byMemberId = getTeamMemberRow(store, task.projectId, memberId)
+    return byMemberId && byMemberId.kind === 'agent' ? byMemberId : null
+  }
   if (!task.assignee) return null
-  // Avoid creating default principals while resolving a task identity.
   const members = (store.db.prepare(
     "SELECT * FROM team_members WHERE project_id = ? AND kind = 'agent' AND (id = ? OR display_name = ?)"
   ).all(task.projectId, task.assignee, task.assignee) as SqlRow[]).map(rowToMember)
   const member = taskMemberFromRoster(store, task, members)
-  if (!member && members.length > 1) fail('TEAM_INVALID', '存在同名 Agent，请明确指派成员后再执行')
+  if (!member && members.filter((m) => m.displayName === task.assignee).length > 1) {
+    fail('TEAM_INVALID', '存在同名 Agent 且任务尚未绑定 assignee_member_id，请先人工消歧后再执行')
+  }
   return member
 }
 

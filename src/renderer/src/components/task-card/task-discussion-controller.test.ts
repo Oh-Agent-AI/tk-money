@@ -501,3 +501,38 @@ describe('任务讨论 uncertain 回执', () => {
     expect(controller.getState()).toMatchObject({ sendUncertain: false, draft: '' })
   })
 })
+
+
+describe('Batch5 任务讨论旧 timeline 双查询清理', () => {
+  it('loadTimeline=false 时挂载/筛选/发送不再请求 timeline，仅保留已授权的交接卡查询', async () => {
+    let timelineCalls = 0
+    let handoffCalls = 0
+    let sendCalls = 0
+    const controller = new TaskDiscussionController('p1', 't1', {
+      loadTimeline: false,
+      timeline: async () => {
+        timelineCalls += 1
+        return { items: [], hasMore: false }
+      },
+      handoff: async () => {
+        handoffCalls += 1
+        return { current: null, history: [] } as unknown as TaskHandoffResultView
+      },
+      send: async () => {
+        sendCalls += 1
+        return { status: 'stored', sendState: 'completed' } as never
+      },
+      isAvailable: () => true
+    })
+    await controller.mountOrSync('p1', 't1')
+    controller.setFilter('discuss')
+    await controller.loadMore()
+    controller.setDraft('仅讨论留言')
+    await controller.send()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(timelineCalls).toBe(0)
+    expect(handoffCalls).toBe(1)
+    expect(sendCalls).toBe(1)
+    expect(controller.getState().filter).toBe('discuss')
+  })
+})

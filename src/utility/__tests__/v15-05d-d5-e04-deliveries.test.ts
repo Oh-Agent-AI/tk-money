@@ -791,13 +791,9 @@ describe('D5-E E4 · T18 撤权隔离与历史费用、T40 增量游标与 UI �
     // 读取不确认消费
     expect(getTeamContext(store, pid, m.id, 'default')?.lastAppliedChangeSeq ?? 0).toBe(0)
 
-    // 撤权：移除 profile 指派与 assignee
-    const profileKey = `team_member_profile:${pid}:${m.id}`
-    store.db.prepare(`
-      INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `).run(profileKey, JSON.stringify({ version: 1, assignedTaskIds: [] }), new Date().toISOString())
-    store.updateTask({ taskId: t1.id, assignee: '其他负责人' })
+    // 撤权：移除成员显式任务授权与 ID 化指派
+    store.db.prepare('DELETE FROM team_member_task_grants WHERE project_id = ? AND member_id = ?').run(pid, m.id)
+    store.updateTask({ taskId: t1.id, assignee: '其他负责人', assigneeMemberId: null })
 
     const deniedRead = await call('ade_team_read_messages', { taskId: t1.id }, 2)
     expect(deniedRead.isError).toBe(true)

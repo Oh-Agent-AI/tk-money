@@ -102,7 +102,7 @@ export interface TaskExecution {
   executorId: ExecutorId | null
   /** 宿主写入的运行时绑定；模型不提供。 */
   runtimeBindingId: string | null
-  /** When specified, execution requires this provider in the current role binding. */
+  /** Confirmed task-level Runtime constraint; execution resolves it ahead of member and role defaults. */
   runtimeId?: RuntimeProviderId
   runtimeMode?: TaskRuntimeMode
   /** Optional workspace tool budget, validated by the host contract. */

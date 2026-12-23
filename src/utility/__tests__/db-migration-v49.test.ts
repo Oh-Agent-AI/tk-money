@@ -80,7 +80,7 @@ function makeV48Database() {
 
 describe('数据库迁移 v49 team_contexts_v49（E2 工作上下文）', () => {
   it('v48 旧库升级两次保留消息/摘要/旧会话，备份停在 v48，team_contexts 唯一与约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(51)
+    expect(SCHEMA_VERSION).toBe(53)
     const ctx = makeV48Database()
     expect(existsSync(ctx.backupPath)).toBe(false)
 

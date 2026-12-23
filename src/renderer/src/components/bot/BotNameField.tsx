@@ -1,46 +1,58 @@
 import { useEffect, useRef, useState } from 'react'
 import { Pencil } from 'lucide-react'
 
-/**
- * Bot 的名字：点一下就地编辑，回车或失焦提交到草稿（落库由「保存」统一完成），Esc 取消。
- * 提交时空名字会被丢弃，保持原值；超限等校验提示由调用方显示。
- */
-export function BotNameField({
+export function MemberNameField({
   value,
   onCommit,
   error,
-  maxLength = 24
+  maxLength = 24,
+  label,
+  showCount = false,
+  disabled = false,
+  allowEmptyCommit = false
 }: {
   value: string
   onCommit: (name: string) => void
   error: string | null
   maxLength?: number
+  label?: string
+  showCount?: boolean
+  disabled?: boolean
+  allowEmptyCommit?: boolean
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement | null>(null)
 
-  // 进入编辑时聚焦并全选
   useEffect(() => {
     if (editing) inputRef.current?.select()
   }, [editing])
 
   const commit = (): void => {
     const trimmed = draft.trim()
-    if (trimmed) onCommit(trimmed)
+    if (trimmed || allowEmptyCommit) onCommit(allowEmptyCommit ? draft : trimmed)
     setEditing(false)
   }
 
   return (
     <div className="space-y-1">
-      <div className="text-[10px] text-fg-muted">名字（点一下就能改，最多 {maxLength} 个字符）</div>
+      <div className="flex items-center justify-between gap-2 text-[10px] text-fg-muted">
+        <span>{label ?? `名字（点一下就能改，最多 ${maxLength} 个字符）`}</span>
+        {showCount && (
+          <span className={`font-mono ${error ? 'text-danger-fg' : ''}`}>
+            {[...value].length} / {maxLength}
+          </span>
+        )}
+      </div>
       {editing ? (
         <input
           ref={inputRef}
           type="text"
+          data-testid="member-name-input"
           value={draft}
           maxLength={Math.max(40, maxLength)}
           aria-label="名字"
+          disabled={disabled}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => {
@@ -52,20 +64,22 @@ export function BotNameField({
               setEditing(false)
             }
           }}
-          className="w-full rounded-lg bg-input border border-border-hover focus:border-border-hover px-2.5 py-1.5 text-sm font-semibold text-foreground focus:outline-none"
+          className="w-full rounded-lg bg-input border border-border-hover focus:border-border-hover px-2.5 py-1.5 text-sm font-semibold text-foreground focus:outline-none disabled:opacity-60"
         />
       ) : (
         <button
           type="button"
-          title="点击修改名字"
+          data-testid="member-name-button"
+          title={disabled ? undefined : '点击修改名字'}
+          disabled={disabled}
           onClick={() => {
             setDraft(value)
             setEditing(true)
           }}
-          className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 -ml-1.5 hover:bg-hover transition-colors cursor-pointer"
+          className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 -ml-1.5 hover:bg-hover transition-colors cursor-pointer disabled:cursor-not-allowed disabled:hover:bg-transparent"
         >
           <span className="text-sm font-semibold text-foreground">{value.trim() || '未命名'}</span>
-          <Pencil className="w-3 h-3 text-fg-muted group-hover:text-foreground shrink-0" />
+          {!disabled && <Pencil className="w-3 h-3 text-fg-muted group-hover:text-foreground shrink-0" />}
         </button>
       )}
       {error && <p className="text-[11px] text-danger-fg">{error}</p>}

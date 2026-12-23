@@ -141,7 +141,7 @@ function seedV34ThenDowngrade(): { dbPath: string; projectId: string; taskId: st
 
 describe('数据库迁移 v35：Worker 独立协作表', () => {
   it('v34 升级到 v35：备份、新表/索引/外键正确，旧项目任务保留；删 v35 记录重跑幂等', () => {
-    expect(SCHEMA_VERSION).toBe(51)
+    expect(SCHEMA_VERSION).toBe(53)
     const { dbPath, projectId, taskId } = seedV34ThenDowngrade()
     const backupPath = dbPath + '.before-worker-collaboration-v35.sqlite'
     expect(existsSync(backupPath)).toBe(false)
@@ -150,7 +150,7 @@ describe('数据库迁移 v35：Worker 独立协作表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 51, name: 'chat_send_requests_v51' })
+      expect(rows.at(-1)).toEqual({ version: 53, name: 'bot_message_quoted_refs_v53' })
       for (const [table, columns] of Object.entries(NEW_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(NEW_INDEXES[table])
