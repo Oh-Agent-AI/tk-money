@@ -3,7 +3,6 @@ import {
   AtSign,
   ChevronRight,
   Users,
-  CircleAlert,
   Gauge,
   Kanban,
   Loader2,
@@ -39,6 +38,7 @@ import { ConversationComposer } from '../chat/ConversationComposer'
 import { Transcript } from '../chat/Transcript'
 import { LiveTurnBlock } from '../chat/LiveTurnBlock'
 import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
+import { ConversationStatusStrip, pickConversationStatus } from '../chat/ConversationStatusStrip'
 import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
@@ -60,7 +60,7 @@ const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: strin
 ]
 
 export function projectChatMentionCandidates(members: readonly TeamMemberView[]): TeamMemberView[] {
-  return members.filter((m) => m.status === 'active' && m.kind === 'agent')
+  return members.filter((m) => m.status === 'active' && (m.kind === 'agent' || m.kind === 'manager'))
 }
 
 export function openTeamTaskOnBoard(taskId: string): void {
@@ -437,87 +437,42 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     teamAudienceLocked ||
     Boolean(taskContextId)
   const composerErrorText = sendError || botError || error || transcript.error
+  const conversationStatus = pickConversationStatus([
+    overLimit
+      ? {
+          priority: 1,
+          tone: 'error' as const,
+          testId: 'composer-over-limit',
+          text: `已超出字数上限（${draft.length}/${TEAM_TEXT_MAX_CHARS}，超 ${draft.length - TEAM_TEXT_MAX_CHARS} 字），请删减后再发送`
+        }
+      : null,
+    composerErrorText
+      ? {
+          priority: 2,
+          tone: 'error' as const,
+          testId: 'team-chat-error-banner',
+          text: composerErrorText
+        }
+      : null,
+    !hasAgent && !engineNoticeDismissed
+      ? {
+          priority: 3,
+          tone: 'warning' as const,
+          testId: 'team-runtime-unconfigured',
+          text: '管家尚未配置 AI 引擎。发言会先保存在群里，Manager 还不能回复。'
+        }
+      : null,
+    project && !project.productionBudgetConfirmed
+      ? {
+          priority: 4,
+          tone: 'warning' as const,
+          testId: 'team-budget-status',
+          text: '生产预算尚未授权。涉及花费的动作会先停在人工确认。'
+        }
+      : null
+  ])
   const composerContextSlot = (
     <>
-      {composerErrorText && (
-        <div
-          role="alert"
-          data-testid="team-chat-error-banner"
-          className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-danger-surface text-danger-fg border border-danger-fg/30"
-        >
-          <span className="break-words">{composerErrorText}</span>
-          <div className="flex items-center gap-2 shrink-0">
-            {sendError && (
-              <button
-                type="button"
-                onClick={() => void handleSend(hasUncertain)}
-                disabled={sending}
-                data-testid="team-retry-send"
-                className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
-              >
-                {hasUncertain
-                  ? uncertainAttempts.length > 1
-                    ? `核对结果（${uncertainAttempts.length}）`
-                    : '核对结果'
-                  : '重试'}
-              </button>
-            )}
-            {botError && (
-              <button
-                type="button"
-                onClick={() => useBotStore.setState({ error: null })}
-                className="underline cursor-pointer"
-              >
-                关闭
-              </button>
-            )}
-            {!sendError && (
-              <button
-                type="button"
-                onClick={() => void useTeamStore.getState().refresh()}
-                className="underline cursor-pointer"
-              >
-                重试同步
-              </button>
-            )}
-            {sendError && !hasUncertain && (
-              <button
-                type="button"
-                onClick={() => useTeamStore.getState().clearSendFeedback()}
-                aria-label="关闭发送错误"
-                className="cursor-pointer"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {!hasAgent && !engineNoticeDismissed && (
-        <div
-          data-testid="team-runtime-unconfigured"
-          role="status"
-          className="flex items-center gap-2 rounded-lg border border-warning-fg/30 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg"
-        >
-          <CircleAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">管家尚未配置 AI 引擎。发言会先保存在群里，Manager 还不能回复。</span>
-          <button
-            type="button"
-            onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
-            className="underline cursor-pointer shrink-0"
-          >
-            继续配置
-          </button>
-          <button
-            type="button"
-            onClick={() => setEngineNoticeDismissed(true)}
-            aria-label="关闭引擎配置提示"
-            className="cursor-pointer shrink-0"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      )}
       {extrasVisible && (
         <>
       <div className="flex flex-wrap items-center gap-2 text-[11px]" data-testid="team-audience-control">
@@ -739,29 +694,41 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             </button>
           </div>
           {mentionCandidates.length === 0 ? (
-            <p className="text-[11px] text-fg-muted px-1 py-1">暂无可选择的成员</p>
+            <p className="px-1 py-1 text-[11px] text-fg-muted">默认发给{displayBotName}</p>
           ) : (
             mentionCandidates.map((m) => {
-              const selected = selectedMentionIds.includes(m.id)
+              const selected = m.kind === 'manager'
+                ? selectedMentionIds.length === 0
+                : selectedMentionIds.includes(m.id)
               return (
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => useTeamStore.getState().toggleMention(m.id)}
-                  className={`w-full flex items-center justify-between text-left text-xs px-2 py-1 rounded-md cursor-pointer ${
+                  onClick={() => {
+                    if (m.kind === 'manager') {
+                      for (const id of selectedMentionIds) useTeamStore.getState().toggleMention(id)
+                      setMentionMenuOpen(false)
+                      return
+                    }
+                    useTeamStore.getState().toggleMention(m.id)
+                  }}
+                  className={`flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1 text-left text-xs focus-visible:outline-2 focus-visible:outline-chat-focus-ring ${
                     selected ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
                   }`}
                 >
                   <span className="truncate">
-                    {m.displayName}（{memberKindLabel(m)}）
+                    {m.displayName}（{memberKindLabel(m)}）{m.kind === 'manager' ? ' · 默认' : ''}
                   </span>
                   {members.filter(item => item.displayName === m.displayName).length > 1 && m.shortId && (
                     <span className="shrink-0 text-fg-muted">#{m.shortId}</span>
                   )}
-                  {selected && <span className="text-[10px]">已选</span>}
+                  {selected && <span className="text-[10px]">{m.kind === 'manager' ? '默认' : '已选'}</span>}
                 </button>
               )
             })
+          )}
+          {mentionCandidates.every((m) => m.kind === 'manager') && (
+            <p className="px-1 py-1 text-[11px] text-fg-muted">默认发给{displayBotName}</p>
           )}
         </div>
       )}
@@ -769,7 +736,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   )
 
   const composerFooterSlot = (
-    <div className="max-w-[780px] mx-auto w-full space-y-1.5">
+    <div className="chat-content-track mx-auto w-full space-y-1.5">
       {!sendError && lastReceipt && receiptSummaryText && lastReceipt.displaySurface === 'task' ? (
             <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted" data-testid="team-receipt">
               <span className="min-w-0 break-words">{receiptSummaryText}</span>
@@ -801,7 +768,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-background text-foreground" data-testid="project-team-chat">
-      <header className="min-h-11 px-4 py-1.5 border-b border-border bg-panel/70 flex items-center gap-2 flex-wrap shrink-0" data-testid="team-chat-header">
+      <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-panel/70 px-4 py-1.5" data-testid="team-chat-header">
         <button
           type="button"
           aria-label="群信息与设置"
@@ -834,82 +801,99 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           ))}
         </div>
 
-        <button
-          type="button"
-          data-testid="team-manager-config"
-          aria-label="打开 Manager 配置"
-          onClick={() => {
-            if (managerMember) {
-              useUiShellStore.getState().openMemberInspector(projectId, managerMember.id)
-              return
-            }
-            useUiShellStore.getState().openGroupInspector(projectId)
-          }}
-          className="ml-auto inline-flex items-center gap-1.5 min-w-0 max-w-[16rem] rounded-md px-2 py-1 hover:bg-hover cursor-pointer text-xs"
-        >
-          <span data-testid="team-manager-name" className="truncate">{displayBotName}</span>
-          <span data-testid="team-manager-engine" className="text-fg-muted shrink-0">{managerEngineLabel}</span>
-          <span className="text-info-fg shrink-0">配置</span>
-        </button>
-
-        <div className="flex items-center gap-1.5">
-          {runningCount > 0 && (
-            <button
-              type="button"
-              onClick={handleOpenBoard}
-              data-testid="team-runs-entry"
-              title="查看运行中的任务"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-full border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+        <div className="relative ml-auto">
+          <button
+            type="button"
+            data-testid="team-more-menu"
+            aria-label="更多"
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            onClick={() => setMoreMenuOpen((open) => !open)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] text-fg-subtle hover:text-foreground focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            更多
+          </button>
+          {moreMenuOpen && (
+            <div
+              role="menu"
+              data-testid="team-more-menu-panel"
+              className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-border bg-panel p-1 shadow-lg"
             >
-              <Gauge className="w-3 h-3" />
-              运行 {runningCount}
-            </button>
-          )}
-          {project && !project.productionBudgetConfirmed && (
-            <button
-              type="button"
-              onClick={openTeamBudgetSettings}
-              data-testid="team-budget-entry"
-              title="生产预算尚未授权"
-              className="px-2 py-1 rounded-full border border-warning-fg/35 bg-warning-surface text-[11px] text-warning-fg cursor-pointer"
-            >
-              预算未授权
-            </button>
-          )}
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="team-more-menu"
-              aria-label="更多"
-              aria-haspopup="menu"
-              aria-expanded={moreMenuOpen}
-              onClick={() => setMoreMenuOpen((open) => !open)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
-            >
-              <MoreHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              更多
-            </button>
-            {moreMenuOpen && (
-              <div
-                role="menu"
-                data-testid="team-more-menu-panel"
-                className="absolute right-0 top-full z-30 mt-1 min-w-[9.5rem] rounded-lg border border-border bg-panel p-1 shadow-lg"
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="team-manager-config"
+                aria-label="打开 Manager 配置"
+                onClick={() => {
+                  setMoreMenuOpen(false)
+                  if (managerMember) {
+                    useUiShellStore.getState().openMemberInspector(projectId, managerMember.id)
+                    return
+                  }
+                  useUiShellStore.getState().openGroupInspector(projectId)
+                }}
+                className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:bg-hover hover:text-foreground"
               >
+                <span data-testid="team-manager-name" className="truncate">{displayBotName}</span>
+                <span data-testid="team-manager-engine" className="text-fg-muted">{managerEngineLabel}</span>
+              </button>
+              {runningCount > 0 && (
                 <button
                   type="button"
                   role="menuitem"
-                  data-testid="team-legacy-archive-open"
+                  data-testid="team-runs-entry"
                   onClick={() => {
                     setMoreMenuOpen(false)
-                    setLegacyArchiveOpen(true)
+                    handleOpenBoard()
                   }}
-                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:text-foreground hover:bg-hover cursor-pointer"
+                  className="flex w-full cursor-pointer items-center gap-1 rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:bg-hover hover:text-foreground"
                 >
-                  旧私聊归档
+                  <Gauge className="h-3 w-3" />
+                  运行 {runningCount}
                 </button>
-              </div>
-            )}
-          </div>
+              )}
+              {project && !project.productionBudgetConfirmed && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="team-budget-entry"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    openTeamBudgetSettings()
+                  }}
+                  className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-warning-fg hover:bg-hover"
+                >
+                  预算未授权
+                </button>
+              )}
+              {!hasAgent && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    void useRuntimeSetupStore.getState().resumeOnboarding(projectId)
+                  }}
+                  className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:bg-hover hover:text-foreground"
+                >
+                  配置管家引擎
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="team-legacy-archive-open"
+                onClick={() => {
+                  setMoreMenuOpen(false)
+                  setLegacyArchiveOpen(true)
+                }}
+                className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:bg-hover hover:text-foreground"
+              >
+                旧私聊归档
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -943,9 +927,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           }}
           onOpenTask={openTeamTaskOnBoard}
           emptyState={messageFilter === 'all' ? (
-            <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
+            <div className="py-10 text-center space-y-2 text-xs text-chat-muted">
               <p>还没有群消息。可直接在下方输入目标或问题，默认发给管家。</p>
-              {!hasAgent && <p className="text-warning-fg">当前管家 Runtime 待配置，消息会先保存，不会假装已有回复。</p>}
             </div>
           ) : (
             <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
@@ -958,11 +941,82 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         />
       </ConversationErrorBoundary>
 
-      <div className="px-4 pb-3 pt-1.5 border-t border-border bg-panel/50 shrink-0">
-        <div className="max-w-[780px] mx-auto w-full">
+      {conversationStatus && (
+        <div className="shrink-0 px-4 pb-1.5">
+          <ConversationStatusStrip
+            tone={conversationStatus.tone}
+            text={conversationStatus.text}
+            testId={conversationStatus.testId}
+            onDismiss={
+              conversationStatus.testId === 'team-runtime-unconfigured'
+                ? () => setEngineNoticeDismissed(true)
+                : conversationStatus.testId === 'team-chat-error-banner' && botError
+                  ? () => useBotStore.setState({ error: null })
+                  : conversationStatus.testId === 'team-chat-error-banner' && sendError && !hasUncertain
+                    ? () => useTeamStore.getState().clearSendFeedback()
+                    : undefined
+            }
+            actions={
+              conversationStatus.testId === 'team-runtime-unconfigured' ? (
+                <button
+                  type="button"
+                  onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
+                  className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+                >
+                  继续配置
+                </button>
+              ) : conversationStatus.testId === 'team-budget-status' ? (
+                <button
+                  type="button"
+                  onClick={openTeamBudgetSettings}
+                  className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+                >
+                  去设置
+                </button>
+              ) : conversationStatus.testId === 'team-chat-error-banner' ? (
+                <div className="flex shrink-0 items-center gap-2">
+                  {sendError && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSend(hasUncertain)}
+                      disabled={sending}
+                      data-testid="team-retry-send"
+                      className="cursor-pointer underline disabled:opacity-50"
+                    >
+                      {hasUncertain
+                        ? uncertainAttempts.length > 1
+                          ? `核对结果（${uncertainAttempts.length}）`
+                          : '核对结果'
+                        : '重试'}
+                    </button>
+                  )}
+                  {!sendError && (
+                    <button
+                      type="button"
+                      onClick={() => void useTeamStore.getState().refresh()}
+                      className="cursor-pointer underline"
+                    >
+                      重试同步
+                    </button>
+                  )}
+                </div>
+              ) : undefined
+            }
+          />
+        </div>
+      )}
+
+      <div className="shrink-0 border-t border-border bg-panel/50 px-4 pb-3 pt-1.5">
+        <div className="chat-content-track mx-auto w-full">
           <ConversationComposer
             draft={draft}
-            onDraftChange={(value) => useTeamStore.getState().setDraft(value)}
+            onDraftChange={(value) => {
+              useTeamStore.getState().setDraft(value)
+              if (composerAudience !== 'private' && /(^|\s)@$/.test(value)) {
+                setComposerExtrasOpen(true)
+                setMentionMenuOpen(true)
+              }
+            }}
             onSend={() => void handleSend()}
             canSend={canSend && !overLimit}
             sending={sending}
@@ -972,6 +1026,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             privateAudience={composerAudience === 'private'}
             showAssetButton={false}
             agentSwitcher={null}
+            hideOverLimitMessage
             textareaRef={textareaRef}
             contextSlot={composerContextSlot}
             toolbarSlot={composerToolbarSlot}

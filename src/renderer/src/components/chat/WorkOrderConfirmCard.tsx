@@ -79,7 +79,7 @@ export function WorkOrderConfirmCard({
     <WithAttribution note={message.generatedBy}>
       <article
         data-testid="work-order-confirm-card"
-        className="rounded-xl border border-amber-500/35 bg-warning-surface px-3.5 py-2.5 space-y-2"
+        className="space-y-2 rounded-xl border border-warning-fg/35 bg-warning-surface px-3.5 py-2.5"
       >
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="工单待确认" />

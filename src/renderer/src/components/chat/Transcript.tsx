@@ -147,7 +147,7 @@ export function Transcript(props: TranscriptProps) {
         }}
         className={`flex-1 min-h-0 overflow-y-auto ${props.compact ? 'px-2 py-2' : 'px-4 py-3'}`}
       >
-        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'max-w-[780px] space-y-1.5'}`}>
+        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'chat-content-track space-y-1.5'}`}>
           {props.hasMore && props.onLoadMore && (
             <div className="flex justify-center pb-2">
               <button

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Bot } from 'lucide-react'
+import { Bot, MoreHorizontal } from 'lucide-react'
 import type {
   AgentSession,
   AgentSessionStage,
@@ -15,6 +15,7 @@ import type { SendState } from '@shared/chat/send-contract'
 import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
 import { Transcript } from '@renderer/components/chat/Transcript'
 import { ConversationErrorBoundary } from '@renderer/components/chat/ConversationErrorBoundary'
+import { ConversationStatusStrip, pickConversationStatus } from '@renderer/components/chat/ConversationStatusStrip'
 import { useConversationTranscript } from '@renderer/components/chat/useConversationTranscript'
 import {
   directConversationId,
@@ -97,6 +98,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const turnStartedAtRef = useRef<Record<string, number>>({})
   const [listOverride, setListOverride] = useState<boolean | null>(null)
   const [legacyArchiveOpen, setLegacyArchiveOpen] = useState(false)
+  const [followMoreOpen, setFollowMoreOpen] = useState(false)
   const [viewWidth, setViewWidth] = useState(0)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [liveStreams, setLiveStreams] = useState<Record<string, SessionLiveStreamText>>({})
@@ -169,8 +171,14 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   }
   const directController = controllerRef.current
   const [directState, setDirectState] = useState<DirectChatState>(() => directController.getState())
-  useEffect(() => directController.subscribe(setDirectState), [directController])
-  useEffect(() => () => directController.dispose(), [directController])
+  useEffect(() => {
+    directController.revive()
+    const unsubscribe = directController.subscribe(setDirectState)
+    return () => {
+      unsubscribe()
+      directController.dispose()
+    }
+  }, [directController])
 
   const selectedId = direct ? (directState.session?.id ?? null) : panelSelectedId
   const session = direct ? directState.session : panelSession
@@ -650,20 +658,76 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
 
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
         {followUp && (
-          <div className="min-h-11 px-4 py-1.5 border-b border-border bg-panel/70 flex items-center gap-2 shrink-0" data-testid="member-follow-up-header">
+          <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-panel/70 px-4 py-1.5" data-testid="member-follow-up-header">
             <button
               type="button"
               data-testid="member-follow-up-back"
               onClick={() => useUiShellStore.getState().closeMemberFollowUp()}
-              className="px-2 py-1 rounded-md border border-border bg-surface text-xs text-fg-subtle hover:text-foreground cursor-pointer"
+              className="cursor-pointer rounded-md px-2 py-1 text-xs text-fg-subtle hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
             >
               返回项目聊天
             </button>
-            <strong className="truncate text-sm">{direct?.displayName ?? '成员跟进'}</strong>
+            <strong className="min-w-0 flex-1 truncate text-sm">{direct?.displayName ?? '成员跟进'}</strong>
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="member-follow-up-more"
+                aria-label="更多"
+                aria-haspopup="menu"
+                aria-expanded={followMoreOpen}
+                onClick={() => setFollowMoreOpen((open) => !open)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] text-fg-subtle hover:text-foreground focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                更多
+              </button>
+              {followMoreOpen && (
+                <div
+                  role="menu"
+                  data-testid="member-follow-up-more-panel"
+                  className="absolute right-0 top-full z-30 mt-1 min-w-[12rem] rounded-lg border border-border bg-panel p-1 shadow-lg"
+                >
+                  {direct && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="direct-new-session"
+                      disabled={directState.status === 'opening' || directState.status === 'blocked'}
+                      onClick={() => {
+                        setFollowMoreOpen(false)
+                        void directController.open(direct, { fresh: true })
+                      }}
+                      className="w-full cursor-pointer rounded-md px-2 py-1.5 text-left text-xs text-fg-subtle hover:bg-hover hover:text-foreground disabled:opacity-50"
+                    >
+                      新建私聊
+                    </button>
+                  )}
+                  {direct && liveDirect && (
+                    <div className="px-2 py-1.5 text-[11px] text-fg-muted" data-testid="direct-continuity-label">
+                      {liveDirect.displayName} · {directState.status === 'blocked' ? '已暂停' : '跟进中'}
+                    </div>
+                  )}
+                  <div className="px-1 py-1">
+                    <SessionRuntimePicker
+                      locked={Boolean(session || direct)}
+                      runtimeId={
+                        session
+                          ? session.runtimeId
+                          : (AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === direct?.runtimeId)?.id ?? runtimeId)
+                      }
+                      model={session ? (session.modelOverride ?? '') : (direct ? '' : model)}
+                      onRuntimeChange={handleRuntimeChange}
+                      onModelChange={setModel}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
         {direct && liveDirect && (
           <DirectSessionBanner
+            quiet={followUp}
             direct={liveDirect}
             state={directState}
             onNewSession={() => void directController.open(direct, { fresh: true })}
@@ -727,7 +791,64 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
           />
         </ConversationErrorBoundary>
 
-        <div className="px-4 pb-3.5 pt-1.5 shrink-0">
+        {(() => {
+          const followError = sessionTranscript.error || (direct ? directState.error : currentError)
+          const followStatus = pickConversationStatus([
+            followError
+              ? {
+                  priority: 1,
+                  tone: 'error' as const,
+                  testId: followUp ? 'member-follow-up-error' : 'agent-session-error',
+                  text: followError
+                }
+              : null,
+            direct && directState.status === 'blocked'
+              ? {
+                  priority: 2,
+                  tone: 'warning' as const,
+                  testId: 'direct-blocked-strip',
+                  text: '当前跟进已暂停，恢复后可继续发言'
+                }
+              : null
+          ])
+          const openMemberSession = direct
+            ? (() => {
+                const conflict = sessions.find((item) => item.memberId === direct.memberId)
+                return conflict ? () => openSession(conflict) : undefined
+              })()
+            : undefined
+          return followStatus ? (
+            <div className="shrink-0 px-4 pb-1.5">
+              <ConversationStatusStrip
+                tone={followStatus.tone}
+                text={followStatus.text}
+                testId={followStatus.testId}
+                actions={
+                  <div className="flex shrink-0 items-center gap-2">
+                    {direct && directState.sendState === 'uncertain' && (
+                      <button type="button" onClick={() => void handleSend(true)} className="cursor-pointer underline">
+                        核对结果
+                      </button>
+                    )}
+                    {openMemberSession && followError?.startsWith('无法打开') && (
+                      <button
+                        type="button"
+                        data-testid="direct-open-member-session"
+                        onClick={openMemberSession}
+                        className="cursor-pointer underline"
+                      >
+                        查看该成员会话
+                      </button>
+                    )}
+                  </div>
+                }
+              />
+            </div>
+          ) : null
+        })()}
+
+        <div className="shrink-0 px-4 pb-3.5 pt-1.5">
+          <div className="chat-content-track mx-auto w-full">
           <ConversationComposer
             draft={direct ? directState.draft : draft}
             onDraftChange={
@@ -747,28 +868,22 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
             sending={sending || starting}
             isRunning={false}
             showAssetButton={false}
-            contextSlot={
-              <>
-                {(sessionTranscript.error || currentError) && (
-                  <p className="text-[11px] text-danger-fg" data-testid="member-follow-up-error" role="alert">
-                    {sessionTranscript.error || currentError}
-                  </p>
-                )}
-                {quoteContextSlot}
-              </>
-            }
+            hideOverLimitMessage={false}
+            contextSlot={quoteContextSlot}
             agentSwitcher={
-              <SessionRuntimePicker
-                locked={Boolean(session || direct)}
-                runtimeId={
-                  session
-                    ? session.runtimeId
-                    : (AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === direct?.runtimeId)?.id ?? runtimeId)
-                }
-                model={session ? (session.modelOverride ?? '') : (direct ? '' : model)}
-                onRuntimeChange={handleRuntimeChange}
-                onModelChange={setModel}
-              />
+              followUp ? null : (
+                <SessionRuntimePicker
+                  locked={Boolean(session || direct)}
+                  runtimeId={
+                    session
+                      ? session.runtimeId
+                      : (AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === direct?.runtimeId)?.id ?? runtimeId)
+                  }
+                  model={session ? (session.modelOverride ?? '') : (direct ? '' : model)}
+                  onRuntimeChange={handleRuntimeChange}
+                  onModelChange={setModel}
+                />
+              )
             }
             placeholder={
               direct
@@ -778,6 +893,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
                 : '给 Agent 发消息（Enter 发送，Shift+Enter 换行）'
             }
           />
+          </div>
         </div>
       </section>
     </div>

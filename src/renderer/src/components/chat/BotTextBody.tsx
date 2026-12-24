@@ -31,7 +31,7 @@ export function BotTextBody({ text }: { text: string }) {
   const blocks = parseBotRichBlocks(text)
   if (blocks.length === 0) return null
   return (
-    <div className="space-y-1.5 break-words">
+    <div className="chat-body space-y-1.5 break-words text-chat-foreground-strong">
       {blocks.map((block, idx) => {
         if (block.kind === 'table') {
           return (

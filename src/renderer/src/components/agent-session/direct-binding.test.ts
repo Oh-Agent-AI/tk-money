@@ -468,3 +468,18 @@ describe('direct 对账草稿时序', () => {
     expect(h.controller.getState().draft).toBe('new draft')
   })
 })
+
+describe('StrictMode 重新挂载', () => {
+  it('dispose 后 revive 能重新打开跟进，不再停在 opening', async () => {
+    const h = makeHarness()
+    const first = h.controller.open(target('m1'))
+    h.controller.dispose()
+    await first
+    expect(h.controller.getState().status).toBe('opening')
+
+    h.controller.revive()
+    await h.controller.open(target('m1'))
+    expect(h.controller.getState().status).toBe('ready')
+    expect(h.controller.getState().session?.id).toBe('sess-m1')
+  })
+})

@@ -29,7 +29,7 @@ export function MessageAuthorRow({
   return (
     <div
       data-testid="message-author-row"
-      className="flex items-center gap-2 text-xs mb-1"
+      className="mb-1 flex items-center gap-2 text-[length:var(--chat-text-label)]"
     >
       {canOpen ? (
         <button
@@ -51,16 +51,16 @@ export function MessageAuthorRow({
           type="button"
           onClick={() => onOpenMember?.(author.memberId!)}
           title={hint}
-          className="font-semibold text-foreground truncate hover:underline cursor-pointer text-left"
+          className="cursor-pointer truncate text-left font-medium text-chat-foreground-strong hover:underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
         >
           {author.displayName}
         </button>
       ) : (
-        <span className="font-semibold text-foreground truncate" title={hint}>
+        <span className="truncate font-medium text-chat-foreground-strong" title={hint}>
           {author.displayName}
         </span>
       )}
-      <span className="text-[10px] px-1.5 py-0.5 rounded-md border bg-surface border-border text-fg-subtle shrink-0">
+      <span className="shrink-0 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[length:var(--chat-text-badge)] text-chat-muted">
         {badge}
       </span>
       {shortId && <span className="text-[10px] text-fg-muted font-mono shrink-0">#{shortId}</span>}

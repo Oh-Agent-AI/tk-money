@@ -5,7 +5,7 @@ import { ClipboardCheck, Hourglass, MessageSquare } from 'lucide-react'
 
 export function KindChip({ label }: { label: string }) {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-warning-surface text-warning-fg border-amber-500/35">
+    <span className="inline-flex items-center gap-1 rounded-md border border-warning-fg/35 bg-warning-surface px-1.5 py-0.5 text-[length:var(--chat-text-badge)] font-semibold text-warning-fg">
       <Hourglass className="w-3 h-3" />
       {label}
     </span>
@@ -14,7 +14,7 @@ export function KindChip({ label }: { label: string }) {
 
 export function ReportChip() {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-info-surface text-info-fg border-sky-500/30">
+    <span className="inline-flex items-center gap-1 rounded-md border border-info-fg/30 bg-info-surface px-1.5 py-0.5 text-[length:var(--chat-text-badge)] font-semibold text-info-fg">
       <MessageSquare className="w-3 h-3" />
       进展汇报
     </span>
@@ -23,7 +23,7 @@ export function ReportChip() {
 
 export function RetroChip() {
   return (
-    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-success-surface text-success-fg border-emerald-500/30">
+    <span className="inline-flex items-center gap-1 rounded-md border border-success-fg/30 bg-success-surface px-1.5 py-0.5 text-[length:var(--chat-text-badge)] font-semibold text-success-fg">
       <ClipboardCheck className="w-3 h-3" />
       周期复盘
     </span>

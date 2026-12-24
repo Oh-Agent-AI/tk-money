@@ -7,60 +7,43 @@ export function DirectSessionBanner({
   direct,
   state,
   onNewSession,
-  onReconcile,
-  onOpenMemberSession
+  quiet = false
 }: {
   direct: DirectMemberTarget
   state: DirectChatState
   onNewSession: () => void
-  onReconcile: () => void
+  onReconcile?: () => void
   onOpenMemberSession?: () => void
+  quiet?: boolean
 }) {
+  if (quiet && !state.notice) return null
   return (
-    <div className="px-4 py-2.5 bg-panel border-b border-border space-y-1.5 shrink-0">
-      <div className="flex items-center gap-2 text-sm text-foreground">
-        <span className="font-medium truncate">{direct.displayName} · 私聊</span>
-        <span className="text-[11px] text-fg-muted truncate">
-          {memberRoleLabel(direct.role)}
-        </span>
-        <span className="ml-auto text-[11px] text-fg-muted shrink-0" data-testid="direct-continuity-label">
-          {directContinuityLabel(state.continuity, state.status)}
-        </span>
-        <button
-          type="button"
-          data-testid="direct-new-session"
-          disabled={state.status === 'opening' || state.status === 'blocked'}
-          onClick={onNewSession}
-          className="text-[11px] px-2 py-0.5 rounded-md border border-border text-fg-subtle hover:text-foreground hover:bg-hover cursor-pointer disabled:opacity-50 shrink-0"
-        >
-          新建私聊
-        </button>
-      </div>
+    <div className="shrink-0 space-y-1.5 border-b border-border bg-panel px-4 py-2">
+      {!quiet && (
+        <div className="flex items-center gap-2 text-sm text-foreground">
+          <span className="truncate font-medium">{direct.displayName} · 私聊</span>
+          <span className="truncate text-[11px] text-fg-muted">
+            {memberRoleLabel(direct.role)}
+          </span>
+          <span className="ml-auto shrink-0 text-[11px] text-fg-muted" data-testid="direct-continuity-label">
+            {directContinuityLabel(state.continuity, state.status)}
+          </span>
+          <button
+            type="button"
+            data-testid="direct-new-session"
+            disabled={state.status === 'opening' || state.status === 'blocked'}
+            onClick={onNewSession}
+            className="shrink-0 cursor-pointer rounded-md border border-border px-2 py-0.5 text-[11px] text-fg-subtle hover:bg-hover hover:text-foreground disabled:opacity-50"
+          >
+            新建私聊
+          </button>
+        </div>
+      )}
       {state.notice && (
-        <details role="status" data-testid="direct-continuity-notice" className="text-[11px] text-info-fg leading-relaxed">
+        <details role="status" data-testid="direct-continuity-notice" className="text-[11px] leading-relaxed text-chat-muted">
           <summary className="cursor-pointer select-none">上下文已重建，查看说明</summary>
           <p className="mt-1">{state.notice}</p>
         </details>
-      )}
-      {state.error && (
-        <div className="text-[11px] text-danger-fg leading-relaxed break-words" role="alert" data-testid="direct-blocked-notice">
-          <span>{state.error}</span>
-          {state.sendState === 'uncertain' && (
-            <button type="button" onClick={onReconcile} className="ml-2 underline cursor-pointer">
-              核对结果
-            </button>
-          )}
-          {onOpenMemberSession && state.error.startsWith('无法打开') && (
-            <button
-              type="button"
-              data-testid="direct-open-member-session"
-              onClick={onOpenMemberSession}
-              className="ml-2 underline cursor-pointer"
-            >
-              查看该成员会话
-            </button>
-          )}
-        </div>
       )}
     </div>
   )

@@ -8,12 +8,12 @@ export interface SystemNoticeLineProps {
 
 export function SystemNoticeLine({ text, label, tone = 'neutral' }: SystemNoticeLineProps) {
   const Icon = tone === 'error' ? CircleAlert : Info
-  const color = tone === 'error' ? 'text-danger-fg' : 'text-fg-subtle'
+  const color = tone === 'error' ? 'text-danger-fg' : label ? 'text-chat-foreground' : 'text-chat-muted'
   return (
     <div
       data-testid="system-notice-line"
-      className={`flex items-start gap-1.5 py-1 text-[12px] leading-relaxed ${
-        label ? 'rounded-lg border border-border bg-surface px-2.5' : ''
+      className={`flex items-start gap-1.5 py-1 text-[length:var(--chat-text-label)] leading-relaxed ${
+        label ? 'rounded-lg border border-chat-card-border bg-surface px-2.5 hover:bg-hover' : ''
       } ${color}`}
     >
       <Icon className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
