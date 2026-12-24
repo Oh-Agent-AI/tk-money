@@ -184,6 +184,9 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const selectedId = direct ? (directState.session?.id ?? null) : panelSelectedId
   const session = direct ? directState.session : panelSession
   liveRef.current = { id: selectedId, session, isDirect: Boolean(direct) }
+  useEffect(() => {
+    setFollowReplyToId(null)
+  }, [selectedId, direct?.memberId, selectedProjectId])
 
   const fallbackMemberId =
     directoryMembers.find((m) => m.kind === 'manager')?.memberId ??

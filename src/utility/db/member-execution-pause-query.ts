@@ -11,6 +11,7 @@ export interface MemberExecutionPauseRow {
   turnId: string | null
   sessionId: string | null
   runId: string | null
+  actionId: string | null
   status: 'pausing' | 'paused' | 'continued'
   stopConfirmedAt: string | null
   createdAt: string
@@ -27,6 +28,7 @@ export function rowToMemberExecutionPause(row: SqlRow): MemberExecutionPauseRow 
     turnId: row.turn_id == null ? null : String(row.turn_id),
     sessionId: row.session_id == null ? null : String(row.session_id),
     runId: row.run_id == null ? null : String(row.run_id),
+    actionId: row.action_id == null ? null : String(row.action_id),
     status: String(row.status) as MemberExecutionPauseRow['status'],
     stopConfirmedAt: row.stop_confirmed_at == null ? null : String(row.stop_confirmed_at),
     createdAt: String(row.created_at),

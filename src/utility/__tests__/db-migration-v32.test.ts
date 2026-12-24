@@ -183,7 +183,7 @@ describe('数据库迁移 v32：需求工单主链', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 57, name: 'member_execution_pauses_v57' })
+      expect(rows.at(-1)).toEqual({ version: 58, name: 'member_execution_pause_action_v58' })
       for (const [table, columns] of Object.entries(EXPECTED_COLUMNS)) {
         expect(tableColumns(upgraded, table)).toEqual(columns)
         expect(indexNames(upgraded, table)).toEqual(EXPECTED_INDEXES[table])
