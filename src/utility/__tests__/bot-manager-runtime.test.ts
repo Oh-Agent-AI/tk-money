@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import type { RuntimeBinding } from '../../shared/contracts'
+import type { AgentSession, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
 import { DEFAULT_MANAGER_POLICY, type ManagerTurn } from '../../shared/manager-contracts'
 import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
 import { createBotRuntime } from '../bot/runtime'
@@ -16,6 +16,7 @@ import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli } from '../runtime/cli-runner'
+import type { BotTurnSendOptions, BotTurnSessionPort } from '../bot/turn'
 import { getToolSpec } from '../tools/tool-registry'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { isManagerActionRecorded, readManagerActionUsage } from '../db/manager-state'
@@ -427,5 +428,94 @@ describe('Manager 只读查询接线', () => {
     expect(prompts).toHaveLength(2)
     expect(prompts[1]).toContain('只读查询 r1（search_resources）')
     expect(prompts[1]).toContain('独特查询目标-42')
+  })
+})
+
+describe('Manager 会话驱动路径（实时事件来源）', () => {
+  function fakeManagerSessions(projectId: string, replies: string[]) {
+    const opened: OpenAgentSessionInput[] = []
+    const sends: Array<{
+      sessionId: string
+      text: string
+      options: BotTurnSendOptions | undefined
+    }> = []
+    let currentId: string | null = null
+    const port: BotTurnSessionPort = {
+      async open(input) {
+        opened.push(input)
+        if (!currentId) currentId = 'sess_mgr_' + opened.length
+        return {
+          id: currentId,
+          projectId,
+          agentRole: 'coordinator',
+          runtimeId: input.runtimeId ?? 'cli_codex',
+          nativeSessionId: 'native-mgr-' + opened.length,
+          modelOverride: input.modelOverride ?? null,
+          effort: input.effort ?? null,
+          endpointId: input.endpointId ?? null,
+          status: 'active',
+          title: null,
+          titleSource: null,
+          workDir: null,
+          surface: input.surface ?? 'bot',
+          purpose: 'interactive',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          lastActiveAt: new Date().toISOString()
+        } as AgentSession
+      },
+      async send(sessionId, text, options) {
+        sends.push({ sessionId, text, options })
+        const reply = replies[Math.min(sends.length - 1, replies.length - 1)]
+        return { stopReason: 'end_turn', text: reply, modelUsed: 'session-model', usage: null }
+      },
+      close() {}
+    }
+    return { port, opened, sends }
+  }
+
+  it('提供 sessions 且是会话驱动时，模型调用走 surface=bot 的会话回合', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeManagerSessions(projectId, [JSON.stringify({ reply: '会话路径回复' })])
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      sessions: fake.port
+    })
+    const { result, message } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(fake.opened).toHaveLength(1)
+    expect(fake.opened[0]).toMatchObject({
+      surface: 'bot',
+      runtimeId: 'cli_codex',
+      contextKey: 'orchestrator:main_chat'
+    })
+    expect(fake.sends).toHaveLength(1)
+    expect(fake.sends[0]?.options).toMatchObject({ phase: 'interpret' })
+    expect(fake.sends[0]?.options?.outputSchema).toMatchObject({ type: 'object' })
+    expect(result.reply).toBe('会话路径回复')
+    expect(message.text).toContain('会话路径回复')
+  })
+
+  it('会话路径格式不合格时沿用 Manager 的修复循环在同一会话再调一次', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeManagerSessions(projectId, [
+      '不是 JSON',
+      JSON.stringify({ reply: '修好了' })
+    ])
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      sessions: fake.port
+    })
+    const { result, message } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[1]?.sessionId).toBe(fake.sends[0]?.sessionId)
+    expect(fake.sends[1]?.text).toContain('格式修复')
+    expect(result.reply).toBe('修好了')
+    expect(message.text).toContain('修好了')
   })
 })

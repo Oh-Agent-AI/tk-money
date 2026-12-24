@@ -34,6 +34,8 @@ export interface LiveTurnState {
   promptStartedAt: number
   /** 当前 prompt 累计的思考文字，超长时只保留末尾 */
   thought: string
+  /** 当前 prompt 累计的模型回复原文（可能还是 JSON 的一半），超长时只保留开头 */
+  text: string
   /** 当前 prompt 的工具行，最多保留最后几条 */
   tools: LiveTurnTool[]
   /** 当前 prompt 是不是格式修复回合（spec 5.3）：状态文案与 data-repair 据此区分 */
@@ -42,6 +44,8 @@ export interface LiveTurnState {
 
 /** 思考文字的保留上限（字符数）：长回合的早期思考对界面没有价值，只留末尾 */
 const THOUGHT_TAIL_LIMIT = 16 * 1024
+/** 回复原文的保留上限（字符数）：保留开头，JSON 的 reply 字段通常在前面 */
+const TEXT_HEAD_LIMIT = 64 * 1024
 /** 工具行的保留上限：只展示最近几条，丢最旧的 */
 const TOOLS_LIMIT = 12
 
@@ -56,10 +60,20 @@ function truncateTail(text: string, limit: number): string {
   return text.length > limit ? text.slice(text.length - limit) : text
 }
 
+function truncateHead(text: string, limit: number): string {
+  return text.length > limit ? text.slice(0, limit) : text
+}
+
 function applyThought(state: LiveTurnState, payload: unknown): LiveTurnState {
   const text = (payload as { text?: unknown } | null)?.text
   if (typeof text !== 'string') return state
   return { ...state, thought: truncateTail(state.thought + text, THOUGHT_TAIL_LIMIT) }
+}
+
+function applyText(state: LiveTurnState, payload: unknown): LiveTurnState {
+  const text = (payload as { text?: unknown } | null)?.text
+  if (typeof text !== 'string') return state
+  return { ...state, text: truncateHead(state.text + text, TEXT_HEAD_LIMIT) }
 }
 
 function applyTool(state: LiveTurnState, payload: unknown): LiveTurnState {
@@ -104,6 +118,7 @@ export function reduceLiveTurn(
         startedAt: record.at,
         promptStartedAt: record.at,
         thought: '',
+        text: '',
         tools: [],
         repair: record.repair === true
       }
@@ -117,6 +132,7 @@ export function reduceLiveTurn(
         stage: record.stage,
         promptStartedAt: record.at,
         thought: '',
+        text: '',
         tools: [],
         // 修复是同一回合里的又一个 prompt（spec 5.3）：thinking / 工具行照旧清空，
         // 只有 submitted 才重判 repair 标记
@@ -132,12 +148,62 @@ export function reduceLiveTurn(
   switch (record.event.type) {
     case 'thought':
       return applyThought(state, record.event.payload)
+    case 'text':
+      return applyText(state, record.event.payload)
     case 'tool':
       return applyTool(state, record.event.payload)
-    // text / plan / usage / turn-end / user / permission / error 不进实时块
+    // plan / usage / turn-end / user / permission / error 不进实时块
     default:
       return state
   }
+}
+
+const REPLY_KEY_PATTERN = /"reply"\s*:\s*/
+
+/** 解码从 pos 开始的 JSON 字符串（流可能只到一半）；还没到字符串值时返回空串 */
+function decodePartialJsonString(raw: string, pos: number): string {
+  if (raw[pos] !== '"') return ''
+  let out = ''
+  for (let i = pos + 1; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (ch === '"') break
+    if (ch !== '\\') {
+      out += ch
+      continue
+    }
+    i += 1
+    if (i >= raw.length) break
+    const esc = raw[i]
+    if (esc === '"' || esc === '\\' || esc === '/') out += esc
+    else if (esc === 'b') out += '\b'
+    else if (esc === 'f') out += '\f'
+    else if (esc === 'n') out += '\n'
+    else if (esc === 'r') out += '\r'
+    else if (esc === 't') out += '\t'
+    else if (esc === 'u') {
+      const hex = raw.slice(i + 1, i + 5)
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) break
+      out += String.fromCharCode(parseInt(hex, 16))
+      i += 4
+    } else {
+      out += esc
+    }
+  }
+  return out
+}
+
+/**
+ * 实时回合的文字预览：模型按约定输出 JSON 时，边生成边提取 reply 字符串里
+ * 已经到达的部分；不是 JSON（动作回合的自然语言）就原样返回。JSON 还没写到
+ * reply 的值时返回空串，避免把半截 JSON 标点画出来。
+ */
+export function liveTurnTextPreview(raw: string): string {
+  if (!raw) return ''
+  const trimmed = raw.trimStart()
+  const replyMatch = REPLY_KEY_PATTERN.exec(raw)
+  if (!trimmed.startsWith('{') && !replyMatch) return raw
+  if (!replyMatch) return ''
+  return decodePartialJsonString(raw, replyMatch.index + replyMatch[0].length)
 }
 
 /**

@@ -13,6 +13,7 @@
 import { collectRecentWindow } from './context'
 import { currentTurnAudience } from './turn-audience'
 import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { BotMessage, RuntimeBinding, SkillMeta } from '../../shared/contracts'
@@ -25,6 +26,7 @@ import type { AdeStore } from '../db/store'
 import { findManagerActionRecord } from '../db/manager-state'
 import { getManagerSettings } from '../db/manager-policy'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
+import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runStructuredCli } from '../runtime/cli-runner'
 import {
   loadManagementSkills,
@@ -72,6 +74,7 @@ import {
 import { appendBotMessage } from './messages'
 import { isBrainCliRuntime, isCliProcessNotStartedError, runtimeDisplayName } from './conversation'
 import { auditStaleManagerTurnLease, managerTurnLeaseHeld } from './manager-events'
+import { runBotTurn, type BotTurnSessionPort } from './turn'
 
 export interface ManagerPromptBundle {
   prompt: string
@@ -101,6 +104,11 @@ export interface ManagerRuntimeOptions {
    */
   getSkills?: () => SkillMeta[]
   memberExecutionPorts?: import('../db/member-execution-control').MemberExecutionPorts
+  /**
+   * 常驻会话服务：提供且运行时是会话驱动时，Manager 的模型调用改走 surface='bot'
+   * 的会话回合，文字片段随既有 Agent 会话事件流进项目聊天的实时回合。
+   */
+  sessions?: BotTurnSessionPort
 }
 
 const MANAGER_TIMEOUT_MS = 60_000
@@ -436,6 +444,12 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         throw new Error(`运行时 ${input.binding.runtimeId} 不是外部推理 CLI，无法执行管理回合`)
       }
       const runtimeId = input.binding.runtimeId
+      // 会话驱动 + 拿到了会话服务 + 没有注入一次性调用时，模型调用走常驻会话回合；
+      // 其余情况照旧 runStructuredCli，现有测试和无会话驱动的运行时行为不变。
+      const sessionPort =
+        options.sessions && !options.cliRunnerOverride && isSessionDriverRuntime(runtimeId)
+          ? options.sessions
+          : null
       let modelReached = false
       const settings = getManagerSettings(options.store, input.projectId)
       const skills = options.getSkills?.()
@@ -458,6 +472,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         const callId = `mgr_${Date.now().toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`
         const workDir = join(effectiveDataDir, 'runs', callId)
         const runLogPath = join(workDir, 'run.log')
+        // 会话回合不经过 cli-runner 建目录，本地的结构化回合日志要自己确保目录存在
+        if (sessionPort) mkdirSync(workDir, { recursive: true })
         // 一次带费用门禁的结构化调用（INT-16）：先核验项目的费用授权并记账，再调用。
         // gateTurnId 决定操作键：格式修复那一次用独立的键（…_repair），不与第一次复用预占。
         let failedCallCost: ManagerCallCost | null = null
@@ -483,17 +499,36 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           })
           input.beforeModelDispatch?.()
           try {
-            const cliRes = await cliRunner({
-              runtimeId,
-              prompt: callPrompt,
-              jsonSchema: MANAGER_TURN_JSON_SCHEMA,
-              zodSchema: ManagerTurnWireSchema,
-              workDir: callWorkDir,
-              modelOverride: input.binding.modelOverride,
-              effort: input.binding.effort ?? null,
-              logPath,
-              timeoutMs
-            })
+            let cliRes: { data: unknown; modelUsed: string | null }
+            if (sessionPort) {
+              // 信封回合，同一条 bot 会话：模型输出仍是 MANAGER_TURN_JSON_SCHEMA，
+              // 解析失败留给外层格式修复循环再调一次（这里不开 runBotTurn 自己的 repair）
+              const turn = await runBotTurn({
+                store: options.store,
+                sessions: sessionPort,
+                projectId: input.projectId,
+                binding: input.binding,
+                prompt: callPrompt,
+                jsonSchema: MANAGER_TURN_JSON_SCHEMA,
+                zodSchema: ManagerTurnWireSchema,
+                timeoutMs,
+                phase: 'interpret',
+                turnAudience: currentTurnAudience(input.projectId) ?? 'team'
+              })
+              cliRes = { data: turn.data, modelUsed: turn.modelUsed }
+            } else {
+              cliRes = await cliRunner({
+                runtimeId,
+                prompt: callPrompt,
+                jsonSchema: MANAGER_TURN_JSON_SCHEMA,
+                zodSchema: ManagerTurnWireSchema,
+                workDir: callWorkDir,
+                modelOverride: input.binding.modelOverride,
+                effort: input.binding.effort ?? null,
+                logPath,
+                timeoutMs
+              })
+            }
             modelReached = true
             const cost = recordManagerModelCallResult(options.store, spend, {
               outcome: 'returned',
@@ -551,6 +586,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
           // 与原输出再调一次，只改一次；这一次调用同样先过费用门禁并记账
           const issues = collectRepairIssues(err)
           const repairDir = join(workDir, 'repair')
+          if (sessionPort) mkdirSync(repairDir, { recursive: true })
           const repairPrompt = buildRepairPrompt(prompt, issues, errorRawOutput(err) ?? '')
           let second
           try {

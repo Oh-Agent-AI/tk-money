@@ -527,6 +527,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         dataDir,
         skillsDir: options.skillsDir,
         cliRunnerOverride: options.cliRunnerOverride,
+        ...(options.sessions ? { sessions: options.sessions } : {}),
         // Manager 的计划提案与补丁和 Coordinator 用同一份技能范围校验（INT-13）
         getSkills: options.getSkills,
         startWorkflow: scheduleFromManagerAction,
@@ -1144,6 +1145,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           dataDir,
           skillsDir: options.skillsDir,
           cliRunnerOverride: options.cliRunnerOverride,
+          ...(options.sessions ? { sessions: options.sessions } : {}),
           getSkills: options.getSkills,
           startWorkflow: scheduleFromManagerAction,
           resetTaskFailures: (taskId) => {
