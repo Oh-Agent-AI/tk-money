@@ -162,12 +162,22 @@
 
 **现状**　`format` 字段已存在但未实现；`BotTextBody` 只解析粗体、行内代码、项目符号、表格。
 
-**方案（待选型，见 §16-1）**
-- 落库正文与实时正文共用同一渲染器，避免「生成时一个样、落库后另一个样」。
-- 渲染器必须：禁用原始 HTML、白名单协议（http/https/mailto）、链接 `rel="noopener noreferrer"`、表格横向滚动、代码块等宽。
-- 流式分块：按顶层块切分，只重渲染最后一个未完成块（参考 T3 `splitMarkdownStreamBlocks`、Orca 块管线）。
-- 语法高亮与图表：流式期间关闭，回合结束后再开。
-- 迁移：`BotTextBody` 的既有解析结果要能与新渲染器共存或被取代，需回归表格与项目符号的现有用例。
+**选型（已定，2026-12-24）**　成熟库：`react-markdown@10` + `remark-gfm@4` + `remark-breaks@4`（软换行转 `<br>`，保持既有「每行一段」观感）。依赖已装入 devDependencies 并提交（`8292138`），尚未接线。
+
+**本阶段范围（P1 第一项）**
+- 落库正文与实时正文共用同一渲染器，避免「生成时一个样、落库后另一个样」；`streaming` 只打标记，不改变任何渲染结果。
+- 安全：禁用原始 HTML（默认转义，不引入 rehype-raw）；链接协议白名单（http/https/mailto），允许的链接带 `target="_blank"` 与 `rel="noopener noreferrer"`；远程图片不自动加载，改为带 alt 文案的链接。
+- 表格横向滚动、代码块等宽且可横向滚动；标题按聊天密度收敛；GFM 任务列表复选框只读。
+- 历史文本兼容：复用 `chat-helpers` 的【管理动作回执】措辞改写；行首 `•` 转 `- `；无分隔行的旧管道表格补一行 GFM 分隔行（不改围栏代码块内部）。
+- 迁移：各调用点由 `BotTextBody` 换成 `ChatMarkdown`；`parseBotRichBlocks` / `parseBotText` / `parseInlineSegments` 保留，既有测试不改。
+
+**本阶段不做（留 P2，随传输侧合批一起做）**
+- 按顶层块切分与前缀复用（参考 T3 `splitMarkdownStreamBlocks`、Orca 块管线）。
+- 语法高亮与图表（终态才开）。
+
+**实测结论（2026-12-24，本机 vitest node 环境 + `renderToStaticMarkup`）**
+- `react-markdown` + `remark-gfm` + `remark-breaks` 可直接 SSR 渲染，原始 HTML 默认转义。
+- 默认行为会把 `javascript:` 链接渲染成 `<a href="">`，**必须自定义 `a` 组件**：协议不在白名单时降级为纯文本、不产出 `<a>`。
 
 **风险**　新增依赖与包体积；与现有 `chat-components.test.ts` 的静态渲染断言需要复核。
 
@@ -259,7 +269,7 @@
 
 ## 16. 待确认的产品选择
 
-1. **Markdown 渲染器**：引入成熟库（需评审依赖与体积）还是自研安全子集？
+1. **Markdown 渲染器**：已定为成熟库（`react-markdown` + `remark-gfm` + `remark-breaks`），见 §9；打包体积影响待实测。
 2. **工具行**：默认折叠成「本回合 N 次工具调用」，还是保持平铺？
 3. **虚拟化**：是否纳入 P2？取决于典型会话的消息量级（当前无观测数据）。
 4. **思考时长**：是否需要？若需要，宿主要提供每段思考的 duration。
