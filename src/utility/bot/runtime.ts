@@ -80,8 +80,10 @@ import {
   currentTurnId,
   rememberDelegatedTurn,
   runWithTurnAudience,
-  runWithTurnId
+  runWithTurnId,
+  runWithTurnReplyTo
 } from './turn-audience'
+import { resolveManagerReplyQuoteId } from './manager-reply-quote'
 import { collectRecentWindowBotIds } from './context'
 import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
@@ -530,10 +532,16 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         startWorkflow: scheduleFromManagerAction,
         resetTaskFailures: (taskId) => {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
+        },
+        memberExecutionPorts: {
+          ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
+          startWorkflow: scheduleFromManagerAction
         }
       })
       rememberDelegatedTurn(targetProjectId, turnId)
-      return runWithTurnId(targetProjectId, turnId, () => runner.run({
+      const eventQuoteId = resolveManagerReplyQuoteId(store, targetProjectId, { events })
+      return runWithTurnId(targetProjectId, turnId, () =>
+        runWithTurnReplyTo(targetProjectId, eventQuoteId, () => runner.run({
         projectId: targetProjectId,
         text: eventText,
         binding,
@@ -543,7 +551,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ...(longRun
           ? { budgetOverride: longRun.budget, onCheckpoint: longRun.onCheckpoint }
           : {})
-      }))
+      })))
     }
   })
 
@@ -1023,7 +1031,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     )
   }
 
-  async function sendCoreInTurn(
+  function sendCoreInTurn(
     projectId: string,
     text: string,
     planOptions: BotPromptSendOptions | undefined,
@@ -1076,7 +1084,24 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     const created: BotMessage[] = [userMessage]
     coreHooks?.onUserMessage?.(userMessage.id)
     store.ensureBotState(projectId)
+    const replyQuoteId = resolveManagerReplyQuoteId(store, projectId, {
+      teamSourceMessageId: planOptions?.teamSourceMessageId ?? null
+    }) ?? resolveManagerReplyQuoteId(store, projectId, {
+      events: [{ type: 'ceo_request', ref: userMessage.id }]
+    })
+    return runWithTurnReplyTo(projectId, replyQuoteId, () =>
+      sendCoreInTurnQuoted(projectId, text, planOptions, coreHooks, created, buildPromptText)
+    )
+  }
 
+  async function sendCoreInTurnQuoted(
+    projectId: string,
+    text: string,
+    planOptions: BotPromptSendOptions | undefined,
+    coreHooks: BotSendCoreHooks | undefined,
+    created: BotMessage[],
+    buildPromptText: () => string
+  ): Promise<BotMessage[]> {
     // Bot 只经主 Agent 理解消息（spec §6.1）：没有可用的 Agent 就直说，不猜意图、不出计划
     const resolvedBinding = resolveManagerRuntimeBinding(store, projectId)
     if (!resolvedBinding.ok) {
@@ -1123,6 +1148,10 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           startWorkflow: scheduleFromManagerAction,
           resetTaskFailures: (taskId) => {
             ensureWorkflow(projectId).failureCounts.delete(taskId)
+          },
+          memberExecutionPorts: {
+            ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
+            startWorkflow: scheduleFromManagerAction
           }
         })
         // 领取后立即续期，覆盖排队等待和执行。不要改成进闸门后才领取。

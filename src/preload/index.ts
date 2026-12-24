@@ -464,6 +464,7 @@ const api: AdeRendererApi = {
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
         quotedMessageRef?: import('@shared/chat/contracts').QuotedMessageRef | null
+        replyToId?: string | null
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
     /** 只取消这条会话当前正在运行的根回合；返回 false 表示没有活动回合或引擎不支持，不关闭会话 */

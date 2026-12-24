@@ -76,7 +76,7 @@ function snapshotLegacyTables(db: DatabaseSync) {
 
 describe('数据库迁移 v48 team_memory_index_v48（E7-01 / T25）', () => {
   it('v47 升级两次保留批准/编辑复盘与哈希、不覆盖自建 MEMORY.md、零模型副作用', () => {
-    expect(SCHEMA_VERSION).toBe(56)
+    expect(SCHEMA_VERSION).toBe(58)
     const ctx = makeV47Database()
     const beforeDb = new DatabaseSync(ctx.dbPath)
     const beforeLegacy = snapshotLegacyTables(beforeDb)

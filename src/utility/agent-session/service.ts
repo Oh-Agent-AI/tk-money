@@ -1,4 +1,5 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
+import { memberPauseBlockReason } from '../db/member-execution-pause-query'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { UncertainSendReceipt } from '../../shared/chat/send-contract'
 import type { QuotedMessageRef } from '../../shared/chat/contracts'
@@ -237,6 +238,8 @@ export interface AgentSendOptions {
   expectedMemberId?: string | null
   direct?: boolean
   quotedMessageRef?: QuotedMessageRef | null
+  /** 跟进线程内引用的同一会话消息 id */
+  replyToId?: string | null
 }
 
 export type AgentSessionIdempotentSendResult =
@@ -394,6 +397,8 @@ interface TurnRecord {
   text: StreamBuffer
   /** 本回合累计收到的正文：取消时驱动拿不到正常返回值，用它带回已经输出的部分 */
   textSoFar: string
+  userEventId?: string
+  replyToId?: string | null
   /** 宿主外部取消信号的订阅（send options.signal），回合结束解绑 */
   abortSource?: AbortSignal
   onAbortSignal?: () => void
@@ -1262,6 +1267,9 @@ export class AgentSessionService {
     if (this.store.getBotState(projectId)?.paused) {
       return blocked('PROJECT_PAUSED', '项目处于暂停状态：可查询事实或取消，恢复并重新核对授权后再打开会话')
     }
+    if (memberPauseBlockReason(this.store, projectId, memberId)) {
+      return blocked('MEMBER_WORK_PAUSED', '该成员的工作已被 Manager 暂停，继续前先由 Manager 恢复这项工作')
+    }
 
     const run = input.runId ? this.store.getAgentRun(input.runId) : null
     if (input.runId && !run) return blocked('RUN_NOT_FOUND', '核对 Run ID', [{ kind: 'run', id: input.runId }])
@@ -1783,7 +1791,9 @@ export class AgentSessionService {
     if (options.quotedMessageRef != null && !quotedMessageRef) {
       throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效')
     }
-    const normalizedOptions: AgentSendOptions = { ...options, quotedMessageRef }
+    const replyToId = this.normalizeSessionReplyToId(options.replyToId)
+    this.assertSessionReplyTarget(sessionId, replyToId)
+    const normalizedOptions: AgentSendOptions = { ...options, quotedMessageRef, replyToId }
     const clientRequestId = options.clientRequestId?.trim()
     if (!clientRequestId) {
       return this.sendOnce(sessionId, text, normalizedOptions)
@@ -1806,6 +1816,7 @@ export class AgentSessionService {
         outputSchema: options.outputSchema ?? null,
         phase: options.phase ?? null,
         quotedMessageRef,
+        replyToId,
         expectedProjectId: options.expectedProjectId ?? null,
         expectedMemberId: options.expectedMemberId ?? null,
         direct: options.direct ?? null
@@ -1935,6 +1946,11 @@ export class AgentSessionService {
       throw new Error(`Agent session not found: ${sessionId}`)
     }
     this.assertSendTargetMatches(record, options)
+    this.assertSessionReplyTarget(sessionId, options.replyToId)
+    const pausedRecipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
+    if (pausedRecipient && memberPauseBlockReason(this.store, record.projectId, pausedRecipient)) {
+      throw new Error('MEMBER_WORK_PAUSED: 该成员的工作已被 Manager 暂停，继续前不能发送新回合')
+    }
     // 删除进行中（收进程、删目录）不能往里发：进程可能被重建出来变成没人管的孤儿
     if (this.removing.has(sessionId)) {
       throw new Error('会话正在被删除，不能继续发送')
@@ -2246,20 +2262,28 @@ export class AgentSessionService {
         )
         if (existingUserEvent) {
           hooks?.onUserEvent?.(existingUserEvent.id)
+          turn.userEventId = existingUserEvent.id
+          turn.replyToId = existingUserEvent.id
         } else {
           const userEvent = this.recordEvent(sessionId, 'user', {
             text,
             clientRequestId: options.clientRequestId,
             turnId: turn.turnId,
-            ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
+            ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {}),
+            ...(options.replyToId ? { replyToId: options.replyToId } : {})
           })
           hooks?.onUserEvent?.(userEvent.id)
+          turn.userEventId = userEvent.id
+          turn.replyToId = userEvent.id
         }
       } else {
-        this.recordEvent(sessionId, 'user', {
+        const userEvent = this.recordEvent(sessionId, 'user', {
           text,
-          ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
+          ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {}),
+          ...(options.replyToId ? { replyToId: options.replyToId } : {})
         })
+        turn.userEventId = userEvent.id
+        turn.replyToId = userEvent.id
       }
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {
@@ -3937,10 +3961,32 @@ export class AgentSessionService {
             turnId: turn.turnId,
             attemptId: turn.attemptId,
             attribution: turn.attribution,
-            ...(turn.driverTurnId ? { protocolTurnId: turn.driverTurnId } : {})
+            ...(turn.driverTurnId ? { protocolTurnId: turn.driverTurnId } : {}),
+            ...(kind === 'text' && turn.replyToId ? { replyToId: turn.replyToId } : {})
           }
         : {})
     })
+  }
+
+  hasActiveTurn(sessionId: string): boolean {
+    const active = this.turns.get(sessionId)
+    return Boolean(active)
+  }
+
+  private normalizeSessionReplyToId(value: unknown): string | null {
+    if (value == null || value === '') return null
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error('SESSION_REPLY_INVALID: 引用消息格式无效')
+    }
+    return value.trim()
+  }
+
+  private assertSessionReplyTarget(sessionId: string, replyToId: string | null | undefined): void {
+    if (!replyToId) return
+    const parent = this.store.listAgentSessionEvents(sessionId).find((event) => event.id === replyToId)
+    if (!parent) {
+      throw new Error('SESSION_REPLY_INVALID: 只能引用同一跟进会话里的消息')
+    }
   }
 
   /**

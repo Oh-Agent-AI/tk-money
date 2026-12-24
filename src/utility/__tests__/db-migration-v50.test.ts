@@ -58,7 +58,7 @@ function makeV49Database() {
 
 describe('数据库迁移 v50 team_deliveries_v50（E4 定向投递）', () => {
   it('v49 旧库升级两次保留消息与 team_contexts 不重建，备份停在 v49，投递唯一与约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(56)
+    expect(SCHEMA_VERSION).toBe(58)
     const ctx = makeV49Database()
     const backupPath = `${ctx.dbPath}.before-team-deliveries-v50.sqlite`
     expect(existsSync(backupPath)).toBe(false)

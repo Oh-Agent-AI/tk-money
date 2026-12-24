@@ -103,12 +103,12 @@ describe('数据库迁移 v54 项目聊天天受众', () => {
     raw.close()
 
     const backupPath = `${dbPath}.before-project-chat-audience-v54.sqlite`
-    expect(SCHEMA_VERSION).toBe(56)
+    expect(SCHEMA_VERSION).toBe(58)
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 56 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 58 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 54').get()).toEqual({
           name: 'project_chat_audience_v54'
         })

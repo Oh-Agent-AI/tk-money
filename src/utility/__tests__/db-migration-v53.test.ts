@@ -35,13 +35,13 @@ describe('数据库迁移 v53 bot_message_quoted_refs（v52→v53 双次迁移�
     raw.close()
 
     const backupPath = `${dbPath}.before-bot-message-quotes-v53.sqlite`
-    expect(SCHEMA_VERSION).toBe(56)
+    expect(SCHEMA_VERSION).toBe(58)
     expect(existsSync(backupPath)).toBe(false)
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 56 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 58 })
         expect(Number((store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations WHERE version = 53').get() as { n: number }).n)).toBe(1)
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 53').get()).toEqual({
           name: 'bot_message_quoted_refs_v53'

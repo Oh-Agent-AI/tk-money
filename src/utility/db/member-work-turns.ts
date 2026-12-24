@@ -8,6 +8,7 @@ import type { AdeStore } from './store'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
+import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
 export type MemberWorkTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
@@ -425,6 +426,7 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
     .all(projectId) as SqlRow[]
   for (const row of rows) {
     const turn = rowToTurn(row)
+    if (queuedInquiryIsPaused(store, turn)) continue
     const project = store.getProject(projectId)
     if (!project) continue
     const task = turn.taskId ? store.getTask(turn.taskId) : null
@@ -455,7 +457,9 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         nativeSessionId: null
       })
       const stop = receipt.stopReason
-      if (stop === 'cancelled') {
+      if (queuedInquiryIsPaused(store, getMemberWorkTurn(store, turn.id) ?? turn)) {
+        markPausedInquiryQueued(store, turn.id)
+      } else if (stop === 'cancelled') {
         finishMemberWorkTurn(store, turn.id, {
           status: 'cancelled',
           resultSummary: receipt.replyText ?? '问询已取消',

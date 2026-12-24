@@ -16,7 +16,7 @@ import type { AdeStore } from '../db/store'
 import { newId, withTransaction } from '../db/store-shared'
 import { projectBotMessagesToTeam } from '../db/team-collaboration'
 import { getWorkOrderTaskLink } from '../db/work-orders'
-import { currentTurnAudience } from './turn-audience'
+import { currentTurnAudience, currentTurnReplyToId } from './turn-audience'
 
 export interface BuildActionInput {
   type: BotActionType
@@ -99,6 +99,8 @@ export interface AppendBotMessageInput {
   generatedBy?: string | null
   audience?: MessageAudience
   sourceMessageId?: string | null
+  /** 投影到项目群时引用的用户消息；缺省沿用本回合的 replyToId */
+  replyToId?: string | null
 }
 
 export interface AppendManagerMessageInput extends AppendBotMessageInput {
@@ -169,7 +171,8 @@ export function appendManagerMessage(store: AdeStore, input: AppendManagerMessag
       conversationKey: projectConversationKey(input.projectId)
     })
     if (message.kind !== 'summary' && message.role === 'bot') {
-      projectBotMessagesToTeam(store, input.projectId, [message])
+      const replyToId = input.replyToId ?? currentTurnReplyToId(input.projectId)
+      projectBotMessagesToTeam(store, input.projectId, [message], replyToId ? { replyToId } : undefined)
     }
     return message
   })
