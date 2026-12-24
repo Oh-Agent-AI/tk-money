@@ -9,6 +9,7 @@ import {
   ConversationComposer,
   resolveComposerEnterAction
 } from './ConversationComposer'
+import { ConversationSurface } from './ConversationSurface'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { SummaryDividerRow } from './SummaryDividerRow'
@@ -236,6 +237,53 @@ describe('RuntimePermissionCard 与卡片组件', () => {
     expect(
       renderToStaticMarkup(createElement(SummaryDividerRow, { message: bot('summary', { generatedBy: null }) }))
     ).toContain('data-ok="false"')
+  })
+})
+
+describe('ConversationSurface 共享聊天主体', () => {
+  it('标题、转录、状态带和输入舱走同一条组装，且只有一个 textarea', () => {
+    const html = renderToStaticMarkup(
+      createElement(ConversationSurface, {
+        header: createElement('header', { 'data-testid': 'surface-header' }, '标题'),
+        banner: createElement('div', { 'data-testid': 'surface-banner' }, '横幅'),
+        transcript: {
+          projectId: 'p1',
+          messages: [],
+          emptyState: createElement('p', null, '还没有消息')
+        },
+        status: {
+          tone: 'warning',
+          text: 'Manager 还不能回复',
+          testId: 'surface-status'
+        },
+        composer: {
+          draft: '',
+          onDraftChange: () => undefined,
+          onSend: () => undefined,
+          canSend: false,
+          sending: false,
+          isRunning: false,
+          showAssetButton: false,
+          placeholder: '发给项目管家…'
+        }
+      })
+    )
+    expect(html).toContain('data-testid="conversation-surface"')
+    expect(html).toContain('data-testid="surface-header"')
+    expect(html).toContain('data-testid="surface-banner"')
+    expect(html).toContain('data-testid="surface-status"')
+    expect(html).toContain('Manager 还不能回复')
+    expect(html).toContain('发给项目管家…')
+    expect(html.split('<textarea').length - 1).toBe(1)
+    expect(html).not.toContain('bg-user-bubble')
+    const headerAt = html.indexOf('data-testid="surface-header"')
+    const bannerAt = html.indexOf('data-testid="surface-banner"')
+    const statusAt = html.indexOf('data-testid="surface-status"')
+    const composerAt = html.indexOf('<textarea')
+    expect(headerAt).toBeGreaterThan(-1)
+    expect(bannerAt).toBeGreaterThan(headerAt)
+    expect(statusAt).toBeGreaterThan(bannerAt)
+    expect(composerAt).toBeGreaterThan(statusAt)
   })
 })
 

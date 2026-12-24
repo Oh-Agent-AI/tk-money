@@ -34,11 +34,9 @@ import {
 } from '@renderer/store/conversation-quote'
 import { displayManagerName } from '@shared/bot-profile'
 import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
-import { ConversationComposer } from '../chat/ConversationComposer'
-import { Transcript } from '../chat/Transcript'
+import { ConversationSurface } from '../chat/ConversationSurface'
 import { LiveTurnBlock } from '../chat/LiveTurnBlock'
-import { ConversationErrorBoundary } from '../chat/ConversationErrorBoundary'
-import { ConversationStatusStrip, pickConversationStatus } from '../chat/ConversationStatusStrip'
+import { pickConversationStatus } from '../chat/ConversationStatusStrip'
 import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
 import { useConversationTranscript } from '../chat/useConversationTranscript'
 import type { ReplyPreviewView, TranscriptMemberMeta } from '../chat/transcript-types'
@@ -768,6 +766,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-background text-foreground" data-testid="project-team-chat">
+      <ConversationSurface
+        header={
       <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-panel/70 px-4 py-1.5" data-testid="team-chat-header">
         <button
           type="button"
@@ -896,37 +896,36 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           )}
         </div>
       </header>
-
-      <ConversationErrorBoundary>
-        <Transcript
-          projectId={projectId}
-          messages={visibleMessages}
-          linkedBotMessages={linkedBotMessages}
-          linkedHandoffs={transcript.page.linkedHandoffs}
-          pendingToken={pendingToken}
-          tasks={projectTasks}
-          acting={botActing}
-          actedMessageIds={actedMessageIds}
-          loading={transcript.loading}
-          loadingMore={transcript.loadingMore}
-          hasMore={transcript.page.hasMore}
-          onLoadMore={() => void transcript.loadMore()}
-          memberMetaById={memberMetaById}
-          replyPreviewsById={replyPreviewsById}
-          memberReceiptsById={receiptsById}
-          messageMetaById={messageMetaById}
-          liveTurnSlot={liveTurnSlot}
-          onReply={(msg) => {
+        }
+        transcript={{
+          projectId,
+          messages: visibleMessages,
+          linkedBotMessages,
+          linkedHandoffs: transcript.page.linkedHandoffs,
+          pendingToken,
+          tasks: projectTasks,
+          acting: botActing,
+          actedMessageIds,
+          loading: transcript.loading,
+          loadingMore: transcript.loadingMore,
+          hasMore: transcript.page.hasMore,
+          onLoadMore: () => void transcript.loadMore(),
+          memberMetaById,
+          replyPreviewsById,
+          memberReceiptsById: receiptsById,
+          messageMetaById,
+          liveTurnSlot,
+          onReply: (msg) => {
             useTeamStore.getState().setReplyTo(msg.id)
             lockAudienceFromMessage(msg)
             textareaRef.current?.focus()
-          }}
-          onDiscussInDirect={handleDiscussInDirect}
-          onOpenMember={(memberId) => {
+          },
+          onDiscussInDirect: handleDiscussInDirect,
+          onOpenMember: (memberId) => {
             useUiShellStore.getState().openMemberInspector(projectId, memberId)
-          }}
-          onOpenTask={openTeamTaskOnBoard}
-          emptyState={messageFilter === 'all' ? (
+          },
+          onOpenTask: openTeamTaskOnBoard,
+          emptyState: messageFilter === 'all' ? (
             <div className="py-10 text-center space-y-2 text-xs text-chat-muted">
               <p>还没有群消息。可直接在下方输入目标或问题，默认发给管家。</p>
             </div>
@@ -937,104 +936,96 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                 查看全部消息
               </button>
             </div>
-          )}
-        />
-      </ConversationErrorBoundary>
-
-      {conversationStatus && (
-        <div className="shrink-0 px-4 pb-1.5">
-          <ConversationStatusStrip
-            tone={conversationStatus.tone}
-            text={conversationStatus.text}
-            testId={conversationStatus.testId}
-            onDismiss={
-              conversationStatus.testId === 'team-runtime-unconfigured'
-                ? () => setEngineNoticeDismissed(true)
-                : conversationStatus.testId === 'team-chat-error-banner' && botError
-                  ? () => useBotStore.setState({ error: null })
-                  : conversationStatus.testId === 'team-chat-error-banner' && sendError && !hasUncertain
-                    ? () => useTeamStore.getState().clearSendFeedback()
-                    : undefined
-            }
-            actions={
-              conversationStatus.testId === 'team-runtime-unconfigured' ? (
-                <button
-                  type="button"
-                  onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
-                  className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
-                >
-                  继续配置
-                </button>
-              ) : conversationStatus.testId === 'team-budget-status' ? (
-                <button
-                  type="button"
-                  onClick={openTeamBudgetSettings}
-                  className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
-                >
-                  去设置
-                </button>
-              ) : conversationStatus.testId === 'team-chat-error-banner' ? (
-                <div className="flex shrink-0 items-center gap-2">
-                  {sendError && (
+          )
+        }}
+        status={
+          conversationStatus
+            ? {
+                tone: conversationStatus.tone,
+                text: conversationStatus.text,
+                testId: conversationStatus.testId,
+                onDismiss:
+                  conversationStatus.testId === 'team-runtime-unconfigured'
+                    ? () => setEngineNoticeDismissed(true)
+                    : conversationStatus.testId === 'team-chat-error-banner' && botError
+                      ? () => useBotStore.setState({ error: null })
+                      : conversationStatus.testId === 'team-chat-error-banner' && sendError && !hasUncertain
+                        ? () => useTeamStore.getState().clearSendFeedback()
+                        : undefined,
+                actions:
+                  conversationStatus.testId === 'team-runtime-unconfigured' ? (
                     <button
                       type="button"
-                      onClick={() => void handleSend(hasUncertain)}
-                      disabled={sending}
-                      data-testid="team-retry-send"
-                      className="cursor-pointer underline disabled:opacity-50"
+                      onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
+                      className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
                     >
-                      {hasUncertain
-                        ? uncertainAttempts.length > 1
-                          ? `核对结果（${uncertainAttempts.length}）`
-                          : '核对结果'
-                        : '重试'}
+                      继续配置
                     </button>
-                  )}
-                  {!sendError && (
+                  ) : conversationStatus.testId === 'team-budget-status' ? (
                     <button
                       type="button"
-                      onClick={() => void useTeamStore.getState().refresh()}
-                      className="cursor-pointer underline"
+                      onClick={openTeamBudgetSettings}
+                      className="shrink-0 cursor-pointer underline focus-visible:outline-2 focus-visible:outline-chat-focus-ring"
                     >
-                      重试同步
+                      去设置
                     </button>
-                  )}
-                </div>
-              ) : undefined
-            }
-          />
-        </div>
-      )}
-
-      <div className="shrink-0 px-4 pb-3.5 pt-1.5">
-        <div className="chat-content-track mx-auto w-full">
-          <ConversationComposer
-            draft={draft}
-            onDraftChange={(value) => {
-              useTeamStore.getState().setDraft(value)
-              if (composerAudience !== 'private' && /(^|\s)@$/.test(value)) {
-                setComposerExtrasOpen(true)
-                setMentionMenuOpen(true)
+                  ) : conversationStatus.testId === 'team-chat-error-banner' ? (
+                    <div className="flex shrink-0 items-center gap-2">
+                      {sendError && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSend(hasUncertain)}
+                          disabled={sending}
+                          data-testid="team-retry-send"
+                          className="cursor-pointer underline disabled:opacity-50"
+                        >
+                          {hasUncertain
+                            ? uncertainAttempts.length > 1
+                              ? `核对结果（${uncertainAttempts.length}）`
+                              : '核对结果'
+                            : '重试'}
+                        </button>
+                      )}
+                      {!sendError && (
+                        <button
+                          type="button"
+                          onClick={() => void useTeamStore.getState().refresh()}
+                          className="cursor-pointer underline"
+                        >
+                          重试同步
+                        </button>
+                      )}
+                    </div>
+                  ) : undefined
               }
-            }}
-            onSend={() => void handleSend()}
-            canSend={canSend && !overLimit}
-            sending={sending}
-            isRunning={false}
-            maxLength={TEAM_TEXT_MAX_CHARS}
-            sendTestId="team-send-button"
-            privateAudience={composerAudience === 'private'}
-            showAssetButton={false}
-            agentSwitcher={null}
-            hideOverLimitMessage
-            textareaRef={textareaRef}
-            contextSlot={composerContextSlot}
-            toolbarSlot={composerToolbarSlot}
-            footerSlot={composerFooterSlot}
-            placeholder={`发给${displayBotName}…（Enter 发送，Shift+Enter 换行）`}
-          />
-        </div>
-      </div>
+            : null
+        }
+        composer={{
+          draft,
+          onDraftChange: (value) => {
+            useTeamStore.getState().setDraft(value)
+            if (composerAudience !== 'private' && /(^|\s)@$/.test(value)) {
+              setComposerExtrasOpen(true)
+              setMentionMenuOpen(true)
+            }
+          },
+          onSend: () => void handleSend(),
+          canSend: canSend && !overLimit,
+          sending,
+          isRunning: false,
+          maxLength: TEAM_TEXT_MAX_CHARS,
+          sendTestId: 'team-send-button',
+          privateAudience: composerAudience === 'private',
+          showAssetButton: false,
+          agentSwitcher: null,
+          hideOverLimitMessage: true,
+          textareaRef,
+          contextSlot: composerContextSlot,
+          toolbarSlot: composerToolbarSlot,
+          footerSlot: composerFooterSlot,
+          placeholder: `发给${displayBotName}…（Enter 发送，Shift+Enter 换行）`
+        }}
+      />
       {projectId && (
         <LegacyPrivateChatArchive
           projectId={projectId}

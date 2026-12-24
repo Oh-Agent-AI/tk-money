@@ -12,10 +12,8 @@ import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectorySto
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { ChatSendAttemptRegistry } from '@renderer/store/chat-send-attempts'
 import type { SendState } from '@shared/chat/send-contract'
-import { ConversationComposer } from '@renderer/components/chat/ConversationComposer'
-import { Transcript } from '@renderer/components/chat/Transcript'
-import { ConversationErrorBoundary } from '@renderer/components/chat/ConversationErrorBoundary'
-import { ConversationStatusStrip, pickConversationStatus } from '@renderer/components/chat/ConversationStatusStrip'
+import { ConversationSurface } from '@renderer/components/chat/ConversationSurface'
+import { pickConversationStatus } from '@renderer/components/chat/ConversationStatusStrip'
 import { useConversationTranscript } from '@renderer/components/chat/useConversationTranscript'
 import {
   directConversationId,
@@ -628,6 +626,32 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
     (!direct || directState.status === 'ready') &&
     currentSendState !== 'uncertain'
 
+  const followError = sessionTranscript.error || (direct ? directState.error : currentError)
+  const followStatus = pickConversationStatus([
+    followError
+      ? {
+          priority: 1,
+          tone: 'error' as const,
+          testId: followUp ? 'member-follow-up-error' : 'agent-session-error',
+          text: followError
+        }
+      : null,
+    direct && directState.status === 'blocked'
+      ? {
+          priority: 2,
+          tone: 'warning' as const,
+          testId: 'direct-blocked-strip',
+          text: '当前跟进已暂停，恢复后可继续发言'
+        }
+      : null
+  ])
+  const openMemberSession = direct
+    ? (() => {
+        const conflict = sessions.find((item) => item.memberId === direct.memberId)
+        return conflict ? () => openSession(conflict) : undefined
+      })()
+    : undefined
+
   return (
     <div ref={rootRef} className="h-full min-h-0 flex bg-background text-foreground" data-testid={followUp ? 'member-follow-up' : 'agent-session-panel'}>
       {!followUp && (
@@ -657,7 +681,8 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       )}
 
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
-        {followUp && (
+        <ConversationSurface
+          header={followUp ? (
           <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border bg-panel/70 px-4 py-1.5" data-testid="member-follow-up-header">
             <button
               type="button"
@@ -724,48 +749,47 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
               )}
             </div>
           </div>
-        )}
-        {direct && liveDirect && (
-          <DirectSessionBanner
-            quiet={followUp}
-            direct={liveDirect}
-            state={directState}
-            onNewSession={() => void directController.open(direct, { fresh: true })}
-            onReconcile={() => void handleSend(true)}
-            onOpenMemberSession={(() => {
-              const conflict = sessions.find((item) => item.memberId === direct.memberId)
-              return conflict ? () => openSession(conflict) : undefined
-            })()}
-          />
-        )}
-
-        {session && !direct && (
-          <SessionDetailHeader
-            session={session}
-            summary={selected}
-            sending={sending}
-            cancelling={cancellingId === session.id}
-            onRename={handleRename}
-            onCancelTurn={() => void handleCancelTurn()}
-            onClose={() => void handleClose()}
-          />
-        )}
-
-        <ConversationErrorBoundary>
-          <Transcript
-            projectId={selectedProjectId}
-            messages={sessionTranscript.page.items}
-            linkedBotMessages={sessionTranscript.page.linkedBotMessages}
-            linkedHandoffs={sessionTranscript.page.linkedHandoffs}
-            pendingToken={sessionTranscript.page.pendingPlanPreviewToken ?? null}
-            loading={sessionTranscript.loading || (!direct && Boolean(session && !activeConversation))}
-            loadingMore={sessionTranscript.loadingMore}
-            hasMore={sessionTranscript.page.hasMore}
-            onLoadMore={() => void sessionTranscript.loadMore()}
-            memberMetaById={memberMetaById}
-            onAnswerPermission={(sid, rid, optionId) => handleAnswerPermission(sid, rid, optionId)}
-            liveTurnSlot={hasLiveSlotContent ? liveTurnSlot : null}
-            emptyState={
+        ) : undefined
+          }
+          banner={
+            <>
+              {direct && liveDirect && (
+                <DirectSessionBanner
+                  quiet={followUp}
+                  direct={liveDirect}
+                  state={directState}
+                  onNewSession={() => void directController.open(direct, { fresh: true })}
+                  onReconcile={() => void handleSend(true)}
+                  onOpenMemberSession={openMemberSession}
+                />
+              )}
+              {session && !direct && (
+                <SessionDetailHeader
+                  session={session}
+                  summary={selected}
+                  sending={sending}
+                  cancelling={cancellingId === session.id}
+                  onRename={handleRename}
+                  onCancelTurn={() => void handleCancelTurn()}
+                  onClose={() => void handleClose()}
+                />
+              )}
+            </>
+          }
+          transcript={{
+            projectId: selectedProjectId,
+            messages: sessionTranscript.page.items,
+            linkedBotMessages: sessionTranscript.page.linkedBotMessages,
+            linkedHandoffs: sessionTranscript.page.linkedHandoffs,
+            pendingToken: sessionTranscript.page.pendingPlanPreviewToken ?? null,
+            loading: sessionTranscript.loading || (!direct && Boolean(session && !activeConversation)),
+            loadingMore: sessionTranscript.loadingMore,
+            hasMore: sessionTranscript.page.hasMore,
+            onLoadMore: () => void sessionTranscript.loadMore(),
+            memberMetaById,
+            onAnswerPermission: (sid, rid, optionId) => handleAnswerPermission(sid, rid, optionId),
+            liveTurnSlot: hasLiveSlotContent ? liveTurnSlot : null,
+            emptyState:
               direct && !session ? (
                 <p className="text-xs text-fg-muted" data-testid="direct-history-empty">
                   当前暂无可展示的私聊历史；会话恢复后可在上方查看续接状态。
@@ -787,114 +811,74 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
               ) : (
                 <p className="text-xs text-fg-muted">这个会话还没有消息，在下面发第一条就会续接它。</p>
               )
-            }
-          />
-        </ConversationErrorBoundary>
-
-        {(() => {
-          const followError = sessionTranscript.error || (direct ? directState.error : currentError)
-          const followStatus = pickConversationStatus([
-            followError
+          }}
+          status={
+            followStatus
               ? {
-                  priority: 1,
-                  tone: 'error' as const,
-                  testId: followUp ? 'member-follow-up-error' : 'agent-session-error',
-                  text: followError
-                }
-              : null,
-            direct && directState.status === 'blocked'
-              ? {
-                  priority: 2,
-                  tone: 'warning' as const,
-                  testId: 'direct-blocked-strip',
-                  text: '当前跟进已暂停，恢复后可继续发言'
+                  tone: followStatus.tone,
+                  text: followStatus.text,
+                  testId: followStatus.testId,
+                  actions: (
+                    <div className="flex shrink-0 items-center gap-2">
+                      {direct && directState.sendState === 'uncertain' && (
+                        <button type="button" onClick={() => void handleSend(true)} className="cursor-pointer underline">
+                          核对结果
+                        </button>
+                      )}
+                      {openMemberSession && followError?.startsWith('无法打开') && (
+                        <button
+                          type="button"
+                          data-testid="direct-open-member-session"
+                          onClick={openMemberSession}
+                          className="cursor-pointer underline"
+                        >
+                          查看该成员会话
+                        </button>
+                      )}
+                    </div>
+                  )
                 }
               : null
-          ])
-          const openMemberSession = direct
-            ? (() => {
-                const conflict = sessions.find((item) => item.memberId === direct.memberId)
-                return conflict ? () => openSession(conflict) : undefined
-              })()
-            : undefined
-          return followStatus ? (
-            <div className="shrink-0 px-4 pb-1.5">
-              <ConversationStatusStrip
-                tone={followStatus.tone}
-                text={followStatus.text}
-                testId={followStatus.testId}
-                actions={
-                  <div className="flex shrink-0 items-center gap-2">
-                    {direct && directState.sendState === 'uncertain' && (
-                      <button type="button" onClick={() => void handleSend(true)} className="cursor-pointer underline">
-                        核对结果
-                      </button>
-                    )}
-                    {openMemberSession && followError?.startsWith('无法打开') && (
-                      <button
-                        type="button"
-                        data-testid="direct-open-member-session"
-                        onClick={openMemberSession}
-                        className="cursor-pointer underline"
-                      >
-                        查看该成员会话
-                      </button>
-                    )}
-                  </div>
+          }
+          composer={{
+            draft: direct ? directState.draft : draft,
+            onDraftChange: direct
+              ? (value) => directController.setDraft(value)
+              : (value) => {
+                  setDraft(value)
+                  if (sendState === 'uncertain' || sendState === 'completed') {
+                    setSendState('draft')
+                    setError(null)
+                  }
+                },
+            onSend: () => void handleSend(),
+            canSend,
+            disabled: Boolean(direct && directState.status === 'blocked'),
+            sending: sending || starting,
+            isRunning: false,
+            showAssetButton: false,
+            hideOverLimitMessage: false,
+            contextSlot: quoteContextSlot,
+            agentSwitcher: followUp ? null : (
+              <SessionRuntimePicker
+                locked={Boolean(session || direct)}
+                runtimeId={
+                  session
+                    ? session.runtimeId
+                    : (AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === direct?.runtimeId)?.id ?? runtimeId)
                 }
+                model={session ? (session.modelOverride ?? '') : (direct ? '' : model)}
+                onRuntimeChange={handleRuntimeChange}
+                onModelChange={setModel}
               />
-            </div>
-          ) : null
-        })()}
-
-        <div className="shrink-0 px-4 pb-3.5 pt-1.5">
-          <div className="chat-content-track mx-auto w-full">
-          <ConversationComposer
-            draft={direct ? directState.draft : draft}
-            onDraftChange={
-              direct
-                ? (value) => directController.setDraft(value)
-                : (value) => {
-                    setDraft(value)
-                    if (sendState === 'uncertain' || sendState === 'completed') {
-                      setSendState('draft')
-                      setError(null)
-                    }
-                  }
-            }
-            onSend={() => void handleSend()}
-            canSend={canSend}
-            disabled={Boolean(direct && directState.status === 'blocked')}
-            sending={sending || starting}
-            isRunning={false}
-            showAssetButton={false}
-            hideOverLimitMessage={false}
-            contextSlot={quoteContextSlot}
-            agentSwitcher={
-              followUp ? null : (
-                <SessionRuntimePicker
-                  locked={Boolean(session || direct)}
-                  runtimeId={
-                    session
-                      ? session.runtimeId
-                      : (AGENT_SESSION_RUNTIME_OPTIONS.find((option) => option.id === direct?.runtimeId)?.id ?? runtimeId)
-                  }
-                  model={session ? (session.modelOverride ?? '') : (direct ? '' : model)}
-                  onRuntimeChange={handleRuntimeChange}
-                  onModelChange={setModel}
-                />
-              )
-            }
-            placeholder={
-              direct
-                ? directState.status === 'blocked'
-                  ? '当前跟进已暂停，恢复后可继续发言'
-                  : `发给 ${(liveDirect ?? direct).displayName}…（Enter 发送，Shift+Enter 换行）`
-                : '给 Agent 发消息（Enter 发送，Shift+Enter 换行）'
-            }
-          />
-          </div>
-        </div>
+            ),
+            placeholder: direct
+              ? directState.status === 'blocked'
+                ? '当前跟进已暂停，恢复后可继续发言'
+                : `发给 ${(liveDirect ?? direct).displayName}…（Enter 发送，Shift+Enter 换行）`
+              : '给 Agent 发消息（Enter 发送，Shift+Enter 换行）'
+          }}
+        />
       </section>
     </div>
   )
