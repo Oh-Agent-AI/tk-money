@@ -3,7 +3,6 @@ import {
   MessageSquare,
   ChevronDown,
   ChevronRight,
-  FlaskConical,
   Folder,
   FolderArchive,
   FolderOpen,
@@ -427,7 +426,7 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     </div>
                   )}
 
-                  {/* 项目入口：项目聊天、项目看板、Agent 会话 */}
+                  {/* 项目入口：项目聊天、项目看板 */}
                   <div className="pl-3 space-y-0.5">
                     <button
                       type="button"
@@ -487,23 +486,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       </span>
                     </button>
 
-                    {/* Agent Session（与顶栏视图菜单是同一个入口） */}
-                    <button
-                      type="button"
-                      onClick={() => setMainView('agent-session')}
-                      title="打开常驻 Agent 会话"
-                      data-testid="nav-agent-session"
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'agent-session'
-                          ? 'bg-selected text-foreground font-medium'
-                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{getViewLabel('agent-session')}</span>
-                      </span>
-                    </button>
                   </div>
 
                   {/* 账号与 SKU 不在这里列：它们是右栏的内容（账号隔离浏览器、本项目选品与资产），

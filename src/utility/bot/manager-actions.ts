@@ -352,6 +352,20 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
     .strict(),
   z
     .object({
+      kind: z.literal('assign_member_work'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          title: z.string().min(1).max(200),
+          instruction: z.string().min(1).max(4000),
+          kind: z.enum(['task', 'inquiry']),
+          taskId: z.string().min(1).nullable().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('record_metrics'),
       payload: z
         .object({

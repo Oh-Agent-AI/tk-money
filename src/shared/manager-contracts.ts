@@ -118,6 +118,7 @@ export type ManagerAction =
   | { kind: 'team_member_deactivate'; payload: TeamMemberDeactivatePayload }
   | { kind: 'propose_work_order'; payload: ProposeWorkOrderPayload }
   | { kind: 'record_metrics'; payload: RecordMetricsPayload }
+  | { kind: 'assign_member_work'; payload: AssignMemberWorkPayload }
 
 export interface ProposeWorkOrderPayload {
   content?: Record<string, unknown>
@@ -132,6 +133,14 @@ export interface ProposeWorkOrderPayload {
   timezone?: string | null
   pendingAuthorizations?: string[]
   notes?: string | null
+}
+
+export interface AssignMemberWorkPayload {
+  memberId: string
+  title: string
+  instruction: string
+  kind: 'task' | 'inquiry'
+  taskId?: string | null
 }
 
 export interface RecordMetricsPayload {
@@ -400,7 +409,8 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   team_member_invite: 'pre_authorized',
   team_member_deactivate: 'pre_authorized',
   propose_work_order: 'auto',
-  record_metrics: 'auto'
+  record_metrics: 'auto',
+  assign_member_work: 'pre_authorized'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================
@@ -559,6 +569,7 @@ export type ManagerEventType =
   | 'metric_updated'
   | 'work_order_recheck'
   | 'scheduled_check'
+  | 'member_turn_finished'
 
 export interface ManagerEvent {
   eventId: string

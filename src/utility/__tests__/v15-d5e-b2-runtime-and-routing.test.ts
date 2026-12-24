@@ -248,7 +248,7 @@ describe('Batch2 · U11 / U12 群路由矩阵与分项回执', () => {
     expect(agentId).toBeTruthy()
   })
 
-  it('显式 @管家（requestReply=true）只走一次管家；只 @Agent 只建 Agent 定向投递', async () => {
+  it('显式 @管家或 @Agent 的用户发言都交给管家，不再因 @ 绕过 Manager 投递', async () => {
     const { store, projectId } = makeStore('d5e-b2-mention-')
     const team = ensureDefaultTeam(store, projectId)
     const a = addAgent(store, projectId, '定向甲')
@@ -264,11 +264,9 @@ describe('Batch2 · U11 / U12 群路由矩阵与分项回执', () => {
     const atAgents = await routeTeamSend(store, port, groupSend(projectId, 'agents-only', '两位请回复', {
       mentionIds: [a, b], requestReply: true
     }))
-    expect(atAgents.status).toBe('queued')
-    expect(atAgents.deliveryIds).toHaveLength(2)
-    expect(calls).toHaveLength(1)
-    expect(listTeamDeliveries(store, { projectId, messageId: atAgents.messageId }).map((d) => d.recipientMemberId).sort())
-      .toEqual([a, b].sort())
+    expect(atAgents.deliveryIds).toEqual([])
+    expect(calls).toHaveLength(2)
+    expect(listTeamDeliveries(store, { projectId, messageId: atAgents.messageId })).toEqual([])
   })
 
   it('U12：同时 @管家 + 2 名 Agent 时管家走一次 Bot 路径，各 Agent 独立 delivery、分项回执且不互相覆盖', async () => {
@@ -284,60 +282,13 @@ describe('Batch2 · U11 / U12 群路由矩阵与分项回执', () => {
     })
     const receipt = await routeTeamSend(store, port, input)
     expect(calls).toHaveLength(1)
-    expect(receipt.status).toBe('queued')
-    expect(receipt.deliveryIds).toHaveLength(2)
-    expect(receipt.deliveryIds.length).toBe(listTeamDeliveries(store, { projectId, messageId: receipt.messageId }).length)
+    expect(receipt.deliveryIds).toEqual([])
+    expect(listTeamDeliveries(store, { projectId, messageId: receipt.messageId })).toHaveLength(0)
 
-    const rows = listTeamDeliveries(store, { projectId, messageId: receipt.messageId })
-    expect(rows.every((d) => d.recipientMemberId !== team.manager.id)).toBe(true)
-    expect(rows.map((d) => d.recipientMemberId).sort()).toEqual([a1, a2].sort())
-    expect(rows.every((d) => d.reasonCode !== 'RECIPIENT_NOT_AGENT')).toBe(true)
-
-    // 初始分项回执覆盖管家与两名 Agent
-    expect(receipt.memberReceipts).toHaveLength(3)
-    const managerItem = receipt.memberReceipts!.find((r) => r.memberId === team.manager.id)!
-    expect(managerItem).toMatchObject({ route: 'manager_bot', status: 'completed', kind: 'manager' })
-    const agentItems = receipt.memberReceipts!.filter((r) => r.route === 'team_delivery')
-    expect(agentItems.map((r) => r.memberId).sort()).toEqual([a1, a2].sort())
-    expect(agentItems.every((r) => r.deliveryId !== null)).toBe(true)
-
-    // 幂等重放：不重复调用管家、不重复建投递，返回同一回执
     const replay = await routeTeamSend(store, port, input)
-    expect(replay).toEqual(receipt)
+    expect(replay.messageId).toBe(receipt.messageId)
     expect(calls).toHaveLength(1)
-    expect(listTeamDeliveries(store, { projectId, messageId: receipt.messageId })).toHaveLength(2)
-
-    // 引擎派发后：一名成功完成，一名 Runtime 不可用而阻塞/延后；分项回执如实展示各自状态
-    let activeDispatches = 0
-    const driver = {
-      dispatch: async (input: TeamDeliveryDispatchInput) => {
-        activeDispatches += 1
-        return { turnRef: `turn-${input.deliveryId}`, replyText: `回复 ${input.memberId}` }
-      }
-    }
-    const memberAwareEngine = new TeamDeliveryEngine(store, {
-      driver,
-      runtimeCheck: ({ memberId }) => {
-        if (memberId === a2) {
-          return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: `${a2} Runtime 未就绪`, retryable: true }
-        }
-        return { ok: true }
-      },
-      budgetCheck: () => ({ ok: true })
-    })
-    const summary = await memberAwareEngine.pump(projectId)
-    expect(summary.processedIds).toHaveLength(1)
-    expect(summary.deferredIds.length + summary.blockedIds.length).toBe(1)
-    expect(activeDispatches).toBe(1)
-
-    const items = listMemberRouteReceipts(store, projectId, receipt.messageId)
-    expect(items).toHaveLength(3)
-    expect(items.find((i) => i.memberId === a1)).toMatchObject({ status: 'completed' })
-    const blockedItem = items.find((i) => i.memberId === a2)!
-    expect(['deferred', 'blocked']).toContain(blockedItem.status)
-    expect(blockedItem.reasonCode).toBe('RUNTIME_UNAVAILABLE')
-    expect(items.find((i) => i.memberId === team.manager.id)?.status).toBe('completed')
-    expect(rows.every((d) => d.reasonCode !== 'RECIPIENT_NOT_AGENT')).toBe(true)
+    expect(listTeamDeliveries(store, { projectId, messageId: receipt.messageId })).toHaveLength(0)
   })
 
   it('U12 变体：3 名 Agent 其中 1 名未配 Runtime，分项状态互不累加覆盖；群内混合时不报 RECIPIENT_NOT_AGENT', async () => {
@@ -401,7 +352,7 @@ describe('Batch2 · U11 / U12 群路由矩阵与分项回执', () => {
     expect(rManager.deliveryIds).toEqual([])
     expect(rAgent.deliveryIds).toEqual([])
     expect(rMixed.deliveryIds).toEqual([])
-    expect(calls).toHaveLength(0)
+    expect(calls).toHaveLength(3)
     expect(listTeamDeliveries(store, { projectId })).toHaveLength(0)
   })
 

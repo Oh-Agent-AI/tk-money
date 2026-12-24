@@ -140,7 +140,7 @@ describe('direct 私聊入口与 memberChat 路由契约', () => {
     shell.openMemberChat(target('mA'))
     const first = useUiShellStore.getState().memberChat
     expect(first?.memberId).toBe('mA')
-    expect(useUiShellStore.getState().mainView).toBe('agent-session')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
     // 多次读取（模拟组件挂载读取）不清空
     expect(useUiShellStore.getState().memberChat).toBe(first)
 
@@ -155,7 +155,7 @@ describe('direct 私聊入口与 memberChat 路由契约', () => {
 
     useUiShellStore.getState().clearMemberChat()
     expect(useUiShellStore.getState().memberChat).toBeNull()
-    expect(useUiShellStore.getState().mainView).toBe('agent-session')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
 
     useUiShellStore.getState().openMemberChat(target('mA'))
     useUiShellStore.getState().setMainView('chat')
@@ -165,6 +165,12 @@ describe('direct 私聊入口与 memberChat 路由契约', () => {
     useUiShellStore.getState().openMemberChat(target('mA'))
     useUiShellStore.getState().resetForTests()
     expect(useUiShellStore.getState().memberChat).toBeNull()
+
+    useUiShellStore.getState().openMemberChat(target('mA'))
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    useUiShellStore.getState().closeMemberFollowUp()
+    expect(useUiShellStore.getState().memberChat).toBeNull()
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
   })
 
   it('groupMemberChatAction：Agent 进入 direct 目标，Manager 回到项目聊天，user 不发起', () => {

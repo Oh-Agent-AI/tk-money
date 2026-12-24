@@ -38,6 +38,7 @@ import {
   type ManagerEventRecord
 } from '../db/manager-events'
 import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
+import { markMemberWorkTurnsConfirmed } from '../db/member-work-turns'
 import { getManagerSettings } from '../db/manager-policy'
 import {
   EMPTY_RUN_CHECKPOINT_USAGE,
@@ -339,6 +340,9 @@ export function renderManagerEventBatch(
   }
   if (events.some((event) => event.attemptCount > 1)) {
     lines.push('【重试】这批事件此前处理失败过，原因见各事件的 lastError；请先判断上一次是否已经部分生效，再决定还需要做什么。')
+  }
+  if (events.some((event) => event.type === 'member_turn_finished')) {
+    lines.push('成员回合已结束。请向用户确认该次结果，或要求返工；必须人工验收、发布或花费时只汇报，不能代签。同一任务若同时出现 task_review_ready，只确认一次。')
   }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
@@ -790,6 +794,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
             }
           }
           const commit = completeManagerEvents(store, projectId, claims, completedAt)
+          markMemberWorkTurnsConfirmed(store, projectId, commit.applied)
           if (commit.stale.length > 0) auditStaleReceipts(store, projectId, turnId, commit.stale)
           return {
             status: 'processed',

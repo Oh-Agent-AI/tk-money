@@ -234,7 +234,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       return (
         <SystemNoticeLine
           text={block.summary}
-          label={block.eventKind === 'change' ? '正式变更' : '质检'}
+          label={block.eventKind === 'change' ? '正式变更' : '任务动态'}
         />
       )
 
@@ -242,6 +242,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       return (
         <SystemNoticeLine
           text={block.text}
+          label={block.text.startsWith('欢迎来到') ? undefined : '任务动态'}
           tone={block.text.startsWith('会话错误') ? 'error' : 'neutral'}
         />
       )

@@ -24,21 +24,20 @@ import { ProjectSwitchGuardModal } from './components/settings/ProjectSwitchGuar
 import { RuntimeOnboardingWizard } from './components/settings/RuntimeOnboardingWizard'
 import { useRuntimeSetupStore } from './store/useRuntimeSetupStore'
 
-/** 中栏主画布：项目外看全局，项目内看项目聊天、看板（含目标与考核）和 Agent 会话 */
+/** 中栏主画布：项目外看全局，项目内看项目聊天和看板。成员跟进留在项目聊天工作面。 */
 export function MainCanvas({ view }: { view: MainWorkspaceView }) {
+  const memberChat = useUiShellStore((s) => s.memberChat)
   switch (view) {
     case 'global-board':
       return <GlobalPortfolioBoard />
     case 'asset-library':
       return <GlobalAssetLibrary />
     case 'chat':
-      return <ProjectTeamChatPanel />
     case 'project-team':
-      return <ProjectTeamChatPanel />
+    case 'agent-session':
+      return memberChat ? <AgentSessionPanel followUp /> : <ProjectTeamChatPanel />
     case 'project-board':
       return <ProjectBoardView />
-    case 'agent-session':
-      return <AgentSessionPanel />
   }
 }
 

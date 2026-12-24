@@ -384,7 +384,7 @@ describe('V1.5 A1 Agent 读取失败关闭', () => {
     expect(delivery?.context_key).toBe('default')
   })
 
-  it('Agent 投递提示词还原团队指针正文，不含 control 卡', async () => {
+  it('Agent 投递提示词只含本条定向消息，不含群聊指针正文和 control 卡', async () => {
     const { store, projectId } = openStore()
     ensureDefaultTeam(store, projectId)
     const invited = inviteTeamMember(
@@ -431,7 +431,9 @@ describe('V1.5 A1 Agent 读取失败关闭', () => {
       }
     })
     await engine.pump(projectId)
-    expect(prompts.join('\n')).toContain('TEAM_POINTER_FOR_AGENT')
+    expect(prompts.join('\n')).toContain('请看管家刚才说了什么')
+    expect(prompts.join('\n')).not.toContain('<team-context')
+    expect(prompts.join('\n')).not.toContain('TEAM_POINTER_FOR_AGENT')
     expect(prompts.join('\n')).not.toContain('CONTROL_POINTER_FOR_AGENT')
   })
 })

@@ -1,6 +1,7 @@
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
+import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver } from './db/member-work-turns'
 import {
   listActualCosts,
   listProductionReservations,
@@ -416,8 +417,10 @@ export function createUtilityRuntime(options?: {
   agentSessions.setBotToolHandlers(bot.toolHandlers)
 
   // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send，装配 Runtime/预算/Scope 门禁）
+  const teamDeliveryDriver = createSessionTeamDeliveryDriver(agentSessions)
+  setMemberWorkDriver(teamDeliveryDriver)
   const teamDeliveryEngine = new TeamDeliveryEngine(store, {
-    driver: createSessionTeamDeliveryDriver(agentSessions),
+    driver: teamDeliveryDriver,
     runtimeCheck: ({ projectId, runtimeId }) => {
       if (!runtimeId) {
         return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: '成员尚未配置可用 Runtime', retryable: true }
@@ -628,7 +631,13 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET: {
         const { enabled } = asRecord(params)
         if (typeof enabled !== 'boolean') throw new Error('Manager 启用状态必须是布尔值')
-        return updateManagerSettings(store, resolveProjectIdParam(params), { enabled }).enabled
+        const projectId = resolveProjectIdParam(params)
+        const nextEnabled = updateManagerSettings(store, projectId, { enabled }).enabled
+        if (nextEnabled) {
+          replayUnconfirmedMemberWorkTurns(store, projectId)
+          void bot.processManagerEvents(projectId).catch(() => undefined)
+        }
+        return nextEnabled
       }
 
       case IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED: {
@@ -1156,8 +1165,8 @@ export function createUtilityRuntime(options?: {
             // 记忆同步投影失败不回滚群发送
           }
         }
-        if (receipt.status === 'queued' && receipt.deliveryIds.length > 0) {
-          if (projectId) triggerAutoTeamPump(projectId)
+        if (projectId && receipt.status !== 'blocked') {
+          triggerAutoTeamPump(projectId)
         }
         return receipt
       }

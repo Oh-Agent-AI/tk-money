@@ -161,7 +161,7 @@ export function StatusBar() {
           <div className="flex items-center gap-2 min-w-0">
             <span className="truncate">
               {selectedProject.name} ({selectedProject.market}) ·{' '}
-              {selectedProject.category} · {selectedProject.productionBudgetConfirmed ? `生产日预算 $${selectedProject.budgetDailyUsd}` : '生产预算未授权'} ·
+              {selectedProject.category} · {selectedProject.productionBudgetConfirmed ? `生产日预算 $${selectedProject.budgetDailyUsd}` : '生产预算见项目聊天'} ·
               账号 {accounts.length} · SKU {skus.length}
             </span>
             {currentBotState && (
@@ -177,9 +177,7 @@ export function StatusBar() {
                     }`}
                   />
                   <span>
-                    {!hasManagerEngine && currentBotState === 'idle'
-                      ? '管家待配置'
-                      : BOT_STATE_LABEL[currentBotState]}
+                    {BOT_STATE_LABEL[currentBotState]}
                   </span>
                 </span>
               </>

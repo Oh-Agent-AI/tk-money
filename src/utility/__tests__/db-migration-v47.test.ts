@@ -37,13 +37,13 @@ function v46Database() {
 
 describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
   it('V46 旧库升级前备份、创建共享成员消息与交接表、旧数据保留、重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(55)
+    expect(SCHEMA_VERSION).toBe(56)
     const { dbPath, backupPath } = v46Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(55)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(56)
       const tables = (upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((row) => row.name)
       expect(tables).toEqual(expect.arrayContaining([
         'team_members', 'team_project_settings', 'team_messages', 'team_changes', 'task_handoffs'
@@ -63,7 +63,7 @@ describe('数据库迁移 v47 team_discussion_and_handoff_v47', () => {
     }
     const reopened = new AdeStore(dbPath)
     try {
-      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 55 })
+      expect(reopened.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 56 })
     } finally {
       reopened.close()
     }

@@ -1,4 +1,5 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
+import { assignedTaskPromptSuffix } from '../db/member-work-turns'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, type Stats } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -639,18 +640,22 @@ export async function executeGenericAgentTask(ctx: {
   const reviewCandidateRef = task.reviewTarget
     ? listTaskReviewInstances(store, { reviewTaskId: task.id, activeOnly: true })[0]?.candidateRef
     : undefined
-  const prompt = buildGenericAgentPrompt({
-    task,
-    outputs,
-    workspace,
-    acceptanceCriteria,
-    project,
-    referencesText: references.text,
-    ...(ctx.childContextText ? { childContextText: ctx.childContextText } : {}),
-    inputArtifacts: artifactInputs.artifacts,
-    omittedInputIds: omittedInputs.map(({ id }) => id),
-    ...(reviewCandidateRef ? { reviewCandidateRef } : {})
-  })
+  const assigned = assignedTaskPromptSuffix(store, task.id)
+  const prompt = [
+    buildGenericAgentPrompt({
+      task,
+      outputs,
+      workspace,
+      acceptanceCriteria,
+      project,
+      referencesText: references.text,
+      ...(ctx.childContextText ? { childContextText: ctx.childContextText } : {}),
+      inputArtifacts: artifactInputs.artifacts,
+      omittedInputIds: omittedInputs.map(({ id }) => id),
+      ...(reviewCandidateRef ? { reviewCandidateRef } : {})
+    }),
+    assigned
+  ].filter(Boolean).join('\n')
 
   const member = resolveTaskAgentMember(store, task, ctx.collaborationGuard?.browserWorker?.workerId)
   const readIdentity = () => member ? memberInstructions(store, task.projectId, member.id) : ''

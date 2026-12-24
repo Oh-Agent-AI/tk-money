@@ -135,7 +135,7 @@ describe('复审阻断1：task-executor 第2级显式 Runtime', () => {
 })
 
 describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项回执', () => {
-  it('混合路由管家 pre-dispatch 抛错不 complete 账本；同 ID 重试成功且 Agent delivery 不重复', async () => {
+  it('用户 @成员 时管家 pre-dispatch 抛错不 complete 账本；同 ID 重试成功且不创建成员投递', async () => {
     const { store, projectId, managerId } = makeStore('fx-mix-retry-')
     const agentId = addAgent(store, projectId, '混合Agent')
     const placeholderRow = () => store.db.prepare('SELECT id FROM team_messages WHERE project_id = ? AND client_request_id = ?')
@@ -160,19 +160,19 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
     expect(ledgerAfterFail.dispatched_at).toBeNull()
 
     const messageId = placeholderRow().id
-    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(1)
+    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(0)
     const failedReceipts = listMemberRouteReceipts(store, projectId, messageId)
     expect(failedReceipts.find((r) => r.route === 'manager_bot')).toMatchObject({ status: 'blocked', memberId: managerId })
-    expect(failedReceipts.find((r) => r.route === 'team_delivery')).toMatchObject({ memberId: agentId })
+    expect(failedReceipts.find((r) => r.route === 'team_delivery')).toBeUndefined()
 
     const retry = await routeTeamSend(store, port, input)
     expect(calls).toBe(2)
     expect(retry.messageId).toBe(messageId)
-    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(1)
+    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(0)
     expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE client_request_id = ?').get('mix-pre-fail')).toMatchObject({ n: 1 })
     const afterRetry = listMemberRouteReceipts(store, projectId, messageId)
-    expect(afterRetry).toHaveLength(2)
     expect(afterRetry.find((r) => r.route === 'manager_bot')?.status).toBe('completed')
+    expect(afterRetry.find((r) => r.route === 'team_delivery')).toBeUndefined()
 
     const replay = await routeTeamSend(store, port, input)
     expect(replay).toEqual(retry)
@@ -203,13 +203,14 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
     expect(sendTeamMessage(store, {
       send: groupSend(projectId, 'ask-off-direct', '直连 ask 关闭回复', { mentionIds: [agentId], mode: 'ask', requestReply: false })
     }).status).toBe('stored')
-    expect(botCalls).toBe(0)
+    expect(botCalls).toBe(3)
     expect(listTeamDeliveries(store, { projectId })).toHaveLength(0)
 
     const askDefault = await routeTeamSend(store, port, groupSend(projectId, 'ask-default-on', 'ask 默认回复', {
       mentionIds: [agentId], mode: 'ask'
     }))
-    expect(askDefault.deliveryIds).toHaveLength(1)
+    expect(askDefault.deliveryIds).toEqual([])
+    expect(botCalls).toBe(4)
   })
 
   it('normalizedPayloadHash 区分 requestReply true/false/undefined 三态，同 ID 异语义抛 REQUEST_CONFLICT', async () => {
@@ -290,9 +291,9 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
       store.db.prepare('UPDATE chat_send_requests SET state = ? WHERE project_id = ? AND client_request_id = ?')
         .run(ledgerState, projectId, 'rc-mixed')
       const items = listMemberRouteReceipts(store, projectId, mixed.messageId)
-      expect(items).toHaveLength(2)
+      expect(items).toHaveLength(1)
       expect(items.find((r) => r.route === 'manager_bot')?.status).toBe(expected)
-      expect(items.find((r) => r.route === 'team_delivery')).toMatchObject({ memberId: agentId })
+      expect(items.find((r) => r.route === 'team_delivery')).toBeUndefined()
     }
   })
 })
