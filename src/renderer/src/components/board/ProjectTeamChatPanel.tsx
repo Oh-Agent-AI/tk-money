@@ -1006,7 +1006,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         </div>
       )}
 
-      <div className="shrink-0 border-t border-border bg-panel/50 px-4 pb-3 pt-1.5">
+      <div className="shrink-0 px-4 pb-3.5 pt-1.5">
         <div className="chat-content-track mx-auto w-full">
           <ConversationComposer
             draft={draft}
