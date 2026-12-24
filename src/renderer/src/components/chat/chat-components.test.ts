@@ -100,6 +100,33 @@ describe('ConversationComposer slots、键盘透传与字数提示', () => {
       send: true
     })
   })
+  it('allowSendWhileSending 时在途仍可发送；默认行为保持在途禁用不变', () => {
+    expect(resolveComposerEnterAction({ key: 'Enter', shiftKey: false }, true, true, true)).toEqual({
+      preventDefault: true,
+      send: true
+    })
+    const props = {
+      draft: '排队这条',
+      onDraftChange: () => undefined,
+      onSend: () => undefined,
+      canSend: true,
+      sending: true,
+      isRunning: false,
+      showAssetButton: false,
+      sendTestId: 'queue-send'
+    }
+    const queueHtml = renderToStaticMarkup(
+      createElement(ConversationComposer, { ...props, allowSendWhileSending: true })
+    )
+    const queueButton = queueHtml.match(/<button[^>]*data-testid="queue-send"[^>]*>/)?.[0] ?? ''
+    expect(queueButton).not.toBe('')
+    expect(queueButton).not.toMatch(/\sdisabled(?:=|\s|>)/)
+
+    const legacyHtml = renderToStaticMarkup(createElement(ConversationComposer, props))
+    const legacyButton = legacyHtml.match(/<button[^>]*data-testid="queue-send"[^>]*>/)?.[0] ?? ''
+    expect(legacyButton).not.toBe('')
+    expect(legacyButton).toMatch(/\sdisabled(?:=|\s|>)/)
+  })
 })
 
 describe('RuntimePermissionCard 与卡片组件', () => {

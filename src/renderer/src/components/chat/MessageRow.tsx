@@ -133,23 +133,6 @@ export function MessageRow(props: MessageRowProps) {
             />
           )}
 
-          {message.replyToId && (
-            <div className="mb-1 text-[11px] text-fg-muted">
-              {props.replyPreview ? (
-                <span
-                  className="inline-flex max-w-full items-center gap-1 rounded-md bg-surface px-1.5 py-0.5"
-                  data-testid={`reply-preview-${message.id}`}
-                  title={`${props.replyPreview.label}：${props.replyPreview.text}`}
-                >
-                  <CornerDownLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  回复 {props.replyPreview.label}
-                </span>
-              ) : (
-                <span data-testid="reply-unavailable">回复一条消息（原文不在当前可见范围）</span>
-              )}
-            </div>
-          )}
-
           <div className={isUser ? 'flex flex-col items-end space-y-1' : 'space-y-1.5'}>
             {message.blocks.map((block, index) => (
               <MessageBlockRenderer

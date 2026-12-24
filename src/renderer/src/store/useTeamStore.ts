@@ -7,16 +7,20 @@ import {
   type MessageAudience
 } from '@shared/orchestrator-audience'
 import { beginTeamManagerTurn, endTeamManagerTurn } from './useBotStore'
+import type { InputQueueView } from '@shared/chat/input-queue'
 import {
   TEAM_MAX_MENTIONS,
   TEAM_PAGE_SIZE,
   type TeamMemberView,
   type TeamMessageView,
+  type TeamQueuedInputReceipt,
   type TeamReceipt,
-  type TeamSend
+  type TeamSend,
+  type TeamSendResponse
 } from '@shared/team-contracts'
 
 export const TEAM_SYNC_POLL_MS = 3_000
+export const TEAM_INPUT_QUEUE_POLL_MS = 2_000
 export const TEAM_CHANGE_PAGE_LIMIT = 200
 export const TEAM_MAX_PAGE_ROUNDS = 20
 
@@ -82,6 +86,12 @@ export function newTeamClientRequestId(): string {
     return `team-${crypto.randomUUID()}`
   }
   return `team-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+export function isTeamQueuedInputReceipt(
+  receipt: TeamSendResponse
+): receipt is TeamQueuedInputReceipt {
+  return receipt.sendState === 'queued'
 }
 
 export function isVisibleProjectMessage(
@@ -333,6 +343,8 @@ interface TeamStoreState extends TeamDraftSession {
   sendError: string | null
   lastReceipt: TeamReceipt | null
   lastSentTaskId: string | null
+  queuedInputs: InputQueueView
+  queueError: string | null
 
   openProject: (projectId: string | null) => Promise<void>
   loadMore: () => Promise<void>
@@ -346,7 +358,9 @@ interface TeamStoreState extends TeamDraftSession {
   setQuoteAudienceFloor: (audience: MessageAudience | null) => void
   setTaskContext: (taskId: string | null) => void
   clearSendFeedback: () => void
-  send: (reconcile?: boolean) => Promise<TeamReceipt | null>
+  refreshQueuedInputs: () => Promise<void>
+  cancelQueuedInput: (queueItemId: string) => Promise<boolean>
+  send: (reconcile?: boolean) => Promise<TeamSendResponse | null>
   reset: () => void
 }
 
@@ -368,6 +382,8 @@ const initialState = {
   sendError: null as string | null,
   lastReceipt: null as TeamReceipt | null,
   lastSentTaskId: null as string | null,
+  queuedInputs: { items: [], lastDispatchError: null } as InputQueueView,
+  queueError: null as string | null,
   ...emptyDraftSession()
 }
 
@@ -375,6 +391,7 @@ const draftSessions = new Map<string, TeamDraftSession>()
 let openGeneration = 0
 let sendAttemptSeq = 0
 let pendingSyncAgain = false
+let queueRefreshSeq = 0
 
 export const useTeamStore = create<TeamStoreState>((set, get) => {
   const isCurrent = (gen: number, projectId: string): boolean =>
@@ -633,6 +650,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         if (pendingSyncAgain && isCurrent(gen, projectId) && !get().syncing) {
           pendingSyncAgain = false
           await get().syncChanges()
+        } else if (isCurrent(gen, projectId)) {
+          await get().refreshQueuedInputs()
         }
       } catch (err) {
         if (isCurrent(gen, projectId)) {
@@ -651,6 +670,51 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         if (isCurrent(gen, projectId)) set({ members })
       } catch {
         // 成员刷新失败保留已有成员快照
+      }
+    },
+
+    refreshQueuedInputs: async () => {
+      const projectId = get().projectId
+      if (!projectId || !window.ade?.team?.listQueuedInputs) return
+      const gen = openGeneration
+      const seq = ++queueRefreshSeq
+      try {
+        const view = await window.ade.team.listQueuedInputs(projectId)
+        if (seq !== queueRefreshSeq || !isCurrent(gen, projectId)) return
+        set({
+          queuedInputs: {
+            items: view?.items ?? [],
+            lastDispatchError: view?.lastDispatchError ?? null
+          }
+        })
+      } catch {
+        // 队列读取失败保留已有快照
+      }
+    },
+
+    cancelQueuedInput: async (queueItemId) => {
+      const projectId = get().projectId
+      if (!projectId || !queueItemId || !window.ade?.team?.cancelQueuedInput) return false
+      const gen = openGeneration
+      try {
+        const cancelled = await window.ade.team.cancelQueuedInput(projectId, queueItemId)
+        if (!isCurrent(gen, projectId)) return cancelled
+        if (cancelled) {
+          set((state) => ({
+            queueError: null,
+            queuedInputs: {
+              ...state.queuedInputs,
+              items: state.queuedInputs.items.filter((item) => item.queueItemId !== queueItemId)
+            }
+          }))
+        } else {
+          set({ queueError: '该排队消息已不在队列中' })
+        }
+        await get().refreshQueuedInputs()
+        return cancelled
+      } catch (err) {
+        if (isCurrent(gen, projectId)) set({ queueError: extractErrorMessage(err) })
+        return false
       }
     },
 
@@ -738,7 +802,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         return get().lastReceipt
       }
       const text = (snapshot?.text ?? get().draft).trim()
-      if (!projectId || !text || get().sending || !window.ade?.team) return null
+      if (!projectId || !text || !window.ade?.team) return null
 
       const gen = openGeneration
       const normalizedMentionIds = snapshot
@@ -821,6 +885,7 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           sentMentionsKey
         set((state) => ({
           sending: false,
+          queueError: null,
           sendError: state.uncertainAttempts.length > 0
             ? `仍有 ${state.uncertainAttempts.length} 条请求回执未确认，请继续核对`
             : null,
@@ -915,7 +980,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         const receipt = await window.ade.team.send(payload)
         if (!isCurrent(gen, projectId)) {
           // 切项目期间旧发送若已成功，仅当该旧项目缓存草稿仍与发送前快照完全一致时清理，不触碰当前项目状态
-          if (receipt.status !== 'blocked' && receipt.sendState !== 'uncertain') {
+          const staleBlocked = !isTeamQueuedInputReceipt(receipt) && receipt.status === 'blocked'
+          if (!staleBlocked && receipt.sendState !== 'uncertain') {
             const saved = draftSessions.get(projectId)
             if (saved && saved.draft === draftSnapshot) {
               draftSessions.set(projectId, {
@@ -930,6 +996,13 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
               })
             }
           }
+          return receipt
+        }
+        if (isTeamQueuedInputReceipt(receipt)) {
+          // 宿主已把这条输入放进队列：立即返回，不等回合结束，也不当作失败或未决
+          settleAttempt()
+          if (attemptId === sendAttemptSeq && !acknowledged) clearSubmittedDraft()
+          await get().refreshQueuedInputs()
           return receipt
         }
         if (receipt.sendState === 'uncertain') {

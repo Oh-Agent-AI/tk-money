@@ -11,11 +11,17 @@ import {
   settlePendingUserMessages
 } from './pending-message'
 import { reduceLiveTurn, type LiveTurnState } from './live-turn'
-import type { SendState } from '@shared/chat/send-contract'
-import { ChatSendAttemptRegistry } from './chat-send-attempts'
+import { isQueuedSendReceipt, isUncertainSendReceipt, type SendState } from '@shared/chat/send-contract'
+import type { InputQueueView } from '@shared/chat/input-queue'
+import { ChatSendAttemptRegistry, newChatClientRequestId } from './chat-send-attempts'
 import type { QuotedMessageRef } from '@shared/chat/contracts'
 
 const MESSAGE_LIMIT = 200
+// 仍有排队项时的低频队列轮询间隔
+const QUEUE_POLL_MS = 2000
+// send 的返回状态：宿主返回 queued 回执时按「已排队」立即返回，不进入阻塞路径
+type BotSendOutcomeState = SendState | 'queued'
+const emptyQueueView = (): InputQueueView => ({ items: [], lastDispatchError: null })
 const sendAttempts = new ChatSendAttemptRegistry()
 const sendTextsByProject = new Map<string, string>()
 const sendQuotesByProject = new Map<string, QuotedMessageRef | null>()
@@ -60,6 +66,8 @@ interface BotStoreState {
   hiddenLiveTurnPromptAt: number | null
   /** 项目聊天走 team.send 时在途的 Manager 回合数；让同一套实时事件接线保持打开 */
   teamTurnCount: number
+  /** 宿主权威的群聊输入队列投影；排队项不写进 messages，也不归属当前回合 */
+  queuedInputs: InputQueueView
   load: (projectId: string) => Promise<void>
   loadProfile: (projectId: string) => Promise<void>
   /** 保存介绍（名字 / 定位 / 工作方式）；成功后更新 profile，失败置 profileError */
@@ -69,7 +77,11 @@ interface BotStoreState {
     text: string,
     reconcile?: boolean,
     quotedMessageRef?: QuotedMessageRef | null
-  ) => Promise<{ state: SendState; submittedText: string }>
+  ) => Promise<{ state: BotSendOutcomeState; submittedText: string }>
+  /** 刷新宿主队列投影（发送后、取消后、轮询与 settle 后调用） */
+  refreshQueuedInputs: (projectId: string) => Promise<void>
+  /** 取消一项仍在排队的输入；已经派发的项取消不了 */
+  cancelQueuedInput: (projectId: string, queueItemId: string) => Promise<boolean>
   noteDraftEdit: () => void
   act: (projectId: string, messageId: string, actionId: string, note?: string) => Promise<void>
   /** 基于卡片里的原需求重新生成预览（不自动确认） */
@@ -158,6 +170,9 @@ export const useBotStore = create<BotStoreState>((set, get) => {
           await syncOperationalData(activeProjectId)
           if (seq !== requestSeq) return
         }
+        // 每次轮询顺带刷新宿主队列投影；队列非空时由 ensurePolling 维持 2 秒节奏
+        await refreshQueuedInputs(activeProjectId)
+        if (seq !== requestSeq) return
         // 状态在忙 / 空闲之间切换时换轮询节奏；间隔没变时这是空操作
         ensurePolling(activeProjectId)
       })
@@ -173,12 +188,36 @@ export const useBotStore = create<BotStoreState>((set, get) => {
   // 空闲时 30 秒一次 —— 后端的定时到期检查（周报 / 周期复盘）靠慢心跳拿到。
   // 只有 load（切换项目）和 reset（项目清空）会 stopPolling。
   const ensurePolling = (projectId: string): void => {
-    const intervalMs = pollIntervalMs(get().status)
+    // 队列里还有等待派发的输入时加快心跳，尽快看到派发后的消息与清空后的队列；队列空时回到常规节奏
+    const intervalMs =
+      get().queuedInputs.items.length > 0 ? QUEUE_POLL_MS : pollIntervalMs(get().status)
     if (pollProjectId === projectId && pollTimer !== null && pollTimerMs === intervalMs) return
     stopPolling()
     pollProjectId = projectId
     pollTimerMs = intervalMs
     pollTimer = setInterval(() => pollTick(), intervalMs)
+  }
+
+  // 刷新宿主权威的输入队列投影。队列项不属于任何回合，也不写进消息流；
+  // 刷新失败不盖住对话本体的错误，留给下一次轮询重试。
+  const refreshQueuedInputs = async (projectId: string): Promise<void> => {
+    const seq = requestSeq
+    const bot = window.ade?.bot
+    if (!bot || typeof bot.listQueuedInputs !== 'function') return
+    try {
+      const view = await bot.listQueuedInputs(projectId)
+      if (seq !== requestSeq) return
+      if (!view || !Array.isArray(view.items)) return
+      set({
+        queuedInputs: {
+          items: view.items,
+          lastDispatchError: view.lastDispatchError ?? null
+        }
+      })
+      if (pollProjectId === projectId) ensurePolling(projectId)
+    } catch {
+      // 队列投影失败不打断对话，也不清空已有的排队展示
+    }
   }
 
   // send / act / pause 返回后按最新状态补齐：流程可能已经推进（发出卡片、报告），
@@ -187,6 +226,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     await fetchMessages(projectId, seq)
     if (seq !== requestSeq) return
     await syncOperationalData(projectId)
+    if (seq !== requestSeq) return
+    await refreshQueuedInputs(projectId)
     if (seq !== requestSeq) return
     ensurePolling(projectId)
   }
@@ -236,6 +277,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     liveTurn: null,
     hiddenLiveTurnPromptAt: null,
     teamTurnCount: 0,
+    queuedInputs: emptyQueueView(),
 
     load: async (projectId) => {
       const seq = ++requestSeq
@@ -255,6 +297,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         liveTurn: null,
         hiddenLiveTurnPromptAt: null,
         teamTurnCount: 0,
+        queuedInputs: emptyQueueView(),
         messages: removePendingUserMessages(s.messages)
       }))
       try {
@@ -263,11 +306,17 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         if (seq === requestSeq) {
           set({ loading: false, error: extractErrorMessage(err) })
           // 拉取失败也保持心跳，等引擎恢复后靠 lastMessageId 差距自动补齐消息
+          await refreshQueuedInputs(projectId)
+          if (seq !== requestSeq) return
           ensurePolling(projectId)
         }
         return
       }
-      if (seq === requestSeq) ensurePolling(projectId)
+      if (seq === requestSeq) {
+        await refreshQueuedInputs(projectId)
+        if (seq !== requestSeq) return
+        ensurePolling(projectId)
+      }
     },
 
     loadProfile: async (projectId) => {
@@ -327,10 +376,43 @@ export const useBotStore = create<BotStoreState>((set, get) => {
       const activeQuote = existingAttempt
         ? (sendQuotesByProject.get(projectId) ?? null)
         : quotedMessageRef
-      if (!trimmed || get().sending) return { state: get().sendState, submittedText: trimmed }
+      if (!trimmed) return { state: get().sendState, submittedText: trimmed }
       if (get().sendState === 'uncertain' && !reconcile) {
         return { state: 'uncertain', submittedText: trimmed }
       }
+
+      // 已有在途回合：这次输入交给宿主队列，拿到排队回执就立即返回，不等前面的回合结束。
+      // 不碰在途那次的 sending / sendState / 临时气泡 / 实时回合——排队项不属于当前回合，
+      // 也不写进消息流（宿主真正派发时才落库 user 消息）。
+      if (get().sending) {
+        const requestId = newChatClientRequestId('bot')
+        const seq = requestSeq
+        set({ error: null })
+        try {
+          const response = await window.ade.bot.send(projectId, trimmed, requestId, activeQuote)
+          if (seq !== requestSeq) return { state: response.sendState, submittedText: trimmed }
+          if (isQueuedSendReceipt(response)) {
+            await refreshQueuedInputs(projectId)
+            return { state: 'queued', submittedText: trimmed }
+          }
+          if (isUncertainSendReceipt(response)) {
+            set({ error: response.message })
+            await refreshQueuedInputs(projectId)
+            return { state: 'uncertain', submittedText: trimmed }
+          }
+          // 在途回合恰好收尾、宿主已立即完成这条输入：只合并消息，不覆盖在途那一侧的收尾状态
+          set((s) => ({ messages: mergeMessages(s.messages, response.messages) }))
+          await refreshQueuedInputs(projectId)
+          return { state: 'completed', submittedText: trimmed }
+        } catch (err) {
+          if (seq === requestSeq) {
+            set({ error: extractErrorMessage(err) })
+            await refreshQueuedInputs(projectId)
+          }
+          return { state: 'failed', submittedText: trimmed }
+        }
+      }
+
       const fingerprint = activeQuote
         ? JSON.stringify({ text: trimmed, quotedMessageRef: activeQuote })
         : trimmed
@@ -357,7 +439,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
           }
           return { state: response.sendState, submittedText }
         }
-        if (response.sendState === 'uncertain') {
+        if (isUncertainSendReceipt(response)) {
           set((s) => ({
             messages: removePendingUserMessages(s.messages),
             sending: false,
@@ -368,6 +450,22 @@ export const useBotStore = create<BotStoreState>((set, get) => {
           }))
           await settle(projectId, seq)
           return { state: 'uncertain', submittedText }
+        }
+        if (isQueuedSendReceipt(response)) {
+          // 渲染层以为空闲、宿主其实正忙：撤销这次的临时气泡与在途标记，把输入交给队列投影
+          sendAttempts.complete(projectId, attempt.clientRequestId)
+          sendTextsByProject.delete(projectId)
+          sendQuotesByProject.delete(projectId)
+          if (token === sendToken) {
+            set((s) => ({
+              messages: removePendingUserMessages(s.messages),
+              sending: false,
+              sendState: 'draft',
+              error: null
+            }))
+          }
+          await refreshQueuedInputs(projectId)
+          return { state: 'queued', submittedText }
         }
         const created = response.messages
         sendAttempts.complete(projectId, attempt.clientRequestId)
@@ -395,8 +493,29 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         if (token === sendToken) {
           set({ sending: false, sendState: 'failed', liveTurn: null, hiddenLiveTurnPromptAt: null })
         }
-        if (seq === requestSeq) set({ error: extractErrorMessage(err) })
+        if (seq === requestSeq) {
+          set({ error: extractErrorMessage(err) })
+          await refreshQueuedInputs(projectId)
+        }
         return { state: 'failed', submittedText }
+      }
+    },
+
+    refreshQueuedInputs: async (projectId) => {
+      await refreshQueuedInputs(projectId)
+    },
+
+    cancelQueuedInput: async (projectId, queueItemId) => {
+      const bot = window.ade?.bot
+      if (!bot || typeof bot.cancelQueuedInput !== 'function') return false
+      const seq = requestSeq
+      try {
+        const cancelled = await bot.cancelQueuedInput(projectId, queueItemId)
+        if (seq === requestSeq) await refreshQueuedInputs(projectId)
+        return cancelled
+      } catch (err) {
+        if (seq === requestSeq) set({ error: extractErrorMessage(err) })
+        return false
       }
     },
 
@@ -506,7 +625,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         planStateNonce: 0,
         liveTurn: null,
         hiddenLiveTurnPromptAt: null,
-        teamTurnCount: 0
+        teamTurnCount: 0,
+        queuedInputs: emptyQueueView()
       })
     }
   }

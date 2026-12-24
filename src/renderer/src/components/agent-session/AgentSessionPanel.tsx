@@ -13,6 +13,7 @@ import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectorySto
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { ChatSendAttemptRegistry } from '@renderer/store/chat-send-attempts'
 import type { SendState } from '@shared/chat/send-contract'
+import type { InputQueueView } from '@shared/chat/input-queue'
 import { ConversationSurface } from '@renderer/components/chat/ConversationSurface'
 import { pickConversationStatus } from '@renderer/components/chat/ConversationStatusStrip'
 import { useConversationTranscript } from '@renderer/components/chat/useConversationTranscript'
@@ -37,6 +38,8 @@ import { DirectSessionBanner } from './DirectSessionBanner'
 import { SessionListSidebar } from './SessionListSidebar'
 import { SessionDetailHeader } from './SessionDetailHeader'
 import { SessionLiveTurnSlot } from './SessionLiveTurnSlot'
+import { QueuedInputList } from './QueuedInputList'
+import { PanelInputQueueController } from './panel-input-queue'
 import { LegacyPrivateChatArchive } from '@renderer/components/legacy-archive/LegacyPrivateChatArchive'
 import {
   appendLiveStreamDelta,
@@ -82,6 +85,20 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const [draft, setDraft] = useState('')
   const [sendState, setSendState] = useState<SendState>('draft')
   const sendAttemptsRef = useRef(new ChatSendAttemptRegistry())
+  const queueControllerRef = useRef<PanelInputQueueController | null>(null)
+  if (!queueControllerRef.current) {
+    queueControllerRef.current = new PanelInputQueueController({
+      client: {
+        listQueuedInputs: (sessionId) => window.ade.agentSession.listQueuedInputs(sessionId),
+        cancelQueuedInput: (sessionId, queueItemId) =>
+          window.ade.agentSession.cancelQueuedInput(sessionId, queueItemId)
+      }
+    })
+  }
+  const queueController = queueControllerRef.current
+  const [queueView, setQueueView] = useState<InputQueueView>(() => queueController.getView())
+  const [cancellingQueueItemId, setCancellingQueueItemId] = useState<string | null>(null)
+  const enqueueInFlightRef = useRef(false)
   const [pendings, setPendings] = useState<PendingStarts>({})
   const [turnStages, setTurnStages] = useState<TurnTracks>({})
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
@@ -149,6 +166,11 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
         ...(sendContext.quotedMessageRef ? { quotedMessageRef: sendContext.quotedMessageRef } : {}),
         ...(sendContext.replyToId ? { replyToId: sendContext.replyToId } : {})
       }),
+      enqueue: (sessionId, text, sendContext) => window.ade.agentSession.enqueueInput(sessionId, text, {
+        clientRequestId: sendContext.clientRequestId,
+        ...(sendContext.quotedMessageRef ? { quotedMessageRef: sendContext.quotedMessageRef } : {}),
+        ...(sendContext.replyToId ? { replyToId: sendContext.replyToId } : {})
+      }),
       onTranscriptReset: () => {
         setError(null)
         setCancelNotice(null)
@@ -167,6 +189,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
           setLiveStreams((prev) => clearSessionLiveStream(prev, sessionId))
         }
         void refreshListRef.current()
+        void queueControllerRef.current?.refresh()
       }
     })
   }
@@ -187,6 +210,19 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   useEffect(() => {
     setFollowReplyToId(null)
   }, [selectedId, direct?.memberId, selectedProjectId])
+
+  useEffect(() => {
+    const unsubscribe = queueController.subscribe(setQueueView)
+    setQueueView(queueController.getView())
+    return unsubscribe
+  }, [queueController])
+
+  useEffect(() => {
+    queueController.setSession(selectedId)
+    return () => {
+      queueController.setSession(null)
+    }
+  }, [queueController, selectedId])
 
   const fallbackMemberId =
     directoryMembers.find((m) => m.kind === 'manager')?.memberId ??
@@ -288,8 +324,20 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       if (record.event.type === 'error') {
         lastErrorEventRef.current = { id: record.sessionId, at: Date.now() }
       }
+      if (
+        record.sessionId === liveRef.current.id &&
+        (record.event.type === 'user' || record.event.type === 'error' || record.event.type === 'notice')
+      ) {
+        void queueControllerRef.current?.refresh()
+      }
       if (record.event.type === 'user' && typeof record.turnId === 'string') {
-        setTurnStages((prev) => bindTrackedTurn(prev, record.sessionId, record.turnId as string))
+        setTurnStages((prev) =>
+          hasTurn(prev, record.sessionId)
+            ? bindTrackedTurn(prev, record.sessionId, record.turnId as string)
+            : record.surface === 'panel' && record.sessionId === liveRef.current.id
+              ? beginTurn(prev, record.sessionId, record.turnId as string)
+              : prev
+        )
       }
 
       if (record.event.type === 'turn-end') {
@@ -300,6 +348,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
         delete turnStartedAtRef.current[record.sessionId]
         if (record.sessionId === liveRef.current.id) {
           void refreshSessionTranscript(record.sessionId, { turnEnded: true })
+          void queueControllerRef.current?.refresh()
         }
         void refreshList()
         return
@@ -339,6 +388,9 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       setTurnStages((prev) =>
         setTrackedTurnStage(prev, record.sessionId, record.stage, record.turnId)
       )
+      if (record.sessionId === liveRef.current.id) {
+        void queueControllerRef.current?.refresh()
+      }
     })
   }, [])
 
@@ -380,13 +432,42 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const handleSend = async (reconcile = false): Promise<void> => {
     if (direct) {
       const quoteRef: QuotedMessageRef | null = stagedQuote?.pointer ?? null
-      const result = await directController.send(reconcile, quoteRef, followReplyToId)
-      if (result.sent) setFollowReplyToId(null)
-      if (result.sent && stagedQuote) {
-        useConversationQuoteStore
-          .getState()
-          .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+      const clearStagedQuote = (): void => {
+        if (stagedQuote) {
+          useConversationQuoteStore
+            .getState()
+            .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+        }
       }
+      if (reconcile) {
+        const result = await directController.send(true, quoteRef, followReplyToId)
+        if (result.sent) setFollowReplyToId(null)
+        if (result.sent) clearStagedQuote()
+        await refreshSessionTranscript()
+        return
+      }
+      const directBusy =
+        directState.sending || (selectedId !== null && hasTurn(turnStages, selectedId))
+      if (directBusy) {
+        // 私聊已有在途回合：非阻塞入队，拿到回执后清空草稿并刷新队列视图
+        if (enqueueInFlightRef.current) return
+        enqueueInFlightRef.current = true
+        try {
+          const result = await directController.enqueueInput(quoteRef, followReplyToId)
+          if (result.enqueued) {
+            setFollowReplyToId(null)
+            clearStagedQuote()
+            void queueControllerRef.current?.refresh()
+          }
+        } finally {
+          enqueueInFlightRef.current = false
+        }
+        return
+      }
+      const result = await directController.send(false, quoteRef, followReplyToId)
+      if (result.sent) setFollowReplyToId(null)
+      if (result.sent) clearStagedQuote()
+      void queueControllerRef.current?.refresh()
       await refreshSessionTranscript()
       return
     }
@@ -394,7 +475,34 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
     const text = existingAttempt?.fingerprint ?? draft.trim()
     const viewKey = selectedId ?? 'new'
     const busyHere = pendingCount(pendings, viewKey) > 0 || (selectedId !== null && hasTurn(turnStages, selectedId))
-    if (!text || !selectedProjectId || busyHere || (sendState === 'uncertain' && !reconcile) || (reconcile && (!session || !existingAttempt))) {
+    if (!text || !selectedProjectId || (sendState === 'uncertain' && !reconcile) || (reconcile && (!session || !existingAttempt))) {
+      return
+    }
+    if (busyHere) {
+      // 会话已有在途回合：非阻塞入队（不阻塞等结果），不再静默丢弃用户输入
+      if (reconcile || selectedId === null || enqueueInFlightRef.current) return
+      enqueueInFlightRef.current = true
+      const attempt = sendAttemptsRef.current.resolve(selectedId, text, 'agent')
+      try {
+        await window.ade.agentSession.enqueueInput(selectedId, text, {
+          clientRequestId: attempt.clientRequestId
+        })
+        sendAttemptsRef.current.complete(selectedId, attempt.clientRequestId)
+        setDraft((current) =>
+          current.trim() === text
+            ? ''
+            : current.startsWith(text)
+              ? current.slice(text.length).replace(/^\n/, '')
+              : current
+        )
+        setError(null)
+        setCancelNotice(null)
+        void queueControllerRef.current?.refresh()
+      } catch (err) {
+        setError(errorMessage(err))
+      } finally {
+        enqueueInFlightRef.current = false
+      }
       return
     }
     if (!reconcile) setDraft('')
@@ -481,6 +589,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       delete turnStartedAtRef.current[target.id]
       await refreshSessionTranscript(target.id, { clearStream: true })
       void refreshList()
+      void queueControllerRef.current?.refresh()
     }
   }
 
@@ -541,6 +650,23 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       if (liveRef.current.id === session.id) setError(errorMessage(err))
     } finally {
       setCancellingId((current) => (current === session.id ? null : current))
+      void queueControllerRef.current?.refresh()
+    }
+  }
+
+  const handleCancelQueuedInput = async (queueItemId: string): Promise<void> => {
+    const sid = selectedId
+    if (!sid) return
+    setCancellingQueueItemId(queueItemId)
+    try {
+      const cancelled = await queueController.cancel(queueItemId)
+      if (!cancelled && liveRef.current.id === sid) {
+        setCancelNotice('未取消：该排队项已不在排队中（可能已开始执行）；在途回合请在会话标题栏取消当前回合。')
+      }
+    } catch (err) {
+      if (liveRef.current.id === sid) setError(errorMessage(err))
+    } finally {
+      setCancellingQueueItemId((current) => (current === queueItemId ? null : current))
     }
   }
 
@@ -671,9 +797,24 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
       </div>
     ) : null
 
+  const queueSlot =
+    queueView.items.length > 0 || queueView.lastDispatchError ? (
+      <QueuedInputList
+        view={queueView}
+        cancellingId={cancellingQueueItemId}
+        onCancel={(queueItemId) => void handleCancelQueuedInput(queueItemId)}
+      />
+    ) : null
+  const composerContextSlot =
+    quoteContextSlot || queueSlot ? (
+      <>
+        {quoteContextSlot}
+        {queueSlot}
+      </>
+    ) : null
+
   const canSend =
     (direct ? directState.draft : draft).trim().length > 0 &&
-    !sending &&
     !starting &&
     (!direct || directState.status === 'ready') &&
     currentSendState !== 'uncertain'
@@ -912,11 +1053,13 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
             onSend: () => void handleSend(),
             canSend,
             disabled: Boolean(direct && directState.status === 'blocked'),
-            sending: sending || starting,
+            sending,
+            // 在途回合期间仍可发送：宿主会把它排进输入队列，等当前回合结束后按顺序派发
+            allowSendWhileSending: true,
             isRunning: false,
             showAssetButton: false,
             hideOverLimitMessage: false,
-            contextSlot: quoteContextSlot,
+            contextSlot: composerContextSlot,
             agentSwitcher: followUp ? null : (
               <SessionRuntimePicker
                 locked={Boolean(session || direct)}

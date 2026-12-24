@@ -34,7 +34,12 @@ export function TaskDiscussionPanel({ task }: { task: Task }) {
         timeline: (projectId, taskId, options) =>
           window.ade.tasks.timeline(projectId, taskId, options),
         handoff: (projectId, taskId) => window.ade.tasks.handoff(projectId, taskId),
-        send: (input) => window.ade.team.send(input),
+        // 任务评论带 taskId，不进项目群输入队列；真收到排队回执说明接线被改坏，直接报错而不是当成功
+        send: async (input) => {
+          const receipt = await window.ade.team.send(input)
+          if (receipt.sendState === 'queued') throw new Error('任务评论不应进入输入队列')
+          return receipt
+        },
         refreshBoardSummary: (projectId, taskIds) => {
           void useAdeStore.getState().loadTaskBoardSummaries(projectId, taskIds)
         },

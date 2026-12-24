@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BotMessage, PlanPreview, Project } from '@shared/contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
+import type { QueuedInputItem } from '@shared/chat/input-queue'
 import type { TeamMemberView } from '@shared/team-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useTeamStore } from '@renderer/store/useTeamStore'
@@ -10,7 +11,8 @@ import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import {
   ProjectTeamChatPanel,
   openTeamTaskOnBoard,
-  projectChatMentionCandidates
+  projectChatMentionCandidates,
+  summarizeQueuedInputText
 } from './ProjectTeamChatPanel'
 import { PRIVATE_COMPOSER_HINT } from '@renderer/store/useTeamStore'
 import { ProjectBoardView } from './ProjectBoardView'
@@ -124,7 +126,24 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
       taskRunsByTaskId: {}
     }
     useTeamStore.getState().reset()
-    Object.assign(useTeamStore.getInitialState(), { projectId: null, members: [], messages: [], botMessagesById: {} })
+    Object.assign(useTeamStore.getInitialState(), {
+      projectId: null,
+      members: [],
+      messages: [],
+      botMessagesById: {},
+      draft: '',
+      sending: false,
+      selectedMentionIds: [],
+      requestReply: false,
+      replyToId: null,
+      taskId: null,
+      audience: 'team',
+      audienceFloor: 'team',
+      lastReceipt: null,
+      lastSentTaskId: null,
+      queuedInputs: { items: [], lastDispatchError: null },
+      queueError: null
+    })
     useUiShellStore.getState().resetForTests()
     Object.assign(useAdeStore.getInitialState(), adeSeed)
     useAdeStore.setState(adeSeed)
@@ -132,7 +151,13 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
       ade: {
         coordinator: { previewState: vi.fn(async () => null) },
         conversation: { read: vi.fn(async () => ({ items: [], linkedBotMessages: {}, linkedHandoffs: {}, hasMore: false })) },
-        team: { members: vi.fn(async () => []), list: vi.fn(async () => ({ items: [], hasMore: false })), changes: vi.fn(async () => []) },
+        team: {
+          members: vi.fn(async () => []),
+          list: vi.fn(async () => ({ items: [], hasMore: false })),
+          changes: vi.fn(async () => []),
+          listQueuedInputs: vi.fn(async () => ({ items: [], lastDispatchError: null })),
+          cancelQueuedInput: vi.fn(async () => true)
+        },
         bot: { listMessages: vi.fn(async () => []), status: vi.fn() }
       }
     })
@@ -233,16 +258,21 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(emptyHtml).toContain('还没有群消息')
   })
 
-  it('回复原文不可见时不输出原文 ID 或标题，也不把普通回复误标为通知', () => {
+  it('回复原文不可见时不输出原文 ID 或标题，也不把普通回复误标为通知；引用预览条已整体移除', () => {
     const row = chatMessage({
       id: 'tm-reply',
       replyToId: 'secret-parent-id-999',
       blocks: [{ kind: 'text', text: '回复内容本身', format: 'markdown' }]
     })
     const html = renderToStaticMarkup(createElement(MessageRow, { message: row }))
-    expect(html).toContain('原文不在当前可见范围')
+    // 引用预览条已整体移除：既不输出「回复 xxx」标签，也不输出兜底文案
+    expect(html).not.toContain('原文不在当前可见范围')
+    expect(html).not.toContain('回复 用户')
+    expect(html).not.toContain('reply-preview-')
+    expect(html).not.toContain('reply-unavailable')
     expect(html).not.toContain('secret-parent-id-999')
     expect(html).not.toContain('>通知<')
+    expect(html).toContain('回复内容本身')
   })
 
   it('control 与 private 消息带文字标记，排队状态显示在消息旁', () => {
@@ -471,5 +501,104 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('data-testid="team-audience-lock"')
     expect(html).toContain('输入框已锁定为私密 · 仅你与管家可见')
     expect(html).toContain('私密 · 仅你与管家可见')
+  })
+
+  it('在输入框上方渲染排队列表：显示条数、位置、原话摘要与取消按钮，且不写进消息流', () => {
+    const queuedItems: QueuedInputItem[] = [
+      { queueItemId: 'qin-1', position: 1, text: '先复盘昨天的投放数据', clientRequestId: null, queuedAt: 1 },
+      { queueItemId: 'qin-2', position: 2, text: '再补一版素材脚本\n带分镜说明', clientRequestId: null, queuedAt: 2 }
+    ]
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      queuedInputs: { items: queuedItems, lastDispatchError: null }
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('data-testid="team-queued-inputs"')
+    expect(html).toContain('已排队 2 条')
+    expect(html).toContain('>1.<')
+    expect(html).toContain('>2.<')
+    expect(html).toContain('先复盘昨天的投放数据')
+    expect(html).toContain('再补一版素材脚本 带分镜说明')
+    expect(html).toContain('data-testid="team-queued-input-cancel-qin-1"')
+    expect(html).toContain('data-testid="team-queued-input-cancel-qin-2"')
+    expect(html).toContain('aria-label="取消排队消息 1"')
+    expect(html).toContain('取消')
+    expect(html).not.toContain('bg-user-bubble')
+  })
+
+  it('排队派发失败与取消失败给出可读提示', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      queuedInputs: {
+        items: [],
+        lastDispatchError: { queueItemId: 'qin-9', message: '管家派发失败：运行时不可用', at: 1 }
+      },
+      queueError: '取消失败：宿主不可用'
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('data-testid="team-queued-input-dispatch-error"')
+    expect(html).toContain('管家派发失败：运行时不可用')
+    expect(html).toContain('data-testid="team-queued-input-action-error"')
+    expect(html).toContain('取消失败：宿主不可用')
+    expect(html).not.toContain('team-queued-inputs-title')
+  })
+
+  it('有在途发送时输入框仍可发送（交给宿主排队），不进入禁用态', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      draft: '在途补充说明',
+      sending: true
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    const sendTagStart = html.indexOf('data-testid="team-send-button"')
+    expect(sendTagStart).toBeGreaterThan(-1)
+    const sendOpenTag = html.slice(sendTagStart, html.indexOf('>', sendTagStart))
+    expect(sendOpenTag).not.toContain('disabled=""')
+    expect(sendOpenTag).toContain('disabled:cursor-not-allowed')
+    expect(html).toContain('发送（将排队等待当前回合结束）')
+  })
+
+  it('既有 stored 回执路径不回归，且不渲染排队列表', () => {
+    const teamSeed = {
+      projectId: 'p1',
+      initialized: true,
+      loading: false,
+      members: [member()],
+      lastReceipt: {
+        messageId: 'tm-task-only',
+        seq: 12,
+        status: 'stored' as const,
+        displaySurface: 'task' as const,
+        deliveryIds: []
+      },
+      lastSentTaskId: 'task-9'
+    }
+    Object.assign(useTeamStore.getInitialState(), teamSeed)
+    useTeamStore.setState(teamSeed)
+    const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
+    expect(html).toContain('data-testid="team-receipt"')
+    expect(html).toContain('已保存到关联任务讨论区')
+    expect(html).not.toContain('data-testid="team-queued-inputs"')
+  })
+
+  it('排队原话摘要折叠空白并截断过长文本', () => {
+    expect(summarizeQueuedInputText('  先查\n投放   数据  ')).toBe('先查 投放 数据')
+    expect(summarizeQueuedInputText('一二三四五六', 4)).toBe('一二三四…')
+    expect(summarizeQueuedInputText('   ')).toBe('（空消息）')
   })
 })

@@ -75,32 +75,34 @@ export const AGENT_MODEL_CATALOG: Partial<
     { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' }
   ],
+  // 本目录只是模型列表探测失败时的兜底（模型栏实测列表来自 DSH session/new 宣告的模型）；
   // 内置 DSH 默认走 API Key 路由（deepseek-official），可用密钥设置里的 Base URL 指向官方或第三方；
   // 已登录官方 DSH 账号的环境仍可手选 deepseek-account 路由。模型栏也支持手填 provider/model。
+  // 目录项不代表运行时一定列出：实际可用性以实测列表为准，未列出的项不会自动下发。
   cli_dsh: [
     {
       id: 'deepseek-official/deepseek-flash',
       label: 'DeepSeek V4.1 Flash',
-      description: 'API Key 路由；使用已配置的 API Key 与 Base URL，日常任务够用',
+      description: 'API Key 路由；使用已配置的 API Key 与 Base URL，日常任务够用（静态目录兜底，实际可用性以运行时实测列表为准）',
       isDefault: true,
       effortCeiling: 'max'
     },
     {
       id: 'deepseek-official/deepseek-v4-pro',
       label: 'DeepSeek V4 Pro',
-      description: 'API Key 路由；更强的复杂推理与编码，成本更高',
+      description: 'API Key 路由；更强的复杂推理与编码，成本更高（静态目录兜底，实际可用性以运行时实测列表为准）',
       effortCeiling: 'max'
     },
     {
       id: 'deepseek-account/deepseek-flash',
       label: 'DeepSeek V4.1 Flash（账号）',
-      description: '官方 DSH 账号登录路由；需要已有账号登录态',
+      description: '官方 DSH 账号登录路由；需要已有账号登录态（静态目录兜底，实际可用性以运行时实测列表为准）',
       effortCeiling: 'max'
     },
     {
       id: 'deepseek-account/deepseek-v4-pro',
       label: 'DeepSeek V4 Pro（账号）',
-      description: '官方 DSH 账号登录路由；需要已有账号登录态',
+      description: '官方 DSH 账号登录路由；需要已有账号登录态（静态目录兜底，实际可用性以运行时实测列表为准）',
       effortCeiling: 'max'
     }
   ]

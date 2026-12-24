@@ -399,6 +399,12 @@ interface TurnRecord {
   textSoFar: string
   userEventId?: string
   replyToId?: string | null
+  /** 用户原话（只存原话）：输入队列的投影用 */
+  inputText: string
+  /** 幂等键：输入队列的投影用 */
+  clientRequestId: string | null
+  /** 用户取消的排队输入：这条输入从未发生（不落 user 事件、不调驱动、不留 turn-end） */
+  dropped: boolean
   /** 宿主外部取消信号的订阅（send options.signal），回合结束解绑 */
   abortSource?: AbortSignal
   onAbortSignal?: () => void
@@ -486,6 +492,11 @@ export class AgentSessionService {
   private readonly runStopStages = new Map<string, AgentStopStage>()
   /** sessionId → 发送链尾；同一会话的 send 依次排队，不同会话互不阻塞 */
   private readonly sendQueues = new Map<string, Promise<void>>()
+  /** 非阻塞入队（enqueueInput）的失败记录：排队项没有调用方，失败只能从队列视图读回 */
+  private readonly enqueueErrors = new Map<
+    string,
+    import('../../shared/chat/input-queue').QueuedInputDispatchError
+  >()
   /** sessionId → 正在进行或排队的真实用户回合数 */
   private readonly pendingUserTurns = new Map<string, number>()
   /** 本次运行里已经读过原生标题的会话 id（每条会话每次运行最多一次） */
@@ -1962,6 +1973,8 @@ export class AgentSessionService {
     this.sessionsById.set(sessionId, record)
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
     const turn = this.createTurnRecord(sessionId, trustedRunId, options.turnId)
+    turn.inputText = text
+    turn.clientRequestId = options.clientRequestId ?? null
     if (options.signal) {
       const source = options.signal
       const onAbort = (): void => {
@@ -2076,6 +2089,9 @@ export class AgentSessionService {
       thought: emptyBuffer(now),
       text: emptyBuffer(now),
       textSoFar: '',
+      inputText: '',
+      clientRequestId: null,
+      dropped: false,
       settled,
       markSettled: resolveSettled
     }
@@ -2104,6 +2120,62 @@ export class AgentSessionService {
   /** 读取某条会话仍在排队的回合记录（按 send 顺序） */
   listQueuedTurns(sessionId: string): AgentSessionTurnSnapshot[] {
     return (this.queuedTurns.get(sessionId) ?? []).map((turn) => this.snapshotOfTurn(turn))
+  }
+
+  /** 面板输入队列的投影：只含仍在排队、且还没被取消的回合 */
+  listQueuedInputs(sessionId: string): import('../../shared/chat/input-queue').InputQueueView {
+    const items = (this.queuedTurns.get(sessionId) ?? [])
+      .filter((turn) => !turn.controller.signal.aborted)
+      .map((turn, index) => ({
+        queueItemId: turn.turnId,
+        position: index + 1,
+        text: turn.inputText,
+        clientRequestId: turn.clientRequestId,
+        queuedAt: turn.createdAt
+      }))
+    return { items, lastDispatchError: this.enqueueErrors.get(sessionId) ?? null }
+  }
+
+  /**
+   * 取消一项仍在排队的输入：这条输入视为从未发生——立刻移出队列，轮到它时直接丢弃，
+   * 不落 user 事件、不调用驱动、不留 turn-end（对齐 ZCode 的 deleteQueueItem 口径）。
+   * 已经在途的回合不在这里取消（走 cancelTurn）。
+   */
+  cancelQueuedInput(sessionId: string, turnId: string): boolean {
+    const queued = (this.queuedTurns.get(sessionId) ?? []).find((turn) => turn.turnId === turnId)
+    if (!queued || queued.state !== 'queued') return false
+    queued.dropped = true
+    this.removeQueuedTurn(sessionId, queued)
+    if (!queued.controller.signal.aborted) {
+      queued.controller.abort(createAbortError('Agent session queued input cancelled'))
+    }
+    return true
+  }
+
+  /**
+   * 非阻塞入队：立即返回排队回执；这条回合的结果与失败由事件流与 listQueuedInputs 体现。
+   * 回执里的位置是入队瞬间的估计值，权威顺序以 listQueuedInputs 为准。
+   */
+  enqueueInput(
+    sessionId: string,
+    text: string,
+    options: AgentSendOptions = {}
+  ): import('../../shared/chat/input-queue').QueuedInputReceipt {
+    const turnId = options.turnId ?? `turn_${randomUUID()}`
+    const queuedBefore = (this.queuedTurns.get(sessionId) ?? []).filter(
+      (turn) => !turn.controller.signal.aborted
+    ).length
+    const busy =
+      this.turns.get(sessionId) !== undefined || this.sendQueues.has(sessionId) || queuedBefore > 0
+    this.enqueueErrors.delete(sessionId)
+    void this.send(sessionId, text, { ...options, turnId }).catch((error: unknown) => {
+      this.enqueueErrors.set(sessionId, {
+        queueItemId: turnId,
+        message: error instanceof Error ? error.message : String(error),
+        at: this.now()
+      })
+    })
+    return { queueItemId: turnId, position: busy ? queuedBefore + 1 : 1 }
   }
 
   /** 按 turnId 读取活动/排队回合记录；已结算返回 null */
@@ -2222,6 +2294,22 @@ export class AgentSessionService {
     hooks?: RunTurnHooks
   ): Promise<AgentSessionSendResult> {
     const sessionId = record.id
+    // 用户取消的排队输入：这条输入从未发生——不落 user 事件、不调用驱动、不留 turn-end。
+    // 只清理这条回合记录自己；绝不碰当前活动回合的缓冲、权限请求与工具记账。
+    if (turn.dropped) {
+      this.removeQueuedTurn(sessionId, turn)
+      this.turnsById.delete(turn.turnId)
+      if (turn.abortSource && turn.onAbortSignal) {
+        turn.abortSource.removeEventListener('abort', turn.onAbortSignal)
+      }
+      turn.markSettled()
+      return {
+        stopReason: 'cancelled',
+        text: '',
+        usage: null,
+        modelUsed: this.models.get(sessionId) ?? null
+      }
+    }
     const fresh = this.store.getAgentSession(sessionId) ?? record
     // 真正进入派发：移出排队表，写入活动回合记录（身份信息在 send 时已确定）
     this.removeQueuedTurn(sessionId, turn)

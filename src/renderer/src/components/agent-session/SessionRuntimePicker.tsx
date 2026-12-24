@@ -1,15 +1,20 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Cpu } from 'lucide-react'
 import type { RuntimeProviderId } from '@shared/contracts'
+import type { RuntimeModelListView } from '@shared/runtime-models'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
-import { AgentModelField } from '@renderer/components/chat/AgentModelField'
+import { SessionModelField } from './SessionModelField'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
   resolveSessionModel,
-  sessionModelHint,
-  sessionModelLabel,
   sessionRuntimeLabel
 } from './runtime-options'
+import {
+  catalogModelChoices,
+  resolveRuntimeModelChoices,
+  sessionModelHintFromChoices,
+  sessionModelLabelFromChoices
+} from './runtime-model-choices'
 
 interface SessionRuntimePickerProps {
   runtimeId: RuntimeProviderId
@@ -63,9 +68,55 @@ export function SessionRuntimePicker({
     return () => setShellMenuOpen(false)
   }, [open, setShellMenuOpen])
 
-  // 新会话留空 = 目录里的默认模型，胶囊上直接显示它的名字；已打开的会话显示它当时绑定的
-  const shownModel = locked ? model : (resolveSessionModel(runtimeId, model) ?? '')
-  const label = `${sessionRuntimeLabel(runtimeId)} · ${sessionModelLabel(runtimeId, shownModel)}`
+  // 模型列表来自宿主：运行时能实测就给实测列表（probed），否则静态目录兜底（catalog）
+  const [modelView, setModelView] = useState<RuntimeModelListView | null>(null)
+  const [modelViewLoading, setModelViewLoading] = useState(false)
+  useEffect(() => {
+    if (locked) {
+      setModelView(null)
+      setModelViewLoading(false)
+      return
+    }
+    let cancelled = false
+    setModelView(null)
+    setModelViewLoading(true)
+    void window.ade.agentSession
+      .listRuntimeModels(runtimeId)
+      .then((view) => {
+        if (!cancelled) setModelView(view)
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return
+        const message = err instanceof Error ? err.message : String(err)
+        setModelView({
+          runtimeId,
+          source: 'catalog',
+          models: catalogModelChoices(runtimeId),
+          error: message
+        })
+      })
+      .finally(() => {
+        if (!cancelled) setModelViewLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [runtimeId, locked])
+
+  const resolvedModels = useMemo(
+    () => resolveRuntimeModelChoices(modelView, runtimeId),
+    [modelView, runtimeId]
+  )
+  const labelChoices = resolvedModels?.models ?? catalogModelChoices(runtimeId)
+  // 留空时只在静态目录兜底模式下展示目录默认名；probed 不替用户自动换模型
+  const shownModel = locked
+    ? model
+    : model.trim().length > 0
+      ? model
+      : resolvedModels?.source === 'catalog'
+        ? (resolveSessionModel(runtimeId, model) ?? '')
+        : ''
+  const label = `${sessionRuntimeLabel(runtimeId)} · ${sessionModelLabelFromChoices(runtimeId, shownModel, labelChoices)}`
   const pillClass =
     'px-2 py-1 rounded-lg bg-transparent border border-transparent text-[11px] text-fg-subtle flex items-center gap-1.5 min-w-0'
 
@@ -161,15 +212,19 @@ export function SessionRuntimePicker({
                 ZCode headless 不接受模型参数：模型请在 ZCode 里选好，会话按会话 id 续接。
               </p>
             ) : (
-              <AgentModelField
+              <SessionModelField
                 inputId="session-runtime-model"
                 currentRuntimeId={runtimeId}
                 modelDraft={model}
+                choices={resolvedModels?.models ?? []}
+                source={resolvedModels?.source ?? null}
+                loading={modelViewLoading}
+                error={resolvedModels?.error ?? null}
                 saving={false}
                 onModelDraftChange={onModelChange}
                 onModelCommit={() => undefined}
                 onPickSeedModel={onModelChange}
-                hint={sessionModelHint(runtimeId)}
+                hint={sessionModelHintFromChoices(runtimeId, resolvedModels)}
               />
             )}
           </div>

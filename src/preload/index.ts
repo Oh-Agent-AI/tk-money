@@ -217,6 +217,10 @@ const api: AdeRendererApi = {
       limit?: number
     }) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_LIST, input),
     send: (input: TeamSend) => ipcRenderer.invoke(IPC_CHANNELS.TEAM_SEND, input),
+    listQueuedInputs: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_QUEUE_LIST, { projectId }),
+    cancelQueuedInput: (projectId: string, queueItemId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.TEAM_QUEUE_CANCEL, { projectId, queueItemId }),
     changes: (projectId: string, afterChangeSeq?: number, limit?: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.TEAM_CHANGES, { projectId, afterChangeSeq, limit }),
     incremental: (projectId: string, afterChangeSeq?: number, limit?: number) =>
@@ -431,7 +435,11 @@ const api: AdeRendererApi = {
     pause: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_PAUSE, { projectId }),
     getProfile: (projectId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_GET, { projectId }),
     updateProfile: (input: UpdateBotProfileInput) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_UPDATE, input)
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_PROFILE_UPDATE, input),
+    listQueuedInputs: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_QUEUE_LIST, { projectId }),
+    cancelQueuedInput: (projectId: string, queueItemId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.BOT_QUEUE_CANCEL, { projectId, queueItemId })
   },
 
   manager: {
@@ -490,6 +498,21 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_REMOVE, { sessionId }),
     rename: (sessionId: string, title: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RENAME, { sessionId, title }),
+    listQueuedInputs: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_QUEUE_LIST, { sessionId }),
+    cancelQueuedInput: (sessionId: string, queueItemId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_QUEUE_CANCEL, { sessionId, queueItemId }),
+    enqueueInput: (
+      sessionId: string,
+      text: string,
+      options: {
+        clientRequestId: string
+        quotedMessageRef?: import('@shared/chat/contracts').QuotedMessageRef | null
+        replyToId?: string | null
+      }
+    ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_ENQUEUE_INPUT, { sessionId, text, ...options }),
+    listRuntimeModels: (runtimeId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS, { runtimeId }),
     listAssociations: (projectId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_LIST, { projectId }),
     createAssociation: (input: import('../shared/session-associations').CreateSessionAssociationInput) =>

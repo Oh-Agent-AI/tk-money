@@ -18,6 +18,7 @@ import { ConversationStatusStrip } from './ConversationStatusStrip'
 import { Transcript } from './Transcript'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { QuotedMessagePreviewBar } from './QuotedMessagePreviewBar'
+import { QueuedInputPanel } from './QueuedInputPanel'
 import { directConversationId, useConversationQuoteStore } from '@renderer/store/conversation-quote'
 import { useConversationTranscript } from './useConversationTranscript'
 import { BotPauseButton } from '../bot/BotPauseButton'
@@ -41,6 +42,7 @@ export function ChatStream() {
   const liveTurn = useBotStore((s) => s.liveTurn)
   const hiddenLiveTurnPromptAt = useBotStore((s) => s.hiddenLiveTurnPromptAt)
   const planStateNonce = useBotStore((s) => s.planStateNonce)
+  const queuedInputs = useBotStore((s) => s.queuedInputs)
   const managerView = useManagerSettingsStore((s) =>
     s.view && s.view.projectId === s.projectId ? s.view : null
   )
@@ -49,6 +51,8 @@ export function ChatStream() {
   const managerMemberId = directoryMembers.find((m) => m.kind === 'manager')?.memberId ?? null
   const [draft, setDraft] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const draftRef = useRef('')
+  draftRef.current = draft
 
   const conversation: ConversationRef | null = selectedProjectId && managerMemberId
     ? {
@@ -74,18 +78,27 @@ export function ChatStream() {
 
   const handleSend = async (reconcile = false): Promise<void> => {
     const text = draft.trim()
-    if ((!text && !reconcile) || sending || !selectedProjectId) return
+    if ((!text && !reconcile) || !selectedProjectId) return
     const visibleDraft = draft
     const quoteRef = stagedQuote?.pointer ?? null
     const outcome = await useBotStore.getState().send(selectedProjectId, text, reconcile, quoteRef)
-    if (outcome.state === 'completed') {
+    // completed 与 queued 都表示这条输入已被宿主接收（queued 是排进队列，等前面的回合结束按 FIFO 派发）
+    if (outcome.state === 'completed' || outcome.state === 'queued') {
       if (stagedQuote) {
-        useConversationQuoteStore
-          .getState()
-          .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+        const currentQuote =
+          useConversationQuoteStore.getState().byConversationId[stagedQuote.conversationId] ?? null
+        if (currentQuote?.pointer.messageId === stagedQuote.pointer.messageId) {
+          useConversationQuoteStore
+            .getState()
+            .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+        }
       }
-      if (!reconcile || visibleDraft.trim() === outcome.submittedText) {
+      if (
+        (!reconcile || visibleDraft.trim() === outcome.submittedText) &&
+        draftRef.current === visibleDraft
+      ) {
         setDraft('')
+        draftRef.current = ''
         if (textareaRef.current) textareaRef.current.style.height = 'auto'
       }
     }
@@ -99,7 +112,8 @@ export function ChatStream() {
     accountName: accounts[0]?.name ?? null,
     skuName: skus.find((sku) => sku.tier === 'S')?.name ?? null
   })
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId) && sendState !== 'uncertain'
+  // 在途回合时仍允许发送：宿主会把它排进输入队列，不等当前回合结束
+  const canSend = Boolean(draft.trim()) && Boolean(selectedProjectId) && sendState !== 'uncertain'
   const hasAgent = coordinatorHasAgent(runtimeBindings)
   const waitingForModelReply = sending && hasAgent
   const emptyStateHasAgent = !selectedProjectId || hasAgent
@@ -226,6 +240,14 @@ export function ChatStream() {
 
       <div className="px-4 pb-3.5 pt-1.5 shrink-0">
         <div className="chat-content-track mx-auto w-full">
+        <QueuedInputPanel
+          view={queuedInputs}
+          onCancel={(queueItemId) => {
+            if (selectedProjectId) {
+              void useBotStore.getState().cancelQueuedInput(selectedProjectId, queueItemId)
+            }
+          }}
+        />
         <ConversationComposer
           draft={draft}
           onDraftChange={(value) => {
@@ -241,6 +263,7 @@ export function ChatStream() {
           disabled={!selectedProjectId}
           canSend={canSend}
           sending={sending}
+          allowSendWhileSending
           isRunning={status?.state === 'running'}
           placeholder={
             selectedProjectId
