@@ -18,6 +18,7 @@ import {
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { approveRetroById, createObjectiveFromDraft, rejectRetroById } from '../okr/service'
 import { appendBotText, appendNeedsYou, openTaskAction, resumeAction } from './messages'
+import { confirmProposedWorkOrder } from './operating-tools'
 import { resolveTaskDependencies } from './dependency-gate'
 import type { BotTaskRunner } from './workflow'
 
@@ -489,6 +490,20 @@ export async function applyBotAction(
           store,
           projectId,
           `已记录你的意见${retro.reviewNote ? `：${retro.reviewNote}` : ''}。可在「目标」面板里对已结束的周期重新生成复盘，我会按新的口径重新评分。`
+        )
+      ]
+    }
+
+    case 'confirm_work_order': {
+      const orderId = action.orderId
+      if (!orderId) throw new Error('确认卡缺少工单标识，无法确认')
+      const result = confirmProposedWorkOrder(store, projectId, orderId, `wo-confirm-msg-${message.id}`)
+      if (result.alreadyConfirmed) return []
+      return [
+        appendBotText(
+          store,
+          projectId,
+          `工单基线已确认，当前状态 ${result.state}。`
         )
       ]
     }

@@ -1631,6 +1631,7 @@ export type BotMessageKind =
   | 'report'
   | 'retro'
   | 'summary'
+  | 'work_order'
 
 export type BotWorkflowState = 'idle' | 'planning' | 'running' | 'waiting' | 'paused'
 
@@ -1653,6 +1654,7 @@ export type BotActionType =
   | 'approve_retro'
   | 'reject_retro'
   | 'regenerate_plan'
+  | 'confirm_work_order'
 
 export interface BotAction {
   id: string
@@ -1663,6 +1665,8 @@ export interface BotAction {
   approvalId: string | null
   /** regenerate_plan 使用：保存原目标，重试时走显式规划入口而非猜测最近消息 */
   prompt?: string
+  /** confirm_work_order 指向待确认工单；其它动作省略。 */
+  orderId?: string | null
 }
 
 export interface BotMessage {

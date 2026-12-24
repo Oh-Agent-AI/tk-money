@@ -26,12 +26,12 @@ describe('宿主工具标签与工具定义同源（spec 管家动作化 §6.5�
     }
   })
 
-  it('两份定义合起来正好是十二个工具', () => {
+  it('两份定义合起来的工具数与标签表一致', () => {
     const defined = new Set<string>([
       ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
       ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name)
     ])
-    expect(defined.size).toBe(12)
-    expect(Object.keys(ADE_TOOL_LABELS)).toHaveLength(12)
+    expect(defined.size).toBe(ADE_MCP_TOOL_DEFINITIONS.length + ADE_BOT_TOOL_DEFINITIONS.length)
+    expect(Object.keys(ADE_TOOL_LABELS)).toHaveLength(defined.size)
   })
 })

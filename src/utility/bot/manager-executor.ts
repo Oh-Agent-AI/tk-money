@@ -43,6 +43,7 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { proposeWorkOrder, recordMetrics } from './operating-tools'
 import { qualityReworkLimitReason } from '../db/task-quality'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
@@ -88,7 +89,9 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'request_approval',
   'propose_memory',
   'team_member_invite',
-  'team_member_deactivate'
+  'team_member_deactivate',
+  'propose_work_order',
+  'record_metrics'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -435,6 +438,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return plan && plan.projectId === projectId ? plan.projectId : null
         }
         case 'propose_plan':
+        case 'propose_work_order':
+        case 'record_metrics':
           return targetRef === projectId ? projectId : null
         case 'team_member_invite':
           return targetRef === projectId ? projectId : null
@@ -462,6 +467,8 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         case 'propose_plan_patch':
           return getPlanConfirmation(store, action.payload.planId)?.version ?? null
         case 'propose_plan':
+        case 'propose_work_order':
+        case 'record_metrics':
           return targetRef === projectId ? 0 : null
         case 'team_member_invite':
           return targetRef === projectId ? 0 : null
@@ -921,6 +928,34 @@ function performManagerAction(
         text: `Manager 建议写入项目记忆：${action.payload.content}\n理由：${action.payload.rationale}`
       })
       return applied('已登记记忆提案，等待 CEO 确认')
+    }
+
+    case 'propose_work_order': {
+      const created = proposeWorkOrder(store, projectId, {
+        content: action.payload.content ?? action.payload
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已起草工单 ${created.orderId}，状态 ${created.state}，等待 CEO 确认`,
+          data: created
+        },
+        wakeWorkflow: false
+      }
+    }
+
+    case 'record_metrics': {
+      const recorded = recordMetrics(store, projectId, action.payload)
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已写入 ${recorded.imported} 条指标，未给字段保持未知`,
+          data: recorded
+        },
+        wakeWorkflow: false
+      }
     }
 
     case 'team_member_invite':

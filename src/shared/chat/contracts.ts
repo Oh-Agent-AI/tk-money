@@ -81,6 +81,7 @@ export type ChatBlock =
   | { kind: 'thought'; text: string; collapsedByDefault: true }
   | { kind: 'plan'; sourceMessageId: string }
   | { kind: 'approval'; sourceMessageId: string }
+  | { kind: 'work_order'; sourceMessageId: string }
   | {
       kind: 'runtime_permission'
       sessionId: string

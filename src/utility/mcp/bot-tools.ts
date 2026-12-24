@@ -14,7 +14,9 @@ export const ADE_BOT_TOOL_NAMES = [
   'ade_status_report',
   'ade_execution_pause',
   'ade_execution_resume',
-  'ade_project_read'
+  'ade_project_read',
+  'ade_work_order_propose',
+  'ade_metrics_record'
 ] as const
 
 export type AdeBotToolName = (typeof ADE_BOT_TOOL_NAMES)[number]
@@ -349,12 +351,60 @@ export const AdeProjectReadArgsSchema = z
   })
   .strict()
 
+export const AdeWorkOrderProposeArgsSchema = z
+  .object({
+    content: z.record(z.unknown()).optional(),
+    title: z.string().optional(),
+    ownerId: z.string().optional(),
+    planId: z.string().nullable().optional(),
+    originalRef: z.record(z.unknown()).optional(),
+    intent: z.record(z.unknown()).optional(),
+    constraints: z.array(z.unknown()).optional(),
+    criteria: z.array(z.unknown()).optional(),
+    deadline: z.string().nullable().optional(),
+    timezone: z.string().nullable().optional(),
+    pendingAuthorizations: z.array(z.string()).optional(),
+    notes: z.string().nullable().optional()
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (!value.content && !value.title) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '必须提供 content，或至少提供 title 与工单提案字段'
+      })
+    }
+  })
+
+export const AdeMetricsRecordArgsSchema = z
+  .object({
+    csvText: z.string().optional(),
+    fileName: z.string().optional(),
+    timezone: z.string().optional(),
+    observation: z.record(z.unknown()).optional(),
+    rows: z.array(z.record(z.unknown())).optional()
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const modes = [Boolean(value.csvText?.trim()), value.observation !== undefined, value.rows !== undefined].filter(
+      Boolean
+    ).length
+    if (modes !== 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'csvText、observation、rows 必须三选一'
+      })
+    }
+  })
+
 const ADE_BOT_TOOL_ARGS_SCHEMAS: Record<AdeBotToolName, z.ZodType<unknown>> = {
   ade_goal_propose: AdeGoalProposeArgsSchema,
   ade_status_report: AdeNoArgsSchema,
   ade_execution_pause: AdeNoArgsSchema,
   ade_execution_resume: AdeNoArgsSchema,
-  ade_project_read: AdeProjectReadArgsSchema
+  ade_project_read: AdeProjectReadArgsSchema,
+  ade_work_order_propose: AdeWorkOrderProposeArgsSchema,
+  ade_metrics_record: AdeMetricsRecordArgsSchema
 }
 
 const ADE_BOT_TOOL_ARGS_HINTS: Record<AdeBotToolName, string> = {
@@ -367,7 +417,11 @@ const ADE_BOT_TOOL_ARGS_HINTS: Record<AdeBotToolName, string> = {
   ade_execution_resume:
     '本工具没有参数；不要携带任何键，按 problems 修正后重新调用即可。',
   ade_project_read:
-    'section 只接受 facts / memory / todos / all（可省略，默认 all）；按 problems 修正后重新调用即可。'
+    'section 只接受 facts / memory / todos / all（可省略，默认 all）；按 problems 修正后重新调用即可。',
+  ade_work_order_propose:
+    '提交工单提案内容：可传 content 对象，或直接传 title / originalRef / intent / criteria 等字段。不要传 confirm。工单会停在待确认，必须由人点确认。',
+  ade_metrics_record:
+    'csvText、observation、rows 三选一。不要传 source。空字段保持未知，不要写成 0。内容级指标需要已登记发布。'
 }
 
 export interface AdeBotToolArgsProblem {
@@ -459,6 +513,40 @@ export const ADE_BOT_TOOL_DEFINITIONS: readonly AdeMcpToolDefinition[] = [
       },
       additionalProperties: false
     }
+  },
+  {
+    name: 'ade_work_order_propose',
+    action: ADE_MCP_ACTIONS.botWorkOrderPropose,
+    description:
+      '根据 CEO 在对话中提出的经营承诺起草工单。宿主校验后写入待确认提案，并在项目聊天放出确认卡。你不能确认自己的提案；确认前不会派发任务。写入后请用 ade_work_order_read 回读库里的状态。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'object', description: '完整的 WorkOrderProposalContent；也可把字段摊在顶层' },
+        title: { type: 'string', description: '工单标题' },
+        originalRef: { type: 'object', description: '承诺原话，至少含 quote' },
+        intent: { type: 'object', description: 'summary 与 expectedOutcome' },
+        criteria: { type: 'array', description: '验收条件，至少一条 required' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ade_metrics_record',
+    action: ADE_MCP_ACTIONS.botMetricsRecord,
+    description:
+      '把 CEO 给出的 CSV 文本、结构化行或一条口述观测写入指标快照。来源由宿主记录，不要传 source。空字段保持未知，不写成 0。写入本身不会把经营目标标为达成。写入后请再读项目或工单数据，用库里的值回复。含花费的回执只进入管理受众。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        csvText: { type: 'string', description: 'CSV 文本；来源记为 csv' },
+        fileName: { type: 'string', description: '可选文件名，写入 evidenceRef' },
+        timezone: { type: 'string', description: '缺省时区' },
+        observation: { type: 'object', description: '人明确口述的单条观测；来源记为 manual' },
+        rows: { type: 'array', description: '结构化多行；来源记为 csv' }
+      },
+      additionalProperties: false
+    }
   }
 ]
 
@@ -489,6 +577,27 @@ export type AdeProjectReadOutcome =
   | { status: 'content'; content: string; truncated: boolean }
   | { status: 'error'; reason: string }
 
+export type AdeWorkOrderProposeOutcome =
+  | {
+      status: 'pending_confirmation'
+      orderId: string
+      proposalId: string
+      state: string
+      title: string
+      quote: string
+      messageId: string
+    }
+  | { status: 'error'; reason: string }
+
+export type AdeMetricsRecordOutcome =
+  | {
+      status: 'recorded'
+      imported: number
+      failed: Array<{ row: number; message: string }>
+      snapshots: unknown[]
+    }
+  | { status: 'error'; reason: string }
+
 export interface AdeBotToolHandlers {
   goalPropose(
     projectId: string,
@@ -505,6 +614,14 @@ export interface AdeBotToolHandlers {
     projectId: string,
     args: { section?: AdeProjectReadSection }
   ): Promise<AdeProjectReadOutcome> | AdeProjectReadOutcome
+  workOrderPropose(
+    projectId: string,
+    args: Record<string, unknown>
+  ): Promise<AdeWorkOrderProposeOutcome> | AdeWorkOrderProposeOutcome
+  metricsRecord(
+    projectId: string,
+    args: Record<string, unknown>
+  ): Promise<AdeMetricsRecordOutcome> | AdeMetricsRecordOutcome
   // Workflow 管家工具（V1.5-05C）：全部经 workflow-host 的登记处操作本项目唯一的协调器
   workflowStatus(
     projectId: string,
@@ -548,6 +665,10 @@ export async function callAdeBotTool(
       const section = args.section as AdeProjectReadSection | undefined
       return handlers.projectRead(projectId, section ? { section } : {})
     }
+    case 'ade_work_order_propose':
+      return handlers.workOrderPropose(projectId, args)
+    case 'ade_metrics_record':
+      return handlers.metricsRecord(projectId, args)
   }
 }
 

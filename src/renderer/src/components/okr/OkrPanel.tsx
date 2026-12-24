@@ -8,7 +8,6 @@ import { memoryEntrySourceLabel } from '@renderer/components/bot/bot-memory-help
 import { CycleActions, CycleHeader } from './OkrCycleHeader'
 import { KeyResultList } from './KeyResultList'
 import { ProjectCostPanel } from './ProjectCostPanel'
-import { OkrMetricForm } from './OkrMetricForm'
 import { RetroList } from './RetroList'
 
 const FLASH_AUTO_DISMISS_MS = 4000
@@ -16,8 +15,6 @@ const FLASH_AUTO_DISMISS_MS = 4000
 export function OkrPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const project = useAdeStore((s) => s.projects.find((item) => item.id === s.selectedProjectId))
-  const accounts = useAdeStore((s) => s.accounts)
-  const skus = useAdeStore((s) => s.skus)
   const setCenterView = useAdeStore((s) => s.setCenterView)
 
   const overview = useOkrStore((s) => s.overview)
@@ -73,7 +70,7 @@ export function OkrPanel() {
           <Target className="w-7 h-7 text-fg-muted mx-auto" />
           <p className="text-xs text-fg-subtle leading-relaxed">
             这个项目还没有目标。在对话里下达目标后，Bot
-            会随计划提出本周期 OKR 草案，确认计划即生效；之后可以在这里录入平台数据、看评分和复盘。
+            会随计划提出本周期 OKR 草案，确认计划即生效。指标由管家根据你在对话里给出的事实写入，这里只读查看评分和复盘。
           </p>
           <button
             type="button"
@@ -122,16 +119,9 @@ export function OkrPanel() {
           <CycleActions objectiveId={objective.id} saving={saving} onFeedback={setFlash} />
         )}
 
-        {objective.status === 'active' && (
-          <OkrMetricForm
-            key={selectedProjectId}
-            projectId={selectedProjectId}
-            accounts={accounts}
-            skus={skus}
-            saving={saving}
-            onFeedback={setFlash}
-          />
-        )}
+        <p className="text-[11px] leading-relaxed text-fg-subtle">
+          指标请在项目聊天里交给管家记录。未采集的字段保持未知，不会显示成 0。导入或口述写入本身不会把经营目标标为达成。
+        </p>
 
         {costPanel}
 

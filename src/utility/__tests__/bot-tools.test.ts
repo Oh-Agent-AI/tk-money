@@ -268,8 +268,10 @@ describe('管家级工具的定义与参数校验', () => {
       'ade_execution_pause',
       'ade_execution_resume',
       'ade_goal_propose',
+      'ade_metrics_record',
       'ade_project_read',
-      'ade_status_report'
+      'ade_status_report',
+      'ade_work_order_propose'
     ])
     for (const tool of ADE_BOT_TOOL_DEFINITIONS) {
       expect(tool.description.trim().length).toBeGreaterThan(0)
@@ -323,12 +325,14 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_execution_pause',
       'ade_execution_resume',
       'ade_goal_propose',
+      'ade_metrics_record',
       'ade_project_read',
       'ade_status_report',
       'ade_team_list_members',
       'ade_team_read_messages',
       'ade_team_send_message',
       'ade_work_get_progress',
+      'ade_work_order_propose',
       'ade_work_order_read',
       'ade_workspace_read'
     ])

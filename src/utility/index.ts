@@ -2101,8 +2101,11 @@ export function createUtilityRuntime(options?: {
         )
       }
 
-      case IPC_CHANNELS.OKR_RECORD_METRIC:
-        return okr.recordMetric(unwrapSingle<RecordMetricInput>(params))
+      case IPC_CHANNELS.OKR_RECORD_METRIC: {
+        const input = unwrapSingle<RecordMetricInput>(params)
+        const { source: _ignoredSource, ...safeInput } = input
+        return okr.recordMetric(safeInput, 'manual')
+      }
 
       case IPC_CHANNELS.OKR_EVALUATE: {
         const kind = asRecord(params)?.kind

@@ -3,7 +3,7 @@ import type { ChatMessage } from './contracts'
 export type ProjectGroupMessageFilter = 'all' | 'discuss' | 'cards' | 'updates'
 
 const CARD_KINDS = new Set([
-  'plan', 'approval', 'runtime_permission', 'handoff', 'artifact_refs',
+  'plan', 'approval', 'work_order', 'runtime_permission', 'handoff', 'artifact_refs',
   'retrospective', 'summary'
 ])
 // 进展汇报与执行报告属于任务动态；复盘/总结卡保留在正式卡片。

@@ -1,7 +1,7 @@
 ---
 id: platform-tiktok
 name: TikTok SEA Platform Playbook
-description: Southeast Asia TikTok Shop account structure (1+4 Official/Marketing 0-follower vs Affiliate thresholds), stage transitions, AI content disclosure, and publish guardrails.
+description: Southeast Asia TikTok Shop account structure (1+4 Official/Marketing 0-follower vs Affiliate thresholds), stage transitions, AI content disclosure, and the implemented human-publish path.
 scope: platform
 platforms: [tiktok]
 stages: [setup, warmup, limited, selling, scaling]
@@ -31,16 +31,18 @@ stages: [setup, warmup, limited, selling, scaling]
 - `scaling`：高潜素材进入投流建议流程（MVP 阶段仅输出投流建议单，`canSpendAds: false`，禁止自动花钱）。
 - `paused`：遇到验证码、限流、违规警告时立即冻结所有写与发布操作，触发 `Needs you` 人工介入。
 
-## 3. 发布步骤与护栏（Studio 预填 + 人工确认）
-1. **合规门控前置**：所有成片必须先通过 `compliance_dedup_hash` 去重哈希校验与 `compliance_vlm_audit` VLM 终审。
+## 3. 发布步骤与护栏（审批后由人发布）
+1. **合规门控前置**：所有成片必须先通过已实现的合规检查与人工验收。
 2. **AI 内容披露（AI-Generated Content Disclosure）**：
    - 凡包含 AI 生成人像、AI 场景替换或合成口播的视频，**必须勾选 TikTok "AI-generated content" 披露标签**。
    - 严禁伪造真人实拍背书或遮挡 AI 标识。
 3. **发布节奏控制**：
    - 严格遵守账号配置的 `dailyPublishLimit` 与 `minPublishIntervalMin`（默认间隔 ≥ 120 分钟），避免高频集中上传触发风控。
-4. **半自动发布流程**：
-   - `channel_tiktok` 调用 `tiktok_studio_prefill` 填写标题、话题标签、挂车商品（若 `canAttachProduct=true`）与 AI 披露开关，停在最终发布按钮前并截图。
-   - 触发 `publish_confirm` 审批卡，经人工点击确认后才允许执行 `tiktok_studio_publish`。
+4. **当前已实现路径**：
+   - 审批通过后由人在平台手工发布。
+   - 人回填发布链接和内容 ID，宿主登记发布记录。
+   - 指标由管家 Tool 写入（口述观测或 CSV），人不必填目标页表单。未给的字段保持未知。
+   - `tiktok_studio_prefill`、`tiktok_studio_publish`、`tiktok_metrics_fetch` 仍是未实现备注，现在不能调用。
 
 ## 4. 必做检查
 - [ ] 账号分区与代理 IP 归属地与目标 SEA 站点一致。
@@ -54,6 +56,7 @@ stages: [setup, warmup, limited, selling, scaling]
 - 禁止多账号共用同一 Cookie 分区或同一出口代理导致关联封号。
 - 禁止搬运竞品原片帧或未做差异化改写的同质模板视频。
 - 禁止在验证码、2FA 或风控弹窗出现时尝试脚本绕过，必须立即暂停并上报 `captcha_or_2fa`。
+- 禁止把未实现的 Studio / 拉数工具写成当前可调用能力。
 
 ## 6. 输出格式
 ```json
@@ -65,7 +68,8 @@ stages: [setup, warmup, limited, selling, scaling]
   "productAttachment": { "enabled": false, "skuId": null },
   "caption": "",
   "hashtags": [],
-  "prefillScreenshotPath": "",
+  "publishedUrl": "",
+  "platformContentId": "",
   "readyForApproval": true
 }
 ```

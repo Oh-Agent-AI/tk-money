@@ -13,6 +13,7 @@ import { SystemNoticeLine } from './SystemNoticeLine'
 import { SummaryDividerRow } from './SummaryDividerRow'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { PlanMessageCard } from './PlanMessageCard'
+import { WorkOrderConfirmCard } from './WorkOrderConfirmCard'
 import {
   BusinessApprovalCard,
   DocumentBotCard,
@@ -121,6 +122,20 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
           acted={isBotActed(bot)}
           acting={props.acting ?? false}
           onOpenTask={props.onOpenTask}
+        />
+      )
+    }
+
+    case 'work_order': {
+      const bot = resolveBot(block.sourceMessageId)
+      if (!bot || bot.kind !== 'work_order') {
+        return <SystemNoticeLine text="工单确认卡原记录不存在或当前不可见" />
+      }
+      return (
+        <WorkOrderConfirmCard
+          message={bot}
+          acted={isBotActed(bot)}
+          acting={props.acting ?? false}
         />
       )
     }
