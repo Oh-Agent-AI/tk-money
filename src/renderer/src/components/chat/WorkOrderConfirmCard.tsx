@@ -3,7 +3,7 @@ import type { BotMessage } from '@shared/contracts'
 import type { WorkOrderDetailView } from '@shared/work-order-view-contracts'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { BotActionButton } from '../bot/BotActionButton'
-import { BotTextBody } from './BotTextBody'
+import { ChatMarkdown } from './ChatMarkdown'
 import { KindChip, WithAttribution } from './ChatMessageParts'
 import { ChatCardAccent } from './ChatMessageSurface'
 import {
@@ -90,7 +90,7 @@ export function WorkOrderConfirmCard({
           )}
         </div>
         <div className="text-sm text-foreground leading-relaxed">
-          <BotTextBody text={message.text} />
+          <ChatMarkdown text={message.text} />
         </div>
         {detail && (
           <div className="space-y-1 text-[11px] text-fg-subtle">

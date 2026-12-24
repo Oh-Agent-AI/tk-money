@@ -5,7 +5,7 @@ import { ROLE_META, TASK_STATUS_META } from '@renderer/components/task-card/meta
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { BotActionButton } from '../bot/BotActionButton'
-import { BotTextBody } from './BotTextBody'
+import { ChatMarkdown } from './ChatMarkdown'
 import { KindChip, ReportChip, RetroChip, WithAttribution } from './ChatMessageParts'
 import { ChatCardAccent } from './ChatMessageSurface'
 import { SystemNoticeLine } from './SystemNoticeLine'
@@ -101,7 +101,7 @@ export function BusinessApprovalCard({
           <KindChip label="需要你决策" />
         </div>
         <div className="text-sm text-foreground leading-relaxed">
-          <BotTextBody text={message.text} />
+          <ChatMarkdown text={message.text} />
         </div>
         <BotCardActions message={message} acted={acted} acting={acting} onOpenTask={onOpenTask} />
       </article>
@@ -149,7 +149,7 @@ export function ProgressCardView({
             </span>
           )}
         </div>
-        <p className="text-xs text-fg-subtle leading-relaxed whitespace-pre-wrap">{message.text}</p>
+        <ChatMarkdown text={message.text} className="text-xs text-fg-subtle leading-relaxed" />
       </div>
     </WithAttribution>
   )
@@ -174,7 +174,7 @@ export function DocumentBotCard({
         <div className="flex items-center gap-2">
           {variant === 'report' ? <ReportChip /> : <RetroChip />}
         </div>
-        <BotTextBody text={message.text} />
+        <ChatMarkdown text={message.text} />
         <BotCardActions message={message} acted={acted} acting={acting} onOpenTask={onOpenTask} />
       </div>
     </WithAttribution>

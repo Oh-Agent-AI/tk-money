@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Loader2, Terminal } from 'lucide-react'
 import { liveTurnTextPreview, stageLabel, type LiveTurnState } from '@renderer/store/live-turn'
+import { ChatMarkdown } from './ChatMarkdown'
 import { ThoughtDisclosure } from './ThoughtDisclosure'
 
 /**
@@ -66,12 +67,7 @@ export function LiveTurnBlock({
         )}
 
         {preview.trim().length > 0 && (
-          <div
-            data-testid="live-turn-text"
-            className="chat-body whitespace-pre-wrap break-words text-chat-foreground-strong"
-          >
-            {preview}
-          </div>
+          <ChatMarkdown text={preview} streaming testId="live-turn-text" />
         )}
 
         {turn.tools.length > 0 && (
