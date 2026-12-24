@@ -154,7 +154,7 @@ describe('agent session store', () => {
   })
 
   it('upgrades a v10 database to v11 and reads legacy sessions as panel', () => {
-    expect(SCHEMA_VERSION).toBe(53)
+    expect(SCHEMA_VERSION).toBe(58)
     const dbPath = join(makeTempDir('agent-session-store-'), 'ade.db')
 
     const first = new AdeStore(dbPath)
@@ -170,6 +170,8 @@ describe('agent session store', () => {
       sessionId = session.id
       first.appendAgentSessionEvent(sessionId, 'text', { text: '升级前' })
       // 把库降回 v10：去掉 surface 列和 v11 迁移记录，模拟旧版应用留下的库
+      first.db.exec('DROP INDEX IF EXISTS ux_agent_sessions_active_owner')
+      first.db.exec('DROP INDEX IF EXISTS idx_agent_sessions_owner')
       first.db.exec('ALTER TABLE agent_sessions DROP COLUMN surface')
       first.db.prepare('DELETE FROM schema_migrations WHERE version = 11').run()
     } finally {

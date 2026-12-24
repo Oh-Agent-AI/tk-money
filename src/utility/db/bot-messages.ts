@@ -6,6 +6,7 @@ import type {
   BotPreFlightIssue,
   PlanPreview
 } from '../../shared/contracts'
+import { parseMessageAudience, type MessageAudience } from '../../shared/orchestrator-audience'
 import { newId, nowIso, parseJsonArray, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -24,7 +25,9 @@ export function rowToBotMessage(row: SqlRow): BotMessage {
     createdAt: String(row.created_at),
     actedAt: row.acted_at == null ? null : String(row.acted_at),
     retrospectiveId: row.retro_id == null ? null : String(row.retro_id),
-    generatedBy: row.generated_by == null ? null : String(row.generated_by)
+    generatedBy: row.generated_by == null ? null : String(row.generated_by),
+    conversationKey: row.conversation_key == null ? null : String(row.conversation_key),
+    audience: parseMessageAudience(row.audience, 'private')
   } satisfies BotMessage
 }
 
@@ -52,18 +55,24 @@ export interface CreateBotMessageInput {
   /** 由外部 Agent 生成时写“Agent · 模型”；内置规则生成的消息不传（null） */
   generatedBy?: string | null
   createdAt?: string
+  /** 缺省 private 且不进入当前会话，避免漏标被当成公开内容。业务写入走 appendManagerMessage。 */
+  audience?: MessageAudience
+  conversationKey?: string | null
 }
 
 export function createBotMessage(store: AdeStore, input: CreateBotMessageInput): BotMessage {
   const id = newId('msg')
   const createdAt = input.createdAt ?? nowIso()
+  const audience = input.audience ?? 'private'
+  const conversationKey = input.conversationKey === undefined ? null : input.conversationKey
 
   store.db
     .prepare(
       `INSERT INTO bot_messages (
         id, project_id, role, kind, text, plan_json, pre_flight_json,
-        actions_json, task_id, run_id, retro_id, generated_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        actions_json, task_id, run_id, retro_id, generated_by, created_at,
+        conversation_key, audience
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -78,7 +87,9 @@ export function createBotMessage(store: AdeStore, input: CreateBotMessageInput):
       input.runId ?? null,
       input.retrospectiveId ?? null,
       input.generatedBy ?? null,
-      createdAt
+      createdAt,
+      conversationKey,
+      audience
     )
 
   return getBotMessage(store, id)!

@@ -1,6 +1,13 @@
 import { create } from 'zustand'
 import type { BotMessage } from '@shared/contracts'
 import {
+  audienceAtLeast,
+  DEFAULT_USER_MESSAGE_AUDIENCE,
+  parseMessageAudience,
+  type MessageAudience
+} from '@shared/orchestrator-audience'
+import { beginTeamManagerTurn, endTeamManagerTurn } from './useBotStore'
+import {
   TEAM_MAX_MENTIONS,
   TEAM_PAGE_SIZE,
   type TeamMemberView,
@@ -13,13 +20,48 @@ export const TEAM_SYNC_POLL_MS = 3_000
 export const TEAM_CHANGE_PAGE_LIMIT = 200
 export const TEAM_MAX_PAGE_ROUNDS = 20
 
+export interface TeamFailedAttempt {
+  clientRequestId: string
+  fingerprint: string
+  payload: TeamSend
+}
+
 export interface TeamDraftSession {
   draft: string
   selectedMentionIds: string[]
   requestReply: boolean
   replyToId: string | null
   taskId: string | null
-  lastFailedAttempt: { clientRequestId: string; fingerprint: string } | null
+  audience: MessageAudience
+  audienceFloor: MessageAudience
+  lastFailedAttempt: TeamFailedAttempt | null
+  uncertainAttempts: TeamFailedAttempt[]
+}
+
+export const PRIVATE_COMPOSER_HINT =
+  'Agent 看不到；公开回合不会参考；确认计划后，任务内容会对执行成员可见。'
+
+export function composerAudienceLabel(audience: MessageAudience): string {
+  if (audience === 'private') return '私密 · 仅你与管家可见'
+  if (audience === 'control') return '管理 · 仅你与管家可见'
+  return '团队可见'
+}
+
+export function messageAudienceLabel(audience: MessageAudience | null | undefined): string | null {
+  if (audience === 'private') return '私密 · 仅你与管家可见'
+  if (audience === 'control') return '管理 · 仅你与管家可见'
+  return null
+}
+
+export function isUserProjectChatMessage(message: TeamMessageView, projectId?: string | null): boolean {
+  if (projectId != null && message.projectId !== projectId) return false
+  if (message.visibility === 'project' && message.publishedToProjectAt !== null) return true
+  const audience = parseMessageAudience(message.audience, 'team')
+  return (
+    (audience === 'control' || audience === 'private') &&
+    message.visibility === 'restricted' &&
+    message.taskId == null
+  )
 }
 
 export type TeamAuthorKind = 'user' | 'manager' | 'agent' | 'system'
@@ -46,8 +88,7 @@ export function isVisibleProjectMessage(
   message: TeamMessageView,
   projectId?: string | null
 ): boolean {
-  if (projectId != null && message.projectId !== projectId) return false
-  return message.visibility === 'project' && message.publishedToProjectAt !== null
+  return isUserProjectChatMessage(message, projectId)
 }
 
 export function mergeTeamMessages(
@@ -74,7 +115,7 @@ export function resolveExplicitMentionIds(
   members: readonly TeamMemberView[]
 ): string[] {
   const activeIds = new Set(
-    members.filter((m) => m.status === 'active').map((m) => m.id)
+    members.filter((m) => m.status === 'active' && m.kind === 'agent').map((m) => m.id)
   )
   const unique: string[] = []
   for (const id of selectedMentionIds) {
@@ -93,16 +134,23 @@ export function buildTeamSendInput(input: {
   requestReply?: boolean
   replyToId?: string | null
   taskId?: string | null
+  audience?: MessageAudience
+  replyAudience?: MessageAudience | null
 }): TeamSend {
   const mentionIds = resolveExplicitMentionIds(input.mentionIds ?? [], input.members)
   const replyToId = input.replyToId?.trim() || null
   const taskId = input.taskId?.trim() || null
+  const requested = input.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE
+  const audience = input.replyAudience
+    ? audienceAtLeast(requested, input.replyAudience)
+    : requested
   return {
     projectId: input.projectId,
     clientRequestId: input.clientRequestId,
     operationKind: 'message',
     text: input.text.trim(),
     mode: 'discuss',
+    audience,
     ...(mentionIds.length > 0 ? { mentionIds } : {}),
     ...(mentionIds.length > 0 && input.requestReply === true ? { requestReply: true } : {}),
     ...(replyToId ? { replyToId } : {}),
@@ -223,7 +271,10 @@ function emptyDraftSession(): TeamDraftSession {
     requestReply: false,
     replyToId: null,
     taskId: null,
-    lastFailedAttempt: null
+    audience: DEFAULT_USER_MESSAGE_AUDIENCE,
+    audienceFloor: 'team',
+    lastFailedAttempt: null,
+    uncertainAttempts: []
   }
 }
 
@@ -291,6 +342,8 @@ interface TeamStoreState extends TeamDraftSession {
   toggleMention: (memberId: string) => void
   setRequestReply: (requestReply: boolean) => void
   setReplyTo: (replyToId: string | null) => void
+  setAudience: (audience: MessageAudience) => void
+  setQuoteAudienceFloor: (audience: MessageAudience | null) => void
   setTaskContext: (taskId: string | null) => void
   clearSendFeedback: () => void
   send: (reconcile?: boolean) => Promise<TeamReceipt | null>
@@ -320,6 +373,7 @@ const initialState = {
 
 const draftSessions = new Map<string, TeamDraftSession>()
 let openGeneration = 0
+let sendAttemptSeq = 0
 let pendingSyncAgain = false
 
 export const useTeamStore = create<TeamStoreState>((set, get) => {
@@ -384,7 +438,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           requestReply: s.requestReply,
           replyToId: s.replyToId,
           taskId: s.taskId,
-          lastFailedAttempt: s.lastFailedAttempt
+          audience: s.audience,
+          audienceFloor: s.audienceFloor,
+          lastFailedAttempt: s.lastFailedAttempt,
+          uncertainAttempts: s.uncertainAttempts
         })
       }
       const gen = ++openGeneration
@@ -392,7 +449,10 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         set({ ...initialState, botMessagesById: {} })
         return
       }
-      const restored = draftSessions.get(projectId) ?? emptyDraftSession()
+      const restored = {
+        ...emptyDraftSession(),
+        ...(draftSessions.get(projectId) ?? {})
+      }
       set({
         ...initialState,
         projectId,
@@ -606,7 +666,8 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
       const member = get().members.find((m) => m.id === memberId)
       const current = get().selectedMentionIds
       const removing = current.includes(memberId)
-      if (!removing && member?.status !== 'active') return
+      if (!removing && (member?.status !== 'active' || member.kind !== 'agent')) return
+      if (!removing && get().audience === 'private') return
       const next = removing
         ? current.filter((id) => id !== memberId)
         : resolveExplicitMentionIds([...current, memberId], get().members)
@@ -630,37 +691,90 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
     },
 
     setReplyTo: (replyToId) => {
-      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
-      set({ replyToId, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+      const parent = replyToId ? get().messages.find((m) => m.id === replyToId) : null
+      const floor = parent ? parseMessageAudience(parent.audience, 'team') : 'team'
+      const nextAudience = audienceAtLeast(get().audience, floor)
+      set({
+        replyToId,
+        audienceFloor: floor,
+        audience: nextAudience,
+        ...(nextAudience === 'private' ? { selectedMentionIds: [], requestReply: false } : {})
+      })
+    },
+
+    setAudience: (audience) => {
+      const next = audienceAtLeast(audience, get().audienceFloor)
+      set({
+        audience: next,
+        ...(next === 'private' ? { selectedMentionIds: [], requestReply: false } : {})
+      })
+    },
+
+    setQuoteAudienceFloor: (audience) => {
+      const floor = audience ?? 'team'
+      const nextAudience = audienceAtLeast(get().audience, floor)
+      set({
+        audienceFloor: get().replyToId ? audienceAtLeast(get().audienceFloor, floor) : floor,
+        audience: nextAudience,
+        ...(nextAudience === 'private' ? { selectedMentionIds: [], requestReply: false } : {})
+      })
     },
 
     setTaskContext: (taskId) => {
-      const wasUncertain = get().lastReceipt?.sendState === 'uncertain'
-      set({ taskId, ...(wasUncertain ? { sendError: null, lastReceipt: null, lastSentTaskId: null } : {}) })
+      set({ taskId })
     },
 
-    clearSendFeedback: () => set({ sendError: null, lastReceipt: null, lastSentTaskId: null }),
+    clearSendFeedback: () => {
+      const current = get()
+      if (current.lastReceipt?.sendState === 'uncertain' || current.uncertainAttempts.length > 0) return
+      set({ sendError: null, lastReceipt: null, lastSentTaskId: null })
+    },
 
     send: async (reconcile = false) => {
       const projectId = get().projectId
-      if (get().lastReceipt?.sendState === 'uncertain' && !reconcile) return get().lastReceipt
-      const text = get().draft.trim()
+      const failed = get().lastFailedAttempt
+      const snapshot = reconcile ? failed?.payload ?? null : null
+      if ((get().lastReceipt?.sendState === 'uncertain' || get().uncertainAttempts.length > 0) && !reconcile) {
+        return get().lastReceipt
+      }
+      const text = (snapshot?.text ?? get().draft).trim()
       if (!projectId || !text || get().sending || !window.ade?.team) return null
 
       const gen = openGeneration
-      const normalizedMentionIds = resolveExplicitMentionIds(
-        get().selectedMentionIds,
-        get().members
-      )
-      if (normalizedMentionIds.length !== get().selectedMentionIds.length) {
+      const normalizedMentionIds = snapshot
+        ? [...(snapshot.mentionIds ?? [])]
+        : resolveExplicitMentionIds(get().selectedMentionIds, get().members)
+      if (!snapshot && normalizedMentionIds.length !== get().selectedMentionIds.length) {
         set({ sendError: '所选成员已不可用，请移除后重新选择' })
         return null
       }
-      const draftSnapshot = get().draft
-      const sentTaskId = get().taskId
-      const sentReplyToId = get().replyToId
+      const draftSnapshot = snapshot
+        ? (get().draft.trim() === text ? get().draft : '')
+        : get().draft
+      const sentTaskId = snapshot ? snapshot.taskId ?? null : get().taskId
+      const sentReplyToId = snapshot ? snapshot.replyToId ?? null : get().replyToId
       const sentMentionsKey = JSON.stringify(normalizedMentionIds)
-      const requestReply = get().requestReply
+      const requestReply = snapshot ? snapshot.requestReply === true : get().requestReply
+      const sentAudience = snapshot
+        ? snapshot.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE
+        : audienceAtLeast(
+            get().audience,
+            (() => {
+              const parent = sentReplyToId ? get().messages.find((m) => m.id === sentReplyToId) : null
+              return parent ? parseMessageAudience(parent.audience, 'team') : get().audienceFloor
+            })()
+          )
+      const replyAudience = snapshot
+        ? sentAudience
+        : (() => {
+            const parent = sentReplyToId ? get().messages.find((m) => m.id === sentReplyToId) : null
+            return parent ? parseMessageAudience(parent.audience, 'team') : get().audienceFloor
+          })()
+      const sentAudienceFloor = snapshot ? sentAudience : get().audienceFloor
+      if (sentAudience === 'private' && normalizedMentionIds.length > 0) {
+        set({ sendError: '仅 Manager 可见的消息不能同时 @Agent' })
+        return null
+      }
       const buildPayload = (requestId: string): TeamSend =>
         buildTeamSendInput({
           projectId,
@@ -670,26 +784,133 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           members: get().members,
           requestReply,
           replyToId: sentReplyToId,
-          taskId: sentTaskId
+          taskId: sentTaskId,
+          audience: sentAudience,
+          replyAudience
         })
       const { clientRequestId: _omit, ...rest } = buildPayload('fingerprint')
       void _omit
-      const fingerprint = JSON.stringify(rest)
-      const failed = get().lastFailedAttempt
-      if (reconcile && (!failed || failed.fingerprint !== fingerprint)) {
+      const builtFingerprint = JSON.stringify(rest)
+      if (reconcile && !failed) {
+        set({ sendError: '没有可核对的未决请求' })
+        return get().lastReceipt
+      }
+      if (reconcile && !snapshot && failed!.fingerprint !== builtFingerprint) {
         set({ sendError: '当前正文或目标已变化，不能作为原请求核对；请明确作为新消息发送' })
         return get().lastReceipt
       }
+      const fingerprint = snapshot ? failed!.fingerprint : builtFingerprint
       const clientRequestId =
-        failed && failed.fingerprint === fingerprint
-          ? failed.clientRequestId
-          : newTeamClientRequestId()
-      const payload = buildPayload(clientRequestId)
+        reconcile
+          ? failed!.clientRequestId
+          : failed && failed.fingerprint === builtFingerprint
+            ? failed.clientRequestId
+            : newTeamClientRequestId()
+      const payload = snapshot ?? buildPayload(clientRequestId)
+      const attemptId = ++sendAttemptSeq
+      const startedAt = Date.now()
+      let acknowledged = false
+
+      const clearSubmittedDraft = (): void => {
+        const current = get()
+        const draftUnchanged = current.draft === draftSnapshot || current.draft === ''
+        const taskUnchanged = current.taskId === sentTaskId
+        const replyUnchanged = current.replyToId === sentReplyToId
+        const mentionsUnchanged =
+          JSON.stringify(resolveExplicitMentionIds(current.selectedMentionIds, current.members)) ===
+          sentMentionsKey
+        set((state) => ({
+          sending: false,
+          sendError: state.uncertainAttempts.length > 0
+            ? `仍有 ${state.uncertainAttempts.length} 条请求回执未确认，请继续核对`
+            : null,
+          ...(draftUnchanged ? { draft: '' } : {}),
+          ...(draftUnchanged && taskUnchanged ? { taskId: null } : {}),
+          ...(draftUnchanged && replyUnchanged ? { replyToId: null } : {}),
+          ...(draftUnchanged && mentionsUnchanged
+            ? { selectedMentionIds: [], requestReply: false }
+            : {}),
+          ...(draftUnchanged && replyUnchanged
+            ? { audience: DEFAULT_USER_MESSAGE_AUDIENCE, audienceFloor: 'team' as const }
+            : {})
+        }))
+      }
+
+      const restoreFailedDraft = (): void => {
+        if (snapshot) return
+        const current = get()
+        if (current.draft !== '') return
+        set({
+          draft: draftSnapshot,
+          taskId: sentTaskId,
+          replyToId: sentReplyToId,
+          selectedMentionIds: [...normalizedMentionIds],
+          requestReply,
+          audience: sentAudience,
+          audienceFloor: sentAudienceFloor
+        })
+      }
+
+      const failedAttempt: TeamFailedAttempt = { clientRequestId, fingerprint, payload }
+      const recordUncertain = (receipt: TeamReceipt, currentAttempt: boolean): void => {
+        set((state) => {
+          const uncertainAttempts = [
+            ...state.uncertainAttempts.filter((item) => item.clientRequestId !== clientRequestId),
+            failedAttempt
+          ]
+          return {
+            uncertainAttempts,
+            lastFailedAttempt: uncertainAttempts[0] ?? failedAttempt,
+            sendError: teamUncertainSendError(receipt),
+            ...(currentAttempt
+              ? {
+                  sending: false,
+                  lastReceipt: receipt,
+                  lastSentTaskId: sentTaskId
+                }
+              : {})
+          }
+        })
+      }
+      const settleAttempt = (): void => {
+        set((state) => {
+          const uncertainAttempts = state.uncertainAttempts.filter(
+            (item) => item.clientRequestId !== clientRequestId
+          )
+          const currentFailed = state.lastFailedAttempt?.clientRequestId === clientRequestId
+          const lastFailedAttempt = currentFailed
+            ? uncertainAttempts[0] ?? null
+            : state.lastFailedAttempt
+          return {
+            uncertainAttempts,
+            lastFailedAttempt,
+            ...(uncertainAttempts.length > 0 && attemptId === sendAttemptSeq
+              ? { sendError: `仍有 ${uncertainAttempts.length} 条请求回执未确认，请继续核对` }
+              : {})
+          }
+        })
+      }
+
+      const confirmPersisted = async (): Promise<void> => {
+        if (acknowledged || !isCurrent(gen, projectId) || attemptId !== sendAttemptSeq) return
+        await get().syncChanges()
+        if (acknowledged || !isCurrent(gen, projectId) || attemptId !== sendAttemptSeq) return
+        const persisted = get().messages.some((message) => {
+          if (message.authorKind !== 'user') return false
+          if (message.clientRequestId) return message.clientRequestId === clientRequestId
+          return (message.body ?? '').trim() === text && Date.parse(message.createdAt) >= startedAt - 2_000
+        })
+        if (!persisted) return
+        acknowledged = true
+        clearSubmittedDraft()
+      }
 
       set({ sending: true, sendError: null })
-      const placeholderTimer = setTimeout(() => {
-        if (isCurrent(gen, projectId)) void get().syncChanges()
-      }, 150)
+      beginTeamManagerTurn()
+      const confirmTimers = [
+        setTimeout(() => void confirmPersisted(), 150),
+        setTimeout(() => void confirmPersisted(), 650)
+      ]
       try {
         const receipt = await window.ade.team.send(payload)
         if (!isCurrent(gen, projectId)) {
@@ -712,59 +933,60 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
           return receipt
         }
         if (receipt.sendState === 'uncertain') {
-          set({
-            sending: false,
-            lastReceipt: receipt,
-            lastSentTaskId: sentTaskId,
-            sendError: teamUncertainSendError(receipt),
-            lastFailedAttempt: { clientRequestId, fingerprint }
-          })
+          const currentAttempt = attemptId === sendAttemptSeq
+          recordUncertain(receipt, currentAttempt)
+          if (currentAttempt && acknowledged) restoreFailedDraft()
+          await get().syncChanges()
+          return receipt
+        }
+        if (attemptId !== sendAttemptSeq) {
+          if (receipt.status !== 'blocked') settleAttempt()
           await get().syncChanges()
           return receipt
         }
         if (receipt.status === 'blocked') {
+          settleAttempt()
           set({
             sending: false,
             lastReceipt: receipt,
             lastSentTaskId: sentTaskId,
             sendError: describeTeamReceipt(receipt) ?? '发送被阻止',
-            lastFailedAttempt: { clientRequestId, fingerprint }
+            lastFailedAttempt: failedAttempt
           })
+          if (acknowledged) restoreFailedDraft()
           return receipt
         }
-        const currentState = get()
-        const draftUnchanged = currentState.draft === draftSnapshot
-        const taskUnchanged = currentState.taskId === sentTaskId
-        const replyUnchanged = currentState.replyToId === sentReplyToId
-        const mentionsUnchanged =
-          JSON.stringify(resolveExplicitMentionIds(currentState.selectedMentionIds, currentState.members)) ===
-          sentMentionsKey
-        set({
-          sending: false,
-          sendError: null,
-          lastReceipt: receipt,
-          lastSentTaskId: sentTaskId,
-          lastFailedAttempt: null,
-          ...(draftUnchanged ? { draft: '' } : {}),
-          ...(draftUnchanged && taskUnchanged ? { taskId: null } : {}),
-          ...(draftUnchanged && replyUnchanged ? { replyToId: null } : {}),
-          ...(draftUnchanged && mentionsUnchanged
-            ? { selectedMentionIds: [], requestReply: false }
-            : {})
+        if (!acknowledged) clearSubmittedDraft()
+        set((state) => {
+          const uncertainAttempts = state.uncertainAttempts.filter(
+            (item) => item.clientRequestId !== clientRequestId
+          )
+          return {
+            sending: false,
+            lastReceipt: receipt,
+            lastSentTaskId: sentTaskId,
+            uncertainAttempts,
+            lastFailedAttempt: uncertainAttempts[0] ?? null,
+            sendError: uncertainAttempts.length > 0
+              ? `仍有 ${uncertainAttempts.length} 条请求回执未确认，请继续核对`
+              : null
+          }
         })
         await get().syncChanges()
         return receipt
       } catch (err) {
-        if (isCurrent(gen, projectId)) {
+        if (isCurrent(gen, projectId) && attemptId === sendAttemptSeq) {
           set({
             sending: false,
             sendError: `${extractErrorMessage(err)}（草稿已保留；重试会先核对原请求）`,
-            lastFailedAttempt: { clientRequestId, fingerprint }
+            lastFailedAttempt: failedAttempt
           })
+          if (acknowledged) restoreFailedDraft()
         }
         return null
       } finally {
-        clearTimeout(placeholderTimer)
+        for (const timer of confirmTimers) clearTimeout(timer)
+        endTeamManagerTurn()
       }
     },
 

@@ -6,8 +6,10 @@ import type { MemberProfileDetail } from '@shared/member-contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   buildRuntimeOptions,
+  managerEngineLabel,
   type AgentRuntimeOption
 } from '@renderer/components/chat/agent-switcher-helpers'
+import { sessionRuntimeLabel } from '@renderer/components/agent-session/runtime-options'
 import { AgentModelField } from '@renderer/components/chat/AgentModelField'
 import {
   RuntimeEffortButtons,
@@ -106,6 +108,11 @@ export function MemberRuntimeSection({
           ? '驱动项目管家的推理引擎与模型，只对本项目生效；保存后对新回合生效，不改动正在运行的任务快照。'
           : '该成员默认使用的推理引擎、模型与推理强度；保存后对新会话和新派任务生效，不影响在途任务。'}
       </p>
+      {kind === 'manager' && (
+        <p data-testid="member-manager-engine" className="text-[11px] text-foreground">
+          当前引擎：{managerEngineLabel(currentRuntimeId, sessionRuntimeLabel)}
+        </p>
+      )}
 
       <RuntimeOptionList
         options={options}

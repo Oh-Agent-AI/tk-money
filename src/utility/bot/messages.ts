@@ -6,8 +6,17 @@ import type {
   BotPreFlightIssue,
   PlanPreview
 } from '../../shared/contracts'
+import {
+  audienceAtLeast,
+  parseMessageAudience,
+  projectConversationKey,
+  type MessageAudience
+} from '../../shared/orchestrator-audience'
 import type { AdeStore } from '../db/store'
-import { newId } from '../db/store-shared'
+import { newId, withTransaction } from '../db/store-shared'
+import { projectBotMessagesToTeam } from '../db/team-collaboration'
+import { getWorkOrderTaskLink } from '../db/work-orders'
+import { currentTurnAudience, currentTurnReplyToId } from './turn-audience'
 
 export interface BuildActionInput {
   type: BotActionType
@@ -15,6 +24,7 @@ export interface BuildActionInput {
   recommended?: boolean
   taskId?: string | null
   approvalId?: string | null
+  orderId?: string | null
 }
 
 export function buildAction(input: BuildActionInput): BotAction {
@@ -24,7 +34,8 @@ export function buildAction(input: BuildActionInput): BotAction {
     recommended: input.recommended ?? false,
     type: input.type,
     taskId: input.taskId ?? null,
-    approvalId: input.approvalId ?? null
+    approvalId: input.approvalId ?? null,
+    ...(input.orderId ? { orderId: input.orderId } : {})
   }
 }
 
@@ -86,28 +97,111 @@ export interface AppendBotMessageInput {
   retrospectiveId?: string | null
   /** 由外部 Agent 生成时写“Agent · 模型”；内置规则生成的消息不传（null） */
   generatedBy?: string | null
+  audience?: MessageAudience
+  sourceMessageId?: string | null
+  /** 投影到项目群时引用的用户消息；缺省沿用本回合的 replyToId */
+  replyToId?: string | null
 }
 
-export function appendUserMessage(store: AdeStore, projectId: string, text: string): BotMessage {
-  return store.createBotMessage({ projectId, role: 'user', kind: 'text', text })
+export interface AppendManagerMessageInput extends AppendBotMessageInput {
+  role?: 'user' | 'bot'
+  audience: MessageAudience
+}
+
+function kindAudienceFloor(kind: BotMessageKind, taskRestricted: boolean): MessageAudience {
+  if (kind === 'needs_you' || taskRestricted) return 'control'
+  return 'team'
+}
+
+function taskIsRestricted(store: AdeStore, taskId: string | null | undefined): boolean {
+  if (!taskId) return false
+  return Boolean(getWorkOrderTaskLink(store, taskId))
+}
+
+function sourceAudience(store: AdeStore, sourceMessageId: string | null | undefined): MessageAudience | null {
+  if (!sourceMessageId) return null
+  const bot = store.getBotMessage(sourceMessageId)
+  if (bot) return parseMessageAudience(bot.audience, 'private')
+  const team = store.db.prepare('SELECT audience FROM team_messages WHERE id = ?').get(sourceMessageId) as
+    | { audience?: string }
+    | undefined
+  if (!team) return null
+  return team.audience === 'control' || team.audience === 'private' || team.audience === 'team'
+    ? team.audience
+    : null
+}
+
+export function resolveManagerWriteAudience(
+  store: AdeStore,
+  input: {
+    projectId: string
+    kind: BotMessageKind
+    taskId?: string | null
+    audience?: MessageAudience
+    sourceMessageId?: string | null
+  }
+): MessageAudience {
+  const floor = kindAudienceFloor(input.kind, taskIsRestricted(store, input.taskId))
+  const turn = currentTurnAudience(input.projectId)
+  const source = sourceAudience(store, input.sourceMessageId)
+  let audience = input.audience ?? turn ?? floor
+  audience = audienceAtLeast(audience, floor)
+  if (source) audience = audienceAtLeast(audience, source)
+  if (turn) audience = audienceAtLeast(audience, turn)
+  return audience
+}
+
+/** 同一事务写入 bot_messages 与项目聊天指针。summary 只落 bot 行，由分隔线展示。 */
+export function appendManagerMessage(store: AdeStore, input: AppendManagerMessageInput): BotMessage {
+  const audience = resolveManagerWriteAudience(store, input)
+  return withTransaction(store, () => {
+    const message = store.createBotMessage({
+      projectId: input.projectId,
+      role: input.role ?? 'bot',
+      kind: input.kind,
+      text: input.text,
+      plan: input.plan ?? null,
+      preFlight: input.preFlight ?? [],
+      actions: input.actions ?? [],
+      taskId: input.taskId ?? null,
+      runId: input.runId ?? null,
+      retrospectiveId: input.retrospectiveId ?? null,
+      generatedBy: input.generatedBy ?? null,
+      audience,
+      conversationKey: projectConversationKey(input.projectId)
+    })
+    if (message.kind !== 'summary' && message.role === 'bot') {
+      const replyToId = input.replyToId ?? currentTurnReplyToId(input.projectId)
+      projectBotMessagesToTeam(store, input.projectId, [message], replyToId ? { replyToId } : undefined)
+    }
+    return message
+  })
+}
+
+export function appendUserMessage(
+  store: AdeStore,
+  projectId: string,
+  text: string,
+  audience?: MessageAudience
+): BotMessage {
+  const resolved = audience ?? currentTurnAudience(projectId) ?? 'private'
+  return store.createBotMessage({
+    projectId,
+    role: 'user',
+    kind: 'text',
+    text,
+    audience: resolved,
+    conversationKey: projectConversationKey(projectId)
+  })
 }
 
 export function appendBotMessage(
   store: AdeStore,
   input: AppendBotMessageInput
 ): BotMessage {
-  return store.createBotMessage({
-    projectId: input.projectId,
-    role: 'bot',
-    kind: input.kind,
-    text: input.text,
-    plan: input.plan ?? null,
-    preFlight: input.preFlight ?? [],
-    actions: input.actions ?? [],
-    taskId: input.taskId ?? null,
-    runId: input.runId ?? null,
-    retrospectiveId: input.retrospectiveId ?? null,
-    generatedBy: input.generatedBy ?? null
+  return appendManagerMessage(store, {
+    ...input,
+    audience: resolveManagerWriteAudience(store, input)
   })
 }
 
@@ -116,23 +210,26 @@ export function appendBotText(
   projectId: string,
   text: string,
   actions?: BotAction[],
-  generatedBy?: string | null
+  generatedBy?: string | null,
+  audience?: MessageAudience
 ): BotMessage {
-  return appendBotMessage(store, { projectId, kind: 'text', text, actions, generatedBy })
+  return appendBotMessage(store, { projectId, kind: 'text', text, actions, generatedBy, audience })
 }
 
 export function appendNeedsYou(
   store: AdeStore,
   projectId: string,
-  input: { text: string; actions?: BotAction[]; taskId?: string | null; runId?: string | null }
+  input: { text: string; actions?: BotAction[]; taskId?: string | null; runId?: string | null; audience?: MessageAudience }
 ): BotMessage {
+  const requested = input.audience ?? 'control'
   return appendBotMessage(store, {
     projectId,
     kind: 'needs_you',
     text: input.text,
     actions: input.actions ?? [],
     taskId: input.taskId ?? null,
-    runId: input.runId ?? null
+    runId: input.runId ?? null,
+    audience: audienceAtLeast(requested, 'control')
   })
 }
 

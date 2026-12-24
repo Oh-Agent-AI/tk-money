@@ -8,11 +8,13 @@ import {
 } from '@shared/chat/contracts'
 import { getBlockPresentation } from '@shared/chat/presentation'
 import { BotTextBody } from './BotTextBody'
+import { ChatMessageSurface } from './ChatMessageSurface'
 import { UserMessageBubble } from './UserMessageBubble'
 import { SystemNoticeLine } from './SystemNoticeLine'
 import { SummaryDividerRow } from './SummaryDividerRow'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { PlanMessageCard } from './PlanMessageCard'
+import { WorkOrderConfirmCard } from './WorkOrderConfirmCard'
 import {
   BusinessApprovalCard,
   DocumentBotCard,
@@ -65,20 +67,29 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       if (presentation === 'compact_status') {
         return <SystemNoticeLine text={block.text} />
       }
-      return block.format === 'plain' ? (
-        <p className="text-sm text-foreground leading-relaxed whitespace-pre-wrap break-words">{block.text}</p>
-      ) : (
-        <div className="text-sm text-foreground leading-relaxed">
-          <BotTextBody text={block.text} />
-        </div>
+      const planFailure = author.kind !== 'user' && block.text.startsWith('计划制定失败')
+      return (
+        <ChatMessageSurface
+          role={planFailure ? 'action' : 'reply'}
+          tone={planFailure ? 'danger' : 'neutral'}
+          className={planFailure ? 'chat-body text-danger-fg' : undefined}
+        >
+          <div role={planFailure ? 'alert' : undefined}>
+            {block.format === 'plain' ? (
+              <p className="whitespace-pre-wrap break-words">{block.text}</p>
+            ) : (
+              <BotTextBody text={block.text} />
+            )}
+          </div>
+        </ChatMessageSurface>
       )
     }
 
     case 'thought':
       return (
-        <details className="rounded-lg border border-border bg-surface px-3 py-1.5 text-[11px] text-fg-subtle" data-testid="thought-disclosure">
-          <summary className="cursor-pointer flex items-center gap-1.5 select-none">
-            <Brain className="w-3 h-3" aria-hidden="true" />
+        <details className="text-[length:var(--chat-text-caption)] text-chat-muted" data-testid="thought-disclosure">
+          <summary className="flex cursor-pointer select-none items-center gap-1.5">
+            <Brain className="h-3 w-3" aria-hidden="true" />
             思考摘要
           </summary>
           <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{block.text}</div>
@@ -114,6 +125,20 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
           acted={isBotActed(bot)}
           acting={props.acting ?? false}
           onOpenTask={props.onOpenTask}
+        />
+      )
+    }
+
+    case 'work_order': {
+      const bot = resolveBot(block.sourceMessageId)
+      if (!bot || bot.kind !== 'work_order') {
+        return <SystemNoticeLine text="工单确认卡原记录不存在或当前不可见" />
+      }
+      return (
+        <WorkOrderConfirmCard
+          message={bot}
+          acted={isBotActed(bot)}
+          acting={props.acting ?? false}
         />
       )
     }
@@ -199,12 +224,12 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
     case 'tool_activity':
       return (
         <div
-          className="flex items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[11px] text-fg-subtle"
+          className="flex items-center gap-2 py-0.5 text-[length:var(--chat-text-caption)] text-chat-muted"
           data-testid="tool-activity-row"
         >
-          <Terminal className="w-3 h-3 text-info-fg shrink-0" aria-hidden="true" />
-          <span className="text-foreground truncate">{block.label}</span>
-          {block.status && <span className="text-[10px] font-mono text-fg-muted shrink-0">{block.status}</span>}
+          <Terminal className="h-3 w-3 shrink-0 text-info-fg" aria-hidden="true" />
+          <span className="truncate text-chat-foreground">{block.label}</span>
+          {block.status && <span className="shrink-0 font-mono text-[10px] text-fg-muted">{block.status}</span>}
         </div>
       )
 
@@ -212,7 +237,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       return (
         <SystemNoticeLine
           text={block.summary}
-          label={block.eventKind === 'change' ? '正式变更' : '质检'}
+          label={block.eventKind === 'change' ? '正式变更' : '任务动态'}
         />
       )
 
@@ -220,6 +245,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       return (
         <SystemNoticeLine
           text={block.text}
+          label={block.text.startsWith('欢迎来到') ? undefined : '任务动态'}
           tone={block.text.startsWith('会话错误') ? 'error' : 'neutral'}
         />
       )

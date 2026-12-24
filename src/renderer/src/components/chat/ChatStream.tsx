@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleAlert, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import type { ConversationRef } from '@shared/chat/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
-import { DEFAULT_BOT_NAME } from '@shared/bot-profile'
+import { DEFAULT_BOT_NAME, displayManagerName } from '@shared/bot-profile'
 import { deriveManagerMode } from '@renderer/lib/manager-settings-helpers'
 import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
 import { LiveTurnBlock } from './LiveTurnBlock'
 import { ConversationComposer } from './ConversationComposer'
+import { ConversationStatusStrip } from './ConversationStatusStrip'
 import { Transcript } from './Transcript'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { QuotedMessagePreviewBar } from './QuotedMessagePreviewBar'
@@ -102,7 +103,7 @@ export function ChatStream() {
   const emptyStateHasAgent = !selectedProjectId || hasAgent
   const directoryManagerName = directoryMembers.find((m) => m.kind === 'manager')?.displayName?.trim() || null
   const rawBotName = directoryManagerName || profile?.name?.trim() || DEFAULT_BOT_NAME
-  const botName = rawBotName === '项目 Bot' ? '项目管家' : rawBotName
+  const botName = displayManagerName(rawBotName)
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
   const liveTurnSlot = liveTurn ? (
@@ -142,7 +143,10 @@ export function ChatStream() {
         <span className="ml-auto flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => useUiShellStore.getState().openRightPanel('bot')}
+            onClick={() => {
+              useUiShellStore.getState().setMainView('project-team')
+              useUiShellStore.getState().openRightPanel('bot')
+            }}
             className="px-2 py-0.5 rounded-md border border-border bg-surface text-fg-subtle hover:text-foreground cursor-pointer"
           >
             资料与引擎
@@ -193,22 +197,28 @@ export function ChatStream() {
       </ConversationErrorBoundary>
 
       {(error || transcript.error) && (
-        <div className="max-w-[780px] mx-auto w-full px-4 pb-1.5 text-[11px] text-danger-fg flex items-center gap-1.5 shrink-0">
-          <CircleAlert className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{error || transcript.error}</span>
-          {sendState === 'uncertain' && (
-            <button
-              type="button"
-              onClick={() => void handleSend(true)}
-              className="shrink-0 underline cursor-pointer"
-            >
-              核对结果
-            </button>
-          )}
+        <div className="shrink-0 px-4 pb-1.5">
+          <ConversationStatusStrip
+            tone="error"
+            text={error || transcript.error || ''}
+            testId="chat-stream-error"
+            actions={
+              sendState === 'uncertain' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSend(true)}
+                  className="shrink-0 cursor-pointer underline"
+                >
+                  核对结果
+                </button>
+              ) : undefined
+            }
+          />
         </div>
       )}
 
       <div className="px-4 pb-3.5 pt-1.5 shrink-0">
+        <div className="chat-content-track mx-auto w-full">
         <ConversationComposer
           draft={draft}
           onDraftChange={(value) => {
@@ -240,6 +250,7 @@ export function ChatStream() {
             ) : undefined
           }
         />
+        </div>
       </div>
     </div>
   )

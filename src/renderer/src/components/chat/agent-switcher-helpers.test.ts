@@ -8,6 +8,7 @@ import {
   buildRuntimeOptions,
   coordinatorHasAgent,
   findCoordinatorBinding,
+  managerEngineLabel,
   formatSwitcherLabel,
   getSeedModelSuggestions,
   runtimeSourceBadge,
@@ -396,6 +397,12 @@ describe('findCoordinatorBinding', () => {
 
   it('returns null when the coordinator has no binding yet', () => {
     expect(findCoordinatorBinding([])).toBeNull()
+  })
+
+  it('shows 待配置 when the Manager engine is missing or not a usable Agent', () => {
+    expect(managerEngineLabel(null, (id) => id)).toBe('待配置')
+    expect(managerEngineLabel('local_builtin', (id) => id)).toBe('待配置')
+    expect(managerEngineLabel('cli_codex', () => 'Codex')).toBe('Codex')
   })
 })
 

@@ -1,6 +1,8 @@
 import type { ChatMessage } from './contracts'
 import { messageBreaksSenderGroup } from './presentation'
 
+export const SENDER_GROUP_WINDOW_MS = 5 * 60_000
+
 export type GroupableMessage = Pick<ChatMessage, 'id' | 'author' | 'createdAt'> & {
   breaksSenderGroup: boolean
 }
@@ -110,6 +112,10 @@ export function continuedSenderIds(
       continue
     }
     if (cur.author.kind === 'system' || prev.author.kind === 'system') continue
+    const prevMs = Date.parse(prev.createdAt)
+    const curMs = Date.parse(cur.createdAt)
+    if (!Number.isFinite(prevMs) || !Number.isFinite(curMs)) continue
+    if (curMs - prevMs > SENDER_GROUP_WINDOW_MS) continue
     if (cur.author.memberId === null || prev.author.memberId === null) continue
     if (cur.author.kind !== prev.author.kind || cur.author.memberId !== prev.author.memberId) continue
     continued.add(cur.id)

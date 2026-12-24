@@ -154,6 +154,23 @@ function preAuthorizedDenial(
       return policy.autoDispatchApprovedTasks
         ? null
         : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+    case 'assign_member_work':
+      if (action.payload.kind === 'task' || action.payload.taskId) {
+        return policy.autoDispatchApprovedTasks
+          ? null
+          : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+      }
+      return null
+    case 'pause_member_work':
+      return null
+    case 'start_member_work':
+    case 'continue_member_work':
+      if (action.payload.taskId) {
+        return policy.autoDispatchApprovedTasks
+          ? null
+          : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+      }
+      return null
     case 'review_delivery':
       return policy.autoReviewInternalDeliveries
         ? null

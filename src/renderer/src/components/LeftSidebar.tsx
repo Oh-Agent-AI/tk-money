@@ -1,10 +1,8 @@
 import { useMemo, useState } from 'react'
 import {
-  Bot as BotIcon,
-  Users,
+  MessageSquare,
   ChevronDown,
   ChevronRight,
-  FlaskConical,
   Folder,
   FolderArchive,
   FolderOpen,
@@ -20,7 +18,8 @@ import {
 } from 'lucide-react'
 import type { BotStatus, Task } from '@shared/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
-import { PROJECT_SPACE_LABEL, getViewLabel, resolveGroupNavLabel } from '@renderer/lib/workspace-views'
+import { displayManagerName } from '@shared/bot-profile'
+import { PROJECT_SPACE_LABEL, getViewLabel } from '@renderer/lib/workspace-views'
 import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useOkrStore } from '@renderer/store/useOkrStore'
@@ -101,12 +100,9 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
       ? s.summariesByProject[selectedProjectId]?.find((m) => m.kind === 'manager')?.displayName?.trim() || null
       : null
   )
-  const directoryGroupTitle = useMemberDirectoryStore((s) =>
-    selectedProjectId ? s.groupMetaByProject[selectedProjectId]?.title ?? null : null
-  )
   const profileManagerName = useBotStore((s) => s.profile?.name?.trim() || '项目管家')
   const rawManagerName = directoryManagerName || profileManagerName
-  const managerName = rawManagerName === '项目 Bot' ? '项目管家' : rawManagerName
+  const managerName = displayManagerName(rawManagerName)
   const managerStatus = useBotStore((s) => s.status)
   const setMainView = useUiShellStore((s) => s.setMainView)
   const leftSidebarWidth = useUiShellStore((s) => s.leftSidebarWidth)
@@ -430,53 +426,35 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                     </div>
                   )}
 
-                  {/* Management Triad */}
+                  {/* 项目入口：项目聊天、项目看板 */}
                   <div className="pl-3 space-y-0.5">
                     <button
                       type="button"
                       data-testid="nav-project-group"
-                      title={resolveGroupNavLabel(directoryGroupTitle, project.name)}
+                      title={`${managerName}：打开项目聊天`}
+                      aria-current={mainView === 'project-team' ? 'page' : undefined}
                       onClick={() => setMainView('project-team')}
                       className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded-md cursor-pointer ${
-                        mainView === 'project-team'
-                          ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
+                        mainView === 'project-team' || mainView === 'chat'
+                          ? 'bg-selected text-foreground font-medium' : 'text-fg-subtle hover:bg-hover'
                       }`}
                     >
-                      <Users className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">
-                        {getViewLabel('project-team', managerName, resolveGroupNavLabel(directoryGroupTitle, project.name))}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="nav-project-manager"
-                      onClick={() => setMainView('chat')}
-                      title={`打开${managerName}私聊`}
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'chat'
-                          ? 'bg-selected text-foreground font-medium'
-                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <BotIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{managerName}</span>
-                      </span>
+                      <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate flex-1 text-left">{getViewLabel('project-team')}</span>
                       <span
-                        aria-label={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
-                        title={managerStatus?.state === 'paused' ? '已暂停' : managerStatus?.state === 'running' ? '处理中' : '空闲'}
+                        aria-label={managerStatus?.state === 'paused' ? '管家已暂停' : managerStatus?.state === 'running' ? '管家处理中' : '管家空闲'}
+                        title={managerStatus?.state === 'paused' ? '管家已暂停' : managerStatus?.state === 'running' ? '管家处理中' : '管家空闲'}
                         className={`size-2 rounded-full shrink-0 ${
                           managerStatus?.state === 'paused'
                             ? 'bg-warning-fg'
                             : managerStatus?.state === 'running'
-                              ? 'bg-info-fg'
+                              ? 'bg-info-fg animate-pulse'
                               : 'bg-success-fg'
                         }`}
                       />
                     </button>
 
-                    {/* 2. 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
+                    {/* 项目看板（含本周期目标与考核；右侧徽标是目标评分，数字是在办任务数） */}
                     <button
                       type="button"
                       onClick={() => useUiShellStore.getState().openProjectBoard('board')}
@@ -508,23 +486,6 @@ export function LeftSidebar({ width }: LeftSidebarProps) {
                       </span>
                     </button>
 
-                    {/* 3. Agent Session（与顶栏视图菜单是同一个入口） */}
-                    <button
-                      type="button"
-                      onClick={() => setMainView('agent-session')}
-                      title="打开常驻 Agent 会话"
-                      data-testid="nav-agent-session"
-                      className={`w-full px-2 py-1.5 rounded-lg text-xs flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
-                        mainView === 'agent-session'
-                          ? 'bg-selected text-foreground font-medium'
-                          : 'text-fg-subtle hover:text-foreground hover:bg-hover'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{getViewLabel('agent-session')}</span>
-                      </span>
-                    </button>
                   </div>
 
                   {/* 账号与 SKU 不在这里列：它们是右栏的内容（账号隔离浏览器、本项目选品与资产），

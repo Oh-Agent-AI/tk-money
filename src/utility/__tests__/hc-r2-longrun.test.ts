@@ -397,7 +397,7 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
           modelUsed: 'stub'
         }
       }) as unknown as typeof runRealStructuredCli
-      const runner = createManagerTurnRunner({ store, dataDir: tempDir, cliRunnerOverride: cliRunner })
+      const runner = createManagerTurnRunner({ store, dataDir: tempDir, cliRunnerOverride: cliRunner, now: () => clock })
       const dispatcher = createManagerEventDispatcher({
         store,
         windowMs: 0,

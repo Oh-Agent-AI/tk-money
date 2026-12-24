@@ -9,6 +9,8 @@ import {
   ConversationComposer,
   resolveComposerEnterAction
 } from './ConversationComposer'
+import { ConversationSurface } from './ConversationSurface'
+import { MentionPicker } from './MentionPicker'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { SummaryDividerRow } from './SummaryDividerRow'
@@ -17,7 +19,11 @@ import { MessageAuthorRow } from './MessageAuthorRow'
 vi.stubGlobal('window', {
   localStorage: { getItem: () => null, setItem: () => {} },
   ade: {
-    coordinator: { previewState: async () => null }
+    coordinator: { previewState: async () => null },
+    workOrders: {
+      detail: async () => null,
+      confirm: async () => null
+    }
   }
 })
 
@@ -122,10 +128,24 @@ describe('RuntimePermissionCard 与卡片组件', () => {
     }
   })
 
-  it('MessageBlockRenderer 对 15 种 ChatBlock 穷尽分发且不抛错', () => {
+  it('MessageBlockRenderer 对全部 ChatBlock 穷尽分发且不抛错', () => {
     const bots: Record<string, BotMessage> = {
       plan: bot('plan'),
       approval: bot('needs_you'),
+      'bot-work-order': bot('work_order', {
+        id: 'bot-work-order',
+        actions: [
+          {
+            id: 'confirm-wo',
+            type: 'confirm_work_order',
+            label: '确认工单基线',
+            recommended: true,
+            taskId: null,
+            approvalId: null,
+            orderId: 'wo-1'
+          }
+        ]
+      }),
       progress: bot('progress'),
       report: bot('report'),
       retrospective: bot('retro'),
@@ -162,6 +182,7 @@ describe('RuntimePermissionCard 与卡片组件', () => {
       thought: { kind: 'thought', text: '思考内容', collapsedByDefault: true },
       plan: { kind: 'plan', sourceMessageId: 'bot-plan' },
       approval: { kind: 'approval', sourceMessageId: 'bot-approval' },
+      work_order: { kind: 'work_order', sourceMessageId: 'bot-work-order' },
       runtime_permission: {
         kind: 'runtime_permission',
         sessionId: 's1',
@@ -217,6 +238,93 @@ describe('RuntimePermissionCard 与卡片组件', () => {
     expect(
       renderToStaticMarkup(createElement(SummaryDividerRow, { message: bot('summary', { generatedBy: null }) }))
     ).toContain('data-ok="false"')
+  })
+})
+
+describe('ConversationSurface 共享聊天主体', () => {
+  it('标题、转录、状态带和输入舱走同一条组装，且只有一个 textarea', () => {
+    const html = renderToStaticMarkup(
+      createElement(ConversationSurface, {
+        header: createElement('header', { 'data-testid': 'surface-header' }, '标题'),
+        banner: createElement('div', { 'data-testid': 'surface-banner' }, '横幅'),
+        transcript: {
+          projectId: 'p1',
+          messages: [],
+          emptyState: createElement('p', null, '还没有消息')
+        },
+        status: {
+          tone: 'warning',
+          text: 'Manager 还不能回复',
+          testId: 'surface-status'
+        },
+        composer: {
+          draft: '',
+          onDraftChange: () => undefined,
+          onSend: () => undefined,
+          canSend: false,
+          sending: false,
+          isRunning: false,
+          showAssetButton: false,
+          placeholder: '发给项目管家…'
+        }
+      })
+    )
+    expect(html).toContain('data-testid="conversation-surface"')
+    expect(html).toContain('data-testid="surface-header"')
+    expect(html).toContain('data-testid="surface-banner"')
+    expect(html).toContain('data-testid="surface-status"')
+    expect(html).toContain('Manager 还不能回复')
+    expect(html).toContain('发给项目管家…')
+    expect(html.split('<textarea').length - 1).toBe(1)
+    expect(html).not.toContain('bg-user-bubble')
+    const headerAt = html.indexOf('data-testid="surface-header"')
+    const bannerAt = html.indexOf('data-testid="surface-banner"')
+    const statusAt = html.indexOf('data-testid="surface-status"')
+    const composerAt = html.indexOf('<textarea')
+    expect(headerAt).toBeGreaterThan(-1)
+    expect(bannerAt).toBeGreaterThan(headerAt)
+    expect(statusAt).toBeGreaterThan(bannerAt)
+    expect(composerAt).toBeGreaterThan(statusAt)
+  })
+})
+
+describe('MentionPicker 浮层名单', () => {
+  it('按查询过滤，名字在左、种类在右，不含插件或连接器', () => {
+    const html = renderToStaticMarkup(
+      createElement(MentionPicker, {
+        query: '研',
+        selectedIds: [],
+        onPick: () => undefined,
+        candidates: [
+          {
+            id: 'm-mgr',
+            projectId: 'p1',
+            kind: 'manager',
+            displayName: '项目管家',
+            role: 'manager',
+            runtimeBindingRef: null,
+            status: 'active',
+            createdAt: '2026-12-22T00:00:00.000Z'
+          },
+          {
+            id: 'm-agent-1',
+            projectId: 'p1',
+            kind: 'agent',
+            displayName: '研究员小李',
+            role: 'research',
+            runtimeBindingRef: null,
+            status: 'active',
+            createdAt: '2026-12-22T00:00:00.000Z'
+          }
+        ]
+      })
+    )
+    expect(html).toContain('data-testid="team-mention-menu"')
+    expect(html).toContain('研究员小李')
+    expect(html).not.toContain('项目管家')
+    expect(html).toContain('研究')
+    expect(html).not.toContain('插件')
+    expect(html).not.toContain('连接器')
   })
 })
 

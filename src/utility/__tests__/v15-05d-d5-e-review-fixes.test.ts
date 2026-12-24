@@ -314,11 +314,9 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
       expect(recovered?.reasonCode).toBe('RECOVERED_BEFORE_DISPATCH')
     })
 
-    // TEAM_SEND 定向 @成员 后应自动触发 pump，并在真实 budgetCheck 门禁下转入 blocked（不再无人消费）
-    const sendRes = await util.handleRequest({
-      id: 'fix2-send',
-      method: IPC_CHANNELS.TEAM_SEND,
-      params: {
+    // 兼容路径先落成员投递；随后 TEAM_SEND 触发带门禁的自动 pump，预算未授权时转入 blocked
+    const queued = sendTeamMessage(util.store, {
+      send: {
         projectId: upid,
         clientRequestId: 'fix2-auto-pump',
         operationKind: 'message',
@@ -327,8 +325,18 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
         requestReply: true
       }
     })
-    expect(sendRes.ok).toBe(true)
-    const deliveryId = (sendRes.result as { deliveryIds: string[] }).deliveryIds[0]!
+    const deliveryId = queued.deliveryIds[0]!
+    const pumpTrigger = await util.handleRequest({
+      id: 'fix2-send',
+      method: IPC_CHANNELS.TEAM_SEND,
+      params: {
+        projectId: upid,
+        clientRequestId: 'fix2-pump-trigger',
+        operationKind: 'message',
+        text: '请继续核对进度'
+      }
+    })
+    expect(pumpTrigger.ok).toBe(true)
     await vi.waitFor(() => {
       const d = getTeamDelivery(util.store, deliveryId)
       expect(d?.state).toBe('blocked')
@@ -617,6 +625,47 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     await vi.waitFor(() => {
       expect(listProjectMessages(store, pid).items.filter((m) => m.botKind === 'plan').length).toBe(countBeforeRegen + 1)
     })
+  })
+
+  it('#7b 群内“重试规划”动作复用原目标，思考和结果仍投影到群，且动作只执行一次', async () => {
+    const dir = makeTempDir('fix-7b-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: '规划重试项目', category: 'SaaS' }).id
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy', projectId: pid })
+    let planCalls = 0
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      runTask: async () => { throw new Error('unused') },
+      interpretConversation: async ({ text }) => ({ intent: 'goal', reply: null, goalText: text, control: null, modelUsed: null }),
+      planAsync: async (projectId, text) => {
+        planCalls += 1
+        if (planCalls === 1) throw new Error('首次规划失败')
+        return previewPlan(store, [], projectId, text)
+      }
+    })
+
+    await routeTeamSend(store, bot, {
+      projectId: pid,
+      clientRequestId: 'fix7b-goal',
+      operationKind: 'message',
+      text: '制定增长计划'
+    })
+    await vi.waitFor(() => {
+      expect(store.listBotMessages(pid).some((m) => m.actions.some((a) => a.type === 'regenerate_plan'))).toBe(true)
+    })
+    const failed = store.listBotMessages(pid).find((m) => m.actions.some((a) => a.type === 'regenerate_plan'))!
+    expect(listProjectMessages(store, pid).items.some((m) => m.sourceId === failed.id)).toBe(true)
+
+    const retried = await bot.act(pid, failed.id, failed.actions.find((a) => a.type === 'regenerate_plan')!.id)
+    expect(listProjectMessages(store, pid).items.some((m) => m.sourceId === retried[0]!.id)).toBe(true)
+    await vi.waitFor(() => {
+      expect(listProjectMessages(store, pid).items.some((m) => m.botKind === 'plan')).toBe(true)
+    })
+    expect(store.getBotMessage(failed.id)?.actedAt).toBeTruthy()
+    await expect(bot.act(pid, failed.id, 'retry-plan')).rejects.toThrow(/已执行过/)
   })
 
   it('#8 群列表 latest/beforeSeq 倒序分页与 TEAM_INCREMENTAL IPC 增量同步', async () => {
@@ -1123,12 +1172,14 @@ describe('D5-E 独立审计复现缺陷回归（P0 撤权/费用闭环、P1 Run 
       }
     })
     await burstEngine.pump(pid)
-    expect(burstPrompts[0]).toContain('<team-context')
+    expect(burstPrompts[0]).toContain('请总结最新进展')
+    expect(burstPrompts[0]).not.toContain('<team-context')
+    expect(burstPrompts[0]).not.toContain('增量讨论条目-15')
     const maxSeqBeforeReply = Number((store.db.prepare(
       'SELECT MAX(change_seq) AS m FROM team_changes WHERE project_id = ? AND message_id = ?'
     ).get(pid, askAfterBurst.messageId) as { m: number }).m)
     const appliedAfterBurst = getTeamContext(store, pid, member.id, 'default')!.lastAppliedChangeSeq
-    // 因 15 条超过单次 12 条装入上限，游标绝不越过截断点跳到第 16 条
+    // 群聊窗口不再注入提示词，但消费游标仍不得越过未完整覆盖的截断点
     expect(appliedAfterBurst).toBeLessThan(maxSeqBeforeReply)
 
     // 团队记忆设置 IPC + TEAM_SEND 触发宿主零模型投影

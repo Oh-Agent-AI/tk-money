@@ -4,7 +4,7 @@ import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
 import { buildTranscriptDisplayRows, toGroupableMessage } from '@shared/chat/grouping'
-import { Loader2, ArrowDown } from 'lucide-react'
+import { Loader2, ArrowDown, Lock } from 'lucide-react'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { MessageRow } from './MessageRow'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
@@ -12,7 +12,8 @@ import type {
   AnswerPermissionHandler,
   OpenTaskHandler,
   ReplyPreviewView,
-  TranscriptMemberMeta
+  TranscriptMemberMeta,
+  TranscriptMessageMeta
 } from './transcript-types'
 
 const NEAR_BOTTOM_PX = 80
@@ -39,6 +40,7 @@ export interface TranscriptProps {
   memberMetaById?: Readonly<Record<string, TranscriptMemberMeta>>
   replyPreviewsById?: Readonly<Record<string, ReplyPreviewView>>
   memberReceiptsById?: Readonly<Record<string, readonly MemberRouteReceipt[]>>
+  messageMetaById?: Readonly<Record<string, TranscriptMessageMeta>>
   onReply?: (message: ChatMessage) => void
   onDiscussInDirect?: (message: ChatMessage) => void
   onOpenMember?: (memberId: string) => void
@@ -47,6 +49,7 @@ export interface TranscriptProps {
   currentTaskId?: string | null
   className?: string
   maxHeightPx?: number
+  renderMessageFooter?: (message: ChatMessage) => ReactNode
 }
 
 export function Transcript(props: TranscriptProps) {
@@ -144,7 +147,7 @@ export function Transcript(props: TranscriptProps) {
         }}
         className={`flex-1 min-h-0 overflow-y-auto ${props.compact ? 'px-2 py-2' : 'px-4 py-3'}`}
       >
-        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'max-w-[780px] space-y-1.5'}`}>
+        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'chat-content-track space-y-1.5'}`}>
           {props.hasMore && props.onLoadMore && (
             <div className="flex justify-center pb-2">
               <button
@@ -189,9 +192,26 @@ export function Transcript(props: TranscriptProps) {
                 )
               }
               const m = row.message
+              const meta = props.messageMetaById?.[m.id]
               return (
+                <div key={m.id}>
+                  {(meta?.audienceLabel || meta?.queueLabel) && (
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 px-1 text-[10px] text-fg-muted"
+                      data-testid={`message-meta-${m.id}`}
+                    >
+                      {meta.audienceLabel && (
+                        <span className="inline-flex items-center gap-1" data-testid={`message-audience-${m.id}`}>
+                          {m.audience === 'private' && <Lock className="h-2.5 w-2.5" aria-hidden="true" />}
+                          {meta.audienceLabel}
+                        </span>
+                      )}
+                      {meta.queueLabel && (
+                        <span data-testid={`message-queue-${m.id}`}>{meta.queueLabel}</span>
+                      )}
+                    </div>
+                  )}
                 <MessageRow
-                  key={m.id}
                   message={m}
                   continuedSender={row.continuedSender}
                   timeLabel={row.timeLabel}
@@ -213,7 +233,9 @@ export function Transcript(props: TranscriptProps) {
                   onOpenTask={props.onOpenTask}
                   onAnswerPermission={props.onAnswerPermission}
                   currentTaskId={props.currentTaskId}
+                  extraFooter={props.renderMessageFooter?.(m)}
                 />
+                </div>
               )
             })
           )}

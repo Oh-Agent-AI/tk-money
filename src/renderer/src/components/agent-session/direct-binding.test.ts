@@ -140,7 +140,7 @@ describe('direct 私聊入口与 memberChat 路由契约', () => {
     shell.openMemberChat(target('mA'))
     const first = useUiShellStore.getState().memberChat
     expect(first?.memberId).toBe('mA')
-    expect(useUiShellStore.getState().mainView).toBe('agent-session')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
     // 多次读取（模拟组件挂载读取）不清空
     expect(useUiShellStore.getState().memberChat).toBe(first)
 
@@ -155,29 +155,36 @@ describe('direct 私聊入口与 memberChat 路由契约', () => {
 
     useUiShellStore.getState().clearMemberChat()
     expect(useUiShellStore.getState().memberChat).toBeNull()
-    expect(useUiShellStore.getState().mainView).toBe('agent-session')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
 
     useUiShellStore.getState().openMemberChat(target('mA'))
     useUiShellStore.getState().setMainView('chat')
     expect(useUiShellStore.getState().memberChat).toBeNull()
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
 
     useUiShellStore.getState().openMemberChat(target('mA'))
     useUiShellStore.getState().resetForTests()
     expect(useUiShellStore.getState().memberChat).toBeNull()
+
+    useUiShellStore.getState().openMemberChat(target('mA'))
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
+    useUiShellStore.getState().closeMemberFollowUp()
+    expect(useUiShellStore.getState().memberChat).toBeNull()
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
   })
 
-  it('groupMemberChatAction：Agent 进入 direct 目标，Manager 保持原 Bot 路径，user 不发起', () => {
+  it('groupMemberChatAction：Agent 进入 direct 目标，Manager 回到项目聊天，user 不发起', () => {
     const base = { memberId: 'm1', displayName: '小研', role: 'research', runtimeId: 'cli_codex' }
     const agentAction = groupMemberChatAction('p1', { ...base, kind: 'agent' })
     expect(agentAction).toEqual({ kind: 'agent_direct', target: target('m1', { displayName: '小研' }) })
     expect(groupMemberChatAction('p1', { ...base, kind: 'manager' })).toEqual({ kind: 'bot_chat' })
     expect(groupMemberChatAction('p1', { ...base, kind: 'user' })).toBeNull()
 
-    // Manager 动作落到 store：与原有 setMainView('chat') 一致且不残留 memberChat
+    // Manager 动作落到 store：旧 setMainView('chat') 落到项目聊天且不残留 memberChat
     useUiShellStore.getState().openMemberChat(target('mA'))
     useUiShellStore.getState().closeRightPanel()
     useUiShellStore.getState().setMainView('chat')
-    expect(useUiShellStore.getState().mainView).toBe('chat')
+    expect(useUiShellStore.getState().mainView).toBe('project-team')
     expect(useUiShellStore.getState().memberChat).toBeNull()
 
     expect(resolveDirectTarget(target('mA'), 'p2')).toBeNull()
@@ -459,5 +466,20 @@ describe('direct 对账草稿时序', () => {
     expect(sentTexts).toEqual(['original', 'original'])
     expect(h.sendCalls[1]!.context.clientRequestId).toBe(h.sendCalls[0]!.context.clientRequestId)
     expect(h.controller.getState().draft).toBe('new draft')
+  })
+})
+
+describe('StrictMode 重新挂载', () => {
+  it('dispose 后 revive 能重新打开跟进，不再停在 opening', async () => {
+    const h = makeHarness()
+    const first = h.controller.open(target('m1'))
+    h.controller.dispose()
+    await first
+    expect(h.controller.getState().status).toBe('opening')
+
+    h.controller.revive()
+    await h.controller.open(target('m1'))
+    expect(h.controller.getState().status).toBe('ready')
+    expect(h.controller.getState().session?.id).toBe('sess-m1')
   })
 })

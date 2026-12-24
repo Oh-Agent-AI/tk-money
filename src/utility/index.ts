@@ -1,6 +1,7 @@
 import { listManagerEventsNeedingManual, listManagerEventTurnIds } from './db/manager-events'
 import { listManagerActionsByTurns } from './db/manager-state'
 import { getManagerSettings, updateManagerSettings } from './db/manager-policy'
+import { replayUnconfirmedMemberWorkTurns, setMemberWorkDriver } from './db/member-work-turns'
 import {
   listActualCosts,
   listProductionReservations,
@@ -27,6 +28,13 @@ import {
   submitBrowserSourceCandidate
 } from './db/browser-source-authorizations'
 import { countPendingManagerEvents } from './db/manager-events'
+import {
+  createSessionAssociation,
+  exportActiveSessionAssociations,
+  listSessionAssociations,
+  readSessionAssociation,
+  revokeSessionAssociation
+} from './db/session-associations'
 import {
   listManagerManualEvents,
   managerEventRetrySchema,
@@ -88,6 +96,11 @@ import {
 } from './coordinator/planner'
 import { createManualTask } from './coordinator/manual-task'
 import { getPlanPreviewState } from './db/plan-previews'
+import {
+  getOrchestratorConfig,
+  resetOrchestratorConfig,
+  updateOrchestratorConfig
+} from './db/orchestrator-config'
 import {
     assertBrowserPageResourceLease,
     claimBrowserPageResourceLease,
@@ -404,8 +417,10 @@ export function createUtilityRuntime(options?: {
   agentSessions.setBotToolHandlers(bot.toolHandlers)
 
   // D5-E E4：团队投递引擎（真实 driver 走 E2 openMemberContext + send，装配 Runtime/预算/Scope 门禁）
+  const teamDeliveryDriver = createSessionTeamDeliveryDriver(agentSessions)
+  setMemberWorkDriver(teamDeliveryDriver)
   const teamDeliveryEngine = new TeamDeliveryEngine(store, {
-    driver: createSessionTeamDeliveryDriver(agentSessions),
+    driver: teamDeliveryDriver,
     runtimeCheck: ({ projectId, runtimeId }) => {
       if (!runtimeId) {
         return { ok: false, reasonCode: 'RUNTIME_UNAVAILABLE', reason: '成员尚未配置可用 Runtime', retryable: true }
@@ -616,7 +631,13 @@ export function createUtilityRuntime(options?: {
       case IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET: {
         const { enabled } = asRecord(params)
         if (typeof enabled !== 'boolean') throw new Error('Manager 启用状态必须是布尔值')
-        return updateManagerSettings(store, resolveProjectIdParam(params), { enabled }).enabled
+        const projectId = resolveProjectIdParam(params)
+        const nextEnabled = updateManagerSettings(store, projectId, { enabled }).enabled
+        if (nextEnabled) {
+          replayUnconfirmedMemberWorkTurns(store, projectId)
+          void bot.processManagerEvents(projectId).catch(() => undefined)
+        }
+        return nextEnabled
       }
 
       case IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED: {
@@ -1144,8 +1165,8 @@ export function createUtilityRuntime(options?: {
             // 记忆同步投影失败不回滚群发送
           }
         }
-        if (receipt.status === 'queued' && receipt.deliveryIds.length > 0) {
-          if (projectId) triggerAutoTeamPump(projectId)
+        if (projectId && receipt.status !== 'blocked') {
+          triggerAutoTeamPump(projectId)
         }
         return receipt
       }
@@ -1445,6 +1466,34 @@ export function createUtilityRuntime(options?: {
         return store.listRuntimeBindings(projectId)
       }
 
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_GET: {
+        const rec = asRecord(params)
+        return getOrchestratorConfig(store, String(rec.projectId ?? '').trim())
+      }
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_UPDATE: {
+        const rec = asRecord(unwrapSingle(params) ?? params)
+        return updateOrchestratorConfig(store, {
+          projectId: String(rec.projectId ?? '').trim(),
+          expectedConfigVersion: Number(rec.expectedConfigVersion),
+          ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+          ...(typeof rec.tagline === 'string' ? { tagline: rec.tagline } : {}),
+          ...(typeof rec.instructions === 'string' ? { instructions: rec.instructions } : {}),
+          ...(rec.runtimeId !== undefined ? { runtimeId: rec.runtimeId as never } : {}),
+          ...(rec.modelOverride !== undefined ? { modelOverride: rec.modelOverride as string | null } : {}),
+          ...(rec.effort !== undefined ? { effort: rec.effort as string | null } : {}),
+          ...(rec.endpointId !== undefined ? { endpointId: rec.endpointId as string | null } : {}),
+          ...(rec.clearProjectRuntime === true ? { clearProjectRuntime: true } : {})
+        })
+      }
+      case IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_RESET: {
+        const rec = asRecord(unwrapSingle(params) ?? params)
+        return resetOrchestratorConfig(
+          store,
+          String(rec.projectId ?? '').trim(),
+          Number(rec.expectedConfigVersion)
+        )
+      }
+
       case IPC_CHANNELS.RUNTIMES_SET_BINDING:
         return store.setRuntimeBinding(unwrapSingle<SetRuntimeBindingInput>(params))
 
@@ -1595,6 +1644,7 @@ export function createUtilityRuntime(options?: {
         return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
           clientRequestId,
           ...(rec.quotedMessageRef != null ? { quotedMessageRef: parseQuotedMessageRef(rec.quotedMessageRef) } : {}),
+          ...(typeof rec.replyToId === 'string' && rec.replyToId.trim() ? { replyToId: rec.replyToId.trim() } : {}),
           ...(rec.expectedProjectId != null ? { expectedProjectId: String(rec.expectedProjectId) } : {}),
           ...(rec.expectedMemberId !== undefined
             ? { expectedMemberId: rec.expectedMemberId == null ? null : String(rec.expectedMemberId) }
@@ -1660,6 +1710,39 @@ export function createUtilityRuntime(options?: {
         const rec = asRecord(params)
         return await agentSessions.rename(String(rec.sessionId ?? ''), String(rec.title ?? ''))
       }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_LIST:
+        return listSessionAssociations(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_CREATE: {
+        const input = unwrapSingle<Record<string, unknown>>(params)
+        return createSessionAssociation(store, {
+          projectId: String(input?.projectId ?? '').trim(),
+          sessionId: String(input?.sessionId ?? '').trim(),
+          mode: String(input?.mode ?? '').trim()
+        })
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_REVOKE: {
+        const rec = asRecord(params)
+        return revokeSessionAssociation(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.associationId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_READ: {
+        const rec = asRecord(params)
+        return readSessionAssociation(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.associationId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_EXPORT:
+        return exportActiveSessionAssociations(store, resolveProjectIdParam(params))
 
       case IPC_CHANNELS.MEMORY_LIST:
         return memoryOverview(store, resolveProjectIdParam(params))
@@ -2028,8 +2111,11 @@ export function createUtilityRuntime(options?: {
         )
       }
 
-      case IPC_CHANNELS.OKR_RECORD_METRIC:
-        return okr.recordMetric(unwrapSingle<RecordMetricInput>(params))
+      case IPC_CHANNELS.OKR_RECORD_METRIC: {
+        const input = unwrapSingle<RecordMetricInput>(params)
+        const { source: _ignoredSource, ...safeInput } = input
+        return okr.recordMetric(safeInput, 'manual')
+      }
 
       case IPC_CHANNELS.OKR_EVALUATE: {
         const kind = asRecord(params)?.kind

@@ -39,7 +39,9 @@ function seedMessage(
     kind: options?.kind ?? 'text',
     text,
     generatedBy: options?.generatedBy ?? null,
-    createdAt
+    createdAt,
+    audience: 'team',
+    conversationKey: `group:${projectId}`
   })
 }
 

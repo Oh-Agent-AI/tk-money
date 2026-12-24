@@ -8,6 +8,7 @@ import type { TeamGroupPage, TeamSend } from '../../shared/team-contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import { buildConversationContext } from '../bot/context'
 import type { ConversationInterpreter } from '../bot/conversation'
+import { ConversationMessageReader } from '../chat/conversation-message-reader'
 import { appendBotMessage, confirmPlanAction } from '../bot/messages'
 import { createBotRuntime } from '../bot/runtime'
 import type { GoalPlanOptions } from '../bot/turns'
@@ -339,6 +340,11 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
     raw.exec('DROP TABLE IF EXISTS team_project_settings;')
     raw.exec('DROP TABLE IF EXISTS team_members;')
     raw.exec('DROP TABLE IF EXISTS team_memory_digests; DROP TABLE IF EXISTS team_contexts; DROP TABLE IF EXISTS team_continuity_records; DROP TABLE IF EXISTS team_context_consumptions; DELETE FROM schema_migrations WHERE version >= 47;')
+    // 夹具从当前库回退：旧私聊行恢复为未归属会话，供 v54 按归档规则重判。
+    const botCols = (raw.prepare('PRAGMA table_info(bot_messages)').all() as Array<{ name: string }>).map((col) => col.name)
+    if (botCols.includes('conversation_key')) {
+      raw.exec(`UPDATE bot_messages SET conversation_key = NULL, audience = 'private'`)
+    }
     raw.exec('PRAGMA foreign_keys = ON;')
     raw.close()
 
@@ -358,20 +364,65 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
       ensureDefaultTeam(upgraded, pid)
       expect(listTeamMembers(upgraded, pid)).toHaveLength(2)
       expect(isTeamSyncEnabled(upgraded, pid)).toBe(false)
+      const stableBot = (message: BotMessage) => ({
+        id: message.id,
+        role: message.role,
+        kind: message.kind,
+        text: message.text,
+        actions: message.actions,
+        actedAt: message.actedAt,
+        planToken: message.plan?.previewToken ?? null,
+        createdAt: message.createdAt
+      })
       if (round === 1) {
-        expect(upgraded.listBotMessages(pid)).toEqual(snapshotBot)
+        expect(upgraded.listBotMessages(pid).map(stableBot)).toEqual(snapshotBot.map(stableBot))
         expect(tableCount(upgraded, 'bot_messages', pid)).toBe(snapshotBot.length)
         expect(tableCount(upgraded, 'agent_runs', pid)).toBe(snapshotRunsCount)
+        expect(upgraded.getBotMessage(pendingCard.id)).toMatchObject({
+          conversationKey: `group:${pid}`,
+          audience: 'private'
+        })
+        expect(upgraded.getBotMessage(actedCard.id)?.conversationKey ?? null).toBeNull()
+        expect(upgraded.getBotMessage(sentPrivate[0]!.id)?.conversationKey ?? null).toBeNull()
       } else {
         expect(upgraded.listBotMessages(pid)).toEqual(afterRoundOne)
       }
-      expect(tableCount(upgraded, 'team_messages', pid)).toBe(0)
 
       const group = listProjectMessages(upgraded, pid)
-      expect(group.items).toHaveLength(0)
       expect(JSON.stringify(group)).not.toContain('私聊：预算先按五万')
-      expect(JSON.stringify(group)).not.toContain(pendingPreview.previewToken)
       expect(JSON.stringify(group)).not.toContain(actedPreview.previewToken)
+      if (round === 1) {
+        const pendingRow = upgraded.db.prepare(`
+          SELECT audience, visibility, published_to_project_at, task_id
+            FROM team_messages
+           WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ?
+        `).get(pid, pendingCard.id) as {
+          audience?: string
+          visibility?: string
+          published_to_project_at?: string | null
+          task_id?: string | null
+        } | undefined
+        expect(pendingRow).toMatchObject({
+          audience: 'private',
+          visibility: 'restricted',
+          published_to_project_at: null,
+          task_id: null
+        })
+        expect(JSON.stringify(group)).toContain(pendingPreview.previewToken)
+        const agentId = `tmm_e1_agent_${round}`
+        const now = new Date().toISOString()
+        upgraded.db.prepare(`
+          INSERT INTO team_members (id, project_id, kind, display_name, role, runtime_binding_ref, status, created_at, updated_at)
+          VALUES (?, ?, 'agent', '研发', 'creative', NULL, 'active', ?, ?)
+        `).run(agentId, pid, now, now)
+        const agentPage = new ConversationMessageReader(upgraded).read(
+          { kind: 'project_group', projectId: pid, conversationId: `group:${pid}` },
+          { viewer: { memberId: agentId } }
+        )
+        expect(JSON.stringify(agentPage)).not.toContain(pendingPreview.previewToken)
+        expect(JSON.stringify(agentPage)).not.toContain('私聊：预算先按五万')
+        upgraded.db.prepare('DELETE FROM team_members WHERE id = ?').run(agentId)
+      }
 
       if (round === 1) {
         // 待确认按钮有效：经原 bot.act 确认一次并落确认记录；已裁决与再次点击均失效且不重复执行
@@ -393,7 +444,7 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
         expect(upgraded.getBotMessage(pendingCard.id)!.actedAt).not.toBeNull()
         expect(upgraded.getBotMessage(actedCard.id)!.actedAt).not.toBeNull()
         expect(snapshotBot.every((m) => upgraded.getBotMessage(m.id) != null)).toBe(true)
-        expect(listProjectMessages(upgraded, pid).items).toHaveLength(0)
+        expect(JSON.stringify(listProjectMessages(upgraded, pid))).not.toContain('私聊：预算先按五万')
       }
       upgraded.close()
       openStores.splice(openStores.indexOf(upgraded), 1)
@@ -519,10 +570,10 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
       "SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ? AND source_kind = 'bot_message' AND body IS NOT NULL"
     ).get(pid) as { n: number }
     expect(Number(noAgentRows.n)).toBe(0)
-    expect(JSON.stringify(groupItems)).toContain('尚未配置 AI 引擎')
+    expect(JSON.stringify(groupItems)).toContain('尚未配置 Manager 引擎')
     expect(tableCount(util.store, 'agent_runs', pid)).toBe(0)
 
-    // 原 BOT_SEND 私聊入口不变，其私聊输入不自动公开到群
+    // A1：旧 BOT_SEND 仍可用，新消息按 private 写入。用户在项目聊天看得到，团队公开行里没有这份正文。
     const privateRes = await util.handleRequest({
       id: '5',
       method: IPC_CHANNELS.BOT_SEND,
@@ -532,8 +583,11 @@ describe('D5-E E1 · T03 幂等、并发与同请求改正文冲突', () => {
     expect(botSendCalls).toBe(2)
     const botHistory = await util.handleRequest({ id: '6', method: IPC_CHANNELS.BOT_MESSAGES_LIST, params: { projectId: pid } })
     expect((botHistory.result as BotMessage[]).filter((m) => m.role === 'user')).toHaveLength(2)
-    expect(JSON.stringify((await util.handleRequest({ id: '7', method: IPC_CHANNELS.TEAM_LIST, params: { projectId: pid } })).result))
-      .not.toContain('私聊面板单独说的事')
+    const afterPrivate = (await util.handleRequest({ id: '7', method: IPC_CHANNELS.TEAM_LIST, params: { projectId: pid } })).result as TeamGroupPage
+    const privateItem = afterPrivate.items.find((item) => item.body === '私聊面板单独说的事')
+    expect(privateItem).toMatchObject({ audience: 'private', visibility: 'restricted', publishedToProjectAt: null })
+    const publicBodies = afterPrivate.items.filter((item) => item.visibility === 'project').map((item) => item.body)
+    expect(publicBodies.join('\n')).not.toContain('私聊面板单独说的事')
   })
 })
 
@@ -736,16 +790,17 @@ describe('D5-E E1 · T37 看板普通评论与群原生消息路由分离', () =
     expect(botSendSpy).toHaveBeenCalledTimes(2)
     expect(counts().interpret).toBe(2)
 
-    // 明确只 @ 非管家成员的消息不落入默认管家路由（E4 前不伪造定向投递）
+    // 残留的 @成员 文本仍交给管家，不再绕过 Manager 去投递
     const agentMemberId = 'tmm-agent-x'
     const now = new Date().toISOString()
     store.db.prepare(`
       INSERT INTO team_members (id, project_id, kind, display_name, role, status, created_at, updated_at)
       VALUES (?, ?, 'agent', '小A', 'worker', 'active', ?, ?)
     `).run(agentMemberId, pid, now, now)
-    await routeTeamSend(store, bot, groupSend(pid, 'g-mention-agent', '@小A 普通通知', { mentionIds: [agentMemberId] }))
-    expect(botSendSpy).toHaveBeenCalledTimes(2)
-    expect(counts().interpret).toBe(2)
+    const mentionAgent = await routeTeamSend(store, bot, groupSend(pid, 'g-mention-agent', '@小A 普通通知', { mentionIds: [agentMemberId] }))
+    expect(mentionAgent.deliveryIds).toEqual([])
+    expect(botSendSpy).toHaveBeenCalledTimes(3)
+    expect(counts().interpret).toBe(3)
   })
 })
 
@@ -872,9 +927,9 @@ describe('D5-E E1 · 不实现 E4 投递与已读伪造', () => {
     const r = await routeTeamSend(store, bot, groupSend(pid, 'nd-1', '普通群消息'))
     expect(r.deliveryIds).toEqual([])
     expect(r.status).toBe('stored')
-    // 没有合法收件人时明确 needs_target，不假装已投递或已读
-    const blocked = await routeTeamSend(store, bot, groupSend(pid, 'nd-ask', '请求成员回复', { requestReply: true }))
-    expect(blocked).toMatchObject({ status: 'needs_target', reasonCode: 'NEEDS_TARGET', deliveryIds: [] })
+    // 没有点名成员时，请求回复仍交给管家，不创建成员投递
+    const asked = await routeTeamSend(store, bot, groupSend(pid, 'nd-ask', '请求成员回复', { requestReply: true }))
+    expect(asked).toMatchObject({ status: 'stored', deliveryIds: [] })
     expect(tableCount(store, 'agent_runs', pid)).toBe(0)
     expect(existsSync(join(dir, 'no-deliv.sqlite'))).toBe(true)
   })

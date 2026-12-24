@@ -29,6 +29,12 @@ import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { getWorkerScopeStopBlockReason, listWorkerScopes } from './worker-collaboration'
 import { getWorkOrderTaskLink } from './work-orders'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
+import { parseMessageAudience } from '../../shared/orchestrator-audience'
+import {
+  createMemberWorkTurn,
+  finishMemberWorkTurn,
+  getMemberWorkTurn
+} from './member-work-turns'
 
 export const TEAM_AUTO_ROUND_LIMIT_REASON = 'AUTO_ROUND_LIMIT'
 export const TEAM_DEFAULT_CONTEXT_FALLBACK = TEAM_DEFAULT_CONTEXT_KEY
@@ -300,6 +306,19 @@ export function memberCanAccessTask(
   return true
 }
 
+/** Agent 可读正文：control/private 永不还原；指针行从 bot_messages 取团队可读正文。 */
+export function agentReadableTeamBody(store: AdeStore, row: SqlRow): string {
+  const audience = parseMessageAudience(row.audience, 'team')
+  if (audience === 'control' || audience === 'private') return ''
+  if (row.body != null && String(row.body).trim() !== '') return String(row.body)
+  if (String(row.source_kind) === 'bot_message' && row.source_id != null) {
+    const bot = store.getBotMessage(String(row.source_id))
+    if (!bot || bot.audience !== 'team' || bot.conversationKey == null) return ''
+    return bot.text
+  }
+  return row.body == null ? '' : String(row.body)
+}
+
 /** 与 team-work-context 同一可见性口径的消息行可见性判定。 */
 export function canMemberSeeMessageRow(
   store: AdeStore,
@@ -314,6 +333,9 @@ export function canMemberSeeMessageRow(
   const mentions = parseJsonArray<string>(row.mention_ids_json)
   const authorId = row.author_member_id == null ? null : String(row.author_member_id)
   const principalId = String(row.principal_id ?? '')
+  const audience = parseMessageAudience(row.audience, 'team')
+  // Agent 读不到 control/private。受限任务授权也不能靠旧规则打开这些主会话行。
+  if (audience === 'control' || audience === 'private') return false
   if (visibility === 'project' && row.published_to_project_at != null) {
     if (isRestrictedTaskRow(store, taskId)) {
       return taskId !== null && grantedRestrictedTaskIds.includes(taskId)
@@ -373,8 +395,15 @@ function resolveDeliveryContextKey(
     if (byTask) return normalizeTeamContextKey(byTask.contextKey)
     return normalizeTeamContextKey(`task:${taskId}`)
   }
-  const preferred = contexts.find((c) => c.contextKey === TEAM_DEFAULT_CONTEXT_KEY) ?? contexts[0]
-  return normalizeTeamContextKey(preferred?.contextKey ?? TEAM_DEFAULT_CONTEXT_FALLBACK)
+  const preferred = contexts.find((c) => c.contextKey === TEAM_DEFAULT_CONTEXT_KEY)
+  if (preferred) return normalizeTeamContextKey(preferred.contextKey)
+  // 缺少 default 时不取 contexts[0]，避免群投递落入任务会话。
+  // 仅当唯一剩余上下文是非任务的工作上下文时沿用它。
+  const workContexts = contexts.filter(
+    (c) => c.taskId == null && !c.contextKey.startsWith('task:')
+  )
+  if (workContexts.length === 1) return normalizeTeamContextKey(workContexts[0]!.contextKey)
+  return normalizeTeamContextKey(TEAM_DEFAULT_CONTEXT_FALLBACK)
 }
 
 /**
@@ -441,6 +470,7 @@ export function createTeamDeliveriesForMessage(
         limit: TEAM_AUTO_ROUND_TRIP_LIMIT
       })
     })
+    recordManagerPendingBlocker(store, input.projectId, input.messageId, input.authorMemberId)
     return []
   }
 
@@ -1391,6 +1421,7 @@ export class TeamDeliveryEngine {
       metadataJson: JSON.stringify({ deliveryId: before.id, dispatchIntent, attempt: before.attempt })
     })
     emitTeamChangedHint(this.store, before.projectId, 'delivery:uncertain')
+    finishDeliveryWorkTurn(this.store, before, 'uncertain', lastError)
     return 'uncertain'
   }
 
@@ -1640,6 +1671,7 @@ export class TeamDeliveryEngine {
         })
       })
       emitTeamChangedHint(store, before.projectId, 'delivery:cancelled')
+      finishDeliveryWorkTurn(store, before, 'cancelled', partial)
       return 'cancelled'
     }
     if (stopReason === 'error' || stopReason === 'timeout' || stopReason === 'unknown') {
@@ -1676,6 +1708,7 @@ export class TeamDeliveryEngine {
       frozenThroughChangeSeq
     })
     emitTeamChangedHint(store, before.projectId, 'delivery:processed')
+    finishDeliveryWorkTurn(store, before, 'succeeded', receipt.replyText ?? null)
     return 'processed'
   }
 
@@ -1690,7 +1723,7 @@ export class TeamDeliveryEngine {
       ? store.db.prepare('SELECT display_name, kind FROM team_members WHERE id = ?').get(authorId) as { display_name?: string; kind?: string } | undefined
       : undefined
     const authorName = authorRow?.display_name ?? '成员'
-    const body = message.body == null ? '' : String(message.body)
+    const body = agentReadableTeamBody(store, message)
 
     let parentSection = ''
     if (message.reply_to_id != null) {
@@ -1705,7 +1738,7 @@ export class TeamDeliveryEngine {
           const pName = pAuthor
             ? (store.db.prepare('SELECT display_name FROM team_members WHERE id = ?').get(pAuthor) as { display_name?: string } | undefined)?.display_name ?? '成员'
             : '系统'
-          parentSection = `\n<parent-message id="${String(parent.id)}">\n${escapeXml(pName)}：${escapeXml(String(parent.body ?? '').slice(0, 1000))}\n</parent-message>`
+          parentSection = `\n<parent-message id="${String(parent.id)}">\n${escapeXml(pName)}：${escapeXml(agentReadableTeamBody(store, parent).slice(0, 1000))}\n</parent-message>`
         }
       }
     }
@@ -1742,9 +1775,16 @@ export class TeamDeliveryEngine {
       }
 
       const buildCandidateEntry = (item: (typeof deltaItems)[number], index: number) => {
+        let sourceText = String(item.text ?? '')
+        if (item.kind !== 'invalidated' && item.messageId && sourceText.trim() === '') {
+          const pointer = store.db
+            .prepare('SELECT * FROM team_messages WHERE id = ? AND project_id = ?')
+            .get(item.messageId, delivery.projectId) as SqlRow | undefined
+          if (pointer) sourceText = agentReadableTeamBody(store, pointer)
+        }
         const rawText = item.kind === 'invalidated'
           ? '[原消息已撤回或超出可见范围]'
-          : String(item.text ?? '').slice(0, 300)
+          : sourceText.slice(0, 300)
         const speaker = item.authorName?.trim()
           || (item.authorMemberId ? resolveMemberName(item.authorMemberId) : '系统')
         let mentionSuffix = ''
@@ -1845,9 +1885,9 @@ export class TeamDeliveryEngine {
           loadedThroughChangeSeq = Math.max(loadedThroughChangeSeq, ownSeq)
         }
       }
-      if (injectedLines.length > 0) {
-        contextSection = `<team-context fromChangeSeq="${fromSeq}" throughChangeSeq="${loadedThroughChangeSeq}" mode="background-only">\n${injectedLines.join('\n')}\n</team-context>`
-      }
+      // 默认不再把群聊窗口注入成员提示词；游标仍按上面的规则推进，避免恢复时跳过未读。
+      void injectedLines
+      contextSection = ''
     }
 
     const prompt = [
@@ -1948,6 +1988,66 @@ export function createSessionTeamDeliveryDriver(
         nativeSessionId: sessionRow.nativeSessionId ?? null
       }
     }
+  }
+}
+
+function finishDeliveryWorkTurn(
+  store: AdeStore,
+  delivery: TeamDeliveryView,
+  status: 'succeeded' | 'cancelled' | 'uncertain',
+  summary: string | null
+): void {
+  try {
+    let turn = getMemberWorkTurn(store, delivery.id)
+    if (!turn) {
+      turn = createMemberWorkTurn(store, {
+        projectId: delivery.projectId,
+        memberId: delivery.recipientMemberId,
+        managerActionId: `delivery:${delivery.id}`,
+        kind: 'inquiry',
+        taskId: null,
+        title: '群聊定向回合',
+        instructionText: '只回答本条定向消息，不要读取完整群聊。'
+      })
+      if (turn.id !== delivery.id) {
+        store.db.prepare('UPDATE member_work_turns SET id = ? WHERE id = ?').run(delivery.id, turn.id)
+        turn = getMemberWorkTurn(store, delivery.id) ?? turn
+      }
+    }
+    finishMemberWorkTurn(store, turn.id, {
+      status,
+      resultSummary: summary,
+      emitInquiryEvent: true
+    })
+  } catch {
+    // 完成记录失败不能回滚已经结束的投递。
+  }
+}
+
+function recordManagerPendingBlocker(
+  store: AdeStore,
+  projectId: string,
+  messageId: string,
+  memberId: string | null
+): void {
+  if (!memberId) return
+  try {
+    const turn = createMemberWorkTurn(store, {
+      projectId,
+      memberId,
+      managerActionId: `pending:${messageId}`,
+      kind: 'inquiry',
+      title: '成员自动往返超限',
+      instructionText: '成员自动往返已达上限，需要 Manager 处理。'
+    })
+    finishMemberWorkTurn(store, turn.id, {
+      status: 'failed',
+      resultSummary: '成员自动往返已达上限',
+      blockerText: TEAM_AUTO_ROUND_LIMIT_REASON,
+      emitInquiryEvent: true
+    })
+  } catch {
+    // 阻塞记录失败不能回滚已经写下的 manager_pending_reason。
   }
 }
 

@@ -208,7 +208,8 @@ describe('V1.4 R4 SK-03 领域知识与候选排序', () => {
     const project = { businessProfile: { domain: 'saas_growth', skillIds: [], knowledgeRefs: ['saas-promotion', 'missing-ref'] },
       businessProfileLegacy: false } as unknown as Project
     const selected = selectDomainKnowledge(project, 'creative')
-    expect(selected.entries.map((entry) => entry.id)).toEqual(['saas-promotion'])
+    expect(selected.entries.map((entry) => entry.id)).toEqual(expect.arrayContaining(['saas-promotion']))
+    expect(selected.entries.every((entry) => entry.domains.includes('saas_growth'))).toBe(true)
     expect(selected.unavailable).toEqual(['missing-ref'])
   })
 

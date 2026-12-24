@@ -50,6 +50,7 @@ describe('TaskDiscussionPanel 挂载初始渲染', () => {
     expect(html).toContain('aria-label="聊天消息输入"')
     expect(html.split('<textarea').length - 1).toBe(1)
     expect(html).not.toContain('bg-user-bubble')
-    expect(html).toContain('同步到项目群')
+    expect(html).toContain('同步到项目聊天')
+    expect(html).not.toContain('同步到项目群')
   })
 })

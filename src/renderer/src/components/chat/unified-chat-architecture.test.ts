@@ -27,18 +27,40 @@ const ENTRY_FILES = [
   'src/renderer/src/components/task-card/TaskDiscussionPanel.tsx'
 ]
 
+const SHARED_SURFACE_ENTRIES = [
+  'src/renderer/src/components/board/ProjectTeamChatPanel.tsx',
+  'src/renderer/src/components/agent-session/AgentSessionPanel.tsx'
+]
+
+const DIRECT_ASSEMBLER_ENTRIES = [
+  'src/renderer/src/components/chat/ChatStream.tsx',
+  'src/renderer/src/components/task-card/TaskDiscussionPanel.tsx'
+]
+
 describe('Batch4B 统一聊天架构防退化门禁', () => {
   it('唯一聊天输入舱与唯一用户气泡：四个入口无平行 textarea / bg-user-bubble', () => {
     for (const file of ENTRY_FILES) {
       const text = readSrc(file)
       expect(text, file).not.toContain('<textarea')
       expect(text, file).not.toContain('bg-user-bubble')
-      expect(text, file).toContain('ConversationComposer')
-      expect(text, file).toContain('Transcript')
       expect(text, file).not.toContain('TeamMessageRow')
       expect(text, file).not.toContain('TimelineRow')
       expect(text, file).not.toContain('ChatMessageItem')
     }
+    for (const file of SHARED_SURFACE_ENTRIES) {
+      const text = readSrc(file)
+      expect(text, file).toContain('ConversationSurface')
+    }
+    for (const file of DIRECT_ASSEMBLER_ENTRIES) {
+      const text = readSrc(file)
+      expect(text, file).toContain('ConversationComposer')
+      expect(text, file).toContain('Transcript')
+    }
+    const surface = readSrc('src/renderer/src/components/chat/ConversationSurface.tsx')
+    expect(surface).toContain('ConversationComposer')
+    expect(surface).toContain('Transcript')
+    expect(surface).toContain('ConversationStatusStrip')
+    expect(surface).toContain('ConversationErrorBoundary')
 
     const bubbleDir = join(repoRoot, 'src/renderer/src/components')
     const offenders: string[] = []
@@ -84,6 +106,7 @@ describe('Batch4B 统一聊天架构防退化门禁', () => {
       'src/renderer/src/components/chat/MessageBlockRenderer.tsx',
       'src/renderer/src/components/chat/MessageRow.tsx',
       'src/renderer/src/components/chat/Transcript.tsx',
+      'src/renderer/src/components/chat/ConversationSurface.tsx',
       'src/renderer/src/components/chat/useConversationTranscript.ts',
       'src/renderer/src/components/chat/conversation-transcript-controller.ts',
       'src/renderer/src/store/conversation-quote.ts'
@@ -235,7 +258,9 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
     expect(PROJECT_BOARD_TABS.map((t) => t.label)).not.toContain('工作群')
     expect(readSrc('src/renderer/src/components/LeftSidebar.tsx')).toContain("setMainView('project-team')")
     const appSource = readSrc('src/renderer/src/App.tsx')
-    expect(appSource).toContain("case 'project-team':\n      return <ProjectTeamChatPanel />")
+    expect(appSource).toContain("case 'project-team':")
+    expect(appSource).toContain('memberChat ? <AgentSessionPanel followUp /> : <ProjectTeamChatPanel />')
+    expect(readSrc('src/renderer/src/components/agent-session/AgentSessionPanel.tsx')).toContain('member-follow-up-back')
 
     expect(readSrc('src/renderer/src/components/chat/ChatStream.tsx')).toContain('useProjectMemberDirectory(')
     expect(readSrc('src/renderer/src/components/chat/ChatStream.tsx')).not.toContain('window.ade.team.members(')
@@ -245,9 +270,12 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
 
   it('13.9 UI 精简后入口保留：项目目录与共享记忆归口项目设置，管家配置旧入口映射到成员资料', () => {
     const sidebar = readSrc('src/renderer/src/components/LeftSidebar.tsx')
-    for (const id of ['nav-project-group', 'nav-project-manager', 'nav-project-board', 'nav-agent-session']) {
+    for (const id of ['nav-project-group', 'nav-project-board']) {
       expect(sidebar, id).toContain(`data-testid="${id}"`)
     }
+    expect(sidebar).not.toContain('data-testid="nav-agent-session"')
+    expect(sidebar).not.toContain('data-testid="nav-project-manager"')
+    expect(sidebar).toContain("setMainView('project-team')")
     const projectSettings = readSrc('src/renderer/src/components/settings/ProjectSettingsPanel.tsx')
     expect(projectSettings).toContain('ProjectDirectorySettingsSection')
     expect(projectSettings).toContain('ProjectMemorySettingsSection')

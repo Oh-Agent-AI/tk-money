@@ -1,5 +1,5 @@
 import type { RuntimeProviderId } from '@shared/contracts'
-import { BOT_PROFILE_TEMPLATES } from '@shared/bot-profile'
+import { BOT_PROFILE_TEMPLATES, displayManagerName } from '@shared/bot-profile'
 import {
   validateMemberProfileDraft,
   type MemberProfileDraft,
@@ -75,7 +75,7 @@ export function applyMemberTemplate(
 
 export function draftFromDetail(detail: MemberProfileDetail): MemberProfileDraft {
   return {
-    displayName: detail.displayName,
+    displayName: detail.kind === 'manager' ? displayManagerName(detail.displayName) : detail.displayName,
     tagline: detail.tagline,
     instructions: detail.instructions
   }
@@ -89,6 +89,24 @@ export function runtimeDraftFromDetail(detail: MemberProfileDetail): MemberRunti
     effort: pref?.effort ?? null,
     endpointId: pref?.endpointId ?? null
   }
+}
+
+export function memberProfileContentEqual(a: MemberProfileDetail, b: MemberProfileDetail): boolean {
+  if (
+    a.kind !== b.kind ||
+    a.status !== b.status ||
+    a.displayName !== b.displayName ||
+    a.tagline !== b.tagline ||
+    a.instructions !== b.instructions
+  ) return false
+  const left = runtimeDraftFromDetail(a)
+  const right = runtimeDraftFromDetail(b)
+  return (
+    left.runtimeId === right.runtimeId &&
+    left.modelOverride === right.modelOverride &&
+    left.effort === right.effort &&
+    left.endpointId === right.endpointId
+  )
 }
 
 function cleanNullable(value: string | null | undefined): string | null {
@@ -374,8 +392,9 @@ export function memberProfileChatAction(
   | { kind: 'bot_chat' }
   | { kind: 'agent_direct'; target: MemberChatTarget }
   | null {
-  if (detail.status !== 'active' || !detail.capabilities.canStartDirectChat) return null
+  if (detail.status !== 'active') return null
   if (detail.kind === 'manager') return { kind: 'bot_chat' }
+  if (!detail.capabilities.canStartDirectChat) return null
   if (detail.kind !== 'agent') return null
   return {
     kind: 'agent_direct',

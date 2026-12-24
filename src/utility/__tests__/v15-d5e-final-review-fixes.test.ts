@@ -135,7 +135,7 @@ describe('复审阻断1：task-executor 第2级显式 Runtime', () => {
 })
 
 describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项回执', () => {
-  it('混合路由管家 pre-dispatch 抛错不 complete 账本；同 ID 重试成功且 Agent delivery 不重复', async () => {
+  it('用户 @成员 时管家 pre-dispatch 抛错不 complete 账本；同 ID 重试成功且不创建成员投递', async () => {
     const { store, projectId, managerId } = makeStore('fx-mix-retry-')
     const agentId = addAgent(store, projectId, '混合Agent')
     const placeholderRow = () => store.db.prepare('SELECT id FROM team_messages WHERE project_id = ? AND client_request_id = ?')
@@ -160,19 +160,19 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
     expect(ledgerAfterFail.dispatched_at).toBeNull()
 
     const messageId = placeholderRow().id
-    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(1)
+    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(0)
     const failedReceipts = listMemberRouteReceipts(store, projectId, messageId)
     expect(failedReceipts.find((r) => r.route === 'manager_bot')).toMatchObject({ status: 'blocked', memberId: managerId })
-    expect(failedReceipts.find((r) => r.route === 'team_delivery')).toMatchObject({ memberId: agentId })
+    expect(failedReceipts.find((r) => r.route === 'team_delivery')).toBeUndefined()
 
     const retry = await routeTeamSend(store, port, input)
     expect(calls).toBe(2)
     expect(retry.messageId).toBe(messageId)
-    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(1)
+    expect(listTeamDeliveries(store, { projectId, messageId })).toHaveLength(0)
     expect(store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE client_request_id = ?').get('mix-pre-fail')).toMatchObject({ n: 1 })
     const afterRetry = listMemberRouteReceipts(store, projectId, messageId)
-    expect(afterRetry).toHaveLength(2)
     expect(afterRetry.find((r) => r.route === 'manager_bot')?.status).toBe('completed')
+    expect(afterRetry.find((r) => r.route === 'team_delivery')).toBeUndefined()
 
     const replay = await routeTeamSend(store, port, input)
     expect(replay).toEqual(retry)
@@ -203,13 +203,14 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
     expect(sendTeamMessage(store, {
       send: groupSend(projectId, 'ask-off-direct', '直连 ask 关闭回复', { mentionIds: [agentId], mode: 'ask', requestReply: false })
     }).status).toBe('stored')
-    expect(botCalls).toBe(0)
+    expect(botCalls).toBe(3)
     expect(listTeamDeliveries(store, { projectId })).toHaveLength(0)
 
     const askDefault = await routeTeamSend(store, port, groupSend(projectId, 'ask-default-on', 'ask 默认回复', {
       mentionIds: [agentId], mode: 'ask'
     }))
-    expect(askDefault.deliveryIds).toHaveLength(1)
+    expect(askDefault.deliveryIds).toEqual([])
+    expect(botCalls).toBe(4)
   })
 
   it('normalizedPayloadHash 区分 requestReply true/false/undefined 三态，同 ID 异语义抛 REQUEST_CONFLICT', async () => {
@@ -290,37 +291,46 @@ describe('复审阻断2/3/4/5：群路由账本、requestReply 三态与分项�
       store.db.prepare('UPDATE chat_send_requests SET state = ? WHERE project_id = ? AND client_request_id = ?')
         .run(ledgerState, projectId, 'rc-mixed')
       const items = listMemberRouteReceipts(store, projectId, mixed.messageId)
-      expect(items).toHaveLength(2)
+      expect(items).toHaveLength(1)
       expect(items.find((r) => r.route === 'manager_bot')?.status).toBe(expected)
-      expect(items.find((r) => r.route === 'team_delivery')).toMatchObject({ memberId: agentId })
+      expect(items.find((r) => r.route === 'team_delivery')).toBeUndefined()
     }
   })
 })
 
 describe('复审阻断6/7/8/9：Manager Runtime 单源、私聊作者、Run endpointId 与群 summary', () => {
-  it('syncCoordinatorMemberRuntimePref 只在 coordinator 调用；外部 coordinator 变更清 endpointId 并增 revision，research/creative 不影响 Manager', () => {
+  it('Manager 引擎写入 coordinator 绑定；未使用的 endpoint 被拒绝，research/creative 不影响 Manager', () => {
     const { store, projectId, managerId } = makeStore('fx-sync-coord-')
     const repo = createMemberProfileRepository(store)
-    const initial = repo.saveRuntimePreference({
-      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: 'ep-mgr-1'
-    })
-    const prefRow = () => store.db.prepare('SELECT runtime_id, model_override, effort, endpoint_id, revision FROM team_member_runtime_prefs WHERE member_id = ?')
-      .get(managerId) as { runtime_id: string; endpoint_id: string | null; revision: number }
+    expect(() => repo.saveRuntimePreference({
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: 'ep-mgr-1',
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
+    })).toThrow(/还不能真正使用绑定 endpoint/)
 
-    const revBefore = prefRow().revision
+    const initial = repo.saveRuntimePreference({
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'mgr-model', effort: 'medium', endpointId: null,
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
+    })
+    expect(initial.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'mgr-model', endpointId: null })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
+
+    store.db.prepare(
+      "UPDATE project_runtime_bindings SET endpoint_id = 'ep-kept' WHERE project_id = ? AND agent_role = 'coordinator'"
+    ).run(projectId)
     store.setRuntimeBinding({ projectId, agentRole: 'research', runtimeId: 'cli_dsh', modelOverride: 'r-model' })
     store.setRuntimeBinding({ projectId, agentRole: 'creative', runtimeId: 'cli_claude' })
-    expect(prefRow()).toMatchObject({ runtime_id: 'cli_codex', endpoint_id: 'ep-mgr-1', revision: revBefore })
-    expect(initial.runtimePreference?.endpointId).toBe('ep-mgr-1')
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference).toMatchObject({
+      runtimeId: 'cli_codex', modelOverride: 'mgr-model', endpointId: 'ep-kept'
+    })
 
-    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_dsh', modelOverride: 'ext-model', effort: 'low' })
-    const afterExternal = prefRow()
-    expect(afterExternal).toMatchObject({ runtime_id: 'cli_dsh', model_override: 'ext-model', effort: 'low', endpoint_id: null })
-    expect(afterExternal.revision).toBe(revBefore + 1)
-    expect(repo.getDetail(projectId, managerId)?.runtimePreference?.endpointId).toBeNull()
+    store.setRuntimeBinding({ projectId, agentRole: 'coordinator', runtimeId: 'cli_codex', modelOverride: 'ext-model', effort: 'low' })
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference).toMatchObject({
+      runtimeId: 'cli_codex', modelOverride: 'ext-model', effort: 'low', endpointId: 'ep-kept'
+    })
+    expect(store.db.prepare('SELECT runtime_id FROM team_member_runtime_prefs WHERE member_id = ?').get(managerId)).toBeUndefined()
 
     store.clearProjectRuntimeBinding(projectId, 'research')
-    expect(prefRow().runtime_id).toBe('cli_dsh')
+    expect(repo.getDetail(projectId, managerId)?.runtimePreference?.runtimeId).toBe('cli_codex')
   })
 
   it('Manager bot direct 作者使用真实 manager memberId/displayName 且可打开资料；无成员上下文不伪造', () => {

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-16",
+  "updatedAt": "2026-12-23",
   "entries": [
     {
       "id": "saas-promotion",
@@ -34,6 +34,76 @@
         "coordinator"
       ],
       "body": "分镜保留来源和版本。制作时以实际商品素材核对外观、颜色、用途和声明，竞品证据只用于结构研究。\n成片应可解码、满足约定尺寸和时长、无占位。可播放性属于技术检查，画面是否符合经营目标仍由人验收。\n以验收过的成片版本发起人工发布审批。记录真实发布回执、实际观测窗口和费用；未采集值不能充作零。"
+    },
+    {
+      "id": "conversation-work-order",
+      "title": "对话建单与确认",
+      "version": "2",
+      "source": "docs/cmo-manager-tools-iteration-plan.md 阶段 1",
+      "domains": [
+        "saas_growth",
+        "ecommerce",
+        "website_monetization",
+        "creator"
+      ],
+      "roles": [
+        "coordinator"
+      ],
+      "body": "人在项目聊天里说明要达成的经营结果。管家起草工单提案，工单停在待确认。人只点确认按钮。模型不能确认自己的提案，群聊里的「确认」二字也不执行动作。确认前不派发新任务。"
+    },
+    {
+      "id": "metric-unknown-not-zero",
+      "title": "CSV 与口述指标空值保持未知",
+      "version": "2",
+      "source": "docs/cmo-manager-tools-iteration-plan.md 阶段 1",
+      "domains": [
+        "saas_growth",
+        "ecommerce",
+        "website_monetization",
+        "creator"
+      ],
+      "roles": [
+        "coordinator",
+        "growth_analyst"
+      ],
+      "body": "指标由管家 Tool 写入。CSV 或粘贴文本的来源由宿主记为 csv，人口述的单条观测记为 manual。调用方不能自报 source。空字段保持未知，不写成 0。写入后必须回读库里的值再回复。"
+    },
+    {
+      "id": "acceptance-not-business-goal",
+      "title": "签收不等于经营达成",
+      "version": "2",
+      "source": "docs/TK_MONEY_V1.5_PROJECT_CHAT_ORCHESTRATOR_SESSION_SPEC_V1.5.md §1.3",
+      "domains": [
+        "saas_growth",
+        "ecommerce",
+        "website_monetization",
+        "creator"
+      ],
+      "roles": [
+        "coordinator",
+        "growth_analyst"
+      ],
+      "body": "任务完成、产物签收、经营目标达成各有对应证据。导入或记录指标本身不把经营目标标为达成。缺失经营指标时保持待核验，不能用任务完成率代替经营结果。"
+    },
+    {
+      "id": "no-channel-auto-metrics",
+      "title": "当前无渠道自动拉数",
+      "version": "2",
+      "source": "docs/cmo-manager-tools-iteration-plan.md P-09",
+      "domains": [
+        "saas_growth",
+        "ecommerce",
+        "creator"
+      ],
+      "roles": [
+        "coordinator",
+        "channel_tiktok",
+        "channel_youtube",
+        "channel_x",
+        "channel_xiaohongshu",
+        "growth_analyst"
+      ],
+      "body": "当前主产品覆盖 TikTok、YouTube Shorts、X 与小红书。发布仍是审批后由人手工完成并回填链接与内容 ID。仓库没有渠道 API 客户端，不能调用尚未实现的 Studio / API 拉数工具。拉不到的字段保持未知。"
     }
   ]
 }

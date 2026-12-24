@@ -102,7 +102,8 @@ describe.skipIf(target !== 'zcode')('D5-E real ZCode direct conversation', () =>
       discussOnly: true, separateIdentity: true
     }).memberId
     const opened = await service.openMemberContext({ projectId, memberId, contextKey: 'direct' })
-    expect(opened.session?.runtimeId).toBe('cli_zcode')
+    if (!opened.session) throw new Error(`ZCode session open failed: ${JSON.stringify(opened.continuity)}`)
+    expect(opened.session.runtimeId).toBe('cli_zcode')
     const result = await service.send(opened.session!.id, '不要调用工具，只回复 ZCODE_DIRECT_OK。', {
       clientRequestId: 'real-zcode-first', expectedProjectId: projectId, expectedMemberId: memberId, direct: true,
       timeoutMs: 150_000

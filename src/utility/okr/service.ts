@@ -5,12 +5,13 @@ import type {
   MetricSnapshot,
   Objective,
   OkrDraft,
+  MetricSource,
   OkrOverview,
   RecordMetricInput,
   Retrospective,
   UpdateKeyResultInput
 } from '../../shared/contracts'
-import { approveRetroAction, rejectRetroAction } from '../bot/messages'
+import { appendManagerMessage, approveRetroAction, rejectRetroAction } from '../bot/messages'
 import type { AdeStore } from '../db/store'
 import { getManagerSettings } from '../db/manager-policy'
 import { enqueueManagerEvent } from '../db/manager-events'
@@ -27,6 +28,8 @@ import { buildRetrospective } from './retro'
 import { approveRetroById, buildRetroSummary, rejectRetroById } from './review'
 import { scoreKeyResult, scoreKeyResults } from './scoring'
 import type { OkrDueCheckResult, OkrPostMessage, OkrRuntimeOptions } from './types'
+import { parseMetricCsv } from './metric-csv'
+import type { MetricCsvImportRequest, MetricCsvImportResult } from '../../shared/metric-csv'
 
 // ==================== OKR 运行时：目标、评分、周报、复盘 ====================
 
@@ -40,13 +43,13 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
   const postMessage: OkrPostMessage =
     options.postMessage ??
     ((input) =>
-      store.createBotMessage({
+      appendManagerMessage(store, {
         projectId: input.projectId,
-        role: 'bot',
         kind: input.kind,
         text: input.text,
         actions: input.actions ?? [],
-        retrospectiveId: input.retrospectiveId ?? null
+        retrospectiveId: input.retrospectiveId ?? null,
+        audience: 'team'
       }))
 
   function evaluationWindow(objective: Objective, kind: KrEvaluationKind): MetricWindow {
@@ -122,7 +125,12 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
     return createObjectiveFromDraft(store, projectId, draft, source, now())
   }
 
-  function recordMetric(input: RecordMetricInput): MetricSnapshot {
+  function recordMetric(
+    input: RecordMetricInput,
+    source: Exclude<MetricSource, 'legacy_unknown'> = 'manual'
+  ): MetricSnapshot {
+    const { source: _ignoredSource, ...safeInput } = input
+    input = safeInput
     const account = store.getAccountTrack(input.accountTrackId)
     if (!account) {
       throw new Error(`账号轨道不存在: ${input.accountTrackId}`)
@@ -156,7 +164,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       ...input,
       platformVideoId,
       completionRate,
-      source: 'manual',
+      source,
       capturedAt: input.capturedAt ?? now().toISOString()
     })
     if (getManagerSettings(store, input.projectId).enabled) {
@@ -184,6 +192,27 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
       }
     }
     return snapshot
+  }
+
+  function importMetricsCsv(request: MetricCsvImportRequest): MetricCsvImportResult {
+    const parsed = parseMetricCsv(store, request.projectId, request.csvText, {
+      timezone: request.timezone,
+      fileName: request.fileName
+    })
+    const snapshotIds: string[] = []
+    const failed = [...parsed.failed]
+    for (const row of parsed.rows) {
+      try {
+        const snapshot = recordMetric(row.input, 'csv')
+        snapshotIds.push(snapshot.id)
+      } catch (error) {
+        failed.push({
+          row: row.row,
+          message: error instanceof Error ? error.message : String(error)
+        })
+      }
+    }
+    return { imported: snapshotIds.length, failed, snapshotIds }
   }
 
   function evaluate(objectiveId: string, kind: KrEvaluationKind = 'manual'): KrEvaluation[] {
@@ -314,6 +343,7 @@ export function createOkrRuntime(options: OkrRuntimeOptions) {
     getOverview,
     setObjective,
     recordMetric,
+    importMetricsCsv,
     evaluate,
     updateKeyResult,
     closeCycle,

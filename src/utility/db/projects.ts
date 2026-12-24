@@ -186,6 +186,10 @@ export function createProject(store: AdeStore, input: CreateProjectInput & { isD
       )
 
     initializeTeamProject(store, id)
+    store.db.prepare(`
+      INSERT OR IGNORE INTO project_orchestrator_config_state (project_id, config_version, updated_at)
+      VALUES (?, 1, ?)
+    `).run(id, now)
 
     if (input.initialAccount) {
       createAccountTrack(store, { ...input.initialAccount, projectId: id })

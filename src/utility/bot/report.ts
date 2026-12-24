@@ -95,7 +95,7 @@ export function buildStatusReport(store: AdeStore, projectId: string): BotMessag
   }
   if (Number(booked.pending) > 0) lines.push(`- 本月另有 ${booked.pending} 条生产凭证金额未知或币种待折算。`)
 
-  return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n') })
+  return appendBotMessage(store, { projectId, kind: 'report', text: lines.join('\n'), audience: 'control' })
 }
 
 export interface WorkflowReportSummary {
@@ -126,10 +126,7 @@ export function buildWorkflowReport(
     lines.push(`- 提前停止：${summary.stoppedEarlyReason}`)
   }
   if (summary.humanItems.length > 0) {
-    lines.push('- 等你处理：')
-    for (const item of summary.humanItems) {
-      lines.push(`  - ${item}`)
-    }
+    lines.push(`- 已在项目聊天生成 ${summary.humanItems.length} 张待处理卡片，请直接处理。`)
   }
   if (summary.waitingOnTasks.length > 0) {
     lines.push('- 等待前置条件：')

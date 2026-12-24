@@ -53,6 +53,8 @@ interface BotStoreState {
   planStateNonce: number
   /** 发送在途时驱动推来的实时回合（阶段 / 思考 / 工具行）；send 收尾即清空 */
   liveTurn: LiveTurnState | null
+  /** 项目聊天走 team.send 时在途的 Manager 回合数；让同一套实时事件接线保持打开 */
+  teamTurnCount: number
   load: (projectId: string) => Promise<void>
   loadProfile: (projectId: string) => Promise<void>
   /** 保存介绍（名字 / 定位 / 工作方式）；成功后更新 profile，失败置 profileError */
@@ -125,7 +127,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
   // 回合已经开着（liveTurn 非空）时继续收记录：理解回合结束到状态变成 planning 之间有个空档，
   // 计划回合的「已提交」正好落在这里，不能丢。
   const isLiveTurnOpen = (): boolean =>
-    get().sending || get().liveTurn !== null || get().status?.state === 'planning'
+    get().sending || get().teamTurnCount > 0 || get().liveTurn !== null || get().status?.state === 'planning'
 
   const clearPollError = (): void => {
     // 只清轮询自己留下的那条；用户操作产生的错误仍由下一次操作清除
@@ -187,7 +189,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
   /** Bot 状态离开 planning 后收起实时块；发送在途时由 send 收尾负责，这里不动 */
   const closeLiveTurnIfNotPlanning = (status: BotStatus | null): void => {
     const current = get()
-    if (!current.sending && current.liveTurn && status && status.state !== 'planning') {
+    if (!current.sending && current.teamTurnCount === 0 && current.liveTurn && status && status.state !== 'planning') {
       set({ liveTurn: null })
     }
   }
@@ -227,6 +229,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     actedMessageIds: [],
     planStateNonce: 0,
     liveTurn: null,
+    teamTurnCount: 0,
 
     load: async (projectId) => {
       const seq = ++requestSeq
@@ -244,6 +247,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         sendState: 'draft',
         acting: false,
         liveTurn: null,
+        teamTurnCount: 0,
         messages: removePendingUserMessages(s.messages)
       }))
       try {
@@ -479,8 +483,23 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         error: null,
         actedMessageIds: [],
         planStateNonce: 0,
-        liveTurn: null
+        liveTurn: null,
+        teamTurnCount: 0
       })
     }
   }
 })
+
+export function beginTeamManagerTurn(): void {
+  useBotStore.setState((state) => ({ teamTurnCount: state.teamTurnCount + 1 }))
+}
+
+export function endTeamManagerTurn(): void {
+  useBotStore.setState((state) => {
+    const teamTurnCount = Math.max(0, state.teamTurnCount - 1)
+    return {
+      teamTurnCount,
+      ...(teamTurnCount === 0 && state.status?.state !== 'planning' ? { liveTurn: null } : {})
+    }
+  })
+}

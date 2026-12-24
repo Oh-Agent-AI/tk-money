@@ -43,6 +43,7 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { proposeWorkOrder, recordMetrics } from './operating-tools'
 import { qualityReworkLimitReason } from '../db/task-quality'
 import { computePreFlightIssues } from './preflight'
 import { managerTaskStateVersion } from './manager-versions'
@@ -62,6 +63,15 @@ import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { getManagerSettings } from '../db/manager-policy'
+import {
+  createMemberWorkTurn,
+  pumpMemberWorkInquiries
+} from '../db/member-work-turns'
+import {
+  continueMemberExecution,
+  pauseMemberExecution,
+  startMemberExecution
+} from '../db/member-execution-control'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import {
@@ -88,7 +98,13 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'request_approval',
   'propose_memory',
   'team_member_invite',
-  'team_member_deactivate'
+  'team_member_deactivate',
+  'propose_work_order',
+  'record_metrics',
+  'assign_member_work',
+  'pause_member_work',
+  'start_member_work',
+  'continue_member_work'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -125,6 +141,7 @@ export interface ManagerActionToolOptions {
   afterPlanPatchGraphValidation?: () => void
   /** D5-E E3：组队生命周期 Runtime/预算只读预检端口（生产默认走真实 Runtime 探测缓存与费用授权） */
   teamMemberLifecyclePorts?: TeamMemberLifecyclePorts
+  memberExecutionPorts?: import('../db/member-execution-control').MemberExecutionPorts
 }
 
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
@@ -435,10 +452,26 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return plan && plan.projectId === projectId ? plan.projectId : null
         }
         case 'propose_plan':
+        case 'propose_work_order':
+        case 'record_metrics':
           return targetRef === projectId ? projectId : null
         case 'team_member_invite':
           return targetRef === projectId ? projectId : null
         case 'team_member_deactivate': {
+          if (targetRef !== action.payload.memberId) return null
+          return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
+        }
+        case 'assign_member_work': {
+          if (action.payload.taskId) {
+            if (targetRef !== action.payload.taskId) return null
+            return resolveTask(action.payload.taskId)?.projectId ?? null
+          }
+          if (targetRef !== action.payload.memberId) return null
+          return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
+        }
+        case 'pause_member_work':
+        case 'start_member_work':
+        case 'continue_member_work': {
           if (targetRef !== action.payload.memberId) return null
           return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
         }
@@ -462,10 +495,30 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         case 'propose_plan_patch':
           return getPlanConfirmation(store, action.payload.planId)?.version ?? null
         case 'propose_plan':
+        case 'propose_work_order':
+        case 'record_metrics':
           return targetRef === projectId ? 0 : null
         case 'team_member_invite':
           return targetRef === projectId ? 0 : null
         case 'team_member_deactivate': {
+          const member = getTeamMemberById(store, action.payload.memberId)
+          return member && member.projectId === projectId && targetRef === member.id
+            ? teamMemberVersion(member)
+            : null
+        }
+        case 'assign_member_work': {
+          if (action.payload.taskId) {
+            const task = resolveTask(action.payload.taskId)
+            return task ? managerTaskStateVersion(task) : null
+          }
+          const member = getTeamMemberById(store, action.payload.memberId)
+          return member && member.projectId === projectId && targetRef === member.id
+            ? teamMemberVersion(member)
+            : null
+        }
+        case 'pause_member_work':
+        case 'start_member_work':
+        case 'continue_member_work': {
           const member = getTeamMemberById(store, action.payload.memberId)
           return member && member.projectId === projectId && targetRef === member.id
             ? teamMemberVersion(member)
@@ -923,11 +976,89 @@ function performManagerAction(
       return applied('已登记记忆提案，等待 CEO 确认')
     }
 
+    case 'propose_work_order': {
+      const created = proposeWorkOrder(store, projectId, {
+        content: action.payload.content ?? action.payload
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已起草工单 ${created.orderId}，状态 ${created.state}，等待 CEO 确认`,
+          data: created
+        },
+        wakeWorkflow: false
+      }
+    }
+
+    case 'record_metrics': {
+      const recorded = recordMetrics(store, projectId, action.payload)
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已写入 ${recorded.imported} 条指标，未给字段保持未知`,
+          data: recorded
+        },
+        wakeWorkflow: false
+      }
+    }
+
     case 'team_member_invite':
       return performTeamMemberInvite(options, envelope, action.payload)
 
     case 'team_member_deactivate':
       return performTeamMemberDeactivate(options, envelope, action.payload)
+
+    case 'pause_member_work':
+    case 'start_member_work':
+    case 'continue_member_work':
+      throw new Error('成员执行控制必须在事务外等待停止确认后执行')
+
+    case 'assign_member_work': {
+      const member = getTeamMemberById(store, action.payload.memberId)
+      if (!member || member.projectId !== projectId || member.status !== 'active' || member.kind !== 'agent') {
+        throw new Error('目标成员不存在、已停用或不属于当前项目')
+      }
+      if (action.payload.kind === 'task' || action.payload.taskId) {
+        const taskId = action.payload.taskId
+        if (!taskId) throw new Error('任务派发必须绑定已确认任务')
+        const task = taskForAction(store, projectId, { ...envelope, action: { kind: 'dispatch_task', payload: { taskId } } })
+        assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+        if (task.status !== 'todo') {
+          throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
+        }
+        if (!findConfirmedPlanForTask(store, projectId, task.id)) {
+          throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+        }
+        if (!dependencySatisfied(store, task)) {
+          throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+        }
+        if (!automaticRunAllowed(store, task)) {
+          throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
+        }
+        const turn = createMemberWorkTurn(store, {
+          projectId,
+          memberId: member.id,
+          managerActionId: envelope.actionId,
+          kind: 'task',
+          taskId: task.id,
+          title: action.payload.title || task.title,
+          instructionText: action.payload.instruction
+        })
+        return applied(`已安排「${member.displayName}」执行任务「${task.title}」（回合 ${turn.id}），启动顺序由调度器决定`, true)
+      }
+      const turn = createMemberWorkTurn(store, {
+        projectId,
+        memberId: member.id,
+        managerActionId: envelope.actionId,
+        kind: 'inquiry',
+        taskId: action.payload.taskId ?? null,
+        title: action.payload.title,
+        instructionText: action.payload.instruction
+      })
+      return applied(`已向「${member.displayName}」发出问询回合 ${turn.id}。问询不能改执行状态、发布或花费。`, false)
+    }
 
     default: {
       const exhaustive: never = action
@@ -1022,7 +1153,7 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
       '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账；' +
       'team_member_invite 受控邀请/复用成员（只写成员记录，不分配浏览器 Tab、不建 scope/租约、不启动推理），' +
       'team_member_deactivate 按 wait/handoff/cancel 处理在途后停用成员。',
-    execute(envelope) {
+    async execute(envelope) {
       const validated = validateManagerActionForHost(projectId, envelope, host)
       if (!validated.ok) {
         return {
@@ -1050,6 +1181,93 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
       )
       if (!decision.allowed) {
         return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, decision), safeEnvelope)
+      }
+      if (
+        safeEnvelope.action.kind === 'pause_member_work' ||
+        safeEnvelope.action.kind === 'start_member_work' ||
+        safeEnvelope.action.kind === 'continue_member_work'
+      ) {
+        try {
+          authorizeForWrite(safeEnvelope)
+          const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
+          if (freshVersion === null) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'rejected',
+              reason: withCode(
+                `无法读取目标 ${safeEnvelope.targetRef} 的当前版本`,
+                MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
+              )
+            }
+          }
+          if (freshVersion !== safeEnvelope.expectedVersion) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'conflict',
+              reason: withCode(
+                `版本冲突：预期 ${safeEnvelope.expectedVersion}，当前 ${freshVersion}`,
+                MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+              )
+            }
+          }
+          const ports = {
+            ...(options.memberExecutionPorts ?? {}),
+            startWorkflow: options.startWorkflow
+          }
+          const payload = safeEnvelope.action.payload
+          let reason = ''
+          let wakeWorkflow = false
+          if (safeEnvelope.action.kind === 'pause_member_work') {
+            const paused = await pauseMemberExecution(
+              store,
+              { projectId, ...payload, actionId: safeEnvelope.actionId },
+              ports
+            )
+            reason = paused.notice
+          } else if (safeEnvelope.action.kind === 'start_member_work') {
+            const started = await startMemberExecution(store, { projectId, ...payload }, ports)
+            reason = started.notice
+            wakeWorkflow = started.wakeWorkflow
+          } else {
+            const continued = await continueMemberExecution(store, { projectId, ...payload }, ports)
+            reason = continued.notice
+            wakeWorkflow = continued.wakeWorkflow
+          }
+          const receipt: ManagerActionReceipt = {
+            actionId: safeEnvelope.actionId,
+            status: 'applied',
+            reason
+          }
+          withTransaction(store, () => {
+            recordManagerActionApplied(store, projectId, safeEnvelope, receipt, nowIso(), options.turnId ?? null)
+            store.recordAudit({
+              projectId,
+              actor: 'manager',
+              action: `manager.action.${safeEnvelope.action.kind}`,
+              eventType: 'manager_action',
+              decision: 'allowed',
+              reason: `Manager 自动动作 ${safeEnvelope.action.kind}：${safeEnvelope.reason}（${reason}）`,
+              metadataJson: JSON.stringify({
+                actionId: safeEnvelope.actionId,
+                targetRef: safeEnvelope.targetRef,
+                expectedVersion: safeEnvelope.expectedVersion,
+                envelope: safeEnvelope,
+                receipt
+              })
+            })
+          })
+          if (wakeWorkflow) options.startWorkflow?.(projectId)
+          return receipt
+        } catch (err) {
+          if (err instanceof ManagerActionAuthorizationError) {
+            return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)
+          }
+          return {
+            actionId: safeEnvelope.actionId,
+            status: 'rejected',
+            reason: '动作执行失败：' + (err instanceof Error ? err.message : String(err))
+          }
+        }
       }
       if (safeEnvelope.action.kind === 'propose_plan_patch') {
         options.afterPlanPatchAuthorization?.()
@@ -1125,6 +1343,9 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         })
         if (receipt.status === 'applied' && wakeWorkflow) {
           options.startWorkflow?.(projectId)
+        }
+        if (receipt.status === 'applied' && safeEnvelope.action.kind === 'assign_member_work' && safeEnvelope.action.payload.kind === 'inquiry') {
+          await pumpMemberWorkInquiries(store, projectId)
         }
         return receipt
       } catch (err) {

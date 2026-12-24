@@ -53,7 +53,7 @@ afterEach(() => {
 
 describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
   it('v11 升级到 v14：新列新表到位，旧行 title / work_dir 保持为空且幂等', () => {
-    expect(SCHEMA_VERSION).toBe(53)
+    expect(SCHEMA_VERSION).toBe(58)
     const dir = makeTempDir()
     const dbPath = join(dir, 'ade.sqlite')
 
@@ -131,7 +131,12 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
         [50, 'team_deliveries_v50'],
         [51, 'chat_send_requests_v51'],
         [52, 'team_member_authority_v52'],
-        [53, 'bot_message_quoted_refs_v53']
+        [53, 'bot_message_quoted_refs_v53'],
+        [54, 'project_chat_audience_v54'],
+        [55, 'session_ownership_and_associations_v55'],
+        [56, 'member_work_turns_v56'],
+        [57, 'member_execution_pauses_v57'],
+        [58, 'member_execution_pause_action_v58']
       ])
 
       const sessionColumns = (
@@ -289,6 +294,7 @@ describe('v12-v14 契约层迁移、记忆、标题、设置与 RPC', () => {
       expect(summaries).toHaveLength(1)
       expect(summaries[0].title).toBe('帮我分析东南亚童鞋爆款视频结构')
       expect(summaries[0].titleSource).toBeNull()
+      expect(summaries[0].lastMessagePreview).toBe('帮我分析东南亚童鞋爆款视频结构')
 
       // Agent 起名：列表显示保存的标题，来源 model
       store.updateAgentSessionTitle(session.id, '东南亚童鞋爆款结构分析', 'model')

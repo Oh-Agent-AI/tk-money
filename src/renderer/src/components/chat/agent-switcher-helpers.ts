@@ -40,6 +40,15 @@ export function isUsableAgentRuntime(runtimeId: RuntimeProviderId): boolean {
   return runtimeId !== 'local_builtin' && runtimeId !== 'cli_mmx'
 }
 
+/** 顶栏、成员区和会话列表共用的 Manager 引擎文案。不可用引擎显示待配置。 */
+export function managerEngineLabel(
+  runtimeId: RuntimeProviderId | null | undefined,
+  labelFor: (id: RuntimeProviderId) => string
+): string {
+  if (!runtimeId || !isUsableAgentRuntime(runtimeId)) return '待配置'
+  return labelFor(runtimeId)
+}
+
 /**
  * 示例模型种子：统一从 @shared/agent-model-catalog 的目录派生（数据源见那边的注释）。
  * 保留这个 id 列表是为了兼容既有调用方；界面请优先用 getAgentModelChoices()，

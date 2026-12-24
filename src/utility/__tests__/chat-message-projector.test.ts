@@ -72,7 +72,8 @@ describe('ChatMessageProjector', () => {
       { kind: 'progress', blockKind: 'progress' },
       { kind: 'report', blockKind: 'report' },
       { kind: 'retro', blockKind: 'retrospective' },
-      { kind: 'summary', blockKind: 'summary' }
+      { kind: 'summary', blockKind: 'summary' },
+      { kind: 'work_order', blockKind: 'work_order' }
     ]
     for (const entry of kinds) {
       const message = bot(entry.kind, `bm_${entry.kind}`)
@@ -308,5 +309,32 @@ describe('§13.7 parseQuotedMessageRef JSON/外部输入运行时守卫', () => 
       projectId: ' p1 ',
       text: '不可信附带正文'
     })).toEqual({ sourceKind: 'team_message', messageId: 'tm1', projectId: 'p1' })
+  })
+})
+
+describe('ChatMessageProjector 思考回合投影', () => {
+  it('相邻同回合 thought 合并为一个折叠块，显式 unknown 的迟到思考不混入正文', () => {
+    const projector = new ChatMessageProjector()
+    const context = ctx({
+      conversationId: 'direct:p1:m-a',
+      session: { memberId: 'm-a', displayName: '研发甲', status: 'active' },
+      members: {
+        'm-a': { displayName: '研发甲', kind: 'agent', status: 'active' }
+      }
+    })
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'thought', { text: '先查数据', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' }),
+      ev(2, 'thought', { text: '再核对约束', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' }),
+      ev(3, 'text', { text: '最终答案' }),
+      ev(4, 'thought', { text: '迟到碎片', attribution: 'unknown' })
+    ], context)
+
+    expect(items).toHaveLength(2)
+    expect(items[0]?.blocks).toEqual([{
+      kind: 'thought',
+      text: '先查数据\n再核对约束',
+      collapsedByDefault: true
+    }])
+    expect(items[1]?.blocks).toEqual([{ kind: 'text', text: '最终答案', format: 'markdown' }])
   })
 })

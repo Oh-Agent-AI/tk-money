@@ -8,6 +8,7 @@ import { enqueueManagerEvent } from '../db/manager-events'
 import type { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { declaresWorkflowExecution } from '../db/task-lifecycle'
 import type { WorkflowStartOutcome } from '../executor/workflow-start'
+import { agentRoleLabel } from '../../shared/agent-role-label'
 import {
   classifyExecution,
   executionRuntimeGapReason,
@@ -241,7 +242,7 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
         text: blocksDownstream
           ? `任务「${reviewTask.title}」已生成产物并进入待验收。下游任务会等到你验收通过后才继续，不会提前启动。`
           : `任务「${reviewTask.title}」已生成产物并进入待验收，没有后续依赖任务，等你验收。`,
-        actions: [openTaskAction(reviewTask.id)],
+        actions: [openTaskAction(reviewTask.id, '去验收')],
         taskId: reviewTask.id
       })
       humanItems.push(reviewItem)
@@ -447,11 +448,11 @@ export async function runWorkflowLoop(ctx: WorkflowLoopContext): Promise<Workflo
     if (!alreadyPointed) {
       appendNeedsYou(store, projectId, {
         text: `任务「${task.title}」${reason}`,
-        actions: [openTaskAction(task.id), cancelTaskAction(task.id)],
+        actions: [openTaskAction(task.id, '去处理'), cancelTaskAction(task.id)],
         taskId: task.id
       })
     }
-    humanItems.push(`「${task.title}」需要人工完成：角色 ${task.agentRole} 没有自动执行器`)
+    humanItems.push(`「${task.title}」需要人工完成：角色 ${agentRoleLabel(task.agentRole)} 没有自动执行器`)
     waitingOnHuman = true
   }
 

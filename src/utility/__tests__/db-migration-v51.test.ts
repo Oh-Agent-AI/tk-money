@@ -36,7 +36,7 @@ function makeV50Database() {
 
 describe('数据库迁移 v51 chat_send_requests_v51（发送幂等通用账本）', () => {
   it('v50 旧库升级两次保留旧数据、备份停在 v50，账本唯一与 CHECK/FK 约束生效，不改动成员表', () => {
-    expect(SCHEMA_VERSION).toBe(53)
+    expect(SCHEMA_VERSION).toBe(58)
     const ctx = makeV50Database()
     const backupPath = `${ctx.dbPath}.before-chat-send-requests-v51.sqlite`
     expect(existsSync(backupPath)).toBe(false)
@@ -44,7 +44,7 @@ describe('数据库迁移 v51 chat_send_requests_v51（发送幂等通用账本�
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(ctx.dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 53 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 58 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 51').get())
           .toEqual({ name: 'chat_send_requests_v51' })
         expect(store.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()).toMatchObject({ n: SCHEMA_VERSION })

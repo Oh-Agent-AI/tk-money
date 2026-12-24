@@ -14,6 +14,7 @@ import type {
 import type { AdeStore } from '../db/store'
 import type { SqlRow } from '../db/store-shared'
 import { getCachedRuntimeDetection } from '../runtime/cli-detector'
+import { readConfiguredCoordinatorBinding } from '../db/orchestrator-config'
 
 export function defaultMemberRuntimeAvailability(
   runtimeId: string
@@ -171,6 +172,26 @@ export function resolveMemberRuntimeForMember(
   const roleKey: AgentRole = (AGENT_ROLES as readonly string[]).includes(role)
     ? (role as AgentRole)
     : 'coordinator'
+
+  if (kind === 'manager') {
+    const configured = readConfiguredCoordinatorBinding(store, input.projectId)
+    const snapshot: RuntimeConfigSnapshot | null = configured
+      ? {
+          runtimeId: configured.runtimeId,
+          modelOverride: configured.modelOverride,
+          effort: configured.effort ?? null,
+          endpointId: configured.endpointId ?? null
+        }
+      : null
+    return resolveMemberRuntime({
+      snapshot: input.snapshot ?? null,
+      taskExplicit: input.taskExplicit ?? null,
+      memberPreference: null,
+      projectRoleBinding: snapshot,
+      globalDefault: null,
+      isRuntimeAvailable: input.isRuntimeAvailable
+    })
+  }
 
   const hasPrefTable = Boolean(
     store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_member_runtime_prefs'").get()

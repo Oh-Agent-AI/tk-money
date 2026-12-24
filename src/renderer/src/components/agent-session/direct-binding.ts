@@ -39,6 +39,7 @@ export interface DirectSendContext {
   generation: number
   clientRequestId: string
   quotedMessageRef?: QuotedMessageRef | null
+  replyToId?: string | null
 }
 
 export interface DirectChatControllerDeps {
@@ -185,7 +186,7 @@ export class DirectChatSessionController {
   private generationSeq = 0
   private readonly drafts = new Map<string, string>()
   private readonly sendAttempts = new ChatSendAttemptRegistry()
-  private lastAttemptPayload: { text: string; quotedMessageRef: QuotedMessageRef | null } | null = null
+  private lastAttemptPayload: { text: string; quotedMessageRef: QuotedMessageRef | null; replyToId: string | null } | null = null
   private readonly listeners = new Set<(state: DirectChatState) => void>()
   private disposed = false
 
@@ -206,6 +207,11 @@ export class DirectChatSessionController {
     this.disposed = true
     this.generationSeq += 1
     this.listeners.clear()
+  }
+
+  /** React StrictMode 会先卸再挂同一控制器；重新挂载后必须恢复，否则跟进会停在正在启动。 */
+  revive(): void {
+    this.disposed = false
   }
 
   /** 离开 direct 模式或显式打开其他会话时调用：立即使所有在途 direct 请求失效 */
@@ -330,7 +336,7 @@ export class DirectChatSessionController {
     }
   }
 
-  async send(reconcile = false, quotedMessageRef?: QuotedMessageRef | null): Promise<DirectSendResult> {
+  async send(reconcile = false, quotedMessageRef?: QuotedMessageRef | null, replyToId?: string | null): Promise<DirectSendResult> {
     const state = this.state
     const target = state.target
     const session = state.session
@@ -350,12 +356,13 @@ export class DirectChatSessionController {
       return { sent: false, reason: 'failed', error: '没有可核对的未确认请求' }
     }
     const activeQuote = existingAttempt ? (this.lastAttemptPayload?.quotedMessageRef ?? null) : (quotedMessageRef ?? null)
+    const activeReplyToId = existingAttempt ? (this.lastAttemptPayload?.replyToId ?? null) : (replyToId ?? null)
     const text = existingAttempt ? (this.lastAttemptPayload?.text ?? '') : state.draft.trim()
     if (!text) return { sent: false, reason: 'empty' }
 
-    const fingerprint = JSON.stringify({ text, quotedMessageRef: activeQuote })
+    const fingerprint = JSON.stringify({ text, quotedMessageRef: activeQuote, replyToId: activeReplyToId })
     const attempt = existingAttempt ?? this.sendAttempts.resolve(key, fingerprint, 'agent')
-    if (!existingAttempt) this.lastAttemptPayload = { text, quotedMessageRef: activeQuote }
+    if (!existingAttempt) this.lastAttemptPayload = { text, quotedMessageRef: activeQuote, replyToId: activeReplyToId }
     if (!reconcile) {
       this.drafts.set(key, '')
       this.patch({ draft: '', sending: true, sendState: 'sending', error: null })
@@ -369,7 +376,8 @@ export class DirectChatSessionController {
       targetKey: key,
       generation,
       clientRequestId: attempt.clientRequestId,
-      ...(activeQuote ? { quotedMessageRef: activeQuote } : {})
+      ...(activeQuote ? { quotedMessageRef: activeQuote } : {}),
+      ...(activeReplyToId ? { replyToId: activeReplyToId } : {})
     }
     const restoreDraft = (error: string, sendState: SendState): void => {
       if (reconcile) {

@@ -16,6 +16,12 @@ export type ProjectBoardTab = 'board' | 'okr' | 'work-orders' | 'inbox' | 'setti
 
 export type InspectorTab = 'browser' | 'assets' | 'bot' | 'blueprint' | 'group'
 
+/** 旧管家私聊视图一律落到项目聊天，避免再打开第二套输入框。 */
+export function resolveMainView(view: MainWorkspaceView): MainWorkspaceView {
+  if (view === 'chat' || view === 'agent-session') return 'project-team'
+  return view
+}
+
 export type CreateModalKind = 'project' | 'account' | 'sku' | null
 
 export interface MemberChatTarget {
@@ -184,6 +190,7 @@ export interface UiShellState {
   setShellMenuOpen: (open: boolean) => void
   setAssetLibraryProjectFilter: (projectIdOrAll: string) => void
   openMemberChat: (target: MemberChatTarget) => void
+  closeMemberFollowUp: () => void
   clearMemberChat: () => void
   setBoardStages: (enabled: boolean) => void
   setBoardCollaboration: (enabled: boolean) => void
@@ -210,7 +217,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
 
   return {
     theme: initialPrefs.theme,
-    mainView: 'chat',
+    mainView: 'project-team',
     leftSidebarOpen: initialPrefs.leftSidebarOpen,
     leftSidebarWidth: initialPrefs.leftSidebarWidth,
     rightPanelOpen: false,
@@ -243,7 +250,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
 
     setMainView: (view) =>
       set({
-        mainView: view,
+        mainView: resolveMainView(view),
         memberChat: null,
         needsYouOpen: false,
         // Exit full-view side pane if user explicitly switches main canvas view
@@ -421,12 +428,20 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
         .getState()
         .clear(directConversationId(target.projectId, target.memberId))
       set({
-        mainView: 'agent-session',
+        mainView: 'project-team',
         needsYouOpen: false,
         rightPanelExpanded: false,
         memberChat: { ...target }
       })
     },
+
+    closeMemberFollowUp: () =>
+      set({
+        mainView: 'project-team',
+        memberChat: null,
+        needsYouOpen: false,
+        rightPanelExpanded: false
+      }),
 
     clearMemberChat: () => set({ memberChat: null }),
 
@@ -449,7 +464,7 @@ export const useUiShellStore = create<UiShellState>((set, get) => {
       applyDocumentTheme('dark')
       set({
         theme: 'dark',
-        mainView: 'chat',
+        mainView: 'project-team',
         leftSidebarOpen: true,
         leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
         rightPanelOpen: false,

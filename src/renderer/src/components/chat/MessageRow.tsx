@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { BotMessage, Task } from '@shared/contracts'
 import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
@@ -11,6 +12,7 @@ import {
 import { formatMessageTime } from '@shared/chat/grouping'
 import { Kanban, CornerDownLeft, Copy, MessagesSquare } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useBotStore } from '@renderer/store/useBotStore'
 import { MessageAuthorRow } from './MessageAuthorRow'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { MemberRouteReceiptList } from './MemberRouteReceiptList'
@@ -43,6 +45,7 @@ export interface MessageRowProps {
   onOpenTask?: OpenTaskHandler
   onAnswerPermission?: AnswerPermissionHandler
   currentTaskId?: string | null
+  extraFooter?: ReactNode
 }
 
 export function messagePlainText(message: Pick<ChatMessage, 'blocks'>): string {
@@ -70,6 +73,18 @@ export function MessageRow(props: MessageRowProps) {
   const showDiscuss = Boolean(props.onDiscussInDirect) && canDiscussMessageInDirect(message) && !structuredOnly
   const showTask = Boolean(message.taskId) && message.taskId !== props.currentTaskId
   const plainText = structuredOnly ? '' : messagePlainText(message)
+  const planFailed = !isUser && plainText.startsWith('计划制定失败')
+  const linkedBots = Object.values(props.linkedBotMessages ?? {})
+  const sourceBot = planFailed
+    ? linkedBots.find((bot) => (
+        bot.projectId === message.projectId &&
+        bot.text.trim() === plainText &&
+        bot.actions.some((action) => action.type === 'regenerate_plan')
+      )) ?? null
+    : message.source.kind === 'bot_message'
+      ? props.linkedBotMessages?.[message.source.id] ?? null
+      : null
+  const planRetryAction = sourceBot?.actions.find((action) => action.type === 'regenerate_plan') ?? null
 
   const handleCopy = (): void => {
     if (!plainText) return
@@ -86,8 +101,13 @@ export function MessageRow(props: MessageRowProps) {
       {message.replyToId && (
         <div className="mb-1 text-[11px] text-fg-muted">
           {props.replyPreview ? (
-            <span className="break-words" data-testid={`reply-preview-${message.id}`}>
-              回复 {props.replyPreview.label}：{props.replyPreview.text}
+            <span
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5"
+              data-testid={`reply-preview-${message.id}`}
+              title={`${props.replyPreview.label}：${props.replyPreview.text}`}
+            >
+              <CornerDownLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
+              回复 {props.replyPreview.label}
             </span>
           ) : (
             <span data-testid="reply-unavailable">回复一条消息（原文不在当前可见范围）</span>
@@ -106,7 +126,7 @@ export function MessageRow(props: MessageRowProps) {
         />
       )}
 
-      <div className={isUser ? 'space-y-1 flex flex-col items-end' : 'space-y-1.5'}>
+      <div className={isUser ? 'space-y-1 flex flex-col items-end' : `space-y-1.5 ${continued ? 'pl-7' : ''}`}>
         {message.blocks.map((block, index) => (
           <MessageBlockRenderer
             key={`${message.id}:${block.kind}:${index}`}
@@ -131,11 +151,29 @@ export function MessageRow(props: MessageRowProps) {
         ))}
       </div>
 
+      {planFailed && sourceBot && planRetryAction && (
+        <div className="mt-1.5 pl-1">
+          <button
+            type="button"
+            data-testid="plan-retry-button"
+            disabled={sourceBot.actedAt !== null || props.acting === true}
+            onClick={() => {
+              void useBotStore.getState().act(message.projectId, sourceBot.id, planRetryAction.id)
+            }}
+            className="rounded-lg border border-danger-fg/40 bg-card px-3 py-1 text-xs font-medium text-danger-fg hover:bg-hover cursor-pointer disabled:opacity-50"
+          >
+            {sourceBot.actedAt !== null ? '已重试规划' : '重试规划'}
+          </button>
+        </div>
+      )}
+
       {props.memberReceipts && props.memberReceipts.length > 0 && (
         <div className="mt-1 pl-1">
           <MemberRouteReceiptList receipts={props.memberReceipts} compact />
         </div>
       )}
+
+      {props.extraFooter}
 
       {(showReply || showDiscuss || showTask || plainText) && (
         <div className={`mt-1 flex items-center gap-3 flex-wrap text-[11px] text-fg-muted opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto ${isUser ? 'justify-end' : ''}`}>
@@ -174,7 +212,7 @@ export function MessageRow(props: MessageRowProps) {
               className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
             >
               <MessagesSquare className="w-3 h-3" />
-              转到私聊继续讨论
+              打开跟进继续讨论
             </button>
           )}
           {plainText && (

@@ -4,6 +4,14 @@
  */
 import { createHash } from 'node:crypto'
 import type { BotMessage } from '../../shared/contracts'
+import {
+  DEFAULT_USER_MESSAGE_AUDIENCE,
+  audienceAtLeast,
+  isMessageAudience,
+  isUserVisibleRestrictedAudience,
+  parseMessageAudience,
+  type MessageAudience
+} from '../../shared/orchestrator-audience'
 import type {
   TeamChangeView,
   TeamIncrementalItem,
@@ -236,6 +244,7 @@ export function getTeamWelcome(store: AdeStore, projectId: string): TeamMessageV
     revision: 1,
     mode: 'notice',
     visibility: 'project',
+    audience: 'team',
     body: `欢迎来到「${project.name}」项目工作群。在这里直接告诉我目标、预算或范围，我会沿用原计划预览与确认流程推进；也可以点进任务卡讨论具体任务。`,
     replyToId: null,
     mentionIds: [],
@@ -362,6 +371,16 @@ function validateTeamSend(store: AdeStore, raw: unknown): TeamSend {
   if (record.requestReply !== undefined && typeof record.requestReply !== 'boolean') {
     fail('TEAM_INVALID', 'requestReply 必须是布尔值')
   }
+  if (record.audience !== undefined && !isMessageAudience(record.audience)) {
+    fail('TEAM_INVALID', 'audience 必须是 team、control 或 private')
+  }
+  const audience = record.audience === undefined ? DEFAULT_USER_MESSAGE_AUDIENCE : record.audience
+  if (audience === 'private') {
+    for (const memberId of uniqueMentions) {
+      const member = store.db.prepare('SELECT kind FROM team_members WHERE id = ?').get(memberId) as { kind?: string } | undefined
+      if (member?.kind === 'agent') fail('TEAM_PRIVATE_MENTION', '仅 Manager 可见的消息不能同时 @Agent')
+    }
+  }
   const artifactRefs = validateArtifactRefs(store, projectId, record.artifactRefs)
   return {
     projectId,
@@ -375,8 +394,19 @@ function validateTeamSend(store: AdeStore, raw: unknown): TeamSend {
     ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
     ...(record.publishToProject !== undefined ? { publishToProject: Boolean(record.publishToProject) } : {}),
     ...(record.requestReply !== undefined ? { requestReply: Boolean(record.requestReply) } : {}),
-    ...(record.mode !== undefined ? { mode } : {})
+    ...(record.mode !== undefined ? { mode } : {}),
+    audience
   }
+}
+
+function resolveSendAudience(store: AdeStore, send: TeamSend): MessageAudience {
+  let audience = send.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE
+  if (send.replyToId) {
+    const parent = store.db.prepare('SELECT audience FROM team_messages WHERE id = ? AND project_id = ?')
+      .get(send.replyToId, send.projectId) as { audience?: string } | undefined
+    if (parent) audience = audienceAtLeast(audience, parseMessageAudience(parent.audience, 'team'))
+  }
+  return audience
 }
 
 function normalizedPayloadHash(send: TeamSend): string {
@@ -397,7 +427,8 @@ function normalizedPayloadHash(send: TeamSend): string {
       shareId: ref.shareId ?? null
     })),
     publishToProject: send.publishToProject ?? null,
-    requestReply: send.requestReply ?? null
+    requestReply: send.requestReply ?? null,
+    audience: send.audience ?? DEFAULT_USER_MESSAGE_AUDIENCE
   }
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
 }
@@ -721,6 +752,25 @@ function resolveEffectiveMessageVisibility(
   return { visibility, projectAllowed, canProjectNow, taskAllowed, reasonCode }
 }
 
+function userProjectTimelineSql(): string {
+  return `(
+    (visibility = 'project' AND published_to_project_at IS NOT NULL)
+    OR (visibility = 'restricted' AND task_id IS NULL AND audience IN ('control', 'private'))
+  )`
+}
+
+function rowVisibleOnUserProjectTimeline(store: AdeStore, row: SqlRow): boolean {
+  const audience = parseMessageAudience(row.audience, 'team')
+  if (
+    (audience === 'control' || audience === 'private') &&
+    String(row.visibility) === 'restricted' &&
+    row.task_id == null
+  ) {
+    return true
+  }
+  return rowAllowedInProjectAudience(store, row)
+}
+
 function rowAllowedInProjectAudience(store: AdeStore, row: SqlRow): boolean {
   if (String(row.visibility) !== 'project' || row.published_to_project_at == null) return false
   const result = resolveEffectiveMessageVisibility(store, {
@@ -911,6 +961,7 @@ function insertTeamMessage(
     revision: number
     mode: TeamMode
     visibility: TeamVisibility
+    audience?: import('../../shared/orchestrator-audience').MessageAudience
     body: string | null
     replyToId: string | null
     mentionIds: string[]
@@ -933,10 +984,10 @@ function insertTeamMessage(
       store.db.prepare(`
         INSERT INTO team_messages (
           id, project_id, seq, author_member_id, author_kind, author_name_snapshot, principal_id, origin_surface,
-          source_kind, source_id, revision, mode, visibility, body, reply_to_id,
+          source_kind, source_id, revision, mode, visibility, audience, body, reply_to_id,
           mention_ids_json, task_id, run_id, artifact_refs_json, published_to_project_at,
           client_request_id, operation_kind, payload_hash, request_reply, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.id,
         input.projectId,
@@ -951,6 +1002,7 @@ function insertTeamMessage(
         input.revision,
         input.mode,
         input.visibility,
+        input.audience ?? 'team',
         input.body,
         input.replyToId,
         JSON.stringify(input.mentionIds),
@@ -1049,6 +1101,7 @@ function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
     revision: Number(row.revision),
     mode: String(row.mode) as TeamMode,
     visibility: String(row.visibility) as TeamVisibility,
+    audience: parseMessageAudience(row.audience, 'team'),
     body: row.body == null ? null : String(row.body),
     replyToId: row.reply_to_id == null ? null : String(row.reply_to_id),
     mentionIds: parseJson<string[]>(row.mention_ids_json, []),
@@ -1056,7 +1109,8 @@ function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
     runId: row.run_id == null ? null : String(row.run_id),
     artifactRefs: parseJson<WorkerMessageArtifactRef[]>(row.artifact_refs_json, []),
     publishedToProjectAt: row.published_to_project_at == null ? null : String(row.published_to_project_at),
-    createdAt: String(row.created_at)
+    createdAt: String(row.created_at),
+    clientRequestId: row.client_request_id == null ? null : String(row.client_request_id)
   }
   if (sourceKind === 'message') {
     if (base.sourceId) base.botMessageId = base.sourceId
@@ -1144,8 +1198,11 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
   if (!resolution.taskAllowed) {
     return blockedReceipt(ARTIFACT_FORBIDDEN_REASON)
   }
-  const visibility = resolution.visibility
+  const audience = resolveSendAudience(store, send)
+  const restrictedAudience = isUserVisibleRestrictedAudience(audience) && !send.taskId
+  const visibility = restrictedAudience ? 'restricted' : resolution.visibility
   const publishedAt = visibility === 'project' ? nowIso() : null
+  const storedTaskId = restrictedAudience ? null : effectiveTaskId
 
   const toReceipt = (row: SqlRow): TeamReceipt => {
     const r = receiptFromRow(store, row)
@@ -1180,10 +1237,11 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       revision: 1,
       mode,
       visibility,
+      audience,
       body: send.text,
       replyToId: send.replyToId ?? null,
       mentionIds: send.mentionIds ?? [],
-      taskId: effectiveTaskId,
+      taskId: storedTaskId,
       runId: send.runId ?? null,
       artifactRefs: send.artifactRefs ?? [],
       publishedToProjectAt: publishedAt,
@@ -1198,7 +1256,7 @@ export function sendTeamMessage(store: AdeStore, input: SendTeamMessageInput): T
       messageId: id,
       revision: 1,
       op: 'upsert',
-      taskId: effectiveTaskId
+      taskId: storedTaskId
     })
     let authorKind = 'system'
     if (authorMemberId !== null) {
@@ -1305,19 +1363,19 @@ export function listProjectMessages(
       const batch = (upperBound === null
         ? store.db.prepare(`
             SELECT * FROM team_messages
-             WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+             WHERE project_id = ? AND ${userProjectTimelineSql()}
              ORDER BY seq DESC
              LIMIT ?
           `).all(projectId, batchSize)
         : store.db.prepare(`
             SELECT * FROM team_messages
-             WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq < ?
+             WHERE project_id = ? AND ${userProjectTimelineSql()} AND seq < ?
              ORDER BY seq DESC
              LIMIT ?
           `).all(projectId, upperBound, batchSize)) as SqlRow[]
       if (batch.length === 0) break
       for (const row of batch) {
-        if (!rowAllowedInProjectAudience(store, row)) continue
+        if (!rowVisibleOnUserProjectTimeline(store, row)) continue
         rowsDesc.push(row)
         if (rowsDesc.length >= limit + 1) break
       }
@@ -1339,13 +1397,13 @@ export function listProjectMessages(
   while (rows.length < limit + 1) {
     const batch = store.db.prepare(`
       SELECT * FROM team_messages
-       WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq > ?
+       WHERE project_id = ? AND ${userProjectTimelineSql()} AND seq > ?
        ORDER BY seq ASC
        LIMIT ?
     `).all(projectId, cursorSeq, batchSize) as SqlRow[]
     if (batch.length === 0) break
     for (const row of batch) {
-      if (!rowAllowedInProjectAudience(store, row)) continue
+      if (!rowVisibleOnUserProjectTimeline(store, row)) continue
       rows.push(row)
       if (rows.length >= limit + 1) break
     }
@@ -1659,7 +1717,8 @@ export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: 
 export function projectBotMessagesToTeam(
   store: AdeStore,
   projectId: string,
-  botMessages: readonly BotMessage[]
+  botMessages: readonly BotMessage[],
+  options?: { replyToId?: string | null }
 ): TeamMessageView[] {
   requireProject(store, projectId)
   const team = ensureDefaultTeam(store, projectId)
@@ -1668,6 +1727,9 @@ export function projectBotMessagesToTeam(
     const linkedIds: string[] = []
     for (const botMessage of botMessages) {
       if (botMessage.projectId !== projectId || botMessage.kind === 'summary') continue
+      if (!botMessage.conversationKey) continue
+      const projected = botMessage
+      const audience = parseMessageAudience(projected.audience, 'private')
       const existing = store.db.prepare(`
         SELECT id FROM team_messages
          WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ? AND revision = 1
@@ -1676,7 +1738,7 @@ export function projectBotMessagesToTeam(
         linkedIds.push(String(existing.id))
         continue
       }
-      const authorMemberId = botMessage.role === 'user' ? team.user.id : team.manager.id
+      const authorMemberId = projected.role === 'user' ? team.user.id : team.manager.id
       const now = nowIso()
       const id = newId('tmsg')
       try {
@@ -1687,17 +1749,18 @@ export function projectBotMessagesToTeam(
           principalId: 'host',
           originSurface: 'project',
           sourceKind: 'bot_message',
-          sourceId: botMessage.id,
+          sourceId: projected.id,
           revision: 1,
-          mode: botMessage.role === 'user' ? 'discuss' : 'notice',
-          visibility: 'project',
+          mode: projected.role === 'user' ? 'discuss' : 'notice',
+          visibility: isUserVisibleRestrictedAudience(audience) ? 'restricted' : 'project',
+          audience,
           body: null,
-          replyToId: null,
+          replyToId: options?.replyToId ?? null,
           mentionIds: [],
           taskId: null,
           runId: null,
           artifactRefs: [],
-          publishedToProjectAt: botMessage.createdAt || now,
+          publishedToProjectAt: isUserVisibleRestrictedAudience(audience) ? null : (botMessage.createdAt || now),
           clientRequestId: null,
           operationKind: 'message',
           payloadHash: null,
@@ -1733,7 +1796,11 @@ export function touchBotMessageTeamProjection(store: AdeStore, botMessageId: str
   withTransaction(store, () => {
     const rows = store.db.prepare(`
       SELECT * FROM team_messages
-       WHERE source_kind = 'bot_message' AND source_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+       WHERE source_kind = 'bot_message' AND source_id = ?
+         AND (
+           (visibility = 'project' AND published_to_project_at IS NOT NULL)
+           OR (visibility = 'restricted' AND task_id IS NULL AND audience IN ('control', 'private'))
+         )
     `).all(botMessageId) as SqlRow[]
     for (const row of rows) {
       affected.add(String(row.project_id))
@@ -1758,6 +1825,7 @@ export interface TeamBotSendOptions {
   teamSourceMessageId?: string
   replyToId?: string | null
   artifactRefs?: readonly WorkerMessageArtifactRef[]
+  audience?: MessageAudience
 }
 
 export interface TeamBotSendPort {
@@ -1790,9 +1858,9 @@ function uncertainGroupTeamReceipt(
 
 /**
  * E1 TEAM_SEND 薄路由封装（不改写 sendTeamMessage 语义）：
- * - 任务内评论/回复、显式 requestReply / ask、非默认用户作者：原样走 sendTeamMessage，零管家调用；
- * - 群里用户普通发言：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
- *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；
+ * - 任务内评论/回复、notice、非默认用户作者：原样走 sendTeamMessage，零管家调用；
+ * - 群里用户普通发言，包括残留的 @成员 文本：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
+ *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；@ 不再创建成员投递；
  * - 路由账本记录在 chat_send_requests(channel='team')：已完成返回原回执；未越过模型派发边界的失败可用同 clientRequestId
  *   安全继续（team_message、bot user 消息与 team_changes 均不重复）；已派发后回执未知返回 sendState='uncertain' +
  *   reasonCode='DISPATCH_RECEIPT_UNKNOWN' 且不再调用模型；同 ID 异 payload 仍抛 REQUEST_CONFLICT。
@@ -1822,38 +1890,11 @@ export async function routeTeamSend(
     }
     if (!inheritedTaskId) inheritedTaskId = parentTaskId
   }
-  const mentionIds = send.mentionIds ?? []
-  const mentionsOnlyManagerOrNone = mentionIds.every((id) => id === team.manager.id)
-  const mentionsManagerExplicitly = mentionIds.includes(team.manager.id)
-  const requestReplyExplicitlyOff = send.requestReply === false && mentionIds.length > 0
   const isUserAuthor = authorMemberId === null || authorMemberId === team.user.id
-  const isGroupUserUtterance = !inheritedTaskId
-    && send.mode !== 'notice'
-    && mentionsOnlyManagerOrNone
-    && isUserAuthor
-    && !requestReplyExplicitlyOff
-    && (
-      (send.mode !== 'ask' && send.requestReply !== true)
-      || (mentionsManagerExplicitly && send.requestReply !== false)
-    )
-
-  const dedupedMentions = [...new Set(mentionIds)]
-  const mixedAgentTargetIds = dedupedMentions.filter((id) => {
-    if (id === team.manager.id || id === authorMemberId) return false
-    const row = store.db
-      .prepare('SELECT kind, status, project_id FROM team_members WHERE id = ?')
-      .get(id) as { kind?: string; status?: string; project_id?: string } | undefined
-    return Boolean(row && row.project_id === send.projectId && row.kind === 'agent' && row.status === 'active')
-  })
-  const wantsDirectedReply = send.requestReply === true || send.mode === 'ask'
-  const isMixedManagerAgentRoute = !inheritedTaskId
-    && send.mode !== 'notice'
-    && isUserAuthor
-    && mentionsManagerExplicitly
-    && !requestReplyExplicitlyOff
-    && wantsDirectedReply
-    && mixedAgentTargetIds.length > 0
-  const usesBotGroupRoute = isGroupUserUtterance || isMixedManagerAgentRoute
+  // 项目聊天里的普通用户发言，包括残留的 @成员 文本，都交给管家；@ 不再作为派发主路径。
+  const usesBotGroupRoute = !inheritedTaskId && send.mode !== 'notice' && isUserAuthor
+  const isMixedManagerAgentRoute = false
+  const mixedAgentTargetIds: string[] = []
 
   if (!usesBotGroupRoute) {
     return sendTeamMessage(store, {
@@ -1957,14 +1998,15 @@ export async function routeTeamSend(
         sourceId: null,
         revision: 1,
         mode: send.mode ?? 'discuss',
-        visibility: 'project',
+        visibility: isUserVisibleRestrictedAudience(resolveSendAudience(store, send)) ? 'restricted' : 'project',
+        audience: resolveSendAudience(store, send),
         body: send.text,
         replyToId: send.replyToId ?? null,
         mentionIds: send.mentionIds ?? [],
         taskId: null,
         runId: send.runId ?? null,
         artifactRefs: send.artifactRefs ?? [],
-        publishedToProjectAt: now,
+        publishedToProjectAt: isUserVisibleRestrictedAudience(resolveSendAudience(store, send)) ? null : now,
         clientRequestId: send.clientRequestId,
         operationKind: send.operationKind,
         payloadHash,
@@ -2011,18 +2053,26 @@ export async function routeTeamSend(
         return receipt
       }
 
+      const settleManagerReceipt = (base: TeamReceipt): TeamReceipt => {
+        // 管家已接手这次发言时，不再因为 ask / requestReply 且没有成员投递而返回 needs_target。
+        if (base.status !== 'needs_target' || base.deliveryIds.length > 0) return base
+        const { reasonCode: _ignored, ...rest } = base
+        return { ...rest, status: 'stored' }
+      }
+
       const withMixedReceipts = (
         base: TeamReceipt,
         managerItem: MemberRouteReceipt
       ): TeamReceipt => {
-        if (!isMixedManagerAgentRoute) return base
-        const agentItems = listMemberRouteReceipts(store, send.projectId, base.messageId)
+        const settled = settleManagerReceipt(base)
+        if (!isMixedManagerAgentRoute) return settled
+        const agentItems = listMemberRouteReceipts(store, send.projectId, settled.messageId)
           .filter((item) => item.route === 'team_delivery')
-        return { ...base, memberReceipts: [managerItem, ...agentItems] }
+        return { ...settled, memberReceipts: [managerItem, ...agentItems] }
       }
 
       const uncertainMixedReceipt = (reason?: string): TeamReceipt => {
-        const base = uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+        const base = settleManagerReceipt(uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId))
         const managerItem = buildManagerRouteReceiptItem(store, send.projectId, {
           status: 'uncertain',
           reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
@@ -2078,6 +2128,7 @@ export async function routeTeamSend(
               teamSourceMessageId: placeholderId,
               replyToId: send.replyToId ?? null,
               artifactRefs: send.artifactRefs ?? [],
+              audience: resolveSendAudience(store, send),
               clientRequestId: `team:${principalId}:${send.clientRequestId}`
             })
             if (!isUncertainSendReceipt(replayed)) return linkAndCompleteBotResult(replayed.messages)
@@ -2153,6 +2204,7 @@ export async function routeTeamSend(
             teamSourceMessageId: placeholderId,
             replyToId: send.replyToId ?? null,
             artifactRefs: send.artifactRefs ?? [],
+            audience: resolveSendAudience(store, send),
             clientRequestId: `team:${principalId}:${send.clientRequestId}`
           })
         } catch (error) {
@@ -2173,7 +2225,8 @@ export async function routeTeamSend(
           teamOrigin: true,
           teamSourceMessageId: placeholderId,
           replyToId: send.replyToId ?? null,
-          artifactRefs: send.artifactRefs ?? []
+          artifactRefs: send.artifactRefs ?? [],
+          audience: resolveSendAudience(store, send)
         })
         return linkAndCompleteBotResult(botMessages)
       } catch (error) {

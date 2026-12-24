@@ -77,6 +77,12 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.PROJECT_COSTS_RESERVATION_SETTLE, { reservationId, amountUsd, reason }),
     getManagerEnabled: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_GET, { projectId }),
     setManagerEnabled: (projectId, enabled) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_ENABLED_SET, { projectId, enabled }),
+    getOrchestratorConfig: (projectId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_GET, { projectId }),
+    updateOrchestratorConfig: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_UPDATE, input),
+    resetOrchestratorConfig: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ORCHESTRATOR_CONFIG_RESET, input),
     listBlockedManagerEvents: (projectId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_BLOCKED, { projectId }),
     retryManagerEvent: (projectId, eventId) => ipcRenderer.invoke(IPC_CHANNELS.PROJECT_MANAGER_EVENTS_RETRY, { projectId, eventId }),
     getCostAuthorization: (projectId) =>
@@ -458,6 +464,7 @@ const api: AdeRendererApi = {
         outputSchema?: Record<string, unknown>
         phase?: AgentSessionPhase
         quotedMessageRef?: import('@shared/chat/contracts').QuotedMessageRef | null
+        replyToId?: string | null
       }
     ) => ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_SEND, { sessionId, text, ...options }),
     /** 只取消这条会话当前正在运行的根回合；返回 false 表示没有活动回合或引擎不支持，不关闭会话 */
@@ -483,6 +490,16 @@ const api: AdeRendererApi = {
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_REMOVE, { sessionId }),
     rename: (sessionId: string, title: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.AGENT_SESSION_RENAME, { sessionId, title }),
+    listAssociations: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_LIST, { projectId }),
+    createAssociation: (input: import('../shared/session-associations').CreateSessionAssociationInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_CREATE, input),
+    revokeAssociation: (projectId: string, associationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_REVOKE, { projectId, associationId }),
+    readAssociation: (projectId: string, associationId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_READ, { projectId, associationId }),
+    exportAssociations: (projectId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SESSION_ASSOCIATION_EXPORT, { projectId }),
     onEvent: (listener: (record: AgentSessionEventRecord) => void) => {
       const handler = (_event: IpcRendererEvent, record: AgentSessionEventRecord): void => {
         listener(record)

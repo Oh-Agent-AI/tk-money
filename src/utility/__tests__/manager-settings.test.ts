@@ -406,8 +406,9 @@ describe('INT-11A 暂停语义：事件不领取、对话可用、恢复后处�
     const reply = created.at(-1)!
     expect(reply.role).toBe('bot')
     expect(reply.text).toContain('暂停中，动作未执行，等待恢复。')
-    expect(reply.text).toContain('approval_required')
-    expect(reply.text).toContain('项目已暂停，自动动作已停止；恢复执行后可重新提交')
+    expect(reply.text).not.toContain('【管理动作回执】')
+    expect(reply.text).not.toContain('approval_required')
+    expect(reply.text).not.toContain('paused-recover')
     expect(store.getTask(task.id)?.status).toBe('failed')
     expect(isManagerActionRecorded(store, projectId, 'paused-recover')).toBe(false)
     expect(getManagerEvent(store, 'ev-paused')?.status).toBe('pending')

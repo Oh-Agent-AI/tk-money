@@ -320,7 +320,7 @@ describe('D5-E E4 · 定向路由、零推理与防循环', () => {
     expect(driver.calls).toHaveLength(2)
   })
 
-  it('T39 三人仅一明确请求，其余按权检索可读，无全员唤醒', async () => {
+  it('T39 用户 @成员 的群发言交给管家，其余成员按权可读且不被唤醒', async () => {
     const dir = makeTempDir('e4-t39-')
     const store = new AdeStore(join(dir, 't39.sqlite'))
     cleanups.push(() => { try { store.close() } catch { /* ignore */ } })
@@ -339,24 +339,22 @@ describe('D5-E E4 · 定向路由、零推理与防循环', () => {
       mentionIds: [a.id],
       requestReply: true
     })
-    expect(r.status).toBe('queued')
-    expect(r.deliveryIds).toHaveLength(1)
-    expect(botPort.send).not.toHaveBeenCalled()
+    expect(r.status).toBe('stored')
+    expect(r.deliveryIds).toEqual([])
+    expect(botPort.send).toHaveBeenCalledTimes(1)
 
     const driver = new FakeDeliveryDriver()
     driver.offline.add(b.id)
     driver.offline.add(c.id)
     const engine = new TeamDeliveryEngine(store, makeEngineOptions(driver, { ms: Date.now() }))
     await engine.pump(pid)
-    expect(driver.calls.map((x) => x.memberId)).toEqual([a.id])
-    expect(listTeamDeliveries(store, { projectId: pid })).toHaveLength(1)
+    expect(driver.calls).toHaveLength(0)
+    expect(listTeamDeliveries(store, { projectId: pid })).toHaveLength(0)
 
-    // 另外两人按权限可检索到公开群消息，但不会被推送唤醒
-    for (const other of [b.id, c.id]) {
+    for (const other of [a.id, b.id, c.id]) {
       const inc = listTeamIncrementalMessages(store, { projectId: pid, afterChangeSeq: 0, viewerMemberId: other })
       expect(inc.items.some((i) => i.message?.id === r.messageId)).toBe(true)
     }
-    expect(listTeamDeliveries(store, { projectId: pid, states: ['queued', 'deferred', 'processing'] })).toHaveLength(0)
   })
 
   it('T15 Agent 互答达两轮上限后终止自动往返，消息保留并转管家待处理，不能派生新根规避宿主 root 计算', async () => {
@@ -915,7 +913,14 @@ describe('D5-E E4 · T18 撤权隔离与历史费用、T40 增量游标与 UI �
     const flash = sendTeamMessage(store, {
       send: { projectId: pid, clientRequestId: 't41-flash', operationKind: 'message', text: '离线窗口内先分享后撤回', taskId: task.id, publishToProject: false }
     })
-    const botMsg = store.createBotMessage({ projectId: pid, role: 'bot', kind: 'progress', text: '高频进度卡 v1' })
+    const botMsg = store.createBotMessage({
+      projectId: pid,
+      role: 'bot',
+      kind: 'progress',
+      text: '高频进度卡 v1',
+      audience: 'team',
+      conversationKey: `group:${pid}`
+    })
     const projection = projectBotMessagesToTeam(store, pid, [botMsg])[0]!
 
     const cursorBefore = listTeamChangesMax(store, pid)
@@ -1171,14 +1176,14 @@ describe('D5-E E4 · IPC 端到端投递回执', () => {
     })
     expect(sendRes.ok).toBe(true)
     const receipt = sendRes.result as { status: string; deliveryIds: string[] }
-    expect(receipt.status).toBe('queued')
-    expect(receipt.deliveryIds).toHaveLength(1)
+    expect(receipt.status).toBe('stored')
+    expect(receipt.deliveryIds).toEqual([])
 
     const listRes = await util.handleRequest({
       id: 'e4-2', method: IPC_CHANNELS.TEAM_DELIVERIES, params: { projectId: pid }
     })
     expect(listRes.ok).toBe(true)
-    expect((listRes.result as Array<{ id: string }>).map((d) => d.id)).toEqual(receipt.deliveryIds)
+    expect(listRes.result).toEqual([])
 
     const noticeRes = await util.handleRequest({
       id: 'e4-3', method: IPC_CHANNELS.TEAM_SEND,

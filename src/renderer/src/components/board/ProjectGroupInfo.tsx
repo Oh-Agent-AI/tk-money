@@ -254,7 +254,9 @@ export function ProjectGroupPanel({
     }
   }
 
-  const activeCount = members.filter((m) => m.status === 'active').length
+  const managerMember = members.find((m) => m.kind === 'manager') ?? null
+  const executionMembers = members.filter((m) => m.kind !== 'manager')
+  const activeCount = executionMembers.filter((m) => m.status === 'active').length
   const createValidation = validateMemberProfileForm(createDraft)
 
   return (
@@ -305,15 +307,35 @@ export function ProjectGroupPanel({
               </div>
             )}
 
+            {managerMember && (
+              <button
+                type="button"
+                data-testid={`group-manager-row-${managerMember.memberId}`}
+                title={`${managerMember.displayName} · 项目聊天主持者`}
+                disabled={busy}
+                onClick={() => handleSelectMember(managerMember.memberId)}
+                className="w-full flex items-center gap-3 text-left p-2 hover:bg-hover rounded-lg cursor-pointer border border-border"
+              >
+                <MemberAvatar name={managerMember.displayName} kind={managerMember.kind} size="md" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{managerMember.displayName}</span>
+                  <span className="block truncate text-xs text-fg-muted">
+                    主持项目聊天 · {managerMember.role || 'coordinator'}
+                  </span>
+                </span>
+                <ChevronRight size={15} />
+              </button>
+            )}
+
             <div className="flex items-center justify-between border-t border-border pt-4">
-              <strong>群成员 · {activeCount} 人启用</strong>
+              <strong>执行成员 · {activeCount} 人启用</strong>
               <button className={primary} disabled={busy} onClick={handleCreateClick}>
                 创建 Agent
               </button>
             </div>
 
             <div data-testid="group-member-list">
-              {members.map((m) => (
+              {executionMembers.map((m) => (
                 <button
                   key={m.memberId}
                   type="button"

@@ -34,13 +34,13 @@ function v44Database() {
 
 describe('数据库迁移 v45 task_quality_reviews_v45', () => {
   it('V44 旧库升级前备份、字段和索引完整、普通任务无质检定义，重复打开幂等', () => {
-    expect(SCHEMA_VERSION).toBe(53)
+    expect(SCHEMA_VERSION).toBe(58)
     const { dbPath, projectId, backupPath } = v44Database()
     expect(existsSync(backupPath)).toBe(false)
     const upgraded = openDatabase(dbPath)
     try {
       expect(existsSync(backupPath)).toBe(true)
-      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(53)
+      expect((upgraded.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version).toBe(58)
       const taskColumns = (upgraded.prepare('PRAGMA table_info(tasks)').all() as Array<Record<string, unknown>>).map((row) => String(row.name))
       expect(taskColumns).toContain('review_target_json')
       const reviewColumns = (upgraded.prepare('PRAGMA table_info(task_review_instances)').all() as Array<Record<string, unknown>>).map((row) => String(row.name))

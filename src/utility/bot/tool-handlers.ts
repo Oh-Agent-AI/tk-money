@@ -17,6 +17,8 @@ import { getProjectWorkflowHost } from '../executor/workflow-host'
 import { reopenWorkflowTaskForAdvance, workflowAdvanceDependencyReason } from '../executor/workflow-start'
 import { isBrainCliRuntime, type InterpretResult } from './conversation'
 import { buildConversationContext, renderContextAsText } from './context'
+import { currentTurnAudience } from './turn-audience'
+import { proposeWorkOrder, recordMetrics } from './operating-tools'
 import { handleInterpreted, type TurnHandlerDeps } from './turns'
 import {
   createWorkflowDecisionConfirmationLookup,
@@ -404,11 +406,45 @@ export function createBotToolHandlers(options: BotToolHandlerOptions): AdeBotToo
       }
       const section = args.section ?? 'all'
       const rendered = renderContextAsText(
-        buildConversationContext(store, projectId, { recent: 'none' })
+        buildConversationContext(store, projectId, {
+          recent: 'none',
+          turnAudience: currentTurnAudience(projectId) ?? 'team'
+        })
       )
       const content =
         section === 'all' ? rendered.trim() : renderProjectSection(rendered, section)
       return { status: 'content', ...boundedProjectContent(content) }
+    },
+
+    workOrderPropose(projectId, args) {
+      try {
+        const result = proposeWorkOrder(store, projectId, { content: args.content ?? args })
+        return {
+          status: 'pending_confirmation',
+          orderId: result.orderId,
+          proposalId: result.proposalId,
+          state: result.state,
+          title: result.title,
+          quote: result.quote,
+          messageId: result.messageId
+        }
+      } catch (error) {
+        return { status: 'error', reason: error instanceof Error ? error.message : String(error) }
+      }
+    },
+
+    metricsRecord(projectId, args) {
+      try {
+        const result = recordMetrics(store, projectId, args)
+        return {
+          status: 'recorded',
+          imported: result.imported,
+          failed: result.failed,
+          snapshots: result.snapshots
+        }
+      } catch (error) {
+        return { status: 'error', reason: error instanceof Error ? error.message : String(error) }
+      }
     },
 
     async workflowStatus(projectId, args) {

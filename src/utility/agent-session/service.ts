@@ -1,4 +1,5 @@
 import { memberInstructions, resolveTaskAgentMember, withMemberInstructions } from '../db/team-member-lifecycle'
+import { memberPauseBlockReason } from '../db/member-execution-pause-query'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { UncertainSendReceipt } from '../../shared/chat/send-contract'
 import type { QuotedMessageRef } from '../../shared/chat/contracts'
@@ -35,6 +36,8 @@ import {
   AgentSessionEventRecord
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
+import { withTransaction } from '../db/store-shared'
+import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
 import type {
   CliResumeRuntimeId,
   CliResumeSessionOptions
@@ -59,6 +62,7 @@ import {
 } from '../../shared/runtime-descriptors'
 import {
   DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+  resolveZcodeModelSelection,
   type ZcodeModelSelection
 } from '../runtime/zcode-provider-runtime'
 import type { AcpMcpServer } from '../runtime/dsh-acp-client'
@@ -124,6 +128,7 @@ import {
   recordTeamContinuity,
   setAgentSessionMemberBinding
 } from '../db/team-contexts'
+import { recordChildSessionLineage } from '../db/session-lineage'
 import {
   buildMemberWorkSummaryFromFacts,
   buildTeamContext,
@@ -233,6 +238,8 @@ export interface AgentSendOptions {
   expectedMemberId?: string | null
   direct?: boolean
   quotedMessageRef?: QuotedMessageRef | null
+  /** 跟进线程内引用的同一会话消息 id */
+  replyToId?: string | null
 }
 
 export type AgentSessionIdempotentSendResult =
@@ -390,6 +397,8 @@ interface TurnRecord {
   text: StreamBuffer
   /** 本回合累计收到的正文：取消时驱动拿不到正常返回值，用它带回已经输出的部分 */
   textSoFar: string
+  userEventId?: string
+  replyToId?: string | null
   /** 宿主外部取消信号的订阅（send options.signal），回合结束解绑 */
   abortSource?: AbortSignal
   onAbortSignal?: () => void
@@ -724,7 +733,16 @@ export class AgentSessionService {
     const endpointMatches = (session: AgentSession): boolean =>
       input.endpointId === undefined || (session.endpointId ?? null) === (input.endpointId || null)
     const memberId = input.memberId?.trim() || undefined
-    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : null
+    const requestedContextKey =
+      typeof input.contextKey === 'string' && input.contextKey.trim() ? input.contextKey.trim() : null
+    const contextKey = memberId ? normalizeTeamContextKey(input.contextKey) : requestedContextKey
+    const matchesMemberContext = (
+      binding: { memberId: string | null; contextKey: string | null } | undefined
+    ): boolean => {
+      if (memberId) return binding?.memberId === memberId && binding?.contextKey === contextKey
+      if (contextKey) return binding?.memberId == null && (binding?.contextKey ?? null) === contextKey
+      return binding?.memberId == null
+    }
     if (memberId) {
       this.assertMemberActiveInProject(input.projectId, memberId)
     }
@@ -742,9 +760,7 @@ export class AgentSessionService {
             session.purpose === 'interactive' &&
             session.status === 'active'
           if (!baseMatch) return false
-          return memberId
-            ? binding?.memberId === memberId && binding?.contextKey === contextKey
-            : binding?.memberId == null
+          return matchesMemberContext(binding)
         })
 
     let existing: AgentSession | undefined
@@ -786,7 +802,7 @@ export class AgentSessionService {
               session.purpose === 'interactive' &&
               session.status === 'closed' &&
               Boolean(session.nativeSessionId?.trim()) &&
-              binding?.memberId == null
+              matchesMemberContext(binding)
             )
           })[0]
       }
@@ -804,20 +820,65 @@ export class AgentSessionService {
       this.close(existing.id)
       existing = undefined
     }
+    if (existing) {
+      for (const sibling of listActiveMatches()) {
+        if (sibling.id === existing.id) continue
+        if (this.hasActiveUserTurn(sibling.id)) continue
+        this.close(sibling.id)
+      }
+    }
 
-    let record =
-      existing ??
-      this.store.createAgentSession({
-        projectId: input.projectId,
-        agentRole: input.agentRole,
-        runtimeId,
-        modelOverride: input.modelOverride ?? null,
-        effort: input.effort ?? null,
-        endpointId: input.endpointId ?? null,
-        surface
-      })
+    // Runtime 变化时旧会话不在 runtimeId 过滤结果里，仍须关掉同 context_key 的旧总控会话。
+    if (!memberId && contextKey && surface === 'bot' && !input.fresh) {
+      for (const session of this.store.listAgentSessions(input.projectId)) {
+        if (existing && session.id === existing.id) continue
+        const binding = bindings.get(session.id)
+        if (
+          session.agentRole === input.agentRole &&
+          session.surface === 'bot' &&
+          session.purpose === 'interactive' &&
+          session.status === 'active' &&
+          matchesMemberContext(binding) &&
+          (session.runtimeId !== runtimeId || this.hasBindingChanged(session, input))
+        ) {
+          if (this.hasActiveUserTurn(session.id)) continue
+          this.close(session.id)
+        }
+      }
+    }
 
-    if (memberId && contextKey) {
+    let record = existing
+    if (!record) {
+      try {
+        record = withTransaction(this.store, () => {
+          const created = this.store.createAgentSession({
+            projectId: input.projectId,
+            agentRole: input.agentRole,
+            runtimeId,
+            modelOverride: input.modelOverride ?? null,
+            effort: input.effort ?? null,
+            endpointId: input.endpointId ?? null,
+            surface
+          })
+          if (memberId && contextKey) {
+            setAgentSessionMemberBinding(this.store, created.id, memberId, contextKey)
+            ensureTeamContext(this.store, {
+              projectId: input.projectId,
+              memberId,
+              contextKey,
+              adeSessionId: created.id,
+              ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+              ...(input.runId !== undefined ? { runId: input.runId } : {})
+            })
+          } else if (!memberId && contextKey) {
+            setAgentSessionMemberBinding(this.store, created.id, null, contextKey)
+          }
+          return this.store.getAgentSession(created.id)!
+        })
+      } catch (error) {
+        throw error
+      }
+    } else if (memberId && contextKey) {
       setAgentSessionMemberBinding(this.store, record.id, memberId, contextKey)
       ensureTeamContext(this.store, {
         projectId: input.projectId,
@@ -828,6 +889,13 @@ export class AgentSessionService {
         ...(input.runId !== undefined ? { runId: input.runId } : {})
       })
       record = this.store.getAgentSession(record.id)!
+    } else if (!memberId && contextKey) {
+      setAgentSessionMemberBinding(this.store, record.id, null, contextKey)
+      record = this.store.getAgentSession(record.id)!
+    }
+
+    if (!record) {
+      throw new Error('会话打开失败：没有可复用或新建的会话')
     }
 
     await this.ensureSession(
@@ -912,6 +980,12 @@ export class AgentSessionService {
       })
     }
 
+    const hostParentTurnId = !input.parentSessionId && !input.parentTurnId
+      ? (currentTurnId(run.projectId) ?? currentDelegatedTurn(run.projectId))
+      : null
+    const parentSessionId = input.parentSessionId
+    const parentTurnId = input.parentTurnId ?? hostParentTurnId
+
     const existingLink = this.store.getAgentSessionRunLink(run.id)
     if (existingLink) {
       if (input.sessionId !== undefined && input.sessionId !== existingLink.sessionId) {
@@ -948,6 +1022,14 @@ export class AgentSessionService {
       this.assertRunSessionOwner(session, run)
       assertSessionMemberMatch(session)
       syncMemberBinding(session)
+      if (parentSessionId || parentTurnId) {
+        recordChildSessionLineage(this.store, {
+          projectId: run.projectId,
+          childSessionId: session.id,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(parentTurnId ? { parentTurnId } : {})
+        })
+      }
       if (input.endpointId !== undefined && (session.endpointId ?? null) !== (input.endpointId || null)) {
         throw new Error('会话与本次请求的原生端点绑定不一致，拒绝跨端点复用 nativeSessionId')
       }
@@ -1060,6 +1142,14 @@ export class AgentSessionService {
     }
 
     syncMemberBinding(session)
+    if (parentSessionId || parentTurnId) {
+      recordChildSessionLineage(this.store, {
+        projectId: run.projectId,
+        childSessionId: session.id,
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentTurnId ? { parentTurnId } : {})
+      })
+    }
     session = this.store.getAgentSession(session.id) ?? session
     this.sessionsById.set(session.id, session)
     const modelOverride =
@@ -1105,7 +1195,8 @@ export class AgentSessionService {
 
   private deriveStartContinuity(info: SessionStartInfo): { mode: TeamContinuityMode; reason: string } {
     if (!info.createdNew) return { mode: 'live', reason: 'resident_thread_reused' }
-    if (info.previousNativeId && info.startedNativeId && info.startedNativeId === info.previousNativeId) {
+    if (!info.previousNativeId) return { mode: 'live', reason: 'initial_new_thread' }
+    if (info.startedNativeId && info.startedNativeId === info.previousNativeId) {
       return { mode: 'resumed', reason: 'native_resume_id_verified' }
     }
     if (info.previousNativeId && info.startedNativeId !== info.previousNativeId) {
@@ -1175,6 +1266,9 @@ export class AgentSessionService {
     if (project.status === 'archived') return blocked('PROJECT_ARCHIVED', '项目已归档，仅可只读查询历史')
     if (this.store.getBotState(projectId)?.paused) {
       return blocked('PROJECT_PAUSED', '项目处于暂停状态：可查询事实或取消，恢复并重新核对授权后再打开会话')
+    }
+    if (memberPauseBlockReason(this.store, projectId, memberId)) {
+      return blocked('MEMBER_WORK_PAUSED', '该成员的工作已被 Manager 暂停，继续前先由 Manager 恢复这项工作')
     }
 
     const run = input.runId ? this.store.getAgentRun(input.runId) : null
@@ -1356,6 +1450,9 @@ export class AgentSessionService {
       }
     }
 
+    if (!rebuildFailureReason && (endpointChangedOnBound || runtimeExplicitlyChangedOnBound)) {
+      rebuildFailureReason = 'runtime_or_endpoint_changed'
+    }
     const info = this.sessionStartInfo.get(session.id) ?? {
       createdNew: true,
       previousNativeId: null,
@@ -1694,7 +1791,9 @@ export class AgentSessionService {
     if (options.quotedMessageRef != null && !quotedMessageRef) {
       throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效')
     }
-    const normalizedOptions: AgentSendOptions = { ...options, quotedMessageRef }
+    const replyToId = this.normalizeSessionReplyToId(options.replyToId)
+    this.assertSessionReplyTarget(sessionId, replyToId)
+    const normalizedOptions: AgentSendOptions = { ...options, quotedMessageRef, replyToId }
     const clientRequestId = options.clientRequestId?.trim()
     if (!clientRequestId) {
       return this.sendOnce(sessionId, text, normalizedOptions)
@@ -1717,6 +1816,7 @@ export class AgentSessionService {
         outputSchema: options.outputSchema ?? null,
         phase: options.phase ?? null,
         quotedMessageRef,
+        replyToId,
         expectedProjectId: options.expectedProjectId ?? null,
         expectedMemberId: options.expectedMemberId ?? null,
         direct: options.direct ?? null
@@ -1846,6 +1946,11 @@ export class AgentSessionService {
       throw new Error(`Agent session not found: ${sessionId}`)
     }
     this.assertSendTargetMatches(record, options)
+    this.assertSessionReplyTarget(sessionId, options.replyToId)
+    const pausedRecipient = getAgentSessionMemberBinding(this.store, sessionId)?.memberId
+    if (pausedRecipient && memberPauseBlockReason(this.store, record.projectId, pausedRecipient)) {
+      throw new Error('MEMBER_WORK_PAUSED: 该成员的工作已被 Manager 暂停，继续前不能发送新回合')
+    }
     // 删除进行中（收进程、删目录）不能往里发：进程可能被重建出来变成没人管的孤儿
     if (this.removing.has(sessionId)) {
       throw new Error('会话正在被删除，不能继续发送')
@@ -2157,20 +2262,28 @@ export class AgentSessionService {
         )
         if (existingUserEvent) {
           hooks?.onUserEvent?.(existingUserEvent.id)
+          turn.userEventId = existingUserEvent.id
+          turn.replyToId = existingUserEvent.id
         } else {
           const userEvent = this.recordEvent(sessionId, 'user', {
             text,
             clientRequestId: options.clientRequestId,
             turnId: turn.turnId,
-            ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
+            ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {}),
+            ...(options.replyToId ? { replyToId: options.replyToId } : {})
           })
           hooks?.onUserEvent?.(userEvent.id)
+          turn.userEventId = userEvent.id
+          turn.replyToId = userEvent.id
         }
       } else {
-        this.recordEvent(sessionId, 'user', {
+        const userEvent = this.recordEvent(sessionId, 'user', {
           text,
-          ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {})
+          ...(options.quotedMessageRef ? { quotedMessageRef: options.quotedMessageRef } : {}),
+          ...(options.replyToId ? { replyToId: options.replyToId } : {})
         })
+        turn.userEventId = userEvent.id
+        turn.replyToId = userEvent.id
       }
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {
@@ -2990,8 +3103,14 @@ export class AgentSessionService {
           onEvent,
           // cli_zcode：宿主可配置的模型选择走 Provider Config 环境变量；其他 resumable
           // CLI（今天没有）不注入，保持各自 CLI 的默认行为
-          ...(current.runtimeId === 'cli_zcode' && this.options.cliResumeModelSelection
-            ? { modelSelection: this.options.cliResumeModelSelection }
+          ...(current.runtimeId === 'cli_zcode'
+            ? {
+                modelSelection: resolveZcodeModelSelection(
+                  this.options.cliResumeModelSelection ?? DEFAULT_CLI_ZCODE_MODEL_SELECTION,
+                  modelOverride,
+                  effort
+                )
+              }
             : {})
         })
       }
@@ -3654,7 +3773,7 @@ export class AgentSessionService {
     if (event.type === 'thought' || event.type === 'text') {
       if (!active) {
         // 没有回合上下文（迟到的旧碎片）：标 unknown 落库，不归属任何新回合
-        this.recordEvent(sessionId, type, event, 'unknown', null)
+        this.recordEvent(sessionId, type, { ...event, attribution: 'unknown' }, 'unknown', null)
         return
       }
       // 界面要实时显示：推给订阅者仍然逐片；落库走合并缓冲（设计 §4.6）
@@ -3835,7 +3954,39 @@ export class AgentSessionService {
     if (!text) return
     buffer.pending = ''
     // seq 由 appendAgentSessionEvent 在事务里按会话递增；这里都是同步写，顺序不会乱
-    this.store.appendAgentSessionEvent(sessionId, kind, { text })
+    this.store.appendAgentSessionEvent(sessionId, kind, {
+      text,
+      ...(turn
+        ? {
+            turnId: turn.turnId,
+            attemptId: turn.attemptId,
+            attribution: turn.attribution,
+            ...(turn.driverTurnId ? { protocolTurnId: turn.driverTurnId } : {}),
+            ...(kind === 'text' && turn.replyToId ? { replyToId: turn.replyToId } : {})
+          }
+        : {})
+    })
+  }
+
+  hasActiveTurn(sessionId: string): boolean {
+    const active = this.turns.get(sessionId)
+    return Boolean(active)
+  }
+
+  private normalizeSessionReplyToId(value: unknown): string | null {
+    if (value == null || value === '') return null
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error('SESSION_REPLY_INVALID: 引用消息格式无效')
+    }
+    return value.trim()
+  }
+
+  private assertSessionReplyTarget(sessionId: string, replyToId: string | null | undefined): void {
+    if (!replyToId) return
+    const parent = this.store.listAgentSessionEvents(sessionId).find((event) => event.id === replyToId)
+    if (!parent) {
+      throw new Error('SESSION_REPLY_INVALID: 只能引用同一跟进会话里的消息')
+    }
   }
 
   /**

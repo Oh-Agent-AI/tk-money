@@ -23,6 +23,9 @@ import { recordTaskHandoff } from './task-handoffs'
 import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
+import { noteTaskMemberWork } from './member-work-turns'
+import { recordTeamSystemEvent } from './team-collaboration'
+import { taskStatusLabel } from '../../shared/task-status-label'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
 import {
@@ -1180,6 +1183,17 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       }
     })
 
+    if (actor === 'user') {
+      recordTeamSystemEvent(store, {
+        projectId: updated.projectId,
+        taskId: updated.id,
+        sourceKind: 'task_transition',
+        sourceId: `${updated.id}:${updated.updatedAt}:${updated.status}`,
+        revision: 1,
+        body: `任务「${updated.title}」状态流转：${taskStatusLabel(existing.status)} → ${taskStatusLabel(updated.status)}`
+      })
+    }
+
     // M5-E：任务失败 / 取消的写入在同一事务里触发确定性工单复查（未关联工单则不触发）。
     // applyWorkOrderPatch 等批处理会通过 withDeferredWorkOrderRechecks 把它们合并到事务末尾。
     if (toStatus === 'failed' || toStatus === 'cancelled') {
@@ -1193,6 +1207,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       emitTaskAcceptedEvent(store, updated)
     }
 
+      noteTaskMemberWork(store, updated)
       return updated
     })
   } catch (error) {

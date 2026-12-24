@@ -1,3 +1,4 @@
+import { displayManagerName } from '../../shared/bot-profile'
 import type { AgentSessionEvent, BotMessage } from '../../shared/contracts'
 import type {
   ChatMessage,
@@ -32,6 +33,49 @@ import { rowToTaskHandoffRecord } from '../db/task-handoffs'
 import { type SqlRow } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { getWorkOrderTaskLink } from '../db/work-orders'
+import { parseMessageAudience } from '../../shared/orchestrator-audience'
+import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
+
+const GROUP_TIMELINE_SQL = `(
+  (visibility = 'project' AND published_to_project_at IS NOT NULL)
+  OR (visibility = 'restricted' AND task_id IS NULL AND audience IN ('control', 'private'))
+)`
+
+function pendingPlanTokenForViewer(
+  store: AdeStore,
+  projectId: string,
+  viewer: ResolvedIdentity
+): string | null {
+  const token = getBotState(store, projectId)?.pendingPlanToken ?? null
+  if (!token) return null
+  if (viewer.kind !== 'agent') return token
+  const rows = store.db.prepare(`
+    SELECT audience, conversation_key, plan_json
+      FROM bot_messages
+     WHERE project_id = ? AND kind = 'plan'
+  `).all(projectId) as Array<{ audience?: string; conversation_key?: string | null; plan_json?: string | null }>
+  const visible = rows.some((row) => {
+    if (row.conversation_key == null) return false
+    if (parseMessageAudience(row.audience, 'private') !== 'team') return false
+    if (!row.plan_json) return false
+    try {
+      const parsed = JSON.parse(row.plan_json) as unknown
+      return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { previewToken?: unknown }).previewToken === token)
+    } catch {
+      return false
+    }
+  })
+  return visible ? token : null
+}
+
+function isUserControlOrPrivateRow(row: SqlRow): boolean {
+  const audience = parseMessageAudience(row.audience, 'team')
+  return (
+    (audience === 'control' || audience === 'private') &&
+    String(row.visibility) === 'restricted' &&
+    row.task_id == null
+  )
+}
 import {
   ChatMessageProjector,
   parseQuotedMessageRef,
@@ -214,22 +258,6 @@ function extractTeamHandoffId(row: SqlRow): string | null {
     return metadata.handoffId.trim()
   }
   return null
-}
-
-function taskKindFromAudit(action: string): TaskTimelineItemView['kind'] {
-  if (action.includes('quality') || action.includes('review')) return 'quality'
-  if (action.includes('handoff')) return 'handoff'
-  if (action.includes('plan_patch') || action.includes('dependencies') || action.includes('plan')) return 'change'
-  return 'system'
-}
-
-function matchesTaskFilter(kind: TaskTimelineItemView['kind'], filter: TaskTimelineFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'discuss') return kind === 'comment' || kind === 'reply' || kind === 'ask'
-  if (filter === 'changes') return kind === 'change'
-  if (filter === 'quality') return kind === 'quality'
-  if (filter === 'handoff') return kind === 'handoff'
-  return true
 }
 
 function teamTimelineKind(row: SqlRow): TaskTimelineItemView['kind'] {
@@ -441,7 +469,9 @@ export class ConversationMessageReader {
     for (const row of rows) {
       map[String(row.id)] = {
         kind: String(row.kind) as ProjectorMemberInfo['kind'],
-        displayName: String(row.display_name ?? ''),
+        displayName: String(row.kind) === 'manager'
+          ? displayManagerName(String(row.display_name ?? ''))
+          : String(row.display_name ?? ''),
         status: row.status == null ? undefined : String(row.status)
       }
     }
@@ -512,6 +542,7 @@ export class ConversationMessageReader {
     if (String(row.visibility) === 'project' && row.published_to_project_at != null) {
       return isRowAllowedInProjectAudience(this.store, row)
     }
+    if (isUserControlOrPrivateRow(row)) return true
     if (String(row.visibility) === 'task' || String(row.visibility) === 'restricted') {
       return taskId !== null && this.isTaskInProject(env, taskId)
     }
@@ -596,6 +627,7 @@ export class ConversationMessageReader {
       authorMemberId: row.author_member_id == null ? null : String(row.author_member_id),
       authorKindSnapshot: row.author_kind == null ? null : String(row.author_kind),
       authorNameSnapshot: row.author_name_snapshot == null ? null : String(row.author_name_snapshot),
+      audience: parseMessageAudience(row.audience, 'team'),
       replyToId: row.reply_to_id == null ? null : String(row.reply_to_id),
       mentionIds: parseStringArray(row.mention_ids_json),
       taskId: row.task_id == null ? null : String(row.task_id),
@@ -704,12 +736,12 @@ export class ConversationMessageReader {
     return { items, linkedBotMessages, linkedHandoffs, quotes, unlinkedSummaries }
   }
 
-  private emptyPage(projectId: string, latestChangeSeq: number): ConversationPageResult {
+  private emptyPage(env: ReadEnv, latestChangeSeq: number): ConversationPageResult {
     return {
       items: [],
       linkedBotMessages: {},
       linkedHandoffs: {},
-      pendingPlanPreviewToken: getBotState(this.store, projectId)?.pendingPlanToken ?? null,
+      pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
       latestChangeSeq,
       hasMore: false
     }
@@ -736,7 +768,7 @@ export class ConversationMessageReader {
         const rows = this.store.db
           .prepare(`
             SELECT * FROM team_messages
-             WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq > ?
+             WHERE project_id = ? AND ${GROUP_TIMELINE_SQL} AND seq > ?
              ORDER BY seq ASC LIMIT ?
           `)
           .all(env.projectId, cursorSeq, batchSize) as SqlRow[]
@@ -762,7 +794,7 @@ export class ConversationMessageReader {
         items: withSummaries.items,
         linkedBotMessages: withSummaries.linkedBotMessages,
         linkedHandoffs: projected.linkedHandoffs,
-        pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+        pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
         latestChangeSeq,
         hasMore,
         ...(hasMore && pageRows.length > 0 ? { nextCursor: `after:${Number(pageRows[pageRows.length - 1]!.seq)}` } : {})
@@ -774,14 +806,14 @@ export class ConversationMessageReader {
         ? (this.store.db
             .prepare(`
               SELECT * FROM team_messages
-               WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL
+               WHERE project_id = ? AND ${GROUP_TIMELINE_SQL}
                ORDER BY seq DESC LIMIT ?
             `)
             .all(env.projectId, batchSize) as SqlRow[])
         : (this.store.db
             .prepare(`
               SELECT * FROM team_messages
-               WHERE project_id = ? AND visibility = 'project' AND published_to_project_at IS NOT NULL AND seq < ?
+               WHERE project_id = ? AND ${GROUP_TIMELINE_SQL} AND seq < ?
                ORDER BY seq DESC LIMIT ?
             `)
             .all(env.projectId, beforeBound, batchSize) as SqlRow[])
@@ -807,7 +839,7 @@ export class ConversationMessageReader {
       items: withSummaries.items,
       linkedBotMessages: withSummaries.linkedBotMessages,
       linkedHandoffs: projected.linkedHandoffs,
-      pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+      pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
       latestChangeSeq,
       hasMore,
       ...(hasMore && basePageRows.length > 0 ? { nextCursor: `before:${Number(basePageRows[0]!.seq)}` } : {})
@@ -815,6 +847,11 @@ export class ConversationMessageReader {
   }
 
   private groupRowAllowed(env: ReadEnv, row: SqlRow): boolean {
+    if (isUserControlOrPrivateRow(row)) {
+      const viewer = env.viewer
+      const userViewer = viewer.memberId === null || viewer.kind === 'user'
+      return userViewer && this.isRowVisibleToIdentity(env, row, viewer)
+    }
     if (!isRowAllowedInProjectAudience(this.store, row)) return false
     return this.isRowVisibleToIdentity(env, row, env.viewer)
   }
@@ -842,6 +879,7 @@ export class ConversationMessageReader {
       run_id: welcome.runId,
       artifact_refs_json: JSON.stringify(welcome.artifactRefs),
       visibility: welcome.visibility,
+      audience: welcome.audience ?? 'team',
       published_to_project_at: welcome.publishedToProjectAt,
       principal_id: welcome.authorMemberId ?? ''
     }
@@ -995,7 +1033,7 @@ export class ConversationMessageReader {
       const projected = this.projectBotRowsBatch(env, pageRows, ref)
       return {
         ...projected,
-        pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+        pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
         latestChangeSeq,
         hasMore,
         ...(hasMore && pageRows.length > 0 ? { nextCursor: `bot-after:${this.encodeBotCursor(pageRows[pageRows.length - 1]!)}` } : {})
@@ -1022,7 +1060,7 @@ export class ConversationMessageReader {
     const projected = this.projectBotRowsBatch(env, pageRows, ref)
     return {
       ...projected,
-      pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+      pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
       latestChangeSeq,
       hasMore,
       ...(hasMore && pageRows.length > 0 ? { nextCursor: `bot-before:${this.encodeBotCursor(pageRows[0]!)}` } : {})
@@ -1093,7 +1131,7 @@ export class ConversationMessageReader {
           .prepare('SELECT * FROM agent_sessions WHERE id = ? AND project_id = ?')
           .get(overrideSessionId, env.projectId) as SqlRow | undefined) ?? null
       : this.resolveDirectSessionRow(env.projectId, ref.memberId, ref.explicitSessionId ?? null)
-    if (!sessionRow) return this.emptyPage(env.projectId, latestChangeSeq)
+    if (!sessionRow) return this.emptyPage(env, latestChangeSeq)
 
     const sessionId = String(sessionRow.id)
     const boundMemberId =
@@ -1189,7 +1227,7 @@ export class ConversationMessageReader {
       items,
       linkedBotMessages,
       linkedHandoffs,
-      pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+      pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
       latestChangeSeq,
       hasMore,
       ...(nextCursor ? { nextCursor } : {})
@@ -1331,7 +1369,7 @@ export class ConversationMessageReader {
       .all(env.projectId, ref.taskId) as SqlRow[]
     for (const row of teamRows) {
       if (!this.isRowVisibleToIdentity(env, row, env.viewer)) continue
-      if (!matchesTaskFilter(teamTimelineKind(row), filter)) continue
+      if (!matchesTaskTimelineFilter(teamTimelineKind(row), filter)) continue
       const createdAt = String(row.created_at)
       const seq = Number(row.seq)
       candidates.push({
@@ -1352,8 +1390,8 @@ export class ConversationMessageReader {
     if (viewerCanSeeTaskAudit) {
       for (const audit of auditRows) {
         const action = String(audit.action)
-        const kind = taskKindFromAudit(action)
-        if (!matchesTaskFilter(kind, filter)) continue
+        const kind = taskAuditKind(action)
+        if (!matchesTaskTimelineFilter(kind, filter)) continue
         const timestamp = String(audit.created_at)
         const sourceKey = `audit:${String(audit.id)}`
         const body = (audit.reason == null ? '' : String(audit.reason).trim()) || action
@@ -1479,7 +1517,7 @@ export class ConversationMessageReader {
       items,
       linkedBotMessages,
       linkedHandoffs,
-      pendingPlanPreviewToken: getBotState(this.store, env.projectId)?.pendingPlanToken ?? null,
+      pendingPlanPreviewToken: pendingPlanTokenForViewer(this.store, env.projectId, env.viewer),
       latestChangeSeq,
       hasMore,
       ...(nextCursor ? { nextCursor } : {})

@@ -32,6 +32,7 @@ function allBlocks(): ChatBlock[] {
     { kind: 'thought', text: '推理', collapsedByDefault: true },
     { kind: 'plan', sourceMessageId: 'b-plan' },
     { kind: 'approval', sourceMessageId: 'b-appr' },
+    { kind: 'work_order', sourceMessageId: 'b-wo' },
     {
       kind: 'runtime_permission',
       sessionId: 's1',
@@ -82,26 +83,28 @@ describe('chat presentation 纯函数', () => {
     expect(getBlockPresentation(agentAuthor, blocks[3]!)).toBe('structured_card')
     expect(getBlockPresentation(agentAuthor, blocks[4]!)).toBe('structured_card')
     expect(getBlockPresentation(agentAuthor, blocks[5]!)).toBe('structured_card')
-    expect(getBlockPresentation(agentAuthor, blocks[6]!)).toBe('document_flow')
+    expect(getBlockPresentation(agentAuthor, blocks[6]!)).toBe('structured_card')
     expect(getBlockPresentation(agentAuthor, blocks[7]!)).toBe('document_flow')
-    expect(getBlockPresentation(agentAuthor, blocks[8]!)).toBe('summary_divider')
-    expect(getBlockPresentation(agentAuthor, blocks[9]!)).toBe('artifact_row')
-    expect(getBlockPresentation(agentAuthor, blocks[10]!)).toBe('structured_card')
+    expect(getBlockPresentation(agentAuthor, blocks[8]!)).toBe('document_flow')
+    expect(getBlockPresentation(agentAuthor, blocks[9]!)).toBe('summary_divider')
+    expect(getBlockPresentation(agentAuthor, blocks[10]!)).toBe('artifact_row')
+    expect(getBlockPresentation(agentAuthor, blocks[11]!)).toBe('structured_card')
     expect(getBlockPresentation(agentAuthor, blocks[1]!)).toBe('tool_disclosure')
-    expect(getBlockPresentation(agentAuthor, blocks[11]!)).toBe('tool_disclosure')
-    expect(getBlockPresentation(agentAuthor, blocks[12]!)).toBe('compact_status')
-    expect(getBlockPresentation(agentAuthor, blocks[13]!)).toBe('artifact_row')
-    expect(getBlockPresentation(agentAuthor, blocks[14]!)).toBe('compact_status')
+    expect(getBlockPresentation(agentAuthor, blocks[12]!)).toBe('tool_disclosure')
+    expect(getBlockPresentation(agentAuthor, blocks[13]!)).toBe('compact_status')
+    expect(getBlockPresentation(agentAuthor, blocks[14]!)).toBe('artifact_row')
+    expect(getBlockPresentation(agentAuthor, blocks[15]!)).toBe('compact_status')
   })
 
   it('计划/审批/运行时权限/摘要/交接/系统时间线打断连续署名；气泡与回复能力统一声明', () => {
     const blocks = allBlocks()
-    for (const index of [2, 3, 4, 8, 10, 12, 14]) {
+    for (const index of [2, 3, 4, 5, 9, 11, 13, 15]) {
       expect(messageBreaksSenderGroup({ blocks: [blocks[index]!] })).toBe(true)
     }
     expect(messageBreaksSenderGroup({ blocks: [blocks[0]!] })).toBe(false)
     expect(canReplyToMessage({ blocks: [blocks[0]!] })).toBe(true)
-    expect(canReplyToMessage({ blocks: [blocks[4]!] })).toBe(false)
+    expect(canReplyToMessage({ blocks: [blocks[4]!] })).toBe(true)
+    expect(canReplyToMessage({ blocks: [blocks[5]!] })).toBe(false)
     expect(canDiscussMessageInDirect({ blocks: [blocks[1]!] })).toBe(false)
     expect(shouldShowAuthorHeader(agentAuthor, blocks[0]!, true)).toBe(false)
     expect(shouldShowAuthorHeader(agentAuthor, blocks[0]!, false)).toBe(true)

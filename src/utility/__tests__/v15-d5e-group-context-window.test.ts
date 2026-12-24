@@ -107,16 +107,12 @@ describe('D5-E 群聊上下文组装（保尾优先 + 未读@知会 + 管家最�
 
     expect(prompts).toHaveLength(1)
     const prompt = prompts[0]!
-    expect(prompt).toContain('<team-context')
-    expect(prompt).toContain('mode="background-only"')
-    expect(prompt).toContain('[omitted]')
+    expect(prompt).not.toContain('<team-context')
+    expect(prompt).toContain('按上面最近几条讨论帮我整理结论')
     for (let i = 10; i <= 15; i += 1) {
-      expect(prompt).toContain(`中间讨论条目-${i}`)
+      expect(prompt).not.toContain(`中间讨论条目-${i}`)
     }
-    expect(prompt.indexOf('中间讨论条目-10')).toBeLessThan(prompt.indexOf('中间讨论条目-15'))
-    expect(prompt).toContain('同步一个关键约束：优先看东南亚 TikTok 客单价')
-    expect(prompt).toContain('→ @研究Agent')
-    expect(prompt).toContain('[@提及你]')
+    expect(prompt).not.toContain('同步一个关键约束：优先看东南亚 TikTok 客单价')
     expect(prompt).not.toContain('早期开场闲聊-0')
     const askSeq = Number(
       (store.db
@@ -158,7 +154,8 @@ describe('D5-E 群聊上下文组装（保尾优先 + 未读@知会 + 管家最�
       }
     })
     await engine.pump(project.id)
-    expect(prompts[0]).toContain('第一轮前置背景消息')
+    expect(prompts[0]).toContain('第一轮请回复')
+    expect(prompts[0]).not.toContain('第一轮前置背景消息')
 
     sendTeamMessage(store, {
       send: {
@@ -181,7 +178,8 @@ describe('D5-E 群聊上下文组装（保尾优先 + 未读@知会 + 管家最�
     await engine.pump(project.id)
 
     expect(prompts).toHaveLength(2)
-    expect(prompts[1]).toContain('第二轮新增补充信息')
+    expect(prompts[1]).toContain('第二轮请继续分析')
+    expect(prompts[1]).not.toContain('第二轮新增补充信息')
     expect(prompts[1]).not.toContain('第一轮前置背景消息')
   })
 

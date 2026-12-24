@@ -1,4 +1,5 @@
 import type { RuntimeProviderId } from '../../shared/contracts'
+import { displayManagerName } from '../../shared/bot-profile'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import {
   validateMemberProfileDraft,
@@ -15,7 +16,12 @@ import {
   type SaveMemberRuntimePreferenceInput
 } from '../../shared/member-contracts'
 import type { TeamMemberPresence, TeamMemberView } from '../../shared/team-contracts'
-import { clearProjectRuntimeBinding, setRuntimeBinding } from '../db/agent-runs'
+import {
+  ensureOrchestratorConfigState,
+  getOrchestratorConfig,
+  ORCHESTRATOR_CONFIG_POINTER,
+  updateOrchestratorConfig
+} from '../db/orchestrator-config'
 import type { AdeStore } from '../db/store'
 import { nowIso, withTransaction, type SqlRow } from '../db/store-shared'
 import { ensureDefaultTeam, listTeamMembers } from '../db/team-collaboration'
@@ -32,7 +38,6 @@ import {
   readMemberProfileTableRow,
   readMemberRuntimePrefRow,
   runtimePrefFromRow,
-  syncBotProfileProjection,
   upsertMemberLifecycleFields,
   upsertMemberProfileFields,
   upsertMemberRuntimePrefFields
@@ -96,7 +101,7 @@ export function computeMemberCapabilities(
       canEditProfile: active,
       canEditInstructions: active,
       canChangeRuntime: active,
-      canStartDirectChat: active,
+      canStartDirectChat: false,
       canAssignTasks: active,
       canDeactivate: false,
       canManageAgents: active,
@@ -236,17 +241,18 @@ export function createMemberProfileRepository(
     const profileRow = readMemberProfileTableRow(store, member.projectId, member.id)
     const rawTagline = profileRow ? String(profileRow.tagline ?? '') : ''
     const tagline = member.kind === 'manager' ? rawTagline : (rawTagline || member.role || '')
+    const displayName = member.kind === 'manager' ? displayManagerName(member.displayName) : member.displayName
     return {
       memberId: member.id,
       projectId: member.projectId,
       kind: member.kind as ProjectMemberKind,
-      displayName: member.displayName,
+      displayName,
       role: member.role,
       status: member.status,
       presence: projectPresence(member),
       shortId,
       tagline,
-      mentionLabel: teamMemberMentionLabel(member, shortId, tagline || member.role),
+      mentionLabel: teamMemberMentionLabel({ ...member, displayName }, shortId, tagline || member.role),
       capabilities: computeMemberCapabilities(member)
     } satisfies MemberSummary
   }
@@ -312,9 +318,17 @@ export function createMemberProfileRepository(
     }
     const profileRow = readMemberProfileTableRow(store, projectId, memberId)
     const summary = buildSummary(member)
-    const runtimePreference: MemberRuntimePreference | null = runtimePrefFromRow(
-      readMemberRuntimePrefRow(store, projectId, memberId)
-    )
+    const managerConfig = member.kind === 'manager' ? getOrchestratorConfig(store, projectId) : null
+    const runtimePreference: MemberRuntimePreference | null = managerConfig
+      ? managerConfig.runtimeId
+        ? {
+            runtimeId: managerConfig.runtimeId,
+            modelOverride: managerConfig.modelOverride,
+            effort: managerConfig.effort,
+            endpointId: managerConfig.endpointId
+          }
+        : null
+      : runtimePrefFromRow(readMemberRuntimePrefRow(store, projectId, memberId))
     const resolution = resolveMemberRuntimeForMember(store, { projectId, memberId })
     return {
       ...summary,
@@ -322,7 +336,8 @@ export function createMemberProfileRepository(
       runtimePreference,
       effectiveRuntimeSource: resolution.effectiveRuntimeSource,
       work: buildWork(member),
-      profileRevision: currentRevision(projectId, memberId)
+      // Manager 的保存版本就是配置版本，过期页面不能覆盖更新后的配置。
+      profileRevision: managerConfig ? managerConfig.configVersion : currentRevision(projectId, memberId)
     } satisfies MemberProfileDetail
   }
 
@@ -354,6 +369,32 @@ export function createMemberProfileRepository(
   function saveProfile(input: SaveMemberProfileInput): MemberProfileDetail {
     return withTransaction(store, () => {
       const member = assertEditableMember(input.projectId, input.memberId, 'canEditProfile')
+      if (member.kind === 'manager') {
+        const validation = validateMemberProfileDraft(input)
+        if (!validation.ok) {
+          failMember('MEMBER_PROFILE_INVALID', validation.fieldErrors[0]!.message, {
+            fieldErrors: validation.fieldErrors
+          })
+        }
+        const version = ensureOrchestratorConfigState(store, input.projectId)
+        if (input.expectedRevision !== version) {
+          failMember('MEMBER_REVISION_CONFLICT', 'Manager 配置已在其他位置修改，请刷新后重试（版本冲突）', {
+            expectedRevision: input.expectedRevision,
+            actualRevision: version
+          })
+        }
+        const result = updateOrchestratorConfig(store, {
+          projectId: input.projectId,
+          expectedConfigVersion: input.expectedRevision,
+          name: validation.value.displayName,
+          tagline: validation.value.tagline,
+          instructions: validation.value.instructions
+        })
+        if (!result.ok) {
+          failMember('MEMBER_REVISION_CONFLICT', result.reason ?? ORCHESTRATOR_CONFIG_POINTER)
+        }
+        return getDetail(input.projectId, input.memberId)!
+      }
       const validation = validateMemberProfileDraft(input)
       if (!validation.ok) {
         failMember('MEMBER_PROFILE_INVALID', validation.fieldErrors[0]!.message, {
@@ -361,7 +402,6 @@ export function createMemberProfileRepository(
         })
       }
       const value = validation.value
-      if (member.kind === 'manager') ensureManagerAuthorityProfile(store, input.projectId)
       ensureRowsForMember(member)
       const rev = assertExpectedRevision(input.projectId, input.memberId, input.expectedRevision)
       const now = nowIso()
@@ -393,15 +433,6 @@ export function createMemberProfileRepository(
       store.db
         .prepare('UPDATE team_member_runtime_prefs SET revision = ?, updated_at = ? WHERE project_id = ? AND member_id = ?')
         .run(rev + 1, now, input.projectId, member.id)
-
-      if (member.kind === 'manager') {
-        syncBotProfileProjection(store, input.projectId, {
-          name: value.displayName,
-          tagline: value.tagline,
-          instructions: value.instructions,
-          updatedAt: now
-        })
-      }
 
       store.recordAudit({
         projectId: input.projectId,
@@ -440,30 +471,37 @@ export function createMemberProfileRepository(
   function saveRuntimePreference(input: SaveMemberRuntimePreferenceInput): MemberProfileDetail {
     return withTransaction(store, () => {
       const member = assertEditableMember(input.projectId, input.memberId, 'canChangeRuntime')
+      if (member.kind === 'manager') {
+        const version = ensureOrchestratorConfigState(store, input.projectId)
+        if (input.expectedRevision === undefined || input.expectedRevision !== version) {
+          failMember('MEMBER_REVISION_CONFLICT', 'Manager 配置已在其他位置修改，请刷新后重试（版本冲突）', {
+            expectedRevision: input.expectedRevision,
+            actualRevision: version
+          })
+        }
+        const result = updateOrchestratorConfig(store, {
+          projectId: input.projectId,
+          expectedConfigVersion: input.expectedRevision,
+          runtimeId: input.runtimeId,
+          modelOverride: input.modelOverride,
+          effort: input.effort,
+          ...(input.endpointId !== undefined ? { endpointId: input.endpointId } : {}),
+          clearProjectRuntime: input.runtimeId === null
+        })
+        if (!result.ok) {
+          failMember('MEMBER_REVISION_CONFLICT', result.reason ?? ORCHESTRATOR_CONFIG_POINTER)
+        }
+        return getDetail(input.projectId, input.memberId)!
+      }
       if (input.runtimeId !== null && (typeof input.runtimeId !== 'string' || !(RUNTIME_PROVIDER_IDS as readonly string[]).includes(input.runtimeId))) {
         failMember('MEMBER_RUNTIME_INVALID', `未知的 Runtime：${String(input.runtimeId)}`)
       }
       const modelOverride = cleanRuntimeText(input.modelOverride, 'modelOverride', 200)
       const effort = cleanRuntimeText(input.effort, 'effort', 80)
       const endpointId = cleanRuntimeText(input.endpointId ?? null, 'endpointId', 128)
-      if (member.kind === 'manager') ensureManagerAuthorityProfile(store, input.projectId)
       ensureRowsForMember(member)
       const rev = assertExpectedRevision(input.projectId, input.memberId, input.expectedRevision)
       const now = nowIso()
-
-      if (member.kind === 'manager') {
-        if (input.runtimeId === null) {
-          clearProjectRuntimeBinding(store, input.projectId, 'coordinator')
-        } else {
-          setRuntimeBinding(store, {
-            projectId: input.projectId,
-            agentRole: 'coordinator',
-            runtimeId: input.runtimeId,
-            modelOverride,
-            effort
-          })
-        }
-      }
 
       upsertMemberRuntimePrefFields(store, {
         projectId: input.projectId,

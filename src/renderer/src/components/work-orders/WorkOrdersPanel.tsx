@@ -329,7 +329,7 @@ export function WorkOrdersPanel() {
               <ClipboardList className="mx-auto h-6 w-6 text-fg-muted" />
               <p className="text-xs text-fg-muted">这个项目还没有工单。</p>
               <p className="text-[11px] leading-relaxed text-fg-subtle">
-                工单必须来自已确认的需求与承诺；总览不会在这里自动创建。可在对话中提出需求并确认后，再回这里查看。
+                在项目聊天里说明要达成的结果，由管家起草工单，确认后才会执行。
               </p>
               <button
                 type="button"

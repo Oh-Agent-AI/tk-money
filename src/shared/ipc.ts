@@ -191,6 +191,9 @@ export const IPC_CHANNELS = {
   PROJECT_COSTS_RESERVATIONS_LIST: 'ade:projects:costs:reservations:list',
   PROJECT_COSTS_RESERVATION_RELEASE: 'ade:projects:costs:reservations:release',
   PROJECT_COSTS_RESERVATION_SETTLE: 'ade:projects:costs:reservations:settle',
+  PROJECT_ORCHESTRATOR_CONFIG_GET: 'ade:project:orchestratorConfigGet',
+  PROJECT_ORCHESTRATOR_CONFIG_UPDATE: 'ade:project:orchestratorConfigUpdate',
+  PROJECT_ORCHESTRATOR_CONFIG_RESET: 'ade:project:orchestratorConfigReset',
   PROJECT_MANAGER_ENABLED_GET: 'ade:projects:manager:enabled:get',
   PROJECT_MANAGER_ENABLED_SET: 'ade:projects:manager:enabled:set',
   PROJECT_MANAGER_EVENTS_BLOCKED: 'ade:projects:manager:events:blocked',
@@ -352,6 +355,11 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_RESUME: 'ade:agentSession:resume',
   AGENT_SESSION_REMOVE: 'ade:agentSession:remove',
   AGENT_SESSION_RENAME: 'ade:agentSession:rename',
+  SESSION_ASSOCIATION_LIST: 'ade:sessionAssociation:list',
+  SESSION_ASSOCIATION_CREATE: 'ade:sessionAssociation:create',
+  SESSION_ASSOCIATION_REVOKE: 'ade:sessionAssociation:revoke',
+  SESSION_ASSOCIATION_READ: 'ade:sessionAssociation:read',
+  SESSION_ASSOCIATION_EXPORT: 'ade:sessionAssociation:export',
   MEMORY_LIST: 'ade:memory:list',
   MEMORY_ADD: 'ade:memory:add',
   MEMORY_UPDATE: 'ade:memory:update',
@@ -460,6 +468,9 @@ export interface AdeRendererApi {
     settleReservation(reservationId: string, amountUsd: number, reason: string): Promise<ProductionReservation>
     getManagerEnabled(projectId: string): Promise<boolean>
     setManagerEnabled(projectId: string, enabled: boolean): Promise<boolean>
+    getOrchestratorConfig(projectId: string): Promise<unknown>
+    updateOrchestratorConfig(input: Record<string, unknown>): Promise<unknown>
+    resetOrchestratorConfig(input: { projectId: string; expectedConfigVersion: number }): Promise<unknown>
     listBlockedManagerEvents(projectId: string): Promise<BlockedManagerEvent[]>
     retryManagerEvent(projectId: string, eventId: string): Promise<boolean>
     /** 项目的自动化费用授权（INT-16）；还没有记录时返回「待确认」，不推断付费同意 */
@@ -802,6 +813,11 @@ export interface AdeRendererApi {
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
     /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */
     onStatus(listener: (record: AgentSessionStatusRecord) => void): () => void
+    listAssociations(projectId: string): Promise<import('./session-associations').SessionAssociationView[]>
+    createAssociation(input: import('./session-associations').CreateSessionAssociationInput): Promise<import('./session-associations').SessionAssociationView>
+    revokeAssociation(projectId: string, associationId: string): Promise<import('./session-associations').SessionAssociationView>
+    readAssociation(projectId: string, associationId: string): Promise<import('./session-associations').SessionAssociationReadView | null>
+    exportAssociations(projectId: string): Promise<string>
   }
   okr: {
     overview(projectId: string): Promise<OkrOverview>

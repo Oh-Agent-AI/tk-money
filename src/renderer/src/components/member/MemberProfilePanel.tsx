@@ -16,11 +16,14 @@ import type {
 } from '@shared/member-contracts'
 import {
   formatDirectoryError,
+  MEMBER_DIRECTORY_POLL_MS,
   memberDetailKey,
   pickNewerDetail,
-  useMemberDirectoryStore
+  useMemberDirectoryStore,
+  useProjectMemberDirectory
 } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
+import { useAdeStore } from '@renderer/store/useAdeStore'
 import {
   directConversationId,
   useConversationQuoteStore
@@ -29,6 +32,7 @@ import { MemberAvatar } from './MemberAvatar'
 import { MemberCapabilitySections } from './MemberCapabilitySections'
 import { MemberProfileFields } from './MemberProfileFields'
 import { MemberRuntimeSection } from './MemberRuntimeSection'
+import { SessionAssociationsSection } from './SessionAssociationsSection'
 import { MemberWorkSection } from './MemberWorkSection'
 import {
   MEMBER_PRESENCE_VIEW,
@@ -38,6 +42,7 @@ import {
   isRuntimeDraftDirty,
   memberKindLabel,
   memberProfileChatAction,
+  memberProfileContentEqual,
   memberTemplatesForKind,
   runtimeDraftFromDetail,
   saveMemberChanges,
@@ -164,7 +169,7 @@ export function MemberProfileHeader({
             className="inline-flex items-center gap-1 rounded-lg bg-primary text-primary-fg px-2.5 py-1 text-[11px] font-medium hover:opacity-90 cursor-pointer shrink-0"
           >
             <MessageSquare className="w-3 h-3" />
-            发消息
+            {detail.kind === 'manager' ? '打开项目聊天' : '发消息'}
           </button>
         )}
       </div>
@@ -245,6 +250,25 @@ function MemberProfileEditor({
     detail.kind !== 'user' &&
     isRuntimeDraftDirty(runtimeDraft, runtimeDraftFromDetail(detail))
   const dirty = profileDirty || runtimeDirty
+
+  useEffect(() => {
+    const revisionAdvanced = initialDetail.profileRevision > detail.profileRevision
+    const contentChanged = !memberProfileContentEqual(initialDetail, detail)
+    if (!revisionAdvanced && !contentChanged) return
+    if (dirty) {
+      setConflict(true)
+      setError(
+        detail.kind === 'manager'
+          ? 'Manager 配置已在其他位置修改，请刷新最新资料'
+          : '成员资料已在其他位置修改，请刷新最新资料'
+      )
+      return
+    }
+    setDetail(initialDetail)
+    setDraft(draftFromDetail(initialDetail))
+    setRuntimeDraft(runtimeDraftFromDetail(initialDetail))
+    setConflict(false)
+  }, [detail.kind, dirty, detail.profileRevision, initialDetail])
   const validation = validateMemberProfileForm(draft)
   const busy = saving || reloading
 
@@ -315,7 +339,7 @@ function MemberProfileEditor({
       useConversationQuoteStore
         .getState()
         .clear(directConversationId(detail.projectId, detail.memberId))
-      shell.setMainView('chat')
+      shell.setMainView('project-team')
     } else {
       shell.openMemberChat(action.target)
     }
@@ -410,6 +434,8 @@ function MemberProfileEditor({
         </section>
       )}
 
+      {detail.kind === 'agent' && <SessionAssociationsSection projectId={detail.projectId} />}
+
       <section
         id="member-section-runtime"
         data-testid="member-section-runtime"
@@ -468,7 +494,7 @@ function MemberProfileEditor({
         </div>
       </details>
 
-      {detail.kind !== 'user' && (dirty || saving || Boolean(error) || conflict || Boolean(notice)) && (
+      {detail.kind !== 'user' && (
         <MemberSaveBar
           dirty={dirty}
           saving={saving}
@@ -498,6 +524,12 @@ export function MemberProfilePanel({
 }) {
   const cacheKey = memberDetailKey(projectId, memberId)
   const cachedDetail = useMemberDirectoryStore((s) => s.detailsByKey[cacheKey] ?? null)
+  const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
+  const { members: directoryMembers } = useProjectMemberDirectory(projectId)
+  const memberSummary = directoryMembers.find((member) => member.memberId === memberId)
+  const summaryStamp = memberSummary
+    ? `${memberSummary.displayName}\0${memberSummary.tagline}\0${memberSummary.status}`
+    : ''
   const [fetched, setFetched] = useState<{
     key: string
     detail: MemberProfileDetail | null
@@ -506,29 +538,34 @@ export function MemberProfilePanel({
 
   useEffect(() => {
     let active = true
-    useMemberDirectoryStore
-      .getState()
-      .loadDetail(projectId, memberId, { force: true })
-      .then((detail) => {
-        if (!active) return
-        setFetched({
-          key: memberDetailKey(projectId, memberId),
-          detail,
-          error: detail ? null : '该成员不存在或已被移除'
+    const reload = (): void => {
+      void useMemberDirectoryStore
+        .getState()
+        .loadDetail(projectId, memberId, { force: true })
+        .then((detail) => {
+          if (!active) return
+          setFetched({
+            key: memberDetailKey(projectId, memberId),
+            detail,
+            error: detail ? null : '该成员不存在或已被移除'
+          })
         })
-      })
-      .catch((err: unknown) => {
-        if (!active) return
-        setFetched({
-          key: memberDetailKey(projectId, memberId),
-          detail: null,
-          error: formatDirectoryError(err)
+        .catch((err: unknown) => {
+          if (!active) return
+          setFetched({
+            key: memberDetailKey(projectId, memberId),
+            detail: null,
+            error: formatDirectoryError(err)
+          })
         })
-      })
+    }
+    reload()
+    const timer = setInterval(reload, MEMBER_DIRECTORY_POLL_MS)
     return () => {
       active = false
+      clearInterval(timer)
     }
-  }, [projectId, memberId])
+  }, [projectId, memberId, runtimeBindings, summaryStamp])
 
   const freshDetail = fetched?.key === cacheKey ? fetched.detail : null
   const detail = pickNewerDetail(cachedDetail, freshDetail)

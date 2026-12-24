@@ -44,6 +44,24 @@ export interface ZcodeModelSelection {
   reasoningLevel?: string
 }
 
+/** 把成员/绑定上的 modelOverride（modelId 或 providerId/modelId）与 effort 转成 ZCode 选择。 */
+export function resolveZcodeModelSelection(
+  base: ZcodeModelSelection,
+  modelOverride?: string | null,
+  effort?: string | null
+): ZcodeModelSelection {
+  const model = modelOverride?.trim() || ''
+  const slash = model.lastIndexOf('/')
+  const providerId = slash > 0 ? model.slice(0, slash) : base.providerId
+  const modelId = model ? (slash > 0 ? model.slice(slash + 1) : model) : base.modelId
+  const reasoningLevel = effort?.trim() || base.reasoningLevel
+  return {
+    providerId,
+    modelId,
+    ...(reasoningLevel ? { reasoningLevel } : {})
+  }
+}
+
 export interface ZcodeProviderSpawnEnv {
   /** 传给子进程的额外环境变量（调用方与 process.env 合并后 spawn）。 */
   env: Record<string, string>

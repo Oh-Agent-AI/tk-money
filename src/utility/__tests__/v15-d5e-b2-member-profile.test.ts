@@ -95,7 +95,8 @@ describe('Batch2 · 统一成员投影与公共目录', () => {
       canDeactivate: true
     })
     expect(agentSummary.tagline).toBe('行业与竞品调研')
-    expect(managerSummary.displayName).toBe(store.getBotProfile(projectId).name)
+    expect(managerSummary.displayName).toBe('项目管家')
+    expect(store.getBotProfile(projectId).name).toBe('项目 Bot')
     expect(managerSummary.tagline).toBe(store.getBotProfile(projectId).tagline)
     expect(managerSummary.mentionLabel).toContain(managerSummary.displayName)
     expect(managerSummary.mentionLabel).toContain(managerSummary.tagline)
@@ -362,11 +363,13 @@ describe('Batch2 · saveRuntimePreference 与 Manager coordinator 同源', () =>
     const repo = createMemberProfileRepository(store)
     const managerId = ensureDefaultTeam(store, projectId).manager.id
 
+    const beforeRuntime = repo.getDetail(projectId, managerId)!
     const saved = repo.saveRuntimePreference({
-      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high', endpointId: null
+      projectId, memberId: managerId, runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high', endpointId: null,
+      expectedRevision: beforeRuntime.profileRevision
     })
     expect(saved.runtimePreference).toMatchObject({ runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high' })
-    expect(saved.effectiveRuntimeSource).toBe('member')
+    expect(saved.effectiveRuntimeSource).toBe('project_role')
     expect(store.getRuntimeBinding('coordinator', projectId)).toMatchObject({
       runtimeId: 'cli_codex', modelOverride: 'gpt-test-1', effort: 'high', scope: 'project'
     })
@@ -381,8 +384,8 @@ describe('Batch2 · saveRuntimePreference 与 Manager coordinator 同源', () =>
       projectId, memberId: managerId, runtimeId: null, modelOverride: null, effort: null, endpointId: null,
       expectedRevision: synced.profileRevision
     })
-    expect(cleared.runtimePreference).toBeNull()
     expect(store.getRuntimeBinding('coordinator', projectId).scope).not.toBe('project')
+    expect(cleared.runtimePreference?.runtimeId ?? null).toBeNull()
   })
 
   it('Agent 运行偏好保存 runtimeId/modelOverride/effort/endpointId，非法 runtimeId 拒绝', () => {

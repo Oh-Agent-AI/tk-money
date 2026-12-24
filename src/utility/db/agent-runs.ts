@@ -20,6 +20,11 @@ import {
   rowToRuntimeBinding
 } from './rows'
 import type { AdeStore } from './store'
+import {
+  applyCoordinatorProjectBindingClear,
+  applyCoordinatorProjectBindingWrite,
+  endpointRejectionReason
+} from './orchestrator-config'
 
 // ==================== Agent Runs ====================
 
@@ -358,7 +363,32 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
     return trimmed.length > 0 ? trimmed : null
   }
 
+  const resolveEndpoint = (before: RuntimeBinding): string | null => {
+    if (input.endpointId === undefined) {
+      return before.runtimeId === input.runtimeId ? (before.endpointId ?? null) : null
+    }
+    const trimmed = typeof input.endpointId === 'string' ? input.endpointId.trim() : ''
+    return trimmed.length > 0 ? trimmed : null
+  }
+
   if (input.projectId) {
+    if (input.agentRole === 'coordinator') {
+      const endpointError = endpointRejectionReason(
+        input.runtimeId,
+        input.endpointId === undefined
+          ? null
+          : (typeof input.endpointId === 'string' && input.endpointId.trim() ? input.endpointId.trim() : null)
+      )
+      // 更换 Runtime 且未传新 endpoint 时由 writer 清空；这里只拦显式非空 endpoint。
+      if (input.endpointId !== undefined && endpointError) throw new Error(endpointError)
+      return applyCoordinatorProjectBindingWrite(store, {
+        projectId: input.projectId,
+        runtimeId: input.runtimeId,
+        modelOverride,
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.endpointId !== undefined ? { endpointId: input.endpointId } : {})
+      })
+    }
     // 项目自设：必须指向已存在的项目，写入或更新覆盖行
     return withTransaction(store, () => {
       const project = store.getProject(input.projectId!)
@@ -367,21 +397,22 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
       }
       const before = store.getRuntimeBinding(input.agentRole, project.id)
       const effort = resolveEffort(before)
+      const endpointId = resolveEndpoint(before)
+      const endpointError = endpointRejectionReason(input.runtimeId, endpointId)
+      if (endpointError) throw new Error(endpointError)
       store.db
         .prepare(
           `INSERT INTO project_runtime_bindings (
-            project_id, agent_role, runtime_id, model_override, effort, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)
+            project_id, agent_role, runtime_id, model_override, effort, endpoint_id, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(project_id, agent_role) DO UPDATE SET
             runtime_id = excluded.runtime_id,
             model_override = excluded.model_override,
             effort = excluded.effort,
+            endpoint_id = excluded.endpoint_id,
             updated_at = excluded.updated_at`
         )
-        .run(project.id, input.agentRole, input.runtimeId, modelOverride, effort, now)
-      if (input.agentRole === 'coordinator') {
-        syncCoordinatorMemberRuntimePref(store, project.id, input.runtimeId, modelOverride, effort)
-      }
+        .run(project.id, input.agentRole, input.runtimeId, modelOverride, effort, endpointId, now)
 
       const updated = store.getRuntimeBinding(input.agentRole, project.id)
       store.recordActivity({
@@ -412,17 +443,21 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
 
   const before = store.getRuntimeBinding(input.agentRole)
   const effort = resolveEffort(before)
+  const endpointId = resolveEndpoint(before)
+  const endpointError = endpointRejectionReason(input.runtimeId, endpointId)
+  if (endpointError) throw new Error(endpointError)
 
   return withTransaction(store, () => {
     store.db
       .prepare(
         `INSERT INTO runtime_bindings (
-          agent_role, runtime_id, model_override, effort, media_runtime_id, enable_ai_media_gen, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          agent_role, runtime_id, model_override, effort, endpoint_id, media_runtime_id, enable_ai_media_gen, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(agent_role) DO UPDATE SET
           runtime_id = excluded.runtime_id,
           model_override = excluded.model_override,
           effort = excluded.effort,
+          endpoint_id = excluded.endpoint_id,
           media_runtime_id = excluded.media_runtime_id,
           enable_ai_media_gen = excluded.enable_ai_media_gen,
           updated_at = excluded.updated_at`
@@ -432,6 +467,7 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
         input.runtimeId,
         modelOverride,
         effort,
+        endpointId,
         mediaRuntimeId,
         enableAiMediaGen ? 1 : 0,
         now
@@ -467,43 +503,14 @@ export function setRuntimeBinding(store: AdeStore, input: SetRuntimeBindingInput
 }
 
 /** 删除某项目的执行引擎覆盖，回到沿用全局默认；返回删除后实际生效的绑定 */
-function syncCoordinatorMemberRuntimePref(
-  store: AdeStore,
-  projectId: string,
-  runtimeId: string | null,
-  modelOverride: string | null,
-  effort: string | null
-): void {
-  const hasTable = Boolean(
-    store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_member_runtime_prefs'").get()
-  )
-  if (!hasTable) return
-  const manager = store.db
-    .prepare("SELECT id FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC, rowid ASC LIMIT 1")
-    .get(projectId) as { id?: string } | undefined
-  if (!manager?.id) return
-  store.db
-    .prepare(
-      `INSERT INTO team_member_runtime_prefs (
-         member_id, project_id, runtime_id, model_override, effort, endpoint_id, revision, updated_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, 1, ?)
-       ON CONFLICT(member_id) DO UPDATE SET
-         project_id = excluded.project_id,
-         runtime_id = excluded.runtime_id,
-         model_override = excluded.model_override,
-         effort = excluded.effort,
-         endpoint_id = NULL,
-         revision = team_member_runtime_prefs.revision + 1,
-         updated_at = excluded.updated_at`
-    )
-    .run(manager.id, projectId, runtimeId, modelOverride, effort, nowIso())
-}
-
 export function clearProjectRuntimeBinding(
   store: AdeStore,
   projectId: string,
   agentRole: AgentRole
 ): RuntimeBinding {
+  if (agentRole === 'coordinator') {
+    return applyCoordinatorProjectBindingClear(store, projectId)
+  }
   return withTransaction(store, () => {
     const project = store.getProject(projectId)
     if (!project) {
@@ -513,9 +520,6 @@ export function clearProjectRuntimeBinding(
     store.db
       .prepare('DELETE FROM project_runtime_bindings WHERE project_id = ? AND agent_role = ?')
       .run(projectId, agentRole)
-    if (agentRole === 'coordinator') {
-      syncCoordinatorMemberRuntimePref(store, projectId, null, null, null)
-    }
     const after = store.getRuntimeBinding(agentRole, projectId)
 
     if (before.scope === 'project') {

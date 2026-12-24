@@ -38,6 +38,7 @@ import {
   type ManagerEventRecord
 } from '../db/manager-events'
 import { listManagerActionsByTurns, type ManagerActionAppliedRecord } from '../db/manager-state'
+import { markMemberWorkTurnsConfirmed } from '../db/member-work-turns'
 import { getManagerSettings } from '../db/manager-policy'
 import {
   EMPTY_RUN_CHECKPOINT_USAGE,
@@ -119,7 +120,7 @@ export type ManagerTurnFailure = Exclude<ManagerTurnOutcome, { kind: 'completed'
 const MANUAL_FAILURE_PATTERNS: readonly RegExp[] = [
   /quota|额度|计费|billing|余额不足/i,
   /绑定|binding|未开启|已关闭|disabled|未授权|权限|permission/i,
-  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent/i
+  /未安装|is not installed or could not be resolved|不是外部推理|没有可用的主 Agent|尚未配置 Manager 引擎|不能用于推理回合/i
 ]
 
 /**
@@ -339,6 +340,9 @@ export function renderManagerEventBatch(
   }
   if (events.some((event) => event.attemptCount > 1)) {
     lines.push('【重试】这批事件此前处理失败过，原因见各事件的 lastError；请先判断上一次是否已经部分生效，再决定还需要做什么。')
+  }
+  if (events.some((event) => event.type === 'member_turn_finished')) {
+    lines.push('成员回合已结束。请向用户确认该次结果，或要求返工；必须人工验收、发布或花费时只汇报，不能代签。同一任务若同时出现 task_review_ready，只确认一次。')
   }
   lines.push('请结合当前经营上下文判断是否需要管理动作；没有把握时说明未处理问题或请求 CEO 确认。')
   return lines.join('\n')
@@ -728,6 +732,17 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
             kind: 'manual',
             reason: '长程检查点等待人工（' + longRunBlocked.code + '）：' + longRunBlocked.reason
           }
+        } else if (!managerEventClaimsStillHeld(
+          store,
+          projectId,
+          claims,
+          new Date(drainOptions.nowMs ?? clock()).toISOString()
+        )) {
+          auditStaleManagerTurnLease(store, projectId, turnId)
+          failure = {
+            kind: 'manual',
+            reason: '租约已失效，本回合不调用模型'
+          }
         } else {
           try {
             turn = await options.runTurn({
@@ -779,6 +794,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
             }
           }
           const commit = completeManagerEvents(store, projectId, claims, completedAt)
+          markMemberWorkTurnsConfirmed(store, projectId, commit.applied)
           if (commit.stale.length > 0) auditStaleReceipts(store, projectId, turnId, commit.stale)
           return {
             status: 'processed',
@@ -954,6 +970,64 @@ export async function holdManagerEventLeases<T>(
   } finally {
     clearInterval(renewTimer)
   }
+}
+
+/** 领取后、调用模型前：租约版本仍属于这次领取且尚未过期。 */
+export function managerEventClaimsStillHeld(
+  store: AdeStore,
+  projectId: string,
+  claims: readonly Pick<ManagerEventClaim, 'eventId' | 'leaseVersion'>[],
+  nowIsoValue: string = new Date().toISOString()
+): boolean {
+  if (claims.length === 0) return false
+  for (const claim of claims) {
+    const row = store.db
+      .prepare(
+        `SELECT status, lease_version, lease_expires_at
+           FROM manager_events
+          WHERE project_id = ? AND event_id = ?`
+      )
+      .get(projectId, claim.eventId) as
+      | { status?: string; lease_version?: number; lease_expires_at?: string | null }
+      | undefined
+    if (!row || row.status !== 'processing') return false
+    if (Number(row.lease_version) !== claim.leaseVersion) return false
+    if (row.lease_expires_at && row.lease_expires_at <= nowIsoValue) return false
+  }
+  return true
+}
+
+export function managerTurnLeaseHeld(
+  store: AdeStore,
+  projectId: string,
+  turnId: string,
+  nowIsoValue: string = new Date().toISOString()
+): boolean {
+  const rows = store.db
+    .prepare(
+      `SELECT status, lease_expires_at
+         FROM manager_events
+        WHERE project_id = ? AND turn_id = ?`
+    )
+    .all(projectId, turnId) as Array<{ status?: string; lease_expires_at?: string | null }>
+  if (rows.length === 0) return true
+  return rows.every(
+    (row) =>
+      row.status === 'processing' &&
+      (!row.lease_expires_at || row.lease_expires_at > nowIsoValue)
+  )
+}
+
+export function auditStaleManagerTurnLease(store: AdeStore, projectId: string, turnId: string): void {
+  store.recordAudit({
+    projectId,
+    actor: 'manager',
+    action: 'manager.lease_stale_skip_model',
+    eventType: 'manager_event',
+    decision: 'blocked',
+    reason: '租约已失效，跳过模型调用',
+    metadataJson: JSON.stringify({ turnId })
+  })
 }
 
 /** 迟到的回执：租约版本已变，说明这条事件已被恢复并重新领取；只留审计，不生效。 */

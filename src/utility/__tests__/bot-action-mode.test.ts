@@ -281,12 +281,12 @@ describe('动作模式的八个场景（spec 管家动作化 §6.6，假会话�
     const prompt = fx.sends[0].text
     expect(prompt).not.toContain('只返回')
     expect(prompt).not.toMatch(/只返回\s*一?个?\s*JSON/)
-    // 工具清单的八个工具都在提示词里，名称取自定义表
+    // 工具清单的管家级工具与只读任务级工具都在提示词里，名称取自定义表
     const expectedTools = [
       ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
       ...ADE_BOT_VISIBLE_TASK_TOOLS
     ]
-    expect(expectedTools).toHaveLength(8)
+    expect(expectedTools).toHaveLength(ADE_BOT_TOOL_DEFINITIONS.length + ADE_BOT_VISIBLE_TASK_TOOLS.length)
     for (const tool of expectedTools) {
       expect(prompt).toContain(tool)
     }
@@ -629,7 +629,8 @@ async function openBotSession(fx: ServiceFixture): Promise<string> {
     projectId: fx.projectId,
     agentRole: 'coordinator',
     runtimeId: 'cli_dsh',
-    surface: 'bot'
+    surface: 'bot',
+    contextKey: 'orchestrator:private'
   })
   return session.id
 }

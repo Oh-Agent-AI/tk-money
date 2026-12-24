@@ -111,7 +111,7 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 53, name: 'bot_message_quoted_refs_v53' })
+      expect(rows.at(-1)).toEqual({ version: 58, name: 'member_execution_pause_action_v58' })
       expect(rows.filter((row) => row.version >= 28)).toEqual([
         { version: 28, name: 'cost_authorization_v28' },
         { version: 29, name: 'plan_preview_persistence_v29' },
@@ -138,7 +138,12 @@ describe('数据库迁移 v29：计划预览持久化与备份', () => {
         { version: 50, name: 'team_deliveries_v50' },
         { version: 51, name: 'chat_send_requests_v51' },
         { version: 52, name: 'team_member_authority_v52' },
-        { version: 53, name: 'bot_message_quoted_refs_v53' }
+        { version: 53, name: 'bot_message_quoted_refs_v53' },
+        { version: 54, name: 'project_chat_audience_v54' },
+        { version: 55, name: 'session_ownership_and_associations_v55' },
+        { version: 56, name: 'member_work_turns_v56' },
+        { version: 57, name: 'member_execution_pauses_v57' },
+        { version: 58, name: 'member_execution_pause_action_v58' }
       ])
       expect(tableColumns(upgraded, 'plan_previews')).toEqual(PLAN_PREVIEW_COLUMNS)
       expect(tableColumns(upgraded, 'plan_confirmations')).toEqual(PLAN_CONFIRMATION_COLUMNS)

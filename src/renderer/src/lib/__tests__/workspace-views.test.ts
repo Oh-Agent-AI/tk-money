@@ -18,13 +18,12 @@ describe('workspace view labels', () => {
     const everyView: MainWorkspaceView[] = [
       'global-board',
       'asset-library',
-      'chat',
       'project-board',
-      'project-team',
-      'agent-session'
+      'project-team'
     ]
     expect(new Set(all)).toEqual(new Set(everyView))
     expect(all).toHaveLength(everyView.length)
+    expect(PROJECT_VIEWS).toEqual(['project-team', 'project-board'])
   })
 
   it('gives every view an emoji prefix and a non-empty name', () => {
@@ -34,12 +33,13 @@ describe('workspace view labels', () => {
     }
   })
 
-  it('names the chat view after the bot, falling back to the default', () => {
-    expect(getViewLabel('chat', '闭环验收管家')).toBe('闭环验收管家')
-    expect(getViewLabel('chat', '  项目 Bot  ')).toBe('项目 Bot')
-    expect(getViewLabel('chat', '   ')).toBe(DEFAULT_BOT_NAME)
-    expect(getViewLabel('chat', null)).toBe(DEFAULT_BOT_NAME)
-    expect(getViewLabel('chat')).toBe(DEFAULT_BOT_NAME)
+  it('names the legacy chat view as project chat', () => {
+    expect(getViewLabel('chat', '闭环验收管家')).toBe(DEFAULT_GROUP_NAME)
+    expect(getViewLabel('chat', '  项目 Bot  ')).toBe(DEFAULT_GROUP_NAME)
+    expect(getViewLabel('chat', '   ')).toBe(DEFAULT_GROUP_NAME)
+    expect(getViewLabel('chat', null)).toBe(DEFAULT_GROUP_NAME)
+    expect(getViewLabel('chat')).toBe(DEFAULT_GROUP_NAME)
+    expect(DEFAULT_BOT_NAME).toBe('项目管家')
   })
 
   it('keeps the fixed names shared by the top bar menu and the sidebar', () => {
@@ -65,7 +65,7 @@ describe('workspace view labels', () => {
       '项目设置'
     ])
     expect(getViewLabel('project-team')).toBe(DEFAULT_GROUP_NAME)
-    expect(getViewLabel('project-team', null, '东南亚增长作战群')).toBe('东南亚增长作战群')
+    expect(getViewLabel('project-team', null, '东南亚增长作战群')).toBe(DEFAULT_GROUP_NAME)
     expect(resolveGroupNavLabel(null, '东南亚项目')).toBe(DEFAULT_GROUP_NAME)
     expect(resolveGroupNavLabel('东南亚项目 · 工作群', '东南亚项目')).toBe(DEFAULT_GROUP_NAME)
     expect(resolveGroupNavLabel('东南亚增长作战群', '东南亚项目')).toBe('东南亚增长作战群')

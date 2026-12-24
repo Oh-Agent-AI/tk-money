@@ -131,7 +131,8 @@ function realTurn(
   store: AdeStore,
   script: readonly ManagerTurn[],
   prompts: string[],
-  budget = DEFAULT_MANAGER_TURN_BUDGET
+  budget = DEFAULT_MANAGER_TURN_BUDGET,
+  now: () => number = () => T0
 ): (input: { projectId: string; text: string; turnId: string }) => Promise<ManagerEventTurnResult> {
   return ({ projectId, text, turnId }) => {
     // 每个回合从头走一遍脚本
@@ -142,7 +143,13 @@ function realTurn(
       index += 1
       return { data: turn, modelUsed: 'stub' }
     }) as unknown as typeof runStructuredCli
-    return createManagerTurnRunner({ store, dataDir: tempDir, cliRunnerOverride: cliRunner, budget }).run({
+    return createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: cliRunner,
+      budget,
+      now
+    }).run({
       projectId,
       text,
       binding: BINDING,
@@ -741,7 +748,8 @@ describe('INT-15 完成判定与部分完成', () => {
             DONE
           ],
           prompts,
-          { ...DEFAULT_MANAGER_TURN_BUDGET, maxToolActions: 1 }
+          { ...DEFAULT_MANAGER_TURN_BUDGET, maxToolActions: 1 },
+          () => clock
         )
       })
       enqueueManagerEvent(store, projectId, event({ eventId: 'partial', type: 'task_review_ready', ref: tasks[0]!.id }))

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -298,7 +298,7 @@ describe('bot conversation goes through the main agent only', () => {
       expect(created).toHaveLength(2)
       expect(created[1].kind).toBe('text')
       expect(created[1].text).toBe(
-        '「项目 Bot」尚未配置 AI 引擎，暂时无法理解消息。请点击右下角引擎选择器或前往成员资料完成配置。'
+        '尚未配置 Manager 引擎。请先在项目配置中选择可用的 Runtime，再开始回合。'
       )
       expect(created[1].actions).toEqual([])
       expect(created[1].plan).toBeNull()
@@ -321,7 +321,7 @@ describe('bot conversation goes through the main agent only', () => {
         const { bot } = makeRuntime(store, [], { bindAgent: false })
 
         const created = await bot.send(projectId, '你好')
-        expect(created[1].text).toContain('尚未配置 AI 引擎')
+        expect(created[1].text).toContain('不能用于推理回合')
         expect(bot.status(projectId).pendingPlanPreviewToken).toBeNull()
       } finally {
         store.close()
@@ -1060,7 +1060,7 @@ describe('workflow loop outcome mapping', () => {
       const cards = store.listBotMessages(projectId).filter((m) => m.kind === 'needs_you')
       expect(cards).toHaveLength(1)
       expect(cards[0].taskId).toBe(manual.id)
-      expect(cards[0].text).toContain('角色 coordinator 尚未接入自动执行器')
+      expect(cards[0].text).toContain('角色 协调 尚未接入自动执行器')
       expect(cards[0].text).not.toContain('发布审批')
       expect(cards[0].actions.map((x) => x.type)).toEqual(['open_task', 'cancel_task'])
 
@@ -1228,10 +1228,16 @@ describe('bot runtime send / act / status / pause', () => {
     await waitUntil(() => cliBot.status(projectId).state === 'idle')
     // 不降级成模板计划：回复里说明原因，对话里没有计划卡片
     expect(lastMessage(store, projectId).text).toBe(
-      '计划制定失败：出错：CLI 启动失败。可以再发一次目标，或在上方换一个 Agent。'
+      '计划制定失败：出错：CLI 启动失败。可以点击「重试规划」，或在聊天右上角「配置」中切换管家引擎。'
     )
     expect(store.listBotMessages(projectId).some((m) => m.kind === 'plan')).toBe(false)
     expect(cliBot.status(projectId).pendingPlanPreviewToken).toBeNull()
+    const failed = lastMessage(store, projectId)
+    expect(failed.actions.find((a) => a.type === 'regenerate_plan')).toMatchObject({
+      label: '重试规划',
+      prompt: '把解压玩具做成爆款'
+    })
+    expect(readdirSync(join(tempDir, 'bot-plan-diagnostics', projectId)).length).toBe(1)
   })
 
   it('confirms a plan, creates tasks and runs the workflow in the background', async () => {

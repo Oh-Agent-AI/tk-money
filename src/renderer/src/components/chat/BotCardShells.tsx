@@ -93,7 +93,7 @@ export function BusinessApprovalCard({
     <WithAttribution note={message.generatedBy}>
       <article
         data-testid="business-approval-card"
-        className="rounded-xl border border-amber-500/35 bg-warning-surface px-3.5 py-2.5 space-y-2"
+        className="space-y-2 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5"
       >
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="需要你决策" />
@@ -120,7 +120,7 @@ export function ProgressCardView({
   const statusMeta = task ? TASK_STATUS_META[task.status] : null
   return (
     <WithAttribution note={message.generatedBy}>
-      <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 space-y-1.5" data-testid="progress-card">
+      <div className="space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5" data-testid="progress-card">
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
@@ -167,7 +167,7 @@ export function DocumentBotCard({
 }) {
   return (
     <WithAttribution note={message.generatedBy}>
-      <div className="space-y-1.5 text-sm text-foreground leading-relaxed" data-testid={`bot-${variant}-block`}>
+      <div className="chat-body space-y-1.5 text-chat-foreground-strong" data-testid={`bot-${variant}-block`}>
         <div className="flex items-center gap-2">
           {variant === 'report' ? <ReportChip /> : <RetroChip />}
         </div>
@@ -182,7 +182,7 @@ export function HandoffCardShell({ handoff }: { handoff: TaskHandoffRecordView }
   return (
     <div
       data-testid="handoff-card"
-      className="rounded-xl border border-border bg-surface px-3.5 py-2.5 space-y-1.5 text-xs"
+      className="space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5 text-xs"
     >
       <div className="flex items-center gap-2 flex-wrap">
         <span className="font-medium text-foreground">工作交接</span>

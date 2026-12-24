@@ -118,6 +118,8 @@ export const ADE_MCP_ACTIONS = {
   botExecutionPause: 'mcp.ade.bot.execution.pause',
   botExecutionResume: 'mcp.ade.bot.execution.resume',
   botProjectRead: 'mcp.ade.bot.project.read',
+  botWorkOrderPropose: 'mcp.ade.bot.work_order.propose',
+  botMetricsRecord: 'mcp.ade.bot.metrics.record',
   // 管家浏览器交互（ZCode Browser Use 风格）：只对管家对话开放，来源必须由项目级授权批准。
   botBrowserUse: 'mcp.ade.bot.browser.use',
   // 05D D4：Workflow 管家工具（状态 / 取消 / 决定 / 重试）的动作 id。与上面的管家级工具
@@ -700,6 +702,8 @@ export function createInteractiveSessionGrant(input: {
       { action: ADE_MCP_ACTIONS.botExecutionPause, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.botExecutionResume, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.botProjectRead, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botWorkOrderPropose, decision: 'allow' },
+      { action: ADE_MCP_ACTIONS.botMetricsRecord, decision: 'allow' },
       { action: ADE_MCP_ACTIONS.botBrowserUse, decision: 'allow' },
       // 05D D4：Workflow 管家工具与上面的管家级工具同一口径（交互式会话授权；会话绑定的项目）。
       // 是否真的可调用由宿主 MCP 服务的可见范围（开关 + 管家执行器登记）先核对，不在这里放行越权。

@@ -10,7 +10,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 53
+export const SCHEMA_VERSION = 58
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3109,8 +3109,476 @@ const MIGRATIONS: MigrationSpec[] = [
           ON bot_message_quoted_refs(project_id, quoted_message_id);
       `)
     }
+  },
+  {
+    version: 54,
+    name: 'project_chat_audience_v54',
+    up: (db) => {
+      migrateProjectChatAudienceV54(db)
+    }
+  },
+  {
+    version: 55,
+    name: 'session_ownership_and_associations_v55',
+    up: (db) => {
+      migrateSessionOwnershipV55(db)
+    }
+  },
+  {
+    version: 56,
+    name: 'member_work_turns_v56',
+    up: (db) => {
+      migrateMemberWorkTurnsV56(db)
+    }
+  },
+  {
+    version: 57,
+    name: 'member_execution_pauses_v57',
+    up: (db) => {
+      migrateMemberExecutionPausesV57(db)
+    }
+  },
+  {
+    version: 58,
+    name: 'member_execution_pause_action_v58',
+    up: (db) => {
+      migrateMemberExecutionPauseActionV58(db)
+    }
   }
 ]
+
+function migrateSessionOwnershipV55(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'agent_sessions', 'owner_kind', "TEXT NOT NULL DEFAULT 'legacy'")
+  addColumnIfMissing(db, 'agent_sessions', 'owner_ref', "TEXT NOT NULL DEFAULT ''")
+  db.exec(`
+    UPDATE agent_sessions
+       SET owner_kind = 'member', owner_ref = member_id
+     WHERE member_id IS NOT NULL
+       AND owner_kind = 'legacy';
+    UPDATE agent_sessions
+       SET owner_kind = 'manager', owner_ref = project_id
+     WHERE member_id IS NULL
+       AND surface = 'bot'
+       AND context_key LIKE 'orchestrator:%'
+       AND owner_kind = 'legacy';
+    UPDATE agent_sessions
+       SET owner_kind = 'run', owner_ref = (
+         SELECT l.run_id FROM agent_session_run_links l WHERE l.session_id = agent_sessions.id
+       )
+     WHERE purpose = 'task_run'
+       AND EXISTS (SELECT 1 FROM agent_session_run_links l WHERE l.session_id = agent_sessions.id);
+    UPDATE agent_sessions
+       SET owner_ref = id
+     WHERE owner_ref = '';
+    -- schema 54 允许同一归属留下多条 active 交互会话。建唯一索引前关掉较旧的重复行，保留最近活跃的一条。
+    UPDATE agent_sessions
+       SET status = 'closed',
+           updated_at = COALESCE(updated_at, last_active_at, created_at)
+     WHERE id IN (
+       SELECT id FROM (
+         SELECT id,
+                ROW_NUMBER() OVER (
+                  PARTITION BY project_id, owner_kind, owner_ref, agent_role, surface, purpose,
+                               IFNULL(context_key, ''), runtime_id, IFNULL(model_override, ''),
+                               IFNULL(effort, ''), IFNULL(endpoint_id, '')
+                  ORDER BY last_active_at DESC, updated_at DESC, created_at DESC, id DESC
+                ) AS rn
+           FROM agent_sessions
+          WHERE status = 'active' AND purpose = 'interactive'
+       ) ranked
+       WHERE rn > 1
+     );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_sessions_active_owner
+      ON agent_sessions(
+        project_id, owner_kind, owner_ref, agent_role, surface, purpose, IFNULL(context_key, ''),
+        runtime_id, IFNULL(model_override, ''), IFNULL(effort, ''), IFNULL(endpoint_id, '')
+      )
+      WHERE status = 'active' AND purpose = 'interactive';
+    CREATE INDEX IF NOT EXISTS idx_agent_sessions_owner
+      ON agent_sessions(project_id, owner_kind, owner_ref, surface);
+
+    CREATE TABLE IF NOT EXISTS session_associations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL CHECK (mode IN ('summary', 'read_only')),
+      created_at TEXT NOT NULL,
+      revoked_at TEXT,
+      source_message_refs_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_session_associations_active
+      ON session_associations(project_id, session_id)
+      WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS agent_session_lineage (
+      child_session_id TEXT PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      parent_kind TEXT NOT NULL CHECK (parent_kind IN ('session', 'turn')),
+      parent_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_session_lineage_parent
+      ON agent_session_lineage(project_id, parent_kind, parent_ref);
+  `)
+  addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
+}
+
+function migrateMemberWorkTurnsV56(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS member_work_turns (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      member_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('task', 'inquiry')),
+      task_id TEXT,
+      manager_action_id TEXT,
+      title TEXT NOT NULL DEFAULT '',
+      instruction_text TEXT NOT NULL DEFAULT '',
+      prompt_digest TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'uncertain')),
+      result_summary TEXT,
+      artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+      blocker_text TEXT,
+      confirmation_status TEXT NOT NULL CHECK (confirmation_status IN (
+        'pending_manager', 'manager_confirmed', 'manager_rework', 'escalated_human', 'unconfirmed_manager_off'
+      )),
+      session_id TEXT,
+      run_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_member_work_turns_action
+      ON member_work_turns(project_id, manager_action_id)
+      WHERE manager_action_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_member_work_turns_project
+      ON member_work_turns(project_id, confirmation_status, status);
+    CREATE INDEX IF NOT EXISTS idx_member_work_turns_task
+      ON member_work_turns(task_id, status);
+  `)
+}
+
+function migrateMemberExecutionPausesV57(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS member_execution_pauses (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      member_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL CHECK (target_kind IN ('task', 'inquiry', 'session')),
+      task_id TEXT,
+      turn_id TEXT,
+      session_id TEXT,
+      run_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pausing', 'paused', 'continued')),
+      stop_confirmed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_member
+      ON member_execution_pauses(project_id, member_id, status);
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_task
+      ON member_execution_pauses(task_id, status);
+  `)
+}
+
+function migrateMemberExecutionPauseActionV58(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'member_execution_pauses', 'action_id', 'TEXT')
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_action
+      ON member_execution_pauses(project_id, action_id);
+  `)
+}
+
+function migrateProjectChatAudienceV54(db: DatabaseSync): void {
+  addColumnIfMissing(
+    db,
+    'bot_messages',
+    'conversation_key',
+    'TEXT'
+  )
+  addColumnIfMissing(
+    db,
+    'bot_messages',
+    'audience',
+    "TEXT NOT NULL DEFAULT 'private' CHECK (audience IN ('team', 'control', 'private'))"
+  )
+  addColumnIfMissing(
+    db,
+    'team_messages',
+    'audience',
+    "TEXT NOT NULL DEFAULT 'team' CHECK (audience IN ('team', 'control', 'private'))"
+  )
+  addColumnIfMissing(db, 'project_runtime_bindings', 'endpoint_id', 'TEXT')
+  addColumnIfMissing(db, 'runtime_bindings', 'endpoint_id', 'TEXT')
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS project_orchestrator_config_state (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      config_version INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_messages_conversation
+      ON bot_messages(project_id, conversation_key, created_at);
+    CREATE INDEX IF NOT EXISTS idx_team_messages_audience
+      ON team_messages(project_id, audience, seq);
+  `)
+
+  const now = new Date().toISOString()
+  const projects = db.prepare('SELECT id FROM projects').all() as Array<{ id: string }>
+  const insertConfig = db.prepare(`
+    INSERT OR IGNORE INTO project_orchestrator_config_state (project_id, config_version, updated_at)
+    VALUES (?, 1, ?)
+  `)
+  for (const project of projects) insertConfig.run(project.id, now)
+
+  // 已被项目聊天引用的 bot 行进入当前会话，受众为 team。用户消息的 source_kind='message' 也算引用。
+  db.exec(`
+    UPDATE bot_messages
+       SET conversation_key = 'group:' || project_id,
+           audience = 'team'
+     WHERE id IN (
+       SELECT source_id FROM team_messages
+        WHERE source_id IS NOT NULL
+          AND source_kind IN ('bot_message', 'message')
+     )
+  `)
+
+  const archived = db.prepare(`
+    SELECT id, project_id, kind, plan_json, actions_json, task_id, acted_at, created_at
+      FROM bot_messages
+     WHERE conversation_key IS NULL
+  `).all() as Array<{
+    id: string
+    project_id: string
+    kind: string
+    plan_json: string | null
+    actions_json: string | null
+    task_id: string | null
+    acted_at: string | null
+    created_at: string
+  }>
+
+  for (const row of archived) {
+    if (!legacyCardStillActionable(db, row, now)) continue
+    db.prepare(`
+      UPDATE bot_messages
+         SET conversation_key = ?, audience = 'private'
+       WHERE id = ? AND conversation_key IS NULL
+    `).run(`group:${row.project_id}`, row.id)
+    projectLegacyPrivateCard(db, row, now)
+  }
+
+  db.prepare(`
+    UPDATE agent_sessions
+       SET status = 'retired_legacy', updated_at = ?
+     WHERE surface = 'bot'
+       AND IFNULL(purpose, 'interactive') = 'interactive'
+       AND member_id IS NULL
+       AND status <> 'retired_legacy'
+  `).run(now)
+
+  auditManagerPrefMismatch(db, now)
+}
+
+function legacyCardStillActionable(
+  db: DatabaseSync,
+  row: {
+    kind: string
+    plan_json: string | null
+    actions_json: string | null
+    task_id: string | null
+    acted_at: string | null
+  },
+  now: string
+): boolean {
+  if (row.kind === 'summary') return false
+  if (row.kind === 'plan') {
+    const token = planPreviewToken(row.plan_json)
+    if (!token) return false
+    const preview = db.prepare(
+      'SELECT status, expires_at FROM plan_previews WHERE preview_token = ?'
+    ).get(token) as { status?: string; expires_at?: string } | undefined
+    return preview?.status === 'pending' && (!preview.expires_at || preview.expires_at > now)
+  }
+
+  const approvalIds = approvalIdsFromActions(row.actions_json)
+  if (approvalIds.length > 0) {
+    const pending = approvalIds.some((id) => {
+      const approval = db.prepare('SELECT status FROM approvals WHERE id = ?').get(id) as { status?: string } | undefined
+      return approval?.status === 'pending'
+    })
+    if (pending) return true
+    if (row.kind !== 'needs_you') return false
+  }
+
+  if (row.kind === 'needs_you' || actionCount(row.actions_json) > 0) {
+    if (row.acted_at && approvalIds.length === 0 && row.kind !== 'needs_you') return false
+    if (!row.task_id) return row.kind === 'needs_you' && !row.acted_at
+    const task = db.prepare('SELECT status FROM tasks WHERE id = ?').get(row.task_id) as { status?: string } | undefined
+    return task?.status === 'needs_you' || task?.status === 'review' || task?.status === 'failed'
+  }
+  return false
+}
+
+function planPreviewToken(planJson: string | null): string | null {
+  if (!planJson) return null
+  try {
+    const parsed = JSON.parse(planJson) as { previewToken?: unknown }
+    return typeof parsed.previewToken === 'string' && parsed.previewToken.trim() ? parsed.previewToken : null
+  } catch {
+    return null
+  }
+}
+
+function approvalIdsFromActions(actionsJson: string | null): string[] {
+  if (!actionsJson) return []
+  try {
+    const parsed = JSON.parse(actionsJson) as Array<{ approvalId?: unknown; payload?: { approvalId?: unknown } }>
+    if (!Array.isArray(parsed)) return []
+    const ids: string[] = []
+    for (const action of parsed) {
+      const direct = typeof action?.approvalId === 'string' ? action.approvalId : null
+      const nested = typeof action?.payload?.approvalId === 'string' ? action.payload.approvalId : null
+      if (direct) ids.push(direct)
+      if (nested) ids.push(nested)
+    }
+    return ids
+  } catch {
+    return []
+  }
+}
+
+function actionCount(actionsJson: string | null): number {
+  if (!actionsJson) return 0
+  try {
+    const parsed = JSON.parse(actionsJson) as unknown
+    return Array.isArray(parsed) ? parsed.length : 0
+  } catch {
+    return 0
+  }
+}
+
+function projectLegacyPrivateCard(
+  db: DatabaseSync,
+  row: { id: string; project_id: string; created_at: string },
+  now: string
+): void {
+  const existing = db.prepare(`
+    SELECT id FROM team_messages
+     WHERE project_id = ? AND source_kind = 'bot_message' AND source_id = ?
+     LIMIT 1
+  `).get(row.project_id, row.id) as { id?: string } | undefined
+  if (existing?.id) {
+    db.prepare(`
+      UPDATE team_messages
+         SET audience = 'private', visibility = 'restricted', task_id = NULL, published_to_project_at = NULL
+       WHERE id = ?
+    `).run(existing.id)
+    return
+  }
+  const manager = db.prepare(`
+    SELECT id, display_name FROM team_members
+     WHERE project_id = ? AND kind = 'manager'
+     ORDER BY created_at ASC LIMIT 1
+  `).get(row.project_id) as { id?: string; display_name?: string } | undefined
+  const seqRow = db.prepare(
+    'SELECT COALESCE(MAX(seq), 0) AS seq FROM team_messages WHERE project_id = ?'
+  ).get(row.project_id) as { seq: number }
+  const messageId = `tmsg_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+  db.prepare(`
+    INSERT INTO team_messages (
+      id, project_id, seq, author_member_id, author_kind, author_name_snapshot, principal_id, origin_surface,
+      source_kind, source_id, revision, mode, visibility, audience, body, reply_to_id,
+      mention_ids_json, task_id, run_id, artifact_refs_json, published_to_project_at,
+      client_request_id, operation_kind, payload_hash, request_reply, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'manager', ?, 'host', 'project', 'bot_message', ?, 1, 'notice', 'restricted', 'private', NULL, NULL,
+      '[]', NULL, NULL, '[]', NULL, NULL, 'message', NULL, 0, ?, ?)
+  `).run(
+    messageId,
+    row.project_id,
+    Number(seqRow.seq) + 1,
+    manager?.id ?? null,
+    manager?.display_name ?? '管家',
+    row.id,
+    row.created_at || now,
+    now
+  )
+  const changeSeqRow = db.prepare(
+    'SELECT COALESCE(MAX(change_seq), 0) AS seq FROM team_changes WHERE project_id = ?'
+  ).get(row.project_id) as { seq: number }
+  db.prepare(`
+    INSERT INTO team_changes (id, project_id, change_seq, message_id, revision, op, task_id, created_at)
+    VALUES (?, ?, ?, ?, 1, 'upsert', NULL, ?)
+  `).run(`tchg_${randomUUID().replace(/-/g, '').slice(0, 12)}`, row.project_id, Number(changeSeqRow.seq) + 1, messageId, now)
+}
+
+function auditManagerPrefMismatch(db: DatabaseSync, now: string): void {
+  const hasPrefs = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_member_runtime_prefs'"
+  ).get()
+  if (!hasPrefs) return
+  const rows = db.prepare(`
+    SELECT m.id AS member_id, m.project_id, p.runtime_id, p.model_override, p.effort, p.endpoint_id
+      FROM team_members m
+      JOIN team_member_runtime_prefs p ON p.member_id = m.id
+     WHERE m.kind = 'manager'
+  `).all() as Array<{
+    member_id: string
+    project_id: string
+    runtime_id: string | null
+    model_override: string | null
+    effort: string | null
+    endpoint_id: string | null
+  }>
+  const insertAudit = db.prepare(`
+    INSERT INTO audit_logs (id, project_id, actor, action, decision, reason, metadata_json, created_at)
+    VALUES (?, ?, 'host', 'orchestrator.config_pref_mismatch', 'allowed', ?, ?, ?)
+  `)
+  for (const row of rows) {
+    const projectBinding = db.prepare(`
+      SELECT runtime_id, model_override, effort, endpoint_id
+        FROM project_runtime_bindings
+       WHERE project_id = ? AND agent_role = 'coordinator'
+    `).get(row.project_id) as {
+      runtime_id?: string
+      model_override?: string | null
+      effort?: string | null
+      endpoint_id?: string | null
+    } | undefined
+    const globalBinding = projectBinding ?? db.prepare(`
+      SELECT runtime_id, model_override, effort, endpoint_id
+        FROM runtime_bindings WHERE agent_role = 'coordinator'
+    `).get() as {
+      runtime_id?: string
+      model_override?: string | null
+      effort?: string | null
+      endpoint_id?: string | null
+    } | undefined
+    if (!globalBinding?.runtime_id) continue
+    const same =
+      (row.runtime_id ?? null) === (globalBinding.runtime_id ?? null) &&
+      (row.model_override ?? null) === (globalBinding.model_override ?? null) &&
+      (row.effort ?? null) === (globalBinding.effort ?? null) &&
+      (row.endpoint_id ?? null) === (globalBinding.endpoint_id ?? null)
+    if (same) continue
+    const already = db.prepare(`
+      SELECT 1 FROM audit_logs
+       WHERE project_id = ? AND action = 'orchestrator.config_pref_mismatch'
+       LIMIT 1
+    `).get(row.project_id)
+    if (already) continue
+    insertAudit.run(
+      `aud_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      row.project_id,
+      'Manager 成员偏好与 coordinator 绑定不一致，后续以绑定为准',
+      JSON.stringify({
+        memberId: row.member_id,
+        prefRuntimeId: row.runtime_id,
+        bindingRuntimeId: globalBinding.runtime_id
+      }),
+      now
+    )
+  }
+}
 
 function defaultUserId(db: DatabaseSync, projectId: string): string | null {
   const row = db
@@ -3174,6 +3642,10 @@ export function applyMigrations(db: DatabaseSync): void {
         db.exec('PRAGMA foreign_keys = ON')
       }
     }
+  }
+
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_associations'").get()) {
+    addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
   }
 }
 
@@ -3243,7 +3715,12 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 50, suffix: 'team-deliveries-v50' },
       { exists: hasSchema, version: 51, suffix: 'chat-send-requests-v51' },
       { exists: hasSchema, version: 52, suffix: 'team-member-authority-v52' },
-      { exists: hasSchema, version: 53, suffix: 'bot-message-quotes-v53' }
+      { exists: hasSchema, version: 53, suffix: 'bot-message-quotes-v53' },
+      { exists: hasSchema, version: 54, suffix: 'project-chat-audience-v54' },
+      { exists: hasSchema, version: 55, suffix: 'session-ownership-associations-v55' },
+      { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' },
+      { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' },
+      { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

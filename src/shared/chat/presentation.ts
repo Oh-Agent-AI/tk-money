@@ -56,6 +56,14 @@ export const blockMeta: Readonly<Record<ChatBlock['kind'], BlockMeta>> = {
     canReply: true,
     canDiscussInDirect: true
   },
+  work_order: {
+    presentation: 'structured_card',
+    isUserBubble: false,
+    breaksSenderGroup: true,
+    showAuthorHeader: false,
+    canReply: true,
+    canDiscussInDirect: true
+  },
   runtime_permission: {
     presentation: 'structured_card',
     isUserBubble: false,
@@ -160,6 +168,7 @@ export function getBlockPresentation(
       return 'tool_disclosure'
     case 'plan':
     case 'approval':
+    case 'work_order':
     case 'runtime_permission':
     case 'handoff':
     case 'progress':

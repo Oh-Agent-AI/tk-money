@@ -25,9 +25,9 @@ export function LiveTurnBlock({ turn }: { turn: LiveTurnState }) {
       data-stage={turn.stage}
       data-phase={turn.phase ?? ''}
       data-repair={turn.repair ? 'true' : 'false'}
-      className="space-y-1.5 pl-1 pt-0.5"
+      className="chat-live-status space-y-1.5 pl-1 pt-0.5"
     >
-      <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+      <div className="flex items-center gap-1.5 text-[length:var(--chat-text-caption)] text-chat-muted">
         <Loader2 className="w-3 h-3 animate-spin shrink-0" />
         <span>{stageLabel(turn)}</span>
         <span className="font-mono text-[10px] text-fg-muted">{elapsedSeconds}s</span>

@@ -29,6 +29,10 @@ export function summarizeChatBlock(
       return linkedBotMessages[block.sourceMessageId]?.text
         ? normalizeInline(linkedBotMessages[block.sourceMessageId]!.text)
         : '待确认事项'
+    case 'work_order':
+      return linkedBotMessages[block.sourceMessageId]?.text
+        ? normalizeInline(linkedBotMessages[block.sourceMessageId]!.text)
+        : '工单待确认'
     case 'runtime_permission':
       return `权限请求：${normalizeInline(block.title)}`
     case 'progress':

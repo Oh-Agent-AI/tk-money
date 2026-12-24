@@ -13,6 +13,7 @@ import {
   type StructuredCliResult
 } from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText, renderRecentAsText } from './context'
+import { currentTurnAudience } from './turn-audience'
 import { cliFailureWasNotCharged } from './manager-cost-gate'
 import { runBotActionTurn, ACTION_TURN_SILENT_TEXT, type BotTurnSessionPort } from './turn'
 import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_VISIBLE_TASK_TOOLS } from '../mcp/bot-tools'
@@ -171,7 +172,7 @@ export function buildAgentFailureMessage(
 
 /** 制定计划失败：不降级成模板计划，如实说明原因 */
 export function buildPlanFailureMessage(err: unknown): string {
-  return `计划制定失败：${describeCliFailure(err, DEFAULT_TIMEOUT_MS)}。可以再发一次目标，或在上方换一个 Agent。`
+  return `计划制定失败：${describeCliFailure(err, DEFAULT_TIMEOUT_MS)}。可以点击「重试规划」，或在聊天右上角「配置」中切换管家引擎。`
 }
 
 /** 模型生成的回复长度上限（spec §6.5） */
@@ -454,7 +455,9 @@ export async function interpretWithRuntime(
 
   // 一次性调用照旧每回合带最近 20 条（spec 5.1：只有常驻会话改成第一回合带摘录）
   const buildOneShotPrompt = (): string => {
-    const ctx = buildConversationContext(store, projectId)
+    const ctx = buildConversationContext(store, projectId, {
+      turnAudience: currentTurnAudience(projectId) ?? 'team'
+    })
     return buildConversationPrompt(
       renderContextAsText(ctx),
       ctx.profile.name,
@@ -561,11 +564,13 @@ export async function interpretWithRuntime(
       sessions: sessionPort,
       projectId,
       binding,
+      turnAudience: currentTurnAudience(projectId) ?? 'team',
       // 先开会话、判出是不是第一回合，再按 5.1 装配：第一回合带摘录和项目记忆，
       // 之后的回合不带最近对话（原生会话里已有）
       buildPrompt: (isFirstTurn) => {
         const ctx = buildConversationContext(store, projectId, {
-          recent: isFirstTurn ? 'excerpt' : 'none'
+          recent: isFirstTurn ? 'excerpt' : 'none',
+          turnAudience: currentTurnAudience(projectId) ?? 'team'
         })
         return buildConversationPrompt(
           renderContextAsText(ctx),
@@ -579,7 +584,8 @@ export async function interpretWithRuntime(
       action: {
         buildPrompt: (isFirstTurn) => {
           const ctx = buildConversationContext(store, projectId, {
-            recent: isFirstTurn ? 'excerpt' : 'none'
+            recent: isFirstTurn ? 'excerpt' : 'none',
+            turnAudience: currentTurnAudience(projectId) ?? 'team'
           })
           return buildActionPrompt(
             renderRecentAsText(ctx),
