@@ -1,5 +1,10 @@
 export type SessionAssociationMode = 'summary' | 'read_only'
 
+export interface SessionAssociationSourceRef {
+  sessionId: string
+  seq: number
+}
+
 export interface SessionAssociationView {
   id: string
   projectId: string
@@ -9,6 +14,7 @@ export interface SessionAssociationView {
   memberName: string
   mode: SessionAssociationMode
   summary: string
+  sourceMessageRefs: SessionAssociationSourceRef[]
   createdAt: string
   revokedAt: string | null
 }

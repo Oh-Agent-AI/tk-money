@@ -39,6 +39,7 @@ import {
 } from './generic-agent'
 import { ensureSessionAdapterVerified } from '../agent-session/session-adapter-verification'
 import { buildChildSessionContext } from '../db/session-lineage'
+import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
 import { resolveMemberRuntime, resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import type { ResolvedMemberRuntime } from '../../shared/member-contracts'
 export type { NativeAgentSessionPort } from './generic-agent'
@@ -940,12 +941,18 @@ export async function runTaskExecutor(
 
   let executorId = dispatch.executorId
 
-  const childContext = options.parentSessionId || options.parentTurnId
+  const explicitParent = Boolean(options.parentSessionId || options.parentTurnId)
+  const hostTurnId = explicitParent
+    ? null
+    : (currentTurnId(task.projectId) ?? currentDelegatedTurn(task.projectId))
+  const parentSessionId = options.parentSessionId
+  const parentTurnId = options.parentTurnId ?? hostTurnId ?? undefined
+  const childContext = (parentSessionId || parentTurnId) && (explicitParent || Boolean(task.execution))
     ? buildChildSessionContext(store, {
         projectId: task.projectId,
         taskId: task.id,
-        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-        ...(options.parentTurnId ? { parentTurnId: options.parentTurnId } : {})
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentTurnId ? { parentTurnId } : {})
       })
     : null
 
@@ -1356,8 +1363,8 @@ export async function runTaskExecutor(
         ...(artifactInputSnapshot ? { artifactInputSnapshot: artifactInputSnapshot.items } : {}),
         ...(options.agentSessions ? { agentSessions: options.agentSessions } : {}),
         ...(childContext ? { childContextText: childContext.promptText } : {}),
-        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
-        ...(options.parentTurnId ? { parentTurnId: options.parentTurnId } : {})
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentTurnId ? { parentTurnId } : {})
       })
     } else if (dispatch.kind === 'run' && executorId === 'video_assembly') {
       result = await executeVideoAssembly({

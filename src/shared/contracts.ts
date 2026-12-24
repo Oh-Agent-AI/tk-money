@@ -2005,6 +2005,7 @@ export interface UpdateBotProfileInput {
   name?: string
   tagline?: string
   instructions?: string
+  expectedConfigVersion?: number
 }
 
 // ==================== 应用设置 ====================

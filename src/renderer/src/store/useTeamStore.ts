@@ -895,11 +895,11 @@ export const useTeamStore = create<TeamStoreState>((set, get) => {
         if (acknowledged || !isCurrent(gen, projectId) || attemptId !== sendAttemptSeq) return
         await get().syncChanges()
         if (acknowledged || !isCurrent(gen, projectId) || attemptId !== sendAttemptSeq) return
-        const persisted = get().messages.some((message) => (
-          message.authorKind === 'user' &&
-          (message.body ?? '').trim() === text &&
-          Date.parse(message.createdAt) >= startedAt - 2_000
-        ))
+        const persisted = get().messages.some((message) => {
+          if (message.authorKind !== 'user') return false
+          if (message.clientRequestId) return message.clientRequestId === clientRequestId
+          return (message.body ?? '').trim() === text && Date.parse(message.createdAt) >= startedAt - 2_000
+        })
         if (!persisted) return
         acknowledged = true
         clearSubmittedDraft()

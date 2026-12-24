@@ -340,7 +340,7 @@ export function buildConversationContext(
     recentIsExcerpt: recentMode === 'excerpt',
     previousSummary: excerpt?.previousSummary ?? null,
     recentMessages,
-    associatedSessionSummaries: sessionAssociationPromptContext(store, projectId)
+    associatedSessionSummaries: sessionAssociationPromptContext(store, projectId, turnAudience)
   }
 }
 

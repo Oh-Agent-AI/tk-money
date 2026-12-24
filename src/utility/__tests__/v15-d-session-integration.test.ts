@@ -16,10 +16,24 @@ import { ensureDefaultTeam, initializeTeamProject } from '../db/team-collaborati
 import { assignTeamMemberTask, inviteTeamMember } from '../db/team-member-lifecycle'
 import { setAgentSessionMemberBinding } from '../db/team-contexts'
 import { createMemberProfileRepository } from '../members/member-profile-repository'
-import { buildChildSessionContext, recordChildSessionLineage } from '../db/session-lineage'
+import { buildChildSessionContext, getSessionLineage, recordChildSessionLineage } from '../db/session-lineage'
+import { claimManagerEvents, enqueueManagerEvent } from '../db/manager-events'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
+import { runWithTurnId } from '../bot/turn-audience'
+
+function seedManagerTurn(store: AdeStore, projectId: string, turnId: string): void {
+  const eventId = `seed:${turnId}`
+  enqueueManagerEvent(store, projectId, {
+    eventId,
+    type: 'ceo_request',
+    ref: turnId,
+    occurredAt: new Date().toISOString(),
+    stateVersion: 0
+  })
+  claimManagerEvents(store, projectId, [eventId], turnId)
+}
 
 const dirs: string[] = []
 afterEach(() => {
@@ -42,6 +56,7 @@ function setup() {
   createMemberProfileRepository(store).saveRuntimePreference({
     projectId, memberId, runtimeId: 'cli_codex', modelOverride: 'member-child-model', effort: 'high'
   })
+
   return { store, dir, projectDir, projectId, memberId, userId: team.user.id }
 }
 
@@ -94,6 +109,32 @@ describe('PC-11 / PC-25 / PC-26 子会话实际委派与门禁', () => {
     }
   })
 
+  it('生产执行入口在 Manager 回合内自动带上父回合，不依赖调用方自报', async () => {
+    const { store, dir, projectId, memberId } = setup()
+    try {
+      seedManagerTurn(store, projectId, 'turn-host-prod')
+      const execution = genericDocumentExecution([])
+      const task = store.createTask({ projectId, title: '宿主回合委派', agentRole: 'research', execution })
+      assignTeamMemberTask(store, { projectId, taskId: task.id, memberId })
+      let prompt = ''
+      const result = await runWithTurnId(projectId, 'turn-host-prod', () => runTaskExecutor({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: join(dir, 'runs-host'),
+        taskId: task.id,
+        cliRunnerOverride: async (req) => {
+          prompt = req.prompt
+          return textRunner('宿主回合完成')(req)
+        }
+      }))
+      expect(result.run.status).toBe('succeeded')
+      expect(prompt).toContain('【子会话宿主上下文】')
+      expect(prompt).toContain('turn-host-prod')
+    } finally {
+      store.close()
+    }
+  })
+
   it('PC-25 / PC-26：子任务不继承父任务浏览器授权；授权撤销后再次执行被阻断且零模型调用', async () => {
     const { store, projectId, agentId } = (() => {
       const fixture = setup()
@@ -123,17 +164,32 @@ describe('PC-11 / PC-25 / PC-26 子会话实际委派与门禁', () => {
       )).toBe(true)
       expect(buildChildSessionContext(store, { projectId, taskId: childTask.id, parentSessionId: parent.id }).browserSourceOrigins).toEqual([])
 
+      let calls = 0
+      const inherited = await runTaskExecutor({
+        store,
+        guardrails: new GuardrailEngine(store, getToolSpec),
+        dataDir: '/tmp/unused-child-browser-runs',
+        taskId: childTask.id,
+        parentSessionId: parent.id,
+        cliRunnerOverride: (async () => {
+          calls += 1
+          throw new Error('MUST_NOT_RUN_MODEL')
+        }) as unknown as typeof runStructuredCli
+      })
+      expect(inherited.run.status).toBe('failed')
+      expect(inherited.run.errorMessage).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
+      expect(calls).toBe(0)
+
       revokeBrowserSourceAuthorization(store, {
         projectId, authorizationId: auth.id, expectedRevision: auth.revision, revokedBy: 'ceo'
       })
       expect(browserSourceOriginsAuthorizedFor(store, projectId, { taskId: parentTask.id }).size).toBe(0)
-      let calls = 0
       const refused = await runTaskExecutor({
         store,
         guardrails: new GuardrailEngine(store, getToolSpec),
-        dataDir: '/tmp/unused-child-browser-runs',
-        taskId: parentTask.id,
-        parentTurnId: 'turn-without-grant',
+        dataDir: '/tmp/unused-child-browser-runs-revoked',
+        taskId: childTask.id,
+        parentSessionId: parent.id,
         cliRunnerOverride: (async () => {
           calls += 1
           throw new Error('MUST_NOT_RUN_MODEL')
@@ -143,7 +199,7 @@ describe('PC-11 / PC-25 / PC-26 子会话实际委派与门禁', () => {
       expect(refused.run.errorMessage).toContain('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
       expect(refused.task.status).toBe('needs_you')
       expect(calls).toBe(0)
-      expect(validateTaskBeforeExecution(store, parentTask).some((issue) =>
+      expect(validateTaskBeforeExecution(store, childTask).some((issue) =>
         JSON.stringify(issue).includes('BROWSER_ORIGIN_NOT_AUTHORIZED_BY_USER')
       )).toBe(true)
     } finally {
@@ -158,6 +214,15 @@ describe('PC-11 / PC-25 / PC-26 子会话实际委派与门禁', () => {
       setAgentSessionMemberBinding(store, parent.id, memberId, 'default')
       const child = store.createAgentSession({ projectId, agentRole: 'research', runtimeId: 'cli_codex', purpose: 'task_run' })
       recordChildSessionLineage(store, { projectId, childSessionId: child.id, parentSessionId: parent.id })
+      expect(() => recordChildSessionLineage(store, {
+        projectId,
+        childSessionId: store.createAgentSession({ projectId, agentRole: 'research', runtimeId: 'cli_codex', purpose: 'task_run' }).id,
+        parentTurnId: 'turn-does-not-exist'
+      })).toThrow(/CHILD_PARENT_TURN_MISSING/)
+      seedManagerTurn(store, projectId, 'turn-real-lineage')
+      const hosted = store.createAgentSession({ projectId, agentRole: 'research', runtimeId: 'cli_codex', purpose: 'task_run' })
+      recordChildSessionLineage(store, { projectId, childSessionId: hosted.id, parentTurnId: 'turn-real-lineage' })
+      expect(getSessionLineage(store, hosted.id)?.parentRef).toBe('turn-real-lineage')
       const envelope = buildChildSessionContext(store, {
         projectId, taskId: store.createTask({ projectId, title: '任务', agentRole: 'research', execution: genericDocumentExecution([]) }).id,
         parentSessionId: parent.id

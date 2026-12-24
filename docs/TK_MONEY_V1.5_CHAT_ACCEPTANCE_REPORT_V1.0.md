@@ -8,6 +8,18 @@
 - 数据库 Schema：55
 - 证据截图持久目录：`/Users/em/project/tk-money/artifacts/v1.5-chat-acceptance-2026-12-24/`（共 11 张 PNG + `index.json`，本文图片链接均指向该目录绝对路径，便于在本机直接点击打开；截图不进 git）
 
+## 0. 评审修复记录（相对 `f8807dc`）
+
+本段只记录代码评审后的自动化修复，不替代下文真机结论。桌面端与真实 Runtime 的 PC-23 / PC-24 **没有**在本轮重跑。仓库内仍没有上文引用的规格文件 `docs/TK_MONEY_V1.5_PROJECT_CHAT_ORCHESTRATOR_SESSION_SPEC_V1.5.md`。
+
+已修复：schema 55 升级前关闭同一归属的重复 active 会话；会话创建与成员绑定同一事务；Manager 回合把父回合接入生产执行；父回合 ID 对照本项目事件；关闭会话不能再关联；撤销响应不再带回摘要；关联来源引用落库；私密 Agent 回合不注入关联摘要；用户任务流转带上 `taskId`；Manager Runtime 保存必须带 `expectedRevision`；A1 窗口用例的填充时间戳。
+
+本轮实际执行：
+
+- `pnpm run typecheck`：通过
+- `pnpm test`：332 个测试文件通过 / 4 个跳过；3070 条用例通过 / 7 条跳过
+- `pnpm run build`：通过
+
 ## 1. 报告使用说明
 
 本报告同时服务于两类执行者：人工开发者与代码修复 Agent。缺陷编号约定：

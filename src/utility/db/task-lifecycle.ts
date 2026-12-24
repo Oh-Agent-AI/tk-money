@@ -24,7 +24,6 @@ import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
 import { recordTeamSystemEvent } from './team-collaboration'
-import { getWorkOrderTaskLink } from './work-orders'
 import { taskStatusLabel } from '../../shared/task-status-label'
 import { getLinkedAssetsRaw } from './assets'
 import type { AdeStore } from './store'
@@ -1186,7 +1185,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
     if (actor === 'user') {
       recordTeamSystemEvent(store, {
         projectId: updated.projectId,
-        ...(getWorkOrderTaskLink(store, updated.id) ? { taskId: updated.id } : {}),
+        taskId: updated.id,
         sourceKind: 'task_transition',
         sourceId: `${updated.id}:${updated.updatedAt}:${updated.status}`,
         revision: 1,

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { genericDocumentExecution } from '../../shared/execution'
 import { buildConversationContext, renderContextAsText } from '../bot/context'
@@ -8,6 +9,8 @@ import { AdeStore } from '../db/store'
 import { ensureDefaultTeam } from '../db/team-collaboration'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
 import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import { createMemberProfileRepository } from '../members/member-profile-repository'
+import { claimManagerEvents, enqueueManagerEvent } from '../db/manager-events'
 import {
   createSessionAssociation,
   exportActiveSessionAssociations,
@@ -100,13 +103,80 @@ describe('V1.5 阶段 B 会话归属', () => {
 
   it('Agent 切换 Runtime 保留旧会话与 work context，新会话使用新引擎', () => {
     const { store, projectId, agentId } = setup()
+    const repo = createMemberProfileRepository(store)
+    repo.saveRuntimePreference({
+      projectId,
+      memberId: agentId,
+      runtimeId: 'cli_codex',
+      modelOverride: null,
+      effort: null,
+      expectedRevision: repo.getDetail(projectId, agentId)!.profileRevision
+    })
     const first = agentSession(store, projectId, agentId)
     const task = store.createTask({ projectId, title: '在途契约', agentRole: 'research', execution: genericDocumentExecution([]) })
     const run = store.createAgentRun({ taskId: task.id, projectId, agentRole: 'research', runtimeId: 'cli_codex', status: 'running' })
-    expect(run.runtimeId).toBe('cli_codex')
-    const second = agentSession(store, projectId, agentId, 'task:next')
+    const signatureBefore = { runtimeId: run.runtimeId, status: run.status, id: run.id }
+    repo.saveRuntimePreference({
+      projectId,
+      memberId: agentId,
+      runtimeId: 'cli_dsh',
+      modelOverride: 'switched-model',
+      effort: 'low',
+      expectedRevision: repo.getDetail(projectId, agentId)!.profileRevision
+    })
+    const inflight = store.getAgentRun(run.id)!
+    expect(inflight).toMatchObject(signatureBefore)
+    expect(store.getAgentSession(first.id)?.runtimeId).toBe('cli_codex')
+    const second = store.createAgentSession({
+      projectId,
+      agentRole: 'research',
+      runtimeId: 'cli_dsh',
+      surface: 'panel'
+    })
+    setAgentSessionMemberBinding(store, second.id, agentId, 'task:next')
     expect(second.id).not.toBe(first.id)
-    expect(store.getRuntimeBinding('research', projectId).runtimeId).toBeTruthy()
+    expect(store.getAgentSession(second.id)?.runtimeId).toBe('cli_dsh')
+    expect(store.getAgentRun(run.id)?.runtimeId).toBe('cli_codex')
+  })
+
+  it('schema 54 上同一归属的两条 active 会话升级后只保留最近一条，数据仍在', () => {
+    const { store, projectId, agentId, dir } = setup()
+    const older = agentSession(store, projectId, agentId, 'direct')
+    store.close()
+    stores.pop()
+    const dbPath = join(dir, 'store.sqlite')
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      DELETE FROM schema_migrations WHERE version >= 55;
+      DROP INDEX IF EXISTS ux_agent_sessions_active_owner;
+      DROP INDEX IF EXISTS idx_agent_sessions_owner;
+      DROP TABLE IF EXISTS session_associations;
+      DROP TABLE IF EXISTS agent_session_lineage;
+    `)
+    const newerId = 'sess_dup_newer'
+    const now = new Date().toISOString()
+    raw.prepare(`
+      INSERT INTO agent_sessions (
+        id, project_id, agent_role, runtime_id, native_session_id, status, surface, purpose,
+        member_id, context_key, created_at, updated_at, last_active_at
+      ) VALUES (?, ?, 'research', 'cli_codex', 'native-dup', 'active', 'panel', 'interactive', ?, 'direct', ?, ?, ?)
+    `).run(newerId, projectId, agentId, now, now, now)
+    raw.prepare(`UPDATE agent_sessions SET last_active_at = ? WHERE id = ?`).run('2020-01-01T00:00:00.000Z', older.id)
+    raw.close()
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      const reopened = new AdeStore(dbPath)
+      stores.push(reopened)
+      const active = reopened.db.prepare(`
+        SELECT id, status FROM agent_sessions
+         WHERE project_id = ? AND member_id = ? AND context_key = 'direct' AND status = 'active'
+      `).all(projectId, agentId) as Array<{ id: string; status: string }>
+      expect(active).toEqual([{ id: newerId, status: 'active' }])
+      expect(reopened.getAgentSession(older.id)?.status).toBe('closed')
+      expect(reopened.getAgentSession(newerId)?.nativeSessionId).toBe('native-dup')
+      reopened.close()
+      stores.pop()
+    }
   })
 })
 
@@ -128,8 +198,13 @@ describe('V1.5 阶段 C 只读会话关联', () => {
     setAgentSessionMemberBinding(store, manager.id, null, 'orchestrator:control')
     expect(() => createSessionAssociation(store, { projectId, sessionId: manager.id, mode: 'summary' }))
       .toThrow(/SESSION_ASSOCIATION_AGENT_ONLY/)
+    store.updateAgentSession(session.id, { status: 'closed' })
+    expect(() => createSessionAssociation(store, { projectId, sessionId: session.id, mode: 'summary' }))
+      .toThrow(/SESSION_ASSOCIATION_SESSION_INVALID/)
+    store.updateAgentSession(session.id, { status: 'active' })
     const created = createSessionAssociation(store, { projectId, sessionId: session.id, mode: 'read_only' })
     expect(created.mode).toBe('read_only')
+    expect(created.sourceMessageRefs).toEqual([])
     expect(() => createSessionAssociation(store, { projectId, sessionId: session.id, mode: 'summary' }))
       .toThrow(/SESSION_ASSOCIATION_EXISTS/)
   })
@@ -141,12 +216,16 @@ describe('V1.5 阶段 C 只读会话关联', () => {
     store.appendAgentSessionEvent(session.id, 'text', { text: 'ASSOCIATION_AGENT_MARKER' })
     const created = createSessionAssociation(store, { projectId, sessionId: session.id, mode: 'summary' })
     expect(created.summary).toContain('ASSOCIATION_AGENT_MARKER')
+    expect(created.sourceMessageRefs.length).toBeGreaterThan(0)
     expect(renderContextAsText(buildConversationContext(store, projectId))).toContain('ASSOCIATION_AGENT_MARKER')
+    expect(renderContextAsText(buildConversationContext(store, projectId, { turnAudience: 'private' }))).not.toContain('ASSOCIATION_AGENT_MARKER')
     expect(sessionAssociationPromptContext(store, projectId).join('\n')).toContain('ASSOCIATION_AGENT_MARKER')
     expect(exportActiveSessionAssociations(store, projectId)).toContain('ASSOCIATION_AGENT_MARKER')
     expect(readSessionAssociation(store, projectId, created.id)?.events).toEqual([])
 
-    revokeSessionAssociation(store, projectId, created.id)
+    const revoked = revokeSessionAssociation(store, projectId, created.id)
+    expect(revoked.summary).toBe('')
+    expect(revoked.sourceMessageRefs).toEqual([])
     expect(listSessionAssociations(store, projectId)).toEqual([])
     expect(readSessionAssociation(store, projectId, created.id)).toBeNull()
     expect(sessionAssociationPromptContext(store, projectId)).toEqual([])
@@ -211,5 +290,17 @@ describe('V1.5 阶段 D 父子会话与上下文包装', () => {
     const noContract = store.createTask({ projectId, title: '没有契约', agentRole: 'research' })
     expect(() => buildChildSessionContext(store, { projectId, taskId: noContract.id, parentTurnId: 'turn-1' }))
       .toThrow(/CHILD_CONTEXT_CONTRACT_MISSING/)
+    const contracted = store.createTask({ projectId, title: '有契约', agentRole: 'research', execution: genericDocumentExecution([]) })
+    expect(() => buildChildSessionContext(store, { projectId, taskId: contracted.id, parentTurnId: 'turn-missing' }))
+      .toThrow(/CHILD_PARENT_TURN_MISSING/)
+    enqueueManagerEvent(store, projectId, {
+      eventId: 'seed:turn-ok',
+      type: 'ceo_request',
+      ref: 'turn-ok',
+      occurredAt: new Date().toISOString(),
+      stateVersion: 0
+    })
+    claimManagerEvents(store, projectId, ['seed:turn-ok'], 'turn-ok')
+    expect(buildChildSessionContext(store, { projectId, taskId: contracted.id, parentTurnId: 'turn-ok' }).parentRef).toBe('turn-ok')
   })
 })

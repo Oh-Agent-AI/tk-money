@@ -4,6 +4,7 @@ import type {
   SessionAssociationEventView,
   SessionAssociationMode,
   SessionAssociationReadView,
+  SessionAssociationSourceRef,
   SessionAssociationView
 } from '../../shared/session-associations'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
@@ -38,6 +39,26 @@ function readEvents(store: AdeStore, sessionId: string): SessionAssociationEvent
     .slice(-MAX_ASSOCIATION_EVENTS)
 }
 
+function sourceRefsFromEvents(sessionId: string, events: SessionAssociationEventView[]): SessionAssociationSourceRef[] {
+  return events.map((event) => ({ sessionId, seq: event.seq }))
+}
+
+function parseSourceRefs(raw: unknown): SessionAssociationSourceRef[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return []
+      const rec = item as { sessionId?: unknown; seq?: unknown }
+      if (typeof rec.sessionId !== 'string' || !Number.isInteger(rec.seq)) return []
+      return [{ sessionId: rec.sessionId, seq: Number(rec.seq) }]
+    })
+  } catch {
+    return []
+  }
+}
+
 function summarize(events: SessionAssociationEventView[]): string {
   const lines = events.slice(-8).map((event) =>
     `${event.role === 'user' ? '用户' : 'Agent'}：${event.text.replace(/\s+/g, ' ').slice(0, 300)}`
@@ -48,7 +69,8 @@ function summarize(events: SessionAssociationEventView[]): string {
     : text
 }
 
-function toView(store: AdeStore, row: SqlRow): SessionAssociationView {
+function toView(store: AdeStore, row: SqlRow, options?: { includeContent?: boolean }): SessionAssociationView {
+  const includeContent = options?.includeContent !== false && row.revoked_at == null
   const session = getAgentSession(store, String(row.session_id))
   const binding = getAgentSessionMemberBinding(store, String(row.session_id))
   const member = binding?.memberId
@@ -56,7 +78,8 @@ function toView(store: AdeStore, row: SqlRow): SessionAssociationView {
         .prepare('SELECT display_name FROM team_members WHERE id = ? AND project_id = ?')
         .get(binding.memberId, String(row.project_id)) as { display_name?: string } | undefined
     : undefined
-  const events = readEvents(store, String(row.session_id))
+  const events = includeContent ? readEvents(store, String(row.session_id)) : []
+  const storedRefs = parseSourceRefs(row.source_message_refs_json)
   return {
     id: String(row.id),
     projectId: String(row.project_id),
@@ -65,7 +88,8 @@ function toView(store: AdeStore, row: SqlRow): SessionAssociationView {
     memberId: binding?.memberId ?? '',
     memberName: member?.display_name ? String(member.display_name) : '已移除成员',
     mode: String(row.mode) as SessionAssociationMode,
-    summary: summarize(events),
+    summary: includeContent ? summarize(events) : '',
+    sourceMessageRefs: includeContent ? (storedRefs.length > 0 ? storedRefs : sourceRefsFromEvents(String(row.session_id), events)) : [],
     createdAt: String(row.created_at),
     revokedAt: row.revoked_at == null ? null : String(row.revoked_at)
   }
@@ -86,6 +110,9 @@ export function createSessionAssociation(
     if (!session || session.projectId !== input.projectId) {
       fail('SESSION_ASSOCIATION_PROJECT_MISMATCH', '会话不存在或不属于当前项目')
     }
+    if (session.status !== 'active') {
+      fail('SESSION_ASSOCIATION_SESSION_INVALID', '只能关联仍处于 active 的 Agent 会话')
+    }
     const binding = getAgentSessionMemberBinding(store, session.id)
     if (!binding?.memberId || binding.contextKey?.startsWith('orchestrator:')) {
       fail('SESSION_ASSOCIATION_AGENT_ONLY', 'Manager 会话不能关联到项目聊天')
@@ -105,12 +132,13 @@ export function createSessionAssociation(
     if (active?.id) fail('SESSION_ASSOCIATION_EXISTS', '该会话已关联到项目聊天')
     const id = newId('assoc')
     const now = nowIso()
+    const refs = sourceRefsFromEvents(session.id, readEvents(store, session.id))
     store.db
       .prepare(
-        `INSERT INTO session_associations (id, project_id, session_id, mode, created_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, NULL)`
+        `INSERT INTO session_associations (id, project_id, session_id, mode, created_at, revoked_at, source_message_refs_json)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
       )
-      .run(id, input.projectId, input.sessionId, input.mode, now)
+      .run(id, input.projectId, input.sessionId, input.mode, now, JSON.stringify(refs))
     const row = store.db.prepare('SELECT * FROM session_associations WHERE id = ?').get(id) as SqlRow
     return toView(store, row)
   })
@@ -129,7 +157,7 @@ export function revokeSessionAssociation(
   store.db
     .prepare('UPDATE session_associations SET revoked_at = ? WHERE id = ? AND project_id = ?')
     .run(now, associationId, projectId)
-  return toView(store, { ...row, revoked_at: now })
+  return toView(store, { ...row, revoked_at: now }, { includeContent: false })
 }
 
 export function listSessionAssociations(store: AdeStore, projectId: string): SessionAssociationView[] {
@@ -163,7 +191,13 @@ export function exportActiveSessionAssociations(store: AdeStore, projectId: stri
     .join('\n\n')
 }
 
-export function sessionAssociationPromptContext(store: AdeStore, projectId: string): string[] {
+export function sessionAssociationPromptContext(
+  store: AdeStore,
+  projectId: string,
+  turnAudience: 'team' | 'control' | 'private' = 'team'
+): string[] {
+  // 用户把会话挂到项目聊天，是显式分享给项目级回合。Agent 私密回合不读这些摘要。
+  if (turnAudience === 'private') return []
   return listSessionAssociations(store, projectId)
     .filter((item) => item.summary)
     .map((item) => `【关联 Agent 会话：${item.memberName} · ${item.sessionTitle}】\n${item.summary}`)

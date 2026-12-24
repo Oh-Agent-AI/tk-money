@@ -41,6 +41,28 @@ function requireParentSession(store: AdeStore, projectId: string, sessionId: str
   }
 }
 
+function requireParentTurn(store: AdeStore, projectId: string, turnId: string): void {
+  if (!turnId.trim()) {
+    fail('CHILD_PARENT_REQUIRED', '父回合 ID 不能为空')
+  }
+  const row = store.db
+    .prepare(
+      `SELECT 1 AS ok
+         FROM manager_events
+        WHERE project_id = ? AND turn_id = ?
+        UNION
+       SELECT 1 AS ok
+         FROM manager_event_attempts a
+         JOIN manager_events e ON e.event_id = a.event_id
+        WHERE e.project_id = ? AND a.turn_id = ?
+        LIMIT 1`
+    )
+    .get(projectId, turnId, projectId, turnId) as { ok?: number } | undefined
+  if (!row) {
+    fail('CHILD_PARENT_TURN_MISSING', '父回合不存在或不属于当前项目')
+  }
+}
+
 export function recordChildSessionLineage(
   store: AdeStore,
   input: {
@@ -77,8 +99,8 @@ export function recordChildSessionLineage(
       if (!row) break
       cursor = row.parent_kind === 'session' ? String(row.parent_ref) : null
     }
-  } else if (!parentRef.trim()) {
-    fail('CHILD_PARENT_REQUIRED', '父回合 ID 不能为空')
+  } else {
+    requireParentTurn(store, input.projectId, parentRef)
   }
   const createdAt = new Date().toISOString()
   store.db
@@ -129,6 +151,7 @@ export function buildChildSessionContext(
   const parentKind = input.parentSessionId ? 'session' : 'turn'
   const parentRef = String(input.parentSessionId ?? input.parentTurnId)
   if (parentKind === 'session') requireParentSession(store, input.projectId, parentRef)
+  else requireParentTurn(store, input.projectId, parentRef)
   const contractOutputs = task.execution.expectedOutputs.map((output) => output.key)
   return {
     projectId: input.projectId,

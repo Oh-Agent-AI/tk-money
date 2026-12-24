@@ -298,15 +298,23 @@ describe('V1.5 A1 orchestrator sessions and Manager config', () => {
     expect(repo.getDetail(projectId, managerId)?.displayName).toBe('旧入口的新名字')
   })
 
-  it('keeps optional runtime expectedRevision compatible while still checking supplied versions', () => {
+  it('requires Manager runtime expectedRevision and still checks supplied versions', () => {
     const { store, projectId, managerId } = makeStore()
     const repo = createMemberProfileRepository(store)
-    const saved = repo.saveRuntimePreference({
+    expect(() => repo.saveRuntimePreference({
       projectId,
       memberId: managerId,
       runtimeId: 'cli_codex',
       modelOverride: null,
       effort: null
+    })).toThrowError(expect.objectContaining({ code: 'MEMBER_REVISION_CONFLICT' }))
+    const saved = repo.saveRuntimePreference({
+      projectId,
+      memberId: managerId,
+      runtimeId: 'cli_codex',
+      modelOverride: null,
+      effort: null,
+      expectedRevision: repo.getDetail(projectId, managerId)!.profileRevision
     })
     expect(saved.runtimePreference?.runtimeId).toBe('cli_codex')
     expect(getOrchestratorConfig(store, projectId).configVersion).toBe(2)

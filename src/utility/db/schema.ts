@@ -3149,6 +3149,24 @@ function migrateSessionOwnershipV55(db: DatabaseSync): void {
     UPDATE agent_sessions
        SET owner_ref = id
      WHERE owner_ref = '';
+    -- schema 54 允许同一归属留下多条 active 交互会话。建唯一索引前关掉较旧的重复行，保留最近活跃的一条。
+    UPDATE agent_sessions
+       SET status = 'closed',
+           updated_at = COALESCE(updated_at, last_active_at, created_at)
+     WHERE id IN (
+       SELECT id FROM (
+         SELECT id,
+                ROW_NUMBER() OVER (
+                  PARTITION BY project_id, owner_kind, owner_ref, agent_role, surface, purpose,
+                               IFNULL(context_key, ''), runtime_id, IFNULL(model_override, ''),
+                               IFNULL(effort, ''), IFNULL(endpoint_id, '')
+                  ORDER BY last_active_at DESC, updated_at DESC, created_at DESC, id DESC
+                ) AS rn
+           FROM agent_sessions
+          WHERE status = 'active' AND purpose = 'interactive'
+       ) ranked
+       WHERE rn > 1
+     );
     CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_sessions_active_owner
       ON agent_sessions(
         project_id, owner_kind, owner_ref, agent_role, surface, purpose, IFNULL(context_key, ''),
@@ -3164,7 +3182,8 @@ function migrateSessionOwnershipV55(db: DatabaseSync): void {
       session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
       mode TEXT NOT NULL CHECK (mode IN ('summary', 'read_only')),
       created_at TEXT NOT NULL,
-      revoked_at TEXT
+      revoked_at TEXT,
+      source_message_refs_json TEXT NOT NULL DEFAULT '[]'
     );
     CREATE UNIQUE INDEX IF NOT EXISTS ux_session_associations_active
       ON session_associations(project_id, session_id)
@@ -3180,6 +3199,7 @@ function migrateSessionOwnershipV55(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_agent_session_lineage_parent
       ON agent_session_lineage(project_id, parent_kind, parent_ref);
   `)
+  addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -3535,6 +3555,10 @@ export function applyMigrations(db: DatabaseSync): void {
         db.exec('PRAGMA foreign_keys = ON')
       }
     }
+  }
+
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_associations'").get()) {
+    addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
   }
 }
 
