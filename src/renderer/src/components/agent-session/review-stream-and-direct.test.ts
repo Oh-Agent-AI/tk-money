@@ -15,7 +15,13 @@ import {
 } from './direct-binding'
 import { ConversationTranscriptController } from '../chat/conversation-transcript-controller'
 
-function chatItem(id: string, seq: number, block: ChatMessage['blocks'][number], user = false): ChatMessage {
+function chatItem(
+  id: string,
+  seq: number,
+  block: ChatMessage['blocks'][number],
+  user = false,
+  turnAnchor?: ChatMessage['turnAnchor']
+): ChatMessage {
   return {
     id,
     projectId: 'p1',
@@ -32,6 +38,7 @@ function chatItem(id: string, seq: number, block: ChatMessage['blocks'][number],
     mentionIds: [],
     taskId: null,
     runId: null,
+    ...(turnAnchor !== undefined ? { turnAnchor } : {}),
     blocks: [block],
     source: { kind: 'agent_session', id }
   }
@@ -51,7 +58,16 @@ describe('复审3：Agent 流式正文与 transcript 收敛不重复、后台 tu
       chatItem('t-2', 3, { kind: 'text', text: '第二段', format: 'markdown' }),
       chatItem('th-1', 4, { kind: 'thought', text: '先想A再想B', collapsedByDefault: true })
     ])
-    expect(afterFlush).toEqual({ text: '未落库尾巴', thought: '' })
+    expect(afterFlush).toEqual({
+      text: '未落库尾巴',
+      thought: '',
+      streamKey: 'streaming:session:turn',
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown',
+      truncated: false,
+      reconcile: 'unverified'
+    })
 
     expect(reconcileLiveStreamWithTranscript(afterFlush, [
       chatItem('t-3', 5, { kind: 'text', text: '第一段第二段未落库尾巴', format: 'markdown' })
@@ -59,11 +75,11 @@ describe('复审3：Agent 流式正文与 transcript 收敛不重复、后台 tu
   })
 
   it('后台 session turn-end 清理只删对应 session 流，保留其他在途流；面板 turn-end 分支先于当前选中过滤', () => {
-    const streams = {
-      s1: { text: 'A1', thought: '' },
-      s2: { text: 'B1', thought: 'b' }
-    }
-    expect(clearSessionLiveStream(streams, 's2')).toEqual({ s1: { text: 'A1', thought: '' } })
+    const s1 = appendLiveStreamDelta(undefined, 'text', 'A1')
+    const s2 = appendLiveStreamDelta(undefined, 'text', 'B1')
+    s2.thought = 'b'
+    const streams = { s1, s2 }
+    expect(clearSessionLiveStream(streams, 's2')).toEqual({ s1 })
 
     const source = readFileSync(join(__dirname, 'AgentSessionPanel.tsx'), 'utf8')
     const onEventStart = source.indexOf('window.ade.agentSession.onEvent')
@@ -73,6 +89,166 @@ describe('复审3：Agent 流式正文与 transcript 收敛不重复、后台 tu
     expect(turnEndIdx).toBeLessThan(selectedFilterIdx)
     expect(source).toContain("record.event.type === 'tool'")
     expect(source).toContain('reconcileLiveStreamWithTranscript')
+  })
+})
+
+describe('P1-2：稳定 streaming 身份与锚点优先的「已到达即隐藏」', () => {
+  const known = (turnId: string, attemptId: string) => ({
+    turnId,
+    attemptId,
+    attribution: 'known' as const
+  })
+
+  it('锚点命中且 turn-end 已到：直接隐藏实时预览，不做任何字符串比较', () => {
+    const anchor = known('turn-1', 'attempt-1')
+    const stream = appendLiveStreamDelta(undefined, 'text', '实时正文还在', {
+      sessionId: 's1',
+      ...anchor
+    })
+    // 落库正文与实时正文完全不一致：只要同锚点且回合已结束，仍直接隐藏
+    const items = [
+      chatItem('u-1', 1, { kind: 'text', text: '实时正文还在（用户原话）', format: 'plain' }, true, anchor),
+      chatItem('t-1', 2, { kind: 'text', text: '完全不同的落库文本', format: 'markdown' }, false, anchor)
+    ]
+    expect(reconcileLiveStreamWithTranscript(stream, items, { turnEnded: true })).toBeNull()
+
+    // 同一份在途数据不走 turn-end 隐藏；非前缀不裁剪，保留完整预览
+    expect(reconcileLiveStreamWithTranscript(stream, items, { turnEnded: false })).toEqual(stream)
+  })
+
+  it('在途锚点命中：只用同锚点条目做严格前缀裁剪，不混入用户原话或其它回合', () => {
+    const anchor = known('turn-1', 'attempt-1')
+    let stream = appendLiveStreamDelta(undefined, 'text', '第一段第二段尾巴', {
+      sessionId: 's1',
+      ...anchor
+    })
+    stream = appendLiveStreamDelta(stream, 'thought', '先想A再想B', { sessionId: 's1', ...anchor })
+
+    const next = reconcileLiveStreamWithTranscript(stream, [
+      chatItem('u-1', 1, { kind: 'text', text: '第一段', format: 'plain' }, true, anchor),
+      chatItem(
+        't-other',
+        2,
+        { kind: 'text', text: '第二段', format: 'markdown' },
+        false,
+        known('turn-2', 'attempt-2')
+      ),
+      chatItem('t-1', 3, { kind: 'text', text: '第一段', format: 'markdown' }, false, anchor),
+      chatItem('th-1', 4, { kind: 'thought', text: '先想A', collapsedByDefault: true }, false, anchor)
+    ])
+    expect(next).toEqual({
+      text: '第二段尾巴',
+      thought: '再想B',
+      streamKey: 'streaming:s1:attempt:attempt-1',
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known',
+      truncated: false
+    })
+  })
+
+  it('锚点未知的兼容兜底：非前缀不裁剪并标记 unverified；实时文本是落库后缀时隐藏通道', () => {
+    const stream = appendLiveStreamDelta(undefined, 'text', '实时完整正文')
+    const nonPrefix = reconcileLiveStreamWithTranscript(stream, [
+      chatItem('t-1', 1, { kind: 'text', text: '已落库但不是前缀', format: 'markdown' })
+    ])
+    expect(nonPrefix).toEqual({ ...stream, reconcile: 'unverified' })
+
+    const tail = appendLiveStreamDelta(undefined, 'text', '尾巴')
+    expect(
+      reconcileLiveStreamWithTranscript(tail, [
+        chatItem('t-2', 2, { kind: 'text', text: '第一段尾巴', format: 'markdown' })
+      ])
+    ).toBeNull()
+  })
+
+  it('换回合：两侧锚点均为 known 且不同时清空旧内容并按新锚点重新累积', () => {
+    const anchorA = known('turn-1', 'attempt-1')
+    const anchorB = known('turn-2', 'attempt-2')
+    let stream = appendLiveStreamDelta(undefined, 'text', '旧回合', { sessionId: 's1', ...anchorA })
+    const keyA = stream.streamKey
+    stream = appendLiveStreamDelta(stream, 'thought', '旧思考', { sessionId: 's1', ...anchorA })
+    stream = appendLiveStreamDelta(stream, 'text', '新回合正文', { sessionId: 's1', ...anchorB })
+    expect(stream).toEqual({
+      text: '新回合正文',
+      thought: '',
+      streamKey: 'streaming:s1:attempt:attempt-2',
+      turnId: 'turn-2',
+      attemptId: 'attempt-2',
+      attribution: 'known',
+      truncated: false
+    })
+    expect(stream.streamKey).not.toBe(keyA)
+
+    // 同锚点继续追加；新记录 unknown 而当前 known 时保留当前锚点，不清空
+    stream = appendLiveStreamDelta(stream, 'text', '继续', { sessionId: 's1', ...anchorB })
+    stream = appendLiveStreamDelta(stream, 'text', '仍保留', {
+      sessionId: 's1',
+      attribution: 'unknown'
+    })
+    expect(stream.text).toBe('新回合正文继续仍保留')
+    expect(stream.attribution).toBe('known')
+    expect(stream.attemptId).toBe('attempt-2')
+    expect(stream.streamKey).toBe('streaming:s1:attempt:attempt-2')
+  })
+
+  it('锚点从 unknown 变为 known：只采纳锚点不清空已累积文本，流身份保持不变', () => {
+    let stream = appendLiveStreamDelta(undefined, 'text', '前半段', {
+      sessionId: 's1',
+      attribution: 'unknown'
+    })
+    const key = stream.streamKey
+    expect(stream.attribution).toBe('unknown')
+    expect(key).toBe('streaming:s1:turn')
+
+    stream = appendLiveStreamDelta(stream, 'text', '后半段', {
+      sessionId: 's1',
+      ...known('turn-1', 'attempt-1')
+    })
+    expect(stream.text).toBe('前半段后半段')
+    expect(stream.turnId).toBe('turn-1')
+    expect(stream.attemptId).toBe('attempt-1')
+    expect(stream.attribution).toBe('known')
+    expect(stream.streamKey).toBe(key)
+  })
+
+  it('实时文本发生过截断时不做前缀裁剪，在途保留完整预览（终态靠锚点隐藏收口）', () => {
+    const anchor = known('turn-1', 'attempt-1')
+    const stream = appendLiveStreamDelta(undefined, 'text', 'A'.repeat(40_001), {
+      sessionId: 's1',
+      ...anchor
+    })
+    expect(stream.truncated).toBe(true)
+    expect(stream.text).toHaveLength(40_000)
+
+    const next = reconcileLiveStreamWithTranscript(stream, [
+      chatItem(
+        't-1',
+        1,
+        { kind: 'text', text: 'A'.repeat(40_000), format: 'markdown' },
+        false,
+        anchor
+      )
+    ])
+    expect(next?.text).toBe(stream.text)
+    expect(next?.truncated).toBe(true)
+
+    // 回合结束后仍按锚点命中直接隐藏
+    expect(
+      reconcileLiveStreamWithTranscript(
+        stream,
+        [
+          chatItem(
+            't-2',
+            2,
+            { kind: 'text', text: 'A', format: 'markdown' },
+            false,
+            anchor
+          )
+        ],
+        { turnEnded: true }
+      )
+    ).toBeNull()
   })
 })
 

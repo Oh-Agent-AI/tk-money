@@ -210,7 +210,10 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   sessionReloadRef.current = sessionTranscript.reload
 
   const refreshSessionTranscript = useCallback(
-    async (targetSessionId?: string, options?: { clearStream?: boolean }): Promise<void> => {
+    async (
+      targetSessionId?: string,
+      options?: { clearStream?: boolean; turnEnded?: boolean }
+    ): Promise<void> => {
       if (targetSessionId && options?.clearStream) {
         setLiveStreams((prev) => clearSessionLiveStream(prev, targetSessionId))
       }
@@ -219,7 +222,9 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
         setLiveStreams((prev) => {
           const current = prev[targetSessionId]
           if (!current) return prev
-          const nextStream = reconcileLiveStreamWithTranscript(current, page.items)
+          const nextStream = reconcileLiveStreamWithTranscript(current, page.items, {
+            turnEnded: options?.turnEnded === true
+          })
           if (nextStream === current) return prev
           const next = { ...prev }
           if (nextStream) next[targetSessionId] = nextStream
@@ -294,7 +299,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
         )
         delete turnStartedAtRef.current[record.sessionId]
         if (record.sessionId === liveRef.current.id) {
-          void refreshSessionTranscript(record.sessionId)
+          void refreshSessionTranscript(record.sessionId, { turnEnded: true })
         }
         void refreshList()
         return
@@ -307,7 +312,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
           const kind = record.event.type
           setLiveStreams((prev) => ({
             ...prev,
-            [record.sessionId]: appendLiveStreamDelta(prev[record.sessionId], kind, delta)
+            [record.sessionId]: appendLiveStreamDelta(prev[record.sessionId], kind, delta, record)
           }))
         }
         return

@@ -338,3 +338,107 @@ describe('ChatMessageProjector 思考回合投影', () => {
     expect(items[1]?.blocks).toEqual([{ kind: 'text', text: '最终答案', format: 'markdown' }])
   })
 })
+
+describe('ChatMessageProjector 回合锚点投影（P1-2）', () => {
+  const projector = new ChatMessageProjector()
+  const sessionCtx = ctx({
+    conversationId: 'direct:p1:m-a',
+    session: { memberId: 'm-a', displayName: '研发甲', status: 'active' },
+    members: { 'm-a': { displayName: '研发甲', kind: 'agent', status: 'active' } }
+  })
+
+  it('从 payload 填 turnAnchor：attemptId / turnId / attribution 完整保留', () => {
+    const item = projector.projectAgentSessionEvent(
+      ev(1, 'text', {
+        text: '正文',
+        turnId: 'turn-1',
+        attemptId: 'attempt-1',
+        attribution: 'known',
+        protocolTurnId: 'native-1'
+      }),
+      sessionCtx
+    )
+    expect(item?.turnAnchor).toEqual({
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known'
+    })
+  })
+
+  it('payload 完全缺少锚点字段时 turnAnchor 为 null；仅 attribution=unknown 时按 unknown 投影', () => {
+    const legacy = projector.projectAgentSessionEvent(ev(2, 'text', { text: '无锚点正文' }), sessionCtx)
+    expect(legacy?.turnAnchor).toBeNull()
+
+    const lateFragment = projector.projectAgentSessionEvent(
+      ev(3, 'thought', { text: '迟到碎片', attribution: 'unknown' }),
+      sessionCtx
+    )
+    expect(lateFragment?.turnAnchor).toEqual({
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
+    })
+
+    // 只有 turnId 缺 attribution 时保守按 unknown，不冒充可核对
+    const partial = projector.projectAgentSessionEvent(
+      ev(4, 'text', { text: '部分锚点', turnId: 'turn-9' }),
+      sessionCtx
+    )
+    expect(partial?.turnAnchor).toEqual({
+      turnId: 'turn-9',
+      attemptId: null,
+      attribution: 'unknown'
+    })
+  })
+
+  it('其它投影（bot / team / task timeline）不填写 turnAnchor', () => {
+    const card = bot('text', 'bm_anchor')
+    const botItem = projector.projectBotMessage(
+      card,
+      ctx({ conversationId: 'direct:p1:manager1', linkedBotMessages: { [card.id]: card } })
+    )
+    expect('turnAnchor' in botItem).toBe(false)
+
+    const teamItem = projector.projectTeamMessage(
+      {
+        id: 'tm-anchor',
+        seq: 1,
+        revision: 1,
+        createdAt: '2026-12-23T00:00:00Z',
+        body: '群消息',
+        sourceKind: 'message',
+        sourceId: null,
+        mode: 'chat',
+        originSurface: 'project',
+        authorMemberId: null,
+        replyToId: null,
+        mentionIds: [],
+        taskId: null,
+        runId: null,
+        artifactRefs: []
+      },
+      ctx()
+    )
+    expect('turnAnchor' in teamItem).toBe(false)
+
+    const taskItem = projector.projectTaskTimelineItem(
+      {
+        sourceKey: 'audit:anchor-1',
+        kind: 'quality',
+        timestamp: '2026-12-23T03:00:00Z',
+        authorLabel: '管家',
+        authorMemberId: null,
+        body: '质检通过',
+        taskId: 't1',
+        messageId: null,
+        replyToId: null,
+        originSurface: 'activity',
+        sourceKind: 'task.quality_review',
+        sourceId: 'anchor-1',
+        artifactRefs: []
+      },
+      ctx()
+    )
+    expect('turnAnchor' in taskItem).toBe(false)
+  })
+})

@@ -40,6 +40,12 @@ export interface LiveTurnState {
   tools: LiveTurnTool[]
   /** 当前 prompt 是不是格式修复回合（spec 5.3）：状态文案与 data-repair 据此区分 */
   repair: boolean
+  /** 同一回合内恒定的流身份（streaming:<sessionId>:<startedAt>），不随内容增长变化 */
+  streamKey?: string
+  /** 记录级回合锚点：只记录，不因锚点变化丢弃正文；缺省视为旧数据/unknown */
+  turnId?: string | null
+  attemptId?: string | null
+  attribution?: 'known' | 'unknown'
 }
 
 /** 思考文字的保留上限（字符数）：长回合的早期思考对界面没有价值，只留末尾 */
@@ -62,6 +68,43 @@ function truncateTail(text: string, limit: number): string {
 
 function truncateHead(text: string, limit: number): string {
   return text.length > limit ? text.slice(0, limit) : text
+}
+
+interface LiveTurnRecordAnchor {
+  turnId: string | null
+  attemptId: string | null
+  attribution: 'known' | 'unknown'
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null
+}
+
+/** 只记录记录级锚点；字段完全缺省表示旧记录，不覆盖已有锚点 */
+function anchorOfRecord(record: AgentSessionEventRecord | AgentSessionStatusRecord): LiveTurnRecordAnchor | null {
+  const hasAny = record.turnId !== undefined || record.attemptId !== undefined || record.attribution !== undefined
+  if (!hasAny) return null
+  return {
+    turnId: nonEmpty(record.turnId),
+    attemptId: nonEmpty(record.attemptId),
+    attribution: record.attribution === 'known' ? 'known' : 'unknown'
+  }
+}
+
+function applyRecordAnchor(
+  state: LiveTurnState,
+  record: AgentSessionEventRecord | AgentSessionStatusRecord
+): LiveTurnState {
+  const anchor = anchorOfRecord(record)
+  if (!anchor) return state
+  if (
+    (state.turnId ?? null) === anchor.turnId &&
+    (state.attemptId ?? null) === anchor.attemptId &&
+    (state.attribution ?? 'unknown') === anchor.attribution
+  ) {
+    return state
+  }
+  return { ...state, ...anchor }
 }
 
 function applyThought(state: LiveTurnState, payload: unknown): LiveTurnState {
@@ -110,6 +153,7 @@ export function reduceLiveTurn(
   if (isStatusRecord(record)) {
     // 换了会话（或当前没有回合）→ 开启一个新回合
     if (state === null || state.sessionId !== record.sessionId) {
+      const anchor = anchorOfRecord(record)
       return {
         sessionId: record.sessionId,
         projectId: record.projectId,
@@ -120,14 +164,19 @@ export function reduceLiveTurn(
         thought: '',
         text: '',
         tools: [],
-        repair: record.repair === true
+        repair: record.repair === true,
+        streamKey: `streaming:${record.sessionId}:${record.at}`,
+        turnId: anchor?.turnId ?? null,
+        attemptId: anchor?.attemptId ?? null,
+        attribution: anchor?.attribution ?? 'unknown'
       }
     }
     // 同一会话再次 submitted → 同一回合里的新 prompt：保留开始时间与项目，
     // 更新相位与阶段，清空当前 prompt 的思考与工具行
     if (record.stage === 'submitted') {
+      const anchored = applyRecordAnchor(state, record)
       return {
-        ...state,
+        ...anchored,
         phase: record.phase,
         stage: record.stage,
         promptStartedAt: record.at,
@@ -139,22 +188,25 @@ export function reduceLiveTurn(
         repair: record.repair === true
       }
     }
-    // thinking / writing 只推进相位与阶段
-    return { ...state, phase: record.phase, stage: record.stage }
+    // thinking / writing 只推进相位与阶段；锚点变化只记录，不清空正文
+    const anchored = applyRecordAnchor(state, record)
+    return { ...anchored, phase: record.phase, stage: record.stage }
   }
 
   // 事件记录：不是当前回合会话的（含还没有回合时）一律忽略
   if (state === null || record.sessionId !== state.sessionId) return state
+  // 记录级锚点只记录，不因锚点变化丢弃事件或清空正文
+  const anchored = applyRecordAnchor(state, record)
   switch (record.event.type) {
     case 'thought':
-      return applyThought(state, record.event.payload)
+      return applyThought(anchored, record.event.payload)
     case 'text':
-      return applyText(state, record.event.payload)
+      return applyText(anchored, record.event.payload)
     case 'tool':
-      return applyTool(state, record.event.payload)
+      return applyTool(anchored, record.event.payload)
     // plan / usage / turn-end / user / permission / error 不进实时块
     default:
-      return state
+      return anchored
   }
 }
 

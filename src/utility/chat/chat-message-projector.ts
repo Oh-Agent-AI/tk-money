@@ -4,6 +4,7 @@ import {
   assertNever,
   type ChatBlock,
   type ChatMessage,
+  type ChatTurnAnchor,
   type MessageAuthor,
   type QuotedMessageRef,
   type QuotedMessageRefView
@@ -129,6 +130,24 @@ export function sanitizePublicLabel(value: unknown, fallback: string, maxChars =
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null
+}
+
+/**
+ * 从事件 payload 读取回合归属锚点。真实落库在无回合上下文时不写任何锚点字段，
+ * 因此这里必须容忍完全缺失（返回 null），不能假定额外字段一定存在。
+ */
+function payloadTurnAnchor(payload: Record<string, unknown>): ChatTurnAnchor | null {
+  const turnId = nonEmptyString(payload.turnId)
+  const attemptId = nonEmptyString(payload.attemptId)
+  const rawAttribution = payload.attribution
+  const attribution: 'known' | 'unknown' | null =
+    rawAttribution === 'known' || rawAttribution === 'unknown' ? rawAttribution : null
+  if (!turnId && !attemptId && attribution === null) return null
+  return {
+    turnId,
+    attemptId,
+    attribution: attribution === 'known' ? 'known' : 'unknown'
+  }
 }
 
 function snapshotKind(value: unknown): 'user' | 'manager' | 'agent' | null {
@@ -263,6 +282,7 @@ export class ChatMessageProjector {
     if (!Number.isInteger(event.seq) || event.seq < 1) return null
 
     const payload = isRecord(event.payload) ? event.payload : {}
+    const turnAnchor = payloadTurnAnchor(payload)
     const sessionMember = context.session?.memberId
       ? context.members?.[context.session.memberId]
       : undefined
@@ -393,6 +413,7 @@ export class ChatMessageProjector {
       mentionIds: [],
       taskId: context.session?.taskId ?? (typeof payload.taskId === 'string' ? payload.taskId : null),
       runId: context.session?.runId ?? (typeof payload.runId === 'string' ? payload.runId : null),
+      turnAnchor,
       blocks,
       source: { kind: 'agent_session', id: event.id }
     }

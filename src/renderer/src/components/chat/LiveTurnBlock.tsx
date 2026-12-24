@@ -29,10 +29,16 @@ export function LiveTurnBlock({
   const thought = turn.thought.trim()
   const preview = liveTurnTextPreview(turn.text)
   const initial = Array.from(authorName || '?')[0] ?? '?'
+  const streamKey = turn.streamKey ?? `streaming:${turn.sessionId}:${turn.startedAt}`
+  const attribution = turn.attribution ?? 'unknown'
 
   return (
     <div
       data-testid="live-turn"
+      data-live-turn-key={streamKey}
+      data-live-turn-id={turn.turnId ?? ''}
+      data-live-turn-attempt-id={turn.attemptId ?? ''}
+      data-live-turn-attribution={attribution}
       data-stage={turn.stage}
       data-phase={turn.phase ?? ''}
       data-repair={turn.repair ? 'true' : 'false'}

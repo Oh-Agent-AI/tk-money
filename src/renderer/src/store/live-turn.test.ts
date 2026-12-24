@@ -62,7 +62,11 @@ describe('reduceLiveTurn 新建回合', () => {
       thought: '',
       text: '',
       tools: [],
-      repair: false
+      repair: false,
+      streamKey: 'streaming:s1:5000',
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
     })
   })
 
@@ -105,7 +109,11 @@ describe('reduceLiveTurn 同会话新 prompt', () => {
       thought: '',
       text: '',
       tools: [],
-      repair: false
+      repair: false,
+      streamKey: 'streaming:s1:1000',
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
     })
   })
 
@@ -381,6 +389,94 @@ describe('reduceLiveTurn 回复文字', () => {
     expect(state?.text.length).toBe(64 * 1024)
     expect(state?.text.startsWith(chunk('a'))).toBe(true)
     expect(state?.text.includes(chunk('j'))).toBe(false)
+  })
+})
+
+describe('P1-2：实时回合的稳定身份与记录级锚点', () => {
+  it('稳定 streamKey 在同一回合内恒定，换会话才生成新 key', () => {
+    let state = startedTurn()
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    state = reduceLiveTurn(state, eventRecord('text', { text: '正文' })) as LiveTurnState
+    state = reduceLiveTurn(state, statusRecord({ stage: 'thinking', at: 1500 })) as LiveTurnState
+    state = reduceLiveTurn(state, statusRecord({ stage: 'writing', at: 1800 })) as LiveTurnState
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    // 同会话的新 prompt（submitted）沿用同一回合 key，内容照旧清空
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', at: 3000 })) as LiveTurnState
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    expect(state.text).toBe('')
+
+    const nextSession = reduceLiveTurn(
+      state,
+      statusRecord({ sessionId: 's2', projectId: 'p2', at: 7000 })
+    )
+    expect(nextSession?.streamKey).toBe('streaming:s2:7000')
+  })
+
+  it('记录级锚点随 status / 事件记录写入，旧记录缺省时不覆盖已知锚点', () => {
+    const state = reduceLiveTurn(
+      null,
+      statusRecord({
+        at: 1000,
+        turnId: 'turn-1',
+        attemptId: 'attempt-1',
+        attribution: 'known'
+      })
+    )
+    expect(state).toMatchObject({
+      streamKey: 'streaming:s1:1000',
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known'
+    })
+
+    // 旧记录不带任何锚点字段：保留已知锚点
+    const legacy = reduceLiveTurn(state, eventRecord('text', { text: '旧记录正文' }))
+    expect(legacy).toMatchObject({
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known',
+      text: '旧记录正文'
+    })
+  })
+
+  it('锚点变化（unknown → known 或换锚点）只记录，不因此丢弃已累积正文与思考', () => {
+    let state = reduceLiveTurn(startedTurn(), eventRecord('text', { text: '前半段' }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: '思考A' }))
+    expect(state?.turnId).toBeNull()
+    expect(state?.attribution).toBe('unknown')
+
+    // 同一回合的 record 从 unknown 变为 known：只采纳锚点，不清空正文
+    state = reduceLiveTurn(
+      state,
+      eventRecord(
+        'text',
+        { text: '后半段' },
+        { turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' }
+      )
+    )
+    expect(state?.text).toBe('前半段后半段')
+    expect(state?.thought).toBe('思考A')
+    expect(state?.turnId).toBe('turn-1')
+    expect(state?.attemptId).toBe('attempt-1')
+    expect(state?.attribution).toBe('known')
+
+    // 锚点再次变化（含 thinking 阶段）：只更新记录，绝不丢正文
+    state = reduceLiveTurn(
+      state,
+      statusRecord({
+        phase: 'plan',
+        stage: 'thinking',
+        at: 2000,
+        turnId: 'turn-2',
+        attemptId: 'attempt-2',
+        attribution: 'known'
+      })
+    )
+    expect(state?.text).toBe('前半段后半段')
+    expect(state?.thought).toBe('思考A')
+    expect(state?.turnId).toBe('turn-2')
+    expect(state?.attemptId).toBe('attempt-2')
+    expect(state?.streamKey).toBe('streaming:s1:1000')
   })
 })
 

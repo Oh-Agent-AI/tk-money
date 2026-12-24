@@ -67,7 +67,16 @@ export function SessionLiveTurnSlot({
   if (!starting && !sending && !hasStream && !cancelNotice && !error) return null
 
   return (
-    <div className="space-y-1.5 pt-1" data-testid="session-live-turn-slot">
+    <div
+      className="space-y-1.5 pt-1"
+      data-testid="session-live-turn-slot"
+      data-live-stream-key={stream?.streamKey ?? ''}
+      data-live-turn-id={stream?.turnId ?? ''}
+      data-live-turn-attempt-id={stream?.attemptId ?? ''}
+      data-live-turn-attribution={stream?.attribution ?? ''}
+      data-live-stream-reconcile={stream?.reconcile ?? ''}
+      data-live-stream-truncated={stream?.truncated ? 'true' : 'false'}
+    >
       {starting && (
         <div
           data-testid="panel-turn-stage"

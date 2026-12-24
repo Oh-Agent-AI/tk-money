@@ -116,8 +116,15 @@
 
 ### 6.1 身份与去重
 
-- 实时回合使用**稳定 id**（建议 `streaming:<conversationId>`），不随内容变化重建 DOM（Orca 用固定 `'streaming'`）。
-- 落库到达后**隐藏实时预览**，而不是靠字符串重叠裁剪；保留重叠裁剪作为兜底。
+- 实时回合使用**稳定 id**，同一回合内不随内容增长或锚点补全而改变：
+  - Agent 会话面板：`SessionLiveStreamText.streamKey`。锚点已知时为 `streaming:<sessionId>:attempt:<attemptId>`（无 attemptId 用 `:turn:<turnId>`），锚点未知时为 `streaming:<sessionId>:turn`；unknown → known 时保留首次生成的 key。`SessionLiveTurnSlot` 暴露 `data-live-stream-key` 等属性。
+  - 项目群 / Bot：`LiveTurnState.streamKey = streaming:<sessionId>:<startedAt>`，同一回合恒定；`LiveTurnBlock` 根元素暴露 `data-live-turn-key` 与 `data-live-turn-id` / `data-live-turn-attempt-id` / `data-live-turn-attribution`，调用点（`ChatStream` / `ProjectTeamChatPanel`）以它作 React key。
+- **Agent 面板路径（已实施，锚点优先）**：`ChatMessage.turnAnchor` 由投影器从 `agent_session` 事件 payload 的 `turnId` / `attemptId` / `attribution` 填写（payload 完全缺省时为 `null`，`attribution` 缺省按 `unknown`；其它投影不填）。
+  - 实时侧与落库侧锚点均可核对（`attribution === 'known'` 且有 id）且 transcript 存在同锚点条目（attemptId 非空按 attemptId 比，否则按 turnId 比）：`turn-end` 已到则**直接隐藏实时预览（返回 `null`），不做任何字符串比较**；仍在途则只用同锚点条目做**严格前缀裁剪**，落库文本不是实时文本前缀时不裁剪，保留完整预览。
+  - 任一侧锚点 unknown / 缺失时退化为兼容兜底：整页非用户 agent 条目拼接 + 严格前缀守卫——落库文本是实时文本前缀则裁掉该前缀；实时文本是落库文本的非空后缀则视为已全部到达、隐藏该通道；其它情况一律不裁剪，返回 `reconcile: 'unverified'` 标记为未经锚点核对。
+  - 实时文本发生过尾部截断（`truncated: true`，text > 40,000 或 thought > 20,000 字符）时**不做前缀裁剪**，在途保留完整预览，终态依赖锚点命中隐藏收口；长回合被截断后在途重复显示的风险仍在。
+  - `turn-end` 仍清空该 session 实时流；若迟到 delta 在刷新窗口内重新建立流，刷新以 `turnEnded` 标记按锚点命中隐藏。
+- **项目群 / Bot 路径（限制）**：`BotMessage` 只有 `runId` / `conversationKey`，没有 turnId / attemptId 锚点；按 ZCode 口径不得用「最近一条 assistant」或数组下标推断归属，因此该路径**未实现锚点隐藏或新增字符串裁剪**，仅记录记录级锚点与稳定 key，实时块仍由现有「send 收尾 / 状态离开 planning」清空。
 - 同一回合的思考与正文分属两个通道，互不覆盖。
 
 ### 6.2 投递
@@ -134,6 +141,8 @@
 ### 6.4 结束态
 
 - 落库消息与实时预览必须逐字一致；不一致视为缺陷。
+- Agent 面板：锚点命中且 `turn-end` 已到直接隐藏实时预览（不再比字符串）；锚点未知的兼容兜底仅在严格前缀 / 后缀守卫下裁剪并带 `reconcile: 'unverified'` 标记；实时文本被截断时不做前缀裁剪。
+- 项目群 / Bot：无回合锚点，未实现「已到达即隐藏」；结束态依赖现有 send 收尾 / 状态离开 planning 清空实时块，以及后续落库消息替换。
 - 回合结束后实时块移除，不留残影。
 
 ---
@@ -259,7 +268,7 @@
 
 ### P1（建议下一批）
 1. Markdown 渲染（落库 + 流式同一渲染器）。**已完成（2026-12-24）**：16 项 SSR 用例 + 两轮真机脚本，逐字一致与安全不变量均通过，见 §9。
-2. 稳定 streaming id + 「已到达即隐藏」去重，保留重叠裁剪兜底。
+2. 稳定 streaming id + 「已到达即隐藏」去重，保留重叠裁剪兜底。**已实施（2026-12-24，部分）**：Agent 面板完成锚点优先隐藏（锚点命中 + turn-end 直接隐藏）、在途严格前缀裁剪与 unknown 兼容兜底（`reconcile: 'unverified'`）、稳定 `streamKey`；项目群 / Bot 完成稳定 `streamKey` 与记录级锚点，但因 `BotMessage` 无回合锚点**未实现锚点隐藏**，仍由现有收尾机制清空。验证：`tsc --noEmit`（web / node）退出码均为 0；指定 3 个回归文件 60 项通过（投影器 11、live-turn 38、review-stream-and-direct 11）；聊天 / agent-session / board 目录 24 个测试文件 235 项通过。真机 DOM 脚本未运行（待补）。
 3. 工具行按回合折叠。
 4. 滚动：按帧合并布局读取、跟随阈值参数化。
 

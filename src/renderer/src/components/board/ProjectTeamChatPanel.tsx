@@ -368,7 +368,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   }, [botMessages, projectId, transcript.page.linkedBotMessages])
 
   const liveTurnSlot = liveTurn ? (
-    <LiveTurnBlock turn={liveTurn} authorName={liveManagerName} />
+    <LiveTurnBlock
+      key={liveTurn.streamKey ?? `streaming:${liveTurn.sessionId}:${liveTurn.startedAt}`}
+      turn={liveTurn}
+      authorName={liveManagerName}
+    />
   ) : botStatus?.state === 'planning' || teamTurnCount > 0 || sending ? (
     <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-fg-muted" data-testid="team-manager-progress">
       <Loader2 className="h-3 w-3 animate-spin shrink-0" />
