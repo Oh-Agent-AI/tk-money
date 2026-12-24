@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Bot, MoreHorizontal } from 'lucide-react'
+import { Bot, MoreHorizontal, X } from 'lucide-react'
 import type {
   AgentSession,
   AgentSessionStage,
   AgentSessionSummary,
   RuntimeProviderId
 } from '@shared/contracts'
-import type { ConversationPageResult, ConversationRef, QuotedMessageRef } from '@shared/chat/contracts'
+import type { ChatMessage, ConversationPageResult, ConversationRef, QuotedMessageRef } from '@shared/chat/contracts'
+import type { ReplyPreviewView } from '@renderer/components/chat/transcript-types'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -97,6 +98,7 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const [listOverride, setListOverride] = useState<boolean | null>(null)
   const [legacyArchiveOpen, setLegacyArchiveOpen] = useState(false)
   const [followMoreOpen, setFollowMoreOpen] = useState(false)
+  const [followReplyToId, setFollowReplyToId] = useState<string | null>(null)
   const [viewWidth, setViewWidth] = useState(0)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [liveStreams, setLiveStreams] = useState<Record<string, SessionLiveStreamText>>({})
@@ -144,7 +146,8 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
         expectedProjectId: sendContext.projectId,
         expectedMemberId: sendContext.memberId,
         direct: true,
-        ...(sendContext.quotedMessageRef ? { quotedMessageRef: sendContext.quotedMessageRef } : {})
+        ...(sendContext.quotedMessageRef ? { quotedMessageRef: sendContext.quotedMessageRef } : {}),
+        ...(sendContext.replyToId ? { replyToId: sendContext.replyToId } : {})
       }),
       onTranscriptReset: () => {
         setError(null)
@@ -369,7 +372,8 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const handleSend = async (reconcile = false): Promise<void> => {
     if (direct) {
       const quoteRef: QuotedMessageRef | null = stagedQuote?.pointer ?? null
-      const result = await directController.send(reconcile, quoteRef)
+      const result = await directController.send(reconcile, quoteRef, followReplyToId)
+      if (result.sent) setFollowReplyToId(null)
       if (result.sent && stagedQuote) {
         useConversationQuoteStore
           .getState()
@@ -576,6 +580,23 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
     return out
   }, [directoryMembers])
 
+  const followMessages = sessionTranscript.page.items
+  const followMessageById = useMemo(() => new Map(followMessages.map((m) => [m.id, m])), [followMessages])
+  const followReplyPreviewsById = useMemo(() => {
+    const out: Record<string, ReplyPreviewView> = {}
+    for (const m of followMessages) {
+      if (!m.replyToId) continue
+      const parent = followMessageById.get(m.replyToId)
+      if (!parent) continue
+      const text = parent.blocks
+        .flatMap((b) => (b.kind === 'text' ? [b.text] : []))
+        .join(' ')
+        .trim()
+      out[m.id] = { label: parent.author.displayName, text: text.slice(0, 40) || '查看消息' }
+    }
+    return out
+  }, [followMessages, followMessageById])
+
   if (!selectedProjectId) {
     return (
       <div className="h-full flex items-center justify-center text-sm text-fg-muted">
@@ -611,12 +632,35 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
   const hasLiveSlotContent =
     starting || sending || Boolean(activeStream?.text || activeStream?.thought) || Boolean(cancelNotice) || Boolean(currentError)
 
+  const followReplyParent = followReplyToId ? followMessageById.get(followReplyToId) ?? null : null
+  const followReplySummary = followReplyParent
+    ? `${followReplyParent.author.displayName}：${followReplyParent.blocks
+        .flatMap((b) => (b.kind === 'text' ? [b.text] : []))
+        .join(' ')
+        .trim()
+        .slice(0, 60) || '所选消息'}`
+    : null
+
   const quoteContextSlot =
     direct && stagedQuote ? (
       <QuotedMessagePreviewBar
         preview={stagedQuote.preview}
         onClear={() => useConversationQuoteStore.getState().clear(stagedQuote.conversationId)}
       />
+    ) : followUp && followReplyToId ? (
+      <div className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-surface border border-border text-fg-subtle">
+        <span className="truncate">
+          {followReplySummary ? `回复 ${followReplySummary}` : '回复所选消息（原消息不在当前可见范围）'}
+        </span>
+        <button
+          type="button"
+          onClick={() => setFollowReplyToId(null)}
+          aria-label="取消回复"
+          className="p-0.5 rounded hover:bg-hover cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
     ) : null
 
   const canSend =
@@ -787,6 +831,12 @@ export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } =
             hasMore: sessionTranscript.page.hasMore,
             onLoadMore: () => void sessionTranscript.loadMore(),
             memberMetaById,
+            ...(followUp
+              ? {
+                  replyPreviewsById: followReplyPreviewsById,
+                  onReply: (msg: ChatMessage) => setFollowReplyToId(msg.id)
+                }
+              : {}),
             onAnswerPermission: (sid, rid, optionId) => handleAnswerPermission(sid, rid, optionId),
             liveTurnSlot: hasLiveSlotContent ? liveTurnSlot : null,
             emptyState:

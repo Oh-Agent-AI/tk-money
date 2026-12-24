@@ -1644,6 +1644,7 @@ export function createUtilityRuntime(options?: {
         return await agentSessions.send(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
           clientRequestId,
           ...(rec.quotedMessageRef != null ? { quotedMessageRef: parseQuotedMessageRef(rec.quotedMessageRef) } : {}),
+          ...(typeof rec.replyToId === 'string' && rec.replyToId.trim() ? { replyToId: rec.replyToId.trim() } : {}),
           ...(rec.expectedProjectId != null ? { expectedProjectId: String(rec.expectedProjectId) } : {}),
           ...(rec.expectedMemberId !== undefined
             ? { expectedMemberId: rec.expectedMemberId == null ? null : String(rec.expectedMemberId) }

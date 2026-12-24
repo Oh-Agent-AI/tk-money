@@ -366,6 +366,42 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
     .strict(),
   z
     .object({
+      kind: z.literal('pause_member_work'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          taskId: z.string().min(1).nullable().optional(),
+          turnId: z.string().min(1).nullable().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('start_member_work'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          taskId: z.string().min(1).nullable().optional(),
+          turnId: z.string().min(1).nullable().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('continue_member_work'),
+      payload: z
+        .object({
+          memberId: z.string().min(1),
+          taskId: z.string().min(1).nullable().optional(),
+          turnId: z.string().min(1).nullable().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('record_metrics'),
       payload: z
         .object({

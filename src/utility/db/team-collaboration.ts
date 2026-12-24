@@ -1717,7 +1717,8 @@ export function listTaskMessageRows(store: AdeStore, projectId: string, taskId: 
 export function projectBotMessagesToTeam(
   store: AdeStore,
   projectId: string,
-  botMessages: readonly BotMessage[]
+  botMessages: readonly BotMessage[],
+  options?: { replyToId?: string | null }
 ): TeamMessageView[] {
   requireProject(store, projectId)
   const team = ensureDefaultTeam(store, projectId)
@@ -1754,7 +1755,7 @@ export function projectBotMessagesToTeam(
           visibility: isUserVisibleRestrictedAudience(audience) ? 'restricted' : 'project',
           audience,
           body: null,
-          replyToId: null,
+          replyToId: options?.replyToId ?? null,
           mentionIds: [],
           taskId: null,
           runId: null,

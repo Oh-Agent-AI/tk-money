@@ -119,6 +119,9 @@ export type ManagerAction =
   | { kind: 'propose_work_order'; payload: ProposeWorkOrderPayload }
   | { kind: 'record_metrics'; payload: RecordMetricsPayload }
   | { kind: 'assign_member_work'; payload: AssignMemberWorkPayload }
+  | { kind: 'pause_member_work'; payload: MemberWorkControlPayload }
+  | { kind: 'start_member_work'; payload: MemberWorkControlPayload }
+  | { kind: 'continue_member_work'; payload: MemberWorkControlPayload }
 
 export interface ProposeWorkOrderPayload {
   content?: Record<string, unknown>
@@ -141,6 +144,12 @@ export interface AssignMemberWorkPayload {
   instruction: string
   kind: 'task' | 'inquiry'
   taskId?: string | null
+}
+
+export interface MemberWorkControlPayload {
+  memberId: string
+  taskId?: string | null
+  turnId?: string | null
 }
 
 export interface RecordMetricsPayload {
@@ -410,7 +419,10 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   team_member_deactivate: 'pre_authorized',
   propose_work_order: 'auto',
   record_metrics: 'auto',
-  assign_member_work: 'pre_authorized'
+  assign_member_work: 'pre_authorized',
+  pause_member_work: 'pre_authorized',
+  start_member_work: 'pre_authorized',
+  continue_member_work: 'pre_authorized'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================

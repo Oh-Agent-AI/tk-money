@@ -100,6 +100,7 @@ export interface ManagerRuntimeOptions {
    * 生产接线必须提供（BotRuntime 传入）；只有直接构造 runner 的单测可以省略。
    */
   getSkills?: () => SkillMeta[]
+  memberExecutionPorts?: import('../db/member-execution-control').MemberExecutionPorts
 }
 
 const MANAGER_TIMEOUT_MS = 60_000
@@ -164,7 +165,7 @@ const OUTPUT_CONTRACT = [
   '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | propose_work_order | record_metrics | assign_member_work',
+  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
   '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
@@ -193,6 +194,9 @@ const ACTION_PAYLOAD_GUIDE = [
   '- propose_plan_patch: { planId, expectedVersion, reason, changes: [{ type: "update_priority", taskKey, priority } | { type: "update_pending_task", taskKey, patch: { title?, deliverable?, description?, acceptanceCriteria?, priority?, inputRefs? } } | { type: "update_dependencies", taskKey, dependsOnKeys } | { type: "update_bindings", taskKey, artifactBindings } | { type: "cancel_pending_task", taskKey, reason } | { type: "add_task", item: ManagerPlanItem }], expectedImpact? }；update_dependencies 只替换全部显式依赖，空数组表示清空，from=task 绑定边独立保留，禁止借 inputRefs 传绑定；update_bindings 需人工确认并按最新已签收输出刷新快照',
   '- dispatch_task: { taskId } 校验指定任务并唤醒调度器，启动顺序由调度器决定。不要用它给成员发一句自由聊天。',
   '- assign_member_work: { memberId, title, instruction, kind: "task"|"inquiry", taskId? } 向指定成员注入本任务或本问询提示词。kind=task 时必须绑定已确认任务，执行仍由调度器放行，并受 autoDispatchApprovedTasks 约束。kind=inquiry 只能问询，不能改执行、发布或花费。targetRef 在绑定任务时用 taskId，问询时用 memberId。',
+  '- pause_member_work: { memberId, taskId?, turnId? } 暂停指定成员当前正在运行的任务、问询或会话。宿主会走既有停止路径，并在停止确认后才算暂停。不能暂停整个项目。targetRef 用 memberId，expectedVersion 用该成员 version。',
+  '- start_member_work: { memberId, taskId?, turnId? } 启动该成员已安排、且现有调度门禁已经允许的待办工作。任务启动仍受 autoDispatchApprovedTasks 和确认计划/依赖约束。不要用它发布或花费。targetRef 用 memberId。',
+  '- continue_member_work: { memberId, taskId?, turnId? } 仅在 Manager 暂停且停止已确认后，继续该成员被暂停的工作。项目级暂停只能由 CEO 恢复。targetRef 用 memberId。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
   '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_approval: { subject, detail }',
@@ -635,7 +639,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             ...(input.turnId ? { turnId: input.turnId } : {}),
             startWorkflow: options.startWorkflow,
             resetTaskFailures: options.resetTaskFailures,
-            paused: input.paused === true
+            paused: input.paused === true,
+            ...(options.memberExecutionPorts ? { memberExecutionPorts: options.memberExecutionPorts } : {})
           })
         ],
         policy: settings.policy,

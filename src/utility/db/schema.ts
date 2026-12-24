@@ -10,7 +10,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 56
+export const SCHEMA_VERSION = 57
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3130,6 +3130,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateMemberWorkTurnsV56(db)
     }
+  },
+  {
+    version: 57,
+    name: 'member_execution_pauses_v57',
+    up: (db) => {
+      migrateMemberExecutionPausesV57(db)
+    }
   }
 ]
 
@@ -3241,6 +3248,29 @@ function migrateMemberWorkTurnsV56(db: DatabaseSync): void {
       ON member_work_turns(project_id, confirmation_status, status);
     CREATE INDEX IF NOT EXISTS idx_member_work_turns_task
       ON member_work_turns(task_id, status);
+  `)
+}
+
+function migrateMemberExecutionPausesV57(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS member_execution_pauses (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      member_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL CHECK (target_kind IN ('task', 'inquiry', 'session')),
+      task_id TEXT,
+      turn_id TEXT,
+      session_id TEXT,
+      run_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pausing', 'paused', 'continued')),
+      stop_confirmed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_member
+      ON member_execution_pauses(project_id, member_id, status);
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_task
+      ON member_execution_pauses(task_id, status);
   `)
 }
 
@@ -3673,7 +3703,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 53, suffix: 'bot-message-quotes-v53' },
       { exists: hasSchema, version: 54, suffix: 'project-chat-audience-v54' },
       { exists: hasSchema, version: 55, suffix: 'session-ownership-associations-v55' },
-      { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' }
+      { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' },
+      { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

@@ -515,7 +515,10 @@ export type NativeAgentSessionPort = Pick<
       /** REL-06：会话适配器的宿主握手验证（执行前发现验证记录缺失/过期时触发） */
       | 'sessionAdapterFingerprint'
       | 'verifyAdapter'
-    >
+      | 'cancelTurn'
+    > & {
+      hasActiveTurn?: (sessionId: string) => boolean
+    }
   >
 
 export async function executeGenericAgentTask(ctx: {

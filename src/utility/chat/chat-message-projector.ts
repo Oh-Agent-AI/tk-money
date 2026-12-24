@@ -388,7 +388,7 @@ export class ChatMessageProjector {
       revision: 1,
       author,
       createdAt: event.createdAt,
-      replyToId: null,
+      replyToId: typeof payload.replyToId === 'string' && payload.replyToId.trim() ? payload.replyToId.trim() : null,
       quotedRef: quotedView,
       mentionIds: [],
       taskId: context.session?.taskId ?? (typeof payload.taskId === 'string' ? payload.taskId : null),
