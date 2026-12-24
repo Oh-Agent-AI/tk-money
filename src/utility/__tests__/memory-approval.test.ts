@@ -451,7 +451,9 @@ describe('v20 → v21 历史迁移回填', () => {
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
 
-  it('只固定未编辑且与复盘原文一致的记忆；编辑/无审计/未批准/无来源/原文不符保持 NULL，之后可编辑与显式确认', () => {
+  // 该用例用文件库把 schema 降回 v20 再重开，会把 v21 之后的全部迁移重跑一遍：单跑约 3.5s，
+  // 全量并发下实测 11s+，默认 5s 超时会被负载抖动打穿。断言不变，只显式给出上限。
+  it('只固定未编辑且与复盘原文一致的记忆；编辑/无审计/未批准/无来源/原文不符保持 NULL，之后可编辑与显式确认', { timeout: 30_000 }, () => {
     const dir = mkdtempSync(join(tmpdir(), 'tk-money-memory-approval-'))
     tempDirs.push(dir)
     const dbPath = join(dir, 'ade.sqlite')
