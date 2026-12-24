@@ -10,6 +10,7 @@ import {
   resolveComposerEnterAction
 } from './ConversationComposer'
 import { ConversationSurface } from './ConversationSurface'
+import { MentionPicker } from './MentionPicker'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { SummaryDividerRow } from './SummaryDividerRow'
@@ -284,6 +285,46 @@ describe('ConversationSurface 共享聊天主体', () => {
     expect(bannerAt).toBeGreaterThan(headerAt)
     expect(statusAt).toBeGreaterThan(bannerAt)
     expect(composerAt).toBeGreaterThan(statusAt)
+  })
+})
+
+describe('MentionPicker 浮层名单', () => {
+  it('按查询过滤，名字在左、种类在右，不含插件或连接器', () => {
+    const html = renderToStaticMarkup(
+      createElement(MentionPicker, {
+        query: '研',
+        selectedIds: [],
+        onPick: () => undefined,
+        candidates: [
+          {
+            id: 'm-mgr',
+            projectId: 'p1',
+            kind: 'manager',
+            displayName: '项目管家',
+            role: 'manager',
+            runtimeBindingRef: null,
+            status: 'active',
+            createdAt: '2026-12-22T00:00:00.000Z'
+          },
+          {
+            id: 'm-agent-1',
+            projectId: 'p1',
+            kind: 'agent',
+            displayName: '研究员小李',
+            role: 'research',
+            runtimeBindingRef: null,
+            status: 'active',
+            createdAt: '2026-12-22T00:00:00.000Z'
+          }
+        ]
+      })
+    )
+    expect(html).toContain('data-testid="team-mention-menu"')
+    expect(html).toContain('研究员小李')
+    expect(html).not.toContain('项目管家')
+    expect(html).toContain('研究')
+    expect(html).not.toContain('插件')
+    expect(html).not.toContain('连接器')
   })
 })
 

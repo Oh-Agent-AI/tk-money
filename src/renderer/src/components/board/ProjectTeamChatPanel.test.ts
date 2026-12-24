@@ -306,6 +306,8 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('Manager 还不能回复')
     expect(html).toContain('team-composer-extras')
     expect(html).not.toContain('team-default-target')
+    expect(html).not.toContain('team-mention-trigger')
+    expect(html).not.toContain('发给：')
     expect(html).not.toContain('data-testid="team-audience-label"')
     expect(html).not.toContain('data-testid="team-audience-control"')
     expect(html).not.toContain('团队可见')

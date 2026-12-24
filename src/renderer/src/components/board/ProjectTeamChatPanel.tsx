@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AtSign,
   ChevronRight,
   Users,
   Gauge,
@@ -11,7 +10,7 @@ import {
 } from 'lucide-react'
 import type { ConversationRef, ChatMessage } from '@shared/chat/contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
-import { TEAM_MAX_MENTIONS, TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts'
+import { TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts'
 import { parseMessageAudience } from '@shared/orchestrator-audience'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
@@ -35,6 +34,8 @@ import {
 import { displayManagerName } from '@shared/bot-profile'
 import { DEFAULT_BOT_NAME } from '@renderer/lib/workspace-views'
 import { ConversationSurface } from '../chat/ConversationSurface'
+import { MentionPicker } from '../chat/MentionPicker'
+import { insertMentionToken, readActiveMentionQuery } from '../chat/mention-query'
 import { LiveTurnBlock } from '../chat/LiveTurnBlock'
 import { pickConversationStatus } from '../chat/ConversationStatusStrip'
 import { formatMemberRouteReceipt } from '../chat/MemberRouteReceiptList'
@@ -47,7 +48,7 @@ import {
   projectGroupFilterEmptyLabel,
   type ProjectGroupMessageFilter
 } from '@shared/chat/group-filter'
-import { memberKindLabel, memberRoleLabel } from '../member/member-profile-helpers'
+import { memberRoleLabel } from '../member/member-profile-helpers'
 import { LegacyPrivateChatArchive } from '../legacy-archive/LegacyPrivateChatArchive'
 
 const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: string }> = [
@@ -132,6 +133,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const teamMessages = useTeamStore((s) => s.messages)
 
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
+  const [mentionQuery, setMentionQuery] = useState('')
+  const mentionStartRef = useRef<number | null>(null)
   const [taskPickerOpen, setTaskPickerOpen] = useState(false)
   const [composerExtrasOpen, setComposerExtrasOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
@@ -471,6 +474,35 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   ])
   const composerContextSlot = (
     <>
+      {mentionMenuOpen && composerAudience !== 'private' && (
+        <MentionPicker
+          candidates={mentionCandidates}
+          query={mentionQuery}
+          selectedIds={selectedMentionIds}
+          onPick={(member) => {
+            const start = mentionStartRef.current
+            const cursor = textareaRef.current?.selectionStart ?? draft.length
+            if (start != null) {
+              const inserted = insertMentionToken(draft, start, cursor, member.displayName)
+              useTeamStore.getState().setDraft(inserted.text)
+              requestAnimationFrame(() => {
+                const el = textareaRef.current
+                if (!el) return
+                el.focus()
+                el.setSelectionRange(inserted.cursor, inserted.cursor)
+              })
+            }
+            if (member.kind === 'manager') {
+              for (const id of selectedMentionIds) useTeamStore.getState().toggleMention(id)
+            } else if (!selectedMentionIds.includes(member.id)) {
+              useTeamStore.getState().toggleMention(member.id)
+            }
+            setMentionMenuOpen(false)
+            setMentionQuery('')
+            mentionStartRef.current = null
+          }}
+        />
+      )}
       {extrasVisible && (
         <>
       <div className="flex flex-wrap items-center gap-2 text-[11px]" data-testid="team-audience-control">
@@ -581,24 +613,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       >
         {composerExtrasOpen ? '收起选项' : '更多选项'}
       </button>
-      {extrasVisible && (
-      <button
-        type="button"
-        onClick={() => {
-          if (composerAudience === 'private') return
-          setMentionMenuOpen((open) => !open)
-        }}
-        disabled={composerAudience === 'private'}
-        data-testid="team-mention-trigger"
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer disabled:opacity-50"
-      >
-        <AtSign className="w-3 h-3" />
-        <span data-testid="team-default-target">
-          {selectedMentionIds.length === 0 ? `发给：${displayBotName}` : `已选 ${selectedMentionIds.length} 人`}
-        </span>
-        <span aria-hidden="true">▾</span>
-      </button>
-      )}
       {extrasVisible && selectedMentionIds.map((id) => {
         const m = members.find((member) => member.id === id)
         const label = m ? m.displayName + (m.shortId ? ' #' + m.shortId : '') : '已失效成员'
@@ -675,61 +689,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         </button>
       ) : null}
 
-      {extrasVisible && mentionMenuOpen && (
-        <div
-          data-testid="team-mention-menu"
-          className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
-        >
-          <div className="flex items-center justify-between text-[11px] text-fg-muted px-1">
-            <span>选择收件人（最多 {TEAM_MAX_MENTIONS} 人）</span>
-            <button
-              type="button"
-              onClick={() => setMentionMenuOpen(false)}
-              aria-label="关闭成员选择"
-              className="cursor-pointer"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          </div>
-          {mentionCandidates.length === 0 ? (
-            <p className="px-1 py-1 text-[11px] text-fg-muted">默认发给{displayBotName}</p>
-          ) : (
-            mentionCandidates.map((m) => {
-              const selected = m.kind === 'manager'
-                ? selectedMentionIds.length === 0
-                : selectedMentionIds.includes(m.id)
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    if (m.kind === 'manager') {
-                      for (const id of selectedMentionIds) useTeamStore.getState().toggleMention(id)
-                      setMentionMenuOpen(false)
-                      return
-                    }
-                    useTeamStore.getState().toggleMention(m.id)
-                  }}
-                  className={`flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1 text-left text-xs focus-visible:outline-2 focus-visible:outline-chat-focus-ring ${
-                    selected ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
-                  }`}
-                >
-                  <span className="truncate">
-                    {m.displayName}（{memberKindLabel(m)}）{m.kind === 'manager' ? ' · 默认' : ''}
-                  </span>
-                  {members.filter(item => item.displayName === m.displayName).length > 1 && m.shortId && (
-                    <span className="shrink-0 text-fg-muted">#{m.shortId}</span>
-                  )}
-                  {selected && <span className="text-[10px]">{m.kind === 'manager' ? '默认' : '已选'}</span>}
-                </button>
-              )
-            })
-          )}
-          {mentionCandidates.every((m) => m.kind === 'manager') && (
-            <p className="px-1 py-1 text-[11px] text-fg-muted">默认发给{displayBotName}</p>
-          )}
-        </div>
-      )}
     </div>
   )
 
@@ -1004,10 +963,23 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           draft,
           onDraftChange: (value) => {
             useTeamStore.getState().setDraft(value)
-            if (composerAudience !== 'private' && /(^|\s)@$/.test(value)) {
-              setComposerExtrasOpen(true)
-              setMentionMenuOpen(true)
+            if (composerAudience === 'private') {
+              setMentionMenuOpen(false)
+              setMentionQuery('')
+              mentionStartRef.current = null
+              return
             }
+            const cursor = textareaRef.current?.selectionStart ?? value.length
+            const active = readActiveMentionQuery(value, cursor)
+            if (!active) {
+              setMentionMenuOpen(false)
+              setMentionQuery('')
+              mentionStartRef.current = null
+              return
+            }
+            mentionStartRef.current = active.start
+            setMentionQuery(active.query)
+            setMentionMenuOpen(true)
           },
           onSend: () => void handleSend(),
           canSend: canSend && !overLimit,

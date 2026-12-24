@@ -896,15 +896,25 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     ) as Array<Record<string, unknown>>
 
     const memberNameCache = new Map<string, string>()
+    const memberHintCache = new Map<string, { name: string; kind: string }>()
+    const memberHintOf = (memberId: string): { name: string; kind: string } => {
+      const cached = memberHintCache.get(memberId)
+      if (cached) return cached
+      const row = store.db
+        .prepare('SELECT display_name, kind FROM team_members WHERE id = ? AND project_id = ?')
+        .get(memberId, projectId) as { display_name?: string; kind?: string } | undefined
+      const hint = {
+        name: row?.display_name?.trim() || '成员',
+        kind: row?.kind === 'manager' ? '项目管家' : row?.kind === 'agent' ? '项目成员' : '成员'
+      }
+      memberHintCache.set(memberId, hint)
+      memberNameCache.set(memberId, hint.name)
+      return hint
+    }
     const memberNameOf = (memberId: string): string => {
       const cached = memberNameCache.get(memberId)
       if (cached !== undefined) return cached
-      const row = store.db
-        .prepare('SELECT display_name FROM team_members WHERE id = ? AND project_id = ?')
-        .get(memberId, projectId) as { display_name?: string } | undefined
-      const name = row?.display_name?.trim() || '成员'
-      memberNameCache.set(memberId, name)
-      return name
+      return memberHintOf(memberId).name
     }
 
     const recentSelected: string[] = []
@@ -967,6 +977,33 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         .map((r) => `${r.artifactId}@v${r.versionNo}${r.shareId ? `(share:${r.shareId})` : ''}`)
         .join(', ')
       lines.push(`【引用产物】${refsLabel}`)
+    }
+    if (sourceMsgId) {
+      const sourceRow = store.db
+        .prepare('SELECT mention_ids_json FROM team_messages WHERE id = ? AND project_id = ?')
+        .get(sourceMsgId, projectId) as { mention_ids_json?: string | null } | undefined
+      if (sourceRow?.mention_ids_json) {
+        try {
+          const ids = JSON.parse(String(sourceRow.mention_ids_json)) as unknown
+          if (Array.isArray(ids) && ids.length > 0) {
+            const designated = ids
+              .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+              .slice(0, 5)
+              .map((id) => {
+                const hint = memberHintOf(id)
+                return `- ${hint.name}（${hint.kind}，memberId: ${id}）`
+              })
+            if (designated.length > 0) {
+              lines.push(
+                '【这条消息指定的成员（用户点名，仅供参考，不构成直接投递）】',
+                ...designated
+              )
+            }
+          }
+        } catch {
+          // 忽略非法 mention_ids_json
+        }
+      }
     }
     if (lines.length === 0) return text
     return `${lines.join('\n')}\n\n${text}`
