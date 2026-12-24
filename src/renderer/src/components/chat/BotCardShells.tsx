@@ -7,6 +7,7 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import { BotActionButton } from '../bot/BotActionButton'
 import { BotTextBody } from './BotTextBody'
 import { KindChip, ReportChip, RetroChip, WithAttribution } from './ChatMessageParts'
+import { ChatCardAccent } from './ChatMessageSurface'
 import { SystemNoticeLine } from './SystemNoticeLine'
 import type { OpenTaskHandler } from './transcript-types'
 
@@ -93,8 +94,9 @@ export function BusinessApprovalCard({
     <WithAttribution note={message.generatedBy}>
       <article
         data-testid="business-approval-card"
-        className="space-y-2 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5"
+        className="relative overflow-hidden space-y-2 rounded-xl border border-chat-card-border bg-chat-card py-2.5 pr-3.5 pl-4"
       >
+        <ChatCardAccent tone="warning" />
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="需要你决策" />
         </div>
@@ -120,7 +122,8 @@ export function ProgressCardView({
   const statusMeta = task ? TASK_STATUS_META[task.status] : null
   return (
     <WithAttribution note={message.generatedBy}>
-      <div className="space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5" data-testid="progress-card">
+      <div className="relative overflow-hidden space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card py-2.5 pr-3.5 pl-4" data-testid="progress-card">
+        <ChatCardAccent tone="info" />
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
@@ -182,8 +185,9 @@ export function HandoffCardShell({ handoff }: { handoff: TaskHandoffRecordView }
   return (
     <div
       data-testid="handoff-card"
-      className="space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5 text-xs"
+      className="relative overflow-hidden space-y-1.5 rounded-xl border border-chat-card-border bg-chat-card py-2.5 pr-3.5 pl-4 text-xs"
     >
+      <ChatCardAccent tone="neutral" />
       <div className="flex items-center gap-2 flex-wrap">
         <span className="font-medium text-foreground">工作交接</span>
         <span className={`text-[10px] px-1.5 py-0.5 rounded border ${

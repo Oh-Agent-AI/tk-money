@@ -317,6 +317,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     return out
   }, [lastReceipt, messages, receiptsById, teamMessageById])
 
+  const liveManagerName = useMemo(
+    () => members.find((m) => m.kind === 'manager')?.displayName?.trim() || '项目管家',
+    [members]
+  )
+
   const memberMetaById = useMemo(() => {
     const out: Record<string, TranscriptMemberMeta> = {}
     for (const m of members) {
@@ -363,7 +368,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   }, [botMessages, projectId, transcript.page.linkedBotMessages])
 
   const liveTurnSlot = liveTurn ? (
-    <LiveTurnBlock turn={liveTurn} />
+    <LiveTurnBlock turn={liveTurn} authorName={liveManagerName} />
   ) : botStatus?.state === 'planning' || teamTurnCount > 0 || sending ? (
     <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-fg-muted" data-testid="team-manager-progress">
       <Loader2 className="h-3 w-3 animate-spin shrink-0" />

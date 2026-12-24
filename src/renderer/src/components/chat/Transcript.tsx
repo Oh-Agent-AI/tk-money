@@ -4,6 +4,7 @@ import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import type { MemberRouteReceipt } from '@shared/member-contracts'
 import type { ChatMessage } from '@shared/chat/contracts'
 import { buildTranscriptDisplayRows, toGroupableMessage } from '@shared/chat/grouping'
+import { blockMeta } from '@shared/chat/presentation'
 import { Loader2, ArrowDown, Lock } from 'lucide-react'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { MessageRow } from './MessageRow'
@@ -111,9 +112,23 @@ export function Transcript(props: TranscriptProps) {
       unreadDividerId: props.unreadDividerId ?? null
     })
     const byId = new Map(messages.map((m) => [m.id, m]))
-    return displayRows.map((row) =>
-      row.kind === 'message' ? { ...row, message: byId.get(row.message.id)! } : row
-    )
+    // 署名只在该发送者分组里出现一次：分组以「思考」这类不署名的块开头时，
+    // 署名顺延到组内第一条可署名的消息，避免整组消息都没有 Agent 名字。
+    let headerShownInGroup = false
+    return displayRows.map((row) => {
+      if (row.kind !== 'message') {
+        headerShownInGroup = false
+        return row
+      }
+      const message = byId.get(row.message.id)!
+      const attributed = message.author.kind !== 'user' && message.author.kind !== 'system'
+      if (!attributed || !row.continuedSender) headerShownInGroup = false
+      const eligible = message.blocks.some((block) => blockMeta[block.kind].showAuthorHeader)
+      const showHeader = attributed && eligible && !headerShownInGroup
+      if (showHeader) headerShownInGroup = true
+      const groupPosition: 'start' | 'continued' = showHeader || !headerShownInGroup ? 'start' : 'continued'
+      return { ...row, message, groupPosition }
+    })
   }, [messages, props.unreadDividerId])
 
   const handleOpenMember = (memberId: string): void => {
@@ -147,7 +162,7 @@ export function Transcript(props: TranscriptProps) {
         }}
         className={`flex-1 min-h-0 overflow-y-auto ${props.compact ? 'px-2 py-2' : 'px-4 py-3'}`}
       >
-        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'chat-content-track space-y-1.5'}`}>
+        <div className={`mx-auto w-full ${props.compact ? 'max-w-none space-y-1' : 'chat-content-track space-y-2'}`}>
           {props.hasMore && props.onLoadMore && (
             <div className="flex justify-center pb-2">
               <button
@@ -214,6 +229,7 @@ export function Transcript(props: TranscriptProps) {
                 <MessageRow
                   message={m}
                   continuedSender={row.continuedSender}
+                  groupPosition={row.kind === 'message' ? row.groupPosition : undefined}
                   timeLabel={row.timeLabel}
                   fullTimestamp={row.fullTimestamp}
                   highlighted={props.highlightedId === m.id}

@@ -5,6 +5,7 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import { BotActionButton } from '../bot/BotActionButton'
 import { BotTextBody } from './BotTextBody'
 import { KindChip, WithAttribution } from './ChatMessageParts'
+import { ChatCardAccent } from './ChatMessageSurface'
 import {
   buildWorkOrderConfirmRequest,
   createWorkOrderRequestId
@@ -79,8 +80,9 @@ export function WorkOrderConfirmCard({
     <WithAttribution note={message.generatedBy}>
       <article
         data-testid="work-order-confirm-card"
-        className="space-y-2 rounded-xl border border-warning-fg/35 bg-warning-surface px-3.5 py-2.5"
+        className="relative overflow-hidden space-y-2 rounded-xl border border-warning-fg/35 bg-warning-surface py-2.5 pr-3.5 pl-4"
       >
+        <ChatCardAccent tone="warning" />
         <div className="flex items-center gap-2 flex-wrap">
           <KindChip label="工单待确认" />
           {detail && (

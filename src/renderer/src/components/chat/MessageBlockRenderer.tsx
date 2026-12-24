@@ -1,4 +1,4 @@
-import { Brain, Terminal } from 'lucide-react'
+import { Terminal } from 'lucide-react'
 import type { BotMessage, Task } from '@shared/contracts'
 import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import {
@@ -8,6 +8,7 @@ import {
 } from '@shared/chat/contracts'
 import { getBlockPresentation } from '@shared/chat/presentation'
 import { BotTextBody } from './BotTextBody'
+import { ThoughtDisclosure } from './ThoughtDisclosure'
 import { ChatMessageSurface } from './ChatMessageSurface'
 import { UserMessageBubble } from './UserMessageBubble'
 import { SystemNoticeLine } from './SystemNoticeLine'
@@ -86,15 +87,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
     }
 
     case 'thought':
-      return (
-        <details className="text-[length:var(--chat-text-caption)] text-chat-muted" data-testid="thought-disclosure">
-          <summary className="flex cursor-pointer select-none items-center gap-1.5">
-            <Brain className="h-3 w-3" aria-hidden="true" />
-            思考摘要
-          </summary>
-          <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{block.text}</div>
-        </details>
-      )
+      return <ThoughtDisclosure text={block.text} />
 
     case 'plan': {
       const bot = resolveBot(block.sourceMessageId)
@@ -189,7 +182,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
           {block.refs.map((ref, index) => (
             <span
               key={`${ref.artifactId}-${ref.versionNo}-${index}`}
-              className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface border border-border text-fg-subtle"
+              className="text-[10px] px-1.5 py-0.5 rounded-md bg-surface text-fg-subtle"
             >
               产物 {ref.artifactId} · v{ref.versionNo}
             </span>
@@ -200,14 +193,14 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
     case 'quoted_message':
       if (!block.quote.authorized) {
         return (
-          <div className="max-w-[78%] text-[11px] text-fg-muted px-2.5 py-1.5 rounded-lg bg-surface border border-border" data-testid="quoted-message-redacted">
+          <div className="max-w-[78%] text-[11px] text-fg-muted px-2.5 py-1.5 rounded-lg bg-surface" data-testid="quoted-message-redacted">
             引用消息当前不可见（无权限或已撤权）
           </div>
         )
       }
       return (
         <div
-          className="max-w-full text-xs px-2.5 py-1.5 rounded-lg bg-surface border-l-2 border-info-fg/50 text-fg-subtle"
+          className="max-w-full text-xs border-l-2 border-info-fg/50 pl-2.5 py-1 text-fg-subtle"
           data-testid="quoted-message-card"
         >
           <div className="text-[10px] text-fg-muted mb-0.5">引用 {block.quote.authorLabel ?? '成员'}</div>

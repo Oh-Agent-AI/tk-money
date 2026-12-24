@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Brain, CircleAlert, Info, Loader2 } from 'lucide-react'
+import { CircleAlert, Info, Loader2 } from 'lucide-react'
 import type { AgentSessionStage } from '@shared/contracts'
 import { stageText } from '@renderer/store/live-turn'
+import { ThoughtDisclosure } from '../chat/ThoughtDisclosure'
 import type { SessionLiveStreamText } from './live-stream-state'
 
 export type { SessionLiveStreamText } from './live-stream-state'
@@ -29,11 +30,15 @@ export function PanelTurnStage({
     >
       <Loader2 className="w-3 h-3 animate-spin" />
       <span>{stage ? stageText(stage, null) : 'Agent 正在处理…'}</span>
-      <span className="font-mono text-[10px] text-fg-muted">{elapsedSeconds}s</span>
+      <span className="font-mono text-[10px] text-fg-muted tabular-nums">{elapsedSeconds}s</span>
     </div>
   )
 }
 
+/**
+ * Agent 会话的实时回合槽：与正式消息同一套视觉语言——
+ * 阶段是一行安静文字，思考是收起的一行摘要，正文是无边框文档流。
+ */
 export function SessionLiveTurnSlot({
   starting,
   startingLabel,
@@ -61,7 +66,7 @@ export function SessionLiveTurnSlot({
   if (!starting && !sending && !hasStream && !cancelNotice && !error) return null
 
   return (
-    <div className="space-y-2 pt-2" data-testid="session-live-turn-slot">
+    <div className="space-y-1.5 pt-1" data-testid="session-live-turn-slot">
       {starting && (
         <div
           data-testid="panel-turn-stage"
@@ -74,31 +79,28 @@ export function SessionLiveTurnSlot({
       )}
       {sending && <PanelTurnStage stage={stage} startedAt={startedAt} />}
       {stream?.thought && (
-        <div className="rounded-lg border border-border bg-surface px-3 py-1.5 text-[11px] text-fg-subtle">
-          <div className="flex items-center gap-1 text-fg-muted mb-1">
-            <Brain className="w-3 h-3" aria-hidden="true" />
-            实时思考
-          </div>
-          <div className="whitespace-pre-wrap leading-relaxed">{stream.thought}</div>
-        </div>
+        <ThoughtDisclosure text={stream.thought} streaming testId="session-live-thought" />
       )}
       {stream?.text && (
-        <div className="text-sm leading-relaxed whitespace-pre-wrap text-foreground/90 break-words">
+        <div className="chat-body whitespace-pre-wrap break-words text-chat-foreground-strong">
           {stream.text}
         </div>
       )}
       {cancelNotice && (
         <div
           data-testid="session-cancel-notice"
-          className="rounded-lg border border-border bg-surface px-3 py-2 text-[11px] text-fg-subtle flex items-start gap-1.5"
+          className="flex items-start gap-1.5 border-l-2 border-border py-0.5 pl-2.5 text-[11px] text-fg-subtle"
         >
-          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          <Info className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
           <span className="break-words">{cancelNotice}</span>
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-danger-fg/40 bg-danger-surface px-3 py-2 text-[11px] text-danger-fg flex items-start gap-1.5">
-          <CircleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+        <div
+          role="alert"
+          className="flex items-start gap-1.5 border-l-2 border-danger-fg/60 py-0.5 pl-2.5 text-[11px] text-danger-fg"
+        >
+          <CircleAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
           <span className="break-words">{error}</span>
           {showReconcile && (
             <button type="button" onClick={onReconcile} className="ml-auto shrink-0 underline cursor-pointer">

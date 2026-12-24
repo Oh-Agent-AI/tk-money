@@ -107,7 +107,7 @@ export function ChatStream() {
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
   const liveTurnSlot = liveTurn ? (
-    <LiveTurnBlock turn={liveTurn} />
+    <LiveTurnBlock turn={liveTurn} authorName={botName} />
   ) : waitingForModelReply ? (
     <div className="flex items-center gap-1.5 text-[11px] text-fg-muted pt-0.5">
       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
