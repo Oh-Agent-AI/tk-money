@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react'
 import type { ConversationRef } from '@shared/chat/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { shouldRenderLiveTurn } from '@renderer/store/live-turn'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
@@ -38,6 +39,7 @@ export function ChatStream() {
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const hiddenLiveTurnPromptAt = useBotStore((s) => s.hiddenLiveTurnPromptAt)
   const planStateNonce = useBotStore((s) => s.planStateNonce)
   const managerView = useManagerSettingsStore((s) =>
     s.view && s.view.projectId === s.projectId ? s.view : null
@@ -106,7 +108,8 @@ export function ChatStream() {
   const botName = displayManagerName(rawBotName)
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
-  const liveTurnSlot = liveTurn ? (
+  // 命中「这条 prompt 的回复已落库」时不渲染实时块：落库正文是权威，避免两份正文同时可见
+  const liveTurnSlot = shouldRenderLiveTurn(liveTurn, hiddenLiveTurnPromptAt) ? (
     <LiveTurnBlock
       key={liveTurn.streamKey ?? `streaming:${liveTurn.sessionId}:${liveTurn.startedAt}`}
       turn={liveTurn}

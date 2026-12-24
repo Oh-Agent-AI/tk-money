@@ -278,3 +278,15 @@ export function stageText(
 export function stageLabel(state: LiveTurnState): string {
   return stageText(state.stage, state.phase, state.repair)
 }
+
+/**
+ * 实时块要不要渲染。这条 prompt 的回复已经落库（hiddenPromptAt 命中当前 prompt）时不渲染：
+ * 落库正文是唯一权威，不能同时出现两份正文。实时回合状态本身保留，
+ * 新 prompt 的 submitted 改写 promptStartedAt 之后自动恢复显示。
+ */
+export function shouldRenderLiveTurn(
+  liveTurn: LiveTurnState | null,
+  hiddenPromptAt: number | null
+): liveTurn is LiveTurnState {
+  return liveTurn !== null && liveTurn.promptStartedAt !== hiddenPromptAt
+}

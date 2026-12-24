@@ -14,6 +14,7 @@ import { TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts
 import { parseMessageAudience } from '@shared/orchestrator-audience'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { shouldRenderLiveTurn } from '@renderer/store/live-turn'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useRuntimeSetupStore } from '@renderer/store/useRuntimeSetupStore'
@@ -82,6 +83,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const botStatus = useBotStore((s) => s.status)
   const botMessages = useBotStore((s) => s.messages)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const hiddenLiveTurnPromptAt = useBotStore((s) => s.hiddenLiveTurnPromptAt)
   const teamTurnCount = useBotStore((s) => s.teamTurnCount)
   const botActing = useBotStore((s) => s.acting)
   const botPlanNonce = useBotStore((s) => s.planStateNonce)
@@ -367,7 +369,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     return out
   }, [botMessages, projectId, transcript.page.linkedBotMessages])
 
-  const liveTurnSlot = liveTurn ? (
+  // 命中「这条 prompt 的回复已落库」时不渲染实时块：落库正文是权威，避免两份正文同时可见
+  const liveTurnSlot = shouldRenderLiveTurn(liveTurn, hiddenLiveTurnPromptAt) ? (
     <LiveTurnBlock
       key={liveTurn.streamKey ?? `streaming:${liveTurn.sessionId}:${liveTurn.startedAt}`}
       turn={liveTurn}

@@ -53,6 +53,11 @@ interface BotStoreState {
   planStateNonce: number
   /** 发送在途时驱动推来的实时回合（阶段 / 思考 / 工具行）；send 收尾即清空 */
   liveTurn: LiveTurnState | null
+  /**
+   * 已落库的那条 prompt 的 promptStartedAt：命中时不再渲染实时块（落库正文已是权威），
+   * 实时回合状态保留；新 prompt 的 submitted 到来后 promptStartedAt 变化，自动恢复显示。
+   */
+  hiddenLiveTurnPromptAt: number | null
   /** 项目聊天走 team.send 时在途的 Manager 回合数；让同一套实时事件接线保持打开 */
   teamTurnCount: number
   load: (projectId: string) => Promise<void>
@@ -190,7 +195,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
   const closeLiveTurnIfNotPlanning = (status: BotStatus | null): void => {
     const current = get()
     if (!current.sending && current.teamTurnCount === 0 && current.liveTurn && status && status.state !== 'planning') {
-      set({ liveTurn: null })
+      set({ liveTurn: null, hiddenLiveTurnPromptAt: null })
     }
   }
 
@@ -229,6 +234,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
     actedMessageIds: [],
     planStateNonce: 0,
     liveTurn: null,
+    hiddenLiveTurnPromptAt: null,
     teamTurnCount: 0,
 
     load: async (projectId) => {
@@ -247,6 +253,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         sendState: 'draft',
         acting: false,
         liveTurn: null,
+        hiddenLiveTurnPromptAt: null,
         teamTurnCount: 0,
         messages: removePendingUserMessages(s.messages)
       }))
@@ -310,7 +317,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
           // 拉取失败仍复位本地发送态，后续轮询或手动刷新补齐
         }
         if (seq === requestSeq && token === sendToken) {
-          set({ sending: false, sendState: 'draft', error: null, liveTurn: null })
+          set({ sending: false, sendState: 'draft', error: null, liveTurn: null, hiddenLiveTurnPromptAt: null })
         }
         return { state: get().sendState, submittedText: text.trim() }
       }
@@ -345,7 +352,9 @@ export const useBotStore = create<BotStoreState>((set, get) => {
       try {
         const response = await window.ade.bot.send(projectId, trimmed, attempt.clientRequestId, activeQuote)
         if (seq !== requestSeq) {
-          if (token === sendToken) set({ sending: false, liveTurn: null })
+          if (token === sendToken) {
+            set({ sending: false, liveTurn: null, hiddenLiveTurnPromptAt: null })
+          }
           return { state: response.sendState, submittedText }
         }
         if (response.sendState === 'uncertain') {
@@ -354,7 +363,8 @@ export const useBotStore = create<BotStoreState>((set, get) => {
             sending: false,
             sendState: 'uncertain',
             error: response.message,
-            liveTurn: null
+            liveTurn: null,
+            hiddenLiveTurnPromptAt: null
           }))
           await settle(projectId, seq)
           return { state: 'uncertain', submittedText }
@@ -365,15 +375,26 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         sendQuotesByProject.delete(projectId)
         set((s) => ({
           messages: settlePendingUserMessages(s.messages, created),
+          // 落库正文与实时块必须在同一次提交里切换：这条 prompt 的回复已落库时隐藏实时块，
+          // 否则会同时出现「落库正文 + 实时预览」两份正文（ZCode 单一权威正文口径）。
+          // 没有 bot 消息时保留原标记：清空只会让已隐藏的那份重复正文重新出现；
+          // 新 prompt 的 submitted 会改写 promptStartedAt，旧标记自然失效。
+          hiddenLiveTurnPromptAt: created.some((m) => m.role === 'bot')
+            ? (s.liveTurn?.promptStartedAt ?? null)
+            : s.hiddenLiveTurnPromptAt,
           sending: false,
           sendState: 'completed'
         }))
         await settle(projectId, seq)
-        if (seq === requestSeq && get().status?.state !== 'planning') set({ liveTurn: null })
+        if (seq === requestSeq && get().status?.state !== 'planning') {
+          set({ liveTurn: null, hiddenLiveTurnPromptAt: null })
+        }
         return { state: 'completed', submittedText }
       } catch (err) {
         set((s) => ({ messages: removePendingUserMessages(s.messages) }))
-        if (token === sendToken) set({ sending: false, sendState: 'failed', liveTurn: null })
+        if (token === sendToken) {
+          set({ sending: false, sendState: 'failed', liveTurn: null, hiddenLiveTurnPromptAt: null })
+        }
         if (seq === requestSeq) set({ error: extractErrorMessage(err) })
         return { state: 'failed', submittedText }
       }
@@ -484,6 +505,7 @@ export const useBotStore = create<BotStoreState>((set, get) => {
         actedMessageIds: [],
         planStateNonce: 0,
         liveTurn: null,
+        hiddenLiveTurnPromptAt: null,
         teamTurnCount: 0
       })
     }
@@ -499,7 +521,9 @@ export function endTeamManagerTurn(): void {
     const teamTurnCount = Math.max(0, state.teamTurnCount - 1)
     return {
       teamTurnCount,
-      ...(teamTurnCount === 0 && state.status?.state !== 'planning' ? { liveTurn: null } : {})
+      ...(teamTurnCount === 0 && state.status?.state !== 'planning'
+        ? { liveTurn: null, hiddenLiveTurnPromptAt: null }
+        : {})
     }
   })
 }
