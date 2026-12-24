@@ -306,15 +306,15 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).toContain('Manager 还不能回复')
     expect(html).toContain('team-composer-extras')
     expect(html).not.toContain('team-default-target')
+    expect(html).not.toContain('team-mention-trigger')
+    expect(html).not.toContain('发给：')
     expect(html).not.toContain('data-testid="team-audience-label"')
     expect(html).not.toContain('data-testid="team-audience-control"')
     expect(html).not.toContain('团队可见')
     expect(html).toContain('发给项目管家…')
-    expect(html).toContain('data-testid="team-manager-name"')
     expect(html).toContain('项目管家')
-    expect(html).toContain('data-testid="team-manager-engine"')
-    expect(html).toContain('待配置')
-    expect(html).toContain('data-testid="team-manager-config"')
+    expect(html).not.toContain('data-testid="team-manager-config"')
+    expect(html).not.toContain('待配置')
     expect(html).toContain('data-testid="team-more-menu"')
     expect(html).toContain('aria-label="更多"')
     expect(html.split('<textarea').length - 1).toBe(1)
@@ -409,11 +409,11 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).not.toContain('已排队等待宿主处理')
   })
 
-  it('切到仅 Manager 可见时展示私密说明，且 @ 候选不含 Manager 与用户', () => {
+  it('切到仅 Manager 可见时展示私密说明，且 @ 候选含管家与成员、不含用户', () => {
     const manager = member({ id: 'm-mgr', kind: 'manager', displayName: '项目管家' })
     const agent = member({ id: 'm-agent-1', kind: 'agent', displayName: '研究员小李', role: '调研' })
     const user = member()
-    expect(projectChatMentionCandidates([user, manager, agent]).map((item) => item.id)).toEqual([agent.id])
+    expect(projectChatMentionCandidates([user, manager, agent]).map((item) => item.id)).toEqual(['m-mgr', 'm-agent-1'])
     const teamSeed = {
       projectId: 'p1',
       initialized: true,

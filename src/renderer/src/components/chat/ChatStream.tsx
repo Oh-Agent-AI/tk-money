@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleAlert, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import type { ConversationRef } from '@shared/chat/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
@@ -13,6 +13,7 @@ import { coordinatorHasAgent } from './agent-switcher-helpers'
 import { ChatEmptyState } from './ChatEmptyState'
 import { LiveTurnBlock } from './LiveTurnBlock'
 import { ConversationComposer } from './ConversationComposer'
+import { ConversationStatusStrip } from './ConversationStatusStrip'
 import { Transcript } from './Transcript'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { QuotedMessagePreviewBar } from './QuotedMessagePreviewBar'
@@ -196,22 +197,28 @@ export function ChatStream() {
       </ConversationErrorBoundary>
 
       {(error || transcript.error) && (
-        <div className="max-w-[780px] mx-auto w-full px-4 pb-1.5 text-[11px] text-danger-fg flex items-center gap-1.5 shrink-0">
-          <CircleAlert className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">{error || transcript.error}</span>
-          {sendState === 'uncertain' && (
-            <button
-              type="button"
-              onClick={() => void handleSend(true)}
-              className="shrink-0 underline cursor-pointer"
-            >
-              核对结果
-            </button>
-          )}
+        <div className="shrink-0 px-4 pb-1.5">
+          <ConversationStatusStrip
+            tone="error"
+            text={error || transcript.error || ''}
+            testId="chat-stream-error"
+            actions={
+              sendState === 'uncertain' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSend(true)}
+                  className="shrink-0 cursor-pointer underline"
+                >
+                  核对结果
+                </button>
+              ) : undefined
+            }
+          />
         </div>
       )}
 
       <div className="px-4 pb-3.5 pt-1.5 shrink-0">
+        <div className="chat-content-track mx-auto w-full">
         <ConversationComposer
           draft={draft}
           onDraftChange={(value) => {
@@ -243,6 +250,7 @@ export function ChatStream() {
             ) : undefined
           }
         />
+        </div>
       </div>
     </div>
   )

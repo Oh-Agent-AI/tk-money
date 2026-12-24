@@ -14,7 +14,7 @@ export function UserMessageBubble({ text, senderLabel, fullTimestamp }: UserMess
       )}
       <div
         data-testid="user-message-bubble"
-        className="w-fit max-w-[78%] min-w-[2.5rem] rounded-2xl bg-user-bubble text-foreground px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words"
+        className="chat-body w-fit max-w-[78%] min-w-[2.5rem] rounded-2xl border border-chat-user-border bg-user-bubble bg-chat-user-surface px-3.5 py-2 text-chat-foreground-strong whitespace-pre-wrap break-words"
       >
         {text}
       </div>

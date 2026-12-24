@@ -22,9 +22,9 @@ import { describePlanCard, formatPlanExpiry, type PlanCardStatus } from './plan-
 import { planMethodViewOf, type PlanMethodView } from './plan-method-view'
 
 const BADGE_CLASS = {
-  confirm: 'bg-warning-surface text-warning-fg border-amber-500/35',
+  confirm: 'bg-warning-surface text-warning-fg border-warning-fg/35',
   executor: 'bg-danger-surface text-danger-fg border-rose-500/35',
-  depends: 'bg-info-surface text-info-fg border-sky-500/30'
+  depends: 'bg-info-surface text-info-fg border-info-fg/30'
 }
 
 function ItemBadges({ item }: { item: PlanPreviewItem }) {
@@ -127,7 +127,7 @@ export function PlanMessageCard({
 
   if (!plan) {
     return (
-      <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap">
+      <div className="chat-body rounded-xl border border-chat-card-border bg-chat-card px-3.5 py-2.5 text-chat-foreground-strong whitespace-pre-wrap">
         {message.text}
       </div>
     )
@@ -163,10 +163,10 @@ export function PlanMessageCard({
   return (
     <div
       id={`plan-card-${plan.previewToken}`}
-      className="w-full rounded-xl border border-border bg-card p-3.5 space-y-3"
+      className="w-full space-y-3 rounded-xl border border-chat-card-border bg-chat-card p-3.5"
     >
       <div className="flex items-center gap-1.5 flex-wrap">
-        <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md border bg-info-surface text-info-fg border-sky-500/30">
+        <span className="inline-flex items-center gap-1 rounded-md border border-info-fg/30 bg-info-surface px-1.5 py-0.5 text-[10px] font-semibold text-info-fg">
           <ClipboardList className="w-3 h-3" />
           执行计划
         </span>
@@ -284,7 +284,7 @@ export function PlanMessageCard({
           {skipped.map((item) => (
             <div
               key={item.key}
-              className="rounded-lg border border-amber-500/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg"
+              className="rounded-lg border border-warning-fg/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg"
             >
               <span className="font-medium">{item.title}</span>：{item.reason}
               {item.issues.length > 0 && (
@@ -316,7 +316,7 @@ export function PlanMessageCard({
       )}
 
       {confirmation && view.dispatch === 'failed' && (
-        <div className="rounded-lg border border-amber-500/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg space-y-1.5">
+        <div className="space-y-1.5 rounded-lg border border-warning-fg/35 bg-warning-surface px-2.5 py-1.5 text-[11px] leading-relaxed text-warning-fg">
           <div>
             任务已创建并已保存，但启动调度失败：{view.dispatchError ?? '未知错误'}。
             重试调度不会重复创建任务。
@@ -390,11 +390,11 @@ export function PlanMessageCard({
 function PlanStatusBadge({ status, label }: { status: PlanCardStatus; label: string }) {
   const className =
     status === 'confirmed'
-      ? 'bg-success-surface text-success-fg border-emerald-500/35'
+      ? 'bg-success-surface text-success-fg border-success-fg/35'
       : status === 'partial' || status === 'empty' || status === 'confirming' || status === 'failed'
-        ? 'bg-warning-surface text-warning-fg border-amber-500/35'
+        ? 'bg-warning-surface text-warning-fg border-warning-fg/35'
         : status === 'pending'
-          ? 'bg-info-surface text-info-fg border-sky-500/30'
+          ? 'bg-info-surface text-info-fg border-info-fg/30'
           : 'bg-surface text-fg-subtle border-border'
   return (
     <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md border ${className}`}>
@@ -406,8 +406,8 @@ function PlanStatusBadge({ status, label }: { status: PlanCardStatus; label: str
 /** 执行方法的徽标配色：模板与普通执行用既有色板；临时流程（暂不可用）用警示色。 */
 const METHOD_BADGE_CLASS: Record<PlanMethodView['kind'], string> = {
   普通执行: 'bg-surface text-fg-subtle border-border',
-  已选模板: 'bg-info-surface text-info-fg border-sky-500/30',
-  临时流程: 'bg-warning-surface text-warning-fg border-amber-500/35'
+  已选模板: 'bg-info-surface text-info-fg border-info-fg/30',
+  临时流程: 'bg-warning-surface text-warning-fg border-warning-fg/35'
 }
 
 /**

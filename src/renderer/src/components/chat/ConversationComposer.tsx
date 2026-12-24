@@ -45,6 +45,7 @@ export interface ConversationComposerProps {
   sendTestId?: string
   variant?: 'default' | 'compact'
   privateAudience?: boolean
+  hideOverLimitMessage?: boolean
 }
 
 export function ConversationComposer({
@@ -67,7 +68,8 @@ export function ConversationComposer({
   maxLength,
   sendTestId,
   variant = 'default',
-  privateAudience = false
+  privateAudience = false,
+  hideOverLimitMessage = false
 }: ConversationComposerProps) {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const setMainView = useUiShellStore((s) => s.setMainView)
@@ -116,13 +118,13 @@ export function ConversationComposer({
   return (
     <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
       {contextSlot && (
-        <div data-testid="composer-context-slot" className={compact ? 'w-full' : 'max-w-[780px] mx-auto w-full'}>
+        <div data-testid="composer-context-slot" className={compact ? 'w-full' : 'chat-content-track mx-auto w-full'}>
           {contextSlot}
         </div>
       )}
       <div
-        className={`rounded-2xl bg-input border transition-colors w-full mx-auto composer-shadow ${privateAudience ? 'border-info-fg/45 ring-1 ring-info-fg/20' : 'border-border'} focus-within:border-border-hover ${
-          compact ? 'px-2.5 pt-2 pb-1.5 max-w-none' : 'px-3.5 pt-2.5 pb-2 max-w-[780px]'
+        className={`composer-shadow mx-auto w-full rounded-2xl border border-chat-composer-border bg-chat-composer-surface ${privateAudience ? 'border-info-fg/45' : ''} focus-within:border-chat-composer-border focus-within:ring-2 focus-within:ring-chat-focus-ring ${
+          compact ? 'max-w-none px-2.5 pt-2 pb-1.5' : 'chat-content-track px-3.5 pt-2.5 pb-2'
         }`}
       >
         <textarea
@@ -134,8 +136,8 @@ export function ConversationComposer({
           disabled={disabled}
           placeholder={placeholder}
           aria-label="聊天消息输入"
-          className={`bg-transparent border-0 focus:outline-none text-foreground placeholder:text-fg-muted w-full resize-none leading-relaxed max-h-[132px] ${
-            compact ? 'text-xs' : 'text-sm'
+          className={`chat-body w-full resize-none border-0 bg-transparent text-chat-foreground-strong outline-none placeholder:text-chat-muted focus-visible:outline-none max-h-[132px] ${
+            compact ? 'text-xs' : ''
           }`}
         />
 
@@ -173,7 +175,7 @@ export function ConversationComposer({
               disabled={!effectiveCanSend || sending}
               title="发送消息"
               aria-label="发送消息"
-              className="w-7 h-7 rounded-full bg-primary text-primary-fg disabled:bg-surface disabled:text-fg-muted flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
+              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-fg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-chat-focus-ring disabled:cursor-not-allowed disabled:bg-surface disabled:text-fg-muted"
             >
               {sending ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -183,8 +185,8 @@ export function ConversationComposer({
             </button>
           </div>
         </div>
-        {overLimit && maxLength !== undefined && (
-          <p data-testid="composer-over-limit" role="alert" className="pt-1 text-[11px] text-danger-fg">
+        {overLimit && maxLength !== undefined && !hideOverLimitMessage && (
+          <p data-testid="composer-over-limit" role="alert" className="pt-1 text-[length:var(--chat-text-caption)] text-danger-fg">
             已超出字数上限（{draft.length}/{maxLength}，超 {draft.length - maxLength} 字），请删减后再发送
           </p>
         )}

@@ -96,7 +96,7 @@ export function MessageRow(props: MessageRowProps) {
       id={`chat-msg-${message.id}`}
       data-testid={`chat-message-${message.id}`}
       data-message-id={message.id}
-      className={`group relative py-1 ${props.highlighted ? 'rounded-lg bg-info-surface/30 ring-1 ring-info-fg/40 px-2' : ''} ${message.audience === 'private' ? 'rounded-lg ring-1 ring-info-fg/30 px-1.5' : ''} ${props.compact ? 'text-xs' : ''}`}
+      className={`group relative py-1 ${props.highlighted ? 'rounded-lg bg-info-surface/30 ring-1 ring-info-fg/40 px-2' : ''} ${props.compact ? 'text-xs' : ''}`}
     >
       {message.replyToId && (
         <div className="mb-1 text-[11px] text-fg-muted">

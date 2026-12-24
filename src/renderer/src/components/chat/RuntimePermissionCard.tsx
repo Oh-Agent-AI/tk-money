@@ -3,6 +3,7 @@ import { Check, CircleAlert, Loader2, ShieldAlert } from 'lucide-react'
 import type { ChatBlock } from '@shared/chat/contracts'
 import type { AnswerPermissionHandler } from './transcript-types'
 import { submitRuntimePermissionAnswer } from './permission-answer'
+import { ChatMessageSurface } from './ChatMessageSurface'
 
 type RuntimePermissionBlock = Extract<ChatBlock, { kind: 'runtime_permission' }>
 
@@ -50,15 +51,11 @@ export function RuntimePermissionCard({
           : null
 
   return (
-    <div
-      data-testid={`runtime-permission-${block.requestId}`}
-      data-state={block.state}
-      data-session-id={block.sessionId}
-      className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-2 ${
-        pending
-          ? 'border-warning-fg/40 bg-warning-surface text-warning-fg'
-          : 'border-border bg-surface text-fg-muted'
-      }`}
+    <div data-testid={`runtime-permission-${block.requestId}`} data-state={block.state} data-session-id={block.sessionId}>
+    <ChatMessageSurface
+      role="action"
+      tone={pending ? 'warning' : 'neutral'}
+      className={`space-y-2 text-xs ${pending ? 'text-warning-fg' : 'text-fg-muted'}`}
     >
       <div className="flex items-center gap-1.5 font-medium text-foreground flex-wrap">
         <ShieldAlert className="w-3.5 h-3.5 text-warning-fg shrink-0" aria-hidden="true" />
@@ -101,6 +98,7 @@ export function RuntimePermissionCard({
           {error}
         </div>
       )}
+    </ChatMessageSurface>
     </div>
   )
 }

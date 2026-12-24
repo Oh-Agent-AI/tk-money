@@ -208,6 +208,11 @@ export class DirectChatSessionController {
     this.listeners.clear()
   }
 
+  /** React StrictMode 会先卸再挂同一控制器；重新挂载后必须恢复，否则跟进会停在正在启动。 */
+  revive(): void {
+    this.disposed = false
+  }
+
   /** 离开 direct 模式或显式打开其他会话时调用：立即使所有在途 direct 请求失效 */
   reset(): void {
     this.generationSeq += 1

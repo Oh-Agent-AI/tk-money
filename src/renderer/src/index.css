@@ -30,6 +30,17 @@
   --color-info-surface: var(--ade-info-surface);
   --color-info-fg: var(--ade-info-fg);
   --color-unread-bell: var(--ade-unread-bell);
+  --color-chat-canvas: var(--chat-canvas);
+  --color-chat-foreground: var(--chat-foreground);
+  --color-chat-foreground-strong: var(--chat-foreground-strong);
+  --color-chat-muted: var(--chat-muted);
+  --color-chat-user-surface: var(--chat-user-surface);
+  --color-chat-user-border: var(--chat-user-border);
+  --color-chat-card: var(--chat-card);
+  --color-chat-card-border: var(--chat-card-border);
+  --color-chat-composer-surface: var(--chat-composer-surface);
+  --color-chat-composer-border: var(--chat-composer-border);
+  --color-chat-focus-ring: var(--chat-focus-ring);
 }
 
 /* Default Zai Dark neutral charcoal palette */
@@ -74,6 +85,24 @@
   --ade-surface-elevated: var(--ade-card);
   --ade-text: var(--ade-foreground);
   --ade-muted: var(--ade-fg-subtle);
+
+  --chat-canvas: var(--ade-background);
+  --chat-foreground: var(--ade-fg-subtle);
+  --chat-foreground-strong: var(--ade-foreground);
+  --chat-muted: rgba(255, 255, 255, 0.58);
+  --chat-user-surface: rgba(255, 255, 255, 0.085);
+  --chat-user-border: rgba(255, 255, 255, 0.12);
+  --chat-card: var(--ade-card);
+  --chat-card-border: var(--ade-border);
+  --chat-composer-surface: var(--ade-input);
+  --chat-composer-border: var(--ade-border);
+  --chat-focus-ring: rgba(255, 255, 255, 0.42);
+  --chat-content-max-width: 780px;
+  --chat-text-body: 14px;
+  --chat-text-label: 12px;
+  --chat-text-caption: 11px;
+  --chat-text-badge: 10px;
+  --chat-leading-body: 1.65;
 }
 
 /* Zai Light crisp operational palette */
@@ -116,6 +145,24 @@
   --ade-surface-elevated: var(--ade-card);
   --ade-text: var(--ade-foreground);
   --ade-muted: var(--ade-fg-subtle);
+
+  --chat-canvas: var(--ade-background);
+  --chat-foreground: var(--ade-fg-subtle);
+  --chat-foreground-strong: var(--ade-foreground);
+  --chat-muted: rgba(13, 13, 13, 0.58);
+  --chat-user-surface: rgba(13, 13, 13, 0.04);
+  --chat-user-border: rgba(13, 13, 13, 0.08);
+  --chat-card: var(--ade-card);
+  --chat-card-border: var(--ade-border);
+  --chat-composer-surface: var(--ade-input);
+  --chat-composer-border: var(--ade-border);
+  --chat-focus-ring: rgba(13, 13, 13, 0.38);
+  --chat-content-max-width: 780px;
+  --chat-text-body: 14px;
+  --chat-text-label: 12px;
+  --chat-text-caption: 11px;
+  --chat-text-badge: 10px;
+  --chat-leading-body: 1.65;
 }
 
 html,
@@ -143,6 +190,21 @@ body,
 
 .composer-shadow {
   box-shadow: var(--shadow-composer);
+}
+
+.chat-content-track {
+  max-width: var(--chat-content-max-width);
+}
+
+.chat-body {
+  font-size: var(--chat-text-body);
+  line-height: var(--chat-leading-body);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-live-status .animate-spin {
+    animation: none;
+  }
 }
 
 /* Clean subtle custom scrollbars */

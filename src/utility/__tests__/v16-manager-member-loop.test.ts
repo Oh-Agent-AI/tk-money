@@ -2,11 +2,16 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createBotRuntime } from '../bot/runtime'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, routeTeamSend, sendTeamMessage } from '../db/team-collaboration'
 import { listTeamDeliveries, TeamDeliveryEngine } from '../db/team-deliveries'
 import { inviteTeamMember } from '../db/team-member-lifecycle'
 import { updateManagerSettings } from '../db/manager-policy'
+import { GuardrailEngine } from '../guardrails/guardrail-engine'
+import { getToolSpec } from '../tools/tool-registry'
+import { allowFreeManagerRuntime } from './manager-cost-test-support'
+import type { runStructuredCli } from '../runtime/cli-runner'
 import {
   buildMemberWorkPrompt,
   createMemberWorkTurn,
@@ -35,7 +40,7 @@ function setup() {
     role: 'research',
     runtimeId: 'cli_codex'
   })
-  return { store, project, team, memberId: invited.memberId }
+  return { dir, store, project, team, memberId: invited.memberId }
 }
 
 describe('V1.6 Manager 派发与完成确认', () => {
@@ -62,6 +67,78 @@ describe('V1.6 Manager 派发与完成确认', () => {
     expect(calls).toBe(1)
     expect(receipt.deliveryIds).toEqual([])
     expect(listTeamDeliveries(store, { projectId: project.id })).toHaveLength(0)
+    store.close()
+  })
+
+  it('当前消息的选择器 mentionIds 进入管家提示词，且仍不创建成员投递', async () => {
+    const { dir, store, project, memberId } = setup()
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: project.id })
+    const captured: string[] = []
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      interpretConversation: async ({ text }) => {
+        captured.push(text)
+        return {
+          intent: 'chat',
+          reply: '收到，先由管家判断。',
+          goalText: null,
+          control: null,
+          modelUsed: 'mock-model'
+        }
+      }
+    })
+    const receipt = await routeTeamSend(store, bot, {
+      projectId: project.id,
+      clientRequestId: 'v16-mention-prompt',
+      operationKind: 'message',
+      text: '请研究员看一下排期',
+      mentionIds: [memberId],
+      requestReply: true
+    })
+    expect(receipt.deliveryIds).toEqual([])
+    expect(listTeamDeliveries(store, { projectId: project.id })).toHaveLength(0)
+    expect(captured).toHaveLength(1)
+    expect(captured[0]).toContain('这条消息指定的成员')
+    expect(captured[0]).toContain('研究员')
+    expect(captured[0]).toContain(memberId)
+    expect(captured[0]).toContain('请研究员看一下排期')
+    store.close()
+  })
+
+  it('Manager 开启后，当前点名成员进入 Manager 回合提示词', async () => {
+    const { dir, store, project, memberId } = setup()
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: project.id })
+    allowFreeManagerRuntime(store, project.id, 'cli_codex')
+    updateManagerSettings(store, project.id, { enabled: true })
+    const prompts: string[] = []
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      cliRunnerOverride: (async (request: { prompt: string }) => {
+        prompts.push(request.prompt)
+        return { data: { reply: '已看到用户点名的成员。', questions: [], actions: [], warnings: [] }, modelUsed: 'test-model' }
+      }) as unknown as typeof runStructuredCli
+    })
+    const receipt = await routeTeamSend(store, bot, {
+      projectId: project.id,
+      clientRequestId: 'v16-mention-manager-turn',
+      operationKind: 'message',
+      text: '请研究员核对标题',
+      mentionIds: [memberId],
+      requestReply: true
+    })
+    expect(receipt.deliveryIds).toEqual([])
+    expect(listTeamDeliveries(store, { projectId: project.id })).toHaveLength(0)
+    expect(prompts.length).toBeGreaterThan(0)
+    expect(prompts[0]).toContain('【CEO 这条消息】')
+    expect(prompts[0]).toContain('这条消息指定的成员')
+    expect(prompts[0]).toContain('研究员')
+    expect(prompts[0]).toContain(memberId)
     store.close()
   })
 
