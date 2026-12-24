@@ -10,7 +10,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 57
+export const SCHEMA_VERSION = 58
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3137,6 +3137,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateMemberExecutionPausesV57(db)
     }
+  },
+  {
+    version: 58,
+    name: 'member_execution_pause_action_v58',
+    up: (db) => {
+      migrateMemberExecutionPauseActionV58(db)
+    }
   }
 ]
 
@@ -3271,6 +3278,14 @@ function migrateMemberExecutionPausesV57(db: DatabaseSync): void {
       ON member_execution_pauses(project_id, member_id, status);
     CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_task
       ON member_execution_pauses(task_id, status);
+  `)
+}
+
+function migrateMemberExecutionPauseActionV58(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'member_execution_pauses', 'action_id', 'TEXT')
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_action
+      ON member_execution_pauses(project_id, action_id);
   `)
 }
 
@@ -3704,7 +3719,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 54, suffix: 'project-chat-audience-v54' },
       { exists: hasSchema, version: 55, suffix: 'session-ownership-associations-v55' },
       { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' },
-      { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' }
+      { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' },
+      { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

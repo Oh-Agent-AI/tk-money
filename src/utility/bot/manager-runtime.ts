@@ -163,6 +163,7 @@ const OUTPUT_CONTRACT = [
   '【输出约定】只返回一个 JSON 对象，不要输出任何其他内容：',
   '{ "reply"?: string, "actions"?: [...], "reads"?: [...], "questions"?: string[], "claims"?: [...] }',
   '- reply 可省略：本轮没有结论时不写这个键；动作参数不合格的只拒绝那一个动作，其余照常生效',
+  '- reply 只写给用户看的短结论。不要写入 actionId、任务 id、成员 id、动作 JSON 或【管理动作回执】；这些由宿主另行记账',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
   '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work',
@@ -372,17 +373,38 @@ ${JSON.stringify(collectRecentWindow(input.store, input.projectId, currentTurnAu
   return { prompt, skillTraces, skillDiagnostics, toolReceipts: receipts }
 }
 
+function stripMachineReceiptText(text: string): string {
+  const lines = text.split(/\r?\n/)
+  const kept: string[] = []
+  let inReceipts = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '【管理动作回执】') {
+      inReceipts = true
+      continue
+    }
+    if (inReceipts && /^【.+】$/.test(trimmed)) inReceipts = false
+    if (inReceipts) continue
+    if (/^[-*]?\s*\S+：(applied|rejected|conflict|approval_required)\b/.test(trimmed)) continue
+    if (/^\s*\{[\s\S]*"actionId"\s*:/.test(trimmed) || /"kind"\s*:\s*"(pause|start|continue)_member_work"/.test(trimmed)) continue
+    kept.push(line)
+  }
+  return kept.join('\n').trim()
+}
+
+function userFacingFallback(result: ManagerTurnResult): string {
+  const applied = result.receipts.filter((receipt) => receipt.status === 'applied')
+  if (applied.length > 0) return '已按你的要求处理。'
+  if (result.receipts.length > 0) return '这一步没有做成。'
+  return '（本回合没有产出结论）'
+}
+
 function renderTurnMessage(result: ManagerTurnResult): string {
-  const lines: string[] = [result.reply?.trim() || '（本回合没有产出结论）']
+  const visible = stripMachineReceiptText(result.reply?.trim() || '')
+  const lines: string[] = [visible || userFacingFallback(result)]
   if (result.questions.length > 0) {
     lines.push('', '【需要你确认】')
     for (const question of result.questions) lines.push(`- ${question}`)
-  }
-  if (result.receipts.length > 0) {
-    lines.push('', '【管理动作回执】')
-    for (const receipt of result.receipts) {
-      lines.push(`- ${receipt.actionId}：${receipt.status}${receipt.reason ? `（${receipt.reason}）` : ''}`)
-    }
   }
   if (result.warnings.length > 0) {
     lines.push('', '【需要说明】')

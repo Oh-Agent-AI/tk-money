@@ -60,8 +60,8 @@ function insertPause(
     .prepare(
       `INSERT INTO member_execution_pauses (
          id, project_id, member_id, target_kind, task_id, turn_id, session_id, run_id,
-         status, stop_confirmed_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         action_id, status, stop_confirmed_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -72,6 +72,7 @@ function insertPause(
       input.turnId,
       input.sessionId,
       input.runId,
+      input.actionId,
       input.status,
       input.stopConfirmedAt ?? null,
       now,
@@ -169,9 +170,26 @@ function postControlNotice(store: AdeStore, projectId: string, text: string): vo
   appendBotMessage(store, { projectId, kind: 'text', text })
 }
 
+function pauseNotice(store: AdeStore, pause: MemberExecutionPause): string {
+  const label = pause.targetKind === 'task' ? '任务' : pause.targetKind === 'inquiry' ? '问询' : '会话'
+  return `Manager 已暂停「${memberName(store, pause.memberId)}」的${label}。`
+}
+
+function rollbackPausingRow(store: AdeStore, pauseId: string): void {
+  store.db
+    .prepare(`DELETE FROM member_execution_pauses WHERE id = ? AND status = 'pausing'`)
+    .run(pauseId)
+}
+
 export async function pauseMemberExecution(
   store: AdeStore,
-  input: { projectId: string; memberId: string; taskId?: string | null; turnId?: string | null },
+  input: {
+    projectId: string
+    memberId: string
+    taskId?: string | null
+    turnId?: string | null
+    actionId?: string | null
+  },
   ports: MemberExecutionPorts = {}
 ): Promise<{ pause: MemberExecutionPause; notice: string }> {
   const member = getTeamMemberById(store, input.memberId)
@@ -188,25 +206,30 @@ export async function pauseMemberExecution(
     return true
   })
   if (existingPause?.status === 'paused') {
+    if (input.actionId && existingPause.actionId === input.actionId) {
+      return { pause: existingPause, notice: pauseNotice(store, existingPause) }
+    }
+    throw new Error(`「${member.displayName}」的工作已处于 Manager 暂停`)
+  }
+  if (existingPause?.status === 'pausing' && input.actionId && existingPause.actionId && existingPause.actionId !== input.actionId) {
     throw new Error(`「${member.displayName}」的工作已处于 Manager 暂停`)
   }
 
   const runningTask = runningTaskForMember(store, input.projectId, input.memberId, input.taskId)
   const openTurns = openTurnsForMember(store, input.projectId, input.memberId, input.turnId)
   const runningTurn = openTurns.find((turn) => turn.status === 'running') ?? null
-  const queuedTurn = openTurns.find((turn) => turn.status === 'queued') ?? null
   const sessions = listMemberSessions(store, input.projectId, input.memberId)
   const activeSession =
     sessions.find((session) => ports.agentSessions?.hasActiveTurn?.(session.id)) ??
-    (runningTurn?.sessionId ? { id: runningTurn.sessionId } : null) ??
-    sessions[0] ??
-    null
+    (runningTurn?.sessionId && ports.agentSessions?.hasActiveTurn?.(runningTurn.sessionId)
+      ? { id: runningTurn.sessionId }
+      : null)
 
-  if (!runningTask && !runningTurn && !queuedTurn && !activeSession) {
-    throw new Error(`「${member.displayName}」当前没有可暂停的任务、问询或会话`)
+  if (!runningTask && !runningTurn && !activeSession) {
+    throw new Error(`「${member.displayName}」当前没有正在运行的任务、问询或会话`)
   }
 
-  const targetKind: MemberExecutionTargetKind = runningTask ? 'task' : runningTurn || queuedTurn ? 'inquiry' : 'session'
+  const targetKind: MemberExecutionTargetKind = runningTask ? 'task' : runningTurn ? 'inquiry' : 'session'
   const runningRun = runningTask
     ? store.listAgentRuns(runningTask.id).find((run) => run.status === 'running' || run.status === 'queued') ?? null
     : null
@@ -218,10 +241,11 @@ export async function pauseMemberExecution(
         projectId: input.projectId,
         memberId: input.memberId,
         targetKind,
-        taskId: runningTask?.id ?? runningTurn?.taskId ?? queuedTurn?.taskId ?? input.taskId ?? null,
-        turnId: runningTurn?.id ?? queuedTurn?.id ?? input.turnId ?? null,
+        taskId: runningTask?.id ?? runningTurn?.taskId ?? input.taskId ?? null,
+        turnId: runningTurn?.id ?? input.turnId ?? null,
         sessionId: activeSession?.id ?? runningTurn?.sessionId ?? null,
         runId: runningRun?.id ?? runningTurn?.runId ?? null,
+        actionId: input.actionId ?? null,
         status: 'pausing'
       })
     )
@@ -239,7 +263,24 @@ export async function pauseMemberExecution(
 
   const confirmed = await waitForStop(store, pause, ports)
   if (!confirmed) {
-    throw new Error('已请求暂停，但停止结果尚未确认；在确认停止前不能继续这项工作')
+    rollbackPausingRow(store, pause.id)
+    store.recordAudit({
+      projectId: input.projectId,
+      actor: 'manager',
+      action: 'manager.member_pause_unconfirmed',
+      eventType: 'manager_action',
+      decision: 'blocked',
+      reason: '暂停已请求，但停止结果在时限内未确认；已撤回 pausing 记录，成员未被标为已暂停',
+      metadataJson: JSON.stringify({
+        pauseId: pause.id,
+        memberId: input.memberId,
+        actionId: input.actionId ?? null,
+        taskId: pause.taskId,
+        turnId: pause.turnId,
+        runId: pause.runId
+      })
+    })
+    throw new Error('已请求暂停，但停止结果尚未确认；本次暂停已撤回，成员未被标为已暂停')
   }
 
   if (pause.turnId) {
@@ -253,13 +294,7 @@ export async function pauseMemberExecution(
 
   updatePause(store, pause.id, { status: 'paused', stopConfirmedAt: nowIso() })
   const paused = listActiveMemberExecutionPauses(store, input.projectId, input.memberId).find((item) => item.id === pause.id)!
-  const label =
-    paused.targetKind === 'task'
-      ? `任务${paused.taskId ? ` ${paused.taskId}` : ''}`
-      : paused.targetKind === 'inquiry'
-        ? '问询'
-        : '会话'
-  const notice = `Manager 已暂停「${memberName(store, input.memberId)}」的${label}。`
+  const notice = pauseNotice(store, paused)
   postControlNotice(store, input.projectId, notice)
   return { pause: paused, notice }
 }

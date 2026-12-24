@@ -32,13 +32,13 @@ describe('数据库迁移 v57 成员执行暂停', () => {
     `)
     raw.close()
 
-    expect(SCHEMA_VERSION).toBe(57)
+    expect(SCHEMA_VERSION).toBe(58)
     const backupPath = `${dbPath}.before-member-execution-pauses-v57.sqlite`
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = new AdeStore(dbPath)
       try {
-        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 57 })
+        expect(store.db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()).toMatchObject({ v: 58 })
         expect(store.db.prepare('SELECT name FROM schema_migrations WHERE version = 57').get()).toEqual({
           name: 'member_execution_pauses_v57'
         })

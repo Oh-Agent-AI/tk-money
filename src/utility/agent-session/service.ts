@@ -2263,7 +2263,7 @@ export class AgentSessionService {
         if (existingUserEvent) {
           hooks?.onUserEvent?.(existingUserEvent.id)
           turn.userEventId = existingUserEvent.id
-          turn.replyToId = options.replyToId ?? existingUserEvent.id
+          turn.replyToId = existingUserEvent.id
         } else {
           const userEvent = this.recordEvent(sessionId, 'user', {
             text,
@@ -2274,7 +2274,7 @@ export class AgentSessionService {
           })
           hooks?.onUserEvent?.(userEvent.id)
           turn.userEventId = userEvent.id
-          turn.replyToId = options.replyToId ?? userEvent.id
+          turn.replyToId = userEvent.id
         }
       } else {
         const userEvent = this.recordEvent(sessionId, 'user', {
@@ -2283,7 +2283,7 @@ export class AgentSessionService {
           ...(options.replyToId ? { replyToId: options.replyToId } : {})
         })
         turn.userEventId = userEvent.id
-        turn.replyToId = options.replyToId ?? userEvent.id
+        turn.replyToId = userEvent.id
       }
       // 排队回合在真正 dispatch 前检查取消信号：已取消就不调用驱动
       if (controller.signal.aborted) {

@@ -130,7 +130,7 @@ function makeCurrentDatabase(): string {
 
 describe('数据库迁移 v42：工作流条目输出表（运行交付）', () => {
   it('v41 升级到 v42：备份、表的列与索引齐全、旧数据保留、幂等、约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(57)
+    expect(SCHEMA_VERSION).toBe(58)
     const dbPath = makeCurrentDatabase()
 
     // 降回 v41：删掉 v42 的表与迁移记录，既有业务数据（含 v41 的运行与启动记录）保留
@@ -155,7 +155,7 @@ describe('数据库迁移 v42：工作流条目输出表（运行交付）', () 
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 57, name: 'member_execution_pauses_v57' })
+      expect(rows.at(-1)).toEqual({ version: 58, name: 'member_execution_pause_action_v58' })
 
       // 列：运行与条目、修订、输出键、端口 Schema、摘要与字节数、规范化值、资产回填、时间戳齐全
       expect(tableColumns(upgraded, 'workflow_item_outputs')).toEqual([
@@ -303,14 +303,14 @@ describe('数据库迁移 v42：工作流条目输出表（运行交付）', () 
     const raw = new DatabaseSync(dbPath)
     try {
       raw.exec('DELETE FROM schema_migrations WHERE version = 42;')
-      expect(migrationRows(raw).at(-1)?.version).toBe(57)
+      expect(migrationRows(raw).at(-1)?.version).toBe(58)
     } finally {
       raw.close()
     }
 
     const reopened = openDatabase(dbPath)
     try {
-      expect(migrationRows(reopened).at(-1)).toEqual({ version: 57, name: 'member_execution_pauses_v57' })
+      expect(migrationRows(reopened).at(-1)).toEqual({ version: 58, name: 'member_execution_pause_action_v58' })
       expect(scalar(reopened, 'SELECT COUNT(*) FROM workflow_item_outputs')).toBe(1)
       expect(reopened.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     } finally {

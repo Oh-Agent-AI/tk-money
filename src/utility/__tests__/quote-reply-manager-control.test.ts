@@ -23,6 +23,8 @@ import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import { ChatMessageProjector } from '../chat/chat-message-projector'
 import { teamMemberVersion, getTeamMemberById } from '../db/team-member-lifecycle'
+import { setAgentSessionMemberBinding } from '../db/team-contexts'
+import { isMemberExecutionPaused } from '../db/member-execution-pause-query'
 import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
@@ -176,6 +178,8 @@ describe('Manager 结果引用用户请求', () => {
     if ('sendState' in first && first.sendState !== 'completed') throw new Error('first send failed')
     const parent = store.listAgentSessionEvents(opened.id).find((event) => event.type === 'user')
     expect(parent).toBeTruthy()
+    const firstMemberReply = store.listAgentSessionEvents(opened.id).find((event) => event.type === 'text')
+    expect((firstMemberReply?.payload as { replyToId?: string }).replyToId).toBe(parent!.id)
     const beforeTeam = store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ?').get(project.id) as { n: number }
     const second = await service.send(opened.id, '按上一条继续', {
       clientRequestId: 'follow-2',
@@ -186,6 +190,8 @@ describe('Manager 结果引用用户请求', () => {
     if ('sendState' in second && second.sendState !== 'completed') throw new Error('second send failed')
     const replyUser = store.listAgentSessionEvents(opened.id).filter((event) => event.type === 'user').at(-1)
     expect((replyUser?.payload as { replyToId?: string }).replyToId).toBe(parent!.id)
+    const memberReply = store.listAgentSessionEvents(opened.id).filter((event) => event.type === 'text').at(-1)
+    expect((memberReply?.payload as { replyToId?: string }).replyToId).toBe(replyUser!.id)
     const afterTeam = store.db.prepare('SELECT COUNT(*) AS n FROM team_messages WHERE project_id = ?').get(project.id) as { n: number }
     expect(afterTeam.n).toBe(beforeTeam.n)
     await service.closeAll()
@@ -208,6 +214,7 @@ describe('Manager 成员执行控制宿主门禁', () => {
       title: '核对标题',
       instructionText: '只回答标题是否清楚'
     })
+    store.db.prepare(`UPDATE member_work_turns SET status = 'running' WHERE id = ?`).run(turn.id)
     const paused = await pauseMemberExecution(store, { projectId: project.id, memberId, turnId: turn.id })
     expect(paused.pause.status).toBe('paused')
     expect(paused.pause.stopConfirmedAt).toBeTruthy()
@@ -344,6 +351,175 @@ describe('Manager 成员执行控制宿主门禁', () => {
     )
     expect(calls).toBe(1)
     expect(receipt.deliveryIds).toEqual([])
+    store.close()
+  })
+
+  it('排队问询和空闲会话不能暂停；只有正在运行的工作可以暂停', async () => {
+    const { dir, store, project, memberId } = setup()
+    const queued = createMemberWorkTurn(store, {
+      projectId: project.id,
+      memberId,
+      managerActionId: 'assign-queued',
+      kind: 'inquiry',
+      title: '排队问询',
+      instructionText: '只回答'
+    })
+    await expect(pauseMemberExecution(store, { projectId: project.id, memberId, turnId: queued.id })).rejects.toThrow(
+      /正在运行/
+    )
+
+    const session = store.createAgentSession({
+      projectId: project.id,
+      agentRole: 'research',
+      runtimeId: 'cli_codex'
+    })
+    setAgentSessionMemberBinding(store, session.id, memberId, 'direct')
+    await expect(
+      pauseMemberExecution(
+        store,
+        { projectId: project.id, memberId },
+        { agentSessions: { hasActiveTurn: () => false, cancelTurn: () => false } as never }
+      )
+    ).rejects.toThrow(/正在运行/)
+    expect(isMemberExecutionPaused(store, project.id, memberId)).toBe(false)
+
+    let sessionTurnActive = true
+    const paused = await pauseMemberExecution(
+      store,
+      { projectId: project.id, memberId, actionId: 'pause-session-1' },
+      {
+        agentSessions: {
+          hasActiveTurn: (sessionId: string) => sessionTurnActive && sessionId === session.id,
+          cancelTurn: () => {
+            sessionTurnActive = false
+            return true
+          }
+        } as never
+      }
+    )
+    expect(paused.pause.status).toBe('paused')
+    expect(paused.pause.targetKind).toBe('session')
+    expect(dir).toBeTruthy()
+    store.close()
+  })
+
+  it('停止确认超时会撤回 pausing 记录并留下失败审计', async () => {
+    const { store, project, memberId } = setup()
+    const task = store.createTask({
+      projectId: project.id,
+      taskType: 'general',
+      agentRole: 'research',
+      title: '停不下来的调研'
+    })
+    store.updateTask({ taskId: task.id, assigneeMemberId: memberId })
+    store.updateTaskStatus(task.id, 'running')
+    store.createAgentRun({ taskId: task.id, status: 'running' })
+
+    await expect(
+      pauseMemberExecution(store, { projectId: project.id, memberId, taskId: task.id, actionId: 'pause-timeout' }, { stopTimeoutMs: 80 })
+    ).rejects.toThrow(/撤回/)
+    expect(isMemberExecutionPaused(store, project.id, memberId)).toBe(false)
+    expect(
+      store.db.prepare(`SELECT status FROM member_execution_pauses WHERE project_id = ? AND member_id = ?`).all(project.id, memberId)
+    ).toEqual([])
+    expect(store.listAuditLogs(project.id, 20).some((entry) => entry.action === 'manager.member_pause_unconfirmed')).toBe(true)
+    store.close()
+  })
+
+  it('同一 pause actionId 在账本缺失时重放返回原回执，不因已暂停而拒绝', async () => {
+    const { store, project, memberId } = setup()
+    updateManagerSettings(store, project.id, { enabled: true })
+    const turn = createMemberWorkTurn(store, {
+      projectId: project.id,
+      memberId,
+      managerActionId: 'assign-inquiry-replay',
+      kind: 'inquiry',
+      title: '核对标题',
+      instructionText: '只回答标题是否清楚'
+    })
+    store.db.prepare(`UPDATE member_work_turns SET status = 'running' WHERE id = ?`).run(turn.id)
+    const member = getTeamMemberById(store, memberId)!
+    const tool = createManagerActionTool({
+      store,
+      projectId: project.id,
+      policy: { ...DEFAULT_MANAGER_POLICY, autoDispatchApprovedTasks: true }
+    })
+    const envelope = {
+      actionId: 'pause-replay-1',
+      projectId: project.id,
+      targetRef: memberId,
+      expectedVersion: teamMemberVersion(member),
+      reason: '暂停正在运行的问询',
+      action: { kind: 'pause_member_work' as const, payload: { memberId, turnId: turn.id } }
+    }
+    const first = await tool.execute(envelope)
+    expect(first.status).toBe('applied')
+    store.db.prepare(`DELETE FROM manager_action_ledger WHERE project_id = ? AND action_id = ?`).run(project.id, envelope.actionId)
+    const replay = await tool.execute(envelope)
+    expect(replay).toEqual(first)
+    expect(replay.reason).toContain('已暂停')
+    const notices = store.listBotMessages(project.id).filter((item) => item.text.includes('Manager 已暂停'))
+    expect(notices).toHaveLength(1)
+    store.close()
+  })
+})
+
+describe('Manager 可见回复不含机器回执', () => {
+  it('项目群 Manager 回复只保留用户可读结论，不写出动作回执', async () => {
+    const { dir, store, project, memberId } = setup()
+    allowFreeManagerRuntime(store, project.id, 'cli_codex')
+    updateManagerSettings(store, project.id, { enabled: true })
+    const turn = createMemberWorkTurn(store, {
+      projectId: project.id,
+      memberId,
+      managerActionId: 'assign-inquiry-visible',
+      kind: 'inquiry',
+      title: '核对标题',
+      instructionText: '只回答'
+    })
+    store.db.prepare(`UPDATE member_work_turns SET status = 'running' WHERE id = ?`).run(turn.id)
+    let calls = 0
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      cliRunnerOverride: (async () => {
+        calls += 1
+        if (calls === 1) {
+          return {
+            data: {
+              reply: '已按你的要求暂停研究员。\n【管理动作回执】\n- pause-visible：applied',
+              questions: [],
+              actions: [
+                {
+                  actionId: 'pause-visible',
+                  targetRef: memberId,
+                  expectedVersion: 0,
+                  reason: '暂停问询',
+                  action: { kind: 'pause_member_work', payload: { memberId, turnId: turn.id } }
+                }
+              ],
+              warnings: []
+            },
+            modelUsed: 'test-model'
+          }
+        }
+        return { data: { reply: '已暂停研究员的问询。', questions: [], actions: [], warnings: [] }, modelUsed: 'test-model' }
+      }) as unknown as typeof runStructuredCli
+    })
+    await routeTeamSend(store, bot, {
+      projectId: project.id,
+      clientRequestId: 'visible-manager-reply',
+      operationKind: 'message',
+      text: '先暂停研究员'
+    })
+    const replies = store.listBotMessages(project.id).map((item) => item.text)
+    const managerReply = replies.at(-1) ?? ''
+    expect(managerReply).toBe('已暂停研究员的问询。')
+    expect(replies.join('\n')).not.toContain('【管理动作回执】')
+    expect(replies.join('\n')).not.toContain('pause-visible')
+    expect(managerReply).not.toMatch(/memberId|task_|tmm_/)
     store.close()
   })
 })

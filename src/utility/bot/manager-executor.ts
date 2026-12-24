@@ -1218,7 +1218,11 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           let reason = ''
           let wakeWorkflow = false
           if (safeEnvelope.action.kind === 'pause_member_work') {
-            const paused = await pauseMemberExecution(store, { projectId, ...payload }, ports)
+            const paused = await pauseMemberExecution(
+              store,
+              { projectId, ...payload, actionId: safeEnvelope.actionId },
+              ports
+            )
             reason = paused.notice
           } else if (safeEnvelope.action.kind === 'start_member_work') {
             const started = await startMemberExecution(store, { projectId, ...payload }, ports)
