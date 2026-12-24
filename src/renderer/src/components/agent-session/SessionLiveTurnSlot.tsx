@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { CircleAlert, Info, Loader2 } from 'lucide-react'
 import type { AgentSessionStage } from '@shared/contracts'
 import { stageText } from '@renderer/store/live-turn'
+import { ChatMarkdown } from '../chat/ChatMarkdown'
 import { ThoughtDisclosure } from '../chat/ThoughtDisclosure'
 import type { SessionLiveStreamText } from './live-stream-state'
 
@@ -82,9 +83,7 @@ export function SessionLiveTurnSlot({
         <ThoughtDisclosure text={stream.thought} streaming testId="session-live-thought" />
       )}
       {stream?.text && (
-        <div className="chat-body whitespace-pre-wrap break-words text-chat-foreground-strong">
-          {stream.text}
-        </div>
+        <ChatMarkdown text={stream.text} streaming />
       )}
       {cancelNotice && (
         <div

@@ -7,7 +7,7 @@ import {
   type MessageAuthor
 } from '@shared/chat/contracts'
 import { getBlockPresentation } from '@shared/chat/presentation'
-import { BotTextBody } from './BotTextBody'
+import { ChatMarkdown } from './ChatMarkdown'
 import { ThoughtDisclosure } from './ThoughtDisclosure'
 import { ChatMessageSurface } from './ChatMessageSurface'
 import { UserMessageBubble } from './UserMessageBubble'
@@ -79,7 +79,7 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
             {block.format === 'plain' ? (
               <p className="whitespace-pre-wrap break-words">{block.text}</p>
             ) : (
-              <BotTextBody text={block.text} />
+              <ChatMarkdown text={block.text} />
             )}
           </div>
         </ChatMessageSurface>
