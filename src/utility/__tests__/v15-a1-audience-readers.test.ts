@@ -158,7 +158,7 @@ describe('V1.5 A1 提示词窗口与受众过滤', () => {
     for (let i = 0; i < 21; i += 1) {
       seedBot(store, projectId, `填充窗口-${i}`, {
         audience: 'team',
-        createdAt: `2026-12-24T00:00:${String(i).padStart(2, '0')}.000Z`
+        createdAt: `2099-01-01T00:00:${String(i).padStart(2, '0')}.000Z`
       })
     }
 

@@ -4,9 +4,10 @@ export type ProjectGroupMessageFilter = 'all' | 'discuss' | 'cards' | 'updates'
 
 const CARD_KINDS = new Set([
   'plan', 'approval', 'runtime_permission', 'handoff', 'artifact_refs',
-  'progress', 'report', 'retrospective', 'summary'
+  'retrospective', 'summary'
 ])
-const UPDATE_KINDS = new Set(['timeline_event', 'status'])
+// 进展汇报与执行报告属于任务动态；复盘/总结卡保留在正式卡片。
+const UPDATE_KINDS = new Set(['progress', 'report', 'timeline_event', 'status'])
 
 export function filterProjectGroupMessages(
   messages: readonly ChatMessage[],

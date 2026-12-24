@@ -14,6 +14,7 @@ import {
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useGlobalPortfolioStore } from '@renderer/store/useGlobalPortfolioStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { displayManagerName } from '@shared/bot-profile'
 import { useMemberDirectoryStore } from '@renderer/store/useMemberDirectoryStore'
 import {
   DEFAULT_BOT_NAME,
@@ -69,7 +70,7 @@ export function WorkspaceTopBar() {
       : null
   )
   const rawBotName = directoryManagerName || botProfile?.name?.trim() || DEFAULT_BOT_NAME
-  const botName = rawBotName === '项目 Bot' ? DEFAULT_BOT_NAME : rawBotName
+  const botName = displayManagerName(rawBotName)
   const viewOption = (id: MainWorkspaceView) => ({
     id,
     label: `${VIEW_EMOJI[id]} ${getViewLabel(id, botName)}`

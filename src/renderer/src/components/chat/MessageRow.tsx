@@ -12,6 +12,7 @@ import {
 import { formatMessageTime } from '@shared/chat/grouping'
 import { Kanban, CornerDownLeft, Copy, MessagesSquare } from 'lucide-react'
 import { useAdeStore } from '@renderer/store/useAdeStore'
+import { useBotStore } from '@renderer/store/useBotStore'
 import { MessageAuthorRow } from './MessageAuthorRow'
 import { MessageBlockRenderer } from './MessageBlockRenderer'
 import { MemberRouteReceiptList } from './MemberRouteReceiptList'
@@ -72,6 +73,18 @@ export function MessageRow(props: MessageRowProps) {
   const showDiscuss = Boolean(props.onDiscussInDirect) && canDiscussMessageInDirect(message) && !structuredOnly
   const showTask = Boolean(message.taskId) && message.taskId !== props.currentTaskId
   const plainText = structuredOnly ? '' : messagePlainText(message)
+  const planFailed = !isUser && plainText.startsWith('计划制定失败')
+  const linkedBots = Object.values(props.linkedBotMessages ?? {})
+  const sourceBot = planFailed
+    ? linkedBots.find((bot) => (
+        bot.projectId === message.projectId &&
+        bot.text.trim() === plainText &&
+        bot.actions.some((action) => action.type === 'regenerate_plan')
+      )) ?? null
+    : message.source.kind === 'bot_message'
+      ? props.linkedBotMessages?.[message.source.id] ?? null
+      : null
+  const planRetryAction = sourceBot?.actions.find((action) => action.type === 'regenerate_plan') ?? null
 
   const handleCopy = (): void => {
     if (!plainText) return
@@ -83,13 +96,18 @@ export function MessageRow(props: MessageRowProps) {
       id={`chat-msg-${message.id}`}
       data-testid={`chat-message-${message.id}`}
       data-message-id={message.id}
-      className={`group relative py-1 ${props.highlighted ? 'rounded-lg bg-info-surface/30 ring-1 ring-info-fg/40 px-2' : ''} ${props.compact ? 'text-xs' : ''}`}
+      className={`group relative py-1 ${props.highlighted ? 'rounded-lg bg-info-surface/30 ring-1 ring-info-fg/40 px-2' : ''} ${message.audience === 'private' ? 'rounded-lg ring-1 ring-info-fg/30 px-1.5' : ''} ${props.compact ? 'text-xs' : ''}`}
     >
       {message.replyToId && (
         <div className="mb-1 text-[11px] text-fg-muted">
           {props.replyPreview ? (
-            <span className="break-words" data-testid={`reply-preview-${message.id}`}>
-              回复 {props.replyPreview.label}：{props.replyPreview.text}
+            <span
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5"
+              data-testid={`reply-preview-${message.id}`}
+              title={`${props.replyPreview.label}：${props.replyPreview.text}`}
+            >
+              <CornerDownLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
+              回复 {props.replyPreview.label}
             </span>
           ) : (
             <span data-testid="reply-unavailable">回复一条消息（原文不在当前可见范围）</span>
@@ -108,7 +126,7 @@ export function MessageRow(props: MessageRowProps) {
         />
       )}
 
-      <div className={isUser ? 'space-y-1 flex flex-col items-end' : 'space-y-1.5'}>
+      <div className={isUser ? 'space-y-1 flex flex-col items-end' : `space-y-1.5 ${continued ? 'pl-7' : ''}`}>
         {message.blocks.map((block, index) => (
           <MessageBlockRenderer
             key={`${message.id}:${block.kind}:${index}`}
@@ -132,6 +150,22 @@ export function MessageRow(props: MessageRowProps) {
           />
         ))}
       </div>
+
+      {planFailed && sourceBot && planRetryAction && (
+        <div className="mt-1.5 pl-1">
+          <button
+            type="button"
+            data-testid="plan-retry-button"
+            disabled={sourceBot.actedAt !== null || props.acting === true}
+            onClick={() => {
+              void useBotStore.getState().act(message.projectId, sourceBot.id, planRetryAction.id)
+            }}
+            className="rounded-lg border border-danger-fg/40 bg-card px-3 py-1 text-xs font-medium text-danger-fg hover:bg-hover cursor-pointer disabled:opacity-50"
+          >
+            {sourceBot.actedAt !== null ? '已重试规划' : '重试规划'}
+          </button>
+        </div>
+      )}
 
       {props.memberReceipts && props.memberReceipts.length > 0 && (
         <div className="mt-1 pl-1">

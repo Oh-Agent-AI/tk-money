@@ -6,6 +6,7 @@ import type {
   Task,
   TaskType
 } from './contracts'
+import { agentRoleLabel } from './agent-role-label'
 import {
   DEFAULT_MAX_ACTIONS_PER_TURN,
   DEFAULT_MAX_TOOL_ACTIONS,
@@ -1276,7 +1277,7 @@ export function nonAutomaticReason(
   const dispatch = classifyExecution(task)
   if (dispatch.kind === 'workflow') return workflowExecutorRefusalReason(dispatch.workflow)
   if (dispatch.kind === 'human' || dispatch.kind === 'blocked') return dispatch.reason
-  return `角色 ${task.agentRole} ${MANUAL_STEP_MARK}，需要人工完成。`
+  return `角色 ${agentRoleLabel(task.agentRole)} ${MANUAL_STEP_MARK}，需要人工完成。`
 }
 
 export function executionBadge(execution: TaskExecution | null | undefined): string | null {

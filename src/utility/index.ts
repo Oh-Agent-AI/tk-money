@@ -28,6 +28,13 @@ import {
 } from './db/browser-source-authorizations'
 import { countPendingManagerEvents } from './db/manager-events'
 import {
+  createSessionAssociation,
+  exportActiveSessionAssociations,
+  listSessionAssociations,
+  readSessionAssociation,
+  revokeSessionAssociation
+} from './db/session-associations'
+import {
   listManagerManualEvents,
   managerEventRetrySchema,
   managerSettingsUpdateSchema,
@@ -1693,6 +1700,39 @@ export function createUtilityRuntime(options?: {
         const rec = asRecord(params)
         return await agentSessions.rename(String(rec.sessionId ?? ''), String(rec.title ?? ''))
       }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_LIST:
+        return listSessionAssociations(store, resolveProjectIdParam(params))
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_CREATE: {
+        const input = unwrapSingle<Record<string, unknown>>(params)
+        return createSessionAssociation(store, {
+          projectId: String(input?.projectId ?? '').trim(),
+          sessionId: String(input?.sessionId ?? '').trim(),
+          mode: String(input?.mode ?? '').trim()
+        })
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_REVOKE: {
+        const rec = asRecord(params)
+        return revokeSessionAssociation(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.associationId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_READ: {
+        const rec = asRecord(params)
+        return readSessionAssociation(
+          store,
+          String(rec.projectId ?? '').trim(),
+          String(rec.associationId ?? '').trim()
+        )
+      }
+
+      case IPC_CHANNELS.SESSION_ASSOCIATION_EXPORT:
+        return exportActiveSessionAssociations(store, resolveProjectIdParam(params))
 
       case IPC_CHANNELS.MEMORY_LIST:
         return memoryOverview(store, resolveProjectIdParam(params))

@@ -979,7 +979,15 @@ export interface AgentSession {
   surface: AgentSessionSurface
   /** 这个会话用来做什么（v37 起必填；旧记录在迁移里补成 interactive） */
   purpose: AgentSessionPurpose
+  /** v55 起宿主维护的会话归属；旧调用方可不传，读取时由迁移与绑定写入补齐 */
+  ownerKind?: AgentSessionOwnerKind
+  ownerRef?: string
+  /** 成员工作上下文会话归属；普通 Bot/面板会话为 null */
+  memberId?: string | null
+  contextKey?: string | null
 }
+
+export type AgentSessionOwnerKind = 'manager' | 'member' | 'run' | 'legacy'
 
 export interface CreateAgentSessionInput {
   projectId: string
@@ -993,6 +1001,8 @@ export interface CreateAgentSessionInput {
   surface?: AgentSessionSurface
   /** 默认 interactive */
   purpose?: AgentSessionPurpose
+  ownerKind?: AgentSessionOwnerKind
+  ownerRef?: string
 }
 
 export interface UpdateAgentSessionInput {
@@ -1048,6 +1058,9 @@ export interface OpenRunAgentSessionInput {
   /** D5-E E2：宿主验证过的团队成员 ID 与上下文键 */
   memberId?: string
   contextKey?: string
+  /** 阶段 D：宿主声明父子归属；二选一，来源不能由模型自报 */
+  parentSessionId?: string | null
+  parentTurnId?: string | null
 }
 
 /** Run ↔ Session 的显式归属：一个 Run 一条根会话链接；同一 Session 可被多个 Run 顺序复用（须校验快照） */
@@ -1078,6 +1091,8 @@ export interface AgentSessionSummary extends AgentSession {
   titleSource: AgentSessionTitleSource | null
   /** 用户在这个会话里发过的消息条数 */
   messageCount: number
+  /** 最后一条用户或 Agent 正文，列表副标题用；可能为空 */
+  lastMessagePreview?: string
   /** 常驻进程此刻在本应用里；为 false 时（例如重启之后）发消息会按原生会话 id 续接 */
   resident: boolean
 }
@@ -1637,6 +1652,7 @@ export type BotActionType =
   | 'open_task'
   | 'approve_retro'
   | 'reject_retro'
+  | 'regenerate_plan'
 
 export interface BotAction {
   id: string
@@ -1645,6 +1661,8 @@ export interface BotAction {
   type: BotActionType
   taskId: string | null
   approvalId: string | null
+  /** regenerate_plan 使用：保存原目标，重试时走显式规划入口而非猜测最近消息 */
+  prompt?: string
 }
 
 export interface BotMessage {
@@ -1987,6 +2005,7 @@ export interface UpdateBotProfileInput {
   name?: string
   tagline?: string
   instructions?: string
+  expectedConfigVersion?: number
 }
 
 // ==================== 应用设置 ====================

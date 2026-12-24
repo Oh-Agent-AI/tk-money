@@ -30,12 +30,17 @@ export function createAgentSession(
   }
   const id = newId('sess')
   const now = nowIso()
+  const surface = input.surface ?? 'panel'
+  const purpose = input.purpose ?? 'interactive'
+  const ownerKind = input.ownerKind ?? (purpose === 'task_run' ? 'run' : surface === 'bot' ? 'manager' : 'legacy')
+  const ownerRef = input.ownerRef ?? (ownerKind === 'manager' ? input.projectId : ownerKind === 'legacy' ? id : '')
   store.db
     .prepare(
       `INSERT INTO agent_sessions (
         id, project_id, agent_role, runtime_id, native_session_id,
-        model_override, effort, endpoint_id, surface, purpose, status, created_at, updated_at, last_active_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        model_override, effort, endpoint_id, surface, purpose, status, owner_kind, owner_ref,
+        created_at, updated_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -46,9 +51,11 @@ export function createAgentSession(
       input.modelOverride ?? null,
       input.effort ?? null,
       input.endpointId ?? null,
-      input.surface ?? 'panel',
-      input.purpose ?? 'interactive',
+      surface,
+      purpose,
       input.status ?? 'active',
+      ownerKind,
+      ownerRef,
       now,
       now,
       now
@@ -113,7 +120,10 @@ export function listAgentSessionSummaries(
         (SELECT e.payload_json FROM agent_session_events e
           WHERE e.session_id = s.id AND e.type = 'user' ORDER BY e.seq ASC LIMIT 1) AS first_user_payload,
         (SELECT COUNT(*) FROM agent_session_events e
-          WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count
+          WHERE e.session_id = s.id AND e.type = 'user') AS user_message_count,
+        (SELECT e.payload_json FROM agent_session_events e
+          WHERE e.session_id = s.id AND e.type IN ('user', 'text')
+          ORDER BY e.seq DESC LIMIT 1) AS last_message_payload
        FROM agent_sessions s
        WHERE s.project_id = ? AND s.surface = ?
          AND s.purpose = 'interactive'
@@ -125,11 +135,15 @@ export function listAgentSessionSummaries(
   return rows.map((row) => {
     const session = rowToAgentSession(row)
     const storedTitle = session.title?.trim() ?? ''
+    const lastPayload = row.last_message_payload
     return {
       ...session,
       title: storedTitle || deriveAgentSessionTitle(firstUserMessageText(row.first_user_payload)),
       titleSource: storedTitle ? session.titleSource : null,
-      messageCount: Number(row.user_message_count ?? 0)
+      messageCount: Number(row.user_message_count ?? 0),
+      lastMessagePreview: lastPayload == null
+        ? ''
+        : (firstUserMessageText(lastPayload) ?? '').slice(0, 160)
     }
   })
 }
@@ -326,6 +340,9 @@ export function createAgentSessionRunLink(
         : `Agent run ${run.id} 已关联另一条会话 ${existing.sessionId}`
     )
   }
+  store.db
+    .prepare('UPDATE agent_sessions SET owner_kind = ?, owner_ref = ?, updated_at = ? WHERE id = ?')
+    .run('run', run.id, nowIso(), session.id)
   store.db
     .prepare(
       `INSERT INTO agent_session_run_links (

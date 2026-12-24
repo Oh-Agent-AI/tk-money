@@ -21,6 +21,9 @@ export interface SessionListSidebarProps {
   onConfirmDeleteChange: (id: string | null) => void
   onDelete: (id: string) => void
   onOpenLegacyArchive?: () => void
+  managerName?: string
+  managerEngineLabel?: string
+  memberMetadata?: Readonly<Record<string, { displayName: string; detail?: string }>>
 }
 
 export function SessionListSidebar(props: SessionListSidebarProps) {
@@ -46,8 +49,8 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           type="button"
           data-testid="manager-main-session"
           onClick={() => openManagerMainSession()}
-          title={MANAGER_MAIN_SESSION_LABEL}
-          aria-label={MANAGER_MAIN_SESSION_LABEL}
+          title={props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
+          aria-label={props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
           className={iconButtonClass}
         >
           <Bot className="w-4 h-4" aria-hidden="true" />
@@ -98,7 +101,7 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           </button>
         </div>
         <div className="mt-0.5 pl-[26px] text-[11px] text-fg-muted truncate">
-          常驻会话 · DSH/Codex/mcode/zcode
+          常驻会话 · 按成员绑定引擎
         </div>
       </div>
       <div className="px-2 pb-2 shrink-0 space-y-0.5">
@@ -109,7 +112,14 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
           className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-2 transition-colors cursor-pointer text-fg-subtle hover:text-foreground hover:bg-hover"
         >
           <Bot className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>{MANAGER_MAIN_SESSION_LABEL}</span>
+          <span className="min-w-0 flex-1 truncate">
+            {props.managerName?.trim() || MANAGER_MAIN_SESSION_LABEL}
+          </span>
+          {props.managerEngineLabel && (
+            <span data-testid="manager-session-engine" className="text-[10px] text-fg-muted shrink-0">
+              {props.managerEngineLabel}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -145,7 +155,9 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
         {props.sessions.map((item) => {
           const active = item.id === props.selectedId
           const itemState = sessionStateLabel(item.status, item.resident)
-          const rowTitle = item.title || '新会话（还没有消息）'
+          const memberMeta = item.memberId ? props.memberMetadata?.[item.memberId] : undefined
+          const rowTitle = memberMeta?.displayName || item.title || '新会话（还没有消息）'
+          const rowDetail = item.lastMessagePreview?.trim() || ''
           const busy = props.isSessionBusy(item.id)
           return (
             <div key={item.id} className="relative group">
@@ -183,6 +195,9 @@ export function SessionListSidebar(props: SessionListSidebarProps) {
                     <span className={`block text-xs truncate ${active ? 'text-foreground font-medium' : 'text-foreground'}`}>
                       {rowTitle}
                     </span>
+                    {rowDetail && rowDetail !== rowTitle && (
+                      <span className="mt-0.5 block text-[11px] text-fg-subtle truncate">{rowDetail}</span>
+                    )}
                     <span className="mt-1 flex items-center gap-1.5 text-[10px] text-fg-muted">
                       <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full shrink-0 ${itemState.dotClass}`} />
                       <span className="truncate">

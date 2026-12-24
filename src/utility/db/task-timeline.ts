@@ -4,6 +4,7 @@ import type {
   TaskTimelinePageView
 } from '../../shared/team-contracts'
 import { TEAM_TIMELINE_PAGE_SIZE } from '../../shared/team-contracts'
+import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 import { listAuditLogs } from './analytics'
 import { getTeamMessageById, listTaskMessageRows } from './team-collaboration'
 import type { SqlRow } from './store-shared'
@@ -28,22 +29,6 @@ function decodeCursor(cursor: string | null | undefined): { timestamp: string; s
 function compareTimeline(a: Pick<TaskTimelineItemView, 'timestamp' | 'sourceKey'>, b: Pick<TaskTimelineItemView, 'timestamp' | 'sourceKey'>): number {
   if (a.timestamp !== b.timestamp) return a.timestamp.localeCompare(b.timestamp)
   return a.sourceKey.localeCompare(b.sourceKey)
-}
-
-function kindFromAudit(action: string): TaskTimelineItemView['kind'] {
-  if (action.includes('quality') || action.includes('review')) return 'quality'
-  if (action.includes('handoff')) return 'handoff'
-  if (action.includes('plan_patch') || action.includes('dependencies') || action.includes('plan')) return 'change'
-  return 'system'
-}
-
-function matchesFilter(kind: TaskTimelineItemView['kind'], filter: TaskTimelineFilter): boolean {
-  if (filter === 'all') return true
-  if (filter === 'discuss') return kind === 'comment' || kind === 'reply' || kind === 'ask'
-  if (filter === 'changes') return kind === 'change'
-  if (filter === 'quality') return kind === 'quality'
-  if (filter === 'handoff') return kind === 'handoff'
-  return true
 }
 
 /**
@@ -80,7 +65,7 @@ export function getTaskTimeline(
         : message.replyToId
           ? 'reply'
           : 'comment'
-    if (!matchesFilter(kind, filter)) continue
+    if (!matchesTaskTimelineFilter(kind, filter)) continue
     items.push({
       sourceKey: `team:${message.id}:r${message.revision}`,
       kind,
@@ -99,8 +84,8 @@ export function getTaskTimeline(
   }
 
   for (const audit of listAuditLogs(store, project, 500, id)) {
-    const kind = kindFromAudit(audit.action)
-    if (!matchesFilter(kind, filter)) continue
+    const kind = taskAuditKind(audit.action)
+    if (!matchesTaskTimelineFilter(kind, filter)) continue
     const body = audit.reason?.trim() || audit.action
     items.push({
       sourceKey: `audit:${audit.id}`,

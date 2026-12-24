@@ -3,7 +3,7 @@ import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { AGENT_SESSION_RUNTIME_OPTIONS } from './runtime-options'
 
 export const RUNTIME_PREFERENCE_KEY = 'tk-money:agent-session:runtime'
-export const LIST_EXPANDED_MIN_WIDTH_PX = 828
+export const LIST_EXPANDED_MIN_WIDTH_PX = 960
 export const MANAGER_MAIN_SESSION_LABEL = 'Manager 主会话'
 
 export function openManagerMainSession(): void {

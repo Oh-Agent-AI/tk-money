@@ -1109,7 +1109,8 @@ function rowToMessageView(store: AdeStore, row: SqlRow): TeamMessageView {
     runId: row.run_id == null ? null : String(row.run_id),
     artifactRefs: parseJson<WorkerMessageArtifactRef[]>(row.artifact_refs_json, []),
     publishedToProjectAt: row.published_to_project_at == null ? null : String(row.published_to_project_at),
-    createdAt: String(row.created_at)
+    createdAt: String(row.created_at),
+    clientRequestId: row.client_request_id == null ? null : String(row.client_request_id)
   }
   if (sourceKind === 'message') {
     if (base.sourceId) base.botMessageId = base.sourceId

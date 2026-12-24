@@ -1,4 +1,5 @@
 import type { RuntimeProviderId } from '../../shared/contracts'
+import { displayManagerName } from '../../shared/bot-profile'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import {
   validateMemberProfileDraft,
@@ -240,17 +241,18 @@ export function createMemberProfileRepository(
     const profileRow = readMemberProfileTableRow(store, member.projectId, member.id)
     const rawTagline = profileRow ? String(profileRow.tagline ?? '') : ''
     const tagline = member.kind === 'manager' ? rawTagline : (rawTagline || member.role || '')
+    const displayName = member.kind === 'manager' ? displayManagerName(member.displayName) : member.displayName
     return {
       memberId: member.id,
       projectId: member.projectId,
       kind: member.kind as ProjectMemberKind,
-      displayName: member.displayName,
+      displayName,
       role: member.role,
       status: member.status,
       presence: projectPresence(member),
       shortId,
       tagline,
-      mentionLabel: teamMemberMentionLabel(member, shortId, tagline || member.role),
+      mentionLabel: teamMemberMentionLabel({ ...member, displayName }, shortId, tagline || member.role),
       capabilities: computeMemberCapabilities(member)
     } satisfies MemberSummary
   }
@@ -316,17 +318,16 @@ export function createMemberProfileRepository(
     }
     const profileRow = readMemberProfileTableRow(store, projectId, memberId)
     const summary = buildSummary(member)
-    const runtimePreference: MemberRuntimePreference | null = member.kind === 'manager'
-      ? (() => {
-          const config = getOrchestratorConfig(store, projectId)
-          if (!config.runtimeId) return null
-          return {
-            runtimeId: config.runtimeId,
-            modelOverride: config.modelOverride,
-            effort: config.effort,
-            endpointId: config.endpointId
+    const managerConfig = member.kind === 'manager' ? getOrchestratorConfig(store, projectId) : null
+    const runtimePreference: MemberRuntimePreference | null = managerConfig
+      ? managerConfig.runtimeId
+        ? {
+            runtimeId: managerConfig.runtimeId,
+            modelOverride: managerConfig.modelOverride,
+            effort: managerConfig.effort,
+            endpointId: managerConfig.endpointId
           }
-        })()
+        : null
       : runtimePrefFromRow(readMemberRuntimePrefRow(store, projectId, memberId))
     const resolution = resolveMemberRuntimeForMember(store, { projectId, memberId })
     return {
@@ -335,7 +336,8 @@ export function createMemberProfileRepository(
       runtimePreference,
       effectiveRuntimeSource: resolution.effectiveRuntimeSource,
       work: buildWork(member),
-      profileRevision: currentRevision(projectId, memberId)
+      // Manager 的保存版本就是配置版本，过期页面不能覆盖更新后的配置。
+      profileRevision: managerConfig ? managerConfig.configVersion : currentRevision(projectId, memberId)
     } satisfies MemberProfileDetail
   }
 
@@ -375,9 +377,15 @@ export function createMemberProfileRepository(
           })
         }
         const version = ensureOrchestratorConfigState(store, input.projectId)
+        if (input.expectedRevision !== version) {
+          failMember('MEMBER_REVISION_CONFLICT', 'Manager 配置已在其他位置修改，请刷新后重试（版本冲突）', {
+            expectedRevision: input.expectedRevision,
+            actualRevision: version
+          })
+        }
         const result = updateOrchestratorConfig(store, {
           projectId: input.projectId,
-          expectedConfigVersion: version,
+          expectedConfigVersion: input.expectedRevision,
           name: validation.value.displayName,
           tagline: validation.value.tagline,
           instructions: validation.value.instructions
@@ -465,9 +473,15 @@ export function createMemberProfileRepository(
       const member = assertEditableMember(input.projectId, input.memberId, 'canChangeRuntime')
       if (member.kind === 'manager') {
         const version = ensureOrchestratorConfigState(store, input.projectId)
+        if (input.expectedRevision === undefined || input.expectedRevision !== version) {
+          failMember('MEMBER_REVISION_CONFLICT', 'Manager 配置已在其他位置修改，请刷新后重试（版本冲突）', {
+            expectedRevision: input.expectedRevision,
+            actualRevision: version
+          })
+        }
         const result = updateOrchestratorConfig(store, {
           projectId: input.projectId,
-          expectedConfigVersion: version,
+          expectedConfigVersion: input.expectedRevision,
           runtimeId: input.runtimeId,
           modelOverride: input.modelOverride,
           effort: input.effort,

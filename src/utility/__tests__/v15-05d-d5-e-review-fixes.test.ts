@@ -619,6 +619,47 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     })
   })
 
+  it('#7b 群内“重试规划”动作复用原目标，思考和结果仍投影到群，且动作只执行一次', async () => {
+    const dir = makeTempDir('fix-7b-')
+    const store = openStore(dir)
+    const pid = store.createProject({ name: '规划重试项目', category: 'SaaS' }).id
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy', projectId: pid })
+    let planCalls = 0
+    const bot = createBotRuntime({
+      store,
+      guardrails: new GuardrailEngine(store, getToolSpec),
+      dataDir: dir,
+      getSkills: () => [],
+      runTask: async () => { throw new Error('unused') },
+      interpretConversation: async ({ text }) => ({ intent: 'goal', reply: null, goalText: text, control: null, modelUsed: null }),
+      planAsync: async (projectId, text) => {
+        planCalls += 1
+        if (planCalls === 1) throw new Error('首次规划失败')
+        return previewPlan(store, [], projectId, text)
+      }
+    })
+
+    await routeTeamSend(store, bot, {
+      projectId: pid,
+      clientRequestId: 'fix7b-goal',
+      operationKind: 'message',
+      text: '制定增长计划'
+    })
+    await vi.waitFor(() => {
+      expect(store.listBotMessages(pid).some((m) => m.actions.some((a) => a.type === 'regenerate_plan'))).toBe(true)
+    })
+    const failed = store.listBotMessages(pid).find((m) => m.actions.some((a) => a.type === 'regenerate_plan'))!
+    expect(listProjectMessages(store, pid).items.some((m) => m.sourceId === failed.id)).toBe(true)
+
+    const retried = await bot.act(pid, failed.id, failed.actions.find((a) => a.type === 'regenerate_plan')!.id)
+    expect(listProjectMessages(store, pid).items.some((m) => m.sourceId === retried[0]!.id)).toBe(true)
+    await vi.waitFor(() => {
+      expect(listProjectMessages(store, pid).items.some((m) => m.botKind === 'plan')).toBe(true)
+    })
+    expect(store.getBotMessage(failed.id)?.actedAt).toBeTruthy()
+    await expect(bot.act(pid, failed.id, 'retry-plan')).rejects.toThrow(/已执行过/)
+  })
+
   it('#8 群列表 latest/beforeSeq 倒序分页与 TEAM_INCREMENTAL IPC 增量同步', async () => {
     const dir = makeTempDir('fix-8-')
     const util = createUtilityRuntime({ dbPath: join(dir, 's.sqlite'), dataDir: dir, skillsDir: join(process.cwd(), 'skills') })

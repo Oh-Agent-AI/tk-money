@@ -19,6 +19,8 @@ import {
 } from '../db/team-collaboration'
 import { setAgentSessionMemberBinding } from '../db/team-contexts'
 import { recordTaskHandoff } from '../db/task-handoffs'
+import { getTaskTimeline } from '../db/task-timeline'
+import { taskAuditKind } from '../task-audit-kind'
 import {
   createWorkerScope,
   revokeWorkerArtifactShare
@@ -1022,5 +1024,70 @@ describe('ConversationMessageReader · 真实 SQLite 投影', () => {
     const memberView = reader.read(taskRef(projectId, task.id), { viewer: { memberId: outsider }, taskFilter: 'handoff' })
     expect(Object.keys(memberView.linkedHandoffs)).toHaveLength(0)
     expect(memberView.items.flatMap((i) => i.blocks).some((b) => b.kind === 'handoff')).toBe(false)
+  })
+
+  it('BUG-02：task.transition 在两条读取路径均归 change，changes 返回而 discuss/quality 不返回', () => {
+    const { store, projectId, userId, reader } = setup()
+    const task = store.createTask({ projectId, title: '审计分类核对任务', agentRole: 'creative' })
+    sendTeamMessage(store, {
+      send: teamSend(projectId, '人工讨论评论', { taskId: task.id }),
+      authorMemberId: userId
+    })
+
+    const writeAudit = (action: string, reason: string) =>
+      recordAudit(store, { projectId, taskId: task.id, actor: 'manager', action, decision: 'allowed', reason })
+
+    const transitionAudit = writeAudit('task.transition', '状态流转：running -> review')
+    const updatedAudit = writeAudit('task.updated', '修改任务优先级')
+    writeAudit('task.plan_patch', '调整计划')
+    writeAudit('task.quality_review', '质检通过')
+    const reviewBlocked = writeAudit('task.review_blocked', '缺少候选产物，验收被拦截')
+    const reviewReopened = writeAudit('task.quality_review_reopened', '新候选产生，质检任务重开')
+    const reviewRework = writeAudit('task.review_rework_started', '返工任务已启动')
+    const reviewDelivery = writeAudit('manager.action.review_delivery', 'Manager 验收交付动作')
+
+    expect(taskAuditKind('task.transition')).toBe('change')
+    expect(taskAuditKind('task.updated')).toBe('change')
+    expect(taskAuditKind('manager.plan_patch_applied')).toBe('change')
+    expect(taskAuditKind('task.dependencies_updated')).toBe('change')
+    expect(taskAuditKind('task.handoff_recorded')).toBe('handoff')
+    expect(taskAuditKind('task.quality_review')).toBe('quality')
+    expect(taskAuditKind('task.review_approved')).toBe('quality')
+    expect(taskAuditKind('task.review_rejected')).toBe('quality')
+    expect(taskAuditKind('coordinator.plan')).toBe('system')
+    expect(taskAuditKind('plan.proposal_rejected')).toBe('system')
+    expect(taskAuditKind(reviewBlocked.action)).toBe('system')
+    expect(taskAuditKind(reviewReopened.action)).toBe('system')
+    expect(taskAuditKind(reviewRework.action)).toBe('system')
+    expect(taskAuditKind(reviewDelivery.action)).toBe('system')
+
+    const ref = taskRef(projectId, task.id)
+    const changesViaTimeline = getTaskTimeline(store, projectId, task.id, { filter: 'changes', limit: 50 }).items
+    const changesViaReader = reader.read(ref, { taskFilter: 'changes', limit: 50 })
+      .items.filter((item) => item.source.kind === 'task_event')
+    expect(changesViaTimeline.some((item) => item.sourceKey === `audit:${transitionAudit.id}`)).toBe(true)
+    expect(changesViaTimeline.some((item) => item.sourceKey === `audit:${updatedAudit.id}`)).toBe(true)
+    expect(changesViaReader.some((item) => item.id === `audit:${transitionAudit.id}`)).toBe(true)
+    expect(changesViaReader.some((item) => item.id === `audit:${updatedAudit.id}`)).toBe(true)
+
+    for (const filter of ['discuss', 'quality'] as const) {
+      const timelineItems = getTaskTimeline(store, projectId, task.id, { filter, limit: 50 }).items
+      const readerItems = reader.read(ref, { taskFilter: filter, limit: 50 }).items
+      expect(timelineItems.some((item) => item.sourceKey === `audit:${transitionAudit.id}`)).toBe(false)
+      expect(readerItems.some((item) => item.id === `audit:${transitionAudit.id}`)).toBe(false)
+      expect(readerItems.every((item) => filter === 'discuss' ? item.source.kind === 'team_message' : true)).toBe(true)
+    }
+
+    const qualityViaTimeline = getTaskTimeline(store, projectId, task.id, { filter: 'quality', limit: 50 }).items
+    const qualityViaReader = reader.read(ref, { taskFilter: 'quality', limit: 50 }).items
+    expect(qualityViaTimeline.length).toBeGreaterThan(0)
+    expect(qualityViaTimeline.every((item) => item.kind === 'quality')).toBe(true)
+    for (const excluded of [reviewBlocked, reviewReopened, reviewRework, reviewDelivery]) {
+      expect(qualityViaTimeline.some((item) => item.sourceId === excluded.id)).toBe(false)
+      expect(qualityViaReader.some((item) => item.id === `audit:${excluded.id}`)).toBe(false)
+    }
+
+    const discussViaTimeline = getTaskTimeline(store, projectId, task.id, { filter: 'discuss', limit: 50 }).items
+    expect(discussViaTimeline.some((item) => item.body === '人工讨论评论')).toBe(true)
   })
 })

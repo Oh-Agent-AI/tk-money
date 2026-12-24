@@ -89,7 +89,7 @@ describe('数据库迁移 v30：宿主 Runtime 适配器观测指纹表', () => 
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
       expect(rows.find((row) => row.version === 30)).toEqual({ version: 30, name: 'runtime_adapter_observations_v30' })
-      expect(rows.at(-1)).toEqual({ version: 54, name: 'project_chat_audience_v54' })
+      expect(rows.at(-1)).toEqual({ version: 55, name: 'session_ownership_and_associations_v55' })
       expect(tableColumns(upgraded, 'runtime_adapter_observations')).toEqual(OBSERVATION_COLUMNS)
       expect(indexNames(upgraded, 'runtime_adapter_observations')).toEqual([
         'idx_runtime_adapter_observations_runtime'

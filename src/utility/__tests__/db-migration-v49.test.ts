@@ -54,6 +54,12 @@ function makeV48Database() {
   const raw = new DatabaseSync(dbPath)
   raw.exec('PRAGMA foreign_keys = OFF;')
   raw.exec(`
+    DROP INDEX IF EXISTS ux_agent_sessions_active_owner;
+    DROP INDEX IF EXISTS idx_agent_sessions_owner;
+    DROP TABLE IF EXISTS session_associations;
+    DROP TABLE IF EXISTS agent_session_lineage;
+    ALTER TABLE agent_sessions DROP COLUMN owner_kind;
+    ALTER TABLE agent_sessions DROP COLUMN owner_ref;
     DROP TABLE IF EXISTS team_context_consumptions;
     DROP TABLE IF EXISTS team_continuity_records;
     DROP TABLE IF EXISTS team_contexts;
@@ -80,7 +86,7 @@ function makeV48Database() {
 
 describe('数据库迁移 v49 team_contexts_v49（E2 工作上下文）', () => {
   it('v48 旧库升级两次保留消息/摘要/旧会话，备份停在 v48，team_contexts 唯一与约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(54)
+    expect(SCHEMA_VERSION).toBe(55)
     const ctx = makeV48Database()
     expect(existsSync(ctx.backupPath)).toBe(false)
 

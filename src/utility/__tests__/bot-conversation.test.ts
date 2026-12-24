@@ -1139,11 +1139,11 @@ describe('working style enters the CLI planner prompt after the hard constraints
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex' })
       await expect(plan()).rejects.toThrow('exited with code 1')
       expect(buildPlanFailureMessage(new Error('CLI runtime "cli_codex" exited with code 1: login required'))).toBe(
-        '计划制定失败：出错：login required。可以再发一次目标，或在上方换一个 Agent。'
+        '计划制定失败：出错：login required。可以点击「重试规划」，或在聊天右上角「配置」中切换管家引擎。'
       )
       expect(
         buildPlanFailureMessage(new Error('CLI runtime "cli_codex" timed out after 180000ms'))
-      ).toBe('计划制定失败：超时 180 秒。可以再发一次目标，或在上方换一个 Agent。')
+      ).toBe('计划制定失败：超时 180 秒。可以点击「重试规划」，或在聊天右上角「配置」中切换管家引擎。')
 
       // Agent 返回的计划不合法：给 CEO 看一句人话，而不是 zod 的报错
       const malformed: typeof runStructuredCli = async (req) => {

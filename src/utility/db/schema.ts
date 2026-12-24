@@ -10,7 +10,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 54
+export const SCHEMA_VERSION = 55
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3116,8 +3116,91 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateProjectChatAudienceV54(db)
     }
+  },
+  {
+    version: 55,
+    name: 'session_ownership_and_associations_v55',
+    up: (db) => {
+      migrateSessionOwnershipV55(db)
+    }
   }
 ]
+
+function migrateSessionOwnershipV55(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'agent_sessions', 'owner_kind', "TEXT NOT NULL DEFAULT 'legacy'")
+  addColumnIfMissing(db, 'agent_sessions', 'owner_ref', "TEXT NOT NULL DEFAULT ''")
+  db.exec(`
+    UPDATE agent_sessions
+       SET owner_kind = 'member', owner_ref = member_id
+     WHERE member_id IS NOT NULL
+       AND owner_kind = 'legacy';
+    UPDATE agent_sessions
+       SET owner_kind = 'manager', owner_ref = project_id
+     WHERE member_id IS NULL
+       AND surface = 'bot'
+       AND context_key LIKE 'orchestrator:%'
+       AND owner_kind = 'legacy';
+    UPDATE agent_sessions
+       SET owner_kind = 'run', owner_ref = (
+         SELECT l.run_id FROM agent_session_run_links l WHERE l.session_id = agent_sessions.id
+       )
+     WHERE purpose = 'task_run'
+       AND EXISTS (SELECT 1 FROM agent_session_run_links l WHERE l.session_id = agent_sessions.id);
+    UPDATE agent_sessions
+       SET owner_ref = id
+     WHERE owner_ref = '';
+    -- schema 54 允许同一归属留下多条 active 交互会话。建唯一索引前关掉较旧的重复行，保留最近活跃的一条。
+    UPDATE agent_sessions
+       SET status = 'closed',
+           updated_at = COALESCE(updated_at, last_active_at, created_at)
+     WHERE id IN (
+       SELECT id FROM (
+         SELECT id,
+                ROW_NUMBER() OVER (
+                  PARTITION BY project_id, owner_kind, owner_ref, agent_role, surface, purpose,
+                               IFNULL(context_key, ''), runtime_id, IFNULL(model_override, ''),
+                               IFNULL(effort, ''), IFNULL(endpoint_id, '')
+                  ORDER BY last_active_at DESC, updated_at DESC, created_at DESC, id DESC
+                ) AS rn
+           FROM agent_sessions
+          WHERE status = 'active' AND purpose = 'interactive'
+       ) ranked
+       WHERE rn > 1
+     );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_sessions_active_owner
+      ON agent_sessions(
+        project_id, owner_kind, owner_ref, agent_role, surface, purpose, IFNULL(context_key, ''),
+        runtime_id, IFNULL(model_override, ''), IFNULL(effort, ''), IFNULL(endpoint_id, '')
+      )
+      WHERE status = 'active' AND purpose = 'interactive';
+    CREATE INDEX IF NOT EXISTS idx_agent_sessions_owner
+      ON agent_sessions(project_id, owner_kind, owner_ref, surface);
+
+    CREATE TABLE IF NOT EXISTS session_associations (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL CHECK (mode IN ('summary', 'read_only')),
+      created_at TEXT NOT NULL,
+      revoked_at TEXT,
+      source_message_refs_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_session_associations_active
+      ON session_associations(project_id, session_id)
+      WHERE revoked_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS agent_session_lineage (
+      child_session_id TEXT PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      parent_kind TEXT NOT NULL CHECK (parent_kind IN ('session', 'turn')),
+      parent_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_session_lineage_parent
+      ON agent_session_lineage(project_id, parent_kind, parent_ref);
+  `)
+  addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
+}
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
   addColumnIfMissing(
@@ -3473,6 +3556,10 @@ export function applyMigrations(db: DatabaseSync): void {
       }
     }
   }
+
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_associations'").get()) {
+    addColumnIfMissing(db, 'session_associations', 'source_message_refs_json', "TEXT NOT NULL DEFAULT '[]'")
+  }
 }
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -3542,7 +3629,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 51, suffix: 'chat-send-requests-v51' },
       { exists: hasSchema, version: 52, suffix: 'team-member-authority-v52' },
       { exists: hasSchema, version: 53, suffix: 'bot-message-quotes-v53' },
-      { exists: hasSchema, version: 54, suffix: 'project-chat-audience-v54' }
+      { exists: hasSchema, version: 54, suffix: 'project-chat-audience-v54' },
+      { exists: hasSchema, version: 55, suffix: 'session-ownership-associations-v55' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

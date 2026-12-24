@@ -6,7 +6,7 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
-import { DEFAULT_BOT_NAME } from '@shared/bot-profile'
+import { DEFAULT_BOT_NAME, displayManagerName } from '@shared/bot-profile'
 import { deriveManagerMode } from '@renderer/lib/manager-settings-helpers'
 import { buildExamplePrompts } from './chat-helpers'
 import { coordinatorHasAgent } from './agent-switcher-helpers'
@@ -102,7 +102,7 @@ export function ChatStream() {
   const emptyStateHasAgent = !selectedProjectId || hasAgent
   const directoryManagerName = directoryMembers.find((m) => m.kind === 'manager')?.displayName?.trim() || null
   const rawBotName = directoryManagerName || profile?.name?.trim() || DEFAULT_BOT_NAME
-  const botName = rawBotName === '项目 Bot' ? '项目管家' : rawBotName
+  const botName = displayManagerName(rawBotName)
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
   const liveTurnSlot = liveTurn ? (

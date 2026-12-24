@@ -193,7 +193,7 @@ export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString()
+  return d.toLocaleString('zh-CN', { hour12: false })
 }
 
 export function formatDuration(startIso: string, endIso: string | null): string | null {
@@ -381,8 +381,10 @@ export function buildProgressLine(input: {
   }
 
   if (task.status === 'review') {
-    const version = currentArtifact ? ` v${currentArtifact.versionNo}` : ''
-    return { tone: 'waiting', text: `已产出${version}，等待人工验收` }
+    if (!currentArtifact) {
+      return { tone: 'waiting', text: '已移至待验收，尚未关联交付产物' }
+    }
+    return { tone: 'waiting', text: `已产出 v${currentArtifact.versionNo}，等待人工验收` }
   }
 
   if (hasPendingApproval) {

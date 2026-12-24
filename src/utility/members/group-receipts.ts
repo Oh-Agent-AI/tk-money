@@ -4,6 +4,7 @@ import type {
   ProjectMemberKind
 } from '../../shared/member-contracts'
 import type { TeamDeliveryState } from '../../shared/team-contracts'
+import { displayManagerName } from '../../shared/bot-profile'
 import type { AdeStore } from '../db/store'
 import type { SqlRow } from '../db/store-shared'
 
@@ -114,7 +115,7 @@ export function listMemberRouteReceipts(
     .prepare("SELECT id, display_name FROM team_members WHERE project_id = ? AND kind = 'manager' ORDER BY created_at ASC, rowid ASC LIMIT 1")
     .get(projectId) as { id?: string; display_name?: string } | undefined
   const managerId = managerRow?.id ? String(managerRow.id) : null
-  const managerDisplayName = managerRow?.display_name ? String(managerRow.display_name) : '管家'
+  const managerDisplayName = displayManagerName(managerRow?.display_name ? String(managerRow.display_name) : '管家')
 
   const items: MemberRouteReceipt[] = []
   if (managerId && message.client_request_id != null && String(message.client_request_id)) {
@@ -197,7 +198,7 @@ export function buildManagerRouteReceiptItem(
   return {
     memberId,
     kind: 'manager',
-    displayName: manager?.display_name ?? '管家',
+    displayName: displayManagerName(manager?.display_name ?? '管家'),
     route: 'manager_bot',
     status: input.status,
     deliveryId: null,

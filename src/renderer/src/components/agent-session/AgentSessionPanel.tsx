@@ -51,9 +51,12 @@ import {
   resolveDirectTarget,
   type DirectChatState
 } from './direct-binding'
+import { findCoordinatorBinding, managerEngineLabel as formatManagerEngineLabel } from '@renderer/components/chat/agent-switcher-helpers'
+import { displayManagerName } from '@shared/bot-profile'
 import {
   AGENT_SESSION_RUNTIME_OPTIONS,
-  resolveSessionModel
+  resolveSessionModel,
+  sessionRuntimeLabel
 } from './runtime-options'
 import {
   LIST_EXPANDED_MIN_WIDTH_PX,
@@ -64,6 +67,7 @@ import {
 
 export function AgentSessionPanel() {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
+  const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
   const memberChat = useUiShellStore((s) => s.memberChat)
   const direct = resolveDirectTarget(memberChat, selectedProjectId)
 
@@ -71,6 +75,10 @@ export function AgentSessionPanel() {
   const [panelSelectedId, setSelectedId] = useState<string | null>(null)
   const [panelSession, setSession] = useState<AgentSession | null>(null)
   const { members: directoryMembers } = useProjectMemberDirectory(selectedProjectId)
+  const directoryManagerName = directoryMembers.find((member) => member.kind === 'manager')?.displayName.trim()
+  const managerName = directoryManagerName ? displayManagerName(directoryManagerName) : undefined
+  const coordinatorBinding = findCoordinatorBinding(runtimeBindings)
+  const managerEngineLabel = formatManagerEngineLabel(coordinatorBinding?.runtimeId, sessionRuntimeLabel)
   const [draft, setDraft] = useState('')
   const [sendState, setSendState] = useState<SendState>('draft')
   const sendAttemptsRef = useRef(new ChatSendAttemptRegistry())
@@ -551,6 +559,16 @@ export function AgentSessionPanel() {
     }
     return out
   }, [directoryMembers])
+  const memberMetadataForList = useMemo(() => {
+    const out: Record<string, { displayName: string; detail?: string }> = {}
+    for (const m of directoryMembers) {
+      out[m.memberId] = {
+        displayName: m.displayName,
+        ...(m.role ? { detail: m.role } : {})
+      }
+    }
+    return out
+  }, [directoryMembers])
 
   if (!selectedProjectId) {
     return (
@@ -616,6 +634,9 @@ export function AgentSessionPanel() {
         onConfirmDeleteChange={setConfirmDeleteId}
         onDelete={(id) => void handleDelete(id)}
         onOpenLegacyArchive={() => setLegacyArchiveOpen(true)}
+        managerName={managerName}
+        managerEngineLabel={managerEngineLabel}
+        memberMetadata={memberMetadataForList}
       />
       {selectedProjectId && (
         <LegacyPrivateChatArchive
@@ -632,10 +653,14 @@ export function AgentSessionPanel() {
             state={directState}
             onNewSession={() => void directController.open(direct, { fresh: true })}
             onReconcile={() => void handleSend(true)}
+            onOpenMemberSession={(() => {
+              const conflict = sessions.find((item) => item.memberId === direct.memberId)
+              return conflict ? () => openSession(conflict) : undefined
+            })()}
           />
         )}
 
-        {session && (
+        {session && !direct && (
           <SessionDetailHeader
             session={session}
             summary={selected}

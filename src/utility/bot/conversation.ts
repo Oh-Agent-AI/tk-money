@@ -172,7 +172,7 @@ export function buildAgentFailureMessage(
 
 /** 制定计划失败：不降级成模板计划，如实说明原因 */
 export function buildPlanFailureMessage(err: unknown): string {
-  return `计划制定失败：${describeCliFailure(err, DEFAULT_TIMEOUT_MS)}。可以再发一次目标，或在上方换一个 Agent。`
+  return `计划制定失败：${describeCliFailure(err, DEFAULT_TIMEOUT_MS)}。可以点击「重试规划」，或在聊天右上角「配置」中切换管家引擎。`
 }
 
 /** 模型生成的回复长度上限（spec §6.5） */

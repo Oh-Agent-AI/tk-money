@@ -37,13 +37,17 @@ describe('Agent 会话列表 Manager 主会话锚点', () => {
         onSelect: () => undefined,
         onConfirmDeleteChange: () => undefined,
         onDelete: () => undefined,
-        onOpenLegacyArchive: () => undefined
+        onOpenLegacyArchive: () => undefined,
+        managerName: '项目主持',
+        managerEngineLabel: 'Codex'
       })
     )
-    const managerAt = html.indexOf(MANAGER_MAIN_SESSION_LABEL)
+    const managerAt = html.indexOf('项目主持')
     const sessionAt = html.indexOf('调研会话')
     expect(managerAt).toBeGreaterThan(-1)
     expect(sessionAt).toBeGreaterThan(managerAt)
+    expect(html).toContain('data-testid="manager-session-engine"')
+    expect(html).toContain('Codex')
     expect(html).toContain('data-testid="legacy-archive-open"')
     expect(html).not.toContain('聊天消息输入')
 
