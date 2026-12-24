@@ -162,7 +162,7 @@
 
 **现状**　`format` 字段已存在但未实现；`BotTextBody` 只解析粗体、行内代码、项目符号、表格。
 
-**选型（已定，2026-12-24）**　成熟库：`react-markdown@10` + `remark-gfm@4` + `remark-breaks@4`（软换行转 `<br>`，保持既有「每行一段」观感）。依赖已装入 devDependencies 并提交（`8292138`），尚未接线。
+**选型（2026-12-24 改定）**　与 ZCode 同款：`streamdown@2.8.4`（`streamdown/core` 入口）+ `@streamdown/cjk@1.0.8` + `remark-gfm@4` + `remark-breaks@4`（软换行转 `<br>`，保持既有「每行一段」观感）。`react-markdown` 不再直接引用（依赖已装入 devDependencies 并提交于 `8292138`，本次改选型后移除）。
 
 **本阶段范围（P1 第一项）**
 - 落库正文与实时正文共用同一渲染器，避免「生成时一个样、落库后另一个样」；`streaming` 只打标记，不改变任何渲染结果。
@@ -171,13 +171,25 @@
 - 历史文本兼容：复用 `chat-helpers` 的【管理动作回执】措辞改写；行首 `•` 转 `- `；无分隔行的旧管道表格补一行 GFM 分隔行（不改围栏代码块内部）。
 - 迁移：各调用点由 `BotTextBody` 换成 `ChatMarkdown`；`parseBotRichBlocks` / `parseBotText` / `parseInlineSegments` 保留，既有测试不改。
 
-**本阶段不做（留 P2，随传输侧合批一起做）**
-- 按顶层块切分与前缀复用（参考 T3 `splitMarkdownStreamBlocks`、Orca 块管线）。
-- 语法高亮与图表（终态才开）。
+**本阶段不做（留 P2）**
+- 传输侧按 Markdown 边界合批（Streamdown 只负责渲染端）。
+- 语法高亮与图表（终态才开；Streamdown 的 code/math/mermaid 插件本阶段不启用）。
+
+**说明**　按块切分与记忆化改由 Streamdown 内置承担（`parseMarkdownIntoBlocks` + `Block`），不再自行实现。
 
 **实测结论（2026-12-24，本机 vitest node 环境 + `renderToStaticMarkup`）**
-- `react-markdown` + `remark-gfm` + `remark-breaks` 可直接 SSR 渲染，原始 HTML 默认转义。
-- 默认行为会把 `javascript:` 链接渲染成 `<a href="">`，**必须自定义 `a` 组件**：协议不在白名单时降级为纯文本、不产出 `<a>`。
+- `streamdown/core` 可直接 SSR 渲染；该入口不注册 `rehype-raw`，原始 HTML 保持转义（`<script>` 不产出）。
+- **传 `remarkPlugins` 会替换默认插件**：必须显式传 `[remark-gfm, remark-breaks]`，否则表格与删除线失效。
+- **落库与实时必须用同一套 props**（`mode: 'streaming'` + `parseIncompleteMarkdown: true`）：实测 `mode: 'static'` 与 `mode: 'streaming'` 对同一文本的标记不一致（4750 vs 4743 字节）。
+- 默认组件必须覆盖，否则不符合本仓口径：
+  - `a` 默认渲染成 `<button data-href>`，不是真实链接；
+  - `img` 默认自动加载远程图并注入 `<link rel="preload" as="image">`；
+  - `strong` 默认渲染成 `<span class="font-semibold">`；
+  - 围栏代码块默认带复制/下载按钮、行号与 `content-visibility`；
+  - `thead`/`tbody`/`tr` 默认带 `bg-muted/80`、`divide-border` 等非本仓令牌；`h1`–`h6` 默认页面级字号。
+- 传 `rehypePlugins: []` 可去掉默认的 sanitize/harden，协议白名单改由我们自己的 `a`/`img` 覆盖实现（保留 harden 时非法链接会被渲染成英文 `[blocked]`）。Markdown 只能产出 `a`/`img` 两类带 URL 的元素，两者都被覆盖。
+- CJK 插件可用：`plugins: { cjk }`（`import { cjk } from '@streamdown/cjk'`）。
+- **未验证**：打包体积增量；Streamdown 自带 Tailwind 类在本应用是否需要 `@source` 声明、以及其 shadcn 变量依赖的实际影响。
 
 **风险**　新增依赖与包体积；与现有 `chat-components.test.ts` 的静态渲染断言需要复核。
 
