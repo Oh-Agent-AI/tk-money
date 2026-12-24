@@ -45,6 +45,8 @@ import {
 import { readContentPackage } from './acceptance/content-package'
 import { deliveryRejectionReason } from './acceptance/content-acceptance'
 import { assembleContentPackage } from './acceptance/assemble-content-package'
+import { ScopeInputQueue } from './chat/input-queue'
+import { listRuntimeModels } from './runtime/model-list'
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
@@ -571,6 +573,61 @@ export function createUtilityRuntime(options?: {
       })
   })
 
+  type QueuedSendPayload = {
+    scopeId: string
+    method: string
+    params: unknown
+    clientRequestId: string
+    text: string
+    quotedMessageRef: import('../shared/chat/contracts').QuotedMessageRef | null
+  }
+
+  // 用户输入队列（宿主权威，不持久化）：群聊按 bot:<projectId>、项目群按 team:<projectId> 各自串行，
+  // 两个面互不阻塞。排队项在真正派发前不落库、不归属到任何回合。
+  const userInputQueue = new ScopeInputQueue<QueuedSendPayload>({
+    scopeOf: (payload) => payload.scopeId,
+    dispatch: (payload) => dispatchNow(payload.method, payload.params)
+  })
+
+  /**
+   * 用户输入的入队判定：只有群聊（bot.send）与项目群普通发言（team.send）走输入队列。
+   * 空闲时照常立即派发（调用方照样等结果、拿错误）；有在途回合时只入队并立即返回回执。
+   */
+  async function submitQueuedInput(
+    method: string,
+    params: unknown
+  ): Promise<{ handled: true; result: unknown } | { handled: false }> {
+    if (method !== IPC_CHANNELS.BOT_SEND && method !== IPC_CHANNELS.TEAM_SEND) return { handled: false }
+    const rec = asRecord(params)
+    const projectId = String(rec.projectId ?? '').trim()
+    const clientRequestId = String(rec.clientRequestId ?? '').trim()
+    const text = String(rec.text ?? '')
+    if (!projectId || !clientRequestId || !text.trim()) return { handled: false }
+    if (method === IPC_CHANNELS.TEAM_SEND && (rec.operationKind !== 'message' || rec.taskId)) {
+      // 任务评论有自己的会话与回执，不进项目群输入队列
+      return { handled: false }
+    }
+    let quotedMessageRef: import('../shared/chat/contracts').QuotedMessageRef | null = null
+    if (rec.quotedMessageRef != null) {
+      const ref = parseQuotedMessageRef(rec.quotedMessageRef)
+      if (!ref || ref.projectId !== projectId) {
+        throw new Error('QUOTED_MESSAGE_REF_INVALID: 引用消息指针格式无效或不属于当前项目')
+      }
+      quotedMessageRef = ref
+    }
+    const surface = method === IPC_CHANNELS.BOT_SEND ? 'bot' : 'team'
+    const submitted = userInputQueue.submit(
+      { scopeId: `${surface}:${projectId}`, method, params, clientRequestId, text, quotedMessageRef },
+      { text, clientRequestId, quotedMessageRef }
+    )
+    if (submitted.queued) {
+      return {
+        handled: true,
+        result: { sendState: 'queued', clientRequestId, queued: submitted.receipt }
+      }
+    }
+    return { handled: true, result: await submitted.promise }
+  }
   async function handleRequest(req: UtilityRpcRequest): Promise<UtilityRpcResponse> {
     try {
       const result = await dispatch(req.method, req.params)
@@ -582,6 +639,12 @@ export function createUtilityRuntime(options?: {
   }
 
   async function dispatch(method: string, params: unknown): Promise<unknown> {
+    const queuedInput = await submitQueuedInput(method, params)
+    if (queuedInput.handled) return queuedInput.result
+    return dispatchNow(method, params)
+  }
+
+  async function dispatchNow(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case IPC_CHANNELS.PROJECTS_LIST:
         return store.listProjects().map((project) => ({
@@ -2045,6 +2108,54 @@ export function createUtilityRuntime(options?: {
         )
       }
 
+      case IPC_CHANNELS.BOT_QUEUE_LIST:
+        return userInputQueue.list(`bot:${String(asRecord(params).projectId ?? '')}`)
+
+      case IPC_CHANNELS.BOT_QUEUE_CANCEL: {
+        const rec = asRecord(params)
+        return userInputQueue.cancel(
+          `bot:${String(rec.projectId ?? '')}`,
+          String(rec.queueItemId ?? '')
+        )
+      }
+
+      case IPC_CHANNELS.TEAM_QUEUE_LIST:
+        return userInputQueue.list(`team:${String(asRecord(params).projectId ?? '')}`)
+
+      case IPC_CHANNELS.TEAM_QUEUE_CANCEL: {
+        const rec = asRecord(params)
+        return userInputQueue.cancel(
+          `team:${String(rec.projectId ?? '')}`,
+          String(rec.queueItemId ?? '')
+        )
+      }
+
+      case IPC_CHANNELS.AGENT_SESSION_QUEUE_LIST:
+        return agentSessions.listQueuedInputs(String(asRecord(params).sessionId ?? ''))
+
+      case IPC_CHANNELS.AGENT_SESSION_QUEUE_CANCEL: {
+        const rec = asRecord(params)
+        return agentSessions.cancelQueuedInput(
+          String(rec.sessionId ?? ''),
+          String(rec.queueItemId ?? '')
+        )
+      }
+
+      case IPC_CHANNELS.AGENT_SESSION_ENQUEUE_INPUT: {
+        const rec = asRecord(params)
+        const clientRequestId = String(rec.clientRequestId ?? '').trim()
+        if (!clientRequestId) throw new Error('CHAT_SEND_REQUEST_ID_REQUIRED: clientRequestId 不能为空')
+        return agentSessions.enqueueInput(String(rec.sessionId ?? ''), String(rec.text ?? ''), {
+          clientRequestId,
+          ...(rec.quotedMessageRef != null ? { quotedMessageRef: parseQuotedMessageRef(rec.quotedMessageRef) } : {}),
+          ...(typeof rec.replyToId === 'string' && rec.replyToId.trim() ? { replyToId: rec.replyToId.trim() } : {})
+        })
+      }
+
+      case IPC_CHANNELS.AGENT_SESSION_RUNTIME_MODELS:
+        return listRuntimeModels(
+          String(asRecord(params).runtimeId ?? '') as import('../shared/contracts').RuntimeProviderId
+        )
       case IPC_CHANNELS.BOT_SEND: {
         const rec = asRecord(params)
         if (rec.quotedMessageRef != null) {

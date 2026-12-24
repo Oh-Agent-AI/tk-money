@@ -4,6 +4,7 @@ import {
   assertNever,
   type ChatBlock,
   type ChatMessage,
+  type ChatTurnAnchor,
   type MessageAuthor,
   type QuotedMessageRef,
   type QuotedMessageRefView
@@ -129,6 +130,28 @@ export function sanitizePublicLabel(value: unknown, fallback: string, maxChars =
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null
+}
+
+function authorMemberIdOf(message: ChatMessage): string | null {
+  return 'memberId' in message.author ? message.author.memberId : null
+}
+
+/**
+ * 从事件 payload 读取回合归属锚点。真实落库在无回合上下文时不写任何锚点字段，
+ * 因此这里必须容忍完全缺失（返回 null），不能假定额外字段一定存在。
+ */
+function payloadTurnAnchor(payload: Record<string, unknown>): ChatTurnAnchor | null {
+  const turnId = nonEmptyString(payload.turnId)
+  const attemptId = nonEmptyString(payload.attemptId)
+  const rawAttribution = payload.attribution
+  const attribution: 'known' | 'unknown' | null =
+    rawAttribution === 'known' || rawAttribution === 'unknown' ? rawAttribution : null
+  if (!turnId && !attemptId && attribution === null) return null
+  return {
+    turnId,
+    attemptId,
+    attribution: attribution === 'known' ? 'known' : 'unknown'
+  }
 }
 
 function snapshotKind(value: unknown): 'user' | 'manager' | 'agent' | null {
@@ -263,6 +286,7 @@ export class ChatMessageProjector {
     if (!Number.isInteger(event.seq) || event.seq < 1) return null
 
     const payload = isRecord(event.payload) ? event.payload : {}
+    const turnAnchor = payloadTurnAnchor(payload)
     const sessionMember = context.session?.memberId
       ? context.members?.[context.session.memberId]
       : undefined
@@ -393,6 +417,7 @@ export class ChatMessageProjector {
       mentionIds: [],
       taskId: context.session?.taskId ?? (typeof payload.taskId === 'string' ? payload.taskId : null),
       runId: context.session?.runId ?? (typeof payload.runId === 'string' ? payload.runId : null),
+      turnAnchor,
       blocks,
       source: { kind: 'agent_session', id: event.id }
     }
@@ -412,8 +437,17 @@ export class ChatMessageProjector {
       if (!permissionSeqByRequestId.has(key)) permissionSeqByRequestId.set(key, event.seq)
     }
 
+    // 被任何事件当作回复目标引用的 event.id：这类碎片不能被吸收掉，否则引用预览会找不到父消息。
+    const replyTargetIds = new Set<string>()
+    for (const event of events) {
+      if (!isRecord(event.payload)) continue
+      const target = event.payload.replyToId
+      if (typeof target === 'string' && target.trim()) replyTargetIds.add(target.trim())
+    }
+
     const projected: ChatMessage[] = []
-    let previousThought: { event: AgentSessionEvent; message: ChatMessage } | null = null
+    // 当前仍可继续追加的开消息：同回合、同作者、可见内容未被打断时，正文碎片与思考块都并入它。
+    let base: { event: AgentSessionEvent; message: ChatMessage } | null = null
     const turnKeyOf = (event: AgentSessionEvent): string | null => {
       if (!isRecord(event.payload)) return null
       if (typeof event.payload.attemptId === 'string' && event.payload.attemptId) {
@@ -426,10 +460,28 @@ export class ChatMessageProjector {
     }
     const explicitUnknown = (event: AgentSessionEvent): boolean =>
       isRecord(event.payload) && event.payload.attribution === 'unknown'
+    // 一条回答 = 一条消息：同一回合内的正文碎片与夹在中间的思考并入同一条消息。
+    // 判据只认身份与边界，不认正文文本；相邻正文逐字拼接，不加分隔符、不 trim。
+    const canAbsorb = (
+      current: { event: AgentSessionEvent; message: ChatMessage },
+      event: AgentSessionEvent,
+      item: ChatMessage
+    ): boolean => {
+      if (explicitUnknown(current.event) || explicitUnknown(event)) return false
+      if (turnKeyOf(current.event) !== turnKeyOf(event)) return false
+      if (authorMemberIdOf(current.message) !== authorMemberIdOf(item)) return false
+      return true
+    }
+    // 锚点补全：基线锚点缺失或 unknown、而并入的碎片已知时，采纳已知锚点。
+    const adoptAnchor = (message: ChatMessage, item: ChatMessage): void => {
+      const next = item.turnAnchor
+      if (next?.attribution === 'known' && message.turnAnchor?.attribution !== 'known') {
+        message.turnAnchor = next
+      }
+    }
     for (const event of events) {
       if (event.type === 'thought' && explicitUnknown(event)) {
-        // 显式 unknown 的迟到思考只留库诊断，不挤进当前回合正文。
-        previousThought = null
+        // 显式 unknown 的迟到思考只留库诊断，不挤进当前回合正文，也不打断正文段。
         continue
       }
       if (event.type === 'permission-answer') {
@@ -443,37 +495,60 @@ export class ChatMessageProjector {
         }
       }
       const item = this.projectAgentSessionEvent(event, context)
+      // 不产生可见条目的事件（usage / 非取消 turn-end / 空正文 / 流式 seq<0）不打断正文段。
       if (!item) continue
-      const isThought = event.type === 'thought' && item.blocks.length === 1 && item.blocks[0]?.kind === 'thought'
-      if (!isThought) {
-        previousThought = null
+      const block = item.blocks.length === 1 ? item.blocks[0] : undefined
+      const isThoughtEvent = event.type === 'thought' && block?.kind === 'thought'
+      const isTextEvent = event.type === 'text' && block?.kind === 'text'
+      if (!isThoughtEvent && !isTextEvent) {
+        // 任何其它可见条目（用户 / 工具 / 权限 / 计划 / 通知 / 错误 / 取消）都会打断正文段。
+        base = null
         projected.push(item)
         continue
       }
-      const previousKey = previousThought ? turnKeyOf(previousThought.event) : null
-      const currentKey = turnKeyOf(event)
-      const sameTurn =
-        previousKey === null || currentKey === null ? previousKey === currentKey : previousKey === currentKey
-      const previousBlock = previousThought?.message.blocks[0]
-      const currentBlock = item.blocks[0]
-      if (
-        previousThought &&
-        previousBlock?.kind === 'thought' &&
-        currentBlock?.kind === 'thought' &&
-        sameTurn &&
-        ('memberId' in previousThought.message.author ? previousThought.message.author.memberId : null) ===
-          ('memberId' in item.author ? item.author.memberId : null)
-      ) {
-        previousThought.message.blocks = [{
-          kind: 'thought',
-          text: `${previousBlock.text}\n${currentBlock.text}`.trim(),
-          collapsedByDefault: true
-        }]
-        previousThought.event = event
+      const current = base
+      const absorbable =
+        current !== null &&
+        !replyTargetIds.has(event.id) &&
+        canAbsorb(current, event, item) &&
+        // 引用条只保留在合并后的那一条上：两侧都有引用且指向不同父消息时不合并；
+        // 一侧缺失（思考不带引用）时允许合并，由合并后的那一条保留或采纳非空引用。
+        (isThoughtEvent ||
+          current.message.replyToId === null ||
+          item.replyToId === null ||
+          current.message.replyToId === item.replyToId)
+      if (current && absorbable && block?.kind === 'thought') {
+        const blocks = current.message.blocks
+        const last = blocks[blocks.length - 1]
+        // 相邻思考仍合并为一个折叠块；夹在正文中间的思考保留在同一条消息里。
+        current.message.blocks = last?.kind === 'thought'
+          ? [
+              ...blocks.slice(0, -1),
+              { kind: 'thought', text: `${last.text}\n${block.text}`.trim(), collapsedByDefault: true }
+            ]
+          : [...blocks, block]
+        adoptAnchor(current.message, item)
+        continue
+      }
+      if (current && absorbable && block?.kind === 'text') {
+        const blocks = current.message.blocks
+        const last = blocks[blocks.length - 1]
+        // 相邻正文逐字拼接：不加分隔符、不 trim；合并后保留首片的身份与 source。
+        current.message.blocks = last?.kind === 'text'
+          ? [
+              ...blocks.slice(0, -1),
+              { kind: 'text', text: last.text + block.text, format: last.format }
+            ]
+          : [...blocks, block]
+        if (!current.message.replyToId && item.replyToId) {
+          // 基线（如先行的思考）没有引用时，采纳正文碎片的引用，引用条仍只出现一次。
+          current.message.replyToId = item.replyToId
+        }
+        adoptAnchor(current.message, item)
         continue
       }
       projected.push(item)
-      previousThought = { event, message: item }
+      base = { event, message: item }
     }
     return projected
   }

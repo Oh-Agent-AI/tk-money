@@ -43,7 +43,11 @@ import {
 } from './team-deliveries'
 import { getWorkerArtifactShare, getWorkerScope, listWorkerArtifactShares, listWorkerScopes } from './worker-collaboration'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
-import { isUncertainSendReceipt, type BotSendResponse } from '../../shared/chat/send-contract'
+import {
+  isQueuedSendReceipt,
+  isUncertainSendReceipt,
+  type BotSendResponse
+} from '../../shared/chat/send-contract'
 import {
   completeChatSendRequest,
   failChatSendRequestBeforeDispatch,
@@ -2131,7 +2135,11 @@ export async function routeTeamSend(
               audience: resolveSendAudience(store, send),
               clientRequestId: `team:${principalId}:${send.clientRequestId}`
             })
-            if (!isUncertainSendReceipt(replayed)) return linkAndCompleteBotResult(replayed.messages)
+            // 内部调用不经过输入队列（队列只包 IPC 派发层）；真收到排队回执就按回执未确认处理，
+            // 不写完成回执。
+            if (!isUncertainSendReceipt(replayed) && !isQueuedSendReceipt(replayed)) {
+              return linkAndCompleteBotResult(replayed.messages)
+            }
           } catch {
             // 外层已经越过派发边界；对账失败只保留 uncertain，不按 before-send 重试。
           }
@@ -2215,6 +2223,11 @@ export async function routeTeamSend(
           markChatSendRequestDispatched(store.db, currentLedger.id)
           markChatSendRequestUncertain(store.db, currentLedger.id, detail)
           return uncertainMixedReceipt(detail)
+        }
+        if (isQueuedSendReceipt(botResponse)) {
+          // 内部调用不经过输入队列（队列只包 IPC 派发层）：出现排队回执说明接线被改坏，
+          // 按派发前失败处理，不写完成回执。
+          return failBeforeBotDispatch(new Error('内部调用意外收到输入排队回执'))
         }
         return linkAndCompleteBotResult(botResponse.messages)
       }

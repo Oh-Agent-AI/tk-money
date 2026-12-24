@@ -7,7 +7,13 @@ import type {
   AgentSessionStatusRecord
 } from '@shared/contracts'
 import { REPAIRING_FORMAT_TEXT } from '@shared/bot-turn-copy'
-import { reduceLiveTurn, stageLabel, stageText, type LiveTurnState } from './live-turn'
+import {
+  liveTurnTextPreview,
+  reduceLiveTurn,
+  stageLabel,
+  stageText,
+  type LiveTurnState
+} from './live-turn'
 
 function statusRecord(overrides: Partial<AgentSessionStatusRecord> = {}): AgentSessionStatusRecord {
   return {
@@ -54,8 +60,13 @@ describe('reduceLiveTurn 新建回合', () => {
       startedAt: 5000,
       promptStartedAt: 5000,
       thought: '',
+      text: '',
       tools: [],
-      repair: false
+      repair: false,
+      streamKey: 'streaming:s1:5000',
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
     })
   })
 
@@ -66,6 +77,7 @@ describe('reduceLiveTurn 新建回合', () => {
     expect(next?.projectId).toBe('p9')
     expect(next?.startedAt).toBe(7000)
     expect(next?.thought).toBe('')
+    expect(next?.text).toBe('')
     expect(next?.tools).toEqual([])
     expect(next?.repair).toBe(false)
   })
@@ -95,8 +107,13 @@ describe('reduceLiveTurn 同会话新 prompt', () => {
       startedAt: 1000,
       promptStartedAt: 9000,
       thought: '',
+      text: '',
       tools: [],
-      repair: false
+      repair: false,
+      streamKey: 'streaming:s1:1000',
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
     })
   })
 
@@ -337,10 +354,160 @@ describe('reduceLiveTurn 面板记录忽略', () => {
     expect(reduceLiveTurn(state, record)).toBe(state)
   })
 
-  it('其他事件类型（text / usage / turn-end 等）不改状态', () => {
+  it('其他事件类型（plan / usage / turn-end 等）不改状态', () => {
     const state = startedTurn()
-    expect(reduceLiveTurn(state, eventRecord('text', { text: '正文' }))).toBe(state)
+    expect(reduceLiveTurn(state, eventRecord('plan', {}))).toBe(state)
     expect(reduceLiveTurn(state, eventRecord('turn-end', {}))).toBe(state)
     expect(reduceLiveTurn(state, eventRecord('usage', { totalTokens: 10 }))).toBe(state)
+  })
+})
+
+describe('reduceLiveTurn 回复文字', () => {
+  it('追加每个 text 增量片段', () => {
+    let state = reduceLiveTurn(startedTurn(), eventRecord('text', { text: '{"reply":"你' }))
+    state = reduceLiveTurn(state, eventRecord('text', { text: '好"}' }))
+    expect(state?.text).toBe('{"reply":"你好"}')
+  })
+
+  it('非字符串 payload 不改状态', () => {
+    const state = startedTurn()
+    expect(reduceLiveTurn(state, eventRecord('text', { text: 1 }))).toBe(state)
+  })
+
+  it('新 prompt 清空上一条 prompt 的回复文字', () => {
+    let state = reduceLiveTurn(startedTurn(), eventRecord('text', { text: '上一段' }))
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', at: 3000 })) as LiveTurnState
+    expect(state.text).toBe('')
+  })
+
+  it('超过 64KB 时保留开头', () => {
+    let state: LiveTurnState | null = startedTurn()
+    const chunk = (mark: string): string => mark.repeat(8 * 1024)
+    for (const mark of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) {
+      state = reduceLiveTurn(state, eventRecord('text', { text: chunk(mark) }))
+    }
+    expect(state?.text.length).toBe(64 * 1024)
+    expect(state?.text.startsWith(chunk('a'))).toBe(true)
+    expect(state?.text.includes(chunk('j'))).toBe(false)
+  })
+})
+
+describe('P1-2：实时回合的稳定身份与记录级锚点', () => {
+  it('稳定 streamKey 在同一回合内恒定，换会话才生成新 key', () => {
+    let state = startedTurn()
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    state = reduceLiveTurn(state, eventRecord('text', { text: '正文' })) as LiveTurnState
+    state = reduceLiveTurn(state, statusRecord({ stage: 'thinking', at: 1500 })) as LiveTurnState
+    state = reduceLiveTurn(state, statusRecord({ stage: 'writing', at: 1800 })) as LiveTurnState
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    // 同会话的新 prompt（submitted）沿用同一回合 key，内容照旧清空
+    state = reduceLiveTurn(state, statusRecord({ stage: 'submitted', at: 3000 })) as LiveTurnState
+    expect(state.streamKey).toBe('streaming:s1:1000')
+    expect(state.text).toBe('')
+
+    const nextSession = reduceLiveTurn(
+      state,
+      statusRecord({ sessionId: 's2', projectId: 'p2', at: 7000 })
+    )
+    expect(nextSession?.streamKey).toBe('streaming:s2:7000')
+  })
+
+  it('记录级锚点随 status / 事件记录写入，旧记录缺省时不覆盖已知锚点', () => {
+    const state = reduceLiveTurn(
+      null,
+      statusRecord({
+        at: 1000,
+        turnId: 'turn-1',
+        attemptId: 'attempt-1',
+        attribution: 'known'
+      })
+    )
+    expect(state).toMatchObject({
+      streamKey: 'streaming:s1:1000',
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known'
+    })
+
+    // 旧记录不带任何锚点字段：保留已知锚点
+    const legacy = reduceLiveTurn(state, eventRecord('text', { text: '旧记录正文' }))
+    expect(legacy).toMatchObject({
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known',
+      text: '旧记录正文'
+    })
+  })
+
+  it('锚点变化（unknown → known 或换锚点）只记录，不因此丢弃已累积正文与思考', () => {
+    let state = reduceLiveTurn(startedTurn(), eventRecord('text', { text: '前半段' }))
+    state = reduceLiveTurn(state, eventRecord('thought', { text: '思考A' }))
+    expect(state?.turnId).toBeNull()
+    expect(state?.attribution).toBe('unknown')
+
+    // 同一回合的 record 从 unknown 变为 known：只采纳锚点，不清空正文
+    state = reduceLiveTurn(
+      state,
+      eventRecord(
+        'text',
+        { text: '后半段' },
+        { turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' }
+      )
+    )
+    expect(state?.text).toBe('前半段后半段')
+    expect(state?.thought).toBe('思考A')
+    expect(state?.turnId).toBe('turn-1')
+    expect(state?.attemptId).toBe('attempt-1')
+    expect(state?.attribution).toBe('known')
+
+    // 锚点再次变化（含 thinking 阶段）：只更新记录，绝不丢正文
+    state = reduceLiveTurn(
+      state,
+      statusRecord({
+        phase: 'plan',
+        stage: 'thinking',
+        at: 2000,
+        turnId: 'turn-2',
+        attemptId: 'attempt-2',
+        attribution: 'known'
+      })
+    )
+    expect(state?.text).toBe('前半段后半段')
+    expect(state?.thought).toBe('思考A')
+    expect(state?.turnId).toBe('turn-2')
+    expect(state?.attemptId).toBe('attempt-2')
+    expect(state?.streamKey).toBe('streaming:s1:1000')
+  })
+})
+
+describe('liveTurnTextPreview', () => {
+  it('不是 JSON 的自然语言原样返回', () => {
+    expect(liveTurnTextPreview('正在整理这周的投放数据')).toBe('正在整理这周的投放数据')
+  })
+
+  it('JSON 还没写到 reply 的值时返回空串', () => {
+    expect(liveTurnTextPreview('')).toBe('')
+    expect(liveTurnTextPreview('{')).toBe('')
+    expect(liveTurnTextPreview('{"rep')).toBe('')
+    expect(liveTurnTextPreview('{"reply":')).toBe('')
+    expect(liveTurnTextPreview('{"reply":null}')).toBe('')
+  })
+
+  it('边生成边提取 reply 字符串，未闭合也能显示', () => {
+    expect(liveTurnTextPreview('{"reply":"收')).toBe('收')
+    expect(liveTurnTextPreview('{"reply":"收到，这就去查')).toBe('收到，这就去查')
+    expect(liveTurnTextPreview('{"reply":"收到","actions":[]}')).toBe('收到')
+  })
+
+  it('处理转义、换行与 unicode 转义；未完成的转义先跳过', () => {
+    expect(liveTurnTextPreview('{"reply":"第一行\\n第二')).toBe('第一行\n第二')
+    expect(liveTurnTextPreview('{"reply":"他说\\"好\\""}')).toBe('他说"好"')
+    expect(liveTurnTextPreview('{"reply":"\\u6536\\u5230"}')).toBe('收到')
+    expect(liveTurnTextPreview('{"reply":"\\u6536\\u52')).toBe('收')
+    expect(liveTurnTextPreview('{"reply":"结尾\\')).toBe('结尾')
+  })
+
+  it('问候语后的 JSON 也提取 reply，不显示 JSON 外壳', () => {
+    expect(liveTurnTextPreview('好的，{"reply":"这就处理"}')).toBe('这就处理')
   })
 })

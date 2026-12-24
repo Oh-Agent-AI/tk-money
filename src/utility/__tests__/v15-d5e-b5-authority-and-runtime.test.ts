@@ -35,6 +35,12 @@ import type { AgentSessionService as AgentSessionServiceType } from '../agent-se
 
 const dirs: string[] = []
 const services: Array<{ closeAll(): void | Promise<void> }> = []
+const stores: AdeStore[] = []
+
+function trackStore(store: AdeStore): AdeStore {
+  stores.push(store)
+  return store
+}
 
 afterEach(async () => {
   for (const service of services.splice(0).reverse()) {
@@ -44,13 +50,20 @@ afterEach(async () => {
       // ignore cleanup errors
     }
   }
+  for (const store of stores.splice(0)) {
+    try {
+      store.close()
+    } catch {
+      // already closed
+    }
+  }
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10 })
 })
 
 function makeTempStore(prefix: string) {
   const dir = mkdtempSync(join(tmpdir(), prefix))
   dirs.push(dir)
-  const store = new AdeStore(join(dir, 'store.sqlite'), join(dir, 'data'))
+  const store = trackStore(new AdeStore(join(dir, 'store.sqlite'), join(dir, 'data')))
   const project = store.createProject({ name: 'Batch5 项目', category: '玩具', projectDir: join(dir, 'proj') })
   const team = ensureDefaultTeam(store, project.id)
   initializeTeamProject(store, project.id)

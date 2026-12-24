@@ -3,6 +3,7 @@ import type { AgentSession, AgentSessionEvent } from '@shared/contracts'
 import type { OpenMemberContextSessionInput, TeamContinuityMode, TeamContinuityRecord } from '@shared/team-context-contracts'
 import type { MemberContextSessionView } from '@shared/chat/contracts'
 import type { AgentSessionSendResponse } from '@shared/chat/send-contract'
+import type { QueuedInputReceipt } from '@shared/chat/input-queue'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { groupMemberChatAction } from '../board/ProjectGroupInfo'
 import {
@@ -96,10 +97,12 @@ function makeHarness(
     openImpl?: (input: OpenMemberContextSessionInput) => Promise<MemberContextSessionView>
     eventsImpl?: (sessionId: string) => Promise<AgentSessionEvent[]>
     sendImpl?: (sessionId: string, text: string) => Promise<AgentSessionSendResponse>
+    enqueueImpl?: (sessionId: string, text: string) => Promise<QueuedInputReceipt>
   } = {}
 ) {
   const openCalls: OpenMemberContextSessionInput[] = []
   const sendCalls: Array<{ sessionId: string; text: string; context: DirectSendContext }> = []
+  const enqueueCalls: Array<{ sessionId: string; text: string; context: DirectSendContext }> = []
   const historyCalls: string[] = []
   let resetCount = 0
   const controller = new DirectChatSessionController({
@@ -114,6 +117,12 @@ function makeHarness(
         ? behavior.sendImpl(sessionId, text)
         : Promise.resolve({ sendState: 'completed', stopReason: 'end_turn', text: 'ok' })
     },
+    enqueue: (sessionId, text, context) => {
+      enqueueCalls.push({ sessionId, text, context })
+      return behavior.enqueueImpl
+        ? behavior.enqueueImpl(sessionId, text)
+        : Promise.resolve({ queueItemId: 'turn-q1', position: 1 })
+    },
     onHistory: (sessionId) => {
       historyCalls.push(sessionId)
     },
@@ -125,6 +134,7 @@ function makeHarness(
     controller,
     openCalls,
     sendCalls,
+    enqueueCalls,
     historyCalls,
     getResetCount: () => resetCount
   }
@@ -483,3 +493,83 @@ describe('StrictMode 重新挂载', () => {
     expect(h.controller.getState().session?.id).toBe('sess-m1')
   })
 })
+
+describe('direct 私聊在途入队', () => {
+  it('在途 send 未返回时 enqueueInput 非阻塞入队，保留原发送不死锁，拿到回执后清空草稿', async () => {
+    const first = deferred<AgentSessionSendResponse>()
+    const h = makeHarness({
+      sendImpl: () => first.promise,
+      enqueueImpl: async () => ({ queueItemId: 'turn-q1', position: 2 })
+    })
+    await h.controller.open(target('m1'))
+    h.controller.setDraft('第一条')
+    const sending = h.controller.send()
+    expect(h.controller.getState().sending).toBe(true)
+
+    h.controller.setDraft('第二条（排队）')
+    const result = await h.controller.enqueueInput()
+    expect(result).toEqual({ enqueued: true, receipt: { queueItemId: 'turn-q1', position: 2 } })
+    expect(h.enqueueCalls).toHaveLength(1)
+    expect(h.enqueueCalls[0]!.sessionId).toBe('sess-m1')
+    expect(h.enqueueCalls[0]!.text).toBe('第二条（排队）')
+    expect(h.enqueueCalls[0]!.context.clientRequestId).toMatch(/^agent-/)
+    expect(h.enqueueCalls[0]!.context).toMatchObject({ memberId: 'm1', sessionId: 'sess-m1' })
+    expect(h.sendCalls).toHaveLength(1)
+    expect(h.controller.getState().sending).toBe(true)
+    expect(h.controller.getState().draft).toBe('')
+
+    first.resolve({ sendState: 'completed', stopReason: 'end_turn', text: 'ok' })
+    await sending
+    expect(h.controller.getState().sending).toBe(false)
+    expect(h.controller.getState().draft).toBe('')
+  })
+
+  it('入队带引用与回复上下文；失败保留草稿并复用幂等键，成功后轮换幂等键', async () => {
+    let attempts = 0
+    const h = makeHarness({
+      enqueueImpl: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('宿主队列暂时不可用')
+        return { queueItemId: 'turn-q' + attempts, position: 1 }
+      }
+    })
+    await h.controller.open(target('m1'))
+    h.controller.setDraft('带引用的排队输入')
+    const quote = { messageId: 'msg-9', excerpt: '原消息摘要' } as never
+    const first = await h.controller.enqueueInput(quote, 'msg-9')
+    expect(first).toMatchObject({ enqueued: false, reason: 'failed', error: '宿主队列暂时不可用' })
+    expect(h.controller.getState().draft).toBe('带引用的排队输入')
+    expect(h.controller.getState().error).toBe('宿主队列暂时不可用')
+    expect(h.enqueueCalls[0]!.context.quotedMessageRef).toBe(quote)
+    expect(h.enqueueCalls[0]!.context.replyToId).toBe('msg-9')
+
+    const second = await h.controller.enqueueInput(quote, 'msg-9')
+    expect(second.enqueued).toBe(true)
+    expect(h.controller.getState().draft).toBe('')
+    expect(h.controller.getState().error).toBeNull()
+    expect(h.enqueueCalls[1]!.context.clientRequestId).toBe(h.enqueueCalls[0]!.context.clientRequestId)
+
+    h.controller.setDraft('新的输入')
+    await h.controller.enqueueInput()
+    expect(h.enqueueCalls[2]!.context.clientRequestId).not.toBe(h.enqueueCalls[0]!.context.clientRequestId)
+  })
+
+  it('会话未就绪 / 空草稿时不入队，也不误清草稿', async () => {
+    const h = makeHarness()
+    await h.controller.open(target('mA'))
+    expect(await h.controller.enqueueInput()).toEqual({ enqueued: false, reason: 'empty' })
+    expect(h.enqueueCalls).toHaveLength(0)
+
+    const blocked = deferred<MemberContextSessionView>()
+    const h2 = makeHarness({ openImpl: () => blocked.promise })
+    const opening = h2.controller.open(target('mA'))
+    expect(await h2.controller.enqueueInput()).toEqual({ enqueued: false, reason: 'not_ready' })
+    h2.controller.setDraft('打开期间仍保留在草稿')
+    blocked.resolve(viewFor({ projectId: 'p1', memberId: 'mA', contextKey: 'direct' }))
+    await opening
+    expect(h2.controller.getState().draft).toBe('打开期间仍保留在草稿')
+    h2.controller.dispose()
+    h.controller.dispose()
+  })
+})
+

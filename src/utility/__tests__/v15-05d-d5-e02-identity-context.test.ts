@@ -31,6 +31,12 @@ import { saveRunCheckpoint } from '../db/run-checkpoints'
 
 const tempDirs: string[] = []
 const openServices: AgentSessionService[] = []
+const openStores: AdeStore[] = []
+
+function trackStore(store: AdeStore): AdeStore {
+  openStores.push(store)
+  return store
+}
 
 afterEach(async () => {
   for (const service of openServices.splice(0)) {
@@ -38,6 +44,13 @@ afterEach(async () => {
       await service.closeAllAndWait(200)
     } catch {
       // 测试清理尽力关闭
+    }
+  }
+  for (const store of openStores.splice(0)) {
+    try {
+      store.close()
+    } catch {
+      // 已关闭的库忽略
     }
   }
   for (const dir of tempDirs.splice(0)) {
@@ -131,7 +144,7 @@ function makeFixture(): Fixture {
   const dataDir = join(dir, 'data')
   const projectDir = join(dir, 'project')
   mkdirSync(projectDir, { recursive: true })
-  const store = new AdeStore(dbPath)
+  const store = trackStore(new AdeStore(dbPath))
   const project = store.createProject({ name: 'E2 成员上下文项目', category: 'SaaS', projectDir })
   const team = ensureDefaultTeam(store, project.id)
   return {
@@ -734,7 +747,7 @@ describe('D5-E E2 身份会话与工作上下文', () => {
 
     // 关闭数据库模拟崩溃/重启（无额外回执写入），重开新连接
     f.store.close()
-    const reopened = new AdeStore(f.dbPath)
+    const reopened = trackStore(new AdeStore(f.dbPath))
     try {
       expect(getTeamContext(reopened, f.projectId, member.id, 'ctx-1')?.lastAppliedChangeSeq).toBe(1)
       expect(getTeamContext(reopened, f.projectId, member.id, 'ctx-2')?.lastAppliedChangeSeq).toBe(0)
@@ -834,7 +847,7 @@ describe('D5-E E2 身份会话与工作上下文', () => {
     // 强退：直接关闭 SQLite（不走 closeSession / 完成通知 / Run 状态更新），丢弃内存中的 service
     f.store.close()
 
-    const reopened = new AdeStore(f.dbPath)
+    const reopened = trackStore(new AdeStore(f.dbPath))
     try {
       // 重启服务：进程消失，会话记录被关为 closed，Run/Task 仍保持 running 不被误标完成
       const fleetAfter = createFleet()

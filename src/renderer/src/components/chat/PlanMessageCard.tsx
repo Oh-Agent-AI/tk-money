@@ -20,6 +20,7 @@ import { useBotStore } from '@renderer/store/useBotStore'
 import { formatUsd, metricScopeLabel, sortPreFlightIssues } from './chat-helpers'
 import { describePlanCard, formatPlanExpiry, type PlanCardStatus } from './plan-state'
 import { planMethodViewOf, type PlanMethodView } from './plan-method-view'
+import { ChatCardAccent } from './ChatMessageSurface'
 
 const BADGE_CLASS = {
   confirm: 'bg-warning-surface text-warning-fg border-warning-fg/35',
@@ -163,8 +164,9 @@ export function PlanMessageCard({
   return (
     <div
       id={`plan-card-${plan.previewToken}`}
-      className="w-full space-y-3 rounded-xl border border-chat-card-border bg-chat-card p-3.5"
+      className="relative w-full overflow-hidden space-y-3 rounded-xl border border-chat-card-border bg-chat-card py-3.5 pr-3.5 pl-4"
     >
+      <ChatCardAccent tone="info" />
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className="inline-flex items-center gap-1 rounded-md border border-info-fg/30 bg-info-surface px-1.5 py-0.5 text-[10px] font-semibold text-info-fg">
           <ClipboardList className="w-3 h-3" />

@@ -21,10 +21,10 @@ export function ConversationStatusStrip({
     <div
       role={warning ? 'status' : 'alert'}
       data-testid={testId}
-      className={`mx-auto flex w-full max-w-[var(--chat-content-max-width)] items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[length:var(--chat-text-caption)] ${
+      className={`mx-auto flex w-full max-w-[var(--chat-content-max-width)] items-start gap-2 rounded-lg border-l-2 px-2.5 py-1.5 text-[length:var(--chat-text-caption)] ${
         warning
-          ? 'border-warning-fg/30 bg-warning-surface text-warning-fg'
-          : 'border-danger-fg/30 bg-danger-surface text-danger-fg'
+          ? 'border-warning-fg bg-warning-surface text-warning-fg'
+          : 'border-danger-fg bg-danger-surface text-danger-fg'
       }`}
     >
       <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />

@@ -77,6 +77,12 @@ const DEFAULT_START_TIMEOUT_MS = 30_000
 const REMOTE_TURN_SETTLE_WAIT_MS = 10_000
 /** 显式关闭原生会话的等待上限 */
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
+/**
+ * start() 失败清理拍进程树快照的等待上限：POSIX 的 ps 很快（1s 足够）；Windows 的
+ * PowerShell + CIM 枚举冷启动实测 2.6~3.4s（见 run-controller 的超时说明），1s 会让
+ * 快照停在 complete=false，之后 waitForExitConfirmed 即使进程已回收也永远 fail-closed。
+ */
+const FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS = process.platform === 'win32' ? 10_000 : 1_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
@@ -383,6 +389,113 @@ function tupleSecond(value: string): string | null {
 }
 
 /**
+ * 把 ACP 协议返回的原始 internal error 翻成用户可操作的中文提示，同时保留原始错误事实。
+ * 典型场景：DSH 默认落在 API Key 路由，未配置 DEEPSEEK_API_KEY 时回合失败：
+ * `Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official"; ...`。
+ * 只改写能识别的错误；其余错误原样返回。已带「原始错误」的文案不重复改写。
+ */
+export function explainDshAcpError(rawMessage: string): string {
+  const message = rawMessage.trim()
+  if (!message || message.includes('（原始错误：')) return rawMessage
+  const routeMatch = /no API key for provider route\s+["\']?([A-Za-z0-9._-]+)["\']?/i.exec(message)
+  if (routeMatch) {
+    const route = routeMatch[1]
+    const isAccountRoute = route === 'deepseek-account' || route.startsWith('deepseek-account.')
+    const hint = isAccountRoute
+      ? `模型路由 "${route}" 需要已登录的 DeepSeek 账号；请先在 DSH 登录账号，或在模型栏改选 API Key 路由的模型，并在「设置 → 密钥」配置 DeepSeek API Key（DEEPSEEK_API_KEY）。`
+      : `模型路由 "${route}" 缺少 API Key；请到「设置 → 密钥」配置 DeepSeek API Key（DEEPSEEK_API_KEY），或在模型栏改选已登录账号路由的模型（deepseek-account/…）。`
+    return `${hint}（原始错误：${message}）`
+  }
+  if (/no api key/i.test(message)) {
+    return `DSH 模型路由缺少 API Key；请到「设置 → 密钥」配置 DeepSeek API Key（DEEPSEEK_API_KEY），或在模型栏改选已登录账号路由的模型（deepseek-account/…）。（原始错误：${message}）`
+  }
+  return rawMessage
+}
+
+/** session/new 宣告的一条可用模型；id 与静态目录一致用 provider/model，resolveDshModelValue 可直接解析 */
+export interface DshModelOffer {
+  /** 模型栏保存的 id：`provider/model` */
+  id: string
+  /** 协议选项的 name（模型名，如 deepseek-v4-flash） */
+  name: string
+  /** session/set_config_option 下发用的 wire 值（通常是 ["provider","model"]） */
+  wireValue: string
+  provider: string | null
+  /** 选项分组节点的显示名（若协议提供） */
+  providerName: string | null
+}
+
+function parseModelTupleParts(value: string): [string, string] | null {
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      parsed[0].trim() &&
+      parsed[1].trim()
+    ) {
+      return [parsed[0], parsed[1]]
+    }
+  } catch {
+    // not a tuple
+  }
+  return null
+}
+
+/**
+ * 从 session/new（或 resume）返回的 configOptions 里解析运行时实际列出的模型。
+ * 遍历规则与 flattenOptions 一致；额外保留分组显示名与 tuple 分段，供模型栏生成 id 与标签。
+ */
+export function dshModelOffersFromConfig(configOptions: unknown): DshModelOffer[] {
+  if (!Array.isArray(configOptions)) return []
+  const modelOption = modelOptionOf(configOptions as AcpConfigOption[])
+  if (!modelOption) return []
+  const offers: DshModelOffer[] = []
+  const seen = new Set<string>()
+  const walk = (nodes: unknown, group: string | null, groupName: string | null): void => {
+    if (!Array.isArray(nodes)) return
+    for (const raw of nodes) {
+      const node = asRecord(raw) as AcpOptionNode | null
+      if (!node) continue
+      const isGrouping = Array.isArray(node.options)
+      const nextGroup =
+        typeof node.group === 'string'
+          ? node.group
+          : typeof node.name === 'string' && isGrouping
+            ? node.name
+            : group
+      const nextGroupName =
+        typeof node.name === 'string' && (typeof node.group === 'string' || isGrouping)
+          ? node.name
+          : groupName
+      if (isGrouping) {
+        walk(node.options, nextGroup, nextGroupName)
+        continue
+      }
+      if (typeof node.value !== 'string') continue
+      const tuple = parseModelTupleParts(node.value)
+      const provider = tuple?.[0] ?? nextGroup
+      const model = tuple?.[1] ?? (typeof node.name === 'string' ? node.name : node.value)
+      if (!model) continue
+      const id = provider ? `${provider}/${model}` : model
+      if (seen.has(id)) continue
+      seen.add(id)
+      offers.push({
+        id,
+        name: typeof node.name === 'string' ? node.name : model,
+        wireValue: node.value,
+        provider,
+        providerName: groupName
+      })
+    }
+  }
+  walk(modelOption.options, null, null)
+  return offers
+}
+
+/**
  * 把用户输入的模型解析成 DSH 的 wire 值：
  * - 已是 `["provider","model"]`：原样使用；
  * - `provider/model`：转成 tuple；
@@ -562,6 +675,7 @@ export class DshAcpSession {
   private stderrTail = ''
   private sessionIdValue = ''
   private modelUsedValue: string | null = null
+  private advertisedModelOffersValue: DshModelOffer[] = []
   private runningPrompt: Promise<DshAcpPromptResult> | null = null
   private cancelPrompt: (() => void) | null = null
   /** 本地 Promise.race 已结束后，远端 session/prompt 仍未结算：不能把会话当作空闲 */
@@ -609,6 +723,11 @@ export class DshAcpSession {
 
   get modelUsed(): string | null {
     return this.modelUsedValue
+  }
+
+  /** session/new 或 resume 宣告的可用模型；探测模型列表时读取 */
+  get advertisedModelOffers(): DshModelOffer[] {
+    return this.advertisedModelOffersValue
   }
 
   /** 宿主 MCP（ADE）挂载状态的只读快照；只有把声明交给 Agent 并被接受才是 'ready' */
@@ -814,7 +933,7 @@ export class DshAcpSession {
           typeof message.error.message === 'string' ? message.error.message : 'DSH ACP error'
         const data =
           message.error.data === undefined ? '' : ` (${JSON.stringify(message.error.data)})`
-        entry.reject(new Error(`${detail}${data}`))
+        entry.reject(new Error(explainDshAcpError(`${detail}${data}`)))
       } else {
         entry.resolve(message.result)
       }
@@ -1035,6 +1154,7 @@ export class DshAcpSession {
       const configOptions = Array.isArray(session?.configOptions)
         ? (session.configOptions as AcpConfigOption[])
         : []
+      this.advertisedModelOffersValue = dshModelOffersFromConfig(configOptions)
 
       const requestedModel = this.opts.modelOverride?.trim() || ''
       // DSH 不带模型会落到它自己的 API Key 路由（用账号登录的机器上回合直接失败）：没指定模型就先试兜底模型，
@@ -1182,7 +1302,7 @@ export class DshAcpSession {
       return
     }
     try {
-      await this.prepareStopTreeSnapshot({ timeoutMs: 1_000 })
+      await this.prepareStopTreeSnapshot({ timeoutMs: FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS })
     } catch (error) {
       this.log(
         `[${new Date().toISOString()}] [start-cleanup] snapshot failed: ${error instanceof Error ? error.message : String(error)}\n`
@@ -1496,9 +1616,9 @@ export class DshAcpSession {
     }
   }
 
-  private killChild(): void {
+  private killChild(captureTree = true): void {
     if (this.child?.pid) {
-      if (!this.stopTreeSnapshot) this.stopTreeSnapshot = captureProcessTree(this.child.pid)
+      if (captureTree && !this.stopTreeSnapshot) this.stopTreeSnapshot = captureProcessTree(this.child.pid)
       killProcessTree(this.child.pid)
     }
   }
@@ -1745,7 +1865,7 @@ export class DshAcpSession {
     })
   }
 
-  close(): void {
+  close(options: { captureTree?: boolean } = {}): void {
     if (this.closed) return
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.sessionIdValue } })
@@ -1759,7 +1879,7 @@ export class DshAcpSession {
       // ignore
     }
     this.rl?.close()
-    if (this.child?.pid && !this.stopTreeSnapshot) {
+    if (options.captureTree !== false && this.child?.pid && !this.stopTreeSnapshot) {
       this.stopTreeSnapshot = captureProcessTree(this.child.pid)
     }
     try {
@@ -1768,7 +1888,7 @@ export class DshAcpSession {
     } catch {
       // ignore
     }
-    this.killChild()
+    this.killChild(options.captureTree !== false)
     for (const entry of this.pending.values()) {
       entry.reject(new Error('DSH ACP session closed'))
     }

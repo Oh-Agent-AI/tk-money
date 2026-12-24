@@ -338,3 +338,266 @@ describe('ChatMessageProjector 思考回合投影', () => {
     expect(items[1]?.blocks).toEqual([{ kind: 'text', text: '最终答案', format: 'markdown' }])
   })
 })
+
+describe('ChatMessageProjector 回合锚点投影（P1-2）', () => {
+  const projector = new ChatMessageProjector()
+  const sessionCtx = ctx({
+    conversationId: 'direct:p1:m-a',
+    session: { memberId: 'm-a', displayName: '研发甲', status: 'active' },
+    members: { 'm-a': { displayName: '研发甲', kind: 'agent', status: 'active' } }
+  })
+
+  it('从 payload 填 turnAnchor：attemptId / turnId / attribution 完整保留', () => {
+    const item = projector.projectAgentSessionEvent(
+      ev(1, 'text', {
+        text: '正文',
+        turnId: 'turn-1',
+        attemptId: 'attempt-1',
+        attribution: 'known',
+        protocolTurnId: 'native-1'
+      }),
+      sessionCtx
+    )
+    expect(item?.turnAnchor).toEqual({
+      turnId: 'turn-1',
+      attemptId: 'attempt-1',
+      attribution: 'known'
+    })
+  })
+
+  it('payload 完全缺少锚点字段时 turnAnchor 为 null；仅 attribution=unknown 时按 unknown 投影', () => {
+    const legacy = projector.projectAgentSessionEvent(ev(2, 'text', { text: '无锚点正文' }), sessionCtx)
+    expect(legacy?.turnAnchor).toBeNull()
+
+    const lateFragment = projector.projectAgentSessionEvent(
+      ev(3, 'thought', { text: '迟到碎片', attribution: 'unknown' }),
+      sessionCtx
+    )
+    expect(lateFragment?.turnAnchor).toEqual({
+      turnId: null,
+      attemptId: null,
+      attribution: 'unknown'
+    })
+
+    // 只有 turnId 缺 attribution 时保守按 unknown，不冒充可核对
+    const partial = projector.projectAgentSessionEvent(
+      ev(4, 'text', { text: '部分锚点', turnId: 'turn-9' }),
+      sessionCtx
+    )
+    expect(partial?.turnAnchor).toEqual({
+      turnId: 'turn-9',
+      attemptId: null,
+      attribution: 'unknown'
+    })
+  })
+
+  it('其它投影（bot / team / task timeline）不填写 turnAnchor', () => {
+    const card = bot('text', 'bm_anchor')
+    const botItem = projector.projectBotMessage(
+      card,
+      ctx({ conversationId: 'direct:p1:manager1', linkedBotMessages: { [card.id]: card } })
+    )
+    expect('turnAnchor' in botItem).toBe(false)
+
+    const teamItem = projector.projectTeamMessage(
+      {
+        id: 'tm-anchor',
+        seq: 1,
+        revision: 1,
+        createdAt: '2026-12-23T00:00:00Z',
+        body: '群消息',
+        sourceKind: 'message',
+        sourceId: null,
+        mode: 'chat',
+        originSurface: 'project',
+        authorMemberId: null,
+        replyToId: null,
+        mentionIds: [],
+        taskId: null,
+        runId: null,
+        artifactRefs: []
+      },
+      ctx()
+    )
+    expect('turnAnchor' in teamItem).toBe(false)
+
+    const taskItem = projector.projectTaskTimelineItem(
+      {
+        sourceKey: 'audit:anchor-1',
+        kind: 'quality',
+        timestamp: '2026-12-23T03:00:00Z',
+        authorLabel: '管家',
+        authorMemberId: null,
+        body: '质检通过',
+        taskId: 't1',
+        messageId: null,
+        replyToId: null,
+        originSurface: 'activity',
+        sourceKind: 'task.quality_review',
+        sourceId: 'anchor-1',
+        artifactRefs: []
+      },
+      ctx()
+    )
+    expect('turnAnchor' in taskItem).toBe(false)
+  })
+})
+
+describe('ChatMessageProjector 正文分片合并（一条回答 = 一条消息）', () => {
+  const projector = new ChatMessageProjector()
+  const context = ctx({
+    conversationId: 'direct:p1:m-a',
+    session: { memberId: 'm-a', displayName: '研发甲', status: 'active' },
+    members: { 'm-a': { displayName: '研发甲', kind: 'agent', status: 'active' } }
+  })
+
+  it('同回合连续 text 碎片合并为一条消息，正文逐字拼接、replyToId 只留在合并后的那一条', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'user', { text: '读一下项目', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' }),
+      ev(2, 'text', { text: '我先读项目', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(3, 'text', { text: '，再核对约束', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(4, 'text', { text: ' 最后给结论。', turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known', replyToId: 'evt_user_1' })
+    ], context)
+
+    expect(items).toHaveLength(2)
+    const answer = items[1]!
+    // 不加分隔符、不 trim：第三片以空格开头必须原样保留
+    expect(answer.blocks).toEqual([
+      { kind: 'text', text: '我先读项目，再核对约束 最后给结论。', format: 'markdown' }
+    ])
+    // 身份与引用条都保留首片
+    expect(answer.id).toBe('evt_text_2')
+    expect(answer.seq).toBe(2)
+    expect(answer.replyToId).toBe('evt_user_1')
+    expect(answer.source).toEqual({ kind: 'agent_session', id: 'evt_text_2' })
+    expect(answer.turnAnchor).toEqual({ turnId: 'turn-1', attemptId: 'attempt-1', attribution: 'known' })
+    expect(answer.author).toMatchObject({ kind: 'agent', memberId: 'm-a' })
+  })
+
+  it('夹着可见思考时仍是一条消息：思考块留在同一条消息内，引用条只有一个', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'user', { text: '读一下项目', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'text', { text: '我先读项目', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(3, 'thought', { text: '再核对约束', turnId: 'turn-1', attribution: 'known' }),
+      ev(4, 'text', { text: '，最后给结论。', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_1' })
+    ], context)
+
+    expect(items).toHaveLength(2)
+    const answer = items[1]!
+    expect(answer.id).toBe('evt_text_2')
+    expect(answer.replyToId).toBe('evt_user_1')
+    expect(answer.blocks).toEqual([
+      { kind: 'text', text: '我先读项目', format: 'markdown' },
+      { kind: 'thought', text: '再核对约束', collapsedByDefault: true },
+      { kind: 'text', text: '，最后给结论。', format: 'markdown' }
+    ])
+    // 正文顺序与逐字内容不变：思考夹在中间也不改写正文
+    expect(answer.blocks.flatMap((b) => (b.kind === 'text' ? [b.text] : [])).join('')).toBe('我先读项目，最后给结论。')
+  })
+
+  it('先思考后正文也并成一条消息，引用条取自正文碎片', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'thought', { text: '先查数据', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'text', { text: '结论是甲。', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_9' })
+    ], context)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]!.id).toBe('evt_thought_1')
+    expect(items[0]!.replyToId).toBe('evt_user_9')
+    expect(items[0]!.blocks).toEqual([
+      { kind: 'thought', text: '先查数据', collapsedByDefault: true },
+      { kind: 'text', text: '结论是甲。', format: 'markdown' }
+    ])
+  })
+
+  it('工具等其它可见内容仍打断正文段；打断后的思考并入新的正文段', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '第一段', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'tool', { id: 'tool-1', title: '读取文件', status: 'completed', turnId: 'turn-1', attribution: 'known' }),
+      ev(3, 'text', { text: '第二段', turnId: 'turn-1', attribution: 'known' }),
+      ev(4, 'thought', { text: '再想想', turnId: 'turn-1', attribution: 'known' }),
+      ev(5, 'text', { text: '第三段', turnId: 'turn-1', attribution: 'known' })
+    ], context)
+
+    expect(items.map((item) => item.id)).toEqual(['evt_text_1', 'evt_tool_2', 'evt_text_3'])
+    expect(items[0]!.blocks).toEqual([{ kind: 'text', text: '第一段', format: 'markdown' }])
+    expect(items[2]!.blocks).toEqual([
+      { kind: 'text', text: '第二段', format: 'markdown' },
+      { kind: 'thought', text: '再想想', collapsedByDefault: true },
+      { kind: 'text', text: '第三段', format: 'markdown' }
+    ])
+  })
+
+  it('被后续回复引用的思考不被吸收，引用预览仍能找到父消息', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'thought', { text: '想想', turnId: 'turn-1', attribution: 'known' }),
+      ev(3, 'user', { text: '追问', turnId: 'turn-2', attribution: 'known', replyToId: 'evt_thought_2' })
+    ], context)
+
+    expect(items.map((item) => item.id)).toEqual(['evt_text_1', 'evt_thought_2', 'evt_user_3'])
+  })
+
+  it('不产生可见条目的事件（usage / 空正文）不打断正文段', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'usage', { usage: { inputTokens: 1 }, turnId: 'turn-1', attribution: 'known' }),
+      ev(3, 'text', { text: '', turnId: 'turn-1', attribution: 'known' }),
+      ev(4, 'text', { text: '乙', turnId: 'turn-1', attribution: 'known' })
+    ], context)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]!.blocks).toEqual([{ kind: 'text', text: '甲乙', format: 'markdown' }])
+  })
+
+  it('replyToId 不同的碎片不合并：引用条不会挂错父消息', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(2, 'text', { text: '乙', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_2' })
+    ], context)
+
+    expect(items).toHaveLength(2)
+    expect(items[0]!.replyToId).toBe('evt_user_1')
+    expect(items[1]!.replyToId).toBe('evt_user_2')
+  })
+
+  it('attribution=unknown 的碎片既不并入已知回合消息，也不作为合并基', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'text', { text: '乙', turnId: 'turn-1', attribution: 'unknown' }),
+      ev(3, 'text', { text: '丙', turnId: 'turn-1', attribution: 'known' })
+    ], context)
+
+    expect(items.map((item) => item.blocks[0])).toEqual([
+      { kind: 'text', text: '甲', format: 'markdown' },
+      { kind: 'text', text: '乙', format: 'markdown' },
+      { kind: 'text', text: '丙', format: 'markdown' }
+    ])
+  })
+
+  it('被后续回复引用的碎片不被吸收，引用预览仍能找到父消息', () => {
+    const items = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(2, 'text', { text: '乙', turnId: 'turn-1', attribution: 'known', replyToId: 'evt_user_1' }),
+      ev(3, 'user', { text: '追问', turnId: 'turn-2', attribution: 'known', replyToId: 'evt_text_2' })
+    ], context)
+
+    expect(items.map((item) => item.id)).toEqual(['evt_text_1', 'evt_text_2', 'evt_user_3'])
+    expect(items[2]!.replyToId).toBe('evt_text_2')
+  })
+
+  it('不同回合的碎片不合并；两侧都没有锚点时沿用既有 sameTurn 规则', () => {
+    const differentTurns = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲', turnId: 'turn-1', attribution: 'known' }),
+      ev(2, 'text', { text: '乙', turnId: 'turn-2', attribution: 'known' })
+    ], context)
+    expect(differentTurns).toHaveLength(2)
+
+    const legacy = projector.projectAgentSessionEvents([
+      ev(1, 'text', { text: '甲' }),
+      ev(2, 'text', { text: '乙' })
+    ], context)
+    expect(legacy).toHaveLength(1)
+    expect(legacy[0]!.blocks).toEqual([{ kind: 'text', text: '甲乙', format: 'markdown' }])
+  })
+})

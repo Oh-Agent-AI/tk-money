@@ -42,12 +42,14 @@ function isTableSeparatorLine(line: string): boolean {
   return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell))
 }
 
-export function parseBotRichBlocks(text: string): ChatRichBlock[] {
-  const blocks: ChatRichBlock[] = []
-  // 旧回执记录的是创建计划时的状态，避免将历史状态理解为实时状态。
-  const lines = text.split(/\r?\n/)
+/**
+ * 旧回执里的「等待 CEO 确认」记录的是创建计划当时的状态，改写后避免被读成实时状态。
+ * 只在【管理动作回执】段落内生效，历史正文与新渲染器共用同一份措辞口径。
+ */
+export function applyLegacyReceiptWording(text: string): string {
+  const lines = text.split(/(\r?\n)/)
   let inManagementReceipts = false
-  for (let index = 0; index < lines.length; index++) {
+  for (let index = 0; index < lines.length; index += 2) {
     if (lines[index].trim() === '【管理动作回执】') {
       inManagementReceipts = true
       continue
@@ -60,6 +62,13 @@ export function parseBotRichBlocks(text: string): ChatRichBlock[] {
       )
     }
   }
+  return lines.join('')
+}
+
+export function parseBotRichBlocks(text: string): ChatRichBlock[] {
+  const blocks: ChatRichBlock[] = []
+  // 旧回执记录的是创建计划时的状态，避免将历史状态理解为实时状态。
+  const lines = applyLegacyReceiptWording(text).split(/\r?\n/)
   let i = 0
 
   while (i < lines.length) {

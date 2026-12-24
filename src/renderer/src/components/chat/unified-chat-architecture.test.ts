@@ -78,7 +78,7 @@ describe('Batch4B 统一聊天架构防退化门禁', () => {
       }
     }
     scan(bubbleDir)
-    expect(offenders.map((p) => p.slice(repoRoot.length + 1))).toEqual([
+    expect(offenders.map(relPath)).toEqual([
       'src/renderer/src/components/chat/UserMessageBubble.tsx'
     ])
   })

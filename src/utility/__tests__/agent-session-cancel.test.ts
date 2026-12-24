@@ -944,6 +944,65 @@ describe('AgentSessionService active turn records, queued cancellation and late-
     expect(unknownRecord!.attribution).toBe('unknown')
     expect(unknownRecord!.turnId).toBeTruthy()
   })
+
+  it('cancelQueuedInput drops the queued input entirely: no user event, no driver call, no turn-end', async () => {
+    const releaseFirst = deferred()
+    const fx = setup({
+      prompt: async ({ options, emit, text }) => {
+        if (text.includes('第一回合')) {
+          await releaseFirst.promise
+          emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+          return { stopReason: 'end_turn', text: '第一回合完成' }
+        }
+        emit({ type: 'turn-end', stopReason: 'end_turn', attemptId: options.attemptId })
+        return { stopReason: 'end_turn', text: `ok:${text}` }
+      }
+    })
+    const session = await fx.service.open({
+      projectId: fx.projectId,
+      agentRole: 'coordinator'
+    })
+
+    const first = fx.service.send(session.id, '第一回合')
+    await waitFor(() => fx.drivers[0].promptCalls.length === 1)
+    const dropped = fx.service.send(session.id, '被取消的排队输入')
+    const kept = fx.service.send(session.id, '保留的排队输入')
+    await waitFor(() => fx.service.listQueuedTurns(session.id).length === 2)
+
+    const queued = fx.service.listQueuedTurns(session.id)
+    const droppedTurnId = queued[0].turnId
+    expect(fx.service.cancelQueuedInput(session.id, droppedTurnId)).toBe(true)
+    // 取消后立刻移出队列；已经不在排队的 id 再取消返回 false
+    expect(fx.service.listQueuedTurns(session.id).map((turn) => turn.turnId)).toEqual([queued[1].turnId])
+    expect(fx.service.cancelQueuedInput(session.id, droppedTurnId)).toBe(false)
+
+    releaseFirst.resolve()
+    const [firstResult, droppedResult, keptResult] = await Promise.all([first, dropped, kept])
+    expect(firstResult.stopReason).toBe('end_turn')
+    expect(droppedResult.stopReason).toBe('cancelled')
+    expect(droppedResult.text).toBe('')
+    expect(keptResult.stopReason).toBe('end_turn')
+    expect(keptResult.text).toContain('保留的排队输入')
+
+    // 驱动只被调用两次：被取消的排队输入从未派发
+    expect(fx.drivers[0].promptCalls).toHaveLength(2)
+    expect(
+      fx.drivers[0].promptCalls.some((call) => call.text.includes('被取消的排队输入'))
+    ).toBe(false)
+
+    // 事件流里没有这条输入：既没有它的 user 事件，也没有为它补的 turn-end
+    const rows = fx.service.listEvents(session.id)
+    expect(rows.filter((event) => event.type === 'user')).toHaveLength(2)
+    expect(
+      rows.some(
+        (event) =>
+          event.type === 'user' &&
+          String((event.payload as { text?: string }).text ?? '').includes('被取消的排队输入')
+      )
+    ).toBe(false)
+    expect(fx.service.listQueuedTurns(session.id)).toHaveLength(0)
+    expect(fx.service.getTurnRecord(droppedTurnId)).toBeNull()
+  })
 })
 
 describe('AgentSessionService Cancel Turn / Close Session / Stop Run stop semantics', () => {

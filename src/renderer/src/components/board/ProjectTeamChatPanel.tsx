@@ -14,14 +14,17 @@ import { TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts
 import { parseMessageAudience } from '@shared/orchestrator-audience'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { shouldRenderLiveTurn } from '@renderer/store/live-turn'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useRuntimeSetupStore } from '@renderer/store/useRuntimeSetupStore'
 import {
+  TEAM_INPUT_QUEUE_POLL_MS,
   TEAM_SYNC_POLL_MS,
   PRIVATE_COMPOSER_HINT,
   composerAudienceLabel,
   describeTeamReceipt,
+  isTeamQueuedInputReceipt,
   messageAudienceLabel,
   useTeamStore
 } from '@renderer/store/useTeamStore'
@@ -58,6 +61,12 @@ const PROJECT_GROUP_FILTERS: Array<{ id: ProjectGroupMessageFilter; label: strin
   { id: 'updates', label: '任务动态' }
 ]
 
+export function summarizeQueuedInputText(text: string, limit = 40): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (!flat) return '（空消息）'
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat
+}
+
 export function projectChatMentionCandidates(members: readonly TeamMemberView[]): TeamMemberView[] {
   return members.filter((m) => m.status === 'active' && (m.kind === 'agent' || m.kind === 'manager'))
 }
@@ -82,6 +91,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const botStatus = useBotStore((s) => s.status)
   const botMessages = useBotStore((s) => s.messages)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const hiddenLiveTurnPromptAt = useBotStore((s) => s.hiddenLiveTurnPromptAt)
   const teamTurnCount = useBotStore((s) => s.teamTurnCount)
   const botActing = useBotStore((s) => s.acting)
   const botPlanNonce = useBotStore((s) => s.planStateNonce)
@@ -131,6 +141,9 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const composerAudience = useTeamStore((s) => s.audience)
   const audienceFloor = useTeamStore((s) => s.audienceFloor)
   const teamMessages = useTeamStore((s) => s.messages)
+  const queuedInputs = useTeamStore((s) => s.queuedInputs)
+  const queueError = useTeamStore((s) => s.queueError)
+  const hasQueuedInputs = queuedInputs.items.length > 0
 
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState('')
@@ -188,7 +201,10 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     setMessageFilter('all')
     setEngineNoticeDismissed(false)
     void useTeamStore.getState().openProject(projectId ?? null)
-    if (projectId) void useAdeStore.getState().loadRuntimeBindings(projectId)
+    if (projectId) {
+      void useTeamStore.getState().refreshQueuedInputs()
+      void useAdeStore.getState().loadRuntimeBindings(projectId)
+    }
   }, [projectId])
 
   const messages = transcript.page.items
@@ -216,12 +232,22 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       void reloadTranscriptRef.current()
       void refreshMemberReceipts(projectId, collectReceiptIds())
       void useAdeStore.getState().loadRuntimeBindings(projectId)
+      void useTeamStore.getState().refreshQueuedInputs()
     }, TEAM_SYNC_POLL_MS)
     return () => {
       unsubscribe?.()
       clearInterval(timer)
     }
   }, [projectId, lastReceiptId, refreshMemberReceipts])
+
+  // 队列非空时低频刷新宿主队列；排空后停止轮询
+  useEffect(() => {
+    if (!projectId || !hasQueuedInputs) return
+    const timer = setInterval(() => {
+      void useTeamStore.getState().refreshQueuedInputs()
+    }, TEAM_INPUT_QUEUE_POLL_MS)
+    return () => clearInterval(timer)
+  }, [projectId, hasQueuedInputs])
 
   const receiptTargetKey = useMemo(() => {
     const ids = messages
@@ -271,7 +297,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       ? botStatus.pendingPlanPreviewToken
       : null)
   const overLimit = draft.length > TEAM_TEXT_MAX_CHARS
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(projectId) && !hasUncertain
+  // 有在途回合时仍允许发送：宿主会把普通发言放进输入队列
+  const canSend = Boolean(draft.trim()) && Boolean(projectId) && !hasUncertain
 
   const messageById = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages])
   const replyParent = replyToId ? messageById.get(replyToId) ?? null : null
@@ -316,6 +343,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     }
     return out
   }, [lastReceipt, messages, receiptsById, teamMessageById])
+
+  const liveManagerName = useMemo(
+    () => members.find((m) => m.kind === 'manager')?.displayName?.trim() || '项目管家',
+    [members]
+  )
 
   const memberMetaById = useMemo(() => {
     const out: Record<string, TranscriptMemberMeta> = {}
@@ -362,8 +394,13 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     return out
   }, [botMessages, projectId, transcript.page.linkedBotMessages])
 
-  const liveTurnSlot = liveTurn ? (
-    <LiveTurnBlock turn={liveTurn} />
+  // 命中「这条 prompt 的回复已落库」时不渲染实时块：落库正文是权威，避免两份正文同时可见
+  const liveTurnSlot = shouldRenderLiveTurn(liveTurn, hiddenLiveTurnPromptAt) ? (
+    <LiveTurnBlock
+      key={liveTurn.streamKey ?? `streaming:${liveTurn.sessionId}:${liveTurn.startedAt}`}
+      turn={liveTurn}
+      authorName={liveManagerName}
+    />
   ) : botStatus?.state === 'planning' || teamTurnCount > 0 || sending ? (
     <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-fg-muted" data-testid="team-manager-progress">
       <Loader2 className="h-3 w-3 animate-spin shrink-0" />
@@ -414,12 +451,15 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   }
 
   const handleSend = async (reconcile = false): Promise<void> => {
-    await useTeamStore.getState().send(reconcile)
+    const result = await useTeamStore.getState().send(reconcile)
     await reloadTranscriptRef.current()
-    if (projectId) {
-      const receiptId = useTeamStore.getState().lastReceipt?.messageId
-      if (receiptId) void refreshMemberReceipts(projectId, [receiptId])
+    if (projectId && result && !isTeamQueuedInputReceipt(result) && result.messageId) {
+      void refreshMemberReceipts(projectId, [result.messageId])
     }
+  }
+
+  const handleCancelQueuedInput = (queueItemId: string): void => {
+    void useTeamStore.getState().cancelQueuedInput(queueItemId)
   }
 
   if (!projectId) {
@@ -474,6 +514,53 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   ])
   const composerContextSlot = (
     <>
+      {(hasQueuedInputs || queuedInputs.lastDispatchError || queueError) && (
+        <div
+          data-testid="team-queued-inputs"
+          className="rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs space-y-1"
+        >
+          {hasQueuedInputs && (
+            <div className="space-y-1">
+              <div data-testid="team-queued-inputs-title" className="text-[11px] text-fg-muted">
+                已排队 {queuedInputs.items.length} 条（当前回合结束后依次发送）
+              </div>
+              <ul className="space-y-1">
+                {queuedInputs.items.map((item) => (
+                  <li
+                    key={item.queueItemId}
+                    data-testid={`team-queued-input-${item.queueItemId}`}
+                    className="flex items-center justify-between gap-2 rounded-md bg-panel px-2 py-1"
+                  >
+                    <span className="min-w-0 truncate text-fg-subtle">
+                      <span className="mr-1.5 font-mono text-[10px] text-fg-muted">{item.position}.</span>
+                      {summarizeQueuedInputText(item.text)}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`team-queued-input-cancel-${item.queueItemId}`}
+                      aria-label={`取消排队消息 ${item.position}`}
+                      onClick={() => handleCancelQueuedInput(item.queueItemId)}
+                      className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-foreground"
+                    >
+                      取消
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {queuedInputs.lastDispatchError && (
+            <p data-testid="team-queued-input-dispatch-error" className="text-[11px] text-warning-fg">
+              最近一条排队消息派发失败：{queuedInputs.lastDispatchError.message}
+            </p>
+          )}
+          {queueError && (
+            <p data-testid="team-queued-input-action-error" className="text-[11px] text-warning-fg">
+              {queueError}
+            </p>
+          )}
+        </div>
+      )}
       {mentionMenuOpen && composerAudience !== 'private' && (
         <MentionPicker
           candidates={mentionCandidates}
@@ -984,6 +1071,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           onSend: () => void handleSend(),
           canSend: canSend && !overLimit,
           sending,
+          // 在途仍可发送：输入交给宿主队列，按钮不禁用
+          allowSendWhileSending: true,
           isRunning: false,
           maxLength: TEAM_TEXT_MAX_CHARS,
           sendTestId: 'team-send-button',

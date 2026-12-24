@@ -1,17 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BotMessage } from '@shared/contracts'
 import type {
+  InputQueueView,
+  QueuedInputDispatchError,
+  QueuedInputItem
+} from '@shared/chat/input-queue'
+import type {
   TeamChangeView,
   TeamMemberView,
   TeamMessageView,
   TeamPage,
   TeamReceipt,
-  TeamSend
+  TeamSend,
+  TeamSendResponse
 } from '@shared/team-contracts'
 import {
   buildTeamSendInput,
   composerAudienceLabel,
   describeTeamReceipt,
+  isTeamQueuedInputReceipt,
   isVisibleProjectMessage,
   mergeTeamMessages,
   messageAudienceLabel,
@@ -98,9 +105,11 @@ function deferred<T>() {
 interface TeamMockOverrides {
   members?: (projectId: string) => Promise<TeamMemberView[]>
   list?: (input: { projectId: string; cursor?: string | null; limit?: number }) => Promise<TeamPage>
-  send?: (input: TeamSend) => Promise<TeamReceipt>
+  send?: (input: TeamSend) => Promise<TeamSendResponse>
   changes?: (projectId: string, afterChangeSeq?: number, limit?: number) => Promise<TeamChangeView[]>
   botList?: (projectId: string, limit?: number) => Promise<BotMessage[]>
+  listQueuedInputs?: (projectId: string) => Promise<InputQueueView>
+  cancelQueuedInput?: (projectId: string, queueItemId: string) => Promise<boolean>
 }
 
 function installTeamMock(overrides: TeamMockOverrides = {}) {
@@ -109,13 +118,17 @@ function installTeamMock(overrides: TeamMockOverrides = {}) {
   const send = vi.fn(overrides.send ?? (async () => makeReceipt()))
   const changes = vi.fn(overrides.changes ?? (async () => []))
   const botList = vi.fn(overrides.botList ?? (async () => []))
+  const listQueuedInputs = vi.fn(
+    overrides.listQueuedInputs ?? (async () => ({ items: [], lastDispatchError: null }))
+  )
+  const cancelQueuedInput = vi.fn(overrides.cancelQueuedInput ?? (async () => true))
   vi.stubGlobal('window', {
     ade: {
-      team: { members, list, send, changes },
+      team: { members, list, send, changes, listQueuedInputs, cancelQueuedInput },
       bot: { listMessages: botList }
     }
   })
-  return { members, list, send, changes, botList }
+  return { members, list, send, changes, botList, listQueuedInputs, cancelQueuedInput }
 }
 
 beforeEach(() => {
@@ -290,7 +303,7 @@ describe('useTeamStore', () => {
     expect(payloads[0]!.mode).toBe('discuss')
 
     const retried = await useTeamStore.getState().send()
-    expect(retried?.status).toBe('stored')
+    expect(retried && !isTeamQueuedInputReceipt(retried) ? retried.status : null).toBe('stored')
     expect(payloads).toHaveLength(2)
     expect(payloads[1]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
     expect(payloads[1]!.text).toBe(text.trim())
@@ -838,5 +851,120 @@ describe('并发发送的迟到未决回执', () => {
     expect(payloads[2]!.clientRequestId).toBe(payloads[0]!.clientRequestId)
     expect(payloads[2]!.text).toBe('第一条')
     expect(useTeamStore.getState().uncertainAttempts).toHaveLength(0)
+  })
+})
+
+
+describe('TEAM_SEND 输入队列（已排队回执）', () => {
+  const queuedItem: QueuedInputItem = {
+    queueItemId: 'qin-1',
+    position: 1,
+    text: '排队的补充说明',
+    clientRequestId: 'team-req-queued',
+    queuedAt: 1_700_000_000_000
+  }
+
+  it('收到 sendState: queued 回执时按已排队处理：清空草稿、不进 uncertainAttempts、刷新队列', async () => {
+    const payloads: TeamSend[] = []
+    let queuedItems: QueuedInputItem[] = []
+    const mock = installTeamMock({
+      send: async (input) => {
+        payloads.push(input)
+        queuedItems = [queuedItem]
+        return {
+          sendState: 'queued' as const,
+          clientRequestId: input.clientRequestId,
+          queued: { queueItemId: queuedItem.queueItemId, position: 1 }
+        }
+      },
+      listQueuedInputs: async () => ({ items: queuedItems, lastDispatchError: null })
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('排队的补充说明')
+    const receipt = await useTeamStore.getState().send()
+    expect(receipt !== null && isTeamQueuedInputReceipt(receipt)).toBe(true)
+    if (receipt && isTeamQueuedInputReceipt(receipt)) {
+      expect(receipt.queued.queueItemId).toBe('qin-1')
+    }
+    expect(payloads).toHaveLength(1)
+    expect(useTeamStore.getState().draft).toBe('')
+    expect(useTeamStore.getState().sending).toBe(false)
+    expect(useTeamStore.getState().sendError).toBeNull()
+    expect(useTeamStore.getState().lastFailedAttempt).toBeNull()
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(0)
+    expect(useTeamStore.getState().lastReceipt).toBeNull()
+    expect(mock.listQueuedInputs).toHaveBeenCalledWith('p1')
+    expect(useTeamStore.getState().queuedInputs.items).toEqual([queuedItem])
+  })
+
+  it('已有在途发送（sending=true）时仍允许再次发送，并接收排队回执', async () => {
+    const first = deferred<TeamSendResponse>()
+    const payloads: TeamSend[] = []
+    installTeamMock({
+      send: (input) => {
+        payloads.push(input)
+        if (payloads.length === 1) return first.promise
+        return Promise.resolve({
+          sendState: 'queued' as const,
+          clientRequestId: input.clientRequestId,
+          queued: { queueItemId: 'qin-2', position: 1 }
+        })
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    useTeamStore.getState().setDraft('第一条')
+    const firstSend = useTeamStore.getState().send()
+    expect(useTeamStore.getState().sending).toBe(true)
+
+    useTeamStore.getState().setDraft('第二条补充')
+    const second = await useTeamStore.getState().send()
+    expect(payloads).toHaveLength(2)
+    expect(payloads[1]!.text).toBe('第二条补充')
+    expect(second !== null && isTeamQueuedInputReceipt(second)).toBe(true)
+    expect(useTeamStore.getState().draft).toBe('')
+    expect(useTeamStore.getState().uncertainAttempts).toHaveLength(0)
+
+    first.resolve(makeReceipt({ messageId: 'msg-first' }))
+    await firstSend
+  })
+
+  it('syncChanges 后刷新排队列表；取消队列项调用宿主接口并更新列表与错误提示', async () => {
+    let items: QueuedInputItem[] = [
+      { ...queuedItem },
+      { ...queuedItem, queueItemId: 'qin-2', position: 2, text: '第二条排队' }
+    ]
+    let dispatchError: QueuedInputDispatchError | null = null
+    const mock = installTeamMock({
+      listQueuedInputs: async () => ({ items: [...items], lastDispatchError: dispatchError }),
+      cancelQueuedInput: async (_projectId, queueItemId) => {
+        const next = items.filter((item) => item.queueItemId !== queueItemId)
+        if (next.length === items.length) return false
+        items = next
+        return true
+      }
+    })
+    await useTeamStore.getState().openProject('p1')
+    await useTeamStore.getState().syncChanges()
+    expect(mock.listQueuedInputs).toHaveBeenCalledWith('p1')
+    expect(useTeamStore.getState().queuedInputs.items.map((item) => item.queueItemId)).toEqual([
+      'qin-1',
+      'qin-2'
+    ])
+
+    const cancelled = await useTeamStore.getState().cancelQueuedInput('qin-1')
+    expect(cancelled).toBe(true)
+    expect(mock.cancelQueuedInput).toHaveBeenCalledWith('p1', 'qin-1')
+    expect(useTeamStore.getState().queuedInputs.items.map((item) => item.queueItemId)).toEqual([
+      'qin-2'
+    ])
+    expect(useTeamStore.getState().queueError).toBeNull()
+
+    const missing = await useTeamStore.getState().cancelQueuedInput('qin-gone')
+    expect(missing).toBe(false)
+    expect(useTeamStore.getState().queueError).toContain('不在队列中')
+
+    dispatchError = { queueItemId: 'qin-2', message: '管家派发失败', at: 1_700_000_000_123 }
+    await useTeamStore.getState().refreshQueuedInputs()
+    expect(useTeamStore.getState().queuedInputs.lastDispatchError?.message).toBe('管家派发失败')
   })
 })

@@ -413,6 +413,15 @@ rl.on('line', (line) => {
       commandOverride: commandFor(script)
     })
     await session.start()
+    // Windows 没有可忽略的 SIGTERM：Node 的 child.kill() 走 TerminateProcess 直接强杀，
+    // taskkill /T /F 同样是强制终止，无法用信号处理器构造「对端已确认但本地进程不退出」。
+    // 这里让本句柄的终止尝试失效，模拟 OS 未能终止自有进程树；真实进程存活、快照枚举、
+    // 退出确认与 closeSession 状态机仍全部走真实路径。
+    if (process.platform === 'win32') {
+      const child = (session as unknown as { child: { kill: () => boolean } }).child
+      child.kill = () => false
+      ;(session as unknown as { killChild: () => void }).killChild = () => undefined
+    }
     const { rootPid, grandchildPid } = readTreePids(treeFile)
     try {
       const first = await session.closeSession({ timeoutMs: 500 })

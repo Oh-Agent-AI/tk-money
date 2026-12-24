@@ -2,6 +2,7 @@ import type { AgentSession, AgentSessionEvent } from '@shared/contracts'
 import type { OpenMemberContextSessionInput, TeamContinuityMode } from '@shared/team-context-contracts'
 import type { ConversationRef, MemberContextSessionView, QuotedMessageRef } from '@shared/chat/contracts'
 import type { AgentSessionSendResponse, SendState } from '@shared/chat/send-contract'
+import type { QueuedInputReceipt } from '@shared/chat/input-queue'
 import { ChatSendAttemptRegistry } from '@renderer/store/chat-send-attempts'
 
 export const DIRECT_CONTEXT_KEY = 'direct' as const
@@ -46,6 +47,8 @@ export interface DirectChatControllerDeps {
   openMemberContext: (input: OpenMemberContextSessionInput) => Promise<MemberContextSessionView>
   events: (sessionId: string) => Promise<AgentSessionEvent[]>
   send: (sessionId: string, text: string, context: DirectSendContext) => Promise<AgentSessionSendResponse>
+  /** 非阻塞入队：会话已有在途回合时把输入交给宿主队列，立即返回回执 */
+  enqueue?: (sessionId: string, text: string, context: DirectSendContext) => Promise<QueuedInputReceipt>
   onHistory?: (sessionId: string, history: AgentSessionEvent[]) => void
   onTranscriptReset?: () => void
   onSendPhase?: (sessionId: string, phase: 'start' | 'end') => void
@@ -58,6 +61,10 @@ export type DirectOpenResolution =
 export type DirectSendResult =
   | { sent: true }
   | { sent: false; reason: 'not_ready' | 'target_mismatch' | 'empty' | 'failed' | 'uncertain'; error?: string }
+
+export type DirectEnqueueResult =
+  | { enqueued: true; receipt: QueuedInputReceipt }
+  | { enqueued: false; reason: 'not_ready' | 'target_mismatch' | 'empty' | 'failed' | 'uncertain'; error?: string }
 
 export function directTargetKey(target: { projectId: string; memberId: string } | null | undefined): string | null {
   if (!target || !target.projectId || !target.memberId) return null
@@ -333,6 +340,65 @@ export class DirectChatSessionController {
     } catch (err) {
       if (!this.isCurrent(generation, key) || this.state.session?.id !== sessionId) return
       this.patch({ error: directErrorMessage(err) })
+    }
+  }
+
+  /**
+   * 非阻塞入队：会话已有在途回合时调用，把输入交给宿主队列并立即返回回执。
+   * 草稿只在拿到回执后清空；幂等键沿用 ChatSendAttemptRegistry，入队成功即退休。
+   */
+  async enqueueInput(quotedMessageRef?: QuotedMessageRef | null, replyToId?: string | null): Promise<DirectEnqueueResult> {
+    const state = this.state
+    const target = state.target
+    const session = state.session
+    const key = state.targetKey
+    if (this.disposed || !target || !session || !key || state.status !== 'ready') {
+      return { enqueued: false, reason: 'not_ready' }
+    }
+    if (state.sendState === 'uncertain') {
+      return { enqueued: false, reason: 'uncertain', error: state.error ?? undefined }
+    }
+    if (session.purpose !== 'interactive' || session.projectId !== target.projectId) {
+      return { enqueued: false, reason: 'target_mismatch' }
+    }
+    const text = state.draft.trim()
+    if (!text) return { enqueued: false, reason: 'empty' }
+    if (!this.deps.enqueue) {
+      return { enqueued: false, reason: 'failed', error: '当前宿主不支持排队输入' }
+    }
+    const activeQuote = quotedMessageRef ?? null
+    const activeReplyToId = replyToId ?? null
+    const fingerprint = JSON.stringify({ text, quotedMessageRef: activeQuote, replyToId: activeReplyToId })
+    const attempt = this.sendAttempts.resolve(key, fingerprint, 'agent')
+    const context: DirectSendContext = {
+      projectId: target.projectId,
+      memberId: target.memberId,
+      sessionId: session.id,
+      targetKey: key,
+      generation: state.generation,
+      clientRequestId: attempt.clientRequestId,
+      ...(activeQuote ? { quotedMessageRef: activeQuote } : {}),
+      ...(activeReplyToId ? { replyToId: activeReplyToId } : {})
+    }
+    try {
+      const receipt = await this.deps.enqueue(session.id, text, context)
+      this.sendAttempts.complete(key, attempt.clientRequestId)
+      const bucketDraft = this.drafts.get(key) ?? ''
+      const remaining =
+        bucketDraft.trim() === text
+          ? ''
+          : bucketDraft.startsWith(text)
+            ? bucketDraft.slice(text.length).replace(/^\n/, '')
+            : bucketDraft
+      this.drafts.set(key, remaining)
+      if (this.isCurrent(state.generation, key)) {
+        this.patch({ draft: remaining, error: null })
+      }
+      return { enqueued: true, receipt }
+    } catch (err) {
+      const message = directErrorMessage(err)
+      if (this.isCurrent(state.generation, key)) this.patch({ error: message })
+      return { enqueued: false, reason: 'failed', error: message }
     }
   }
 

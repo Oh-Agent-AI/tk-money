@@ -253,6 +253,8 @@ export const IPC_CHANNELS = {
   TEAM_MEMBERS: 'ade:team:members',
   TEAM_LIST: 'ade:team:list',
   TEAM_SEND: 'ade:team:send',
+  TEAM_QUEUE_LIST: 'ade:team:queue:list',
+  TEAM_QUEUE_CANCEL: 'ade:team:queue:cancel',
   TEAM_CHANGES: 'ade:team:changes',
   TEAM_INCREMENTAL: 'ade:team:incremental',
   TEAM_PUBLISH_REFERENCE: 'ade:team:publishReference',
@@ -341,6 +343,8 @@ export const IPC_CHANNELS = {
   BOT_PAUSE: 'ade:bot:pause',
   BOT_PROFILE_GET: 'ade:bot:profile:get',
   BOT_PROFILE_UPDATE: 'ade:bot:profile:update',
+  BOT_QUEUE_LIST: 'ade:bot:queue:list',
+  BOT_QUEUE_CANCEL: 'ade:bot:queue:cancel',
   RUNTIMES_CLEAR_PROJECT_BINDING: 'ade:runtimes:clearProjectBinding',
   CONVERSATION_READ: 'ade:conversation:read',
   AGENT_SESSION_OPEN: 'ade:agentSession:open',
@@ -355,6 +359,10 @@ export const IPC_CHANNELS = {
   AGENT_SESSION_RESUME: 'ade:agentSession:resume',
   AGENT_SESSION_REMOVE: 'ade:agentSession:remove',
   AGENT_SESSION_RENAME: 'ade:agentSession:rename',
+  AGENT_SESSION_QUEUE_LIST: 'ade:agentSession:queue:list',
+  AGENT_SESSION_QUEUE_CANCEL: 'ade:agentSession:queue:cancel',
+  AGENT_SESSION_ENQUEUE_INPUT: 'ade:agentSession:enqueueInput',
+  AGENT_SESSION_RUNTIME_MODELS: 'ade:agentSession:runtimeModels',
   SESSION_ASSOCIATION_LIST: 'ade:sessionAssociation:list',
   SESSION_ASSOCIATION_CREATE: 'ade:sessionAssociation:create',
   SESSION_ASSOCIATION_REVOKE: 'ade:sessionAssociation:revoke',
@@ -598,7 +606,11 @@ export interface AdeRendererApi {
       latest?: boolean
       limit?: number
     }): Promise<TeamPage>
-    send(input: TeamSend): Promise<TeamReceipt>
+    send(input: TeamSend): Promise<import('./team-contracts').TeamSendResponse>
+    /** 项目群用户输入队列（宿主权威，不持久化） */
+    listQueuedInputs(projectId: string): Promise<import('./chat/input-queue').InputQueueView>
+    /** 取消一项仍在排队的输入；已经在途的项取消不了 */
+    cancelQueuedInput(projectId: string, queueItemId: string): Promise<boolean>
     changes(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamChangeView[]>
     incremental(projectId: string, afterChangeSeq?: number, limit?: number): Promise<TeamIncrementalPage>
     publishReference(input: TeamPublishReferenceInput): Promise<TeamReceipt>
@@ -767,6 +779,10 @@ export interface AdeRendererApi {
     /** 项目 Bot 的介绍；第一次读取时写入默认值 */
     getProfile(projectId: string): Promise<BotProfile>
     updateProfile(input: UpdateBotProfileInput): Promise<BotProfile>
+    /** 群聊用户输入队列（宿主权威，不持久化） */
+    listQueuedInputs(projectId: string): Promise<import('./chat/input-queue').InputQueueView>
+    /** 取消一项仍在排队的输入；已经在途的项取消不了 */
+    cancelQueuedInput(projectId: string, queueItemId: string): Promise<boolean>
   }
   conversation: {
     read(input: {
@@ -809,6 +825,20 @@ export interface AdeRendererApi {
     remove(sessionId: string): Promise<void>
     /** CEO 修改会话标题，titleSource 记为 user */
     rename(sessionId: string, title: string): Promise<AgentSession>
+    /** 面板输入队列（宿主权威，不持久化）：会话当前仍在排队的用户输入 */
+    listQueuedInputs(sessionId: string): Promise<import('./chat/input-queue').InputQueueView>
+    /** 取消一项仍在排队的输入；已经在途的回合走 cancelTurn */
+    cancelQueuedInput(sessionId: string, queueItemId: string): Promise<boolean>
+    /** 非阻塞入队：立即返回排队回执，这条回合的结果与失败由事件流与队列视图体现 */
+    enqueueInput(
+      sessionId: string,
+      text: string,
+      options: { clientRequestId: string; quotedMessageRef?: QuotedMessageRef | null; replyToId?: string | null }
+    ): Promise<import('./chat/input-queue').QueuedInputReceipt>
+    /** 运行时当前可选的模型：能自己列出模型的运行时给实测列表，否则回退静态目录 */
+    listRuntimeModels(
+      runtimeId: import('./contracts').RuntimeProviderId
+    ): Promise<import('./runtime-models').RuntimeModelListView>
     /** 订阅会话事件；返回取消订阅函数 */
     onEvent(listener: (record: AgentSessionEventRecord) => void): () => void
     /** 订阅驱动报告的阶段变化（不落库）；返回取消订阅函数 */

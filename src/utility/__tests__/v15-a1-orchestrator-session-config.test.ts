@@ -32,11 +32,20 @@ import type { runStructuredCli } from '../runtime/cli-runner'
 
 const dirs: string[] = []
 const services: AgentSessionService[] = []
+const stores: AdeStore[] = []
+
+function trackStore(store: AdeStore): AdeStore {
+  stores.push(store)
+  return store
+}
 
 afterEach(() => {
   resetBotTurnUsageCacheForTests()
   for (const service of services.splice(0)) {
     try { service.closeAll() } catch { /* ignore */ }
+  }
+  for (const store of stores.splice(0)) {
+    try { store.close() } catch { /* already closed */ }
   }
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10 })
 })
@@ -44,7 +53,7 @@ afterEach(() => {
 function makeStore(): { store: AdeStore; dir: string; projectId: string; managerId: string } {
   const dir = mkdtempSync(join(tmpdir(), 'v15-a1-orch-'))
   dirs.push(dir)
-  const store = new AdeStore(join(dir, 'store.sqlite'))
+  const store = trackStore(new AdeStore(join(dir, 'store.sqlite')))
   const projectId = store.createProject({ name: 'A1 总控', category: '玩具' }).id
   ensureDefaultTeam(store, projectId)
   const managerId = listTeamMembers(store, projectId).find((member) => member.kind === 'manager')!.id

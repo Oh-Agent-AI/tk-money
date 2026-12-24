@@ -23,8 +23,11 @@ import {
 } from '../runtime/runtime-setup-service'
 import { RUNTIME_CLI_DESCRIPTORS } from '../../shared/runtime-cli-descriptors'
 
+const isWindows = process.platform === 'win32'
 const tempDirs: string[] = []
 const originalPath = process.env.PATH
+const originalAppData = process.env.APPDATA
+const originalLocalAppData = process.env.LOCALAPPDATA
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -38,13 +41,49 @@ function writeExecutable(path: string, content: string): void {
   chmodSync(path, 0o755)
 }
 
-function writeFakeCli(dir: string, name: string, version = '1.2.3'): string {
+function writeFakeCli(
+  dir: string,
+  name: string,
+  version = '1.2.3',
+  login: { text: string; ok: boolean } = { text: 'Logged in using ChatGPT', ok: true }
+): string {
+  if (isWindows) {
+    mkdirSync(dir, { recursive: true })
+    const scriptPath = join(dir, `${name}.js`)
+    writeFileSync(
+      scriptPath,
+      [
+        'const args = process.argv.slice(2)',
+        `if (args[0] === '--version') { console.log(${JSON.stringify(`${name} ${version}`)}); process.exit(0) }`,
+        `if (args[0] === 'login' && args[1] === 'status') { console.log(${JSON.stringify(login.text)}); process.exit(${login.ok ? 0 : 1}) }`,
+        "console.log('ok')"
+      ].join('\n'),
+      'utf-8'
+    )
+    const shimPath = join(dir, `${name}.cmd`)
+    writeFileSync(shimPath, `@echo off\r\nnode "%~dp0${name}.js" %*\r\n`, 'utf-8')
+    return shimPath
+  }
   const path = join(dir, name)
   writeExecutable(
     path,
-    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${name} ${version}"; exit 0; fi\nif [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT"; exit 0; fi\necho ok\n`
+    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${name} ${version}"; exit 0; fi\nif [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "${login.text}"; exit ${login.ok ? 0 : 1}; fi\necho ok\n`
   )
   return path
+}
+
+function defaultCliDir(home: string, runtimeId: 'cli_agy' | 'cli_claude' | 'cli_codex'): string {
+  if (isWindows) {
+    return runtimeId === 'cli_agy'
+      ? join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'agy', 'bin')
+      : join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm')
+  }
+  return join(home, '.local', 'bin')
+}
+
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name]
+  else process.env[name] = value
 }
 
 async function waitForTerminal(
@@ -62,11 +101,19 @@ async function waitForTerminal(
 describe('Runtime CLI lifecycle', () => {
   beforeEach(() => {
     process.env.PATH = tempDir('tk-runtime-empty-path-')
+    if (isWindows) {
+      process.env.APPDATA = tempDir('tk-runtime-appdata-')
+      process.env.LOCALAPPDATA = tempDir('tk-runtime-localappdata-')
+    }
     resetRuntimeCliResolverForTests()
   })
 
   afterEach(() => {
     process.env.PATH = originalPath
+    if (isWindows) {
+      restoreEnv('APPDATA', originalAppData)
+      restoreEnv('LOCALAPPDATA', originalLocalAppData)
+    }
     resetRuntimeCliResolverForTests()
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true })
@@ -88,7 +135,7 @@ describe('Runtime CLI lifecycle', () => {
 
   it('finds a CLI only in the official default directory without shell PATH', () => {
     const home = tempDir('tk-runtime-home-')
-    const binary = writeFakeCli(join(home, '.local', 'bin'), 'agy')
+    const binary = writeFakeCli(defaultCliDir(home, 'cli_agy'), 'agy')
     configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
     const resolved = resolveRuntimeCliDetailed('cli_agy')
     expect(resolved.source).toBe('default_dir')
@@ -99,7 +146,7 @@ describe('Runtime CLI lifecycle', () => {
     const home = tempDir('tk-runtime-home-')
     const pathDir = tempDir('tk-runtime-path-')
     const explicitDir = tempDir('tk-runtime explicit-')
-    writeFakeCli(pathDir, 'claude', '0.1.0')
+    const pathBinary = writeFakeCli(pathDir, 'claude', '0.1.0')
     const explicit = writeFakeCli(explicitDir, 'claude', '9.9.9')
     configureRuntimeCliResolver({
       includeDefaultDirs: true,
@@ -111,9 +158,7 @@ describe('Runtime CLI lifecycle', () => {
 
     configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
     process.env.PATH = pathDir
-    expect(resolveRuntimeCliDetailed('cli_claude').command?.resolvedPath).toBe(
-      join(pathDir, 'claude')
-    )
+    expect(resolveRuntimeCliDetailed('cli_claude').command?.resolvedPath).toBe(pathBinary)
   })
 
   it('supports ~ and spaces in Binary Path, and rejects shell fragments', async () => {
@@ -138,14 +183,22 @@ describe('Runtime CLI lifecycle', () => {
 
   it('imports a login-shell PATH with a bounded command', async () => {
     const shellDir = tempDir('tk-runtime-shell-')
-    const shellPath = join(shellDir, 'fake-shell')
+    const shellPath = join(shellDir, isWindows ? 'fake-shell.cmd' : 'fake-shell')
     const imported = tempDir('tk-runtime-imported-')
-    writeFileSync(
-      shellPath,
-      `#!/bin/sh\necho "__TK_MONEY_PATH__${imported}:/bin"\n`,
-      'utf-8'
-    )
-    chmodSync(shellPath, 0o755)
+    if (isWindows) {
+      writeFileSync(
+        shellPath,
+        '@echo off\r\necho __TK_MONEY_PATH__' + imported + delimiter + 'C:\\Windows\r\n',
+        'utf-8'
+      )
+    } else {
+      writeFileSync(
+        shellPath,
+        `#!/bin/sh\necho "__TK_MONEY_PATH__${imported}:/bin"\n`,
+        'utf-8'
+      )
+      chmodSync(shellPath, 0o755)
+    }
     const result = await refreshRuntimeSearchEnvironment({
       force: true,
       shell: shellPath,
@@ -217,7 +270,7 @@ describe('Runtime CLI lifecycle', () => {
     const runner: RuntimeInstallRunner = async (input) => {
       calls.push(input.runtimeId)
       input.onOutput('Bearer secret-token-value\nAPI_KEY=sk-supersecret12345\n')
-      writeFakeCli(join(home, '.local', 'bin'), 'claude')
+      writeFakeCli(defaultCliDir(home, 'cli_claude'), 'claude')
       return { exitCode: 0, spawned: true, error: null }
     }
     const service = new RuntimeSetupService({
@@ -254,7 +307,7 @@ describe('Runtime CLI lifecycle', () => {
 
   it('separates auth and protocol failures, and invalidates a handshake after binary changes', async () => {
     const home = tempDir('tk-runtime-home-')
-    writeFakeCli(join(home, '.local', 'bin'), 'agy', '1.0.0')
+    writeFakeCli(defaultCliDir(home, 'cli_agy'), 'agy', '1.0.0')
     configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
     const store = new AdeStore(':memory:')
     let protocolOk = false
@@ -283,7 +336,7 @@ describe('Runtime CLI lifecycle', () => {
     expect(state.protocol.status).toBe('verified')
     expect(state.status).toBe('ready')
 
-    writeFakeCli(join(home, '.local', 'bin'), 'agy', '2.0.0')
+    writeFakeCli(defaultCliDir(home, 'cli_agy'), 'agy', '2.0.0')
     state = (await service.listStates({ refresh: true })).find((item) => item.runtimeId === 'cli_agy')!
     expect(state.protocol.status).toBe('unverified')
     expect(state.protocol.detail).toContain('路径或版本已变化')
@@ -291,11 +344,10 @@ describe('Runtime CLI lifecycle', () => {
 
   it('reports missing CLI auth and keeps login cancellation token-free', async () => {
     const home = tempDir('tk-runtime-home-')
-    const codex = join(home, '.local', 'bin', 'codex')
-    writeExecutable(
-      codex,
-      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex 1.0.0"; exit 0; fi\nif [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Not logged in"; exit 1; fi\nexit 1\n'
-    )
+    writeFakeCli(defaultCliDir(home, 'cli_codex'), 'codex', '1.0.0', {
+      text: 'Not logged in',
+      ok: false
+    })
     configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
     const store = new AdeStore(':memory:')
     const service = new RuntimeSetupService({ store, dataDir: home, homeDir: home })
@@ -378,7 +430,7 @@ describe('Runtime CLI lifecycle', () => {
     }
 
     // 重新检测后，uncertain 状态必须能根据最新二进制探测结果收敛，而不是永久卡死
-    writeFakeCli(join(home, '.local', 'bin'), 'claude', '1.5.0')
+    writeFakeCli(defaultCliDir(home, 'cli_claude'), 'claude', '1.5.0')
     const [reconciledView] = await restarted.refresh({ runtimeId: 'cli_claude' })
     expect(reconciledView?.status).toBe('ready')
     expect(restarted.getInstallState(operation.operationId).status).toBe('succeeded')
@@ -397,7 +449,7 @@ describe('Runtime CLI lifecycle', () => {
 
   it('allows user-confirmed auth for CLIs without read-only login probe while still failing explicit missing_auth', async () => {
     const home = tempDir('tk-runtime-home-')
-    writeFakeCli(join(home, '.local', 'bin'), 'claude', '1.0.0')
+    writeFakeCli(defaultCliDir(home, 'cli_claude'), 'claude', '1.0.0')
     configureRuntimeCliResolver({ includeDefaultDirs: true, homeDir: home })
     const store = new AdeStore(':memory:')
     const service = new RuntimeSetupService({ store, dataDir: home, homeDir: home })

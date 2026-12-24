@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react'
 import type { ConversationRef } from '@shared/chat/contracts'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { shouldRenderLiveTurn } from '@renderer/store/live-turn'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
@@ -17,6 +18,7 @@ import { ConversationStatusStrip } from './ConversationStatusStrip'
 import { Transcript } from './Transcript'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { QuotedMessagePreviewBar } from './QuotedMessagePreviewBar'
+import { QueuedInputPanel } from './QueuedInputPanel'
 import { directConversationId, useConversationQuoteStore } from '@renderer/store/conversation-quote'
 import { useConversationTranscript } from './useConversationTranscript'
 import { BotPauseButton } from '../bot/BotPauseButton'
@@ -38,7 +40,9 @@ export function ChatStream() {
   const error = useBotStore((s) => s.error)
   const actedMessageIds = useBotStore((s) => s.actedMessageIds)
   const liveTurn = useBotStore((s) => s.liveTurn)
+  const hiddenLiveTurnPromptAt = useBotStore((s) => s.hiddenLiveTurnPromptAt)
   const planStateNonce = useBotStore((s) => s.planStateNonce)
+  const queuedInputs = useBotStore((s) => s.queuedInputs)
   const managerView = useManagerSettingsStore((s) =>
     s.view && s.view.projectId === s.projectId ? s.view : null
   )
@@ -47,6 +51,8 @@ export function ChatStream() {
   const managerMemberId = directoryMembers.find((m) => m.kind === 'manager')?.memberId ?? null
   const [draft, setDraft] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const draftRef = useRef('')
+  draftRef.current = draft
 
   const conversation: ConversationRef | null = selectedProjectId && managerMemberId
     ? {
@@ -72,18 +78,27 @@ export function ChatStream() {
 
   const handleSend = async (reconcile = false): Promise<void> => {
     const text = draft.trim()
-    if ((!text && !reconcile) || sending || !selectedProjectId) return
+    if ((!text && !reconcile) || !selectedProjectId) return
     const visibleDraft = draft
     const quoteRef = stagedQuote?.pointer ?? null
     const outcome = await useBotStore.getState().send(selectedProjectId, text, reconcile, quoteRef)
-    if (outcome.state === 'completed') {
+    // completed 与 queued 都表示这条输入已被宿主接收（queued 是排进队列，等前面的回合结束按 FIFO 派发）
+    if (outcome.state === 'completed' || outcome.state === 'queued') {
       if (stagedQuote) {
-        useConversationQuoteStore
-          .getState()
-          .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+        const currentQuote =
+          useConversationQuoteStore.getState().byConversationId[stagedQuote.conversationId] ?? null
+        if (currentQuote?.pointer.messageId === stagedQuote.pointer.messageId) {
+          useConversationQuoteStore
+            .getState()
+            .clear(stagedQuote.conversationId, stagedQuote.pointer.messageId)
+        }
       }
-      if (!reconcile || visibleDraft.trim() === outcome.submittedText) {
+      if (
+        (!reconcile || visibleDraft.trim() === outcome.submittedText) &&
+        draftRef.current === visibleDraft
+      ) {
         setDraft('')
+        draftRef.current = ''
         if (textareaRef.current) textareaRef.current.style.height = 'auto'
       }
     }
@@ -97,7 +112,8 @@ export function ChatStream() {
     accountName: accounts[0]?.name ?? null,
     skuName: skus.find((sku) => sku.tier === 'S')?.name ?? null
   })
-  const canSend = Boolean(draft.trim()) && !sending && Boolean(selectedProjectId) && sendState !== 'uncertain'
+  // 在途回合时仍允许发送：宿主会把它排进输入队列，不等当前回合结束
+  const canSend = Boolean(draft.trim()) && Boolean(selectedProjectId) && sendState !== 'uncertain'
   const hasAgent = coordinatorHasAgent(runtimeBindings)
   const waitingForModelReply = sending && hasAgent
   const emptyStateHasAgent = !selectedProjectId || hasAgent
@@ -106,8 +122,13 @@ export function ChatStream() {
   const botName = displayManagerName(rawBotName)
   const paused = status?.state === 'paused'
   const mode = deriveManagerMode(managerView?.settings, paused)
-  const liveTurnSlot = liveTurn ? (
-    <LiveTurnBlock turn={liveTurn} />
+  // 命中「这条 prompt 的回复已落库」时不渲染实时块：落库正文是权威，避免两份正文同时可见
+  const liveTurnSlot = shouldRenderLiveTurn(liveTurn, hiddenLiveTurnPromptAt) ? (
+    <LiveTurnBlock
+      key={liveTurn.streamKey ?? `streaming:${liveTurn.sessionId}:${liveTurn.startedAt}`}
+      turn={liveTurn}
+      authorName={botName}
+    />
   ) : waitingForModelReply ? (
     <div className="flex items-center gap-1.5 text-[11px] text-fg-muted pt-0.5">
       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -219,6 +240,14 @@ export function ChatStream() {
 
       <div className="px-4 pb-3.5 pt-1.5 shrink-0">
         <div className="chat-content-track mx-auto w-full">
+        <QueuedInputPanel
+          view={queuedInputs}
+          onCancel={(queueItemId) => {
+            if (selectedProjectId) {
+              void useBotStore.getState().cancelQueuedInput(selectedProjectId, queueItemId)
+            }
+          }}
+        />
         <ConversationComposer
           draft={draft}
           onDraftChange={(value) => {
@@ -234,6 +263,7 @@ export function ChatStream() {
           disabled={!selectedProjectId}
           canSend={canSend}
           sending={sending}
+          allowSendWhileSending
           isRunning={status?.state === 'running'}
           placeholder={
             selectedProjectId

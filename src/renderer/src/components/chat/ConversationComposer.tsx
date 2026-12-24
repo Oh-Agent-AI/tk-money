@@ -16,12 +16,13 @@ const COMPOSER_MAX_HEIGHT_PX = 132
 export function resolveComposerEnterAction(
   event: { key: string; shiftKey: boolean; isComposing?: boolean; defaultPrevented?: boolean },
   canSend: boolean,
-  sending: boolean
+  sending: boolean,
+  allowWhileSending = false
 ): { preventDefault: boolean; send: boolean } {
   if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey || event.isComposing) {
     return { preventDefault: false, send: false }
   }
-  return { preventDefault: true, send: canSend && !sending }
+  return { preventDefault: true, send: canSend && (allowWhileSending || !sending) }
 }
 
 export interface ConversationComposerProps {
@@ -32,6 +33,8 @@ export interface ConversationComposerProps {
   disabled?: boolean
   canSend: boolean
   sending: boolean
+  /** 在途时仍允许发送（交给宿主输入队列排队）；默认 false 保持既有阻塞语义 */
+  allowSendWhileSending?: boolean
   isRunning: boolean
   placeholder?: string
   textareaRef?: RefObject<HTMLTextAreaElement | null>
@@ -56,6 +59,7 @@ export function ConversationComposer({
   disabled = false,
   canSend,
   sending,
+  allowSendWhileSending = false,
   isRunning,
   placeholder = '向项目管家下达目标或提问（Enter 发送，Shift+Enter 换行）',
   textareaRef,
@@ -104,7 +108,8 @@ export function ConversationComposer({
         defaultPrevented: e.defaultPrevented
       },
       effectiveCanSend,
-      sending
+      sending,
+      allowSendWhileSending
     )
     if (action.preventDefault) e.preventDefault()
     if (action.send) onSend()
@@ -172,12 +177,12 @@ export function ConversationComposer({
               type="button"
               data-testid={sendTestId}
               onClick={onSend}
-              disabled={!effectiveCanSend || sending}
-              title="发送消息"
+              disabled={!effectiveCanSend || (sending && !allowSendWhileSending)}
+              title={sending && allowSendWhileSending && effectiveCanSend ? '发送（将排队等待当前回合结束）' : '发送消息'}
               aria-label="发送消息"
               className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-fg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-chat-focus-ring disabled:cursor-not-allowed disabled:bg-surface disabled:text-fg-muted"
             >
-              {sending ? (
+              {sending && (!allowSendWhileSending || !effectiveCanSend) ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <ArrowUp className="w-3.5 h-3.5" />

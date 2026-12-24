@@ -36,7 +36,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { randomBytes } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 export const ACP_PROTOCOL_VERSION = 1
 export const SCRIPT_NAME = 'dsh-headless-acceptance'
@@ -1266,7 +1266,9 @@ export async function runAcceptance(rawOpts, deps = {}) {
       mkdirSync(rawTraceDir, { recursive: true })
       traceFiles.set(label, tracePath)
       const registerFile = writeTraceHookFiles(hookDir, label, tracePath)
-      return ['--import', registerFile]
+      // Node's ESM loader requires file:// URLs for absolute paths on Windows (`C:\` parses as a scheme).
+      const importSpecifier = process.platform === 'win32' ? pathToFileURL(registerFile).href : registerFile
+      return ['--import', importSpecifier]
     }
 
     const childEnv = buildChildEnv(baseEnv, paths, { apiKey: apiKeyInfo.key, baseUrl })

@@ -60,6 +60,16 @@ export interface TeamReceipt {
   memberReceipts?: import('./member-contracts').MemberRouteReceipt[]
 }
 
+/** 项目群用户输入被排队时的回执：这条输入还没执行，等前面的回合结束后按 FIFO 派发 */
+export interface TeamQueuedInputReceipt {
+  sendState: 'queued'
+  clientRequestId: string
+  queued: import('./chat/input-queue').QueuedInputReceipt
+}
+
+/** team.send 的返回：正常回执，或「已入队」回执 */
+export type TeamSendResponse = TeamReceipt | TeamQueuedInputReceipt
+
 export interface TeamMemberView {
   shortId?: string
   id: string
