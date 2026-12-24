@@ -23,6 +23,7 @@ import { recordTaskHandoff } from './task-handoffs'
 import { candidateHasFailedCheck } from './candidate-check-summary'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import { invalidatePackageApprovals } from './publish-binding'
+import { noteTaskMemberWork } from './member-work-turns'
 import { recordTeamSystemEvent } from './team-collaboration'
 import { taskStatusLabel } from '../../shared/task-status-label'
 import { getLinkedAssetsRaw } from './assets'
@@ -1206,6 +1207,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       emitTaskAcceptedEvent(store, updated)
     }
 
+      noteTaskMemberWork(store, updated)
       return updated
     })
   } catch (error) {

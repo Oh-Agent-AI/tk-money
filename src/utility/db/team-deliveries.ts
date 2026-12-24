@@ -30,6 +30,11 @@ import { getWorkerScopeStopBlockReason, listWorkerScopes } from './worker-collab
 import { getWorkOrderTaskLink } from './work-orders'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
 import { parseMessageAudience } from '../../shared/orchestrator-audience'
+import {
+  createMemberWorkTurn,
+  finishMemberWorkTurn,
+  getMemberWorkTurn
+} from './member-work-turns'
 
 export const TEAM_AUTO_ROUND_LIMIT_REASON = 'AUTO_ROUND_LIMIT'
 export const TEAM_DEFAULT_CONTEXT_FALLBACK = TEAM_DEFAULT_CONTEXT_KEY
@@ -465,6 +470,7 @@ export function createTeamDeliveriesForMessage(
         limit: TEAM_AUTO_ROUND_TRIP_LIMIT
       })
     })
+    recordManagerPendingBlocker(store, input.projectId, input.messageId, input.authorMemberId)
     return []
   }
 
@@ -1415,6 +1421,7 @@ export class TeamDeliveryEngine {
       metadataJson: JSON.stringify({ deliveryId: before.id, dispatchIntent, attempt: before.attempt })
     })
     emitTeamChangedHint(this.store, before.projectId, 'delivery:uncertain')
+    finishDeliveryWorkTurn(this.store, before, 'uncertain', lastError)
     return 'uncertain'
   }
 
@@ -1664,6 +1671,7 @@ export class TeamDeliveryEngine {
         })
       })
       emitTeamChangedHint(store, before.projectId, 'delivery:cancelled')
+      finishDeliveryWorkTurn(store, before, 'cancelled', partial)
       return 'cancelled'
     }
     if (stopReason === 'error' || stopReason === 'timeout' || stopReason === 'unknown') {
@@ -1700,6 +1708,7 @@ export class TeamDeliveryEngine {
       frozenThroughChangeSeq
     })
     emitTeamChangedHint(store, before.projectId, 'delivery:processed')
+    finishDeliveryWorkTurn(store, before, 'succeeded', receipt.replyText ?? null)
     return 'processed'
   }
 
@@ -1876,9 +1885,9 @@ export class TeamDeliveryEngine {
           loadedThroughChangeSeq = Math.max(loadedThroughChangeSeq, ownSeq)
         }
       }
-      if (injectedLines.length > 0) {
-        contextSection = `<team-context fromChangeSeq="${fromSeq}" throughChangeSeq="${loadedThroughChangeSeq}" mode="background-only">\n${injectedLines.join('\n')}\n</team-context>`
-      }
+      // 默认不再把群聊窗口注入成员提示词；游标仍按上面的规则推进，避免恢复时跳过未读。
+      void injectedLines
+      contextSection = ''
     }
 
     const prompt = [
@@ -1979,6 +1988,66 @@ export function createSessionTeamDeliveryDriver(
         nativeSessionId: sessionRow.nativeSessionId ?? null
       }
     }
+  }
+}
+
+function finishDeliveryWorkTurn(
+  store: AdeStore,
+  delivery: TeamDeliveryView,
+  status: 'succeeded' | 'cancelled' | 'uncertain',
+  summary: string | null
+): void {
+  try {
+    let turn = getMemberWorkTurn(store, delivery.id)
+    if (!turn) {
+      turn = createMemberWorkTurn(store, {
+        projectId: delivery.projectId,
+        memberId: delivery.recipientMemberId,
+        managerActionId: `delivery:${delivery.id}`,
+        kind: 'inquiry',
+        taskId: null,
+        title: '群聊定向回合',
+        instructionText: '只回答本条定向消息，不要读取完整群聊。'
+      })
+      if (turn.id !== delivery.id) {
+        store.db.prepare('UPDATE member_work_turns SET id = ? WHERE id = ?').run(delivery.id, turn.id)
+        turn = getMemberWorkTurn(store, delivery.id) ?? turn
+      }
+    }
+    finishMemberWorkTurn(store, turn.id, {
+      status,
+      resultSummary: summary,
+      emitInquiryEvent: true
+    })
+  } catch {
+    // 完成记录失败不能回滚已经结束的投递。
+  }
+}
+
+function recordManagerPendingBlocker(
+  store: AdeStore,
+  projectId: string,
+  messageId: string,
+  memberId: string | null
+): void {
+  if (!memberId) return
+  try {
+    const turn = createMemberWorkTurn(store, {
+      projectId,
+      memberId,
+      managerActionId: `pending:${messageId}`,
+      kind: 'inquiry',
+      title: '成员自动往返超限',
+      instructionText: '成员自动往返已达上限，需要 Manager 处理。'
+    })
+    finishMemberWorkTurn(store, turn.id, {
+      status: 'failed',
+      resultSummary: '成员自动往返已达上限',
+      blockerText: TEAM_AUTO_ROUND_LIMIT_REASON,
+      emitInquiryEvent: true
+    })
+  } catch {
+    // 阻塞记录失败不能回滚已经写下的 manager_pending_reason。
   }
 }
 

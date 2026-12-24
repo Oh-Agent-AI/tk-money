@@ -19,11 +19,11 @@ describe('workspace view labels', () => {
       'global-board',
       'asset-library',
       'project-board',
-      'project-team',
-      'agent-session'
+      'project-team'
     ]
     expect(new Set(all)).toEqual(new Set(everyView))
     expect(all).toHaveLength(everyView.length)
+    expect(PROJECT_VIEWS).toEqual(['project-team', 'project-board'])
   })
 
   it('gives every view an emoji prefix and a non-empty name', () => {

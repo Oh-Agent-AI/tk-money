@@ -235,7 +235,9 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
     expect(PROJECT_BOARD_TABS.map((t) => t.label)).not.toContain('工作群')
     expect(readSrc('src/renderer/src/components/LeftSidebar.tsx')).toContain("setMainView('project-team')")
     const appSource = readSrc('src/renderer/src/App.tsx')
-    expect(appSource).toContain("case 'project-team':\n      return <ProjectTeamChatPanel />")
+    expect(appSource).toContain("case 'project-team':")
+    expect(appSource).toContain('memberChat ? <AgentSessionPanel followUp /> : <ProjectTeamChatPanel />')
+    expect(readSrc('src/renderer/src/components/agent-session/AgentSessionPanel.tsx')).toContain('member-follow-up-back')
 
     expect(readSrc('src/renderer/src/components/chat/ChatStream.tsx')).toContain('useProjectMemberDirectory(')
     expect(readSrc('src/renderer/src/components/chat/ChatStream.tsx')).not.toContain('window.ade.team.members(')
@@ -245,9 +247,10 @@ describe('§13 防退化架构检查（UCR-12 最终复审收口）', () => {
 
   it('13.9 UI 精简后入口保留：项目目录与共享记忆归口项目设置，管家配置旧入口映射到成员资料', () => {
     const sidebar = readSrc('src/renderer/src/components/LeftSidebar.tsx')
-    for (const id of ['nav-project-group', 'nav-project-board', 'nav-agent-session']) {
+    for (const id of ['nav-project-group', 'nav-project-board']) {
       expect(sidebar, id).toContain(`data-testid="${id}"`)
     }
+    expect(sidebar).not.toContain('data-testid="nav-agent-session"')
     expect(sidebar).not.toContain('data-testid="nav-project-manager"')
     expect(sidebar).toContain("setMainView('project-team')")
     const projectSettings = readSrc('src/renderer/src/components/settings/ProjectSettingsPanel.tsx')

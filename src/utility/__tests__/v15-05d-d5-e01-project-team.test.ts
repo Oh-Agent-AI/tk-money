@@ -790,16 +790,17 @@ describe('D5-E E1 · T37 看板普通评论与群原生消息路由分离', () =
     expect(botSendSpy).toHaveBeenCalledTimes(2)
     expect(counts().interpret).toBe(2)
 
-    // 明确只 @ 非管家成员的消息不落入默认管家路由（E4 前不伪造定向投递）
+    // 残留的 @成员 文本仍交给管家，不再绕过 Manager 去投递
     const agentMemberId = 'tmm-agent-x'
     const now = new Date().toISOString()
     store.db.prepare(`
       INSERT INTO team_members (id, project_id, kind, display_name, role, status, created_at, updated_at)
       VALUES (?, ?, 'agent', '小A', 'worker', 'active', ?, ?)
     `).run(agentMemberId, pid, now, now)
-    await routeTeamSend(store, bot, groupSend(pid, 'g-mention-agent', '@小A 普通通知', { mentionIds: [agentMemberId] }))
-    expect(botSendSpy).toHaveBeenCalledTimes(2)
-    expect(counts().interpret).toBe(2)
+    const mentionAgent = await routeTeamSend(store, bot, groupSend(pid, 'g-mention-agent', '@小A 普通通知', { mentionIds: [agentMemberId] }))
+    expect(mentionAgent.deliveryIds).toEqual([])
+    expect(botSendSpy).toHaveBeenCalledTimes(3)
+    expect(counts().interpret).toBe(3)
   })
 })
 
@@ -926,9 +927,9 @@ describe('D5-E E1 · 不实现 E4 投递与已读伪造', () => {
     const r = await routeTeamSend(store, bot, groupSend(pid, 'nd-1', '普通群消息'))
     expect(r.deliveryIds).toEqual([])
     expect(r.status).toBe('stored')
-    // 没有合法收件人时明确 needs_target，不假装已投递或已读
-    const blocked = await routeTeamSend(store, bot, groupSend(pid, 'nd-ask', '请求成员回复', { requestReply: true }))
-    expect(blocked).toMatchObject({ status: 'needs_target', reasonCode: 'NEEDS_TARGET', deliveryIds: [] })
+    // 没有点名成员时，请求回复仍交给管家，不创建成员投递
+    const asked = await routeTeamSend(store, bot, groupSend(pid, 'nd-ask', '请求成员回复', { requestReply: true }))
+    expect(asked).toMatchObject({ status: 'stored', deliveryIds: [] })
     expect(tableCount(store, 'agent_runs', pid)).toBe(0)
     expect(existsSync(join(dir, 'no-deliv.sqlite'))).toBe(true)
   })

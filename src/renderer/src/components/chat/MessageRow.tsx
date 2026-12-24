@@ -212,7 +212,7 @@ export function MessageRow(props: MessageRowProps) {
               className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
             >
               <MessagesSquare className="w-3 h-3" />
-              转到私聊继续讨论
+              打开跟进继续讨论
             </button>
           )}
           {plainText && (

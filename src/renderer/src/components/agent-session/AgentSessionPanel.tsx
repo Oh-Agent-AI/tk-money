@@ -65,7 +65,7 @@ import {
   sessionErrorMessage as errorMessage
 } from './session-list-helpers'
 
-export function AgentSessionPanel() {
+export function AgentSessionPanel({ followUp = false }: { followUp?: boolean } = {}) {
   const selectedProjectId = useAdeStore((s) => s.selectedProjectId)
   const runtimeBindings = useAdeStore((s) => s.runtimeBindings)
   const memberChat = useUiShellStore((s) => s.memberChat)
@@ -621,7 +621,8 @@ export function AgentSessionPanel() {
     currentSendState !== 'uncertain'
 
   return (
-    <div ref={rootRef} className="h-full min-h-0 flex bg-background text-foreground">
+    <div ref={rootRef} className="h-full min-h-0 flex bg-background text-foreground" data-testid={followUp ? 'member-follow-up' : 'agent-session-panel'}>
+      {!followUp && (
       <SessionListSidebar
         sessions={sessions}
         selectedId={selectedId}
@@ -638,6 +639,7 @@ export function AgentSessionPanel() {
         managerEngineLabel={managerEngineLabel}
         memberMetadata={memberMetadataForList}
       />
+      )}
       {selectedProjectId && (
         <LegacyPrivateChatArchive
           projectId={selectedProjectId}
@@ -647,6 +649,19 @@ export function AgentSessionPanel() {
       )}
 
       <section aria-label="会话内容" className="flex-1 min-w-0 flex flex-col min-h-0">
+        {followUp && (
+          <div className="min-h-11 px-4 py-1.5 border-b border-border bg-panel/70 flex items-center gap-2 shrink-0" data-testid="member-follow-up-header">
+            <button
+              type="button"
+              data-testid="member-follow-up-back"
+              onClick={() => useUiShellStore.getState().closeMemberFollowUp()}
+              className="px-2 py-1 rounded-md border border-border bg-surface text-xs text-fg-subtle hover:text-foreground cursor-pointer"
+            >
+              返回项目聊天
+            </button>
+            <strong className="truncate text-sm">{direct?.displayName ?? '成员跟进'}</strong>
+          </div>
+        )}
         {direct && liveDirect && (
           <DirectSessionBanner
             direct={liveDirect}
@@ -712,10 +727,6 @@ export function AgentSessionPanel() {
           />
         </ConversationErrorBoundary>
 
-        {sessionTranscript.error && (
-          <p className="px-6 pb-1 text-[11px] text-danger-fg">{sessionTranscript.error}</p>
-        )}
-
         <div className="px-4 pb-3.5 pt-1.5 shrink-0">
           <ConversationComposer
             draft={direct ? directState.draft : draft}
@@ -736,7 +747,16 @@ export function AgentSessionPanel() {
             sending={sending || starting}
             isRunning={false}
             showAssetButton={false}
-            contextSlot={quoteContextSlot}
+            contextSlot={
+              <>
+                {(sessionTranscript.error || currentError) && (
+                  <p className="text-[11px] text-danger-fg" data-testid="member-follow-up-error" role="alert">
+                    {sessionTranscript.error || currentError}
+                  </p>
+                )}
+                {quoteContextSlot}
+              </>
+            }
             agentSwitcher={
               <SessionRuntimePicker
                 locked={Boolean(session || direct)}
@@ -753,8 +773,8 @@ export function AgentSessionPanel() {
             placeholder={
               direct
                 ? directState.status === 'blocked'
-                  ? '当前私聊已暂停，恢复后可继续发言'
-                  : `私聊 ${(liveDirect ?? direct).displayName}（Enter 发送）`
+                  ? '当前跟进已暂停，恢复后可继续发言'
+                  : `发给 ${(liveDirect ?? direct).displayName}…（Enter 发送，Shift+Enter 换行）`
                 : '给 Agent 发消息（Enter 发送，Shift+Enter 换行）'
             }
           />

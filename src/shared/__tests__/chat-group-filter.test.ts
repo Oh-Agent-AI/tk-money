@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '../chat/contracts'
-import { filterProjectGroupMessages } from '../chat/group-filter'
+import { filterProjectGroupMessages, projectGroupFilterEmptyLabel } from '../chat/group-filter'
 
 function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage {
   return {
@@ -27,5 +27,15 @@ describe('项目群消息筛选', () => {
     expect(filterProjectGroupMessages(items, 'discuss').map(item => item.id)).toEqual(['normal'])
     expect(filterProjectGroupMessages(items, 'cards').map(item => item.id)).toEqual(['card'])
     expect(filterProjectGroupMessages(items, 'updates').map(item => item.id)).toEqual(['progress', 'report', 'update', 'system'])
+  })
+
+  it('欢迎语只留在全部消息里，不进入任务动态', () => {
+    const welcome = message('twelcome_p1', {
+      author: { kind: 'manager', memberId: 'm-mgr', displayName: '项目管家', canInspectProfile: true },
+      blocks: [{ kind: 'status', text: '欢迎来到项目工作群。' }]
+    })
+    expect(filterProjectGroupMessages([welcome, ...items], 'all').map(item => item.id)[0]).toBe('twelcome_p1')
+    expect(filterProjectGroupMessages([welcome, ...items], 'updates').map(item => item.id)).toEqual(['progress', 'report', 'update', 'system'])
+    expect(projectGroupFilterEmptyLabel('updates')).toBe('当前没有任务动态。')
   })
 })

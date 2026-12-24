@@ -46,6 +46,7 @@ import { coordinatorHasAgent, findCoordinatorBinding, managerEngineLabel as form
 import { sessionRuntimeLabel } from '../agent-session/runtime-options'
 import {
   filterProjectGroupMessages,
+  projectGroupFilterEmptyLabel,
   type ProjectGroupMessageFilter
 } from '@shared/chat/group-filter'
 import { memberKindLabel, memberRoleLabel } from '../member/member-profile-helpers'
@@ -134,6 +135,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
   const [taskPickerOpen, setTaskPickerOpen] = useState(false)
+  const [composerExtrasOpen, setComposerExtrasOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
   const [quotePickerMessage, setQuotePickerMessage] = useState<ChatMessage | null>(null)
@@ -428,8 +430,96 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   }
 
   const teamAudienceLocked = audienceFloor !== 'team'
+  const extrasVisible =
+    composerExtrasOpen ||
+    selectedMentionIds.length > 0 ||
+    composerAudience === 'private' ||
+    teamAudienceLocked ||
+    Boolean(taskContextId)
+  const composerErrorText = sendError || botError || error || transcript.error
   const composerContextSlot = (
     <>
+      {composerErrorText && (
+        <div
+          role="alert"
+          data-testid="team-chat-error-banner"
+          className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-danger-surface text-danger-fg border border-danger-fg/30"
+        >
+          <span className="break-words">{composerErrorText}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {sendError && (
+              <button
+                type="button"
+                onClick={() => void handleSend(hasUncertain)}
+                disabled={sending}
+                data-testid="team-retry-send"
+                className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
+              >
+                {hasUncertain
+                  ? uncertainAttempts.length > 1
+                    ? `核对结果（${uncertainAttempts.length}）`
+                    : '核对结果'
+                  : '重试'}
+              </button>
+            )}
+            {botError && (
+              <button
+                type="button"
+                onClick={() => useBotStore.setState({ error: null })}
+                className="underline cursor-pointer"
+              >
+                关闭
+              </button>
+            )}
+            {!sendError && (
+              <button
+                type="button"
+                onClick={() => void useTeamStore.getState().refresh()}
+                className="underline cursor-pointer"
+              >
+                重试同步
+              </button>
+            )}
+            {sendError && !hasUncertain && (
+              <button
+                type="button"
+                onClick={() => useTeamStore.getState().clearSendFeedback()}
+                aria-label="关闭发送错误"
+                className="cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {!hasAgent && !engineNoticeDismissed && (
+        <div
+          data-testid="team-runtime-unconfigured"
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-warning-fg/30 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg"
+        >
+          <CircleAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1">管家尚未配置 AI 引擎。发言会先保存在群里，Manager 还不能回复。</span>
+          <button
+            type="button"
+            onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
+            className="underline cursor-pointer shrink-0"
+          >
+            继续配置
+          </button>
+          <button
+            type="button"
+            onClick={() => setEngineNoticeDismissed(true)}
+            aria-label="关闭引擎配置提示"
+            className="cursor-pointer shrink-0"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+      {extrasVisible && (
+        <>
       <div className="flex flex-wrap items-center gap-2 text-[11px]" data-testid="team-audience-control">
         <span className="text-fg-muted">当前受众</span>
         <button
@@ -468,30 +558,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           回复或引用的消息受众更窄，输入框已锁定为{composerAudienceLabel(audienceFloor)}。
         </p>
       )}
-      {!hasAgent && !engineNoticeDismissed && (
-        <div
-          data-testid="team-runtime-unconfigured"
-          role="status"
-          className="flex items-center gap-2 rounded-lg border border-warning-fg/30 bg-warning-surface px-2.5 py-1.5 text-[11px] text-warning-fg"
-        >
-          <CircleAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1">管家尚未配置 AI 引擎，发言会先保存在群里。</span>
-          <button
-            type="button"
-            onClick={() => void useRuntimeSetupStore.getState().resumeOnboarding(projectId)}
-            className="underline cursor-pointer shrink-0"
-          >
-            继续配置
-          </button>
-          <button
-            type="button"
-            onClick={() => setEngineNoticeDismissed(true)}
-            aria-label="关闭引擎配置提示"
-            className="cursor-pointer shrink-0"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
+        </>
       )}
       {replyToId && (
         <div className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-surface border border-border text-fg-subtle">
@@ -555,6 +622,15 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
     <div className="relative flex items-center gap-1.5 flex-wrap min-w-0">
       <button
         type="button"
+        data-testid="team-composer-extras"
+        onClick={() => setComposerExtrasOpen((open) => !open)}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
+      >
+        {composerExtrasOpen ? '收起选项' : '更多选项'}
+      </button>
+      {extrasVisible && (
+      <button
+        type="button"
         onClick={() => {
           if (composerAudience === 'private') return
           setMentionMenuOpen((open) => !open)
@@ -569,7 +645,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         </span>
         <span aria-hidden="true">▾</span>
       </button>
-      {selectedMentionIds.map((id) => {
+      )}
+      {extrasVisible && selectedMentionIds.map((id) => {
         const m = members.find((member) => member.id === id)
         const label = m ? m.displayName + (m.shortId ? ' #' + m.shortId : '') : '已失效成员'
         return (
@@ -589,7 +666,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           </span>
         )
       })}
-      {selectedMentionIds.length > 0 && (
+      {extrasVisible && selectedMentionIds.length > 0 && (
         <label
           data-testid="team-request-reply-toggle"
           className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md border border-border bg-surface text-fg-subtle cursor-pointer select-none"
@@ -603,25 +680,38 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           请求回复
         </label>
       )}
-      {taskContextId || taskPickerOpen ? (
-        <select
-          value={taskContextId ?? ''}
-          onChange={(e) => {
-            const next = e.target.value || null
-            useTeamStore.getState().setTaskContext(next)
-            if (!next) setTaskPickerOpen(false)
-          }}
-          aria-label="关联任务（可选）"
-          className="text-[11px] rounded-md bg-surface border border-border px-2 py-1 text-fg-subtle"
+      {extrasVisible && taskPickerOpen ? (
+        <div
+          data-testid="team-task-picker"
+          className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
         >
-          <option value="">不关联任务</option>
+          <button
+            type="button"
+            onClick={() => {
+              useTeamStore.getState().setTaskContext(null)
+              setTaskPickerOpen(false)
+            }}
+            className="w-full text-left text-xs px-2 py-1 rounded-md text-fg-subtle hover:bg-hover cursor-pointer"
+          >
+            不关联任务
+          </button>
           {projectTasks.map((t) => (
-            <option key={t.id} value={t.id}>
-              关联：{t.title.slice(0, 24)}
-            </option>
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                useTeamStore.getState().setTaskContext(t.id)
+                setTaskPickerOpen(false)
+              }}
+              className={`w-full text-left text-xs px-2 py-1 rounded-md cursor-pointer ${
+                taskContextId === t.id ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
+              }`}
+            >
+              {t.title}
+            </button>
           ))}
-        </select>
-      ) : projectTasks.length > 0 ? (
+        </div>
+      ) : extrasVisible && projectTasks.length > 0 ? (
         <button
           type="button"
           onClick={() => setTaskPickerOpen(true)}
@@ -632,7 +722,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         </button>
       ) : null}
 
-      {mentionMenuOpen && (
+      {extrasVisible && mentionMenuOpen && (
         <div
           data-testid="team-mention-menu"
           className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
@@ -680,49 +770,11 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
 
   const composerFooterSlot = (
     <div className="max-w-[780px] mx-auto w-full space-y-1.5">
-      {sendError && (
-        <div className="space-y-1">
-          {sendError ? (
-            <div
-              role="alert"
-              data-testid="team-send-error"
-              className="flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-danger-surface text-danger-fg border border-danger-fg/30"
-            >
-              <span className="flex items-center gap-1.5 min-w-0">
-                <CircleAlert className="w-3.5 h-3.5 shrink-0" />
-                <span className="break-words">{sendError}</span>
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void handleSend(hasUncertain)}
-                  disabled={sending}
-                  data-testid="team-retry-send"
-                  className="px-2 py-0.5 rounded border border-danger-fg/40 underline cursor-pointer disabled:opacity-50"
-                >
-                  {hasUncertain
-                    ? uncertainAttempts.length > 1
-                      ? `核对结果（${uncertainAttempts.length}）`
-                      : '核对结果'
-                    : '重试'}
-                </button>
-                {!hasUncertain && (
-                  <button
-                    type="button"
-                    onClick={() => useTeamStore.getState().clearSendFeedback()}
-                    aria-label="关闭发送错误"
-                    className="cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : lastReceipt ? (
+      {!sendError && lastReceipt && receiptSummaryText && lastReceipt.displaySurface === 'task' ? (
             <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted" data-testid="team-receipt">
               <span className="min-w-0 break-words">{receiptSummaryText}</span>
               <div className="flex items-center gap-2 shrink-0">
-                {lastReceipt.displaySurface === 'task' && lastSentTaskId && (
+                {lastSentTaskId && (
                   <button
                     type="button"
                     onClick={() => openTeamTaskOnBoard(lastSentTaskId)}
@@ -743,9 +795,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
                 </button>
               </div>
             </div>
-          ) : null}
-        </div>
-      )}
+      ) : null}
     </div>
   )
 
@@ -863,34 +913,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
         </div>
       </header>
 
-      {(botError || error || transcript.error) && (
-        <div
-          role="alert"
-          data-testid="team-chat-error-banner"
-          className="px-4 py-1.5 border-b border-border bg-danger-surface text-[11px] text-danger-fg flex items-center justify-between gap-2 shrink-0"
-        >
-          <span className="break-words">{botError || error || transcript.error}</span>
-          <div className="flex items-center gap-2 shrink-0">
-            {botError && (
-              <button
-                type="button"
-                onClick={() => useBotStore.setState({ error: null })}
-                className="underline cursor-pointer"
-              >
-                关闭
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void useTeamStore.getState().refresh()}
-              className="underline cursor-pointer"
-            >
-              重试同步
-            </button>
-          </div>
-        </div>
-      )}
-
       <ConversationErrorBoundary>
         <Transcript
           projectId={projectId}
@@ -927,7 +949,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             </div>
           ) : (
             <div className="py-10 text-center space-y-2 text-xs text-fg-muted">
-              <p>当前筛选没有匹配消息。</p>
+              <p>{projectGroupFilterEmptyLabel(messageFilter)}</p>
               <button type="button" onClick={() => setMessageFilter('all')} className="underline cursor-pointer">
                 查看全部消息
               </button>
@@ -954,7 +976,7 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
             contextSlot={composerContextSlot}
             toolbarSlot={composerToolbarSlot}
             footerSlot={composerFooterSlot}
-            placeholder="发消息到项目聊天（Enter 发送，Shift+Enter 换行）"
+            placeholder={`发给${displayBotName}…（Enter 发送，Shift+Enter 换行）`}
           />
         </div>
       </div>

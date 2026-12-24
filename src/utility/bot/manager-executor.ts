@@ -63,6 +63,10 @@ import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { getManagerSettings } from '../db/manager-policy'
+import {
+  createMemberWorkTurn,
+  pumpMemberWorkInquiries
+} from '../db/member-work-turns'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import {
@@ -91,7 +95,8 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'team_member_invite',
   'team_member_deactivate',
   'propose_work_order',
-  'record_metrics'
+  'record_metrics',
+  'assign_member_work'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -447,6 +452,14 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           if (targetRef !== action.payload.memberId) return null
           return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
         }
+        case 'assign_member_work': {
+          if (action.payload.taskId) {
+            if (targetRef !== action.payload.taskId) return null
+            return resolveTask(action.payload.taskId)?.projectId ?? null
+          }
+          if (targetRef !== action.payload.memberId) return null
+          return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
+        }
         case 'request_approval':
         case 'propose_memory': {
           if (targetRef === projectId) return projectId
@@ -473,6 +486,16 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
         case 'team_member_invite':
           return targetRef === projectId ? 0 : null
         case 'team_member_deactivate': {
+          const member = getTeamMemberById(store, action.payload.memberId)
+          return member && member.projectId === projectId && targetRef === member.id
+            ? teamMemberVersion(member)
+            : null
+        }
+        case 'assign_member_work': {
+          if (action.payload.taskId) {
+            const task = resolveTask(action.payload.taskId)
+            return task ? managerTaskStateVersion(task) : null
+          }
           const member = getTeamMemberById(store, action.payload.memberId)
           return member && member.projectId === projectId && targetRef === member.id
             ? teamMemberVersion(member)
@@ -964,6 +987,51 @@ function performManagerAction(
     case 'team_member_deactivate':
       return performTeamMemberDeactivate(options, envelope, action.payload)
 
+    case 'assign_member_work': {
+      const member = getTeamMemberById(store, action.payload.memberId)
+      if (!member || member.projectId !== projectId || member.status !== 'active' || member.kind !== 'agent') {
+        throw new Error('目标成员不存在、已停用或不属于当前项目')
+      }
+      if (action.payload.kind === 'task' || action.payload.taskId) {
+        const taskId = action.payload.taskId
+        if (!taskId) throw new Error('任务派发必须绑定已确认任务')
+        const task = taskForAction(store, projectId, { ...envelope, action: { kind: 'dispatch_task', payload: { taskId } } })
+        assertExpectedVersion(store, projectId, envelope, managerTaskStateVersion(task))
+        if (task.status !== 'todo') {
+          throw new Error(`任务「${task.title}」当前为 ${task.status}，只有 todo 任务可以派发`)
+        }
+        if (!findConfirmedPlanForTask(store, projectId, task.id)) {
+          throw new Error(`任务「${task.title}」不在任何已确认计划中，不能自动派发`)
+        }
+        if (!dependencySatisfied(store, task)) {
+          throw new Error(`任务「${task.title}」的上游任务尚未完成，不能提前派发`)
+        }
+        if (!automaticRunAllowed(store, task)) {
+          throw new Error(`任务「${task.title}」当前不满足自动执行条件：${nonAutomaticReason(task)}`)
+        }
+        const turn = createMemberWorkTurn(store, {
+          projectId,
+          memberId: member.id,
+          managerActionId: envelope.actionId,
+          kind: 'task',
+          taskId: task.id,
+          title: action.payload.title || task.title,
+          instructionText: action.payload.instruction
+        })
+        return applied(`已安排「${member.displayName}」执行任务「${task.title}」（回合 ${turn.id}），启动顺序由调度器决定`, true)
+      }
+      const turn = createMemberWorkTurn(store, {
+        projectId,
+        memberId: member.id,
+        managerActionId: envelope.actionId,
+        kind: 'inquiry',
+        taskId: action.payload.taskId ?? null,
+        title: action.payload.title,
+        instructionText: action.payload.instruction
+      })
+      return applied(`已向「${member.displayName}」发出问询回合 ${turn.id}。问询不能改执行状态、发布或花费。`, false)
+    }
+
     default: {
       const exhaustive: never = action
       throw new Error(`未知的管理动作类型：${JSON.stringify(exhaustive)}`)
@@ -1057,7 +1125,7 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
       '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账；' +
       'team_member_invite 受控邀请/复用成员（只写成员记录，不分配浏览器 Tab、不建 scope/租约、不启动推理），' +
       'team_member_deactivate 按 wait/handoff/cancel 处理在途后停用成员。',
-    execute(envelope) {
+    async execute(envelope) {
       const validated = validateManagerActionForHost(projectId, envelope, host)
       if (!validated.ok) {
         return {
@@ -1160,6 +1228,9 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         })
         if (receipt.status === 'applied' && wakeWorkflow) {
           options.startWorkflow?.(projectId)
+        }
+        if (receipt.status === 'applied' && safeEnvelope.action.kind === 'assign_member_work' && safeEnvelope.action.payload.kind === 'inquiry') {
+          await pumpMemberWorkInquiries(store, projectId)
         }
         return receipt
       } catch (err) {

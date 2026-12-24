@@ -119,7 +119,8 @@ describe('复审1/5/6：群转私聊动作一清引用、目录单源与群 bot.
     })
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
     expect(html).toContain('目录群名')
-    expect(html).toContain('发给：目录管家')
+    expect(html).toContain('发给目录管家…')
+    expect(html).not.toContain('发给：目录管家')
   })
 
   it('动作一 openMemberChat 清掉该私聊旧 staged quote，不影响其他私聊暂存引用', () => {

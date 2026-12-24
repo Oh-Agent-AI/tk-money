@@ -87,6 +87,7 @@ import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
 import { syncWorkflowRuns } from './workflow-run-sync'
 import { getManagerSettings } from '../db/manager-policy'
+import { replayUnconfirmedMemberWorkTurns } from '../db/member-work-turns'
 import {
   claimManagerEvents,
   completeManagerEvents,
@@ -575,6 +576,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
     if (!getManagerSettings(store, projectId).enabled) {
       return { status: 'empty', eventIds: [], remainingPending: 0, error: 'Manager 未开启' }
     }
+    replayUnconfirmedMemberWorkTurns(store, projectId)
     if (store.getBotState(projectId)?.paused) {
       return {
         status: 'empty',

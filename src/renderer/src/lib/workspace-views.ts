@@ -22,7 +22,7 @@ export const VIEW_EMOJI: Record<MainWorkspaceView, string> = {
 }
 
 /** 项目内的工作面，按左栏与顶栏菜单共用的顺序排列。旧 chat 视图不再作为入口。 */
-export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board', 'agent-session']
+export const PROJECT_VIEWS: MainWorkspaceView[] = ['project-team', 'project-board']
 
 /** 项目外的全局工作面 */
 export const GLOBAL_VIEWS: MainWorkspaceView[] = ['global-board', 'asset-library']

@@ -1857,9 +1857,9 @@ function uncertainGroupTeamReceipt(
 
 /**
  * E1 TEAM_SEND 薄路由封装（不改写 sendTeamMessage 语义）：
- * - 任务内评论/回复、显式 requestReply / ask、非默认用户作者：原样走 sendTeamMessage，零管家调用；
- * - 群里用户普通发言：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
- *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；
+ * - 任务内评论/回复、notice、非默认用户作者：原样走 sendTeamMessage，零管家调用；
+ * - 群里用户普通发言，包括残留的 @成员 文本：宿主派生作者与 principalId，先落幂等占位行并校验 payloadHash，再经 bot.sendIdempotent 路由给管家
+ *   （测试 fake 未提供 sendIdempotent 时回退 bot.send）；@ 不再创建成员投递；
  * - 路由账本记录在 chat_send_requests(channel='team')：已完成返回原回执；未越过模型派发边界的失败可用同 clientRequestId
  *   安全继续（team_message、bot user 消息与 team_changes 均不重复）；已派发后回执未知返回 sendState='uncertain' +
  *   reasonCode='DISPATCH_RECEIPT_UNKNOWN' 且不再调用模型；同 ID 异 payload 仍抛 REQUEST_CONFLICT。
@@ -1889,38 +1889,11 @@ export async function routeTeamSend(
     }
     if (!inheritedTaskId) inheritedTaskId = parentTaskId
   }
-  const mentionIds = send.mentionIds ?? []
-  const mentionsOnlyManagerOrNone = mentionIds.every((id) => id === team.manager.id)
-  const mentionsManagerExplicitly = mentionIds.includes(team.manager.id)
-  const requestReplyExplicitlyOff = send.requestReply === false && mentionIds.length > 0
   const isUserAuthor = authorMemberId === null || authorMemberId === team.user.id
-  const isGroupUserUtterance = !inheritedTaskId
-    && send.mode !== 'notice'
-    && mentionsOnlyManagerOrNone
-    && isUserAuthor
-    && !requestReplyExplicitlyOff
-    && (
-      (send.mode !== 'ask' && send.requestReply !== true)
-      || (mentionsManagerExplicitly && send.requestReply !== false)
-    )
-
-  const dedupedMentions = [...new Set(mentionIds)]
-  const mixedAgentTargetIds = dedupedMentions.filter((id) => {
-    if (id === team.manager.id || id === authorMemberId) return false
-    const row = store.db
-      .prepare('SELECT kind, status, project_id FROM team_members WHERE id = ?')
-      .get(id) as { kind?: string; status?: string; project_id?: string } | undefined
-    return Boolean(row && row.project_id === send.projectId && row.kind === 'agent' && row.status === 'active')
-  })
-  const wantsDirectedReply = send.requestReply === true || send.mode === 'ask'
-  const isMixedManagerAgentRoute = !inheritedTaskId
-    && send.mode !== 'notice'
-    && isUserAuthor
-    && mentionsManagerExplicitly
-    && !requestReplyExplicitlyOff
-    && wantsDirectedReply
-    && mixedAgentTargetIds.length > 0
-  const usesBotGroupRoute = isGroupUserUtterance || isMixedManagerAgentRoute
+  // 项目聊天里的普通用户发言，包括残留的 @成员 文本，都交给管家；@ 不再作为派发主路径。
+  const usesBotGroupRoute = !inheritedTaskId && send.mode !== 'notice' && isUserAuthor
+  const isMixedManagerAgentRoute = false
+  const mixedAgentTargetIds: string[] = []
 
   if (!usesBotGroupRoute) {
     return sendTeamMessage(store, {
@@ -2079,18 +2052,26 @@ export async function routeTeamSend(
         return receipt
       }
 
+      const settleManagerReceipt = (base: TeamReceipt): TeamReceipt => {
+        // 管家已接手这次发言时，不再因为 ask / requestReply 且没有成员投递而返回 needs_target。
+        if (base.status !== 'needs_target' || base.deliveryIds.length > 0) return base
+        const { reasonCode: _ignored, ...rest } = base
+        return { ...rest, status: 'stored' }
+      }
+
       const withMixedReceipts = (
         base: TeamReceipt,
         managerItem: MemberRouteReceipt
       ): TeamReceipt => {
-        if (!isMixedManagerAgentRoute) return base
-        const agentItems = listMemberRouteReceipts(store, send.projectId, base.messageId)
+        const settled = settleManagerReceipt(base)
+        if (!isMixedManagerAgentRoute) return settled
+        const agentItems = listMemberRouteReceipts(store, send.projectId, settled.messageId)
           .filter((item) => item.route === 'team_delivery')
-        return { ...base, memberReceipts: [managerItem, ...agentItems] }
+        return { ...settled, memberReceipts: [managerItem, ...agentItems] }
       }
 
       const uncertainMixedReceipt = (reason?: string): TeamReceipt => {
-        const base = uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId)
+        const base = settleManagerReceipt(uncertainGroupTeamReceipt(store, readPlaceholder(), send.clientRequestId))
         const managerItem = buildManagerRouteReceiptItem(store, send.projectId, {
           status: 'uncertain',
           reasonCode: 'DISPATCH_RECEIPT_UNKNOWN',
