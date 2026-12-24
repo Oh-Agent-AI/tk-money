@@ -473,7 +473,7 @@ export function createMemberProfileRepository(
       const member = assertEditableMember(input.projectId, input.memberId, 'canChangeRuntime')
       if (member.kind === 'manager') {
         const version = ensureOrchestratorConfigState(store, input.projectId)
-        if (input.expectedRevision !== undefined && input.expectedRevision !== version) {
+        if (input.expectedRevision === undefined || input.expectedRevision !== version) {
           failMember('MEMBER_REVISION_CONFLICT', 'Manager 配置已在其他位置修改，请刷新后重试（版本冲突）', {
             expectedRevision: input.expectedRevision,
             actualRevision: version
@@ -481,7 +481,7 @@ export function createMemberProfileRepository(
         }
         const result = updateOrchestratorConfig(store, {
           projectId: input.projectId,
-          expectedConfigVersion: input.expectedRevision ?? version,
+          expectedConfigVersion: input.expectedRevision,
           runtimeId: input.runtimeId,
           modelOverride: input.modelOverride,
           effort: input.effort,

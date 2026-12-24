@@ -94,6 +94,7 @@ export interface TeamMessageView {
   artifactRefs: WorkerMessageArtifactRef[]
   publishedToProjectAt: string | null
   createdAt: string
+  clientRequestId?: string | null
   /** 关联的原 bot_messages.id；bot_message 投影的正文、计划卡与按钮状态均只读投影原行 */
   botMessageId?: string | null
   botKind?: BotMessageKind | null

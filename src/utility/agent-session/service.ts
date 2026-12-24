@@ -35,6 +35,8 @@ import {
   AgentSessionEventRecord
 } from '../../shared/contracts'
 import type { AdeStore } from '../db/store'
+import { withTransaction } from '../db/store-shared'
+import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
 import type {
   CliResumeRuntimeId,
   CliResumeSessionOptions
@@ -813,6 +815,13 @@ export class AgentSessionService {
       this.close(existing.id)
       existing = undefined
     }
+    if (existing) {
+      for (const sibling of listActiveMatches()) {
+        if (sibling.id === existing.id) continue
+        if (this.hasActiveUserTurn(sibling.id)) continue
+        this.close(sibling.id)
+      }
+    }
 
     // Runtime 变化时旧会话不在 runtimeId 过滤结果里，仍须关掉同 context_key 的旧总控会话。
     if (!memberId && contextKey && surface === 'bot' && !input.fresh) {
@@ -833,19 +842,38 @@ export class AgentSessionService {
       }
     }
 
-    let record =
-      existing ??
-      this.store.createAgentSession({
-        projectId: input.projectId,
-        agentRole: input.agentRole,
-        runtimeId,
-        modelOverride: input.modelOverride ?? null,
-        effort: input.effort ?? null,
-        endpointId: input.endpointId ?? null,
-        surface
-      })
-
-    if (memberId && contextKey) {
+    let record = existing
+    if (!record) {
+      try {
+        record = withTransaction(this.store, () => {
+          const created = this.store.createAgentSession({
+            projectId: input.projectId,
+            agentRole: input.agentRole,
+            runtimeId,
+            modelOverride: input.modelOverride ?? null,
+            effort: input.effort ?? null,
+            endpointId: input.endpointId ?? null,
+            surface
+          })
+          if (memberId && contextKey) {
+            setAgentSessionMemberBinding(this.store, created.id, memberId, contextKey)
+            ensureTeamContext(this.store, {
+              projectId: input.projectId,
+              memberId,
+              contextKey,
+              adeSessionId: created.id,
+              ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+              ...(input.runId !== undefined ? { runId: input.runId } : {})
+            })
+          } else if (!memberId && contextKey) {
+            setAgentSessionMemberBinding(this.store, created.id, null, contextKey)
+          }
+          return this.store.getAgentSession(created.id)!
+        })
+      } catch (error) {
+        throw error
+      }
+    } else if (memberId && contextKey) {
       setAgentSessionMemberBinding(this.store, record.id, memberId, contextKey)
       ensureTeamContext(this.store, {
         projectId: input.projectId,
@@ -859,6 +887,10 @@ export class AgentSessionService {
     } else if (!memberId && contextKey) {
       setAgentSessionMemberBinding(this.store, record.id, null, contextKey)
       record = this.store.getAgentSession(record.id)!
+    }
+
+    if (!record) {
+      throw new Error('会话打开失败：没有可复用或新建的会话')
     }
 
     await this.ensureSession(
@@ -943,6 +975,12 @@ export class AgentSessionService {
       })
     }
 
+    const hostParentTurnId = !input.parentSessionId && !input.parentTurnId
+      ? (currentTurnId(run.projectId) ?? currentDelegatedTurn(run.projectId))
+      : null
+    const parentSessionId = input.parentSessionId
+    const parentTurnId = input.parentTurnId ?? hostParentTurnId
+
     const existingLink = this.store.getAgentSessionRunLink(run.id)
     if (existingLink) {
       if (input.sessionId !== undefined && input.sessionId !== existingLink.sessionId) {
@@ -979,12 +1017,12 @@ export class AgentSessionService {
       this.assertRunSessionOwner(session, run)
       assertSessionMemberMatch(session)
       syncMemberBinding(session)
-      if (input.parentSessionId || input.parentTurnId) {
+      if (parentSessionId || parentTurnId) {
         recordChildSessionLineage(this.store, {
           projectId: run.projectId,
           childSessionId: session.id,
-          ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-          ...(input.parentTurnId ? { parentTurnId: input.parentTurnId } : {})
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(parentTurnId ? { parentTurnId } : {})
         })
       }
       if (input.endpointId !== undefined && (session.endpointId ?? null) !== (input.endpointId || null)) {
@@ -1099,12 +1137,12 @@ export class AgentSessionService {
     }
 
     syncMemberBinding(session)
-    if (input.parentSessionId || input.parentTurnId) {
+    if (parentSessionId || parentTurnId) {
       recordChildSessionLineage(this.store, {
         projectId: run.projectId,
         childSessionId: session.id,
-        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-        ...(input.parentTurnId ? { parentTurnId: input.parentTurnId } : {})
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentTurnId ? { parentTurnId } : {})
       })
     }
     session = this.store.getAgentSession(session.id) ?? session

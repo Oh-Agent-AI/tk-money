@@ -75,9 +75,13 @@ export function updateBotProfile(store: AdeStore, input: UpdateBotProfileInput):
   }
   return withTransaction(store, () => {
     const current = getOrchestratorConfig(store, input.projectId)
+    const expectedConfigVersion = input.expectedConfigVersion ?? current.configVersion
+    if (input.expectedConfigVersion !== undefined && input.expectedConfigVersion !== current.configVersion) {
+      throw new Error('Manager 配置版本冲突')
+    }
     const result = updateOrchestratorConfig(store, {
       projectId: input.projectId,
-      expectedConfigVersion: current.configVersion,
+      expectedConfigVersion,
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.tagline !== undefined ? { tagline: input.tagline } : {}),
       ...(input.instructions !== undefined ? { instructions: input.instructions } : {})

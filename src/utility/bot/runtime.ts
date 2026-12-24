@@ -74,7 +74,14 @@ import {
   readableAudiences,
   type MessageAudience
 } from '../../shared/orchestrator-audience'
-import { currentTurnAudience, runWithTurnAudience } from './turn-audience'
+import {
+  clearDelegatedTurn,
+  currentTurnAudience,
+  currentTurnId,
+  rememberDelegatedTurn,
+  runWithTurnAudience,
+  runWithTurnId
+} from './turn-audience'
 import { collectRecentWindowBotIds } from './context'
 import { emitTeamChangedHint } from '../db/team-deliveries'
 import { syncTeamMemoryTrigger } from '../db/team-memory-jobs'
@@ -377,6 +384,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
   }
 
   function scheduleFromManagerAction(projectId: string): void {
+    const turnId = currentTurnId(projectId)
+    if (turnId) rememberDelegatedTurn(projectId, turnId)
     requestWorkflowScheduling(projectId)
   }
 
@@ -447,6 +456,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         }
       })
       .finally(() => {
+        if (!wf.rescanRequested && !wf.resumeRequested) clearDelegatedTurn(projectId)
         let managerEnabled = false
         try {
           managerEnabled = getManagerSettings(store, projectId).enabled
@@ -521,7 +531,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
           ensureWorkflow(targetProjectId).failureCounts.delete(taskId)
         }
       })
-      return runner.run({
+      rememberDelegatedTurn(targetProjectId, turnId)
+      return runWithTurnId(targetProjectId, turnId, () => runner.run({
         projectId: targetProjectId,
         text: eventText,
         binding,
@@ -531,7 +542,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
         ...(longRun
           ? { budgetOverride: longRun.budget, onCheckpoint: longRun.onCheckpoint }
           : {})
-      })
+      }))
     }
   })
 
@@ -1087,7 +1098,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
                 auditStaleManagerTurnLease(store, projectId, turnId)
                 throw new Error('MANAGER_LEASE_STALE')
               }
-              return runner.run({
+              rememberDelegatedTurn(projectId, turnId)
+              return runWithTurnId(projectId, turnId, () => runner.run({
                 projectId,
                 text: buildPromptText(),
                 binding,
@@ -1102,7 +1114,7 @@ export function createBotRuntime(options: BotRuntimeOptions) {
                 },
                 onModelNotStarted: coreHooks?.onModelNotStarted,
                 ...(planOptions?.teamSourceMessageId ? { teamSourceMessageId: planOptions.teamSourceMessageId } : {})
-              })
+              }))
             })
         )
         const outcome = managerTurnOutcome(result)

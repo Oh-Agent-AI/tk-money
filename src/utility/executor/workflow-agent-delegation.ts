@@ -20,6 +20,7 @@
  * 图内不得新建经营 Task；协调器怎么调用本端口（取消信号、拒绝后的账本处理）由宿主装配层负责。
  */
 import { mkdirSync } from 'node:fs'
+import { currentDelegatedTurn, currentTurnId } from '../bot/turn-audience'
 import { join } from 'node:path'
 import type {
   AgentRun,
@@ -213,11 +214,13 @@ export class WorkflowAgentDelegationPort implements AdeExecutionPort {
     // 会话服务要求登记的 workDir 必须已存在：先建目录再打开会话
     mkdirSync(this.runWorkDir(runId), { recursive: true })
     try {
+      const parentTurnId = currentTurnId(task.projectId) ?? currentDelegatedTurn(task.projectId)
       session = await this.sessions.openForRun({
         runId,
         inputVersion: this.inputVersionOf(request),
         configurationFingerprint: `workflow-agent-delegation/v1:${runtimeId}`,
-        workDir: this.runWorkDir(runId)
+        workDir: this.runWorkDir(runId),
+        ...(parentTurnId ? { parentTurnId } : {})
       })
     } catch (error) {
       if (signal) signal.removeEventListener('abort', onExternalAbort)
