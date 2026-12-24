@@ -189,7 +189,15 @@
   - `thead`/`tbody`/`tr` 默认带 `bg-muted/80`、`divide-border` 等非本仓令牌；`h1`–`h6` 默认页面级字号。
 - 传 `rehypePlugins: []` 可去掉默认的 sanitize/harden，协议白名单改由我们自己的 `a`/`img` 覆盖实现（保留 harden 时非法链接会被渲染成英文 `[blocked]`）。Markdown 只能产出 `a`/`img` 两类带 URL 的元素，两者都被覆盖。
 - CJK 插件可用：`plugins: { cjk }`（`import { cjk } from '@streamdown/cjk'`）。
-- **未验证**：打包体积增量；Streamdown 自带 Tailwind 类在本应用是否需要 `@source` 声明、以及其 shadcn 变量依赖的实际影响。
+- **打包体积（实测 2026-12-24）**：渲染层主包 2,326.24 KiB → 3,282.73 KiB（+956.49 KiB，+41.1%），gzip 435.77 KiB → 648.94 KiB（+213.17 KiB，+48.9%）；CSS 88,227 → 88,729 字节（+502 字节）。基线为 `f97f641`（无 `ChatMarkdown` 源码）独立工作树构建，两侧同一 electron-vite 版本。
+- **样式影响（实测）**：主包 CSS 只新增 8 条规则——7 条来自本仓组件覆盖类（`my-0.5` / `my-2` / `align-middle` / `whitespace-pre` / `italic` / `line-through` / `text-[length:var(--chat-text-body)]`），1 条 `:where(.divide-border > :not(:last-child))` 来自 Streamdown 默认类。Tailwind 确实扫描到了 `node_modules/streamdown`，但只有本仓令牌存在的类会生成，`bg-muted/80` 因缺 `--color-muted` 未生成。本阶段组件全量覆盖，不依赖 Streamdown 自带样式；P2 若启用其自带代码块按钮 / 语法高亮 / 图表，需先补令牌或显式 `@source`。
+- **真机验收（2026-12-24，隔离 profile 真实 Electron + `cli_mcode` Runtime，两轮，产物在 `artifacts/chat-markdown-2026-12-24/`，不入库）**
+  - 第 1 轮：实时与落库都渲染出 `ul` / `table`（落在 `overflow-x-auto` 容器）/ `pre`；`https` 链接带 `target="_blank"` + `rel="noopener noreferrer"`；`javascript:` 链接降级为纯文本；无 `img`、无 `link[rel=preload]`、无 `script`；页面与控制台零错误。
+  - 第 2 轮：`h2` / `strong` / `ol` / `ul` / `blockquote` / `del` / 任务列表复选框 / 表格 / 围栏代码块全部产出；`mailto:` 放行、`javascript:` 降级、远程图片降级为带 alt 的链接（无 `img`、无 preload）；**实时预览与落库正文 `innerText` 与 `textContent` 逐字一致**（133 字符）；实时根带 `data-streaming="true"`，落库根无该属性。
+  - 流式增量：200ms 轮询观测到正文长度 2 → 28 → 70 → 133，`h2` 先出现、`strong` 与表格/代码块随后出现。粗粒度观测，**不构成帧预算结论**。
+  - 代码块无复制/下载按钮与行号（组件覆盖所致）；整条消息的悬停复制仍在。
+  - 落库正文外层还有 `ChatMessageSurface` 的 `chat-body` 包裹（既有实现），DOM 中 `.chat-body` 会嵌套两层，不是重复渲染。
+- **未验证**：真机未观测 `data:` / `file:` 链接与原始 HTML 注入（由 `chat-markdown.test.ts` 16 项 SSR 用例覆盖）；长文本截断边界（>64KB）与流式帧预算未压测；本轮未重跑全量 `pnpm test`（合并回归已单独定性）。
 
 **风险**　新增依赖与包体积；与现有 `chat-components.test.ts` 的静态渲染断言需要复核。
 
@@ -250,7 +258,7 @@
 **验收**　9 个聊天相关测试文件 104 项通过；真机脚本确认状态行 `border-width: 0px`、署名每组一次、页面与控制台零错误。
 
 ### P1（建议下一批）
-1. Markdown 渲染（落库 + 流式同一渲染器）。
+1. Markdown 渲染（落库 + 流式同一渲染器）。**已完成（2026-12-24）**：16 项 SSR 用例 + 两轮真机脚本，逐字一致与安全不变量均通过，见 §9。
 2. 稳定 streaming id + 「已到达即隐藏」去重，保留重叠裁剪兜底。
 3. 工具行按回合折叠。
 4. 滚动：按帧合并布局读取、跟随阈值参数化。
@@ -281,7 +289,7 @@
 
 ## 16. 待确认的产品选择
 
-1. **Markdown 渲染器**：已定为成熟库（`react-markdown` + `remark-gfm` + `remark-breaks`），见 §9；打包体积影响待实测。
+1. **Markdown 渲染器**：已定为 Streamdown（`streamdown@2.8.4` + `@streamdown/cjk` + `remark-gfm` + `remark-breaks`），见 §9；打包体积已实测（渲染层 gzip +213.17 KiB）。是否需要按需拆包以缩小首屏体积，待定。
 2. **工具行**：默认折叠成「本回合 N 次工具调用」，还是保持平铺？
 3. **虚拟化**：是否纳入 P2？取决于典型会话的消息量级（当前无观测数据）。
 4. **思考时长**：是否需要？若需要，宿主要提供每段思考的 duration。
