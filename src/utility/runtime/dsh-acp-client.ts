@@ -77,6 +77,12 @@ const DEFAULT_START_TIMEOUT_MS = 30_000
 const REMOTE_TURN_SETTLE_WAIT_MS = 10_000
 /** 显式关闭原生会话的等待上限 */
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000
+/**
+ * start() 失败清理拍进程树快照的等待上限：POSIX 的 ps 很快（1s 足够）；Windows 的
+ * PowerShell + CIM 枚举冷启动实测 2.6~3.4s（见 run-controller 的超时说明），1s 会让
+ * 快照停在 complete=false，之后 waitForExitConfirmed 即使进程已回收也永远 fail-closed。
+ */
+const FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS = process.platform === 'win32' ? 10_000 : 1_000
 
 /** 本驱动泛化支持的 ACP 运行时；文件名里的 DSH 只是历史原因 */
 export type DshAcpRuntimeId = 'cli_dsh' | 'cli_mcode' | 'cli_agy' | 'cli_kimi'
@@ -1296,7 +1302,7 @@ export class DshAcpSession {
       return
     }
     try {
-      await this.prepareStopTreeSnapshot({ timeoutMs: 1_000 })
+      await this.prepareStopTreeSnapshot({ timeoutMs: FAILED_START_TREE_SNAPSHOT_TIMEOUT_MS })
     } catch (error) {
       this.log(
         `[${new Date().toISOString()}] [start-cleanup] snapshot failed: ${error instanceof Error ? error.message : String(error)}\n`

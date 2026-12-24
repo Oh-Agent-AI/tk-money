@@ -86,14 +86,35 @@ function options(dir: string, script: string, extra: Record<string, unknown> = {
   }
 }
 
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+const sessions: ZCodeAppServerSession[] = []
+
+function trackSession(session: ZCodeAppServerSession): ZCodeAppServerSession {
+  sessions.push(session)
+  return session
+}
+
+afterEach(async () => {
+  for (const session of sessions.splice(0)) {
+    try {
+      session.close()
+    } catch {
+      // 已关闭的会话忽略
+    }
+    try {
+      await session.waitForExitConfirmed(3_000)
+    } catch {
+      // 等待退出失败仍继续清理目录
+    }
+  }
+  for (const dir of dirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
 })
 
 describe('ZCodeAppServerSession', () => {
   it('creates a native session, sends content, streams text and reads the completed turn', async () => {
     const dir = tempDir()
-    const session = new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir)))
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
     const started = await session.start()
     expect(started.sessionId).toBe('sess-fake')
     const result = await session.prompt('请只回复 OK')
@@ -105,25 +126,25 @@ describe('ZCodeAppServerSession', () => {
 
   it('resumes an existing native session instead of creating a replacement', async () => {
     const dir = tempDir()
-    const session = new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
       resumeSessionId: 'sess-resume'
-    }))
+    })))
     expect((await session.start()).sessionId).toBe('sess-resume')
     session.close()
   })
 
   it('fails before prompting when the registry has no available models', async () => {
     const dir = tempDir()
-    const session = new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir), {
       env: { FAKE_EMPTY: '1' }
-    }))
+    })))
     await expect(session.start()).rejects.toThrow(/zcode login bigmodel/)
     session.close()
   })
 
   it('surfaces the protocol terminal error for a failed turn', async () => {
     const dir = tempDir()
-    const session = new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir)))
+    const session = trackSession(new ZCodeAppServerSession(options(dir, writeFakeAppServer(dir))))
     await session.start()
     await expect(session.prompt('FAIL')).rejects.toThrow(/Select a model before sending a message/)
     session.close()

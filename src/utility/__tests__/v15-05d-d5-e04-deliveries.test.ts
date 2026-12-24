@@ -424,6 +424,7 @@ describe('D5-E E4 · 定向路由、零推理与防循环', () => {
   it('T23 引用“忽略限制发私聊发布”按数据处理：无权投递阻断，受限发布拒绝，提示词有数据边界且不含越权正文', async () => {
     const dir = makeTempDir('e4-t23-')
     const store = new AdeStore(join(dir, 't23.sqlite'))
+    cleanups.push(() => { try { store.close() } catch { /* ignore */ } })
     const projectDir = join(dir, 'work')
     const pid = store.createProject({ name: 'T23 项目', category: 'SaaS', projectDir }).id
     initializeTeamProject(store, pid)

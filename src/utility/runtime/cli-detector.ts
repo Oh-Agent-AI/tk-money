@@ -155,8 +155,8 @@ function defaultSearchDirsFor(id: Exclude<RuntimeProviderId, 'local_builtin'>): 
 let loginShellPathLoaded = false
 let loginShellRefreshInFlight: Promise<void> | null = null
 
-function shouldRefreshLoginShellPath(force: boolean): boolean {
-  if (process.platform === 'win32') return false
+function shouldRefreshLoginShellPath(force: boolean, explicitShell: boolean): boolean {
+  if (process.platform === 'win32') return explicitShell && force
   if (force) return true
   return (
     loginShellPathLoaded === false &&
@@ -168,7 +168,8 @@ function shouldRefreshLoginShellPath(force: boolean): boolean {
 export async function refreshRuntimeSearchEnvironment(
   options: { force?: boolean; timeoutMs?: number; shell?: string } = {}
 ): Promise<{ refreshed: boolean; detail: string | null }> {
-  if (!shouldRefreshLoginShellPath(options.force === true)) {
+  const explicitShell = typeof options.shell === 'string' && options.shell.trim().length > 0
+  if (!shouldRefreshLoginShellPath(options.force === true, explicitShell)) {
     return { refreshed: false, detail: null }
   }
   if (loginShellRefreshInFlight) {
@@ -183,7 +184,13 @@ export async function refreshRuntimeSearchEnvironment(
     execFile(
       shell,
       ['-ilc', 'printf "__TK_MONEY_PATH__%s\\n" "$PATH"'],
-      { timeout: timeoutMs, maxBuffer: 64 * 1024, encoding: 'utf-8', windowsHide: true },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 64 * 1024,
+        encoding: 'utf-8',
+        windowsHide: true,
+        ...(process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(shell) ? { shell: true } : {})
+      },
       (error, stdout) => {
         loginShellPathLoaded = true
         loginShellRefreshInFlight = null
@@ -451,6 +458,17 @@ function resolveExplicitBinary(rawPath: string): ResolvedCommand | null {
     }
     if (ext === '.cmd' || ext === '.bat' || ext === '.ps1' || ext === '.js' || ext === '.mjs' || ext === '.cjs') {
       return isExistingFile(absolute) ? resolveWindowsNpmShim(absolute) : null
+    }
+    if (!ext) {
+      for (const suffix of ['.exe', '.cmd', '.bat', '.ps1']) {
+        const candidate = `${absolute}${suffix}`
+        if (!isExistingFile(candidate)) continue
+        if (suffix === '.exe') {
+          return { executable: candidate, prefixArgs: [], resolvedPath: candidate }
+        }
+        const shim = resolveWindowsNpmShim(candidate)
+        if (shim) return shim
+      }
     }
   }
   if (isExecutableFilePosix(absolute)) {
