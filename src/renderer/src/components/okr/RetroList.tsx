@@ -187,6 +187,8 @@ function RetroItem({
       <div className="space-y-1.5">
         <RetroSectionBox section={retro.report.attribution} />
         <RetroSectionBox section={retro.report.workflow} />
+        {/* 工作简报（V1.5 第二包 §2.4）：旧报告没有这个字段，存在才渲染 */}
+        {retro.report.workBriefs && <RetroSectionBox section={retro.report.workBriefs} />}
         <RetroSectionBox section={retro.report.goalSetting} />
       </div>
 

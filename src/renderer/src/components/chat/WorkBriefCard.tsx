@@ -1,19 +1,12 @@
-import type { WorkBrief, WorkBriefIssueType } from '@shared/work-brief'
+import type { WorkBrief } from '@shared/work-brief'
+// 问题类型标签与管家侧渲染共用同一份（V1.5 第二包 §2.1：挪到 shared，不要复制成两份）
+import { WORK_BRIEF_ISSUE_TYPE_LABELS as ISSUE_TYPE_LABELS } from '@shared/work-brief'
 
 const OUTCOME_LABELS: Record<WorkBrief['outcome'], string> = {
   succeeded: '完成',
   failed: '失败',
   cancelled: '已取消',
   uncertain: '不确定'
-}
-
-const ISSUE_TYPE_LABELS: Record<WorkBriefIssueType, string> = {
-  blocked: '阻塞',
-  missing_input: '缺输入',
-  tool_failure: '工具失败',
-  quality: '质量',
-  scope_change: '范围变化',
-  other: '其它'
 }
 
 function durationText(durationMs: number | null): string | null {

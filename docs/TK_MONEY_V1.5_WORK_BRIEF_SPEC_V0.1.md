@@ -317,6 +317,8 @@ git diff --check
 
 ## 7. 第二个包的范围（管家与复盘读取，第一包落地后紧接着做）
 
+> 本节已由 `docs/TK_MONEY_V1.5_WORK_BRIEF_READ_SPEC_V0.1.md`（第二包）实现，以该规格为准。
+
 - **管家被叫醒时看到简报**：管家回合把一批事件写进提示词的地方（`src/utility/bot/manager-events.ts` 约 309–329 行），给每个涉及的任务附上它最新的一条简报（紧凑版：结果、做成了什么、没做完、问题、需要决定、建议下一步、事实里的停止原因）。
 - **管家的只读工具**：`get_project_state` 的任务摘要（`src/utility/bot/management-context.ts` 约 198–220 行）补执行人和最新简报；新增一个只读工具按任务查简报历史。新增只读工具要同步登记的地方：`MANAGER_READ_TOOL_IDS`、`MANAGEMENT_TOOL_IDS`、工具定义与映射、管家提示词里的工具清单与说明、`manager-read-tools.ts`。
 - **复盘**：复盘报告（`src/utility/okr/retro.ts`，确定性生成、不调模型）加一节「工作简报」：本轮简报数、按类型统计的问题、周期结束时仍有未解决问题的任务，引用简报 id。

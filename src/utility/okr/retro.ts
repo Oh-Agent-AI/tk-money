@@ -9,7 +9,15 @@ import type {
   RetroReport,
   RetroSection
 } from '../../shared/contracts'
+import {
+  parseWorkBrief,
+  WORK_BRIEF_ISSUE_TYPES,
+  WORK_BRIEF_ISSUE_TYPE_LABELS,
+  type WorkBrief,
+  type WorkBriefIssueType
+} from '../../shared/work-brief'
 import type { AdeStore } from '../db/store'
+import { listBriefRowsForTask } from '../db/work-brief'
 import { daysBetweenInclusive } from './dates'
 import { COMPLETION_RATE_TARGET } from './kr-templates'
 import { buildAttribution, buildWorkflow, ROLE_LABELS } from './retro-analysis'
@@ -86,6 +94,123 @@ function tasksInCycle(store: AdeStore, input: RetroInput) {
       t.createdAt.slice(0, 10) >= input.objective.cycleStart &&
       t.createdAt.slice(0, 10) <= input.objective.cycleEnd
   )
+}
+
+// ==================== 工作简报（V1.5 第二包 §2.4） ====================
+
+/** 「同类问题」的计数门槛：出现 2 次以上才值得回头看计划（出现一次可能只是偶然） */
+const WORK_BRIEF_RETRO_REPEAT_THRESHOLD = 2
+/** 取一个任务名下全部简报行：SQLite 里 LIMIT 为负数表示不设上限 */
+const WORK_BRIEF_RETRO_ALL_ROWS = -1
+
+interface RetroBriefEntry {
+  brief: WorkBrief
+  taskId: string
+  /** 任务内的轮次，从旧到新数（回合表没有轮次列） */
+  ordinal: number
+}
+
+/**
+ * 周期内创建的任务（与「工作流设计」同一批、同一口径）名下的全部简报。
+ * 行序复用 listBriefRowsForTask 的取行口径（finished_at / created_at / id 从新到旧），
+ * 反转即从旧到新，轮次按下标计。损坏的 brief_json 按没有简报处理，不报错。
+ */
+function collectRetroBriefs(store: AdeStore, input: RetroInput): RetroBriefEntry[] {
+  const entries: RetroBriefEntry[] = []
+  for (const task of tasksInCycle(store, input)) {
+    const rows = listBriefRowsForTask(store, task.id, WORK_BRIEF_RETRO_ALL_ROWS)
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const brief = parseWorkBrief(rows[index]!.brief_json == null ? null : String(rows[index]!.brief_json))
+      if (brief) entries.push({ brief, taskId: task.id, ordinal: rows.length - index })
+    }
+  }
+  return entries
+}
+
+/** 复盘的「工作简报」一节：确定性统计，问题计数全部出自成员自述（M6 防的是把自述写成宿主事实）。 */
+function buildWorkBriefsSection(store: AdeStore, input: RetroInput): RetroSection {
+  const entries = collectRetroBriefs(store, input)
+  if (entries.length === 0) {
+    return { heading: '工作简报', lines: ['本周期没有工作简报。'] }
+  }
+  const taskTitleById = new Map(store.listTasks(input.objective.projectId).map((task) => [task.id, task.title]))
+  const lines: string[] = []
+
+  // 1. 总量与结果分布
+  const outcomeCounts = new Map<WorkBrief['outcome'], number>()
+  for (const { brief } of entries) {
+    outcomeCounts.set(brief.outcome, (outcomeCounts.get(brief.outcome) ?? 0) + 1)
+  }
+  const taskCount = new Set(entries.map(({ taskId }) => taskId)).size
+  lines.push(
+    `本期共 ${entries.length} 条工作简报，涉及 ${taskCount} 个任务；结果：` +
+      `完成 ${outcomeCounts.get('succeeded') ?? 0}、失败 ${outcomeCounts.get('failed') ?? 0}、` +
+      `已取消 ${outcomeCounts.get('cancelled') ?? 0}、结果不明 ${outcomeCounts.get('uncertain') ?? 0}。`
+  )
+
+  // 2. 成员报告的问题类型分布（出自成员自述）
+  const issueCounts = new Map<WorkBriefIssueType, number>()
+  for (const { brief } of entries) {
+    for (const issue of brief.selfReport?.issues ?? []) {
+      issueCounts.set(issue.type, (issueCounts.get(issue.type) ?? 0) + 1)
+    }
+  }
+  lines.push(
+    `成员报告的问题（出自成员自述）：` +
+      WORK_BRIEF_ISSUE_TYPES.map((type) => `${WORK_BRIEF_ISSUE_TYPE_LABELS[type]} ${issueCounts.get(type) ?? 0} 次`).join('、') +
+      '。'
+  )
+
+  // 3. 同类问题反复出现的任务：计划需要调整的信号
+  const repeatByTask = new Map<string, Map<WorkBriefIssueType, number>>()
+  for (const { brief, taskId } of entries) {
+    const byType = repeatByTask.get(taskId) ?? new Map<WorkBriefIssueType, number>()
+    for (const issue of brief.selfReport?.issues ?? []) {
+      byType.set(issue.type, (byType.get(issue.type) ?? 0) + 1)
+    }
+    repeatByTask.set(taskId, byType)
+  }
+  const repeated: string[] = []
+  for (const [taskId, byType] of repeatByTask) {
+    for (const [type, count] of byType) {
+      if (count >= WORK_BRIEF_RETRO_REPEAT_THRESHOLD) {
+        repeated.push(
+          `- 「${taskTitleById.get(taskId) ?? taskId}」：${WORK_BRIEF_ISSUE_TYPE_LABELS[type]}出现 ${count} 次`
+        )
+      }
+    }
+  }
+  lines.push(
+    repeated.length > 0
+      ? `同类问题出现 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 次以上的任务：`
+      : `同类问题出现 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 次以上的任务：没有。`
+  )
+  lines.push(...repeated)
+
+  // 4. 周期结束时仍有未解决问题的任务：只看每个任务最新一条简报
+  const latestByTask = new Map<string, WorkBrief>()
+  for (const { brief, taskId } of entries) {
+    // entries 按任务内从旧到新push，后写入的覆盖成最新
+    latestByTask.set(taskId, brief)
+  }
+  const unresolved: string[] = []
+  for (const [taskId, brief] of latestByTask) {
+    const report = brief.selfReport
+    const parts = (report?.issues ?? []).map(
+      (issue) => `[${WORK_BRIEF_ISSUE_TYPE_LABELS[issue.type]}] ${issue.text}`
+    )
+    if (report?.needsDecision) parts.push(`需要决定：${report.needsDecision}`)
+    if (parts.length === 0) continue
+    unresolved.push(`- 「${taskTitleById.get(taskId) ?? taskId}」：${parts.join('；')}`)
+  }
+  lines.push(unresolved.length > 0 ? '周期结束时仍有未解决问题的任务：' : '周期结束时仍有未解决问题的任务：没有。')
+  lines.push(...unresolved)
+
+  // 5. 没有成员自述的简报：只有事实段，看不出成员怎么说
+  const withoutSelfReport = entries.filter(({ brief }) => brief.selfReport === null).length
+  lines.push(`没有成员自述的简报 ${withoutSelfReport} 条。`)
+
+  return { heading: '工作简报', lines }
 }
 
 function buildLessons(store: AdeStore, input: RetroInput): string[] {
@@ -278,6 +403,7 @@ export function buildRetrospective(
     keyResults: keyResultLines,
     attribution: buildAttribution(store, input),
     workflow: buildWorkflow(store, input),
+    workBriefs: buildWorkBriefsSection(store, input),
     goalSetting: buildGoalSetting(input),
     lessons: buildLessons(store, input),
     skillRevisionProposals: buildSkillProposals(store, input),
