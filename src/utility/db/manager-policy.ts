@@ -26,7 +26,15 @@ export function managerSettingsKey(projectId: string): string {
 }
 
 function defaultSettings(): ManagerSettings {
-  return { enabled: false, policy: { ...DEFAULT_MANAGER_POLICY }, revision: 0, updatedAt: '' }
+  return { enabled: false, policy: defaultPolicy(), revision: 0, updatedAt: '' }
+}
+
+/**
+ * 持久化视角的默认策略：DEFAULT_MANAGER_POLICY 里的 autoTeamMemberLifecycle 是可选键
+ * （兼容旧设置，缺省视为关闭），落库与读取统一补成显式 false，缺省语义不变。
+ */
+function defaultPolicy(): ManagerPolicy {
+  return { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false }
 }
 
 function asBoolean(value: unknown): boolean {
@@ -67,7 +75,8 @@ function parseSettings(raw: unknown): ManagerSettings {
       autoReviewInternalDeliveries: asBoolean(policyRaw.autoReviewInternalDeliveries),
       autoRecoverFailedTasks: asBoolean(policyRaw.autoRecoverFailedTasks),
       maxRecoveryAttempts: asLimit(policyRaw.maxRecoveryAttempts),
-      maxAdditionalTasks: asLimit(policyRaw.maxAdditionalTasks)
+      maxAdditionalTasks: asLimit(policyRaw.maxAdditionalTasks),
+      autoTeamMemberLifecycle: asBoolean(policyRaw.autoTeamMemberLifecycle)
     }
   }
 }
@@ -112,7 +121,8 @@ export function updateManagerSettings(
       autoReviewInternalDeliveries: mergedPolicy.autoReviewInternalDeliveries === true,
       autoRecoverFailedTasks: mergedPolicy.autoRecoverFailedTasks === true,
       maxRecoveryAttempts: asLimit(mergedPolicy.maxRecoveryAttempts),
-      maxAdditionalTasks: asLimit(mergedPolicy.maxAdditionalTasks)
+      maxAdditionalTasks: asLimit(mergedPolicy.maxAdditionalTasks),
+      autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true
     }
   }
 

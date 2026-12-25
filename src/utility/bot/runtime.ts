@@ -111,6 +111,11 @@ import {
   type ManagerEventDrainResult
 } from './manager-events'
 import { createManagerTurnRunner } from './manager-runtime'
+import {
+  detectMemberLifecycleClaim,
+  MEMBER_CLAIM_HOST_NOTE,
+  recordMemberClaimUnbackedAudit
+} from './creation-claim'
 import { resolveManagerRuntimeBinding } from '../db/orchestrator-config'
 import { DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET } from './manager-longrun'
 import { admitManagerEventForDispatch } from '../scheduler/service'
@@ -1244,6 +1249,24 @@ export function createBotRuntime(options: BotRuntimeOptions) {
       (interpreted.toolCallCount ?? 0) > 0
     ) {
       return created
+    }
+
+    // 防欺骗核对（V1.5 管家组队可见化 §2.4）：经典对话路径没有任何成员生命周期动作，
+    // 回执支撑恒为空。chat 回复落库前检出创建/停用成员的宣称时，在原文后追加宿主核对
+    // 说明并记同款审计；只追加不改写，审计写失败不挡消息。
+    if (interpreted.intent === 'chat' && interpreted.reply) {
+      const claim = detectMemberLifecycleClaim(interpreted.reply)
+      if (claim.created || claim.deactivated) {
+        interpreted = {
+          ...interpreted,
+          reply: `${interpreted.reply}\n\n${MEMBER_CLAIM_HOST_NOTE}`
+        }
+        try {
+          recordMemberClaimUnbackedAudit(store, projectId, claim, [])
+        } catch {
+          // 审计失败不影响消息落库：核对说明照常追加
+        }
+      }
     }
 
     created.push(...handleInterpreted(turnDeps, projectId, promptText, interpreted, binding, planOptions))

@@ -39,7 +39,8 @@ export const managerSettingsPolicyPatchSchema = z
     autoReviewInternalDeliveries: booleanPatch,
     autoRecoverFailedTasks: booleanPatch,
     maxRecoveryAttempts: limitPatch,
-    maxAdditionalTasks: limitPatch
+    maxAdditionalTasks: limitPatch,
+    autoTeamMemberLifecycle: booleanPatch
   })
   .strict()
 

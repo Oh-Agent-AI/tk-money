@@ -263,7 +263,7 @@ describe('useManagerSettingsStore：Manager 设置保存与冲突', () => {
     expect(state.managerNotice).toContain('版本 v3')
   })
 
-  it('撤销自动管理权限走同一版本检查，把四个开关全部关闭', async () => {
+  it('撤销自动管理权限走同一版本检查，把全部自动动作开关（含自动组队）关闭', async () => {
     const initial = view({
       settings: settings({
         enabled: true,
@@ -291,7 +291,8 @@ describe('useManagerSettingsStore：Manager 设置保存与冲突', () => {
           autoDispatchApprovedTasks: false,
           autoReprioritizePendingTasks: false,
           autoReviewInternalDeliveries: false,
-          autoRecoverFailedTasks: false
+          autoRecoverFailedTasks: false,
+          autoTeamMemberLifecycle: false
         }
       }
     })

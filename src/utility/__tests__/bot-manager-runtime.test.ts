@@ -84,7 +84,8 @@ describe('Manager 项目级设置', () => {
     const { store, projectId } = setup()
     const settings = getManagerSettings(store, projectId)
     expect(settings.enabled).toBe(false)
-    expect(settings.policy).toEqual(DEFAULT_MANAGER_POLICY)
+    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
+    expect(settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
   })
 
   it('更新后持久化并把非法上限归一化为最严格取值', () => {

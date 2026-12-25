@@ -59,7 +59,7 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
       <header className="space-y-1">
         <h2 className="text-sm font-semibold text-foreground">Manager</h2>
         <p className="text-[11px] text-fg-subtle leading-relaxed">
-          启用 Manager 与自动动作授权是两件独立的事：启用后可以对话、查询与提出计划；四个自动动作分别授权。
+          启用 Manager 与自动动作授权是两件独立的事：启用后可以对话、查询与提出计划；自动动作逐项授权。
           对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。
         </p>
         <p data-testid="manager-version" className="text-[11px] text-fg-muted">
@@ -197,7 +197,7 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
                 void revokeManager()
               }}
             >
-              确认撤销授权（关闭四个开关）
+              确认撤销授权（关闭全部自动动作开关）
             </button>
             <button type="button" className={secondaryButton} onClick={() => setConfirmRevoke(false)}>
               取消
@@ -227,7 +227,7 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
         )}
       </div>
       <p className="text-[10px] text-fg-muted leading-relaxed">
-        撤销授权会把四个自动动作开关全部关闭并写审计（设置版本递增）；Manager 对话能力不受影响。
+        撤销授权会把全部自动动作开关关闭并写审计（设置版本递增）；Manager 对话能力不受影响。
         撤销费用授权是费用授权区的独立操作。
       </p>
 

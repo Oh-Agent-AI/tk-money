@@ -111,7 +111,8 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     const project = store.createProject({ name: '默认项目', category: 'SaaS' })
     const initial = readManagerSettingsView(store, project.id)
     expect(initial.settings.enabled).toBe(false)
-    expect(initial.settings.policy).toEqual(DEFAULT_MANAGER_POLICY)
+    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
+    expect(initial.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
     expect(initial.revision).toBe(0)
     expect(initial.updatedAt).toBe('')
     expect(initial.lastModifiedBy).toBeNull()
@@ -252,7 +253,7 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     expect(auditRows(store, projectId)).toHaveLength(auditBefore)
   })
 
-  it('撤销授权（四个开关全关）也会让 revision 递增，旧窗口随后被拒绝', () => {
+  it('撤销授权（自动动作开关全关）也会让 revision 递增，旧窗口随后被拒绝', () => {
     const { store, projectId } = setup({ autoDispatchApprovedTasks: true, autoRecoverFailedTasks: true }, true)
     const before = readManagerSettingsView(store, projectId)
     const revoked = updateManagerSettingsChecked(
@@ -262,7 +263,8 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
       { expectedRevision: before.revision, actor: 'ceo' }
     )
     expect(revoked.revision).toBe(before.revision + 1)
-    expect(revoked.settings.policy).toEqual(DEFAULT_MANAGER_POLICY)
+    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
+    expect(revoked.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
     expect(() =>
       updateManagerSettingsChecked(store, projectId, { enabled: true }, { expectedRevision: before.revision, actor: 'old-window' })
     ).toThrow(/设置已被其他窗口修改/)
@@ -315,7 +317,7 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     )
     const bView = readManagerSettingsView(store, b.id)
     expect(bView.settings.enabled).toBe(false)
-    expect(bView.settings.policy).toEqual(DEFAULT_MANAGER_POLICY)
+    expect(bView.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
     expect(bView.revision).toBe(0)
     expect(readManagerSettingsView(store, a.id).settings.policy.autoDispatchApprovedTasks).toBe(true)
 

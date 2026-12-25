@@ -26,7 +26,8 @@ export const AUTO_POLICY_KEYS = [
   'autoDispatchApprovedTasks',
   'autoReprioritizePendingTasks',
   'autoReviewInternalDeliveries',
-  'autoRecoverFailedTasks'
+  'autoRecoverFailedTasks',
+  'autoTeamMemberLifecycle'
 ] as const
 export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 
@@ -54,6 +55,11 @@ export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact:
     label: '自动恢复失败任务',
     impact:
       '允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
+  },
+  autoTeamMemberLifecycle: {
+    label: '允许 Manager 自动组队',
+    impact:
+      '开启后，Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭时由你手动增员。'
   }
 }
 
@@ -82,7 +88,9 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoDispatchApprovedTasks: settings.policy.autoDispatchApprovedTasks,
       autoReprioritizePendingTasks: settings.policy.autoReprioritizePendingTasks,
       autoReviewInternalDeliveries: settings.policy.autoReviewInternalDeliveries,
-      autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks
+      autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks,
+      // 旧快照可能缺这个可选键：缺省视为关闭，避免草稿里出现 undefined
+      autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
     maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)
@@ -105,7 +113,10 @@ export function buildManagerSettingsPatch(
   if (draft.enabled !== settings.enabled) patch.enabled = draft.enabled
   const policy: Partial<ManagerPolicy> = {}
   for (const key of AUTO_POLICY_KEYS) {
-    if (draft.policy[key] !== settings.policy[key]) policy[key] = draft.policy[key]
+    // autoTeamMemberLifecycle 在旧快照里可能缺省（视为 false），两侧都按布尔比较，避免把缺省当修改
+    if (draft.policy[key] !== (settings.policy[key] === true)) {
+      policy[key] = draft.policy[key]
+    }
   }
   const recovery = parseManagerLimit(draft.maxRecoveryAttempts)
   if (!Object.is(recovery, settings.policy.maxRecoveryAttempts)) policy.maxRecoveryAttempts = recovery
@@ -157,11 +168,12 @@ export function describeManagerDraftChanges(
     })
   }
   for (const key of AUTO_POLICY_KEYS) {
-    if (draft.policy[key] !== settings.policy[key]) {
+    // 与 buildManagerSettingsPatch 同一比较口径：旧快照缺省的键视为 false
+    if (draft.policy[key] !== (settings.policy[key] === true)) {
       rows.push({
         field: key,
         label: MANAGER_POLICY_META[key].label,
-        before: onOff(settings.policy[key]),
+        before: onOff(settings.policy[key] === true),
         after: onOff(draft.policy[key]),
         impact: MANAGER_POLICY_META[key].impact
       })

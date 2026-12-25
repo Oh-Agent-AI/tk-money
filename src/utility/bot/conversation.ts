@@ -13,6 +13,7 @@ import {
   type StructuredCliResult
 } from '../runtime/cli-runner'
 import { buildConversationContext, renderContextAsText, renderRecentAsText } from './context'
+import { MEMBER_CLAIM_RULE_TEXT } from './creation-claim'
 import { currentTurnAudience } from './turn-audience'
 import { cliFailureWasNotCharged } from './manager-cost-gate'
 import { runBotActionTurn, ACTION_TURN_SILENT_TEXT, type BotTurnSessionPort } from './turn'
@@ -274,7 +275,8 @@ export function buildConversationPrompt(
 - 打招呼、闲聊、问你怎么用 → intent 填 "chat"，reply 用「${botName}」的身份简短回应（不超过 500 字）。
 - CEO 在下达新目标 → intent 填 "goal"，把目标整理成一句可执行的描述放进 goalText，reply 留空。
 - CEO 在问进展、问数据 → intent 填 "status_question"，系统会出确定性报告，reply 留空。
-- CEO 明确要求暂停或继续 → intent 填 "control"，control 填 "pause" 或 "resume"，reply 留空。`
+- CEO 明确要求暂停或继续 → intent 填 "control"，control 填 "pause" 或 "resume"，reply 留空。
+- ${MEMBER_CLAIM_RULE_TEXT}`
   ]
     .filter((section) => section !== '')
     .join('\n')
@@ -319,7 +321,7 @@ export function buildActionPrompt(
     `\n【可用工具（动作由宿主校验并执行，你只提出；被拒时会说明原因，改过再调）】\n${visibleBotToolListText()}`,
     excerpt ? `\n【对话摘录（只读）】\n${excerpt}` : '',
     `\n【CEO 这条消息】${text}`,
-    `\n【回复要求】用中文回复 CEO，先说结论再说细节，不超过 500 字。需要做事时直接调用对应的工具，不要只用文字描述你将要做什么；项目事实、项目记忆和待办用 ade_project_read 读取，数字只用工具给出的。`
+    `\n【回复要求】用中文回复 CEO，先说结论再说细节，不超过 500 字。需要做事时直接调用对应的工具，不要只用文字描述你将要做什么；项目事实、项目记忆和待办用 ade_project_read 读取，数字只用工具给出的。${MEMBER_CLAIM_RULE_TEXT}`
   ]
     .filter((section) => section !== '')
     .join('\n')
