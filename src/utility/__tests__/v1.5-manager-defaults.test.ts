@@ -113,7 +113,14 @@ function plainProject(store: AdeStore, name = '默认费用项目'): string {
 
 function minimalPolicy(): ManagerPolicy {
   // 计划自动确认（V1.5）同样按最小权限回落：损坏/无效记录不放宽（plan-auto-confirm 规格 §2.1）
-  return { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false, autoConfirmPlan: false }
+  // 任务级改派/取消（V1.5 运行控制）同理：损坏/无效记录一律 false（task-control 规格 §2.4）
+  return {
+    ...DEFAULT_MANAGER_POLICY,
+    autoTeamMemberLifecycle: false,
+    autoConfirmPlan: false,
+    autoReassignTasks: false,
+    autoCancelTasks: false
+  }
 }
 
 const BINDING: RuntimeBinding = {

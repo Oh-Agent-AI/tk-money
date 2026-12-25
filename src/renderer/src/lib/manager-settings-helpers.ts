@@ -28,14 +28,16 @@ export const AUTO_POLICY_KEYS = [
   'autoReviewInternalDeliveries',
   'autoRecoverFailedTasks',
   'autoTeamMemberLifecycle',
-  'autoConfirmPlan'
+  'autoConfirmPlan',
+  'autoReassignTasks',
+  'autoCancelTasks'
 ] as const
 export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 
 export const MANAGER_ENABLE_META = {
   label: '启用 Manager',
   impact:
-    '默认开启。开启后，本项目的对话与后台事件走 Manager 回合；自动动作（派发、重排、复审、恢复、组队）默认可用，可在下方逐项关闭。关闭后回到原有对话意图路径。启用本身不授权任何花费：模型调用以费用授权为准；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。'
+    '默认开启。开启后，本项目的对话与后台事件走 Manager 回合；自动动作（派发、重排、复审、恢复、组队、改派任务、取消任务）默认可用，可在下方逐项关闭。关闭后回到原有对话意图路径。启用本身不授权任何花费：模型调用以费用授权为准；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。'
 } as const
 
 export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact: string }> = {
@@ -66,6 +68,16 @@ export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact:
     label: '允许 Manager 自动确认计划',
     impact:
       '默认开启。管家提交的计划立即确认并开始执行；带新周期目标的计划仍等你确认。已创建的任务可随时在任务卡上查看进度或取消；发布任务仍停在发布审批。'
+  },
+  autoReassignTasks: {
+    label: '允许 Manager 改派任务',
+    impact:
+      '默认开启。Manager 可以把任务改派给其他成员：待办任务直接换归属；进行中的任务会先登记改派、再停止原执行，停止确认后由新成员接手。停止未确认时任务进入「需要你处理」。关闭时由你在任务卡上手动指派。'
+  },
+  autoCancelTasks: {
+    label: '允许 Manager 取消任务',
+    impact:
+      '默认开启。Manager 可以取消任务：进行中的任务先停止原执行，停止确认后才取消。取消必需质检或发布类任务时会在回复里标出。关闭时由你手动取消。'
   }
 }
 
@@ -98,7 +110,10 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       // 只防手写的旧快照缺这个可选键（宿主读取会补齐）：草稿按最严格取值兜底，避免出现 undefined
       autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true,
       // 计划自动确认的宿主默认是开启；草稿兜底取最严格值，与宿主读取规则分开
-      autoConfirmPlan: settings.policy.autoConfirmPlan === true
+      autoConfirmPlan: settings.policy.autoConfirmPlan === true,
+      // 任务级改派/取消（V1.5 运行控制）同理：旧快照缺键按最严格取值兜底
+      autoReassignTasks: settings.policy.autoReassignTasks === true,
+      autoCancelTasks: settings.policy.autoCancelTasks === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
     maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)

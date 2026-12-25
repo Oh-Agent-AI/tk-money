@@ -8,15 +8,17 @@
  * - 发布/扣费/预算/目标变更等受保护操作由 buildManagerAuthorizationContext 标注，
  *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
  */
-import type { SkillMeta, Task } from '../../shared/contracts'
+import type { SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
   MANAGER_ACTION_TIER,
   MANAGER_ERROR_CODES,
+  type CancelTaskPayload,
   type ManagerActionEnvelope,
   type ManagerActionKind,
   type ManagerActionReceipt,
   type ManagerPolicy,
   type PlanPatch,
+  type ReassignTaskPayload,
   type TeamMemberInviteResult
 } from '../../shared/manager-contracts'
 import { nonAutomaticReason } from '../../shared/execution'
@@ -32,7 +34,13 @@ import {
   resolvePlanTaskKey
 } from '../db/manager-state'
 import { TASK_DEPENDENCY_SOURCE_EXPLICIT } from '../db/task-dependencies'
-import { requiresHumanArtifactReview } from '../db/task-lifecycle'
+import { declaresWorkflowExecution, requiresHumanArtifactReview } from '../db/task-lifecycle'
+import { getTaskUnresolvedStopBlockReason } from '../db/stop-block-guard'
+import { isTaskExecutionPaused } from '../db/member-execution-pause-query'
+import { recordTaskHandoff } from '../db/task-handoffs'
+import { activeRunOfTask, stopTaskWorkAndWait, type TaskStopSettlement } from '../db/task-stop-control'
+import { listProductionReservations } from '../db/actual-costs'
+import { resolveTaskDependencies } from './dependency-gate'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { applyPlanPatch, PlanPatchError } from '../coordinator/plan-patch'
 import { PlanInputError } from '../coordinator/plan-errors'
@@ -69,17 +77,21 @@ import { getCostAuthorization } from '../db/cost-authorization'
 import { getManagerSettings } from '../db/manager-policy'
 import {
   createMemberWorkTurn,
+  finishMemberWorkTurn,
+  listOpenMemberWorkTurnsForTask,
   pumpMemberWorkInquiries
 } from '../db/member-work-turns'
 import {
   continueMemberExecution,
   pauseMemberExecution,
-  startMemberExecution
+  startMemberExecution,
+  type MemberExecutionPorts
 } from '../db/member-execution-control'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { hostRuntimeAdapterCapabilityOptions } from '../db/runtime-adapter-observations'
 import {
   TeamMemberLifecycleError,
+  assignTeamMemberTask,
   buildTeamMemberManualRoutes,
   deactivateTeamMember,
   evaluateTeamMemberBudgetAvailability,
@@ -108,7 +120,9 @@ export const MANAGER_ACTION_KINDS: readonly ManagerActionKind[] = [
   'assign_member_work',
   'pause_member_work',
   'start_member_work',
-  'continue_member_work'
+  'continue_member_work',
+  'reassign_task',
+  'cancel_task'
 ]
 
 export interface ManagerLiveAuthorization {
@@ -151,6 +165,9 @@ export interface ManagerActionToolOptions {
 function actionTaskId(envelope: ManagerActionEnvelope): string | null {
   const action = envelope.action
   if (action.kind === 'dispatch_task' || action.kind === 'review_delivery' || action.kind === 'resolve_blocker') {
+    return action.payload.taskId
+  }
+  if (action.kind === 'reassign_task' || action.kind === 'cancel_task') {
     return action.payload.taskId
   }
   return null
@@ -483,6 +500,12 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           if (targetRef !== action.payload.memberId) return null
           return getTeamMemberById(store, action.payload.memberId)?.projectId ?? null
         }
+        // 改派 / 取消的预检口径同 dispatch_task：targetRef 用 taskId，归属看任务所属项目
+        case 'reassign_task':
+        case 'cancel_task': {
+          if (targetRef !== action.payload.taskId) return null
+          return resolveTask(action.payload.taskId)?.projectId ?? null
+        }
         case 'request_approval':
         case 'propose_memory': {
           if (targetRef === projectId) return projectId
@@ -531,6 +554,12 @@ function createActionHost(options: ManagerActionToolOptions): ManagerActionHost 
           return member && member.projectId === projectId && targetRef === member.id
             ? teamMemberVersion(member)
             : null
+        }
+        // 改派 / 取消的版本口径同 dispatch_task：expectedVersion 用该任务 stateVersion
+        case 'reassign_task':
+        case 'cancel_task': {
+          const task = resolveTask(action.payload.taskId)
+          return task ? managerTaskStateVersion(task) : null
         }
         case 'request_approval':
         case 'propose_memory': {
@@ -785,6 +814,392 @@ function performTeamMemberDeactivate(
       }
     }
     throw err
+  }
+}
+
+// ==================== V1.5 任务级运行控制：改派与取消 ====================
+
+/** cancel_task 登记时可取消的状态（规格 §2.3）：review 先验收或退回，done / cancelled 无可取消 */
+const TASK_CANCEL_REGISTRATION_STATUSES: readonly TaskStatus[] = ['todo', 'running', 'failed', 'needs_you']
+
+/** 改派 / 取消共用的门禁预检：停止阻断、Manager 暂停与工作流任务（规格 §2.2 / §2.3，零变更拒绝） */
+function assertTaskControlCommonPrecheck(
+  store: AdeStore,
+  projectId: string,
+  taskId: string,
+  actionLabel: string
+): Task {
+  const task = store.getTask(taskId)
+  if (!task || task.projectId !== projectId) {
+    throw new Error(`任务不存在或不属于当前项目：${taskId}`)
+  }
+  const stopBlock = getTaskUnresolvedStopBlockReason(store, task)
+  if (stopBlock) {
+    throw new Error(
+      `任务存在未核实的停止结果（${stopBlock}），${actionLabel}被阻断；请先人工核实执行已停止并完成对账`
+    )
+  }
+  if (isTaskExecutionPaused(store, task)) {
+    throw new Error(
+      `任务处于 Manager 暂停中，不能${actionLabel}；请先用 continue_member_work 继续该工作或由 CEO 处理，不得绕过既有暂停语义`
+    )
+  }
+  if (declaresWorkflowExecution(store, task)) {
+    throw new Error(
+      `任务「${task.title}」由工作流执行，不能由 Manager ${actionLabel}；请在任务卡上手动处理`
+    )
+  }
+  return task
+}
+
+function assertTaskReassignPrecheck(
+  store: AdeStore,
+  projectId: string,
+  taskId: string,
+  toMemberId: string
+): { task: Task; toMemberName: string } {
+  const task = assertTaskControlCommonPrecheck(store, projectId, taskId, '改派')
+  if (task.status !== 'todo' && task.status !== 'running') {
+    const guidance =
+      task.status === 'review'
+        ? '待验收任务请先验收或退回后再改派'
+        : task.status === 'failed'
+          ? '失败任务请先恢复或人工处理后再改派'
+          : task.status === 'needs_you'
+            ? '任务等待你处理，请先处理（对账、恢复或取消）后再改派'
+            : `任务已是 ${task.status}，不能改派`
+    throw new Error(`任务「${task.title}」当前为 ${task.status}，不能改派：${guidance}`)
+  }
+  const member = getTeamMemberRow(store, projectId, toMemberId)
+  if (!member || member.kind !== 'agent' || member.status !== 'active') {
+    throw new Error(`目标成员不存在、已停用或不是本项目的 Agent 成员：${toMemberId}`)
+  }
+  if (task.assigneeMemberId === toMemberId) {
+    throw new Error(`任务「${task.title}」已归属成员「${member.displayName}」，不能改派给同一成员`)
+  }
+  return { task, toMemberName: member.displayName }
+}
+
+function assertTaskCancelPrecheck(store: AdeStore, projectId: string, taskId: string): Task {
+  const task = assertTaskControlCommonPrecheck(store, projectId, taskId, '取消')
+  if (task.status === 'review') {
+    throw new Error(`任务「${task.title}」待验收，请先验收或退回后再取消`)
+  }
+  if (!TASK_CANCEL_REGISTRATION_STATUSES.includes(task.status)) {
+    throw new Error(`任务「${task.title}」当前为 ${task.status}，不能取消`)
+  }
+  return task
+}
+
+/** 依赖目标任务且自身未到终态的下游任务：取消后它们不会自动执行（规格 §2.3 回执要点） */
+function listOpenDependentTaskIds(store: AdeStore, projectId: string, taskId: string): string[] {
+  return store
+    .listTasks(projectId)
+    .filter(
+      (candidate) =>
+        candidate.id !== taskId &&
+        candidate.status !== 'done' &&
+        candidate.status !== 'cancelled' &&
+        resolveTaskDependencies(store, candidate).some((dependency) => dependency.upstreamTaskId === taskId)
+    )
+    .map((candidate) => candidate.id)
+}
+
+/** 仍处于 reserved 状态的费用预占笔数：取消任务不释放它们，留给 CEO 对账（规格 §2.3） */
+function reservedReservationCount(store: AdeStore, projectId: string, taskId: string): number {
+  return listProductionReservations(store, projectId, { taskId, status: 'reserved' }).length
+}
+
+/** 取消移除的门禁标记：必需质检（本任务是 required 的质检任务）或发布类（规格 §2.3 / §2.6 第 5 条） */
+function removedGateOf(task: Task): 'required_review' | 'publish' | null {
+  if (task.taskType === 'publish') return 'publish'
+  if (task.reviewTarget?.required === true) return 'required_review'
+  return null
+}
+
+function gateRemovedNotice(removedGate: 'required_review' | 'publish' | null): string {
+  if (removedGate === 'required_review') return '该任务是必需质检任务，取消后对应门禁不再存在'
+  if (removedGate === 'publish') return '该任务是发布类任务，取消后对应门禁不再存在'
+  return ''
+}
+
+/**
+ * reassign_task 的执行（规格 §2.2）：顺序固定为「事务一登记改派（交接快照 → 换归属 → 收口旧回合
+ * → 审计）→ 需要时 stopTaskWorkAndWait → 重新读取后写回执」。
+ * 为什么先登记、后停：执行器在停止确认后把任务退回 todo；先停后登记的话，从「退回待办」到
+ * 「改派落库」之间执行循环可能已按旧归属重新派发。先登记就没有这个窗口：旧运行终止前任务仍是
+ * running，不会被重新派发（单任务单运行）；终止后的第一次派发就是新成员——执行者每次派发都按
+ * assigneeMemberId 现场解析。
+ */
+async function performTaskReassign(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: ReassignTaskPayload,
+  ports: MemberExecutionPorts
+): Promise<{ receipt: ManagerActionReceipt; wakeWorkflow: boolean }> {
+  const { store, projectId } = options
+  const precheck = assertTaskReassignPrecheck(store, projectId, payload.taskId, payload.toMemberId)
+
+  // ---- 事务一：登记改派（先交接快照，再换归属，再收口旧回合，最后审计）----
+  const registration = withTransaction(store, () => {
+    const fromMemberId = precheck.task.assigneeMemberId ?? null
+    // 1) 交接快照先于归属变更：快照才是「交接时点」的事实
+    recordTaskHandoff(store, {
+      projectId,
+      taskId: precheck.task.id,
+      eventId: `manager-reassign:${envelope.actionId}`
+    })
+    // 2) 换归属：assignee / grants 与审计都由它完成，归属只经 assignTeamMemberTask
+    assignTeamMemberTask(store, {
+      projectId,
+      taskId: precheck.task.id,
+      memberId: payload.toMemberId,
+      actor: 'manager'
+    })
+    // 3) 收口旧回合：assignedTaskPromptSuffix 取第一条未结束回合，不收口的话新成员的提示词会被拼上旧回合的指令
+    for (const turn of listOpenMemberWorkTurnsForTask(store, precheck.task.id)) {
+      finishMemberWorkTurn(store, turn.id, {
+        status: 'cancelled',
+        resultSummary: `任务已改派给 ${precheck.toMemberName}：${payload.reason}`
+      })
+    }
+    store.recordAudit({
+      projectId,
+      taskId: precheck.task.id,
+      actor: 'manager',
+      action: 'manager.task_reassigned',
+      eventType: 'manager_action',
+      decision: 'allowed',
+      reason: `Manager 改派任务「${precheck.task.title}」给「${precheck.toMemberName}」：${envelope.reason}`,
+      metadataJson: JSON.stringify({
+        actionId: envelope.actionId,
+        fromMemberId,
+        toMemberId: payload.toMemberId,
+        statusAtRegistration: precheck.task.status
+      })
+    })
+    return { fromMemberId, statusAtRegistration: precheck.task.status }
+  })
+
+  // ---- 2. 登记时任务是 running → 停旧运行并等收尾；待办任务跳过 ----
+  let stop: TaskStopSettlement = 'no_active_run'
+  let stopRunId: string | null = null
+  if (registration.statusAtRegistration === 'running') {
+    const settled = await stopTaskWorkAndWait(store, payload.taskId, ports)
+    stop = settled.settlement
+    stopRunId = settled.runId
+    if (stop === 'unconfirmed' || stop === 'timeout') {
+      store.recordAudit({
+        projectId,
+        taskId: payload.taskId,
+        actor: 'manager',
+        action: 'manager.reassign_stop_unconfirmed',
+        eventType: 'manager_action',
+        decision: 'blocked',
+        reason: '改派已登记，但原执行的停止结果在时限内未确认；任务进入需要你处理，请先对账',
+        metadataJson: JSON.stringify({
+          actionId: envelope.actionId,
+          fromMemberId: registration.fromMemberId,
+          toMemberId: payload.toMemberId,
+          settlement: stop,
+          runId: stopRunId
+        })
+      })
+    }
+  }
+
+  // ---- 3. 等待之后重新读取任务与归属，再写回执。回执只能说重新读到的事实 ----
+  const latestTask = store.getTask(payload.taskId)
+  const taskStatus = latestTask?.status ?? 'unknown'
+  const fromMemberId = registration.fromMemberId
+  const data = {
+    kind: 'task_reassign' as const,
+    taskId: payload.taskId,
+    fromMemberId,
+    toMemberId: payload.toMemberId,
+    stop,
+    taskStatus,
+    runId: stopRunId
+  }
+  const reassignedTo = precheck.toMemberName
+  let reason: string
+  let warning: string | null = null
+  switch (stop) {
+    case 'no_active_run':
+      reason = `已改派给「${reassignedTo}」；任务在待办，需要立即开始时调用 dispatch_task`
+      break
+    case 'stopped':
+      reason = `已改派给「${reassignedTo}」；原执行已停止，任务回到待办，将由新成员执行`
+      break
+    case 'unconfirmed':
+      reason = `归属已改为「${reassignedTo}」；但原执行停止未确认，任务进入「需要你处理」，请 CEO 对账后再继续`
+      warning = reason
+      break
+    case 'timeout':
+      reason = `归属已改为「${reassignedTo}」；原执行的停止请求已发出，结果尚未确认`
+      warning = reason
+      break
+    case 'task_changed':
+      reason = `归属已改为「${reassignedTo}」；等待期间任务变为 ${taskStatus}，未做其它处理`
+      warning = reason
+      break
+  }
+  return {
+    receipt: {
+      actionId: envelope.actionId,
+      status: 'applied',
+      reason: warning ? `${reason}（需要关注）` : reason,
+      data
+    },
+    // 改派登记后任务可能回到 todo：唤醒调度器让新成员接手（unconfirmed 时任务在 needs_you，唤醒无害）
+    wakeWorkflow: true
+  }
+}
+
+/**
+ * cancel_task 的执行（规格 §2.3）：先停运行，停止确认后才 transitionTask(cancelled)；
+ * 停止未确认或超时不取消，任务留在需要你处理等对账。取消的收口（工作流 teardown、
+ * 发布审批失效、工单复查、成员回合收口）全部由 transitionTask 完成，这里不另写。
+ */
+async function performTaskCancel(
+  options: ManagerActionToolOptions,
+  envelope: ManagerActionEnvelope,
+  payload: CancelTaskPayload,
+  ports: MemberExecutionPorts
+): Promise<{ receipt: ManagerActionReceipt; wakeWorkflow: boolean }> {
+  const { store, projectId } = options
+  const registeredTask = assertTaskCancelPrecheck(store, projectId, payload.taskId)
+  const removedGate = removedGateOf(registeredTask)
+  const dependentTaskIds = listOpenDependentTaskIds(store, projectId, registeredTask.id)
+  const reservedCount = reservedReservationCount(store, projectId, registeredTask.id)
+  const data = {
+    kind: 'task_cancel' as const,
+    taskId: payload.taskId,
+    stop: 'no_active_run' as TaskStopSettlement,
+    removedGate,
+    dependentTaskIds,
+    reservedReservationCount: reservedCount
+  }
+
+  // ---- 1. 登记时任务是 running（或有进行中运行）→ 先停并等收尾 ----
+  if (registeredTask.status === 'running' || activeRunOfTask(store, registeredTask.id)) {
+    const settled = await stopTaskWorkAndWait(store, payload.taskId, ports)
+    data.stop = settled.settlement
+    if (settled.settlement === 'unconfirmed' || settled.settlement === 'timeout') {
+      // 停止未确认：不取消，不改 stop_blocked_reason，不释放租约与预占
+      store.recordAudit({
+        projectId,
+        taskId: payload.taskId,
+        actor: 'manager',
+        action: 'manager.cancel_stop_unconfirmed',
+        eventType: 'manager_action',
+        decision: 'blocked',
+        reason: '取消已请求，但停止结果在时限内未确认；任务未取消，保留待对账',
+        metadataJson: JSON.stringify({
+          actionId: envelope.actionId,
+          settlement: settled.settlement,
+          runId: settled.runId
+        })
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'rejected',
+          reason:
+            settled.settlement === 'unconfirmed'
+              ? '停止未确认，未取消；任务进入「需要你处理」，请 CEO 对账后再处理'
+              : '停止请求已发出但结果尚未确认，未取消；请稍后核对任务状态或人工处理',
+          data: { ...data, cancelled: false }
+        },
+        wakeWorkflow: false
+      }
+    }
+    if (settled.settlement === 'task_changed') {
+      // 等待期间世界变了：按重读的事实回执，不做任何变更
+      const latest = store.getTask(payload.taskId)
+      const latestStatus = latest?.status ?? 'unknown'
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'rejected',
+          reason:
+            latestStatus === 'cancelled'
+              ? '任务已在停止等待期间被取消（非本动作），未重复流转'
+              : `等待期间任务变为 ${latestStatus}，未取消，未做任何变更`,
+          data: { ...data, taskStatus: latestStatus, cancelled: false }
+        },
+        wakeWorkflow: false
+      }
+    }
+  }
+
+  // ---- 2. 事务：重新读取任务，仍是可取消的状态才流转；取消收口全部由 transitionTask 完成 ----
+  const outcome = withTransaction(store, () => {
+    const current = store.getTask(payload.taskId)
+    if (!current || current.projectId !== projectId) {
+      return { cancelled: false, status: 'unknown' as const, note: '任务不存在或不属于当前项目' }
+    }
+    if (!TASK_CANCEL_REGISTRATION_STATUSES.includes(current.status)) {
+      return {
+        cancelled: false,
+        status: current.status,
+        note: `重新读取后任务为 ${current.status}，未由本动作取消`
+      }
+    }
+    const gate = removedGateOf(current)
+    const cancelled = store.transitionTask({
+      taskId: current.id,
+      toStatus: 'cancelled',
+      actor: 'manager',
+      reason: `Manager 取消任务：${payload.reason}`
+    })
+    store.recordAudit({
+      projectId,
+      taskId: current.id,
+      actor: 'manager',
+      action: 'manager.task_cancelled',
+      eventType: 'manager_action',
+      decision: 'allowed',
+      reason: `Manager 取消任务「${current.title}」：${envelope.reason}`,
+      metadataJson: JSON.stringify({
+        actionId: envelope.actionId,
+        removedGate: gate,
+        dependentTaskIds,
+        reservedReservationCount: reservedCount,
+        previousStatus: current.status
+      })
+    })
+    return { cancelled: true, status: cancelled.status, note: '' }
+  })
+
+  if (!outcome.cancelled) {
+    return {
+      receipt: {
+        actionId: envelope.actionId,
+        status: 'rejected',
+        reason: outcome.note,
+        data: { ...data, taskStatus: outcome.status, cancelled: false }
+      },
+      wakeWorkflow: false
+    }
+  }
+
+  const gateNotice = gateRemovedNotice(removedGate)
+  const dependentsNotice =
+    dependentTaskIds.length > 0
+      ? `依赖它的 ${dependentTaskIds.length} 个任务（${dependentTaskIds.join('、')}）不会自动执行，需要时请重新规划`
+      : ''
+  const reservedNotice =
+    reservedCount > 0 ? `该任务有 ${reservedCount} 笔费用预占待对账，取消不会释放它们` : ''
+  const reason = ['任务已取消', gateNotice, dependentsNotice, reservedNotice].filter(Boolean).join('；')
+  return {
+    receipt: {
+      actionId: envelope.actionId,
+      status: 'applied',
+      reason,
+      data: { ...data, taskStatus: 'cancelled', cancelled: true }
+    },
+    wakeWorkflow: false
   }
 }
 
@@ -1143,6 +1558,10 @@ function performManagerAction(
     case 'continue_member_work':
       throw new Error('成员执行控制必须在事务外等待停止确认后执行')
 
+    case 'reassign_task':
+    case 'cancel_task':
+      throw new Error('任务级改派与取消必须在事务外等待停止结果后执行')
+
     case 'assign_member_work': {
       const member = getTeamMemberById(store, action.payload.memberId)
       if (!member || member.projectId !== projectId || member.status !== 'active' || member.kind !== 'agent') {
@@ -1387,6 +1806,74 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
           })
           if (wakeWorkflow) options.startWorkflow?.(projectId)
           return receipt
+        } catch (err) {
+          if (err instanceof ManagerActionAuthorizationError) {
+            return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)
+          }
+          return {
+            actionId: safeEnvelope.actionId,
+            status: 'rejected',
+            reason: '动作执行失败：' + (err instanceof Error ? err.message : String(err))
+          }
+        }
+      }
+      if (
+        safeEnvelope.action.kind === 'reassign_task' ||
+        safeEnvelope.action.kind === 'cancel_task'
+      ) {
+        try {
+          authorizeForWrite(safeEnvelope)
+          const freshVersion = host.resolveCurrentVersion(safeEnvelope.targetRef, safeEnvelope.action)
+          if (freshVersion === null) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'rejected',
+              reason: withCode(
+                `无法读取目标 ${safeEnvelope.targetRef} 的当前版本`,
+                MANAGER_ERROR_CODES.ACTION_TARGET_INVALID
+              )
+            }
+          }
+          if (freshVersion !== safeEnvelope.expectedVersion) {
+            return {
+              actionId: safeEnvelope.actionId,
+              status: 'conflict',
+              reason: withCode(
+                `版本冲突：预期 ${safeEnvelope.expectedVersion}，当前 ${freshVersion}`,
+                MANAGER_ERROR_CODES.ACTION_STALE_VERSION
+              )
+            }
+          }
+          const ports: MemberExecutionPorts = {
+            ...(options.memberExecutionPorts ?? {}),
+            startWorkflow: options.startWorkflow
+          }
+          const action = safeEnvelope.action
+          const outcome = action.kind === 'reassign_task'
+            ? await performTaskReassign(options, safeEnvelope, action.payload, ports)
+            : await performTaskCancel(options, safeEnvelope, action.payload, ports)
+          if (outcome.receipt.status === 'applied') {
+            withTransaction(store, () => {
+              recordManagerActionApplied(store, projectId, safeEnvelope, outcome.receipt, nowIso(), options.turnId ?? null)
+              store.recordAudit({
+                projectId,
+                actor: 'manager',
+                action: `manager.action.${safeEnvelope.action.kind}`,
+                eventType: 'manager_action',
+                decision: 'allowed',
+                reason: `Manager 自动动作 ${safeEnvelope.action.kind}：${safeEnvelope.reason}（${outcome.receipt.reason}）`,
+                metadataJson: JSON.stringify({
+                  actionId: safeEnvelope.actionId,
+                  targetRef: safeEnvelope.targetRef,
+                  expectedVersion: safeEnvelope.expectedVersion,
+                  envelope: safeEnvelope,
+                  receipt: outcome.receipt
+                })
+              })
+            })
+          }
+          if (outcome.wakeWorkflow) options.startWorkflow?.(projectId)
+          return outcome.receipt
         } catch (err) {
           if (err instanceof ManagerActionAuthorizationError) {
             return authDeniedReceipt(authorizationReceipt(safeEnvelope.actionId, err.decision), safeEnvelope)

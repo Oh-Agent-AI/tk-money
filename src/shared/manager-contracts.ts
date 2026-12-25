@@ -122,6 +122,8 @@ export type ManagerAction =
   | { kind: 'pause_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'start_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'continue_member_work'; payload: MemberWorkControlPayload }
+  | { kind: 'reassign_task'; payload: ReassignTaskPayload }
+  | { kind: 'cancel_task'; payload: CancelTaskPayload }
 
 export interface ProposeWorkOrderPayload {
   content?: Record<string, unknown>
@@ -150,6 +152,21 @@ export interface MemberWorkControlPayload {
   memberId: string
   taskId?: string | null
   turnId?: string | null
+}
+
+/** V1.5 任务级运行控制：把任务改派给另一个 active 的 Agent 成员（进行中的任务先登记、后停旧运行） */
+export interface ReassignTaskPayload {
+  taskId: string
+  toMemberId: string
+  reason: string
+  /** 可选交接说明，随改派事实留给新成员与 CEO */
+  handoffNote?: string
+}
+
+/** V1.5 任务级运行控制：取消任务（进行中的任务先停运行，停止确认后才取消） */
+export interface CancelTaskPayload {
+  taskId: string
+  reason: string
 }
 
 export interface RecordMetricsPayload {
@@ -395,6 +412,18 @@ export interface ManagerPolicy {
    * 记录损坏按最小权限回落（false）。带新周期目标的计划不受这个开关影响，始终等 CEO。
    */
   autoConfirmPlan?: boolean
+  /**
+   * V1.5 任务级运行控制：是否允许 Manager 改派任务（reassign_task）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。关闭时由 CEO 在任务卡上手动指派。
+   */
+  autoReassignTasks?: boolean
+  /**
+   * V1.5 任务级运行控制：是否允许 Manager 取消任务（cancel_task）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。必需质检与发布类任务也可取消，回执会标出移除的门禁。
+   */
+  autoCancelTasks?: boolean
 }
 
 /**
@@ -432,7 +461,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   assign_member_work: 'pre_authorized',
   pause_member_work: 'pre_authorized',
   start_member_work: 'pre_authorized',
-  continue_member_work: 'pre_authorized'
+  continue_member_work: 'pre_authorized',
+  reassign_task: 'pre_authorized',
+  cancel_task: 'pre_authorized'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================
