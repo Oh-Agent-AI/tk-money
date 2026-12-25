@@ -129,6 +129,13 @@ git diff --check              # 无输出
 
 全量 `pnpm test`：见文末「全量回归」。
 
+## 全量回归（实测一次）
+
+- 启动前提（三条同时满足后才启动）：磁盘可用 5.5 Gi（> 3 Gi）；1 分钟负载 3.54（< 12）；`pgrep -fl 'node.*vitest'` 无输出。
+- 冻结：全量启动前工作树已全部提交（实现 `3df92f4`、用例 `ec72c44`、证据 `c215b9c`），运行期间未改任何文件。
+- 结果：**Test Files 357 passed | 4 skipped (361)；Tests 3352 passed | 8 skipped (3360)；失败 0**；耗时 877 秒。
+- 跳过项：8 条跳过全部来自环境门禁（`describe.skipIf`），非本包引入——4 个真实机器/真实 Runtime 文件（`real-d5e-runtime-acceptance` 2 条、`real-machine-adapter-probe` 1 条、`real-machine-dsh02-ade-mcp` 1 条、`real-manager-orchestrator-acceptance` 1 条）与 `process-tree-async` 的 Linux 进程退出确认 3 条（本机非 Linux）。
+
 ## 变异检查（实测，脚本从备份拷回并比对 md5，备份最后退出时清理）
 
 | 编号 | 变异 | 期望失败 | 实测 |
