@@ -198,16 +198,16 @@ E4 说明：常量在 utility 侧，renderer 的 tsconfig 范围不含 `src/util
 - bot-action-mode（19）、v15-05d-d5-b01-b05（10）、v15-d5e-ucr-fix（11）
 - v15-05d-d5-a1/a04-a05/b-review/c-review/n1、okr、hc-r2-longrun、r4-aa05、execution-contract、real-manager-orchestrator-acceptance、hardcode-r2-p0、plan-entry-points、plan-validation、cmo-phase1-manager-tools 等（140 用例）
 
-## 7. 全量回归（一次）
+## 7. 全量回归（一次，实测）
 
 | 项 | 值 |
 |---|---|
-| 命令 | `pnpm test`（冻结树，见下） |
-| 测试文件数 | 待填 |
-| 用例数 | 待填 |
-| 失败 | 待填 |
-| 跳过 | 待填 |
-| 备注 | 待填 |
+| 命令 | `pnpm test`（冻结树：提交 `de67052` 之上无任何未提交改动；启动前核对 1 分钟负载 6.29、磁盘可用 8.7Gi；运行期间未改任何文件） |
+| 测试文件数 | 354 通过 / 4 跳过（共 358） |
+| 用例数 | 3291 通过 / 8 跳过（共 3299） |
+| 失败 | 0 |
+| 跳过 | 4 个文件为真机 / 真实运行时验收（real-d5e-runtime-acceptance、real-machine-adapter-probe、real-machine-dsh02-ade-mcp、real-manager-orchestrator-acceptance），另有 executor-and-versioning、dsh-headless-acceptance、process-tree-async 各 1 条环境条件跳过——均为既有环境门控，与本包无关 |
+| 备注 | 全程约 21 分钟（1268 秒），exit 0 |
 
 ## 8. 未验证范围
 
