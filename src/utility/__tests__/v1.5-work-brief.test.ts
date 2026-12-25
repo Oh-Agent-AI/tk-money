@@ -41,7 +41,7 @@ import { createManagerActionTool } from '../bot/manager-executor'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { MANAGER_ACTION_TIER } from '../../shared/manager-contracts'
 import { parseManagerAction } from '../bot/manager-actions'
-import { MANAGEMENT_TOOL_IDS } from '../bot/management-tools'
+import { getManagementTool, MANAGEMENT_TOOL_IDS } from '../bot/management-tools'
 import { MANAGER_READ_TOOL_IDS } from '../../shared/manager-contracts'
 import { sendTeamMessage } from '../db/team-collaboration'
 import { getTaskTimeline } from '../db/task-timeline'
@@ -1066,13 +1066,16 @@ describe('F 既有边界', () => {
       const result = parseManagerAction({ kind, payload: { turnId: 'mwt_x', brief: {} } })
       expect(result.ok).toBe(false)
     }
-    // 管家只读工具清单里也没有修改或删除简报的入口。
-    // V1.5 第二包新增的 get_task_briefs 是只读查询工具（id 里的 briefs 指读取），不算修改/删除入口，跳过；
-    // 其余工具 id 仍不得出现 brief（V1.5 第二包 §2.3）。
+    // 管家的工具里没有修改或删除简报的入口：id 带 brief 的工具只能是只读查询
+    // （V1.5 第二包的 get_task_briefs），而且这样的工具只有它一个。
     for (const toolId of [...MANAGER_READ_TOOL_IDS, ...MANAGEMENT_TOOL_IDS]) {
-      if (toolId === 'get_task_briefs') continue
-      expect(toolId.toLowerCase()).not.toContain('brief')
+      if (toolId.toLowerCase().includes('brief')) {
+        expect(getManagementTool(toolId)?.risk).toBe('read')
+      }
     }
+    expect(
+      MANAGEMENT_TOOL_IDS.filter((toolId) => toolId.toLowerCase().includes('brief'))
+    ).toEqual(['get_task_briefs'])
   })
 })
 

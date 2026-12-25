@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Task } from '../../shared/contracts'
-import { parseWorkBrief, type SanitizedWorkBriefSelfReport, type WorkBrief } from '../../shared/work-brief'
+import {
+  parseWorkBrief,
+  WORK_BRIEF_OUTCOME_LABELS,
+  type SanitizedWorkBriefSelfReport,
+  type WorkBrief,
+  type WorkBriefOutcome
+} from '../../shared/work-brief'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { getManagerSettings } from './manager-policy'
@@ -623,13 +629,9 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
 const BRIEF_PROMPT_MAX_ITEMS = 3
 const BRIEF_PROMPT_TOTAL_LIMIT = 2000
 
+/** 结果的措辞取 shared 的同一份标签（唤醒渲染、任务摘要与复盘统计共用），不在这里另写一套。 */
 function workBriefOutcomeLabel(outcome: string): string {
-  switch (outcome) {
-    case 'succeeded': return '完成'
-    case 'failed': return '失败'
-    case 'cancelled': return '已取消'
-    default: return '结果不确定'
-  }
+  return WORK_BRIEF_OUTCOME_LABELS[outcome as WorkBriefOutcome] ?? '结果不确定'
 }
 
 /**

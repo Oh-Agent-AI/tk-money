@@ -313,6 +313,19 @@ function parsePayload(payloadJson: string): unknown {
 const WAKE_BRIEF_MAX_TASKS = 5
 /** 单条简报紧凑版最多 600 字，超出截断末尾并标「（已截断）」 */
 const WAKE_BRIEF_COMPACT_LIMIT = 600
+/**
+ * 紧凑版里事实段的停止原因与宿主说明各截到 120 字：这两项在事实段没有上限（取自任务的阻塞 / 错误文字），
+ * 整段照搬会把成员自述整个挤出 600 字。
+ */
+const WAKE_BRIEF_FACT_TEXT_LIMIT = 120
+
+function wakeFactText(text: string | null): string | null {
+  const trimmed = text?.trim() ?? ''
+  if (!trimmed) return null
+  return trimmed.length > WAKE_BRIEF_FACT_TEXT_LIMIT
+    ? trimmed.slice(0, WAKE_BRIEF_FACT_TEXT_LIMIT) + '…'
+    : trimmed
+}
 
 function wakeDurationText(durationMs: number | null): string | null {
   if (durationMs == null || !Number.isFinite(durationMs)) return null
@@ -336,8 +349,10 @@ export function renderWorkBriefCompact(
     `- 任务 ${brief.taskId}「${context.taskTitle}」第 ${context.ordinal} 轮 · ${WORK_BRIEF_OUTCOME_LABELS[brief.outcome]} · ${facts.finishedAt ?? brief.createdAt ?? '时间未知'}`
   ]
   const factParts: string[] = []
-  if (facts.stopReason) factParts.push(`停止原因：${facts.stopReason}`)
-  if (facts.hostNote) factParts.push(`宿主说明：${facts.hostNote}`)
+  const stopReason = wakeFactText(facts.stopReason)
+  if (stopReason) factParts.push(`停止原因：${stopReason}`)
+  const hostNote = wakeFactText(facts.hostNote)
+  if (hostNote) factParts.push(`宿主说明：${hostNote}`)
   const duration = wakeDurationText(facts.durationMs)
   if (duration) factParts.push(`耗时：${duration}`)
   if (factParts.length > 0) lines.push(`  事实：${factParts.join('；')}`)

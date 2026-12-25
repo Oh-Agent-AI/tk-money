@@ -13,6 +13,7 @@ import {
   parseWorkBrief,
   WORK_BRIEF_ISSUE_TYPES,
   WORK_BRIEF_ISSUE_TYPE_LABELS,
+  WORK_BRIEF_OUTCOME_LABELS,
   type WorkBrief,
   type WorkBriefIssueType
 } from '../../shared/work-brief'
@@ -98,7 +99,7 @@ function tasksInCycle(store: AdeStore, input: RetroInput) {
 
 // ==================== 工作简报（V1.5 第二包 §2.4） ====================
 
-/** 「同类问题」的计数门槛：出现 2 次以上才值得回头看计划（出现一次可能只是偶然） */
+/** 「同类问题」的计数门槛：在 2 轮以上出现才值得回头看计划（只出现一轮可能只是偶然） */
 const WORK_BRIEF_RETRO_REPEAT_THRESHOLD = 2
 /** 取一个任务名下全部简报行：SQLite 里 LIMIT 为负数表示不设上限 */
 const WORK_BRIEF_RETRO_ALL_ROWS = -1
@@ -142,11 +143,11 @@ function buildWorkBriefsSection(store: AdeStore, input: RetroInput): RetroSectio
     outcomeCounts.set(brief.outcome, (outcomeCounts.get(brief.outcome) ?? 0) + 1)
   }
   const taskCount = new Set(entries.map(({ taskId }) => taskId)).size
-  lines.push(
-    `本期共 ${entries.length} 条工作简报，涉及 ${taskCount} 个任务；结果：` +
-      `完成 ${outcomeCounts.get('succeeded') ?? 0}、失败 ${outcomeCounts.get('failed') ?? 0}、` +
-      `已取消 ${outcomeCounts.get('cancelled') ?? 0}、结果不明 ${outcomeCounts.get('uncertain') ?? 0}。`
-  )
+  // 结果的措辞与唤醒渲染、任务摘要共用同一份标签（shared/work-brief），不另写一套
+  const outcomeText = (['succeeded', 'failed', 'cancelled', 'uncertain'] as const)
+    .map((outcome) => `${WORK_BRIEF_OUTCOME_LABELS[outcome]} ${outcomeCounts.get(outcome) ?? 0}`)
+    .join('、')
+  lines.push(`本期共 ${entries.length} 条工作简报，涉及 ${taskCount} 个任务；结果：${outcomeText}。`)
 
   // 2. 成员报告的问题类型分布（出自成员自述）
   const issueCounts = new Map<WorkBriefIssueType, number>()
@@ -161,29 +162,31 @@ function buildWorkBriefsSection(store: AdeStore, input: RetroInput): RetroSectio
       '。'
   )
 
-  // 3. 同类问题反复出现的任务：计划需要调整的信号
+  // 3. 同类问题反复出现的任务：计划需要调整的信号。按轮次计——同一轮里同类问题出现多次只算一轮
+  //    （一轮里报两个阻塞不是「反复」；两轮各报一次才是）
   const repeatByTask = new Map<string, Map<WorkBriefIssueType, number>>()
   for (const { brief, taskId } of entries) {
     const byType = repeatByTask.get(taskId) ?? new Map<WorkBriefIssueType, number>()
-    for (const issue of brief.selfReport?.issues ?? []) {
-      byType.set(issue.type, (byType.get(issue.type) ?? 0) + 1)
+    const typesThisRound = new Set((brief.selfReport?.issues ?? []).map((issue) => issue.type))
+    for (const type of typesThisRound) {
+      byType.set(type, (byType.get(type) ?? 0) + 1)
     }
     repeatByTask.set(taskId, byType)
   }
   const repeated: string[] = []
   for (const [taskId, byType] of repeatByTask) {
-    for (const [type, count] of byType) {
-      if (count >= WORK_BRIEF_RETRO_REPEAT_THRESHOLD) {
+    for (const [type, rounds] of byType) {
+      if (rounds >= WORK_BRIEF_RETRO_REPEAT_THRESHOLD) {
         repeated.push(
-          `- 「${taskTitleById.get(taskId) ?? taskId}」：${WORK_BRIEF_ISSUE_TYPE_LABELS[type]}出现 ${count} 次`
+          `- 「${taskTitleById.get(taskId) ?? taskId}」：${WORK_BRIEF_ISSUE_TYPE_LABELS[type]}在 ${rounds} 轮里出现`
         )
       }
     }
   }
   lines.push(
     repeated.length > 0
-      ? `同类问题出现 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 次以上的任务：`
-      : `同类问题出现 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 次以上的任务：没有。`
+      ? `同类问题反复出现（达到 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 轮）的任务：`
+      : `同类问题反复出现（达到 ${WORK_BRIEF_RETRO_REPEAT_THRESHOLD} 轮）的任务：没有。`
   )
   lines.push(...repeated)
 

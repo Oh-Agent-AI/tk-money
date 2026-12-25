@@ -106,7 +106,7 @@ function addTask(fixture: Fixture, title: string, input: { assign?: boolean } = 
 function addBrief(
   fixture: Fixture,
   input: {
-    status?: 'succeeded' | 'failed' | 'cancelled'
+    status?: 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
     selfReport?: Partial<WorkBriefSelfReport> | null
     managerNote?: string | null
     resultSummary?: string
@@ -707,7 +707,7 @@ describe('D 复盘的工作简报一节', () => {
     expect(report.workBriefs).toBeTruthy()
     expect(report.workBriefs!.heading).toBe('工作简报')
     const text = sectionLines(report.workBriefs)
-    expect(text).toContain('本期共 4 条工作简报，涉及 2 个任务；结果：完成 2、失败 1、已取消 1、结果不明 0。')
+    expect(text).toContain('本期共 4 条工作简报，涉及 2 个任务；结果：完成 2、失败 1、已取消 1、结果不确定 0。')
     expect(text).toContain('成员报告的问题（出自成员自述）：阻塞 1 次、缺输入 1 次、工具失败 0 次、质量 0 次、范围变化 0 次、其它 0 次。')
     expect(text).toContain('没有成员自述的简报 1 条。')
   })
@@ -724,11 +724,11 @@ describe('D 复盘的工作简报一节', () => {
 
     const report = buildRetrospective(fx.store, retroInput(objective))
     const text = sectionLines(report.workBriefs)
-    expect(text).toContain('同类问题出现 2 次以上的任务：')
-    expect(text).toContain(`- 「${fx.task.title}」：阻塞出现 2 次`)
-    expect(text).not.toContain('缺输入出现 1 次')
+    expect(text).toContain('同类问题反复出现（达到 2 轮）的任务：')
+    expect(text).toContain(`- 「${fx.task.title}」：阻塞在 2 轮里出现`)
+    expect(text).not.toContain('缺输入在')
     // 乙没有同类问题达标，不出现在「同类问题」的逐个列表里（它的标题只可能出现在未解决清单）
-    expect(text).not.toContain(`- 「${fixtureB.task.title}」：缺输入出现`)
+    expect(text).not.toContain(`- 「${fixtureB.task.title}」：缺输入在`)
   })
 
   it('D3 周期结束时仍有未解决问题：只列最新一条简报有问题或「需要决定」的任务', () => {
@@ -886,5 +886,105 @@ describe('E 不变量', () => {
       addEvent(fx, { eventId: 'e5-e2', type: 'member_turn_finished', ref: 'turn-e5', payload: { taskId: fx.taskId, kind: 'task' } })
     ]
     expect(renderManagerEventBatch(events, { store: fx.store })).toBe(renderManagerEventBatch(events))
+  })
+})
+
+// ==================== R. 集成复核补充 ====================
+// 复核时补的三条：规格 §2.1 写了「不属于当前项目的不附」但用例清单没配用例；
+// 紧凑版里事实段没有上限，会把成员自述挤出 600 字；「同类问题反复出现」应按轮次计。
+
+describe('R 集成复核补充', () => {
+  it('R1 唤醒渲染：事件指向别的项目的任务时不附简报，渲染与不传 store 时逐字一致', () => {
+    const fx = setupFixture()
+    // 另一个项目里有一个带简报的任务
+    const otherProjectId = fx.store.createProject({ name: 'R1 别的项目', category: 'SaaS' }).id
+    const otherMemberId = addAgentMember(fx.store, otherProjectId, '别的项目成员')
+    const otherTask = fx.store.createTask({
+      projectId: otherProjectId,
+      taskType: 'general',
+      title: 'R1 别的项目的任务',
+      description: '',
+      agentRole: 'research',
+      execution: genericDocumentExecution()
+    })
+    assignTeamMemberTask(fx.store, { projectId: otherProjectId, taskId: otherTask.id, memberId: otherMemberId, actor: 'manager' })
+    addBrief(
+      { store: fx.store, projectId: otherProjectId, memberId: otherMemberId, taskId: otherTask.id, task: fx.store.getTask(otherTask.id)! },
+      { selfReport: { done: 'R1 不该泄漏到别的项目的唤醒里' } }
+    )
+    // 当前项目的事件：一条 ref 指向它，一条 payload.taskId 指向它
+    const events = [
+      addEvent(fx, { eventId: 'r1-ref', type: 'task_accepted', ref: otherTask.id, payload: { title: otherTask.title } }),
+      addEvent(fx, { eventId: 'r1-payload', type: 'member_turn_finished', ref: 'turn-r1', payload: { taskId: otherTask.id } })
+    ]
+    const rendered = renderManagerEventBatch(events, { store: fx.store })
+    expect(rendered).toBe(renderManagerEventBatch(events))
+    expect(rendered).not.toContain('R1 不该泄漏')
+    expect(rendered).not.toContain('【任务最近的工作简报】')
+  })
+
+  it('R2 紧凑版：事实段很长时成员自述仍在（事实段各项截到 120 字），总长仍不超过 600 字', () => {
+    const fx = setupFixture()
+    const longReason = '停止原因很长。'.repeat(100) // 700 字
+    fx.store.db.prepare('UPDATE tasks SET blocked_reason = ? WHERE id = ?').run(longReason, fx.taskId)
+    addBrief(fx, { status: 'failed', selfReport: { done: 'R2 自述的关键内容', remaining: 'R2 还差收尾' } })
+    const brief = singleBriefOf(fx)
+    expect(brief.facts.stopReason).toBe(longReason.trim())
+    const compact = renderWorkBriefCompact(brief, { taskTitle: fx.task.title, ordinal: 1 })
+    // 自述不被事实段挤掉
+    expect(compact).toContain('成员自述：做成了什么：R2 自述的关键内容')
+    expect(compact).toContain('没做完：R2 还差收尾')
+    // 事实段截到 120 字并带省略号，不整段照搬
+    expect(compact).toContain(`停止原因：${longReason.slice(0, 120)}…`)
+    expect(compact).not.toContain(longReason.slice(0, 121))
+    expect(compact.length).toBeLessThanOrEqual(605)
+    expect(compact).not.toContain('（已截断）')
+  })
+
+  it('R3 复盘的「同类问题」按轮次计：同一轮里同类问题出现两次不算反复，两轮各一次才算', () => {
+    const fx = setupFixture()
+    const objective = setupRetro(fx.store, fx.projectId)
+    // 只有一轮，但这一轮里报了两个阻塞
+    addBrief(fx, {
+      selfReport: {
+        done: 'R3 唯一的一轮',
+        issues: [
+          { type: 'blocked', text: '缺账号' },
+          { type: 'blocked', text: '缺素材' }
+        ]
+      }
+    })
+    const single = buildRetrospective(fx.store, retroInput(objective))
+    expect(sectionLines(single.workBriefs)).toContain('同类问题反复出现（达到 2 轮）的任务：没有。')
+    expect(sectionLines(single.workBriefs)).not.toContain('阻塞在')
+    // 问题类型的分布仍按条计：这一轮确实报了两个阻塞
+    expect(sectionLines(single.workBriefs)).toContain('阻塞 2 次、缺输入 0 次')
+
+    // 再来一轮报同类问题：两轮，才算反复
+    addBrief(fx, {
+      selfReport: { done: 'R3 第二轮', issues: [{ type: 'blocked', text: '还是缺账号' }] },
+      finishedAt: '2026-12-26T09:00:00.000Z'
+    })
+    const twice = buildRetrospective(fx.store, retroInput(objective))
+    expect(sectionLines(twice.workBriefs)).toContain(`- 「${fx.task.title}」：阻塞在 2 轮里出现`)
+  })
+
+  it('R4 结果的措辞三处同源：复盘、唤醒紧凑版、任务摘要行用的是同一份标签（含结果不确定）', () => {
+    const fx = setupFixture()
+    const objective = setupRetro(fx.store, fx.projectId)
+    addBrief(fx, { status: 'uncertain', selfReport: { done: 'R4 结果不明的一轮' } })
+    const brief = singleBriefOf(fx)
+    expect(brief.outcome).toBe('uncertain')
+
+    const retro = sectionLines(buildRetrospective(fx.store, retroInput(objective)).workBriefs)
+    expect(retro).toContain('结果不确定 1。')
+    expect(retro).not.toContain('结果不明')
+
+    const compact = renderWorkBriefCompact(brief, { taskTitle: fx.task.title, ordinal: 1 })
+    expect(compact).toContain('· 结果不确定 ·')
+
+    // 任务摘要行：经 buildManagerPrompt 走到管家真正读到的提示词文本里
+    const prompt = buildManagerPrompt({ store: fx.store, projectId: fx.projectId, text: 'R4 指引' }).prompt
+    expect(prompt).toContain('最新简报（第 1 轮 · 结果不确定）')
   })
 })
