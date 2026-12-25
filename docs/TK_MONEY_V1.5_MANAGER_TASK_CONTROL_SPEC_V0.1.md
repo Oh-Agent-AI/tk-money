@@ -90,7 +90,9 @@ payload：`{ taskId, toMemberId, reason, handoffNote? }`。tier `pre_authorized`
    1. `recordTaskHandoff(store, { projectId, taskId, eventId: 'manager-reassign:<actionId>' })`。先于归属变更，快照才是「交接时点」的事实。
    2. `assignTeamMemberTask(store, { projectId, taskId, memberId: toMemberId, actor: 'manager' })`。
    3. 把该任务上旧的未结束成员回合（`listOpenMemberWorkTurnsForTask`）逐个 `finishMemberWorkTurn`，`status: 'cancelled'`，`resultSummary` 写「任务已改派给 <新成员>：<reason>」。不收口的话，新成员的提示词会被拼上旧回合的指令（`assignedTaskPromptSuffix` 取第一条未结束回合）。
-   
+
+   > 注（V1.5 工作简报）：原文说的「`handoffNote` 只进动作与审计」缺口已由 `TK_MONEY_V1.5_WORK_BRIEF_SPEC_V0.1.md` 补上——改派收口旧回合时 `handoffNote` 原文落进旧回合简报的 `managerNote`，随简报卡展示并传给接手成员。本节原句保持不变。
+
    审计 `manager.task_reassigned`（actor `manager`，decision `allowed`，metadata：fromMemberId、toMemberId、登记时的任务状态）。
 2. 登记时任务是 `running` → `stopTaskWorkAndWait`。否则跳过。
 3. **等待之后重新读取**任务与归属，再写回执。等待期间世界可能变了，回执只能说重新读到的事实。
