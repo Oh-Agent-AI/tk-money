@@ -59,6 +59,7 @@ import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
 import { sanitizeWorkBriefSelfReport } from './work-brief'
+import { listTaskOutputVersions } from '../db/work-brief'
 import type { SanitizedWorkBriefSelfReport } from '../../shared/work-brief'
 import {
   assertWorkerCheckpointLease,
@@ -90,7 +91,7 @@ const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 // V1.5 工作简报：brief 是成员可选的自述。zod 侧只用 z.unknown() 放行，形状校验交给
 // sanitizeWorkBriefSelfReport（清洗宽容：类型不对丢弃或截断打标，绝不让交付失败）。
 // JSON Schema 侧给一个字段齐全、全部不必填的对象结构，与工作区动作 schema 共用 shared 的片段（同源）。
-const GenericDeliverySchema = z.object({
+export const GenericDeliverySchema = z.object({
   summary: z.string().min(1),
   body: z.string().min(1),
   outputs: z
@@ -106,7 +107,7 @@ const GenericDeliverySchema = z.object({
   brief: z.unknown().nullable().optional()
 })
 
-const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
+export const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
   required: ['summary', 'body'],
@@ -131,13 +132,13 @@ const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   }
 }
 
-const GenericMultiDeliverySchema = z.object({
+export const GenericMultiDeliverySchema = z.object({
   summary: z.string().trim().min(1),
   deliveries: z.array(z.object({ key: z.string().min(1), body: z.string().trim().min(1) }).strict()).min(1),
   brief: z.unknown().nullable().optional()
 }).strict()
 
-const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
+export const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
   required: ['summary', 'deliveries'],
@@ -1189,13 +1190,14 @@ export async function executeGenericAgentTask(ctx: {
       artifactIds: assets.map(({ id }) => id),
       finishedAt: nowIso()
     })
-    // V1.5 工作简报：自述与输出摘要同一次流转落库；产物清单此刻已登记，清洗用它核对 outputs 归属。
+    // V1.5 工作简报：自述与输出摘要同一次流转落库；合法产物清单 = 本任务名下全部真实产物版本
+    //（含本次刚登记的，规格 §2.2「是这个任务名下真实存在的产物版本才保留」）。
     // 清洗绝不抛错——万一异常也按没填处理，交付照常。
     let memberBrief: SanitizedWorkBriefSelfReport | null = null
     try {
       memberBrief = sanitizeWorkBriefSelfReport({
         brief: memberRawBrief,
-        validOutputs: assets.map(({ id, versionNo }) => ({ artifactId: id, versionNo }))
+        validOutputs: listTaskOutputVersions(store, task.id)
       })
     } catch {
       memberBrief = { selfReport: null, status: 'missing' }

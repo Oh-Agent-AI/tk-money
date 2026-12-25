@@ -126,7 +126,7 @@ function recoverableCategory(code: string): string {
 // V1.5 工作简报：finish 动作可以带一个可选的 brief 自述。zod 侧只用 z.unknown() 放行，
 // 形状校验由 sanitizeWorkBriefSelfReport 做（清洗宽容，绝不让交付失败）；JSON Schema 与
 // 推理模式共用 shared 的片段（同源）。
-const actionSchema = z.object({
+export const actionSchema = z.object({
   actionId: z.string().min(1).max(128).nullable().optional(),
   action: z.enum(['tool', 'finish']),
   toolId: z.string().max(128).nullable().optional(),
@@ -141,7 +141,7 @@ const actionSchema = z.object({
 
 type WorkspaceAction = z.infer<typeof actionSchema>
 
-function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
+export function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
   const action = {
     type: 'object',
     additionalProperties: false,

@@ -491,7 +491,8 @@ export function noteTaskMemberWork(store: AdeStore, task: Task, memberBrief?: Sa
       resultSummary: task.outputSummary || task.blockedReason || task.errorMessage || task.status,
       blockerText: task.status === 'needs_you' || task.status === 'failed' ? task.blockedReason || task.errorMessage : null,
       emitInquiryEvent: false,
-      selfReport: backfilled ? undefined : memberBrief,
+      // 补建的回合也带自述：交付真实发生过，简报跟着输出摘要走（同生同灭）
+      selfReport: memberBrief,
       hostNote
     })
   }

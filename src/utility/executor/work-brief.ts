@@ -105,8 +105,9 @@ function cleanOutputs(
 }
 
 /**
- * 清洗成员自述。brief 缺省（undefined）按没填处理；形状不对绝不抛错，只降级并打标。
- * validOutputs 是本轮真实登记到本任务名下的产物版本（artifactId + versionNo）；
+ * 清洗成员自述。brief 缺省（undefined）或显式 null 都按没填处理（JSON Schema 允许 null，
+ * 意思是「没有就留空」）；形状不对绝不抛错，只降级并打标。
+ * validOutputs 是本任务名下真实存在的产物版本（artifactId + versionNo）；
  * 自述里引用的产物必须在这个清单里才保留，其余剔除并计入 outputsDropped。
  */
 export function sanitizeWorkBriefSelfReport(input: {
@@ -114,7 +115,7 @@ export function sanitizeWorkBriefSelfReport(input: {
   validOutputs: ReadonlyArray<{ artifactId: string; versionNo: number }>
 }): SanitizedWorkBriefSelfReport {
   const { brief, validOutputs } = input
-  if (brief === undefined) return { selfReport: null, status: 'missing' }
+  if (brief === undefined || brief === null) return { selfReport: null, status: 'missing' }
   if (!isPlainObject(brief)) return { selfReport: null, status: 'invalid' }
 
   const sawGarbage = { value: false }

@@ -246,6 +246,14 @@ export function existingSelfReportOf(json: string | null | undefined): Sanitized
   return { selfReport: brief.selfReport as WorkBriefSelfReport, status: 'provided' }
 }
 
+/** 任务名下真实存在的产物版本（清洗自述 outputs 的合法清单来源，纯读不校验文件）。 */
+export function listTaskOutputVersions(store: AdeStore, taskId: string): Array<{ artifactId: string; versionNo: number }> {
+  const rows = store.db
+    .prepare('SELECT id, version_no FROM assets WHERE task_id = ? ORDER BY created_at DESC, rowid DESC')
+    .all(taskId) as SqlRow[]
+  return rows.map((row) => ({ artifactId: String(row.id), versionNo: Number(row.version_no) }))
+}
+
 /** 读某任务最近（从新到旧）带简报的回合行；时间线与接手提示词共用。 */
 export function listBriefRowsForTask(store: AdeStore, taskId: string, limit: number): SqlRow[] {
   return store.db
