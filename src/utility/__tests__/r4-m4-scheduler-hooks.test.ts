@@ -62,7 +62,7 @@ import {
   pauseOrder,
   cancelOrder
 } from '../db/work-orders'
-import { confirmCostAuthorization } from '../db/cost-authorization'
+import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { createManagerEventDispatcher } from '../bot/manager-events'
 
 const stores: AdeStore[] = []
@@ -526,19 +526,21 @@ describe('门禁：版本 / 授权 / 依赖 / 预算 / 关闭状态', () => {
     void schedule2
   })
 
-  it('费用授权未确认时等待不派工；确认免费授权后可派发', () => {
+  it('费用授权撤销后等待不派工；确认免费授权后可派发（V1.5 默认放开后，未确认计费方式不再等待，拒绝夹具改为显式撤销）', () => {
     const store = newStore()
     const projectId = makeProject(store)
     updateManagerSettings(store, projectId, { enabled: true })
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
     createDailySchedule(store, projectId)
+    revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
     const first = dispatchSchedulerChecks(store, { nowMs: Date.parse('2026-03-01T09:01:00.000Z') })
     expect(first.enqueued).toHaveLength(0)
     void first
     // 候选需先物化；重新用 tick 完成物化 + 门禁
     const tick = runSchedulerTick(store, '2026-03-01T09:01:00.000Z')
-    // 第一次 dispatch 没有候选；tick 物化后门禁因未确认费用授权而等待
+    // 第一次 dispatch 没有候选；tick 物化后门禁因费用授权已撤销而等待
     expect(tick.dispatch.waiting[0]!.code).toBe('SCHEDULER_COST_NOT_AUTHORIZED')
+    expect(tick.dispatch.waiting[0]!.reason).toContain('COST_AUTHORIZATION_REVOKED')
     expect(listSchedulerChecks(store, { projectId })[0]!.status).toBe('candidate')
     confirmCostAuthorization(store, {
       projectId, billingMode: 'free', allowedRuntimeIds: ['cli_codex'], extraSpendCapUsd: 0

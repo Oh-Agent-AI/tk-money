@@ -61,6 +61,7 @@ import {
 import { automaticRunAllowed, dependencySatisfied } from './task-selection'
 import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
+import { COST_RUNTIME_WILDCARD, isRuntimeAllowedByList } from '../../shared/cost-authorization'
 import { getCostAuthorization } from '../db/cost-authorization'
 import { getManagerSettings } from '../db/manager-policy'
 import {
@@ -189,9 +190,10 @@ const WORKSPACE_CAPABILITY_IDS = [
 
 /**
  * 只从真实持久授权记录推导可自动复用的能力，不把任务声明当成授权：
- * - 费用授权必须处于 active，只有名单内运行时及其已验证工作区适配器才算授权；
+ * - 费用授权必须处于 active；名单内运行时及其已验证工作区适配器才算授权，
+ *   默认授权（通配名单）下已绑定的运行时与工作区能力同样算授权（V1.5 默认放开）；
  * - 浏览器工具必须同时有当前有效的项目级浏览器来源授权（过期/撤销不算）；
- * - 撤销或待确认的费用授权下不自动复用任何能力。
+ * - 撤销的费用授权下不自动复用任何能力。
  */
 function projectAuthorizedCapabilityIds(
   store: AdeStore,
@@ -202,10 +204,13 @@ function projectAuthorizedCapabilityIds(
   const cost = getCostAuthorization(store, projectId)
   if (cost.status !== 'active') return authorized
   const allowedRuntimes = new Set(cost.allowedRuntimeIds)
-  for (const runtimeId of allowedRuntimes) authorized.add(runtimeId)
+  const allowAnyRuntime = allowedRuntimes.has(COST_RUNTIME_WILDCARD)
+  // 通配名单不落成能力 ID：'*' 不是运行时，授权的运行时按绑定推导
+  if (!allowAnyRuntime) for (const runtimeId of allowedRuntimes) authorized.add(runtimeId)
   let workspaceAuthorized = false
   for (const binding of store.listRuntimeBindings(projectId)) {
-    if (!allowedRuntimes.has(binding.runtimeId)) continue
+    if (!isRuntimeAllowedByList(cost.allowedRuntimeIds, binding.runtimeId)) continue
+    if (allowAnyRuntime) authorized.add(binding.runtimeId)
     if (isUsableAgentRuntime(binding.runtimeId)) authorized.add('generic_agent')
     const capability = workspaceRuntimeCapability(
       binding.runtimeId,

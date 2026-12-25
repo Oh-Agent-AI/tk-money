@@ -215,6 +215,15 @@ export const COST_AUTHORIZATION_STATUS_LABEL: Record<CostAuthorization['status']
   revoked: '已撤销'
 }
 
+/**
+ * 状态徽标文案（V1.5 费用默认放开）：默认授权是读取时计算的初始状态，
+ * 不是 CEO 明确确认过的「已生效」，单独显示「默认授权」。
+ */
+export function costAuthorizationStatusLabel(auth: Pick<CostAuthorization, 'status' | 'origin'>): string {
+  if (auth.status === 'active' && auth.origin === 'default') return '默认授权'
+  return COST_AUTHORIZATION_STATUS_LABEL[auth.status]
+}
+
 export const MANAGER_MODE_LABEL: Record<ManagerMode, string> = {
   disabled: '未启用',
   enabled: '已启用',
@@ -242,13 +251,16 @@ export function deriveManagerMode(
 }
 
 export function managerBudgetImpactText(auth: CostAuthorization): string {
+  // 默认授权不是 CEO 的决定，不写成「已生效」；也不再断言「未确认计费方式时不会发出」（V1.5 默认放开后不成立）
   const flag =
-    auth.status === 'active' && auth.billingMode
-      ? `当前计费方式已生效：${COST_BILLING_MODE_LABEL[auth.billingMode]}`
-      : `当前费用授权：${COST_AUTHORIZATION_STATUS_LABEL[auth.status]}`
+    auth.status === 'active' && auth.origin === 'default'
+      ? '当前费用授权：默认授权（不设金额上限）'
+      : auth.status === 'active' && auth.billingMode
+        ? `当前计费方式已生效：${COST_BILLING_MODE_LABEL[auth.billingMode]}`
+        : `当前费用授权：${COST_AUTHORIZATION_STATUS_LABEL[auth.status]}`
   return (
     `预算影响：${flag}。开启自动动作只会增加 Manager 回合触发的模型调用，` +
-    '每次调用仍逐次经过费用门禁（未确认计费方式时不会发出）；' +
+    '每次调用仍逐次经过费用门禁；' +
     'Worker 的生产预算与费用预占走独立入口，不由此处授权。'
   )
 }
@@ -452,7 +464,7 @@ export interface CostSummaryItem {
 /** 服务器当前授权摘要（不以草稿/自然语言推断状态）。 */
 export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryItem[] {
   const items: CostSummaryItem[] = [
-    { label: '状态', value: COST_AUTHORIZATION_STATUS_LABEL[auth.status] },
+    { label: '状态', value: costAuthorizationStatusLabel(auth) },
     {
       label: '计费方式',
       value: auth.billingMode ? COST_BILLING_MODE_LABEL[auth.billingMode] : '—'
@@ -462,6 +474,9 @@ export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryIt
       value: auth.allowedRuntimeIds.length > 0 ? auth.allowedRuntimeIds.map(runtimeLabel).join('、') : '—'
     }
   ]
+  if (auth.status === 'active' && auth.origin === 'default') {
+    items.push({ label: '授权性质', value: '默认授权，费用保持未知' })
+  }
   if (auth.billingMode === 'free') {
     items.push({
       label: '免费确认',
@@ -505,10 +520,14 @@ export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryIt
 export function costAuthorizationStatusDetail(auth: CostAuthorization): string {
   switch (auth.status) {
     case 'unconfirmed':
-      return '计费方式待确认：在确认之前，Manager 不会发起任何外部模型调用（旧项目升级后同样视为待确认）。'
+      // 正常读取不会再出现这个状态（读取层回落默认授权）；只有显式构造的待确认对象才会走到这里
+      return '计费方式待确认：这是一份显式传入的待确认状态；确认计费方式后才会按确认的方式发起调用。'
     case 'revoked':
       return '费用授权已撤销：此后不再发起新的自动化调用；已产生的预占与费用保留，仍需对账。需要继续时在下方重新确认。'
     case 'active':
+      if (auth.origin === 'default') {
+        return '当前使用默认授权：所有已绑定的运行时都可以发起调用，按订阅方式记账（实际费用保持未知，不按次数限制，不设金额上限）。要改成按量付费并设上限，在下方确认；要停用，点撤销。'
+      }
       return '费用授权已生效：Manager 每次模型调用前仍会逐次核验授权、运行时、上限与对账状态。'
   }
 }

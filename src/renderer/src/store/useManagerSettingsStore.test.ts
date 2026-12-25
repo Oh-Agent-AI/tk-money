@@ -8,7 +8,7 @@ import type {
   ManagerSettingsView
 } from '@shared/manager-contracts'
 import type { CostAuthorization } from '@shared/cost-authorization'
-import { unconfirmedCostAuthorization } from '@shared/cost-authorization'
+import { defaultCostAuthorization } from '@shared/cost-authorization'
 import { useAdeStore } from './useAdeStore'
 import { useManagerSettingsStore } from './useManagerSettingsStore'
 
@@ -56,7 +56,7 @@ function view(overrides: Partial<ManagerSettingsView> = {}): ManagerSettingsView
     revision: 0,
     updatedAt: '',
     lastModifiedBy: null,
-    costAuthorization: unconfirmedCostAuthorization('p1'),
+    costAuthorization: defaultCostAuthorization('p1'),
     costSpend: {
       committedUsd: 0,
       reservedUsd: 0,

@@ -121,7 +121,13 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     expect(initial.revision).toBe(0)
     expect(initial.updatedAt).toBe('')
     expect(initial.lastModifiedBy).toBeNull()
-    expect(initial.costAuthorization.status).toBe('unconfirmed')
+    // V1.5 费用默认放开：没做过决定的项目读取为默认授权（已生效、订阅语义、通配运行时），库里没有行
+    expect(initial.costAuthorization).toMatchObject({
+      status: 'active',
+      billingMode: 'subscription',
+      origin: 'default',
+      authorizationId: `default:${project.id}`
+    })
     expect(Array.isArray(initial.runtimeBindings)).toBe(true)
     expect(initial.runtimes).toEqual([])
     expect(initial.runtimesProbedAt).toBe('')
@@ -584,7 +590,8 @@ describe('INT-11A 类型化 IPC：读、改、旧版本、不存在或跨项目 
         updatedAt: '',
         // 从未保存过设置的项目：IPC 读到的就是产品默认（能力解锁）
         settings: { enabled: true, revision: 0, policy: defaultManagerPolicy() },
-        costAuthorization: { status: 'unconfirmed', projectId: project.id }
+        // V1.5 费用默认放开：IPC 读到的费用授权是读取时计算的默认授权
+        costAuthorization: { status: 'active', origin: 'default', authorizationId: `default:${project.id}`, projectId: project.id }
       })
       expect(Array.isArray((got.result as { runtimeBindings: unknown[] }).runtimeBindings)).toBe(true)
 

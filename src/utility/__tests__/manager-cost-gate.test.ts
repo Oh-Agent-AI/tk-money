@@ -115,23 +115,25 @@ function deniedBy(store: AdeStore, projectId: string, turnId: string, iteration:
 }
 
 
-describe('INT-16 没有确认过计费方式：一次调用都不发', () => {
+describe('INT-16 授权被撤销：一次调用都不发（V1.5 默认放开后，未确认计费方式不再是拒绝态，拒绝夹具改为显式撤销）', () => {
   it('Manager 回合在调用模型之前被拦下，错误码与补救说明都给到用户，账上没有任何记录', async () => {
     const { store, projectId } = setup()
     try {
+      // 默认放开后新项目读取为默认授权（放行）；被拒绝的前提改为 CEO 显式撤销
+      revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
       const prompts: string[] = []
       const { result, message } = await runnerFor(store, cliScript([REPLY], prompts), 'turn-u')
       expect(prompts).toEqual([])
       expect(result.error?.code).toBe(MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED)
-      expect(result.error?.reason).toContain('计费方式待确认')
-      expect(result.error?.reason).toContain('在项目设置里确认')
+      expect(result.error?.reason).toContain('费用授权已撤销')
+      expect(result.error?.reason).toContain('重新确认计费方式与上限')
       expect(message.text).toContain(MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED)
-      expect(message.text).toContain('计费方式待确认')
+      expect(message.text).toContain('费用授权已撤销')
       expect(listActualCosts(store, projectId)).toEqual([])
       expect(store.listProductionReservations(projectId)).toEqual([])
       const audit = store.listAuditLogs(projectId).find((entry) => entry.action === 'cost.manager_call_denied')
       expect(audit).toMatchObject({ actor: 'manager', decision: 'blocked' })
-      expect(audit?.reason).toContain(COST_GATE_CODES.BILLING_UNCONFIRMED)
+      expect(audit?.reason).toContain(COST_GATE_CODES.AUTHORIZATION_REVOKED)
     } finally {
       store.close()
     }
@@ -142,6 +144,8 @@ describe('INT-16 没有确认过计费方式：一次调用都不发', () => {
     try {
       store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
       updateManagerSettings(store, projectId, { enabled: true })
+      // 默认放开后新项目会放行；被拒前提改为 CEO 显式撤销
+      revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
       const prompts: string[] = []
       const bot = createBotRuntime({
         store,
@@ -164,12 +168,12 @@ describe('INT-16 没有确认过计费方式：一次调用都不发', () => {
         retryScheduled: []
       })
       expect(getManagerEvent(store, 'cost-ev')).toMatchObject({ status: 'needs_manual', attemptCount: 1 })
-      expect(drained.error).toContain('计费方式待确认')
+      expect(drained.error).toContain('费用授权已撤销')
 
       // CEO 请求
       const [userMessage, reply] = await bot.send(projectId, '帮我安排这周的事')
       expect(prompts).toEqual([])
-      expect(reply!.text).toContain('计费方式待确认')
+      expect(reply!.text).toContain('费用授权已撤销')
       const eventId = `ceo_request:${userMessage!.id}`
       expect(getManagerEvent(store, eventId)).toMatchObject({ status: 'needs_manual', attemptCount: 1 })
 
@@ -177,7 +181,7 @@ describe('INT-16 没有确认过计费方式：一次调用都不发', () => {
       expect(cards).toHaveLength(2)
       for (const card of cards) {
         expect(card.text).toContain('已自动尝试 1 次')
-        expect(card.text).toContain('计费方式待确认')
+        expect(card.text).toContain('费用授权已撤销')
       }
 
       // CEO 确认这个运行时免费后，两条都能继续
@@ -516,7 +520,7 @@ describe('INT-16 回合费用预算', () => {
 })
 
 describe('INT-16 授权 RPC', () => {
-  it('get / confirm / revoke 通道可用；没有记录时返回待确认', async () => {
+  it('get / confirm / revoke 通道可用；没有决定过的项目返回默认授权', async () => {
     const runtime = createUtilityRuntime({
       dataDir: tempDir,
       dbPath: join(tempDir, 'ade.sqlite'),
@@ -526,7 +530,13 @@ describe('INT-16 授权 RPC', () => {
       const projectId = runtime.store.createProject({ name: 'RPC 授权项目', category: 'SaaS' }).id
       const got = await runtime.handleRequest({ id: '1', method: IPC_CHANNELS.PROJECT_COST_AUTHORIZATION_GET, params: { projectId } })
       expect(got.ok).toBe(true)
-      expect(got.result).toMatchObject({ projectId, status: 'unconfirmed', origin: 'none' })
+      expect(got.result).toMatchObject({
+        projectId,
+        status: 'active',
+        billingMode: 'subscription',
+        origin: 'default',
+        authorizationId: `default:${projectId}`
+      })
 
       const confirmed = await runtime.handleRequest({
         id: '2',

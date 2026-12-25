@@ -4,7 +4,7 @@
 import { z } from 'zod'
 import {
   COST_BILLING_MODES,
-  unconfirmedCostAuthorization,
+  defaultCostAuthorization,
   type CostAuthorization
 } from '../../shared/cost-authorization'
 import type { AdeStore } from './store'
@@ -71,13 +71,20 @@ function rowToCostAuthorization(row: SqlRow): CostAuthorization {
   }
 }
 
-/** 项目当前的费用授权；还没有记录时返回「待确认」，不推断任何付费同意。 */
+/**
+ * 项目当前的费用授权。没有 CEO 明确决定过的项目——没有记录，或只有迁移留下的「待确认」行——
+ * 读取时得到默认授权（V1.5 费用授权默认放开）；默认授权只在读取时计算，不落库。
+ * CEO 确认过的（active）与撤销过的（revoked）按存值返回。
+ */
 export function getCostAuthorization(store: AdeStore, projectId: string): CostAuthorization {
   if (!store.getProject(projectId)) throw new Error('项目不存在')
   const row = store.db
     .prepare('SELECT * FROM project_cost_authorizations WHERE project_id = ?')
     .get(projectId) as SqlRow | undefined
-  return row ? rowToCostAuthorization(row) : unconfirmedCostAuthorization(projectId)
+  if (!row) return defaultCostAuthorization(projectId)
+  // 「待确认」行（迁移打的标记）表达的是「CEO 还没有做过决定」，不是「CEO 决定不授权」
+  if (String(row.status) === 'unconfirmed') return defaultCostAuthorization(projectId)
+  return rowToCostAuthorization(row)
 }
 
 function assertModeConditions(input: z.infer<typeof confirmCostAuthorizationSchema>): void {
@@ -194,8 +201,11 @@ export function revokeCostAuthorization(store: AdeStore, projectId: string, reas
   const at = nowIso()
   return withTransaction(store, () => {
     const before = getCostAuthorization(store, projectId)
-    if (before.origin === 'none') {
-      // 还没有任何记录的项目：撤销就是第一份记录，明确写着「已撤销」而不是「待确认」
+    if (before.origin === 'none' || before.origin === 'default') {
+      // 还没有任何记录的项目，以及读取时回落默认授权的项目（无记录或迁移留下的「待确认」行）：
+      // 库里没有可更新为已撤销的活跃行，撤销就是第一份记录（或覆盖迁移标记），明确写着「已撤销」。
+      // 条件必须与读取回落同步：默认授权读出来是「已生效 + origin default」，若只走 UPDATE
+      // 会影响 0 行并静默失败——界面显示已撤销，调用照发。
       persist(store, {
         project_id: projectId,
         status: 'revoked',

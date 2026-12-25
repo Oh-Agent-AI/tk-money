@@ -6,7 +6,9 @@
  * Manager 模型调用的门禁与预占在 utility/bot/manager-cost-gate.ts。
  *
  * 三条不变量：
- * - 没有人确认过计费方式的项目，不自动发起任何对外部运行时的调用（旧版的数值零不代表付费同意）。
+ * - 没有 CEO 明确决定过计费方式的项目（无记录，或只有迁移留下的待确认标记），读取时得到一份默认授权：
+ *   已生效、按订阅语义记账（费用保持未知）、允许所有运行时、不按次数限制；默认授权只在读取时计算，不落库。
+ *   CEO 的确认、撤销、重新确认优先，行为不变；从默认状态撤销会写入一份撤销记录（V1.5 费用授权默认放开）。
  * - 按量付费：先原子预占可信的单次上限，再调用；额外支出上限为零就不发。
  * - 估算只用于计划。实际费用拿不到时保持未知并进入待对账，不记零。
  */
@@ -21,8 +23,11 @@ export type CostAuthorizationStatus = (typeof COST_AUTHORIZATION_STATUSES)[numbe
 export const COST_SOURCES = ['pay_as_you_go', 'subscription', 'free'] as const
 export type CostSource = (typeof COST_SOURCES)[number]
 
-/** 授权由谁定下：CEO 明确确认、迁移时打的待确认标记、还没有任何记录。 */
-export const COST_AUTHORIZATION_ORIGINS = ['ceo', 'migration', 'none'] as const
+/**
+ * 授权由谁定下：CEO 明确确认、迁移时打的待确认标记、还没有任何记录、
+ * 默认放开后读取时计算的默认授权（default 只在读取时出现，不落库）。
+ */
+export const COST_AUTHORIZATION_ORIGINS = ['ceo', 'migration', 'none', 'default'] as const
 export type CostAuthorizationOrigin = (typeof COST_AUTHORIZATION_ORIGINS)[number]
 
 export interface CostAuthorization {
@@ -69,6 +74,17 @@ export const COST_GATE_CODES = {
 } as const
 
 export type CostGateCode = (typeof COST_GATE_CODES)[keyof typeof COST_GATE_CODES]
+
+/** 运行时名单通配符：名单含它时不按运行时限制（默认授权用；调用仍只发生在已绑定的运行时上）。 */
+export const COST_RUNTIME_WILDCARD = '*'
+
+/**
+ * 一个运行时是否被授权名单放行：名单含通配符即放行任一运行时，否则按名单。
+ * 判定、记忆任务、工作上下文与能力复用共用这一个口径，避免各处对通配的理解不一致。
+ */
+export function isRuntimeAllowedByList(allowedRuntimeIds: string[], runtimeId: string): boolean {
+  return allowedRuntimeIds.includes(COST_RUNTIME_WILDCARD) || allowedRuntimeIds.includes(runtimeId)
+}
 
 /** CEO 确认一份授权时提交的内容。字段随计费方式而定：按量付费带单次上限，订阅带额度来源。 */
 export interface ConfirmCostAuthorizationInput {
@@ -121,7 +137,7 @@ export type CostGateDecision =
 
 const money = (usd: number): string => `$${usd.toFixed(2)}`
 
-/** 还没有任何授权记录的项目：待确认，不发。 */
+/** 还没有任何授权记录的项目：待确认，不发。读取层回落默认授权后，这里只在防御性判断里用到。 */
 export function unconfirmedCostAuthorization(projectId: string): CostAuthorization {
   return {
     projectId,
@@ -134,6 +150,31 @@ export function unconfirmedCostAuthorization(projectId: string): CostAuthorizati
     subscription: null,
     authorizationId: `unconfirmed:${projectId}`,
     origin: 'none',
+    decidedAt: '',
+    revokedAt: null,
+    note: null,
+    updatedAt: ''
+  }
+}
+
+/**
+ * 默认授权（V1.5 费用授权默认放开）：没有 CEO 明确决定过的项目读取时得到这份授权。
+ * 按订阅语义记账是三者里唯一诚实的选择——宿主不知道运行时是订阅制还是按 token 计费，
+ * 订阅语义下费用保持未知、不预占、不算待对账；按 token 计费的运行时因此没有金额上限，
+ * CEO 想限额时可在设置里改成按量付费。默认授权只在读取时计算，不落库。
+ */
+export function defaultCostAuthorization(projectId: string): CostAuthorization {
+  return {
+    projectId,
+    status: 'active',
+    billingMode: 'subscription',
+    allowedRuntimeIds: [COST_RUNTIME_WILDCARD],
+    extraSpendCapUsd: 0,
+    currency: 'USD',
+    perCallCap: null,
+    subscription: { source: '默认授权：跟随运行时自带的账号额度', dailyCallLimit: null },
+    authorizationId: `default:${projectId}`,
+    origin: 'default',
     decidedAt: '',
     revokedAt: null,
     note: null,
@@ -170,7 +211,7 @@ export function decideAutomationCost(request: CostGateRequest): CostGateDecision
       resolution: '在项目设置里重新确认计费方式'
     }
   }
-  if (!authorization.allowedRuntimeIds.includes(request.runtimeId)) {
+  if (!isRuntimeAllowedByList(authorization.allowedRuntimeIds, request.runtimeId)) {
     return {
       allowed: false,
       code: COST_GATE_CODES.RUNTIME_NOT_AUTHORIZED,

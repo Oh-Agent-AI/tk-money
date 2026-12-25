@@ -2,10 +2,10 @@ import { useState, type FormEvent } from 'react'
 import type { CostAuthorization, CostBillingMode } from '@shared/cost-authorization'
 import type { ManagerCostSpendView } from '@shared/manager-contracts'
 import {
-  COST_AUTHORIZATION_STATUS_LABEL,
   COST_BILLING_MODES_UI,
   COST_BILLING_MODE_HINT,
   COST_BILLING_MODE_LABEL,
+  costAuthorizationStatusLabel,
   costAuthorizationStatusDetail,
   costAuthorizationSummary,
   costSpendSummary,
@@ -37,6 +37,12 @@ const SAVE_LABEL: Record<CostAuthorization['status'], string> = {
   unconfirmed: '确认计费方式并启用',
   active: '保存修改并重新确认',
   revoked: '重新确认并恢复授权'
+}
+
+/** 保存按钮文案：默认授权下是「替换默认授权」，不用「已生效」口径（V1.5 默认放开）。 */
+function saveLabel(snapshot: CostAuthorization): string {
+  if (snapshot.status === 'active' && snapshot.origin === 'default') return '确认计费方式并替换默认授权'
+  return SAVE_LABEL[snapshot.status]
 }
 
 export interface CostAuthorizationSectionProps {
@@ -119,7 +125,7 @@ export function CostAuthorizationSection(props: CostAuthorizationSectionProps) {
           data-testid="cost-status"
           className={`text-[11px] font-medium px-2 py-0.5 rounded-full border shrink-0 ${STATUS_BADGE[snapshot.status]}`}
         >
-          {COST_AUTHORIZATION_STATUS_LABEL[snapshot.status]}
+          {costAuthorizationStatusLabel(snapshot)}
         </span>
       </header>
 
@@ -202,7 +208,7 @@ export function CostAuthorizationSection(props: CostAuthorizationSectionProps) {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
             <div className="rounded-lg border border-border bg-panel/70 p-2 space-y-1">
               <p className="font-semibold text-foreground">
-                最新服务器授权（{COST_AUTHORIZATION_STATUS_LABEL[conflict.latest.status]}）
+                最新服务器授权（{costAuthorizationStatusLabel(conflict.latest)}）
               </p>
               {costAuthorizationSummary(conflict.latest).map((item) => (
                 <p key={item.label} className="break-all text-foreground">
@@ -471,7 +477,7 @@ export function CostAuthorizationSection(props: CostAuthorizationSectionProps) {
 
         <div className="flex flex-wrap items-center gap-2">
           <button type="submit" className={primaryButton} disabled={saving} data-testid="cost-save">
-            {saving ? '保存中…' : SAVE_LABEL[snapshot.status]}
+            {saving ? '保存中…' : saveLabel(snapshot)}
           </button>
           <button type="button" className={secondaryButton} disabled={saving} onClick={onDiscardDraft} data-testid="cost-discard">
             还原为已保存授权

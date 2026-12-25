@@ -106,7 +106,8 @@ function defaultProject(store: AdeStore, name = '默认解锁项目'): string {
   return project.id
 }
 
-function plainProject(store: AdeStore, name = '未授权费用项目'): string {
+/** 不写费用授权的项目：V1.5 默认放开后读取为默认授权；需要「被拒」前提的用例再显式撤销 */
+function plainProject(store: AdeStore, name = '默认费用项目'): string {
   return store.createProject({ name, category: 'SaaS', budgetDailyUsd: 50, budgetMonthlyUsd: 500 }).id
 }
 
@@ -464,10 +465,11 @@ describe('B 最小权限回落', () => {
 // ==================== C. 门禁与护栏 ====================
 
 describe('C 费用门禁不变（默认项目）', () => {
-  it('C1 未确认费用授权：Manager 回合不产生模型调用，拒绝原因含 BILLING_UNCONFIRMED', async () => {
+  it('C1 撤销费用授权后：Manager 回合不产生模型调用，拒绝原因含 AUTHORIZATION_REVOKED（V1.5 费用默认放开：未确认计费方式不再拒绝，拒绝夹具改为显式撤销）', async () => {
     const store = track(new AdeStore(':memory:'))
     const projectId = plainProject(store)
     bindRole(store, projectId)
+    revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
     const prompts: string[] = []
     const runner = createManagerTurnRunner({
       store,
@@ -478,8 +480,8 @@ describe('C 费用门禁不变（默认项目）', () => {
     expect(prompts).toEqual([])
     expect(result.error?.code).toBe(MANAGER_ERROR_CODES.COST_NOT_AUTHORIZED)
     const denied = store.listAuditLogs(projectId, 500).find((row) => row.action === 'cost.manager_call_denied')
-    expect(denied?.reason).toContain('COST_BILLING_UNCONFIRMED')
-    expect(message.text).toContain('计费方式待确认')
+    expect(denied?.reason).toContain('COST_AUTHORIZATION_REVOKED')
+    expect(message.text).toContain('费用授权已撤销')
     expect(listActualCosts(store, projectId)).toEqual([])
     expect(store.listProductionReservations(projectId)).toEqual([])
   })
@@ -525,7 +527,7 @@ describe('C 费用门禁不变（默认项目）', () => {
     expect(deniedRows[0]!.reason).toContain('COST_AUTHORIZATION_REVOKED')
   })
 
-  it('C4 默认项目 + 未确认费用授权：调度门禁按运行时 / 费用拒绝，不是 MANAGER_DISABLED', () => {
+  it('C4 撤销费用授权的默认项目：调度门禁按费用拒绝，不是 MANAGER_DISABLED（V1.5 默认放开后拒绝夹具改为显式撤销）', () => {
     const DAILY_09: ScheduleTrigger = { kind: 'daily', localTime: '09:00' }
     const daily = (projectId: string): CreateScheduleInput => ({
       projectId,
@@ -538,6 +540,7 @@ describe('C 费用门禁不变（默认项目）', () => {
     const store = track(new AdeStore(':memory:'))
     const projectId = plainProject(store)
     bindRole(store, projectId)
+    revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
     createSchedule(store, daily(projectId))
     const tick = runSchedulerTick(store, '2026-03-01T09:01:00.000Z')
     // 默认项目不再被 MANAGER_DISABLED 拦下，走到后面的运行时 / 费用门禁

@@ -2,8 +2,9 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { CostAuthorization } from '@shared/cost-authorization'
-import { unconfirmedCostAuthorization } from '@shared/cost-authorization'
+import { defaultCostAuthorization, unconfirmedCostAuthorization } from '@shared/cost-authorization'
 import type { CostAuthorizationDraft, CostRuntimeOption } from '@renderer/lib/manager-settings-helpers'
+import { costDraftFromAuthorization } from '@renderer/lib/manager-settings-helpers'
 import { CostAuthorizationSection, type CostAuthorizationSectionProps } from './CostAuthorizationSection'
 
 function draft(overrides: Partial<CostAuthorizationDraft> = {}): CostAuthorizationDraft {
@@ -104,7 +105,48 @@ function render(overrides: Partial<CostAuthorizationSectionProps> = {}): string 
 }
 
 describe('费用授权区组件（SSR 分支渲染）', () => {
-  it('待确认 + 免费分支：显示免费确认项，不渲染订阅/按量字段', () => {
+  it('F1/F3 默认授权：显示「默认授权」徽标与规格 §2.5 状态详情原文，保存按钮是替换默认授权，不出现「待确认」「已生效」', () => {
+    const html = render({
+      snapshot: defaultCostAuthorization('p1'),
+      draft: costDraftFromAuthorization(defaultCostAuthorization('p1'))
+    })
+    expect(html).toContain('data-testid="cost-status"')
+    expect(html).toContain('默认授权')
+    expect(html).toContain(
+      '当前使用默认授权：所有已绑定的运行时都可以发起调用，按订阅方式记账（实际费用保持未知，不按次数限制，不设金额上限）。' +
+      '要改成按量付费并设上限，在下方确认；要停用，点撤销。'
+    )
+    expect(html).toContain('data-testid="cost-subscription-branch"')
+    expect(html).toContain('确认计费方式并替换默认授权')
+    expect(html).toContain('default:p1')
+    expect(html).toContain('默认授权，费用保持未知')
+    expect(html).not.toContain('待确认')
+    expect(html).not.toContain('已生效')
+    expect(html).not.toContain('data-testid="cost-free-branch"')
+    expect(html).not.toContain('data-testid="cost-payg-branch"')
+    // 撤销入口在默认授权下可用（规格 §2.5：要停用，点撤销）
+    expect(html).toContain('data-testid="cost-revoke"')
+  })
+
+  it('F5 已撤销与已明确确认的文案与改动前一致（对照）', () => {
+    const revokedHtml = render({
+      snapshot: active({
+        status: 'revoked',
+        revokedAt: '2026-12-16T02:00:00.000Z',
+        updatedAt: '2026-12-16T02:00:00.000Z'
+      }),
+      draft: draft()
+    })
+    expect(revokedHtml).toContain('已撤销')
+    expect(revokedHtml).toContain('重新确认并恢复授权')
+    expect(revokedHtml).toContain('费用授权已撤销：此后不再发起新的自动化调用')
+    const confirmedHtml = render({ snapshot: active(), draft: draft() })
+    expect(confirmedHtml).toContain('已生效')
+    expect(confirmedHtml).toContain('保存修改并重新确认')
+    expect(confirmedHtml).toContain('费用授权已生效：Manager 每次模型调用前仍会逐次核验授权、运行时、上限与对账状态。')
+  })
+
+  it('显式构造的待确认对象（防御态，正常读取不再出现）：免费分支渲染保持不变', () => {
     const html = render()
     expect(html).toContain('data-testid="cost-status"')
     expect(html).toContain('待确认')
