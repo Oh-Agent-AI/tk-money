@@ -26,7 +26,7 @@ import {
   type TeamDeliveryDispatchInput,
   type TeamDeliveryDispatchReceipt
 } from '../db/team-deliveries'
-import { confirmCostAuthorization } from '../db/cost-authorization'
+import { confirmCostAuthorization, revokeCostAuthorization } from '../db/cost-authorization'
 import { createWorkerScope, revokeWorkerArtifactShare } from '../db/worker-collaboration'
 import { authorizeTeamDeliveryCall, recordTeamDeliveryCallResult, type ManagerCallSpend } from '../bot/manager-cost-gate'
 import { getTeamMemoryJobStats } from '../db/team-memory-jobs'
@@ -291,10 +291,12 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     expect(res.session!.runtimeId).toBe('cli_codex')
     expect(res.session!.agentRole).toBe('research')
 
-    // 验证 createUtilityRuntime 启动自动 recover + TEAM_SEND 后自动 pump（未确认费用授权被 budgetCheck 真实阻断而非静默挂死）
+    // 验证 createUtilityRuntime 启动自动 recover + TEAM_SEND 后自动 pump（费用授权被撤销时被 budgetCheck 真实阻断而非静默挂死）
     const dbPath = join(dir, 'util.sqlite')
     const seed = new AdeStore(dbPath)
     const upid = seed.createProject({ name: '自动投递项目', category: 'SaaS' }).id
+    // V1.5 费用默认放开：未确认计费方式不再阻断自动 pump，被拒前提改为显式撤销
+    revokeCostAuthorization(seed, upid, 'CEO 暂停自动化')
     const member = createAgentMember(seed, upid, '执行成员', 'research', 'cli_codex')
     const preCrash = sendTeamMessage(seed, {
       send: { projectId: upid, clientRequestId: 'pre-crash', operationKind: 'message', text: '重启前中断', mentionIds: [member.id], requestReply: true }
@@ -314,7 +316,7 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
       expect(recovered?.reasonCode).toBe('RECOVERED_BEFORE_DISPATCH')
     })
 
-    // 兼容路径先落成员投递；随后 TEAM_SEND 触发带门禁的自动 pump，预算未授权时转入 blocked
+    // 兼容路径先落成员投递；随后 TEAM_SEND 触发带门禁的自动 pump，费用授权已撤销时转入 blocked
     const queued = sendTeamMessage(util.store, {
       send: {
         projectId: upid,

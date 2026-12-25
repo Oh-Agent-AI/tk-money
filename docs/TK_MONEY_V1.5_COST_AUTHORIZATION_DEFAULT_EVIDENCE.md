@@ -20,10 +20,10 @@
 
 `src/renderer/src/store/useManagerSettingsStore.ts` 读代码后未改：保存成功提示的「已生效」只出现在 CEO 确认之后（confirm 产生 `origin: 'ceo'`），默认授权下草稿不脏即不保存的短路（`status === 'active' && !isCostDraftDirty`）已覆盖默认授权。
 
-测试（13 个改动 + 1 个新增）：
+测试（15 个改动 + 1 个新增）：
 
 - 新增 `src/utility/__tests__/v1.5-cost-default.test.ts`（22 条）。
-- 改动：`cost-authorization.test.ts`、`manager-cost-gate.test.ts`、`manager-settings.test.ts`、`r4-m4-scheduler-hooks.test.ts`、`r4-m5-recheck-wiring.test.ts`、`v1.5-manager-defaults.test.ts`、`v15-05a-delegation-port.test.ts`、`v15-05d-d5-e03-team-lifecycle.test.ts`、`cost-authorization-section.test.ts`、`manager-settings-helpers.test.ts`、`useManagerSettingsStore.test.ts`、`project-settings-sections.test.ts`、`v1.5-team-lifecycle-manager-settings-ui.test.ts`（逐条见 §5）。
+- 改动：`cost-authorization.test.ts`、`manager-cost-gate.test.ts`、`manager-settings.test.ts`、`r4-m4-scheduler-hooks.test.ts`、`r4-m5-recheck-wiring.test.ts`、`v1.5-manager-defaults.test.ts`、`v15-05a-delegation-port.test.ts`、`v15-05d-d5-e03-team-lifecycle.test.ts`、`v15-05d-d5-e-review-fixes.test.ts`、`v15-d5e-ucr-fix-01-03-04.test.ts`、`cost-authorization-section.test.ts`、`manager-settings-helpers.test.ts`、`useManagerSettingsStore.test.ts`、`project-settings-sections.test.ts`、`v1.5-team-lifecycle-manager-settings-ui.test.ts`（逐条见 §5）。
 
 ## 2. 规格 §2 各条落点
 
@@ -103,6 +103,8 @@
 | renderer `manager-settings-helpers.test.ts` `view()` 夹具 | `unconfirmedCostAuthorization('p1')` → `defaultCostAuthorization('p1')`；显式使用待确认对象的两处（草稿恢复、摘要含「待确认」）保留，钉防御分支 |
 | renderer `useManagerSettingsStore.test.ts`、`project-settings-sections.test.ts`、`v1.5-team-lifecycle-manager-settings-ui.test.ts` 夹具 | `view()` 构造里的默认快照换为 `defaultCostAuthorization('p1')`（无状态断言依赖，行为断言不变） |
 | `allowFreeManagerRuntime` 夹具 | 不动（显式确认免费授权），相关用例全部原样通过 |
+| `v15-05d-d5-e-review-fixes.test.ts` #2（规格 §5 清单外，全量回归暴露） | 「未确认费用授权被 budgetCheck 真实阻断」改为显式撤销夹具（seed 项目撤销后再启动 utility runtime）；blocked + reasonCode 断言原样，其余段不动 |
+| `v15-d5e-ucr-fix-01-03-04.test.ts` UCR-FIX-01（规格 §5 清单外，全量回归暴露） | 「计费方式未确认 → 拒绝」改为显式撤销夹具；「未发起调用」、账本不为 uncertain、派发边界、确认后恢复与重放幂等断言全部原样 |
 
 ## 6. 验证命令与结果（全部实测）
 
@@ -117,6 +119,8 @@
 | `pnpm test src/renderer/src` | 73 文件 / 652 用例全过 |
 | `pnpm run build` | 通过（main / preload / renderer 三段构建成功） |
 | `git diff --check` | 无输出（无空白错误） |
+| 全量后修复夹具的复核：`pnpm test v15-d5e-ucr-fix-01-03-04 v15-05d-d5-e-review-fixes` | 2 文件 / 26 用例全过 |
+| `pnpm test runtime-cli-lifecycle`（单文件复核上表第三项） | 1 文件 / 15 用例全过 |
 
 ## 7. 变异检查（M1–M8，全部实测）
 
@@ -135,9 +139,21 @@
 
 8/8 变异均被用例抓住；每次变异后从备份拷回并核对 md5，最终工作树干净。
 
-## 8. 全量回归
+## 8. 全量回归（一次，实测）
 
-（待全量运行后填写：文件数 / 用例数 / 失败 / 跳过、运行条件快照。）
+启动条件（三条同时满足，启动器快照）：2026-12-25T14:18:53Z；磁盘可用 5Gi（> 3Gi）；1 分钟负载 3.40（< 12）；启动前确认无任何 `node (vitest)` 进程在跑（另一包工人的运行已结束）。工作树冻结在 `76beb84`（含代码、用例、证据文档），运行期间未改任何文件。日志与退出码落在 worktree 之外。
+
+结果：**359 个测试文件：352 通过 / 3 失败 / 4 跳过（设计上跳过的真机验收 5 个用例 + 3 个既有 skip，均与本包无关）；3326 个用例：3315 通过 / 3 失败 / 8 跳过**。耗时 938 秒。
+
+3 个失败的逐条处置：
+
+| 失败用例 | 定性 | 处置 |
+|---|---|---|
+| `v15-05d-d5-e-review-fixes.test.ts` #2（TEAM_SEND 自动 pump 期待 blocked） | 规格 §5 清单漏列的「默认被拒」钉子：夹具无授权记录，默认放开后不再阻断 | 按 §5 原则改为显式撤销夹具；`blocked` + `reasonCode` 断言原样。修复后该文件 14 条全过（实测） |
+| `v15-d5e-ucr-fix-01-03-04.test.ts` UCR-FIX-01（费用门禁拒绝时不越过派发边界） | 同上：「计费方式未确认 → 拒绝」的默认被拒前提失效 | 按 §5 原则改为显式撤销夹具；「未发起调用」、账本非 uncertain、确认后恢复、重放幂等断言全部原样。修复后该文件 12 条全过（实测） |
+| `runtime-cli-lifecycle.test.ts`「imports a login-shell PATH with a bounded command」 | 与本包无关：该文件与其实现（`runtime/cli-detector.ts`）本包未改动；用例内 fake shell 的 `execFile` 超时仅 1 秒，失败形态（refresh 返回 true 但 PATH 未合入）与负载下超时一致 | 单文件复跑 15 条全过（实测）；全量负载下的顺序/超时敏感，非本包引入，未改动 |
+
+修复两个夹具后，按 §4 分组命令复核相关组（含这两个文件）全部通过；全量只跑了这一次，未重跑。
 
 ## 9. 未验证范围与解读待确认
 

@@ -20,6 +20,7 @@ import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli, StructuredCliNotStartedError } from '../runtime/cli-runner'
 import { getToolSpec } from '../tools/tool-registry'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
+import { revokeCostAuthorization } from '../db/cost-authorization'
 
 const tempDirs: string[] = []
 const cleanupFns: Array<() => Promise<void> | void> = []
@@ -60,7 +61,7 @@ function validConversationCli(reply: string): Awaited<ReturnType<typeof runStruc
 }
 
 describe('UCR-FIX-01：Manager 与普通 interpret 派发边界及业务回复落账', () => {
-  it('Manager 预算/计费未确认：费用门禁拒绝时不越过派发边界、账本不为 uncertain，私聊与群均有回复且确认预算后可继续', async () => {
+  it('Manager 预算/计费被拒（V1.5 默认放开后拒绝夹具改为显式撤销）：费用门禁拒绝时不越过派发边界、账本不为 uncertain，私聊与群均有回复且确认预算后可继续', async () => {
     const dir = makeTempDir('ucr-fix01-budget-')
     const store = new AdeStore(join(dir, 'store.sqlite'))
     cleanupFns.push(() => store.close())
@@ -73,6 +74,8 @@ describe('UCR-FIX-01：Manager 与普通 interpret 派发边界及业务回复�
     initializeTeamProject(store, projectId)
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
     updateManagerSettings(store, projectId, { enabled: true })
+    // V1.5 费用默认放开：新项目读取为默认授权并放行，被拒前提改为 CEO 显式撤销
+    revokeCostAuthorization(store, projectId, 'CEO 暂停自动化')
 
     let cliCalls = 0
     const cliRunner: typeof runStructuredCli = (async () => {
@@ -81,7 +84,7 @@ describe('UCR-FIX-01：Manager 与普通 interpret 派发边界及业务回复�
     }) as typeof runStructuredCli
     const bot = makeBot(store, dir, { cliRunnerOverride: cliRunner })
 
-    // 管家私聊：计费方式未确认 -> authorizeManagerModelCall 在 beforeModelDispatch 之前拒绝
+    // 管家私聊：费用授权已撤销 -> authorizeManagerModelCall 在 beforeModelDispatch 之前拒绝
     const directRes = await bot.sendIdempotent(projectId, '先分析一下近况', {
       clientRequestId: 'fix01-budget-direct'
     })
