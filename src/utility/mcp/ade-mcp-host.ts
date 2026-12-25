@@ -258,6 +258,31 @@ export class AdeMcpHost {
     })
   }
 
+  /** 常驻会话令牌临近失效的判定阈值：剩余寿命不足 10 分钟即建议轮换（重建驱动重签）。 */
+  private static readonly CREDENTIAL_ROTATION_THRESHOLD_MS = 10 * 60_000
+
+  /**
+   * 审查修正（真机实测：管家常驻会话隔日 @ 即 invalid_or_expired_credential）：
+   * 活驱动不会重建，令牌只在驱动构建时签发——滑动 TTL（30 分钟）在空闲后耗尽、
+   * 或临近硬寿命上限时，活驱动手里的令牌已死/将死，后续工具调用全部 401。
+   * ensureSession 据此关闭活驱动重建（DSH/ACP 按原生会话续接，对话上下文不丢）。
+   */
+  credentialNeedsRotation(sessionId: string, nowMs: number = this.now()): boolean {
+    const record = this.credentials.peek(sessionId)
+    if (!record) return true
+    // 阈值随 TTL 缩放（不超过 TTL 的三分之一）：短 TTL 的测试令牌不会每回合都被判轮换
+    const thresholdMs = Math.min(
+      AdeMcpHost.CREDENTIAL_ROTATION_THRESHOLD_MS,
+      Math.floor(this.tokenTtlMs / 3)
+    )
+    const threshold = nowMs + thresholdMs
+    return (
+      nowMs >= record.expiresAt ||
+      threshold >= record.expiresAt ||
+      threshold >= record.issuedAt + this.tokenMaxLifetimeMs
+    )
+  }
+
   /** Issue (or rotate) the host MCP config for a session; used on new and resume. */
   async issueSessionConfig(sessionId: string): Promise<AcpMcpHttpServer> {
     const port = await this.ensureStarted()
