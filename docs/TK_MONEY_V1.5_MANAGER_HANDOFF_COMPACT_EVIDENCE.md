@@ -2,7 +2,7 @@
 
 日期：2026-12-25
 分支：`feat/v1.5-manager-handoff`（worktree `.worktrees/fix-manager-handoff`）
-基线提交：`839c8ba`（规格定稿提交；其父提交 `88bc387` 是宿主拼装版交接摘要）
+基线提交：`839c8ba`（规格首版；其父提交 `88bc387` 是宿主拼装版交接摘要）。实现提交 `005fe1a`；复核修正 `d3fef46`（兜底摘要只取管家的话，补用例 C4）；规格修订与本文更新在其后的文档提交。
 规格依据：`docs/TK_MONEY_V1.5_MANAGER_HANDOFF_COMPACT_SPEC_V0.1.md`（未修改）；`docs/spec-管家记忆与项目目录.md` §5.4 / §6.2 / §6.3（未修改）
 
 ## 1. 改动文件（共 6 个，全部在既定范围内）
@@ -14,7 +14,7 @@
 | `src/utility/bot/summary.ts` | 仅导出 `SUMMARY_TIMEOUT_MS`、`summarizeFailureReason`；`summarizeBeforeRotate` 行为未动 |
 | `src/utility/bot/context.ts` | 新增并导出 `renderPreviousSummarySection`（`renderRecentSections` 改为复用它，逐字不变）；导出 `listReadableProjectBotMessages` |
 | `src/utility/bot/manager-runtime.ts` | 删除 `recordManagerEngineHandoff` 同步调用及其 import；会话路径 `runBotTurn` 从现成 `prompt` 改为 `buildPrompt(isFirstTurn)`，首回合在 `callPrompt` 末尾追加 `renderPreviousSummarySection(findLatestSuccessfulSummary(...))`；修复调用沿用原 `prompt` |
-| `src/utility/__tests__/bot-manager-handoff.test.ts` | 按 §7 重写，20 条用例（A1–A5、B1–B6、C1–C3、D1–D4、E1） |
+| `src/utility/__tests__/bot-manager-handoff.test.ts` | 按 §7 重写：实现时 20 条（A1–A5、B1–B6、C1–C3、D1–D4、E1），复核补 C4，共 21 条 |
 
 未触碰：`src/utility/workflow/`（WK01）、数据库 schema 与 `SCHEMA_VERSION`、`project_memory` / `MEMORY.md`、`team-memory-jobs.ts`、渲染层（`SummaryDividerRow` 依赖的 `kind = 'summary'` 行为沿用既有）。
 
@@ -22,7 +22,7 @@
 
 - **§4.1 唯一入口**：`turn.ts` `openBotTurnSession`，`handoffManagerEngine` 在第一次 `sessions.open` 之前调用，`turnAudience` 缺省 team 与 `openInput.contextKey` 同源。`manager-runtime.ts` 的同步调用已删。一次性路径（`cliRunner`）不经过会话端口，天然不交接（D4 用例钉住）。
 - **§4.2 检测**：`detectManagerEngineHandoff(store, projectId, toRuntimeId, contextKey)`。最近一条 `surface='bot'` / `purpose='interactive'` / `agentRole='coordinator'`、绑定成员为空且 `context_key` 相同的会话（`listAgentSessions` 自带 `last_active_at DESC` 序）；运行时相同返回 null；幂等用 `store.db` 直接按（`project_id` + `action='manager.engine_handoff'`）查 `audit_logs` 并解析 `metadata_json`，键为（旧会话 id，目标运行时）；无 `nativeSessionId` 返回 null（连兜底也不做）。
-- **§4.3 交接物**：旧引擎条件 = `botSummarize` 开 + 旧会话 `active|closed` + `hasActiveTurn` 为假 + 请求成功且至少一段非空；`sessions.send(old.id, 请求文本, { timeoutMs: 30_000, outputSchema, phase: 'summarize' })`；超时与失败短语复用 `summary.ts`；请求文本按 §5 固定八行 + `buildConversationContext(recent:'excerpt')` + `renderRecentAsText`（本回合受众可读）。解析 `extractJsonValue` + 宽松 zod（八键 nullish，缺键当空，空串条目过滤），八段全空抛错转兜底；不重试、不修格式。兜底摘要 = 最近 3 条本回合受众可读的管家文本各 120 字（`listReadableProjectBotMessages`）+ 宿主补充段。
+- **§4.3 交接物**：旧引擎条件 = `botSummarize` 开 + 旧会话 `active|closed` + `hasActiveTurn` 为假 + 请求成功且至少一段非空；`sessions.send(old.id, 请求文本, { timeoutMs: 30_000, outputSchema, phase: 'summarize' })`；超时与失败短语复用 `summary.ts`；请求文本按 §5 固定八行 + `buildConversationContext(recent:'excerpt')` + `renderRecentAsText`（本回合受众可读）。解析 `extractJsonValue` + 宽松 zod（八键 nullish，缺键当空，空串条目过滤），八段全空抛错转兜底；不重试、不修格式。兜底摘要 = 最近 3 条本回合受众可读、`role = 'bot'` 的管家文本各 120 字（`listReadableProjectBotMessages`）+ 宿主补充段（角色过滤是复核修正 `d3fef46`，见 §7 第 5 条）。
 - **§4.4 落库**：`appendBotMessage(kind:'summary', generatedBy, audience:回合受众)`（摘要行不投影群聊）+ `store.recordActivity(action:'manager.engine_handoff', eventType:'manager_engine_handoff', decision:'allowed', metadata:{ trigger:'engine_switch', fromSessionId, fromRuntimeId, toRuntimeId, contextKey, source, modelUsed, failureReason?, botMessageId })`。`handoffManagerEngine` 全程 try/catch，绝不抛出。
 - **§4.5 消费**：对话理解两条路径走既有 `findLatestSuccessfulSummary` → `renderRecentSections`（复用 `renderPreviousSummarySection`，文字逐字不变）；Manager 会话路径改 `buildPrompt(isFirstTurn)`，首回合在 `callPrompt` 末尾追加同一段文字（`'\n'` 连接），修复调用不变。
 - **§4.6 记忆常驻**：不改装配，E1 用例钉住（项目记忆段在、摘录带满 20 条）。
@@ -41,7 +41,17 @@
 单独复核：`pnpm test src/utility/__tests__/bot-manager-handoff.test.ts` → 20 条全过（约 7s），变异检查后重跑仍 20 条全过。
 磁盘：动手前 `df -h /System/Volumes/Data` 可用 3.3Gi（高于 2Gi 下限）；全程未出现 ENOSPC。
 
-## 4. 用例清单（`bot-manager-handoff.test.ts`，20 条，全部断言实际副作用）
+### 3.1 复核（集成方，2026-12-25：在 `005fe1a` 上读代码并重跑，修正后在 `d3fef46` 上重跑）
+
+| 命令 / 检查 | 结果 |
+|---|---|
+| 提交结构 | `005fe1a` 的父提交是 `839c8ba`；7 个文件都是普通文件（软链 `node_modules` 未入库）；工作树干净 |
+| 逐条对规格读实现（§4.1–§4.6、§5） | 一处不符：兜底摘录没有过滤消息角色，取的是任意 `kind = 'text'` 行。真实流程里 CEO 的新消息在回合开始前已经落库，「最近结论与决定」的第一条会是 CEO 自己刚发的那句话。先写用例 C4 复现（在 `005fe1a` 上失败，输出里第一条就是 CEO 的消息），再修 |
+| `pnpm run typecheck`（`d3fef46`） | 通过，exit 0 |
+| `pnpm test bot-manager-handoff bot-turn bot-context bot-conversation bot-manager-runtime bot-runtime bot-action-mode bot-turn-mode`（`d3fef46`） | 8 个文件、177 条全过（实现时 176 + C4），约 48 秒 |
+| 独立重跑变异 M3 / M4 / M6，新增 M8（去掉角色过滤） | 各自只有预期的那一条失败：C1 / A4 / D2 / C4；还原后 md5 一致，`git status` 只剩预期的两处改动 |
+
+## 4. 用例清单（`bot-manager-handoff.test.ts`，21 条，全部断言实际副作用）
 
 - **A1** 无会话不交接：0 摘要行、0 审计、0 条 summarize 发送；open 的 contextKey = `orchestrator:main_chat`。
 - **A2** 同运行时（active 与 closed 续接）不交接：0 summarize、0 行、0 审计。
@@ -58,6 +68,7 @@
 - **C1** team 回合：行 audience='team'、含「待你处理 1 项」、不含待审批标题；审计 contextKey = main_chat。
 - **C2** control 回合：audience='control'、含「待审批 1 项 + 标题」；contextKey = control。
 - **C3** private 受众的管家文本不进 team 回合兜底摘要（`botSummarize=false` 路径）。
+- **C4**（复核补入）兜底摘要只取管家的话：回合开始前已落库的 CEO 消息不进【最近结论与决定】，管家文本仍在。
 - **D1** 对话理解（`interpretWithRuntime` + 假端口）：首回合提示词含【上一段对话的摘要】与交接摘要全文（>300 字整篇在场）；同一条原生会话第二回合不再带、也不再交接。
 - **D2** Manager 会话路径（`createManagerTurnRunner` + 假端口）：首回合 interpret 发送含摘要段；第二回合不含；格式修复那次发送不含摘要（与既有行为一致）。
 - **D3** `collectRecentWindow` 不含交接摘要行。
@@ -79,6 +90,7 @@
 | M5 | `manager-handoff.ts`：旧引擎请求失败改为向外抛出 | B2 | exit 1，仅 B2 失败 |
 | M6 | `manager-runtime.ts`：删去 `if (!isFirstTurn) return callPrompt`（每回合都带摘要） | D2 | exit 1，仅 D2 失败 |
 | M7 | `manager-handoff.ts`：`generatedBy` 恒为 null | D1 | exit 1，D1 失败（`findLatestSuccessfulSummary` 只认 `generatedBy` 非空，首回合带不上摘要）；B1–B4/D2/E1 因同样断言 `generatedBy` 一并失败 |
+| M8 | `manager-handoff.ts`：兜底摘录去掉 `message.role === 'bot'`（取任意文本行） | C4 | exit 1，仅 C4 失败（复核方实测；M3 / M4 / M6 复核方重跑，结果与上表一致） |
 
 ## 6. 未验证范围（本包不做）与留给后续
 
@@ -94,9 +106,10 @@
 2. **宿主补充段标题恒在**：§4.3 说「两种来源都在文末追加当前项目状态」「数量为 0 的行不写」，故实现为标题恒在、数量为 0 的行省略（全为 0 时标题下没有内容行）。如产品希望全空时连标题也省，改 `renderHostSupplement` 一处即可。
 3. **摘要行写库失败时的审计**：`botMessageId` 置 null 仍写审计（幂等键在审计里，避免下一回合再付一次旧引擎调用）；审计写失败才放弃（返回 null，不挡回合）。§4.4 未写明这一组合，取了保守侧。
 4. **`modelUsed` 的归属**：旧引擎没报模型名时退回旧会话记录上的 `modelOverride`（再退 null），来源行与审计都用它；summarizeBeforeRotate 用的是当回合 binding，但交接场景 binding 是新引擎的，取旧会话行上的覆盖更准确。
-5. **兜底摘录取数**：88bc387 用 `listBotMessages(projectId, 8)` 不过滤受众（规格点名的缺陷 #3）；实现改为 `listReadableProjectBotMessages` 按受众翻页凑 3 条管家文本，顺序沿用「最新在前」。
+5. **兜底摘录取数**：88bc387 用 `listBotMessages(projectId, 8)` 不过滤受众（规格点名的缺陷 #3）；实现改为 `listReadableProjectBotMessages` 按受众翻页凑 3 条，顺序沿用「最新在前」。**本条原写「3 条管家文本」，与 `005fe1a` 的代码不符**：当时没有过滤消息角色，CEO 的新消息会被当成第一条结论；复核发现后补了 `role = 'bot'`（`d3fef46`，用例 C4）。
 6. **幂等键的粒度**：按规格 §4.2 是（旧会话 id，目标运行时），不是（from, to）全序；A→B→A 用例按此实现并各交接一次。
 7. **Manager 首回合摘要的选取**：`findLatestSuccessfulSummary` 取最近一条成功摘要（可能是换会话摘要而非交接摘要），与对话理解路径同源同段文字（§4.5 的「同一段摘要文字」）。
 8. **旧会话 `failed` 的原因短语**：规格表格只列了 `active|closed` 之外都兜底，短语「旧会话状态不可用（failed）」为本包拟定；`disposed` / `retired_legacy` 走同一短语。
 9. **既有用例改动**：无。四个既有宿主拼装版用例随文件按 §7 重写（规格 §6 改动清单要求重写该测试文件），其余测试文件未动、断言未放宽。
 10. **`hasActiveTurn` 的接线**：`BotTurnSessionPort` 加的是可选方法，`AgentSessionService` 结构上已满足，生产传参即生效；本包未在生产接线处加显式断言，依赖结构类型。
+11. **兜底原因短语的全部取值**（来源行括号里那一句）：`摘要设置已关闭`、`旧会话正在回合中`、`旧会话状态不可用（<status>）`；请求或解析失败时是 `summarizeFailureReason` 给出的 `超时 30 秒`、`返回的内容不是约定的 JSON`、`返回的内容不符合约定格式`、`出错：<错误首行，最多 120 字>`（八段全空时是 `出错：manager handoff summary is empty`）。
