@@ -293,7 +293,9 @@ describe('useManagerSettingsStore：Manager 设置保存与冲突', () => {
           autoReviewInternalDeliveries: false,
           autoRecoverFailedTasks: false,
           autoTeamMemberLifecycle: false,
-          autoConfirmPlan: false
+          autoConfirmPlan: false,
+          autoReassignTasks: false,
+          autoCancelTasks: false
         }
       }
     })

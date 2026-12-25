@@ -9,7 +9,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { RuntimeBinding } from '../../shared/contracts'
-import { genericDocumentExecution, type ManagerTurn } from '../../shared/execution'
+import { genericDocumentExecution } from '../../shared/execution'
+import type { ManagerTurn } from '../../shared/manager-contracts'
+import type { runStructuredCli } from '../runtime/cli-runner'
 import type { ManagerActionReceipt } from '../../shared/manager-contracts'
 import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { managerTaskStateVersion } from '../bot/manager-versions'
@@ -40,13 +42,13 @@ const BINDING: RuntimeBinding = {
   updatedAt: new Date().toISOString()
 }
 
-function runnerCliSequence(turns: ManagerTurn[]): unknown {
+function runnerCliSequence(turns: ManagerTurn[]): typeof runStructuredCli {
   let index = 0
   return (async () => {
     const turn = turns[Math.min(index, turns.length - 1)]
     index += 1
     return { data: turn, modelUsed: 'test-model' }
-  })
+  }) as unknown as typeof runStructuredCli
 }
 
 describe('F 真实链路（V1.5 任务控制 §3.F）', () => {
@@ -91,6 +93,7 @@ describe('F 真实链路（V1.5 任务控制 §3.F）', () => {
         dataDir: dir,
         cliRunnerOverride: runnerCliSequence([
           {
+            reply: null,
             actions: [
               {
                 actionId: 'reassign-f1',
@@ -106,7 +109,7 @@ describe('F 真实链路（V1.5 任务控制 §3.F）', () => {
           },
           // 第二次调用拿到 applied 回执后给出如实结论
           { reply: '已把「要改派的任务」改派给成员乙；任务还在待办，需要立即开始时再派发。' }
-        ]) as never
+        ])
       })
       const { message, result } = await runner.run({
         projectId,
@@ -160,6 +163,7 @@ describe('F 真实链路（V1.5 任务控制 §3.F）', () => {
         dataDir: dir,
         cliRunnerOverride: runnerCliSequence([
           {
+            reply: null,
             actions: [
               {
                 actionId: 'cancel-f2',
@@ -175,7 +179,7 @@ describe('F 真实链路（V1.5 任务控制 §3.F）', () => {
             reply: '现在还不能替你取消任务：设置里「允许 Manager 取消任务」是关闭的。可以在任务卡上手动取消，或打开设置后再让我提交一次。'
           }
         ])
-      }) as never
+      })
       const { message, result } = await runner.run({
         projectId,
         text: '把这个任务取消掉',

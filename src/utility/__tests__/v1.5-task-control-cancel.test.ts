@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SqlRow } from '../db/store-shared'
+import type { AgentStopResult } from '../agent-session/stop-result'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import { AgentSessionService } from '../agent-session/service'
@@ -19,7 +20,8 @@ import type {
   AgentPromptResult,
   AgentSessionHandle
 } from '../agent-session/session-handle'
-import type { ManagerActionEnvelope, ManagerActionReceipt } from '../../shared/manager-contracts'
+import type { RuntimeBinding } from '../../shared/contracts'
+import type { ManagerActionEnvelope, ManagerActionReceipt, ManagerTurn } from '../../shared/manager-contracts'
 import type { runStructuredCli } from '../runtime/cli-runner'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -35,7 +37,7 @@ import { getManagerSettings } from '../db/manager-policy'
 import { assignTeamMemberTask } from '../db/team-member-lifecycle'
 import { TASK_DEPENDENCY_SOURCE_EXPLICIT } from '../db/task-dependencies'
 import { AdeStore } from '../db/store'
-import { genericDocumentExecution, type ManagerTurn } from '../../shared/execution'
+import { genericDocumentExecution } from '../../shared/execution'
 
 const tempDirs: string[] = []
 
@@ -87,15 +89,7 @@ function addDependency(store: AdeStore, projectId: string, downstreamTaskId: str
 // ==================== 原生会话夹具（进行中任务用） ====================
 
 interface FakeBehavior {
-  closeSession?: (options?: { timeoutMs?: number }) => Promise<{
-    outcome: string
-    scope: string
-    confirmed: boolean
-    mechanism: string
-    descendants: string
-    processExited?: boolean
-    detail: string
-  }>
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   prompt?: (context: {
     text: string
     options: AgentPromptOptions
@@ -107,15 +101,7 @@ class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   readonly supportsTurnCancel = true
   readonly promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
-  closeSession?: (options?: { timeoutMs?: number }) => Promise<{
-    outcome: string
-    scope: string
-    confirmed: boolean
-    mechanism: string
-    descendants: string
-    processExited?: boolean
-    detail: string
-  }>
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   private closed = false
 
   constructor(
@@ -265,7 +251,7 @@ describe('D cancel_task 取消（V1.5 任务控制 §3.D）', () => {
       const runId = runningRunId(store, task.id)
 
       // 截停 store.transitionTask：任务流转到 cancelled 的那一刻，读取运行状态
-      let runStatusAtCancelTransition: string | undefined
+      let runStatusAtCancelTransition: string | null | undefined
       const storeProxy = new Proxy(store, {
         get(target, prop, receiver) {
           if (prop === 'transitionTask') {
@@ -556,7 +542,7 @@ describe('D cancel_task 取消（V1.5 任务控制 §3.D）', () => {
           scope: 'session',
           confirmed: true,
           mechanism: 'local_close',
-          descendants: 'none',
+          descendants: 'not_verified',
           detail: 'closed for test'
         }
       },
@@ -690,7 +676,7 @@ describe('D cancel_task 取消（V1.5 任务控制 §3.D）', () => {
 
 // ==================== D5 的真实链路部分（createManagerTurnRunner） ====================
 
-const BINDING = {
+const BINDING: RuntimeBinding = {
   agentRole: 'compliance',
   runtimeId: 'cli_codex',
   modelOverride: null,
@@ -749,6 +735,7 @@ describe('D5b 真实链路：管家取消必需质检任务并在落库消息中
         dataDir: dir,
         cliRunnerOverride: runnerCliSequence([
           {
+            reply: null,
             actions: [
               {
                 actionId: 'cancel-runner-1',

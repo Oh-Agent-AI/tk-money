@@ -5,8 +5,7 @@
  * - E2 默认值：没有设置记录的项目读产品默认（true）；旧记录缺键读作 true；
  *   显式关闭按存值 false；记录损坏按最小权限（false）。
  * - E3 IPC `.strict()` 没被放宽：带新键的 patch 被接受，未知键被拒绝且不写入。
- * - E5 MANAGER_ENABLE_META.impact 列出自动动作清单（含改派、取消，不删已有项）。
- * （E4 界面用例在 src/renderer/src/components/settings/v1.5-task-control-manager-settings-ui.test.ts）
+ * （E4 / E5 界面用例在 src/renderer/src/components/settings/v1.5-task-control-manager-settings-ui.test.ts）
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,7 +14,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { ManagerSettingsPatch } from '../../shared/manager-contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import { ManagerSettingsRevisionConflictError, updateManagerSettingsChecked } from '../bot/manager-settings-service'
-import { MANAGER_ENABLE_META } from '../../renderer/src/lib/manager-settings-helpers'
 import { getManagerSettings, managerSettingsKey, updateManagerSettings } from '../db/manager-policy'
 import { DEFAULT_MANAGER_POLICY } from '../../shared/manager-contracts'
 import { AdeStore } from '../db/store'
@@ -188,18 +186,5 @@ describe('E3 IPC 校验', () => {
         { expectedRevision: 0, actor: 'ceo' }
       )
     ).toThrowError(ManagerSettingsRevisionConflictError)
-  })
-})
-
-describe('E5 启用说明列出自动动作', () => {
-  it('MANAGER_ENABLE_META.impact 列出改派与取消，且不删已有动作', () => {
-    const impact = MANAGER_ENABLE_META.impact
-    // 已有项不删
-    for (const existing of ['派发', '重排', '复审', '恢复', '组队']) {
-      expect(impact).toContain(existing)
-    }
-    // 本包加在末尾的两个动作
-    expect(impact).toContain('改派任务')
-    expect(impact).toContain('取消任务')
   })
 })

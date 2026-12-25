@@ -38,7 +38,9 @@ function defaultSnapshot(overrides: Partial<ManagerSettingsState> = {}): Manager
       maxRecoveryAttempts: 3,
       maxAdditionalTasks: 20,
       autoTeamMemberLifecycle: true,
-      autoConfirmPlan: true
+      autoConfirmPlan: true,
+      autoReassignTasks: true,
+      autoCancelTasks: true
     },
     revision: 0,
     updatedAt: '',
@@ -57,7 +59,9 @@ function explicitOffSnapshot(): ManagerSettingsState {
       maxRecoveryAttempts: 0,
       maxAdditionalTasks: 0,
       autoTeamMemberLifecycle: false,
-      autoConfirmPlan: false
+      autoConfirmPlan: false,
+      autoReassignTasks: false,
+      autoCancelTasks: false
     },
     revision: 2,
     updatedAt: '2026-12-25T00:00:00.000Z'
@@ -125,7 +129,7 @@ describe('A2 默认项目草稿不产生写入', () => {
 })
 
 describe('E1 文案与新默认一致', () => {
-  it('启用说明与五个开关的 impact 都以「默认开启」开头，不再有「逐项授权」式表述', () => {
+  it('启用说明与各开关的 impact 都以「默认开启」开头，不再有「逐项授权」式表述', () => {
     expect(MANAGER_ENABLE_META.impact).toContain('默认开启。')
     expect(MANAGER_ENABLE_META.impact).toContain('可在下方逐项关闭')
     expect(MANAGER_ENABLE_META.impact).not.toContain('仍需逐项授权')

@@ -21,6 +21,7 @@ import { defaultCostAuthorization } from '@shared/cost-authorization'
 import { useManagerSettingsStore } from '@renderer/store/useManagerSettingsStore'
 import {
   AUTO_POLICY_KEYS,
+  MANAGER_ENABLE_META,
   managerDraftFromSettings
 } from '@renderer/lib/manager-settings-helpers'
 import { ManagerSettingsSection } from './ManagerSettingsSection'
@@ -201,5 +202,16 @@ describe('E4 任务级改派 / 取消的界面开关（V1.5 任务控制 §3.E4�
     }
     expect(lastPatch!.policy!.autoReassignTasks).toBe(false)
     expect(lastPatch!.policy!.autoCancelTasks).toBe(false)
+  })
+
+  it('E5 启用说明列出改派与取消，且不删已有动作', () => {
+    const impact = MANAGER_ENABLE_META.impact
+    // 已有项不删
+    for (const existing of ['派发', '重排', '复审', '恢复', '组队']) {
+      expect(impact).toContain(existing)
+    }
+    // 本包加在末尾的两个动作
+    expect(impact).toContain('改派任务')
+    expect(impact).toContain('取消任务')
   })
 })

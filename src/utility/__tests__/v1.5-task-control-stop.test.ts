@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentStopResult } from '../agent-session/stop-result'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import { AgentSessionService } from '../agent-session/service'
@@ -49,16 +50,7 @@ async function waitFor(condition: () => boolean, timeoutMs = 3_000): Promise<voi
 }
 
 interface FakeBehavior {
-  closeSession?: (options?: { timeoutMs?: number }) => Promise<{
-    outcome: string
-    scope: string
-    confirmed: boolean
-    mechanism: string
-    descendants: string
-    processExited?: boolean
-    detail: string
-    stage?: string
-  }>
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   prompt?: (context: {
     text: string
     options: AgentPromptOptions
@@ -70,16 +62,7 @@ class FakeDriver implements AgentSessionHandle {
   readonly capabilities = { streams: true, structuredOutput: true } as const
   readonly supportsTurnCancel = true
   readonly promptCalls: Array<{ text: string; options: AgentPromptOptions }> = []
-  closeSession?: (options?: { timeoutMs?: number }) => Promise<{
-    outcome: string
-    scope: string
-    confirmed: boolean
-    mechanism: string
-    descendants: string
-    processExited?: boolean
-    detail: string
-    stage?: string
-  }>
+  closeSession?: (options?: { timeoutMs?: number }) => Promise<AgentStopResult>
   private closed = false
 
   constructor(
@@ -297,7 +280,7 @@ describe('B 共享停止件 stopTaskWorkAndWait（V1.5 任务控制 §3.B）', (
           scope: 'session',
           confirmed: true,
           mechanism: 'local_close',
-          descendants: 'none',
+          descendants: 'not_verified',
           detail: 'closed for test',
           ...(options ? {} : {})
         }
