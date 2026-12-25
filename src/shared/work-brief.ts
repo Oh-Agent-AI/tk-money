@@ -93,6 +93,31 @@ export const WORK_BRIEF_ISSUE_TYPES: readonly WorkBriefIssueType[] = [
 ]
 
 /**
+ * 问题类型的中文标签（V1.5 第二包 §2.1：从任务卡挪到 shared 共用）。
+ * 任务卡的渲染层不能被 src/utility 引用，而管家侧的唤醒渲染、任务摘要与复盘统计
+ * 也要显示同一套标签——放 shared 让两边同源，不要复制成两份。
+ */
+export const WORK_BRIEF_ISSUE_TYPE_LABELS: Record<WorkBriefIssueType, string> = {
+  blocked: '阻塞',
+  missing_input: '缺输入',
+  tool_failure: '工具失败',
+  quality: '质量',
+  scope_change: '范围变化',
+  other: '其它'
+}
+
+/**
+ * 结果的中文标签：接手提示词、唤醒渲染、任务摘要与复盘统计共用同一份措辞。
+ * uncertain 写「结果不确定」——未知如实说，不冒充成功或失败。
+ */
+export const WORK_BRIEF_OUTCOME_LABELS: Record<WorkBriefOutcome, string> = {
+  succeeded: '完成',
+  failed: '失败',
+  cancelled: '已取消',
+  uncertain: '结果不确定'
+}
+
+/**
  * 成员输出契约里 `brief` 字段的 JSON Schema 片段（规格 §2.2）：
  * 字段齐全的对象结构，所有字段都不必填。推理模式的交付 schema 与工作区模式的动作 schema
  * 共用这一份，保证两条通道同源；zod 侧对 brief 只用 z.unknown() 放行，形状校验由清洗做。

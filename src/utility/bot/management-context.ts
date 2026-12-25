@@ -27,6 +27,14 @@ import type {
   AgentRole
 } from '../../shared/contracts'
 import { getPlatformProfile, listOpenedPlatforms } from '../../shared/platform-registry'
+import {
+  parseWorkBrief,
+  WORK_BRIEF_ISSUE_TYPE_LABELS,
+  WORK_BRIEF_OUTCOME_LABELS,
+  type WorkBrief,
+  type WorkBriefIssueType,
+  type WorkBriefOutcome
+} from '../../shared/work-brief'
 import { getManagerAuthorityBotProfile } from '../members/identity'
 import type { AdeStore } from '../db/store'
 import { getLatestPlanConfirmation } from '../db/analytics'
@@ -214,10 +222,42 @@ export interface ManagementTaskSummary {
   estimatedCostUsd: number
   actualCostUsd: number
   targetArtifactId: string | null
+  /** 任务当前的执行成员（V1.5 第二包 §2.2）；没有为 null */
+  assigneeMemberId: string | null
+  /** 这个任务最新一条工作简报的摘要（V1.5 第二包 §2.2）；没有简报为 null */
+  latestBrief: WorkBriefSummary | null
   createdAt: string
   updatedAt: string
   completedAt: string | null
 }
+
+/**
+ * 最新简报的摘要（V1.5 第二包 §2.2）。这份摘要每回合都会预取进管家的提示词，所以字段要短：
+ * 自述每项截到 120 字、问题最多 3 条、不带 nextStep（要看全文用 get_task_briefs）。
+ * 「成员自述」的三项（done / remaining / needsDecision / issues）是成员的说法，渲染时必须带出处标注。
+ */
+export interface WorkBriefSummary {
+  turnId: string
+  outcome: WorkBriefOutcome
+  finishedAt: string | null
+  /** 下面每项最多 120 字，超出截断 */
+  done: string | null
+  remaining: string | null
+  needsDecision: string | null
+  stopReason: string | null
+  hostNote: string | null
+  /** 最多 3 条，每条说明最多 120 字 */
+  issues: Array<{ type: WorkBriefIssueType; text: string }>
+  /** 问题或「需要决定」不为空 */
+  hasOpenIssues: boolean
+  /** 这个任务一共有几条简报 */
+  briefCount: number
+}
+
+/** 简报摘要的自述文本上限（规格 §2.2：每项最多 120 字） */
+const WORK_BRIEF_SUMMARY_TEXT_LIMIT = 120
+/** 简报摘要的问题条数上限（规格 §2.2：最多 3 条） */
+const WORK_BRIEF_SUMMARY_ISSUE_LIMIT = 3
 
 export interface ManagementBlockerSummary {
   taskId: string
@@ -492,7 +532,77 @@ function summarizeSprint(sprint: Sprint): ManagementSprintSummary {
   }
 }
 
-function summarizeTask(task: Task): ManagementTaskSummary {
+function truncateBriefText(text: string | null | undefined): string | null {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  if (!trimmed) return null
+  return trimmed.length > WORK_BRIEF_SUMMARY_TEXT_LIMIT
+    ? trimmed.slice(0, WORK_BRIEF_SUMMARY_TEXT_LIMIT)
+    : trimmed
+}
+
+/** 最新一条简报的摘要（V1.5 第二包 §2.2）；briefCount 是任务名下简报总数。 */
+export function summarizeWorkBrief(brief: WorkBrief, briefCount: number): WorkBriefSummary {
+  const report = brief.selfReport
+  const issues = (report?.issues ?? [])
+    .slice(0, WORK_BRIEF_SUMMARY_ISSUE_LIMIT)
+    .map((issue) => ({
+      type: issue.type,
+      text: truncateBriefText(issue.text) ?? ''
+    }))
+    .filter((issue) => issue.text !== '')
+  const needsDecision = truncateBriefText(report?.needsDecision)
+  return {
+    turnId: brief.turnId,
+    outcome: brief.outcome,
+    finishedAt: brief.facts.finishedAt,
+    done: truncateBriefText(report?.done),
+    remaining: truncateBriefText(report?.remaining),
+    needsDecision,
+    stopReason: truncateBriefText(brief.facts.stopReason),
+    hostNote: truncateBriefText(brief.facts.hostNote),
+    issues,
+    hasOpenIssues: issues.length > 0 || needsDecision !== null,
+    briefCount
+  }
+}
+
+/**
+ * 一批任务的最新简报摘要（V1.5 第二包 §2.2）：两条查询拿完全部数据——总数按任务分组，
+ * 最新一条按接手提示词与时间线同一的取行口径（finished_at / created_at / id 从新到旧）取每任务第一行。
+ * 损坏的 brief_json 按没有简报处理，不报错（不变量 7：旧数据兼容）。
+ */
+function latestBriefSummaries(store: AdeStore, taskIds: readonly string[]): Map<string, WorkBriefSummary> {
+  const map = new Map<string, WorkBriefSummary>()
+  if (taskIds.length === 0) return map
+  const placeholders = taskIds.map(() => '?').join(', ')
+  const countRows = store.db
+    .prepare(
+      `SELECT task_id, COUNT(*) AS total FROM member_work_turns
+        WHERE brief_json IS NOT NULL AND task_id IN (${placeholders})
+        GROUP BY task_id`
+    )
+    .all(...taskIds) as Array<{ task_id?: unknown; total?: unknown }>
+  const countByTask = new Map(countRows.map((row) => [String(row.task_id), Number(row.total)]))
+  const rows = store.db
+    .prepare(
+      `SELECT task_id, brief_json FROM member_work_turns
+        WHERE brief_json IS NOT NULL AND task_id IN (${placeholders})
+        ORDER BY finished_at DESC, created_at DESC, id DESC`
+    )
+    .all(...taskIds) as Array<{ task_id?: unknown; brief_json?: unknown }>
+  const seen = new Set<string>()
+  for (const row of rows) {
+    const taskId = String(row.task_id)
+    if (seen.has(taskId)) continue
+    seen.add(taskId)
+    const brief = parseWorkBrief(row.brief_json == null ? null : String(row.brief_json))
+    if (!brief) continue
+    map.set(taskId, summarizeWorkBrief(brief, countByTask.get(taskId) ?? 1))
+  }
+  return map
+}
+
+function summarizeTask(task: Task, latestBrief: WorkBriefSummary | null = null): ManagementTaskSummary {
   return {
     id: task.id,
     stateVersion: managerTaskStateVersion(task),
@@ -511,6 +621,8 @@ function summarizeTask(task: Task): ManagementTaskSummary {
     estimatedCostUsd: task.estimatedCostUsd,
     actualCostUsd: task.actualCostUsd,
     targetArtifactId: task.targetArtifactId,
+    assigneeMemberId: task.assigneeMemberId ?? null,
+    latestBrief,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     completedAt: task.completedAt
@@ -693,7 +805,12 @@ export function buildManagementContext(
   const sprints = store.listSprints(projectId)
   const activeSprint = store.getActiveSprint(projectId)
   const sprintsIndex = buildIndex('Sprint', sprints.map(summarizeSprint), limits.sprints)
-  const tasksIndex = buildIndex('任务', tasks.map(summarizeTask), limits.tasks)
+  const briefSummaries = latestBriefSummaries(store, tasks.map((task) => task.id))
+  const tasksIndex = buildIndex(
+    '任务',
+    tasks.map((task) => summarizeTask(task, briefSummaries.get(task.id) ?? null)),
+    limits.tasks
+  )
   const blockers = tasks.filter(isBlockedTask)
   const summarizePlan = (plan: PlanConfirmationRecord | null): ManagementPlanSummary | null =>
     plan
@@ -960,6 +1077,31 @@ function renderAccountCapability(capability: AccountCapabilities): string {
   return `浏览 ${yn(capability.canBrowse)}，发布 ${yn(capability.canPublish)}，挂商品 ${yn(capability.canAttachProduct)}，自动发布 ${yn(capability.canAutoPublish)}，广告花费 ${yn(capability.canSpendAds)}`
 }
 
+/**
+ * 任务行里的最新简报段（V1.5 第二包 §2.2）。事实段与成员自述段分开标注——自述三项必须
+ * 带「成员自述」出处，不能混写成宿主事实。没有简报时这段不进 extra，任务行与改动前逐字一致。
+ */
+function renderTaskBriefInline(brief: WorkBriefSummary): string {
+  const parts: string[] = []
+  const facts: string[] = []
+  if (brief.stopReason) facts.push(`停止原因：${brief.stopReason}`)
+  if (brief.hostNote) facts.push(`宿主说明：${brief.hostNote}`)
+  if (facts.length > 0) parts.push(`事实：${facts.join('；')}`)
+  const report: string[] = []
+  if (brief.done) report.push(`做成了什么：${brief.done}`)
+  if (brief.remaining) report.push(`没做完：${brief.remaining}`)
+  for (const issue of brief.issues) {
+    report.push(`问题[${WORK_BRIEF_ISSUE_TYPE_LABELS[issue.type]}]：${issue.text}`)
+  }
+  if (brief.needsDecision) report.push(`需要决定：${brief.needsDecision}`)
+  if (report.length > 0) {
+    parts.push(`成员自述：${report.join('；')}`)
+  } else {
+    parts.push('成员自述：这一轮成员没有留下自述')
+  }
+  return `最新简报（第 ${brief.briefCount} 轮 · ${WORK_BRIEF_OUTCOME_LABELS[brief.outcome]}）：${parts.join('｜')}`
+}
+
 /** 把八层管理上下文渲染成放进提示词的中文文本；只使用上下文中已有的数字与结论 */
 export function renderManagementContextAsText(ctx: ManagementContext): string {
   const lines: string[] = []
@@ -1054,11 +1196,13 @@ export function renderManagementContextAsText(ctx: ManagementContext): string {
   if (ctx.delivery.tasks.items.length > 0) {
     for (const task of ctx.delivery.tasks.items) {
       const extra = [
+        task.assigneeMemberId ? `执行人 ${task.assigneeMemberId}` : '',
         task.blockedReason ? `阻塞：${task.blockedReason}` : '',
         task.errorMessage ? `错误：${task.errorMessage}` : '',
         `重试 ${task.retryCount}`,
         `预估费用 ${fmtMoney(task.estimatedCostUsd)}`,
-        `实际费用 ${fmtMoney(task.actualCostUsd)}`
+        `实际费用 ${fmtMoney(task.actualCostUsd)}`,
+        task.latestBrief ? renderTaskBriefInline(task.latestBrief) : ''
       ].filter(Boolean)
       lines.push(
         `- [${task.status}] ${task.title}（id=${task.id}，stateVersion=${task.stateVersion}，${task.priority}，${task.taskType}，角色 ${task.agentRole}，${extra.join('，')}）`

@@ -1881,6 +1881,11 @@ export interface RetroReport {
   workflow: RetroSection
   /** 目标设定：KR 是否定得过易、过难或口径有问题 */
   goalSetting: RetroSection
+  /**
+   * 工作简报（V1.5 第二包 §2.4）：周期内任务的成员自述问题统计，确定性生成、不调模型。
+   * 可选：第一包及更早落库的旧报告没有这个字段，界面照常渲染；问题计数出自成员自述，不是宿主事实。
+   */
+  workBriefs?: RetroSection
   /** 经验沉淀：CEO 确认复盘后写入项目记忆 */
   lessons: string[]
   /** Skill 修订建议：只是建议，需 CEO 批准后由人合入技能文件 */

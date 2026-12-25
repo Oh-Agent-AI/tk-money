@@ -1066,8 +1066,11 @@ describe('F 既有边界', () => {
       const result = parseManagerAction({ kind, payload: { turnId: 'mwt_x', brief: {} } })
       expect(result.ok).toBe(false)
     }
-    // 管家只读工具清单里也没有
+    // 管家只读工具清单里也没有修改或删除简报的入口。
+    // V1.5 第二包新增的 get_task_briefs 是只读查询工具（id 里的 briefs 指读取），不算修改/删除入口，跳过；
+    // 其余工具 id 仍不得出现 brief（V1.5 第二包 §2.3）。
     for (const toolId of [...MANAGER_READ_TOOL_IDS, ...MANAGEMENT_TOOL_IDS]) {
+      if (toolId === 'get_task_briefs') continue
       expect(toolId.toLowerCase()).not.toContain('brief')
     }
   })

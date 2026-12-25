@@ -265,3 +265,14 @@ export function listBriefRowsForTask(store: AdeStore, taskId: string, limit: num
     )
     .all(taskId, limit) as SqlRow[]
 }
+
+/**
+ * 任务名下简报总数（brief_json 非空的回合行数，纯读）。
+ * 「第 n 轮」没有轮次列可用：最新一条的轮次就是这个任务的简报总数，从旧到新数（V1.5 第二包 §2.1）。
+ */
+export function countBriefRowsForTask(store: AdeStore, taskId: string): number {
+  const row = store.db
+    .prepare('SELECT COUNT(*) AS total FROM member_work_turns WHERE task_id = ? AND brief_json IS NOT NULL')
+    .get(taskId) as { total?: unknown }
+  return Number(row.total ?? 0)
+}
