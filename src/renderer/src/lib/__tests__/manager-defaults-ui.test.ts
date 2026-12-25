@@ -37,7 +37,8 @@ function defaultSnapshot(overrides: Partial<ManagerSettingsState> = {}): Manager
       autoRecoverFailedTasks: true,
       maxRecoveryAttempts: 3,
       maxAdditionalTasks: 20,
-      autoTeamMemberLifecycle: true
+      autoTeamMemberLifecycle: true,
+      autoConfirmPlan: true
     },
     revision: 0,
     updatedAt: '',
@@ -55,7 +56,8 @@ function explicitOffSnapshot(): ManagerSettingsState {
       autoRecoverFailedTasks: false,
       maxRecoveryAttempts: 0,
       maxAdditionalTasks: 0,
-      autoTeamMemberLifecycle: false
+      autoTeamMemberLifecycle: false,
+      autoConfirmPlan: false
     },
     revision: 2,
     updatedAt: '2026-12-25T00:00:00.000Z'

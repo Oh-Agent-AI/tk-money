@@ -191,6 +191,85 @@ describe('describePlanCard：确认记录结果（成功/部分/零任务/调度
   })
 })
 
+describe('describePlanCard：管家自动确认（V1.5 计划自动确认 §2.4）', () => {
+  it('E1 自动确认且创建了任务：标签与详情用 §2.4 原文，没有确认入口', () => {
+    const view = describePlanCard(state({
+      status: 'confirmed',
+      confirmation: { ...attempt({ confirmedBy: 'manager' }), version: 1 }
+    }))
+    expect(view.status).toBe('confirmed')
+    expect(view.label).toBe('已自动确认')
+    expect(view.detail).toBe('管家已自动确认，创建 1 项任务。可随时在任务卡上查看进度或取消。')
+    expect(view.canConfirm).toBe(false)
+    expect(view.canRetryDispatch).toBe(false)
+  })
+
+  it('E2 部分创建与未创建任务：管家自动确认的部分创建有专属文案，零任务沿用原文', () => {
+    const partial = describePlanCard(state({
+      status: 'confirmed',
+      confirmation: {
+        ...attempt({
+          outcome: 'partial',
+          createdTaskIds: ['task_1'],
+          skipped: [{ key: 'a', title: '任务 A', reason: '账号暂停', issues: [] }],
+          confirmedBy: 'manager'
+        }),
+        version: 1
+      }
+    }))
+    expect(partial.status).toBe('partial')
+    expect(partial.label).toBe('已自动确认（部分创建）')
+    expect(partial.detail).toBe('管家已自动确认，创建 1 项任务，跳过 1 项。')
+    expect(partial.canConfirm).toBe(false)
+
+    const empty = describePlanCard(state({
+      status: 'confirmed',
+      confirmation: {
+        ...attempt({
+          outcome: 'empty',
+          createdTaskIds: [],
+          skipped: [{ key: 'a', title: '任务 A', reason: '账号暂停', issues: [] }],
+          confirmedBy: 'manager'
+        }),
+        version: 1
+      }
+    }))
+    expect(empty.status).toBe('empty')
+    expect(empty.label).toBe('未创建任务')
+    expect(empty.detail).toContain('没有创建任务')
+    expect(empty.canConfirm).toBe(false)
+  })
+
+  it('E3 CEO 确认或旧记录缺 confirmedBy：文案与改动前一致', () => {
+    for (const confirmedBy of ['ceo', 'user', 'tmm_member', undefined]) {
+      const view = describePlanCard(state({
+        status: 'confirmed',
+        confirmation: {
+          ...attempt(confirmedBy === undefined ? {} : { confirmedBy }),
+          version: 1
+        }
+      }))
+      expect(view.status).toBe('confirmed')
+      expect(view.label).toBe('已确认')
+      expect(view.detail).toBe('已提交确认记录，创建 1 项任务。')
+      const partialView = describePlanCard(state({
+        status: 'confirmed',
+        confirmation: {
+          ...attempt({
+            outcome: 'partial',
+            createdTaskIds: ['task_1'],
+            skipped: [{ key: 'a', title: '任务 A', reason: '账号暂停', issues: [] }],
+            ...(confirmedBy === undefined ? {} : { confirmedBy })
+          }),
+          version: 1
+        }
+      }))
+      expect(partialView.label).toBe('部分创建')
+      expect(partialView.detail).toBe('已创建 1 项任务，跳过 1 项。')
+    }
+  })
+})
+
 describe('formatPlanExpiry', () => {
   it('非法/缺失返回 null，合法 ISO 返回可读文本', () => {
     expect(formatPlanExpiry(null)).toBeNull()

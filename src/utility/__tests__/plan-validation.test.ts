@@ -361,9 +361,9 @@ describe('INT-13 同一组反例在所有入口得到一致结果', () => {
         const outcome = await submitThrough(entry, fixture, [{ ...baseItem(), key: `ok-${seq}` }], seq)
         expect(outcome.codes, entry).toEqual([])
       }
-      // Coordinator 与 Manager 的提案只生成预览 / 计划卡片，不直接建任务；
-      // 落库的是种子计划、Plan Patch 追加的一项和手工创建的一项
-      expect(store.listTasks(projectId)).toHaveLength(3)
+      // Coordinator 的提案只生成预览；Manager 的提案在 V1.5 计划自动确认后默认立即确认建任务（仍只发一张计划卡片）；
+      // 落库的是种子计划、Manager 自动确认的一项、Plan Patch 追加的一项和手工创建的一项
+      expect(store.listTasks(projectId)).toHaveLength(4)
       expect(store.listBotMessages(projectId).filter((message) => message.kind === 'plan')).toHaveLength(1)
     } finally {
       store.close()
@@ -443,11 +443,12 @@ describe('HC-03 养号账号的内部商品研究与对外推广区分', () => {
         const outcome = await submitThrough(entry, fixture, [item], seq)
         expect(outcome.codes, entry).toEqual([])
       }
-      // 种子计划 1 项 + Plan Patch 追加 1 项 + 手工创建 1 项；Coordinator/Manager 只出预览。
-      expect(store.listTasks(projectId)).toHaveLength(3)
+      // 种子计划 1 项 + Plan Patch 追加 1 项 + 手工创建 1 项；Coordinator 只出预览，
+      // Manager 的提案在 V1.5 计划自动确认后默认立即确认建任务（+1）。
+      expect(store.listTasks(projectId)).toHaveLength(4)
       const warmupSkuTasks = store.listTasks(projectId).filter((task) =>
         task.accountTrackId === ids.warmupAccountA && task.skuId === ids.skuA)
-      expect(warmupSkuTasks).toHaveLength(2)
+      expect(warmupSkuTasks).toHaveLength(3)
       expect(warmupSkuTasks.every((task) => task.taskType === 'research')).toBe(true)
     } finally {
       store.close()

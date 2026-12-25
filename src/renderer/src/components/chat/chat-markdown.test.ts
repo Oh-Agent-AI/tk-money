@@ -156,6 +156,18 @@ describe('历史正文归一化', () => {
     ).not.toContain('创建时等待')
   })
 
+  it('V1.5 新回执文本不被改写：自动确认文案原样，开关关闭的「创建时等待」不再二次改写（E6）', () => {
+    const text =
+      '【管理动作回执】\n' +
+      '- plan-1：applied（计划已自动确认并开始执行：预览 plan_new（消息 msg_1），创建 2 个任务。CEO 可随时查看计划或在任务卡上取消）\n' +
+      '- plan-2：applied（已生成计划预览 plan_old（消息 msg_2），创建时等待 CEO 确认，当前状态请查看计划卡片）\n' +
+      '- plan-3：applied（计划未能自动确认（预览后项目的费用授权已被撤销…）：没有创建任务，也没有派工）'
+    const normalized = normalizeChatMarkdownText(text)
+    expect(normalized).toContain('计划已自动确认并开始执行：预览 plan_new（消息 msg_1），创建 2 个任务。CEO 可随时查看计划或在任务卡上取消')
+    expect(normalized).toContain('已生成计划预览 plan_old（消息 msg_2），创建时等待 CEO 确认，当前状态请查看计划卡片')
+    expect(normalized).toContain('计划未能自动确认（预览后项目的费用授权已被撤销…）')
+  })
+
   it('行首「•」项目符号转成「- 」', () => {
     expect(normalizeLegacyBullets('• 第一项\n• 第二项')).toBe('- 第一项\n- 第二项')
     expect(normalizeLegacyBullets('```\n• 代码内\n```')).toBe('```\n• 代码内\n```')
