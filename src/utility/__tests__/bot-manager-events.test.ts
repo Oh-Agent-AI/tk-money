@@ -309,7 +309,8 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
     } finally {
       store.close()
     }
-  })
+    // 两次真实 runWorkflowLoop：机器高负载时会超过默认的 5 秒上限（2026-12-25 集成全量实测超时，单独跑 1 秒上下）
+  }, 30_000)
 
   it('BotRuntime.processManagerEvents 用事件批次真正驱动 Manager 回合', async () => {
     const store = new AdeStore(':memory:')
