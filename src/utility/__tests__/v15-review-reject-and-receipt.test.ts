@@ -834,6 +834,41 @@ describe('AT-R02：双窗口验收绑定与事务内候选复核', () => {
     }
   })
 
+  it('退回在事务内撞上状态变化时同样留 task.review_blocked 审计（E2E-26）', () => {
+    const fx = setup()
+    try {
+      const { taskId, assetA } = makeBoundReviewTask(fx.store, fx.dir, {
+        title: 'E2E-26 退回撞车留审计',
+        execution: humanExecution()
+      })
+      let injected = false
+      const originalExec = fx.store.db.exec.bind(fx.store.db)
+      const execSpy = vi.spyOn(fx.store.db, 'exec').mockImplementation((sql: string) => {
+        if (!injected && sql.startsWith('SAVEPOINT')) {
+          injected = true
+          fx.store.db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(taskId)
+        }
+        originalExec(sql)
+      })
+      try {
+        expect(() => fx.store.reviewTask({
+          taskId,
+          decision: 'reject',
+          feedback: '迟到的退回',
+          actor: 'user',
+          candidateArtifactId: assetA.id
+        })).toThrow('任务状态已变化')
+      } finally {
+        execSpy.mockRestore()
+      }
+      const logs = fx.store.listAuditLogs(fx.projectId, 100, taskId)
+      expect(logs.some((log) => log.action === 'task.review_blocked' && String(log.reason).includes('任务状态已变化'))).toBe(true)
+      expect(logs.filter((log) => log.action === 'task.review_blocked')).toHaveLength(1)
+    } finally {
+      fx.dispose()
+    }
+  })
+
   it('两个窗口同时提交同一候选的批准与退回时，只有第一个状态决定生效', async () => {
     const fx = setup()
     try {

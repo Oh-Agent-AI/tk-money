@@ -12,6 +12,7 @@ import {
   reviewCandidateReference
 } from '../db/task-quality'
 import { AdeStore } from '../db/store'
+import { setAgentRunStopBlock } from '../db/agent-runs'
 import { registerWorkflowRun } from '../db/workflow-runs'
 
 let tempDir: string
@@ -152,6 +153,37 @@ describe('D5-C1 · 质检关系与候选绑定', () => {
     expect(current!.targetRunId).not.toBe(v1.run.id)
     expect(previous!.status).toBe('superseded')
     expect(listTaskReviewInstances(store, { targetTaskId: target.id })).toHaveLength(2)
+  })
+
+  it('审查修正：停止未核实的质检员不被候选换版重开，旧实例保持原状并留 blocked 审计', () => {
+    const { store, projectId, target, reviewer } = setup()
+    const markChecking = (id: string) =>
+      store.db.prepare("UPDATE tasks SET status = 'review', updated_at = ? WHERE id = ?").run(new Date().toISOString(), id)
+    addCandidate(store, target, 'v1')
+    bindTaskReviewCandidates(store, target.id)
+    // 对照：无停止阻断时，正在质检的质检员随换版重开（回到 todo，留 reopened 审计）
+    markChecking(reviewer.id)
+    addCandidate(store, target, 'v2')
+    const rebound = bindTaskReviewCandidates(store, target.id)
+    expect(rebound).toHaveLength(1)
+    expect(rebound[0]!.attempt).toBe(2)
+    expect(store.getTask(reviewer.id)!.status).toBe('todo')
+    expect(store.listAuditLogs(projectId, 100, reviewer.id).some((log) => log.action === 'task.quality_review_reopened')).toBe(true)
+
+    // 停止未核实后再换版：质检员再次进入质检，换版绑定整体不做
+    markChecking(reviewer.id)
+    const stopRun = store.createAgentRun({ taskId: reviewer.id, projectId, status: 'failed' })
+    setAgentRunStopBlock(store, stopRun.id, '停止未确认（外部调用在途）')
+    addCandidate(store, target, 'v3')
+    // 被拦的质检员不出现在绑定结果里
+    const blocked = bindTaskReviewCandidates(store, target.id)
+    expect(blocked).toHaveLength(0)
+    const instances = listTaskReviewInstances(store, { targetTaskId: target.id })
+    expect(instances.filter((item) => item.status === 'active')).toHaveLength(1)
+    expect(instances.filter((item) => item.status === 'active')[0]!.attempt).toBe(2)
+    // 质检员保持原状态，没有被改回可派工
+    expect(store.getTask(reviewer.id)!.status).toBe('review')
+    expect(store.listAuditLogs(projectId, 100, reviewer.id).some((log) => log.action === 'task.quality_review_rebind_blocked')).toBe(true)
   })
 })
 

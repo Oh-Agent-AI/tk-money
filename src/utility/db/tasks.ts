@@ -11,7 +11,7 @@ import { parseReviewTarget, withReviewReportExecution } from '../../shared/revie
 import { bindTaskReviewCandidates, taskQualityAcceptanceBlockers } from './task-quality'
 import { computeCopyHash, newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { invalidatePackageApprovals } from './publish-binding'
-import { requiresHumanArtifactReview, reviewTask, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
+import { requiresHumanArtifactReview, reviewTask, teardownWorkflowStateOnTaskCancel, transitionTask, workflowAcceptanceRejectionReason } from './task-lifecycle'
 import { rowToTask, serializeTaskGoalRefs, serializeTaskInputRefs } from './rows'
 import { getTaskUnresolvedStopBlockReason, stopBlockTaskGateMessage } from './stop-block-guard'
 import type { AdeStore } from './store'
@@ -593,6 +593,16 @@ export function updateTaskStatus(store: AdeStore, taskId: string, status: TaskSt
     status === 'done' ? existing.completedAt ?? now : status !== existing.status ? null : existing.completedAt
 
   return withTransaction(store, () => {
+    // 审查修正（E2E-24）：经原始写入取消任务与状态流转取消共用同一套工作流收口——
+    // 否则任务已取消而它停在审批的确认卡仍可被人批准并「接受」。
+    if (status === 'cancelled' && existing.status !== 'cancelled') {
+      teardownWorkflowStateOnTaskCancel(store, {
+        projectId: existing.projectId,
+        taskId: existing.id,
+        reason: '任务已取消，工作流审批自动失效',
+        now
+      })
+    }
     if (status === 'done') {
       const current = getTask(store, taskId)
       if (!current) throw new Error(`Task not found: ${taskId}`)
