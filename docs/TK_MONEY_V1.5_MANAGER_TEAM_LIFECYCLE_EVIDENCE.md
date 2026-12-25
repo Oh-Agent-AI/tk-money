@@ -8,6 +8,7 @@
 - worktree：`.worktrees/feat-manager-member-create`
 - 分支：`feat/v1.5-manager-member-create`
 - 基线提交：`9c9c4dc`（= dev `d732fc4` + 规格提交）。未合并任何其他分支，未 push。
+- 后续状态（2026-12-26 补记）：本包已随 `dd05cf0` 合并进 dev 并推送到 origin；「自动组队」开关的默认值已由后续的 Manager 默认值包（`docs/TK_MONEY_V1.5_MANAGER_DEFAULTS_SPEC_V0.1.md`）改成默认开启。
 
 ## 2. 改动文件（12 改 + 6 新，均在提交中按路径 add）
 
