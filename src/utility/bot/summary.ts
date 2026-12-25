@@ -15,8 +15,8 @@ import type { MessageAudience } from '../../shared/orchestrator-audience'
 // 任何失败（超时、报错、不是合法 JSON、内容为空）都不重试、不换方式：
 // 照常换会话，写一行如实标注失败的记录，绝不挡住 CEO 的消息。
 
-/** 只做总结的请求超时 30 秒，不放宽 */
-const SUMMARY_TIMEOUT_MS = 30_000
+/** 只做总结的请求超时 30 秒，不放宽；换引擎的交接请求（manager-handoff）沿用同一个超时 */
+export const SUMMARY_TIMEOUT_MS = 30_000
 /** 摘要不超过 500 字（spec 5.4） */
 const SUMMARY_MAX_CHARS = 500
 
@@ -40,8 +40,8 @@ const SUMMARY_REQUEST_TEXT = `请把到目前为止的这段对话整理成一�
 只返回一个 JSON 对象，不要输出任何其他内容：
 {"summary": "……"}`
 
-/** 摘要失败的原因短语：超时、格式不对写成固定文案，其余挑出最像原因的一句 */
-function summarizeFailureReason(err: unknown): string {
+/** 摘要失败的原因短语：超时、格式不对写成固定文案，其余挑出最像原因的一句；换引擎交接的兜底来源行复用 */
+export function summarizeFailureReason(err: unknown): string {
   if (err instanceof z.ZodError) {
     return '返回的内容不符合约定格式'
   }

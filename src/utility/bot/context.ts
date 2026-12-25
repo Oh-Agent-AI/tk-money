@@ -102,7 +102,8 @@ export function resolveTurnReadAudience(turnAudience?: MessageAudience | null): 
   return turnAudience ?? 'team'
 }
 
-function listReadableProjectBotMessages(
+/** 按受众过滤取项目对话（spec §6.4）：换引擎交接的兜底摘录复用同一口径（只读本回合受众可读的行） */
+export function listReadableProjectBotMessages(
   store: AdeStore,
   projectId: string,
   turnAudience: MessageAudience,
@@ -351,15 +352,25 @@ function describeKr(kr: KeyResult, evaluation: KrEvaluation | undefined): string
   return `- ${kr.title}：目标 ${kr.target}${kr.unit ? ` ${kr.unit}` : ''}，当前 ${actual}，${scoreText}`
 }
 
+/**
+ * 上一段摘要一节的文字（spec 5.4）：renderRecentSections 与 Manager 会话路径的首回合
+ * （manager-runtime 的 buildPrompt）共用同一份文字，保证两条路径逐字一致。
+ */
+export function renderPreviousSummarySection(summary: string): string[] {
+  return [
+    '【上一段对话的摘要】',
+    '以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准',
+    summary
+  ]
+}
+
 /** 上一段摘要与最近对话两节（spec 5.4 / 5.1）；renderContextAsText 与动作模式的摘录渲染共用 */
 function renderRecentSections(ctx: ConversationContext): string[] {
   const lines: string[] = []
 
   // 上一段对话的摘要（spec 5.4）：只进第一回合，前缀写明仅供参考
   if (ctx.previousSummary) {
-    lines.push('【上一段对话的摘要】')
-    lines.push('以下是上一段对话的摘要，由 Agent 生成，仅供参考；事实以项目上下文为准')
-    lines.push(ctx.previousSummary)
+    lines.push(...renderPreviousSummarySection(ctx.previousSummary))
   }
 
   // 常驻会话的后续回合不带最近对话（原生会话里已有，spec 5.1）
