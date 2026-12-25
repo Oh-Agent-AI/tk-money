@@ -91,6 +91,12 @@ pnpm test v1.5-plan-auto-confirm v1.5-cost-default v1.5-manager-defaults v1.5-te
 pnpm test src/renderer/src             # 665 用例全过
 pnpm run build                         # 通过（main/preload/renderer 均产出）
 git diff --check                       # 无输出
+pnpm test                              # 全量一次：368 个测试文件，364 过 / 4 跳过；3394 用例过 / 8 跳过 / 0 失败
+                                       # （启动前核对：磁盘可用 5.2Gi > 3Gi、1 分钟负载 5.27 < 12、pgrep 无 vitest；
+                                       #  全程未改任何文件。4 个跳过的文件是既有真机门禁用例：
+                                       # real-d5e-runtime-acceptance、real-machine-adapter-probe、
+                                       # real-machine-dsh02-ade-mcp、real-manager-orchestrator-acceptance，
+                                       # 共 8 个用例，均为需要真实 CLI / 真机的环境门禁，与本包无关）
 ```
 
 ## 变异表（备份 → 改 → 跑 → 从备份拷回 → 比对 md5；开变异前定向组全绿）
