@@ -50,6 +50,9 @@
 | `pnpm run typecheck`（`d3fef46`） | 通过，exit 0 |
 | `pnpm test bot-manager-handoff bot-turn bot-context bot-conversation bot-manager-runtime bot-runtime bot-action-mode bot-turn-mode`（`d3fef46`） | 8 个文件、177 条全过（实现时 176 + C4），约 48 秒 |
 | 独立重跑变异 M3 / M4 / M6，新增 M8（去掉角色过滤） | 各自只有预期的那一条失败：C1 / A4 / D2 / C4；还原后 md5 一致，`git status` 只剩预期的两处改动 |
+| 冻结全量 `pnpm test`（`8389d8d`，带磁盘守护：可用低于 600MiB 自动停跑） | 353 个文件、3260 条：0 失败 / 3252 通过 / 8 跳过，810 秒。无 ENOSPC，守护未触发，跑前跑后工作树干净。比 dev `d732fc4` 的 352 文件 / 3239 条正好多 1 个文件、21 条（`bot-manager-handoff.test.ts`），别处没有增减。其后只有文档提交，代码树不变 |
+
+分支状态：`feat/v1.5-manager-handoff`，未推送、未合并；真机验收（规格 §8.1）未做。
 
 ## 4. 用例清单（`bot-manager-handoff.test.ts`，21 条，全部断言实际副作用）
 
