@@ -2085,6 +2085,11 @@ export interface PlanConfirmAttempt {
   deduplicated: boolean
   at: string
   dispatch: PlanConfirmDispatch | null
+  /**
+   * 确认人（V1.5 计划自动确认）：manager 表示管家提交时的宿主自动确认，
+   * user / ceo / 成员 id 表示 CEO 确认。旧记录没有这个字段，界面按「未记录」处理，不猜。
+   */
+  confirmedBy?: string | null
 }
 
 /** 计划确认的返回结果：既有字段保持兼容，新增字段来自实际写入与确认记录。 */

@@ -102,7 +102,8 @@ function clearPendingPlanTokenIfMatches(store: AdeStore, projectId: string, toke
   }
 }
 
-function planConfirmIssuesFromError(err: unknown, fallbackMessage: string): PlanConfirmIssue[] {
+/** 把 confirmPlan 抛出的错误归一为类型化问题清单；卡片路径与管家自动确认路径共用（V1.5 §2.2） */
+export function planConfirmIssuesFromError(err: unknown, fallbackMessage: string): PlanConfirmIssue[] {
   const raw = (err as { issues?: unknown } | null)?.issues
   if (Array.isArray(raw) && raw.length > 0) {
     return raw.map((value) => {
@@ -126,7 +127,8 @@ function planConfirmIssuesFromError(err: unknown, fallbackMessage: string): Plan
   }]
 }
 
-function recordFailedConfirmAttempt(
+/** 记一次失败的确认尝试（与卡片路径同一个函数；管家自动确认被拒时也用它，V1.5 §2.2） */
+export function recordFailedConfirmAttempt(
   store: AdeStore,
   previewToken: string,
   issues: PlanConfirmIssue[]

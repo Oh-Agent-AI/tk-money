@@ -33,7 +33,7 @@ export function managerSettingsKey(projectId: string): string {
   return `${KEY_PREFIX}${projectId.trim()}`
 }
 
-/** 产品默认策略：六个自动动作开关全开，两个上限取正数（规格 §2.1） */
+/** 产品默认策略：自动动作开关全开（含计划自动确认），两个上限取正数（规格 §2.1） */
 export function defaultManagerPolicy(): ManagerPolicy {
   return {
     autoDispatchApprovedTasks: true,
@@ -42,7 +42,8 @@ export function defaultManagerPolicy(): ManagerPolicy {
     autoRecoverFailedTasks: true,
     maxRecoveryAttempts: DEFAULT_MAX_RECOVERY_ATTEMPTS,
     maxAdditionalTasks: DEFAULT_MAX_ADDITIONAL_TASKS,
-    autoTeamMemberLifecycle: true
+    autoTeamMemberLifecycle: true,
+    autoConfirmPlan: true
   }
 }
 
@@ -57,7 +58,7 @@ function defaultSettings(): ManagerSettings {
 function minimalPermissionSettings(): ManagerSettings {
   return {
     enabled: false,
-    policy: { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false },
+    policy: { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false, autoConfirmPlan: false },
     revision: 0,
     updatedAt: ''
   }
@@ -114,7 +115,10 @@ function parseSettings(raw: unknown): ManagerSettings {
       autoTeamMemberLifecycle:
         policyRaw.autoTeamMemberLifecycle === undefined
           ? true
-          : asBoolean(policyRaw.autoTeamMemberLifecycle)
+          : asBoolean(policyRaw.autoTeamMemberLifecycle),
+      // 计划自动确认（V1.5）：同理，旧记录缺这个键读作默认开启；损坏记录已在上面整体回落最小权限
+      autoConfirmPlan:
+        policyRaw.autoConfirmPlan === undefined ? true : asBoolean(policyRaw.autoConfirmPlan)
     }
   }
 }
@@ -164,7 +168,8 @@ export function updateManagerSettings(
       autoRecoverFailedTasks: mergedPolicy.autoRecoverFailedTasks === true,
       maxRecoveryAttempts: asLimit(mergedPolicy.maxRecoveryAttempts),
       maxAdditionalTasks: asLimit(mergedPolicy.maxAdditionalTasks),
-      autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true
+      autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true,
+      autoConfirmPlan: mergedPolicy.autoConfirmPlan === true
     }
   }
 

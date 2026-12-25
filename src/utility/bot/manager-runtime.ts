@@ -6,7 +6,8 @@
  *
  * 当前边界：
  * - 管理动作由 manager-executor 真实执行：预授权动作按 ManagerPolicy 落库并写幂等账本，
- *   propose_plan 会生成可确认的计划卡片；受保护操作始终需要 CEO。
+ *   propose_plan 默认由宿主自动确认并开始执行（V1.5 计划自动确认，带 objectiveProposal
+ *   的计划仍停在计划卡片等 CEO）；受保护操作（发布、扣费、预算与目标）始终需要 CEO。
  * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
@@ -45,11 +46,15 @@ import {
 import { ManagerTurnWireSchema } from './manager-actions'
 import {
   detectMemberLifecycleClaim,
+  detectPlanEffectClaim,
   managerActionKindsByActionId,
   memberClaimUnbacked,
   memberLifecycleBacking,
   MEMBER_CLAIM_HOST_NOTE,
-  recordMemberClaimUnbackedAudit
+  planAutoConfirmBacking,
+  PLAN_CLAIM_HOST_NOTE,
+  recordMemberClaimUnbackedAudit,
+  recordPlanClaimUnbackedAudit
 } from './creation-claim'
 import { executeManagerReadCall } from './manager-read-tools'
 import {
@@ -192,7 +197,8 @@ const OUTPUT_CONTRACT = [
 
 const ACTION_PAYLOAD_GUIDE = [
   '【动作 payload 字段（宿主按此严格校验）】',
-  '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }',
+  // V1.5 计划自动确认：纯任务计划默认由宿主立即确认开工；带目标提案停在计划卡片等 CEO。
+  '- propose_plan: { summary, objectiveProposal?: { title, cycleDays, needsConfirmation?, confirmationPrompt? }, keyResultProposals?: [{ key, title, metric, direction: "higher"|"lower", baseline, target, unit, dataSource, weight, measurementWindow?, granularity? }], strategy?, hypotheses?, assumptions?, items: ManagerPlanItem[] }。纯任务计划默认会被宿主自动确认并开始执行；带 objectiveProposal 的计划会停在计划卡片等 CEO 确认；计划是否真的开始以回执为准，不要在回执之前说已开始。',
   // execution 的字段、可选性与取值由 execution-contract.ts 生成（INT-12），与宿主校验、Coordinator 提示同源
   '  每个新任务必须提供 execution（必填），不能省略；可选择 human 明确交由人工处理。',
   `  execution = ${contractShapeTypeText(PROPOSED_EXECUTION_SHAPE)}`,
@@ -446,9 +452,12 @@ function managerRuntimeNowIso(now: ManagerRuntimeOptions['now']): string {
 }
 
 /**
- * 防欺骗核对（V1.5 管家组队可见化 §2.4）：核对最终落库的回复文本（剥掉回执段之后的那部分），
- * 出现创建/停用成员的宣称而本回合没有对应生效回执时，在消息末尾空一行追加宿主核对说明并记审计。
- * 只检测、只追加；不改写管家原文。审计写失败不挡消息。
+ * 防欺骗核对（V1.5 管家组队可见化 §2.4 / 计划自动确认 §2.6）：核对最终落库的回复文本
+ * （剥掉回执段之后的那部分）。
+ * - 成员宣称：出现创建/停用成员的宣称而本回合没有对应生效回执时，追加成员版核对说明并记审计。
+ * - 计划宣称：本回合有 propose_plan 回执且没有生效（autoConfirmed）的计划确认时，
+ *   出现「计划已确认 / 已开始执行 / 已创建任务 / 已派发」就追加计划版核对说明并记审计。
+ * 两条说明同时出现时成员的在前。只检测、只追加；不改写管家原文。审计写失败不挡消息。
  */
 function guardMemberClaimReply(
   store: AdeStore,
@@ -457,21 +466,37 @@ function guardMemberClaimReply(
   renderedText: string
 ): string {
   const visibleReply = stripMachineReceiptText(result.reply?.trim() || '')
+  const actionKinds = managerActionKindsByActionId(result.steps)
+  let text = renderedText
+
   const claim = detectMemberLifecycleClaim(visibleReply)
   const backing = memberLifecycleBacking(result.receipts)
-  if (!memberClaimUnbacked(claim, backing)) return renderedText
-  try {
-    recordMemberClaimUnbackedAudit(
-      store,
-      projectId,
-      claim,
-      result.receipts,
-      managerActionKindsByActionId(result.steps)
-    )
-  } catch {
-    // 审计失败不影响消息落库：核对说明照常追加
+  if (memberClaimUnbacked(claim, backing)) {
+    try {
+      recordMemberClaimUnbackedAudit(store, projectId, claim, result.receipts, actionKinds)
+    } catch {
+      // 审计失败不影响消息落库：核对说明照常追加
+    }
+    text = `${text}\n\n${MEMBER_CLAIM_HOST_NOTE}`
   }
-  return `${renderedText}\n\n${MEMBER_CLAIM_HOST_NOTE}`
+
+  // 计划类宣称：有 propose_plan 回执但没有 autoConfirmed 的生效确认，宣称就缺少回执支撑
+  const hasPlanReceipt = result.receipts.some(
+    (receipt) =>
+      (typeof receipt.data === 'object' && receipt.data !== null
+        ? (receipt.data as { kind?: unknown }).kind === 'plan_proposed'
+        : false) || actionKinds.get(receipt.actionId) === 'propose_plan'
+  )
+  if (hasPlanReceipt && !planAutoConfirmBacking(result.receipts, actionKinds) && detectPlanEffectClaim(visibleReply)) {
+    try {
+      recordPlanClaimUnbackedAudit(store, projectId, result.receipts, actionKinds)
+    } catch {
+      // 审计失败不影响消息落库：核对说明照常追加
+    }
+    text = `${text}\n\n${PLAN_CLAIM_HOST_NOTE}`
+  }
+
+  return text
 }
 
 export function createManagerTurnRunner(options: ManagerRuntimeOptions): {

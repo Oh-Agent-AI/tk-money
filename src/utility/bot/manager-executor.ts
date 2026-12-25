@@ -43,6 +43,9 @@ import {
   type PlanIssue
 } from '../coordinator/plan-validation'
 import { appendBotMessage, appendNeedsYou, confirmPlanAction, openTaskAction } from './messages'
+import { confirmPlan } from '../coordinator/planner'
+import type { ConfirmPlanResult } from '../../shared/contracts'
+import { planConfirmIssuesFromError, recordFailedConfirmAttempt } from './actions'
 import { proposeWorkOrder, recordMetrics } from './operating-tools'
 import { qualityReworkLimitReason } from '../db/task-quality'
 import { computePreFlightIssues } from './preflight'
@@ -810,16 +813,136 @@ function performManagerAction(
         prompt: options.text,
         ...(options.skills ? { skills: options.skills } : {})
       })
-      const message = appendBotMessage(store, {
-        projectId,
-        kind: 'plan',
-        text: preview.summary,
-        plan: preview,
-        preFlight: computePreFlightIssues(store, preview),
-        actions: [confirmPlanAction()]
+      // 开关在执行事务内重新读取（与组队动作的 settings 读取同一口径）；
+      // 带新周期目标的计划绝不自动确认：confirmPlan 会在同一事务里创建目标与 KR，定目标留给 CEO。
+      const autoConfirmEnabled = getManagerSettings(store, projectId).policy.autoConfirmPlan === true
+      const preFlight = computePreFlightIssues(store, preview)
+      const postPlanCard = (withConfirmAction: boolean) =>
+        appendBotMessage(store, {
+          projectId,
+          kind: 'plan',
+          text: preview.summary,
+          plan: preview,
+          preFlight,
+          actions: withConfirmAction ? [confirmPlanAction()] : []
+        })
+      const planProposedData = (
+        extra: Record<string, unknown>
+      ): Record<string, unknown> => ({
+        kind: 'plan_proposed',
+        previewToken: preview.previewToken,
+        ...extra
       })
+
+      // 开关关闭：消息、令牌、回执文案与改动前逐字一致（规格 §2.7.3）
+      if (!autoConfirmEnabled) {
+        const message = postPlanCard(true)
+        store.setBotPendingPlanToken(projectId, preview.previewToken)
+        return {
+          receipt: {
+            actionId: envelope.actionId,
+            status: 'applied',
+            reason: `已生成计划预览 ${preview.previewToken}（消息 ${message.id}），创建时等待 CEO 确认，当前状态请查看计划卡片`,
+            data: planProposedData({ messageId: message.id, autoConfirmed: false, blockedBy: 'switch_off' })
+          },
+          wakeWorkflow: false
+        }
+      }
+
+      // 带目标提案：仍走卡片等 CEO 确认
+      if (preview.objectiveProposal) {
+        const message = postPlanCard(true)
+        store.setBotPendingPlanToken(projectId, preview.previewToken)
+        return {
+          receipt: {
+            actionId: envelope.actionId,
+            status: 'applied',
+            reason: `已生成计划预览 ${preview.previewToken}（消息 ${message.id}）；计划包含新的周期目标，需要 CEO 确认后才会创建目标、关键结果与任务`,
+            data: planProposedData({ messageId: message.id, autoConfirmed: false, blockedBy: 'objective_proposal' })
+          },
+          wakeWorkflow: false
+        }
+      }
+
+      // 自动确认：先做确认尝试，后发消息（卡片带不带按钮取决于真实结果）。
+      // confirmPlan 自己开嵌套保存点，抛错只回滚确认，预览保持待确认。
+      let confirmed: ConfirmPlanResult | null = null
+      let confirmError: unknown = null
+      try {
+        confirmed = confirmPlan(store, { previewToken: preview.previewToken, projectId, actor: 'manager' })
+      } catch (err) {
+        confirmError = err
+      }
+
+      if (confirmed) {
+        // 本次提案已把同项目更早的待确认预览全部替代，项目里不再有待确认计划
+        store.setBotPendingPlanToken(projectId, null)
+        const message = postPlanCard(false)
+        const createdCount = confirmed.createdTasks.length
+        const skippedCount = confirmed.skipped.length
+        if (createdCount === 0) {
+          return {
+            receipt: {
+              actionId: envelope.actionId,
+              status: 'applied',
+              reason: `计划已自动确认，但没有创建任务：${skippedCount} 项被跳过，未派工。可在计划卡片上查看跳过原因`,
+              data: planProposedData({
+                messageId: message.id,
+                autoConfirmed: true,
+                outcome: confirmed.outcome,
+                createdTaskCount: 0,
+                skippedCount
+              })
+            },
+            wakeWorkflow: false
+          }
+        }
+        const adjusted = confirmed.warnings.length > 0
+        const reason =
+          `计划已自动确认并开始执行：预览 ${preview.previewToken}（消息 ${message.id}），创建 ${createdCount} 个任务` +
+          (skippedCount > 0 ? `，跳过 ${skippedCount} 项` : '') +
+          (adjusted ? '；确认时按当前状态做了调整，见计划卡片' : '') +
+          '。CEO 可随时查看计划或在任务卡上取消'
+        return {
+          receipt: {
+            actionId: envelope.actionId,
+            status: 'applied',
+            reason,
+            data: planProposedData({
+              messageId: message.id,
+              autoConfirmed: true,
+              outcome: confirmed.outcome,
+              createdTaskCount: createdCount,
+              skippedCount
+            })
+          },
+          // 与 dispatch_task 同一机制：合并唤醒，没有同步的调度回执
+          wakeWorkflow: true
+        }
+      }
+
+      // 自动确认被拒：回退到今天的卡片流程，失败尝试与卡片路径同一个函数
+      const errMsg = confirmError instanceof Error ? confirmError.message : String(confirmError)
+      const issues = planConfirmIssuesFromError(confirmError, errMsg)
+      recordFailedConfirmAttempt(store, preview.previewToken, issues)
+      const message = postPlanCard(true)
       store.setBotPendingPlanToken(projectId, preview.previewToken)
-      return applied(`已生成计划预览 ${preview.previewToken}（消息 ${message.id}），创建时等待 CEO 确认，当前状态请查看计划卡片`)
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason:
+            `计划未能自动确认（${issues[0]?.reason ?? errMsg}）：没有创建任务，也没有派工。` +
+            `计划卡片（消息 ${message.id}）等待 CEO 处理；可修正后重新提交计划`,
+          data: planProposedData({
+            messageId: message.id,
+            autoConfirmed: false,
+            blockedBy: 'confirm_rejected',
+            issueCodes: issues.map((issue) => issue.code)
+          })
+        },
+        wakeWorkflow: false
+      }
     }
 
     case 'propose_plan_patch': {
@@ -1155,7 +1278,8 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
     kinds: MANAGER_ACTION_KINDS,
     label: '管理动作（真实执行器）',
     description:
-      '宿主执行：propose_plan 生成计划卡片；预授权动作按 ManagerPolicy 真实修改任务状态并记账；' +
+      '宿主执行：propose_plan 生成计划卡片并默认自动确认开工（带新周期目标的计划等 CEO 确认）；' +
+      '预授权动作按 ManagerPolicy 真实修改任务状态并记账；' +
       'team_member_invite 受控邀请/复用成员（只写成员记录，不分配浏览器 Tab、不建 scope/租约、不启动推理），' +
       'team_member_deactivate 按 wait/handoff/cancel 处理在途后停用成员。',
     async execute(envelope) {

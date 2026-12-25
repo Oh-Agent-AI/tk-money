@@ -76,7 +76,11 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
     autoTeamMemberLifecycle:
       override?.autoTeamMemberLifecycle === undefined
         ? defaults.autoTeamMemberLifecycle
-        : override.autoTeamMemberLifecycle === true
+        : override.autoTeamMemberLifecycle === true,
+    autoConfirmPlan:
+      override?.autoConfirmPlan === undefined
+        ? defaults.autoConfirmPlan
+        : override.autoConfirmPlan === true
   }
 }
 

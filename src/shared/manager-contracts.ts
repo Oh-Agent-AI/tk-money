@@ -389,6 +389,12 @@ export interface ManagerPolicy {
   maxAdditionalTasks: number
   /** D5-E E3：是否允许受控 Manager 自动组队/停用成员；可选字段兼容旧设置，缺省视为关闭 */
   autoTeamMemberLifecycle?: boolean
+  /**
+   * V1.5 计划自动确认：是否允许宿主在管家提交纯任务计划后立即确认（确认人 manager）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。带新周期目标的计划不受这个开关影响，始终等 CEO。
+   */
+  autoConfirmPlan?: boolean
 }
 
 /**

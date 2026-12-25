@@ -27,7 +27,8 @@ export const AUTO_POLICY_KEYS = [
   'autoReprioritizePendingTasks',
   'autoReviewInternalDeliveries',
   'autoRecoverFailedTasks',
-  'autoTeamMemberLifecycle'
+  'autoTeamMemberLifecycle',
+  'autoConfirmPlan'
 ] as const
 export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 
@@ -60,6 +61,11 @@ export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact:
     label: '允许 Manager 自动组队',
     impact:
       '默认开启。Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭后由你手动增员。'
+  },
+  autoConfirmPlan: {
+    label: '允许 Manager 自动确认计划',
+    impact:
+      '默认开启。管家提交的计划立即确认并开始执行；带新周期目标的计划仍等你确认。已创建的任务可随时在任务卡上查看进度或取消；发布任务仍停在发布审批。'
   }
 }
 
@@ -90,7 +96,9 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoReviewInternalDeliveries: settings.policy.autoReviewInternalDeliveries,
       autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks,
       // 只防手写的旧快照缺这个可选键（宿主读取会补齐）：草稿按最严格取值兜底，避免出现 undefined
-      autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true
+      autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true,
+      // 计划自动确认的宿主默认是开启；草稿兜底取最严格值，与宿主读取规则分开
+      autoConfirmPlan: settings.policy.autoConfirmPlan === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
     maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)

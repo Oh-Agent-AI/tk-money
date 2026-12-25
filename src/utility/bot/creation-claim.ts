@@ -9,6 +9,10 @@
  * 判定口径（规格 §5 解读）：关键词级，「动词后 16 字内出现成员类名词」才命中；
  * 宁可少量误报（核对说明对没说过的人无害）不可漏报。宾语窗口是为了不误伤
  * 「Agent 已创建 3 个任务」「已创建计划卡」这类句子。
+ *
+ * V1.5 计划自动确认 §2.6 在同一位置补了「计划类宣称」的核对：本回合有 propose_plan
+ * 回执且没有生效（autoConfirmed）的计划确认时，回复里出现「计划已确认 / 已开始执行 /
+ * 已创建任务 / 已派发」就追加计划版核对说明并记审计；两条说明同时出现时成员的在前。
  */
 import type { ManagerActionReceipt } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
@@ -129,6 +133,90 @@ export function memberLifecycleBacking(receipts: readonly ManagerActionReceipt[]
 /** 有宣称而没有对应支撑时才需要宿主核对说明 */
 export function memberClaimUnbacked(claim: MemberLifecycleClaim, backing: MemberLifecycleBacking): boolean {
   return (claim.created && !backing.created) || (claim.deactivated && !backing.deactivated)
+}
+
+// ==================== 计划类宣称的宿主核对（V1.5 计划自动确认 §2.6） ====================
+
+/** 逐字固定的核对说明（计划自动确认规格 §2.6 原文）：命中且无生效回执支撑时，空一行追加在管家回复之后 */
+export const PLAN_CLAIM_HOST_NOTE =
+  '【宿主核对】本回合没有生效的计划确认，没有创建任务，也没有派工；上文如出现"计划已确认 / 已开始执行 / 已创建任务 / 已派发"的说法，以本条为准。需要开工时请确认计划卡片，或让管家重新提交计划。'
+
+/** 计划已生效的关键词；与核对说明里的说法保持同口径，宁可少量误报不可漏报 */
+const PLAN_CLAIM_PHRASES = [
+  '计划已确认',
+  '计划已生效',
+  '计划已开始',
+  '已开始执行',
+  '已经开始执行',
+  '已创建任务',
+  '已派发',
+  '已派工'
+] as const
+
+/** 检测文本里是否有「计划已确认 / 已开始执行 / 已创建任务 / 已派发」类宣称（关键词级） */
+export function detectPlanEffectClaim(text: string): boolean {
+  return PLAN_CLAIM_PHRASES.some((phrase) => text.includes(phrase))
+}
+
+/**
+ * 计划自动确认的回执支撑：本回合存在 applied 且 data.autoConfirmed === true 的
+ * propose_plan 回执。回执种类优先看 data.kind（随幂等账本持久化），被挡下没有 data 的
+ * 回执按动作 id 回查本回合模型提交的动作种类。
+ */
+export function planAutoConfirmBacking(
+  receipts: readonly ManagerActionReceipt[],
+  actionKinds?: ReadonlyMap<string, string>
+): boolean {
+  return receipts.some((receipt) => {
+    if (receipt.status !== 'applied') return false
+    const data = receipt.data
+    const kindByData = typeof data === 'object' && data !== null && (data as { kind?: unknown }).kind
+    const isPlanReceipt =
+      kindByData === 'plan_proposed' || actionKinds?.get(receipt.actionId) === 'propose_plan'
+    if (!isPlanReceipt) return false
+    return typeof data === 'object' && data !== null && (data as { autoConfirmed?: unknown }).autoConfirmed === true
+  })
+}
+
+/**
+ * 计划宣称无生效回执支撑时的审计（与成员宣称核对同一位置、同一机制）。
+ * 动作 id、预览令牌与 blockedBy 来自本回合的 propose_plan 回执，缺 data 的记 null。
+ */
+export function recordPlanClaimUnbackedAudit(
+  store: AdeStore,
+  projectId: string,
+  receipts: readonly ManagerActionReceipt[],
+  actionKinds?: ReadonlyMap<string, string>
+): void {
+  const planReceipts = receipts.filter(
+    (receipt) =>
+      (typeof receipt.data === 'object' && receipt.data !== null
+        ? (receipt.data as { kind?: unknown }).kind === 'plan_proposed'
+        : false) || actionKinds?.get(receipt.actionId) === 'propose_plan'
+  )
+  store.recordActivity({
+    projectId,
+    actor: 'host',
+    action: 'manager.plan_claim_unbacked',
+    eventType: 'manager_plan_claim_unbacked',
+    decision: 'blocked',
+    reason: '回复出现计划已确认 / 已开始执行的宣称，但本回合没有生效（applied 且 autoConfirmed）的计划确认回执',
+    metadata: {
+      actionIds: planReceipts.map((receipt) => receipt.actionId),
+      previewTokens: planReceipts.map((receipt) =>
+        typeof receipt.data === 'object' && receipt.data !== null &&
+        typeof (receipt.data as { previewToken?: unknown }).previewToken === 'string'
+          ? (receipt.data as { previewToken: string }).previewToken
+          : null
+      ),
+      blockedBys: planReceipts.map((receipt) =>
+        typeof receipt.data === 'object' && receipt.data !== null &&
+        typeof (receipt.data as { blockedBy?: unknown }).blockedBy === 'string'
+          ? (receipt.data as { blockedBy: string }).blockedBy
+          : null
+      )
+    }
+  })
 }
 
 /**
