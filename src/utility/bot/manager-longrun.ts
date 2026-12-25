@@ -30,7 +30,8 @@ import type { ManagerTurnResult } from './manager-turn'
 
 /**
  * 默认原授权总额度：一次事件最多自动处理 3 次（DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS），
- * 每次仍是默认单回合 4 次模型调用 / 6 个工具动作 / 120 秒，总计 3 倍。
+ * 按默认单回合额度（V1.5 宿主策略默认解锁后为 8 次模型调用 / 12 个工具动作 / 240 秒）
+ * 的 3 倍取值——这里只做倍数换算，不重复写死数字，单回合额度调整时总额随之变化。
  * 这是本次接入的默认值；真实试点前应由产品确认是否提供可配置的授权额度。
  */
 export const DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET: ManagerTurnBudget = {

@@ -142,6 +142,11 @@ const NATIVE_DELIVERY = JSON.stringify({
   outputs: []
 })
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是交付 / 停止 / 账本机制本身（桩驱动没有实现探测协议），显式 off 恢复改动前路径，
+// 验证记录沿用夹具里手工种下的那条。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('TaskExecutor runtimeMode=native_session 最小原生委派', () => {
   it('keeps native_session host-only: stored task contracts accept it but the model-facing proposed-execution parser rejects it', () => {
     const base = genericDocumentExecution([])

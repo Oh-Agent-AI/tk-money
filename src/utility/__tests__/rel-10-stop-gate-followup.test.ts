@@ -191,6 +191,11 @@ async function runNativeFailureCase(firstStopReason: 'timeout' | 'unknown'): Pro
   }
 }
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是交付 / 停止 / 账本机制本身（桩驱动没有实现探测协议），显式 off 恢复改动前路径，
+// 验证记录沿用夹具里手工种下的那条。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('REL-10 补漏一：自动超时与停止状态未知共用停止门禁', () => {
   it('原生 Session 返回 timeout 时不走普通失败释放：保留阻断与资源，人工对账后恢复', async () => {
     await runNativeFailureCase('timeout')

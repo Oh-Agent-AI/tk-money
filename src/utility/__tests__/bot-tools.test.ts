@@ -19,7 +19,7 @@ import { sessionAdapterConfigDigest } from '../agent-session/session-adapter-ver
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AgentSessionService } from '../agent-session/service'
 import { createBotRuntime } from '../bot/runtime'
-import { ADE_BOT_TOOL_DEFINITIONS, validateAdeBotToolArgs } from '../mcp/bot-tools'
+import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_WORKFLOW_TOOL_NAMES, validateAdeBotToolArgs } from '../mcp/bot-tools'
 import { AdeStore } from '../db/store'
 import { grantBrowserSourceAuthorization } from '../db/browser-source-authorizations'
 import { setBrowserMainRpcTransportForTest } from '../browser/browser-client'
@@ -315,10 +315,11 @@ describe('管家级工具的定义与参数校验', () => {
 })
 
 describe('管家对话会话的 tools/list 与调用授权', () => {
-  it('管家对话列出五个管家级工具加三个只读任务级工具，不列写类；面板与任务运行的会话清单不变', async () => {
+  it('管家对话列出五个管家级工具加三个只读任务级工具与四个 Workflow 管家工具（默认开），不列写类；面板与任务运行的会话清单不变', async () => {
     const fx = setup()
     const botSessionId = await openBotSession(fx)
     const botConfig = latestConfig(fx)
+    // V1.5 宿主策略默认解锁：ADE_WORKFLOW_KIT_TOOLS 未设置即为开，四个 Workflow 管家工具进管家对话
     expect(await listTools(botConfig, tokenOf(botConfig))).toEqual([
       'ade_artifact_read',
       'ade_browser_use',
@@ -334,6 +335,11 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
       'ade_work_get_progress',
       'ade_work_order_propose',
       'ade_work_order_read',
+      // tools/list 按名字排序展开（ADE_BOT_WORKFLOW_TOOL_NAMES 的定义顺序是 status/cancel/decision/retry）
+      'ade_workflow_cancel',
+      'ade_workflow_decision',
+      'ade_workflow_retry',
+      'ade_workflow_status',
       'ade_workspace_read'
     ])
 
@@ -861,7 +867,7 @@ describe('授权规则与验证指纹', () => {
     expect(rpcCalls.some((call) => call.method === 'browser.harness.revokeGrant')).toBe(true)
   })
 
-  it('sessionAdapterFingerprint 的工具名单包含五个新名字，指纹与改动前不同', () => {
+  it('sessionAdapterFingerprint 的工具名单包含五个新名字与四个 Workflow 管家工具（默认开），指纹与改动前不同', () => {
     const fx = setup()
     const fingerprint = fx.service.sessionAdapterFingerprint('cli_dsh')!
     expect(fingerprint).not.toBeNull()
@@ -876,6 +882,7 @@ describe('授权规则与验证指纹', () => {
       ]
     })
     expect(fingerprint.configDigest).not.toBe(before)
+    // V1.5 宿主策略默认解锁：默认工具面含四个 Workflow 管家工具；显式 0 的指纹口径见 05D D4 用例
     const after = sessionAdapterConfigDigest({
       mcpToolNames: [
         'ade_work_order_read',
@@ -885,7 +892,8 @@ describe('授权规则与验证指纹', () => {
         'ade_workspace_write',
         'ade_browser_research',
         'ade_browser_use',
-        ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name)
+        ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
+        ...ADE_BOT_WORKFLOW_TOOL_NAMES
       ]
     })
     expect(fingerprint.configDigest).toBe(after)

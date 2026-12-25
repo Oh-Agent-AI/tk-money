@@ -73,7 +73,8 @@ afterEach(async () => {
 })
 
 function usePolicy(selection: 'off' | 'when_verified'): void {
-  if (selection === 'off') delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+  // V1.5 宿主策略默认解锁：未设置已是产品默认打开，关闭必须显式设置 off
+  if (selection === 'off') process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
   else process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
   delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
 }
@@ -332,7 +333,7 @@ describe('REL-06 会话适配器的宿主握手验证', () => {
     expect(drivers).toHaveLength(2)
   })
 
-  it('默认策略（开关关闭）不做探测、不写记录；显式 force 才探测', async () => {
+  it('开关显式 off（产品默认已改为打开，见 V1.5 宿主策略默认解锁）不做探测、不写记录；显式 force 才探测', async () => {
     usePolicy('off')
     const { store, service, drivers } = setup()
 

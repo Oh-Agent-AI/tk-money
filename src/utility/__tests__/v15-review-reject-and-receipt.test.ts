@@ -441,7 +441,7 @@ describe('审查 FIX-03：退回按真实执行回执反馈（不伪造已重新
         }
       )
 
-      delete process.env[START_ENV]
+      process.env[START_ENV] = '0'
       const offRes = await review(makeWf('WF 开关关'), '按意见返工')
       expect(offRes.receipt.rework).toBe('pending_manual')
       expect(offRes.receipt.runId).toBeNull()

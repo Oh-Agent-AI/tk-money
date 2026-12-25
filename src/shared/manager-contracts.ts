@@ -535,9 +535,11 @@ export interface ManagerTurnBudget {
 }
 
 export const DEFAULT_MANAGER_TURN_BUDGET: ManagerTurnBudget = {
-  maxModelCalls: 4,
-  maxToolActions: 6,
-  maxWallClockMs: 120_000,
+  // V1.5 宿主策略默认解锁（规格 §2.4）：从 4 / 6 / 120 秒调大到 8 / 12 / 240 秒。
+  // 额度只是上限，`MANAGER_BUDGET_EXHAUSTED` 时的交代与续跑语义不变；maxCostUsd 仍为 0（不按费用限制）。
+  maxModelCalls: 8,
+  maxToolActions: 12,
+  maxWallClockMs: 240_000,
   maxCostUsd: 0
 }
 

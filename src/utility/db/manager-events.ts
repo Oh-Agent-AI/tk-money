@@ -21,10 +21,13 @@ export const MANAGER_EVENT_BACKOFF_MS: readonly number[] = [60_000, 300_000, 900
 export const DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS = 3
 
 /**
- * 租约要覆盖一次回合的最长耗时（模型调用超时 × 调用次数上限 + 余量）；
+ * 租约要覆盖一次回合的最长耗时（单次模型调用超时 + 墙钟上限：墙钟在两步之间检查，
+ * 最后一次调用可以在上限到达前开始再跑满一个超时），并保留余量；
  * 回合运行期间处理者按租约的三分之一周期续期，见 renewManagerEventLeases。
+ * V1.5 宿主策略默认解锁（规格 §2.4）：回合墙钟从 120 秒调到 240 秒后，一个回合实际
+ * 最长约 240 + 60 = 300 秒，5 分钟租约一点余量都没有，因此调到 10 分钟。
  */
-export const DEFAULT_MANAGER_EVENT_LEASE_MS = 5 * 60 * 1000
+export const DEFAULT_MANAGER_EVENT_LEASE_MS = 10 * 60 * 1000
 
 export interface ManagerEventRecord extends ManagerEvent {
   projectId: string

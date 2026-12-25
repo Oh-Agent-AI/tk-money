@@ -90,8 +90,8 @@ describe('REL-06 native_session admission consumes host verification records', (
 })
 
 describe('REL-06 host-side native_session selection through plan validation (config-gated)', () => {
-  it('keeps the default off: an explicit tool-budget task stays on the existing lane', () => {
-    delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
+  it('keeps explicit off off: an explicit tool-budget task stays on the existing lane (default is now when_verified)', () => {
+    process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
     const { store, projectId } = createStore()
     seedVerifiedSessionObservation(store)
     const validated = validatePlanItem(

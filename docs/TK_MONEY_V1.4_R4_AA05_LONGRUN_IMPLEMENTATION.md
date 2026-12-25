@@ -41,7 +41,7 @@
 | `src/utility/bot/manager-runtime.ts` | runner.run 支持 `budgetOverride` / `onCheckpoint` / 注入 `now`；费用门禁放行的每次模型调用记录稳定外部请求 ID（`manager_model_call:<turnId>:<iteration>`）及预占/未知状态。 |
 | `src/utility/bot/manager-longrun.ts`（新） | 事件批次逻辑线键、输入/基线版本哈希、策略/配置指纹、原授权/单回合额度换算、跨回合用量相加、进展/未决动作/已验收输出提取、默认本地回执查询。 |
 | `src/utility/bot/manager-events.ts` | dispatcher 新增可选 `longRun` 配置。领取事件后加载该逻辑线最新检查点 → 闸门 → 原子领取租约（`expectedLeaseVersion`）→ 用「单回合上限与原授权剩余取小」的预算执行回合 → 每步 upsert 检查点 → 预算耗尽/失败时在 `commitFailedManagerTurn` **之前**写最终检查点并让旧检查点 `superseded`。成功则 `completed`；闸门拒绝则 `waiting` + 事件转人工（不再调用模型）。`longRun.lookupExternalReceipt` / `reconciledCostUsd` / `newProgress` 都是可注入接口。 |
-| `src/utility/bot/runtime.ts` | BotRuntime 的事件分发器启用 `longRun`：`totalBudget = DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET`（3 × 默认单回合额度 = 12 次模型调用 / 18 个工具动作 / 360 秒 / 费用不限制），`attemptBudget = DEFAULT_MANAGER_TURN_BUDGET`（每回合仍 4 / 6 / 120 秒）。 |
+| `src/utility/bot/runtime.ts` | BotRuntime 的事件分发器启用 `longRun`：`totalBudget = DEFAULT_MANAGER_LONG_RUN_TOTAL_BUDGET`（3 × 默认单回合额度；AA-05 落地时为 12 次模型调用 / 18 个工具动作 / 360 秒 / 费用不限制；V1.5 宿主策略默认解锁把默认单回合额度调大到 8 / 12 / 240 秒后，随之变为 24 / 36 / 720 秒），`attemptBudget = DEFAULT_MANAGER_TURN_BUDGET`（AA-05 落地时每回合 4 / 6 / 120 秒；现为 8 / 12 / 240 秒）。 |
 
 **跨回合额度语义**：`budget` 是原授权总额，`usage` 跨回合累积。每次尝试的可用额度 = `min(单回合额度, 原授权剩余)`；`addManagerAttemptUsage` 把本次尝试的 `ManagerBudgetState` 加在上次检查点累计上。任一侧 `costUsd === null` 时累计保持 `null`，绝不当作 0。重试、换 turnId / 新回合都不重置累计；`attemptKey` 重放不会重复累计。
 
@@ -84,7 +84,7 @@
 - **没有真实供应商回执/扣费验证**。本地回执查询只读本地账本；注入接口只做了确定性替身。AT-27 的「供应商无重复调用」只有本地费用凭证/预占不新增的测试证据，没有供应商侧证据。
 - **Worker 路径（workspace/generic/task-executor）没有检查点接入**。本轮只覆盖 Manager 事件回合。Worker 预算耗尽仍按原失败路径，不做跨运行续跑；AT-51 的「旧 Worker 回写失败」只覆盖了检查点租约层（Manager 事件路径），未覆盖 worker 运行租约。
 - **「中断」覆盖有限**：每步之后会写步骤检查点（供进程硬中断后读取），但没有执行真实进程 kill 演练；模型调用授权/发出到该步检查点落盘之间的窗口没有 write-ahead 保护（该窗口内崩溃无法凭检查点发现已发外部请求）。抛出异常且没有 `ManagerTurnResult` 的尝试不增加 usage/wallclock，只保留旧检查点。
-- 检查点租约不与事件租约联动续期（创建时用 dispatcher 的 `leaseMs`）；一次回合最长 120 秒×...仍小于默认 5 分钟租约，但长时间挂起时过期后可能被同项目新 drain 接管（同项目还有事件租约 + TurnGate 串行）。
+- 检查点租约不与事件租约联动续期（创建时用 dispatcher 的 `leaseMs`）；一次回合最长约「墙钟上限 + 单次调用超时」（AA-05 落地时约 120 + 60 = 180 秒，小于当时默认 5 分钟租约；V1.5 宿主策略默认解锁后约 240 + 60 = 300 秒，事件租约同步调到 10 分钟以保留余量），但长时间挂起时过期后可能被同项目新 drain 接管（同项目还有事件租约 + TurnGate 串行）。
 - 默认总授权 `3 ×` 单回合额度是本次实现的暂定值，没有 UI/设置可调；是否合适需要产品确认。`longRun` 在 `bot/runtime.ts` 的事件分发器默认启用，但 CEO 直连对话的 Manager 回合未启用检查点。
 - 本分支原用迁移编号 30；lead 集成时因 HC-16 已占用 v30，已重编号为 v31 并同步相关测试断言（见 git 集成提交）。
 - 未改 UI、未改规范文档、未做桌面实机验证。

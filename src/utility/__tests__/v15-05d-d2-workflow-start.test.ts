@@ -361,8 +361,8 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     }
   })
 
-  it('启动开关关闭：启动路径拒绝并说明怎么打开，任务保持待办，零运行；循环只发一张说明卡', async () => {
-    delete process.env[WORKFLOW_KIT_START_ENV]
+  it('启动开关显式 0（产品默认已改为打开，见 V1.5 宿主策略默认解锁）：启动路径拒绝并说明怎么打开，任务保持待办，零运行；循环只发一张说明卡', async () => {
+    process.env[WORKFLOW_KIT_START_ENV] = '0'
     const fx = setup()
     try {
       readyRuntime(fx)
@@ -625,8 +625,8 @@ describe('05D D2 · 工作流任务的真实启动', () => {
     }
   })
 
-  it('启动开关关闭时补查不动 claiming 的启动记录：恢复不等于新认领', () => {
-    delete process.env[WORKFLOW_KIT_START_ENV]
+  it('启动开关显式 0 时补查不动 claiming 的启动记录：恢复不等于新认领', () => {
+    process.env[WORKFLOW_KIT_START_ENV] = '0'
     const fx = setup()
     try {
       const task = workflowTask(fx)
@@ -1698,7 +1698,7 @@ describe('05D D2 · 工作流任务的真实启动', () => {
         })
 
       // 开关关闭：循环说明怎么打开；手动启动被拒，说的是同一个原因（三种参数形状都走到启动路径）
-      delete process.env[WORKFLOW_KIT_START_ENV]
+      process.env[WORKFLOW_KIT_START_ENV] = '0'
       const off = makeTask('开关关闭')
       await resume()
       expect(store.getTask(off.id)?.status).toBe('todo')
@@ -1971,7 +1971,7 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04 / D2-05）', ()
   })
 
   it('D2-02 四张启动不了的工作流卡不挡住普通任务：普通任务照常完成，说明卡按额度发、已提示过的不重复占额度', async () => {
-    delete process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '0'
     const fx = setup()
     try {
       for (const n of [1, 2, 3, 4]) workflowTask(fx, `工作流 ${n}`)
@@ -2032,7 +2032,7 @@ describe('05D D2 · 复审修正（D2-01 / D2-02 / D2-03 / D2-04 / D2-05）', ()
   })
 
   it('D2-02 连续恢复执行：四张启动不了的工作流卡不挡住普通任务（经 Bot 运行时）', async () => {
-    delete process.env[WORKFLOW_KIT_START_ENV]
+    process.env[WORKFLOW_KIT_START_ENV] = '0'
     const fx = setup()
     try {
       for (const n of [1, 2, 3, 4]) workflowTask(fx, `工作流 ${n}`)
