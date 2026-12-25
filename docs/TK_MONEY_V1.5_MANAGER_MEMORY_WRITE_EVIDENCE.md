@@ -153,3 +153,23 @@ git diff --check     # 干净
 4. **开关关闭时提示词不裁剪**：`propose_memory` 的 payload 提示词是静态文本（与 `autoConfirmPlan` 的提示词同一先例），关闭开关后管家仍会看到「直接写入」的说法，但回执会如实告诉它只登记了待办；宣称核对兜住「已记住」。
 5. **D3 的既有规则**以既有用例保留为主（`memory-approval` / `contract-v12-v14` / `retro-memory-file` 等全量通过），新文件里只加了三条直接断言作快速对照。
 6. **未加每日条数上限、管家记录不进成员上下文**：与规格 §6.2 / §6.3 一致，未做扩展。
+
+## 9. 集成方复核（在 `c53039b` 上）
+
+| 项 | 怎么做的 | 结果 |
+|---|---|---|
+| 提交面 | 读 `d7c8a36..3264532` 的源码改动（写入分支、选取与渲染分段、导出文件、宣称核对、开关各落点、四份旧规格的注明）；对新增行扫描本机路径与真实项目 id | 与规格 §2 一致：开关关闭的待办消息与回执与改动前逐字一致；去重先于写入；审计写在分支里；记忆文件在事务提交之后导出、失败不挡保存；三类宣称核对的顺序是成员、计划、记忆。四份被推翻的旧规格只有新增的注明行，原句一行未动。扫描无命中 |
+| 既有用例处置 | 读处置清单 | `bot-manager-executor.test.ts` 那条改成开关关闭的对照，断言未动；其余是夹具随宿主读出形状补新键 |
+| 定向自跑 | `pnpm test v1.5-manager-memory-write bot-manager-executor bot-remember prompt-memory memory manager-settings manager-policy v1.5-manager-defaults v1.5-task-control v1.5-plan-auto-confirm v1.5-cost-default v1.5-team-lifecycle bot-memory-helpers manager-defaults-ui useManagerSettingsStore bot-conversation quote-reply-manager-control` | 32 个文件、331 条全部通过（实测） |
+| 第 2 条解读（导出文件加「管家记录」一节） | 找钉住「没有管家记录时导出逐字节不变」的用例，并做变异确认 | 钉子已存在：`memory-file.test.ts` 的格式用例拿只有 CEO 与复盘的记忆逐字节比对。把「有管家记录才输出那一节」改成无条件输出后，这条用例失败（见下表）。不需要补用例 |
+| 变异抽查 | 四处，脚本先核对目标文件与 HEAD 一致，改后跑用例，`finally` 里从备份拷回并再次比对 HEAD | 见下表，四处都被对应用例抓到，跑完工作树干净（实测） |
+| 全量回归 | 没有重跑 | §6 那次在冻结的 `3264532` 上、0 失败；之后只有证据文档的提交 |
+
+| 变异 | 抓到它的用例 |
+|---|---|
+| 选取顺序改回纯按时间（管家记录可以挤掉 CEO 的） | B1、B2 |
+| 管家来源不强制 200 字上限 | A2、F2 |
+| 去掉记忆宣称核对 | F1、F2、F6 |
+| 没有管家记录也输出「管家记录」一节 | `memory-file.test.ts` 的格式用例 |
+
+没有产生修正提交。
