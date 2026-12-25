@@ -44,7 +44,7 @@ export function workflowKitPolicy(env: NodeJS.ProcessEnv = process.env): Workflo
 }
 
 /** 未设置或空串 = 产品默认打开；`'1'` 显式打开；其余取值（含 `'0'` 与未知值）一律关闭。 */
-function enabledByDefault(value: string | undefined): boolean {
+export function enabledByDefault(value: string | undefined): boolean {
   if (value === undefined || value === '') return true
   return value === '1'
 }

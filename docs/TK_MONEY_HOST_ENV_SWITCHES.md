@@ -13,7 +13,7 @@
 | 分组 | 开关 | 默认（未设置时） | 取值 | 作用 | 读取位置 |
 |---|---|---|---|---|---|
 | 原生会话（默认打开） | `ADE_NATIVE_SESSION_HOST_SELECTION` | 打开（when_verified） | `when_verified` / `off`（其他任何值都按 off） | 允许宿主为显式契约的任务选择 native_session 运行方式；显式 `off` 关闭 | `src/utility/coordinator/host-native-session-policy.ts` |
-| 原生会话（默认关闭） | `ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION` | 关闭 | `1` | 预留给未拍板的 D-03：允许付费任务自动选择 native_session | `src/utility/coordinator/host-native-session-policy.ts` |
+| 原生会话（默认打开） | `ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION` | 打开 | `1` / `0`（其他任何值都按关闭） | 允许预估费用 > 0、且执行契约需要原生会话的任务自动选择 native_session；显式 `0` 关闭。D-03 已于 2026-12-25 拍板放开 | `src/utility/coordinator/host-native-session-policy.ts` |
 | 工作流 Kit（默认打开） | `ADE_WORKFLOW_KIT_PLANNING` | 打开 | `1` / `0`（其他任何值都按关闭） | 允许计划里出现工作流 Kit 任务（executorId=workflow_kit），按目录核对并做静态试算；显式 `0` 关闭 | `src/utility/coordinator/workflow-kit-policy.ts` |
 | 工作流 Kit（默认打开） | `ADE_WORKFLOW_KIT_START` | 打开 | `1` / `0`（其他任何值都按关闭） | 允许 Project Loop 启动已确认的工作流任务；显式 `0` 关闭（Loop 只发说明卡） | `src/utility/coordinator/workflow-kit-policy.ts`（常量名在 `src/shared/execution.ts`） |
 | 工作流 Kit（默认打开） | `ADE_WORKFLOW_KIT_TOOLS` | 打开 | `1` / `0`（其他任何值都按关闭） | 把四个 Workflow 管家工具（状态 / 取消 / 决定 / 重试）登记进管家对话的 MCP 工具面；显式 `0` 关闭。工具面变化会改变会话适配器指纹，升级后已验证 Runtime 自动重新握手 | `src/utility/coordinator/workflow-kit-policy.ts` |
@@ -28,7 +28,7 @@
 | 功能回退 | `ADE_DISABLE_ADE_MCP` | ADE MCP 注入保持启用 | `1`（仅识别 `1`） | 显式关闭宿主生成并注入的 ADE MCP 配置 | `src/utility/index.ts:256` |
 | 外部工具路径 | `FOUR_A_ROOT` | 未配置（不生成剪映草稿） | 4A-creative-team 根目录路径 | 提供 4A-creative-team 目录以生成剪映草稿；未配置时只导出 FFmpeg 成片 | `src/utility/replication/four-a-bridge.ts:680` |
 
-## 原生会话选择（默认打开）
+## 原生会话选择与付费自动化（默认打开）
 
 ### `ADE_NATIVE_SESSION_HOST_SELECTION`
 
@@ -41,11 +41,12 @@
 
 ### `ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION`
 
-- 读取位置：`src/utility/coordinator/host-native-session-policy.ts`（仅识别 `1`）。
-- 规格条目：文件头注释写明「预留给尚未拍板的 D-03 决策；默认关闭，预算范围未定时付费自动化绝不自动选上 native_session 通道」。
+- 读取位置：`src/utility/coordinator/host-native-session-policy.ts`（V1.5 宿主策略默认解锁，规格 `docs/TK_MONEY_V1.5_HOST_POLICY_DEFAULTS_SPEC_V0.1.md` §2.1 与 §8：未设置或空串按打开；显式 `0` 或任何未知取值按关闭）。
+- 依据：D-03 原先写明「预算范围未定时付费自动化绝不自动选上 native_session 通道」；用户 2026-12-25 拍板「付费任务自动走原生会话车道放开」。
 - 生效进程：utility。
-- 前置条件：只有 `ADE_NATIVE_SESSION_HOST_SELECTION=when_verified` 同时设置时才有机会生效；选择逻辑先检查策略开关，再检查付费预算门（`src/shared/execution-routing.ts`）。打开后放宽的检查是「预估费用 > 0 的任务不自动选择 native_session」（`src/shared/execution-routing.ts`）。
-- 风险（按代码注释）：D-03 预算范围未拍板，付费任务自动走上原生会话通道的费用边界尚未评审（`src/shared/execution-routing.ts` 的阻断理由）。
+- 前置条件：只有原生会话选择策略是 `when_verified`（产品默认）时才有机会生效；选择逻辑先检查策略开关，再检查这道付费门，最后检查能力护照（`src/shared/execution-routing.ts`）。
+- 作用范围：只放宽「预估费用 > 0 的任务不自动选择 native_session」这一条车道选择检查，并且只对执行契约明确需要原生会话的任务生效（通用 Agent 的受限工具预算，或受控的浏览器研究；纯文本推理任务不经过这里）。它不绕过任何费用门禁——项目费用授权、预算、按量付费的预占与对账在委派与执行路径上照常生效；能力护照没有验证 native_session 时任务照样被拒。
+- 显式关闭：设 `0` 后付费任务被拦，拒因为「付费任务不自动选择 native_session：宿主已显式关闭付费自动化走原生会话车道」。
 
 ## 工作流 Kit（默认打开）
 

@@ -125,7 +125,7 @@ describe('REL-06 host-side native_session selection through plan validation (con
     expect(verified.item?.execution?.executorId).toBe('generic_agent')
   })
 
-  it('blocks paid tasks from host native_session selection while D-03 is undecided', () => {
+  it('selects paid tasks onto host native_session by default once the passport is verified (D-03 closed 2026-12-25)', () => {
     process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
     delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
     const { store, projectId } = createStore()
@@ -134,9 +134,22 @@ describe('REL-06 host-side native_session selection through plan validation (con
       { store, projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
       nativeDraft({ estimatedCostUsd: 2.5 })
     )
+    expect(paid.issues).toEqual([])
+    expect(paid.item?.execution?.runtimeMode).toBe('native_session')
+  })
+
+  it('blocks paid tasks from host native_session selection when paid automation is explicitly disabled', () => {
+    process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'when_verified'
+    process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION = '0'
+    const { store, projectId } = createStore()
+    seedVerifiedSessionObservation(store)
+    const paid = validatePlanItem(
+      { store, projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
+      nativeDraft({ estimatedCostUsd: 2.5 })
+    )
     expect(paid.item).toBeNull()
     expect(paid.issues.map((issue) => issue.code)).toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
-    expect(paid.issues.some((issue) => issue.reason.includes('D-03'))).toBe(true)
+    expect(paid.issues.some((issue) => issue.reason.includes('付费任务不自动选择 native_session'))).toBe(true)
   })
 
   it('still requires every new task to declare an explicit execution contract (CLEANUP-04 evidence)', () => {

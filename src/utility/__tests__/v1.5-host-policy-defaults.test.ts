@@ -148,22 +148,24 @@ describe('A · 开关读取规则与默认值', () => {
     expect(workflowKitPolicy()).toEqual({ planning: true, starting: true, tools: true })
   })
 
-  it('A2 hostNativeSessionPolicy：未设置与空串按 when_verified；off 与未知值为 off；allowPaidAutomation 只有 1 为真', () => {
+  it('A2 hostNativeSessionPolicy：选择策略未设置与空串按 when_verified、off 与未知值为 off；付费自动化默认开（D-03 已放开）、0 与未知值为关', () => {
     expect(hostNativeSessionPolicy({} as NodeJS.ProcessEnv).selection).toBe('when_verified')
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_HOST_SELECTION: '' } as NodeJS.ProcessEnv).selection).toBe('when_verified')
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_HOST_SELECTION: 'when_verified' } as NodeJS.ProcessEnv).selection).toBe('when_verified')
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_HOST_SELECTION: 'off' } as NodeJS.ProcessEnv).selection).toBe('off')
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_HOST_SELECTION: '1' } as NodeJS.ProcessEnv).selection).toBe('off')
 
-    // D-03 未拍板：付费自动化默认（含未设置）保持关闭，只有显式 1 打开
-    expect(hostNativeSessionPolicy({} as NodeJS.ProcessEnv).allowPaidAutomation).toBe(false)
+    // D-03 已放开（用户 2026-12-25）：付费自动化未设置或空串按打开；显式 0 与未知取值按关闭
+    expect(hostNativeSessionPolicy({} as NodeJS.ProcessEnv).allowPaidAutomation).toBe(true)
+    expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION: '' } as NodeJS.ProcessEnv).allowPaidAutomation).toBe(true)
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION: '1' } as NodeJS.ProcessEnv).allowPaidAutomation).toBe(true)
     expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION: '0' } as NodeJS.ProcessEnv).allowPaidAutomation).toBe(false)
+    expect(hostNativeSessionPolicy({ ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION: 'yes' } as NodeJS.ProcessEnv).allowPaidAutomation).toBe(false)
 
-    // 产品默认：进程环境未设置时选择策略打开、付费自动化关闭
+    // 产品默认：进程环境未设置时选择策略打开、付费自动化打开
     delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
     delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
-    expect(hostNativeSessionPolicy()).toEqual({ selection: 'when_verified', allowPaidAutomation: false })
+    expect(hostNativeSessionPolicy()).toEqual({ selection: 'when_verified', allowPaidAutomation: true })
   })
 
   it('A3 回合额度 8 / 12 / 240 秒 / 费用不设限；长跑总额为 3 倍；事件租约 10 分钟', () => {
@@ -1182,19 +1184,44 @@ describe('E · 护栏不变（只加用例，不改门禁）', () => {
     })
   }
 
-  it('E1 付费任务不自动选原生会话车道（D-03 未拍板，allowPaidAutomation 默认关）', () => {
+  it('E1 付费任务默认可以自动选原生会话车道（D-03 已放开）；显式 0 时仍被拦，护照 fail-closed 不变', () => {
     delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
     delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
-    const { store, projectId } = planStore()
-    seedSessionRecord(store, 'verified', 'sha256:e1-verified-digest')
-    // 即便能力护照已验证：预估费用大于 0 的任务仍被付费车道门拦下，运行方式不被盖章
-    const validated = validatePlanItem(
-      { store, projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
-      nativeDraft({ estimatedCostUsd: 2.5 })
-    )
-    expect(validated.issues.map(({ code }) => code)).toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
-    expect(validated.issues.some(({ reason }) => reason.includes('付费任务不自动选择 native_session'))).toBe(true)
-    expect(validated.item?.execution?.runtimeMode).toBeUndefined()
+    try {
+      // 护照已验证 + 产品默认：预估费用大于 0 的任务被选上原生会话车道，契约字段原样保留
+      const allowed = planStore()
+      seedSessionRecord(allowed.store, 'verified', 'sha256:e1-verified-digest')
+      const selected = validatePlanItem(
+        { store: allowed.store, projectId: allowed.projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
+        nativeDraft({ estimatedCostUsd: 2.5 })
+      )
+      expect(selected.issues).toEqual([])
+      expect(selected.item?.execution?.runtimeMode).toBe('native_session')
+
+      // 护照没验证：付费任务照样被拒——放开的是车道选择，不是能力护照
+      const unverified = planStore()
+      const blocked = validatePlanItem(
+        { store: unverified.store, projectId: unverified.projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
+        nativeDraft({ estimatedCostUsd: 2.5 })
+      )
+      expect(blocked.item).toBeNull()
+      expect(blocked.issues.map(({ code }) => code)).toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
+      expect(blocked.issues.some(({ reason }) => reason.includes('native_session'))).toBe(true)
+
+      // 显式关闭：即便能力护照已验证，预估费用大于 0 的任务仍被拦下，运行方式不被盖章
+      process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION = '0'
+      const off = planStore()
+      seedSessionRecord(off.store, 'verified', 'sha256:e1-off-digest')
+      const validated = validatePlanItem(
+        { store: off.store, projectId: off.projectId, stage: 'proposal', scope: { accountIds: null, skuIds: null } },
+        nativeDraft({ estimatedCostUsd: 2.5 })
+      )
+      expect(validated.issues.map(({ code }) => code)).toContain(PLAN_ISSUE_CODES.RUNTIME_UNAVAILABLE)
+      expect(validated.issues.some(({ reason }) => reason.includes('付费任务不自动选择 native_session'))).toBe(true)
+      expect(validated.item?.execution?.runtimeMode).toBeUndefined()
+    } finally {
+      delete process.env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION
+    }
   })
 
   it('E2 没有验证记录或护照未验证时原生会话任务被拒，拒因上浮', () => {

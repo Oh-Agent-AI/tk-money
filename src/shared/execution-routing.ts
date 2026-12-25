@@ -5,8 +5,10 @@
  * decides whether a task's explicit contract actually needs a resident native
  * session (bounded tool loop / controlled browser research) and may stamp
  * runtimeMode=native_session only when:
- * - the host policy switch is explicitly enabled (default off, conservative);
- * - the task is not a paid automation while D-03 is undecided;
+ * - the host policy switch allows it (product default `when_verified` since the
+ *   V1.5 host policy defaults; an explicit `off` restores the conservative block);
+ * - the task is not a paid automation while paid automation is explicitly disabled
+ *   (product default allows it since D-03 was closed on 2026-12-25);
  * - the Runtime's host-verified capability passport verifies native_session.
  * When the requirement is present but the capability is unverified the host
  * does not silently fall back to another executor/lane: callers surface the
@@ -26,7 +28,7 @@ export interface HostExecutionSelectionInput {
   runtimeId: string
   capabilityOptions?: RuntimeAdapterCapabilityOptions
   policy?: HostNativeSessionSelectionPolicy
-  /** D-03 pending: explicit host opt-in is required before selecting native_session for paid tasks. */
+  /** Paid automation on the native session lane: product default is on (D-03 closed); an explicit host opt-out blocks paid tasks. */
   allowPaidAutomation?: boolean
   estimatedCostUsd?: number
 }
@@ -78,7 +80,7 @@ export function selectHostExecutionRuntimeMode(
       execution,
       required,
       selected: false,
-      reason: '宿主原生会话选择开关未启用（默认保守关闭；需显式设置 ADE_NATIVE_SESSION_HOST_SELECTION=when_verified）'
+      reason: '宿主原生会话选择已被显式关闭（ADE_NATIVE_SESSION_HOST_SELECTION=off）；需要时删除该变量或设为 when_verified'
     }
   }
   const estimatedCostUsd = input.estimatedCostUsd ?? 0
@@ -87,7 +89,7 @@ export function selectHostExecutionRuntimeMode(
       execution,
       required,
       selected: false,
-      reason: '付费任务不自动选择 native_session：D-03 预算范围未拍板，付费自动任务保持阻断（需宿主显式放开并重新评审）'
+      reason: '付费任务不自动选择 native_session：宿主已显式关闭付费自动化走原生会话车道（ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION=0）；费用门禁与预算授权照常生效'
     }
   }
   const capability = nativeSessionRuntimeCapability(input.runtimeId, input.capabilityOptions ?? {})

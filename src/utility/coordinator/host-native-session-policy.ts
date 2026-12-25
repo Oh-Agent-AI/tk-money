@@ -9,10 +9,15 @@
  *   restores the previous conservative behavior verbatim — plan validation does
  *   not stamp native_session and session adapter verification is skipped
  *   (skipped_policy_off).
- * - ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION=1 is reserved for the pending D-03
- *   decision; default off so paid automations are never auto-selected onto the
- *   native session lane while budget scope is undecided.
+ * - ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION: product default (user decision
+ *   2026-12-25, closing D-03) is on — unset or empty means paid tasks may be
+ *   auto-selected onto the native session lane once the capability passport
+ *   verifies. Setting `0` (or any unknown value) restores the previous block.
+ *   This switch only widens the lane-selection check; every cost gate (project
+ *   cost authorization, budget, pay-as-you-go reservation and reconciliation)
+ *   still runs on the delegation and execution paths.
  */
+import { enabledByDefault } from './workflow-kit-policy'
 import type { HostNativeSessionSelectionPolicy } from '../../shared/execution-routing'
 
 export interface HostNativeSessionPolicy {
@@ -23,7 +28,7 @@ export interface HostNativeSessionPolicy {
 export function hostNativeSessionPolicy(env: NodeJS.ProcessEnv = process.env): HostNativeSessionPolicy {
   return {
     selection: hostSelectionPolicy(env.ADE_NATIVE_SESSION_HOST_SELECTION),
-    allowPaidAutomation: env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION === '1'
+    allowPaidAutomation: enabledByDefault(env.ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION)
   }
 }
 
