@@ -57,8 +57,9 @@ describe('D2 简报卡的分区与文案', () => {
     expect(markup).toContain('宿主记录的输出摘要')
     // 成本未知：不出现任何「成本」数字行
     expect(markup).not.toContain('成本：')
-    // 自述分区：标注「成员自述」，五项齐全，问题带类型标签
-    expect(markup).toContain('成员自述')
+    // 自述分区：可见的分区标注「成员自述」（不是藏在 aria-label 里的字样），五项齐全，问题带类型标签
+    expect(markup).toContain('>成员自述</p>')
+    expect(markup).toContain('>事实</p>')
     expect(markup).toContain('做成了什么：自述里写做完了')
     expect(markup).toContain('没做完：还剩收尾')
     expect(markup).toContain('工具失败')

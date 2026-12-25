@@ -755,6 +755,19 @@ describe('B 事实段', () => {
     expect(brief.facts.costUsd).toBe(0.5)
     expect(brief.facts.modelCalls).toBe(5)
     expect(brief.facts.toolActions).toBe(7)
+
+    // 对照：有检查点记录但没有任何已知值 → 全部保持 null，不记成 0
+    const fx2 = setupStoreFixture()
+    const runId2 = insertRun(fx2.store, fx2, { startedAt: new Date().toISOString() })
+    fx2.store.db.prepare(
+      `INSERT INTO run_checkpoints (id, project_id, task_id, run_id, scope, scope_key, seq, attempt_key, status, usage_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'worker_workspace', 'worker_workspace:b7-empty', 1, 'attempt-b7-empty', 'completed', ?, ?, ?)`
+    ).run(`rc_b7_empty`, fx2.projectId, fx2.taskId, runId2, '{}', now, now)
+    fx2.store.transitionTask({ taskId: fx2.taskId, toStatus: 'review', actor: 'research', summary: '输出摘要-B7-空用量' })
+    const brief2 = briefOf(fx2.store, fx2.turnId)!
+    expect(brief2.facts.costUsd).toBeNull()
+    expect(brief2.facts.modelCalls).toBeNull()
+    expect(brief2.facts.toolActions).toBeNull()
   })
 })
 
