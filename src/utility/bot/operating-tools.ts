@@ -153,7 +153,10 @@ export function proposeWorkOrder(store: AdeStore, projectId: string, raw: Propos
   }
   const created = createWorkOrderAction(store, {
     projectId,
-    content: rec.content ?? rec
+    content: rec.content ?? rec,
+    // V1.5 宿主策略默认解锁（规格 §2.5）：管家起草并提交的工单，提交这一步如实记在管家
+    // 名下；此前缺省落到 CEO（team.user.id）。确认仍只能由 CEO 做，不受这里的署名影响。
+    actor: 'manager'
   })
   const reread = getWorkOrder(store, created.order.id)
   if (!reread || reread.projectId !== projectId) {

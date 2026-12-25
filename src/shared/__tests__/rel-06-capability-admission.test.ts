@@ -212,6 +212,8 @@ describe('REL-06 capability passport consumption for native_session admission', 
     expect(unverified.execution?.runtimeMode).toBeUndefined()
     expect(unverified.reason).toContain('native_session')
 
+    // 纯函数保持「调用方必须明确说可以」：没有传 allowPaidAutomation 时付费任务照旧被拦。
+    // 产品默认（放开）由 hostNativeSessionPolicy 读取后在 plan-validation 传入，不在这个函数里推断。
     const paidBlocked = selectHostExecutionRuntimeMode({
       execution: browser,
       runtimeId: 'cli_codex',
@@ -220,8 +222,19 @@ describe('REL-06 capability passport consumption for native_session admission', 
       estimatedCostUsd: 1.5
     })
     expect(paidBlocked).toMatchObject({ required: true, selected: false })
-    expect(paidBlocked.reason).toContain('D-03')
+    expect(paidBlocked.reason).toContain('付费任务不自动选择 native_session')
     expect(paidBlocked.execution?.runtimeMode).toBeUndefined()
+
+    const paidExplicitlyDisabled = selectHostExecutionRuntimeMode({
+      execution: browser,
+      runtimeId: 'cli_codex',
+      capabilityOptions: verifiedSessionOptions(),
+      policy: 'when_verified',
+      estimatedCostUsd: 1.5,
+      allowPaidAutomation: false
+    })
+    expect(paidExplicitlyDisabled).toMatchObject({ required: true, selected: false })
+    expect(paidExplicitlyDisabled.reason).toBe(paidBlocked.reason)
 
     const paidAllowedByHostBit = selectHostExecutionRuntimeMode({
       execution: browser,

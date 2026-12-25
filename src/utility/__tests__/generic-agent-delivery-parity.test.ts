@@ -139,6 +139,11 @@ const SINGLE_REPORT_AND_ORDERS = [
   { key: 'orders', kind: 'structured_data' as const, format: 'csv' as const, required: true, acceptanceCriteria: [] }
 ]
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是交付 / 停止 / 账本机制本身（桩驱动没有实现探测协议），显式 off 恢复改动前路径，
+// 验证记录沿用夹具里手工种下的那条。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('CLEANUP-03 native 与一次性 CLI 的交付解析一致性', () => {
   it('same single-document contract registers the same artifact and review outcome on both branches', async () => {
     const text = JSON.stringify({ summary: '原生交付完成', body: '这是原生分支的正文', outputs: [] })

@@ -442,7 +442,7 @@ describe('05D D4 · MW18 关闭工具开关后，已有运行仍可查询和处�
       const assoc = fx.startRun('mw18-readonly')
       await waitFor(() => fx.host.coordinator.status(assoc.runId).batchStatus === 'paused')
 
-      // 开关关闭（默认）时：同一份裁决入口拒绝这四个工具，拒绝写审计
+      // 开关关闭时（V1.5 宿主策略默认解锁后需显式 0）：同一份裁决入口拒绝这四个工具，拒绝写审计
       const decision = decideAdeMcpToolAuthorization({
         store: fx.store,
         sessionId: fx.botSessionId,

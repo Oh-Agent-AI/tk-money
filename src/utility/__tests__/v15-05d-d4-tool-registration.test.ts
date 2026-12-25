@@ -4,7 +4,8 @@
  * 走真实的宿主 MCP 服务（回环 HTTP + 每会话 Bearer 凭据）核对四件事：
  * - 开关打开（ADE_WORKFLOW_KIT_TOOLS=1）时，四个工具只进管家对话（surface=bot）的工具面；
  *   面板会话与任务运行的会话不列出；
- * - 开关关闭（默认）时四个工具不出现在工具面，tools/call 直接拒绝并写审计；
+ * - 开关显式关闭（ADE_WORKFLOW_KIT_TOOLS=0；V1.5 宿主策略默认解锁后未设置已是打开）
+ *   时四个工具不出现在工具面，tools/call 直接拒绝并写审计；
  *   旧工具的清单逐字不变；
  * - tools/call 路由到真实执行器：项目身份取会话绑定的项目，模型伪造的 projectId 参数
  *   被 .strict() schema 拒绝（invalid_argument），不影响后续调用；
@@ -365,7 +366,7 @@ describe('05D D4 · 四个 Workflow 管家工具的受控注册', () => {
     }
   })
 
-  it('开关关闭（默认）：四个工具不在工具面，tools/call 直接拒绝并写审计；旧工具照常', async () => {
+  it('开关显式关闭（0）：四个工具不在工具面，tools/call 直接拒绝并写审计；旧工具照常', async () => {
     const fx = await setupRegistration()
     try {
       fx.setFlag(false)

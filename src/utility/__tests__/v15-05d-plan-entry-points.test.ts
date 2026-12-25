@@ -30,7 +30,7 @@ import { createManualTask } from '../coordinator/manual-task'
 import { buildPlanPreviewFromManagerProposal } from '../coordinator/manager-plan-preview'
 import { PlanConfirmError, PlanInputError } from '../coordinator/plan-errors'
 import { confirmPlan, PlanProposalError, plannerExecutionCapabilities, previewPlanWithRuntime } from '../coordinator/planner'
-import { WORKFLOW_KIT_PLANNING_ENV } from '../coordinator/workflow-kit-policy'
+import { WORKFLOW_KIT_PLANNING_ENV, WORKFLOW_KIT_START_ENV } from '../coordinator/workflow-kit-policy'
 import { listPlanPreviews } from '../db/plan-previews'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
@@ -293,7 +293,7 @@ describe('MW01 · 功能关闭（默认）：普通计划不受影响，工作�
     const fixture = setup()
     const { store, projectId } = fixture
     try {
-      delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+      process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
       const before = footprint(store)
       let seq = 0
       for (const entry of ALL_ENTRIES) {
@@ -312,7 +312,7 @@ describe('MW01 · 功能关闭（默认）：普通计划不受影响，工作�
   it('对照：同一项目里普通计划照常预览、确认并创建任务；开关开或关都一样', () => {
     for (const enabled of [false, true]) {
       if (enabled) enablePlanning()
-      else delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+      else process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
       const fixture = setup()
       const { store, projectId } = fixture
       try {
@@ -338,7 +338,7 @@ describe('MW01 · 功能关闭（默认）：普通计划不受影响，工作�
       enablePlanning()
       const preview = previewOf(fixture, [kitItem()])
       confirmPlan(store, { previewToken: preview.previewToken, projectId })
-      delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+      process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
 
       const tasks = store.listTasks(projectId)
       const plain = tasks.find(({ execution }) => execution?.executorId === 'generic_agent')!
@@ -359,8 +359,8 @@ describe('MW01 · 功能关闭（默认）：普通计划不受影响，工作�
     }
   })
 
-  it('Manager 上下文与规划能力表如实告知：目录未启用时不列任何 Kit', () => {
-    delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+  it('Manager 上下文与规划能力表如实告知：目录显式关闭（0）时不列任何 Kit', () => {
+    process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
     const fixture = setup()
     try {
       const text = renderManagementContextAsText(buildManagementContext(fixture.store, fixture.projectId))
@@ -464,8 +464,10 @@ describe('MW02 · 目录核对在四个入口一致，错误版本被拒，零�
 })
 
 describe('精确 Kit 可试算：静态预览', () => {
-  it('Manager 预览给工作流任务项盖上宿主试算；启动开关未开时未就绪，任务不自动认领', () => {
+  it('Manager 预览给工作流任务项盖上宿主试算；启动开关显式 0 时未就绪，任务不自动认领', () => {
     enablePlanning()
+    // V1.5 宿主策略默认解锁后启动开关未设置即为开：这条用例要验证的就是「未就绪」的排布
+    process.env[WORKFLOW_KIT_START_ENV] = '0'
     const fixture = setup()
     const { store, projectId } = fixture
     try {
@@ -850,7 +852,7 @@ describe('MW03 · 用户明确指定 Kit 或普通任务：各走各的，不无
       kits: [{ id: 'research-report', version: '1.0.0', inputs: { source: 'string' }, requiredOutputs: ['report'], available: true }]
     })
 
-    delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+    process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
     expect(workflowKitCatalogListing()).toEqual({ enabled: false, kits: [] })
   })
 
@@ -942,7 +944,7 @@ describe('MW04 · 改了输入、版本或 Kit 内容后旧试算不再成立；
     try {
       const preview = previewOf(fixture, [kitItem()])
       const before = footprint(store)
-      delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+      process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
       let caught: unknown
       try {
         confirmPlan(store, { previewToken: preview.previewToken, projectId })
@@ -972,7 +974,7 @@ describe('MW18 · 关闭开关后：禁止新图启动，已有任务仍可读�
     try {
       const task = seedWorkflowTask(fixture)
       const before = footprint(store)
-      delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+      process.env[WORKFLOW_KIT_PLANNING_ENV] = '0'
       let message = ''
       try {
         await runTaskExecutor({ store, guardrails: new GuardrailEngine(store, getToolSpec), dataDir: tempDir, taskId: task.id })

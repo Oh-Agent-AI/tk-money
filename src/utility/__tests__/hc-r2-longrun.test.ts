@@ -270,11 +270,11 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
     return { store, projectId: project.id }
   }
 
-  it('默认额度为 4 次模型调用 / 6 个工具动作；模型额度耗尽时保留已得结论与只读回执', async () => {
+  it('默认额度为 8 次模型调用 / 12 个工具动作（V1.5 宿主策略默认解锁）；模型额度耗尽时保留已得结论与只读回执', async () => {
     expect(DEFAULT_MANAGER_TURN_BUDGET).toEqual<ManagerTurnBudget>({
-      maxModelCalls: 4,
-      maxToolActions: 6,
-      maxWallClockMs: 120_000,
+      maxModelCalls: 8,
+      maxToolActions: 12,
+      maxWallClockMs: 240_000,
       maxCostUsd: 0
     })
 
@@ -309,18 +309,18 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
           result: { observed: call.callId }
         })
       })
-      expect(modelCalls).toBe(4)
+      expect(modelCalls).toBe(8)
       expect(result.complete).toBe(false)
       expect(result.stopReason).toBe('model_calls')
       expect(result.stopDetail).toContain('模型调用次数达到上限')
-      expect(result.budgetState).toMatchObject({ modelCalls: 4, toolActions: 4 })
-      expect(result.reply).toBe('第 4 次读取后仍缺最后一项')
-      expect(result.readReceipts).toHaveLength(4)
+      expect(result.budgetState).toMatchObject({ modelCalls: 8, toolActions: 8 })
+      expect(result.reply).toBe('第 8 次读取后仍缺最后一项')
+      expect(result.readReceipts).toHaveLength(8)
       expect(result.readReceipts.every((receipt) => receipt.status === 'ok')).toBe(true)
       expect(result.continuation).not.toBeNull()
       expect(result.continuation?.reason).toBe('model_calls')
-      expect(result.continuation?.conclusions.join('\n')).toContain('第 4 次读取后仍缺最后一项')
-      expect(result.continuation?.conclusions.join('\n')).toContain('已完成 4 次只读查询')
+      expect(result.continuation?.conclusions.join('\n')).toContain('第 8 次读取后仍缺最后一项')
+      expect(result.continuation?.conclusions.join('\n')).toContain('已完成 8 次只读查询')
       expect(result.continuation?.openQuestions).toContain('交付数据是否齐全？')
       expect(result.continuation?.nextSteps.join('\n')).toContain('maxModelCalls')
       expect(managerTurnOutcome(result).kind).toBe('retryable')
@@ -329,7 +329,7 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
     }
   })
 
-  it('默认 6 个工具动作额度耗尽时停止原因归为 tool_actions，不混淆为模型调用耗尽', async () => {
+  it('默认 12 个工具动作额度耗尽时停止原因归为 tool_actions，不混淆为模型调用耗尽', async () => {
     const { store, projectId } = setupManager()
     try {
       let modelCalls = 0
@@ -361,14 +361,14 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
           result: { observed: call.callId }
         })
       })
-      expect(modelCalls).toBe(3)
+      expect(modelCalls).toBe(6)
       expect(result.complete).toBe(false)
       expect(result.stopReason).toBe('tool_actions')
       expect(result.stopDetail).toContain('工具动作次数达到上限')
-      expect(result.budgetState).toMatchObject({ modelCalls: 3, toolActions: 6 })
-      expect(result.readReceipts).toHaveLength(6)
+      expect(result.budgetState).toMatchObject({ modelCalls: 6, toolActions: 12 })
+      expect(result.readReceipts).toHaveLength(12)
       expect(result.continuation?.reason).toBe('tool_actions')
-      expect(result.continuation?.conclusions.join('\n')).toContain('已完成 6 次只读查询')
+      expect(result.continuation?.conclusions.join('\n')).toContain('已完成 12 次只读查询')
       expect(result.continuation?.nextSteps.join('\n')).toContain('maxToolActions')
       expect(managerTurnOutcome(result).kind).toBe('retryable')
     } finally {
@@ -426,31 +426,31 @@ describe('HC-12 Manager 默认回合额度与续跑边界', () => {
       expect(first.status).toBe('failed')
       expect(first.failureKind).toBe('retryable')
       expect(first.result?.stopReason).toBe('model_calls')
-      expect(first.result?.budgetState).toMatchObject({ modelCalls: 4, toolActions: 4 })
-      expect(first.result?.readReceipts).toHaveLength(4)
-      expect(modelCalls).toBe(4)
+      expect(first.result?.budgetState).toMatchObject({ modelCalls: 8, toolActions: 8 })
+      expect(first.result?.readReceipts).toHaveLength(8)
+      expect(modelCalls).toBe(8)
       expect(getManagerEvent(store, 'budget-retry')).toMatchObject({ status: 'pending', attemptCount: 1 })
-      expect(modelCostRefs()).toHaveLength(4)
+      expect(modelCostRefs()).toHaveLength(8)
 
       clock += 60_000
       const second = await dispatcher.drain(projectId, { nowMs: clock })
       expect(second.status).toBe('failed')
       expect(second.result?.stopReason).toBe('model_calls')
-      // 每个新回合的 budgetState 从零开始，因此再次最多调用 4 次；费用凭证不清零。
-      expect(second.result?.budgetState).toMatchObject({ modelCalls: 4, toolActions: 4 })
-      expect(modelCalls).toBe(8)
+      // 每个新回合的 budgetState 从零开始，因此再次最多调用 8 次；费用凭证不清零。
+      expect(second.result?.budgetState).toMatchObject({ modelCalls: 8, toolActions: 8 })
+      expect(modelCalls).toBe(16)
       expect(getManagerEvent(store, 'budget-retry')).toMatchObject({ status: 'pending', attemptCount: 2 })
       const refsAfterSecond = modelCostRefs()
-      expect(refsAfterSecond).toHaveLength(8)
-      expect(new Set(refsAfterSecond).size).toBe(8)
+      expect(refsAfterSecond).toHaveLength(16)
+      expect(new Set(refsAfterSecond).size).toBe(16)
 
       clock += 5 * 60_000
       const third = await dispatcher.drain(projectId, { nowMs: clock })
       expect(third.status).toBe('failed')
       expect(third.needsManualEventIds).toEqual(['budget-retry'])
       expect(getManagerEvent(store, 'budget-retry')).toMatchObject({ status: 'needs_manual', attemptCount: 3 })
-      expect(modelCalls).toBe(12)
-      expect(modelCostRefs()).toHaveLength(12)
+      expect(modelCalls).toBe(24)
+      expect(modelCostRefs()).toHaveLength(24)
     } finally {
       store.close()
     }

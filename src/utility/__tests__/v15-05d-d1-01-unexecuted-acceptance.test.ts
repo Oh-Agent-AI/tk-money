@@ -276,9 +276,9 @@ describe('D1-01 · 工作流尚未执行的 Task 不能被签收', () => {
   })
 
   it('D1-T04 关掉规划开关后，历史 Kit 任务同样不能空签收；打开时也一样', () => {
-    for (const planning of ['1', undefined]) {
-      if (planning) process.env[WORKFLOW_KIT_PLANNING_ENV] = planning
-      else delete process.env[WORKFLOW_KIT_PLANNING_ENV]
+    // V1.5 宿主策略默认解锁：关闭必须显式 0
+    for (const planning of ['1', '0']) {
+      process.env[WORKFLOW_KIT_PLANNING_ENV] = planning
       const store = setup()
       try {
         const task = createWorkflowTask(store, 'general')

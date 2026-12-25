@@ -128,7 +128,8 @@ export interface ManagerRuntimeOptions {
   sessions?: BotTurnSessionPort
 }
 
-const MANAGER_TIMEOUT_MS = 60_000
+/** 单次模型调用超时；导出供「回合墙钟上限 + 单次调用超时 < 事件租约」的围栏用例核对（规格 §2.4）。 */
+export const MANAGER_TIMEOUT_MS = 60_000
 
 /** 一次管理回合的输出结构（spec 5.2：与 ManagerTurnWireSchema 同源，同源校验测试见 structured-repair.test.ts）；
  * reply 可缺省（spec 5.1），动作在宿主侧逐个解析，信封层只约束数组与只读工具的取值 */

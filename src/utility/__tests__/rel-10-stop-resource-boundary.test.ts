@@ -224,6 +224,11 @@ function setup(options: {
   return { dir, dbPath, store, guardrails, service, drivers, projectId, orderId, accountId, createLinkedTask, dispose }
 }
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是交付 / 停止 / 账本机制本身（桩驱动没有实现探测协议），显式 off 恢复改动前路径，
+// 验证记录沿用夹具里手工种下的那条。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('REL-10 停止结果分类', () => {
   it('只有已确认停止/可靠隔离才可安全释放，停止未知与在途未结算都必须阻断', () => {
     expect(classifyAgentRunStop({

@@ -111,6 +111,7 @@ import {
 } from '../guardrails/execution-authorization-context'
 import { resolveSessionCapabilityPassport, sessionSupportsTurnCancel } from './session-capabilities'
 import {
+  ensureSessionAdapterVerified,
   freshSessionAdapterVerification,
   sessionAdapterConfigDigest,
   type SessionAdapterFingerprint,
@@ -526,8 +527,8 @@ export class AgentSessionService {
   /** 管家动作化：管家级工具执行器；Bot 运行时建好后由组装点经 setBotToolHandlers 登记 */
   private botToolHandlers: AdeBotToolHandlers | null
   /**
-   * 05D D4：Workflow 管家工具的开关来源。默认按 ADE_WORKFLOW_KIT_TOOLS 读（默认关闭）；
-   * 每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
+   * 05D D4：Workflow 管家工具的开关来源。默认按 ADE_WORKFLOW_KIT_TOOLS 读（V1.5 宿主策略
+   * 默认解锁后：未设置按打开，显式 0 关闭）；每次裁决与指纹计算都重读——开关变了，工具面与指纹跟着变。
    */
   private readonly workflowToolsRegistered: () => boolean
   /** 推给订阅者的流式片段不落库，用递减的负数 seq 标记「未持久化」 */
@@ -3174,6 +3175,27 @@ export class AgentSessionService {
 
       let session: AgentSessionHandle
       let builtHostToolsAttached = false
+      // V1.5 宿主策略默认解锁（规格 §2.2）：打开交互会话之前自动重新握手。工具面变化会改变
+      // 会话适配器指纹，升级后旧指纹的已验证记录在新指纹下不算「当前」；这里在计算持久化模式
+      // 之前补一次验证——通过则常驻，失败/进行中按既有口径留在验证记录里并退临时会话。只在
+      // 这个会话真的会用验证记录时触发（长期交互线程 + 项目开了工作记忆 + 运行时支持会话）；
+      // 选择策略显式关闭时 ensureSessionAdapterVerified 自身就是 skipped_policy_off 空操作，
+      // 行为与从前一致。
+      if (
+        current.purpose === 'interactive' &&
+        (isSessionDriverRuntime(current.runtimeId) || isResumableCliRuntime(current.runtimeId)) &&
+        isTeamWorkMemoryEnabled(this.store, current.projectId)
+      ) {
+        try {
+          await ensureSessionAdapterVerified({ service: this, store: this.store, runtimeId: current.runtimeId })
+        } catch (error) {
+          // 探测失败已在验证模块里转成失败记录；到这里说明是落库等宿主错误。不挡开会话：
+          // 随后的持久化判定按「没有当前验证记录」退临时会话，原因与处理办法留给验证记录。
+          console.error(
+            `[v1.5-host] 打开会话前的会话适配器验证未完成：${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      }
       const sessionPersistence = this.resolveSessionPersistence(current)
       if (isSessionDriverRuntime(current.runtimeId)) {
         // 常驻驱动：按 RUNTIME_DESCRIPTORS.driverKind 分派（ACP / Codex app-server 等）

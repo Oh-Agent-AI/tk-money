@@ -21,6 +21,7 @@ const stores: AdeStore[] = []
 const services: AgentSessionService[] = []
 beforeEach(() => { dirs.push(mkdtempSync(join(tmpdir(), 'ade-d5-c-review-'))) })
 afterEach(() => {
+  delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
   for (const service of services.splice(0)) service.closeAll()
   for (const store of stores.splice(0)) store.close()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
@@ -241,6 +242,9 @@ class ReviewDriver implements AgentSessionHandle {
 
 describe('D5-C-05 · 真实执行器报告交付', () => {
   it('两个原生 Session 经 runTaskExecutor 生成候选、证据和报告，再依次签收 Q 与 D', async () => {
+    // 本用例验证的是交付报告链路，不是适配器验证：选择策略显式 off（V1.5 默认解锁后未设置=开，
+    // 会触发真实握手，而这里的桩驱动没有实现探测协议），验证记录沿用夹具里手工种下的那条
+    process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
     const { store, projectId, target, reviewer } = setup()
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
     seedVerifiedSessionObservation(store)

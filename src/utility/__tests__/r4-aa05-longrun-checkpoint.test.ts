@@ -417,6 +417,19 @@ const DEFAULT_TOTAL_BUDGET: ManagerTurnBudget = {
   maxCostUsd: 0
 }
 
+/**
+ * 本文件的 drain 次数结构按「每回合 4 次模型调用、总额 8 次」搭建（两次耗尽累计 + 转人工）。
+ * V1.5 宿主策略默认解锁把产品默认单回合额度调大到 8 / 12 / 240 秒（DEFAULT_MANAGER_TURN_BUDGET，
+ * 钉默认值的用例在 hc-r2-longrun 与 v1.5-host-policy-defaults），这里改成显式夹具以保持
+ * 本文件只验证长跑机制本身，不随默认额度变化。
+ */
+const ATTEMPT_BUDGET_FOR_HARNESS: ManagerTurnBudget = {
+  maxModelCalls: 4,
+  maxToolActions: 6,
+  maxWallClockMs: 120_000,
+  maxCostUsd: 0
+}
+
 function createHarness(store: AdeStore, projectId: string, state: HarnessState, options: HarnessOptions = {}) {
   const readsPerCall = Math.max(1, options.readsPerCall ?? 1)
   const cliRunner = (async (request: { prompt: string }) => {
@@ -455,7 +468,7 @@ function createHarness(store: AdeStore, projectId: string, state: HarnessState, 
     leaseMs: 60_000,
     longRun: {
       totalBudget: options.totalBudget ?? DEFAULT_TOTAL_BUDGET,
-      attemptBudget: options.attemptBudget ?? DEFAULT_MANAGER_TURN_BUDGET,
+      attemptBudget: options.attemptBudget ?? ATTEMPT_BUDGET_FOR_HARNESS,
       ...(options.lookupExternalReceipt ? { lookupExternalReceipt: options.lookupExternalReceipt } : {}),
       ...(options.reconciledCostUsd !== undefined ? { reconciledCostUsd: options.reconciledCostUsd } : {})
     },
