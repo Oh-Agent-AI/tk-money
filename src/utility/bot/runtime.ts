@@ -1125,8 +1125,8 @@ export function createBotRuntime(options: BotRuntimeOptions) {
 
     const promptText = buildPromptText()
 
-    // 项目显式开启 Manager 后，这条消息改走有界管理回合（SPEC V1.1 §3.3）；
-    // 默认关闭，既有四意图分类路径完全不变。
+    // Manager 默认启用（V1.5 能力默认解锁规格 §2.5）：这条消息走有界管理回合（SPEC V1.1 §3.3）；
+    // 显式关闭的项目保持既有四意图分类路径，行为不变。
     if (getManagerSettings(store, projectId).enabled) {
       const userMessage = created[0]
       const eventId = `ceo_request:${userMessage.id}`

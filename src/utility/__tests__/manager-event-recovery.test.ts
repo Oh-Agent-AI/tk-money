@@ -1006,6 +1006,8 @@ it('exposes project-scoped Manager activation, fee authorization, and event reco
   try {
     const projectId = store.listProjects()[0].id
     const otherId = store.createProject({ name: '另一个项目', category: 'SaaS' }).id
+    // 「未启用时人工恢复被拒」只在显式关闭时成立（默认解锁后 enabled 默认 true，§2.6）
+    updateManagerSettings(store, projectId, { enabled: false })
     const eventId = 'ipc-blocked'
     enqueueManagerEvent(store, projectId, event({ eventId, type: 'ceo_request', ref: 'msg-1' }))
     const claims = claimManagerEvents(store, projectId, [eventId], 'ipc-turn')

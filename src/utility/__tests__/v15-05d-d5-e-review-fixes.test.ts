@@ -574,6 +574,8 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     const dir = makeTempDir('fix-7-')
     const store = openStore(dir)
     const pid = store.createProject({ name: '卡片投影项目', category: 'SaaS' }).id
+    // 经典理解路径用例：默认解锁后需显式关闭 Manager（§2.6）
+    updateManagerSettings(store, pid, { enabled: false })
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy', projectId: pid })
     store.createAccountTrack({ projectId: pid, name: 'TK-01', platform: 'tiktok', accountKind: 'tiktok_marketing', stage: 'selling' })
     store.createSku({ projectId: pid, code: 'SKU-1', name: '商品1', tier: 'S' })
@@ -631,6 +633,7 @@ describe('D5-E 审查问题修复回归（#1–#8、#10）', () => {
     const dir = makeTempDir('fix-7b-')
     const store = openStore(dir)
     const pid = store.createProject({ name: '规划重试项目', category: 'SaaS' }).id
+    updateManagerSettings(store, pid, { enabled: false }) // 经典理解路径对照（§2.6）
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_agy', projectId: pid })
     let planCalls = 0
     const bot = createBotRuntime({

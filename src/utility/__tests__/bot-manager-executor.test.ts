@@ -370,6 +370,8 @@ describe('Manager 管理动作真实执行器', () => {
 
   it('request_approval 与 propose_memory 只给 CEO 发待办消息，不绕过门禁或直接写入记忆', async () => {
     const { store, projectId } = setup()
+    // 这两个动作不依赖 Manager 是否启用：显式关闭的对照下断言不变（§2.6）
+    updateManagerSettings(store, projectId, { enabled: false })
     const tool = createManagerActionTool({ store, projectId, policy: policy() })
     const approval = await tool.execute(
       envelope(

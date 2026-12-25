@@ -86,8 +86,11 @@ function setup(options: { runtimeAvailable?: boolean; managerEnabled?: boolean; 
         ? { available: true }
         : { available: false, reason: `Runtime cli_codex 未安装（测试观测）` }
   }
-  if (options.managerEnabled) {
+  // V1.5 默认解锁后 Manager 默认启用：managerEnabled === false 必须显式写存值（§2.6）
+  if (options.managerEnabled === true) {
     updateManagerSettings(store, project.id, { enabled: true })
+  } else if (options.managerEnabled === false) {
+    updateManagerSettings(store, project.id, { enabled: false })
   }
   if (options.costAuthorized !== false) {
     confirmCostAuthorization(store, {
@@ -260,10 +263,11 @@ describe('E3 Manager 组队契约解析、宿主绑定与默认授权', () => {
     expect(badStrategy.ok).toBe(false)
   })
 
-  it('默认策略未授权自动组队/停用；模型伪造 projectId 在宿主绑定下仍只落宿主项目', async () => {
+  it('组队开关关闭时未授权自动组队/停用；模型伪造 projectId 在宿主绑定下仍只落宿主项目', async () => {
     const { store, projectId, ports } = setup()
     const otherProjectId = store.createProject({ name: '另一项目', category: 'SaaS' }).id
-    const policy = resolveManagerPolicy(store, projectId)
+    // 默认解锁后开关默认开启：这个拒绝行为只在显式关闭 autoTeamMemberLifecycle 时成立（§2.6）
+    const policy = resolveManagerPolicy(store, projectId, { autoTeamMemberLifecycle: false })
     const env = envelopeOf(projectId, inviteProposal(projectId, 'act-default-deny', { displayName: '默认拒绝成员' }))
     const decision = authorizeManagerAction(policy, env)
     expect(decision.allowed).toBe(false)

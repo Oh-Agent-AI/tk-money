@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createBotRuntime } from '../bot/runtime'
 import type { ConversationInterpreter } from '../bot/conversation'
 import { ConversationMessageReader } from '../chat/conversation-message-reader'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -33,6 +34,8 @@ function setup() {
   const store = new AdeStore(join(dir, 'store.sqlite'))
   cleanups.push(() => { try { store.close() } catch { /* ignore */ } })
   const projectId = store.createProject({ name: '管家引用复审', category: '玩具' }).id
+  // 经典对话路径用例：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, projectId, { enabled: false })
   initializeTeamProject(store, projectId)
   const team = ensureDefaultTeam(store, projectId)
   store.setRuntimeBinding({

@@ -218,6 +218,8 @@ describe('UCR-FIX-01：Manager 与普通 interpret 派发边界及业务回复�
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '普通理解项目', category: '玩具' }).id
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    // 「普通 interpret」即经典路径：默认解锁后需显式关闭 Manager（§2.6）
+    updateManagerSettings(store, projectId, { enabled: false })
 
     let cliCalls = 0
     let stateSeenInsideCli: string | null = null
@@ -266,6 +268,7 @@ describe('UCR-FIX-01：Manager 与普通 interpret 派发边界及业务回复�
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '会话理解项目', category: '玩具' }).id
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    updateManagerSettings(store, projectId, { enabled: false }) // 经典路径对照（§2.6）
 
     let failOpen = true
     let sendCalls = 0
@@ -329,6 +332,7 @@ describe('UCR-FIX-03：BOT_SEND 与 AGENT_SESSION 真实后端对账（绝不重
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: 'bot对账项目', category: '玩具' }).id
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    updateManagerSettings(store, projectId, { enabled: false }) // 经典路径对照（§2.6）
 
     let cliCalls = 0
     const cliRunner: typeof runStructuredCli = (async () => {

@@ -81,8 +81,11 @@ function setup(options: { managerEnabled?: boolean } = {}): { store: AdeStore; p
   }).id
   // 免费路径费用授权：模型调用与邀请预算都以此为前提（INT-16）
   allowFreeManagerRuntime(store, projectId, 'cli_codex')
-  if (options.managerEnabled) {
+  // V1.5 默认解锁后 Manager 默认启用：managerEnabled === false 必须显式写存值（§2.6）
+  if (options.managerEnabled === true) {
     updateManagerSettings(store, projectId, { enabled: true, policy: { autoTeamMemberLifecycle: true } })
+  } else if (options.managerEnabled === false) {
+    updateManagerSettings(store, projectId, { enabled: false })
   }
   return { store, projectId, dir }
 }
@@ -159,9 +162,10 @@ describe('关键词级判定与回执支撑（单元）', () => {
       )
     ).toBe(false)
   })
-  it('C6 核对说明与规则句逐字钉死为规格 §2.4 原文（改一个字都会失败）', () => {
+  it('C6 核对说明与规则句逐字钉死为规格原文（改一个字都会失败）', () => {
+    // 默认解锁规格 §2.2 更新后的原文（组队包 §2.4 原文随之同步更新）
     expect(MEMBER_CLAIM_HOST_NOTE).toBe(
-      '【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。'
+      '【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要项目的 Manager 与「允许 Manager 自动组队」处于开启（两者默认开启，关闭后需 CEO 在项目设置里重新打开）；也可以在「群与成员」面板手动操作。'
     )
     expect(MEMBER_CLAIM_RULE_TEXT).toBe(
       '你不能创建、加入或停用执行成员或子 Agent。CEO 要求时，如实说明需要到「群与成员」面板创建，或在项目设置里开启 Manager 与「允许 Manager 自动组队」后由管家邀请；不要自己扮演一个新 Agent，也不要声称已经创建。'
@@ -219,8 +223,8 @@ describe('C Manager 路径核对', () => {
   })
 
   it('C8 回复宣称已创建、邀请被门禁挡下（回执不是 applied）：追加核对说明，审计如实记 hasInviteReceipt=true', async () => {
-    const { store, projectId, dir } = setup()
-    // Manager 未启用、组队开关保持关闭：同一个邀请动作会被门禁挡下
+    // Manager 显式关闭（§2.6 夹具）：同一个邀请动作会被门禁挡下
+    const { store, projectId, dir } = setup({ managerEnabled: false })
     const inviteAction: ManagerActionProposal = {
       actionId: 'act-claim-blocked',
       targetRef: projectId,
@@ -384,7 +388,8 @@ describe('C Manager 路径核对', () => {
 
 describe('C 经典路径核对', () => {
   it('C4 chat 回复含事故原文：落库消息末尾有核对说明，审计一条；C6 说明逐字且原文完整在前', async () => {
-    const { store, projectId, dir } = setup()
+    // 经典路径 = Manager 显式关闭的对照（默认解锁后必须写明 enabled=false，§2.6）
+    const { store, projectId, dir } = setup({ managerEnabled: false })
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
     const bot = createBotRuntime({
       store,
@@ -434,7 +439,7 @@ describe('C 经典路径核对', () => {
     expect(managerMessage.message.text).toBe(harmlessReply)
     expect(claimAuditRows(manager.store, manager.projectId)).toEqual([])
 
-    const classic = setup()
+    const classic = setup({ managerEnabled: false })
     classic.store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId: classic.projectId })
     const bot = createBotRuntime({
       store: classic.store,

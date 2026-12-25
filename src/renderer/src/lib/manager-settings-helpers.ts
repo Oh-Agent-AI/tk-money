@@ -34,32 +34,32 @@ export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 export const MANAGER_ENABLE_META = {
   label: '启用 Manager',
   impact:
-    '开启后，本项目的对话与后台事件走 Manager 回合；关闭后回到原有对话意图路径。启用只代表可以对话与提案，自动动作仍需逐项授权。'
+    '默认开启。开启后，本项目的对话与后台事件走 Manager 回合；自动动作（派发、重排、复审、恢复、组队）默认可用，可在下方逐项关闭。关闭后回到原有对话意图路径。启用本身不授权任何花费：模型调用以费用授权为准；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。'
 } as const
 
 export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact: string }> = {
   autoDispatchApprovedTasks: {
     label: '自动派发已批准任务',
     impact:
-      '仅限已确认计划中、依赖已满足且可自动执行的待办任务。Manager 只请求唤醒调度器，不等于指定任务已经启动。'
+      '默认开启。仅限已确认计划中、依赖已满足且可自动执行的待办任务。Manager 只请求唤醒调度器，不等于指定任务已经启动。'
   },
   autoReprioritizePendingTasks: {
     label: '自动调整优先级',
-    impact: '只作用于可调整的待办项（未启动任务），不会修改正在运行、待验收或已完成的任务。'
+    impact: '默认开启。只作用于可调整的待办项（未启动任务），不会修改正在运行、待验收或已完成的任务。'
   },
   autoReviewInternalDeliveries: {
     label: '自动验收内部交付',
-    impact: '按验收契约检查版本与证据后自动验收内部交付；对外发布仍需单独审批，不在自动范围内。'
+    impact: '默认开启。按验收契约检查版本与证据后自动验收内部交付；对外发布仍需单独审批，不在自动范围内。'
   },
   autoRecoverFailedTasks: {
     label: '自动恢复失败任务',
     impact:
-      '允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
+      '默认开启。允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
   },
   autoTeamMemberLifecycle: {
     label: '允许 Manager 自动组队',
     impact:
-      '开启后，Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭时由你手动增员。'
+      '默认开启。Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭后由你手动增员。'
   }
 }
 
@@ -89,7 +89,7 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoReprioritizePendingTasks: settings.policy.autoReprioritizePendingTasks,
       autoReviewInternalDeliveries: settings.policy.autoReviewInternalDeliveries,
       autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks,
-      // 旧快照可能缺这个可选键：缺省视为关闭，避免草稿里出现 undefined
+      // 只防手写的旧快照缺这个可选键（宿主读取会补齐）：草稿按最严格取值兜底，避免出现 undefined
       autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
@@ -113,7 +113,7 @@ export function buildManagerSettingsPatch(
   if (draft.enabled !== settings.enabled) patch.enabled = draft.enabled
   const policy: Partial<ManagerPolicy> = {}
   for (const key of AUTO_POLICY_KEYS) {
-    // autoTeamMemberLifecycle 在旧快照里可能缺省（视为 false），两侧都按布尔比较，避免把缺省当修改
+    // 手写的旧快照可能缺 autoTeamMemberLifecycle：两侧都按布尔比较，避免把缺省当修改
     if (draft.policy[key] !== (settings.policy[key] === true)) {
       policy[key] = draft.policy[key]
     }
@@ -168,7 +168,7 @@ export function describeManagerDraftChanges(
     })
   }
   for (const key of AUTO_POLICY_KEYS) {
-    // 与 buildManagerSettingsPatch 同一比较口径：旧快照缺省的键视为 false
+    // 与 buildManagerSettingsPatch 同一比较口径：旧快照缺省的键按最严格取值比较
     if (draft.policy[key] !== (settings.policy[key] === true)) {
       rows.push({
         field: key,
@@ -224,7 +224,7 @@ export const MANAGER_MODE_LABEL: Record<ManagerMode, string> = {
 
 export const MANAGER_MODE_DETAIL: Record<ManagerMode, string> = {
   disabled: 'Manager 未启用：继续沿用旧版对话路径，不处理后台事件。',
-  enabled: 'Manager 已启用：按已授权的自动动作范围处理；每项自动动作仍需单独开关。',
+  enabled: 'Manager 已启用：自动动作默认开启，可逐项关闭；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。',
   paused: '已暂停：不领取新事件、不执行自动动作；CEO 对话仍然可用。',
   revoked: '自动管理权限已撤销：仅保留对话与提案，排队与重试的动作会按新权限重新核验。'
 }

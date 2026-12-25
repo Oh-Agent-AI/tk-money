@@ -2,7 +2,8 @@
  * 经营型 Manager Agent 授权模型（SPEC V1.1 §5）。
  *
  * 约定：
- * - 未配置时默认全部关闭（DEFAULT_MANAGER_POLICY），Manager 退回「只提案」模式（最小权限）。
+ * - DEFAULT_MANAGER_POLICY 是最小权限基底（项目归属无效、记录损坏、策略缺省时使用）；
+ *   产品默认（没有设置记录的项目）是能力解锁，见 db/manager-policy.ts 的 defaultManagerPolicy()。
  * - 项目级设置的持久化在 db/manager-policy.ts（app_settings）；本模块只做纯策略判定，
  *   resolveManagerPolicy 的 override 仅用于显式单测/宿主注入，不是已持久化授权来源。
  * - 对外发布、实际扣费、预算变更、主要经营目标变更永远不得被自动/预授权：
@@ -21,6 +22,7 @@ import {
   type ManagerErrorCode,
   type ManagerPolicy
 } from '../../shared/manager-contracts'
+import { defaultManagerPolicy } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
 
 // ==================== 受保护操作（永远不自动授权） ====================
@@ -50,7 +52,8 @@ function normalizeLimit(value: number | undefined, fallback: number): number {
 }
 
 function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
-  const defaults = DEFAULT_MANAGER_POLICY
+  // 合并基底是产品默认（能力解锁）；autoTeamMemberLifecycle 显式补齐，输出形状与持久化读取一致
+  const defaults = defaultManagerPolicy()
   return {
     autoDispatchApprovedTasks:
       override?.autoDispatchApprovedTasks === undefined
@@ -70,9 +73,10 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
         : override.autoRecoverFailedTasks === true,
     maxRecoveryAttempts: normalizeLimit(override?.maxRecoveryAttempts, defaults.maxRecoveryAttempts),
     maxAdditionalTasks: normalizeLimit(override?.maxAdditionalTasks, defaults.maxAdditionalTasks),
-    ...(override?.autoTeamMemberLifecycle === undefined
-      ? {}
-      : { autoTeamMemberLifecycle: override.autoTeamMemberLifecycle === true })
+    autoTeamMemberLifecycle:
+      override?.autoTeamMemberLifecycle === undefined
+        ? defaults.autoTeamMemberLifecycle
+        : override.autoTeamMemberLifecycle === true
   }
 }
 
@@ -80,8 +84,8 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
  * 解析项目的 Manager 授权策略。
  *
  * 本函数不读写数据库。项目不存在或 projectId 为空时忽略任何 override，
- * 固定返回默认最小权限；项目存在时返回默认值合并显式 override。
- * 调用方不得把 override 当作已持久化的授权来源。
+ * 固定返回 DEFAULT_MANAGER_POLICY（最小权限）；项目存在时返回产品默认（能力解锁）
+ * 合并显式 override。调用方不得把 override 当作已持久化的授权来源。
  */
 export function resolveManagerPolicy(
   store: AdeStore,

@@ -333,6 +333,8 @@ describe('M5-E 消费前门禁：预算 / 权限 / 关闭状态；恢复后同�
     const eventId = String(recheckEvents(order.id)[0].event_id)
     const event = getManagerEvent(store, eventId)!
 
+    // 默认解锁后这道门禁只在 CEO 显式关闭 Manager 时拦下（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, projectId, { enabled: false })
     const disabled = admitWorkOrderRecheckEvent(store, event, Date.parse(NOW))
     expect(disabled.allowed).toBe(false)
     expect(disabled.code).toBe('SCHEDULER_MANAGER_DISABLED')

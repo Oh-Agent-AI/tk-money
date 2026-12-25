@@ -8,6 +8,7 @@ import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
 import type { AgentPromptOptions, AgentPromptResult, AgentSessionHandle } from '../agent-session/session-handle'
 import { AgentSessionService } from '../agent-session/service'
+import { updateManagerSettings } from '../db/manager-policy'
 import { createBotRuntime, type BotRuntime } from '../bot/runtime'
 import {
   ACTION_TURN_TIMEOUT_MS,
@@ -129,6 +130,8 @@ function setupActionFixture(config: {
   })
   const projectId = project.id
   bindCoordinator(store, projectId)
+  // 动作模式是经典路径的会话形态：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, projectId, { enabled: false })
 
   const sends: ActionPortFixture['sends'] = []
   const logLines: string[] = []
@@ -621,6 +624,7 @@ function setupServiceFixture(behavior: FakeDriverBehavior): ServiceFixture {
     budgetMonthlyUsd: 500
   })
   bindCoordinator(store, project.id)
+  updateManagerSettings(store, project.id, { enabled: false }) // 经典路径对照（§2.6）
   return { dir, store, service, bot, projectId: project.id, drivers, behavior }
 }
 

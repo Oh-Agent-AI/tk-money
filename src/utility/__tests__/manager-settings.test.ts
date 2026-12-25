@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ManagerTurn } from '../../shared/manager-contracts'
-import { DEFAULT_MANAGER_POLICY, type ManagerPolicy } from '../../shared/manager-contracts'
+import type { ManagerPolicy } from '../../shared/manager-contracts'
 import { IPC_CHANNELS } from '../../shared/ipc'
 import { createBotRuntime } from '../bot/runtime'
 import { managerTaskStateVersion } from '../bot/manager-versions'
@@ -18,7 +18,12 @@ import {
   failManagerEvents,
   getManagerEvent
 } from '../db/manager-events'
-import { getManagerSettings, managerSettingsKey, updateManagerSettings } from '../db/manager-policy'
+import {
+  defaultManagerPolicy,
+  getManagerSettings,
+  managerSettingsKey,
+  updateManagerSettings
+} from '../db/manager-policy'
 import { isManagerActionRecorded } from '../db/manager-state'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -105,14 +110,14 @@ function createBot(store: AdeStore, runner: typeof runStructuredCli) {
 }
 
 describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
-  it('新项目默认关闭、版本 0、策略全关；启用与逐项开关/上限读回一致且版本递增', () => {
+  it('新项目默认启用、版本 0、策略全开（能力解锁）；逐项关闭/打开读回一致且版本递增', () => {
     const store = new AdeStore(':memory:')
     stores.push(store)
     const project = store.createProject({ name: '默认项目', category: 'SaaS' })
     const initial = readManagerSettingsView(store, project.id)
-    expect(initial.settings.enabled).toBe(false)
-    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
-    expect(initial.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
+    // V1.5 能力默认解锁 §2.1：没有设置记录的项目 enabled=true、六个开关全开、上限 3/20
+    expect(initial.settings.enabled).toBe(true)
+    expect(initial.settings.policy).toEqual(defaultManagerPolicy())
     expect(initial.revision).toBe(0)
     expect(initial.updatedAt).toBe('')
     expect(initial.lastModifiedBy).toBeNull()
@@ -122,36 +127,40 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     expect(initial.runtimesProbedAt).toBe('')
     expect(initial.needsManualEvents).toEqual([])
 
-    let view = updateManagerSettingsChecked(store, project.id, { enabled: true }, { expectedRevision: 0, actor: 'ceo' })
+    // 对照：显式关闭后按存值读回，不随默认值翻转
+    let view = updateManagerSettingsChecked(store, project.id, { enabled: false }, { expectedRevision: 0, actor: 'ceo' })
     expect(view.revision).toBe(1)
     expect(view.updatedAt).not.toBe('')
     expect(view.lastModifiedBy).toBe('ceo')
-    expect(view.settings.enabled).toBe(true)
+    expect(view.settings.enabled).toBe(false)
     expect(view.updatedAt).toBe(view.settings.updatedAt)
-    expect(getManagerSettings(store, project.id)).toMatchObject({ enabled: true, revision: 1 })
+    expect(getManagerSettings(store, project.id)).toMatchObject({ enabled: false, revision: 1 })
+    view = updateManagerSettingsChecked(store, project.id, { enabled: true }, { expectedRevision: 1, actor: 'ceo' })
+    expect(view.settings.enabled).toBe(true)
+    expect(view.revision).toBe(2)
 
     for (const key of AUTO_KEYS) {
-      const on = updateManagerSettingsChecked(
-        store,
-        project.id,
-        { policy: { [key]: true } },
-        { expectedRevision: view.revision, actor: 'ceo' }
-      )
-      expect(on.revision).toBe(view.revision + 1)
-      expect(on.settings.policy[key]).toBe(true)
-      for (const other of AUTO_KEYS) {
-        if (other !== key) expect(on.settings.policy[other]).toBe(false)
-      }
-      view = on
       const off = updateManagerSettingsChecked(
         store,
         project.id,
         { policy: { [key]: false } },
         { expectedRevision: view.revision, actor: 'ceo' }
       )
-      expect(off.settings.policy[key]).toBe(false)
       expect(off.revision).toBe(view.revision + 1)
+      expect(off.settings.policy[key]).toBe(false)
+      for (const other of AUTO_KEYS) {
+        if (other !== key) expect(off.settings.policy[other]).toBe(true)
+      }
       view = off
+      const on = updateManagerSettingsChecked(
+        store,
+        project.id,
+        { policy: { [key]: true } },
+        { expectedRevision: view.revision, actor: 'ceo' }
+      )
+      expect(on.settings.policy[key]).toBe(true)
+      expect(on.revision).toBe(view.revision + 1)
+      view = on
     }
 
     const zero = updateManagerSettingsChecked(
@@ -193,38 +202,40 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     stores.push(store)
     const project = store.createProject({ name: '审计项目', category: 'SaaS' })
 
-    updateManagerSettingsChecked(store, project.id, { enabled: true }, { expectedRevision: 0, actor: 'ceo' })
+    // 默认项目 enabled 已是 true：写 false 产生真实的字段差异（V1.5 默认解锁后的对照）
+    updateManagerSettingsChecked(store, project.id, { enabled: false }, { expectedRevision: 0, actor: 'ceo' })
     let rows = auditRows(store, project.id)
     expect(rows).toHaveLength(1)
     expect(rows[0]!.actor).toBe('ceo')
     expect(rows[0]!.eventType).toBe('manager_settings')
-    expect(JSON.parse(rows[0]!.beforeJson!)).toMatchObject({ enabled: false, revision: 0 })
-    expect(JSON.parse(rows[0]!.afterJson!)).toMatchObject({ enabled: true, revision: 1 })
+    expect(JSON.parse(rows[0]!.beforeJson!)).toMatchObject({ enabled: true, revision: 0 })
+    expect(JSON.parse(rows[0]!.afterJson!)).toMatchObject({ enabled: false, revision: 1 })
     expect(JSON.parse(rows[0]!.metadataJson).changes).toEqual([
-      { field: 'enabled', before: false, after: true }
+      { field: 'enabled', before: true, after: false }
     ])
 
     updateManagerSettingsChecked(
       store,
       project.id,
-      { policy: { autoRecoverFailedTasks: true, maxRecoveryAttempts: 2 } },
+      { policy: { autoRecoverFailedTasks: false, maxRecoveryAttempts: 2 } },
       { expectedRevision: 1, actor: 'operator-a' }
     )
     rows = auditRows(store, project.id)
     expect(rows).toHaveLength(2)
     const latest = rows[0]!
     expect(latest.actor).toBe('operator-a')
+    // before 是上一次写入后的存值（enabled 已关，策略仍是默认解锁值）
     expect(JSON.parse(latest.beforeJson!)).toMatchObject({
       revision: 1,
-      policy: { autoRecoverFailedTasks: false, maxRecoveryAttempts: 0 }
+      policy: { autoRecoverFailedTasks: true, maxRecoveryAttempts: 3 }
     })
     expect(JSON.parse(latest.afterJson!)).toMatchObject({
       revision: 2,
-      policy: { autoRecoverFailedTasks: true, maxRecoveryAttempts: 2 }
+      policy: { autoRecoverFailedTasks: false, maxRecoveryAttempts: 2 }
     })
     expect(JSON.parse(latest.metadataJson).changes).toEqual([
-      { field: 'policy.autoRecoverFailedTasks', before: false, after: true },
-      { field: 'policy.maxRecoveryAttempts', before: 0, after: 2 }
+      { field: 'policy.autoRecoverFailedTasks', before: true, after: false },
+      { field: 'policy.maxRecoveryAttempts', before: 3, after: 2 }
     ])
     expect(rows[1]!.afterJson).not.toBeNull()
   })
@@ -253,7 +264,7 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
     expect(auditRows(store, projectId)).toHaveLength(auditBefore)
   })
 
-  it('撤销授权（自动动作开关全关）也会让 revision 递增，旧窗口随后被拒绝', () => {
+  it('撤销授权（关闭对应自动动作开关）也会让 revision 递增，旧窗口随后被拒绝', () => {
     const { store, projectId } = setup({ autoDispatchApprovedTasks: true, autoRecoverFailedTasks: true }, true)
     const before = readManagerSettingsView(store, projectId)
     const revoked = updateManagerSettingsChecked(
@@ -263,8 +274,9 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
       { expectedRevision: before.revision, actor: 'ceo' }
     )
     expect(revoked.revision).toBe(before.revision + 1)
-    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
-    expect(revoked.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
+    // 只关被撤销的两个开关；其余键按存值保留（默认解锁后不是全关形状，见 §2.6 处置）
+    expect(revoked.settings.policy.autoDispatchApprovedTasks).toBe(false)
+    expect(revoked.settings.policy.autoRecoverFailedTasks).toBe(false)
     expect(() =>
       updateManagerSettingsChecked(store, projectId, { enabled: true }, { expectedRevision: before.revision, actor: 'old-window' })
     ).toThrow(/设置已被其他窗口修改/)
@@ -316,8 +328,9 @@ describe('INT-11A 设置版本、逐项授权与前后差异审计', () => {
       { expectedRevision: 0, actor: 'ceo' }
     )
     const bView = readManagerSettingsView(store, b.id)
-    expect(bView.settings.enabled).toBe(false)
-    expect(bView.settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
+    // B 项目从未保存过设置：读到的就是产品默认（能力解锁）
+    expect(bView.settings.enabled).toBe(true)
+    expect(bView.settings.policy).toEqual(defaultManagerPolicy())
     expect(bView.revision).toBe(0)
     expect(readManagerSettingsView(store, a.id).settings.policy.autoDispatchApprovedTasks).toBe(true)
 
@@ -569,7 +582,8 @@ describe('INT-11A 类型化 IPC：读、改、旧版本、不存在或跨项目 
         projectId: project.id,
         revision: 0,
         updatedAt: '',
-        settings: { enabled: false, revision: 0, policy: DEFAULT_MANAGER_POLICY },
+        // 从未保存过设置的项目：IPC 读到的就是产品默认（能力解锁）
+        settings: { enabled: true, revision: 0, policy: defaultManagerPolicy() },
         costAuthorization: { status: 'unconfirmed', projectId: project.id }
       })
       expect(Array.isArray((got.result as { runtimeBindings: unknown[] }).runtimeBindings)).toBe(true)
@@ -590,7 +604,8 @@ describe('INT-11A 类型化 IPC：读、改、旧版本、不存在或跨项目 
         settings: {
           enabled: true,
           revision: 1,
-          policy: { autoDispatchApprovedTasks: true, maxRecoveryAttempts: 3, maxAdditionalTasks: 0 }
+          // 写回整行：未提到的键按默认值原样落库（maxAdditionalTasks 仍是默认 20）
+          policy: { autoDispatchApprovedTasks: true, maxRecoveryAttempts: 3, maxAdditionalTasks: 20 }
         }
       })
       expect(getManagerSettings(store, project.id)).toMatchObject({ enabled: true, revision: 1 })
@@ -641,7 +656,7 @@ describe('INT-11A 类型化 IPC：读、改、旧版本、不存在或跨项目 
       expect(otherView.ok).toBe(true)
       expect(otherView.result).toMatchObject({
         revision: 0,
-        settings: { enabled: false, revision: 0, policy: DEFAULT_MANAGER_POLICY }
+        settings: { enabled: true, revision: 0, policy: defaultManagerPolicy() }
       })
 
       // 构造一条 needs_manual 事件

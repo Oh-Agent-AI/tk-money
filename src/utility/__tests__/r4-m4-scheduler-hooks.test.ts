@@ -436,6 +436,8 @@ describe('停用与 Manager 未启用：保留待办、无派工、无付费调�
     const projectId = makeProject(store)
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
     allowFreeManagerRuntime(store, projectId, 'cli_codex')
+    // 默认解锁后这道门禁只在 CEO 显式关闭 Manager 时拦下（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, projectId, { enabled: false })
     createDailySchedule(store, projectId)
     const tick = runSchedulerTick(store, '2026-03-01T09:01:00.000Z')
     expect(tick.dispatch.enqueued).toHaveLength(0)

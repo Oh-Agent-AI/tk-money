@@ -59,7 +59,7 @@ export function ManagerSettingsSection({ paused }: { paused: boolean }) {
       <header className="space-y-1">
         <h2 className="text-sm font-semibold text-foreground">Manager</h2>
         <p className="text-[11px] text-fg-subtle leading-relaxed">
-          启用 Manager 与自动动作授权是两件独立的事：启用后可以对话、查询与提出计划；自动动作逐项授权。
+          启用 Manager 与自动动作授权是两件独立的事：启用后可以对话、查询与提出计划；自动动作默认开启，可在下方逐项关闭。
           对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。
         </p>
         <p data-testid="manager-version" className="text-[11px] text-fg-muted">

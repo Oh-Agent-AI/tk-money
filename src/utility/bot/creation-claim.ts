@@ -14,9 +14,9 @@ import type { ManagerActionReceipt } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
 import type { ManagerTurnStep } from './manager-turn'
 
-/** 逐字固定的核对说明（规格 §2.4 原文）：命中且无生效回执支撑时，空一行追加在管家回复之后 */
+/** 逐字固定的核对说明（默认解锁规格 §2.2 原文）：命中且无生效回执支撑时，空一行追加在管家回复之后 */
 export const MEMBER_CLAIM_HOST_NOTE =
-  '【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。'
+  '【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要项目的 Manager 与「允许 Manager 自动组队」处于开启（两者默认开启，关闭后需 CEO 在项目设置里重新打开）；也可以在「群与成员」面板手动操作。'
 
 /** 给经典对话路径两个提示词共用的规则句（动作模式「回复要求」与信封模式「输出约定」用同一常量） */
 export const MEMBER_CLAIM_RULE_TEXT =

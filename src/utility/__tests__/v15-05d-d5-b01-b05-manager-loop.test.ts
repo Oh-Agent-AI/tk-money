@@ -210,6 +210,8 @@ describe('D5-B01 签收事件与唤醒', () => {
     const store = new AdeStore(':memory:')
     try {
       const projectId = makeProject(store)
+      // 本用例的后半段验证「Manager 关闭时不投递管理事件」：默认解锁后需显式关闭（§2.6）
+      updateManagerSettings(store, projectId, { enabled: false })
       const upstream = agentTask(store, projectId, '待验收上游')
       const inReview = store.transitionTask({ taskId: upstream.id, toStatus: 'review', actor: 'bot' })
       const downstream = agentTask(store, projectId, '下游自动任务', {
@@ -328,6 +330,8 @@ describe('D5-B01 签收事件与唤醒', () => {
     const store = new AdeStore(':memory:')
     try {
       const projectId = makeProject(store)
+      // 「Manager 关闭时不投递管理事件」的对照段需要显式关闭（默认解锁 §2.6）
+      updateManagerSettings(store, projectId, { enabled: false })
       allowFreeManagerRuntime(store, projectId, 'cli_codex')
       const task = store.createTask({
         projectId,

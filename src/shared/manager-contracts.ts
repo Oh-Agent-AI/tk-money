@@ -391,7 +391,11 @@ export interface ManagerPolicy {
   autoTeamMemberLifecycle?: boolean
 }
 
-/** 未配置时默认全关：Manager 退回「只提案」模式（最小权限） */
+/**
+ * 最小权限基底：项目归属无效、记录损坏、策略缺省合并时的兜底（全关、上限 0）。
+ * 产品默认（没有设置记录的项目）是能力解锁，见 db/manager-policy.ts 的
+ * defaultManagerPolicy() / DEFAULT_MANAGER_ENABLED；不要把解锁后的值写进这里。
+ */
 export const DEFAULT_MANAGER_POLICY: ManagerPolicy = {
   autoDispatchApprovedTasks: false,
   autoReprioritizePendingTasks: false,

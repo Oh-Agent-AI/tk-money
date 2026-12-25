@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createBotRuntime } from '../bot/runtime'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { ensureDefaultTeam, routeTeamSend, sendTeamMessage } from '../db/team-collaboration'
 import { getTeamContext } from '../db/team-contexts'
@@ -35,6 +36,8 @@ function setup() {
   const store = new AdeStore(join(dir, 'ade.sqlite'))
   stores.push(store)
   const project = store.createProject({ name: '群上下文测试项目', category: 'SaaS' })
+  // 经典对话路径用例：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, project.id, { enabled: false })
   const team = ensureDefaultTeam(store, project.id)
   const invited = inviteTeamMember(
     store,

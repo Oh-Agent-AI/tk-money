@@ -16,6 +16,7 @@ import type { BotTaskRunner } from '../bot/workflow'
 import { previewPlan } from '../coordinator/planner'
 import { getPlanPreviewState } from '../db/plan-previews'
 import { getChatSendRequest } from '../db/chat-send-requests'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -125,6 +126,8 @@ function makeCountingBot(
     planAsync?: (projectId: string, text: string, options?: GoalPlanOptions) => Promise<PlanPreview>
   } = {}
 ) {
+  // 经典理解路径用例：默认解锁后需显式关闭 Manager（§2.6）
+  for (const project of store.listProjects()) updateManagerSettings(store, project.id, { enabled: false })
   const fake = createFakeRunner(store)
   let interpretCalls = 0
   let planCalls = 0
@@ -285,6 +288,7 @@ describe('D5-E E1 · T02 旧库对话/待确认/已裁决升级两次', () => {
     const dbPath = join(dir, 't02.sqlite')
     const legacy = new AdeStore(dbPath)
     const pid = legacy.createProject({ name: '旧库项目', category: '解压玩具' }).id
+    updateManagerSettings(legacy, pid, { enabled: false }) // 旧库私聊走经典路径（§2.6）
     setupCatalog(legacy, pid)
     bindCli(legacy, pid)
     const fake = createFakeRunner(legacy)

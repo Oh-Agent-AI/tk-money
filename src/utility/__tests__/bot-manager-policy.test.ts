@@ -7,6 +7,7 @@ import {
   type ManagerPolicy
 } from '../../shared/manager-contracts'
 import type { PlanChange, PlanPatch } from '../../shared/manager-contracts'
+import { defaultManagerPolicy } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import {
   authorizeManagerAction,
@@ -18,7 +19,7 @@ import {
 
 // ==================== 经营型 Manager 授权模型（SPEC V1.1 §5） ====================
 //
-// 覆盖：默认全关、override 合并与清洗、三档授权（auto / pre_authorized / ceo_confirm+host_gate）、
+// 覆盖：产品默认（能力解锁）与最小权限基底、override 合并与清洗、三档授权（auto / pre_authorized / ceo_confirm+host_gate）、
 // maxRecoveryAttempts 与 maxAdditionalTasks 上限、受保护操作永不被自动/预授权。
 
 let store: AdeStore
@@ -103,15 +104,22 @@ function updatePriorityPatch(): PlanPatch {
 }
 
 describe('resolveManagerPolicy', () => {
-  it('未配置时返回 DEFAULT_MANAGER_POLICY（全部关闭、最小权限）', () => {
+  it('合法项目不传 override 时返回产品默认（能力解锁）；显式关闭的对照按 override 收紧', () => {
+    // V1.5 能力默认解锁 §2.1：合并基底是产品默认策略，不是 DEFAULT_MANAGER_POLICY
     const policy = resolveManagerPolicy(store, projectId)
-    expect(policy).toEqual(DEFAULT_MANAGER_POLICY)
-    expect(policy.autoDispatchApprovedTasks).toBe(false)
-    expect(policy.autoReprioritizePendingTasks).toBe(false)
-    expect(policy.autoReviewInternalDeliveries).toBe(false)
-    expect(policy.autoRecoverFailedTasks).toBe(false)
-    expect(policy.maxRecoveryAttempts).toBe(0)
-    expect(policy.maxAdditionalTasks).toBe(0)
+    expect(policy).toEqual(defaultManagerPolicy())
+    expect(policy.autoDispatchApprovedTasks).toBe(true)
+    expect(policy.autoReprioritizePendingTasks).toBe(true)
+    expect(policy.autoReviewInternalDeliveries).toBe(true)
+    expect(policy.autoRecoverFailedTasks).toBe(true)
+    expect(policy.maxRecoveryAttempts).toBe(3)
+    expect(policy.maxAdditionalTasks).toBe(20)
+
+    // 对照：显式关闭派发开关时按 override 收紧，其余保持产品默认
+    const closed = resolveManagerPolicy(store, projectId, { autoDispatchApprovedTasks: false })
+    expect(closed.autoDispatchApprovedTasks).toBe(false)
+    expect(closed.autoRecoverFailedTasks).toBe(true)
+    expect(closed.maxAdditionalTasks).toBe(20)
   })
 
   it('合并显式 override，并清洗非法开关与上限', () => {
@@ -141,8 +149,8 @@ describe('resolveManagerPolicy', () => {
 })
 
 describe('authorizeManagerAction 三档授权', () => {
-  it('auto 档位（提案/请求审批/提交记忆）在默认全关策略下直接允许', () => {
-    const policy = resolveManagerPolicy(store, projectId)
+  it('auto 档位（提案/请求审批/提交记忆）在最小权限策略下也直接允许', () => {
+    const policy: ManagerPolicy = { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false }
     const cases: ManagerAction[] = [
       { kind: 'propose_plan', payload: { summary: '计划', items: [] } },
       { kind: 'request_approval', payload: { subject: '发布审批', detail: '等待 CEO 确认' } },
@@ -156,8 +164,9 @@ describe('authorizeManagerAction 三档授权', () => {
     }
   })
 
-  it('pre_authorized 档位在默认全关策略下全部拒绝', () => {
-    const policy = resolveManagerPolicy(store, projectId)
+  it('pre_authorized 档位在最小权限策略（全关、上限 0）下全部拒绝', () => {
+    // 显式构造「全关」夹具：默认解锁后 resolveManagerPolicy 不再返回最小权限（§2.6 处置）
+    const policy: ManagerPolicy = { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false }
     const cases: ManagerAction[] = [
       { kind: 'propose_plan_patch', payload: updatePriorityPatch() },
       { kind: 'dispatch_task', payload: { taskId: 'task-1' } },
