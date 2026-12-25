@@ -840,16 +840,17 @@ export function buildManagementContext(
 
   // ---------- learning ----------
   // 只带已确认的来源：CEO 交代，以及经过批准且内容哈希匹配的复盘经验。
+  // 管家记录（V1.5 管家写记忆）不是 CEO 的确认，也不进这里（规格 §2.3 的既有收录范围不变）。
   const promptMemories = withMemoryApproval(
     store,
     selectMemoryForPrompt(store.listProjectMemory(projectId))
   )
   const approvedMemories = promptMemories
-    .filter((entry) => entry.source === 'ceo' || entry.approvedRetro)
+    .filter((entry) => entry.source === 'ceo' || (entry.source === 'retro' && entry.approvedRetro))
     .map((entry): ManagementMemorySummary => ({
       id: entry.id,
       kind: entry.source === 'ceo' ? 'ceo_instruction' : 'approved_retro',
-      source: entry.source,
+      source: entry.source === 'ceo' ? 'ceo' : 'retro',
       content: entry.content,
       createdAt: entry.createdAt,
       sourceRetrospectiveId: entry.sourceRetrospectiveId,

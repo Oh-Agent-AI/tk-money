@@ -145,7 +145,9 @@ describe('E2 默认值', () => {
       autoTeamMemberLifecycle: false,
       autoConfirmPlan: false,
       autoReassignTasks: false,
-      autoCancelTasks: false
+      autoCancelTasks: false,
+      // 管家写记忆（V1.5）也在最小权限基底里：形状随宿主读出形状变化（memory-write 规格 §2.1）
+      autoWriteMemory: false
     })
   })
 })

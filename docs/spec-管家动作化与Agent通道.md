@@ -447,6 +447,8 @@ ZodError 不再折叠成一句「不符合约定格式」。文案说出第一�
 - 命令行入口。
 - 终端里的 Agent 启动器。
 - 给管家写记忆的工具。Bot spec §7 不变，`propose_memory` 到第二批再评估。
+
+  > 注（2026-12-25）：用户决定放开「管家写记忆」——`propose_memory` 在开关 `autoWriteMemory`（默认开启）开启时直接写入项目记忆（来源 manager、留审计；管家只能新增，不能改删已有条目），不再只评估。以《TK_MONEY_V1.5_MANAGER_MEMORY_WRITE_SPEC_V0.1.md》为准。
 - 让管家直接执行发布、花钱、改目标。
 - 在同一条会话里切换 Agent。
 - 用一句话回答卡片（Bot spec §6.2 第 1 波不做的事）。动作模式让它变得可行，本稿不做。

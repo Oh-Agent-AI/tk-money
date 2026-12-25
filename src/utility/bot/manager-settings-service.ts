@@ -43,7 +43,8 @@ export const managerSettingsPolicyPatchSchema = z
     autoTeamMemberLifecycle: booleanPatch,
     autoConfirmPlan: booleanPatch,
     autoReassignTasks: booleanPatch,
-    autoCancelTasks: booleanPatch
+    autoCancelTasks: booleanPatch,
+    autoWriteMemory: booleanPatch
   })
   .strict()
 

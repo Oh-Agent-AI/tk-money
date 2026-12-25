@@ -45,7 +45,8 @@ export function defaultManagerPolicy(): ManagerPolicy {
     autoTeamMemberLifecycle: true,
     autoConfirmPlan: true,
     autoReassignTasks: true,
-    autoCancelTasks: true
+    autoCancelTasks: true,
+    autoWriteMemory: true
   }
 }
 
@@ -65,7 +66,8 @@ function minimalPermissionSettings(): ManagerSettings {
       autoTeamMemberLifecycle: false,
       autoConfirmPlan: false,
       autoReassignTasks: false,
-      autoCancelTasks: false
+      autoCancelTasks: false,
+      autoWriteMemory: false
     },
     revision: 0,
     updatedAt: ''
@@ -132,7 +134,10 @@ function parseSettings(raw: unknown): ManagerSettings {
         policyRaw.autoReassignTasks === undefined ? true : asBoolean(policyRaw.autoReassignTasks),
       // 任务级取消（V1.5 运行控制）：同理，旧记录缺这个键读作默认开启
       autoCancelTasks:
-        policyRaw.autoCancelTasks === undefined ? true : asBoolean(policyRaw.autoCancelTasks)
+        policyRaw.autoCancelTasks === undefined ? true : asBoolean(policyRaw.autoCancelTasks),
+      // 管家写记忆（V1.5）：同理，旧记录缺这个键读作默认开启
+      autoWriteMemory:
+        policyRaw.autoWriteMemory === undefined ? true : asBoolean(policyRaw.autoWriteMemory)
     }
   }
 }
@@ -185,7 +190,8 @@ export function updateManagerSettings(
       autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true,
       autoConfirmPlan: mergedPolicy.autoConfirmPlan === true,
       autoReassignTasks: mergedPolicy.autoReassignTasks === true,
-      autoCancelTasks: mergedPolicy.autoCancelTasks === true
+      autoCancelTasks: mergedPolicy.autoCancelTasks === true,
+      autoWriteMemory: mergedPolicy.autoWriteMemory === true
     }
   }
 

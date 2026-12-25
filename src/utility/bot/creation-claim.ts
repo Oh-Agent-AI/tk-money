@@ -13,6 +13,10 @@
  * V1.5 计划自动确认 §2.6 在同一位置补了「计划类宣称」的核对：本回合有 propose_plan
  * 回执且没有生效（autoConfirmed）的计划确认时，回复里出现「计划已确认 / 已开始执行 /
  * 已创建任务 / 已派发」就追加计划版核对说明并记审计；两条说明同时出现时成员的在前。
+ *
+ * V1.5 管家写记忆 §2.5 再补「记忆类宣称」的核对：本回合没有写入成功或已有相同内容的
+ * memory_write 回执时，回复里出现「已记住 / 记下了 / 已写入记忆」就追加记忆版核对说明并记
+ * 审计；几条说明同时出现时顺序是成员、计划、记忆。
  */
 import type { ManagerActionReceipt } from '../../shared/manager-contracts'
 import type { AdeStore } from '../db/store'
@@ -248,6 +252,67 @@ export function recordMemberClaimUnbackedAudit(
       hasDeactivateReceipt: receipts.some(
         (receipt) => receiptLifecycleKind(receipt, actionKinds) === 'team_member_deactivate'
       )
+    }
+  })
+}
+
+// ==================== 记忆类宣称的宿主核对（V1.5 管家写记忆 §2.5） ====================
+
+/** 逐字固定的核对说明（管家写记忆规格 §2.5 原文）：命中且无回执支撑时，空一行追加在管家回复之后 */
+export const MEMORY_CLAIM_HOST_NOTE =
+  '【宿主核对】本回合没有写入项目记忆；上文如出现"已记住 / 记下了 / 已写入记忆"的说法，以本条为准。要让管家记住，可以在项目设置 → Manager 里开启「允许管家直接写入项目记忆」，或自己说"记住：…"。'
+
+/** 记忆已写入的关键词；与核对说明里的说法保持同口径，宁可少量误报不可漏报 */
+const MEMORY_CLAIM_PHRASES = ['已记住', '记下了', '已写入记忆', '已写入项目记忆'] as const
+
+/** 检测文本里是否有「已记住 / 记下了 / 已写入记忆」类宣称（关键词级） */
+export function detectMemoryClaim(text: string): boolean {
+  return MEMORY_CLAIM_PHRASES.some((phrase) => text.includes(phrase))
+}
+
+/**
+ * 记忆写入的回执支撑：本回合存在 applied 且 data.kind === 'memory_write' 的 propose_memory
+ * 回执。写入成功（written: true）与已有相同内容（written: false）都算支撑；开关关闭时的回执
+ * 不带 data，不算支撑；被拒（超长）的回执状态不是 applied，也不算支撑。
+ */
+export function memoryWriteBacking(receipts: readonly ManagerActionReceipt[]): boolean {
+  return receipts.some((receipt) => {
+    if (receipt.status !== 'applied') return false
+    const data = receipt.data
+    if (typeof data !== 'object' || data === null) return false
+    if ((data as { kind?: unknown }).kind !== 'memory_write') return false
+    const written = (data as { written?: unknown }).written
+    return written === true || written === false
+  })
+}
+
+/**
+ * 记忆宣称无回执支撑时的审计（与成员宣称、计划宣称的核对同一位置、同一机制）。
+ * 动作 id 按本回合的记忆类回执回查（data.kind 或按动作 id 回查动作种类），turnId 来自本回合。
+ */
+export function recordMemoryClaimUnbackedAudit(
+  store: AdeStore,
+  projectId: string,
+  receipts: readonly ManagerActionReceipt[],
+  actionKinds?: ReadonlyMap<string, string>,
+  turnId?: string | null
+): void {
+  const memoryReceipts = receipts.filter(
+    (receipt) =>
+      (typeof receipt.data === 'object' && receipt.data !== null
+        ? (receipt.data as { kind?: unknown }).kind === 'memory_write'
+        : false) || actionKinds?.get(receipt.actionId) === 'propose_memory'
+  )
+  store.recordActivity({
+    projectId,
+    actor: 'host',
+    action: 'manager.memory_claim_unbacked',
+    eventType: 'manager_memory_claim_unbacked',
+    decision: 'blocked',
+    reason: '回复出现已记住 / 记下了 / 已写入记忆的宣称，但本回合没有写入成功或已有相同内容的记忆回执',
+    metadata: {
+      actionIds: memoryReceipts.map((receipt) => receipt.actionId),
+      ...(turnId ? { turnId } : {})
     }
   })
 }

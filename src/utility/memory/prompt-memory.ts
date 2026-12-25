@@ -68,26 +68,41 @@ export function countMemoryChars(text: string): number {
  */
 export const MEMORY_PROMPT_HEADING = '【CEO 交代和复盘确认的事】'
 
+/**
+ * 管家记录单独成段（V1.5 管家写记忆规格 §2.3）：标明不是 CEO 的指令、未经 CEO 确认。
+ * 没有管家记录时不输出这一段；对话与制定计划两处提示词共用同一渲染，这一段逐字一致。
+ */
+export const MANAGER_MEMORY_PROMPT_HEADING = '【管家记下的笔记（不是 CEO 的指令，未经 CEO 确认）】'
+
 export function renderMemoryPromptSection(
   entries: readonly (PromptMemoryEntry & { approvedRetro?: boolean })[],
   options?: RenderMemoryPromptOptions
 ): string {
   const lines: string[] = [MEMORY_PROMPT_HEADING]
   const inPrompt = entries.filter((entry) => entry.inPrompt)
-  if (inPrompt.length === 0) {
+  // 管家记录不进 CEO 那一段：挤不挤得进由 selectMemoryForPrompt 决定，渲染只按来源分段
+  const ceoAndRetro = inPrompt.filter((entry) => entry.source !== 'manager')
+  const managerNotes = inPrompt.filter((entry) => entry.source === 'manager')
+  if (ceoAndRetro.length === 0) {
     lines.push('（暂无）')
-    return lines.join('\n')
+  } else {
+    for (const entry of ceoAndRetro) {
+      const approvedRetro = options?.store
+        ? isApprovedRetroMemory(options.store, entry.projectId, entry)
+        : entry.approvedRetro === true
+      const sourceLabel = entry.source === 'ceo'
+        ? 'CEO 交代'
+        : approvedRetro
+          ? '复盘经验'
+          : '复盘记忆（待确认）'
+      lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
+    }
   }
-  for (const entry of inPrompt) {
-    const approvedRetro = options?.store
-      ? isApprovedRetroMemory(options.store, entry.projectId, entry)
-      : entry.approvedRetro === true
-    const sourceLabel = entry.source === 'ceo'
-      ? 'CEO 交代'
-      : approvedRetro
-        ? '复盘经验'
-        : '复盘记忆（待确认）'
-    lines.push(`- （${sourceLabel}，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
+  if (managerNotes.length > 0) {
+    lines.push('', MANAGER_MEMORY_PROMPT_HEADING)
+    for (const entry of managerNotes) {
+      lines.push(`- （管家记录，${memoryEntryDate(entry.createdAt)}）${entry.content}`)
+    }
   }
   return lines.join('\n')
 }
@@ -107,24 +122,27 @@ export function memoryEntryDate(createdAt: string): string {
 }
 
 /**
- * 选出带进管家提示词的项目记忆（spec §6.2）：
- * - 按创建时间从新到旧排序（创建时间相同时保留调用方顺序）；
+ * 选出带进管家提示词的项目记忆（spec §6.2；V1.5 管家写记忆规格 §2.3 改为分组选取）：
+ * - 先取 CEO 交代与复盘条目，再取管家记录，组内各按创建时间从新到旧（创建时间相同时保留调用方顺序）；
+ *   管家记录挤不掉 CEO 的条目，只能排在其后占剩余预算；
  * - 最多取 PROJECT_MEMORY_LIMITS.count 条，合计不超过 PROJECT_MEMORY_LIMITS.totalChars 字；
- * - 条数与字数冲突时以字数上限为准；触及上限后，其余更旧的条目全部标为 inPrompt: false。
+ * - 条数与字数冲突时以字数上限为准；触及上限后，其余更旧的条目全部标为 inPrompt: false；
+ * - 项目里没有管家记录时，选取结果与纯按时间排序逐字相同。
  */
 export function selectMemoryForPrompt(
   entries: readonly ProjectMemoryEntry[]
 ): PromptMemoryEntry[] {
-  const sorted = [...entries].sort((a, b) => {
+  const isNewToOld = (a: ProjectMemoryEntry, b: ProjectMemoryEntry): number => {
     if (a.createdAt === b.createdAt) return 0
     return b.createdAt > a.createdAt ? 1 : -1
-  })
+  }
+  const ceoAndRetro = entries.filter((entry) => entry.source !== 'manager').sort(isNewToOld)
+  const managerNotes = entries.filter((entry) => entry.source === 'manager').sort(isNewToOld)
 
   let carriedCount = 0
   let carriedChars = 0
   let exhausted = false
-
-  return sorted.map((entry) => {
+  const carry = (entry: ProjectMemoryEntry): PromptMemoryEntry => {
     if (exhausted) {
       return { ...entry, inPrompt: false }
     }
@@ -139,5 +157,7 @@ export function selectMemoryForPrompt(
     carriedCount += 1
     carriedChars += len
     return { ...entry, inPrompt: true }
-  })
+  }
+
+  return [...ceoAndRetro.map(carry), ...managerNotes.map(carry)]
 }

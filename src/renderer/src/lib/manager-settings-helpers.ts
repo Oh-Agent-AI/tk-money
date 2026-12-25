@@ -30,7 +30,8 @@ export const AUTO_POLICY_KEYS = [
   'autoTeamMemberLifecycle',
   'autoConfirmPlan',
   'autoReassignTasks',
-  'autoCancelTasks'
+  'autoCancelTasks',
+  'autoWriteMemory'
 ] as const
 export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 
@@ -78,6 +79,11 @@ export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact:
     label: '允许 Manager 取消任务',
     impact:
       '默认开启。Manager 可以取消任务：进行中的任务先停止原执行，停止确认后才取消。取消必需质检或发布类任务时会在回复里标出。关闭时由你手动取消。'
+  },
+  autoWriteMemory: {
+    label: '允许管家直接写入项目记忆',
+    impact:
+      '默认开启。管家提交的记忆立即写入项目记忆并进入之后的对话，来源标为管家记录，你可以修改或删除。关闭后退回为只发一条待办消息。'
   }
 }
 
@@ -113,7 +119,9 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoConfirmPlan: settings.policy.autoConfirmPlan === true,
       // 任务级改派/取消（V1.5 运行控制）同理：旧快照缺键按最严格取值兜底
       autoReassignTasks: settings.policy.autoReassignTasks === true,
-      autoCancelTasks: settings.policy.autoCancelTasks === true
+      autoCancelTasks: settings.policy.autoCancelTasks === true,
+      // 管家写记忆（V1.5）同理：旧快照缺键按最严格取值兜底
+      autoWriteMemory: settings.policy.autoWriteMemory === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
     maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)

@@ -295,7 +295,8 @@ describe('useManagerSettingsStore：Manager 设置保存与冲突', () => {
           autoTeamMemberLifecycle: false,
           autoConfirmPlan: false,
           autoReassignTasks: false,
-          autoCancelTasks: false
+          autoCancelTasks: false,
+          autoWriteMemory: false
         }
       }
     })

@@ -1892,8 +1892,8 @@ export interface Retrospective {
   reviewNote: string | null
 }
 
-/** 项目记忆来源：ceo = CEO 交代，retro = 复盘确认写入 */
-export type ProjectMemorySource = 'ceo' | 'retro'
+/** 项目记忆来源：ceo = CEO 交代，retro = 复盘确认写入，manager = 管家自动写入（V1.5 管家写记忆） */
+export type ProjectMemorySource = 'ceo' | 'retro' | 'manager'
 
 /** 项目记忆的条数与字数上限（spec §6.1 / §6.2） */
 export const PROJECT_MEMORY_LIMITS = {

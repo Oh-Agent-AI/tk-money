@@ -424,6 +424,13 @@ export interface ManagerPolicy {
    * 记录损坏按最小权限回落（false）。必需质检与发布类任务也可取消，回执会标出移除的门禁。
    */
   autoCancelTasks?: boolean
+  /**
+   * V1.5 管家写记忆：是否允许 Manager 把 propose_memory 直接写入项目记忆（来源 manager）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。关闭时退回只发一条待办消息，与改动前逐字一致；
+   * 管家仍然没有修改或删除记忆的动作。
+   */
+  autoWriteMemory?: boolean
 }
 
 /**

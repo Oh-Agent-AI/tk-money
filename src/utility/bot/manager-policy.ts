@@ -88,7 +88,11 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
     autoCancelTasks:
       override?.autoCancelTasks === undefined
         ? defaults.autoCancelTasks
-        : override.autoCancelTasks === true
+        : override.autoCancelTasks === true,
+    autoWriteMemory:
+      override?.autoWriteMemory === undefined
+        ? defaults.autoWriteMemory
+        : override.autoWriteMemory === true
   }
 }
 

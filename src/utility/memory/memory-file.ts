@@ -65,7 +65,10 @@ export function renderMemoryMarkdown(
   entries: readonly ProjectMemoryEntry[]
 ): string {
   const ceoEntries = entries.filter((entry) => entry.source === 'ceo')
-  const retroEntries = entries.filter((entry) => entry.source !== 'ceo')
+  const retroEntries = entries.filter((entry) => entry.source === 'retro')
+  // 管家记录（V1.5 管家写记忆）单独成节，不混进复盘经验；没有管家记录时不输出这一节，
+  // 既有项目的导出内容逐字节不变（规格只要求重新导出，本节是「来源分得清」的延伸）。
+  const managerEntries = entries.filter((entry) => entry.source === 'manager')
 
   const lines: string[] = [
     MEMORY_FILE_HEADER_COMMENT,
@@ -78,10 +81,12 @@ export function renderMemoryMarkdown(
     ...ceoEntries.map(formatMemoryLine),
     '',
     '## 复盘经验',
-    ...retroEntries.map(formatMemoryLine),
-    ''
+    ...retroEntries.map(formatMemoryLine)
   ]
-
+  if (managerEntries.length > 0) {
+    lines.push('', '## 管家记录', ...managerEntries.map(formatMemoryLine))
+  }
+  lines.push('')
   return lines.join('\n')
 }
 

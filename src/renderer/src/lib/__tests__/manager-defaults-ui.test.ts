@@ -40,7 +40,8 @@ function defaultSnapshot(overrides: Partial<ManagerSettingsState> = {}): Manager
       autoTeamMemberLifecycle: true,
       autoConfirmPlan: true,
       autoReassignTasks: true,
-      autoCancelTasks: true
+      autoCancelTasks: true,
+      autoWriteMemory: true
     },
     revision: 0,
     updatedAt: '',
@@ -61,7 +62,8 @@ function explicitOffSnapshot(): ManagerSettingsState {
       autoTeamMemberLifecycle: false,
       autoConfirmPlan: false,
       autoReassignTasks: false,
-      autoCancelTasks: false
+      autoCancelTasks: false,
+      autoWriteMemory: false
     },
     revision: 2,
     updatedAt: '2026-12-25T00:00:00.000Z'

@@ -8,6 +8,7 @@
  * - 发布/扣费/预算/目标变更等受保护操作由 buildManagerAuthorizationContext 标注，
  *   即使策略开关全开也会被 authorizeManagerAction 拒绝。
  */
+import { createHash } from 'node:crypto'
 import type { SkillMeta, Task, TaskStatus } from '../../shared/contracts'
 import {
   MANAGER_ACTION_TIER,
@@ -74,7 +75,9 @@ import { BROWSER_TOOL_NAMES } from '../../shared/browser-harness'
 import { isUsableAgentRuntime, workspaceRuntimeCapability } from '../../shared/execution'
 import { COST_RUNTIME_WILDCARD, isRuntimeAllowedByList } from '../../shared/cost-authorization'
 import { getCostAuthorization } from '../db/cost-authorization'
+import { createProjectMemory } from '../db/okr'
 import { getManagerSettings } from '../db/manager-policy'
+import { writeMemoryFile } from '../memory/memory-file'
 import {
   createMemberWorkTurn,
   finishMemberWorkTurn,
@@ -1513,10 +1516,61 @@ function performManagerAction(
     }
 
     case 'propose_memory': {
-      appendNeedsYou(store, projectId, {
-        text: `Manager 建议写入项目记忆：${action.payload.content}\n理由：${action.payload.rationale}`
+      // 开关在执行事务内重新读取（与 propose_plan 分支读 autoConfirmPlan 同一写法）。
+      // 关闭时待办消息与回执与改动前逐字一致，不写入（V1.5 管家写记忆规格 §2.2 / §2.6 第 4 条）。
+      if (getManagerSettings(store, projectId).policy.autoWriteMemory !== true) {
+        appendNeedsYou(store, projectId, {
+          text: `Manager 建议写入项目记忆：${action.payload.content}\n理由：${action.payload.rationale}`
+        })
+        return applied('已登记记忆提案，等待 CEO 确认')
+      }
+      // 与项目里已有条目（任何来源）去首尾空白后逐字相同：不重复写入，也不算失败（规格 §2.2 第 3 条）
+      const trimmed = action.payload.content.trim()
+      const duplicate = store
+        .listProjectMemory(projectId)
+        .find((entry) => entry.content.trim() === trimmed)
+      if (duplicate) {
+        return {
+          receipt: {
+            actionId: envelope.actionId,
+            status: 'applied',
+            reason: `这条记忆已在项目记忆中（${duplicate.id}），未重复写入`,
+            data: { kind: 'memory_write', written: false, duplicateOf: duplicate.id }
+          },
+          wakeWorkflow: false
+        }
+      }
+      // 写入前校验（去空白后为空、200 字上限）由 createProjectMemory 对管家与 CEO 来源按同一条口径强制：
+      // 抛错即整单被拒、事务回滚、不写审计（规格 §2.2 第 1 / 2 条）。
+      const created = createProjectMemory(store, {
+        projectId,
+        content: action.payload.content,
+        source: 'manager'
       })
-      return applied('已登记记忆提案，等待 CEO 确认')
+      // 审计写在本分支（createProjectMemory 本身不写审计）：带记忆 id、内容哈希、动作 id 与管家给的理由（规格 §2.2）
+      store.recordAudit({
+        projectId,
+        actor: 'manager',
+        action: 'memory.create',
+        eventType: 'project_memory_created',
+        decision: 'allowed',
+        reason: action.payload.rationale,
+        metadataJson: JSON.stringify({
+          actionId: envelope.actionId,
+          memoryId: created.id,
+          contentHash: createHash('sha256').update(created.content).digest('hex'),
+          source: 'manager'
+        })
+      })
+      return {
+        receipt: {
+          actionId: envelope.actionId,
+          status: 'applied',
+          reason: `已写入项目记忆（${created.id}）；CEO 可在设置的记忆面板查看或删除`,
+          data: { kind: 'memory_write', written: true, memoryId: created.id }
+        },
+        wakeWorkflow: false
+      }
     }
 
     case 'propose_work_order': {
@@ -1962,6 +2016,15 @@ export function createManagerActionTool(options: ManagerActionToolOptions): {
         }
         if (receipt.status === 'applied' && safeEnvelope.action.kind === 'assign_member_work' && safeEnvelope.action.payload.kind === 'inquiry') {
           await pumpMemberWorkInquiries(store, projectId)
+        }
+        // 管家写入成功后重新导出记忆文件，与 CEO 手动添加走同一条路径（规格 §2.2）；
+        // 事务已提交，导出在事务外执行；writeMemoryFile 写失败不抛错、不挡保存。
+        if (
+          receipt.status === 'applied' &&
+          safeEnvelope.action.kind === 'propose_memory' &&
+          (receipt.data as { written?: unknown } | undefined)?.written === true
+        ) {
+          await writeMemoryFile(store, projectId)
         }
         return receipt
       } catch (err) {
