@@ -320,7 +320,7 @@ export const useManagerSettingsStore = create<ManagerSettingsStore>((set, get) =
       if (!state.view || state.managerSaving) return false
       const policy: Partial<ManagerPolicy> = {}
       for (const key of AUTO_POLICY_KEYS) policy[key] = false
-      return saveManagerPatch({ policy }, '已撤销自动管理权限（四个自动动作全部关闭）')
+      return saveManagerPatch({ policy }, '已撤销自动管理权限（全部自动动作开关已关闭）')
     },
 
     saveDraftsForSwitch: async () => {

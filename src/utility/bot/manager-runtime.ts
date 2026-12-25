@@ -43,6 +43,13 @@ import {
   type ManagementToolReceipt
 } from './management-tools'
 import { ManagerTurnWireSchema } from './manager-actions'
+import {
+  detectMemberLifecycleClaim,
+  memberClaimUnbacked,
+  memberLifecycleBacking,
+  MEMBER_CLAIM_HOST_NOTE,
+  recordMemberClaimUnbackedAudit
+} from './creation-claim'
 import { executeManagerReadCall } from './manager-read-tools'
 import {
   appendStructuredTurnLogLine,
@@ -174,7 +181,7 @@ const OUTPUT_CONTRACT = [
   '- reply 只写给用户看的短结论。不要写入 actionId、任务 id、成员 id、动作 JSON 或【管理动作回执】；这些由宿主另行记账',
   '- actions 每项：{ actionId, targetRef, expectedVersion, reason, dependencies?, action: { kind, payload } }',
   '- reads 每项：{ callId, tool, input }；tool 只能是 get_project_state | query_metrics | search_resources | read_artifact。只读查询由宿主执行并把结果回喂下一次模型调用；需要数据时先只发 reads，拿到结果后再决定 actions',
-  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work',
+  '- kind 只能是：propose_plan | propose_plan_patch | dispatch_task | review_delivery | resolve_blocker | request_approval | propose_memory | team_member_invite | team_member_deactivate | propose_work_order | record_metrics | assign_member_work | pause_member_work | start_member_work | continue_member_work',
   '- expectedVersion 必须原样使用上下文中的 stateVersion（任务）或 version（计划）；propose_plan / propose_work_order / record_metrics 用 0，targetRef 用项目 id；request_approval / propose_memory 的 targetRef 用项目 id 或任务 id',
   '- propose_plan_patch 的 targetRef 用 planId、expectedVersion 用该计划 version；taskKey 使用上下文里的任务 id 或计划内原 key',
   '- 同一个 actionId 只提交一次；动作回执会说明 applied / rejected / conflict / approval_required，必须据此决定下一步',
@@ -206,6 +213,9 @@ const ACTION_PAYLOAD_GUIDE = [
   '- pause_member_work: { memberId, taskId?, turnId? } 暂停指定成员当前正在运行的任务、问询或会话。宿主会走既有停止路径，并在停止确认后才算暂停。不能暂停整个项目。targetRef 用 memberId，expectedVersion 用该成员 version。',
   '- start_member_work: { memberId, taskId?, turnId? } 启动该成员已安排、且现有调度门禁已经允许的待办工作。任务启动仍受 autoDispatchApprovedTasks 和确认计划/依赖约束。不要用它发布或花费。targetRef 用 memberId。',
   '- continue_member_work: { memberId, taskId?, turnId? } 仅在 Manager 暂停且停止已确认后，继续该成员被暂停的工作。项目级暂停只能由 CEO 恢复。targetRef 用 memberId。',
+  '- team_member_invite: { displayName, role?, responsibility?, runtimeId?, mode?: "discuss"|"work", reason?, tools?, estimatedCostUsd?, reuseExisting?, separateIdentity?, parallelReason? }。targetRef 用项目 id，expectedVersion 用 0。宿主会核对项目设置里的「允许 Manager 自动组队」、Manager 是否启用、Runtime 是否可用、预算是否够；回执是 rejected 或 approval_required 时，把回执里的原因与手工路线原样告诉 CEO，不要换说法、不要替 CEO 找绕路。',
+  '- team_member_deactivate: { memberId, strategy: "wait"|"handoff"|"cancel", handoffToMemberId?, reason? }。targetRef 用 memberId，expectedVersion 用该成员 version。outcome 是 waiting 时成员仍处于启用，不能说成已停用。',
+  '- 硬规则：创建与停用执行成员只有这两个动作。宿主回执为 applied 之前，不得以任何措辞宣称成员已创建、已加入、已运行或已停用；你在本回合里自己做的分析不是成员，也不能说成新建了一个 Agent。CEO 要新成员而条件不满足时，如实说明缺什么，并引导到「群与成员」面板手动创建。',
   '- review_delivery: { taskId, decision: "accept"|"rework", feedback }',
   '- resolve_blocker: { taskId, strategy: "retry"|"escalate" }；需要重规划时用 propose_plan 提交替代任务和新执行契约。',
   '- request_approval: { subject, detail }',
@@ -432,6 +442,29 @@ function renderTurnMessage(result: ManagerTurnResult): string {
 function managerRuntimeNowIso(now: ManagerRuntimeOptions['now']): string {
   const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now()
   return new Date(ms).toISOString()
+}
+
+/**
+ * 防欺骗核对（V1.5 管家组队可见化 §2.4）：核对最终落库的回复文本（剥掉回执段之后的那部分），
+ * 出现创建/停用成员的宣称而本回合没有对应生效回执时，在消息末尾空一行追加宿主核对说明并记审计。
+ * 只检测、只追加；不改写管家原文。审计写失败不挡消息。
+ */
+function guardMemberClaimReply(
+  store: AdeStore,
+  projectId: string,
+  result: ManagerTurnResult,
+  renderedText: string
+): string {
+  const visibleReply = stripMachineReceiptText(result.reply?.trim() || '')
+  const claim = detectMemberLifecycleClaim(visibleReply)
+  const backing = memberLifecycleBacking(result.receipts)
+  if (!memberClaimUnbacked(claim, backing)) return renderedText
+  try {
+    recordMemberClaimUnbackedAudit(store, projectId, claim, result.receipts)
+  } catch {
+    // 审计失败不影响消息落库：核对说明照常追加
+  }
+  return `${renderedText}\n\n${MEMBER_CLAIM_HOST_NOTE}`
 }
 
 export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
@@ -716,7 +749,7 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
       const message = appendBotMessage(options.store, {
         projectId: input.projectId,
         kind: 'text',
-        text: renderTurnMessage(result),
+        text: guardMemberClaimReply(options.store, input.projectId, result, renderTurnMessage(result)),
         generatedBy: runtimeDisplayName(input.binding.runtimeId, input.binding.modelOverride)
       })
 

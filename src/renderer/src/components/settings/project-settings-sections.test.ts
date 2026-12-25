@@ -81,7 +81,7 @@ function seedStore(overrides: Partial<ManagerSettingsView> = {}): ManagerSetting
 }
 
 describe('Manager 设置区渲染（SSR）', () => {
-  it('展示启用开关、四个自动动作、两个上限；0 显示为不可自动增加与授权摘要', () => {
+  it('展示启用开关、全部自动动作（含自动组队）、两个上限；0 显示为不可自动增加与授权摘要', () => {
     seedStore()
     const html = renderToStaticMarkup(createElement(ManagerSettingsSection, { paused: false }))
     expect(html).toContain('data-testid="manager-settings-section"')
@@ -90,7 +90,8 @@ describe('Manager 设置区渲染（SSR）', () => {
       'autoDispatchApprovedTasks',
       'autoReprioritizePendingTasks',
       'autoReviewInternalDeliveries',
-      'autoRecoverFailedTasks'
+      'autoRecoverFailedTasks',
+      'autoTeamMemberLifecycle'
     ]) {
       expect(html).toContain(`data-testid="manager-policy-${key}"`)
     }
