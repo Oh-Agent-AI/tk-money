@@ -194,6 +194,7 @@ export function AgentSwitcher({ placement = 'bar' }: { placement?: 'bar' | 'comp
     >
       <button
         type="button"
+        data-testid="team-manager-engine-switcher"
         aria-haspopup="listbox"
         aria-expanded={open}
         title="驱动本项目 Bot 的 Agent 和模型，只对本项目生效，切换对下一条消息生效"

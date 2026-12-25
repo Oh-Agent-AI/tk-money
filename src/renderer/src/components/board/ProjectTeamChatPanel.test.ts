@@ -341,6 +341,12 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).not.toContain('data-testid="team-audience-label"')
     expect(html).not.toContain('data-testid="team-audience-control"')
     expect(html).not.toContain('团队可见')
+    // 审查修正：项目聊天恢复管家引擎切换（此前被 agentSwitcher:null 压掉）
+    expect(html).toContain('data-testid="team-manager-engine-switcher"')
+    expect(html).toContain('管家引擎')
+    // 审查修正：关联任务统一经 @ 选择器，独立「+ 关联任务」入口移除
+    expect(html).not.toContain('+ 关联任务')
+    expect(html).not.toContain('team-task-picker-open')
     expect(html).toContain('发给项目管家…')
     expect(html).toContain('项目管家')
     expect(html).not.toContain('data-testid="team-manager-config"')
@@ -439,7 +445,7 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     expect(html).not.toContain('已排队等待宿主处理')
   })
 
-  it('切到仅 Manager 可见时展示私密说明，且 @ 候选含管家与成员、不含用户', () => {
+  it('受众为私密（宿主/楼层设定）时展示私密说明，且 @ 候选含管家与成员、不含用户', () => {
     const manager = member({ id: 'm-mgr', kind: 'manager', displayName: '项目管家' })
     const agent = member({ id: 'm-agent-1', kind: 'agent', displayName: '研究员小李', role: '调研' })
     const user = member()
@@ -455,9 +461,13 @@ describe('ProjectTeamChatPanel 统一聊天骨架与共享组件', () => {
     Object.assign(useTeamStore.getInitialState(), teamSeed)
     useTeamStore.setState(teamSeed)
     const html = renderToStaticMarkup(createElement(ProjectTeamChatPanel, { projectId: 'p1' }))
-    expect(html).toContain('私密 · 仅你与管家可见')
     expect(html).toContain(PRIVATE_COMPOSER_HINT)
     expect(html).toContain('data-testid="team-private-hint"')
+    // 审查修正：受众手动切换已移除（主Agent+subAgent 下成员不读聊天），提示仍随私密状态出现；
+    // 管家引擎切换在输入舱常驻
+    expect(html).not.toContain('data-testid="team-audience-control"')
+    expect(html).not.toContain('team-audience-team')
+    expect(html).toContain('data-testid="team-manager-engine-switcher"')
     expect(html).not.toContain('data-testid="quote-target-m-mgr"')
   })
 
