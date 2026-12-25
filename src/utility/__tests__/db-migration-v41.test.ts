@@ -121,7 +121,7 @@ function makeCurrentDatabase(): string {
 
 describe('数据库迁移 v41：工作流任务的启动记录表', () => {
   it('v40 升级到 v41：备份、表的列与索引齐全、旧数据保留、幂等、约束生效', () => {
-    expect(SCHEMA_VERSION).toBe(58)
+    expect(SCHEMA_VERSION).toBe(59)
     const dbPath = makeCurrentDatabase()
 
     // 降回 v40：删掉 v41 的表与迁移记录，既有业务数据（含 v40 的运行记录）保留
@@ -145,7 +145,7 @@ describe('数据库迁移 v41：工作流任务的启动记录表', () => {
     try {
       const rows = migrationRows(upgraded)
       expect(rows).toHaveLength(SCHEMA_VERSION)
-      expect(rows.at(-1)).toEqual({ version: 58, name: 'member_execution_pause_action_v58' })
+      expect(rows.at(-1)).toEqual({ version: 59, name: 'member_work_brief_v59' })
 
       // 列：启动请求号、任务关联、内容摘要与次数、Kit 与确认快照、状态、运行关联、回写键、时间戳齐全
       expect(tableColumns(upgraded, 'workflow_task_starts')).toEqual([

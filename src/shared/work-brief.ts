@@ -1,0 +1,119 @@
+/**
+ * 成员工作简报（V1.5 第一包：采集、落库、任务卡、交接）。
+ *
+ * 一条简报挂在一条成员工作回合上，一轮一条，分两段：
+ * - 事实段（WorkBriefFacts）只由宿主从库里的运行、任务、产物记录生成，模型改不了；不知道的保持 null，不记成 0。
+ * - 自述段（WorkBriefSelfReport）由成员在输出里顺带填，经宿主清洗（sanitizeWorkBriefSelfReport），明确标注是成员的说法。
+ *
+ * 铁律：简报永远不能让交付失败——成员没填、填错、填了无效内容，交付照常。
+ * 类型放 shared 是因为任务卡与看板的渲染层要读；简报没有修改或删除的入口，是事实记录。
+ */
+
+export type WorkBriefOutcome = 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
+
+export type WorkBriefIssueType =
+  | 'blocked'
+  | 'missing_input'
+  | 'tool_failure'
+  | 'quality'
+  | 'scope_change'
+  | 'other'
+
+export interface WorkBrief {
+  schemaVersion: 1
+  turnId: string
+  taskId: string
+  projectId: string
+  memberId: string
+  outcome: WorkBriefOutcome
+  facts: WorkBriefFacts
+  selfReport: WorkBriefSelfReport | null
+  selfReportStatus: 'provided' | 'missing' | 'invalid' | 'not_applicable'
+  /** 改派时管家写的附言；其它情况为 null */
+  managerNote: string | null
+  createdAt: string
+}
+
+/** 事实段：只由宿主生成 */
+export interface WorkBriefFacts {
+  startedAt: string | null
+  finishedAt: string | null
+  durationMs: number | null
+  runIds: string[]
+  stopReason: string | null
+  artifacts: Array<{ artifactId: string; versionNo: number; sha256: string | null }>
+  outputSummary: string | null
+  costUsd: number | null
+  modelCalls: number | null
+  toolActions: number | null
+  /** 宿主对这一轮的说明，例如「成员被停用，未收尾」 */
+  hostNote: string | null
+}
+
+/** 自述段：成员填，宿主清洗 */
+export interface WorkBriefSelfReport {
+  done: string
+  remaining: string | null
+  issues: Array<{ type: WorkBriefIssueType; text: string }>
+  needsDecision: string | null
+  nextStep: string | null
+  outputs: Array<{ artifactId: string; versionNo: number }>
+  truncated: boolean
+  outputsDropped: number
+}
+
+/**
+ * 成员输出里的自述上限（规格 §2.2 的字段表）。清洗与 JSON Schema 两份契约共用同一组上限，
+ * 改动时两处一起改。文本上限按 JS 字符串长度（UTF-16 码元）计，与既有 truncateText 一致。
+ */
+export const WORK_BRIEF_SELF_REPORT_LIMITS = {
+  /** 做成了什么 */
+  done: 300,
+  /** 还剩什么 */
+  remaining: 300,
+  /** 单条问题说明 */
+  issueText: 200,
+  /** 问题最多条数，超出只留前 5 条 */
+  issues: 5,
+  /** 需要谁决定 */
+  needsDecision: 300,
+  /** 建议下一步 */
+  nextStep: 300,
+  /** 引用产物最多个数，超出剔除并计入 outputsDropped */
+  outputs: 10
+} as const
+
+export const WORK_BRIEF_ISSUE_TYPES: readonly WorkBriefIssueType[] = [
+  'blocked',
+  'missing_input',
+  'tool_failure',
+  'quality',
+  'scope_change',
+  'other'
+]
+
+/**
+ * 经宿主清洗后的自述（清洗纯函数的返回、执行器经 transitionTask 的 memberBrief 带给回合收口的形状）。
+ * selfReport 为 null 时 status 说明原因：missing=成员没填或全是空白，invalid=成员填了但形状不对。
+ */
+export interface SanitizedWorkBriefSelfReport {
+  selfReport: WorkBriefSelfReport | null
+  status: 'provided' | 'missing' | 'invalid'
+}
+
+/** 解析成员回合上持久化的 brief_json；形状不对返回 null（旧数据或损坏数据按无简报处理，不抛错）。 */
+export function parseWorkBrief(json: string | null | undefined): WorkBrief | null {
+  if (!json) return null
+  try {
+    const parsed = JSON.parse(json) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
+    if (record.schemaVersion !== 1) return null
+    if (typeof record.turnId !== 'string' || typeof record.projectId !== 'string' || typeof record.memberId !== 'string') {
+      return null
+    }
+    return parsed as WorkBrief
+  } catch {
+    return null
+  }
+}
