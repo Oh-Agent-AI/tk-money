@@ -88,6 +88,8 @@
 | `v15-05d-d5-c-review-fixes.test.ts:245` | 夹具 | D5-C-05 验证交付报告链路（桩驱动无探测协议）：测试内显式设 `ADE_NATIVE_SESSION_HOST_SELECTION='off'`（afterEach 还原），验证记录沿用手工种下的夹具行，断言不放宽。实测通过。 |
 | `native-session-executor.test.ts`、`rel-10-stop-resource-boundary.test.ts`、`rel-10-stop-gate-followup.test.ts`、`rel-07-usage-budget.test.ts`、`generic-agent-delivery-parity.test.ts` | 夹具 | 同类：原生车道上的交付/停止/账本机制用例，桩驱动无探测协议，文件头统一显式 `'off'`（带注释），恢复改动前路径。实测通过。 |
 | `bot-tools.test.ts:313,866` | 钉默认值 → 新默认 | tools/list 期望清单加四个 Workflow 工具（tools/list 按名字排序）；指纹口径 `after` 名单加四个工具，`before`（05D 之前）不同仍成立；显式 0 的对照由 05D D4 两个套件保留。实测通过。 |
+| `planner-v02-fixes.test.ts`「workspace 预算字段 schema 透传」 | 夹具（全量后补） | 测试内显式 `ADE_NATIVE_SESSION_HOST_SELECTION='off'`（finally 还原）；验证点不变。见 §6 的失败与处置表。实测通过。 |
+| `dsh-acp-antigravity.test.ts`「agy 与 mcode 共享摘要」 | 钉默认值 → 新默认（全量后补） | 期望摘要加四个 Workflow 工具名；同用例内补「显式 0 → 改动前摘要」对照。见 §6 的失败与处置表。实测通过。 |
 | 其余 `manager*`（24 个文件）、`work-order*`（5 个文件）、`v15-05d*`/`v15-review*`（47 个文件）、`rel-04/05/06/07/10`、`native-session-executor`、`bot-tools` 等定向批 | 不改 | 见 §6 批量命令，全部通过（文件清单太长不逐条列出，口径同上两类）。 |
 
 ## 6. 验证命令与结果
@@ -115,10 +117,19 @@ pnpm test rel-04-ade-mcp bot-tools.test quote-reply-manager-control bot-action-m
                               # 9 个文件 147 条通过（修掉 bot-tools 2 条默认值钉子后）
 pnpm run build                # 通过（主进程 / preload / renderer 全部构建成功）
 git diff --check              # 干净（无空白错误）
-pnpm test（全量，一次）        # 【待填：文件数/用例数/失败/跳过】
+pnpm test（全量，一次）        # 359 个文件：353 通过、2 失败、4 跳过；用例 3299 通过、2 失败、8 跳过（失败原因与处置见下）
 ```
 
 「读代码得出」：规划预检与执行前的 `ensureSessionAdapterVerified` 调用点本身零代码改动（`planner.ts:1586`、`task-executor.ts:877`），默认打开后经 B3/B4 用例实测生效。
+
+**全量回归的两条失败与处置（实测）**：全量跑完后定位到两个不在 §4 名单里、此前定向批次也没跑过、隐式依赖「未设置=关闭」的用例，均为默认值钉子，按规格 §5 同一原则处置后单文件复跑通过：
+
+| 文件:用例 | 失败原因（实测输出） | 处置 | 处置后 |
+|---|---|---|---|
+| `planner-v02-fixes.test.ts`「accepts optional workspace turn/action budget fields」 | 草稿带 `maxToolTurns` → 契约需要原生会话；默认开 + 无验证记录 → 规划预检如实报 `RUNTIME_UNAVAILABLE` | 用例验证的是 schema 透传不是准入：测试内显式设 `ADE_NATIVE_SESSION_HOST_SELECTION='off'`（finally 还原），断言不放宽 | 单文件复跑通过（该文件 17 条全过） |
+| `dsh-acp-antigravity.test.ts`「shares the mcode config digest …」 | 钉默认指纹=不含四个 Workflow 工具的摘要；默认开后工具面多了四个名字 | 钉默认值改新默认：期望摘要加 `ADE_BOT_WORKFLOW_TOOL_NAMES`，同用例内补一条「显式 0 → 改动前摘要逐字一致」对照（agy 与 mcode 仍共享） | 单文件复跑通过（该文件 8 条全过） |
+
+这两条修好后未再消耗第二次全量（任务书只允许一次）：同批复跑 `planner-v02-fixes + dsh-acp-antigravity` 25 条全过、新套件 24 条全过、typecheck 无错误。其余 353 个文件在冻结树上的全量结果如实记录在本节。
 
 ## 7. 变异检查（M1–M8）
 

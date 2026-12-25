@@ -6,7 +6,7 @@ import { sessionAdapterVersion } from '../agent-session/driver-factory'
 import { AgentSessionService } from '../agent-session/service'
 import { AdeStore } from '../db/store'
 import { ADE_MCP_TOOL_DEFINITIONS } from '../mcp/ade-mcp-credentials'
-import { ADE_BOT_TOOL_DEFINITIONS } from '../mcp/bot-tools'
+import { ADE_BOT_TOOL_DEFINITIONS, ADE_BOT_WORKFLOW_TOOL_NAMES } from '../mcp/bot-tools'
 import {
   ACP_LAUNCH_PROFILES,
   DSH_ACP_SESSION_ADAPTER_VERSION,
@@ -354,11 +354,29 @@ describe('Antigravity session adapter fingerprint', () => {
       expect(agy!.configDigest).toBe(mcode!.configDigest)
       expect(agy!.adapterVersion).toBe(sessionAdapterVersion('cli_agy'))
       expect(agy!.adapterVersion).toBe(DSH_ACP_SESSION_ADAPTER_VERSION)
+      // V1.5 宿主策略默认解锁：ADE_WORKFLOW_KIT_TOOLS 未设置即为开，工具面含四个 Workflow 管家工具
       expect(agy!.configDigest).toBe(
         sessionAdapterConfigDigest({
-          mcpToolNames: [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].map((tool) => tool.name)
+          mcpToolNames: [
+            ...ADE_MCP_TOOL_DEFINITIONS.map((tool) => tool.name),
+            ...ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name),
+            ...ADE_BOT_WORKFLOW_TOOL_NAMES
+          ]
         })
       )
+      // 对照：显式 0 时工具面与改动前逐字相同（agy 与 mcode 仍共享同一份摘要）
+      process.env.ADE_WORKFLOW_KIT_TOOLS = '0'
+      try {
+        const off = service.sessionAdapterFingerprint('cli_agy')!
+        expect(off.configDigest).toBe(
+          sessionAdapterConfigDigest({
+            mcpToolNames: [...ADE_MCP_TOOL_DEFINITIONS, ...ADE_BOT_TOOL_DEFINITIONS].map((tool) => tool.name)
+          })
+        )
+        expect(service.sessionAdapterFingerprint('cli_mcode')!.configDigest).toBe(off.configDigest)
+      } finally {
+        delete process.env.ADE_WORKFLOW_KIT_TOOLS
+      }
       // 对照：zcode 走 resumable CLI 通道有自己的指纹（模型选择参与摘要）；claude 无会话
       const zcode = service.sessionAdapterFingerprint('cli_zcode')
       expect(zcode).not.toBeNull()

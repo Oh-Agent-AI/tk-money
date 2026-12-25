@@ -979,6 +979,9 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
   })
 
   it('accepts optional workspace turn/action budget fields in the planner execution schema', async () => {
+    // 本用例验证的是 schema 对可选预算字段的透传：maxToolTurns 会让契约需要原生会话，
+    // 而这里的桩没有验证记录。V1.5 宿主策略默认解锁后未设置即开，显式 off 恢复改动前路径。
+    process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
     const store = new AdeStore(':memory:')
     const temp = tempContext()
     try {
@@ -1005,6 +1008,7 @@ describe('FIX-04.4 capability, skill, input and runtime consistency', () => {
         maxActionsPerRun: 9
       })
     } finally {
+      delete process.env.ADE_NATIVE_SESSION_HOST_SELECTION
       store.close()
       temp.cleanup()
     }
