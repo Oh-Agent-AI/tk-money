@@ -262,6 +262,13 @@ export class AdeMcpCredentialStore {
     return record
   }
 
+  /** 审查修正：只读会话当前凭据（不移除、不续期），供活驱动的令牌轮换判断使用。 */
+  peek(sessionId: string): AdeMcpCredential | null {
+    const hash = this.bySession.get(sessionId)
+    if (!hash) return null
+    return this.byHash.get(hash) ?? null
+  }
+
   revokeSession(sessionId: string): boolean {
     const hash = this.bySession.get(sessionId)
     if (!hash) return false

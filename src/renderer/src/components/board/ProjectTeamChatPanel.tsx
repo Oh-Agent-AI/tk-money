@@ -14,6 +14,7 @@ import { TEAM_TEXT_MAX_CHARS, type TeamMemberView } from '@shared/team-contracts
 import { parseMessageAudience } from '@shared/orchestrator-audience'
 import { useAdeStore } from '@renderer/store/useAdeStore'
 import { useBotStore } from '@renderer/store/useBotStore'
+import { AgentSwitcher } from '../chat/AgentSwitcher'
 import { shouldRenderLiveTurn } from '@renderer/store/live-turn'
 import { useProjectMemberDirectory } from '@renderer/store/useMemberDirectoryStore'
 import { useUiShellStore } from '@renderer/store/useUiShellStore'
@@ -148,7 +149,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState('')
   const mentionStartRef = useRef<number | null>(null)
-  const [taskPickerOpen, setTaskPickerOpen] = useState(false)
   const [composerExtrasOpen, setComposerExtrasOpen] = useState(false)
   const [messageFilter, setMessageFilter] = useState<ProjectGroupMessageFilter>('all')
   const [engineNoticeDismissed, setEngineNoticeDismissed] = useState(false)
@@ -566,6 +566,14 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           candidates={mentionCandidates}
           query={mentionQuery}
           selectedIds={selectedMentionIds}
+          taskCandidates={projectTasks.map((task) => ({ id: task.id, title: task.title }))}
+          activeTaskId={taskContextId}
+          onPickTask={(task) => {
+            useTeamStore.getState().setTaskContext(task ? task.id : null)
+            setMentionMenuOpen(false)
+            setMentionQuery('')
+            mentionStartRef.current = null
+          }}
           onPick={(member) => {
             const start = mentionStartRef.current
             const cursor = textareaRef.current?.selectionStart ?? draft.length
@@ -592,34 +600,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
       )}
       {extrasVisible && (
         <>
-      <div className="flex flex-wrap items-center gap-2 text-[11px]" data-testid="team-audience-control">
-        <span className="text-fg-muted">当前受众</span>
-        <button
-          type="button"
-          data-testid="team-audience-team"
-          disabled={teamAudienceLocked}
-          onClick={() => useTeamStore.getState().setAudience('team')}
-          className={`px-2 py-0.5 rounded-md border cursor-pointer disabled:opacity-50 ${
-            composerAudience === 'team'
-              ? 'border-info-fg/50 bg-info-surface text-info-fg'
-              : 'border-border bg-surface text-fg-subtle'
-          }`}
-        >
-          {composerAudienceLabel('team')}
-        </button>
-        <button
-          type="button"
-          data-testid="team-audience-private"
-          onClick={() => useTeamStore.getState().setAudience('private')}
-          className={`px-2 py-0.5 rounded-md border cursor-pointer ${
-            composerAudience === 'private'
-              ? 'border-info-fg/50 bg-info-surface text-info-fg'
-              : 'border-border bg-surface text-fg-subtle'
-          }`}
-        >
-          {composerAudienceLabel('private')}
-        </button>
-      </div>
+      {/* 审查修正：主Agent+subAgent 下成员不读聊天，受众对成员可见性无效果；宿主默认 team。
+          私密/楼层锁定仍按提示行呈现（仅影响管家上下文线程），不再提供手动切换。 */}
       {composerAudience === 'private' && (
         <p data-testid="team-private-hint" className="text-[11px] text-fg-muted px-0.5">
           {PRIVATE_COMPOSER_HINT}
@@ -734,47 +716,6 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           请求回复
         </label>
       )}
-      {extrasVisible && taskPickerOpen ? (
-        <div
-          data-testid="team-task-picker"
-          className="absolute left-0 bottom-7 z-20 max-h-[45vh] overflow-y-auto w-64 rounded-xl border border-border bg-panel shadow-lg p-2 space-y-1"
-        >
-          <button
-            type="button"
-            onClick={() => {
-              useTeamStore.getState().setTaskContext(null)
-              setTaskPickerOpen(false)
-            }}
-            className="w-full text-left text-xs px-2 py-1 rounded-md text-fg-subtle hover:bg-hover cursor-pointer"
-          >
-            不关联任务
-          </button>
-          {projectTasks.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                useTeamStore.getState().setTaskContext(t.id)
-                setTaskPickerOpen(false)
-              }}
-              className={`w-full text-left text-xs px-2 py-1 rounded-md cursor-pointer ${
-                taskContextId === t.id ? 'bg-selected text-foreground' : 'text-fg-subtle hover:bg-hover'
-              }`}
-            >
-              {t.title}
-            </button>
-          ))}
-        </div>
-      ) : extrasVisible && projectTasks.length > 0 ? (
-        <button
-          type="button"
-          onClick={() => setTaskPickerOpen(true)}
-          data-testid="team-task-picker-open"
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border bg-surface text-[11px] text-fg-subtle hover:text-foreground cursor-pointer"
-        >
-          + 关联任务
-        </button>
-      ) : null}
 
     </div>
   )
@@ -1078,7 +1019,8 @@ export function ProjectTeamChatPanel({ projectId: explicitProjectId }: { project
           sendTestId: 'team-send-button',
           privateAudience: composerAudience === 'private',
           showAssetButton: false,
-          agentSwitcher: null,
+          // 审查修正：项目聊天的管家引擎切换（D5-E 统一时误压掉）——改 Coordinator 绑定，下一条消息生效
+          agentSwitcher: <AgentSwitcher placement="composer" />,
           hideOverLimitMessage: true,
           textareaRef,
           contextSlot: composerContextSlot,

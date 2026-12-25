@@ -1971,6 +1971,14 @@ export class AgentSessionService {
     if (recipient) this.assertMemberActiveInProject(record.projectId, recipient)
     const trustedRunId = this.validateSendRunBinding(record, options.runId)
     this.sessionsById.set(sessionId, record)
+    // 审查修正：send 走 manager.get 直取活驱动，不经 ensureSession——令牌临近失效时
+    // 在这里关掉活驱动，让下方 ensureSession/acquire 重建并重签（DSH/ACP 按原生会话续接）。
+    if (
+      this.hostToolsAttachedSessions.has(sessionId) &&
+      this.adeMcp.credentialNeedsRotation(sessionId, this.now())
+    ) {
+      this.manager.close(sessionId)
+    }
     const session = this.manager.get(sessionId) ?? (await this.ensureSession(record))
     const turn = this.createTurnRecord(sessionId, trustedRunId, options.turnId)
     turn.inputText = text
@@ -3129,6 +3137,16 @@ export class AgentSessionService {
     let startedNativeIdForInfo = ''
     let previousNativeIdForInfo: string | null = null
     let noticeRecordedForInfo = false
+    // 审查修正（真机实测：管家常驻会话隔日 @ 即 invalid_or_expired_credential）：
+    // 活驱动不会重建，ADE MCP 令牌只在驱动构建时签发（滑动 TTL + 硬寿命上限）。
+    // 临近失效就关闭活驱动，让 acquire 重建并重签令牌——DSH/ACP 按原生会话续接，
+    // 对话上下文不丢（管家上下文本就由宿主按库内消息重建）。
+    if (
+      this.hostToolsAttachedSessions.has(record.id) &&
+      this.adeMcp.credentialNeedsRotation(record.id, this.now())
+    ) {
+      this.manager.close(record.id)
+    }
     const handle = await this.manager.acquire(record.id, async () => {
       createdNew = true
       // 删除进行中不再重建进程：进程会变成没人管的孤儿（2026-12-14 审查 P1 的启动/删除竞态）
