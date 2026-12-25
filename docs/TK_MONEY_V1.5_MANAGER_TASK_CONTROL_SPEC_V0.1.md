@@ -1,6 +1,6 @@
 # 管家任务级运行控制：改派与取消 规格 V0.1
 
-状态：规格定稿，待开发。开发基线：计划自动确认包（`docs/TK_MONEY_V1.5_PLAN_AUTO_CONFIRM_SPEC_V0.1.md`）落地后的分支头。本文行号以 dev `d732fc4` 为参照；组队包、默认值包、费用授权包与计划自动确认包会让 manager-* 文件的行号偏移，动手前以实际代码为准。
+状态：已开发并复核（证据文档 `docs/TK_MONEY_V1.5_MANAGER_TASK_CONTROL_EVIDENCE.md`）。开发基线：计划自动确认包（`docs/TK_MONEY_V1.5_PLAN_AUTO_CONFIRM_SPEC_V0.1.md`）落地后的分支头。本文行号以 dev `d732fc4` 为参照；组队包、默认值包、费用授权包与计划自动确认包会让 manager-* 文件的行号偏移。复核时更正了两处规格笔误（§3 的 E2、E5 与 §2.4 的判定一句），以更正后的文字为准。
 
 ## 0. 一页看懂
 
@@ -144,7 +144,7 @@ payload：`{ taskId, reason }`。tier `pre_authorized`。预检口径同 §2.2�
 - impact：
   - 改派：`默认开启。Manager 可以把任务改派给其他成员：待办任务直接换归属；进行中的任务会先登记改派、再停止原执行，停止确认后由新成员接手。停止未确认时任务进入「需要你处理」。关闭时由你在任务卡上手动指派。`
   - 取消：`默认开启。Manager 可以取消任务：进行中的任务先停止原执行，停止确认后才取消。取消必需质检或发布类任务时会在回复里标出。关闭时由你手动取消。`
-- 判定：`preAuthorizedDenial` 加两个 case，开关关着时返回拒绝理由。
+- 判定：`preAuthorizedDenial` 加两个 case，开关关着时的结果是 `approval_required`（与 §2.2、§2.3 的预检表一致；管家只能提请求，由 CEO 在任务卡上手动决定）。宿主对这个结果不生成审批卡，只把它写进回执，管家如实转述并说明手动入口。既有各 case 仍返回 `denied`，行为不变。
 
 默认值包会把 `MANAGER_ENABLE_META.impact` 写成「自动动作（派发、重排、复审、恢复、组队）默认可用，可在下方逐项关闭」。本包把改派、取消加进这个清单（计划自动确认包会把「计划自动确认」也加进去，接在它后面）。
 
@@ -218,10 +218,10 @@ payload：`{ taskId, reason }`。tier `pre_authorized`。预检口径同 §2.2�
 **E. 开关**
 
 - E1 持久化往返（经 IPC）：打开 → true、revision +1、审计 actor 为 ceo；关闭 → false。
-- E2 新项目默认 false。
+- E2 读取规则：新项目（没有设置记录）默认 `true`；旧记录缺这两个键读作 `true`；记录损坏读作 `false`（最小权限）。
 - E3 `.strict()` 没被放宽。
 - E4 界面：两个开关随 `AUTO_POLICY_KEYS` 出现；保存的 patch 只含改动的键；「撤销授权」把它们一并关掉。
-- E5 `MANAGER_ENABLE_META.impact` 列出六类自动动作。
+- E5 `MANAGER_ENABLE_META.impact` 的自动动作清单里有改派和取消，原有的项都还在（清单按已有项累加，不写死数量）。
 
 **F. 真实链路**
 
