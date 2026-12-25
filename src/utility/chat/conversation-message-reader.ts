@@ -34,6 +34,7 @@ import { type SqlRow } from '../db/store-shared'
 import type { AdeStore } from '../db/store'
 import { getWorkOrderTaskLink } from '../db/work-orders'
 import { parseMessageAudience } from '../../shared/orchestrator-audience'
+import { parseWorkBrief } from '../../shared/work-brief'
 import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 
 const GROUP_TIMELINE_SQL = `(
@@ -1441,6 +1442,45 @@ export class ConversationMessageReader {
               sourceKind: 'task_handoff',
               sourceId: record.id,
               artifactRefs: []
+            }
+          })
+        }
+      }
+
+      // V1.5 工作简报：member_work_turns 里 brief_json 非空的行与评论、审计、交接一起按时间排序。
+      // 旧回合 brief_json 为 NULL，不产生条目；简报里只有事实与清洗过的自述，不含回合指令原文。
+      if (filter === 'all' || filter === 'brief') {
+        const briefRows = this.store.db
+          .prepare(
+            `SELECT t.id, t.member_id, t.finished_at, t.created_at, t.brief_json, m.display_name AS member_display_name
+              FROM member_work_turns t
+              LEFT JOIN team_members m ON m.id = t.member_id
+              WHERE t.project_id = ? AND t.task_id = ? AND t.brief_json IS NOT NULL
+              ORDER BY t.finished_at ASC, t.created_at ASC, t.id ASC`
+          )
+          .all(env.projectId, ref.taskId) as SqlRow[]
+        for (const briefRow of briefRows) {
+          const timestamp = String(briefRow.finished_at ?? briefRow.created_at)
+          const sourceKey = `brief:${String(briefRow.id)}`
+          const brief = parseWorkBrief(briefRow.brief_json == null ? null : String(briefRow.brief_json))
+          candidates.push({
+            orderKey: `${timestamp}|source:${sourceKey}`,
+            kind: 'timeline',
+            item: {
+              sourceKey,
+              kind: 'brief',
+              timestamp,
+              authorLabel: briefRow.member_display_name == null ? '成员' : String(briefRow.member_display_name),
+              authorMemberId: String(briefRow.member_id),
+              body: brief ? `工作简报：${brief.outcome}` : '工作简报',
+              taskId: ref.taskId,
+              messageId: null,
+              replyToId: null,
+              originSurface: 'activity',
+              sourceKind: 'member_work_brief',
+              sourceId: String(briefRow.id),
+              artifactRefs: [],
+              workBrief: brief
             }
           })
         }

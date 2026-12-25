@@ -27,5 +27,6 @@ export function matchesTaskTimelineFilter(kind: TaskTimelineItemView['kind'], fi
   if (filter === 'changes') return kind === 'change'
   if (filter === 'quality') return kind === 'quality'
   if (filter === 'handoff') return kind === 'handoff'
+  if (filter === 'brief') return kind === 'brief'
   return true
 }

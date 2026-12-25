@@ -38,6 +38,8 @@ export function boardWorkCountText(summary: TaskBoardSummaryView | null | undefi
   const parts: string[] = []
   if (summary.discussionCount > 0) parts.push(`讨论 ${summary.discussionCount}`)
   if (summary.handoffAvailable) parts.push('交接 1')
+  if (summary.briefCount > 0) parts.push(`简报 ${summary.briefCount}`)
+  if (summary.hasOpenIssues) parts.push('有未解决问题')
   return parts.length > 0 ? parts.join(' · ') : null
 }
 

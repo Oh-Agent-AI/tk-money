@@ -120,6 +120,15 @@ export const blockMeta: Readonly<Record<ChatBlock['kind'], BlockMeta>> = {
     canReply: true,
     canDiscussInDirect: true
   },
+  // V1.5 工作简报卡：事实段与自述段分区展示，自述明确标注是成员的说法；只读，不可回复
+  work_brief: {
+    presentation: 'structured_card',
+    isUserBubble: false,
+    breaksSenderGroup: true,
+    showAuthorHeader: false,
+    canReply: false,
+    canDiscussInDirect: false
+  },
   tool_activity: {
     presentation: 'tool_disclosure',
     isUserBubble: false,
@@ -171,6 +180,7 @@ export function getBlockPresentation(
     case 'work_order':
     case 'runtime_permission':
     case 'handoff':
+    case 'work_brief':
     case 'progress':
       return 'structured_card'
     case 'report':

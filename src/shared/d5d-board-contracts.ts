@@ -81,6 +81,10 @@ export interface TaskBoardSummaryView {
   readonly primaryReason: TaskBoardReason
   readonly discussionCount: number
   readonly handoffAvailable: boolean
+  /** V1.5 工作简报：本任务已落库的简报条数（迁移前的旧回合没有简报，不计入） */
+  readonly briefCount: number
+  /** 最新一条简报的问题或「需要决定」不为空 → 卡片提示「有未解决问题」 */
+  readonly hasOpenIssues: boolean
   readonly checkedAt: string
 }
 

@@ -1,5 +1,6 @@
 import type { BotAction, BotMessageKind, BotPreFlightIssue, PlanPreview } from './contracts'
 import type { WorkerMessageArtifactRef } from './worker-collaboration-contracts'
+import type { WorkBrief } from './work-brief'
 
 /** D5-E V1.2 §4.1 唯一共享消息契约；D5-D 只映射，不另建评论表或第二套正文。 */
 export const TEAM_TEXT_MAX_CHARS = 8_192
@@ -210,11 +211,11 @@ export interface TeamPublishReferenceInput {
   operationKind: 'publish'
 }
 
-export type TaskTimelineFilter = 'all' | 'discuss' | 'changes' | 'quality' | 'handoff'
+export type TaskTimelineFilter = 'all' | 'discuss' | 'changes' | 'quality' | 'handoff' | 'brief'
 
 export interface TaskTimelineItemView {
   sourceKey: string
-  kind: 'comment' | 'reply' | 'ask' | 'system' | 'change' | 'quality' | 'handoff'
+  kind: 'comment' | 'reply' | 'ask' | 'system' | 'change' | 'quality' | 'handoff' | 'brief'
   timestamp: string
   authorLabel: string
   authorMemberId: string | null
@@ -226,6 +227,8 @@ export interface TaskTimelineItemView {
   sourceKind: string
   sourceId: string | null
   artifactRefs: WorkerMessageArtifactRef[]
+  /** kind === 'brief' 时挂解析后的结构化工作简报；brief_json 损坏时为 null（只展示 body 兜底文案） */
+  workBrief?: WorkBrief | null
 }
 
 export interface TaskTimelinePageView {

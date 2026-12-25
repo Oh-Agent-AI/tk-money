@@ -16,6 +16,7 @@ import { SummaryDividerRow } from './SummaryDividerRow'
 import { RuntimePermissionCard } from './RuntimePermissionCard'
 import { PlanMessageCard } from './PlanMessageCard'
 import { WorkOrderConfirmCard } from './WorkOrderConfirmCard'
+import { WorkBriefCard } from './WorkBriefCard'
 import {
   BusinessApprovalCard,
   DocumentBotCard,
@@ -213,6 +214,16 @@ export function MessageBlockRenderer(props: MessageBlockRendererProps) {
       if (!handoff) return <SystemNoticeLine text="交接卡片原记录不存在或当前不可见" />
       return <HandoffCardShell handoff={handoff} />
     }
+
+    case 'work_brief':
+      // 简报卡：事实段只由宿主生成，自述段标注成员说法（WorkBriefCard 内部分区展示）
+      return (
+        <WorkBriefCard
+          brief={block.brief}
+          memberLabel={author.kind === 'system' ? undefined : author.displayName}
+          timestamp={props.fullTimestamp}
+        />
+      )
 
     case 'tool_activity':
       return (

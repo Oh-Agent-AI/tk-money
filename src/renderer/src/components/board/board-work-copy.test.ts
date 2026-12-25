@@ -70,6 +70,8 @@ function summary(overrides: Partial<TaskBoardSummaryView> = {}): TaskBoardSummar
     primaryReason: { kind: 'ready', label: '可推进', detail: '不应显示' },
     discussionCount: 0,
     handoffAvailable: false,
+    briefCount: 0,
+    hasOpenIssues: false,
     checkedAt: '2026-12-22T00:00:00.000Z',
     ...overrides
   }
