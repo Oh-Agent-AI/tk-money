@@ -10,7 +10,7 @@
  * - 只读工具仍由宿主确定性预取（get_project_state / query_metrics / search_resources）；
  *   模型在回合内按需下钻需要契约新增「查询动作」，尚未实现。
  */
-import { collectRecentWindow } from './context'
+import { collectRecentWindow, findLatestSuccessfulSummary, renderPreviousSummarySection } from './context'
 import { currentTurnAudience } from './turn-audience'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -28,7 +28,6 @@ import { getManagerSettings } from '../db/manager-policy'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runStructuredCli } from '../runtime/cli-runner'
-import { recordManagerEngineHandoff } from './manager-handoff'
 import {
   loadManagementSkills,
   MANAGEMENT_SKILL_IDS,
@@ -467,13 +466,8 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         throw new Error(`运行时 ${input.binding.runtimeId} 不是外部推理 CLI，无法执行管理回合`)
       }
       const runtimeId = input.binding.runtimeId
-      // 审查特性：管家引擎切换时由宿主落交接摘要（进主聊天上下文 + 审计；
-      // 新引擎回合经既有回灌消费，Manager 自身也可见进展）
-      recordManagerEngineHandoff(options.store, {
-        projectId: input.projectId,
-        toRuntimeId: runtimeId,
-        actor: 'host'
-      })
+      // 引擎交接改由 openBotTurnSession 在首次打开会话之前处理（v1.5 交接压缩 spec §4.1）：
+      // 这里不再同步落摘要，否则新引擎的首回合看不到交接内容。
       // 会话驱动 + 拿到了会话服务 + 没有注入一次性调用时，模型调用走常驻会话回合；
       // 其余情况照旧 runStructuredCli，现有测试和无会话驱动的运行时行为不变。
       const sessionPort =
@@ -533,17 +527,25 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
             if (sessionPort) {
               // 信封回合，同一条 bot 会话：模型输出仍是 MANAGER_TURN_JSON_SCHEMA，
               // 解析失败留给外层格式修复循环再调一次（这里不开 runBotTurn 自己的 repair）
+              const turnAudience = currentTurnAudience(input.projectId) ?? 'team'
               const turn = await runBotTurn({
                 store: options.store,
                 sessions: sessionPort,
                 projectId: input.projectId,
                 binding: input.binding,
-                prompt: callPrompt,
+                // 引擎交接摘要只在首回合整篇带一次（v1.5 交接压缩 spec §4.5）：之后原生
+                // 会话里已经有了；修复那一次沿用原提示词，与既有格式修复行为一致
+                buildPrompt: (isFirstTurn) => {
+                  if (!isFirstTurn) return callPrompt
+                  const summary = findLatestSuccessfulSummary(options.store, input.projectId, turnAudience)
+                  if (!summary) return callPrompt
+                  return [callPrompt, ...renderPreviousSummarySection(summary)].join('\n')
+                },
                 jsonSchema: MANAGER_TURN_JSON_SCHEMA,
                 zodSchema: ManagerTurnWireSchema,
                 timeoutMs,
                 phase: 'interpret',
-                turnAudience: currentTurnAudience(input.projectId) ?? 'team'
+                turnAudience
               })
               cliRes = { data: turn.data, modelUsed: turn.modelUsed }
             } else {

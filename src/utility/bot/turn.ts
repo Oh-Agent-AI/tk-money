@@ -12,6 +12,7 @@ import {
   type MessageAudience
 } from '../../shared/orchestrator-audience'
 import { extractJsonValue, type StructuredCliResult } from '../runtime/cli-runner'
+import { handoffManagerEngine } from './manager-handoff'
 import { summarizeBeforeRotate } from './summary'
 import type { BotTurnObservation } from './plan-diagnostics'
 import {
@@ -70,6 +71,12 @@ export interface BotTurnSessionPort {
    * 动作模式用它判断「本回合有没有成功的工具调用」；没有就按 0 处理。
    */
   botTurnToolStats?(sessionId: string): { calls: number; rejected: number }
+  /**
+   * 这条会话有没有正在进行的回合（引擎交接 spec §4.3）：交接前用来判断旧会话忙不忙，
+   * 真 = 不向旧会话发交接请求，宿主兜底；为假或方法不存在 = 照发。
+   * AgentSessionService 结构上满足它。
+   */
+  hasActiveTurn?(sessionId: string): boolean
 }
 
 /**
@@ -225,6 +232,7 @@ interface OpenedBotTurn {
  * 装配提示词之前判定（spec 管家动作化 §4）。
  */
 async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotTurn> {
+  const turnAudience = input.turnAudience ?? 'team'
   const openInput: OpenAgentSessionInput = {
     projectId: input.projectId,
     agentRole: 'coordinator',
@@ -233,7 +241,22 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     effort: input.binding.effort ?? null,
     endpointId: input.binding.endpointId ?? null,
     surface: 'bot',
-    contextKey: orchestratorContextKey(input.turnAudience ?? 'team')
+    contextKey: orchestratorContextKey(turnAudience)
+  }
+
+  // 换引擎后的交接压缩（v1.5 交接压缩 spec §4.1）：对话理解、计划预览、Manager 回合
+  // 都经过这里，第一次打开新运行时的管家会话之前先让旧引擎写交接摘要（或宿主兜底）。
+  // 绝不抛出，这里再兜一层：交接失败只影响摘要行，回合照常打开新会话。
+  try {
+    await handoffManagerEngine({
+      store: input.store,
+      sessions: input.sessions,
+      projectId: input.projectId,
+      toRuntimeId: input.binding.runtimeId,
+      turnAudience
+    })
+  } catch {
+    // 交接失败不挡回合
   }
 
   let session = await input.sessions.open(openInput)
