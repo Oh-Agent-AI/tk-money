@@ -12,7 +12,10 @@
   3. `12ac29d` feat(v1.5): surface work briefs on task timeline, board summaries and card copy
   4. `ee53aae` test(v1.5): cover work brief collection, facts, timeline, handoff prompts and render card
   5. `f3d8133` fix(v1.5): treat null brief as missing, verify outputs against task-scope versions, export schemas for parity
-  6. （证据与后续验证结果见本文末尾的提交）
+  6. `e321fd8` docs(v1.5): record work brief evidence for spec sections, tests and pending full-run results
+  7. `4f29b57` test(v1.5): include work_brief block in chat presentation exhaustive enumeration（首轮全量暴露的既有枚举用例补样例）
+  8. `7c966b1` test(v1.5): strengthen brief card labels and B7 unknown-usage case so M11 and M8 mutations are caught
+  9. （本文件的结果回填提交）
 
 改动规模：71 个文件，+2567 / −112 行（不含 node_modules）。
 
@@ -95,17 +98,19 @@
 
 | 编号 | 变异 | 预期抓到的用例 | 实测结果 |
 |---|---|---|---|
-| M1 | workspace `finish` 把 `brief` 计入非法字段 | A3 | 待填 |
-| M2 | 清洗把类型不对的 brief 抛错/判失败 | A4 | 待填 |
-| M3 | 不截断超长内容 | A6 | 待填 |
-| M4 | outputs 不核对归属 | A7 | 待填 |
-| M5 | 收口函数不写 `brief_json` | A1、B1 | 待填 |
-| M6 | 改派不读 `handoffNote` | B3 | 待填 |
-| M7 | 停用时不收口回合 | B4 | 待填 |
-| M8 | 未知成本记成 0 | B1、B7 | 待填 |
-| M9 | 接手提示词不带简报 | E1 | 待填 |
-| M10 | 接手提示词带上旧回合的指令原文 | E2 | 待填 |
-| M11 | 简报卡把自述显示成事实（分区对调/去掉标注） | D2 | 待填 |
+| M1 | workspace `finish` 把 `brief` 计入非法字段 | A3 | 抓到（A3：1 failed / 27 skipped） |
+| M2 | 清洗把类型不对的 brief 抛错/判失败 | A4 | 抓到（A4：1 failed / 27 skipped） |
+| M3 | 不截断超长内容 | A6 | 抓到（A6：1 failed / 27 skipped） |
+| M4 | outputs 不核对归属 | A7 | 抓到（A7：1 failed / 27 skipped） |
+| M5 | 收口函数不写 `brief_json` | A1、B1 | 抓到（A1 与 B1 各 1 failed） |
+| M6 | 改派不读 `handoffNote` | B3 | 抓到（B3：1 failed / 27 skipped） |
+| M7 | 停用时不收口回合 | B4 | 抓到（B4：1 failed / 27 skipped） |
+| M8 | 未知成本记成 0 | B1、B7 | 抓到（B1：1 failed；B7 在补「空用量对照」断言后复测 1 failed） |
+| M9 | 接手提示词不带简报 | E1 | 抓到（E1：1 failed / 27 skipped） |
+| M10 | 接手提示词带上旧回合的指令原文 | E2 | 抓到（E2：1 failed / 27 skipped） |
+| M11 | 简报卡把自述显示成事实（分区对调/去掉标注） | D2 | 抓到（D2 在补「可见分区标签 `>成员自述</p>`」断言后复测 1 failed） |
+
+变异过程如实记录：M8（B7 侧）与 M11 初版变异未被对应用例抓到——原因是用例断言不够贴（B7 只测了「有已知值」侧；D2 的 `toContain('成员自述')` 被组件 aria-label 满足，去掉可见标注抓不到）。处置是**加强用例**（B7 补一段「检查点存在但无任何已知值 → 全 null」对照；D2 改为断言可见标签 `>成员自述</p>` / `>事实</p>`，提交 `7c966b1`），未放宽任何既有断言；加强后复测均抓到，未变异树保持全绿。每次变异前后都核对目标文件 md5 与 HEAD 一致，备份只在脚本退出时清理（脚本与日志在仓库外的临时目录，不入库）。
 
 ## 6. 验证命令与结果
 
@@ -125,9 +130,13 @@ git diff --check            # 干净
 
 ## 7. 全量回归
 
-- 启动条件：磁盘可用、1 分钟负载、无并发 vitest —— 启动前逐项核对（数值见提交后的运行记录）。
-- 冻结：全量启动前源码、用例、证据文档全部提交（提交 6），运行期间不改任何文件。
-- 结果：待填（文件数 / 用例数 / 失败 / 跳过）。
+共三轮，全部满足「磁盘可用高于 3Gi、1 分钟负载低于 12、无并发 vitest」三项启动条件后才启动，运行期间不改任何文件：
+
+1. 第一轮（提交 `e321fd8` 冻结树）：**1 个既有用例失败**——`src/shared/__tests__/chat-presentation-grouping.test.ts` 的 blockMeta 穷尽枚举没有列入新 block kind `work_brief`（该文件不在定向验证清单里，首轮全量暴露）。其余 368 文件 / 3451 用例通过。处置：给该枚举补上 `work_brief` 样例并断言其呈现（提交 `4f29b57`），无断言放宽。
+2. 第二轮（提交 `4f29b57` 冻结树）：**全绿**——Test Files 369 passed | 4 skipped (373)，Tests 3453 passed | 8 skipped (3461)，0 失败，时长 892s。跳过项全部是既有真机验收用例（real-d5e-runtime-acceptance、real-machine-adapter-probe、real-machine-dsh02-ade-mcp、real-manager-orchestrator-acceptance）。
+3. 第三轮（最终 HEAD `7c966b1` 冻结树，变异加强用例后）：**全绿**——Test Files 369 passed | 4 skipped (373)，Tests 3453 passed | 8 skipped (3461)，0 失败，时长 908.5s。跳过项同上（4 个文件 / 8 个用例，均为既有的真机测试，本环境跑不了）。
+
+**必交全量以第三轮为准（与最终代码一致）**：373 个测试文件，369 通过 / 4 跳过；3461 个用例，3453 通过 / 8 跳过 / 0 失败。
 
 ## 8. 未验证范围与解读待确认
 
