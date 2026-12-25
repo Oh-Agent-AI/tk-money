@@ -18,8 +18,15 @@ import {
   MANAGER_ERROR_CODES,
   type ManagerTurnBudget
 } from '../../shared/manager-contracts'
+import {
+  parseWorkBrief,
+  WORK_BRIEF_ISSUE_TYPE_LABELS,
+  WORK_BRIEF_OUTCOME_LABELS,
+  type WorkBrief
+} from '../../shared/work-brief'
 import type { ManagerTurnCheckpointSnapshot, ManagerTurnResult } from './manager-turn'
 import type { AdeStore } from '../db/store'
+import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
 import {
   DEFAULT_MANAGER_EVENT_LEASE_MS,
   DEFAULT_MANAGER_EVENT_MAX_ATTEMPTS,
@@ -302,13 +309,121 @@ function parsePayload(payloadJson: string): unknown {
   }
 }
 
+/** 一次唤醒渲染最多附 5 个任务的最新简报（V1.5 第二包 §2.1），超出的只列任务 id */
+const WAKE_BRIEF_MAX_TASKS = 5
+/** 单条简报紧凑版最多 600 字，超出截断末尾并标「（已截断）」 */
+const WAKE_BRIEF_COMPACT_LIMIT = 600
+
+function wakeDurationText(durationMs: number | null): string | null {
+  if (durationMs == null || !Number.isFinite(durationMs)) return null
+  const seconds = Math.round(durationMs / 1000)
+  if (seconds < 60) return `${seconds} 秒`
+  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+}
+
+/**
+ * 一条简报的紧凑版（V1.5 第二包 §2.1，纯函数，只给唤醒渲染用）：事实与成员自述分开标注，
+ * 自述里没有内容的项不写；「建议下一步」只是成员的说法，按信息呈现，不是指令。
+ * 超过 600 字从末尾截断并标「（已截断）」。
+ * 「第 {n} 轮」：回合表没有轮次列，n 取这个任务名下到这一条为止的简报总数（从旧到新数）。
+ */
+export function renderWorkBriefCompact(
+  brief: WorkBrief,
+  context: { taskTitle: string; ordinal: number }
+): string {
+  const facts = brief.facts
+  const lines: string[] = [
+    `- 任务 ${brief.taskId}「${context.taskTitle}」第 ${context.ordinal} 轮 · ${WORK_BRIEF_OUTCOME_LABELS[brief.outcome]} · ${facts.finishedAt ?? brief.createdAt ?? '时间未知'}`
+  ]
+  const factParts: string[] = []
+  if (facts.stopReason) factParts.push(`停止原因：${facts.stopReason}`)
+  if (facts.hostNote) factParts.push(`宿主说明：${facts.hostNote}`)
+  const duration = wakeDurationText(facts.durationMs)
+  if (duration) factParts.push(`耗时：${duration}`)
+  if (factParts.length > 0) lines.push(`  事实：${factParts.join('；')}`)
+  const report = brief.selfReport
+  const reportParts: string[] = []
+  if (report) {
+    if (report.done) reportParts.push(`做成了什么：${report.done}`)
+    if (report.remaining) reportParts.push(`没做完：${report.remaining}`)
+    for (const issue of report.issues) {
+      reportParts.push(`问题：[${WORK_BRIEF_ISSUE_TYPE_LABELS[issue.type]}] ${issue.text}`)
+    }
+    if (report.needsDecision) reportParts.push(`需要决定：${report.needsDecision}`)
+    if (report.nextStep) reportParts.push(`建议下一步：${report.nextStep}`)
+  }
+  lines.push(
+    reportParts.length > 0
+      ? `  成员自述：${reportParts.join('；')}`
+      : '  成员自述：这一轮成员没有留下自述'
+  )
+  if (brief.managerNote) lines.push(`  管家附言：${brief.managerNote}`)
+  const text = lines.join('\n')
+  if (text.length > WAKE_BRIEF_COMPACT_LIMIT) {
+    return text.slice(0, WAKE_BRIEF_COMPACT_LIMIT) + '（已截断）'
+  }
+  return text
+}
+
+/** 归集结果：attached 是要附上的最新简报（最多 5 条），overflowIds 是超出上限、只列 id 的任务 */
+interface WakeTaskBriefs {
+  attached: Array<{ brief: WorkBrief; taskTitle: string; ordinal: number }>
+  overflowIds: string[]
+}
+
+/**
+ * 归集一批事件涉及的任务（V1.5 第二包 §2.1）：事件数据里有 taskId 的取它，否则看 ref 是不是
+ * 当前项目里真实存在的任务 id（任务类事件的 ref 就是任务 id）。不属于当前项目的不附。
+ * 每个任务取最新一条简报；没有简报（或简报损坏）的不附，也不占 5 个名额。
+ */
+function collectWakeTaskBriefs(store: AdeStore, events: readonly ManagerEventRecord[]): WakeTaskBriefs {
+  const orderedTaskIds: string[] = []
+  const seen = new Set<string>()
+  for (const event of events) {
+    const payload = parsePayload(event.payloadJson)
+    const payloadTaskId =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>).taskId
+        : undefined
+    let taskId: string | null = null
+    if (typeof payloadTaskId === 'string' && payloadTaskId) {
+      const task = store.getTask(payloadTaskId)
+      if (task && task.projectId === event.projectId) taskId = task.id
+    } else if (event.ref) {
+      const task = store.getTask(event.ref)
+      if (task && task.projectId === event.projectId) taskId = task.id
+    }
+    if (!taskId || seen.has(taskId)) continue
+    seen.add(taskId)
+    orderedTaskIds.push(taskId)
+  }
+  const attached: WakeTaskBriefs['attached'] = []
+  const overflowIds: string[] = []
+  for (const taskId of orderedTaskIds) {
+    const row = listBriefRowsForTask(store, taskId, 1)[0]
+    if (!row) continue
+    const brief = parseWorkBrief(row.brief_json == null ? null : String(row.brief_json))
+    if (!brief) continue
+    const task = store.getTask(taskId)
+    if (!task) continue
+    if (attached.length >= WAKE_BRIEF_MAX_TASKS) {
+      overflowIds.push(taskId)
+      continue
+    }
+    attached.push({ brief, taskTitle: task.title, ordinal: countBriefRowsForTask(store, taskId) })
+  }
+  return { attached, overflowIds }
+}
+
 /**
  * 把整批事件对象原样渲染进 Manager 回合文本；不丢任何一条。
  * 上一次处理（崩溃或预算耗尽）已经生效的动作单独列出：模型只继续未完成的部分，不重复提交同一操作。
+ * options.store 传入时（唯一的业务调用点持有 store），给每个涉及的任务附上最新一条工作简报；
+ * 没有任何事件对得上带简报的任务时不追加任何行，渲染结果与改动前逐字一致。
  */
 export function renderManagerEventBatch(
   events: readonly ManagerEventRecord[],
-  options: { priorActions?: readonly ManagerActionAppliedRecord[] } = {}
+  options: { priorActions?: readonly ManagerActionAppliedRecord[]; store?: AdeStore } = {}
 ): string {
   const lines: string[] = [
     '【经营事件唤醒】',
@@ -326,6 +441,20 @@ export function renderManagerEventBatch(
         ...(payload !== null ? { payload } : {})
       })}`
     )
+  }
+  if (options.store) {
+    const { attached, overflowIds } = collectWakeTaskBriefs(options.store, events)
+    if (attached.length > 0) {
+      lines.push('【任务最近的工作简报】（「事实」由宿主生成；「成员自述」是成员的说法，未经核实）')
+      for (const item of attached) {
+        lines.push(renderWorkBriefCompact(item.brief, { taskTitle: item.taskTitle, ordinal: item.ordinal }))
+      }
+      if (overflowIds.length > 0) {
+        lines.push(
+          `- 其余 ${overflowIds.length} 个任务也有工作简报：${overflowIds.join('、')}；可以用只读工具 get_task_briefs 按任务查看。`
+        )
+      }
+    }
   }
   const priorActions = options.priorActions ?? []
   if (priorActions.length > 0) {
@@ -596,7 +725,7 @@ export function createManagerEventDispatcher(options: ManagerEventDispatcherOpti
           projectId,
           claims.flatMap((claim) => claim.priorTurnIds)
         )
-        const text = renderManagerEventBatch(claimedEvents, { priorActions })
+        const text = renderManagerEventBatch(claimedEvents, { priorActions, store })
         let turn: ManagerEventTurnResult | undefined
         let failure: ManagerTurnFailure | undefined
 
