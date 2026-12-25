@@ -167,3 +167,22 @@ M4 说明：`-t "A2|B6"` 过滤下 B6 失败、A2 通过。A2 的断言「待确
 5. **M6 与 E1**：E1（界面）读的是宿主回执里的 `confirmedBy`，M6 变异使写入值变 `ceo`，界面随之显示 CEO 文案；renderer 的 E1 用例直接构造回执、抓不到 M6，实际抓住 M6 的是 A1（断言 `confirmedBy === 'manager'`）。与规格「应失败 A1、E1」的意图一致（界面文案随数据回退）。
 6. **`updateManagerSettings` 写整行**：CEO 改任何设置都会把 `autoConfirmPlan` 显式落盘（取当前读取值）。旧记录「缺键读 true」的窗口在第一次保存后消失，符合「记录里缺这个键读作 true」的过渡语义。
 7. **自动确认不写调度回执（`dispatch: null`）**：与 `dispatch_task` 的合并唤醒一致（规格 §2.4），卡片不出现「重试调度」。
+
+## 集成方复核（在 `2dccebc` 上）
+
+| 项 | 怎么做的 | 结果 |
+|---|---|---|
+| 提交面 | 读 `460220a..3df92f4` 的全部源码改动；对新增行扫描本机路径与真实项目 id | `propose_plan` 分支与规格 §2.2 一致：开关关闭、带目标提案两条分支的消息 / 令牌 / 回执与改动前逐字一致；自动确认先做确认尝试、后发消息，被拒时用卡片路径的同一个函数记失败尝试。确认人 `manager` 随 `PlanConfirmAttempt.confirmedBy` 落进既有的回执字段，不改表。扫描无命中 |
+| 既有用例处置 | 读「既有用例逐条处置清单」 | 只有两条任务数期望随新默认变化（Manager 入口现在会建任务），没有拒绝断言被放宽 |
+| 定向自跑 | `pnpm test v1.5-plan-auto-confirm bot-manager-executor bot-manager-runtime plan-preview planner-objective-proposal plan-state chat-markdown bot-manager-policy manager-settings v1.5-manager-defaults v1.5-cost-default v1.5-team-lifecycle plan-validation useManagerSettingsStore` | 20 个文件、248 条全部通过（实测） |
+| 变异抽查 | 三处，脚本先核对目标文件与 HEAD 一致，改后跑 `v1.5-plan-auto-confirm`，`finally` 里从备份拷回并再次比对 HEAD | 见下表，三处都被对应用例抓到，跑完工作树干净（实测） |
+| 一键撤销 | 读 `revokeManagerAuthorizations`：它遍历 `AUTO_POLICY_KEYS` 关闭全部自动动作开关 | 新开关已在清单里，「撤销自动管理权限」会连计划自动确认一起关掉（读代码得出；对应既有用例的撤销 patch 期望已补这个键） |
+| 全量回归 | 没有重跑 | 上面那次在 `c215b9c` 上、0 失败；之后只有证据文档的三笔提交，不含源码与用例 |
+
+| 变异 | 抓到它的用例 |
+|---|---|
+| 带目标提案也自动确认 | B1、B7 |
+| 确认人写成 `ceo` | A1、C1 |
+| 去掉计划宣称核对 | F1、F2、F5 |
+
+没有产生修正提交。
