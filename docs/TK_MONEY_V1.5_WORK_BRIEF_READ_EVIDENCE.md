@@ -12,9 +12,9 @@
   4. `0c8ad86` test(v1.5): add work brief read cases for wake rendering, project state, briefs tool and retro
   5. `3d0a5d4` docs(v1.5): record work brief read evidence for spec sections, cases, sizes and mutation results
   6. `e8ad941` fix(v1.5): keep self-report in compact briefs, count repeated issues per round and tighten brief tool guard（集成复核修正，见 §8）
-  7. （§8 的结果回填提交）
+  7. `5eb4888` docs(v1.5): record the integrator review and full regression of the work brief read package（§8）
 
-改动规模：16 个文件，+1491 / −21 行（不含 `node_modules`，含两个新测试文件 890 + 80 行）。2026-12-26 已推送到 origin 同名分支（八个包分支一起推的）；未合并进 dev。
+改动规模：16 个文件，+1491 / −21 行（不含 `node_modules`，含两个新测试文件 890 + 80 行）。2026-12-26 已推送到 origin 同名分支；同日随能力解锁批次合并进 dev，合并过程、一次集成修复与合并树上的两轮全量见 `docs/TK_MONEY_V1.5_CAPABILITY_UNLOCK_INTEGRATION_RECORD.md`。
 
 ## 2. 规格 §2 各条落点
 
