@@ -10,9 +10,11 @@
   2. `66fef5b` feat(v1.5): attach latest member work briefs to manager event wake rendering
   3. `adc4804` feat(v1.5): add deterministic work briefs section to retrospectives and render it after workflow
   4. `0c8ad86` test(v1.5): add work brief read cases for wake rendering, project state, briefs tool and retro
-  5. （本文件的结果回填提交）
+  5. `3d0a5d4` docs(v1.5): record work brief read evidence for spec sections, cases, sizes and mutation results
+  6. `e8ad941` fix(v1.5): keep self-report in compact briefs, count repeated issues per round and tighten brief tool guard（集成复核修正，见 §8）
+  7. （§8 的结果回填提交）
 
-改动规模：16 个文件，+1491 / −21 行（不含 `node_modules`，含两个新测试文件 890 + 80 行）。未 push、未合并。
+改动规模：16 个文件，+1491 / −21 行（不含 `node_modules`，含两个新测试文件 890 + 80 行）。2026-12-26 已推送到 origin 同名分支（八个包分支一起推的）；未合并进 dev。
 
 ## 2. 规格 §2 各条落点
 
@@ -146,3 +148,77 @@
 6. **损坏 `brief_json` 的处理**：`latestBriefSummaries`/`collectWakeTaskBriefs`/`get_task_briefs`/复盘收集里解析失败一律按「没有这条简报」处理（不报错、不冒充），`briefCount`/`total` 按 SQL 计数（含损坏行）；不变量 7 的保守读法。
 7. **manager-read-tools.ts（六处登记之⑤）**：读代码核对它没有写死的工具清单（走 `MANAGER_READ_TOOL_IDS` + 注册表），登记 ① 后自动放行，因此该文件无改动。
 8. **F4 既有断言的收窄**（见 §4）：规格 §5 未列这一条，但新增工具名必然与「id 不含 brief」冲突；按用例原意（无修改/删除入口）最小改动并留注释，请复核。
+
+## 8. 集成复核（2026-12-26）
+
+复核对象：工人头 `3d0a5d4`。复核修正提交 `e8ad941`（代码 + 用例 + 规格文字），复核记录为本节。
+
+### 8.1 复核做了什么（实测）
+
+- 提交结构：五笔线性提交，父提交依次相接，没有带进 `node_modules` 软链；新增行里没有本机路径与真实项目 id。
+- 读实现对照规格 §2 逐条核对；四个定向组在工人头上自跑：`v1.5-work-brief-read v1.5-work-brief bot-manager-events bot-manager-read-tools manager-event-recovery`（82 条）、`bot-manager-runtime bot-management-turn bot-manager-policy bot-management-tools bot-manager-actions`（78 条）、`management-tools manager-read-tools structured-repair okr retro-memory-file`（104 条）、`src/renderer/src`（78 文件 / 675 条），全部通过，与 §5 的数字一致。
+- 先写探针用例、在未改动的实现上跑，再修（用例在「R 集成复核补充」一组）：
+  - R1（规格 A8）事件指向别的项目的任务 → 未改动时就不附，检查本身有效；问题是此前没有任何用例钉着它。规格 §2.1 写了这条要求、§3 却没配用例，是规格的漏洞，已补。
+  - R2（规格 A9）停止原因 700 字 → **未改动时失败**：紧凑版的 600 字全部被事实段占满，成员自述整个被截掉（任务的错误信息很长时会出现）。
+  - R3（规格 D2 的另一半）一轮里报两个阻塞 → **未改动时失败**：复盘把它算成「同类问题出现 2 次」，与「反复出现」的本意不符。
+- `pnpm run typecheck`（node 与 web）通过；`pnpm run build` 通过；`git diff --check` 干净。
+
+### 8.2 修正（`e8ad941`）
+
+| 处 | 改动 | 用例 |
+|---|---|---|
+| 唤醒紧凑版 `renderWorkBriefCompact` | 事实段的停止原因与宿主说明各截到 120 字并带省略号，成员自述不再被挤掉 | R2 |
+| 复盘「同类问题反复出现」 | 按轮次计：同一轮里同类问题出现多次只算一轮；文案改成「同类问题反复出现（达到 2 轮）的任务」与「阻塞在 2 轮里出现」。问题类型分布那一行仍按条数计 | R3、D2 |
+| 结果措辞 | 复盘第 1 行改用 shared 的 `WORK_BRIEF_OUTCOME_LABELS`（「结果不确定」）；第一包接手提示词里那份逐字相同的私有标签改为引用同一个常量（行为不变）。§7 第 4 条的措辞差异由此解决，规格 §2.4 同步更正 | R4：复盘、唤醒紧凑版、任务摘要行三处同源（后者经 `buildManagerPrompt` 走到提示词文本） |
+| 第一包 F4 | 不再跳过 `get_task_briefs`，改成断言「id 带 brief 的管家工具必须是只读，而且只有它一个」——比原来更强，不是放宽 | F4 |
+| 规格 | §2.1 补事实段上限；§2.4 更正措辞与计法；§3 补 A8 / A9 / D2b；变异表补 M11–M13 | — |
+
+随措辞更新的既有用例：D1、D2（文案）；`RetroList.test.ts` 里的一行手写样例（界面用例的夹具，不钉生成器的措辞）。
+
+### 8.3 变异抽查（集成方，锚点自己选）
+
+脚本与工人同一套纪律（先核对目标文件 md5 等于 HEAD，备份 → 变异 → 跑 → 从备份拷回 → 比对 md5，备份只在脚本退出时清理），在 `e8ad941` 上跑：
+
+| 编号 | 变异 | 抓到它的用例 | 结果 |
+|---|---|---|---|
+| MA1 | 去掉 `payload.taskId` 分支的项目归属检查 | R1 | CAUGHT |
+| MA2 | 去掉 `ref` 分支的项目归属检查 | R1 | CAUGHT |
+| MB | 同类问题改回按条数计 | R3 | CAUGHT |
+| MC | 事实段不设上限 | R2 | CAUGHT |
+| MD | 复盘的结果措辞另写一套 | D1、R4 | CAUGHT |
+| ME | `get_task_briefs` 的 risk 改成 `propose` | C5、F4，另有 `bot-manager-read-tools.test.ts` 的一条 | CAUGHT |
+| MF | 反复出现的门槛改成 1 轮 | D2、D3、R3 | CAUGHT |
+| MG | 任务行文本不带简报 | B4、B5、R4 | CAUGHT |
+| MI | `limit` 越界不拒 | C2 | CAUGHT |
+| MJ | 同一任务多条事件不去重 | A2 | CAUGHT |
+| MK | 超过 5 个任务照附、不列溢出 | A4 | CAUGHT |
+
+ME 的第一次写法有误：给工具加了一个重复的 `risk` 键，后一个把前一个盖掉，等于没变异，跑出来是「存活」；改成真正改掉 `risk` 的写法后重跑被抓到。那一轮不计。
+
+### 8.4 §7 解读与待确认的处置
+
+第 1 条（唤醒简报段的位置）→ 接受；第 2 条（轮次口径）→ 接受；第 3 条（任务行里的事实子段）→ 接受；第 4 条（`uncertain` 的措辞）→ 已统一，见 8.2；第 5 条（`total` 的语义）→ 接受；第 6 条（损坏的 `brief_json`）→ 接受；第 7 条（`manager-read-tools.ts` 无写死清单）→ 读代码核对属实；第 8 条（F4 的收窄）→ 改成更强的断言，见 8.2。
+
+### 8.5 全量回归
+
+在 `e8ad941` 的冻结树上（跑之前与跑之后工作树都没有未提交改动；磁盘守护未触发；0 条 ENOSPC；04:34–04:51，992 秒）：
+
+| 项 | 结果 |
+|---|---|
+| 测试文件 | 375 个：371 通过 / 4 跳过 |
+| 用例 | 3497 条：3489 通过 / 8 跳过 / **0 失败** |
+
+与第一包的最终全量（`7c966b1`：373 文件 / 3461 条）相比正好 +2 文件 +36 条，就是本包的两个新测试文件（`v1.5-work-brief-read.test.ts` 33 条，含复核补充的 4 条；`RetroList.test.ts` 3 条），别处无增减。
+
+这是管家线自己那棵树上的全量：这条线从组队包的分支头长出来，不含 dev 后来合入的聊天输入框与交接压缩那 13 个提交。合进 dev 之后要在合并出的树上再跑一次。
+
+### 8.6 复核留下的观察（没有改）
+
+- **每回合提示词的体积**：`get_project_state` 的任务摘要每回合预取，最坏情况（30 个任务各带一条满额简报）任务清单部分从约 3500 字符涨到约 27600 字符（§5 的 B5 实测）。真实项目里带简报的任务通常远少于 30 个、自述也短，但这是一个真实的成本项。按「测试阶段先充分论证能力」的方向没有收紧；真机上如果管家回合明显变慢，可以改成只给最新简报里有未解决问题、或结果不是成功的任务带摘要。
+- **`get_task_briefs` 的回喂上限**：只读结果回喂模型时既有 24000 字符上限，满额简报下默认 10 条可能触顶被截（从新到旧，丢的是最旧的），模型可以调小 `limit`。
+- **任务卡的结果文案**：第一包的 `WorkBriefCard` 对 uncertain 仍显示「不确定」，没有动（界面文案，不在本包范围）；管家与复盘三处已是同一份标签。
+- **任务数极大时的查询**：`latestBriefSummaries` 把项目下全部任务 id 拼进 `IN (…)`（不只是取前 30 条），任务数超过 SQLite 的变量上限（node:sqlite 默认 32766）时 `get_project_state` 会出错。现阶段不会遇到，记为已知上限。
+
+### 8.7 未验证范围
+
+- 真实模型与真机：未做（同 §7 第一条，按规格 §6.6 的清单）。
