@@ -1,6 +1,6 @@
 # 管家任务级运行控制：改派与取消 规格 V0.1
 
-状态：规格定稿，待开发。开发基线：默认值包（`docs/TK_MONEY_V1.5_MANAGER_DEFAULTS_SPEC_V0.1.md`）落地后的分支头。本文行号以 dev `d732fc4` 为参照；组队包与默认值包会让 manager-* 文件的行号偏移，动手前以实际代码为准。
+状态：规格定稿，待开发。开发基线：计划自动确认包（`docs/TK_MONEY_V1.5_PLAN_AUTO_CONFIRM_SPEC_V0.1.md`）落地后的分支头。本文行号以 dev `d732fc4` 为参照；组队包、默认值包、费用授权包与计划自动确认包会让 manager-* 文件的行号偏移，动手前以实际代码为准。
 
 ## 0. 一页看懂
 
@@ -138,13 +138,17 @@ payload：`{ taskId, reason }`。tier `pre_authorized`。预检口径同 §2.2�
 
 `ManagerPolicy` 加两个可选键 `autoReassignTasks`、`autoCancelTasks`，默认 true（与默认值包的方向一致：Manager 的自动动作默认解锁）。接通三处，做法与组队包的 `autoTeamMemberLifecycle` 相同：持久化读写（`db/manager-policy.ts`）、IPC `.strict()` schema（`bot/manager-settings-service.ts`）、界面 `AUTO_POLICY_KEYS` 与 `MANAGER_POLICY_META`（`renderer/src/lib/manager-settings-helpers.ts`）。
 
+读取规则与默认值包、计划自动确认包的 `autoConfirmPlan` 一致：没有设置记录取默认；合法记录按存值，旧记录缺这两个键读作 `true`；记录损坏按最小权限，即 `false`。
+
 - label：`允许 Manager 改派任务`、`允许 Manager 取消任务`
 - impact：
   - 改派：`默认开启。Manager 可以把任务改派给其他成员：待办任务直接换归属；进行中的任务会先登记改派、再停止原执行，停止确认后由新成员接手。停止未确认时任务进入「需要你处理」。关闭时由你在任务卡上手动指派。`
   - 取消：`默认开启。Manager 可以取消任务：进行中的任务先停止原执行，停止确认后才取消。取消必需质检或发布类任务时会在回复里标出。关闭时由你手动取消。`
 - 判定：`preAuthorizedDenial` 加两个 case，开关关着时返回拒绝理由。
 
-默认值包会把 `MANAGER_ENABLE_META.impact` 写成「自动动作（派发、重排、复审、恢复、组队）默认可用，可在下方逐项关闭」。本包把改派、取消加进这个清单。
+默认值包会把 `MANAGER_ENABLE_META.impact` 写成「自动动作（派发、重排、复审、恢复、组队）默认可用，可在下方逐项关闭」。本包把改派、取消加进这个清单（计划自动确认包会把「计划自动确认」也加进去，接在它后面）。
+
+计划自动确认包落地后，管家提交的纯任务计划会立即创建任务并进入调度；改派与取消对这类任务同样适用，不需要特殊处理。
 
 ### 2.5 提示词（`manager-runtime.ts`）
 
