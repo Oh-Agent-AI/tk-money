@@ -159,6 +159,12 @@ function runningRun(store: AdeStore, taskId: string): { id: string } {
   return { id: run!.id }
 }
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是任务控制（停止 / 改派 / 取消）的机制本身——夹具照 native-session-executor.test.ts 写，
+// 假驱动没有实现探测协议；显式 off 恢复改动前路径，验证记录沿用夹具里手工种下的那条。
+// 车道选择与自动握手本身由 v1.5-host-policy-defaults 与 rel-06 的用例覆盖。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('B 共享停止件 stopTaskWorkAndWait（V1.5 任务控制 §3.B）', () => {
   it('B1 没有进行中运行：返回 no_active_run，停止函数未被调用', async () => {
     const fx = setup()

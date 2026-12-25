@@ -225,6 +225,12 @@ function runningRunId(store: AdeStore, taskId: string): string {
   return run!.id
 }
 
+// V1.5 宿主策略默认解锁：选择策略未设置已是产品默认打开，执行前会做真实握手探测。
+// 本文件验证的是任务控制（停止 / 改派 / 取消）的机制本身——夹具照 native-session-executor.test.ts 写，
+// 假驱动没有实现探测协议；显式 off 恢复改动前路径，验证记录沿用夹具里手工种下的那条。
+// 车道选择与自动握手本身由 v1.5-host-policy-defaults 与 rel-06 的用例覆盖。
+process.env.ADE_NATIVE_SESSION_HOST_SELECTION = 'off'
+
 describe('C reassign_task 改派（V1.5 任务控制 §3.C）', () => {
   it('C1 待办任务：applied，归属换成新成员，grants 只剩新成员，交接一条，停止函数未被调用，任务仍是 todo', async () => {
     const store = new AdeStore(':memory:')
