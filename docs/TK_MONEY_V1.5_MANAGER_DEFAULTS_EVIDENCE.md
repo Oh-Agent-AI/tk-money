@@ -224,3 +224,21 @@ E4 说明：常量在 utility 侧，renderer 的 tsconfig 范围不含 `src/util
 5. **A2 / E4 的落点**：A2 的三个函数是 renderer 侧 helper，用例放在界面文件；E4 常量在 utility 侧，界面用例不 import（tsconfig.web 不含 src/utility），逐字断言落在 utility 用例 + 组队包 C6 双处。若希望 E4 也有界面文件内的断言，需要引入跨层 import，本包选择不做。
 6. **B2 容器非法时 enabled 仍按存值**：规格 §3 B2 明确要求（「enabled 仍按存值」），与「整个策略按最小权限」并存——策略最小、enabled 照读。
 7. **既有 IPC 写点 `PROJECT_MANAGER_ENABLED_SET { enabled: true }` 在默认项目上是幂等写**（revision +1、无字段变化审计）：既有用例如此使用，本包未改该入口语义。
+
+## 10. 集成方复核（在 `0745119` 上）
+
+| 项 | 怎么做的 | 结果 |
+|---|---|---|
+| 提交面 | 读 `5cf63fe..0745119` 的全部非测试改动；对新增行扫描本机路径与真实项目 id | 生产代码 8 个文件加两份文档，方向与规格 §2 一致：产品默认与最小权限基底分开，解锁值没有写进 `DEFAULT_MANAGER_POLICY`，受保护操作的约定原样；扫描无命中 |
+| 既有用例处置 | 读策略类用例的改动（默认全关 → 最小权限夹具、组队开关默认 → 显式关闭夹具） | 验证「被拒时行为」的用例改成了显式关闭的夹具，断言未放宽 |
+| 定向自跑 | `pnpm test v1.5-manager-defaults v1.5-team-lifecycle manager-settings manager-policy bot-manager manager-defaults-ui` | 15 个文件、145 条用例全部通过（实测） |
+| 变异抽查 | 三处，脚本先核对目标文件与 HEAD 一致，改后跑用例，`finally` 里从备份拷回并再次比对 HEAD | 见下表；三处都被对应用例抓到，跑完工作树干净（实测） |
+| 全量回归 | 没有重跑 | §7 是工人在这棵树上的一次全量；合并进 dev 时还要在合并后的树上再跑一次 |
+
+| 变异 | 抓到它的用例 |
+|---|---|
+| `DEFAULT_MANAGER_ENABLED` 改回 `false` | A1、A4、C4、C11、D1–D5（9 条失败） |
+| 旧记录缺 `autoTeamMemberLifecycle` 键时读作 `false` | A5 |
+| 核对说明原文被改 | E4 |
+
+没有产生修正提交。合并前待办：在合并后的树上跑全量；组队包与交接压缩包证据文档里「未合并」的状态行随那次合并更新。
