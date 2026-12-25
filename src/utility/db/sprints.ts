@@ -8,6 +8,7 @@ import type {
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { rowToSprint, rowToSprintSnapshot, rowToTask } from './rows'
 import { getLinkedAssetsRaw } from './assets'
+import { teardownWorkflowStateOnTaskCancel } from './task-lifecycle'
 import type { AdeStore } from './store'
 
 // ==================== Sprints & Snapshots ====================
@@ -300,6 +301,14 @@ export function closeSprint(
              WHERE task_id = ? AND kind = 'publish_confirm' AND status IN ('pending', 'approved')`
           )
           .run(now, task.id)
+        // 审查修正（E2E-23）：周期结算按「取消」处置与状态流转取消共用同一套工作流收口——
+        // 否则任务随周期取消后，它停在审批的确认卡仍可被人批准并「接受」。
+        teardownWorkflowStateOnTaskCancel(store, {
+          projectId: sprint.projectId,
+          taskId: task.id,
+          reason: '任务随周期结算取消，工作流审批自动失效',
+          now
+        })
         store.recordActivity({
           projectId: sprint.projectId,
           accountTrackId: task.accountTrackId,

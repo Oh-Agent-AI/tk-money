@@ -41,7 +41,8 @@ import type {
 } from '../agent-session/session-handle'
 import { confirmCostAuthorization } from '../db/cost-authorization'
 import { recordRuntimeAdapterObservation } from '../db/runtime-adapter-observations'
-import { workflowCancelRequested } from '../db/workflow-runs'
+import { workflowCancelRequested, workflowRunBatchStatus } from '../db/workflow-runs'
+import { createSprint, closeSprint } from '../db/sprints'
 import { AdeStore } from '../db/store'
 import { AdeMcpHost } from '../mcp/ade-mcp-host'
 import type { AdeBotToolHandlers } from '../mcp/bot-tools'
@@ -1100,6 +1101,51 @@ describe('05D D4 · 复审修正 D4-01：状态回写维护确认卡（经启动
       })
       expect(invalidationAudits(fx)).toHaveLength(1)
       expect(() => resolveApproval(fx.store, card.id, 'approved')).toThrow('已失效')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('周期结算按「取消」处置同样作废工作流审批并取消运行（E2E-23）', async () => {
+    const fx = await setupControls()
+    try {
+      const { task, assoc } = await parkedTrackedRun(fx, 'd4-sprint-cancel')
+      sync(fx)
+      const card = fx.store.listApprovals(fx.projectId)[0]!
+      const sprint = createSprint(fx.store, {
+        projectId: fx.projectId,
+        name: '周期一',
+        goal: '核查',
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+        taskIds: [task.id]
+      })
+      closeSprint(fx.store, { sprintId: sprint.id, dispositions: { [task.id]: 'cancel' }, nextSprint: null, actor: 'user' })
+      expect(fx.store.getApproval(card.id)).toMatchObject({
+        status: 'invalidated', invalidatedReason: expect.stringContaining('周期结算')
+      })
+      expect(invalidationAudits(fx)).toHaveLength(1)
+      expect(() => resolveApproval(fx.store, card.id, 'approved')).toThrow('已失效')
+      expect(fx.store.getTask(task.id)!.status).toBe('cancelled')
+      await waitFor(() => workflowRunBatchStatus(fx.store, assoc.runId) === 'cancelled')
+    } finally {
+      fx.dispose()
+    }
+  })
+
+  it('原始状态写入取消同样作废工作流审批并取消运行（E2E-24）', async () => {
+    const fx = await setupControls()
+    try {
+      const { task, assoc } = await parkedTrackedRun(fx, 'd4-raw-cancel')
+      sync(fx)
+      const card = fx.store.listApprovals(fx.projectId)[0]!
+      fx.store.updateTaskStatus(task.id, 'cancelled')
+      expect(fx.store.getApproval(card.id)).toMatchObject({
+        status: 'invalidated', invalidatedReason: expect.stringContaining('任务已取消')
+      })
+      expect(invalidationAudits(fx)).toHaveLength(1)
+      expect(() => resolveApproval(fx.store, card.id, 'approved')).toThrow('已失效')
+      await waitFor(() => workflowRunBatchStatus(fx.store, assoc.runId) === 'cancelled')
     } finally {
       fx.dispose()
     }

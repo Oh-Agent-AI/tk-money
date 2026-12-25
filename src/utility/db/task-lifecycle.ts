@@ -860,6 +860,32 @@ export function workflowAcceptanceRejectionReason(store: AdeStore, task: Task): 
 
 // ==================== Task State Machine ====================
 
+/**
+ * 任务取消时对名下工作流状态的统一收口（审查修正）：transitionTask、updateTaskStatus、
+ * closeSprint 三条取消路径共用同一套语义，杜绝「任务已取消而确认卡仍在等人」的误导性收口。
+ * 先作废本任务名下待裁决的工作流确认卡（审计 actor 与既有口径一致为 system），
+ * 再把取消意图落库并通知本进程推进中的协调器立刻停止；历史终态运行不动。
+ */
+export function teardownWorkflowStateOnTaskCancel(
+  store: AdeStore,
+  input: { projectId: string; taskId: string; reason: string; now: string }
+): void {
+  invalidateMatchingWorkflowDecisionApprovals(store, {
+    projectId: input.projectId,
+    reason: input.reason,
+    actor: 'system',
+    shouldInvalidate: (approval) => approval.taskId === input.taskId
+  })
+  const task = store.getTask(input.taskId)
+  if (!task || !declaresWorkflowExecution(store, task)) return
+  const cancelledRuns = cancelWorkflowRunsOfTask(store, input.taskId, { now: input.now })
+  notifyWorkflowRunsCancelled(
+    store,
+    input.projectId,
+    cancelledRuns.map((run) => run.id)
+  )
+}
+
 export function transitionTask(store: AdeStore, input: TransitionTaskInput): Task {
   const existing = store.getTask(input.taskId)
   if (!existing) {
@@ -1119,24 +1145,13 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
         )
         .run(now, existing.id)
 
-      // FIX-06：与停靠点变化共用同一套失效与审计函数；选择范围仍是本任务名下的待裁决卡（actor 保持 system）
-      invalidateMatchingWorkflowDecisionApprovals(store, {
+      // FIX-06 + 审查修正：取消收口抽成共享函数，与 updateTaskStatus / closeSprint 的取消共用同一套语义
+      teardownWorkflowStateOnTaskCancel(store, {
         projectId: existing.projectId,
+        taskId: existing.id,
         reason: '任务已取消，工作流审批自动失效',
-        actor: 'system',
-        shouldInvalidate: (approval) => approval.taskId === existing.id
+        now
       })
-
-      // 05D D2：任务取消传导到它名下还没结束的工作流运行——先把取消意图落库（含暂停与旧修订），
-      // 再让本进程里推进它们的协调器立刻停止。历史终态不动。
-      if (declaresWorkflowExecution(store, existing)) {
-        const cancelledRuns = cancelWorkflowRunsOfTask(store, existing.id, { now })
-        notifyWorkflowRunsCancelled(
-          store,
-          existing.projectId,
-          cancelledRuns.map((run) => run.id)
-        )
-      }
     }
 
     if (toStatus === 'done' && (existing.taskType === 'research' || existing.taskType === 'content')) {
@@ -1273,65 +1288,82 @@ export function reviewTask(store: AdeStore, input: ReviewTaskInput): Task {
   if (input.decision === 'reject') {
     const feedback = rejectFeedback
 
-    return withTransaction(store, () => {
-      const current = store.getTask(existing.id)
-      if (!current) throw new Error(`Task not found: ${existing.id}`)
-      validateReviewBeforeCommit(store, input, current, actor)
+    // 审查修正（E2E-26）：与批准分支一致——事务内复核拒绝（另一窗口先改了状态或候选）也要
+    // 留 task.review_blocked 审计，而不是只把错误抛回给提交退回的那一个窗口。
+    try {
+      return withTransaction(store, () => {
+        const current = store.getTask(existing.id)
+        if (!current) throw new Error(`Task not found: ${existing.id}`)
+        validateReviewBeforeCommit(store, input, current, actor)
 
-      // Back to todo, not a phantom `running` state. The caller decides whether a retry actually started.
-      const rejected = store.db
-        .prepare(
-          `UPDATE tasks
-           SET status = 'todo',
-               review_feedback = ?,
-               blocked_reason = NULL,
-               completed_at = NULL,
-               updated_at = ?
-           WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
-        )
-        .run(feedback, now, existing.id, input.candidateArtifactId ?? null)
-      if (Number(rejected.changes) !== 1) {
-        throw new Error(
-          `${REVIEW_CANDIDATE_CHANGED_PREFIX}退回提交时任务状态或候选已变化，本次退回未生效，请刷新后重试`
-        )
-      }
-
-      const updated = store.getTask(existing.id)!
-      // V1.5-02：退回时记录被退回的候选版本，旧报告只存历史；返工后的新候选须重新走检查与验收
-      const rejectedCandidate = existing.targetArtifactId
-        ? store.getAsset(existing.targetArtifactId)
-        : null
-      const rejectionActivity = store.recordActivity({
-        projectId: updated.projectId,
-        accountTrackId: updated.accountTrackId,
-        taskId: updated.id,
-        actor,
-        action: 'task.review_rejected',
-        eventType: 'review_rejected',
-        decision: 'blocked',
-        reason: `验收退回，任务回到待开始以便重新执行：${feedback}`,
-        before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
-        after: {
-          status: updated.status,
-          reviewFeedback: updated.reviewFeedback,
-          rejectedArtifactId: existing.targetArtifactId,
-          rejectedArtifactVersionNo: rejectedCandidate?.versionNo ?? null
+        // Back to todo, not a phantom `running` state. The caller decides whether a retry actually started.
+        const rejected = store.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'todo',
+                 review_feedback = ?,
+                 blocked_reason = NULL,
+                 completed_at = NULL,
+                 updated_at = ?
+             WHERE id = ? AND status = 'review' AND target_artifact_id IS ?`
+          )
+          .run(feedback, now, existing.id, input.candidateArtifactId ?? null)
+        if (Number(rejected.changes) !== 1) {
+          throw new Error(
+            `${REVIEW_CANDIDATE_CHANGED_PREFIX}退回提交时任务状态或候选已变化，本次退回未生效，请刷新后重试`
+          )
         }
-      })
-      // D5-D：退回后保留可核实工作交接；同一退回事件重放不重复交接。
-      recordTaskHandoff(store, {
-        projectId: updated.projectId,
-        taskId: updated.id,
-        eventId: `review_rejected:${rejectionActivity.id}`
-      })
 
-      // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。
-      triggerWorkOrderRecheckForTask(store, updated.id, { now })
+        const updated = store.getTask(existing.id)!
+        // V1.5-02：退回时记录被退回的候选版本，旧报告只存历史；返工后的新候选须重新走检查与验收
+        const rejectedCandidate = existing.targetArtifactId
+          ? store.getAsset(existing.targetArtifactId)
+          : null
+        const rejectionActivity = store.recordActivity({
+          projectId: updated.projectId,
+          accountTrackId: updated.accountTrackId,
+          taskId: updated.id,
+          actor,
+          action: 'task.review_rejected',
+          eventType: 'review_rejected',
+          decision: 'blocked',
+          reason: `验收退回，任务回到待开始以便重新执行：${feedback}`,
+          before: { status: existing.status, reviewFeedback: existing.reviewFeedback },
+          after: {
+            status: updated.status,
+            reviewFeedback: updated.reviewFeedback,
+            rejectedArtifactId: existing.targetArtifactId,
+            rejectedArtifactVersionNo: rejectedCandidate?.versionNo ?? null
+          }
+        })
+        // D5-D：退回后保留可核实工作交接；同一退回事件重放不重复交接。
+        recordTaskHandoff(store, {
+          projectId: updated.projectId,
+          taskId: updated.id,
+          eventId: `review_rejected:${rejectionActivity.id}`
+        })
 
-      return updated
-    })
+        // M5-E：验收退回落回 todo 后触发确定性复查（delivery_rejected 检查）。
+        triggerWorkOrderRecheckForTask(store, updated.id, { now })
+
+        return updated
+      })
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      const current = store.getTask(existing.id) ?? existing
+      store.recordActivity({
+        projectId: current.projectId,
+        accountTrackId: current.accountTrackId,
+        taskId: current.id,
+        actor,
+        action: 'task.review_blocked',
+        eventType: 'review_blocked',
+        decision: 'blocked',
+        reason
+      })
+      throw err
+    }
   }
-
   // decision === 'approve'
   if (existing.taskType === 'publish') {
     const pubCountRow = store.db

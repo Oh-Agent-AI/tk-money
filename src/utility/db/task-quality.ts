@@ -11,6 +11,7 @@ import {
 } from '../../shared/review-quality'
 import { getLinkedAssetsRaw } from './assets'
 import { fileSha256Sync } from '../acceptance/content-acceptance'
+import { getTaskUnresolvedStopBlockReason } from './stop-block-guard'
 import { isPathReadable, newId, nowIso, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
 
@@ -195,6 +196,26 @@ export function bindTaskReviewCandidates(
       continue
     }
     if (latest?.status === 'cancelled' && latest.candidateKey === snapshot.key) continue
+    // 审查修正：候选换版要重开质检员时，若它停止未核实/在途未结算（REL-10），
+    // 整个换版绑定先不做（旧实例保持原状），等停止阻断解除后随下一次绑定重开——
+    // 否则会留下「实例已换绑、质检员仍 done」的半截状态，还会把停止中的任务改回可派工。
+    // 只拦「重开会真的改状态」的质检员（done/review）；进行中的质检员沿用原行为。
+    const reopenBlockReason =
+      reviewer.status === 'done' || reviewer.status === 'review'
+        ? getTaskUnresolvedStopBlockReason(store, reviewer)
+        : null
+    if (reopenBlockReason) {
+      store.recordActivity({
+        projectId: reviewer.projectId,
+        taskId: reviewer.id,
+        actor: 'host',
+        action: 'task.quality_review_rebind_blocked',
+        eventType: 'quality_review_rebind_blocked',
+        decision: 'blocked',
+        reason: reopenBlockReason
+      })
+      continue
+    }
     const now = nowIso()
     store.db.prepare("UPDATE task_review_instances SET status = 'superseded', updated_at = ? WHERE review_task_id = ? AND status = 'active'")
       .run(now, reviewer.id)
