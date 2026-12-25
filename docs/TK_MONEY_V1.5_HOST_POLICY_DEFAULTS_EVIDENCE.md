@@ -7,6 +7,7 @@
 
 - 开发基线：worktree `feat/v1.5-host-policy-defaults`（分支 `feat/v1.5-host-policy-defaults`），起点提交 `807a369`（= dev `dd05cf0` + 规格提交）。未合并其他分支。
 - 本包不改规格文档，不碰管家设置（`manager-policy.ts`）与设置界面，不动护照 fail-closed、付费车道门、启动授权清单、审批点、委派费用门禁、`ADE_NATIVE_SESSION_ALLOW_PAID_AUTOMATION`。
+- 提交说明（2026-12-26，推送前）：证据里两处本机临时路径的清理原本是最后一笔提交，现提前到引入它们的那一笔（`141765c`），其后的提交依次重放，哈希随之变化（用例修正 `a23315e`、D-03 `3849a70`、复核与全量 `efa5bed`）。重放后的文件树与改写前的头逐字节一致（树 `40d0db35`），本文记录的全量结果不受影响。
 
 ## 2. 改动文件（源码）
 
@@ -172,7 +173,7 @@ M1–M8 全部满足「应失败」。
 6. **B8 入口二改用独立夹具**：显式 off + 无验证记录时执行器按改动前口径拒绝（`needs_you`），比「off + 旧摘要记录」更能体现护栏；off + 旧记录时准入按改动前行为放行（准入读库里的记录，不比对当前指纹——读代码得出，改动前后一致）。
 7. **本机路径**：证据与代码注释不含本机绝对路径、真实项目 id。
 
-## 9. 追加：D-03 放开（用户 2026-12-25 确认，提交 `3a4b8ad`）
+## 9. 追加：D-03 放开（用户 2026-12-25 确认，提交 `3849a70`）
 
 用户在读完「D-03 不绕过任何费用门禁、只放宽一条路由检查」之后回复「付费任务自动走原生会话车道放开」。规格 §0、§2.1、§2.6、§3、§6 已同步，环境变量说明 `docs/TK_MONEY_HOST_ENV_SWITCHES.md` 同步。
 
@@ -184,7 +185,7 @@ M1–M8 全部满足「应失败」。
 | 用例 | `v1.5-host-policy-defaults.test.ts`：A2 改为新默认并补空串与未知取值；E1 改成三段（护照已验证时付费任务默认可选、护照未验证时照样被拒、显式 `0` 时仍被拦）。`rel-06-native-session-admission.test.ts`：「D-03 未决」用例改成显式 `0` 的夹具、断言不放宽，另加一条默认可选。`src/shared/__tests__/rel-06-capability-admission.test.ts`：纯函数「调用方未明确说可以」与「显式说不行」两种都拦 |
 | 不变的 | 能力护照 fail-closed、费用门禁与预算授权（规格 §2.6 不变量 2、5） |
 
-集成方在 `3a4b8ad` 上的验证（实测）：`pnpm test v1.5-host-policy-defaults rel-06-session-adapter-verification rel-06-native-session-admission rel-06-capability-admission v15-05d-d4-fingerprint v15-05d-d4-tool-registration planner-v02-fixes dsh-acp-antigravity` → 8 个文件 94 条全过；`pnpm run typecheck` 无错误；`pnpm run build` 通过；`git diff --check` 无输出。
+集成方在 `3849a70` 上的验证（实测）：`pnpm test v1.5-host-policy-defaults rel-06-session-adapter-verification rel-06-native-session-admission rel-06-capability-admission v15-05d-d4-fingerprint v15-05d-d4-tool-registration planner-v02-fixes dsh-acp-antigravity` → 8 个文件 94 条全过；`pnpm run typecheck` 无错误；`pnpm run build` 通过；`git diff --check` 无输出。
 
 变异抽查（实测；脚本先核对目标文件与 HEAD 一致，改后跑 `v1.5-host-policy-defaults`，`finally` 里从备份拷回并再次比对 HEAD，跑完 `git status` 干净）：
 
@@ -196,15 +197,15 @@ M1–M8 全部满足「应失败」。
 
 ## 10. 集成方复核与最终树的全量回归
 
-- **提交面**（读 `807a369..a98aacd` 的全部源码改动）：开关读取规则、回合额度与租约、交互会话前自动握手、管家建单的署名，方向与规格 §2 一致；新增行里没有本机路径与真实项目 id。
+- **提交面**（读 `807a369..a23315e` 的全部源码改动）：开关读取规则、回合额度与租约、交互会话前自动握手、管家建单的署名，方向与规格 §2 一致；新增行里没有本机路径与真实项目 id。
 - **§8 第 2 条（`docs/V1.5-dev-review.md` 未同步）处理正确**：它是主检出里的未跟踪文件，不属于本分支，不该在工人的工作树里改。
 - **§8 第 4 条（aa05 夹具钉在旧额度）接受**：那些用例验证的是续跑机制，默认值由 A3、D1 单独钉住。
 
-**最终树的全量回归**（§6 那次全量之后又有 `a98aacd` 的两条用例修正与 `3a4b8ad` 的 D-03，所以在最终树上重跑一次；实测）：
+**最终树的全量回归**（§6 那次全量之后又有 `a23315e` 的两条用例修正与 `3849a70` 的 D-03，所以在最终树上重跑一次；实测）：
 
 | 项 | 值 |
 |---|---|
-| 提交 | `3a4b8ad`（跑之前与跑之后工作树都没有未提交改动） |
+| 提交 | `3849a70`（跑之前与跑之后工作树都没有未提交改动） |
 | 结果 | 359 个文件：355 通过、4 跳过、0 失败；3310 条用例：3302 通过、8 跳过、0 失败 |
 | 耗时 | 878 秒；磁盘可用 6.7Gi，守护脚本没有触发，没有 ENOSPC |
 | 跳过 | 与 §6 相同的 4 个真机 / 真实运行时验收文件与 8 条环境条件跳过 |
