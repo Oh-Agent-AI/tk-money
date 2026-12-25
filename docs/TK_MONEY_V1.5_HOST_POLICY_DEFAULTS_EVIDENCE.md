@@ -113,8 +113,8 @@ pnpm test native-session-executor rel-05-native-resources rel-07-usage-budget ag
                               # 8 个文件 75 条通过
 pnpm test rel-04-ade-mcp bot-tools.test quote-reply-manager-control bot-action-mode d5-e-bot-closed-reopen v15-a1-orchestrator-session-config agent-session-run-ownership v15-05a-delegation-port v15-05d-d4-manager-controls
                               # 9 个文件 147 条通过（修掉 bot-tools 2 条默认值钉子后）
-pnpm run build                # 【待填：build 结果】
-git diff --check              # 【待填】
+pnpm run build                # 通过（主进程 / preload / renderer 全部构建成功）
+git diff --check              # 干净（无空白错误）
 pnpm test（全量，一次）        # 【待填：文件数/用例数/失败/跳过】
 ```
 
@@ -122,7 +122,27 @@ pnpm test（全量，一次）        # 【待填：文件数/用例数/失败/�
 
 ## 7. 变异检查（M1–M8）
 
-【待填：变异脚本与结果表】
+脚本（放在仓库外的临时目录，不入库）按任务书要求执行：
+
+1. 开跑前核对七个目标文件（两个策略文件、service.ts、session-adapter-verification.ts、manager-contracts.ts、manager-events.ts、operating-tools.ts）的 md5 与 HEAD（`83770e7`）一致，然后备份到仓库外的临时目录；
+2. 每个变异：从备份拷出后用文本替换写入单点变异 → 跑 `npx vitest run src/utility/__tests__/v1.5-host-policy-defaults.test.ts`（应失败的用例落在期望名单）→ 从备份拷回；
+3. 还原函数只拷贝不删除；脚本最后核对全部目标文件 md5 与备份一致、`git status` 目标文件干净，然后才删除备份目录（实测输出：「还原完成：全部目标文件 md5 与备份一致」「git 目标文件状态干净」「备份已清理」）；
+4. 每轮跑完目标套件后（脚本整体结束、树还原为 HEAD）重跑一次未变异树的目标套件确认全绿：24 条全过。
+
+每个变异只注入一处；除规格点名的用例外，其余失败的用例都是依赖同一默认值的连带用例（列在括号里），不属于放宽断言。
+
+| 编号 | 变异 | 实测失败用例（规格要求加粗） | 结论 |
+|---|---|---|---|
+| M1 | 三个工作流开关改回默认关（`enabledByDefault` 未设置返回 false） | **A1**、**C1**（连带 B1、C2、C3、C4） | 6 failed / 18 passed，应失败项都在 |
+| M2 | 选择策略改回默认关（未设置返回 `'off'`） | **A2**、**B3**（连带 B4–B7、E1、E2） | 8 failed / 16 passed，应失败项都在 |
+| M3 | 打开会话前不触发握手（`ensureSession` 的触发条件恒假） | **B5**（连带 B6、B7） | 3 failed / 21 passed |
+| M4 | 握手失败仍给常驻会话（`resolveSessionPersistence` 无条件 `persistent`） | **B6**（连带 B8） | 2 failed / 22 passed |
+| M5 | 选择策略 off 时仍然探测（`skipped_policy_off` 分支恒假） | **B8** | 1 failed / 23 passed |
+| M6 | 回合额度改回 4 / 6 / 120 秒 | **A3**、**D1**（连带 D3） | 3 failed / 21 passed |
+| M7 | 租约改回 5 分钟 | **A3**、**D2** | 2 failed / 22 passed |
+| M8 | 管家建单仍记在 CEO 名下（`proposeWorkOrder` 不传 `actor: 'manager'`） | **F1** | 1 failed / 23 passed |
+
+M1–M8 全部满足「应失败」。
 
 ## 8. 未验证范围与解读待确认
 
