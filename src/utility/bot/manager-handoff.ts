@@ -306,7 +306,8 @@ function latestReadableManagerTexts(
     if (page.length === 0) break
     for (let i = page.length - 1; i >= 0 && found.length < count; i--) {
       const message = page[i]
-      if (message.kind === 'text' && message.text.trim()) found.push(message)
+      // 只取管家的话：回合开始前 CEO 的新消息已经在库里，它不是「结论与决定」
+      if (message.kind === 'text' && message.role === 'bot' && message.text.trim()) found.push(message)
     }
     scanned += page.length
   }

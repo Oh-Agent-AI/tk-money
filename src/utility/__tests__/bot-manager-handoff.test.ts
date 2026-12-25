@@ -7,7 +7,7 @@ import type { OpenAgentSessionInput, RuntimeBinding } from '../../shared/contrac
 import { orchestratorContextKey } from '../../shared/orchestrator-audience'
 import { collectRecentWindow } from '../bot/context'
 import { interpretWithRuntime } from '../bot/conversation'
-import { appendBotMessage, appendBotText } from '../bot/messages'
+import { appendBotMessage, appendBotText, appendUserMessage } from '../bot/messages'
 import {
   detectManagerEngineHandoff,
   parseManagerHandoffSummary,
@@ -772,6 +772,24 @@ describe('交接摘要的受众（spec §7 C）', () => {
     expect(rows[0]!.audience).toBe('team')
     expect(rows[0]!.text).toContain('三条短片全部剪完')
     expect(rows[0]!.text).not.toContain('预算可以再加两百')
+  })
+
+  it('C4 兜底摘要只取管家的话：CEO 自己刚发的消息不进「最近结论与决定」', async () => {
+    const store = newStore()
+    const projectId = newProject(store, '交接C4')
+    store.updateAppSettings({ botSummarize: false })
+    seedOldSession(store, projectId, 'cli_dsh')
+    appendBotText(store, projectId, '结论：日预算先压到 $80，封面等 CEO 定')
+    // 真实流程里 CEO 的这条消息在回合开始前就已落库（sendCore 先追加用户消息，再做理解）
+    appendUserMessage(store, projectId, '我刚定的预算上限是多少？', 'team')
+    const fx = makePort(store, projectId, { reply: '{"reply":"回复"}' })
+
+    await runBotTurn(turnInput(store, fx.port, projectId))
+
+    const rows = summaryRows(store, projectId)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.text).toContain('【最近结论与决定】\n- 结论：日预算先压到 $80，封面等 CEO 定')
+    expect(rows[0]!.text).not.toContain('我刚定的预算上限是多少？')
   })
 })
 
