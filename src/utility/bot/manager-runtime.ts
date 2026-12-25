@@ -28,6 +28,7 @@ import { getManagerSettings } from '../db/manager-policy'
 import { listActiveBrowserSourceAuthorizations } from '../db/browser-source-authorizations'
 import { isSessionDriverRuntime } from '../agent-session/driver-factory'
 import { runStructuredCli } from '../runtime/cli-runner'
+import { recordManagerEngineHandoff } from './manager-handoff'
 import {
   loadManagementSkills,
   MANAGEMENT_SKILL_IDS,
@@ -466,6 +467,13 @@ export function createManagerTurnRunner(options: ManagerRuntimeOptions): {
         throw new Error(`运行时 ${input.binding.runtimeId} 不是外部推理 CLI，无法执行管理回合`)
       }
       const runtimeId = input.binding.runtimeId
+      // 审查特性：管家引擎切换时由宿主落交接摘要（进主聊天上下文 + 审计；
+      // 新引擎回合经既有回灌消费，Manager 自身也可见进展）
+      recordManagerEngineHandoff(options.store, {
+        projectId: input.projectId,
+        toRuntimeId: runtimeId,
+        actor: 'host'
+      })
       // 会话驱动 + 拿到了会话服务 + 没有注入一次性调用时，模型调用走常驻会话回合；
       // 其余情况照旧 runStructuredCli，现有测试和无会话驱动的运行时行为不变。
       const sessionPort =
