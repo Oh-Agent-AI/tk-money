@@ -402,6 +402,30 @@ export const ManagerActionSchema: z.ZodType<ManagerAction> = z.discriminatedUnio
     .strict(),
   z
     .object({
+      kind: z.literal('reassign_task'),
+      payload: z
+        .object({
+          taskId: z.string().min(1),
+          toMemberId: z.string().min(1),
+          reason: z.string().min(1),
+          handoffNote: z.string().optional()
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('cancel_task'),
+      payload: z
+        .object({
+          taskId: z.string().min(1),
+          reason: z.string().min(1)
+        })
+        .strict()
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('record_metrics'),
       payload: z
         .object({

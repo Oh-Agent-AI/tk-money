@@ -3,6 +3,7 @@ import type { CostSource } from './cost-authorization'
 import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
 import type { BotTurnMode } from './bot-turn-copy'
 import type { ReviewTarget } from './review-quality'
+import type { SanitizedWorkBriefSelfReport } from './work-brief'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
@@ -640,6 +641,12 @@ export interface TransitionTaskInput {
   reason?: string
   summary?: string
   bypassReason?: string
+  /**
+   * V1.5 工作简报：成员本轮的自述（已经宿主清洗），与 summary 同生同灭——执行器登记交付的
+   * 同一次流转带进来，经 noteTaskMemberWork 传给回合收口落进 brief_json。简报永远不影响交付：
+   * 不传、传 null 或清洗后为空都只影响自述状态，任务照常流转。
+   */
+  memberBrief?: SanitizedWorkBriefSelfReport | null
 }
 
 export interface ReviewTaskInput {
@@ -1874,6 +1881,11 @@ export interface RetroReport {
   workflow: RetroSection
   /** 目标设定：KR 是否定得过易、过难或口径有问题 */
   goalSetting: RetroSection
+  /**
+   * 工作简报（V1.5 第二包 §2.4）：周期内任务的成员自述问题统计，确定性生成、不调模型。
+   * 可选：第一包及更早落库的旧报告没有这个字段，界面照常渲染；问题计数出自成员自述，不是宿主事实。
+   */
+  workBriefs?: RetroSection
   /** 经验沉淀：CEO 确认复盘后写入项目记忆 */
   lessons: string[]
   /** Skill 修订建议：只是建议，需 CEO 批准后由人合入技能文件 */
@@ -1892,8 +1904,8 @@ export interface Retrospective {
   reviewNote: string | null
 }
 
-/** 项目记忆来源：ceo = CEO 交代，retro = 复盘确认写入 */
-export type ProjectMemorySource = 'ceo' | 'retro'
+/** 项目记忆来源：ceo = CEO 交代，retro = 复盘确认写入，manager = 管家自动写入（V1.5 管家写记忆） */
+export type ProjectMemorySource = 'ceo' | 'retro' | 'manager'
 
 /** 项目记忆的条数与字数上限（spec §6.1 / §6.2） */
 export const PROJECT_MEMORY_LIMITS = {
@@ -2085,6 +2097,11 @@ export interface PlanConfirmAttempt {
   deduplicated: boolean
   at: string
   dispatch: PlanConfirmDispatch | null
+  /**
+   * 确认人（V1.5 计划自动确认）：manager 表示管家提交时的宿主自动确认，
+   * user / ceo / 成员 id 表示 CEO 确认。旧记录没有这个字段，界面按「未记录」处理，不猜。
+   */
+  confirmedBy?: string | null
 }
 
 /** 计划确认的返回结果：既有字段保持兼容，新增字段来自实际写入与确认记录。 */

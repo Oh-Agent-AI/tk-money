@@ -370,6 +370,10 @@ describe('Manager 管理动作真实执行器', () => {
 
   it('request_approval 与 propose_memory 只给 CEO 发待办消息，不绕过门禁或直接写入记忆', async () => {
     const { store, projectId } = setup()
+    // 这两个动作不依赖 Manager 是否启用：显式关闭的对照下断言不变（§2.6）。
+    // V1.5 管家写记忆：propose_memory 的直接写入改为随 autoWriteMemory 开关，这里显式关闭作为对照（断言不动）；
+    // 默认（开关开启）写入的用例见 v1.5-manager-memory-write.test.ts A1。
+    updateManagerSettings(store, projectId, { enabled: false, policy: { autoWriteMemory: false } })
     const tool = createManagerActionTool({ store, projectId, policy: policy() })
     const approval = await tool.execute(
       envelope(

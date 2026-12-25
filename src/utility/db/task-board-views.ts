@@ -1,4 +1,5 @@
 import type { Task } from '../../shared/contracts'
+import { parseWorkBrief } from '../../shared/work-brief'
 import type {
   TaskBoardDependencyView,
   TaskBoardInputPortView,
@@ -391,6 +392,24 @@ function availableActionsOf(
   return actions
 }
 
+/** 看板摘要的工作简报计数与未解决问题标记（规格 §2.4）。旧回合 brief_json 为 NULL，不计入。 */
+function workBriefSummaryOf(store: AdeStore, taskId: string): { briefCount: number; hasOpenIssues: boolean } {
+  const countRow = store.db
+    .prepare('SELECT COUNT(*) AS n FROM member_work_turns WHERE task_id = ? AND brief_json IS NOT NULL')
+    .get(taskId) as { n?: unknown }
+  const briefCount = Number(countRow?.n ?? 0)
+  if (briefCount === 0) return { briefCount: 0, hasOpenIssues: false }
+  const latestRows = store.db
+    .prepare(
+      'SELECT brief_json FROM member_work_turns WHERE task_id = ? AND brief_json IS NOT NULL ORDER BY finished_at DESC, created_at DESC, id DESC LIMIT 1'
+    )
+    .all(taskId) as Array<{ brief_json?: unknown }>
+  const brief = parseWorkBrief(latestRows[0]?.brief_json == null ? null : String(latestRows[0]!.brief_json))
+  if (!brief) return { briefCount, hasOpenIssues: false }
+  const hasOpenIssues = (brief.selfReport?.issues.length ?? 0) > 0 || Boolean(brief.selfReport?.needsDecision?.trim())
+  return { briefCount, hasOpenIssues }
+}
+
 function buildSummary(
   store: AdeStore,
   task: Task,
@@ -418,6 +437,7 @@ function buildSummary(
     quality,
     decisionDetail: decision.satisfied ? null : decision.detail
   })
+  const workBrief = workBriefSummaryOf(store, task.id)
   return {
     summary: {
       taskId: task.id,
@@ -430,6 +450,8 @@ function buildSummary(
       primaryReason,
       discussionCount: countTaskDiscussions(store, task.projectId, task.id),
       handoffAvailable: hasTaskHandoff(store, task.projectId, task.id) || task.retryCount > 0 || Boolean(task.reviewFeedback?.trim()),
+      briefCount: workBrief.briefCount,
+      hasOpenIssues: workBrief.hasOpenIssues,
       checkedAt: nowIso()
     },
     decisionDetail: decision.satisfied ? null : decision.detail

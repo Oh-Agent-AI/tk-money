@@ -4,6 +4,7 @@ import type {
   TaskTimelinePageView
 } from '../../shared/team-contracts'
 import { TEAM_TIMELINE_PAGE_SIZE } from '../../shared/team-contracts'
+import { parseWorkBrief } from '../../shared/work-brief'
 import { matchesTaskTimelineFilter, taskAuditKind } from '../task-audit-kind'
 import { listAuditLogs } from './analytics'
 import { getTeamMessageById, listTaskMessageRows } from './team-collaboration'
@@ -48,7 +49,8 @@ export function getTaskTimeline(
   if (!id) throw new Error('taskId 必须是非空字符串')
   const task = store.getTask(id)
   if (!task || task.projectId !== project) throw new Error(`任务不存在或不属于当前项目：${id}`)
-  const filter: TaskTimelineFilter = options.filter && ['all', 'discuss', 'changes', 'quality', 'handoff'].includes(options.filter)
+  const filter: TaskTimelineFilter = options.filter &&
+    ['all', 'discuss', 'changes', 'quality', 'handoff', 'brief'].includes(options.filter)
     ? options.filter
     : 'all'
   const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? TEAM_TIMELINE_PAGE_SIZE)))
@@ -101,6 +103,37 @@ export function getTaskTimeline(
       sourceKind: audit.action,
       sourceId: audit.id,
       artifactRefs: []
+    })
+  }
+
+  // V1.5 工作简报：member_work_turns 里 brief_json 非空的行成为「简报」条目，与评论、系统行按时间混排。
+  // 迁移前的旧回合 brief_json 为 NULL，不产生简报条目（D4）。
+  for (const row of store.db
+    .prepare(
+      `SELECT t.id, t.member_id, t.finished_at, t.created_at, t.brief_json, m.display_name AS member_display_name
+        FROM member_work_turns t
+        LEFT JOIN team_members m ON m.id = t.member_id
+        WHERE t.task_id = ? AND t.brief_json IS NOT NULL
+        ORDER BY t.finished_at ASC, t.created_at ASC`
+    )
+    .all(id) as SqlRow[]) {
+    if (!matchesTaskTimelineFilter('brief', filter)) continue
+    const brief = parseWorkBrief(row.brief_json == null ? null : String(row.brief_json))
+    items.push({
+      sourceKey: `brief:${String(row.id)}`,
+      kind: 'brief',
+      timestamp: String(row.finished_at ?? row.created_at),
+      authorLabel: row.member_display_name == null ? '成员' : String(row.member_display_name),
+      authorMemberId: String(row.member_id),
+      body: brief ? `工作简报：${brief.outcome}` : '工作简报',
+      taskId: id,
+      messageId: null,
+      replyToId: null,
+      originSurface: 'activity',
+      sourceKind: 'member_work_brief',
+      sourceId: String(row.id),
+      artifactRefs: [],
+      workBrief: brief
     })
   }
 

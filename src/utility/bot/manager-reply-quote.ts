@@ -54,7 +54,8 @@ function quoteFromTask(store: AdeStore, projectId: string, taskId: string): stri
     .prepare(
       `SELECT turn_id FROM manager_action_ledger
         WHERE project_id = ? AND target_ref = ?
-          AND action_kind IN ('dispatch_task', 'assign_member_work', 'review_delivery', 'resolve_blocker')
+          AND action_kind IN ('dispatch_task', 'assign_member_work', 'review_delivery', 'resolve_blocker',
+            'reassign_task', 'cancel_task')
         ORDER BY created_at ASC`
     )
     .all(projectId, taskId) as Array<{ turn_id?: string | null }>

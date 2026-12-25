@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ConversationInterpreter } from '../bot/conversation'
 import { createBotRuntime } from '../bot/runtime'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { getToolSpec } from '../tools/tool-registry'
@@ -31,6 +32,8 @@ function setupProject(store: AdeStore): string {
     budgetDailyUsd: 50,
     budgetMonthlyUsd: 500
   })
+  // 「记住：」是经典路径命令：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, project.id, { enabled: false })
   return project.id
 }
 

@@ -55,6 +55,8 @@ function makeStore(): { store: AdeStore; dir: string; projectId: string; manager
   dirs.push(dir)
   const store = trackStore(new AdeStore(join(dir, 'store.sqlite')))
   const projectId = store.createProject({ name: 'A1 总控', category: '玩具' }).id
+  // 会话驱动接线用例默认走经典路径；需要 Manager 的用例各自显式开启（§2.6）
+  updateManagerSettings(store, projectId, { enabled: false })
   ensureDefaultTeam(store, projectId)
   const managerId = listTeamMembers(store, projectId).find((member) => member.kind === 'manager')!.id
   return { store, dir, projectId, managerId }

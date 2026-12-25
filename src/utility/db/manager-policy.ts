@@ -1,13 +1,21 @@
 /**
- * Manager 项目级设置持久化（SPEC V1.1 §5）。
+ * Manager 项目级设置持久化（SPEC V1.1 §5；V1.5 Manager 能力默认解锁规格 §2.1）。
  *
  * 复用既有 app_settings 表，按项目存一条 JSON：key = manager_settings:<projectId>。
- * 默认 enabled=false、策略全关（最小权限）。任何解析失败或非法字段都退回最严格取值，
- * 绝不放宽权限。
+ * 产品默认（没有设置记录的项目）是「能力解锁」：启用 Manager、自动动作全开、
+ * 恢复 3 次 / 新增任务 20 个。保存过设置的项目严格按存值；记录损坏、项目归属无效、
+ * 非法字段一律退回最小权限（全关、上限 0），绝不放宽权限。
  */
 import { DEFAULT_MANAGER_POLICY, type ManagerPolicy } from '../../shared/manager-contracts'
 import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import type { AdeStore } from './store'
+
+/** 产品默认：Manager 对新项目与从未保存过设置的项目默认启用（用户 2026-12-25 决定） */
+export const DEFAULT_MANAGER_ENABLED = true
+/** 产品默认的自动恢复次数上限：防失控护栏而不是权限限制，CEO 调成 0 即关闭自动恢复 */
+export const DEFAULT_MAX_RECOVERY_ATTEMPTS = 3
+/** 产品默认的计划补丁累计新增任务数上限：防失控护栏，CEO 调成 0 即不能新增任务 */
+export const DEFAULT_MAX_ADDITIONAL_TASKS = 20
 
 export interface ManagerSettings {
   /** 是否让对话回合走 Manager 路径；关闭时保持既有意图分类路径 */
@@ -25,16 +33,45 @@ export function managerSettingsKey(projectId: string): string {
   return `${KEY_PREFIX}${projectId.trim()}`
 }
 
+/** 产品默认策略：自动动作开关全开（含计划自动确认与任务级改派/取消），两个上限取正数（规格 §2.1） */
+export function defaultManagerPolicy(): ManagerPolicy {
+  return {
+    autoDispatchApprovedTasks: true,
+    autoReprioritizePendingTasks: true,
+    autoReviewInternalDeliveries: true,
+    autoRecoverFailedTasks: true,
+    maxRecoveryAttempts: DEFAULT_MAX_RECOVERY_ATTEMPTS,
+    maxAdditionalTasks: DEFAULT_MAX_ADDITIONAL_TASKS,
+    autoTeamMemberLifecycle: true,
+    autoConfirmPlan: true,
+    autoReassignTasks: true,
+    autoCancelTasks: true,
+    autoWriteMemory: true
+  }
+}
+
 function defaultSettings(): ManagerSettings {
-  return { enabled: false, policy: defaultPolicy(), revision: 0, updatedAt: '' }
+  return { enabled: DEFAULT_MANAGER_ENABLED, policy: defaultManagerPolicy(), revision: 0, updatedAt: '' }
 }
 
 /**
- * 持久化视角的默认策略：DEFAULT_MANAGER_POLICY 里的 autoTeamMemberLifecycle 是可选键
- * （兼容旧设置，缺省视为关闭），落库与读取统一补成显式 false，缺省语义不变。
+ * 最小权限设置：记录损坏、项目归属无效时退回这里。不要改成调用 defaultSettings()——
+ * 那是产品默认（能力解锁），损坏记录绝不放宽权限（规格 §2.1 / §2.4.6）。
  */
-function defaultPolicy(): ManagerPolicy {
-  return { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false }
+function minimalPermissionSettings(): ManagerSettings {
+  return {
+    enabled: false,
+    policy: {
+      ...DEFAULT_MANAGER_POLICY,
+      autoTeamMemberLifecycle: false,
+      autoConfirmPlan: false,
+      autoReassignTasks: false,
+      autoCancelTasks: false,
+      autoWriteMemory: false
+    },
+    revision: 0,
+    updatedAt: ''
+  }
 }
 
 function asBoolean(value: unknown): boolean {
@@ -52,39 +89,67 @@ function asRevision(value: unknown): number {
 }
 
 function parseSettings(raw: unknown): ManagerSettings {
-  if (typeof raw !== 'string' || raw.trim() === '') return defaultSettings()
+  if (typeof raw !== 'string' || raw.trim() === '') return minimalPermissionSettings()
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return defaultSettings()
+    return minimalPermissionSettings()
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return defaultSettings()
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return minimalPermissionSettings()
   const record = parsed as Record<string, unknown>
   const policyRaw =
     typeof record.policy === 'object' && record.policy !== null && !Array.isArray(record.policy)
       ? (record.policy as Record<string, unknown>)
-      : {}
-  return {
+      : null
+  const base = {
     enabled: asBoolean(record.enabled),
     revision: asRevision(record.revision),
-    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : ''
+  }
+  if (!policyRaw) {
+    // policy 容器非法（数组、字符串等）时整个策略按最小权限；enabled 仍按存值（规格 §2.1）
+    return { ...base, policy: minimalPermissionSettings().policy }
+  }
+  return {
+    ...base,
     policy: {
+      // 保存过设置的项目严格按存值：布尔以外一律视为关闭、上限取 0（updateManagerSettings 每次写整行，旧记录这些键都有存值）
       autoDispatchApprovedTasks: asBoolean(policyRaw.autoDispatchApprovedTasks),
       autoReprioritizePendingTasks: asBoolean(policyRaw.autoReprioritizePendingTasks),
       autoReviewInternalDeliveries: asBoolean(policyRaw.autoReviewInternalDeliveries),
       autoRecoverFailedTasks: asBoolean(policyRaw.autoRecoverFailedTasks),
       maxRecoveryAttempts: asLimit(policyRaw.maxRecoveryAttempts),
       maxAdditionalTasks: asLimit(policyRaw.maxAdditionalTasks),
-      autoTeamMemberLifecycle: asBoolean(policyRaw.autoTeamMemberLifecycle)
+      // 组队包之前写不进记录，旧记录缺这个键只说明 CEO 当时没有机会表态：缺键读作开启（规格 §2.1）
+      autoTeamMemberLifecycle:
+        policyRaw.autoTeamMemberLifecycle === undefined
+          ? true
+          : asBoolean(policyRaw.autoTeamMemberLifecycle),
+      // 计划自动确认（V1.5）：同理，旧记录缺这个键读作默认开启；损坏记录已在上面整体回落最小权限
+      autoConfirmPlan:
+        policyRaw.autoConfirmPlan === undefined ? true : asBoolean(policyRaw.autoConfirmPlan),
+      // 任务级改派（V1.5 运行控制）：同理，旧记录缺这个键读作默认开启
+      autoReassignTasks:
+        policyRaw.autoReassignTasks === undefined ? true : asBoolean(policyRaw.autoReassignTasks),
+      // 任务级取消（V1.5 运行控制）：同理，旧记录缺这个键读作默认开启
+      autoCancelTasks:
+        policyRaw.autoCancelTasks === undefined ? true : asBoolean(policyRaw.autoCancelTasks),
+      // 管家写记忆（V1.5）：同理，旧记录缺这个键读作默认开启
+      autoWriteMemory:
+        policyRaw.autoWriteMemory === undefined ? true : asBoolean(policyRaw.autoWriteMemory)
     }
   }
 }
 
-/** 读取项目级 Manager 设置；未配置或非法时返回默认最小权限 */
+/**
+ * 读取项目级 Manager 设置。
+ * 没有设置记录的项目返回产品默认（启用、全开、上限 3/20）；projectId 为空或项目不存在
+ * 返回最小权限——归属无效时不给默认能力，保持既有门禁行为（规格 §2.1 / A7）。
+ */
 export function getManagerSettings(store: AdeStore, projectId: string): ManagerSettings {
   const id = projectId.trim()
-  if (!id) return defaultSettings()
+  if (!id || !store.getProject(id)) return minimalPermissionSettings()
   const row = store.db
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(managerSettingsKey(id)) as SqlRow | undefined
@@ -122,7 +187,11 @@ export function updateManagerSettings(
       autoRecoverFailedTasks: mergedPolicy.autoRecoverFailedTasks === true,
       maxRecoveryAttempts: asLimit(mergedPolicy.maxRecoveryAttempts),
       maxAdditionalTasks: asLimit(mergedPolicy.maxAdditionalTasks),
-      autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true
+      autoTeamMemberLifecycle: mergedPolicy.autoTeamMemberLifecycle === true,
+      autoConfirmPlan: mergedPolicy.autoConfirmPlan === true,
+      autoReassignTasks: mergedPolicy.autoReassignTasks === true,
+      autoCancelTasks: mergedPolicy.autoCancelTasks === true,
+      autoWriteMemory: mergedPolicy.autoWriteMemory === true
     }
   }
 

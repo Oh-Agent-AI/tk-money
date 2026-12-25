@@ -84,7 +84,8 @@ export function rowToProjectMemoryEntry(row: SqlRow): ProjectMemoryEntry {
     id: String(row.id),
     projectId: String(row.project_id),
     content: String(row.content),
-    source: row.source === 'ceo' ? 'ceo' : 'retro',
+    // 表列没有取值约束（V1.5 管家写记忆加 manager 来源）：ceo / manager 按存值，其余一律按 retro 读
+    source: row.source === 'ceo' ? 'ceo' : row.source === 'manager' ? 'manager' : 'retro',
     sourceRetrospectiveId: row.source_retrospective_id == null
       ? null
       : String(row.source_retrospective_id),
@@ -295,8 +296,9 @@ export function createProjectMemory(
   const id = newId('mem')
   const createdAt = input.createdAt ?? nowIso()
   const source: ProjectMemorySource = input.source ?? 'retro'
-  // CEO 手动添加或「记住：」命令写入时强制校验 200 字上限。
-  const content = normalizeMemoryContent(input.content, source === 'ceo')
+  // CEO 手动添加、「记住：」命令与管家自动写入（V1.5 管家写记忆）时强制校验 200 字上限：
+  // 管家与 CEO 是同一条上限，不另设口径。
+  const content = normalizeMemoryContent(input.content, source === 'ceo' || source === 'manager')
   let approvedContentHash: string | null = null
   if (input.sourceRetrospectiveId) {
     const report = store.getRetrospective(input.sourceRetrospectiveId)

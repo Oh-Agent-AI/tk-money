@@ -166,7 +166,8 @@ describe('数据库迁移 v23：预占生命周期、备份与兼容', () => {
         { version: 55, name: 'session_ownership_and_associations_v55' },
         { version: 56, name: 'member_work_turns_v56' },
         { version: 57, name: 'member_execution_pauses_v57' },
-        { version: 58, name: 'member_execution_pause_action_v58' }
+        { version: 58, name: 'member_execution_pause_action_v58' },
+        { version: 59, name: 'member_work_brief_v59' }
       ])
       expect(migrations).toHaveLength(SCHEMA_VERSION)
       expect(tableColumns(upgraded, 'project_memory')).toContain('approved_content_hash')

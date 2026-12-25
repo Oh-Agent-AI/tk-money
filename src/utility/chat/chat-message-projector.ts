@@ -556,7 +556,7 @@ export class ChatMessageProjector {
   projectTaskTimelineItem(item: TaskTimelineItemView, context: ProjectorContext): ChatMessage {
     const members = context.members ?? {}
     const author: MessageAuthor =
-      item.kind === 'system' || item.kind === 'change' || item.kind === 'quality' || item.kind === 'handoff'
+      item.kind === 'system' || item.kind === 'change' || item.kind === 'quality' || item.kind === 'handoff' || item.kind === 'brief'
         ? item.authorMemberId && members[item.authorMemberId]
           ? {
               kind: members[item.authorMemberId]!.kind,
@@ -584,6 +584,13 @@ export class ChatMessageProjector {
         sourceKey: item.sourceKey,
         summary: item.body
       })
+    } else if (item.kind === 'brief') {
+      // 简报卡：结构化 WorkBrief（事实与自述分区）；brief_json 损坏时退回一行兜底文案
+      if (item.workBrief) {
+        blocks.push({ kind: 'work_brief', brief: item.workBrief })
+      } else {
+        blocks.push({ kind: 'status', text: item.body || '工作简报（记录损坏，无法展示）' })
+      }
     } else if (item.kind === 'handoff') {
       const handoffId =
         context.handoffIdBySourceKey?.[item.sourceKey] ??

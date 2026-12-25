@@ -23,6 +23,7 @@ import { createBotRuntime } from '../bot/runtime'
 import { pickReadyTask, skipCancelledBranches } from '../bot/task-selection'
 import { runWorkflowLoop, type BotTaskRunner } from '../bot/workflow'
 import { previewPlan } from '../coordinator/planner'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { createOkrRuntime } from '../okr/service'
@@ -65,6 +66,8 @@ function setupProject(
     budgetDailyUsd: 50,
     budgetMonthlyUsd: options?.budgetMonthlyUsd ?? 500
   })
+  // 本文件的对话用例全部走经典四意图路径：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, project.id, { enabled: false })
   const account =
     options?.withAccount === false
       ? null

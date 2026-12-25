@@ -1,6 +1,6 @@
 # 管家组队能力可见化与防欺骗 规格 V0.1
 
-状态：已开发（工人提交 `90b2eb3`）并经集成方复核修正（核对说明措辞、审计口径、C8 / M9，见证据文档 §10）。基线：dev `d732fc4`（不依赖 composer / handoff 两支）。
+状态：已开发（工人提交 `90b2eb3`）并经集成方复核修正（核对说明措辞、审计口径、C8 / M9，见证据文档 §10）。基线：dev `d732fc4`（不依赖 composer / handoff 两支）。本文多处写「默认关」，是本包交付时的状态；Manager 能力默认解锁后以 [Manager 默认解锁规格](TK_MONEY_V1.5_MANAGER_DEFAULTS_SPEC_V0.1.md) 为准（§2.4 的核对说明原文已随之更新）。
 
 ## 0. 一页看懂
 
@@ -77,9 +77,9 @@
 - `memberLifecycleBacking(receipts): { created: boolean; deactivated: boolean }` —— 回执支撑：
   - `created`：存在 `status === 'applied'` 且 `kind === 'team_member_invite'` 且 `data.memberId` 非空的回执。
   - `deactivated`：存在 `status === 'applied'` 且 `kind === 'team_member_deactivate'` 且 `data.outcome` 是 `deactivated` 或 `already_inactive` 的回执。outcome 是 `waiting` 时不算（成员仍启用）。
-- `MEMBER_CLAIM_HOST_NOTE` —— 逐字固定的核对说明：
-  `【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。`
-  （复核修正：原文是「没有创建或停用执行成员的宿主回执」。管家发了邀请但被门禁挡下时，回执其实存在、只是没生效，宿主自己的说明必须如实，所以改为「没有生效的」。）
+- `MEMBER_CLAIM_HOST_NOTE` —— 逐字固定的核对说明（默认解锁规格 §2.2 更新后的原文）：
+  `【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要项目的 Manager 与「允许 Manager 自动组队」处于开启（两者默认开启，关闭后需 CEO 在项目设置里重新打开）；也可以在「群与成员」面板手动操作。`
+  （复核修正：原文是「没有创建或停用执行成员的宿主回执」。管家发了邀请但被门禁挡下时，回执其实存在、只是没生效，宿主自己的说明必须如实，所以改为「没有生效的」。默认解锁后「需要 CEO 开启」的说法不再准确，由默认解锁规格 §2.2 再次更新为「两者默认开启，关闭后需 CEO 重新打开」。）
 - `MEMBER_CLAIM_RULE_TEXT` —— 给经典对话路径提示词用的一句（见下）。
 
 审计 metadata 的口径：`claimCreated` / `claimDeactivated` 是检出的宣称；`hasInviteReceipt` / `hasDeactivateReceipt` 是**本回合出现过该类回执（任何状态，含被挡下的）**，用来区分「管家根本没发动作」与「发了但被门禁挡下」。回执只带 `actionId`：生效回执的 `data` 自带 `kind`，被挡下的回执没有，要按 `actionId` 回查本回合模型提交的动作（`result.steps[].turn.actions`）。

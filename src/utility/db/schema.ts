@@ -10,7 +10,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 
 export const KNOWN_DEMO_PROJECT_NAME = '2026 Q4 东南亚解压玩具出海'
 
-export const SCHEMA_VERSION = 58
+export const SCHEMA_VERSION = 59
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -3144,6 +3144,13 @@ const MIGRATIONS: MigrationSpec[] = [
     up: (db) => {
       migrateMemberExecutionPauseActionV58(db)
     }
+  },
+  {
+    version: 59,
+    name: 'member_work_brief_v59',
+    up: (db) => {
+      migrateMemberWorkBriefV59(db)
+    }
   }
 ]
 
@@ -3287,6 +3294,12 @@ function migrateMemberExecutionPauseActionV58(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_member_execution_pauses_action
       ON member_execution_pauses(project_id, action_id);
   `)
+}
+
+// v59：成员工作回合挂一条结构化工作简报（一轮一条）。可空、默认 NULL：
+// 迁移前已收口的旧行没有简报，界面上不显示简报卡、看板不计数，也不回填。
+function migrateMemberWorkBriefV59(db: DatabaseSync): void {
+  addColumnIfMissing(db, 'member_work_turns', 'brief_json', 'TEXT')
 }
 
 function migrateProjectChatAudienceV54(db: DatabaseSync): void {
@@ -3720,7 +3733,8 @@ export function openDatabase(dbPath: string): DatabaseSync {
       { exists: hasSchema, version: 55, suffix: 'session-ownership-associations-v55' },
       { exists: hasSchema, version: 56, suffix: 'member-work-turns-v56' },
       { exists: hasSchema, version: 57, suffix: 'member-execution-pauses-v57' },
-      { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' }
+      { exists: hasSchema, version: 58, suffix: 'member-execution-pause-action-v58' },
+      { exists: hasSchema, version: 59, suffix: 'member-work-brief-v59' }
     ]
     for (const migration of backups) {
       if (migration.exists && (!hasSchema ||

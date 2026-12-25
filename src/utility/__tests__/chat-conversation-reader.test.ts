@@ -9,6 +9,7 @@ import type { TeamSend } from '../../shared/team-contracts'
 import { createBotRuntime } from '../bot/runtime'
 import { recordAudit } from '../db/analytics'
 import { getBotState } from '../db/bot-state'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import {
   ensureDefaultTeam,
@@ -52,6 +53,8 @@ function setup() {
   const store = new AdeStore(join(dir, 'store.sqlite'))
   stores.push(store)
   const project = store.createProject({ name: '童鞋跨境站', category: '童鞋' })
+  // 经典对话路径用例：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, project.id, { enabled: false })
   initializeTeamProject(store, project.id)
   const team = ensureDefaultTeam(store, project.id)
   const reader = new ConversationMessageReader(store)

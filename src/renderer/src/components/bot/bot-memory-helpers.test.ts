@@ -28,10 +28,18 @@ describe('memorySourceLabel', () => {
     expect(memorySourceLabel('retro')).toBe('复盘经验')
   })
 
-  it('没有批准哈希的 retro 记忆在列表中显示为待确认', () => {
+  it('管家记录有自己的叫法，不显示成复盘类文案（V1.5 管家写记忆 §2.4）', () => {
+    expect(memorySourceLabel('manager')).toBe('管家记录')
+    expect(memorySourceLabel('manager')).not.toContain('复盘')
+  })
+
+  it('没有批准哈希的 retro 记忆在列表中显示为待确认；管家记录在列表中显示为管家记录', () => {
     expect(memoryEntrySourceLabel({ source: 'retro' })).toBe('复盘记忆（待确认）')
     expect(memoryEntrySourceLabel({ source: 'retro', approvedContentHash: 'abc' })).toBe('复盘经验')
     expect(memoryEntrySourceLabel({ source: 'ceo' })).toBe('CEO 交代')
+    expect(memoryEntrySourceLabel({ source: 'manager' })).toBe('管家记录')
+    expect(memoryEntrySourceLabel({ source: 'manager', approvedContentHash: null })).toBe('管家记录')
+    expect(memoryEntrySourceLabel({ source: 'manager' })).not.toContain('复盘')
   })
 })
 

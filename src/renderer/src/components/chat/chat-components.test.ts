@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { BotMessage } from '@shared/contracts'
 import type { ChatBlock, MessageAuthor } from '@shared/chat/contracts'
+import type { WorkBrief } from '@shared/work-brief'
 import type { TaskHandoffRecordView } from '@shared/d5d-handoff-contracts'
 import { blockMeta } from '@shared/chat/presentation'
 import {
@@ -26,6 +27,43 @@ vi.stubGlobal('window', {
     }
   }
 })
+
+function workBriefSample(): WorkBrief {
+  return {
+    schemaVersion: 1,
+    turnId: 'mwt-1',
+    taskId: 't1',
+    projectId: 'p1',
+    memberId: 'mem-1',
+    outcome: 'succeeded',
+    facts: {
+      startedAt: '2026-12-23T08:00:00.000Z',
+      finishedAt: '2026-12-23T08:05:00.000Z',
+      durationMs: 300_000,
+      runIds: ['run-1'],
+      stopReason: null,
+      artifacts: [{ artifactId: 'ast-1', versionNo: 1, sha256: 'sha' }],
+      outputSummary: null,
+      costUsd: null,
+      modelCalls: null,
+      toolActions: null,
+      hostNote: null
+    },
+    selfReport: {
+      done: '写完报告',
+      remaining: null,
+      issues: [],
+      needsDecision: null,
+      nextStep: null,
+      outputs: [],
+      truncated: false,
+      outputsDropped: 0
+    },
+    selfReportStatus: 'provided',
+    managerNote: null,
+    createdAt: '2026-12-23T08:05:00.000Z'
+  }
+}
 
 function bot(kind: BotMessage['kind'], overrides: Partial<BotMessage> = {}): BotMessage {
   return {
@@ -227,6 +265,7 @@ describe('RuntimePermissionCard 与卡片组件', () => {
         refs: [{ artifactId: 'art1', versionNo: 1, sha256: 'abc', shareId: null }]
       },
       handoff: { kind: 'handoff', handoffId: 'h1' },
+      work_brief: { kind: 'work_brief', brief: workBriefSample() },
       tool_activity: {
         kind: 'tool_activity',
         sourceKind: 'agent_session',

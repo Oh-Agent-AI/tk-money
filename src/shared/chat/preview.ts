@@ -53,6 +53,8 @@ export function summarizeChatBlock(
       return `产物引用（${block.refs.length}）`
     case 'handoff':
       return '交接工作包'
+    case 'work_brief':
+      return '工作简报'
     case 'tool_activity':
       return `工具：${normalizeInline(block.label)}`
     case 'timeline_event':

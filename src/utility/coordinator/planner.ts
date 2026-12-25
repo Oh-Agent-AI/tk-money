@@ -2190,7 +2190,9 @@ export function confirmPlan(store: AdeStore, input: ConfirmPlanHostOptions): Con
         warnings: [...warnings],
         deduplicated: false,
         at: controlledAt,
-        dispatch: null
+        dispatch: null,
+        // 确认人：manager 表示管家提交时的宿主自动确认（V1.5 计划自动确认 §2.3）
+        confirmedBy: input.actor ?? 'user'
       }
       if (!markPlanPreviewConfirmed(store, input.previewToken, attempt)) {
         throw planPreviewRejection(

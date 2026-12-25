@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   COST_GATE_CODES,
+  COST_RUNTIME_WILDCARD,
   decideAutomationCost,
   type CostAuthorization,
   type CostGateRequest
@@ -156,17 +157,20 @@ describe('INT-16 授权的确认与撤销', () => {
     return { store, projectId: project.id }
   }
 
-  it('新项目没有授权记录：返回待确认，不推断付费同意；确认免费后生效并留审计', () => {
+  it('新项目没有授权记录：读取为默认授权（V1.5 默认放开）；确认免费后按确认值生效并留审计', () => {
     const { store, projectId } = setup()
     try {
       const before = getCostAuthorization(store, projectId)
       expect(before).toMatchObject({
-        status: 'unconfirmed',
-        billingMode: null,
-        origin: 'none',
-        extraSpendCapUsd: 0,
-        allowedRuntimeIds: []
+        status: 'active',
+        billingMode: 'subscription',
+        allowedRuntimeIds: [COST_RUNTIME_WILDCARD],
+        origin: 'default',
+        authorizationId: `default:${projectId}`,
+        subscription: { source: '默认授权：跟随运行时自带的账号额度', dailyCallLimit: null }
       })
+      // 默认授权只在读取时计算，库里没有行
+      expect(store.db.prepare('SELECT COUNT(*) AS n FROM project_cost_authorizations').get()).toMatchObject({ n: 0 })
       const confirmed = confirmCostAuthorization(store, {
         projectId,
         billingMode: 'free',
@@ -208,7 +212,9 @@ describe('INT-16 授权的确认与撤销', () => {
         .toThrow(/不能高于额外支出上限/)
       expect(() => confirmCostAuthorization(store, { ...base, allowedRuntimeIds: ['cli_codex', 'cli_codex'], perCallCapUsd: 3, perCallCapEvidenceRef: 'x' }))
         .toThrow(/不能重复/)
-      expect(getCostAuthorization(store, projectId).status).toBe('unconfirmed')
+      // 校验失败的确认不落库：读取仍是默认授权
+      expect(getCostAuthorization(store, projectId)).toMatchObject({ status: 'active', origin: 'default' })
+      expect(store.db.prepare('SELECT COUNT(*) AS n FROM project_cost_authorizations').get()).toMatchObject({ n: 0 })
 
       const payg = confirmCostAuthorization(store, {
         ...base,
@@ -346,14 +352,20 @@ describe('数据库迁移 v28：旧项目标记为待确认计费方式', () => 
     const upgraded = new AdeStore(dbPath)
     try {
       for (const projectId of [legacyId, zeroBudgetId]) {
+        // 迁移打的「待确认」行原样保留在库里
+        expect(upgraded.db.prepare('SELECT status, origin, note FROM project_cost_authorizations WHERE project_id = ?').get(projectId))
+          .toMatchObject({
+            status: 'unconfirmed',
+            origin: 'migration',
+            note: expect.stringContaining('未自动推导付费同意')
+          })
+        // V1.5 默认放开：读取时「待确认」行按「CEO 还没有做过决定」回落默认授权
         expect(getCostAuthorization(upgraded, projectId)).toMatchObject({
-          status: 'unconfirmed',
-          billingMode: null,
-          origin: 'migration',
-          extraSpendCapUsd: 0,
-          allowedRuntimeIds: [],
-          revokedAt: null,
-          note: expect.stringContaining('未自动推导付费同意')
+          status: 'active',
+          billingMode: 'subscription',
+          origin: 'default',
+          allowedRuntimeIds: [COST_RUNTIME_WILDCARD],
+          revokedAt: null
         })
       }
       expect(tableColumns(upgraded.db, 'project_cost_authorizations')).toEqual([
@@ -371,11 +383,11 @@ describe('数据库迁移 v28：旧项目标记为待确认计费方式', () => 
       // 旧数据原样保留；数值零没有被改写
       expect(upgraded.getProject(zeroBudgetId)).toMatchObject({ budgetDailyUsd: 0, budgetMonthlyUsd: 0 })
 
-      // 升级后新建的项目没有标记行，同样按待确认处理
+      // 升级后新建的项目没有标记行，读取同样回落默认授权
       const fresh = upgraded.createProject({ name: '升级后新建', category: 'SaaS' })
       expect(upgraded.db.prepare('SELECT COUNT(*) AS n FROM project_cost_authorizations WHERE project_id = ?').get(fresh.id))
         .toMatchObject({ n: 0 })
-      expect(getCostAuthorization(upgraded, fresh.id)).toMatchObject({ status: 'unconfirmed', origin: 'none' })
+      expect(getCostAuthorization(upgraded, fresh.id)).toMatchObject({ status: 'active', origin: 'default' })
 
       // 未知状态与计费方式被约束拒绝
       expect(() => upgraded.db.exec("UPDATE project_cost_authorizations SET billing_mode = 'whatever'"))
@@ -409,12 +421,11 @@ describe('数据库迁移 v28：旧项目标记为待确认计费方式', () => 
     const reopened = new AdeStore(dbPath)
     try {
       expect(getCostAuthorization(reopened, legacyId)).toMatchObject({ status: 'active', origin: 'ceo', billingMode: 'free' })
-      expect(getCostAuthorization(reopened, zeroBudgetId)).toMatchObject({
-        status: 'unconfirmed',
-        origin: 'migration',
-        note: expect.stringContaining('未自动推导付费同意')
-      })
-      expect(getCostAuthorization(reopened, freshId)).toMatchObject({ status: 'unconfirmed', origin: 'migration' })
+      // 没做过决定的两个项目：迁移标记保留，读取回落默认授权
+      expect(reopened.db.prepare('SELECT status, origin FROM project_cost_authorizations WHERE project_id = ?').get(zeroBudgetId))
+        .toMatchObject({ status: 'unconfirmed', origin: 'migration' })
+      expect(getCostAuthorization(reopened, zeroBudgetId)).toMatchObject({ status: 'active', origin: 'default' })
+      expect(getCostAuthorization(reopened, freshId)).toMatchObject({ status: 'active', origin: 'default' })
       expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM project_cost_authorizations').get()).toMatchObject({ n: 3 })
       expect(reopened.db.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get()).toMatchObject({ n: SCHEMA_VERSION })
       expect(reopened.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])

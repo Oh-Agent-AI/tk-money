@@ -282,6 +282,8 @@ function parseAttempt(raw: unknown): PlanConfirmAttempt | null {
       warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map(String) : [],
       deduplicated: parsed.deduplicated === true,
       at: String(parsed.at ?? ''),
+      // 旧记录没有 confirmedBy 字段：保持缺省，界面按「未记录」处理
+      ...(typeof parsed.confirmedBy === 'string' ? { confirmedBy: parsed.confirmedBy } : {}),
       dispatch: parsed.dispatch && typeof parsed.dispatch === 'object'
         ? {
             status: ['pending', 'scheduled', 'failed'].includes(String(parsed.dispatch.status))

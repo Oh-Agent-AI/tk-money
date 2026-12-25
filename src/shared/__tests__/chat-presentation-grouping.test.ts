@@ -18,6 +18,7 @@ import {
   type GroupableMessage
 } from '../chat/grouping'
 import { messagePreviewText } from '../chat/preview'
+import type { WorkBrief } from '../work-brief'
 
 const agentAuthor: MessageAuthor = {
   kind: 'agent',
@@ -53,8 +54,37 @@ function allBlocks(): ChatBlock[] {
       kind: 'quoted_message',
       quote: { messageId: 'q1', authorized: false, authorLabel: null, excerpt: null, taskId: null }
     },
-    { kind: 'status', text: '已在新会话中继续' }
+    { kind: 'status', text: '已在新会话中继续' },
+    { kind: 'work_brief', brief: workBriefSample() }
   ]
+}
+
+function workBriefSample(): WorkBrief {
+  return {
+    schemaVersion: 1,
+    turnId: 'mwt-sample',
+    taskId: 'task-sample',
+    projectId: 'proj-sample',
+    memberId: 'mem-sample',
+    outcome: 'succeeded',
+    facts: {
+      startedAt: null,
+      finishedAt: null,
+      durationMs: null,
+      runIds: [],
+      stopReason: null,
+      artifacts: [],
+      outputSummary: null,
+      costUsd: null,
+      modelCalls: null,
+      toolActions: null,
+      hostNote: null
+    },
+    selfReport: null,
+    selfReportStatus: 'missing',
+    managerNote: null,
+    createdAt: '2026-12-23T08:05:00.000Z'
+  }
 }
 
 function gm(
@@ -94,11 +124,12 @@ describe('chat presentation 纯函数', () => {
     expect(getBlockPresentation(agentAuthor, blocks[13]!)).toBe('compact_status')
     expect(getBlockPresentation(agentAuthor, blocks[14]!)).toBe('artifact_row')
     expect(getBlockPresentation(agentAuthor, blocks[15]!)).toBe('compact_status')
+    expect(getBlockPresentation(agentAuthor, blocks[16]!)).toBe('structured_card')
   })
 
   it('计划/审批/运行时权限/摘要/交接/系统时间线打断连续署名；气泡与回复能力统一声明', () => {
     const blocks = allBlocks()
-    for (const index of [2, 3, 4, 5, 9, 11, 13, 15]) {
+    for (const index of [2, 3, 4, 5, 9, 11, 13, 15, 16]) {
       expect(messageBreaksSenderGroup({ blocks: [blocks[index]!] })).toBe(true)
     }
     expect(messageBreaksSenderGroup({ blocks: [blocks[0]!] })).toBe(false)

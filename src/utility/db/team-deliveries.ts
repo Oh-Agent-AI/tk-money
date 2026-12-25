@@ -2017,7 +2017,9 @@ function finishDeliveryWorkTurn(
     finishMemberWorkTurn(store, turn.id, {
       status,
       resultSummary: summary,
-      emitInquiryEvent: true
+      emitInquiryEvent: true,
+      // 群聊定向回复是自由文本问答，不采集自述（规格 §2.2）
+      selfReportNotApplicable: true
     })
   } catch {
     // 完成记录失败不能回滚已经结束的投递。
@@ -2044,7 +2046,8 @@ function recordManagerPendingBlocker(
       status: 'failed',
       resultSummary: '成员自动往返已达上限',
       blockerText: TEAM_AUTO_ROUND_LIMIT_REASON,
-      emitInquiryEvent: true
+      emitInquiryEvent: true,
+      selfReportNotApplicable: true
     })
   } catch {
     // 阻塞记录失败不能回滚已经写下的 manager_pending_reason。

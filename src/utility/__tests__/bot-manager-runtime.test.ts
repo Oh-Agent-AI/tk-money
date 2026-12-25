@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { AgentSession, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
-import { DEFAULT_MANAGER_POLICY, type ManagerTurn } from '../../shared/manager-contracts'
+import type { ManagerTurn } from '../../shared/manager-contracts'
 import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
 import { createBotRuntime } from '../bot/runtime'
 import {
+  defaultManagerPolicy,
   getManagerSettings,
   managerSettingsKey,
   updateManagerSettings
@@ -80,12 +81,16 @@ function dispatchTurn(taskId: string, reply: string, expectedVersion: number): M
 }
 
 describe('Manager 项目级设置', () => {
-  it('未配置时默认关闭且策略全关（最小权限）', () => {
+  it('未配置时默认启用且策略全开（能力解锁）；显式关闭的对照读回 false', () => {
     const { store, projectId } = setup()
     const settings = getManagerSettings(store, projectId)
-    expect(settings.enabled).toBe(false)
-    // 持久化读取把可选的 autoTeamMemberLifecycle 显式补成 false（V1.5 管家组队可见化 §2.3）
-    expect(settings.policy).toEqual({ ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false })
+    // V1.5 能力默认解锁 §2.1：没有设置记录的项目启用 Manager、全开、上限 3/20
+    expect(settings.enabled).toBe(true)
+    expect(settings.policy).toEqual(defaultManagerPolicy())
+    // 对照：显式关闭过的项目按存值，不随默认值翻转
+    updateManagerSettings(store, projectId, { enabled: false })
+    expect(getManagerSettings(store, projectId).enabled).toBe(false)
+    expect(getManagerSettings(store, projectId).policy).toEqual(defaultManagerPolicy())
   })
 
   it('更新后持久化并把非法上限归一化为最严格取值', () => {
@@ -140,8 +145,10 @@ describe('Manager 提示词装配', () => {
 })
 
 describe('Manager 回合运行器', () => {
-  it('默认策略下预授权动作被拒绝，任务状态不变', async () => {
+  it('自动派发开关关闭时预授权动作被拒绝，任务状态不变', async () => {
     const { store, projectId } = setup()
+    // V1.5 能力默认解锁后，这个行为只在 CEO 显式关掉开关时成立（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, projectId, { policy: { autoDispatchApprovedTasks: false } })
     const task = store.createTask({
       projectId,
       taskType: 'general',
@@ -337,6 +344,8 @@ describe('对话入口接线', () => {
   it('关闭时保持既有四意图路径，开启后改走 Manager 回合', async () => {
     const { store, projectId } = setup()
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    // 经典路径是「显式关闭」的对照：默认解锁后必须写明 enabled=false 才走旧路径（§2.6）
+    updateManagerSettings(store, projectId, { enabled: false })
 
     const interpret = vi.fn(async () => ({
       intent: 'chat' as const,

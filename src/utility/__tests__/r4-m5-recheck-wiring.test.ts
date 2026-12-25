@@ -325,7 +325,7 @@ describe('M5-E 写入路径自动触发确定性 recheck', () => {
 })
 
 describe('M5-E 消费前门禁：预算 / 权限 / 关闭状态；恢复后同一事件可继续', () => {
-  it('Manager 未启用 → 无运行时绑定 → 未确认费用授权 都拒绝领取但事件保持 pending；恢复后放行', () => {
+  it('Manager 未启用 → 撤销费用授权 都拒绝领取但事件保持 pending；确认后放行（V1.5 默认放开：未确认计费方式不再等待，被拒夹具改为显式撤销）', () => {
     const order = makeActiveOrder()
     const task = makeTask('采集注册数据')
     linkTo(order.id, task.id)
@@ -333,6 +333,8 @@ describe('M5-E 消费前门禁：预算 / 权限 / 关闭状态；恢复后同�
     const eventId = String(recheckEvents(order.id)[0].event_id)
     const event = getManagerEvent(store, eventId)!
 
+    // 默认解锁后这道门禁只在 CEO 显式关闭 Manager 时拦下（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, projectId, { enabled: false })
     const disabled = admitWorkOrderRecheckEvent(store, event, Date.parse(NOW))
     expect(disabled.allowed).toBe(false)
     expect(disabled.code).toBe('SCHEDULER_MANAGER_DISABLED')
@@ -341,18 +343,7 @@ describe('M5-E 消费前门禁：预算 / 权限 / 关闭状态；恢复后同�
     expect(getManagerEvent(store, eventId)!.status).toBe('pending')
 
     updateManagerSettings(store, projectId, { enabled: true })
-    // 未确认费用授权（默认绑定 local_builtin，也不在授权名单里）→ 仍等待，不领取。
-    const noAuth = admitWorkOrderRecheckEvent(store, event, Date.parse(NOW))
-    expect(noAuth.allowed).toBe(false)
-    expect(noAuth.code).toBe('SCHEDULER_COST_NOT_AUTHORIZED')
-    expect(getManagerEvent(store, eventId)!.status).toBe('pending')
-
-    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
-    const stillUnauthorized = admitWorkOrderRecheckEvent(store, event, Date.parse(NOW))
-    expect(stillUnauthorized.allowed).toBe(false)
-    expect(stillUnauthorized.code).toBe('SCHEDULER_COST_NOT_AUTHORIZED')
-
-    allowFreeManagerRuntime(store, projectId, 'cli_codex')
+    // V1.5 费用默认放开：没做过决定的费用授权读取为默认授权，默认绑定（local_builtin）在通配名单内 → 放行
     expect(admitWorkOrderRecheckEvent(store, event, Date.parse(NOW)).allowed).toBe(true)
     expect(evaluateWorkOrderRecheckGate(store, event, Date.parse(NOW)).allowed).toBe(true)
 
@@ -361,8 +352,14 @@ describe('M5-E 消费前门禁：预算 / 权限 / 关闭状态；恢复后同�
     const revoked = admitWorkOrderRecheckEvent(store, event, Date.parse(NOW))
     expect(revoked.allowed).toBe(false)
     expect(revoked.code).toBe('SCHEDULER_COST_NOT_AUTHORIZED')
+    expect(revoked.reason).toContain('COST_AUTHORIZATION_REVOKED')
     expect(getManagerEvent(store, eventId)!.status).toBe('pending')
     expect(getManagerEvent(store, eventId)!.attemptCount).toBe(0)
+
+    // CEO 确认免费授权后同一事件恢复可领取
+    store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
+    allowFreeManagerRuntime(store, projectId, 'cli_codex')
+    expect(admitWorkOrderRecheckEvent(store, event, Date.parse(NOW)).allowed).toBe(true)
   })
 
   it('关闭后消费前门禁拒绝派工且不改事件；重新打开后同一事件恢复可领取', () => {

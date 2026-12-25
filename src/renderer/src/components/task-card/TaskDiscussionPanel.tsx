@@ -23,7 +23,8 @@ const FILTERS: Array<{ id: TaskTimelineFilter; label: string }> = [
   { id: 'discuss', label: '讨论' },
   { id: 'changes', label: '正式变更' },
   { id: 'quality', label: '质检' },
-  { id: 'handoff', label: '交接' }
+  { id: 'handoff', label: '交接' },
+  { id: 'brief', label: '简报' }
 ]
 
 export function TaskDiscussionPanel({ task }: { task: Task }) {

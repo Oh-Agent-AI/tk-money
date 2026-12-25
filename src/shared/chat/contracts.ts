@@ -1,6 +1,7 @@
 import type { AgentSession, AgentTurnAttribution, BotMessage } from '../contracts'
 import type { TaskHandoffRecordView } from '../d5d-handoff-contracts'
 import type { TaskTimelineFilter } from '../team-contracts'
+import type { WorkBrief } from '../work-brief'
 import type { TeamContinuityRecord } from '../team-context-contracts'
 import type { WorkerMessageArtifactRef } from '../worker-collaboration-contracts'
 
@@ -114,6 +115,7 @@ export type ChatBlock =
       summary: string
     }
   | { kind: 'quoted_message'; quote: QuotedMessageRefView }
+  | { kind: 'work_brief'; brief: WorkBrief }
   | { kind: 'status'; text: string }
 
 /** 回合归属锚点：turnId 是权威身份，attemptId 定位同回合内的具体尝试，attribution 标明是否可核对 */

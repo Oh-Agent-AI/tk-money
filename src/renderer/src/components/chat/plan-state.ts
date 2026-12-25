@@ -82,11 +82,28 @@ export function describePlanCard(
       }
     }
     if (confirmation.outcome === 'partial') {
+      // 管家自动确认（V1.5 计划自动确认 §2.4）：confirmedBy 缺失的旧记录不猜，按 CEO 确认口径显示
+      if (confirmation.confirmedBy === 'manager') {
+        return {
+          ...base,
+          status: 'partial',
+          label: '已自动确认（部分创建）',
+          detail: `管家已自动确认，创建 ${confirmation.createdTaskIds.length} 项任务，跳过 ${confirmation.skipped.length} 项。`
+        }
+      }
       return {
         ...base,
         status: 'partial',
         label: '部分创建',
         detail: `已创建 ${confirmation.createdTaskIds.length} 项任务，跳过 ${confirmation.skipped.length} 项。`
+      }
+    }
+    if (confirmation.confirmedBy === 'manager') {
+      return {
+        ...base,
+        status: 'confirmed',
+        label: '已自动确认',
+        detail: `管家已自动确认，创建 ${confirmation.createdTaskIds.length} 项任务。可随时在任务卡上查看进度或取消。`
       }
     }
     return {

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { Asset, OutputKind, OutputSpec, Task, TaskExecution } from '../../shared/contracts'
+import { WORK_BRIEF_INPUT_JSON_SCHEMA } from '../../shared/work-brief'
 import {
   MAX_OPTIONAL_ATTACHMENT_FILES,
   MAX_OPTIONAL_ATTACHMENT_TOTAL_BYTES,
@@ -122,7 +123,10 @@ function recoverableCategory(code: string): string {
   return code
 }
 
-const actionSchema = z.object({
+// V1.5 工作简报：finish 动作可以带一个可选的 brief 自述。zod 侧只用 z.unknown() 放行，
+// 形状校验由 sanitizeWorkBriefSelfReport 做（清洗宽容，绝不让交付失败）；JSON Schema 与
+// 推理模式共用 shared 的片段（同源）。
+export const actionSchema = z.object({
   actionId: z.string().min(1).max(128).nullable().optional(),
   action: z.enum(['tool', 'finish']),
   toolId: z.string().max(128).nullable().optional(),
@@ -131,12 +135,13 @@ const actionSchema = z.object({
   summary: z.string().trim().min(1).max(1000).nullable().optional(),
   input: z.record(z.unknown()).nullable().optional(),
   offset: z.number().int().min(0).nullable().optional(),
-  maxBytes: z.number().int().min(1).max(1024 * 1024).nullable().optional()
+  maxBytes: z.number().int().min(1).max(1024 * 1024).nullable().optional(),
+  brief: z.unknown().nullable().optional()
 }).strict()
 
 type WorkspaceAction = z.infer<typeof actionSchema>
 
-function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
+export function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
   const action = {
     type: 'object',
     additionalProperties: false,
@@ -148,6 +153,7 @@ function actionJsonSchema(maxActionsPerTurn: number): Record<string, unknown> {
       key: { type: ['string', 'null'] },
       body: { type: ['string', 'null'] },
       summary: { type: ['string', 'null'] },
+      brief: WORK_BRIEF_INPUT_JSON_SCHEMA,
       input: {
         type: ['object', 'null'],
         additionalProperties: false,
@@ -313,7 +319,7 @@ export async function runWorkspaceAgent(input: {
   beforeTurn?: () => void
   /** AA-08-X：每个动作执行前核对协作租约仍有效（过期/被接管后不得继续写）。 */
   beforeAction?: () => void
-}): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[] }> {
+}): Promise<{ summary: string; modelUsed: string | null; deliveries: WorkspaceDelivery[]; brief: unknown }> {
   const {
     store, task, runId, guardrails, request, cliRunner, outputs, execution, artifactInputs,
     recordInputReads, browser
@@ -859,7 +865,7 @@ export async function runWorkspaceAgent(input: {
     request.prompt,
     '【受控工作区协议】',
     `每轮只返回一个 JSON 对象：{"actions":[...]}，本轮 1..${limits.maxActionsPerTurn} 个动作；宿主按顺序校验并按依赖执行，只有互不依赖的输入读取会并行，其余动作保序。finish 必须是最后一个动作，且不占工具预算。`,
-    '动作格式：{"action":"tool","toolId":"...","input":{...}}；完成动作：{"action":"finish","summary":"非空完成说明"}。',
+    '动作格式：{"action":"tool","toolId":"...","input":{...}}；完成动作：{"action":"finish","summary":"非空完成说明","brief":{"done":"...","remaining":"...","issues":[{"type":"blocked|missing_input|tool_failure|quality|scope_change|other","text":"..."}],"needsDecision":"...","nextStep":"..."}}。brief 是可选的自述：结束时如实写做成了什么、还剩什么、遇到的问题、需要谁决定、建议下一步，没有的项留空；只写和这次交付有关的事，不填不影响交付。',
     '旧版单动作格式仍然兼容，但推荐批量 actions。',
     '可用工具（仅以下宿主工具会执行，任何原生 CLI 工具都未授权）：',
     buildToolPrompt(allowedTools),
@@ -885,7 +891,7 @@ export async function runWorkspaceAgent(input: {
     `交付要求：${JSON.stringify(outputs)}`
   ].join('\n')
 
-  let finalResult: { summary: string; deliveries: WorkspaceDelivery[] } | null = null
+  let finalResult: { summary: string; deliveries: WorkspaceDelivery[]; brief: unknown } | null = null
   try {
     for (let turn = 1; turn <= limits.maxToolTurns; turn++) {
       if (request.signal?.aborted) throw createAbortError('Workspace run cancelled')
@@ -1026,6 +1032,7 @@ export async function runWorkspaceAgent(input: {
         }
 
         if (action.action === 'finish') {
+          // brief 是唯一额外放行的字段（V1.5 工作简报自述）；其余字段仍然必须留空
           if (
             action.toolId != null || action.key != null || action.body != null || action.input != null ||
             action.offset != null || action.maxBytes != null || !action.summary
@@ -1034,7 +1041,7 @@ export async function runWorkspaceAgent(input: {
               type: 'error',
               action: 'finish',
               code: 'INVALID_FINISH_ACTION',
-              message: 'finish 只允许提交非空 summary，其他字段必须留空',
+              message: 'finish 只允许提交非空 summary（以及可选的 brief 自述），其他字段必须留空',
               recoverable: true
             }
             turnReceipts.push(tagReceipt(receipt, action, actionIndex))
@@ -1082,7 +1089,7 @@ export async function runWorkspaceAgent(input: {
             }
           }
           turnFinished = { summary: action.summary }
-          finalResult = { summary: action.summary, deliveries }
+          finalResult = { summary: action.summary, deliveries, brief: action.brief ?? null }
           break
         }
 

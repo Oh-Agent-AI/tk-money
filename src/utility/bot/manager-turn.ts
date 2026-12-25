@@ -178,7 +178,7 @@ export interface RunManagerTurnInput {
    * 进展；进程若在此后中断，下一次可以读取最近检查点并先核对回执。
    */
   onCheckpoint?: (snapshot: ManagerTurnCheckpointSnapshot) => void
-  /** 不传时按 resolveManagerPolicy 返回默认全关策略（最小权限） */
+  /** 不传时按 resolveManagerPolicy 返回产品默认策略（能力解锁）；最小权限基底见 DEFAULT_MANAGER_POLICY */
   policy?: ManagerPolicy
   /** 不传时使用 DEFAULT_MANAGER_TURN_BUDGET */
   budget?: ManagerTurnBudget

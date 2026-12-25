@@ -3,7 +3,7 @@
  *
  * - B1 持久化往返：经 IPC（runtime.handleRequest / MANAGER_SETTINGS_UPDATE）打开开关后
  *   重新读取为 true，revision +1，审计 actor 为 ceo；关闭后为 false。
- * - B2 默认值：新项目读取为 false；旧数据（JSON 里没有这个键）同样视为 false。
+ * - B2 默认值：新项目读取为 true（V1.5 能力默认解锁）；旧数据（JSON 里没有这个键）缺键读作 true；显式关闭读回 false。
  * - B3 端到端：设置里真实打开（不用 resolveManagerPolicy override 注入）后，执行器对
  *   合法 team_member_invite 返回 applied，team_members 多一行 kind='agent' 且 active，
  *   回执 memberId 非空。
@@ -146,12 +146,13 @@ describe('B1 持久化往返（经 IPC）', () => {
 })
 
 describe('B2 默认值', () => {
-  it('新项目读取为 false；旧设置 JSON 缺这个键也视为 false，不放宽', () => {
-    const store = newStore('default-false')
-    const projectId = store.createProject({ name: '默认关闭项目', category: 'SaaS' }).id
-    expect(getManagerSettings(store, projectId).policy.autoTeamMemberLifecycle).toBe(false)
+  it('新项目读取为 true（默认解锁）；旧设置 JSON 缺这个键也读作 true；显式关闭读回 false', () => {
+    const store = newStore('default-true')
+    const projectId = store.createProject({ name: '默认开启项目', category: 'SaaS' }).id
+    // V1.5 能力默认解锁 §2.1：autoTeamMemberLifecycle 与其余开关一样默认开启
+    expect(getManagerSettings(store, projectId).policy.autoTeamMemberLifecycle).toBe(true)
 
-    // 旧版本写出的设置没有 autoTeamMemberLifecycle 键：读取按缺省 false，其余键照常
+    // 旧版本写出的设置没有 autoTeamMemberLifecycle 键：缺键读作 true（CEO 当时没有机会表态），其余键严格按存值
     store.db
       .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
       .run(
@@ -168,7 +169,11 @@ describe('B2 默认值', () => {
     expect(legacy.enabled).toBe(true)
     expect(legacy.policy.autoDispatchApprovedTasks).toBe(true)
     expect(legacy.policy.maxRecoveryAttempts).toBe(2)
-    expect(legacy.policy.autoTeamMemberLifecycle).toBe(false)
+    expect(legacy.policy.autoTeamMemberLifecycle).toBe(true)
+
+    // 对照：显式关闭过的项目按存值读回 false，不随默认值翻转
+    updateManagerSettings(store, projectId, { policy: { autoTeamMemberLifecycle: false } })
+    expect(getManagerSettings(store, projectId).policy.autoTeamMemberLifecycle).toBe(false)
   })
 })
 
@@ -219,8 +224,8 @@ describe('B3/B4/B5 执行器端到端', () => {
   it('B4 开关关着：同一动作被拒，reason 含 autoTeamMemberLifecycle 关闭，data.manualRoutes 存在，无成员行', async () => {
     const store = newStore('b4-denied')
     const projectId = setupProject(store)
-    // Manager 启用但自动组队开关保持默认关闭
-    updateManagerSettings(store, projectId, { enabled: true })
+    // 默认解锁后开关默认开启：这个行为只在 CEO 显式关闭时成立（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, projectId, { enabled: true, policy: { autoTeamMemberLifecycle: false } })
     const persistedPolicy = getManagerSettings(store, projectId).policy
     expect(persistedPolicy.autoTeamMemberLifecycle).toBe(false)
 

@@ -1222,7 +1222,7 @@ export function transitionTask(store: AdeStore, input: TransitionTaskInput): Tas
       emitTaskAcceptedEvent(store, updated)
     }
 
-      noteTaskMemberWork(store, updated)
+      noteTaskMemberWork(store, updated, input.memberBrief)
       return updated
     })
   } catch (error) {

@@ -21,6 +21,7 @@ import type {
 } from '../../shared/contracts'
 import { enrichAgentTurnUsage } from '../../shared/usage-ledger'
 import { REVIEW_EVIDENCE_OUTPUT_KEY, REVIEW_REPORT_OUTPUT_KEY, REVIEW_REPORT_SCHEMA } from '../../shared/review-quality'
+import { WORK_BRIEF_INPUT_JSON_SCHEMA } from '../../shared/work-brief'
 import {
   genericExecutionContractError,
   MAX_OPTIONAL_ATTACHMENT_FILES,
@@ -57,6 +58,9 @@ import {
 import type { ArtifactInputSnapshotItem } from './artifact-binding-resolution'
 import { composeWorkerReferences } from './skill-prompt'
 import { runWorkspaceAgent, type WorkspaceDelivery } from './workspace-agent'
+import { sanitizeWorkBriefSelfReport } from './work-brief'
+import { listTaskOutputVersions } from '../db/work-brief'
+import type { SanitizedWorkBriefSelfReport } from '../../shared/work-brief'
 import {
   assertWorkerCheckpointLease,
   loadWorkerWorkspaceResumeState,
@@ -84,7 +88,10 @@ import {
 
 const GENERIC_TEXT_TOOL = 'generic_text_delivery'
 
-const GenericDeliverySchema = z.object({
+// V1.5 工作简报：brief 是成员可选的自述。zod 侧只用 z.unknown() 放行，形状校验交给
+// sanitizeWorkBriefSelfReport（清洗宽容：类型不对丢弃或截断打标，绝不让交付失败）。
+// JSON Schema 侧给一个字段齐全、全部不必填的对象结构，与工作区动作 schema 共用 shared 的片段（同源）。
+export const GenericDeliverySchema = z.object({
   summary: z.string().min(1),
   body: z.string().min(1),
   outputs: z
@@ -96,10 +103,11 @@ const GenericDeliverySchema = z.object({
         summary: z.string().optional()
       })
     )
-    .optional()
+    .optional(),
+  brief: z.unknown().nullable().optional()
 })
 
-const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
+export const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
   required: ['summary', 'body'],
@@ -119,16 +127,18 @@ const GENERIC_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
           summary: { type: 'string' }
         }
       }
-    }
+    },
+    brief: WORK_BRIEF_INPUT_JSON_SCHEMA
   }
 }
 
-const GenericMultiDeliverySchema = z.object({
+export const GenericMultiDeliverySchema = z.object({
   summary: z.string().trim().min(1),
-  deliveries: z.array(z.object({ key: z.string().min(1), body: z.string().trim().min(1) }).strict()).min(1)
+  deliveries: z.array(z.object({ key: z.string().min(1), body: z.string().trim().min(1) }).strict()).min(1),
+  brief: z.unknown().nullable().optional()
 }).strict()
 
-const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
+export const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
   required: ['summary', 'deliveries'],
@@ -142,7 +152,8 @@ const GENERIC_MULTI_DELIVERY_JSON_SCHEMA: Record<string, unknown> = {
         required: ['key', 'body'],
         properties: { key: { type: 'string' }, body: { type: 'string' } }
       }
-    }
+    },
+    brief: WORK_BRIEF_INPUT_JSON_SCHEMA
   }
 }
 
@@ -205,6 +216,10 @@ export function buildGenericAgentPrompt(input: GenericPromptContext): string {
       : multi
         ? `请只输出一个 JSON 对象，字段为 summary 和 deliveries：summary 是一句结果说明；deliveries 是数组，每项包含契约中的 key 和非空 body，全部必需项必须交付。不要在这个 JSON 结构之外另写正文。契约数据：${JSON.stringify(outputs)}`
         : `请只输出一个 JSON 对象，字段为 summary 和 body：summary 是一句结果说明，body 是完整交付正文（不能为空）。交付键：${outputs.map(({ key }) => key).join('、')}；契约数据：${JSON.stringify(outputs)}。不要在这个 JSON 结构之外另写正文。`,
+    // V1.5 工作简报：推理模式在「输出方式」补一句自述采集说明；工作区模式对应的那句在 workspace-agent 的协议里
+    !workspace
+      ? '结束时在同一个 JSON 的 brief 字段里如实写：做成了什么（done）、还剩什么没做（remaining）、遇到的问题（issues，每条一个 type：blocked/missing_input/tool_failure/quality/scope_change/other 加一句说明）、需要谁决定（needsDecision）、建议下一步（nextStep）；没有的项留空；只写和这次交付有关的事。不填 brief 不影响交付。'
+      : '',
     hasStructuredData
       ? workspace
         ? '结构化数据项的交付正文（agent_write_delivery 的 body）必须是 JSON 字符串，包含 schemaVersion:1、source（真实来源）、scope（统计口径）、rows（至少一行，所有行列名相同，值只用字符串、数字、布尔值或 null）。未知值用 null；缺失数据不要编造。format=csv 时，宿主将同一结构导出为 CSV。'
@@ -287,11 +302,11 @@ function parseGenericDeliveryPayload(input: {
   outputs: GenericOutput[]
   firstOutput: GenericOutput
   runWorkDir: string
-}): { summary: string; modelUsed: string | null; deliveries: ReturnType<typeof verifyDeliveries> } {
+}): { summary: string; modelUsed: string | null; deliveries: ReturnType<typeof verifyDeliveries>; brief: unknown } {
   const { multi, data, outputs, firstOutput, runWorkDir, modelUsed } = input
   if (multi) {
     const parsed = GenericMultiDeliverySchema.parse(data)
-    return { summary: parsed.summary, modelUsed, deliveries: verifyDeliveries(outputs, parsed.deliveries) }
+    return { summary: parsed.summary, modelUsed, deliveries: verifyDeliveries(outputs, parsed.deliveries), brief: parsed.brief ?? null }
   }
   const parsed = GenericDeliverySchema.safeParse(data)
   const body = parsed.success ? parsed.data.body.trim() : ''
@@ -307,7 +322,8 @@ function parseGenericDeliveryPayload(input: {
   return {
     summary: parsed.data.summary.trim(),
     modelUsed,
-    deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>
+    deliveries: [{ ...firstOutput, body }] as ReturnType<typeof verifyDeliveries>,
+    brief: parsed.success ? parsed.data.brief ?? null : null
   }
 }
 
@@ -734,6 +750,8 @@ export async function executeGenericAgentTask(ctx: {
   let summary: string
   let modelUsed: string | null
   let deliveries: ReturnType<typeof verifyDeliveries>
+  let memberRawBrief: unknown
+  let brief: unknown
   if (workspace) {
     const readRanges = new Map<string, WorkspaceInputReadRange[]>()
     if (checkpointResume) {
@@ -874,6 +892,7 @@ export async function executeGenericAgentTask(ctx: {
       })
       summary = result.summary
       modelUsed = result.modelUsed
+      memberRawBrief = result.brief
       deliveries = verifyDeliveries(
         outputs,
         result.deliveries,
@@ -994,7 +1013,7 @@ export async function executeGenericAgentTask(ctx: {
         )
         // CLEANUP-03：与一次性 CLI 共用交付解析与收尾；native 侧差异只在数据来源（根回合文本）
         // 与 modelUsed 回退运行时绑定。
-        ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
+        ;({ summary, modelUsed, deliveries, brief } = parseGenericDeliveryPayload({
           multi,
           data: extractJsonValue(sendResult.text),
           modelUsed: sendResult.modelUsed ?? binding.modelOverride ?? null,
@@ -1002,11 +1021,12 @@ export async function executeGenericAgentTask(ctx: {
           firstOutput,
           runWorkDir
         }))
+        memberRawBrief = brief
       } else {
         // CLEANUP-03：multi 与单项一次性 CLI 只差交付 schema 对，调用与解析收尾共用；
         // 差异只在传输层（jsonSchema 文件 + stdout 提取由 runStructuredCli 完成）。
         const result = await runGenericDeliveryCli(cliRunner, { ...request, prompt: withMemberInstructions(prompt, readIdentity()) }, multi)
-        ;({ summary, modelUsed, deliveries } = parseGenericDeliveryPayload({
+        ;({ summary, modelUsed, deliveries, brief } = parseGenericDeliveryPayload({
           multi,
           data: result.data,
           modelUsed: result.modelUsed,
@@ -1014,6 +1034,7 @@ export async function executeGenericAgentTask(ctx: {
           firstOutput,
           runWorkDir
         }))
+        memberRawBrief = brief
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -1169,12 +1190,25 @@ export async function executeGenericAgentTask(ctx: {
       artifactIds: assets.map(({ id }) => id),
       finishedAt: nowIso()
     })
+    // V1.5 工作简报：自述与输出摘要同一次流转落库；合法产物清单 = 本任务名下全部真实产物版本
+    //（含本次刚登记的，规格 §2.2「是这个任务名下真实存在的产物版本才保留」）。
+    // 清洗绝不抛错——万一异常也按没填处理，交付照常。
+    let memberBrief: SanitizedWorkBriefSelfReport | null = null
+    try {
+      memberBrief = sanitizeWorkBriefSelfReport({
+        brief: memberRawBrief,
+        validOutputs: listTaskOutputVersions(store, task.id)
+      })
+    } catch {
+      memberBrief = { selfReport: null, status: 'missing' }
+    }
     const finalTask = store.transitionTask({
       taskId: task.id,
       toStatus: 'review',
       actor: task.agentRole,
       reason: resultSummary,
-      summary: resultSummary
+      summary: resultSummary,
+      memberBrief
     })
     for (const asset of assets) {
       appendLog(logPath, `[generic] output=${asset.id} kind=${asset.kind} sha256=${asset.sha256} model=${modelUsed ?? 'unknown'} cost=unknown`)

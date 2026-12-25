@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  DEFAULT_MANAGER_POLICY,
   MANAGER_ERROR_CODES,
   type ManagerActionEnvelope,
   type ManagerActionKind,
@@ -117,7 +118,7 @@ function createTools(
 }
 
 describe('runManagerTurn 有界循环与计数', () => {
-  it('默认策略全关：预授权动作被拒且不调用工具，模型与工具计数相互独立', async () => {
+  it('策略全关（最小权限夹具）时预授权动作被拒且不调用工具，模型与工具计数相互独立', async () => {
     const calls: ToolCall[] = []
     const modelInputs: ManagerModelCallInput[] = []
     const callModel: ManagerCallModel = (input) => {
@@ -140,6 +141,8 @@ describe('runManagerTurn 有界循环与计数', () => {
       text: '推进任务',
       callModel,
       tools: createTools(calls),
+      // V1.5 默认解锁后 resolveManagerPolicy 返回产品默认；这里显式构造「全关」夹具（§2.6）
+      policy: { ...DEFAULT_MANAGER_POLICY, autoTeamMemberLifecycle: false },
       budget: makeBudget()
     })
 

@@ -237,7 +237,8 @@ describe('MGR-08 Manager 事件触发（SPEC V1.1 §10）', () => {
         stage: 'warmup'
       })
       const okr = createOkrRuntime({ store })
-      // 关闭 Manager 时不产生事件
+      // 关闭 Manager 时不产生事件（默认解锁后需显式关闭，§2.6：夹具显式关闭，断言不动）
+      updateManagerSettings(store, project.id, { enabled: false })
       const before = okr.recordMetric({ projectId: project.id, accountTrackId: account.id, views: 1 })
       expect(getManagerEvent(store, `metric_updated:${before.id}`)).toBeNull()
 

@@ -33,6 +33,8 @@ function setup() {
   dirs.push(dir)
   const store = new AdeStore(join(dir, 'store.sqlite'))
   const project = store.createProject({ name: '闭环项目', category: '玩具' })
+  // 默认解锁后经典路径测试需要显式关闭 Manager（§2.6：夹具显式关闭，断言不动）
+  updateManagerSettings(store, project.id, { enabled: false })
   const team = ensureDefaultTeam(store, project.id)
   const invited = inviteTeamMember(store, {
     projectId: project.id,
@@ -189,6 +191,8 @@ describe('V1.6 Manager 派发与完成确认', () => {
 
   it('Manager 关闭时完成记录落库并标明尚未确认，开启后按同一 eventId 补投且不重复', () => {
     const { store, project, memberId } = setup()
+    // 默认解锁后「关闭」是显式存值才有的行为（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, project.id, { enabled: false })
     const turn = createMemberWorkTurn(store, {
       projectId: project.id,
       memberId,

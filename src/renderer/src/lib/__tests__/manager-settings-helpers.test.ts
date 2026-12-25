@@ -6,11 +6,13 @@ import type {
   ManagerSettingsView
 } from '@shared/manager-contracts'
 import type { CostAuthorization } from '@shared/cost-authorization'
-import { unconfirmedCostAuthorization } from '@shared/cost-authorization'
+import { defaultCostAuthorization, unconfirmedCostAuthorization } from '@shared/cost-authorization'
 import {
   buildConfirmCostAuthorizationInput,
   buildCostRuntimeOptions,
   buildManagerSettingsPatch,
+  costAuthorizationStatusLabel,
+  costAuthorizationStatusDetail,
   costAuthorizationSummary,
   costDraftFromAuthorization,
   costSpendSummary,
@@ -112,7 +114,7 @@ function view(overrides: Partial<ManagerSettingsView> = {}): ManagerSettingsView
     revision: 0,
     updatedAt: '',
     lastModifiedBy: null,
-    costAuthorization: unconfirmedCostAuthorization('p1'),
+    costAuthorization: defaultCostAuthorization('p1'),
     costSpend: {
       committedUsd: 0,
       reservedUsd: 0,
@@ -459,6 +461,52 @@ describe('费用授权草稿：三分支字段与草稿保留', () => {
     expect(revoked.find((item) => item.label === '状态')?.value).toBe('已撤销')
     expect(revoked.some((item) => item.label === '撤销时间')).toBe(true)
     expect(describeCostDraft(FULL_DRAFT).find((item) => item.label === '计费方式')?.value).toBe('免费')
+  })
+})
+
+describe('V1.5 费用默认放开：默认授权的界面文案', () => {
+  it('F1/F4 默认授权显示「默认授权」、状态详情是规格 §2.5 原文，不再出现「待确认」口径', () => {
+    const def = defaultCostAuthorization('p1')
+    expect(costAuthorizationStatusLabel(def)).toBe('默认授权')
+    expect(costAuthorizationStatusDetail(def)).toBe(
+      '当前使用默认授权：所有已绑定的运行时都可以发起调用，按订阅方式记账（实际费用保持未知，不按次数限制，不设金额上限）。' +
+      '要改成按量付费并设上限，在下方确认；要停用，点撤销。'
+    )
+    const impact = managerBudgetImpactText(def)
+    expect(impact).toContain('当前费用授权：默认授权（不设金额上限）')
+    expect(impact).toContain('每次调用仍逐次经过费用门禁')
+    expect(impact).not.toContain('未确认计费方式时不会发出')
+    const summary = costAuthorizationSummary(def)
+    expect(summary.find((item) => item.label === '状态')?.value).toBe('默认授权')
+    expect(summary.find((item) => item.label === '授权 ID')?.value).toBe('default:p1')
+    expect(summary.find((item) => item.label === '授权性质')?.value).toBe('默认授权，费用保持未知')
+    expect(summary.some((item) => String(item.value).includes('待确认'))).toBe(false)
+  })
+
+  it('F2 默认授权的草稿：订阅方式、额度来源为默认值、每日上限为空，草稿不脏不强制保存', () => {
+    const def = defaultCostAuthorization('p1')
+    const draft = costDraftFromAuthorization(def)
+    expect(draft).toMatchObject({
+      billingMode: 'subscription',
+      subscriptionSource: '默认授权：跟随运行时自带的账号额度',
+      subscriptionDailyCallLimit: '',
+      freeConfirmed: false
+    })
+    expect(isCostDraftDirty(draft, costDraftFromAuthorization(def))).toBe(false)
+  })
+
+  it('F5 已撤销与已明确确认的文案与改动前一致（对照）', () => {
+    const revoked = auth({ status: 'revoked', revokedAt: '2026-12-16T01:00:00.000Z' })
+    expect(costAuthorizationStatusLabel(revoked)).toBe('已撤销')
+    expect(costAuthorizationStatusDetail(revoked)).toBe(
+      '费用授权已撤销：此后不再发起新的自动化调用；已产生的预占与费用保留，仍需对账。需要继续时在下方重新确认。'
+    )
+    const confirmed = auth()
+    expect(costAuthorizationStatusLabel(confirmed)).toBe('已生效')
+    expect(costAuthorizationStatusDetail(confirmed)).toBe(
+      '费用授权已生效：Manager 每次模型调用前仍会逐次核验授权、运行时、上限与对账状态。'
+    )
+    expect(managerBudgetImpactText(confirmed)).toContain('当前计费方式已生效：免费')
   })
 })
 

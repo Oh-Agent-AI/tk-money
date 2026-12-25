@@ -2,7 +2,8 @@
  * 经营型 Manager Agent 授权模型（SPEC V1.1 §5）。
  *
  * 约定：
- * - 未配置时默认全部关闭（DEFAULT_MANAGER_POLICY），Manager 退回「只提案」模式（最小权限）。
+ * - DEFAULT_MANAGER_POLICY 是最小权限基底（项目归属无效、记录损坏、策略缺省时使用）；
+ *   产品默认（没有设置记录的项目）是能力解锁，见 db/manager-policy.ts 的 defaultManagerPolicy()。
  * - 项目级设置的持久化在 db/manager-policy.ts（app_settings）；本模块只做纯策略判定，
  *   resolveManagerPolicy 的 override 仅用于显式单测/宿主注入，不是已持久化授权来源。
  * - 对外发布、实际扣费、预算变更、主要经营目标变更永远不得被自动/预授权：
@@ -21,6 +22,7 @@ import {
   type ManagerErrorCode,
   type ManagerPolicy
 } from '../../shared/manager-contracts'
+import { defaultManagerPolicy } from '../db/manager-policy'
 import type { AdeStore } from '../db/store'
 
 // ==================== 受保护操作（永远不自动授权） ====================
@@ -50,7 +52,8 @@ function normalizeLimit(value: number | undefined, fallback: number): number {
 }
 
 function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
-  const defaults = DEFAULT_MANAGER_POLICY
+  // 合并基底是产品默认（能力解锁）；autoTeamMemberLifecycle 显式补齐，输出形状与持久化读取一致
+  const defaults = defaultManagerPolicy()
   return {
     autoDispatchApprovedTasks:
       override?.autoDispatchApprovedTasks === undefined
@@ -70,9 +73,26 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
         : override.autoRecoverFailedTasks === true,
     maxRecoveryAttempts: normalizeLimit(override?.maxRecoveryAttempts, defaults.maxRecoveryAttempts),
     maxAdditionalTasks: normalizeLimit(override?.maxAdditionalTasks, defaults.maxAdditionalTasks),
-    ...(override?.autoTeamMemberLifecycle === undefined
-      ? {}
-      : { autoTeamMemberLifecycle: override.autoTeamMemberLifecycle === true })
+    autoTeamMemberLifecycle:
+      override?.autoTeamMemberLifecycle === undefined
+        ? defaults.autoTeamMemberLifecycle
+        : override.autoTeamMemberLifecycle === true,
+    autoConfirmPlan:
+      override?.autoConfirmPlan === undefined
+        ? defaults.autoConfirmPlan
+        : override.autoConfirmPlan === true,
+    autoReassignTasks:
+      override?.autoReassignTasks === undefined
+        ? defaults.autoReassignTasks
+        : override.autoReassignTasks === true,
+    autoCancelTasks:
+      override?.autoCancelTasks === undefined
+        ? defaults.autoCancelTasks
+        : override.autoCancelTasks === true,
+    autoWriteMemory:
+      override?.autoWriteMemory === undefined
+        ? defaults.autoWriteMemory
+        : override.autoWriteMemory === true
   }
 }
 
@@ -80,8 +100,8 @@ function mergePolicy(override?: Partial<ManagerPolicy>): ManagerPolicy {
  * 解析项目的 Manager 授权策略。
  *
  * 本函数不读写数据库。项目不存在或 projectId 为空时忽略任何 override，
- * 固定返回默认最小权限；项目存在时返回默认值合并显式 override。
- * 调用方不得把 override 当作已持久化的授权来源。
+ * 固定返回 DEFAULT_MANAGER_POLICY（最小权限）；项目存在时返回产品默认（能力解锁）
+ * 合并显式 override。调用方不得把 override 当作已持久化的授权来源。
  */
 export function resolveManagerPolicy(
   store: AdeStore,
@@ -141,24 +161,29 @@ function collectProtectedOperations(ctx: ManagerAuthorizationContext): ManagerPr
 
 /**
  * pre_authorized 档位的细粒度校验：开关与上限必须同时满足。
- * 返回 null 表示允许，否则返回拒绝原因。
+ * 返回 null 表示允许；否则返回拒绝原因与结果（denied=直接拒绝，approval_required=转给 CEO 决定）。
  */
+interface PreAuthorizedDenial {
+  reason: string
+  outcome: 'denied' | 'approval_required'
+}
+
 function preAuthorizedDenial(
   policy: ManagerPolicy,
   envelope: ManagerActionEnvelope,
   ctx: ManagerAuthorizationContext
-): string | null {
+): PreAuthorizedDenial | null {
   const { action } = envelope
   switch (action.kind) {
     case 'dispatch_task':
       return policy.autoDispatchApprovedTasks
         ? null
-        : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+        : { reason: '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）', outcome: 'denied' }
     case 'assign_member_work':
       if (action.payload.kind === 'task' || action.payload.taskId) {
         return policy.autoDispatchApprovedTasks
           ? null
-          : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+          : { reason: '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）', outcome: 'denied' }
       }
       return null
     case 'pause_member_work':
@@ -168,32 +193,38 @@ function preAuthorizedDenial(
       if (action.payload.taskId) {
         return policy.autoDispatchApprovedTasks
           ? null
-          : '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）'
+          : { reason: '未授权自动派发已批准任务（autoDispatchApprovedTasks 关闭）', outcome: 'denied' }
       }
       return null
     case 'review_delivery':
       return policy.autoReviewInternalDeliveries
         ? null
-        : '未授权自动验收内部交付（autoReviewInternalDeliveries 关闭）'
+        : { reason: '未授权自动验收内部交付（autoReviewInternalDeliveries 关闭）', outcome: 'denied' }
     case 'resolve_blocker': {
       if (!policy.autoRecoverFailedTasks) {
-        return '未授权自动恢复失败任务（autoRecoverFailedTasks 关闭）'
+        return { reason: '未授权自动恢复失败任务（autoRecoverFailedTasks 关闭）', outcome: 'denied' }
       }
       const used = Math.max(0, Math.floor(ctx.recoveryAttemptsUsed ?? 0))
       if (used >= policy.maxRecoveryAttempts) {
-        return `自动恢复次数已达上限（已用 ${used} / 上限 ${policy.maxRecoveryAttempts}）`
+        return {
+          reason: `自动恢复次数已达上限（已用 ${used} / 上限 ${policy.maxRecoveryAttempts}）`,
+          outcome: 'denied'
+        }
       }
       return null
     }
     case 'propose_plan_patch': {
       if (!policy.autoReprioritizePendingTasks) {
-        return '未授权自动调整待处理计划（autoReprioritizePendingTasks 关闭）'
+        return { reason: '未授权自动调整待处理计划（autoReprioritizePendingTasks 关闭）', outcome: 'denied' }
       }
       const addCount = action.payload.changes.filter((change) => change.type === 'add_task').length
       if (addCount > 0) {
         const used = Math.max(0, Math.floor(ctx.additionalTasksUsed ?? 0))
         if (used + addCount > policy.maxAdditionalTasks) {
-          return `新增任务数超过上限（本次 +${addCount}，已用 ${used} / 上限 ${policy.maxAdditionalTasks}）`
+          return {
+            reason: `新增任务数超过上限（本次 +${addCount}，已用 ${used} / 上限 ${policy.maxAdditionalTasks}）`,
+            outcome: 'denied'
+          }
         }
       }
       return null
@@ -201,11 +232,33 @@ function preAuthorizedDenial(
     case 'team_member_invite':
       return policy.autoTeamMemberLifecycle === true
         ? null
-        : '未授权 Manager 自动组队增员（autoTeamMemberLifecycle 关闭）；禁止自动扩员，用户仍可手工增员与群内讨论'
+        : {
+            reason: '未授权 Manager 自动组队增员（autoTeamMemberLifecycle 关闭）；禁止自动扩员，用户仍可手工增员与群内讨论',
+            outcome: 'denied'
+          }
     case 'team_member_deactivate':
       return policy.autoTeamMemberLifecycle === true
         ? null
-        : '未授权 Manager 自动停用成员（autoTeamMemberLifecycle 关闭），请由用户手工处理成员状态'
+        : {
+            reason: '未授权 Manager 自动停用成员（autoTeamMemberLifecycle 关闭），请由用户手工处理成员状态',
+            outcome: 'denied'
+          }
+    case 'reassign_task':
+      // 开关关着时管家只能提请求（approval_required）：改派与否由 CEO 在任务卡上手动决定
+      return policy.autoReassignTasks === true
+        ? null
+        : {
+            reason: '未授权 Manager 改派任务（autoReassignTasks 关闭）；如需改派，请在任务卡上手动指派，或开启设置里的「允许 Manager 改派任务」后再让 Manager 提交',
+            outcome: 'approval_required'
+          }
+    case 'cancel_task':
+      // 开关关着时管家只能提请求（approval_required）：取消与否由 CEO 手动决定
+      return policy.autoCancelTasks === true
+        ? null
+        : {
+            reason: '未授权 Manager 取消任务（autoCancelTasks 关闭）；如需取消，请手动取消任务，或开启设置里的「允许 Manager 取消任务」后再让 Manager 提交',
+            outcome: 'approval_required'
+          }
     default:
       return null
   }
@@ -259,9 +312,9 @@ export function authorizeManagerActionForTier(
       return {
         tier,
         allowed: false,
-        outcome: 'denied',
+        outcome: denial.outcome,
         code: MANAGER_ERROR_CODES.ACTION_NOT_AUTHORIZED,
-        reason: denial
+        reason: denial.reason
       }
     }
     if (envelope.action.kind === 'propose_plan_patch' && ctx.planPatchApprovalReason) {

@@ -55,6 +55,7 @@ import {
   inviteTeamMember,
   listTeamMemberDirectory
 } from '../db/team-member-lifecycle'
+import { revokeCostAuthorization } from '../db/cost-authorization'
 
 const dirs: string[] = []
 const stores: AdeStore[] = []
@@ -86,8 +87,11 @@ function setup(options: { runtimeAvailable?: boolean; managerEnabled?: boolean; 
         ? { available: true }
         : { available: false, reason: `Runtime cli_codex 未安装（测试观测）` }
   }
-  if (options.managerEnabled) {
+  // V1.5 默认解锁后 Manager 默认启用：managerEnabled === false 必须显式写存值（§2.6）
+  if (options.managerEnabled === true) {
     updateManagerSettings(store, project.id, { enabled: true })
+  } else if (options.managerEnabled === false) {
+    updateManagerSettings(store, project.id, { enabled: false })
   }
   if (options.costAuthorized !== false) {
     confirmCostAuthorization(store, {
@@ -260,10 +264,11 @@ describe('E3 Manager 组队契约解析、宿主绑定与默认授权', () => {
     expect(badStrategy.ok).toBe(false)
   })
 
-  it('默认策略未授权自动组队/停用；模型伪造 projectId 在宿主绑定下仍只落宿主项目', async () => {
+  it('组队开关关闭时未授权自动组队/停用；模型伪造 projectId 在宿主绑定下仍只落宿主项目', async () => {
     const { store, projectId, ports } = setup()
     const otherProjectId = store.createProject({ name: '另一项目', category: 'SaaS' }).id
-    const policy = resolveManagerPolicy(store, projectId)
+    // 默认解锁后开关默认开启：这个拒绝行为只在显式关闭 autoTeamMemberLifecycle 时成立（§2.6）
+    const policy = resolveManagerPolicy(store, projectId, { autoTeamMemberLifecycle: false })
     const env = envelopeOf(projectId, inviteProposal(projectId, 'act-default-deny', { displayName: '默认拒绝成员' }))
     const decision = authorizeManagerAction(policy, env)
     expect(decision.allowed).toBe(false)
@@ -801,11 +806,12 @@ describe('T12 Manager 关闭 / Runtime 缺 / 预算不足：零自动推理并�
     expectManualDiscussionRoutes(manual)
     expectNoExecutionArtifacts(store, projectId)
 
-    // 计费方式未确认（新项目无授权记录）同样不自动推理并给出待确认原因
+    // 费用授权被撤销（V1.5 默认放开后，新项目读取为默认授权并放行；被拒前提改为显式撤销）同样不自动推理
     const fresh = new AdeStore(join(mkdtempSync(join(tmpdir(), 'tk-money-e03-billing-')), 'b.sqlite'))
     stores.push(fresh)
     const proj = fresh.createProject({ name: '未确认计费项目', category: 'SaaS' })
     updateManagerSettings(fresh, proj.id, { enabled: true })
+    revokeCostAuthorization(fresh, proj.id, 'CEO 暂停自动化')
     const unconfirmed = inviteTeamMember(fresh, {
       projectId: proj.id,
       displayName: '待确认计费成员',
@@ -813,7 +819,7 @@ describe('T12 Manager 关闭 / Runtime 缺 / 预算不足：零自动推理并�
     })
     expect(unconfirmed.budgetStatus).toBe('unconfirmed')
     expect(unconfirmed.budgetStatus).not.toBe('ok')
-    expect(unconfirmed.reasonCode).toBe('COST_BILLING_UNCONFIRMED')
+    expect(unconfirmed.reasonCode).toBe('COST_AUTHORIZATION_REVOKED')
     expectManualDiscussionRoutes(unconfirmed)
   })
 })

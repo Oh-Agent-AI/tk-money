@@ -122,6 +122,8 @@ export type ManagerAction =
   | { kind: 'pause_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'start_member_work'; payload: MemberWorkControlPayload }
   | { kind: 'continue_member_work'; payload: MemberWorkControlPayload }
+  | { kind: 'reassign_task'; payload: ReassignTaskPayload }
+  | { kind: 'cancel_task'; payload: CancelTaskPayload }
 
 export interface ProposeWorkOrderPayload {
   content?: Record<string, unknown>
@@ -150,6 +152,21 @@ export interface MemberWorkControlPayload {
   memberId: string
   taskId?: string | null
   turnId?: string | null
+}
+
+/** V1.5 任务级运行控制：把任务改派给另一个 active 的 Agent 成员（进行中的任务先登记、后停旧运行） */
+export interface ReassignTaskPayload {
+  taskId: string
+  toMemberId: string
+  reason: string
+  /** 可选交接说明，随改派事实留给新成员与 CEO */
+  handoffNote?: string
+}
+
+/** V1.5 任务级运行控制：取消任务（进行中的任务先停运行，停止确认后才取消） */
+export interface CancelTaskPayload {
+  taskId: string
+  reason: string
 }
 
 export interface RecordMetricsPayload {
@@ -346,7 +363,8 @@ export const MANAGER_READ_TOOL_IDS = [
   'get_project_state',
   'query_metrics',
   'search_resources',
-  'read_artifact'
+  'read_artifact',
+  'get_task_briefs'
 ] as const
 
 export type ManagerReadToolId = (typeof MANAGER_READ_TOOL_IDS)[number]
@@ -389,9 +407,38 @@ export interface ManagerPolicy {
   maxAdditionalTasks: number
   /** D5-E E3：是否允许受控 Manager 自动组队/停用成员；可选字段兼容旧设置，缺省视为关闭 */
   autoTeamMemberLifecycle?: boolean
+  /**
+   * V1.5 计划自动确认：是否允许宿主在管家提交纯任务计划后立即确认（确认人 manager）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。带新周期目标的计划不受这个开关影响，始终等 CEO。
+   */
+  autoConfirmPlan?: boolean
+  /**
+   * V1.5 任务级运行控制：是否允许 Manager 改派任务（reassign_task）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。关闭时由 CEO 在任务卡上手动指派。
+   */
+  autoReassignTasks?: boolean
+  /**
+   * V1.5 任务级运行控制：是否允许 Manager 取消任务（cancel_task）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。必需质检与发布类任务也可取消，回执会标出移除的门禁。
+   */
+  autoCancelTasks?: boolean
+  /**
+   * V1.5 管家写记忆：是否允许 Manager 把 propose_memory 直接写入项目记忆（来源 manager）。
+   * 可选字段兼容旧设置；持久化记录缺这个键读作产品默认（true），
+   * 记录损坏按最小权限回落（false）。关闭时退回只发一条待办消息，与改动前逐字一致；
+   * 管家仍然没有修改或删除记忆的动作。
+   */
+  autoWriteMemory?: boolean
 }
 
-/** 未配置时默认全关：Manager 退回「只提案」模式（最小权限） */
+/**
+ * 最小权限基底：项目归属无效、记录损坏、策略缺省合并时的兜底（全关、上限 0）。
+ * 产品默认（没有设置记录的项目）是能力解锁，见 db/manager-policy.ts 的
+ * defaultManagerPolicy() / DEFAULT_MANAGER_ENABLED；不要把解锁后的值写进这里。
+ */
 export const DEFAULT_MANAGER_POLICY: ManagerPolicy = {
   autoDispatchApprovedTasks: false,
   autoReprioritizePendingTasks: false,
@@ -422,7 +469,9 @@ export const MANAGER_ACTION_TIER: Record<ManagerActionKind, ManagerAuthorization
   assign_member_work: 'pre_authorized',
   pause_member_work: 'pre_authorized',
   start_member_work: 'pre_authorized',
-  continue_member_work: 'pre_authorized'
+  continue_member_work: 'pre_authorized',
+  reassign_task: 'pre_authorized',
+  cancel_task: 'pre_authorized'
 }
 
 // ==================== §7.3 目标 / KR / 任务联合提案 ====================

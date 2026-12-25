@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { isUncertainSendReceipt } from '../../shared/chat/send-contract'
 import type { ConversationInterpreter } from '../bot/conversation'
 import { createBotRuntime } from '../bot/runtime'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AgentSessionService } from '../agent-session/service'
 import type { SessionDriverOptions } from '../agent-session/driver-factory'
 import type { AgentDriverEvent } from '../agent-session/driver-events'
@@ -352,6 +353,8 @@ describe('BOT_SEND sendIdempotent 幂等与派发边界（U04）', () => {
     const store = new AdeStore(join(dir, 'bot.sqlite'))
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '本地项目', category: '玩具', projectDir: join(dir, 'proj') }).id
+    // 经典路径是「显式关闭」的对照：默认解锁后必须写明 enabled=false（§2.6）
+    updateManagerSettings(store, projectId, { enabled: false })
 
     let calls = 0
     const interpret: ConversationInterpreter = async () => {
@@ -385,6 +388,7 @@ describe('BOT_SEND sendIdempotent 幂等与派发边界（U04）', () => {
     const store = new AdeStore(join(dir, 'bot.sqlite'))
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '模型项目', category: '玩具' }).id
+    updateManagerSettings(store, projectId, { enabled: false }) // 经典路径对照（§2.6）
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
 
     let mode: 'ok' | 'throw' = 'ok'
@@ -426,6 +430,7 @@ describe('BOT_SEND sendIdempotent 幂等与派发边界（U04）', () => {
     const store = new AdeStore(join(dir, 'bot.sqlite'))
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '前置失败项目', category: '玩具' }).id
+    updateManagerSettings(store, projectId, { enabled: false }) // 经典路径对照（§2.6）
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
 
     let calls = 0
@@ -463,6 +468,7 @@ describe('BOT_SEND sendIdempotent 幂等与派发边界（U04）', () => {
     const store = new AdeStore(join(dir, 'bot.sqlite'))
     cleanupFns.push(() => store.close())
     const projectId = store.createProject({ name: '在途项目', category: '玩具' }).id
+    updateManagerSettings(store, projectId, { enabled: false }) // 经典路径对照（§2.6）
     store.setRuntimeBinding({ agentRole: 'coordinator', runtimeId: 'cli_codex', projectId })
 
     let release!: () => void

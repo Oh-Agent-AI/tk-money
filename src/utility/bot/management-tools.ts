@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { ACCOUNT_STAGES, AGENT_ROLES, TASK_PRIORITIES, TASK_TYPES } from '../../shared/contracts'
-import type { AccountTrack, Asset } from '../../shared/contracts'
+import type { AccountTrack, Asset, TaskStatus } from '../../shared/contracts'
 import { DEFAULT_MANAGER_TURN_BUDGET, type ManagerPlanProposal } from '../../shared/manager-contracts'
+import {
+  parseWorkBrief,
+  type WorkBrief
+} from '../../shared/work-brief'
 import { acceptedArtifactRejectionReason, isImportedArtifact } from '../acceptance/accepted-artifact'
 import { plannerExecutionCapabilities } from '../coordinator/planner'
 import type { AdeStore } from '../db/store'
+import { countBriefRowsForTask, listBriefRowsForTask } from '../db/work-brief'
 import { TEXT_INPUT_KINDS } from '../executor/artifact-input'
 import { listBuiltinTools } from '../tools/tool-registry'
 import {
@@ -27,6 +32,7 @@ export const MANAGEMENT_TOOL_IDS = [
   'query_metrics',
   'search_resources',
   'read_artifact',
+  'get_task_briefs',
   'propose_plan',
   'review_delivery'
 ] as const
@@ -288,6 +294,25 @@ export interface ReadArtifactMediaResult {
 }
 
 export type ReadArtifactResult = ReadArtifactTextResult | ReadArtifactMediaResult
+
+// ==================== get_task_briefs（V1.5 第二包 §2.3） ====================
+
+const GET_TASK_BRIEFS_SCHEMA = z
+  .object({
+    taskId: z.string().trim().min(1).max(256),
+    limit: z.number().int().min(1).max(50).optional()
+  })
+  .strict()
+
+export interface GetTaskBriefsResult {
+  taskId: string
+  title: string
+  status: TaskStatus
+  /** 任务名下简报总数（返回的 briefs 只是从新到旧的前 limit 条） */
+  total: number
+  /** 完整简报（事实段与成员自述，形状与第一包的 WorkBrief 相同），从新到旧 */
+  briefs: WorkBrief[]
+}
 
 function readTextRange(
   filePath: string,
@@ -857,6 +882,38 @@ const READ_ARTIFACT_TOOL: ManagementToolDefinition = {
   }
 }
 
+const GET_TASK_BRIEFS_TOOL: ManagementToolDefinition = {
+  id: 'get_task_briefs',
+  description:
+    '按任务读取成员工作简报历史（事实段与成员自述，从新到旧；「成员自述」是成员的说法，未经核实），只读。规划、返工或处理阻塞之前先看这个任务的简报历史；同一个任务反复出现同类问题时，先检查计划、输入或分工，不要原样再派一次。',
+  risk: 'read',
+  inputSchema: GET_TASK_BRIEFS_SCHEMA,
+  execute: (input: z.infer<typeof GET_TASK_BRIEFS_SCHEMA>, ctx) => {
+    const missing = requireProject(ctx.store, ctx.projectId)
+    if (missing) return missing
+    const task = ctx.store.getTask(input.taskId)
+    if (!task || task.projectId !== ctx.projectId) {
+      return fail(MANAGEMENT_TOOL_ERROR_CODES.TASK_NOT_FOUND, `任务不存在或不属于当前项目: ${input.taskId}`, {
+        taskId: input.taskId
+      })
+    }
+    const limit = input.limit ?? 10
+    const briefs: WorkBrief[] = []
+    for (const row of listBriefRowsForTask(ctx.store, task.id, limit)) {
+      const brief = parseWorkBrief(row.brief_json == null ? null : String(row.brief_json))
+      if (brief) briefs.push(brief)
+    }
+    const result: GetTaskBriefsResult = {
+      taskId: task.id,
+      title: task.title,
+      status: task.status,
+      total: countBriefRowsForTask(ctx.store, task.id),
+      briefs
+    }
+    return ok(result)
+  }
+}
+
 const PROPOSE_PLAN_TOOL: ManagementToolDefinition = {
   id: 'propose_plan',
   description: '生成计划提案记录；只产出提案，不创建目标、KR、计划或任务。',
@@ -934,6 +991,7 @@ const MANAGEMENT_TOOLS: readonly ManagementToolDefinition[] = [
   QUERY_METRICS_TOOL,
   SEARCH_RESOURCES_TOOL,
   READ_ARTIFACT_TOOL,
+  GET_TASK_BRIEFS_TOOL,
   PROPOSE_PLAN_TOOL,
   REVIEW_DELIVERY_TOOL
 ]

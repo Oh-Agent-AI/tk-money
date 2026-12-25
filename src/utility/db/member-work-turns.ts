@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Task } from '../../shared/contracts'
+import {
+  parseWorkBrief,
+  WORK_BRIEF_OUTCOME_LABELS,
+  type SanitizedWorkBriefSelfReport,
+  type WorkBrief,
+  type WorkBriefOutcome
+} from '../../shared/work-brief'
 import type { ManagerEvent } from '../../shared/manager-contracts'
 import { managerTaskStateVersion } from '../bot/manager-versions'
 import { getManagerSettings } from './manager-policy'
@@ -9,6 +16,7 @@ import { nowIso, withTransaction, type SqlRow } from './store-shared'
 import { recordTeamSystemEvent } from './team-collaboration'
 import type { TeamDeliveryDriver } from './team-deliveries'
 import { markPausedInquiryQueued, queuedInquiryIsPaused } from './member-execution-pause-query'
+import { buildMinimalWorkBrief, buildWorkBrief, existingSelfReportOf, listBriefRowsForTask } from './work-brief'
 
 export type MemberWorkTurnKind = 'task' | 'inquiry'
 export type MemberWorkTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain'
@@ -36,6 +44,8 @@ export interface MemberWorkTurn {
   confirmationStatus: MemberWorkConfirmationStatus
   sessionId: string | null
   runId: string | null
+  /** 收口时落下的结构化工作简报（JSON）；未收口或迁移前的旧回合为 null */
+  briefJson: string | null
   createdAt: string
   updatedAt: string
   finishedAt: string | null
@@ -110,6 +120,7 @@ function rowToTurn(row: SqlRow): MemberWorkTurn {
     confirmationStatus: String(row.confirmation_status) as MemberWorkConfirmationStatus,
     sessionId: row.session_id == null ? null : String(row.session_id),
     runId: row.run_id == null ? null : String(row.run_id),
+    briefJson: row.brief_json == null ? null : String(row.brief_json),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     finishedAt: row.finished_at == null ? null : String(row.finished_at)
@@ -136,6 +147,18 @@ export function listOpenMemberWorkTurnsForTask(store: AdeStore, taskId: string):
   const rows = store.db
     .prepare(`SELECT * FROM member_work_turns WHERE task_id = ? AND status IN ('queued', 'running')`)
     .all(taskId) as SqlRow[]
+  return rows.map(rowToTurn)
+}
+
+/** 某项目某成员的全部未结束回合（任务与问询一起）。停用收口用：成员停用后不会再回来收尾。 */
+export function listOpenMemberWorkTurnsForMember(store: AdeStore, projectId: string, memberId: string): MemberWorkTurn[] {
+  const rows = store.db
+    .prepare(
+      `SELECT * FROM member_work_turns
+        WHERE project_id = ? AND member_id = ? AND status IN ('queued', 'running')
+        ORDER BY created_at ASC`
+    )
+    .all(projectId, memberId) as SqlRow[]
   return rows.map(rowToTurn)
 }
 
@@ -256,6 +279,72 @@ export function createMemberWorkTurn(store: AdeStore, input: AssignMemberWorkInp
   return getMemberWorkTurn(store, id)!
 }
 
+/**
+ * 收口时生成简报并写入 brief_json（规格 §2.3）。唯一收口函数的每个收口路径都经这里留简报。
+ * 兜底：生成简报出任何错都不能让收口失败——写一条只有 outcome 和「简报生成失败」的最小简报，
+ * 并记审计 work_brief.build_failed（带回合 id 与错误信息）。
+ */
+function writeBriefJson(
+  store: AdeStore,
+  turn: MemberWorkTurn,
+  input: {
+    status: Exclude<MemberWorkTurnStatus, 'queued' | 'running'>
+    finishedAt: string | null
+    selfReport?: SanitizedWorkBriefSelfReport | null
+    selfReportNotApplicable?: boolean
+    hostNote?: string | null
+    managerNote?: string | null
+  }
+): void {
+  let briefJson: string
+  try {
+    const brief = buildWorkBrief(store, {
+      turnId: turn.id,
+      taskId: turn.taskId,
+      projectId: turn.projectId,
+      memberId: turn.memberId,
+      outcome: input.status,
+      startedAt: turn.createdAt,
+      finishedAt: input.finishedAt,
+      closure: {
+        status: input.status,
+        ...(input.selfReport !== undefined ? { selfReport: input.selfReport } : {}),
+        ...(input.selfReportNotApplicable ? { selfReportNotApplicable: true } : {}),
+        hostNote: input.hostNote ?? null,
+        managerNote: input.managerNote ?? null
+      }
+    })
+    briefJson = JSON.stringify(brief)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    try {
+      store.recordAudit({
+        projectId: turn.projectId,
+        taskId: turn.taskId,
+        actor: 'host',
+        action: 'work_brief.build_failed',
+        eventType: 'work_brief',
+        decision: 'allowed',
+        reason: `成员回合 ${turn.id} 的工作简报生成失败，已落最小简报，收口不受影响：${detail}`,
+        metadataJson: JSON.stringify({ turnId: turn.id, error: detail })
+      })
+    } catch {
+      // 审计也失败时不再抛：收口不能被简报拖垮
+    }
+    briefJson = JSON.stringify(
+      buildMinimalWorkBrief({
+        turnId: turn.id,
+        taskId: turn.taskId,
+        projectId: turn.projectId,
+        memberId: turn.memberId,
+        outcome: input.status,
+        finishedAt: input.finishedAt
+      })
+    )
+  }
+  store.db.prepare('UPDATE member_work_turns SET brief_json = ? WHERE id = ?').run(briefJson, turn.id)
+}
+
 export function finishMemberWorkTurn(
   store: AdeStore,
   turnId: string,
@@ -267,6 +356,14 @@ export function finishMemberWorkTurn(
     sessionId?: string | null
     runId?: string | null
     emitInquiryEvent?: boolean
+    /** 本轮成员自述（清洗后）；不传按 missing 处理。改派/冲突收口沿用旧回合已有的自述。 */
+    selfReport?: SanitizedWorkBriefSelfReport | null
+    /** 问询回合不采集自述（规格 §2.2） */
+    selfReportNotApplicable?: boolean
+    /** 宿主说明（被挡下、改派、停用等） */
+    hostNote?: string | null
+    /** 管家附言（改派时的 handoffNote） */
+    managerNote?: string | null
   }
 ): MemberWorkTurn {
   return withTransaction(store, () => {
@@ -287,7 +384,16 @@ export function finishMemberWorkTurn(
           turnId
         )
       const conflicted = getMemberWorkTurn(store, turnId)!
-      postTurnNotice(store, conflicted, '结果不明，先对账')
+      writeBriefJson(store, conflicted, {
+        status: 'uncertain',
+        finishedAt: conflicted.finishedAt,
+        selfReport: input.selfReport ?? existingSelfReportOf(conflicted.briefJson),
+        hostNote: input.hostNote ?? '同一回合收到互相冲突的完成回执，先对账',
+        managerNote: input.managerNote ?? null,
+        ...(conflicted.kind === 'inquiry' ? { selfReportNotApplicable: true } : {})
+      })
+      const withBrief = getMemberWorkTurn(store, turnId)!
+      postTurnNotice(store, withBrief, '结果不明，先对账')
       if (input.emitInquiryEvent !== false && conflicted.kind === 'inquiry') {
         enqueueTurnFinished(store, conflicted)
       }
@@ -316,6 +422,16 @@ export function finishMemberWorkTurn(
         turnId
       )
     const finished = getMemberWorkTurn(store, turnId)!
+    // 没有新填的自述时沿用旧回合已有的（如冲突二次收口）；正常收口旧回合是打开状态，通常为 null。
+    const selfReport = input.selfReport !== undefined ? input.selfReport : existingSelfReportOf(current.briefJson)
+    writeBriefJson(store, finished, {
+      status: input.status,
+      finishedAt: now,
+      selfReport,
+      ...(input.selfReportNotApplicable ? { selfReportNotApplicable: true } : {}),
+      hostNote: input.hostNote ?? null,
+      managerNote: input.managerNote ?? null
+    })
     postTurnNotice(store, finished, finished.blockerText ?? '')
     const shouldEmit = finished.kind === 'inquiry' || input.emitInquiryEvent === true
     if (shouldEmit) enqueueTurnFinished(store, finished)
@@ -323,7 +439,7 @@ export function finishMemberWorkTurn(
   })
 }
 
-export function noteTaskMemberWork(store: AdeStore, task: Task): void {
+export function noteTaskMemberWork(store: AdeStore, task: Task, memberBrief?: SanitizedWorkBriefSelfReport | null): void {
   const terminal =
     task.status === 'review' ||
     task.status === 'done' ||
@@ -338,8 +454,9 @@ export function noteTaskMemberWork(store: AdeStore, task: Task): void {
   }
   if (!terminal) return
   let turns = listOpenMemberWorkTurnsForTask(store, task.id)
+  let backfilled = false
   if (turns.length === 0) {
-    const prior = store.db.prepare('SELECT 1 AS n FROM member_work_turns WHERE task_id = ? LIMIT 1').get(task.id)
+    const prior = store.db.prepare('SELECT 1 FROM member_work_turns WHERE task_id = ? LIMIT 1').get(task.id)
     if (prior) return
     const memberId = task.assigneeMemberId
     if (!memberId) return
@@ -357,15 +474,32 @@ export function noteTaskMemberWork(store: AdeStore, task: Task): void {
       instructionText: task.description || task.title
     })
     turns = [created]
+    backfilled = true
   }
   const outcome: Exclude<MemberWorkTurnStatus, 'queued' | 'running'> =
     task.status === 'cancelled' ? 'cancelled' : task.status === 'failed' || task.status === 'needs_you' ? 'failed' : 'succeeded'
+  const now = nowIso()
   for (const turn of turns) {
+    // 任务还没开始跑就被挡下（回合窗口内没有运行）→ 宿主说明写被挡下的原因；跑过的失败路径按规格 hostNote 留空，原因走 stopReason。
+    let hostNote: string | null = null
+    if (!backfilled && (outcome === 'failed' || outcome === 'cancelled')) {
+      const sawRun = store.db
+        .prepare(
+          'SELECT 1 FROM agent_runs WHERE task_id = ? AND started_at >= ? AND started_at <= ? LIMIT 1'
+        )
+        .get(task.id, turn.createdAt, now)
+      if (!sawRun) hostNote = task.blockedReason || task.errorMessage || null
+    } else if (backfilled) {
+      hostNote = task.blockedReason || task.errorMessage || null
+    }
     finishMemberWorkTurn(store, turn.id, {
       status: outcome,
       resultSummary: task.outputSummary || task.blockedReason || task.errorMessage || task.status,
       blockerText: task.status === 'needs_you' || task.status === 'failed' ? task.blockedReason || task.errorMessage : null,
-      emitInquiryEvent: false
+      emitInquiryEvent: false,
+      // 补建的回合也带自述：交付真实发生过，简报跟着输出摘要走（同生同灭）
+      selfReport: memberBrief,
+      hostNote
     })
   }
 }
@@ -463,28 +597,97 @@ export async function pumpMemberWorkInquiries(store: AdeStore, projectId: string
         finishMemberWorkTurn(store, turn.id, {
           status: 'cancelled',
           resultSummary: receipt.replyText ?? '问询已取消',
-          sessionId: receipt.adeSessionId ?? null
+          sessionId: receipt.adeSessionId ?? null,
+          selfReportNotApplicable: true
         })
       } else if (stop === 'error' || stop === 'timeout' || stop === 'unknown') {
         finishMemberWorkTurn(store, turn.id, {
           status: 'uncertain',
           resultSummary: receipt.replyText ?? `问询结果未确认（${stop}）`,
-          sessionId: receipt.adeSessionId ?? null
+          sessionId: receipt.adeSessionId ?? null,
+          selfReportNotApplicable: true
         })
       } else {
         finishMemberWorkTurn(store, turn.id, {
           status: 'succeeded',
           resultSummary: receipt.replyText ?? '问询已回复',
-          sessionId: receipt.adeSessionId ?? null
+          sessionId: receipt.adeSessionId ?? null,
+          selfReportNotApplicable: true
         })
       }
     } catch (err) {
       finishMemberWorkTurn(store, turn.id, {
         status: 'uncertain',
-        resultSummary: err instanceof Error ? err.message : String(err)
+        resultSummary: err instanceof Error ? err.message : String(err),
+        selfReportNotApplicable: true
       })
     }
   }
+}
+
+/** 接手提示词里最多带最近 3 条简报（规格 §2.5），总长不超过 2000 字，超了从最旧的开始丢。 */
+const BRIEF_PROMPT_MAX_ITEMS = 3
+const BRIEF_PROMPT_TOTAL_LIMIT = 2000
+
+/** 结果的措辞取 shared 的同一份标签（唤醒渲染、任务摘要与复盘统计共用），不在这里另写一套。 */
+function workBriefOutcomeLabel(outcome: string): string {
+  return WORK_BRIEF_OUTCOME_LABELS[outcome as WorkBriefOutcome] ?? '结果不确定'
+}
+
+/**
+ * 一条简报的提示词片段：结果、事实里的停止原因与宿主说明、自述全文、管家附言。
+ * 不带成员姓名（只标「上一轮成员自述」）、不带任何聊天内容、不带旧回合的指令原文（规格 §2.5 / 不变量 4）。
+ */
+function briefPromptItem(brief: WorkBrief): string {
+  const facts = brief.facts
+  const lines = [`结果：${workBriefOutcomeLabel(brief.outcome)}`]
+  if (facts.stopReason) lines.push(`停止原因：${facts.stopReason}`)
+  if (facts.hostNote) lines.push(`宿主说明：${facts.hostNote}`)
+  if (brief.managerNote) lines.push(`管家附言：${brief.managerNote}`)
+  const report = brief.selfReport
+  if (report) {
+    const reportParts: string[] = [`做成了什么：${report.done}`]
+    if (report.remaining) reportParts.push(`还剩什么：${report.remaining}`)
+    for (const issue of report.issues) reportParts.push(`问题（${issue.type}）：${issue.text}`)
+    if (report.needsDecision) reportParts.push(`需要谁决定：${report.needsDecision}`)
+    if (report.nextStep) reportParts.push(`建议下一步：${report.nextStep}`)
+    lines.push(`上一轮成员自述：${reportParts.join('；')}`)
+  }
+  else if (brief.selfReportStatus === 'not_applicable') {
+    lines.push('上一轮没有成员自述（问询回合不采集）')
+  }
+  else {
+    lines.push('上一轮成员没有留下自述')
+  }
+  return lines.join('\n')
+}
+
+function recentBriefsPromptSection(store: AdeStore, taskId: string): string {
+  const rows = listBriefRowsForTask(store, taskId, BRIEF_PROMPT_MAX_ITEMS)
+  if (rows.length === 0) return ''
+  const items: string[] = []
+  for (const row of rows) {
+    const brief = parseWorkBrief(row.brief_json == null ? null : String(row.brief_json))
+    if (!brief) continue
+    items.push(briefPromptItem(brief))
+  }
+  if (items.length === 0) return ''
+  const header = '这个任务最近的工作简报：'
+  const kept: string[] = []
+  let total = header.length
+  for (const item of items) {
+    if (total + item.length > BRIEF_PROMPT_TOTAL_LIMIT) {
+      // 单条就超限时截断最新一条；多条超限从最旧的开始丢（不进入 kept）
+      if (kept.length === 0 && BRIEF_PROMPT_TOTAL_LIMIT > total) {
+        kept.push(item.slice(0, BRIEF_PROMPT_TOTAL_LIMIT - total))
+      }
+      break
+    }
+    kept.push(item)
+    total += item.length
+  }
+  if (kept.length === 0) return ''
+  return `${header}\n${kept.map((item, index) => `[${index + 1}] ${item}`).join('\n')}`
 }
 
 export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): string {
@@ -492,13 +695,16 @@ export function assignedTaskPromptSuffix(store: AdeStore, taskId: string): strin
   const turn = turns[0]
   if (!turn) return ''
   const project = store.getProject(turn.projectId)
-  return buildMemberWorkPrompt({
+  const base = buildMemberWorkPrompt({
     projectName: project?.name ?? turn.projectId,
     kind: 'task',
     title: turn.title,
     instructionText: turn.instructionText,
     task: store.getTask(taskId)
   })
+  // 派工指令之后追加「这个任务最近的工作简报」；没有简报时提示词与改动前逐字一致（规格 §2.5）
+  const briefs = recentBriefsPromptSection(store, taskId)
+  return briefs ? `${base}\n${briefs}` : base
 }
 
 export function taskStateVersionForTurn(store: AdeStore, taskId: string): number {

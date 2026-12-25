@@ -10,17 +10,18 @@ import type {
 // 来源标签、条目排序、「有没有带进提示词」的判断和一节顶部的汇总文案
 // （spec §6.5）。全部无副作用，方便单测。
 
-/** 记忆来源的界面文案（spec §6.1：ceo = CEO 交代，retro = 复盘经验） */
+/** 记忆来源的界面文案（spec §6.1：ceo = CEO 交代，retro = 复盘经验；V1.5 管家写记忆加 manager = 管家记录） */
 export function memorySourceLabel(source: ProjectMemorySource): string {
-  return source === 'ceo' ? 'CEO 交代' : '复盘经验'
+  return source === 'ceo' ? 'CEO 交代' : source === 'manager' ? '管家记录' : '复盘经验'
 }
 
-/** 列表里的来源文案：没有有效批准哈希的 retro 记忆不能显示为已确认复盘经验。 */
+/** 列表里的来源文案：没有有效批准哈希的 retro 记忆不能显示为已确认复盘经验；管家记录不是复盘类文案。 */
 export function memoryEntrySourceLabel(entry: {
   source: ProjectMemorySource
   approvedContentHash?: string | null
 }): string {
   if (entry.source === 'ceo') return 'CEO 交代'
+  if (entry.source === 'manager') return '管家记录'
   return entry.approvedContentHash ? '复盘经验' : '复盘记忆（待确认）'
 }
 

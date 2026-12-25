@@ -86,6 +86,8 @@ describe('Manager 结果引用用户请求', () => {
 
   it('管家关闭时的项目聊天结果同样引用用户消息，用户自己的回复关系保持不变', async () => {
     const { dir, store, project } = setup()
+    // 默认解锁后「管家关闭」是显式存值才有的行为（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, project.id, { enabled: false })
     const first = sendTeamMessage(store, {
       send: { projectId: project.id, clientRequestId: 'user-parent', operationKind: 'message', text: '先说目标', mode: 'discuss' }
     })
@@ -300,6 +302,8 @@ describe('Manager 成员执行控制宿主门禁', () => {
     })
     store.updateTask({ taskId: task.id, assigneeMemberId: memberId })
     store.savePlanConfirmation('plan_start', project.id, [task.id])
+    // 默认解锁后开关默认开启：关闭行为只在 CEO 显式关闭时成立（§2.6：夹具显式关闭，断言不动）
+    updateManagerSettings(store, project.id, { policy: { autoDispatchApprovedTasks: false } })
     await expect(startMemberExecution(store, { projectId: project.id, memberId, taskId: task.id })).rejects.toThrow(
       /autoDispatchApprovedTasks/
     )

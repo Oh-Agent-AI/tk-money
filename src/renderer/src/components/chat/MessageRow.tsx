@@ -80,7 +80,7 @@ export function MessageRow(props: MessageRowProps) {
   const useGutter = !isUser && !isSystem && (groupPosition ? true : showAuthorHeader || continued)
 
   const structuredOnly = message.blocks.length > 0 && message.blocks.every(block =>
-    ['plan', 'approval', 'handoff', 'summary', 'status', 'timeline_event'].includes(block.kind)
+    ['plan', 'approval', 'handoff', 'summary', 'status', 'timeline_event', 'work_brief'].includes(block.kind)
   )
   const showReply = Boolean(props.onReply) && canReplyToMessage(message) && !structuredOnly
   const showDiscuss = Boolean(props.onDiscussInDirect) && canDiscussMessageInDirect(message) && !structuredOnly

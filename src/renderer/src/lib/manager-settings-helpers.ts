@@ -27,39 +27,63 @@ export const AUTO_POLICY_KEYS = [
   'autoReprioritizePendingTasks',
   'autoReviewInternalDeliveries',
   'autoRecoverFailedTasks',
-  'autoTeamMemberLifecycle'
+  'autoTeamMemberLifecycle',
+  'autoConfirmPlan',
+  'autoReassignTasks',
+  'autoCancelTasks',
+  'autoWriteMemory'
 ] as const
 export type AutoPolicyKey = (typeof AUTO_POLICY_KEYS)[number]
 
 export const MANAGER_ENABLE_META = {
   label: '启用 Manager',
   impact:
-    '开启后，本项目的对话与后台事件走 Manager 回合；关闭后回到原有对话意图路径。启用只代表可以对话与提案，自动动作仍需逐项授权。'
+    '默认开启。开启后，本项目的对话与后台事件走 Manager 回合；自动动作（派发、重排、复审、恢复、组队、改派任务、取消任务）默认可用，可在下方逐项关闭。关闭后回到原有对话意图路径。启用本身不授权任何花费：模型调用以费用授权为准；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。'
 } as const
 
 export const MANAGER_POLICY_META: Record<AutoPolicyKey, { label: string; impact: string }> = {
   autoDispatchApprovedTasks: {
     label: '自动派发已批准任务',
     impact:
-      '仅限已确认计划中、依赖已满足且可自动执行的待办任务。Manager 只请求唤醒调度器，不等于指定任务已经启动。'
+      '默认开启。仅限已确认计划中、依赖已满足且可自动执行的待办任务。Manager 只请求唤醒调度器，不等于指定任务已经启动。'
   },
   autoReprioritizePendingTasks: {
     label: '自动调整优先级',
-    impact: '只作用于可调整的待办项（未启动任务），不会修改正在运行、待验收或已完成的任务。'
+    impact: '默认开启。只作用于可调整的待办项（未启动任务），不会修改正在运行、待验收或已完成的任务。'
   },
   autoReviewInternalDeliveries: {
     label: '自动验收内部交付',
-    impact: '按验收契约检查版本与证据后自动验收内部交付；对外发布仍需单独审批，不在自动范围内。'
+    impact: '默认开启。按验收契约检查版本与证据后自动验收内部交付；对外发布仍需单独审批，不在自动范围内。'
   },
   autoRecoverFailedTasks: {
     label: '自动恢复失败任务',
     impact:
-      '允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
+      '默认开启。允许 Manager 按原执行契约重试失败任务（受最大恢复次数限制）；重规划需要新的执行契约并交给 CEO 确认。'
   },
   autoTeamMemberLifecycle: {
     label: '允许 Manager 自动组队',
     impact:
-      '开启后，Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭时由你手动增员。'
+      '默认开启。Manager 可以邀请或复用成员（team_member_invite）、停用成员（team_member_deactivate）。邀请仍受 Manager 是否启用、Runtime 是否可用与预算门禁约束，不会自动启动推理、不分配浏览器。关闭后由你手动增员。'
+  },
+  autoConfirmPlan: {
+    label: '允许 Manager 自动确认计划',
+    impact:
+      '默认开启。管家提交的计划立即确认并开始执行；带新周期目标的计划仍等你确认。已创建的任务可随时在任务卡上查看进度或取消；发布任务仍停在发布审批。'
+  },
+  autoReassignTasks: {
+    label: '允许 Manager 改派任务',
+    impact:
+      '默认开启。Manager 可以把任务改派给其他成员：待办任务直接换归属；进行中的任务会先登记改派、再停止原执行，停止确认后由新成员接手。停止未确认时任务进入「需要你处理」。关闭时由你在任务卡上手动指派。'
+  },
+  autoCancelTasks: {
+    label: '允许 Manager 取消任务',
+    impact:
+      '默认开启。Manager 可以取消任务：进行中的任务先停止原执行，停止确认后才取消。取消必需质检或发布类任务时会在回复里标出。关闭时由你手动取消。'
+  },
+  autoWriteMemory: {
+    label: '允许管家直接写入项目记忆',
+    impact:
+      '默认开启。管家提交的记忆立即写入项目记忆并进入之后的对话，来源标为管家记录，你可以修改或删除。关闭后退回为只发一条待办消息。'
   }
 }
 
@@ -89,8 +113,15 @@ export function managerDraftFromSettings(settings: ManagerSettingsState): Manage
       autoReprioritizePendingTasks: settings.policy.autoReprioritizePendingTasks,
       autoReviewInternalDeliveries: settings.policy.autoReviewInternalDeliveries,
       autoRecoverFailedTasks: settings.policy.autoRecoverFailedTasks,
-      // 旧快照可能缺这个可选键：缺省视为关闭，避免草稿里出现 undefined
-      autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true
+      // 只防手写的旧快照缺这个可选键（宿主读取会补齐）：草稿按最严格取值兜底，避免出现 undefined
+      autoTeamMemberLifecycle: settings.policy.autoTeamMemberLifecycle === true,
+      // 计划自动确认的宿主默认是开启；草稿兜底取最严格值，与宿主读取规则分开
+      autoConfirmPlan: settings.policy.autoConfirmPlan === true,
+      // 任务级改派/取消（V1.5 运行控制）同理：旧快照缺键按最严格取值兜底
+      autoReassignTasks: settings.policy.autoReassignTasks === true,
+      autoCancelTasks: settings.policy.autoCancelTasks === true,
+      // 管家写记忆（V1.5）同理：旧快照缺键按最严格取值兜底
+      autoWriteMemory: settings.policy.autoWriteMemory === true
     },
     maxRecoveryAttempts: String(settings.policy.maxRecoveryAttempts),
     maxAdditionalTasks: String(settings.policy.maxAdditionalTasks)
@@ -113,7 +144,7 @@ export function buildManagerSettingsPatch(
   if (draft.enabled !== settings.enabled) patch.enabled = draft.enabled
   const policy: Partial<ManagerPolicy> = {}
   for (const key of AUTO_POLICY_KEYS) {
-    // autoTeamMemberLifecycle 在旧快照里可能缺省（视为 false），两侧都按布尔比较，避免把缺省当修改
+    // 手写的旧快照可能缺 autoTeamMemberLifecycle：两侧都按布尔比较，避免把缺省当修改
     if (draft.policy[key] !== (settings.policy[key] === true)) {
       policy[key] = draft.policy[key]
     }
@@ -168,7 +199,7 @@ export function describeManagerDraftChanges(
     })
   }
   for (const key of AUTO_POLICY_KEYS) {
-    // 与 buildManagerSettingsPatch 同一比较口径：旧快照缺省的键视为 false
+    // 与 buildManagerSettingsPatch 同一比较口径：旧快照缺省的键按最严格取值比较
     if (draft.policy[key] !== (settings.policy[key] === true)) {
       rows.push({
         field: key,
@@ -215,6 +246,15 @@ export const COST_AUTHORIZATION_STATUS_LABEL: Record<CostAuthorization['status']
   revoked: '已撤销'
 }
 
+/**
+ * 状态徽标文案（V1.5 费用默认放开）：默认授权是读取时计算的初始状态，
+ * 不是 CEO 明确确认过的「已生效」，单独显示「默认授权」。
+ */
+export function costAuthorizationStatusLabel(auth: Pick<CostAuthorization, 'status' | 'origin'>): string {
+  if (auth.status === 'active' && auth.origin === 'default') return '默认授权'
+  return COST_AUTHORIZATION_STATUS_LABEL[auth.status]
+}
+
 export const MANAGER_MODE_LABEL: Record<ManagerMode, string> = {
   disabled: '未启用',
   enabled: '已启用',
@@ -224,7 +264,7 @@ export const MANAGER_MODE_LABEL: Record<ManagerMode, string> = {
 
 export const MANAGER_MODE_DETAIL: Record<ManagerMode, string> = {
   disabled: 'Manager 未启用：继续沿用旧版对话路径，不处理后台事件。',
-  enabled: 'Manager 已启用：按已授权的自动动作范围处理；每项自动动作仍需单独开关。',
+  enabled: 'Manager 已启用：自动动作默认开启，可逐项关闭；对外发布、实际扣费、预算变更与主要目标变更永远不会自动执行。',
   paused: '已暂停：不领取新事件、不执行自动动作；CEO 对话仍然可用。',
   revoked: '自动管理权限已撤销：仅保留对话与提案，排队与重试的动作会按新权限重新核验。'
 }
@@ -242,13 +282,16 @@ export function deriveManagerMode(
 }
 
 export function managerBudgetImpactText(auth: CostAuthorization): string {
+  // 默认授权不是 CEO 的决定，不写成「已生效」；也不再断言「未确认计费方式时不会发出」（V1.5 默认放开后不成立）
   const flag =
-    auth.status === 'active' && auth.billingMode
-      ? `当前计费方式已生效：${COST_BILLING_MODE_LABEL[auth.billingMode]}`
-      : `当前费用授权：${COST_AUTHORIZATION_STATUS_LABEL[auth.status]}`
+    auth.status === 'active' && auth.origin === 'default'
+      ? '当前费用授权：默认授权（不设金额上限）'
+      : auth.status === 'active' && auth.billingMode
+        ? `当前计费方式已生效：${COST_BILLING_MODE_LABEL[auth.billingMode]}`
+        : `当前费用授权：${COST_AUTHORIZATION_STATUS_LABEL[auth.status]}`
   return (
     `预算影响：${flag}。开启自动动作只会增加 Manager 回合触发的模型调用，` +
-    '每次调用仍逐次经过费用门禁（未确认计费方式时不会发出）；' +
+    '每次调用仍逐次经过费用门禁；' +
     'Worker 的生产预算与费用预占走独立入口，不由此处授权。'
   )
 }
@@ -452,7 +495,7 @@ export interface CostSummaryItem {
 /** 服务器当前授权摘要（不以草稿/自然语言推断状态）。 */
 export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryItem[] {
   const items: CostSummaryItem[] = [
-    { label: '状态', value: COST_AUTHORIZATION_STATUS_LABEL[auth.status] },
+    { label: '状态', value: costAuthorizationStatusLabel(auth) },
     {
       label: '计费方式',
       value: auth.billingMode ? COST_BILLING_MODE_LABEL[auth.billingMode] : '—'
@@ -462,6 +505,9 @@ export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryIt
       value: auth.allowedRuntimeIds.length > 0 ? auth.allowedRuntimeIds.map(runtimeLabel).join('、') : '—'
     }
   ]
+  if (auth.status === 'active' && auth.origin === 'default') {
+    items.push({ label: '授权性质', value: '默认授权，费用保持未知' })
+  }
   if (auth.billingMode === 'free') {
     items.push({
       label: '免费确认',
@@ -505,10 +551,14 @@ export function costAuthorizationSummary(auth: CostAuthorization): CostSummaryIt
 export function costAuthorizationStatusDetail(auth: CostAuthorization): string {
   switch (auth.status) {
     case 'unconfirmed':
-      return '计费方式待确认：在确认之前，Manager 不会发起任何外部模型调用（旧项目升级后同样视为待确认）。'
+      // 正常读取不会再出现这个状态（读取层回落默认授权）；只有显式构造的待确认对象才会走到这里
+      return '计费方式待确认：这是一份显式传入的待确认状态；确认计费方式后才会按确认的方式发起调用。'
     case 'revoked':
       return '费用授权已撤销：此后不再发起新的自动化调用；已产生的预占与费用保留，仍需对账。需要继续时在下方重新确认。'
     case 'active':
+      if (auth.origin === 'default') {
+        return '当前使用默认授权：所有已绑定的运行时都可以发起调用，按订阅方式记账（实际费用保持未知，不按次数限制，不设金额上限）。要改成按量付费并设上限，在下方确认；要停用，点撤销。'
+      }
       return '费用授权已生效：Manager 每次模型调用前仍会逐次核验授权、运行时、上限与对账状态。'
   }
 }

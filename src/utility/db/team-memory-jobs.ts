@@ -30,6 +30,7 @@ import {
   type TeamSourceRef,
   type TeamSourceScope
 } from '../../shared/team-memory-contracts'
+import { isRuntimeAllowedByList } from '../../shared/cost-authorization'
 import { getCostAuthorization } from './cost-authorization'
 import { getTeamContext, recordTeamContinuity } from './team-contexts'
 import {
@@ -714,6 +715,9 @@ function evaluateQuota(
     return { ok: true, reservedUsd: cap }
   }
 
+  // 默认授权（V1.5 费用授权默认放开）按订阅语义但不设次数限额，也没有可观测的运行时侧额度：
+  // 没有可执行的限额就不因「配额未知」跳过。CEO 明确确认的订阅不设日限额时额度不可观测，仍按配额未知跳过。
+  if (auth.origin === 'default') return { ok: true, reservedUsd: 0 }
   const limit = settings.dailyModelCallLimit ?? (auth.billingMode === 'subscription' ? auth.subscription?.dailyCallLimit ?? null : null)
   if (input.knownRemainingCalls === null) return { ok: false, reason: 'QUOTA_UNKNOWN', reservedUsd: 0 }
   if (limit === null || !Number.isFinite(limit) || limit < 1) {
@@ -943,7 +947,7 @@ export async function runTeamMemoryExtraction(
   const runtimeId = input.runtimeId ?? driver.runtimeId ?? 'codex'
   if (external && !settings.allowExternalExtraction) return skipped('EXTERNAL_EXTRACTION_DISABLED')
   const auth = getCostAuthorization(store, input.projectId)
-  if (external && !auth.allowedRuntimeIds.includes(runtimeId)) return skipped('RUNTIME_NOT_ALLOWED')
+  if (external && !isRuntimeAllowedByList(auth.allowedRuntimeIds, runtimeId)) return skipped('RUNTIME_NOT_ALLOWED')
 
   // 事务内锁定状态行后复读并登记意图，保证同输入至多一个在途
   let preparedIntent: TeamMemoryJobIntent | null = null

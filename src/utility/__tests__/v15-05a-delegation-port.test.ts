@@ -503,21 +503,22 @@ describe('V1.5-05A · 真实委派端口（端口层）', () => {
     }
   })
 
-  it('费用闸门：未确认计费、Runtime 未授权、上限为零、订阅日额度用尽各自拒绝', async () => {
+  it('费用闸门：授权撤销、Runtime 未授权、上限为零、订阅日额度用尽各自拒绝（V1.5 默认放开后，未确认计费方式不再拒绝，拒绝夹具改为显式撤销）', async () => {
     const fx = setup()
     try {
       seedVerified(fx, 'cli_codex')
       seedVerified(fx, 'cli_dsh')
 
-      // 没有任何授权记录：计费方式待确认
-      let unconfirmed: unknown
+      // 授权被撤销（V1.5 默认放开后，无记录项目读取为默认授权并放行；被拒前提改为显式撤销）
+      revokeCostAuthorization(fx.store, fx.projectId, 'CEO 暂停自动化')
+      let revoked: unknown
       try {
         await fx.port.executeAgent(delegationRequest(fx, { runtime: 'cli_codex' }))
       } catch (error) {
-        unconfirmed = error
+        revoked = error
       }
-      expect(unconfirmed).toBeInstanceOf(DelegationRefusedError)
-      expect((unconfirmed as DelegationRefusedError).code).toBe('COST_BILLING_UNCONFIRMED')
+      expect(revoked).toBeInstanceOf(DelegationRefusedError)
+      expect((revoked as DelegationRefusedError).code).toBe('COST_AUTHORIZATION_REVOKED')
 
       // 按量付费但 Runtime 不在授权名单：拒绝且不退回别的 Runtime
       confirmCostAuthorization(fx.store, {

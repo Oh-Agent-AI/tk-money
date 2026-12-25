@@ -33,6 +33,7 @@ import {
 import { createBotRuntime } from '../bot/runtime'
 import { renderMemoryPromptSection, selectMemoryForPrompt } from '../memory/prompt-memory'
 import { previewPlan, previewPlanWithRuntime } from '../coordinator/planner'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
 import { runTaskExecutor } from '../executor/task-executor'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
@@ -73,6 +74,8 @@ function setupProject(store: AdeStore, options?: { withAccount?: boolean }): {
     budgetDailyUsd: 50,
     budgetMonthlyUsd: 500
   })
+  // 对话理解用例走经典路径：默认解锁后需显式关闭 Manager（§2.6）
+  updateManagerSettings(store, project.id, { enabled: false })
   const account =
     options?.withAccount === false
       ? null

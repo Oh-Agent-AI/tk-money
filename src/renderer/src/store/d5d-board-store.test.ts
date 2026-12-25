@@ -14,6 +14,8 @@ function summary(taskId: string, satisfied: number, label: string): TaskBoardSum
     primaryReason: { kind: satisfied === 3 ? 'ready' : 'waiting_upstream', label, detail: null },
     discussionCount: 0,
     handoffAvailable: false,
+    briefCount: 0,
+    hasOpenIssues: false,
     checkedAt: '2026-12-22T00:00:00.000Z'
   }
 }
