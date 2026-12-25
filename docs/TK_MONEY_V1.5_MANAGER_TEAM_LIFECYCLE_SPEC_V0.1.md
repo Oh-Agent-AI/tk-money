@@ -1,6 +1,6 @@
 # 管家组队能力可见化与防欺骗 规格 V0.1
 
-状态：规格定稿，待开发。基线：dev `d732fc4`（不依赖 composer / handoff 两支）。
+状态：已开发（工人提交 `90b2eb3`）并经集成方复核修正（核对说明措辞、审计口径、C8 / M9，见证据文档 §10）。基线：dev `d732fc4`（不依赖 composer / handoff 两支）。
 
 ## 0. 一页看懂
 
@@ -78,8 +78,11 @@
   - `created`：存在 `status === 'applied'` 且 `kind === 'team_member_invite'` 且 `data.memberId` 非空的回执。
   - `deactivated`：存在 `status === 'applied'` 且 `kind === 'team_member_deactivate'` 且 `data.outcome` 是 `deactivated` 或 `already_inactive` 的回执。outcome 是 `waiting` 时不算（成员仍启用）。
 - `MEMBER_CLAIM_HOST_NOTE` —— 逐字固定的核对说明：
-  `【宿主核对】本回合没有创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。`
+  `【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。`
+  （复核修正：原文是「没有创建或停用执行成员的宿主回执」。管家发了邀请但被门禁挡下时，回执其实存在、只是没生效，宿主自己的说明必须如实，所以改为「没有生效的」。）
 - `MEMBER_CLAIM_RULE_TEXT` —— 给经典对话路径提示词用的一句（见下）。
+
+审计 metadata 的口径：`claimCreated` / `claimDeactivated` 是检出的宣称；`hasInviteReceipt` / `hasDeactivateReceipt` 是**本回合出现过该类回执（任何状态，含被挡下的）**，用来区分「管家根本没发动作」与「发了但被门禁挡下」。回执只带 `actionId`：生效回执的 `data` 自带 `kind`，被挡下的回执没有，要按 `actionId` 回查本回合模型提交的动作（`result.steps[].turn.actions`）。
 
 接入两处：
 
@@ -124,8 +127,9 @@
 - C3 停用：回复说「已停用成员 Y」，回执 applied 且 outcome=`deactivated` → 无核对说明；outcome=`waiting` → 有核对说明。
 - C4 经典路径：chat 意图回复含事故原文 → 落库的消息末尾有核对说明；审计一条。
 - C5 不误伤：「已创建计划卡 3 张」「Agent 已创建 3 个任务」「已创建工单」「新建了一个周期」→ Manager 与经典两条路径都无核对说明、无审计。
-- C6 核对说明逐字等于常量；管家原文完整在前、未被改写。
+- C6 核对说明逐字等于常量；管家原文完整在前、未被改写。常量本身逐字钉死为 §2.4 的原文（改一个字都会失败）。
 - C7 两个经典提示词都含 `MEMBER_CLAIM_RULE_TEXT`（同一常量）。
+- C8 Manager 路径：回复说「已创建成员 X」，本回合的 `team_member_invite` 被门禁挡下（回执不是 applied，库里成员行数不变）→ 追加核对说明；审计 `hasInviteReceipt` 记 true（复核修正新增）。
 
 **变异检查必做**，逐项写进证据文档：
 
@@ -134,11 +138,12 @@
 | M1 | 从提示词 kind 清单去掉两个动作 | A1、A2 |
 | M2 | `updateManagerSettings` 写回时丢掉这个键 | B1、B3 |
 | M3 | 策略判定改成不看开关（直接放行） | B4 |
-| M4 | `memberLifecycleBacking` 恒返回 true | C1、C4 |
+| M4 | `memberLifecycleBacking` 恒返回 true | C1（C4 不受影响：经典路径不读回执） |
 | M5 | 去掉「宾语在动词之后」的窗口（整句共现即命中） | C5 |
 | M6 | 经典路径不接核对 | C4 |
 | M7 | 停用的支撑不看 outcome | C3 |
 | M8 | 删掉提示词硬规则那一句 | A1 |
+| M9 | 被挡下的回执不按 `actionId` 回查动作种类 | C8 |
 
 变异脚本必须 `finally` 还原并给子进程显式 `PATH`；开变异前确认未变异的树全绿。
 

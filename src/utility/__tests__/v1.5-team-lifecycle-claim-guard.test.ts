@@ -7,7 +7,9 @@
  * - C3 停用：outcome=deactivated 有支撑 → 无说明；outcome=waiting（成员仍启用）→ 有说明。
  * - C4 经典路径：chat 回复落库前检出 → 落库文本末尾有说明 + 一条审计。
  * - C5 不误伤：四类反例在 Manager 与经典两条路径都无说明、无审计。
- * - C6 核对说明逐字等于常量，管家原文完整在前、未被改写。
+ * - C6 核对说明逐字等于常量，管家原文完整在前、未被改写；常量本身逐字钉死为规格原文。
+ * - C8 Manager 路径：宣称已创建、邀请被门禁挡下（回执不是 applied）→ 追加说明，审计如实记
+ *   hasInviteReceipt=true（复核修正：被挡下的回执也算「本回合出现过」）。
  * 另含 detectMemberLifecycleClaim / memberLifecycleBacking 的关键词级单元断言。
  */
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -22,7 +24,8 @@ import {
   detectMemberLifecycleClaim,
   memberClaimUnbacked,
   memberLifecycleBacking,
-  MEMBER_CLAIM_HOST_NOTE
+  MEMBER_CLAIM_HOST_NOTE,
+  MEMBER_CLAIM_RULE_TEXT
 } from '../bot/creation-claim'
 import { createManagerTurnRunner } from '../bot/manager-runtime'
 import { createBotRuntime } from '../bot/runtime'
@@ -37,6 +40,7 @@ import {
 } from '../db/work-orders'
 import { claimWorkerResourceLease, createWorkerScope } from '../db/worker-collaboration'
 import { assignTeamMemberTask, inviteTeamMember } from '../db/team-member-lifecycle'
+import { listTeamMembers } from '../db/team-collaboration'
 import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 
@@ -155,6 +159,14 @@ describe('关键词级判定与回执支撑（单元）', () => {
       )
     ).toBe(false)
   })
+  it('C6 核对说明与规则句逐字钉死为规格 §2.4 原文（改一个字都会失败）', () => {
+    expect(MEMBER_CLAIM_HOST_NOTE).toBe(
+      '【宿主核对】本回合没有生效的创建或停用执行成员的宿主回执；上文如出现"已创建 / 已加入 / 已停用成员或 Agent"的说法，以本条为准。管家创建或停用成员只有 team_member_invite、team_member_deactivate 两个动作，并且需要 CEO 在项目设置里开启 Manager 与「允许 Manager 自动组队」；也可以在「群与成员」面板手动操作。'
+    )
+    expect(MEMBER_CLAIM_RULE_TEXT).toBe(
+      '你不能创建、加入或停用执行成员或子 Agent。CEO 要求时，如实说明需要到「群与成员」面板创建，或在项目设置里开启 Manager 与「允许 Manager 自动组队」后由管家邀请；不要自己扮演一个新 Agent，也不要声称已经创建。'
+    )
+  })
 })
 
 describe('C Manager 路径核对', () => {
@@ -204,6 +216,46 @@ describe('C Manager 路径核对', () => {
     expect(message.text).not.toContain('【宿主核对】')
     expect(message.text).toContain('已创建成员 video-analyst')
     expect(claimAuditRows(store, projectId)).toEqual([])
+  })
+
+  it('C8 回复宣称已创建、邀请被门禁挡下（回执不是 applied）：追加核对说明，审计如实记 hasInviteReceipt=true', async () => {
+    const { store, projectId, dir } = setup()
+    // Manager 未启用、组队开关保持关闭：同一个邀请动作会被门禁挡下
+    const inviteAction: ManagerActionProposal = {
+      actionId: 'act-claim-blocked',
+      targetRef: projectId,
+      expectedVersion: 0,
+      reason: 'CEO 要求创建视频分析成员',
+      action: {
+        kind: 'team_member_invite',
+        payload: { displayName: 'video-analyst', role: 'research', runtimeId: 'cli_codex', mode: 'discuss' }
+      }
+    }
+    const claimed = '已创建成员 video-analyst，负责视频分析。'
+    const agentMemberCount = () => listTeamMembers(store, projectId).filter((member) => member.kind === 'agent').length
+    const before = agentMemberCount()
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: dir,
+      cliRunnerOverride: cliSequence([
+        { reply: null, actions: [inviteAction] },
+        { reply: claimed }
+      ])
+    })
+    const { message } = await runner.run({ projectId, text: '请创建一个 sub Agent 用来分析视频', binding: BINDING })
+
+    // 邀请确实没有生效：库里 Agent 成员行数不变
+    expect(agentMemberCount()).toBe(before)
+    expect(message.text).toBe(`${claimed}\n\n${MEMBER_CLAIM_HOST_NOTE}`)
+    const rows = claimAuditRows(store, projectId)
+    expect(rows).toHaveLength(1)
+    // 本回合出现过 team_member_invite 回执（被挡下），审计要如实记 true
+    expect(JSON.parse(rows[0]!.metadataJson ?? '{}')).toEqual({
+      claimCreated: true,
+      claimDeactivated: false,
+      hasInviteReceipt: true,
+      hasDeactivateReceipt: false
+    })
   })
 
   it('C3 停用宣称：outcome=waiting 无支撑有说明；outcome=deactivated 有支撑无说明', async () => {

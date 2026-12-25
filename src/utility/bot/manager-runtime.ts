@@ -45,6 +45,7 @@ import {
 import { ManagerTurnWireSchema } from './manager-actions'
 import {
   detectMemberLifecycleClaim,
+  managerActionKindsByActionId,
   memberClaimUnbacked,
   memberLifecycleBacking,
   MEMBER_CLAIM_HOST_NOTE,
@@ -460,7 +461,13 @@ function guardMemberClaimReply(
   const backing = memberLifecycleBacking(result.receipts)
   if (!memberClaimUnbacked(claim, backing)) return renderedText
   try {
-    recordMemberClaimUnbackedAudit(store, projectId, claim, result.receipts)
+    recordMemberClaimUnbackedAudit(
+      store,
+      projectId,
+      claim,
+      result.receipts,
+      managerActionKindsByActionId(result.steps)
+    )
   } catch {
     // 审计失败不影响消息落库：核对说明照常追加
   }
