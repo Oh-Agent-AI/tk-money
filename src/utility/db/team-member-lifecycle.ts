@@ -31,6 +31,7 @@ import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
 import { updateAgentRun } from './agent-runs'
 import { getCostAuthorization } from './cost-authorization'
 import { getManagerSettings } from './manager-policy'
+import { finishMemberWorkTurn, listOpenMemberWorkTurnsForMember } from './member-work-turns'
 import type { AdeStore } from './store'
 import { newId, nowIso, withTransaction, type SqlRow } from './store-shared'
 import { listTeamMembers } from './team-collaboration'
@@ -1288,6 +1289,17 @@ export function deactivateTeamMember(
     for (const scope of footprint.activeScopes) {
       closeWorkerScope(store, { scopeId: scope.id, status: 'cancelled', now })
       resolved.closedScopeIds.push(scope.id)
+    }
+
+    // V1.5 工作简报：停用后成员不会再回来收尾，这里把它名下全部未结束回合收口并留简报
+    //（hostNote 写明停用；不转移 scope 与租约，交接策略照旧）。运行状态已在上面的循环里如实改为已取消。
+    for (const turn of listOpenMemberWorkTurnsForMember(store, projectId, member.id)) {
+      finishMemberWorkTurn(store, turn.id, {
+        status: 'cancelled',
+        resultSummary: `成员「${member.displayName}」停用：${reason}`,
+        hostNote: `成员被停用：${reason}`,
+        ...(turn.kind === 'inquiry' ? { selfReportNotApplicable: true } : {})
+      })
     }
 
     for (const task of footprint.openTasks) {

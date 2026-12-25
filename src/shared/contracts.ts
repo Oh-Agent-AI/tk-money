@@ -3,6 +3,7 @@ import type { CostSource } from './cost-authorization'
 import type { BrowserProxyStatus, NavigationReceipt } from './browser-harness'
 import type { BotTurnMode } from './bot-turn-copy'
 import type { ReviewTarget } from './review-quality'
+import type { SanitizedWorkBriefSelfReport } from './work-brief'
 
 export type MarketRegion = 'SEA' | 'US' | 'OTHER'
 
@@ -640,6 +641,12 @@ export interface TransitionTaskInput {
   reason?: string
   summary?: string
   bypassReason?: string
+  /**
+   * V1.5 工作简报：成员本轮的自述（已经宿主清洗），与 summary 同生同灭——执行器登记交付的
+   * 同一次流转带进来，经 noteTaskMemberWork 传给回合收口落进 brief_json。简报永远不影响交付：
+   * 不传、传 null 或清洗后为空都只影响自述状态，任务照常流转。
+   */
+  memberBrief?: SanitizedWorkBriefSelfReport | null
 }
 
 export interface ReviewTaskInput {

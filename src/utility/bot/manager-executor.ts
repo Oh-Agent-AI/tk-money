@@ -959,11 +959,14 @@ async function performTaskReassign(
       memberId: payload.toMemberId,
       actor: 'manager'
     })
-    // 3) 收口旧回合：assignedTaskPromptSuffix 取第一条未结束回合，不收口的话新成员的提示词会被拼上旧回合的指令
+    // 3) 收口旧回合：assignedTaskPromptSuffix 取第一条未结束回合，不收口的话新成员的提示词会被拼上旧回合的指令。
+    //    简报：hostNote 记改派去向，管家的 handoffNote 原文进 managerNote（规格 §2.3 改派行）。
     for (const turn of listOpenMemberWorkTurnsForTask(store, precheck.task.id)) {
       finishMemberWorkTurn(store, turn.id, {
         status: 'cancelled',
-        resultSummary: `任务已改派给 ${precheck.toMemberName}：${payload.reason}`
+        resultSummary: `任务已改派给 ${precheck.toMemberName}：${payload.reason}`,
+        hostNote: `任务已改派给「${precheck.toMemberName}」：${payload.reason}`,
+        managerNote: payload.handoffNote ?? null
       })
     }
     store.recordAudit({

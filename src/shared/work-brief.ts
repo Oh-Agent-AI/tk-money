@@ -93,6 +93,38 @@ export const WORK_BRIEF_ISSUE_TYPES: readonly WorkBriefIssueType[] = [
 ]
 
 /**
+ * 成员输出契约里 `brief` 字段的 JSON Schema 片段（规格 §2.2）：
+ * 字段齐全的对象结构，所有字段都不必填。推理模式的交付 schema 与工作区模式的动作 schema
+ * 共用这一份，保证两条通道同源；zod 侧对 brief 只用 z.unknown() 放行，形状校验由清洗做。
+ */
+export const WORK_BRIEF_INPUT_JSON_SCHEMA: Record<string, unknown> = {
+  type: ['object', 'null'],
+  additionalProperties: false,
+  properties: {
+    done: { type: 'string' },
+    remaining: { type: 'string' },
+    issues: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { type: { type: 'string' }, text: { type: 'string' } }
+      }
+    },
+    needsDecision: { type: 'string' },
+    nextStep: { type: 'string' },
+    outputs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { artifactId: { type: 'string' }, versionNo: { type: 'number' } }
+      }
+    }
+  }
+}
+
+/**
  * 经宿主清洗后的自述（清洗纯函数的返回、执行器经 transitionTask 的 memberBrief 带给回合收口的形状）。
  * selfReport 为 null 时 status 说明原因：missing=成员没填或全是空白，invalid=成员填了但形状不对。
  */
