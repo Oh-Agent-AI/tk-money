@@ -1,4 +1,10 @@
 import { codexContractPrompt, requiresPromptSchema } from '../runtime/codex-output'
+import { codexQuotaExceededError, isCodexQuotaExceededMessage } from '../runtime/codex-errors'
+
+function codexSessionTurnError(rawMessage: string | null | undefined, fallback: string): Error {
+  const detail = rawMessage ?? fallback
+  return isCodexQuotaExceededMessage(detail) ? codexQuotaExceededError(detail) : new Error(detail)
+}
 import { MIN_CODEX_CLI_VERSION, parseCodexVersionFromUserAgent, formatCodexVersion, isCodexVersionAtLeast } from '../runtime/codex-version'
 export { parseCodexVersionFromUserAgent } from '../runtime/codex-version'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -871,7 +877,19 @@ export class CodexAppServerSession implements AgentSessionHandle {
         }
         const turnId = asString(params?.turnId)
         if (turnId) this.endedTurnIds.add(turnId)
-        active.fail(new Error(detail))
+        active.fail(codexSessionTurnError(detail, 'Codex app-server error'))
+        return
+      }
+      case 'turn.failed': {
+        const active = this.turnFor(params)
+        if (!active) return
+        const rawDetail =
+          asString(asRecord(params?.error)?.message) ??
+          asString(asRecord(asRecord(params?.turn)?.error)?.message) ??
+          asString(params?.message)
+        const turnId = asString(params?.turnId) ?? asString(asRecord(params?.turn)?.id)
+        if (turnId) this.endedTurnIds.add(turnId)
+        active.fail(codexSessionTurnError(rawDetail, 'Codex turn failed'))
         return
       }
       default: {
@@ -975,8 +993,10 @@ export class CodexAppServerSession implements AgentSessionHandle {
   private settleTurnFromCompleted(active: CodexActiveTurn, turn: Record<string, unknown> | null): void {
     const status = asString(turn?.status) ?? ''
     if (status === 'failed') {
-      const detail = asString(asRecord(turn?.error)?.message) ?? 'Codex turn failed'
-      active.fail(new Error(detail))
+      const rawDetail =
+        asString(asRecord(turn?.error)?.message) ??
+        (typeof turn?.error === 'string' ? turn.error : undefined)
+      active.fail(codexSessionTurnError(rawDetail, 'Codex turn failed'))
       return
     }
     const stopReason = status === 'interrupted' ? 'cancelled' : 'end_turn'
@@ -1065,7 +1085,7 @@ export class CodexAppServerSession implements AgentSessionHandle {
         const detail = typeof message.error.message === 'string' ? message.error.message : 'Codex app-server error'
         const data =
           message.error.data === undefined ? '' : ` (${JSON.stringify(message.error.data)})`
-        entry.reject(new Error(`${detail}${data}`))
+        entry.reject(codexSessionTurnError(`${detail}${data}`, 'Codex app-server error'))
       } else {
         entry.resolve(message.result)
       }
