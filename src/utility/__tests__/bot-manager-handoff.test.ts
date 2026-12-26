@@ -493,9 +493,18 @@ describe('换引擎后的首回合与旧摘要行的消费（L4 的换引擎半�
       }) as unknown as typeof runStructuredCli
     })
 
+    // 先按当前装配规则建出期望提示词（第 1 次调用没有历史，renderHistory 为空被过滤；
+    // 夹具里没有能命中「分析一下」的记录，宿主代查不附段，公式与基线逐字相同）
+    const bundle = buildManagerPrompt({ store, projectId, text: '分析一下' })
+    const expectedPrompt = [
+      bundle.prompt,
+      '【本回合第 1 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。'
+    ].join('\n\n')
+
     const { result } = await runner.run({ projectId, text: '分析一下', binding: bindingFor('cli_codex') })
     expect(result.reply).toBe('一次性路径回复')
     expect(captured).toHaveLength(1)
+    expect(captured[0]).toBe(expectedPrompt)
     expect(captured[0]).not.toContain('【开场简报】')
     // 一次性路径不开会话，也没有引擎交接
     expect(summaryRows(store, projectId)).toHaveLength(0)
