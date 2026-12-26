@@ -16,6 +16,32 @@ import { decideGuardrailToolAuthorization } from './execution-authorization-cont
 
 export const DEFAULT_PRODUCTION_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000
 
+/**
+ * 费用闸的预算类拒绝（蜂群调度包 B §5.6）：挡下的是整个项目接下来的付费与预占，执行循环据此停止派发新任务。
+ * 文案只在这里定义一次；判定同时认这几条文案与 approvalKind='budget_override'（日/月预算熔断）。
+ */
+export const GUARDRAIL_BUDGET_REASONS = {
+  zero: '生产预算为 0，禁止新付费操作',
+  unauthorized: '生产预算未授权，历史预算仅保留估价口径，请先明确设置日/月额度',
+  insufficientPrefix: '生产预算余额不足（',
+  unreconciled: '有未知费用或未折算的生产成本，须先对账'
+} as const
+
+/** 一条费用闸拒绝是否属于预算类（有 approvalKind 时先看它）。 */
+export function isBudgetClassGuardrailBlock(input: {
+  reason?: string | null
+  approvalKind?: string | null
+}): boolean {
+  if (input.approvalKind === 'budget_override') return true
+  const reason = input.reason ?? ''
+  return (
+    reason.includes(GUARDRAIL_BUDGET_REASONS.zero) ||
+    reason.includes(GUARDRAIL_BUDGET_REASONS.unauthorized) ||
+    reason.includes(GUARDRAIL_BUDGET_REASONS.insufficientPrefix) ||
+    reason.includes(GUARDRAIL_BUDGET_REASONS.unreconciled)
+  )
+}
+
 interface ReservationRecord {
   id: string
   project_id: string
@@ -310,9 +336,9 @@ export class GuardrailEngine {
     if (charge || estimatedCost > 0) {
       let blocked: string | undefined
       if (project.productionBudgetConfirmed && (project.budgetDailyUsd === 0 || project.budgetMonthlyUsd === 0)) {
-        blocked = '生产预算为 0，禁止新付费操作'
+        blocked = GUARDRAIL_BUDGET_REASONS.zero
       } else if (charge && !project.productionBudgetConfirmed) {
-        blocked = '生产预算未授权，历史预算仅保留估价口径，请先明确设置日/月额度'
+        blocked = GUARDRAIL_BUDGET_REASONS.unauthorized
       } else if (charge && (charge.maxUsd == null || !Number.isFinite(charge.maxUsd) || charge.maxUsd <= 0)) {
         blocked = '供应商未提供可核验的费用上限，暂停付费执行'
       } else if (charge && tool.status !== 'implemented') {
@@ -320,7 +346,7 @@ export class GuardrailEngine {
       } else if (charge && (sku?.budgetDailyUsd === 0 || account?.dailyBudgetUsd === 0)) {
         blocked = 'SKU 或账号的生产预算为 0，禁止新付费操作'
       } else if (charge && hasUnreconciledProductionCost(this.store, project.id)) {
-        blocked = '有未知费用或未折算的生产成本，须先对账'
+        blocked = GUARDRAIL_BUDGET_REASONS.unreconciled
       }
       if (blocked) return this.finalize(input, { allowed: false, requiresApproval: false, reason: blocked })
     }
@@ -392,7 +418,7 @@ export class GuardrailEngine {
     if (charge && maxScope && maxScope.spentUsd + estimatedCost > maxScope.limitUsd) {
       return this.finalize(input, {
         allowed: false, requiresApproval: false,
-        reason: `生产预算余额不足（${maxScope.label}，已发生和预占合计 $${maxScope.spentUsd.toFixed(2)}，本次上限 $${estimatedCost.toFixed(2)}）`,
+        reason: `${GUARDRAIL_BUDGET_REASONS.insufficientPrefix}${maxScope.label}，已发生和预占合计 $${maxScope.spentUsd.toFixed(2)}，本次上限 $${estimatedCost.toFixed(2)}）`,
         budgetUtilizationPct
       }, { reservedUsd: projectReservations })
     }
