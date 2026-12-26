@@ -108,6 +108,13 @@ git diff --check          → 干净
 
 另：B3 设置的界面用例在 `manager-defaults-ui.test.ts`（F 组 3 条）与 `manager-settings.test.ts`（既有，未改）里；两者的定向都包含在上面的命令里。
 
+### 集成树全量回归（2026-12-26，实测）
+
+在冻结的集成树上带磁盘守护跑 `pnpm test`（`650b229`）：**Test Files 390 passed | 4 skipped (394)；Tests 3845 passed | 8 skipped (3853)；0 失败；1227 秒**。
+
+- 跳过的 8 条：`real-d5e-runtime-acceptance` 2、`real-machine-adapter-probe`、`real-machine-dsh02-ade-mcp`、`real-manager-orchestrator-acceptance`、`executor-and-versioning`、`process-tree-async` 各 1（与基线 7 条相同），另 1 条是 `dsh-headless-acceptance` 里依赖 `<repoRoot>/resources/dsh-runtime/manifest.json` 的真运行时用例——集成工作树没有链 `resources` 所以被跳过，临时链上主检出 `resources` 后该文件 11/11 通过（链已移除）。
+- 首轮全量（`1ca2976`）8 条失败已全部处理：6 条是包 B 规则/时序引出的既有测试（§5 新增三行，`650b229` 适配）、2 条是 `runtime-cli-lifecycle` 在高负载下 5 秒超时（隔离 15 条全过，每条约 2.6 秒，与改动无关）。
+
 ## 8. 变异检查（独立变异，MB1–MB10；均在提交后的树上做：备份 → 改 → 跑 → 拷回 → 比对 md5）
 
 | 编号 | 变异 | 抓到它的用例 |
