@@ -117,7 +117,7 @@
 | handoff B5（八段解析与截断） | `parseManagerHandoffSummary` / `renderManagerHandoffDocument` | 无（两个函数随功能退役） |
 | handoff B6（兜底摘要空段不输出行） | 兜底文档的空节处理 | 无 |
 | handoff C1（team 回合摘要行不含待审批标题） | 交接摘要的 D-1 受众规则 | L8（opening-brief.test.ts）在简报上接住同一规则 |
-| handoff C2（control 回合摘要行含待审批标题） | 同上（control 侧） | L8 的 private 半边接住 |
+| handoff C2（control 回合摘要行含待审批标题） | 同上（control 侧） | L8 的 private 半边接住；control 侧复核时在 L8 里补了直接断言（见 §12） |
 | handoff C3（private 管家文本不进 team 兜底摘要） | 兜底摘录的受众过滤 | L8（简报与相关记录的受众过滤） |
 | handoff C4（CEO 刚发的消息不进「最近结论与决定」） | 兜底摘录只取管家的话 | 无（该节随兜底摘要退役；CEO 原话节本来就取 user 行） |
 | handoff D2（Manager 会话路径首回合带摘要段、修复那次不追加） | 会话路径首回合的摘要消费 | 修复不追加由 manager-runtime 既有 C1 接住；首回合内容由 L4 接住 |
@@ -188,7 +188,7 @@ node <变异脚本>            # ALL-MUTATIONS-CAUGHT（9/9）
 1. **待确认的计划预览只列在「计划状态」节**：§6.7 的节表与「等 CEO 决定」的数据来源都提到它，为避免同一份索引重复，只在计划状态节列出（每项带 token 与生成日期）。要改回两处都列，改 `pendingSection` 即可。
 2. **「进行中的任务」的口径**：`running / review / failed / todo` 进入任务节（running 优先），`needs_you` 归「等 CEO 决定」节，`done / cancelled` 不列。§6.7 没写死状态集合。
 3. **任务行简报句 / 评论句 / 否决理由的截断（80 / 60 / 120 字）**：规格未定，取「一行放得下标题、执行人、阻塞、简报、评论」的值；调整只动常量。
-4. **节标题与末行文案自定**：全文以【开场简报】开头；有工具通道的末行用 §6.7 的表原文；兜底末行指向只读查询 `reads`（`tool = search_resources`）——兜底车道只有 reads 通道，没有 MCP 工具可指。
+4. **节标题与末行文案自定**：全文以【开场简报】开头；有工具通道的末行用 §6.7 的表原文；兜底末行指向只读查询 `reads`（`tool = search_resources`）——兜底车道只有 reads 通道，没有 MCP 工具可指。（复核时改了兜底末行的文案，见 §12。）
 5. **简报取数失败时不带简报**：`openingBriefText` 捕获一切异常返回 null，回合照常（少带一份索引，方向安全）。规格未写失败语义。
 6. **会话车道尾段的连接符**：调用序号、简报、相关记录之间用 `\n\n`（期一的摘要是 `\n` 连接）。逐字基线断言只覆盖一次性车道（F1/L10）；会话车道首回合的内容由 §6.7 重新定义，无逐字基线可对。
 7. **D-1 受众规则的落实**：待审批明细只在 `control / private` 回合列出（沿用交接兜底 `renderHostSupplement` 的口径）；private 回合按 `readableAudiences` 同时可读 control 与 team 内容。CEO 原话与相关记录走 `readableAudiences` 过滤，team 回合天然看不到 private/control 行。
@@ -196,3 +196,79 @@ node <变异脚本>            # ALL-MUTATIONS-CAUGHT（9/9）
 9. **`buildOpeningBrief` 的 `options.now`**：只用于计划预览的过期判断（测试固定时钟）；生产路径现取当前时间。
 10. **M22 的变异对象在「不要改」清单里**（`src/utility/search/context-query.ts`）：变异是脚本内的临时行为，跑完即从备份还原并断言 md5 与 HEAD 一致；交付树里该文件与基线逐字节相同。
 11. **`ManagerEngineHandoffResult` 收窄**：`document` 字段删除（不再渲染文档），`source` 收窄为恒 `'host'`、`botMessageId` 恒 `null`。唯一调用方 `openBotTurnSession` 一直忽略返回值（读代码得出）。
+
+## 12. 复核记录（集成方，2026-12-26）
+
+在工人交付的头 `22ef5bf` 上做的。下面的命令都实际运行过。
+
+### 12.1 重跑与通读
+
+- 类型检查、构建、`git diff --check`：在 `22ef5bf` 上通过。
+- 定向回归 `pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime v15-a1-audience-readers contract-v12-v14 agent-session-service bot-action-mode bot-turn-mode d5-e-bot-closed-reopen`：在 `22ef5bf` 上 14 个文件 256 条全过。
+- 通读 `turn.ts`、`manager-handoff.ts`、`manager-runtime.ts`、`context.ts` 的改动与 `opening-brief.ts` 全文。
+- §5 的 13 条改动的既有用例逐条对了 diff：`bot-context`、`v15-a1`、`contract-v12-v14` 里摘录、窗口、受众与持久化的断言都原样保留，只把摘要断言换成了简报断言；`bot-manager-runtime` 与 `bot-turn` 删掉的是「把摘要关掉」的夹具行，断言没动。没有放宽，没有 `it.skip`。
+- §6 退役表里「仍然成立的部分由谁接住」逐条核过。有一处对不上：handoff C2（control 回合带待审批标题）写的是「L8 的 private 半边接住」，而 L8 当时只测了 team 与 private，control 回合没人测——复核时补了（见 12.2）。
+
+### 12.2 复核中改掉的（`c3fab0e`）
+
+1. **简报超 4,000 字符时是硬截，末行会被截掉。** 节表把末行列为必带的一行，硬截之后模型既看不到「去哪查细节」，被截的还可能是半行。改成：从最后一行起整行少带，末行之前加一句「简报到了长度上限，后面的条目没有带全」，末行永远保留。节表自下而上去，先少带的是 CEO 原话与预算。
+2. **CEO 原话改成最新的排在最前。** 原来是按时间正序（旧的在前），配合从后面少带会先丢掉最新的几条；反过来排，少带的是更旧的。
+3. **标题没有长度上限。** 经营目标、Sprint、任务、审批、成员工作回合的标题在库里没有上限，一个长标题就能把后面的节挤出 4,000 字符。加 `BRIEF_TITLE_CHARS = 80`（经营目标、Sprint 名称与目标、任务、审批、成员工作回合的标题）与执行人 40 字的截断。
+4. **兜底末行文案误导。** 原文是「细节用只读查询 reads 查（tool = search_resources），更早的聊天也在项目对话记录里」。`search_resources` 查的是任务、产物、记忆，不查审计、审批与聊天；这条车道上也取不到更早的聊天。改成点名信封车道里真能提交的四个（`get_project_state`、`get_task_briefs`、`get_task_discussion`、`search_resources`），并照实写「更早的聊天这条车道查不了，缺了就照实说」。规格 §6.7 的兜底末行同步改成这句。
+5. **会话车道每次模型调用都白查一次代查。** 一次性车道用的那份 `prompt` 每次调用都会先跑一遍 `collectRelatedContext`，而会话车道根本不发这份文本。改成只在一次性车道里查。
+6. **`HandoffManagerEngineInput.sessions` 没人用了。** 删掉这个入参与 `turn.ts` 调用点上的实参。
+7. **规格与实现不一致。** 规格 §6.4 与 §6.7 写的是一次性车道把【相关记录】插在「历史段与调用序号之前」，工人实现放在整包最末（调用序号之后），与会话车道兜底模式的位置一致。保留实现，把规格那两句改成「整包、历史段与调用序号之后」；规格 §6.7 另加一条「超限怎么少带」，与 12.2 第 1、2 点一致。
+8. 一条用例的标题写着「三个入口」，正文只测了首回合（另两个入口在下一条用例里）——标题改成与正文一致。
+
+### 12.3 补的用例（`c3fab0e`、`dabb20e`）
+
+| 用例 | 钉的是什么 | 补之前的状态 |
+|---|---|---|
+| L2「CEO 原话最新的排在最前；标题与执行人截到一行放得下」 | 原话的顺序；四个节的标题都截到 80 字，没有哪一行带着没截断的标题 | 新行为，原先没有 |
+| L3「全量超过上限时从最后一行起整行少带」 | 末行永远在、说明在末行之前、只少带整行、没有带光的节标题、只少带到 CEO 原话（前面的节都在）、留下的是最新的几条、没超限不加说明 | 新行为，原先没有 |
+| L2 首条用例的末行断言 | 兜底末行里的工具名都在 `MANAGER_READ_TOOL_IDS` 里，并写明更早的聊天查不了 | 原先只断言含「细节用只读查询 reads 查」 |
+| L8 加 control 回合 | control 回合带待审批明细与 control 原话、不带 private 原话；相关记录里 control 消息 team 查不到、control 查得到 | control 侧没人测（见 12.1） |
+| L7「代查只在用得上的地方查」 | 有工具通道的会话车道一次都不查；兜底模式只在带简报的那次发送查一次（查询是触发文字、受众是本回合受众）；一次性车道每次调用查一次 | 12.2 第 5 点的行为原先没钉 |
+| bot-turn L8「回合层：简报按本回合受众取」 | private 回合的简报带私密原话，team 回合看不到 | **这条接线原先没有任何用例**：回合层把 `input.turnAudience` 传给简报这一步写错（比如恒按 private 取）时，全量回归是绿的——实测见 12.4 的 V8b |
+| L7 里的私密记录断言 | 命中触发文字的 private 消息不进兜底发送，也不进一次性车道的提示词 | 同上，兜底与一次性两处代查的受众接线原先没有用例（V10、V11） |
+
+### 12.4 独立变异
+
+锚点都选在 §8 没变异过的位置。流程同 §8：未变异的树先全绿（5 个文件 87 条），每个变异「核对目标文件 md5 等于 HEAD → 备份 → 字符串替换（断言锚点恰好出现 1 次且内容变了）→ 跑定向用例 → 从备份拷回 → md5 与 HEAD 比对」。结果：`ALL-MUTATIONS-CAUGHT`（16/16），还原后工作树干净。
+
+| 编号 | 变异 | 抓到它的用例 |
+|---|---|---|
+| V1 | 超限退回硬截 | L3 全量超过上限时… |
+| V2 | 兜底末行退回旧文案 | L2 首条用例 |
+| V3 | 会话车道每次模型调用也查一次代查 | L7 代查只在用得上的地方查 |
+| V4 | CEO 原话旧的排在最前 | L2 原话顺序；L3 全量超过上限时… |
+| V5 | control 回合不列待审批明细 | L8 |
+| V6 / V6b | 任务行 / 待决节的标题不截断 | L2 标题截断 |
+| V7 | 对话上下文在 window 模式也带简报 | bot-context「window 模式…不带简报」 |
+| V8a | 回合层取简报不看本回合受众（恒按 team） | bot-turn L8 回合层 |
+| V8b | 回合层取简报恒按 private（群聊回合会带出私密原话） | bot-turn L8 回合层 |
+| V9 | 有工具通道时也附代查 | L7 兜底模式；L7 代查只在用得上的地方查 |
+| V10 | 兜底代查的受众恒按 private | L7 代查只在用得上的地方查 |
+| V11 | 一次性车道代查的受众恒按 private | L7 代查只在用得上的地方查 |
+| V12 | 少带时不加说明 | L3 全量超过上限时… |
+| V13 | 对话上下文取了简报但不渲染 | bot-context L9 两条 |
+| V14 | 不看台账，每次都带简报 | bot-turn L4；L5 |
+
+### 12.5 修正后的验证
+
+```
+pnpm run typecheck   # 通过（node 与 web）
+pnpm run build       # 通过（c3fab0e 上跑的；dabb20e 只动了用例文件）
+git diff --check     # 干净
+pnpm test opening-brief bot-manager-handoff bot-turn bot-turn-ledger bot-manager-runtime bot-context bot-conversation bot-runtime v15-a1-audience-readers contract-v12-v14 agent-session-service bot-action-mode bot-turn-mode d5-e-bot-closed-reopen
+                     # dabb20e 上 14 个文件 260 条通过（工人交付时 256 条，加上 12.3 的新用例 4 条）
+```
+
+本地标识扫描：`git diff a83f555..HEAD` 的新增行里没有本机路径、`/tmp` 路径、真实项目/任务/消息 id 与密钥样式（实际跑过 grep）。全量回归由集成方在集成分支上跑（结果写在会话上下文的集成证据里）。
+
+### 12.6 复核时新增的解读与待确认
+
+1. **超限怎么少带**是我定的：整行少带、节表自下而上去、CEO 原话最新的在前。理由写在规格 §6.7「超限怎么少带」里。要换成「按节的比例一起缩」或别的顺序，只动 `renderOpeningBrief`。
+2. **标题 80 字、执行人 40 字**与工人的 80 / 60 / 120 一样是规格没定的数值，待确认。
+3. **动作回合（挂上了宿主 MCP 工具的管家车道）不带开场简报。** 规格只列了信封车道的三个入口，动作回合的提示词由 `action.buildPrompt(isFirstTurn)` 给，这次没动；模型在那条车道上有 `ade_context_search` 等工具可以自己查。要不要在动作回合的新会话首回合也带一份，待确认。
+4. 工人 §11 的解读 1–11 都看过：第 3 条（80 / 60 / 120）、第 4 条（末行文案，已改）仍待确认；第 6 条（尾段用 `\n\n` 连接）与第 8 条（一次性车道的位置，规格已对齐）认可；其余认可。
