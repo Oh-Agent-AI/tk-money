@@ -16,6 +16,28 @@ import { handoffManagerEngine } from './manager-handoff'
 import { summarizeBeforeRotate } from './summary'
 import type { BotTurnObservation } from './plan-diagnostics'
 import {
+  assembleSegmentsForSend,
+  clearSessionLedgerEntry,
+  readSessionLedgerEntry,
+  saveSessionLedgerDelivery,
+  type BotPromptSegment,
+  type LedgerBlockRecord,
+  type LedgerBlockKey
+} from './turn-ledger'
+
+// 会话上下文台账（会话上下文注入规格 §4.2）：段落类型定义在 turn-ledger，这里转出给调用方
+export type { BotPromptSegment } from './turn-ledger'
+
+/** 段落装配的入参（§5.1）：isFirstTurn 只决定传不传首回合才有的段；说明块省不省由台账定 */
+export interface BotTurnSegmentsInfo {
+  isFirstTurn: boolean
+  /**
+   * 台账里这条原生会话已发到的最后一条对话消息 id（§5.8）。调用方据此只发新消息：
+   * null 表示新原生会话或清过账，发完整窗口。
+   */
+  conversationCursor: string | null
+}
+import {
   attachRepairTrail,
   buildRepairPrompt,
   collectRepairIssues,
@@ -133,6 +155,13 @@ export interface BotTurnInput<T> {
    * 对话回合用：第一回合带摘录、项目记忆和上一段摘要，之后只带事实和项目记忆。
    */
   buildPrompt?: (isFirstTurn: boolean) => string
+  /**
+   * 按块装配（会话上下文注入规格 §5.1）：给了它就忽略 buildPrompt 与 prompt——调用方按本次
+   * 调用给出段落，说明块在这里按台账裁剪（省掉的补指引行），送达才记台账。对话增量起点经
+   * info.conversationCursor 给回调方。Manager 会话车道用；对话理解与计划预览照旧走
+   * buildPrompt，不受影响。
+   */
+  segments?: (info: BotTurnSegmentsInfo) => BotPromptSegment[]
   jsonSchema: Record<string, unknown>
   zodSchema: z.ZodType<T>
   timeoutMs: number
@@ -168,6 +197,11 @@ interface SessionMemory {
    * open 返回的记录里 nativeSessionId 和它不一样，就是第一回合。
    */
   nativeSessionId: string | null
+  /**
+   * 本进程在这条会话记录上见过的最高上下文占用（usage.contextOccupancy.used）。
+   * 同一条原生会话的占用从高点回落超过四成，就是引擎在宿主不知情时压缩了（§5.6）。
+   */
+  maxContextUsed?: number
 }
 
 // 用量只随 send 结果回来，会话对象上没有：按 sessionId 记一份小缓存，
@@ -187,12 +221,38 @@ export function resetBotTurnUsageCacheForTests(): void {
  */
 const ROTATE_PROMPT_CHARS = 150_000
 
-/** 上下文超过窗口一半时换新会话（设计 §4.5 的换会话规则） */
+/**
+ * 换会话阈值的上限（会话上下文注入规格 §5.5 / §14 第 2 项）：占用超过
+ * min(窗口 × 0.5, 这个数) 就换。DSH 的窗口有一百万 token，按窗口一半要到 50 万才换；
+ * 实测 31 万 token 时每次调用已经不轻，先到 20 万就换。数值按规格建议值实现，
+ * 真机对照后要调就改这个常量（§14 第 12 项）。
+ */
+const ROTATE_OCCUPANCY_TOKEN_CAP = 200_000
+
+/**
+ * 疑似压缩的回落比例（会话上下文注入规格 §5.6 / §14 第 3 项）：同一原生会话本次发送后的
+ * used 低于本进程见过的最高占用的 60%，判为引擎压缩过，清台账重发整包。DSH 压缩后只保留
+ * 约 16% 原文，取 60% 宁可多发（多发无害，漏发会让常驻说明被摘要掉）。
+ */
+const SUSPECTED_COMPACTION_KEEP_RATIO = 0.6
+
+/**
+ * 上下文超过窗口一半时换新会话（设计 §4.5 的换会话规则）。占用有三路：
+ * 按 token 用量（Codex）、按上下文占用量（DSH 的 usage_update，§5.5）、都没有按字符估。
+ */
 function shouldRotateSession(memory: SessionMemory | undefined): boolean {
   if (!memory) return false
   const usage = memory.usage
   if (typeof usage?.contextWindow === 'number' && typeof usage.inputTokens === 'number') {
-    return usage.inputTokens > usage.contextWindow / 2
+    return usage.inputTokens > Math.min(usage.contextWindow / 2, ROTATE_OCCUPANCY_TOKEN_CAP)
+  }
+  const occupancy = usage?.contextOccupancy
+  if (
+    typeof occupancy?.used === 'number' &&
+    typeof occupancy.size === 'number' &&
+    occupancy.size > 0
+  ) {
+    return occupancy.used > Math.min(occupancy.size / 2, ROTATE_OCCUPANCY_TOKEN_CAP)
   }
   return memory.promptChars > ROTATE_PROMPT_CHARS
 }
@@ -286,29 +346,49 @@ async function openBotTurnSession<T>(input: BotTurnInput<T>): Promise<OpenedBotT
     })
     await input.sessions.close(session.id)
     sessionMemoryById.delete(session.id)
-    session = await input.sessions.open(openInput)
+    // 真正换新（会话上下文注入规格 §5.5）：close 之后不带 fresh 的 open 会被服务层当作
+    // 「重启后续接」找回刚关闭的记录续接同一条原生会话——换会话就成了空操作。
+    // openInput 复制一份再带 fresh，不污染调用方下一次 open 的输入。
+    session = await input.sessions.open({ ...openInput, fresh: true })
     isFirstTurn = true
   }
 
   return { session, isFirstTurn }
 }
 
-/** 发送成功后照 spec 5.1 记占用：发进去多少提示词、驱动报了什么用量、用的是哪条原生会话 */
+/**
+ * 发送成功后照 spec 5.1 记占用：发进去多少提示词、驱动报了什么用量、用的是哪条原生会话。
+ * 驱动报了上下文占用时顺带做压缩的推断（会话上下文注入规格 §5.6）：used 从本进程见过的
+ * 高点回落超过四成，判为引擎压缩过——原生会话里的常驻内容可能已经被摘要掉，清台账，
+ * 下一回合说明块全量、对话发全窗。返回本回合是否判成了疑似压缩。
+ */
 function rememberSend(
+  store: AdeStore,
   session: AgentSession,
   sentPrompt: string,
   sendResult: AgentSessionSendResult
-): void {
+): { suspectedCompaction: boolean } {
+  const nativeSessionId = session.nativeSessionId ?? null
   const memory =
     sessionMemoryById.get(session.id) ??
-    { promptChars: 0, nativeSessionId: session.nativeSessionId ?? null }
+    { promptChars: 0, nativeSessionId }
   memory.promptChars += sentPrompt.length
   // 这一回合真的发进去了，才把原生会话 id 记成「上一次发消息时用的」（spec 5.1）
-  memory.nativeSessionId = session.nativeSessionId ?? null
+  memory.nativeSessionId = nativeSessionId
+  let suspectedCompaction = false
+  const used = sendResult.usage?.contextOccupancy?.used
+  if (typeof used === 'number') {
+    if (memory.maxContextUsed !== undefined && used < memory.maxContextUsed * SUSPECTED_COMPACTION_KEEP_RATIO) {
+      suspectedCompaction = true
+      clearSessionLedgerEntry(store, session.projectId, session.id, nativeSessionId)
+    }
+    memory.maxContextUsed = Math.max(memory.maxContextUsed ?? used, used)
+  }
   if (sendResult.usage) {
     memory.usage = sendResult.usage
   }
   sessionMemoryById.set(session.id, memory)
+  return { suspectedCompaction }
 }
 
 /**
@@ -365,7 +445,7 @@ async function runActionTurn<T>(
     }
   })
   // 会话占用（promptChars / usage / 原生会话 id）照结构化路径一样记账（spec 5.1）
-  rememberSend(session, prompt, sendResult)
+  rememberSend(input.store, session, prompt, sendResult)
   // 「成功的工具调用」以宿主 MCP 服务的（会话，回合）记账为准（spec 管家动作化 §5.3），
   // 不靠驱动事件的 status 去猜
   const stats = input.sessions.botTurnToolStats?.(session.id) ?? null
@@ -408,7 +488,23 @@ async function runEnvelopeTurn<T>(
   const isFirstTurn = opened.isFirstTurn
 
   let prompt: string
-  if (input.buildPrompt) {
+  // 台账装配的结果（§4.2）：本次发送带上的说明块与对话进度，送达（end_turn）才记
+  let ledgerDelivery: {
+    pendingBlocks: Partial<Record<LedgerBlockKey, LedgerBlockRecord>>
+    conversationLastMessageId: string | undefined
+  } | null = null
+  if (input.segments) {
+    // 省不省只看台账，不看 isFirstTurn（§4.2）：续接的原生会话重启后 isFirstTurn 为真，
+    // 但台账里有记录，说明块照旧省掉。原生会话 id 为空时对不上，按没给过处理退回整包。
+    const nativeSessionId = session.nativeSessionId ?? null
+    const entry = readSessionLedgerEntry(input.store, input.projectId, session.id, nativeSessionId)
+    const assembled = assembleSegmentsForSend(
+      input.segments({ isFirstTurn, conversationCursor: entry?.lastMessageId ?? null }),
+      entry
+    )
+    prompt = assembled.text
+    ledgerDelivery = { pendingBlocks: assembled.pendingBlocks, conversationLastMessageId: assembled.conversationLastMessageId }
+  } else if (input.buildPrompt) {
     prompt = input.buildPrompt(isFirstTurn)
   } else if (input.prompt != null) {
     prompt = input.prompt
@@ -508,7 +604,25 @@ async function runEnvelopeTurn<T>(
   })
 
   const firstSend = await doSend(prompt)
-  rememberSend(session, prompt, firstSend)
+  const { suspectedCompaction } = rememberSend(input.store, session, prompt, firstSend)
+  // 送达才算（§4.2）：send 正常返回且 stopReason === 'end_turn' 才把待送达的块和对话进度
+  // 记进台账。抛错、超时、取消、结果不明都不记：模型可能没看到，下次照发。
+  // 疑似压缩的那一次例外（§5.6）：占用回落说明引擎丢了上下文，台账已清账，
+  // 这次发送裁掉的块不能再记成已送达，下一回合整包重发。
+  if (
+    ledgerDelivery !== null &&
+    firstSend.stopReason === 'end_turn' &&
+    !suspectedCompaction &&
+    (Object.keys(ledgerDelivery.pendingBlocks).length > 0 ||
+      ledgerDelivery.conversationLastMessageId !== undefined)
+  ) {
+    saveSessionLedgerDelivery(input.store, input.projectId, session.id, session.nativeSessionId ?? null, {
+      ...(Object.keys(ledgerDelivery.pendingBlocks).length > 0 ? { blocks: ledgerDelivery.pendingBlocks } : {}),
+      ...(ledgerDelivery.conversationLastMessageId !== undefined
+        ? { lastMessageId: ledgerDelivery.conversationLastMessageId }
+        : {})
+    })
+  }
 
   try {
     const validated = extractAndValidate(firstSend)
@@ -549,7 +663,7 @@ async function runEnvelopeTurn<T>(
       logTurn(false, issuePathsOf(issues), true, 'failed')
       throw err
     }
-    rememberSend(session, repairPrompt, repairSend)
+    rememberSend(input.store, session, repairPrompt, repairSend)
     try {
       const validated = extractAndValidate(repairSend)
       logTurn(false, issuePathsOf(issues), true, 'ok')

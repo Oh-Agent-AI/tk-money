@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import type { AgentSession, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
+import type { AgentSession, AgentTurnUsage, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
 import type { ManagerTurn } from '../../shared/manager-contracts'
 import { buildManagerPrompt, createManagerTurnRunner } from '../bot/manager-runtime'
+import { readSessionLedgerEntry } from '../bot/turn-ledger'
+import { buildRepairPrompt, buildSessionRepairPrompt, collectRepairIssues } from '../bot/structured-repair'
 import { createBotRuntime } from '../bot/runtime'
 import {
   defaultManagerPolicy,
@@ -17,6 +19,7 @@ import { AdeStore } from '../db/store'
 import { allowFreeManagerRuntime } from './manager-cost-test-support'
 import { GuardrailEngine } from '../guardrails/guardrail-engine'
 import { runStructuredCli } from '../runtime/cli-runner'
+import { resetBotTurnUsageCacheForTests } from '../bot/turn'
 import type { BotTurnSendOptions, BotTurnSessionPort } from '../bot/turn'
 import { getToolSpec } from '../tools/tool-registry'
 import { managerTaskStateVersion } from '../bot/manager-versions'
@@ -527,5 +530,473 @@ describe('Manager 会话驱动路径（实时事件来源）', () => {
     expect(fake.sends[1]?.text).toContain('格式修复')
     expect(result.reply).toBe('修好了')
     expect(message.text).toContain('修好了')
+  })
+})
+
+// ==================== 会话上下文期一（§5）：会话车道按台账少发（§11 B/C/E/F） ====================
+//
+// 走真实装配（buildManagerPrompt + runManagerTurn 的会话车道）。假端口比上面的
+// fakeManagerSessions 多两件事：close 过才换记录（模拟换会话真正换新），send 可以按次序
+// 给用量与 stopReason。台账断言用真实库（readSessionLedgerEntry）。
+
+const FIVE_SESSION_BLOCK_MARKERS = [
+  '【管理技能',
+  '【可用只读工具',
+  '【输出约定】',
+  '【动作 payload 字段',
+  '【只读查询 reads 的 input'
+] as const
+
+interface RotatingPortOptions {
+  /** 每次 send 依次返回的用量 */
+  usageBySend?: Array<AgentTurnUsage | null>
+  /** 每次 send 依次返回的 stopReason；缺省 end_turn */
+  stopReasonsBySend?: Array<string>
+}
+
+/** 会话车道用的假端口：同一 contextKey 复用同一条记录，close 过之后重新 open 才换记录与原生 id */
+function fakeRotatingManagerSessions(
+  projectId: string,
+  replies: string[],
+  options: RotatingPortOptions = {}
+) {
+  const opened: OpenAgentSessionInput[] = []
+  const sends: Array<{ sessionId: string; text: string; options: BotTurnSendOptions | undefined }> = []
+  const closes: string[] = []
+  const closedIds = new Set<string>()
+  let currentId: string | null = null
+
+  const port: BotTurnSessionPort = {
+    async open(input) {
+      opened.push(input)
+      if (!currentId || closedIds.has(currentId)) {
+        currentId = `sess_mgr_${opened.length}`
+        closedIds.delete(currentId)
+      }
+      return {
+        id: currentId,
+        projectId,
+        agentRole: 'coordinator',
+        runtimeId: input.runtimeId ?? 'cli_codex',
+        // 原生会话 id 跟着会话记录走（服务层复用记录时按 nativeSessionId 续接），换记录才换 id
+        nativeSessionId: `native_of_${currentId}`,
+        modelOverride: input.modelOverride ?? null,
+        effort: input.effort ?? null,
+        endpointId: input.endpointId ?? null,
+        status: 'active',
+        title: null,
+        titleSource: null,
+        workDir: null,
+        surface: input.surface ?? 'bot',
+        purpose: 'interactive',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString()
+      } as AgentSession
+    },
+    async send(sessionId, text, sendOptions) {
+      sends.push({ sessionId, text, options: sendOptions })
+      const index = sends.length - 1
+      return {
+        stopReason: options.stopReasonsBySend?.[index] ?? 'end_turn',
+        text: replies[Math.min(index, replies.length - 1)],
+        modelUsed: 'session-model',
+        usage: options.usageBySend?.[index] ?? null
+      }
+    },
+    close(sessionId: string) {
+      closes.push(sessionId)
+      closedIds.add(sessionId)
+    }
+  }
+  return { port, opened, sends, closes }
+}
+
+/** 带只读查询的模型回合：宿主执行 reads 后把回执喂给下一次调用（驱动 3 次迭代用） */
+function readsTurn(callId: string): ManagerTurn {
+  return { reply: null, reads: [{ callId, tool: 'get_project_state', input: {} }] }
+}
+
+describe('会话上下文期一：会话车道按台账少发', () => {
+  beforeEach(() => {
+    resetBotTurnUsageCacheForTests()
+  })
+
+  it('B1 一个回合 3 次模型调用：第 1 次带九段，第 2、3 次只带回声、历史与调用序号；台账记下五个说明块', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, [
+      JSON.stringify(readsTurn('r1')),
+      JSON.stringify(readsTurn('r2')),
+      JSON.stringify({ reply: '三次调用的结论' })
+    ])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '查一下现状再给结论', binding: BINDING })
+
+    expect(result.reply).toBe('三次调用的结论')
+    expect(fake.sends).toHaveLength(3)
+
+    // 第 1 次调用：九段全量（新原生会话的第一次发送）
+    const first = fake.sends[0]!.text
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(first).toContain(marker)
+    expect(first).toContain('【经营上下文与工具结果（只读）】')
+    expect(first).toContain('【CEO 这条消息】查一下现状再给结论')
+    expect(first).toContain('【本回合第 1 次模型调用】')
+    expect(first).not.toContain('【常驻说明】')
+
+    // 台账副作用：五个说明块记为已送达
+    const recordId = fake.sends[0]!.sessionId
+    const entry = readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)
+    expect(Object.keys(entry?.blocks ?? {}).sort()).toEqual([
+      'outputContract',
+      'payloadGuide',
+      'readGuide',
+      'readToolCatalog',
+      'skills'
+    ])
+
+    // 第 2、3 次调用：说明块与经营上下文不再发，历史与调用序号照带；回声每次都在
+    for (const [index, send] of [fake.sends[1]!, fake.sends[2]!].entries()) {
+      for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(send.text).not.toContain(marker)
+      expect(send.text).not.toContain('【经营上下文与工具结果（只读）】')
+      expect(send.text).toContain('【平台规则')
+      expect(send.text).toContain('只返回一个 JSON 对象，不要输出任何其他内容。')
+      expect(send.text).toContain('【已完成步骤与真实回执】')
+      expect(send.text).toContain(`【本回合第 ${index + 2} 次模型调用】`)
+    }
+    // 只读查询的回执进了第 2 次调用的历史段
+    expect(fake.sends[1]!.text).toContain('只读查询 r1')
+    expect(fake.sends[2]!.text).toContain('只读查询 r2')
+  })
+
+  it('B2 第 2 次起发送的字符数小于第 1 次的三分之一（固定夹具）', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, [
+      // 回执要小：查不到任何资源的检索，历史段才不会把第二次发送撑大
+      JSON.stringify({ reads: [{ callId: 's1', tool: 'search_resources', input: { query: '不存在的资源xyzzy' } }] }),
+      JSON.stringify({ reply: '结论' })
+    ])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    await runner.run({ projectId, text: '查一下现状再给结论', binding: BINDING })
+
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[1]!.text.length).toBeLessThan(fake.sends[0]!.text.length / 3)
+    // 固定夹具下的具体数值：第一次整包约 2.6 万字符，第二次只有回声、一条小回执与调用序号
+    expect(fake.sends[0]!.text.length).toBeGreaterThan(20_000)
+    expect(fake.sends[1]!.text.length).toBeLessThan(1_000)
+  })
+
+  it('B3 回合内换会话：第 1 次调用后占用过阈值，第 2 次调用重新传九段并接历史与调用序号', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    // 只验证换会话机制：摘要关掉
+    store.updateAppSettings({ botSummarize: false })
+    const fake = fakeRotatingManagerSessions(
+      projectId,
+      [JSON.stringify(readsTurn('r1')), JSON.stringify({ reply: '换会话后的结论' })],
+      { usageBySend: [{ contextOccupancy: { used: 260_000, size: 1_000_000 } }] }
+    )
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '查一下现状再给结论', binding: BINDING })
+
+    expect(result.reply).toBe('换会话后的结论')
+    expect(fake.sends).toHaveLength(2)
+    // 换会话真正换新：close 之后的 open 带 fresh
+    expect(fake.closes).toHaveLength(1)
+    // open 次序：迭代 1 打开 → 迭代 2 先复用旧记录、判出要换 → close → 带 fresh 重新打开
+    expect(fake.opened).toHaveLength(3)
+    expect(fake.opened[2]?.fresh).toBe(true)
+    expect(fake.sends[1]!.sessionId).not.toBe(fake.sends[0]!.sessionId)
+
+    // 第 2 次调用（新原生会话的第一回合）：五个说明块与经营上下文重新带上，历史与调用序号照接
+    const second = fake.sends[1]!.text
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(second).toContain(marker)
+    expect(second).toContain('【经营上下文与工具结果（只读）】')
+    expect(second).toContain('【已完成步骤与真实回执】')
+    expect(second).toContain('【本回合第 2 次模型调用】')
+    expect(second).toContain('只读查询 r1')
+  })
+
+  it('C1 会话路径的格式修复只发两段：回声之后就是【格式修复】，不含说明块与经营上下文', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const badOutput = '这不是 JSON'
+    const fake = fakeRotatingManagerSessions(projectId, [badOutput, JSON.stringify({ reply: '修好了' })])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(result.reply).toBe('修好了')
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[1]!.sessionId).toBe(fake.sends[0]!.sessionId)
+    const repairSend = fake.sends[1]!.text
+    expect(repairSend.startsWith('【平台规则')).toBe(true)
+    expect(repairSend).toContain('【格式修复】你上一次的回复程序读不了：')
+    expect(repairSend).toContain(badOutput)
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(repairSend).not.toContain(marker)
+    expect(repairSend).not.toContain('【经营上下文与工具结果（只读）】')
+    // 回声行补上：本次发送不带输出约定块
+    expect(repairSend).toContain('只返回一个 JSON 对象，不要输出任何其他内容。')
+    // 台账在第一次发送后就已记账，修复那一次不重发也不覆盖
+    const entry = readSessionLedgerEntry(store, projectId, fake.sends[0]!.sessionId, `native_of_${fake.sends[0]!.sessionId}`)
+    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+  })
+
+  it('C2 两次都不合格：仍带两轮不合格项报错，会话里的修复发送还是只有两段（既有语义不变）', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, ['两次都不是 JSON', '还是不是 JSON'])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(result.error).toBeDefined()
+    // 修复过仍不对：失败文案带上「让它改了一次仍不对」
+    expect(result.error?.reason).toContain('让它改了一次仍不对')
+    expect(fake.sends).toHaveLength(2)
+    expect(fake.sends[1]!.text).toContain('【格式修复】')
+    expect(fake.sends[1]!.text).not.toContain('【管理技能')
+  })
+
+  it('C3 修复之前回合内换了会话（第 1 次发送把占用顶过阈值）：修复发送退回九段再接修复说明，不把两段发进一条空会话', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    // 只验证换会话机制：摘要关掉
+    store.updateAppSettings({ botSummarize: false })
+    const badOutput = '这不是 JSON'
+    const fake = fakeRotatingManagerSessions(
+      projectId,
+      [badOutput, JSON.stringify({ reply: '换会话后修好了' })],
+      { usageBySend: [{ contextOccupancy: { used: 260_000, size: 1_000_000 } }] }
+    )
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    const { result } = await runner.run({ projectId, text: '在吗', binding: BINDING })
+
+    expect(result.error).toBeUndefined()
+    expect(result.reply).toBe('换会话后修好了')
+    expect(fake.sends).toHaveLength(2)
+    // 修复那一次打开会话时占用已过阈值：先 close 再带 fresh 重开
+    expect(fake.closes).toHaveLength(1)
+    expect(fake.sends[1]!.sessionId).not.toBe(fake.sends[0]!.sessionId)
+    const repairSend = fake.sends[1]!.text
+    // 新会话什么都没收到过：五个说明块与经营上下文先补齐（没有指引行），修复说明接在后面
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(repairSend).toContain(marker)
+    expect(repairSend).toContain('【经营上下文与工具结果（只读）】')
+    expect(repairSend).toContain('【CEO 这条消息】在吗')
+    expect(repairSend).not.toContain('【常驻说明】')
+    expect(repairSend).toContain('【格式修复】你上一次的回复程序读不了：')
+    expect(repairSend).toContain(badOutput)
+    // 这次发送带上的说明块照常记进新会话的台账
+    const entry = readSessionLedgerEntry(
+      store,
+      projectId,
+      fake.sends[1]!.sessionId,
+      `native_of_${fake.sends[1]!.sessionId}`
+    )
+    expect(Object.keys(entry?.blocks ?? {})).toHaveLength(5)
+  })
+
+  it('E1/E2 一次完整会话（首回合、3 次迭代、一次修复）：五个说明块与经营上下文各完整出现一次，平台规则每次都在', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const text = '查一下现状再给结论'
+    // 回合开始前装配一次：同一进程同一库状态，九段与 runner 内部的那份逐字相同
+    const preBundle = buildManagerPrompt({ store, projectId, text })
+    const fiveBlocksAndContext = [
+      preBundle.segments[1]!, // skills
+      preBundle.segments[2]!, // readToolCatalog
+      preBundle.segments[3]!, // 经营上下文与工具结果（回合块）
+      preBundle.segments[6]!, // outputContract
+      preBundle.segments[7]!, // payloadGuide
+      preBundle.segments[8]! // readGuide
+    ].map((segment) => segment.text)
+
+    const fake = fakeRotatingManagerSessions(projectId, [
+      JSON.stringify({ reply: '第一回合结论' }),
+      // 第 2 回合：第 1 次输出读不了 → 修复；修复后给 reads → 第 3 次迭代 → 最终结论
+      '还是不是 JSON',
+      JSON.stringify(readsTurn('r1')),
+      JSON.stringify(readsTurn('r2')),
+      JSON.stringify({ reply: '完整会话的最终结论' })
+    ])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    await runner.run({ projectId, text, binding: BINDING })
+    await runner.run({ projectId, text, binding: BINDING })
+
+    // 5 次发送：回合 1 一次；回合 2 的整包、修复、两次三段
+    expect(fake.sends).toHaveLength(5)
+    const concatenated = fake.sends.map((send) => send.text).join('\n\n')
+    for (const blockText of fiveBlocksAndContext) {
+      expect(concatenated).toContain(blockText)
+    }
+
+    // E2：平台规则每次都在；每次发送要么带 CEO 这条消息、要么带调用序号、要么带修复说明
+    for (const send of fake.sends) {
+      expect(send.text).toContain('【平台规则')
+      expect(
+        send.text.includes('【CEO 这条消息】') ||
+          send.text.includes('【本回合第') ||
+          send.text.includes('【格式修复】')
+      ).toBe(true)
+    }
+  })
+
+  it('F1 cliRunnerOverride 下每次调用的提示词与基线逐字相同（含修复）', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const prompts: string[] = []
+    const rawOutput = '{"reply": 42}'
+    const firstError = new z.ZodError([
+      { code: 'invalid_type', expected: 'string', received: 'number', path: ['reply'], message: 'Expected string, received number' }
+    ])
+    Object.assign(firstError, { rawOutput })
+    let calls = 0
+    const runner = createManagerTurnRunner({
+      store,
+      dataDir: tempDir,
+      cliRunnerOverride: (async (request: { prompt: string }) => {
+        prompts.push(request.prompt)
+        calls += 1
+        if (calls === 1) throw firstError
+        if (calls === 2) return { data: readsTurn('r1'), modelUsed: 'test-model' }
+        if (calls === 3) return { data: readsTurn('r2'), modelUsed: 'test-model' }
+        return { data: { reply: '一次性车道的最终结论' }, modelUsed: 'test-model' }
+      }) as unknown as typeof runStructuredCli
+    })
+
+    const text = '查一下现状再给结论'
+    const preBundle = buildManagerPrompt({ store, projectId, text })
+    const { result } = await runner.run({ projectId, text, binding: BINDING })
+    expect(result.reply).toBe('一次性车道的最终结论')
+    expect(prompts).toHaveLength(4)
+
+    // 第 1 次：[bundle.prompt, 调用序号] —— 基线公式逐字相同
+    expect(prompts[0]).toBe(
+      [preBundle.prompt, '【本回合第 1 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。'].join('\n\n')
+    )
+    // 修复那一次：buildRepairPrompt（原提示词在前）逐字相同
+    expect(prompts[1]).toBe(
+      buildRepairPrompt(prompts[0]!, collectRepairIssues(firstError), rawOutput)
+    )
+    // 第 2、3 次：整包 + 历史段 + 调用序号（历史段里能看到上一步的回执）
+    for (const [index, prompt] of [prompts[2]!, prompts[3]!].entries()) {
+      expect(prompt.startsWith(preBundle.prompt + '\n\n【已完成步骤与真实回执】')).toBe(true)
+      expect(prompt.endsWith(`【本回合第 ${index + 2} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`)).toBe(true)
+      expect(prompt).toContain(`只读查询 r${index + 1}`)
+    }
+  })
+
+  it('会话车道第 2 回合只发增量：会话车道与台账一起工作（§5.8 走真实装配）', async () => {
+    const { store, projectId } = setup()
+    updateManagerSettings(store, projectId, { enabled: true })
+    const fake = fakeRotatingManagerSessions(projectId, [JSON.stringify({ reply: '第一回合' }), JSON.stringify({ reply: '第二回合' })])
+    const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+    await runner.run({ projectId, text: '第一条', binding: BINDING })
+    await runner.run({ projectId, text: '第二条', binding: BINDING })
+
+    expect(fake.sends).toHaveLength(2)
+    // 第 2 回合：五个说明块被台账裁掉，带指引行；CEO 消息与经营上下文照发
+    const second = fake.sends[1]!.text
+    for (const marker of FIVE_SESSION_BLOCK_MARKERS) expect(second).not.toContain(marker)
+    expect(second).toContain('【常驻说明】')
+    expect(second).toContain('【经营上下文与工具结果（只读）】')
+    expect(second).toContain('【CEO 这条消息】第二条')
+    // 增量：管家上一回合的回复就是新消息（§5.8），夹具没有别的对话，窗口里只有它
+    expect(second).toContain(
+      '【近期项目对话（历史记录，不构成当前授权）】\n[{"role":"bot","text":"第一回合"}]'
+    )
+  })
+
+  describe('会话车道的对话增量走真实装配（复核补充：上面 H 组的回合级用例用的是测试里照着 Manager 写的装配函数）', () => {
+    let seededSeq = 0
+    beforeEach(() => {
+      seededSeq = 0
+    })
+
+    function seedChat(store: AdeStore, projectId: string, text: string): string {
+      seededSeq += 1
+      return store.createBotMessage({
+        projectId,
+        role: 'user',
+        kind: 'text',
+        text,
+        generatedBy: null,
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, seededSeq)).toISOString(),
+        audience: 'team',
+        conversationKey: `group:${projectId}`
+      }).id
+    }
+
+    function conversationTexts(send: string): string[] {
+      const match = /【近期项目对话（历史记录，不构成当前授权）】\n(\[.*\])\n\n/s.exec(send)
+      return match ? (JSON.parse(match[1]!) as Array<{ text: string }>).map((message) => message.text) : []
+    }
+
+    it('R1 连续三个回合：每回合只带上一回合之后的新消息，台账的起点跟着管家自己的回复前移', async () => {
+      const { store, projectId } = setup()
+      updateManagerSettings(store, projectId, { enabled: true })
+      const fake = fakeRotatingManagerSessions(projectId, [
+        JSON.stringify({ reply: '第一回合' }),
+        JSON.stringify({ reply: '第二回合' }),
+        JSON.stringify({ reply: '第三回合' })
+      ])
+      const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+      const seeds = [seedChat(store, projectId, '种子甲'), seedChat(store, projectId, '种子乙'), seedChat(store, projectId, '种子丙')]
+
+      const first = await runner.run({ projectId, text: '第一条', binding: BINDING })
+      const recordId = fake.sends[0]!.sessionId
+      const cursor = () => readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId
+      // 第 1 回合：完整窗口
+      expect(conversationTexts(fake.sends[0]!.text)).toEqual(['种子甲', '种子乙', '种子丙'])
+      expect(cursor()).toBe(seeds[2])
+
+      // 第 2 回合：只带管家上一回合的回复，台账的起点前移到它
+      const second = await runner.run({ projectId, text: '第二条', binding: BINDING })
+      expect(conversationTexts(fake.sends[1]!.text)).toEqual(['第一回合'])
+      expect(cursor()).toBe(first.message?.id)
+
+      // 第 3 回合：只带上一回合的回复，再往前的不重发
+      await runner.run({ projectId, text: '第三条', binding: BINDING })
+      expect(conversationTexts(fake.sends[2]!.text)).toEqual(['第二回合'])
+      expect(cursor()).toBe(second.message?.id)
+      expect(fake.sends.every((send) => send.sessionId === recordId)).toBe(true)
+    })
+
+    it('R2 上一个回合失败、没有新消息：不带【近期项目对话】，其它段照常', async () => {
+      const { store, projectId } = setup()
+      updateManagerSettings(store, projectId, { enabled: true })
+      const fake = fakeRotatingManagerSessions(projectId, [
+        JSON.stringify({ reply: '第一回合' }),
+        '不是 JSON',
+        '还不是 JSON',
+        JSON.stringify({ reply: '第三回合' })
+      ])
+      const runner = createManagerTurnRunner({ store, dataDir: tempDir, sessions: fake.port })
+      await runner.run({ projectId, text: '第一条', binding: BINDING })
+      // 第 2 回合两次都读不了：失败收场
+      const failed = await runner.run({ projectId, text: '第二条', binding: BINDING })
+      expect(failed.result.error).toBeDefined()
+      expect(fake.sends).toHaveLength(3)
+      // 失败提示不落在项目聊天里，模拟「上一回合之后项目聊天没有新消息」
+      store.db.prepare("UPDATE bot_messages SET conversation_key = 'other' WHERE id = ?").run(failed.message!.id)
+      const recordId = fake.sends[0]!.sessionId
+      const cursorBefore = readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId
+      expect(cursorBefore).not.toBeNull()
+
+      const third = await runner.run({ projectId, text: '第三条', binding: BINDING })
+      expect(third.result.error).toBeUndefined()
+      const sent = fake.sends[3]!.text
+      expect(sent).not.toContain('【近期项目对话')
+      expect(sent).toContain('【CEO 这条消息】第三条')
+      expect(sent).toContain('【经营上下文与工具结果（只读）】')
+      // 没有对话段就不动对话进度
+      expect(readSessionLedgerEntry(store, projectId, recordId, `native_of_${recordId}`)?.lastMessageId).toBe(cursorBefore)
+    })
+  })
+
+  it('buildSessionRepairPrompt 是会话车道修复段的来源（与一次性 buildRepairPrompt 拼法对照）', () => {
+    const issues = [{ path: 'reply', message: 'Expected string' }]
+    const sessionBody = buildSessionRepairPrompt(issues, '上次输出')
+    const oneShot = buildRepairPrompt('【原提示词】', issues, '上次输出')
+    expect(oneShot).toBe('【原提示词】\n\n' + sessionBody)
   })
 })

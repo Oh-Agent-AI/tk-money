@@ -203,13 +203,16 @@ export function findLatestSuccessfulSummary(
  * 一次性调用的最近对话（不变）：最近 20 条对话，每条截到 300 字。
  * 摘要行（spec 5.4）不是对话，跳过后往前补足。
  * 同样按固定页宽从新往旧翻页，不扩大 limit 再切片（见 collectRecentExcerpt）。
+ * afterMessageId 是会话车道的增量起点（会话上下文注入规格 §5.8）：给了就只取它之后的消息，
+ * 条数与截断规则不变；它是 null 时照旧发完整窗口。
  */
 export function collectRecentWindow(
   store: AdeStore,
   projectId: string,
-  turnAudience?: MessageAudience | null
+  turnAudience?: MessageAudience | null,
+  afterMessageId?: string | null
 ) {
-  return collectRecentWindowEntries(store, projectId, turnAudience).map(({ role, text }) => ({ role, text }))
+  return collectRecentWindowEntries(store, projectId, turnAudience, afterMessageId).map(({ role, text }) => ({ role, text }))
 }
 
 /** 最近窗口的 bot 消息 id，供群聊提示词按 id 去重。 */
@@ -221,20 +224,55 @@ export function collectRecentWindowBotIds(
   return new Set(collectRecentWindowEntries(store, projectId, turnAudience).map((entry) => entry.id))
 }
 
+export interface RecentConversationSlice {
+  messages: Array<{ role: BotMessage['role']; text: string }>
+  /** 窗口里最新一条消息的 id（§5.8：送达后记进台账，作为同一条原生会话的增量起点）；窗口为空时为 null */
+  lastMessageId: string | null
+}
+
+/**
+ * 会话车道的近期对话（§5.8）：同一个原生会话里管家先前回合的对话已经在它自己的上下文里，
+ * 每回合只发上次之后的新消息。afterMessageId 给了就只取它之后的消息；没有新消息时 messages
+ * 为空（调用方整段不发），lastMessageId 保持原值不前移。新原生会话、清账之后传 null，发完整窗口。
+ */
+export function collectRecentConversationSlice(
+  store: AdeStore,
+  projectId: string,
+  turnAudience?: MessageAudience | null,
+  afterMessageId?: string | null
+): RecentConversationSlice {
+  const entries = collectRecentWindowEntries(store, projectId, turnAudience, afterMessageId)
+  return {
+    messages: entries.map(({ role, text }) => ({ role, text })),
+    lastMessageId: entries.length > 0 ? entries[entries.length - 1]!.id : null
+  }
+}
+
 function collectRecentWindowEntries(
   store: AdeStore,
   projectId: string,
-  turnAudience?: MessageAudience | null
+  turnAudience?: MessageAudience | null,
+  afterMessageId?: string | null
 ): Array<{ id: string; role: BotMessage['role']; text: string }> {
   const audience = resolveTurnReadAudience(turnAudience)
   const messages: Array<{ id: string; role: BotMessage['role']; text: string }> = []
   let scanned = 0
+  // 起点按消息的先后顺序比较，不按它在窗口里的位置（§5.8）：从最新往旧走，比起点新的都带，
+  // 走到已发的那条为止——它本身和更旧的都不带。它不在这批可读消息里（被删了、受众变了、
+  // 或比 20 条的窗口还旧），走到见底也没碰到，就照旧发完整窗口。
+  let cursorFound = false
   while (messages.length < RECENT_MESSAGE_COUNT) {
+    if (cursorFound) break
     const page = listReadableProjectBotMessages(store, projectId, audience, EXCERPT_PAGE_SIZE, scanned)
     if (page.length === 0) break
     for (let i = page.length - 1; i >= 0 && messages.length < RECENT_MESSAGE_COUNT; i--) {
       const message = page[i]
       if (message.kind === 'summary') continue
+      if (afterMessageId && message.id === afterMessageId) {
+        // 已发的那条本身不带；更旧的都在它之前发过，后面不用再翻了
+        cursorFound = true
+        break
+      }
       messages.push({
         id: message.id,
         role: message.role,
