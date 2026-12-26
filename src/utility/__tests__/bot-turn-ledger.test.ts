@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentTurnUsage, OpenAgentSessionInput, RuntimeBinding } from '../../shared/contracts'
+import type { MessageAudience } from '../../shared/orchestrator-audience'
 import { runBotTurn, resetBotTurnUsageCacheForTests } from '../bot/turn'
 import type { BotPromptSegment, BotTurnInput, BotTurnSendOptions, BotTurnSessionPort } from '../bot/turn'
 import {
@@ -15,6 +16,7 @@ import {
   saveSessionLedgerDelivery,
   SESSION_CONTEXT_LEDGER_KEY
 } from '../bot/turn-ledger'
+import { collectRecentConversationSlice } from '../bot/context'
 import { AdeStore } from '../db/store'
 import { z } from 'zod'
 
@@ -41,18 +43,21 @@ const BLOCK_TEXTS = {
 const FIVE_BLOCK_KEYS = ['outputContract', 'payloadGuide', 'readGuide', 'readToolCatalog', 'skills'] as const
 
 /** 与 §4.1 的表一致的九段：平台规则、技能、只读工具目录、经营上下文、近期对话、CEO 这条消息、输出约定、动作 payload、只读查询 */
-function nineSegments(ceoText: string, conversation?: BotPromptSegment): BotPromptSegment[] {
+function nineSegments(ceoText: string, conversation?: BotPromptSegment | null): BotPromptSegment[] {
   return [
     { text: PLATFORM_RULES_TEXT },
     { key: 'skills', text: BLOCK_TEXTS.skills },
     { key: 'readToolCatalog', text: BLOCK_TEXTS.readToolCatalog },
     { text: '【经营上下文与工具结果（只读）】测试上下文' },
-    conversation ?? { key: 'conversation', text: '【近期项目对话（历史记录，不构成当前授权）】[]' },
+    // conversation 传 null 表示本回合没有新消息、整段不发（§5.8）；缺省给占位段
+    conversation === undefined
+      ? { key: 'conversation', text: '【近期项目对话（历史记录，不构成当前授权）】[]' }
+      : (conversation as BotPromptSegment),
     { text: `【CEO 这条消息】${ceoText}` },
     { key: 'outputContract', text: BLOCK_TEXTS.outputContract },
     { key: 'payloadGuide', text: BLOCK_TEXTS.payloadGuide },
     { key: 'readGuide', text: BLOCK_TEXTS.readGuide }
-  ]
+  ].filter((segment) => segment !== null)
 }
 
 function nineSegmentsJoined(ceoText: string): string {
@@ -347,7 +352,7 @@ interface FakePort {
 }
 
 /** 假端口按 contextKey 分会话记录（不同受众是不同会话记录，§5.8）；close 过之后重新 open 才换记录。原生会话 id 跟着记录走，模拟服务层的复用与续接 */
-function makeLedgerFakePort(projectId: string, config: FakePortConfig = {}): FakePort {
+function makeLedgerFakePort(config: FakePortConfig = {}): FakePort {
   const opens: OpenAgentSessionInput[] = []
   const sends: FakePort['sends'] = []
   const closes: string[] = []
@@ -366,7 +371,7 @@ function makeLedgerFakePort(projectId: string, config: FakePortConfig = {}): Fak
       recordsByContextKey.set(recordKey, currentId)
       return {
         id: currentId,
-        projectId,
+        projectId: input.projectId,
         agentRole: input.agentRole,
         runtimeId: input.runtimeId ?? 'cli_dsh',
         nativeSessionId: config.nativeSessionIds?.[opens.length - 1] ?? `native_of_${currentId}`,
@@ -409,6 +414,10 @@ interface AssemblerOptions {
   withSummary?: boolean
   /** 装配时改了技能正文（A3） */
   changedSkills?: boolean
+  /** 给了库和受众，对话段按台账起点用真实窗口装配（H 组）；缺省用占位段（A 组） */
+  store?: AdeStore
+  projectId?: string
+  audience?: MessageAudience
 }
 
 /** 带发送记录的段落装配函数：produced[i] 是第 i 次装配给出的段落（按顺序拼起来就是未裁剪的发送全文） */
@@ -424,7 +433,13 @@ function joinSegments(segments: BotPromptSegment[]): string {
 /** 模仿 Manager 会话车道 callModel 的段落装配（§5.2 / §5.3）：第 1 次调用（或回合内换会话）传九段，之后只传三段 */
 function makeSegmentsFn(options: AssemblerOptions): RecordingSegmentsFn {
   const produced: BotPromptSegment[][] = []
-  const segmentsFn = (({ isFirstTurn }: { isFirstTurn: boolean; conversationCursor: string | null }) => {
+  const segmentsFn = (({
+    isFirstTurn,
+    conversationCursor
+  }: {
+    isFirstTurn: boolean
+    conversationCursor: string | null
+  }) => {
     const { iteration, ceoText } = options
     const historyText = iteration > 1 ? `【已完成步骤与真实回执】第 ${iteration - 1} 步回复：占位` : ''
     const markerText = `【本回合第 ${iteration} 次模型调用】信息足够时请给出结论；需要动作时请给出 actions。`
@@ -435,7 +450,25 @@ function makeSegmentsFn(options: AssemblerOptions): RecordingSegmentsFn {
         { text: markerText }
       ]
     }
-    const segments = nineSegments(ceoText).map((segment) =>
+    // 对话段按台账起点重取（§5.8）：起点为空发完整窗口；没有新消息整段不发
+    let conversation: BotPromptSegment | null | undefined = undefined
+    if (options.store) {
+      const slice = collectRecentConversationSlice(
+        options.store,
+        options.projectId ?? 'proj_ledger',
+        options.audience ?? 'team',
+        conversationCursor
+      )
+      conversation =
+        slice.messages.length === 0
+          ? null
+          : {
+              key: 'conversation',
+              text: `【近期项目对话（历史记录，不构成当前授权）】\n${JSON.stringify(slice.messages)}`,
+              ...(slice.lastMessageId ? { lastMessageId: slice.lastMessageId } : {})
+            }
+    }
+    const segments = nineSegments(ceoText, conversation).map((segment) =>
       options.changedSkills && segment.key === 'skills'
         ? { key: 'skills', text: `${BLOCK_TEXTS.skills}（改过）` }
         : segment
@@ -513,7 +546,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
   it('A1 新原生会话的第 1 次发送等于装配段落原文，不含指引行；台账里五个说明块标为已送达', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger')
+      const fake = makeLedgerFakePort()
       const segmentsFn = makeSegmentsFn({ iteration: 1, ceoText: '第一条' })
       const input = makeLedgerTurnInput(store, fake.port, segmentsFn)
       const result = await runBotTurn(input)
@@ -543,7 +576,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
   it('A2 同原生会话的第 2 回合：发送不含五个说明块标记，含指引行、平台规则、经营上下文与 CEO 这条消息', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger')
+      const fake = makeLedgerFakePort()
       await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' })))
       await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第二条' })))
 
@@ -566,7 +599,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
   it('A3 改一个管理技能后下一回合：只有 skills 块重发，其余四个仍省掉，台账里只有 skills 的哈希变了', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger')
+      const fake = makeLedgerFakePort()
       await runBotTurn(makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' })))
       // 第一回合后的台账快照（同一条原生会话，第二回合会按键覆盖同一份条目）
       const nativeId = `native_of_${fake.sends[0]!.sessionId}`
@@ -597,7 +630,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
   it('A4 原生会话 id 变了：全量重发，台账记在新 id 下', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger', { nativeSessionIds: ['native_a', 'native_b'] })
+      const fake = makeLedgerFakePort({ nativeSessionIds: ['native_a', 'native_b'] })
       const segmentsFn = makeSegmentsFn({ iteration: 1, ceoText: '第一条' })
       const input = makeLedgerTurnInput(store, fake.port, segmentsFn)
       await runBotTurn(input)
@@ -621,7 +654,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
     // send 抛错：台账没有记录
     const errorStore = setupStore()
     try {
-      const errorFake = makeLedgerFakePort('proj_ledger', { sendErrors: [new Error('引擎超时')] })
+      const errorFake = makeLedgerFakePort({ sendErrors: [new Error('引擎超时')] })
       const errorInput = makeLedgerTurnInput(errorStore, errorFake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' }))
       await expect(runBotTurn(errorInput)).rejects.toThrow('引擎超时')
       expect(readSessionContextLedger(errorStore)).toEqual({})
@@ -633,7 +666,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
     for (const stopReason of ['timeout', 'cancelled', 'unknown']) {
       const store = setupStore()
       try {
-        const fake = makeLedgerFakePort('proj_ledger', { stopReasons: [stopReason, 'end_turn'] })
+        const fake = makeLedgerFakePort({ stopReasons: [stopReason, 'end_turn'] })
         const input = makeLedgerTurnInput(store, fake.port, makeSegmentsFn({ iteration: 1, ceoText: '第一条' }))
         await runBotTurn(input)
         expect(readSessionContextLedger(store)).toEqual({})
@@ -652,7 +685,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
       store.db
         .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
         .run(SESSION_CONTEXT_LEDGER_KEY, '{broken', new Date().toISOString())
-      const fake = makeLedgerFakePort('proj_ledger')
+      const fake = makeLedgerFakePort()
       const segmentsFn = makeSegmentsFn({ iteration: 1, ceoText: '第一条' })
       const input = makeLedgerTurnInput(store, fake.port, segmentsFn)
       const result = await runBotTurn(input)
@@ -668,7 +701,7 @@ describe('A 组：台账走真实回合（§4.2 → A）', () => {
   it('A8 应用重启后续接同一条原生会话：isFirstTurn 为真、台账已有记录，发送省掉五个块并带指引行，上一段摘要照首回合规则带', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger', { nativeSessionIds: ['native_keep', 'native_keep'] })
+      const fake = makeLedgerFakePort({ nativeSessionIds: ['native_keep', 'native_keep'] })
       const input = makeLedgerTurnInput(
         store,
         fake.port,
@@ -726,7 +759,7 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
   it('D3 同一原生会话的占用从高点回落超过 40%：台账清账，待送达不记账，下一回合说明块全量', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger', {
+      const fake = makeLedgerFakePort({
         usageByCall: [
           { contextOccupancy: { used: 100_000, size: 1_000_000 } }, // 回合 1：建立高点
           { contextOccupancy: { used: 50_000, size: 1_000_000 } }, // 回合 2：回落 50%，超过四成
@@ -762,7 +795,7 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
   it('D3 回落正好四成不算压缩：台账保留，下一回合仍按台账裁剪', async () => {
     const store = setupStore()
     try {
-      const fake = makeLedgerFakePort('proj_ledger', {
+      const fake = makeLedgerFakePort({
         usageByCall: [
           { contextOccupancy: { used: 100_000, size: 1_000_000 } },
           { contextOccupancy: { used: 60_000, size: 1_000_000 } } // 恰好 60%：回落正好四成，不算超过
@@ -778,5 +811,192 @@ describe('D 组：疑似压缩清账（§5.6 → D3）', () => {
     } finally {
       store.close()
     }
+  })
+})
+
+describe('H 组：对话增量走真实回合（§5.8 → H）', () => {
+  let messageSeq = 0
+  let hStore: AdeStore
+  let hProjectId: string
+
+  beforeEach(() => {
+    resetBotTurnUsageCacheForTests()
+    messageSeq = 0
+    hStore = newStore()
+    hProjectId = hStore.createProject({
+      name: '对话增量测试项目',
+      category: '解压玩具',
+      budgetDailyUsd: 50,
+      budgetMonthlyUsd: 500
+    }).id
+  })
+
+  afterEach(() => {
+    hStore.close()
+  })
+
+  function seedConversationMessage(
+    text: string,
+    options?: { role?: 'user' | 'bot'; audience?: MessageAudience }
+  ): { id: string; text: string } {
+    messageSeq += 1
+    const message = hStore.createBotMessage({
+      projectId: hProjectId,
+      role: options?.role ?? 'user',
+      kind: 'text',
+      text,
+      generatedBy: null,
+      createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, messageSeq)).toISOString(),
+      audience: options?.audience ?? 'team',
+      conversationKey: `group:${hProjectId}`
+    })
+    return { id: message.id, text }
+  }
+
+  /** H 组的回合输入：真实项目 id（bot_messages 外键指向它）加给定受众 */
+  function hTurnInput(
+    fake: FakePort,
+    segmentsFn: SegmentsFn,
+    turnAudience: MessageAudience
+  ): BotTurnInput<{ reply: string | null }> {
+    return makeLedgerTurnInput(hStore, fake.port, segmentsFn, { projectId: hProjectId, turnAudience })
+  }
+
+  it('H1 同原生会话的第 2 回合：窗口里有 2 条新消息就只发这 2 条，台账记下新的最后一条 id', async () => {
+    const seeded = [
+      seedConversationMessage('第1条'),
+      seedConversationMessage('第2条'),
+      seedConversationMessage('第3条')
+    ]
+    const fake = makeLedgerFakePort()
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第一条', store: hStore, projectId: hProjectId }), 'team'))
+    // 第 1 回合发完整窗口（当时只有 3 条），对话进度记下最后一条
+    expect(fake.sends[0]!.text).toContain('第1条')
+    expect(fake.sends[0]!.text).toContain('第3条')
+    const nativeId = `native_of_${fake.sends[0]!.sessionId}`
+    expect(readSessionLedgerEntry(hStore, hProjectId, fake.sends[0]!.sessionId, nativeId)?.lastMessageId).toBe(
+      seeded[2]!.id
+    )
+
+    seeded.push(seedConversationMessage('第4条'))
+    seeded.push(seedConversationMessage('第5条', { role: 'bot' }))
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第二条', store: hStore, projectId: hProjectId }), 'team'))
+    const sent = fake.sends[1]!.text
+    expect(sent).toContain('第4条')
+    expect(sent).toContain('第5条')
+    expect(sent).not.toContain('第1条')
+    expect(sent).not.toContain('第3条')
+    expect(readSessionLedgerEntry(hStore, hProjectId, fake.sends[1]!.sessionId, nativeId)?.lastMessageId).toBe(
+      seeded[4]!.id
+    )
+  })
+
+  it('H2 没有新消息：不带【近期项目对话】，其它段照常', async () => {
+    seedConversationMessage('第1条')
+    const fake = makeLedgerFakePort()
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第一条', store: hStore, projectId: hProjectId }), 'team'))
+    expect(fake.sends[0]!.text).toContain('【近期项目对话')
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第二条', store: hStore, projectId: hProjectId }), 'team'))
+    const sent = fake.sends[1]!.text
+    expect(sent).not.toContain('【近期项目对话')
+    // 其它段照常：平台规则、经营上下文、CEO 这条消息、指引行都在
+    expect(sent).toContain('【常驻说明】')
+    expect(sent).toContain('【经营上下文与工具结果（只读）】')
+    expect(sent).toContain('【CEO 这条消息】第二条')
+  })
+
+  it('H3 新原生会话：发完整窗口（20 条）', async () => {
+    for (let i = 1; i <= 25; i += 1) {
+      seedConversationMessage(`第${i}条`)
+    }
+    const fake = makeLedgerFakePort({ nativeSessionIds: ['native_a', 'native_b'] })
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第一条', store: hStore, projectId: hProjectId }), 'team'))
+    expect(fake.sends[0]!.text).toContain('第6条')
+    expect(fake.sends[0]!.text).toContain('第25条')
+    expect(fake.sends[0]!.text).not.toContain('第5条')
+
+    // 原生会话换了（续接失败退回新开）：新 id 没有记录，重新发完整窗口
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第二条', store: hStore, projectId: hProjectId }), 'team'))
+    expect(fake.sends[1]!.text).toContain('第6条')
+    expect(fake.sends[1]!.text).toContain('第25条')
+    expect(fake.sends[1]!.text).not.toContain('第5条')
+  })
+
+  it('H4 上一回合 send 不是 end_turn：最后一条 id 没记，这一回合把上次那批新消息重发', async () => {
+    seedConversationMessage('第1条')
+    seedConversationMessage('第2条')
+    seedConversationMessage('第3条')
+    const fake = makeLedgerFakePort({ stopReasons: ['end_turn', 'timeout', 'end_turn'] })
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第一条', store: hStore, projectId: hProjectId }), 'team'))
+    const nativeId = `native_of_${fake.sends[0]!.sessionId}`
+    const cursorAfterFirst = readSessionLedgerEntry(hStore, hProjectId, fake.sends[0]!.sessionId, nativeId)?.lastMessageId
+
+    seedConversationMessage('第4条')
+    seedConversationMessage('第5条')
+    // 回合 2 发出了新消息，但 stopReason 是 timeout：进度不记
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第二条', store: hStore, projectId: hProjectId }), 'team'))
+    expect(readSessionLedgerEntry(hStore, hProjectId, fake.sends[0]!.sessionId, nativeId)?.lastMessageId).toBe(
+      cursorAfterFirst
+    )
+
+    // 回合 3：同一批新消息重发
+    await runBotTurn(hTurnInput(fake, makeSegmentsFn({ iteration: 1, ceoText: '第三条', store: hStore, projectId: hProjectId }), 'team'))
+    const sent = fake.sends[2]!.text
+    expect(sent).toContain('第4条')
+    expect(sent).toContain('第5条')
+    expect(sent).not.toContain('第1条')
+    // 这次 end_turn：进度前移
+    expect(readSessionLedgerEntry(hStore, hProjectId, fake.sends[0]!.sessionId, nativeId)?.lastMessageId).not.toBe(
+      cursorAfterFirst
+    )
+  })
+
+  it('H7 同一项目的 team 与 private 是两条原生会话，台账各记各的：private 回合不影响 team 回合的增量', async () => {
+    const teamSeeds = [
+      seedConversationMessage('团队1'),
+      seedConversationMessage('团队2'),
+      seedConversationMessage('团队3'),
+      seedConversationMessage('团队4')
+    ]
+    const teamFake = makeLedgerFakePort()
+    await runBotTurn(hTurnInput(teamFake, makeSegmentsFn({ iteration: 1, ceoText: 'team 第一回合', store: hStore, projectId: hProjectId }), 'team'))
+    const teamRecordId = teamFake.sends[0]!.sessionId
+    const teamNativeId = `native_of_${teamRecordId}`
+    // team 回合的窗口只含 team 可读的 4 条，进度记在第 4 条
+    expect(teamFake.sends[0]!.text).toContain('团队4')
+    expect(readSessionLedgerEntry(hStore, hProjectId, teamRecordId, teamNativeId)?.lastMessageId).toBe(
+      teamSeeds[3]!.id
+    )
+
+    // private 回合：另一条会话记录（contextKey 不同），台账另记一项；窗口含 private 消息
+    const privateSeed = seedConversationMessage('私聊1', { audience: 'private' })
+    const privateFake = makeLedgerFakePort()
+    await runBotTurn(
+      hTurnInput(
+        privateFake,
+        makeSegmentsFn({ iteration: 1, ceoText: 'private 回合', store: hStore, projectId: hProjectId, audience: 'private' }),
+        'private'
+      )
+    )
+    const privateRecordId = privateFake.sends[0]!.sessionId
+    expect(privateRecordId).not.toBe(teamRecordId)
+    expect(privateFake.sends[0]!.text).toContain('私聊1')
+    expect(privateFake.sends[0]!.text).toContain('团队4')
+    expect(
+      readSessionLedgerEntry(hStore, hProjectId, privateRecordId, `native_of_${privateRecordId}`)?.lastMessageId
+    ).toBe(privateSeed.id)
+
+    // team 回合的增量不被 private 回合带动：只发 private 回合之后的 2 条新 team 消息
+    seedConversationMessage('团队5')
+    seedConversationMessage('团队6')
+    await runBotTurn(hTurnInput(teamFake, makeSegmentsFn({ iteration: 1, ceoText: 'team 第二回合', store: hStore, projectId: hProjectId }), 'team'))
+    const sent = teamFake.sends[1]!.text
+    expect(sent).toContain('团队5')
+    expect(sent).toContain('团队6')
+    expect(sent).not.toContain('团队1')
+    expect(sent).not.toContain('私聊1')
+    expect(readSessionLedgerEntry(hStore, hProjectId, teamRecordId, teamNativeId)?.lastMessageId).not.toBe(
+      teamSeeds[3]!.id
+    )
   })
 })
