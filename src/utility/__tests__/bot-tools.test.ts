@@ -263,8 +263,10 @@ function audits(fx: BotFixture) {
 }
 
 describe('管家级工具的定义与参数校验', () => {
-  it('五个工具定义齐全，inputSchema 一律 additionalProperties: false，动作 id 已登记', () => {
+  it('九个工具定义齐全（含 V1.5 期二的两个检索工具），inputSchema 一律 additionalProperties: false，动作 id 已登记', () => {
     expect(ADE_BOT_TOOL_DEFINITIONS.map((tool) => tool.name).sort()).toEqual([
+      'ade_context_read',
+      'ade_context_search',
       'ade_execution_pause',
       'ade_execution_resume',
       'ade_goal_propose',
@@ -315,7 +317,7 @@ describe('管家级工具的定义与参数校验', () => {
 })
 
 describe('管家对话会话的 tools/list 与调用授权', () => {
-  it('管家对话列出五个管家级工具加三个只读任务级工具与四个 Workflow 管家工具（默认开），不列写类；面板与任务运行的会话清单不变', async () => {
+  it('管家对话列出管家级工具（含两个检索工具）加三个只读任务级工具与四个 Workflow 管家工具（默认开），不列写类；面板与任务运行的会话清单不变', async () => {
     const fx = setup()
     const botSessionId = await openBotSession(fx)
     const botConfig = latestConfig(fx)
@@ -323,6 +325,8 @@ describe('管家对话会话的 tools/list 与调用授权', () => {
     expect(await listTools(botConfig, tokenOf(botConfig))).toEqual([
       'ade_artifact_read',
       'ade_browser_use',
+      'ade_context_read',
+      'ade_context_search',
       'ade_execution_pause',
       'ade_execution_resume',
       'ade_goal_propose',
