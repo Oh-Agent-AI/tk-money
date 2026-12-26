@@ -671,8 +671,19 @@ describe('E 不变量', () => {
       .not.toBe(sessionAdapterConfigDigest({ mcpToolNames: ['b'] }))
   })
 
-  it('E3 SCHEMA_VERSION 仍是 59，本包不升 schema、不写迁移', () => {
-    expect(SCHEMA_VERSION).toBe(59)
+  it('E3 本包不升 schema、不写迁移：59 之后只有检索层升上来的第 60 号迁移', () => {
+    expect(SCHEMA_VERSION).toBe(60)
+    const store = new AdeStore(':memory:')
+    try {
+      expect(
+        store.db.prepare('SELECT version, name FROM schema_migrations WHERE version >= 59 ORDER BY version').all()
+      ).toEqual([
+        { version: 59, name: 'member_work_brief_v59' },
+        { version: 60, name: 'context_search_index_v60' }
+      ])
+    } finally {
+      store.close()
+    }
   })
 
   it('E4 停用成员的兜底仍按角色绑定，不按档案另选', () => {
