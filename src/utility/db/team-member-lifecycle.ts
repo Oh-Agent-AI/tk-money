@@ -743,6 +743,9 @@ export function inviteTeamMember(
   return withTransaction(store, () => {
     const allMembers = listTeamMembers(store, normalized.projectId)
     const payloadHash = invitePayloadHash(normalized)
+    // 没指定引擎时按能力档案选（§2.1）；给了就按给的。重放路径也要带选引擎的说明，所以先算
+    const runtimePick = pickTeamMemberRuntime(store, normalized.projectId, normalized.role, normalized.runtimeId)
+    const requestedRuntime = runtimePick.runtimeId
 
     if (normalized.requestId) {
       const recorded = parseJson<{ payloadHash?: string; memberId?: string } | null>(
@@ -761,14 +764,13 @@ export function inviteTeamMember(
         return buildInviteResult(store, normalized, original, {
           disposition: 'replayed',
           reason: readProfile(store, normalized.projectId, original.id)?.reason || normalized.reason || '重放原邀请请求',
-          now
+          now,
+          pick: runtimePick
         }, options.ports)
       }
     }
 
     // 没指定引擎时按能力档案选（§2.1）；给了就按给的。复用匹配照旧按选出来的比。
-    const runtimePick = pickTeamMemberRuntime(store, normalized.projectId, normalized.role, normalized.runtimeId)
-    const requestedRuntime = runtimePick.runtimeId
     let chosen: TeamMemberView | null = null
     let disposition: 'created' | 'reused' | 'replayed' = 'created'
     let reason = normalized.reason ?? '邀请加入项目工作群'
@@ -841,7 +843,7 @@ export function inviteTeamMember(
       )
     }
 
-    const result = buildInviteResult(store, normalized, chosen, { disposition, reason, now }, options.ports)
+    const result = buildInviteResult(store, normalized, chosen, { disposition, reason, now, pick: runtimePick }, options.ports)
     store.recordAudit({
       projectId: normalized.projectId,
       actor,
@@ -874,7 +876,7 @@ function buildInviteResult(
   store: AdeStore,
   normalized: NormalizedInvite,
   member: TeamMemberView,
-  meta: { disposition: 'created' | 'reused' | 'replayed'; reason: string; now: string },
+  meta: { disposition: 'created' | 'reused' | 'replayed'; reason: string; now: string; pick: TeamMemberRuntimePick },
   ports?: TeamMemberLifecyclePorts
 ): TeamMemberInviteResult {
   const projectId = normalized.projectId
@@ -894,7 +896,14 @@ function buildInviteResult(
   const budgetStatus = budget.status
   const managerEnabled = getManagerSettings(store, projectId).enabled
 
+  // 回执带说明（§2.3）：选引擎的说明（另选/退回的原因）与可用性降级的原因都进 notices 与 runtimeNotes；
+  // 角色绑定可用或显式给了引擎时两组都为空，notices 与改动前一致
+  const runtimeNotes: string[] = [...meta.pick.notes, ...(runtimeCheck.notes ?? [])]
+
   const notices: string[] = []
+  for (const note of runtimeNotes) {
+    notices.push(note)
+  }
   if (!managerEnabled) {
     notices.push('Manager 自动执行已关闭：禁止自动扩员与后台推理，手工增员、群内讨论和确认计划仍可用')
   }
@@ -971,6 +980,8 @@ function buildInviteResult(
     readiness,
     readinessReason,
     runtimeStatus,
+    runtimeSource: meta.pick.source,
+    runtimeNotes,
     budgetStatus,
     managerEnabled,
     autoExecutionAllowed: member.status === 'active' && readiness === 'ready' && managerEnabled,

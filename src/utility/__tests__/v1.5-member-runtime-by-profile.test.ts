@@ -7,15 +7,27 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RuntimeInfo } from '../../shared/contracts'
+import type { ManagerActionProposal, ManagerActionReceipt } from '../../shared/manager-contracts'
+import type { TeamMemberInviteResult } from '../../shared/manager-contracts'
 import { RUNTIME_PROVIDER_IDS } from '../../shared/runtime-descriptors'
+import { bindManagerActionProposal } from '../bot/manager-actions'
+import { createManagerActionTool } from '../bot/manager-executor'
+import { resolveManagerPolicy } from '../bot/manager-policy'
+import { confirmCostAuthorization } from '../db/cost-authorization'
+import { updateManagerSettings } from '../db/manager-policy'
 import { AdeStore } from '../db/store'
+import { listTeamMembers } from '../db/team-collaboration'
 import { saveRuntimeLiveTestObservation, saveRuntimeProtocolObservation } from '../db/runtime-setup'
 import {
   configureRuntimeCliResolver,
   invalidateRuntimeDetectionCache,
   resetRuntimeCliResolverForTests
 } from '../runtime/cli-detector'
-import { evaluateTeamMemberRuntimeAvailability, pickTeamMemberRuntime } from '../db/team-member-lifecycle'
+import {
+  evaluateTeamMemberRuntimeAvailability,
+  inviteTeamMember,
+  pickTeamMemberRuntime
+} from '../db/team-member-lifecycle'
 
 // 探测缓存替身：档案只 peek 这份快照；谁真去探测（detectInstalledRuntimes）就计数。
 const cacheStub: { snapshot: { probedAt: string; runtimes: RuntimeInfo[] } | null } = {
@@ -396,5 +408,213 @@ describe('B 可用性判定', () => {
     })
     expect(allowed.available).toBe(true)
     expect(allowed.reason).toBeNull()
+  })
+})
+
+// ==================== C. 邀请流程（§2.3） ====================
+
+/** 种一个角色绑定降级（实测失败）、另有一个结构化引擎可用的库：profile_pick 的标准布景。 */
+function seedDegradedBindingWithReadyAlternative(store: AdeStore, projectId: string): void {
+  const codex = cacheInfo({ id: 'cli_codex' })
+  const claude = cacheInfo({ id: 'cli_claude' })
+  seedCache(codex, claude)
+  seedProtocol(store, codex)
+  seedLiveTest(store, codex, { status: 'failed', detail: '模型返回了不合法的 JSON' })
+}
+
+function setupFlow(bindings: Array<{ role: 'coordinator' | 'research'; runtimeId: RuntimeInfo['id'] }> = []) {
+  const store = newStore()
+  const projectId = setupProject(store, bindings)
+  updateManagerSettings(store, projectId, { enabled: true })
+  confirmCostAuthorization(store, {
+    projectId,
+    billingMode: 'subscription',
+    allowedRuntimeIds: [...RUNTIME_PROVIDER_IDS],
+    extraSpendCapUsd: 0,
+    subscriptionSource: 'member-runtime-by-profile-test',
+    subscriptionDailyCallLimit: 50
+  })
+  const startWorkflow = vi.fn()
+  const tool = createManagerActionTool({
+    store,
+    projectId,
+    policy: resolveManagerPolicy(store, projectId, { autoTeamMemberLifecycle: true }),
+    startWorkflow
+  })
+  return { store, projectId, tool, startWorkflow }
+}
+
+function inviteProposal(projectId: string, actionId: string, payload: Record<string, unknown>): ManagerActionProposal {
+  return {
+    actionId,
+    targetRef: projectId,
+    expectedVersion: 0,
+    reason: '按档案选引擎的邀请',
+    action: { kind: 'team_member_invite', payload }
+  } as unknown as ManagerActionProposal
+}
+
+function envelopeOf(projectId: string, proposal: ManagerActionProposal): ReturnType<typeof bindManagerActionProposal> {
+  return bindManagerActionProposal(projectId, proposal)
+}
+
+function inviteData(receipt: ManagerActionReceipt): TeamMemberInviteResult {
+  expect(receipt.data).toBeTruthy()
+  return receipt.data as TeamMemberInviteResult
+}
+
+function agentMembers(store: AdeStore, projectId: string): number {
+  return listTeamMembers(store, projectId).filter((member) => member.kind === 'agent').length
+}
+
+describe('C 邀请流程', () => {
+  it('C1 管家路径没给引擎、角色绑定的引擎降级 → 成员建在选出来的引擎上，回执带 profile_pick 与原因，notices 里有同一句', async () => {
+    const { store, projectId, tool, startWorkflow } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    seedDegradedBindingWithReadyAlternative(store, projectId)
+
+    const receipt = await tool.execute(envelopeOf(projectId, inviteProposal(projectId, 'act-pick-c1', {
+      displayName: '档案选引擎成员',
+      role: 'coordinator',
+      responsibility: '数据处理'
+    })))
+    expect(receipt.status).toBe('applied')
+    const data = inviteData(receipt)
+    expect(data.runtimeId).toBe('cli_claude')
+    expect(data.created).toBe(true)
+    expect(data.runtimeSource).toBe('profile_pick')
+    expect(data.runtimeNotes!.join('\n')).toContain('最近一次真实实测失败')
+    expect(data.runtimeNotes!.join('\n')).toContain('按能力档案改选 cli_claude')
+    // notices 里有同一句说明
+    expect(data.notices.join('\n')).toContain(data.runtimeNotes![0]!)
+    // 成员确实建在选出来的引擎上，邀请本身零执行
+    const member = listTeamMembers(store, projectId).find((item) => item.kind === 'agent')
+    expect(member?.runtimeBindingRef).toBe('cli_claude')
+    expect(agentMembers(store, projectId)).toBe(1)
+    expect(startWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('C2 给了引擎且它不可用 → 用给的那个不替换，走既有的 approval_required + TEAM_RUNTIME_UNAVAILABLE', async () => {
+    const { store, projectId, tool } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    const codex = cacheInfo({ id: 'cli_codex' })
+    seedCache(codex, cacheInfo({ id: 'cli_claude', available: false, note: '未检测到 claude CLI' }))
+    seedProtocol(store, codex)
+
+    const receipt = await tool.execute(envelopeOf(projectId, inviteProposal(projectId, 'act-pick-c2', {
+      displayName: '显式不可用成员',
+      role: 'coordinator',
+      runtimeId: 'cli_claude'
+    })))
+    expect(receipt.status).toBe('approval_required')
+    const data = receipt.data as TeamMemberInviteResult & { reasonCode?: string }
+    expect(data.reasonCode).toBe('TEAM_RUNTIME_UNAVAILABLE')
+    // 给了就按给的，不替换成可用的引擎
+    expect(data.runtimeId).toBe('cli_claude')
+    expect(data.runtimeSource).toBe('explicit')
+    expect(agentMembers(store, projectId)).toBe(0)
+  })
+
+  it('C3 手动路径与管家路径选到同一个引擎', async () => {
+    const { store, projectId, tool } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    seedDegradedBindingWithReadyAlternative(store, projectId)
+
+    const manual = inviteTeamMember(store, {
+      projectId,
+      displayName: '手动路径成员',
+      role: 'coordinator',
+      responsibility: '数据处理'
+    })
+    expect(manual.runtimeId).toBe('cli_claude')
+    expect(manual.runtimeSource).toBe('profile_pick')
+
+    const receipt = await tool.execute(envelopeOf(projectId, inviteProposal(projectId, 'act-pick-c3', {
+      displayName: '管家路径成员',
+      role: 'coordinator',
+      responsibility: '数据处理'
+    })))
+    const data = inviteData(receipt)
+    expect(receipt.status).toBe('applied')
+    expect(data.runtimeId).toBe(manual.runtimeId)
+    expect(data.runtimeSource).toBe('profile_pick')
+  })
+
+  it('C4 复用匹配：已有成员绑在选出来的引擎上 → reused', () => {
+    const { store, projectId } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    seedDegradedBindingWithReadyAlternative(store, projectId)
+
+    const first = inviteTeamMember(store, {
+      projectId,
+      displayName: '复用匹配成员',
+      role: 'coordinator',
+      responsibility: '数据处理'
+    })
+    expect(first.created).toBe(true)
+    expect(first.runtimeId).toBe('cli_claude')
+
+    const second = inviteTeamMember(store, {
+      projectId,
+      displayName: '复用匹配成员',
+      role: 'coordinator',
+      responsibility: '数据处理'
+    })
+    expect(second.reused).toBe(true)
+    expect(second.memberId).toBe(first.memberId)
+    expect(second.runtimeId).toBe('cli_claude')
+    expect(second.runtimeSource).toBe('profile_pick')
+    expect(agentMembers(store, projectId)).toBe(1)
+  })
+
+  it('C5 角色绑定的引擎可用 → runtimeSource 是 role_binding，notices 与 readinessReason 和改动前逐字一致', async () => {
+    const { store, projectId, tool } = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    const info = cacheInfo({ id: 'cli_codex' })
+    seedCache(info)
+    seedProtocol(store, info)
+
+    const manual = inviteTeamMember(store, {
+      projectId,
+      displayName: '角色绑定成员',
+      role: 'coordinator'
+    })
+    expect(manual.runtimeId).toBe('cli_codex')
+    expect(manual.runtimeSource).toBe('role_binding')
+    expect(manual.runtimeNotes).toEqual([])
+    // 改动前：可用时 notices 为空，readinessReason 是默认句
+    expect(manual.notices).toEqual([])
+    expect(manual.readiness).toBe('ready')
+    expect(manual.readinessReason).toBe('成员与 Runtime、费用授权均可用（本次邀请本身未启动任何进程或推理）')
+
+    const receipt = await tool.execute(envelopeOf(projectId, inviteProposal(projectId, 'act-pick-c5', {
+      displayName: '角色绑定管家成员',
+      role: 'coordinator'
+    })))
+    const data = inviteData(receipt)
+    expect(receipt.status).toBe('applied')
+    expect(data.runtimeSource).toBe('role_binding')
+    expect(receipt.reason).not.toContain('（引擎按能力档案选择）')
+  })
+
+  it('C6 回执摘要在 profile_pick 时带「（引擎按能力档案选择）」，其它时候不带', async () => {
+    const picked = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    seedDegradedBindingWithReadyAlternative(picked.store, picked.projectId)
+    const pickedReceipt = await picked.tool.execute(envelopeOf(picked.projectId, inviteProposal(picked.projectId, 'act-pick-c6a', {
+      displayName: '摘要改选成员',
+      role: 'coordinator'
+    })))
+    expect(pickedReceipt.status).toBe('applied')
+    expect(inviteData(pickedReceipt).runtimeSource).toBe('profile_pick')
+    expect(pickedReceipt.reason).toContain('（引擎按能力档案选择）')
+
+    // 显式给了引擎：来源是 explicit，摘要不带这句话
+    const explicit = setupFlow([{ role: 'coordinator', runtimeId: 'cli_codex' }])
+    const info = cacheInfo({ id: 'cli_codex' })
+    seedCache(info)
+    seedProtocol(explicit.store, info)
+    const explicitReceipt = await explicit.tool.execute(envelopeOf(explicit.projectId, inviteProposal(explicit.projectId, 'act-pick-c6b', {
+      displayName: '摘要显式成员',
+      role: 'coordinator',
+      runtimeId: 'cli_codex'
+    })))
+    expect(explicitReceipt.status).toBe('applied')
+    expect(inviteData(explicitReceipt).runtimeSource).toBe('explicit')
+    expect(explicitReceipt.reason).not.toContain('（引擎按能力档案选择）')
   })
 })

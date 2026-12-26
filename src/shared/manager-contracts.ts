@@ -271,6 +271,10 @@ export interface TeamMemberInviteResult {
   readiness: 'ready' | 'discussion_only' | 'pending_runtime' | 'pending_budget'
   readinessReason: string
   runtimeStatus: 'ready' | 'unavailable'
+  /** 引擎是哪来的（V1.5 按档案给成员选引擎 §2.3）：给了 / 角色绑定 / 按档案改选 / 退回角色绑定 */
+  runtimeSource?: TeamMemberRuntimePickSource
+  /** 选引擎与可用性降级的说明；没有要说明的为空 */
+  runtimeNotes?: string[]
   budgetStatus: 'ok' | 'unconfirmed' | 'insufficient'
   managerEnabled: boolean
   autoExecutionAllowed: boolean

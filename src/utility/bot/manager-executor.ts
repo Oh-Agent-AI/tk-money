@@ -102,7 +102,7 @@ import {
   getTeamMemberById,
   getTeamMemberRow,
   inviteTeamMember,
-  resolveTeamMemberInviteRuntimeId,
+  pickTeamMemberRuntime,
   teamMemberVersion,
   validateTeamMemberTools,
   type TeamMemberLifecyclePorts
@@ -586,11 +586,13 @@ function findLastTaskId(store: AdeStore, projectId: string, targetRef: string): 
 }
 
 function inviteResultSummaryText(result: TeamMemberInviteResult): string {
+  // V1.5 按档案给成员选引擎：另选了引擎时在摘要末尾说明，其它来源不加这句
+  const pickSuffix = result.runtimeSource === 'profile_pick' ? '（引擎按能力档案选择）' : ''
   return (
     `成员「${result.displayName}」（#${result.shortId}，ID ${result.memberId}）：` +
     `disposition=${result.disposition}，Runtime=${result.runtimeId}，职责=${result.responsibility}，` +
     `范围=${result.scope}，原因=${result.reason}；费用可能=${result.costPossibility}；` +
-    `readiness=${result.readiness}（${result.readinessReason}）`
+    `readiness=${result.readiness}（${result.readinessReason}）${pickSuffix}`
   )
 }
 
@@ -627,7 +629,9 @@ function performTeamMemberInvite(
 ): { receipt: ManagerActionReceipt; wakeWorkflow: boolean } {
   const { store, projectId } = options
   const ports = options.teamMemberLifecyclePorts
-  const runtimeId = resolveTeamMemberInviteRuntimeId(store, projectId, payload.role ?? 'general', payload.runtimeId)
+  // 没指定引擎时按能力档案选（§2.1）；给了就按给的。readinessData 带上来源与说明（§2.3）
+  const runtimePick = pickTeamMemberRuntime(store, projectId, payload.role ?? 'general', payload.runtimeId)
+  const runtimeId = runtimePick.runtimeId
   const runtimeCheck = evaluateTeamMemberRuntimeAvailability(store, runtimeId, projectId, ports)
   const budget = evaluateTeamMemberBudgetAvailability(store, projectId, runtimeId, payload.estimatedCostUsd ?? 0, ports)
   const managerEnabled = getManagerSettings(store, projectId).enabled
@@ -638,6 +642,8 @@ function performTeamMemberInvite(
   })
   const readinessData = {
     runtimeId,
+    runtimeSource: runtimePick.source,
+    runtimeNotes: [...runtimePick.notes, ...(runtimeCheck.notes ?? [])],
     runtimeStatus: runtimeCheck.available ? 'ready' : 'unavailable',
     runtimeReason: runtimeCheck.reason ?? null,
     budgetStatus: budget.status,
@@ -716,7 +722,9 @@ function performTeamMemberInvite(
       displayName: payload.displayName,
       ...(payload.role !== undefined ? { role: payload.role } : {}),
       ...(payload.responsibility !== undefined ? { responsibility: payload.responsibility } : {}),
-      runtimeId,
+      // 管家没给引擎时不传解析结果：inviteTeamMember 自己按档案选（同库同缓存选到同一个引擎），
+      // 回执的 runtimeSource 才能如实记成 profile_pick / role_binding，而不是 explicit
+      ...(payload.runtimeId !== undefined ? { runtimeId: payload.runtimeId } : {}),
       ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
       reason: payload.reason?.trim() || envelope.reason,
       ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
