@@ -796,6 +796,57 @@ describe('D 真实委派', () => {
     expect(counts(store, projectId)).toEqual(before)
   })
 
+  it('D4b 真实群聊发送中（团队消息 source_id 尚未回填）：缺省来源经 ceo_request 义务拿到占位团队消息 id', async () => {
+    const { store, projectId } = setupProject()
+    seedReadyRuntime(store)
+    const memberId = addAgentMember(store, projectId, '文案写手')
+    const teamMessageId = createCeoMessage(store, projectId, '把文案安排下去')
+    // 模拟 routeTeamSend：占位团队消息已落库，但 source_id 要等 bot.send 返回后才回填
+    const placeholderSource = store.db
+      .prepare('SELECT source_id FROM team_messages WHERE id = ?')
+      .get(teamMessageId) as { source_id?: string | null }
+    expect(placeholderSource.source_id ?? null).toBeNull()
+    const obligation = ensureObligationForSourceMessage(store, {
+      projectId,
+      sourceMessageId: teamMessageId,
+      sourceEventId: 'ceo_request:bm_inflight',
+      initialState: 'open'
+    })
+    enqueueManagerEvent(
+      store,
+      projectId,
+      {
+        eventId: 'ceo_request:bm_inflight',
+        type: 'ceo_request',
+        ref: 'bm_inflight',
+        occurredAt: new Date().toISOString(),
+        stateVersion: 0
+      },
+      { text: '把文案安排下去', obligationId: obligation.id }
+    )
+    const turnId = 'mgr_ceo_bm_inflight'
+    claimManagerEvents(store, projectId, ['ceo_request:bm_inflight'], turnId)
+
+    const tool = createManagerActionTool({ store, projectId, policy: policyFor(store, projectId), turnId })
+    const receipt = await tool.execute(
+      delegateEnvelope(projectId, {
+        actionId: 'act-d4b-inflight',
+        memberId,
+        instruction: '写一条口播',
+        expectedResult: '口播稿'
+      })
+    )
+    expect(receipt.status).toBe('applied')
+    const data = receipt.data as { turnId: string; messageId: string; obligationId: string }
+    expect(data.obligationId).toBe(obligation.id)
+    const turn = getMemberWorkTurn(store, data.turnId)!
+    expect(turn.sourceMessageId).toBe(teamMessageId)
+    const messageRow = store.db.prepare('SELECT reply_to_id FROM team_messages WHERE id = ?').get(data.messageId) as {
+      reply_to_id?: string
+    }
+    expect(messageRow.reply_to_id).toBe(teamMessageId)
+  })
+
   it('D5 replyToConversation = false：成功后不写成员回复群消息，只进回合 / 回执', async () => {
     const { store, projectId } = setupProject()
     seedReadyRuntime(store)

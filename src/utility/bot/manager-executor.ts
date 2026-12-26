@@ -114,6 +114,7 @@ import { ensureDefaultTeam, listTeamMembers, recordManagerDelegationMessage, rec
 import {
   addObligationLink,
   ensureObligationForSourceMessage,
+  findObligationForCeoEvent,
   markObligationInProgress
 } from '../db/manager-obligations'
 import { resolveMemberRuntimeForMember } from '../members/runtime-resolver'
@@ -1167,11 +1168,24 @@ function resolveDelegateSourceMessageId(
   if (turnId) {
     const event = store.db
       .prepare(
-        `SELECT ref FROM manager_events
+        `SELECT ref, payload_json FROM manager_events
           WHERE project_id = ? AND turn_id = ? AND type = 'ceo_request'
           ORDER BY received_at ASC, rowid ASC LIMIT 1`
       )
-      .get(projectId, turnId) as { ref?: string | null } | undefined
+      .get(projectId, turnId) as { ref?: string | null; payload_json?: string | null } | undefined
+    // V1.5 §5.6：ceo_request 入队时已建义务（payload 带 obligationId）。群聊发言的团队消息
+    // source_id 在 bot.send 返回后才回填，回合进行中只能经义务拿到团队消息 id。
+    if (event) {
+      const obligation = findObligationForCeoEvent(
+        store,
+        projectId,
+        { ref: event.ref ?? null, payloadJson: event.payload_json ?? null },
+        {}
+      )
+      if (obligation && teamMessageExists(obligation.sourceMessageId)) {
+        return { ok: true, sourceMessageId: obligation.sourceMessageId }
+      }
+    }
     const ref = event?.ref ? String(event.ref).trim() : ''
     if (ref) {
       if (teamMessageExists(ref)) return { ok: true, sourceMessageId: ref }
@@ -1183,6 +1197,14 @@ function resolveDelegateSourceMessageId(
         )
         .get(projectId, ref) as { id?: string } | undefined
       if (mapped?.id) return { ok: true, sourceMessageId: String(mapped.id) }
+      const projected = store.db
+        .prepare(
+          `SELECT id FROM team_messages
+            WHERE project_id = ? AND source_id = ? AND source_kind = 'bot_message'
+            ORDER BY seq ASC LIMIT 1`
+        )
+        .get(projectId, ref) as { id?: string } | undefined
+      if (projected?.id) return { ok: true, sourceMessageId: String(projected.id) }
     }
   }
   return {
